@@ -279,6 +279,7 @@ static void alien_exec(AdmDbHandle *db, uint32_t op, const Buf *body, Buf *msg, 
 
 static void alien_insert_batch(AdmDbHandle *db, uint64_t log_seq, int64_t start_pk, int count,
                                Buf *body, Buf *msg, uint8_t *resp, size_t rcap) {
+    (void)log_seq;
     body->len = 0u;
     mv_list(body, 2u);
     mv_list(body, (uint32_t)count);
@@ -298,78 +299,24 @@ static void alien_insert_batch(AdmDbHandle *db, uint64_t log_seq, int64_t start_
     }
     mv_int(body, INT64_C(256) * 1024 * 1024);
 
+    finish_admq(msg, 16u, body);
+    size_t rlen = 0u;
     MvCur cur;
-    alien_exec(db, 16u, body, msg, resp, rcap, &cur);
-    uint32_t cnt = 0u;
-    int64_t lsn = 0;
-    const uint8_t *fp = NULL;
-    size_t fn = 0u;
-    if (!mv_rd_list(&cur, &cnt) || cnt != 4u || !mv_rd_int(&cur, &lsn) ||
-        !mv_rd_span(&cur, 6u, &fp, &fn)) {
-        die("decode OP-WRITE response");
+    if (adm_db_write_raw(db, msg->data, msg->len, 1, resp, rcap, &rlen) != ADM_OK ||
+        !admr_ok(resp, rlen, &cur)) {
+        die("adm_db_write_raw");
     }
-
-    AdmStoreHandle *dh = adm_db_store_handle(db);
-    uint64_t fl = 0u;
-    if (adm_store_handle_append_log(dh, log_seq, (uint64_t)lsn, fp, fn) != ADM_OK) {
-        die("adm_store_handle_append_log");
-    }
-    if (adm_store_handle_flush_log(dh, log_seq, &fl) != ADM_OK || fl != (uint64_t)lsn) {
-        die("adm_store_handle_flush_log");
-    }
-
-    body->len = 0u;
-    mv_list(body, 1u);
-    mv_int(body, lsn);
-    alien_exec(db, 64u, body, msg, resp, rcap, &cur);
-    alien_exec(db, 65u, body, msg, resp, rcap, &cur);
 }
 
 static void alien_checkpoint(AdmDbHandle *db, int64_t ckpt_id, Buf *body, Buf *msg,
                              uint8_t *resp, size_t rcap) {
-    body->len = 0u;
-    mv_list(body, 3u);
-    mv_int(body, 1); /* action 1 = ckpt-start */
-    mv_int(body, ckpt_id);
-    mv_int(body, INT64_C(256) * 1024 * 1024);
-
-    MvCur cur;
-    alien_exec(db, 70u, body, msg, resp, rcap, &cur);
-    uint32_t cnt = 0u;
-    const uint8_t *sname_p = NULL, *seg_p = NULL, *man_p = NULL;
-    size_t sname_n = 0u, seg_n = 0u, man_n = 0u;
-    int64_t target_slot = 0, man_gen = 0;
-    if (!mv_rd_list(&cur, &cnt) || cnt < 5u ||
-        !mv_rd_span(&cur, 5u, &sname_p, &sname_n) || sname_n == 0u || sname_n >= 64u ||
-        !mv_rd_span(&cur, 6u, &seg_p, &seg_n) ||
-        !mv_rd_int(&cur, &target_slot) || !mv_rd_int(&cur, &man_gen) ||
-        !mv_rd_span(&cur, 6u, &man_p, &man_n)) {
-        die("decode OP-MAINTAIN ckpt-start response");
+    (void)ckpt_id;
+    (void)body;
+    (void)msg;
+    size_t rlen = 0u;
+    if (adm_db_maintain_checkpoint(db, resp, rcap, &rlen) != ADM_OK) {
+        die("adm_db_maintain_checkpoint");
     }
-    char sname[64];
-    memcpy(sname, sname_p, sname_n);
-    sname[sname_n] = '\0';
-
-    AdmStoreHandle *dh = adm_db_store_handle(db);
-    if (adm_store_handle_write_file(dh, sname, 0u, seg_p, seg_n, true) != ADM_OK) {
-        die("adm_store_handle_write_file ckpt seg");
-    }
-    if (adm_store_handle_flush_file(dh, sname) != ADM_OK) {
-        die("adm_store_handle_flush_file ckpt seg");
-    }
-
-    body->len = 0u;
-    mv_list(body, 0u);
-    alien_exec(db, 67u, body, msg, resp, rcap, &cur); /* OP-WRITTEN */
-
-    if (adm_store_handle_write_manifest_slot(dh, (int)target_slot, man_p, man_n) != ADM_OK) {
-        die("adm_store_handle_write_manifest_slot ckpt");
-    }
-
-    body->len = 0u;
-    mv_list(body, 1u);
-    mv_int(body, man_gen);
-    alien_exec(db, 68u, body, msg, resp, rcap, &cur); /* OP-MANIFEST-PUBLISHED */
 }
 
 static void run_alien(const char *wdir) {

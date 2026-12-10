@@ -463,6 +463,26 @@ public actor AlienDB {
             if op == 16 || (op >= 48 && op <= 51) || (op >= 64 && op <= 69) {
                 throw AlienDBError.badArg
             }
+            if op == 70 && request.count >= 30
+                && request[0] == 0x41 && request[1] == 0x44 && request[2] == 0x4D && request[3] == 0x51
+                && request[16] == 7
+                && (UInt32(request[17]) | (UInt32(request[18]) << 8)
+                    | (UInt32(request[19]) << 16) | (UInt32(request[20]) << 24)) >= 1
+                && request[21] == 2
+            {
+                let act: UInt64 =
+                    UInt64(request[22])
+                    | (UInt64(request[23]) << 8)
+                    | (UInt64(request[24]) << 16)
+                    | (UInt64(request[25]) << 24)
+                    | (UInt64(request[26]) << 32)
+                    | (UInt64(request[27]) << 40)
+                    | (UInt64(request[28]) << 48)
+                    | (UInt64(request[29]) << 56)
+                if act == 1 || act == 2 {
+                    throw AlienDBError.badArg
+                }
+            }
         }
 
         ensureResponseBuffer()
