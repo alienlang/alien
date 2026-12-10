@@ -297,6 +297,13 @@
               (eval-urlsp-op toks "" val prop args r lims depth))
              ((and (>= args 0) (match val ((JObj om) (or (has om " __map") (has om " __set"))) (_ nil)))
               (eval-coll-op toks val prop args r lims depth))
+             ((and (>= args 0) (match val ((JObj om) (has om " __c2d_id")) (_ nil)) (or (equal prop "fillRect") (equal prop "clearRect")))
+              (with-step (eval-args toks args r lims depth nil) av p1 r1
+                (let* ((om (match val ((JObj m) m) (_ (map)))) (prev (match (get-or (jsrealm-vars r1) " __c2d_ops" (JStr "")) ((JStr s) s) (_ "")))
+                       (cid (js-val-to-str (get-or om " __c2d_id" (JStr "")))) (fs (js-val-to-str (get-or om "fillStyle" (JStr "#000000"))))
+                       (ok (and (<= (len cid) 64) (<= (len fs) 16) (< (string-find cid "|" 0) 0) (< (string-find cid "\n" 0) 0) (< (string-find fs "|" 0) 0) (< (string-find fs "\n" 0) 0)))
+                       (rec (if ok (cat cid "|" prop "|" fs "|" (js-val-to-str (arg av 0)) "|" (js-val-to-str (arg av 1)) "|" (js-val-to-str (arg av 2)) "|" (js-val-to-str (arg av 3))) "")))
+                  (eval-postfix toks (JUndef) p1 (if (and ok (< (+ (len prev) (len rec)) 16384)) (realm-put r1 " __c2d_ops" (JStr (if (= (len prev) 0) rec (cat prev "\n" rec)))) r1) lims depth))))
              ((and (equal prop "size") (match val ((JObj om) (or (has om " __map") (has om " __set"))) (_ nil)))
               (let ((is-m (match val ((JObj om) (has om " __map")) (_ nil))) (ck (match val ((JObj om) (js-val-to-str (get-or om " __cid" (JStr "")))) (_ ""))))
                 (if (not (coll-slot-valid? r is-m ck)) (StepThrow "TypeError: invalid collection handle" r)
@@ -890,11 +897,10 @@
            (eval-postfix toks (if (has (jsdomnode-attrs nd) k) (JStr (get (jsdomnode-attrs nd) k)) (JNull)) p1 r lims depth)))
         ((equal prop "remove")
          (with-core (d11/core-dom-write (to-core r) id-s nil "" "style.display" "none" lims) r r1 (StepOk (JUndef) p1 r1)))
+        ((and (equal prop "getContext") (equal (bytes-ascii-downcase (jsdomnode-tag nd)) "canvas") (equal (js-val-to-str (arg av 0)) "2d")) (eval-postfix toks (JObj (map " __c2d_id" (JStr id-s) "fillStyle" (JStr "#000000"))) p1 r lims depth))
         (t (eval-postfix toks (JUndef) p1 r lims depth)))))
-
   ;; True for null or undefined.
   (def- nullish? ((v JsVal)) -> bool (match v ((JNull) t) ((JUndef) t) (_ nil)))
-
   ;; True when the primary at pos is one of the extended forms handled by `eval-primary-ext`.
   (def- prim-ext? ((toks (vec bi/JTok)) (pos i64) (r JsRealm)) -> bool
     (let* ((tk (bi/tok-at toks pos)) (kd (bi/jtok-kind tk)) (vl (bi/jtok-val tk)))
@@ -1167,12 +1173,10 @@
                          (out (cond (push? (JNum (f64 n1))) (pop? (at xs n1)) (t nv))))
                     (eval-postfix toks out p1 (realm-put r2 vname nv) lims depth)))))))
         (_ (StepFatal (cat "TypeError: " vname " is not an array") r1)))))
-
   ;; Short-circuit logical chains: level 1 is `||` / `??` over level 0, level 0 is `&&` over comparisons.
   (def- eval-logic ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (lvl i64)) -> JsStep
     (with-step (if (= lvl 0) (eval-cmp toks pos r lims depth) (eval-logic toks pos r lims depth 0)) lhs p1 r1
       (logic-tail toks lhs p1 r1 lims depth lvl)))
-
   ;; Left-associative tail of a logical chain at level lvl (tail-recursive).
   (def- logic-tail ((toks (vec bi/JTok)) (lhs JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (lvl i64)) -> JsStep
     (let ((op (bi/tok-sym toks pos)))
@@ -1182,7 +1186,6 @@
          (logic-tail toks lhs (bi/skip-expr toks (+ pos 1) (+ pos 1) 0 lvl 0) r lims depth lvl))
         (t (match (if (= lvl 0) (eval-cmp toks (+ pos 1) r lims depth) (eval-logic toks (+ pos 1) r lims depth 0))
              ((StepOk rhs p1 r1) (logic-tail toks rhs p1 r1 lims depth lvl)) (other other))))))
-
   ;; `if (c) body [else body]`: braced bodies and `else if` chains; web realms also accept single-statement bodies.
   (def- exec-if ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (not (tok-punc? toks (+ pos 1) "(")) (StepFatal "SyntaxError: if expects '('" r)

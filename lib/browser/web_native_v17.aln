@@ -1,0 +1,197 @@
+;;; lib/browser/web_native_v17.aln -- Native-only in-process script-to-DOM/Canvas V17 renderer adapter.
+;;; NEVER imported by examples/alien_browser/browser_wasm_web.aln (banned in the 34-module cold denylist).
+;;; Executes fixture `<script>` genuinely through `browser.js_vm` + `browser.js_compile` + `browser.web_canvas2d`
+;;; (zero source regex/substring scraping), applies mutated DOM text directly onto normalized `LegacyDoc` nodes
+;;; (immune to HTML injection), and blits rendered `<canvas>` bitmaps via `web_engine_core` layout at the actual
+;;; laid-out `<canvas>` rect. 100% pure (--caps none --strict-types), zero !dyn. Specification: §12.1 / §12.5.2.
+
+(module browser.web_native_v17
+  (export NativeV17Frame make-nativev17frame nativev17frame-p
+          nativev17frame-rgba nativev17frame-w nativev17frame-h
+          nativev17frame-scripts-ran nativev17frame-canvas-painted nativev17frame-dom-updated
+          web-render-page-v17-js)
+
+  (import result :as res)
+  (import browser.limits :as lim)
+  (import browser.bitmap_types :as pt)
+  (import browser.legacy_parse :as lp)
+  (import browser.web_engine_core :as we)
+  (import browser.web_v17 :as w17)
+  (import browser.web_canvas2d :as c2d)
+  (import browser.js_vm :as js)
+  (import browser.js_compile :as jc)
+
+  (struct NativeV17Frame
+    (rgba u8-vec)
+    (w i64)
+    (h i64)
+    (scripts-ran i64)
+    (canvas-painted bool)
+    (dom-updated bool))
+
+  (def- parse-int-at ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (parse-int-at s (fx+ i 1) n (if (fx> acc 100000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      acc))
+
+  (def- parse-signed ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) 0)
+        ((fx= (byte s 0) 45) (fx- 0 (parse-int-at s 1 n 0)))
+        (t (parse-int-at s 0 n 0)))))
+
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
+          ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
+          (t -1)))
+
+  (def- parse-hex-color ((s str)) -> i64
+    (let ((n (len s)))
+      (if (and (fx>= n 7) (fx= (byte s 0) 35))
+        (let* ((r (fxor (fxshl (hex-nib (byte s 1)) 4) (hex-nib (byte s 2))))
+               (g (fxor (fxshl (hex-nib (byte s 3)) 4) (hex-nib (byte s 4))))
+               (b (fxor (fxshl (hex-nib (byte s 5)) 4) (hex-nib (byte s 6)))))
+          (if (or (fx< r 0) (fx< g 0) (fx< b 0)) 255
+            (fxor (fxshl r 24) (fxor (fxshl g 16) (fxor (fxshl b 8) 255)))))
+        255)))
+
+  (def- collect-text ((cs (list lp/LegacyNode)) (sb !strbuf)) -> str
+    (if (null cs)
+      (strbuf-to-str sb)
+      (let ((c (car cs)))
+        (collect-text (cdr cs)
+          (if (equal (lp/legacynode-tag c) "#text") (strbuf-push-str! sb (lp/legacynode-text c)) sb)))))
+
+  ;; Walk normalized LegacyNode tree to build mediated JsDomNode map (by HTML id) and canvas id -> (dom-id, w, h).
+  (struct DomScanAcc (dom (map str js/JsDomNode)) (canvases (map str (tuple i64 i64 i64))))
+
+  (def- scan-doc-node ((nd lp/LegacyNode) (acc DomScanAcc)) -> DomScanAcc
+    (let* ((tg (lp/legacynode-tag nd)) (as (lp/legacynode-attrs nd))
+           (id (get-or as "id" ""))
+           (dom1 (if (and (not (equal tg "#text")) (fx> (len id) 0))
+                   (put (domscanacc-dom acc) id
+                        (js/make-jsdomnode id tg (collect-text (lp/legacynode-children nd) (strbuf-new 32)) as nil))
+                   (domscanacc-dom acc)))
+           (cv1 (if (and (equal tg "canvas") (fx> (len id) 0))
+                  (let* ((ws (get-or as "width" "300")) (hs (get-or as "height" "150"))
+                         (w0 (parse-signed ws)) (h0 (parse-signed hs))
+                         (w (if (and (fx>= w0 1) (fx<= w0 1024)) w0 300))
+                         (h (if (and (fx>= h0 1) (fx<= h0 1024)) h0 150)))
+                    (put (domscanacc-canvases acc) id (vec (lp/legacynode-dom-id nd) w h)))
+                  (domscanacc-canvases acc))))
+      (scan-doc-kids (lp/legacynode-children nd) (make-domscanacc dom1 cv1))))
+
+  (def- scan-doc-kids ((cs (list lp/LegacyNode)) (acc DomScanAcc)) -> DomScanAcc
+    (if (null cs) acc (scan-doc-kids (cdr cs) (scan-doc-node (car cs) acc))))
+
+  ;; Execute every <script> body sequentially through the real JS VM (`browser.js_vm`).
+  (def- run-scripts-vm ((ss (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64)) -> (pair js/JsRealm i64)
+    (if (null ss)
+      (cons r ran)
+      (match (js/js-exec-source (car ss) r lims)
+        ((res/Ok pr) (run-scripts-vm (cdr ss) (cdr pr) lims (fx+ ran 1)))
+        ((res/Err _) (run-scripts-vm (cdr ss) r lims (fx+ ran 1))))))
+
+  ;; Split a pipe-separated op line `"cid|prop|fillStyle|x|y|w|h"` into fields.
+  (def- split-byte-go ((s str) (i i64) (st i64) (n i64) (ch i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s st n) acc)))
+      ((fx= (byte s i) ch) (split-byte-go s (fx+ i 1) (fx+ i 1) n ch (cons (sub s st i) acc)))
+      (t (split-byte-go s (fx+ i 1) st n ch acc))))
+
+  (def- split-byte ((s str) (ch i64)) -> (list str)
+    (if (fx= (len s) 0) nil (split-byte-go s 0 0 (len s) ch nil)))
+
+  ;; Replay VM-emitted `" __c2d_ops"` onto pure CAP_CANVAS 2D buffers (enforcing <= 8 canvases & <= 8 MiB aggregate RGBA cap).
+  (def- replay-c2d-ops ((lines (list str)) (cmeta (map str (tuple i64 i64 i64)))
+                        (bufs (map str c2d/CanvasStateV16)) (tot-bytes i64) (step i64) (drawn bool))
+      -> (pair (map str c2d/CanvasStateV16) bool)
+    (if (or (null lines) (fx>= step 256))
+      (cons bufs drawn)
+      (let ((ps (split-byte (car lines) 124)))
+        (if (fx< (len ps) 7)
+          (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn)
+          (let* ((cid (at ps 0)) (prop (at ps 1)) (fs (at ps 2))
+                 (rx (parse-signed (at ps 3))) (ry (parse-signed (at ps 4)))
+                 (rw (parse-signed (at ps 5))) (rh (parse-signed (at ps 6))))
+            (if (not (has cmeta cid))
+              (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn)
+              (let* ((cm (get cmeta cid))
+                     (did (at cm 0)) (cw (at cm 1)) (ch (at cm 2))
+                     (had? (has bufs cid))
+                     (add-b (if had? 0 (fxshl (fx* cw ch) 2))))
+                (if (or (and (not had?) (fx>= (len (map-keys bufs)) 8))
+                        (fx> (fx+ tot-bytes add-b) 8388608))
+                  (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn)
+                  (let ((cur-res (if had?
+                                   (res/Ok (get bufs cid))
+                                   (c2d/canvas2d-new did 1 cw ch "http://127.0.0.1" 1 0))))
+                    (match cur-res
+                      ((res/Err _) (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn))
+                      ((res/Ok c0)
+                       (let* ((c1 (c2d/canvas2d-set-fill c0 (parse-hex-color fs)))
+                              (r1 (if (equal prop "clearRect")
+                                    (c2d/canvas2d-clear-rect c1 rx ry rw rh (fx+ step 1))
+                                    (c2d/canvas2d-fill-rect c1 rx ry rw rh (fx+ step 1)))))
+                         (match r1
+                           ((res/Ok c2) (replay-c2d-ops (cdr lines) cmeta (put bufs cid c2) (fx+ tot-bytes add-b) (fx+ step 1) t))
+                           ((res/Err _) (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn)))))))))))))))
+
+  ;; Convert drawn CanvasStateV16 map into `env-imgs` entries keyed strictly by `"\0cbmp:<dom-id>"`.
+  (def- canvases-to-imgs ((ks (list str)) (cmeta (map str (tuple i64 i64 i64)))
+                          (bufs (map str c2d/CanvasStateV16)) (acc (map str pt/BitmapAsset))) -> (map str pt/BitmapAsset)
+    (if (null ks)
+      acc
+      (let* ((cid (car ks)) (cm (get cmeta cid)) (did (at cm 0))
+             (cs (get bufs cid))
+             (bm (pt/make-bitmapasset did "canvas2d" 1 (c2d/canvasstatev16-w cs) (c2d/canvasstatev16-h cs)
+                                      (c2d/canvasstatev16-rgba cs)))
+             (k (cat (bytes-byte 0) "cbmp:" (str did))))
+        (canvases-to-imgs (cdr ks) cmeta bufs (put acc k bm)))))
+
+  ;; Build safe `js-state` text-overlay map (`"t:<id>" -> new-text`) for elements whose textContent changed in JS VM.
+  (def- diff-dom-text ((ks (list str)) (orig (map str js/JsDomNode)) (cur (map str js/JsDomNode))
+                       (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (t0 (if (has orig k) (js/jsdomnode-text (get orig k)) ""))
+             (t1 (if (has cur k) (js/jsdomnode-text (get cur k)) "")))
+        (diff-dom-text (cdr ks) orig cur (if (equal t0 t1) acc (put acc (cat "t:" k) t1))))))
+
+  ;; Native in-process V17 script-to-DOM/Canvas render entrypoint (`page5_v17_canvas_js`, §12.5.2).
+  ;; Validates viewport via `v17-viewport-desc`, executes scripts genuinely through `js_vm`, applies text updates
+  ;; via `js-state` (`"t:<id>"`, 100% XSS-safe), and blits canvases via `web_engine_core` at actual laid-out `<canvas>` rects!
+  (def web-render-page-v17-js ((html str) (extra-css str) (vw i64) (vh i64) (dpr-q4 i64)
+                               (dark bool) (exec-scripts? bool)) -> NativeV17Frame
+    (let ((vd (w17/v17-viewport-desc vw vh dpr-q4)))
+      (if (not (w17/viewportdesc-ok vd))
+        (make-nativev17frame (u8-vec-make 0 0) 0 0 0 nil nil)
+        (let* ((lims (lim/browser-default-limits))
+               (doc0 (lp/legacy-parse-html-forgiving html lims))
+               (scripts (lp/legacydoc-scripts doc0))
+               (bw (w17/viewportdesc-backing-w vd))
+               (bh (w17/viewportdesc-backing-h vd))
+               (edq (w17/viewportdesc-eff-dpr-q4 vd)))
+          (if (or (not exec-scripts?) (null scripts))
+            (let* ((pg (we/web-render-page-nojs "http://127.0.0.1/" html extra-css (map) (map) "" vw vh dark
+                                                nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+                   ((fb !u8-vec) (we/web-paint-page! (u8-vec-make (fx* (fx* bw bh) 4) 255) bw bh edq 0 pg nil nil nil nil nil nil)))
+              (make-nativev17frame fb bw bh 0 nil nil))
+            (let* ((scan (scan-doc-node (lp/legacydoc-root doc0) (make-domscanacc (map) (map))))
+                   (dom0 (domscanacc-dom scan)) (cmeta (domscanacc-canvases scan))
+                   (r0 (js/js-realm-with-origin (jc/js-install-builtins (js/js-realm-new-web dom0)) "http://127.0.0.1/"))
+                   (vr (run-scripts-vm scripts r0 lims 0))
+                   (r1 (car vr)) (ran (cdr vr))
+                   (tx-ov (diff-dom-text (map-keys dom0) dom0 (js/jsrealm-dom r1) (map)))
+                   (has-dom-upd (fx> (len (map-keys tx-ov)) 0))
+                   (ops-raw (match (get-or (js/jsrealm-vars r1) " __c2d_ops" (js/JStr "")) ((js/JStr s) s) (_ "")))
+                   (c2r (replay-c2d-ops (split-byte ops-raw 10) cmeta (map) 0 0 nil))
+                   (bufs (car c2r)) (did-draw (cdr c2r))
+                   (imgs (if did-draw (canvases-to-imgs (map-keys bufs) cmeta bufs (map)) (map)))
+                   (pg (we/web-render-page-nojs "http://127.0.0.1/" html extra-css imgs (map) "" vw vh dark
+                                                nil nil nil nil nil nil lims nil tx-ov nil ran nil 1))
+                   ((fb !u8-vec) (we/web-paint-page! (u8-vec-make (fx* (fx* bw bh) 4) 255) bw bh edq 0 pg nil nil nil nil nil nil)))
+              (make-nativev17frame fb bw bh ran did-draw has-dom-upd))))))))
