@@ -1,8 +1,7 @@
 ;;; lib/os_display.aln -- the desktop compositor model: surfaces, layers, stacking, geometry, reserved rectangles
 ;;;
-;;; Pure (--caps none --strict-types); imports strictly the Section 2.2 item 6 list (result, os_ui_access,
-;;; os_ui_caps, os_ui_profiles, mvc.display, browser.paint, browser.limits; errors use the os_sys registry tokens
-;;; without importing non-strict os_sys) (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 5.1-5.4, Appendices A, C).
+;;; Pure (--caps none --strict-types); imports strictly result, os_ui_access, os_ui_caps, os_ui_profiles and
+;;; os_ui_json_lite (zero image/font/browser parsers; errors use the os_sys registry tokens without importing non-strict os_sys) (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 5.1-5.4, Appendices A, C).
 ;;; Surface ids and stacking indices are never reused and checked against UI-MAX-ID; every change of geometry,
 ;;; stacking or mapping bumps geom_ep on the surface and all descendants; resizes advance configure_seq and bind
 ;;; pending configure dimensions; non-TCB surfaces use the 56-surface pool without TCB interference; commit steps
@@ -64,9 +63,7 @@
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
   (import os_ui_profiles :as prof)
-  (import mvc.display :as mdisp)
-  (import browser.paint :as paint)
-  (import browser.limits :as blim)
+  (import os_ui_json_lite :as json)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constants (Sections 4.1 and 5.1)
@@ -111,9 +108,9 @@
     (kind i64) (x i64) (y i64) (w i64) (h i64) (arg i64) (rgba i64) (text str))
 
   ;; A surface's current display copy: format, frame_seq, size, configure_seq, compact background, validated
-  ;; compact commands (browser.paint), unpacked integer-pixel draw commands, pixel bytes and clipped damage.
+  ;; compact commands, unpacked integer-pixel draw commands, pixel bytes and clipped damage.
   (struct UiFrame
-    (fmt i64) (frame-seq i64) (w i64) (h i64) (configure-seq i64) (bg i64) (cmds (list paint/DisplayCmd))
+    (fmt i64) (frame-seq i64) (w i64) (h i64) (configure-seq i64) (bg i64) (cmds (list UiDrawCmd))
     (draw-cmds (list UiDrawCmd)) (pixels str) (damage (vec i64)))
 
   ;; The display: screen geometry, display_epoch, never-reused surface/stack counters, live surfaces, dead
@@ -137,6 +134,9 @@
   ;; An os_sys registry error in its `CODE: detail` form.
   (def- err ((code str) (detail str)) -> str
     (cat code ": " detail))
+
+  ;; Shared typed Result error helpers (shrinks repeated inline cat/Err call sites in Wasm32).
+  (def- e-comp () -> (res/Result (vec any) str) (res/Err "ERR_COMPOSITOR: invalid"))
 
   ;; Map lookup with a default.
   (def- get-or ((m (map i64 i64)) (k i64) (d i64)) -> i64
@@ -790,149 +790,110 @@
                    (put (uidisplay-frames d) sid f) (uidisplay-pending-cfg d) (uidisplay-acked d)
                    (put (uidisplay-rates d) sid rate-hist))))
 
-  ;; Skip ASCII JSON whitespace in s starting at index i.
-  (def- jskip ((s str) (i i64)) -> i64
-    (if (and (fx< i (len s))
-             (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
-      (jskip s (fx+ i 1))
-      i))
+  ;; Extract strict fixnum in [lo, hi] from untrusted JSON value v, or nil.
+  (def- jv-i64 ((v any) (lo i64) (hi i64)) -> (? i64)
+    (if (and (fixnump v) (fx>= v lo) (fx<= v hi)) v nil))
 
-  ;; Scan a JSON string starting at opening quote index i, returning (unescaped-str . next-index).
-  (def- jstr ((s str) (i i64)) -> (pair str i64)
-    (jstr-loop s (fx+ i 1) (strbuf-new 32)))
+  ;; Extract strict fixnum in [lo, hi] at key k of JSON map m, or nil.
+  (def- jm-i64 ((m (map str any)) (k str) (lo i64) (hi i64)) -> (? i64)
+    (if (has m k) (jv-i64 (get m k) lo hi) nil))
 
-  ;; Hex digit value of ASCII byte b, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
-      ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
-      (t -1)))
+  ;; Extract strict fixnum in [lo, hi] at index i of JSON vec xs, or nil.
+  (def- jx-i64 ((xs (vec any)) (i i64) (lo i64) (hi i64)) -> (? i64)
+    (if (and (fx>= i 0) (fx< i (vec-len xs))) (jv-i64 (vec-ref xs i) lo hi) nil))
 
-  ;; Decode a 4-hex-digit \uXXXX escape at s[i..i+4) to its code point, or -1 if invalid.
-  (def- hex4 ((s str) (i i64)) -> i64
-    (if (fx> (fx+ i 4) (len s))
-      -1
-      (let ((a (hex-val (byte s i))) (b (hex-val (byte s (fx+ i 1))))
-            (c (hex-val (byte s (fx+ i 2)))) (d (hex-val (byte s (fx+ i 3)))))
-        (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0))
-          -1
-          (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d)))))))
+  ;; Extract Q4 rect [x y w h] starting at index 1 of command vec xs, or nil.
+  (def- jx-rect ((xs (vec any))) -> (? (vec i64))
+    (let ((x (jx-i64 xs 1 -536870912 536870911)) (y (jx-i64 xs 2 -536870912 536870911))
+          (w (jx-i64 xs 3 0 536870911)) (h (jx-i64 xs 4 0 536870911)))
+      (if (or (null x) (null y) (null w) (null h)) nil (vec x y w h))))
 
-  ;; Loop behind jstr (only called on raw JSON already strictly validated by mvc-display-decode-frame): decodes
-  ;; printable ASCII \u0020..\u007e identically to the JSON decoder so escaped keys/tags ("c", "pc", etc.) never
-  ;; diverge, mapping non-ASCII/control escapes to '?'.
-  (def- jstr-loop ((s str) (i i64) (sb !strbuf)) -> (pair str i64)
-    (cond
-      ((fx>= i (len s)) (cons (strbuf-to-str sb) i))
-      ((fx= (byte s i) 34) (cons (strbuf-to-str sb) (fx+ i 1)))
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) (len s)))
-       (let ((c (byte s (fx+ i 1))))
-         (cond
-           ((fx= c 117)
-            (let ((cp (hex4 s (fx+ i 2))))
-              (jstr-loop s (fx+ i 6)
-                         (strbuf-push-byte! sb (if (and (fx>= cp 32) (fx<= cp 126)) cp 63)))))
-           ((fx= c 110) (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb 10)))
-           ((fx= c 114) (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb 13)))
-           ((fx= c 116) (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb 9)))
-           ((fx= c 98) (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb 8)))
-           ((fx= c 102) (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb 12)))
-           (t (jstr-loop s (fx+ i 2) (strbuf-push-byte! sb c))))))
-      (t (jstr-loop s (fx+ i 1) (strbuf-push-byte! sb (byte s i))))))
+  ;; Build a validated UiDrawCmd from a parsed Q4 rect vector rc.
+  (def- mk-rect-cmd ((kind i64) (rc (vec i64)) (arg i64) (rgba i64)) -> UiDrawCmd
+    (make-uidrawcmd kind (fxshr (vec-ref rc 0) 4) (fxshr (vec-ref rc 1) 4)
+                    (fxshr (vec-ref rc 2) 4) (fxshr (vec-ref rc 3) 4) arg rgba ""))
 
-  ;; Scan a signed JSON integer starting at i, returning (val . next-index).
-  (def- jint ((s str) (i i64)) -> (pair i64 i64)
-    (let* ((j (jskip s i)) (neg (and (fx< j (len s)) (fx= (byte s j) 45))))
-      (jint-loop s (if neg (fx+ j 1) j) neg 0)))
-
-  ;; Loop behind jint.
-  (def- jint-loop ((s str) (i i64) (neg bool) (acc i64)) -> (pair i64 i64)
-    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-      (jint-loop s (fx+ i 1) neg (fx+ (fx* acc 10) (fx- (byte s i) 48)))
-      (cons (if neg (fx- 0 acc) acc) i)))
-
-  ;; Advance past separator comma/colon/whitespace.
-  (def- jsep ((s str) (i i64)) -> i64
-    (let ((j (jskip s i))) (if (and (fx< j (len s)) (or (fx= (byte s j) 44) (fx= (byte s j) 58))) (jskip s (fx+ j 1)) j)))
-
-  ;; Advance to the matching closing bracket ']' of a JSON array starting at i (after '[').
-  (def- jend-arr ((s str) (i i64) (depth i64)) -> i64
-    (cond
-      ((fx>= i (len s)) i)
-      ((fx= (byte s i) 34) (jend-arr s (cdr (jstr s i)) depth))
-      ((fx= (byte s i) 91) (jend-arr s (fx+ i 1) (fx+ depth 1)))
-      ((fx= (byte s i) 93) (if (fx<= depth 1) (fx+ i 1) (jend-arr s (fx+ i 1) (fx- depth 1))))
-      (t (jend-arr s (fx+ i 1) depth))))
-
-  ;; Find the '[' starting the top-level `"c":[...]` array in validated compact JSON s, or -1.
-  (def- find-c-arr ((s str) (i i64) (depth i64)) -> i64
-    (cond
-      ((fx>= i (len s)) -1)
-      ((fx= (byte s i) 123) (find-c-arr s (fx+ i 1) (fx+ depth 1)))
-      ((fx= (byte s i) 125) (find-c-arr s (fx+ i 1) (fx- depth 1)))
-      ((fx= (byte s i) 34)
-       (let* ((p (jstr s i)) (k (car p)) (nxt (jskip s (cdr p))))
-         (if (and (fx= depth 1) (equal k "c") (fx< nxt (len s)) (fx= (byte s nxt) 58))
-           (jskip s (fx+ nxt 1))
-           (find-c-arr s nxt depth))))
-      (t (find-c-arr s (fx+ i 1) depth))))
-
-  ;; Parse one validated compact command array starting at '[' into (optional UiDrawCmd . next-index).
-  (def- parse-one-cmd ((s str) (i i64)) -> (pair (? UiDrawCmd) i64)
-    (let* ((end (jend-arr s (fx+ i 1) 1)) (j (jskip s (fx+ i 1))))
-      (if (or (fx>= j (len s)) (not (fx= (byte s j) 34)))
-        (cons nil end)
-        (let* ((tp (jstr s j)) (tag (car tp)) (p1 (jsep s (cdr tp))))
+  ;; Validate and decode one compact command JSON vector el; returns Ok [opt-cmd depth txt-used] or Err.
+  (def- decode-one-cmd ((el (vec any)) (mh i64) (depth i64) (tu i64)) -> (res/Result (vec any) str)
+    (let ((n (vec-len el)))
+      (if (or (fx< n 1) (not (stringp (vec-ref el 0))))
+        (e-comp)
+        (let ((tag (vec-ref el 0)))
           (cond
-            ((or (equal tag "r") (equal tag "rr"))
-             (let* ((px (jint s p1)) (py (jint s (jsep s (cdr px)))) (pw (jint s (jsep s (cdr py))))
-                    (ph (jint s (jsep s (cdr pw))))
-                    (p5 (jint s (jsep s (cdr ph))))
-                    (pr (if (equal tag "rr") (jint s (jsep s (cdr p5))) p5))
-                    (rad (if (equal tag "rr") (fxshr (car p5) 4) 0)))
-               (cons (make-uidrawcmd (CMD-FILL-RECT) (fxshr (car px) 4) (fxshr (car py) 4)
-                                     (fxshr (car pw) 4) (fxshr (car ph) 4) rad (car pr) "") end)))
-            ((equal tag "s")
-             (let* ((px (jint s p1)) (py (jint s (jsep s (cdr px)))) (pw (jint s (jsep s (cdr py))))
-                    (ph (jint s (jsep s (cdr pw)))) (pbw (jint s (jsep s (cdr ph)))) (pc (jint s (jsep s (cdr pbw)))))
-               (cons (make-uidrawcmd (CMD-STROKE-RECT) (fxshr (car px) 4) (fxshr (car py) 4)
-                                     (fxshr (car pw) 4) (fxshr (car ph) 4) (max-i 1 (fxshr (car pbw) 4)) (car pc) "")
-                     end)))
-            ((equal tag "t")
-             (let* ((px (jint s p1)) (py (jint s (jsep s (cdr px)))) (pfs (jint s (jsep s (cdr py))))
-                    (pc (jint s (jsep s (cdr pfs)))) (pt (jstr s (jsep s (cdr pc)))))
-               (cons (make-uidrawcmd (CMD-DRAW-TEXT) (fxshr (car px) 4) (fxshr (car py) 4) 0 0
-                                     (fxshr (car pfs) 4) (car pc) (car pt)) end)))
-            ((equal tag "pc")
-             (let* ((px (jint s p1)) (py (jint s (jsep s (cdr px)))) (pw (jint s (jsep s (cdr py))))
-                    (ph (jint s (jsep s (cdr pw)))))
-               (cons (make-uidrawcmd (CMD-PUSH-CLIP) (fxshr (car px) 4) (fxshr (car py) 4)
-                                     (fxshr (car pw) 4) (fxshr (car ph) 4) 0 0 "") end)))
             ((equal tag "pp")
-             (cons (make-uidrawcmd (CMD-POP-CLIP) 0 0 0 0 0 0 "") end))
-            (t (cons nil end)))))))
+             (if (or (not (fx= n 1)) (fx<= depth 1)) (e-comp)
+               (res/Ok (vec (make-uidrawcmd (CMD-POP-CLIP) 0 0 0 0 0 0 "") (fx- depth 1) tu))))
+            ((equal tag "t")
+             (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
+                   (fs (jx-i64 el 3 16 4096)) (c (jx-i64 el 4 0 4294967295))
+                   (tv (if (and (fx= n 6) (stringp (vec-ref el 5))) (vec-ref el 5) nil)))
+               (cond
+                 ((or (null x) (null y) (null fs) (null c) (null tv)) (e-comp))
+                 ((or (fx> (len tv) 128) (fx> (fx+ tu (len tv)) 1024) (fx>= (bytes-find-byte tv 0 0) 0))
+                  (res/Err "ERR_LIMIT: DrawText budget"))
+                 (t (res/Ok (vec (make-uidrawcmd (CMD-DRAW-TEXT) (fxshr x 4) (fxshr y 4) 0 0 (fxshr fs 4) c tv)
+                                 depth (fx+ tu (len tv))))))))
+            (t
+             (let ((rc (if (fx>= n 5) (jx-rect el) nil)))
+               (cond
+                 ((null rc) (e-comp))
+                 ((equal tag "pc")
+                  (if (or (not (fx= n 5)) (fx>= depth 128)) (e-comp)
+                    (res/Ok (vec (mk-rect-cmd (CMD-PUSH-CLIP) rc 0 0) (fx+ depth 1) tu))))
+                 ((equal tag "r")
+                  (let ((c (jx-i64 el 5 0 4294967295)))
+                    (if (or (not (fx= n 6)) (null c)) (e-comp)
+                      (res/Ok (vec (mk-rect-cmd (CMD-FILL-RECT) rc 0 c) depth tu)))))
+                 ((equal tag "h")
+                  (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
+                    (if (or (not (fx= n 7)) (null nid) (null tid)) (e-comp) (res/Ok (vec nil depth tu)))))
+                 ((or (equal tag "rr") (equal tag "s"))
+                  (let* ((is-rr (equal tag "rr"))
+                         (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
+                    (if (or (not (fx= n 7)) (null a) (null c)) (e-comp)
+                      (res/Ok (vec (mk-rect-cmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT)) rc
+                                                (if is-rr (fxshr a 4) (max-i 1 (fxshr a 4))) c) depth tu)))))
+                 (t (e-comp))))))))))
 
-  ;; Parse every command in the validated compact JSON `"c":[...]` array into a list of UiDrawCmd.
-  (def- parse-cmd-list ((s str) (i i64) (acc (list UiDrawCmd))) -> (list UiDrawCmd)
-    (let ((j (jskip s i)))
-      (cond
-        ((or (fx>= j (len s)) (fx= (byte s j) 93)) (reverse acc))
-        ((fx= (byte s j) 44) (parse-cmd-list s (fx+ j 1) acc))
-        ((fx= (byte s j) 91)
-         (let* ((res (parse-one-cmd s j)) (c (car res)))
-           (parse-cmd-list s (cdr res) (if (null c) acc (cons c acc)))))
-        (t (reverse acc)))))
+  ;; Validate and convert compact command vector cs into a list of UiDrawCmd.
+  (def- decode-cmds-loop ((cs (vec any)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list UiDrawCmd)))
+    -> (res/Result (list UiDrawCmd) str)
+    (if (fx>= i (vec-len cs))
+      (if (fx= depth 1) (res/Ok (reverse acc)) (res/Err "ERR_COMPOSITOR: unbalanced clip"))
+      (let ((el (vec-ref cs i)))
+        (if (not (vecp el))
+          (res/Err "ERR_COMPOSITOR: cmd not array")
+          (let ((r (decode-one-cmd el mh depth tu)))
+            (if (res/err-p r)
+              (res/Err (res/err-err r))
+              (let* ((v (res/ok-val r)) (c (vec-ref v 0)))
+                (decode-cmds-loop cs (fx+ i 1) mh (vec-ref v 1) (vec-ref v 2)
+                                  (if (null c) acc (cons c acc))))))))))
 
-  ;; Unpack draw commands from validated compact frame JSON s (returns nil if `"c"` is empty).
-  (def- scan-compact-cmds ((s str)) -> (list UiDrawCmd)
-    (let ((at (find-c-arr s 0 0)))
-      (if (and (fx>= at 0) (fx< at (len s)) (fx= (byte s at) 91))
-        (parse-cmd-list s (fx+ at 1) nil)
-        nil)))
+  ;; Strict CompactDisplayFrame decoder + validator over shared pure os_ui_json_lite.
+  (def- decode-compact-frame ((raw str) (max-w i64) (max-h i64)) -> (res/Result (vec any) str)
+    (let ((n (len raw)))
+      (if (or (fx< n 2) (fx> n (UI-COMPACT-MAX-BYTES)) (fx>= (bytes-find-byte raw 0 0) 0))
+        (res/Err "ERR_FRAME_TOO_LARGE: compact frame")
+        (let ((pr (json/parse-unique-capped raw 8)))
+          (if (or (not (car pr)) (not (mapp (cdr pr))))
+            (e-comp)
+            (let* ((obj (cdr pr))
+                   (ver (jm-i64 obj "v" 1 1)) (seq (jm-i64 obj "seq" 1 4503599627370495))
+                   (w (jm-i64 obj "w" 1 max-w)) (h (jm-i64 obj "h" 1 max-h))
+                   (bg (jm-i64 obj "bg" 0 4294967295)) (mh (jm-i64 obj "mh" 0 47))
+                   (cs (if (has obj "c") (get obj "c") nil)))
+              (cond
+                ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
+                     (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (len (map-keys obj)) 7)))
+                 (e-comp))
+                ((fx> (fx* w h) 8294400) (res/Err "ERR_LIMIT: viewport"))
+                (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
+                     (if (res/err-p cr) (res/Err (res/err-err cr))
+                       (res/Ok (vec seq w h bg (res/ok-val cr)))))))))))))
 
   ;; Commit an inline compact frame raw (FMT-COMPACT) to surface sid for owner (dom, gen): enforces Section 5.3
-  ;; pipeline precedence (binding, pre-decode byte bound, rate, decode/validate via mvc-display-decode-frame,
+  ;; pipeline precedence (binding, pre-decode byte bound, rate, single-pass strict decode/validate,
   ;; embedded sequence/size binding, publication).
   (def os-display-commit-compact ((d UiDisplay) (sid i64) (dom i64) (gen i64) (frame-seq i64) (raw str)
                                   (now-us i64)) -> (res/Result UiDisplay str)
@@ -945,19 +906,16 @@
             (let ((rr (check-rate d sid now-us)))
               (if (res/err-p rr)
                 (res/Err (res/err-err rr))
-                (let ((fr (mdisp/mvc-display-decode-frame raw (str dom) gen (blim/browser-default-limits)
-                                                          (vec-ref b 1) (vec-ref b 2))))
+                (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
                   (if (res/err-p fr)
                     (res/Err (os-display-map-decoder-error (res/err-err fr)))
                     (let ((f (res/ok-val fr)))
-                      (if (and (fx= (mdisp/compactframeout-frame-seq f) frame-seq)
-                               (fx= (mdisp/compactframeout-w-px f) (vec-ref b 1))
-                               (fx= (mdisp/compactframeout-h-px f) (vec-ref b 2)))
+                      (if (and (fx= (vec-ref f 0) frame-seq)
+                               (fx= (vec-ref f 1) (vec-ref b 1))
+                               (fx= (vec-ref f 2) (vec-ref b 2)))
                         (res/Ok (publish d sid
                                          (make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
-                                                       (vec-ref b 0) (mdisp/compactframeout-bg-rgba f)
-                                                       (paint/validatedframe-cmds (mdisp/compactframeout-validated f))
-                                                       (scan-compact-cmds raw) "" (vec))
+                                                       (vec-ref b 0) (vec-ref f 3) nil (vec-ref f 4) "" (vec))
                                          (res/ok-val rr)))
                         (res/Err (err "ERR_ARG" "frame sequence or size differs from the acknowledged configure")))))))))))))
 
@@ -1094,23 +1052,21 @@
   (def os-display-paint-at ((sc UiScene) (x i64) (y i64)) -> (? UiPaint)
     (if (or (fx< x 0) (fx< y (uiscene-strip-h sc)) (fx>= x (uiscene-screen-w sc)) (fx>= y (uiscene-screen-h sc)))
       nil
-      (paint-loop (reverse (uiscene-paints sc)) x y)))
+      (paint-loop (uiscene-paints sc) x y nil)))
 
-  ;; First painted rectangle of ps (top to bottom) containing (x, y), else nil.
-  (def- paint-loop ((ps (list UiPaint)) (x i64) (y i64)) -> (? UiPaint)
-    (cond
-      ((null ps) nil)
-      ((let ((p (car ps)))
-         (and (fx>= x (uipaint-x p)) (fx< x (fx+ (uipaint-x p) (uipaint-w p)))
-              (fx>= y (uipaint-y p)) (fx< y (fx+ (uipaint-y p) (uipaint-h p)))))
-       (car ps))
-      (t (paint-loop (cdr ps) x y))))
+  ;; Walk painted rectangles ps bottom-to-top keeping the topmost (last) rectangle containing (x, y) (zero alloc).
+  (def- paint-loop ((ps (list UiPaint)) (x i64) (y i64) (best (? UiPaint))) -> (? UiPaint)
+    (if (null ps)
+      best
+      (let* ((p (car ps))
+             (hit (and (fx>= x (uipaint-x p)) (fx< x (fx+ (uipaint-x p) (uipaint-w p)))
+                       (fx>= y (uipaint-y p)) (fx< y (fx+ (uipaint-y p) (uipaint-h p))))))
+        (paint-loop (cdr ps) x y (if hit p best)))))
 
   ;; The topmost painted surface at pixel (x, y), or 0 for the TCB (strip, background, off screen).
   (def os-display-owner-at ((sc UiScene) (x i64) (y i64)) -> i64
-    (if (or (fx< x 0) (fx< y (uiscene-strip-h sc)) (fx>= x (uiscene-screen-w sc)) (fx>= y (uiscene-screen-h sc)))
-      0
-      (owner-loop (reverse (uiscene-paints sc)) x y 0)))
+    (let ((p (os-display-paint-at sc x y)))
+      (if (null p) 0 (uipaint-surface-id p))))
 
   ;; First painted surface of ps (top to bottom) containing (x, y) skipping skip-sid (0 = skip none), else 0.
   (def- owner-loop ((ps (list UiPaint)) (x i64) (y i64) (skip-sid i64)) -> i64
