@@ -94,7 +94,7 @@ The shared LLVM C++ wasm32 bundle (`cpp_matched.cc` containing all 6 comparator 
 
 Measured on an **Apple M4 Pro (Virtual)** macOS 27.0 arm64 VM (Apple clang 21.0.0, `fused` profile, 48 kHz / 128 frames, 0-ULP across 512 frames vs `audio_rt.sched` & C++; `results_mac_a64.json`). Because this run executed inside a virtualized Apple Silicon guest under moderate host load, treat these numbers as a baseline snapshot rather than bare-metal quiet headlines.
 
-- **Boundary & cohort caveat (important):** Alien arms time the **full public `_process` ABI** (slab validation, ring drain, planar I/O copies, and W1 crossfade history), matched C++ arms time **bare DSP kernels only**, and **JUCE 8.0.6 (`Apple Accelerate vDSP`) belongs to the separate product-library cohort** (static library calls, not identical algorithm/ABI). The direct NEON arm uses the initial stack-evaluation code generator prior to linear-scan NEON register allocation.
+- **Boundary & cohort caveat (important):** Alien arms time the **full public `_process` ABI** (slab validation, ring drain, planar I/O copies, and W1 crossfade history), matched C++ arms time **bare DSP kernels only**, and **JUCE 8.0.6 (`Apple Accelerate vDSP`) belongs to the separate product-library cohort** (static library calls, not identical algorithm/ABI). The direct NEON arm uses structured linear-scan register allocation (`audio_rt.a64_regalloc`), pure-NEON `safe32` with pinned `v30`/`v31`, `fmov #imm8` splats, `bit`/`bif` selects, Sethi-Ullman select ordering, and `denan` CSE.
 
 ### Platform Certification Status
 
@@ -108,32 +108,32 @@ Measured on an **Apple M4 Pro (Virtual)** macOS 27.0 arm64 VM (Apple clang 21.0.
 
 - **W1 (`biquad8`)**
   - Alien C11 (`-O2 -ffreestanding`, full ABI + W1 history): `1.36 us` (`1,961.7x` RT)
-  - C++ matched scalar (`-O3`, bare DSP): `1.38 us` (`1,939.4x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `1.30 us` (`2,056.2x` RT)
+  - Alien direct NEON Mach-O (`17,624 B`, full ABI + W1 history): `1.95 us` (`1,365.3x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `1.25 us` (`2,133.3x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `1.20 us` (`2,216.5x` RT)
   - JUCE 8.0.6 (`juce::dsp::IIR::Filter`, product cohort): `3.59 us` (`742.0x` RT)
-  - Alien direct NEON Mach-O (`31,512 B`, pre-regalloc baseline): `15.52 us` (`171.9x` RT)
 - **W2 (`svf16`)**
   - Alien C11 (`-O2 -ffreestanding`, full ABI): `0.83 us` (`3,220.1x` RT)
+  - Alien direct NEON Mach-O (`8,848 B`, full ABI): `0.98 us` (`2,709.0x` RT)
   - C++ matched `<arm_neon.h>` (`-O3`, bare DSP): `0.78 us` (`3,413.3x` RT)
   - C++ matched scalar (`-O3`, bare DSP): `1.33 us` (`2,007.8x` RT)
   - C++ `-ffast-math` (separate cohort, bare DSP): `0.75 us` (`3,555.6x` RT)
   - JUCE 8.0.6 (`juce::dsp::StateVariableTPTFilter`, product cohort): `2.06 us` (`1,292.9x` RT)
-  - Alien direct NEON Mach-O (`13,584 B`, pre-regalloc baseline): `4.23 us` (`629.8x` RT)
 - **W3 (`synth64`)**
   - Alien C11 (`-O2 -ffreestanding`, full ABI): `17.25 us` (`154.6x` RT)
-  - C++ matched `<arm_neon.h>` (`-O3`, bare DSP): `16.63 us` (`160.4x` RT)
-  - C++ matched scalar (`-O3`, bare DSP): `21.94 us` (`121.6x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `13.75 us` (`193.9x` RT)
+  - Alien direct NEON Mach-O (`15,296 B`, full ABI): `27.00 us` (`98.8x` RT)
+  - C++ matched `<arm_neon.h>` (`-O3`, bare DSP): `15.94 us` (`167.3x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `21.00 us` (`127.0x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `13.00 us` (`205.1x` RT)
   - JUCE 8.0.6 (`ADSR` + PolyBLEP + SVF, product cohort): `17.38 us` (`153.5x` RT)
-  - Alien direct NEON Mach-O (`22,960 B`, pre-regalloc baseline): `141.94 us` (`18.8x` RT)
 - **W5 (`reverb`, JUCE product baseline)**
   - JUCE 8.0.6 (`juce::dsp::Reverb`, product cohort): `2.19 us` (`1,219.0x` RT)
 - **W6 (`comp_lim`)**
   - Alien C11 (`-O2 -ffreestanding`, full ABI): `3.08 us` (`866.3x` RT)
-  - C++ matched scalar (`-O3`, bare DSP): `2.83 us` (`942.9x` RT)
+  - Alien direct NEON Mach-O (`11,680 B`, full ABI): `3.64 us` (`732.5x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `2.88 us` (`927.5x` RT)
   - C++ `-ffast-math` (separate cohort, bare DSP): `1.59 us` (`1,673.2x` RT)
   - JUCE 8.0.6 (`Compressor` + `Limiter`, product cohort): `4.75 us` (`561.4x` RT)
-  - Alien direct NEON Mach-O (`18,624 B`, pre-regalloc baseline): `21.94 us` (`121.6x` RT)
 
 ## Reproducing
 
