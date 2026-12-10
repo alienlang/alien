@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/capstone/run_bench.aln -- AlienOS Capstone 4-vCPU KVM benchmark runner (CAP-B1..CAP-B4).
 ;;; Runs pinned 4-vCPU KVM measurements on clean release unified.elf (CAP-B1, CAP-B2, CAP-B4 E2E V2.1)
-;;; and unified_test.elf (CAP-B3, CAP-B4 in-kernel Ring-0 leaf micro-benchmarks v21_w2_105), with
-;;; --scanout-ppm disabled during timed iterations, plus a separate post-run validation pass verifying
-;;; V1, V2.1 first-boot (reboot=0), and V2.1 steady-state S6 (reboot=1) scanout PPMs, Region-3
-;;; AlienFS/AOSKBLK1 integrity, and zero-plaintext 1,022-page (3.99 MiB) Region-3 scans.
+;;; and unified_test.elf (CAP-B3, CAP-B4 in-kernel Ring-0 leaf primitives v21_w2_105, and CAP-B4 true
+;;; Ring-3 SYS_KEYSTORE_OP SYSCALL+copyout round-trip v21_b4_ring3), with --scanout-ppm disabled during
+;;; timed iterations, plus a separate post-run validation pass verifying V1, V2.1 first-boot (reboot=0),
+;;; and V2.1 steady-state S6 (reboot=1) scanout PPMs, Region-3 AlienFS/AOSKBLK1 integrity, and
+;;; zero-plaintext 1,022-page (3.99 MiB) Region-3 scans.
 ;;; Enforces 1-minute host loadavg <= 4.0 by default unless --allow-noisy is passed.
 ;;; Usage from repo root:
 ;;;   build/alien-run --lib-dir lib bench/alien_os/capstone/run_bench.aln
@@ -275,13 +276,14 @@
          (rem (fx- cyc (fx* q tsc-khz))))
     (fx+ (fx* q 1000) (fx/ (fx+ (fx* rem 1000) (fx/ tsc-khz 2)) tsc-khz))))
 
-;; Parse and validate CAP_B1_GUEST, CAP_B2_GUEST, CAP_TSC_SKEW, and cap_b1_wall_us from one run.
+;; Parse and validate CAP_B1_GUEST, CAP_B2_GUEST, CAP_TSC_SKEW (max_us + rtt_us), and cap_b1_wall_us from one run.
 (def- parse-b1b2-metrics ((out str) (err str) (label str)) -> map
   (let* ((b1-wall (parse-kv err "cap_b1_wall_us"))
          (b1-line (line-with out "CAP_B1_GUEST"))
          (b2-line (line-with out "CAP_B2_GUEST"))
          (sk-line (line-with out "CAP_TSC_SKEW"))
          (sk-us (parse-kv sk-line "max_us"))
+         (sk-rtt (parse-kv sk-line "rtt_us"))
          (s1-us (parse-kv b1-line "stage1_us"))
          (sp-us (parse-kv b1-line "spawn_us"))
          (ff-us (parse-kv b1-line "first_flush_us"))
@@ -289,11 +291,12 @@
          (ov-ns (parse-kv b2-line "overlay_ns"))
          (cf-ns (parse-kv b2-line "confirm_ns"))
          (en-ns (parse-kv b2-line "end_ns")))
-    (if (not (and (fx>= sk-us 0) (fx> b1-wall 0) (fx> s1-us 0) (fx> sp-us 0) (fx> ff-us 0)
+    (if (not (and (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> b1-wall 0) (fx> s1-us 0) (fx> sp-us 0) (fx> ff-us 0)
                   (fx<= (fx+ s1-us sp-us) ff-us)
                   (fx> st-ns 0) (fx> ov-ns st-ns) (fx> cf-ns ov-ns) (fx> en-ns cf-ns)))
       (error (cat label " invalid timing lines: wall=" (str b1-wall) " s1=" (str s1-us)
-                  " sp=" (str sp-us) " ff=" (str ff-us) " sk=" (str sk-us) " out=" (s/trim out)))
+                  " sp=" (str sp-us) " ff=" (str ff-us) " sk=" (str sk-us) " rtt=" (str sk-rtt)
+                  " out=" (s/trim out)))
       (let* ((tot-ns (fx- en-ns st-ns))
              (exp-ns (fx- cf-ns ov-ns))
              (excl-ns (fx- tot-ns exp-ns)))
@@ -306,7 +309,8 @@
                "total_us" (fx/ tot-ns 1000)
                "exposure_us" (fx/ exp-ns 1000)
                "excl_us" (fx/ excl-ns 1000)
-               "tsc_skew_us" sk-us))))))
+               "tsc_skew_us" sk-us
+               "tsc_rtt_us" sk-rtt))))))
 
 ;; Standard vertical-slice KVM invocation arguments shared by V1 and V2.1 runs.
 (def- slice-base-args ((work str) (disk str) (pin str)) -> (list str)
@@ -378,13 +382,14 @@
          (b3-line (line-with out "CAP_B3_GUEST"))
          (sk-line (line-with out "CAP_TSC_SKEW"))
          (sk-us (parse-kv sk-line "max_us"))
+         (sk-rtt (parse-kv sk-line "rtt_us"))
          (pf-vec (parse-kv b3-line "pf_vec"))
          (rec-us (parse-kv b3-line "recovery_us"))
          (rec-ns (parse-kv b3-line "recovery_ns"))
          (g1 (parse-kv b3-line "g1"))
          (g2 (parse-kv b3-line "g2")))
-    (if (and (fx= (at r 0) 0) (fx= pf-vec 14) (fx>= sk-us 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0))
-      (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns "tsc_skew_us" sk-us "aborts" aborts)
+    (if (and (fx= (at r 0) 0) (fx= pf-vec 14) (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0))
+      (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns "tsc_skew_us" sk-us "tsc_rtt_us" sk-rtt "aborts" aborts)
       (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
         (progn
           (print-err (cat "  [noisy-abort] CAP-B3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
@@ -515,6 +520,51 @@
            "seal_4k_us" (cycles-to-us seal tsc-khz)
            "fresh_commit_us" (cycles-to-us fresh tsc-khz)))))
 
+;; Execute one pinned 4-vCPU CAP-B4 true Ring-3 SYS_KEYSTORE_OP round-trip micro-benchmark (v21_b4_ring3).
+(def- run-b4-ring3-once ((work str) (golden-test str) (pin str) (tsc-khz i64)
+                         (allow-noisy bool) (tries i64) (aborts i64)) -> map (!fs-ro !fs !exec !io)
+  (let* ((disk (cat work "/iter_v21_r3.img"))
+         (tpm (cat work "/iter_v21_r3.tpm"))
+         (_ (copy-file golden-test disk))
+         (_ (rm-tpm tpm))
+         (r (sh/exec-timeout 60 nil
+              (list (cat work "/kvm_unified")
+                    "--kernel" (cat work "/unified_test.elf")
+                    "--disk" disk
+                    "--cpus" "4"
+                    "--pin" pin
+                    "--timeout" "30"
+                    "--capstone"
+                    "--tpm-file" tpm
+                    "--tpm-seed" (v21-seed-hex)
+                    "--capstone-test" "v21_b4_ring3"
+                    "--script-text" "x") ""))
+         (out (at r 1))
+         (err (at r 2))
+         (c-line (line-with out "CAP_B4_RING3_CYCLES"))
+         (sk-line (line-with out "CAP_TSC_SKEW"))
+         (sk-us (parse-kv sk-line "max_us"))
+         (sk-rtt (parse-kv sk-line "rtt_us"))
+         (ctr (parse-kv c-line "ctr_read"))
+         (seal (parse-kv c-line "seal_4k")))
+    (if (and (fx= (at r 0) 0)
+             (has-sub out "CAPSTONE_V21_TEST PASS cap_b4_ring3_bench")
+             (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> ctr 0) (fx> seal 0))
+      (map "r3_ctr_cyc" ctr
+           "r3_seal_cyc" seal
+           "r3_ctr_ns" (cycles-to-ns ctr tsc-khz)
+           "r3_seal_us" (cycles-to-us seal tsc-khz)
+           "tsc_skew_us" sk-us
+           "tsc_rtt_us" sk-rtt
+           "aborts" aborts)
+      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+        (progn
+          (print-err (cat "  [noisy-abort] CAP-B4 Ring-3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+          (run-b4-ring3-once work golden-test pin tsc-khz allow-noisy (fx+ tries 1) (fx+ aborts 1)))
+        (error (cat "CAP-B4 Ring-3 SYS_KEYSTORE_OP run failed: rc=" (str (at r 0))
+                    " ctr=" (str ctr) " seal=" (str seal) " sk=" (str sk-us)
+                    " out=" (s/trim out) " err=" (s/trim err)))))))
+
 ;; Append sample value v to list stored under key in map m.
 (def- add-sample ((m map) (key str) (v i64)) -> map
   (put m key (cons v (get-or m key nil))))
@@ -524,26 +574,29 @@
   (let ((m1 (put m "noisy_aborts" (fx+ (get-or m "noisy_aborts" 0) n))))
     (put m1 suite-key (fx+ (get-or m1 suite-key 0) n))))
 
-;; Record all 7 boot+slice metrics, global+per-suite tsc_skew_us, and noisy abort count from sample s.
+;; Record all 7 boot+slice metrics, global+per-suite tsc_skew_us/rtt_us, and noisy abort count from sample s.
 (def- record-slice-sample ((m map) (pfx str) (abort-key str) (s map)) -> map
-  (let ((m1 (add-abort m abort-key (get-or s "aborts" 0))))
+  (let* ((m1 (add-abort m abort-key (get-or s "aborts" 0)))
+         (m2 (add-sample
+               (add-sample
+                 (add-sample
+                   (add-sample
+                     (add-sample
+                       (add-sample
+                         (add-sample m1 (cat pfx "wall_us") (get s "wall_us"))
+                         (cat pfx "stage1_us") (get s "stage1_us"))
+                       (cat pfx "spawn_us") (get s "spawn_us"))
+                     (cat pfx "first_flush_us") (get s "first_flush_us"))
+                   (cat pfx "total_us") (get s "total_us"))
+                 (cat pfx "exposure_us") (get s "exposure_us"))
+               (cat pfx "excl_us") (get s "excl_us"))))
     (add-sample
       (add-sample
         (add-sample
-          (add-sample
-            (add-sample
-              (add-sample
-                (add-sample
-                  (add-sample
-                    (add-sample m1 (cat pfx "wall_us") (get s "wall_us"))
-                    (cat pfx "stage1_us") (get s "stage1_us"))
-                  (cat pfx "spawn_us") (get s "spawn_us"))
-                (cat pfx "first_flush_us") (get s "first_flush_us"))
-              (cat pfx "total_us") (get s "total_us"))
-            (cat pfx "exposure_us") (get s "exposure_us"))
-          (cat pfx "excl_us") (get s "excl_us"))
-        (cat pfx "tsc_skew_us") (get s "tsc_skew_us"))
-      "tsc_skew_us" (get s "tsc_skew_us"))))
+          (add-sample m2 (cat pfx "tsc_skew_us") (get s "tsc_skew_us"))
+          "tsc_skew_us" (get s "tsc_skew_us"))
+        (cat pfx "tsc_rtt_us") (get s "tsc_rtt_us"))
+      "tsc_rtt_us" (get s "tsc_rtt_us"))))
 
 ;; Run n warmup iterations of CAP-B1/B2, accumulating any noisy preemption aborts into m.
 (def- warmup-b1b2 ((m map) (work str) (golden str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
@@ -580,10 +633,14 @@
       (timed-b3
         (add-sample
           (add-sample
-            (add-sample (add-sample m1 "b3_recovery_us" (get s "b3_recovery_us"))
-                        "b3_recovery_ns" (get s "b3_recovery_ns"))
-            "b3_tsc_skew_us" (get s "tsc_skew_us"))
-          "tsc_skew_us" (get s "tsc_skew_us"))
+            (add-sample
+              (add-sample
+                (add-sample (add-sample m1 "b3_recovery_us" (get s "b3_recovery_us"))
+                            "b3_recovery_ns" (get s "b3_recovery_ns"))
+                "b3_tsc_skew_us" (get s "tsc_skew_us"))
+              "tsc_skew_us" (get s "tsc_skew_us"))
+            "b3_tsc_rtt_us" (get s "tsc_rtt_us"))
+          "tsc_rtt_us" (get s "tsc_rtt_us"))
         work golden pin an (fx+ k 1) n))))
 
 ;; Run n warmup iterations of CAP-B4 steady-state S6 cold reboot, accumulating any noisy aborts into m.
@@ -649,6 +706,41 @@
             "b4_seal_us" (get s "seal_4k_us"))
           "b4_fresh_us" (get s "fresh_commit_us"))
         work g-test pin tsc-khz (fx+ k 1) n))))
+
+;; Run n warmup iterations of CAP-B4 true Ring-3 SYS_KEYSTORE_OP round-trip, tracking noisy aborts.
+(def- warmup-b4-ring3 ((m map) (work str) (g-test str) (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (let ((s (progn
+               (print-err (cat "  warmup CAP-B4 Ring3 " (str (fx+ k 1)) "/" (str n)))
+               (run-b4-ring3-once work g-test pin tsc-khz an 0 0))))
+      (warmup-b4-ring3 (add-abort m "ab_b4_ring3_warmup" (get-or s "aborts" 0))
+                       work g-test pin tsc-khz an (fx+ k 1) n))))
+
+;; Run n timed iterations of CAP-B4 true Ring-3 SYS_KEYSTORE_OP round-trip and accumulate samples.
+(def- timed-b4-ring3 ((m map) (work str) (g-test str) (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (let* ((s (run-b4-ring3-once work g-test pin tsc-khz an 0 0))
+           (m1 (add-abort m "ab_b4_ring3_timed" (get-or s "aborts" 0))))
+      (print-err (cat "  timed  CAP-B4 Ring3 " (str (fx+ k 1)) "/" (str n)
+                      " r3_ctr=" (str (get s "r3_ctr_cyc"))
+                      " r3_seal=" (str (get s "r3_seal_cyc"))))
+      (timed-b4-ring3
+        (add-sample
+          (add-sample
+            (add-sample
+              (add-sample
+                (add-sample
+                  (add-sample
+                    (add-sample
+                      (add-sample m1 "b4_r3_ctr_cyc" (get s "r3_ctr_cyc"))
+                      "b4_r3_seal_cyc" (get s "r3_seal_cyc"))
+                    "b4_r3_ctr_ns" (get s "r3_ctr_ns"))
+                  "b4_r3_seal_us" (get s "r3_seal_us"))
+                "r3_tsc_skew_us" (get s "tsc_skew_us"))
+              "tsc_skew_us" (get s "tsc_skew_us"))
+            "r3_tsc_rtt_us" (get s "tsc_rtt_us"))
+          "tsc_rtt_us" (get s "tsc_rtt_us"))
+        work g-test pin tsc-khz an (fx+ k 1) n))))
 
 ;; True when P6 320x200 RGB PPM byte string b has exact pixel (r,g,bl) at (x,y).
 (def- ppm-px-eq ((b str) (x i64) (y i64) (r i64) (g i64) (bl i64)) -> bool
@@ -963,22 +1055,32 @@
           (list "S6 slice excl. exposure" (get s6ex "median") (fmt-us (get s6ex "median"))
                 (cat (fmt-iqr-ms s6ex) ", p95 " (fmt-us (get s6ex "p95"))) (get pal "c3")))))
 
-;; Build CAP-B4 in-kernel Ring-0 leaf primitive rows (scaled in cycles, showing exact cycles + us/ns).
+;; Build CAP-B4 Ring-3 SYSCALL round-trip + Ring-0 leaf primitive rows (scaled in cycles, showing exact cycles + us/ns).
 (def- b4-comp-svg-rows ((st map) (medium str) (pal map)) -> (list (list any))
   (let ((fc (get st "b4_fresh_cyc"))
         (fu (get st "b4_fresh_us"))
+        (r3sc (get st "b4_r3_seal_cyc"))
+        (r3su (get st "b4_r3_seal_us"))
         (sc (get st "b4_seal_cyc"))
         (su (get st "b4_seal_us"))
+        (r3cc (get st "b4_r3_ctr_cyc"))
+        (r3cn (get st "b4_r3_ctr_ns"))
         (cc (get st "b4_ctr_cyc"))
         (cn (get st "b4_ctr_ns")))
     (list (list "TPM_H_FRESH 112B NV commit" (get fc "median") (fmt-us (get fu "median"))
-                (cat "CRB+fsync (" medium "), " (fmt-cyc (get fc "median")) ", p95 " (fmt-us (get fu "p95")))
+                (cat "Ring-0 CRB+fsync (" medium "), " (fmt-cyc (get fc "median")) ", p95 " (fmt-us (get fu "p95")))
                 (get pal "c1"))
-          (list "in-kernel aosk_seal_sector" (get sc "median") (fmt-us (get su "median"))
-                (cat "4032B-&gt;4096B GCM-SIV, " (fmt-cyc (get sc "median")) ", p95 " (fmt-us (get su "p95")))
+          (list "Ring-3 SEAL_BLOCK (4 KiB)" (get r3sc "median") (fmt-us (get r3su "median"))
+                (cat "SYSCALL+copyout, " (fmt-cyc (get r3sc "median")) ", p95 " (fmt-us (get r3su "p95")))
+                (get pal "c4"))
+          (list "Ring-0 aosk_seal_sector" (get sc "median") (fmt-us (get su "median"))
+                (cat "Direct GCM-SIV, " (fmt-cyc (get sc "median")) ", p95 " (fmt-us (get su "p95")))
                 (get pal "c2"))
-          (list "in-kernel COUNTER_READ" (get cc "median") (cat (str (get cn "median")) " ns")
-                (cat "no Ring-3 SYSCALL, " (fmt-cyc (get cc "median")) ", p95 " (str (get cn "p95")) " ns")
+          (list "Ring-3 COUNTER_READ" (get r3cc "median") (cat (str (get r3cn "median")) " ns")
+                (cat "SYSCALL+copyout, " (fmt-cyc (get r3cc "median")) ", p95 " (str (get r3cn "p95")) " ns")
+                (get pal "c4"))
+          (list "Ring-0 COUNTER_READ" (get cc "median") (cat (str (get cn "median")) " ns")
+                (cat "Direct leaf, " (fmt-cyc (get cc "median")) ", p95 " (str (get cn "p95")) " ns")
                 (get pal "c3")))))
 
 ;; Render the complete 386-viewBox / 390-width mobile-friendly SVG chart (light or dark).
@@ -1001,8 +1103,8 @@
                         "4-vCPU #PF, TLB shootdown, fpu_scrub, IPC" (b3-svg-rows st pal) pal))
          (p4 (svg-panel (car p3) (cdr p3) "CAP-B4: V2.1 E2E Feature Cost"
                         "vTPM CRB + AOSKBLK1 CoW (PQ_STAGE1=0)" (b4-e2e-svg-rows st pal) pal))
-         (p5 (svg-panel (car p4) (cdr p4) "CAP-B4: V2.1 Ring-0 Leaf Costs"
-                        (cat "In-kernel v21_w2_105, lfence+RDTSC (" (str iters) "x15)")
+         (p5 (svg-panel (car p4) (cdr p4) "CAP-B4: Ring-3 SYSCALL &amp; Ring-0"
+                        (cat "lfence+RDTSC (" (str iters) "x15 ops each)")
                         (b4-comp-svg-rows st medium pal) pal))
          (h (fx+ (cdr p5) 14)))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h) "\" width=\"390\" height=\""
@@ -1041,15 +1143,26 @@
        "b4_fresh_cyc" (stats (get m "b4_fresh_cyc"))
        "b4_ctr_ns" (stats (get m "b4_ctr_ns"))
        "b4_seal_us" (stats (get m "b4_seal_us"))
-       "b4_fresh_us" (stats (get m "b4_fresh_us"))))
+       "b4_fresh_us" (stats (get m "b4_fresh_us"))
+       "b4_r3_ctr_cyc" (stats (get m "b4_r3_ctr_cyc"))
+       "b4_r3_seal_cyc" (stats (get m "b4_r3_seal_cyc"))
+       "b4_r3_ctr_ns" (stats (get m "b4_r3_ctr_ns"))
+       "b4_r3_seal_us" (stats (get m "b4_r3_seal_us"))))
 
-;; Compute per-suite and overall max vCPU TSC skew map in microseconds.
+;; Compute per-suite and overall max vCPU TSC skew and min-RTT probe bounds in microseconds.
 (def- compute-skew-map ((m map)) -> map
   (map "all" (get (stats (get m "tsc_skew_us")) "max")
        "b1_b2" (get (stats (get m "v1_tsc_skew_us")) "max")
        "b3" (get (stats (get m "b3_tsc_skew_us")) "max")
        "b4_s6" (get (stats (get m "s6_tsc_skew_us")) "max")
-       "b4_s0" (get (stats (get m "s0_tsc_skew_us")) "max")))
+       "b4_s0" (get (stats (get m "s0_tsc_skew_us")) "max")
+       "b4_r3" (get (stats (get m "r3_tsc_skew_us")) "max")
+       "rtt_all" (get (stats (get m "tsc_rtt_us")) "max")
+       "rtt_b1_b2" (get (stats (get m "v1_tsc_rtt_us")) "max")
+       "rtt_b3" (get (stats (get m "b3_tsc_rtt_us")) "max")
+       "rtt_b4_s6" (get (stats (get m "s6_tsc_rtt_us")) "max")
+       "rtt_b4_s0" (get (stats (get m "s0_tsc_rtt_us")) "max")
+       "rtt_b4_r3" (get (stats (get m "r3_tsc_rtt_us")) "max")))
 
 ;; Build the per-suite noisy preemption aborts breakdown map across all stages.
 (def- build-aborts-by-suite ((m map)) -> map
@@ -1064,6 +1177,8 @@
        "cap_b4_s0_timed" (get-or m "ab_b4_s0_timed" 0)
        "cap_b4_comp_warmup" 0
        "cap_b4_comp_timed" 0
+       "cap_b4_ring3_warmup" (get-or m "ab_b4_ring3_warmup" 0)
+       "cap_b4_ring3_timed" (get-or m "ab_b4_ring3_timed" 0)
        "validation" (get-or m "ab_validation" 0)))
 
 ;; Build the structured JSON report map for CAP-B1..CAP-B4.
@@ -1079,6 +1194,7 @@
                      "clock_guest" "guest_clock_ns"
                      "kernel" "release_unified_elf"
                      "max_vcpu_tsc_skew_us" (get sk "b1_b2")
+                     "tsc_skew_rtt_us" (get sk "rtt_b1_b2")
                      "wall_us" (get st "v1_wall_us")
                      "guest_stage1_us" (get st "v1_stage1_us")
                      "guest_spawn_us" (get st "v1_spawn_us")
@@ -1090,22 +1206,25 @@
                      "observed_exposure_us" (get st "v1_exposure_us")
                      "elapsed_excl_exposure_us" (get st "v1_excl_us"))
        "cap_b3" (map "clock" "guest_clock_ns"
-                     "clock_note" "subtracts_sibling_vcpu_g_b3_pf_start_ns_from_bsp_clock_ns"
+                     "clock_note" "ap_fault_rdtsc_calibrated_to_bsp_via_min_rtt_offset_probe"
                      "max_vcpu_tsc_skew_us" (get sk "b3")
+                     "tsc_skew_rtt_us" (get sk "rtt_b3")
                      "kernel" "unified_test_elf_bench_b3"
                      "pf_vec" 14
                      "recovery_us" (get st "b3_recovery_us"))
        "cap_b4" (map "profile" "CAPSTONE-KVM-V21"
-                     "comparison_type" "end_to_end_feature_cost_vs_v1_plus_in_kernel_ring0_leaf_primitives"
+                     "comparison_type" "end_to_end_feature_cost_vs_v1_plus_ring3_syscall_and_ring0_leaf_primitives"
                      "pq_mode" "CAPSTONE_PQ_STAGE1=0"
                      "tpm_seed_deterministic" (json/json-true)
                      "fsync_medium" medium
                      "tsc_khz" tsc-khz
                      "kernel_e2e" "release_unified_elf_v21_vtpm"
                      "kernel_components" "unified_test_elf_v21_w2_105"
+                     "kernel_ring3_roundtrip" "unified_test_elf_v21_b4_ring3"
                      "e2e_steady_state_s6"
                      (map "state" "provisioned_S6_tpm_plus_gen1_encrypted_region3"
                           "max_vcpu_tsc_skew_us" (get sk "b4_s6")
+                          "tsc_skew_rtt_us" (get sk "rtt_b4_s6")
                           "v21_cold_boot_wall_us" (get st "s6_wall_us")
                           "v21_guest_stage1_us" (get st "s6_stage1_us")
                           "v21_guest_spawn_us" (get st "s6_spawn_us")
@@ -1116,6 +1235,7 @@
                      "e2e_first_boot_s0_s6"
                      (map "state" "fresh_S0_tpm_provisioning_plus_blank_region3_genesis"
                           "max_vcpu_tsc_skew_us" (get sk "b4_s0")
+                          "tsc_skew_rtt_us" (get sk "rtt_b4_s0")
                           "v21_cold_boot_wall_us" (get st "s0_wall_us")
                           "v21_guest_stage1_us" (get st "s0_stage1_us")
                           "v21_guest_spawn_us" (get st "s0_spawn_us")
@@ -1123,6 +1243,20 @@
                           "v21_slice_total_us" (get st "s0_total_us")
                           "v21_slice_exposure_us" (get st "s0_exposure_us")
                           "v21_slice_excl_exposure_us" (get st "s0_excl_us"))
+                     "ring3_syscall_roundtrip"
+                     (map "execution_context" "ring3_cpl3_syscall_copyout"
+                          "kernel" "unified_test_elf_v21_b4_ring3"
+                          "inner_warmup_ops" 3
+                          "inner_timed_ops_per_sample" 15
+                          "clock" "ring3_serialized_lfence_rdtsc_cycles_converted_via_kvm_tsc_khz"
+                          "max_vcpu_tsc_skew_us" (get sk "b4_r3")
+                          "tsc_skew_rtt_us" (get sk "rtt_b4_r3")
+                          "ctr_read_label" "Ring-3 SYS_KEYSTORE_OP KS_OP_COUNTER_READ (CPL=3 SYSCALL + 8 B pinned copyout + SYSRETQ)"
+                          "seal_4k_label" "Ring-3 SYS_KEYSTORE_OP KS_OP_AOSK_SEAL_BLOCK (CPL=3 SYSCALL + 4056 B copyin + CT AES-256-GCM-SIV + SHA-256 + 4096 B copyout + SYSRETQ)"
+                          "ctr_read_cycles" (get st "b4_r3_ctr_cyc")
+                          "ctr_read_ns" (get st "b4_r3_ctr_ns")
+                          "seal_4k_cycles" (get st "b4_r3_seal_cyc")
+                          "seal_4k_us" (get st "b4_r3_seal_us"))
                      "components"
                      (map "execution_context" "in_kernel_ring0_direct_leaf"
                           "inner_warmup_ops" 3
@@ -1156,7 +1290,8 @@
     (print (cat "CAP-B3 recovery=" (fmt-us (get (get st "b3_recovery_us") "median"))
                 " (" (fmt-iqr-ms (get st "b3_recovery_us"))
                 ", p95=" (fmt-us (get (get st "b3_recovery_us") "p95"))
-                ", pf_vec=14, cap_b3_max_skew_us=" (str (get sk "b3")) ")"))
+                ", pf_vec=14, cap_b3_max_skew_us=" (str (get sk "b3"))
+                ", rtt_us=" (str (get sk "rtt_b3")) ")"))
     (print (cat "CAP-B4 S6 wall=" (fmt-us (get (get st "s6_wall_us") "median"))
                 " first_flush=" (fmt-us (get (get st "s6_first_flush_us") "median"))
                 " excl_exposure=" (fmt-us (get (get st "s6_excl_us") "median"))
@@ -1164,6 +1299,11 @@
     (print (cat "CAP-B4 S0->S6 wall=" (fmt-us (get (get st "s0_wall_us") "median"))
                 " first_flush=" (fmt-us (get (get st "s0_first_flush_us") "median"))
                 " excl_exposure=" (fmt-us (get (get st "s0_excl_us") "median"))))
+    (print (cat "CAP-B4 Ring-3 SYSCALL (tsc_khz=" (str tsc-khz) "): ctr_read="
+                (fmt-int (get (get st "b4_r3_ctr_cyc") "median")) " cyc ("
+                (str (get (get st "b4_r3_ctr_ns") "median")) " ns), seal_4k="
+                (fmt-int (get (get st "b4_r3_seal_cyc") "median")) " cyc ("
+                (fmt-us (get (get st "b4_r3_seal_us") "median")) ")"))
     (print (cat "CAP-B4 Ring-0 leaves (tsc_khz=" (str tsc-khz) "): ctr_read="
                 (fmt-int (get (get st "b4_ctr_cyc") "median")) " cyc ("
                 (str (get (get st "b4_ctr_ns") "median")) " ns), seal_4k="
@@ -1176,12 +1316,55 @@
                 " b1_b2:" (str (get sk "b1_b2"))
                 " b3:" (str (get sk "b3"))
                 " b4_s6:" (str (get sk "b4_s6"))
-                " b4_s0:" (str (get sk "b4_s0")) ")"
+                " b4_s0:" (str (get sk "b4_s0"))
+                " b4_r3:" (str (get sk "b4_r3")) ")"
+                " rtt_us=(all:" (str (get sk "rtt_all"))
+                " b3:" (str (get sk "rtt_b3")) ")"
                 " noisy_preemption_aborts=" (str aborts)
                 " quiet_window=" (if quiet "true" "false")
                 " loadavg before=" load-before " after=" load-after))
     (print (cat "wrote " out-json ", " out-light ", " out-dark))
     t))
+
+;; Build host disclosure metadata map for results.json.
+(def- build-host-meta ((cpuinfo (list str)) (ncpus i64) (pin str) (os-rel str) (medium str) (tsc-khz i64)
+                       (sk map) (noisy-aborts i64) (aborts-by-suite map) (total-boots i64)
+                       (quiet-window bool) (load-before str) (load-after str)) -> map
+  (map "isa" "x86-64"
+       "cpu_model" (cpu-model cpuinfo)
+       "logical_cpus" ncpus
+       "pinned_cpus" pin
+       "vcpus" 4
+       "linux_release" os-rel
+       "fsync_medium" medium
+       "tpm_seed_deterministic" (json/json-true)
+       "pq_mode" "CAPSTONE_PQ_STAGE1=0"
+       "tsc_khz" tsc-khz
+       "hypervisor_guest" (if (cpu-flag-in cpuinfo "hypervisor") (json/json-true) (json/json-false))
+       "constant_tsc" (if (cpu-flag-in cpuinfo "constant_tsc") (json/json-true) (json/json-false))
+       "invariant_tsc" (if (cpu-flag-in cpuinfo "nonstop_tsc") (json/json-true) (json/json-false))
+       "tsc_known_freq" (if (cpu-flag-in cpuinfo "tsc_known_freq") (json/json-true) (json/json-false))
+       "tsc_scale" (if (cpu-flag-in cpuinfo "tsc_scale") (json/json-true) (json/json-false))
+       "max_vcpu_tsc_skew_us" (get sk "all")
+       "tsc_skew_rtt_us" (get sk "rtt_all")
+       "cap_b1_b2_max_skew_us" (get sk "b1_b2")
+       "cap_b1_b2_tsc_skew_rtt_us" (get sk "rtt_b1_b2")
+       "cap_b3_max_skew_us" (get sk "b3")
+       "cap_b3_tsc_skew_rtt_us" (get sk "rtt_b3")
+       "cap_b4_s6_max_skew_us" (get sk "b4_s6")
+       "cap_b4_s6_tsc_skew_rtt_us" (get sk "rtt_b4_s6")
+       "cap_b4_s0_max_skew_us" (get sk "b4_s0")
+       "cap_b4_s0_tsc_skew_rtt_us" (get sk "rtt_b4_s0")
+       "cap_b4_ring3_max_skew_us" (get sk "b4_r3")
+       "cap_b4_ring3_tsc_skew_rtt_us" (get sk "rtt_b4_r3")
+       "noisy_preemption_aborts" noisy-aborts
+       "noisy_preemption_aborts_by_suite" aborts-by-suite
+       "total_4vcpu_boots" total-boots
+       "quiet_window" (if quiet-window (json/json-true) (json/json-false))
+       "page_cache_state" "warm_per_iter_golden_disk_and_tpm_copy"
+       "scanout_ppm_during_timed_runs" (json/json-false)
+       "host_loadavg_before" load-before
+       "host_loadavg_after" load-after))
 
 ;; Execute the complete Capstone benchmark and validation flow inside work directory.
 (def- run-suite-in-work ((work str) (opts map) (cpuinfo (list str)) (ncpus i64) (pin str)
@@ -1217,44 +1400,19 @@
            (m4 (timed-b4-s0 m4w work golden-blank pin allow-noisy 0 iters))
            (_ (warmup-b4-comp work golden-test pin tsc-khz 0 warmup))
            (m5 (timed-b4-comp m4 work golden-test pin tsc-khz 0 iters))
+           (m5r (warmup-b4-ring3 m5 work golden-test pin tsc-khz allow-noisy 0 warmup))
+           (m5b (timed-b4-ring3 m5r work golden-test pin tsc-khz allow-noisy 0 iters))
            (val-pair (run-validation-pass work golden-rel golden-blank golden-s6-img golden-s6-tpm pin allow-noisy))
            (val (car val-pair))
-           (m6 (add-abort m5 "ab_validation" (cdr val-pair)))
+           (m6 (add-abort m5b "ab_validation" (cdr val-pair)))
            (load-after (read-loadavg))
            (st (compute-all-stats m6))
            (sk (compute-skew-map m6))
            (noisy-aborts (get-or m6 "noisy_aborts" 0))
            (aborts-by-suite (build-aborts-by-suite m6))
-           (total-4vcpu-boots (fx+ 4 (fx+ (fx* 5 (fx+ warmup iters)) noisy-aborts)))
-           (host-meta
-             (map "isa" "x86-64"
-                  "cpu_model" (cpu-model cpuinfo)
-                  "logical_cpus" ncpus
-                  "pinned_cpus" pin
-                  "vcpus" 4
-                  "linux_release" (linux-release)
-                  "fsync_medium" medium
-                  "tpm_seed_deterministic" (json/json-true)
-                  "pq_mode" "CAPSTONE_PQ_STAGE1=0"
-                  "tsc_khz" tsc-khz
-                  "hypervisor_guest" (if (cpu-flag-in cpuinfo "hypervisor") (json/json-true) (json/json-false))
-                  "constant_tsc" (if (cpu-flag-in cpuinfo "constant_tsc") (json/json-true) (json/json-false))
-                  "invariant_tsc" (if (cpu-flag-in cpuinfo "nonstop_tsc") (json/json-true) (json/json-false))
-                  "tsc_known_freq" (if (cpu-flag-in cpuinfo "tsc_known_freq") (json/json-true) (json/json-false))
-                  "tsc_scale" (if (cpu-flag-in cpuinfo "tsc_scale") (json/json-true) (json/json-false))
-                  "max_vcpu_tsc_skew_us" (get sk "all")
-                  "cap_b1_b2_max_skew_us" (get sk "b1_b2")
-                  "cap_b3_max_skew_us" (get sk "b3")
-                  "cap_b4_s6_max_skew_us" (get sk "b4_s6")
-                  "cap_b4_s0_max_skew_us" (get sk "b4_s0")
-                  "noisy_preemption_aborts" noisy-aborts
-                  "noisy_preemption_aborts_by_suite" aborts-by-suite
-                  "total_4vcpu_boots" total-4vcpu-boots
-                  "quiet_window" (if quiet-window (json/json-true) (json/json-false))
-                  "page_cache_state" "warm_per_iter_golden_disk_and_tpm_copy"
-                  "scanout_ppm_during_timed_runs" (json/json-false)
-                  "host_loadavg_before" load-before
-                  "host_loadavg_after" load-after))
+           (total-4vcpu-boots (fx+ 4 (fx+ (fx* 6 (fx+ warmup iters)) noisy-aborts)))
+           (host-meta (build-host-meta cpuinfo ncpus pin (linux-release) medium tsc-khz sk noisy-aborts aborts-by-suite
+                                       total-4vcpu-boots quiet-window load-before load-after))
            (report (build-report st sk host-meta val warmup iters tsc-khz medium)))
       (write-file out-json (cat (json/encode-pretty report) "\n"))
       (write-file out-light (render-svg st iters pin medium quiet-window load-before nil))
