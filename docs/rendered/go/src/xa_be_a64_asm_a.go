@@ -2444,7 +2444,11 @@ func xaBeA64PeepPairCopy16(xs any, x17Ok any) any {
 				dlo := func() any { if alTruthy(dfwd) { return d0 }; return d1 }()
 				sq := func() any { if (alMod(slo, 8) == 0) { return alDiv(slo, 8) }; return 999 }()
 				dq := func() any { if (alMod(dlo, 8) == 0) { return alDiv(dlo, 8) }; return 999 }()
-				if ((sq >= -64) && (sq <= 63) && (dq >= -64) && (dq <= 63)) {
+				if ((sq >= -64) &&
+					(sq <= 63) &&
+					(dq >= -64) &&
+					(dq <= 63) &&
+					((!(nth(3, m1) == 28)) || (dlo >= 232))) {
 					lr0 := func() any { if alTruthy(sfwd) { return 16 }; return 17 }()
 					lr1 := func() any { if alTruthy(sfwd) { return 17 }; return 16 }()
 					sr0 := func() any { if alTruthy(dfwd) { return 16 }; return 17 }()
@@ -2806,7 +2810,7 @@ func xaBeA64PeepFpinitFind(xs any, off any, fuel any, writtenM any, prefRev any)
 	}
 }
 
-// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 // `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 // local
 func xaBeA64PeepFoldDeadFpInit(xs any, acc any) any {
@@ -2844,10 +2848,10 @@ func xaBeA64PeepFoldDeadFpInit(xs any, acc any) any {
 			q := nth(4, ins)
 			o1 := alWrap((q * 8))
 			o2 := alWrap((o1 + 8))
-			h1 := func() any { if ((rt1 == 16) && (!(o1 == -8))) { return xaBeA64PeepFpinitFind(r1, o1, 16, map[any]any{}, nil) }; return nil }()
+			h1 := func() any { if ((rt1 == 16) && (o1 < -8)) { return xaBeA64PeepFpinitFind(r1, o1, 16, map[any]any{}, nil) }; return nil }()
 			rt1n := func() any { if (h1 == nil) { return rt1 }; return alHead(h1) }()
 			r1a := func() any { if (h1 == nil) { return r1 }; return alTail(h1) }()
-			h2 := func() any { if ((rt2 == 16) && (!(o2 == -8))) { return xaBeA64PeepFpinitFind(r1a, o2, 16, map[any]any{}, nil) }; return nil }()
+			h2 := func() any { if ((rt2 == 16) && (o2 < -8)) { return xaBeA64PeepFpinitFind(r1a, o2, 16, map[any]any{}, nil) }; return nil }()
 			rt2n := func() any { if (h2 == nil) { return rt2 }; return alHead(h2) }()
 			r1b := func() any { if (h2 == nil) { return r1a }; return alTail(h2) }()
 			if ((h1 == nil) && (h2 == nil)) {

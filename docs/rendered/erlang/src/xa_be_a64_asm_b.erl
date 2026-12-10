@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_peep_split_blks/13, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live/2]).
 
@@ -1561,6 +1561,29 @@ xa_be_a64_peep_trap_nonbr_refs(Xs, M) ->
             end
     end.
 
+%% True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub.
+% local
+xa_be_a64_peep_trap_bl_ok_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case xa_be_a64_peep_noreturn_trap_p(Lbl) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_be_a64_str_pfx_p(Lbl, "rt_err_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((Lbl =:= "rt_b_error") orelse
+                                (Lbl =:= "rt_fatal_str") orelse
+                                (Lbl =:= "rt_fx_ovf") orelse
+                                (Lbl =:= "rt_type_err") orelse
+                                (Lbl =:= "rt_bad_ret") orelse
+                                (Lbl =:= "rt_error") orelse
+                                (Lbl =:= "rt_unwind_return"))
+                    end
+            end;
+        false -> nil
+    end.
+
 %% Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
 % local
 xa_be_a64_peep_trap_take(Xs, Acc, N) ->
@@ -1585,7 +1608,9 @@ xa_be_a64_peep_trap_take(Xs, Acc, N) ->
                     (Op =:= 'tbz-far') orelse
                     (Op =:= 'tbnz-far') orelse
                     (Op =:= ret) orelse
-                    (Op =:= br)) of
+                    (Op =:= br) orelse
+                    (Op =:= blr) orelse
+                    ((Op =:= bl) andalso (not al_truthy(xa_be_a64_peep_trap_bl_ok_p(al_nth(1, Ins)))))) of
                     true -> nil;
                     false -> xa_be_a64_peep_trap_take(al_cdr(Xs), al_cons(Ins, Acc), al_wrap((N + 1)))
                 end
@@ -1681,19 +1706,50 @@ xa_be_a64_peep_trap_rw(Xs, DupM, Acc) ->
             end
     end.
 
-%% Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+%% True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`.
+% local
+xa_be_a64_peep_ctop_store_p(Ins) ->
+    Op = al_car(Ins),
+    W = case Op of
+        AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d' -> 8;
+        AlCase_2 when AlCase_2 =:= 'str-w'; AlCase_2 =:= 'stur-w'; AlCase_2 =:= 'str-s'; AlCase_2 =:= 'stur-s' -> 4;
+        AlCase_3 when AlCase_3 =:= 'str-h'; AlCase_3 =:= 'stur-h' -> 2;
+        AlCase_4 when AlCase_4 =:= 'str-b'; AlCase_4 =:= 'stur-b' -> 1;
+        AlCase_5 when AlCase_5 =:= 'str-q'; AlCase_5 =:= 'stur-q'; AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'stp-d-off' -> 16;
+        'stp-q-off' -> 32;
+        _ -> 0
+    end,
+    Pp = ((Op =:= 'stp-off') orelse (Op =:= 'stp-d-off') orelse (Op =:= 'stp-q-off')),
+    O = case (W =:= 0) of
+        true -> 0;
+        false -> case (not al_truthy(Pp)) of
+            true -> al_nth(3, Ins);
+            false -> case (Op =:= 'stp-q-off') of
+                true -> al_wrap((al_nth(4, Ins) * 16));
+                false -> al_wrap((al_nth(4, Ins) * 8))
+            end
+        end
+    end,
+    ((W > 0) andalso
+        (case al_truthy(Pp) of
+            true -> al_nth(3, Ins);
+            false -> al_nth(2, Ins)
+        end =:= 28) andalso
+        (O < 216) andalso
+        (al_wrap((O + W)) > 208)).
+
+%% True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
 % local
 xa_be_a64_peep_has_catch_top_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
-        false -> case ((al_car(al_car(Xs)) =:= 'str-x') andalso
-            (al_nth(2, al_car(Xs)) =:= 28) andalso
-            (al_nth(3, al_car(Xs)) =:= 208)) of
+        false -> case al_truthy(xa_be_a64_peep_ctop_store_p(al_car(Xs))) of
             true -> true;
             false -> xa_be_a64_peep_has_catch_top_p(al_cdr(Xs))
         end
     end.
 
+%% Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
 xa_be_a64_peep_dedup_traps(Xs) ->
     case ((xa_be_a64_ir_count_op_loop(Xs, brk, 0) < 2) orelse
         al_truthy(xa_be_a64_peep_has_catch_top_p(Xs))) of

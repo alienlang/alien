@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1550,6 +1550,37 @@ function xaBeA64PeepTrapNonbrRefs(xs, m) {
   }
 }
 
+/** True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub. */
+// local
+function xaBeA64PeepTrapBlOkP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xaBeA64PeepNoreturnTrapP(lbl),
+        () => al_or(
+          xaBeA64StrPfxP(lbl, "rt_err_"),
+          () => (
+            al_equal(lbl, "rt_b_error") ||
+            (
+              al_equal(lbl, "rt_fatal_str") ||
+              (
+                al_equal(lbl, "rt_fx_ovf") ||
+                (
+                  al_equal(lbl, "rt_type_err") ||
+                  (
+                    al_equal(lbl, "rt_bad_ret") ||
+                    (al_equal(lbl, "rt_error") || al_equal(lbl, "rt_unwind_return"))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
 /** Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil. */
 // local
 function xaBeA64PeepTrapTake(xs, acc, n) {
@@ -1574,7 +1605,9 @@ function xaBeA64PeepTrapTake(xs, acc, n) {
       al_eq(op, sym("tbz-far")) ||
       al_eq(op, sym("tbnz-far")) ||
       al_eq(op, sym("ret")) ||
-      al_eq(op, sym("br")))) {
+      al_eq(op, sym("br")) ||
+      al_eq(op, sym("blr")) ||
+      (al_eq(op, sym("bl")) && (!(al_truthy(xaBeA64PeepTrapBlOkP(nth(1n, ins)))))))) {
       return null;
     } else {
       return xaBeA64PeepTrapTake(tail(xs), cons(ins, acc), al_wrap((n + 1n)));
@@ -1657,20 +1690,77 @@ function xaBeA64PeepTrapRw(xs, dupM, acc) {
   }
 }
 
-/** Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups). */
+/** True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`. */
+// local
+function xaBeA64PeepCtopStoreP(ins) {
+  const op = head(ins);
+  const w = (() => {
+    switch (op) {
+      case sym("str-x"):
+      case sym("stur-x"):
+      case sym("str-d"):
+      case sym("stur-d"):
+      {
+        return 8n;
+      }
+      case sym("str-w"):
+      case sym("stur-w"):
+      case sym("str-s"):
+      case sym("stur-s"):
+      {
+        return 4n;
+      }
+      case sym("str-h"):
+      case sym("stur-h"):
+      {
+        return 2n;
+      }
+      case sym("str-b"):
+      case sym("stur-b"):
+      {
+        return 1n;
+      }
+      case sym("str-q"):
+      case sym("stur-q"):
+      case sym("stp-off"):
+      case sym("stp-d-off"):
+      {
+        return 16n;
+      }
+      case sym("stp-q-off"):
+      {
+        return 32n;
+      }
+      default:
+      {
+        return 0n;
+      }
+    }
+  })();
+  const pp = (al_eq(op, sym("stp-off")) || (al_eq(op, sym("stp-d-off")) || al_eq(op, sym("stp-q-off"))));
+  const o = ((w === 0n) ? 0n : ((!al_truthy(pp)) ? nth(3n, ins) : (al_eq(op, sym("stp-q-off")) ? al_wrap((nth(4n, ins) * 16n)) : al_wrap((nth(4n, ins) * 8n)))));
+  return (
+    al_bool((w > 0n)) &&
+    (
+      al_equal((al_truthy(pp) ? nth(3n, ins) : nth(2n, ins)), 28n) &&
+      (al_bool((o < 216n)) && al_bool((al_wrap((o + w)) > 208n)))
+    )
+  );
+}
+
+/** True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths. */
 // local
 function xaBeA64PeepHasCatchTopP(xs) {
   if ((xs === null)) {
     return null;
-  } else if ((al_eq(head(head(xs)), sym("str-x")) &&
-    al_equal(nth(2n, head(xs)), 28n) &&
-    al_equal(nth(3n, head(xs)), 208n))) {
+  } else if (al_truthy(xaBeA64PeepCtopStoreP(head(xs)))) {
     return true;
   } else {
     return xaBeA64PeepHasCatchTopP(tail(xs));
   }
 }
 
+/** Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups). */
 function xaBeA64PeepDedupTraps(xs) {
   if (((xaBeA64IrCountOpLoop(xs, sym("brk"), 0n) < 2n) || al_truthy(xaBeA64PeepHasCatchTopP(xs)))) {
     return xs;
