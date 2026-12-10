@@ -129,15 +129,40 @@
              ((s3 !strbuf) (strbuf-push-str! s2 (cdr p))))
         (push-header-lines (cdr hs) (strbuf-push-u16! s3 2573)))))
 
+  ;; True when lowercase name is a reserved handshake or framing header that extra request headers must not duplicate.
+  (def- reserved-req-header? ((name str)) -> bool
+    (or (ascii-ci-eq? name "host") (ascii-ci-eq? name "upgrade") (ascii-ci-eq? name "connection")
+        (ascii-ci-eq? name "sec-websocket-key") (ascii-ci-eq? name "sec-websocket-version")
+        (ascii-ci-eq? name "content-length") (ascii-ci-eq? name "transfer-encoding")))
+
+  ;; True when lowercase name is a reserved handshake or framing header that extra response headers must not duplicate.
+  (def- reserved-resp-header? ((name str)) -> bool
+    (or (ascii-ci-eq? name "upgrade") (ascii-ci-eq? name "connection") (ascii-ci-eq? name "sec-websocket-accept")
+        (ascii-ci-eq? name "content-length") (ascii-ci-eq? name "transfer-encoding")))
+
+  ;; True when no extra header duplicates a reserved request handshake or framing header.
+  (def- no-reserved-req-headers? ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) t)
+      ((reserved-req-header? (car (car hs))) nil)
+      (t (no-reserved-req-headers? (cdr hs)))))
+
+  ;; True when no extra header duplicates a reserved response handshake or framing header.
+  (def- no-reserved-resp-headers? ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) t)
+      ((reserved-resp-header? (car (car hs))) nil)
+      (t (no-reserved-resp-headers? (cdr hs)))))
+
   ;; The client opening handshake request for host, path, a 16-octet Base64 key and extra headers (for example
   ;; Origin or Sec-WebSocket-Protocol); fails unless host and path are printable-ASCII (VCHAR) tokens, the path
-  ;; starts with "/", the key is valid and every extra header has an RFC 9110 token name and a CTL-free value.
+  ;; starts with "/", the key is valid and extra headers have RFC 9110 token names, CTL-free values, and no reserved names.
   (def ws-handshake-request ((host str) (path str) (key str) (extra (list (pair str str)))) -> (res/Result str str)
     (cond
       ((not (ws-key-valid key)) (res/Err "websocket: Sec-WebSocket-Key must be Base64 of 16 octets"))
       ((or (not (clean-token path)) (not (fx= (byte path 0) 47))) (res/Err "websocket: invalid request path"))
       ((not (clean-token host)) (res/Err "websocket: invalid host"))
-      ((not (clean-headers extra)) (res/Err "websocket: invalid extra header"))
+      ((or (not (clean-headers extra)) (not (no-reserved-req-headers? extra))) (res/Err "websocket: invalid extra header"))
       (t (let* (((s0 !strbuf) (strbuf-new (fx+ 160 (fx+ (len host) (len path)))))
                 ((s1 !strbuf) (strbuf-push-str! s0 "GET "))
                 ((s2 !strbuf) (strbuf-push-str! s1 path))
@@ -224,13 +249,23 @@
   (def- header-one ((hs (list (pair str str))) (name str)) -> (? str)
     (header-one-loop hs name nil))
 
+  ;; True when request headers carry a body framing header (Transfer-Encoding or non-zero/repeated Content-Length).
+  (def- has-request-body-framing? ((hs (list (pair str str)))) -> bool
+    (cond
+      ((has-header-named hs "transfer-encoding") t)
+      ((has-header-named hs "content-length")
+       (let ((cl (header-one hs "content-length")))
+         (or (null cl) (not (equal cl "0")))))
+      (t nil)))
+
   ;; Server-side validation of a parsed opening request (method, HTTP version, headers): GET over HTTP/1.1, one non-empty Host,
-  ;; Upgrade: websocket, Connection: Upgrade, a valid Sec-WebSocket-Key and Sec-WebSocket-Version 13. Returns the
+  ;; no body framing, Upgrade: websocket, Connection: Upgrade, a valid Sec-WebSocket-Key and Sec-WebSocket-Version 13. Returns the
   ;; Sec-WebSocket-Accept value.
   (def ws-check-request ((method str) (version str) (hs (list (pair str str)))) -> (res/Result str str)
     (cond
       ((not (equal method "GET")) (res/Err "websocket: handshake method must be GET"))
       ((not (equal version "HTTP/1.1")) (res/Err "websocket: handshake requires HTTP/1.1"))
+      ((has-request-body-framing? hs) (res/Err "websocket: handshake request must not carry a body"))
       (t
        (let ((host (header-one hs "host")))
          (cond
@@ -245,9 +280,9 @@
                       (res/Err "websocket: invalid Sec-WebSocket-Key")
                       (res/Ok (ws-accept-key key))))))))))))
 
-  ;; The 101 Switching Protocols response for an accept value and extra headers (malformed headers/accept fail).
+  ;; The 101 Switching Protocols response for an accept value and extra headers (malformed or reserved headers fail).
   (def ws-handshake-response ((accept str) (extra (list (pair str str)))) -> (res/Result str str)
-    (if (or (not (clean-token accept)) (not (clean-headers extra)))
+    (if (or (not (clean-token accept)) (not (clean-headers extra)) (not (no-reserved-resp-headers? extra)))
       (res/Err "websocket: invalid response header")
       (let* (((s0 !strbuf) (strbuf-new (fx+ 112 (len accept))))
              ((s1 !strbuf) (strbuf-push-str! s0 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "))
@@ -256,11 +291,13 @@
              ((s4 !strbuf) (push-header-lines extra s3)))
         (res/Ok (strbuf-to-str (strbuf-push-u16! s4 2573))))))
 
-  ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, the exact accept value
-  ;; for our key, and no Sec-WebSocket-Extensions (none were offered).
+  ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, no body framing, the exact
+  ;; accept value for our key, and no Sec-WebSocket-Extensions (none were offered).
   (def ws-check-response ((status i64) (hs (list (pair str str))) (key str)) -> (res/Result bool str)
     (cond
       ((not (fx= status 101)) (res/Err (cat "websocket: handshake status " (str status) " is not 101")))
+      ((or (has-header-named hs "transfer-encoding") (has-header-named hs "content-length"))
+       (res/Err "websocket: 101 response must not carry body framing headers"))
       ((not (has-header-token hs "upgrade" "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
       ((not (has-header-token hs "connection" "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
       (t (let ((acc (header-one hs "sec-websocket-accept")))
@@ -268,6 +305,13 @@
              ((or (null acc) (not (equal acc (ws-accept-key key)))) (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
              ((has-header-named hs "sec-websocket-extensions") (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
              (t (res/Ok t)))))))
+
+  ;; True when parsed HTTP/1.1 request framing carries no message body (BodyNone or zero-length BodyFixed).
+  (def- empty-req-framing? ((f http/HttpBodyFraming)) -> bool
+    (match f
+      ((http/BodyNone) t)
+      ((http/BodyFixed cl) (fx= cl 0))
+      (_ nil)))
 
   ;; Server: parses a raw opening request with http1 and returns (response-bytes . consumed-octets), or
   ;; (res/Err "websocket: incomplete") until the whole head has arrived.
@@ -278,13 +322,15 @@
        (match o
          ((http/Incomplete _) (res/Err "websocket: incomplete"))
          ((http/Complete h)
-          (match (ws-check-request (http/httprequesthead-method h) (http/httprequesthead-version h) (http/httprequesthead-headers h))
-            ((res/Err e) (res/Err e))
-            ((res/Ok acc) (match (ws-handshake-response acc nil)
-                            ((res/Ok wire) (res/Ok (cons wire (http/httprequesthead-consumed-bytes h))))
-                            ((res/Err e) (res/Err e))))))))))
+          (if (not (empty-req-framing? (http/httprequesthead-framing h)))
+            (res/Err "websocket: handshake request must not carry a body")
+            (match (ws-check-request (http/httprequesthead-method h) (http/httprequesthead-version h) (http/httprequesthead-headers h))
+              ((res/Err e) (res/Err e))
+              ((res/Ok acc) (match (ws-handshake-response acc nil)
+                              ((res/Ok wire) (res/Ok (cons wire (http/httprequesthead-consumed-bytes h))))
+                              ((res/Err e) (res/Err e)))))))))))
 
-  ;; Client: parses a raw response head with http1 and checks it against our key; returns the consumed octets
+  ;; Client: parses a raw response head with http1 and checks HTTP/1.1 and our key; returns the consumed octets
   ;; (frames may follow in the same buffer).
   (def ws-verify-handshake ((raw str) (key str)) -> (res/Result i64 str)
     (match (http/http-parse-response-head raw)
@@ -293,9 +339,11 @@
        (match o
          ((http/Incomplete _) (res/Err "websocket: incomplete"))
          ((http/Complete h)
-          (match (ws-check-response (http/httpresponsehead-status h) (http/httpresponsehead-headers h) key)
-            ((res/Ok _) (res/Ok (http/httpresponsehead-consumed-bytes h)))
-            ((res/Err e) (res/Err e))))))))
+          (if (not (equal (http/httpresponsehead-version h) "HTTP/1.1"))
+            (res/Err "websocket: handshake response requires HTTP/1.1")
+            (match (ws-check-response (http/httpresponsehead-status h) (http/httpresponsehead-headers h) key)
+              ((res/Ok _) (res/Ok (http/httpresponsehead-consumed-bytes h)))
+              ((res/Err e) (res/Err e)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Frames (RFC 6455 Section 5)
