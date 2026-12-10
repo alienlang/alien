@@ -14,7 +14,8 @@
 #define AMPK_CAT(a, b) AMPK_CAT2(a, b)
 #define AMPK_TIER_FN(name) AMPK_CAT(name, AMPK_NEON_TIER)
 
-/* Force-inline Layout-2 hot helpers on DotProd (1 sdot/dot16) while keeping baseline NEON compact. */
+/* Force-inline Layout-2 step4 on DotProd (1 sdot/dot16) while outlining step4 on baseline NEON
+ * (keeping inner tok helpers always_inline so baseline NEON avoids inner calls and stack-passed vectors). */
 #if defined(AMPK_NEON_DOTPROD)
 #define AMPK_NEON_L2_INLINE static inline __attribute__((always_inline))
 #else
@@ -241,7 +242,7 @@ void AMPK_TIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws,
 }
 
 /* One token's 4-row dot product term for Layout-2 Q8_0 (zero FMA). */
-AMPK_NEON_L2_INLINE
+static inline __attribute__((always_inline))
 float32x4_t ampk_neon_q8_l2_tok(float32x4_t acc, const uint8_t *ab, float32x4_t dw,
                                 int8x16_t w00, int8x16_t w10, int8x16_t w01, int8x16_t w11,
                                 int8x16_t w02, int8x16_t w12, int8x16_t w03, int8x16_t w13) {
@@ -326,7 +327,7 @@ void AMPK_TIER_FN(ampk_dot_q8_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws,
 }
 
 /* One token's 4-row dot product term for Layout-2 XOR-0x88 Q4_0 (exact >> 4, zero FMA). */
-AMPK_NEON_L2_INLINE
+static inline __attribute__((always_inline))
 float32x4_t ampk_neon_q4_l2_tok(float32x4_t acc, const uint8_t *ab, float32x4_t dw,
                                 int8x16_t wlo0, int8x16_t whi0, int8x16_t wlo1, int8x16_t whi1,
                                 int8x16_t wlo2, int8x16_t whi2, int8x16_t wlo3, int8x16_t whi3) {
