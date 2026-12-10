@@ -158,6 +158,7 @@ typedef struct {
     pthread_cond_t rs_idle_cv;
     atomic_bool rs_stop;
     atomic_bool rs_fault;
+    atomic_bool ag_fault;
     RtDmaRsJob rs_q[RT_DMA_RS_MAX_JOBS];
     uint32_t rs_head, rs_tail, rs_inflight;
     /* Optional Direct Context-Parallel KV/dKV SHM segment */
@@ -318,11 +319,13 @@ static void rt_dma_acc_f32(float *dst, const float *src, size_t n_elems, bool ov
     for (; i < n_elems; ++i) dst[i] += src[i];
 }
 
-/* Spins on a volatile uint64_t until *p >= want, bounded by deadline_ns and responsive to stop_flag. */
-static bool rt_dma_wait_u64(volatile uint64_t *p, uint64_t want, uint64_t deadline_ns, const atomic_bool *stop_flag) {
+/* Spins on a volatile uint64_t until *p >= want, bounded by deadline_ns and responsive to stop/fault flags. */
+static bool rt_dma_wait_u64(volatile uint64_t *p, uint64_t want, uint64_t deadline_ns,
+                            const atomic_bool *stop_flag, const atomic_bool *fault_flag) {
     unsigned spin = 0;
     while (__atomic_load_n(p, __ATOMIC_ACQUIRE) < want) {
         if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire)) return false;
+        if (fault_flag && atomic_load_explicit(fault_flag, memory_order_acquire)) return false;
         if ((++spin & 1023u) == 0) {
             if ((uint64_t)rt_fx_now_ns() > deadline_ns) return false;
             if ((spin & 0xfffffu) == 0) sched_yield();
@@ -330,6 +333,11 @@ static bool rt_dma_wait_u64(volatile uint64_t *p, uint64_t want, uint64_t deadli
         rt_cpu_relax();
     }
     return true;
+}
+
+/* Validates a POSIX SHM object name received from rank 0 ("/<non-empty, no extra slash>"). */
+static bool rt_dma_shm_name_ok(const char *name) {
+    return name && name[0] == '/' && name[1] != '\0' && strchr(name + 1, '/') == NULL;
 }
 
 /* -------------------------------------------------------------------------
@@ -427,6 +435,7 @@ static void rt_dma_pool_destroy(RtDmaPool *p) {
 }
 
 static void rt_dma_pool_avg(RtDmaPool *p, const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems, bool bf16) {
+    if (W <= 0 || W > RT_DMA_MAX_W) return;
     if (!p->started || p->n_help == 0 || n_elems < 32768u) {
         rt_dma_avg_all(srcs, W, dst, n_elems, bf16);
         return;
@@ -530,7 +539,7 @@ static void *rt_dma_rs_worker(void *arg) {
             uint64_t prev = c->rs_slot_last[slot];
             if (prev != UINT64_MAX) {
                 for (int q = 0; q < c->W && ok; ++q) {
-                    ok = rt_dma_wait_u64(&ctl->rs_red[q], prev, deadline, &c->rs_stop);
+                    ok = rt_dma_wait_u64(&ctl->rs_red[q], prev, deadline, &c->rs_stop, &c->rs_fault);
                 }
             }
             if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], g, __ATOMIC_RELEASE);
@@ -543,10 +552,10 @@ static void *rt_dma_rs_worker(void *arg) {
             size_t off = (size_t)k * RT_DMA_RS_CHUNK;
             size_t len = (job.sh_bytes - off < RT_DMA_RS_CHUNK) ? (job.sh_bytes - off) : RT_DMA_RS_CHUNK;
             for (int q = 0; q < c->W && ok; ++q) {
-                ok = rt_dma_wait_u64(&ctl->rs_up[q], g, deadline, &c->rs_stop);
+                ok = rt_dma_wait_u64(&ctl->rs_up[q], g, deadline, &c->rs_stop, &c->rs_fault);
             }
             if (ok && prev != UINT64_MAX) {
-                ok = rt_dma_wait_u64(&ctl->rs_dn[c->rank], prev, deadline, &c->rs_stop);
+                ok = rt_dma_wait_u64(&ctl->rs_dn[c->rank], prev, deadline, &c->rs_stop, &c->rs_fault);
             }
             if (!ok) break;
             const uint8_t *srcs[RT_DMA_MAX_W];
@@ -559,7 +568,7 @@ static void *rt_dma_rs_worker(void *arg) {
             if (k + RT_DMA_RS_DEPTH < job.n_chunks) {
                 uint64_t gn = g + RT_DMA_RS_DEPTH;
                 for (int q = 0; q < c->W && ok; ++q) {
-                    ok = rt_dma_wait_u64(&ctl->rs_red[q], g, deadline, &c->rs_stop);
+                    ok = rt_dma_wait_u64(&ctl->rs_red[q], g, deadline, &c->rs_stop, &c->rs_fault);
                 }
                 if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], gn, __ATOMIC_RELEASE);
             }
@@ -598,7 +607,7 @@ static void *rt_dma_cp_worker(void *arg) {
         bool ok = !atomic_load_explicit(&c->cp_fault, memory_order_acquire);
         /* Wait for previous layer's H2D download of cp_dkv_acc[rank] to finish before overwriting. */
         if (ok && job.gen > 1u) {
-            ok = rt_dma_wait_u64(&ctl->cp_dkv_get_dn[c->rank], job.gen - 1u, deadline, &c->cp_stop);
+            ok = rt_dma_wait_u64(&ctl->cp_dkv_get_dn[c->rank], job.gen - 1u, deadline, &c->cp_stop, &c->cp_fault);
         }
         float *acc = (float *)(c->cp_map + rt_dma_cp_dkv_acc_off(c, c->rank));
         bool have0 = false, have1 = false;
@@ -608,7 +617,7 @@ static void *rt_dma_cp_worker(void *arg) {
             uint64_t want = job.base_step_seq + (uint64_t)s;
             int slot = (int)(want & 1u);
             int sender = (c->rank + s) % c->W;
-            ok = rt_dma_wait_u64(&ctl->cp_dkv_up[slot][c->rank], want, deadline, &c->cp_stop);
+            ok = rt_dma_wait_u64(&ctl->cp_dkv_up[slot][c->rank], want, deadline, &c->cp_stop, &c->cp_fault);
             if (!ok) break;
             const float *in = (const float *)(c->cp_map + rt_dma_cp_dkv_in_off(c, c->rank, slot));
             /* Every sender != rank contributes dk0, dv0 (first 2*u f32 elements). */
@@ -658,6 +667,7 @@ static bool rt_dma_sync_chan(RtState *st, RtDmaChan *c) {
         pthread_mutex_unlock(&c->cp_mu);
     }
     bool ok = !atomic_load_explicit(&c->rs_fault, memory_order_acquire) &&
+              !atomic_load_explicit(&c->ag_fault, memory_order_acquire) &&
               !atomic_load_explicit(&c->cp_fault, memory_order_acquire);
     if (st && st->is_cuda && st->cu.loaded && !st->poisoned) {
         CUstream ss[6] = { c->s_ag_up, c->s_ag_dn, c->s_rs_up, c->s_rs_dn, c->s_cp_up, c->s_cp_dn };
@@ -824,7 +834,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
         rec.ok = 1;
     }
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_dma_free(st, c);
+        c->state = RT_DMA_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     const RtDmaRec *all = (const RtDmaRec *)((const uint8_t *)c->stage + RT_DMA_REC_BYTES * (W + 1));
@@ -832,8 +846,8 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     bool falloc_ok = false;
     if (ok1) {
         char name[64];
-        snprintf(name, sizeof(name), "%s", all[0].shm_name);
-        int fd = shm_open(name, O_RDWR, 0600);
+        snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
+        int fd = rt_dma_shm_name_ok(name) ? shm_open(name, O_RDWR, 0600) : -1;
         if (fd >= 0) {
             struct stat sb;
             if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == c->bytes) {
@@ -867,7 +881,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     rec.phase = 2;
     rec.ok = ok1 && falloc_ok && c->map != NULL;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_dma_free(st, c);
+        c->state = RT_DMA_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     bool ok2 = rt_dma_all_ok(c, c->W, RT_DMA_MAGIC, 2);
@@ -884,7 +902,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     rec.phase = 3;
     rec.ok = lok;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_dma_free(st, c);
+        c->state = RT_DMA_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     if (c->linked) {
@@ -899,6 +921,7 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
         c->st = st;
         return true;
     }
+    atomic_store_explicit(&c->ag_fault, false, memory_order_relaxed);
     c->ag_gseq = c->rs_gseq = 0;
     for (unsigned j = 0; j < RT_DMA_RS_DEPTH; ++j) c->rs_slot_last[j] = UINT64_MAX;
     c->state = RT_DMA_READY;
@@ -1005,6 +1028,12 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!c) {
         return rt_fsdp_ag_async(st, pg_id, in_h, out_h, wait_eid, done_eid, errcode, errbuf, errsz);
     }
+    if (atomic_load_explicit(&c->ag_fault, memory_order_acquire)) {
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: channel faulted on prior collective");
+        return false;
+    }
 
     if (!rt_streams_wait_event_on(st, ss, c->s_ag_up, wait_eid, errcode, errbuf, errsz) ||
         !rt_streams_wait_event_on(st, ss, c->s_ag_dn, wait_eid, errcode, errbuf, errsz)) {
@@ -1020,6 +1049,7 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
 
     /* Own shard D2D copy on s_ag_dn (full HBM bandwidth, zero PCIe traffic). */
     if (cu->cuMemcpyDtoDAsync_v2(s_out->dev_ptr + (size_t)c->rank * sh_b, s_in->dev_ptr, sh_b, c->s_ag_dn) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->ag_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: local D2D copy failed");
         return false;
@@ -1034,6 +1064,7 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
             uint64_t prev = g - RT_DMA_AG_DEPTH;
             for (int q = 0; q < W; ++q) {
                 if (q != c->rank && g_hrg.wait64(c->s_ag_up, ag_dn_base + (size_t)q * 8u, prev, 0u) != CUDA_SUCCESS) {
+                    atomic_store_explicit(&c->ag_fault, true, memory_order_release);
                     strcpy(errcode, "ERR_CUDA");
                     snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: wait64(ag_dn) failed");
                     return false;
@@ -1042,6 +1073,7 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
         }
         if (cu->cuMemcpyDtoHAsync_v2(c->map + rt_dma_ag_off(c->rank, slot), s_in->dev_ptr + off, len, c->s_ag_up) != CUDA_SUCCESS ||
             g_hrg.write64(c->s_ag_up, ag_up_base + (size_t)c->rank * 8u, g, 0u) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->ag_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: D2H upload failed");
             return false;
@@ -1051,12 +1083,14 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
             if (g_hrg.wait64(c->s_ag_dn, ag_up_base + (size_t)q * 8u, g, 0u) != CUDA_SUCCESS ||
                 cu->cuMemcpyHtoDAsync_v2(s_out->dev_ptr + (size_t)q * sh_b + off,
                                          c->map + rt_dma_ag_off(q, slot), len, c->s_ag_dn) != CUDA_SUCCESS) {
+                atomic_store_explicit(&c->ag_fault, true, memory_order_release);
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: H2D download failed");
                 return false;
             }
         }
         if (g_hrg.write64(c->s_ag_dn, ag_dn_base + (size_t)c->rank * 8u, g, 0u) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->ag_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: write64(ag_dn) failed");
             return false;
@@ -1065,6 +1099,7 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     /* Join this rank's own s_ag_up into s_ag_dn before done_eid so callers waiting on done_eid
      * can safely overwrite/free `in` without racing against in-flight local D2H chunks. */
     if (g_hrg.wait64(c->s_ag_dn, ag_up_base + (size_t)c->rank * 8u, g0 + nch, 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->ag_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC: wait64(self ag_up) failed");
         return false;
@@ -1239,11 +1274,20 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         snprintf(errbuf, errsz, "SHM_CP_PREPARE: total SHM size overflow");
         return false;
     }
+    if (atomic_load_explicit(&c->cp_fault, memory_order_acquire)) {
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_CP_PREPARE: channel faulted on prior collective");
+        return false;
+    }
     if (c->cp_state == RT_DMA_READY && c->cp_kv_stride >= kv_st && c->cp_dkv_stride >= dkv_st) {
         *ready_out = 1;
         return true;
     }
-    rt_dma_sync_chan(st, c);
+    if (!rt_dma_sync_chan(st, c)) {
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_CP_PREPARE: channel sync failed before re-prepare");
+        return false;
+    }
     rt_dma_cp_free(st, c);
 
     c->cp_kv_stride = kv_st;
@@ -1267,7 +1311,8 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         rec.ok = 1;
     }
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->cp_linked) { shm_unlink(c->cp_shm_name); c->cp_linked = false; }
+        rt_dma_cp_free(st, c);
+        c->cp_state = RT_DMA_FAILED;
         return false;
     }
     const RtDmaRec *all = (const RtDmaRec *)((const uint8_t *)c->stage + RT_DMA_REC_BYTES * (W + 1));
@@ -1278,8 +1323,8 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     bool falloc_ok = false;
     if (ok1) {
         char name[64];
-        snprintf(name, sizeof(name), "%s", all[0].shm_name);
-        int fd = shm_open(name, O_RDWR, 0600);
+        snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
+        int fd = rt_dma_shm_name_ok(name) ? shm_open(name, O_RDWR, 0600) : -1;
         if (fd >= 0) {
             struct stat sb;
             if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == total) {
@@ -1309,7 +1354,8 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     rec.phase = 2;
     rec.ok = ok1 && falloc_ok && c->cp_map != NULL;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->cp_linked) { shm_unlink(c->cp_shm_name); c->cp_linked = false; }
+        rt_dma_cp_free(st, c);
+        c->cp_state = RT_DMA_FAILED;
         return false;
     }
     bool ok2 = rt_dma_all_ok(c, c->W, RT_DMA_CP_MAGIC, 2);
@@ -1319,7 +1365,8 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     rec.phase = 3;
     rec.ok = lok;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->cp_linked) { shm_unlink(c->cp_shm_name); c->cp_linked = false; }
+        rt_dma_cp_free(st, c);
+        c->cp_state = RT_DMA_FAILED;
         return false;
     }
     if (c->cp_linked) {
@@ -1352,8 +1399,21 @@ static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
-        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz) ||
-        !rt_streams_wait_event_on(st, ss, c->s_cp_up, wait_eid, errcode, errbuf, errsz)) return false;
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
+
+    RtSlot *slots[4] = {0};
+    size_t chk_off = 0;
+    for (int i = 0; i < n; ++i) {
+        RtSlot *s = rt_lookup_handle(st, hs[i]);
+        if (!s || !s->is_cuda || s->nbytes > c->cp_kv_stride - chk_off) {
+            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "SHM_CP_KV_PUT: bad tensor slot %d", i);
+            return false;
+        }
+        slots[i] = s;
+        chk_off += s->nbytes;
+    }
+    if (!rt_streams_wait_event_on(st, ss, c->s_cp_up, wait_eid, errcode, errbuf, errsz)) return false;
 
     uint64_t next_gen = c->cp_kv_gen[slot] + 1u;
     CUdeviceptr kv_dn_base = c->dev + offsetof(RtDmaCtl, cp_kv_dn) + (size_t)slot * 8u * 8u;
@@ -1361,6 +1421,7 @@ static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int
     if (next_gen > 1u) {
         for (int q = 0; q < c->W; ++q) {
             if (q != c->rank && g_hrg.wait64(c->s_cp_up, kv_dn_base + (size_t)q * 8u, next_gen - 1u, 0u) != CUDA_SUCCESS) {
+                atomic_store_explicit(&c->cp_fault, true, memory_order_release);
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "SHM_CP_KV_PUT: wait64(cp_kv_dn) failed");
                 return false;
@@ -1370,13 +1431,9 @@ static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int
     uint8_t *dst = c->cp_map + rt_dma_cp_kv_off(c, c->rank, slot);
     size_t off = 0;
     for (int i = 0; i < n; ++i) {
-        RtSlot *s = rt_lookup_handle(st, hs[i]);
-        if (!s || !s->is_cuda || off + s->nbytes > c->cp_kv_stride) {
-            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "SHM_CP_KV_PUT: bad tensor slot %d", i);
-            return false;
-        }
+        RtSlot *s = slots[i];
         if (st->cu.cuMemcpyDtoHAsync_v2(dst + off, s->dev_ptr, s->nbytes, c->s_cp_up) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->cp_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_CP_KV_PUT: D2H failed");
             return false;
@@ -1384,6 +1441,7 @@ static bool rt_dma_cp_kv_put(RtState *st, int pg_id, int slot, int wait_eid, int
         off += s->nbytes;
     }
     if (g_hrg.write64(c->s_cp_up, kv_up_mine, next_gen, 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_KV_PUT: write64 failed");
         return false;
@@ -1402,17 +1460,32 @@ static bool rt_dma_cp_kv_get(RtState *st, int pg_id, int src, int slot, int wait
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
     RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || src < 0 || src >= c->W) {
+    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || src < 0 || src >= c->W ||
+        c->cp_kv_gen[slot] == 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_KV_GET: channel not prepared or bad src rank");
+        snprintf(errbuf, errsz, "SHM_CP_KV_GET: channel not prepared, bad src rank, or missing KV put");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
-        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz) ||
-        !rt_streams_wait_event_on(st, ss, c->s_cp_dn, wait_eid, errcode, errbuf, errsz)) return false;
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
+
+    RtSlot *slots[4] = {0};
+    size_t chk_off = 0;
+    for (int i = 0; i < n; ++i) {
+        RtSlot *s = rt_lookup_handle(st, hs[i]);
+        if (!s || !s->is_cuda || s->nbytes > c->cp_kv_stride - chk_off) {
+            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "SHM_CP_KV_GET: bad tensor slot %d", i);
+            return false;
+        }
+        slots[i] = s;
+        chk_off += s->nbytes;
+    }
+    if (!rt_streams_wait_event_on(st, ss, c->s_cp_dn, wait_eid, errcode, errbuf, errsz)) return false;
 
     CUdeviceptr kv_up_src = c->dev + offsetof(RtDmaCtl, cp_kv_up) + ((size_t)slot * 8u + (size_t)src) * 8u;
     if (g_hrg.wait64(c->s_cp_dn, kv_up_src, c->cp_kv_gen[slot], 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_KV_GET: wait64(cp_kv_up) failed");
         return false;
@@ -1420,13 +1493,9 @@ static bool rt_dma_cp_kv_get(RtState *st, int pg_id, int src, int slot, int wait
     const uint8_t *base = c->cp_map + rt_dma_cp_kv_off(c, src, slot);
     size_t off = 0;
     for (int i = 0; i < n; ++i) {
-        RtSlot *s = rt_lookup_handle(st, hs[i]);
-        if (!s || !s->is_cuda || off + s->nbytes > c->cp_kv_stride) {
-            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "SHM_CP_KV_GET: bad tensor slot %d", i);
-            return false;
-        }
+        RtSlot *s = slots[i];
         if (st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr, base + off, s->nbytes, c->s_cp_dn) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->cp_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_CP_KV_GET: H2D failed");
             return false;
@@ -1439,13 +1508,15 @@ static bool rt_dma_cp_kv_get(RtState *st, int pg_id, int src, int slot, int wait
 static bool rt_dma_cp_kv_done(RtState *st, int pg_id, int slot, char *errcode, char *errbuf, size_t errsz) {
     (void)st;
     RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || slot < 0 || slot > 1) {
+    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || slot < 0 || slot > 1 ||
+        c->cp_kv_gen[slot] == 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_KV_DONE: invalid channel or slot");
+        snprintf(errbuf, errsz, "SHM_CP_KV_DONE: invalid channel, slot, or missing KV put");
         return false;
     }
     CUdeviceptr kv_dn_mine = c->dev + offsetof(RtDmaCtl, cp_kv_dn) + ((size_t)slot * 8u + (size_t)c->rank) * 8u;
     if (g_hrg.write64(c->s_cp_dn, kv_dn_mine, c->cp_kv_gen[slot], 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_KV_DONE: write64 failed");
         return false;
@@ -1461,7 +1532,7 @@ static bool rt_dma_cp_dkv_start(RtState *st, int pg_id, int n_steps, size_t unit
     size_t need_bytes = 0;
     if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
         atomic_load_explicit(&c->cp_fault, memory_order_acquire) ||
-        n_steps < 1 || n_steps >= c->W ||
+        n_steps < 1 || n_steps >= c->W || unit_elems == 0 ||
         __builtin_mul_overflow(unit_elems, 4u * sizeof(float), &need_bytes) ||
         need_bytes > c->cp_dkv_stride) {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -1498,22 +1569,37 @@ static bool rt_dma_cp_dkv_put(RtState *st, int pg_id, int dst, int step, int wai
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
     RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
-    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY || dst < 0 || dst >= c->W || step < 1) {
+    if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
+        dst < 0 || dst >= c->W || dst == c->rank || step < 1 || step >= c->W ||
+        (c->rank < dst && n != 4)) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: invalid channel/dst/step");
+        snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: invalid channel/dst/step/count");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
-        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz) ||
-        !rt_streams_wait_event_on(st, ss, c->s_cp_up, wait_eid, errcode, errbuf, errsz)) return false;
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
+
+    RtSlot *slots[4] = {0};
+    size_t chk_off = 0;
+    for (int i = 0; i < n; ++i) {
+        RtSlot *s = rt_lookup_handle(st, hs[i]);
+        if (!s || !s->is_cuda || s->dtype != DT_F32 || s->nbytes > c->cp_dkv_stride - chk_off) {
+            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: bad f32 slot %d", i);
+            return false;
+        }
+        slots[i] = s;
+        chk_off += s->nbytes;
+    }
+    if (!rt_streams_wait_event_on(st, ss, c->s_cp_up, wait_eid, errcode, errbuf, errsz)) return false;
 
     uint64_t seq = c->cp_dkv_seq + 1u;
-    c->cp_dkv_seq = seq;
     int slot = (int)(seq & 1u);
     CUdeviceptr dn_dst = c->dev + offsetof(RtDmaCtl, cp_dkv_dn) + ((size_t)slot * 8u + (size_t)dst) * 8u;
     CUdeviceptr up_dst = c->dev + offsetof(RtDmaCtl, cp_dkv_up) + ((size_t)slot * 8u + (size_t)dst) * 8u;
     if (seq > 2u) {
         if (g_hrg.wait64(c->s_cp_up, dn_dst, seq - 2u, 0u) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->cp_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: wait64(cp_dkv_dn) failed");
             return false;
@@ -1522,13 +1608,9 @@ static bool rt_dma_cp_dkv_put(RtState *st, int pg_id, int dst, int step, int wai
     uint8_t *base = c->cp_map + rt_dma_cp_dkv_in_off(c, dst, slot);
     size_t off = 0;
     for (int i = 0; i < n; ++i) {
-        RtSlot *s = rt_lookup_handle(st, hs[i]);
-        if (!s || !s->is_cuda || s->dtype != DT_F32 || off + s->nbytes > c->cp_dkv_stride) {
-            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: bad f32 slot %d", i);
-            return false;
-        }
+        RtSlot *s = slots[i];
         if (st->cu.cuMemcpyDtoHAsync_v2(base + off, s->dev_ptr, s->nbytes, c->s_cp_up) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->cp_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: D2H failed");
             return false;
@@ -1536,10 +1618,12 @@ static bool rt_dma_cp_dkv_put(RtState *st, int pg_id, int dst, int step, int wai
         off += s->nbytes;
     }
     if (g_hrg.write64(c->s_cp_up, up_dst, seq, 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_DKV_PUT: write64 failed");
         return false;
     }
+    c->cp_dkv_seq = seq;
     return rt_streams_record_event_on(st, ss, c->s_cp_up, done_eid, errcode, errbuf, errsz);
 }
 
@@ -1554,17 +1638,32 @@ static bool rt_dma_cp_dkv_get(RtState *st, int pg_id, int wait_eid, int done_eid
     if (!ss) return false;
     RtDmaChan *c = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) ? &g_dma[pg_id] : NULL;
     if (!c || c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
+        c->cp_dkv_job_gen == 0 ||
         atomic_load_explicit(&c->cp_fault, memory_order_acquire)) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SHM_CP_DKV_GET: channel not prepared");
+        snprintf(errbuf, errsz, "SHM_CP_DKV_GET: channel not prepared or missing DKV start");
         return false;
     }
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
-        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz) ||
-        !rt_streams_wait_event_on(st, ss, c->s_cp_dn, wait_eid, errcode, errbuf, errsz)) return false;
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
+
+    RtSlot *slots[4] = {0};
+    size_t chk_off = 0;
+    for (int i = 0; i < n; ++i) {
+        RtSlot *s = rt_lookup_handle(st, hs[i]);
+        if (!s || !s->is_cuda || s->dtype != DT_F32 || s->nbytes > c->cp_dkv_stride - chk_off) {
+            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "SHM_CP_DKV_GET: bad f32 slot %d", i);
+            return false;
+        }
+        slots[i] = s;
+        chk_off += s->nbytes;
+    }
+    if (!rt_streams_wait_event_on(st, ss, c->s_cp_dn, wait_eid, errcode, errbuf, errsz)) return false;
 
     CUdeviceptr rdy_mine = c->dev + offsetof(RtDmaCtl, cp_dkv_rdy) + (size_t)c->rank * 8u;
     if (g_hrg.wait64(c->s_cp_dn, rdy_mine, c->cp_dkv_job_gen, 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_DKV_GET: wait64(cp_dkv_rdy) failed");
         return false;
@@ -1572,13 +1671,9 @@ static bool rt_dma_cp_dkv_get(RtState *st, int pg_id, int wait_eid, int done_eid
     const uint8_t *base = c->cp_map + rt_dma_cp_dkv_acc_off(c, c->rank);
     size_t off = 0;
     for (int i = 0; i < n; ++i) {
-        RtSlot *s = rt_lookup_handle(st, hs[i]);
-        if (!s || !s->is_cuda || s->dtype != DT_F32 || off + s->nbytes > c->cp_dkv_stride) {
-            strcpy(errcode, s ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "SHM_CP_DKV_GET: bad f32 slot %d", i);
-            return false;
-        }
+        RtSlot *s = slots[i];
         if (st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr, base + off, s->nbytes, c->s_cp_dn) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->cp_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_CP_DKV_GET: H2D failed");
             return false;
@@ -1587,6 +1682,7 @@ static bool rt_dma_cp_dkv_get(RtState *st, int pg_id, int wait_eid, int done_eid
     }
     CUdeviceptr get_dn_mine = c->dev + offsetof(RtDmaCtl, cp_dkv_get_dn) + (size_t)c->rank * 8u;
     if (g_hrg.write64(c->s_cp_dn, get_dn_mine, c->cp_dkv_job_gen, 0u) != CUDA_SUCCESS) {
+        atomic_store_explicit(&c->cp_fault, true, memory_order_release);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SHM_CP_DKV_GET: write64(cp_dkv_get_dn) failed");
         return false;

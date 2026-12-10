@@ -184,9 +184,50 @@
 
 (def- chk-ptx-list! ((ks (list fcer/FcerKernel))) -> bool
   (if (null ks) t
-    (let* ((k (car ks)) (p (fcer/fcerkernel-ptx k)))
-      (assert-true (cat "0 bra.uni " (fcer/fcerkernel-name k)) (fx= (count-sub p "bra.uni") 0))
-      (assert-true (cat "1 .entry " (fcer/fcerkernel-name k)) (fx= (count-sub p ".visible .entry ") 1))
+    (let* ((k (car ks)) (nm (fcer/fcerkernel-name k)) (p (fcer/fcerkernel-ptx k)))
+      (assert-true (cat "0 bra.uni " nm) (fx= (count-sub p "bra.uni") 0))
+      (assert-true (cat "1 .entry " nm) (fx= (count-sub p ".visible .entry ") 1))
+      (assert-true (cat "ntid.y==1 guard " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %ntid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "ntid.z==1 guard " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %ntid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "no u32 grid-stride shl " nm)
+                   (and (fx< (string-find p "shl.b32 %r10, %r10, 8;" 0) 0)
+                        (fx< (string-find p "shl.b32 %r8, %r8, 8;" 0) 0)
+                        (fx< (string-find p "shl.b32 %r6, %r6, 8;" 0) 0)))
+      (if (or (equal nm "fcer_count_valid") (equal nm "fcer_loss_reduce"))
+        (assert-true (cat "N <= 2^31 cap " nm) (fx>= (string-find p "setp.gt.u32 %p0, %r1, 2147483648; @%p0 trap;" 0) 0))
+        t)
+      (if (fx>= (string-find nm "fcer_ce_" 0) 0)
+        (progn
+          (assert-true (cat "max.NaN.f32 " nm) (and (fx>= (string-find p "max.NaN.f32" 0) 0)
+                                                    (fx< (string-find p "max.f32" 0) 0)))
+          (assert-true (cat "min.NaN.f32 " nm) (and (fx>= (string-find p "min.NaN.f32" 0) 0)
+                                                    (fx< (string-find p "min.f32" 0) 0)))
+          (assert-true (cat "lse NaN-safe selp order " nm)
+                       (and (fx>= (string-find p "setp.eq.f32 %p5, %f21, 0f00000000;" 0) 0)
+                            (fx< (string-find p "setp.gt.f32 %p5, %f21, 0f00000000;" 0) 0)
+                            (fx>= (string-find p "selp.f32 %f24, %f20, %f24, %p5;" 0) 0)
+                            (fx< (string-find p "selp.f32 %f24, %f24, %f20, %p5;" 0) 0)))
+          (assert-true (cat "exact -Inf pass2 check " nm)
+                       (and (fx>= (string-find p "setp.eq.f32 %p5, %f10, 0fff800000; selp.f32 %f11, 0f00000000, %f11, %p5;" 0) 0)
+                            (fx< (string-find p "0ff149f2ca" 0) 0)))
+          (assert-true (cat "prologue traps and bit3/bit4 " nm)
+                       (and (fx>= (string-find p "setp.gt.u32 %p0, %r3, 2147483648; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.leu.f32 %p0, %f1, 0f00000000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.geu.f32 %p0, %f1, 0f7f800000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.leu.f32 %p0, %f2, 0f00000000; and.pred %p0, %p2, %p0; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.geu.f32 %p0, %f2, 0f7f800000; and.pred %p0, %p2, %p0; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.ltu.f32 %p0, %f4, 0f00000000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.geu.f32 %p0, %f4, 0f3f800000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.ltu.f32 %p0, %f5, 0f00000000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.geu.f32 %p0, %f5, 0f7f800000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "abs.f32 %f10, %f6; setp.geu.f32 %p0, %f10, 0f7f800000; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "and.b32 %r7, %r5, 16; setp.ne.u32 %p0, %r7, 0;" 0) 0)
+                            (fx>= (string-find p "setp.ne.f32 %p5, %f5, 0f00000000; not.pred %p0, %p0; and.pred %p0, %p0, %p5; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "setp.ne.f32 %p5, %f4, 0f00000000; not.pred %p0, %p4; and.pred %p0, %p0, %p5; @%p0 trap;" 0) 0)
+                            (fx>= (string-find p "@%p5 mul.f32 %f26, %f24, %f24; @%p5 fma.rn.f32 %f25, %f5, %f26, %f25;" 0) 0))))
+        t)
       (chk-ptx-list! (cdr ks)))))
 
 (def- run-gate-1a! () -> bool (!io !fs)
@@ -200,9 +241,36 @@
     (print "[PASS] Gate 1a: ml.cuda_fused_ce_retrieval pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 34 PTX)\n")
     t))
 
-(def- run-gate-1b! () -> bool (!io)
+(def- run-gate-1b! () -> bool (!io !try)
   (let ((okc (fcer/make-fusedceretrievalcfg 'bf16 128 64 1024 0 'mean -100 1.0 0.0 0.0 0.0 t t)))
     (assert-true "valid cfg" (fcer/fcer-cfg-ok-p okc))
+    (assert-true "eff-chunk rejects v=0"
+                 (eq (at (xa-try (lambda ()
+                                   (fcer/fcer-eff-chunk
+                                     (fcer/make-fusedceretrievalcfg 'f32 8 8 0 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)))) 0)
+                     'err))
+    (assert-true "eff-chunk rejects v=1"
+                 (eq (at (xa-try (lambda ()
+                                   (fcer/fcer-eff-chunk
+                                     (fcer/make-fusedceretrievalcfg 'f32 8 8 1 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)))) 0)
+                     'err))
+    (assert-true "eff-chunk rejects n=0 req=0"
+                 (eq (at (xa-try (lambda ()
+                                   (fcer/fcer-eff-chunk
+                                     (fcer/make-fusedceretrievalcfg 'f32 0 8 16 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)))) 0)
+                     'err))
+    (assert-true "eff-chunk rejects n=0 req=4"
+                 (eq (at (xa-try (lambda ()
+                                   (fcer/fcer-eff-chunk
+                                     (fcer/make-fusedceretrievalcfg 'f32 0 8 16 4 'mean -100 1.0 0.0 0.0 0.0 nil nil)))) 0)
+                     'err))
+    (assert-true "eff-chunk clamps chunk>n to n"
+                 (fx= (fcer/fcer-eff-chunk (fcer/make-fusedceretrievalcfg 'f32 100 8 16 500 'mean -100 1.0 0.0 0.0 0.0 nil nil)) 100))
+    (assert-true "eff-chunk auto caps to 1024 and floors to 1"
+                 (and (fx= (fcer/fcer-eff-chunk (fcer/make-fusedceretrievalcfg 'f32 2000 8 16 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)) 1024)
+                      (fx= (fcer/fcer-eff-chunk (fcer/make-fusedceretrievalcfg 'f32 8 8 10000000 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)) 1)))
+    (assert-true "cfg rejects chunk<0"
+                 (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 -1 'mean -100 1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "bad dt" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'i32 8 8 16 0 'mean -100 1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "bad red" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'max -100 1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "n=0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 0 8 16 0 'mean -100 1.0 0.0 0.0 0.0 nil nil))))

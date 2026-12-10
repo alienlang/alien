@@ -1,7 +1,7 @@
 ;;; Structural audit for the fixed freestanding ELF64 layout. No readelf output is trusted.
 
 (module freestanding.elf_audit
-  (export audit-image field bytes-at-symbol symbol-address)
+  (export audit-image field bytes-at-symbol symbol-address has-section-p)
 
   (struct FpSection (name str) (kind i64) (flags i64) (va i64) (off i64) (size i64) (link i64) (ent i64))
   (struct FpLoad (flags i64) (va i64) (off i64) (files i64) (mem i64))
@@ -173,14 +173,21 @@
       (require (not (null sy)) (cat "missing symbol " name))
       (fpsymbol-va sy)))
 
+  ;; Return true when the audited ELF contains a section with the given name.
+  (def has-section-p ((audit (map str any)) (name str)) -> bool
+    (has (get audit "section_names") name))
+
   ;; Obtain the bytes of a sized symbol only from its audited file-backed section.
   (def bytes-at-symbol ((b str) (audit (map str any)) (name str) (section-name str) (kind i64)) -> str
-    (let* ((sy (get (get audit "symbols") name)) (s (get (get audit "sections") (fpsymbol-sec sy)))
-           (p (fx+ (fpsection-off s) (fx- (fpsymbol-va sy) (fpsection-va s)))))
-      (require (and (equal section-name (fpsection-name s)) (fx= (fpsection-kind s) 1)
-                    (fx= (fpsymbol-kind sy) kind) (fx> (fpsymbol-size sy) 0))
-               (cat "wrong symbol range for " name))
-      (sub b p (fx+ p (fpsymbol-size sy)))))
+    (let ((sy (get-or (get audit "symbols") name nil)))
+      (require (not (null sy)) (cat "missing symbol " name))
+      (let ((s (get-or (get audit "sections") (fpsymbol-sec sy) nil)))
+        (require (not (null s)) (cat "wrong symbol range for " name))
+        (let ((p (fx+ (fpsection-off s) (fx- (fpsymbol-va sy) (fpsection-va s)))))
+          (require (and (equal section-name (fpsection-name s)) (fx= (fpsection-kind s) 1)
+                        (fx= (fpsymbol-kind sy) kind) (fx> (fpsymbol-size sy) 0))
+                   (cat "wrong symbol range for " name))
+          (sub b p (fx+ p (fpsymbol-size sy)))))))
 
   ;; Reconcile stack symbols and ensure both guard pages lie outside every load segment.
   (def- stack-guards-ok ((ls (list FpLoad)) (stack FpSection) (sy (map str FpSymbol)) (base i64)) -> bool
@@ -232,4 +239,4 @@
           (map "text_bytes" (size-or-zero ss ".text") "rodata_bytes" (size-or-zero ss ".rodata")
                "data_bytes" (size-or-zero ss ".data") "bss_bytes" (size-or-zero ss ".bss")
                "stack_bytes" (size-or-zero ss ".stack") "load_file_bytes" (at tt 0) "load_mem_bytes" (at tt 1)
-               "padding_bytes" (at tt 2) "entry" entry "symbols" sy "sections" idx))))))
+               "padding_bytes" (at tt 2) "entry" entry "symbols" sy "sections" idx "section_names" ss))))))
