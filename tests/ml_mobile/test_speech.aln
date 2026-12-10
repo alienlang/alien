@@ -1051,12 +1051,31 @@
 
 ;; The first malformed-tensor variant that packs anyway (or nil); each must parse and then fail to pack.
 (def- vad-shape-accepts ((hp gm/GgmlVadHparams) (ws (list gm/GgmlWriteTensor)) (basis str)) -> (? str)
-  (let ((cases (list (cons "basis [256, 2, 32]" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" (list 256 2 32) 1 (cat basis basis))))
-                     (cons "bias_ih 60 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.rnn.bias_ih" (list 60) 0 (ad/zeros 240))))
-                     (cons "encoder.0 bias 15 floats" (pack-vad-ws hp (with-tensor ws "_model.encoder.0.reparam_conv.bias" (list 15) 0 (ad/zeros 60))))
-                     (cons "decoder.2.weight 17 values" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.weight" (list 17) 1 (ad/zeros 34))))
-                     (cons "decoder.2.bias 2 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.bias" (list 2) 0 (ad/zeros 8))))
-                     (cons "header hid 32 vs tensors 16" (pack-vad-ws (vad-hp-with hp "hid") ws)))))
+  (let* ((gguf-hi (gm/make-ggmlvadmodel nil
+                    (list (gm/make-ggmltensor "_model.stft.forward_basis_buffer" (list 256 1 32) 0 0 32768)
+                          (gm/make-ggmltensor "_model.encoder.0.reparam_conv.weight" (list 3 16 1025) 0 0 196800)
+                          (gm/make-ggmltensor "_model.encoder.0.reparam_conv.bias" (list 1025) 0 0 4100)
+                          (gm/make-ggmltensor "_model.encoder.1.reparam_conv.weight" (list 3 1025 16) 0 0 196800)
+                          (gm/make-ggmltensor "_model.encoder.1.reparam_conv.bias" (list 16) 0 0 64)
+                          (gm/make-ggmltensor "_model.encoder.2.reparam_conv.weight" (list 3 16 16) 0 0 3072)
+                          (gm/make-ggmltensor "_model.encoder.2.reparam_conv.bias" (list 16) 0 0 64)
+                          (gm/make-ggmltensor "_model.encoder.3.reparam_conv.weight" (list 3 16 16) 0 0 3072)
+                          (gm/make-ggmltensor "_model.encoder.3.reparam_conv.bias" (list 16) 0 0 64)
+                          (gm/make-ggmltensor "_model.decoder.rnn.weight_ih" (list 16 64) 0 0 4096)
+                          (gm/make-ggmltensor "_model.decoder.rnn.weight_hh" (list 16 64) 0 0 4096)
+                          (gm/make-ggmltensor "_model.decoder.decoder.2.weight" (list 16) 0 0 64))
+                    196800))
+         (gguf-hi-pk (ps/pack-ggml-vad gguf-hi (gm/ggml-buf-reader (ad/zeros 196800)) 1))
+         (gguf-empty (gm/ggml-parse-vad (cat "GGUF" (ad/le32 3) (ad/le64 0) (ad/le64 0))))
+         (cases (list (cons "basis 0-dim scalar" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" nil 0 (ad/zeros 4))))
+                      (cons "basis [256, 2, 32]" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" (list 256 2 32) 1 (cat basis basis))))
+                      (cons "bias_ih 60 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.rnn.bias_ih" (list 60) 0 (ad/zeros 240))))
+                      (cons "encoder.0 bias 15 floats" (pack-vad-ws hp (with-tensor ws "_model.encoder.0.reparam_conv.bias" (list 15) 0 (ad/zeros 60))))
+                      (cons "decoder.2.weight 17 values" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.weight" (list 17) 1 (ad/zeros 34))))
+                      (cons "decoder.2.bias 2 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.bias" (list 2) 0 (ad/zeros 8))))
+                      (cons "header hid 32 vs tensors 16" (pack-vad-ws (vad-hp-with hp "hid") ws))
+                      (cons "GGUF c0=1025 > 1024" (cons t gguf-hi-pk))
+                      (cons "empty GGUF VAD" (cons t (cons (car gguf-empty) (car (cdr gguf-empty))))))))
     (first-packed cases)))
 
 ;; The label of the first case that failed to parse or packed successfully, or nil.
@@ -1248,14 +1267,20 @@
                                                   "-DAMPK_SPEECH_STRONG=1" "-c" src "-o" o))) "")))
       (if (fx= (at c 0) 0) (wasm-speech-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
 
+;; Emit matching [SKIP] lines for both manifest-required wasm speech checks when wasm32 tools are absent.
+(def- skip-wasm-speech ((why str)) -> i64 !io
+  (progn
+    (tc/skip (cat "speech wasm32 E2E: " why))
+    (tc/skip (cat "speech wasm single memory.grow audit: " why))))
+
 ;; Build ampk_speech_simd128.wasm and run Whisper + Silero VAD E2E in Node & Bun (verifying 0 memory.grow after open).
 (def- run-wasm-speech ((dir str) (en-fnv str) (en-dec str) (mu-fnv str) (mu-dec str) (vad-fnv str))
   -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (tc/skip "speech wasm32 E2E: no clang with wasm32 target (set WASM_CC)"))
-      ((null wld) (tc/skip "speech wasm32 E2E: wasm-ld not found (set WASM_LD)"))
-      ((and (null nd) (null bn)) (tc/skip "speech wasm32 E2E: neither node nor bun found"))
+      ((null cl) (skip-wasm-speech "no clang with wasm32 target (set WASM_CC)"))
+      ((null wld) (skip-wasm-speech "wasm-ld not found (set WASM_LD)"))
+      ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
       (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-O2") (cons "ext/ml_mobile/ampk_tier_wasm.c" "-O2")
                           (cons "ext/ml_mobile/ampk_tiers.c" "-O2") (cons "ext/ml_mobile/ampk_cpu.c" "-O2")
                           (cons "ext/ml_mobile/ampk_ops_text.c" "-O2") (cons "ext/ml_mobile/ampk_ops_speech.c" "-O2")

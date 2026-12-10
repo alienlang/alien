@@ -113,16 +113,68 @@
       (need (not (s/contains lo nd)) (cat "forbidden " nd " in " label))
       (reject-needles lo (cdr needles) label))))
 
-;; Verify every exact CSP directive in dirs appears in csp terminated by ';' or end-of-string.
-(def- require-csp-dirs ((csp str) (dirs (list str))) -> bool
-  (if (null dirs)
-    t
-    (let ((d (car dirs)))
-      (need (or (s/contains csp (cat d ";")) (s/ends-with csp d))
-            (cat "index.html CSP must pin " d))
-      (require-csp-dirs csp (cdr dirs)))))
+;; Collapse ASCII spaces/tabs in s into single spaces for canonical CSP directive matching.
+(def- norm-csp-ws-loop ((s str) (i i64) (n i64) (prev-sp bool) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (sp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (if sp
+        (norm-csp-ws-loop s (fx+ i 1) n t (if prev-sp sb (strbuf-push-byte! sb 32)))
+        (norm-csp-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb b))))))
 
-;; Verify index.html pins a strict offline Content-Security-Policy meta tag with no wildcards or unsafe-inline.
+;; Normalize a trimmed CSP directive segment to single-space separated tokens.
+(def- norm-csp-dir ((seg str)) -> str
+  (let ((t0 (s/trim seg)))
+    (norm-csp-ws-loop t0 0 (len t0) nil (strbuf-new (len t0)))))
+
+;; Parse semicolon-delimited CSP directives into map name -> normalized value, rejecting duplicate directives.
+(def- parse-csp-dirs ((segs (list str)) (acc (map str str))) -> (map str str)
+  (if (null segs)
+    acc
+    (let ((d (norm-csp-dir (car segs))))
+      (if (fx= (len d) 0)
+        (parse-csp-dirs (cdr segs) acc)
+        (let* ((sp (string-find d " " 0))
+               (_has (need (fx> sp 0) (cat "malformed CSP directive without value: " d)))
+               (name (sub d 0 sp))
+               (val (sub d (fx+ sp 1) (len d)))
+               (_dup (need (not (has acc name)) (cat "duplicate CSP directive: " name))))
+          (parse-csp-dirs (cdr segs) (put acc name val)))))))
+
+;; Verify every parsed CSP directive is on the offline allowlist with exact pinned source tokens.
+(def- check-csp-dir-values ((ks (list str)) (dm (map str str))) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (v (get dm k))
+           (ok (cond
+                 ((equal k "default-src") (equal v "'none'"))
+                 ((equal k "connect-src") (equal v "'self'"))
+                 ((equal k "base-uri") (equal v "'none'"))
+                 ((equal k "form-action") (equal v "'none'"))
+                 ((equal k "object-src") (equal v "'none'"))
+                 ((equal k "style-src") (equal v "'self'"))
+                 ((equal k "script-src")
+                  (or (equal v "'self' 'wasm-unsafe-eval'") (equal v "'self' 'wasm-unsafe-eval' blob:")))
+                 ((equal k "worker-src") (or (equal v "'self'") (equal v "'self' blob:")))
+                 ((equal k "img-src")
+                  (or (equal v "'self'") (equal v "'self' blob:") (equal v "'self' data:")
+                      (equal v "'self' blob: data:") (equal v "'self' data: blob:") (equal v "'none'")))
+                 ((equal k "font-src") (or (equal v "'none'") (equal v "'self'")))
+                 (t nil))))
+      (need ok (cat "index.html CSP directive not strictly offline-pinned: " k " " v))
+      (check-csp-dir-values (cdr ks) dm))))
+
+;; Verify every required CSP directive name is present in dm.
+(def- require-csp-keys ((req (list str)) (dm (map str str))) -> bool
+  (if (null req)
+    t
+    (let ((k (car req)))
+      (need (has dm k) (cat "index.html CSP missing required directive: " k))
+      (require-csp-keys (cdr req) dm))))
+
+;; Verify index.html pins a strict offline Content-Security-Policy meta tag with no duplicates, wildcards or external hosts.
 (def- check-index-csp ((raw str)) -> bool
   (let* ((lo (ascii-lower raw))
          (tag "<meta http-equiv=\"content-security-policy\"")
@@ -134,12 +186,12 @@
          (v0 (fx+ c0 9))
          (v1 (string-find lo "\"" v0))
          (_v1 (need (fx> v1 v0) "index.html CSP content attribute unterminated"))
-         (csp (s/trim (sub lo v0 v1))))
-    (require-csp-dirs csp (list "default-src 'none'" "connect-src 'self'" "base-uri 'none'"
-                                "form-action 'none'" "object-src 'none'" "style-src 'self'"))
-    (need (s/contains csp "script-src 'self' 'wasm-unsafe-eval'") "index.html CSP must pin script-src 'self' 'wasm-unsafe-eval'")
-    (need (s/contains csp "worker-src 'self'") "index.html CSP must pin worker-src 'self'")
-    (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")))
+         (csp (s/trim (sub lo v0 v1)))
+         (dm (parse-csp-dirs (s/split-char csp 59) (map))))
+    (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")
+    (require-csp-keys (list "default-src" "connect-src" "base-uri" "form-action"
+                            "object-src" "style-src" "script-src" "worker-src") dm)
+    (check-csp-dir-values (map-keys dm) dm)))
 
 ;; Reject external URLs, protocol-relative URLs, CDNs, and string-split URL smuggling across all text assets.
 (def- check-zero-external-urls ((fname str) (raw str)) -> bool
@@ -153,24 +205,31 @@
                     fname)
     (if (equal fname "index.html") (check-index-csp raw) t)))
 
-;; Decode unsigned LEB128 u32 at byte i in raw byte string b; returns (vec val next).
+;; Decode unsigned LEB128 u32 at byte i in raw byte string b (rejecting >32-bit overflow); returns (vec val next).
 (def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
   (if (or (fx>= i end) (fx> shift 28))
     (vec -1 i)
-    (let* ((x (byte b i)) (v (fxor acc (fxshl (fxand x 127) shift))))
-      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+    (let ((x (byte b i)))
+      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0)))
+        (vec -1 i)
+        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
+          (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
 
-;; Scan Wasm binary section headers, returning (vec import-sec-count mem-sec-count).
-(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64)) -> (vec i64)
+;; Scan Wasm 1.0 section headers (rejecting unknown >13 or duplicate non-custom ids), returning (vec import-sec mem-sec).
+(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64) (seen i64)) -> (vec i64)
   (if (fx>= pos (len b))
     (vec imp-c mem-c)
     (let* ((id (byte b pos))
+           (_id (need (fx<= id 13) (cat "invalid wasm section id: " (str id))))
+           (bit (if (fx= id 0) 0 (fxshl 1 id)))
+           (_dup (need (fx= (fxand seen bit) 0) (cat "duplicate wasm section id: " (str id))))
            (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
            (n (at sz 0)) (body (at sz 1)))
-      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")
+      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated or invalid wasm section")
       (scan-wasm-secs b (fx+ body n)
                       (if (fx= id 2) (fx+ imp-c 1) imp-c)
-                      (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
+                      (if (fx= id 5) (fx+ mem-c 1) mem-c)
+                      (fxor seen bit)))))
 
 ;; Verify Wasm 1.0 magic/version header and section invariants for kernel and TC1 workers.
 (def- check-wasm-binary ((fname str) (raw str)) -> bool
@@ -180,7 +239,7 @@
              (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
              (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
         (cat "invalid wasm 1.0 magic/version in " fname))
-  (let ((sc (scan-wasm-secs raw 8 0 0)))
+  (let ((sc (scan-wasm-secs raw 8 0 0 0)))
     (if (equal fname "alien_os_desktop.wasm")
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
             "alien_os_desktop.wasm must have 0 import sections and 1 defined memory")

@@ -939,11 +939,17 @@
            (del-p (cat run-dir "/tpm_deleted_reinit.nv"))
            (r-del (run-kvm-vmm work
                     (list "--scenario" "e" "--tpm-nv" del-p "--tpm-anchor" anc-p
-                          "--require-tpm-nv" "--tpm-nv-init"))))
+                          "--require-tpm-nv" "--tpm-nv-init")))
+           (miss-anc (cat run-dir "/tpm_missing_anchor.anc"))
+           (r-manc (run-kvm-vmm work
+                     (list "--scenario" "e" "--tpm-nv" rep-p "--tpm-anchor" miss-anc
+                           "--require-tpm-nv" "--sealed-wctr" "1"))))
       (and (not (fx= (at r-rep 0) 0))
            (has-sub (at r-rep 2) "TPM_NV_REPLAY")
            (not (fx= (at r-del 0) 0))
-           (has-sub (at r-del 2) "TPM_NV_REPLAY")))))
+           (has-sub (at r-del 2) "TPM_NV_REPLAY")
+           (not (fx= (at r-manc 0) 0))
+           (has-sub (at r-manc 2) "TPM_ANCHOR_MISSING")))))
 
 ;; Check all live Scenario E guest Ring-3 hardening lines (#PF, #SS, DF=0, dom-iso, clip/blocked, LAPIC preempt).
 (def- scen-e-guest-hardening-ok-p ((out1 str)) -> bool

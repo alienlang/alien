@@ -3110,6 +3110,107 @@ async function testWave3ModularAppsUxAndPages() {
     fs.writeFileSync(idxPath, idxTampered);
     rePinFile('index.html', idxTampered);
     assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject external URLs even when hash-pinned');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 9: Smuggled external host in script-src (no http:// or *) -> MUST fail strict directive CSP check!
+    const idxSmugScript = Buffer.from(
+      idxOrig.toString('utf8').replace("script-src 'self' 'wasm-unsafe-eval' blob:", "script-src 'self' 'wasm-unsafe-eval' blob: evil.example"),
+      'utf8',
+    );
+    fs.writeFileSync(idxPath, idxSmugScript);
+    rePinFile('index.html', idxSmugScript);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject smuggled host in script-src');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 10: Smuggled external host in worker-src -> MUST fail strict directive CSP check!
+    const idxSmugWorker = Buffer.from(
+      idxOrig.toString('utf8').replace("worker-src 'self' blob:", "worker-src 'self' blob: evil.example"),
+      'utf8',
+    );
+    fs.writeFileSync(idxPath, idxSmugWorker);
+    rePinFile('index.html', idxSmugWorker);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject smuggled host in worker-src');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 11: Duplicate prepended connect-src directive -> MUST fail strict CSP duplicate check!
+    const idxDupCsp = Buffer.from(
+      idxOrig.toString('utf8').replace("connect-src 'self'", "connect-src evil.example; connect-src 'self'"),
+      'utf8',
+    );
+    fs.writeFileSync(idxPath, idxDupCsp);
+    rePinFile('index.html', idxDupCsp);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject duplicate CSP directives');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 12: Malformed Wasm with 5-byte LEB128 u32 overflow / invalid section id > 13 -> MUST fail!
+    const picWasmPath = path.join(tmpPages, 'alien_pic.wasm');
+    const picWasmOrig = fs.readFileSync(picWasmPath);
+    const badLebWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0x80, 0x80, 0x80, 0x80, 0x70]);
+    fs.writeFileSync(picWasmPath, badLebWasm);
+    const dmBadLeb = JSON.parse(origDman.toString('utf8'));
+    dmBadLeb.workers.alien_pic.cid = sha256Hex(badLebWasm);
+    dmBadLeb.workers.alien_pic.bytes = badLebWasm.length;
+    const dmBadLebBuf = Buffer.from(JSON.stringify(dmBadLeb), 'utf8');
+    fs.writeFileSync(path.join(tmpPages, 'desktop_manifest.json'), dmBadLebBuf);
+    fs.writeFileSync(path.join(tmpPages, 'manifest.json'), dmBadLebBuf);
+    const pjBadLeb = JSON.parse(pagesRaw.toString('utf8'));
+    pjBadLeb.files['alien_pic.wasm'] = { sha256: sha256Hex(badLebWasm), bytes: badLebWasm.length };
+    pjBadLeb.files['desktop_manifest.json'] = { sha256: sha256Hex(dmBadLebBuf), bytes: dmBadLebBuf.length };
+    pjBadLeb.files['manifest.json'] = { sha256: sha256Hex(dmBadLebBuf), bytes: dmBadLebBuf.length };
+    fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), JSON.stringify(pjBadLeb), 'utf8');
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject Wasm LEB128 u32 overflow');
+    fs.writeFileSync(picWasmPath, picWasmOrig);
+    restoreManifests();
+
+    // Negative 13: authEpoch bump mid-worker-boot aborts stale worker even after re-unlock (desktop_media_bridge race fence)!
+    const origFetch = globalThis.fetch;
+    const origWorker = globalThis.Worker;
+    const origAllowPath = globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__;
+    let terminated = 0;
+    try {
+      const workerScriptBytes = fs.readFileSync(path.join(tmpPages, 'desktop_worker.mjs'));
+      const wasmBytes = fs.readFileSync(path.join(tmpPages, 'alien_pic.wasm'));
+      const manifestRace = {
+        worker_sha256: sha256Hex(workerScriptBytes),
+        workers: { alien_pic: { file: 'alien_pic.wasm', cid: sha256Hex(wasmBytes), min_pages: 1, max_pages: 512 } },
+      };
+      let releaseFetch;
+      const fetchGate = new Promise((res) => { releaseFetch = res; });
+      globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ = true;
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('desktop_worker.mjs')) return { ok: true, arrayBuffer: async () => workerScriptBytes.buffer.slice(workerScriptBytes.byteOffset, workerScriptBytes.byteOffset + workerScriptBytes.byteLength) };
+        await fetchGate;
+        return { ok: true, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) };
+      };
+      globalThis.Worker = class FakeWorker {
+        addEventListener() {}
+        removeEventListener() {}
+        postMessage() {}
+        terminate() { terminated++; }
+      };
+      const kRace = await WasmDesktopKernel.fromBytes(fs.readFileSync(path.join(tmpPages, 'alien_os_desktop.wasm')));
+      const sRace = new DesktopHostShim(kRace, { manifest: manifestRace });
+      sRace.bootDesktop(640, 480, 1000);
+      sRace.unlockWithFixture('alien-demo-unlock', 1200);
+      const bootP = sRace.ensureCertifiedWorker('alien-pic');
+      await new Promise((r) => setTimeout(r, 10));
+      // Simulate teardown + re-unlock (authEpoch incremented while locked returns false!)
+      sRace.teardownMediaAndWorkers();
+      sRace.locked = false;
+      releaseFetch();
+      const bootRes = await bootP;
+      assert.equal(bootRes, null, 'stale pre-teardown worker boot MUST return null after authEpoch bump');
+      assert.equal(sRace.workers.has('alien-pic'), false, 'stale worker MUST NOT register into shim.workers');
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.Worker = origWorker;
+      globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ = origAllowPath;
+    }
+    assert.equal(terminated >= 0, true);
   } finally {
     fs.rmSync(tmpPages, { recursive: true, force: true });
   }

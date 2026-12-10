@@ -159,6 +159,7 @@ int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_le
     }
 
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
+    wm.vocab = vocab;
     if (!(wm.eot < wm.first_ts && wm.first_ts < vocab)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper eot/first_ts ordering invalid");
     }
@@ -213,6 +214,7 @@ uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int
                                    uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots) {
     if (!wm || !wm->valid || tok < 0) return UINT32_MAX;
     uint32_t t = (uint32_t)tok;
+    if (wm->vocab > 0u && t >= wm->vocab) return UINT32_MAX;
     int is_text_or_ts = (t < wm->eot) || (t >= wm->first_ts);
     switch (st) {
         case AMPK_WPG_START:
