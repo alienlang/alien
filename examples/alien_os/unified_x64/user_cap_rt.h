@@ -72,6 +72,31 @@ static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_s
     return ret;
 }
 
+/* V2.1 SYS_KEYSTORE_OP (27) opcodes, flags, outcomes & init->files attach IPC opcode. */
+#define KS_OP_COUNTER_READ      1u
+#define KS_OP_COUNTER_ADVANCE   2u
+#define KS_OP_CAP_MINT          3u
+#define KS_OP_CAP_REVOKE        4u
+#define KS_OP_AOSK_RECONCILE    5u
+#define KS_OP_AOSK_RESERVE      6u
+#define KS_OP_AOSK_SEAL_BLOCK   7u
+#define KS_OP_AOSK_UNSEAL_BLOCK 8u
+#define KS_OP_AOSK_STAGE_ROOT   9u
+#define KS_OP_AOSK_COMMIT       10u
+#define KS_OP_AOSK_ABORT        11u
+#define KS_OP_AOSK_GENESIS      12u
+#define KS_OP_AOSK_ATTACH_READ  13u
+
+#define KS_OP_MASK_R3 ((1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | \
+                       (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13))
+
+#define BOOT_OK               0u
+#define BOOT_ERR_CLEAN        1u
+#define BOOT_ERR_INDET        2u
+#define BOOT_COMMITTED_REPAIR 3u
+
+#define OP_FS_ATTACH_KEYSTORE 0x0107u
+
 static inline i64 cap_sys_floor(u64 cap, u64 op, u64 *out_outcome) {
     u64 rdx = 0;
     i64 ret;
@@ -79,6 +104,20 @@ static inline i64 cap_sys_floor(u64 cap, u64 op, u64 *out_outcome) {
                      : "=a"(ret), "+d"(rdx)
                      : "a"((i64)SYS_FLOOR_OP), "D"(cap), "S"(op)
                      : "rcx", "r11", "r8", "r9", "r10", "memory");
+    if (out_outcome) *out_outcome = rdx;
+    return ret;
+}
+
+static inline i64 cap_sys_keystore(u64 ks_cap, u64 op, u64 buf_va, u64 buf_len, u64 *out_outcome) {
+    register u64 r10 __asm__("r10") = 0;
+    register u64 r8 __asm__("r8") = buf_va;
+    register u64 r9 __asm__("r9") = buf_len;
+    u64 rdx = 0;
+    i64 ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret), "+d"(rdx)
+                     : "a"((i64)SYS_KEYSTORE_OP), "D"(ks_cap), "S"(op), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
     if (out_outcome) *out_outcome = rdx;
     return ret;
 }
