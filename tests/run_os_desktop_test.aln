@@ -532,7 +532,22 @@
                   "compact: no acknowledged or a changed configure is ERR_STATE; sequence, size and validation ERR_ARG; oversize ERR_SIZE" ok))
          (ok (chk (and (equal (dcode (disp/os-display-commit-compact d120 w 3 1 121 (compact 121 400 300) 5999999)) "ERR_LIMIT")
                        (equal (dcode (disp/os-display-commit-compact d120 w 3 1 121 (compact 121 400 300) 6000000)) "OK"))
-                  "compact: UI-MAX-COMMIT-HZ = 120 commits per surface per second (ERR_LIMIT)" ok)))
+                  "compact: UI-MAX-COMMIT-HZ = 120 commits per surface per second (ERR_LIMIT)" ok))
+         (ok (chk (and (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":2,\"c\":[[\"rr\",0,0,160,160,64,255],[\"s\",0,0,160,160,16,255],[\"pc\",0,0,160,160],[\"t\",16,16,192,255,\"hi\"],[\"pp\"],[\"h\",0,0,160,160,1,2]]}" 5000000)) "OK")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[],\"v\":1}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[],\"x\":1}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"pc\",0,0,16,16]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"pp\"]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":1,\"c\":[[\"h\",0,0,16,16,1,2]]}" 5000000)) "ERR_ARG")
+                       (equal (dcode (disp/os-display-commit-compact d w 3 1 1
+                                       (cat "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"t\",0,0,192,255,\"" (s/repeat "a" 129) "\"]]}") 5000000)) "ERR_LIMIT"))
+                  "compact: strict os_ui_json_lite validation (valid cmds, dup/unknown keys, clip balance, hit bounds, text budget)" ok)))
     ok))
 
 ;; Pixel commits: header binding, stride and length arithmetic, the frame cap and damage clipping.
@@ -1206,6 +1221,14 @@
       (and (glyph-rows-match-p fb (fx+ x0 (fx* idx 8)) gy (car bs) fg bg 0)
            (repl-rows-match-p fb x0 gy (cdr bs) (fx+ idx 1) fg bg))))
 
+;; True when flipping one byte at every offset in offs causes os-paint-strip-verify to return nil.
+(def- tamper-all-caught-p ((ref u8-vec) (st disp/UiStrip) (offs (list i64))) -> bool
+  (if (null offs) t
+    (let* ((o (car offs))
+           (bad (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))))
+      (and (not (paint/os-paint-strip-verify (paint/make-uiframebuffer 1280 40 bad) 40 st "12:00"))
+           (tamper-all-caught-p ref st (cdr offs))))))
+
 ;; Exhaustive row-by-row parity check comparing os-paint-strip-scratch and os-paint-strip-verify (glyph-bits-tbl,
 ;; all 95 printable ASCII bytes 32..126, non-ASCII/control replacement bytes 0, 10, 31, 127, 128, 255, the 'A'
 ;; badge bitmap, and clipped tail glyphs) directly against lib/os_ui_font.aln (font/os-ui-font-row).
@@ -1217,6 +1240,12 @@
          (fb (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st "12:00")))
          (st-clip (disp/make-uistrip nil (cat ascii "!") repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
          (fb-clip (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st-clip "12:00:AB")))
+         (st-b (disp/os-display-strip-normal "AlienPic" "app"
+                 (list (disp/os-display-strip-slot 0 "AlienPic") (disp/os-display-strip-idle-slot 1)
+                       (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-idle-slot 3))
+                 (vec 6 1 1 2)))
+         (ref-b (paint/os-paint-strip-scratch 1280 40 st-b "12:00"))
+         (fb-b (paint/make-uiframebuffer 1280 40 ref-b))
          (strip-bg (paint/os-paint-rgba 18 24 34))
          (r1-fg (paint/os-paint-rgba 248 250 255))
          (r2-fg (paint/os-paint-rgba 164 196 238))
@@ -1230,8 +1259,12 @@
          (ok (chk (glyph-rows-match-p fb 16 12 65 btn-fg btn-bg 0)
                   "paint font parity: Alien button 'A' badge bitmap matches font/os-ui-font-row row-by-row" ok))
          (ok (chk (and (paint/os-paint-strip-verify fb 40 st "12:00")
-                       (paint/os-paint-strip-verify fb-clip 40 st-clip "12:00:AB"))
-                  "paint font parity: os-paint-strip-verify agrees bytewise across all 95 ASCII, replacement, 'A' & clipped glyphs" ok)))
+                       (paint/os-paint-strip-verify fb-clip 40 st-clip "12:00:AB")
+                       (paint/os-paint-strip-verify fb-b 40 st-b "12:00")
+                       (fx= (paint/os-paint-fb-digest-fnv fb-b) 4076434148887725)
+                       (tamper-all-caught-p ref-b st-b
+                         (list 0 5121 10340 61508 97480 143428 189640 194560 204799)))
+                  "paint font parity: strip verify catches every zone tamper & matches FNV-1a 4076434148887725" ok)))
     ok))
 
 ;; True when x is in xs.
@@ -1776,7 +1809,7 @@
                        (all-in-s i-prof (list "result" "os_ui_access"))
                        (all-in-s i-caps (list "result" "os_ui_access" "os_ui_profiles"))
                        (all-in-s i-disp (list "result" "os_ui_access" "os_ui_caps" "os_ui_profiles"
-                                              "mvc.display" "browser.paint" "browser.limits"))
+                                              "os_ui_json_lite"))
                        (all-in-s i-pnt (list "result" "os_ui_access" "os_ui_font" "os_display"))
                        (all-in-s i-inp (list "result" "os_ui_access" "os_ui_caps" "os_display"))
                        (all-in-s i-wm (list "result" "os_ui_access" "os_display"))
