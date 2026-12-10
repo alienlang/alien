@@ -3931,15 +3931,28 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         !rt_parse_u64(a[4], &hsb) || !rt_parse_u64(a[5], &hc) || !rt_parse_u64(a[6], &hd) ||
         !rt_parse_int(a[7], &M) || !rt_parse_int(a[8], &N) || !rt_parse_int(a[9], &K) ||
         !rt_parse_f64_str(a[10], &al_d) || !rt_parse_f64_str(a[11], &be_d) ||
-        !isfinite(al_d) || !isfinite(be_d) ||
-        M < 1 || N < 16 || K < 32 || (N & 15) != 0 || (K & 31) != 0) {
+        !isfinite(al_d) || !isfinite(be_d) || !isfinite((float)al_d) || !isfinite((float)be_d) ||
+        M < 1 || M > INT_MAX - 15 || N < 16 || K < 32 || (N & 15) != 0 || (K & 31) != 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: bad args/dims (need M>=1, N%%16==0, K%%32==0)");
+        snprintf(errbuf, errsz, "FP4_LT_GEMM: bad args/dims (need M>=1, N%%16==0, K%%32==0, finite f32 alpha/beta)");
         return -1;
     }
     /* H3: Support M >= 1 on Blackwell tcgen05 via zero-copy M_exec = ceil16(M) when caller allocates
      * ceil16(M) rows for A/D(/C); FP4 E2M1 has no NaN/Inf patterns and SFA rows >= M are zero-padded. */
-    int M_exec = (M + 15) & ~15;
+    int M_exec = (int)(((uint64_t)M + 15ULL) & ~15ULL);
+    uint64_t a_need = 0, b_need = 0, d_need = 0, sfa_need = 0, sfb_need = 0;
+    uint64_t pad_m = ((uint64_t)M_exec + 127ULL) & ~127ULL;
+    uint64_t pad_n = ((uint64_t)N + 127ULL) & ~127ULL;
+    uint64_t pad_k16 = (((uint64_t)(K >> 4)) + 3ULL) & ~3ULL;
+    if (__builtin_mul_overflow((uint64_t)M_exec, (uint64_t)(K >> 1), &a_need) ||
+        __builtin_mul_overflow((uint64_t)N, (uint64_t)(K >> 1), &b_need) ||
+        __builtin_mul_overflow((uint64_t)M_exec, (uint64_t)N, &d_need) ||
+        __builtin_mul_overflow(pad_m, pad_k16, &sfa_need) ||
+        __builtin_mul_overflow(pad_n, pad_k16, &sfb_need)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "FP4_LT_GEMM: shape overflow");
+        return -1;
+    }
     if (!rt_fp4_lt_ensure_init(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     if (!fs->has_hw_fp4) {
@@ -3964,13 +3977,6 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         snprintf(errbuf, errsz, "FP4_LT_GEMM: beta != 0 requires non-zero C handle");
         return -1;
     }
-    uint64_t a_need = (uint64_t)M_exec * (uint64_t)(K >> 1);
-    uint64_t b_need = (uint64_t)N * (uint64_t)(K >> 1);
-    uint64_t d_need = (uint64_t)M_exec * (uint64_t)N;
-    uint64_t pad_m = ((uint64_t)M_exec + 127ULL) & ~127ULL;
-    uint64_t pad_n = ((uint64_t)N + 127ULL) & ~127ULL;
-    uint64_t pad_k16 = (((uint64_t)(K >> 4)) + 3ULL) & ~3ULL;
-    uint64_t sfa_need = pad_m * pad_k16, sfb_need = pad_n * pad_k16;
     if ((uint64_t)sa->numel < a_need || (uint64_t)sb->numel < b_need ||
         (uint64_t)sfa->numel < sfa_need || (uint64_t)sfb->numel < sfb_need ||
         (uint64_t)sd->numel < d_need || (sc && (uint64_t)sc->numel < d_need) ||
@@ -4051,15 +4057,25 @@ static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *
         snprintf(errbuf, errsz, "FP4_SWIZZLE_SF expects mode sf_in sf_out rows K [exp_shift in -127..127]");
         return -1;
     }
+    uint64_t cols_nv64 = (uint64_t)(K >> 4);
+    uint64_t in_cols64 = is_nv ? cols_nv64 : (uint64_t)(K >> 5);
+    uint64_t pad_r64 = ((uint64_t)rows + 127ULL) & ~127ULL;
+    uint64_t pad_c64 = (cols_nv64 + 3ULL) & ~3ULL;
+    uint64_t in_need = 0, out_need = 0;
+    if (pad_r64 > UINT32_MAX || pad_c64 > UINT32_MAX ||
+        __builtin_mul_overflow((uint64_t)rows, in_cols64, &in_need) ||
+        __builtin_mul_overflow(pad_r64, pad_c64, &out_need) ||
+        out_need > UINT64_MAX - 255ULL || ((out_need + 255ULL) / 256ULL) > 0x7fffffffULL) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "FP4_SWIZZLE_SF: shape/grid overflow");
+        return -1;
+    }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     RtSlot *si = rt_lookup_handle(st, hi), *so = rt_lookup_handle(st, ho);
-    uint32_t cols_nv = (uint32_t)(K >> 4);
-    uint32_t in_cols = is_nv ? cols_nv : (uint32_t)(K >> 5);
-    uint32_t pad_r = ((uint32_t)rows + 127u) & ~127u;
-    uint32_t pad_c = (cols_nv + 3u) & ~3u;
-    uint64_t in_need = (uint64_t)rows * (uint64_t)in_cols;
-    uint64_t out_need = (uint64_t)pad_r * (uint64_t)pad_c;
+    uint32_t cols_nv = (uint32_t)cols_nv64;
+    uint32_t pad_r = (uint32_t)pad_r64;
+    uint32_t pad_c = (uint32_t)pad_c64;
     if (!si || !so || !si->is_cuda || !so->is_cuda || si->dtype != DT_U8 || so->dtype != DT_U8 ||
         (uint64_t)si->numel < in_need || (uint64_t)so->numel < out_need || rt_fp4_slot_overlap(si, so)) {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -4098,21 +4114,32 @@ static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *errcode, 
         snprintf(errbuf, errsz, "FP4_QUANT_NVFP4 expects x q sf_swiz s2|0 M K (M>=1, K%%32==0)");
         return -1;
     }
+    uint64_t pad_m64 = ((uint64_t)M + 127ULL) & ~127ULL;
+    uint64_t pad_c64 = (((uint64_t)(K >> 4)) + 3ULL) & ~3ULL;
+    uint64_t x_need = 0, q_need = 0, sf_need = 0;
+    if (pad_m64 > UINT32_MAX || pad_c64 > UINT32_MAX ||
+        __builtin_mul_overflow((uint64_t)M, (uint64_t)K, &x_need) ||
+        __builtin_mul_overflow((uint64_t)M, (uint64_t)(K >> 1), &q_need) ||
+        __builtin_mul_overflow(pad_m64, pad_c64, &sf_need) ||
+        sf_need > UINT64_MAX - 255ULL || ((sf_need + 255ULL) / 256ULL) > 0x7fffffffULL) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "FP4_QUANT_NVFP4: shape/grid overflow");
+        return -1;
+    }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     RtSlot *sx = rt_lookup_handle(st, hx), *sq = rt_lookup_handle(st, hq), *ssf = rt_lookup_handle(st, hsf);
     RtSlot *ss2 = hs2 ? rt_lookup_handle(st, hs2) : NULL;
-    uint32_t pad_m = ((uint32_t)M + 127u) & ~127u;
-    uint32_t pad_c = ((uint32_t)(K >> 4) + 3u) & ~3u;
-    uint64_t x_need = (uint64_t)M * (uint64_t)K;
-    uint64_t q_need = (uint64_t)M * (uint64_t)(K >> 1);
-    uint64_t sf_need = (uint64_t)pad_m * (uint64_t)pad_c;
+    uint32_t pad_m = (uint32_t)pad_m64;
+    uint32_t pad_c = (uint32_t)pad_c64;
     if (!sx || !sq || !ssf || (hs2 && !ss2) ||
         !sx->is_cuda || !sq->is_cuda || !ssf->is_cuda || (ss2 && !ss2->is_cuda) ||
         sx->dtype != DT_BF16 || sq->dtype != DT_U8 || ssf->dtype != DT_U8 || (ss2 && ss2->dtype != DT_F32) ||
         (uint64_t)sx->numel < x_need || (uint64_t)sq->numel < q_need || (uint64_t)ssf->numel < sf_need ||
         (ss2 && ss2->numel < 1) || ((uint64_t)sx->dev_ptr & 15ULL) || ((uint64_t)sq->dev_ptr & 7ULL) ||
-        rt_fp4_slot_overlap(sq, sx) || rt_fp4_slot_overlap(ssf, sx) || rt_fp4_slot_overlap(sq, ssf)) {
+        (ss2 && ((uint64_t)ss2->dev_ptr & 3ULL)) ||
+        rt_fp4_slot_overlap(sq, sx) || rt_fp4_slot_overlap(ssf, sx) || rt_fp4_slot_overlap(sq, ssf) ||
+        (ss2 && (rt_fp4_slot_overlap(sq, ss2) || rt_fp4_slot_overlap(ssf, ss2)))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "FP4_QUANT_NVFP4: bad slot dtype, size, align or alias");
         return -1;

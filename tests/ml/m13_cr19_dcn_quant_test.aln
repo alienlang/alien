@@ -6,6 +6,7 @@
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_dcn_quant_test.aln
 
 (import ml.cuda_dcn_quant :as dcn)
+(import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
@@ -99,6 +100,46 @@
   (if (fx>= idx nl) (reverse acc)
     (make-layer-vecs (fx+ idx 1) nl tot sc (fx+ seed 137) (cons (make-det-f32 tot sc seed) acc))))
 
+;; True when the CPU reference raises for the one-layer stack (cfg c, layer ly).
+(def- ref-raises-p ((c dcn/DcnQuantCfg) (sts dcn/QuantMemoryStats) (x f32-vec) (ly dcn/DcnQuantLayer)) -> bool !try
+  (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack c (list ly) sts) x))))
+
+;; Pins validate-layers! exactly (oversized w-q/qparams/bias, last-element Inf qparams, bf16 layer-bias overflow,
+;; a malformed second layer) and both sides of the bf16 bias rounding boundary (0x7F7F7FFF ok, 0x7F7F8000 raises).
+(def- gate-layer-pins! () -> bool (!io !try)
+  (let* ((cfg-f16 (dcn/make-dcnquantcfg 8 'f16 t 2 8 1))
+         (cfg-bf16 (dcn/make-dcnquantcfg 8 'bf16 t 2 8 1))
+         (cfg-l2 (dcn/make-dcnquantcfg 8 'f16 t 2 8 2))
+         (w-ok (make-det-f32 64 0.1 11))
+         (b-ok (make-det-f32 8 0.1 22))
+         (x-ok (make-det-f32 16 0.2 33))
+         (st (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ok)))
+         (st-bf (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-ok)))
+         (st-l2 (dcn/dcn-quant-pack-stack-from-fp32 cfg-l2 (list w-ok w-ok) (list b-ok b-ok)))
+         (ly0 (car (dcn/dcnquantstack-layers st)))
+         (lyb (car (dcn/dcnquantstack-layers st-bf)))
+         (wq (dcn/dcnquantlayer-w-q ly0))
+         (qp (dcn/dcnquantlayer-qparams ly0))
+         (bv (dcn/dcnquantlayer-bias ly0))
+         (sts (dcn/dcnquantstack-stats st))
+         (nan-qp (put (make-det-f32 16 0.1 5) 3 (f64/ 0.0 0.0)))
+         (ly-2nd (dcn/make-dcnquantlayer wq nan-qp bv 8 8)))
+    (check "ref layer w-q too long raises" (ref-raises-p cfg-f16 sts x-ok (dcn/make-dcnquantlayer (u8-vec-make (fx+ (len wq) 1) 0) qp bv 8 8)))
+    (check "ref layer qparams too long raises" (ref-raises-p cfg-f16 sts x-ok (dcn/make-dcnquantlayer wq (f32-vec-make 17 0.5) bv 8 8)))
+    (check "ref layer bias too long raises" (ref-raises-p cfg-f16 sts x-ok (dcn/make-dcnquantlayer wq qp (f32-vec-make 9 0.0) 8 8)))
+    (check "ref layer qparams last Inf raises"
+           (ref-raises-p cfg-f16 sts x-ok (dcn/make-dcnquantlayer wq (put (make-det-f32 16 0.1 5) 15 (f64/ 1.0 0.0)) bv 8 8)))
+    (check "ref layer bias bf16 overflow raises"
+           (ref-raises-p cfg-bf16 sts x-ok (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q lyb) (dcn/dcnquantlayer-qparams lyb)
+                                                         (put (make-det-f32 8 0.1 22) 4 3.40e38) 8 8)))
+    (check "ref second layer NaN qparams raises"
+           (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-l2 (list ly0 ly-2nd) (dcn/dcnquantstack-stats st-l2)) x-ok))))
+    (check "pack bf16 bias 0x7F7F7FFF ok"
+           (not (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062271))))))))
+    (check "pack bf16 bias 0x7F7F8000 raises"
+           (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062272)))))))
+    t))
+
 ;; Verifies config validation, NaN/Inf & f16 bias overflow fail-closed, and QuantMemoryStats.
 (def- gate-contracts! () -> bool (!io !try)
   (check "bits-ok" (and (dcn/dcn-quant-bits-ok-p 4) (dcn/dcn-quant-bits-ok-p 8)
@@ -140,10 +181,37 @@
     (check "pack NaN bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-nan)))))
     (check "pack f16 +70000 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ovf)))))
     (check "pack f16 -70000 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-novf)))))
+    (let* ((b-bf-ovf (put (make-det-f32 8 0.1 22) 3 3.40e38))
+           (b-bf-novf (put (make-det-f32 8 0.1 22) 5 -3.40e38))
+           (b-bf-ok (put (make-det-f32 8 0.1 22) 3 3.38e38)))
+      (check "pack bf16 +3.40e38 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-ovf)))))
+      (check "pack bf16 -3.40e38 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-novf)))))
+      (check "pack bf16 +3.38e38 bias ok" (fx= (length (dcn/dcnquantstack-layers (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-ok)))) 1)))
     (let* ((st (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ok)))
-           (ref (dcn/dcn-quant-cpu-fp64-ref st (make-det-f32 16 0.2 33))))
-      (check "cpu fp64 ref len == 16" (fx= (len ref) 16))))
-  (print "[OK] cr19_dcn_quant_contracts (cfg/NaN/Inf/f16-bias-overflow fail-closed, 4096x16 QuantMemoryStats 2x/4x)")
+           (st-bf (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-ok)))
+           (x-ok (make-det-f32 16 0.2 33))
+           (ref (dcn/dcn-quant-cpu-fp64-ref st x-ok))
+           (ly0 (car (dcn/dcnquantstack-layers st)))
+           (sts (dcn/dcnquantstack-stats st))
+           (ly-bad-bits (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) (dcn/dcnquantlayer-bias ly0) 4 8))
+           (ly-bad-d (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) (dcn/dcnquantlayer-bias ly0) 8 4))
+           (ly-bad-wq (dcn/make-dcnquantlayer (u8-vec-make 4 0) (dcn/dcnquantlayer-qparams ly0) (dcn/dcnquantlayer-bias ly0) 8 8))
+           (ly-bad-qp (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (f32-vec-make 4 0.0) (dcn/dcnquantlayer-bias ly0) 8 8))
+           (ly-nan-qp (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (put (dcn/dcnquantlayer-qparams ly0) 0 nan-v) (dcn/dcnquantlayer-bias ly0) 8 8))
+           (ly-bad-b (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) (f32-vec-make 2 0.0) 8 8))
+           (ly-ovf-b (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) b-ovf 8 8)))
+      (check "cpu fp64 ref len == 16" (fx= (len ref) 16))
+      (check "ref f16 x0 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st (put x-ok 2 70000.0)))))
+      (check "ref bf16 x0 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st-bf (put x-ok 2 3.40e38)))))
+      (check "ref layer bits mismatch raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-bits) sts) x-ok))))
+      (check "ref layer D mismatch raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-d) sts) x-ok))))
+      (check "ref layer w-q len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-wq) sts) x-ok))))
+      (check "ref layer qparams len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-qp) sts) x-ok))))
+      (check "ref layer qparams NaN raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-nan-qp) sts) x-ok))))
+      (check "ref layer bias len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-b) sts) x-ok))))
+      (check "ref layer bias f16 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-ovf-b) sts) x-ok))))))
+  (gate-layer-pins!)
+  (print "[OK] cr19_dcn_quant_contracts (cfg/NaN/Inf/f16+bf16-overflow/layer-validation fail-closed, 4096x16 QuantMemoryStats 2x/4x)")
   t)
 
 ;; Runs ptxas -v on every kernel in ks for arch, asserting 0 stack / 0 spill / 0 warnings / 0 bra.uni.
@@ -365,10 +433,13 @@
       "  else if(mode==24) dout=dx0; else if(mode==25) dout=dxl; else if(mode==26) dout=dx0+eb;"
       "  else if(mode==27) dout=dw; else if(mode==28) dout=dqp; else if(mode==29) dout=db;"
       "  else if(mode==30) dxl=dx0;"
+      "  else if(mode==31) dx0=0; else if(mode==32) dxl=0; else if(mode==33) dw=0;"
+      "  else if(mode==34) dqp=0; else if(mode==35) db=0; else if(mode==36) dout=0;"
+      "  else if(mode==37){ uF=0; db=0; lb=0; }"
       "  void *args[15]={&dx0,&l0,&dxl,&ll,&dw,&lw,&dqp,&lqp,&db,&lb,&dout,&lo,&uM,&uD,&uF};"
       "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,by,bz,0,NULL,args,NULL);"
       "  CUresult src=p_cuCtxSynchronize();"
-      "  if(mode==0||mode==30) return (rc==0 && src==0) ? 0 : 1;"
+      "  if(mode==0||mode==30||mode==37) return (rc==0 && src==0) ? 0 : 1;"
       "  return (rc==719 || src==719) ? 0 : 1;"
       "}"
       "static int exec_trap(const char *self, const char *dir, const char *kn, int bits, int dt, int mode) {"
@@ -408,11 +479,12 @@
       "  if(!san && !err) err |= test_parity(dir,\"alien_qdcn_q8_bf16\",8,1,1, 1, 65535, 1, 0,0,0, san);"
       "  p_cuCtxDestroy(ctx);"
       "  if(!san && !err) {"
-      "    for(int m=0;m<=30;m++) err |= exec_trap(argv[0],dir,\"alien_qdcn_q4_f16\",4,2,m);"
-      "    int gm[12]={0,1,2,3,5,6,19,20,24,25,29,30};"
-      "    for(int i=0;i<12;i++) err |= exec_trap(argv[0],dir,\"alien_qdcn_q8_f32\",8,0,gm[i]);"
+      "    for(int m=0;m<=37;m++) err |= exec_trap(argv[0],dir,\"alien_qdcn_q4_f16\",4,2,m);"
+      "    int gm[18]={0,1,2,3,5,6,19,20,24,25,29,30,31,32,33,34,35,36};"
+      "    for(int i=0;i<18;i++) err |= exec_trap(argv[0],dir,\"alien_qdcn_q8_f32\",8,0,gm[i]);"
+      "    err |= exec_trap(argv[0],dir,\"alien_qdcn_q8_f32\",8,0,37);"
       "  }"
-      "  if(!err) printf(\"[OK] cr19_dcn_quant_driver (%dx NaN-prefill L=1/2/4/8 fast+scalar parity + %s)\\n\", san?17:18, san?\"exact-size sanitize\":\"M=65535 + guard-bands + +2B/+4B misalign + 39x 719 traps + 4x OK controls\");"
+      "  if(!err) printf(\"[OK] cr19_dcn_quant_driver (%dx NaN-prefill L=1/2/4/8 fast+scalar parity + %s)\\n\", san?17:18, san?\"exact-size sanitize\":\"M=65535 + guard-bands + +2B/+4B misalign + 51x 719 traps + 6x OK controls\");"
       "  return err;"
       "}")
     "\n"))
@@ -631,12 +703,181 @@
         (rt/rt-stop sess)
         (if (eq (at res 0) 'err) (error (str (at res 1))) t)))))
 
+;; Strips trailing comma or brackets from one PTX operand token.
+(def- ptx-clean-tok ((tok str)) -> str
+  (let* ((t1 (if (and (fx> (len tok) 0) (fx= (byte tok (fx- (len tok) 1)) 44)) (sub tok 0 (fx- (len tok) 1)) tok))
+         (t2 (if (and (fx> (len t1) 1) (fx= (byte t1 0) 91) (fx= (byte t1 (fx- (len t1) 1)) 93))
+               (sub t1 1 (fx- (len t1) 1)) t1)))
+    t2))
+
+;; Splits one PTX line on semicolons, returning trimmed non-empty instructions.
+(def- ptx-split-semi ((line str) (acc (list str))) -> (list str)
+  (let ((tr (s/trim line)))
+    (if (or (fx= (len tr) 0) (s/starts-with tr "//") (s/starts-with tr ".")
+            (equal tr "{") (equal tr "}") (s/starts-with tr ")"))
+      acc
+      (let ((parts (s/split-char tr ";")))
+        (ptx-push-parts parts acc)))))
+
+;; Appends trimmed non-empty semicolon parts onto acc.
+(def- ptx-push-parts ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (let ((p (s/trim (car ps))))
+      (ptx-push-parts (cdr ps) (if (fx= (len p) 0) acc (cons p acc))))))
+
+;; Extracts prologue statements up to L_CHK_DONE: as a flat vector.
+(def- ptx-prologue-stmts ((ls (list str)) (acc (list str))) -> (vec str)
+  (if (null ls) (apply vec (reverse acc))
+    (let ((tr (s/trim (car ls))))
+      (if (equal tr "L_CHK_DONE:")
+        (apply vec (reverse acc))
+        (ptx-prologue-stmts (cdr ls) (ptx-split-semi tr acc))))))
+
+;; Parses an unsigned decimal integer into arbitrary-precision int.
+(def- ptx-parse-int ((s0 str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s0)) acc
+    (ptx-parse-int s0 (fx+ i 1) (+ (* acc 10) (fx- (byte s0 i) 48)))))
+
+;; Resolves a PTX register, special register, or decimal literal to its unsigned int value.
+(def- ptx-val ((tok str) (regs (map str int))) -> int
+  (let ((k (ptx-clean-tok tok)))
+    (if (fx= (byte k 0) 37) (get-or regs k 0) (ptx-parse-int k 0 0))))
+
+;; Evaluates a PTX unsigned comparison predicate.
+(def- ptx-cmp ((cmp str) (a int) (b int)) -> bool
+  (cond ((equal cmp "eq") (= a b)) ((equal cmp "ne") (not (= a b)))
+        ((equal cmp "lt") (< a b)) ((equal cmp "gt") (> a b))
+        ((equal cmp "le") (<= a b)) ((equal cmp "ge") (>= a b))
+        (t (error (cat "ptx-cmp: unknown " cmp)))))
+
+;; Executes one PTX prologue instruction, returning (cons status (cons regs preds)).
+(def- ptx-exec-one ((ins str) (regs (map str int)) (preds (map str bool)) (params (map str int)))
+  -> (pair sym (pair (map str int) (map str bool)))
+  (let* ((toks (s/split-ws ins))
+         (t0 (car toks))
+         (guarded (s/starts-with t0 "@"))
+         (run-p (if (not guarded) t
+                  (let* ((neg (s/starts-with t0 "@!"))
+                         (pn (sub t0 (if neg 2 1) (len t0)))
+                         (pv (get-or preds pn nil)))
+                    (if neg (not pv) pv))))
+         (ts (if guarded (cdr toks) toks)))
+    (if (not run-p) (cons 'next (cons regs preds))
+      (let ((op (car ts)) (u64m 18446744073709551616) (u32m 4294967296))
+        (cond
+          ((equal op "trap") (cons 'trap (cons regs preds)))
+          ((equal op "bra") (cons 'done (cons regs preds)))
+          ((s/starts-with op "ld.param.")
+           (let* ((dst (ptx-clean-tok (car (cdr ts))))
+                  (pn (ptx-clean-tok (car (cdr (cdr ts)))))
+                  (v (mod (get-or params pn 0) (if (s/contains op "u64") u64m u32m))))
+             (cons 'next (cons (put regs dst v) preds))))
+          ((equal op "mov.u32")
+           (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (ptx-val (car (cdr (cdr ts))) regs) u32m)) preds)))
+          ((equal op "cvt.u64.u32")
+           (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (ptx-val (car (cdr (cdr ts))) regs) u32m)) preds)))
+          ((equal op "add.u32")
+           (let ((a (ptx-val (car (cdr (cdr ts))) regs)) (b (ptx-val (car (cdr (cdr (cdr ts)))) regs)))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (+ a b) u32m)) preds))))
+          ((equal op "add.u64")
+           (let ((a (ptx-val (car (cdr (cdr ts))) regs)) (b (ptx-val (car (cdr (cdr (cdr ts)))) regs)))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (+ a b) u64m)) preds))))
+          ((equal op "shr.u32")
+           (let* ((a (ptx-val (car (cdr (cdr ts))) regs)) (sh (ptx-val (car (cdr (cdr (cdr ts)))) regs))
+                  (dv (cond ((= sh 1) 2) ((= sh 2) 4) ((= sh 3) 8) (t 1))))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (/ a dv)) preds))))
+          ((equal op "shl.b64")
+           (let* ((a (ptx-val (car (cdr (cdr ts))) regs)) (sh (ptx-val (car (cdr (cdr (cdr ts)))) regs))
+                  (mul (cond ((= sh 1) 2) ((= sh 2) 4) ((= sh 3) 8) (t 1))))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (* a mul) u64m)) preds))))
+          ((or (equal op "and.b32") (equal op "and.b64"))
+           (let ((a (ptx-val (car (cdr (cdr ts))) regs)) (b (ptx-val (car (cdr (cdr (cdr ts)))) regs)))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod a (+ b 1))) preds))))
+          ((equal op "mul.wide.u32")
+           (let ((a (ptx-val (car (cdr (cdr ts))) regs)) (b (ptx-val (car (cdr (cdr (cdr ts)))) regs)))
+             (cons 'next (cons (put regs (ptx-clean-tok (car (cdr ts))) (mod (* a b) u64m)) preds))))
+          ((s/starts-with op "setp.")
+           (let* ((ps (s/split-char op "."))
+                  (cmp (car (cdr ps)))
+                  (has-and (equal (car (cdr (cdr ps))) "and"))
+                  (dst (ptx-clean-tok (car (cdr ts))))
+                  (a (ptx-val (car (cdr (cdr ts))) regs))
+                  (b (ptx-val (car (cdr (cdr (cdr ts)))) regs))
+                  (r0 (ptx-cmp cmp a b))
+                  (r (if has-and (and r0 (get-or preds (ptx-clean-tok (car (cdr (cdr (cdr (cdr ts)))))) nil)) r0)))
+             (cons 'next (cons regs (put preds dst r)))))
+          (t (error (cat "ptx-exec-one: unsupported op: " ins))))))))
+
+;; Evaluates prologue statements [pc, len) returning 'trap or 'pass.
+(def- ptx-eval-loop ((stmts (vec str)) (pc i64) (regs (map str int)) (preds (map str bool)) (params (map str int))) -> sym
+  (if (fx>= pc (len stmts)) 'pass
+    (let* ((r (ptx-exec-one (at stmts pc) regs preds params))
+           (st (car r)) (rp (cdr r)))
+      (cond ((eq st 'trap) 'trap)
+            ((eq st 'done) 'pass)
+            (t (ptx-eval-loop stmts (fx+ pc 1) (car rp) (cdr rp) params))))))
+
+;; Builds a valid baseline parameter and special-register map for M=4, D=32, flags=1.
+(def- ptx-base-params ((bits i64)) -> (map str int)
+  (let ((wlen (if (fx= bits 4) 512 1024)))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "p_x0" 1048576) "p_x0_len" 128) "p_xl" 2097152) "p_xl_len" 128)
+      "p_w" 3145728) "p_w_len" wlen) "p_qp" 4194304) "p_qp_len" 64)
+      "p_bias" 5242880) "p_bias_len" 32) "p_out" 6291456) "p_out_len" 128)
+      "p_M" 4) "p_D" 32) "p_flags" 1)))
+
+;; Builds default CUDA launch special-register values for M=4, D=32.
+(def- ptx-base-regs () -> (map str int)
+  (put (put (put (put (put (put (map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+    "%nctaid.x" 4) "%nctaid.y" 4) "%nctaid.z" 1))
+
+;; Evaluates 16 semantic guard cases (valid controls, 6 NULL traps, alias/align/len/grid/wrap) on one kernel.
+(def- verify-kernel-guards! ((k dcn/DcnQuantKSpec) (bits i64)) -> i64
+  (let* ((nm (dcn/dcnquantkspec-name k))
+         (stmts (ptx-prologue-stmts (s/split-lines (dcn/dcnquantkspec-ptx k)) nil))
+         (bp (ptx-base-params bits))
+         (br (ptx-base-regs))
+         (bp-nb (put (put (put bp "p_flags" 0) "p_bias" 0) "p_bias_len" 0))
+         (wrap-ptr (- 18446744073709551616 16)))
+    (check (cat nm " valid pass") (eq (ptx-eval-loop stmts 0 br (map) bp) 'pass))
+    (check (cat nm " flags=0 bias=0 pass") (eq (ptx-eval-loop stmts 0 br (map) bp-nb) 'pass))
+    (check (cat nm " layer0 xl==x0 pass") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_xl" 1048576)) 'pass))
+    (check (cat nm " NULL p_x0 traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_x0" 0)) 'trap))
+    (check (cat nm " NULL p_xl traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_xl" 0)) 'trap))
+    (check (cat nm " NULL p_w traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_w" 0)) 'trap))
+    (check (cat nm " NULL p_qp traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_qp" 0)) 'trap))
+    (check (cat nm " NULL p_out traps (f=1)") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_out" 0)) 'trap))
+    (check (cat nm " NULL p_out traps (f=0)") (eq (ptx-eval-loop stmts 0 br (map) (put bp-nb "p_out" 0)) 'trap))
+    (check (cat nm " NULL p_bias traps (f=1)") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_bias" 0)) 'trap))
+    (check (cat nm " out==x0 alias traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_out" 1048576)) 'trap))
+    (check (cat nm " out==w alias traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_out" 3145728)) 'trap))
+    (check (cat nm " qp+4 misalign traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_qp" 4194308)) 'trap))
+    (check (cat nm " short x0_len traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_x0_len" 127)) 'trap))
+    (check (cat nm " nctaid.z=2 traps") (eq (ptx-eval-loop stmts 0 (put br "%nctaid.z" 2) (map) bp) 'trap))
+    (check (cat nm " p_out wrap traps") (eq (ptx-eval-loop stmts 0 br (map) (put bp "p_out" wrap-ptr)) 'trap))
+    16))
+
+;; Runs the GPU-free semantic PTX guard evaluator across all 6 kernels (96 checks).
+(def- gate-ptx-guard-emu! () -> bool !io
+  (let* ((ks (dcn/dcn-quant-all-kernels-for "sm_80"))
+         (c0 (verify-kernel-guards! (car ks) 8))
+         (c1 (verify-kernel-guards! (car (cdr ks)) 8))
+         (c2 (verify-kernel-guards! (car (cdr (cdr ks))) 8))
+         (c3 (verify-kernel-guards! (car (cdr (cdr (cdr ks)))) 4))
+         (c4 (verify-kernel-guards! (car (cdr (cdr (cdr (cdr ks))))) 4))
+         (c5 (verify-kernel-guards! (car (cdr (cdr (cdr (cdr (cdr ks)))))) 4))
+         (tot (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ c4 c5))))
+    (check "96 semantic PTX guard checks" (fx= tot 96))
+    (print "[OK] cr19_dcn_quant_ptx_guard_emu (6/6 kernels x 16 semantic cases = 96/96: 6x NULL traps + flags=0/xl==x0 controls + alias/align/len/grid/wrap)")
+    t))
+
 ;; Main test entrypoint with sh/with-temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "cr19_dcn_quant"
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-contracts!)
+      (gate-ptx-guard-emu!)
       (gate-ptx-matrix! dir)
       (if (cuda-enabled-p)
         (let ((dr (gate-gpu-driver! dir)))

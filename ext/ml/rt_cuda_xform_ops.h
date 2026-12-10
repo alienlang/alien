@@ -23060,6 +23060,10 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
         XF_ERR("ERR_PARSE", "norm fwd: bad M/D/eps");
         return false;
     }
+    if (!isfinite((float)eps)) {
+        XF_ERR("ERR_INVALID_ARG", "norm fwd: eps must stay finite as f32 (every path passes (float)eps)");
+        return false;
+    }
     int64_t MD = 0;
     unsigned tpr = 0, rpb = 0;
     bool wide_rms = (kind != 2 && D > 8192 && D <= 65536 && (D & 7) == 0);
