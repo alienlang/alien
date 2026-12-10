@@ -124,15 +124,23 @@ export class DesktopAdspMeterController {
     this.latestBands.fill(0);
     if (this.wasm) {
       try {
-        this.wasm.inView.fill(0);
-        for (let ch = 0; ch < this.wasm.outViews.length; ch++) {
-          if (this.wasm.outViews[ch]) this.wasm.outViews[ch].fill(0);
-        }
         if (this.wasm.ex && this.wasm.ex.memory && this.wasm.ex.memory.buffer) {
           new Uint8Array(this.wasm.ex.memory.buffer).fill(0);
         }
       } catch (_err) {
-        // Ignore detached buffer during teardown.
+        // Ignore detached linear memory during teardown.
+      }
+      try {
+        if (this.wasm.inView) this.wasm.inView.fill(0);
+      } catch (_err) {
+        // Ignore detached input view.
+      }
+      for (let ch = 0; ch < (this.wasm.outViews ? this.wasm.outViews.length : 0); ch++) {
+        try {
+          if (this.wasm.outViews[ch]) this.wasm.outViews[ch].fill(0);
+        } catch (_err) {
+          // Ignore detached output view.
+        }
       }
       this.wasm = null;
     }
