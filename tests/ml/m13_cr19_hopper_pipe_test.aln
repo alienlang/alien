@@ -145,15 +145,191 @@
 (def- audit-pipe-ks ((ks (list s90/RecsysSm90aKSpec))) -> bool
   (if (null ks) t (progn (audit-pipe-k (car ks)) (audit-pipe-ks (cdr ks)))))
 
-;; Verifies all 15 kernels pass structural/guard audit and fail-closed arg validation.
+;; Strips trailing comments and splits a PTX body into trimmed semicolon-delimited statements.
+(def- split-ptx-stmts ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln0 (car lines))
+           (ci (string-find ln0 "//" 0))
+           (ln (s/trim (if (fx< ci 0) ln0 (sub ln0 0 ci)))))
+      (if (or (fx= (len ln) 0) (s/starts-with ln ".") (equal ln "{") (equal ln "}"))
+        (split-ptx-stmts (cdr lines) acc)
+        (split-ptx-stmts (cdr lines) (append (reverse (s/split-str ln ";")) acc))))))
+
+;; Evaluates a PTX integer/register operand in exact unsigned BigInt arithmetic.
+(def- gev-val ((tok str) (regs (map str int)) (sregs (map str int))) -> int
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((has sregs t1) (map-get-or sregs t1 0))
+      ((has regs t1) (map-get-or regs t1 0))
+      (t (let ((p (s/parse-int-strict t1))) (if (null p) 0 p))))))
+
+;; Evaluates exact u64/u32 PTX guard prologue until 'trap or first global access ('ok).
+(def- gev-run ((stmts (list str)) (params (map str int)) (sregs (map str int))
+               (regs (map str int)) (preds (map str bool))) -> sym
+  (if (null stmts)
+    'ok
+    (let ((st0 (s/trim (car stmts))))
+      (if (or (fx= (len st0) 0) (s/ends-with st0 ":"))
+        (gev-run (cdr stmts) params sregs regs preds)
+        (let* ((guarded (s/starts-with st0 "@"))
+               (sp0 (if guarded (s/index-of st0 " ") -1))
+               (ptok (if (and guarded (fx> sp0 0)) (sub st0 1 sp0) ""))
+               (neg (s/starts-with ptok "!"))
+               (pnm (if neg (sub ptok 1 (len ptok)) ptok))
+               (pval (if guarded (let ((v (map-get-or preds pnm nil))) (if neg (not v) v)) t))
+               (st (if (and guarded (fx> sp0 0)) (s/trim (sub st0 (fx+ sp0 1) (len st0))) st0)))
+          (cond
+            ((not pval) (gev-run (cdr stmts) params sregs regs preds))
+            ((equal st "trap") 'trap)
+            ((equal st "ret") 'ret)
+            ((or (s/starts-with st "ld.global") (s/starts-with st "st.global")) 'ok)
+            (t
+             (let* ((sp (s/index-of st " "))
+                    (op (if (fx< sp 0) st (sub st 0 sp)))
+                    (ops (if (fx< sp 0) nil (s/split-str (sub st (fx+ sp 1) (len st)) ",")))
+                    (u32m 4294967296)
+                    (u64m 18446744073709551616))
+               (cond
+                 ((s/starts-with op "ld.param.")
+                  (let* ((dst (s/trim (at ops 0)))
+                         (pn0 (s/trim (at ops 1)))
+                         (pn (sub pn0 1 (fx- (len pn0) 1))))
+                    (gev-run (cdr stmts) params sregs (put regs dst (map-get-or params pn 0)) preds)))
+                 ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
+                  (let ((v (mod (gev-val (at ops 1) regs sregs) u32m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "add.u32")
+                  (let ((v (mod (+ (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u32m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "shr.u32")
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) u32m))
+                         (sh (gev-val (at ops 2) regs sregs))
+                         (div
+                           (cond
+                             ((= sh 6) 64)
+                             ((= sh 4) 16)
+                             (t 1))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) (/ a div)) preds)))
+                 ((equal op "shr.u64")
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) u64m))
+                         (sh (gev-val (at ops 2) regs sregs))
+                         (div
+                           (cond
+                             ((= sh 60) 1152921504606846976)
+                             ((= sh 32) u32m)
+                             (t 1))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) (/ a div)) preds)))
+                 ((equal op "mul.wide.u32")
+                  (let ((v (* (mod (gev-val (at ops 1) regs sregs) u32m)
+                              (mod (gev-val (at ops 2) regs sregs) u32m))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "mul.lo.u64")
+                  (let ((v (mod (* (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u64m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "mul.hi.u64")
+                  (let ((v (/ (* (gev-val (at ops 1) regs sregs) (gev-val (at ops 2) regs sregs)) u64m)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((or (equal op "or.b64") (equal op "and.b64"))
+                  (let* ((a (mod (gev-val (at ops 1) regs sregs) 16))
+                         (b (mod (gev-val (at ops 2) regs sregs) 16))
+                         (v
+                           (cond
+                             ((equal op "or.b64")
+                              (if (and (= a 0) (= b 0)) 0 1))
+                             ((and (not (= a 0)) (not (= b 0)))
+                              (mod a (+ b 1)))
+                             (t 0))))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((equal op "selp.u32")
+                  (let* ((p (map-get-or preds (s/trim (at ops 3)) nil))
+                         (v (gev-val (if p (at ops 1) (at ops 2)) regs sregs)))
+                    (gev-run (cdr stmts) params sregs (put regs (s/trim (at ops 0)) v) preds)))
+                 ((s/starts-with op "setp.")
+                  (let* ((a (gev-val (at ops 1) regs sregs))
+                         (b (gev-val (at ops 2) regs sregs))
+                         (r (cond
+                              ((s/starts-with op "setp.eq.") (= a b))
+                              ((s/starts-with op "setp.ne.") (not (= a b)))
+                              ((s/starts-with op "setp.lt.") (< a b))
+                              ((s/starts-with op "setp.gt.") (> a b))
+                              ((s/starts-with op "setp.ge.") (>= a b))
+                              (t nil))))
+                    (gev-run (cdr stmts) params sregs regs (put preds (s/trim (at ops 0)) r))))
+                 (t (gev-run (cdr stmts) params sregs regs preds)))))))))))
+
+;; Builds MoE guard test params for (e, slot, k, n) with given x/w/out/sx lengths.
+(def- mk-moe-gparams ((dn bool) (e i64) (slot i64) (k i64) (n i64)
+                      (lx int) (lw int) (lo int)) -> (map str int)
+  (let* ((m0 (put (put (put (put (put (put (put (put (make-map)
+                  "p_counts" 65536) "p_counts_len" e)
+                  "p_out" 131072) "p_out_len" lo)
+                  "p_e" e) "p_cap" slot) "p_t" slot) "p_sx" 196608))
+         (m1 (put (put m0 "p_sx_len" (* e slot)) "p_sa" 196608))
+         (m2 (put m1 "p_sa_len" (* e slot))))
+    (if dn
+      (put (put (put (put (put (put m2 "p_a" 262144) "p_a_len" lx)
+                          "p_wd" 327680) "p_wd_len" lw) "p_h" k) "p_d" n)
+      (put (put (put (put (put (put (put (put m2 "p_x" 262144) "p_x_len" lx)
+                                    "p_wg" 327680) "p_wg_len" lw)
+                               "p_wu" 393216) "p_wu_len" lw) "p_d" k) "p_h" n))))
+
+;; Verifies all 9 pipelined MoE kernels trap on 64-bit E*slot*N / E*slot*K / E*N*K overflow and pass valid control.
+(def- check-moe-u64-one ((k s90/RecsysSm90aKSpec)) -> bool
+  (let ((nm (s90/recsyssm90akspec-name k)))
+    (if (not (s/starts-with nm "moe_sm90a_pipe_"))
+      t
+      (let* ((ptx (s90/recsyssm90akspec-ptx k))
+             (bi (string-find ptx "{" 0))
+             (stmts (split-ptx-stmts (s/split-lines (sub ptx (fx+ bi 1) (len ptx))) nil))
+             (dn (s/contains nm "_down_"))
+             (sr17 (put (put (put (put (put (put (make-map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+                                  "%nctaid.x" 1) "%nctaid.y" 1) "%nctaid.z" 17))
+             (sr64 (put sr17 "%nctaid.z" 64))
+             (u64m 18446744073709551616)
+             ;; E=17, slot=1010765600, N=1073545234, K=1: E*slot*N wraps u64 to 2153765184!
+             (wrap-n (mod (* 17 (* 1010765600 1073545234)) u64m))
+             (p-bad-n (mk-moe-gparams dn 17 1010765600 1 1073545234 (* 17 1010765600) (* 17 1073545234) wrap-n))
+             ;; E=64, slot=1073741823, K=1073741823, N=1: E*slot*K overflows u64!
+             (wrap-k (mod (* 64 (* 1073741823 1073741823)) u64m))
+             (p-bad-k (mk-moe-gparams dn 64 1073741823 1073741823 1 wrap-k (* 64 1073741823) (* 64 1073741823)))
+             ;; E=64, slot=1, K=1073741823, N=1073741823: E*N*K overflows u64!
+             (p-bad-w (mk-moe-gparams dn 64 1 1073741823 1073741823 (* 64 1073741823) wrap-k (* 64 1073741823)))
+             ;; Exact 2^64 products wrap to 0, so only the mul.hi traps can catch them.
+             (p-k64 (mk-moe-gparams dn 64 536870912 536870912 1 0 (* 64 536870912) (* 64 536870912)))
+             (p-w64 (mk-moe-gparams dn 64 1 536870912 536870912 (* 64 536870912) 0 (* 64 536870912)))
+             ;; Products in [2^60, 2^64) with matching lengths, so only the >>60 traps can catch them.
+             (big (* 64 (* 1073741823 33554432)))
+             (p-x60 (mk-moe-gparams dn 64 1073741823 33554432 1 big (* 64 33554432) (* 64 1073741823)))
+             (p-o60 (mk-moe-gparams dn 64 1073741823 1 33554432 (* 64 1073741823) (* 64 33554432) big))
+             (p-w60 (mk-moe-gparams dn 64 1 33554432 1073741823 (* 64 33554432) big (* 64 1073741823)))
+             ;; Valid control: E=17, slot=64, K=64, N=1024 -> must NOT trap!
+             (p-ok (mk-moe-gparams dn 17 64 64 1024 (* 17 (* 64 64)) (* 17 (* 64 1024)) (* 17 (* 64 1024)))))
+        (check (cat nm ": traps on E*slot*N u64 wrap") (eq (gev-run stmts p-bad-n sr17 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K u64 wrap") (eq (gev-run stmts p-bad-k sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K u64 wrap") (eq (gev-run stmts p-bad-w sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K = 2^64 (mul.hi)") (eq (gev-run stmts p-k64 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K = 2^64 (mul.hi)") (eq (gev-run stmts p-w64 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*K >= 2^60") (eq (gev-run stmts p-x60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*slot*N >= 2^60") (eq (gev-run stmts p-o60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": traps on E*N*K >= 2^60") (eq (gev-run stmts p-w60 sr64 (make-map) (make-map)) 'trap))
+        (check (cat nm ": passes valid control") (eq (gev-run stmts p-ok sr17 (make-map) (make-map)) 'ok))
+        t))))
+
+;; Loops check-moe-u64-one over all kernel specs.
+(def- check-moe-u64-all ((ks (list s90/RecsysSm90aKSpec))) -> bool
+  (if (null ks) t (progn (check-moe-u64-one (car ks)) (check-moe-u64-all (cdr ks)))))
+
+;; Verifies all 15 kernels pass structural/guard audit, semantic 64-bit overflow guard eval, and fail-closed arg validation.
 (def- gate1c-audit! () -> bool (!io !try)
   (let ((ks (p90/recsys-sm90a-pipe-all-kernels)))
     (check "15 pipelined/ws sm_90a kernels" (fx= (length ks) 15))
     (audit-pipe-ks ks)
+    (check-moe-u64-all ks)
     (check "bad prec rejected (dcn pipe)" (fails-p (lambda () (p90/dcn-sm90a-pipe-fwd-ptx 'f32))))
     (check "bad prec rejected (dcn ws)" (fails-p (lambda () (p90/dcn-sm90a-ws-fwd-ptx 'f32))))
     (check "bad mode rejected (moe pipe)" (fails-p (lambda () (p90/moe-sm90a-pipe-gemm-ptx 'bf16 'gelu))))
-    (print "[PASS] Gate 1c: 15-kernel structural/SW128/pipeline/mbarrier/guard audit")
+    (print "[PASS] Gate 1c: 15-kernel structural/SW128/pipeline/mbarrier/guard audit + 9-kernel u64 overflow guard eval")
     t))
 
 ;; Runs ptxas -v -arch=sm_90a on one kernel spec, requiring 0 stack, 0 spill, and 0 warnings.
