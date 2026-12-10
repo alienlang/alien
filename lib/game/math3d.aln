@@ -4,6 +4,7 @@
 (module game.math3d
   (import game.core :as gcore)
   (import game.draw :as gdraw)
+  (import game.math3d_guard :as m3g)
   (export m3-clamp01 m3-lerp m3-pack-rgba m3-shade-rgba m3-fog-rgba
           m3-rot-x m3-rot-y m3-proj-x m3-proj-y m3-proj-s
           m3-emit-quad m3-emit-box m3-emit-octa-gate m3-emit-starfighter)
