@@ -271,6 +271,13 @@ void ampk_metal_test_notify_create(void) {
     if (cb) cb(ctx);
 }
 
+int ampk_metal_test_has_footprint_hook(void) {
+    MTL_HOOK_LOCK();
+    int has = g_test_fp_hook != NULL;
+    MTL_HOOK_UNLOCK();
+    return has;
+}
+
 int ampk_metal_test_measure_footprint(uint64_t *out_bytes) {
     MTL_HOOK_LOCK();
     ampk_metal_footprint_hook_fn fn = g_test_fp_hook;
@@ -608,7 +615,7 @@ int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env
     uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
     uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    if (emb > AMPK_MTL_MAX_REDUCTION || hd > AMPK_MTL_MAX_REDUCTION || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
+    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
         if (out_reason) *out_reason = AMPK_MTL_REJ_REDUCTION_LEN;
         return 0;
     }
@@ -665,25 +672,37 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     if (!m || !qe) return ampk_set_err(e, AMPK_ERR_ARG, "invalid Metal init arguments");
     ampk_metal_open_lock();
 
-    uint32_t reason = AMPK_MTL_OK;
+    uint32_t reason = AMPK_MTL_OK, created = 0u;
+    int rc = AMPK_ERR_UNSUPPORTED;
+    const char *msg = "Metal initialization failed";
+    uint64_t fp_before = 0u, limit = 0u;
+    uint64_t map_w = (m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u;
+    int check_fp = ampk_metal_test_has_footprint_hook();
+
     if (!ampk_metal_qual_entry_valid(qe)) {
-        ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_BAD_PROFILE, 0u, 0u, qe);
-        ampk_metal_open_unlock();
-        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "invalid Metal qualification profile or binding");
+        reason = AMPK_MTL_REJ_BAD_PROFILE;
+        msg = "invalid Metal qualification profile or binding";
+        goto fail;
     }
     if (!ampk_metal_plan_eligible(m, &qe->env, NULL, &reason)) {
-        ampk_metal_fill_stats(&m->metal_stats, 0u, reason, 0u, 0u, qe);
-        ampk_metal_open_unlock();
-        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "plan outside Metal eligibility or envelope");
+        msg = "plan outside Metal eligibility or envelope";
+        goto fail;
     }
-    if (!ampk_metal_test_skip_msl_hash() && qe->msl_hash != AMPK_METAL_MSL_XXH64) {
-        ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_MSL_HASH, 0u, 0u, qe);
-        ampk_metal_open_unlock();
-        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "Metal MSL hash mismatch");
+    if (!ampk_metal_test_skip_msl_hash() &&
+        (qe->msl_hash != AMPK_METAL_MSL_XXH64 ||
+         !qe->compile_opts_tag || !mtl_str_eq(qe->compile_opts_tag, AMPK_MTL_COMPILE_TAG))) {
+        reason = AMPK_MTL_REJ_MSL_HASH;
+        msg = "Metal MSL hash or compile options tag mismatch";
+        goto fail;
+    }
+    if (check_fp && !ampk_metal_test_measure_footprint(&fp_before)) {
+        reason = AMPK_MTL_REJ_FOOTPRINT;
+        rc = AMPK_ERR_MEMORY;
+        msg = "Metal init footprint query failed";
+        goto fail;
     }
 
-    uint64_t fp_before = 0u;
-    int has_fp = ampk_metal_test_measure_footprint(&fp_before);
+    created = 1u;
     if (out_obj_created) *out_obj_created = 1;
     ampk_metal_test_notify_create();
 
@@ -691,45 +710,46 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     const char *live_name = NULL;
     if (ampk_metal_test_get_live_device_mock(&live_fam, &live_name)) {
         if (live_fam != qe->highest_apple_gpu_family || !mtl_str_eq(live_name, qe->mtl_device_name)) {
-            ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_DEVICE_BIND, 1u, 0u, qe);
-            ampk_metal_open_unlock();
-            return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "live Metal device family or name mismatch");
+            reason = AMPK_MTL_REJ_DEVICE_BIND;
+            msg = "live Metal device family or name mismatch";
+            goto fail;
         }
     }
 
     uint64_t max_buf = ampk_metal_test_get_max_buf_hook();
-    if (max_buf > 0u) {
-        if (m->lay.r5_off > max_buf) {
-            ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_MAX_BUF_LEN, 1u, 0u, qe);
-            ampk_metal_open_unlock();
-            return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "slab exceeds Metal maxBufferLength");
-        }
-        uint32_t nt = ampk_le32(m->tensors_sec);
-        uint32_t ns = ampk_le32(m->tensors_sec + 4u);
-        const uint8_t *sp = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * nt;
-        for (uint32_t i = 0u; i < ns; i++) {
-            uint64_t ssz = ampk_le64(sp + 16ull * i + 8u);
-            if (ssz > max_buf) {
-                ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_MAX_BUF_LEN, 1u, 0u, qe);
-                ampk_metal_open_unlock();
-                return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "weight span exceeds Metal maxBufferLength");
-            }
+    if (m->lay.r5_off == 0u || (max_buf > 0u && m->lay.r5_off > max_buf)) {
+        reason = AMPK_MTL_REJ_MAX_BUF_LEN;
+        msg = "slab exceeds Metal maxBufferLength";
+        goto fail;
+    }
+    uint32_t nt = ampk_le32(m->tensors_sec);
+    uint32_t ns = ampk_le32(m->tensors_sec + 4u);
+    const uint8_t *sp = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * nt;
+    for (uint32_t i = 0u; i < ns; i++) {
+        uint64_t ssz = ampk_le64(sp + 16ull * i + 8u);
+        if (ssz == 0u || (max_buf > 0u && ssz > max_buf)) {
+            reason = AMPK_MTL_REJ_MAX_BUF_LEN;
+            msg = "weight span exceeds Metal maxBufferLength";
+            goto fail;
         }
     }
-
-    if (has_fp) {
-        uint64_t limit = qe->allowance_bytes + ((m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u);
+    if (!ampk_add48(qe->allowance_bytes, map_w, &limit)) {
+        reason = AMPK_MTL_REJ_FOOTPRINT;
+        rc = AMPK_ERR_MEMORY;
+        msg = "Metal init footprint allowance overflow";
+        goto fail;
+    }
+    if (check_fp) {
         uint64_t fp_after = 0u;
         int ok1 = ampk_metal_test_measure_footprint(&fp_after);
-        int over1 = (!ok1) || (fp_after > fp_before && (fp_after - fp_before) > limit);
-        if (over1) {
+        if (!ok1 || (fp_after > fp_before && (fp_after - fp_before) > limit)) {
             /* Repeat footprint measurement once before deciding; fail closed on query failure (Section 7.3 step 9). */
             int ok2 = ampk_metal_test_measure_footprint(&fp_after);
-            int over2 = (!ok2) || (fp_after > fp_before && (fp_after - fp_before) > limit);
-            if (over2) {
-                ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_FOOTPRINT, 1u, 0u, qe);
-                ampk_metal_open_unlock();
-                return ampk_set_err(e, AMPK_ERR_MEMORY, "Metal init footprint exceeded allowance");
+            if (!ok2 || (fp_after > fp_before && (fp_after - fp_before) > limit)) {
+                reason = AMPK_MTL_REJ_FOOTPRINT;
+                rc = AMPK_ERR_MEMORY;
+                msg = "Metal init footprint exceeded allowance";
+                goto fail;
             }
         }
     }
@@ -738,6 +758,11 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     ampk_metal_fill_stats(&m->metal_stats, 1u, AMPK_MTL_OK, 1u, 0u, qe);
     ampk_metal_open_unlock();
     return AMPK_OK;
+
+fail:
+    ampk_metal_fill_stats(&m->metal_stats, 0u, reason, created, 0u, qe);
+    ampk_metal_open_unlock();
+    return ampk_set_err(e, rc, msg);
 }
 
 int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
