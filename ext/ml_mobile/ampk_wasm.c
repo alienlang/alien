@@ -7,6 +7,11 @@
 #if defined(__wasm__)
 #include "ampk_meta_tail.h"
 
+/* Compile-time ABI layout lock matching ext/ml_mobile/ampk_wasm_loader.js _writeOpts (Addendum Section 2). */
+_Static_assert(sizeof(ampk_open_opts) == 56u, "ampk_open_opts wasm32 size must match ampk_wasm_loader.js");
+_Static_assert(offsetof(ampk_open_opts, force_tier) == 44u, "force_tier wasm32 offset mismatch");
+_Static_assert(offsetof(ampk_open_opts, metal_profile_policy) == 48u, "metal_profile_policy wasm32 offset mismatch");
+
 #define AMPK_WASM_CTL_BYTES 16384u
 #define AMPK_WASM_MAX_PAGES 65535ull /* 4 GiB - 64 KiB: prevents 32-bit pointer wraparound */
 
@@ -158,6 +163,9 @@ static int spans_overlap(const void *a, size_t na, const void *b, size_t nb) {
 
 static int validate_wasm_opts(const ampk_open_opts *o, const ampk_tier **out_tier, ampk_err *e) {
     if (o) {
+        if (o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+            return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+        }
         if (o->weights != AMPK_WEIGHTS_COPY) {
             return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "WebAssembly supports copy weights mode only");
         }
@@ -671,12 +679,18 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
 }
 
 int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)fd; (void)o; (void)out;
+    (void)fd; (void)out;
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly");
 }
 
 int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)path; (void)o; (void)out;
+    (void)path; (void)out;
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly");
 }
 

@@ -95,6 +95,35 @@ static ampk_metal_envelope generous_env(void) {
     return e;
 }
 
+static ampk_metal_ftz_params valid_ftz_params(void) {
+    ampk_metal_ftz_params p;
+    memset(&p, 0, sizeof(p));
+    p.input_daz = 0u;
+    p.tininess_rule = AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE;
+    p.compare_daz = 0u;
+    p.daz_sign = AMPK_FTZ_SIGN_NA;
+    p.ftz_sign = AMPK_FTZ_SIGN_SIGNED;
+    return p;
+}
+
+static ampk_metal_qual_entry make_qual_entry(const char *pfx, uint32_t profile, uint32_t fam,
+                                             const char *dev_name, uint64_t allow, ampk_metal_envelope env) {
+    ampk_metal_qual_entry e;
+    memset(&e, 0, sizeof(e));
+    e.device_model_prefix = pfx;
+    e.gpu_family = "Apple9";
+    e.os_build = "24D81";
+    e.msl_hash = AMPK_METAL_MSL_XXH64;
+    e.compile_opts_tag = AMPK_MTL_COMPILE_TAG;
+    e.allowance_bytes = allow;
+    e.profile = profile;
+    e.highest_apple_gpu_family = fam;
+    e.mtl_device_name = dev_name;
+    if (profile == AMPK_MTL_PROF_FTZ_V1) e.ftz = valid_ftz_params();
+    e.env = env;
+    return e;
+}
+
 static ampk_metal_test_env make_override_env(uint64_t allowance, ampk_metal_envelope env) {
     ampk_metal_test_env te;
     memset(&te, 0, sizeof(te));
@@ -103,13 +132,8 @@ static ampk_metal_test_env make_override_env(uint64_t allowance, ampk_metal_enve
     te.os_build = "24D81";
     te.has_override_entry = 1;
     te.skip_msl_hash_check = 0;
-    te.override_entry.device_model_prefix = "Mac16,";
-    te.override_entry.gpu_family = "Apple9";
-    te.override_entry.os_build = "24D81";
-    te.override_entry.msl_hash = AMPK_METAL_MSL_XXH64;
-    te.override_entry.compile_opts_tag = AMPK_MTL_COMPILE_TAG;
-    te.override_entry.allowance_bytes = allowance;
-    te.override_entry.env = env;
+    te.override_entry = make_qual_entry("Mac16,", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9,
+                                        "Apple M4 Pro", allowance, env);
     return te;
 }
 
@@ -171,14 +195,8 @@ static int test_prefix_qualification(const char *q_path) {
 
     /* Mock table with qualified Mac16, / 24D81; test unlisted OS build 25Z999. */
     ampk_metal_qual_entry tab[1];
-    memset(tab, 0, sizeof(tab));
-    tab[0].device_model_prefix = "Mac16,";
-    tab[0].gpu_family = "Apple9";
-    tab[0].os_build = "24D81";
-    tab[0].msl_hash = AMPK_METAL_MSL_XXH64;
-    tab[0].compile_opts_tag = AMPK_MTL_COMPILE_TAG;
-    tab[0].allowance_bytes = 16ull * 1024ull * 1024ull;
-    tab[0].env = generous_env();
+    tab[0] = make_qual_entry("Mac16,", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9,
+                             "Apple M4 Pro", 16ull * 1024ull * 1024ull, generous_env());
 
     ampk_metal_test_env te;
     memset(&te, 0, sizeof(te));
@@ -677,6 +695,199 @@ static int test_cmd_err_step_and_sample(const char *q_path) {
 #endif
 }
 
+/* Test 7: Exact vs comma-prefix matching ("Mac16,1" vs "Mac16,10"), cross-profile non-intersection
+ * validator + negative fixtures, and STRICT-preferred resolution under AMPK_METAL_POLICY_ANY. */
+static int test_model_matching_and_cross_profile(const char *q_path) {
+    reset_all_hooks();
+    const uint64_t allow = 16ull * 1024ull * 1024ull;
+    ampk_metal_envelope gen = generous_env();
+
+    /* Built-in qualification table stays honestly empty and passes structural validation. */
+    size_t bt_cnt = 99u;
+    const ampk_metal_qual_entry *bt = ampk_metal_qual_table(&bt_cnt);
+    CHECK(bt_cnt == 0u && ampk_metal_qual_table_valid(bt, bt_cnt) == 1, "builtin table valid & empty");
+
+    /* Exact "Mac16,1" must match "Mac16,1" and NEVER match "Mac16,10". */
+    ampk_metal_qual_entry tab_exact[2];
+    tab_exact[0] = make_qual_entry("Mac16,1", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen);
+    tab_exact[1] = make_qual_entry("Mac16,10", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4 Max", allow, gen);
+    CHECK(ampk_metal_qual_table_valid(tab_exact, 2u) == 1, "Mac16,1 and Mac16,10 non-intersecting");
+
+    ampk_open_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.threads = 1u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull << 20;
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+
+    ampk_metal_test_env te;
+    memset(&te, 0, sizeof(te));
+    te.active = 1; te.os_build = "24D81"; te.custom_table = tab_exact; te.custom_table_count = 2u;
+
+    /* Mac16,1 -> STRICT; Mac16,10 -> FTZ_V1; Mac16,11 -> unqualified device! */
+    ampk_model *m = NULL; ampk_err err = {0, NULL}; ampk_metal_open_stats st;
+    te.device_model = "Mac16,1"; ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "exact Mac16,1 open");
+    CHECK(ampk_metal_active_profile(m) == AMPK_MTL_PROF_STRICT, "Mac16,1 STRICT");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.profile == AMPK_MTL_PROF_STRICT, "stats STRICT");
+    ampk_close(m);
+
+    te.device_model = "Mac16,10"; ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "exact Mac16,10 open");
+    CHECK(ampk_metal_active_profile(m) == AMPK_MTL_PROF_FTZ_V1, "Mac16,10 FTZ_V1");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.profile == AMPK_MTL_PROF_FTZ_V1, "stats FTZ_V1");
+    ampk_close(m);
+
+    te.device_model = "Mac16,11"; ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "Mac16,11 fallback");
+    CHECK(ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "Mac16,11 NONE");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_UNQUALIFIED_DEVICE, "Mac16,11 rej");
+    ampk_close(m);
+
+    /* Comma-terminated family prefix "Mac16," matches Mac16,1 and Mac16,10, NOT bare "Mac16," or "Mac16". */
+    ampk_metal_qual_entry tab_pfx[1] = {
+        make_qual_entry("Mac16,", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen)
+    };
+    CHECK(ampk_metal_qual_table_valid(tab_pfx, 1u) == 1, "comma prefix table valid");
+    te.custom_table = tab_pfx; te.custom_table_count = 1u;
+    te.device_model = "Mac16,10"; ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_FTZ_V1, "pfx Mac16,10");
+    ampk_close(m);
+    te.device_model = "Mac16,"; ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "bare Mac16, no match");
+    ampk_close(m);
+
+    /* Valid cross-profile pair (same prefix, family, name; FTZ_V1 listed BEFORE STRICT -> STRICT still wins!). */
+    ampk_metal_qual_entry pair_ok[2];
+    pair_ok[0] = make_qual_entry("Mac16,1", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen);
+    pair_ok[1] = make_qual_entry("Mac16,1", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen);
+    CHECK(ampk_metal_qual_table_valid(pair_ok, 2u) == 1, "valid cross-profile pair");
+    te.custom_table = pair_ok; te.custom_table_count = 2u; te.device_model = "Mac16,1";
+    ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_STRICT, "STRICT wins under ANY");
+    ampk_close(m);
+
+    /* Cross-profile negative fixtures: broad STRICT shadowing narrower FTZ_V1, differing name/family, duplicate profile. */
+    ampk_metal_qual_entry bad_shadow[2];
+    bad_shadow[0] = make_qual_entry("Mac16,", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen);
+    bad_shadow[1] = make_qual_entry("Mac16,1", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4", allow, gen);
+    CHECK(ampk_metal_qual_table_valid(bad_shadow, 2u) == 0, "broad STRICT shadowing FTZ_V1 rejected");
+    te.custom_table = bad_shadow; te.custom_table_count = 2u; te.device_model = "Mac16,1";
+    ampk_metal_test_set_env_hook(&te);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "runtime rejects broad shadow");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_BAD_PROFILE, "shadow reason");
+    ampk_close(m);
+
+    ampk_metal_qual_entry bad_name[2] = {pair_ok[0], pair_ok[1]};
+    bad_name[1].mtl_device_name = "Apple M4 Pro";
+    CHECK(ampk_metal_qual_table_valid(bad_name, 2u) == 0, "differing mtl_device_name rejected");
+    ampk_metal_qual_entry bad_fam[2] = {pair_ok[0], pair_ok[1]};
+    bad_fam[1].highest_apple_gpu_family = AMPK_MTL_FAMILY_APPLE8;
+    CHECK(ampk_metal_qual_table_valid(bad_fam, 2u) == 0, "differing family rejected");
+    ampk_metal_qual_entry bad_dup[2] = {pair_ok[1], pair_ok[1]};
+    CHECK(ampk_metal_qual_table_valid(bad_dup, 2u) == 0, "duplicate STRICT rejected");
+    CHECK(check_ledger_eq(0u, 0u), "cross-profile clean ledger");
+    return 0;
+}
+
+/* Test 8: Policy enforcement (ANY / STRICT_ONLY / invalid > 1 -> AMPK_ERR_ARG across open/budget),
+ * ampk_metal_active_profile() on NULL/CPU/fallback/STRICT/FTZ_V1, bad entry.profile, & Step 9 device binding. */
+static int test_policy_profile_and_step9_bind(const char *q_path) {
+    reset_all_hooks();
+    CHECK(ampk_metal_active_profile(NULL) == AMPK_MTL_PROF_NONE, "active_profile(NULL) == NONE");
+    const uint64_t allow = 16ull * 1024ull * 1024ull;
+    ampk_metal_envelope gen = generous_env();
+
+    /* FTZ_V1-only override: ANY selects FTZ_V1; STRICT_ONLY falls back (PREFERRED) or UNSUPPORTED (REQUIRED). */
+    ampk_metal_test_env oe = make_override_env(allow, gen);
+    oe.override_entry = make_qual_entry("Mac16,1", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4 Pro", allow, gen);
+    ampk_metal_test_set_env_hook(&oe);
+
+    ampk_open_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.threads = 1u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull << 20;
+    ampk_budget_info cpu_bi, mtl_bi, pol_bi;
+    ampk_err err = {0, NULL};
+    ampk_model *m = NULL;
+    ampk_metal_open_stats st;
+
+    opts.backend = AMPK_BACKEND_CPU;
+    CHECK(budget_for_path(q_path, &opts, &cpu_bi, &err) == AMPK_OK, "cpu budget");
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "CPU -> NONE");
+    ampk_close(m);
+
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    opts.metal_profile_policy = AMPK_METAL_POLICY_ANY;
+    CHECK(budget_for_path(q_path, &opts, &mtl_bi, &err) == AMPK_OK && mtl_bi.total_bytes == cpu_bi.total_bytes + allow, "ANY budget metal");
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_FTZ_V1, "ANY open FTZ_V1");
+    ampk_close(m);
+
+    opts.metal_profile_policy = AMPK_METAL_POLICY_STRICT_ONLY;
+    CHECK(budget_for_path(q_path, &opts, &pol_bi, &err) == AMPK_OK && pol_bi.total_bytes == cpu_bi.total_bytes, "STRICT_ONLY pref budget cpu");
+    g_create_calls = 0;
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "STRICT_ONLY pref fallback");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_POLICY &&
+          st.profile == AMPK_MTL_PROF_NONE && g_create_calls == 0, "STRICT_ONLY reason 0 creates");
+    ampk_close(m);
+
+    opts.backend = AMPK_BACKEND_METAL_REQUIRED;
+    CHECK(budget_for_path(q_path, &opts, &pol_bi, &err) == AMPK_ERR_UNSUPPORTED, "STRICT_ONLY req budget UNSUP");
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "STRICT_ONLY req open UNSUP");
+
+    /* Invalid metal_profile_policy > 1 MUST return AMPK_ERR_ARG across open_path, open_fd, open_reader, budget (even CPU!). */
+    opts.backend = AMPK_BACKEND_CPU;
+    opts.metal_profile_policy = 2u;
+    CHECK(budget_for_path(q_path, &opts, &pol_bi, &err) == AMPK_ERR_ARG, "invalid policy budget ARG");
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy open_path ARG");
+    int fd = open(q_path, O_RDONLY);
+    CHECK(fd >= 0, "open fd for invalid policy test");
+    CHECK(ampk_open_fd(fd, &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy open_fd ARG");
+    struct stat fst;
+    CHECK(fstat(fd, &fst) == 0, "fstat fd");
+    file_rd_ctx fc = {fd, (uint64_t)fst.st_size};
+    ampk_reader rd = {file_read_at, NULL, file_size_fn, &fc};
+    CHECK(ampk_open_reader(&rd, &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy open_reader ARG");
+    close(fd);
+
+    /* Zero / unknown entry.profile and invalid 5-tuple ftz flags fail closed. */
+    opts.metal_profile_policy = AMPK_METAL_POLICY_ANY;
+    opts.backend = AMPK_BACKEND_METAL_REQUIRED;
+    oe.override_entry.profile = AMPK_MTL_PROF_NONE;
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "profile=0 rejected");
+    oe.override_entry.profile = 99u;
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "profile=99 rejected");
+    oe.override_entry.profile = AMPK_MTL_PROF_FTZ_V1;
+    oe.override_entry.ftz.daz_sign = AMPK_FTZ_SIGN_SIGNED; /* invalid when input_daz == 0 */
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "bad ftz 5-tuple rejected");
+
+    /* Step 9 live highest_apple_gpu_family and mtl_device_name mismatch rejection. */
+    oe.override_entry = make_qual_entry("Mac16,1", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4 Pro", allow, gen);
+    oe.has_live_device_mock = 1;
+    oe.live_gpu_family = AMPK_MTL_FAMILY_APPLE9;
+    oe.live_device_name = "Apple M4 Pro";
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_FTZ_V1, "live bind match ok");
+    ampk_close(m);
+
+    oe.live_gpu_family = AMPK_MTL_FAMILY_APPLE8;
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED, "Step 9 family mismatch req");
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "Step 9 family mismatch pref");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_DEVICE_BIND && st.profile == AMPK_MTL_PROF_NONE, "Step 9 family reason");
+    ampk_close(m);
+
+    oe.live_gpu_family = AMPK_MTL_FAMILY_APPLE9;
+    oe.live_device_name = "Apple M4 Max";
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "Step 9 name mismatch pref");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_DEVICE_BIND && st.profile == AMPK_MTL_PROF_NONE, "Step 9 name reason");
+    ampk_close(m);
+    CHECK(check_ledger_eq(0u, 0u), "policy & step9 bind clean ledger");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: metal_host_test <q_pkg> <f16mat_pkg> <f32log_pkg>\n");
@@ -688,7 +899,9 @@ int main(int argc, char **argv) {
     if (test_plan_dtype_and_reduction(argv[1], argv[2], argv[3]) != 0) return 1;
     if (test_post_create_maxbuf_and_footprint(argv[1]) != 0) return 1;
     if (test_cmd_err_step_and_sample(argv[1]) != 0) return 1;
+    if (test_model_matching_and_cross_profile(argv[1]) != 0) return 1;
+    if (test_policy_profile_and_step9_bind(argv[1]) != 0) return 1;
     reset_all_hooks();
-    printf("[PASS] metal_host_test: all 6 Step 4/9/10 qualification, 9-term envelope, maxBufferLength, footprint & cmd-err suites passed\n");
+    printf("[PASS] metal_host_test: all 8 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, 9-term envelope, maxBufferLength, footprint & cmd-err suites passed\n");
     return 0;
 }

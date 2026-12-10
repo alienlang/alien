@@ -9,6 +9,17 @@
 
 #include "ampk_rt_internal.h"
 
+/* Compile-time ABI layout lock for ampk_open_opts (Bounded-FTZ Addendum Section 2). */
+#if defined(__wasm__) || (UINTPTR_MAX == 0xFFFFFFFFu)
+_Static_assert(sizeof(ampk_open_opts) == 56u, "ampk_open_opts ILP32/wasm32 size mismatch");
+_Static_assert(offsetof(ampk_open_opts, force_tier) == 44u, "force_tier ILP32/wasm32 offset mismatch");
+_Static_assert(offsetof(ampk_open_opts, metal_profile_policy) == 48u, "metal_profile_policy ILP32/wasm32 offset mismatch");
+#else
+_Static_assert(sizeof(ampk_open_opts) == 64u, "ampk_open_opts LP64 size mismatch");
+_Static_assert(offsetof(ampk_open_opts, force_tier) == 48u, "force_tier LP64 offset mismatch");
+_Static_assert(offsetof(ampk_open_opts, metal_profile_policy) == 56u, "metal_profile_policy LP64 offset mismatch");
+#endif
+
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(__wasm__) && !defined(AMPK_FREESTANDING)
 #if defined(__has_include)
 #if __has_include(<pthread.h>)
@@ -287,20 +298,10 @@ int32_t ampk_ffi_decode(int32_t handle, double temp, int32_t top_k, double top_p
 static int32_t run_sample_or_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
                                          uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi,
                                          int do_decode) {
-    ampk_model *m = NULL;
-    int32_t slot = 0;
-    int32_t acq = acquire_handle(handle, &m, &slot);
-    if (acq != AMPK_OK) return acq;
     ampk_sampling s = {ffi_f32_bits_to_f64_pure(temp_b), top_k, ffi_f32_bits_to_f64_pure(top_p_b),
                        ffi_f32_bits_to_f64_pure(min_p_b), ffi_f32_bits_to_f64_pure(rp_b),
                        ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo};
-    int32_t tok = -1;
-    ampk_err e = {0, NULL};
-    int rc = do_decode ? ampk_decode(m, &s, &tok, &e) : ampk_sample(m, &s, &tok, &e);
-    release_handle(slot);
-    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
-    ffi_clear_err();
-    return tok;
+    return run_sample_or_decode(handle, &s, do_decode);
 }
 
 int32_t ampk_ffi_sample_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
@@ -355,7 +356,7 @@ int64_t ampk_ffi_logit_bits(int32_t handle, int32_t idx) {
     return (int64_t)bits;
 }
 
-int32_t ampk_ffi_token_len(int32_t handle, int32_t token) {
+static int32_t ffi_token_query(int32_t handle, int32_t token, int32_t idx, int want_byte) {
     ampk_model *m = NULL;
     int32_t slot = 0;
     int32_t acq = acquire_handle(handle, &m, &slot);
@@ -363,25 +364,23 @@ int32_t ampk_ffi_token_len(int32_t handle, int32_t token) {
     const uint8_t *b = NULL;
     size_t n = 0u;
     int rc = ampk_token_bytes(m, token, &b, &n);
+    int32_t out = -1;
+    if (rc == AMPK_OK) {
+        if (!want_byte) out = (int32_t)n;
+        else if (idx >= 0 && (size_t)idx < n) out = (int32_t)b[idx];
+    }
     release_handle(slot);
-    if (rc != AMPK_OK) return ffi_record_msg(rc, "invalid token id or missing tokenizer");
+    if (out < 0) return ffi_record_msg(rc == AMPK_OK ? AMPK_ERR_ARG : rc, "token query out of range");
     ffi_clear_err();
-    return (int32_t)n;
+    return out;
+}
+
+int32_t ampk_ffi_token_len(int32_t handle, int32_t token) {
+    return ffi_token_query(handle, token, 0, 0);
 }
 
 int32_t ampk_ffi_token_byte(int32_t handle, int32_t token, int32_t idx) {
-    ampk_model *m = NULL;
-    int32_t slot = 0;
-    int32_t acq = acquire_handle(handle, &m, &slot);
-    if (acq != AMPK_OK) return acq;
-    const uint8_t *b = NULL;
-    size_t n = 0u;
-    int rc = ampk_token_bytes(m, token, &b, &n);
-    int32_t out = (rc == AMPK_OK && idx >= 0 && (size_t)idx < n) ? (int32_t)b[idx] : -1;
-    release_handle(slot);
-    if (out < 0) return ffi_record_msg(rc == AMPK_OK ? AMPK_ERR_ARG : rc, "token byte index out of range");
-    ffi_clear_err();
-    return out;
+    return ffi_token_query(handle, token, idx, 1);
 }
 
 /* Tokenize a NUL-free UTF-8 string into m->r0_bounce (up to 16,384 tokens); returns count >= 0 or -err. */
