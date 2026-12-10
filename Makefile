@@ -1334,7 +1334,9 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end), then
 # tests/run_os_keystore_tpm_test.aln and tests/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
 # MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os_keystore.aln KeystoreCap broker,
-# opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis).
+# opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis), then
+# tests/run_os_init_test.aln (lib/os_boot_policy.aln companion decoders, lib/os_init.aln supervisor core,
+# lib/os_init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/strict-runtime CLI).
 # FAILS, exit 1, if lean is missing.
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1345,7 +1347,8 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln
+	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_init_test.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,

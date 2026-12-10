@@ -10,7 +10,7 @@
 ;;;                        [--recovery-slots]
 ;;;   alien-pkg.aln inspect FILE [--partition-size N]    AOST1, AOSU1, AOSA1, AOSI1, a slot image or a system bundle
 ;;;   alien-pkg.aln release --spec FILE --out FILE [--history FILE] [--first-release] [--history-out FILE]
-;;;                         [--lineage HEX]
+;;;                         [--lineage HEX] [--strict-runtime]
 ;;;
 ;;; KEY is demo:1..8 (public test seeds sha256("AOST1-DEMO-ED25519-k") and sha256("AOST1-DEMO-MLDSA65-k"), never for
 ;;; devices; 1..4 are the Appendix C anchors of docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md, 5..8 a second set; the
@@ -27,19 +27,19 @@
 ;;;     anchors FILE, aosp1/aosbs1/aosn1/aosd1/aosh1 HEX|zero, board_f_ms (the board's qualified budget F), ab 0|1,
 ;;;     trial 0|1, partition_size, stage1_version, svn_bound, rotation 0|1 (a TPM board that rotates anchors),
 ;;;     recovery_slots 0|1, version_label TEXT, repeated `bundle FILE` and `key KEY` lines;
-;;;     optional `aosp1_profile alienpic-t1|alienpic-t3` (required when aosp1 is not zero) and, for a rotating
-;;;     release, `trust_package FILE` with `next_recovery HEX`.
+;;;     optional `aosp1_profile alienpic-t1|alienpic-t3` or `aosp1_file FILE` (at most one, required when aosp1 is
+;;;     not zero), optional companion wire files `aosn1_file FILE`, `aosh1_file FILE`, `aosd1_file FILE` (with optional
+;;;     board keys `ui_tier 0|1`, `ui_refresh_hz 1..1000`, `ui_takeover_credits 0..2`, `ui_resident_max 1..2^52-1`,
+;;;     `net_prereqs_ok 0|1`, `arch_abi 1|2`, `ram_base`, `ram_len`), and for a rotating release `trust_package FILE`
+;;;     with `next_recovery HEX`.
 ;;;
 ;;; `release` is the release builder of Sections 5.2, 5.3 and 6.4: every bundle passes the manifest-only stage,
-;;; its blobs recompute, the AOSI1 passes Section 9.1 validation and the policy join of every launched bundle,
-;;; each AlienFS request equals the projection of exactly one certified AOSP1 row of its dom_id (space, cap kind,
-;;; ops, types, sinks, meta and max class, with space_role 1 APP-PRIVATE only on a Space the domain owns and 2
-;;; SHARED on any; no two requests project onto one row), AlienNet and desktop requests are refused until their
-;;; certified-row codecs exist (the companions' sink-ceiling and driver-role rules are not checked yet), and the
-;;; release history keeps schema_epoch constant per device class across both release kinds (update step V1 refuses
-;;; any other schema) and the boot Spaces (their AOSP1 SpacePolicy encoding) constant per kind and device class.
-;;; The finished slot image is then verified exactly as `verify` does, including roots 3 and 10, with the spec's
-;;; partition size, tier and Stage 1 version as the device facts. Every input file is read once.
+;;; its blobs recompute, AOSI1 passes Section 9.1 validation and policy joins, companion policies (AOSP1/AOSN1/AOSH1/
+;;; AOSD1) are decoded and cross-checked unconditionally when provided (including dom=2 trusted, V6 trust agreement,
+;;; pre-mount closure, dom=17 decoder binding, Appendix B.2 desktop budgets, and 1-to-1 FS/Net/UI projections),
+;;; `--strict-runtime` additionally requires native ELF64 admission on kernel and init and real companion files for
+;;; every non-zero policy digest, and the release history keeps schema_epoch constant per device class and boot Spaces
+;;; constant per kind and device class. Every input file is read once.
 
 (import str :as s)
 (import sh :as sh)
@@ -175,8 +175,10 @@
 
 ;; The keys of a release spec.
 (def- release-keys () -> (list str)
-  (append (list "kernel" "init" "aosi1" "anchors" "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1" "aosp1_profile" "version_label"
-                "bundle" "key" "trust_package" "next_recovery")
+  (append (list "kernel" "init" "aosi1" "anchors" "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1" "aosp1_profile"
+                "aosp1_file" "aosn1_file" "aosh1_file" "aosd1_file" "ui_tier" "ui_refresh_hz" "ui_takeover_credits"
+                "ui_resident_max" "net_prereqs_ok" "arch_abi" "ram_base" "ram_len"
+                "version_label" "bundle" "key" "trust_package" "next_recovery")
           (int-keys (release-ints) nil)))
 
 ;; The keys of integer rules.
@@ -996,58 +998,6 @@
     ((equal name "alienpic-t3") (cons (prof/os-prof-alienpic-spaces-t3) (prof/os-prof-alienpic-grants)))
     (t nil)))
 
-;; The name of space id among spaces ("" when absent).
-(def- space-name ((sps (list prof/SpacePolicy)) (id i64)) -> str
-  (cond
-    ((null sps) "")
-    ((fx= (prof/spacepolicy-space-id (car sps)) id) (prof/spacepolicy-name (car sps)))
-    (t (space-name (cdr sps) id))))
-
-;; True when grant g of dom projects onto AlienFS request r: the space (by name), cap kind, ops, types, sinks, meta and
-;; max class equal, and the request's space_role agrees with the space's owner (1 APP-PRIVATE only for a Space the
-;; requesting domain owns; 2 SHARED for any Space).
-(def- grant-projects-p ((sps (list prof/SpacePolicy)) (g prof/AppGrantSpec) (dom i64) (r bc/FsRequest)) -> bool
-  (and (fx= (prof/appgrantspec-dom-id g) dom) (fx= (prof/appgrantspec-cap-kind g) (bc/fsrequest-cap-kind r))
-       (equal (space-name sps (prof/appgrantspec-space-id g)) (bc/fsrequest-space-name r))
-       (or (fx= (bc/fsrequest-space-role r) 2)
-           (and (fx= (bc/fsrequest-space-role r) 1) (fx= (space-owner sps (prof/appgrantspec-space-id g)) dom)))
-       (fx= (prof/appgrantspec-op-mask g) (bc/fsrequest-ops r)) (fx= (prof/appgrantspec-type-mask g) (bc/fsrequest-types r))
-       (fx= (prof/appgrantspec-sink-mask g) (bc/fsrequest-sinks r)) (fx= (prof/appgrantspec-meta-mask g) (bc/fsrequest-meta r))
-       (fx= (prof/appgrantspec-max-cls g) (bc/fsrequest-max-cls r))))
-
-;; The owner dom of space id among spaces (-1 when absent).
-(def- space-owner ((sps (list prof/SpacePolicy)) (id i64)) -> i64
-  (cond
-    ((null sps) -1)
-    ((fx= (prof/spacepolicy-space-id (car sps)) id) (prof/spacepolicy-owner-dom (car sps)))
-    (t (space-owner (cdr sps) id))))
-
-;; Number of grants projecting onto r.
-(def- count-proj ((sps (list prof/SpacePolicy)) (gs (list prof/AppGrantSpec)) (dom i64) (r bc/FsRequest) (n i64)) -> i64
-  (if (null gs) n (count-proj sps (cdr gs) dom r (if (grant-projects-p sps (car gs) dom r) (fx+ n 1) n))))
-
-;; Every AlienFS request of a manifest equals the projection of exactly one certified row of dom (space_role 1
-;; APP-PRIVATE only on a Space the domain owns, 2 SHARED on any), and no two requests project onto the same row (the
-;; projection is one-to-one); used holds the space ids and cap kinds of the rows already matched.
-(def- fs-projects-p ((sps (list prof/SpacePolicy)) (gs (list prof/AppGrantSpec)) (dom i64) (rs (list bc/FsRequest))) -> bool
-  (fs-projects-acc sps gs dom rs nil))
-
-;; Walk the requests, remembering the matched rows.
-(def- fs-projects-acc ((sps (list prof/SpacePolicy)) (gs (list prof/AppGrantSpec)) (dom i64) (rs (list bc/FsRequest)) (used (list str)))
-  -> bool
-  (or (null rs)
-      (let ((g (proj-row sps gs dom (car rs))))
-        (and (fx= (count-proj sps gs dom (car rs) 0) 1) (not (equal g "")) (not (member g used))
-             (fs-projects-acc sps gs dom (cdr rs) (cons g used))))))
-
-;; A key naming the first row projecting onto r (space id and cap kind), or "".
-(def- proj-row ((sps (list prof/SpacePolicy)) (gs (list prof/AppGrantSpec)) (dom i64) (r bc/FsRequest)) -> str
-  (cond
-    ((null gs) "")
-    ((grant-projects-p sps (car gs) dom r)
-     (cat (str (prof/appgrantspec-space-id (car gs))) "/" (str (prof/appgrantspec-cap-kind (car gs)))))
-    (t (proj-row sps (cdr gs) dom r))))
-
 ;; The stricter of a manifest's isolation and that of the service running it.
 (def- strict-iso ((m bc/AppManifest) (vs (list bc/ServiceSpec))) -> i64
   (let ((sv (svc-iso vs (bc/appmanifest-app-id m))))
@@ -1060,16 +1010,18 @@
     ((equal (bc/servicespec-app-id (car vs)) a) (bc/servicespec-isolation (car vs)))
     (t (svc-iso (cdr vs) a))))
 
-;; True when some entry is launchable on a release of tier: on T3-Wasm (tier 5) a WASM32 entry (4), and none under
-;; SIP-REQUIRED (which admits only a verified MIR entry); on the native tiers
-;; an ELF (1, 2) or MIR (8, 16) entry, and only MIR when the stricter isolation is SIP-REQUIRED (Section 5.3 refuses
-;; ENT-ELF then). The x86-64 versus AArch64 choice needs a board architecture fact the builder does not have, so a
-;; fat bundle passes when any architecture of its class is present.
-(def- target-entry-p ((es (list bc/AppEntry)) (tier i64) (sip bool)) -> bool
+;; True when some entry is launchable on a release of tier: on T3-Wasm (tier 5) WASM32 (4); on native tiers,
+;; when strict is t and abi is 1 (x86-64) or 2 (AArch64), mirrors the kernel's prepare-verified-bundle exactly
+;; (SIP-REQUIRED -> 8 or 16; non-SIP -> exact arch ELF 1 or 2); otherwise accepts any native architecture of its class.
+(def- target-entry-p ((es (list bc/AppEntry)) (tier i64) (sip bool) (strict bool) (abi i64)) -> bool
   (and (not (null es))
        (let ((k (bc/appentry-kind (car es))))
-         (or (if (fx= tier 5) (and (not sip) (fx= k 4)) (or (fx= k 8) (fx= k 16) (and (not sip) (or (fx= k 1) (fx= k 2)))))
-             (target-entry-p (cdr es) tier sip)))))
+         (or (cond
+               ((fx= tier 5) (and (not sip) (fx= k 4)))
+               ((and strict (fx= abi 1)) (if sip (fx= k 8) (fx= k 1)))
+               ((and strict (fx= abi 2)) (if sip (fx= k 16) (fx= k 2)))
+               (t (or (fx= k 8) (fx= k 16) (and (not sip) (or (fx= k 1) (fx= k 2))))))
+             (target-entry-p (cdr es) tier sip strict abi)))))
 
 ;; The dom_id of the service running app a in policy p (-1 when none).
 (def- dom-of ((vs (list bc/ServiceSpec)) (a str)) -> i64
@@ -1078,11 +1030,10 @@
     ((equal (bc/servicespec-app-id (car vs)) a) (bc/servicespec-dom-id (car vs)))
     (t (dom-of (cdr vs) a))))
 
-;; The per-bundle release checks: policy join (a bundle no service runs is an unlaunched system bundle and has no
-;; join), tier, os svn floor, no AlienNet or desktop request (their certified-row projections need AOSN1 and AOSD1
-;; codecs that do not exist yet), and the AlienFS projection.
-(def- check-joins ((ms (list bc/AppManifest)) (p bc/InitPolicy) (rows (? (pair (list prof/SpacePolicy) (list prof/AppGrantSpec))))
-                   (tier i64) (svn i64)) -> (res/Result bool str)
+;; The per-bundle release checks: policy join (unlaunched bundles have no join), tier, os svn floor,
+;; target-arch entry (exact abi under --strict-runtime), and AlienFS/AlienNet/desktop projections.
+(def- check-joins ((ms (list bc/AppManifest)) (p bc/InitPolicy) (aosp (? bp/AospCert)) (aosn (? bp/AosnCert))
+                   (aosd (? bp/AosdCert)) (tier i64) (svn i64) (strict bool) (abi i64)) -> (res/Result bool str)
   (if (null ms)
       (res/Ok t)
     (let* ((m (car ms)) (a (bc/appmanifest-app-id m)) (dom (dom-of (bc/initpolicy-services p) a))
@@ -1094,14 +1045,20 @@
         ((fx> (bc/appmanifest-min-os-svn m) svn) (bc/bpk-arg (cat a ": min_os_svn above the release svn")))
         ((and (fx>= dom 0) (or (fx< (bc/appmanifest-app-svn m) 1) (null (bc/appmanifest-entries m))))
          (bc/bpk-arg (cat a ": a scheduled bundle needs app_svn >= 1 and an entry (root 14 refuses it on every target)")))
-        ((and (fx>= dom 0) (not (target-entry-p (bc/appmanifest-entries m) tier (fx= (strict-iso m (bc/initpolicy-services p)) 2))))
+        ((and (fx>= dom 0) (not (target-entry-p (bc/appmanifest-entries m) tier (fx= (strict-iso m (bc/initpolicy-services p)) 2) strict abi)))
          (bc/bpk-arg (cat a ": no entry the release tier can launch (Wasm on T3-Wasm; native ELF or MIR elsewhere, MIR only when SIP is required)")))
-        ((or (not (null (bc/appmanifest-net m))) (not (null (bc/appmanifest-ui m))))
-         (bc/bpk-arg (cat a ": AlienNet and desktop requests need the AOSN1 and AOSD1 projections, not yet available")))
-        ((and (null rows) (not (null (bc/appmanifest-fs m)))) (bc/bpk-arg "AlienFS requests need the certified AOSP1 rows (aosp1_profile)"))
-        ((and (not (null rows)) (not (fs-projects-p (car rows) (cdr rows) dom (bc/appmanifest-fs m))))
+        ((and (not (null (bc/appmanifest-net m))) (null aosn))
+         (bc/bpk-arg (cat a ": AlienNet requests need the certified AOSN1 rows (aosn1_file)")))
+        ((and (not (null (bc/appmanifest-net m))) (not (null aosn)) (not (bp/bpk-net-proj-ok-p aosn dom (bc/appmanifest-net m))))
+         (bc/bpk-arg (cat a ": an AlienNet request is not the projection of exactly one AOSN1 row")))
+        ((and (not (null (bc/appmanifest-ui m))) (null aosd))
+         (bc/bpk-arg (cat a ": desktop requests need the certified AOSD1 rows (aosd1_file)")))
+        ((and (not (null (bc/appmanifest-ui m))) (not (null aosd)) (not (bp/bpk-ui-proj-ok-p aosd dom (bc/appmanifest-ui m))))
+         (bc/bpk-arg (cat a ": a desktop request is not the projection of its AOSD1 row")))
+        ((and (null aosp) (not (null (bc/appmanifest-fs m)))) (bc/bpk-arg "AlienFS requests need the certified AOSP1 rows (aosp1_profile or aosp1_file)"))
+        ((and (not (null aosp)) (not (bp/bpk-fs-proj-ok-p aosp dom (bc/appmanifest-fs m))))
          (bc/bpk-arg (cat a ": an AlienFS request is not the projection of exactly one AOSP1 row")))
-        (t (check-joins (cdr ms) p rows tier svn))))))
+        (t (check-joins (cdr ms) p aosp aosn aosd tier svn strict abi))))))
 
 ;; Check every bundle (read once); Ok ((manifest . bundle bytes) ...) sorted by app_id, each app_id once.
 (def- load-bundles ((bs (list (pair str str))) (chunk i64) (acc (list (pair bc/AppManifest str)))) -> (res/Result (list (pair bc/AppManifest str)) str)
@@ -1178,19 +1135,6 @@
        (not (equal (at ts 4) "zero")) (fx= (len (digest-tok (at ts 4))) 32)
        (or (equal (at ts 5) "zero") (fx= (len (digest-tok (at ts 5))) 32))))
 
-;; The canonical boot-Space fingerprint of a release: the AOSP1 encoding of its SpacePolicy list alone, or `zero`
-;; when the release mounts no AlienFS (an all-zero aosp1).
-(def- spaces-fp ((rows (? (pair (list prof/SpacePolicy) (list prof/AppGrantSpec))))) -> str
-  (if (null rows)
-      "zero"
-    (let ((w (afs/os-cert-aosp1-bytes (car rows) nil)))
-      (if (res/ok-p w) (bc/bpk-hex (sha256 (res/ok-val w))) ""))))
-
-;; True when the named profile's AOSP1 digest equals d.
-(def- aosp1-matches-p ((rows (pair (list prof/SpacePolicy) (list prof/AppGrantSpec))) (d str)) -> bool
-  (let ((w (afs/os-cert-aosp1-bytes (car rows) (cdr rows))))
-    (and (res/ok-p w) (equal (sha256 (res/ok-val w)) d))))
-
 ;; The integer fields of a release spec with their inclusive ranges.
 (def- release-ints () -> (list (pair str (pair i64 i64)))
   (list (cons "kind" (cons 1 2)) (cons "tier" (cons 0 6)) (cons "trust_epoch" (cons 1 4294967295)) (cons "device_class" (cons 1 4294967295))
@@ -1215,26 +1159,47 @@
     ((not (fx= (len (sdigest sp (car ks))) 32)) (car ks))
     (t (bad-digests sp (cdr ks)))))
 
-;; Every input of a release, each file read exactly once.
-(struct RelIn (kernel str) (init str) (aosi1 str) (anchors str) (pkg str) (bundles (list (pair str str))))
+;; Optional board/platform integer keys checked BEFORE reading any input files.
+(def- opt-board-ints () -> (list (pair str (pair i64 i64)))
+  (list (cons "ui_tier" (cons 0 1)) (cons "ui_refresh_hz" (cons 1 1000)) (cons "ui_takeover_credits" (cons 0 2))
+        (cons "ui_resident_max" (cons 1 4503599627370495)) (cons "net_prereqs_ok" (cons 0 1))
+        (cons "arch_abi" (cons 1 2)) (cons "ram_base" (cons 4096 4503599627370495))
+        (cons "ram_len" (cons 4096 4503599627370495))))
 
-;; Read the named files of a release spec once, each through read-capped: AOSI1, AOST1 and the TrustPackage against
-;; their B.11 caps (a named package must be non-empty), then the kernel, init and bundles against one running budget,
-;; the partition size less the 20 bytes of slot framing and the package, so the payload is bounded before any slot is
-;; assembled (the finished image's exact size is checked against the partition by its verification); nil when a
-;; file is missing, empty where it must not be, or over its cap or the budget.
+;; First present-but-out-of-range optional board integer field, or "".
+(def- bad-opt-board ((sp Spec) (rs (list (pair str (pair i64 i64))))) -> str
+  (cond
+    ((null rs) "")
+    ((and (skey-p sp (car (car rs)))
+          (let ((v (sint sp (car (car rs))))) (or (fx< v (car (cdr (car rs)))) (fx> v (cdr (cdr (car rs)))))))
+     (car (car rs)))
+    (t (bad-opt-board sp (cdr rs)))))
+
+;; Every input of a release, each file read exactly once (including optional companion policy files).
+(struct RelIn (kernel str) (init str) (aosi1 str) (anchors str) (pkg str) (bundles (list (pair str str)))
+              (aosp1-wire str) (aosn1-wire str) (aosh1-wire str) (aosd1-wire str))
+
+;; Read an optional 64 KiB companion policy file; "" when key absent, nil on missing/over-cap/empty file.
+(def- sfile-opt-policy ((sp Spec) (key str)) -> (? str) (!fs-ro !try !fs)
+  (if (not (skey-p sp key)) ""
+    (let ((b (sfile-cap sp key 65536))) (if (or (null b) (fx= (len b) 0)) nil b))))
+
+;; Read the named files of a release spec once, each through read-capped: AOSI1, AOST1, optional companion policies,
+;; and TrustPackage against their B.11 caps, then kernel, init and bundles against one running partition budget.
 (def- read-inputs ((sp Spec)) -> (? RelIn) (!fs-ro !try !fs)
   (let* ((pk (sget sp "trust_package")) (tp (if (null pk) "" (sfile-cap sp "trust_package" 118489)))
          (a (sfile-cap sp "aosi1" 65536)) (an (sfile-cap sp "anchors" 64000))
+         (pf (sfile-opt-policy sp "aosp1_file")) (nf (sfile-opt-policy sp "aosn1_file"))
+         (hf (sfile-opt-policy sp "aosh1_file")) (df (sfile-opt-policy sp "aosd1_file"))
          (cap (if (fx< (sint sp "partition_size") (bc/BPK-STR-CAP)) (sint sp "partition_size") (bc/BPK-STR-CAP)))
          (budget (fx- (fx- cap 20) (if (null tp) 0 (len tp))))
          (k (sfile-cap sp "kernel" budget))
          (i (if (null k) nil (sfile-cap sp "init" (fx- budget (len k)))))
          (bf (if (null i) (cons nil nil) (map-files sp (sall sp "bundle") (fx- (fx- budget (len k)) (len i)) nil))))
     (cond
-      ((or (null tp) (null a) (null an) (null k) (null i) (not (car bf))) nil)
+      ((or (null tp) (null a) (null an) (null pf) (null nf) (null hf) (null df) (null k) (null i) (not (car bf))) nil)
       ((and (not (null pk)) (fx= (len tp) 0)) nil)
-      (t (make-relin k i a an tp (cdr bf))))))
+      (t (make-relin k i a an tp (cdr bf) pf nf hf df)))))
 
 ;; (name . bytes) of every bundle line, charged against the remaining partition budget; (ok . files), ok nil when a file
 ;; is missing or the budget is exceeded (an empty bundle list is valid).
@@ -1308,15 +1273,19 @@
                (fail "--out or --history-out names an input of this release or each other (spec, history, spec files, keys)")
              (release-checked sp args out (s/split-lines hraw))))))))
 
-;; The release builder after the spec's scalars and digests are checked (before any input file is read).
+;; The release builder after the spec's scalars, optional board fields and digests are checked (before any input file is read).
 (def- release-checked ((sp Spec) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
-  (let ((bi (bad-ints sp (release-ints))) (bd (bad-digests sp (list "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1"))))
+  (let ((bi (bad-ints sp (release-ints))) (bo (bad-opt-board sp (opt-board-ints)))
+        (bd (bad-digests sp (list "aosp1" "aosbs1" "aosn1" "aosd1" "aosh1"))))
     (cond
       ((not (equal (bad-key sp (release-keys) (list "bundle" "key")) ""))
        (fail (cat "release spec: unknown or repeated key `" (bad-key sp (release-keys) (list "bundle" "key")) "`")))
       ((not (equal (bad-arity sp) "")) (fail (cat "release spec: wrong number of tokens on the `" (bad-arity sp) "` line")))
       ((not (equal bi "")) (fail (cat "release spec: missing or out-of-range `" bi "`")))
+      ((not (equal bo "")) (fail (cat "release spec: out-of-range optional board key `" bo "`")))
       ((not (equal bd "")) (fail (cat "release spec: missing or malformed digest `" bd "`")))
+      ((and (skey-p sp "aosp1_profile") (skey-p sp "aosp1_file"))
+       (fail "release spec: specify at most one of `aosp1_profile` or `aosp1_file`"))
       ((not (eq (skey-p sp "trust_package") (skey-p sp "next_recovery"))) (fail "`trust_package` and `next_recovery` go together"))
       ((and (skey-p sp "next_recovery") (or (not (fx= (len (sdigest sp "next_recovery")) 32)) (bc/bpk-zero32-p (sdigest sp "next_recovery"))))
        (fail "`next_recovery` must be a non-zero digest"))
@@ -1324,17 +1293,16 @@
        (fail "release spec needs a printable `version_label`"))
       (t (let ((in (read-inputs sp)))
            (cond
-             ((null in) (fail "release spec needs existing kernel, init, aosi1, anchors and bundle files within their caps (and a named trust_package must be non-empty)"))
+             ((null in) (fail "release spec needs existing kernel, init, aosi1, anchors, companion policy and bundle files within their caps (and a named trust_package must be non-empty)"))
              ((res/err-p (bc/bpk-aost1-decode (relin-anchors in))) (fail (cat "anchors: " (res/err-err (bc/bpk-aost1-decode (relin-anchors in))))))
              (t (release-from sp in args out hist))))))))
 
 ;; True when out and the history output ho (when given) are distinct from each other and from every input: the
-;; given paths, every file a spec names (key files included); paths compare after symlink resolution (the inputs
-;; exist; an output may not exist yet). The outputs are then published by rename (sh/write-atomic), so a hard link to
-;; an input is replaced as a directory entry, never truncated.
+;; given paths, every file a spec names (key files and companion policy files included); paths compare after symlink resolution.
 (def- out-distinct-p ((out str) (ho (? str)) (paths (list str)) (sp Spec)) -> bool (!fs-ro !exec)
   (let* ((o (canon out)) (h (if (null ho) "" (canon ho)))
-         (ins (map-canon (append paths (spec-file-paths sp (list "kernel" "init" "aosi1" "anchors" "trust_package" "bundle") nil)
+         (ins (map-canon (append paths (spec-file-paths sp (list "kernel" "init" "aosi1" "anchors" "trust_package"
+                                                                 "aosp1_file" "aosn1_file" "aosh1_file" "aosd1_file" "bundle") nil)
                                  (key-file-paths sp (sall sp "key") nil))
                          nil)))
     (and (not (equal o "")) (not (member o ins)) (or (null ho) (and (not (equal h "")) (not (equal h o)) (not (member h ins)))))))
@@ -1369,45 +1337,215 @@
 (def- line-paths ((sp Spec) (ls (list (list str))) (acc (list str))) -> (list str)
   (if (null ls) acc (line-paths sp (cdr ls) (if (null (car ls)) acc (cons (spath sp (car (car ls))) acc)))))
 
+;; Resolve the raw AOSP1 wire bytes from aosp1_file or aosp1_profile ("" when neither given; nil on unknown profile).
+(def- resolve-aosp1-wire ((sp Spec) (in RelIn)) -> (? str)
+  (cond
+    ((not (equal (relin-aosp1-wire in) "")) (relin-aosp1-wire in))
+    ((not (null (sget sp "aosp1_profile")))
+     (let ((rows (profile-rows (car (sget sp "aosp1_profile")))))
+       (if (null rows) nil
+         (let ((w (afs/os-cert-aosp1-bytes (car rows) (cdr rows)))) (if (res/ok-p w) (res/ok-val w) nil)))))
+    (t "")))
+
+;; Build UiPlatSpec from optional board keys in sp (defaults to T3-Wasm on tier=5, T3-HW 1 credit 2 GiB on tier=6).
+(def- spec-ui-plat ((sp Spec) (tier i64)) -> bp/UiPlatSpec
+  (let ((ut
+          (cond
+            ((skey-p sp "ui_tier") (sint sp "ui_tier"))
+            ((fx= tier 5) 0)
+            (t 1)))
+        (hz (if (skey-p sp "ui_refresh_hz") (sint sp "ui_refresh_hz") 300))
+        (tc
+          (cond
+            ((skey-p sp "ui_takeover_credits")
+             (sint sp "ui_takeover_credits"))
+            ((fx= tier 5) 0)
+            (t 1)))
+        (rm (if (skey-p sp "ui_resident_max") (sint sp "ui_resident_max") 2147483648)))
+    (bp/make-uiplatspec ut hz tc rm)))
+
+;; Check dom=17 decoder descriptor in aosd against AOSI1 & loaded bundles (never in AOSI1 services, dotted app_id,
+;; zero grants/sinks, entry sha256 == mod_cid).
+(def- check-dom17-bundles ((pol bc/InitPolicy) (aosd bp/AosdCert) (bs (list (pair bc/AppManifest str)))) -> (res/Result bool str)
+  (let ((row (bp/bpk-aosd1-row-of aosd 17)))
+    (cond
+      ((null row) (res/Err "AOSD1 missing dom=17 decoder row"))
+      ((not (bc/bpk-app-id-p (bp/uicertrow-app-id row)))
+       (res/Err "AOSD1 dom=17 app_id violates Section 5.2 dotted grammar"))
+      ((fx>= (dom-of (bc/initpolicy-services pol) (bp/uicertrow-app-id row)) 0)
+       (res/Err "AOSD1 dom=17 decoder app_id cannot be entered in AOSI1 service graph"))
+      ((or (not (fx= (len (bp/uicertrow-mod-cid row)) 32)) (bc/bpk-zero32-p (bp/uicertrow-mod-cid row)))
+       (res/Err "AOSD1 dom=17 requires non-zero 32-byte module_cid"))
+      (t (find-dom17-match bs (bp/uicertrow-app-id row) (bp/uicertrow-mod-cid row))))))
+
+;; True when any service in vs has dom_id d.
+(def- has-svc-dom-p ((vs (list bc/ServiceSpec)) (d i64)) -> bool
+  (and (not (null vs)) (or (fx= (bc/servicespec-dom-id (car vs)) d) (has-svc-dom-p (cdr vs) d))))
+
+;; Find app_id of service dom_id d in vs, or "".
+(def- app-of-dom ((vs (list bc/ServiceSpec)) (d i64)) -> str
+  (cond ((null vs) "") ((fx= (bc/servicespec-dom-id (car vs)) d) (bc/servicespec-app-id (car vs))) (t (app-of-dom (cdr vs) d))))
+
+;; Sum entry sizes of es.
+(def- ent-sz-sum ((es (list bc/AppEntry)) (acc i64)) -> i64
+  (if (null es) acc (ent-sz-sum (cdr es) (fx+ acc (bc/appentry-size (car es))))))
+
+;; Find public "aosd1" resource slice inside a bundle's resources and compare against aosd1-wire (Section 6.4).
+(def- find-aosd1-res-match ((raw str) (off i64) (rs (list bc/AppResource)) (want str)) -> (res/Result bool str)
+  (cond
+    ((null rs) (res/Err "dom=14 display bundle missing public aosd1 resource (Section 6.4)"))
+    ((equal (bc/appresource-label (car rs)) "aosd1")
+     (let ((sz (bc/appresource-size (car rs))))
+       (cond
+         ((not (fx= (bc/appresource-conf-cls (car rs)) 0)) (res/Err "dom=14 aosd1 resource must be CLS-PUBLIC (conf_cls=0)"))
+         ((not (equal (sub raw off (fx+ off sz)) want)) (res/Err "dom=14 aosd1 resource bytes differ from aosd1_file"))
+         (t (res/Ok t)))))
+    (t (find-aosd1-res-match raw (fx+ off (bc/appresource-size (car rs))) (cdr rs) want))))
+
+;; Verify dom=14 display bundle contains the unique public "aosd1" resource matching aosd1_file (Section 6.4).
+(def- check-dom14-aosd1-bundle ((pol bc/InitPolicy) (bs (list (pair bc/AppManifest str))) (want str)) -> (res/Result bool str)
+  (let ((aid (app-of-dom (bc/initpolicy-services pol) 14)))
+    (if (equal aid "") (res/Err "AOSD1 release requires dom=14 display service in AOSI1")
+      (find-dom14-match bs aid want))))
+
+;; Locate dom=14 bundle among loaded bundles and check its aosd1 resource bytes.
+(def- find-dom14-match ((bs (list (pair bc/AppManifest str))) (aid str) (want str)) -> (res/Result bool str)
+  (cond
+    ((null bs) (res/Err (cat "dom=14 display bundle " aid " missing from release bundles")))
+    ((not (equal (bc/appmanifest-app-id (car (car bs))) aid)) (find-dom14-match (cdr bs) aid want))
+    (t (let* ((m (car (car bs))) (raw (cdr (car bs))) (sp (bc/bpk-sysbundle-split raw)))
+         (if (res/err-p sp) (res/Err "dom=14 display bundle split failed")
+           (find-aosd1-res-match raw (fx+ (cdr (res/ok-val sp)) (ent-sz-sum (bc/appmanifest-entries m) 0))
+                                 (bc/appmanifest-resources m) want))))))
+
+;; Locate dom=17 bundle among loaded bundles and verify zero grants/sinks and entry sha256 == mod_cid.
+(def- find-dom17-match ((bs (list (pair bc/AppManifest str))) (aid str) (mod-cid str)) -> (res/Result bool str)
+  (cond
+    ((null bs) (res/Err (cat "AOSD1 dom=17 app_id " aid " not listed in release bundles")))
+    ((not (equal (bc/appmanifest-app-id (car (car bs))) aid)) (find-dom17-match (cdr bs) aid mod-cid))
+    (t (let* ((m (car (car bs))) (raw (cdr (car bs))) (sp (bc/bpk-sysbundle-split raw)))
+         (cond
+           ((or (not (fx= (bc/appmanifest-dom-sinks-cap m) 0)) (not (null (bc/appmanifest-fs m)))
+                (not (null (bc/appmanifest-net m))) (not (null (bc/appmanifest-ipc m)))
+                (not (null (bc/appmanifest-ks m))) (not (null (bc/appmanifest-ui m))))
+            (res/Err "dom=17 decoder bundle must carry zero grants and dom_sinks_cap 0"))
+           ((res/err-p sp) (res/Err "dom=17 bundle split failed"))
+           ((not (dom17-entry-matches-p raw (cdr (res/ok-val sp)) (bc/appmanifest-entries m) mod-cid))
+            (res/Err "dom=17 decoder entry sha256 differs from AOSD1 module_cid"))
+           (t (res/Ok t)))))))
+
+;; True when some entry slice in raw has raw sha256 equal to mod_cid.
+(def- dom17-entry-matches-p ((raw str) (off i64) (es (list bc/AppEntry)) (mod-cid str)) -> bool
+  (and (not (null es))
+       (let ((sz (bc/appentry-size (car es))))
+         (or (equal (sha256 (sub raw off (fx+ off sz))) mod-cid)
+             (dom17-entry-matches-p raw (fx+ off sz) (cdr es) mod-cid)))))
+
+;; Verify strict-runtime ELF64 admission on kernel and init for native tiers (tier != 5).
+(def- check-strict-elf ((sp Spec) (in RelIn)) -> (res/Result bool str)
+  (if (fx= (sint sp "tier") 5) (res/Ok t)
+    (let* ((abi (if (skey-p sp "arch_abi") (sint sp "arch_abi") 1))
+           (rb (if (skey-p sp "ram_base") (sint sp "ram_base") 1048576))
+           (rl (if (skey-p sp "ram_len") (sint sp "ram_len") 268435456))
+           (kr (bc/bpk-elf64-admit (relin-kernel in) abi (list (bc/make-ramspan rb rl)) nil))
+           (ir (if (res/err-p kr) kr (bc/bpk-elf64-admit-user (relin-init in) abi 4096 (ba/BA-MAX-ID)))))
+      (cond
+        ((res/err-p kr) (res/Err (cat "strict-runtime kernel ELF64: " (res/err-err kr))))
+        ((res/err-p ir) (res/Err (cat "strict-runtime init ELF64: " (res/err-err ir))))
+        (t (res/Ok t))))))
+
 ;; The release builder over a loaded spec and its inputs.
 (def- release-from ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))) -> i64 (!io !fs !try)
   (let* ((bs (load-bundles (relin-bundles in) (sint sp "chunk_size") nil))
          (pi (bc/bpk-aosi1-decode (relin-aosi1 in)))
-         (rows (let ((ts (sget sp "aosp1_profile"))) (if (null ts) nil (profile-rows (car ts)))))
-         (keys (if (fx> (len (sall sp "key")) 16) nil (load-keys (spec-key-refs sp (sall sp "key") nil) nil))))
+         (pw (resolve-aosp1-wire sp in))
+         (keys (if (fx> (len (sall sp "key")) 16) nil (load-keys (spec-key-refs sp (sall sp "key") nil) nil)))
+         (strict (flag-p args "--strict-runtime")) (tier (sint sp "tier")))
     (cond
       ((res/err-p bs) (fail (res/err-err bs)))
       ((res/err-p pi) (fail (cat "aosi1: " (res/err-err pi))))
       ((fx> (len (sall sp "key")) 16) (fail "release spec has more than 16 key lines (checked before any key is loaded)"))
       ((or (null keys) (null (sall sp "key"))) (fail "release spec needs at least one valid `key` line"))
       ((or (fx> (len keys) 16) (not (distinct-keys-p keys))) (fail "release spec keys must be distinct, at most 16"))
-      ((and (not (null (sget sp "aosp1_profile"))) (null rows)) (fail "unknown aosp1_profile"))
-      ((and (not (null rows)) (not (aosp1-matches-p rows (sdigest sp "aosp1")))) (fail "aosp1 differs from the named AOSP1 profile"))
-      ((and (null rows) (not (bc/bpk-zero32-p (sdigest sp "aosp1")))) (fail "a release with an AOSP1 needs aosp1_profile (boot Spaces)"))
+      ((null pw) (fail "unknown aosp1_profile"))
+      ((and (not (equal pw "")) (not (equal (sha256 pw) (sdigest sp "aosp1")))) (fail "aosp1 differs from the named AOSP1 file/profile"))
+      ((and (equal pw "") (not (bc/bpk-zero32-p (sdigest sp "aosp1")))) (fail "a release with an AOSP1 needs aosp1_profile or aosp1_file"))
+      ((and (not (equal (relin-aosn1-wire in) "")) (not (equal (sha256 (relin-aosn1-wire in)) (sdigest sp "aosn1"))))
+       (fail "aosn1 differs from aosn1_file"))
+      ((and (not (equal (relin-aosh1-wire in) "")) (not (equal (sha256 (relin-aosh1-wire in)) (sdigest sp "aosh1"))))
+       (fail "aosh1 differs from aosh1_file"))
+      ((and (not (equal (relin-aosd1-wire in) "")) (not (equal (sha256 (relin-aosd1-wire in)) (sdigest sp "aosd1"))))
+       (fail "aosd1 differs from aosd1_file"))
+      ((and (not (bc/bpk-zero32-p (sdigest sp "aosd1"))) (equal (relin-aosd1-wire in) ""))
+       (fail "desktop-bound releases need aosd1_file (Desktop Shell closed authority)"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosn1"))) (equal (relin-aosn1-wire in) ""))
+       (fail "--strict-runtime requires aosn1_file when aosn1 is non-zero"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosh1"))) (equal (relin-aosh1-wire in) ""))
+       (fail "--strict-runtime requires aosh1_file when aosh1 is non-zero"))
+      ((and strict (not (bc/bpk-zero32-p (sdigest sp "aosn1"))) (skey-p sp "net_prereqs_ok") (fx= (sint sp "net_prereqs_ok") 0))
+       (fail "--strict-runtime refuses net_prereqs_ok=0 with non-zero aosn1"))
       ((and (fx= (sint sp "trial") 1) (fx= (sint sp "trial_deadline_ms") 0)) (fail "a profile with a trial needs trial_deadline_ms >= 1"))
-      ((not (fx= (sint sp "chunk_size") (tier-chunk (sint sp "tier")))) (fail "chunk_size differs from the tier's pinned chunk size"))
+      ((not (or (fx= tier 0) (fx= tier 1) (fx= tier 4) (fx= tier 5) (fx= tier 6)))
+       (fail "release tier must be in closed v1 set {0 T0, 1 T1, 4 T2, 5 T3-Wasm, 6 T3-HW}"))
+      ((not (fx= (sint sp "chunk_size") (tier-chunk tier))) (fail "chunk_size differs from the tier's pinned chunk size"))
       ((not (aosbs1-ok-p sp (relin-anchors in))) (fail "aosbs1 must equal the anchors' aosbs1_pin (all-zero only without AlienFS)"))
-      ((and (fx= (sint sp "rotation") 1) (not (rotation-tier-p (sint sp "tier")))) (fail "rotation needs a TPM tier (T2 or T3-HW)"))
-      ((and (fx> (sint sp "tier") 1) (bc/bpk-zero32-p (sdigest sp "aosh1")))
-       (fail "an all-zero aosh1 is accepted only on T0 and T1 (Section 6.4)"))
-      ((and (fx= (sint sp "tier") 0) (not (and (bc/bpk-zero32-p (sdigest sp "aosp1")) (bc/bpk-zero32-p (sdigest sp "aosbs1"))
-                                               (bc/bpk-zero32-p (sdigest sp "aosn1")))))
-       (fail "a T0 release mounts no AlienFS and links no AlienNet: aosp1, aosbs1 and aosn1 must be all-zero"))
-      ((not (bc/bpk-zero32-p (sdigest sp "aosd1")))
-       (fail "desktop-bound releases need the AOSD1 checks (Desktop Shell closed authority), not yet available"))
+      ((and (fx= (sint sp "rotation") 1) (not (rotation-tier-p tier))) (fail "rotation needs a TPM tier (T2 or T3-HW)"))
+      ((and (fx> tier 1) (bc/bpk-zero32-p (sdigest sp "aosh1"))) (fail "an all-zero aosh1 is accepted only on T0 and T1 (Section 6.4)"))
+      ((and (fx= tier 0) (not (and (bc/bpk-zero32-p (sdigest sp "aosp1")) (bc/bpk-zero32-p (sdigest sp "aosbs1"))
+                                   (bc/bpk-zero32-p (sdigest sp "aosn1")) (bc/bpk-zero32-p (sdigest sp "aosd1")))))
+       (fail "a T0 release mounts no AlienFS, AlienNet or desktop: aosp1, aosbs1, aosn1 and aosd1 must be all-zero"))
+      ((and (not (bc/bpk-zero32-p (sdigest sp "aosd1"))) (not (or (fx= tier 5) (fx= tier 6))))
+       (fail "desktop-bound AOSD1 releases are restricted to T3 tiers (5 or 6)"))
       ((and (fx= (sint sp "kind") 2) (not (and (bc/bpk-zero32-p (sdigest sp "aosp1")) (bc/bpk-zero32-p (sdigest sp "aosbs1")))))
        (fail "a recovery release reads no device store: aosp1 and aosbs1 must be all-zero (Section 6.6)"))
       ((and (fx= (sint sp "rotation") 0) (not (anchors-epoch1-p (relin-anchors in))))
        (fail "a profile without rotation trusts the embedded epoch-1 anchor set"))
-      (t (let* ((fp (spaces-fp rows))
+      (t (release-companions sp in args out hist (res/ok-val bs) (res/ok-val pi) pw keys strict)))))
+
+;; Decode companion wire policies unconditionally (even without --strict-runtime), validate cross-policy trust,
+;; projections, AOSD1 platform budget/dom=17, strict ELF64 when requested, and write the release slot.
+(def- release-companions ((sp Spec) (in RelIn) (args (list str)) (out str) (hist (list str))
+                           (bs (list (pair bc/AppManifest str))) (pol bc/InitPolicy) (pw str)
+                           (keys (list Key)) (strict bool)) -> i64 (!io !fs !try)
+  (let* ((tier (sint sp "tier"))
+         (dp (if (equal pw "") (res/Ok nil) (bp/bpk-decode-aosp1-wire pw)))
+         (dn (if (equal (relin-aosn1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosn1-wire (relin-aosn1-wire in))))
+         (dh (if (equal (relin-aosh1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosh1-wire (relin-aosh1-wire in))))
+         (dd (if (equal (relin-aosd1-wire in) "") (res/Ok nil) (bp/bpk-decode-aosd1-wire (relin-aosd1-wire in)))))
+    (cond
+      ((res/err-p dp) (fail (cat "aosp1: " (res/err-err dp))))
+      ((res/err-p dn) (fail (cat "aosn1: " (res/err-err dn))))
+      ((res/err-p dh) (fail (cat "aosh1: " (res/err-err dh))))
+      ((res/err-p dd) (fail (cat "aosd1: " (res/err-err dd))))
+      (t (let* ((aosp (res/ok-val dp)) (aosn (res/ok-val dn)) (aosh (res/ok-val dh)) (aosd (res/ok-val dd))
+                (fp (if (null aosp) "zero" (bp/aospcert-spaces-fp aosp)))
+                (uplat (spec-ui-plat sp tier))
+                (env (bp/make-policyenv (app-ids bs nil) (fx= (sint sp "ab") 1)
+                                        (sint sp "trial_deadline_ms") (sint sp "board_f_ms")))
+                (pv (if (and (null aosp) (null aosn) (null aosh) (null aosd))
+                        (bp/bpk-policy-validate pol env)
+                      (bp/bpk-policy-validate-companions pol env tier aosp aosn aosh aosd)))
+                (d14 (if (null aosd) (res/Ok t) (check-dom14-aosd1-bundle pol bs (relin-aosd1-wire in))))
+                (d17 (if (or (res/err-p d14) (null aosd)) d14 (check-dom17-bundles pol aosd bs)))
+                (elf (if strict (check-strict-elf sp in) (res/Ok t)))
+                (abi (if (skey-p sp "arch_abi") (sint sp "arch_abi") 1))
                 (h (history-ok hist (sint sp "kind") (sint sp "device_class") (sint sp "schema_epoch") fp nil (flag-p args "--first-release")))
-                (pv (bp/bpk-policy-validate (res/ok-val pi) (bp/make-policyenv (app-ids (res/ok-val bs) nil) (fx= (sint sp "ab") 1)
-                                                                             (sint sp "trial_deadline_ms") (sint sp "board_f_ms"))))
-                (jn (if (res/err-p pv) pv (check-joins (manifests (res/ok-val bs) nil) (res/ok-val pi) rows (sint sp "tier") (sint sp "svn")))))
+                (jn (if (res/err-p pv) pv (check-joins (manifests bs nil) pol aosp aosn aosd tier (sint sp "svn") strict abi))))
            (cond
+             ((and (has-svc-dom-p (bc/initpolicy-services pol) 14)
+                   (or (not (or (fx= tier 5) (fx= tier 6))) (null aosd)))
+              (fail "dom=14 display service requires a T3 tier (5 or 6) and aosd1_file"))
+             ((and (not (null aosn)) (not (equal (bp/aosncert-aosp1-digest aosn) (sdigest sp "aosp1"))))
+              (fail "aosn1 aosp1_digest differs from release aosp1"))
+             ((and (not (null aosd)) (not (fx= (bp/uiplatspec-tier uplat) (if (fx= tier 5) 0 1))))
+              (fail "ui_tier differs from release T3 tier (0 for T3-Wasm, 1 for T3-HW)"))
+             ((and (not (null aosd)) (not (bp/bpk-aosd1-budget-ok-p aosd uplat)))
+              (fail "AOSD1 violates Appendix B.2 platform or resident budget"))
+             ((res/err-p d17) (fail (res/err-err d17)))
+             ((res/err-p elf) (fail (res/err-err elf)))
              ((not (equal h "")) (fail h))
              ((res/err-p jn) (fail (res/err-err jn)))
-             (t (release-write sp in args out (res/ok-val bs) keys (cons hist fp)))))))))
+             (t (release-write sp in args out bs keys (cons hist fp)))))))))
 
 ;; Section 6.4 sealed content: a release that mounts AlienFS (a non-zero aosp1) carries a non-zero aosbs1 equal to its
 ;; anchor set's aosbs1_pin; a release without AlienFS carries an all-zero aosbs1.
@@ -1541,6 +1679,6 @@
 (def- cmd-switches ((cmd str)) -> (list str)
   (cond
     ((equal cmd "verify") (list "--recovery" "--no-trial" "--rotation" "--recovery-slots"))
-    ((equal cmd "release") (list "--first-release"))
+    ((equal cmd "release") (list "--first-release" "--strict-runtime"))
     (t nil)))
 
