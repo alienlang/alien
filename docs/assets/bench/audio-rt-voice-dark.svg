@@ -40,6 +40,6 @@
   <rect x="16" y="382" width="204" height="16" rx="4" fill="#21262d"/>
   <rect x="16" y="382" width="185" height="16" rx="4" fill="#58a6ff"/>
   <text x="228" y="395" font-size="14.5" fill="#8b949e">Wasm: 3.24 us</text>
-  <text x="16" y="426" font-size="13.5" fill="#8b949e">W9 AEC 16k: 6.22 us (46.33 dB ERLE, 29.12 dB SI-SDR)</text>
+  <text x="16" y="426" font-size="13.5" fill="#8b949e">W9 AEC 16k: 8.42 us (50.84 dB ERLE, 37.38 dB SI-SDR)</text>
   <text x="16" y="446" font-size="13.5" fill="#8b949e">Source: bench/audio_rt/results_w45.json</text>
 </svg>
