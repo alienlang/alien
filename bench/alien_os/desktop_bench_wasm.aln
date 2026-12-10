@@ -94,9 +94,10 @@
 
 ;; Export 4: 1280x800 composite at 10% clustered damage (400x256 opaque blit; n in-place reps).
 (def bench-comp10 ((n i64)) -> i64 !ffi
-  (let* ((st (ffi-state-get))
-         ((dst !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17)))
-    (comp10-loop dst (vec-ref st 4) 0 n)))
+  (let ((st (ffi-state-get)))
+    (with-arena
+      (let (((dst !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17)))
+        (comp10-loop dst (vec-ref st 4) 0 n)))))
 
 ;; Loop helper for bench-comp10 using runtime bulk 2D blit (reads written-rect byte at (80, 120)).
 (def- comp10-loop ((dst !u8-vec) (src u8-vec) (i i64) (n i64)) -> i64
@@ -106,9 +107,10 @@
 
 ;; Export 5: 1280x800 composite at 100% full damage (in-place bg fill + 1280x756 blit + 1280x40 strip, 4 bg rows).
 (def bench-comp100 ((n i64)) -> i64 !ffi
-  (let* ((st (ffi-state-get))
-         ((dst !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17)))
-    (comp100-loop dst (vec-ref st 5) (vec-ref st 6) 0 n)))
+  (let ((st (ffi-state-get)))
+    (with-arena
+      (let (((dst !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17)))
+        (comp100-loop dst (vec-ref st 5) (vec-ref st 6) 0 n)))))
 
 ;; Loop helper for bench-comp100 (returns checksum combining strip byte 0, row 40 surf byte, and row 799 last bg byte).
 (def- comp100-loop ((dst !u8-vec) (src u8-vec) (strip u8-vec) (i i64) (n i64)) -> i64
