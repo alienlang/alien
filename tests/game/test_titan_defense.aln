@@ -1,0 +1,53 @@
+;;; tests/game/test_titan_defense.aln -- Pure (--caps none --strict-types) verification of Game #5: Titan Defense.
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.schema_hash :as gsh)
+(import titan_defense :as td)
+
+(def- mk-agin ((kd i64) (kp i64) (tx f64) (ty f64) (tdn bool)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 80))
+         ((s1 !strbuf) (strbuf-push-u32! s0 1313425217))
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kd) kp))
+         ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 tx) ty))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 (if tdn 1 0)) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) (if tdn 1 0)))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
+    (if (not tdn)
+      (strbuf-to-str s7)
+      (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s7 1) 1) 0) tx) ty)))))
+
+(def- step-n ((st td/TdState) (in str) (n i64)) -> td/TdState
+  (if (fx<= n 0) st
+    (step-n (cdr (td/td-step st in "" 16667)) in (fx- n 1))))
+
+(def main () -> i64
+  (let* ((expected-h (gsh/ag-compute-schema-hash (td/td-game-id) 1 (td/td-param-contract) (td/td-body-desc)))
+         (actual-h (td/td-schema-hash)))
+    ;; 1. Canonical AGST1 schema hash must match byte-for-byte
+    (if (not (gcore/ag-bytes-eq? expected-h actual-h))
+      1
+      (let* ((st0 (td/td-init 42 360 640))
+             ;; 2. Tap open cell (3, 4) -> x = 18 + 3*36 + 18 = 144, y = 96 + 4*36 + 18 = 258 to build turret!
+             (in-tap (mk-agin 0 0 144.0 258.0 t))
+             (in-idle (mk-agin 0 0 180.0 320.0 nil))
+             (st1 (cdr (td/td-step st0 in-tap "" 16667)))
+             ;; Shards should drop from 60 to 35 after placing turret
+             (sh1 (i32-vec-ref (td/tdstate-sc st1) 7))
+             ;; 3. Simulate 180 ticks so enemies march down A* path and turrets engage!
+             (st2 (step-n st1 in-idle 180))
+             (snap (td/td-snapshot st2))
+             (dl1 (td/td-render st2)))
+        (cond
+          ((not (fx= sh1 35)) 2)
+          ((fx= (len snap) 0) 3)
+          ((fx= (len dl1) 0) 4)
+          (t
+           ;; 4. Restore snapshot and verify bit-exact 60-tick future parity!
+           (match (td/td-restore snap)
+             ((r/Err _) 5)
+             ((r/Ok st2r)
+              (let ((dl-a (td/td-render (step-n st2 in-idle 60)))
+                    (dl-b (td/td-render (step-n st2r in-idle 60))))
+                (if (gcore/ag-bytes-eq? dl-a dl-b) 0 6))))))))))

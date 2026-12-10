@@ -129,9 +129,9 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
       } else if (msg.type === 'run') {
         const res = engine.runActive(msg.telemetry, msg.params, msg.gen >>> 0);
         if (res.ok && res.agov) {
-          self.postMessage({ type: 'run_res', id: msg.id, ok: true, agov: res.agov.buffer, runMs: res.runMs }, [res.agov.buffer]);
+          self.postMessage({ type: 'run_res', id: msg.id, epoch: msg.epoch, ok: true, agov: res.agov.buffer, runMs: res.runMs }, [res.agov.buffer]);
         } else {
-          self.postMessage({ type: 'run_res', id: msg.id, ok: false, code: res.code, runMs: res.runMs ?? 0 });
+          self.postMessage({ type: 'run_res', id: msg.id, epoch: msg.epoch, ok: false, code: res.code, runMs: res.runMs ?? 0 });
         }
       }
     } catch (err) {
