@@ -35,31 +35,55 @@
   (import browser.paint :as pt)
   (import browser.legacy_html :as lh)
   (import browser.web_media_core :as wmc)
+  (import browser.web_media_scan :as wms)
 
-  ;; --- Codec-free facade re-exports from browser.web_media_core ---
+  ;; --- Codec-free facade re-exports from browser.web_media_core / web_media_scan ---
 
   ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
   (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
 
+  (def- json-str-list-go ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 34))
+             ((s3 !strbuf) (strbuf-push-str! s2 (wmc/web-json-escape (car xs))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 34)))
+        (json-str-list-go (cdr xs) nil s4))))
+
   ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
   (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
-    (wmc/web-extract-subresources base-url raw-html max-css max-imgs))
+    (let ((t3 (wms/web-extract-all-subresources base-url raw-html max-css max-imgs 0)))
+      (cons (at t3 0) (at t3 1))))
 
   ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
   (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
-    (wmc/web-extract-audio-subresources base-url raw-html max-aud))
+    (at (wms/web-extract-all-subresources base-url raw-html 0 0 max-aud) 2))
 
   ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
   (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
-    (wmc/web-subresources-json base-url raw-html max-css max-imgs))
+    (let* ((pr (web-extract-subresources base-url raw-html max-css max-imgs))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"stylesheets\":["))
+           ((s1 !strbuf) (json-str-list-go (car pr) t s0))
+           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
+           ((s3 !strbuf) (json-str-list-go (cdr pr) t s2))
+           ((s4 !strbuf) (strbuf-push-str! s3 "]}")))
+      (strbuf-to-str s4)))
 
   ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
   (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
-    (wmc/web-scan-subresources-json base-url raw-html max-css max-imgs max-aud))
+    (let* ((t3 (wms/web-extract-all-subresources base-url raw-html max-css max-imgs max-aud))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"styles\":["))
+           ((s1 !strbuf) (json-str-list-go (at t3 0) t s0))
+           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
+           ((s3 !strbuf) (json-str-list-go (at t3 1) t s2))
+           ((s4 !strbuf) (strbuf-push-str! s3 "],\"audios\":["))
+           ((s5 !strbuf) (json-str-list-go (at t3 2) t s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 "]}")))
+      (strbuf-to-str s6)))
 
   ;; Extract inline `data:image/*` img srcs and `<svg>...</svg>` elements as compact JSON for lazy media decoding.
   (def web-collect-inline-media-json ((html str) (max-items i64)) -> str
-    (wmc/web-collect-inline-media-json html max-items))
+    (wms/web-collect-inline-media-json html max-items))
 
   ;; Serialize an inline `<svg>` LegacyNode subtree to clean XML (returns "" if empty or over max-bytes).
   (def web-serialize-svg-node ((nd lh/LegacyNode) (max-bytes i64)) -> str
