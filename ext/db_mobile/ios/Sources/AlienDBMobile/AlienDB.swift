@@ -206,6 +206,10 @@ public actor AlienDB {
     /// Maximum ADMR response payload size (4 MiB, design section 5.5).
     public static let maxResponseBytes = 4 * 1024 * 1024
 
+    /// Maximum inline vector snapshot export payload returned by `saveVectorIndex` (4,194,274 B;
+    /// ADM_ADMR_MAX_BYTES = 4,194,304 minus 30 B ADMR framing + single-bytes list overhead).
+    public static let maxInlineVectorExportBytes = maxResponseBytes - 30
+
     /// Maximum database name length (120 ASCII bytes, storage design section 6.6).
     public static let maxDatabaseNameBytes = 120
 
@@ -278,11 +282,38 @@ public actor AlienDB {
         }
     }
 
-    /// Thread-safe leaf-lock holder enabling nonisolated checkpoint cancellation from any thread
-    /// while maintainCheckpoint() is blocked inside adm_db_maintain_checkpoint, with zero UAF on close.
-    private final class CancelBox: @unchecked Sendable {
+    private struct TakenHandles: @unchecked Sendable {
+        let handle: OpaquePointer?
+        let shell: OpaquePointer?
+    }
+
+    /// Thread-safe leaf-lock holder owning native shell and DB handle pointers so nonisolated
+    /// `requestCheckpointCancel()`, `close()`, `shutdown()`, and Swift 6 `deinit` can safely
+    /// inspect or atomically take handles without touching actor-isolated properties.
+    private final class HandleBox: @unchecked Sendable {
         private let lock = NSLock()
+        private var currentShell: OpaquePointer?
         private var currentHandle: OpaquePointer?
+
+        func getShell() -> OpaquePointer? {
+            lock.lock()
+            let s = currentShell
+            lock.unlock()
+            return s
+        }
+
+        func setShell(_ s: OpaquePointer?) {
+            lock.lock()
+            currentShell = s
+            lock.unlock()
+        }
+
+        func getHandle() -> OpaquePointer? {
+            lock.lock()
+            let h = currentHandle
+            lock.unlock()
+            return h
+        }
 
         func setHandle(_ h: OpaquePointer?) {
             lock.lock()
@@ -290,10 +321,21 @@ public actor AlienDB {
             lock.unlock()
         }
 
-        func clearHandle() {
+        func takeHandle() -> OpaquePointer? {
             lock.lock()
+            let h = currentHandle
             currentHandle = nil
             lock.unlock()
+            return h
+        }
+
+        func takeAllForCleanup() -> TakenHandles {
+            lock.lock()
+            let taken = TakenHandles(handle: currentHandle, shell: currentShell)
+            currentHandle = nil
+            currentShell = nil
+            lock.unlock()
+            return taken
         }
 
         func requestCancel() {
@@ -312,9 +354,15 @@ public actor AlienDB {
     private let processBudgetBytes: UInt64
     private let maxOpenSlots: UInt32
     private var isShutdown = false
-    private var shell: OpaquePointer?
-    private var handle: OpaquePointer?
-    private let cancelBox = CancelBox()
+    private let handleBox = HandleBox()
+    private var shell: OpaquePointer? {
+        get { handleBox.getShell() }
+        set { handleBox.setShell(newValue) }
+    }
+    private var handle: OpaquePointer? {
+        get { handleBox.getHandle() }
+        set { handleBox.setHandle(newValue) }
+    }
     private var responseBuffer: [UInt8] = []
     private let durabilityHub = DurabilityHub()
     private var liveObservers: [UUID: (queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation)] = [:]
@@ -390,27 +438,19 @@ public actor AlienDB {
         }
     }
 
-    private struct UncheckedOpaquePtr: @unchecked Sendable {
-        let raw: OpaquePointer?
-    }
-
     deinit {
-        cancelBox.clearHandle()
-        let leakedHandle = UncheckedOpaquePtr(raw: handle)
-        let leakedShell = UncheckedOpaquePtr(raw: shell)
-        handle = nil
-        shell = nil
+        let taken = handleBox.takeAllForCleanup()
         let hub = durabilityHub
         let exec = executor
         let shouldShutdown = ownsExecutor
 
-        if leakedHandle.raw != nil || leakedShell.raw != nil {
+        if taken.handle != nil || taken.shell != nil {
             let scheduled = exec.scheduleCleanup {
-                if let h = leakedHandle.raw {
+                if let h = taken.handle {
                     _ = adm_db_set_durability_lost_cb(h, nil, nil)
                     _ = adm_db_close(h)
                 }
-                if let s = leakedShell.raw {
+                if let s = taken.shell {
                     _ = adm_shell_destroy(s)
                 }
                 hub.finishAll()
@@ -418,11 +458,11 @@ public actor AlienDB {
             if !scheduled {
                 // Injected executor was already shut down; synchronously clear callback, close handle,
                 // and destroy shell before releasing `hub` so no native callback can UAF or leak FDs.
-                if let h = leakedHandle.raw {
+                if let h = taken.handle {
                     _ = adm_db_set_durability_lost_cb(h, nil, nil)
                     _ = adm_db_close(h)
                 }
-                if let s = leakedShell.raw {
+                if let s = taken.shell {
                     _ = adm_shell_destroy(s)
                 }
                 hub.finishAll()
@@ -520,9 +560,9 @@ public actor AlienDB {
         try AlienDBError.throwIfError(status)
     }
 
-    /// Return whether POSIX mmap is currently enabled on this shell.
+    /// Return whether POSIX mmap is currently enabled on this shell (false if not yet initialized or shut down).
     public var mmapEnabled: Bool {
-        guard !isShutdown, let s = try? ensureShell() else { return false }
+        guard !isShutdown, let s = shell else { return false }
         return adm_shell_mmap_enabled(s)
     }
 
@@ -543,7 +583,6 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
-        cancelBox.setHandle(opened)
         _ = durabilityHub.takeLastLoss()
 
         let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
@@ -599,7 +638,6 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
-        cancelBox.setHandle(opened)
         _ = durabilityHub.takeLastLoss()
 
         let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
@@ -694,7 +732,6 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
-        cancelBox.setHandle(opened)
         _ = durabilityHub.takeLastLoss()
 
         let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
@@ -881,7 +918,7 @@ public actor AlienDB {
                 && request[16] == 7
                 && (UInt32(request[17]) | (UInt32(request[18]) << 8)
                     | (UInt32(request[19]) << 16) | (UInt32(request[20]) << 24)) >= 1
-                && request[21] == 2
+                && request[21] == 3
             {
                 let act: UInt64 =
                     UInt64(request[22])
@@ -1222,16 +1259,20 @@ public actor AlienDB {
 
     /// Request cooperative cancellation of an in-flight or upcoming maintainCheckpoint() from any thread.
     public nonisolated func requestCheckpointCancel() {
-        cancelBox.requestCancel()
+        handleBox.requestCancel()
     }
 
     /// Return the number of live POSIX-mmap-backed segments currently attached to this open handle.
     public var mappedSegmentCount: UInt32 {
-        guard !isShutdown, let h = handle else { return 0 }
-        return adm_db_mapped_segment_count(h)
+        get throws {
+            guard !isShutdown else { throw AlienDBError.poisoned }
+            guard let h = handle else { throw AlienDBError.notOpen }
+            return adm_db_mapped_segment_count(h)
+        }
     }
 
     /// Encode a registered HNSW vector sidecar into an ADMH v1 / ADMV snapshot (OP-MAINTAIN action 25).
+    /// Inline ADMR export is bounded at `maxInlineVectorExportBytes` (4,194,274 bytes, matching ADM_ADMR_MAX_BYTES = 4,194,304).
     public func saveVectorIndex(structId: Int64) async throws -> Data {
         _ = try AlienDBIntegerLimits.validate(structId)
         guard structId >= 1 else { throw AlienDBError.badArg }
@@ -1248,25 +1289,34 @@ public actor AlienDB {
     }
 
     /// Reopen and register an ADMH v1 / ADMV vector snapshot on a quiescent writable handle (OP-MAINTAIN action 26).
+    /// When `tableId` is omitted (`nil`), encodes the 4-element ADMQ form `[26, structId, maxBytes, bytes]` so the engine
+    /// derives ownership from the ADMH header; when supplied, encodes `[26, structId, maxBytes, bytes, tableId]`.
     @discardableResult
     public func loadVectorIndex(
         structId: Int64,
         bytes: Data,
-        tableId: Int64 = 1,
+        tableId: Int64? = nil,
         maxBytes: Int64 = 16 * 1024 * 1024
     ) async throws -> AlienDBVectorLoadResult {
         _ = try AlienDBIntegerLimits.validate(structId)
-        _ = try AlienDBIntegerLimits.validate(tableId)
         _ = try AlienDBIntegerLimits.validate(maxBytes)
-        guard structId >= 1, tableId >= 1, maxBytes >= 1, !bytes.isEmpty else {
+        if let tid = tableId {
+            _ = try AlienDBIntegerLimits.validate(tid)
+            guard tid >= 1 else { throw AlienDBError.badArg }
+        }
+        guard structId >= 1, maxBytes >= 1, !bytes.isEmpty else {
             throw AlienDBError.badArg
         }
         guard bytes.count <= Self.maxRequestBytes - 128 else {
             throw AlienDBError.requestTooLarge(bytes.count)
         }
+        var args: [AlienDBValue] = [.int(26), .int(structId), .int(maxBytes), .bytes(bytes)]
+        if let tid = tableId {
+            args.append(.int(tid))
+        }
         let req = try AlienDBCodec.encodeRequest(
             opCode: AlienDBOpcode.maintain.rawValue,
-            body: .list([.int(26), .int(structId), .int(maxBytes), .bytes(bytes), .int(tableId)])
+            body: .list(args)
         )
         let raw = try await execRaw(req)
         let body = try AlienDBCodec.decodeOkBody(raw)
@@ -1526,13 +1576,11 @@ public actor AlienDB {
 
     /// Synchronous actor-isolated close helper (no suspension points; safe against actor reentrancy).
     private func closeSync() throws {
-        cancelBox.clearHandle()
-        guard let h = handle else {
+        guard let h = handleBox.takeHandle() else {
             finishAllStreams()
             return
         }
         let status = adm_db_close(h)
-        self.handle = nil
         let loss = durabilityHub.takeLastLoss()
         finishAllStreams()
         if status == Int32(ADM_ERR_DURABILITY_LOST) {
@@ -1541,9 +1589,14 @@ public actor AlienDB {
         try AlienDBError.throwIfError(status)
     }
 
-    /// Run the clean close fence on the open database handle, keeping the durability-lost callback
-    /// registered across adm_db_close so final-flush failures reach still-open observers before streams finish.
-    public func close() async throws {
+    /// Run the clean close fence on the open database handle, cancelling any in-flight checkpoint
+    /// before queueing teardown and keeping the durability-lost callback registered across adm_db_close.
+    public nonisolated func close() async throws {
+        handleBox.requestCancel()
+        try await closeIsolated()
+    }
+
+    private func closeIsolated() throws {
         try closeSync()
     }
 
@@ -1633,8 +1686,14 @@ public actor AlienDB {
         }
     }
 
-    /// Close any open handle and destroy the native shell on the dedicated executor thread (zero suspension points).
-    public func shutdown() async throws {
+    /// Close any open handle and destroy the native shell on the dedicated executor thread (zero suspension
+    /// points inside actor isolation), cancelling any in-flight checkpoint before queueing teardown.
+    public nonisolated func shutdown() async throws {
+        handleBox.requestCancel()
+        try await shutdownIsolated()
+    }
+
+    private func shutdownIsolated() throws {
         guard !isShutdown else { return }
         isShutdown = true
         var closeErr: Error?
