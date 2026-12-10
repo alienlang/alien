@@ -164,6 +164,7 @@ function xaAcrRtCoreEnvAndTcCleanup() {
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 63392n], 4n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 65472n], 8n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 69632n], 21n],
+      [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 72704n], 126n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 122880n], 16n]
     ],
     [
@@ -1516,6 +1517,8 @@ function xaAcrRtCoreTcPoolState() {
               [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70040n], 0n],
               [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056n], 0n],
               [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70064n], 0n],
+              [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73696n], 0n],
+              [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73704n], 0n],
               [sym("!="), [sym("load"), sym("i64"), sym("tp"), 122904n], 0n],
               [sym("!="), [sym("load"), sym("i64"), sym("tp"), 122984n], 0n]
             ],

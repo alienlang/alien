@@ -706,6 +706,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_unix_connect") or
             al_equal(rt_name, "rt_b_write_stdout") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
+            al_equal(rt_name, "rt_ffi_handle_new") or
+            al_equal(rt_name, "rt_ffi_handle_get") or
             al_equal(rt_name, "rt_val_to_raw_i64")):
             return 1
         elif (al_equal(rt_name, "rt_b_bytes_i64_at") or
@@ -715,7 +717,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_char_code_at") or
             al_equal(rt_name, "rt_b_f32_vec_make") or
             al_equal(rt_name, "rt_b_i32_vec_make") or
-            al_equal(rt_name, "rt_b_i64_vec_make")):
+            al_equal(rt_name, "rt_b_i64_vec_make") or
+            al_equal(rt_name, "rt_ffi_handle_set") or
+            al_equal(rt_name, "rt_ffi_handle_put")):
             return 2
         elif (al_equal(rt_name, "rt_b_f64_vec_axpy") or
             al_equal(rt_name, "rt_b_node_connect") or
@@ -728,7 +732,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
             al_equal(rt_name, "rt_b_string_length") or
-            al_equal(rt_name, "rt_b_f64_vec_sum_u")):
+            al_equal(rt_name, "rt_b_f64_vec_sum_u") or
+            al_equal(rt_name, "rt_ffi_handle_free") or
+            al_equal(rt_name, "rt_ffi_handle_take")):
             return 1
         elif (al_equal(rt_name, "rt_arena_unwind_to") or
             al_equal(rt_name, "rt_b_bytes_skip_ws") or
@@ -764,7 +770,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_slice_to_string") or
             al_equal(rt_name, "rt_b_slice_to_symbol") or
             al_equal(rt_name, "rt_b_string_downcase") or
-            al_equal(rt_name, "rt_b_f64_vec_scale_u")):
+            al_equal(rt_name, "rt_b_f64_vec_scale_u") or
+            al_equal(rt_name, "rt_ffi_handle_poison")):
             return 1
         elif (al_equal(rt_name, "rt_b_bytes_scan_atom") or
             al_equal(rt_name, "rt_b_map_get_sym_raw") or
@@ -786,7 +793,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_string_to_number") or
             al_equal(rt_name, "rt_b_string_to_symbol") or
             al_equal(rt_name, "rt_b_symbol_to_string") or
-            al_equal(rt_name, "rt_b_u8_vec_from_list")):
+            al_equal(rt_name, "rt_b_u8_vec_from_list") or
+            al_equal(rt_name, "rt_ffi_handle_valid_p")):
             return 1
         elif al_equal(rt_name, "rt_b_bytes_write_file"):
             return 3

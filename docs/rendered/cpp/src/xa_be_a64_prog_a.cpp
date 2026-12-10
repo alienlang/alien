@@ -827,6 +827,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_next_local_id"),
     al_list(al_sym("u64"), int64_t{2}),
+    al_list(al_sym("lbl"), "rt_ffi_handle_next_gen"),
+    al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_actor_lock"),
     al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_actor_buckets"),

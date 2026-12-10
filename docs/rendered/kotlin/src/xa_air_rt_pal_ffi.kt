@@ -635,6 +635,7 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
             "->",
             null,
             listOf("attrs", "noguard"),
+            listOf("call-void", "rt_ffi_handle_poison_busy"),
             listOf(
                 "let*",
                 listOf(listOf("w", "i64", listOf("val->i64", "v")), listOf("tg", "i64", listOf("and", "w", 7L))),
