@@ -127,18 +127,31 @@
           ((fx= (vui/vaultentrysummary-entry-id (car es)) eid) (car es))
           (t (find-entry (cdr es) eid))))
 
-  ;; Handle touch/pointer tap inside >= 44 px filter tabs and entry rows.
+  ;; Handle touch/pointer tap inside >= 44 px filter tabs (All=0, OS=1, Apps=2, Sites=3, Agents=4),
+  ;; non-overlapping Kill-All button on Screen C, and strict no-op on Screen A / TCB-owned Screen D.
   (def alien-key-app-handle-tap ((a AlienKeyApp) (px i64) (py i64)) -> AlienKeyApp
     (let* ((w (alienkeyapp-w a)) (h (alienkeyapp-h a))
+           (scr (alienkeyapp-screen a))
            (sp (ui/ui-responsive-split w h 44 260))
-           (tb (ui/uisplit-toolbar sp)))
+           (tb (ui/uisplit-toolbar sp))
+           (kill-rect (ui/make-uirect 12 (fx- h 104) (fx- w 24) 44)))
       (cond
-        ((fx= (alienkeyapp-screen a) (SCREEN-LOCKED)) a)
+        ((or (fx= scr (SCREEN-LOCKED)) (fx= scr (SCREEN-CONSENT))) a)
+        ((and (fx= scr (SCREEN-LEASES)) (ui/ui-hit-rect-p px py kill-rect))
+         (make-alienkeyapp w h (SCREEN-LEASES) (alienkeyapp-filter a)
+                           (alienkeyapp-locked a) (alienkeyapp-wipe-acked a)
+                           (alienkeyapp-entries a) nil (alienkeyapp-audit a)
+                           (alienkeyapp-selected-id a) (alienkeyapp-totp-rem-sec a)
+                           nil "" "" "ALL_LEASES_REVOKED"))
         ((ui/ui-hit-rect-p px py tb)
-         (let* ((tw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 4)))
-                (idx (ui/ui-clamp (fx/ (fx- px (ui/uirect-x tb)) tw) 0 3)))
-           (if (fx= idx 3) (alien-key-app-set-screen a (SCREEN-LEASES))
-             (alien-key-app-set-filter (alien-key-app-set-screen a (SCREEN-VAULT)) idx))))
+         (let* ((tw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 5)))
+                (idx (ui/ui-clamp (fx/ (fx- px (ui/uirect-x tb)) tw) 0 4)))
+           (cond
+             ((fx= idx 4) (alien-key-app-set-screen a (SCREEN-LEASES)))
+             ((fx= idx 3) (alien-key-app-set-filter (alien-key-app-set-screen a (SCREEN-VAULT)) (FILTER-SITE)))
+             ((fx= idx 2) (alien-key-app-set-filter (alien-key-app-set-screen a (SCREEN-VAULT)) (FILTER-APP)))
+             ((fx= idx 1) (alien-key-app-set-filter (alien-key-app-set-screen a (SCREEN-VAULT)) (FILTER-OS)))
+             (t (alien-key-app-set-filter (alien-key-app-set-screen a (SCREEN-VAULT)) (FILTER-ALL))))))
         (t a))))
 
   ;; ---------------------------------------------------------------------------
@@ -199,7 +212,7 @@
            (vis (filter-entries-loop (alienkeyapp-entries a) (alienkeyapp-filter a) nil))
            (sel-e (let ((f (find-entry vis (alienkeyapp-selected-id a))))
                     (if (null f) (if (null vis) nil (car vis)) f)))
-           (tw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 4)))
+           (tw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 5)))
            (hdr-cmds
              (list
                (ui/ui-cmd-rect 0 0 w h (vui/COL-APP-BG))
@@ -226,16 +239,18 @@
            (tb-cmds
              (list
                (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-APP-CTRL))
-               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 10) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-APP-TEXT) "All")
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 8) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-APP-TEXT) "All")
                (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) tw) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-CAT-OS-BG))
-               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ tw 10)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-OS-FG) "OS")
-               (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx* tw 2)) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-CAT-SITE-BG))
-               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ (fx* tw 2) 10)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-SITE-FG) "Sites")
-               (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx* tw 3)) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-CAT-AGENT-BG))
-               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ (fx* tw 3) 8)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-AGENT-FG) "Agents"))))
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ tw 8)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-OS-FG) "OS")
+               (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx* tw 2)) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-APP-CTRL))
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ (fx* tw 2) 6)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-APP-TEXT) "Apps")
+               (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx* tw 3)) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-CAT-SITE-BG))
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ (fx* tw 3) 6)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-SITE-FG) "Sites")
+               (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx* tw 4)) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-CAT-AGENT-BG))
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ (fx* tw 4) 4)) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-CAT-AGENT-FG) "Agents"))))
       (append hdr-cmds (append row-cmds (append sec-cmds tb-cmds)))))
 
-  ;; Screen C: Active Agent Leases & Live TCB Audit Ring (~26 cmds).
+  ;; Screen C: Active Agent Leases & Live TCB Audit Ring (~26 cmds; Kill-All positioned ABOVE toolbar!).
   (def- lease-rows-cmds ((ls (list vui/VaultLeaseSummary)) (x i64) (y0 i64) (rw i64)
                          (i i64) (acc (list str))) -> (list str)
     (if (or (null ls) (fx>= i 4)) (reverse acc)
@@ -250,42 +265,35 @@
 
   (def- cmds-screen-leases ((a AlienKeyApp) (w i64) (h i64)) -> (list str)
     (let* ((rw (fx- w 24))
+           (sp (ui/ui-responsive-split w h 44 260))
+           (tb (ui/uisplit-toolbar sp))
+           (tw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 5)))
            (base
              (list
                (ui/ui-cmd-rect 0 0 w h (vui/COL-APP-BG))
                (ui/ui-cmd-rect 0 0 w 44 (vui/COL-KEY-HDR))
                (ui/ui-cmd-text 14 14 13 (vui/COL-KEY-HDR-FG) "AGENT LEASES & TCB AUDIT")
-               (ui/ui-cmd-rrect 12 (fx- h 54) (fx- w 24) 44 8 (vui/COL-ACTION-DANGER))
-               (ui/ui-cmd-text 28 (fx- h 39) 13 (vui/COL-KEY-HDR-FG) "KILL ALL ACTIVE LEASES"))))
+               (ui/ui-cmd-rrect 12 (fx- h 104) (fx- w 24) 44 8 (vui/COL-ACTION-DANGER))
+               (ui/ui-cmd-text 28 (fx- h 89) 13 (vui/COL-KEY-HDR-FG) "KILL ALL ACTIVE LEASES")
+               (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) (fx- tw 4) 44 6 (vui/COL-APP-CTRL))
+               (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 8) (fx+ (ui/uirect-y tb) 15) 13 (vui/COL-APP-TEXT) "All"))))
       (append base (lease-rows-cmds (alienkeyapp-leases a) 12 56 rw 0 nil))))
 
-  ;; Screen D: Sovereign Violet TCB Blind Delegation Consent Overlay (~18 cmds, Layer 3).
+  ;; Screen D placeholder inside dom=19: real consent controls are rendered STRICTLY by TCB dom=14!
   (def- cmds-screen-consent ((a AlienKeyApp) (w i64) (h i64)) -> (list str)
     (let* ((cw (ui/ui-min (fx- w 24) 460))
            (cx (fx/ (fx- w cw) 2))
-           (cy (ui/ui-max 48 (fx/ (fx- h 240) 2)))
-           (armed (alienkeyapp-consent-armed a))
-           (bw (ui/ui-max 88 (fx/ (fx- cw 40) 3)))
-           (by (fx+ cy 180)))
+           (cy (ui/ui-max 48 (fx/ (fx- h 160) 2))))
       (list
         (ui/ui-cmd-rect 0 0 w h (vui/COL-APP-BG))
-        (ui/ui-cmd-rrect cx cy cw 238 10 (vui/COL-APP-PANEL))
-        (ui/ui-cmd-stroke cx cy cw 238 2 (vui/COL-TCB-DEL-BDR))
+        (ui/ui-cmd-rrect cx cy cw 152 10 (vui/COL-APP-PANEL))
+        (ui/ui-cmd-stroke cx cy cw 152 2 (vui/COL-TCB-DEL-BDR))
         (ui/ui-cmd-rect cx cy cw 40 (vui/COL-TCB-DEL-HDR))
-        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 12) 13 (vui/COL-KEY-HDR-FG) "BLIND AUTH - VAULT NEVER EXPOSES SECRET")
-        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 56) 13 (vui/COL-CAT-AGENT-FG)
+        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 12) 13 (vui/COL-KEY-HDR-FG) "AWAITING TCB dom=14 CONSENT OVERLAY")
+        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 64) 13 (vui/COL-CAT-AGENT-FG)
                         (cat "Agent: " (clip-str (alienkeyapp-consent-agent a) 32)))
-        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 84) 13 (vui/COL-APP-TEXT)
-                        (cat "Target: " (clip-str (alienkeyapp-consent-target a) 38)))
-        (ui/ui-cmd-rrect (fx+ cx 14) (fx+ cy 116) (fx- cw 28) 44 6 (vui/COL-ST-BLIND-BG))
-        (ui/ui-cmd-text (fx+ cx 24) (fx+ cy 131) 13 (vui/COL-ST-BLIND-FG)
-                        (if armed "ARMED (>= 400ms) - Select Scope" "ARMING 400ms ANTI-CLICKJACKING..."))
-        (ui/ui-cmd-rrect (fx+ cx 12) by bw 44 6 (if armed (vui/COL-TCB-DEL-ONCE) (vui/COL-TCB-DEL-ARM-BG)))
-        (ui/ui-cmd-text (fx+ cx 20) (fx+ by 15) 13 (if armed (vui/COL-KEY-HDR-FG) (vui/COL-TCB-DEL-ARM-FG)) "Allow Once")
-        (ui/ui-cmd-rrect (fx+ cx (fx+ 20 bw)) by bw 44 6 (if armed (vui/COL-TCB-DEL-15M) (vui/COL-TCB-DEL-ARM-BG)))
-        (ui/ui-cmd-text (fx+ cx (fx+ 28 bw)) (fx+ by 15) 13 (if armed (vui/COL-KEY-HDR-FG) (vui/COL-TCB-DEL-ARM-FG)) "Allow 15m")
-        (ui/ui-cmd-rrect (fx+ cx (fx+ 28 (fx* bw 2))) by bw 44 6 (vui/COL-TCB-DEL-DENY))
-        (ui/ui-cmd-text (fx+ cx (fx+ 46 (fx* bw 2))) (fx+ by 15) 13 (vui/COL-KEY-HDR-FG) "Deny"))))
+        (ui/ui-cmd-text (fx+ cx 14) (fx+ cy 96) 13 (vui/COL-APP-TEXT)
+                        (cat "Target: " (clip-str (alienkeyapp-consent-target a) 38))))))
 
   ;; Collect raw command list for active screen.
   (def- active-screen-cmds ((a AlienKeyApp)) -> (list str)

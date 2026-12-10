@@ -41,9 +41,9 @@
   (def vlt-profile-has-vault-p ((pid i64)) -> bool
     (or (fx= pid 4) (fx= pid 5) (fx= pid 6) (fx= pid 10) (fx= pid 11)))
 
-  ;; True iff d lies in certified non-system app/agent domain range (3..13) || (64..1048575).
+  ;; True iff d lies in certified non-system app/agent domain range (4..13) || (64..1048575), excluding files TCB dom=3.
   (def- app-dom-p ((d i64)) -> bool
-    (or (and (fx>= d 3) (fx<= d 13)) (and (fx>= d 64) (fx<= d 1048575))))
+    (or (and (fx>= d 4) (fx<= d 13)) (and (fx>= d 64) (fx<= d 1048575))))
 
   ;; True iff 32-byte cid is not all zeros.
   (def- nonzero-32-loop ((s str) (i i64)) -> bool
