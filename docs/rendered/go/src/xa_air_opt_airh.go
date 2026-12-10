@@ -3096,7 +3096,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				if (nrets > 1) {
 					return 64
 				} else {
-					return 320
+					return 360
 				}
 			} else if (nrets > 1) {
 				return 160
@@ -3136,7 +3136,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 			)
 		} else if ((nb >= 2) &&
 			(nrets <= 4) &&
-			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 48 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
+			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 180 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
@@ -4168,8 +4168,40 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 			cblk0 := alVecRef(cblocks, 0)
 			cparams := xaAirBlkParams(cblk0)
 			totCni := func() any { if (cnb == 1) { return alLen(xaAirBlkInsts(cblk0)) }; return xaAirOptHInlineCountInstsBlks(cblocks, 0, cnb, 0) }()
-			estMax := alWrap((totCni + alWrap((xaListLen(cargs) + alWrap((xaListLen(dsts) + cnb))))))
-			callerBudget := func() any { if (calleeCaps == 0) { return 360 }; return 300 }()
+			nargs := xaListLen(cargs)
+			estRaw := alWrap((totCni + alWrap((nargs + alWrap((xaListLen(dsts) + cnb))))))
+			tinyLeaf := alAnd(
+				(calleeCaps == 0),
+				func() any {
+					return alAnd((totCni <= 20), func() any { return xaAirOptHFnLeafOnlyP(callee) })
+				},
+			)
+			constBonus := alAnd(
+				(calleeCaps == 0),
+				func() any {
+					return alAnd(
+						(nargs >= 4),
+						func() any {
+							return func() any {
+								nc := xaAirOptHInlineConstArgs(cargs, curVt, 0)
+								return ((nc >= 4) && (alWrap((nc * 2)) >= nargs))
+							}()
+						},
+					)
+				},
+			)
+			estMax := func() any { if (alTruthy(tinyLeaf) || alTruthy(constBonus)) { return alShr(estRaw, 2) }; return estRaw }()
+			callerBudget := func() any {
+				if alTruthy(tinyLeaf) {
+					return 1600
+				} else if alTruthy(constBonus) {
+					return 1200
+				} else if (calleeCaps == 0) {
+					return 400
+				} else {
+					return 300
+				}
+			}()
 			canInline := alAnd(
 				xaAirCapAllowedP(calleeCaps, callerCaps),
 				func() any {
@@ -4314,7 +4346,14 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)),
 					nil,
 				)
-				netAdded := alWrap((totCni + alWrap((bpEmit + cnb))))
+				netAdded := func() any {
+					raw := alWrap((totCni + alWrap((bpEmit + cnb))))
+					if (alTruthy(tinyLeaf) || alTruthy(constBonus)) {
+						return alShr(raw, 2)
+					} else {
+						return raw
+					}
+				}()
 				return xaAirOptHInlineInsts(
 					insts,
 					alWrap((i + 1)),
@@ -5074,9 +5113,11 @@ func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 	return xaAirW13bPromoteMod(
 		xaAirIpaRetSroa(
 			xaAirOptHInlineLeafLoopsFns(
-				xaAirOptHInlineLocalFns(
-					xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-					dataKinds,
+				xaAirIpaSpecFixnum(
+					xaAirOptHInlineLocalFns(
+						xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+						dataKinds,
+					),
 				),
 				dataKinds,
 			),

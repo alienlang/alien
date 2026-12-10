@@ -2914,6 +2914,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p5-high-arity-leaf-inline", "", [
+      repo,
+      needCd,
+      "p5arity",
+      xrtAlnScript(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "alien-s-selftest", "", [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-mmio-test", "", [repo, needCd, "alien-s-mmio", xrtAlnScript(repo, "tests/run_alien_s_s2_mmio_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-atomics-test", "", [
