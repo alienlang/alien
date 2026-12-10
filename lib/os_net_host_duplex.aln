@@ -60,10 +60,16 @@
                               (pin-bytes str) (kex-policy i64)) -> abi/NetOutcome
     (qh/os-net-quic-open st peer-ip port alpn pin-bytes kex-policy))
 
-  ;; Dispatch duplex TLS (wss/alnr) or QUIC/H3 lanes (fail-closed ERR_NOSYS behind crypto gates).
-  (def host-duplex-dispatch ((p pipe/NetPipeState) (scheme-bit i64)) -> abi/NetOutcome
+  ;; Dispatch duplex TLS (wss/alnr) or QUIC/H3 lanes using caller-classified peer/host/URL
+  ;; (fail-closed ERR_NOSYS behind crypto gates; zero hard-coded loopback fallbacks).
+  (def host-duplex-dispatch ((p pipe/NetPipeState) (scheme-bit i64) (url-str str)
+                             (peer-ip str) (port i64) (host str)) -> abi/NetOutcome
     (let ((st (pipe/netpipestate-broker p)))
       (cond
-        ((fx= scheme-bit 2) (ws/os-net-ws-open-live st "127.0.0.1" 443 "localhost"))
-        ((fx= scheme-bit 4) (alnr/os-net-alnr-open-live st "alnr://localhost:443" "127.0.0.1" 443))
+        ((not (host-duplex-enabled-p))
+         (if (host-duplex-scheme-p scheme-bit)
+           (host-duplex-open-disabled st)
+           (host-quic-open-disabled st)))
+        ((fx= scheme-bit 2) (ws/os-net-ws-open-live st peer-ip port host))
+        ((fx= scheme-bit 4) (alnr/os-net-alnr-open-live st url-str peer-ip port))
         (t (host-quic-open-disabled st))))))

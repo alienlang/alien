@@ -19,11 +19,13 @@
     wsduplexsession-tx-key-updates wsduplexsession-tx-scrubbed wsduplexsession-rx-scrubbed
     wsduplexsession-fd-close-count wsduplexsession-post-inval-writes
     wsduplexsession-tx-in-frag wsduplexsession-tx-frag-kind
+    wsduplexsession-tx-utf8 wsduplexsession-pong-win-ms wsduplexsession-pong-count
     ;; Handshake accept verification & live fail-closed gate
     os-net-ws-compute-accept os-net-ws-verify-101-upgrade os-net-ws-live-enabled-p
     os-net-ws-open-live
     ;; Duplex session contract driver (mock/stub & real-slot retirement)
     os-net-ws-session-new os-net-ws-session-feed-rx os-net-ws-session-send-envelope
+    os-net-ws-session-try-pong
     os-net-ws-session-notify-key-update os-net-ws-session-run-idle-tx-wakeup
     os-net-ws-session-abort-tx-first os-net-ws-session-abort-rx-first
     os-net-ws-session-invalidate-paused-write os-net-ws-retire-real-lanes)
@@ -61,7 +63,10 @@
     (fd-close-count i64)
     (post-inval-writes i64)
     (tx-in-frag bool)
-    (tx-frag-kind i64))
+    (tx-frag-kind i64)
+    (tx-utf8 wsc/WsUtf8State)
+    (pong-win-ms i64)
+    (pong-count i64))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. RFC 6455 Sec-WebSocket-Accept Verification & Live Fail-Closed Gate
@@ -78,6 +83,13 @@
       ((equal (car (car hs)) key) (cdr (car hs)))
       (t (find-hdr (cdr hs) key))))
 
+  ;; True iff any header in hs has lowercase name equal to key.
+  (def- has-hdr-p ((hs (list (pair str str))) (key str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (car (car hs)) key) t)
+      (t (has-hdr-p (cdr hs) key))))
+
   ;; Lowercase an ASCII string for case-insensitive Upgrade/Connection token comparison.
   (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
@@ -90,20 +102,48 @@
   (def- to-lower ((s str)) -> str
     (lower-loop s 0 (len s) (strbuf-new (len s))))
 
-  ;; Verify HTTP/1.1 101 Switching Protocols response head, Upgrade/Connection headers,
-  ;; and exact Sec-WebSocket-Accept hash, returning WsUpgrade101 with initial plaintext spill.
+  ;; Scan forward past ASCII SP/HTAB in s.
+  (def- skip-ows-fwd ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-ows-fwd s (fx+ i 1) n)
+      i))
+
+  ;; Scan backward past ASCII SP/HTAB in s.
+  (def- skip-ows-bwd ((s str) (st i64) (j i64)) -> i64
+    (if (and (fx> j st) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9)))
+      (skip-ows-bwd s st (fx- j 1))
+      j))
+
+  ;; True iff comma-separated Connection header list contains exact token want (lowercased).
+  (def- conn-has-token-loop ((s str) (off i64) (n i64) (want str)) -> bool
+    (if (fx>= off n)
+      nil
+      (let* ((c0 (string-find s "," off))
+             (en (if (fx< c0 0) n c0))
+             (st (skip-ows-fwd s off en))
+             (ed (skip-ows-bwd s st en))
+             (tok (to-lower (sub s st ed))))
+        (cond
+          ((equal tok want) t)
+          ((fx< c0 0) nil)
+          (t (conn-has-token-loop s (fx+ c0 1) n want))))))
+
+  ;; Verify HTTP/1.1 101 Switching Protocols response head, Upgrade/Connection token headers,
+  ;; absence of unnegotiated extensions/subprotocols, and exact Sec-WebSocket-Accept hash.
   (def os-net-ws-verify-101-upgrade ((raw str) (expected-key str)) -> (res/Result wsc/WsUpgrade101 str)
     (match (wsc/os-net-ws-parse-101-response raw)
       ((res/Err e) (res/Err e))
       ((res/Ok up)
        (let* ((hs (wsc/wsupgrade101-headers up))
               (upg (to-lower (find-hdr hs "upgrade")))
-              (conn (to-lower (find-hdr hs "connection")))
+              (conn (find-hdr hs "connection"))
               (acc-val (find-hdr hs "sec-websocket-accept"))
               (want-acc (os-net-ws-compute-accept expected-key)))
          (cond
            ((not (equal upg "websocket")) (res/Err (abi/net-err-proto)))
-           ((fx< (string-find conn "upgrade" 0) 0) (res/Err (abi/net-err-proto)))
+           ((not (conn-has-token-loop conn 0 (len conn) "upgrade")) (res/Err (abi/net-err-proto)))
+           ((has-hdr-p hs "sec-websocket-extensions") (res/Err (abi/net-err-proto)))
+           ((has-hdr-p hs "sec-websocket-protocol") (res/Err (abi/net-err-proto)))
            ((not (equal acc-val want-acc)) (res/Err (abi/net-err-proto)))
            (t (res/Ok up)))))))
 
@@ -123,15 +163,17 @@
   ;; Initialize a duplex WebSocket session and immediately drain any HTTP 101 plaintext spill.
   (def os-net-ws-session-new ((max-resp-bytes i64) (initial-spill str))
     -> (res/Result (pair WsDuplexSession (list wsc/WsEvent)) str)
-    (let ((dec0 (wsc/os-net-ws-decoder-new max-resp-bytes)))
+    (let ((dec0 (wsc/os-net-ws-decoder-new max-resp-bytes))
+          (u0 (wsc/os-net-ws-utf8-init)))
       (if (fx= (len initial-spill) 0)
-        (res/Ok (cons (make-wsduplexsession dec0 1 nil nil nil nil 0 nil nil 0 0 nil 0) nil))
+        (res/Ok (cons (make-wsduplexsession dec0 1 nil nil nil nil 0 nil nil 0 0 nil 0 u0 -1000 0) nil))
         (match (wsc/os-net-ws-decoder-feed dec0 initial-spill)
           ((res/Err e) (res/Err e))
           ((res/Ok step)
-           (res/Ok (cons (make-wsduplexsession (wsc/wsdecodestep-decoder step)
-                                               1 nil nil nil nil 0 nil nil 0 0 nil 0)
-                         (wsc/wsdecodestep-events step))))))))
+           (let ((dec1 (wsc/wsdecodestep-decoder step)))
+             (res/Ok (cons (make-wsduplexsession dec1 1 nil (wsc/wsdecoder-closed dec1)
+                                                 nil nil 0 nil nil 0 0 nil 0 u0 -1000 0)
+                           (wsc/wsdecodestep-events step)))))))))
 
   ;; Feed decrypted RX bytes into the duplex WebSocket session decoder.
   (def os-net-ws-session-feed-rx ((sess WsDuplexSession) (bytes str))
@@ -141,20 +183,25 @@
       (match (wsc/os-net-ws-decoder-feed (wsduplexsession-decoder sess) bytes)
         ((res/Err e) (res/Err e))
         ((res/Ok step)
-         (res/Ok (cons (make-wsduplexsession (wsc/wsdecodestep-decoder step)
-                                             (wsduplexsession-tx-gen sess)
-                                             (wsduplexsession-invalidated sess)
-                                             (wsduplexsession-closing sess)
-                                             (wsduplexsession-tx-update-owed sess)
-                                             (wsduplexsession-tx-woken sess)
-                                             (wsduplexsession-tx-key-updates sess)
-                                             (wsduplexsession-tx-scrubbed sess)
-                                             (wsduplexsession-rx-scrubbed sess)
-                                             (wsduplexsession-fd-close-count sess)
-                                             (wsduplexsession-post-inval-writes sess)
-                                             (wsduplexsession-tx-in-frag sess)
-                                             (wsduplexsession-tx-frag-kind sess))
-                       (wsc/wsdecodestep-events step)))))))
+         (let ((dec1 (wsc/wsdecodestep-decoder step)))
+           (res/Ok (cons (make-wsduplexsession dec1
+                                               (wsduplexsession-tx-gen sess)
+                                               (wsduplexsession-invalidated sess)
+                                               (or (wsduplexsession-closing sess)
+                                                   (wsc/wsdecoder-closed dec1))
+                                               (wsduplexsession-tx-update-owed sess)
+                                               (wsduplexsession-tx-woken sess)
+                                               (wsduplexsession-tx-key-updates sess)
+                                               (wsduplexsession-tx-scrubbed sess)
+                                               (wsduplexsession-rx-scrubbed sess)
+                                               (wsduplexsession-fd-close-count sess)
+                                               (wsduplexsession-post-inval-writes sess)
+                                               (wsduplexsession-tx-in-frag sess)
+                                               (wsduplexsession-tx-frag-kind sess)
+                                               (wsduplexsession-tx-utf8 sess)
+                                               (wsduplexsession-pong-win-ms sess)
+                                               (wsduplexsession-pong-count sess))
+                         (wsc/wsdecodestep-events step))))))))
 
   ;; Atomic set-and-wake triggered by RX notify-cb so even an idle TX writer runs KeyUpdate.
   (def os-net-ws-session-notify-key-update ((sess WsDuplexSession)) -> WsDuplexSession
@@ -169,7 +216,10 @@
                           (wsduplexsession-fd-close-count sess)
                           (wsduplexsession-post-inval-writes sess)
                           (wsduplexsession-tx-in-frag sess)
-                          (wsduplexsession-tx-frag-kind sess)))
+                          (wsduplexsession-tx-frag-kind sess)
+                          (wsduplexsession-tx-utf8 sess)
+                          (wsduplexsession-pong-win-ms sess)
+                          (wsduplexsession-pong-count sess)))
 
   ;; Run pending KeyUpdate on an idle TX writer woken by set-and-wake, bumping tx-gen.
   (def os-net-ws-session-run-idle-tx-wakeup ((sess WsDuplexSession)) -> WsDuplexSession
@@ -188,10 +238,23 @@
                             (wsduplexsession-fd-close-count sess)
                             (wsduplexsession-post-inval-writes sess)
                             (wsduplexsession-tx-in-frag sess)
-                            (wsduplexsession-tx-frag-kind sess))))
+                            (wsduplexsession-tx-frag-kind sess)
+                            (wsduplexsession-tx-utf8 sess)
+                            (wsduplexsession-pong-win-ms sess)
+                            (wsduplexsession-pong-count sess))))
+
+  ;; Validate outbound text UTF-8 incrementally across fragments and require completion on FIN=1.
+  (def- validate-tx-text ((u0 wsc/WsUtf8State) (payload str) (fin bool)) -> (res/Result wsc/WsUtf8State str)
+    (match (wsc/os-net-ws-utf8-feed u0 payload)
+      ((res/Err _e) (res/Err "ERR_ARG"))
+      ((res/Ok u1)
+       (if (and fin (not (wsc/os-net-ws-utf8-done-p u1)))
+         (res/Err "ERR_ARG")
+         (res/Ok (if fin (wsc/os-net-ws-utf8-init) u1))))))
 
   ;; Validate an outbound symmetric 6-byte envelope and emit a masked RFC 6455 client frame.
-  ;; Runs any owed KeyUpdate first and rejects writes when invalidated or closing.
+  ;; Runs owed KeyUpdate, validates Close/UTF-8 payloads, latches closing=t on Close, and rejects
+  ;; writes when invalidated or closing.
   (def os-net-ws-session-send-envelope ((sess0 WsDuplexSession) (env-raw str) (mask4 str))
     -> (res/Result (pair WsDuplexSession str) str)
     (cond
@@ -206,33 +269,77 @@
                    (fin (wsc/wsenvelope-fin env))
                    (payload (wsc/wsenvelope-payload env))
                    (in-f (wsduplexsession-tx-in-frag sess))
-                   (opcode (cond
-                             ((fx= kind (wsc/WS-ENV-KIND-CLOSE)) (wsc/WS-OP-CLOSE))
-                             (in-f (wsc/WS-OP-CONT))
-                             (t kind))))
-              (if (and in-f (not (fx= kind (wsduplexsession-tx-frag-kind sess)))
-                       (not (fx= kind (wsc/WS-ENV-KIND-CLOSE))))
-                (res/Err "ERR_ARG")
-                (match (wsc/os-net-ws-encode-client-frame fin opcode mask4 payload)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok wire)
-                   (let* ((next-in-f (and (not (fx= kind (wsc/WS-ENV-KIND-CLOSE))) (not fin)))
-                          (next-fk (if next-in-f kind 0))
-                          (sess2 (make-wsduplexsession (wsduplexsession-decoder sess)
-                                                       (wsduplexsession-tx-gen sess)
-                                                       (wsduplexsession-invalidated sess)
-                                                       (wsduplexsession-closing sess)
-                                                       (wsduplexsession-tx-update-owed sess)
-                                                       (wsduplexsession-tx-woken sess)
-                                                       (wsduplexsession-tx-key-updates sess)
-                                                       (wsduplexsession-tx-scrubbed sess)
-                                                       (wsduplexsession-rx-scrubbed sess)
-                                                       (wsduplexsession-fd-close-count sess)
-                                                       (wsduplexsession-post-inval-writes sess)
-                                                       next-in-f next-fk)))
-                     (res/Ok (cons sess2 wire)))))))))))))
+                   (is-close (fx= kind (wsc/WS-ENV-KIND-CLOSE)))
+                   (opcode (cond (is-close (wsc/WS-OP-CLOSE)) (in-f (wsc/WS-OP-CONT)) (t kind))))
+              (cond
+                ((and in-f (not (fx= kind (wsduplexsession-tx-frag-kind sess))) (not is-close))
+                 (res/Err "ERR_ARG"))
+                ((and is-close (or (not fin) (not (wsc/os-net-ws-close-payload-valid-p payload))))
+                 (res/Err "ERR_ARG"))
+                (t
+                 (let ((u-res (if (fx= kind (wsc/WS-ENV-KIND-TEXT))
+                                (validate-tx-text (if in-f (wsduplexsession-tx-utf8 sess)
+                                                    (wsc/os-net-ws-utf8-init))
+                                                  payload fin)
+                                (res/Ok (wsduplexsession-tx-utf8 sess)))))
+                   (match u-res
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok next-utf8)
+                      (match (wsc/os-net-ws-encode-client-frame fin opcode mask4 payload)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok wire)
+                         (let* ((next-in-f (and (not is-close) (not fin)))
+                                (next-fk (if next-in-f kind 0))
+                                (sess2 (make-wsduplexsession (wsduplexsession-decoder sess)
+                                                             (wsduplexsession-tx-gen sess)
+                                                             (wsduplexsession-invalidated sess)
+                                                             (or (wsduplexsession-closing sess) is-close)
+                                                             (wsduplexsession-tx-update-owed sess)
+                                                             (wsduplexsession-tx-woken sess)
+                                                             (wsduplexsession-tx-key-updates sess)
+                                                             (wsduplexsession-tx-scrubbed sess)
+                                                             (wsduplexsession-rx-scrubbed sess)
+                                                             (wsduplexsession-fd-close-count sess)
+                                                             (wsduplexsession-post-inval-writes sess)
+                                                             next-in-f next-fk next-utf8
+                                                             (wsduplexsession-pong-win-ms sess)
+                                                             (wsduplexsession-pong-count sess))))
+                           (res/Ok (cons sess2 wire)))))))))))))))))
 
-  ;; Joined retirement when TX fails first: fd closed once, both latest TX and RX scrubbed.
+  ;; Emit a masked Pong reply enforcing the 10/s WS-MAX-PONG-PER-SEC rate limit (Section 5.2).
+  (def os-net-ws-session-try-pong ((sess WsDuplexSession) (now-ms i64) (mask4 str)
+                                   (ping-payload str)) -> (res/Result (pair WsDuplexSession str) str)
+    (cond
+      ((wsduplexsession-invalidated sess) (res/Err "ERR_REVOKED"))
+      ((wsduplexsession-closing sess) (res/Err "ERR_STATE"))
+      (t
+       (let* ((win (wsduplexsession-pong-win-ms sess))
+              (reset-p (fx>= (fx- now-ms win) 1000))
+              (new-win (if reset-p now-ms win))
+              (cur-cnt (if reset-p 0 (wsduplexsession-pong-count sess))))
+         (if (fx>= cur-cnt (wsc/WS-MAX-PONG-PER-SEC))
+           (res/Err "ERR_LIMIT")
+           (match (wsc/os-net-ws-encode-pong-frame mask4 ping-payload)
+             ((res/Err e) (res/Err e))
+             ((res/Ok wire)
+              (let ((sess2 (make-wsduplexsession (wsduplexsession-decoder sess)
+                                                 (wsduplexsession-tx-gen sess)
+                                                 (wsduplexsession-invalidated sess)
+                                                 (wsduplexsession-closing sess)
+                                                 (wsduplexsession-tx-update-owed sess)
+                                                 (wsduplexsession-tx-woken sess)
+                                                 (wsduplexsession-tx-key-updates sess)
+                                                 (wsduplexsession-tx-scrubbed sess)
+                                                 (wsduplexsession-rx-scrubbed sess)
+                                                 (wsduplexsession-fd-close-count sess)
+                                                 (wsduplexsession-post-inval-writes sess)
+                                                 (wsduplexsession-tx-in-frag sess)
+                                                 (wsduplexsession-tx-frag-kind sess)
+                                                 (wsduplexsession-tx-utf8 sess)
+                                                 new-win (fx+ cur-cnt 1))))
+                (res/Ok (cons sess2 wire))))))))))
+
+  ;; Stub-only session model: joined retirement when TX fails first.
   (def os-net-ws-session-abort-tx-first ((sess WsDuplexSession)) -> WsDuplexSession
     (let ((closes (if (fx= (wsduplexsession-fd-close-count sess) 0)
                     1
@@ -242,10 +349,12 @@
                             (wsduplexsession-tx-key-updates sess) t t closes
                             (wsduplexsession-post-inval-writes sess)
                             (wsduplexsession-tx-in-frag sess)
-                            (wsduplexsession-tx-frag-kind sess))))
+                            (wsduplexsession-tx-frag-kind sess)
+                            (wsduplexsession-tx-utf8 sess)
+                            (wsduplexsession-pong-win-ms sess)
+                            (wsduplexsession-pong-count sess))))
 
-  ;; Joined retirement when RX fails first (e.g., after TX KeyUpdate): relies on acr-tcp-owner-cas
-  ;; for single fd close and unconditionally scrubs BOTH latest TX and latest RX states.
+  ;; Stub-only session model: joined retirement when RX fails first.
   (def os-net-ws-session-abort-rx-first ((sess WsDuplexSession)) -> WsDuplexSession
     (let ((closes (if (fx= (wsduplexsession-fd-close-count sess) 0)
                     1
@@ -255,7 +364,10 @@
                             (wsduplexsession-tx-key-updates sess) t t closes
                             (wsduplexsession-post-inval-writes sess)
                             (wsduplexsession-tx-in-frag sess)
-                            (wsduplexsession-tx-frag-kind sess))))
+                            (wsduplexsession-tx-frag-kind sess)
+                            (wsduplexsession-tx-utf8 sess)
+                            (wsduplexsession-pong-win-ms sess)
+                            (wsduplexsession-pong-count sess))))
 
   ;; Invalidate a paused in-flight write before its next socket submission, ensuring zero
   ;; post-invalidation socket writes (Section 5.1 acr-tls-abort-scrub contract).
