@@ -105,15 +105,9 @@
     (make-yamlopts 16777216 64 100000 100000 1024 t))
 
   ;; Builds validated parser options from arbitrary numeric/boolean values, clamping all limits without raising.
-  (def (yaml-opts a b c d e f) ((max-bytes a) (max-depth b) (max-nodes c)
-                                (max-expanded-nodes d) (max-anchors e) (reject-dup f)) -> YamlOpts
-    (make-yamlopts
-      (clamp-limit max-bytes 67108864)
-      (clamp-limit max-depth 128)
-      (clamp-limit max-nodes 200000)
-      (clamp-limit max-expanded-nodes 200000)
-      (clamp-limit max-anchors 4096)
-      (not (null reject-dup))))
+  (def (yaml-opts a b c d e f) ((max-bytes a) (max-depth b) (max-nodes c) (max-expanded-nodes d) (max-anchors e) (reject-dup f)) -> YamlOpts
+    (make-yamlopts (clamp-limit max-bytes 67108864) (clamp-limit max-depth 128) (clamp-limit max-nodes 200000)
+                   (clamp-limit max-expanded-nodes 200000) (clamp-limit max-anchors 4096) (not (null reject-dup))))
 
   ;; Returns the configured input byte limit of opts.
   (def yamlopts-max-bytes ((o YamlOpts)) -> i64 (yamlopts-lim-bytes o))
@@ -134,32 +128,25 @@
   (def yamlopts-reject-duplicate-keys? ((o YamlOpts)) -> bool (yamlopts-lim-reject-dup o))
 
   ;; Returns a copy of opts with max-bytes clamped to [0, 64 MiB].
-  (def (yamlopts-with-max-bytes a) ((o YamlOpts) (n a)) -> YamlOpts
-    (yamlopts-with-lim-bytes o (clamp-limit n 67108864)))
+  (def (yamlopts-with-max-bytes a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-bytes o (clamp-limit n 67108864)))
 
   ;; Returns a copy of opts with max-depth clamped to [0, 128].
-  (def (yamlopts-with-max-depth a) ((o YamlOpts) (n a)) -> YamlOpts
-    (yamlopts-with-lim-depth o (clamp-limit n 128)))
+  (def (yamlopts-with-max-depth a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-depth o (clamp-limit n 128)))
 
   ;; Returns a copy of opts with max-nodes clamped to [0, 200,000].
-  (def (yamlopts-with-max-nodes a) ((o YamlOpts) (n a)) -> YamlOpts
-    (yamlopts-with-lim-nodes o (clamp-limit n 200000)))
+  (def (yamlopts-with-max-nodes a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-nodes o (clamp-limit n 200000)))
 
   ;; Returns a copy of opts with max-expanded-nodes clamped to [0, 200,000].
-  (def (yamlopts-with-max-expanded-nodes a) ((o YamlOpts) (n a)) -> YamlOpts
-    (yamlopts-with-lim-expanded-nodes o (clamp-limit n 200000)))
+  (def (yamlopts-with-max-expanded-nodes a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-expanded-nodes o (clamp-limit n 200000)))
 
   ;; Returns a copy of opts with max-anchors clamped to [0, 4,096].
-  (def (yamlopts-with-max-anchors a) ((o YamlOpts) (n a)) -> YamlOpts
-    (yamlopts-with-lim-anchors o (clamp-limit n 4096)))
+  (def (yamlopts-with-max-anchors a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-anchors o (clamp-limit n 4096)))
 
   ;; Returns a copy of opts with the duplicate-key rejection policy updated.
-  (def (yamlopts-with-reject-duplicate-keys a) ((o YamlOpts) (flag a)) -> YamlOpts
-    (yamlopts-with-lim-reject-dup o (not (null flag))))
+  (def (yamlopts-with-reject-duplicate-keys a) ((o YamlOpts) (flag a)) -> YamlOpts (yamlopts-with-lim-reject-dup o (not (null flag))))
 
   ;; Returns default emitter options: 2-space indent, 64 MiB output cap, and no explicit document markers.
-  (def yaml-default-emit-opts () -> YamlEmitOpts
-    (make-yamlemitopts 2 67108864 nil))
+  (def yaml-default-emit-opts () -> YamlEmitOpts (make-yamlemitopts 2 67108864 nil))
 
   ;; Builds validated emitter options, clamping indent to [1, 8] (default 2) and max-bytes to [0, 64 MiB].
   (def (yaml-emit-opts-make a b c) ((indent a) (max-bytes b) (doc-markers c)) -> YamlEmitOpts
@@ -175,16 +162,13 @@
   (def yamlemitopts-doc-markers? ((o YamlEmitOpts)) -> bool (yamlemitopts-e-doc-markers o))
 
   ;; Returns a copy of emitter options with indent clamped to [1, 8].
-  (def (yamlemitopts-with-indent a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts
-    (yamlemitopts-with-e-indent o (clamp-range n 1 8 2)))
+  (def (yamlemitopts-with-indent a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-indent o (clamp-range n 1 8 2)))
 
   ;; Returns a copy of emitter options with max-bytes clamped to [0, 64 MiB].
-  (def (yamlemitopts-with-max-bytes a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts
-    (yamlemitopts-with-e-max-bytes o (clamp-limit n 67108864)))
+  (def (yamlemitopts-with-max-bytes a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-max-bytes o (clamp-limit n 67108864)))
 
   ;; Returns a copy of emitter options with explicit document markers toggled.
-  (def (yamlemitopts-with-doc-markers a) ((o YamlEmitOpts) (flag a)) -> YamlEmitOpts
-    (yamlemitopts-with-e-doc-markers o (not (null flag))))
+  (def (yamlemitopts-with-doc-markers a) ((o YamlEmitOpts) (flag a)) -> YamlEmitOpts (yamlemitopts-with-e-doc-markers o (not (null flag))))
 
   ;; ---------------------------------------------------------------------------
   ;; YAML 1.2 Core Schema (section 10.3.2) scalar resolver
@@ -192,26 +176,19 @@
 
   ;; Parses unsigned octal digits s[i..n) into a 61-bit fixnum, returning (values val-or-nil err).
   (def- parse-oct-loop ((s str) (i i64) (n i64) (acc i64)) -> (values (? YVal) str)
-    (if (fx>= i n)
-      (values (YInt acc) "")
-      (let ((d (fx- (byte s i) 48)))
-        (if (fx> acc 144115188075855871)
-          (values nil "yaml: integer exceeds 61-bit i64 range")
-          (parse-oct-loop s (fx+ i 1) n (fx+ (fxshl acc 3) d))))))
+    (cond ((fx>= i n) (values (YInt acc) ""))
+          ((fx> acc 144115188075855871) (values nil "yaml: integer exceeds 61-bit i64 range"))
+          (t (parse-oct-loop s (fx+ i 1) n (fx+ (fxshl acc 3) (fx- (byte s i) 48))))))
 
   ;; Parses unsigned hex digits s[i..n) into a 61-bit fixnum, returning (values val-or-nil err).
   (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> (values (? YVal) str)
-    (if (fx>= i n)
-      (values (YInt acc) "")
-      (let ((d (lex/hex-val (byte s i))))
-        (if (fx> acc 72057594037927935)
-          (values nil "yaml: integer exceeds 61-bit i64 range")
-          (parse-hex-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+    (cond ((fx>= i n) (values (YInt acc) ""))
+          ((fx> acc 72057594037927935) (values nil "yaml: integer exceeds 61-bit i64 range"))
+          (t (parse-hex-loop s (fx+ i 1) n (fx+ (fxshl acc 4) (lex/hex-val (byte s i)))))))
 
   ;; Parses positive decimal digits s[i..n) into a 61-bit fixnum (<= 2^60 - 1).
   (def- parse-dec-pos ((s str) (i i64) (n i64) (acc i64)) -> (values (? YVal) str)
-    (if (fx>= i n)
-      (values (YInt acc) "")
+    (if (fx>= i n) (values (YInt acc) "")
       (let ((d (fx- (byte s i) 48)))
         (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
           (values nil "yaml: integer exceeds 61-bit i64 range")
@@ -219,8 +196,7 @@
 
   ;; Parses negated decimal digits s[i..n) using negative accumulation so -2^60 fits without overflow.
   (def- parse-dec-neg ((s str) (i i64) (n i64) (acc i64)) -> (values (? YVal) str)
-    (if (fx>= i n)
-      (values (YInt acc) "")
+    (if (fx>= i n) (values (YInt acc) "")
       (let ((d (fx- (byte s i) 48)))
         (if (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 6)))
           (values nil "yaml: integer exceeds 61-bit i64 range")
@@ -229,11 +205,8 @@
   ;; Parses a string already classified by core-int-kind into a checked 61-bit YInt.
   (def- parse-core-int ((s str) (kind i64)) -> (values (? YVal) str)
     (let ((n (len s)))
-      (cond
-        ((fx= kind 3) (parse-oct-loop s 2 n 0))
-        ((fx= kind 4) (parse-hex-loop s 2 n 0))
-        ((fx= kind 2) (parse-dec-neg s 1 n 0))
-        (t (parse-dec-pos s (if (fx= (byte s 0) 43) 1 0) n 0)))))
+      (case kind (3 (parse-oct-loop s 2 n 0)) (4 (parse-hex-loop s 2 n 0)) (2 (parse-dec-neg s 1 n 0))
+        (else (parse-dec-pos s (if (fx= (byte s 0) 43) 1 0) n 0)))))
 
   ;; Resolves an unquoted plain scalar string via O(1) first-byte classification.
   (def- resolve-core-scalar ((s str)) -> (values (? YVal) str)
@@ -293,9 +266,11 @@
   (type Anc (lex/PAnc AnchorEntry))
   (type YSt (lex/YState AnchorEntry))
 
-  ;; Returns current 0-based byte column of YSt.
-  (def- st-col ((st YSt)) -> i64
-    (fx- (lex/ystate-pos st) (lex/ystate-ls st)))
+  ;; Fill fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
+  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
   ;; Updates cursor position and line-start of st in one small allocation.
   (def- st-move ((st YSt) (p i64) (ls i64)) -> YSt
@@ -423,84 +398,55 @@
 
   ;; Updates existing key k's value in small pair list rev-kvs preserving first-seen key order.
   (def- kvs-replace ((kvs (list (pair str YVal))) (k str) (v YVal)) -> (list (pair str YVal))
-    (if (null kvs)
-      nil
-      (let ((kv (car kvs)))
-        (if (equal (car kv) k)
-          (cons (cons k v) (cdr kvs))
-          (cons kv (kvs-replace (cdr kvs) k v))))))
+    (if (null kvs) nil
+      (let ((kv (car kvs))) (if (equal (car kv) k) (cons (cons k v) (cdr kvs)) (cons kv (kvs-replace (cdr kvs) k v))))))
 
-  ;; Populates a HAMT map from small pair list rev-kvs (newest first; last put wins only if not yet present).
+  ;; Populates a HAMT map from small pair list rev-kvs.
   (def- kvs->map ((kvs (list (pair str YVal))) (acc (map str YVal))) -> (map str YVal)
-    (if (null kvs)
-      acc
-      (let ((kv (car kvs)))
-        (kvs->map (cdr kvs) (put acc (car kv) (cdr kv))))))
+    (if (null kvs) acc (let ((kv (car kvs))) (kvs->map (cdr kvs) (put acc (car kv) (cdr kv))))))
 
   ;; Materializes mapping entries in first-seen key order from rev-kvs and HAMT vals when duplicates occurred.
-  (def- materialize-from-map ((kvs-rev (list (pair str YVal))) (vals (map str YVal))
-                              (acc (list (pair str YVal)))) -> (list (pair str YVal))
-    (if (null kvs-rev)
-      acc
-      (let ((k (car (car kvs-rev))))
-        (materialize-from-map (cdr kvs-rev) vals (cons (cons k (get vals k)) acc)))))
+  (def- materialize-from-map ((kvs-rev (list (pair str YVal))) (vals (map str YVal)) (acc (list (pair str YVal)))) -> (list (pair str YVal))
+    (if (null kvs-rev) acc
+      (let ((k (car (car kvs-rev)))) (materialize-from-map (cdr kvs-rev) vals (cons (cons k (get vals k)) acc)))))
 
   ;; Extracts a list of YMap entry lists from a merge-key (<<) value, rejecting non-mapping merge targets.
   (def- extract-merge-maps ((v YVal)) -> (res/Result (list (list (pair str YVal))) str)
-    (match v
-      ((YMap kvs) (res/Ok (list kvs)))
-      ((YSeq items) (extract-merge-seq items nil))
+    (match v ((YMap kvs) (res/Ok (list kvs))) ((YSeq items) (extract-merge-seq items nil))
       (_ (res/Err "yaml: merge key '<<' requires a mapping or sequence of mappings"))))
 
   ;; Validates every element of a merge-key sequence is a YMap.
-  (def- extract-merge-seq ((items (list YVal)) (acc (list (list (pair str YVal)))))
-    -> (res/Result (list (list (pair str YVal))) str)
-    (if (null items)
-      (res/Ok (reverse acc))
-      (match (car items)
-        ((YMap kvs) (extract-merge-seq (cdr items) (cons kvs acc)))
+  (def- extract-merge-seq ((items (list YVal)) (acc (list (list (pair str YVal))))) -> (res/Result (list (list (pair str YVal))) str)
+    (if (null items) (res/Ok (reverse acc))
+      (match (car items) ((YMap kvs) (extract-merge-seq (cdr items) (cons kvs acc)))
         (_ (res/Err "yaml: merge key '<<' sequence items must all be mappings")))))
 
   ;; Appends non-overridden entries from one merged map onto acc, updating seen in O(1) per entry.
   (def- fold-merge-entries ((kvs (list (pair str YVal))) (seen (map str YVal)) (acc (list (pair str YVal))))
     -> (values (map str YVal) (list (pair str YVal)))
-    (if (null kvs)
-      (values seen acc)
+    (if (null kvs) (values seen acc)
       (let* ((kv (car kvs)) (k (car kv)))
-        (if (has seen k)
-          (fold-merge-entries (cdr kvs) seen acc)
+        (if (has seen k) (fold-merge-entries (cdr kvs) seen acc)
           (fold-merge-entries (cdr kvs) (put seen k (cdr kv)) (cons kv acc))))))
 
   ;; Collects all non-overridden merged entries in precedence order as a forward list.
-  (def- fold-all-merges ((maps (list (list (pair str YVal)))) (seen (map str YVal)) (acc (list (pair str YVal))))
-    -> (list (pair str YVal))
-    (if (null maps)
-      (reverse acc)
-      (bind (seen1 acc1) (fold-merge-entries (car maps) seen acc)
-        (fold-all-merges (cdr maps) seen1 acc1))))
+  (def- fold-all-merges ((maps (list (list (pair str YVal)))) (seen (map str YVal)) (acc (list (pair str YVal)))) -> (list (pair str YVal))
+    (if (null maps) (reverse acc) (bind (seen1 acc1) (fold-merge-entries (car maps) seen acc) (fold-all-merges (cdr maps) seen1 acc1))))
 
   ;; Computes exact logical node count, nesting height, and total key/string bytes of a YVal.
   (def- yval-metrics ((v YVal)) -> (values i64 i64 i64)
-    (match v
-      ((YStr s) (values 1 0 (len s)))
-      ((YSeq items) (seq-metrics items 1 0 0))
-      ((YMap kvs) (map-metrics kvs 1 0 0))
-      (_ (values 1 0 0))))
+    (match v ((YStr s) (values 1 0 (len s))) ((YSeq items) (seq-metrics items 1 0 0)) ((YMap kvs) (map-metrics kvs 1 0 0)) (_ (values 1 0 0))))
 
   ;; Accumulates total logical node count, max child height, and string bytes across sequence items.
   (def- seq-metrics ((items (list YVal)) (sz i64) (mh i64) (nb i64)) -> (values i64 i64 i64)
-    (if (null items)
-      (values sz (fx+ mh 1) nb)
-      (bind (cs ch cb) (yval-metrics (car items))
-        (seq-metrics (cdr items) (fx+ sz cs) (if (fx> ch mh) ch mh) (fx+ nb cb)))))
+    (if (null items) (values sz (fx+ mh 1) nb)
+      (bind (cs ch cb) (yval-metrics (car items)) (seq-metrics (cdr items) (fx+ sz cs) (if (fx> ch mh) ch mh) (fx+ nb cb)))))
 
   ;; Accumulates total logical node count, max child height, and key+value string bytes across mapping entries.
   (def- map-metrics ((kvs (list (pair str YVal))) (sz i64) (mh i64) (nb i64)) -> (values i64 i64 i64)
-    (if (null kvs)
-      (values sz (fx+ mh 1) nb)
+    (if (null kvs) (values sz (fx+ mh 1) nb)
       (let ((kv (car kvs)))
-        (bind (cs ch cb) (yval-metrics (cdr kv))
-          (map-metrics (cdr kvs) (fx+ sz cs) (if (fx> ch mh) ch mh) (fx+ nb (fx+ (len (car kv)) cb)))))))
+        (bind (cs ch cb) (yval-metrics (cdr kv)) (map-metrics (cdr kvs) (fx+ sz cs) (if (fx> ch mh) ch mh) (fx+ nb (fx+ (len (car kv)) cb)))))))
 
   ;; Finalizes a mapping node in O(N), using direct list reversal when no duplicates or merges occurred.
   (def- finish-map-node ((st YSt) (vals (? (map str YVal))) (rev-kvs (list (pair str YVal)))
@@ -595,34 +541,42 @@
   (def- parse-flow-node ((ctx Ctx) (st YSt) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (parse-flow-node-at ctx st (lex/ystate-pos st) (lex/ystate-ls st) depth))
 
+  ;; Validates an optional explicit tag against a collection kind ("seq"/"map"), returning "" or an error string.
+  (def- check-coll-tag ((tag str) (want str) (kind str)) -> str
+    (if (fx= (len tag) 0) ""
+      (let ((nt (codec/normalize-tag tag)))
+        (cond
+          ((null nt) (cat "yaml: unsupported tag: " (lex/err-snippet tag)))
+          ((and (fx> (len nt) 0) (not (equal nt want)) (not (equal nt "!")))
+           (cat "yaml: incompatible tag for " kind ": " (lex/err-snippet tag)))
+          (t "")))))
+
+  ;; Returns t when p1 starts a block collection indicator after a forbidden tab indentation.
+  (def- tab-coll-at? ((s str) (p1 i64) (n i64)) -> bool
+    (or (and (fx= (byte s p1) 45) (lex/end-or-ws? s (fx+ p1 1) n))
+        (and (fx= (byte s p1) 63) (lex/end-or-ws? s (fx+ p1 1) n))
+        (lex/line-has-block-map-colon? s p1 n)))
+
   ;; Dispatches the body of a flow node at (p, ls) without extra st-move allocations.
   (def- parse-flow-body ((ctx Ctx) (st YSt) (p i64) (ls i64) (tag str) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
+    (let ((s (lex/pctx-src ctx))
+          (n (lex/pctx-len ctx))
+          (no-cr (lex/pctx-no-cr ctx)))
       (cond
         ((or (fx>= p n) (fx= (byte s p) 44) (fx= (byte s p) 93) (fx= (byte s p) 125)
              (and (fx= (byte s p) 58) (lex/end-or-ws-or-flow? s (fx+ p 1) n)))
          (resolved-scalar-ok ctx "" t tag p ls st))
-        ((fx= (byte s p) 91)
-         (let ((nt (codec/normalize-tag tag)))
+        ((or (fx= (byte s p) 91) (fx= (byte s p) 123))
+         (let* ((seq? (fx= (byte s p) 91))
+                (terr (check-coll-tag tag (if seq? "seq" "map") (if seq? "sequence" "mapping"))))
            (cond
-             ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-             ((and (fx> (len nt) 0) (not (equal nt "seq")) (not (equal nt "!")))
-              (values nil (cat "yaml: incompatible tag for sequence: " (lex/err-snippet tag)) 0 0 0 st))
-             (t (parse-flow-seq ctx st p ls depth)))))
-        ((fx= (byte s p) 123)
-         (let ((nt (codec/normalize-tag tag)))
-           (cond
-             ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-             ((and (fx> (len nt) 0) (not (equal nt "map")) (not (equal nt "!")))
-              (values nil (cat "yaml: incompatible tag for mapping: " (lex/err-snippet tag)) 0 0 0 st))
+             ((fx> (len terr) 0) (values nil terr 0 0 0 st))
+             (seq? (parse-flow-seq ctx st p ls depth))
              (t (parse-flow-map ctx st p ls depth)))))
-        ((fx= (byte s p) 34) (parse-delimited-scalar ctx st p ls tag 34 t -1))
-        ((fx= (byte s p) 39) (parse-delimited-scalar ctx st p ls tag 39 t -1))
+        ((or (fx= (byte s p) 34) (fx= (byte s p) 39)) (parse-delimited-scalar ctx st p ls tag (byte s p) t -1))
         (t
          (bind (serr txt p2 ls2) (lex/scan-plain-flow s p ls n no-cr)
-           (if (fx> (len serr) 0)
-             (values nil serr 0 0 0 st)
-             (resolved-scalar-ok ctx txt t tag p2 ls2 st)))))))
+           (if (fx> (len serr) 0) (values nil serr 0 0 0 st) (resolved-scalar-ok ctx txt t tag p2 ls2 st)))))))
 
   ;; Returns (values json-like? plain-untagged-merge-cand?) by inspecting properties at (p, ls).
   (def- peek-key-kind ((ctx Ctx) (p i64) (ls i64) (in-flow? bool)) -> (values bool bool)
@@ -930,13 +884,9 @@
                ((and (fx< p n) (fx= (byte s p) 58) (lex/end-or-ws? s (fx+ p 1) n))
                 (bind (kv verr) (resolve-scalar "" t tag)
                   (finish-implicit-key ctx kv verr p ls st3 anchor prev-act nil)))
-               ((and (fx< p n) (fx= (byte s p) 34))
-                (bind (serr txt p4 ls4) (lex/scan-dquote s p ls n no-cr nil -1)
-                  (if (fx> (len serr) 0) (values serr "" nil st3)
-                    (bind (kv verr) (resolve-scalar txt nil tag)
-                      (finish-implicit-key ctx kv verr p4 ls4 st3 anchor prev-act nil)))))
-               ((and (fx< p n) (fx= (byte s p) 39))
-                (bind (serr txt p4 ls4) (lex/scan-squote s p ls n no-cr nil -1)
+               ((and (fx< p n) (or (fx= (byte s p) 34) (fx= (byte s p) 39)))
+                (bind (serr txt p4 ls4)
+                      (if (fx= (byte s p) 34) (lex/scan-dquote s p ls n no-cr nil -1) (lex/scan-squote s p ls n no-cr nil -1))
                   (if (fx> (len serr) 0) (values serr "" nil st3)
                     (bind (kv verr) (resolve-scalar txt nil tag)
                       (finish-implicit-key ctx kv verr p4 ls4 st3 anchor prev-act nil)))))
@@ -973,10 +923,7 @@
                  (t
                   (bind (st2 cerr) (charge-node ctx st np nls)
                     (if (null st2) (values nil cerr 0 0 0 st) (values (YNull) "" 1 0 0 st2)))))))))
-        ((and explicit? had-tab?
-              (or (and (fx= (byte s p1) 45) (lex/end-or-ws? s (fx+ p1 1) n))
-                  (and (fx= (byte s p1) 63) (lex/end-or-ws? s (fx+ p1 1) n))
-                  (lex/line-has-block-map-colon? s p1 n)))
+        ((and explicit? had-tab? (tab-coll-at? s p1 n))
          (values nil "yaml: tab character not allowed in block collection indentation" 0 0 0 st))
         (t
          (parse-block-node-at ctx st p1 ls map-indent t (not explicit?) depth)))))
@@ -987,9 +934,9 @@
         (and (fx>= b 65) (fx<= b 90) (not (fx= b 84)) (not (fx= b 70)) (not (fx= b 78)))
         (fx= b 95)))
 
-  ;; Fast inline plain/quoted value path for a block mapping key: single YState update for key + leaf scalar.
-  (def- parse-block-map-fast-val ((ctx Ctx) (st YSt) (p-val i64) (ls i64) (map-indent i64) (depth i64)
-                                  (kbytes i64) (cnt i64) (vals (? (map str YVal)))
+  ;; Fast inline plain/quoted value path for a block mapping key: threads unboxed (p ls rn en eb anc) without YState churn.
+  (def- parse-block-map-fast-val ((ctx Ctx) (p-val i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
+                                  (map-indent i64) (depth i64) (kbytes i64) (cnt i64) (vals (? (map str YVal)))
                                   (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
                                   (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)
                                   (kstr str) (is-merge? bool)) -> (values (? YVal) str i64 i64 i64 YSt)
@@ -1000,93 +947,93 @@
                (not (fx= b1 38)) (not (fx= b1 33)) (not (fx= b1 42)) (not (fx= b1 124)) (not (fx= b1 62))
                (not (fx= b1 91)) (not (fx= b1 123)) (not (fx= b1 34)) (not (fx= b1 39))
                (not (fx= b1 45)) (not (fx= b1 63)))
-        (let* ((opts (lex/pctx-opts ctx))
-               (rn (lex/ystate-rn st))
-               (en (lex/ystate-en st)))
+        (let ((opts (lex/pctx-opts ctx)))
           (cond
-            ((fx>= rn (yamlopts-max-nodes opts)) (values nil "yaml: maximum node count exceeded" 0 0 0 st))
-            ((fx>= en (yamlopts-max-expanded-nodes opts)) (values nil "yaml: maximum expanded node count exceeded" 0 0 0 st))
+            ((fx>= rn (yamlopts-max-nodes opts))
+             (values nil "yaml: maximum node count exceeded" 0 0 0 (lex/make-ystate p-val ls rn en eb anc)))
+            ((fx>= en (yamlopts-max-expanded-nodes opts))
+             (values nil "yaml: maximum expanded node count exceeded" 0 0 0 (lex/make-ystate p-val ls rn en eb anc)))
             (t
              (bind (serr txt p2 ls2) (lex/scan-plain-block s p1 ls n no-cr map-indent)
                (if (fx> (len serr) 0)
-                 (values nil serr 0 0 0 st)
+                 (values nil serr 0 0 0 (lex/make-ystate p-val ls rn en eb anc))
                  (bind (eerr p3)
                        (if (and (fx< p2 n) (fx= (byte s p2) 10))
                          (values "" p2)
                          (lex/check-line-end s p2 ls2 n no-cr))
                    (if (fx> (len eerr) 0)
-                     (values nil eerr 0 0 0 st)
+                     (values nil eerr 0 0 0 (lex/make-ystate p-val ls rn en eb anc))
                      (bind (v verr) (resolve-core-scalar txt)
                        (if (null v)
-                         (values nil verr 0 0 0 st)
+                         (values nil verr 0 0 0 (lex/make-ystate p-val ls rn en eb anc))
                          (let* ((vb (yval-scalar-bytes v))
-                                (totb (fx+ kbytes vb))
-                                (cur-b (lex/ystate-eb st)))
-                           (if (fx> totb (fx- (yamlopts-max-bytes opts) cur-b))
-                             (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 st)
-                             (let ((st2 (lex/make-ystate p3 ls2 (fx+ rn 1) (fx+ en 1) (fx+ cur-b totb) (lex/ystate-anc st))))
-                               (insert-block-map-entry ctx st2 map-indent depth cnt vals rev-kvs merges-rev
-                                                       saw-merge? had-dup? sz mh nb kstr is-merge? v 1 0 vb)))))))))))))
-        (let* ((cur-b (lex/ystate-eb st))
-               (st1 (if (fx= kbytes 0) st
-                      (lex/make-ystate p-val ls (lex/ystate-rn st)
-                                       (lex/ystate-en st) (fx+ cur-b kbytes) (lex/ystate-anc st)))))
+                                (totb (fx+ kbytes vb)))
+                           (if (fx> totb (fx- (yamlopts-max-bytes opts) eb))
+                             (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 (lex/make-ystate p-val ls rn en eb anc))
+                             (insert-block-map-entry ctx p3 ls2 (fx+ rn 1) (fx+ en 1) (fx+ eb totb) anc map-indent depth
+                                                     cnt vals rev-kvs merges-rev saw-merge? had-dup? sz mh nb
+                                                     kstr is-merge? v 1 0 vb))))))))))))
+        (let ((st1 (lex/make-ystate p-val ls rn en (fx+ eb kbytes) anc)))
           (bind (val verr vsz vh vb st2) (parse-block-map-value ctx st1 p-val ls map-indent nil depth)
             (if (null val)
               (values nil verr 0 0 0 st2)
-              (insert-block-map-entry ctx st2 map-indent depth cnt vals rev-kvs merges-rev
-                                      saw-merge? had-dup? sz mh nb kstr is-merge? val vsz vh vb)))))))
+              (insert-block-map-entry ctx (lex/ystate-pos st2) (lex/ystate-ls st2) (lex/ystate-rn st2)
+                                      (lex/ystate-en st2) (lex/ystate-eb st2) (lex/ystate-anc st2)
+                                      map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup? sz mh nb
+                                      kstr is-merge? val vsz vh vb)))))))
 
   ;; Fast single-pass plain key + value parser for unanchored/untagged block mapping entries starting at regular bytes.
-  (def- parse-block-map-plain-key ((ctx Ctx) (st YSt) (p i64) (ls i64) (map-indent i64) (depth i64)
-                                   (cnt i64) (vals (? (map str YVal)))
+  (def- parse-block-map-plain-key ((ctx Ctx) (p i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
+                                   (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
                                    (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                   (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64))
-    -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)))
+                                   (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
+    (let ((s (lex/pctx-src ctx))
+          (n (lex/pctx-len ctx)))
       (bind (t-end r-end hit-col?) (lex/scan-plain-line s p n nil)
         (if (not hit-col?)
-          (values nil "yaml: expected mapping key at indentation" 0 0 0 st)
+          (values nil "yaml: expected mapping key at indentation" 0 0 0 (lex/make-ystate p ls rn en eb anc))
           (let* ((raw (sub s p t-end))
                  (b0 (if (fx< p t-end) (byte s p) 0)))
             (bind (kerr kstr kbytes)
-                  (if (and (fx> t-end p) (fast-plain-str-byte? b0))
-                    (values "" raw (fx- t-end p))
-                    (bind (kv verr) (resolve-core-scalar raw)
-                      (if (null kv)
-                        (values verr "" 0)
-                        (bind (kok ks) (yval-to-key kv)
-                          (if (not kok) (values ks "" 0) (values "" ks (yval-scalar-bytes kv)))))))
-              (if (fx> (len kerr) 0)
-                (values nil kerr 0 0 0 st)
-                (let ((cur-b (lex/ystate-eb st))
-                      (max-b (yamlopts-max-bytes (lex/pctx-opts ctx))))
-                  (if (fx> kbytes (fx- max-b cur-b))
-                    (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 st)
-                    (let ((is-merge? (and (fx= (fx- t-end p) 2) (fx= b0 60) (fx= (byte s (fx+ p 1)) 60))))
-                      (parse-block-map-fast-val ctx st (fx+ r-end 1) ls map-indent depth kbytes
-                                                cnt vals rev-kvs merges-rev saw-merge? had-dup?
-                                                sz mh nb kstr is-merge?)))))))))))
+              (if (and (fx> t-end p) (fast-plain-str-byte? b0))
+                (values "" raw (fx- t-end p))
+                (bind (kv verr) (resolve-core-scalar raw)
+                  (if (null kv)
+                    (values verr "" 0)
+                    (bind (kok ks) (yval-to-key kv)
+                      (if (not kok) (values ks "" 0) (values "" ks (yval-scalar-bytes kv)))))))
+              (cond
+                ((fx> (len kerr) 0)
+                 (values nil kerr 0 0 0 (lex/make-ystate p ls rn en eb anc)))
+                ((fx> kbytes (fx- (yamlopts-max-bytes (lex/pctx-opts ctx)) eb))
+                 (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 (lex/make-ystate p ls rn en eb anc)))
+                (t
+                 (let ((is-merge? (and (fx= (fx- t-end p) 2) (fx= b0 60) (fx= (byte s (fx+ p 1)) 60))))
+                   (parse-block-map-fast-val ctx (fx+ r-end 1) ls rn en eb anc map-indent depth kbytes
+                                             cnt vals rev-kvs merges-rev saw-merge? had-dup?
+                                             sz mh nb kstr is-merge?))))))))))
 
-  ;; Loops over entries of a block mapping aligned at exact column map-indent in O(1) amortized time per entry.
-  (def- parse-block-map-loop ((ctx Ctx) (st YSt) (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
+  ;; Loops over entries of a block mapping aligned at exact column map-indent with unboxed cursor/budget registers.
+  (def- parse-block-map-loop ((ctx Ctx) (pos i64) (ls0 i64) (rn i64) (en i64) (eb i64) (anc Anc)
+                              (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
                               (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
                               (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (let ((s (lex/pctx-src ctx))
           (n (lex/pctx-len ctx))
           (no-cr (lex/pctx-no-cr ctx)))
       (bind (berr p ls)
-        (lex/skip-blanks-and-comments s (lex/ystate-pos st) (lex/ystate-ls st) n no-cr)
+        (lex/skip-blanks-and-comments s pos ls0 n no-cr)
         (if (fx> (len berr) 0)
-          (values nil berr 0 0 0 st)
+          (values nil berr 0 0 0 (lex/make-ystate pos ls0 rn en eb anc))
           (let ((c (fx- p ls)))
             (cond
               ((or (fx>= p n) (at-doc-marker-pos? s p ls n) (fx< c map-indent))
-               (finish-map-node (st-move st p ls) vals rev-kvs merges-rev had-dup? sz mh nb))
-              ((fx> c map-indent) (values nil "yaml: unexpected indentation in block mapping" 0 0 0 st))
+               (finish-map-node (lex/make-ystate p ls rn en eb anc) vals rev-kvs merges-rev had-dup? sz mh nb))
+              ((fx> c map-indent)
+               (values nil "yaml: unexpected indentation in block mapping" 0 0 0 (lex/make-ystate pos ls0 rn en eb anc)))
               ((and (fx= (byte s p) 63) (lex/end-or-ws? s (fx+ p 1) n))
-               (parse-block-map-explicit-entry ctx (st-move st p ls) map-indent depth cnt vals rev-kvs merges-rev
-                                               saw-merge? had-dup? sz mh nb))
+               (parse-block-map-explicit-entry ctx (lex/make-ystate p ls rn en eb anc) map-indent depth cnt vals rev-kvs
+                                               merges-rev saw-merge? had-dup? sz mh nb))
               (t
                (let ((b (byte s p)))
                  (cond
@@ -1095,10 +1042,10 @@
                          (not (fx= b 35)) (not (fx= b 37)) (not (fx= b 64)) (not (fx= b 96))
                          (not (fx= b 44)) (not (fx= b 93)) (not (fx= b 125))
                          (not (and (fx= b 45) (lex/end-or-ws? s (fx+ p 1) n))))
-                    (parse-block-map-plain-key ctx st p ls map-indent depth cnt vals rev-kvs merges-rev
+                    (parse-block-map-plain-key ctx p ls rn en eb anc map-indent depth cnt vals rev-kvs merges-rev
                                                saw-merge? had-dup? sz mh nb))
                    ((lex/line-has-block-map-colon? s p n)
-                    (bind (kerr kstr is-merge? st1) (parse-block-implicit-key ctx (st-move st p ls) depth)
+                    (bind (kerr kstr is-merge? st1) (parse-block-implicit-key ctx (lex/make-ystate p ls rn en eb anc) depth)
                       (if (fx> (len kerr) 0)
                         (values nil kerr 0 0 0 st1)
                         (let ((cpos (lex/skip-hspace-idx s (lex/ystate-pos st1) n)))
@@ -1108,10 +1055,12 @@
                                   (parse-block-map-value ctx st1 (fx+ cpos 1) (lex/ystate-ls st1) map-indent nil depth)
                               (if (null val)
                                 (values nil verr 0 0 0 st2)
-                                (insert-block-map-entry ctx st2 map-indent depth cnt vals rev-kvs merges-rev
-                                                        saw-merge? had-dup? sz mh nb kstr is-merge? val vsz vh vb))))))))
+                                (insert-block-map-entry ctx (lex/ystate-pos st2) (lex/ystate-ls st2) (lex/ystate-rn st2)
+                                                        (lex/ystate-en st2) (lex/ystate-eb st2) (lex/ystate-anc st2)
+                                                        map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
+                                                        sz mh nb kstr is-merge? val vsz vh vb))))))))
                    (t
-                    (values nil "yaml: expected mapping key at indentation" 0 0 0 st)))))))))))
+                    (values nil "yaml: expected mapping key at indentation" 0 0 0 (lex/make-ystate p ls rn en eb anc))))))))))))
 
   ;; Parses an explicit '? key' / ': value' entry inside a block mapping at map-indent.
   (def- parse-block-map-explicit-entry ((ctx Ctx) (st YSt) (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
@@ -1136,10 +1085,7 @@
                                                   saw-merge? had-dup? sz mh nb)))
                  (finish-block-explicit-entry ctx (YNull) "" st1 nil map-indent depth cnt vals rev-kvs merges-rev
                                               saw-merge? had-dup? sz mh nb))))))
-        ((and had-tab?
-              (or (and (fx= (byte s p1) 45) (lex/end-or-ws? s (fx+ p1 1) n))
-                  (and (fx= (byte s p1) 63) (lex/end-or-ws? s (fx+ p1 1) n))
-                  (lex/line-has-block-map-colon? s p1 n)))
+        ((and had-tab? (tab-coll-at? s p1 n))
          (values nil "yaml: tab character not allowed in block collection indentation" 0 0 0 st))
         (t
          (bind (_jl pmc) (peek-key-kind ctx p1 ls nil)
@@ -1169,45 +1115,53 @@
                  (bind (val verr vsz vh vb st3) (parse-block-map-value ctx st1 (fx+ p2 1) ls2 map-indent t depth)
                    (if (null val)
                      (values nil verr 0 0 0 st3)
-                     (insert-block-map-entry ctx st3 map-indent depth cnt vals rev-kvs merges-rev
-                                             saw-merge? had-dup? sz mh nb kstr is-merge? val vsz vh vb))))
+                     (insert-block-map-entry ctx (lex/ystate-pos st3) (lex/ystate-ls st3) (lex/ystate-rn st3)
+                                             (lex/ystate-en st3) (lex/ystate-eb st3) (lex/ystate-anc st3)
+                                             map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
+                                             sz mh nb kstr is-merge? val vsz vh vb))))
                 (t
                  (bind (st3 cerr) (charge-node ctx st1 p2 ls2)
                    (if (null st3)
                      (values nil cerr 0 0 0 st1)
-                     (insert-block-map-entry ctx st3 map-indent depth cnt vals rev-kvs merges-rev
-                                             saw-merge? had-dup? sz mh nb kstr is-merge? (YNull) 1 0 0)))))))))))
+                     (insert-block-map-entry ctx (lex/ystate-pos st3) (lex/ystate-ls st3) (lex/ystate-rn st3)
+                                             (lex/ystate-en st3) (lex/ystate-eb st3) (lex/ystate-anc st3)
+                                             map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
+                                             sz mh nb kstr is-merge? (YNull) 1 0 0)))))))))))
 
-  ;; Inserts one parsed key/value entry into a block mapping and continues loop.
-  (def- insert-block-map-entry ((ctx Ctx) (st YSt) (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
+  ;; Inserts one parsed key/value entry into a block mapping and continues loop with unboxed cursor/budget registers.
+  (def- insert-block-map-entry ((ctx Ctx) (pos i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
+                                (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
                                 (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
                                 (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)
                                 (kstr str) (is-merge? bool) (val YVal) (vsz i64) (vh i64) (vb i64))
     -> (values (? YVal) str i64 i64 i64 YSt)
     (let ((rej-dup (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx))))
       (cond
-        ((and is-merge? saw-merge? rej-dup) (values nil "yaml: duplicate mapping key: <<" 0 0 0 st))
+        ((and is-merge? saw-merge? rej-dup)
+         (values nil "yaml: duplicate mapping key: <<" 0 0 0 (lex/make-ystate pos ls rn en eb anc)))
         (is-merge?
          (match (extract-merge-maps val)
-           ((res/Err msg) (values nil msg 0 0 0 st))
+           ((res/Err msg) (values nil msg 0 0 0 (lex/make-ystate pos ls rn en eb anc)))
            ((res/Ok mlist)
-            (parse-block-map-loop ctx st map-indent depth cnt vals rev-kvs
+            (parse-block-map-loop ctx pos ls rn en eb anc map-indent depth cnt vals rev-kvs
                                   (rev-prepend mlist merges-rev) t had-dup? sz mh nb))))
         (t
          (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
            (if (fx> (len derr) 0)
-             (values nil derr 0 0 0 st)
-             (parse-block-map-loop ctx st map-indent depth cnt1 vals1 rev1 merges-rev saw-merge? hd1
+             (values nil derr 0 0 0 (lex/make-ystate pos ls rn en eb anc))
+             (parse-block-map-loop ctx pos ls rn en eb anc map-indent depth cnt1 vals1 rev1 merges-rev saw-merge? hd1
                                    (fx+ sz vsz) (if (fx> vh mh) vh mh) (fx+ nb (fx+ (len kstr) vb)))))))))
 
   ;; Parses a block mapping starting at (p, ls) with column map-indent.
   (def- parse-block-map ((ctx Ctx) (st YSt) (p i64) (ls i64) (map-indent i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (if (fx>= depth (yamlopts-max-depth (lex/pctx-opts ctx)))
       (values nil "yaml: maximum nesting depth exceeded" 0 0 0 st)
-      (bind (st1 cerr) (charge-node ctx st p ls)
-        (if (null st1)
-          (values nil cerr 0 0 0 st)
-          (parse-block-map-loop ctx st1 map-indent (fx+ depth 1) 0 nil nil nil nil nil 1 0 0)))))
+      (let* ((opts (lex/pctx-opts ctx)) (rn (lex/ystate-rn st)) (en (lex/ystate-en st)))
+        (cond
+          ((fx>= rn (yamlopts-max-nodes opts)) (values nil "yaml: maximum node count exceeded" 0 0 0 st))
+          ((fx>= en (yamlopts-max-expanded-nodes opts)) (values nil "yaml: maximum expanded node count exceeded" 0 0 0 st))
+          (t (parse-block-map-loop ctx p ls (fx+ rn 1) (fx+ en 1) (lex/ystate-eb st) (lex/ystate-anc st)
+                                   map-indent (fx+ depth 1) 0 nil nil nil nil nil 1 0 0))))))
 
   ;; Loops over '- item' entries of a block sequence aligned at exact column seq-indent.
   (def- parse-block-seq-loop ((ctx Ctx) (st YSt) (seq-indent i64) (depth i64)
@@ -1243,10 +1197,7 @@
                           (t
                            (bind (st2 cerr) (charge-node ctx st np nls)
                              (if (null st2) (values nil cerr 0 0 0 st) (values (YNull) "" 1 0 0 st2)))))))
-                     ((and had-tab?
-                           (or (and (fx= (byte s p1) 45) (lex/end-or-ws? s (fx+ p1 1) n))
-                               (and (fx= (byte s p1) 63) (lex/end-or-ws? s (fx+ p1 1) n))
-                               (lex/line-has-block-map-colon? s p1 n)))
+                     ((and had-tab? (tab-coll-at? s p1 n))
                       (values nil "yaml: tab character not allowed in block collection indentation" 0 0 0 st))
                      (t (parse-block-node-at ctx st p1 ls seq-indent nil nil depth)))
                    (if (null item)
@@ -1287,54 +1238,53 @@
                (t (values "" anc tg hd p1 ls1)))))
           (t (values "" anc tg hd p1 ls1))))))
 
+  ;; Resolves a block-context alias at (p, ls) and verifies trailing line-end syntax.
+  (def- parse-block-alias ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
+    (bind (val aerr sz h nb st2) (parse-alias ctx (st-move st p ls) p depth)
+      (if (null val) (values nil aerr 0 0 0 st2)
+        (bind (eerr p3) (lex/check-line-end (lex/pctx-src ctx) (lex/ystate-pos st2) (lex/ystate-ls st2)
+                                            (lex/pctx-len ctx) (lex/pctx-no-cr ctx))
+          (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st2)
+            (values val "" sz h nb (st-move st2 p3 (lex/ystate-ls st2))))))))
+
+  ;; Verifies trailing line-end syntax after a flow collection embedded in block context.
+  (def- finish-flow-in-block ((ctx Ctx) (v (? YVal)) (err str) (sz i64) (h i64) (nb i64) (st1 YSt))
+    -> (values (? YVal) str i64 i64 i64 YSt)
+    (if (null v) (values nil err 0 0 0 st1)
+      (bind (eerr p2) (lex/check-line-end (lex/pctx-src ctx) (lex/ystate-pos st1) (lex/ystate-ls st1)
+                                          (lex/pctx-len ctx) (lex/pctx-no-cr ctx))
+        (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st1)
+          (values v "" sz h nb (st-move st1 p2 (lex/ystate-ls st1)))))))
+
   ;; Parses a block-context node starting at (p, ls) without allocating intermediate st-move structs.
   (def- parse-block-node-at ((ctx Ctx) (st YSt) (p i64) (ls i64) (parent-indent i64) (allow-same-seq? bool)
                              (same-line-map-forbidden? bool) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx))
-          (col (fx- p ls)))
-      (cond
-        ((or (fx>= p n) (at-doc-marker-pos? s p ls n))
-         (bind (st1 cerr) (charge-node ctx st p ls)
-           (if (null st1) (values nil cerr 0 0 0 st) (values (YNull) "" 1 0 0 st1))))
-        (t
-         (let ((b0 (byte s p)))
-           (cond
-             ((and (not (fx= b0 38)) (not (fx= b0 33)) (not (fx= b0 42)))
-              (parse-block-body ctx st p ls parent-indent same-line-map-forbidden? "" depth))
-             ((and (fx= b0 42) (not same-line-map-forbidden?) (lex/line-has-block-map-colon? s p n))
-              (parse-block-map ctx st p ls col depth))
-             ((fx= b0 42)
-              (bind (val aerr sz h nb st2) (parse-alias ctx (st-move st p ls) p depth)
-                (if (null val)
-                  (values nil aerr 0 0 0 st2)
-                  (bind (eerr p3) (lex/check-line-end s (lex/ystate-pos st2) (lex/ystate-ls st2) n no-cr)
-                    (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st2)
-                      (values val "" sz h nb (st-move st2 p3 (lex/ystate-ls st2))))))))
-             ((and (not same-line-map-forbidden?) (lex/line-has-block-map-colon? s p n))
-              (parse-block-map ctx st p ls col depth))
-             (t
-              (bind (perr anchor tag had-props p1 ls1) (parse-block-props-ml ctx p ls "" "" nil parent-indent)
-                (cond
-                  ((fx> (len perr) 0) (values nil perr 0 0 0 st))
-                  ((and (fx< p1 n) (fx= (byte s p1) 42))
-                   (if had-props
-                     (values nil "yaml: alias cannot have anchor or tag" 0 0 0 st)
-                     (bind (val aerr sz h nb st2) (parse-alias ctx (st-move st p1 ls1) p1 depth)
-                       (if (null val) (values nil aerr 0 0 0 st2)
-                         (bind (eerr p3) (lex/check-line-end s (lex/ystate-pos st2) (lex/ystate-ls st2) n no-cr)
-                           (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st2)
-                             (values val "" sz h nb (st-move st2 p3 (lex/ystate-ls st2)))))))))
-                  ((fx= (len anchor) 0)
-                   (parse-block-after-props ctx st p1 ls1 parent-indent allow-same-seq?
-                                            same-line-map-forbidden? had-props tag depth))
-                  (t
-                   (bind (st2 aerr prev-act) (begin-anchor ctx (st-move st p1 ls1) anchor)
-                     (if (null st2)
-                       (values nil aerr 0 0 0 st)
-                       (bind (v err sz h nb st3)
-                             (parse-block-after-props ctx st2 p1 ls1 parent-indent allow-same-seq?
-                                                      same-line-map-forbidden? had-props tag depth)
-                         (finish-anchor v err sz h nb st3 anchor prev-act))))))))))))))
+    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (col (fx- p ls)))
+      (if (or (fx>= p n) (at-doc-marker-pos? s p ls n))
+        (bind (st1 cerr) (charge-node ctx st p ls)
+          (if (null st1) (values nil cerr 0 0 0 st) (values (YNull) "" 1 0 0 st1)))
+        (let ((b0 (byte s p)))
+          (cond
+            ((and (not (fx= b0 38)) (not (fx= b0 33)) (not (fx= b0 42)))
+             (parse-block-body ctx st p ls parent-indent same-line-map-forbidden? "" depth))
+            ((and (not same-line-map-forbidden?) (lex/line-has-block-map-colon? s p n))
+             (parse-block-map ctx st p ls col depth))
+            ((fx= b0 42) (parse-block-alias ctx st p ls depth))
+            (t
+             (bind (perr anchor tag had-props p1 ls1) (parse-block-props-ml ctx p ls "" "" nil parent-indent)
+               (cond
+                 ((fx> (len perr) 0) (values nil perr 0 0 0 st))
+                 ((and (fx< p1 n) (fx= (byte s p1) 42))
+                  (if had-props (values nil "yaml: alias cannot have anchor or tag" 0 0 0 st)
+                    (parse-block-alias ctx st p1 ls1 depth)))
+                 ((fx= (len anchor) 0)
+                  (parse-block-after-props ctx st p1 ls1 parent-indent allow-same-seq? same-line-map-forbidden? had-props tag depth))
+                 (t
+                  (bind (st2 aerr prev-act) (begin-anchor ctx (st-move st p1 ls1) anchor)
+                    (if (null st2) (values nil aerr 0 0 0 st)
+                      (bind (v err sz h nb st3)
+                            (parse-block-after-props ctx st2 p1 ls1 parent-indent allow-same-seq? same-line-map-forbidden? had-props tag depth)
+                        (finish-anchor v err sz h nb st3 anchor prev-act)))))))))))))
 
   ;; Parses a block-context node starting at st's cursor.
   (def- parse-block-node ((ctx Ctx) (st YSt) (parent-indent i64) (allow-same-seq? bool)
@@ -1349,94 +1299,50 @@
     (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
       (if (and had-props (rest-of-line-empty? s p ls n))
         (bind (berr np nls) (lex/skip-blanks-and-comments s p ls n no-cr)
-          (if (fx> (len berr) 0)
-            (values nil berr 0 0 0 st)
+          (if (fx> (len berr) 0) (values nil berr 0 0 0 st)
             (let ((nc (fx- np nls)))
               (cond
-                ((or (fx>= np n) (at-doc-marker-pos? s np nls n))
-                 (resolved-scalar-ok ctx "" t tag np nls st))
-                ((fx> nc parent-indent)
-                 (parse-block-body ctx st np nls parent-indent nil tag depth))
+                ((or (fx>= np n) (at-doc-marker-pos? s np nls n)) (resolved-scalar-ok ctx "" t tag np nls st))
+                ((fx> nc parent-indent) (parse-block-body ctx st np nls parent-indent nil tag depth))
                 ((and allow-same-seq? (fx= nc parent-indent) (fx= (byte s np) 45) (lex/end-or-ws? s (fx+ np 1) n))
-                 (let ((nt (codec/normalize-tag tag)))
-                   (cond
-                     ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-                     ((and (fx> (len nt) 0) (not (equal nt "seq")) (not (equal nt "!")))
-                      (values nil (cat "yaml: incompatible tag for sequence: " (lex/err-snippet tag)) 0 0 0 st))
-                     (t (parse-block-seq ctx st np nls parent-indent depth)))))
+                 (let ((terr (check-coll-tag tag "seq" "sequence")))
+                   (if (fx> (len terr) 0) (values nil terr 0 0 0 st) (parse-block-seq ctx st np nls parent-indent depth))))
                 (t (resolved-scalar-ok ctx "" t tag np nls st))))))
         (parse-block-body ctx st p ls parent-indent same-line-map-forbidden? tag depth))))
 
   ;; Dispatches a block node body at (p, ls) without intermediate st-move allocations.
   (def- parse-block-body ((ctx Ctx) (st YSt) (p i64) (ls i64) (parent-indent i64) (same-line-map-forbidden? bool)
                           (tag str) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx))
-          (n (lex/pctx-len ctx))
-          (no-cr (lex/pctx-no-cr ctx))
-          (col (fx- p ls)))
+    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)) (col (fx- p ls)))
       (cond
         ((or (fx>= p n) (at-doc-marker-pos? s p ls n)) (resolved-scalar-ok ctx "" t tag p ls st))
-        ((and (fx= (byte s p) 42)
-              (or same-line-map-forbidden? (not (lex/line-has-block-map-colon? s p n))))
+        ((and (fx= (byte s p) 42) (or same-line-map-forbidden? (not (lex/line-has-block-map-colon? s p n))))
          (values nil "yaml: alias cannot have anchor or tag" 0 0 0 st))
         ((or (fx= (byte s p) 124) (fx= (byte s p) 62))
          (parse-delimited-scalar ctx st p ls tag (byte s p) nil parent-indent))
         ((and (fx= (byte s p) 45) (lex/end-or-ws? s (fx+ p 1) n))
          (if same-line-map-forbidden?
            (values nil "yaml: block sequence cannot start on the same line as mapping key" 0 0 0 st)
-           (let ((nt (codec/normalize-tag tag)))
-             (cond
-               ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-               ((and (fx> (len nt) 0) (not (equal nt "seq")) (not (equal nt "!")))
-                (values nil (cat "yaml: incompatible tag for sequence: " (lex/err-snippet tag)) 0 0 0 st))
-               (t (parse-block-seq ctx st p ls col depth))))))
+           (let ((terr (check-coll-tag tag "seq" "sequence")))
+             (if (fx> (len terr) 0) (values nil terr 0 0 0 st) (parse-block-seq ctx st p ls col depth)))))
         ((and (not same-line-map-forbidden?)
-              (or (and (fx= (byte s p) 63) (lex/end-or-ws? s (fx+ p 1) n))
-                  (lex/line-has-block-map-colon? s p n)))
-         (let ((nt (codec/normalize-tag tag)))
-           (cond
-             ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-             ((and (fx> (len nt) 0) (not (equal nt "map")) (not (equal nt "!")))
-              (values nil (cat "yaml: incompatible tag for mapping: " (lex/err-snippet tag)) 0 0 0 st))
-             (t (parse-block-map ctx st p ls col depth)))))
-        ((fx= (byte s p) 91)
-         (let ((nt (codec/normalize-tag tag)))
-           (cond
-             ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-             ((and (fx> (len nt) 0) (not (equal nt "seq")) (not (equal nt "!")))
-              (values nil (cat "yaml: incompatible tag for sequence: " (lex/err-snippet tag)) 0 0 0 st))
-             (t
-              (bind (v err sz h nb st1) (parse-flow-seq ctx st p ls depth)
-                (if (null v) (values nil err 0 0 0 st1)
-                  (bind (eerr p2) (lex/check-line-end s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
-                    (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st1)
-                      (values v "" sz h nb (st-move st1 p2 (lex/ystate-ls st1)))))))))))
-        ((fx= (byte s p) 123)
-         (let ((nt (codec/normalize-tag tag)))
-           (cond
-             ((null nt) (values nil (cat "yaml: unsupported tag: " (lex/err-snippet tag)) 0 0 0 st))
-             ((and (fx> (len nt) 0) (not (equal nt "map")) (not (equal nt "!")))
-              (values nil (cat "yaml: incompatible tag for mapping: " (lex/err-snippet tag)) 0 0 0 st))
-             (t
-              (bind (v err sz h nb st1) (parse-flow-map ctx st p ls depth)
-                (if (null v) (values nil err 0 0 0 st1)
-                  (bind (eerr p2) (lex/check-line-end s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
-                    (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st1)
-                      (values v "" sz h nb (st-move st1 p2 (lex/ystate-ls st1)))))))))))
-        ((fx= (byte s p) 34) (parse-delimited-scalar ctx st p ls tag 34 nil parent-indent))
-        ((fx= (byte s p) 39) (parse-delimited-scalar ctx st p ls tag 39 nil parent-indent))
+              (or (and (fx= (byte s p) 63) (lex/end-or-ws? s (fx+ p 1) n)) (lex/line-has-block-map-colon? s p n)))
+         (let ((terr (check-coll-tag tag "map" "mapping")))
+           (if (fx> (len terr) 0) (values nil terr 0 0 0 st) (parse-block-map ctx st p ls col depth))))
+        ((or (fx= (byte s p) 91) (fx= (byte s p) 123))
+         (let* ((seq? (fx= (byte s p) 91))
+                (terr (check-coll-tag tag (if seq? "seq" "map") (if seq? "sequence" "mapping"))))
+           (if (fx> (len terr) 0) (values nil terr 0 0 0 st)
+             (bind (v err sz h nb st1) (if seq? (parse-flow-seq ctx st p ls depth) (parse-flow-map ctx st p ls depth))
+               (finish-flow-in-block ctx v err sz h nb st1)))))
+        ((or (fx= (byte s p) 34) (fx= (byte s p) 39)) (parse-delimited-scalar ctx st p ls tag (byte s p) nil parent-indent))
         (t
-         (bind (serr txt p2 ls2)
-           (lex/scan-plain-block s p ls n no-cr parent-indent)
+         (bind (serr txt p2 ls2) (lex/scan-plain-block s p ls n no-cr parent-indent)
            (cond
              ((fx> (len serr) 0) (values nil serr 0 0 0 st))
-             ((and (fx< p2 n) (fx= (byte s p2) 10))
-              (resolved-scalar-ok ctx txt t tag p2 ls2 st))
-             (t
-              (bind (eerr p3) (lex/check-line-end s p2 ls2 n no-cr)
-                (if (fx> (len eerr) 0)
-                  (values nil eerr 0 0 0 st)
-                  (resolved-scalar-ok ctx txt t tag p3 ls2 st))))))))))
+             ((and (fx< p2 n) (fx= (byte s p2) 10)) (resolved-scalar-ok ctx txt t tag p2 ls2 st))
+             (t (bind (eerr p3) (lex/check-line-end s p2 ls2 n no-cr)
+                  (if (fx> (len eerr) 0) (values nil eerr 0 0 0 st) (resolved-scalar-ok ctx txt t tag p3 ls2 st))))))))))
 
   ;; Skips trailing '...' markers (and checks each has only whitespace/comment on its line).
   (def- skip-doc-ends-loop ((s str) (p i64) (ls i64) (n i64) (no-cr bool)) -> (values str i64 i64)
@@ -1543,163 +1449,273 @@
     (yaml-parse-opts src (yaml-default-opts)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Canonical YAML 1.2 Emitter, Equality, Accessors, and json Bridge
+  ;; Canonical YAML 1.2 Emitter (!strbuf single-pass), Equality, Accessors, and json Bridge
   ;; ---------------------------------------------------------------------------
+
+  ;; Static 64-space string for zero-allocation block indentation slices.
+  (def- spaces64 () -> str "                                                                ")
+
+  ;; Aborts a strbuf emitter with len 0 (output exceeds max-bytes).
+  (def- sb-cap-err ((sb !strbuf)) -> !strbuf (strbuf-clear! sb))
+
+  ;; Aborts a strbuf emitter with len 1 (non-budget semantic error diagnosed on the cold path).
+  (def- sb-sem-err ((sb !strbuf)) -> !strbuf (strbuf-push-byte! (strbuf-clear! sb) 0))
+
+  ;; Appends n ASCII spaces onto sb in 64-byte slices (caller checks remaining budget).
+  (def- push-spaces-loop ((sb !strbuf) (n i64)) -> !strbuf
+    (cond ((fx<= n 0) sb)
+          ((fx<= n 64) (strbuf-push-slice! sb (spaces64) 0 n))
+          (t (push-spaces-loop (strbuf-push-slice! sb (spaces64) 0 64) (fx- n 64)))))
+
+  ;; Appends string s onto sb if it fits max-b, else clears sb to len 0.
+  (def- push-str-max! ((sb !strbuf) (s str) (max-b i64)) -> !strbuf
+    (if (fx> (len s) (fx- max-b (strbuf-len sb))) (sb-cap-err sb) (strbuf-push-str! sb s)))
+
+  ;; Scans s[i..n) checking pure printable ASCII bytes safe for unquoted YAML 1.2 plain scalars.
+  (def- ascii-plain-body? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx>= b 127) (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)) nil)
+          ((and (fx= b 58) (or (fx= (fx+ i 1) n) (lex/hspace-byte? (byte s (fx+ i 1))))) nil)
+          ((and (fx= b 35) (or (fx= i 0) (lex/hspace-byte? (byte s (fx- i 1))))) nil)
+          (t (ascii-plain-body? s (fx+ i 1) n))))))
+
+  ;; Single-pass ASCII fast check for unquoted YAML plain strings (guarantees valid UTF-8 and Core Schema string).
+  (def- ascii-plain-safe? ((s str) (as-key? bool)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0) nil
+        (let ((b0 (byte s 0)) (blast (byte s (fx- n 1))))
+          (cond
+            ((and as-key? (or (fx> n 512) (and (fx= n 2) (fx= b0 60) (fx= blast 60)))) nil)
+            ((or (lex/hspace-byte? b0) (lex/hspace-byte? blast)) nil)
+            ((or (fx= b0 45) (fx= b0 63) (fx= b0 58) (fx= b0 44) (fx= b0 91) (fx= b0 93)
+                 (fx= b0 123) (fx= b0 125) (fx= b0 35) (fx= b0 38) (fx= b0 42) (fx= b0 33)
+                 (fx= b0 124) (fx= b0 62) (fx= b0 39) (fx= b0 34) (fx= b0 37) (fx= b0 64) (fx= b0 96)) nil)
+            ((and (fx>= n 3) (fx= b0 46) (string-eq-at s 0 "...") (or (fx= n 3) (lex/hspace-byte? (byte s 3)))) nil)
+            ((not (ascii-plain-body? s 0 n)) nil)
+            ((fast-plain-str-byte? b0) t)
+            (t (bind (k _iv) (codec/classify-core-plain s) (fx= k 0))))))))
 
   ;; Returns t when val is a scalar or empty collection that emits inline on one line.
   (def- inline-val? ((v YVal)) -> bool
     (match v ((YSeq items) (null items)) ((YMap kvs) (null kvs)) (_ t)))
 
-  ;; Emits a scalar or empty collection inline onto acc.
-  (def- emit-inline-val ((v YVal) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (match v
-         ((YNull) (codec/emit-push acc "null" max-b))
-         ((YBool b) (codec/emit-push acc (if b "true" "false") max-b))
-         ((YInt n) (codec/emit-push acc (str n) max-b))
-         ((YFloat x) (codec/emit-push acc (codec/format-yaml-f64 x) max-b))
-         ((YStr s)
-          (match (codec/emit-yaml-str s nil (codec/emit-remaining acc max-b))
-            ((res/Err msg) (codec/EmitErr msg))
-            ((res/Ok qs) (codec/emit-push acc qs max-b))))
-         ((YSeq _) (codec/emit-push acc "[]" max-b))
-         ((YMap _) (codec/emit-push acc "{}" max-b))))))
+  ;; Emits a scalar or empty collection plus trailing LF directly into sb (valid output always >= 2 bytes).
+  (def- emit-inline-nl! ((v YVal) (sb !strbuf) (max-b i64)) -> !strbuf
+    (let ((rem (fx- max-b (strbuf-len sb))))
+      (match v
+        ((YNull) (if (fx< rem 5) (sb-cap-err sb) (strbuf-push-str! sb "null\n")))
+        ((YBool b) (let ((lit (if b "true\n" "false\n"))) (if (fx< rem (len lit)) (sb-cap-err sb) (strbuf-push-str! sb lit))))
+        ((YInt n)
+         (if (fx>= rem 21) (strbuf-push-byte! (strbuf-push-i64! sb n) 10)
+           (let ((ns (str n)))
+             (if (fx> (fx+ (len ns) 1) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! sb ns) 10)))))
+        ((YFloat x)
+         (let ((fs (codec/format-yaml-f64 x)))
+           (if (fx> (fx+ (len fs) 1) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! sb fs) 10))))
+        ((YStr s)
+         (if (ascii-plain-safe? s nil)
+           (if (fx> (fx+ (len s) 1) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+           (match (codec/emit-yaml-str s nil (fx- rem 1))
+             ((res/Ok qs) (if (fx> (fx+ (len qs) 1) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! sb qs) 10)))
+             ((res/Err msg) (if (equal msg "yaml: emitted output exceeds max-bytes") (sb-cap-err sb) (sb-sem-err sb))))))
+        ((YSeq _) (if (fx< rem 3) (sb-cap-err sb) (strbuf-push-str! sb "[]\n")))
+        ((YMap _) (if (fx< rem 3) (sb-cap-err sb) (strbuf-push-str! sb "{}\n"))))))
 
-  ;; Emits non-empty block sequence items at column col, short-circuiting immediately on EmitErr.
-  (def- emit-seq-items ((items (list YVal)) (col i64) (step i64) (depth i64)
-                        (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (if (null items)
-         acc
-         (let* ((item (car items))
-                (pad (codec/make-spaces col))
-                (a1 (codec/emit-push acc pad max-b)))
-           (if (inline-val? item)
-             (let* ((a2 (codec/emit-push a1 "- " max-b))
-                    (a3 (emit-inline-val item a2 max-b))
-                    (a4 (codec/emit-push a3 "\n" max-b)))
-               (emit-seq-items (cdr items) col step depth a4 max-b))
-             (let* ((a2 (codec/emit-push a1 "-\n" max-b))
-                    (a3 (emit-block-val item (fx+ col step) step depth a2 max-b)))
-               (emit-seq-items (cdr items) col step depth a3 max-b))))))))
+  ;; Emits non-empty block sequence items at column col directly into sb, stopping on len <= 1.
+  (def- emit-seq-items ((items (list YVal)) (col i64) (step i64) (depth i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (cond
+      ((null items) sb)
+      ((fx< (fx- max-b (strbuf-len sb)) (fx+ col 2)) (sb-cap-err sb))
+      (t
+       (let* ((item (car items)) ((s1 !strbuf) (push-spaces-loop sb col))
+              ((s2 !strbuf) (if (inline-val? item) (emit-inline-nl! item (strbuf-push-str! s1 "- ") max-b)
+                              (emit-block-val item (fx+ col step) step depth (strbuf-push-str! s1 "-\n") max-b))))
+         (if (fx<= (strbuf-len s2) 1) s2 (emit-seq-items (cdr items) col step depth s2 max-b))))))
 
-  ;; Emits non-empty block mapping entries at column col, using explicit '? key' for keys > 1024 bytes.
-  (def- emit-map-entries ((kvs (list (pair str YVal))) (seen (map str bool))
-                          (col i64) (step i64) (depth i64) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (if (null kvs)
-         acc
-         (let* ((kv (car kvs)) (k (car kv)) (v (cdr kv)))
-           (if (has seen k)
-             (codec/EmitErr (cat "yaml: duplicate mapping key on emit: " (lex/err-snippet k)))
-             (let* ((pad (codec/make-spaces col))
-                    (a0 (codec/emit-push acc pad max-b)))
-               (match a0
-                 ((codec/EmitErr msg) (codec/EmitErr msg))
-                 (_
-                  (match (codec/emit-yaml-str k t (codec/emit-remaining a0 max-b))
-                    ((res/Err msg) (codec/EmitErr msg))
-                    ((res/Ok ks)
-                     (let* ((seen1 (put seen k t))
-                            (a1 (if (fx> (len ks) 1024)
-                                  (codec/emit-push (codec/emit-push (codec/emit-push (codec/emit-push (codec/emit-push a0 "? " max-b) ks max-b) "\n" max-b) pad max-b) ":" max-b)
-                                  (codec/emit-push (codec/emit-push a0 ks max-b) ":" max-b))))
-                       (if (inline-val? v)
-                         (let* ((a2 (codec/emit-push a1 " " max-b))
-                                (a3 (emit-inline-val v a2 max-b))
-                                (a4 (codec/emit-push a3 "\n" max-b)))
-                           (emit-map-entries (cdr kvs) seen1 col step depth a4 max-b))
-                         (let* ((a2 (codec/emit-push a1 "\n" max-b))
-                                (a3 (emit-block-val v (fx+ col step) step depth a2 max-b)))
-                           (emit-map-entries (cdr kvs) seen1 col step depth a3 max-b)))))))))))))))
+  ;; Checks whether key k already appeared in the first cnt entries of xs (zero alloc for small maps <= 16).
+  (def- key-in-prefix? ((xs (list (pair str YVal))) (k str) (cnt i64)) -> bool
+    (cond ((or (fx<= cnt 0) (null xs)) nil) ((equal (car (car xs)) k) t) (t (key-in-prefix? (cdr xs) k (fx- cnt 1)))))
 
-  ;; Emits a YVal in block form at indentation col, enforcing depth <= 128 and max-bytes.
-  (def- emit-block-val ((v YVal) (col i64) (step i64) (depth i64) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-        (match v
-          ((YSeq items)
-            (cond
-              ((fx>= depth 128) (codec/EmitErr "yaml: maximum nesting depth exceeded on emit"))
-              ((null items)
-               (codec/emit-push (codec/emit-push (codec/emit-push acc (codec/make-spaces col) max-b) "[]" max-b) "\n" max-b))
-              (t (emit-seq-items items col step (fx+ depth 1) acc max-b))))
-          ((YMap kvs)
-            (cond
-              ((fx>= depth 128) (codec/EmitErr "yaml: maximum nesting depth exceeded on emit"))
-              ((null kvs)
-               (codec/emit-push (codec/emit-push (codec/emit-push acc (codec/make-spaces col) max-b) "{}" max-b) "\n" max-b))
-              (t (emit-map-entries kvs (map) col step (fx+ depth 1) acc max-b))))
-          (_ (codec/emit-push (emit-inline-val v (codec/emit-push acc (codec/make-spaces col) max-b) max-b) "\n" max-b))))))
+  ;; Builds a HAMT key-presence map from the first cnt entries of xs when a map grows past 16 keys.
+  (def- prefix-keys-map ((xs (list (pair str YVal))) (cnt i64) (m (map str bool))) -> (map str bool)
+    (if (or (fx<= cnt 0) (null xs)) m (prefix-keys-map (cdr xs) (fx- cnt 1) (put m (car (car xs)) t))))
+
+  ;; Emits one mapping key and its ':' separator (using explicit '? key' if > 1024 B) directly into sb.
+  (def- emit-map-key! ((k str) (col i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (let ((rem (fx- max-b (strbuf-len sb))))
+      (cond
+        ((ascii-plain-safe? k t)
+         (if (fx> (fx+ col (fx+ (len k) 1)) rem) (sb-cap-err sb)
+           (strbuf-push-byte! (strbuf-push-str! (push-spaces-loop sb col) k) 58)))
+        ((fx> col rem) (sb-cap-err sb))
+        (t
+         (match (codec/emit-yaml-str k t (fx- rem col))
+           ((res/Err msg) (if (equal msg "yaml: emitted output exceeds max-bytes") (sb-cap-err sb) (sb-sem-err sb)))
+           ((res/Ok ks)
+             (let ((kl (len ks)))
+               (cond
+                 ((fx> kl 1024)
+                  (if (fx> (fx+ (fx* col 2) (fx+ kl 4)) rem) (sb-cap-err sb)
+                    (strbuf-push-byte! (push-spaces-loop (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (push-spaces-loop sb col) "? ") ks) 10) col) 58)))
+                 ((fx> (fx+ col (fx+ kl 1)) rem) (sb-cap-err sb))
+                 (t
+                  (strbuf-push-byte! (strbuf-push-str! (push-spaces-loop sb col) ks) 58))))))))))
+
+  ;; Emits non-empty block mapping entries directly into sb, avoiding HAMT allocation for maps with <= 16 entries.
+  (def- emit-map-entries ((kvs-head (list (pair str YVal))) (kvs (list (pair str YVal))) (cnt i64)
+                          (seen (? (map str bool))) (col i64) (step i64) (depth i64)
+                          (sb !strbuf) (max-b i64)) -> !strbuf
+    (if (null kvs) sb
+      (let* ((kv (car kvs)) (k (car kv)) (v (cdr kv)))
+        (if (if (null seen) (key-in-prefix? kvs-head k cnt) (has seen k))
+          (sb-sem-err sb)
+          (let (((s1 !strbuf) (emit-map-key! k col sb max-b)))
+            (if (fx<= (strbuf-len s1) 1) s1
+              (let* ((seen1 (cond ((not (null seen)) (put seen k t))
+                                  ((fx>= cnt 15) (put (prefix-keys-map kvs-head cnt (map)) k t)) (t nil)))
+                     ((s2 !strbuf)
+                      (cond ((fx>= (strbuf-len s1) max-b) (sb-cap-err s1))
+                            ((inline-val? v) (emit-inline-nl! v (strbuf-push-byte! s1 32) max-b))
+                            (t (emit-block-val v (fx+ col step) step depth (strbuf-push-byte! s1 10) max-b)))))
+                (if (fx<= (strbuf-len s2) 1) s2
+                  (emit-map-entries kvs-head (cdr kvs) (fx+ cnt 1) seen1 col step depth s2 max-b)))))))))
+
+  ;; Emits a YVal in block form at indentation col directly into sb, enforcing depth <= 128 and max-b.
+  (def- emit-block-val ((v YVal) (col i64) (step i64) (depth i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (match v
+      ((YSeq items)
+       (cond ((fx>= depth 128) (sb-sem-err sb))
+             ((null items)
+              (if (fx> (fx+ col 3) (fx- max-b (strbuf-len sb))) (sb-cap-err sb)
+                (strbuf-push-str! (push-spaces-loop sb col) "[]\n")))
+             (t (emit-seq-items items col step (fx+ depth 1) sb max-b))))
+      ((YMap kvs)
+       (cond ((fx>= depth 128) (sb-sem-err sb))
+             ((null kvs)
+              (if (fx> (fx+ col 3) (fx- max-b (strbuf-len sb))) (sb-cap-err sb)
+                (strbuf-push-str! (push-spaces-loop sb col) "{}\n")))
+             (t (emit-map-entries kvs kvs 0 nil col step (fx+ depth 1) sb max-b))))
+      (_ (if (fx> col (fx- max-b (strbuf-len sb))) (sb-cap-err sb)
+           (emit-inline-nl! v (push-spaces-loop sb col) max-b)))))
+
+  ;; Cold error diagnoser over sequence items shared by yaml-emit and yaml-to-json-str.
+  (def- diagnose-emit-seq ((xs (list YVal)) (depth i64) (json? bool)) -> str
+    (if (null xs) ""
+      (let ((e (diagnose-emit-val (car xs) depth json?)))
+        (if (fx> (len e) 0) e (diagnose-emit-seq (cdr xs) depth json?)))))
+
+  ;; Cold error diagnoser over mapping entries shared by yaml-emit and yaml-to-json-str.
+  (def- diagnose-emit-map ((kvs (list (pair str YVal))) (seen (map str bool)) (depth i64) (json? bool)) -> str
+    (if (null kvs) ""
+      (let* ((kv (car kvs)) (k (car kv)))
+        (cond
+          ((and json? (not (jscan/valid-utf8-p k))) "yaml: invalid UTF-8 mapping key for JSON")
+          ((has seen k) (cat (if json? "yaml: duplicate mapping key for JSON: " "yaml: duplicate mapping key on emit: ") (lex/err-snippet k)))
+          ((and (not json?) (not (jscan/valid-utf8-p k))) "yaml: cannot emit invalid UTF-8 string")
+          (t (let ((e (diagnose-emit-val (cdr kv) depth json?)))
+               (if (fx> (len e) 0) e (diagnose-emit-map (cdr kvs) (put seen k t) depth json?))))))))
+
+  ;; Cold error diagnoser returning the exact semantic error message for yaml-emit or yaml-to-json-str.
+  (def- diagnose-emit-val ((v YVal) (depth i64) (json? bool)) -> str
+    (match v
+      ((YFloat x) (if (and json? (not (codec/f64-finite? x))) "yaml: non-finite float cannot be represented in JSON" ""))
+      ((YStr s)
+        (cond
+          ((jscan/valid-utf8-p s) "")
+          (json? "yaml: invalid UTF-8 string for JSON")
+          (t "yaml: cannot emit invalid UTF-8 string")))
+      ((YSeq items)
+       (cond ((and (not json?) (null items)) "")
+             ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
+             ((null items) "") (t (diagnose-emit-seq items (fx+ depth 1) json?))))
+      ((YMap kvs)
+       (cond ((and (not json?) (null kvs)) "")
+             ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
+             ((null kvs) "") (t (diagnose-emit-map kvs (map) (fx+ depth 1) json?))))
+      (_ "")))
+
+  ;; Cold error diagnoser across a multi-document list for yaml-emit-all.
+  (def- diagnose-yaml-docs ((docs (list YVal))) -> str
+    (if (null docs) "yaml: emitted output exceeds max-bytes"
+      (let ((e (diagnose-emit-val (car docs) 0 nil))) (if (fx> (len e) 0) e (diagnose-yaml-docs (cdr docs))))))
 
   ;; Emits one YVal as canonical YAML 1.2 Core Schema text under custom emitter options.
   (def yaml-emit-opts ((val YVal) (opts YamlEmitOpts)) -> (res/Result str str)
-    (let* ((step (yamlemitopts-indent opts))
-           (max-b (yamlemitopts-max-bytes opts))
-           (marks? (yamlemitopts-doc-markers? opts))
-           (a0 (codec/emit-init))
-           (a1 (if marks? (codec/emit-push a0 "---\n" max-b) a0))
-           (a2 (emit-block-val val 0 step 0 a1 max-b))
-           (a3 (if marks? (codec/emit-push a2 "...\n" max-b) a2)))
-      (codec/emit-finish a3)))
+    (let* ((step (yamlemitopts-indent opts)) (max-b (yamlemitopts-max-bytes opts)) (marks? (yamlemitopts-doc-markers? opts))
+           ((s0 !strbuf) (strbuf-new (if (fx< max-b 256) max-b 256)))
+           ((s1 !strbuf) (if marks? (push-str-max! s0 "---\n" max-b) s0))
+           ((s2 !strbuf) (if (and marks? (fx= (strbuf-len s1) 0)) s1 (emit-block-val val 0 step 0 s1 max-b)))
+           ((s3 !strbuf) (if (or (not marks?) (fx<= (strbuf-len s2) 1)) s2 (push-str-max! s2 "...\n" max-b)))
+           (n (strbuf-len s3)))
+      (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes"))
+            ((fx= n 1) (res/Err (diagnose-emit-val val 0 nil)))
+            (t (res/Ok (strbuf-to-str s3))))))
 
   ;; Emits one YVal as canonical YAML 1.2 Core Schema text under default options.
-  (def yaml-emit ((val YVal)) -> (res/Result str str)
-    (yaml-emit-opts val (yaml-default-emit-opts)))
+  (def yaml-emit ((val YVal)) -> (res/Result str str) (yaml-emit-opts val (yaml-default-emit-opts)))
 
-  ;; Loops over a list of documents emitting each with a leading '---' marker for exact multi-doc round-trip.
-  (def- emit-all-loop ((docs (list YVal)) (step i64) (max-b i64) (acc codec/EmitAcc)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (if (null docs)
-         acc
-         (let* ((a1 (codec/emit-push acc "---\n" max-b))
-                (a2 (emit-block-val (car docs) 0 step 0 a1 max-b)))
-           (emit-all-loop (cdr docs) step max-b a2))))))
+  ;; Loops over a list of documents emitting each with a leading '---' marker directly into sb.
+  (def- emit-all-loop ((docs (list YVal)) (step i64) (max-b i64) (sb !strbuf)) -> !strbuf
+    (if (null docs) sb
+      (let (((s1 !strbuf) (push-str-max! sb "---\n" max-b)))
+        (if (fx= (strbuf-len s1) 0) s1
+          (let (((s2 !strbuf) (emit-block-val (car docs) 0 step 0 s1 max-b)))
+            (if (fx<= (strbuf-len s2) 1) s2 (emit-all-loop (cdr docs) step max-b s2)))))))
 
   ;; Emits a multi-document YAML 1.2 stream under custom emitter options.
   (def yaml-emit-all-opts ((docs (list YVal)) (opts YamlEmitOpts)) -> (res/Result str str)
-    (let* ((step (yamlemitopts-indent opts))
-           (max-b (yamlemitopts-max-bytes opts))
-           (a0 (emit-all-loop docs step max-b (codec/emit-init)))
-           (a1 (if (and (pairp docs) (yamlemitopts-doc-markers? opts))
-                 (codec/emit-push a0 "...\n" max-b)
-                 a0)))
-      (codec/emit-finish a1)))
+    (if (null docs) (res/Ok "")
+      (let* ((step (yamlemitopts-indent opts)) (max-b (yamlemitopts-max-bytes opts))
+             ((s0 !strbuf) (emit-all-loop docs step max-b (strbuf-new (if (fx< max-b 256) max-b 256))))
+             ((s1 !strbuf) (if (or (not (yamlemitopts-doc-markers? opts)) (fx<= (strbuf-len s0) 1)) s0 (push-str-max! s0 "...\n" max-b)))
+             (n (strbuf-len s1)))
+        (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes"))
+              ((fx= n 1) (res/Err (diagnose-yaml-docs docs)))
+              (t (res/Ok (strbuf-to-str s1)))))))
 
   ;; Emits a multi-document YAML 1.2 stream under default emitter options.
-  (def yaml-emit-all ((docs (list YVal))) -> (res/Result str str)
-    (yaml-emit-all-opts docs (yaml-default-emit-opts)))
+  (def yaml-emit-all ((docs (list YVal))) -> (res/Result str str) (yaml-emit-all-opts docs (yaml-default-emit-opts)))
+
+  ;; Direct recursive structural equality fast path for sequences at depth < 64 (zero worklist allocs).
+  (def- eq-seq-fast ((xs (list YVal)) (ys (list YVal)) (depth i64)) -> bool
+    (cond ((and (null xs) (null ys)) t) ((or (null xs) (null ys)) nil)
+          ((yaml-eq-fast (car xs) (car ys) depth) (eq-seq-fast (cdr xs) (cdr ys) depth)) (t nil)))
+
+  ;; Direct recursive structural equality fast path for mappings at depth < 64 (zero worklist allocs).
+  (def- eq-map-fast ((xs (list (pair str YVal))) (ys (list (pair str YVal))) (depth i64)) -> bool
+    (cond ((and (null xs) (null ys)) t) ((or (null xs) (null ys)) nil)
+          ((and (equal (car (car xs)) (car (car ys))) (yaml-eq-fast (cdr (car xs)) (cdr (car ys)) depth))
+           (eq-map-fast (cdr xs) (cdr ys) depth))
+          (t nil)))
+
+  ;; Recursive equality up to depth 64, falling back to O(1)-stack worklist for deeper trees.
+  (def- yaml-eq-fast ((a YVal) (b YVal) (depth i64)) -> bool
+    (if (fx>= depth 64) (yaml-eq-work (list (cons a b)))
+      (match a
+        ((YNull) (match b ((YNull) t) (_ nil)))
+        ((YBool ba) (match b ((YBool bb) (eq ba bb)) (_ nil)))
+        ((YInt na) (match b ((YInt nb) (fx= na nb)) (_ nil)))
+        ((YFloat xa) (match b ((YFloat xb) (codec/yaml-f64-eq? xa xb)) (_ nil)))
+        ((YStr sa) (match b ((YStr sb) (equal sa sb)) (_ nil)))
+        ((YSeq xa) (match b ((YSeq xb) (eq-seq-fast xa xb (fx+ depth 1))) (_ nil)))
+        ((YMap ma) (match b ((YMap mb) (eq-map-fast ma mb (fx+ depth 1))) (_ nil))))))
 
   ;; Pushes corresponding sequence items onto the explicit comparison worklist, returning nil on length mismatch.
-  (def- push-seq-work ((xs (list YVal)) (ys (list YVal)) (work (list (pair YVal YVal))))
-    -> (? (list (pair YVal YVal)))
-    (cond
-      ((and (null xs) (null ys)) work)
-      ((or (null xs) (null ys)) nil)
-      (t (push-seq-work (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) work)))))
+  (def- push-seq-work ((xs (list YVal)) (ys (list YVal)) (work (list (pair YVal YVal)))) -> (? (list (pair YVal YVal)))
+    (cond ((and (null xs) (null ys)) work) ((or (null xs) (null ys)) nil)
+          (t (push-seq-work (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) work)))))
 
   ;; Pushes corresponding mapping values onto worklist while verifying exact key order and names.
-  (def- push-map-work ((xs (list (pair str YVal))) (ys (list (pair str YVal)))
-                       (work (list (pair YVal YVal)))) -> (? (list (pair YVal YVal)))
-    (cond
-      ((and (null xs) (null ys)) work)
-      ((or (null xs) (null ys)) nil)
-      ((not (equal (car (car xs)) (car (car ys)))) nil)
-      (t (push-map-work (cdr xs) (cdr ys) (cons (cons (cdr (car xs)) (cdr (car ys))) work)))))
+  (def- push-map-work ((xs (list (pair str YVal))) (ys (list (pair str YVal))) (work (list (pair YVal YVal)))) -> (? (list (pair YVal YVal)))
+    (cond ((and (null xs) (null ys)) work) ((or (null xs) (null ys)) nil)
+          ((not (equal (car (car xs)) (car (car ys)))) nil)
+          (t (push-map-work (cdr xs) (cdr ys) (cons (cons (cdr (car xs)) (cdr (car ys))) work)))))
 
   ;; Processes explicit worklist pairs in O(1) call stack for deep YVal equality.
   (def- yaml-eq-work ((work (list (pair YVal YVal)))) -> bool
-    (if (null work)
-      t
+    (if (null work) t
       (let* ((ab (car work)) (a (car ab)) (b (cdr ab)) (rest (cdr work)))
         (match a
           ((YNull) (match b ((YNull) (yaml-eq-work rest)) (_ nil)))
@@ -1709,77 +1725,55 @@
           ((YStr sa) (match b ((YStr sb) (if (equal sa sb) (yaml-eq-work rest) nil)) (_ nil)))
           ((YSeq xa)
            (match b
-             ((YSeq xb)
-              (cond
-                ((and (null xa) (null xb)) (yaml-eq-work rest))
-                ((or (null xa) (null xb)) nil)
-                (t (let ((w1 (push-seq-work xa xb rest)))
-                     (if (null w1) nil (yaml-eq-work w1))))))
+             ((YSeq xb) (cond ((and (null xa) (null xb)) (yaml-eq-work rest)) ((or (null xa) (null xb)) nil)
+                              (t (let ((w1 (push-seq-work xa xb rest))) (if (null w1) nil (yaml-eq-work w1))))))
              (_ nil)))
           ((YMap ma)
            (match b
-             ((YMap mb)
-              (cond
-                ((and (null ma) (null mb)) (yaml-eq-work rest))
-                ((or (null ma) (null mb)) nil)
-                (t (let ((w1 (push-map-work ma mb rest)))
-                     (if (null w1) nil (yaml-eq-work w1))))))
+             ((YMap mb) (cond ((and (null ma) (null mb)) (yaml-eq-work rest)) ((or (null ma) (null mb)) nil)
+                              (t (let ((w1 (push-map-work ma mb rest))) (if (null w1) nil (yaml-eq-work w1))))))
              (_ nil)))))))
 
   ;; Returns t when a and b are structurally equal (exact key order, NaN == NaN, -0.0 != +0.0).
-  (def yaml-equal? ((a YVal) (b YVal)) -> bool
-    (yaml-eq-work (list (cons a b))))
+  (def yaml-equal? ((a YVal) (b YVal)) -> bool (yaml-eq-fast a b 0))
 
   ;; Searches an ordered entry list for key, returning Some value or None.
   (def- assoc-yval ((kvs (list (pair str YVal))) (key str)) -> (res/Option YVal)
-    (cond
-      ((null kvs) (res/None))
-      ((equal (car (car kvs)) key) (res/Some (cdr (car kvs))))
-      (t (assoc-yval (cdr kvs) key))))
+    (cond ((null kvs) (res/None)) ((equal (car (car kvs)) key) (res/Some (cdr (car kvs)))) (t (assoc-yval (cdr kvs) key))))
 
   ;; Looks up key inside a YMap value, returning None for missing keys or non-mapping values.
-  (def yaml-get ((val YVal) (key str)) -> (res/Option YVal)
-    (match val ((YMap kvs) (assoc-yval kvs key)) (_ (res/None))))
+  (def yaml-get ((val YVal) (key str)) -> (res/Option YVal) (match val ((YMap kvs) (assoc-yval kvs key)) (_ (res/None))))
 
   ;; Walks a nested key path through YMap values, returning None if any segment is missing or non-mapping.
   (def yaml-get-path ((val YVal) (keys (list str))) -> (res/Option YVal)
-    (if (null keys)
-      (res/Some val)
-      (match (yaml-get val (car keys))
-        ((res/None) (res/None))
-        ((res/Some next) (yaml-get-path next (cdr keys))))))
+    (if (null keys) (res/Some val)
+      (match (yaml-get val (car keys)) ((res/None) (res/None)) ((res/Some next) (yaml-get-path next (cdr keys))))))
 
   ;; Looks up a string field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-str ((val YVal) (key str)) -> (res/Option str)
-    (match (yaml-get val key) ((res/Some (YStr s)) (res/Some s)) (_ (res/None))))
+  (def yaml-get-str ((val YVal) (key str)) -> (res/Option str) (match (yaml-get val key) ((res/Some (YStr s)) (res/Some s)) (_ (res/None))))
 
   ;; Looks up an integer field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-int ((val YVal) (key str)) -> (res/Option i64)
-    (match (yaml-get val key) ((res/Some (YInt n)) (res/Some n)) (_ (res/None))))
+  (def yaml-get-int ((val YVal) (key str)) -> (res/Option i64) (match (yaml-get val key) ((res/Some (YInt n)) (res/Some n)) (_ (res/None))))
 
   ;; Looks up a float field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-float ((val YVal) (key str)) -> (res/Option f64)
-    (match (yaml-get val key) ((res/Some (YFloat x)) (res/Some x)) (_ (res/None))))
+  (def yaml-get-float ((val YVal) (key str)) -> (res/Option f64) (match (yaml-get val key) ((res/Some (YFloat x)) (res/Some x)) (_ (res/None))))
 
   ;; Looks up a boolean field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-bool ((val YVal) (key str)) -> (res/Option bool)
-    (match (yaml-get val key) ((res/Some (YBool b)) (res/Some b)) (_ (res/None))))
+  (def yaml-get-bool ((val YVal) (key str)) -> (res/Option bool) (match (yaml-get val key) ((res/Some (YBool b)) (res/Some b)) (_ (res/None))))
 
   ;; Looks up a sequence field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-seq ((val YVal) (key str)) -> (res/Option (list YVal))
-    (match (yaml-get val key) ((res/Some (YSeq xs)) (res/Some xs)) (_ (res/None))))
+  (def yaml-get-seq ((val YVal) (key str)) -> (res/Option (list YVal)) (match (yaml-get val key) ((res/Some (YSeq xs)) (res/Some xs)) (_ (res/None))))
 
   ;; Looks up a mapping field at key in a YMap, returning None if absent or of another type.
-  (def yaml-get-map ((val YVal) (key str)) -> (res/Option (list (pair str YVal)))
-    (match (yaml-get val key) ((res/Some (YMap kvs)) (res/Some kvs)) (_ (res/None))))
+  (def yaml-get-map ((val YVal) (key str)) -> (res/Option (list (pair str YVal))) (match (yaml-get val key) ((res/Some (YMap kvs)) (res/Some kvs)) (_ (res/None))))
 
-  ;; Converts YSeq elements into a flat vector of json values.
-  (def- (yseq-to-json v) ((items (list YVal)) (depth i64) (acc (list v))) -> (res/Result v str)
+  ;; Converts YSeq elements into a flat vector of json values via zero-alloc fill-rev-vec.
+  (def- (yseq-to-json v) ((items (list YVal)) (depth i64) (cnt i64) (acc (list v))) -> (res/Result v str)
     (if (null items)
-      (res/Ok (erase-val (apply vec (reverse acc))))
+      (res/Ok (erase-val (if (fx= cnt 0) (vec) (fill-rev-vec (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))))
       (match (yval-to-json-at (car items) depth)
         ((res/Err msg) (res/Err msg))
-        ((res/Ok jv) (yseq-to-json (cdr items) depth (cons jv acc))))))
+        ((res/Ok jv) (yseq-to-json (cdr items) depth (fx+ cnt 1) (cons jv acc))))))
 
   ;; Converts YMap entries into a persistent HAMT map for json, rejecting duplicate or invalid UTF-8 keys.
   (def- (ymap-to-json v) ((kvs (list (pair str YVal))) (depth i64) (m (map str v))) -> (res/Result v str)
@@ -1808,7 +1802,7 @@
          (res/Err "yaml: invalid UTF-8 string for JSON")))
       ((YSeq items)
        (if (fx>= depth 128) (res/Err "yaml: nesting depth exceeds 128 for JSON")
-         (yseq-to-json items (fx+ depth 1) nil)))
+         (yseq-to-json items (fx+ depth 1) 0 nil)))
       ((YMap kvs)
        (if (fx>= depth 128) (res/Err "yaml: nesting depth exceeds 128 for JSON")
          (let (((m0 (map str v)) (map))) (ymap-to-json kvs (fx+ depth 1) m0))))))
@@ -1880,58 +1874,114 @@
   (def (yaml-from-json a) ((raw a)) -> (res/Result YVal str)
     (match (from-json-at raw 0 0) ((JFromOk val _n) (res/Ok val)) ((JFromErr msg) (res/Err msg))))
 
-  ;; Emits YSeq items as a compact RFC 8259 JSON array onto acc, short-circuiting on EmitErr.
-  (def- emit-json-seq ((items (list YVal)) (first? bool) (depth i64) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (if (null items)
-         (codec/emit-push acc "]" max-b)
-         (let* ((a1 (if first? acc (codec/emit-push acc "," max-b)))
-                (a2 (emit-json-val (car items) depth a1 max-b)))
-           (emit-json-seq (cdr items) nil depth a2 max-b))))))
+  ;; Appends uppercase hex digit for nibble v in 0..15.
+  (def- hex-up ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
 
-  ;; Emits YMap entries as an order-preserving RFC 8259 JSON object onto acc, rejecting duplicates.
-  (def- emit-json-map ((kvs (list (pair str YVal))) (seen (map str bool)) (first? bool)
-                       (depth i64) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (if (null kvs)
-         (codec/emit-push acc "}" max-b)
-         (let* ((kv (car kvs)) (k (car kv)))
-           (cond
-             ((not (jscan/valid-utf8-p k)) (codec/EmitErr "yaml: invalid UTF-8 mapping key for JSON"))
-             ((has seen k) (codec/EmitErr (cat "yaml: duplicate mapping key for JSON: " (lex/err-snippet k))))
-             (t
-              (let* ((a1 (if first? acc (codec/emit-push acc "," max-b)))
-                     (a2 (codec/emit-push (codec/emit-json-str-checked k a1 max-b) ":" max-b))
-                     (a3 (emit-json-val (cdr kv) depth a2 max-b)))
-                (emit-json-map (cdr kvs) (put seen k t) nil depth a3 max-b)))))))))
+  ;; Escapes JSON string bytes s[i..n) directly into sb with remaining budget rem (assumes opening '"' written).
+  (def- push-json-esc! ((s str) (i i64) (n i64) (sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx>= i n) (if (fx< rem 1) (sb-cap-err sb) (strbuf-push-byte! sb 34))
+      (let* ((j (bytes-find-json-special s i n)) (span (fx- j i)))
+        (if (fx> span rem) (sb-cap-err sb)
+          (let* (((s1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s i j) sb)) (rem1 (fx- rem span)))
+            (if (fx>= j n) (if (fx< rem1 1) (sb-cap-err s1) (strbuf-push-byte! s1 34))
+              (let ((b (byte s j)))
+                (cond
+                  ((fx>= b 128)
+                   (let ((ul (jscan/utf8-len s j n)))
+                     (cond ((fx= ul 0) (sb-sem-err s1)) ((fx> ul rem1) (sb-cap-err s1))
+                           (t (push-json-esc! s (fx+ j ul) n (strbuf-push-slice! s1 s j (fx+ j ul)) (fx- rem1 ul))))))
+                  ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
+                   (if (fx< rem1 2) (sb-cap-err s1)
+                     (let ((e (case b (34 "\\\"") (92 "\\\\") (10 "\\n") (13 "\\r") (9 "\\t") (8 "\\b") (else "\\f"))))
+                       (push-json-esc! s (fx+ j 1) n (strbuf-push-str! s1 e) (fx- rem1 2)))))
+                  ((fx< rem1 6) (sb-cap-err s1))
+                  (t (let* (((s2 !strbuf) (strbuf-push-str! s1 "\\u00"))
+                            ((s3 !strbuf) (strbuf-push-byte! s2 (hex-up (fxand (fxshr b 4) 15)))))
+                       (push-json-esc! s (fx+ j 1) n (strbuf-push-byte! s3 (hex-up (fxand b 15))) (fx- rem1 6))))))))))))
 
-  ;; Emits a YVal as compact RFC 8259 JSON text within depth <= 128 and 64 MiB byte cap.
-  (def- emit-json-val ((v YVal) (depth i64) (acc codec/EmitAcc) (max-b i64)) -> codec/EmitAcc
-    (match acc
-      ((codec/EmitErr msg) (codec/EmitErr msg))
-      (_
-       (match v
-         ((YNull) (codec/emit-push acc "null" max-b))
-         ((YBool b) (codec/emit-push acc (if b "true" "false") max-b))
-         ((YInt n) (codec/emit-push acc (str n) max-b))
-         ((YFloat x)
-          (if (codec/f64-finite? x) (codec/emit-push acc (codec/format-yaml-f64 x) max-b)
-            (codec/EmitErr "yaml: non-finite float cannot be represented in JSON")))
-         ((YStr s) (codec/emit-json-str-checked s acc max-b))
-         ((YSeq items)
-          (if (fx>= depth 128) (codec/EmitErr "yaml: nesting depth exceeds 128 for JSON")
-            (emit-json-seq items t (fx+ depth 1) (codec/emit-push acc "[" max-b) max-b)))
-         ((YMap kvs)
-          (if (fx>= depth 128) (codec/EmitErr "yaml: nesting depth exceeds 128 for JSON")
-            (emit-json-map kvs (map) t (fx+ depth 1) (codec/emit-push acc "{" max-b) max-b)))))))
+  ;; Emits a JSON string directly into sb (single SIMD scan fast path for clean ASCII; valid output always >= 2 bytes).
+  (def- push-json-str! ((s str) (sb !strbuf) (max-b i64)) -> !strbuf
+    (let* ((n (len s)) (rem (fx- max-b (strbuf-len sb))) (j (bytes-find-json-special s 0 n)))
+      (cond
+        ((fx= j n) (if (fx> (fx+ n 2) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)))
+        ((fx< rem 2) (sb-cap-err sb))
+        (t (push-json-esc! s j n (if (fx> j 0) (strbuf-push-slice! (strbuf-push-byte! sb 34) s 0 j) (strbuf-push-byte! sb 34))
+                           (fx- rem (fx+ j 1)))))))
+
+  ;; Emits YSeq items as a compact RFC 8259 JSON array directly into sb.
+  (def- emit-json-seq ((items (list YVal)) (first? bool) (depth i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (if (null items)
+      (if (fx>= (strbuf-len sb) max-b) (sb-cap-err sb) (strbuf-push-byte! sb 93))
+      (let (((s1 !strbuf)
+              (cond
+                (first? sb)
+                ((fx>= (strbuf-len sb) max-b) (sb-cap-err sb))
+                (t (strbuf-push-byte! sb 44)))))
+        (if (and (not first?) (fx= (strbuf-len s1) 0)) s1
+          (let (((s2 !strbuf) (emit-json-val (car items) depth s1 max-b)))
+            (if (fx<= (strbuf-len s2) 1) s2 (emit-json-seq (cdr items) nil depth s2 max-b)))))))
+
+  ;; Emits YMap entries as an order-preserving RFC 8259 JSON object directly into sb (zero HAMT for <= 16 keys).
+  (def- emit-json-map ((kvs-head (list (pair str YVal))) (kvs (list (pair str YVal))) (cnt i64)
+                       (seen (? (map str bool))) (depth i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (if (null kvs)
+      (if (fx>= (strbuf-len sb) max-b) (sb-cap-err sb) (strbuf-push-byte! sb 125))
+      (let* ((kv (car kvs))
+             (k (car kv)))
+        (if (if (null seen) (key-in-prefix? kvs-head k cnt) (has seen k))
+          (sb-sem-err sb)
+          (let (((s1 !strbuf)
+                  (cond
+                    ((fx= cnt 0) sb)
+                    ((fx>= (strbuf-len sb) max-b) (sb-cap-err sb))
+                    (t (strbuf-push-byte! sb 44)))))
+            (if (and (fx> cnt 0) (fx= (strbuf-len s1) 0)) s1
+              (let (((s2 !strbuf) (push-json-str! k s1 max-b)))
+                (cond ((fx<= (strbuf-len s2) 1) s2)
+                      ((fx>= (strbuf-len s2) max-b) (sb-cap-err s2))
+                      (t (let* ((seen1 (cond ((not (null seen)) (put seen k t))
+                                             ((fx>= cnt 15) (put (prefix-keys-map kvs-head cnt (map)) k t)) (t nil)))
+                                ((s3 !strbuf) (emit-json-val (cdr kv) depth (strbuf-push-byte! s2 58) max-b)))
+                           (if (fx<= (strbuf-len s3) 1) s3
+                             (emit-json-map kvs-head (cdr kvs) (fx+ cnt 1) seen1 depth s3 max-b))))))))))))
+
+  ;; Emits a YVal as compact RFC 8259 JSON text directly into sb within depth <= 128 and max-b.
+  (def- emit-json-val ((v YVal) (depth i64) (sb !strbuf) (max-b i64)) -> !strbuf
+    (let ((rem (fx- max-b (strbuf-len sb))))
+      (match v
+        ((YNull) (if (fx< rem 4) (sb-cap-err sb) (strbuf-push-str! sb "null")))
+        ((YBool b) (let ((lit (if b "true" "false"))) (if (fx< rem (len lit)) (sb-cap-err sb) (strbuf-push-str! sb lit))))
+        ((YInt n)
+         (if (fx>= rem 20) (strbuf-push-i64! sb n)
+           (let ((ns (str n))) (if (fx> (len ns) rem) (sb-cap-err sb) (strbuf-push-str! sb ns)))))
+        ((YFloat x)
+         (if (codec/f64-finite? x)
+           (let ((fs (codec/format-yaml-f64 x))) (if (fx> (len fs) rem) (sb-cap-err sb) (strbuf-push-str! sb fs)))
+           (sb-sem-err sb)))
+        ((YStr s) (push-json-str! s sb max-b))
+        ((YSeq items)
+         (cond ((fx>= depth 128) (sb-sem-err sb)) ((fx< rem 1) (sb-cap-err sb))
+               (t (emit-json-seq items t (fx+ depth 1) (strbuf-push-byte! sb 91) max-b))))
+        ((YMap kvs)
+         (cond ((fx>= depth 128) (sb-sem-err sb)) ((fx< rem 1) (sb-cap-err sb))
+               (t (emit-json-map kvs kvs 0 nil (fx+ depth 1) (strbuf-push-byte! sb 123) max-b)))))))
 
   ;; Serializes a YVal directly to an RFC 8259 JSON string preserving key order, capped at 64 MiB.
   (def yaml-to-json-str ((val YVal)) -> (res/Result str str)
-    (codec/emit-finish (emit-json-val val 0 (codec/emit-init) 67108864)))
+    (match val
+      ((YNull) (res/Ok "null"))
+      ((YBool b) (res/Ok (if b "true" "false")))
+      ((YInt n) (res/Ok (str n)))
+      ((YFloat x) (if (codec/f64-finite? x) (res/Ok (codec/format-yaml-f64 x)) (res/Err "yaml: non-finite float cannot be represented in JSON")))
+      ((YStr s)
+       (let* (((sb !strbuf) (push-json-str! s (strbuf-new (fx+ (len s) 2)) 67108864)) (n (strbuf-len sb)))
+         (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes"))
+               ((fx= n 1) (res/Err "yaml: invalid UTF-8 string for JSON"))
+               (t (res/Ok (strbuf-to-str sb))))))
+      (_ (let* (((sb !strbuf) (emit-json-val val 0 (strbuf-new 256) 67108864)) (n (strbuf-len sb)))
+           (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes"))
+                 ((fx= n 1) (res/Err (diagnose-emit-val val 0 t)))
+                 (t (res/Ok (strbuf-to-str sb))))))))
 
   ;; Parses an RFC 8259 JSON string through lib/json.aln (rejecting duplicate keys) and converts to YVal.
   (def (yaml-from-json-str a) ((src a)) -> (res/Result YVal str)
