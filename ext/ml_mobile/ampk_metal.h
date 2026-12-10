@@ -237,4 +237,45 @@ int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_termin
 int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
 void ampk_metal_close(ampk_model *m);
 
+/* Shared Section 6.2 open-probe & CI-oracle vector generators (single source of truth between
+ * ext/ml_mobile/ampk_metal.m, tests/ml_mobile/msl_ftz_emu.cpp, and msl_mxcsr_smoke.cpp). */
+static inline void ampk_metal_probe_ftz_p5(uint32_t out_p5[24]) {
+    static const uint32_t k_p5[24] = {
+        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
+        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
+        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
+        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
+        0x80000001u, 0x80000000u,
+        /* compare_daz: 1e-40f (0x000116C2), 2 * 1e-40f (0x00022D84), -1e-40f (0x800116C2), +0.0f. */
+        0x000116C2u, 0x00022D84u, 0x800116C2u, 0x00000000u
+    };
+    for (uint32_t i = 0u; i < 24u; i++) out_p5[i] = k_p5[i];
+}
+
+static inline void ampk_metal_probe_ftz_vectors(float *x_in, float *y_in, float *w_f32, float *b_f32,
+                                                uint8_t *w_q8, float *cos_t, float *sin_t) {
+    for (uint32_t i = 0u; i < 256u; i++) {
+        x_in[i] = ((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f);
+    }
+    for (uint32_t i = 0u; i < 32u; i++) {
+        y_in[i] = ((i & 2u) ? -1.0f : 1.0f) * (0.3125f + (float)((i + 3u) & 15u) * 0.0625f);
+        w_f32[i] = 1.0f + (float)i * 0.015625f;
+        b_f32[i] = -0.125f + (float)(i & 7u) * 0.03125f;
+        if (w_q8) w_q8[2u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
+    }
+    for (uint32_t i = 0u; i < 16u; i++) {
+        cos_t[i] = 0.8f;
+        sin_t[i] = 0.6f;
+    }
+}
+
+static inline void ampk_metal_probe_ftz_kv_row(uint32_t pos, int q8, float *kv, float *vv) {
+    for (uint32_t j = 0u; j < 32u; j++) {
+        uint32_t a0 = (pos * 7u + j * 3u + (uint32_t)q8) & 15u;
+        uint32_t b0 = (pos * 5u + j * 11u + 1u) & 15u;
+        kv[j] = (((pos + j) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)a0 * 0.03125f);
+        vv[j] = (((pos + j + 1u) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)b0 * 0.03125f);
+    }
+}
+
 #endif /* AMPK_METAL_H */
