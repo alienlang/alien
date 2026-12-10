@@ -1116,6 +1116,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_be_wasm_isel",
         "xa_be_wasm_vec",
         "xa_be_wasm_diet",
+        "xa_be_wasm_cfg",
         "xa_comp_mac",
         "xa_comp_mac_struct",
         "xa_comp_newtype",

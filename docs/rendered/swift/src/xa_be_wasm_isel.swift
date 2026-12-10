@@ -1052,25 +1052,30 @@ func xaBeWasmEmitCallCore(_ nm: Any?, _ cargs: Any?, _ fx: Any?, _ mc: Any?, _ a
     }
 }
 
-/// Lower call / call.u / call.rt: spill live vals, call, receive results, reload.
+/// Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
 func xaBeWasmEmitCall(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    let args = xaAirInstArgs(ins)
-    let nm = xaAirVCalleeName(args)
-    let sp = xaBeWasmSafepointP(ins, mc["nogc"])
-    let xs = (sp != nil ? xaBeWasmAcross(bi, ii, fx) : nil)
-    let a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
-    let cr = xaBeWasmEmitCallCore(nm, args.1, fx, mc, a0)
-    let info = nth(3, cr)
-    let ds = xaAirInstDsts(ins)
-    let a1 = ({
-        if nth(4, info) != nil {
-            let p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
-            return xaBeWasmNativePad(p.1, xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(p.0, fx, nth(0, cr)))
-        } else {
-            return xaBeWasmRecv(ds, nth(2, cr), xaBeWasmInfoNres(info), fx, nth(0, cr))
-        }
-    }())
-    return (xaBeWasmReload(xs, fx, a1), nth(1, cr))
+    let inl = xaBeWasmEmitCallInline(ins, bi, fx, mc, acc)
+    if inl != nil {
+        return inl
+    } else {
+        let args = xaAirInstArgs(ins)
+        let nm = xaAirVCalleeName(args)
+        let sp = xaBeWasmSafepointP(ins, mc["nogc"])
+        let xs = (sp != nil ? xaBeWasmAcross(bi, ii, fx) : nil)
+        let a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
+        let cr = xaBeWasmEmitCallCore(nm, args.1, fx, mc, a0)
+        let info = nth(3, cr)
+        let ds = xaAirInstDsts(ins)
+        let a1 = ({
+            if nth(4, info) != nil {
+                let p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
+                return xaBeWasmNativePad(p.1, xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(p.0, fx, nth(0, cr)))
+            } else {
+                return xaBeWasmRecv(ds, nth(2, cr), xaBeWasmInfoNres(info), fx, nth(0, cr))
+            }
+        }())
+        return (xaBeWasmReload(xs, fx, a1), nth(1, cr))
+    }
 }
 
 /// Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
@@ -2148,18 +2153,24 @@ func xaBeWasmEmitUnary(_ ins: Any?, _ op: Any?, _ fx: Any?, _ mc: Any?, _ acc: A
             ({
                 let svt = xaBeWasmVt(sty)
                 let dvt = xaBeWasmVt(dt)
-                let r = xaBeWasmOp(src, svt, nil, fx, mc, acc)
-                let a1 = ({
-                    if (svt == 125 && dvt == 126) {
-                        return (172, (188, r.0))
-                    } else if (svt == 126 && dvt == 125) {
-                        return (190, (167, r.0))
-                    } else {
-                        return xaBeWasmConv(svt, dvt, r.0)
-                    }
-                }())
-                let a2 = ((dvt == 126 && dt == "i32" && !(svt == 125)) ? (196, a1) : a1)
-                return (xaBeWasmSet(dn, dvt, fx, a2), r.1)
+                if (xaAirVOpTag(src) == "imm-i" && dvt == 124) {
+                    return (xaBeWasmSet(dn, 124, fx, xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc)), mc)
+                } else if (xaAirVOpTag(src) == "imm-i" && dvt == 125) {
+                    return (xaBeWasmSet(dn, 125, fx, xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc)), mc)
+                } else {
+                    let r = xaBeWasmOp(src, svt, nil, fx, mc, acc)
+                    let a1 = ({
+                        if (svt == 125 && dvt == 126) {
+                            return (172, (188, r.0))
+                        } else if (svt == 126 && dvt == 125) {
+                            return (190, (167, r.0))
+                        } else {
+                            return xaBeWasmConv(svt, dvt, r.0)
+                        }
+                    }())
+                    let a2 = ((dvt == 126 && dt == "i32" && !(svt == 125)) ? (196, a1) : a1)
+                    return (xaBeWasmSet(dn, dvt, fx, a2), r.1)
+                }
             }())
         ),
         "l.not"(
@@ -2400,10 +2411,10 @@ func xaBeWasmLowerInst(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
                 return (xaBeWasmSet(d0, 126, fx, (131, xaObjWasmI64Const(-8, r.0))), r.1)
             }())
         ),
-        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
-        ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx, mc, acc)),
-        "l.loadx"(xaBeWasmEmitLoadx(ins, fx, mc, acc)),
-        "l.storex"(xaBeWasmEmitStorex(ins, fx, mc, acc)),
+        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
+        ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
+        "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
+        "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
         "l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
         "l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
         "l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -2766,13 +2777,18 @@ func xaBeWasmLabelLevel(_ fx: Any?, _ b: Any?) -> Any? {
     return fx["label-levels"][b]
 }
 
-/// Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+/// Translate a forward edge into its Wasm label depth, using `lstack` under structured CFG or failing closed.
 func xaBeWasmFwdDepth(_ bi: Any?, _ j: Any?, _ d: Any?, _ fx: Any?) -> Any? {
-    let level = xaBeWasmLabelLevel(fx, j)
-    if level <= xaBeWasmLabelLevel(fx, j - 1) {
-        fatalError("xa-be-wasm: missing forward branch label")
+    let ls = fx["lstack"]
+    if ls != nil {
+        return xaBeWasmScfgDepth("blk", j, d, ls)
     } else {
-        return ((level - xaBeWasmLabelLevel(fx, bi)) - 1) + d
+        let level = xaBeWasmLabelLevel(fx, j)
+        if level <= xaBeWasmLabelLevel(fx, j - 1) {
+            fatalError("xa-be-wasm: missing forward branch label")
+        } else {
+            return ((level - xaBeWasmLabelLevel(fx, bi)) - 1) + d
+        }
     }
 }
 
@@ -2799,12 +2815,17 @@ func xaBeWasmEdge(_ bref: Any?, _ bi: Any?, _ d: Any?, _ fx: Any?, _ mc: Any?, _
     }()), r.1)
 }
 
-/// Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+/// Jump back to the enclosing Wasm loop directly under structured CFG, or via `$tpc` dispatch for irreducible CFGs.
 func xaBeWasmBackEdge(_ bi: Any?, _ j: Any?, _ d: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
-    let route = fx["dispatch"]
-    let a1 = (route == nil ? acc : xaObjWasmLocalSet(fx["tpc"], xaObjWasmI32Const(route[j], acc)))
-    let depth = fx["nlabels"] - xaBeWasmLabelLevel(fx, bi)
-    return xaObjWasmBr(depth + d, a1)
+    let ls = fx["lstack"]
+    if ls != nil {
+        return xaObjWasmBr(xaBeWasmScfgDepth("loop", j, d, ls), acc)
+    } else {
+        let route = fx["dispatch"]
+        let a1 = (route == nil ? acc : xaObjWasmLocalSet(fx["tpc"], xaObjWasmI32Const(route[j], acc)))
+        let depth = fx["nlabels"] - xaBeWasmLabelLevel(fx, bi)
+        return xaObjWasmBr(depth + d, a1)
+    }
 }
 
 /// Push edge arguments converted to the target parameters' valtypes.
@@ -2846,14 +2867,20 @@ func xaBeWasmEdgePop(_ rparams: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
+/// A no-argument forward non-fallthrough edge (or structured back-edge) can branch on i32 directly via `br_if`.
 func xaBeWasmBrifP(_ bref: Any?, _ bi: Any?, _ fx: Any?) -> Any? {
-    return (xaAirVOpArg2(bref) == nil && xaBeWasmEdgeIdx(bref, fx) > (bi + 1))
+    let j = xaBeWasmEdgeIdx(bref, fx)
+    return (xaAirVOpArg2(bref) == nil && (j > (bi + 1) || (fx["lstack"] != nil && j <= bi)))
 }
 
-/// Emit `br_if` to the compact label of a forward no-argument edge.
+/// Emit `br_if` to the compact label of a no-argument forward edge or structured loop header.
 func xaBeWasmBrif(_ bref: Any?, _ bi: Any?, _ d: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
-    return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, xaBeWasmEdgeIdx(bref, fx), d, fx), acc)
+    let j = xaBeWasmEdgeIdx(bref, fx)
+    if j <= bi {
+        return xaObjWasmBrIf(xaBeWasmScfgDepth("loop", j, d, fx["lstack"]), acc)
+    } else {
+        return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, j, d, fx), acc)
+    }
 }
 
 /// An edge to the next emitted block can fall through after assigning its arguments.
@@ -3649,9 +3676,13 @@ func xaBeWasmFnHasHndP(_ blks: Any?, _ bi: Any?, _ nb: Any?) -> Any? {
     }
 }
 
-/// Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
+/// Build the function context map (locals, liveness, slots, frame layout, structured CFG, bounds plan) for an AIR fn.
 func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) -> Any? {
-    let blks = xaAirFnBlocks(fn)
+    let blks0 = xaAirFnBlocks(fn)
+    let nb0 = xaAirVNblks(blks0)
+    let hasHnd = xaBeWasmFnHasHndP(blks0, 0, nb0)
+    let scfg = xaBeWasmScfgPlan(blks0, nb0, hasHnd)
+    let blks = (scfg == nil ? blks0 : nth(0, scfg))
     let nb = xaAirVNblks(blks)
     let valtbl = xaAirFnValtbl(fn)
     let fps = xaAirFnParams(fn)
@@ -3666,23 +3697,26 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
     let lvtbl = (Int64(kcs.1.count) == 0 ? valtbl : xaBeWasmKconstValtbl(mapKeys(kcs.1), valtbl))
     let cfg = xaBeWasmCfgInfo(blks, lvtbl)
     let infos = nth(2, cfg)
-    let nloops = xaBeWasmNloops(blks, infos, nth(1, cfg), nb)
-    let layout = xaBeWasmLabelMarks(blks, infos, nloops.1, 0, nb, ([:], [:]))
-    let levels = xaBeWasmLabelLevels(layout.0, 0, nb, 0, [:])
+    let nloops = (scfg == nil ? xaBeWasmNloops(blks, infos, nth(1, cfg), nb) : ([:], [:]))
+    let layout = (scfg == nil ? xaBeWasmLabelMarks(blks, infos, nloops.1, 0, nb, ([:], [:])) : (nth(2, scfg), [:]))
+    let levels = (scfg == nil ? xaBeWasmLabelLevels(layout.0, 0, nb, 0, [:]) : [:])
     let back = layout.1
-    let entryOnly = Int64(back.count) == ((back[0] == nil ? 0 : 1))
+    let entryOnly = (scfg != nil || Int64(back.count) == ((back[0] == nil ? 0 : 1)))
     let dispatch = (entryOnly != nil ? nil : xaBeWasmDispatchPlan(back, levels, 0, nb, 0, [:], nil))
     let livein = xaBeWasmLiveFix(infos, [:], nb)
     let across = xaBeWasmAcrossAll(blks, infos, livein, 0, nb, lvtbl, mc["nogc"], [:])
     let sl = xaBeWasmAssignSlots(mapKeys(across), across, [:], 0)
-    let srm = xaBeWasmSlotResMap(sl.0, across, uses)
+    let srm = xaBeWasmSlotResMap(sl.0, across, uses, blks)
     let vpair = xaBeWasmVpairPlan(blks, nb, nth(1, al), valtbl, uses, srm, sl.0)
+    let mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, mc["nogc"], valtbl)
+    let ilb = (scfg == nil ? nil : nth(4, scfg))
+    let useTlim8 = (!(xaBeWasmO(mc, "compact") != nil) && !(rtP != nil) && ilb != nil && Int64(ilb.count) > 0)
     let bparams = xaBeWasmBparams(blks, 0, nb, [:])
     let k = sl.1
     let scan = xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, [:], nil, nil)
     let s = nth(0, scan)
     let r = nth(1, scan)
-    let temps = [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126]
+    let temps = [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126]
     let nat = (nth(4, scan) != nil ? xaBeWasmNativeReserve(np + (xaListLen(temps) + xaListLen(nth(3, al)))) : 0)
     let framed = ((k + s) > 0 || r > 0 || nth(3, scan) != nil || nat > 0)
     let rets = xaAirFnRets(fn)
@@ -3695,44 +3729,50 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
     let __th_7 = xaBeWasmMput("dead-add16", vpair.1, __th_6)
     let __th_8 = xaBeWasmMput("nloop-hdr", nloops.0, __th_7)
     let __th_9 = xaBeWasmMput("nloop-body", nloops.1, __th_8)
-    let __th_10 = xaBeWasmMput("lvtbl", lvtbl, __th_9)
-    let __th_11 = xaBeWasmMput("loc", nth(0, al), __th_10)
-    let __th_12 = xaBeWasmMput("lvt", nth(1, al), __th_11)
-    let __th_13 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3, al)), __th_12)
-    let __th_14 = xaBeWasmMput("ta", next, __th_13)
-    let __th_15 = xaBeWasmMput("tb", next + 1, __th_14)
-    let __th_16 = xaBeWasmMput("tc", next + 2, __th_15)
-    let __th_17 = xaBeWasmMput("tf", next + 3, __th_16)
-    let __th_18 = xaBeWasmMput("tf2", next + 4, __th_17)
-    let __th_19 = xaBeWasmMput("tg", next + 5, __th_18)
-    let __th_20 = xaBeWasmMput("tg2", next + 6, __th_19)
-    let __th_21 = xaBeWasmMput("ti", next + 7, __th_20)
-    let __th_22 = xaBeWasmMput("ti2", next + 8, __th_21)
-    let __th_23 = xaBeWasmMput("tpc", next + 9, __th_22)
-    let __th_24 = xaBeWasmMput("tsb", next + 10, __th_23)
-    let __th_25 = xaBeWasmMput("tlow", next + 11, __th_24)
-    let __th_26 = xaBeWasmMput("tprev", next + 12, __th_25)
-    let __th_27 = xaBeWasmMput("slots", sl.0, __th_26)
-    let __th_28 = xaBeWasmMput("slot-res", srm, __th_27)
-    let __th_29 = xaBeWasmMput("K", k, __th_28)
-    let __th_30 = xaBeWasmMput("S", s, __th_29)
-    let __th_31 = xaBeWasmMput("N", k + s, __th_30)
-    let __th_32 = xaBeWasmMput("R", xaBeWasmAlign(r, 16) + nat, __th_31)
-    let __th_33 = xaBeWasmMput("alloca", nth(2, scan), __th_32)
-    let __th_34 = xaBeWasmMput("framed", framed, __th_33)
-    let __th_35 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0, nb), __th_34)
-    let __th_36 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_35)
-    let __th_37 = xaBeWasmMput("across", across, __th_36)
-    let __th_38 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_37)
-    let __th_39 = xaBeWasmMput("bidx", nth(1, cfg), __th_38)
-    let __th_40 = xaBeWasmMput("bparams", bparams, __th_39)
-    let __th_41 = xaBeWasmMput("nb", nb, __th_40)
-    let __th_42 = xaBeWasmMput("back", Int64(back.count) > 0, __th_41)
-    let __th_43 = xaBeWasmMput("dispatch", dispatch.0, __th_42)
-    let __th_44 = xaBeWasmMput("dispatch-depths", dispatch.1, __th_43)
-    let __th_45 = xaBeWasmMput("label-levels", levels, __th_44)
-    let __th_46 = xaBeWasmMput("nlabels", Int64(layout.0.count), __th_45)
-    let __th_47 = xaBeWasmMput(
+    let __th_10 = xaBeWasmMput("scfg", scfg, __th_9)
+    let __th_11 = xaBeWasmMput("in-loop-blks", ilb, __th_10)
+    let __th_12 = xaBeWasmMput("use-tlim8", useTlim8, __th_11)
+    let __th_13 = xaBeWasmMput("mchk-skip", mchk.0, __th_12)
+    let __th_14 = xaBeWasmMput("mchk-span", mchk.1, __th_13)
+    let __th_15 = xaBeWasmMput("lvtbl", lvtbl, __th_14)
+    let __th_16 = xaBeWasmMput("loc", nth(0, al), __th_15)
+    let __th_17 = xaBeWasmMput("lvt", nth(1, al), __th_16)
+    let __th_18 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3, al)), __th_17)
+    let __th_19 = xaBeWasmMput("ta", next, __th_18)
+    let __th_20 = xaBeWasmMput("tb", next + 1, __th_19)
+    let __th_21 = xaBeWasmMput("tc", next + 2, __th_20)
+    let __th_22 = xaBeWasmMput("tf", next + 3, __th_21)
+    let __th_23 = xaBeWasmMput("tf2", next + 4, __th_22)
+    let __th_24 = xaBeWasmMput("tg", next + 5, __th_23)
+    let __th_25 = xaBeWasmMput("tg2", next + 6, __th_24)
+    let __th_26 = xaBeWasmMput("ti", next + 7, __th_25)
+    let __th_27 = xaBeWasmMput("ti2", next + 8, __th_26)
+    let __th_28 = xaBeWasmMput("tpc", next + 9, __th_27)
+    let __th_29 = xaBeWasmMput("tsb", next + 10, __th_28)
+    let __th_30 = xaBeWasmMput("tlow", next + 11, __th_29)
+    let __th_31 = xaBeWasmMput("tprev", next + 12, __th_30)
+    let __th_32 = xaBeWasmMput("tlim8", next + 13, __th_31)
+    let __th_33 = xaBeWasmMput("slots", sl.0, __th_32)
+    let __th_34 = xaBeWasmMput("slot-res", srm, __th_33)
+    let __th_35 = xaBeWasmMput("K", k, __th_34)
+    let __th_36 = xaBeWasmMput("S", s, __th_35)
+    let __th_37 = xaBeWasmMput("N", k + s, __th_36)
+    let __th_38 = xaBeWasmMput("R", xaBeWasmAlign(r, 16) + nat, __th_37)
+    let __th_39 = xaBeWasmMput("alloca", nth(2, scan), __th_38)
+    let __th_40 = xaBeWasmMput("framed", framed, __th_39)
+    let __th_41 = xaBeWasmMput("has-hnd", hasHnd, __th_40)
+    let __th_42 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_41)
+    let __th_43 = xaBeWasmMput("across", across, __th_42)
+    let __th_44 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_43)
+    let __th_45 = xaBeWasmMput("bidx", nth(1, cfg), __th_44)
+    let __th_46 = xaBeWasmMput("bparams", bparams, __th_45)
+    let __th_47 = xaBeWasmMput("nb", nb, __th_46)
+    let __th_48 = xaBeWasmMput("back", Int64(back.count) > 0, __th_47)
+    let __th_49 = xaBeWasmMput("dispatch", dispatch.0, __th_48)
+    let __th_50 = xaBeWasmMput("dispatch-depths", dispatch.1, __th_49)
+    let __th_51 = xaBeWasmMput("label-levels", levels, __th_50)
+    let __th_52 = xaBeWasmMput("nlabels", Int64(layout.0.count), __th_51)
+    let __th_53 = xaBeWasmMput(
         "res",
         ({
             let info = (mc["fns"] == nil ? nil : xaBeWasmFnInfo(xaAirFnName(fn), mc))
@@ -3742,12 +3782,12 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
                 return xaBeWasmInfoRvts(info)
             }
         }()),
-        __th_46
+        __th_52
     )
-    let __th_48 = xaBeWasmMput("rets", rets, __th_47)
-    let __th_49 = xaBeWasmMput("dm", dm, __th_48)
-    let __th_50 = xaBeWasmMput("flm", flm, __th_49)
-    return xaBeWasmMput("rt-p", rtP, __th_50)
+    let __th_54 = xaBeWasmMput("rets", rets, __th_53)
+    let __th_55 = xaBeWasmMput("dm", dm, __th_54)
+    let __th_56 = xaBeWasmMput("flm", flm, __th_55)
+    return xaBeWasmMput("rt-p", rtP, __th_56)
 }
 
 /// Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
@@ -3791,7 +3831,8 @@ func xaBeWasmEmitInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bi: Any?, _ fx: An
             return xaBeWasmEmitInsts(insts, i + 2, n, bi, fx, r.1, r.0)
         } else {
             let r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc)
-            return xaBeWasmEmitInsts(insts, i + 1, n, bi, fx, r.1, r.0)
+            let a1 = ((fx["use-tlim8"] != nil && xaBeWasmMayGrowP(ins, r.1["nogc"]) != nil) ? xaObjWasmLocalSet(fx["tlim8"], xaObjWasmGlobalGet(xaBeWasmGLim(8), r.0)) : r.0)
+            return xaBeWasmEmitInsts(insts, i + 1, n, bi, fx, r.1, a1)
         }
     }
 }
@@ -3908,15 +3949,19 @@ func xaBeWasmInitSlotParams(_ fn: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
+/// Emit the whole function body (prologue + structured reducible CFG or fallback dispatcher), returning (body-rev . mc).
 func xaBeWasmEmitBody(_ fn: Any?, _ fx: Any?, _ mc: Any?) -> Any? {
-    let blks = xaAirFnBlocks(fn)
-    let a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, nil)))
-    let back = fx["back"]
-    let a1 = xaBeWasmOpenBlocks(fx["nlabels"], (back != nil ? xaObjWasmLoop(64, a0) : a0))
-    let r = xaBeWasmEmitBlks(blks, 0, fx["nb"], fx, mc, xaBeWasmEmitDispatch(fx, a1))
-    let a2 = (back != nil ? xaObjWasmEnd(r.0) : r.0)
-    return (xaObjWasmUnreachable(a2), r.1)
+    if fx["scfg"] != nil {
+        return xaBeWasmScfgEmitBody(fn, fx, mc)
+    } else {
+        let blks = xaAirFnBlocks(fn)
+        let a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, nil)))
+        let back = fx["back"]
+        let a1 = xaBeWasmOpenBlocks(fx["nlabels"], (back != nil ? xaObjWasmLoop(64, a0) : a0))
+        let r = xaBeWasmEmitBlks(blks, 0, fx["nb"], fx, mc, xaBeWasmEmitDispatch(fx, a1))
+        let a2 = (back != nil ? xaObjWasmEnd(r.0) : r.0)
+        return (xaObjWasmUnreachable(a2), r.1)
+    }
 }
 
 /// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Dual-width AVX2

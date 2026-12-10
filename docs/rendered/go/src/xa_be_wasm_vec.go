@@ -2697,18 +2697,24 @@ func xaBeWasmPushUnary(ins any, op any, fx any, mc any, acc any) any {
 			func() any {
 				svt := xaBeWasmVt(sty)
 				dvt := xaBeWasmVt(dt)
-				r := xaBeWasmOp(src, svt, nil, fx, mc, acc)
-				a1 := func() any {
-					if ((svt == 125) && (dvt == 126)) {
-						return alCons(172, alCons(188, alHead(r)))
-					} else if ((svt == 126) && (dvt == 125)) {
-						return alCons(190, alCons(167, alHead(r)))
-					} else {
-						return xaBeWasmConv(svt, dvt, alHead(r))
-					}
-				}()
-				a2 := func() any { if ((dvt == 126) && alEqual(dt, "i32") && (!(svt == 125))) { return alCons(196, a1) }; return a1 }()
-				return []any{a2, alTail(r), dvt}
+				if (alEq(xaAirVOpTag(src), alSym("imm-i")) && (dvt == 124)) {
+					return []any{xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc), mc, 124}
+				} else if (alEq(xaAirVOpTag(src), alSym("imm-i")) && (dvt == 125)) {
+					return []any{xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc), mc, 125}
+				} else {
+					r := xaBeWasmOp(src, svt, nil, fx, mc, acc)
+					a1 := func() any {
+						if ((svt == 125) && (dvt == 126)) {
+							return alCons(172, alCons(188, alHead(r)))
+						} else if ((svt == 126) && (dvt == 125)) {
+							return alCons(190, alCons(167, alHead(r)))
+						} else {
+							return xaBeWasmConv(svt, dvt, alHead(r))
+						}
+					}()
+					a2 := func() any { if ((dvt == 126) && alEqual(dt, "i32") && (!(svt == 125))) { return alCons(196, a1) }; return a1 }()
+					return []any{a2, alTail(r), dvt}
+				}
 			}(),
 		),
 		"l.not"(

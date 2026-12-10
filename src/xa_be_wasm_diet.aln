@@ -462,7 +462,56 @@
         (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
         (sys-void exit_group 1)
         (ret)))
+
+    (routine "rt_err_vsz" ((mx i64)) -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
+      (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall "rt_prim_oob"))
+      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+      (call-void "rt_write_cstr" 2 (data "rt_d_ef_vsz1"))
+      (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx))
+        (while (!= u 0)
+          (set! idx (- idx 1))
+          (store i8 buf idx (trunc i8 (+ (urem u 10) 48)))
+          (set! u (udiv u 10)))
+        (call-void "rt_write_all" 2 (+ (ptr->i64 buf) idx) (- 16 idx)))
+      (call-void "rt_write_cstr" 2 (data "rt_d_ef_vsz2"))
+      (sys-void exit_group 1)
+      (ret))
    ))
+
+;; Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
+(def- xa-be-wasm-diet-err-i64-routine (caps)
+  (let* ((nop '(set! sub sub))
+         (a-big (if (get caps "has-big") '(if (== tg 6) (ret (data "rt_d_msg_i64ovf"))) '(set! tg tg)))
+         (a-sym (if (get caps "uses-syms") '(if (== tg 3) (ret (data "rt_d_msg_i64ty_sym"))) '(set! tg tg)))
+         (a-vec (if (get caps "has-vec") '(if (== sub 104) (ret (data "rt_d_msg_i64ty_vec"))) nop))
+         (a-f32v (if (get caps "has-f32v") '(if (== sub 88) (ret (data "rt_d_msg_i64ty_f32v"))) nop))
+         (a-i64v (if (get caps "has-i64v") '(if (== sub 136) (ret (data "rt_d_msg_i64ty_i64v"))) nop))
+         (a-map (if (get caps "has-map") '(if (== sub 168) (ret (data "rt_d_msg_i64ty_map"))) nop))
+         (a-i32v (if (get caps "has-i32v") '(if (== sub 184) (ret (data "rt_d_msg_i64ty_i32v"))) nop))
+         (a-slc (if (get caps "has-slice") '(if (== sub 200) (ret (data "rt_d_msg_i64ty_slice"))) nop))
+         (a-f64 (if (get caps "has-f64") '(if (== sub 216) (ret (data "rt_d_msg_i64ty_f64"))) nop))
+         (a-u8v (if (get caps "has-u8v") '(if (== sub 248) (ret (data "rt_d_msg_i64ty_u8v"))) nop))
+         (a-f64v (if (get caps "has-f64v") '(if (== sub 56) (ret (data "rt_d_msg_i64ty_f64v"))) nop))
+         (a-pid (if (get caps "has-pid") '(if (== sub 72) (ret (data "rt_d_msg_i64ty_pid"))) nop))
+         (a-st (if (or (get caps "has-f64s") (get caps "has-i64s"))
+                 '(if (or (== sub 120) (== sub 152)) (ret (data "rt_d_msg_i64ty_struct"))) nop)))
+    (list 'routine "rt_err_i64_msg" '((w i64)) '-> '(val)
+      '(attrs noguard)
+      (list 'let '((tg i64 (and w 7)))
+        a-big
+        '(if (== tg 0) (ret (data "rt_d_msg_i64ty_int")))
+        '(if (== tg 1) (ret (data "rt_d_msg_i64ty_pair")))
+        '(if (== tg 2) (ret (data "rt_d_msg_i64ty_str")))
+        a-sym
+        '(if (== tg 4) (ret (data "rt_d_msg_i64ty_fn")))
+        (list 'if '(== tg 5)
+          (list 'if '(u< w 4096) '(ret (data "rt_d_msg_i64ty_obj"))
+            (list 'let '((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248)))
+              a-vec a-f32v a-i64v a-map a-i32v a-slc a-f64 a-u8v a-f64v a-pid a-st
+              '(ret (data "rt_d_msg_i64ty_obj")))))
+        '(ret (data "rt_d_msg_i64ty_nil"))))))
 
 ;; Compact Wasm32 `rt_w1d_has_nan` (returns 0 when no float subtypes exist; DAG/cycle-safe compact scan otherwise).
 (def- xa-be-wasm-diet-has-nan-routines (has-flt)
@@ -1293,8 +1342,8 @@
       (cons (xa-be-wasm-diet-at-routine caps rt-set)
         (cons (xa-be-wasm-diet-str-routine caps rt-set)
           (cons (xa-be-wasm-diet-fmt-inner-routine caps rt-set)
-            (cons (xa-be-wasm-diet-key-cmp-atom-routine caps) r3)))))))
-
+            (cons (xa-be-wasm-diet-err-i64-routine caps)
+              (cons (xa-be-wasm-diet-key-cmp-atom-routine caps) r3))))))))
 
 ;;; ============================================================================
 ;;; 2. Single-Pass Runtime Shaking, Capability Fixpoint & Fail-Closed Stub Check
@@ -1985,8 +2034,59 @@
               (list (list 'imm-sym "rt_wasm_print_str_sp") (list 'imm-i fd) (car ops)) nil src attrs)
             acc))))
 
-;; Rewrite string-proven `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in block instructions `i..n-1`.
-(def- xa-be-wasm-spec-insts (insts i n sm gm fm acc)
+;; Detect a tag-0 fixnum guard `((l.and (l.val.bits x) 7) == 0)` or `(!= 0)` in block `insts` for `cond-nm`.
+;; Returns `(cons var eq-p)` (`eq-p` true when `cond-nm` true implies fixnum, false when `cond-nm` false implies fixnum).
+(def- xa-be-wasm-blk-tag0-var (insts i n cond-nm bm am em)
+  (if (fx>= i n)
+    (get em cond-nm)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (bm1 (if (and dn (equal op "l.val.bits") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+                  (put bm dn (xa-air-v-op-arg1 (car args))) bm))
+           (am1 (if (and dn (equal op "l.and") (pairp (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                         (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 args)) 7)
+                         (get bm1 (xa-air-v-op-arg1 (car args))))
+                  (put am dn (get bm1 (xa-air-v-op-arg1 (car args)))) am))
+           (em1 (if (and dn (or (equal op "l.eq") (equal op "l.ne")) (pairp (cdr args))
+                         (eq (xa-air-v-op-tag (car args)) 'var)
+                         (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 args)) 0)
+                         (get am1 (xa-air-v-op-arg1 (car args))))
+                  (put em dn (cons (get am1 (xa-air-v-op-arg1 (car args))) (equal op "l.eq"))) em)))
+      (xa-be-wasm-blk-tag0-var insts (fx+ i 1) n cond-nm bm1 am1 em1))))
+
+;; Attach tag-0 fixnum guard vars strictly to single-predecessor guarded targets (`in-cnt[t] == 1`).
+(def- xa-be-wasm-seed-fix-guards (blks bi nb entry reach in-cnt fg)
+  (if (fx>= bi nb)
+    fg
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b)))
+      (if (null (get reach bn))
+        (xa-be-wasm-seed-fix-guards blks (fx+ bi 1) nb entry reach in-cnt fg)
+        (let* ((tm (xa-air-blk-term b))
+               (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (targs (if (null tm) nil (xa-air-term-args tm)))
+               (fg1 (if (and (equal top "br") (fx>= (xa-list-len targs) 3)
+                             (eq (xa-air-v-op-tag (car targs)) 'var)
+                             (eq (car (nth 1 targs)) 'blk-ref)
+                             (eq (car (nth 2 targs)) 'blk-ref))
+                      (let* ((gv (xa-be-wasm-blk-tag0-var (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b))
+                                   (xa-air-v-op-arg1 (car targs)) (map) (map) (map))))
+                        (if (null gv)
+                          fg
+                          (let* ((tgt (nth 1 (if (cdr gv) (nth 1 targs) (nth 2 targs))))
+                                 (oth (nth 1 (if (cdr gv) (nth 2 targs) (nth 1 targs))))
+                                 (ic (let ((v (get in-cnt tgt))) (if (null v) 0 v))))
+                            (if (and (not (equal tgt entry)) (not (equal tgt bn)) (not (equal tgt oth)) (fx= ic 1))
+                              (put fg tgt (car gv))
+                              fg))))
+                      fg)))
+          (xa-be-wasm-seed-fix-guards blks (fx+ bi 1) nb entry reach in-cnt fg1))))))
+
+;; Rewrite string-proven `rt_b_print`/`rt_b_print_err` and string/fixnum `rt_b_str` calls in block instructions `i..n-1`.
+(def- xa-be-wasm-spec-insts (insts i n sm gm fm fgm acc)
   (if (fx>= i n)
     acc
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -1997,36 +2097,42 @@
            (src (xa-air-inst-src ins))
            (at (xa-air-inst-attrs ins)))
       (cond
+        ((and (equal nm "rt_b_str") (fx= (xa-list-len cargs) 1) (xa-be-wasm-all-str-ops-p cargs sm gm))
+         (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm fgm
+           (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "h.refine" cargs (xa-air-inst-facts ins) src at) acc)))
         ((and (equal nm "rt_b_str") (fx= (xa-list-len cargs) 1)
-              (eq (xa-air-v-op-tag (car cargs)) 'var) (get fm (xa-air-v-op-arg1 (car cargs))))
-         (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm
+              (eq (xa-air-v-op-tag (car cargs)) 'var)
+              (or (get fm (xa-air-v-op-arg1 (car cargs)))
+                  (and (not (null fgm)) (get fgm (xa-air-v-op-arg1 (car cargs))))))
+         (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm fgm
            (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
                    (cons (list 'imm-sym "rt_b_number_to_string") cargs) (xa-air-inst-facts ins) src at)
                  acc)))
         ((and (or (equal nm "rt_b_print") (equal nm "rt_b_print_err")) (xa-be-wasm-all-str-ops-p cargs sm gm))
          (let ((fd (if (equal nm "rt_b_print") 1 2)))
            (if (null cargs)
-             (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm
+             (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm fgm
                (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
                        (list (list 'imm-sym "rt_wasm_print_nl_fd") (list 'imm-i fd)) (xa-air-inst-facts ins) src at)
                      acc))
              (let ((pr (xa-be-wasm-emit-print-sp-pfx fd cargs src at acc)))
-               (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm
+               (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm fgm
                  (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
                          (list (list 'imm-sym "rt_wasm_print_str_fd") (list 'imm-i fd) (car pr))
                          (xa-air-inst-facts ins) src at)
                        (cdr pr)))))))
-        (t (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm (cons ins acc)))))))
+        (t (xa-be-wasm-spec-insts insts (fx+ i 1) n sm gm fm fgm (cons ins acc)))))))
 
-;; Rewrite all blocks of one function for flow-sensitive string-print and fixnum-`str` specialization.
-(def- xa-be-wasm-spec-blks (blks bi nb reach eff sm fm acc)
+;; Rewrite all blocks of one function for flow-sensitive string-print and string/fixnum-`str` specialization.
+(def- xa-be-wasm-spec-blks (blks bi nb reach eff feff sm fm acc)
   (if (fx>= bi nb)
     (xa-air-list-to-vec (reverse acc))
     (let* ((b (xa-air-v-blk-at blks bi))
            (bn (xa-air-blk-name b))
            (gm (if (null (get reach bn)) nil (xa-be-wasm-blk-gm bn eff)))
+           (fgm (if (null (get reach bn)) nil (xa-be-wasm-blk-gm bn feff)))
            (insts (xa-air-blk-insts b))
-           (irev (xa-be-wasm-spec-insts insts 0 (xa-air-v-ninsts insts) sm gm fm nil))
+           (irev (xa-be-wasm-spec-insts insts 0 (xa-air-v-ninsts insts) sm gm fm fgm nil))
            (tm (xa-air-blk-term b))
            (top (if (null tm) "" (str (xa-air-term-op tm))))
            (targs (if (null tm) nil (xa-air-term-args tm)))
@@ -2040,7 +2146,9 @@
                          (xa-be-wasm-all-str-ops-p (cdr targs) sm gm))
                     (cons irev (xa-air-mk-term "trap" (list (list 'imm-sym "user_str") (nth 1 targs)) tsrc tat)))
                    ((and (equal tnm "rt_b_str") (fx= (xa-list-len tcargs) 1)
-                         (eq (xa-air-v-op-tag (car tcargs)) 'var) (get fm (xa-air-v-op-arg1 (car tcargs))))
+                         (eq (xa-air-v-op-tag (car tcargs)) 'var)
+                         (or (get fm (xa-air-v-op-arg1 (car tcargs)))
+                             (and (not (null fgm)) (get fgm (xa-air-v-op-arg1 (car tcargs))))))
                     (cons irev (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym "rt_b_number_to_string") tcargs) tsrc tat)))
                    ((and (or (equal tnm "rt_b_print") (equal tnm "rt_b_print_err")) (xa-be-wasm-all-str-ops-p tcargs sm gm))
                     (let ((fd (if (equal tnm "rt_b_print") 1 2)))
@@ -2052,12 +2160,24 @@
                                            (list (list 'imm-sym "rt_wasm_print_str_fd") (list 'imm-i fd) (car pr))
                                            tsrc tat))))))
                    (t (cons irev tm)))))
-      (xa-be-wasm-spec-blks blks (fx+ bi 1) nb reach eff sm fm
+      (xa-be-wasm-spec-blks blks (fx+ bi 1) nb reach eff feff sm fm
         (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b)
                 (xa-air-list-to-vec (reverse (car pair))) (cdr pair) (xa-air-blk-attrs b))
               acc)))))
 
-;; Apply flow-sensitive string-print and fixnum-`str` specialization across function list `fns`.
+;; Seed `sm` and `fm` from proven closed-world parameter facts (`(kind string)` and `"fix"`) on `ps`.
+(def- xa-be-wasm-sf-seed-params (ps sm fm)
+  (if (null ps)
+    (cons sm fm)
+    (let* ((p (car ps))
+           (pn (xa-air-v-param-name p))
+           (fs (xa-air-v-param-facts p))
+           (kf (xa-air-v-get-fact fs "kind"))
+           (is-s (and (pairp kf) (equal (str (cdr kf)) "string")))
+           (is-f (xa-air-v-has-fact-p fs "fix")))
+      (xa-be-wasm-sf-seed-params (cdr ps) (if is-s (put sm pn t) sm) (if is-f (put fm pn t) fm)))))
+
+;; Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`.
 (def- xa-be-wasm-spec-print-fns (fns dm acc)
   (if (null fns)
     (reverse acc)
@@ -2068,15 +2188,19 @@
         (cons (if (or (fx<= nb 0) (not (xa-be-wasm-fn-has-ps-p blks 0 nb)))
                 fn
                 (let* ((entry (xa-air-blk-name (xa-air-v-blk-at blks 0)))
-                       (st (xa-be-wasm-sf-blks blks 0 nb dm (map) (map) (map) (map)))
+                       (p0 (xa-be-wasm-sf-seed-params (xa-air-fn-params fn) (map) (map)))
+                       (p1 (xa-be-wasm-sf-seed-params (xa-air-blk-params (xa-air-v-blk-at blks 0)) (car p0) (cdr p0)))
+                       (st (xa-be-wasm-sf-blks blks 0 nb dm (car p1) (cdr p1) (map) (map)))
                        (reach (xa-be-wasm-cfg-reach (list entry) (map) (nth 3 st)))
                        (rcfg (xa-be-wasm-build-reach-cfg blks 0 nb reach (nth 3 st) (map) (map) (map)))
                        (sg (xa-be-wasm-seed-guards blks 0 nb entry reach (nth 0 rcfg) (map)))
                        (eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) sg))
+                       (fg (xa-be-wasm-seed-fix-guards blks 0 nb entry reach (nth 0 rcfg) (map)))
+                       (feff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) fg))
                        (sm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) eff (nth 0 st))))
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-                    (xa-be-wasm-spec-blks blks 0 nb reach eff sm (nth 1 st) nil)
+                    (xa-be-wasm-spec-blks blks 0 nb reach eff feff sm (nth 1 st) nil)
                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
               acc)))))
 

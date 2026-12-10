@@ -3393,18 +3393,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "l.bitcast"([&]() -> AlVal {
       const auto svt = xa_be_wasm_vt(sty);
       const auto dvt = xa_be_wasm_vt(dt);
-      const auto r = xa_be_wasm_op(src, svt, nullptr, fx, mc, acc);
-      const auto a1 = [&]() -> AlVal {
-        if ((svt == int64_t{125}) && (dvt == int64_t{126})) {
-          return al_cons(int64_t{172}, al_cons(int64_t{188}, al_head(r)));
-        } else if ((svt == int64_t{126}) && (dvt == int64_t{125})) {
-          return al_cons(int64_t{190}, al_cons(int64_t{167}, al_head(r)));
-        } else {
-          return xa_be_wasm_conv(svt, dvt, al_head(r));
-        }
-      }();
-      const auto a2 = al_if(((dvt == int64_t{126}) && al_equal(dt, "i32") && (!(svt == int64_t{125}))), [&]() { return al_cons(int64_t{196}, a1); }, [&]() { return a1; });
-      return al_list(a2, al_tail(r), dvt);
+      if (al_eq(xa_air_v_op_tag(src), al_sym("imm-i")) && (dvt == int64_t{124})) {
+        return al_list(xa_obj_wasm_f64_const_bits(xa_air_v_op_arg1(src), acc), mc, int64_t{124});
+      } else if (al_eq(xa_air_v_op_tag(src), al_sym("imm-i")) && (dvt == int64_t{125})) {
+        return al_list(xa_obj_wasm_f32_const_bits(xa_air_v_op_arg1(src), acc), mc, int64_t{125});
+      } else {
+        const auto r = xa_be_wasm_op(src, svt, nullptr, fx, mc, acc);
+        const auto a1 = [&]() -> AlVal {
+          if ((svt == int64_t{125}) && (dvt == int64_t{126})) {
+            return al_cons(int64_t{172}, al_cons(int64_t{188}, al_head(r)));
+          } else if ((svt == int64_t{126}) && (dvt == int64_t{125})) {
+            return al_cons(int64_t{190}, al_cons(int64_t{167}, al_head(r)));
+          } else {
+            return xa_be_wasm_conv(svt, dvt, al_head(r));
+          }
+        }();
+        const auto a2 = al_if(((dvt == int64_t{126}) && al_equal(dt, "i32") && (!(svt == int64_t{125}))), [&]() { return al_cons(int64_t{196}, a1); }, [&]() { return a1; });
+        return al_list(a2, al_tail(r), dvt);
+      }
     }()),
     "l.not"([&]() -> AlVal {
       if (al_equal(dt, "b1")) {

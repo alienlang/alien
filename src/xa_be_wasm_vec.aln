@@ -1359,16 +1359,22 @@
            (list (cons 113 (xa-obj-wasm-i32-const 1 (cons 167 (car r)))) (cdr r) 127))
          (let ((r (xa-be-wasm-op src 126 nil fx mc acc)))
            (list (xa-be-wasm-wrap dt (car r)) (cdr r) 126))))
+;; Fold immediate integer bitcasts directly to `f64.const` / `f32.const` in treed `l.bitcast`.
       ("l.bitcast"
        (let* ((svt (xa-be-wasm-vt sty))
-              (dvt (xa-be-wasm-vt dt))
-              (r (xa-be-wasm-op src svt nil fx mc acc))
-              (a1 (cond
-                    ((and (fx= svt 125) (fx= dvt 126)) (cons 172 (cons 188 (car r))))
-                    ((and (fx= svt 126) (fx= dvt 125)) (cons 190 (cons 167 (car r))))
-                    (t (xa-be-wasm-conv svt dvt (car r)))))
-              (a2 (if (and (fx= dvt 126) (equal dt "i32") (not (fx= svt 125))) (cons 196 a1) a1)))
-         (list a2 (cdr r) dvt)))
+              (dvt (xa-be-wasm-vt dt)))
+         (cond
+           ((and (eq (xa-air-v-op-tag src) 'imm-i) (fx= dvt 124))
+            (list (xa-obj-wasm-f64-const-bits (xa-air-v-op-arg1 src) acc) mc 124))
+           ((and (eq (xa-air-v-op-tag src) 'imm-i) (fx= dvt 125))
+            (list (xa-obj-wasm-f32-const-bits (xa-air-v-op-arg1 src) acc) mc 125))
+           (t (let* ((r (xa-be-wasm-op src svt nil fx mc acc))
+                     (a1 (cond
+                           ((and (fx= svt 125) (fx= dvt 126)) (cons 172 (cons 188 (car r))))
+                           ((and (fx= svt 126) (fx= dvt 125)) (cons 190 (cons 167 (car r))))
+                           (t (xa-be-wasm-conv svt dvt (car r)))))
+                     (a2 (if (and (fx= dvt 126) (equal dt "i32") (not (fx= svt 125))) (cons 196 a1) a1)))
+                (list a2 (cdr r) dvt))))))
       ("l.not"
        (if (equal dt "b1")
          (let ((r (xa-be-wasm-op src 127 nil fx mc acc))) (list (cons 69 (car r)) (cdr r) 127))

@@ -2038,9 +2038,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Test whether a value name is GC-traced (AIR type val).
+/// Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
 [[nodiscard]] AlVal xa_be_wasm_val_p(auto name, auto valtbl) {
-  return al_equal(xa_be_wasm_vty(name, valtbl), "val");
+  const auto e = al_if(al_is_null(valtbl), [&]() { return nullptr; }, [&]() { return al_get(valtbl, name); });
+  return (al_equal(al_if(al_is_null(e), [&]() { return "val"; }, [&]() { return xa_be_wasm_tyname(al_nth(int64_t{1}, e)); }), "val") &&
+    (!(al_is_pair(e) && al_truthy(xa_air_v_has_fact_p(al_nth(int64_t{2}, e), "fix")))));
 }
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -2588,15 +2590,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Count how many safepoints each val name crosses across the `across` map.
-[[nodiscard]] AlVal xa_be_wasm_across_counts(auto keys, auto across, auto m) {
+/// Count how many non-cold safepoints each val name crosses across the `across` map.
+[[nodiscard]] AlVal xa_be_wasm_across_counts(auto keys, auto across, auto blks, auto m) {
   if (al_is_null(keys)) {
     return m;
   } else {
+    const auto b = al_if(al_is_null(blks), [&]() { return nullptr; }, [&]() { return xa_air_v_blk_at(blks, al_div(al_head(keys), int64_t{100000})); });
     return xa_be_wasm_across_counts(
       al_tail(keys),
       across,
-      xa_be_wasm_kconst_count(al_get(across, al_head(keys)), m)
+      blks,
+      al_if(((!al_is_null(b)) && al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold"))), [&]() { return m; }, [&]() { return xa_be_wasm_kconst_count(al_get(across, al_head(keys)), m); })
     );
   }
 }
@@ -2663,7 +2667,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-[[nodiscard]] AlVal xa_be_wasm_slot_res_map(auto slots, auto across, auto uses) {
+[[nodiscard]] AlVal xa_be_wasm_slot_res_map(auto slots, auto across, auto uses, auto blks) {
   const auto ks = al_map_keys(slots);
   if (al_list_empty(ks)) {
     return AlMap{};
@@ -2672,7 +2676,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       ks,
       slots,
       xa_be_wasm_slot_mult(ks, slots, AlMap{}),
-      xa_be_wasm_across_counts(al_map_keys(across), across, AlMap{}),
+      xa_be_wasm_across_counts(al_map_keys(across), across, blks, AlMap{}),
       uses,
       AlMap{}
     );
@@ -2844,12 +2848,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else {
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto ds = xa_air_inst_dsts(ins);
-    const auto hc = (al_equal(al_str(xa_air_inst_op(ins)), "h.const") &&
-      al_is_pair(ds) &&
-      al_is_null(al_tail(ds)));
+    const auto onm = al_str(xa_air_inst_op(ins));
+    const auto hc = (al_equal(onm, "h.const") && al_is_pair(ds) && al_is_null(al_tail(ds)));
+    const auto fw = (al_equal(onm, "l.fix.word") && al_is_pair(ds) && al_is_null(al_tail(ds)));
     const auto op = al_if(al_truthy(hc), [&]() { return al_head(xa_air_inst_args(ins)); }, [&]() { return nullptr; });
     const auto w = al_if(al_truthy(hc), [&]() { return xa_be_wasm_kconst_word(op); }, [&]() { return nullptr; });
-    const auto nm = al_if(al_truthy(hc), [&]() { return xa_air_v_dst_name(al_head(ds)); }, [&]() { return nullptr; });
+    const auto nm = al_if((al_truthy(hc) || al_truthy(fw)), [&]() { return xa_air_v_dst_name(al_head(ds)); }, [&]() { return nullptr; });
     const auto k = [&]() -> AlVal {
       if (al_is_null(nm)) {
         return int64_t{0};
@@ -2871,7 +2875,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return al_head(m);
       }
     }();
-    const auto np = al_if((al_truthy(hc) && ((!al_is_null(w)) || al_truthy(xa_be_wasm_static_const_p(op, dm)))), [&]() { return al_put(al_tail(m), nm, true); }, [&]() { return al_tail(m); });
+    const auto np = [&]() -> AlVal {
+      if (al_truthy(fw) ||
+        (al_truthy(hc) && ((!al_is_null(w)) || al_truthy(xa_be_wasm_static_const_p(op, dm))))) {
+        return al_put(al_tail(m), nm, true);
+      } else {
+        return al_tail(m);
+      }
+    }();
     return xa_be_wasm_kconst_insts(
       insts,
       al_fx_add(i, int64_t{1}),
@@ -7714,12 +7725,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         )),
         al_cons(al_sym("funcs"), al_list(
           xa_be_wasm_opt_fixture_fn(al_nth(int64_t{0}, fs), int64_t{0}, int64_t{0}, nullptr),
-          xa_be_wasm_opt_fixture_fn(
-            al_nth(int64_t{1}, fs),
-            int64_t{1},
-            int64_t{5},
-            al_list(int64_t{0}, int64_t{2})
-          ),
+          xa_be_wasm_opt_fixture_fn(al_nth(int64_t{1}, fs), int64_t{1}, int64_t{5}, nullptr),
           xa_be_wasm_opt_fixture_fn(al_nth(int64_t{2}, fs), int64_t{2}, int64_t{1}, nullptr)
         )),
         al_cons(al_sym("memory"), al_list(int64_t{1}, int64_t{1})),
