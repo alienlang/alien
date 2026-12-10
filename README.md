@@ -949,7 +949,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 196 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 197 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -963,7 +963,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **259.6 KiB** (**109.6 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB` and lazy V16 HTML5 engine, `Inspector` with live Attack Lab), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target running freestanding compiled Alien Ring-0 decision kernels with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
-  - **AlienKey Credential Vault & Blind Agent Auth ([Design](docs/ALIEN-OS-VAULT-DESIGN.md), [results](bench/alien_os/alienvault_results.json)):** privilege-separated `vaultd` (`161.6 KiB` gz9 zero-import Wasm32) with TCB-consented blind auth (**5.11x** faster `AES-256-GCM-SIV` than OpenSSL `3.5.9`, **2.28x** faster blind cut than C11, **100** public Lean proofs, `0` secret bytes exposed to agents)
+  - **AlienKey Credential Vault & Blind Agent Auth ([Design](docs/ALIEN-OS-VAULT-DESIGN.md), [results](bench/alien_os/alienvault_results.json)):** privilege-separated stateful `vaultd` (`167.7 KiB` gz9 zero-import Wasm32, `13.2 KiB` gz9 `alien_key.wasm`, iOS 26.0 Mobile Safari verified) with TCB-consented blind auth (**2.99x** faster RFC 8452 `AES-256-GCM-SIV` than OpenSSL `3.5.9` with fair reused HKDF-Expand-Only, **2.04x** faster blind cut than C11, **122** public / **137** total Lean 4.36.0 proofs incl. multi-step stateful `OsVaultStateSafety`, `0` secret bytes exposed to agents)
 - **Formally verified & hardened:**
   - **2,802 public (3,265 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
