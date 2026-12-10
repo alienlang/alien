@@ -1150,7 +1150,8 @@ theorem U15_r8_deny (dev_auth lock_bootstrap is_sak secure_mode focus_live focus
         aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us] at h1 h2 h3 h4 h5 h6 h7 h8 h9
       exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9.1, h9.2⟩ hbad
   unfold os_ui_access_os_ui_key_route_core_typed
-  simp [hfalse]
+  rw [hfalse]
+  rfl
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r13_deny (caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined : Int)
