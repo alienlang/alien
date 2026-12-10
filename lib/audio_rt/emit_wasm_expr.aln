@@ -10,7 +10,8 @@
     Pool make-pool pool-next pool-types pool-scr pool-env pool-ins pool-outs pool-dcur pool-dwr pool-si
     pool-new pool-alloc pool-bind pool-lookup pool-finish-locals
     ir-ty-to-wt proven-align
-    emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-inlined-body-with-env emit-inlined-step)
+    emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-hoist-stmts-with-env
+    emit-inlined-body-with-env emit-inlined-body-with-env-nn emit-inlined-step)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
@@ -1150,32 +1151,48 @@
                      lw))))
         (init-step-delays p wml pl3 (cdr lns) (cons bs acc)))))
 
-  ;; Emit segment-hoisted invariant `SLet` statements once before the inner frame loop;
-  ;; returns `(encoded-bytes . (updated-pool . hoisted-env))`.
-  (def emit-hoist-stmts ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64) (hoist (list ir/Stmt)))
+  ;; Emit hoisted statements with pre-bound `init-env` and non-negative index names `nn`;
+  ;; returns `(encoded-bytes . (updated-pool . extended-env))`.
+  (def emit-hoist-stmts-with-env ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
+                                  (hoist (list ir/Stmt)) (init-env (list (pair str i64))) (nn (list str)))
       -> (pair str (pair Pool (list (pair str i64))))
     (if (null hoist)
-      (cons "" (cons pl nil))
+      (cons "" (cons pl init-env))
       (let* ((saved-env (pool-env pl))
-             (pl0 (make-pool (pool-next pl) (pool-types pl) (pool-scr pl) nil nil nil nil nil si))
+             (saved-nn (PoolRec-nonneg pl))
+             (pl0 (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) init-env nil nil nil nil si nn))
              (sp (emit-stmts p wml pl0 hoist))
              (plf (cdr sp))
              (henv (pool-env plf)))
         (cons (car sp)
-              (cons (make-pool (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0) henv)))))
+              (cons (make-PoolRec (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0 saved-nn)
+                    henv)))))
 
-  ;; Inline one step body `body` (index `si`) with pre-bound segment-hoisted `init-env`.
-  (def emit-inlined-body-with-env ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
-                                   (body (list ir/Stmt)) (init-env (list (pair str i64)))
-                                   (in-ls (list i64)) (out-ls (list i64))) -> (pair str Pool)
+  ;; Emit segment-hoisted invariant `SLet` statements once before the inner frame loop;
+  ;; returns `(encoded-bytes . (updated-pool . hoisted-env))`.
+  (def emit-hoist-stmts ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64) (hoist (list ir/Stmt)))
+      -> (pair str (pair Pool (list (pair str i64))))
+    (emit-hoist-stmts-with-env p wml pl si hoist nil nil))
+
+  ;; Inline one step body `body` (index `si`) with pre-bound `init-env` and non-negative index names `nn`.
+  (def emit-inlined-body-with-env-nn ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
+                                      (body (list ir/Stmt)) (init-env (list (pair str i64))) (nn (list str))
+                                      (in-ls (list i64)) (out-ls (list i64))) -> (pair str Pool)
     (let* ((saved-env (pool-env pl))
-           (pl0 (make-pool (pool-next pl) (pool-types pl) (pool-scr pl) init-env in-ls out-ls nil nil si))
+           (saved-nn (PoolRec-nonneg pl))
+           (pl0 (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) init-env in-ls out-ls nil nil si nn))
            (ud (used-delays-stmts body nil))
            (dp (init-step-delays p wml pl0 ud nil))
            (sp (emit-stmts p wml (cdr dp) body))
            (plf (cdr sp)))
       (cons (cat (car dp) (car sp))
-            (make-pool (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0))))
+            (make-PoolRec (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0 saved-nn))))
+
+  ;; Inline one step body `body` (index `si`) with pre-bound segment-hoisted `init-env`.
+  (def emit-inlined-body-with-env ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
+                                   (body (list ir/Stmt)) (init-env (list (pair str i64)))
+                                   (in-ls (list i64)) (out-ls (list i64))) -> (pair str Pool)
+    (emit-inlined-body-with-env-nn p wml pl si body init-env nil in-ls out-ls))
 
   ;; Inline one complete step `st` (index `si`) returning `(encoded-bytes . updated-pool)`.
   (def emit-inlined-step ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
