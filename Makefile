@@ -1511,7 +1511,7 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_ui_media_comp_sm_test.aln --require-lean
 
 # Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available).
-test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
+test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln; \

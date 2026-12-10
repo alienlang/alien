@@ -144,6 +144,7 @@
 #define DHW_GPU_REG_LAST_EV_SEQ   0x2Cu /* Monotonic ev_seq of last consumed frame-producing event */
 #define DHW_GPU_REG_FLUSH_SAK_GEN 0x30u /* Guest-acked sak_gen paired with every ordinary FLUSH_TAG */
 #define DHW_GPU_REG_LOCK_GEN      0x34u /* Guest-acked sak_gen paired with DHW_TAG_LOCKED_C */
+#define DHW_GPU_REG_TIMER_TICK    0x38u /* RO clear-on-read: 1 when timer redraw pending (ev_seq=0) */
 
 #define DHW_VIRTIO_MAGIC        0x74726976u
 #define DHW_VIRTIO_DEV_BLK      2u

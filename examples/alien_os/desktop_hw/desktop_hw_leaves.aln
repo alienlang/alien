@@ -676,20 +676,28 @@
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))
 
-;; Compiles, AIR-verifies, optimizes, and emits freestanding AArch64 AAPCS64 ELF64 desktop_hw leaves:
-;; ELF64 AArch64 binary/blob and AArch64 MIR dump for `--strict-unpriv` verification. Returns "ok".
-(def xa-dhw-leaves-emit-a64 (raw dump) !fs-rw
+;; Public exported ABI leaf symbol names (11 freestanding decision, compositor, and strip leaves).
+(def xa-dhw-public-leaf-names ()
+  '("dhw_aln_ptr_route" "dhw_aln_layer_allowed" "dhw_aln_burn_allowed"
+    "dhw_aln_dag_acquire_ok" "dhw_aln_commit_check" "dhw_aln_app_fill_rect"
+    "dhw_aln_app_blit" "dhw_aln_app_dim_blank" "dhw_aln_draw_text_app"
+    "dhw_aln_paint_strip" "dhw_aln_verify_strip"))
+
+;; Compiles, AIR-verifies, optimizes, and emits freestanding AArch64 AAPCS64 ET_REL ELF64 .o desktop_hw leaves:
+;; linkable ET_REL AArch64 object exporting all 11 dhw_aln_* symbols + AArch64 MIR dump for `--strict-unpriv`.
+(def xa-dhw-leaves-emit-a64 (out-obj dump) !fs-rw
   (let* ((routines (xa-air-rt-s-expand-mod (xa-dhw-leaves-src)))
          (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64))))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))
          (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
          (ir (xa-os-s-flatten irs nil))
-         (entry '((lbl "_start") (movz 0 0 0) (movz 8 93 0) (svc 0)))
          (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0)))
-         (elf (xa-be-a64-emit-elf (append entry ir trap) nil 0)))
+         (td-linux (xa-tgt-lookup "aarch64-linux"))
+         (bundle (xa-be-a64-emit-obj-bundle (append ir trap) nil 0 (xa-dhw-public-leaf-names) nil td-linux nil))
+         (obj-bytes (xa-obj-elf-emit bundle)))
     (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "desktop_hw AArch64 leaves need no constant pool"))
-    (xa-write-elf-raw raw elf)
+    (write-file out-obj obj-bytes)
     (xa-os-s-dump-a64-mir m labels dump)
     "ok"))
 
@@ -812,66 +820,144 @@
       (put-u64! args 32 160) (put-u64! args 40 60) (put-u64! args 48 60)
       (put-u64! args 56 80) (put-u64! args 64 80)
       (if (!= (call-leaf dhw_aln_app_blit fb src args) 400) (return 35))
+      (return 0))
+
+    ;; Tests 3-active-slot (active_mask = 7) strip parity (FNV-1a == 2196700597418025) & 1-bit tamper.
+    (def dhw_a64_harness_strip3 ((fb (slice u8 mut)) (state (slice u8 mut)) (font (slice u8))) -> i64
+      ;; active_mask = 7: s0="AlienPic"(8)@208, s1="AlienFiles"(10)@232, s2="AlienTerm"(9)@256.
+      (put-u64! state 8 7)
+      (put-u64! state 40 8)
+      (put-u64! state 48 10)
+      (put-u64! state 56 9)
+      ;; s1 = "AlienFiles" at [232..242)
+      (put! state 232 65) (put! state 233 108) (put! state 234 105) (put! state 235 101)
+      (put! state 236 110) (put! state 237 70) (put! state 238 105) (put! state 239 108)
+      (put! state 240 101) (put! state 241 115)
+      ;; s2 = "AlienTerm" at [256..265)
+      (put! state 256 65) (put! state 257 108) (put! state 258 105) (put! state 259 101)
+      (put! state 260 110) (put! state 261 84) (put! state 262 101) (put! state 263 114)
+      (put! state 264 109)
+      (if (!= (call-leaf dhw_aln_paint_strip fb state font) 2196700597418025) (return 41))
+      (if (!= (call-leaf dhw_aln_verify_strip fb state font) 1) (return 42))
+      (let* ((orig i64 (at fb 51200)))
+        (put! fb 51200 (bit-xor orig 1))
+        (if (!= (call-leaf dhw_aln_verify_strip fb state font) 0) (return 43))
+        (put! fb 51200 orig))
+      (if (!= (call-leaf dhw_aln_verify_strip fb state font) 1) (return 44))
       (return 0))))
 
-;; Builds AAPCS64 assembly entry stub verifying sp 16-byte alignment, x19..x29 callee-saved preservation,
-;; x0..x5 argument passing, all 11 leaves, and post-app-op strip integrity.
+;; Builds instructions loading a distinct full-64-bit sentinel into callee-saved register r (19..29).
+(def xa-dhw-a64-load-cs64 (r)
+  (list (list 'movz r (+ 17408 r) 0)
+        (list 'movk r (+ 13056 r) 1)
+        (list 'movk r (+ 8704 r) 2)
+        (list 'movk r (+ 4352 r) 3)))
+
+;; Builds instructions verifying register r (19..29) still equals its full-64-bit sentinel.
+(def xa-dhw-a64-chk-cs64 (r)
+  (list (list 'movz 9 (+ 17408 r) 0)
+        (list 'movk 9 (+ 13056 r) 1)
+        (list 'movk 9 (+ 8704 r) 2)
+        (list 'movk 9 (+ 4352 r) 3)
+        (list 'eor-r 9 r 9)
+        (list 'cbnz 9 "fail_cs")))
+
+;; Concatenates per-register IR lists for callee-saved x19..x29.
+(def xa-dhw-a64-cs64-loop (r f acc)
+  (if (> r 29) acc
+    (xa-dhw-a64-cs64-loop (+ r 1) f (append acc (f r)))))
+
+;; Builds instructions checking 64-bit guard canary at label lbl against 0xCAFEBABEDEADBEEF.
+(def xa-dhw-a64-chk-guard (lbl)
+  (list (list 'adr-lbl 10 lbl)
+        (list 'ldr-x 10 10 0)
+        (list 'movz 9 48879 0) (list 'movk 9 57005 1) (list 'movk 9 47806 2) (list 'movk 9 51966 3)
+        (list 'eor-r 9 10 9)
+        (list 'cbnz 9 "fail_guard")))
+
+;; Builds AAPCS64 assembly entry stub verifying sp 16-byte alignment & preservation, full 64-bit x19..x29
+;; callee-saved preservation, buffer guard canaries, all 11 leaves, and dumping 204,800B strips to stdout.
 (def xa-dhw-a64-entry-ir ()
-  '((lbl "_start")
-    ;; Verify 16-byte stack alignment (sp & 15 == 0).
-    (add-i 9 31 0)
-    (tbnz 9 0 "fail_sp") (tbnz 9 1 "fail_sp") (tbnz 9 2 "fail_sp") (tbnz 9 3 "fail_sp")
-    ;; Load distinct sentinels into callee-saved x19..x29.
-    (movz 19 6401 0) (movz 20 8193 0) (movz 21 8449 0) (movz 22 8705 0)
-    (movz 23 8961 0) (movz 24 9217 0) (movz 25 9473 0) (movz 26 9729 0)
-    (movz 27 9985 0) (movz 28 10241 0) (movz 29 10497 0)
-    ;; Call dhw_a64_harness_strip(fb=xa_bss_base, 4096000, state=buf_state, 5632, font=buf_font, 760).
-    (adr-lbl 0 "xa_bss_base")
-    (movz 1 32768 0) (movk 1 62 1)
-    (adr-lbl 2 "buf_state") (movz 3 5632 0)
-    (adr-lbl 4 "buf_font") (movz 5 760 0)
-    (bl "dhw_a64_harness_strip")
-    (cbnz 0 "exit_code")
-    ;; Call dhw_aln_draw_text_app directly targeting y=10 (strip canary), args at buf_state+512.
-    (adr-lbl 0 "xa_bss_base")
-    (movz 1 32768 0) (movk 1 62 1)
-    (adr-lbl 2 "buf_state") (add-i 2 2 512) (movz 3 128 0)
-    (adr-lbl 4 "buf_font") (movz 5 760 0)
-    (bl "dhw_aln_draw_text_app")
-    (sub-i 0 0 4)
-    (cbnz 0 "fail_strip_post")
-    ;; Call dhw_a64_harness_blit(fb=xa_bss_base, 4096000, src=buf_src, 8192, args=buf_args, 256).
-    (adr-lbl 0 "xa_bss_base")
-    (movz 1 32768 0) (movk 1 62 1)
-    (adr-lbl 2 "buf_src") (movz 3 8192 0)
-    (adr-lbl 4 "buf_args") (movz 5 256 0)
-    (bl "dhw_a64_harness_blit")
-    (cbnz 0 "exit_code")
-    ;; Verify strip remained 100% intact after all app_fill_rect / app_blit / canary ops!
-    (adr-lbl 0 "xa_bss_base")
-    (movz 1 32768 0) (movk 1 62 1)
-    (adr-lbl 2 "buf_state") (movz 3 5632 0)
-    (adr-lbl 4 "buf_font") (movz 5 760 0)
-    (bl "dhw_aln_verify_strip")
-    (sub-i 0 0 1)
-    (cbnz 0 "fail_strip_post")
-    ;; Verify all callee-saved registers x19..x29 were preserved.
-    (movz 9 6401 0) (eor-r 9 19 9) (cbnz 9 "fail_cs")
-    (movz 9 8193 0) (eor-r 9 20 9) (cbnz 9 "fail_cs")
-    (movz 9 8449 0) (eor-r 9 21 9) (cbnz 9 "fail_cs")
-    (movz 9 8705 0) (eor-r 9 22 9) (cbnz 9 "fail_cs")
-    (movz 9 8961 0) (eor-r 9 23 9) (cbnz 9 "fail_cs")
-    (movz 9 9217 0) (eor-r 9 24 9) (cbnz 9 "fail_cs")
-    (movz 9 9473 0) (eor-r 9 25 9) (cbnz 9 "fail_cs")
-    (movz 9 9729 0) (eor-r 9 26 9) (cbnz 9 "fail_cs")
-    (movz 9 9985 0) (eor-r 9 27 9) (cbnz 9 "fail_cs")
-    (movz 9 10241 0) (eor-r 9 28 9) (cbnz 9 "fail_cs")
-    (movz 9 10497 0) (eor-r 9 29 9) (cbnz 9 "fail_cs")
-    (movz 0 0 0) (b "exit_code")
-    (lbl "fail_sp") (movz 0 50 0) (b "exit_code")
-    (lbl "fail_strip_post") (movz 0 51 0) (b "exit_code")
-    (lbl "fail_cs") (movz 0 60 0)
-    (lbl "exit_code") (movz 8 93 0) (svc 0)))
+  (append
+    '((lbl "_start")
+      ;; Verify 16-byte stack alignment (sp & 15 == 0) and save sp in buf_sp_save.
+      (add-i 9 31 0)
+      (tbnz 9 0 "fail_sp") (tbnz 9 1 "fail_sp") (tbnz 9 2 "fail_sp") (tbnz 9 3 "fail_sp")
+      (adr-lbl 10 "buf_sp_save") (str-x 9 10 0))
+    (xa-dhw-a64-cs64-loop 19 xa-dhw-a64-load-cs64 nil)
+    '(;; Call dhw_a64_harness_strip(fb=xa_bss_base, 4096000, state=buf_state, 5632, font=buf_font, 760).
+      (adr-lbl 0 "xa_bss_base")
+      (movz 1 32768 0) (movk 1 62 1)
+      (adr-lbl 2 "buf_state") (movz 3 5632 0)
+      (adr-lbl 4 "buf_font") (movz 5 760 0)
+      (bl "dhw_a64_harness_strip")
+      (cbnz 0 "exit_code")
+      ;; Call dhw_aln_draw_text_app directly targeting y=10 (strip canary), args at buf_state+512.
+      (adr-lbl 0 "xa_bss_base")
+      (movz 1 32768 0) (movk 1 62 1)
+      (adr-lbl 2 "buf_state") (add-i 2 2 512) (movz 3 128 0)
+      (adr-lbl 4 "buf_font") (movz 5 760 0)
+      (bl "dhw_aln_draw_text_app")
+      (sub-i 0 0 4)
+      (cbnz 0 "fail_strip_post")
+      ;; Call dhw_a64_harness_blit(fb=xa_bss_base, 4096000, src=buf_src, 8192, args=buf_args, 256).
+      (adr-lbl 0 "xa_bss_base")
+      (movz 1 32768 0) (movk 1 62 1)
+      (adr-lbl 2 "buf_src") (movz 3 8192 0)
+      (adr-lbl 4 "buf_args") (movz 5 256 0)
+      (bl "dhw_a64_harness_blit")
+      (cbnz 0 "exit_code")
+      ;; Verify CANONICAL-STRIP-V2 remained 100% intact after all app_fill_rect / app_blit / canary ops!
+      (adr-lbl 0 "xa_bss_base")
+      (movz 1 32768 0) (movk 1 62 1)
+      (adr-lbl 2 "buf_state") (movz 3 5632 0)
+      (adr-lbl 4 "buf_font") (movz 5 760 0)
+      (bl "dhw_aln_verify_strip")
+      (sub-i 0 0 1)
+      (cbnz 0 "fail_strip_post")
+      ;; Dump 204,800 RGBA bytes of CANONICAL-STRIP-V2 to stdout (fd 1) for byte-exact Native parity.
+      (adr-lbl 1 "xa_bss_base")
+      (movz 2 8192 0) (movk 2 3 1)
+      (lbl "wr1_loop")
+      (movz 0 1 0) (movz 8 64 0) (svc 0)
+      (cmp-i 0 0) (bcond "le" "fail_wr")
+      (add-r 1 1 0) (sub-r 2 2 0) (cbnz 2 "wr1_loop")
+      ;; Call dhw_a64_harness_strip3 (active_mask = 7) and dump its 204,800 RGBA bytes to stdout.
+      (adr-lbl 0 "xa_bss_base")
+      (movz 1 32768 0) (movk 1 62 1)
+      (adr-lbl 2 "buf_state") (movz 3 5632 0)
+      (adr-lbl 4 "buf_font") (movz 5 760 0)
+      (bl "dhw_a64_harness_strip3")
+      (cbnz 0 "exit_code")
+      (adr-lbl 1 "xa_bss_base")
+      (movz 2 8192 0) (movk 2 3 1)
+      (lbl "wr2_loop")
+      (movz 0 1 0) (movz 8 64 0) (svc 0)
+      (cmp-i 0 0) (bcond "le" "fail_wr")
+      (add-r 1 1 0) (sub-r 2 2 0) (cbnz 2 "wr2_loop")
+      ;; Verify sp remained unchanged and 16-byte aligned across all calls.
+      (add-i 9 31 0)
+      (adr-lbl 10 "buf_sp_save") (ldr-x 10 10 0)
+      (eor-r 9 9 10) (cbnz 9 "fail_sp"))
+    (xa-dhw-a64-chk-guard "g_state_pre")
+    (xa-dhw-a64-chk-guard "g_state_post")
+    (xa-dhw-a64-chk-guard "g_src_pre")
+    (xa-dhw-a64-chk-guard "g_src_post")
+    (xa-dhw-a64-chk-guard "g_args_pre")
+    (xa-dhw-a64-chk-guard "g_args_post")
+    (xa-dhw-a64-cs64-loop 19 xa-dhw-a64-chk-cs64 nil)
+    '((movz 0 0 0) (b "exit_code")
+      (lbl "fail_sp") (movz 0 50 0) (b "exit_code")
+      (lbl "fail_strip_post") (movz 0 51 0) (b "exit_code")
+      (lbl "fail_guard") (movz 0 52 0) (b "exit_code")
+      (lbl "fail_wr") (movz 0 53 0) (b "exit_code")
+      (lbl "fail_cs") (movz 0 60 0)
+      (lbl "exit_code") (movz 8 93 0) (svc 0))))
+
+;; 8-byte little-endian guard canary 0xCAFEBABEDEADBEEF.
+(def xa-dhw-guard-bytes ()
+  (cat (bytes-byte 239) (bytes-byte 190) (bytes-byte 173) (bytes-byte 222)
+       (bytes-byte 190) (bytes-byte 186) (bytes-byte 254) (bytes-byte 202)))
 
 ;; Emits a runnable AArch64 AAPCS64 ELF64 parity harness linking all 11 freestanding leaves + font data.
 (def xa-dhw-leaves-emit-a64-harness (out-elf font-bin) !fs-rw
@@ -884,10 +970,18 @@
          (ir (xa-os-s-flatten irs nil))
          (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0)))
          (font-bytes (read-file font-bin))
-         (data (list '(align16) '(lbl "buf_font") (list 'bytes font-bytes)
-                     '(align16) '(lbl "buf_state") '(zeros 5632)
-                     '(align16) '(lbl "buf_src") '(zeros 8192)
-                     '(align16) '(lbl "buf_args") '(zeros 256)))
+         (gb (xa-dhw-guard-bytes))
+         (data (list '(align16) '(lbl "buf_sp_save") '(zeros 16)
+                     '(align16) '(lbl "buf_font") (list 'bytes font-bytes)
+                     '(align16) '(lbl "g_state_pre") (list 'bytes gb)
+                     '(lbl "buf_state") '(zeros 5632)
+                     '(lbl "g_state_post") (list 'bytes gb)
+                     '(align16) '(lbl "g_src_pre") (list 'bytes gb)
+                     '(lbl "buf_src") '(zeros 8192)
+                     '(lbl "g_src_post") (list 'bytes gb)
+                     '(align16) '(lbl "g_args_pre") (list 'bytes gb)
+                     '(lbl "buf_args") '(zeros 256)
+                     '(lbl "g_args_post") (list 'bytes gb)))
          (elf (xa-be-a64-emit-elf (append (xa-dhw-a64-entry-ir) (append ir trap)) data 4100096)))
     (xa-write-elf-raw out-elf elf)
     "ok"))
