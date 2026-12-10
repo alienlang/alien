@@ -668,6 +668,79 @@
                              (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec/struct stubs)"))
                  0))))))))))
 
+;; Build an AST expression `(vec x 1 2 ... k)` with k >= 600 to exceed the 4096 B page-guard cap.
+(def- build-oversized-vec-src ((i i64) (acc str)) -> str
+  (if (<= i 0) acc (build-oversized-vec-src (- i 1) (cat acc " " (str i)))))
+
+;; Wave 23C audit regressions:
+;; 1. Full Mach-O clears MH_SUBSECTIONS_VIA_SYMBOLS (header flags @24 == 0) so ld64 -dead_strip
+;;    cannot drop anonymous internal-function atoms reached via pre-resolved PC-relative BLs.
+;; 2. Full Mach-O __TEXT,__const section vmaddr (@232) and file offset (@248) are 8-byte aligned
+;;    so 8B-aligned kvecs stay aligned under -fsanitize=alignment.
+;; 3. STUB-STRUCT-TAG-OF emits AND x0,x0,#0xFFFFFFFF (0x92407C00) and STUB-VAL-EQ / STUB-STR-EQ
+;;    emit AND x0,x0,#1 (0x92400000) to normalize u32/bool C slow-path return values.
+;; 4. Oversized stack frames (> 4096 B) fail closed with AM-ERR-VERIFY (stack-clash guard).
+(def- check-w23c-audit-guards () -> i64 (!io)
+  (let* ((src (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) nil))\n"
+                   "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+         (huge-src (cat "(def init () -> i64 0)\n"
+                        "(def update ((s i64) (ev Event))\n"
+                        "  (let ((v (vec s" (build-oversized-vec-src 600 "") ")))\n"
+                        "    (cons (vec-len v) nil)))\n"
+                        "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+         ;; Accepted near-boundary fixture: 450 slots = 3600B + save area <= 4096 B page guard.
+         (ok-big-src (cat "(def init () -> i64 0)\n"
+                          "(def update ((s i64) (ev Event))\n"
+                          "  (let ((v (vec s" (build-oversized-vec-src 450 "") ")))\n"
+                          "    (cons (vec-len v) nil)))\n"
+                          "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+         (fr (fe/fe-compile src))
+         (fr-huge (fe/fe-compile huge-src))
+         (fr-okbig (fe/fe-compile ok-big-src))
+         (op-and-u32 (enc/ins-and-lowbits 0 0 32))
+         (op-and-1   (enc/ins-and-1 0 0))
+         (norm-ok (and (stub-has-word? (stubs/STUB-STRUCT-TAG-OF) op-and-u32)
+                       (stub-has-word? (stubs/STUB-VAL-EQ) op-and-1)
+                       (stub-has-word? (stubs/STUB-STR-EQ) op-and-1))))
+    (match fr
+      ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23c fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+              (bs (aa/aot-arm64-ok-bytes r-ios))
+              (flags (read-u32-le bs 24))
+              ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
+              ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
+              (const-addr (read-u32-le bs 216))
+              (const-off  (read-u32-le bs 232))
+              ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
+              (huge-err (match fr-huge
+                          ((fe/FeErr _ _) nil)
+                          ((fe/FeOk mh)
+                           (let ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0)))
+                             (let ((msg (aa/aot-arm64-err-msg rh)))
+                               (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
+                                    (>= (len msg) 48)
+                                    (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard")))))))
+              (okbig-ok (match fr-okbig
+                          ((fe/FeErr _ _) nil)
+                          ((fe/FeOk mb)
+                           (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
+         (cond
+           ((not norm-ok)
+            (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
+           ((not (= flags 0))
+            (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
+           ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
+            (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
+           ((not huge-err)
+            (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
+           ((not okbig-ok)
+            (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
+           (t
+            (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -695,8 +768,9 @@
          (f15 (check-w21e-vec-reg-stubs))
          (f16 (check-w392-cstr-guard))
          (f17 (check-w22e-struct-vec3-reg-stubs))
-         (f18 (check-w23a-vec45-struct4-leaf)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
+         (f18 (check-w23a-vec45-struct4-leaf))
+         (f19 (check-w23c-audit-guards)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 f19))))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)

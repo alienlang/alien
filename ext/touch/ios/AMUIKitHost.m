@@ -121,6 +121,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UILongPressGestureRecognizer *longPressGesture;
 @property(nonatomic, strong) NSArray<UISwipeGestureRecognizer *> *swipeGestures;
 @property(nonatomic, strong) UIRefreshControl *refreshControl;
+@property(nonatomic) BOOL desiredRefreshing;
 @property(nonatomic) uint32_t a11yTraitsMask;
 @property(nonatomic, copy) NSString *imageUri;
 @property(nonatomic, copy) NSString *imagePlaceholder;
@@ -178,6 +179,37 @@ static UIFontWeight weight(int32_t w) {
 @end
 @implementation AMUIKitNode
 @end
+
+/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
+@interface AMAllowlistedImageSessionDelegate : NSObject <NSURLSessionTaskDelegate>
+@property(nonatomic, weak) AMUIKitViewController *controller;
+@end
+@implementation AMAllowlistedImageSessionDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+  (void)session; (void)task; (void)response;
+  AMUIKitViewController *vc = self.controller;
+  NSURL *u = request.URL;
+  BOOL allowed = (vc != nil && u != nil && u.host != nil &&
+                  ([u.scheme.lowercaseString isEqualToString:@"https"]) &&
+                  vc.allowedImageHostSet != nil &&
+                  [vc.allowedImageHostSet containsObject:u.host]);
+  completionHandler(allowed ? request : nil);
+}
+@end
+
+/* Clamp UTF-8 byte buffer length to <= maxBytes without splitting a multi-byte sequence. */
+static uint16_t amUtf8ClampedLen(const uint8_t *bytes, NSUInteger len, uint16_t maxBytes) {
+  if (!bytes || len == 0) return 0;
+  NSUInteger n = MIN(len, (NSUInteger)maxBytes);
+  if (n < len) {
+    while (n > 0 && (bytes[n] & 0xC0U) == 0x80U) n--;
+  }
+  return (uint16_t)n;
+}
 
 @interface AMUIKitDismissControl : UIButton
 @property(nonatomic) uint32_t screenId;
@@ -308,11 +340,17 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (n.kind != AM_VIEW_TEXT_FIELD || n.pendingText == nil ||
       n.pendingTextRev == 0)
     return;
+  UITextField *tf = (UITextField *)n.view;
+  /* Preserve active IME marked-text composition; defer replacement until committed. */
+  if (tf.markedTextRange != nil) {
+    n.committedText = n.pendingText;
+    return;
+  }
   if (n.pendingTextRev != n.lastAppliedTextRev &&
       n.pendingTextRev > n.localEditRev) {
     BOOL wasSuppressed = vc.suppressCallbacks;
     vc.suppressCallbacks = YES;
-    ((UITextField *)n.view).text = n.pendingText;
+    tf.text = n.pendingText;
     vc.suppressCallbacks = wasSuppressed;
     n.lastAppliedTextRev = n.pendingTextRev;
   }
@@ -489,6 +527,7 @@ static void resetPooledView(UIView *v) {
   v.layer.shadowOffset = CGSizeZero;
   v.layer.zPosition = 0.0;
   v.isAccessibilityElement = NO;
+  v.accessibilityElementsHidden = NO;
   v.accessibilityLabel = nil;
   v.accessibilityHint = nil;
   v.accessibilityValue = nil;
@@ -944,6 +983,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     n.navTransition = (uint8_t)x;
     break;
   case AM_PROP_REFRESHING:
+    n.desiredRefreshing = (x != 0);
     if (n.refreshControl) {
       if (x != 0) [n.refreshControl beginRefreshing];
       else [n.refreshControl endRefreshing];
@@ -1072,18 +1112,21 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       iv.image = im;
       return AM_OK;
     }
-    UIImage *cached = [photoAssetCache() objectForKey:x];
-    if (cached) { iv.image = cached; return AM_OK; }
     NSURL *url = [NSURL URLWithString:x];
-    if (!url.host || !vc.allowedImageHostSet || ![vc.allowedImageHostSet containsObject:url.host]) {
+    if (!url.host || ![url.scheme.lowercaseString isEqualToString:@"https"] ||
+        !vc.allowedImageHostSet || ![vc.allowedImageHostSet containsObject:url.host]) {
       iv.image = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
       return AM_OK;
     }
+    UIImage *cached = [photoAssetCache() objectForKey:x];
+    if (cached) { iv.image = cached; return AM_OK; }
     if (!vc.imageSession) {
       NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
       sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
       sc.URLCache = nil;
-      vc.imageSession = [NSURLSession sessionWithConfiguration:sc];
+      AMAllowlistedImageSessionDelegate *del = [[AMAllowlistedImageSessionDelegate alloc] init];
+      del.controller = vc;
+      vc.imageSession = [NSURLSession sessionWithConfiguration:sc delegate:del delegateQueue:nil];
     }
     uint64_t reqGen = n.imageRequestGen;
     __weak AMUIKitViewController *wvc = vc;
@@ -1270,6 +1313,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         [rc addTarget:vc action:@selector(refreshTriggered:) forControlEvents:UIControlEventValueChanged];
         n.refreshControl = rc;
         sv.refreshControl = rc;
+        if (n.desiredRefreshing) [rc beginRefreshing];
       }
     } else if (n.refreshControl) {
       [n.refreshControl endRefreshing];
@@ -1431,6 +1475,12 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       (void)at; (void)ri; (void)err;
       done(completed ? AM_OK : AM_ERR_CANCELLED, @"");
     };
+    UIPopoverPresentationController *pop = avc.popoverPresentationController;
+    if (pop && strongSelf.view) {
+      pop.sourceView = strongSelf.view;
+      pop.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1.0, 1.0);
+      pop.permittedArrowDirections = 0;
+    }
     [strongSelf presentViewController:avc animated:YES completion:nil];
   }];
 }
@@ -1469,9 +1519,9 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
             AMUIKitViewController *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.alienHost) return;
             NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+            uint16_t dlen = amUtf8ClampedLen(dd ? (const uint8_t *)dd.bytes : NULL, dd ? dd.length : 0, UINT16_MAX);
             (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
-                                                 dd ? dd.bytes : NULL,
-                                                 dd ? (uint16_t)MIN(dd.length, UINT16_MAX) : 0, 0);
+                                                 dd ? dd.bytes : NULL, dlen, 0);
           };
           if ([NSThread isMainThread]) reply();
           else dispatch_async(dispatch_get_main_queue(), reply);

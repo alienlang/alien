@@ -406,44 +406,59 @@
       ((vnode-shape-bad? n) (p/AM-ERR-INVALID))
       (t (vnode-profile-rules-err profile n))))
 
-  ;; First construction error of the subtrees still pending in frames, in the order the view builds them (each child
-  ;; subtree in order, then the node's strings and constructor), else 0. A frame holds the children still to build
-  ;; and their parent; this heap stack walks any depth, as the view builds a tree before am_layout_run bounds it.
-  (def- admit-frames ((profile i64) (frames (list (pair (list ui/VNode) ui/VNode)))) -> i64
-    (if (null frames)
-      0
-      (let ((pending (car (car frames)))
-            (parent (cdr (car frames))))
-        (if (null pending)
-          (let ((e (node-admit-err profile parent)))
-            (if (= e 0) (admit-frames profile (cdr frames)) e))
-          (let ((c (car pending))
-                (rest (cons (cons (cdr pending) parent) (cdr frames))))
-            (if (null (ui/vnode-children c))
-              (let ((e (node-admit-err profile c)))
-                (if (= e 0) (admit-frames profile rest) e))
-              (admit-frames profile (cons (cons (ui/vnode-children c) c) rest))))))))
+  ;; Maximum admitted VNode visits per tree (matches finite C11 slab capacity; prevents exponential DAG hangs).
+  (def- AM-ADMIT-MAX-NODES () -> i64 65536)
 
-  ;; First construction error among the subtrees cs, in order, at depth (see admit-subtree; a leaf is just its own
-  ;; node), else 0.
-  (def- admit-kids ((profile i64) (cs (list ui/VNode)) (depth i64)) -> i64
-    (if (null cs)
-      0
-      (let* ((c (car cs))
-             (e (if (null (ui/vnode-children c)) (node-admit-err profile c) (admit-subtree profile c depth))))
-        (if (= e 0) (admit-kids profile (cdr cs) depth) e))))
+  ;; First construction error of the subtrees still pending in frames, threading remaining visit budget `rem`.
+  ;; Returns (error-or-0 . rem-after). Fails closed with AM_ERR_OOM if a shared DAG exceeds AM-ADMIT-MAX-NODES.
+  (def- admit-frames ((profile i64) (frames (list (pair (list ui/VNode) ui/VNode))) (rem i64)) -> (pair i64 i64)
+    (cond
+      ((null frames) (cons 0 rem))
+      ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
+      (t
+       (let ((pending (car (car frames)))
+             (parent (cdr (car frames))))
+         (if (null pending)
+           (let ((e (node-admit-err profile parent)))
+             (if (= e 0) (admit-frames profile (cdr frames) (- rem 1)) (cons e rem)))
+           (let ((c (car pending))
+                 (rest (cons (cons (cdr pending) parent) (cdr frames))))
+             (if (null (ui/vnode-children c))
+               (let ((e (node-admit-err profile c)))
+                 (if (= e 0) (admit-frames profile rest (- rem 1)) (cons e rem)))
+               (admit-frames profile (cons (cons (ui/vnode-children c) c) rest) rem))))))))
 
-  ;; First construction error building n's subtree (its children's subtrees in order, then n itself), else 0. The
-  ;; native recursion stops at depth 64, below which admit-frames walks the rest without allocating per shallow node.
-  (def- admit-subtree ((profile i64) (n ui/VNode) (depth i64)) -> i64
-    (if (>= depth 64)
-      (admit-frames profile (list (cons (ui/vnode-children n) n)))
-      (let ((e (admit-kids profile (ui/vnode-children n) (+ depth 1))))
-        (if (= e 0) (node-admit-err profile n) e))))
+  ;; First construction error among the subtrees cs, in order, at depth, threading remaining visit budget `rem`.
+  (def- admit-kids ((profile i64) (cs (list ui/VNode)) (depth i64) (rem i64)) -> (pair i64 i64)
+    (cond
+      ((null cs) (cons 0 rem))
+      ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
+      (t
+       (let* ((c (car cs))
+              (r (if (null (ui/vnode-children c))
+                   (let ((e (node-admit-err profile c)))
+                     (cons e (- rem 1)))
+                   (admit-subtree profile c depth rem))))
+         (if (= (car r) 0) (admit-kids profile (cdr cs) depth (cdr r)) r)))))
+
+  ;; First construction error building n's subtree (children in order, then n itself), bounded by `rem` visits.
+  (def- admit-subtree ((profile i64) (n ui/VNode) (depth i64) (rem i64)) -> (pair i64 i64)
+    (cond
+      ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
+      ((>= depth 64) (admit-frames profile (list (cons (ui/vnode-children n) n)) rem))
+      (t
+       (let ((r (admit-kids profile (ui/vnode-children n) (+ depth 1) rem)))
+         (if (not (= (car r) 0))
+           r
+           (if (<= (cdr r) 0)
+             (cons (p/AM-ERR-OOM) 0)
+             (cons (node-admit-err profile n) (- (cdr r) 1))))))))
 
   ;; First am_rt_mk_str / am_rt_mk_vnode error building root's whole tree under profile, else 0.
   (def- tree-admit-err ((profile i64) (root ui/VNode)) -> i64
-    (if (null (ui/vnode-children root)) (node-admit-err profile root) (admit-subtree profile root 0)))
+    (if (null (ui/vnode-children root))
+      (node-admit-err profile root)
+      (car (admit-subtree profile root 0 (AM-ADMIT-MAX-NODES)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Whole-view admission: construction of every root, then the lay_build_roots / lay_fill order
