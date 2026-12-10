@@ -1441,7 +1441,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
 # mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
 # HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
-verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
+verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
@@ -1458,10 +1458,12 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln
+	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln --require-lean
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, and HW-HAL link/Roughtime.
-test-aliennet: build/alien-compiler build/alien build/alien-run
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, HW-HAL link/Roughtime, native TLS 1.3 / T1-TLS, and freestanding leaves.
+test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
@@ -1481,6 +1483,8 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	build/alien --acr --lib-dir lib --file tests/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
 	"$$tmp/os_net_v2_transports_test"; \
+	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_freestanding_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of

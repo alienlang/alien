@@ -3612,7 +3612,9 @@
     (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)
     (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os_net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
-    (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)))
+    (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
+    (vec "ExtractedOsNetFreestanding" 'proof "bench/verify/os/extract/ExtractedOsNetFreestanding.lean" nil nil)
+    (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -9031,6 +9033,9 @@
     ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
     ((equal label "OsNetTcpExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetTcpSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpExtracted"))
+    ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
+    ((equal label "OsNetFreestandingBridge.lean")
+     (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
@@ -10062,6 +10067,17 @@
              "NT7_rto_monotonic_bounded_backoff"
              "NT8_mss_clamping_and_small_mss_rejection"
              "NT_cc_step_rfc5681_witness")))
+    ((equal label "OsNetFreestandingBridge.lean")
+     (rv-prefix-names "OsNetFreestandingBridge."
+       (list "F1_os_net_zone_v4_equiv"
+             "F2_os_net_prov_ok_equiv"
+             "F3_os_net_zone_ok_equiv"
+             "F4_os_net_dial_allowed_core_equiv"
+             "F4_short_slice_denied"
+             "F5_os_net_tx_chunk_ok_equiv"
+             "F5_short_slice_denied"
+             "F6_os_net_rx_chunk_ok_equiv"
+             "F6_short_slice_denied")))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
