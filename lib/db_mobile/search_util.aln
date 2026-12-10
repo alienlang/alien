@@ -12,7 +12,9 @@
     int-in-range-p norms-valid-sum del-keys-ok-p ords-list-eq-set reopen-tfs-ok-p
     doc-terms-match-p reopen-dtvec-ok fold-field-tokens update-len-sums build-avglens
     QTok make-qtok qtok-text qtok-cp-len qtok-is-prefix
-    build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes)
+    build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
+    f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
+    sums-to-avgs)
 
   ;; Byte-lexicographic string comparison helper (100% tail-recursive).
   (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -409,4 +411,64 @@
          (fx+ (str-list-bytes init-ts 0)
               (fx+ (str-list-bytes d-terms 0)
                    (fx+ (fx+ 24 (len last-pref))
-                        (fx+ (fx* (len base-pks) 24) (fx* (len seg-ranges) 72))))))))
+                        (fx+ (fx* (len base-pks) 24) (fx* (len seg-ranges) 72)))))))
+
+  ;; True iff x is a finite f64.
+  (def f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Add ordinal `ord` into map `pm[pref]` if not already at head (since ord increases monotonically!).
+  (def add-pref-ord ((pm (map str (list i64))) (pref (? str)) (ord i64)) -> (map str (list i64))
+    (if (null pref)
+      pm
+      (let ((old (if (has pm pref) (get pm pref) nil)))
+        (if (and (not (null old)) (fx= (car old) ord)) pm (put pm pref (cons ord old))))))
+
+  ;; Fill sorted terms vector in-place via `!vec` (O(nt), 100% tail-recursive).
+  (def fill-terms-vec ((ts (list str)) (i i64) (out (!vec str))) -> (vec str)
+    (if (null ts) out (fill-terms-vec (cdr ts) (fx+ i 1) (vec-set out i (car ts)))))
+
+  ;; Record ord into top200 map for pref if fewer than cap entries collected (walked in static-rank order!).
+  (def add-top200-one ((tmap (map str (list i64))) (cmap (map str i64)) (pref (? str)) (ord i64) (cap i64))
+      -> (values (map str (list i64)) (map str i64))
+    (if (null pref)
+      (values tmap cmap)
+      (let ((cnt (if (has cmap pref) (get cmap pref) 0)))
+        (if (fx>= cnt cap)
+          (values tmap cmap)
+          (let ((old (if (has tmap pref) (get tmap pref) nil)))
+            (if (and (not (null old)) (fx= (car old) ord))
+              (values tmap cmap)
+              (values (put tmap pref (cons ord old)) (put cmap pref (fx+ cnt 1)))))))))
+
+  ;; Add one ranked doc's distinct 1-/2-cp prefixes into top200 map (100% tail-recursive).
+  (def top200-doc-terms ((ts (list str)) (ord i64) (cap i64) (tmap (map str (list i64))) (cmap (map str i64)))
+      -> (values (map str (list i64)) (map str i64))
+    (if (null ts)
+      (values tmap cmap)
+      (let ((tm (car ts)))
+        (bind (tm1 cm1) (add-top200-one tmap cmap (prefix-cps tm 1) ord cap)
+          (bind (tm2 cm2) (add-top200-one tm1 cm1 (prefix-cps tm 2) ord cap)
+            (top200-doc-terms (cdr ts) ord cap tm2 cm2))))))
+
+  ;; Reverse every list in a prefix map in-place via affine !map (100% tail-recursive).
+  (def rev-pref-map ((ks (list str)) (src (map str (list i64))) (out (!map str (list i64)))) -> (map str (list i64))
+    (if (null ks)
+      out
+      (let ((k (car ks))) (rev-pref-map (cdr ks) src (put out k (reverse (get src k)))))))
+
+  ;; Sum conservative upper-bound `ADMF` pref12 bytes across prefix keys `ks` (100% tail-recursive).
+  (def seg-pref12-bytes-upper ((ks (list str)) (pm (map str (list i64))) (tm (map str (list i64))) (acc i64))
+      -> i64
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (pc (len (get pm k)))
+             (tc (if (has tm k) (len (get tm k)) 0)))
+        (seg-pref12-bytes-upper (cdr ks) pm tm (fx+ acc (fx+ 28 (fx* (fx+ pc tc) 5)))))))
+
+  ;; Compute unboxed `f64-vec` average field lengths across live docs (100% tail-recursive).
+  (def sums-to-avgs ((sums (vec i64)) (live-n i64) (i i64) (nf i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i nf)
+      out
+      (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (vec-ref sums i)) (f64 live-n)))))
+        (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg))))))

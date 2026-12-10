@@ -1642,7 +1642,7 @@ int32_t adm_db_destroy(AdmShell *shell, const char *db_name) {
 
 int32_t adm_db_profile_level(const AdmShell *shell) {
     if (shell == NULL || shell->ops.profile_level == NULL) {
-        return 0;
+        return -1;
     }
     return (int32_t)shell->ops.profile_level();
 }

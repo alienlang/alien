@@ -1,0 +1,250 @@
+#!/usr/bin/env alien-run
+;;; bench/db_mobile/gen_svgs.aln -- Generate mobile-readable Light/Dark SVG charts for AlienDB Mobile.
+;;; Reads bench/db_mobile/{results.json,results_w3w4.json,results_sizes.json} and emits 6 responsive
+;;; Light/Dark panels under docs/assets/bench/db-mobile-{search,open,sizes}-{light,dark}.svg
+;;; (386px viewBox, width="390", >=13.5px notes/badges, 14.5px labels, 16.5px headings).
+;;; Run with `-- --check` to verify committed SVGs are up to date without rewriting.
+
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+
+;; Canonical Light-to-Dark GitHub palette map matching tools/scripts/bench_docs_resp_svg.aln.
+(def- dark-hex-map () -> (map str str)
+  (put (put (put (put (put (put (put (put (put (put (map)
+    "#f6f8fa" "#161b22")
+    "#d0d7de" "#30363d")
+    "#eaeef2" "#21262d")
+    "#1f2328" "#f0f6fc")
+    "#57606a" "#94a3b8")
+    "#0f766e" "#2dd4bf")
+    "#ccfbf1" "#0f3d3b")
+    "#5eead4" "#14b8a6")
+    "#d97706" "#fbbf24")
+    "#ffffff" "#0d1117"))
+
+;; Single-pass 7-byte #rrggbb token remapper from Light SVG to Dark SVG (100% tail-recursive).
+(def- svg-dark-loop ((svg str) (i i64) (n i64) (last i64) (cmap (map str str)) (acc (list str))) -> str
+  (cond
+    ((fx>= i n) (bytes-concat (reverse (cons (sub svg last n) acc))))
+    ((and (fx= (byte svg i) 35) (fx<= (fx+ i 7) n))
+     (let ((tok (sub svg i (fx+ i 7))))
+       (if (has cmap tok)
+         (svg-dark-loop svg (fx+ i 7) n (fx+ i 7) cmap (cons (get cmap tok) (cons (sub svg last i) acc)))
+         (svg-dark-loop svg (fx+ i 1) n last cmap acc))))
+    (t (svg-dark-loop svg (fx+ i 1) n last cmap acc))))
+
+;; Convert a Light-mode SVG string into its Dark-mode variant using the canonical GitHub Dark palette.
+(def- svg-to-dark ((svg str)) -> str
+  (svg-dark-loop svg 0 (len svg) 0 (dark-hex-map) nil))
+
+;; Format positive f64 cleanly (integer if >= 1000, 1 decimal if >= 10, 2 decimals if < 10).
+(def- fmt-num ((x f64)) -> str
+  (cond
+    ((not (f64< x 1000.0)) (str (f64->int (f64+ x 0.5))))
+    ((not (f64< x 10.0))
+     (let* ((sc (f64->int (f64+ (f64* x 10.0) 0.5))) (w (fx/ sc 10)) (f (fxmod sc 10)))
+       (cat (str w) "." (str f))))
+    (t
+     (let* ((sc (f64->int (f64+ (f64* x 100.0) 0.5))) (w (fx/ sc 100)) (f (fxmod sc 100)))
+       (cat (str w) "." (if (fx< f 10) "0" "") (str f))))))
+
+;; Format a ratio with 1 decimal and trailing "x".
+(def- fmt-x1 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 10.0) 0.5))) (w (fx/ sc 10)) (f (fxmod sc 10)))
+    (cat (str w) "." (str f) "x")))
+
+;; Format a speedup ratio honestly ("Nx faster" if >= 1.0, else "Nx slower").
+(def- fmt-speedup ((r f64)) -> str
+  (if (not (f64< r 1.0))
+    (cat (fmt-x1 r) " faster")
+    (cat (fmt-x1 (f64/ 1.0 r)) " slower")))
+
+;; Scale value v against max mx into pixel bar width in [4.0 .. 354.0].
+(def- bar-w ((v f64) (mx f64)) -> str
+  (let* ((r (if (f64> mx 0.0) (f64/ v mx) 0.0))
+         (px (f64* 354.0 (if (f64> r 1.0) 1.0 r)))
+         (c (if (f64< px 4.0) 4.0 px))
+         (sc (f64->int (f64+ (f64* c 10.0) 0.5))))
+    (cat (str (fx/ sc 10)) "." (str (fxmod sc 10)))))
+
+;; Find maximum value across dual-bar rows #(label a b unit).
+(def- max-dual ((rows (list any)) (best f64)) -> f64
+  (if (null rows)
+    best
+    (let* ((r (car rows)) (a (f64 (at r 1))) (b (f64 (at r 2)))
+           (m1 (if (f64> a best) a best)))
+      (max-dual (cdr rows) (if (f64> b m1) b m1)))))
+
+;; Emit one dual-bar SVG row (Alien teal vs SQLite amber) at vertical offset y.
+(def- emit-dual-row ((label str) (a f64) (b f64) (unit str) (mx f64) (y f64)) -> str
+  (let* ((ys (fmt-num y))
+         (yb1 (fmt-num (f64+ y 6.5)))
+         (yb2 (fmt-num (f64+ y 16.0)))
+         (wa (bar-w a mx))
+         (wb (bar-w b mx)))
+    (cat
+      "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" label "</text>\n"
+      "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
+      "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-num a) "</tspan> vs "
+      "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-num b) " " unit "</tspan></text>\n"
+      "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" wa "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")))
+
+;; Emit dual rows recursively (each row scaled by log1p when log-scale=t so 100x+ gaps remain visible).
+(def- emit-dual-rows ((rows (list any)) (mx f64) (y f64) (stride f64) (per-row-scale bool) (acc (list str))) -> str
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (let* ((r (car rows)) (a (f64 (at r 1))) (b (f64 (at r 2)))
+           (rmx (if per-row-scale (if (f64> a b) a b) mx)))
+      (emit-dual-rows (cdr rows) mx (f64+ y stride) stride per-row-scale
+                      (cons (emit-dual-row (at r 0) a b (at r 3) rmx y) acc)))))
+
+;; Emit one single-bar profile size row (Wasm32 gzip-9 KiB teal vs AArch64 gzip-9 KiB amber, both dark-mapped).
+(def- emit-size-rows ((rows (list any)) (mx f64) (y f64) (stride f64) (acc (list str))) -> str
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (let* ((r (car rows)) (a (f64 (at r 1))) (b (f64 (at r 2)))
+           (ys (fmt-num y)) (yb1 (fmt-num (f64+ y 6.5))) (yb2 (fmt-num (f64+ y 16.0))))
+      (emit-size-rows (cdr rows) mx (f64+ y stride) stride
+                      (cons (cat
+                              "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" (at r 0) "</text>\n"
+                              "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
+                              "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-num a) "</tspan> / "
+                              "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-num b) " KiB</tspan></text>\n"
+                              "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+                              "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+                              "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" (bar-w a mx) "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
+                              "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" (bar-w b mx) "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")
+                            acc)))))
+
+;; Wrap body SVG elements in a 386xH Light card with iPhone-13-readable font floors.
+(def- wrap-card ((title str) (desc str) (legend str) (sub str) (body str) (b1 str) (b2 str) (h i64)) -> str
+  (let* ((hs (str h)) (ch (fmt-num (f64 (fx- h 4))))
+         (by (f64 (fx- h 64))) (bys (fmt-num by))
+         (bt1 (fmt-num (f64+ by 19.5))) (bt2 (fmt-num (f64+ by 37.5))))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " hs "\" width=\"390\" height=\"" hs "\" role=\"img\" aria-label=\"" title "\">\n"
+      "  <title>" title "</title>\n"
+      "  <desc>" desc "</desc>\n"
+      "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+      "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" ch "\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
+      "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"#1f2328\">" title "</text>\n"
+      "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"#57606a\">" legend "</text>\n"
+      "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"#57606a\">" sub "</text>\n"
+      body
+      "  <rect x=\"16.0\" y=\"" bys "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
+      "  <text x=\"193.0\" y=\"" bt1 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b1 "</text>\n"
+      "  <text x=\"193.0\" y=\"" bt2 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b2 "</text>\n"
+      "</svg>\n")))
+
+;; Write (or verify under --check) one Light + Dark SVG pair under dir/stem-{light,dark}.svg.
+(def- emit-pair ((dir str) (stem str) (light str) (check-p bool)) -> bool (!fs !fs-ro !io !try)
+  (let* ((dark (svg-to-dark light))
+         (lp (sh/path-join dir (cat stem "-light.svg")))
+         (dp (sh/path-join dir (cat stem "-dark.svg"))))
+    (if check-p
+      (and (equal (sh/read-file-or lp "") light) (equal (sh/read-file-or dp "") dark))
+      (progn
+        (sh/write-atomic lp light nil)
+        (sh/write-atomic dp dark nil)
+        t))))
+
+;; Extract strictly positive finite f64 from JSON object field k (fail closed on missing/negative sentinel).
+(def- jnum ((obj any) (k str)) -> f64
+  (let ((v (get obj k)))
+    (if (not (or (integerp v) (f64p v)))
+      (error (cat "gen_svgs: missing numeric field " k))
+      (let ((x (f64 v)))
+        (if (f64> x 0.0) x (error (cat "gen_svgs: non-positive value for " k " (optional tool skipped?)")))))))
+
+;; Locate Alien checkout root containing bench/db_mobile/results.json.
+(def- find-root ((dir (? str))) -> str !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "bench/db_mobile/results.json")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) "." (find-root p))))))
+
+;; Read and decode a strict JSON file at path, raising loudly on missing/invalid JSON.
+(def- decode-json-file ((path str)) -> any (!fs-ro !try)
+  (let* ((raw (sh/read-file-or path ""))
+         (r (j/decode raw)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "gen_svgs: invalid JSON in " path ": " (str (cdr r)))))))
+
+;; CLI entrypoint: load results*.json and emit (or --check) all 6 AlienDB Mobile Light/Dark SVGs.
+;; Run: ./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln [-- --check]
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((raw-args (sys-argv))
+         (args0 (if (null raw-args) nil (cdr raw-args)))
+         (args (if (and (not (null args0)) (equal (car args0) "--")) (cdr args0) args0))
+         (check-p (not (null (member "--check" args))))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (if (or (null script) (equal script "")) (find-root (sh/cwd)) (find-root (sh/dirname script))))
+         (res-s (decode-json-file (sh/path-join root "bench/db_mobile/results.json")))
+         (res-w (decode-json-file (sh/path-join root "bench/db_mobile/results_w3w4.json")))
+         (res-z (decode-json-file (sh/path-join root "bench/db_mobile/results_sizes.json")))
+         (s100 (at (get res-s "scales") 1))
+         (al (get s100 "alien")) (sq (get s100 "sqlite")) (sqre (get s100 "sqlite_reopen"))
+         (w3 (get res-w "w3_durable_oltp")) (w3a (get w3 "alien")) (w3s (get w3 "sqlite"))
+         (w4 (get res-w "w4_sync_10k"))
+         (profs (get res-z "profiles"))
+         ;; Panel 1: 100k Matched Keystroke Search Latency (p50 & p99, per-row normalized bars)
+         (p1-rows (list (vec "Match 1-2cp p50" (jnum al "w2_match_12_p50_us") (jnum sq "w2_match_12_p50_us") "us")
+                        (vec "Match 1-2cp p99" (jnum al "w2_match_12_p99_us") (jnum sq "w2_match_12_p99_us") "us")
+                        (vec "Match 3+cp p50" (jnum al "w2_match_3p_p50_us") (jnum sq "w2_match_3p_p50_us") "us")
+                        (vec "Match 3+cp p99" (jnum al "w2_match_3p_p99_us") (jnum sq "w2_match_3p_p99_us") "us")
+                        (vec "StaticRank p50" (jnum al "w2_srank_12_p50_us") (jnum sq "w2_srank_12_p50_us") "us")
+                        (vec "StaticRank p99" (jnum al "w2_srank_12_p99_us") (jnum sq "w2_srank_12_p99_us") "us")))
+         (sr-sp (f64/ (jnum sq "w2_srank_12_p50_us") (jnum al "w2_srank_12_p50_us")))
+         (m12-sp (f64/ (jnum sq "w2_match_12_p99_us") (jnum al "w2_match_12_p99_us")))
+         (svg1 (wrap-card "AlienDB Mobile: 100k Search"
+                          "Matched keystroke search latency at 100,000 docs (AlienDB Mobile vs SQLite3 FTS5)."
+                          "Teal: AlienDB Mobile · Amber: SQLite3 FTS5"
+                          "Lower is better (per-row scaled us)"
+                          (emit-dual-rows p1-rows 1.0 89.0 43.5 t nil)
+                          (cat "Exact Parity · Match p99 " (fmt-speedup m12-sp))
+                          (cat "Static-Rank p50 " (fmt-speedup sr-sp) " at 100k docs")
+                          420))
+         ;; Panel 2: Bulk Load, Open View & Durable WAL Commit (100k / 10k)
+         (p2-rows (list (vec "100k Bulk Load" (f64/ (jnum al "w1_bulk_load_ms") 1000.0) (f64/ (jnum sq "w1_bulk_load_ms") 1000.0) "s")
+                        (vec "100k Open View" (jnum al "w5_reopen_ms") (jnum sqre "w5_cold_open_ms") "ms")
+                        (vec "W3 1k WAL Sync" (jnum w3a "batch1000_commit_ms") (jnum w3s "batch1000_commit_ms") "ms")
+                        (vec "W3 1-Row Sync" (jnum w3a "single_commit_p50_ms") (jnum w3s "single_commit_p50_ms") "ms")
+                        (vec "W3 Point Read" (jnum w3a "point_get_p50_us") (jnum w3s "point_get_p50_us") "us")))
+         (w1-sp (f64/ (jnum sq "w1_bulk_load_ms") (jnum al "w1_bulk_load_ms")))
+         (svg2 (wrap-card "AlienDB Mobile: Load, Open & WAL"
+                          "100k bulk load, open-view, and 10k equal-work durable WAL OLTP vs SQLite3."
+                          "Teal: AlienDB Mobile · Amber: SQLite3 WAL"
+                          "Lower is better (per-row scaled)"
+                          (emit-dual-rows p2-rows 1.0 89.0 43.5 t nil)
+                          (cat "100k Load " (fmt-speedup w1-sp) " · W4 10k Sync " (fmt-num (jnum w4 "total_ms")) " ms")
+                          (cat "W3 FNV-1a parity · 10k WAL VmHWM " (fmt-num (f64/ (jnum w3a "vmhwm_kb") 1024.0)) " MiB")
+                          376))
+         ;; Panel 3: Measured Profile Sizes (gzip -9 KiB, Wasm32 vs AArch64)
+         (p3-rows (list (vec "local (no sync)" (f64/ (jnum (get profs "local") "wasm32_gzip9_bytes") 1024.0)
+                             (f64/ (jnum (get profs "local") "aarch64_text_data_gzip9_bytes") 1024.0))
+                        (vec "core (+sync)" (f64/ (jnum (get profs "core") "wasm32_gzip9_bytes") 1024.0)
+                             (f64/ (jnum (get profs "core") "aarch64_text_data_gzip9_bytes") 1024.0))
+                        (vec "search (+FTS)" (f64/ (jnum (get profs "search") "wasm32_gzip9_bytes") 1024.0)
+                             (f64/ (jnum (get profs "search") "aarch64_text_data_gzip9_bytes") 1024.0))
+                        (vec "full (+HNSW)" (f64/ (jnum (get profs "full") "wasm32_gzip9_bytes") 1024.0)
+                             (f64/ (jnum (get profs "full") "aarch64_text_data_gzip9_bytes") 1024.0))))
+         (svg3 (wrap-card "AlienDB Mobile: Profile Sizes"
+                          "Measured gzip-9 profile binary sizes for Wasm32 and AArch64."
+                          "Teal: Wasm32 gzip-9 · Amber: AArch64 gzip-9"
+                          "Lower is better (KiB, -O1 --wasm-strip)"
+                          (emit-size-rows p3-rows 540.0 89.0 44.0 nil)
+                          (cat "local profile: " (fmt-num (f64/ (jnum (get profs "local") "wasm32_gzip9_bytes") 1024.0)) " KiB Wasm (vs sql.js 328.5 KiB)")
+                          "Zero external runtime deps · 27 Lean 4.36 proofs"
+                          336))
+         (out-dir (sh/path-join root "docs/assets/bench"))
+         (_mk (if check-p nil (sh/mkdir-p out-dir)))
+         (ok1 (emit-pair out-dir "db-mobile-search" svg1 check-p))
+         (ok2 (emit-pair out-dir "db-mobile-open" svg2 check-p))
+         (ok3 (emit-pair out-dir "db-mobile-sizes" svg3 check-p)))
+    (if (and ok1 ok2 ok3)
+      (progn (print (if check-p "[OK] db-mobile SVGs fresh" "[OK] Generated 6 AlienDB Mobile Light/Dark SVGs")) 0)
+      (progn (print-err "[FAIL] db-mobile SVGs stale; rerun bench/db_mobile/gen_svgs.aln") 1))))

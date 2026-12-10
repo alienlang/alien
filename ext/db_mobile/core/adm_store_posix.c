@@ -123,6 +123,12 @@ static bool check_io_span(uint64_t off, size_t len) {
     return true;
 }
 
+#ifdef ADM_TEST_FAULT_INJECT
+typedef ssize_t (*AdmTestPwriteHookFn)(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
+                                       int *out_errno);
+AdmTestPwriteHookFn g_adm_test_pwrite_hook = NULL;
+#endif
+
 static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
                       int *out_err) {
     if (!check_io_span(off, len)) {
@@ -140,7 +146,23 @@ static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *
     }
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        ssize_t n;
+#ifdef ADM_TEST_FAULT_INJECT
+        if (g_adm_test_pwrite_hook != NULL) {
+            int herr = 0;
+            n = g_adm_test_pwrite_hook(fd, name, buf + done, len - done, off + (uint64_t)done, &herr);
+            if (n < 0) {
+                errno = (herr != 0) ? herr : EIO;
+            } else if ((size_t)n > len - done) {
+                errno = EIO;
+                n = -1;
+            }
+        } else {
+            n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        }
+#else
+        n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -371,6 +393,12 @@ AdmStatus adm_store_init(AdmStore *store, const char *root_path, const char *con
         memcpy(store->container_path, container_path, clen + 1u);
         while (clen > 1u && store->container_path[clen - 1u] == '/') {
             store->container_path[--clen] = '\0';
+        }
+        /* Reject root_path outside container_path (strict component-boundary prefix check). */
+        if (clen > rlen || strncmp(store->root_path, store->container_path, clen) != 0 ||
+            (clen > 1u && store->root_path[clen] != '\0' && store->root_path[clen] != '/')) {
+            memset(store, 0, sizeof(*store));
+            return ADM_ERR_BAD_ARG;
         }
     }
     if (pthread_mutex_init(&store->mu, NULL) != 0) {
@@ -1527,18 +1555,14 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
     if (cont[0] != '\0') {
         size_t clen = strlen(cont);
         if (strncmp(root, cont, clen) == 0 && (root[clen] == '\0' || root[clen] == '/')) {
-            int base_fd = (cont[0] == '/')
-                ? open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                : open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (base_fd < 0) {
-                return ADM_ERR_PERSIST_FAILED;
-            }
-            AdmStatus cst = walk_components_nofollow(base_fd, (cont[0] == '/') ? cont + 1 : cont, false, &cur_fd);
-            if (cst != ADM_OK) {
-                if (cst == ADM_ERR_NOT_FOUND && create_missing) {
-                    return ADM_ERR_PERSIST_FAILED;
+            /* OS app containers on Apple (/var -> /private/var, /tmp -> /private/tmp) and Android (/data/data)
+             * traverse OS-owned symlinks; resolve container_path itself, then walk every component below with O_NOFOLLOW. */
+            cur_fd = open(cont, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (cur_fd < 0) {
+                if (errno == ENOENT) {
+                    return create_missing ? ADM_ERR_PERSIST_FAILED : ADM_ERR_NOT_FOUND;
                 }
-                return cst;
+                return ADM_ERR_PERSIST_FAILED;
             }
             rel = root + clen;
         }

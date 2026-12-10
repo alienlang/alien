@@ -654,7 +654,7 @@ class AlienDB private constructor(
         outBytes[0]
     }
 
-    /** Return the compiled engine profile level (1=core, 2=search, 3=full). */
+    /** Return the compiled engine profile level (0=local, 1=core, 2=search, 3=full; -1 on invalid shell). */
     suspend fun profileLevel(): Int = runOnDbThread {
         val shell = ensureShellLocked()
         AlienDBNative.nativeProfileLevel(shell)

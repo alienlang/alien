@@ -25,6 +25,7 @@ import {
   OP,
   PROFILE_CORE,
   PROFILE_FULL,
+  PROFILE_LOCAL,
   PROFILE_SEARCH,
   assertI61,
   assertU60,
