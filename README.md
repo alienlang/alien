@@ -60,8 +60,8 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     </td>
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
-      • A pure, deterministic Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.62x</strong> Go Wasm on 6.5k entities, <strong>21.1x</strong> smaller Wasm than Go, <strong>3.36 ms</strong> live edits, <strong>30</strong> public Lean proofs.
+      • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
+      • <strong>1.12x</strong> Go Wasm on 6.5k entities, <strong>20.5x</strong> smaller Wasm than Go, <strong>2.14 ms</strong> live edits, <strong>40</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -586,7 +586,7 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 }
 ```
 
-**Deep links:** [User Guide](docs/ALIEN-GAMES-GUIDE.md) · [Architecture & Design](docs/ALIEN-GAMES-DESIGN.md) · [Live 5-Game Showcase](https://alienlang.github.io/alien/games/) · [Benchmarks (`G1`-`G4`)](bench/games/results.json) · [Lean 4 Proofs](bench/verify/game/GameProofs.lean)
+**Deep links:** [User Guide](docs/ALIEN-GAMES-GUIDE.md) · [Architecture & Design](docs/ALIEN-GAMES-DESIGN.md) · [Live 7-Game 2D & 3D Showcase](https://alienlang.github.io/alien/games/) · [Benchmarks (`G1`-`G4`)](bench/games/results.json) · [Lean 4 Proofs](bench/verify/game/GameProofs.lean)
 
 ---
 
@@ -943,7 +943,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 165 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 168 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -958,9 +958,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **391 KiB** (**152 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import **287.4 KiB** gzip Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB`, `Inspector`), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
 - **Formally verified & hardened:**
-  - **2,531 public (2,901 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,613 public (3,020 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **2,017** public decision-kernel, wrapper, protocol state-machine, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**322** public / **381** total), AlienNet, and the Whole-OS layer
+  - **2,099** public decision-kernel, wrapper, protocol state-machine, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**322** public / **381** total), AlienNet & Wireless, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer
@@ -1128,7 +1128,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, and WebRTC-parity voice stack.
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `43.6 KiB` gz9 live compiler (`3.36 ms` p50 hot-reload), `21.1x` smaller Wasm than Go, `30` public Lean proofs, and [Live 5-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `44.4 KiB` gz9 live compiler (`2.14 ms` p50 hot-reload), `20.5x` smaller Wasm than Go, `40` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 77 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS 2D Grid/scroll/transforms/filters, Async JS-DOM + `CAP_CANVAS` 2D, OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `507 KiB` cold Wasm32, and 683 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.

@@ -2054,7 +2054,7 @@ func xaBeX64LvRwSetcc(_ ins: Any?, _ rem: Any?, _ o0: Any?, _ out: Any?, _ outLi
 /// True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 private func xaBeX64LvMovOvwP(_ o0: Any?, _ o0Op: Any?, _ r: Any?) -> Any? {
     switch o0Op {
-    case 2, 14, 38, 135, 143, 40, 42, 44, 120, 148, 187, 56, 69, 77, 78, 139, 189:
+    case 2, 14, 38, 135, 143, 40, 42, 44, 120, 148, 187, 56, 69, 77, 189:
         return nth(1, o0) == r
     case 145:
         return nth(2, o0) == r
@@ -2225,8 +2225,14 @@ func xaBeX64LvRwMovSubst(_ o0: Any?, _ o0Op: Any?, _ r: Any?, _ s: Any?, _ rDead
         } else {
             return nil
         }
-    case 56, 69, 78, 189, 139:
+    case 56, 69, 189:
         if (nth(2, o0) == r && (rDeadP != nil || nth(1, o0) == r)) {
+            return [o0Op, nth(1, o0), s]
+        } else {
+            return nil
+        }
+    case 78, 139:
+        if (rDeadP != nil && nth(2, o0) == r && !(nth(1, o0) == r)) {
             return [o0Op, nth(1, o0), s]
         } else {
             return nil

@@ -267,16 +267,31 @@
                      (progn (print "[OK] ns_parity (a64-neon): 0-ULP bit-exact vs x86-64 C11 across 16/32/48 kHz") 0)
                      (progn (print-err (cat "[FAIL] a64 ns mismatch:\ngot:\n" (s/trim (at ra 1)) "\nwant:\n" ref)) 1))))))))))))
 
+;; Verify out-of-range `level-def` values are rejected by `w8-ns-program` rather than building invalid programs.
+(def- check-invalid-level-def () -> i64 (!io !try)
+  (let* ((r-lo (xa-try (lambda () (nns/w8-ns-program 16000 -1 t))))
+         (r-hi (xa-try (lambda () (nns/w8-ns-program 16000 4 t))))
+         (r-0 (xa-try (lambda () (nns/w8-ns-program 16000 0 t))))
+         (r-3 (xa-try (lambda () (nns/w8-ns-program 16000 3 t)))))
+    (if (and (eq (at r-lo 0) 'err) (eq (at r-hi 0) 'err) (not (eq (at r-0 0) 'err)) (not (eq (at r-3 0) 'err)))
+      0
+      (progn (print-err "[FAIL] ns_parity_test: w8-ns-program level-def range is not exactly 0..3") 1))))
+
 ;; Main entry point.
-(def main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")))
-    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-      (progn (print "[SKIP] ns_parity_test: clang/clang++ not found") 0)
-      (let* ((tdir (sh/mktemp-dir "adsp_ns_par"))
-             (c16 (sh/path-join tdir "n16.c")) (c32 (sh/path-join tdir "n32.c")) (c48 (sh/path-join tdir "n48.c"))
-             (_ (emit-ns-c11 16000 c16)) (_ (emit-ns-c11 32000 c32)) (_ (emit-ns-c11 48000 c48))
-             (c-files (list c16 c32 c48))
-             (r1 (run-webrtc-ns-parity cxx cc (find-webrtc) tdir c-files))
-             (r2 (run-ns-a64-parity cc tdir c-files))
-             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
-        (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((r0 (check-invalid-level-def))
+        (cc (sh/which "clang"))
+        (cxx (sh/which "clang++")))
+    (cond
+      ((not (fx= r0 0)) 1)
+      ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+       (progn (print "[SKIP] ns_parity_test: clang/clang++ not found") 0))
+      (t
+       (let* ((tdir (sh/mktemp-dir "adsp_ns_par"))
+              (c16 (sh/path-join tdir "n16.c")) (c32 (sh/path-join tdir "n32.c")) (c48 (sh/path-join tdir "n48.c"))
+              (_ (emit-ns-c11 16000 c16)) (_ (emit-ns-c11 32000 c32)) (_ (emit-ns-c11 48000 c48))
+              (c-files (list c16 c32 c48))
+              (r1 (run-webrtc-ns-parity cxx cc (find-webrtc) tdir c-files))
+              (r2 (run-ns-a64-parity cc tdir c-files))
+              (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
+         (if (and (fx= r1 0) (fx= r2 0)) 0 1))))))

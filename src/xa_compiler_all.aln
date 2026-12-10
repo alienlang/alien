@@ -192439,10 +192439,10 @@ gG U2 ^ !gG0 xA8w
              (t (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1))))))
         ((or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143))
          (let ((rd (nth 1 x)) (b (nth 2 x)) (d (nth 3 x)))
-           (if (or (fx= rd 4) (fx= rd 5) (and (fx= b 5) (fx>= d (fx- off 7)) (fx<= d (fx+ off 7))))
+           (if (or (fx= rd 4) (fx= rd 5) (fx= b 4) (and (fx= b 5) (fx>= d (fx- off 7)) (fx<= d (fx+ off 7))))
              nil
              (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1)))))
-        ((and (fx= op 14) (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 5)))
+        ((and (fx= op 14) (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 5)) (not (fx= (nth 2 x) 4)))
          (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1)))
         ((case op
            ((1 4 15 16 56 163 11 12 23 24 25 26 27 31 32 33 34 35 36)
@@ -192488,12 +192488,15 @@ gG U2 ^ !gG0 xA8w
     ((case op ((11 12 23 24 25 26 27 31 32 33 34 35 36) (not (fx= (nth 1 ins) 5))) (else nil)) ks)
     (t nil)))
 
-;; True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`).
+;; True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`).
 (def- xa-be-x64-up-esc-rbp-p (xs)
-  (cond
-    ((null xs) nil)
-    ((let ((x (car xs))) (and (fx= (car x) 14) (fx= (nth 2 x) 5))) t)
-    (t (xa-be-x64-up-esc-rbp-p (cdr xs)))))
+  (if (null xs) nil
+    (let* ((x (car xs)) (op (car x)))
+      (if (or (and (fx= op 14) (or (fx= (nth 2 x) 5) (fx= (nth 2 x) 4)))
+              (and (fx= op 148) (or (fx= (nth 2 x) 5) (fx= (nth 3 x) 5) (fx= (nth 2 x) 4)))
+              (and (fx= op 1) (or (and (fx= (nth 2 x) 5) (not (fx= (nth 1 x) 4)))
+                                  (and (fx= (nth 2 x) 4) (not (fx= (nth 1 x) 5))))))
+        t (xa-be-x64-up-esc-rbp-p (cdr xs))))))
 
 ;; Final single-pass microarch cleanup: dead `[rbp+off]` stores, dup const slots, store->load forward, copy-chain break,
 ;; branch-over-jmp inversion, fallthrough jmp deletion, and `cmp`/`test`+`jcc` macro-fusion adjacency.
@@ -192617,11 +192620,19 @@ gG U2 ^ !gG0 xA8w
                 (cons (list 7 (nth 3 m)) (cons (nth 2 m) (cons (list 0 ulbl) stubs)))))))
         (xa-be-x64-ovf-walk (cdr xs) lt-m call-arity-m ret-mask pfx nx (cons ins acc) stubs)))))
 
+;; True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`.
+(def- xa-be-x64-ovf-has-mv-p (xs)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (or (and (fx= op 71) (or (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224)))
+              (and (fx= op 70) (fx= (nth 2 ins) 224)))
+        t (xa-be-x64-ovf-has-mv-p (cdr xs))))))
+
 ;; Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
 ;; in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 (def xa-be-x64-ovf-undo (ir call-arity-m mv-ret-p)
   (if (or (null ir) (not (fx= (car (car ir)) 0)) (not (stringp (nth 1 (car ir)))) (not (xa-be-x64-ovf-has-jo-p ir))) ir
-    (let ((rm (if (or mv-ret-p (xa-be-x64-ir-reads-mv-p ir)) 61759 61497)))
+    (let ((rm (if (or mv-ret-p (xa-be-x64-ovf-has-mv-p ir)) 61759 61497)))
       (xa-be-x64-ovf-walk ir (xa-be-x64-pp-lbl-tails ir (map)) call-arity-m rm (cat ".Lovf_" (nth 1 (car ir)) "_") 0 nil nil))))
 
 ;; Run final microarchitectural polish over a compiled x86-64 function IR (guarded or raw).
@@ -196866,7 +196877,7 @@ gG U2 ^ !gG0 xA8w
 ;; True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 (def- xa-be-x64-lv-mov-ovw-p (o0 o0-op r)
   (case o0-op
-    ((2 14 38 135 143 40 42 44 120 148 187 56 69 77 78 139 189) (fx= (nth 1 o0) r))
+    ((2 14 38 135 143 40 42 44 120 148 187 56 69 77 189) (fx= (nth 1 o0) r))
     (145 (fx= (nth 2 o0) r))
     (else nil)))
 
@@ -196958,10 +196969,11 @@ gG U2 ^ !gG0 xA8w
      (if (and r-dead-p (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r)))
        (list o0-op (nth 1 o0) s)
        nil))
-    ((56 69 78 189 139)
+    ((56 69 189)
      (if (and (fx= (nth 2 o0) r) (or r-dead-p (fx= (nth 1 o0) r)))
        (list o0-op (nth 1 o0) s)
        nil))
+    ((78 139) (if (and r-dead-p (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r))) (list o0-op (nth 1 o0) s) nil))
     (77 (if (and (fx= (nth 2 o0) r) (or r-dead-p (fx= (nth 1 o0) r)))
           (list 77 (nth 1 o0) s (nth 3 o0))
           nil))

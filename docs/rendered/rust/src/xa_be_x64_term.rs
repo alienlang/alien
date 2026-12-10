@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4386,12 +4386,19 @@ fn xa_be_x64_up_dead_rbp_st_p(off: Val, xs: Val, fuel: i64) -> Val {
             let rd = nth(1, x);
             let b = nth(2, x);
             let d = nth(3, x);
-            if ((rd == 4) || (rd == 5) || ((b == 5) && (d >= al_wrap((off - 7))) && (d <= al_wrap((off + 7))))) {
+            if ((rd == 4) ||
+                (rd == 5) ||
+                (b == 4) ||
+                ((b == 5) && (d >= al_wrap((off - 7))) && (d <= al_wrap((off + 7))))) {
                 None
             } else {
                 xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
             }
-        } else if ((op == 14) && (!(nth(1, x) == 4)) && (!(nth(1, x) == 5)) && (!(nth(2, x) == 5))) {
+        } else if ((op == 14) &&
+            (!(nth(1, x) == 4)) &&
+            (!(nth(1, x) == 5)) &&
+            (!(nth(2, x) == 5)) &&
+            (!(nth(2, x) == 4))) {
             xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
         } else if al_truthy(&({
             match op {
@@ -4523,18 +4530,22 @@ fn xa_be_x64_up_next_ks(ins: Val, op: Val, smin: Val, ks: Val, acc: Val) -> Val 
     }
 }
 
-/// True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`).
+/// True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`).
 // local
 fn xa_be_x64_up_esc_rbp_p(xs: Val) -> Val {
     if xs.is_none() {
         None
-    } else if al_truthy(&({
-        let x = head(xs);
-        ((head(x) == 14) && (nth(2, x) == 5))
-    })) {
-        true
     } else {
-        xa_be_x64_up_esc_rbp_p(tail(xs))
+        let x = head(xs);
+        let op = head(x);
+        if (((op == 14) && ((nth(2, x) == 5) || (nth(2, x) == 4))) ||
+            ((op == 148) && ((nth(2, x) == 5) || (nth(3, x) == 5) || (nth(2, x) == 4))) ||
+            ((op == 1) &&
+                (((nth(2, x) == 5) && (!(nth(1, x) == 4))) || ((nth(2, x) == 4) && (!(nth(1, x) == 5)))))) {
+            true
+        } else {
+            xa_be_x64_up_esc_rbp_p(tail(xs))
+        }
     }
 }
 
@@ -4840,6 +4851,23 @@ fn xa_be_x64_ovf_walk(xs: Val, lt_m: Val, call_arity_m: Val, ret_mask: Val, pfx:
     }
 }
 
+/// True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`.
+// local
+fn xa_be_x64_ovf_has_mv_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 71) && ((nth(1, ins) == 216) || (nth(1, ins) == 224))) ||
+            ((op == 70) && (nth(2, ins) == 224))) {
+            true
+        } else {
+            xa_be_x64_ovf_has_mv_p(tail(xs))
+        }
+    }
+}
+
 /// Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
 /// in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 pub fn xa_be_x64_ovf_undo(ir: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
@@ -4849,7 +4877,7 @@ pub fn xa_be_x64_ovf_undo(ir: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
         (!al_truthy(&(xa_be_x64_ovf_has_jo_p(ir))))) {
         ir
     } else {
-        let rm = if (al_truthy(&(mv_ret_p)) || al_truthy(&(xa_be_x64_ir_reads_mv_p(ir)))) {
+        let rm = if (al_truthy(&(mv_ret_p)) || al_truthy(&(xa_be_x64_ovf_has_mv_p(ir)))) {
             61759
         } else {
             61497

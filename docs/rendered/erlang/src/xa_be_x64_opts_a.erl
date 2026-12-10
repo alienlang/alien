@@ -2253,7 +2253,7 @@ xa_be_x64_lv_rw_setcc(Ins, Rem, O0, Out, OutLives, LblToBid, LiveInM, CallArityM
 % local
 xa_be_x64_lv_mov_ovw_p(O0, O0Op, R) ->
     case O0Op of
-        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 120; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 139; AlCase_1 =:= 189 -> (al_nth(1, O0) =:= R);
+        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 120; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 189 -> (al_nth(1, O0) =:= R);
         145 -> (al_nth(2, O0) =:= R);
         _ -> nil
     end.
@@ -2483,7 +2483,11 @@ xa_be_x64_lv_rw_mov_subst(O0, O0Op, R, S, RDeadP) ->
             true -> [O0Op, al_nth(1, O0), S];
             false -> nil
         end;
-        AlCase_8 when AlCase_8 =:= 56; AlCase_8 =:= 69; AlCase_8 =:= 78; AlCase_8 =:= 189; AlCase_8 =:= 139 -> case ((al_nth(2, O0) =:= R) andalso (al_truthy(RDeadP) orelse (al_nth(1, O0) =:= R))) of
+        AlCase_8 when AlCase_8 =:= 56; AlCase_8 =:= 69; AlCase_8 =:= 189 -> case ((al_nth(2, O0) =:= R) andalso (al_truthy(RDeadP) orelse (al_nth(1, O0) =:= R))) of
+            true -> [O0Op, al_nth(1, O0), S];
+            false -> nil
+        end;
+        AlCase_9 when AlCase_9 =:= 78; AlCase_9 =:= 139 -> case (al_truthy(RDeadP) andalso (al_nth(2, O0) =:= R) andalso (not (al_nth(1, O0) =:= R))) of
             true -> [O0Op, al_nth(1, O0), S];
             false -> nil
         end;
@@ -2503,15 +2507,15 @@ xa_be_x64_lv_rw_mov_subst(O0, O0Op, R, S, RDeadP) ->
             true -> [17, al_nth(1, O0), S];
             false -> nil
         end;
-        AlCase_9 when AlCase_9 =:= 71; AlCase_9 =:= 79; AlCase_9 =:= 92 -> case (al_truthy(RDeadP) andalso (al_nth(2, O0) =:= R)) of
+        AlCase_10 when AlCase_10 =:= 71; AlCase_10 =:= 79; AlCase_10 =:= 92 -> case (al_truthy(RDeadP) andalso (al_nth(2, O0) =:= R)) of
             true -> [O0Op, al_nth(1, O0), S];
             false -> nil
         end;
-        AlCase_10 when AlCase_10 =:= 81; AlCase_10 =:= 95; AlCase_10 =:= 97; AlCase_10 =:= 106; AlCase_10 =:= 111; AlCase_10 =:= 114; AlCase_10 =:= 121; AlCase_10 =:= 126; AlCase_10 =:= 127; AlCase_10 =:= 134; AlCase_10 =:= 171 -> case (al_truthy(RDeadP) andalso (al_nth(2, O0) =:= R)) of
+        AlCase_11 when AlCase_11 =:= 81; AlCase_11 =:= 95; AlCase_11 =:= 97; AlCase_11 =:= 106; AlCase_11 =:= 111; AlCase_11 =:= 114; AlCase_11 =:= 121; AlCase_11 =:= 126; AlCase_11 =:= 127; AlCase_11 =:= 134; AlCase_11 =:= 171 -> case (al_truthy(RDeadP) andalso (al_nth(2, O0) =:= R)) of
             true -> [O0Op, al_nth(1, O0), S, al_nth(3, O0)];
             false -> nil
         end;
-        AlCase_11 when AlCase_11 =:= 96; AlCase_11 =:= 98; AlCase_11 =:= 107; AlCase_11 =:= 115; AlCase_11 =:= 122; AlCase_11 =:= 128; AlCase_11 =:= 151 -> case (al_truthy(RDeadP) andalso (al_nth(1, O0) =:= R)) of
+        AlCase_12 when AlCase_12 =:= 96; AlCase_12 =:= 98; AlCase_12 =:= 107; AlCase_12 =:= 115; AlCase_12 =:= 122; AlCase_12 =:= 128; AlCase_12 =:= 151 -> case (al_truthy(RDeadP) andalso (al_nth(1, O0) =:= R)) of
             true -> [O0Op, S, al_nth(2, O0), al_nth(3, O0)];
             false -> nil
         end;
