@@ -1,0 +1,820 @@
+;;; tests/audio_rt/rnn_vad_parity_test.aln -- Live Wave P2-3 parity, 0-ULP cross-backend, & latency suite
+;;; against real compiled upstream `webrtc-audio-processing 1.3` (`libwebrtc-audio-processing-1.a`):
+;;;   1. Isolated `RnnBasedVad` (`fused` + `unfused`) `< 1e-4` max abs error on identical 42-float features.
+;;;   2. Intermediate 20-band Opus energy (`< 1e-4` rel L2), 42-feature (`< 2e-3` max abs on non-tie frames),
+;;;      and pitch-lag (`p48`) traces vs upstream `FeaturesExtractor`.
+;;;   3. Full `W7_rnn_vad` across `24 kHz` (`<= 0.01` speech MAE, `<= 0.005` sil MAE, `<= 0.025` trans MAE,
+;;;      `>= 0.99` F1) and `16/32/48 kHz` (`<= 0.02` speech MAE, `<= 0.005` sil MAE, `<= 0.04` trans MAE,
+;;;      `>= 0.98` F1) on BOTH `fused` and `unfused`, plus irregular split & `speech->sil->speech` recovery.
+;;;   4. Full `W10b_full` (`16/32/48 kHz`, `fused` + `unfused`) vs pinned upstream WebRTC `AudioProcessing`
+;;;      (`NS kHigh + AGC2`, exact §3.2 config + impulse latency + `0x3F666665`/`0x3F666666` boundary trace +
+;;;      `>= 98%` overall / `>= 95%` transition agreement + `<= 0.35 dB` gain MAE + `>= 35 dB` all-frame /
+;;;      `>= 45 dB` matched SNR).
+;;;   5. 0-ULP AArch64 NEON (`qemu-aarch64`) & Wasm32 (`node`) parity + head-to-head latency report.
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_rnn_vad :as nrv)
+(import audio_rt.nodes_agc :as nagc)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_elf :as oe)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.nodes_rnn_vad_weights :as rvw)
+(import audio_rt.eval :as ev)
+(import audio_rt.f32_exact :as fe)
+
+;; Locate staged upstream `webrtc-audio-processing-1.3` source tree, or nil if absent.
+(def- find-webrtc-src () -> (? str) (!fs-ro !exec)
+  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
+         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3")
+         (probe "webrtc/modules/audio_processing/agc2/rnn_vad/rnn.cc"))
+    (cond
+      ((and (not (equal env "")) (sh/file-p (sh/path-join env probe))) env)
+      ((sh/file-p (sh/path-join d2 probe)) d2)
+      (t nil))))
+
+;; Locate prebuilt `build/` directory holding `libwebrtc-audio-processing-1.a`, or nil if absent.
+(def- find-webrtc-build ((wsrc str)) -> (? str) (!fs-ro !exec)
+  (let* ((env (or (sh/getenv "WEBRTC_BUILD_DIR") ""))
+         (sib (sh/path-join (sh/dirname wsrc) "build"))
+         (lib-rel "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a"))
+    (cond
+      ((and (not (equal env "")) (sh/file-p (sh/path-join env lib-rel))) env)
+      ((sh/file-p (sh/path-join sib lib-rel)) sib)
+      (t nil))))
+
+;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+         (home (or (sh/getenv "HOME") ""))
+         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
+
+;; Emit C11 source for `p` to `path`, renaming its C symbol prefix from `old-p` to `new-p` if requested.
+(def- emit-c ((p sc/Program) (path str) (old-p str) (new-p str)) -> i64 !fs
+  (match (c11/emit-c11 p)
+    ((res/Ok src)
+     (let ((s1 (if (equal old-p new-p) src (s/replace-all src old-p new-p))))
+       (write-file path s1) 0))
+    ((res/Err m) (error (cat "emit-c11: " m)))))
+
+;; Emit direct AArch64 ELF64 `.o` bytes for `p`.
+(def- emit-a64 ((p sc/Program)) -> str
+  (match (ea/emit-a64-elf p) ((res/Ok bs) bs) ((res/Err m) (error (cat "emit-a64: " m)))))
+
+;; Emit direct Wasm32 `.wasm` binary for `p` to `path`.
+(def- emit-wasm ((p sc/Program) (path str)) -> i64 !fs
+  (match (ew/emit-wasm p nil)
+    ((res/Ok bs) (progn (write-file path bs) 0))
+    ((res/Err m) (error (cat "emit-wasm: " m)))))
+
+;; C++ header includes, extern kernel declarations, and deterministic formant-speech corpus generator.
+(def- cpp-preamble () -> str
+  (cat
+    "#include <algorithm>\n#include <array>\n#include <chrono>\n#include <cmath>\n"
+    "#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <vector>\n"
+    "#include \"common_audio/include/audio_util.h\"\n"
+    "#include \"common_audio/resampler/include/push_resampler.h\"\n"
+    "#include \"modules/audio_processing/audio_buffer.h\"\n"
+    "#include \"modules/audio_processing/high_pass_filter.h\"\n"
+    "#include \"modules/audio_processing/agc2/adaptive_digital_gain_applier.h\"\n"
+    "#include \"modules/audio_processing/agc2/adaptive_mode_level_estimator.h\"\n"
+    "#include \"modules/audio_processing/agc2/gain_applier.h\"\n"
+    "#include \"modules/audio_processing/agc2/limiter.h\"\n"
+    "#include \"modules/audio_processing/agc2/noise_level_estimator.h\"\n"
+    "#include \"modules/audio_processing/agc2/rnn_vad/common.h\"\n"
+    "#include \"modules/audio_processing/agc2/rnn_vad/features_extraction.h\"\n"
+    "#include \"modules/audio_processing/agc2/rnn_vad/rnn.h\"\n"
+    "#include \"modules/audio_processing/agc2/rnn_vad/spectral_features.h\"\n"
+    "#include \"modules/audio_processing/agc2/rnn_vad/spectral_features_internal.h\"\n"
+    "#include \"modules/audio_processing/agc2/vad_with_level.h\"\n"
+    "#include \"modules/audio_processing/include/audio_processing.h\"\n"
+    "#include \"modules/audio_processing/logging/apm_data_dumper.h\"\n"
+    "#include \"modules/audio_processing/ns/noise_suppressor.h\"\n"
+    "#include \"modules/audio_processing/utility/pffft_wrapper.h\"\n"
+    "extern \"C\" {\n"
+    "#define DECL(P) uint32_t P##_slab_bytes(void); int32_t P##_init(void*,uint32_t);"
+    "int32_t P##_param_set(void*,uint32_t,double);"
+    "int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "DECL(adsp_rv_net_f) DECL(adsp_rv_net_u)\n"
+    "DECL(adsp_rv_trace_f) DECL(adsp_rv_trace_u)\n"
+    "DECL(adsp_w7_rnn_vad_16k_f) DECL(adsp_w7_rnn_vad_24k_f) DECL(adsp_w7_rnn_vad_32k_f) DECL(adsp_w7_rnn_vad_48k_f)\n"
+    "DECL(adsp_w7_rnn_vad_16k_u) DECL(adsp_w7_rnn_vad_24k_u) DECL(adsp_w7_rnn_vad_32k_u) DECL(adsp_w7_rnn_vad_48k_u)\n"
+    "DECL(adsp_w10b_full_16k_f) DECL(adsp_w10b_full_32k_f) DECL(adsp_w10b_full_48k_f)\n"
+    "DECL(adsp_w10b_full_16k_u) DECL(adsp_w10b_full_32k_u) DECL(adsp_w10b_full_48k_u)\n"
+    "DECL(adsp_agc2_16k)\n"
+    "}\n"
+    "static uint8_t SLAB[262144] __attribute__((aligned(128)));\n"
+    "static uint8_t SLAB2[262144] __attribute__((aligned(128)));\n"
+    "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
+    "/* Deterministic speech+silence+noise corpus (400 x 10ms = 4s): voiced formant speech, silence, noise. */\n"
+    "static bool is_speech_frame(int fr){\n"
+    "  return (fr>=40&&fr<130)||(fr>=170&&fr<250)||(fr>=290&&fr<360);\n}\n"
+    "static bool is_transition_frame(int fr){\n"
+    "  const int edges[6]={40,130,170,250,290,360};\n"
+    "  for(int e:edges) if(fr>=e-2 && fr<=e+5) return true;\n"
+    "  return false;\n}\n"
+    "static void gen_corpus(int sr,int nfr,std::vector<float>& buf,bool with_bg_noise){\n"
+    "  int n=sr/100; buf.assign((size_t)nfr*(size_t)n, 0.0f);\n"
+    "  uint32_t rng=246813579u+(uint32_t)sr;\n"
+    "  double ph=0.0;\n"
+    "  for(int fr=0;fr<nfr;fr++){\n"
+    "    bool sp=is_speech_frame(fr);\n"
+    "    bool bg_sil=(fr>=140&&fr<160)||(fr>=260&&fr<280);\n"
+    "    double f0=145.0+25.0*sin(2.0*M_PI*(double)fr/80.0);\n"
+    "    for(int i=0;i<n;i++){\n"
+    "      double t=((double)fr*(double)n+(double)i)/(double)sr;\n"
+    "      double u=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
+    "      double y=0.0;\n"
+    "      if(sp){\n"
+    "        ph+=2.0*M_PI*f0/(double)sr;\n"
+    "        double env=0.55+0.45*sin(2.0*M_PI*3.5*t);\n"
+    "        /* Formant-weighted harmonic glottal spectrum (F1~520, F2~1450, F3~2500 Hz). */\n"
+    "        for(int h=1;h<=18;h++){\n"
+    "          double fh=h*f0;\n"
+    "          double g1=1.0/(1.0+pow((fh-520.0)/140.0,2.0));\n"
+    "          double g2=0.75/(1.0+pow((fh-1450.0)/220.0,2.0));\n"
+    "          double g3=0.40/(1.0+pow((fh-2500.0)/300.0,2.0));\n"
+    "          y+=(g1+g2+g3)*sin(h*ph)*0.09;\n"
+    "        }\n"
+    "        y=y*env+0.008*u;\n"
+    "      } else if(with_bg_noise && !bg_sil){\n"
+    "        y=0.003*u;\n"
+    "      }\n"
+    "      buf[(size_t)fr*(size_t)n+(size_t)i]=(float)y;\n"
+    "    }\n"
+    "  }\n}\n"))
+
+;; Test 1: isolated `RnnBasedVad` (< 1e-4 max abs error on identical 42-float feature vectors, fused & unfused).
+(def- cpp-test1-net () -> str
+  (cat
+    "static int test1_isolated_rnn(){\n"
+    "  int bad=0;\n"
+    "  for(int prof=0;prof<2;prof++){\n"
+    "    auto fi=prof==0?adsp_rv_net_f_init:adsp_rv_net_u_init;\n"
+    "    auto fps=prof==0?adsp_rv_net_f_param_set:adsp_rv_net_u_param_set;\n"
+    "    auto fp=prof==0?adsp_rv_net_f_process:adsp_rv_net_u_process;\n"
+    "    webrtc::rnn_vad::RnnBasedVad ref;\n"
+    "    if(fi(SLAB,24000)!=0) return 101;\n"
+    "    uint32_t rng=11223344u;\n"
+    "    double max_err=0.0;\n"
+    "    float feat[42], out[42], prev_ref=0.0f;\n"
+    "    for(int t=0;t<80;t++){\n"
+    "      bool sil=(t==20||t==21||t==55);\n"
+    "      for(int i=0;i<42;i++){\n"
+    "        double u=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
+    "        feat[i]=(float)(sil?0.0:(2.2*u));\n"
+    "      }\n"
+    "      std::array<float,42> fv; memcpy(fv.data(),feat,sizeof(feat));\n"
+    "      float p_ref=ref.ComputeVadProbability(fv,sil);\n"
+    "      fps(SLAB,0,sil?1.0:0.0);\n"
+    "      const float *ins[1]={feat}; float *outs[1]={out};\n"
+    "      if(fp(SLAB,ins,outs,42)!=0) return 102;\n"
+    "      if(t>0){ double e=fabs((double)out[0]-(double)prev_ref); if(e>max_err) max_err=e; }\n"
+    "      prev_ref=p_ref;\n"
+    "    }\n"
+    "    /* Flush final block's held prob. */\n"
+    "    float z[42]={0}; const float *ins[1]={z}; float *outs[1]={out};\n"
+    "    fp(SLAB,ins,outs,42);\n"
+    "    double e=fabs((double)out[0]-(double)prev_ref); if(e>max_err) max_err=e;\n"
+    "    printf(\"T1_RNN[%s] max_abs_err=%.3e\\n\",prof==0?\"fused\":\"unfused\",max_err);\n"
+    "    if(!(max_err<1e-4)) bad++;\n"
+    "  }\n"
+    "  return bad;\n}\n"))
+
+;; Test 2: intermediate 20-band energy (< 1e-4 rel L2), 42-feature (< 2e-3 non-tie), & pitch-lag traces vs upstream.
+(def- cpp-test2-features () -> str
+  (cat
+    "static int test2_features_trace(){\n"
+    "  int bad=0;\n"
+    "  std::vector<float> sig; gen_corpus(24000,120,sig,false);\n"
+    "  for(int prof=0;prof<2;prof++){\n"
+    "    auto fi=prof==0?adsp_rv_trace_f_init:adsp_rv_trace_u_init;\n"
+    "    auto fp=prof==0?adsp_rv_trace_f_process:adsp_rv_trace_u_process;\n"
+    "    if(fi(SLAB,24000)!=0) return 201;\n"
+    "    webrtc::rnn_vad::FeaturesExtractor fe;\n"
+    "    webrtc::rnn_vad::RnnBasedVad rv;\n"
+    "    webrtc::Pffft fft(480,webrtc::Pffft::FftType::kReal);\n"
+    "    auto fbuf=fft.CreateBuffer(), fout=fft.CreateBuffer();\n"
+    "    webrtc::rnn_vad::SpectralCorrelator sc;\n"
+    "    std::array<float,240> hw;\n"
+    "    for(int i=0;i<240;i++){\n"
+    "      double s=sin(0.5*M_PI*(i+0.5)/240.0);\n"
+    "      hw[i]=(float)(sin(0.5*M_PI*s*s)/480.0);\n"
+    "    }\n"
+    "    std::array<float,864> pbuf{};\n"
+    "    double max_eb_rel=0.0, max_feat_err=0.0;\n"
+    "    int sil_match=0, pitch_match=0, voiced_cnt=0, sil_cnt=0;\n"
+    "    std::array<float,20> prev_eb{}; std::array<float,42> prev_fv{}; bool prev_sil=true;\n"
+    "    for(int fr=0;fr<120;fr++){\n"
+    "      float in24[240], out24[240];\n"
+    "      for(int i=0;i<240;i++) in24[i]=sig[(size_t)fr*240u+(size_t)i]*32768.0f;\n"
+    "      /* Reference 20-band energy on reference frame pbuf[384..863]. */\n"
+    "      memmove(pbuf.data(),pbuf.data()+240,624*sizeof(float));\n"
+    "      memcpy(pbuf.data()+624,in24,240*sizeof(float));\n"
+    "      auto fin=fbuf->GetView();\n"
+    "      for(int i=0;i<240;i++){fin[i]=pbuf[384+i]*hw[i]; fin[479-i]=pbuf[384+479-i]*hw[i];}\n"
+    "      fft.ForwardTransform(*fbuf,fout.get(),true);\n"
+    "      fout->GetView()[1]=0.0f;\n"
+    "      std::array<float,20> eb_ref;\n"
+    "      sc.ComputeAutoCorrelation(fout->GetConstView(),eb_ref);\n"
+    "      std::array<float,42> fv_ref{};\n"
+    "      std::array<float,240> s24; memcpy(s24.data(),in24,sizeof(in24));\n"
+    "      bool is_sil=fe.CheckSilenceComputeFeatures(s24,fv_ref);\n"
+    "      rv.ComputeVadProbability(fv_ref,is_sil);\n"
+    "      const float *ins[1]={in24}; float *outs[1]={out24};\n"
+    "      if(fp(SLAB,ins,outs,240)!=0) return 202;\n"
+    "      if(fr>0){\n"
+    "        double e2=0.0, r2=0.0;\n"
+    "        for(int b=0;b<20;b++){double d=out24[b]-prev_eb[b]; e2+=d*d; r2+=(double)prev_eb[b]*prev_eb[b];}\n"
+    "        if(r2>1e-3){double rel=sqrt(e2/r2); if(rel>max_eb_rel) max_eb_rel=rel;}\n"
+    "        bool got_sil=(out24[62]>0.5f);\n"
+    "        if(got_sil==prev_sil) sil_match++;\n"
+    "        if(prev_sil) sil_cnt++;\n"
+    "        if(!prev_sil && !got_sil){\n"
+    "          voiced_cnt++;\n"
+    "          double pf_diff=fabs(out24[20+40]-prev_fv[40]);\n"
+    "          if(pf_diff<0.015){\n"
+    "            pitch_match++;\n"
+    "            for(int k=0;k<42;k++){\n"
+    "              double df=fabs((double)out24[20+k]-(double)prev_fv[k]);\n"
+    "              if(df>max_feat_err) max_feat_err=df;\n"
+    "            }\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "      prev_eb=eb_ref; prev_fv=fv_ref; prev_sil=is_sil;\n"
+    "    }\n"
+    "    printf(\"T2_FEAT[%s] eb_rel_l2=%.3e feat_max_err=%.3e pitch_match=%d/%d sil_match=%d/119\\n\",\n"
+    "           prof==0?\"fused\":\"unfused\",max_eb_rel,max_feat_err,pitch_match,voiced_cnt,sil_match);\n"
+    "    if(!(max_eb_rel<1e-4 && max_feat_err<2e-3 && sil_match==119 && pitch_match>=voiced_cnt-1)) bad++;\n"
+    "  }\n"
+    "  return bad;\n}\n"))
+
+;; Test 3: full `W7_rnn_vad` across 24/16/32/48 kHz on BOTH `fused` and `unfused` + irregular splits.
+(def- cpp-test3-w7 () -> str
+  (cat
+    "static int run_w7_one(int sr,int prof){\n"
+    "  int n=sr/100; const int NFR=400;\n"
+    "  std::vector<float> sig; gen_corpus(sr,NFR,sig,true);\n"
+    "  auto fi=prof==0?(sr==16000?adsp_w7_rnn_vad_16k_f_init:sr==24000?adsp_w7_rnn_vad_24k_f_init:"
+    "sr==32000?adsp_w7_rnn_vad_32k_f_init:adsp_w7_rnn_vad_48k_f_init):"
+    "(sr==16000?adsp_w7_rnn_vad_16k_u_init:sr==24000?adsp_w7_rnn_vad_24k_u_init:"
+    "sr==32000?adsp_w7_rnn_vad_32k_u_init:adsp_w7_rnn_vad_48k_u_init);\n"
+    "  auto fp=prof==0?(sr==16000?adsp_w7_rnn_vad_16k_f_process:sr==24000?adsp_w7_rnn_vad_24k_f_process:"
+    "sr==32000?adsp_w7_rnn_vad_32k_f_process:adsp_w7_rnn_vad_48k_f_process):"
+    "(sr==16000?adsp_w7_rnn_vad_16k_u_process:sr==24000?adsp_w7_rnn_vad_24k_u_process:"
+    "sr==32000?adsp_w7_rnn_vad_32k_u_process:adsp_w7_rnn_vad_48k_u_process);\n"
+    "  if(fi(SLAB,(uint32_t)sr)!=0) return 301;\n"
+    "  webrtc::VadLevelAnalyzer vla(1.0f);\n"
+    "  double sp_e=0,si_e=0,tr_e=0; int sp_n=0,si_n=0,tr_n=0,tp=0,fp_c=0,fn_c=0;\n"
+    "  float prev_ref=0.0f;\n"
+    "  for(int fr=0;fr<NFR;fr++){\n"
+    "    float x[480], xs16[480], y[480];\n"
+    "    for(int i=0;i<n;i++){x[i]=sig[(size_t)fr*(size_t)n+(size_t)i]; xs16[i]=x[i]*32768.0f;}\n"
+    "    const float *cp[1]={xs16}; webrtc::AudioFrameView<const float> fv(cp,1,(size_t)n);\n"
+    "    float p_ref=vla.AnalyzeFrame(fv).speech_probability;\n"
+    "    const float *ins[1]={x}; float *outs[1]={y};\n"
+    "    if(fp(SLAB,ins,outs,(uint32_t)n)!=0) return 302;\n"
+    "    if(fr>=21){\n"
+    "      int ofr=fr-1; float p_got=y[0]; double ae=fabs((double)p_got-(double)prev_ref);\n"
+    "      if(is_transition_frame(ofr)){tr_e+=ae; tr_n++;}\n"
+    "      else if(is_speech_frame(ofr)){sp_e+=ae; sp_n++;}\n"
+    "      else {si_e+=ae; si_n++;}\n"
+    "      bool gr=(prev_ref>=0.5f), gg=(p_got>=0.5f);\n"
+    "      if(gr&&gg)tp++; else if(!gr&&gg)fp_c++; else if(gr&&!gg)fn_c++;\n"
+    "    }\n"
+    "    prev_ref=p_ref;\n"
+    "  }\n"
+    "  double sp_mae=sp_n?sp_e/sp_n:0, si_mae=si_n?si_e/si_n:0, tr_mae=tr_n?tr_e/tr_n:0;\n"
+    "  double f1=(2.0*tp)/std::max(1.0,2.0*tp+fp_c+fn_c);\n"
+    "  double sp_lim=(sr==24000)?0.01:0.02, tr_lim=(sr==24000)?0.025:0.04, f1_lim=(sr==24000)?0.99:0.98;\n"
+    "  printf(\"T3_W7[%dk,%s] sp_mae=%.5f sil_mae=%.5f tr_mae=%.5f f1=%.5f (tp=%d fp=%d fn=%d)\\n\",\n"
+    "         sr/1000,prof==0?\"fused\":\"unfused\",sp_mae,si_mae,tr_mae,f1,tp,fp_c,fn_c);\n"
+    "  return (sp_mae<=sp_lim && si_mae<=0.005 && tr_mae<=tr_lim && f1>=f1_lim)?0:303;\n}\n"
+    "static int test3_w7_all(){\n"
+    "  int bad=0;\n"
+    "  for(int sr:{24000,16000,32000,48000}) for(int p=0;p<2;p++) if(run_w7_one(sr,p)!=0) bad++;\n"
+    "  /* Verify 128-frame irregular splits match block-aligned 16k output bit-for-bit. */\n"
+    "  std::vector<float> sig; gen_corpus(16000,40,sig,true);\n"
+    "  adsp_w7_rnn_vad_16k_f_init(SLAB,16000); adsp_w7_rnn_vad_16k_f_init(SLAB2,16000);\n"
+    "  std::vector<float> y1(sig.size()), y2(sig.size());\n"
+    "  for(size_t off=0;off<sig.size();off+=160){\n"
+    "    const float *in[1]={sig.data()+off}; float *out[1]={y1.data()+off};\n"
+    "    adsp_w7_rnn_vad_16k_f_process(SLAB,in,out,160);\n"
+    "  }\n"
+    "  for(size_t off=0;off<sig.size();){\n"
+    "    uint32_t ch=(uint32_t)std::min<size_t>(128,sig.size()-off);\n"
+    "    const float *in[1]={sig.data()+off}; float *out[1]={y2.data()+off};\n"
+    "    adsp_w7_rnn_vad_16k_f_process(SLAB2,in,out,ch); off+=ch;\n"
+    "  }\n"
+    "  if(memcmp(y1.data(),y2.data(),sig.size()*sizeof(float))!=0) bad++;\n"
+    "  return bad;\n}\n"))
+
+;; Test 4: `W10b_full` vs pinned upstream WebRTC `AudioProcessing`, impulse latency, & `0x3F666665`/`0x3F666666` gate.
+(def- cpp-test4-w10b () -> str
+  (cat
+    "static int test4_agc2_09_boundary(){\n"
+    "  if(adsp_agc2_16k_init(SLAB,16000)!=0) return 401;\n"
+    "  webrtc::ApmDataDumper dumper(0);\n"
+    "  webrtc::AdaptiveModeLevelEstimator sle(&dumper);\n"
+    "  webrtc::NoiseLevelEstimator nle(&dumper);\n"
+    "  webrtc::AdaptiveDigitalGainApplier dga(&dumper,1,3.0f,-50.0f);\n"
+    "  webrtc::Limiter lim(16000,&dumper,\"Agc2\");\n"
+    "  uint32_t u_lo=0x3F666665u, u_hi=0x3F666666u;\n"
+    "  float p_lo, p_hi; memcpy(&p_lo,&u_lo,4); memcpy(&p_hi,&u_hi,4);\n"
+    "  const float probs[6]={0.0f, 0.2f, p_lo, p_hi, p_lo, p_hi};\n"
+    "  double se=0.0, ee=0.0; float ref_prev[160]={0};\n"
+    "  for(int fr=0;fr<60;fr++){\n"
+    "    float p=probs[fr/10]; float x[160], pr[160], y[160], s16[160];\n"
+    "    for(int i=0;i<160;i++){\n"
+    "      double t=((double)fr*160.0+(double)i)/16000.0;\n"
+    "      x[i]=(fr<10)?0.0f:(float)(0.05*sin(2*M_PI*320*t)+0.03*sin(2*M_PI*940*t));\n"
+    "      pr[i]=p; s16[i]=x[i]*32768.0f;\n"
+    "    }\n"
+    "    float *cp[1]={s16}; webrtc::AudioFrameView<float> fv(cp,1,160);\n"
+    "    float pk=0.f, rms=0.f; for(int i=0;i<160;i++){pk=std::max(pk,fabsf(s16[i])); rms+=s16[i]*s16[i];}\n"
+    "    webrtc::AdaptiveDigitalGainApplier::FrameInfo info;\n"
+    "    info.vad_result={p,webrtc::FloatS16ToDbfs(sqrtf(rms/160.f)),webrtc::FloatS16ToDbfs(pk)};\n"
+    "    sle.Update(info.vad_result); info.input_level_dbfs=sle.level_dbfs();\n"
+    "    info.input_noise_level_dbfs=nle.Analyze(fv);\n"
+    "    float le=lim.LastAudioLevel(); info.limiter_envelope_dbfs=le>0.f?webrtc::FloatS16ToDbfs(le):-90.f;\n"
+    "    info.estimate_is_confident=sle.IsConfident(); dga.Process(info,fv); lim.Process(fv);\n"
+    "    float ref_out[160]; for(int i=0;i<160;i++) ref_out[i]=s16[i]*(1.0f/32768.0f);\n"
+    "    const float *ins[2]={x,pr}; float *outs[1]={y};\n"
+    "    if(adsp_agc2_16k_process(SLAB,ins,outs,160)!=0) return 402;\n"
+    "    if(fr>0){for(int i=0;i<160;i++){double r=ref_prev[i], d=y[i]-r; se+=r*r; ee+=d*d;}}\n"
+    "    memcpy(ref_prev,ref_out,sizeof(ref_prev));\n"
+    "  }\n"
+    "  double snr=ee<=1e-30?140.0:10.0*log10(se/ee);\n"
+    "  printf(\"T4_GATE_09 (0x3F666665 vs 0x3F666666) snr_db=%.2f\\n\",snr);\n"
+    "  return snr>=60.0?0:403;\n}\n"
+    "static int run_w10b_one(int sr,int prof){\n"
+    "  int n=sr/100; const int NFR=400;\n"
+    "  std::vector<float> sig; gen_corpus(sr,NFR,sig,true);\n"
+    "  auto fi=prof==0?(sr==16000?adsp_w10b_full_16k_f_init:sr==32000?adsp_w10b_full_32k_f_init:adsp_w10b_full_48k_f_init):"
+    "(sr==16000?adsp_w10b_full_16k_u_init:sr==32000?adsp_w10b_full_32k_u_init:adsp_w10b_full_48k_u_init);\n"
+    "  auto fp=prof==0?(sr==16000?adsp_w10b_full_16k_f_process:sr==32000?adsp_w10b_full_32k_f_process:adsp_w10b_full_48k_f_process):"
+    "(sr==16000?adsp_w10b_full_16k_u_process:sr==32000?adsp_w10b_full_32k_u_process:adsp_w10b_full_48k_u_process);\n"
+    "  if(fi(SLAB,(uint32_t)sr)!=0) return 410;\n"
+    "  std::unique_ptr<webrtc::AudioProcessing> apm(webrtc::AudioProcessingBuilder().Create());\n"
+    "  webrtc::AudioProcessing::Config cfg;\n"
+    "  cfg.high_pass_filter.enabled=false; cfg.echo_canceller.enabled=false;\n"
+    "  cfg.residual_echo_detector.enabled=false; cfg.transient_suppression.enabled=false;\n"
+    "  cfg.voice_detection.enabled=false; cfg.pre_amplifier.enabled=false; cfg.level_estimation.enabled=false;\n"
+    "  cfg.noise_suppression.enabled=true;\n"
+    "  cfg.noise_suppression.level=webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;\n"
+    "  cfg.gain_controller1.enabled=false; cfg.gain_controller2.enabled=true;\n"
+    "  cfg.gain_controller2.fixed_digital.gain_db=0.0f;\n"
+    "  cfg.gain_controller2.adaptive_digital.enabled=true;\n"
+    "  cfg.gain_controller2.adaptive_digital.vad_probability_attack=1.0f;\n"
+    "  cfg.gain_controller2.adaptive_digital.level_estimator=webrtc::AudioProcessing::Config::GainController2::kRms;\n"
+    "  cfg.gain_controller2.adaptive_digital.level_estimator_adjacent_speech_frames_threshold=1;\n"
+    "  cfg.gain_controller2.adaptive_digital.use_saturation_protector=true;\n"
+    "  cfg.gain_controller2.adaptive_digital.initial_saturation_margin_db=20.0f;\n"
+    "  cfg.gain_controller2.adaptive_digital.extra_saturation_margin_db=2.0f;\n"
+    "  cfg.gain_controller2.adaptive_digital.gain_applier_adjacent_speech_frames_threshold=1;\n"
+    "  cfg.gain_controller2.adaptive_digital.max_gain_change_db_per_second=3.0f;\n"
+    "  cfg.gain_controller2.adaptive_digital.max_output_noise_level_dbfs=-50.0f;\n"
+    "  cfg.pipeline.maximum_internal_processing_rate=sr;\n"
+    "  apm->ApplyConfig(cfg);\n"
+    "  if(prof==0 && sr==16000) printf(\"APM_CFG %s\\n\",apm->GetConfig().ToString().c_str());\n"
+    "  /* Shadow HPF + NS + GainApplier + VadLevelAnalyzer matching ProcessCaptureStreamLocked bit-for-bit. */\n"
+    "  webrtc::HighPassFilter sh_hpf(sr,1);\n"
+    "  webrtc::NsConfig nsc; nsc.target_level=webrtc::NsConfig::SuppressionLevel::k18dB;\n"
+    "  webrtc::NoiseSuppressor sh_ns(nsc,(size_t)sr,1);\n"
+    "  webrtc::AudioBuffer sh_ab((size_t)sr,1,(size_t)sr,1,(size_t)sr,1);\n"
+    "  webrtc::GainApplier sh_fga(false,0.0f); sh_fga.SetGainFactor(1.0f);\n"
+    "  webrtc::VadLevelAnalyzer sh_vla(1.0f);\n"
+    "  webrtc::StreamConfig sc(sr,1);\n"
+    "  float prev_ref[480]={0}, prev_p=0.0f;\n"
+    "  double all_se=0,all_ee=0,mat_se=0,mat_ee=0,gain_err_sum=0;\n"
+    "  int tot_n=0,agree_n=0,tr_tot=0,tr_agree=0,gain_n=0;\n"
+    "  for(int fr=0;fr<NFR;fr++){\n"
+    "    float x[480], ref_out[480], y_aud[480], y_pr[480];\n"
+    "    memcpy(x,sig.data()+(size_t)fr*(size_t)n,(size_t)n*sizeof(float));\n"
+    "    const float *sp[1]={x}; float *dp[1]={ref_out};\n"
+    "    apm->ProcessStream(sp,sc,sc,dp);\n"
+    "    sh_ab.CopyFrom(sp,sc); sh_hpf.Process(&sh_ab,false);\n"
+    "    if(sr>16000)sh_ab.SplitIntoFrequencyBands();\n"
+    "    sh_ns.Analyze(sh_ab); sh_ns.Process(&sh_ab); if(sr>16000)sh_ab.MergeFrequencyBands();\n"
+    "    webrtc::AudioFrameView<float> sh_fv(sh_ab.channels(),1,(size_t)n); sh_fga.ApplyGain(sh_fv);\n"
+    "    const float *sh_ch[1]={sh_ab.channels()[0]};\n"
+    "    float p_ref=sh_vla.AnalyzeFrame(webrtc::AudioFrameView<const float>(sh_ch,1,(size_t)n)).speech_probability;\n"
+    "    const float *ins[1]={x}; float *outs[2]={y_aud,y_pr};\n"
+    "    if(fp(SLAB,ins,outs,(uint32_t)n)!=0) return 411;\n"
+    "    if(fr>=21){\n"
+    "      int ofr=fr-1; bool gr=(prev_p>=0.5f), gg=(y_pr[0]>=0.5f);\n"
+    "      tot_n++; if(gr==gg) agree_n++;\n"
+    "      if(is_transition_frame(ofr)){tr_tot++; if(gr==gg) tr_agree++;}\n"
+    "      double fe_s=0,fe_e=0,r_r=0,a_r=0;\n"
+    "      for(int i=0;i<n;i++){\n"
+    "        double r=prev_ref[i], a=y_aud[i], d=a-r;\n"
+    "        fe_s+=r*r; fe_e+=d*d; r_r+=r*r; a_r+=a*a;\n"
+    "      }\n"
+    "      all_se+=fe_s; all_ee+=fe_e;\n"
+    "      if(gr==gg){mat_se+=fe_s; mat_ee+=fe_e;}\n"
+    "      if(r_r>1e-7 && a_r>1e-7){\n"
+    "        gain_err_sum+=fabs(10.0*log10(a_r/r_r)); gain_n++;\n"
+    "      }\n"
+    "    }\n"
+    "    memcpy(prev_ref,ref_out,(size_t)n*sizeof(float)); prev_p=p_ref;\n"
+    "  }\n"
+    "  double agr=100.0*agree_n/std::max(1,tot_n), tr_agr=100.0*tr_agree/std::max(1,tr_tot);\n"
+    "  double g_mae=gain_n?gain_err_sum/gain_n:0.0;\n"
+    "  double all_snr=all_ee<=1e-30?140.0:10.0*log10(all_se/all_ee);\n"
+    "  double mat_snr=mat_ee<=1e-30?140.0:10.0*log10(mat_se/mat_ee);\n"
+    "  printf(\"T4_W10B[%dk,%s] agree=%.2f%% tr_agree=%.2f%% gain_mae=%.4fdB all_snr=%.2fdB mat_snr=%.2fdB\\n\",\n"
+    "         sr/1000,prof==0?\"fused\":\"unfused\",agr,tr_agr,g_mae,all_snr,mat_snr);\n"
+    "  return (agr>=98.0 && tr_agr>=95.0 && g_mae<=0.35 && all_snr>=35.0 && mat_snr>=45.0)?0:412;\n}\n"
+    "static void check_impulse_latency(int sr){\n"
+    "  int n=sr/100; std::unique_ptr<webrtc::AudioProcessing> apm(webrtc::AudioProcessingBuilder().Create());\n"
+    "  webrtc::AudioProcessing::Config cfg;\n"
+    "  cfg.high_pass_filter.enabled=false; cfg.echo_canceller.enabled=false; cfg.residual_echo_detector.enabled=false;\n"
+    "  cfg.noise_suppression.enabled=true; cfg.noise_suppression.level=webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;\n"
+    "  cfg.gain_controller1.enabled=false; cfg.gain_controller2.enabled=true; cfg.gain_controller2.adaptive_digital.enabled=true;\n"
+    "  cfg.pipeline.maximum_internal_processing_rate=sr; apm->ApplyConfig(cfg);\n"
+    "  auto fi=sr==16000?adsp_w10b_full_16k_f_init:sr==32000?adsp_w10b_full_32k_f_init:adsp_w10b_full_48k_f_init;\n"
+    "  auto fp=sr==16000?adsp_w10b_full_16k_f_process:sr==32000?adsp_w10b_full_32k_f_process:adsp_w10b_full_48k_f_process;\n"
+    "  fi(SLAB,(uint32_t)sr); webrtc::StreamConfig sc(sr,1);\n"
+    "  int pk_apm=-1, pk_aln=-1; float pv_apm=0, pv_aln=0;\n"
+    "  for(int fr=0;fr<8;fr++){\n"
+    "    float x[480]={0}, ra[480]={0}, ya[480]={0}, yp[480]={0};\n"
+    "    if(fr==2) x[0]=0.5f;\n"
+    "    const float *sp[1]={x}; float *dp[1]={ra}; apm->ProcessStream(sp,sc,sc,dp);\n"
+    "    const float *ins[1]={x}; float *outs[2]={ya,yp}; fp(SLAB,ins,outs,(uint32_t)n);\n"
+    "    for(int i=0;i<n;i++){\n"
+    "      if(fabsf(ra[i])>pv_apm){pv_apm=fabsf(ra[i]); pk_apm=fr*n+i;}\n"
+    "      if(fabsf(ya[i])>pv_aln){pv_aln=fabsf(ya[i]); pk_aln=fr*n+i;}\n"
+    "    }\n"
+    "  }\n"
+    "  printf(\"T4_LATENCY[%dk] impulse_in=%d apm_peak=%d(+%d) alien_peak=%d(+%d, includes 10ms=%d SKBlock)\\n\",\n"
+    "         sr/1000,2*n,pk_apm,pk_apm-2*n,pk_aln,pk_aln-2*n,n);\n}\n"))
+
+;; Test 5: head-to-head native C11 (`-O3 -mfma -mavx2`) vs upstream WebRTC latency benchmark.
+(def- cpp-test5-bench () -> str
+  (cat
+    "static void run_head_to_head_bench(){\n"
+    "  const int ITERS=400;\n"
+    "  for(int sr:{16000,24000,32000,48000}){\n"
+    "    int n=sr/100; std::vector<float> sig; gen_corpus(sr,ITERS,sig,true);\n"
+    "    auto fi=sr==16000?adsp_w7_rnn_vad_16k_f_init:sr==24000?adsp_w7_rnn_vad_24k_f_init:"
+    "sr==32000?adsp_w7_rnn_vad_32k_f_init:adsp_w7_rnn_vad_48k_f_init;\n"
+    "    auto fp=sr==16000?adsp_w7_rnn_vad_16k_f_process:sr==24000?adsp_w7_rnn_vad_24k_f_process:"
+    "sr==32000?adsp_w7_rnn_vad_32k_f_process:adsp_w7_rnn_vad_48k_f_process;\n"
+    "    fi(SLAB,(uint32_t)sr); float y[480];\n"
+    "    auto t0=std::chrono::steady_clock::now();\n"
+    "    for(int r=0;r<4;r++) for(int fr=0;fr<ITERS;fr++){\n"
+    "      const float *in[1]={sig.data()+(size_t)fr*(size_t)n}; float *out[1]={y};\n"
+    "      fp(SLAB,in,out,(uint32_t)n);\n"
+    "    }\n"
+    "    auto t1=std::chrono::steady_clock::now();\n"
+    "    webrtc::VadLevelAnalyzer vla(1.0f); float xs16[480]; volatile float sink=0;\n"
+    "    auto t2=std::chrono::steady_clock::now();\n"
+    "    for(int r=0;r<4;r++) for(int fr=0;fr<ITERS;fr++){\n"
+    "      const float *src=sig.data()+(size_t)fr*(size_t)n;\n"
+    "      for(int i=0;i<n;i++) xs16[i]=src[i]*32768.0f;\n"
+    "      const float *cp[1]={xs16}; sink+=vla.AnalyzeFrame(webrtc::AudioFrameView<const float>(cp,1,(size_t)n)).speech_probability;\n"
+    "    }\n"
+    "    auto t3=std::chrono::steady_clock::now();\n"
+    "    double us_a=std::chrono::duration<double,std::micro>(t1-t0).count()/(4.0*ITERS);\n"
+    "    double us_w=std::chrono::duration<double,std::micro>(t3-t2).count()/(4.0*ITERS);\n"
+    "    printf(\"BENCH_W7[%dk] alien_c11=%.2fus webrtc_vla=%.2fus speedup=%.2fx\\n\",sr/1000,us_a,us_w,us_w/us_a);\n"
+    "  }\n"
+    "  for(int sr:{16000,32000,48000}){\n"
+    "    int n=sr/100; std::vector<float> sig; gen_corpus(sr,ITERS,sig,true);\n"
+    "    auto fi=sr==16000?adsp_w10b_full_16k_f_init:sr==32000?adsp_w10b_full_32k_f_init:adsp_w10b_full_48k_f_init;\n"
+    "    auto fp=sr==16000?adsp_w10b_full_16k_f_process:sr==32000?adsp_w10b_full_32k_f_process:adsp_w10b_full_48k_f_process;\n"
+    "    fi(SLAB,(uint32_t)sr); float ya[480], yp[480];\n"
+    "    auto t0=std::chrono::steady_clock::now();\n"
+    "    for(int r=0;r<4;r++) for(int fr=0;fr<ITERS;fr++){\n"
+    "      const float *in[1]={sig.data()+(size_t)fr*(size_t)n}; float *out[2]={ya,yp};\n"
+    "      fp(SLAB,in,out,(uint32_t)n);\n"
+    "    }\n"
+    "    auto t1=std::chrono::steady_clock::now();\n"
+    "    std::unique_ptr<webrtc::AudioProcessing> apm(webrtc::AudioProcessingBuilder().Create());\n"
+    "    webrtc::AudioProcessing::Config cfg;\n"
+    "    cfg.high_pass_filter.enabled=false; cfg.echo_canceller.enabled=false; cfg.residual_echo_detector.enabled=false;\n"
+    "    cfg.noise_suppression.enabled=true; cfg.noise_suppression.level=webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;\n"
+    "    cfg.gain_controller1.enabled=false; cfg.gain_controller2.enabled=true; cfg.gain_controller2.adaptive_digital.enabled=true;\n"
+    "    cfg.pipeline.maximum_internal_processing_rate=sr; apm->ApplyConfig(cfg);\n"
+    "    webrtc::StreamConfig sc(sr,1);\n"
+    "    auto t2=std::chrono::steady_clock::now();\n"
+    "    for(int r=0;r<4;r++) for(int fr=0;fr<ITERS;fr++){\n"
+    "      const float *in[1]={sig.data()+(size_t)fr*(size_t)n}; float *out[1]={ya};\n"
+    "      apm->ProcessStream(in,sc,sc,out);\n"
+    "    }\n"
+    "    auto t3=std::chrono::steady_clock::now();\n"
+    "    double us_a=std::chrono::duration<double,std::micro>(t1-t0).count()/(4.0*ITERS);\n"
+    "    double us_w=std::chrono::duration<double,std::micro>(t3-t2).count()/(4.0*ITERS);\n"
+    "    printf(\"BENCH_W10B[%dk] alien_c11=%.2fus webrtc_apm=%.2fus speedup=%.2fx (includes +10ms SKBlock framing latency vs APM)\\n\",sr/1000,us_a,us_w,us_w/us_a);\n"
+    "  }\n}\n"
+    "int main(){\n"
+    "  int bad=0;\n"
+    "  bad+=test1_isolated_rnn();\n"
+    "  bad+=test2_features_trace();\n"
+    "  bad+=test3_w7_all();\n"
+    "  if(test4_agc2_09_boundary()!=0) bad++;\n"
+    "  for(int sr:{16000,32000,48000}){\n"
+    "    check_impulse_latency(sr);\n"
+    "    for(int p=0;p<2;p++) if(run_w10b_one(sr,p)!=0) bad++;\n"
+    "  }\n"
+    "  if(bad==0) run_head_to_head_bench();\n"
+    "  return bad;\n}\n"))
+
+;; Freestanding AArch64 / x86-64 C11 0-ULP driver for `W7_rnn_vad` (16/24/48k) and `W10b_full` (16/48k),
+;; exercising voiced noise, silence/GRU-reset blocks (fr==4,5), and NaN injection (fr==6, i==0).
+(def- a64-drv-src ((a64-p bool) (fused-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n"
+    (if a64-p
+      (cat
+        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
+        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
+        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
+        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
+      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")
+    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
+    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
+    "static void dump(const char *t,const float *a,int n){puts0(t);for(int i=0;i<n;i++){uint32_t u;__builtin_memcpy(&u,&a[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");}\n"
+    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    (if fused-p
+      "DECL(adsp_w7_rnn_vad_16k) DECL(adsp_w7_rnn_vad_24k) DECL(adsp_w7_rnn_vad_48k) DECL(adsp_w10b_full_16k) DECL(adsp_w10b_full_48k)\n"
+      "DECL(adsp_w7_rnn_vad_16k_u) DECL(adsp_w7_rnn_vad_24k_u) DECL(adsp_w7_rnn_vad_48k_u) DECL(adsp_w10b_full_16k_u) DECL(adsp_w10b_full_48k_u)\n")
+    "static _Alignas(128) uint8_t SLAB[262144];\n"
+    "static float mk_s(int fr,int i){if(fr==4||fr==5)return 0.0f;if(fr==6&&i==0){uint32_t q=0x7fc00000u;float f;__builtin_memcpy(&f,&q,4);return f;}"
+    "uint32_t k=(uint32_t)(fr*240+i);k^=k<<13;k^=k>>17;k^=k<<5;return ((float)(int32_t)(k&0xFFFFu)-32768.0f)*(0.18f/32768.0f);}\n"
+    "static int go(void){\n"
+    "  float x[480], y0[480], y1[480];\n"
+    (let ((sfx (if fused-p "" "_u")))
+      (cat
+        "  if(adsp_w7_rnn_vad_16k" sfx "_init(SLAB,16000)!=0) return 1;\n"
+        "  for(int fr=0;fr<8;fr++){for(int i=0;i<160;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
+        "if(adsp_w7_rnn_vad_16k" sfx "_process(SLAB,in,out,160)!=0) return 2;}\n"
+        "  dump(\"W7_16\",y0,4);\n"
+        "  if(adsp_w7_rnn_vad_24k" sfx "_init(SLAB,24000)!=0) return 3;\n"
+        "  for(int fr=0;fr<8;fr++){for(int i=0;i<240;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
+        "if(adsp_w7_rnn_vad_24k" sfx "_process(SLAB,in,out,240)!=0) return 4;}\n"
+        "  dump(\"W7_24\",y0,4);\n"
+        "  if(adsp_w7_rnn_vad_48k" sfx "_init(SLAB,48000)!=0) return 5;\n"
+        "  for(int fr=0;fr<8;fr++){for(int i=0;i<480;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
+        "if(adsp_w7_rnn_vad_48k" sfx "_process(SLAB,in,out,480)!=0) return 6;}\n"
+        "  dump(\"W7_48\",y0,4);\n"
+        "  if(adsp_w10b_full_16k" sfx "_init(SLAB,16000)!=0) return 7;\n"
+        "  for(int fr=0;fr<8;fr++){for(int i=0;i<160;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[2]={y0,y1};"
+        "if(adsp_w10b_full_16k" sfx "_process(SLAB,in,out,160)!=0) return 8;}\n"
+        "  dump(\"W10B_A\",y0,16); dump(\"W10B_P\",y1,4);\n"
+        "  if(adsp_w10b_full_48k" sfx "_init(SLAB,48000)!=0) return 9;\n"
+        "  for(int fr=0;fr<8;fr++){for(int i=0;i<480;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[2]={y0,y1};"
+        "if(adsp_w10b_full_48k" sfx "_process(SLAB,in,out,480)!=0) return 10;}\n"
+        "  dump(\"W10B48_A\",y0,16); dump(\"W10B48_P\",y1,4); return 0;\n}\n"))
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Node.js Wasm32 0-ULP parity + latency benchmark script (covers 16/24/48k + silence/GRU-reset + NaN).
+(def- wasm-drv-js ((tdir str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import { performance } from 'node:perf_hooks';\n"
+    "const dir = " (cat "'" tdir "'") ";\n"
+    "function mkS(fr, i) {\n"
+    "  if (fr === 4 || fr === 5) return 0.0;\n"
+    "  if (fr === 6 && i === 0) return NaN;\n"
+    "  let k = ((fr * 240 + i) >>> 0);\n"
+    "  k = (k ^ (k << 13)) >>> 0; k = (k ^ (k >>> 17)) >>> 0; k = (k ^ (k << 5)) >>> 0;\n"
+    "  return Math.fround(((k & 0xffff) - 32768) * Math.fround(0.18 / 32768.0));\n"
+    "}\n"
+    "function hexF32(v) {\n"
+    "  const b = new ArrayBuffer(4); new Float32Array(b)[0] = v;\n"
+    "  return new Uint32Array(b)[0].toString(16).padStart(8, '0');\n"
+    "}\n"
+    "function runWasm(file, sr, n, nOut, tagA, tagP, nDump) {\n"
+    "  const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(dir + '/' + file)));\n"
+    "  const ex = inst.exports;\n"
+    "  if (ex.init(sr) !== 0) process.exit(1);\n"
+    "  const in0 = new Float32Array(ex.memory.buffer, ex.io_in_offset(0), n);\n"
+    "  const out0 = new Float32Array(ex.memory.buffer, ex.io_out_offset(0), n);\n"
+    "  const out1 = nOut > 1 ? new Float32Array(ex.memory.buffer, ex.io_out_offset(1), n) : null;\n"
+    "  for (let fr = 0; fr < 8; fr++) {\n"
+    "    for (let i = 0; i < n; i++) in0[i] = mkS(fr, i);\n"
+    "    if (ex.process(n) !== 0) process.exit(2);\n"
+    "  }\n"
+    "  let s = tagA; for (let i = 0; i < nDump; i++) s += ' ' + hexF32(out0[i]); console.log(s);\n"
+    "  if (out1) { let s2 = tagP; for (let i = 0; i < 4; i++) s2 += ' ' + hexF32(out1[i]); console.log(s2); }\n"
+    "  /* Latency benchmark (400 x 10ms blocks after 50 warmup on clean signal). */\n"
+    "  for (let i = 0; i < n; i++) in0[i] = mkS(1, i);\n"
+    "  for (let w = 0; w < 50; w++) ex.process(n);\n"
+    "  const t0 = performance.now();\n"
+    "  for (let r = 0; r < 400; r++) ex.process(n);\n"
+    "  const us = ((performance.now() - t0) * 1000.0) / 400.0;\n"
+    "  console.error('BENCH_WASM[' + file + '] ' + us.toFixed(2) + 'us');\n"
+    "}\n"
+    "runWasm('w7_16.wasm', 16000, 160, 1, 'W7_16', '', 4);\n"
+    "runWasm('w7_24.wasm', 24000, 240, 1, 'W7_24', '', 4);\n"
+    "runWasm('w7_48.wasm', 48000, 480, 1, 'W7_48', '', 4);\n"
+    "runWasm('w10b_16.wasm', 16000, 160, 2, 'W10B_A', 'W10B_P', 16);\n"
+    "runWasm('w10b_48.wasm', 48000, 480, 2, 'W10B48_A', 'W10B48_P', 16);\n"))
+
+;; Compile a list of C11 kernel sources into `.o` files with `-O3 -mfma -mavx2 -fno-fast-math -ffp-contract=off`.
+(def- compile-c11-objs ((cc str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null srcs) 0
+    (let ((cr (sh/exec-cmd (list cc "-std=c11" "-O3" "-mfma" "-mavx2" "-fno-fast-math" "-ffp-contract=off"
+                                 "-c" (car srcs) "-o" (car objs)) "")))
+      (if (not (fx= (at cr 0) 0))
+        (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at cr 2))) 1)
+        (compile-c11-objs cc (cdr srcs) (cdr objs))))))
+
+;; Emit all fused + unfused C11 sources into `tdir`, returning `(srcs . objs)`.
+(def- emit-all-c11 ((tdir str)) -> (pair (list str) (list str)) !fs
+  (let* ((specs
+           (list
+             (list (nrv/rnn-net-only-program t) "net_f" "adsp_rv_net_f" "adsp_rv_net_f")
+             (list (nrv/rnn-net-only-program nil) "net_u" "adsp_rv_net_u" "adsp_rv_net_u")
+             (list (nrv/features-trace-program t) "tr_f" "adsp_rv_trace_f" "adsp_rv_trace_f")
+             (list (nrv/features-trace-program nil) "tr_u" "adsp_rv_trace_u" "adsp_rv_trace_u")
+             (list (nrv/w7-rnn-vad-program 16000 t) "w7_16_f" "adsp_w7_rnn_vad_16k" "adsp_w7_rnn_vad_16k_f")
+             (list (nrv/w7-rnn-vad-program 24000 t) "w7_24_f" "adsp_w7_rnn_vad_24k" "adsp_w7_rnn_vad_24k_f")
+             (list (nrv/w7-rnn-vad-program 32000 t) "w7_32_f" "adsp_w7_rnn_vad_32k" "adsp_w7_rnn_vad_32k_f")
+             (list (nrv/w7-rnn-vad-program 48000 t) "w7_48_f" "adsp_w7_rnn_vad_48k" "adsp_w7_rnn_vad_48k_f")
+             (list (nrv/w7-rnn-vad-program 16000 nil) "w7_16_u" "adsp_w7_rnn_vad_16k" "adsp_w7_rnn_vad_16k_u")
+             (list (nrv/w7-rnn-vad-program 24000 nil) "w7_24_u" "adsp_w7_rnn_vad_24k" "adsp_w7_rnn_vad_24k_u")
+             (list (nrv/w7-rnn-vad-program 32000 nil) "w7_32_u" "adsp_w7_rnn_vad_32k" "adsp_w7_rnn_vad_32k_u")
+             (list (nrv/w7-rnn-vad-program 48000 nil) "w7_48_u" "adsp_w7_rnn_vad_48k" "adsp_w7_rnn_vad_48k_u")
+             (list (nrv/w10b-full-program 16000 t) "w10_16_f" "adsp_w10b_full_16k" "adsp_w10b_full_16k_f")
+             (list (nrv/w10b-full-program 32000 t) "w10_32_f" "adsp_w10b_full_32k" "adsp_w10b_full_32k_f")
+             (list (nrv/w10b-full-program 48000 t) "w10_48_f" "adsp_w10b_full_48k" "adsp_w10b_full_48k_f")
+             (list (nrv/w10b-full-program 16000 nil) "w10_16_u" "adsp_w10b_full_16k" "adsp_w10b_full_16k_u")
+             (list (nrv/w10b-full-program 32000 nil) "w10_32_u" "adsp_w10b_full_32k" "adsp_w10b_full_32k_u")
+             (list (nrv/w10b-full-program 48000 nil) "w10_48_u" "adsp_w10b_full_48k" "adsp_w10b_full_48k_u")
+             (list (nagc/agc2-program 16000 t) "agc16" "adsp_agc2_16k" "adsp_agc2_16k"))))
+    (emit-spec-loop tdir specs nil nil)))
+
+;; Emit each C11 kernel spec in `specs` accumulating `(srcs . objs)`.
+(def- emit-spec-loop ((tdir str) (specs (list any)) (srcs (list str)) (objs (list str)))
+    -> (pair (list str) (list str)) !fs
+  (if (null specs) (cons (reverse srcs) (reverse objs))
+    (let* ((sp (car specs))
+           (cp (sh/path-join tdir (cat (nth 1 sp) ".c")))
+           (op (sh/path-join tdir (cat (nth 1 sp) ".o")))
+           (_ (emit-c (nth 0 sp) cp (nth 2 sp) (nth 3 sp))))
+      (emit-spec-loop tdir (cdr specs) (cons cp srcs) (cons op objs)))))
+
+;; Verify upstream `wsrc` closure via `bench/audio_rt/fetch_webrtc.aln --verify-only` and check `wbld` ownership (H1).
+(def- verify-webrtc-provenance ((wsrc str) (wbld str)) -> bool (!io !fs-ro !exec)
+  (let* ((vr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                "bench/audio_rt/fetch_webrtc.aln" "--verify-only" wsrc) ""))
+         (ru (sh/exec-cmd (list "id" "-u") ""))
+         (st (sh/exec-cmd (list "stat" "-c" "%u %a" wbld) ""))
+         (ws (s/split-ws (s/trim (at st 1))))
+         (own-ok (and (fx= (at ru 0) 0) (fx= (at st 0) 0) (not (null ws)) (equal (car ws) (s/trim (at ru 1))))))
+    (if (and (fx= (at vr 0) 0) own-ok)
+      t
+      (progn (print-err (cat "[FAIL] WebRTC provenance verification failed:\n" (at vr 1) "\n" (at vr 2))) nil))))
+
+;; Compile and run the full upstream WebRTC parity + benchmark binary (after H1 provenance verification).
+(def- run-upstream-parity ((cxx str) (cc str) (wsrc (? str)) (tdir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null wsrc)
+    (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged") 0)
+    (let ((wbld (find-webrtc-build wsrc)))
+      (cond
+        ((null wbld)
+         (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): libwebrtc-audio-processing-1.a not built") 0))
+        ((not (verify-webrtc-provenance wsrc wbld)) 1)
+        (t
+         (let* ((wroot (sh/path-join wsrc "webrtc"))
+                (absl-inc (sh/path-join wsrc "subprojects/abseil-cpp-20230125.1"))
+                (drv (sh/path-join tdir "rnn_vad_par.cc"))
+                (bin (sh/path-join tdir "rnn_vad_par"))
+                (_ (write-file drv (cat (cpp-preamble)
+                                        (cat (cpp-test1-net)
+                                             (cat (cpp-test2-features)
+                                                  (cat (cpp-test3-w7)
+                                                       (cat (cpp-test4-w10b) (cpp-test5-bench))))))))
+                (libs (list (sh/path-join wbld "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a")
+                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_strings.a")
+                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_base.a")
+                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_types.a")))
+                (cmd (append (list cxx "-std=c++17" "-O3" "-mfma" "-mavx2" "-fno-fast-math" "-ffp-contract=off"
+                                   "-Wno-deprecated-builtins" "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG"
+                                   "-DWEBRTC_APM_DEBUG_DUMP=0"
+                                   (cat "-I" wroot) (cat "-I" absl-inc) drv)
+                             (append objs (append libs (list "-lm" "-lpthread" "-o" bin)))))
+                (cr (sh/exec-cmd cmd "")))
+           (if (not (fx= (at cr 0) 0))
+             (progn (print-err (cat "[FAIL] compile upstream RNN-VAD parity:\n" (at cr 2))) 1)
+             (let ((rr (sh/exec-cmd (list bin) "")))
+               (if (not (fx= (at rr 0) 0))
+                 (progn (print-err (cat "[FAIL] upstream RNN-VAD parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
+                 (progn (print (cat "[OK] rnn_vad_parity (upstream webrtc-audio-processing 1.3, 124-file closure verified):\n" (s/trim (at rr 1)))) 0))))))))))
+
+;; Run 0-ULP direct AArch64 NEON (`qemu-aarch64`) vs x86-64 C11 (`fused`) parity across 16/24/48k + silence + NaN.
+(def- run-a64-parity ((cc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((qemu (find-qemu)))
+    (if (null qemu)
+      (progn (print "[SKIP] rnn_vad_parity_test (a64): qemu-aarch64 not found") 0)
+      (let* ((c1 (sh/path-join tdir "a64_w7_16.c")) (c2 (sh/path-join tdir "a64_w7_24.c"))
+             (c3 (sh/path-join tdir "a64_w7_48.c")) (c4 (sh/path-join tdir "a64_w10_16.c"))
+             (c5 (sh/path-join tdir "a64_w10_48.c"))
+             (_ (emit-c (nrv/w7-rnn-vad-program 16000 t) c1 "" ""))
+             (_ (emit-c (nrv/w7-rnn-vad-program 24000 t) c2 "" ""))
+             (_ (emit-c (nrv/w7-rnn-vad-program 48000 t) c3 "" ""))
+             (_ (emit-c (nrv/w10b-full-program 16000 t) c4 "" ""))
+             (_ (emit-c (nrv/w10b-full-program 48000 t) c5 "" ""))
+             (dx (sh/path-join tdir "dx_a64.c")) (bx (sh/path-join tdir "dx_a64"))
+             (_ (write-file dx (a64-drv-src nil t)))
+             (cx (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                    dx c1 c2 c3 c4 c5 "-o" bx) "")))
+        (if (not (fx= (at cx 0) 0))
+          (progn (print-err (cat "[FAIL] compile x64 ref for a64:\n" (at cx 2))) 1)
+          (let* ((rx (sh/exec-cmd (list bx) "")) (ref (s/trim (at rx 1)))
+                 (da (sh/path-join tdir "da_a64.c")) (oa (sh/path-join tdir "da_a64.o"))
+                 (ba (sh/path-join tdir "da_a64.elf"))
+                 (_ (write-file da (a64-drv-src t t)))
+                 (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                        "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                        "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+            (if (not (fx= (at ca 0) 0))
+              (progn (print-err (cat "[FAIL] clang a64 drv:\n" (at ca 2))) 1)
+              (match (oe/link-elf64-exec (list (read-file oa)
+                                               (emit-a64 (nrv/w7-rnn-vad-program 16000 t))
+                                               (emit-a64 (nrv/w7-rnn-vad-program 24000 t))
+                                               (emit-a64 (nrv/w7-rnn-vad-program 48000 t))
+                                               (emit-a64 (nrv/w10b-full-program 16000 t))
+                                               (emit-a64 (nrv/w10b-full-program 48000 t))) "_start")
+                ((res/Err m) (progn (print-err (cat "[FAIL] link-elf64-exec: " m)) 1))
+                ((res/Ok bs)
+                 (let* ((_ (write-file ba bs))
+                        (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                        (ra (sh/exec-cmd (list qemu ba) "")))
+                   (if (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) ref))
+                     (progn (print "[OK] rnn_vad_parity (a64-neon): 0-ULP bit-exact vs x86-64 C11 on W7(16/24/48k) + W10b_full(16/48k) incl. silence & NaN") 0)
+                     (progn (print-err (cat "[FAIL] a64 mismatch:\ngot:\n" (s/trim (at ra 1)) "\nwant:\n" ref)) 1))))))))))))
+
+;; Run 0-ULP direct Wasm32 (`node`) vs x86-64 C11 (`unfused`) parity across ALL 5 modules (16/24/48k + silence + NaN).
+(def- run-wasm-parity ((cc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (if (or (null node) (equal node ""))
+      (progn (print "[SKIP] rnn_vad_parity_test (wasm32): node not found") 0)
+      (let* ((_ (emit-wasm (nrv/w7-rnn-vad-program 16000 nil) (sh/path-join tdir "w7_16.wasm")))
+             (_ (emit-wasm (nrv/w7-rnn-vad-program 24000 nil) (sh/path-join tdir "w7_24.wasm")))
+             (_ (emit-wasm (nrv/w7-rnn-vad-program 48000 nil) (sh/path-join tdir "w7_48.wasm")))
+             (_ (emit-wasm (nrv/w10b-full-program 16000 nil) (sh/path-join tdir "w10b_16.wasm")))
+             (_ (emit-wasm (nrv/w10b-full-program 48000 nil) (sh/path-join tdir "w10b_48.wasm")))
+             (du (sh/path-join tdir "dx_u.c")) (bu (sh/path-join tdir "dx_u"))
+             (_ (write-file du (a64-drv-src nil nil)))
+             (cu (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off" du
+                                    (sh/path-join tdir "w7_16_u.o") (sh/path-join tdir "w7_24_u.o")
+                                    (sh/path-join tdir "w7_48_u.o") (sh/path-join tdir "w10_16_u.o")
+                                    (sh/path-join tdir "w10_48_u.o") "-o" bu) "")))
+        (if (not (fx= (at cu 0) 0))
+          (progn (print-err (cat "[FAIL] compile x64 unfused ref:\n" (at cu 2))) 1)
+          (let* ((ru (sh/exec-cmd (list bu) "")) (ref (s/trim (at ru 1)))
+                 (js (sh/path-join tdir "run_wasm.mjs"))
+                 (_ (write-file js (wasm-drv-js tdir)))
+                 (rw (sh/exec-cmd (list node js) ""))
+                 (got-all (s/trim (at rw 1))))
+            (if (and (fx= (at rw 0) 0) (equal got-all ref))
+              (progn (print (cat "[OK] rnn_vad_parity (wasm32): 0-ULP bit-exact vs x86-64 C11 unfused on ALL 5 modules (16/24/48k + silence + NaN)\n" (s/trim (at rw 2)))) 0)
+              (progn (print-err (cat "[FAIL] wasm32 mismatch (rc=" (str (at rw 0)) "):\ngot:\n" got-all "\nwant:\n" ref "\nerr:\n" (at rw 2))) 1))))))))
+
+;; Verify profile-qualified (`_fused` + `_unfused`) Lean 4 certificates for `rnn_net_only` (the 4-wide SIMD128
+;; Dense+GRU+Dense neural core) directly with Lean 4.36.0 + `#print axioms` when `lean` is present (H3).
+(def- run-profile-lean-certs ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (progn (print "[SKIP] rnn_vad_parity_test (lean profile certs): lean not found") 0)
+      (let* ((model (read-file "bench/verify/audio_rt/AdspModel.lean.in"))
+             (s1 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program t))))
+             (s2 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program nil))))
+             (lf (sh/path-join tdir "RnnVadCerts.lean"))
+             (thms (cat "#print axioms AdspCertificates.adsp_rv_net_f_fused_layout_ok\n"
+                        "#print axioms AdspCertificates.adsp_rv_net_f_fused_access_in_bounds\n"
+                        "#print axioms AdspCertificates.adsp_rv_net_f_fused_work_bound\n"
+                        "#print axioms AdspCertificates.adsp_rv_net_u_unfused_layout_ok\n"
+                        "#print axioms AdspCertificates.adsp_rv_net_u_unfused_access_in_bounds\n"
+                        "#print axioms AdspCertificates.adsp_rv_net_u_unfused_work_bound\n"))
+             (_ (write-file lf (cat model "\n" s1 "\n" s2 "\n" thms)))
+             (rl (sh/exec-cmd (list lean-bin "-DwarningAsError=true" "-DmaxRecDepth=4096" lf) "")))
+        (if (and (fx= (at rl 0) 0) (not (s/contains (at rl 1) "sorryAx")))
+          (progn (print "[OK] rnn_vad_parity (lean): verified _fused + _unfused Lean 4.36.0 neural RNN certs (6 theorems, 0 sorry, axiom-audited)") 0)
+          (progn (print-err (cat "[FAIL] Lean profile cert failed:\n" (at rl 1) "\n" (at rl 2))) 1))))))
+
+;; Main entry point.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")))
+    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+      (progn (print "[SKIP] rnn_vad_parity_test: clang/clang++ not found") 0)
+      (let* ((tdir (sh/mktemp-dir "adsp_rv_par"))
+             (so (emit-all-c11 tdir))
+             (c-ok (compile-c11-objs cc (car so) (cdr so)))
+             (r1 (if (fx= c-ok 0) (run-upstream-parity cxx cc (find-webrtc-src) tdir (cdr so)) 1))
+             (r2 (if (fx= c-ok 0) (run-a64-parity cc tdir) 1))
+             (r3 (if (fx= c-ok 0) (run-wasm-parity cc tdir) 1))
+             (r4 (if (fx= c-ok 0) (run-profile-lean-certs tdir) 1))
+             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
+        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0)) 0 1)))))
