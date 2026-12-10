@@ -3543,6 +3543,34 @@ private fun xavA64NegW6CatchCases(): List<Any?> {
                 )
             ),
             "catch record installed outside an active x29 frame"
+        ),
+        listOf(
+            "a64-neg-w6-paired-catch-enter-alias",
+            true,
+            xavA64Dump(
+                "xfn_w6e15",
+                listOf(
+                    listOf("lbl", "xfn_w6e15"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("ldr-x", 1L, 28L, 208L),
+                    listOf("add-i", 2L, 1L, 32L),
+                    listOf("add-i12", 0L, 28L, 15L),
+                    listOf("add-i", 0L, 0L, 1952L),
+                    listOf("cmp-r", 2L, 0L),
+                    listOf("bcond", "cs", ".Lh"),
+                    listOf("stp-off", 1L, 29L, 2L, 0L),
+                    listOf("mov-rr", 0L, 31L),
+                    listOf("adr-lbl", 0L, ".Lh"),
+                    listOf("stp-off", 0L, 0L, 2L, 2L),
+                    listOf("str-x", 2L, 28L, 208L),
+                    listOf("lbl", ".Lh"),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "catch record field store outside the verified catch-enter sequence"
         )
     )
 }
@@ -4186,6 +4214,62 @@ private fun xavA64W6PosCases(): List<Any?> {
                     listOf("mov-rr", 31L, 16L),
                     listOf("ldr-x", 16L, 9L, 24L),
                     listOf("br", 16L)
+                )
+            )
+        ),
+        listOf(
+            "a64-pos-w6-catch-enter-paired-5",
+            true,
+            xavA64Dump(
+                "xfn_w6p19",
+                listOf(
+                    listOf("lbl", "xfn_w6p19"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 144L),
+                    listOf("stp-off", 20L, 19L, 29L, -3L),
+                    listOf("stp-off", 22L, 21L, 29L, -5L),
+                    listOf("stp-off", 24L, 23L, 29L, -7L),
+                    listOf("stur-x", 25L, 29L, -72L),
+                    listOf("stp-d-off", 9L, 8L, 29L, -11L),
+                    listOf("stp-d-off", 11L, 10L, 29L, -13L),
+                    listOf("stp-d-off", 13L, 12L, 29L, -15L),
+                    listOf("stp-d-off", 15L, 14L, 29L, -17L),
+                    listOf("ldr-x", 1L, 28L, 208L),
+                    listOf("cbz", 1L, ".Lz"),
+                    listOf("add-i", 2L, 1L, 32L),
+                    listOf("add-i12", 0L, 28L, 15L),
+                    listOf("add-i", 0L, 0L, 1952L),
+                    listOf("cmp-r", 2L, 0L),
+                    listOf("bcond", "cs", "rt_err_catch_depth"),
+                    listOf("b", ".Lg"),
+                    listOf("lbl", ".Lz"),
+                    listOf("add-i12", 2L, 28L, 2L),
+                    listOf("add-i", 2L, 2L, 512L),
+                    listOf("lbl", ".Lg"),
+                    listOf("stp-off", 1L, 29L, 2L, 0L),
+                    listOf("mov-rr", 0L, 31L),
+                    listOf("adr-lbl", 16L, ".Lh"),
+                    listOf("stp-off", 0L, 16L, 2L, 2L),
+                    listOf("str-x", 2L, 28L, 208L),
+                    listOf("bl", "rt_b_car"),
+                    listOf("ldr-x", 16L, 28L, 208L),
+                    listOf("ldr-x", 16L, 16L, 0L),
+                    listOf("str-x", 16L, 28L, 208L),
+                    listOf("b", ".Ld"),
+                    listOf("lbl", ".Lh"),
+                    listOf("ldp-off", 20L, 19L, 29L, -3L),
+                    listOf("ldp-off", 22L, 21L, 29L, -5L),
+                    listOf("ldp-off", 24L, 23L, 29L, -7L),
+                    listOf("ldur-x", 25L, 29L, -72L),
+                    listOf("ldp-d-off", 9L, 8L, 29L, -11L),
+                    listOf("ldp-d-off", 11L, 10L, 29L, -13L),
+                    listOf("ldp-d-off", 13L, 12L, 29L, -15L),
+                    listOf("ldp-d-off", 15L, 14L, 29L, -17L),
+                    listOf("lbl", ".Ld"),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
                 )
             )
         ),

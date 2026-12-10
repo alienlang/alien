@@ -3729,18 +3729,18 @@ fn xa_fev_type_decl_p(hhd: Val) -> Val {
     ((hhd == "struct") || ((hhd == "defstruct") || ((hhd == "data") || (hhd == "type"))))
 }
 
-/// Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-/// returning `nil` on duplicate or malformed def helpers.
+/// Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+/// (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 // local
 fn xa_fev_collect_hnames(helpers: Val, harity: Val) -> Val {
-    if helpers.is_none() {
+    if (helpers.is_none() || harity.is_none()) {
         harity
     } else {
         let hf = head(helpers);
         if (pairp(hf) && symbolp(head(hf))) {
             let hhd = string_downcase(head(hf).to_string());
             if al_truthy(&(xa_fev_type_decl_p(hhd))) {
-                xa_fev_collect_hnames(tail(helpers), harity)
+                xa_fev_collect_hnames(tail(helpers), xa_umac_fev_add_tdecl(hhd, hf, harity))
             } else if ((xa_fev_plen(hf, 0) >= 4) &&
                 symbolp(nth(1, hf)) &&
                 (!(nth(1, hf)).is_none()) &&
