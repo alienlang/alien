@@ -566,8 +566,23 @@ def _bench_pt_cell(rank, dev, spec, warmup, steps_per):
     return rec
 
 
+def _detect_nccl_version():
+    """Returns runtime NCCL version from libnccl.so.2 (fallback: torch.cuda.nccl)."""
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libnccl.so.2")
+        ver = ctypes.c_int()
+        if lib.ncclGetVersion(ctypes.byref(ver)) == 0 and ver.value > 0:
+            v = ver.value
+            return f"{v // 10000}.{(v % 10000) // 100}.{v % 100}"
+    except Exception:
+        pass
+    return ".".join(map(str, torch.cuda.nccl.version()))
+
+
 def run_pt_worker(args):
     """Runs one torch.distributed rank across all requested CP/Ring cells."""
+    os.environ.setdefault("NCCL_SHM_DISABLE", "0")
     torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -581,7 +596,8 @@ def run_pt_worker(args):
     out = {
         "world": 8,
         "torch_version": torch.__version__,
-        "nccl_version": ".".join(map(str, torch.cuda.nccl.version())),
+        "nccl_version": _detect_nccl_version(),
+        "pytorch_nccl_compile_version": ".".join(map(str, torch.cuda.nccl.version())),
         "token_ops_mode": _detect_token_ops_mode(),
     }
     for sp in specs:
@@ -678,6 +694,10 @@ def merge_results(aln_path, pt_path, out_path):
         }
 
     tok_mode = pt.get("token_ops_mode", "eager_token_ops")
+    aln_nccl = aln.get("nccl_version", "unknown")
+    pt_nccl = pt.get("nccl_version", "unknown")
+    pt_compile_nccl = pt.get("pytorch_nccl_compile_version", "unknown")
+    nccl_ver = aln_nccl if aln_nccl == pt_nccl else f"alien={aln_nccl}, pytorch={pt_nccl}"
     out = {
         "meta": {
             "benchmark": "8x A100-40GB Long-Context Zig-Zag Ring FA2 & Context-Parallel Training",
@@ -685,7 +705,11 @@ def merge_results(aln_path, pt_path, out_path):
             "gpu_count": 8,
             "model": MODEL_CFG,
             "pytorch_version": pt.get("torch_version", "2.8.0+cu128"),
-            "nccl_version": pt.get("nccl_version", "2.27.3"),
+            "nccl_version": nccl_ver,
+            "alien_nccl_version": aln_nccl,
+            "pytorch_nccl_version": pt_nccl,
+            "pytorch_nccl_compile_version": pt_compile_nccl,
+            "nccl_shm_disable": 0,
             "pytorch_baseline": (
                 f"native_FA2_GQA + async_batch_isend_irecv_zigzag_ring + "
                 f"{tok_mode} + activation_checkpointing + chunked_ce_2048 + fused_AdamW"

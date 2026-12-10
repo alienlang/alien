@@ -640,10 +640,10 @@
              (w-nxt (if (fx= nxt 0) (get fw "w0") (get fw "w1"))))
         ;; Prefetch layer l+1 (or head on last layer) overlapped with layer l compute.
         (if (fx< (fx+ l 1) nlay)
-          (must (cst/nccl-allgather-async! sess pg (f8buf-ws (buf-layer e (fx+ l 1))) w-nxt
-                                           (if (fx>= l 1) ev-wd-nxt 0) ev-ag-nxt) "f2 ag fwd next")
-          (must (cst/nccl-allgather-async! sess pg (f8buf-ws (buf-head e)) (get fw "w-head")
-                                           0 (get fw "ev-ag-h")) "f2 ag fwd head"))
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e (fx+ l 1))) w-nxt
+                                       (if (fx>= l 1) ev-wd-nxt (eg e "e-ready")) ev-ag-nxt) "f2 ag fwd next")
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-head e)) (get fw "w-head")
+                                       (eg e "e-ready") (get fw "ev-ag-h")) "f2 ag fwd head"))
         (emit-attn-fwd! e l)
         (emit-mlp-fwd! e l)
         ;; Wait for next layer's (or head's) weights before emit-next-norm! reads its norm weight.
@@ -676,8 +676,8 @@
           nil)
         ;; Prefetch layer l-1 overlapped with layer l recompute + backward.
         (if (fx> l 0)
-          (must (cst/nccl-allgather-async! sess pg (f8buf-ws (buf-layer e (fx- l 1))) w-nxt
-                                           (if (fx< l (fx- nlay 1)) ev-wd-nxt 0) ev-ag-nxt) "f2 bwd ag prev")
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e (fx- l 1))) w-nxt
+                                       (if (fx< l (fx- nlay 1)) ev-wd-nxt 0) ev-ag-nxt) "f2 bwd ag prev")
           nil)
         ;; Ensure previous ReduceScatter on g-ping[cur] (from layer l+2) completed before zeroing.
         (if (fx<= (fx+ l 2) (fx- nlay 1))
@@ -694,7 +694,7 @@
         (emit-attn-bwd! e l)
         (emit-norm1-bwd! e l)
         (must (cst/event-record! sess ev-wd-cur 0) "f2 bwd rec wd")
-        (must (cst/nccl-reducescatter-async! sess pg g-cur gs-dst "mean" ev-wd-cur ev-rs-cur) "f2 rs layer")
+        (must (cst/shm-dma-rs-async! sess pg g-cur gs-dst ev-wd-cur ev-rs-cur) "f2 rs layer")
         (if (fx> nm 1)
           (progn
             (must (cst/stream-wait-event! sess 0 ev-rs-cur) "f2 wait rs micro")
@@ -711,9 +711,12 @@
            (gs-h-dst (if (fx> nm 1) (get fw "gs-tmp-h") (f8buf-gs (buf-head e))))
            (gs-e-dst (if (fx> nm 1) (get fw "gs-tmp-e") (f8buf-gs (buf-emb e)))))
       (load-micro! e mb)
-      ;; AllGather emb and layer 0 upfront.
-      (must (cst/nccl-allgather-async! sess pg (f8buf-ws (buf-emb e)) (get fw "w-emb") 0 (get fw "ev-ag-e")) "f2 ag emb")
-      (must (cst/nccl-allgather-async! sess pg (f8buf-ws (buf-layer e 0)) (get fw "w0") 0 (get fw "ev-ag0")) "f2 ag l0")
+      ;; AllGather emb and layer 0 upfront (ordered after stream-0 optimizer updates via e-ready).
+      (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec step start")
+      (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-emb e)) (get fw "w-emb")
+                                   (eg e "e-ready") (get fw "ev-ag-e")) "f2 ag emb")
+      (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e 0)) (get fw "w0")
+                                   (eg e "e-ready") (get fw "ev-ag0")) "f2 ag l0")
       (must (cst/stream-wait-event! sess 0 (get fw "ev-ag-e")) "f2 wait emb")
       (must (cst/stream-wait-event! sess 0 (get fw "ev-ag0")) "f2 wait l0")
       (emit-emb-fwd! e)
@@ -727,8 +730,8 @@
         nil)
       (emit-head! e)
       (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec head bwd")
-      (must (cst/nccl-reducescatter-async! sess pg (get fw "g-head") gs-h-dst "mean"
-                                           (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs head")
+      (must (cst/shm-dma-rs-async! sess pg (get fw "g-head") gs-h-dst
+                                   (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs head")
       (if (fx> nm 1)
         (progn (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 wait rs head micro")
                (must (ra/scale8-add-inplace! sess (f8buf-gs (buf-head e)) gs-h-dst (f8buf-ns (buf-head e))) "f2 acc gsh"))
@@ -738,12 +741,15 @@
       ;; Embedding backward -> ReduceScatter emb grads.
       (emit-emb-bwd! e)
       (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec emb bwd")
-      (must (cst/nccl-reducescatter-async! sess pg (get fw "g-emb") gs-e-dst "mean"
-                                           (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs emb")
+      (must (cst/shm-dma-rs-async! sess pg (get fw "g-emb") gs-e-dst
+                                   (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs emb")
       (if (fx> nm 1)
         (progn (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 wait rs emb micro")
                (must (ra/scale8-add-inplace! sess (f8buf-gs (buf-emb e)) gs-e-dst (f8buf-ns (buf-emb e))) "f2 acc gse"))
         nil)
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 join rs h")
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-rs0")) "f2 join rs0")
+      (if (fx> nlay 1) (must (cst/stream-wait-event! sess 0 (get fw "ev-rs1")) "f2 join rs1") nil)
       (comm-join! e)))
 
   ;; ---------------------------------------------------------------------------

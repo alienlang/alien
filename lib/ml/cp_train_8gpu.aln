@@ -139,6 +139,9 @@
              (sp0 (if (fx= dp-pg 3) (list 3) nil))
              (sp1 (if (fx= cp-pg 2) (cons 2 sp0) sp0))
              (sp2 (if (fx= tp-pg 1) (cons 1 sp1) sp1)))
+        (must (rt/rt-enable-fast-ipc! sess) "cp fast ipc")
+        (if (fx> cp 1) (must (rt/rt-rpc sess (cat "DIST_HOSTRED " (str cp-pg) " 1048576")) "cp hostred") nil)
+        (if (fx> dp 1) (must (rt/rt-rpc sess (cat "DIST_HOSTRED " (str dp-pg) " 1048576")) "dp hostred") nil)
         (map "world-pg" wpg "tp-pg" tp-pg "cp-pg" cp-pg "dp-pg" dp-pg "split-pgs" sp2
              "world" world "rank" rank "cp" cp "cpr" cpr "tp" tp "tpr" tpr "dp" dp "dpr" dpr))))
 
@@ -370,8 +373,23 @@
           (must (ra/scale8-add-inplace! sess dst (sc e "f32tmp") md) "cp add resid bf16"))
         (must (ra/scale8-add-inplace! sess dst mo md) "cp add resid f32"))))
 
+  ;; Allocates n-cnt slots of dtype dt and length numel.
+  (def- alloc-slots! ((sess rt/RtSession) (dt str) (n-cnt i64) (numel i64) (ctx str) (acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (fx<= n-cnt 0) (reverse acc)
+      (alloc-slots! sess dt (fx- n-cnt 1) numel ctx (cons (alloc! sess dt numel ctx) acc))))
+
+  ;; Allocates per-layer saved attention outputs (o0, o1) and LSEs (lse0, lse1) for selective checkpointing.
+  (def- alloc-saved-attn! ((sess rt/RtSession) (nlay i64) (adt str) (nq-c i64) (q-rows i64))
+    -> any (!io !net !try)
+    (map "os0" (alloc-slots! sess adt nlay nq-c "cp save o0" nil)
+         "os1" (alloc-slots! sess adt nlay nq-c "cp save o1" nil)
+         "lses0" (alloc-slots! sess "f32" nlay q-rows "cp save lse0" nil)
+         "lses1" (alloc-slots! sess "f32" nlay q-rows "cp save lse1" nil)))
+
   ;; Layer l forward with Zig-Zag RoPE + Zig-Zag Ring FlashAttention-2 + SwiGLU MLP.
-  ;; When need-mo is t, also computes mo and writes next layer's residual x.
+  ;; When need-mo is t, runs Ring FA2 and saves (o0, o1, lse0, lse1) for selective checkpointing;
+  ;; when need-mo is nil (backward recompute), reuses saved attention outputs and skips Ring FA2 forward.
   (def- emit-layer-fwd! ((e CpEngine) (l i64) (need-mo bool)) -> any (!io !net !try)
     (let* ((sess (es e)) (b (buf-layer e l)) (w (cpbuf-w b)) (x-in (nth l (eg e "xs")))
            (m-loc (eg e "m-loc")) (m-c (eg e "m-c")) (bm (eg e "bm")) (c (eg e "c"))
@@ -379,7 +397,10 @@
            (d (dv e "d")) (dh (dv e "dh")) (hl (dv e "hl")) (kvl (dv e "kvl"))
            (qkvl (dv e "qkvl")) (hdl (dv e "hdl")) (ffl (dv e "ffl"))
            (eps (pt/ptmodel-eps (cpengine-model e))) (qkv (sc e "qkv")) (qkv1 (at qkv (fx* m-c qkvl)))
-           (rs (eg e "ring")) (ov (pt/ptopts-overlap (cpengine-opts e))))
+           (rs (eg e "ring")) (ov (pt/ptopts-overlap (cpengine-opts e)))
+           (sa (eg e "sa")) (so0 (nth l (get sa "os0"))) (so1 (nth l (get sa "os1")))
+           (sl0 (nth l (get sa "lses0"))) (sl1 (nth l (get sa "lses1")))
+           (bf (pt/ptopts-bf16 (cpengine-opts e))) (q-rows (fx* bm (fx* hl c))))
       (must (xf/xf-rmsnorm-fwd! sess x-in (at w 0) (sc e "h1") (sc e "inv1") m-loc d eps) "cp rms1")
       (lin-fwd! e (sc e "h1") (at w (dv e "o-qkv")) qkv m-loc qkvl d)
       ;; Zig-Zag RoPE chunk 0 (pos_off = off0) and chunk 1 (pos_off = off1)
@@ -394,8 +415,19 @@
                                         (at qkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
                              (list (sc e "k1") (sc e "v1") nil) (eg e "cos") (eg e "sin")
                              bm c kvl dh 1 0 qkvl 1 0 nil off1) "cp rope kv1")
-      ;; Zig-Zag Ring FlashAttention-2 forward across CP ranks
-      (ra/ring-attn-fwd! rs (sc e "q0") (sc e "q1") (sc e "k0") (sc e "k1") (sc e "v0") (sc e "v1") ov)
+      ;; Selective checkpointing: run Ring FA2 in forward and save (o0, o1, lse0, lse1); reuse in backward.
+      (if need-mo
+        (progn
+          (ra/ring-attn-fwd! rs (sc e "q0") (sc e "q1") (sc e "k0") (sc e "k1") (sc e "v0") (sc e "v1") ov)
+          (must (cg/cg-copy-into! sess (ra/ring-attn-o0 rs) so0) "cp save o0")
+          (must (cg/cg-copy-into! sess (ra/ring-attn-o1 rs) so1) "cp save o1")
+          (must (cg/cg-copy-into! sess (ra/ring-attn-lse0 rs) sl0) "cp save lse0")
+          (must (cg/cg-copy-into! sess (ra/ring-attn-lse1 rs) sl1) "cp save lse1"))
+        (progn
+          (must (cg/cg-copy-into! sess so0 (ra/ring-attn-o0 rs)) "cp load o0")
+          (must (cg/cg-copy-into! sess so1 (ra/ring-attn-o1 rs)) "cp load o1")
+          (must (ra/ring-attn-lse-to-norm! sess sl0 (ra/ring-attn-norm0 rs) q-rows bf) "cp load norm0")
+          (must (ra/ring-attn-lse-to-norm! sess sl1 (ra/ring-attn-norm1 rs) q-rows bf) "cp load norm1")))
       (must (xf/xf-rope-fwd! sess (list (ra/ring-attn-o0 rs) nil nil) (list (sc e "om") nil nil)
                              nil nil bm c hl dh 0 1 0 0 hdl nil 0) "cp merge o0")
       (must (xf/xf-rope-fwd! sess (list (ra/ring-attn-o1 rs) nil nil) (list (at (sc e "om") (fx* m-c hdl)) nil nil)
@@ -522,16 +554,20 @@
     (must (cst/event-record! (es e) (eg e "ev-done") -1) "cp rec done")
     (must (cst/stream-wait-event! (es e) -2 (eg e "ev-done")) "cp wait done"))
 
+  ;; Reduces all parameter buffers on pg via stream-ordered DIST_ALLREDUCE (uses AVX-512 host-reduce when enabled).
+  (def- ar-bufs-go! ((sess rt/RtSession) (pg i64) (bs (list CpBuf)) (seq i64)) -> any (!io !net !try)
+    (if (null bs)
+      nil
+      (let ((g (cpbuf-g (car bs))))
+        (must (rt/rt-dist-allreduce-into sess pg seq "mean" g g) "cp hr ar mean")
+        (ar-bufs-go! sess pg (cdr bs) (fx+ seq 1)))))
+
   ;; Reduces gradients across CP, DP, and TP-replicated parameters.
   (def- sync-grads! ((e CpEngine)) -> any (!io !net !try)
     (let* ((sess (es e)) (mesh (eg e "mesh")) (cp (get mesh "cp")) (dp (get mesh "dp")) (tp (get mesh "tp"))
            (cp-pg (get mesh "cp-pg")) (dp-pg (get mesh "dp-pg")) (tp-pg (get mesh "tp-pg")) (d (dv e "d")))
-      (if (fx> cp 1)
-        (progn (each! (eg e "bufs") (lambda (b) (comm-ar! e cp-pg (cpbuf-g b) "mean"))) (comm-join! e))
-        nil)
-      (if (fx> dp 1)
-        (progn (each! (eg e "bufs") (lambda (b) (comm-ar! e dp-pg (cpbuf-g b) "mean"))) (comm-join! e))
-        nil)
+      (if (fx> cp 1) (ar-bufs-go! sess cp-pg (eg e "bufs") 5000) nil)
+      (if (fx> dp 1) (ar-bufs-go! sess dp-pg (eg e "bufs") 6000) nil)
       (if (fx> tp 1)
         (progn
           (comm-ar! e tp-pg (cpbuf-g (buf-emb e)) "mean")
@@ -610,6 +646,9 @@
              (ce-chunk (pick-ce-chunk m-loc 2048))
              (bufs (make-bufs! sess dm opts tpr))
              (xs (alloc-xs! sess (get dm "L") (fx* m-loc (get dm "d")) nil))
+             (sa (alloc-saved-attn! sess (get dm "L") adt
+                                    (fx* bm (fx* (get dm "hl") (fx* c (get dm "dh"))))
+                                    (fx* bm (fx* (get dm "hl") c))))
              (scr (alloc-scratch! sess dm opts adt m-loc bm c nm ce-chunk))
              (half (fx/ (get dm "dh") 2))
              (p-rope (if (fx> s-tot (get dm "smax")) s-tot (get dm "smax")))
@@ -632,7 +671,7 @@
              (rcfg (ra/make-ringattncfg bm (get dm "hl") (get dm "kvl") s-tot (get dm "dh")
                                         bf (f64/ 1.0 (f64sqrt (f64 (get dm "dh"))))))
              (ring (ra/ring-attn-new! sess (get mesh "cp-pg") cpr cp rcfg t))
-             (st (map "dm" dm "mesh" mesh "bufs" bufs "xs" xs "sc" scr "ring" ring
+             (st (map "dm" dm "mesh" mesh "bufs" bufs "xs" xs "sa" sa "sc" scr "ring" ring
                       "c" c "m-c" m-c "m-loc" m-loc "bm" bm "b-local" b-local
                       "off0" off0 "off1" off1 "ce-chunk" ce-chunk
                       "cos" cos "sin" sin "state" state "olist" olist "z" z "zlist" zlist
