@@ -4096,7 +4096,8 @@ func xaRtBssBufferP(lbl any) any {
 		alEqual(lbl, "rt_uring_tab") ||
 		alEqual(lbl, "rt_pal_futex_table") ||
 		alEqual(lbl, "rt_lib_init_errbuf") ||
-		alEqual(lbl, "rt_lib_pool_thr"))
+		alEqual(lbl, "rt_lib_pool_thr") ||
+		alEqual(lbl, "xa_qs_cells"))
 }
 
 // Recognize an optional alignment before the next object in either target's data IR.
@@ -4175,10 +4176,11 @@ func xaStreamFinishElfParts(sst any, rtdata any, udata any, bsssize any, noteDes
 	dataoff := xaPageAlign(codeend)
 	datavaddr := (vbase + dataoff)
 	rtSplit := xaRtBssSplit(rtdata, 0, 49)
+	uSplit := xaRtBssSplit(udata, 0, 49)
 	prd := xaPass1Data(alHead(rtSplit), 0, datavaddr, tbl1)
 	rtnorm := alHead(prd)
 	rtdsz := alHead(alTail(prd))
-	pud := xaPass1Data(udata, rtdsz, datavaddr, alTail(alTail(prd)))
+	pud := xaPass1Data(alHead(uSplit), rtdsz, datavaddr, alTail(alTail(prd)))
 	unorm := alHead(pud)
 	datasz := alHead(alTail(pud))
 	tbl2 := alTail(alTail(pud))
@@ -4186,13 +4188,23 @@ func xaStreamFinishElfParts(sst any, rtdata any, udata any, bsssize any, noteDes
 	bssend := alWrap((bssbase + bsssize))
 	rtBssSize := alHead(alTail(rtSplit))
 	rtBssBase := func() any { if (rtBssSize == 0) { return bssend }; return alWrap((bssend + xaAlign16Pad(bssend))) }()
-	tbl3 := xaRtBssBindLabels(
+	uBssSize := alHead(alTail(uSplit))
+	uBssBase := func() any {
+		e := alWrap((rtBssBase + rtBssSize))
+		if (uBssSize == 0) {
+			return e
+		} else {
+			return alWrap((e + xaAlign16Pad(e)))
+		}
+	}()
+	tbl3a := xaRtBssBindLabels(
 		alTail(alTail(rtSplit)),
 		alWrap((datavaddr + rtBssBase)),
 		xaLblPut("xa_bss_base", alWrap((datavaddr + bssbase)), tbl2),
 	)
+	tbl3 := xaRtBssBindLabels(alTail(alTail(uSplit)), alWrap((datavaddr + uBssBase)), tbl3a)
 	entry := xaLookupLabel("_start", tbl3)
-	dmemsz := alWrap((rtBssBase + rtBssSize))
+	dmemsz := alWrap((uBssBase + uBssSize))
 	padlen := (dataoff - codeend)
 	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, nil)
 	r5 := xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)
