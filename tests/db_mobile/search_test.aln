@@ -1016,6 +1016,39 @@
                            ((res/Err _) nil)
                            ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2)))))))))))))))))
 
+;; Group 9: `search-bulk-load-stream` parity with `search-bulk-load` + delete on zero-dttids CompactSeg.
+(def- g-stream-bulk-and-lazy-dttids () -> bool
+  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0))
+               (sr/make-staticrankspec t 3 t)))
+         (r0 (vec (dbt/DbInt 10) (dbt/DbText "alpha beta") (dbt/DbText "gamma common") (dbt/DbInt 100)))
+         (r1 (vec (dbt/DbInt 20) (dbt/DbText "beta delta") (dbt/DbText "common alpha") (dbt/DbInt 200)))
+         (r2 (vec (dbt/DbInt 30) (dbt/DbText "epsilon") (dbt/DbText "common gamma") (dbt/DbInt 150)))
+         (batch (list (cons 10 r0) (cons 20 r1) (cons 30 r2)))
+         (opts (sr/make-searchopts 10 nil 1)))
+    (match (sr/search-bulk-load sd batch)
+      ((res/Err _) nil)
+      ((res/Ok idx-b)
+       (match (sr/search-bulk-load-stream sd 3 0
+                (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                  (cond
+                    ((fx= ord 0) (cons (fx+ st 1) (cons 10 r0)))
+                    ((fx= ord 1) (cons (fx+ st 1) (cons 20 r1)))
+                    (t (cons (fx+ st 1) (cons 30 r2))))))
+         ((res/Err _) nil)
+         ((res/Ok idx-s)
+          (let* ((del-b (sr/search-delete idx-b 20))
+                 (del-s (sr/search-delete idx-s 20)))
+            (and (equal (sr/search-matches idx-b "al" 10 nil) (sr/search-matches idx-s "al" 10 nil))
+                 (equal (sr/search-matches idx-b "common" 10 nil) (sr/search-matches idx-s "common" 10 nil))
+                 (equal (sr/search-matches del-b "beta" 10 nil) (sr/search-matches del-s "beta" 10 nil))
+                 (fx= (sr/search-index-live-n del-s) 2)
+                 (match (sr/search-query idx-b "alpha" opts nil)
+                   ((res/Err _) nil)
+                   ((res/Ok q1)
+                    (match (sr/search-query idx-s "alpha" opts nil)
+                      ((res/Err _) nil)
+                      ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2))))))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1027,4 +1060,5 @@
     ((not (g-c1-fast2-overflow)) 6)
     ((not (g-nf3-neg-pk-parity)) 7)
     ((not (g-h1-10k-put-and-merge)) 8)
+    ((not (g-stream-bulk-and-lazy-dttids)) 9)
     (t 0)))
