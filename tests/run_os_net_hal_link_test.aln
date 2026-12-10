@@ -23,6 +23,7 @@
 (import os_hal_core :as hc)
 (import os_net_abi :as abi)
 (import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as pv6)
 (import os_net_l2l3 :as l2)
 (import os_net_core_state :as cs)
 (import os_net_core :as core)
@@ -53,13 +54,15 @@
     (strbuf-to-str sb)
     (seed32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
 
-;; Build a T2 native NetBrokerState and initial HalReg with group 1 attached to kernel dom 1.
+;; Build a T2 native NetBrokerState (with v6 allow_hal_admin_resume = 1 per V24) and initial HalReg
+;; with group 1 attached to kernel dom 1.
 (def- boot-t2-hal () -> (pair cs/NetBrokerState hc/HalReg)
   (let* ((t1p (prof/os-net-demo-policy-t1))
-         (pol (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 2
-                                   (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
-                                   (prof/netpolicy-domains t1p) (prof/netpolicy-interfaces t1p)
-                                   nil nil nil nil))
+         (v6e (pv6/make-netpolicyv6ext (pv6/V6FLAG-ALLOW-HAL-ADMIN-RESUME) nil nil nil))
+         (pol (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 2
+                                      (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
+                                      (prof/netpolicy-domains t1p) (prof/netpolicy-interfaces t1p)
+                                      nil nil nil nil v6e))
          (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
          (r0 (hc/hal-reg-empty 1 1000 1 1 1))
          (r1 (hc/hal-add-device r0 1 1 1))
