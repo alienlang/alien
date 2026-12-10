@@ -1,0 +1,40 @@
+{
+  "schema": "alien_games_g4_v1",
+  "timestamp_utc": "2026-12-10T05:34:57.955Z",
+  "runtime": "Node v24.19.0",
+  "g4a_saucer_breaker_o1": {
+    "opt": "-O1",
+    "runs": 5,
+    "median_ms": 465.53,
+    "min_ms": 445.41,
+    "max_ms": 532.01,
+    "raw_bytes": 186394,
+    "gzip9_bytes": 79220
+  },
+  "g4a_saucer_breaker_o2": {
+    "opt": "-O2",
+    "runs": 5,
+    "median_ms": 588.94,
+    "min_ms": 558.96,
+    "max_ms": 1243.27,
+    "raw_bytes": 207792,
+    "gzip9_bytes": 89651
+  },
+  "g4b_agmp_live_mutation": {
+    "obs_window_ms": 250,
+    "submitted_edits": 100,
+    "applied_within_250ms": 100,
+    "never_applied_count": 0,
+    "applied_fraction_16_67ms_all_submitted": 1,
+    "applied_fraction_16_67ms_cutoff_cohort": 1,
+    "applied_fraction_25ms_all_submitted": 1,
+    "applied_fraction_250ms_all_submitted": 1,
+    "p50_ms": 1.656,
+    "p95_ms": 2.305,
+    "p99_ms": 3.152,
+    "max_applied_ms": 3.831,
+    "livec_compile_p50_ms": 0.16,
+    "livec_wasm_bytes": 130636,
+    "livec_wasm_gzip9_bytes": 54570
+  }
+}
