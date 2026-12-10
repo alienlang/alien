@@ -11,6 +11,7 @@
 #include <wasm_simd128.h>
 
 #include "ampk_kernels.h"
+#include "ampk_wasm_f16.h"
 
 #define AMPK_WCAT2(a, b) a##b
 #define AMPK_WCAT(a, b) AMPK_WCAT2(a, b)
@@ -30,30 +31,6 @@ static inline v128_t ampk_wasm_hsum4_i32(v128_t s0, v128_t s1, v128_t s2, v128_t
                                 wasm_i32x4_shuffle(s2, s3, 2, 3, 6, 7));
     return wasm_i32x4_add(wasm_i32x4_shuffle(p01, p23, 0, 2, 4, 6),
                           wasm_i32x4_shuffle(p01, p23, 1, 3, 5, 7));
-}
-
-/* Cold fallback for zero/subnormal/inf/NaN f16 lanes in ampk_wasm_f16x4_to_f32x4. */
-__attribute__((noinline))
-static v128_t AMPK_WTIER_FN(ampk_wasm_f16x4_slow_)(const uint8_t *p) {
-    return wasm_f32x4_make(
-        ampk_f16_to_f32(ampk_load_u16(p)),
-        ampk_f16_to_f32(ampk_load_u16(p + 2u)),
-        ampk_f16_to_f32(ampk_load_u16(p + 4u)),
-        ampk_f16_to_f32(ampk_load_u16(p + 6u)));
-}
-
-/* Fast SIMD128 f16x4 -> f32x4 when all 4 lanes are normal (exact fallback for zero/subnormal/inf/NaN). */
-static inline v128_t ampk_wasm_f16x4_to_f32x4(const uint8_t *p) {
-    v128_t h4 = wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(p));
-    v128_t ax = wasm_v128_and(h4, wasm_i32x4_splat(0x7FFF));
-    v128_t non_norm = wasm_u32x4_ge(wasm_i32x4_sub(ax, wasm_i32x4_splat(0x0400)),
-                                    wasm_i32x4_splat(0x7800));
-    if (__builtin_expect(wasm_v128_any_true(non_norm), 0)) {
-        return AMPK_WTIER_FN(ampk_wasm_f16x4_slow_)(p);
-    }
-    v128_t mag = wasm_i32x4_shl(wasm_i32x4_add(ax, wasm_i32x4_splat(0x1C000)), 13);
-    v128_t sign = wasm_i32x4_shl(wasm_v128_and(h4, wasm_i32x4_splat(0x8000)), 16);
-    return wasm_v128_or(sign, mag);
 }
 
 /* Exact int32 sum of 16 signed int8 products (SIMD128, Section 8.1): extmul_low/high + extadd_pairwise. */
