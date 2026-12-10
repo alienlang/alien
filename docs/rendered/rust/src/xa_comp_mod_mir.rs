@@ -236,7 +236,9 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
         _quos,
         None,
         _data,
-        None
+        None,
+        _dbg,
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(mod1b), base_id)
     );
     let target = xa_air_ra_target_x64();
     let res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target, nogc_fns, nhr_ctx);
@@ -259,7 +261,8 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
         xa_cmod_xcmstrord(mf),
         xa_cmod_xcmbigord(mf),
         xa_cmod_xcmquos(mf),
-        xa_cmod_xcmdata(mf)
+        xa_cmod_xcmdata(mf),
+        xa_cmod_xcmdbg(mf)
     ]
 }
 
@@ -2107,7 +2110,12 @@ pub fn xa_air_merge_chunk_cmod(cres: Val, mod_: Val) -> Val {
         _quos,
         xa_append_fast(nth(9, cres), xa_cmod_xcmquos(mod_)),
         _data,
-        xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod_))
+        xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod_)),
+        _dbg,
+        xa_dws_merge_dbg(
+            xa_cmod_xcmdbg(mod_),
+            (if (xa_list_len(cres) > 11) { nth(11, cres) } else { None })
+        )
     )
 }
 

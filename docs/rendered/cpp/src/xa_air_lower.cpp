@@ -4636,7 +4636,8 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
 /// Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 /// mutated by `__xa_setq`.
 [[nodiscard]] AlVal xa_air_l_bind_lex(auto nm, auto ssa_var, auto env, auto st0) {
-  const auto st = al_if(al_is_null(xa_air_l_st_fbip(st0)), [&]() { return st0; }, [&]() { return xa_air_l_uniq_bind(st0, nm, ssa_var); });
+  const auto st_d = al_if(al_is_null(xa_air_l_st_dbg(st0)), [&]() { return st0; }, [&]() { return xa_dws_l_record_local(st0, nm, ssa_var); });
+  const auto st = al_if(al_is_null(xa_air_l_st_fbip(st_d)), [&]() { return st_d; }, [&]() { return xa_air_l_uniq_bind(st_d, nm, ssa_var); });
   const auto sq = xa_air_l_st_setqnames(st);
   if (al_is_null(sq) || al_is_null(xa_sb_has_p(nm, sq))) {
     return al_cons(xa_sb_put(nm, ssa_var, env), st);

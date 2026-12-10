@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -753,6 +753,7 @@ func xaDwFnLabelP(lbl any) any {
 		(alLen(lbl) > 0) &&
 		(!(alAt(lbl, 0) == 46)) &&
 		(!(alTruthy(xaDwPrefixP(lbl, "xjta_")))) &&
+		(!(alTruthy(xaDwPrefixP(lbl, "xjtb_")))) &&
 		(!(alTruthy(xaDwPrefixP(lbl, "xjtd_")))) &&
 		(!(alTruthy(xaDwPrefixP(lbl, "xdbg_")))))
 }
@@ -1504,9 +1505,11 @@ func xaDwLang() any {
 	return 32768
 }
 
-// The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
-// subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
-// location, 7 base type.
+// The abbreviation table:
+// 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
+// 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
+// 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
+// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
 func xaDwAbbrev() any {
 	return xaDwcBytes(
 		reverse(
@@ -1569,6 +1572,8 @@ func xaDwAbbrev() any {
 				1,
 				18,
 				6,
+				64,
+				24,
 				0,
 				0,
 				5,
@@ -1602,33 +1607,294 @@ func xaDwAbbrev() any {
 				11,
 				0,
 				0,
+				8,
+				52,
+				0,
+				3,
+				8,
+				58,
+				15,
+				59,
+				15,
+				73,
+				19,
+				2,
+				23,
+				0,
+				0,
+				9,
+				52,
+				0,
+				3,
+				8,
+				58,
+				15,
+				59,
+				15,
+				73,
+				19,
+				2,
+				24,
+				0,
+				0,
+				10,
+				46,
+				0,
+				3,
+				8,
+				58,
+				15,
+				59,
+				15,
+				32,
+				11,
+				0,
+				0,
+				11,
+				29,
+				0,
+				49,
+				19,
+				17,
+				1,
+				18,
+				6,
+				88,
+				15,
+				89,
+				15,
+				0,
+				0,
+				12,
+				29,
+				1,
+				49,
+				19,
+				17,
+				1,
+				18,
+				6,
+				88,
+				15,
+				89,
+				15,
+				0,
+				0,
+				13,
+				11,
+				1,
+				17,
+				1,
+				18,
+				6,
+				0,
+				0,
 				0,
 			},
 		),
 	)
 }
 
-// DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
-// fixnums).
-func xaDwBaseTypeDie() any {
-	return xaDwJoin([]any{xaDwU8(7), xaDwCstr("aln_value"), xaDwU8(5), xaDwU8(8)})
+// DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
+func xaDwOneBaseType(name any, enc any, sz any) any {
+	return xaDwJoin([]any{xaDwU8(7), xaDwCstr(name), xaDwU8(enc), xaDwU8(sz)})
 }
 
-// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
-func xaDwParamDies(ps any, ty any, acc any) any {
+// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
+// returns `(bytes . type-key->cu-offset-map)`.
+func xaDwBaseTypes(off any) any {
+	bVal := xaDwOneBaseType("aln_value", 5, 8)
+	oI64 := alWrap((off + alLen(bVal)))
+	bI64 := xaDwOneBaseType("i64", 5, 8)
+	oF64 := alWrap((oI64 + alLen(bI64)))
+	bF64 := xaDwOneBaseType("f64", 4, 8)
+	oB1 := alWrap((oF64 + alLen(bF64)))
+	bB1 := xaDwOneBaseType("b1", 2, 1)
+	tm := alPut(alPut(alPut(alPut(map[any]any{}, "val", off), "i64", oI64), "f64", oF64), "b1", oB1)
+	return alCons(xaDwJoin([]any{bVal, bI64, bF64, bB1}), tm)
+}
+
+// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+func xaDwCollectInlCalleesKids(kids any, seen any, acc any) any {
+	if (kids == nil) {
+		return alCons(seen, acc)
+	} else {
+		return xaDwCollectInlCallees(kids, seen, acc)
+	}
+}
+
+// Collect all distinct callee names referenced by inline span nodes `nodes`.
+func xaDwCollectInlCallees(nodes any, seen any, acc any) any {
+	if (nodes == nil) {
+		return alCons(seen, acc)
+	} else {
+		nd := alHead(nodes)
+		nm := alAt(nd, 0)
+		s1 := func() any { if alHas(seen, nm) { return seen }; return alPut(seen, nm, true) }()
+		a1 := func() any { if alHas(seen, nm) { return acc }; return alCons(nm, acc) }()
+		kr := xaDwCollectInlCalleesKids(alAt(nd, 5), s1, a1)
+		return xaDwCollectInlCallees(alTail(nodes), alHead(kr), alTail(kr))
+	}
+}
+
+// Collect all distinct callee names across all functions in `inl-spans` (`fn-start -> node-list`).
+func xaDwAllInlCallees(ks any, inlSpans any, seen any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		r := xaDwCollectInlCallees(alGet(inlSpans, alHead(ks)), seen, acc)
+		return xaDwAllInlCallees(alTail(ks), inlSpans, alHead(r), alTail(r))
+	}
+}
+
+// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
+// returns `(bytes . callee-name->cu-offset-map)`.
+func xaDwAbstractSubs(callees any, lmap any, off any, parts any, m any) any {
+	if (callees == nil) {
+		return alCons(xaDwJoin(reverse(parts)), m)
+	} else {
+		nm := alHead(callees)
+		fl := func() any { if mapp(lmap) { return alGet(lmap, nm) }; return nil }()
+		file := func() any { if pairp(fl) { return alHead(fl) }; return 1 }()
+		line := func() any { if pairp(fl) { return alTail(fl) }; return 1 }()
+		die := xaDwJoin([]any{xaDwU8(10), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)})
+		return xaDwAbstractSubs(
+			alTail(callees),
+			lmap,
+			alWrap((off + alLen(die))),
+			alCons(die, parts),
+			alPut(m, nm, off),
+		)
+	}
+}
+
+// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
+func xaDwParamDies(ps any, tyVal any, acc any) any {
 	if (ps == nil) {
 		return xaDwJoin(reverse(acc))
 	} else {
 		p := alHead(ps)
 		return xaDwParamDies(
 			alTail(ps),
-			ty,
-			alCons(func() any { if (alTail(p) == nil) { return xaDwJoin([]any{xaDwU8(6), xaDwCstr(alHead(p)), xaDwU32(ty)}) }; return xaDwJoin([]any{xaDwU8(5), xaDwCstr(alHead(p)), xaDwU32(ty), xaDwU32(alTail(p))}) }(), acc),
+			tyVal,
+			alCons(func() any { if (alTail(p) == nil) { return xaDwJoin([]any{xaDwU8(6), xaDwCstr(alHead(p)), xaDwU32(tyVal)}) }; return xaDwJoin([]any{xaDwU8(5), xaDwCstr(alHead(p)), xaDwU32(tyVal), xaDwU32(alTail(p))}) }(), acc),
 		)
 	}
 }
 
-// DIE bytes of one function record.
+// DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
+// wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
+func xaDwVarDies(vs any, tyMap any, acc any) any {
+	if (vs == nil) {
+		return xaDwJoin(reverse(acc))
+	} else {
+		v := alHead(vs)
+		ty0 := alGet(tyMap, alAt(v, 3))
+		ty := func() any { if numberp(ty0) { return ty0 }; return alGet(tyMap, "val") }()
+		file := func() any { if (alAt(v, 1) > 0) { return alAt(v, 1) }; return 1 }()
+		line := func() any { if (alAt(v, 2) > 0) { return alAt(v, 2) }; return 1 }()
+		expr := alAt(v, 5)
+		vdie := func() any {
+			if stringp(expr) {
+				return xaDwJoin(
+					[]any{
+						xaDwU8(9),
+						xaDwCstr(alAt(v, 0)),
+						xaDwUleb(file),
+						xaDwUleb(line),
+						xaDwU32(ty),
+						xaDwUleb(alLen(expr)),
+						expr,
+					},
+				)
+			} else {
+				return xaDwJoin(
+					[]any{
+						xaDwU8(8),
+						xaDwCstr(alAt(v, 0)),
+						xaDwUleb(file),
+						xaDwUleb(line),
+						xaDwU32(ty),
+						xaDwU32(alAt(v, 4)),
+					},
+				)
+			}
+		}()
+		die := func() any {
+			if ((alLen(v) > 8) && alTruthy(alAt(v, 6))) {
+				return xaDwJoin(
+					[]any{
+						xaDwU8(13),
+						xaDwU64(alAt(v, 7)),
+						xaDwU32(alWrap((alAt(v, 8) - alAt(v, 7)))),
+						vdie,
+						xaDwU8(0),
+					},
+				)
+			} else {
+				return vdie
+			}
+		}()
+		return xaDwVarDies(alTail(vs), tyMap, alCons(die, acc))
+	}
+}
+
+// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+func xaDwInlDiesKids(kids any, absMap any) any {
+	return xaDwInlDies(kids, absMap, nil)
+}
+
+// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+func xaDwInlDies(nodes any, absMap any, acc any) any {
+	if (nodes == nil) {
+		return xaDwJoin(reverse(acc))
+	} else {
+		nd := alHead(nodes)
+		aoff := alGet(absMap, alAt(nd, 0))
+		kids := alAt(nd, 5)
+		cf := func() any { if (alAt(nd, 1) > 0) { return alAt(nd, 1) }; return 1 }()
+		cl := func() any { if (alAt(nd, 2) > 0) { return alAt(nd, 2) }; return 1 }()
+		lo := alAt(nd, 3)
+		hi := alAt(nd, 4)
+		if ((!numberp(aoff)) || (lo >= hi)) {
+			return xaDwInlDies(alTail(nodes), absMap, acc)
+		} else {
+			return xaDwInlDies(
+				alTail(nodes),
+				absMap,
+				alCons(func() any {
+					if (kids == nil) {
+						return xaDwJoin(
+							[]any{
+								xaDwU8(11),
+								xaDwU32(aoff),
+								xaDwU64(lo),
+								xaDwU32(alWrap((hi - lo))),
+								xaDwUleb(cf),
+								xaDwUleb(cl),
+							},
+						)
+					} else {
+						return xaDwJoin(
+							[]any{
+								xaDwU8(12),
+								xaDwU32(aoff),
+								xaDwU64(lo),
+								xaDwU32(alWrap((hi - lo))),
+								xaDwUleb(cf),
+								xaDwUleb(cl),
+								xaDwInlDiesKids(kids, absMap),
+								xaDwU8(0),
+							},
+						)
+					}
+				}(), acc),
+			)
+		}
+	}
+}
+
+// DIE bytes of one function record without children.
 func xaDwSubprogramDie(f any) any {
 	if (alAt(f, 5) > 0) {
 		return xaDwJoin(
@@ -1653,8 +1919,55 @@ func xaDwSubprogramDie(f any) any {
 	}
 }
 
-// DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
-func xaDwSubprogramDieParams(f any, ps any, ty any) any {
+// Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
+func xaDwInlRanges(inls any, acc any) any {
+	if (inls == nil) {
+		return acc
+	} else {
+		nd := alHead(inls)
+		return xaDwInlRanges(alTail(inls), alCons(alCons(alAt(nd, 3), alAt(nd, 4)), acc))
+	}
+}
+
+// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+func xaDwRangeOverlapsP(s any, e any, rs any) any {
+	if (rs == nil) {
+		return nil
+	} else if ((s < alTail(alHead(rs))) && (e > alHead(alHead(rs)))) {
+		return true
+	} else {
+		return xaDwRangeOverlapsP(s, e, alTail(rs))
+	}
+}
+
+// Clear `block-p` on any shadowed local variable whose `[saddr, eaddr)` overlaps an inline range or an earlier
+// lexical block in the same subprogram so sibling DWARF scope ranges are strictly disjoint.
+func xaDwFilterVarBlocks(vs any, used any, acc any) any {
+	if (vs == nil) {
+		return reverse(acc)
+	} else {
+		v := alHead(vs)
+		if ((alLen(v) > 8) && alTruthy(alAt(v, 6))) {
+			s := alAt(v, 7)
+			e := alAt(v, 8)
+			if alTruthy(xaDwRangeOverlapsP(s, e, used)) {
+				return xaDwFilterVarBlocks(
+					alTail(vs),
+					used,
+					alCons([]any{alAt(v, 0), alAt(v, 1), alAt(v, 2), alAt(v, 3), alAt(v, 4), alAt(v, 5), nil, s, e}, acc),
+				)
+			} else {
+				return xaDwFilterVarBlocks(alTail(vs), alCons(alCons(s, e), used), alCons(v, acc))
+			}
+		} else {
+			return xaDwFilterVarBlocks(alTail(vs), used, alCons(v, acc))
+		}
+	}
+}
+
+// DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
+func xaDwSubprogramDieKids(f any, ps any, vs any, inls any, tyMap any, absMap any) any {
+	vs1 := func() any { if (vs == nil) { return nil }; return xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, nil), nil) }()
 	return xaDwJoin(
 		[]any{
 			xaDwU8(4),
@@ -1663,33 +1976,41 @@ func xaDwSubprogramDieParams(f any, ps any, ty any) any {
 			xaDwUleb(alAt(f, 5)),
 			xaDwU64(alAt(f, 0)),
 			xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
-			xaDwParamDies(ps, ty, nil),
+			xaDwU8(1),
+			xaDwU8(156),
+			func() any { if (ps == nil) { return "" }; return xaDwParamDies(ps, alGet(tyMap, "val"), nil) }(),
+			func() any { if (vs1 == nil) { return "" }; return xaDwVarDies(vs1, tyMap, nil) }(),
+			func() any { if (inls == nil) { return "" }; return xaDwInlDies(inls, absMap, nil) }(),
 			xaDwU8(0),
 		},
 	)
 }
 
-// DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
-// the CU has no parameter information).
-func xaDwSubprogramDies(fs any, pm any, ty any, acc any) any {
+// DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
+func xaDwSubprogramDies(fs any, pm any, vm any, inlm any, tyMap any, absMap any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
 	} else {
 		f := alHead(fs)
-		ps := func() any { if (alTruthy(pm) && (alAt(f, 5) > 0)) { return alGet(pm, alAt(f, 0)) }; return nil }()
+		hasLine := (alAt(f, 5) > 0)
+		ps := func() any { if (alTruthy(hasLine) && mapp(pm)) { return alGet(pm, alAt(f, 0)) }; return nil }()
+		vs := func() any { if (alTruthy(hasLine) && mapp(vm)) { return alGet(vm, alAt(f, 0)) }; return nil }()
+		inls := func() any { if (alTruthy(hasLine) && mapp(inlm)) { return alGet(inlm, alAt(f, 0)) }; return nil }()
 		return xaDwSubprogramDies(
 			alTail(fs),
 			pm,
-			ty,
-			alCons(func() any { if (ps == nil) { return xaDwSubprogramDie(f) }; return xaDwSubprogramDieParams(f, ps, ty) }(), acc),
+			vm,
+			inlm,
+			tyMap,
+			absMap,
+			alCons(func() any { if ((ps == nil) && (vs == nil) && (inls == nil)) { return xaDwSubprogramDie(f) }; return xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap) }(), acc),
 		)
 	}
 }
 
-// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
-// list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
-// and the subprograms of `fs`.
-func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, pm any) any {
+// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
+// base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
+func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, extra any) any {
 	cu := xaDwJoin(
 		[]any{
 			xaDwU8(1),
@@ -1702,9 +2023,18 @@ func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, pm an
 			xaDwU32(lineOff),
 		},
 	)
-	ty := alWrap((11 + alLen(cu)))
-	bt := func() any { if (pm == nil) { return nil }; return []any{xaDwBaseTypeDie()} }()
-	body := xaDwJoin(alCons(cu, append(bt, append(xaDwSubprogramDies(fs, pm, ty, nil), []any{xaDwU8(0)}))))
+	pm := func() any { if vecp(extra) { return alAt(extra, 0) }; return nil }()
+	vm := func() any { if vecp(extra) { return alAt(extra, 1) }; return nil }()
+	inlm := func() any { if vecp(extra) { return alAt(extra, 2) }; return nil }()
+	lmap := func() any { if vecp(extra) { return alAt(extra, 3) }; return nil }()
+	off0 := alWrap((11 + alLen(cu)))
+	needBt := ((mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
+	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypes(off0) }; return alCons("", map[any]any{}) }()
+	off1 := alWrap((off0 + alLen(alHead(bt))))
+	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(mapKeys(inlm), inlm, map[any]any{}, nil) }; return nil }()
+	ab := func() any { if (callees == nil) { return alCons("", map[any]any{}) }; return xaDwAbstractSubs(callees, lmap, off1, nil, map[any]any{}) }()
+	subs := xaDwSubprogramDies(fs, pm, vm, inlm, alTail(bt), alTail(ab), nil)
+	body := xaDwJoin(alCons(cu, alCons(alHead(bt), alCons(alHead(ab), append(subs, []any{xaDwU8(0)})))))
 	hdr := xaDwJoin([]any{xaDwU16(4), xaDwU32(0), xaDwU8(8)})
 	return xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body})
 }
@@ -1880,10 +2210,10 @@ func xaDwLine(fs any, paths any, ss any) any {
 	return alCat(xaDwU32(alLen(afterLen)), afterLen)
 }
 
-// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
-// `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
-// `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
-func xaDwDebugSections(ufs any, uss any, upar any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
+// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
+// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+func xaDwDebugSections(ufs any, uss any, uext any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
 	l1 := xaDwLine(ufs, usrcs, uss)
 	l2 := xaDwLine(rfs, rsrcs, nil)
 	uRuns := xaDwRuns(ufs, 0, nil, nil)
@@ -1895,7 +2225,7 @@ func xaDwDebugSections(ufs any, uss any, upar any, usrcs any, rfs any, rsrcs any
 		compDir,
 		0,
 		0,
-		func() any { if (upar == nil) { return nil }; return alHead(upar) }(),
+		uext,
 	)
 	i2 := xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1), nil)
 	return []any{
@@ -1903,7 +2233,7 @@ func xaDwDebugSections(ufs any, uss any, upar any, usrcs any, rfs any, rsrcs any
 		alCat(l1, l2),
 		alCat(rg1, xaDwRanges(rRuns, nil)),
 		alCat(xaDwAranges(uRuns, 0), xaDwAranges(rRuns, alLen(i1))),
-		func() any { if (upar == nil) { return "" }; return alTail(upar) }(),
+		func() any { if vecp(uext) { return alAt(uext, 4) }; return "" }(),
 	}
 }
 
@@ -2155,8 +2485,8 @@ func xaDwFlatten(chunks any, blk any, nblk any, done any) any {
 }
 
 // ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
-// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs)` instead, carrying the finisher's layout and the
-// module's function table up to `xa-compile-air-m4b-elf-dbg`.
+// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
+// layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
 func xaDwarfFinishElf(cmod any, sst any, rtdata any, udata any, noteDesc any) any {
 	if (xaCmodXcmdbg(cmod) == nil) {
 		return xaStreamFinishElfOpts(sst, rtdata, udata, 0, noteDesc)
@@ -2173,6 +2503,7 @@ func xaDwarfFinishElf(cmod any, sst any, rtdata any, udata any, noteDesc any) an
 					return nil
 				}
 			}(),
+			xaCmodXcmdbg(cmod),
 		}
 	}
 }
@@ -2290,20 +2621,34 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 	frames := xaDwcDebugFrame(alSub(img, codeoff, alAt(parts, 2)), lo, xaDwCfiFuncs(fs, lo, nil), a64)
 	disp := xaDwDisplay(dbg)
 	ufs := xaDwFilterUser(fs, true, nil)
+	dctx := func() any { if (alLen(cap_2) > 4) { return alAt(cap_2, 4) }; return nil }()
+	inlMap := func() any { if (vecp(dctx) && (alLen(dctx) > 3) && vecp(alAt(dctx, 3))) { return alAt(alAt(dctx, 3), 1) }; return nil }()
+	fnLocs := func() any { if (vecp(dctx) && (alLen(dctx) > 4)) { return alAt(dctx, 4) }; return nil }()
+	vstarts := xaDwsVarStarts(mapKeys(tbl), tbl, lo, hi, map[any]any{})
+	jts := xaDwlJtAddrs(mapKeys(tbl), tbl, lo, hi, nil)
+	inlm := xaDwsInlineSpans(tbl, inlMap, ufs, lo, hi)
+	va := xaDwlCuAll(
+		ufs,
+		funs,
+		func() any { if (alLen(cap_2) > 3) { return alAt(cap_2, 3) }; return nil }(),
+		img,
+		4194304,
+		fnLocs,
+		vstarts,
+		jts,
+		a64,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		0,
+		nil,
+		nil,
+	)
+	uext := []any{alAt(va, 0), alAt(va, 1), inlm, alAt(sc, 0), alAt(va, 2)}
 	dw := xaDwDebugSections(
 		ufs,
 		xaDwsLabelRows(tbl, lo, hi),
-		xaDwlCuParams(
-			ufs,
-			funs,
-			func() any { if (alLen(cap_2) > 3) { return alAt(cap_2, 3) }; return nil }(),
-			img,
-			4194304,
-			map[any]any{},
-			0,
-			nil,
-			a64,
-		),
+		uext,
 		alAt(disp, 1),
 		xaDwFilterUser(fs, nil, nil),
 		append(alAt(disp, 3), []any{"<alien-runtime>"}),

@@ -2275,7 +2275,18 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
     let fxRes = xaBeX64FixExtJcc(swRes.0, fr, swRes.1, !(irRcs == irPeep))
     let irDead = xaBeX64DropDeadBlks(fxRes.0, nil)
     let irClean = (isrP != nil ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet))
-    return (xaDwsX64Label(xaBeX64GuardSink(irClean, fxRes.1), dbgM, fnLbl), xaDwsX64Reset(fxRes.1))
+    return xaDwsX64FinishFn(
+        xaBeX64GuardSink(irClean, fxRes.1),
+        dbgM,
+        fnLbl,
+        airLFn,
+        locMap,
+        vmap,
+        fr,
+        !(irRcs == irPeep),
+        !(irClean == irDead),
+        fxRes.1
+    )
 }
 
 /// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
