@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 4 structs | 37 effectful]
+// [Alien pure view (rust) | 134 fns, 4 structs | 37 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
     use acr_net as net;
 
@@ -206,6 +206,52 @@ pub mod acr_http_parse {
             None
         } else {
             no_ctl_loop(s, al_wrap((i + 1)), n)
+        }
+    }
+
+    /// Fast OWS left trim: skips the common single SP followed by a non-OWS byte without entering the loop.
+    // local
+    fn fast_trim_left(s: String, lo: i64, hi: i64) -> i64 {
+        let lo1 = (if ((lo < hi) && (al_at(s, lo) == 32)) { al_wrap((lo + 1)) } else { lo });
+        if ((lo1 < hi) && (al_at(s, lo1) <= 32)) {
+            trim_left_idx(s, lo1, hi)
+        } else {
+            lo1
+        }
+    }
+
+    /// Fast OWS right trim: checks the last byte before entering the loop.
+    // local
+    fn fast_trim_right(s: String, lo: i64, hi: i64) -> i64 {
+        if ((hi > lo) && (al_at(s, al_wrap((hi - 1))) <= 32)) {
+            trim_right_idx(s, lo, hi)
+        } else {
+            hi
+        }
+    }
+
+    /// Fast zero-loop RFC 9112 field-value CTL check over s[lo..hi): 1-2 SWAR 7-byte visible-ASCII tests cover
+    /// lengths 0..14 inline (falling back to no-ctl-loop for HTAB, obs-text, CTLs, or longer values).
+    // local
+    fn fast_no_ctl_p(s: String, lo: i64, hi: i64) -> bool {
+        let vlen = al_wrap((hi - lo));
+        if (vlen <= 0) {
+            true
+        } else if (vlen <= 7) {
+            if ((hi >= 7) && al_truthy(&(visible_ascii_word_p(bytes_u56_at(s, al_wrap((hi - 7))))))) {
+                true
+            } else {
+                no_ctl_loop(s, lo, hi)
+            }
+        } else if (vlen <= 14) {
+            if (al_truthy(&(visible_ascii_word_p(bytes_u56_at(s, lo)))) &&
+                al_truthy(&(visible_ascii_word_p(bytes_u56_at(s, al_wrap((hi - 7))))))) {
+                true
+            } else {
+                no_ctl_loop(s, lo, hi)
+            }
+        } else {
+            no_ctl_loop(s, lo, hi)
         }
     }
 
@@ -522,7 +568,26 @@ pub mod acr_http_parse {
                 ci_name_match(raw, lo, "host")
             }
             6 => {
-                ci_name_match(raw, lo, "accept")
+                let b = (al_at(raw, lo) | 32);
+                if (b == 97) {
+                    ci_name_match(raw, lo, "accept")
+                } else if (b == 99) {
+                    ci_name_match(raw, lo, "cookie")
+                } else if (b == 111) {
+                    ci_name_match(raw, lo, "origin")
+                } else {
+                    None
+                }
+            }
+            7 => {
+                let b = (al_at(raw, lo) | 32);
+                if (b == 114) {
+                    ci_name_match(raw, lo, "referer")
+                } else if (b == 117) {
+                    ci_name_match(raw, lo, "upgrade")
+                } else {
+                    None
+                }
             }
             10 => {
                 let b = (al_at(raw, lo) | 32);
@@ -537,13 +602,37 @@ pub mod acr_http_parse {
                 }
             }
             12 => {
-                ci_name_match(raw, lo, "content-type")
+                let b = (al_at(raw, lo) | 32);
+                if (b == 99) {
+                    ci_name_match(raw, lo, "content-type")
+                } else if (b == 120) {
+                    ci_name_match(raw, lo, "x-request-id")
+                } else {
+                    None
+                }
+            }
+            13 => {
+                let b = (al_at(raw, lo) | 32);
+                if (b == 97) {
+                    ci_name_match(raw, lo, "authorization")
+                } else if (b == 99) {
+                    ci_name_match(raw, lo, "cache-control")
+                } else {
+                    None
+                }
             }
             14 => {
                 ci_name_match(raw, lo, "content-length")
             }
             15 => {
-                ci_name_match(raw, lo, "accept-encoding")
+                let b = (al_at(raw, lo) | 32);
+                if (b == 97) {
+                    ci_name_match(raw, lo, "accept-encoding")
+                } else if (b == 120) {
+                    ci_name_match(raw, lo, "x-forwarded-for")
+                } else {
+                    None
+                }
             }
             17 => {
                 ci_name_match(raw, lo, "transfer-encoding")
@@ -726,16 +815,16 @@ pub mod acr_http_parse {
             } else {
                 let colon = bytes_find_byte(raw, pos, 58);
                 let k = (if ((colon > pos) && (colon < eol)) { parse_header_name(raw, pos, colon) } else { None });
-                if (k.is_none() || (!(al_truthy(&(no_ctl_loop(raw, al_wrap((colon + 1)), eol)))))) {
+                if (k.is_none() || (!(al_truthy(&(fast_no_ctl_p(raw, al_wrap((colon + 1)), eol)))))) {
                     None
                 } else {
-                    let vlo = trim_left_idx(raw, al_wrap((colon + 1)), eol);
-                    let vhi = trim_right_idx(raw, vlo, eol);
-                    let v = if (vlo < vhi) {
-                        (&raw[vlo..vhi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    } else {
-                        ""
-                    };
+                    let vlo = fast_trim_left(raw, al_wrap((colon + 1)), eol);
+                    let vhi = fast_trim_right(raw, vlo, eol);
+                    let v = (if (vlo >= vhi) { "" } else { (if ((k == "connection") &&
+                        (al_wrap((vhi - vlo)) == 10) &&
+                        al_truthy(&(string_eq_at(raw, vlo, "keep-alive")))) { "keep-alive" } else { (if ((k == "connection") &&
+                        (al_wrap((vhi - vlo)) == 5) &&
+                        al_truthy(&(string_eq_at(raw, vlo, "close")))) { "close" } else { (&raw[vlo..vhi] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }) });
                     if acc.get(k).is_none() {
                         parse_headers_loop(raw, next_pos, n, map_put(acc, k, v), dups, reject_dup_host)
                     } else if (al_truthy(&(reject_dup_host)) && (k == "host")) {
@@ -766,6 +855,43 @@ pub mod acr_http_parse {
         } else {
             (&raw[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         }
+    }
+
+    /// Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity.
+    pub fn http_intern_method(m: String) -> String {
+        if (m == "GET") {
+            "GET"
+        } else if (m == "POST") {
+            "POST"
+        } else if (m == "HEAD") {
+            "HEAD"
+        } else if (m == "PUT") {
+            "PUT"
+        } else if (m == "DELETE") {
+            "DELETE"
+        } else {
+            m
+        }
+    }
+
+    /// Exported exact RFC 9112 CTL check over s[lo..hi) (cold fallback when inline SWAR check sees non-visible bytes).
+    pub fn http_no_ctl_p(s: String, lo: i64, hi: i64) -> bool {
+        no_ctl_loop(s, lo, hi)
+    }
+
+    /// Exported OWS left trim over s[lo..hi) (cold fallback for multi-space or HTAB values).
+    pub fn http_trim_left(s: String, lo: i64, hi: i64) -> i64 {
+        trim_left_idx(s, lo, hi)
+    }
+
+    /// Exported OWS right trim over s[lo..hi) (cold fallback for trailing OWS values).
+    pub fn http_trim_right(s: String, lo: i64, hi: i64) -> i64 {
+        trim_right_idx(s, lo, hi)
+    }
+
+    /// Exported common prefix length over a[i..n) and b[i..n) (cold fallback when last byte of varied value matches).
+    pub fn http_common_prefix_len(a: String, b: String, i: i64, n: i64) -> i64 {
+        common_prefix_len(a, b, i, n)
     }
 
     /// Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
@@ -831,11 +957,11 @@ pub mod acr_http_parse {
     }
 
     /// The fixed-width HTTP version places the second space without scanning the target twice.
-    /// GET/HEAD prove their method token by matching the literal; other methods still need validation.
+    /// Common methods prove their token by matching the literal; other methods still need validation.
     /// old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
     // local
     fn parse_request_line_range(raw: String, start: i64, n: i64, old_path: String, old_query: String) -> ReqLine {
-        let known = (if al_truthy(&(string_eq_at(raw, start, "GET "))) { "GET" } else { (if al_truthy(&(string_eq_at(raw, start, "HEAD "))) { "HEAD" } else { None }) });
+        let known = (if al_truthy(&(string_eq_at(raw, start, "GET "))) { "GET" } else { (if al_truthy(&(string_eq_at(raw, start, "POST "))) { "POST" } else { (if al_truthy(&(string_eq_at(raw, start, "HEAD "))) { "HEAD" } else { (if al_truthy(&(string_eq_at(raw, start, "PUT "))) { "PUT" } else { None }) }) }) });
         let sp1 = (if known.is_none() { bytes_find_byte(raw, start, 32) } else { al_wrap((start + known.len())) });
         let tlo = al_wrap((sp1 + 1));
         let sp2 = al_wrap((n - 9));
@@ -855,7 +981,19 @@ pub mod acr_http_parse {
                     (if known.is_none() { intern_method(raw, start, sp1) } else { known }),
                     reuse_range(raw, tlo, qidx, old_path),
                     (if (qidx == sp2) { "" } else { reuse_range(raw, al_wrap((qidx + 1)), sp2, old_query) }),
-                    intern_version(raw, al_wrap((sp2 + 1)), n)
+                    {
+                        match al_at(raw, al_wrap((n - 1))) {
+                            49 => {
+                                "HTTP/1.1"
+                            }
+                            48 => {
+                                "HTTP/1.0"
+                            }
+                            _ => {
+                                (&raw[al_wrap((sp2 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                            }
+                        }
+                    }
                 ]
             }
         }
@@ -2268,6 +2406,9 @@ pub mod acr_http_parse {
         }
     }
 
+    /// Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
+    pub type DeltaMemo = (String, String, i64, i64, String);
+
     /// Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
     // local
     fn common_prefix_len(a: String, b: String, i: i64, n: i64) -> i64 {
@@ -2351,90 +2492,12 @@ pub mod acr_http_parse {
         }
     }
 
-    /// The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
-    /// the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
-    /// TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
-    /// a request the parser itself built.
-    // local
-    fn delta_result(chunk: String, rr: TcpReq, hdrs: HttpHeaders, k: String, vlo0: i64, nel: i64, memo: (String, String)) -> Option<TcpReq> {
-        let req = al_at(rr, 2);
-        let vlo = trim_left_idx(chunk, vlo0, nel);
-        let vhi = trim_right_idx(chunk, vlo, nel);
-        if req.is_none() {
-            None
-        } else {
-            vec![
-                sym("ok"),
-                k,
-                map_put(req, sym(":headers"), map_put(hdrs, k, if (vlo < vhi) {
-                    (&chunk[vlo..vhi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                } else {
-                    ""
-                })),
-                chunk,
-                chunk.len(),
-                true,
-                memo
-            ]
-        }
-    }
-
-    /// The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
-    /// the request of rr, or nil when k is a framing field or does not occur exactly once in w.
-    // local
-    fn delta_field_result(chunk: String, w: String, rr: TcpReq, k: String, colon: i64, eol: i64, nel: i64) -> Option<TcpReq> {
-        let req = al_at(rr, 2);
-        let hdrs = if (req.is_none() || al_truthy(&(framing_field_p(k)))) {
-            None
-        } else {
-            req.get(sym(":headers"))
-        };
-        let ovlo = trim_left_idx(w, al_wrap((colon + 1)), eol);
-        if (req.is_none() ||
-            hdrs.is_none() ||
-            (single_field_value(hdrs, k, w, ovlo, trim_right_idx(w, ovlo, eol))).is_none()) {
-            None
-        } else {
-            delta_result(chunk, rr, hdrs, k, al_wrap((colon + 1)), nel, cons(
-                (&chunk[0..al_wrap((colon + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                (&chunk[nel..chunk.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            ))
-        }
-    }
-
-    /// The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
-    /// changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
-    /// when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
-    // local
-    fn memo_delta_request(chunk: String, w: String, rr: TcpReq, memo: (String, String)) -> Option<TcpReq> {
-        let cn = chunk.len();
-        let pre = memo.0;
-        let vlo = pre.len();
-        let nel = al_wrap((cn - memo.1.len()));
-        let req = al_at(rr, 2);
-        if (!((!req.is_none()) &&
-            (cn <= 256) &&
-            (vlo <= nel) &&
-            al_truthy(&(string_eq_at(chunk, nel, memo.1))) &&
-            al_truthy(&(string_eq_at(chunk, 0, pre))))) {
-            None
-        } else if ((cn == w.len()) && (common_prefix_len(chunk, w, vlo, nel) == nel)) {
-            rr
-        } else if al_truthy(&(no_ctl_loop(chunk, vlo, nel))) {
-            delta_result(chunk, rr, req.get(sym(":headers")), al_at(rr, 1), vlo, nel, memo)
-        } else {
-            None
-        }
-    }
-
-    /// The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
-    /// the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
-    /// field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
-    /// request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
-    // local
-    fn delta_tcp_request(chunk: String, w: String, rr: TcpReq, p: i64) -> Option<TcpReq> {
+    /// Attempts a single non-framing field delta from w to chunk, returning (values status next-req next-hdrs next-memo).
+    /// status 2 = delta matched and memoized, 0 = fall back to full strict parse.
+    pub fn try_delta_step<V>(chunk: String, w: String, req: HashMap<Symbol, V>, hdrs: HttpHeaders, last_key: String) -> (i64, HashMap<Symbol, V>, HttpHeaders, Option<DeltaMemo>) {
         let cn = chunk.len();
         let wn = w.len();
+        let p = common_prefix_len(chunk, w, 0, (if (cn < wn) { cn } else { wn }));
         let s = common_suffix_len(w, wn, chunk, cn, 0, al_wrap(((if (cn < wn) { cn } else { wn }) - p)));
         let rl_end = string_find(w, "\r\n", 0);
         let pos = field_line_start(w, al_wrap((rl_end + 2)), p);
@@ -2446,39 +2509,62 @@ pub mod acr_http_parse {
             (colon > pos) &&
             (colon < p) &&
             (al_wrap((wn - s)) <= eol) &&
-            al_truthy(&(no_ctl_loop(chunk, al_wrap((colon + 1)), nel))))) {
-            None
+            al_truthy(&(fast_no_ctl_p(chunk, al_wrap((colon + 1)), nel))))) {
+            (0, req, hdrs, None)
         } else {
-            let k = delta_field_name(chunk, pos, colon, al_at(rr, 1));
-            if k.is_none() {
-                None
+            let k = delta_field_name(chunk, pos, colon, last_key);
+            if (k.is_none() || al_truthy(&(framing_field_p(k)))) {
+                (0, req, hdrs, None)
             } else {
-                delta_field_result(chunk, w, rr, k, colon, eol, nel)
+                let ovlo = fast_trim_left(w, al_wrap((colon + 1)), eol);
+                if (single_field_value(hdrs, k, w, ovlo, fast_trim_right(w, ovlo, eol))).is_none() {
+                    (0, req, hdrs, None)
+                } else {
+                    let vlo0 = al_wrap((colon + 1));
+                    let has_sp = ((vlo0 < nel) && (al_at(chunk, vlo0) == 32));
+                    let pre_end = (if al_truthy(&(has_sp)) { al_wrap((vlo0 + 1)) } else { vlo0 });
+                    let vlo = fast_trim_left(chunk, pre_end, nel);
+                    let vhi = fast_trim_right(chunk, vlo, nel);
+                    let val = if (vlo < vhi) {
+                        (&chunk[vlo..vhi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    } else {
+                        ""
+                    };
+                    let nhdrs = map_put(hdrs, k, val);
+                    let nreq = map_put(req, sym(":headers"), (if (0 == 1) { req.get(sym(":headers")) } else { nhdrs }));
+                    let pre = (&chunk[0..pre_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let suf = (&chunk[nel..cn] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let nmemo = vec![pre, suf, pre_end, al_wrap((cn - nel)), k];
+                    (2, nreq, nhdrs, nmemo)
+                }
             }
         }
     }
 
-    /// The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
-    /// parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
-    /// changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
-    /// max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
-    /// false) is nil, so a caller that skips that check still falls back to the full parse.
+    /// Exported legacy compatibility wrapper over try-delta-step: reuses rr on exact repeat or derives a TcpReq
+    /// for a single non-framing field-value delta, returning nil for any other head.
     pub fn repeat_http_request(chunk: String, w: String, rr: TcpReq) -> Option<TcpReq> {
-        if (!(al_truthy(&(al_at(rr, 5))))) {
+        let req = al_at(rr, 2);
+        if ((!(al_truthy(&(al_at(rr, 5))))) || req.is_none()) {
             None
+        } else if ((chunk.len() == w.len()) && al_truthy(&(string_eq_at(chunk, 0, w)))) {
+            rr
         } else {
-            let memo = al_at(rr, 6);
-            let mr = (if memo.is_none() { None } else { memo_delta_request(chunk, w, rr, memo) });
-            if (!mr.is_none()) {
-                mr
-            } else if (chunk == w) {
-                rr
+            let hdrs = req.get(sym(":headers"));
+            let (st, _r, nhdrs, nmemo): (i64, HashMap<Symbol, HttpHeaders>, HttpHeaders, Option<DeltaMemo>) = try_delta_step(chunk, w, HashMap::from([(sym(":headers"), hdrs)]), hdrs, al_at(rr, 1));
+            if (st == 2) {
+                let m = (if nmemo.is_none() { None } else { cons(al_at(nmemo, 0), al_at(nmemo, 1)) });
+                let k = (if nmemo.is_none() { "" } else { al_at(nmemo, 4) });
+                vec![sym("ok"), k, map_put(req, sym(":headers"), nhdrs), chunk, chunk.len(), true, m]
             } else {
-                let cn = chunk.len();
-                let wn = w.len();
-                delta_tcp_request(chunk, w, rr, common_prefix_len(chunk, w, 0, (if (cn < wn) { cn } else { wn })))
+                None
             }
         }
+    }
+
+    /// Wraps an existing request record as a prev TcpReq template for fallback to read-http-request-from.
+    pub fn make_prev_req(req: HttpParseReq, wire: String) -> TcpReq {
+        vec![sym("ok"), "", req, wire, wire.len(), true, None]
     }
 
     /// A placeholder previous result for a connection's first request: no template request.

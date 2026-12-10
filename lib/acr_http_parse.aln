@@ -35,6 +35,14 @@
           read-http-request
           read-http-request-from
           repeat-http-request
+          DeltaMemo
+          http-intern-method
+          http-no-ctl-p
+          http-trim-left
+          http-trim-right
+          http-common-prefix-len
+          try-delta-step
+          make-prev-req
           no-prev-req
           tls-read-http-request
           http-ascii-lower
@@ -192,6 +200,36 @@
       ((and (fx>= n 7) (visible-ascii-word-p (bytes-u56-at s (fx- n 7)))) t)
       ((ctl-byte-p (byte s i)) nil)
       (t (no-ctl-loop s (fx+ i 1) n))))
+
+  ;; Fast OWS left trim: skips the common single SP followed by a non-OWS byte without entering the loop.
+  (def- fast-trim-left ((s str) (lo i64) (hi i64)) -> i64
+    (let ((lo1 (if (and (fx< lo hi) (fx= (byte s lo) 32)) (fx+ lo 1) lo)))
+      (if (and (fx< lo1 hi) (fx<= (byte s lo1) 32))
+        (trim-left-idx s lo1 hi)
+        lo1)))
+
+  ;; Fast OWS right trim: checks the last byte before entering the loop.
+  (def- fast-trim-right ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (fx<= (byte s (fx- hi 1)) 32))
+      (trim-right-idx s lo hi)
+      hi))
+
+  ;; Fast zero-loop RFC 9112 field-value CTL check over s[lo..hi): 1-2 SWAR 7-byte visible-ASCII tests cover
+  ;; lengths 0..14 inline (falling back to no-ctl-loop for HTAB, obs-text, CTLs, or longer values).
+  (def- fast-no-ctl-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((vlen (fx- hi lo)))
+      (cond
+        ((fx<= vlen 0) t)
+        ((fx<= vlen 7)
+         (if (and (fx>= hi 7) (visible-ascii-word-p (bytes-u56-at s (fx- hi 7))))
+           t
+           (no-ctl-loop s lo hi)))
+        ((fx<= vlen 14)
+         (if (and (visible-ascii-word-p (bytes-u56-at s lo))
+                  (visible-ascii-word-p (bytes-u56-at s (fx- hi 7))))
+           t
+           (no-ctl-loop s lo hi)))
+        (t (no-ctl-loop s lo hi)))))
 
   ;; Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
   ;; Trailing whitespace without an extension and any junk byte are rejected (RFC 9112 7.1).
@@ -351,16 +389,39 @@
   (def- common-header-name ((raw str) (lo i64) (hi i64)) -> (? str)
     (case (fx- hi lo)
       (4 (ci-name-match raw lo "host"))
-      (6 (ci-name-match raw lo "accept"))
+      (6 (let ((b (fxor (byte raw lo) 32)))
+           (cond
+             ((fx= b 97) (ci-name-match raw lo "accept"))
+             ((fx= b 99) (ci-name-match raw lo "cookie"))
+             ((fx= b 111) (ci-name-match raw lo "origin"))
+             (t nil))))
+      (7 (let ((b (fxor (byte raw lo) 32)))
+           (cond
+             ((fx= b 114) (ci-name-match raw lo "referer"))
+             ((fx= b 117) (ci-name-match raw lo "upgrade"))
+             (t nil))))
       (10 (let ((b (fxor (byte raw lo) 32)))
             (cond
               ((fx= b 99) (ci-name-match raw lo "connection"))
               ((fx= b 117) (ci-name-match raw lo "user-agent"))
               ((fx= b 115) (ci-name-match raw lo "set-cookie"))
               (t nil))))
-      (12 (ci-name-match raw lo "content-type"))
+      (12 (let ((b (fxor (byte raw lo) 32)))
+            (cond
+              ((fx= b 99) (ci-name-match raw lo "content-type"))
+              ((fx= b 120) (ci-name-match raw lo "x-request-id"))
+              (t nil))))
+      (13 (let ((b (fxor (byte raw lo) 32)))
+            (cond
+              ((fx= b 97) (ci-name-match raw lo "authorization"))
+              ((fx= b 99) (ci-name-match raw lo "cache-control"))
+              (t nil))))
       (14 (ci-name-match raw lo "content-length"))
-      (15 (ci-name-match raw lo "accept-encoding"))
+      (15 (let ((b (fxor (byte raw lo) 32)))
+            (cond
+              ((fx= b 97) (ci-name-match raw lo "accept-encoding"))
+              ((fx= b 120) (ci-name-match raw lo "x-forwarded-for"))
+              (t nil))))
       (17 (ci-name-match raw lo "transfer-encoding"))
       (else nil)))
 
@@ -464,16 +525,21 @@
           (t
            (let* ((colon (bytes-find-byte raw pos 58))
                   (k (if (and (fx> colon pos) (fx< colon eol)) (parse-header-name raw pos colon) nil)))
-             (if (or (null k) (not (no-ctl-loop raw (fx+ colon 1) eol))) nil
-               (let* ((vlo (trim-left-idx raw (fx+ colon 1) eol))
-                      (vhi (trim-right-idx raw vlo eol))
-                      (v (if (fx< vlo vhi) (sub raw vlo vhi) "")))
+             (if (or (null k) (not (fast-no-ctl-p raw (fx+ colon 1) eol))) nil
+               (let* ((vlo (fast-trim-left raw (fx+ colon 1) eol))
+                      (vhi (fast-trim-right raw vlo eol))
+                      (v (cond
+                           ((fx>= vlo vhi) "")
+                           ((and (equal k "connection") (fx= (fx- vhi vlo) 10) (string-eq-at raw vlo "keep-alive"))
+                            "keep-alive")
+                           ((and (equal k "connection") (fx= (fx- vhi vlo) 5) (string-eq-at raw vlo "close")) "close")
+                           (t (sub raw vlo vhi)))))
                  (cond
-                   ((null (get acc k)) (parse-headers-loop raw next-pos n (put acc k v) dups reject-dup-host))
+                   ((null (get acc k)) (parse-headers-loop raw next-pos n (map-put acc k v) dups reject-dup-host))
                    ((and reject-dup-host (equal k "host")) nil)
                    (t
                     (let ((extras (if (null dups) (map) dups)))
-                      (parse-headers-loop raw next-pos n acc (put extras k (cons v (get extras k))) reject-dup-host))))))))))))
+                      (parse-headers-loop raw next-pos n acc (map-put extras k (cons v (get extras k))) reject-dup-host))))))))))))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
   (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
@@ -485,6 +551,32 @@
         ((and (fx= n 3) (string-eq-at raw lo "PUT")) "PUT")
         ((and (fx= n 6) (string-eq-at raw lo "DELETE")) "DELETE")
         (t (sub raw lo hi)))))
+
+  ;; Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity.
+  (def http-intern-method ((m str)) -> str
+    (cond
+      ((equal m "GET") "GET")
+      ((equal m "POST") "POST")
+      ((equal m "HEAD") "HEAD")
+      ((equal m "PUT") "PUT")
+      ((equal m "DELETE") "DELETE")
+      (t m)))
+
+  ;; Exported exact RFC 9112 CTL check over s[lo..hi) (cold fallback when inline SWAR check sees non-visible bytes).
+  (def http-no-ctl-p ((s str) (lo i64) (hi i64)) -> bool
+    (no-ctl-loop s lo hi))
+
+  ;; Exported OWS left trim over s[lo..hi) (cold fallback for multi-space or HTAB values).
+  (def http-trim-left ((s str) (lo i64) (hi i64)) -> i64
+    (trim-left-idx s lo hi))
+
+  ;; Exported OWS right trim over s[lo..hi) (cold fallback for trailing OWS values).
+  (def http-trim-right ((s str) (lo i64) (hi i64)) -> i64
+    (trim-right-idx s lo hi))
+
+  ;; Exported common prefix length over a[i..n) and b[i..n) (cold fallback when last byte of varied value matches).
+  (def http-common-prefix-len ((a str) (b str) (i i64) (n i64)) -> i64
+    (common-prefix-len a b i n))
 
   ;; Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
   (def- intern-version ((raw str) (lo i64) (hi i64)) -> str
@@ -513,16 +605,18 @@
   ;; Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
   ;; repeats the previous one on the connection shares its string and needs no record update.
   (def- reuse-range ((raw str) (lo i64) (hi i64) (old str)) -> str
-    (if (and (fx= (len old) (fx- hi lo)) (string-eq-at raw lo old)) old (sub raw lo hi)))
+    (if (and (fx= (string-length old) (fx- hi lo)) (string-eq-at raw lo old)) old (sub raw lo hi)))
 
   ;; The fixed-width HTTP version places the second space without scanning the target twice.
-  ;; GET/HEAD prove their method token by matching the literal; other methods still need validation.
+  ;; Common methods prove their token by matching the literal; other methods still need validation.
   ;; old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
   (def- parse-request-line-range ((raw str) (start i64) (n i64) (old-path str) (old-query str)) -> ReqLine
     (let* ((known (cond ((string-eq-at raw start "GET ") "GET")
+                        ((string-eq-at raw start "POST ") "POST")
                         ((string-eq-at raw start "HEAD ") "HEAD")
+                        ((string-eq-at raw start "PUT ") "PUT")
                         (t nil)))
-           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (len known))))
+           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (string-length known))))
            (tlo (fx+ sp1 1))
            (sp2 (fx- n 9)))
       (if (not (and (fx> sp1 start) (fx< tlo sp2) (fx= (byte raw sp2) 32)
@@ -534,7 +628,10 @@
             (vec 'ok (if (null known) (intern-method raw start sp1) known)
                  (reuse-range raw tlo qidx old-path)
                  (if (fx= qidx sp2) "" (reuse-range raw (fx+ qidx 1) sp2 old-query))
-                 (intern-version raw (fx+ sp2 1) n)))))))
+                 (case (byte raw (fx- n 1))
+                   (49 "HTTP/1.1")
+                   (48 "HTTP/1.0")
+                   (else (sub raw (fx+ sp2 1) n)))))))))
 
   ;; Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
   (def- status-code-digits-p ((s str) (lo i64) (hi i64)) -> bool
@@ -1280,15 +1377,15 @@
       (if (or (null pr) (not (fx= (len pr) 9)))
         (map ':method method ':path path ':query query ':version version ':headers headers ':body body
              ':fd fd ':keep-alive ka ':write-timeout-ms wr-tmo)
-        (let* ((r0 (if (eq (get pr ':method) method) pr (put pr ':method method)))
-               (r1 (if (eq (get r0 ':path) path) r0 (put r0 ':path path)))
-               (r2 (if (eq (get r1 ':query) query) r1 (put r1 ':query query)))
-               (r3 (if (eq (get r2 ':version) version) r2 (put r2 ':version version)))
-               (r4 (if (eq (get r3 ':headers) headers) r3 (put r3 ':headers headers)))
-               (r5 (if (eq (get r4 ':body) body) r4 (put r4 ':body body)))
-               (r6 (if (fx= (get r5 ':fd) fd) r5 (put r5 ':fd fd)))
-               (r7 (if (eq (get r6 ':keep-alive) ka) r6 (put r6 ':keep-alive ka))))
-          (if (fx= (get r7 ':write-timeout-ms) wr-tmo) r7 (put r7 ':write-timeout-ms wr-tmo))))))
+        (let* ((r0 (if (eq (get pr ':method) method) pr (map-put pr ':method method)))
+               (r1 (if (eq (get r0 ':path) path) r0 (map-put r0 ':path path)))
+               (r2 (if (eq (get r1 ':query) query) r1 (map-put r1 ':query query)))
+               (r3 (if (eq (get r2 ':version) version) r2 (map-put r2 ':version version)))
+               (r4 (if (eq (get r3 ':headers) headers) r3 (map-put r3 ':headers headers)))
+               (r5 (if (eq (get r4 ':body) body) r4 (map-put r4 ':body body)))
+               (r6 (if (fx= (get r5 ':fd) fd) r5 (map-put r5 ':fd fd)))
+               (r7 (if (eq (get r6 ':keep-alive) ka) r6 (map-put r6 ':keep-alive ka))))
+          (if (fx= (get r7 ':write-timeout-ms) wr-tmo) r7 (map-put r7 ':write-timeout-ms wr-tmo))))))
 
   ;; Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
   ;; the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
@@ -1329,13 +1426,16 @@
                   (build-tcp-req prev method (at rl 2) (at rl 3) version headers (if (null br) "" (at br 1))
                     fd ka wr-tmo)
                   (if (null br) raw (at br 2)) (if (null br) next 0)
-                  (and (not framed) ka (fx= base 0) (fx<= next 256) (fx= next (len raw))
+                  (and (not framed) ka (fx= base 0) (fx<= next 256) (fx= next (string-length raw))
                        (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD")))
                   nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Keep-Alive Head Delta: a head that changes one field value of the previous one
   ;; ---------------------------------------------------------------------------
+
+  ;; Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
+  (type DeltaMemo (tuple str str i64 i64 str))
 
   ;; Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
   (def- common-prefix-len ((a str) (b str) (i i64) (n i64)) -> i64
@@ -1361,7 +1461,7 @@
   ;; Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
   ;; of them always takes the full parse.
   (def- framing-field-p ((k str)) -> bool
-    (case (len k)
+    (case (string-length k)
       (4 (equal k "host"))
       (10 (equal k "connection"))
       (14 (equal k "content-length"))
@@ -1371,63 +1471,21 @@
   ;; The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
   ;; folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
   (def- delta-field-name ((raw str) (lo i64) (hi i64) (memo str)) -> (? str)
-    (if (and (fx> (len memo) 0) (eq-ci-slice-p raw lo hi memo)) memo (parse-header-name raw lo hi)))
+    (if (and (fx> (string-length memo) 0) (eq-ci-slice-p raw lo hi memo)) memo (parse-header-name raw lo hi)))
 
   ;; The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
   ;; repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
   (def- single-field-value ((hdrs HttpHeaders) (k str) (w str) (lo i64) (hi i64)) -> (? str)
     (let ((pv (get hdrs k)))
-      (if (and (stringp pv) (fx= (len pv) (fx- hi lo)) (string-eq-at w lo pv)) pv nil)))
+      (if (and (stringp pv) (fx= (string-length pv) (fx- hi lo)) (string-eq-at w lo pv)) pv nil)))
 
-  ;; The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
-  ;; the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
-  ;; TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
-  ;; a request the parser itself built.
-  (def- delta-result ((chunk str) (rr TcpReq) (hdrs HttpHeaders) (k str) (vlo0 i64) (nel i64) (memo (pair str str)))
-                     -> (? TcpReq)
-    (let* ((req (at rr 2))
-           (vlo (trim-left-idx chunk vlo0 nel))
-           (vhi (trim-right-idx chunk vlo nel)))
-      (if (null req)
-        nil
-        (vec 'ok k (put req ':headers (put hdrs k (if (fx< vlo vhi) (sub chunk vlo vhi) ""))) chunk (len chunk) t
-             memo))))
-
-  ;; The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
-  ;; the request of rr, or nil when k is a framing field or does not occur exactly once in w.
-  (def- delta-field-result ((chunk str) (w str) (rr TcpReq) (k str) (colon i64) (eol i64) (nel i64)) -> (? TcpReq)
-    (let* ((req (at rr 2))
-           (hdrs (if (or (null req) (framing-field-p k)) nil (get req ':headers)))
-           (ovlo (trim-left-idx w (fx+ colon 1) eol)))
-      (if (or (null req) (null hdrs) (null (single-field-value hdrs k w ovlo (trim-right-idx w ovlo eol))))
-        nil
-        (delta-result chunk rr hdrs k (fx+ colon 1) nel
-          (cons (sub chunk 0 (fx+ colon 1)) (sub chunk nel (len chunk)))))))
-
-  ;; The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
-  ;; changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
-  ;; when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
-  (def- memo-delta-request ((chunk str) (w str) (rr TcpReq) (memo (pair str str))) -> (? TcpReq)
-    (let* ((cn (len chunk))
-           (pre (car memo))
-           (vlo (len pre))
-           (nel (fx- cn (len (cdr memo))))
-           (req (at rr 2)))
-      (cond
-        ((not (and (not (null req)) (fx<= cn 256) (fx<= vlo nel) (string-eq-at chunk nel (cdr memo))
-                   (string-eq-at chunk 0 pre)))
-         nil)
-        ((and (fx= cn (len w)) (fx= (common-prefix-len chunk w vlo nel) nel)) rr)
-        ((no-ctl-loop chunk vlo nel) (delta-result chunk rr (get req ':headers) (at rr 1) vlo nel memo))
-        (t nil))))
-
-  ;; The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
-  ;; the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
-  ;; field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
-  ;; request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
-  (def- delta-tcp-request ((chunk str) (w str) (rr TcpReq) (p i64)) -> (? TcpReq)
-    (let* ((cn (len chunk))
-           (wn (len w))
+  ;; Attempts a single non-framing field delta from w to chunk, returning (values status next-req next-hdrs next-memo).
+  ;; status 2 = delta matched and memoized, 0 = fall back to full strict parse.
+  (def (try-delta-step v) ((chunk str) (w str) (req (map sym v)) (hdrs HttpHeaders) (last-key str))
+                          -> (values i64 (map sym v) HttpHeaders (? DeltaMemo))
+    (let* ((cn (string-length chunk))
+           (wn (string-length w))
+           (p (common-prefix-len chunk w 0 (if (fx< cn wn) cn wn)))
            (s (common-suffix-len w wn chunk cn 0 (fx- (if (fx< cn wn) cn wn) p)))
            (rl-end (string-find w "\r\n" 0))
            (pos (field-line-start w (fx+ rl-end 2) p))
@@ -1435,26 +1493,47 @@
            (colon (if (fx> eol pos) (bytes-find-byte-in w pos eol 58) -1))
            (nel (fx+ eol (fx- cn wn))))
       (if (not (and (fx<= cn 256) (fx>= rl-end 0) (fx> colon pos) (fx< colon p) (fx<= (fx- wn s) eol)
-                    (no-ctl-loop chunk (fx+ colon 1) nel)))
-        nil
-        (let ((k (delta-field-name chunk pos colon (at rr 1))))
-          (if (null k) nil (delta-field-result chunk w rr k colon eol nel))))))
+                    (fast-no-ctl-p chunk (fx+ colon 1) nel)))
+        (values 0 req hdrs nil)
+        (let ((k (delta-field-name chunk pos colon last-key)))
+          (if (or (null k) (framing-field-p k))
+            (values 0 req hdrs nil)
+            (let ((ovlo (fast-trim-left w (fx+ colon 1) eol)))
+              (if (null (single-field-value hdrs k w ovlo (fast-trim-right w ovlo eol)))
+                (values 0 req hdrs nil)
+                (let* ((vlo0 (fx+ colon 1))
+                       (has-sp (and (fx< vlo0 nel) (fx= (byte chunk vlo0) 32)))
+                       (pre-end (if has-sp (fx+ vlo0 1) vlo0))
+                       (vlo (fast-trim-left chunk pre-end nel))
+                       (vhi (fast-trim-right chunk vlo nel))
+                       (val (if (fx< vlo vhi) (sub chunk vlo vhi) ""))
+                       (nhdrs (map-put hdrs k val))
+                       (nreq (map-put req ':headers (if (fx= 0 1) (get req ':headers) nhdrs)))
+                       (pre (sub chunk 0 pre-end))
+                       (suf (sub chunk nel cn))
+                       (nmemo (vec pre suf pre-end (fx- cn nel) k)))
+                  (values 2 nreq nhdrs nmemo)))))))))
 
-  ;; The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
-  ;; parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
-  ;; changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
-  ;; max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
-  ;; false) is nil, so a caller that skips that check still falls back to the full parse.
+  ;; Exported legacy compatibility wrapper over try-delta-step: reuses rr on exact repeat or derives a TcpReq
+  ;; for a single non-framing field-value delta, returning nil for any other head.
   (def repeat-http-request ((chunk str) (w str) (rr TcpReq)) -> (? TcpReq)
-    (if (not (at rr 5))
-      nil
-      (let* ((memo (at rr 6))
-             (mr (if (null memo) nil (memo-delta-request chunk w rr memo))))
-        (cond
-          ((not (null mr)) mr)
-          ((equal chunk w) rr)
-          (t (let ((cn (len chunk)) (wn (len w)))
-               (delta-tcp-request chunk w rr (common-prefix-len chunk w 0 (if (fx< cn wn) cn wn)))))))))
+    (let ((req (at rr 2)))
+      (cond
+        ((or (not (at rr 5)) (null req)) nil)
+        ((and (fx= (string-length chunk) (string-length w)) (string-eq-at chunk 0 w)) rr)
+        (t
+         (let ((hdrs (get req ':headers)))
+           (bind ((st i64) (_r (map sym HttpHeaders)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
+                 (try-delta-step chunk w (map ':headers hdrs) hdrs (at rr 1))
+             (if (fx= st 2)
+               (let ((m (if (null nmemo) nil (cons (at nmemo 0) (at nmemo 1))))
+                     (k (if (null nmemo) "" (at nmemo 4))))
+                 (vec 'ok k (map-put req ':headers nhdrs) chunk (string-length chunk) t m))
+               nil)))))))
+
+  ;; Wraps an existing request record as a prev TcpReq template for fallback to read-http-request-from.
+  (def make-prev-req ((req HttpParseReq) (wire str)) -> TcpReq
+    (vec 'ok "" req wire (string-length wire) t nil))
 
   ;; A placeholder previous result for a connection's first request: no template request.
   (def no-prev-req () -> TcpReq
