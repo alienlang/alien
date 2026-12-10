@@ -3547,7 +3547,10 @@
                   (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we2 wn2) "")
                   (vec 0 "" "")))
          (csk (propagate-skips (s/split-lines (at r-ok 1)) 0))
-         (diag (cat (at r-bad 1) (at r-bad 2))))
+         (diag (cond
+                 ((not (fx= (at r-ok 0) 0)) (cat "r-ok=" (str (at r-ok 0)) " " (at r-ok 1) (at r-ok 2)))
+                 ((not w-ok) (cat "r-loc=" (str (at r-loc 0)) " off=" (str off) " " (at r-loc 1) (at r-loc 2)))
+                 (t (cat (at r-bad 1) (at r-bad 2))))))
     (cons (chk (and (fx= (at r-ok 0) 0) w-ok (not (fx= (at r-bad 0) 0))
                     (s/contains diag "wasm function-name/thunk-body audit failed"))
                (cat "Wasm non-trampoline mutation probe MUST fail with thunk-body diagnostic, got: " diag) t)
