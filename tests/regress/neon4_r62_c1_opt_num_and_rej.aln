@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: `and` refines its later operands through the same held-`f64p` path, so the operand after
+;; `(f64p x)` on a `(? num)` local was never checked and its mixed `+` trapped with `Expected integer`.
+(def (id a) ((v a)) -> a v)
+
+(def leak ((x (? num))) -> any (and (f64p x) (+ (id x) 1)))
+
+(def main () -> any (leak 1.5))

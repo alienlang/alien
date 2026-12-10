@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; R3-01 + JIT lifetime/unwind safety: unforced futures and par-let/pmap/pfold inside xa-jit-call run inline/sequentially,
+;; spawn inside xa-jit-call fails closed with a catchable LispError, catch-return cannot escape xa-jit-call, and
+;; top-level --jit-aln keeps its mapping alive until exit_group when multicore workers or actors are active.
+
+;; Returns the --jit-aln driver exercising xa-jit-call future/spawn/par-let/catch-return/actor-crash lifetime invariants.
+(def r4-driver-src ()
+  (string-join
+    (list
+      "(def r4-err-has (v sub)"
+      "  (and (vecp v) (fx= (len v) 2) (eq (at v 0) 'err) (stringp (at v 1)) (fx>= (string-find (at v 1) sub 0) 0)))"
+      "(def r4-mk-runner (cb) (lambda () (funcall cb)))"
+      "(def r4-crash-actor () (!jit !actors) (xa-jit-call '((def boom () (error \"act-jit\"))) \"boom\" nil))"
+      "(def run-r4 () (!jit !try !actors)"
+      "  (let* ((v1 (xa-try (lambda () (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def f () (let ((fu (future (spin 80000000 0)))) 1))) \"f\" nil))))"
+      "         (v2 (xa-try (lambda () (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def act () !actors (spin 80000000 0)) (def f () !actors (let ((p (spawn act nil))) 1))) \"f\" nil))))"
+      "         (p6 (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def f () (par-let ((a (let ((fu (future (spin 80000000 0)))) 1)) (b (let ((fu (future (spin 80000000 0)))) 2))) (+ a b)))) \"f\" nil))"
+      "         (p7 (xa-try (lambda () (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def f (mk) !actors (spawn (funcall mk (lambda () (spin 80000000 0))) nil) 1)) \"f\" (list r4-mk-runner)))))"
+      "         (p11 (xa-try (lambda () (xa-jit-call '((def f () (future (+ 20 22)))) \"f\" nil))))"
+      "         (p12 (xa-jit-call '((def outer () !jit (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def inner () (let ((fu (future (spin 80000000 0)))) 7))) \"inner\" nil))) \"outer\" nil))"
+      "         (p14 (xa-jit-call '((def sq (x) (* x x)) (def f (x) (force (future (sq x))))) \"f\" (list 9)))"
+      "         (p15 (force (xa-jit-call '((def f () (let ((fu (future (+ 20 22)))) (force fu) fu))) \"f\" nil)))"
+      "         (cr1 (xa-try (lambda () (catch-return (xa-jit-call '((def f () (return-val (lambda () 42)))) \"f\" nil)))))"
+      "         (cr2 (xa-try (lambda () (catch-return (xa-jit-call '((return-val 99) (def f () 1)) \"f\" nil)))))"
+      "         (cr3 (catch-return (let ((v (xa-jit-call '((def f () (catch-return (progn (return-val 88) 0)))) \"f\" nil))) (return-val (+ v 12)))))"
+      "         (ap (spawn r4-crash-actor nil))"
+      "         (_m (monitor ap))"
+      "         (ad (recv-timeout 5000))"
+      "         (ok (xa-jit-call '((def g (x) (* x 2))) \"g\" (list 21))))"
+      "    (list v1 (r4-err-has v2 \"spawn is not allowed inside xa-jit-call\") p6"
+      "          (r4-err-has p7 \"spawn is not allowed inside xa-jit-call\")"
+      "          (r4-err-has p11 \"closure\") p12 p14 p15"
+      "          (r4-err-has cr1 \"return-val outside catch-return\")"
+      "          (r4-err-has cr2 \"return-val outside catch-return\") cr3"
+      "          (and (pairp ad) (eq (car ad) 'ok) (eq (nth 1 ad) 'down) (eq (nth 3 ad) 'error))"
+      "          ok)))")
+    "\n"))
+
+;; Returns a top-level --jit-aln program that leaves an unforced future running across CLI exit.
+(def r4-top-fut-src ()
+  "(def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1))))\n(def main () (let ((fu (future (spin 80000000 0)))) 1))\n")
+
+;; Runs a --jit-aln command n times and returns t iff every run exits 0 with expected stdout.
+(def r4-rep (cmd exp n) !exec
+  (if (<= n 0)
+    t
+    (let ((r (sys-exec cmd "")))
+      (if (and (fx= (car r) 0) (equal (cadr r) exp))
+        (r4-rep cmd exp (- n 1))
+        nil))))
+
+;; Runs the JIT lifetime safety suite and repeated top-level unforced-future checks via ./build/alien-compiler.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (p1 (cat "/tmp/alien_r4_jit_life_" ts ".aln"))
+         (p2 (cat "/tmp/alien_r4_jit_top_" ts ".aln"))
+         (_w1 (write-file p1 (r4-driver-src)))
+         (_w2 (write-file p2 (r4-top-fut-src)))
+         (r1 (sys-exec (list "./build/alien-compiler" "--jit-aln" p1 "--call" "run-r4") ""))
+         (r2 (r4-rep (list "./build/alien-compiler" "--jit-aln" p2 "--call" "main") "1\n" 5))
+         (_u1 (sys-unlink p1))
+         (_u2 (sys-unlink p2)))
+    (list (car r1) (cadr r1) r2)))

@@ -1,0 +1,102 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T10 perf: the CFG passes now read each air-blk record with one spine walk, read the terminator once in
+;; `xa-air-opt-blk-succs-opt` instead of twice, and scan block attributes inline in `xa-air-opt-has-handler-p`.
+;; These shapes are the ones those readers must still classify correctly: jump-only passthrough blocks, the
+;; repeated-condition diamond, switch arms, catch handlers (a block attribute), loop headers (another block
+;; attribute), blocks whose successor edges carry arguments, and a CFG that pruning renumbers.
+
+;; Chained jump-only blocks: every arm falls through an empty join before the single return.
+(def passthru-chain ((n i64)) -> i64
+  (let* ((a (if (fx> n 10) 1 2))
+         (b (if (fx> n 20) 3 4))
+         (c (if (fx> n 30) 5 6)))
+    (fx+ (fx+ a b) c)))
+
+;; Repeated-condition diamond: the second test on the same condition fuses into the first.
+(def diamond ((n i64)) -> i64
+  (let* ((x (if (fx> n 0) 10 20))
+         (y (if (fx> n 0) 30 40)))
+    (fx+ x y)))
+
+;; Switch terminator with dense arms plus a default edge.
+(def dense-switch ((k i64)) -> i64
+  (cond
+    ((fx= k 0) 100)
+    ((fx= k 1) 101)
+    ((fx= k 2) 102)
+    ((fx= k 3) 103)
+    ((fx= k 4) 104)
+    (t -1)))
+
+;; Symbol `case`: lowers to the dst-less h.case dispatch instruction with its own successor edges.
+(def sym-case ((s sym)) -> i64
+  (case s
+    ((red) 1)
+    ((green) 2)
+    ((blue) 3)
+    ((cyan magenta) 4)
+    (t 0)))
+
+;; Catch handler: the handler block carries the "handler" attribute the inline attribute scan must find.
+(def handler-attr ((n i64)) (!try)
+  (xa-try (lambda () (if (fx= n 0) (error "zero") (fx/ 100 n)))))
+
+;; Nested handlers inside a loop header, so handler and loop-header attributes coexist in one function.
+(def handler-loop ((i i64) (n i64) (acc i64)) (!try)
+  (if (fx>= i n)
+    acc
+    (handler-loop (fx+ i 1) n
+      (fx+ acc (let ((r (xa-try (lambda () (if (fx= i 2) (error "skip") i)))))
+                 (if (eq (at r 0) (quote ok)) (at r 1) 0))))))
+
+;; Successor edges carrying block arguments: the join takes its value from both predecessors.
+(def edge-args ((n i64) (m i64)) -> i64
+  (let ((v (if (fx> n m) (fx* n 2) (fx* m 3))))
+    (fx+ v (if (fx> n m) 1 2))))
+
+;; Unreachable arm after folding, so pruning drops a block and renumbering rewrites the remaining ids.
+(def prune-renum ((n i64)) -> i64
+  (let ((flag (fx= (fx* 3 3) 9)))
+    (if flag
+      (if (fx> n 0) (fx+ n 1) (fx- n 1))
+      (fx* n 99999))))
+
+;; Catch-return inside a loop: handler and loop-header block attributes must stay intact across CFG passes.
+(def catch-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((v (catch-return (if (fx= i 3) (return-val (fx+ i 100)) (fx* i 2)))))
+      (catch-loop (fx+ i 1) n (fx+ acc v)))))
+
+;; Deeply nested conditionals: many small blocks exercise the per-block rebuild and renumber loops.
+(def deep-nest ((n i64)) -> i64
+  (cond
+    ((fx> n 32) 4)
+    ((fx> n 16) 3)
+    ((fx> n 8) 2)
+    ((fx> n 4) 1)
+    ((fx> n 2) 0)
+    (t -1)))
+
+(def main () (!try)
+  (list (passthru-chain 0)
+        (passthru-chain 25)
+        (passthru-chain 40)
+        (diamond 1)
+        (diamond -1)
+        (dense-switch 0)
+        (dense-switch 3)
+        (dense-switch 9)
+        (sym-case (quote red))
+        (sym-case (quote magenta))
+        (sym-case (quote teal))
+        (handler-attr 4)
+        (handler-attr 0)
+        (handler-loop 0 5 0)
+        (catch-loop 0 5 0)
+        (edge-args 5 2)
+        (edge-args 2 5)
+        (prune-renum 3)
+        (prune-renum -3)
+        (deep-nest 33)
+        (deep-nest 1)))

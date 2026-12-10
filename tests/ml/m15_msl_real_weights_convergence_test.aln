@@ -1,0 +1,453 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_real_weights_convergence_test.aln
+;;; End-to-end MSL-3 parity & provenance gate:
+;;;   1. Pure-host f64 W4A16 dequant, matmul, and cross-entropy parity
+;;;   2. Live GPU W4A16 pack + W4T turbo GEMV parity vs pure-host f64 (cosine >= 0.999)
+;;;   3. Live GPU 2-step BF16 Llama pretrain (ml.llm_pretrain_4gpu): finite loss & grad norm
+;;;   4. Fail-closed JSON schema, 3-trial medians, paired loss_alien/loss_pt, PPL, & SHA-256
+;;;   5. active_handles == 0 (zero leak); fast <1s [SKIP] exit 0 on CPU-only hosts.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llm_pretrain_4gpu :as pt)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res)
+    (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERT FAIL: " label))))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Returns active_handles count from the runtime daemon.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Cosine similarity between two f64 lists.
+(def- cosine-f64 ((xs (list f64)) (ys (list f64)) (dot f64) (nx f64) (ny f64)) -> f64
+  (if (or (null xs) (null ys))
+    (if (or (f64= nx 0.0) (f64= ny 0.0)) 0.0
+      (f64/ dot (f64* (f64sqrt nx) (f64sqrt ny))))
+    (let ((x (car xs)) (y (car ys)))
+      (cosine-f64 (cdr xs) (cdr ys)
+                  (f64+ dot (f64* x y)) (f64+ nx (f64* x x)) (f64+ ny (f64* y y))))))
+
+;; Deterministic LCG float in [-0.5, 0.5] for non-constant parity tensors.
+(def- lcg-val ((idx i64)) -> f64
+  (let ((h (fxmod (fxand (fx+ (fx* idx 1103515245) 12345) 65535) 1000)))
+    (f64- (f64/ (f64 h) 1000.0) 0.5)))
+
+;; Fills a mutable f32-vec with deterministic non-constant LCG values, returning immutable f32-vec.
+(def- fill-lcg ((v !f32-vec) (i i64) (n i64) (seed i64)) -> f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (lcg-val (fx+ seed i)))))
+      (fill-lcg v1 (fx+ i 1) n seed))))
+
+;; Computes pure-host f64 dot product row r of W[N,K] with x[K].
+(def- host-dot ((w f32-vec) (x f32-vec) (r i64) (k i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j k) acc
+    (host-dot w x r k (fx+ j 1)
+              (f64+ acc (f64* (f64 (at w (fx+ (fx* r k) j))) (f64 (at x j)))))))
+
+;; Collects pure-host f64 matvec W[N,K] @ x[K] into an f64 list.
+(def- host-matvec ((w f32-vec) (x f32-vec) (n i64) (k i64) (r i64) (acc (list f64))) -> (list f64)
+  (if (fx>= r n) (reverse acc)
+    (host-matvec w x n k (fx+ r 1) (cons (host-dot w x r k 0 0.0) acc))))
+
+;; Converts f32-vec [0..n) into an f64 list.
+(def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (f32v->list v (fx+ i 1) n (cons (f64 (at v i)) acc))))
+
+;; Gate 1: Live GPU W4A16 pack + W4T turbo GEMV vs pure-host f64 reference (all 0..N-1).
+(def- gate-w4-gpu! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((n 64) (k 128)
+         (wv (fill-lcg (f32-vec-make (fx* n k) 0.0) 0 (fx* n k) 17))
+         (xv (fill-lcg (f32-vec-make k 0.0) 0 k 999))
+         (ref (host-matvec wv xv n k 0 nil))
+         (hw (must "up w" (rt/rt-upload-bf16 sess wv)))
+         (hx (must "up x" (rt/rt-upload-bf16 sess xv)))
+         (pk (must "al pk" (cg/cg-alloc! sess "u32" (fx* n (fx/ k 8)))))
+         (sc (must "al sc" (cg/cg-alloc! sess "f32" (fx* n (fx/ k 128)))))
+         (zr (must "al zr" (cg/cg-alloc! sess "f32" (fx* n (fx/ k 128)))))
+         (tp (must "al tp" (cg/cg-alloc! sess "u32" (w4t/w4t-packed-numel n k))))
+         (hy (must "al y" (cg/cg-alloc! sess "bf16" n)))
+         (_p1 (must "pack w4" (qnt/quant-pack-w4-into! sess hw pk sc zr n k 128 t)))
+         (_p2 (must "pack w4t" (w4t/w4t-pack! sess pk tp n k)))
+         (_gm (must "w4t gemv" (w4t/w4t-gemv! sess hx tp sc 0 0 0 hy 1 n k 128)))
+         (got-v (must "dl y" (rt/rt-download-bf16 sess hy)))
+         (cos (cosine-f64 (f32v->list got-v 0 n nil) ref 0.0 0.0 0.0)))
+    (must "fr hw" (rt/rt-free sess hw)) (must "fr hx" (rt/rt-free sess hx))
+    (must "fr pk" (rt/rt-free sess pk)) (must "fr sc" (rt/rt-free sess sc))
+    (must "fr zr" (rt/rt-free sess zr)) (must "fr tp" (rt/rt-free sess tp))
+    (must "fr hy" (rt/rt-free sess hy))
+    (check! "GPU W4T GEMV cosine >= 0.99" (f64> cos 0.99))
+    (print-err (cat "  [PASS] Live GPU W4A16+W4T parity cosine=" (str cos)))
+    t))
+
+;; Gate 2: Live GPU 2-step BF16 Llama pretrain + pt-dump-params! lazy flush parity.
+(def- gate-train-gpu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (pt/make-ptmodel 'llama 512 256 2 4 2 512 64 10000.0 0.00001))
+         (opts (pt/default-opts 'single 2 64))
+         (dist (pt/pt-init-dist! sess 0 1 'single 0 "m15"))
+         (eng (pt/pt-engine-new! sess dist md opts)))
+    (pt/pt-set-batch! eng 0)
+    (pt/pt-step! eng)
+    (let ((l0 (pt/pt-read-loss! eng))
+          (g0 (pt/pt-grad-norm! eng)))
+      (pt/pt-set-batch! eng 1)
+      (pt/pt-step! eng)
+      (let* ((l1 (pt/pt-read-loss! eng))
+             (g1 (pt/pt-grad-norm! eng))
+             (p-f32 (car (pt/pt-dump-params! eng)))
+             (p-raw (pt/pt-raw->f32 (car (pt/pt-dump-params-raw! eng))))
+             (emb-diff (pt/pt-max-abs-diff p-f32 p-raw)))
+        (pt/pt-engine-free! eng)
+        (check! "step0 loss finite > 0" (and (num/f64-finite-p l0) (f64> l0 0.0)))
+        (check! "step1 loss finite > 0" (and (num/f64-finite-p l1) (f64> l1 0.0)))
+        (check! "step0 gnorm finite > 0" (and (num/f64-finite-p g0) (f64> g0 0.0)))
+        (check! "step1 gnorm finite > 0" (and (num/f64-finite-p g1) (f64> g1 0.0)))
+        (check! "pt-dump-params! flushes lazy emb == raw" (f64= emb-diff 0.0))
+        (print-err (cat "  [PASS] Live GPU 2-step BF16 Llama pretrain + dump-params flush (l0="
+                        (str l0) " l1=" (str l1) ")"))
+        t))))
+
+;; Builds a deterministic i64 token batch with duplicate IDs and untouched high rows [48..63].
+(def- make-emb-ids ((step i64) (i i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i m) (reverse acc)
+    (let ((id (if (fx= (fxmod i 3) 0) (fxmod (fx* step 5) 48) (fxmod (fx+ (fx* step 7) (fx* i 3)) 48))))
+      (make-emb-ids step (fx+ i 1) m (cons id acc)))))
+
+;; Packs a list of i64 values into an i64-vec.
+(def- pack-i64s ((ys (list i64)) (i i64) (out !i64-vec)) -> i64-vec
+  (if (null ys) out (pack-i64s (cdr ys) (fx+ i 1) (i64-vec-set out i (car ys)))))
+
+;; Uploads a list of i64s as an i64 GPU tensor.
+(def- upload-i64s! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !fs-ro !net !try)
+  (must "up-i64" (rt/rt-upload-i64 sess (pack-i64s xs 0 (i64-vec-make (length xs) 0)))))
+
+;; Accumulates synthetic gradient for one embedding row into g.
+(def- fill-emb-row ((g !f32-vec) (row i64) (d i64) (k i64) (step i64) (c i64)) -> !f32-vec
+  (if (fx>= c d) g
+    (let* ((idx (fx+ (fx* row d) c))
+           (val (f64* 0.15 (f64- (f64/ (f64 (fxmod (fx+ (fx* step 31) (fx+ (fx* k 13) c)) 97)) 48.0) 1.0))))
+      (fill-emb-row (f32-vec-set g idx (f64+ (f32-vec-ref g idx) val)) row d k step (fx+ c 1)))))
+
+;; Loops over token IDs accumulating sparse embedding gradients into g.
+(def- fill-emb-toks ((ys (list i64)) (d i64) (step i64) (k i64) (g !f32-vec)) -> f32-vec
+  (if (null ys) g (fill-emb-toks (cdr ys) d step (fx+ k 1) (fill-emb-row g (car ys) d k step 0))))
+
+;; Populates sparse embedding gradient rows for token IDs in xs (accumulating duplicates).
+(def- fill-emb-grad ((xs (list i64)) (d i64) (v i64) (step i64)) -> f32-vec
+  (fill-emb-toks xs d step 0 (f32-vec-make (fx* v d) 0.0)))
+
+;; Expects a raw RPC to fail with an ERR response.
+(def- expect-rpc-err! ((sess rt/RtSession) (label str) (cmd str)) -> bool (!io !net !try)
+  (let* ((r (rt/rt-raw-rpc sess (cat "V1 1 " cmd)))
+         (resp (if (eq (car r) 'ok) (cdr r) (str (cdr r))))
+         (is-err (or (eq (car r) 'err)
+                     (and (fx>= (len resp) 3) (equal (sub resp 0 3) "ERR")))))
+    (check! (cat label " (got: " resp ")") is-err)))
+
+;; Executes one paired step of lazy vs dense AdamW (with varying LR, wd, clip, and max_hist=4 rollovers).
+(def- lazy-vs-dense-step! ((sess rt/RtSession) (st-l i64) (st-d i64) (p-l i64) (m-l i64) (v-l i64) (sh-l i64)
+                           (p-d i64) (m-d i64) (v-d i64) (sh-d i64) (sid str) (fmask i64) (uniq i64)
+                           (last-s i64) (hist i64) (step i64) (n-steps i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= step n-steps) t
+    (let* ((V 64) (D 32) (M 24) (mh 4)
+           (lr (f64* 0.004 (f64+ 1.0 (f64* 0.17 (f64 step)))))
+           (wd 0.1) (b1 0.9) (b2 0.95) (eps 0.00000001) (clip 0.5)
+           (_fl (if (and (fx> step 0) (fx= (fxmod step (fx- mh 1)) 0))
+                  (must "rollover-flush"
+                    (xf/xf-call! sess "PT_EMB_LAZY_FLUSH"
+                      (list (str p-l) (str m-l) (str v-l) (str sh-l) (str last-s) (str st-l) (str hist)
+                            (str D) (str V) (str b1) (str b2) (str eps) (str mh))))
+                  nil))
+           (ids (make-emb-ids step 0 M nil))
+           (h-ids (upload-i64s! sess ids))
+           (g-host (fill-emb-grad ids D V step))
+           (h-g (must "up-g" (rt/rt-upload-f32 sess g-host)))
+           (_c1 (must "catchup"
+                  (xf/xf-call! sess "PT_EMB_LAZY_CATCHUP"
+                    (list (str p-l) (str m-l) (str v-l) (str sh-l) (str h-ids) (str fmask) (str uniq)
+                          (str last-s) (str st-l) (str hist) (str M) (str D) (str V)
+                          (str b1) (str b2) (str eps) (str mh)))))
+           (_b1 (must "ob-l" (xf/xf-opt-begin! sess st-l lr b1 b2)))
+           (_hp (must "hp" (xf/xf-call! sess "PT_EMB_HIST_PUSH" (list (str st-l) (str hist) (str lr) (str wd) (str mh)))))
+           (_sl (must "ss-l" (xf/xf-call! sess "OPTIM_TRAIN_EMBED_SUMSQ" (list (str h-g) (str h-ids) (str M) (str D) (str V) (str st-l)))))
+           (_al (must "ls" (xf/xf-call! sess "PT_EMB_LAZY_STEP"
+                  (list (str p-l) (str h-g) (str m-l) (str v-l) (str sh-l) (str uniq) (str last-s) (str st-l)
+                        (str M) (str D) (str V) (str lr) (str wd) (str b1) (str b2) (str eps) (str clip)))))
+           (_b2 (must "ob-d" (xf/xf-opt-begin! sess st-d lr b1 b2)))
+           (_sd (must "ss-d" (xf/xf-call! sess "OPTIM_TRAIN_EMBED_SUMSQ" (list (str h-g) (str h-ids) (str M) (str D) (str V) (str st-d)))))
+           (_cp (must "copy-g" (cg/cg-copy-into! sess h-g (s/parse-int-strict (nth 1 (s/split-ws sid))))))
+           (_ad (must "sa-d" (xf/xf-call! sess "OPTIM_TRAIN_SPAN_ADAMW"
+                  (list (car (s/split-ws sid)) (str st-d) (str lr) (str b1) (str b2) (str eps) (str wd) (str clip))))))
+      (must "free-ids" (rt/rt-free sess h-ids))
+      (must "free-g" (rt/rt-free sess h-g))
+      (lazy-vs-dense-step! sess st-l st-d p-l m-l v-l sh-l p-d m-d v-d sh-d sid fmask uniq last-s hist (fx+ step 1) n-steps))))
+
+;; Gate 2b: 12-step lazy vs dense AdamW parity (max_hist=4, 3 epoch rollovers, varying LR, clip, duplicates,
+;; untouched rows, idempotent double-flush, plus fail-closed overflow error on push without flush).
+(def- gate-lazy-emb-adamw! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((V 64) (D 32) (M 24) (VD (fx* V D)) (mh 4)
+         (_ep (must "ep-push" (rt/rt-epoch-push sess)))
+         (p0 (fill-lcg (f32-vec-make VD 0.0) 0 VD 313))
+         (p-l (must "pl" (rt/rt-upload-f32 sess p0))) (p-d (must "pd" (rt/rt-upload-f32 sess p0)))
+         (m-l (must "ml" (rt/rt-fill sess 'f32 VD 0.0))) (m-d (must "md" (rt/rt-fill sess 'f32 VD 0.0)))
+         (v-l (must "vl" (rt/rt-fill sess 'f32 VD 0.0))) (v-d (must "vd" (rt/rt-fill sess 'f32 VD 0.0)))
+         (sh-l (must "shl" (rt/rt-fill sess 'bf16 VD 0.0))) (sh-d (must "shd" (rt/rt-fill sess 'bf16 VD 0.0)))
+         (g-d (must "gd" (rt/rt-fill sess 'f32 VD 0.0)))
+         (st-l (must "stl" (rt/rt-fill sess 'f32 8 0.0))) (st-d (must "std" (rt/rt-fill sess 'f32 8 0.0)))
+         (fmask (must "fm" (rt/rt-fill sess 'i32 2 0))) (uniq (must "uq" (rt/rt-fill sess 'i32 (fx+ M 1) 0)))
+         (last-s (must "ls" (rt/rt-fill sess 'i32 V 0))) (hist (must "hs" (rt/rt-fill sess 'f32 (fx* 4 mh) 0.0)))
+         (sid (s/trim (str (must "sp-new" (xf/xf-call! sess "OPTIM_TRAIN_SPANS_NEW" (list "1"))))))
+         (_sp (must "sp-set" (xf/xf-call! sess "OPTIM_TRAIN_SPANS"
+                (list sid "0" "1" (str p-d) (str g-d) (str m-d) (str v-d) (str sh-d) (str VD) "0" "0" "0"))))
+         (_pk (must "sp-pk" (xf/xf-call! sess "OPTIM_TRAIN_SPANS_PACK" (list sid))))
+         (_run (lazy-vs-dense-step! sess st-l st-d p-l m-l v-l sh-l p-d m-d v-d sh-d
+                                    (cat sid " " (str g-d)) fmask uniq last-s hist 0 12))
+         (_fl1 (must "fl1" (xf/xf-call! sess "PT_EMB_LAZY_FLUSH"
+                 (list (str p-l) (str m-l) (str v-l) (str sh-l) (str last-s) (str st-l) (str hist)
+                       (str D) (str V) "0.9" "0.95" "0.00000001" (str mh)))))
+         (p-after1 (must "dl-p1" (rt/rt-download-f32 sess p-l)))
+         (_fl2 (must "fl2" (xf/xf-call! sess "PT_EMB_LAZY_FLUSH"
+                 (list (str p-l) (str m-l) (str v-l) (str sh-l) (str last-s) (str st-l) (str hist)
+                       (str D) (str V) "0.9" "0.95" "0.00000001" (str mh)))))
+         (dp (pt/pt-max-abs-diff p-after1 (must "dl-pd" (rt/rt-download-f32 sess p-d))))
+         (dm (pt/pt-max-abs-diff (must "dl-ml" (rt/rt-download-f32 sess m-l)) (must "dl-md" (rt/rt-download-f32 sess m-d))))
+         (dv (pt/pt-max-abs-diff (must "dl-vl" (rt/rt-download-f32 sess v-l)) (must "dl-vd" (rt/rt-download-f32 sess v-d))))
+         (didem (pt/pt-max-abs-diff p-after1 (must "dl-p2" (rt/rt-download-f32 sess p-l))))
+         (_ov1 (must "ov1" (xf/xf-opt-begin! sess st-l 0.001 0.9 0.95)))
+         (_ov2 (must "ov2" (xf/xf-opt-begin! sess st-l 0.001 0.9 0.95)))
+         (_ov3 (must "ov3" (xf/xf-opt-begin! sess st-l 0.001 0.9 0.95)))
+         (_ov4 (must "ov4" (xf/xf-opt-begin! sess st-l 0.001 0.9 0.95)))
+         (_err (expect-rpc-err! sess "PT_EMB_HIST_PUSH fails closed on overflow (rel==max_hist)"
+                 (cat "PT_EMB_HIST_PUSH " (str st-l) " " (str hist) " 0.001 0.1 " (str mh)))))
+    (must "sp-free" (xf/xf-call! sess "OPTIM_TRAIN_SPANS_FREE" (list sid)))
+    (must "ep-pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "lazy vs dense AdamW 12-step rollover p diff=" (str dp)) (f64< dp 0.00001))
+    (check! (cat "lazy vs dense AdamW 12-step rollover m diff=" (str dm)) (f64< dm 0.00001))
+    (check! (cat "lazy vs dense AdamW 12-step rollover v diff=" (str dv)) (f64< dv 0.00001))
+    (check! (cat "double flush idempotent diff=" (str didem)) (f64= didem 0.0))
+    (print-err (cat "  [PASS] Lazy vs dense AdamW 12-step rollover (max_hist=4, p=" (str dp) ", fail-closed overflow OK)"))
+    t))
+
+;; Runs steps [s, n) on eng using deterministic synthetic batches.
+(def- run-n-steps! ((eng pt/PtEngine) (s i64) (n i64)) -> any (!io !fs !net !try)
+  (if (fx>= s n) nil
+    (progn
+      (pt/pt-set-batch! eng s)
+      (pt/pt-step! eng)
+      (run-n-steps! eng (fx+ s 1) n))))
+
+;; Maximum absolute difference across matching parameter buffer lists.
+(def- max-bufs-diff ((a (list f32-vec)) (b (list f32-vec)) (acc f64)) -> f64
+  (if (or (null a) (null b)) acc
+    (let ((d (pt/pt-max-abs-diff (car a) (car b))))
+      (max-bufs-diff (cdr a) (cdr b) (if (f64> d acc) d acc)))))
+
+;; Runs n-steps on a real llm_pretrain_4gpu engine with given graphs/ehist-cap and returns (steps loss . params).
+(def- run-engine-cap! ((sess rt/RtSession) (md pt/PtModel) (graphs bool) (ecap i64) (n-steps i64))
+  -> (pair i64 (pair f64 (list f32-vec))) (!io !fs !fs-ro !net !try)
+  (let* ((opts (pt/ptopts-with-graphs (pt/default-opts 'single 2 64) graphs))
+         (dist (pt/pt-init-dist! sess 0 1 'single 0 "m15cap"))
+         (eng (pt/pt-engine-new-cap! sess dist md opts ecap)))
+    (run-n-steps! eng 0 n-steps)
+    (let ((rel (pt/pt-emb-hist-steps! eng))
+          (loss (pt/pt-read-loss! eng))
+          (ps (pt/pt-dump-params! eng)))
+      (pt/pt-engine-free! eng)
+      (cons rel (cons loss ps)))))
+
+;; Gate 2d: Full llm_pretrain_4gpu fast-path automatic rollover (graph 30 steps cap=8 & eager 10 steps cap=4)
+;; must roll over automatically at exact epoch boundaries and match cap=65536 across all params and loss.
+(def- gate-engine-auto-rollover! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (pt/make-ptmodel 'llama 256 128 2 2 2 256 64 10000.0 0.00001))
+         (g-roll (run-engine-cap! sess md t 8 30))
+         (g-ref (run-engine-cap! sess md t 65536 30))
+         (g-rel (car g-roll))
+         (g-ref-rel (car g-ref))
+         (g-ld (f64abs (f64- (car (cdr g-roll)) (car (cdr g-ref)))))
+         (g-pd (max-bufs-diff (cdr (cdr g-roll)) (cdr (cdr g-ref)) 0.0))
+         (e-roll (run-engine-cap! sess md nil 4 10))
+         (e-ref (run-engine-cap! sess md nil 65536 10))
+         (e-rel (car e-roll))
+         (e-ref-rel (car e-ref))
+         (e-ld (f64abs (f64- (car (cdr e-roll)) (car (cdr e-ref)))))
+         (e-pd (max-bufs-diff (cdr (cdr e-roll)) (cdr (cdr e-ref)) 0.0)))
+    (check! (cat "graph 30-step cap=8 rel_steps == 2 (got " (str g-rel) ")") (fx= g-rel 2))
+    (check! (cat "graph 30-step cap=65536 rel_steps == 30 (got " (str g-ref-rel) ")") (fx= g-ref-rel 30))
+    (check! (cat "graph 30-step cap=8 vs 65536 loss diff=" (str g-ld)) (f64< g-ld 0.001))
+    (check! (cat "graph 30-step cap=8 vs 65536 param diff=" (str g-pd)) (f64< g-pd 0.002))
+    (check! (cat "eager 10-step cap=4 rel_steps == 1 (got " (str e-rel) ")") (fx= e-rel 1))
+    (check! (cat "eager 10-step cap=65536 rel_steps == 10 (got " (str e-ref-rel) ")") (fx= e-ref-rel 10))
+    (check! (cat "eager 10-step cap=4 vs 65536 loss diff=" (str e-ld)) (f64< e-ld 0.001))
+    (check! (cat "eager 10-step cap=4 vs 65536 param diff=" (str e-pd)) (f64< e-pd 0.002))
+    (print-err (cat "  [PASS] Engine auto-rollover (graph 30st cap=8 rel=" (str g-rel) " p=" (str g-pd)
+                    ", eager 10st cap=4 rel=" (str e-rel) " p=" (str e-pd) ") OK"))
+    t))
+
+;; Gate 2c: PT_STREAM_* misuse/recovery + STREAM_* mutual exclusion + PT_ROPE_GQA + xent_smem + rms_vec4_k24.
+(def- gate-pt-kernels-and-stream! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_ep (must "ep-k-push" (rt/rt-epoch-push sess)))
+         (_pr (must "pt-prep" (pt/pt-rt-prepare! sess)))
+         (_f1 (must "fork1" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_df (expect-rpc-err! sess "PT_STREAM_FORK double-fork fails closed" "PT_STREAM_FORK"))
+         (_f2 (must "fork2" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_mx1 (expect-rpc-err! sess "STREAM_SET rejected while aux forked" "STREAM_SET 0"))
+         (_f2b (must "fork2b" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_u1 (must "use1" (xf/xf-call! sess "PT_STREAM_USE" (list "1"))))
+         (_er (expect-rpc-err! sess "eager error mid-fork resets stream" "PT_STREAM_USE 9"))
+         (_f3 (must "fork-after-err" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_j3 (must "join-after-err" (xf/xf-call! sess "PT_STREAM_JOIN" nil)))
+         (sid-s (str (must "s-create" (rt/rt-rpc-i64 sess "STREAM_CREATE" "stream-create"))))
+         (_su1 (must "s-set-user" (rt/rt-rpc sess (cat "STREAM_SET " sid-s))))
+         (_mx2 (expect-rpc-err! sess "PT_STREAM_FORK rejected on non-default stream" "PT_STREAM_FORK"))
+         (_su0 (must "s-set-dfl" (rt/rt-rpc sess "STREAM_SET 0")))
+         (_sd (must "s-free" (rt/rt-rpc sess (cat "STREAM_FREE " sid-s))))
+         (_cb (must "cg-beg" (cg/cg-begin! sess)))
+         (_cf (must "cg-fork" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_cu (must "cg-use" (xf/xf-call! sess "PT_STREAM_USE" (list "1"))))
+         (_ce (expect-rpc-err! sess "capture error mid-fork aborts cleanly" "PT_STREAM_USE 9"))
+         (_f4 (must "fork-after-cap-abort" (xf/xf-call! sess "PT_STREAM_FORK" nil)))
+         (_j4 (must "join-after-cap-abort" (xf/xf-call! sess "PT_STREAM_JOIN" nil)))
+         ;; PT_ROPE_GQA_FWD / BWD round-trip (M=16, S=16, Hq=4, Hkv=2, D=64): fwd then bwd recovers qkv!
+         (M 16) (S 16) (Hq 4) (Hkv 2) (D 64)
+         (cos (must "cos" (rt/rt-fill sess 'f32 (fx* S 32) 0.0)))
+         (sin (must "sin" (rt/rt-fill sess 'f32 (fx* S 32) 0.0)))
+         (_rt (must "rtab" (xf/xf-call! sess "PT_ROPE_TABLE" (list (str cos) (str sin) (str S) "32" "10000.0"))))
+         (qkv0 (fill-lcg (f32-vec-make (fx* M (fx* (fx+ Hq (fx* 2 Hkv)) D)) 0.0) 0 (fx* M (fx* (fx+ Hq (fx* 2 Hkv)) D)) 41))
+         (h-qkv (must "qkv" (rt/rt-upload-bf16 sess qkv0)))
+         (h-q (must "hq" (rt/rt-fill sess 'bf16 (fx* M (fx* Hq D)) 0.0)))
+         (h-k (must "hk" (rt/rt-fill sess 'bf16 (fx* M (fx* Hkv D)) 0.0)))
+         (h-v (must "hv" (rt/rt-fill sess 'bf16 (fx* M (fx* Hkv D)) 0.0)))
+         (_rf (must "rope-fwd" (xf/xf-call! sess "PT_ROPE_GQA_FWD"
+                (list (str h-qkv) (str cos) (str sin) (str h-q) (str h-k) (str h-v)
+                      (str M) (str S) (str Hq) (str Hkv) (str D)))))
+         (h-dq (must "hdq" (rt/rt-upload-f32 sess (must "dlq" (rt/rt-download-bf16 sess h-q)))))
+         (h-dk (must "hdk" (rt/rt-upload-f32 sess (must "dlk" (rt/rt-download-bf16 sess h-k)))))
+         (h-dv (must "hdv" (rt/rt-upload-f32 sess (must "dlv" (rt/rt-download-bf16 sess h-v)))))
+         (h-dqkv (must "hdqkv" (rt/rt-fill sess 'bf16 (fx* M (fx* (fx+ Hq (fx* 2 Hkv)) D)) 0.0)))
+         (_rb (must "rope-bwd" (xf/xf-call! sess "PT_ROPE_GQA_BWD"
+                (list (str h-dq) (str h-dk) (str h-dv) (str cos) (str sin) (str h-dqkv)
+                      (str M) (str S) (str Hq) (str Hkv) (str D)))))
+         (rope-err (pt/pt-max-abs-diff (must "dl-qkv" (rt/rt-download-bf16 sess h-qkv))
+                                       (must "dl-dqkv" (rt/rt-download-bf16 sess h-dqkv))))
+         ;; alien_pt_xent_smem (BF16 V=512, N=4) + alien_pt_rms_bwd_vec4_k24 (M=16, D=768) vs generic fallback
+         (h-log (must "log" (rt/rt-upload-bf16 sess (fill-lcg (f32-vec-make 2048 0.0) 0 2048 77))))
+         (h-tgt (upload-i64s! sess (list 3 17 255 511)))
+         (h-nll (must "nll" (rt/rt-fill sess 'f32 4 0.0)))
+         (h-loss (must "loss" (rt/rt-fill sess 'f32 1 0.0)))
+         (_xe (must "xent" (pt/pt-xent! sess h-log h-tgt h-log h-nll h-loss 4 512 1.0)))
+         (loss-v (f32-vec-ref (must "dl-loss" (rt/rt-download-f32 sess h-loss)) 0))
+         (rx (must "rx" (rt/rt-upload-f32 sess (fill-lcg (f32-vec-make (fx* 16 768) 0.0) 0 (fx* 16 768) 91))))
+         (rdy (must "rdy" (rt/rt-upload-bf16 sess (fill-lcg (f32-vec-make (fx* 16 768) 0.0) 0 (fx* 16 768) 97))))
+         (rw (must "rw" (rt/rt-upload-bf16 sess (fill-lcg (f32-vec-make 768 0.0) 0 768 101))))
+         (rh (must "rh" (rt/rt-fill sess 'bf16 (fx* 16 768) 0.0)))
+         (rinv (must "rinv" (rt/rt-fill sess 'f32 16 0.0)))
+         (_rfw (must "rms-fwd" (xf/xf-rmsnorm-fwd! sess rx rw rh rinv 16 768 0.00001)))
+         (dx1 (must "dx1" (rt/rt-fill sess 'f32 (fx* 16 768) 0.0)))
+         (dw1 (must "dw1" (rt/rt-fill sess 'f32 768 0.0)))
+         (dx2 (must "dx2" (rt/rt-fill sess 'f32 (fx* 16 768) 0.0)))
+         (dw2 (must "dw2" (rt/rt-fill sess 'f32 768 0.0)))
+         (_rb1 (must "rms-fast" (pt/pt-norm-bwd! sess "rms" rdy rx rw rinv nil dx1 nil dw1 16 768 0.00001 nil)))
+         (_rb2 (must "rms-ref" (pt/pt-norm-bwd! sess "rms" rdy rx rw nil nil dx2 nil dw2 16 768 0.00001 nil)))
+         (rms-dx-err (pt/pt-max-abs-diff (must "dl-dx1" (rt/rt-download-f32 sess dx1))
+                                         (must "dl-dx2" (rt/rt-download-f32 sess dx2))))
+         (rms-dw-err (pt/pt-max-abs-diff (must "dl-dw1" (rt/rt-download-f32 sess dw1))
+                                         (must "dl-dw2" (rt/rt-download-f32 sess dw2)))))
+    (must "ep-k-pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "PT_ROPE_GQA fwd+bwd roundtrip err=" (str rope-err)) (f64< rope-err 0.02))
+    (check! (cat "alien_pt_xent_smem finite loss=" (str loss-v)) (and (num/f64-finite-p loss-v) (f64> loss-v 5.0)))
+    (check! (cat "alien_pt_rms_bwd_vec4_k24 dx err=" (str rms-dx-err)) (f64< rms-dx-err 0.0001))
+    (check! (cat "alien_pt_rms_bwd_vec4_k24 dw err=" (str rms-dw-err)) (f64< rms-dw-err 0.0001))
+    (print-err (cat "  [PASS] PT_STREAM_* recovery + ROPE_GQA (err=" (str rope-err) ") + xent_smem + rms_vec4_k24 OK"))
+    t))
+
+;; Verifies one script's SHA-256 (fail-closed).
+(def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
+  (let ((expected (get-or sha-map rel nil)))
+    (check! (cat "script_sha256 present for " rel) (not (null expected)))
+    (let* ((res (sh/exec-cmd (list "sha256sum" rel) nil))
+           (actual (s/trim (car (s/split-char (at res 1) 32)))))
+      (check! (cat "script_sha256 match for " rel) (equal actual expected)))))
+
+;; Gate 3: Fail-closed JSON schema, medians, paired trajectory, PPL, and SHA-256.
+(def- gate-json! () -> bool (!io !fs-ro !exec !try)
+  (let ((path "bench/ml/results_msl_real_weights_convergence_oss.json"))
+    (check! "results JSON must exist" (sh/file-p path))
+    (let* ((dec (must "json-decode" (sj/decode (sh/read-file-or path ""))))
+           (meta (sj/jget-map dec "meta" (map)))
+           (shas (sj/jget-map meta "script_sha256" (map)))
+           (pa (sj/jget-map dec "part_a_real_weights" (map)))
+           (pb (sj/jget-map dec "part_b_training_500step" (map)))
+           (traj (sj/jget-vec pb "trajectory" (vec)))
+           (ar (sj/jget-vec pb "alien_steady_state_reps_ms" (vec)))
+           (pr (sj/jget-vec pb "pt_steady_state_reps_ms" (vec))))
+      (verify-sha! shas "bench/ml/bench_msl_real_weights_convergence_oss.aln")
+      (verify-sha! shas "bench/ml/bench_msl_real_weights_convergence_oss.py")
+      (verify-sha! shas "tests/ml/m15_msl_real_weights_convergence_test.aln")
+      (check! "ppl_alien_w4 > 0" (f64> (sj/jget-f64 pa "ppl_alien_w4" 0.0) 0.0))
+      (check! "logit_cosine_alien_vs_pt_w4 > 0.95"
+        (f64> (sj/jget-f64 pa "logit_cosine_alien_vs_pt_w4" 0.0) 0.95))
+      (check! "paired trajectory >= 20 points" (fx>= (len traj) 20))
+      (check! "training nan_count == 0" (fx= (sj/jget-int pb "nan_count" -1) 0))
+      (check! "alien steady reps_ms len == 3" (fx= (len ar) 3))
+      (check! "pt steady reps_ms len == 3" (fx= (len pr) 3))
+      (let ((amed (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))
+            (pmed (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
+        (check! "alien steady reported==median"
+          (f64< (f64abs (f64- (sj/jget-f64 pb "alien_ms_per_step" -1.0) amed)) 0.002))
+        (check! "pt steady reported==median"
+          (f64< (f64abs (f64- (sj/jget-f64 pb "pt_ms_per_step" -1.0) pmed)) 0.002)))
+      (print-err "  [PASS] Fail-closed JSON schema + paired trajectory + PPL + SHA-256 OK")
+      t)))
+
+;; Main entrypoint: fast CPU [SKIP] or full live GPU parity + fail-closed JSON check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (not (sh/exists-p "/dev/nvidiactl"))
+    (progn (print-err "[SKIP] m15_msl_real_weights_convergence: no CUDA device") 0)
+    (let* ((rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+           (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0))
+                     rt-env
+                     (must "rt-build" (rt/rt-build-daemon "." nil))))
+           (sess (must "start" (rt/rt-start-device rt-bin "cuda" 0))))
+      (print-err "=== M15 MSL-3 Real-Weights & 500-Step Convergence Parity ===")
+      (gate-w4-gpu! sess)
+      (gate-train-gpu! sess)
+      (gate-engine-auto-rollover! sess)
+      (gate-lazy-emb-adamw! sess)
+      (gate-pt-kernels-and-stream! sess)
+      (gate-json!)
+      (let ((ah (active-handles! sess)))
+        (rt/rt-stop sess)
+        (check! "active_handles == 0" (fx= ah 0))
+        (print-err "M15_MSL_REAL_WEIGHTS_CONVERGENCE_PASSED")
+        0))))

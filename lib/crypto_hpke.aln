@@ -1,0 +1,1089 @@
+;;; lib/crypto_hpke.aln -- Pure zero-dependency RFC 9180 HPKE + PQC X-Wing / MLKEM768-X25519 (0x647A)
+;;;
+;;; 100% pure (`--caps none --strict-types`). Implements RFC 9180 LabeledExtract / LabeledExpand, KeySchedule
+;;; (mode_base = 0x00, mode_psk = 0x01, mode_auth = 0x02, mode_auth_psk = 0x03), single-shot Seal / Open,
+;;; multi-message ContextS / ContextR with strict monotonic nonce sequence counter (fail-closed before overflow),
+;;; and Export. Supports DHKEM(X25519, HKDF-SHA256) (0x0020) and PQC hybrid X-Wing / MLKEM768-X25519 (0x647A,
+;;; draft-connolly-cfrg-xwing-kem, distinct from TLS 1.3 group X25519MLKEM768 0x11EC), KDF HKDF-SHA256
+;;; (0x0001), and AEADs AES-128-GCM (0x0001), AES-256-GCM (0x0002) and ChaCha20Poly1305 (0x0003).
+;;;
+;;; SECURITY WARNING: HpkeContext is an immutable value. For multi-message encryption/decryption, callers MUST
+;;; thread the returned next-ctx from hpke-ctx-seal / hpke-ctx-open and MUST NEVER reuse an earlier HpkeContext
+;;; value, as reusing a sender context repeats the AEAD nonce under the same key.
+
+(module crypto_hpke
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_sha3 :as sha3)
+  (import crypto_mlkem :as mlkem)
+  (import crypto_aes_ct :as aesct)
+  (export HpkeSuite hpkest-kem hpkest-kdf hpkest-aead
+          HpkeKeyPair hpkekp-sk hpkekp-pk
+          HpkeContext hpkectx-role hpkectx-suite hpkectx-key hpkectx-base-nonce hpkectx-seq hpkectx-max-seq hpkectx-exporter-secret
+          HpkeSenderSetup hpkesetup-enc hpkesetup-ctx
+          HpkeSealOut hpkeseal-enc hpkeseal-ct
+          hpke-kem-x25519-sha256 hpke-kem-xwing hpke-kem-x25519-mlkem768
+          hpke-kdf-hkdf-sha256
+          hpke-aead-aes-128-gcm hpke-aead-aes-256-gcm hpke-aead-chacha20-poly1305 hpke-aead-export-only
+          hpke-mode-base hpke-mode-psk hpke-mode-auth hpke-mode-auth-psk
+          hpke-suite hpke-labeled-extract hpke-labeled-expand
+          hpke-derive-keypair hpke-derive-keypair-x25519
+          hpke-xwing-keygen-derand hpke-derive-keypair-xwing hpke-derive-keypair-x25519-mlkem768
+          hpke-setup-base-s hpke-setup-base-r
+          hpke-setup-psk-s hpke-setup-psk-r
+          hpke-setup-auth-s hpke-setup-auth-r
+          hpke-setup-auth-psk-s hpke-setup-auth-psk-r
+          hpke-ctx-with-max-seq hpke-ctx-seal hpke-ctx-open hpke-ctx-export
+          hpke-seal-base hpke-open-base
+          hpke-seal-psk hpke-open-psk
+          hpke-seal-auth hpke-open-auth
+          aes128-gcm-seal aes128-gcm-open aes256-gcm-seal aes256-gcm-open ghash-blocks3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Identifiers, structs and byte helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 9180 KEM identifier for DHKEM(X25519, HKDF-SHA256) (0x0020).
+  (def hpke-kem-x25519-sha256 () -> i64 32)
+
+  ;; IETF HPKE-PQ / draft-connolly-cfrg-xwing-kem KEM identifier for X-Wing / MLKEM768-X25519 (0x647A).
+  (def hpke-kem-xwing () -> i64 25722)
+
+  ;; Alias for hpke-kem-xwing (0x647A, X-Wing / MLKEM768-X25519; distinct from TLS group 0x11EC).
+  (def hpke-kem-x25519-mlkem768 () -> i64 25722)
+
+  ;; RFC 9180 KDF identifier for HKDF-SHA256 (0x0001).
+  (def hpke-kdf-hkdf-sha256 () -> i64 1)
+
+  ;; RFC 9180 AEAD identifier for AES-128-GCM (0x0001).
+  (def hpke-aead-aes-128-gcm () -> i64 1)
+
+  ;; RFC 9180 AEAD identifier for ChaCha20Poly1305 (0x0003).
+  (def hpke-aead-chacha20-poly1305 () -> i64 3)
+
+  ;; RFC 9180 AEAD identifier for AES-256-GCM (0x0002).
+  (def hpke-aead-aes-256-gcm () -> i64 2)
+
+  ;; RFC 9180 Export-only AEAD identifier (0xFFFF).
+  (def hpke-aead-export-only () -> i64 65535)
+
+  ;; RFC 9180 mode_base (0x00).
+  (def hpke-mode-base () -> i64 0)
+
+  ;; RFC 9180 mode_psk (0x01).
+  (def hpke-mode-psk () -> i64 1)
+
+  ;; RFC 9180 mode_auth (0x02).
+  (def hpke-mode-auth () -> i64 2)
+
+  ;; RFC 9180 mode_auth_psk (0x03).
+  (def hpke-mode-auth-psk () -> i64 3)
+
+  ;; Ciphersuite triple (kem-id, kdf-id, aead-id).
+  (struct HpkeSuite (kem i64) (kdf i64) (aead i64))
+
+  ;; Construct an HpkeSuite from numeric KEM, KDF and AEAD identifiers.
+  (def hpke-suite ((kem i64) (kdf i64) (aead i64)) -> HpkeSuite
+    (make-hpkesuite kem kdf aead))
+
+  ;; Return the KEM identifier of suite s.
+  (def hpkest-kem ((s HpkeSuite)) -> i64 (hpkesuite-kem s))
+
+  ;; Return the KDF identifier of suite s.
+  (def hpkest-kdf ((s HpkeSuite)) -> i64 (hpkesuite-kdf s))
+
+  ;; Return the AEAD identifier of suite s.
+  (def hpkest-aead ((s HpkeSuite)) -> i64 (hpkesuite-aead s))
+
+  ;; KEM key pair (secret key / seed sk and serialized public key pk).
+  (struct HpkeKeyPair (sk str) (pk str))
+
+  ;; Return the secret key bytes of key pair kp.
+  (def hpkekp-sk ((kp HpkeKeyPair)) -> str (hpkekeypair-sk kp))
+
+  ;; Return the public key bytes of key pair kp.
+  (def hpkekp-pk ((kp HpkeKeyPair)) -> str (hpkekeypair-pk kp))
+
+  ;; Internal KEM encapsulation output: shared secret ss and encapsulated key enc.
+  (struct KemOut (ss str) (enc str))
+
+  ;; HPKE encryption/decryption context (role: 0 = sender ContextS, 1 = receiver ContextR).
+  (struct HpkeContext
+    (role i64) (suite HpkeSuite) (key str) (base-nonce str) (seq i64) (max-seq i64) (exporter-secret str))
+
+  ;; Return role (0 = sender, 1 = receiver) of context ctx.
+  (def hpkectx-role ((ctx HpkeContext)) -> i64 (hpkecontext-role ctx))
+
+  ;; Return ciphersuite of context ctx.
+  (def hpkectx-suite ((ctx HpkeContext)) -> HpkeSuite (hpkecontext-suite ctx))
+
+  ;; Return AEAD key of context ctx.
+  (def hpkectx-key ((ctx HpkeContext)) -> str (hpkecontext-key ctx))
+
+  ;; Return AEAD base_nonce of context ctx.
+  (def hpkectx-base-nonce ((ctx HpkeContext)) -> str (hpkecontext-base-nonce ctx))
+
+  ;; Return current monotonic sequence number of context ctx.
+  (def hpkectx-seq ((ctx HpkeContext)) -> i64 (hpkecontext-seq ctx))
+
+  ;; Return exclusive sequence-number ceiling of context ctx.
+  (def hpkectx-max-seq ((ctx HpkeContext)) -> i64 (hpkecontext-max-seq ctx))
+
+  ;; Return exporter_secret of context ctx.
+  (def hpkectx-exporter-secret ((ctx HpkeContext)) -> str (hpkecontext-exporter-secret ctx))
+
+  ;; Sender setup result: encapsulated key enc and sender context ctx.
+  (struct HpkeSenderSetup (enc str) (ctx HpkeContext))
+
+  ;; Return encapsulated key enc from sender setup result s.
+  (def hpkesetup-enc ((s HpkeSenderSetup)) -> str (hpkesendersetup-enc s))
+
+  ;; Return sender context ctx from sender setup result s.
+  (def hpkesetup-ctx ((s HpkeSenderSetup)) -> HpkeContext (hpkesendersetup-ctx s))
+
+  ;; Single-shot Seal output: encapsulated key enc and ciphertext ct.
+  (struct HpkeSealOut (enc str) (ct str))
+
+  ;; Return encapsulated key enc from single-shot seal output o.
+  (def hpkeseal-enc ((o HpkeSealOut)) -> str (hpkesealout-enc o))
+
+  ;; Return ciphertext ct from single-shot seal output o.
+  (def hpkeseal-ct ((o HpkeSealOut)) -> str (hpkesealout-ct o))
+
+  ;; Maximum safe fixnum sequence number (2^59 - 1), well below 61-bit signed fixnum wrap.
+  (def- default-max-seq () -> i64 576460752303423487)
+
+  ;; Encode an unsigned 16-bit integer in big-endian order (I2OSP(n, 2)).
+  (def- u16-be ((n i64)) -> str
+    (cat (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))
+
+  ;; Encode an unsigned 32-bit integer in big-endian order (I2OSP(n, 4)).
+  (def- u32-be ((n i64)) -> str
+    (cat (bytes-byte (fxand (fxshr n 24) 255)) (bytes-byte (fxand (fxshr n 16) 255))
+         (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))
+
+  ;; Build a string of rem zero bytes into sb.
+  (def- zero-bytes-loop ((sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx<= rem 0) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx- rem 1))))
+
+  ;; Return a string of n zero bytes.
+  (def- zero-bytes ((n i64)) -> str
+    (strbuf-to-str (zero-bytes-loop (strbuf-new n) n)))
+
+  ;; XOR two equal-length byte strings byte-wise into sb.
+  (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (xor-bytes-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+  ;; XOR two equal-length byte strings a and b.
+  (def- xor-bytes ((a str) (b str)) -> str
+    (strbuf-to-str (xor-bytes-loop a b 0 (len a) (strbuf-new (len a)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure NIST SP 800-38D AES-128-GCM (table-free bitsliced S-box, --caps none)
+  ;; ---------------------------------------------------------------------------
+
+  ;; SP 800-38D Section 5.2.1.1 maximum plaintext length: 2^36 - 32 bytes (prevents 32-bit CTR wrap).
+  (def- aes-gcm-max-pt-len () -> i64 68719476704)
+
+  ;; Eight bitsliced AES byte planes (b0 = MSB bit 7 .. b7 = LSB bit 0; lane k = state byte k).
+  (struct AesPlanes (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64))
+
+  ;; Four packed little-endian 32-bit AES state columns.
+  (struct AesState (w0 i64) (w1 i64) (w2 i64) (w3 i64))
+
+  ;; Gather bit `bit` (0..7) from all 4 bytes of 32-bit word w into bits 0..3.
+  (def- word-bit-plane ((w i64) (bit i64)) -> i64
+    (let ((s (fxshr w bit)))
+      (fxor (fxor (fxand s 1) (fxand (fxshr s 7) 2))
+            (fxor (fxand (fxshr s 14) 4) (fxand (fxshr s 21) 8)))))
+
+  ;; Gather bit `bit` (0..7) from all 16 bytes of state words w0..w3 into a 16-bit plane.
+  (def- state-bit-plane ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (bit i64)) -> i64
+    (fxor (fxor (word-bit-plane w0 bit) (fxshl (word-bit-plane w1 bit) 4))
+          (fxor (fxshl (word-bit-plane w2 bit) 8) (fxshl (word-bit-plane w3 bit) 12))))
+
+  ;; Boyar-Peralta (2010) bitsliced AES S-box bottom linear layer (table-free, branch-free).
+  (def- aes-bp-bottom ((z0 i64) (z1 i64) (z2 i64) (z3 i64) (z4 i64) (z5 i64) (z6 i64) (z7 i64) (z8 i64)
+                       (z9 i64) (z10 i64) (z11 i64) (z12 i64) (z13 i64) (z14 i64) (z15 i64) (z16 i64) (z17 i64)
+                       (mask i64)) -> AesPlanes
+    (let* ((t46 (fxxor z15 z16))
+           (t47 (fxxor z10 z11))
+           (t48 (fxxor z5 z13))
+           (t49 (fxxor z9 z10))
+           (t50 (fxxor z2 z12))
+           (t51 (fxxor z2 z5))
+           (t52 (fxxor z7 z8))
+           (t53 (fxxor z0 z3))
+           (t54 (fxxor z6 z7))
+           (t55 (fxxor z16 z17))
+           (t56 (fxxor z12 t48))
+           (t57 (fxxor t50 t53))
+           (t58 (fxxor z4 t46))
+           (t59 (fxxor z3 t54))
+           (t60 (fxxor t46 t57))
+           (t61 (fxxor z14 t57))
+           (t62 (fxxor t52 t58))
+           (t63 (fxxor t49 t58))
+           (t64 (fxxor z4 t59))
+           (t65 (fxxor t61 t62))
+           (t66 (fxxor z1 t63))
+           (t67 (fxxor t64 t65))
+           (s0 (fxxor t59 t63))
+           (s3 (fxxor t53 t66))
+           (s4 (fxxor t51 t66))
+           (s5 (fxxor t47 t65))
+           (s1 (fxxor (fxxor t64 s3) mask))
+           (s2 (fxxor (fxxor t55 t67) mask))
+           (s6 (fxxor (fxxor t56 t62) mask))
+           (s7 (fxxor (fxxor t48 t60) mask)))
+      (make-aesplanes s0 s1 s2 s3 s4 s5 s6 s7)))
+
+  ;; Boyar-Peralta (2010) bitsliced AES S-box over 8 bitplanes (x0 = MSB .. x7 = LSB); zero tables, zero branches.
+  (def- aes-bp-sbox ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (x7 i64) (mask i64)) -> AesPlanes
+    (let* ((y14 (fxxor x3 x5))
+           (y13 (fxxor x0 x6))
+           (y9 (fxxor x0 x3))
+           (y8 (fxxor x0 x5))
+           (t0 (fxxor x1 x2))
+           (y1 (fxxor t0 x7))
+           (y4 (fxxor y1 x3))
+           (y12 (fxxor y13 y14))
+           (y2 (fxxor y1 x0))
+           (y5 (fxxor y1 x6))
+           (y3 (fxxor y5 y8))
+           (t1 (fxxor x4 y12))
+           (y15 (fxxor t1 x5))
+           (y20 (fxxor t1 x1))
+           (y6 (fxxor y15 x7))
+           (y10 (fxxor y15 t0))
+           (y11 (fxxor y20 y9))
+           (y7 (fxxor x7 y11))
+           (y17 (fxxor y10 y11))
+           (y19 (fxxor y10 y8))
+           (y16 (fxxor t0 y11))
+           (y21 (fxxor y13 y16))
+           (y18 (fxxor x0 y16))
+           (t2 (fxand y12 y15))
+           (t4 (fxxor (fxand y3 y6) t2))
+           (t6 (fxxor (fxand y4 x7) t2))
+           (t7 (fxand y13 y16))
+           (t9 (fxxor (fxand y5 y1) t7))
+           (t11 (fxxor (fxand y2 y7) t7))
+           (t12 (fxand y9 y11))
+           (t14 (fxxor (fxand y14 y17) t12))
+           (t16 (fxxor (fxand y8 y10) t12))
+           (t21 (fxxor (fxxor t4 t14) y20))
+           (t22 (fxxor (fxxor t6 t16) y19))
+           (t23 (fxxor (fxxor t9 t14) y21))
+           (t24 (fxxor (fxxor t11 t16) y18))
+           (t25 (fxxor t21 t22))
+           (t26 (fxand t21 t23))
+           (t27 (fxxor t24 t26))
+           (t29 (fxxor (fxand t25 t27) t22))
+           (t33 (fxxor (fxand (fxxor t22 t26) (fxxor t23 t24)) t24))
+           (t36 (fxand t24 (fxxor t27 t33)))
+           (t37 (fxxor t36 (fxxor t23 t33)))
+           (t40 (fxxor t25 (fxand t29 (fxxor t27 t36))))
+           (t41 (fxxor t40 t37))
+           (t42 (fxxor t29 t33))
+           (t43 (fxxor t29 t40))
+           (t44 (fxxor t33 t37))
+           (t45 (fxxor t42 t41)))
+      (aes-bp-bottom (fxand t44 y15) (fxand t37 y6) (fxand t33 x7) (fxand t43 y16)
+                     (fxand t40 y1) (fxand t29 y7) (fxand t42 y11) (fxand t45 y17)
+                     (fxand t41 y10) (fxand t44 y12) (fxand t37 y3) (fxand t33 y4)
+                     (fxand t43 y13) (fxand t40 y5) (fxand t29 y2) (fxand t42 y9)
+                     (fxand t45 y14) (fxand t41 y8) mask)))
+
+  ;; Unpack one byte at lane `lane` (0..15) from bitsliced planes p.
+  (def- bs-unpack-byte ((p AesPlanes) (lane i64)) -> i64
+    (fxor (fxor (fxor (fxshl (fxand (fxshr (aesplanes-b0 p) lane) 1) 7)
+                      (fxshl (fxand (fxshr (aesplanes-b1 p) lane) 1) 6))
+                (fxor (fxshl (fxand (fxshr (aesplanes-b2 p) lane) 1) 5)
+                      (fxshl (fxand (fxshr (aesplanes-b3 p) lane) 1) 4)))
+          (fxor (fxor (fxshl (fxand (fxshr (aesplanes-b4 p) lane) 1) 3)
+                      (fxshl (fxand (fxshr (aesplanes-b5 p) lane) 1) 2))
+                (fxor (fxshl (fxand (fxshr (aesplanes-b6 p) lane) 1) 1)
+                      (fxand (fxshr (aesplanes-b7 p) lane) 1)))))
+
+  ;; Unpack 4 lanes l0..l3 from bitsliced planes p into one packed little-endian 32-bit word.
+  (def- bs-unpack-word ((p AesPlanes) (l0 i64) (l1 i64) (l2 i64) (l3 i64)) -> i64
+    (fxor (fxor (bs-unpack-byte p l0) (fxshl (bs-unpack-byte p l1) 8))
+          (fxor (fxshl (bs-unpack-byte p l2) 16) (fxshl (bs-unpack-byte p l3) 24))))
+
+  ;; Table-free bitsliced AES SubWord on a single 32-bit key-schedule word w.
+  (def- aes-sub-word ((w i64)) -> i64
+    (let ((p (aes-bp-sbox (word-bit-plane w 7) (word-bit-plane w 6) (word-bit-plane w 5) (word-bit-plane w 4)
+                          (word-bit-plane w 3) (word-bit-plane w 2) (word-bit-plane w 1) (word-bit-plane w 0) 15)))
+      (bs-unpack-word p 0 1 2 3)))
+
+  ;; Table-free bitsliced AES SubBytes + ShiftRows over all 16 bytes of state words s0..s3 in parallel.
+  (def- aes-sub-shift-state ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> AesState
+    (let ((p (aes-bp-sbox (state-bit-plane s0 s1 s2 s3 7) (state-bit-plane s0 s1 s2 s3 6)
+                          (state-bit-plane s0 s1 s2 s3 5) (state-bit-plane s0 s1 s2 s3 4)
+                          (state-bit-plane s0 s1 s2 s3 3) (state-bit-plane s0 s1 s2 s3 2)
+                          (state-bit-plane s0 s1 s2 s3 1) (state-bit-plane s0 s1 s2 s3 0) 65535)))
+      (make-aesstate (bs-unpack-word p 0 5 10 15) (bs-unpack-word p 4 9 14 3)
+                     (bs-unpack-word p 8 13 2 7) (bs-unpack-word p 12 1 6 11))))
+
+  ;; GF(2^8) doubling modulo x^8 + x^4 + x^3 + x + 1, branch-free.
+  (def- aes-xtime ((a i64)) -> i64
+    (fxxor (fxand (fxshl a 1) 255) (fxand 27 (fx- 0 (fxshr a 7)))))
+
+  ;; MixColumns of packed little-endian column u followed by AddRoundKey rk.
+  (def- aes-mix-column ((u i64) (rk i64)) -> i64
+    (let* ((r1 (fxand (fxor (fxshr u 8) (fxshl u 24)) 4294967295))
+           (t0 (fxxor u r1))
+           (xt (fxxor (fxshl (fxand t0 2139062143) 1) (fx* (fxand (fxshr t0 7) 16843009) 27)))
+           (r2 (fxand (fxor (fxshr t0 16) (fxshl t0 16)) 4294967295)))
+      (fxxor (fxxor xt r1) (fxxor r2 rk))))
+
+  ;; FIPS 197 AES-128 key expansion loop into 44 little-endian 32-bit words (table-free SubWord).
+  (def- aes128-expand ((i i64) (rcon i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (acc (list i64))) -> (list i64)
+    (if (fx= i 44)
+      (reverse acc)
+      (let* ((word0 (fx= (fxand i 3) 0))
+             (rot (fxor (fxshr w3 8) (fxshl (fxand w3 255) 24)))
+             (w (if word0 (fxxor (fxxor w0 rcon) (aes-sub-word rot)) (fxxor w0 w3))))
+        (aes128-expand (fx+ i 1) (if word0 (aes-xtime rcon) rcon) w1 w2 w3 w (cons w acc)))))
+
+  ;; Build the 44-word AES-128 round-key schedule from a 16-byte key.
+  (def- aes128-key-schedule ((key str)) -> i64-vec
+    (let ((k0 (bytes-u32-at key 0)) (k1 (bytes-u32-at key 4))
+          (k2 (bytes-u32-at key 8)) (k3 (bytes-u32-at key 12)))
+      (i64-vec-from-list (aes128-expand 4 1 k0 k1 k2 k3 (list k3 k2 k1 k0)))))
+
+  ;; Execute AES-128 rounds r..9 over state words s0..s3, then final round 10 XOR data[off..off+16).
+  (def- aes-rounds ((ks i64-vec) (r i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (data str) (off i64)) -> str
+    (let ((st (aes-sub-shift-state s0 s1 s2 s3)))
+      (if (fx= r 10)
+        (cat (bytes-u32 (fxxor (fxxor (aesstate-w0 st) (at ks 40)) (bytes-u32-at data off)))
+             (bytes-u32 (fxxor (fxxor (aesstate-w1 st) (at ks 41)) (bytes-u32-at data (fx+ off 4))))
+             (bytes-u32 (fxxor (fxxor (aesstate-w2 st) (at ks 42)) (bytes-u32-at data (fx+ off 8))))
+             (bytes-u32 (fxxor (fxxor (aesstate-w3 st) (at ks 43)) (bytes-u32-at data (fx+ off 12)))))
+        (let ((base (fx* r 4)))
+          (aes-rounds ks (fx+ r 1)
+                      (aes-mix-column (aesstate-w0 st) (at ks base))
+                      (aes-mix-column (aesstate-w1 st) (at ks (fx+ base 1)))
+                      (aes-mix-column (aesstate-w2 st) (at ks (fx+ base 2)))
+                      (aes-mix-column (aesstate-w3 st) (at ks (fx+ base 3)))
+                      data off)))))
+
+  ;; Encrypt block words w0..w3 under AES-128 schedule ks and XOR with data[off..off+16).
+  (def- aes-xor-block ((ks i64-vec) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (data str) (off i64)) -> str
+    (aes-rounds ks 1
+                (fxxor w0 (at ks 0)) (fxxor w1 (at ks 1)) (fxxor w2 (at ks 2)) (fxxor w3 (at ks 3))
+                data off))
+
+  ;; Encrypt one 16-byte block under AES-128 schedule ks.
+  (def- aes128-block ((ks i64-vec) (blk str)) -> str
+    (aes-xor-block ks (bytes-u32-at blk 0) (bytes-u32-at blk 4) (bytes-u32-at blk 8)
+                   (bytes-u32-at blk 12) (zero-bytes 16) 0))
+
+  ;; Reverse byte order of a 32-bit word.
+  (def- bswap32 ((v i64)) -> i64
+    (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
+          (fxor (fxand (fxshr v 8) 65280) (fxshr v 24))))
+
+  ;; Branch-free carry-less 32x16-bit product using 3-way mod-3 bit separation.
+  (def- clmul-32x16 ((xa i64) (xb i64) (xc i64) (y i64)) -> i64
+    (let ((ya (fxand y 37449)) (yb (fxand y 9362)) (yc (fxand y 18724)))
+      (fxor (fxor (fxand (fxxor (fxxor (fx* xa ya) (fx* xb yc)) (fx* xc yb)) 40210710958665)
+                  (fxand (fxxor (fxxor (fx* xa yb) (fx* xb ya)) (fx* xc yc)) 80421421917330))
+            (fxand (fxxor (fxxor (fx* xa yc) (fx* xb yb)) (fx* xc ya)) 160842843834660))))
+
+  ;; Bind lo and hi to the low and high words of the carry-less product of 32-bit x and y (two clmul-32x16
+  ;; halves of y), then evaluate body. Shared by clmul-64x64-let and the clmul-32x32-word Lean root.
+  (defmacro clmul-32x32-let (lo hi x y body)
+    (list 'let*
+      (list (list 'cm-x x) (list 'cm-y y)
+            '(cm-xa (fxand cm-x 1227133513))
+            '(cm-xb (fxand cm-x 2454267026))
+            '(cm-xc (fxand cm-x 613566756))
+            '(cm-rl (clmul-32x16 cm-xa cm-xb cm-xc (fxand cm-y 65535)))
+            '(cm-rh (clmul-32x16 cm-xa cm-xb cm-xc (fxshr cm-y 16)))
+            (list lo '(fxand (fxxor cm-rl (fxshl cm-rh 16)) 4294967295))
+            (list hi '(fxxor (fxshr cm-rh 16) (fxshr cm-rl 32))))
+      body))
+
+  ;; Word i (0 = low, 1 = high) of the 64-bit carry-less product of 32-bit x and y; a Lean extraction root.
+  (def- clmul-32x32-word ((i i64) (x i64) (y i64)) -> i64
+    (clmul-32x32-let lo hi x y (if (fx= i 0) lo hi)))
+
+  ;; Bind w0..w3 (low to high) to the Karatsuba carry-less product of the 64-bit values u1:u0 and v1:v0 (three
+  ;; clmul-32x32-let products), then evaluate body.
+  (defmacro clmul-64x64-let (w0 w1 w2 w3 u1 u0 v1 v0 body)
+    (list 'let* (list (list 'k64-u1 u1) (list 'k64-u0 u0) (list 'k64-v1 v1) (list 'k64-v0 v0))
+      (list 'clmul-32x32-let 'k64-l0 'k64-l1 'k64-u0 'k64-v0
+        (list 'clmul-32x32-let 'k64-h0 'k64-h1 'k64-u1 'k64-v1
+          (list 'clmul-32x32-let 'k64-m0 'k64-m1 '(fxxor k64-u0 k64-u1) '(fxxor k64-v0 k64-v1)
+            (list 'let*
+              (list (list w0 'k64-l0)
+                    (list w1 '(fxxor k64-l1 (fxxor k64-m0 (fxxor k64-l0 k64-h0))))
+                    (list w2 '(fxxor k64-h0 (fxxor k64-m1 (fxxor k64-l1 k64-h1))))
+                    (list w3 'k64-h1))
+              body))))))
+
+  ;; Word i (0..3, low to high) of the 128-bit carry-less product of u1:u0 and v1:v0; a Lean extraction root.
+  (def- clmul-64x64-word ((i i64) (u1 i64) (u0 i64) (v1 i64) (v0 i64)) -> i64
+    (clmul-64x64-let w0 w1 w2 w3 u1 u0 v1 v0 (cond ((fx= i 0) w0) ((fx= i 1) w1) ((fx= i 2) w2) (t w3))))
+
+  ;; Right shift of one 32-bit word within a 128-bit value by s bits.
+  (def- shr128-word ((hi i64) (lo i64) (s i64)) -> i64
+    (fxand (fxor (fxshr lo s) (fxshl hi (fx- 32 s))) 4294967295))
+
+  ;; Mix (lo ^ (lo>>1) ^ (lo>>2) ^ (lo>>7)) across word boundary (hi, lo).
+  (def- ghash-shr-mix ((hi i64) (lo i64)) -> i64
+    (fxxor (fxxor lo (shr128-word hi lo 1)) (fxxor (shr128-word hi lo 2) (shr128-word hi lo 7))))
+
+  ;; Bind z0..z3 (most significant word first) to the bit-reflected GCM reduction modulo x^128 + x^7 + x^2 + x + 1
+  ;; of the 256-bit carry-less product whose words pl0 pl1 p2 p3 p4 p5 ph2 ph3 (low to high) are in scope.
+  (defmacro ghash-reduce-body (body)
+    (list 'let*
+      '((d0 (fxand (fxshl pl0 1) 4294967295))
+        (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
+        (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
+        (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
+        (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
+        (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
+        (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
+                   (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
+        (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295) (ghash-shr-mix d3 d2)))
+        (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295) (ghash-shr-mix d2 d1)))
+        (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295) (ghash-shr-mix d1 d0))))
+      body))
+
+  ;; Word i (0..3, most significant first) of the GHASH reduction of a 256-bit product; a Lean extraction root.
+  (def- ghash-reduce-word ((i i64) (pl0 i64) (pl1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (ph2 i64) (ph3 i64))
+    -> i64
+    (ghash-reduce-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
+
+  ;; Bind z0..z3 to the GF(2^128) product of a0..a3 and subkey h0..h3 in scope (big-endian words): a 128-bit
+  ;; Karatsuba carry-less product over three clmul-64x64-let products, then ghash-reduce-body.
+  (defmacro ghash-mul-body (body)
+    (list 'clmul-64x64-let 'pl0 'pl1 'pl2 'pl3 'a2 'a3 'h2 'h3
+      (list 'clmul-64x64-let 'ph0 'ph1 'ph2 'ph3 'a0 'a1 'h0 'h1
+        (list 'clmul-64x64-let 'pm0 'pm1 'pm2 'pm3 '(fxxor a0 a2) '(fxxor a1 a3) '(fxxor h0 h2) '(fxxor h1 h3)
+          (list 'let*
+            '((p2 (fxxor pl2 (fxxor pm0 (fxxor pl0 ph0))))
+              (p3 (fxxor pl3 (fxxor pm1 (fxxor pl1 ph1))))
+              (p4 (fxxor ph0 (fxxor pm2 (fxxor pl2 ph2))))
+              (p5 (fxxor ph1 (fxxor pm3 (fxxor pl3 ph3)))))
+            (list 'ghash-reduce-body body))))))
+
+  ;; Multiply 128-bit GF(2^128) element a0..a3 by subkey h0..h3 and return reduced 4-word vector.
+  (def- ghash-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64-vec
+    (ghash-mul-body (i64-vec-from-list (list z0 z1 z2 z3))))
+
+  ;; Word i (0..3, most significant first) of ghash-mul; the Lean extraction root pinning ghash-mul-body.
+  (def- ghash-mul-word ((i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64
+    (ghash-mul-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
+
+  ;; Absorb data[off..end) and remaining (str . end) segments into GHASH state y0..y3.
+  (def- ghash-loop ((data str) (off i64) (end i64) (segs (list (pair str i64)))
+                    (h0 i64) (h1 i64) (h2 i64) (h3 i64) (y0 i64) (y1 i64) (y2 i64) (y3 i64)) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx>= rem 16)
+         (let ((z (ghash-mul (fxxor y0 (bswap32 (bytes-u32-at data off)))
+                             (fxxor y1 (bswap32 (bytes-u32-at data (fx+ off 4))))
+                             (fxxor y2 (bswap32 (bytes-u32-at data (fx+ off 8))))
+                             (fxxor y3 (bswap32 (bytes-u32-at data (fx+ off 12))))
+                             h0 h1 h2 h3)))
+           (ghash-loop data (fx+ off 16) end segs h0 h1 h2 h3 (at z 0) (at z 1) (at z 2) (at z 3))))
+        ((fx> rem 0)
+         (ghash-loop (cat (sub data off end) (zero-bytes (fx- 16 rem))) 0 16 segs h0 h1 h2 h3 y0 y1 y2 y3))
+        ((null segs)
+         (cat (bytes-u32 (bswap32 y0)) (bytes-u32 (bswap32 y1)) (bytes-u32 (bswap32 y2)) (bytes-u32 (bswap32 y3))))
+        (t (let ((seg (car segs)))
+             (ghash-loop (car seg) 0 (cdr seg) (cdr segs) h0 h1 h2 h3 y0 y1 y2 y3))))))
+
+  ;; Encode byte length n as 64-bit big-endian bit length for the final GHASH block.
+  (def- ghash-bit-len ((n i64)) -> str
+    (cat (u32-be (fxshr n 29)) (u32-be (fxand (fxshl n 3) 4294967295))))
+
+  ;; Compute GHASH_H(aad, ct[0..ct-len)).
+  (def- ghash ((h str) (aad str) (ct str) (ct-len i64)) -> str
+    (ghash-loop aad 0 (len aad)
+                (list (cons ct ct-len) (cons (cat (ghash-bit-len (len aad)) (ghash-bit-len ct-len)) 16))
+                (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4))
+                (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12))
+                0 0 0 0))
+
+  ;; GHASH_H state after absorbing the whole 16-byte blocks of d from off, then of the next nseg - 1 segments seg2, seg3:
+  ;; one fused ghash-mul-body per block on fixnum words (no per-block vector), public offsets only, and the 16-byte
+  ;; result written through a strbuf (no secret concatenation).
+  (def- ghash-blocks-loop ((d str) (off i64) (seg2 str) (seg3 str) (nseg i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)
+                           (y0 i64) (y1 i64) (y2 i64) (y3 i64)) -> str
+    (cond
+      ((fx<= (fx+ off 16) (len d))
+       (let* ((a0 (fxxor y0 (bswap32 (bytes-u32-at d off))))
+              (a1 (fxxor y1 (bswap32 (bytes-u32-at d (fx+ off 4)))))
+              (a2 (fxxor y2 (bswap32 (bytes-u32-at d (fx+ off 8)))))
+              (a3 (fxxor y3 (bswap32 (bytes-u32-at d (fx+ off 12))))))
+         (ghash-mul-body (ghash-blocks-loop d (fx+ off 16) seg2 seg3 nseg h0 h1 h2 h3 z0 z1 z2 z3))))
+      ((fx> nseg 1) (ghash-blocks-loop seg2 0 seg3 seg3 (fx- nseg 1) h0 h1 h2 h3 y0 y1 y2 y3))
+      (t (strbuf-to-str
+           (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (bswap32 y0))
+                                                                  (bswap32 y1))
+                                                (bswap32 y2))
+                             (bswap32 y3))))))
+
+  ;; Raw GHASH_H over the whole 16-byte blocks of a, then b, then c (no length block; a partial trailing block of a
+  ;; segment is ignored): the GF(2^128) polynomial hash RFC 8452 Appendix A maps POLYVAL onto (crypto_safe
+  ;; AES-GCM-SIV). Errors unless h is 16 bytes.
+  (def ghash-blocks3 ((h str) (a str) (b str) (c str)) -> str
+    (if (not (fx= (len h) 16))
+      (error "crypto_hpke: ghash-blocks3 requires a 16-byte hash key")
+      (ghash-blocks-loop a 0 b c 3 (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4))
+                         (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12)) 0 0 0 0)))
+
+  ;; AES-128-CTR keystream XOR over data[off..end) starting at 32-bit big-endian counter ctr.
+  (def- aes-gcm-ctr ((ks i64-vec) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64) (end i64)
+                     (ctr i64) (acc (list str))) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= rem 16)
+         (aes-gcm-ctr ks n0 n1 n2 data (fx+ off 16) end (fxand (fx+ ctr 1) 4294967295)
+                      (cons (aes-xor-block ks n0 n1 n2 (bswap32 ctr) data off) acc)))
+        (t
+         (let ((ks-blk (aes-xor-block ks n0 n1 n2 (bswap32 ctr) (zero-bytes 16) 0)))
+           (bytes-concat (reverse (cons (xor-bytes (sub data off end) (sub ks-blk 0 rem)) acc))))))))
+
+  ;; Compute 16-byte AES-128-GCM authentication tag for ct[0..ct-len).
+  (def- aes-gcm-tag ((ks i64-vec) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
+    (xor-bytes (ghash (aes128-block ks (zero-bytes 16)) aad ct ct-len)
+               (aes128-block ks (cat (sub nonce 0 12) (u32-be 1)))))
+
+  ;; Pure AES-128-GCM Seal: returns Ok (ct || 16-byte tag) or Err on invalid key/nonce/length.
+  (def aes128-gcm-seal ((key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((not (and (fx= (len key) 16) (fx= (len nonce) 12)))
+       (res/Err "aes128-gcm: requires 16-byte key and 12-byte nonce"))
+      ((fx> (len pt) 67108848)
+       (res/Err "aes128-gcm: plaintext exceeds 64 MiB runtime output cap"))
+      ((fx> (len pt) (aes-gcm-max-pt-len))
+       (res/Err "aes128-gcm: plaintext exceeds SP 800-38D limit"))
+      (t
+       (let* ((ks (aes128-key-schedule key))
+              (ct (aes-gcm-ctr ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
+                               pt 0 (len pt) 2 nil)))
+         (res/Ok (cat ct (aes-gcm-tag ks nonce aad ct (len ct))))))))
+
+  ;; Pure AES-128-GCM Open: verifies tag in constant time before decrypting.
+  (def aes128-gcm-open ((key str) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((total (len ct-tag)))
+      (cond
+        ((not (and (fx= (len key) 16) (fx= (len nonce) 12)))
+         (res/Err "aes128-gcm: requires 16-byte key and 12-byte nonce"))
+        ((fx< total 16) (res/Err "aes128-gcm: ciphertext too short"))
+        ((fx> (fx- total 16) (aes-gcm-max-pt-len))
+         (res/Err "aes128-gcm: ciphertext exceeds SP 800-38D limit"))
+        (t
+         (let* ((ct-len (fx- total 16))
+                (ks (aes128-key-schedule key))
+                (expected (aes-gcm-tag ks nonce aad ct-tag ct-len)))
+           (if (c/ct-eq (sub ct-tag ct-len total) expected)
+             (res/Ok (aes-gcm-ctr ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
+                                  ct-tag 0 ct-len 2 nil))
+             (res/Err "aes128-gcm: authentication failed")))))))
+
+  ;; Compute the 16-byte AES-256-GCM tag over ct[0..ct-len) with the bitsliced crypto_aes_ct key schedule ks.
+  (def- aes256-gcm-tag ((ks i64-vec) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
+    (xor-bytes (ghash (aesct/aes-ct-encrypt-block ks (zero-bytes 16)) aad ct ct-len)
+               (aesct/aes-ct-encrypt-block ks (cat nonce (u32-be 1)))))
+
+  ;; Pure AES-256-GCM Seal (table-free bitsliced AES-256): Ok (ct || 16-byte tag) or Err on invalid inputs.
+  (def aes256-gcm-seal ((key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((not (and (fx= (len key) 32) (fx= (len nonce) 12)))
+       (res/Err "aes256-gcm: requires 32-byte key and 12-byte nonce"))
+      ((fx> (len pt) 67108848)
+       (res/Err "aes256-gcm: plaintext exceeds 64 MiB runtime output cap"))
+      ((fx> (len pt) (aes-gcm-max-pt-len))
+       (res/Err "aes256-gcm: plaintext exceeds SP 800-38D limit"))
+      (t
+       (let* ((ks (aesct/aes-ct-key-schedule key))
+              (ct (aesct/aes-ct-gcm-ctr ks nonce 2 pt 0 (len pt))))
+         (res/Ok (cat ct (aes256-gcm-tag ks nonce aad ct (len ct))))))))
+
+  ;; Pure AES-256-GCM Open: verifies the full tag in constant time before decrypting.
+  (def aes256-gcm-open ((key str) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((total (len ct-tag)))
+      (cond
+        ((not (and (fx= (len key) 32) (fx= (len nonce) 12)))
+         (res/Err "aes256-gcm: requires 32-byte key and 12-byte nonce"))
+        ((fx< total 16) (res/Err "aes256-gcm: ciphertext too short"))
+        ((fx> (fx- total 16) (aes-gcm-max-pt-len))
+         (res/Err "aes256-gcm: ciphertext exceeds SP 800-38D limit"))
+        (t
+         (let* ((ct-len (fx- total 16))
+                (ks (aesct/aes-ct-key-schedule key)))
+           (if (c/ct-eq (sub ct-tag ct-len total) (aes256-gcm-tag ks nonce aad ct-tag ct-len))
+             (res/Ok (aesct/aes-ct-gcm-ctr ks nonce 2 ct-tag 0 ct-len))
+             (res/Err "aes256-gcm: authentication failed")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RFC 9180 LabeledExtract / LabeledExpand & KEMs
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 9180 Section 4 LabeledExtract(salt, label, ikm) bound to suite-id.
+  (def hpke-labeled-extract ((suite-id str) (salt str) (label str) (ikm str)) -> str
+    (c/hkdf-extract salt (cat "HPKE-v1" suite-id label ikm)))
+
+  ;; RFC 9180 Section 4 LabeledExpand(prk, label, info, out-len) bound to suite-id.
+  (def hpke-labeled-expand ((suite-id str) (prk str) (label str) (info str) (out-len i64)) -> (res/Result str str)
+    (if (or (fx< out-len 0) (fx> out-len 8160))
+      (res/Err "hpke: LabeledExpand length out of range")
+      (c/hkdf-expand prk (cat (u16-be out-len) "HPKE-v1" suite-id label info) out-len)))
+
+  ;; KEM suite_id = "KEM" || I2OSP(kem_id, 2).
+  (def- kem-suite-id ((kem-id i64)) -> str
+    (cat "KEM" (u16-be kem-id)))
+
+  ;; HPKE suite_id = "HPKE" || I2OSP(kem_id, 2) || I2OSP(kdf_id, 2) || I2OSP(aead_id, 2).
+  (def- hpke-suite-id ((s HpkeSuite)) -> str
+    (cat "HPKE" (u16-be (hpkesuite-kem s)) (u16-be (hpkesuite-kdf s)) (u16-be (hpkesuite-aead s))))
+
+  ;; RFC 9180 Section 4.1 ExtractAndExpand for DHKEM(X25519, HKDF-SHA256).
+  (def- dhkem-extract-and-expand ((dh str) (kem-ctx str)) -> (res/Result str str)
+    (let* ((sid (kem-suite-id 32))
+           (prk (hpke-labeled-extract sid "" "eae_prk" dh)))
+      (hpke-labeled-expand sid prk "shared_secret" kem-ctx 32)))
+
+  ;; RFC 9180 Section 7.1.3 DeriveKeyPair for DHKEM(X25519, HKDF-SHA256) from >= 32-byte ikm.
+  (def hpke-derive-keypair-x25519 ((ikm str)) -> (res/Result HpkeKeyPair str)
+    (if (fx< (len ikm) 32)
+      (res/Err "hpke: DHKEM(X25519) ikm must be at least 32 bytes")
+      (let* ((sid (kem-suite-id 32))
+             (prk (hpke-labeled-extract sid "" "dkp_prk" ikm)))
+        (match (hpke-labeled-expand sid prk "sk" "" 32)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sk)
+           (match (c/x25519-base sk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pk) (res/Ok (make-hpkekeypair sk pk)))))))))
+
+  ;; DHKEM(X25519, HKDF-SHA256) deterministic Encap using ephemeral ikm-e.
+  (def- dhkem-encap ((pk-r str) (ikm-e str)) -> (res/Result KemOut str)
+    (if (not (fx= (len pk-r) 32))
+      (res/Err "hpke: DHKEM(X25519) pkR must be 32 bytes")
+      (match (hpke-derive-keypair-x25519 ikm-e)
+        ((res/Err e) (res/Err e))
+        ((res/Ok kpe)
+         (match (c/x25519 (hpkekeypair-sk kpe) pk-r)
+           ((res/Err e) (res/Err e))
+           ((res/Ok dh)
+            (let ((enc (hpkekeypair-pk kpe)))
+              (match (dhkem-extract-and-expand dh (cat enc pk-r))
+                ((res/Err e) (res/Err e))
+                ((res/Ok ss) (res/Ok (make-kemout ss enc)))))))))))
+
+  ;; DHKEM(X25519, HKDF-SHA256) Decap.
+  (def- dhkem-decap ((enc str) (sk-r str)) -> (res/Result str str)
+    (if (not (and (fx= (len enc) 32) (fx= (len sk-r) 32)))
+      (res/Err "hpke: DHKEM(X25519) enc and skR must be 32 bytes")
+      (match (c/x25519 sk-r enc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok dh)
+         (match (c/x25519-base sk-r)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pk-r) (dhkem-extract-and-expand dh (cat enc pk-r))))))))
+
+  ;; DHKEM(X25519, HKDF-SHA256) AuthEncap using sender sk-s and ephemeral ikm-e.
+  (def- dhkem-auth-encap ((pk-r str) (sk-s str) (ikm-e str)) -> (res/Result KemOut str)
+    (if (not (and (fx= (len pk-r) 32) (fx= (len sk-s) 32)))
+      (res/Err "hpke: DHKEM(X25519) AuthEncap requires 32-byte pkR and skS")
+      (match (hpke-derive-keypair-x25519 ikm-e)
+        ((res/Err e) (res/Err e))
+        ((res/Ok kpe)
+         (match (c/x25519 (hpkekeypair-sk kpe) pk-r)
+           ((res/Err e) (res/Err e))
+           ((res/Ok dh1)
+            (match (c/x25519 sk-s pk-r)
+              ((res/Err e) (res/Err e))
+              ((res/Ok dh2)
+               (match (c/x25519-base sk-s)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pk-s)
+                  (let ((enc (hpkekeypair-pk kpe)))
+                    (match (dhkem-extract-and-expand (cat dh1 dh2) (cat enc pk-r pk-s))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok ss) (res/Ok (make-kemout ss enc)))))))))))))))
+
+  ;; DHKEM(X25519, HKDF-SHA256) AuthDecap.
+  (def- dhkem-auth-decap ((enc str) (sk-r str) (pk-s str)) -> (res/Result str str)
+    (if (not (and (fx= (len enc) 32) (fx= (len sk-r) 32) (fx= (len pk-s) 32)))
+      (res/Err "hpke: DHKEM(X25519) AuthDecap requires 32-byte enc, skR and pkS")
+      (match (c/x25519 sk-r enc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok dh1)
+         (match (c/x25519 sk-r pk-s)
+           ((res/Err e) (res/Err e))
+           ((res/Ok dh2)
+            (match (c/x25519-base sk-r)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pk-r) (dhkem-extract-and-expand (cat dh1 dh2) (cat enc pk-r pk-s))))))))))
+
+  ;; 6-byte X-Wing (0x647A, draft-connolly-cfrg-xwing-kem-09) combiner domain label "\.//^\" (0x5c2e2f2f5e5c).
+  (def- xwing-label () -> str
+    (cat (bytes-byte 92) (bytes-byte 46) (bytes-byte 47) (bytes-byte 47) (bytes-byte 94) (bytes-byte 92)))
+
+  ;; X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) GenerateKeyPairDerand from 32-byte seed.
+  (def hpke-xwing-keygen-derand ((seed str)) -> (res/Result HpkeKeyPair str)
+    (if (not (fx= (len seed) 32))
+      (res/Err "hpke: X-Wing seed must be 32 bytes")
+      (let* ((exp (sha3/shake256 seed 96))
+             (d (sub exp 0 32))
+             (z (sub exp 32 64))
+             (sk-x (sub exp 64 96)))
+        (match (mlkem/mlkem768-keygen-internal d z)
+          ((res/Err e) (res/Err e))
+          ((res/Ok mk)
+           (match (c/x25519-base sk-x)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pk-x) (res/Ok (make-hpkekeypair seed (cat (mlkem/kemkeys-ek mk) pk-x))))))))))
+
+  ;; X-Wing / MLKEM768-X25519 (0x647A) HPKE DeriveKeyPair(ikm) = GenerateKeyPairDerand(SHAKE256(ikm, 32)).
+  (def hpke-derive-keypair-xwing ((ikm str)) -> (res/Result HpkeKeyPair str)
+    (hpke-xwing-keygen-derand (sha3/shake256 ikm 32)))
+
+  ;; Alias for hpke-derive-keypair-xwing (X-Wing / MLKEM768-X25519, 0x647A).
+  (def hpke-derive-keypair-x25519-mlkem768 ((ikm str)) -> (res/Result HpkeKeyPair str)
+    (hpke-derive-keypair-xwing ikm))
+
+  ;; X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) Encap: SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
+  (def- pq-encap ((pk-r str) (ikm-e str)) -> (res/Result KemOut str)
+    (cond
+      ((not (fx= (len pk-r) 1216)) (res/Err "hpke: X-Wing pkR must be 1216 bytes"))
+      ((not (fx= (len ikm-e) 64)) (res/Err "hpke: X-Wing ikmE must be 64 bytes"))
+      (t
+       (let ((ek-m (sub pk-r 0 1184))
+             (pk-rx (sub pk-r 1184 1216))
+             (m-mlkem (sub ikm-e 0 32))
+             (sk-ex (sub ikm-e 32 64)))
+         (match (mlkem/mlkem768-encaps-internal ek-m m-mlkem)
+           ((res/Err e) (res/Err e))
+           ((res/Ok me)
+            (match (c/x25519-base sk-ex)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pk-ex)
+               (match (c/x25519 sk-ex pk-rx)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ss-x)
+                  (let* ((ct-m (mlkem/kemenc-ct me))
+                         (ss-m (mlkem/kemenc-ss me))
+                         (enc (cat ct-m pk-ex))
+                         (ss (sha3/sha3-256 (cat ss-m ss-x pk-ex pk-rx (xwing-label)))))
+                    (res/Ok (make-kemout ss enc)))))))))))))
+
+  ;; X-Wing / MLKEM768-X25519 (0x647A) Decap from 1120B enc and 32B seed sk-r (fail-closed on low-order X25519 share).
+  (def- pq-decap ((enc str) (sk-r str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len enc) 1120)) (res/Err "hpke: X-Wing enc must be 1120 bytes"))
+      ((not (fx= (len sk-r) 32)) (res/Err "hpke: X-Wing skR seed must be 32 bytes"))
+      (t
+       (let* ((exp (sha3/shake256 sk-r 96))
+              (seed-m (sub exp 0 64))
+              (sk-rx (sub exp 64 96))
+              (ct-m (sub enc 0 1088))
+              (pk-ex (sub enc 1088 1120)))
+         (match (mlkem/mlkem768-decaps-seed seed-m ct-m)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ss-m)
+            (match (c/x25519-base sk-rx)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pk-rx)
+               (match (c/x25519 sk-rx pk-ex)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ss-x)
+                  (res/Ok (sha3/sha3-256 (cat ss-m ss-x pk-ex pk-rx (xwing-label))))))))))))))
+
+  ;; Derive a KEM key pair for the requested kem-id from arbitrary-length ikm.
+  (def hpke-derive-keypair ((kem-id i64) (ikm str)) -> (res/Result HpkeKeyPair str)
+    (cond
+      ((fx= kem-id 32) (hpke-derive-keypair-x25519 ikm))
+      ((fx= kem-id 25722) (hpke-derive-keypair-xwing ikm))
+      (t (res/Err "hpke: unsupported KEM identifier"))))
+
+  ;; Dispatch KEM Encap for kem-id.
+  (def- kem-encap ((kem-id i64) (pk-r str) (ikm-e str)) -> (res/Result KemOut str)
+    (cond
+      ((fx= kem-id 32) (dhkem-encap pk-r ikm-e))
+      ((fx= kem-id 25722) (pq-encap pk-r ikm-e))
+      (t (res/Err "hpke: unsupported KEM identifier"))))
+
+  ;; Dispatch KEM Decap for kem-id.
+  (def- kem-decap ((kem-id i64) (enc str) (sk-r str)) -> (res/Result str str)
+    (cond
+      ((fx= kem-id 32) (dhkem-decap enc sk-r))
+      ((fx= kem-id 25722) (pq-decap enc sk-r))
+      (t (res/Err "hpke: unsupported KEM identifier"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. RFC 9180 KeySchedule, ContextS / ContextR, Seal, Open & Export
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate suite identifiers and return AEAD key length Nk (0 for Export-only), or -1 if invalid.
+  (def- suite-nk ((s HpkeSuite)) -> i64
+    (let ((kem (hpkesuite-kem s))
+          (kdf (hpkesuite-kdf s))
+          (aead (hpkesuite-aead s)))
+      (cond
+        ((not (and (or (fx= kem 32) (fx= kem 25722)) (fx= kdf 1))) -1)
+        ((fx= aead 1) 16)
+        ((fx= aead 2) 32)
+        ((fx= aead 3) 32)
+        ((fx= aead 65535) 0)
+        (t -1))))
+
+  ;; RFC 9180 Section 5.1 / 9.5 VerifyPSKInputs(mode, psk, psk_id): requires >= 32-byte PSK in PSK modes.
+  (def- verify-psk-inputs ((mode i64) (psk str) (psk-id str)) -> (res/Result bool str)
+    (let ((got-psk (fx> (len psk) 0))
+          (got-id (fx> (len psk-id) 0))
+          (needs-psk (or (fx= mode 1) (fx= mode 3))))
+      (cond
+        ((not (equal got-psk got-id)) (res/Err "hpke: psk and psk_id must both be empty or both non-empty"))
+        ((and (not needs-psk) got-psk) (res/Err "hpke: psk supplied for non-PSK mode"))
+        ((and needs-psk (not got-psk)) (res/Err "hpke: PSK mode requires non-empty psk and psk_id"))
+        ((and needs-psk (fx< (len psk) 32)) (res/Err "hpke: PSK must be at least 32 bytes (RFC 9180 Section 9.5)"))
+        (t (res/Ok t)))))
+
+  ;; RFC 9180 Section 5.1 KeySchedule(role, mode, suite, shared_secret, info, psk, psk_id).
+  (def- key-schedule ((role i64) (mode i64) (s HpkeSuite) (ss str) (info str) (psk str) (psk-id str)) -> (res/Result HpkeContext str)
+    (let ((nk (suite-nk s)))
+      (if (fx< nk 0)
+        (res/Err "hpke: unsupported ciphersuite")
+        (match (verify-psk-inputs mode psk psk-id)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _ok)
+           (let* ((sid (hpke-suite-id s))
+                  (psk-id-hash (hpke-labeled-extract sid "" "psk_id_hash" psk-id))
+                  (info-hash (hpke-labeled-extract sid "" "info_hash" info))
+                  (ks-ctx (cat (bytes-byte mode) psk-id-hash info-hash))
+                  (secret (hpke-labeled-extract sid ss "secret" psk)))
+             (match (hpke-labeled-expand sid secret "exp" ks-ctx 32)
+               ((res/Err e) (res/Err e))
+               ((res/Ok exp-sec)
+                (if (fx= nk 0)
+                  (res/Ok (make-hpkecontext role s "" "" 0 (default-max-seq) exp-sec))
+                  (match (hpke-labeled-expand sid secret "key" ks-ctx nk)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok key)
+                     (match (hpke-labeled-expand sid secret "base_nonce" ks-ctx 12)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok bn)
+                        (res/Ok (make-hpkecontext role s key bn 0 (default-max-seq) exp-sec)))))))))))))))
+
+  ;; Compute per-message 12-byte nonce = base_nonce XOR I2OSP(seq, 12).
+  (def- compute-nonce ((base-nonce str) (seq i64)) -> str
+    (let* ((hi (fxshr seq 32))
+           (lo (fxand seq 4294967295))
+           (seq12 (cat (zero-bytes 4) (u32-be hi) (u32-be lo))))
+      (xor-bytes base-nonce seq12)))
+
+  ;; Dispatch AEAD Seal for aead-id (AES-128-GCM, AES-256-GCM or ChaCha20Poly1305).
+  (def- aead-seal ((aead-id i64) (key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((fx= aead-id 1) (aes128-gcm-seal key nonce aad pt))
+      ((fx= aead-id 2) (aes256-gcm-seal key nonce aad pt))
+      ((fx= aead-id 3) (c/chacha20-poly1305-seal key nonce aad pt))
+      (t (res/Err "hpke: unsupported AEAD identifier"))))
+
+  ;; Dispatch AEAD Open for aead-id (AES-128-GCM, AES-256-GCM or ChaCha20Poly1305).
+  (def- aead-open ((aead-id i64) (key str) (nonce str) (aad str) (ct str)) -> (res/Result str str)
+    (cond
+      ((fx= aead-id 1) (aes128-gcm-open key nonce aad ct))
+      ((fx= aead-id 2) (aes256-gcm-open key nonce aad ct))
+      ((fx= aead-id 3) (c/chacha20-poly1305-open key nonce aad ct))
+      (t (res/Err "hpke: unsupported AEAD identifier"))))
+
+  ;; Return a copy of ctx with a tighter exclusive max-seq ceiling (0 <= limit <= 2^59 - 1).
+  (def hpke-ctx-with-max-seq ((ctx HpkeContext) (limit i64)) -> (res/Result HpkeContext str)
+    (cond
+      ((or (fx< limit 0) (fx> limit (default-max-seq)))
+       (res/Err "hpke: max-seq limit out of range"))
+      ((fx> limit (hpkecontext-max-seq ctx))
+       (res/Err "hpke: max-seq may only be tightened"))
+      (t
+       (res/Ok (make-hpkecontext (hpkecontext-role ctx) (hpkecontext-suite ctx) (hpkecontext-key ctx)
+                                 (hpkecontext-base-nonce ctx) (hpkecontext-seq ctx) limit
+                                 (hpkecontext-exporter-secret ctx))))))
+
+  ;; RFC 9180 Section 5.2 ContextS.Seal(aad, pt): fails closed if seq >= max-seq, returns (next-ctx . ct).
+  ;; Callers MUST use the returned next-ctx for subsequent messages and MUST NOT reuse ctx (nonce reuse).
+  (def hpke-ctx-seal ((ctx HpkeContext) (aad str) (pt str)) -> (res/Result (pair HpkeContext str) str)
+    (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
+          (seq (hpkecontext-seq ctx)))
+      (cond
+        ((not (fx= (hpkecontext-role ctx) 0)) (res/Err "hpke: Seal requires a sender context"))
+        ((fx= aead-id 65535) (res/Err "hpke: Seal is forbidden on Export-only context"))
+        ((fx>= seq (hpkecontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        (t
+         (let ((nonce (compute-nonce (hpkecontext-base-nonce ctx) seq)))
+           (match (aead-seal aead-id (hpkecontext-key ctx) nonce aad pt)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ct)
+              (let ((next (make-hpkecontext 0 (hpkecontext-suite ctx) (hpkecontext-key ctx)
+                                            (hpkecontext-base-nonce ctx) (fx+ seq 1) (hpkecontext-max-seq ctx)
+                                            (hpkecontext-exporter-secret ctx))))
+                (res/Ok (cons next ct))))))))))
+
+  ;; RFC 9180 Section 5.2 ContextR.Open(aad, ct): fails closed on seq >= max-seq or AEAD tag failure.
+  ;; Callers MUST thread the returned next-ctx for subsequent messages in sequence order.
+  (def hpke-ctx-open ((ctx HpkeContext) (aad str) (ct str)) -> (res/Result (pair HpkeContext str) str)
+    (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
+          (seq (hpkecontext-seq ctx)))
+      (cond
+        ((not (fx= (hpkecontext-role ctx) 1)) (res/Err "hpke: Open requires a receiver context"))
+        ((fx= aead-id 65535) (res/Err "hpke: Open is forbidden on Export-only context"))
+        ((fx>= seq (hpkecontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        (t
+         (let ((nonce (compute-nonce (hpkecontext-base-nonce ctx) seq)))
+           (match (aead-open aead-id (hpkecontext-key ctx) nonce aad ct)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pt)
+              (let ((next (make-hpkecontext 1 (hpkecontext-suite ctx) (hpkecontext-key ctx)
+                                            (hpkecontext-base-nonce ctx) (fx+ seq 1) (hpkecontext-max-seq ctx)
+                                            (hpkecontext-exporter-secret ctx))))
+                (res/Ok (cons next pt))))))))))
+
+  ;; RFC 9180 Section 5.3 Context.Export(exporter_context, L).
+  (def hpke-ctx-export ((ctx HpkeContext) (export-ctx str) (out-len i64)) -> (res/Result str str)
+    (hpke-labeled-expand (hpke-suite-id (hpkecontext-suite ctx))
+                         (hpkecontext-exporter-secret ctx) "sec" export-ctx out-len))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Setup & single-shot APIs (mode_base, mode_psk, mode_auth, mode_auth_psk)
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 9180 SetupBaseS(pkR, info) using caller-supplied ephemeral randomness ikm-e.
+  (def hpke-setup-base-s ((s HpkeSuite) (pk-r str) (info str) (ikm-e str)) -> (res/Result HpkeSenderSetup str)
+    (match (kem-encap (hpkesuite-kem s) pk-r ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ko)
+       (match (key-schedule 0 0 s (kemout-ss ko) info "" "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok ctx) (res/Ok (make-hpkesendersetup (kemout-enc ko) ctx)))))))
+
+  ;; RFC 9180 SetupBaseR(enc, skR, info).
+  (def hpke-setup-base-r ((s HpkeSuite) (enc str) (sk-r str) (info str)) -> (res/Result HpkeContext str)
+    (match (kem-decap (hpkesuite-kem s) enc sk-r)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ss) (key-schedule 1 0 s ss info "" ""))))
+
+  ;; RFC 9180 SetupPSKS(pkR, info, psk, psk_id) using caller-supplied ephemeral randomness ikm-e.
+  (def hpke-setup-psk-s ((s HpkeSuite) (pk-r str) (info str) (psk str) (psk-id str) (ikm-e str)) -> (res/Result HpkeSenderSetup str)
+    (match (kem-encap (hpkesuite-kem s) pk-r ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ko)
+       (match (key-schedule 0 1 s (kemout-ss ko) info psk psk-id)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ctx) (res/Ok (make-hpkesendersetup (kemout-enc ko) ctx)))))))
+
+  ;; RFC 9180 SetupPSKR(enc, skR, info, psk, psk_id).
+  (def hpke-setup-psk-r ((s HpkeSuite) (enc str) (sk-r str) (info str) (psk str) (psk-id str)) -> (res/Result HpkeContext str)
+    (match (kem-decap (hpkesuite-kem s) enc sk-r)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ss) (key-schedule 1 1 s ss info psk psk-id))))
+
+  ;; RFC 9180 SetupAuthS(pkR, info, skS) (DHKEM only; fails closed on non-DH PQC KEMs).
+  (def hpke-setup-auth-s ((s HpkeSuite) (pk-r str) (info str) (sk-s str) (ikm-e str)) -> (res/Result HpkeSenderSetup str)
+    (if (not (fx= (hpkesuite-kem s) 32))
+      (res/Err "hpke: mode_auth is only supported for DHKEM")
+      (match (dhkem-auth-encap pk-r sk-s ikm-e)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ko)
+         (match (key-schedule 0 2 s (kemout-ss ko) info "" "")
+           ((res/Err e) (res/Err e))
+           ((res/Ok ctx) (res/Ok (make-hpkesendersetup (kemout-enc ko) ctx))))))))
+
+  ;; RFC 9180 SetupAuthR(enc, skR, info, pkS) (DHKEM only).
+  (def hpke-setup-auth-r ((s HpkeSuite) (enc str) (sk-r str) (info str) (pk-s str)) -> (res/Result HpkeContext str)
+    (if (not (fx= (hpkesuite-kem s) 32))
+      (res/Err "hpke: mode_auth is only supported for DHKEM")
+      (match (dhkem-auth-decap enc sk-r pk-s)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ss) (key-schedule 1 2 s ss info "" "")))))
+
+  ;; RFC 9180 SetupAuthPSKS(pkR, info, psk, psk_id, skS) (DHKEM only).
+  (def hpke-setup-auth-psk-s ((s HpkeSuite) (pk-r str) (info str) (psk str) (psk-id str) (sk-s str) (ikm-e str))
+      -> (res/Result HpkeSenderSetup str)
+    (if (not (fx= (hpkesuite-kem s) 32))
+      (res/Err "hpke: mode_auth_psk is only supported for DHKEM")
+      (match (dhkem-auth-encap pk-r sk-s ikm-e)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ko)
+         (match (key-schedule 0 3 s (kemout-ss ko) info psk psk-id)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ctx) (res/Ok (make-hpkesendersetup (kemout-enc ko) ctx))))))))
+
+  ;; RFC 9180 SetupAuthPSKR(enc, skR, info, psk, psk_id, pkS) (DHKEM only).
+  (def hpke-setup-auth-psk-r ((s HpkeSuite) (enc str) (sk-r str) (info str) (psk str) (psk-id str) (pk-s str))
+      -> (res/Result HpkeContext str)
+    (if (not (fx= (hpkesuite-kem s) 32))
+      (res/Err "hpke: mode_auth_psk is only supported for DHKEM")
+      (match (dhkem-auth-decap enc sk-r pk-s)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ss) (key-schedule 1 3 s ss info psk psk-id)))))
+
+  ;; Single-shot SealBase(pkR, info, aad, pt, ikmE) -> Ok (HpkeSealOut enc ct).
+  (def hpke-seal-base ((s HpkeSuite) (pk-r str) (info str) (aad str) (pt str) (ikm-e str)) -> (res/Result HpkeSealOut str)
+    (match (hpke-setup-base-s s pk-r info ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok setup)
+       (match (hpke-ctx-seal (hpkesendersetup-ctx setup) aad pt)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-ct) (res/Ok (make-hpkesealout (hpkesendersetup-enc setup) (cdr pair-ct))))))))
+
+  ;; Single-shot OpenBase(enc, skR, info, aad, ct) -> Ok pt.
+  (def hpke-open-base ((s HpkeSuite) (enc str) (sk-r str) (info str) (aad str) (ct str)) -> (res/Result str str)
+    (match (hpke-setup-base-r s enc sk-r info)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ctx)
+       (match (hpke-ctx-open ctx aad ct)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-pt) (res/Ok (cdr pair-pt)))))))
+
+  ;; Single-shot SealPSK(pkR, info, aad, pt, psk, psk_id, ikmE) -> Ok (HpkeSealOut enc ct).
+  (def hpke-seal-psk ((s HpkeSuite) (pk-r str) (info str) (aad str) (pt str) (psk str) (psk-id str) (ikm-e str))
+      -> (res/Result HpkeSealOut str)
+    (match (hpke-setup-psk-s s pk-r info psk psk-id ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok setup)
+       (match (hpke-ctx-seal (hpkesendersetup-ctx setup) aad pt)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-ct) (res/Ok (make-hpkesealout (hpkesendersetup-enc setup) (cdr pair-ct))))))))
+
+  ;; Single-shot OpenPSK(enc, skR, info, aad, ct, psk, psk_id) -> Ok pt.
+  (def hpke-open-psk ((s HpkeSuite) (enc str) (sk-r str) (info str) (aad str) (ct str) (psk str) (psk-id str))
+      -> (res/Result str str)
+    (match (hpke-setup-psk-r s enc sk-r info psk psk-id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ctx)
+       (match (hpke-ctx-open ctx aad ct)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-pt) (res/Ok (cdr pair-pt)))))))
+
+  ;; Single-shot SealAuth(pkR, info, aad, pt, skS, ikmE) -> Ok (HpkeSealOut enc ct).
+  (def hpke-seal-auth ((s HpkeSuite) (pk-r str) (info str) (aad str) (pt str) (sk-s str) (ikm-e str))
+      -> (res/Result HpkeSealOut str)
+    (match (hpke-setup-auth-s s pk-r info sk-s ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok setup)
+       (match (hpke-ctx-seal (hpkesendersetup-ctx setup) aad pt)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-ct) (res/Ok (make-hpkesealout (hpkesendersetup-enc setup) (cdr pair-ct))))))))
+
+  ;; Single-shot OpenAuth(enc, skR, info, aad, ct, pkS) -> Ok pt.
+  (def hpke-open-auth ((s HpkeSuite) (enc str) (sk-r str) (info str) (aad str) (ct str) (pk-s str))
+      -> (res/Result str str)
+    (match (hpke-setup-auth-r s enc sk-r info pk-s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ctx)
+       (match (hpke-ctx-open ctx aad ct)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pair-pt) (res/Ok (cdr pair-pt))))))))

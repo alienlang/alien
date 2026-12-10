@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-1 R9: pins the c688636 truthiness narrowing (a truthy untyped local is non-nil; a test that already evaluated
+;; car/cdr of it proves a pair) so car/cdr of non-pairs still raise, plus `symbolp` narrowing feeding the symbol
+;; `case` perfect hash (nil is not a symbol, t is, |nil| is an ordinary symbol) and 1-byte keys.
+
+;; Opaque identity so the compiler cannot see the argument types.
+(def- hide ((x any)) -> any x)
+
+;; Classifies a thunk result as (ok value) or (err message).
+(def- e (f) (!try)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err) (list 'err (at r 1)) (list 'ok (at r 1)))))
+
+;; car inside a folded fixnum test must still check that v is a pair.
+(def- f1 (v) (if v (if (fx= (fx* 0 (car v)) 0) (cdr v) 'no) 'nilc))
+
+;; car inside an eq test.
+(def- f2 (v) (if v (if (eq (car v) (car v)) (cdr v) 'no) 'nilc))
+
+;; car inside generic arithmetic.
+(def- f3 (v) (if v (if (= (- (car v) (car v)) 0) (cdr v) 'no) 'nilc))
+
+;; car inside equal, then cddr.
+(def- f4 (v) (if v (if (equal (car v) (car v)) (cddr v) 'no) 'nilc))
+
+;; cdr tested against nil, then car.
+(def- f5 (v) (if v (if (eq (cdr v) nil) (car v) 'no) 'nilc))
+
+;; cdr of a truthy local in a nested truthiness test.
+(def- f6 (v) (if v (if (cdr v) (car (cdr v)) (car v)) 'nilc))
+
+;; Symbol `case` behind a `symbolp` test (eight keys, perfect-hash dispatch).
+(def- cls (k)
+  (if (symbolp k)
+    (case k
+      ((alpha) 1) ((beta) 2) ((gamma) 3) ((delta) 4) ((epsilon) 5) ((zeta) 6) ((eta) 7) ((theta) 8)
+      (else 'other))
+    'not-sym))
+
+;; Symbol `case` mixing 1-, 2- and 3-byte keys.
+(def- cls1 (k)
+  (case k
+    ((a) 1) ((b) 2) ((c) 3) ((ab) 4) ((ba) 5) ((aa) 6) ((abc) 7) ((bca) 8) ((cab) 9) ((aab) 10) (else 0)))
+
+;; Applies cls1 to every element of ks.
+(def- run1 (ks acc) (if (null ks) (reverse acc) (run1 (cdr ks) (cons (cls1 (car ks)) acc))))
+
+;; Run all fast-path checks.
+(def main () (!try)
+  (list (e (lambda () (f1 (hide 5)))) (e (lambda () (f2 (hide 5)))) (e (lambda () (f3 (hide "abc"))))
+        (e (lambda () (f4 (hide #(1))))) (e (lambda () (f5 (hide 'a)))) (e (lambda () (f6 (hide t))))
+        (e (lambda () (f6 (hide (cons 1 2)))))
+        (f1 (hide (list 1 2))) (f2 (hide (list 1 2))) (f3 (hide (list 1 2))) (f4 (hide (list 1 2 3)))
+        (f5 (hide (list 3))) (f6 (hide (list 4 5))) (f6 (hide (list 6))) (f1 (hide nil))
+        (e (lambda () (car (hide "abc")))) (e (lambda () (cdr (hide (map))))) (e (lambda () (car (hide t))))
+        (symbolp (hide nil)) (symbolp (hide t)) (symbolp (sym (hide "nil")))
+        (cls (hide 'beta)) (cls (hide 'theta)) (cls (hide 'zzz)) (cls (hide nil)) (cls (hide t)) (cls (hide 5))
+        (cls (hide "beta")) (cls (sym (hide "nil")))
+        (run1 (hide (list 'a 'b 'c 'ab 'ba 'aa 'abc 'bca 'cab 'aab 'bb 'cc 'ac 'aaa 'bab 'cba 't 'z)) nil)
+        (e (lambda () (cls1 (hide nil)))) (e (lambda () (cls1 (hide 5)))) (e (lambda () (cls1 (hide "a"))))))

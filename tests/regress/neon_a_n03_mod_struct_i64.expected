@@ -1,0 +1,1 @@
+COMPILE-ERROR: Module error: cannot define builtin type name i64 in module a

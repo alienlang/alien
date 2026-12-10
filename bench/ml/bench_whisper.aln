@@ -1,0 +1,139 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_whisper.aln -- Whisper-Large-v3 End-to-End GPU Benchmark (B=1,4,8,16,32)
+;;;
+;;; Measures 30-second audio clip Encoder ms (including 32-layer static Cross-KV precompute),
+;;; Decoder ms/tok & tok/s (68 steps = 4 prefix + 64 generated tokens, CUDA-Graph-captured),
+;;; Total 30s-clip transcription ms, Audio-Seconds per Wall-Second (xRT), and Peak VRAM (GiB).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.whisper_serve :as wh)
+
+;; Looks up a flag value "--key val" in args, returning defv when absent.
+(def arg-opt ((args (list str)) (flag str) (defv str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) defv)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (arg-opt (cdr args) flag defv))))
+
+;; True when args contains flag.
+(def arg-has ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (arg-has (cdr args) flag))))
+
+;; Formats a float to 2 decimal places.
+(def fmt2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (c (int (f64+ (f64* ax 100.0) 0.5)))
+         (ip (fx/ c 100))
+         (fp (fxmod c 100))
+         (fs (if (fx< fp 10) (cat "0" (str fp)) (str fp))))
+    (cat (if neg "-" "") (str ip) "." fs)))
+
+;; Formats a float to 1 decimal place.
+(def fmt1 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (c (int (f64+ (f64* ax 10.0) 0.5)))
+         (ip (fx/ c 10))
+         (fp (fxmod c 10)))
+    (cat (if neg "-" "") (str ip) "." (str fp))))
+
+;; Returns the median of a non-empty list of floats via simple insertion sort.
+(def median-f64 ((xs (list f64))) -> f64
+  (let* ((sorted (sort-f64 xs nil))
+         (n (length sorted)))
+    (nth (fx/ n 2) sorted)))
+
+;; Insertion-sorts a list of f64 values ascending.
+(def sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Inserts x into a sorted list of f64 values.
+(def ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond
+    ((null ys) (list x))
+    ((not (f64> x (car ys))) (cons x ys))
+    (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Runs iters timed iterations and collects (enc-list dec-list tot-list).
+(def run-iters! ((sess rt/RtSession) (e wh/WhEngine) (pfx (list i64)) (gen i64) (rem i64)
+                 (es (list f64)) (ds (list f64)) (ts (list f64))) -> (list (list f64)) (!io !fs !net !try)
+  (if (fx<= rem 0)
+    (list es ds ts)
+    (let ((r (wh/wh-bench-run! sess e pfx gen)))
+      (run-iters! sess e pfx gen (fx- rem 1) (cons (nth 0 r) es) (cons (nth 1 r) ds) (cons (nth 2 r) ts)))))
+
+;; Benchmarks one batch size B and prints its summary line.
+(def bench-batch! ((sess rt/RtSession) (m wh/WhModel) (b i64) (gen i64) (iters i64) (use-graph bool))
+  -> str (!io !fs !net !try)
+  (let* ((pfx (list 50258 50259 50360 50364))
+         (max-t (fx+ (fx+ (length pfx) gen) 4))
+         (er (wh/wh-engine-new! sess m b max-t use-graph))
+         (e (if (eq (car er) 'ok) (cdr er) (error (cat "engine-new failed: " (str (cdr er))))))
+         (_fm (wh/wh-call! sess (cat "WHISPER_RANDN_F16 " (str (wh/whengine-mel e)) " " (str (fx+ 42 b)) " 0.0 0.25")))
+         (_w (wh/wh-bench-run! sess e pfx gen))
+         (res (run-iters! sess e pfx gen iters nil nil nil))
+         (enc-ms (median-f64 (nth 0 res)))
+         (dec-ms (median-f64 (nth 1 res)))
+         (tot-ms (median-f64 (nth 2 res)))
+         (steps (fx+ (length pfx) gen))
+         (ms-tok (f64/ dec-ms (f64 steps)))
+         (tok-s (f64/ (f64* (f64 b) (f64 steps)) (f64/ dec-ms 1000.0)))
+         (xrt (f64/ (f64* (f64 b) 30.0) (f64/ tot-ms 1000.0)))
+         (vram-gib (f64/ (f64 (wh/wh-vram-used-bytes! sess)) 1073741824.0))
+         (line (cat "[ALIEN-ML] B=" (str b) " enc=" (fmt2 enc-ms) "ms dec=" (fmt2 dec-ms) "ms ("
+                    (fmt2 ms-tok) "ms/tok, " (fmt1 tok-s) " tok/s) tot=" (fmt2 tot-ms) "ms xRT="
+                    (fmt1 xrt) "x peak=" (fmt2 vram-gib) "GiB")))
+    (print line)
+    (wh/wh-engine-free! sess e)
+    (wh/wh-call! sess "L3_TRIM_POOL")
+    line))
+
+;; Converts string tokens to i64.
+(def map-parse-int ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (s/parse-int-strict (s/trim (car xs))) (map-parse-int (cdr xs)))))
+
+;; Parses a comma-separated list of positive integers.
+(def parse-batches ((spec str)) -> (list i64)
+  (map-parse-int (s/split-char spec ",")))
+
+;; Runs bench-batch! across all batch sizes in bs.
+(def run-batches! ((sess rt/RtSession) (m wh/WhModel) (bs (list i64)) (gen i64) (iters i64) (use-graph bool))
+  -> bool (!io !fs !net !try)
+  (if (null bs)
+    t
+    (let ((_l (bench-batch! sess m (car bs) gen iters use-graph)))
+      (run-batches! sess m (cdr bs) gen iters use-graph))))
+
+;; Main entry point (--ckpt-dir <dir>, --batches 1,4,8,16,32, --gen-tokens 64, --iters 5, --eager).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (ckpt-dir (arg-opt args "--ckpt-dir" "/tmp/ckpts/whisper_large_v3"))
+         (bs-str (arg-opt args "--batches" "1,4,8,16,32"))
+         (gen (s/parse-int-strict (arg-opt args "--gen-tokens" "64")))
+         (iters (s/parse-int-strict (arg-opt args "--iters" "5")))
+         (use-graph (not (arg-has args "--eager")))
+         (bs (parse-batches bs-str))
+         (sr (rt/rt-start "build/alien-ml-rt" "cuda")))
+    (if (eq (car sr) 'err)
+      (error (cat "CUDA start failed: " (str (cdr sr))))
+      (let* ((sess (cdr sr))
+             (_f (cg/cg-enable-fast-ipc! sess))
+             (mr (wh/wh-load-dir! sess ckpt-dir))
+             (m (if (eq (car mr) 'ok) (cdr mr) (error (cat "wh-load-dir! failed: " (str (cdr mr)))))))
+        (print (cat "Loaded Whisper-Large-v3 (FP16, graph=" (if use-graph "on" "off") ") in "
+                    (fmt1 (wh/whmodel-load-ms m)) " ms"))
+        (run-batches! sess m bs gen iters use-graph)
+        (wh/wh-model-free! sess m)
+        (rt/rt-stop sess)
+        0))))
+
+;; Script runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

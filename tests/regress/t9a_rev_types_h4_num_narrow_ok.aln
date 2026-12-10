@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A merge review H4: the legacy mono pass stays permissive on a union that still has a numeric
+;; (or pair) member, so a narrowed union member reaches the generic numeric builtins and `car` / `cdr`;
+;; `xa-gtyp-check-mod-lim` remains the pass that proves the narrowing.
+(def f ((x (or i64 str))) -> i64
+  (if (numberp x) (+ x 1) 0))
+
+(def cmp ((x (or i64 str))) -> bool
+  (if (numberp x) (< x 10) nil))
+
+(def hd ((x (or (list i64) i64))) -> i64
+  (if (pairp x) (car x) 0))
+
+(def tl ((x (or (list i64) str))) -> i64
+  (if (pairp x) (len (cdr x)) 0))
+
+(def main () -> (list i64)
+  (list (f 5) (f "ab") (if (cmp 3) 1 0) (hd (list 7 8)) (hd 9) (tl (list 1 2 3)) (tl "ab")))

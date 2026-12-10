@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+(struct Pt (x i64) (y i64))
+(struct Fp (x f64) (y f64))
+
+;; Exercise consuming updates through a linear tail-recursive vector parameter (-O2 rt_fbip_vec_set).
+(def- consume (v n x)
+  (if (= n 0) v (consume (vec-set v 1 x) (- n 1) x)))
+
+;; Exercise negative-index consuming updates through a linear tail-recursive vector parameter.
+(def- consume-neg (v n x)
+  (if (= n 0) v (consume-neg (vec-set v -1 x) (- n 1) x)))
+
+;; Exercise explicit !vec unique ownership lowering directly to rt_fbip_vec_set in both -O1/GAS and -O2.
+(def- consume-uniq ((v !vec) x) -> !vec
+  (vec-set v -1 x))
+
+;; Compare named, generic, and consuming updates, including a shared input, boxed fallback, and FBIP reuse.
+(def main ()
+  (let ((p (make-pt 1 2)) (f (make-fp 1.0 2.0)))
+    (list (pt-with-x p 9)
+          (fp-with-x f 9.0)
+          (vec-set p -1 9223372036854775807)
+          (vec-set f -1 9.5)
+          (vec-set p 1 "boxed")
+          (vec-set f 1 9)
+          (vec-set p 0 'changed)
+          (vec-set f 0 'changed)
+          p f
+          (consume (vec-set (make-pt 1 0) -1 2) 2 -9223372036854775808)
+          (consume (vec-set (make-fp 1.0 0.0) -1 2.0) 2 9.5)
+          (consume (vec-set (make-pt 1 0) -1 2) 2 "boxed")
+          (consume (vec-set (make-fp 1.0 0.0) -1 2.0) 2 9)
+          (consume-neg (vec-set (make-pt 1 0) 1 2) 2 9223372036854775807)
+          (consume-neg (vec-set (make-fp 1.0 0.0) 1 2.0) 2 7.5)
+          (consume-uniq (vec '__struct_pt 1 2) 9223372036854775807)
+          (consume-uniq (vec '__struct_fp 1.0 2.0) 9.5))))

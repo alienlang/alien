@@ -1,0 +1,34 @@
+;;; Exercises strict callers of the standard macro library and the shared JSON byte scanner.
+;;; Run with build/alien --strict-types --lib-dir lib --caps none --file this-file --run main.
+
+(import macros :as m)
+(import json_scan :as scan)
+
+;; A concrete error payload lets the test change the generic success slot without changing the error.
+(data (Attempt a) (Good (val a)) (Bad (reason str)))
+
+;; Separate Option constructors exercise explicit constructor pairs and discarded binds.
+(data (Maybe a) (Missing) (Present (val a)))
+
+;; Verifies that expansion keeps a lexical underscore and a different result success type.
+(def- show-attempt ((r (Attempt i64))) -> (Attempt str)
+  (m/let-result (Good Bad) ((_ r) (n (Good (fx+ _ 1))))
+    (Good (str n))))
+
+;; Verifies that None skips the dependent binding, while Some permits a changed payload type.
+(def- show-maybe ((o (Maybe i64))) -> (Maybe str)
+  (m/let-some (Present Missing) ((n o) (next (Present (fx+ n 1))))
+    (Present (str next))))
+
+;; Verifies custom constructor patterns, threading order, and strict scanner use in one typed caller.
+(def main () -> str
+  (if (and
+        (match (show-attempt (Good 7)) ((Good x) (equal x "8")) ((Bad _) nil))
+        (match (show-attempt (Bad "stop")) ((Bad x) (equal x "stop")) ((Good _) nil))
+        (match (show-maybe (Present 9)) ((Present x) (equal x "10")) ((Missing) nil))
+        (match (show-maybe (Missing)) ((Missing) t) ((Present _) nil))
+        (fx= (m/-> 8 (fx- 3) (fx* 2)) 10)
+        (fx= (->> 8 (fx- 3) (fx* 2)) -10)
+        (fx= (scan/scan-plain "word雪\\stop" 0 12) 7))
+    "ALL_TESTS_PASSED"
+    (error "strict macro or scanner regression")))

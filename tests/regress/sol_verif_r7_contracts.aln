@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exercise tight native contract bounds, forward fuel closure, and a nullary match arm.
+(data R7Option (R7None) (R7Some (value i64)))
+
+;; The postcondition uses both bounds even when clamping returns an input unchanged.
+(def r7-clamp ((x i64) (lo i64) (hi i64)) -> i64
+  (requires (<= lo hi))
+  (ensures (and (>= result lo) (<= result hi)))
+  (cond
+    ((< x lo) lo)
+    ((> x hi) hi)
+    (t x)))
+
+;; A caller declared before its recursive dependency still needs fuel in the Lean model.
+(def r7-via ((n i64)) -> i64
+  (requires (>= n 0))
+  (r7-count n))
+
+;; Give both verifiers a well-founded reference function with a strict decreasing bound.
+(def r7-count ((n i64)) -> i64
+  (requires (>= n 0))
+  (decreases n)
+  (ensures (= result 0))
+  (if (<= n 0) 0 (r7-count (- n 1))))
+
+;; Keep the nullary arm distinct from the payload arm in the extracted model.
+(def r7-unwrap ((o R7Option)) -> i64
+  (match o
+    (R7None 11)
+    ((R7Some v) v)))
+
+;; A provably valid leaf rewrite still needs a witnessed optimization certificate.
+(def r7-fold ((x i64)) -> i64
+  (fx+ x 0))
+
+;; Encounter the lower and upper bounds, both match arms, and a nonzero fuel depth.
+(def main () -> i64
+  (if (and (= (r7-clamp -3 2 7) 2)
+           (= (r7-clamp 20 2 7) 7)
+           (= (r7-via 4) 0)
+           (= (r7-unwrap (R7None)) 11)
+           (= (r7-unwrap (R7Some 13)) 13)
+           (= (r7-fold 17) 17))
+    0
+    1))

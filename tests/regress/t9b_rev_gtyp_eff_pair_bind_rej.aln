@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review C5: the (pair A (list A)) / (list A) coercion must not drop the effect binding.
+(def (run3 !e) ((fs (pair (fn (i64) i64 !e) (list (fn (i64) i64 !e))))) -> i64 !e (funcall (car fs) 1))
+
+(def go ((fs (list (fn (i64) i64 !io)))) -> i64 (run3 fs))
+
+(def main () -> i64 0)

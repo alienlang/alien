@@ -1,0 +1,396 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_deepseek_r1_671b_test.aln -- Wave 6: DeepSeek-V3 / R1 MLA + sigmoid-grouped MoE serving certification.
+;;;
+;;; Single GPU (skips cleanly without a CUDA device; the reference checks skip when $PYTHON3 lacks numpy):
+;;;   ROUTER  DS_ROUTE on 64 x 256 random logits + bias with DeepSeek-R1's geometry (8 groups, top-4 groups, top-8,
+;;;           normalized x 2.5) == the NumPy noaux_tc reference: identical expert sets, weights within 1e-5.
+;;;   W4      DS_LOAD_MOE_W4 repacks compressed-tensors INT4 experts on the GPU: DS_W4_UNPACK_F32 of the full expert
+;;;           and of an expert-TP slice (gate / up rows, strided down columns) == the reference (q - 8) * scale with
+;;;           max_abs_err 0.0.
+;;;   1-GPU   a tiny DeepSeek-V3-format checkpoint (tests/ml/m11_deepseek_r1_ref.py make: 3 layers, 1 dense + 2 MoE
+;;;           with 64 experts in 8 groups, YaRN, 16 heads): chunked prefill + 8 greedy decode steps (CUDA Graph) ==
+;;;           eager bit for bit. The engine records its top-8 experts of every MoE layer and position; the reference
+;;;           check (naive materialized-K/V MLA in exact float64) requires that routing to equal the exact noaux_tc
+;;;           choice except at near-ties (gap < 0.01 in score space) and, forced to it, every step's logits within
+;;;           mad <= 6e-2 (rounding only the reference's residual stream and norm outputs to bf16 already moves it
+;;;           7e-2) with the chosen tokens at the reference argmax. A 2-layer dense-MLA fixture is traced the same way.
+;;; Eight GPUs (skipped below 8):
+;;;   TP8     TP = 8 MLA (2 heads per rank) + expert-TP 8 MoE: the vocab-parallel trace assembled from the 8 ranks
+;;;           passes the forced-routing reference check, CUDA Graph == eager on 8 ranks, ranks agree bit for bit.
+;;;   EP2xTP4 the same with expert groups (Q3_EP_LOCALIZE).
+;;;   DENSE   dense-MLA fixture: TP = 8 tokens equal and logits within mad <= 5e-2 of the single GPU on every step
+;;;           (the bf16 partial-sum floor: a NumPy emulation of bf16 TP1 vs TP8 differs by 1.8e-2 .. 2.9e-2 at this
+;;;           fixture's logit scale of 5.1; the engine's TP8 and 1-GPU errors against float64 are equal).
+;;;   every rank ends with zero live handles, blobs and graphs.
+;;; Optional live checkpoint: --ckpt-dir DIR (DeepSeek-R1-0528 W4A16, TP = 8): rank 0's real-shard W4 repack equals the
+;;; reference dequantization exactly and the greedy answer to "What is the capital of France?" contains "Paris".
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_deepseek_r1_671b_test.aln --out-elf /tmp/m11_ds
+;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_ds --call main -- [--ckpt-dir DIR]
+;;; Prints M11_DEEPSEEK_R1_671B_PASSED (or M11_DEEPSEEK_R1_671B_SKIPPED without a CUDA device).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.deepseek_r1_tp8 :as ds)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with its label.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error (cat "FAILED: " label))))
+
+;; Value after `key`, or `fallback`.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Strict integer in [lo, hi].
+(def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict v)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Lanes [0, n) of v as decimals.
+(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+;; True when x is an element of xs.
+(def- member-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; Milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Writes `text` to dir/name (0600).
+(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
+  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
+
+;; Zero live handles, blobs and graphs.
+(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
+  (let ((info (must "info" (rt/rt-info sess))))
+    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
+                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
+           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
+                (equal (get-or info "live_graphs" "") "0")))))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; The synthetic prompt (prompt.json of the fixture).
+(def- fixture-prompt ((dir str)) -> (list i64) (!fs-ro !try)
+  (let* ((dec (must "prompt.json" (sj/decode (read-file (sh/path-join dir "prompt.json")))))
+         (pv (sj/jget-vec dec "prompt_ids" (vec))))
+    (vec-ints pv 0 (len pv) nil)))
+
+;; The reference interpreter ($PYTHON3, default /usr/bin/python3) when it has numpy, else "".
+(def- ref-python () -> str (!io !exec !try)
+  (let* ((py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
+         (probe (sh/exec-cmd (list py "-c" "import numpy") "")))
+    (if (fx= (at probe 0) 0) py "")))
+
+;; Runs a reference subcommand and requires its PASS / success line.
+(def- ref! ((py str) (args (list str)) (label str) (needle str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (append (list py "-I" "tests/ml/m11_deepseek_r1_ref.py") args) "")))
+    (check (cat label ":\n" (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) needle)))
+    (s/trim (at r 1))))
+
+;; ---------------------------------------------------------------------------
+;; Single-GPU sections
+;; ---------------------------------------------------------------------------
+
+;; DS_ROUTE vs the NumPy noaux_tc reference on DeepSeek-R1's router geometry.
+(def- router-section! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((inp (sh/path-join dir "router_in.safetensors")) (got (sh/path-join dir "router_got.safetensors"))
+         (_m (ref! py (list "router-make" inp) "router fixture" "ROUTER_MADE"))
+         (fid (car (must "open router fixture" (st/st-open! sess inp))))
+         (lg (must "logits" (st/st-load! sess fid "logits" "f32")))
+         (bias (must "bias" (st/st-load! sess fid "bias" "f32")))
+         (ids (l3/l3-alloc! sess "i32" 512)) (wts (l3/l3-alloc! sess "f32" 512)))
+    (l3/l3-call! sess (string-join (list "DS_ROUTE" (str lg) (str bias) (str ids) (str wts) "64 256 8 4 8 1 2.5") " "))
+    (must "save router output" (st/st-save! sess got (list (list "ids" (list 64 8) ids) (list "wts" (list 64 8) wts))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list lg bias ids wts))
+    (print (cat "[PASS] " (ref! py (list "router-check" inp got) "DS_ROUTE vs NumPy noaux_tc" "top8_agree=True")))
+    t))
+
+;; DS_LOAD_MOE_W4 + DS_W4_UNPACK_F32 of expert e (slice [i0, i0 + n) of ifull, hidden d) of layer l vs the
+;; compressed-tensors reference dequantization (exact).
+(def- unpack-check! ((sess rt/RtSession) (py str) (ckpt str) (l i64) (e i64) (i0 i64) (n i64) (ifull i64) (d i64)
+                     (out str)) -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((idx (sh/path-join ckpt "model.safetensors.index.json"))
+         (fid (car (must "open checkpoint" (if (sh/file-p idx) (st/st-open-index! sess idx)
+                                              (st/st-open! sess (sh/path-join ckpt "model.safetensors"))))))
+         (gup (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel (fx* 2 n) d)))
+         (gus (l3/l3-alloc! sess "f32" (fx* (fx* 2 n) (fx/ d 128))))
+         (dnp (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel d n)))
+         (dns (l3/l3-alloc! sess "f32" (fx* d (fx/ n 128))))
+         (gu (l3/l3-alloc! sess "f32" (fx* (fx* 2 n) d))) (dn (l3/l3-alloc! sess "f32" (fx* d n))))
+    (l3/l3-call! sess (cat "DS_LOAD_MOE_W4 " (string-join (int-strs (list fid l 1 e n i0 ifull d gup gus dnp dns) nil) " ")))
+    (l3/l3-call! sess (cat "DS_W4_UNPACK_F32 " (string-join (int-strs (list gup gus gu (fx* 2 n) d) nil) " ")))
+    (l3/l3-call! sess (cat "DS_W4_UNPACK_F32 " (string-join (int-strs (list dnp dns dn d n) nil) " ")))
+    (must "save unpack" (st/st-save! sess out (list (list "gu" (list (fx* 2 n) d) gu) (list "dn" (list d n) dn))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list gup gus dnp dns gu dn))
+    (ref! py (list "unpack" ckpt (str l) (str e) (str i0) (str n) out) "W4 repack vs compressed-tensors reference"
+          "max_abs_err=0.0")))
+
+;; "ROUTE pos layer e0 .. ek-1" lines for rows [0, rows) of an i32 [layers, rows, k] routing record (positions p0 ..).
+(def- route-lines ((v i32-vec) (layers i64) (rows i64) (k i64) (p0 i64) (l i64) (r i64) (acc (list str))) -> (list str)
+  (cond ((fx>= l layers) acc)
+        ((fx>= r rows) (route-lines v layers rows k p0 (fx+ l 1) 0 acc))
+        (t (route-lines v layers rows k p0 l (fx+ r 1)
+                        (cons (cat "ROUTE " (str (fx+ p0 r)) " " (str l) " "
+                                   (string-join (int-strs (route-ids v (fx* (fx+ (fx* l rows) r) k) k nil) nil) " "))
+                              acc)))))
+
+;; k consecutive record entries from index i.
+(def- route-ids ((v i32-vec) (i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) (reverse acc) (route-ids v (fx+ i 1) (fx- k 1) (cons (i32-vec-ref v i) acc))))
+
+;; One greedy trace: prefill logits of the prompt (step 0) then `steps` decode steps; lines "STEP k tok logits..."
+;; with this rank's vocab slice, then "ROUTE pos layer ids..." for every prompt and decoded position (the engine's
+;; recorded top-k experts per MoE layer).
+(def- trace! ((sess rt/RtSession) (e ds/DsEngine) (md ds/DsModel) (prompt (list i64)) (steps i64) (chunk i64) (vl i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((c (ds/dsmodel-cfg md)) (k (ds/dsconfig-top-k c)) (sl (length prompt))
+         (nmoe (fx- (ds/dsconfig-n-layers c) (ds/dsconfig-first-dense c)))
+         (rec (if (fx> nmoe 0) (l3/l3-alloc! sess "i32" (fx* nmoe (fx* sl k))) 0))
+         (lh (ds/ds-prefill-logits! sess e prompt chunk rec))
+         (l0 (must "download prefill logits" (rt/rt-download-f32 sess lh)))
+         (r0 (if (fx> nmoe 0) (must "download prefill routing" (rt/rt-download-i32 sess rec)) (i32-vec-make 1 0)))
+         (_f (l3/l3-free-all! sess (if (fx> nmoe 0) (list lh rec) (list lh))))
+         (first (ds/ds-start! sess e prompt (fx+ steps 2) chunk))
+         (st (trace-steps sess e 1 steps vl nmoe k sl
+                          (list (cat "STEP 0 " (str first) " " (string-join (f32-strs l0 (fx- vl 1) nil) " "))) nil)))
+    (append (car st) (route-lines r0 nmoe sl k 0 0 0 (cdr st)))))
+
+;; Decode steps k..steps of trace!: (step lines . route lines); step k's input token sits at position sl + k - 1.
+(def- trace-steps ((sess rt/RtSession) (e ds/DsEngine) (k i64) (steps i64) (vl i64) (nmoe i64) (tk i64) (sl i64)
+                   (acc (list str)) (racc (list str))) -> (pair (list str) (list str))
+  (!io !fs-ro !net !try)
+  (if (fx> k steps)
+    (cons (reverse acc) racc)
+    (let* ((tok (car (ds/ds-decode-step! sess e 1)))
+           (lg (must "download logits" (rt/rt-download-f32 sess (ds/dsengine-logits e))))
+           (rv (if (fx> nmoe 0) (must "download routing" (rt/rt-download-i32 sess (ds/ds-engine-route-rec e)))
+                   (i32-vec-make 1 0))))
+      (trace-steps sess e (fx+ k 1) steps vl nmoe tk sl
+                   (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
+                   (route-lines rv nmoe 1 tk (fx+ sl (fx- k 1)) 0 0 racc)))))
+
+;; Tokens of the STEP lines (field 2).
+(def- trace-tokens ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((s/starts-with (car lines) "STEP ") (trace-tokens (cdr lines) (cons (nth 2 (s/split-char (car lines) 32)) acc)))
+        (t (trace-tokens (cdr lines) acc))))
+
+;; Loads the fixture on one rank of world and runs the graph trace into dir/<name>.trace and, unless eager is "", an
+;; eager-engine trace into dir/<eager>.trace (bit-identical on one GPU; on several ranks eager all-reduces may take
+;; another reduction path, so the coordinator compares those within tolerance).
+(def- fixture-trace! ((sess rt/RtSession) (fx str) (rank i64) (world i64) (pg i64) (etp i64) (dir str) (name str)
+                      (eager str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (must "load fixture" (ds/ds-load-dir! sess fx rank world pg etp)))
+         (vl (ds/dsshard-vl (ds/dsmodel-shard md))) (prompt (fixture-prompt fx))
+         (e (must "graph engine" (ds/ds-engine-new-ex! sess md 1 64 t t)))
+         (g (trace! sess e md prompt 8 16 vl)))
+    (ds/ds-engine-free! sess e)
+    (emit dir (cat name ".trace") (string-join g "\n"))
+    (emit dir (cat name ".tok") (string-join (trace-tokens g nil) " "))
+    (if (equal eager "")
+      nil
+      (let* ((e2 (must "eager engine" (ds/ds-engine-new-ex! sess md 1 64 nil t)))
+             (g2 (trace! sess e2 md prompt 8 16 vl)))
+        (ds/ds-engine-free! sess e2)
+        (emit dir (cat eager ".trace") (string-join g2 "\n"))
+        (if (fx= world 1) (check (cat name ": CUDA Graph trace == eager trace bit for bit") (equal g g2)) nil)))
+    (ds/ds-model-free! sess md)
+    (check-no-leaks sess name)))
+
+;; The single-GPU sections on device 0.
+(def- single-gpu! ((runtime str) (py str) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((sess (must "start CUDA device 0" (rt/rt-start-device runtime "cuda" 0))))
+    (l3/l3-call! sess "DS_PREPARE")
+    (router-section! sess py dir)
+    (print (cat "[PASS] " (unpack-check! sess py fx 1 5 0 1024 1024 512 (sh/path-join dir "u_full.safetensors"))))
+    (print (cat "[PASS] " (unpack-check! sess py fx 2 61 384 128 1024 512 (sh/path-join dir "u_slice.safetensors"))))
+    (fixture-trace! sess fx 0 1 0 0 dir "ds1" "ds1e")
+    (fixture-trace! sess (cat fx "-dense") 0 1 0 0 dir "dn1" "dn1e")
+    (print "[PASS] 1-GPU fixtures (MoE, dense): CUDA Graph decode == eager bit for bit (prefill logits + 8 steps)")
+    (print (cat "[PASS] 1-GPU vs NumPy reference: "
+                (ref! py (list "check" fx (sh/path-join dir "ds1.trace") "--tol" "0.06") "1-GPU vs reference" "DS_REF PASS")))
+    (print (cat "[PASS] 1-GPU dense vs NumPy reference: "
+                (ref! py (list "check" (cat fx "-dense") (sh/path-join dir "dn1.trace") "--tol" "0.06")
+                      "1-GPU dense vs reference" "DS_REF PASS")))
+    (check-no-leaks sess "single GPU")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Eight-rank sections
+;; ---------------------------------------------------------------------------
+
+;; Live checkpoint: rank 0's real-shard repack check, then the greedy "Paris" answer.
+(def- live! ((sess rt/RtSession) (pg i64) (rank i64) (dir str) (ckpt str) (py str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (if (and (fx= rank 0) (not (equal py "")))
+    (print (cat "[PASS] real shard: " (unpack-check! sess py ckpt 3 0 0 256 2048 7168
+                                                     (sh/path-join dir "u_real.safetensors"))))
+    nil)
+  (let* ((t0 (sys-time-ns))
+         (md (must "load DeepSeek-R1" (ds/ds-load-dir! sess ckpt rank 8 pg 0)))
+         (load-ms (ms-since t0))
+         (e (must "R1 engine" (ds/ds-engine-new! sess md 1 256 t)))
+         (pr (list 0 128803 3085 344 270 6102 294 8760 33 9361 295 834 2004 16 128804))
+         (r (must "R1 generate" (ds/ds-generate! sess e pr 96 (list 1) 512)))
+         (ids (car r)))
+    (ds/ds-engine-free! sess e)
+    (ds/ds-model-free! sess md)
+    (emit dir (cat "live-" (str rank) ".txt") (string-join (int-strs ids nil) " "))
+    (check (cat "live DeepSeek-R1 TP=8 answers Paris (" (string-join (int-strs ids nil) " ") ")")
+           (or (member-p 51119 ids) (member-p 11111 ids)))
+    (if (fx= rank 0) (print (cat "[PASS] live DeepSeek-R1-0528 W4A16 TP=8: load " (str load-ms) " ms, ids "
+                                 (string-join (int-strs ids nil) " "))) nil)
+    (check-no-leaks sess "live R1")))
+
+;; One rank: daemon, the 8-rank group (pg 0), fixture TP8 and EP2xTP4 traces, optional live checkpoint, teardown.
+(def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11ds_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
+         (fx (opt args "--fixture" "")) (ck (opt args "--ckpt-dir" "")))
+    (fixture-trace! sess fx rank 8 pg 0 dir (cat "ds8-" (str rank)) (cat "ds8e-" (str rank)))
+    (fixture-trace! sess fx rank 8 pg 4 dir (cat "ep8-" (str rank)) "")
+    (fixture-trace! sess (cat fx "-dense") rank 8 pg 0 dir (cat "dn8-" (str rank)) "")
+    (if (equal ck "") nil (live! sess pg rank dir ck (opt args "--py" "")))
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (check-no-leaks sess "teardown")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " M11_DS_RANK_PASS handles=0 blobs=0 graphs=0"))
+    0))
+
+;; Spawns the 8 ranks.
+(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
+  (if (fx= rank 8)
+    (reverse out)
+    (spawn! args port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                            "--dir" dir) args)) out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
+(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r 8) t)
+        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+         (consensus dir prefix suffix (fx+ r 1)))
+        (t nil)))
+
+;; dir/<prefix><r>.trace for r = 0..7.
+(def- slices ((dir str) (prefix str) (r i64) (acc (list str))) -> (list str)
+  (if (fx>= r 8) (reverse acc) (slices dir prefix (fx+ r 1) (cons (sh/path-join dir (cat prefix (str r) ".trace")) acc))))
+
+;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
+(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
+  (if (fx>= d 8)
+    8
+    (let ((r (rt/rt-start-device runtime "cuda" d)))
+      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
+
+;; Assembles dir/<name>.trace from the 8 vocab-parallel slices dir/<name>-<r>.trace.
+(def- assemble! ((py str) (dir str) (name str)) -> str (!io !exec !try)
+  (let ((out (sh/path-join dir (cat name ".trace"))))
+    (ref! py (append (list "assemble" out) (slices dir (cat name "-") 0 nil)) (cat "assemble " name) "ASSEMBLED")
+    out))
+
+;; Cross-rank and reference checks of the eight-rank traces.
+(def- eight-checks! ((py str) (dir str) (fx str) (live bool)) -> bool (!io !fs-ro !exec !try)
+  (check "TP8 ranks agree on every token" (consensus dir "ds8-" ".tok" 1))
+  (check "EP2xTP4 ranks agree on every token" (consensus dir "ep8-" ".tok" 1))
+  (check "dense TP8 ranks agree on every token" (consensus dir "dn8-" ".tok" 1))
+  (if live (check "live ranks agree bit for bit" (consensus dir "live-" ".txt" 1)) nil)
+  (print "[PASS] 8-rank bit-exact consensus (TP8, EP2xTP4 and dense fixture tokens, live ids)")
+  (let ((tp8 (assemble! py dir "ds8")) (tp8e (assemble! py dir "ds8e")) (ep8 (assemble! py dir "ep8"))
+        (dn8 (assemble! py dir "dn8")) (fxd (cat fx "-dense")))
+    (print (cat "[PASS] TP8 CUDA Graph vs eager: " (ref! py (list "compare" tp8 tp8e) "TP8 graph vs eager" "COMPARE PASS")))
+    (print (cat "[PASS] TP8 vs NumPy reference: " (ref! py (list "check" fx tp8 "--tol" "0.06") "TP8 vs reference" "DS_REF PASS")))
+    (print (cat "[PASS] EP2xTP4 vs NumPy reference: "
+                (ref! py (list "check" fx ep8 "--tol" "0.06") "EP2xTP4 vs reference" "DS_REF PASS")))
+    (print (cat "[PASS] dense TP8 vs 1-GPU: "
+                (ref! py (list "compare" (sh/path-join dir "dn1.trace") dn8 "--tol" "0.05") "dense TP8 vs 1-GPU"
+                      "COMPARE PASS")))
+    (print (cat "[PASS] dense TP8 vs NumPy reference: "
+                (ref! py (list "check" fxd dn8 "--tol" "0.06") "dense TP8 vs reference" "DS_REF PASS"))))
+  t)
+
+;; Coordinator: fixture, single-GPU sections, the 8 ranks, cross-rank checks.
+(def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((runtime (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))) (ngpu (gpu-count runtime 0)) (py (ref-python))
+         (fx (sh/path-join dir "fixture")))
+    (cond
+      ((fx< ngpu 1)
+       (progn (print "[SKIP] m11_deepseek_r1_671b_test: a CUDA GPU is required") (print "M11_DEEPSEEK_R1_671B_SKIPPED") 0))
+      ((equal py "")
+       (progn (print "[SKIP] m11_deepseek_r1_671b_test: the fixture generator needs $PYTHON3 with numpy")
+              (print "M11_DEEPSEEK_R1_671B_SKIPPED") 0))
+      (t
+       (let ((_m (ref! py (list "make" fx) "fixture" "DS_REF MADE"))
+             (_d (ref! py (list "make" (cat fx "-dense") "--dense") "dense fixture" "DS_REF MADE")))
+         (single-gpu! runtime py dir fx)
+         (if (fx< ngpu 8)
+           (print "[SKIP] TP8 / EP2xTP4 / live sections: 8 CUDA GPUs required")
+           (progn
+             (check "a CUDA rank failed"
+                    (collect! (spawn! (append args (list "--fixture" fx "--py" py)) port dir 0 nil) nil))
+             (eight-checks! py dir fx (not (equal (opt args "--ckpt-dir" "") "")))))
+         (print "M11_DEEPSEEK_R1_671B_PASSED")
+         0)))))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (port (req-int "port" (opt args "--port" (str (fx+ 21000 (fxmod (sys-time-ns) 20000)))) 1024 65000)))
+    (if (equal rank "")
+      (sh/with-temp-dir "m11-ds671" (lambda (dir) (coordinator args port dir)))
+      (rank-main args (req-int "rank" rank 0 7) port (opt args "--dir" "")))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

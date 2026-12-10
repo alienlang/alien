@@ -1,0 +1,427 @@
+#!/usr/bin/env alien-run
+;;; tests/kvm_pad64_run_vmm_test.aln -- Focused regression for KVM align64 padding and KVM-MD run-vmm lifecycle.
+;;; Covers:
+;;;   1. bench/alien_os/kvm/kvm_os_kernels.aln: pad64-step pre-existing (191 32) and stale-pad stripping,
+;;;      legal NOP padding encoding (xa-be-x64-chk-one-inst + xa-lean-inst-checks), convergence from clean
+;;;      and stale-padded IR to byte-identical ELF output, zero-fuel fail-closed, all 9 emit modes + default
+;;;      xa-os-kvm-emit, symmetric 64-byte alignment, and xa-os-kmd-emit compatibility.
+;;;   2. bench/alien_os/run_kvm_md_bench.aln: run-vmm live stderr streaming, non-zero exit rejection without
+;;;      parsing partial stdout, >16 MiB line overflow read error + trailing >64 KiB stdout drained by
+;;;      proc-wait without deadlock, early xa-try abort with finite multi-MiB stdout producer, and 70-run
+;;;      rt_proc_tab slot/fd leak checks.
+;;; Usage: alien-run --lib-dir lib tests/kvm_pad64_run_vmm_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Fail loudly when an assertion does not hold.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "FAIL kvm_pad64_run_vmm_test: " msg))))
+
+;; True when `hay` contains `needle`.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Builds the K1 IR-legality and pad64-step unit-test portion appended after kvm_os_kernels.aln.
+(def- k1-unit-payload () -> str
+  (string-join
+    (list
+      ";; Fails the K1 harness if `ok` is nil."
+      "(def xa-k1t-chk (ok msg) (if ok t (error (cat \"k1-pad64 FAIL: \" msg))))"
+      ""
+      ";; Verifies every IR instruction against both the x86-64 IR checker and Lean raw-encoding checks."
+      "(def xa-k1t-check-ir-legal (insts idx tbl)"
+      "  (if (null insts)"
+      "    t"
+      "    (let* ((ins (car insts))"
+      "           (e1 (xa-be-x64-chk-one-inst ins idx nil))"
+      "           (e2 (xa-lean-inst-checks ins 0 tbl nil)))"
+      "      (if (not (null e1))"
+      "        (error (cat \"illegal x86-64 IR at #\" (str idx) \": \" (car e1) \" ins=\" (str ins)))"
+      "        (if (and (pairp e2) (contains-invalid-p e2))"
+      "          (error (cat \"Lean check rejected IR at #\" (str idx) \": \" (str ins)))"
+      "          (xa-k1t-check-ir-legal (cdr insts) (fx+ idx 1) tbl))))))"
+      ""
+      ";; True when any emitted Lean RawEncCheck entry reports an invalid opcode encoding."
+      "(def contains-invalid-p (xs)"
+      "  (cond ((null xs) nil)"
+      "        ((>= (string-find (car xs) \".invalid\" 0) 0) t)"
+      "        (t (contains-invalid-p (cdr xs)))))"
+      ""
+      ";; Collects the converged fn-irs list from xa-os-kvm-pad64-step without losing intermediate legality."
+      "(def xa-k1t-converge-irs (fn-irs names entry trap fuel)"
+      "  (let* ((ir (xa-os-kvm-flatten fn-irs nil nil))"
+      "         (core (xa-emit-elf-core (append entry ir trap) nil 0))"
+      "         (tbl (nth 4 core))"
+      "         (step (xa-os-kvm-pad64-step fn-irs names tbl nil nil)))"
+      "    (cond"
+      "      ((null (car step)) (progn (xa-os-kvm-verify-align64 names tbl) (list fn-irs core)))"
+      "      ((<= fuel 0) (error \"align64 did not converge\"))"
+      "      (t (xa-k1t-converge-irs (cdr step) names entry trap (- fuel 1))))))"
+      ""
+      ";; Verifies single-step pad64-step behavior across clean, (191 32), stacked, dirty, and unwrapped inputs."
+      "(def xa-k1t-run-unit () !try"
+      "  (let* ((b1 '((0 \"f1\") (21)))"
+      "         (b2 '((0 \"f2\") (21)))"
+      "         (t224 (xa-lbl-put \"f1\" (+ 4194304 224) (xa-lbl-put \"f2\" (+ 4194304 288) (map))))"
+      "         (t256 (xa-lbl-put \"f1\" (+ 4194304 256) (xa-lbl-put \"f2\" (+ 4194304 352) (map))))"
+      "         (s1 (xa-os-kvm-pad64-step (list (cons '(191) b1)) '(\"f1\") t224 nil nil))"
+      "         (s2 (xa-os-kvm-pad64-step (list (cons '(191) b1)) '(\"f1\") t256 nil nil))"
+      "         (s3 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 32) b1))) '(\"f1\") t224 nil nil))"
+      "         (s4 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 32) b1))) '(\"f1\") t256 nil nil))"
+      "         (s5 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 16) (cons '(191 16) b1)))) '(\"f1\") t256 nil nil))"
+      "         (s6 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 16) (cons '(191 16) b1)))) '(\"f1\") t224 nil nil))"
+      "         (s7 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 32) (cons '(191 32) b1)))) '(\"f1\") t256 nil nil))"
+      "         (s8 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 32) (cons '(191 32) b1)))) '(\"f1\") t224 nil nil))"
+      "         (s9 (xa-os-kvm-pad64-step (list (cons '(191) (cons '(191 32) (cons '(191) b1)))) '(\"f1\") t224 nil nil))"
+      "         (s10 (xa-os-kvm-pad64-step (list (cons '(191 16) (cons '(191) b1))) '(\"f1\") t256 nil nil))"
+      "         (s11 (xa-os-kvm-pad64-step (list b1) '(\"f1\") t224 nil nil))"
+      "         (s12 (xa-os-kvm-pad64-step (list (cons '(191 -5) (cons '(191) b1))) '(\"f1\") t256 nil nil))"
+      "         (s13 (xa-os-kvm-pad64-step (list (cons '(191) b1) (cons '(191) b2)) '(\"f1\" \"f2\") t224 nil nil))"
+      "         (bad (xa-try (lambda () (xa-os-kvm-pad64-step (list (cons '(191) b1)) '(\"f1\" \"f2\") t224 nil nil)))))"
+      "    (xa-k1t-chk (and (car s1) (equal (cadr s1) (cons '(191) (cons '(191 16) (cons '(191 16) b1))))) \"unpadded 224\")"
+      "    (xa-k1t-chk (and (null (car s2)) (equal (cadr s2) (cons '(191) b1))) \"unpadded 256\")"
+      "    (xa-k1t-chk (and (car s3) (equal (cadr s3) (cons '(191) b1))) \"strip (191 32) at 224 -> 0 pads\")"
+      "    (xa-k1t-chk (and (car s4) (equal (cadr s4) (cons '(191) (cons '(191 16) (cons '(191 16) b1))))) \"replace (191 32) at 256 -> legal pad\")"
+      "    (xa-k1t-chk (and (null (car s5)) (equal (cadr s5) (cons '(191) (cons '(191 16) (cons '(191 16) b1))))) \"legal pad at 256 fixed point\")"
+      "    (xa-k1t-chk (and (car s6) (equal (cadr s6) (cons '(191) b1))) \"strip legal pad at 224\")"
+      "    (xa-k1t-chk (and (car s7) (equal (cadr s7) (cons '(191) b1))) \"strip double (191 32) at 256\")"
+      "    (xa-k1t-chk (and (car s8) (equal (cadr s8) (cons '(191) (cons '(191 16) (cons '(191 16) b1))))) \"strip double (191 32) at 224 -> 1 legal pad\")"
+      "    (xa-k1t-chk (and (car s9) (equal (cadr s9) (cons '(191) b1))) \"strip (191 32) + IPRA (191)\")"
+      "    (xa-k1t-chk (and (car s10) (equal (cadr s10) (cons '(191) b1))) \"strip dirty pre-pad before (191)\")"
+      "    (xa-k1t-chk (and (car s11) (equal (cadr s11) (cons '(191) (cons '(191 16) (cons '(191 16) b1))))) \"unwrapped preserves label\")"
+      "    (xa-k1t-chk (and (car s12) (equal (cadr s12) (cons '(191) b1))) \"malformed negative pad stripped\")"
+      "    (xa-k1t-chk (and (car s13) (equal (nth 1 (cdr s13)) (cons '(191) b2))) \"only first misaligned routine updated\")"
+      "    (xa-k1t-chk (eq (at bad 0) 'err) \"mismatched lengths fail closed\")"
+      "    (let* ((e0 (reverse (xa-asm nil (label \"_start\") (mov-ri 7 98) (mov-ri 0 60) (syscall))))"
+      "           (t0 (reverse (xa-asm nil (label \"rt_prim_oob\") (mov-ri 7 99) (mov-ri 0 60) (syscall))))"
+      "           (b1-34 '((0 \"f1\") (49 33) (21)))"
+      "           (mix (list (cons '(191) b1-34) (cons '(191) (cons '(191 32) b2))))"
+      "           (cv (xa-k1t-converge-irs mix '(\"f1\" \"f2\") e0 t0 8))"
+      "           (c-irs (nth 0 cv))"
+      "           (c-tbl (nth 4 (nth 1 cv))))"
+      "      (xa-k1t-chk (equal (nth 0 c-irs) (cons '(191) (cons '(191 16) (cons '(191 16) b1-34)))) \"R0 got legal 32B pad\")"
+      "      (xa-k1t-chk (equal (nth 1 c-irs) (cons '(191) b2)) \"shifting R0 strips now-stale (191 32) on R1 without stacking\")"
+      "      (xa-k1t-chk (= (- (xa-lbl-get-val \"f2\" c-tbl) 4194304) 320) \"R1 lands at 320 without dead 64B slab\"))"
+      "    (let* ((ok-f (xa-os-kvm-raw-frame '((0 \"f\") (18 14) (19 14) (21)) nil nil nil))"
+      "           (ok-sw (xa-os-kvm-raw-frame '((0 \"f\") (5 \"e\" 10) (18 14) (19 14) (21) (0 10) (163 0 0) (21)) nil nil nil))"
+      "           (bad-ret1 (xa-try (lambda () (xa-os-kvm-raw-frame '((0 \"f\") (18 14) (21)) nil nil nil))))"
+      "           (bad-ret2 (xa-try (lambda () (xa-os-kvm-raw-frame '((0 \"f\") (18 14) (21) (19 14) (21)) nil nil nil))))"
+      "           (bad-ret3 (xa-try (lambda () (xa-os-kvm-raw-frame '((0 \"f\") (12 4 8) (21) (11 4 8) (21)) nil t nil))))"
+      "           (bad-ret4 (xa-try (lambda () (xa-os-kvm-raw-frame '((0 \"f\") (18 14) (5 \"e\" 10) (19 14) (21) (0 10) (21)) nil nil nil))))"
+      "           (bad-mix (xa-try (lambda () (xa-os-kvm-raw-frame '((0 \"f\") (5 \"e\" 10) (18 14) (5 \"ne\" 10) (19 14) (21) (0 10) (21)) nil nil nil)))))"
+      "      (xa-k1t-chk (equal (car (reverse ok-f)) '(21)) \"compact frame converts with canonical ret\")"
+      "      (xa-k1t-chk (equal (car (reverse ok-sw)) '(21)) \"shrink-wrapped pre-prologue early exit preserved\")"
+      "      (xa-k1t-chk (eq (at bad-ret1 0) 'err) \"unmatched bare ret in compact frame fails closed\")"
+      "      (xa-k1t-chk (eq (at bad-ret2 0) 'err) \"early bare ret before matched epilogue fails closed\")"
+      "      (xa-k1t-chk (eq (at bad-ret3 0) 'err) \"unmatched bare ret in padded compact frame fails closed\")"
+      "      (xa-k1t-chk (eq (at bad-ret4 0) 'err) \"framed branch to bare ret fails closed\")"
+      "      (xa-k1t-chk (eq (at bad-mix 0) 'err) \"mixed framed/unframed target fails closed\"))"
+      "    \"ok\"))")
+    "\n"))
+
+;; Builds the K1 convergence, stale-pad byte-identity, and 9-mode emit test portion.
+(def- k1-converge-payload () -> str
+  (string-join
+    (list
+      ";; Prefixes every routine IR with a test contamination pattern."
+      "(def xa-k1t-corrupt-irs (fn-irs kind acc)"
+      "  (if (null fn-irs)"
+      "    (reverse acc)"
+      "    (let ((ir (car fn-irs)))"
+      "      (xa-k1t-corrupt-irs (cdr fn-irs) kind"
+      "        (cons (cond ((equal kind \"pad32\") (cons '(191) (cons '(191 32) ir)))"
+      "                    ((equal kind \"double32\") (cons '(191) (cons '(191 32) (cons '(191 32) ir))))"
+      "                    ((equal kind \"dirty\") (cons '(191 12) (cons '(191) ir)))"
+      "                    (t ir))"
+      "              acc)))))"
+      ""
+      ";; Verifies convergence, IR legality, stale-pad byte identity, and zero-fuel fail-closed for one align64 mode."
+      "(def xa-k1t-check-mode64 (work mode) (!fs-rw !try)"
+      "  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers)))"
+      "         (routines (xa-air-rt-s-expand-mod src))"
+      "         (m (xa-os-kvm-build-mod routines mode))"
+      "         (labels (xa-os-s-build-labels routines (map)))"
+      "         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))"
+      "         (fn-irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))"
+      "         (names (xa-os-kvm-routine-names routines nil))"
+      "         (entry (reverse (xa-asm nil (label \"_start\") (mov-ri 7 98) (mov-ri 0 60) (syscall))))"
+      "         (trap (reverse (xa-asm nil (label \"rt_prim_oob\") (mov-ri 7 99) (mov-ri 0 60) (syscall))))"
+      "         (fuel (+ (* 2 (xa-list-len routines)) 4))"
+      "         (clean-r (xa-k1t-converge-irs (xa-os-kvm-wrap32 fn-irs nil) names entry trap fuel))"
+      "         (clean-irs (nth 0 clean-r))"
+      "         (clean-core (nth 1 clean-r))"
+      "         (clean-out (cat work \"/clean_\" mode \".elf\"))"
+      "         (_ (xa-write-elf-raw clean-out (cons (nth 1 clean-core) (car clean-core))))"
+      "         (clean-bytes (read-file clean-out))"
+      "         (flat (append entry (xa-os-kvm-flatten clean-irs nil nil) trap))"
+      "         (_ (xa-k1t-check-ir-legal flat 0 (nth 4 clean-core)))"
+      "         (zero-fail (xa-try (lambda () (xa-os-kvm-emit-core64 (xa-k1t-corrupt-irs fn-irs \"pad32\" nil) names entry trap 0)))))"
+      "    (xa-k1t-chk (and (eq (at zero-fail 0) 'err) (>= (string-find (at zero-fail 1) \"did not converge\" 0) 0)) (cat mode \" zero-fuel fails closed\"))"
+      "    (xa-k1t-check-stale-same work mode fn-irs names entry trap fuel clean-bytes '(\"pad32\" \"double32\" \"dirty\" \"raw\"))"
+      "    t))"
+      ""
+      ";; Checks that every stale-pad contamination converges to the exact same ELF bytes as clean wrap32."
+      "(def xa-k1t-check-stale-same (work mode fn-irs names entry trap fuel want-bytes kinds) !fs-rw"
+      "  (if (null kinds)"
+      "    t"
+      "    (let* ((k (car kinds))"
+      "           (c-irs (xa-k1t-corrupt-irs fn-irs k nil))"
+      "           (c-core (xa-os-kvm-emit-core64 c-irs names entry trap fuel))"
+      "           (out (cat work \"/stale_\" mode \"_\" k \".elf\")))"
+      "      (xa-write-elf-raw out (cons (nth 1 c-core) (car c-core)))"
+      "      (xa-k1t-chk (equal (read-file out) want-bytes) (cat mode \" stale=\" k \" byte identity\"))"
+      "      (xa-k1t-check-stale-same work mode fn-irs names entry trap fuel want-bytes (cdr kinds)))))"
+      ""
+      ";; Verifies convergence across all three align64 modes and all 9 emit modes plus default and kmd emit."
+      "(def xa-k1t-run-all (work) (!fs-rw !exec !try)"
+      "  (xa-k1t-run-unit)"
+      "  (xa-k1t-check-mode64 work \"plain-align64\")"
+      "  (xa-k1t-check-mode64 work \"inline-align64\")"
+      "  (xa-k1t-check-mode64 work \"inline-opt-align64\")"
+      "  (xa-k1t-check-modes work '(\"plain\" \"plain-align\" \"plain-align64\" \"inline\" \"inline-align\" \"inline-align64\" \"inline-opt\" \"inline-opt-align\" \"inline-opt-align64\"))"
+      "  (xa-k1t-chk (equal (xa-os-kvm-emit (cat work \"/def.elf\") (cat work \"/def.off\")) \"ok\") \"default emit\")"
+      "  (xa-k1t-chk (equal (read-file (cat work \"/def.elf\")) (read-file (cat work \"/m_inline-opt-align64.elf\"))) \"default matches inline-opt-align64\")"
+      "  (xa-k1t-chk (equal (xa-os-kmd-emit (cat work \"/kmd.elf\") (cat work \"/kmd.off\") \"inline-opt-align\") \"ok\") \"kmd emit compat\")"
+      "  \"ok\")"
+      ""
+      ";; Exercises each emit mode and checks ELF magic plus alignment invariants in its offsets table."
+      "(def xa-k1t-check-modes (work modes) (!fs-rw !exec !try)"
+      "  (if (null modes)"
+      "    t"
+      "    (let* ((mode (car modes))"
+      "           (elf (cat work \"/m_\" mode \".elf\"))"
+      "           (off (cat work \"/m_\" mode \".off\"))"
+      "           (r (xa-os-kvm-emit-mode elf off mode))"
+      "           (bytes (read-file elf)))"
+      "      (xa-k1t-chk (equal r \"ok\") (cat \"emit mode \" mode))"
+      "      (xa-k1t-chk (and (> (len bytes) 192) (= (at bytes 0) 127) (= (at bytes 1) 69) (= (at bytes 2) 76) (= (at bytes 3) 70)) (cat \"ELF magic \" mode))"
+      "      (xa-k1t-check-modes work (cdr modes)))))")
+    "\n"))
+
+;; Assembles the complete K1 test payload appended after kvm_os_kernels.aln.
+(def- k1-test-payload () -> str
+  (cat (k1-unit-payload) "\n\n" (k1-converge-payload)))
+
+;; Builds the pure-Alien finite synthetic stdout/stderr producer used for run-vmm lifecycle tests.
+(def- producer-src () -> str
+  (string-join
+    (list
+      "(import str :as s)"
+      ""
+      ";; Writes `n` copies of `chunk` to stdout."
+      "(def- write-rep ((chunk str) (n i64)) -> nil !io"
+      "  (if (<= n 0) nil (progn (write-stdout chunk) (write-rep chunk (- n 1)))))"
+      ""
+      ";; Finite synthetic stdout/stderr producer modes for run-vmm lifecycle regression."
+      "(def xa-cli-main () -> i64 (!io !fs)"
+      "  (let* ((args (cdr (sys-argv)))"
+      "         (mode (if (pairp args) (car args) \"\"))"
+      "         (arg1 (if (and (pairp args) (pairp (cdr args))) (cadr args) \"\"))"
+      "         (blk64 (s/repeat \"A\" 65536)))"
+      "    (cond"
+      "      ((equal mode \"ok\")"
+      "       (print-err \"LIVE_STDERR_OK\")"
+      "       (write-stdout \"META tsc_khz 2400000\\nMETA host_tsc_khz 2400000\\nSAMPLE guest cr3_pcid_ipc aos_pcid 0 100 2 5000 2000 0xabc\\n\")"
+      "       (if (fx> (len arg1) 0) (write-file arg1 \"done\"))"
+      "       0)"
+      "      ((equal mode \"fail-partial\")"
+      "       (print-err \"LIVE_STDERR_FAIL\")"
+      "       (write-stdout \"META tsc_khz 2400000\\nSAMPLE bad_only_two\\n\")"
+      "       7)"
+      "      ((equal mode \"big-line\")"
+      "       (print-err \"LIVE_STDERR_BIGLINE\")"
+      "       ;; 17 MiB single line triggers proc-read-line >16 MiB poison, then 1 MiB more stdout tests pipe drain."
+      "       (write-rep blk64 272)"
+      "       (write-stdout \"\\n\")"
+      "       (write-rep (cat (s/repeat \"B\" 4095) \"\\n\") 256)"
+      "       (if (fx> (len arg1) 0) (write-file arg1 \"done\"))"
+      "       0)"
+      "      ((equal mode \"multi-mb\")"
+      "       (print-err \"LIVE_STDERR_MULTIMB\")"
+      "       (write-stdout \"FIRST_LINE\\n\")"
+      "       (write-rep (cat (s/repeat \"C\" 4095) \"\\n\") 512)"
+      "       (if (fx> (len arg1) 0) (write-file arg1 \"done\"))"
+      "       0)"
+      "      ((equal mode \"fast-err\")"
+      "       (write-rep (cat (s/repeat \"D\" 4095) \"\\n\") 32)"
+      "       3)"
+      "      (t 2))))")
+    "\n"))
+
+;; Builds the run-vmm lifecycle harness appended directly after bench/alien_os/run_kvm_md_bench.aln's own run-vmm.
+(def- run-vmm-test-payload () -> str
+  (string-join
+    (list
+      ";; Assert helper for the run-vmm lifecycle driver."
+      "(def- rvt-chk ((ok bool) (msg str)) -> bool"
+      "  (if ok t (error (cat \"run-vmm FAIL: \" msg))))"
+      ""
+      ";; True when `hay` contains `needle`."
+      "(def- rvt-has-p ((hay any) (needle str)) -> bool"
+      "  (and (stringp hay) (fx>= (string-find hay needle 0) 0)))"
+      ""
+      ";; Count open file descriptors in /proc/self/fd."
+      "(def- rvt-fd-count () -> i64 !fs-ro"
+      "  (length (sys-readdir \"/proc/self/fd\")))"
+      ""
+      ";; Exercise early xa-try abort before EOF with a finite 2 MiB stdout producer to verify proc-wait drains."
+      "(def- rvt-early-abort ((prod str) (sentinel str)) -> bool (!fs-ro !exec !try)"
+      "  (let* ((timeout (or (sh/sys-which \"timeout\") (error \"timeout not found\")))"
+      "         (h (proc-spawn (list timeout \"-k\" \"2\" \"--\" \"60\" prod \"multi-mb\" sentinel)))"
+      "         (res (xa-try (lambda () -> str"
+      "                        (proc-write h nil)"
+      "                        (let ((first (proc-read-line h)))"
+      "                          (if (equal first \"FIRST_LINE\") (error \"synthetic-mid-read-abort\") first)))))"
+      "         (rc (proc-wait h)))"
+      "    (rvt-chk (and (eq (at res 0) 'err) (rvt-has-p (at res 1) \"synthetic-mid-read-abort\")) \"early abort caught\")"
+      "    (rvt-chk (fx= rc 0) (cat \"proc-wait drained 2 MiB producer cleanly, rc=\" (str rc)))"
+      "    (rvt-chk (equal (read-file sentinel) \"done\") \"2 MiB producer finished writing before exit\")"
+      "    t))"
+      ""
+      ";; Runs `n` (> 64) mixed normal, non-zero, and early-abort cycles to rule out rt_proc_tab slot or fd leaks."
+      "(def- rvt-slot-loop ((prod str) (work str) (i i64) (n i64)) -> bool (!fs-ro !exec !try)"
+      "  (if (>= i n)"
+      "    t"
+      "    (let ((m (mod i 3)))"
+      "      (cond"
+      "        ((fx= m 0)"
+      "         (let ((p (run-vmm (list prod \"ok\") (make-parsed (map) nil nil (map)))))"
+      "           (rvt-chk (equal (get-or (Parsed-meta p) \"tsc_khz\" \"\") \"2400000\") \"slot ok parse\")))"
+      "        ((fx= m 1)"
+      "         (let ((e (xa-try (lambda () (run-vmm (list prod \"fast-err\") (make-parsed (map) nil nil (map)))))))"
+      "           (rvt-chk (and (eq (at e 0) 'err) (rvt-has-p (at e 1) \"exited 3\")) \"slot fast-err\")))"
+      "        (t"
+      "         (let* ((timeout (or (sh/sys-which \"timeout\") (error \"timeout not found\")))"
+      "                (h (proc-spawn (list timeout \"-k\" \"2\" \"--\" \"60\" prod \"fast-err\")))"
+      "                (r (xa-try (lambda () -> nil (proc-write h nil) (proc-read-line h) (error \"abort-128k\"))))"
+      "                (rc (proc-wait h)))"
+      "           (rvt-chk (and (eq (at r 0) 'err) (fx= rc 3)) \"slot early-abort drain 128k\"))))"
+      "      (rvt-slot-loop prod work (+ i 1) n))))"
+      ""
+      ";; Runs all run-vmm lifecycle scenarios against the real run-vmm from run_kvm_md_bench.aln."
+      "(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)"
+      "  (let* ((args (cdr (sys-argv)))"
+      "         (prod (car args))"
+      "         (work (cadr args))"
+      "         (fd0 (rvt-fd-count))"
+      "         (s-ok (cat work \"/sent_ok.txt\"))"
+      "         (s-big (cat work \"/sent_big.txt\"))"
+      "         (s-mb (cat work \"/sent_mb.txt\"))"
+      "         (p-ok (run-vmm (list prod \"ok\" s-ok) (make-parsed (map) nil nil (map))))"
+      "         (e-fail (xa-try (lambda () (run-vmm (list prod \"fail-partial\") (make-parsed (map) nil nil (map))))))"
+      "         (e-big (xa-try (lambda () (run-vmm (list prod \"big-line\" s-big) (make-parsed (map) nil nil (map)))))))"
+      "    (rvt-chk (equal (get-or (Parsed-meta p-ok) \"tsc_khz\" \"\") \"2400000\") \"ok meta parsed\")"
+      "    (rvt-chk (= (length (Parsed-keys p-ok)) 1) \"ok sample parsed\")"
+      "    (rvt-chk (equal (read-file s-ok) \"done\") \"ok sentinel\")"
+      "    (rvt-chk (and (eq (at e-fail 0) 'err) (rvt-has-p (at e-fail 1) \"exited 7\")) \"non-zero exit rejected without parsing partial stdout\")"
+      "    (rvt-chk (and (eq (at e-big 0) 'err) (rvt-has-p (at e-big 1) \"KVM multi-domain output:\") (rvt-has-p (at e-big 1) \"16 MiB\")) \"17 MiB line overflow caught\")"
+      "    (rvt-chk (equal (read-file s-big) \"done\") \"big-line producer finished draining >1 MiB trailing stdout\")"
+      "    (rvt-early-abort prod s-mb)"
+      "    (rvt-slot-loop prod work 0 70)"
+      "    (let ((fd1 (rvt-fd-count)))"
+      "      (rvt-chk (fx= fd0 fd1) (cat \"fd count leaked: before=\" (str fd0) \" after=\" (str fd1))))"
+      "    (print \"RUN_VMM_LIFECYCLE_OK\")"
+      "    0))")
+    "\n"))
+
+;; Parses one offsets.txt file and checks that every routine offset satisfies `off mod align == 0`.
+(def- check-offsets-align ((path str) (align i64)) -> bool !fs-ro
+  (let ((lines (s/split-lines (read-file path))))
+    (check-offsets-loop lines align 0)))
+
+;; Walks offset lines `name offset`, ignoring `end`, verifying modulo alignment and routine count.
+(def- check-offsets-loop ((lines (list str)) (align i64) (cnt i64)) -> bool
+  (if (null lines)
+    (check (fx>= cnt 15) (cat "expected >= 15 routines, got " (str cnt)))
+    (let ((w (s/split-ws (car lines))))
+      (cond
+        ((null w) (check-offsets-loop (cdr lines) align cnt))
+        ((equal (car w) "end") (check-offsets-loop (cdr lines) align cnt))
+        (t
+         (let ((off (s/parse-uint (cadr w))))
+           (check (and (not (null off)) (fx= (mod off align) 0))
+                  (cat "routine " (car w) " offset " (str off) " not aligned to " (str align)))
+           (check-offsets-loop (cdr lines) align (fx+ cnt 1))))))))
+
+;; Runs the K1 pad64, IR legality, convergence, and 9-mode emit regression.
+(def- run-k1-suite ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/k1_driver.aln"))
+         (bin (cat work "/k1_driver"))
+         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                                       (read-file "bench/alien_os/kvm_md/kvm_md_kernels.aln") "\n"
+                                       (k1-test-payload) "\n")))
+         (_ (write-file src combined))
+         (br (sh/exec-timeout 600 nil
+               (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                     "--aln-file-arg" src "--out-elf" bin) "")))
+    (check (fx= (at br 0) 0) (cat "compile k1_driver: " (at br 1) (at br 2)))
+    (let ((rr (sh/exec-timeout 300 nil (list bin "--call" "xa-k1t-run-all" "--args" (str (list work))) "")))
+      (check (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "\"ok\""))
+             (cat "xa-k1t-run-all failed: " (at rr 1) (at rr 2))))
+    (check-offsets-align (cat work "/m_plain-align64.off") 64)
+    (check-offsets-align (cat work "/m_inline-align64.off") 64)
+    (check-offsets-align (cat work "/m_inline-opt-align64.off") 64)
+    (check-offsets-align (cat work "/def.off") 64)
+    (check-offsets-align (cat work "/m_plain-align.off") 16)
+    (check-offsets-align (cat work "/m_inline-align.off") 16)
+    (check-offsets-align (cat work "/m_inline-opt-align.off") 16)
+    (check-offsets-align (cat work "/m_plain.off") 1)
+    (check-offsets-align (cat work "/m_inline.off") 1)
+    (check-offsets-align (cat work "/m_inline-opt.off") 1)
+    (check-offsets-align (cat work "/kmd.off") 16)
+    t))
+
+;; Strips line 1 shebang (if present) and renames xa-cli-main so the test harness can invoke run-vmm directly.
+(def- adapt-run-kvm-md-src ((raw str)) -> str
+  (let* ((nl (bytes-find-byte raw 0 10))
+         (body (if (and (s/starts-with raw "#!") (fx>= nl 0)) (sub raw (fx+ nl 1) (len raw)) raw))
+         (renamed (s/replace-all body "(def xa-cli-main ()" "(def- orig-xa-cli-main ()")))
+    (check (not (equal body renamed)) "failed to locate xa-cli-main in bench/alien_os/run_kvm_md_bench.aln")
+    renamed))
+
+;; Runs the run-vmm lifecycle regression against bench/alien_os/run_kvm_md_bench.aln's own run-vmm.
+(def- run-vmm-suite ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((prod-src (cat work "/producer.aln"))
+         (prod-bin (cat work "/producer"))
+         (drv-src (cat work "/run_vmm_drv.aln"))
+         (drv-bin (cat work "/run_vmm_drv"))
+         (_ (write-file prod-src (producer-src)))
+         (pbr (sh/exec-timeout 300 nil
+                (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" prod-src "--out-elf" prod-bin) ""))
+         (_ (check (fx= (at pbr 0) 0) (cat "compile producer: " (at pbr 1) (at pbr 2))))
+         (adapted (cat (adapt-run-kvm-md-src (read-file "bench/alien_os/run_kvm_md_bench.aln"))
+                       "\n" (run-vmm-test-payload) "\n"))
+         (_ (write-file drv-src adapted))
+         (dbr (sh/exec-timeout 300 nil
+                (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" drv-src "--out-elf" drv-bin) ""))
+         (_ (check (fx= (at dbr 0) 0) (cat "compile run_vmm_drv: " (at dbr 1) (at dbr 2))))
+         (rr (sh/exec-timeout 180 nil (list drv-bin prod-bin work) "")))
+    (check (fx= (at rr 0) 0) (cat "run_vmm_drv failed: stdout=" (at rr 1) " stderr=" (at rr 2)))
+    (check (contains-p (at rr 1) "RUN_VMM_LIFECYCLE_OK") (cat "missing OK marker: " (at rr 1)))
+    (check (contains-p (at rr 2) "LIVE_STDERR_OK") "live stderr missing on ok path")
+    (check (contains-p (at rr 2) "LIVE_STDERR_FAIL") "live stderr missing on non-zero exit path")
+    (check (contains-p (at rr 2) "LIVE_STDERR_BIGLINE") "live stderr missing on >16 MiB line overflow path")
+    (check (contains-p (at rr 2) "LIVE_STDERR_MULTIMB") "live stderr missing on early-abort drain path")
+    t))
+
+;; Preflights required binaries and runs both the K1 pad64 and KVM-MD run-vmm regressions.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (own (null args))
+         (work (if own (sh/mktemp-dir "kvm-pad64-run-vmm") (car args))))
+    (cond
+      ((null (sh/sys-which "timeout")) (print "[SKIP] kvm_pad64_run_vmm_test: timeout not found") 0)
+      ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] kvm_pad64_run_vmm_test: build/alien-compiler not found") 0)
+      ((not (sh/exec-p "./build/alien")) (print "[SKIP] kvm_pad64_run_vmm_test: build/alien not found") 0)
+      ((or (null work) (not (sh/mkdir-p work))) (print-err "FAIL: cannot create work dir") 1)
+      (t
+       (let* ((wabs (sh/realpath work))
+              (res (xa-try (lambda () -> bool (and (run-k1-suite wabs) (run-vmm-suite wabs))))))
+         (if own (sh/rm-rf wabs))
+         (if (eq (at res 0) 'ok)
+           (progn (print "[PASS] kvm_pad64_run_vmm_test: pad64-step/align64/modes + run-vmm lifecycle ok") 0)
+           (progn (print-err (str (at res 1))) 1)))))))

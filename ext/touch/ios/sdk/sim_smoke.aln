@@ -1,0 +1,240 @@
+#!/usr/bin/env alien-run
+;;; Compile on Linux with --target aarch64-apple-darwin, then run at the repo
+;;; root on a Mac with Xcode and coreutils (gtimeout or timeout on PATH).
+(import sh :as sh)
+(import str :as strings)
+(import sjson :as json)
+
+(struct Tools (xcrun str) (timeout-bin str) (sdk str) (target str) (clang str) (swift str) (out str))
+
+;; Report an unavailable prerequisite as a skip, never as success.
+(def- need ((name str)) -> str (!exec !fs-ro)
+  (let ((path (sh/which name)))
+    (if path path
+      (error (cat "[SKIP] iOS Simulator smoke: " name " not found")))))
+
+;; Preserve tool diagnostics and fail early rather than consuming partial output.
+(def- checked ((argv (list str))) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0)
+      (strings/trim (at r 1))
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Bound each long command, leaving the Alien launcher alive to clean up.
+(def- timed-command ((tbin str) (seconds str) (argv (list str))) -> (list str)
+  (append (list tbin "-k" "2" seconds) argv))
+
+;; Run simctl on a selected device, never the implicit `booted` alias.
+(def- sim ((ctx Tools) (seconds str) (argv (list str))) -> str !exec
+  (checked (timed-command (Tools-timeout-bin ctx) seconds
+             (append (list (Tools-xcrun ctx) "simctl") argv))))
+
+;; Use a fresh run directory for bundle IDs, temp files, module cache and logs.
+(def- prepare ((output str)) -> Tools (!exec !fs-ro !io)
+  (let* ((xcrun (need "xcrun"))
+         (tbin (or (sh/which "gtimeout") (need "timeout")))
+         (prefix (list xcrun "--sdk" "iphonesimulator"))
+         (sdk (checked (timed-command tbin "30" (append prefix (list "--show-sdk-path")))))
+         (swift (checked (timed-command tbin "30" (append prefix (list "--find" "swiftc")))))
+         (clang (checked (timed-command tbin "30" (append prefix (list "--find" "clang")))))
+         (arch (checked (list "/usr/bin/uname" "-m")))
+         (_ (if (not (or (equal arch "arm64") (equal arch "x86_64")))
+              (error (cat "unsupported simulator host architecture: " arch)) nil))
+         (absolute (if (strings/starts-with output "/") output
+                     (cat (checked (list "/bin/pwd" "-P")) "/" output)))
+         (_ (checked (list "/bin/mkdir" "-p" absolute)))
+         (out (checked (list "/usr/bin/mktemp" "-d" (cat absolute "/smoke.XXXXXXXX")))))
+    (print (cat "Simulator artifacts: " out))
+    (make-Tools xcrun tbin sdk (cat arch "-apple-ios17.0-simulator") clang swift out)))
+
+;; Point subprocess caches and the executable's link SDK at this run.
+(def- compiler-env ((ctx Tools)) -> (list str)
+  (list "/usr/bin/env" (cat "SDKROOT=" (Tools-sdk ctx)) (cat "TMPDIR=" (Tools-out ctx))))
+
+;; Time a full Swift compilation. Only the SDK module cache is reused.
+(def- swift-build ((ctx Tools) (bin str)) -> bool (!io !exec)
+  (let* ((cmd (timed-command (Tools-timeout-bin ctx) "180"
+                (append (compiler-env ctx)
+                  (list (Tools-swift ctx) "-parse-as-library" "-module-name" "PulseFeedComparator"
+                        "-O" "-warnings-as-errors" "-target" (Tools-target ctx) "-sdk" (Tools-sdk ctx)
+                        "-module-cache-path" (cat (Tools-out ctx) "/SwiftModules") "-o" bin
+                        "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift"))))
+         (start (sys-time-ns))
+         (_ (checked cmd))
+         (warm (sys-time-ns)))
+    (print (cat "{\"impl\":\"swiftui\",\"stage\":\"cold\",\"ns\":" (str (- warm start)) "}"))
+    (let* ((start2 (sys-time-ns))
+           (_ (checked cmd)))
+      (print (cat "{\"impl\":\"swiftui\",\"stage\":\"warm_module_cache\",\"ns\":"
+                  (str (- (sys-time-ns) start2)) "}")))
+    t))
+
+;; Link the real SDK host, never the Linux stub. Exercise the release link too.
+(def- uikit-build ((ctx Tools) (bin str) (release bool)) -> str !exec
+  (let ((src (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                   "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                   "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                   "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                   "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                   "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m"
+                   "ext/touch/ios/sdk/main.m")))
+    (checked (timed-command (Tools-timeout-bin ctx) "180"
+      (append (compiler-env ctx)
+        (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
+              "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-fobjc-arc" "-Iext/touch/core"
+              "-framework" "UIKit" "-framework" "Foundation" "-framework" "QuartzCore" "-framework" "CoreGraphics"
+              "-o" bin)
+        src (if release (list "-DALIEN_TOUCH_RELEASE")
+              (list "-DALIEN_TOUCH_SIM_SMOKE" "ext/touch/ios/sdk/SimProjectionChecks.m")))))))
+
+;; Stamp a unique app identity before signing; never modify checked-in plists.
+(def- sign-app ((ctx Tools) (dir str) (plist str) (executable str) (id str)) -> str (!exec !fs-ro)
+  (let ((dest (cat dir "/Info.plist"))
+        (plutil (need "plutil"))
+        (codesign (need "codesign")))
+    (checked (list "/bin/cp" plist dest))
+    (checked (list plutil "-replace" "CFBundleExecutable" "-string" executable dest))
+    (checked (list plutil "-replace" "CFBundleIdentifier" "-string" id dest))
+    (checked (timed-command (Tools-timeout-bin ctx) "30" (list codesign "--force" "--sign" "-" dir)))))
+
+;; Find the exact UDID in an available runtime before making simulator changes.
+(def- find-state ((udid str) (devices (vec any)) (i i64)) -> (? str)
+  (if (>= i (len devices)) nil
+    (let ((device (at devices i)))
+      (if (and (equal (json/jget-str device "udid" "") udid)
+               (json/jget-bool device "isAvailable" nil))
+        (json/jget-str device "state" "")
+        (find-state udid devices (+ i 1))))))
+
+;; Search all runtimes since the device slot has no fixed runtime name.
+(def- runtime-state ((udid str) (devices (map str any)) (keys (list str))) -> (? str)
+  (if (null keys) nil
+    (let ((rows (get devices (car keys))))
+      (or (if (vecp rows) (find-state udid rows 0) nil)
+          (runtime-state udid devices (cdr keys))))))
+
+;; Return an observed state or fail without guessing from formatted simctl text.
+(def- simulator-state ((ctx Tools) (udid str)) -> str !exec
+  (let* ((r (json/decode (sim ctx "30" (list "list" "devices" "-j"))))
+         (devices (json/jget-map (cdr r) "devices" nil)))
+    (or (if (mapp devices) (runtime-state udid devices (map-keys devices)) nil)
+        (error (cat "simulator is not available: " udid)))))
+
+;; Accept only an atomic report with first-window evidence and actual scroll work.
+(def- await-report ((path str) (attempts i64)) -> str (!fs-ro !exec !try)
+  (let ((report (sh/read-file-or path "")))
+    (if (equal report "")
+      (if (> attempts 0)
+        (progn (checked (list "/bin/sleep" "1")) (await-report path (- attempts 1)))
+        (error (cat "timed out waiting for first window and scroll report: " path)))
+      (let* ((r (json/decode report))
+             (turns (json/jget-int (cdr r) "accepted_scroll_turns" 0)))
+        (if (and (eq (car r) 'ok) (json/jget-bool (cdr r) "first_window_ready" nil)
+                 (numberp turns) (not (f64p turns)) (> turns 0))
+          (strings/trim report)
+          (error (cat "invalid simulator report: " report)))))))
+
+;; Launch with a unique bundle ID and check its own sandbox, not old log lines.
+(def- launch-app ((ctx Tools) (udid str) (id str) (label str)) -> i64 (!io !exec !fs-ro !try)
+  (sim ctx "30" (list "launch" udid id "--sim-smoke"))
+  (let* ((container (sim ctx "30" (list "get_app_container" udid id "data")))
+         (report (await-report (cat container "/Documents/sim-smoke.json") 30)))
+    (print (cat label ": " report))
+    (sim ctx "30" (list "io" udid "screenshot" (cat (Tools-out ctx) "/" label ".png")))
+    0))
+
+;; Uninstall our app even if launch, readiness, or screenshot fails.
+(def- run-app ((ctx Tools) (udid str) (dir str) (id str) (label str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((run (xa-try (lambda () -> i64
+                        (sim ctx "60" (list "install" udid dir))
+                        (launch-app ctx udid id label))))
+         (cleanup (xa-try (lambda () -> str (sim ctx "30" (list "uninstall" udid id))))))
+    (if (not (eq (at cleanup 0) 'ok)) (print (str (at cleanup 1))) nil)
+    (cond
+      ((not (eq (at run 0) 'ok)) (error (at run 1)))
+      ((eq (at cleanup 0) 'ok) 0)
+      (t (error "simulator app cleanup failed")))))
+
+;; Restore Shutdown only if it was the initial state. Never shut down a device
+;; that was already booted, and never erase a simulator or uninstall other IDs.
+(def- run-live ((ctx Tools) (udid str) (uikit str) (swift str) (id str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((initial (simulator-state ctx udid))
+         (boot (equal initial "Shutdown")))
+    (if (not (or boot (equal initial "Booted")))
+      (error (cat "simulator is transitioning: " initial)) nil)
+    ;; Claim the boot only when simctl succeeds. Another runner can win the
+    ;; race between observing Shutdown and issuing the boot command.
+    (if boot (sim ctx "60" (list "boot" udid)) "")
+    (let* ((run (xa-try (lambda () -> i64
+                          (sim ctx "180" (list "bootstatus" udid))
+                          (run-app ctx udid uikit (cat id ".uikit") "UIKit")
+                          (run-app ctx udid swift (cat id ".swiftui") "SwiftUI"))))
+           (cleanup (xa-try (lambda () -> str
+                              (if (and boot (not (equal (simulator-state ctx udid) "Shutdown")))
+                                (sim ctx "60" (list "shutdown" udid)) "")))))
+      (if (not (eq (at cleanup 0) 'ok)) (print (str (at cleanup 1))) nil)
+      (cond
+        ((not (eq (at run 0) 'ok)) (error (at run 1)))
+        ((eq (at cleanup 0) 'ok) 0)
+        (t (error "simulator boot-state cleanup failed"))))))
+
+;; Shield the simulator mutation phase from ordinary launcher cancellation.
+;; This shell adapter only sets signal dispositions and redirects output. The
+;; child Alien runner owns the mutations, deadlines, and cleanup.
+(def- guarded-live ((ctx Tools) (udid str) (id str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((log (cat (Tools-out ctx) "/simulator.log"))
+         (r (sh/exec-cmd
+              (list "/bin/sh" "-c" "trap '' HUP INT TERM; log=$1; shift; exec \"$@\" >\"$log\" 2>&1"
+                    "sim-smoke" log (car (sys-argv)) "--live-worker"
+                    (Tools-xcrun ctx) (Tools-timeout-bin ctx) (Tools-out ctx) udid id)
+              "")))
+    (print (strings/trim (sh/read-file-or log (at r 2))))
+    (if (= (at r 0) 0) 0 (error (cat "simulator worker failed; see " log)))))
+
+;; Enter the bounded, signal-shielded mutation phase using the signed apps.
+(def- live-worker ((args (list str))) -> i64 (!io !exec !fs-ro !try)
+  (let* ((out (nth 3 args))
+         (ctx (make-Tools (nth 1 args) (nth 2 args) "" "" "" "" out)))
+    (run-live ctx (nth 4 args) (cat out "/UIKit.app") (cat out "/SwiftUI.app") (nth 5 args))))
+
+;; Build and sign both arms before touching the simulator, and check release symbols.
+(def- smoke ((udid str) (fixture str) (out str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((ctx (prepare out))
+         (_ (need "codesign"))
+         (_ (need "plutil"))
+         (_ (checked (list "/bin/test" "-s" fixture)))
+         (_ (simulator-state ctx udid))
+         (root (Tools-out ctx))
+         (id (cat "org.alien.touch." (sh/basename root)))
+         (uikit (cat root "/UIKit.app"))
+         (swift (cat root "/SwiftUI.app"))
+         (release (cat root "/AlienTouch-release")))
+    (checked (list "/bin/mkdir" uikit swift))
+    (uikit-build ctx release t)
+    (let ((syms (checked (timed-command (Tools-timeout-bin ctx) "30"
+                          (list (Tools-xcrun ctx) "nm" release)))))
+      (if (or (strings/contains syms "am_reload_") (strings/contains syms "hot_reload"))
+        (error "release executable contains hot-reload symbols") nil))
+    (uikit-build ctx (cat uikit "/AlienTouch") nil)
+    (checked (list "/bin/cp" fixture (cat uikit "/pulse_feed.ambc")))
+    (swift-build ctx (cat swift "/PulseFeedApp"))
+    (sign-app ctx uikit "ext/touch/ios/sdk/Info.plist" "AlienTouch" (cat id ".uikit"))
+    (sign-app ctx swift "bench/touch/comparators/ios-swiftui/Info.plist" "PulseFeedApp" (cat id ".swiftui"))
+    (guarded-live ctx udid id)
+    (print "[PASS] both first windows accepted scroll turns; release contains no hot-reload symbols")
+    0))
+
+;; Select the isolated simulator smoke or the build-only SwiftUI measurement.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+  (let* ((args (cdr (sys-argv)))
+         (run (xa-try (lambda () -> i64
+              (cond
+                ((and (= (length args) 6) (equal (car args) "--live-worker"))
+                 (live-worker args))
+                ((and (= (length args) 2) (equal (car args) "--swift-build-only"))
+                 (let ((ctx (prepare (nth 1 args))))
+                   (swift-build ctx (cat (Tools-out ctx) "/PulseFeedApp")) 0))
+                ((= (length args) 3) (smoke (car args) (nth 1 args) (nth 2 args)))
+                (t (print "usage: sim_smoke <sim-udid> <pulse_feed.ambc> <out-dir> | --swift-build-only <out-dir>") 2))))))
+    (if (eq (at run 0) 'ok) (at run 1)
+      (progn (print (str (at run 1))) 1))))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+(def main ()
+  (let (((m (!map str i64)) (map)))
+    (map-len (map-put m 99 1))))

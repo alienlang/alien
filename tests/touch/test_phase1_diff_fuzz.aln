@@ -1,0 +1,230 @@
+;;; Phase 1 kernel differential replay. See test_phase1_diff_fuzz_c.c for the
+;;; corpus format and build/run commands. Only the shell reads or prints files.
+;;; Cases 520 and above replay under AM_PROFILE_UI_V1, all earlier ones under LEGACY_V1.
+
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
+(import touch.codec :as cod)
+(import result :as res)
+
+;; Decode one signed fixture word, rejecting truncated input.
+(def- word ((input str) (pos i64)) -> i64
+  (if (> (+ pos 4) (len input))
+    (error "truncated differential fixture word")
+    (let ((u (bytes-u32-at input pos)))
+      (if (>= u 2147483648) (- u 4294967296) u))))
+
+;; Bound fixture counts before consuming their records.
+(def- count-at ((input str) (pos i64) (max i64)) -> i64
+  (let ((n (word input pos)))
+    (if (or (< n 0) (> n max)) (error "invalid fixture count") n)))
+
+;; Consume a length-delimited string without treating embedded NUL as a terminator.
+(def- read-text ((input str) (pos i64)) -> (pair str i64)
+  (let* ((n (count-at input pos 65535))
+         (end (+ pos 4 n)))
+    (if (> end (len input))
+      (error "truncated differential fixture string")
+      (cons (sub input (+ pos 4) end) end))))
+
+;; Translate the replay style ABI's field order and inherit sentinel to Alien.
+(def- read-style ((input str) (pos i64)) -> ui/Style
+  (let ((self (word input (+ pos 64))))
+    (ui/make-style (word input pos) (word input (+ pos 4))
+                   (word input (+ pos 8)) (word input (+ pos 16))
+                   (word input (+ pos 12)) (word input (+ pos 20))
+                   (word input (+ pos 44)) (word input (+ pos 48))
+                   (word input (+ pos 52)) (word input (+ pos 40))
+                   (word input (+ pos 24)) (word input (+ pos 28))
+                   (word input (+ pos 32)) (word input (+ pos 36))
+                   (word input (+ pos 56)) (word input (+ pos 60))
+                   (if (= self 255) -1 self))))
+
+;; Replay scalar properties exactly as generated, including explicit defaults.
+(def- read-scalars ((input str) (pos i64) (n i64) (acc (list ui/PropI32))) -> (pair (list ui/PropI32) i64)
+  (if (= n 0)
+    (cons (reverse acc) pos)
+    (read-scalars input (+ pos 8) (- n 1)
+                  (cons (ui/make-propi32 (word input pos) (word input (+ pos 4))) acc))))
+
+;; Replay string props without normalizing values or synthesizing defaults.
+(def- read-strings ((input str) (pos i64) (n i64) (acc (list ui/PropStr))) -> (pair (list ui/PropStr) i64)
+  (if (= n 0)
+    (cons (reverse acc) pos)
+    (let ((txt (read-text input (+ pos 4))))
+      (read-strings input (cdr txt) (- n 1)
+                    (cons (ui/make-propstr (word input pos) (car txt)) acc)))))
+
+;; Replay event bindings; absence from this list allows the kernel to unbind.
+(def- read-binds ((input str) (pos i64) (n i64) (acc (list ui/EventBind))) -> (pair (list ui/EventBind) i64)
+  (if (= n 0)
+    (cons (reverse acc) pos)
+    (read-binds input (+ pos 8) (- n 1)
+                (cons (ui/make-eventbind (word input pos) (word input (+ pos 4))) acc))))
+
+;; Construct a VNode directly from replay data, preserving all props and style.
+(def- read-node ((input str) (pos i64) (depth i64)) -> (pair ui/VNode i64)
+  (if (>= depth (p/AM-MAX-TREE-DEPTH))
+    (error "differential fixture tree too deep")
+    (let* ((kind (word input pos))
+           (key (word input (+ pos 4)))
+           (st (read-style input (+ pos 8)))
+           (extra (+ pos 76))
+           (is-list (= kind (p/AM-VIEW-LAZY-LIST)))
+           (is-scroll (= kind (p/AM-VIEW-SCROLL-VIEW)))
+           (ls (if is-list
+                 (res/Some (ui/make-lazyspec (word input extra) (word input (+ extra 4))
+                                            (word input (+ extra 8)) (word input (+ extra 12))
+                                            (word input (+ extra 16)) (word input (+ extra 20))
+                                            (word input (+ extra 24))))
+                 (res/None)))
+           (ss (if is-scroll
+                 (res/Some (ui/make-scrollspec (word input extra) (word input (+ extra 4))))
+                 (res/None)))
+           (q (+ extra (cond (is-list 28) (is-scroll 8) (t 0))))
+           (ni (count-at input q 64))
+           (pi (read-scalars input (+ q 4) ni nil))
+           (ps (read-strings input (+ (cdr pi) 4) (count-at input (cdr pi) (- 64 ni)) nil))
+           (bs (read-binds input (+ (cdr ps) 4) (count-at input (cdr ps) 16) nil))
+           (cs (read-children input (+ (cdr bs) 4) (count-at input (cdr bs) 16) (+ depth 1) nil)))
+      (cons (ui/make-vnode kind key st (car pi) (car ps) (car bs) (car cs) ls ss) (cdr cs)))))
+
+;; Consume child subtrees in DOM order and return the next unread offset.
+(def- read-children ((input str) (pos i64) (n i64) (depth i64) (acc (list ui/VNode))) -> (pair (list ui/VNode) i64)
+  (if (= n 0)
+    (cons (reverse acc) pos)
+    (let ((node (read-node input pos depth)))
+      (read-children input (cdr node) (- n 1) depth (cons (car node) acc)))))
+
+;; Decode presentation entries in stack order before laying them out.
+(def- read-screens ((input str) (pos i64) (n i64) (acc (list ui/PresentEntry))) -> (pair (list ui/PresentEntry) i64)
+  (if (= n 0)
+    (cons (reverse acc) pos)
+    (let* ((title (read-text input (+ pos 8)))
+           (root (read-node input (cdr title) 0))
+           (e (ui/make-present-entry (word input pos) (car root) (word input (+ pos 4)) (car title))))
+      (read-screens input (cdr root) (- n 1) (cons e acc)))))
+
+;; Wrap by Unicode scalar count so mismatched assigned widths also change height.
+(def- measure-text ((txt str) (font-id i64) (weight i64) (font i64) (width-hint i64)) -> (pair i64 i64)
+  (let* ((n (cod/utf8-codepoints txt))
+         (cell (/ font 2))
+         (w (* n cell))
+         (line-h (/ (* font 5) 4)))
+    (if (or (= cell 0) (<= w width-hint))
+      (cons w line-h)
+      (let* ((cols (if (< width-hint cell) 1 (/ width-hint cell)))
+             (lines (/ (+ n (- cols 1)) cols)))
+        (cons width-hint (* lines line-h))))))
+
+;; Return the same empty row as the AOT callback; layout sets its key/frame.
+(def- render-row ((list-id i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (res/Ok (ui/v-box 0 (ui/default-style) nil)))
+
+;; Build layout state under profile from the last committed root plus the frame's host sample.
+;; The corpus places all scrolling nodes at the main root.
+(def- context ((profile i64) (snap rec/TreeSnapshot) (scale i64) (sample bool) (y i64) (velocity i64))
+  -> lay/LayoutCtx
+  (let* ((reset (= (rec/treesnapshot-view-epoch snap) 0))
+         (root (rec/treesnapshot-root snap))
+         (lists (match root
+                  ((res/None) nil)
+                  ((res/Some rn)
+                   (match (rec/mountednode-list-window rn)
+                     ((res/None) nil)
+                     ((res/Some lw)
+                      (list (lay/make-listscrollstate
+                              (lay/listwindowinfo-list-id lw)
+                              (if sample y (lay/listwindowinfo-restore-scroll-y-q4 lw))
+                              (if sample velocity 0)
+                              (lay/listwindowinfo-max-scroll lw)
+                              (lay/listwindowinfo-jump-seq lw)
+                              (lay/listwindowinfo-scroll-gen lw) nil)))))))
+         (scrolls (match root
+                    ((res/None) nil)
+                    ((res/Some rn)
+                     (match (rec/mountednode-scroll-info rn)
+                       ((res/None) nil)
+                       ((res/Some si)
+                        (list (lay/make-scrollviewstate
+                                (rec/mountednode-key rn)
+                                (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                (lay/scrollviewinfo-jump-seq si)))))))))
+    (lay/make-layoutctx scale reset measure-text (res/Some render-row) lists scrolls profile)))
+
+;; Return the wire profile a fixture case replays under (the C harness uses the same split).
+(def- case-profile ((id i64)) -> i64
+  (if (>= id 520) (p/AM-PROFILE-UI-V1) (p/AM-PROFILE-LEGACY-V1)))
+
+;; Lay out each presentation root with the main viewport width and its profile's logical height.
+(def- layout-screens ((profile i64) (screens (list ui/PresentEntry)) (w i64) (h i64) (ctx lay/LayoutCtx)
+                       (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result (list (tuple i64 lay/LayoutNode i64 str)) i64)
+  (if (null screens)
+    (res/Ok (reverse acc))
+    (let* ((entry (car screens))
+           (pk (ui/presententry-pres-kind entry)))
+      (match (lay/layout-tree (ui/presententry-root entry) w (lay/pres-root-h-q4 profile pk h) ctx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ln)
+         (layout-screens profile (cdr screens) w h ctx
+                         (cons (vec (ui/presententry-screen-id entry) ln pk
+                                    (ui/presententry-title entry)) acc)))))))
+
+;; Run both production kernels, returning their original encoded AMBP or error.
+(def- execute-frame ((input str) (snap rec/TreeSnapshot) (frame i64)) -> (res/Result rec/ReconcileOutput i64)
+  (let* ((profile (case-profile (word input 0)))
+         (w (word input 8))
+         (h (word input 12))
+         (ctx (context profile snap (word input 16) (not (= (word input 20) 0)) (word input 24) (word input 28)))
+         (root (read-node input 36 0))
+         (screens (read-screens input (+ (cdr root) 4) (count-at input (cdr root) 2) nil)))
+    (if (not (= (cdr screens) (len input)))
+      (error "unconsumed differential fixture data")
+      (match (lay/layout-tree (car root) w h ctx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ln)
+         (match (layout-screens profile (car screens) w h ctx nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pres)
+            (rec/reconcile-trees-profile profile snap (res/Some ln) pres (lay/layoutctx-is-full-reset ctx)
+                                         (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil))))))))
+
+;; Render every byte, including NUL, as exactly two lowercase hex digits.
+(def- hex-loop ((bytes str) (pos i64) (acc (list str))) -> str
+  (if (= pos (len bytes))
+    (bytes-concat (reverse acc))
+    (let* ((b (byte bytes pos))
+           (digits "0123456789abcdef"))
+      (hex-loop bytes (+ pos 1)
+                (cons (bytes-byte (byte digits (fxand b 15)))
+                      (cons (bytes-byte (byte digits (fxshr b 4))) acc))))))
+
+;; Emit one record per frame, retaining the old snapshot on rejection.
+(def- replay ((corpus str) (pos i64) (prev rec/TreeSnapshot)) -> i64 !io
+  (if (= pos (len corpus))
+    0
+    (let* ((n (count-at corpus pos 131068))
+           (end (+ pos 4 n))
+           (input (if (> end (len corpus)) (error "truncated differential fixture frame") (sub corpus (+ pos 4) end)))
+           (id (word input 0))
+           (frame (word input 4))
+           (snap (if (= frame 0) (rec/empty-tree-snapshot) prev))
+           (prefix (cat (str id) " " (str frame) " ")))
+      (match (execute-frame input snap frame)
+        ((res/Err e)
+         (progn
+           (print (cat prefix (str e) " "))
+           (replay corpus end snap)))
+        ((res/Ok out)
+         (progn
+           (print (cat prefix "0 " (hex-loop (rec/reconcileoutput-bytes out) 0 nil)))
+           (replay corpus end (rec/reconcileoutput-snapshot out))))))))
+
+;; Read the shared generated replay and write raw status/hex records to stdout.
+(def xa-cli-main () -> i64 (!fs-ro !io)
+  (let ((args (cdr (sys-argv))))
+    (if (= (len args) 1)
+      (replay (read-file (car args)) 0 (rec/empty-tree-snapshot))
+      (progn (print "usage: diff-alien CORPUS") 2))))

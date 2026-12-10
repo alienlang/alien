@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "suite": "a100_recsys_fused_ln_vs_pytorch",
+  "provenance": {
+    "date_utc": "2026-12-10T01:36:56Z",
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_fused_ln.aln --out-elf /tmp/bench_fln && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_fln --call main -- --out /tmp/aln_fln.json",
+    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_fused_ln_pt.py --alien /tmp/aln_fln.json --out bench/ml/results_a100_recsys_fused_ln.json",
+    "git_commit": "6f5af921d"
+  },
+  "hardware": {
+    "gpu": "NVIDIA A100-PG509-200",
+    "vram_gib": 39
+  },
+  "software": {
+    "pytorch_version": "2.8.0+cu128",
+    "cuda_version": "12.8"
+  },
+  "rows": [
+    {
+      "cell": "fln_ln_silu_bf16_65536x128_fwd",
+      "mode": "fwd",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 65536,
+      "d": 128,
+      "compile_ms": 2.895658,
+      "alien_us": 75.426975,
+      "pt_eager_us": 240.791,
+      "pt_cudagraph_us": 235.814,
+      "speedup_vs_pt_eager": 3.192,
+      "speedup_vs_pt_cudagraph": 3.126
+    },
+    {
+      "cell": "fln_ln_silu_bf16_65536x128_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 65536,
+      "d": 128,
+      "compile_ms": 5.531184,
+      "alien_us": 240.17172,
+      "pt_eager_us": 975.661,
+      "pt_cudagraph_us": 865.87,
+      "speedup_vs_pt_eager": 4.062,
+      "speedup_vs_pt_cudagraph": 3.605
+    },
+    {
+      "cell": "fln_ln_silu_bf16_32768x256_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 32768,
+      "d": 256,
+      "compile_ms": 187.238109,
+      "alien_us": 238.26819333333333,
+      "pt_eager_us": 572.588,
+      "pt_cudagraph_us": 562.286,
+      "speedup_vs_pt_eager": 2.403,
+      "speedup_vs_pt_cudagraph": 2.36
+    },
+    {
+      "cell": "fln_ln_silu_bf16_16384x512_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 16384,
+      "d": 512,
+      "compile_ms": 173.900928,
+      "alien_us": 238.42545333333334,
+      "pt_eager_us": 470.254,
+      "pt_cudagraph_us": 423.702,
+      "speedup_vs_pt_eager": 1.972,
+      "speedup_vs_pt_cudagraph": 1.777
+    },
+    {
+      "cell": "fln_ln_silu_bf16_8192x1024_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 8192,
+      "d": 1024,
+      "compile_ms": 175.037786,
+      "alien_us": 250.23142666666666,
+      "pt_eager_us": 407.957,
+      "pt_cudagraph_us": 354.203,
+      "speedup_vs_pt_eager": 1.63,
+      "speedup_vs_pt_cudagraph": 1.415
+    },
+    {
+      "cell": "fln_ln_silu_bf16_4096x2048_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "ln",
+      "act": "silu",
+      "m": 4096,
+      "d": 2048,
+      "compile_ms": 166.454807,
+      "alien_us": 261.2191133333333,
+      "pt_eager_us": 433.451,
+      "pt_cudagraph_us": 322.822,
+      "speedup_vs_pt_eager": 1.659,
+      "speedup_vs_pt_cudagraph": 1.236
+    },
+    {
+      "cell": "fln_rms_silu_bf16_16384x512_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "norm": "rms",
+      "act": "silu",
+      "m": 16384,
+      "d": 512,
+      "compile_ms": 2.263527,
+      "alien_us": 226.21657333333334,
+      "pt_eager_us": 1185.015,
+      "pt_cudagraph_us": 1145.096,
+      "speedup_vs_pt_eager": 5.238,
+      "speedup_vs_pt_cudagraph": 5.062
+    }
+  ]
+}

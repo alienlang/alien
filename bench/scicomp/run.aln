@@ -1,0 +1,406 @@
+#!/usr/bin/env alien-run
+;;; bench/scicomp/run.aln -- Interleaved 5-language benchmark runner for sparse, ode and interp
+;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] [ALIEN_RUSTC=...] [ALIEN_SANITIZER_CC=...]
+;;;        [ALIEN_BENCH_CPU_BASE=...] [ALIEN_BEFORE_BIN=...] ./bench/scicomp/run.aln [--rounds N] [--out-json PATH]
+;;;
+;;; Compares Alien -O2 against C -O3 (OpenMP for 8c), Rust -O, Go and Python/SciPy on a 200x200 2D Poisson Jacobi
+;;; PCG solve to 1e-10, 200x200 CSR SpMV (1c and 8c), stiff Van der Pol (mu = 1000) RODAS3, Lorenz RK45, a 100k-knot
+;;; cubic spline build plus 500k evaluations, and 1,000 adaptive GK15 integrals. Before timing it builds the C arm
+;;; with ASan + UBSan + LSan (ALIEN_SANITIZER_CC, else clang, cc or gcc) and requires a clean run of every workload.
+;;; Runs interleaved rounds pinned via taskset, records host uptime, checks checksums and residuals across all arms,
+;;; and emits a Markdown summary table (plus optional JSON). ALIEN_BEFORE_BIN adds a prebuilt Alien arm from another
+;;; revision.
+
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as sjson)
+(import str :as s)
+
+;; Workload descriptor: name, inner reps per invocation, whether it uses 8 cores, and checksum tolerance.
+(struct WlSpec
+  (name str)
+  (reps i64)
+  (is-8c bool)
+  (tol f64))
+
+;; Built comparison arm descriptor: name, argv prefix, supported workloads, and skip reason if absent.
+(struct ArmSpec
+  (name str)
+  (argv (list str))
+  (skip str))
+
+;; Identical CPU placement for every arm of a workload.
+(struct BenchPins
+  (command str)
+  (single str)
+  (multi str))
+
+;; Parsed single-invocation measurement from an arm stdout line.
+(struct ArmSample
+  (ms f64)
+  (cksum f64)
+  (resid f64))
+
+;; Full ordered workload suite matching the specification. Tolerances are relative to the Alien checksum: the step
+;; and iteration counts are folded into the ODE and PCG checksums, so arms whose libm pow differs in the last bit may
+;; take a few different steps on the stiff problem.
+(def- all-workloads () -> (list WlSpec)
+  (list
+    (make-wlspec "pcg_poisson200" 2 nil 1.0e-7)
+    (make-wlspec "spmv_1c" 3 nil 1.0e-9)
+    (make-wlspec "spmv_8c" 3 t 1.0e-9)
+    (make-wlspec "vdp_rodas3" 5 nil 1.0e-4)
+    (make-wlspec "lorenz_rk45" 2 nil 1.0e-6)
+    (make-wlspec "spline_100k" 2 nil 1.0e-9)
+    (make-wlspec "quad_1000" 3 nil 1.0e-9)))
+
+;; Returns t iff the arm supports workload wl (SciPy SpMV is single-threaded).
+(def- arm-supports-p ((arm-name str) (wl str)) -> bool
+  (not (and (equal arm-name "scipy") (equal wl "spmv_8c"))))
+
+;; Checksum tolerance for one arm: SciPy integrates the stiff problem with Radau (a different method and step count,
+;; so only the solution value is comparable).
+(def- arm-tol ((arm-name str) (wl WlSpec)) -> f64
+  (if (and (equal arm-name "scipy") (equal (wlspec-name wl) "vdp_rodas3")) 1.0e-2 (wlspec-tol wl)))
+
+;; Returns non-empty env var value or "".
+(def- getenv-str ((k str)) -> str !exec
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v "")))
+
+;; Resolves an executable path, accepting absolute paths directly.
+(def- locate-tool ((name str)) -> str (!fs-ro !exec)
+  (if (and (fx> (len name) 0) (fx= (byte name 0) 47))
+    (if (sh/exec-p name) name "")
+    (let ((p (sh/which name))) (if (stringp p) p ""))))
+
+;; Defaults to CPU 0, with an offset for isolating a run on another set of eight distinct cores.
+(def- bench-pins () -> BenchPins (!fs-ro !exec)
+  (let* ((arg (getenv-str "ALIEN_BENCH_CPU_BASE"))
+         (n (if (equal arg "") 0 (s/parse-uint arg))))
+    (if (and (numberp n) (>= n 0) (<= n 1048568))
+      (make-benchpins (locate-tool "taskset") (str n) (cat (str n) "-" (str (fx+ n 7))))
+      (error "ALIEN_BENCH_CPU_BASE must be a nonnegative CPU index"))))
+
+;; Probes candidate Python binaries for a working SciPy installation.
+(def- find-scipy-py ((cands (list str))) -> str (!fs-ro !exec)
+  (if (null cands)
+    ""
+    (let ((p (car cands)))
+      (if (and (fx> (len p) 0) (sh/exec-p p))
+        (let ((r (sh/exec-cmd (list p "-c" "import numpy, scipy.sparse.linalg, scipy.integrate, scipy.interpolate") "")))
+          (if (fx= (at r 0) 0) p (find-scipy-py (cdr cands))))
+        (find-scipy-py (cdr cands))))))
+
+;; First C compiler among cands that links an ASan + UBSan + LSan build of the C baseline into out ("" when none).
+(def- build-san ((repo str) (cands (list str)) (out str)) -> str (!fs-ro !exec)
+  (if (null cands)
+    ""
+    (let ((cc (locate-tool (car cands))))
+      (if (equal cc "")
+        (build-san repo (cdr cands) out)
+        (let ((r (sh/exec-in-dir repo nil (list cc "-O1" "-g" "-std=c11" "-Wno-unknown-pragmas" "-fsanitize=address,undefined"
+                                                "-fno-omit-frame-pointer" "-fno-sanitize-recover=undefined"
+                                                "bench/scicomp/baseline.c" "-o" out "-lm") "")))
+          (if (fx= (at r 0) 0) cc (build-san repo (cdr cands) out)))))))
+
+;; Runs every workload once under the sanitizer build; errors on a non-zero exit or any sanitizer report.
+(def- san-check ((repo str) (bin str) (wls (list WlSpec))) -> i64 (!io !exec)
+  (if (null wls)
+    0
+    (let* ((wl (wlspec-name (car wls)))
+           (env (list (cons "ASAN_OPTIONS" "detect_leaks=1:halt_on_error=1") (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+           (r (sh/exec-in-dir repo env (list bin wl "1") ""))
+           (out (cat (at r 1) "\n" (at r 2))))
+      (if (or (not (fx= (at r 0) 0)) (s/contains out "Sanitizer") (s/contains out "runtime error"))
+        (error (cat "C sanitizer run failed on " wl ": " out))
+        (progn
+          (print (cat "[PASS] C ASan+UBSan+LSan clean: " wl))
+          (san-check repo bin (cdr wls)))))))
+
+;; Runs a build command and errors loudly if it fails.
+(def- checked-cmd ((repo str) (argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-in-dir repo nil argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
+
+;; Builds all available comparison arms in tmp-dir and prints [SKIP] for missing optional tools.
+(def- build-arms ((repo str) (alien-bin str) (tmp-dir str)) -> (list ArmSpec) (!io !fs-ro !exec)
+  (let* ((a-bin (sh/path-join tmp-dir "alien_arm"))
+         (_ba (checked-cmd repo (list alien-bin "-O2" "--strict-types" "--lib-dir" "lib"
+                                      "--file" "bench/scicomp/bench_scicomp.aln" "--bin" a-bin) "alien build"))
+         (arm-a (make-armspec "alien" (list a-bin "--call" "main" "--") ""))
+         (gcc (locate-tool "gcc"))
+         (arm-c (if (equal gcc "")
+                  (progn (print "[SKIP] scicomp C -O3 arm: gcc not found") (make-armspec "c" nil "gcc not found"))
+                  (let ((cb (sh/path-join tmp-dir "c_arm")))
+                    (checked-cmd repo (list gcc "-O3" "-march=native" "-std=c11" "-Wall" "-Wextra" "-fopenmp"
+                                            "bench/scicomp/baseline.c" "-o" cb "-lm") "C build")
+                    (make-armspec "c" (list cb) ""))))
+         (rustc (locate-tool (let ((e (getenv-str "ALIEN_RUSTC"))) (if (equal e "") "rustc" e))))
+         (arm-rs (if (equal rustc "")
+                   (progn (print "[SKIP] scicomp Rust -O arm: rustc not found") (make-armspec "rust" nil "rustc not found"))
+                   (let ((rb (sh/path-join tmp-dir "rs_arm")))
+                     (checked-cmd repo (list rustc "--edition=2021" "-O" "-C" "target-cpu=native"
+                                             "bench/scicomp/baseline.rs" "-o" rb) "Rust build")
+                     (make-armspec "rust" (list rb) ""))))
+         (go-bin (locate-tool "go"))
+         (arm-go (if (equal go-bin "")
+                   (progn (print "[SKIP] scicomp Go arm: go not found") (make-armspec "go" nil "go not found"))
+                   (let ((gb (sh/path-join tmp-dir "go_arm")))
+                     (checked-cmd repo (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOPROXY=off" "GO111MODULE=off"
+                                             "CGO_ENABLED=0" (cat "GOCACHE=" (sh/path-join tmp-dir "gocache"))
+                                             go-bin "build" "-o" gb "bench/scicomp/baseline.go") "Go build")
+                     (make-armspec "go" (list gb) ""))))
+         (py-bin (find-scipy-py (list (getenv-str "ALIEN_PYTHON_BIN") (locate-tool "python3") "/usr/bin/python3")))
+         (arm-py (if (equal py-bin "")
+                   (progn (print "[SKIP] scicomp Python/SciPy arm: python3 with scipy not found")
+                          (make-armspec "scipy" nil "scipy not found"))
+                   (make-armspec "scipy" (list py-bin "bench/scicomp/baseline_scipy.py") "")))
+         (old (getenv-str "ALIEN_BEFORE_BIN")))
+    (if (equal old "")
+      (list arm-a arm-c arm-rs arm-go arm-py)
+      (let ((bin (locate-tool old)))
+        (if (equal bin "")
+          (error "ALIEN_BEFORE_BIN must name an executable benchmark arm")
+          (list arm-a (make-armspec "alien_before" (list bin "--call" "main" "--") "") arm-c arm-rs arm-go arm-py))))))
+
+;; Parses the "WORKLOAD <w> MS <ms> CHECKSUM <ck> RESIDUAL <res>" line from stdout.
+(def- parse-sample-lines ((lines (list str))) -> (? ArmSample)
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "WORKLOAD ")
+        (let ((toks (s/split-ws ln)))
+          (if (fx>= (len toks) 8)
+            (make-armsample (f64 (nth 3 toks)) (f64 (nth 5 toks)) (f64 (nth 7 toks)))
+            nil))
+        (parse-sample-lines (cdr lines))))))
+
+;; Executes one pinned arm invocation for workload wl and parses its sample.
+(def- run-one-sample ((repo str) (pins BenchPins) (arm ArmSpec) (wl WlSpec)) -> ArmSample !exec
+  (let* ((pin (if (wlspec-is-8c wl) (benchpins-multi pins) (benchpins-single pins)))
+         (taskset (benchpins-command pins))
+         (base-argv (append (armspec-argv arm) (list (wlspec-name wl) (str (wlspec-reps wl)))))
+         (argv (if (equal taskset "") base-argv (append (list taskset "-c" pin) base-argv)))
+         (nt (if (wlspec-is-8c wl) "8" "1"))
+         (env-p (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" nt) (cons "MKL_NUM_THREADS" "1")))
+         (res (sh/exec-in-dir repo env-p argv ""))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2))))
+    (if (not (fx= rc 0))
+      (error (cat "arm " (armspec-name arm) " failed on " (wlspec-name wl) ": " out))
+      (let ((smp (parse-sample-lines (s/split-lines out))))
+        (if (null smp)
+          (error (cat "arm " (armspec-name arm) " produced no WORKLOAD line on " (wlspec-name wl) ": " out))
+          smp)))))
+
+;; Returns |a|.
+(def- fabs ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) a))
+
+;; Runs one interleaved round across all active arms for workload wl, recording samples in map arm->(list ArmSample).
+(def- run-round-arms ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wl WlSpec) (acc (map str (list ArmSample))))
+  -> (map str (list ArmSample)) !exec
+  (if (null arms)
+    acc
+    (let* ((a (car arms))
+           (nm (armspec-name a)))
+      (if (or (fx> (len (armspec-skip a)) 0) (not (arm-supports-p nm (wlspec-name wl))))
+        (run-round-arms repo pins (cdr arms) wl acc)
+        (let* ((smp (run-one-sample repo pins a wl))
+               (prev (get-or acc nm nil)))
+          (run-round-arms repo pins (cdr arms) wl (put acc nm (cons smp prev))))))))
+
+;; Runs n-rounds interleaved rounds for workload wl (reversing arm order on odd rounds to eliminate order bias).
+(def- run-wl-rounds ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wl WlSpec)
+                     (rd i64) (n-rounds i64) (acc (map str (list ArmSample)))) -> (map str (list ArmSample)) !exec
+  (if (fx>= rd n-rounds)
+    acc
+    (let ((ordered (if (fx= (fxand rd 1) 0) arms (reverse arms))))
+      (run-wl-rounds repo pins arms wl (fx+ rd 1) n-rounds (run-round-arms repo pins ordered wl acc)))))
+
+;; Extracts ms values from a list of ArmSamples.
+(def- sample-ms-list ((xs (list ArmSample)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sample-ms-list (cdr xs) (cons (armsample-ms (car xs)) acc))))
+
+;; Inserts f64 x into sorted ascending list xs.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((f64< x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sorts a small list of f64 ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Returns median of a non-empty list of f64.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sr (sort-f64 xs nil))
+         (n (length sr)))
+    (nth (fxshr n 1) sr)))
+
+;; Rejects non-finite checksums/residuals and checks every sample against tolerance tol, not just the last round.
+(def- verify-samples ((wl str) (nm str) (smps (list ArmSample)) (ref f64) (tol f64)) -> bool
+  (if (null smps)
+    t
+    (let* ((smp (car smps))
+           (ck (armsample-cksum smp))
+           (rs (armsample-resid smp))
+           (ms (armsample-ms smp))
+           (sc (if (f64> (fabs ref) 1.0) (fabs ref) 1.0))
+           (err (f64/ (fabs (f64- ck ref)) sc)))
+      (cond
+        ((or (not (f64= (f64- ms ms) 0.0)) (not (f64> ms 0.0)))
+         (error (cat "INVALID TIME on " wl " arm=" nm)))
+        ((or (not (f64= (f64- err err) 0.0)) (f64> err tol))
+         (error (cat "CHECKSUM MISMATCH on " wl " arm=" nm " got=" (f64->str ck) " expected=" (f64->str ref))))
+        ((or (not (f64= (f64- rs rs) 0.0)) (f64< rs 0.0) (f64> rs 1.0e-9))
+         (error (cat "INVALID RESIDUAL on " wl " arm=" nm " resid=" (f64->str rs))))
+        (t (verify-samples wl nm (cdr smps) ref tol))))))
+
+;; Verifies the cross-arm checksum and residual limits in every pinned round.
+(def- verify-wl-arms ((wl WlSpec) (arms (list ArmSpec)) (m (map str (list ArmSample))) (ref-ck f64)) -> bool
+  (if (null arms)
+    t
+    (let ((nm (armspec-name (car arms))))
+      (and (verify-samples (wlspec-name wl) nm (get-or m nm nil) ref-ck (arm-tol nm wl))
+           (verify-wl-arms wl (cdr arms) m ref-ck)))))
+
+;; Formats f64 to fixed 2 decimal places (e.g. 12.34).
+(def- fmt-ms ((x f64)) -> str
+  (let* ((h (f64->int (f64+ (f64* x 100.0) 0.5)))
+         (wh (fx/ h 100))
+         (fr (fxmod h 100)))
+    (cat (str wh) "." (if (fx< fr 10) (cat "0" (str fr)) (str fr)))))
+
+;; Median ms of one arm ("-1.0" when it has no samples).
+(def- arm-median ((m (map str (list ArmSample))) (arm-name str)) -> f64
+  (let ((smps (get-or m arm-name nil)))
+    (if (null smps) -1.0 (median-f64 (sample-ms-list smps nil)))))
+
+;; Alien / C median ratio cell ("--" when either arm is missing).
+(def- ratio-cell ((m (map str (list ArmSample)))) -> str
+  (let ((a (arm-median m "alien"))
+        (c (arm-median m "c")))
+    (if (or (not (f64> a 0.0)) (not (f64> c 0.0))) "--" (cat (fmt-ms (f64/ a c)) "x"))))
+
+;; Formats one arm cell in the Markdown benchmark table ("12.34" or "--").
+(def- fmt-cell ((m (map str (list ArmSample))) (arm-name str)) -> str
+  (let ((smps (get-or m arm-name nil)))
+    (if (null smps) "--" (fmt-ms (median-f64 (sample-ms-list smps nil))))))
+
+;; Runs all workloads, verifies checksums/residuals, prints Markdown table rows, and collects JSON entries.
+(def- run-all-wls ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wls (list WlSpec)) (n-rounds i64)
+                   (json-acc (list (pair str any)))) -> (list (pair str any)) (!io !exec)
+  (if (null wls)
+    (reverse json-acc)
+    (let* ((wl (car wls))
+           (wnm (wlspec-name wl))
+           (res-map (run-wl-rounds repo pins arms wl 0 n-rounds (map)))
+           (alien-smps (get-or res-map "alien" nil))
+           (ref-ck (armsample-cksum (car alien-smps)))
+           (_chk (verify-wl-arms wl arms res-map ref-ck))
+           (row (cat "| `" wnm "` | "
+                     (fmt-cell res-map "alien") " | "
+                     (fmt-cell res-map "alien_before") " | "
+                     (fmt-cell res-map "c") " | "
+                     (fmt-cell res-map "rust") " | "
+                     (fmt-cell res-map "go") " | "
+                     (fmt-cell res-map "scipy") " | "
+                     (ratio-cell res-map) " |"))
+           (jrow (map-from-pairs
+                   (collect-json-arms arms res-map nil))))
+      (print row)
+      (run-all-wls repo pins arms (cdr wls) n-rounds (cons (cons wnm jrow) json-acc)))))
+
+;; Builds per-arm median ms map entries for JSON output.
+(def- collect-json-arms ((arms (list ArmSpec)) (m (map str (list ArmSample)))
+                         (acc (list (pair str any)))) -> (list (pair str any))
+  (if (null arms)
+    acc
+    (let* ((nm (armspec-name (car arms)))
+           (smps (get-or m nm nil)))
+      (if (null smps)
+        (collect-json-arms (cdr arms) m acc)
+        (collect-json-arms (cdr arms) m (cons (cons nm (median-f64 (sample-ms-list smps nil))) acc))))))
+
+;; Parses CLI flags --rounds N and --out-json PATH.
+(def- parse-cli ((args (list str)) (rounds i64) (out-json str)) -> (pair i64 str)
+  (cond
+    ((null args) (cons rounds out-json))
+    ((and (equal (car args) "--rounds") (pairp (cdr args)))
+     (let ((v (s/parse-pos-int (cadr args))))
+       (parse-cli (cddr args) (if (and (numberp v) (fx> v 0)) v rounds) out-json)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (parse-cli (cddr args) rounds (cadr args)))
+    (t (error (cat "unknown flag: " (car args))))))
+
+;; Last path component of p (the sanitizer compiler is recorded without its host-specific directory).
+(def- base-name ((p str)) -> str
+  (let ((parts (s/split-str p "/")))
+    (if (null parts) p (nth (fx- (length parts) 1) parts))))
+
+;; Captures host uptime line (or "unavailable" if uptime is absent).
+(def- read-uptime () -> str (!fs-ro !exec)
+  (let ((up (locate-tool "uptime")))
+    (if (equal up "")
+      "unavailable"
+      (let ((r (sh/exec-cmd (list up) "")))
+        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unavailable")))))
+
+;; Resolves the Alien repo root from CWD.
+(def- resolve-repo () -> str (!fs-ro !exec)
+  (let ((wd (sh/cwd)))
+    (if (and (stringp wd) (sh/file-p (sh/path-join wd "bench/scicomp/bench_scicomp.aln")))
+      wd
+      (error "run from repository root containing bench/scicomp/bench_scicomp.aln"))))
+
+;; Entrypoint: preflights tools, builds arms, records uptime, runs interleaved rounds, and prints verified table.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((opts (parse-cli (cdr (sys-argv)) 5 ""))
+         (n-rounds (car opts))
+         (out-json (cdr opts))
+         (repo (resolve-repo))
+         (alien-env (getenv-str "ALIEN_BIN"))
+         (alien-bin (if (fx> (len alien-env) 0) alien-env (sh/path-join repo "build/alien")))
+         (pins (bench-pins))
+         (up-before (read-uptime))
+         (tmp-dir (sh/mktemp-dir "bench_scicomp")))
+    (if (null tmp-dir)
+      (error "failed to create temp dir")
+      (let* ((_h1 (print (cat "=== Alien Sparse / ODE / Interp 5-Language Benchmark (rounds=" (str n-rounds) ") ===")))
+             (_h2 (print (cat "uptime (start): " up-before)))
+             (_h3 (if (equal (benchpins-command pins) "")
+                    (print "[SKIP] CPU pinning: taskset not found")
+                    (print (cat "CPU pinning: taskset -c " (benchpins-single pins) " (1c), taskset -c " (benchpins-multi pins) " (8c)"))))
+             (arms (build-arms repo alien-bin tmp-dir))
+             (san-bin (sh/path-join tmp-dir "c_san"))
+             (san-cc (build-san repo (list (getenv-str "ALIEN_SANITIZER_CC") "clang" "cc" "gcc") san-bin))
+             (_san (if (equal san-cc "")
+                     (print "[SKIP] C ASan+UBSan+LSan check: no compiler with sanitizer runtimes found (set ALIEN_SANITIZER_CC)")
+                     (san-check repo san-bin (all-workloads))))
+             (_t1 (print ""))
+             (_t2 (print "| Workload | Alien -O2 (ms) | Alien before (ms) | C -O3 (ms) | Rust -O (ms) | Go (ms) | Python/SciPy (ms) | Alien / C |"))
+             (_t3 (print "|---|---:|---:|---:|---:|---:|---:|---:|"))
+             (jrows (run-all-wls repo pins arms (all-workloads) n-rounds nil))
+             (up-after (read-uptime))
+             (_h4 (print ""))
+             (_h5 (print (cat "uptime (end):   " up-after)))
+             (_h6 (print "[PASS] All arm checksums and numerical residuals verified."))
+             (_h7 (print "Notes: SciPy integrates the stiff problem with Radau and has no 8c SpMV; C 8c uses OpenMP."))
+             (_wj (if (fx> (len out-json) 0)
+                    (write-file out-json
+                      (sjson/encode-pretty
+                        (map-from-pairs
+                          (list (cons "rounds" n-rounds)
+                                (cons "sanitizer_cc" (base-name san-cc))
+                                (cons "uptime_start" up-before)
+                                (cons "uptime_end" up-after)
+                                (cons "cpu_1c" (benchpins-single pins))
+                                (cons "cpu_8c" (benchpins-multi pins))
+                                (cons "workloads" (map-from-pairs jrows))))))
+                    t))
+             (_rm (sh/rm-rf tmp-dir)))
+        0))))

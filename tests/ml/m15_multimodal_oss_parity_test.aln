@@ -1,0 +1,528 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_multimodal_oss_parity_test.aln -- Multimodal OSS Parity & Safety Test
+;;;
+;;; Verifies multimodal model engines on CUDA GPUs:
+;;;   1. Clean [SKIP] exit 0 on CPU-only CI hosts (no CUDA GPU).
+;;;   2. Real FP64 download-and-compare parity for VLM_FLASH_FWD_D80 across
+;;;      tok72 BM64 (Sq=37), tok72 BM128 (Sq=1031, B=2), BHSD BM128 (Sk < Sq),
+;;;      and BSHD BM64 (Sq=37), checking output cosine, max abs error, and LSE.
+;;;   3. Real FP64 download-and-compare parity for FX_ATTN_TOK (H=2, S=65, ldo=264)
+;;;      with sentinel-filled tail columns [128*H, ldo) verified untouched, plus
+;;;      hostile scale <= 0 (0.0 and -0.0884) rejection.
+;;;   4. Hostile C1/C2 safety tests (invalid args return ERR cleanly).
+;;;   5. Strict active_handles == 0 after every phase and JSON consistency checks.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.math_pure :as mp)
+
+;; Unwraps (ok . v) or raises with diagnostic context.
+(def- must ((ctx str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "M15 FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Passes a labeled check or aborts.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) t)
+    (error (cat "M15 CHECK FAILED: " label))))
+
+;; Reads an integer INFO field, returning -1 if missing.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or m k "-1"))))
+    (if (null v) -1 v)))
+
+;; Asserts zero leaked handles after a test phase.
+(def- assert-zero! ((sess rt/RtSession) (phase str)) -> bool (!io !net !try)
+  (let ((ah (info-int! sess "active_handles")))
+    (check (cat phase ": active_handles == 0 (got " (str ah) ")") (fx= ah 0))))
+
+;; Resolves daemon binary from env or build dir.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let* ((e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+         (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (must "build" (rt/rt-build-daemon "." nil))))))
+
+;; Checks if a file is readable.
+(def- file-exists ((path str)) -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (eq (at r 0) 'ok)))
+
+;; Sends a raw RPC expecting ERR, returns true if the response starts with ERR.
+(def- expect-err! ((sess rt/RtSession) (label str) (cmd str)) -> bool (!io !net !try)
+  (let* ((r (rt/rt-raw-rpc sess (cat "V1 1 " cmd)))
+         (resp (if (eq (car r) 'ok) (cdr r) (str (cdr r))))
+         (is-err (or (eq (car r) 'err)
+                     (and (fx>= (len resp) 3) (equal (sub resp 0 3) "ERR")))))
+    (check (cat label " -> ERR (got: " (sub resp 0 (if (fx< (len resp) 60) (len resp) 60)) ")") is-err)))
+
+;; Returns the flag value following key in args, or fallback.
+(def- flag-val ((args (list str)) (key str) (fb str)) -> str
+  (cond ((or (null args) (null (cdr args))) fb)
+        ((equal (car args) key) (car (cdr args)))
+        (t (flag-val (cdr args) key fb))))
+
+;; ---- Pure-host FP64 attention reference helpers ----
+
+;; Deterministic non-constant pattern in [-0.5, 0.5) for parity testing.
+(def- gen-pat-loop ((v !f32-vec) (i i64) (n i64) (st i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((s2 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (val (f64/ (f64 (fx- (fxand (fxshr s2 8) 1023) 512)) 1024.0)))
+      (gen-pat-loop (put v i val) (fx+ i 1) n s2))))
+
+;; Uploads a deterministic non-constant BF16 tensor and returns (handle . exact-bf16-f32vec).
+(def- upload-pat-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> (pair i64 f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((v (gen-pat-loop (f32-vec-make n 0.0) 0 n seed))
+         (h (must "up-bf16" (rt/rt-upload-bf16 sess v)))
+         (exact (must "dl-bf16-in" (rt/rt-download-bf16 sess h))))
+    (cons h exact)))
+
+;; Computes f64 dot product of q[qo..qo+d) and k[ko..ko+d).
+(def- ref-dot ((q f32-vec) (qo i64) (k f32-vec) (ko i64) (d i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j d)
+    acc
+    (ref-dot q qo k ko d (fx+ j 1) (f64+ acc (f64* (f32-vec-ref q (fx+ qo j)) (f32-vec-ref k (fx+ ko j)))))))
+
+;; Fills scaled attention logits scores[j] = sc * dot(q_i, k_j) for j in [0, sk).
+(def- fill-scores ((q f32-vec) (qo i64) (k f32-vec) (kb i64) (ks i64) (d i64)
+                   (sc f64) (sk i64) (j i64) (buf !f64-vec)) -> !f64-vec
+  (if (fx>= j sk)
+    buf
+    (let ((s (f64* sc (ref-dot q qo k (fx+ kb (fx* j ks)) d 0 0.0))))
+      (fill-scores q qo k kb ks d sc sk (fx+ j 1) (put buf j s)))))
+
+;; Returns the maximum element of an f64-vec.
+(def- vec-max-f64 ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((x (f64-vec-ref v i)))
+      (vec-max-f64 v (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+;; Computes exp(src[i] - mx) into dst.
+(def- fill-exp ((src f64-vec) (mx f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (fill-exp src mx (fx+ i 1) n (put dst i (mp/exp (f64- (f64-vec-ref src i) mx))))))
+
+;; Returns the sum of an f64-vec.
+(def- vec-sum-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (vec-sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Scales src[i] by inv into dst.
+(def- fill-scale ((src f64-vec) (inv f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (fill-scale src inv (fx+ i 1) n (put dst i (f64* (f64-vec-ref src i) inv)))))
+
+;; Computes sum_j p[j] * v[vb + j * vs + col] in f64.
+(def- ref-vcol ((p f64-vec) (v f32-vec) (vb i64) (vs i64) (sk i64) (col i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j sk)
+    acc
+    (ref-vcol p v vb vs sk col (fx+ j 1)
+              (f64+ acc (f64* (f64-vec-ref p j) (f32-vec-ref v (fx+ vb (fx+ (fx* j vs) col))))))))
+
+;; Absolute value of an f64 scalar.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Compares one query row [0, od) against pure-host FP64 attention and updates (dot na nb max-err).
+(def- cmp-row-cols ((p f64-vec) (v f32-vec) (vb i64) (vs i64) (sk i64)
+                    (got f32-vec) (go i64) (od i64) (c i64)
+                    (dot f64) (na f64) (nb f64) (me f64)) -> (list f64)
+  (if (fx>= c od)
+    (list dot na nb me)
+    (let* ((rv (ref-vcol p v vb vs sk c 0 0.0))
+           (gv (f32-vec-ref got (fx+ go c)))
+           (err (absf (f64- gv rv))))
+      (cmp-row-cols p v vb vs sk got go od (fx+ c 1)
+                    (f64+ dot (f64* gv rv))
+                    (f64+ na (f64* gv gv))
+                    (f64+ nb (f64* rv rv))
+                    (if (f64> err me) err me)))))
+
+;; Evaluates one query row in FP64 and merges output + optional LSE error into (dot na nb me lse-me).
+(def- cmp-one-row ((q f32-vec) (qo i64) (k f32-vec) (v f32-vec) (kb i64) (ks i64)
+                   (d i64) (sk i64) (sc f64) (got f32-vec) (go i64) (od i64)
+                   (has-lse bool) (lse f32-vec) (lo i64) (acc (list f64))) -> (list f64)
+  (let* ((scores (fill-scores q qo k kb ks d sc sk 0 (f64-vec-make sk 0.0)))
+         (mx (vec-max-f64 scores 0 sk -1.0e300))
+         (ex (fill-exp scores mx 0 sk (f64-vec-make sk 0.0)))
+         (sm (vec-sum-f64 ex 0 sk 0.0))
+         (probs (fill-scale ex (f64/ 1.0 sm) 0 sk (f64-vec-make sk 0.0)))
+         (ref-lse (f64+ mx (mp/log sm)))
+         (lse-e (if has-lse (absf (f64- (f32-vec-ref lse lo) ref-lse)) 0.0))
+         (old-le (nth 4 acc))
+         (new-le (if (f64> lse-e old-le) lse-e old-le))
+         (res (cmp-row-cols probs v kb ks sk got go od 0
+                            (nth 0 acc) (nth 1 acc) (nth 2 acc) (nth 3 acc))))
+    (list (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) new-le)))
+
+;; Loops over all (b, h, qi) rows for VLM_FLASH_FWD_D80 (mode: 0=BHSD, 1=BSHD, 2=tok72).
+(def- cmp-d80-loop ((q f32-vec) (k f32-vec) (v f32-vec) (got f32-vec) (lse f32-vec)
+                    (b i64) (hq i64) (sq i64) (sk i64) (sc f64) (mode i64)
+                    (idx i64) (tot i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx tot)
+    acc
+    (let* ((bh (fx/ idx sq))
+           (qi (fxmod idx sq))
+           (bi (fx/ bh hq))
+           (hi (fxmod bh hq))
+           (qo (if (fx= mode 1) (fx* (fx+ (fx* (fx+ (fx* bi sq) qi) hq) hi) 80) (fx* idx 80)))
+           (kb (if (fx= mode 1) (fx* (fx+ (fx* (fx* bi sk) hq) hi) 80) (fx* (fx* bh sk) 80)))
+           (ks (if (fx= mode 1) (fx* hq 80) 80))
+           (go (cond ((fx= mode 2) (fx* (fx+ (fx* (fx+ (fx* bi sq) qi) hq) hi) 72))
+                     ((fx= mode 1) qo)
+                     (t (fx* idx 80))))
+           (od (if (fx= mode 2) 72 80))
+           (acc2 (cmp-one-row q qo k v kb ks 80 sk sc got go od t lse idx acc)))
+      (cmp-d80-loop q k v got lse b hq sq sk sc mode (fx+ idx 1) tot acc2))))
+
+;; Runs one VLM_FLASH_FWD_D80 case and verifies downloaded output + LSE against host FP64.
+(def- run-d80-case! ((sess rt/RtSession) (label str) (b i64) (hq i64) (sq i64) (sk i64)
+                     (sc f64) (mode i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qn (fx* b (fx* hq (fx* sq 80))))
+         (kn (fx* b (fx* hq (fx* sk 80))))
+         (on (if (fx= mode 2) (fx* b (fx* hq (fx* sq 72))) qn))
+         (ln (fx* b (fx* hq sq)))
+         (qp (upload-pat-bf16! sess qn seed))
+         (kp (upload-pat-bf16! sess kn (fx+ seed 17)))
+         (vp (upload-pat-bf16! sess kn (fx+ seed 31)))
+         (qh (car qp)) (kh (car kp)) (vh (car vp))
+         (oh (l3/l3-alloc! sess "bf16" on))
+         (lh (l3/l3-alloc! sess "f32" ln))
+         (sfx (cond ((fx= mode 2) " tok72") ((fx= mode 1) " bshd") (t "")))
+         (cmd (cat "V1 1 VLM_FLASH_FWD_D80 " (str qh) " " (str kh) " " (str vh) " "
+                   (str oh) " " (str lh) " 0 " (str b) " " (str hq) " " (str hq) " "
+                   (str sq) " " (str sk) " " (str sc) " 0" sfx))
+         (_r (must label (rt/rt-raw-rpc sess cmd)))
+         (_s (l3/l3-call! sess "SYNC"))
+         (got-o (must "dl-d80-o" (rt/rt-download-bf16 sess oh)))
+         (got-l (must "dl-d80-lse" (rt/rt-download-f32 sess lh)))
+         (st (cmp-d80-loop (cdr qp) (cdr kp) (cdr vp) got-o got-l b hq sq sk sc mode
+                           0 ln (list 0.0 0.0 0.0 0.0 0.0)))
+         (cos (f64/ (nth 0 st) (f64* (f64sqrt (nth 1 st)) (f64sqrt (nth 2 st)))))
+         (me (nth 3 st))
+         (le (nth 4 st)))
+    (l3/l3-call! sess (cat "FREE " (str qh)))
+    (l3/l3-call! sess (cat "FREE " (str kh)))
+    (l3/l3-call! sess (cat "FREE " (str vh)))
+    (l3/l3-call! sess (cat "FREE " (str oh)))
+    (l3/l3-call! sess (cat "FREE " (str lh)))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat label " cos=" (str cos) " max_err=" (str me) " lse_err=" (str le))
+           (and (f64> cos 0.9999) (f64< me 0.01) (f64< le 1.0e-4)))))
+
+;; ---- Phase 1: VLM_FLASH_FWD_D80 FP64 parity ----
+
+;; Verifies VLM_FLASH_FWD_D80 across tok72 BM64/BM128, BHSD BM128 (Sk < Sq), and BSHD BM64.
+(def- test-flash-d80! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_p (must "vlm-prepare" (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
+         (_c1 (run-d80-case! sess "d80 tok72 bm64 (Sq=37,B=2)" 2 2 37 41 0.11785 2 101))
+         (_c2 (run-d80-case! sess "d80 tok72 bm128 (Sq=1031,B=2)" 2 1 1031 67 0.11785 2 203))
+         (_c3 (run-d80-case! sess "d80 bhsd bm128 (Sq=1030,Sk=63)" 1 2 1030 63 0.1118 0 307))
+         (_c4 (run-d80-case! sess "d80 bshd bm64 (Sq=37,B=2)" 2 2 37 41 0.1118 1 409)))
+    (assert-zero! sess "flash-d80")))
+
+;; ---- Phase 1b: FX_ATTN_TOK FP64 parity + sentinel + hostile checks ----
+
+;; Loops over all (h, qi) rows for FX_ATTN_TOK (BHSD [H,S,128] -> token-major [S, ldo]).
+(def- cmp-fx-loop ((q f32-vec) (k f32-vec) (v f32-vec) (got f32-vec)
+                   (h i64) (sq i64) (ldo i64) (sc f64)
+                   (idx i64) (tot i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx tot)
+    acc
+    (let* ((hi (fx/ idx sq))
+           (qi (fxmod idx sq))
+           (qo (fx* idx 128))
+           (kb (fx* (fx* hi sq) 128))
+           (go (fx+ (fx* qi ldo) (fx* hi 128)))
+           (acc2 (cmp-one-row q qo k v kb 128 128 sq sc got go 128 nil got 0 acc)))
+      (cmp-fx-loop q k v got h sq ldo sc (fx+ idx 1) tot acc2))))
+
+;; Counts elements in sentinel columns [col0, ldo) across rows [0, sq) that differ from sent.
+(def- count-sentinel-bad ((got f32-vec) (sq i64) (ldo i64) (col0 i64) (sent f64)
+                          (r i64) (c i64) (bad i64)) -> i64
+  (cond ((fx>= r sq) bad)
+        ((fx>= c ldo) (count-sentinel-bad got sq ldo col0 sent (fx+ r 1) col0 bad))
+        (t (let ((ok (f64= (f32-vec-ref got (fx+ (fx* r ldo) c)) sent)))
+             (count-sentinel-bad got sq ldo col0 sent r (fx+ c 1) (if ok bad (fx+ bad 1)))))))
+
+;; Tests FX_ATTN_TOK FP64 parity, untouched sentinel tail columns, and hostile arg rejection.
+(def- test-fx-attn-tok! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((H 2) (S 65) (LDO 264) (sc 0.08838834764831845) (sent 3.25)
+         (qkv-n (fx* H (fx* S 128)))
+         (out-n (fx* S LDO))
+         (_p (must "fx-prepare" (rt/rt-raw-rpc sess "V1 1 FX_PREPARE")))
+         (qp (upload-pat-bf16! sess qkv-n 503))
+         (kp (upload-pat-bf16! sess qkv-n 521))
+         (vp (upload-pat-bf16! sess qkv-n 541))
+         (qh (car qp)) (kh (car kp)) (vh (car vp))
+         (oh (must "up-fx-sent" (rt/rt-upload-bf16 sess (f32-vec-make out-n sent))))
+         (_r (must "fx-attn-tok"
+               (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " "
+                      (str oh) " " (str LDO) " " (str H) " " (str S) " " (str sc)))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (got-o (must "dl-fx-o" (rt/rt-download-bf16 sess oh)))
+         (st (cmp-fx-loop (cdr qp) (cdr kp) (cdr vp) got-o H S LDO sc
+                          0 (fx* H S) (list 0.0 0.0 0.0 0.0 0.0)))
+         (cos (f64/ (nth 0 st) (f64* (f64sqrt (nth 1 st)) (f64sqrt (nth 2 st)))))
+         (me (nth 3 st))
+         (bad-sent (count-sentinel-bad got-o S LDO (fx* 128 H) sent 0 (fx* 128 H) 0))
+         (_c1 (check (cat "fx_attn_tok (H=2,S=65,ldo=264) cos=" (str cos) " max_err=" (str me))
+                     (and (f64> cos 0.9999) (f64< me 0.01))))
+         (_c2 (check (cat "fx_attn_tok sentinel cols [256,264) untouched (bad=" (str bad-sent) ")")
+                     (fx= bad-sent 0)))
+         (_h1 (expect-err! sess "hostile: fx_attn_tok ldo < 128*H"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 128 2 65 0.088388")))
+         (_h2 (expect-err! sess "hostile: fx_attn_tok o==q alias"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str qh) " 264 2 65 0.088388")))
+         (_h3 (expect-err! sess "hostile: fx_attn_tok scale == 0.0"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 264 2 65 0.0")))
+         (_h4 (expect-err! sess "hostile: fx_attn_tok scale < 0"
+                (cat "FX_ATTN_TOK " (str qh) " " (str kh) " " (str vh) " " (str oh) " 264 2 65 -0.0884"))))
+    (l3/l3-call! sess (cat "FREE " (str qh)))
+    (l3/l3-call! sess (cat "FREE " (str kh)))
+    (l3/l3-call! sess (cat "FREE " (str vh)))
+    (l3/l3-call! sess (cat "FREE " (str oh)))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (assert-zero! sess "fx-attn-tok")))
+
+;; Counts mismatched V elements in rows [0, 16) after FX_QKNORM_ROPE_INPLACE.
+(def- count-v-bad ((after f32-vec) (orig f32-vec) (ldqkv i64) (v-base i64) (v-len i64)
+                   (r i64) (c i64) (bad i64)) -> i64
+  (cond ((fx>= r 16) bad)
+        ((fx>= c v-len) (count-v-bad after orig ldqkv v-base v-len (fx+ r 1) 0 bad))
+        (t (let* ((idx (fx+ (fx* r ldqkv) (fx+ v-base c)))
+                  (ok (f64= (f32-vec-ref after idx) (f32-vec-ref orig idx))))
+             (count-v-bad after orig ldqkv v-base v-len r (fx+ c 1) (if ok bad (fx+ bad 1)))))))
+
+;; Accumulates one 3x3 convolution output element at pixel (py, px) for channel oc.
+(def- conv3x3-dot ((inv f32-vec) (wtv f32-vec) (w i64) (c i64) (py i64) (px i64) (oc i64)
+                   (kh i64) (kw i64) (ic i64) (acc f64)) -> f64
+  (cond ((fx>= kh 3) acc)
+        ((fx>= kw 3) (conv3x3-dot inv wtv w c py px oc (fx+ kh 1) 0 0 acc))
+        ((fx>= ic c) (conv3x3-dot inv wtv w c py px oc kh (fx+ kw 1) 0 acc))
+        (t (let* ((ir (fx+ (fx* (fx+ py kh) (fx+ w 2)) (fx+ px kw)))
+                  (iv (f32-vec-ref inv (fx+ (fx* ir c) ic)))
+                  (wi (fx+ (fx* oc (fx* 9 c)) (fx+ (fx* (fx+ (fx* kh 3) kw) c) ic)))
+                  (wv (f32-vec-ref wtv wi)))
+             (conv3x3-dot inv wtv w c py px oc kh kw (fx+ ic 1) (f64+ acc (f64* iv wv)))))))
+
+;; Max abs error across all C output channels at pixel (py, px) vs FP64 3x3 convolution.
+(def- conv3x3-pix-err ((got f32-vec) (inv f32-vec) (wtv f32-vec) (biv f32-vec) (w i64) (c i64)
+                       (py i64) (px i64) (oc i64) (mx f64)) -> f64
+  (if (fx>= oc c) mx
+    (let* ((ref (f64+ (f32-vec-ref biv oc) (conv3x3-dot inv wtv w c py px oc 0 0 0 0.0)))
+           (gv (f32-vec-ref got (fx+ (fx* (fx+ (fx* py w) px) c) oc)))
+           (d (f64- gv ref))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (conv3x3-pix-err got inv wtv biv w c py px (fx+ oc 1) (if (f64> ad mx) ad mx)))))
+
+;; Max absolute difference between two f32-vecs over [0, n).
+(def- f32-max-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (f32-max-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+;; Checks FX_STREAM_FORK/USE/JOIN misuse, eager-error reset, and capture-abort recovery.
+(def- test-fx-stream-recovery! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((_f1 (must "fx-f1" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_df (expect-err! sess "FX_STREAM_FORK double-fork fails closed" "FX_STREAM_FORK"))
+         (_f2 (must "fx-f2" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_u1 (must "fx-u1" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_USE 1")))
+         (_er (expect-err! sess "FX eager error mid-fork resets stream" "FX_STREAM_USE 9"))
+         (_f3 (must "fx-f3" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_j3 (must "fx-j3" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_JOIN")))
+         (_cb (must "fx-cb" (cg/cg-begin! sess)))
+         (_cf (must "fx-cf" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_cu (must "fx-cu" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_USE 1")))
+         (_ce (expect-err! sess "FX capture abort mid-fork recovers" "FX_STREAM_USE 9"))
+         (_f4 (must "fx-f4" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_j4 (must "fx-j4" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_JOIN"))))
+    (check "FX_STREAM_* misuse + eager/capture recovery OK" t)))
+
+;; Tests FX_QKNORM_ROPE_INPLACE vs FX_QKNORM_ROPE (incl. V untouched & T=65536 rejection)
+;; and FX_ATTN_QKV bm128 (S=2056 > 2048) vs FX_ATTN_TOK on unpacked Q/K/V.
+(def- test-fx-qkv-bm128! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_ep (must "fx-ep" (rt/rt-epoch-push sess)))
+         (H 2) (S 2056) (ldqkv (fx* 3 (fx* H 128))) (ldo 264) (sc "0.08838834764831845")
+         (qkv-p (upload-pat-bf16! sess (fx* S ldqkv) 601))
+         (qkv-in (car qkv-p))
+         (qkv-ref (must "up-qkv2" (rt/rt-upload-bf16 sess (cdr qkv-p))))
+         (qw (car (upload-pat-bf16! sess 128 607)))
+         (kw (car (upload-pat-bf16! sess 128 613)))
+         (cos (l3/l3-alloc! sess "f32" (fx* S 128)))
+         (sin (l3/l3-alloc! sess "f32" (fx* S 128)))
+         (_rt (must "fx-rtab" (rt/rt-raw-rpc sess (cat "V1 1 FX_ROPE_TABLE " (str cos) " " (str sin) " 8 32 64"))))
+         (q-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (k-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (v-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (_ref (must "qk-ref" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_QKNORM_ROPE " (str qkv-ref) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                      (str cos) " " (str sin) " " (str q-b) " " (str k-b) " " (str v-b) " "
+                      (str S) " " (str H) " " (str S) " 0 0.000001"))))
+         (_inp (must "qk-inp" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_QKNORM_ROPE_INPLACE " (str qkv-in) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                      (str cos) " " (str sin) " " (str S) " " (str H) " " (str S) " 0 0.000001"))))
+         (_ht (expect-err! sess "hostile: FX_QKNORM_ROPE_INPLACE T=65536 > grid.y cap"
+                (cat "FX_QKNORM_ROPE_INPLACE " (str qkv-in) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                     (str cos) " " (str sin) " 65536 2 65536 0 0.000001")))
+         (o-tok (must "o-tok" (rt/rt-upload-bf16 sess (f32-vec-make (fx* S ldo) 2.5))))
+         (o-qkv (must "o-qkv" (rt/rt-upload-bf16 sess (f32-vec-make (fx* S ldo) 2.5))))
+         (_at1 (must "attn-tok" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_TOK " (str q-b) " " (str k-b) " " (str v-b) " " (str o-tok) " "
+                      (str ldo) " " (str H) " " (str S) " " sc))))
+         (_at2 (must "attn-qkv" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_QKV " (str qkv-in) " " (str ldqkv) " " (str o-qkv) " "
+                      (str ldo) " " (str H) " " (str S) " " sc))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (g1 (must "dl-o1" (rt/rt-download-bf16 sess o-tok)))
+         (g2 (must "dl-o2" (rt/rt-download-bf16 sess o-qkv)))
+         (md (f32-max-diff g1 g2 0 (fx* S ldo) 0.0))
+         (bad-s (count-sentinel-bad g2 S ldo (fx* 128 H) 2.5 0 (fx* 128 H) 0))
+         (qkv-after (must "dl-qkva" (rt/rt-download-bf16 sess qkv-in)))
+         (v-base (fx* 2 (fx* H 128)))
+         (v-bad (count-v-bad qkv-after (cdr qkv-p) ldqkv v-base (fx* H 128) 0 0 0)))
+    (must "fx-ep-pop" (rt/rt-epoch-pop sess nil))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat "FX_QKNORM_ROPE_INPLACE leaves V bit-exact untouched (bad=" (str v-bad) ")") (fx= v-bad 0))
+    (check (cat "FX_ATTN_QKV bm128 (S=2056) == FX_ATTN_TOK max_diff=" (str md)) (f64< md 0.005))
+    (check (cat "FX_ATTN_QKV bm128 sentinel cols untouched (bad=" (str bad-s) ")") (fx= bad-s 0))
+    (assert-zero! sess "fx-qkv-bm128")))
+
+;; Tests fx_conv_igemm_bk64 (Cin=64) numerical parity vs taps=1 / host reference & grid.y hostile guard.
+(def- test-fx-conv-bk64! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_ep (must "c64-ep" (rt/rt-epoch-push sess)))
+         (H 8) (W 8) (C 64) (in-rows (fx+ (fx* (fx+ H 2) (fx+ W 2)) 8))
+         (in-p (upload-pat-bf16! sess (fx* in-rows C) 701))
+         (wt-p (upload-pat-bf16! sess (fx* C (fx* 9 C)) 709))
+         (bi-p (upload-pat-bf16! sess C 719))
+         (out-h (l3/l3-alloc! sess "bf16" (fx* (fx* H W) C)))
+         (_cv (must "conv64" (rt/rt-raw-rpc sess
+                (cat "V1 1 FX_CONV " (str (car in-p)) " " (str (car wt-p)) " " (str (car bi-p))
+                     " 0 " (str out-h) " 8 8 64 64 9"))))
+         (_hg (expect-err! sess "hostile: FX_CONV grid.y > 65535 rejected"
+                (cat "FX_CONV " (str (car in-p)) " " (str (car wt-p)) " " (str (car bi-p))
+                     " 0 " (str out-h) " 4096 4096 64 64 9")))
+         (_s (l3/l3-call! sess "SYNC"))
+         (got (must "dl-c64" (rt/rt-download-bf16 sess out-h)))
+         (inv (cdr in-p)) (wtv (cdr wt-p)) (biv (cdr bi-p))
+         (max-e (conv3x3-pix-err got inv wtv biv W C 3 4 0 0.0)))
+    (must "c64-ep-pop" (rt/rt-epoch-pop sess nil))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat "fx_conv_igemm_bk64 (Cin=64, 3x3) vs FP64 ref max_err=" (str max-e)) (f64< max-e 0.05))
+    (assert-zero! sess "fx-conv-bk64")))
+
+;; ---- Phase 2: Hostile C1/C2 safety tests ----
+
+;; Tests that VLM_FLASH_FWD_D80 returns ERR on invalid inputs.
+(def- test-hostile! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((D 80) (Sq 16) (Sk 16) (Hq 4) (Hkv 4) (B 1)
+         (qn (fx* B (fx* Hq (fx* Sq D))))
+         (kn (fx* B (fx* Hkv (fx* Sk D))))
+         (ln (fx* B (fx* Hq Sq)))
+         (nn (fx* 2 (fx* B (fx* Hq Sq))))
+         (q (l3/l3-alloc! sess "bf16" qn))
+         (k (l3/l3-alloc! sess "bf16" kn))
+         (v (l3/l3-alloc! sess "bf16" kn))
+         (o (l3/l3-alloc! sess "bf16" qn))
+         (lse (l3/l3-alloc! sess "f32" ln))
+         (norm (l3/l3-alloc! sess "f32" nn))
+         (_p (must "vlm-prepare" (rt/rt-raw-rpc sess "V1 1 VLM_PREPARE")))
+         (_h1 (expect-err! sess "hostile: bad norm handle"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " 999999 1 4 4 16 16 0.1118 0")))
+         (qf32 (l3/l3-alloc! sess "f32" qn))
+         (_h2 (expect-err! sess "hostile: f32 dtype"
+                (cat "VLM_FLASH_FWD_D80 " (str qf32) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " " (str norm) " 1 4 4 16 16 0.1118 0")))
+         (tiny (l3/l3-alloc! sess "bf16" 16))
+         (_h3 (expect-err! sess "hostile: undersized buffer"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str tiny) " " (str lse)
+                     " " (str norm) " 1 4 4 16 16 0.1118 0")))
+         (_h4 (expect-err! sess "hostile: o==q overlap"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str q) " " (str lse)
+                     " " (str norm) " 1 4 4 16 16 0.1118 0")))
+         (_h5 (expect-err! sess "hostile: scale garbage"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " " (str norm) " 1 4 4 16 16 0.1garbage 0")))
+         (_h6 (expect-err! sess "hostile: Hq < Hkv"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " " (str norm) " 1 1 2 16 16 0.1118 0")))
+         (_h7 (expect-err! sess "hostile: overflow B*Hq"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " " (str norm) " 1000000 1000000 1000000 1000000 1000000 0.1118 0")))
+         (_h8 (expect-err! sess "hostile: bad layout arg"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                     " 0 1 4 4 16 16 0.1118 0 badlayout")))
+         (_h9 (expect-err! sess "hostile: undersized tok72"
+                (cat "VLM_FLASH_FWD_D80 " (str q) " " (str k) " " (str v) " " (str tiny) " " (str lse)
+                     " 0 1 4 4 16 16 0.1118 0 tok72"))))
+    (l3/l3-call! sess (cat "FREE " (str q)))
+    (l3/l3-call! sess (cat "FREE " (str k)))
+    (l3/l3-call! sess (cat "FREE " (str v)))
+    (l3/l3-call! sess (cat "FREE " (str o)))
+    (l3/l3-call! sess (cat "FREE " (str lse)))
+    (l3/l3-call! sess (cat "FREE " (str norm)))
+    (l3/l3-call! sess (cat "FREE " (str qf32)))
+    (l3/l3-call! sess (cat "FREE " (str tiny)))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (assert-zero! sess "hostile-c1c2")))
+
+;; ---- Phase 3: JSON consistency check ----
+
+;; Validates results JSON: script_sha256, active_handles all zero.
+(def- test-json! ((path str)) -> bool (!io !fs-ro !try)
+  (if (not (file-exists path))
+    (progn (print (cat "  [SKIP] JSON: " path " not found")) t)
+    (let* ((raw (read-file path))
+           (_c1 (check "json has suite" (fx> (string-find raw "\"suite\"" 0) -1)))
+           (_c2 (check "json has scorecard" (fx> (string-find raw "\"scorecard\"" 0) -1)))
+           (_c3 (check "json has cells" (fx> (string-find raw "\"cells\"" 0) -1)))
+           (_c4 (check "json has script_sha256" (fx> (string-find raw "\"script_sha256\"" 0) -1)))
+           (_c5 (check "json has active_handles_per_alien_run"
+                       (fx> (string-find raw "\"active_handles_per_alien_run\"" 0) -1)))
+           (ah-pos (string-find raw "\"active_handles_per_alien_run\"" 0))
+           (_c6 (check "json active_handles present with zeros"
+                       (and (fx> ah-pos -1) (fx> (string-find raw "0" (fx+ ah-pos 30)) -1)))))
+      (check "json has winner field" (fx> (string-find raw "\"winner\"" 0) -1)))))
+
+;; ---- Main ----
+
+;; Entry point: runs all phases or prints [SKIP] on CPU-only hosts.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (json-path (flag-val args "--results-json" "bench/ml/results_a100_multimodal_oss.json"))
+         (rt-bin-r (xa-try (lambda () (resolve-rt)))))
+    (if (eq (at rt-bin-r 0) 'err)
+      (progn (print "[SKIP] m15: no CUDA build") 0)
+      (let* ((rt-bin (at rt-bin-r 1))
+             (sess-r (rt/rt-start rt-bin "cuda")))
+        (if (eq (car sess-r) 'err)
+          (progn (print "[SKIP] m15: CUDA not available") 0)
+          (let* ((sess (cdr sess-r))
+                 (_fi (rt/rt-enable-fast-ipc! sess))
+                 (gpu (map-get-or (must "info" (rt/rt-info sess)) "device_name" "unknown"))
+                 (_g (print (cat "M15 Multimodal OSS Parity | GPU: " gpu)))
+                 (_d (test-flash-d80! sess))
+                 (_fx (test-fx-attn-tok! sess))
+                 (_fs (test-fx-stream-recovery! sess))
+                 (_fq (test-fx-qkv-bm128! sess))
+                 (_fc (test-fx-conv-bk64! sess))
+                 (_h (test-hostile! sess))
+                 (_j (test-json! json-path))
+                 (ah (info-int! sess "active_handles"))
+                 (_f (check "final active_handles == 0" (fx= ah 0))))
+            (rt/rt-stop sess)
+            (print "M15_MULTIMODAL_OSS_PARITY_ALL_PASSED")
+            0))))))

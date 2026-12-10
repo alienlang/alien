@@ -1,0 +1,1926 @@
+;;; xa_render_selftest_regress.aln -- Cross-target and C++20 renderer regressions
+
+;; Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
+;; and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
+(def xar-st-wave2-typing (td) (!io !fs !exec)
+  (let* ((src (cat
+                ";; Integer score alias.\n"
+                "(type Score i64)\n"
+                ";; String-to-i64 environment map.\n"
+                "(type Env (map str i64))\n"
+                "(type (Table v) (map str v))\n"
+                "(type Thunk (fn () i64))\n"
+                "(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n"
+                "(type (Phantom v) i64)\n"
+                ";; Swap the two elements of a pair.\n"
+                "(def (swap a b) ((p (pair a b))) -> (pair b a)\n"
+                "  (cons (cdr p) (car p)))\n"
+                "(def- (id t) ((x t)) -> t\n"
+                "  (let (((y t) x)) y))\n"
+                "(defun (apply-fn a b) ((f (fn (a) b)) (x a)) -> b\n"
+                "  (f x))\n"
+                "(defun-local (const-fn a b) ((x a) (y b)) -> a\n"
+                "  x)\n"
+                "(def run-thunk ((f (fn () i64))) -> Score\n"
+                "  (f))\n"
+                "(def combine2 ((f (fn (i64 str) bool)) (n i64) (s str)) -> bool\n"
+                "  (f n s))\n"
+                "(def (map-head a b) ((xs (list a)) (f (fn (a) b))) -> (list b)\n"
+                "  (list (f (car xs))))\n"
+                "(def lookup-score ((e Env) (k str)) -> Score\n"
+                "  (map-get-or e k 0))\n"
+                "(def pvec-erl-ops ((p (pvec i64))) -> i64\n"
+                "  (if (pvecp p) (+ (pvec-len p) (pvec-ref p 0)) 0))\n"
+                "(module PolyMod\n"
+                "  (export mswap mid BoxTable)\n"
+                "  (type (BoxTable v) (map str v))\n"
+                "  ;; Module-scoped generic swap.\n"
+                "  (def (mswap a b) ((p (pair a b))) -> (pair b a)\n"
+                "    (cons (cdr p) (car p)))\n"
+                "  (def (mid a) ((x a)) -> a x))\n"
+                "(def use-mod ()\n"
+                "  (list (apply-fn (lambda (n) (+ n 1)) 41)\n"
+                "        (const-fn 7 \"ok\")\n"
+                "        (run-thunk (lambda () 99))\n"
+                "        (id 5)\n"
+                "        (PolyMod/mid 20)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "wave2-typing-all-langs" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp))
+          (xar-with-py-js-check td "w2ty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
+                          (xar-st-m-with-val td ((go-fmt-ok go-fmt-err "w2_typing.go" go-out "go") (erlc-ok erlc-err "alien_mod.erl" erl-out "erl")) (let* ((pyb (xar-which-cached "python3" td))
+                                       (nodeb (xar-which-cached "node" td))
+                                       (py-want "[42, 7, 99, 5, 20]")
+                                       (js-want "42,7,99,5,20"))
+                                  (bind (py-run py-det) (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(use_mod())\n") py-want "wave2-typing python" (cat td "/x"))
+                                    (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(useMod().map(String).join(','));\n") js-want "wave2-typing node" (cat td "/x"))
+                                      (let* ((py-chk (xar-has-all py
+                                                 "# Integer score alias.\ntype Score = int"
+                                                 "# String-to-i64 environment map.\ntype Env = dict[str, int]"
+                                                 "type Table[V] = dict[str, V]"
+                                                 "type Thunk = Callable[[], int]"
+                                                 "type Mapper[A, B] = Callable[[list[A], Callable[[A], B]], list[B]]"
+                                                 "# Swap the two elements of a pair.\ndef swap[A, B](p: tuple[A, B]) -> tuple[B, A]:"
+                                                 "def id[T](x: T) -> T:" "y: T = x"
+                                                 "def apply_fn[A, B](f: Callable[[A], B], x: A) -> B:"
+                                                 "def run_thunk(f: Callable[[], int]) -> Score:"
+                                                 "def combine2(f: Callable[[int, str], bool], n: int, s: str) -> bool:"
+                                                 "type Polymod__BoxTable[V] = dict[str, V]"
+                                                 "def polymod__mswap[A, B](p: tuple[A, B]) -> tuple[B, A]:"
+                                                 "polymod__mid("))
+                                       (js-chk (xar-has-all js "/** @typedef {bigint} Score */" "/** @typedef {ReadonlyMap<string, bigint>} Env */"
+                                                 "/** @template V @typedef {ReadonlyMap<string, V>} Table */"
+                                                 "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction swap(p)"
+                                                 "/** @template T @param {T} x @returns {T} */\nfunction id(x)"
+                                                 "/** @template V @typedef {ReadonlyMap<string, V>} Polymod__BoxTable */"
+                                                 "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction polymod__mswap(p)"))
+                                       (ts-chk (xar-has-all ts "export type Score = bigint;" "export type Env = ReadonlyMap<string, bigint>;"
+                                                 "export type Table<V> = ReadonlyMap<string, V>;"
+                                                 "export type Thunk = (() => bigint);"
+                                                 "export type Mapper<A, B> = ((a0: readonly A[], a1: ((a0: A) => B)) => readonly B[]);"
+                                                 "export function swap<A, B>(p: [A, B]): [B, A]"
+                                                 "function id<T>(x: T): T" "const y: T = x;"
+                                                 "export function runThunk(f: (() => bigint)): Score"
+                                                 "export function combine2(f: ((a0: bigint, a1: string) => boolean), n: bigint, s: string): boolean"
+                                                 "export namespace polymod"
+                                                 "export type BoxTable<V> = ReadonlyMap<string, V>;"
+                                                 "export function mswap<A, B>(p: [A, B]): [B, A]"))
+                                       (rs-chk (xar-has-all rs "pub type Score = i64;" "pub type Env = HashMap<String, i64>;"
+                                                 "pub type Table<V> = HashMap<String, V>;"
+                                                 "pub type Thunk = Box<dyn Fn() -> i64>;"
+                                                 "pub type Mapper<A, B> = Box<dyn Fn(Vec<A>, Box<dyn Fn(A) -> B>) -> Vec<B>>;"
+                                                 "pub fn swap<A, B>(p: (A, B)) -> (B, A)"
+                                                 "fn id<T>(x: T) -> T" "let y: T = x;"
+                                                 "pub fn run_thunk(f: impl Fn() -> i64) -> Score"
+                                                 "pub fn combine2(f: impl Fn(i64, String) -> bool, n: i64, s: String) -> bool"
+                                                 "pub mod polymod"
+                                                 "pub type BoxTable<V> = HashMap<String, V>;"
+                                                 "pub fn mswap<A, B>(p: (A, B)) -> (B, A)"))
+                                       (go-chk (xar-has-all go-out "type Score = int64" "type Env = map[string]int64"
+                                                 "type Table[V any] = map[string]V"
+                                                 "type Thunk = func() int64"
+                                                 "type Mapper[A any, B any] = func([]A, func(A) B) []B"
+                                                 "func swap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }"
+                                                 "func id[T any](x T) T"
+                                                 "func runThunk(f func() int64) Score"
+                                                 "func combine2(f func(int64, string) bool, n int64, s string) bool"
+                                                 "type Polymod__BoxTable[V any] = map[string]V"
+                                                 "func polymod__mswap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }"))
+                                       (erl-chk (xar-has-all erl-out
+                                                  "-export_type([score/0, env/0, table/1, thunk/0, mapper/2, phantom/1, polymod__boxtable/1])."
+                                                  "-type score() :: integer()."
+                                                  "-type env() :: #{string() => integer()}."
+                                                  "-type table(V) :: #{string() => V}."
+                                                  "-type thunk() :: fun(() -> integer())."
+                                                  "-type mapper(A, B) :: fun((list(A), fun((A) -> B)) -> list(B))."
+                                                  "-type phantom(_V) :: integer()."
+                                                  "-type polymod__boxtable(V) :: #{string() => V}."
+                                                  "-spec swap({A, B}) -> {B, A}." "-spec id(T) -> T."
+                                                  "-spec run_thunk(fun(() -> integer())) -> score()."
+                                                  "-spec combine2(fun((integer(), string()) -> boolean()), integer(), string()) -> boolean()."
+                                                  "polymod__mswap/1"
+                                                  "-spec polymod__mswap({A, B}) -> {B, A}." "al_vecp(P)"
+                                                  "al_len(P)" "al_at(P, 0)"))
+                                       (cmp-src-ok (and (not (null (car (xar-parse-lisp cmp-src)))) (xar-st-m-chk cmp-src (:has "(type Score i64)" "(type Env (map str i64))" "(type (Table v) (map str v))" "(type Thunk (fn () i64))" "(def (swap a b) ((p (pair a b))) -> (pair b a)" "(def- (id t) ((x t)) -> t" "(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b" "(def- (const-fn a b) ((x a) (y b)) -> a") (:no "(defun " "(defun-local "))))
+                                       (cmp-ast-ok (and (not (null (car (xar-parse-lisp cmp-ast)))) (xar-st-m-chk cmp-ast (:has "(type score i64)" "(type env (map str i64))" "(type (table v) (map str v))" "(type thunk (fn () i64))" "(def (swap a b)" "(def- (id t)" "(def (apply-fn a b)" "(def- (const-fn a b)") (:no "(fn nil " "(defun " "(defun-local "))))
+                                       (ok (and py-syn-ok js-syn-ok go-fmt-ok erlc-ok
+                                                py-run js-run
+                                                py-chk js-chk ts-chk rs-chk go-chk erl-chk
+                                                cmp-src-ok cmp-ast-ok)))
+                                  (bind (edge-ok edge-err) (xar-st-wave2-edge-checks td)
+                                    (let ((all-ok (and ok edge-ok)))
+                                      (xar-st-report "wave2-typing-all-langs" all-ok
+                                        (if all-ok
+                                          (cat "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
+                                               (xar-live-skip-note py-det js-det))
+                                          (cat (xar-st-m-okstrs ("py_syn" py-syn-ok py-syn-err) ("js_syn" js-syn-ok js-syn-err) ("gofmt" go-fmt-ok go-fmt-err) ("erlc" erlc-ok erlc-err))
+                                               " py_run=" (if py-run "t" (cat "nil:" py-det))
+                                               " js_run=" (if js-run "t" (cat "nil:" js-det))
+                                               (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts" ts-chk) ("rs" rs-chk) ("go" go-chk) ("erl" erl-chk) ("cmp_src" cmp-src-ok) ("cmp_ast" cmp-ast-ok)) " " edge-err))))))))))))))))
+
+;; Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
+(def xar-st-sol-1-shebang-eof (td) (!io !fs !exec !try)
+  (let* ((self-r (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
+         (self-exe (if (and (eq (at self-r 0) 'ok) (stringp (at self-r 1)) (fx> (len (at self-r 1)) 0))
+                     (at self-r 1)
+                     (car (sys-argv))))
+         (f-sb (xar-path-join td "shebang.aln"))
+         (f-out (xar-path-join td "out.bin"))
+         (f-cmp (xar-path-join td "cmp.bin"))
+         (u-dir (xar-path-join td "u"))
+         (_w (write-file f-sb "#!"))
+         (_mu (sys-mkdir u-dir))
+         (r-pipe (sys-exec (list self-exe "--lang" "compact" "--file" f-sb) ""))
+         (r-file (sys-exec (list "/bin/sh" "-c" "\"$1\" --lang compact --file \"$2\" > \"$3\"" "_" self-exe f-sb f-out) ""))
+         (file-bytes (if (fx= (car r-file) 0) (read-file f-out) ""))
+         (r-cmp (sys-exec (list "/bin/sh" "-c" "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"" "_" self-exe f-sb f-cmp) ""))
+         (cmp-bytes (if (fx= (car r-cmp) 0) (read-file f-cmp) ""))
+         (r-unlk (sys-exec (list "/bin/sh" "-c"
+                                 "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-"
+                                 "_" self-exe f-sb u-dir)
+                           ""))
+         (u-entries (sys-readdir u-dir))
+         (r-sock (sys-exec (list "/bin/sh" "-c"
+                                 "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi"
+                                 "_" self-exe f-sb)
+                           ""))
+         (ok (and (fx= (car r-pipe) 0)
+                  (equal (cadr r-pipe) "#!")
+                  (fx= (car r-file) 0)
+                  (equal file-bytes "#!")
+                  (fx= (car r-cmp) 0)
+                  (equal cmp-bytes "#!AFTER\n")
+                  (fx= (car r-unlk) 0)
+                  (equal (cadr r-unlk) "#!")
+                  (null u-entries)
+                  (fx= (car r-sock) 0))))
+    (xar-st-report "sol-1-shebang-eof-stdout" ok
+      (if ok
+        "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair"
+        (cat "pipe=" (format-sexp (cadr r-pipe)) " file=" (format-sexp file-bytes)
+             " cmp=" (format-sexp cmp-bytes) " unlk=" (format-sexp (cadr r-unlk))
+             " u-ent=" (format-sexp u-entries) " sock-rc=" (str (car r-sock)))))))
+
+;; Regression check for N-23 (`defmacro` in Py/JS/TS/Rust), N-24 (TS hoisted ES `import` outside
+;; `export namespace` with docblock preservation & dedup), and N-25 (Rust typed `let`/`let*` of `fn`).
+(def xar-st-neon-n23-n24-n25 (td) (!io !fs !exec !try)
+  (let* ((src-mac (cat
+                    ";; Top-level addition macro.\n"
+                    "(defmacro add-mac (a b) `(+ ,a ,b))\n"
+                    ";; Module with macros.\n"
+                    "(module m_mac\n"
+                    "  (import result)\n"
+                    "  (export try-it when-mac)\n"
+                    "  ;; Captures thunk error.\n"
+                    "  (defmacro try-it (thunk) `(from-try (xa-try ,thunk)))\n"
+                    "  ;; Conditional sequence macro.\n"
+                    "  (defmacro when-mac (c &rest body)\n"
+                    "    (cond\n"
+                    "      ((null body) `(if ,c nil nil))\n"
+                    "      (t `(if ,c (progn ,@body) nil)))))\n"))
+         (src-mac-rs (cat
+                       ";; Typed top-level macro.\n"
+                       "(defmacro id-num ((x i64)) -> i64 x)\n"
+                       "(module m_typed\n"
+                       "  ;; Typed module macro.\n"
+                       "  (defmacro inc-num ((x i64)) -> i64 (+ x 1)))\n"))
+         (src-ts (cat
+                   ";; First module doc.\n"
+                   "(module mod_a\n"
+                   "  (import result)\n"
+                   "  (import str :as s)\n"
+                   "  (import path :only (join))\n"
+                   "  ;; Child doc after imports.\n"
+                   "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n"
+                   ";; Second module doc.\n"
+                   "(module mod_b\n"
+                   "  (import str :as s)\n"
+                   "  (module inner_b\n"
+                   "    (import json :as j)\n"
+                   "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n"))
+         (src-rs-let (cat
+                       "(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n"
+                       "  (let (((h (fn (i64) i64)) g)) h))\n"
+                       "(def fb ((g (fn (i64) i64))) -> (fn (i64) i64)\n"
+                       "  (let* (((h (fn (i64) i64)) g) ((k (fn (i64) i64)) h)) k))\n"
+                       "(def fc () -> i64\n"
+                       "  (let (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) (funcall h 41)))\n"
+                       "(def fc-ret () -> (fn (i64) i64)\n"
+                       "  (let* (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) h))\n"
+                       "(def fc-cap ((a i64)) -> i64\n"
+                       "  (par-let (((h (fn (i64) i64)) (lambda (x) (+ x a)))) (funcall h 41)))\n"
+                       "(type F1 (fn (i64) i64))\n"
+                       "(def fc-ho ((cb F1)) -> i64\n"
+                       "  (let (((h (fn ((fn (i64) i64) i64) i64)) (lambda (g x) (funcall g x))))\n"
+                       "    (funcall h cb 41)))\n"
+                       "(def fd1 ((xs (vec (fn (i64) i64)))) -> (vec (fn (i64) i64))\n"
+                       "  (let (((ys (vec (fn (i64) i64))) xs)) ys))\n"
+                       "(def fd2 ((xs (list (fn (i64) i64)))) -> (list (fn (i64) i64))\n"
+                       "  (let* (((ys (list (fn (i64) i64))) xs)) ys))\n"
+                       "(def fd3 ((p (pair (fn (i64) i64) i64))) -> (pair (fn (i64) i64) i64)\n"
+                       "  (let* (((q (pair (fn (i64) i64) i64)) p)) q))\n"))
+         (p-mac (xar-parse-lisp src-mac))
+         (p-mrs (xar-parse-lisp src-mac-rs))
+         (p-ts (xar-parse-lisp src-ts))
+         (p-let (xar-parse-lisp src-rs-let)))
+    (if (or (null (car p-mac)) (null (car p-mrs)) (null (car p-ts)) (null (car p-let)))
+      (xar-st-report "neon-n23-n24-n25" nil "parse failure in regression test sources")
+      (xar-st-m-render-src src-mac
+        (cdr p-mac)
+        ((m-py "py") (m-js "js") (m-ts "ts") (m-rs "rust"))
+        (let* ((mrs-out (xar-st-m-rs src-mac-rs (cdr p-mrs) "rust" nil))
+               (ts-out (xar-st-m-rs src-ts (cdr p-ts) "ts" nil))
+               (let-rs (xar-st-m-rs src-rs-let (cdr p-let) "rust" nil)))
+          (xar-with-py-js-check td "n23m" m-py m-js py-ok py-err js-ok js-err
+                        (xar-st-m-with-val td ((mts-ok mts-err "n23_mac.ts" m-ts "ts") (ts-ok ts-err "n24_hoist.ts" ts-out "ts") (mrs-ok mrs-err "n23_typed_mac.rs" mrs-out "rust") (lrs-ok lrs-err "n25_let_fn.rs" let-rs "rust")) (let* ((n23-chk
+                                           (and (not (xar-str-contains-p m-py "defmacro(")) (not (xar-str-contains-p m-js "defmacro(")) (not (xar-str-contains-p m-ts "defmacro(")) (not (xar-str-contains-p m-rs "defmacro(")) (xar-has-all m-py
+                                                                                                                                                                                                                                  "# Top-level addition macro.\n# macro\ndef add_mac(a, b):"
+                                                                                                                                                                                                                                  "# macro\ndef m_mac__try_it(thunk):"
+                                                                                                                                                                                                                                  "# macro\ndef m_mac__when_mac(c, *body):")
+                                                (xar-has-all m-js
+                                                  "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)"
+                                                  "// macro\nfunction m_mac__whenMac(c, ...body)")
+                                                (xar-has-all m-ts "import * as result from \"./result\";"
+                                                  "// macro\nexport function addMac(a: unknown, b: unknown): unknown"
+                                                  "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown")
+                                                (xar-has-all m-rs
+                                                  "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val"
+                                                  "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val"
+                                                  "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val")))
+                                         (imp-s-pos (string-find ts-out "import * as s from \"./str\";" 0))
+                                         (imp-s-dup (if (fx< imp-s-pos 0) -1
+                                                      (string-find ts-out "import * as s from \"./str\";" (fx+ imp-s-pos 1))))
+                                         (ns-a-pos (string-find ts-out "/** First module doc. */\nexport namespace mod_a" 0))
+                                         (imp-j-pos (string-find ts-out "import * as j from \"./json\";" 0))
+                                         (ns-b-pos (string-find ts-out "/** Second module doc. */\nexport namespace mod_b" 0))
+                                         (n24-chk
+                                           (and (fx>= imp-s-pos 0) (fx< imp-s-dup 0) (fx>= ns-a-pos 0) (fx< imp-s-pos ns-a-pos) (fx>= imp-j-pos 0) (fx>= ns-b-pos 0) (fx< imp-j-pos ns-b-pos) (xar-st-m-chk ts-out (:has "import * as result from \"./result\";" "import { join } from \"./path\";" "  /** Child doc after imports. */\n  export function fa(") (:no "  import "))))
+                                         (n25-chk
+                                           (xar-st-m-chk let-rs (:has "let h = g;" "let k = h;" "let h = (|x: i64| -> i64 {" "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;" "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;") (:no "let h: impl Fn" "let k: impl Fn")))
+                                         (ok (and py-ok js-ok mts-ok ts-ok mrs-ok lrs-ok n23-chk n24-chk n25-chk)))
+                                    (xar-st-report "neon-n23-n24-n25" ok
+                                      (if ok
+                                        "N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings"
+                                        (cat (xar-st-m-okstrs ("py" py-ok py-err) ("js" js-ok js-err) ("mts" mts-ok mts-err) ("ts" ts-ok ts-err) ("mrs" mrs-ok mrs-err) ("lrs" lrs-ok lrs-err))
+                                             (xar-st-m-flags ("n23" n23-chk) ("n24" n24-chk) ("n25" n25-chk)) " errs=" py-err "|" js-err "|" mts-err "|" ts-err "|" mrs-err "|" lrs-err)))))))))))
+
+;; Check Wave-T7 tuple, binding, narrowing, callable and future types across the seven original targets.
+;; Exercise effect polymorphism and validate output with the host tools when available.
+(def xar-st-t7-types-all-langs (td) (!io !fs !exec)
+  (let* ((src (cat
+                "(data (Option a) None (Some (val a)))\n"
+                "(type MaybeInt (? i64))\n"
+                "(type MaybeFn (? (fn (i64) i64)))\n"
+                "(type Triple (tuple i64 str bool))\n"
+                "(type Single (tuple i64))\n"
+                "(type IntFut (future i64))\n"
+                "(type AnyFut future)\n"
+                "(type PureThunk (fn () i64 ()))\n"
+                "(type IoCb (fn (i64) str !io))\n"
+                "(type RetOne (values i64))\n"
+                "(type RetTwo (values i64 str))\n"
+                "(type (EffAlias a !e) (fn (a) a !e))\n"
+                "(type LongFnEmptyEff (fn (VeryLongTypeNameOne VeryLongTypeNameTwo VeryLongTypeNameThree) VeryLongReturnTypeName ()))\n"
+                "(def !reset ((b i64)) -> i64 (+ b 1))\n"
+                "(def keep-bang-call ((!buf i64)) -> i64\n"
+                "  (!reset !buf)\n"
+                "  !buf)\n"
+                "(def single-val ((n i64)) -> (values i64)\n"
+                "  (values n))\n"
+                "(def empty-vals () -> (values)\n"
+                "  (values))\n"
+                "(def use-single-bind ((n i64)) -> i64\n"
+                "  (+ 1 (bind ((a i64)) (single-val n) a)))\n"
+                "(def maybe-inc ((x (? i64)) (xs (list (? i64)))) -> (? i64)\n"
+                "  (if (null x) nil (+ x 1)))\n"
+                "(def pair-vals ((n i64)) -> (values i64 str)\n"
+                "  (values (+ n 1) \"ok\"))\n"
+                "(def use-typed-bind ((n i64)) -> i64\n"
+                "  (bind ((a i64) (b str)) (pair-vals n)\n"
+                "    (mv-let ((c i64) d) (values a (len b))\n"
+                "      (+ c d))))\n"
+                "(def use-typed-lambda ((n i64)) -> i64\n"
+                "  (let ((add (lambda ((x i64) y) -> i64 (+ x y)))\n"
+                "        (inc (lambda ((z i64)) (+ z 1))))\n"
+                "    (funcall add (funcall inc n) 10)))\n"
+                "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n"
+                "  (match o\n"
+                "    (None None)\n"
+                "    ((Some v) (Some (funcall f v)))))\n"
+                "(def (with-io-eff a !e) ((f (fn (a) a (!io !e))) (x a)) -> a (!io !e)\n"
+                "  (funcall f x))\n"
+                "(def run-pure-cb ((f (fn () i64 ()))) -> i64 (!pure)\n"
+                "  (funcall f))\n"
+                "(def mk-triple () -> (tuple i64 str bool)\n"
+                "  #(1 \"hi\" t))\n"
+                "(def mk-single ((n i64)) -> (tuple i64)\n"
+                "  #(n))\n"
+                "(def fut-pass ((ft (future i64)) (raw future)) -> (future i64)\n"
+                "  (if (null raw) ft ft))\n"
+                "(def t7-demo () -> i64\n"
+                "  (let* ((a (use-typed-bind 10))\n"
+                "         (b (use-typed-lambda 5))\n"
+                "         (c (maybe-inc 3 nil))\n"
+                "         (d (run-pure-cb (lambda () -> i64 7)))\n"
+                "         (e (use-single-bind 2))\n"
+                "         (f (keep-bang-call 4)))\n"
+                "    (+ (+ (+ a b) (+ c d)) (+ e f))))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "t7-types-all-langs" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (xar-st-m-render-src src
+          forms
+          ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp))
+          (xar-with-py-js-check td
+            "t7ty"
+            py
+            js
+            py-syn-ok
+            py-syn-err
+            js-syn-ok
+            js-syn-err
+            (xar-st-m-with-val td
+              ((ts-ok ts-err "t7_typing.ts" ts "ts") (go-ok go-err "t7_typing.go" go-out "go") (erl-ok erl-err "alien_mod.erl" erl-out "erl"))
+              (let* ((pyb (xar-which-cached "python3" td))
+                     (nodeb (xar-which-cached "node" td))
+                     (py-want "47")
+                     (js-want "47"))
+                (bind (py-run0 py-det) (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(t7_demo())\n") py-want "t7-types python" (cat td "/x"))
+                  (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(String(t7Demo()));\n") js-want "t7-types node" (cat td "/x"))
+                    (let* ((py-any-src "(def any-tup ((x tuple) (y (? any))) -> (? any) (if (null y) nil x))\n")
+                     (py-any-p (xar-parse-lisp py-any-src))
+                     (py-any-ok
+                       (if (or (null (car py-any-p)) (equal pyb ""))
+                         t
+                         (let* ((pya (xar-st-m-rs py-any-src (cdr py-any-p) "py" nil))
+                                (rr (sys-exec (list pyb "-") (cat pya "\nprint(any_tup((1,), 2))\n"))))
+                           (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) "(1,)")))))
+                     (py-run (and py-any-ok py-run0))
+                     (py-chk
+                       (xar-st-m-chk py (:has "| 2 effectful]" "_bangreset(_bangbuf)" "type MaybeInt = int | None" "type Triple = tuple[int, str, bool]" "type Single = tuple[int]" "type IntFut = Future[int]" "type AnyFut = Future[Any]" "type PureThunk = Callable[[], int]" "type IoCb = Callable[[int], str]" "type RetOne = int" "type RetTwo = tuple[int, str]" "def maybe_inc(x: int | None, xs: list[int | None]) -> int | None:" "a, b = pair_vals(n)" "c, d = (a, al_len(b))" "add = (lambda x, y: (x + y))" "inc = (lambda z: (z + 1))" "# !caps: !e\ndef option_map[A, B](o: Option[A], f: Callable[[A], B]) -> Option[B]:" "# !caps: (!io !e)\ndef with_io_eff[A](f: Callable[[A], A], x: A) -> A:" "def fut_pass(ft: Future[int], raw: Future[Any]) -> Future[int]:") (:no "def option_map[A, B," "# !caps: (!reset !buf)")))
+                     (js-chk
+                       (xar-st-m-chk js (:has "@typedef {(bigint | null)} MaybeInt" "@typedef {[bigint, string, boolean]} Triple" "@typedef {Promise<bigint>} IntFut" "@typedef {Promise<any>} AnyFut" "const [a, b] = pairVals(n);" "const [c, d] = [a, al_len(b)];" "const a = singleVal(n);" "const add = ((x, y) => {" "@template A, B" "@caps !e" "function optionMap(o, f)") (:no "@template A, B," "@caps (!reset !buf)")))
+                     (ts-chk
+                       (xar-st-m-chk ts (:has "export type MaybeInt = bigint | null;" "export type MaybeFn = ((a0: bigint) => bigint) | null;" "export type Triple = [bigint, string, boolean];" "export type Single = [bigint];" "export type IntFut = Promise<bigint>;" "export type AnyFut = Promise<any>;" "export type PureThunk = (() => bigint);" "export type IoCb = ((a0: bigint) => string);" "export type RetOne = bigint;" "export type RetTwo = [bigint, string];" "export function singleVal(n: bigint): bigint {\n  return n;" "const a: bigint = singleVal(n);" "export function maybeInc(x: bigint | null, xs: readonly (bigint | null)[]): bigint | null" "const [a, b]: [bigint, string] = pairVals(n);" "const [c, d]: [bigint, unknown] = [a, al_len(b)];" "const add = ((x: bigint, y: any): bigint => {" "const inc = ((z: bigint) => {" "/** @caps !e */\nexport function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>" "/** @caps (!io !e) */\nexport function withIoEff<A>(f: ((a0: A) => A), x: A): A") (:no "optionMap<A, B,")))
+                     (rs-chk
+                       (xar-st-m-chk rs (:has "pub type MaybeInt = Option<i64>;" "pub type Triple = (i64, String, bool);" "pub type Single = (i64,);" "pub type IntFut = Future<i64>;" "pub type AnyFut = Future<Value>;" "pub type PureThunk = Box<dyn Fn() -> i64>;" "pub type IoCb = Box<dyn Fn(i64) -> String>;" "pub type RetOne = i64;" "pub type RetTwo = (i64, String);" "let (a, b): (i64, String) = pair_vals(n);" "let (c, d): (i64, _) = (a, b.len());" "let add = (|x: i64, y| -> i64 {" "let inc = (|z: i64| {" "// !caps: !e\npub fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>" "// !caps: (!io !e)\npub fn with_io_eff<A>(f: impl Fn(A) -> A, x: A) -> A") (:no "option_map<A, B,")))
+                     (go-chk
+                       (xar-st-m-chk go-out (:has "type MaybeInt = *int64" "type Triple = []any" "type Single = []any" "type IntFut = any" "type AnyFut = any" "type PureThunk = func() int64" "type IoCb = func(int64) string" "type RetOne = int64" "func emptyVals() any {" "func maybeInc(x *int64, xs []*int64) *int64" "func pairVals(n int64) (int64, string)" "a, b := pairVals(n)" "c, d := a, alLen(b)" "add := func(x int64, y any) int64 {" "// !caps: !e\nfunc optionMap[A any, B any](o Option[A], f func(A) B) Option[B]" "// !caps: (!io !e)\nfunc withIoEff[A any](f func(A) A, x A) A") (:no "optionMap[A any, B any,")))
+                     (erl-chk
+                       (xar-st-m-chk erl-out (:has "-type effalias(A) :: fun((A) -> A)." "-type maybeint() :: integer() | nil." "-type triple() :: {integer(), string(), boolean()}." "-type single() :: {integer()}." "-type intfut() :: any()." "-type anyfut() :: any()." "-type purethunk() :: fun(() -> integer())." "-type iocb() :: fun((integer()) -> string())." "-type retone() :: integer()." "-type rettwo() :: {integer(), string()}." "% -spec maybe_inc(integer() | nil, list(integer() | nil)) -> integer() | nil." "% -spec pair_vals(integer()) -> {integer(), string()}." "{values, A, B} = pair_vals(N)" "Add = fun(X, Y) -> (X + Y) end" "% !caps: !e\n% -spec option_map(option(A), fun((A) -> B)) -> option(B)." "% !caps: (!io !e)\n% -spec with_io_eff(fun((A) -> A), A) -> A.") (:no "effalias(A,")))
+                     (cmp-ok
+                       (and (not (null (car (xar-parse-lisp cmp-src))))
+                            (not (null (car (xar-parse-lisp cmp-ast))))
+                            (not (xar-str-contains-p cmp-ast "verylongreturntypename\n      nil"))
+                            (xar-has-all cmp-src "(? i64)" "(tuple i64 str bool)" "(future i64)" "(fn () i64 ())" "(fn (a) b !e)"
+                              "(def (option-map a b !e)"
+                              "(lambda ((x i64) y) -> i64" "(bind ((a i64) (b str))")
+                            (xar-has-all cmp-ast "(? i64)" "(tuple i64 str bool)" "(future i64)" "(fn () i64 ())" "(fn (a) b !e)"
+                              "(def (option-map a b !e)"
+                              "(lambda ((x i64) y) -> i64" "(bind ((a i64) (b str))")))
+                     (ok (and py-syn-ok js-syn-ok ts-ok go-ok erl-ok
+                              py-run js-run py-chk js-chk ts-chk rs-chk
+                              go-chk erl-chk cmp-ok)))
+                (xar-st-report "t7-types-all-langs" ok
+                  (if ok
+                    (cat "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok" (xar-live-skip-note py-det js-det))
+                    (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("erl" erl-ok erl-err))
+                         " py-run=" (if py-run "t" (cat "nil(" py-det ")"))
+                         " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cmp" cmp-ok)) ))))))))))))))
+
+;; Compute the longest single line length in a rendered output string for readability checks.
+(def xar-st-max-line-len-loop ((s str) (i i64) (n i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx< nl 0) n nl))
+           (ln (fx- end i))
+           (mx2 (if (fx> ln mx) ln mx)))
+      (xar-st-max-line-len-loop s (fx+ end 1) n mx2))))
+
+;; Verify multi-line formatting across Go, JS, TS, Python, Rust, and Erlang avoids giant single-line match/guard/list/and chains.
+(def xar-st-readable-multiline (td) (!io !fs !exec)
+  (let* ((src (cat
+                "(data (Option a) (None) (Some (val a)))\n"
+                "(data Req (JitReq (reply-pid pid) (reply-port i64) (code list) (fn-name str) (payload map)) (Bye))\n"
+                "(def unwrap-pos ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))\n"
+                "  (match opt\n"
+                "    (None fallback)\n"
+                "    ((Some v) :when (> v 0) v)\n"
+                "    ((Some _) fallback)))\n"
+                "(def handle-req ((r Req)) -> i64\n"
+                "  (match r\n"
+                "    ((JitReq reply-pid reply-port code fn-name payload) :when (and (>= reply-port 1024) (<= reply-port 65535))\n"
+                "     reply-port)\n"
+                "    (Bye 0)))\n"
+                "(def big-struct (a b c d e f g h)\n"
+                "  (list 'summary (list 'alpha a 'beta b 'gamma c 'delta d) (list 'epsilon e 'zeta f 'eta g 'theta h)))\n"
+                "(def long-and (a b c d e f)\n"
+                "  (and (numberp a) (> a 0) (numberp b) (> b 0) (numberp c) (> c 0) (numberp d) (> d 0) (numberp e) (numberp f)))\n"
+                "(def bad-subpat ((opt (Option any))) -> i64\n"
+                "  (match opt ((Some (cons 1)) 5) (_ 0)))\n"
+                "(def long-py-guard ((opt (Option i64)) (a i64) (b i64) (c i64) (d i64)) -> i64\n"
+                "  (match opt ((Some v) :when (and (> v 0) (> a 0) (> b 0) (> c 0) (> d 0) (< v 100) (< a 100) (< b 100) (< c 100)) v) (_ -1)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "readable-multiline" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go "go") (er "erl"))
+          (xar-with-py-js-check td "ml" py js py-ok py-err js-ok js-err
+                      (bind (go-ok go-err) (xar-st-go-check-one td "ml" go)
+                        (xar-st-m-with-val td ((er-ok er-err "alien_mod.erl" er "erl")) (let* ((mx-py (xar-st-max-line-len-loop py 0 (len py) 0))
+                                   (mx-js (xar-st-max-line-len-loop js 0 (len js) 0))
+                                   (mx-ts (xar-st-max-line-len-loop ts 0 (len ts) 0))
+                                   (mx-rs (xar-st-max-line-len-loop rs 0 (len rs) 0))
+                                   (mx-go (xar-st-max-line-len-loop go 0 (len go) 0))
+                                   (mx-er (xar-st-max-line-len-loop er 0 (len er) 0))
+                                   (go-clean (xar-st-m-chk go (:has "if __xar_v, ok := __xar_m.(Some[int64]); ok" "if __xar_v, ok := __xar_m.(JitReq); ok" "if _, ok := __xar_m.(Some[any]); ok {\n\t\tif false {") (:no "func() bool { _, ok :=" "&& func(")))
+                                   (js-clean (xar-st-m-chk js (:has "const replyPid = __xar_m.replyPid;") (:no "&& ((replyPid")))
+                                   (py-clean (and (xar-str-contains-p py "\n            (a > 0) and\n")
+                                                  (equal (xar-wrap-py-cond "(a) and\n(b)") "(\n    (a) and\n    (b)\n)")))
+                                   (lens-ok (and (fx<= mx-py 125) (fx<= mx-rs 125) (fx<= mx-go 105) (fx<= mx-er 175)))
+                                   (ok (and py-ok js-ok go-ok er-ok go-clean js-clean py-clean lens-ok)))
+                              (xar-st-report "readable-multiline" ok
+                                (cat "py=" (str mx-py) " js=" (str mx-js) " ts=" (str mx-ts)
+                                     " rs=" (str mx-rs) " go=" (str mx-go) " erl=" (str mx-er)
+                                     " syn=" (xar-okstr py-ok py-err) "/" (xar-okstr js-ok js-err)
+                                     "/" (xar-okstr go-ok go-err) "/" (xar-okstr er-ok er-err)
+                                     " clean=" (xar-st-m-tf go-clean) "/" (xar-st-m-tf js-clean) "/" (xar-st-m-tf py-clean))))))))))))
+
+;; Verify improper `case` key lists raise a clean error (never uncaught `Expected pair`) across all 6
+;; non-compact targets.
+(def xar-st-r17-improper-case-ok (forms langs) !try
+  (if (null langs)
+    t
+    (let* ((lg (car langs))
+           (tr (xa-try (lambda () (xar-render-program forms lg nil)))))
+      (if (and (vecp tr) (eq (at tr 0) 'err)
+               (xar-str-contains-p (str (at tr 1)) "proper list"))
+        (xar-st-r17-improper-case-ok forms (cdr langs))
+        nil))))
+
+;; Validate an Erlang rendered string by writing it to `alien_mod.erl`, running `erlc`, and cleaning up.
+(def xar-st-check-erl-str (td src-erl) (!io !fs !exec)
+  (xar-st-m-with-val td ((ok err "alien_mod.erl" src-erl "erl")) (values ok err)))
+
+;; Check R1..R9 renderer regressions across Py/JS/TS/Rust/Go/Erlang with live tool validation.
+(def xar-st-neon-r1-r9 (td) (!io !fs !exec !try)
+  (let* ((s-r1 "(def main () (let ((x 1)) x) (let ((x 2)) x))\n")
+         (s-r2 "(defmacro m-qq (x) ``(+ ,,x 1))\n(defmacro m-bad-th () `(->>))\n(def main () 42)\n")
+         (s-r2-rs "(newtype Score i64)\n(def main () 42)\n")
+         (s-r3 (cat "(module adt.core\n"
+                    "  (export Option None Some unwrap-or)\n"
+                    "  (data (Option a) (None) (Some (val a)))\n"
+                    "  (def unwrap-or ((o (Option i64)) (d i64)) -> i64 (match o (None d) ((Some v) v))))\n"
+                    "(import adt.core :as adt)\n"
+                    "(def main () (adt/unwrap-or (adt/Some 7) 0))\n"))
+         (s-r456 (cat "(struct ri22b (p i64) (q i64))\n"
+                      "(struct Pair2 (a-1 i64) (a1 i64))\n"
+                      "(def f (x y) (match (list x y) ((list a b) :when (eq a (not b)) 1) (_ 0)))\n"
+                      "(def main () (let ((p (make-pair2 10 20))) (list (f t nil) (ri22b-p (make-ri22b 42 7)) (pair2-a-1 p) (pair2-a1 p))))\n"))
+         (s-r7 "(def f (x) (match x (_ 2) (\"a\" 1)))\n(def main () (f \"a\"))\n")
+         (s-r8 "(def main () (let ((v (f64-vec-from-list (list 1.5 2.5)))) (list (f64-vec-len v) (f64-vec-ref v 1))))\n")
+         (s-r9 (cat "(def sum-all (a &rest xs) (cons a xs))\n"
+                    "(defmacro m-var (&rest xs) `(list ,@xs))\n"
+                    "(def main () (list (sum-all 1 2 3) (m-var 4 5 6)))\n"))
+         (p1 (xar-parse-lisp s-r1))
+         (p2 (xar-parse-lisp s-r2))
+         (p2r (xar-parse-lisp s-r2-rs))
+         (p3 (xar-parse-lisp s-r3))
+         (p456 (xar-parse-lisp s-r456))
+         (p7 (xar-parse-lisp s-r7))
+         (p8 (xar-parse-lisp s-r8))
+         (p9 (xar-parse-lisp s-r9)))
+    (if (or (null (car p1)) (null (car p2)) (null (car p2r)) (null (car p3)) (null (car p456))
+            (null (car p7)) (null (car p8)) (null (car p9)))
+      (values nil "parse error in r1-r9 fixtures")
+      (xar-st-m-render (cdr p1)
+        ((r1-js "js") (r1-ts "ts") (r1-go "go"))
+        (let* ((r2-erl (xar-st-m-r (cdr p2) "erl" nil))
+               (r2-rs (xar-st-m-r (cdr p2r) "rust" nil))
+               (r2-go (xar-st-m-r (cdr p2) "go" nil))
+               (r3-ts (xar-st-m-rs s-r3 (cdr p3) "ts" nil))
+               (r456-erl (xar-st-m-rs s-r456 (cdr p456) "erl" nil))
+               (r7-py (xar-st-m-r (cdr p7) "py" nil)))
+          (xar-st-m-render (cdr p8) ((r8-py "py") (r8-js "js") (r8-go "go") (r8-erl "erl")) (xar-st-m-render (cdr p9) ((r9-py "py") (r9-go "go") (r9-erl "erl")) (let* ((f-r1js (xar-path-join td "r1.js"))
+(f-r1ts (xar-path-join td "r1.ts"))
+(f-r1go (xar-path-join td "r1.go"))
+(f-r3ts (xar-path-join td "r3.ts")))
+(write-file f-r1js r1-js)
+(write-file f-r1ts r1-ts)
+(write-file f-r1go r1-go)
+(write-file f-r3ts r3-ts)
+(bind (ok1j e1j) (xar-validate-js f-r1js)
+(bind (ok1t e1t) (xar-validate-ts f-r1ts)
+(bind (ok1g e1g) (xar-validate-go f-r1go)
+(bind (ok2e e2e) (xar-st-check-erl-str td r2-erl)
+(bind (ok3t e3t) (xar-validate-ts f-r3ts)
+(bind (ok456 e456) (xar-st-check-erl-str td r456-erl)
+(bind (ok8e e8e) (xar-st-check-erl-str td r8-erl)
+(bind (ok9e e9e) (xar-st-check-erl-str td r9-erl)
+(xar-safe-unlink f-r1js)
+(xar-safe-unlink f-r1ts)
+(xar-safe-unlink f-r1go)
+(xar-safe-unlink f-r3ts)
+(let* ((ok7 (xar-st-run-py td "r7 wildcard" r7-py "print(main())" "2"))
+(ok8p (xar-st-run-py td "r8 f64-vec py" r8-py "print(main())" "[2, 2.5]"))
+(nodeb (xar-which-cached "node" td))
+(ok8j (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat r8-js "\nconsole.log(main().map(String).join(','));\n") "2,2.5" "r8 f64-vec js" (cat td "/x")))
+(txt-ok (and (xar-st-m-chk r2-rs (:has "#[repr(transparent)]" "pub struct Score(pub i64);") (:no "newtype(" "al_toplevel")) (xar-str-contains-p r2-erl "[quasiquote, ['+', [unquote, X], 1]]") (xar-str-contains-p r2-go "alList(alSym(\"unquote\"), alUnquote(x))") (xar-st-m-chk r3-ts (:has "adt.core.unwrapOr(adt.core.Some(7n), 0n)") (:no "import adt = adt.core;")) (xar-st-m-chk r456-erl (:has "make_pair2(A1, A1_1)") (:no "ri22b_p(X)")) (xar-str-contains-p r8-go "alVecFromList(") (xar-has-all r9-py
+"def sum_all(a, *xs):"
+"def m_var(*xs):") (xar-has-all r9-go
+"func sumAll(a any, xs ...any) any"
+"func mVar(xs ...any) any") (xar-has-all r9-erl
+"sum_all(1, [2, 3])"
+"m_var([4, 5, 6])")))
+(all-ok (and ok1j ok1t ok1g ok2e ok3t ok456 ok8e ok9e ok7 ok8p ok8j txt-ok)))
+(values all-ok
+(if all-ok ""
+(cat "r1-r9[1j=" (xar-okstr ok1j e1j) " 1t=" (xar-okstr ok1t e1t)
+" 1g=" (xar-okstr ok1g e1g) " 2e=" (xar-okstr ok2e e2e)
+" 3t=" (xar-okstr ok3t e3t) " 456=" (xar-okstr ok456 e456)
+" 8e=" (xar-okstr ok8e e8e) " 9e=" (xar-okstr ok9e e9e)
+(xar-st-m-flags ("7" ok7) ("8p" ok8p) ("8j" ok8j) ("txt" txt-ok)) "]"))))))))))))))))))))
+
+;; Compile and execute an Erlang rendered module via `erlc` + `erl -noshell`, checking output equals
+;; `want` (reporting `[SKIP]` when `erlc` or `erl` is absent).
+(def xar-st-run-erl (td label src-erl eval-expr want) (!io !fs !exec)
+  (let ((erlc (xar-which-cached "erlc" td))
+        (erl (xar-which "erl")))
+    (cond
+      ((equal erlc "")
+       (progn (xar-skip "erlc" label (cat td "/x")) t))
+      ((equal erl "")
+       (progn (xar-skip "erl" label (cat td "/x")) t))
+      (t
+       (let ((ep (xar-path-join td "alien_mod.erl")))
+         (write-file ep src-erl)
+         (let ((cr (sys-exec (list erlc "-o" td ep) "")))
+           (xar-safe-unlink ep)
+           (if (not (fx= (car cr) 0))
+             (progn (xar-safe-unlink (xar-path-join td "alien_mod.beam")) nil)
+             (let ((rr (sys-exec (list erl "-noshell" "-pa" td "-eval"
+                                   (cat "io:format(\"~p~n\", [" eval-expr "]), halt(0).")) "")))
+               (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
+               (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))))))))))
+
+;; Build a repeated ASCII string of length `n` for testing >255-byte Erlang atom truncation.
+(def xar-st-repeat-a (n acc)
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (xar-st-repeat-a (fx- n 1) (cons "a" acc))))
+
+;; Check R10..R17 renderer regressions across Py/JS/TS/Go/Erlang/compact with live tool validation.
+(def xar-st-neon-r10-r17 (td) (!io !fs !exec !try)
+  (let* ((long-nm (xar-st-repeat-a 300 nil))
+         (huge-int "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792")
+         (s-r10 (cat "(def " long-nm " (x) x)\n"
+                     "(def main () (list (f64 " huge-int ") (f64 -" huge-int ") (" long-nm " 1)))\n"))
+         (s-r11 "(data Box (Va (v i64)) (Vb (v i64)))\n(def unwrap ((b Box)) -> i64 (match b ((or (Va x) (Vb x)) (+ x 1))))\n")
+         (s-r12-py (cat ";; doc" (bytes-byte 0) "nul\n(def main () 42)\n"))
+         (s-r12-erl (cat ";; bad " (bytes-byte 255) (bytes-byte 254) (bytes-byte 0) "\n(def main () 42)\n"))
+         (s-r13 "(data (GBox a) (GBox (v a)))\n(def unwrap ((g (GBox i64))) -> i64 (match g ((GBox x) x)))\n(def main () (unwrap (GBox 9)))\n")
+         (s-r14 "(def id-any ((x any)) -> any x)\n(def id-pid ((p pid)) -> pid p)\n(def main () (list (f64/ 1.0 0.0) (id-any 7)))\n")
+         (s-r15 "(def f (x) (match x ('(1 2) \"list\") ('#(3 4) \"vec\") (_ \"miss\")))\n(def main () (list (f '(1 2)) (f '#(3 4)) (f '(1 3))))\n")
+         (s-r16 "(def mk (t) (cons 1 t))\n(def main () (list (fxshl 1 64) (fxshr 16 66) (match (mk nil) ((list a) a) (_ -1))))\n")
+         (s-r17-cmp "(defun f (x) (string-append x \"!\"))\n")
+         (s-r17-bad "(def main () (case 1 ((1 . 2) 3)))\n")
+         (p10 (xar-parse-lisp s-r10))
+         (p11 (xar-parse-lisp s-r11))
+         (p12p (xar-parse-lisp s-r12-py))
+         (p12e (xar-parse-lisp s-r12-erl))
+         (p13 (xar-parse-lisp s-r13))
+         (p14 (xar-parse-lisp s-r14))
+         (p15 (xar-parse-lisp s-r15))
+         (p16 (xar-parse-lisp s-r16))
+         (p17c (xar-parse-lisp s-r17-cmp))
+         (p17b (xar-parse-lisp s-r17-bad)))
+    (if (or (null (car p10)) (null (car p11)) (null (car p12p)) (null (car p12e))
+            (null (car p13)) (null (car p14)) (null (car p15)) (null (car p16))
+            (null (car p17c)) (null (car p17b)))
+      (values nil "parse error in r10-r17 fixtures")
+      (let* ((r10-erl (xar-st-m-r (cdr p10) "erl" nil))
+             (r11-go (xar-st-m-rgo s-r11 (cdr p11) nil))
+             (r12-py (xar-st-m-rs s-r12-py (cdr p12p) "py" nil))
+             (r12-erl (xar-st-m-rs s-r12-erl (cdr p12e) "erl" nil)))
+        (xar-st-m-render-src s-r13
+          (cdr p13)
+          ((r13-py "py") (r13-go :go))
+          (let* ((r14-py (xar-st-m-r (cdr p14) "py" nil))
+                 (r15-js (xar-st-m-r (cdr p15) "js" nil)))
+            (xar-st-m-render (cdr p16)
+              ((r16-go "go") (r16-erl "erl"))
+              (let* ((r17-out (xar-st-m-rcmp-src s-r17-cmp (cdr p17c) (put (map) "annotate" t)))
+                     (f11 (xar-path-join td "r11.go"))
+                     (f12p (xar-path-join td "r12.py"))
+                     (f13g (xar-path-join td "r13.go"))
+                     (f16g (xar-path-join td "r16.go")))
+                (write-file f11 r11-go)
+                (write-file f12p r12-py)
+                (write-file f13g r13-go)
+                (write-file f16g r16-go)
+                (bind (ok10 e10) (xar-st-check-erl-str td r10-erl)
+                (bind (ok11 e11) (xar-validate-go f11)
+                (bind (ok12p e12p) (xar-validate-py f12p)
+                (bind (ok12e e12e) (xar-st-check-erl-str td r12-erl)
+                (bind (ok13g e13g) (xar-validate-go f13g)
+                (bind (ok16g e16g) (xar-validate-go f16g)
+                (bind (ok16e e16e) (xar-st-check-erl-str td r16-erl)
+                (xar-safe-unlink f11)
+                (xar-safe-unlink f12p)
+                (xar-safe-unlink f13g)
+                (xar-safe-unlink f16g)
+                (let* ((ok10r (xar-st-run-erl td "r10 erl huge f64" r10-erl "alien_mod:main()" "[al_inf,al_neg_inf,1]"))
+                (ok13p (xar-st-run-py td "r13 py gbox" r13-py "print(main())" "9"))
+                (ok14p (xar-st-run-py td "r14 py f64div" r14-py "print(main())" "[inf, 7]"))
+                (nodeb (xar-which-cached "node" td))
+                (ok15j (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat r15-js "\nconsole.log(main().join(','));\n") "list,vec,miss" "r15 js quote match" (cat td "/x")))
+                (ok17b (xar-st-r17-improper-case-ok (cdr p17b) (list "py" "js" "ts" "rust" "go" "erl")))
+                (txt-ok (and (xar-has-all r10-erl "al_f64(" "error:badarg ->" "_h") (xar-has-all r11-go
+                                                                                      "if __xar_v, ok := __xar_m.(Va); ok"
+                                                                                      "if __xar_v, ok := __xar_m.(Vb); ok"
+                                                                                      "x := __xar_v.V") (fx< (bytes-find-byte r12-py 0 0) 0) (not (xar-str-contains-p r13-py "GBox = GBox[A]")) (xar-st-m-chk r13-go (:has "GBox[int64]{V: 9}") (:no "type GBox[A any] interface")) (xar-has-all r14-py
+                                                                                                                                                                                    "from __future__ import annotations"
+                                                                                                                                                                                    "al_div(1.0, 0.0)") (xar-str-contains-p r15-js "al_equal(") (xar-str-contains-p r16-go "alShl(1, 64)") (xar-has-all r16-erl
+                                                                                                                                                                                                                                                                                             "(64 band 63)"
+                                                                                                                                                                                                                                                                                             "al_cons(1, T)") (xar-has-all r17-out
+                                                                                                                                                                                                                                                                                                                "; Alien: (defun f (x)"
+                                                                                                                                                                                                                                                                                                                "(def f (x) (cat x \"!\"))")))
+                (all-ok (and ok10 ok10r ok11 ok12p ok12e ok13g ok16g ok16e ok13p ok14p ok15j ok17b txt-ok)))
+                (values all-ok
+                (if all-ok ""
+                (cat "r10-r17[10=" (xar-okstr ok10 e10) " 10r=" (xar-st-m-tf ok10r)
+                " 11=" (xar-okstr ok11 e11)
+                " 12p=" (xar-okstr ok12p e12p) " 12e=" (xar-okstr ok12e e12e)
+                " 13g=" (xar-okstr ok13g e13g) " 16g=" (xar-okstr ok16g e16g)
+                " 16e=" (xar-okstr ok16e e16e) (xar-st-m-flags ("13p" ok13p) ("14p" ok14p) ("15j" ok15j) ("17b" ok17b) ("txt" txt-ok)) "]")))))))))))))))))))
+
+;; Regression suite covering all 17 renderer audit findings (R1 through R17) across Py/JS/TS/Rust/Go/Erlang/compact.
+(def xar-st-neon-r1-r17 (td) (!io !fs !exec !try)
+  (bind (ok1 err1) (xar-st-neon-r1-r9 td)
+    (bind (ok2 err2) (xar-st-neon-r10-r17 td)
+      (let ((ok (and ok1 ok2)))
+        (xar-st-report "neon-r1-r17" ok
+          (if ok
+            "R1-R17 block scoping, qq/macros/rust-top, TS ns-alias, Erl guards/structs/atoms/f64/cons, Py wild/f64/ann, f64-vec, &rest, Go or-binds/GBox, NUL/UTF-8, JS quote-match, shift mask, compact --annotate & case error ok"
+            (cat err1 " " err2)))))))
+
+;; Repeat a single-byte string `ch` `n` times for constructing long/non-UTF-8 Erlang atom fixtures.
+(def xar-st-repeat-byte (ch n acc)
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (xar-st-repeat-byte ch (fx- n 1) (cons ch acc))))
+
+;; Verify adversarial review findings H1..H6 (bound `t`, TS tags/imports, multi-variant ADTs, Erlang
+;; struct raw-field helpers and non-UTF-8 atom cap, Rust `||` -> `_wild`).
+(def xar-st-neon-adv-h1-h6 (td) (!io !fs !exec !try)
+  (let* ((s-h1 (cat "(def f1 (t) (if t 1 2))\n"
+                    "(def f2 (t) (list (and t 99) (or t 99) (not t)))\n"
+                    "(def f3 (t) (cond (nil 1) (t 2)))\n"
+                    "(def f4 (t) (match t (x :when t 1) (_ 0)))\n"
+                    "(def main () (list (f1 nil) (f1 0) (f1 5) (f2 nil) (f2 0) (f2 5) (f3 nil) (f3 5) (f4 nil) (f4 5)))\n"))
+         (s-h2a (cat "(module a.b (export Option None Some) (data (Option u) (None) (Some (val u))))\n"
+                     "(import a.b :as a)\n"
+                     "(def use-opt ((o (a/Option i64))) -> i64 (match o (a/None 0) ((a/Some v) v)))\n"
+                     "(def main () (list (use-opt (a/Some 7)) (use-opt (a/None))))\n"))
+         (s-h2b "(module a.b (export f) (def f () 1))\n(import ext.pkg :as a)\n(def main () (+ (a.b/f) (a/g)))\n")
+         (s-h2c "(module m1 (import ext.foo :as s) (def f () (s/a)))\n(module m2 (import ext.bar :as s) (def g () (s/b)))\n")
+         (s-h3 (cat "(data (GBox a) (GBox (v a)) (GEmpty))\n"
+                    "(data Box (Box (v i64)) (Empty))\n"
+                    "(def ug ((g (GBox i64))) -> i64 (match g ((GBox x) x) (GEmpty 0)))\n"
+                    "(def ub ((b Box)) -> i64 (match b ((Box x) x) (Empty 0)))\n"
+                    "(def main () (list (list (ug (GBox 9)) (ug (GEmpty))) (list (ub (Box 9)) (ub (Empty)))))\n"))
+         (long-s (xar-st-repeat-byte "a" 260 nil))
+         (s-h4 (cat "(struct Pair3 (a-1 i64) (a1 i64) (a_1 i64))\n"
+                    "(struct " long-s "rec (" long-s "fld i64))\n"
+                    "(def main () (let ((v (make-pair3 1 2 3)) (w (make-" long-s "rec 7)))"
+                    " (list (pair3-a-1 v) (pair3-a1 v) (pair3-a_1 v) (" long-s "rec-" long-s "fld w))))\n"))
+         (s-h5 (cat "(def main () '|" (xar-st-repeat-byte (bytes-byte 255) 130 nil) "|)\n"))
+         (s-h6 "(def || (x) (+ x 4))\n(def main () (|| 0))\n")
+         (ph1 (xar-parse-lisp s-h1))
+         (ph2a (xar-parse-lisp s-h2a))
+         (ph2b (xar-parse-lisp s-h2b))
+         (ph2c (xar-parse-lisp s-h2c))
+         (ph3 (xar-parse-lisp s-h3))
+         (ph4 (xar-parse-lisp s-h4))
+         (ph5 (xar-parse-lisp s-h5))
+         (ph6 (xar-parse-lisp s-h6)))
+    (if (or (null (car ph1)) (null (car ph2a)) (null (car ph2b)) (null (car ph2c))
+            (null (car ph3)) (null (car ph4)) (null (car ph5)) (null (car ph6)))
+      (values nil "parse error in adv h1-h6")
+      (xar-st-m-render (cdr ph1)
+        ((h1-py "py") (h1-js "js") (h1-go "go") (h1-erl "erl"))
+        (let* ((h2a-ts (xar-st-m-rs s-h2a (cdr ph2a) "ts" nil))
+               (h2b-ts (xar-st-m-rs s-h2b (cdr ph2b) "ts" nil))
+               (h2c-ts (xar-st-m-rs s-h2c (cdr ph2c) "ts" nil)))
+          (xar-st-m-render-src s-h3
+            (cdr ph3)
+            ((h3-py "py") (h3-go :go))
+            (let* ((h4-erl (xar-st-m-r (cdr ph4) "erl" nil))
+                   (h5-erl (xar-st-m-r (cdr ph5) "erl" nil))
+                   (h6-rs (xar-st-m-r (cdr ph6) "rust" nil))
+                   (f-h1j (xar-path-join td "h1.js"))
+                   (f-h2a (xar-path-join td "h2a.ts"))
+                   (f-h2b (xar-path-join td "h2b.ts"))
+                   (f-h2c (xar-path-join td "h2c.ts"))
+                   (f-h3g (xar-path-join td "h3.go")))
+              (write-file f-h1j h1-js)
+              (write-file f-h2a h2a-ts)
+              (write-file f-h2b h2b-ts)
+              (write-file f-h2c h2c-ts)
+              (write-file f-h3g h3-go)
+              (bind (ok1j e1j) (xar-validate-js f-h1j)
+                (bind (ok1e e1e) (xar-st-check-erl-str td h1-erl)
+                  (bind (ok2a e2a) (xar-validate-ts f-h2a)
+                    (bind (ok2b e2b) (xar-validate-ts f-h2b)
+                      (bind (ok2c e2c) (xar-validate-ts f-h2c)
+                        (bind (ok3g e3g) (xar-validate-go f-h3g)
+                          (bind (ok4e e4e) (xar-st-check-erl-str td h4-erl)
+                            (bind (ok5e e5e) (xar-st-check-erl-str td h5-erl)
+                              (xar-safe-unlink f-h1j)
+                              (xar-safe-unlink f-h2a)
+                              (xar-safe-unlink f-h2b)
+                              (xar-safe-unlink f-h2c)
+                              (xar-safe-unlink f-h3g)
+                              (let* ((ok1p (xar-st-run-py td "h1 bound t py" h1-py "print(main())"
+                                             "[2, 1, 1, [None, 99, True], [99, 0, None], [99, 5, None], None, 2, 0, 1]"))
+                                     (ok3p (xar-st-run-py td "h3 multi-variant py" h3-py "print(main())" "[[9, 0], [9, 0]]"))
+                                     (txt-ok (and (xar-has-all h1-go "alTruthy(t)" "alAnd(t," "alOr(t,") (xar-has-all h1-erl "al_truthy(T)" "when ((T =/= nil) andalso (T =/= false))") (xar-st-m-chk h2a-ts (:has "tag === \"None\"" "tag === \"Some\"") (:no "tag === \"a.b.")) (xar-has-all h2b-ts
+                                                    "import * as a_2 from \"./ext/pkg\";"
+                                                    "a_2.g()") (xar-has-all h2c-ts
+                                                    "import * as s from \"./ext/foo\";"
+                                                    "import * as s_2 from \"./ext/bar\";"
+                                                    "s_2.b()") (xar-has-all h3-go
+                                                    "type GBoxVariant[A any] struct"
+                                                    "GBoxVariant[int64]{V: 9}"
+                                                    "GEmpty[int64]{}"
+                                                    "type BoxVariant struct"
+                                                    "BoxVariant{V: 9}") (xar-has-all h4-erl
+                                                    "pair3_a_1(#pair3{a_1 = Val})"
+                                                    "pair3_a_1_2(#pair3{a_1_2 = Val})") (xar-st-m-chk h6-rs (:has "pub fn _wild(" "_wild(0)") (:no "pub fn _("))))
+                                     (all-ok (and ok1j ok1e ok2a ok2b ok2c ok3g ok4e ok5e ok1p ok3p txt-ok)))
+                                (values all-ok
+                                  (if all-ok ""
+                                    (cat "h1-h6[1j=" (xar-okstr ok1j e1j) " 1e=" (xar-okstr ok1e e1e)
+                                         " 2a=" (xar-okstr ok2a e2a) " 2b=" (xar-okstr ok2b e2b)
+                                         " 2c=" (xar-okstr ok2c e2c) " 3g=" (xar-okstr ok3g e3g)
+                                         " 4e=" (xar-okstr ok4e e4e) " 5e=" (xar-okstr ok5e e5e)
+                                         (xar-st-m-flags ("1p" ok1p) ("3p" ok3p) ("txt" txt-ok)) "]")))))))))))))))))))
+
+;; Verify adversarial review findings M1..M4 and L1..L2 (top/mod JS/TS let blocks, Python int f64/,
+;; Go negative/63 shift helpers, Go typed guard IIFE, Go vec-sum, Python param-only annotations).
+(def xar-st-neon-adv-m1-l2 (td) (!io !fs !exec !try)
+  (let* ((s-m1 "(let ((a 1)) a)\n(let ((a 2)) a)\n(module foo (let ((a 1)) a) (let ((a 2)) a))\n(def main () 0)\n")
+         (s-m2 "(def main () (list (f64/ 7 2) (f64/ 1 0) (f64/ -1 0) (f64/ 0 0)))\n")
+         (s-m3 "(def main () (list (fxshl 1 -1) (fxshl 1 63) (fxshl 1 64) (fxshr -16 -62)))\n")
+         (s-m4 "(data Box (Va (v i64)) (Vb (v i64)))\n(def unwrap ((b Box)) -> i64 (match b ((or (Va x) (Vb x)) :when (> x 0) (+ x 1)) (_ 0)))\n")
+         (s-l1 "(def main () (list (f64-vec-sum (f64-vec-from-list (list 1.5 2.5))) (i64-vec-sum (i64-vec-from-list (list 3 4)))))\n")
+         (s-l2 "(def f ((x Foo)) x)\n(def main () (f 7))\n")
+         (pm1 (xar-parse-lisp s-m1))
+         (pm2 (xar-parse-lisp s-m2))
+         (pm3 (xar-parse-lisp s-m3))
+         (pm4 (xar-parse-lisp s-m4))
+         (pl1 (xar-parse-lisp s-l1))
+         (pl2 (xar-parse-lisp s-l2)))
+    (if (or (null (car pm1)) (null (car pm2)) (null (car pm3)) (null (car pm4))
+            (null (car pl1)) (null (car pl2)))
+      (values nil "parse error in adv m1-l2")
+      (xar-st-m-render (cdr pm1)
+        ((m1-js "js") (m1-ts "ts"))
+        (let* ((m2-py (xar-st-m-r (cdr pm2) "py" nil))
+               (m3-go (xar-st-m-r (cdr pm3) "go" nil))
+               (m4-go (xar-st-m-rgo s-m4 (cdr pm4) nil))
+               (l1-go (xar-st-m-r (cdr pl1) "go" nil))
+               (l2-py (xar-st-m-r (cdr pl2) "py" nil)))
+          (xar-st-m-with-val td ((ok1j e1j "m1.js" m1-js "js") (ok1t e1t "m1.ts" m1-ts "ts") (ok3g e3g "m3.go" m3-go "go") (ok4g e4g "m4.go" m4-go "go") (okl1 el1 "l1.go" l1-go "go")) (let* ((okm2 (xar-st-run-py td "m2 py int f64/" m2-py
+                                                 "r = main(); print(r[0], r[1], r[2], r[3] != r[3])"
+                                                 "3.5 inf -inf True"))
+                                         (okl2 (xar-st-run-py td "l2 py param ann" l2-py "print(main())" "7"))
+                                         (txt-ok (and (xar-has-all m3-go "alShl(1, -1)" "alShl(1, 63)" "alShr(-16, -62)")
+                                                      (xar-has-all m4-go
+                                                        "func() bool { x := __xar_m.(Va).V; _ = x; return (x > 0) }()"
+                                                        "func() bool { x := __xar_m.(Vb).V; _ = x; return (x > 0) }()")
+                                                      (xar-str-contains-p l1-go "alVecSum(") (xar-str-contains-p l2-py "from __future__ import annotations") ))
+                                         (all-ok (and ok1j ok1t ok3g ok4g okl1 okm2 okl2 txt-ok)))
+                                    (values all-ok
+                                      (if all-ok ""
+                                        (cat "m1-l2[1j=" (xar-okstr ok1j e1j) " 1t=" (xar-okstr ok1t e1t)
+                                             " 3g=" (xar-okstr ok3g e3g) " 4g=" (xar-okstr ok4g e4g)
+                                             " l1=" (xar-okstr okl1 el1) (xar-st-m-flags ("m2" okm2) ("l2" okl2) ("txt" txt-ok)) "]"))))))))))
+
+;; Verify extra review regressions: TS overlapping `:only` & inline-vs-external alias collision,
+;; Go `ret-typed` 2-arg `if` + return-position generic ADT, and Python top-level annotated `let`.
+(def xar-st-neon-adv-extra (td) (!io !fs !exec !try)
+  (let* ((s-ts-only (cat "(module m1 (import path :only (join dir)) (def f () (join (dir \"a\") \"b\")))\n"
+                         "(module m2 (import path :only (join base)) (def g () (join (base \"a\") \"c\")))\n"
+                         "(import path :only (join))\n"
+                         "(def main () (join \"x\" \"y\"))\n"))
+         (s-ts-inex (cat "(module a.b (export f) (def f () 1))\n"
+                         "(import a.b :as s)\n"
+                         "(module m1 (import ext.foo :as s) (def g () (s/h)))\n"
+                         "(def main () (+ (s/f) (m1/g)))\n"))
+         (s-go-ret (cat "(data (GBox a) (GBox (v a)) (GEmpty))\n"
+                        "(def pos-only ((x i64)) -> i64 (if (> x 0) x))\n"
+                        "(def mk ((n i64)) -> (GBox i64) (if (> n 0) (GBox n) (GEmpty)))\n"
+                        "(def mk-bare ((n i64)) -> (GBox i64) (if (> n 0) (GBox n) GEmpty))\n"))
+         (s-py-let "(let (((x Foo) 7)) x)\n")
+         (pt1 (xar-parse-lisp s-ts-only))
+         (pt2 (xar-parse-lisp s-ts-inex))
+         (pg (xar-parse-lisp s-go-ret))
+         (pp (xar-parse-lisp s-py-let)))
+    (if (or (null (car pt1)) (null (car pt2)) (null (car pg)) (null (car pp)))
+      (values nil "parse error in adv extra")
+      (let* ((t1-ts (xar-st-m-rs s-ts-only (cdr pt1) "ts" nil))
+             (t2-ts (xar-st-m-rs s-ts-inex (cdr pt2) "ts" nil))
+             (g-go (xar-st-m-rs s-go-ret (cdr pg) "go" nil))
+             (p-py (xar-st-m-rs s-py-let (cdr pp) "py" nil))
+             (f-t1 (xar-path-join td "ex_t1.ts"))
+             (f-t2 (xar-path-join td "ex_t2.ts"))
+             (f-go (xar-path-join td "ex_go.go")))
+        (write-file f-t1 t1-ts)
+        (write-file f-t2 t2-ts)
+        (write-file f-go g-go)
+        (bind (okt1 et1) (xar-validate-ts f-t1)
+          (bind (okt2 et2) (xar-validate-ts f-t2)
+            (bind (okg eg) (xar-validate-go f-go)
+              (xar-safe-unlink f-t1)
+              (xar-safe-unlink f-t2)
+              (xar-safe-unlink f-go)
+              (let* ((okp (xar-st-run-py td "py top annotated let" p-py "print(x)" "7"))
+                     (txt-ok (and (xar-st-m-chk t1-ts (:has "import { join, dir } from \"./path\";" "import { base } from \"./path\";") (:no "import { join } from")) (xar-has-all t2-ts "import s = a.b;" "import * as s_2 from \"./ext/foo\";" "s_2.h()" "s.f()") (xar-st-m-chk g-go (:has "panic(\"non-exhaustive\")" "return GBoxVariant[int64]{V: n}" "return GEmpty[int64]{}") (:no "return nil")) (xar-str-contains-p p-py "from __future__ import annotations")))
+                     (all-ok (and okt1 okt2 okg okp txt-ok)))
+                (values all-ok
+                  (if all-ok ""
+                    (cat "extra[t1=" (xar-okstr okt1 et1) " t2=" (xar-okstr okt2 et2)
+                         " go=" (xar-okstr okg eg) (xar-st-m-flags ("py" okp) ("txt" txt-ok)) "]")))))))))))
+
+;; Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`.
+(def- xar-st-monadic-macros (td) (!io !fs !exec !try)
+  (let* ((s-motd (cat "(import os :as os)\n"
+                      "(import macros :as mac)\n"
+                      "(import result :as r)\n"
+                      "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n"
+                      "  (let ((root (os/os-bag-dir ctx \"root\"))\n"
+                      "        (con (os/os-bag-console ctx \"console\")))\n"
+                      "    (cond\n"
+                      "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n"
+                      "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n"
+                      "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n"
+                      "                     (f (os/os-open-at ro \"etc/motd\" 1))\n"
+                      "                     (txt (os/os-read f))\n"
+                      "                     (_ (os/os-println con txt)))\n"
+                      "           (os/os-try (w (os/os-write f \"tamper\"))\n"
+                      "             (if (os/osres-ok w)\n"
+                      "               (os/os-exit 2 \"unexpected write on RO handle\")\n"
+                      "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n"
+                      "(def monadic-more ((a any) (b any) (x i64))\n"
+                      "  (progn\n"
+                      "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n"
+                      "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n"
+                      "    (let ((e (let-result ((z a)) (+ z 1))))\n"
+                      "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n"))
+         (pm (xar-parse-lisp s-motd)))
+    (if (null (car pm))
+      (values nil "parse error in monadic macros fixture")
+      (xar-st-m-render-src s-motd (cdr pm) ((rs "rust") (py "py") (js "js") (ts "ts"))
+        (xar-with-py-js-check td "monadic" py js py-ok py-err js-ok js-err
+          (let ((f-ts (xar-path-join td "monadic.ts")))
+            (write-file f-ts ts)
+            (bind (ts-ok ts-err) (xar-validate-ts f-ts)
+              (xar-safe-unlink f-ts)
+              (let* ((rs-ok (xar-st-m-chk rs
+                              (:has "// os-let: sequential kernel requests (exits 1 on capability denial)"
+                                    "let ro = os::os_step(os::os_attenuate_ro(root));"
+                                    "let f = os::os_step(os::os_open_at(ro, \"etc/motd\", 1));"
+                                    "let txt = os::os_step(os::os_read(f));"
+                                    "let _ = os::os_step(os::os_println(con, txt));"
+                                    "let w = os::os_try(os::os_write(f, \"tamper\"));"
+                                    "// let-result: short-circuits on Err"
+                                    "let u = a?;"
+                                    "// let-some: short-circuits on None"
+                                    "let _ = b?;"
+                                    "vec![e, os::os_let(x), os::os_try(x), let_result(x), let_some(x)]")
+                              (:no "os::os_let(ro(" "(|ro|")))
+                     (py-txt (xar-has-all py
+                               "# os-let: sequential kernel requests (exits 1 on capability denial)"
+                               "ro = os.os_step(os.os_attenuate_ro(root))"
+                               "w = os.os_try(os.os_write(f, \"tamper\"))"
+                               "u = unwrap_ok(a)"
+                               "_ = unwrap_some(b)"))
+                     (js-txt (xar-has-all js
+                               "const ro = os.osStep(os.osAttenuateRo(root));"
+                               "const w = os.osTry(os.osWrite(f, \"tamper\"));"
+                               "const u = unwrapOk(a);"
+                               "const _ = unwrapSome(b);"))
+                     (all-ok (and py-ok js-ok ts-ok rs-ok py-txt js-txt)))
+                (values all-ok
+                  (if all-ok ""
+                    (cat "monadic[py=" (xar-okstr py-ok py-err) " js=" (xar-okstr js-ok js-err)
+                         " ts=" (xar-okstr ts-ok ts-err)
+                         (xar-st-m-flags ("rs" rs-ok) ("pyt" py-txt) ("jst" js-txt)) "]")))))))))))
+
+;; Regression suite covering all adversarial review findings (H1-H6, M1-M4, L1-L2, plus rebase/extra fixes).
+(def xar-st-neon-adv-12 (td) (!io !fs !exec !try)
+  (bind (ok1 err1) (xar-st-neon-adv-h1-h6 td)
+    (bind (ok2 err2) (xar-st-neon-adv-m1-l2 td)
+      (bind (ok3 err3) (xar-st-neon-adv-extra td)
+        (bind (ok4 err4) (xar-st-monadic-macros td)
+          (let ((ok (and ok1 ok2 ok3 ok4)))
+            (xar-st-report "neon-adv-12" ok
+              (if ok
+                "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let + monadic macros ok"
+                (cat err1 " " err2 " " err3 " " err4)))))))))
+
+;; Render one self-test source across all seven targets, returning the views in
+;; py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
+(def xar-st-render-all7 (src forms)
+  (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go "go") (er "erl") (cp :cmp-src nil)) (vec py js ts rs go er cp)))
+
+;; Live-validate the rendered views of one self-test source with python3, node, Node TS stripping,
+;; rustc, gofmt and erlc, skipping only the Rust check for sources using unmodelled Rust helpers.
+(def xar-st-validate-all7 (td tag rv rust-live) (!io !fs !exec !try)
+  (let ((f-py (xar-path-join td (cat tag ".py")))
+        (f-js (xar-path-join td (cat tag ".js")))
+        (f-ts (xar-path-join td (cat tag ".ts")))
+        (f-rs (xar-path-join td (cat tag ".rs")))
+        (f-go (xar-path-join td (cat tag ".go"))))
+    (write-file f-py (at rv 0))
+    (write-file f-js (at rv 1))
+    (write-file f-ts (at rv 2))
+    (write-file f-rs (at rv 3))
+    (write-file f-go (at rv 4))
+    (bind (okp ep) (xar-validate-py f-py)
+      (bind (okj ej) (xar-validate-js f-js)
+        (bind (okt et) (xar-validate-ts f-ts)
+          (bind (okr er) (if rust-live (xar-validate-rust f-rs td) (values t "SKIPPED-BY-CASE"))
+            (bind (okg eg) (xar-validate-go f-go)
+              (bind (oke ee) (xar-st-check-erl-str td (at rv 5))
+                (xar-safe-unlink f-py)
+                (xar-safe-unlink f-js)
+                (xar-safe-unlink f-ts)
+                (xar-safe-unlink f-rs)
+                (xar-safe-unlink f-go)
+                (values (and okp okj okt okr okg oke)
+                  (cat tag ": py=" (xar-okstr okp ep) " js=" (xar-okstr okj ej)
+                       " ts=" (xar-okstr okt et) " rs=" (xar-okstr okr er)
+                       " go=" (xar-okstr okg eg) " erl=" (xar-okstr oke ee)))))))))))
+
+;; Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
+;; struct record, enum and variants on every target (AdvRev-B R1 regression).
+(def xar-st-w8-slash-adt-ok (rv)
+  (and (xar-has-all (at rv 0) "class SDivA:" "class VDivA:" "class WDivA:" "DDivA = VDivA | WDivA")
+       (xar-has-all (at rv 1) "class SDivA" "tag: \"VDivA\"" "tag: \"WDivA\"")
+       (xar-has-all (at rv 2) "export interface SDivA" "export type DDivA =" "tag: \"WDivA\"")
+       (xar-has-all (at rv 3) "pub struct SDivA" "pub enum DDivA" "pub fn make_s_div_a" "SDivA { x }"
+         "DDivA::VDivA(y)" "DDivA::WDivA(z)")
+       (not (xar-str-contains-p (at rv 3) "VDivDDivA"))
+       (not (xar-str-contains-p (at rv 3) "SDivA(x)"))
+       (xar-has-all (at rv 4) "type SDivA struct" "type VDivA struct" "type WDivA struct")
+       (xar-has-all (at rv 5) "-record(s_div_a, {x})" "#s_div_a{x = X}" "{v_div_a, Y}" "{w_div_a, Z}"
+         "make_s_div_a(10)")
+       (not (xar-str-contains-p (at rv 5) "#s__a{"))
+       (not (xar-str-contains-p (at rv 5) "{a, Y}"))
+       (xar-has-all (at rv 6) "(struct |S/a| (x i64))" "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))"
+         "(|make-S/a| 10)")))
+
+;; Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
+;; top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
+(def xar-st-w8-slash-mod-ok (rv rva)
+  (and (xar-has-all (at rv 0) "class M__MyStruct:" "class MDivS:" "m__foo()")
+       (xar-has-all (at rv 3) "pub struct MDivS" "MDivD::MDivV" "m::foo()")
+       (not (xar-str-contains-p (at rv 3) "MDivMDivD"))
+       (xar-has-all (at rv 5) "-record(m_div_s, {x})" "#m_div_s{x = X}" "{m_div_v, Y}" "m__foo()")
+       (xar-has-all (at rva 0) "m_div_s_p(make_m_div_s(5))" "m_div_s_x(make_m_div_s(6))" "m__foo()")
+       (not (xar-str-contains-p (at rva 0) "m__s_x"))
+       (xar-has-all (at rva 3) "m_div_s_x(make_m_div_s(6))" "m::foo()")
+       (not (xar-str-contains-p (at rva 3) "m::s_x"))
+       (xar-has-all (at rva 5) "m_div_s_x(#m_div_s{x = Val}) -> Val." "m_div_s_x(make_m_div_s(6))" "m__foo()")
+       (not (xar-str-contains-p (at rva 5) "m__s_x"))))
+
+;; Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
+;; injective mangling as source names: two structs differing only in `-` vs `_`, and a user `make_x` def beside
+;; `(struct x ...)`, must render as distinct `pub fn`s that `rustc` accepts (W8-Rev-BugTools-Merge R3).
+(def xar-st-w8-ctor-mangle (td) (!io !fs !exec !try)
+  (let* ((s4 (cat "(struct a-b (x i64))\n"
+                  "(struct a_b (y i64))\n"
+                  "(def main () -> i64 42)\n"))
+         (s5 (cat "(struct point (x i64))\n"
+                  "(def make_point () -> i64 1)\n"
+                  "(def main () -> i64 (make_point))\n"))
+         (p4 (xar-parse-lisp s4))
+         (p5 (xar-parse-lisp s5)))
+    (if (or (null (car p4)) (null (car p5)))
+      (vec nil "parse error in w8 ctor-mangle case")
+      (let* ((r4 (xar-st-m-rs s4 (cdr p4) "rust" nil))
+             (r5 (xar-st-m-rs s5 (cdr p5) "rust" nil))
+             (f4 (xar-path-join td "w8_ctor4.rs"))
+             (f5 (xar-path-join td "w8_ctor5.rs")))
+        (write-file f4 r4)
+        (write-file f5 r5)
+        (bind (ok4 e4) (xar-validate-rust f4 td)
+          (bind (ok5 e5) (xar-validate-rust f5 td)
+            (xar-safe-unlink f4)
+            (xar-safe-unlink f5)
+            (let* ((names-ok (and (xar-has-all r4 "pub fn make_a_b(x: i64) -> AB" "pub fn make_a_b_2(y: i64) -> AB2")
+                                  (xar-has-all r5 "pub fn make_point_2(x: i64) -> Point" "pub fn make_point() -> i64")))
+                   (ok (and ok4 ok5 names-ok)))
+              (vec ok (cat (xar-st-m-okstrs ("ctor-dash-underscore" ok4 e4) ("ctor-vs-userdef" ok5 e5))
+                           " distinct_names=" (xar-st-m-tf names-ok))))))))))
+
+;; Verify bar-escaped slash type/struct names across all 7 targets plus module-qualified types and compact `|->|` return types.
+(def xar-st-w8-bug-render (td) (!io !fs !exec !try)
+  (let* ((s1 "(type |T/a| (? i64))\n(struct |S/a| (x i64))\n(def main () -> i64 42)\n")
+         (s1m (cat "(module m\n"
+                   "  (export MyStruct)\n"
+                   "  (struct MyStruct (v i64)))\n"
+                   "(import m)\n"
+                   "(type |m/a| (? i64))\n"
+                   "(def take-s ((s m/MyStruct)) -> i64 1)\n"
+                   "(def main () -> i64 42)\n"))
+         (s2 (cat "(type (map-get a) (list a))\n"
+                  "(def f ((x (map-get i64))) |->| (map-get i64) x)\n"
+                  "(def g () -> (fn ((map-get i64)) (map-get i64))\n"
+                  "  (lambda ((x (map-get i64))) |->| (map-get i64) x))\n"
+                  "(def main () -> i64 (car (f (list 42))))\n"))
+         (s3 (cat "(struct |S/a| (x i64))\n"
+                  "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))\n"
+                  "(def f ((s |S/a|) (d |D/a|)) -> i64\n"
+                  "  (+ (match s ((|S/a| x) x))\n"
+                  "     (match d ((|V/a| y) y) ((|W/a| z) z))))\n"
+                  "(def main () -> i64 (f (|make-S/a| 10) (|W/a| 20)))\n"))
+         (s3m (cat "(module m\n"
+                   "  (export MyStruct foo)\n"
+                   "  (struct MyStruct (v i64))\n"
+                   "  (def foo () -> i64 7))\n"
+                   "(import m)\n"
+                   "(struct |m/s| (x i64))\n"
+                   "(data |m/D| (|m/V| (y i64)))\n"
+                   "(def use-m ((s |m/s|) (d |m/D|)) -> i64\n"
+                   "  (+ (match s ((|m/s| x) x)) (match d ((|m/V| y) y)) (m/foo)))\n"
+                   "(def main () -> i64 (use-m (|make-m/s| 1) (|m/V| 3)))\n"))
+         (s3a (cat "(struct |m/s| (x i64))\n"
+                   "(module m\n"
+                   "  (export foo)\n"
+                   "  (def foo () -> i64 7))\n"
+                   "(import m)\n"
+                   "(def g () -> i64 (if (|m/s-p| (|make-m/s| 5)) (|m/s-x| (|make-m/s| 6)) (m/foo)))\n"
+                   "(def main () -> i64 (g))\n"))
+         (p1 (xar-parse-lisp s1))
+         (p1m (xar-parse-lisp s1m))
+         (p2 (xar-parse-lisp s2))
+         (p3 (xar-parse-lisp s3))
+         (p3m (xar-parse-lisp s3m))
+         (p3a (xar-parse-lisp s3a)))
+    (if (or (null (car p1)) (null (car p1m)) (null (car p2))
+            (null (car p3)) (null (car p3m)) (null (car p3a)))
+      (xar-st-report "w8-bug-render" nil "parse error in w8-bug-render self-test")
+      (xar-st-m-render-src s1
+        (cdr p1)
+        ((r1-py "py") (r1-js "js") (r1-ts "ts") (r1-rs "rust") (r1-go "go") (r1-er "erl"))
+        (xar-st-m-render-src s1m
+          (cdr p1m)
+          ((r1m-py "py") (r1m-ts "ts") (r1m-rs "rust") (r1m-go "go"))
+          (let* ((r2-cmp (xar-st-m-rcmp-src s2 (cdr p2) nil))
+                 (f-py (xar-path-join td "w8_r1.py"))
+                 (f-js (xar-path-join td "w8_r1.js"))
+                 (f-ts (xar-path-join td "w8_r1.ts"))
+                 (f-rs (xar-path-join td "w8_r1.rs"))
+                 (f-go (xar-path-join td "w8_r1.go"))
+                 (fm-ts (xar-path-join td "w8_r1m.ts"))
+                 (fm-rs (xar-path-join td "w8_r1m.rs"))
+                 (fm-go (xar-path-join td "w8_r1m.go")))
+            (write-file f-py r1-py)
+            (write-file f-js r1-js)
+            (write-file f-ts r1-ts)
+            (write-file f-rs r1-rs)
+            (write-file f-go r1-go)
+            (write-file fm-ts r1m-ts)
+            (write-file fm-rs r1m-rs)
+            (write-file fm-go r1m-go)
+            (bind (okp ep) (xar-validate-py f-py)
+              (bind (okj ej) (xar-validate-js f-js)
+                (bind (okt et) (xar-validate-ts f-ts)
+                  (bind (okr er) (xar-validate-rust f-rs td)
+                    (bind (okg eg) (xar-validate-go f-go)
+                      (bind (oke ee) (xar-st-check-erl-str td r1-er)
+                        (bind (okmt emt) (xar-validate-ts fm-ts)
+                          (bind (okmr emr) (xar-validate-rust fm-rs td)
+                            (bind (okmg emg) (xar-validate-go fm-go)
+                              (xar-safe-unlink f-py)
+                              (xar-safe-unlink f-js)
+                              (xar-safe-unlink f-ts)
+                              (xar-safe-unlink f-rs)
+                              (xar-safe-unlink f-go)
+                              (xar-safe-unlink fm-ts)
+                              (xar-safe-unlink fm-rs)
+                              (xar-safe-unlink fm-go)
+                              (let* ((rv3 (xar-st-render-all7 s3 (cdr p3)))
+                                     (rv3m (xar-st-render-all7 s3m (cdr p3m)))
+                                     (rv3a (xar-st-render-all7 s3a (cdr p3a))))
+                               (bind (ok3 e3) (xar-st-validate-all7 td "w8_s3" rv3 t)
+                                (bind (ok3m e3m) (xar-st-validate-all7 td "w8_s3m" rv3m t)
+                                 (bind (ok3a e3a) (xar-st-validate-all7 td "w8_s3a" rv3a nil)
+                                  (let* ((t1-ok (and (xar-has-all r1-py "type TDivA =" "class SDivA:")
+                                                 (xar-has-all r1-js "TDivA" "class SDivA")
+                                                 (xar-has-all r1-ts
+                                                   "export type TDivA ="
+                                                   "export interface SDivA")
+                                                 (xar-has-all r1-rs "pub type TDivA =" "pub struct SDivA")
+                                                 (xar-has-all r1-go "type TDivA =" "type SDivA struct")
+                                                 (not (xar-str-contains-p r1-py "t.TDivA")) (not (xar-str-contains-p r1-rs "t::TDivA")) (not (xar-str-contains-p r1-go "t.TDivA")) ))
+                                     (tm-ok (and (xar-has-all r1m-py "type MDivA =" "M__MyStruct")
+                                                 (xar-has-all r1m-ts
+                                                   "export type MDivA =" "m.MyStruct")
+                                                 (xar-has-all r1m-rs
+                                                   "pub type MDivA =" "m::MyStruct")
+                                                 (xar-has-all r1m-go "type MDivA =" "M__MyStruct")))
+                                     (c2-ok (xar-st-m-chk r2-cmp (:has "(def f ((x (map-get i64))) |->| (map-get i64) x)" "(lambda ((x (map-get i64))) |->| (map-get i64) x)") (:no "(get i64)")))
+                                     (sa-ok (xar-st-w8-slash-adt-ok rv3))
+                                     (sm-ok (xar-st-w8-slash-mod-ok rv3m rv3a))
+                                     (cm (xar-st-w8-ctor-mangle td))
+                                     (cm-ok (at cm 0))
+                                     (all-ok (and okp okj okt okr okg oke okmt okmr okmg t1-ok tm-ok c2-ok
+                                                  ok3 ok3m ok3a sa-ok sm-ok cm-ok)))
+                                (xar-st-report "w8-bug-render" all-ok
+                                  (if all-ok
+                                    "bar-escaped slash types, slash struct/ADT match patterns, slash-vs-module names across all 7 targets, compact |->| def/lambda and injectively mangled synthesized Rust make-* constructors ok"
+                                    (cat (xar-st-m-okstrs ("py" okp ep) ("js" okj ej) ("ts" okt et) ("rs" okr er) ("go" okg eg) ("erl" oke ee) ("mts" okmt emt) ("mrs" okmr emr) ("mgo" okmg emg))
+                                         (xar-st-m-flags ("t1" t1-ok) ("tm" tm-ok) ("c2" c2-ok)) " [" e3 "] [" e3m "] [" e3a "]"
+                                         (xar-st-m-flags ("sa" sa-ok) ("sm" sm-ok)) " [" (at cm 1) "]")))))))))))))))))))))))
+
+;; Alien source exercising every Wave-T9A typing form: closed unions `(or T1 T2 ...)` (bare, nested,
+;; generic, and inside `list`/`fn`/`pid`), typed actor handles `(pid M)`, and typed plus untyped
+;; `&rest` variadics.
+(def xar-st-t9a-src ()
+  (cat
+    "(type IntOrStr (or i64 str))\n"
+    "(type IntWorker (pid i64))\n"
+    "(type (OrFirst a) (or a i64))\n"
+    "(type (PidOf a) (pid a))\n"
+    "(type UnionList (list (or i64 str)))\n"
+    "(type UnionFn (fn ((or i64 str)) (or i64 str)))\n"
+    "(type SymOrStr (or sym str))\n"
+    "(def t9a-tag ((x (or i64 str))) -> str\n"
+    "  (if (stringp x) \"str\" \"int\"))\n"
+    "(def t9a-echo-pid ((p (pid i64))) -> (pid i64) p)\n"
+    "(def t9a-pid-ok ((p (pid (or i64 str)))) -> bool\n"
+    "  (pidp p))\n"
+    "(def t9a-union-len ((xs (list (or i64 str)))) -> i64\n"
+    "  (len xs))\n"
+    "(def t9a-count-rest ((a i64) &rest (xs (list i64))) -> i64\n"
+    "  (+ a (len xs)))\n"
+    "(def t9a-str-rest (&rest (ss (list str))) -> i64\n"
+    "  (len ss))\n"
+    "(def t9a-plain-rest ((a i64) &rest xs) -> i64\n"
+    "  (+ a (len xs)))\n"
+    "(def (t9a-first-or a) ((x (or a i64))) -> (or a i64) x)\n"
+    "(def t9a-demo () -> i64\n"
+    "  (+ (+ (t9a-count-rest 1 2 3 4) (t9a-str-rest \"a\" \"b\"))\n"
+    "     (+ (+ (t9a-union-len (list 1 \"x\" 2)) (len (t9a-tag 7)))\n"
+    "        (t9a-plain-rest 5 7 8))))\n"))
+
+;; Fully typed Wave-T9A source whose Rust view is self-contained, so `rustc` can type-check the
+;; rendered `AlienVal` union, `Pid<M>` handle, and `Vec<T>` variadic signatures for real.
+(def xar-st-t9a-rs-src ()
+  (cat
+    "(type IntOrStr (or i64 str))\n"
+    "(type IntWorker (pid i64))\n"
+    "(type (PidOf a) (pid a))\n"
+    "(type (OrFirst a) (or a i64))\n"
+    "(type Nested (or i64 (or str bool)))\n"
+    "(def t9a-rs-pid ((p (pid i64))) -> (pid i64) p)\n"
+    "(def t9a-rs-union ((x (or i64 str))) -> (or i64 str) x)\n"
+    "(def t9a-rs-rest ((a i64) &rest (xs (list i64))) -> i64 a)\n"
+    "(def t9a-rs-call () -> i64 (+ (t9a-rs-rest 1 2 3 4) (t9a-rs-rest 5)))\n"))
+
+;; Host-view shim supplying the ambient `Pid<M>` handle and `AlienVal` closed-union value the Rust
+;; view is written against (the Rust target is a view over the host's value type, as `Val` already is).
+(def xar-st-t9a-rs-shim ()
+  (cat
+    "use core::marker::PhantomData;\n"
+    "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
+    "pub struct Pid<M>(pub i64, pub PhantomData<M>);\n"
+    "#[derive(Debug, Clone, PartialEq)]\n"
+    "pub struct AlienVal<T>(pub i64, pub PhantomData<T>);\n"))
+
+;; Python/JavaScript definitions for the Alien predicates the Wave-T9A source narrows unions with, so
+;; the rendered views run end to end under python3 and node.
+(def xar-st-t9a-py-tail ()
+  (cat
+    "def stringp(x): return isinstance(x, str)\n"
+    "def pidp(x): return isinstance(x, int)\n"
+    "print(t9a_demo())\n"))
+
+;; Node tail defining the same narrowing predicates before invoking the rendered demo.
+(def xar-st-t9a-js-tail ()
+  (cat
+    "const stringp = (x) => typeof x === \"string\";\n"
+    "const pidp = (x) => typeof x === \"bigint\";\n"
+    "console.log(String(t9aDemo()));\n"))
+
+;; Assert the Python view renders unions as PEP 604 alternatives, typed actors as `Pid[M]`, and typed
+;; `&rest` as a per-element `*xs: T` variadic (never the old `_rest` placeholder parameter).
+(def xar-st-t9a-py-ok (py)
+  (xar-st-m-chk py (:has "type IntOrStr = int | str" "type IntWorker = Pid[int]" "type OrFirst[A] = A | int" "type PidOf[A] = Pid[A]" "type UnionList = list[int | str]" "type SymOrStr = str" "def t9a_tag(x: int | str) -> str:" "def t9a_echo_pid(p: Pid[int]) -> Pid[int]:" "def t9a_pid_ok(p: Pid[int | str]) -> bool:" "def t9a_count_rest(a: int, *xs: int) -> int:" "def t9a_str_rest(*ss: str) -> int:" "def t9a_plain_rest(a: int, *xs) -> int:" "def t9a_first_or[A](x: A | int) -> A | int:") (:no ", _rest" "Or[")))
+
+;; Assert the JSDoc view spells unions as parenthesized alternatives, typed actors as `Pid<M>`, and
+;; variadics with the native `...xs` rest form.
+(def xar-st-t9a-js-ok (js)
+  (xar-st-m-chk js (:has "@typedef {(bigint | string)} IntOrStr" "@typedef {Pid<bigint>} IntWorker" "@typedef {Pid<A>} PidOf" "@param {(bigint | string)} x" "@param {Pid<bigint>} p" "function t9aCountRest(a, ...xs)" "@param {...bigint} xs" "function t9aStrRest(...ss)" "function t9aPlainRest(a, ...xs)") (:no ", _rest")))
+
+;; Assert the TypeScript view renders unions as `T1 | T2` (parenthesized inside array element
+;; position), typed actors as `Pid<M>`, and typed `&rest` as `...xs: readonly T[]`.
+(def xar-st-t9a-ts-ok (ts)
+  (xar-st-m-chk ts (:has "export type IntOrStr = bigint | string;" "export type IntWorker = Pid<bigint>;" "export type OrFirst<A> = A | bigint;" "export type PidOf<A> = Pid<A>;" "export type UnionList = readonly (bigint | string)[];" "export type UnionFn = ((a0: bigint | string) => bigint | string);" "export type SymOrStr = string;" "export function t9aTag(x: bigint | string): string {" "export function t9aPidOk(p: Pid<bigint | string>): boolean {" "export function t9aCountRest(a: bigint, ...xs: readonly bigint[]): bigint {" "export function t9aStrRest(...ss: readonly string[]): bigint {" "export function t9aPlainRest(a: bigint, ...xs: readonly unknown[]): bigint {") (:no ", _rest")))
+
+;; Assert the Rust view renders unions as a commented `AlienVal`, typed actors as `Pid<M>`, and typed
+;; `&rest` as an owned `Vec<T>` tail.
+(def xar-st-t9a-rs-ok (rs)
+  (xar-has-all rs "pub type IntOrStr = AlienVal<(i64, String)>;" "pub type IntWorker = Pid<i64>;"
+    "pub type OrFirst<A> = AlienVal<(A, i64)>;" "pub type PidOf<A> = Pid<A>;"
+    "pub type UnionList = Vec<AlienVal<(i64, String)>>;"
+    "pub type SymOrStr = AlienVal<(Symbol, String)>;"
+    "pub fn t9a_pid_ok(p: Pid<AlienVal<(i64, String)>>) -> bool {"
+    "pub fn t9a_count_rest(a: i64, xs: Vec<i64>) -> i64 {"
+    "pub fn t9a_str_rest(ss: Vec<String>) -> i64 {"))
+
+;; Assert the Go view documents unions in an `any` comment, instantiates the generic `AlPid[M]`
+;; handle, and emits native `xs ...T` variadics.
+(def xar-st-t9a-go-ok (go-out)
+  (xar-st-m-chk go-out (:has "type AlPid[M any] any" "type IntOrStr = any /* int64 | string */" "type IntWorker = AlPid[int64]" "type OrFirst[A any] = any /* A | int64 */" "type PidOf[A any] = AlPid[A]" "type UnionList = []any /* int64 | string */" "type SymOrStr = any /* AlSym | string */" "func t9aPidOk(p AlPid[any /* int64 | string */]) bool {" "func t9aCountRest(a int64, xs ...int64) int64 {" "func t9aStrRest(ss ...string) int64 {" "func t9aPlainRest(a int64, xs ...any) int64 {") (:no "type AlPid any")))
+
+;; Assert the Erlang view emits real `-type` attributes for unions, erases the message type of
+;; `(pid M)` to `pid()`, and packs a variadic tail into the single list argument its arity declares.
+(def xar-st-t9a-erl-ok (erl-out)
+  (xar-st-m-chk erl-out (:has "-type intorstr() :: integer() | string()." "-type intworker() :: pid()." "-type orfirst(A) :: A | integer()." "-type pidof(_A) :: pid()." "-type unionlist() :: list(integer() | string())." "-type unionfn() :: fun((integer() | string()) -> integer() | string())." "-type symorstr() :: atom() | string()." "t9a_count_rest/2" "t9a_str_rest/1" "% -spec t9a_count_rest(integer(), list(integer())) -> integer()." "% -spec t9a_echo_pid(pid()) -> pid()." "t9a_count_rest(1, [2, 3, 4])" "t9a_str_rest([\"a\", \"b\"])" "t9a_plain_rest(5, [7, 8])") (:no "pid(integer())" "%% -type intorstr")))
+
+;; Extra Alien source pinning the two Wave-T9A spellings the shared fixture never reaches in the
+;; C++20 view: the untyped `pid` handle (`AlPid<>`) and a nested union, which flattens into one
+;; comment because C++ block comments do not nest.
+(def xar-st-t9a-cpp-extra-src ()
+  (cat
+    "(type AnyWorker pid)\n"
+    "(type Nested (or i64 (or str bool)))\n"
+    "(def t9a-cpp-any-pid ((p pid)) -> pid p)\n"
+    "(def t9a-cpp-nested ((x (or i64 (or str bool)))) -> (or i64 (or str bool)) x)\n"))
+
+;; Assert the C++20 view spells closed unions as an `AlVal` value plus an alternatives comment,
+;; typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
+;; `const std::vector<T>&` parameter the call site fills with a braced list.
+(def xar-st-t9a-cpp-ok (cpp-out cpp-x)
+  (and (xar-st-m-chk cpp-out (:has "template <typename M = void>\nstruct AlPid {" "using IntOrStr = AlVal /* int64_t | std::string */;" "using IntWorker = AlPid<int64_t>;" "template <typename A = AlVal>\nusing OrFirst = AlVal /* A | int64_t */;" "template <typename A = AlVal>\nusing PidOf = AlPid<A>;" "using UnionList = std::vector<AlVal /* int64_t | std::string */>;" "using UnionFn = std::function<AlVal /* int64_t | std::string */(AlVal /* int64_t | std::string */)>;" "using SymOrStr = AlVal /* AlSym | std::string */;" "[[nodiscard]] std::string t9a_tag(AlVal /* int64_t | std::string */ x) {" "[[nodiscard]] AlPid<int64_t> t9a_echo_pid(AlPid<int64_t> p) {" "[[nodiscard]] bool t9a_pid_ok(AlPid<AlVal /* int64_t | std::string */> p) {" "al_is_pid(p)" "[[nodiscard]] int64_t t9a_count_rest(int64_t a, const std::vector<int64_t>& xs) {" "[[nodiscard]] int64_t t9a_str_rest(const std::vector<std::string>& ss) {" "[[nodiscard]] int64_t t9a_plain_rest(int64_t a, const std::vector<AlVal>& xs) {" "t9a_count_rest(int64_t{1}, {int64_t{2}, int64_t{3}, int64_t{4}})" "t9a_str_rest({\"a\", \"b\"})" "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})") (:no "Or<" ", _rest" "using AlPid = int64_t;")) (xar-has-all cpp-x "using AnyWorker = AlPid<>;"
+         "using Nested = AlVal /* int64_t | std::string | bool */;"
+         "[[nodiscard]] AlPid<> t9a_cpp_any_pid(AlPid<> p) {")))
+
+;; Assert both compact rewriters round-trip every Wave-T9A form verbatim and still re-read as Alien.
+(def xar-st-t9a-cmp-ok (cmp-src cmp-ast)
+  (and (not (null (car (xar-parse-lisp cmp-src))))
+       (not (null (car (xar-parse-lisp cmp-ast))))
+       (xar-has-all cmp-src "(type IntOrStr (or i64 str))" "(type IntWorker (pid i64))"
+         "(type (OrFirst a) (or a i64))" "(def t9a-pid-ok ((p (pid (or i64 str)))) -> bool"
+         "&rest (xs (list i64))" "(def t9a-str-rest (&rest (ss (list str))) -> i64"
+         "(def t9a-plain-rest ((a i64) &rest xs) -> i64")
+       (xar-has-all cmp-ast "(type intorstr (or i64 str))" "(type intworker (pid i64))"
+         "(type (orfirst a) (or a i64))" "&rest (xs (list i64))"
+         "(def t9a-str-rest (&rest (ss (list str))) -> i64"
+         "(def t9a-plain-rest ((a i64) &rest xs) -> i64")))
+
+;; Check Wave-T9A closed unions, typed actor handles and variadics across the render targets.
+;; Validate with host tools and confirm compact round-trip and Python/JS results.
+(def xar-st-t9a-types-all-langs (td) (!io !fs !exec)
+  (let* ((src (xar-st-t9a-src))
+         (rs-src (xar-st-t9a-rs-src))
+         (cx-src (xar-st-t9a-cpp-extra-src))
+         (pres (xar-parse-lisp src))
+         (rs-pres (xar-parse-lisp rs-src))
+         (cx-pres (xar-parse-lisp cx-src)))
+    (if (or (null (car pres)) (null (car rs-pres)) (null (car cx-pres)))
+      (xar-st-report "t9a-types-all-langs" nil "parse error in t9a-types-all-langs fixtures")
+      (let ((forms (cdr pres))
+            (rs-forms (cdr rs-pres))
+            (cx-forms (cdr cx-pres)))
+        (xar-st-m-render-src src
+          forms
+          ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp))
+          (let* ((rs-live (xar-st-m-rs rs-src rs-forms "rust" nil))
+                 (cpp-out (xar-st-m-rs src forms "cpp" nil))
+                 (cpp-x (xar-st-m-rs cx-src cx-forms "cpp" nil)))
+            (xar-with-py-js-check td "t9aty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
+                              (xar-st-m-with-val td ((ts-ok ts-err "t9a_typing.ts" ts "ts") (go-ok go-err "t9a_typing.go" go-out "go") (rs-ok rs-err "t9a_typing.rs" (cat (xar-st-t9a-rs-shim) rs-live) "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_cpp.cpp" cpp-out "cpp") (cppx-ok cppx-err "t9a_cpp_x.cpp" cpp-x "cpp")) (let ((nodeb (xar-which-cached "node" td)))
+                                             (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9a-js-tail)) "19" "t9a-types node" (cat td "/x"))
+                                               (let* ((py-run (xar-st-run-py td "t9a-types python" py (xar-st-t9a-py-tail) "19"))
+                                               (py-chk (xar-st-t9a-py-ok py))
+                                               (js-chk (xar-st-t9a-js-ok js))
+                                               (ts-chk (xar-st-t9a-ts-ok ts))
+                                               (rs-chk (and (xar-st-t9a-rs-ok rs)
+                                                            (xar-has-all rs-live
+                                                              "pub type Nested = AlienVal<(i64, String, bool)>;"
+                                                              "pub fn t9a_rs_union(x: AlienVal<(i64, String)>) -> AlienVal<(i64, String)> {"
+                                                              "pub fn t9a_rs_pid(p: Pid<i64>) -> Pid<i64> {"
+                                                              "pub fn t9a_rs_rest(a: i64, xs: Vec<i64>) -> i64 {"
+                                                              "(t9a_rs_rest(1, vec![2, 3, 4]) + t9a_rs_rest(5, vec![]))")))
+                                               (go-chk (xar-st-t9a-go-ok go-out))
+                                               (erl-chk (xar-st-t9a-erl-ok erl-out))
+                                               (cmp-ok (xar-st-t9a-cmp-ok cmp-src cmp-ast))
+                                               (cpp-chk (xar-st-t9a-cpp-ok cpp-out cpp-x))
+                                               (ok (and py-syn-ok js-syn-ok ts-ok go-ok rs-ok erl-ok
+                                                        cpp-ok cppx-ok
+                                                        py-run js-run py-chk js-chk ts-chk rs-chk
+                                                        go-chk erl-chk cpp-chk cmp-ok)))
+                                          (xar-st-report "t9a-types-all-langs" ok
+                                            (if ok
+                                              (cat "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok" (xar-live-skip-note js-det ""))
+                                              (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err) ("cppx" cppx-ok cppx-err))
+                                                   " py-run=" (xar-st-m-tf py-run)
+                                                   " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                                                   (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-ok)) ))))))))))))))
+
+;; Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it.
+(def xar-st-cpp-check-one (td stem src-cpp) (!io !fs !exec)
+  (xar-st-m-with-val td ((ok err (cat stem ".cpp") src-cpp "cpp")) (values ok err)))
+
+;; Self-test verifying the C++20 renderer across `cpp`/`c++`/`cxx` aliases, namespaces, structs, `std::variant` ADTs,
+;; `std::optional`, `std::get_if` matching, infix/bitwise ops, `sexp(...)` GPU AST literals, docblocks, and `g++ -std=c++20`.
+(def xar-st-cpp (td) (!io !fs !exec)
+  (let* ((norm-ok (and (equal (xar-norm-lang "cpp") "cpp")
+                       (equal (xar-norm-lang "c++") "cpp")
+                       (equal (xar-norm-lang "cxx") "cpp")
+                       (equal (xar-norm-lang "C++") "cpp")))
+         (rich-src
+           (cat
+             ";;; ============================================================================\n"
+             ";;; Section 1: Banner comment should NOT attach as docblock\n"
+             ";;; ============================================================================\n"
+             "(def no-banner-doc ((x i64)) -> i64 x)\n\n"
+             ";; Detached comment before blank line.\n\n"
+             "(def detached-doc ((x i64)) -> i64 x)\n\n"
+             ";; Core GPU and ADT module.\n"
+             "(module adt.core\n"
+             "  ;; Generic option sum type.\n"
+             "  (data (Option a) (None) (Some (val a)))\n"
+             "  ;; Recursive integer list.\n"
+             "  (data IntList (Nil) (Cons (head i64) (tail IntList)))\n"
+             "  ;; Shape ADT via deftype.\n"
+             "  (deftype Shape (Circle (r f64)) (Rect (w f64) (h f64)))\n"
+             "  ;; Boxed value struct.\n"
+             "  (struct (Box a) (val a))\n"
+             "  ;; Self-recursive node struct.\n"
+             "  (defstruct Node (id i64) (next Node))\n"
+             "  ;; Unwraps positive option values.\n"
+             "  ;; Falls back when None or non-positive.\n"
+             "  (def unwrap-pos ((opt (Option i64)) (fb i64 (>= fb 0))) -> (i64 (>= result 0))\n"
+             "    (decreases fb)\n"
+             "    (match opt\n"
+             "      (None fb)\n"
+             "      ((Some v) :when (> v 0) v)\n"
+             "      ((Some _) fb)))\n"
+             "  ;; Optional lookup returning (? i64).\n"
+             "  (def safe-div ((a i64) (b i64)) -> (? i64)\n"
+             "    (if (= b 0) nil (/ a b)))\n"
+             "  ;; Bitwise and arithmetic helper.\n"
+             "  (def bit-mix ((a i64) (b i64)) -> i64\n"
+             "    (let* ((lo (fxand a 255))\n"
+             "           (hi (fxshl (fxor b 1) 4))\n"
+             "           (sh (fxshr hi 2))\n"
+             "           (xr (fxxor lo sh)))\n"
+             "      (+ (mod xr 97) (- a b))))\n"
+             "  ;; Computes grid dimensions as typed vector.\n"
+             "  (def launch-grid ((n i64) (bs i64)) -> (list i64)\n"
+             "    (list (/ (+ n (- bs 1)) bs) 1 1))\n"
+             "  ;; Pure macro inside module.\n"
+             "  (defmacro when-ok (c &rest body)\n"
+             "    `(if ,c (progn ,@body) nil)))\n\n"
+             "(import adt.core :as adt)\n\n"
+             ";; Mutual recursion forward-declaration test.\n"
+             "(def is-even ((n i64)) -> bool (if (= n 0) t (is-odd (- n 1))))\n"
+             "(def is-odd ((n i64)) -> bool (if (= n 0) nil (is-even (- n 1))))\n\n"
+             ";; Keyword mangling + effects + lambda + quoted GPU kernel AST.\n"
+             "(def foo-bar ((class i64) (template i64) (operator i64) (and i64)) -> i64 !io\n"
+             "  (let ((f (lambda (x) (+ x 1))))\n"
+             "    (progn\n"
+             "      (print (str (funcall f class)))\n"
+             "      (+ class template operator and))))\n"
+             "(def foo_bar (x) x)\n"
+             "(def gpu-kernel-ast () -> any\n"
+             "  '(def-kernel axpy\n"
+             "     ((alpha f32) (x (slice f32 global)) (out (slice f32 global mut)) (n i32))\n"
+             "     (:block (32 1 1))\n"
+             "     (let ((idx i64 (tid-x)))\n"
+             "       (if (< idx (cast i64 n))\n"
+             "         (put! out idx (* alpha (at x idx)))))))\n"
+             ";; Global entrypoint renamed safely away from C++ int ::main.\n"
+             "(def main () -> i64\n"
+             "  (let* (((opt (adt/Option i64)) (adt/Some (adt/box-val (adt/make-box 42))))\n"
+             "         ((v i64) (adt/unwrap-pos opt 0))\n"
+             "         (d (adt/safe-div v 2))\n"
+             "         (raw \"a\\nb\\t\\\"" (bytes-byte 255) (bytes-byte 128) "ok\")\n"
+             "         (ast (gpu-kernel-ast)))\n"
+             "    (if (and (is-even 4) (!= v 0) (not (null d)) (not (null raw)) (not (null ast)))\n"
+             "      (+ v (adt/bit-mix 10 3))\n"
+             "      0)))\n"))
+         (pres1 (xar-parse-lisp (xar-st-synthetic-src)))
+         (pres2 (xar-parse-lisp rich-src)))
+    (if (or (null (car pres1)) (null (car pres2)))
+      (xar-st-report "cpp-renderer" nil "failed to parse cpp self-test sources")
+      (let ((cpp-syn (xar-st-m-r (cdr pres1) "cpp" t)))
+        (xar-st-m-render-src rich-src (cdr pres2) ((cpp-rich "cpp") (cpp-rich-ann "cpp" t)) (bind (ok1 err1) (xar-st-cpp-check-one td "cpp_syn" cpp-syn)
+              (bind (ok2 err2) (xar-st-cpp-check-one td "cpp_rich" cpp-rich)
+                (bind (ok3 err3) (xar-st-cpp-check-one td "cpp_rich_ann" cpp-rich-ann)
+                  (let* ((syn-chk (xar-has-all cpp-syn "// [Alien pure view (cpp)" "#include <cstdint>" "#include <variant>"
+                                    "#include <optional>" "// Alien: " "struct Pt {" "make_pt("
+                                    "switch (al_int(" "al_sym("))
+                         (rich-chk (xar-st-m-chk cpp-rich (:has "namespace adt::core {" "}  // namespace adt::core" "template <typename A = AlVal>\nstruct None {};" "template <typename A = AlVal>\nstruct Some {" "using Option = std::variant<None<A>, Some<A>>;" "using IntList = std::variant<Nil, Cons>;" "AlBox<IntList> tail;" "using Shape = std::variant<Circle, Rect>;" "AlBox<Node> next;" "std::optional<int64_t> safe_div(" "return std::nullopt;" "std::vector<int64_t> launch_grid(" "std::get_if<None<int64_t>>(&" "std::get_if<Some<int64_t>>(&" "// effects: !io" "[[nodiscard]] bool is_odd(int64_t n);" "class_" "template_" "operator_" "and_" "foo_bar(" "foo_bar_2(" "sexp(" "al_sym(\"def-kernel\")" "[=](auto x)" "int64_t main_()" "\\377\\200" "const auto " "const int64_t ") (:no "/// Section 1:" "/// Detached comment")))
+                         (doc-chk (xar-has-all cpp-rich
+                                    "/// Core GPU and ADT module.\nnamespace adt::core {"
+                                    "/// Generic option sum type.\ntemplate <typename A = AlVal>\nstruct None"
+                                    "/// Boxed value struct.\ntemplate <typename A = AlVal>\nstruct Box"
+                                    "/// Unwraps positive option values.\n/// Falls back when None or non-positive.\n[[nodiscard]] int64_t unwrap_pos("))
+                         (ann-chk (xar-str-contains-p cpp-rich-ann "// Alien: "))
+                         (all-ok (and norm-ok ok1 ok2 ok3 syn-chk rich-chk doc-chk ann-chk)))
+                    (xar-st-report "cpp-renderer" all-ok
+                      (if all-ok
+                        (cat "g++ -std=c++20=" (xar-st-m-tf ok1) "/" (xar-st-m-tf ok2) "/" (xar-st-m-tf ok3)
+                             ", cpp/c++/cxx norm, namespace/variant/optional/get_if/sexp/docblocks ok")
+                        (cat "norm=" (xar-st-m-tf norm-ok)
+                             (xar-st-m-flags ("ok1" ok1) ("ok2" ok2) ("ok3" ok3) ("syn" syn-chk) ("rich" rich-chk) ("doc" doc-chk) ("ann" ann-chk)) " e1=" err1 " e2=" err2 " e3=" err3))))))))))))
+
+;; Alien source pinning the Wave-T9A renderer fixes: a type alias on a `&rest` binder (H14), narrowed
+;; closed-union and nullable returns (H15), `&rest` lambdas packed at their call sites (H16), and
+;; `(or T nil)` / `(or nil T)` canonicalized to the nullable wrapper (H17).
+(def xar-st-t9a-fix-src ()
+  (cat
+    "(type T9afIds (list i64))\n"
+    "(type T9afNullI (or i64 nil))\n"
+    "(type T9afScalar (or i64 str))\n"
+    "(def t9af-head-alias ((a i64) &rest (xs T9afIds)) -> i64 (fx+ a (len xs)))\n"
+    "(def t9af-or-nil ((x (or i64 nil))) -> i64 (if (null x) 0 x))\n"
+    "(def t9af-nil-or ((x (or nil str))) -> i64 (if (null x) 0 (string-length x)))\n"
+    "(def t9af-alias-nil ((x T9afNullI)) -> i64 (if (null x) 7 x))\n"
+    "(def t9af-narrow ((x (or i64 str))) -> i64 (if (stringp x) (string-length x) x))\n"
+    "(def t9af-alias-narrow ((x T9afScalar)) -> i64 (if (numberp x) x 0))\n"
+    "(def t9af-opt-union ((x (? (or i64 str)))) -> i64\n"
+    "  (cond ((null x) -1) ((stringp x) (string-length x)) (t x)))\n"
+    "(def t9af-lam ((n i64)) -> i64\n"
+    "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n"
+    "    (fx+ (funcall f n 1 2 3)\n"
+    "         (funcall (lambda ((a i64) &rest (ws (list i64))) -> i64 (fx+ a (len ws))) n 4 5))))\n"
+    "(def t9af-demo () -> i64\n"
+    "  (let* ((v1 (t9af-head-alias 1 2 3))\n"
+    "         (v2 (t9af-or-nil 4))\n"
+    "         (v3 (t9af-nil-or \"ab\"))\n"
+    "         (v4 (t9af-alias-nil 7))\n"
+    "         (v5 (t9af-narrow 9))\n"
+    "         (v6 (t9af-alias-narrow 5))\n"
+    "         (v7 (t9af-opt-union 8))\n"
+    "         (v8 (t9af-opt-union nil))\n"
+    "         (v9 (t9af-lam 1)))\n"
+    "    (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 (fx+ v6 (fx+ v7 (fx+ v8 v9))))))))))\n"))
+
+;; Self-contained Wave-T9A fix source whose Rust view type-checks under `rustc` on its own: aliased
+;; and plain `&rest` tails, nullable unions in both member orders, and packed `&rest` lambda calls.
+(def xar-st-t9a-fix-rs-src ()
+  (cat
+    "(type T9afRsIds (list i64))\n"
+    "(def t9af-rs-rest ((a i64) &rest (xs T9afRsIds)) -> i64 a)\n"
+    "(def t9af-rs-null ((x (or i64 nil))) -> (or nil i64) x)\n"
+    "(def t9af-rs-lam ((n i64)) -> i64\n"
+    "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 a)))\n"
+    "    (fx+ (funcall f n 1 2 3) (t9af-rs-rest n 4 5))))\n"))
+
+;; Wave-T9A closed-union regression source (`tests/regress/t9a_or_basic_ok.aln`) whose C++20 view must
+;; pass `g++ -std=c++20 -fsyntax-only` with zero errors now that narrowed union returns convert.
+(def xar-st-t9a-fix-or-src ()
+  (cat
+    "(type Scalar (or i64 str))\n"
+    "(def wrap-i ((n i64)) -> (or i64 str) n)\n"
+    "(def wrap-s ((s str)) -> (or i64 str) s)\n"
+    "(def size ((x (or i64 str))) -> i64\n"
+    "  (if (stringp x) (string-length x) x))\n"
+    "(def nested ((x (or i64 (or str (or i64 sym))))) -> i64\n"
+    "  (cond ((stringp x) 1) ((symbolp x) 2) (t x)))\n"
+    "(def nullable ((x (? (or i64 str)))) -> i64\n"
+    "  (cond ((null x) -1) ((stringp x) (string-length x)) (t x)))\n"
+    "(def via-alias ((x Scalar)) -> i64\n"
+    "  (if (numberp x) x 0))\n"
+    "(def pick ((n i64)) -> (or i64 str)\n"
+    "  (cond ((> n 0) n) ((equal n 0) \"zero\") (t -1)))\n"))
+
+;; Python tail defining the narrowing predicates the fix fixture uses before printing the demo total.
+(def xar-st-t9a-fix-py-tail ()
+  (cat
+    "def stringp(x): return isinstance(x, str)\n"
+    "def numberp(x): return isinstance(x, int) and not isinstance(x, bool)\n"
+    "print(t9af_demo())\n"))
+
+;; Node tail defining the same predicates over the BigInt integer model before printing the total.
+(def xar-st-t9a-fix-js-tail ()
+  (cat
+    "const stringp = (x) => typeof x === \"string\";\n"
+    "const numberp = (x) => typeof x === \"bigint\";\n"
+    "console.log(String(t9afDemo()));\n"))
+
+;; Assert the Python view unwraps an aliased `&rest` element type and spells both nil-union orders
+;; with `| None` instead of the dynamic `Any` fallback.
+(def xar-st-t9a-fix-py-ok (py)
+  (xar-st-m-chk py (:has "type T9afIds = list[int]" "type T9afNullI = int | None" "def t9af_head_alias(a: int, *xs: int) -> int:" "def t9af_or_nil(x: int | None) -> int:" "def t9af_nil_or(x: str | None) -> int:" "def t9af_opt_union(x: int | str | None) -> int:") (:no "T9afIds]" "*xs: T9afIds" "| Any")))
+
+;; Assert the JSDoc view documents the aliased variadic per element and both nil-union orders as
+;; `| null`, never the dynamic `*` / `unknown` fallback.
+(def xar-st-t9a-fix-js-ok (js)
+  (xar-st-m-chk js (:has "@typedef {(bigint | null)} T9afNullI" "@param {bigint} a @param {...bigint} xs" "@param {(bigint | null)} x" "@param {(string | null)} x" "@param {((bigint | string) | null)} x") (:no "...T9afIds")))
+
+;; Assert the TypeScript view spells the aliased variadic as `...xs: readonly bigint[]` and the
+;; nil unions as `T | null`.
+(def xar-st-t9a-fix-ts-ok (ts)
+  (xar-st-m-chk ts (:has "export type T9afNullI = bigint | null;" "export function t9afHeadAlias(a: bigint, ...xs: readonly bigint[]): bigint {" "export function t9afOrNil(x: bigint | null): bigint {" "export function t9afNilOr(x: string | null): bigint {") (:no "readonly T9afIds[]")))
+
+;; Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
+;; `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
+(def xar-st-t9a-fix-rs-ok (rs rs-live)
+  (and (xar-st-m-chk rs (:has "pub type T9afIds = Vec<i64>;" "pub type T9afNullI = Option<i64>;" "pub fn t9af_head_alias(a: i64, xs: Vec<i64>) -> i64 {" "pub fn t9af_or_nil(x: Option<i64>) -> i64 {" "pub fn t9af_nil_or(x: Option<String>) -> i64 {" "f(n, vec![1, 2, 3])" "})(n, vec![4, 5])") (:no "Vec<T9afIds>")) (xar-has-all rs-live "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {"
+         "pub fn t9af_rs_null(x: Option<i64>) -> Option<i64> {" "t9af_rs_rest(n, vec![4, 5])")))
+
+;; Assert the Go view keeps the aliased `&rest` tail as a native `...int64` variadic and renders both
+;; nil-union orders as pointer nullables.
+(def xar-st-t9a-fix-go-ok (go-out)
+  (xar-st-m-chk go-out (:has "type T9afIds = []int64" "type T9afNullI = *int64" "func t9afHeadAlias(a int64, xs ...int64) int64 {" "func t9afOrNil(x *int64) int64 {" "func t9afNilOr(x *string) int64 {") (:no "...T9afIds")))
+
+;; Assert the Erlang view declares the nil unions through its `nil` alternative and packs every
+;; `&rest` lambda call into the single list argument the rendered `fun` takes.
+(def xar-st-t9a-fix-erl-ok (erl-out)
+  (xar-has-all erl-out "-type t9afnulli() :: integer() | nil." "t9af_head_alias(1, [2, 3])"
+    "F(N, [1, 2, 3])" "end)(N, [4, 5])"))
+
+;; Assert the C++20 view unwraps the aliased `&rest` element type, spells both nil-union orders as
+;; `std::optional<T>`, narrows every dynamic return through `al_narrow`, and packs `&rest` lambdas.
+(def xar-st-t9a-fix-cpp-ok (cpp-out)
+  (xar-st-m-chk cpp-out (:has "using T9afIds = std::vector<int64_t>;" "using T9afNullI = std::optional<int64_t>;" "template <typename R, typename T> inline R al_narrow(T&& x) {" "[[nodiscard]] int64_t t9af_head_alias(int64_t a, const std::vector<int64_t>& xs) {" "[[nodiscard]] int64_t t9af_or_nil(std::optional<int64_t> x) {" "[[nodiscard]] int64_t t9af_nil_or(std::optional<std::string> x) {" "return al_narrow<int64_t>(x);" "f(n, {int64_t{1}, int64_t{2}, int64_t{3}})" "})(n, {int64_t{4}, int64_t{5}})") (:no "std::vector<T9afIds>")))
+
+;; Check the Wave-T9A rest-argument, union and nullable fixes across all eight targets.
+;; Validate with host tools, covering aliases, narrowed C++20 returns and packed variadic lambdas.
+(def xar-st-t9a-fixes (td) (!io !fs !exec)
+  (let* ((src (xar-st-t9a-fix-src))
+         (rs-src (xar-st-t9a-fix-rs-src))
+         (or-src (xar-st-t9a-fix-or-src))
+         (pres (xar-parse-lisp src))
+         (rs-pres (xar-parse-lisp rs-src))
+         (or-pres (xar-parse-lisp or-src)))
+    (if (or (null (car pres)) (null (car rs-pres)) (null (car or-pres)))
+      (xar-st-report "t9a-fixes" nil "parse error in t9a-fixes fixtures")
+      (let ((forms (cdr pres))
+            (rs-forms (cdr rs-pres))
+            (or-forms (cdr or-pres)))
+        (xar-st-m-render-src src
+          forms
+          ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cpp-out "cpp"))
+          (let* ((rs-live (xar-st-m-rs rs-src rs-forms "rust" nil))
+                 (or-cpp (xar-st-m-rs or-src or-forms "cpp" nil))
+                 (cmp-src (xar-st-m-rcmp-src src forms (map))))
+            (xar-with-py-js-check td "t9afix" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
+                                (xar-st-m-with-val td ((ts-ok ts-err "t9a_fix.ts" ts "ts") (go-ok go-err "t9a_fix.go" go-out "go") (rs-ok rs-err "t9a_fix.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_fix_cpp.cpp" cpp-out "cpp") (orc-ok orc-err "t9a_fix_or.cpp" or-cpp "cpp")) (let ((nodeb (xar-which-cached "node" td)))
+                                                   (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9a-fix-js-tail)) "44" "t9a-fixes node" (cat td "/x"))
+                                                     (let* ((py-run (xar-st-run-py td "t9a-fixes python" py (xar-st-t9a-fix-py-tail) "44"))
+                                                     (py-chk (xar-st-t9a-fix-py-ok py))
+                                                     (js-chk (xar-st-t9a-fix-js-ok js))
+                                                     (ts-chk (xar-st-t9a-fix-ts-ok ts))
+                                                     (rs-chk (xar-st-t9a-fix-rs-ok rs rs-live))
+                                                     (go-chk (xar-st-t9a-fix-go-ok go-out))
+                                                     (erl-chk (xar-st-t9a-fix-erl-ok erl-out))
+                                                     (cpp-chk (xar-st-t9a-fix-cpp-ok cpp-out))
+                                                     (cmp-chk (xar-has-all cmp-src
+                                                                "(type T9afNullI (or i64 nil))"
+                                                                "((a i64) &rest (xs T9afIds))"))
+                                                     (ok (and py-syn-ok js-syn-ok ts-ok go-ok rs-ok erl-ok cpp-ok orc-ok
+                                                              py-run js-run py-chk js-chk ts-chk rs-chk go-chk erl-chk
+                                                              cpp-chk cmp-chk)))
+                                                (xar-st-report "t9a-fixes" ok
+                                                  (if ok
+                                                    (cat "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)" (xar-live-skip-note js-det ""))
+                                                    (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err) ("or-cpp" orc-ok orc-err))
+                                                         " py-run=" (xar-st-m-tf py-run)
+                                                         " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                                                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-chk)) ))))))))))))))
+
+;; Build a `depth`-deep nested `(pt-x (pt-x ... p))` Alien expression to verify O(N) rendering (C-C7 regression guard).
+(def xar-st-cpp-nest-acc (depth inner)
+  (if (fx<= depth 0)
+    inner
+    (xar-st-cpp-nest-acc (fx- depth 1) (cat "(pt-x " inner ")"))))
+
+;; Build the fixture for forward declarations, generic matches and closure captures.
+(def- xar-st-cpp-regress-scope () -> str
+  (cat
+    ";; Trailing backslash comment should not splice the next line \\\n"
+    ";; Trailing backslash with spaces \\   \n"
+    "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n"
+    ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n"
+    "(def call-fwd ((p LatePair)) -> i64\n"
+    "  (bind (a b) (late-mv (latepair-x p))\n"
+    "    (+ a b (late-mac 3))))\n"
+    "(type LateInt i64)\n"
+    "(struct LatePair (x LateInt) (y LateInt))\n"
+    "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n"
+    "(defmacro late-mac (v) (+ v 10))\n\n"
+    ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n"
+    "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n"
+    "(data (Option a) (None) (Some (val a)))\n"
+    "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n"
+    "  (match r ((Ok v) v) ((Err _) d)))\n"
+    "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n"
+    "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n"
+    ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n"
+    "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n"
+    "(def guarded-or-long ((q Quad)) -> i64\n"
+    "  (match q\n"
+    "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n"
+    "         (Quad delta-field gamma-field beta-field alpha-field))\n"
+    "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n"
+    "     (+ alpha-field beta-field gamma-field delta-field))\n"
+    "    (_ 0)))\n\n"
+    ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n"
+    "(defvar top-val (let ((a 20)) (+ a 22)))\n"
+    "(def make-adder ((k i64)) -> (fn (i64) i64)\n"
+    "  (lambda ((x i64)) -> i64 (+ x k)))\n"
+    "(def use-future ((k i64)) (force (future (+ k 5))))\n"
+    "(+ 1 2)\n\n"))
+
+;; Build arithmetic, recursive-type and escaping regressions for the C++20 fixture.
+(def- xar-st-cpp-regress-values ((nul-str str) (bidi-rlo str)) -> str
+  (cat
+    ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n"
+    "(def arith-check () -> i64\n"
+    "  (let* ((big (+ 2000000000 2000000000))\n"
+    "         (sh (fxshl 1 40))\n"
+    "         (d1 (/ -7 2))\n"
+    "         (m1 (mod -7 2))\n"
+    "         (d2 (/ 7 -2))\n"
+    "         (m2 (mod 7 -2))\n"
+    "         (ms1 (fxshl 1 65))\n"
+    "         (ms2 (fxshr -16 66))\n"
+    "         (ms3 (fxshl 1 62))\n"
+    "         (ms4 (fxshl 1 -1))\n"
+    "         (ms5 (fxshl 1 60))\n"
+    "         (ms6 (fxshr -16 -62))\n"
+    "         (wrap-add (fx+ 1152921504606846975 1))\n"
+    "         (wrap-neg (fx- -1152921504606846976))\n"
+    "         (wrap-div (fx/ -1152921504606846976 -1))\n"
+    "         (plain-neg (- -1152921504606846976)))\n"
+    "    (if (and (= big 4000000000) (= sh 1099511627776)\n"
+    "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n"
+    "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n"
+    "             (= ms5 -1152921504606846976) (= ms6 -4)\n"
+    "             (= wrap-add -1152921504606846976)\n"
+    "             (= wrap-neg -1152921504606846976)\n"
+    "             (= wrap-div -1152921504606846976)\n"
+    "             (= plain-neg 1152921504606846976))\n"
+    "      1 0)))\n\n"
+    ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n"
+    "(def case-i64 ((k i64)) -> i64\n"
+    "  (case k (0 100) (2 200) (else 300)))\n"
+    "(def case-dyn (k) -> i64\n"
+    "  (case k (0 100) (2 200) (else 300)))\n\n"
+    ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n"
+    "(def truthy-check () -> i64\n"
+    "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n"
+    "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n"
+    "    1 0))\n\n"
+    ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n"
+    "(struct Chain (id i64) (next Chain))\n"
+    "(data IList (INil) (ICons (hd i64) (tl IList)))\n"
+    "(struct Outer (in Inner))\n"
+    "(struct Inner (v i64))\n"
+    "(def sum-ilist ((xs IList)) -> i64\n"
+    "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n"
+    "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n"
+    "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n"
+    ";; C-H7: Keyword symbols in expressions and match arms.\n"
+    "(def kw-check ((k sym)) -> i64\n"
+    "  (match k (:code 10) (:ok 20) (_ 0)))\n"
+    "(def kw-val () -> sym :code)\n\n"
+    ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n"
+    "(module submod\n"
+    "  (data Leaf (MkLeaf (x i64)))\n"
+    "  (def val () -> i64 5))\n"
+    "(def |submod/extra| () -> i64 9)\n"
+    "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n"
+    "  (+ errno NULL EOF stdin SIZE_MAX))\n"
+    "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n"
+    "(def dup-fn () -> i64 1)\n"
+    "(def dup-fn () -> i64 2)\n\n"
+    ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n"
+    "(data Empty)\n"
+    "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n"
+    "(def noreturn-check ((b bool)) -> i64 !io\n"
+    "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n"
+    "(def mut-checks () -> i64\n"
+    "  (let ((x nil) (calls 0))\n"
+    "    (setq x 7)\n"
+    "    (bind (b1) 35\n"
+    "      (setq b1 (+ b1 1))\n"
+    "      (let* ((mres (let ((orig 10))\n"
+    "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n"
+    "             (or-res (if (or) 1 2))\n"
+    "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n"
+    "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n"
+    "             (nul-s \"" nul-str "\")\n"
+    "             (tri-s \"??=??/\")\n"
+    "             (bidi-s \"x" bidi-rlo "y\"))\n"
+    "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n"
+    "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n"
+    "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n"
+    "          1 0)))))\n\n"))
+
+;; Build the remaining C++20 fixture for conversions, recursive variants and mixed returns.
+(def- xar-st-cpp-regress-interop () -> str
+  (cat
+    ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n"
+    ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n"
+    "(def nil-eq-check ((s str)) -> i64\n"
+    "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n"
+    "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n"
+    "    1 0))\n"
+    ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n"
+    "(def dyn-id (x) x)\n"
+    "(def tern-alval ((n i64)) -> i64\n"
+    "  (let* ((y (dyn-id n))\n"
+    "         (z (if (= y 0) 7 y)))\n"
+    "    z))\n"
+    ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n"
+    "(module mod-top-fwd\n"
+    "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n"
+    "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n"
+    "(module mod-mid-ty\n"
+    "  (struct MidInner (v i64))\n"
+    "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n"
+    "(struct UsesMid (in mod-mid-ty/MidInner))\n"
+    "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n"
+    "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n"
+    ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n"
+    "(def two-vals () (values 1 2))\n"
+    "(def bind-one-mv () -> i64\n"
+    "  (bind (a) (two-vals)\n"
+    "    (bind (b) (values 10 20)\n"
+    "      (+ a b))))\n"
+    ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n"
+    "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n"
+    "(def build2 ((n i64)) -> T2\n"
+    "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n"
+    "(def sum2 ((t T2)) -> i64\n"
+    "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n"
+    "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n"
+    "(def build-tree ((n i64)) -> (Tree i64)\n"
+    "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n"
+    "(def (sum-tree a) ((t (Tree a))) -> i64\n"
+    "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n"
+    "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n"
+    "(def eval-expr ((e Expr)) -> i64\n"
+    "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n"
+    "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n"
+    ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n"
+    "(def mv-mixed-if ((c bool)) -> i64\n"
+    "  (bind (a) (if c (values 10 20) 30) a))\n"
+    "(def mv-mixed-if-str ((c bool)) -> i64\n"
+    "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n"
+    "(def mv-mixed-if-het ((c bool)) -> i64\n"
+    "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n"
+    "(def len-alval-str ((s str)) -> i64\n"
+    "  (let ((z (dyn-id s))) (len z)))\n"
+    "(def ret-mv-single () -> i64 (values 77 88))\n"
+    "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
+    "(def hide-val (x) x)\n"
+    "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"))
+
+;; Build the C++20 driver that executes the fixture and checks each expected result.
+(def- xar-st-cpp-regress-driver () -> str
+  (cat
+    "\n#include <cstdio>\n"
+    "int main() {\n"
+    "  int ok = 1;\n"
+    "  ok &= (after_bs_doc(41) == 42);\n"
+    "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n"
+    "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n"
+    "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n"
+    "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n"
+    "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n"
+    "  ok &= (al_int(top_val) == 42);\n"
+    "  auto add30 = make_adder(30);\n"
+    "  ok &= (add30(12) == 42);\n"
+    "  ok &= (al_int(use_future(37)) == 42);\n"
+    "  ok &= (arith_check() == 1);\n"
+    "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n"
+    "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n"
+    "  ok &= (truthy_check() == 1);\n"
+    "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n"
+    "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n"
+    "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n"
+    "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n"
+    "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n"
+    "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n"
+    "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n"
+    "  ok &= (dup_fn() == 2);\n"
+    "  Empty e_val{}; (void)e_val;\n"
+    "  ok &= (!nil_ens().has_value());\n"
+    "  ok &= (mut_checks() == 1);\n"
+    "  ok &= (nil_eq_check(\"hi\") == 1);\n"
+    "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n"
+    "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n"
+    "  ok &= (bind_one_mv() == 11);\n"
+    "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n"
+    "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n"
+    "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n"
+    "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n"
+    "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
+    "  ok &= (ret_mv_single() == 77);\n"
+    "  ok &= (!check_tup_not_int());\n"
+    "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n"
+    "  return ok ? 0 : 1;\n"
+    "}\n"))
+
+;; Check C++20 regression text, execution under both host compilers, and deep-render time.
+(def xar-st-cpp-regress (td) (!io !fs !exec)
+  (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+         (nul-str (cat "a" (bytes-byte 0) "b"))
+         (reg-src (cat (xar-st-cpp-regress-scope)
+                    (xar-st-cpp-regress-values nul-str bidi-rlo)
+                    (xar-st-cpp-regress-interop)))
+         (driver-cpp (xar-st-cpp-regress-driver))
+         (dos-src (cat "(struct Pt (x Pt))\n(def deep ((p Pt)) " (xar-st-cpp-nest-acc 24 "p") ")\n"))
+         (pres-reg (xar-parse-lisp reg-src))
+         (pres-dos (xar-parse-lisp dos-src)))
+    (if (or (null (car pres-reg)) (null (car pres-dos)))
+      (xar-st-report "cpp-regress" nil "failed to parse cpp-regress sources")
+      (let* ((t0 (sys-time-ns))
+             (dos-ok
+               (let* ((dos-cpp (xar-st-m-r (cdr pres-dos) "cpp" nil))
+                      (ms (xar-ms-since t0)))
+                 (and (fx< ms 250) (xar-str-contains-p dos-cpp "p.x->x->x"))))
+             (reg-res (let ((cpp-code (xar-st-m-rs reg-src (cdr pres-reg) "cpp" t))) cpp-code))
+             (txt-ok (xar-st-m-chk reg-res (:has "OkT" "ErrT" "AlBox<Chain>" "AlBox<IList>" "std::monostate" "[[noreturn]]" "std::string(\"a\\000b\", 3)" "?\\?=" "\\342\\200\\256" "xar_init_" "[]() -> int" "// effects: !io") (:no "... return" "__xar_" "__v")))
+             (cp (xar-path-join td "cpp_regress.cpp")))
+        (write-file cp (cat reg-res driver-cpp))
+        (bind (g-ok g-err) (xar-compile-run-cpp "g++" cp td "CPP20_REGRESS_OK\n")
+          (bind (c-ok c-err) (xar-compile-run-cpp "clang++" cp td "CPP20_REGRESS_OK\n")
+            (xar-safe-unlink cp)
+            (let ((all-ok (and dos-ok txt-ok g-ok c-ok)))
+              (xar-st-report "cpp-regress" all-ok
+                (if all-ok
+                  (cat "g++(-Werror)=" (xar-okstr g-ok g-err) " clang++(-Werror)=" (xar-okstr c-ok c-err)
+                       ", C-C1..C-C7/C-H1..C-H9/C-M1..C-M4 exec & depth-24 O(N) ok")
+                  (cat "dos=" (xar-st-m-tf dos-ok) " txt=" (xar-st-m-tf txt-ok)
+                       " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
+                       " ge=" g-err " ce=" c-err))))))))))
+
+;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
+;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
+(def xar-st-t9b-src ()
+  (cat
+    "(struct (Router !e) (id i64))\n"
+    "(struct (Route v w !e) (k v) (val w))\n"
+    "(data (Res a !e) (Ok (v a)) (Err (m str)))\n"
+    "(type RouterIo (Router !io))\n"
+    "(type RouterPure (Router ()))\n"
+    "(type RouteIo (Route str i64 !io))\n"
+    "(type RouteFs (Route str i64 (!io !fs)))\n"
+    "(type ResIo (Res i64 !io))\n"
+    "(type Cells (f64-vec 4))\n"
+    "(type Tags (vec str 3))\n"
+    "(type Mask (u8-vec 8))\n"
+    "(type Counts (i64-vec 5))\n"
+    "(type Mixf (f32-vec 6))\n"
+    "(type Idx (i32-vec 7))\n"
+    "(type Grid (vec (vec i64 2) 3))\n"
+    "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n"
+    "(def t9b-router-id ((r (Router !io))) -> i64 (Router-id r))\n"
+    "(def t9b-route-key ((r (Route str i64 !io))) -> str (Route-k r))\n"
+    "(def t9b-board-cells ((b Board)) -> (f64-vec 4) (Board-cells b))\n"
+    "(def t9b-tag-count ((ts (vec str 3))) -> i64 (len ts))\n"
+    "(def t9b-cells-len ((cs (f64-vec 4))) -> i64 (len cs))\n"
+    "(def t9b-mask-len ((m (u8-vec 8))) -> i64 (len m))\n"
+    "(def t9b-grid-rows ((g (vec (vec i64 2) 3))) -> i64 (len g))\n"
+    "(def t9b-demo () -> i64\n"
+    "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n"
+    "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n"))

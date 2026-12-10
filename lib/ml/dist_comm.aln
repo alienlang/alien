@@ -1,0 +1,368 @@
+;;; Internal to ml.dist. Pure split validation, QComms sizing, and embedding exchange layouts.
+
+(module ml.dist_comm
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.shape :as sh)
+  (export nth-i64 set-nth-i64 valid-dist-rank-p
+          splits-match-p repeat-i64-loop scale-i64-list
+          sum-bounded-counts all-nonneg-i64-p sum-i64-list
+          validate-sharded-tables-loop prefix-sum-i64 pack-cols-for-a2a-loop
+          unpack-col-blocks-loop eval-local-eb-bwd-loop tables-match-dtype-p
+          csr-idx-dtype-p emb-float-dtype-p filter-csr-for-rows
+          inv-bag-lens-slice valid-qcomms-dtype-p qcomms-wire-bytes-loop
+          col-counts-gcd-loop repeat-tensor-list
+          pack-table-fwd unpack-table-fwd table-fwd-layout-error qcomms-layout-error)
+
+  ;; Returns the element at index idx in a list of i64.
+  (def nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Replaces the element at index idx in a list of i64 with val.
+  (def set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+    (if (fx= idx 0)
+      (cons val (cdr xs))
+      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+
+  ;; Recognizes exact non-negative integers in [0, limit] before any fixnum operation runs.
+  (def- bounded-nat-p ((x any) (limit i64)) -> bool
+    (and (numberp x) (not (f64p x)) (>= x 0) (<= x limit)))
+
+  ;; A synthetic or stale DistGroup must not supply a rank outside the daemon limit.
+  (def valid-dist-rank-p ((w i64) (rank i64)) -> bool
+    (and (fx> w 0) (fx<= w 256) (fx>= rank 0) (fx< rank w)))
+
+  ;; Checks count and sum together by subtracting from the expected numel, without wraparound or BigInt traps.
+  (def splits-match-p ((xs (list i64)) (n i64) (remaining i64)) -> bool
+    (cond
+      ((or (fx< n 0) (fx< remaining 0)) nil)
+      ((fx= n 0) (and (null xs) (fx= remaining 0)))
+      ((not (pairp xs)) nil)
+      (t
+       (let ((x (car xs)))
+         (and (bounded-nat-p x remaining)
+              (splits-match-p (cdr xs) (fx- n 1) (fx- remaining x)))))))
+
+  ;; Helper: repeats val n times into a list of i64.
+  (def repeat-i64-loop ((val i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-i64-loop val (fx- n 1) (cons val acc))))
+
+  ;; Helper: multiplies each element of xs by scale.
+  (def scale-i64-list ((xs (list i64)) (scale i64)) -> (list i64)
+    (if (null xs) '() (cons (fx* (car xs) scale) (scale-i64-list (cdr xs) scale))))
+
+  ;; Sums n non-negative fixnum counts up to remaining, returning -1 on mismatch, BigInt, or overflow.
+  (def sum-bounded-counts ((xs (list i64)) (n i64) (remaining i64) (acc i64)) -> i64
+    (cond
+      ((or (fx< n 0) (fx< remaining 0)) -1)
+      ((fx= n 0) (if (null xs) acc -1))
+      ((not (pairp xs)) -1)
+      (t
+       (let ((x (car xs)))
+         (if (bounded-nat-p x remaining)
+           (sum-bounded-counts (cdr xs) (fx- n 1) (fx- remaining x) (fx+ acc x))
+           -1)))))
+
+  ;; Evaluates local embedding tables on global batch (W * local-b) and concatenates along last dim.
+  (def- eval-local-eb-list ((tables (list ten/Tensor))
+                            (vals-list (list ten/Tensor))
+                            (offs-list (list ten/Tensor))
+                            (mode sym)
+                            (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null tables)
+      (reverse acc)
+      (let ((out (ops/t-embedding-bag (car tables) (car vals-list) (car offs-list) nil mode)))
+        (eval-local-eb-list (cdr tables) (cdr vals-list) (cdr offs-list) mode (cons out acc)))))
+
+  ;; Returns true iff every element in xs is a non-negative i64.
+  (def all-nonneg-i64-p ((xs (list i64))) -> bool
+    (if (null xs) t (and (fx>= (car xs) 0) (all-nonneg-i64-p (cdr xs)))))
+
+  ;; Sums a list of i64 values with accumulator acc.
+  (def sum-i64-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Splits a flat AllToAllv output of rank-major blocks [r_0: (local_b, T_0*D), ..., r_{W-1}: (local_b, T_{W-1}*D)]
+  ;; and concatenates them along feature axis into (local_b, total_T * D).
+  (def- unpack-rank-blocks-loop ((flat ten/Tensor)
+                                 (rank-table-counts (list i64))
+                                 (local-b i64)
+                                 (emb-dim i64)
+                                 (off i64)
+                                 (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null rank-table-counts)
+      (reverse acc)
+      (let* ((tc (car rank-table-counts))
+             (cols (fx* tc emb-dim))
+             (elems (fx* local-b cols)))
+        (if (fx= elems 0)
+          (unpack-rank-blocks-loop flat (cdr rank-table-counts) local-b emb-dim off acc)
+          (let* ((sl (ten/t-slice flat 0 off (fx+ off elems)))
+                 (blk (ten/t-reshape sl (list local-b cols))))
+            (unpack-rank-blocks-loop flat (cdr rank-table-counts) local-b emb-dim (fx+ off elems) (cons blk acc)))))))
+
+  ;; Validates local embedding tables and CSR offsets match (emb-dim, global-b).
+  (def validate-sharded-tables-loop ((tables (list ten/Tensor))
+                                      (offs (list ten/Tensor))
+                                      (emb-dim i64)
+                                      (global-b i64)) -> bool
+    (cond
+      ((null tables) t)
+      (t
+       (let* ((tsh (ten/tensor-shape (car tables)))
+              (osh (ten/tensor-shape (car offs))))
+         (if (and (fx= (ten/tensor-rank (car tables)) 2)
+                  (fx= (nth-i64 tsh 1) emb-dim)
+                  (fx= (ten/tensor-rank (car offs)) 1)
+                  (fx= (car osh) (fx+ global-b 1)))
+           (validate-sharded-tables-loop (cdr tables) (cdr offs) emb-dim global-b)
+           nil)))))
+
+  ;; Sums the first n elements of an i64 list.
+  (def prefix-sum-i64 ((xs (list i64)) (n i64) (acc i64)) -> i64
+    (if (or (fx<= n 0) (null xs))
+      acc
+      (prefix-sum-i64 (cdr xs) (fx- n 1) (fx+ acc (car xs)))))
+
+  ;; Packs a 2D tensor (local-b, total_cols) into rank-major flat blocks according to col-counts.
+  (def pack-cols-for-a2a-loop ((dout ten/Tensor) (col-counts (list i64))
+                                (local-b i64) (col-off i64)
+                                (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null col-counts)
+      (reverse acc)
+      (let* ((cc (car col-counts))
+             (elems (fx* local-b cc)))
+        (if (fx= elems 0)
+          (pack-cols-for-a2a-loop dout (cdr col-counts) local-b col-off acc)
+          (let* ((sl (ten/t-contiguous (ten/t-slice dout 1 col-off (fx+ col-off cc))))
+                 (flat (ten/t-reshape sl (list elems))))
+            (pack-cols-for-a2a-loop dout (cdr col-counts) local-b (fx+ col-off cc) (cons flat acc)))))))
+
+  ;; Unpacks a flat AllToAllv buffer of rank-major blocks (local-b, col_r) and concats along axis 1.
+  (def unpack-col-blocks-loop ((flat ten/Tensor) (col-counts (list i64))
+                                (local-b i64) (off i64)
+                                (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null col-counts)
+      (reverse acc)
+      (let* ((cc (car col-counts))
+             (elems (fx* local-b cc)))
+        (if (fx= elems 0)
+          (unpack-col-blocks-loop flat (cdr col-counts) local-b off acc)
+          (let* ((sl (ten/t-slice flat 0 off (fx+ off elems)))
+                 (blk (ten/t-reshape sl (list local-b cc))))
+            (unpack-col-blocks-loop flat (cdr col-counts) local-b (fx+ off elems) (cons blk acc)))))))
+
+  ;; Computes per-table EmbeddingBag backward gradients by slicing global-dout along axis 1.
+  (def eval-local-eb-bwd-loop ((global-dout ten/Tensor)
+                                (tables (list ten/Tensor))
+                                (vals-list (list ten/Tensor))
+                                (offs-list (list ten/Tensor))
+                                (emb-dim i64)
+                                (col-off i64)
+                                (mode sym)
+                                (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null tables)
+      (reverse acc)
+      (let* ((tbl (car tables))
+             (v (car (ten/tensor-shape tbl)))
+             (g-slice (ten/t-contiguous (ten/t-slice global-dout 1 col-off (fx+ col-off emb-dim))))
+             (dw (ops/t-embedding-bag-bwd g-slice (car vals-list) (car offs-list) nil v mode)))
+        (eval-local-eb-bwd-loop global-dout (cdr tables) (cdr vals-list) (cdr offs-list)
+                                emb-dim (fx+ col-off emb-dim) mode (cons dw acc)))))
+
+  ;; Checks that every local embedding table matches expected floating dtype dt.
+  (def tables-match-dtype-p ((tables (list ten/Tensor)) (dt sym)) -> bool
+    (if (null tables)
+      t
+      (and (eq (ten/tensor-dtype (car tables)) dt)
+           (tables-match-dtype-p (cdr tables) dt))))
+
+  ;; Tail-recursively drops the first n elements from xs.
+  (def- drop-list-n ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (drop-list-n (cdr xs) (fx- n 1))))
+
+  ;; Returns true iff x is an exact integer row index in [0, total-v).
+  (def- valid-row-idx-p ((x any) (total-v i64)) -> bool
+    (and (fx> total-v 0) (bounded-nat-p x (fx- total-v 1))))
+
+  ;; Returns true iff dt is a supported CSR index/offset integer dtype.
+  (def csr-idx-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'i64) (eq dt 'i32)))
+
+  ;; Returns true iff dt is a supported embedding float dtype.
+  (def emb-float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64)))
+
+  ;; Filters the next count elements from vals-rem to [r-start, r-end), validating [0, total-v) and tracking cur-len.
+  (def- filter-bag-rows-loop ((tag str) (vals-rem (list any)) (count i64)
+                              (total-v i64) (r-start i64) (r-end i64)
+                              (cur-len i64) (acc (list i64))) -> (pair sym any)
+    (cond
+      ((fx<= count 0) (cons 'ok (list vals-rem acc cur-len)))
+      ((null vals-rem)
+       (cons 'err (cat "sharded-embedding-bag-fwd-bwd!: " tag " global-offs exceeds global-vals length")))
+      (t
+       (let ((idx (car vals-rem)))
+         (cond
+           ((not (valid-row-idx-p idx total-v))
+            (cons 'err (cat "sharded-embedding-bag-fwd-bwd!: " tag " index negative or out of bounds")))
+           ((and (fx>= idx r-start) (fx< idx r-end))
+            (filter-bag-rows-loop tag (cdr vals-rem) (fx- count 1) total-v r-start r-end
+                                  (fx+ cur-len 1) (cons (fx- idx r-start) acc)))
+           (t
+            (filter-bag-rows-loop tag (cdr vals-rem) (fx- count 1) total-v r-start r-end
+                                  cur-len acc)))))))
+
+  ;; Filters global CSR (vals, offs) in O(B + N) to [r-start, r-end), rejecting OOB indices and non-monotonic offsets.
+  (def- filter-csr-for-rows-loop ((tag str) (vals-rem (list any)) (offs-rem (list any))
+                                  (vals-len i64) (total-v i64)
+                                  (r-start i64) (r-end i64)
+                                  (cur-len i64)
+                                  (l-vals-rev (list i64)) (l-offs-rev (list i64))
+                                  (g-lens-rev (list i64))) -> (pair sym any)
+    (if (or (null offs-rem) (null (cdr offs-rem)))
+      (cons 'ok (list (reverse l-vals-rev) (reverse l-offs-rev) (reverse g-lens-rev) cur-len))
+      (let ((s0 (car offs-rem))
+            (s1 (car (cdr offs-rem))))
+        (if (or (not (bounded-nat-p s1 vals-len)) (fx< s1 s0))
+          (cons 'err (cat "sharded-embedding-bag-fwd-bwd!: " tag " global-offs non-monotonic or out of range"))
+          (let* ((blen (fx- s1 s0))
+                 (fr (filter-bag-rows-loop tag vals-rem blen total-v r-start r-end cur-len l-vals-rev)))
+            (if (eq (car fr) 'err)
+              fr
+              (let* ((fd (cdr fr))
+                     (next-vals-rem (car fd))
+                     (next-l-vals (car (cdr fd)))
+                     (next-len (car (cdr (cdr fd)))))
+                (filter-csr-for-rows-loop tag next-vals-rem (cdr offs-rem) vals-len total-v r-start r-end
+                                          next-len next-l-vals (cons next-len l-offs-rev)
+                                          (cons blen g-lens-rev)))))))))
+
+  ;; Validates global CSR offsets/indices starting at offsets[0] and filters to [r-start, r-end) in O(B + L).
+  (def filter-csr-for-rows ((tag str) (vals (list any)) (offs (list any))
+                             (total-v i64) (r-start i64) (r-end i64)) -> (pair sym any)
+    (let ((vals-len (length vals)))
+      (if (null offs)
+        (cons 'err (cat "sharded-embedding-bag-fwd-bwd!: " tag " global-offs must be non-empty"))
+        (let ((off0 (car offs)))
+          (if (not (bounded-nat-p off0 vals-len))
+            (cons 'err (cat "sharded-embedding-bag-fwd-bwd!: " tag " global-offs[0] out of range"))
+            (filter-csr-for-rows-loop tag (drop-list-n vals off0) offs vals-len total-v
+                                      r-start r-end 0 '() '(0) '()))))))
+
+  ;; Builds inverse global bag length divisors (1/max(1, len)) for slice [start, start + count).
+  (def inv-bag-lens-slice ((g-lens (list i64)) (skip i64) (count i64)
+                            (acc (list f64))) -> (list f64)
+    (cond
+      ((fx> skip 0) (inv-bag-lens-slice (cdr g-lens) (fx- skip 1) count acc))
+      ((fx<= count 0) (reverse acc))
+      (t
+       (let* ((gl (car g-lens))
+              (inv (if (fx> gl 1) (f64/ 1.0 (f64 gl)) 1.0)))
+         (inv-bag-lens-slice (cdr g-lens) 0 (fx- count 1) (cons inv acc))))))
+
+  ;; Returns t iff qdt is a supported QComms wire quantization dtype symbol.
+  (def valid-qcomms-dtype-p ((qdt sym)) -> bool
+    (or (eq qdt 'bf16) (eq qdt 'f16) (eq qdt 'int8) (eq qdt 'f32)))
+
+  ;; Computes exact compressed payload bytes for one split of nelem f32 elements.
+  (def- qcomms-split-bytes ((nelem i64) (qdt sym) (row-dim i64)) -> i64
+    (cond
+      ((fx<= nelem 0) 0)
+      ((eq qdt 'f32) (fx* nelem 4))
+      ((or (eq qdt 'bf16) (eq qdt 'f16)) (fx* nelem 2))
+      ((eq qdt 'int8) (fx* (fx/ nelem row-dim) (fx+ row-dim 8)))
+      (t -1)))
+
+  ;; Sums peer wire bytes (skipping self rank across all modes) in splits.
+  (def qcomms-wire-bytes-loop ((splits (list i64)) (idx i64) (my-rank i64)
+                                (qdt sym) (row-dim i64) (acc i64)) -> i64
+    (if (null splits)
+      acc
+      (let ((b (if (fx= idx my-rank)
+                 0
+                 (qcomms-split-bytes (car splits) qdt row-dim))))
+        (qcomms-wire-bytes-loop (cdr splits) (fx+ idx 1) my-rank qdt row-dim (fx+ acc b)))))
+
+  ;; Returns t iff every element in xs is divisible by row-dim.
+  (def- splits-divisible-p ((xs (list i64)) (row-dim i64)) -> bool
+    (if (null xs)
+      t
+      (and (fx= (fxmod (car xs) row-dim) 0) (splits-divisible-p (cdr xs) row-dim))))
+
+  ;; Computes positive GCD of two non-negative integers via Euclid's algorithm.
+  (def- i64-gcd ((a i64) (b i64)) -> i64
+    (if (fx= b 0) a (i64-gcd b (fxmod a b))))
+
+  ;; Computes GCD across all positive column counts so every split is row-dim aligned.
+  (def col-counts-gcd-loop ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs)
+      (if (fx<= acc 0) 1 acc)
+      (let ((c (car xs)))
+        (col-counts-gcd-loop (cdr xs)
+                             (if (fx<= c 0)
+                               acc
+                               (if (fx= acc 0) c (i64-gcd acc c)))))))
+
+  ;; Repeats tensor t w times into a list for QComms AllGather-via-AllToAllv.
+  (def repeat-tensor-list ((t ten/Tensor) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx<= n 0) acc (repeat-tensor-list t (fx- n 1) (cons t acc))))
+
+  ;; Reports the first invalid table-wise forward layout or pooling mode, before any tensor work.
+  (def table-fwd-layout-error ((w i64) (total-t i64) (local-b i64) (emb-dim i64) (mode sym)) -> (? str)
+    (cond
+      ((fx< total-t 0)
+       "rank-table-counts must have world-size bounded non-negative counts")
+      ((or (fx<= local-b 0) (fx<= emb-dim 0)
+           (not (sh/shape-valid-p (list w local-b emb-dim)))
+           (not (sh/shape-valid-p (list local-b total-t emb-dim))))
+       "local-b/emb-dim must be positive and within shape bounds")
+      ((not (or (eq mode 'sum) (eq mode 'mean))) "mode must be 'sum or 'mean")
+      (t nil)))
+
+  ;; Rejects invalid quantized exchange layouts before any handle is materialized.
+  (def qcomms-layout-error ((w i64) (rank i64) (t ten/Tensor) (dt sym) (quant-dtype sym)
+                             (row-dim i64) (send-splits (list i64)) (recv-splits (list i64))
+                             (out-shape (list i64))) -> (? str)
+    (cond
+      ((not (valid-dist-rank-p w rank))
+       "dist-all-to-all-v-quant!: invalid rank/world-size")
+      ((not (valid-qcomms-dtype-p quant-dtype))
+       "dist-all-to-all-v-quant!: quant-dtype must be 'bf16, 'f16, 'int8, or 'f32")
+      ((fx<= row-dim 0)
+       "dist-all-to-all-v-quant!: row-dim must be positive")
+      ((and (eq quant-dtype 'int8) (fx< row-dim 3))
+       "dist-all-to-all-v-quant!: int8 requires row-dim >= 3 (use 'bf16 or 'f16 for smaller rows)")
+      ((and (not (eq quant-dtype 'f32)) (not (eq dt 'f32)))
+       "dist-all-to-all-v-quant!: quantized modes require f32 input tensor")
+      ((not (splits-match-p send-splits w (ten/tensor-numel t)))
+       "dist-all-to-all-v-quant!: invalid send-splits for world-size and input numel")
+      ((not (and (sh/shape-valid-p out-shape) (splits-match-p recv-splits w (sh/shape-numel out-shape))))
+       "dist-all-to-all-v-quant!: invalid out-shape or recv-splits")
+      ((and (eq quant-dtype 'int8)
+            (not (and (splits-divisible-p send-splits row-dim) (splits-divisible-p recv-splits row-dim))))
+       "dist-all-to-all-v-quant!: int8 splits must be divisible by row-dim")
+      (t nil)))
+
+  ;; Packs local embedding-bag outputs for a rank-major exchange, including empty shards.
+  (def pack-table-fwd ((local-tables (list ten/Tensor)) (global-vals (list ten/Tensor))
+                        (global-offs (list ten/Tensor)) (mode sym) (local-t i64)
+                        (dt sym) (w i64) (send-chunk i64)) -> ten/Tensor
+    (if (fx= local-t 0)
+      (ten/tensor-zeros (list 0) dt)
+      (let* ((outs (eval-local-eb-list local-tables global-vals global-offs mode '()))
+             (cat-t (if (null (cdr outs)) (car outs) (ops/t-concat outs 1))))
+        (ten/t-reshape cat-t (list (fx* w send-chunk))))))
+
+  ;; Reassembles table blocks in rank order while keeping the batch dimension intact.
+  (def unpack-table-fwd ((flat-recv ten/Tensor) (rank-table-counts (list i64))
+                          (local-b i64) (emb-dim i64) (dt sym)) -> ten/Tensor
+    (let ((blocks (unpack-rank-blocks-loop flat-recv rank-table-counts local-b emb-dim 0 '())))
+      (cond
+        ((null blocks) (ten/tensor-zeros (list local-b 0) dt))
+        ((null (cdr blocks)) (car blocks))
+        (t (ops/t-concat blocks 1))))))

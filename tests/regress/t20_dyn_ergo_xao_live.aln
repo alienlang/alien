@@ -1,0 +1,91 @@
+;; regress: modes=o1,noa64
+;; Wave-T20 Track 3 (MergeRev L2): in a two-unit XAO build, a trait method called directly on the result of a sibling
+;; function returning a dyn type dispatches with no typed binder in between: a `(dyn Source)` result, a result typed
+;; by the sibling's alias of a dyn type, a module-qualified call, a generic sibling, an effect-polymorphic sibling, a
+;; sibling's plain struct result, and (three top-level units) a dyn result binding an associated type the calling
+;; unit never names. An `!fs` dyn result reaching a pure caller, directly or through the effect-polymorphic sibling,
+;; is still refused.
+
+;; Unit A: a module with the effect-polymorphic trait, a pure and an `!fs` impl and the constructors.
+(def- xd-unit-a () -> str
+  (string-join
+    (list "(module ms (export Source read-key Mem Disk SrcP mk-mem mk-mem2 mk-raw mk-disk mk-gen id-src)"
+      "  (trait (Source s !e) (read-key ((x s) (k str)) -> (? str) !e))"
+      "  (struct Mem (m (map str str)))"
+      "  (struct Disk (d str))"
+      "  (impl (Source Mem) (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))"
+      "  (impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-d x) k))))"
+      "  (type SrcP (dyn Source))"
+      "  (def mk-mem () -> (dyn Source) (pack-dyn Source (make-Mem (map \"k\" \"a\"))))"
+      "  (def mk-mem2 () -> SrcP (pack-dyn Source (make-Mem (map \"k\" \"b\"))))"
+      "  (def (mk-gen v) ((x v)) -> (dyn Source) (pack-dyn Source (make-Mem (map \"k\" \"c\"))))"
+      "  (def mk-raw () -> Mem (make-Mem (map \"k\" \"d\")))"
+      "  (def (id-src !e) ((s (dyn (Source !e)))) -> (dyn (Source !e)) s)"
+      "  (def mk-disk () -> (dyn (Source !fs)) (pack-dyn (Source !fs) (make-Disk \"/\"))))"
+      "")
+    "\n"))
+
+;; Unit B (accepted): direct method calls on each sibling result.
+(def- xd-unit-b () -> str
+  (cat "(import ms)\n"
+    "(def main () -> str (cat (or (read-key (mk-mem) \"k\") \"-\") (or (read-key (mk-mem2) \"k\") \"-\")\n"
+    "  (or (ms/read-key (ms/mk-mem) \"k\") \"-\") (or (read-key (mk-gen 1) \"k\") \"-\") (or (read-key (mk-raw) \"k\") \"-\")\n"
+    "  (or (read-key (id-src (mk-mem2)) \"k\") \"-\")))\n"))
+
+;; Unit C (rejected): a pure caller of a method on the sibling's `!fs` dyn result.
+(def- xd-unit-c () -> str
+  "(import ms)\n(def main () -> str (or (read-key (mk-disk) \"k\") \"-\"))\n")
+
+;; Unit D (rejected): the same `!fs` result passed through the effect-polymorphic sibling first.
+(def- xd-unit-d () -> str
+  "(import ms)\n(def main () -> str (or (read-key (id-src (mk-disk)) \"k\") \"-\"))\n")
+
+;; Three top-level units: a trait with an associated type, a function packing a dyn that binds it, and a caller.
+(def- xd-assoc-units () -> (list str)
+  (list "(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c)))\n(struct IntBox (v i64))\n(impl (Seq IntBox) (:type Elem i64) (def first ((x IntBox)) -> i64 (IntBox-v x)))\n"
+    "(def mk-seq () -> (dyn (Seq (= (Elem) i64))) (pack-dyn (Seq (= (Elem) i64)) (make-IntBox 42)))\n"
+    "(def main () -> i64 (+ 1 (first (mk-seq))))\n"))
+
+;; Writes units `srcs` as `<dir>/<tag><i>.aln` and returns their paths joined as a manifest.
+(def- xd-write-units ((dir str) (tag str) (srcs (list str)) (i i64) (acc str)) -> str !fs
+  (if (null srcs)
+    acc
+    (let ((p (cat dir "/" tag (str i) ".aln")))
+      (progn (write-file p (car srcs)) (xd-write-units dir tag (cdr srcs) (+ i 1) (cat acc p "\n"))))))
+
+;; Runs one manifest through a fresh private XAO cache, returning stdout + stderr.
+(def- xd-run ((man str) (cache str)) -> str (!io !fs !exec)
+  (let* ((_c (sys-exec (list "/bin/mkdir" "-m" "700" "-p" cache) ""))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- xd-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Writes the units and both manifests, then checks the accepted value and the rejected unit's diagnostic.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_t20_dyn_xu_" (str (sys-time-ns))))
+         (_md (sys-exec (list "/bin/mkdir" "-m" "700" "-p" dir) ""))
+         (ua (cat dir "/ua.aln"))
+         (ub (cat dir "/ub.aln"))
+         (uc (cat dir "/uc.aln"))
+         (ud (cat dir "/ud.aln"))
+         (_w1 (write-file ua (xd-unit-a)))
+         (_w2 (write-file ub (xd-unit-b)))
+         (_w3 (write-file uc (xd-unit-c)))
+         (_w4 (write-file ud (xd-unit-d)))
+         (mg (cat dir "/good.txt"))
+         (mb (cat dir "/bad.txt"))
+         (md (cat dir "/bad2.txt"))
+         (mt (cat dir "/assoc.txt"))
+         (_m1 (write-file mg (cat ua "\n" ub "\n")))
+         (_m2 (write-file mb (cat ua "\n" uc "\n")))
+         (_m3 (write-file md (cat ua "\n" ud "\n")))
+         (_m4 (write-file mt (xd-write-units dir "t" (xd-assoc-units) 0 "")))
+         (good (xd-run mg (cat dir "/cg")))
+         (bad (xd-run mb (cat dir "/cb")))
+         (bad2 (xd-run md (cat dir "/cd")))
+         (assoc (xd-run mt (cat dir "/ct"))))
+    (list (xd-has good "\"abacdb\"") (xd-has bad "Capability error in main") (xd-has bad2 "Capability error in main")
+      (xd-has assoc "43"))))

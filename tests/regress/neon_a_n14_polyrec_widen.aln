@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-14: a polymorphically recursive function's stale round-1 return type (a := i64) is widened to any instead of
+;; being kept, so (string-length (f 1 42)) and (-> str) callers are no longer falsely rejected.
+(def (f a) ((n i64) (x a)) (if (= n 0) x (f (- n 1) "hello")))
+(def g () (string-length (f 1 42)))
+(def h () -> str (f 1 42))
+(def main () (list (g) (h)))

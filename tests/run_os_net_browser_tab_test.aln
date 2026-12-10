@@ -1,0 +1,947 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_browser_tab_test.aln -- AlienNet v2 Wave 3 (anet-v2-3) adversarial test suite.
+;;;
+;;; Verifies every Wave 3 requirement from docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2:
+;;;   1. Real browser-os-boot-v2 (60 <= 64 objects, 218 <= 256 caps), ch-<slot>-net-in & ch-net-dec
+;;;      sole-SEND confinement, automatic respawn RECV restore, and ipc-crash-cleanup purge.
+;;;   2. IPC provenance mediation gate (SINK-IPC-LOCAL + os-acc-hwm-recv) across ch-<slot>-net-in,
+;;;      ch-net-dec, BOTH navigation legs (ch-net-val + ch-<dest-slot>-in with monotone join and
+;;;      sink-ceiling tightening), chrome control metadata (NavResult + CapRequest), and cause-based
+;;;      PRE-DISPATCH-LOCAL vs POST-DISPATCH-PEER direct poll returning indistinguishable ACTIVE.
+;;;   3. Positive 56-bit nav_token edge vectors, resource-kind admission, universal restricted-header
+;;;      scrub vs resource-specific CORS (RES-DOC-NAV never invokes cors-check-request), CorsNeedPreflight
+;;;      -> ERR_PERM, CORS response-header filter (Set-Cookie, CRED-INCLUDE ACEH *, Location), and
+;;;      separated caller ERR_ARG vs peer Location ERR_NET_PROTO.
+;;;   4. u64_le(ticket_id) 24+4072 B IPC framing at 2^32-1 and 2^32, 128-frame inbound+outbound budget
+;;;      (12*6 + 16 + 8 + 8 + 24), global 256-frame exhaustion at 0 unread frames firing TAB-DRAIN-DEADLINE-MS,
+;;;      and AuthTabCaller cross-slot poll/ack ERR_RIGHTS denial at 0 available frames.
+;;;   5. Full K13 redirect continuation (301/302/303/307/308, sticky strip-mode bodyless GET/HEAD,
+;;;      ONESHOT refusal, grant.max_redirects cap, broker-owned drain verdicts) & complete 4-exit
+;;;      CloseRetireReceipt lifecycle on live os_net_core_v2 / os_net_mock.
+;;;   6. T3-Wasm browser-live V2 TabFetchTicket fail-closed ERR_NOSYS and ipc_send_move_gen race tests.
+
+(import result :as res)
+(import os_sys :as y)
+(import os_net_abi :as abi)
+(import os_net_client :as cli)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_v2 :as corev2)
+(import os_net_profiles :as prof)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.cors :as cors)
+(import browser.os_browser :as ob)
+(import browser.net_tab :as nt)
+(import browser.net_svc :as svc)
+
+;; ---------------------------------------------------------------------------
+;; 1. Test Harness & Fixture Helpers
+;; ---------------------------------------------------------------------------
+
+;; Build a named boolean check entry.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Print failures and return failure count for a section.
+(def- tally ((sect str) (cs-list (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs-list) fails)
+    ((cdr (car cs-list)) (tally sect (cdr cs-list) fails))
+    (t (progn
+         (print-err (cat "[FAIL] " sect ": " (car (car cs-list))))
+         (tally sect (cdr cs-list) (fx+ fails 1))))))
+
+;; Report one section summary and return (vec total failed).
+(def- section ((name str) (cs-list (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs-list 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs-list)) " checks, " (str f) " failed"))
+    (vec (length cs-list) f)))
+
+;; Sum element idx across section result vectors.
+(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+
+;; Helper to admit a standard HTTPS tab into slot with configurable cap_mask and origin lists.
+(def- admit-tab ((st svc/BrowserNetSvcState) (slot str) (url str) (cap-mask i64)
+                 (net-os (list str)) (img-os (list str)) (emb-os (list str)))
+    -> (pair svc/BrowserNetSvcState ob/TabPolicy)
+  (let* ((bs0 (svc/browsernetsvcstate-bs st))
+         (nid (ob/browserosstate-next-nav-id bs0))
+         (raw-doc "(aml 1 (head (title \"T\")) (view (page (h1 \"Hi\"))))")
+         (canon-doc "CANON-AMLB-V1")
+         (rsha (sha256 raw-doc))
+         (csha (sha256 canon-doc))
+         (orig (match (u/sec-url-parse url (u/url-default-policy))
+                 ((res/Ok su) (u/safeurl-origin su))
+                 ((res/Err _) (u/origin-opaque-new))))
+         (nav (ob/make-navresult nid url orig "text/aml" rsha))
+         (req (ob/make-caprequest nid rsha csha 0 cap-mask 0 net-os img-os emb-os)))
+    (match (ob/os-browser-admit-nav bs0 slot nav req (u/url-default-policy))
+      ((res/Ok p) (cons (svc/net-svc-with-bs st (car p)) (cdr p)))
+      ((res/Err e) (error (cat "admit-tab failed: " e))))))
+
+;; Helper to extract canonical nav_token string from TabPolicy.
+(def- tp-tok-str ((tp ob/TabPolicy)) -> str
+  (match (nt/nav-token-to-str (ob/tabpolicy-nav-token tp))
+    ((res/Ok s) s)
+    ((res/Err _) "1")))
+
+;; Unwrap a non-nil TabFetchTicket in tests.
+(def- must-ticket ((tkt (? nt/TabFetchTicket))) -> nt/TabFetchTicket
+  (if (null tkt) (error "expected TabFetchTicket, got nil") tkt))
+
+;; True iff a Result is Err with exact code.
+(def- err-eq? ((r (res/Result any str)) (want str)) -> bool
+  (match r
+    ((res/Err e) (equal e want))
+    ((res/Ok _) nil)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Section 1: Real browser-os-boot-v2 Manifest & Sole-SEND Confinement
+;; ---------------------------------------------------------------------------
+
+;; Attempt send from src-dom on chan-obj to dst-dom; returns true iff accepted.
+(def- try-send-chan? ((bs ob/BrowserOsState) (src-dom str) (chan-obj str) (dst-dom str)) -> bool
+  (match (ob/os-browser-alloc-frame bs src-dom "test" "payload")
+    ((res/Err _) nil)
+    ((res/Ok p)
+     (match (ob/os-browser-send-frame (car p) src-dom chan-obj (cdr p) dst-dom)
+       ((res/Ok _) t)
+       ((res/Err _) nil)))))
+
+;; Verify 60 <= 64 objects, 218 <= 256 caps, sole-SEND for "net" on ch-<slot>-net-in & ch-net-dec,
+;; respawn RECV restore, and ipc-crash-cleanup purge on recycle.
+(def- test-manifest-and-sole-send () -> (vec i64) !io
+  (let* ((man (ob/browser-os-manifest-v2))
+         (nobjs (len (get man "objects")))
+         (ncaps (len (get man "default_caps")))
+         (bs0 (match (ob/browser-os-boot-v2 1 "manifest-seed")
+                ((res/Ok b) b)
+                ((res/Err e) (error e))))
+         (net-tab-ok (try-send-chan? bs0 "net" "ch-tab-0-net-in" "tab-0"))
+         (net-dec-ok (try-send-chan? bs0 "net" "ch-net-dec" "decode"))
+         (chr-tab-deny (not (try-send-chan? bs0 "chrome" "ch-tab-0-net-in" "tab-0")))
+         (val-tab-deny (not (try-send-chan? bs0 "validator" "ch-tab-0-net-in" "tab-0")))
+         (sto-tab-deny (not (try-send-chan? bs0 "storage" "ch-tab-0-net-in" "tab-0")))
+         (dec-tab-deny (not (try-send-chan? bs0 "decode" "ch-tab-0-net-in" "tab-0")))
+         (cmp-tab-deny (not (try-send-chan? bs0 "compositor" "ch-tab-0-net-in" "tab-0")))
+         (chr-dec-deny (not (try-send-chan? bs0 "chrome" "ch-net-dec" "decode")))
+         (val-dec-deny (not (try-send-chan? bs0 "validator" "ch-net-dec" "decode")))
+         ;; Enqueue a frame on ch-tab-0-net-in, recycle tab-0, verify queue purged and net SEND still works.
+         (bs-q (match (ob/os-browser-alloc-frame bs0 "net" "queued" "abc")
+                 ((res/Ok p)
+                  (match (ob/os-browser-send-frame (car p) "net" "ch-tab-0-net-in" (cdr p) "tab-0")
+                    ((res/Ok b1) b1)
+                    ((res/Err _) bs0)))
+                 ((res/Err _) bs0)))
+         (bs-rec (match (ob/os-browser-recycle-slot-ext bs-q "tab-0")
+                   ((res/Ok oc)
+                    (match oc
+                      ((ob/RecycleOk b2) b2)
+                      ((ob/RecycleRetired b2 _) b2)))
+                   ((res/Err _) bs-q)))
+         (q-after (get-or (get (ob/browserosstate-kst bs-rec) "queues") "ch-tab-0-net-in" nil))
+         (purged-ok (or (null q-after) (and (vecp q-after) (fx= (len q-after) 0))))
+         (post-respawn-ok (try-send-chan? bs-rec "net" "ch-tab-0-net-in" "tab-0")))
+    (section "1. browser-os-boot-v2 manifest & sole-SEND confinement"
+      (list
+        (ck "60 <= 64 objects" (and (fx= nobjs 60) (fx<= nobjs 64)))
+        (ck "218 <= 256 default_caps" (and (fx= ncaps 218) (fx<= ncaps 256)))
+        (ck "net SEND on ch-tab-0-net-in succeeds" net-tab-ok)
+        (ck "net SEND on ch-net-dec succeeds" net-dec-ok)
+        (ck "chrome SEND on ch-tab-0-net-in denied" chr-tab-deny)
+        (ck "validator SEND on ch-tab-0-net-in denied" val-tab-deny)
+        (ck "storage SEND on ch-tab-0-net-in denied" sto-tab-deny)
+        (ck "decode SEND on ch-tab-0-net-in denied" dec-tab-deny)
+        (ck "compositor SEND on ch-tab-0-net-in denied" cmp-tab-deny)
+        (ck "chrome SEND on ch-net-dec denied" chr-dec-deny)
+        (ck "validator SEND on ch-net-dec denied" val-dec-deny)
+        (ck "ipc-crash-cleanup purges ch-tab-0-net-in on recycle" purged-ok)
+        (ck "respawn restores tab-0 RECV & net SEND works" post-respawn-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Section 2: 56-Bit nav_token, Resource Kinds, Universal Scrub & Error Mapping
+;; ---------------------------------------------------------------------------
+
+;; Verify 56-bit nav_token edge vectors, resource-kind admission (RES-FETCH-XHR/IMG/EMBED/DOC-NAV),
+;; universal restricted-header scrub, and separated caller ERR_ARG vs peer Location ERR_NET_PROTO.
+(def- test-nav-token-and-admission () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "adm-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s)
+                ((res/Err e) (error e))))
+         (cm-all (fxor (lim/CAP-NET-SAME-ORIGIN)
+                       (fxor (lim/CAP-NET-ALLOWLIST)
+                             (fxor (lim/CAP-IMG-ALLOWLIST)
+                                   (fxor (lim/CAP-EMBED) (lim/CAP-EXTERNAL-NAV))))))
+         (p1 (admit-tab st0 "tab-0" "https://app.example.org/index.aml" cm-all
+                        (list "https://api.example.org")
+                        (list "https://cdn.example.org")
+                        (list "https://embed.example.org")))
+         (st1 (car p1))
+         (tp1 (cdr p1))
+         (tok1 (tp-tok-str tp1))
+         ;; 56-bit nav_token edge vectors
+         (nt-1-ok (match (nt/nav-token-parse-str "1") ((res/Ok v) (fx= v 1)) (_ nil)))
+         (nt-max-ok (match (nt/nav-token-parse-str "72057594037927935")
+                      ((res/Ok v) (fx= v 72057594037927935)) (_ nil)))
+         (nt-zero-err (err-eq? (nt/nav-token-parse-str "0") "ERR_ARG"))
+         (nt-lead0-err (err-eq? (nt/nav-token-parse-str "01") "ERR_ARG"))
+         (nt-neg-err (err-eq? (nt/nav-token-parse-str "-1") "ERR_ARG"))
+         (nt-ovf-err (err-eq? (nt/nav-token-parse-str "72057594037927936") "ERR_ARG"))
+         ;; Universal restricted-header scrub across EVERY resource kind
+         (r-orig (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-FETCH-XHR)
+                            "https://api.example.org/x" "GET" (list (cons "Origin" "https://evil.org"))
+                            "" (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1) "ERR_ARG"))
+         (r-cook (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-IMG)
+                            "https://cdn.example.org/i.png" "GET" (list (cons "Cookie" "a=1"))
+                            "" (nt/FETCH-MODE-NO-CORS) (nt/tab-cred-omit) t 1) "ERR_ARG"))
+         (r-auth (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-EMBED)
+                            "https://embed.example.org/e.aml" "GET" (list (cons "Authorization" "Bearer x"))
+                            "" (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1) "ERR_ARG"))
+         (r-prxy (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-DOC-NAV)
+                            "https://other.example.org/p.aml" "GET" (list (cons "Proxy-Auth" "x"))
+                            "" (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1) "ERR_ARG"))
+         ;; Resource-kind admission: RES-FETCH-XHR simple CORS allowed, preflight -> ERR_PERM
+         (xhr-ok (match (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-FETCH-XHR)
+                          "https://api.example.org/data" "GET" (list (cons "Accept" "application/json"))
+                          "" (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                   ((res/Ok _) t) (_ nil)))
+         (xhr-preflight (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-FETCH-XHR)
+                                   "https://api.example.org/data" "PUT" (list (cons "X-Custom" "1"))
+                                   "" (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1) "ERR_PERM"))
+         ;; RES-EMBED allowed with CAP-EMBED + embed-origins
+         (emb-ok (match (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-EMBED)
+                          "https://embed.example.org/w.aml" "GET" nil ""
+                          (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                   ((res/Ok _) t) (_ nil)))
+         ;; RES-DOC-NAV cross-origin allowed WITHOUT cors-check-request and outside net-origins!
+         (nav-ok (match (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-DOC-NAV)
+                          "https://external-nav.example.org/doc.aml" "GET" nil ""
+                          (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1)
+                   ((res/Ok _) t) (_ nil)))
+         ;; Caller malformed URL -> ERR_ARG (distinct from peer Location -> ERR_NET_PROTO)
+         (caller-bad-url (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-DOC-NAV)
+                                    "/relative/path" "GET" nil ""
+                                    (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1) "ERR_ARG"))
+         ;; Browser error mapping onto registered os_net_abi codes
+         (map-ok (and (equal (nt/map-browser-err-to-abi "ERR_POLICY: x") "ERR_RIGHTS")
+                      (equal (nt/map-browser-err-to-abi "ERR_CAP_DENIED: x") "ERR_RIGHTS")
+                      (equal (nt/map-browser-err-to-abi "ERR_AOSN1_ZONE: x") "ERR_RIGHTS")
+                      (equal (nt/map-browser-err-to-abi "ERR_STALE: x") "ERR_STALE"))))
+    (section "2. 56-bit nav_token, resource-kind admission & universal header scrub"
+      (list
+        (ck "nav_token '1' accepted" nt-1-ok)
+        (ck "nav_token 2^56-1 accepted" nt-max-ok)
+        (ck "nav_token '0' rejected ERR_ARG" nt-zero-err)
+        (ck "nav_token '01' rejected ERR_ARG" nt-lead0-err)
+        (ck "nav_token '-1' rejected ERR_ARG" nt-neg-err)
+        (ck "nav_token 2^56 rejected ERR_ARG" nt-ovf-err)
+        (ck "caller Origin rejected ERR_ARG (RES-FETCH-XHR)" r-orig)
+        (ck "caller Cookie rejected ERR_ARG (RES-IMG)" r-cook)
+        (ck "caller Authorization rejected ERR_ARG (RES-EMBED)" r-auth)
+        (ck "caller Proxy-* rejected ERR_ARG (RES-DOC-NAV)" r-prxy)
+        (ck "RES-FETCH-XHR simple CORS admitted" xhr-ok)
+        (ck "RES-FETCH-XHR CorsNeedPreflight -> ERR_PERM" xhr-preflight)
+        (ck "RES-EMBED with CAP-EMBED admitted" emb-ok)
+        (ck "RES-DOC-NAV cross-origin permitted without cors-check-request" nav-ok)
+        (ck "caller malformed relative URL -> ERR_ARG" caller-bad-url)
+        (ck "browser errors map to registered os_net_abi codes" map-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Section 3: Delivery Confinement, CORS Response Filter & Navigation Legs
+;; ---------------------------------------------------------------------------
+
+;; Verify opaque no-cors & cross-origin RES-IMG confinement, CORS response-header filter
+;; (Set-Cookie strip, CRED-INCLUDE disallowing ACEH *, Location rule), and BOTH provenance-mediated
+;; navigation legs (ch-net-val + ch-<dest-slot>-in with monotone join & sink-ceiling tightening).
+(def- test-delivery-and-nav-legs () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "deliv-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s)
+                ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN)
+                   (fxor (lim/CAP-NET-ALLOWLIST)
+                         (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-EXTERNAL-NAV)))))
+         (p1 (admit-tab st0 "tab-0" "https://app.example.org/p.aml" cm
+                        (list "https://api.example.org") (list "https://cdn.example.org") nil))
+         (st1 (car p1)) (tp1 (cdr p1)) (tok1 (tp-tok-str tp1))
+         ;; 1. Cross-origin RES-IMG -> routed to "decode" via ch-net-dec, NEVER to ch-tab-0-net-in!
+         (img-b (match (svc/net-svc-fetch-begin st1 "tab-0" tok1 (nt/RES-IMG)
+                         "https://cdn.example.org/a.png" "GET" nil ""
+                         (nt/FETCH-MODE-NO-CORS) (nt/tab-cred-omit) t 1)
+                  ((res/Ok r) r) ((res/Err e) (error e))))
+         (st-img (match (svc/net-svc-deliver-fetch-response (car img-b) (car (cdr img-b)) 200 nil
+                          "PNGDATA" nil 9000)
+                   ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (img-in-dec (fx= (length (svc/browsernetsvcstate-decode-deliveries st-img)) 1))
+         (img-not-in-tab (null (get-or (svc/browsernetsvcstate-staged-deliveries st-img) "tab-0" nil)))
+         ;; 2. Opaque no-cors RES-FETCH-XHR -> CORS deny, zero bytes on ch-tab-0-net-in!
+         (nocors-b (match (svc/net-svc-fetch-begin st-img "tab-0" tok1 (nt/RES-FETCH-XHR)
+                            "https://api.example.org/secret" "GET" nil ""
+                            (nt/FETCH-MODE-NO-CORS) (nt/tab-cred-omit) t 1)
+                     ((res/Ok r) r) ((res/Err e) (error e))))
+         (st-nc (match (svc/net-svc-deliver-fetch-response (car nocors-b) (car (cdr nocors-b)) 200
+                         (list (cons "Access-Control-Allow-Origin" "*")) "SECRET" nil 9000)
+                  ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (nc-not-in-tab (null (get-or (svc/browsernetsvcstate-staged-deliveries st-nc) "tab-0" nil)))
+         ;; 3. CORS response-header filter: Set-Cookie stripped, CRED-INCLUDE disallows ACEH *, Location rule
+         (ci-b (match (svc/net-svc-fetch-begin st-nc "tab-0" tok1 (nt/RES-FETCH-XHR)
+                        "https://api.example.org/ci" "GET" nil ""
+                        (nt/FETCH-MODE-CORS) (nt/tab-cred-include) t 1)
+                 ((res/Ok r) r) ((res/Err e) (error e))))
+         (ci-tkt (must-ticket (nt/tab-table-get-ticket (svc/browsernetsvcstate-tab-table (car ci-b)) (car (cdr ci-b)))))
+         (raw-rh (list (cons "Set-Cookie" "sid=1") (cons "Set-Cookie2" "sid=2")
+                       (cons "Content-Type" "application/json") (cons "X-Secret" "hide")
+                       (cons "Location" "https://api.example.org/next")
+                       (cons "Access-Control-Expose-Headers" "*")))
+         (f-ci (nt/tab-filter-response-headers ci-tkt nil nil raw-rh))
+         ;; Under CRED-INCLUDE, ACEH '*' must NOT expose X-Secret or Location; Set-Cookie always stripped!
+         (ci-filter-ok (and (fx= (length f-ci) 1) (equal (car (car f-ci)) "Content-Type")))
+         ;; Explicit ACEH "Location" exposes Location on non-redirected XHR, but NEVER on redirect hop!
+         (raw-rh-loc (list (cons "Location" "https://api.example.org/loc")
+                           (cons "Access-Control-Expose-Headers" "Location")))
+         (f-non-redir (nt/tab-filter-response-headers ci-tkt nil nil raw-rh-loc))
+         (f-redir (nt/tab-filter-response-headers ci-tkt nil t raw-rh-loc))
+         (loc-rule-ok (and (fx= (length f-non-redir) 1) (equal (car (car f-non-redir)) "Location")
+                           (null f-redir)))
+         ;; 4. Navigation Leg 1 (net -> validator ch-net-val) -> chrome control metadata -> Leg 2 (ch-<dest-slot>-in)
+         (st-nav0 (svc/net-svc-with-dom-prov st1 "net" (svc/make-domprovstate 2 1 31)))
+         (nav-b (match (svc/net-svc-fetch-begin st-nav0 "tab-0" tok1 (nt/RES-DOC-NAV)
+                         "https://dest.example.org/doc.aml" "GET" nil ""
+                         (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1)
+                  ((res/Ok r) r) ((res/Err e) (error e))))
+         (nav-tid (car (cdr nav-b)))
+         (raw-html "RAW-DOC-BYTES")
+         (canon-amlb "CANON-AMLB-BYTES")
+         (d-orig (match (u/sec-url-parse "https://dest.example.org/doc.aml" (u/url-default-policy))
+                   ((res/Ok su) (u/safeurl-origin su)) ((res/Err _) (u/origin-opaque-new))))
+         (nav-res (ob/make-navresult 77 "https://dest.example.org/doc.aml" d-orig "text/aml" (sha256 raw-html)))
+         (st-val1 (match (svc/net-svc-val-begin-job (car nav-b) nav-tid nav-res raw-html)
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Verify validator merged Leg 1 ProvLabel floor BEFORE reading raw bytes
+         (val-dp1 (svc/net-svc-dom-prov-of st-val1 "validator"))
+         (val-merged-ok (and (fx= (svc/domprovstate-hwm-cls val-dp1) 2)
+                             (fx= (svc/domprovstate-foreign-hwm val-dp1) 1)
+                             (fx= (svc/domprovstate-sinks-ceil val-dp1) 31)))
+         ;; Negative test: removing SINK-IPC-LOCAL from validator before CapRequest blocks chrome admission!
+         (st-val-nosink (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 2 1 0)))
+         (cap-req (ob/make-caprequest 77 (sha256 raw-html) (sha256 canon-amlb) 0 0 0 nil nil nil))
+         (nosink-blocks-chrome (err-eq? (svc/net-svc-admit-and-deliver-nav
+                                          st-val-nosink 77 "tab-0" cap-req canon-amlb 9000) "ERR_RIGHTS"))
+         ;; Negative test: mismatched canonical-sha256 rejected fail-closed!
+         (bad-csha-req (ob/make-caprequest 77 (sha256 raw-html) (sha256 "OTHER") 0 0 0 nil nil nil))
+         (bad-csha-err (err-eq? (svc/net-svc-admit-and-deliver-nav
+                                  st-val1 77 "tab-0" bad-csha-req canon-amlb 9000) "ERR_RIGHTS"))
+         ;; Negative test: validation completing after initiating-ticket cancellation aborted before recycle!
+         (st-val-canc (svc/net-svc-with-bs st-val1 (ob/os-browser-drain-slot (svc/browsernetsvcstate-bs st-val1) "tab-0")))
+         (st-val-canc2 (car (svc/net-svc-reconcile st-val-canc 9000)))
+         (canc-aborts-nav (err-eq? (svc/net-svc-admit-and-deliver-nav
+                                     st-val-canc2 77 "tab-0" cap-req canon-amlb 9000) "ERR_STALE"))
+         ;; Positive test: tighten validator sink ceiling (31 -> 7, keeping SINK-IPC-LOCAL=1) between Leg 1 & Leg 2!
+         (st-val-tight (svc/net-svc-with-dom-prov st-val1 "validator" (svc/make-domprovstate 3 1 7)))
+         (nav-done (match (svc/net-svc-admit-and-deliver-nav
+                            st-val-tight 77 "tab-0" cap-req canon-amlb 9000)
+                     ((res/Ok r) r) ((res/Err e) (error e))))
+         (st-final (svc/navadmitresult-svc nav-done))
+         (dest-dp (svc/net-svc-dom-prov-of st-final "tab-0"))
+         (tight-ceil-ok (and (fx= (svc/domprovstate-hwm-cls dest-dp) 3)
+                             (fx= (svc/domprovstate-sinks-ceil dest-dp) 7)))
+         (ddt-retired (fx= (svc/destdeliveryticket-remaining-credits
+                             (get (svc/browsernetsvcstate-dest-tickets st-final) 77)) 0))
+         (canon-delivered (fx= (length (get-or (svc/browsernetsvcstate-dest-tab-deliveries st-final) "tab-0" nil)) 1)))
+    (section "3. Delivery confinement, CORS filter & provenance-mediated nav legs"
+      (list
+        (ck "cross-origin RES-IMG routed to decode via ch-net-dec" img-in-dec)
+        (ck "cross-origin RES-IMG never sent to ch-tab-0-net-in" img-not-in-tab)
+        (ck "opaque no-cors RES-FETCH-XHR never sent to ch-tab-0-net-in" nc-not-in-tab)
+        (ck "Set-Cookie stripped & CRED-INCLUDE disallows ACEH '*'" ci-filter-ok)
+        (ck "Location exposed via ACEH on non-redirect XHR, stripped on redirect hop" loc-rule-ok)
+        (ck "Leg 1 merges ProvLabel floor into validator before reading raw bytes" val-merged-ok)
+        (ck "removing SINK-IPC-LOCAL from validator blocks chrome CapRequest & admission" nosink-blocks-chrome)
+        (ck "mismatched canonical-sha256 rejected fail-closed" bad-csha-err)
+        (ck "validation after initiating-ticket cancellation aborts before recycle" canc-aborts-nav)
+        (ck "Leg 2 delivers monotone join with tightened validator sink ceiling to dest-tab" tight-ceil-ok)
+        (ck "DestDeliveryTicket retires raw-stream credits after Leg 2 delivery" ddt-retired)
+        (ck "canonical bytes delivered over ch-<dest-slot>-in" canon-delivered)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Section 4: Cause-Based Poll/Ack, 4 KiB u64_le Framing & 128-Frame Budget
+;; ---------------------------------------------------------------------------
+
+;; Verify PRE-DISPATCH-LOCAL vs POST-DISPATCH-PEER direct poll returning indistinguishable ACTIVE
+;; when SINK-IPC-LOCAL is denied, u64_le(ticket_id) at 2^32-1 and 2^32, 128-frame budget,
+;; global 256-frame exhaustion at 0 unread frames, and AuthTabCaller cross-slot ERR_RIGHTS denial.
+(def- test-poll-framing-and-budget () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "poll-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN) (lim/CAP-NET-ALLOWLIST)))
+         (p0 (admit-tab st0 "tab-0" "https://app.example.org/a.aml" cm (list "https://api.example.org") nil nil))
+         (st1 (car p0)) (tp0 (cdr p0)) (tok0 (tp-tok-str tp0))
+         (p1 (admit-tab st1 "tab-1" "https://app.example.org/b.aml" cm (list "https://api.example.org") nil nil))
+         (st2 (car p1)) (tp1 (cdr p1)) (tok1 (tp-tok-str tp1))
+         ;; Admit two tickets on tab-0: tid-pre (PRE-DISPATCH-LOCAL) and tid-peer (POST-DISPATCH-PEER)
+         (b1 (match (svc/net-svc-fetch-begin st2 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/1" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (tid-pre (car (cdr b1)))
+         (st3 (svc/net-svc-record-pre-dispatch-err (car b1) tid-pre (nt/TERM-ERR-RIGHTS) "ERR_RIGHTS"))
+         (b2 (match (svc/net-svc-fetch-begin st3 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/2" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (tid-peer (car (cdr b2)))
+         ;; Trigger POST-DISPATCH-PEER CORS denial ERR_RIGHTS on tid-peer
+         (st4 (match (svc/net-svc-deliver-fetch-response (car b2) tid-peer 200 nil "X" nil 9000)
+                ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         ;; Disable SINK-IPC-LOCAL on "net" -> PRE-DISPATCH-LOCAL still returns ERR_RIGHTS,
+         ;; while POST-DISPATCH-PEER CORS-deny returns indistinguishable ACTIVE!
+         (st-denied (svc/net-svc-with-dom-prov st4 "net" (svc/make-domprovstate 2 1 0)))
+         (caller0 (svc/make-authtabcaller "tab-0" (ob/tabpolicy-gen tp0)))
+         (caller1 (svc/make-authtabcaller "tab-1" (ob/tabpolicy-gen tp1)))
+         (poll-pre (cdr (svc/net-svc-poll-ticket st-denied caller0 tid-pre)))
+         (poll-peer-denied (cdr (svc/net-svc-poll-ticket st-denied caller0 tid-peer)))
+         ;; Permitted poll merges provenance into tab-0 BEFORE returning peer-derived status!
+         (st-perm (svc/net-svc-with-dom-prov st4 "net" (svc/make-domprovstate 4 1 63)))
+         (poll-peer-ok-pair (svc/net-svc-poll-ticket st-perm caller0 tid-peer))
+         (poll-peer-ok (cdr poll-peer-ok-pair))
+         (tab0-merged (fx= (svc/domprovstate-hwm-cls (svc/net-svc-dom-prov-of (car poll-peer-ok-pair) "tab-0")) 4))
+         ;; Cross-slot AuthTabCaller poll & ack denied with ERR_RIGHTS at 0 available frames!
+         (xslot-poll (cdr (svc/net-svc-poll-ticket st-perm caller1 tid-peer)))
+         (xslot-ack-deny (err-eq? (svc/net-svc-ack-ticket st-perm caller1 tid-peer) "ERR_RIGHTS"))
+         ;; Global 256-frame exhaustion with 0 unread frames on tab-1 fires TAB-DRAIN-DEADLINE-MS (5000 ms)!
+         (b3 (match (svc/net-svc-fetch-begin st-perm "tab-1" tok1 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/3" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (tid-drain (car (cdr b3)))
+         (full-bud (svc/make-ipcframebudget (map "tab-0" 6) 16 8 8 24 256 256))
+         (st-gfull (svc/net-svc-with-budget (car b3) full-bud))
+         (zero-recv (fx= (svc/net-svc-max-recv-bytes st-gfull "tab-1") 0))
+         (st-d1 (car (svc/net-svc-on-zero-progress st-gfull tid-drain 1000 9000)))
+         (st-d2 (car (svc/net-svc-on-zero-progress st-d1 tid-drain 6000 9000)))
+         ;; Peer-response-induced drain ERR_LIMIT is POST-DISPATCH-PEER (indistinguishable ACTIVE if egress denied)
+         (drain-poll-ok (cdr (svc/net-svc-poll-ticket st-d2 caller1 tid-drain)))
+         (st-d2-noeg (svc/net-svc-with-dom-prov st-d2 "net" (svc/make-domprovstate 2 1 0)))
+         (drain-poll-denied (cdr (svc/net-svc-poll-ticket st-d2-noeg caller1 tid-drain)))
+         ;; u64_le(ticket_id) boundary test at 2^32 - 1 (4294967295) and 2^32 (4294967296)
+         (f-lo (match (nt/tab-encode-ipc-frame 4294967295 7 (nt/REC-KIND-BODY-PART) 1 9 "hi")
+                 ((res/Ok raw) (match (nt/tab-decode-ipc-frame raw)
+                                 ((res/Ok fr) (and (fx= (nt/tabipcframe-ticket-id fr) 4294967295)
+                                                   (fx= (nt/tabipcframe-seq fr) 7)
+                                                   (fx= (nt/tabipcframe-tab-gen fr) 9)
+                                                   (equal (nt/tabipcframe-payload fr) "hi")))
+                                 (_ nil)))
+                 (_ nil)))
+         (f-hi (match (nt/tab-encode-ipc-frame 4294967296 8 (nt/REC-KIND-HEAD-PART) 0 11 "ok")
+                 ((res/Ok raw) (match (nt/tab-decode-ipc-frame raw)
+                                 ((res/Ok fr) (and (fx= (nt/tabipcframe-ticket-id fr) 4294967296)
+                                                   (fx= (nt/tabipcframe-seq fr) 8)
+                                                   (fx= (nt/tabipcframe-tab-gen fr) 11)))
+                                 (_ nil)))
+                 (_ nil)))
+         ;; Inbound 24-frame custody + 128-frame "net" quota exact sum check
+         (quota-math (fx= (fx+ (fx* 12 (nt/TAB-SLOT-FRAME-CAP))
+                               (fx+ (nt/NET-DEC-FRAME-CAP)
+                                    (fx+ (nt/NET-CHROME-FRAME-CAP)
+                                         (fx+ (nt/NET-VAL-FRAME-CAP) (nt/NET-INBOUND-CUSTODY-CAP)))))
+                          (nt/NET-DOM-FRAME-QUOTA))))
+    (section "4. Cause-based poll/ack, u64_le framing & 128-frame budget"
+      (list
+        (ck "PRE-DISPATCH-LOCAL ERR_RIGHTS returns ERR_RIGHTS even when egress denied"
+            (and (fx= (car poll-pre) (nt/TERM-ERR-RIGHTS)) (equal (cdr poll-pre) "ERR_RIGHTS")))
+        (ck "POST-DISPATCH-PEER CORS-deny returns indistinguishable ACTIVE when egress denied"
+            (and (fx= (car poll-peer-denied) (nt/TERM-ACTIVE)) (equal (cdr poll-peer-denied) "active")))
+        (ck "permitted peer-derived poll returns ERR_RIGHTS & merges provenance into tab-0"
+            (and (fx= (car poll-peer-ok) (nt/TERM-ERR-RIGHTS)) tab0-merged))
+        (ck "cross-slot AuthTabCaller poll denied ERR_RIGHTS at 0 frames"
+            (and (fx= (car xslot-poll) (nt/TERM-ERR-RIGHTS)) (equal (cdr xslot-poll) "ERR_RIGHTS")))
+        (ck "cross-slot AuthTabCaller ack denied ERR_RIGHTS at 0 frames" xslot-ack-deny)
+        (ck "global 256-frame exhaustion bounds max-recv-bytes to 0" zero-recv)
+        (ck "drain deadline at 0 unread frames records ERR_LIMIT observable frame-free"
+            (and (fx= (car drain-poll-ok) (nt/TERM-ERR-LIMIT)) (equal (cdr drain-poll-ok) "ERR_LIMIT")))
+        (ck "drain-deadline ERR_LIMIT is POST-DISPATCH-PEER (ACTIVE if egress denied)"
+            (fx= (car drain-poll-denied) (nt/TERM-ACTIVE)))
+        (ck "u64_le(ticket_id) round-trip at 2^32 - 1" f-lo)
+        (ck "u64_le(ticket_id) round-trip at 2^32" f-hi)
+        (ck "12*6 + 16 + 8 + 8 + 24 == 128 net frame quota" quota-math)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Section 5: K13 Redirect Continuation & 4-Exit CloseRetireReceipt Lifecycle
+;; ---------------------------------------------------------------------------
+
+;; Find the first slot ID owned by dom-id in slots map.
+(def- find-dom-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (fx= (cs/netcaprecord-owner-dom s) dom) k (find-dom-slot-loop (cdr ks) slots dom)))))
+
+;; Boot the canonical T2-host demo broker and return (state . (caller . browser-slot-id)).
+(def- make-dom5-broker () -> (pair cs/NetBrokerState (pair cs/NetCaller i64))
+  (let* ((st0 (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                       (cs/net-boot-prereqs-ok))
+                ((res/Ok s) s)
+                ((res/Err e) (error (cat "net-broker-boot failed: " e)))))
+         (sid (find-dom-slot-loop (map-keys (cs/netbrokerstate-slots st0))
+                                  (cs/netbrokerstate-slots st0) (prof/DOM-ALIEN-BROWSER)))
+         (caller (cs/make-netcaller 1 (prof/DOM-ALIEN-BROWSER) 1)))
+    (cons st0 (cons caller sid))))
+
+;; Verify K13 redirect continuation rules (drain verdicts, 301/302/303/307/308, sticky strip-mode,
+;; ONESHOT refusal, grant.max_redirects cap, tainted Origin: null + ACAO: null rejection) and
+;; live 4-exit CloseRetireReceipt lifecycle on os_net_core_v2.
+(def- test-k13-and-retire-receipts () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "k13-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN) (lim/CAP-NET-ALLOWLIST)))
+         (p0 (admit-tab st0 "tab-0" "https://app.example.org/p.aml" cm
+                        (list "https://api.example.org" "https://other.example.org") nil nil))
+         (st1 (svc/net-svc-with-grant-meta (car p0) 1 t 2 1))
+         (tp0 (cdr p0)) (tok0 (tp-tok-str tp0))
+         (b1 (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/start" "POST"
+                      (list (cons "Accept" "text/plain")) "body=1"
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (st2-raw (car b1)) (tid1 (car (cdr b1)))
+         ;; Bind & retire hop-1 handle so K13 redirect continuation has prior CloseRetired consumed.
+         (h-k13 (cli/make-nethandle 70 1 (cli/NET-HANDLE-REQUEST)))
+         (st2-b (car (svc/net-svc-bind-handle st2-raw tid1 1 h-k13 5000)))
+         (st2 (svc/net-svc-on-close-retired st2-b tid1 1 70))
+         ;; Non-followable 304 returned as-is
+         (r304 (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 304 nil t)))
+         (r304-ok (match r304 ((nt/TabRedirectReturnAsIs _ s _) (fx= s 304)) (_ nil)))
+         ;; Broker redirect_body_overflow -> returned as-is, NO next hop
+         (r-ovf (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_body_overflow" 302
+                       (list (cons "Location" "https://api.example.org/next")) t)))
+         (r-ovf-ok (match r-ovf ((nt/TabRedirectReturnAsIs _ s _) (fx= s 302)) (_ nil)))
+         ;; Peer relative Location -> ERR_NET_PROTO (distinct from caller ERR_ARG!)
+         (r-rel (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 302
+                       (list (cons "Location" "/rel")) t)))
+         (r-rel-ok (match r-rel ((nt/TabRedirectDenied _ c _) (equal c "ERR_NET_PROTO")) (_ nil)))
+         ;; Duplicate Location -> ERR_NET_PROTO
+         (r-dup (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 302
+                       (list (cons "Location" "https://api.example.org/a")
+                             (cons "Location" "https://api.example.org/b")) t)))
+         (r-dup-ok (match r-dup ((nt/TabRedirectDenied _ c _) (equal c "ERR_NET_PROTO")) (_ nil)))
+         ;; https -> http downgrade -> ERR_RIGHTS
+         (r-dwn (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 302
+                       (list (cons "Location" "http://api.example.org/a")) t)))
+         (r-dwn-ok (match r-dwn ((nt/TabRedirectDenied _ c _) (equal c "ERR_RIGHTS")) (_ nil)))
+         ;; Cross-origin 307 with body -> ERR_RIGHTS
+         (r-307 (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 307
+                       (list (cons "Location" "https://other.example.org/x")) t)))
+         (r-307-ok (match r-307 ((nt/TabRedirectDenied _ c _) (equal c "ERR_RIGHTS")) (_ nil)))
+         ;; Cross-origin 302 converts POST -> GET (drops body), sets tainted-null & sticky strip!
+         (r-302-p (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained" 302
+                    (list (cons "Location" "https://other.example.org/x")) t))
+         (r-302-ok (match (cdr r-302-p)
+                     ((nt/TabRedirectContinue _ tkt1 _)
+                      (and (equal (nt/tabfetchticket-method tkt1) "GET")
+                           (not (nt/tabfetchticket-has-body tkt1))
+                           (nt/tabfetchticket-tainted-null tkt1)
+                           (nt/tabfetchticket-cross-origin-stripped tkt1)))
+                     (_ nil)))
+         ;; Tainted cross-origin redirect rejects ACAO: null via cors-check-response, allows ACAO: *!
+         (tkt-tainted (match (cdr r-302-p) ((nt/TabRedirectContinue _ tkt1 _) tkt1) (_ (error "expected TabRedirectContinue"))))
+         (oth-orig (match (u/sec-url-parse "https://other.example.org/x" (u/url-default-policy))
+                     ((res/Ok su) (u/safeurl-origin su)) ((res/Err _) (u/origin-opaque-new))))
+         (taint-null-deny (err-eq? (nt/tab-cors-check-response tkt-tainted oth-orig
+                                     (list (cons "Access-Control-Allow-Origin" "null"))) "ERR_RIGHTS"))
+         (taint-star-ok (match (nt/tab-cors-check-response tkt-tainted oth-orig
+                                 (list (cons "Access-Control-Allow-Origin" "*")))
+                          ((res/Ok _) t) (_ nil)))
+         ;; ONESHOT grant cannot follow redirect -> ERR_RIGHTS
+         (st-one (svc/net-svc-with-grant-meta st1 2 nil 5 1))
+         (b-one (match (svc/net-svc-fetch-begin st-one "tab-0" tok0 (nt/RES-FETCH-XHR)
+                         "https://api.example.org/one" "GET" nil ""
+                         (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 2)
+                  ((res/Ok r) r) ((res/Err e) (error e))))
+         (h-one (cli/make-nethandle 71 1 (cli/NET-HANDLE-REQUEST)))
+         (st-one-b (car (svc/net-svc-bind-handle (car b-one) (car (cdr b-one)) 1 h-one 5000)))
+         (st-one-r (svc/net-svc-on-close-retired st-one-b (car (cdr b-one)) 1 71))
+         (r-one (cdr (svc/net-svc-redirect-hop st-one-r (car (cdr b-one)) "redirect_candidate_drained"
+                       302 (list (cons "Location" "https://api.example.org/two")) t)))
+         (r-one-ok (match r-one ((nt/TabRedirectDenied _ c _) (equal c "ERR_RIGHTS")) (_ nil)))
+         ;; Live os_net_core_v2: NetReqSlotInfo (slot-epoch = 1), stale-epoch ERR_STALE at S1,
+         ;; and all 4 CloseRetireReceipt exits (Exit 1 pre-install, Exit 2 cancel, Exit 3 legacy close,
+         ;; Exit 4 NetReqCloseRetire -> sweep -> net-poll-v2 CloseRetired + idempotent NoHandleFinal).
+         (bp (make-dom5-broker))
+         (bs-b (car bp)) (caller (car (cdr bp))) (br-sid (cdr (cdr bp)))
+         (si (corev2/net-slot-info bs-b caller br-sid))
+         (si-ok (fx= (abi/netoutcome-status (cs/netcallresult-outcome si)) 1))
+         (stale-r (corev2/net-request-v2 bs-b caller br-sid 99 1 "https://api.example.com/x" "GET" nil "" 0 t))
+         (stale-ok (and (equal (abi/netoutcome-code (cs/netcallresult-outcome stale-r)) "ERR_STALE")
+                        (fx= (corev2/net-v2-dom-receipt-total (cs/netcallresult-state stale-r) 5 1) 0)))
+         ;; Exit 3: V2 admit -> legacy core/net-close releases unused receipt reservation immediately!
+         (ad3 (corev2/net-request-v2 bs-b caller br-sid 1 2 "https://api.example.com/e3" "GET" nil "" 0 t))
+         (h3 (abi/netoutcome-handle (cs/netcallresult-outcome ad3)))
+         (hg3 (abi/netoutcome-handle-gen (cs/netcallresult-outcome ad3)))
+         (rc-after-ad3 (corev2/net-v2-dom-receipt-total (cs/netcallresult-state ad3) 5 1))
+         (cl3 (core/net-close (cs/netcallresult-state ad3) caller h3 hg3))
+         (rc-after-cl3 (corev2/net-v2-dom-receipt-total (cs/netcallresult-state cl3) 5 1))
+         (exit3-ok (and (fx= rc-after-ad3 1) (fx= rc-after-cl3 0)))
+         ;; Exit 4: V2 admit -> net-close-retire -> net-retire-sweep -> net-poll-v2 consumes CloseRetired ONCE!
+         (ad4 (corev2/net-request-v2 (cs/netcallresult-state cl3) caller br-sid 1 3
+                "https://api.example.com/e4" "GET" nil "" 0 t))
+         (h4 (abi/netoutcome-handle (cs/netcallresult-outcome ad4)))
+         (hg4 (abi/netoutcome-handle-gen (cs/netcallresult-outcome ad4)))
+         (cr4 (corev2/net-close-retire (cs/netcallresult-state ad4) caller h4 hg4 5000))
+         ;; Duplicate net-close-retire is idempotent
+         (cr4-dup (corev2/net-close-retire (cs/netcallresult-state cr4) caller h4 hg4 5000))
+         (st-sw (corev2/net-retire-sweep (cs/netcallresult-state cr4-dup) h4 t))
+         (p4-1 (corev2/net-poll-v2 st-sw caller h4 hg4))
+         (p4-2 (corev2/net-poll-v2 (cs/netcallresult-state p4-1) caller h4 hg4))
+         (exit4-ok (and (equal (abi/netoutcome-code (cs/netcallresult-outcome p4-1)) "close_retired")
+                        (equal (abi/netoutcome-code (cs/netcallresult-outcome p4-2)) "ERR_PERM")
+                        (fx= (corev2/net-v2-dom-receipt-total (cs/netcallresult-state p4-2) 5 1) 0)))
+         ;; Idempotent duplicate NoHandleFinal releases tab inflight credit exactly once
+         (st-nh1 (svc/net-svc-on-no-handle-final st2-raw tid1 1 "ERR_STALE"))
+         (inf-1 (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st-nh1)))
+         (st-nh2 (svc/net-svc-on-no-handle-final st-nh1 tid1 1 "ERR_STALE"))
+         (inf-2 (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st-nh2)))
+         (nh-idem (and (fx= inf-1 0) (fx= inf-2 0))))
+    (section "5. K13 redirect continuation & 4-exit CloseRetireReceipt lifecycle"
+      (list
+        (ck "non-followable 304 returned as-is" r304-ok)
+        (ck "broker redirect_body_overflow returns head-only with no next hop" r-ovf-ok)
+        (ck "peer relative Location rejected ERR_NET_PROTO" r-rel-ok)
+        (ck "duplicate Location rejected ERR_NET_PROTO" r-dup-ok)
+        (ck "https -> http redirect downgrade rejected ERR_RIGHTS" r-dwn-ok)
+        (ck "cross-origin 307 with body rejected ERR_RIGHTS" r-307-ok)
+        (ck "cross-origin 302 converts POST->GET, drops body, latches taint & strip" r-302-ok)
+        (ck "tainted cross-origin redirect rejects ACAO: null" taint-null-deny)
+        (ck "tainted cross-origin redirect permits ACAO: * under non-CRED-INCLUDE" taint-star-ok)
+        (ck "ONESHOT grant refused redirect continuation ERR_RIGHTS" r-one-ok)
+        (ck "NetReqSlotInfo returns boot slot-epoch = 1" si-ok)
+        (ck "NetReqRequestV2 stale expected-slot-epoch rejected ERR_STALE at S1" stale-ok)
+        (ck "Exit 3: legacy net-close releases V2 receipt reservation immediately" exit3-ok)
+        (ck "Exit 4: net-close-retire -> sweep -> net-poll-v2 consumes CloseRetired ONCE" exit4-ok)
+        (ck "duplicate NoHandleFinal is idempotent (credit released once)" nh-idem)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Section 6: T3-Wasm browser-live Fail-Closed & ipc_send_move_gen Races
+;; ---------------------------------------------------------------------------
+
+;; Verify T3-Wasm browser-live V2 TabFetchTicket fails closed ERR_NOSYS with zero Fetch calls,
+;; ipc_send_move_gen catches async generation-bump races, and late handle bind after cancel emits NetReqCloseRetire.
+(def- test-browser-live-and-races () -> (vec i64) !io
+  (let* ((st-wasm (match (svc/net-svc-boot 1 "wasm-seed" (nt/BACKEND-BROWSER-LIVE))
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+         (wasm-nosys (err-eq? (svc/net-svc-fetch-begin st-wasm "tab-0" "1" (nt/RES-FETCH-XHR)
+                                "https://api.example.org/x" "GET" nil ""
+                                (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1) "ERR_NOSYS"))
+         ;; Generation-bump race between check and IPC enqueue caught by ipc_send_move_gen
+         (st0 (match (svc/net-svc-boot 1 "race-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN) (lim/CAP-NET-ALLOWLIST)))
+         (p0 (admit-tab st0 "tab-0" "https://app.example.org/p.aml" cm (list "https://api.example.org") nil nil))
+         (st1 (car p0)) (tp0 (cdr p0)) (tok0 (tp-tok-str tp0))
+         (b1 (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/r" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (st2 (car b1)) (tid1 (car (cdr b1)))
+         ;; Simulate async generation bump before ipc_send_move_gen
+         (st-bumped (svc/net-svc-with-gen-override st2 "tab-0" (fx+ (ob/tabpolicy-gen tp0) 1)))
+         (race-caught (err-eq? (svc/net-svc-deliver-fetch-response st-bumped tid1 200
+                                 (list (cons "Access-Control-Allow-Origin" "*")) "DATA" nil 9000) "ERR_STALE"))
+         ;; Cancel before handle bound -> late handle bind emits NetReqCloseRetire immediately!
+         (rec-p (match (svc/net-svc-recycle-slot st2 "tab-0" 5000)
+                  ((res/Ok rp) rp) ((res/Err e) (error e))))
+         (st-canc (car rec-p))
+         (late-h (cli/make-nethandle 42 1 (cli/NET-HANDLE-REQUEST)))
+         (bind-p (svc/net-svc-bind-handle st-canc tid1 1 late-h 5000))
+         (late-close-emitted (match (cdr bind-p)
+                               ((cli/NetReqCloseRetire h d)
+                                (and (fx= (cli/nethandle-id h) 42) (fx= d 5000)))
+                               (_ nil)))
+         ;; Stale-ticket poll outcome is NetErrClean + ERR_STALE
+         (stale-out (nt/tab-poll-stale-outcome))
+         (stale-out-ok (and (cli/net-outcome-err-clean-p stale-out)
+                            (equal (abi/netoutcome-code stale-out) "ERR_STALE"))))
+    (section "6. T3-Wasm browser-live ERR_NOSYS & ipc_send_move_gen linearization races"
+      (list
+        (ck "T3-Wasm browser-live V2 TabFetchTicket fails closed ERR_NOSYS" wasm-nosys)
+        (ck "ipc_send_move_gen catches async generation-bump race with ERR_STALE" race-caught)
+        (ck "late handle bind after recycle emits NetReqCloseRetire immediately" late-close-emitted)
+        (ck "stale-ticket poll returns NetErrClean + ERR_STALE" stale-out-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Section 7: Adversarial Review Regressions (NT-H1..H4, NT-M1..M3)
+;; ---------------------------------------------------------------------------
+
+;; Verify NT-H1 (redirect Location admission without caller hint), NT-H2 (hop credit accounting &
+;; idempotency), NT-H3 (ack ACTIVE refusal & credit cleanup), NT-H4 (self-nav close-reqs returned),
+;; NT-M1 (prior-hop retire & hop lock & dispatch-id bind), NT-M2 (uncertified grant fail-closed),
+;; and NT-M3 (tainted A->B->A RES-IMG routed to decode, never ch-<slot>-net-in).
+(def- test-review-regressions-high () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "reg-h-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN)
+                   (fxor (lim/CAP-NET-ALLOWLIST)
+                         (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-EXTERNAL-NAV)))))
+         (p0 (admit-tab st0 "tab-0" "https://app.example.org/a.aml" cm
+                        (list "https://api.example.org" "https://b.example.org")
+                        (list "https://app.example.org" "https://b.example.org") nil))
+         (st1 (car p0)) (tp0 (cdr p0)) (tok0 (tp-tok-str tp0))
+         (caller0 (svc/make-authtabcaller "tab-0" (ob/tabpolicy-gen tp0)))
+         ;; NT-M2: uncertified cap-slot 99 fails closed ERR_RIGHTS
+         (m2-err (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                            "https://api.example.org/x" "GET" nil ""
+                            (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 99) "ERR_RIGHTS"))
+         ;; Begin fetch on certified cap-slot 1 (did=1)
+         (b1 (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/1" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (st2 (car b1)) (tid1 (car (cdr b1)))
+         ;; NT-H3: ack on ACTIVE ticket refused ERR_STATE, credit stays 1
+         (h3-active-ack (err-eq? (svc/net-svc-ack-ticket st2 caller0 tid1) "ERR_STATE"))
+         (h3-inf-kept (fx= (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st2)) 1))
+         ;; NT-M1: redirect BEFORE prior hop CloseRetired fails ERR_STATE
+         (m1-early-redir (match (cdr (svc/net-svc-redirect-hop st2 tid1 "redirect_candidate_drained"
+                                       302 (list (cons "Location" "https://b.example.org/x")) t))
+                           ((nt/TabRedirectDenied _ c _) (equal c "ERR_STATE")) (_ nil)))
+         ;; NT-M1: bind-handle with wrong dispatch-id (999) emits NetReqCloseRetire & does not bind
+         (h-bad (cli/make-nethandle 88 1 (cli/NET-HANDLE-REQUEST)))
+         (m1-bad-bind (match (cdr (svc/net-svc-bind-handle st2 tid1 999 h-bad 5000))
+                        ((cli/NetReqCloseRetire h _) (fx= (cli/nethandle-id h) 88)) (_ nil)))
+         ;; NT-H2 + NT-M1: bind hop-1 (did=1, h=10) -> CloseRetired(1, 10) keeps credit=1 ->
+         ;; redirect-hop acquires hop lock & creates did=2 (credit still 1!) -> concurrent fetch blocked!
+         (h1 (cli/make-nethandle 10 1 (cli/NET-HANDLE-REQUEST)))
+         (st3 (car (svc/net-svc-bind-handle st2 tid1 1 h1 5000)))
+         (st4 (svc/net-svc-on-close-retired st3 tid1 1 10))
+         (h2-mid-inf (fx= (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st4)) 1))
+         ;; NT-H1: redirect to non-allowlisted origin denied ERR_RIGHTS (no caller hint bypass!)
+         (h1-blocked (match (cdr (svc/net-svc-redirect-hop st4 tid1 "redirect_candidate_drained"
+                                   302 (list (cons "Location" "https://evil.example.org/x")) t))
+                       ((nt/TabRedirectDenied _ c _) (equal c "ERR_RIGHTS")) (_ nil)))
+         ;; Continue to allowlisted b.example.org -> did=2, hop lock acquired, credit stays 1
+         (rp2 (svc/net-svc-redirect-hop st4 tid1 "redirect_candidate_drained"
+                302 (list (cons "Location" "https://b.example.org/2")) t))
+         (st5 (car rp2))
+         (m1-lock-blocks (err-eq? (svc/net-svc-fetch-begin st5 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                                    "https://api.example.org/other" "GET" nil ""
+                                    (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1) "ERR_LIMIT"))
+         ;; Stale NoHandleFinal(did=1) & stale CloseRetired(did=1) are no-ops on hop-2 (did=2)
+         (st5b (svc/net-svc-on-no-handle-final (svc/net-svc-on-close-retired st5 tid1 1 10) tid1 1 "ERR_STALE"))
+         (h2-stale-noop (fx= (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st5b)) 1))
+         ;; Bind hop-2 (did=2, h=11) releases hop lock; deliver OK_DONE; CloseRetired(2, 11) releases credit once!
+         (h2 (cli/make-nethandle 11 1 (cli/NET-HANDLE-REQUEST)))
+         (st6 (car (svc/net-svc-bind-handle st5b tid1 2 h2 5000)))
+         (m1-lock-freed (not (has (svc/browsernetsvcstate-hop-locks st6) 1)))
+         (st7 (match (svc/net-svc-deliver-fetch-response st6 tid1 200
+                       (list (cons "Access-Control-Allow-Origin" "*")) "OK" nil 9000)
+                ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (st8 (svc/net-svc-on-close-retired (svc/net-svc-on-close-retired st7 tid1 2 11) tid1 2 11))
+         (h2-final-zero (fx= (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st8)) 0))
+         ;; NT-H3: pre-dispatch-err releases credit immediately and ack succeeds cleanly
+         (b-pre (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                         "https://api.example.org/pre" "GET" nil ""
+                         (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+                  ((res/Ok r) r) ((res/Err e) (error e))))
+         (st-pre (svc/net-svc-record-pre-dispatch-err (car b-pre) (car (cdr b-pre))
+                   (nt/TERM-ERR-RIGHTS) "ERR_RIGHTS"))
+         (h3-pre-zero (fx= (nt/tabfetchtable-inflight-total (svc/browsernetsvcstate-tab-table st-pre)) 0))
+         (h3-pre-ack (match (svc/net-svc-ack-ticket st-pre caller0 (car (cdr b-pre))) ((res/Ok _) t) (_ nil)))
+         ;; NT-H4: self-navigation into tab-0 returns NetReqCloseRetire for bound handle!
+         (b-nav (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-DOC-NAV)
+                         "https://dest.example.org/self.aml" "GET" nil ""
+                         (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) t 1)
+                  ((res/Ok r) r) ((res/Err e) (error e))))
+         (h-nav (cli/make-nethandle 55 1 (cli/NET-HANDLE-REQUEST)))
+         (st-nav1 (car (svc/net-svc-bind-handle (car b-nav) (car (cdr b-nav)) 1 h-nav 5000)))
+         (d-orig (match (u/sec-url-parse "https://dest.example.org/self.aml" (u/url-default-policy))
+                   ((res/Ok su) (u/safeurl-origin su)) ((res/Err _) (u/origin-opaque-new))))
+         (nr-self (ob/make-navresult 91 "https://dest.example.org/self.aml" d-orig "text/aml" (sha256 "RAW")))
+         (st-nav2 (match (svc/net-svc-val-begin-job st-nav1 (car (cdr b-nav)) nr-self "RAW")
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+         (cr-self (ob/make-caprequest 91 (sha256 "RAW") (sha256 "CANON") 0 0 0 nil nil nil))
+         (ad-self (match (svc/net-svc-admit-and-deliver-nav st-nav2 91 "tab-0" cr-self "CANON" 9000)
+                    ((res/Ok r) r) ((res/Err e) (error e))))
+         (h4-close-ret (and (fx= (length (svc/navadmitresult-close-reqs ad-self)) 1)
+                            (match (car (svc/navadmitresult-close-reqs ad-self))
+                              ((cli/NetReqCloseRetire h _) (fx= (cli/nethandle-id h) 55)) (_ nil))))
+         ;; NT-M3: tainted RES-IMG A -> B -> A routes to decode (ch-net-dec), NEVER ch-tab-0-net-in!
+         (bi (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-IMG)
+                      "https://app.example.org/i.png" "GET" nil ""
+                      (nt/FETCH-MODE-NO-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (hi1 (cli/make-nethandle 60 1 (cli/NET-HANDLE-REQUEST)))
+         (sti1 (svc/net-svc-on-close-retired
+                 (car (svc/net-svc-bind-handle (car bi) (car (cdr bi)) 1 hi1 5000))
+                 (car (cdr bi)) 1 60))
+         (sti2 (car (svc/net-svc-redirect-hop sti1 (car (cdr bi)) "redirect_candidate_drained"
+                      302 (list (cons "Location" "https://b.example.org/bounce.png")) t)))
+         (hi2 (cli/make-nethandle 61 1 (cli/NET-HANDLE-REQUEST)))
+         (sti3 (svc/net-svc-on-close-retired
+                 (car (svc/net-svc-bind-handle sti2 (car (cdr bi)) 2 hi2 5000))
+                 (car (cdr bi)) 2 61))
+         (sti4 (car (svc/net-svc-redirect-hop sti3 (car (cdr bi)) "redirect_candidate_drained"
+                      302 (list (cons "Location" "https://app.example.org/final.png")) t)))
+         (sti5 (match (svc/net-svc-deliver-fetch-response sti4 (car (cdr bi)) 200 nil "TAINTED" nil 9000)
+                 ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (m3-tainted-to-dec (and (fx= (length (svc/browsernetsvcstate-decode-deliveries sti5)) 1)
+                                 (null (get-or (svc/browsernetsvcstate-staged-deliveries sti5) "tab-0" nil)))))
+    (section "7. Adversarial review regressions (NT-H1..H4, NT-M1..M3)"
+      (list
+        (ck "NT-M2: uncertified cap-slot fails closed ERR_RIGHTS" m2-err)
+        (ck "NT-H3: ack on ACTIVE ticket refused ERR_STATE without leaking credit"
+            (and h3-active-ack h3-inf-kept))
+        (ck "NT-M1: redirect before prior CloseRetired denied ERR_STATE" m1-early-redir)
+        (ck "NT-M1: bind-handle with mismatched dispatch-id emits NetReqCloseRetire" m1-bad-bind)
+        (ck "NT-H2: CloseRetired on ACTIVE hop-1 retains single ticket credit" h2-mid-inf)
+        (ck "NT-H1: redirect to non-allowlisted Location denied ERR_RIGHTS without caller hint" h1-blocked)
+        (ck "NT-M1: redirect continuation acquires hop lock blocking concurrent begin" m1-lock-blocks)
+        (ck "NT-H2: stale hop-1 CloseRetired/NoHandleFinal are no-ops on hop-2" h2-stale-noop)
+        (ck "NT-M1: hop-2 bind-handle releases hop lock" m1-lock-freed)
+        (ck "NT-H2: final CloseRetired releases credit exactly once (idempotent)" h2-final-zero)
+        (ck "NT-H3: pre-dispatch error releases credit immediately & ack succeeds"
+            (and h3-pre-zero h3-pre-ack))
+        (ck "NT-H4: self-navigation returns reconcile NetReqCloseRetire for bound handle" h4-close-ret)
+        (ck "NT-M3: tainted A->B->A RES-IMG routed to decode, never ch-tab-0-net-in" m3-tainted-to-dec)))))
+
+;; Verify NT-M4 (val-begin-job & pre-admit checks), NT-M5 (frame release & recycle cleanup),
+;; NT-M6 (staged overflow & zero-progress close-retire/no-overwrite), NT-M7 (ack egress gate),
+;; NT-L1..L9 (nav-token recheck, error status map, chrome-init nav, uniform unknown ERR_RIGHTS,
+;; same-origin Location rule, decode negative tab_gen & chunk error, IMG SAME-ORIGIN, service gen race).
+(def- test-review-regressions-med-low () -> (vec i64) !io
+  (let* ((st0 (match (svc/net-svc-boot 1 "reg-ml-seed" (nt/BACKEND-MOCK))
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (cm (fxor (lim/CAP-NET-SAME-ORIGIN)
+                   (fxor (lim/CAP-NET-ALLOWLIST) (lim/CAP-IMG-ALLOWLIST))))
+         (p0 (admit-tab st0 "tab-0" "https://app.example.org/p.aml" cm
+                        (list "https://api.example.org") (list "https://cdn.example.org") nil))
+         (st1 (car p0)) (tp0 (cdr p0)) (tok0 (tp-tok-str tp0))
+         (caller0 (svc/make-authtabcaller "tab-0" (ob/tabpolicy-gen tp0)))
+         ;; NT-M4: val-begin-job rejects RES-FETCH-XHR, forged final-url, and bad raw-sha256
+         (bx (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-FETCH-XHR)
+                      "https://api.example.org/x" "GET" nil ""
+                      (nt/FETCH-MODE-CORS) (nt/tab-cred-omit) t 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (a-orig (match (u/sec-url-parse "https://api.example.org/x" (u/url-default-policy))
+                   ((res/Ok su) (u/safeurl-origin su)) ((res/Err _) (u/origin-opaque-new))))
+         (m4-bad-kind (err-eq? (svc/net-svc-val-begin-job (car bx) (car (cdr bx))
+                                 (ob/make-navresult 1 "https://api.example.org/x" a-orig "text/aml" (sha256 "R"))
+                                 "R") "ERR_RIGHTS"))
+         (bn (match (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-DOC-NAV)
+                      "https://dest.example.org/d.aml" "GET" nil ""
+                      (nt/FETCH-MODE-NAVIGATE) (nt/tab-cred-omit) nil 1)
+               ((res/Ok r) r) ((res/Err e) (error e))))
+         (d-orig (match (u/sec-url-parse "https://dest.example.org/d.aml" (u/url-default-policy))
+                   ((res/Ok su) (u/safeurl-origin su)) ((res/Err _) (u/origin-opaque-new))))
+         (m4-bad-url (err-eq? (svc/net-svc-val-begin-job (car bn) (car (cdr bn))
+                                (ob/make-navresult 2 "https://forged.example.org/d.aml" d-orig "text/aml" (sha256 "R"))
+                                "R") "ERR_RIGHTS"))
+         (m4-bad-sha (err-eq? (svc/net-svc-val-begin-job (car bn) (car (cdr bn))
+                                (ob/make-navresult 2 "https://dest.example.org/d.aml" d-orig "text/aml" (sha256 "X"))
+                                "R") "ERR_RIGHTS"))
+         ;; NT-L9: bumped validator gen caught by ipc_send_move_gen with ERR_STALE!
+         (st-vbumped (svc/net-svc-with-gen-override (car bn) "validator" 999))
+         (l9-val-stale (err-eq? (svc/net-svc-val-begin-job st-vbumped (car (cdr bn))
+                                  (ob/make-navresult 2 "https://dest.example.org/d.aml" d-orig "text/aml" (sha256 "R"))
+                                  "R") "ERR_STALE"))
+         ;; NT-L3: chrome-initiated RES-DOC-NAV (tab-initiated=nil, no CAP-EXTERNAL-NAV) follows redirect!
+         (hn (cli/make-nethandle 33 1 (cli/NET-HANDLE-REQUEST)))
+         (stn1 (svc/net-svc-on-close-retired
+                 (car (svc/net-svc-bind-handle (car bn) (car (cdr bn)) 1 hn 5000))
+                 (car (cdr bn)) 1 33))
+         (l3-chrome-redir (match (cdr (svc/net-svc-redirect-hop stn1 (car (cdr bn)) "redirect_candidate_drained"
+                                        302 (list (cons "Location" "https://dest2.example.org/d.aml")) t))
+                            ((nt/TabRedirectContinue _ _ _) t) (_ nil)))
+         ;; NT-M5 + NT-M6 + NT-M7: deliver frames, verify budget release & recycle clear,
+         ;; zero-progress emits NetReqCloseRetire & does not overwrite terminal, ack egress gate
+         (st-del (match (svc/net-svc-deliver-fetch-response (car bx) (car (cdr bx)) 200
+                          (list (cons "Access-Control-Allow-Origin" "*")) "BODY" nil 9000)
+                   ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (m5-used-pos (fx> (get-or (svc/ipcframebudget-slot-queued (svc/browsernetsvcstate-budget st-del)) "tab-0" 0) 0))
+         (st-rel (svc/net-svc-release-slot-frames st-del "tab-0" 2))
+         (m5-released (fx= (get-or (svc/ipcframebudget-slot-queued (svc/browsernetsvcstate-budget st-rel)) "tab-0" 0) 0))
+         (st-rec (match (svc/net-svc-recycle-slot st-del "tab-0" 5000) ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (m5-rec-cleared (and (fx= (get-or (svc/ipcframebudget-slot-queued (svc/browsernetsvcstate-budget st-rec)) "tab-0" 0) 0)
+                              (null (get-or (svc/browsernetsvcstate-staged-deliveries st-rec) "tab-0" nil))))
+         ;; NT-M7: ack on peer-derived terminal when egress denied returns ERR_STATE (same as ACTIVE)
+         (st-noeg (svc/net-svc-with-dom-prov st-del "net" (svc/make-domprovstate 2 1 0)))
+         (m7-ack-hidden (err-eq? (svc/net-svc-ack-ticket st-noeg caller0 (car (cdr bx))) "ERR_STATE"))
+         (m7-poll-still-active (fx= (car (cdr (svc/net-svc-poll-ticket st-noeg caller0 (car (cdr bx))))) (nt/TERM-ACTIVE)))
+         ;; NT-M6: zero-progress emits NetReqCloseRetire for bound handle & skips already-terminal
+         (hz (cli/make-nethandle 44 1 (cli/NET-HANDLE-REQUEST)))
+         (stz1 (car (svc/net-svc-bind-handle (car bx) (car (cdr bx)) 1 hz 5000)))
+         (stz2 (car (svc/net-svc-on-zero-progress stz1 (car (cdr bx)) 1000 9000)))
+         (z-pair (svc/net-svc-on-zero-progress stz2 (car (cdr bx)) 6000 9000))
+         (m6-zp-close (match (cdr z-pair) ((cli/NetReqCloseRetire h _) (fx= (cli/nethandle-id h) 44)) (_ nil)))
+         ;; NT-L4: unknown ticket poll & ack return ERR_RIGHTS (no existence oracle)
+         (l4-unk-poll (equal (cdr (cdr (svc/net-svc-poll-ticket st1 caller0 99999))) "ERR_RIGHTS"))
+         (l4-unk-ack (err-eq? (svc/net-svc-ack-ticket st1 caller0 99999) "ERR_RIGHTS"))
+         ;; NT-L5: same-origin non-redirected RES-FETCH-XHR strips Location unless in ACEH
+         (tx (must-ticket (nt/tab-table-get-ticket (svc/browsernetsvcstate-tab-table (car bx)) (car (cdr bx)))))
+         (l5-same-loc (null (nt/tab-filter-response-headers tx t nil (list (cons "Location" "https://app.example.org/x")))))
+         ;; NT-L6 + ANET-V2-3-L1: decode rejects negative tab_gen (byte 23 = 0xFF) & chunk propagates Err
+         (raw-ok (match (nt/tab-encode-ipc-frame 1 0 (nt/REC-KIND-END) 1 5 "") ((res/Ok s) s) ((res/Err e) (error e))))
+         (raw-neg-gen (cat (sub raw-ok 0 23) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255))))
+         (l6-neg-gen (err-eq? (nt/tab-decode-ipc-frame raw-neg-gen) "ERR_ARG"))
+         (l6-chunk-err (err-eq? (nt/tab-chunk-ipc-frames 0 0 (nt/REC-KIND-BODY-PART) 1 "hi" t) "ERR_ARG"))
+         ;; NT-L8: cross-origin RES-IMG with FETCH-MODE-SAME-ORIGIN denied ERR_RIGHTS
+         (l8-img-same (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-IMG)
+                                 "https://cdn.example.org/i.png" "GET" nil ""
+                                 (nt/FETCH-MODE-SAME-ORIGIN) (nt/tab-cred-omit) t 1) "ERR_RIGHTS"))
+         ;; Merge-review MR-H1: terminal ticket CANNOT be resurrected by redirect-hop (ERR_STATE),
+         ;; while delivering a redirect head (is-redirect-hop = t) preserves ACTIVE + credit-held.
+         (mr-h1-term-denied (match (cdr (svc/net-svc-redirect-hop st-del (car (cdr bx)) "redirect_candidate_drained"
+                                          302 (list (cons "Location" "https://app.example.org/next")) t))
+                              ((nt/TabRedirectDenied _ c _) (equal c "ERR_STATE")) (_ nil)))
+         (st-rh0 (svc/net-svc-on-close-retired
+                   (car (svc/net-svc-bind-handle (car bx) (car (cdr bx)) 1
+                          (cli/make-nethandle 77 1 (cli/NET-HANDLE-REQUEST)) 5000))
+                   (car (cdr bx)) 1 77))
+         (st-rh (match (svc/net-svc-deliver-fetch-response st-rh0 (car (cdr bx)) 302
+                         (list (cons "Access-Control-Allow-Origin" "*")
+                               (cons "Location" "https://app.example.org/next")) "" t 9000)
+                  ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (tkt-rh (must-ticket (nt/tab-table-get-ticket (svc/browsernetsvcstate-tab-table st-rh) (car (cdr bx)))))
+         (mr-h1-rh-ok (and (fx= (nt/tabfetchticket-terminal-status tkt-rh) (nt/TERM-ACTIVE))
+                           (nt/tabfetchticket-credit-held tkt-rh)
+                           (match (cdr (svc/net-svc-redirect-hop st-rh (car (cdr bx)) "redirect_candidate_drained"
+                                         302 (list (cons "Location" "https://app.example.org/next")) t))
+                             ((nt/TabRedirectContinue _ _ _) t) (_ nil)))))
+    (section "8. Adversarial review regressions (NT-M4..M7, NT-L1..L9)"
+      (list
+        (ck "NT-M4: val-begin-job rejects RES-FETCH-XHR with ERR_RIGHTS" m4-bad-kind)
+        (ck "NT-M4: val-begin-job rejects forged NavResult final-url" m4-bad-url)
+        (ck "NT-M4: val-begin-job rejects mismatched raw-sha256" m4-bad-sha)
+        (ck "NT-L9: bumped validator gen caught by ipc_send_move_gen ERR_STALE" l9-val-stale)
+        (ck "NT-L3: chrome-initiated RES-DOC-NAV follows redirect without CAP-EXTERNAL-NAV" l3-chrome-redir)
+        (ck "NT-M5: release-slot-frames returns slot & global frame budget" (and m5-used-pos m5-released))
+        (ck "NT-M5: recycle-slot clears slot frame budget & staged deliveries" m5-rec-cleared)
+        (ck "NT-M7: ack on peer-derived terminal under denied egress returns ERR_STATE & preserves ACTIVE"
+            (and m7-ack-hidden m7-poll-still-active))
+        (ck "NT-M6: zero-progress drain deadline emits NetReqCloseRetire for bound handle" m6-zp-close)
+        (ck "NT-L4: unknown ticket poll & ack return uniform ERR_RIGHTS" (and l4-unk-poll l4-unk-ack))
+        (ck "NT-L5: same-origin non-redirected XHR strips Location unless named in ACEH" l5-same-loc)
+        (ck "NT-L6: decode rejects negative tab_gen & chunk-ipc-frames propagates Err" (and l6-neg-gen l6-chunk-err))
+        (ck "NT-L8: cross-origin RES-IMG with FETCH-MODE-SAME-ORIGIN denied ERR_RIGHTS" l8-img-same)
+        (ck "MR-H1: redirect-hop refuses terminal ticket ERR_STATE & redirect-head keeps ACTIVE+credit"
+            (and mr-h1-term-denied mr-h1-rh-ok))))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all Wave 3 AlienBrowser TabPolicy & Network Service adversarial checks.
+(def xa-cli-main () -> i64 !io
+  (let* ((rs (list (test-manifest-and-sole-send)
+                   (test-nav-token-and-admission)
+                   (test-delivery-and-nav-legs)
+                   (test-poll-framing-and-budget)
+                   (test-k13-and-retire-receipts)
+                   (test-browser-live-and-races)
+                   (test-review-regressions-high)
+                   (test-review-regressions-med-low)))
+         (tot (sum-at rs 0 0))
+         (fail (sum-at rs 1 0)))
+    (print (cat "OS_NET_BROWSER_TAB_CHECKS=" (str tot) " FAILURES=" (str fail)))
+    (if (fx= fail 0)
+      (progn (print (cat "[PASS] run_os_net_browser_tab_test: " (str tot) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_os_net_browser_tab_test: " (str fail) " failures")) 1))))

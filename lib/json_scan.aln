@@ -1,0 +1,121 @@
+;;; Internal byte scanner shared by the JSON, JSON-RPC, and SSE codecs.
+
+(module json_scan
+  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p)
+
+  ;; Returns the length of a non-ASCII RFC 3629 scalar, or 0 for an invalid or truncated sequence.
+  (def utf8-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 194) (fx<= b 223))
+         (if (and (fx< (fx+ i 1) n)
+                  (fx= (fxand (byte s (fx+ i 1)) 192) 128))
+           2
+           0))
+        ((and (fx>= b 224) (fx<= b 239))
+         (if (and (fx< (fx+ i 2) n)
+                  (let ((b1 (byte s (fx+ i 1))))
+                    (and (fx>= b1 (if (fx= b 224) 160 128))
+                         (fx<= b1 (if (fx= b 237) 159 191))))
+                  (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+           3
+           0))
+        ((and (fx>= b 240) (fx<= b 244))
+         (if (and (fx< (fx+ i 3) n)
+                  (let ((b1 (byte s (fx+ i 1))))
+                    (and (fx>= b1 (if (fx= b 240) 144 128))
+                         (fx<= b1 (if (fx= b 244) 143 191))))
+                  (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+                  (fx= (fxand (byte s (fx+ i 3)) 192) 128))
+           4
+           0))
+        (t 0))))
+
+  ;; Bulk-scan ASCII runs and validate non-ASCII separately to preserve RFC 3629 error boundaries.
+  (def scan-plain ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((stop (bytes-find-json-special s i n)))
+        (cond
+          ((or (fx>= stop n) (fx>= stop (len s))) stop)
+          ((fx< (byte s stop) 128) stop)
+          (t
+           (let ((size (utf8-len s stop (if (fx< n (len s)) n (len s)))))
+             (if (fx= size 0) stop (scan-plain s (fx+ stop size) n))))))))
+
+  ;; Scalar UTF-8 validation step; resumes the 16-byte ASCII fast loop after each valid multi-byte scalar.
+  (def- scan-utf8-scalar ((s str) (i i64) (lim16 i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (scan-utf8-scalar s (fx+ i 1) lim16 n))
+          ((and (fx>= b 194) (fx<= b 223))
+           (if (and (fx< (fx+ i 1) n)
+                    (fx= (fxand (byte s (fx+ i 1)) 192) 128))
+             (scan-utf8-16 s (fx+ i 2) lim16 n)
+             i))
+          ((and (fx>= b 224) (fx<= b 239))
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1))))
+                      (and (fx>= b1 (if (fx= b 224) 160 128))
+                           (fx<= b1 (if (fx= b 237) 159 191))))
+                    (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+             (scan-utf8-16 s (fx+ i 3) lim16 n)
+             i))
+          ((and (fx>= b 240) (fx<= b 244))
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1))))
+                      (and (fx>= b1 (if (fx= b 240) 144 128))
+                           (fx<= b1 (if (fx= b 244) 143 191))))
+                    (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+                    (fx= (fxand (byte s (fx+ i 3)) 192) 128))
+             (scan-utf8-16 s (fx+ i 4) lim16 n)
+             i))
+          (t i)))))
+
+  ;; Advances across remaining 4-byte ASCII words before falling back to scalar UTF-8 validation.
+  (def- scan-utf8-4 ((s str) (i i64) (lim16 i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (scan-utf8-4 s (fx+ i 4) lim16 n))
+      (t (scan-utf8-scalar s i lim16 n))))
+
+  ;; Scans 16 ASCII bytes per branch using four u32 loads ORed together before falling back to 4-byte/UTF-8 scanning.
+  (def- scan-utf8-16 ((s str) (i i64) (lim16 i64) (n i64)) -> i64
+    (if (fx<= i lim16)
+      (let ((w (fxor (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
+                     (fxor (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12))))))
+        (if (fx= (fxand w 2155905152) 0)
+          (scan-utf8-16 s (fx+ i 16) lim16 n)
+          (scan-utf8-4 s i lim16 n)))
+      (scan-utf8-4 s i lim16 n)))
+
+  ;; Finds the first byte index in s[i..n) that does not start a valid RFC 3629 UTF-8 sequence, or n if valid.
+  (def scan-utf8 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (scan-utf8-16 s i (fx- n 16) n)))
+
+  ;; Fast path for short ASCII fields, with no read outside the caller's validated range.
+  (def valid-utf8-range-p ((s str) (i i64) (end i64)) -> bool
+    (or (case (fx- end i)
+          (0 t)
+          (1 (fx< (byte s i) 128))
+          (2 (fx< (fxor (byte s i) (byte s (fx+ i 1))) 128))
+          (3 (fx< (fxor (fxor (byte s i) (byte s (fx+ i 1))) (byte s (fx+ i 2))) 128))
+          (4 (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+          (else nil))
+        (fx= (scan-utf8 s i end) end)))
+
+  ;; Use the SIMD high-bit scan on whole strings, then validate only non-ASCII scalars.
+  (def- scan-utf8-suffix ((s str) (i i64) (n i64)) -> bool
+    (let ((p (bytes-find-non-ascii s i)))
+      (if (fx= p n) t
+        (let ((k (utf8-len s p n))) (and (fx> k 0) (scan-utf8-suffix s (fx+ p k) n))))))
+
+  ;; Returns t iff the entire byte string s is valid RFC 3629 UTF-8.
+  (def valid-utf8-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx< n 16) (valid-utf8-range-p s 0 n) (scan-utf8-suffix s 0 n)))))

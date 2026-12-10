@@ -1,0 +1,2597 @@
+;;; ============================================================================
+;;; Static macro-pass validation (compiler parity). The compiler's macro pass (xa-mac-rw-eval) expands every `match`
+;;; and `recv-match` and checks typed `let` binders across the whole program, so a malformed form fails compilation
+;;; even in dead or uncalled code. Before evaluation alien-eval repeats those checks with the compiler's rules and
+;;; messages, in its order (inner forms before the enclosing match): clause shapes, binder uniqueness and `or`
+;;; consistency, ADT arm validation, matrix-proved exhaustiveness over declared field domains (instantiated with the
+;;; scrutinee's declared type arguments), and pattern-lowering errors in the sequential arm order. The run-time match
+;;; checks of the evaluator remain for forms built at run time.
+;;; ============================================================================
+
+;; Builds the struct/ADT table the compiler's xa-mac-collect-structs gives match expansion, from top-level forms only:
+;; "s:<name>" -> struct field count, "v:<variant>" -> #(type nfields), "d:<type>" -> #(type variants tparams) with
+;; variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
+;; alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
+(def xae-smv-table (forms smap)
+  (xae-smv-table-loop forms smap (xae-smv-decl-loop forms (put (put (map) " tp" (map)) " smap" smap))))
+
+;; Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
+;; xa-ta-collect-aliases); malformed declarations are skipped, their own validation reports them.
+(def xae-smv-decl-loop (forms tbl)
+  (if (pairp forms)
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (xae-proper-list-p f)) (string-downcase (str (car f))) ""))
+           (hdr (if (equal hn "") nil (xae-smv-type-hdr (cadr f)))))
+      (xae-smv-decl-loop (cdr forms)
+        (cond
+          ((null hdr) tbl)
+          ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+           (xae-smv-add-tps (put tbl (cat "n:" (car hdr)) (xae-proper-list-len-loop (cdr hdr) 0)) (cdr hdr)))
+          ((and (equal hn "type") (fx= (xae-proper-list-len-loop f 0) 3))
+           (put (put tbl (cat "t:" (car hdr)) (vec (cdr hdr) (nth 2 f))) " al" t))
+          (t tbl))))
+    tbl))
+
+;; Pass 2: folds xae-smv-table-form over the top-level forms.
+(def xae-smv-table-loop (forms smap tbl)
+  (if (pairp forms)
+    (xae-smv-table-loop (cdr forms) smap (xae-smv-table-form (car forms) smap tbl))
+    tbl))
+
+;; Adds one top-level struct or data declaration; a malformed one is skipped (its own validation reports it) and the
+;; first declaration of a name wins.
+(def xae-smv-table-form (f smap tbl)
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (xae-proper-list-p f))
+    (let ((hn (string-downcase (str (car f))))
+          (hdr (xae-smv-type-hdr (cadr f))))
+      (cond
+        ((null hdr) tbl)
+        ((or (equal hn "struct") (equal hn "defstruct")) (xae-smv-table-struct f hdr smap tbl))
+        ((equal hn "data") (xae-smv-table-data f hdr tbl))
+        (t tbl)))
+    tbl))
+
+;; Leniently parses a struct/data/alias header into (lowercase-name . lowercase-tparams), or nil when malformed.
+(def xae-smv-type-hdr (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr))) (cons (string-downcase (str hdr)) nil))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr)) (xae-proper-list-p hdr))
+     (cons (string-downcase (str (car hdr))) (reverse (xae-collect-sym-strs (cdr hdr) nil))))
+    (t nil)))
+
+;; Records every generic type parameter name in the table's " tp" set (the compiler's __all_tparams).
+(def xae-smv-add-tps (tbl tps)
+  (if (null tps) tbl (put tbl " tp" (xae-tparam-set tps (get tbl " tp")))))
+
+;; Registers a struct's field count, using the evaluator's struct field-list reading (one `(f T)` spec vs a field list).
+(def xae-smv-table-struct (f hdr smap tbl)
+  (let* ((key (cat "s:" (car hdr)))
+         (fields (xae-defstruct-raw-fields (cddr f) (xae-tparam-set (cdr hdr) (map)) smap))
+         (nf (xae-proper-list-len-loop fields 0)))
+    (if (or (has tbl key) (fx< nf 0)) tbl (put tbl key nf))))
+
+;; Registers an ADT with its variants (field counts and alias-expanded field types); a declaration with a malformed
+;; variant or field spec is skipped.
+(def xae-smv-table-data (f hdr tbl)
+  (let* ((tname (car hdr))
+         (vs (if (has tbl (cat "d:" tname)) 'bad (xae-smv-variants (cddr f) (xae-smv-id-sub (cdr hdr) (map)) tbl nil))))
+    (if (eq vs 'bad)
+      tbl
+      (xae-smv-put-vars vs tname (put tbl (cat "d:" tname) (vec tname vs (cdr hdr)))))))
+
+;; Parses the variant specs of a data declaration into #(name nfields field-types), or the symbol `bad`.
+(def xae-smv-variants (vars sub tbl acc)
+  (cond
+    ((null vars) (reverse acc))
+    ((not (pairp vars)) 'bad)
+    (t
+     (let ((v (car vars)))
+       (cond
+         ((and (symbolp v) (not (null v)))
+          (xae-smv-variants (cdr vars) sub tbl (cons (vec (string-downcase (str v)) 0 nil) acc)))
+         ((and (pairp v) (symbolp (car v)) (not (null (car v))) (xae-proper-list-p v))
+          (let ((raws (xae-smv-raw-ftypes (cdr v) sub tbl nil)))
+            (if (eq raws 'bad)
+              'bad
+              (xae-smv-variants (cdr vars) sub tbl
+                (cons (vec (string-downcase (str (car v))) (xae-proper-list-len-loop raws 0) raws) acc)))))
+         (t 'bad))))))
+
+;; Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+;; alias pass, or `bad` for a malformed spec.
+(def xae-smv-raw-ftypes (specs sub tbl acc)
+  (if (null specs)
+    (reverse acc)
+    (let ((sp (car specs)))
+      (cond
+        ((and (symbolp sp) (not (null sp))) (xae-smv-raw-ftypes (cdr specs) sub tbl (cons 0 acc)))
+        ((and (pairp sp) (symbolp (car sp)) (pairp (cdr sp)) (null (cddr sp)))
+         (xae-smv-raw-ftypes (cdr specs) sub tbl (cons (xae-smv-expand-type (cadr sp) sub tbl) acc)))
+        (t 'bad)))))
+
+;; Registers each variant name of an ADT as "v:<name>" -> #(type nfields), keeping the first owner of a name.
+(def xae-smv-put-vars (vs tname tbl)
+  (if (null vs)
+    tbl
+    (let ((key (cat "v:" (at (car vs) 0))))
+      (xae-smv-put-vars (cdr vs) tname (if (has tbl key) tbl (put tbl key (vec tname (at (car vs) 1))))))))
+
+;; Identity substitution of enclosing type parameters, which shadow aliases (xa-ta-tpset-submap).
+(def xae-smv-id-sub (tps acc)
+  (if (pairp tps) (xae-smv-id-sub (cdr tps) (put acc (car tps) (sym (car tps)))) acc))
+
+;; Applies the compiler's alias pass to a declared type when the program has aliases (it skips the pass otherwise).
+(def xae-smv-expand-type (te sub tbl)
+  (if (get tbl " al") (xae-smv-ta te sub (map) tbl 64) te))
+
+;; Mirrors the compiler's type-alias expansion (xa-ta-exp-eval), which rewrites declared types before match expansion:
+;; aliases are substituted (`submap` binds shadowing type parameters and alias parameters) and, inside an alias body, a
+;; bare non-generic struct/data name becomes `(struct Name)`, an opaque domain for exhaustiveness. Expansion errors
+;; (arity, cycles) keep the type as written; the evaluator's alias validation reports them.
+(def xae-smv-ta (te submap vis tbl (fuel i64))
+  (cond
+    ((fx<= fuel 0) te)
+    ((and (symbolp te) (not (null te)))
+     (let* ((low (string-downcase (str te)))
+            (ent (get tbl (cat "t:" low))))
+       (cond
+         ((has submap low) (get submap low))
+         ((null ent) (if (and (fx> (len vis) 0) (equal (get tbl (cat "n:" low)) 0)) (list 'struct te) te))
+         ((or (not (null (at ent 0))) (has vis low)) te)
+         (t (xae-smv-ta (at ent 1) (map) (put vis low t) tbl (fx- fuel 1))))))
+    ((and (pairp te) (symbolp (car te)) (not (null (car te))) (xae-proper-list-p te))
+     (let* ((hs (string-downcase (str (car te))))
+            (ent (get tbl (cat "t:" hs))))
+       (cond
+         ((or (equal hs "struct") (equal hs "fn")) te)
+         ((null ent) (if (null (cdr te)) te (cons (car te) (xae-smv-ta-list (cdr te) submap vis tbl fuel))))
+         ((or (has vis hs) (not (fx= (xae-proper-list-len-loop (at ent 0) 0) (xae-proper-list-len-loop (cdr te) 0)))) te)
+         (t
+          (xae-smv-ta (at ent 1) (xae-smv-bind-sub (at ent 0) (xae-smv-ta-list (cdr te) submap vis tbl fuel) (map))
+            (put vis hs t) tbl (fx- fuel 1))))))
+    (t te)))
+
+;; Expands each type of a list (alias arguments or constructor arguments) under the current substitution.
+(def xae-smv-ta-list (xs submap vis tbl (fuel i64))
+  (if (pairp xs)
+    (cons (xae-smv-ta (car xs) submap vis tbl fuel) (xae-smv-ta-list (cdr xs) submap vis tbl fuel))
+    nil))
+
+;; Binds alias parameters to their expanded argument types (xa-ta-bind-submap).
+(def xae-smv-bind-sub (tps vals acc)
+  (if (and (pairp tps) (pairp vals))
+    (xae-smv-bind-sub (cdr tps) (cdr vals) (put acc (car tps) (car vals)))
+    acc))
+
+;; Variant record #(type nfields) of a lowercase name, or nil.
+(def xae-smv-var (tbl (nm str))
+  (get tbl (cat "v:" nm)))
+
+;; Mirrors xa-mac-pat-var-sym-p: a symbol other than `_`, `nil` and `t` binds a variable unless, in an ADT match, it
+;; names a variant.
+(def xae-smv-pvar-p (p allow-adt tbl) -> bool
+  (and (symbolp p)
+       (let ((nm (string-downcase (str p))))
+         (and (not (equal nm "_")) (not (equal nm "nil")) (not (equal nm "t"))
+              (or (not allow-adt) (null (xae-smv-var tbl nm)))))))
+
+;; Mirrors xa-mac-pat-dup-loop: no pattern binds a variable twice along any `or` path, within the compiler's limits
+;; (65536 steps, 512 `or` patterns, 64 queued alternatives).
+(def xae-smv-dup-loop (stk seen alts allow-adt tbl (brcnt i64) (orsteps i64) (steps i64))
+  (if (fx> steps 65536)
+    (xae-raise "Match pattern complexity limit exceeded")
+    (let ((nsteps (fx+ steps 1)))
+      (cond
+        ((null stk)
+         (if (null alts)
+           t
+           (xae-smv-dup-loop (car (car alts)) (cdr (car alts)) (cdr alts) allow-adt tbl brcnt orsteps nsteps)))
+        ((xae-smv-pvar-p (car stk) allow-adt tbl)
+         (let ((low (string-downcase (str (car stk)))))
+           (if (has seen low)
+             (xae-raise (cat "Match error: duplicate pattern variable " (str (car stk))))
+             (xae-smv-dup-loop (cdr stk) (put seen low t) alts allow-adt tbl brcnt orsteps nsteps))))
+        ((or (not (pairp (car stk))) (not (symbolp (car (car stk)))))
+         (xae-smv-dup-loop (cdr stk) seen alts allow-adt tbl brcnt orsteps nsteps))
+        (t
+         (let* ((p (car stk))
+                (rem (cdr stk))
+                (hn (string-downcase (str (car p)))))
+           (cond
+             ((not (xae-proper-list-p (cdr p)))
+              (xae-raise (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (xae-smv-dup-loop rem seen alts allow-adt tbl brcnt orsteps nsteps))
+             ((equal hn ":")
+              (let ((sub (if (pairp (cdr p)) (cons (cadr p) rem) rem)))
+                (xae-smv-dup-loop sub seen alts allow-adt tbl brcnt orsteps nsteps)))
+             ((equal hn "record")
+              (let* ((it (xae-t18-rec-extract-items (cdr p) nil nil))
+                     (ns (xae-t18-smv-add-binders-dup (car it) seen)))
+                (xae-smv-dup-loop (xae-rev-onto (cdr it) rem) ns alts allow-adt tbl brcnt orsteps nsteps)))
+             ((equal hn "or")
+              (let ((nos (fx+ orsteps 1)))
+                (cond
+                  ((fx> nos 512) (xae-raise "Match error: pattern or-expansion limit exceeded"))
+                  ((null (cdr p)) (xae-smv-dup-loop rem seen alts allow-adt tbl brcnt nos nsteps))
+                  (t
+                   (let ((pr (xae-smv-dup-push-or (cddr p) rem seen alts brcnt)))
+                     (xae-smv-dup-loop (cons (cadr p) rem) seen (car pr) allow-adt tbl (cdr pr) nos nsteps))))))
+             (t (xae-smv-dup-loop (xae-rev-onto (cdr p) rem) seen alts allow-adt tbl brcnt orsteps nsteps)))))))))
+
+;; Mirrors xa-mac-pat-dup-push-or: queues the other `or` alternatives with the current binder set (64-branch cap).
+(def xae-smv-dup-push-or (args rem seen alts (brcnt i64))
+  (if (pairp args)
+    (let ((nb (fx+ brcnt 1)))
+      (if (fx> nb 64)
+        (xae-raise "Match error: pattern or-expansion limit exceeded")
+        (xae-smv-dup-push-or (cdr args) rem seen (cons (cons (cons (car args) rem) seen) alts) nb)))
+    (cons alts brcnt)))
+
+;; Mirrors xa-mac-pat-flat-vars-loop: the set of variables a pattern binds (the first alternative of each `or`).
+(def xae-smv-flat-vars (stk allow-adt tbl vset)
+  (cond
+    ((null stk) vset)
+    ((xae-smv-pvar-p (car stk) allow-adt tbl)
+     (xae-smv-flat-vars (cdr stk) allow-adt tbl (put vset (string-downcase (str (car stk))) t)))
+    ((or (not (pairp (car stk))) (not (symbolp (car (car stk)))))
+     (xae-smv-flat-vars (cdr stk) allow-adt tbl vset))
+    (t
+     (let* ((p (car stk))
+            (hn (string-downcase (str (car p)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-flat-vars (cdr stk) allow-adt tbl vset))
+         ((equal hn ":")
+          (xae-smv-flat-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl vset))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-flat-vars (xae-rev-onto (cdr it) (cdr stk)) allow-adt tbl (xae-t18-add-binders-set (car it) vset))))
+         ((equal hn "or")
+          (xae-smv-flat-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl vset))
+         (t (xae-smv-flat-vars (xae-rev-onto (cdr p) (cdr stk)) allow-adt tbl vset)))))))
+
+;; Mirrors xa-mac-collect-ors-loop: the alternative lists of every `or` subpattern, nested ones included.
+(def xae-smv-collect-ors (stk acc)
+  (cond
+    ((null stk) acc)
+    ((or (not (pairp (car stk))) (not (symbolp (car (car stk))))) (xae-smv-collect-ors (cdr stk) acc))
+    (t
+     (let* ((p (car stk))
+            (hn (string-downcase (str (car p)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-collect-ors (cdr stk) acc))
+         ((equal hn ":")
+          (xae-smv-collect-ors (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) acc))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-collect-ors (xae-rev-onto (cdr it) (cdr stk)) acc)))
+         (t (xae-smv-collect-ors (xae-rev-onto (cdr p) (cdr stk)) (if (equal hn "or") (cons (cdr p) acc) acc))))))))
+
+;; Mirrors xa-mac-check-or-vars-pat: every `or` subpattern is a non-empty proper list whose alternatives all bind the
+;; variables of its first alternative.
+(def xae-smv-check-or-vars (pat allow-adt tbl)
+  (xae-smv-check-or-list (xae-smv-collect-ors (list pat) nil) allow-adt tbl))
+
+;; Checks each collected `or` alternative list in turn (xa-mac-check-one-or).
+(def xae-smv-check-or-list (ors allow-adt tbl)
+  (cond
+    ((null ors) t)
+    ((or (null (car ors)) (not (xae-proper-list-p (car ors))))
+     (xae-raise "Match error: invalid or-pattern"))
+    (t
+     (let* ((alts (car ors))
+            (ref (xae-smv-flat-vars (list (car alts)) allow-adt tbl (map)))
+            (_ok (xae-smv-check-or-alts (cdr alts) ref allow-adt tbl)))
+       (xae-smv-check-or-list (cdr ors) allow-adt tbl)))))
+
+;; Rejects an `or` alternative whose binder set differs from the first alternative's (xa-mac-check-or-alts-loop).
+(def xae-smv-check-or-alts (alts ref allow-adt tbl)
+  (cond
+    ((null alts) t)
+    ((let ((vs (xae-smv-flat-vars (list (car alts)) allow-adt tbl (map))))
+       (and (fx= (len vs) (len ref)) (xae-var-keys-in-p (map-keys vs) ref)))
+     (xae-smv-check-or-alts (cdr alts) ref allow-adt tbl))
+    (t (xae-raise "Match error: or-pattern alternatives must bind identical variables"))))
+
+;; Mirrors xa-mac-split-all-clauses: #(pat hasg guard body) per clause, with a bare top-level `else` read as `_`.
+(def xae-smv-split-all (cls acc)
+  (if (pairp cls)
+    (let ((sc (xae-split-match-clause (car cls))))
+      (xae-smv-split-all (cdr cls) (cons (vec (xae-norm-top-pat (at sc 0) nil) (at sc 1) (at sc 2) (at sc 3)) acc)))
+    (reverse acc)))
+
+;; Mirrors xa-mac-check-clause-dups: binder uniqueness then `or` consistency for every split clause, in order.
+(def xae-smv-check-dups (scls allow-adt tbl)
+  (if (null scls)
+    t
+    (let* ((pat (at (car scls) 0))
+           (_d (xae-smv-dup-loop (list pat) (map) nil allow-adt tbl 1 0 0))
+           (_o (xae-smv-check-or-vars pat allow-adt tbl)))
+      (xae-smv-check-dups (cdr scls) allow-adt tbl))))
+
+;; Mirrors xa-mac-adt-detect-pat: the data record of the first variant a top-level pattern (or a top-level `or`
+;; alternative) names, or nil.
+(def xae-smv-detect-pat (stk tbl)
+  (cond
+    ((null stk) nil)
+    ((and (pairp (car stk)) (symbolp (car (car stk))))
+     (let* ((pat (car stk))
+            (hn (string-downcase (str (car pat)))))
+       (if (equal hn "or")
+         (xae-smv-detect-pat (append (if (xae-proper-list-p (cdr pat)) (cdr pat) nil) (cdr stk)) tbl)
+         (let ((v (xae-smv-var tbl hn)))
+           (if (null v) (xae-smv-detect-pat (cdr stk) tbl) (get tbl (cat "d:" (at v 0))))))))
+    ((symbolp (car stk))
+     (let ((sn (string-downcase (str (car stk)))))
+       (if (or (equal sn "_") (equal sn "else") (equal sn "t") (equal sn "nil"))
+         (xae-smv-detect-pat (cdr stk) tbl)
+         (let ((v (xae-smv-var tbl sn)))
+           (if (null v) (xae-smv-detect-pat (cdr stk) tbl) (get tbl (cat "d:" (at v 0))))))))
+    (t (xae-smv-detect-pat (cdr stk) tbl))))
+
+;; Mirrors xa-mac-adt-detect: the data record of the first clause whose top-level pattern names a variant.
+(def xae-smv-detect (cls tbl)
+  (if (pairp cls)
+    (let ((hit (if (pairp (car cls)) (xae-smv-detect-pat (list (car (car cls))) tbl) nil)))
+      (if (null hit) (xae-smv-detect (cdr cls) tbl) hit))
+    nil))
+
+;; Mirrors xa-mac-has-any-adt-pat: does a variant name appear at any depth of a pattern (outside quoted data)?
+(def xae-smv-any-adt-pat (stk tbl)
+  (cond
+    ((null stk) nil)
+    ((and (pairp (car stk)) (symbolp (car (car stk))))
+     (let* ((pat (car stk))
+            (hn (string-downcase (str (car pat)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-any-adt-pat (cdr stk) tbl))
+         ((equal hn ":")
+          (xae-smv-any-adt-pat (if (pairp (cdr pat)) (cons (cadr pat) (cdr stk)) (cdr stk)) tbl))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr pat) nil nil)))
+            (xae-smv-any-adt-pat (append (cdr it) (cdr stk)) tbl)))
+         ((not (null (xae-smv-var tbl hn))) t)
+         (t (xae-smv-any-adt-pat (append (if (xae-proper-list-p (cdr pat)) (cdr pat) nil) (cdr stk)) tbl)))))
+    ((symbolp (car stk))
+     (let ((sn (string-downcase (str (car stk)))))
+       (cond
+         ((or (equal sn "_") (equal sn "else") (equal sn "t") (equal sn "nil")) (xae-smv-any-adt-pat (cdr stk) tbl))
+         ((not (null (xae-smv-var tbl sn))) t)
+         (t (xae-smv-any-adt-pat (cdr stk) tbl)))))
+    (t (xae-smv-any-adt-pat (cdr stk) tbl))))
+
+;; Mirrors xa-mac-has-any-adt-p over raw match clauses.
+(def xae-smv-any-adt (cls tbl)
+  (cond
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (xae-smv-any-adt-pat (list (car (car cls))) tbl)) t)
+    (t (xae-smv-any-adt (cdr cls) tbl))))
+
+;; Mirrors xa-mac-adt-simple-fields-p: every field pattern is a plain variable or `_` (no literal or variant).
+(def xae-smv-simple-fields-p (pats tbl)
+  (cond
+    ((not (pairp pats)) t)
+    ((symbolp (car pats))
+     (let ((nm (string-downcase (str (car pats)))))
+       (if (or (equal nm "nil") (equal nm "t") (not (null (xae-smv-var tbl nm))))
+         nil
+         (xae-smv-simple-fields-p (cdr pats) tbl))))
+    (t nil)))
+
+;; Structural membership (`equal`) of a pattern among earlier unguarded arm patterns (xa-mac-adt-pat-in-list-p).
+(def xae-smv-member-p (p ps)
+  (cond
+    ((null ps) nil)
+    ((equal p (car ps)) t)
+    (t (xae-smv-member-p p (cdr ps)))))
+
+;; Field-count check shared by ADT arm validation: raises the compiler's "expects N fields" message on a mismatch.
+(def xae-smv-chk-arity ((hn str) v (got i64))
+  (if (fx= got (at v 1))
+    t
+    (xae-raise (cat "Match error: variant " hn " expects " (str (at v 1)) " fields, got " (str got)))))
+
+;; Mirrors xa-mac-adt-or-check2: validates the alternatives of a top-level ADT `or` arm (variant membership, field
+;; counts, duplicates against earlier arms) and returns #(seen seenpats owild).
+(def xae-smv-or-check (stk tname tbl hasg preseen seen seenpats owild)
+  (if (null stk)
+    (vec seen seenpats owild)
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null p) (and (symbolp p) (equal (string-downcase (str p)) "nil")))
+         (xae-raise "Match error: invalid nil pattern in data match"))
+        ((and (pairp p) (symbolp (car p)))
+         (let ((hn (string-downcase (str (car p))))
+               (fargs (cdr p)))
+           (cond
+             ((not (xae-proper-list-p fargs)) (xae-raise "Match error: invalid pattern list in data match"))
+             ((equal hn "or")
+              (if (null fargs)
+                (xae-raise "Match error: empty or-pattern in data match")
+                (xae-smv-or-check (append fargs rem) tname tbl hasg preseen seen seenpats owild)))
+             (t
+              (let ((v (xae-smv-var tbl hn)))
+                (cond
+                  ((null v) (xae-raise (cat "Match error: unknown variant " hn)))
+                  ((not (equal (at v 0) tname))
+                   (xae-raise (cat "Match error: variant " hn " does not belong to data type " tname)))
+                  ((not (xae-smv-chk-arity hn v (xae-proper-list-len-loop fargs 0))) nil)
+                  ((has preseen hn) (xae-raise (cat "Match error: duplicate pattern for variant " hn)))
+                  ((and (not hasg) (xae-smv-member-p p seenpats))
+                   (xae-raise (cat "Match error: duplicate pattern for variant " hn)))
+                  (t
+                   (xae-smv-or-check rem tname tbl hasg preseen
+                     (if (and (not hasg) (xae-smv-simple-fields-p fargs tbl)) (put seen hn t) seen)
+                     (if hasg seenpats (cons p seenpats)) owild))))))))
+        ((symbolp p)
+         (let* ((sn (string-downcase (str p)))
+                (v (if (equal sn "t") nil (xae-smv-var tbl sn))))
+           (cond
+             ((equal sn "t") (xae-smv-or-check rem tname tbl hasg preseen seen seenpats owild))
+             ((null v) (xae-smv-or-check rem tname tbl hasg preseen seen seenpats t))
+             ((not (equal (at v 0) tname))
+              (xae-raise (cat "Match error: variant " sn " does not belong to data type " tname)))
+             ((not (fx= (at v 1) 0))
+              (xae-raise (cat "Match error: variant " sn " expects " (str (at v 1)) " fields, got 0")))
+             ((has preseen sn) (xae-raise (cat "Match error: duplicate pattern for variant " sn)))
+             ((and (not hasg) (xae-smv-member-p p seenpats))
+              (xae-raise (cat "Match error: duplicate pattern for variant " sn)))
+             (t
+              (xae-smv-or-check rem tname tbl hasg preseen (if hasg seen (put seen sn t))
+                (if hasg seenpats (cons p seenpats)) owild)))))
+        (t (xae-raise "Match error: invalid pattern in data match"))))))
+
+;; Mirrors xa-mac-adt-validate-scls over clauses whose top-level `t`/`else` read as `_`: rejects `nil` patterns,
+;; unknown or foreign variants, wrong field counts, duplicate variant arms and arms after an unguarded wildcard, and
+;; returns #(seen haswild) for the exhaustiveness check.
+(def xae-smv-adt-validate (scls tname tbl seen seenpats haswild)
+  (cond
+    ((null scls) (vec seen haswild))
+    (haswild (xae-raise "Match error: unreachable arm after wildcard"))
+    (t
+     (let* ((sc (car scls))
+            (pat (at sc 0))
+            (hasg (at sc 1)))
+       (cond
+         ((or (null pat) (and (symbolp pat) (equal (string-downcase (str pat)) "nil")))
+          (xae-raise "Match error: invalid nil pattern in data match"))
+         ((and (pairp pat) (symbolp (car pat)))
+          (let ((hn (string-downcase (str (car pat))))
+                (fargs (cdr pat)))
+            (cond
+              ((not (xae-proper-list-p fargs)) (xae-raise "Match error: invalid pattern list in data match"))
+              ((equal hn "or")
+               (if (null fargs)
+                 (xae-raise "Match error: empty or-pattern in data match")
+                 (let ((ores (xae-smv-or-check fargs tname tbl hasg seen seen seenpats nil)))
+                   (xae-smv-adt-validate (cdr scls) tname tbl (at ores 0) (at ores 1)
+                     (if (and (not hasg) (at ores 2)) t haswild)))))
+              (t
+               (let ((v (xae-smv-var tbl hn)))
+                 (cond
+                   ((null v) (xae-raise (cat "Match error: unknown variant " hn)))
+                   ((not (equal (at v 0) tname))
+                    (xae-raise (cat "Match error: variant " hn " does not belong to data type " tname)))
+                   ((not (xae-smv-chk-arity hn v (xae-proper-list-len-loop fargs 0))) nil)
+                   ((has seen hn) (xae-raise (cat "Match error: duplicate pattern for variant " hn)))
+                   ((and (not hasg) (xae-smv-member-p pat seenpats))
+                    (xae-raise (cat "Match error: duplicate pattern for variant " hn)))
+                   (t
+                    (xae-smv-adt-validate (cdr scls) tname tbl
+                      (if (and (not hasg) (xae-smv-simple-fields-p fargs tbl)) (put seen hn t) seen)
+                      (if hasg seenpats (cons pat seenpats)) haswild))))))))
+         ((symbolp pat)
+          (let* ((sn (string-downcase (str pat)))
+                 (wild (or (equal sn "_") (equal sn "else") (equal sn "t")))
+                 (v (if wild nil (xae-smv-var tbl sn))))
+            (cond
+              ((null v) (xae-smv-adt-validate (cdr scls) tname tbl seen seenpats (if hasg haswild t)))
+              ((not (equal (at v 0) tname))
+               (xae-raise (cat "Match error: variant " sn " does not belong to data type " tname)))
+              ((not (fx= (at v 1) 0))
+               (xae-raise (cat "Match error: variant " sn " expects " (str (at v 1)) " fields, got 0")))
+              ((has seen sn) (xae-raise (cat "Match error: duplicate pattern for variant " sn)))
+              ((and (not hasg) (xae-smv-member-p pat seenpats))
+               (xae-raise (cat "Match error: duplicate pattern for variant " sn)))
+              (t
+               (xae-smv-adt-validate (cdr scls) tname tbl (if hasg seen (put seen sn t))
+                 (if hasg seenpats (cons pat seenpats)) haswild)))))
+         (t (xae-raise "Match error: invalid pattern in data match")))))))
+
+;; Mirrors xa-mac-adt-collect-sub-or for one variant: the field-pattern lists of the matching `or` alternatives.
+(def xae-smv-sub-or (alts (vn str) acc)
+  (if (pairp alts)
+    (let ((p (car alts)))
+      (cond
+        ((and (pairp p) (symbolp (car p)) (equal (string-downcase (str (car p))) "or"))
+         (xae-smv-sub-or (append (cdr p) (cdr alts)) vn acc))
+        ((and (pairp p) (symbolp (car p)) (equal (string-downcase (str (car p))) vn))
+         (xae-smv-sub-or (cdr alts) vn (cons (cdr p) acc)))
+        ((and (symbolp p) (equal (string-downcase (str p)) vn)) (xae-smv-sub-or (cdr alts) vn (cons nil acc)))
+        (t (xae-smv-sub-or (cdr alts) vn acc))))
+    acc))
+
+;; Mirrors xa-mac-adt-ung-vrows: the field-pattern rows of the unguarded arms naming variant `vn` (in any order).
+(def xae-smv-ung-rows (scls (vn str) acc)
+  (if (null scls)
+    acc
+    (let ((pat (at (car scls) 0)))
+      (xae-smv-ung-rows (cdr scls) vn
+        (cond
+          ((at (car scls) 1) acc)
+          ((and (pairp pat) (symbolp (car pat)))
+           (let ((hn (string-downcase (str (car pat)))))
+             (cond
+               ((equal hn "or") (xae-smv-sub-or (cdr pat) vn acc))
+               ((equal hn vn) (cons (cdr pat) acc))
+               (t acc))))
+          ((and (symbolp pat) (equal (string-downcase (str pat)) vn)) (cons nil acc))
+          (t acc))))))
+
+;; Mirrors xa-mac-mat-targ-for: the type argument bound to ADT type parameter `s` (0 when unknown), else `rt`.
+(def xae-smv-targ-for ((s str) rt tps targs)
+  (cond
+    ((not (pairp tps)) rt)
+    ((equal s (car tps)) (if (pairp targs) (car targs) 0))
+    (t (xae-smv-targ-for s rt (cdr tps) (if (pairp targs) (cdr targs) nil)))))
+
+;; Mirrors xa-mac-mat-subst-eval: substitutes an ADT's type parameters in a raw field type (heads are kept).
+(def xae-smv-subst (rt tps targs)
+  (cond
+    ((and (symbolp rt) (not (null rt))) (xae-smv-targ-for (string-downcase (str rt)) rt tps targs))
+    ((and (pairp rt) (pairp (cdr rt)) (xae-proper-list-p rt)) (cons (car rt) (xae-smv-domains (cdr rt) tps targs)))
+    (t rt)))
+
+;; Mirrors xa-mac-mat-field-domains for source declarations: raw field types instantiated with type arguments.
+(def xae-smv-domains (raws tps targs)
+  (if (pairp raws)
+    (cons (xae-smv-subst (car raws) tps targs) (xae-smv-domains (cdr raws) tps targs))
+    nil))
+
+;; Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
+;; (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+;; a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
+(def xae-smv-resolve (rt tbl fntps)
+  (cond
+    ((null rt) nil)
+    ((symbolp rt)
+     (let ((s (string-downcase (str rt))))
+       (if (or (and (has (get tbl " tp") s) (not (equal (get tbl (cat "n:" s)) 0))) (has fntps s))
+         nil
+         (let ((d (get tbl (cat "d:" s)))) (if (null d) nil (cons d nil))))))
+    ((and (pairp rt) (symbolp (car rt)) (not (null (car rt))) (xae-proper-list-p rt))
+     (let ((d (get tbl (cat "d:" (string-downcase (str (car rt)))))))
+       (if (null d) nil (cons d (cdr rt)))))
+    (t nil)))
+
+;; Mirrors xa-mac-mat-is-wild-p: `_` and binder symbols are wildcards; `nil`, `t`, literals and variants are not.
+(def xae-smv-wild-p (p tbl) -> bool
+  (if (symbolp p)
+    (let ((sn (string-downcase (str p))))
+      (cond
+        ((equal sn "_") t)
+        ((or (equal sn "nil") (equal sn "t")) nil)
+        (t (null (xae-smv-var tbl sn)))))
+    nil))
+
+;; Tests whether some matrix row holds only wildcards (xa-mac-mat-any-wild-row-p).
+(def xae-smv-wild-row-p (rows tbl)
+  (cond
+    ((null rows) nil)
+    ((xae-smv-all-wild-p (car rows) tbl) t)
+    (t (xae-smv-wild-row-p (cdr rows) tbl))))
+
+;; Tests whether every cell of a matrix row is a wildcard (xa-mac-mat-row-wild-p).
+(def xae-smv-all-wild-p (row tbl)
+  (cond
+    ((not (pairp row)) t)
+    ((xae-smv-wild-p (car row) tbl) (xae-smv-all-wild-p (cdr row) tbl))
+    (t nil)))
+
+;; Builds `n` wildcard cells (xa-mac-mat-mk-wilds).
+(def xae-smv-wilds ((n i64) acc)
+  (if (fx<= n 0) acc (xae-smv-wilds (fx- n 1) (cons '_ acc))))
+
+;; Mirrors xa-mac-mat-replace-col: replaces column `c` of a row with the spliced list `sub`.
+(def xae-smv-replace-col (row (c i64) sub acc)
+  (cond
+    ((not (pairp row)) (reverse acc))
+    ((fx= c 0) (xae-smv-replace-col (cdr row) (fx- c 1) sub (xae-rev-onto sub acc)))
+    (t (xae-smv-replace-col (cdr row) (fx- c 1) sub (cons (car row) acc)))))
+
+;; Mirrors xa-mac-mat-flat-ors: nested `or` cells flattened into one alternative list.
+(def xae-smv-flat-ors (stk acc)
+  (cond
+    ((null stk) (reverse acc))
+    ((and (pairp (car stk)) (symbolp (car (car stk))) (equal (string-downcase (str (car (car stk)))) "or"))
+     (xae-smv-flat-ors (append (cdr (car stk)) (cdr stk)) acc))
+    (t (xae-smv-flat-ors (cdr stk) (cons (car stk) acc)))))
+
+;; Mirrors xa-mac-mat-expand-col-rows: one row per `or` alternative in column `c`.
+(def xae-smv-expand-rows (rows (c i64) acc)
+  (if (null rows)
+    (reverse acc)
+    (let ((pc (nth c (car rows))))
+      (if (and (pairp pc) (symbolp (car pc)) (equal (string-downcase (str (car pc))) "or"))
+        (xae-smv-expand-rows (cdr rows) c (xae-smv-expand-alts (car rows) c (xae-smv-flat-ors (cdr pc) nil) acc))
+        (xae-smv-expand-rows (cdr rows) c (cons (car rows) acc))))))
+
+;; Pushes one copy of `row` per alternative placed in column `c` (xa-mac-mat-expand-col-alts).
+(def xae-smv-expand-alts (row (c i64) alts acc)
+  (if (null alts)
+    acc
+    (xae-smv-expand-alts row c (cdr alts) (cons (xae-smv-replace-col row c (list (car alts)) nil) acc))))
+
+;; Mirrors xa-mac-mat-find-col: the leftmost column holding a non-wildcard cell, or -1.
+(def xae-smv-find-col (rows (c i64) (ncols i64) tbl)
+  (cond
+    ((fx>= c ncols) -1)
+    ((xae-smv-col-nonwild-p rows c tbl) c)
+    (t (xae-smv-find-col rows (fx+ c 1) ncols tbl))))
+
+;; Tests whether column `c` holds a non-wildcard cell in some row (xa-mac-mat-col-has-nonwild-p).
+(def xae-smv-col-nonwild-p (rows (c i64) tbl)
+  (cond
+    ((null rows) nil)
+    ((xae-smv-wild-p (nth c (car rows)) tbl) (xae-smv-col-nonwild-p (cdr rows) c tbl))
+    (t t)))
+
+;; Mirrors xa-mac-mat-spec-rows: specializes column `c` on variant `vname` of arity `varity`; a nil `vname` keeps
+;; only the wildcard rows (the default matrix of an open domain).
+(def xae-smv-spec-rows (rows (c i64) vname (varity i64) tbl acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((row (car rows))
+           (pc (nth c row)))
+      (cond
+        ((xae-smv-wild-p pc tbl)
+         (xae-smv-spec-rows (cdr rows) c vname varity tbl
+           (cons (xae-smv-replace-col row c (xae-smv-wilds varity nil) nil) acc)))
+        ((and vname (pairp pc) (symbolp (car pc)) (equal (string-downcase (str (car pc))) vname)
+              (fx= (xae-proper-list-len-loop (cdr pc) 0) varity))
+         (xae-smv-spec-rows (cdr rows) c vname varity tbl (cons (xae-smv-replace-col row c (cdr pc) nil) acc)))
+        ((and vname (symbolp pc) (equal (string-downcase (str pc)) vname) (fx= varity 0))
+         (xae-smv-spec-rows (cdr rows) c vname varity tbl (cons (xae-smv-replace-col row c nil nil) acc)))
+        (t (xae-smv-spec-rows (cdr rows) c vname varity tbl acc))))))
+
+;; Mirrors xa-mac-mat-push-vmeta: one specialized sub-problem per constructor of the resolved column ADT.
+(def xae-smv-push-vars (vs drec targs rows types (c i64) tbl work)
+  (if (pairp vs)
+    (let* ((fields (xae-smv-domains (at (car vs) 2) (at drec 2) targs))
+           (srows (xae-smv-spec-rows rows c (at (car vs) 0) (xae-proper-list-len-loop fields 0) tbl nil)))
+      (xae-smv-push-vars (cdr vs) drec targs rows types c tbl
+        (cons (cons srows (xae-smv-replace-col types c fields nil)) work)))
+    work))
+
+;; Mirrors xa-mac-mat-exhaust-loop: proves coverage of declared field domains over a pattern-matrix worklist.
+(def xae-smv-exhaust (work tbl fntps)
+  (if (null work)
+    t
+    (let ((rows (car (car work)))
+          (types (cdr (car work)))
+          (rem (cdr work)))
+      (cond
+        ((null rows) nil)
+        ((xae-smv-wild-row-p rows tbl) (xae-smv-exhaust rem tbl fntps))
+        (t
+         (let* ((c (xae-smv-find-col rows 0 (xae-proper-list-len-loop types 0) tbl))
+                (erows (xae-smv-expand-rows rows c nil))
+                (dr (xae-smv-resolve (nth c types) tbl fntps)))
+           (if dr
+             (xae-smv-exhaust (xae-smv-push-vars (at (car dr) 1) (car dr) (cdr dr) erows types c tbl rem) tbl fntps)
+             (xae-smv-exhaust
+               (cons (cons (xae-smv-spec-rows erows c nil 0 tbl nil) (xae-smv-replace-col types c nil nil)) rem)
+               tbl fntps))))))))
+
+;; Mirrors xa-mac-adt-check-exhaust: every variant of the matched ADT is covered by a simple unguarded arm or by a
+;; matrix proof over its field domains instantiated with the scrutinee's type arguments.
+(def xae-smv-check-exhaust (vs seen (tname str) scls targs drec tbl fntps)
+  (cond
+    ((not (pairp vs)) t)
+    ((has seen (at (car vs) 0)) (xae-smv-check-exhaust (cdr vs) seen tname scls targs drec tbl fntps))
+    (t
+     (let* ((vn (at (car vs) 0))
+            (rows (xae-smv-ung-rows scls vn nil)))
+       (if (and (not (null rows))
+                (xae-smv-exhaust (list (cons rows (xae-smv-domains (at (car vs) 2) (at drec 2) targs))) tbl fntps))
+         (xae-smv-check-exhaust (cdr vs) seen tname scls targs drec tbl fntps)
+         (xae-raise (cat "Non-exhaustive match on " tname ": missing variant " vn)))))))
+
+;; Mirrors the error behavior of xa-mac-pt-eval: walks a pattern as the compiler lowers it, rejecting a non-symbol
+;; head, a `cons` without exactly 2 parts, an unknown head and wrong struct or variant field counts.
+(def xae-smv-pt-chk (pat allow-adt tbl)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) t)
+    ((symbolp pat)
+     (let* ((nm (string-downcase (str pat)))
+            (v (if (or (not allow-adt) (equal nm "nil") (equal nm "t")) nil (xae-smv-var tbl nm))))
+       (if (or (null v) (fx= (at v 1) 0))
+         t
+         (xae-raise (cat "Match error: variant " nm " expects " (str (at v 1)) " fields, got 0")))))
+    ((not (pairp pat)) t)
+    ((not (symbolp (car pat))) (xae-raise "match: invalid pattern"))
+    (t
+     (let ((hn (string-downcase (str (car pat))))
+           (args (cdr pat)))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) t)
+         ((equal hn "record") (xae-t18-smv-pt-chk-rec pat allow-adt tbl nil))
+         ((equal hn ":") (xae-t18-smv-pt-chk-ty pat allow-adt tbl nil))
+         ((or (equal hn "list") (equal hn "vec")) (xae-smv-pt-chk-list args allow-adt tbl))
+         ((equal hn "or") (xae-t18-smv-pt-chk-or-list args allow-adt tbl t))
+         ((equal hn "cons")
+          (if (fx= (xae-proper-list-len-loop args 0) 2)
+            (xae-smv-pt-chk-list args allow-adt tbl)
+            (xae-raise "match: cons pattern expects 2 args")))
+         ((not (null (get tbl (cat "s:" hn))))
+          (if (fx= (xae-proper-list-len-loop args 0) (get tbl (cat "s:" hn)))
+            (xae-smv-pt-chk-list args allow-adt tbl)
+            (xae-raise (cat "match: wrong arity for struct " hn))))
+         (t
+          (let ((v (xae-smv-var tbl hn)))
+            (if (null v)
+              (xae-raise (cat "match: unknown pattern head: " hn))
+              (progn
+                (xae-smv-chk-arity hn v (xae-proper-list-len-loop args 0))
+                (xae-smv-pt-chk-list args allow-adt tbl))))))))))
+
+;; Applies xae-smv-pt-chk to each subpattern in order.
+(def xae-smv-pt-chk-list (xs allow-adt tbl)
+  (if (pairp xs)
+    (progn
+      (xae-smv-pt-chk (car xs) allow-adt tbl)
+      (xae-smv-pt-chk-list (cdr xs) allow-adt tbl))
+    t))
+
+;; Mirrors xa-mac-pat-has-or-vars-p: does some `or` subpattern bind variables (its arm then lowers per disjunct)?
+(def xae-smv-has-or-vars (stk allow-adt tbl)
+  (cond
+    ((null stk) nil)
+    ((or (not (pairp (car stk))) (not (symbolp (car (car stk))))) (xae-smv-has-or-vars (cdr stk) allow-adt tbl))
+    (t
+     (let* ((p (car stk))
+            (hn (string-downcase (str (car p)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-has-or-vars (cdr stk) allow-adt tbl))
+         ((equal hn ":")
+          (xae-smv-has-or-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-has-or-vars (xae-rev-onto (cdr it) (cdr stk)) allow-adt tbl)))
+         ((equal hn "or")
+          (if (fx> (len (xae-smv-flat-vars (list p) allow-adt tbl (map))) 0)
+            t
+            (xae-smv-has-or-vars (cdr stk) allow-adt tbl)))
+         (t (xae-smv-has-or-vars (xae-rev-onto (cdr p) (cdr stk)) allow-adt tbl)))))))
+
+;; Mirrors xa-mac-pat-find-or: the one-step expansion of the leftmost `or` subpattern (nil when there is none).
+(def xae-smv-find-or (cur ctx)
+  (if (pairp cur)
+    (let ((hd (car cur)))
+      (cond
+        ((and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
+         (xae-smv-find-or-cont cur ctx))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) ":")) (xae-t18-smv-find-or-ty cur ctx))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "record")) (xae-t18-smv-find-or-rec cur ctx))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "or")) (xae-smv-plug-alts (cdr cur) ctx nil))
+        (t (xae-smv-find-or (car cur) (cons (cons nil (cdr cur)) ctx)))))
+    (xae-smv-find-or-cont cur ctx)))
+
+;; Continuation of xae-smv-find-or across sibling elements and enclosing zipper frames (xa-mac-pat-find-or-cont).
+(def xae-smv-find-or-cont (val ctx)
+  (if (null ctx)
+    nil
+    (let ((ndone (cons val (car (car ctx))))
+          (todo (cdr (car ctx))))
+      (if (pairp todo)
+        (xae-smv-find-or (car todo) (cons (cons ndone (cdr todo)) (cdr ctx)))
+        (xae-smv-find-or-cont (reverse ndone) (cdr ctx))))))
+
+;; Plugs each `or` alternative back into its zipper context (xa-mac-pat-plug-or-alts).
+(def xae-smv-plug-alts (alts ctx acc)
+  (if (pairp alts)
+    (xae-smv-plug-alts (cdr alts) ctx (cons (xae-smv-plug (car alts) ctx) acc))
+    (reverse acc)))
+
+;; Rebuilds a pattern around a replacement subpattern through its zipper frames (xa-mac-pat-plug-ctx).
+(def xae-smv-plug (val ctx)
+  (if (null ctx)
+    val
+    (xae-smv-plug (xae-rev-onto (car (car ctx)) (cons val (cdr (car ctx)))) (cdr ctx))))
+
+;; Mirrors xa-mac-pat-dist-ors: distributes nested `or` patterns into disjuncts, rejecting more than 128 branches.
+(def xae-smv-dist-ors (todo done (cnt i64))
+  (if (null todo)
+    (reverse done)
+    (let ((ex (xae-smv-find-or (car todo) nil)))
+      (if (null ex)
+        (xae-smv-dist-ors (cdr todo) (cons (car todo) done) cnt)
+        (let ((nc (fx+ cnt (xae-proper-list-len-loop ex 0))))
+          (if (fx> nc 128)
+            (xae-raise "Match error: or-pattern expansion exceeds 128 branches")
+            (xae-smv-dist-ors (append ex (cdr todo)) done nc)))))))
+
+;; Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
+;; into disjuncts lowered last-first, any other pattern is lowered as is.
+(def xae-smv-arm-chk (pat allow-adt tbl)
+  (progn
+    (xae-t18-chk-no-dflt-in-or pat nil)
+    (if (xae-smv-has-or-vars (list pat) allow-adt tbl)
+      (xae-smv-pt-chk-list (reverse (xae-smv-dist-ors (list pat) nil 0)) allow-adt tbl)
+      (xae-smv-pt-chk pat allow-adt tbl))))
+
+;; Lowers the split arms in the compiler's order (xa-mac-match-scls-loop folds them from the last one).
+(def xae-smv-arms-chk (rscls allow-adt tbl)
+  (if (null rscls)
+    t
+    (progn
+      (xae-smv-arm-chk (at (car rscls) 0) allow-adt tbl)
+      (xae-smv-arms-chk (cdr rscls) allow-adt tbl))))
+
+;; Rewrites top-level `t`/`else` arm patterns of an ADT match to `_` (xa-mac-adt-norm-scls).
+(def xae-smv-norm-adt (scls acc)
+  (if (null scls)
+    (reverse acc)
+    (let* ((sc (car scls))
+           (pat (at sc 0))
+           (low (if (symbolp pat) (string-downcase (str pat)) "")))
+      (xae-smv-norm-adt (cdr scls)
+        (cons (vec (if (or (equal low "t") (equal low "else")) '_ pat) (at sc 1) (at sc 2) (at sc 3)) acc)))))
+
+;; Mirrors xa-mac-scrut-targs: the declared type arguments of a scrutinee naming a typed, never-rebound parameter
+;; whose (alias-pass) type is the matched ADT, else nil (type-parameter fields then stay open domains).
+(def xae-smv-scrut-targs (scrut (tname str) mtp)
+  (if (and (symbolp scrut) (not (null scrut)) (not (null mtp)))
+    (let ((rt (get mtp (string-downcase (str scrut)))))
+      (if (and (pairp rt) (symbolp (car rt)) (not (null (car rt))) (equal (string-downcase (str (car rt))) tname))
+        (cdr rt)
+        nil))
+    nil))
+
+;; Checks the subpatterns of a validated ADT match arm (variant heads are already validated against the ADT, not structs).
+(def xae-smv-adt-pat-chk (pat tbl)
+  (cond
+    ((not (pairp pat)) t)
+    ((not (symbolp (car pat))) (xae-raise "match: invalid pattern"))
+    ((equal (string-downcase (str (car pat))) "or")
+     (xae-smv-adt-pat-chk-list (cdr pat) tbl))
+    (t (xae-smv-pt-chk-list (cdr pat) t tbl))))
+
+;; Applies xae-smv-adt-pat-chk to every disjunct of a top-level ADT `or` pattern.
+(def xae-smv-adt-pat-chk-list (pats tbl)
+  (if (pairp pats)
+    (progn
+      (xae-smv-adt-pat-chk (car pats) tbl)
+      (xae-smv-adt-pat-chk-list (cdr pats) tbl))
+    t))
+
+;; Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
+(def xae-smv-adt-arm-chk (pat tbl)
+  (if (xae-smv-has-or-vars (list pat) t tbl)
+    (xae-smv-adt-pat-chk-list (reverse (xae-smv-dist-ors (list pat) nil 0)) tbl)
+    (xae-smv-adt-pat-chk pat tbl)))
+
+;; Lowers the validated arms of an ADT match in the compiler's last-first order without letting same-name structs shadow variants.
+(def xae-smv-adt-arms-chk (rscls tbl)
+  (if (null rscls)
+    t
+    (progn
+      (xae-smv-adt-arm-chk (at (car rscls) 0) tbl)
+      (xae-smv-adt-arms-chk (cdr rscls) tbl))))
+
+;; Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
+;; shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
+(def xae-smv-match (scrut cls ctx)
+  (let* ((tbl (put (at ctx 0) " fntps" (at ctx 1)))
+         (scls0 (xae-smv-split-all cls nil))
+         (is-typed (xae-t18-smv-typed-match-p scls0 tbl))
+         (drec (if is-typed nil (xae-smv-detect cls tbl)))
+         (allow-adt (or (not (null drec)) (xae-smv-any-adt cls tbl)))
+         (_d (xae-smv-check-dups scls0 allow-adt tbl)))
+    (if (null drec)
+      (xae-smv-arms-chk (reverse scls0) allow-adt tbl)
+      (let* ((tname (at drec 0))
+             (scls (xae-smv-norm-adt scls0 nil))
+             (vr (xae-smv-adt-validate scls tname tbl (map) nil nil))
+             (_e (if (at vr 1)
+                   t
+                   (xae-smv-check-exhaust (at drec 1) (at vr 0) tname scls
+                     (xae-smv-scrut-targs scrut tname (at ctx 2)) drec tbl (at ctx 1)))))
+        (xae-smv-adt-arms-chk (reverse scls) tbl)))))
+
+;; Mirrors xa-mac-parse-recv-raw: #(clauses has-after after-spec) of a recv-match (clauses #(pat hasg guard body),
+;; after-spec (timeout-expr . body)), raising its syntax errors.
+(def xae-smv-parse-recv (cls seen-after pcls after)
+  (cond
+    ((null cls)
+     (if (and (null pcls) (not seen-after))
+       (xae-raise "recv-match: expected at least one clause")
+       (vec (reverse pcls) seen-after after)))
+    ((not (pairp cls)) (xae-raise "Malformed recv-match: improper argument list"))
+    ((or (not (pairp (car cls))) (not (xae-proper-list-p (car cls)))) (xae-raise "recv-match: invalid clause"))
+    (seen-after (xae-raise "recv-match: :after clause must be last"))
+    (t
+     (let* ((cl (car cls))
+            (c0 (car cl))
+            (crest (cdr cl)))
+       (cond
+         ((and (symbolp c0) (equal (string-downcase (str c0)) ":after"))
+          (xae-raise "recv-match: :after clause must be ((:after timeout-ms) body...)"))
+         ((and (pairp c0) (symbolp (car c0)) (equal (string-downcase (str (car c0))) ":after"))
+          (if (or (not (pairp (cdr c0))) (not (null (cddr c0))))
+            (xae-raise "recv-match: :after expects 1 timeout expression")
+            (xae-smv-parse-recv (cdr cls) t pcls (cons (cadr c0) crest))))
+         ((and (pairp crest) (symbolp (car crest)) (equal (string-downcase (str (car crest))) ":when"))
+          (if (pairp (cdr crest))
+            (xae-smv-parse-recv (cdr cls) nil (cons (vec (xae-norm-top-pat c0 nil) t (cadr crest) (cddr crest)) pcls)
+              after)
+            (xae-raise "recv-match: :when expects guard expression")))
+         (t (xae-smv-parse-recv (cdr cls) nil (cons (vec (xae-norm-top-pat c0 nil) nil t crest) pcls) after)))))))
+
+;; Mirrors xa-mac-adt-detect-recv: the ADT named by the first recv-match clause whose top-level pattern is a variant.
+(def xae-smv-detect-recv (pcls tbl)
+  (if (null pcls)
+    nil
+    (let ((hit (xae-smv-detect-pat (list (at (car pcls) 0)) tbl)))
+      (if (null hit) (xae-smv-detect-recv (cdr pcls) tbl) hit))))
+
+;; Mirrors xa-mac-has-any-adt-recv: checks whether any parsed recv-match clause mentions an ADT variant at any depth.
+(def xae-smv-any-adt-recv (pcls tbl)
+  (cond
+    ((null pcls) nil)
+    ((xae-smv-any-adt-pat (list (at (car pcls) 0)) tbl) t)
+    (t (xae-smv-any-adt-recv (cdr pcls) tbl))))
+
+;; Mirrors the per-clause checks of xa-mac-expand-recv-match from the last clause: binder rules, then pattern lowering
+;; (unmatched messages stay queued, so there is no exhaustiveness check).
+(def xae-smv-recv-loop (rcls allow-adt tbl)
+  (if (null rcls)
+    t
+    (let* ((pat (at (car rcls) 0))
+           (_d (xae-smv-dup-loop (list pat) (map) nil allow-adt tbl 1 0 0))
+           (_o (xae-smv-check-or-vars pat allow-adt tbl))
+           (_p (xae-smv-arm-chk pat allow-adt tbl)))
+      (xae-smv-recv-loop (cdr rcls) allow-adt tbl))))
+
+;; Mirrors the shape check of xa-mac-rw-bnd-type-in: a typed let binder `(name T)` needs a symbol name and one type.
+(def xae-smv-chk-bnd (b)
+  (if (and (pairp b) (pairp (car b)))
+    (let ((lhs (car b)))
+      (if (or (not (symbolp (car lhs))) (not (pairp (cdr lhs))) (not (null (cddr lhs))))
+        (xae-raise "Invalid typed binding in let/let*")
+        t))
+    t))
+
+;; Walks one expression in the compiler macro pass's order: every match/recv-match is validated after its scrutinee,
+;; guards and bodies, typed let binders before their initializers; quoted data and quasiquote templates are skipped.
+(def xae-smv-walk (e ctx)
+  (if (not (pairp e))
+    t
+    (let ((args (cdr e)))
+      (if (not (symbolp (car e)))
+        (xae-smv-walk-list e ctx)
+        (let ((hn (string-downcase (str (car e)))))
+          (cond
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) t)
+            ((equal hn "pack-dyn") (if (and (pairp args) (pairp (cdr args))) (xae-smv-walk (cadr args) ctx) t))
+            ((or (equal hn "let") (equal hn "let*"))
+             (if (pairp args) (progn (xae-smv-walk-bnds (car args) ctx) (xae-smv-walk-list (cdr args) ctx)) t))
+            ((equal hn "par-let")
+             (if (pairp args)
+               (progn
+                 (xae-smv-chk-bnds (car args))
+                 (xae-smv-walk-bnd-inits (car args) ctx)
+                 (xae-smv-walk-list (cdr args) ctx))
+               t))
+            ((equal hn "quasiquote") (if (pairp args) (xae-smv-walk-qq (car args) 0 ctx) t))
+            ((equal hn "cond") (xae-smv-walk-cond args ctx))
+            ((equal hn "lambda") (xae-smv-walk-list (xae-smv-lambda-body args) ctx))
+            ((or (equal hn "mv-let") (equal hn "bind") (equal hn "__xa_setq"))
+             (if (pairp args) (xae-smv-walk-list (cdr args) ctx) t))
+            ((equal hn "case")
+             (if (pairp args) (progn (xae-smv-walk (car args) ctx) (xae-smv-walk-bodies (cdr args) ctx)) t))
+            ((equal hn "match")
+             (if (pairp args)
+               (progn
+                 (xae-smv-walk (car args) ctx)
+                 (xae-t18-walk-cls-dflts (cdr args) (lambda (x) (xae-smv-walk x ctx)))
+                 (xae-smv-walk-bodies (cdr args) ctx)
+                 (xae-smv-match (car args) (cdr args) ctx))
+               t))
+            ((equal hn "recv-match")
+             (let ((pr (xae-smv-parse-recv args nil nil nil))
+                   (rtbl (put (at ctx 0) " fntps" (at ctx 1))))
+               (progn
+                 (xae-t18-walk-cls-dflts args (lambda (x) (xae-smv-walk x ctx)))
+                 (xae-smv-walk-recv-bodies (at pr 0) ctx)
+                 (xae-smv-walk-list (at pr 2) ctx)
+                 (xae-smv-recv-loop (reverse (at pr 0))
+                   (or (not (null (xae-smv-detect-recv (at pr 0) rtbl))) (xae-smv-any-adt-recv (at pr 0) rtbl))
+                   rtbl))))
+            ((or (equal hn "if-some") (equal hn "when-some"))
+             (xae-t18-smv-walk-some hn args ctx))
+            ((or (equal hn "if-match") (equal hn "when-match"))
+             (xae-t18-smv-walk-ifmatch hn args ctx))
+            (t (xae-smv-walk-list args ctx))))))))
+
+;; Walks every element of a list as an expression.
+(def xae-smv-walk-list (xs ctx)
+  (if (pairp xs)
+    (progn
+      (xae-smv-walk (car xs) ctx)
+      (xae-smv-walk-list (cdr xs) ctx))
+    t))
+
+;; Walks `cond` clauses, each clause's test and body being expressions (xa-mac-rw-cond).
+(def xae-smv-walk-cond (cls ctx)
+  (if (pairp cls)
+    (progn
+      (if (pairp (car cls)) (xae-smv-walk-list (car cls) ctx) (xae-smv-walk (car cls) ctx))
+      (xae-smv-walk-cond (cdr cls) ctx))
+    t))
+
+;; Walks the bodies of case/match clauses (guards included), leaving keys and patterns alone (xa-mac-rw-clauses).
+(def xae-smv-walk-bodies (cls ctx)
+  (if (pairp cls)
+    (progn
+      (if (pairp (car cls)) (xae-smv-walk-list (cdr (car cls)) ctx) t)
+      (xae-smv-walk-bodies (cdr cls) ctx))
+    t))
+
+;; Walks the guards and bodies of parsed recv-match clauses.
+(def xae-smv-walk-recv-bodies (pcls ctx)
+  (if (null pcls)
+    t
+    (progn
+      (xae-smv-walk (at (car pcls) 2) ctx)
+      (xae-smv-walk-list (at (car pcls) 3) ctx)
+      (xae-smv-walk-recv-bodies (cdr pcls) ctx))))
+
+;; Mirrors xa-mac-rw-let: checks each typed binder, then walks its initializer, binding by binding.
+(def xae-smv-walk-bnds (bnds ctx)
+  (if (pairp bnds)
+    (progn
+      (xae-smv-chk-bnd (car bnds))
+      (if (and (pairp (car bnds)) (pairp (cdr (car bnds)))) (xae-smv-walk (cadr (car bnds)) ctx) t)
+      (xae-smv-walk-bnds (cdr bnds) ctx))
+    t))
+
+;; Checks every typed binder of a binding list (par-let validates all of them before its initializers).
+(def xae-smv-chk-bnds (bnds)
+  (if (pairp bnds)
+    (progn
+      (xae-smv-chk-bnd (car bnds))
+      (xae-smv-chk-bnds (cdr bnds)))
+    t))
+
+;; Walks the initializers of a binding list.
+(def xae-smv-walk-bnd-inits (bnds ctx)
+  (if (pairp bnds)
+    (progn
+      (if (and (pairp (car bnds)) (pairp (cdr (car bnds)))) (xae-smv-walk (cadr (car bnds)) ctx) t)
+      (xae-smv-walk-bnd-inits (cdr bnds) ctx))
+    t))
+
+;; Walks elements of a quasiquoted vector literal `#(...)` to validate depth-0 unquote holes.
+(def xae-smv-walk-qq-vec (v (i i64) (n i64) (depth i64) ctx)
+  (if (fx>= i n)
+    t
+    (progn
+      (xae-smv-walk-qq (at v i) depth ctx)
+      (xae-smv-walk-qq-vec v (fx+ i 1) n depth ctx))))
+
+;; Walks the depth-0 unquote holes of a quasiquote template (lists and vector literals; the template itself is data).
+(def xae-smv-walk-qq (e (depth i64) ctx)
+  (cond
+    ((vecp e) (xae-smv-walk-qq-vec e 0 (len e) depth ctx))
+    ((not (pairp e)) t)
+    ((and (symbolp (car e)) (pairp (cdr e)) (null (cddr e))
+          (or (equal (string-downcase (str (car e))) "unquote") (equal (string-downcase (str (car e))) "unquote-splicing")))
+     (if (fx= depth 0) (xae-smv-walk (cadr e) ctx) (xae-smv-walk-qq (cadr e) (fx- depth 1) ctx)))
+    ((and (symbolp (car e)) (pairp (cdr e)) (null (cddr e)) (equal (string-downcase (str (car e))) "quasiquote"))
+     (xae-smv-walk-qq (cadr e) (fx+ depth 1) ctx))
+    (t
+     (progn
+       (xae-smv-walk-qq (car e) depth ctx)
+       (xae-smv-walk-qq (cdr e) depth ctx)))))
+
+;; The body of a `lambda` after its parameter list and optional `-> T` (xa-parse-lambda-hdr).
+(def xae-smv-lambda-body (args)
+  (if (pairp args)
+    (let ((rest (cdr args)))
+      (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)) (pairp (cddr rest)))
+        (cddr rest)
+        rest))
+    nil))
+
+;; Mirrors xa-mac-body-binders: every name a definition body may rebind (let/lambda/bind binders, nested definition
+;; names and parameters, setq/defvar targets, and every symbol of a match/recv-match pattern).
+(def xae-smv-binders (stk acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk))) (xae-smv-binders (cdr stk) acc))
+    (t
+     (let* ((e (car stk))
+            (args (cdr e))
+            (hn (if (and (symbolp (car e)) (not (null (car e)))) (string-downcase (str (car e))) "")))
+       (if (or (equal hn "quote") (equal hn "__xa_vec_lit"))
+         (xae-smv-binders (cdr stk) acc)
+         (xae-smv-binders (xae-smv-push-any e (cdr stk))
+           (cond
+             ((not (pairp args)) acc)
+             ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-smv-bnd-names (car args) acc))
+             ((or (equal hn "lambda") (equal hn "mv-let") (equal hn "bind")) (xae-smv-param-names (car args) acc))
+             ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
+              (xae-smv-param-names (if (pairp (cdr args)) (cadr args) nil) (xae-smv-param-names (list (car args)) acc)))
+             ((or (equal hn "setq") (equal hn "defvar")) (xae-smv-param-names (list (car args)) acc))
+             ((equal hn "match") (xae-smv-cls-pat-syms (cdr args) acc))
+             ((equal hn "recv-match") (xae-smv-cls-pat-syms args acc))
+             ((or (equal hn "if-some") (equal hn "when-some")) (xae-t18-smv-some-binders args acc))
+             ((or (equal hn "if-match") (equal hn "when-match")) (xae-smv-pat-syms (list (car args)) acc))
+             (t acc))))))))
+
+;; Pushes every element of a list, an improper tail included, onto a worklist (xa-mod-push-any).
+(def xae-smv-push-any (xs stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xae-smv-push-any (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; Adds the names a parameter list binds (bare symbols, `(name T ...)` entries, a dotted rest name) to a set.
+(def xae-smv-param-names (ps acc)
+  (cond
+    ((pairp ps)
+     (let ((p (car ps)))
+       (xae-smv-param-names (cdr ps)
+         (cond
+           ((and (symbolp p) (not (null p))) (put acc (string-downcase (str p)) t))
+           ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (put acc (string-downcase (str (car p))) t))
+           (t acc)))))
+    ((and (symbolp ps) (not (null ps))) (put acc (string-downcase (str ps)) t))
+    (t acc)))
+
+;; Adds the binder names of a let/let*/par-let binding list (plain or typed binders) to a set.
+(def xae-smv-bnd-names (bnds acc)
+  (if (pairp bnds)
+    (let* ((b (car bnds))
+           (v (cond
+                ((symbolp b) b)
+                ((pairp b) (if (pairp (car b)) (car (car b)) (car b)))
+                (t nil))))
+      (xae-smv-bnd-names (cdr bnds) (if (and (symbolp v) (not (null v))) (put acc (string-downcase (str v)) t) acc)))
+    acc))
+
+;; Adds every symbol of the patterns of match/recv-match clauses to a set (any of them may be a binder).
+(def xae-smv-cls-pat-syms (cls acc)
+  (cond
+    ((not (pairp cls)) acc)
+    ((pairp (car cls)) (xae-smv-cls-pat-syms (cdr cls) (xae-smv-pat-syms (list (car (car cls))) acc)))
+    (t (xae-smv-cls-pat-syms (cdr cls) acc))))
+
+;; Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
+(def xae-smv-pat-syms (stk acc)
+  (cond
+    ((null stk) acc)
+    ((pairp (car stk))
+     (let ((p (car stk)))
+       (cond
+         ((xae-t18-ty-pat-p p) (xae-smv-pat-syms (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) acc))
+         ((xae-t18-rec-pat-p p)
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-pat-syms (xae-rev-onto (cdr it) (cdr stk)) (xae-t18-add-binders-set (car it) acc))))
+         (t (xae-smv-pat-syms (cons (car p) (cons (cdr p) (cdr stk))) acc)))))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (xae-smv-pat-syms (cdr stk) (put acc (string-downcase (str (car stk))) t)))
+    (t (xae-smv-pat-syms (cdr stk) acc))))
+
+;; Mirrors xa-mac-typed-params: name -> alias-pass type of each `(name T ...)` parameter whose name is not in `rebound`.
+(def xae-smv-typed-params (params rebound acc sub tbl)
+  (if (pairp params)
+    (let ((p (car params)))
+      (xae-smv-typed-params (cdr params) rebound
+        (if (and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p))
+                 (not (has rebound (string-downcase (str (car p))))))
+          (put acc (string-downcase (str (car p))) (xae-smv-expand-type (cadr p) sub tbl))
+          acc)
+        sub tbl))
+    acc))
+
+;; Mirrors xa-mac-def-scope-stbl: the typed parameters a definition body never rebinds (nil when none is typed, so
+;; untyped definitions skip the binder scan); `sub` shadows aliases with the definition's own type parameters.
+(def xae-smv-scope (params body sub tbl)
+  (let ((typed (xae-smv-typed-params params (map) (map) sub tbl)))
+    (if (fx= (len typed) 0)
+      nil
+      (let ((rebound (xae-smv-binders body (map))))
+        (if (fx= (len rebound) 0) typed (xae-smv-typed-params params rebound (map) sub tbl))))))
+
+;; Walks a top-level definition like xa-mac-expand-top-counted: parameter refinement predicates and a return
+;; refinement under the definition's type parameters, then the body with its never-rebound typed parameters.
+(def xae-smv-def (f tbl)
+  (if (and (pairp (cdr f)) (pairp (cddr f)) (xae-proper-list-p f))
+    (let* ((hinfo (if (pairp (cadr f)) (xae-parse-fn-hdr (cadr f)) nil))
+           (fntps (if (null hinfo) (map) (at hinfo 2)))
+           (params (nth 2 f))
+           (after (cdr (cddr f)))
+           (has-ret (and (pairp after) (symbolp (car after)) (equal (str (car after)) "->")
+                         (pairp (cdr after)) (pairp (cddr after))))
+           (after1 (if has-ret (cddr after) after))
+           (body (if (and (pairp after1) (pairp (cdr after1)) (xae-mac-cap-spec-p (car after1))) (cdr after1) after1))
+           (pctx (vec tbl fntps nil))
+           (_p (xae-smv-walk-param-preds params pctx))
+           (_r (if (and has-ret (xae-mac-ret-refinement-p (cadr after))) (xae-smv-walk (cadr (cadr after)) pctx) t)))
+      (xae-smv-walk-list body
+        (vec tbl fntps (xae-smv-scope params body (xae-smv-id-sub (if (null hinfo) nil (at hinfo 1)) (map)) tbl))))
+    (xae-smv-walk-list (cdr f) (vec tbl (map) nil))))
+
+;; Walks the refinement predicate of every `(name T pred ...)` parameter (xa-mac-rw-param-preds).
+(def xae-smv-walk-param-preds (ps ctx)
+  (if (pairp ps)
+    (progn
+      (if (and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cddr (car ps)))) (xae-smv-walk (nth 2 (car ps)) ctx) t)
+      (xae-smv-walk-param-preds (cdr ps) ctx))
+    t))
+
+;; Validates one top-level form as xa-mac-expand-top-counted dispatches it (declarations hold no code to check).
+(def xae-smv-top-form (f tbl)
+  (let ((hn (if (and (pairp f) (symbolp (car f))) (str (car f)) "")))
+    (cond
+      ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "export") (equal hn "type")
+           (equal hn "extern-c") (equal hn "export-c")
+           (equal hn "trait") (equal hn "impl")
+           (equal hn "defmacro") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
+       t)
+      ((equal hn "__xa_mod_top")
+       (if (and (pairp (cdr f)) (pairp (cddr f))) (xae-smv-walk (nth 2 f) (vec tbl (map) nil)) t))
+      ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-")) (xae-smv-def f tbl))
+      (t (xae-smv-walk f (vec tbl (map) nil))))))
+
+;; Validates every top-level form in order.
+(def xae-smv-top (forms tbl)
+  (if (pairp forms)
+    (progn
+      (xae-smv-top-form (car forms) tbl)
+      (xae-smv-top (cdr forms) tbl))
+    t))
+
+;; Entry point of the static macro-pass validation: builds the struct/ADT table from the expanded program and checks
+;; every top-level form before anything is evaluated.
+(def xae-smv-program (forms smap)
+  (xae-smv-top forms (xae-smv-table forms smap)))
+
+;; A closed CLI program can only obtain a raw wrapper by constructing one, by receiving a wire value,
+;; or by evaluating dynamically supplied code. Scan expanded code and its first-class builtin references;
+;; any internal builtin alias is conservatively treated as a possible ingress.
+(def- xae-plain-map-program-p ((stk (list any))) -> bool
+  (if (null stk)
+    t
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((pairp x) (xae-plain-map-program-p (cons (car x) (cons (cdr x) rest))))
+        ((vecp x) (xae-plain-map-program-p (xae-push-vec-work x (fx- (len x) 1) rest)))
+        ((symbolp x)
+         (case x
+           ((struct defstruct recv recv-timeout recv-match xa-jit-call) nil)
+           (else
+            (let ((name (str x)))
+              (and (not (and (fx>= (len name) 2) (fx= (at name 0) 95) (fx= (at name 1) 95)))
+                   (xae-plain-map-program-p rest))))))
+        (t (xae-plain-map-program-p rest))))))
+
+;; Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form.
+(def xae-unwrap-mod-top (f)
+  (if (and (pairp f) (symbolp (car f))
+           (equal (string-downcase (str (car f))) "__xa_mod_top")
+           (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
+    (nth 2 f)
+    f))
+
+;; Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper).
+(def xae-has-trait-p (forms) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((let ((h (xae-top-head (xae-unwrap-mod-top (car forms))))) (or (equal h "trait") (equal h "impl"))) t)
+    (t (xae-has-trait-p (cdr forms)))))
+
+;; Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
+(def xae-top-head (f) -> str
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) ""))
+
+;; Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
+(def xae-trait-order-loop (forms decls traits rest)
+  (if (not (pairp forms))
+    (append (reverse decls) (append (xae-trait-topo (reverse traits)) (reverse rest)))
+    (let* ((f (car forms))
+           (h (xae-top-head f)))
+      (cond
+        ((or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type"))
+         (xae-trait-order-loop (cdr forms) (cons f decls) traits rest))
+        ((equal h "trait") (xae-trait-order-loop (cdr forms) decls (cons f traits) rest))
+        (t (xae-trait-order-loop (cdr forms) decls traits (cons f rest)))))))
+
+;; Lowercase name a top-level trait form declares, or "" when its header is malformed (eval reports that).
+(def xae-trait-form-name (f) -> str
+  (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))) "")))
+
+;; Lowercase direct supertrait names of a top-level trait form, read loosely (xae-eval-trait validates the clause).
+(def xae-trait-form-supers (f)
+  (let ((body (if (pairp (cdr f)) (cddr f) nil)))
+    (if (and (pairp body) (xae-super-kw-p (car body)) (pairp (cdr body)))
+      (xae-trait-entry-names (xae-super-spec-entries (cadr body)) nil)
+      nil)))
+
+;; Lowercase head names of well-shaped `(Name a)` supertrait entries.
+(def xae-trait-entry-names (es acc)
+  (if (not (pairp es))
+    (reverse acc)
+    (xae-trait-entry-names (cdr es)
+      (if (and (pairp (car es)) (symbolp (car (car es))) (not (null (car (car es)))))
+        (cons (string-downcase (str (car (car es)))) acc)
+        acc))))
+
+;; Maps each trait name to its first declaring form.
+(def xae-trait-name-map (fs acc)
+  (if (not (pairp fs))
+    acc
+    (let ((nm (xae-trait-form-name (car fs))))
+      (xae-trait-name-map (cdr fs) (if (or (equal nm "") (has acc nm)) acc (put acc nm (car fs)))))))
+
+;; Renders the supertrait cycle that closes on `nm` from the active visit path (most recent first).
+(def xae-trait-cycle-str (path (nm str) (acc str)) -> str
+  (cond
+    ((not (pairp path)) acc)
+    ((equal (car path) nm) (cat nm " -> " acc))
+    (t (xae-trait-cycle-str (cdr path) nm (cat (car path) " -> " acc)))))
+
+;; Depth-first visit of one trait name: its supertraits are emitted first, and meeting a name already on the visit
+;; path is the cycle error. Returns (values done emitted-reversed).
+(def xae-trait-topo-visit ((nm str) nmap path done acc)
+  (cond
+    ((has done nm) (values done acc))
+    ((xae-eff-member-p nm path)
+     (xae-raise (cat "Trait error: supertrait cycle: " (xae-trait-cycle-str path nm nm))))
+    ((not (has nmap nm)) (values done acc))
+    (t
+     (let ((f (get nmap nm)))
+       (bind (d2 a2) (xae-trait-topo-supers (xae-trait-form-supers f) nmap (cons nm path) done acc)
+         (values (put d2 nm t) (cons f a2)))))))
+
+;; Visits every supertrait of one trait in declaration order.
+(def xae-trait-topo-supers (sups nmap path done acc)
+  (if (not (pairp sups))
+    (values done acc)
+    (bind (d2 a2) (xae-trait-topo-visit (car sups) nmap path done acc)
+      (xae-trait-topo-supers (cdr sups) nmap path d2 a2))))
+
+;; Walks the trait forms in source order; a malformed or duplicate declaration is kept in place for eval to reject.
+(def xae-trait-topo-loop (fs nmap done acc)
+  (if (not (pairp fs))
+    (reverse acc)
+    (let* ((f (car fs))
+           (nm (xae-trait-form-name f)))
+      (if (or (equal nm "") (not (eq (get nmap nm) f)))
+        (xae-trait-topo-loop (cdr fs) nmap done (cons f acc))
+        (bind (d2 a2) (xae-trait-topo-visit nm nmap nil done acc)
+          (xae-trait-topo-loop (cdr fs) nmap d2 a2))))))
+
+;; Orders trait declarations so every supertrait precedes the traits extending it (a stable topological sort that
+;; keeps source order otherwise), rejecting a supertrait cycle of any length with the names on the cycle.
+(def xae-trait-topo (fs)
+  (xae-trait-topo-loop fs (xae-trait-name-map fs (map)) (map) nil))
+
+;; Gives a trait program the compiler's whole-program view: every struct, ADT, alias and trait is declared before
+;; any impl, definition or expression runs, so an impl may precede the trait or type it names, and a trait's
+;; methods are checked against every struct and ADT helper. Local binders taking the reserved `__xat_` namespace
+;; are refused first, as the compiler refuses them in a trait program. Programs without traits keep their order.
+(def xae-trait-order (forms)
+  (if (xae-has-trait-p forms)
+    (let ((_lb (xae-xat-chk-locals forms)))
+      (xae-trait-order-loop forms nil nil nil))
+    forms))
+
+;; Rejects one local binder taking the reserved `__xat_` namespace with the compiler's diagnostic: in the compiled
+;; program such a binder would shadow the impl helper or specialization calls Pass B writes inside its scope.
+(def xae-xat-bind-chk (x) -> bool
+  (if (and (symbolp x) (not (null x)) (fx>= (string-find (string-downcase (str x)) "__xat_" 0) 0))
+    (xae-raise (cat "Trait error: forbidden internal compiler name " (string-downcase (str x))
+                    ": the __xat_ prefix is reserved for trait lowering"))
+    t))
+
+;; Checks a parameter or binder list: plain symbols, `(name type ...)` entries, and a dotted or bare rest symbol.
+(def xae-xat-chk-params (ps) -> bool
+  (cond
+    ((symbolp ps) (xae-xat-bind-chk ps))
+    ((not (pairp ps)) t)
+    (t
+     (let* ((p (car ps))
+            (_c (cond
+                  ((symbolp p) (xae-xat-bind-chk p))
+                  ((and (pairp p) (symbolp (car p))) (xae-xat-bind-chk (car p)))
+                  (t t))))
+       (xae-xat-chk-params (cdr ps))))))
+
+;; Checks `let`-style bindings: `name`, `(name init)` and `((name type) init)`.
+(def xae-xat-chk-bnds (bs) -> bool
+  (if (not (pairp bs))
+    t
+    (let* ((b (car bs))
+           (_c (cond
+                 ((symbolp b) (xae-xat-bind-chk b))
+                 ((and (pairp b) (symbolp (car b))) (xae-xat-bind-chk (car b)))
+                 ((and (pairp b) (pairp (car b)) (symbolp (car (car b)))) (xae-xat-bind-chk (car (car b))))
+                 (t t))))
+      (xae-xat-chk-bnds (cdr bs)))))
+
+;; Checks every symbol a `match` pattern binds (quoted literals excepted).
+(def xae-xat-chk-pat (stk) -> bool
+  (if (not (pairp stk))
+    t
+    (let ((p (car stk)))
+      (cond
+        ((symbolp p) (progn (xae-xat-bind-chk p) (xae-xat-chk-pat (cdr stk))))
+        ((and (pairp p) (let ((ph (xae-top-head p))) (or (equal ph "quote") (equal ph "quasiquote"))))
+         (xae-xat-chk-pat (cdr stk)))
+        ((pairp p) (xae-xat-chk-pat (cons (car p) (cons (cdr p) (cdr stk)))))
+        (t (xae-xat-chk-pat (cdr stk)))))))
+
+;; Checks the pattern of every clause of a `match` / `recv-match`.
+(def xae-xat-chk-clauses (cls) -> bool
+  (if (not (pairp cls))
+    t
+    (let ((_p (if (pairp (car cls)) (xae-xat-chk-pat (list (car (car cls)))) t)))
+      (xae-xat-chk-clauses (cdr cls)))))
+
+;; Pushes the initializer expressions of `let`-style bindings onto a worklist.
+(def xae-xat-bnd-inits (bs stk)
+  (cond
+    ((not (pairp bs)) stk)
+    ((and (pairp (car bs)) (pairp (cdr (car bs)))) (xae-xat-bnd-inits (cdr bs) (append (cdr (car bs)) stk)))
+    (t (xae-xat-bnd-inits (cdr bs) stk))))
+
+;; Pushes the refinement predicates of `(x T pred)` parameters onto a worklist.
+(def xae-xat-push-param-preds (ps stk)
+  (cond
+    ((not (pairp ps)) stk)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cddr (car ps))))
+     (xae-xat-push-param-preds (cdr ps) (append (cddr (car ps)) stk)))
+    (t (xae-xat-push-param-preds (cdr ps) stk))))
+
+;; Checks the binders of every `match` / `recv-match` clause pattern and pushes each clause's guard and body
+;; expressions onto a worklist.
+(def xae-xat-cls-exprs (cls stk)
+  (cond
+    ((not (pairp cls)) stk)
+    ((pairp (car cls))
+     (let ((_p (xae-xat-chk-pat (list (car (car cls))))))
+       (xae-xat-cls-exprs (cdr cls) (append (cdr (car cls)) stk))))
+    (t (xae-xat-cls-exprs (cdr cls) stk))))
+
+;; Walks a trait program (a worklist of forms) structurally, checking the binders of every `let`, `let*`,
+;; `par-let`, `lambda`, `bind`, `mv-let`, definition parameter and `match` / `recv-match` pattern, and walking
+;; initializers, refinements, guards and bodies as expressions; quoted data is skipped. Mirrors the binders the
+;; compiler's Pass B checks.
+(def xae-xat-chk-locals (stk) -> bool
+  (if (not (pairp stk))
+    t
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (if (not (pairp f))
+        (xae-xat-chk-locals rem)
+        (let* ((h (xae-top-head f))
+               (args (if (xae-proper-list-p f) (cdr f) nil)))
+          (cond
+            ((or (equal h "quote") (equal h "quasiquote")) (xae-xat-chk-locals rem))
+            ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+             (let ((_b (if (pairp args) (xae-xat-chk-bnds (car args)) t)))
+               (xae-xat-chk-locals (if (pairp args) (xae-xat-bnd-inits (car args) (append (cdr args) rem)) rem))))
+            ((or (equal h "lambda") (equal h "bind") (equal h "mv-let"))
+             (let ((_b (if (pairp args) (xae-xat-chk-params (car args)) t)))
+               (xae-xat-chk-locals
+                 (if (pairp args) (xae-xat-push-param-preds (car args) (append (cdr args) rem)) rem))))
+            ((or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local"))
+             (if (and (pairp args) (pairp (cdr args)))
+               (let ((_b (xae-xat-chk-params (cadr args))))
+                 (xae-xat-chk-locals (xae-xat-push-param-preds (cadr args) (append (cddr args) rem))))
+               (xae-xat-chk-locals rem)))
+            ((equal h "match")
+             (xae-xat-chk-locals (if (pairp args) (cons (car args) (xae-xat-cls-exprs (cdr args) rem)) rem)))
+            ((equal h "recv-match") (xae-xat-chk-locals (xae-xat-cls-exprs args rem)))
+            (t (xae-xat-chk-locals (append (if (xae-proper-list-p f) f nil) rem)))))))))
+
+;; Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`).
+(def xae-trait-macro-names (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "defmacro") (pairp (cdr f)) (symbolp (cadr f))
+               (not (null (cadr f))))
+        (xae-trait-macro-names (cdr forms) (put acc (string-downcase (str (cadr f))) t))
+        (xae-trait-macro-names (cdr forms) acc)))))
+
+;; First method of one trait body (signatures and default methods, a `:super` clause skipped) named like a macro,
+;; as `(method . trait)`, or nil.
+(def xae-trait-macro-hit-ms (ms0 (tlow str) mset)
+  (xae-trait-macro-hit-l (xae-trait-body-items ms0) tlow mset))
+
+;; Spine walk of xae-trait-macro-hit-ms over the method items.
+(def xae-trait-macro-hit-l (ms (tlow str) mset)
+  (let ((h (if (pairp ms) (xae-trait-item-head (car ms)) nil)))
+    (cond
+      ((not (pairp ms)) nil)
+      ((and (symbolp h) (not (null h)) (has mset (string-downcase (str h))))
+       (cons (string-downcase (str h)) tlow))
+      (t (xae-trait-macro-hit-l (cdr ms) tlow mset)))))
+
+;; Rejects a trait method named like a user macro before the macros expand, with the compiler's diagnostic: the
+;; macro would silently rewrite every call of the method into its expansion.
+(def xae-trait-chk-macros (forms mset) -> bool
+  (if (not (pairp forms))
+    t
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+               (symbolp (car (cadr f))))
+        (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) mset)))
+          (if (null hit)
+            (xae-trait-chk-macros (cdr forms) mset)
+            (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with the definition of "
+                            (car hit) " in this unit"))))
+        (xae-trait-chk-macros (cdr forms) mset)))))
+
+;; Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
+(def xae-trait-chk-unqual-imports (forms unqual) -> bool
+  (if (or (not (pairp forms)) (fx= (len unqual) 0))
+    t
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+               (symbolp (car (cadr f))))
+        (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) unqual)))
+          (if (null hit)
+            (xae-trait-chk-unqual-imports (cdr forms) unqual)
+            (let ((qn (cdr (get unqual (car hit)))))
+              (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with imported "
+                              qn " in this unit")))))
+        (xae-trait-chk-unqual-imports (cdr forms) unqual)))))
+
+;; Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
+(def xae-sym-set-loop ((stk (list any)) (acc xae-str-set)) -> xae-str-set
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x) (xae-sym-set-loop rem (if (null x) acc (put acc (string-downcase (str x)) t))))
+        ((pairp x) (xae-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xae-sym-set-loop (xae-push-vec-work x (fx- (len x) 1) rem) acc))
+        (t (xae-sym-set-loop rem acc))))))
+
+;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
+;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
+(def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
+  (let* ((forms0a (xae-t18c-erase-forms (xae-norm-f64-lits forms0) nil))
+         (_pgdm (xae-mac-chk-progn-defmacro (xae-mac-tag-forms forms0a nil nil)))
+         (_nxam (if (xae-has-defmacro-p forms0a) (xae-mac-chk-no-xam forms0a) t))
+         (hasmac (xae-has-defmacro-p forms0a))
+         (_pv0 (if hasmac (xae-pvi-forms forms0a) (xae-prevalidate forms0a)))
+         (forms (xae-t21a-desugar-forms forms0a))
+         (hasm (xae-mod-has-forms-p forms))
+         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map) (map) (map))))
+         (expanded0 (at mres 0))
+         (privmap (at mres 1))
+         (unqual (at mres 2))
+         (authcounts (at mres 3))
+         (_pchk0 (if (or hasm (fx> (len privmap) 0)) (xae-mod-chk-all-privs-pre expanded0 privmap) t))
+         (_tic (if (and (fx> (len unqual) 0) (xae-has-trait-p expanded0))
+                 (xae-trait-chk-unqual-imports expanded0 unqual)
+                 t))
+         (scope (if (and hasm (fx> (len (at mres 4)) 0)) (xae-mod-scope-binds-all forms (at mres 4) (map)) (map)))
+         (_msc (if (xae-has-trait-p forms) (xae-mod-chk-scope-binds forms scope) t))
+         (_tmac (if (and hasmac (xae-has-trait-p expanded0))
+                  (xae-trait-chk-macros expanded0 (xae-trait-macro-names expanded0 (map)))
+                  t)))
+    (bind (expanded1 authcounts2)
+      (if (xae-has-defmacro-p expanded0)
+        (bind (wout wac) (xae-mac-run-waves-acc expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0 (map) unqual privmap hasm authcounts)
+          (values (xae-norm-f64-lits wout) wac))
+        (values expanded0 authcounts))
+      (let* ((_mscw (if (fx> (len scope) 0) (xae-mod-chk-scope-binds expanded1 scope) t))
+             (stripped (if (or hasm (fx> (len privmap) 0)) (xae-mh-strip-loop expanded1 nil) expanded1))
+             (_gcol (if (or hasm (fx> (len privmap) 0)) (xae-mod-chk-gen-collisions stripped (map)) t))
+             (_tpd (xae-chk-top-progn-decls stripped (xae-top-def-names stripped (map))))
+             (expanded-pre (if (or hasm (fx> (len privmap) 0)) (xae-mod-enforce-privs-loop stripped privmap t authcounts2 nil) expanded1))
+             (_pv1 (if hasmac (xae-prevalidate expanded-pre) t))
+             (expanded (if hasmac (xae-t21a-desugar-forms expanded-pre) expanded-pre))
+             (smap1 (xae-t15-prescan-assocs expanded (xae-prescan-type-decls-loop expanded (xae-genv-structs genv))))
+             (_smv (xae-smv-program expanded smap1))
+             (_tchk (xae-validate-top-types expanded smap1))
+             (_t21h (xae-t21a-chk-helper-redefs expanded smap1))
+             (_t12 (xae-t12-static-program expanded smap1 privmap))
+             (expanded-t15 (xae-t15-static-and-rewrite expanded smap1))
+             (smap1d (xae-xat-prescan-defs expanded-t15 smap1))
+             (ntr (xae-t21n-rewrite expanded-t15 smap1))
+             (g1 (xae-genv-with-structs genv (if (null (at ntr 1)) smap1d (put smap1d '__t21n_dflt (at ntr 1)))))
+             (eval-forms (if (xae-genv-ctr genv) (xae-t12e-wr-program (at ntr 0) smap1) (at ntr 0)))
+             (g2 (if (eq (at genv 17) 'check-maps)
+                   (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded-t15)) 'plain-maps nil))
+                   g1)))
+        (bind (v ng) (xae-eval-forms-loop (xae-trait-order eval-forms) g2 nil)
+          (let ((smap2 (xae-genv-structs ng)))
+            (progn
+              (xae-impl-chk-pending (reverse (get-or smap2 '__xat_pending_sup nil)) smap2)
+              (xae-t15-chk-pending (reverse (get-or smap2 '__xat_t15_pending nil)) smap2)
+              (if (or (not (null (get smap2 '__xat_any_gen)))
+                      (not (null (get smap2 '__xat_any_trait))))
+                (xae-xat-audit-program expanded-t15 smap2)
+                t)
+              (xae-t18b-audit-program expanded-t15 smap2)
+              (values v ng))))))))
+
+;; Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
+(def xae-b-xa-jit-call (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity3 args "xa-jit-call")
+  (let ((forms (car args))
+        (fn-name (xae-expect-str (cadr args) "xa-jit-call"))
+        (call-args (nth 2 args)))
+    (xae-check-proper-list forms "xa-jit-call")
+    (xae-check-proper-list call-args "xa-jit-call")
+    (let* ((jit-env0 (xae-genv-with-nest-try
+                       (xae-genv-with-try-depth (xae-make-env) (xae-genv-try-depth genv))
+                       (xae-genv-nest-try genv)))
+           (fn-sym (sym fn-name))
+           (bm0 (xae-genv-bindings jit-env0))
+           (pre-val (get-or bm0 fn-sym xae-ok-sentinel)))
+      (bind (_res jit-env1) (xae-eval-program forms jit-env0)
+        (let ((bm1 (xae-genv-bindings jit-env1)))
+          (if (not (has bm1 fn-sym))
+            (xae-raise (cat "Unknown user function in xa-jit-call: " fn-name))
+            (let ((fn (get bm1 fn-sym)))
+              (if (or (eq fn pre-val)
+                      (not (functionp fn))
+                      (not (or (eq (at (funcall fn) 0) 'xae-clo)
+                               (eq (at (funcall fn) 0) 'xae-raw-ctor))))
+                (xae-raise (cat "Unknown user function in xa-jit-call: " fn-name))
+                (bind (cres _jit-env2) (xae-apply-tail fn call-args jit-env1)
+                  (xae-single cres))))))))))
+
+;; --- 8k. OS Builtins (sys-*) ---
+
+(xae-def-b-cap xae-b-sys-argv "sys-argv" !io sys-argv)
+(xae-def-b-cap xae-b-sys-stat "sys-stat" !fs-ro sys-stat str)
+(xae-def-b-cap xae-b-sys-lstat "sys-lstat" !fs-ro sys-lstat str)
+(xae-def-b-cap xae-b-sys-readlink "sys-readlink" !fs-ro sys-readlink str)
+(xae-def-b-cap xae-b-sys-getcwd "sys-getcwd" !fs-ro sys-getcwd)
+(xae-def-b-cap xae-b-sys-mkdir "sys-mkdir" !fs sys-mkdir str)
+(xae-def-b-cap xae-b-sys-rename "sys-rename" !fs sys-rename str str)
+(xae-def-b-cap xae-b-sys-unlink "sys-unlink" !fs sys-unlink str)
+(xae-def-b-cap xae-b-sys-time-ns "sys-time-ns" !io sys-time-ns)
+(xae-def-b-cap xae-b-sys-wall-seconds "sys-wall-seconds" !io sys-wall-seconds)
+(xae-def-b-cap xae-b-sys-readdir "sys-readdir" !fs-ro sys-readdir str)
+
+;; Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message
+;; (Expected string, Expected pair, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled
+;; backends, which check stdin first; it also walks a long argv once instead of twice.
+(def xae-b-sys-exec (args genv) !exec
+  (xae-arity2 args "sys-exec")
+  (sys-exec (car args) (cadr args)))
+
+;; Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+;; Expected string, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled backends.
+(def xae-b-proc-spawn (args genv) !exec
+  (proc-spawn (xae-arity1 args "proc-spawn")))
+
+;; Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+;; exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
+(def xae-b-proc-write (args genv) !exec
+  (xae-arity2 args "proc-write")
+  (proc-write (car args) (cadr args)))
+
+;; Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
+(def xae-b-proc-read-line (args genv) !exec
+  (let ((h (xae-arity1 args "proc-read-line")))
+    (proc-read-line h)))
+
+;; Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status.
+(def xae-b-proc-wait (args genv) !exec
+  (let ((h (xae-arity1 args "proc-wait")))
+    (proc-wait h)))
+
+;; --- 8l. Wave 1-3 Builtins (SSE2, Slices, HAMT Extra, f64, pvec, pmap) ---
+
+;; Sequentially evaluates pmap over a proper list under the non-tail task barrier, preserving compiled error parity.
+(def xae-pmap-loop (fn xs genv acc) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null xs) (values (reverse acc) genv))
+    ((pairp xs)
+     (bind (v ng) (xae-apply-task-nt fn (list (car xs)) genv)
+       (xae-pmap-loop fn (cdr xs) ng (cons v acc))))
+    (t (xae-raise "Expected pair"))))
+
+;; Builtin handler for pmap: rejects a non-callable (or future) function, then, like compiled code, raises "Expected pair"
+;; for anything but a proper list before any element runs.
+(def xae-b-pmap (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity2 args "pmap")
+  (let ((fn (car args))
+        (xs (cadr args)))
+    (cond
+      ((or (not (functionp fn)) (xae-futurep fn))
+       (xae-raise "Not callable"))
+      ((fx< (xae-proper-list-len-loop xs 0) 0)
+       (xae-raise "Expected pair"))
+      (t (xae-pmap-loop fn xs genv nil)))))
+
+;; Builtin handler for force evaluating a future thunk under the task barrier and memoizing the result by future id.
+(def xae-b-force (args genv) (!io !fs !net !exec !actors !jit !try)
+  (let ((f (xae-arity1 args "force")))
+    (if (xae-futurep f)
+      (let* ((desc (funcall f))
+             (thunk (at desc 1))
+             (fid (vec-get-or desc 2 -1))
+             (fc (xae-genv-fcache genv))
+             (cmap (cdr fc)))
+        (if (and (fx>= fid 0) (has cmap fid))
+          (values (get cmap fid) genv)
+          (bind (v ng) (xae-apply-task thunk nil genv)
+            (let* ((sv (xae-single v))
+                   (fc2 (xae-genv-fcache ng))
+                   (ng2 (if (fx>= fid 0)
+                          (xae-genv-with-fcache ng (cons (car fc2) (put (cdr fc2) fid sv)))
+                          ng)))
+              (values sv ng2)))))
+      (xae-raise (cat "force expects future, got " (xae-format-sexp f))))))
+
+(xae-def-b xae-b-futurep "futurep" xae-futurep any)
+
+;; Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+;; is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+;; enclosing definition's pending typed tail return (that is the result vector).
+(def xae-pmap-vec-loop (fn v i n genv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (fx>= i n)
+    (values (apply vec (reverse acc)) genv)
+    (bind (val ng) (xae-apply-task-nt fn (list (at v i)) genv)
+      (xae-pmap-vec-loop fn v (fx+ i 1) n ng (cons val acc)))))
+
+;; Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
+(def xae-b-pmap-vec (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity2 args "pmap-vec")
+  (let ((fn (car args))
+        (v (cadr args)))
+    (cond
+      ((or (not (functionp fn)) (xae-futurep fn))
+       (xae-raise "Not callable"))
+      ((not (xae-plain-vec-p v))
+       (xae-raise "Runtime type error"))
+      (t (xae-pmap-vec-loop fn v 0 (len v) genv nil)))))
+
+;; Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+;; `-> T` checks its own result rather than joining the caller's pending typed tail return.
+(def xae-pfold-step (fn combine el acc genv) (!io !fs !net !exec !actors !jit !try)
+  (bind (mapped ng1) (xae-apply-task-nt fn (list el) genv)
+    (bind (nacc ng2) (xae-apply-task-nt combine (list acc mapped) ng1)
+      (values nacc ng2))))
+
+;; Folds a proper list left-to-right with xae-pfold-step under the task barrier.
+(def xae-pfold-list-loop (fn combine xs acc genv) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null xs) (values acc genv))
+    ((pairp xs)
+     (bind (nacc ng) (xae-pfold-step fn combine (car xs) acc genv)
+       (xae-pfold-list-loop fn combine (cdr xs) nacc ng)))
+    (t (xae-raise "pfold expects proper list"))))
+
+;; Reads element i from a generic or packed typed vector (vec, i64, f64, f32, i32, u8) for pfold.
+(def xae-pfold-elem (coll kind i)
+  (case kind
+    (vec (at coll i))
+    (i64 (i64-vec-ref coll i))
+    (f64 (f64-vec-ref coll i))
+    (f32 (f32-vec-ref coll i))
+    (i32 (i32-vec-ref coll i))
+    (else (u8-vec-ref coll i))))
+
+;; Folds a contiguous chunk [i, n) of an indexed collection using xae-pfold-step.
+(def xae-pfold-idx-loop (fn combine coll kind i n acc genv) (!io !fs !net !exec !actors !jit !try)
+  (if (fx>= i n)
+    (values acc genv)
+    (bind (nacc ng) (xae-pfold-step fn combine (xae-pfold-elem coll kind i) acc genv)
+      (xae-pfold-idx-loop fn combine coll kind (fx+ i 1) n nacc ng))))
+
+;; Computes the chunk count floor(n/32) clamped to [1, 4096], matching the compiled runtime's pfold reduction tree.
+(def xae-pfold-k (n)
+  (let ((k (/ n 32)))
+    (cond ((< k 1) 1) ((> k 4096) 4096) (t k))))
+
+;; Reduces chunks independently from init and merges chunk totals with combine to mirror compiled pfold associativity.
+(def xae-pfold-chunks (fn combine init coll kind n k j lo total genv) (!io !fs !net !exec !actors !jit !try)
+  (if (>= j k)
+    (values total genv)
+    (let ((hi (/ (* (+ j 1) n) k)))
+      (bind (r g1) (xae-pfold-idx-loop fn combine coll kind lo hi init genv)
+        (if (= j 0)
+          (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi r g1)
+          (bind (nt g2) (xae-apply-task-nt combine (list total (xae-single r)) g1)
+            (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi nt g2)))))))
+
+;; Dispatches chunked pfold reduction over an indexed collection, returning init directly when empty.
+(def xae-pfold-run (fn combine init coll kind n genv) (!io !fs !net !exec !actors !jit !try)
+  (if (<= n 0)
+    (values init genv)
+    (xae-pfold-chunks fn combine init coll kind n (xae-pfold-k n) 0 0 nil genv)))
+
+;; Builtin handler for pfold validating callables and dispatching across vec, packed vectors, and proper lists; as in
+;; compiled code an improper list raises "Expected pair" and any other collection "Runtime type error".
+(def xae-b-pfold (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity4 args "pfold")
+  (let ((fn (car args))
+        (combine (cadr args))
+        (init (nth 2 args))
+        (coll (nth 3 args)))
+    (cond
+      ((or (not (functionp fn)) (xae-futurep fn))
+       (xae-raise "Not callable"))
+      ((or (not (functionp combine)) (xae-futurep combine))
+       (xae-raise "Not callable"))
+      ((xae-raw-struct-p coll)
+       (xae-raise "Runtime type error"))
+      ((xae-vecp coll) (xae-pfold-run fn combine init coll 'vec (len coll) genv))
+      ((i64-vecp coll) (xae-pfold-run fn combine init coll 'i64 (i64-vec-len coll) genv))
+      ((f32-vecp coll) (xae-pfold-run fn combine init coll 'f32 (f32-vec-len coll) genv))
+      ((i32-vecp coll) (xae-pfold-run fn combine init coll 'i32 (i32-vec-len coll) genv))
+      ((u8-vecp coll) (xae-pfold-run fn combine init coll 'u8 (u8-vec-len coll) genv))
+      ((f64-vecp coll)
+       (xae-pfold-run fn combine init coll 'f64 (f64-vec-len coll) genv))
+      ((or (null coll) (pairp coll))
+       (if (fx< (xae-proper-list-len-loop coll 0) 0)
+         (xae-raise "Expected pair")
+         (xae-pfold-run fn combine init (apply vec coll) 'vec (len coll) genv)))
+      (t (xae-raise "Runtime type error")))))
+
+;; Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
+(def xae-b-byte-scan (args name op)
+  (xae-arity2 args name)
+  (let ((s (xae-expect-str (car args) name))
+        (i (cadr args)))
+    (if (and (numberp i) (xae-fix61p i))
+      (funcall op s i)
+      (xae-raise "Index out of bounds"))))
+
+;; Dispatch the ASCII-whitespace scanner with native offset errors.
+(def xae-b-bytes-skip-ws (args genv)
+  (xae-b-byte-scan args "bytes-skip-ws" bytes-skip-ws))
+
+;; Dispatch the atom-delimiter scanner with native offset errors.
+(def xae-b-bytes-scan-atom (args genv)
+  (xae-b-byte-scan args "bytes-scan-atom" bytes-scan-atom))
+
+;; Check both fixnum arguments before searching; a valid fixnum needle is masked to a byte.
+(def xae-b-bytes-find-byte (args genv)
+  (xae-arity3 args "bytes-find-byte")
+  (let ((s (xae-expect-str (car args) "bytes-find-byte"))
+        (i (cadr args))
+        (b (nth 2 args)))
+    (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
+      (bytes-find-byte s i b)
+      (xae-raise "Index out of bounds"))))
+
+;; Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+;; scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+(def xae-b-bytes-find-html-special (args genv)
+  (xae-arity2 args "bytes-find-html-special")
+  (let ((s (xae-expect-str (car args) "bytes-find-html-special"))
+        (i (cadr args)))
+    (if (and (numberp i) (xae-fix61p i))
+      (xae-html-special-at s (if (fx< i 0) 0 i) (len s))
+      (xae-raise "Index out of bounds"))))
+
+;; Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+(def xae-html-special-at (s i n)
+  (if (fx>= i n)
+    -1
+    (let ((b (byte s i)))
+      (if (or (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 60) (fx= b 62))
+        i
+        (xae-html-special-at s (fx+ i 1) n)))))
+;; Mirror the runtime's checked start offset and end-of-string sentinel.
+(def xae-b-bytes-find-non-ascii (args genv)
+  (xae-arity2 args "bytes-find-non-ascii")
+  (let* ((s (xae-expect-str (car args) "bytes-find-non-ascii"))
+         (i (xae-expect-cidx (cadr args) "bytes-find-non-ascii")))
+    (if (or (< i 0) (> i (len s)))
+      (xae-raise "Index out of bounds")
+      (bytes-find-non-ascii s i))))
+
+;; Dispatch bounded scans after checking offsets with native fixnum semantics.
+(def xae-b-bounded-scan (args name mode)
+  (if (eq mode 'find) (xae-arity4 args name) (xae-arity3 args name))
+  (let* ((b (if (eq mode 'find) (xae-expect-cidx (nth 3 args) name) 0))
+         (s (xae-expect-str (car args) name))
+         (i (xae-expect-cidx (cadr args) name))
+         (end (xae-expect-cidx (nth 2 args) name)))
+    (cond
+      ((eq mode 'find) (bytes-find-byte-in s i end b))
+      ((eq mode 'special) (bytes-find-json-special s i end))
+      (t (bytes-skip-json-ws s i end)))))
+
+(xae-def-b-bytes-at xae-b-bytes-i64-at "bytes-i64-at" 8 bytes-i64-at)
+
+;; Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
+;; in compiled code's order.
+(def xae-b-slice (args genv)
+  (xae-arity3 args "slice")
+  (let* ((src (car args))
+         (st (xae-expect-cidx (cadr args) "slice"))
+         (en (xae-expect-cidx (nth 2 args) "slice"))
+         (n (cond
+              ((stringp src) (len src))
+              ((slicep src) (len src))
+              (t (xae-raise "Expected string")))))
+    (if (or (< st 0) (> st en) (> en n))
+      (xae-raise "Index out of bounds")
+      (slice src st en))))
+
+(xae-def-b xae-b-slicep "slicep" slicep any)
+(xae-def-b xae-b-slice-len "slice-len" len slice)
+(xae-def-b-ref xae-b-slice-ref "slice-ref" slice cidx len at)
+(xae-def-b xae-b-slice-to-string "slice-to-string" str slice)
+(xae-def-b xae-b-slice-to-symbol "slice-to-symbol" sym slice)
+;; Builtin handler for slice-eq comparing byte contents of any combination of strings and slices.
+(def xae-b-slice-eq (args genv)
+  (xae-arity2 args "slice-eq")
+  (let ((a (car args))
+        (b (cadr args)))
+    (if (and (or (stringp a) (slicep a))
+             (or (stringp b) (slicep b)))
+      (slice-eq a b)
+      (xae-raise "Expected string"))))
+
+;; Checks that every map-from-pairs element is a cons pair ("Expected pair"); like compiled code, a non-list tail ends the walk.
+(def xae-check-alist (xs)
+  (cond
+    ((not (pairp xs)) t)
+    ((pairp (car xs)) (xae-check-alist (cdr xs)))
+    (t (xae-raise "Expected pair"))))
+
+;; Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
+(def xae-map-from-pairs-loop (ps acc (plain bool))
+  (if (not (pairp ps))
+    acc
+    (let ((p (car ps)))
+      (xae-map-from-pairs-loop (cdr ps) (xae-map-put-eq acc (car p) (cdr p) plain) plain))))
+
+;; Builtin handler for map-from-pairs returning an empty map for non-list inputs and validating alists otherwise.
+(def xae-b-map-from-pairs (args genv)
+  (let ((ps (xae-arity1 args "map-from-pairs")))
+    (if (or (null ps) (pairp ps))
+      (progn
+        (xae-check-alist ps)
+        (xae-map-from-pairs-loop ps (map) (xae-genv-plain-maps-p genv)))
+      (map))))
+
+;; Merges entries of host map b over acc with raw-struct and NaN key equivalence.
+(def xae-map-merge-loop ((b map) (ks (list any)) acc (plain bool))
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xae-map-merge-loop b (cdr ks) (xae-map-put-eq acc k (get b k) plain) plain))))
+
+;; Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
+(def xae-map-merge-entries ((entries (list any)) acc (plain bool))
+  (if (null entries)
+    acc
+    (let ((e (car entries)))
+      (xae-map-merge-entries (cdr entries) (xae-map-put-eq acc (car e) (cdr e) plain) plain))))
+
+;; Builtin handler for map-merge overlaying b's entries (including NaN-key entries) onto a.
+(def xae-b-map-merge (args genv)
+  (xae-arity2 args "map-merge")
+  (let* ((a (xae-expect-map (car args) "map-merge"))
+         (b (xae-expect-map (cadr args) "map-merge"))
+         (bbase (if (xae-nan-map-p b) (xae-nan-map-base b) b))
+         (plain (xae-genv-plain-maps-p genv))
+         (acc1 (xae-map-merge-loop bbase (map-keys bbase) a plain)))
+    (if (xae-nan-map-p b)
+      (xae-map-merge-entries (xae-nan-map-entries b) acc1 plain)
+      acc1)))
+
+;; Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env.
+(def- xae-map-fold-keys (fn m ks acc genv) (!io !fs !net !exec !actors !jit !try)
+  (if (null ks)
+    (values acc genv)
+    (let ((k (car ks)))
+      (bind (nacc ng) (xae-apply-nt fn (list acc k (get m k)) genv)
+        (xae-map-fold-keys fn m (cdr ks) (xae-single nacc) ng)))))
+
+;; Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env.
+(def- xae-map-fold-entries (fn entries acc genv) (!io !fs !net !exec !actors !jit !try)
+  (if (null entries)
+    (values acc genv)
+    (let ((e (car entries)))
+      (bind (nacc ng) (xae-apply-nt fn (list acc (car e) (cdr e)) genv)
+        (xae-map-fold-entries fn (cdr entries) (xae-single nacc) ng)))))
+
+;; Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries.
+(def xae-b-map-fold (args genv) (!io !fs !net !exec !actors !jit !try)
+  (xae-arity3 args "map-fold")
+  (let ((fn (car args))
+        (init (cadr args))
+        (m (nth 2 args)))
+    (if (or (not (functionp fn)) (xae-futurep fn))
+      (xae-raise "Not callable")
+      (let* ((mv (xae-expect-map m "map-fold"))
+             (mbase (if (xae-nan-map-p mv) (xae-nan-map-base mv) mv)))
+        (bind (acc1 g1) (xae-map-fold-keys fn mbase (map-keys mbase) init genv)
+          (if (xae-nan-map-p mv)
+            (xae-map-fold-entries fn (xae-nan-map-entries mv) acc1 g1)
+            (values acc1 g1)))))))
+
+;; Validates a proper list of f64 or integer values for f64-vec-from-list.
+(def xae-check-f64num-list (xs who)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (progn
+       (xae-expect-f64num (car xs) who)
+       (xae-check-f64num-list (cdr xs) who)))
+    (t (xae-raise "Expected pair"))))
+
+;; Validates that a builtin argument is a packed f64-vec.
+(def xae-expect-f64vec (v name)
+  (if (f64-vecp v)
+    v
+    (xae-raise (cat "f64-vec operation expects an f64-vec, got " (xae-type-name v)))))
+
+(xae-def-b xae-b-f64-vecp "f64-vecp" f64-vecp any)
+
+;; Builtin handler for f64-vec-from-list checking numeric list elements before constructing a packed f64-vec.
+(def xae-b-f64-vec-from-list (args genv)
+  (let ((xs (xae-arity1 args "f64-vec-from-list")))
+    (xae-check-f64num-list xs "f64-vec-from-list")
+    (f64-vec-from-list xs)))
+
+(xae-def-b xae-b-f64-vec-len "f64-vec-len" f64-vec-len f64vec)
+(xae-def-b-ref xae-b-f64-vec-ref "f64-vec-ref" f64vec cidx f64-vec-len f64-vec-ref)
+(xae-def-b-set xae-b-f64-vec-set "f64-vec-set" f64vec f64num-f64 f64-vec-len f64-vec-set)
+(xae-def-b-veclen2 xae-b-f64-vec-dot "f64-vec-dot" f64vec f64-vec-len f64-vec-dot)
+(xae-def-b-veclen2 xae-b-f64-vec-add "f64-vec-add" f64vec f64-vec-len f64-vec-add)
+(xae-def-b-veclen2 xae-b-f64-vec-mul "f64-vec-mul" f64vec f64-vec-len f64-vec-mul)
+(xae-def-b xae-b-f64-vec-scale "f64-vec-scale" f64-vec-scale f64vec f64)
+(xae-def-b xae-b-f64-vec-sum "f64-vec-sum" f64-vec-sum f64vec)
+
+;; Builtin handler for f64-vec-axpy verifying scalar f64 and matching vector lengths before computing a*x + y.
+(def xae-b-f64-vec-axpy (args genv)
+  (xae-arity3 args "f64-vec-axpy")
+  (let ((a (xae-expect-f64 (car args) "f64-vec-axpy"))
+        (x (xae-expect-f64vec (cadr args) "f64-vec-axpy"))
+        (y (xae-expect-f64vec (car (cddr args)) "f64-vec-axpy")))
+    (if (not (fx= (f64-vec-len x) (f64-vec-len y)))
+      (xae-raise "Index out of bounds")
+      (f64-vec-axpy a x y))))
+
+;; Validates that a builtin argument is a packed i64-vec.
+(def xae-expect-i64vec (v name)
+  (if (i64-vecp v)
+    v
+    (xae-raise (cat "i64-vec operation expects an i64-vec, got " (xae-type-name v)))))
+
+;; Checks a packed i64 lane before calling the native builtin, preserving its integer error.
+(def xae-expect-i64-elem (v)
+  (if (xae-fix64p v)
+    v
+    (xae-raise "Expected integer")))
+
+;; Validates a proper list of signed 64-bit integers for i64-vec-from-list.
+(def xae-check-i64-list (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (progn
+       (xae-expect-i64-elem (car xs))
+       (xae-check-i64-list (cdr xs))))
+    (t (xae-raise "Expected pair"))))
+
+(xae-def-b xae-b-i64-vecp "i64-vecp" i64-vecp any)
+(xae-def-b xae-b-i64-vec-len "i64-vec-len" i64-vec-len i64vec)
+
+;; Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
+(def xae-b-i64-vec-make (args genv)
+  (xae-arity2 args "i64-vec-make")
+  (let ((n (xae-expect-idx (car args) "i64-vec-make")))
+    (if (or (< n 0) (> n 33554432))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 33554432 elements)")
+      (let ((fill (xae-expect-i64-elem (cadr args))))
+        (i64-vec-make n fill)))))
+
+;; Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec.
+(def xae-b-i64-vec-from-list (args genv)
+  (let ((xs (xae-arity1 args "i64-vec-from-list")))
+    (xae-check-i64-list xs)
+    (i64-vec-from-list xs)))
+
+(xae-def-b-ref xae-b-i64-vec-ref "i64-vec-ref" i64vec cidx i64-vec-len i64-vec-ref)
+
+;; Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
+(def xae-b-i64-vec-set (args genv)
+  (xae-arity3 args "i64-vec-set")
+  (let* ((v (xae-expect-i64vec (car args) "i64-vec-set"))
+         (idx (xae-expect-cidx (cadr args) "i64-vec-set"))
+         (n (i64-vec-len v))
+         (ridx (if (< idx 0) (+ idx n) idx)))
+    (if (or (< ridx 0) (>= ridx n))
+      (xae-raise "Index out of bounds")
+      (let ((val (xae-expect-i64-elem (nth 2 args))))
+        (i64-vec-set v ridx val)))))
+
+(xae-def-b xae-b-i64-vec-sum "i64-vec-sum" i64-vec-sum i64vec)
+
+;; --- 27 Packed SIMD Vector Builtins (f32-vec / i32-vec / u8-vec) ---
+
+;; Validates that a builtin argument is a packed f32-vec.
+(def xae-expect-f32vec (v name)
+  (if (f32-vecp v)
+    v
+    (xae-raise (cat "f32-vec operation expects an f32-vec, got " (xae-type-name v)))))
+
+;; Validates that a builtin argument is a packed i32-vec.
+(def xae-expect-i32vec (v name)
+  (if (i32-vecp v)
+    v
+    (xae-raise (cat "i32-vec operation expects an i32-vec, got " (xae-type-name v)))))
+
+;; Validates that a builtin argument is a packed u8-vec.
+(def xae-expect-u8vec (v name)
+  (if (u8-vecp v)
+    v
+    (xae-raise (cat "u8-vec operation expects a u8-vec, got " (xae-type-name v)))))
+
+;; Validates that a value is an integer within signed 32-bit range (-2^31..2^31-1).
+(def xae-expect-i32 (v name)
+  (let ((n (xae-expect-int v name)))
+    (if (and (>= n -2147483648) (<= n 2147483647))
+      n
+      (xae-raise "i32 element out of range (expected -2147483648..2147483647)"))))
+
+;; Validates that a value is an integer within unsigned byte range (0..255).
+(def xae-expect-u8 (v name)
+  (let ((n (xae-expect-int v name)))
+    (if (and (>= n 0) (<= n 255))
+      n
+      (xae-raise "u8 element out of range (expected 0..255)"))))
+
+;; Validates a proper list of i32 elements within the 134,217,724-element i32-vec cap.
+(def xae-check-i32-list (xs who cnt)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (>= cnt 134217724)
+       (xae-raise (cat who ": list exceeds max i32-vec length"))
+       (progn
+         (xae-expect-i32 (car xs) who)
+         (xae-check-i32-list (cdr xs) who (+ cnt 1)))))
+    (t (xae-raise "Expected pair"))))
+
+;; Validates a proper list of u8 bytes within the 268,435,456-element u8-vec cap.
+(def xae-check-u8-list (xs who cnt)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (>= cnt 268435456)
+       (xae-raise (cat who ": list exceeds max u8-vec length"))
+       (progn
+         (xae-expect-u8 (car xs) who)
+         (xae-check-u8-list (cdr xs) who (+ cnt 1)))))
+    (t (xae-raise "Expected pair"))))
+
+;; Validates a proper list of numeric f32 elements within the 134,217,724-element f32-vec cap.
+(def xae-check-f32-list (xs who cnt)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (>= cnt 134217724)
+       (xae-raise (cat who ": list exceeds max f32-vec length"))
+       (progn
+         (xae-expect-f64num (car xs) who)
+         (xae-check-f32-list (cdr xs) who (+ cnt 1)))))
+    (t (xae-raise "Expected pair"))))
+
+(xae-def-b xae-b-f32-vecp "f32-vecp" f32-vecp any)
+(xae-def-b xae-b-f32-vec-len "f32-vec-len" f32-vec-len f32vec)
+
+;; Builtin handler for f32-vec-make enforcing size 0..134217724 and numeric fill value.
+(def xae-b-f32-vec-make (args genv)
+  (xae-arity2 args "f32-vec-make")
+  (let ((n (xae-expect-idx (car args) "f32-vec-make")))
+    (if (or (< n 0) (> n 134217724))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 134217724 elements)")
+      (let ((fill (xae-expect-f64num (cadr args) "f32-vec-make")))
+        (f32-vec-make n fill)))))
+
+;; Builtin handler for f32-vec-from-list checking list length and element types before building an f32-vec.
+(def xae-b-f32-vec-from-list (args genv)
+  (let ((xs (xae-arity1 args "f32-vec-from-list")))
+    (xae-check-f32-list xs "f32-vec-from-list" 0)
+    (f32-vec-from-list xs)))
+
+(xae-def-b-ref xae-b-f32-vec-ref "f32-vec-ref" f32vec cidx f32-vec-len f32-vec-ref)
+(xae-def-b-set xae-b-f32-vec-set "f32-vec-set" f32vec f64num f32-vec-len f32-vec-set)
+(xae-def-b-veclen2 xae-b-f32-vec-dot "f32-vec-dot" f32vec f32-vec-len f32-vec-dot)
+(xae-def-b-veclen2 xae-b-f32-vec-add "f32-vec-add" f32vec f32-vec-len f32-vec-add)
+(xae-def-b xae-b-f32-vec-scale "f32-vec-scale" f32-vec-scale f32vec f64num)
+(xae-def-b xae-b-f32-vec-sum "f32-vec-sum" f32-vec-sum f32vec)
+
+(xae-def-b xae-b-i32-vecp "i32-vecp" i32-vecp any)
+(xae-def-b xae-b-i32-vec-len "i32-vec-len" i32-vec-len i32vec)
+
+;; Builtin handler for i32-vec-make enforcing size 0..134217724 and signed 32-bit fill value.
+(def xae-b-i32-vec-make (args genv)
+  (xae-arity2 args "i32-vec-make")
+  (let ((n (xae-expect-idx (car args) "i32-vec-make")))
+    (if (or (< n 0) (> n 134217724))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 134217724 elements)")
+      (let ((fill (xae-expect-i32 (cadr args) "i32-vec-make")))
+        (i32-vec-make n fill)))))
+
+;; Builtin handler for i32-vec-from-list checking list length and i32 element range before building an i32-vec.
+(def xae-b-i32-vec-from-list (args genv)
+  (let ((xs (xae-arity1 args "i32-vec-from-list")))
+    (xae-check-i32-list xs "i32-vec-from-list" 0)
+    (i32-vec-from-list xs)))
+
+(xae-def-b-ref xae-b-i32-vec-ref "i32-vec-ref" i32vec cidx i32-vec-len i32-vec-ref)
+(xae-def-b-set xae-b-i32-vec-set "i32-vec-set" i32vec i32 i32-vec-len i32-vec-set)
+(xae-def-b-veclen2 xae-b-i32-vec-add "i32-vec-add" i32vec i32-vec-len i32-vec-add)
+
+;; i32-vec-dot is exact (mathematical integer, BigInt when needed).
+(def xae-i32-dot-loop (a b i n acc)
+  (if (fx>= i n)
+    acc
+    (xae-i32-dot-loop a b (fx+ i 1) n
+      (+ acc (* (i32-vec-ref a i) (i32-vec-ref b i))))))
+
+;; Builtin handler for i32-vec-dot checking equal lengths and computing an exact arbitrary-precision dot product.
+(def xae-b-i32-vec-dot (args genv)
+  (xae-arity2 args "i32-vec-dot")
+  (let ((a (xae-expect-i32vec (car args) "i32-vec-dot"))
+        (b (xae-expect-i32vec (cadr args) "i32-vec-dot")))
+    (if (not (fx= (i32-vec-len a) (i32-vec-len b)))
+      (xae-raise "Index out of bounds")
+      (xae-i32-dot-loop a b 0 (i32-vec-len a) 0))))
+
+(xae-def-b xae-b-i32-vec-sum "i32-vec-sum" i32-vec-sum i32vec)
+
+(xae-def-b xae-b-u8-vecp "u8-vecp" u8-vecp any)
+(xae-def-b xae-b-u8-vec-len "u8-vec-len" u8-vec-len u8vec)
+
+;; Builtin handler for u8-vec-make enforcing size 0..268435456 and byte fill value in 0..255.
+(def xae-b-u8-vec-make (args genv)
+  (xae-arity2 args "u8-vec-make")
+  (let ((n (xae-expect-idx (car args) "u8-vec-make")))
+    (if (or (< n 0) (> n 268435456))
+      (xae-raise "Vector size out of range (valid sizes are 0 to 268435456 elements)")
+      (let ((fill (xae-expect-u8 (cadr args) "u8-vec-make")))
+        (u8-vec-make n fill)))))
+
+;; Builtin handler for u8-vec-from-list checking list length and byte element range before building a u8-vec.
+(def xae-b-u8-vec-from-list (args genv)
+  (let ((xs (xae-arity1 args "u8-vec-from-list")))
+    (xae-check-u8-list xs "u8-vec-from-list" 0)
+    (u8-vec-from-list xs)))
+
+(xae-def-b-ref xae-b-u8-vec-ref "u8-vec-ref" u8vec cidx u8-vec-len u8-vec-ref)
+(xae-def-b-set xae-b-u8-vec-set "u8-vec-set" u8vec u8 u8-vec-len u8-vec-set)
+
+;; Copy string bytes with the same bounds and persistent semantics as compiled code.
+(def xae-b-u8-vec-copy-str (args genv)
+  (xae-arity3 args "u8-vec-copy-str")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-copy-str"))
+         (s (xae-expect-str (nth 2 args) "u8-vec-copy-str"))
+         (i (xae-expect-cidx (cadr args) "u8-vec-copy-str")))
+    (if (or (< i 0) (> i (- (u8-vec-len v) (len s))))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy-str v i s))))
+
+;; Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+(def xae-arity-exact (args (n i64) name)
+  (let ((got (xae-proper-list-len-loop args 0)))
+    (if (fx= got n) args (xae-raise-arity "function" n got))))
+
+;; True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+;; runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+;; no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+(def xae-span2d-ok ((vlen i64) (off i64) (st i64) (w i64) (rows i64)) -> bool
+  (cond
+    ((> off vlen) nil)
+    ((or (= rows 0) (= w 0)) t)
+    ((> w (- vlen off)) nil)
+    ((or (= rows 1) (= st 0)) t)
+    (t (<= (- rows 1) (fx/ (- (- vlen off) w) st)))))
+
+;; Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+;; stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+(def xae-b-u8-vec-copy-str-2d (args genv)
+  (xae-arity-exact args 5 "u8-vec-copy-str-2d")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-copy-str-2d"))
+         (s (xae-expect-str (nth 4 args) "u8-vec-copy-str-2d"))
+         (off (xae-expect-cidx (nth 1 args) "u8-vec-copy-str-2d"))
+         (st (xae-expect-cidx (nth 2 args) "u8-vec-copy-str-2d"))
+         (rows (xae-expect-cidx (nth 3 args) "u8-vec-copy-str-2d")))
+    (if (or (< off 0) (< st 0) (< rows 0) (not (xae-span2d-ok (u8-vec-len v) off st (len s) rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy-str-2d v off st rows s))))
+
+;; Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+;; non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+;; it was before the call even when it is the destination itself.
+(def xae-b-u8-vec-blit-2d (args genv)
+  (xae-arity-exact args 8 "u8-vec-blit-2d")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-blit-2d"))
+         (s (xae-expect-u8vec (nth 3 args) "u8-vec-blit-2d"))
+         (doff (xae-expect-cidx (nth 1 args) "u8-vec-blit-2d"))
+         (dst (xae-expect-cidx (nth 2 args) "u8-vec-blit-2d"))
+         (soff (xae-expect-cidx (nth 4 args) "u8-vec-blit-2d"))
+         (sst (xae-expect-cidx (nth 5 args) "u8-vec-blit-2d"))
+         (w (xae-expect-cidx (nth 6 args) "u8-vec-blit-2d"))
+         (rows (xae-expect-cidx (nth 7 args) "u8-vec-blit-2d")))
+    (if (or (< doff 0) (< dst 0) (< soff 0) (< sst 0) (< w 0) (< rows 0)
+            (not (xae-span2d-ok (u8-vec-len d) doff dst w rows))
+            (not (xae-span2d-ok (u8-vec-len s) soff sst w rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-blit-2d d doff dst s soff sst w rows))))
+
+;; Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
+(def xae-b-u8-vec-find (args genv)
+  (xae-arity3 args "u8-vec-find")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-find"))
+         (b (xae-expect-u8 (cadr args) "u8-vec-find"))
+         (st (xae-expect-cidx (nth 2 args) "u8-vec-find"))
+         (n (u8-vec-len v)))
+    (if (or (< st 0) (> st n))
+      (xae-raise "Index out of bounds")
+      (u8-vec-find v b st))))
+
+(xae-def-b xae-b-u8-vec-sum "u8-vec-sum" u8-vec-sum u8vec)
+
+;; Builtin handler for f64 converting an integer, f64, or numeric string into an IEEE-754 f64.
+(def xae-b-f64 (args genv)
+  (let ((v (xae-arity1 args "f64")))
+    (if (or (numberp v) (f64p v) (stringp v))
+      (f64 v)
+      (xae-raise "Expected integer"))))
+
+(xae-def-b xae-b-f64-to-int "f64->int" f64->int f64num)
+(xae-def-b xae-b-f64-to-str "f64->str" f64->str f64num)
+(xae-def-b xae-b-f64p "f64p" f64p any)
+(xae-def-b xae-b-f64-add "f64+" f64+ f64num f64num)
+(xae-def-b xae-b-f64-sub "f64-" f64- f64num f64num)
+(xae-def-b xae-b-f64-mul "f64*" f64* f64num f64num)
+(xae-def-b xae-b-f64-div "f64/" f64/ f64num f64num)
+(xae-def-b xae-b-f64sqrt "f64sqrt" f64sqrt f64num)
+(xae-def-b xae-b-f64-lt "f64<" f64< f64num f64num)
+(xae-def-b xae-b-f64-gt "f64>" f64> f64num f64num)
+(xae-def-b xae-b-f64-eq "f64=" f64= f64num f64num)
+
+;; Validates that a builtin argument is a persistent vector (pvec), raising a nonl error matching AOT.
+(def xae-expect-pvec (v name)
+  (if (pvecp v)
+    v
+    (xae-raise-nonl (cat name ": expected pvec"))))
+
+(xae-def-b xae-b-pvec-empty "pvec-empty" pvec-empty)
+(xae-def-b xae-b-pvecp "pvecp" pvecp any)
+(xae-def-b xae-b-pvec-len "pvec-len" pvec-len pvec)
+(xae-def-b-ref xae-b-pvec-ref "pvec-ref" pvec idx pvec-len pvec-ref)
+(xae-def-b-set xae-b-pvec-set "pvec-set" pvec any pvec-len pvec-set)
+(xae-def-b xae-b-pvec-push "pvec-push" pvec-push pvec any)
+
+;; Private stdlib twin of `pvecp` (reserved by the compiler; lib/result.aln calls it so user overrides cannot hijack it).
+(def xae-b-xa-pvec-ok-p (args genv) (xae-b-pvecp args genv))
+
+;; Private stdlib twin of `pvec-len` used by lib/result.aln (same checks and messages as the public builtin).
+(def xae-b-xa-pvec-len (args genv) (xae-b-pvec-len args genv))
+
+;; Private stdlib twin of `pvec-ref` used by lib/result.aln (same checks and messages as the public builtin).
+(def xae-b-xa-pvec-ref (args genv) (xae-b-pvec-ref args genv))
+
+;; --- 8h. 1-Token Default Builtins & Polymorphic Ops ---
+
+;; Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
+(def xae-map-kv-loop (xs acc (plain bool))
+  (cond
+    ((null xs) acc)
+    ((null (cdr xs))
+     (xae-raise "map expects even number of key/value arguments"))
+    (t (xae-map-kv-loop (cddr xs) (xae-map-put-eq acc (car xs) (cadr xs) plain) plain))))
+
+;; Builtin handler for variadic (map k1 v1 ...) map construction.
+(def xae-b-map (args genv)
+  (xae-map-kv-loop args (map) (xae-genv-plain-maps-p genv)))
+
+;; Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
+(def xae-b-len (args genv)
+  (let ((x (xae-arity1 args "len")))
+    (cond
+      ((null x) 0)
+      ((stringp x) (len x))
+      ((xae-mapp x) (xae-map-len-val x))
+      ((vecp x) (len (xae-vec-unwrap x)))
+      ((i64-vecp x) (i64-vec-len x))
+      ((f64-vecp x) (f64-vec-len x))
+      ((f32-vecp x) (f32-vec-len x))
+      ((i32-vecp x) (i32-vec-len x))
+      ((u8-vecp x) (u8-vec-len x))
+      ((slicep x) (len x))
+      ((pvecp x) (pvec-len x))
+      ((pairp x) (len x))
+      (t (xae-raise (cat "len expects str, vec, map, slice, or list, got " (xae-type-name x)))))))
+
+;; Builtin handler for polymorphic at dispatching indexed access across vecs, packed vecs, pvecs, slices, strings, and lists.
+(def xae-b-at (args genv)
+  (xae-arity2 args "at")
+  (let ((seq (car args)))
+    (cond
+      ((xae-vecp seq) (xae-b-vec-ref args genv))
+      ((i64-vecp seq) (xae-b-i64-vec-ref args genv))
+      ((f64-vecp seq) (xae-b-f64-vec-ref args genv))
+      ((f32-vecp seq) (xae-b-f32-vec-ref args genv))
+      ((i32-vecp seq) (xae-b-i32-vec-ref args genv))
+      ((u8-vecp seq) (xae-b-u8-vec-ref args genv))
+      ((pvecp seq) (xae-b-pvec-ref args genv))
+      ((slicep seq) (xae-b-slice-ref args genv))
+      ((stringp seq) (xae-b-char-code-at args genv))
+      ((or (pairp seq) (null seq))
+       (let ((idx (xae-expect-idx (cadr args) "at")))
+         (if (< idx 0)
+           nil
+           (xae-nth-walk idx seq))))
+      (t (xae-raise (cat "at expects str, list, vec, typed vec, or slice, got " (xae-type-name seq)))))))
+
+;; Builtin handler for polymorphic put dispatching functional update across maps, vecs, packed vecs, and pvecs.
+(def xae-b-put (args genv)
+  (xae-arity3 args "put")
+  (let ((col (car args)))
+    (cond
+      ((xae-mapp col) (xae-map-put-eq col (cadr args) (nth 2 args) (xae-genv-plain-maps-p genv)))
+      ((vecp col) (xae-b-vec-set args genv))
+      ((i64-vecp col) (xae-b-i64-vec-set args genv))
+      ((f32-vecp col) (xae-b-f32-vec-set args genv))
+      ((i32-vecp col) (xae-b-i32-vec-set args genv))
+      ((u8-vecp col) (xae-b-u8-vec-set args genv))
+      ((pvecp col) (xae-b-pvec-set args genv))
+      ((f64-vecp col) (xae-b-f64-vec-set args genv))
+      (t (xae-raise (cat "put expects vec, typed vec, f64-vec, or map, got " (xae-type-name col)))))))
+
+;; Builtin handler for polymorphic str converting atoms directly and falling back to xae-format-sexp for containers.
+(def xae-b-str (args genv)
+  (let ((x (xae-arity1 args "str")))
+    (cond
+      ((stringp x) x)
+      ((null x) "nil")
+      ((eq x t) "t")
+      ((symbolp x) (str x))
+      ((numberp x) (str x))
+      ((f64p x) (str x))
+      ((slicep x) (str x))
+      (t (xae-format-sexp x)))))
+
+;; Builtin handler for sym interning a symbol from a symbol, string, or byte slice.
+(def xae-b-sym (args genv)
+  (let ((x (xae-arity1 args "sym")))
+    (cond
+      ((symbolp x) x)
+      ((stringp x) (sym x))
+      ((slicep x) (sym x))
+      (t (xae-raise (cat "sym expects str, sym, or slice, got " (xae-type-name x)))))))
+
+;; Builtin handler for int converting integers, f64s, or lenient decimal strings into integers.
+(def xae-b-int (args genv)
+  (let ((x (xae-arity1 args "int")))
+    (cond
+      ((numberp x) x)
+      ((f64p x) (int x))
+      ((stringp x)
+       (int x))
+      (t (xae-raise (cat "int expects integer, str, or f64, got " (xae-type-name x)))))))
+
+;; Builtin handler for byte aliasing 2-arg char-code-at string byte indexing.
+(def xae-b-byte (args genv)
+  (xae-arity2 args "byte")
+  (xae-b-char-code-at args genv))
+
+;; Builtin handler for 3-arg map-get-or / get-or returning the stored value (including nil) when present or default otherwise.
+(def xae-b-map-get-or (args genv)
+  (xae-arity3 args "map-get-or")
+  (let ((m (car args))
+        (k (cadr args))
+        (default (nth 2 args)))
+    (if (not (xae-mapp m))
+      (xae-raise-nonl "map-get-or: expected map")
+      (xae-map-get-eq m k default (xae-genv-plain-maps-p genv)))))
+
+;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
+(def xae-b-vec-get-or (args genv)
+  (xae-arity3 args "vec-get-or")
+  (let ((v (car args))
+        (i (cadr args))
+        (default (nth 2 args)))
+    (cond
+      ((not (xae-vecp v)) (xae-raise-nonl "vec-get-or: expected vec"))
+      ((not (numberp i)) (xae-raise-nonl "vec-get-or: expected integer index"))
+      (t (vec-get-or (xae-vec-unwrap v) i default)))))
+
+;; Builtin handler for 3-arg pvec-get-or supporting negative indices and returning default when out of bounds.
+(def xae-b-pvec-get-or (args genv)
+  (xae-arity3 args "pvec-get-or")
+  (let ((v (car args))
+        (i (cadr args))
+        (default (nth 2 args)))
+    (cond
+      ((not (pvecp v)) (xae-raise-nonl "pvec-get-or: expected pvec"))
+      ((not (numberp i)) (xae-raise-nonl "pvec-get-or: expected integer index"))
+      (t (pvec-get-or v i default)))))
+
+;; Builtin handler for 2-arg list-head-or returning car on pairs, default on nil, or raising on non-lists.
+(def xae-b-list-head-or (args genv)
+  (xae-arity2 args "list-head-or")
+  (let ((xs (car args))
+        (default (cadr args)))
+    (cond
+      ((pairp xs) (car xs))
+      ((null xs) default)
+      (t (xae-raise-nonl "list-head-or: expected list")))))
+
+;; Probes once whether the host compiled runtime supports native nested xa-try (1 yes, -1 no).
+(def xae-probe-native-nest-try () !try
+  (let ((p (xa-try (lambda () (xa-try (lambda () t))))))
+    (if (and (vecp p) (eq (at p 0) 'ok)
+             (vecp (at p 1)) (eq (at (at p 1) 0) 'ok))
+      1
+      -1)))
+
+;; (xa-try thunk) -> #(ok v) | #(err msg); catches evaluator errors and native
+;; runtime errors alike (used for batch differential testing). Nestable both
+;; before and after native nestable xa-try lands.
+;; Translates native xa-try + catch-return envelopes into #(ok v) or #(err msg) with AOT newline parity and state restoration.
+(def xae-try-unwrap (r genv)
+  (let ((d0 (xae-genv-depth genv))
+        (c0 (xae-genv-chk genv))
+        (b0 (xae-genv-barrier genv))
+        (td0 (xae-genv-try-depth genv)))
+    (if (eq (at r 0) 'ok)
+      (let ((res (at r 1)))
+        (cond
+          ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ok-sentinel))
+           (values (vec 'ok (at res 1))
+                   (xae-genv-with-try-depth
+                     (xae-genv-with-barrier
+                       (xae-genv-with-chk
+                         (xae-genv-with-depth (at res 2) d0) c0) b0) td0)))
+          ((and (pairp res) (eq (car res) xae-err-sentinel))
+           (values (vec 'err (if (vecp (cdr res)) (at (cdr res) 1) (cat (cdr res) "\n"))) genv))
+          ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ret-sentinel))
+           (values (vec 'err "return-val outside catch-return\n") genv))
+          (t (return-val res))))
+      (values r genv))))
+
+;; Builtin handler for nestable xa-try catching both evaluator-raised and native runtime errors into #(ok v) or #(err msg).
+(def xae-b-xa-try (args genv) (!io !fs !net !exec !actors !jit !try)
+  (let ((f (xae-arity1 args "xa-try")))
+    (if (or (not (functionp f)) (xae-futurep f))
+      (xae-raise "xa-try expects a 0-arg function")
+      (let* ((td (xae-genv-try-depth genv))
+             (nc0 (xae-genv-nest-try genv))
+             (nc (if (and (fx= td 0) (fx= nc0 0)) (xae-probe-native-nest-try) nc0))
+             (g0 (if (fx= nc nc0) genv (xae-genv-with-nest-try genv nc)))
+             (igenv (xae-genv-with-try-depth (xae-genv-with-barrier g0 nil) (fx+ td 1))))
+        (if (and (fx> td 0) (not (fx= nc 1)))
+          (xae-try-unwrap
+            (vec 'ok
+              (catch-return
+                (bind (v ng) (xae-apply-nt f nil igenv)
+                  (vec xae-ok-sentinel v ng))))
+            g0)
+          (xae-try-unwrap
+            (xa-try (lambda ()
+                      (catch-return
+                        (bind (v ng) (xae-apply-nt f nil igenv)
+                          (vec xae-ok-sentinel v ng)))))
+            g0))))))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 (Neon R60 MED-1 parity): a plain two-element `-> (T pred)` return on a trait method stays part of the
+;; trait signature, so an impl must restate it. Every compiled build rejected an impl declared `-> i64`, while
+;; alien-eval compared only the base types and silently dropped the trait's predicate.
+(trait (C a)
+  (mk ((x a)) -> (i64 (> result 0))))
+(impl (C i64)
+  (def mk ((x i64)) -> i64 x))
+(def main () -> i64 (mk -5))

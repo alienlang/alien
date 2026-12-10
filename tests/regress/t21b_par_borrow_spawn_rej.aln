@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar B rejection: a spawn closure inside a par-let branch cannot capture a borrowed &T parameter.
+
+;; Rejects capturing borrowed &i64-vec v inside a nested lambda passed to spawn.
+(def- f ((v &i64-vec)) -> i64 !actors
+  (par-let ((a (progn (spawn (lambda () (i64-vec-len v))) 1)) (b (i64-vec-sum v)))
+    (fx+ a b)))
+
+;; Calls f with a vector.
+(def main () !actors (f (i64-vec-make 4 1)))

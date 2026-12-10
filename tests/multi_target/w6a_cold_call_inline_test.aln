@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w6a_cold_call_inline_test.aln -- W6A AIR-H inliner fast-path / cold-slow-path deliverable:
+;;;   1. A multi-value (`(values i64 i64 i64 i64)`) `!ffi` helper (`fast-scan-str`) whose fast path calls three
+;;;      whitelisted leaf FFI runtime routines (`ffi-read-u8` + `ffi-find-json-special` + `ffi-copy-at`) and whose
+;;;      cold slow path tailcalls a private `def-` escape handler (`cold-escape`) INLINES COMPLETELY into its
+;;;      caller at `-O2 --emit-air-l` (zero `(call (sym fast-scan-str)` and zero `(call (sym cold-escape)` left).
+;;;   2. Both the fast path AND the cold slow path return exact scalar results across `-O1`, `-O2`,
+;;;      `--gc-size 65536`, and AArch64 (under `qemu-aarch64`, `[SKIP]` when absent).
+;;;   3. Self-recursive helpers (`self-tc` tailcalling itself) are NEVER falsely inlined into their callers.
+;;;   4. `alien-ir-verify --file` passes 100% on the resulting AIR.
+;;; Usage: ./tests/multi_target/w6a_cold_call_inline_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Alien program exercising the fast-path / cold-tailcall-slow-path multi-value inlining pattern.
+(def- w6a-source () -> str
+  (cat
+    "(def- cold-escape ((p int) (lo fixnum) (hi fixnum)) -> (values i64 i64 i64 i64) !ffi\n"
+    "  (values -1 lo hi 0))\n"
+    "(def- fast-scan-str ((p int) (lo fixnum) (hi fixnum)) -> (values i64 i64 i64 i64) !ffi\n"
+    "  (let ((b (ffi-read-u8 p lo)))\n"
+    "    (if (= b 34)\n"
+    "      (let ((sp (ffi-find-json-special p lo hi))\n"
+    "            (_ (ffi-copy-at p lo p lo 1)))\n"
+    "        (values 1 b sp lo))\n"
+    "      (cold-escape p lo hi))))\n"
+    "(def probe ((p int) (lo fixnum) (hi fixnum)) -> i64 !ffi\n"
+    "  (bind (a b c d) (fast-scan-str p lo hi)\n"
+    "    (+ (* a 1000000) (* b 10000) (* c 100) d)))\n"
+    "(def run-check () -> i64 (!io !ffi)\n"
+    "  (let* ((p (ffi-alloc-buf 8))\n"
+    "         (_ (ffi-write-u8 p 0 34))\n"
+    "         (_1 (ffi-write-u8 p 1 65))\n"
+    "         (fast (probe p 0 2))\n"
+    "         (_2 (ffi-write-u8 p 0 48))\n"
+    "         (slow (probe p 0 2)))\n"
+    "    (ffi-free-buf p 8)\n"
+    "    (if (and (= fast 1340000) (= slow -999800))\n"
+    "      (progn (print \"W6A_OK\") 0)\n"
+    "      (progn (print (cat \"fast=\" (str fast) \" slow=\" (str slow))) 1))))\n"))
+
+;; Alien program with a self-tailcalling helper that must NEVER be inlined into its caller.
+(def- w6a-self-tc-src () -> str
+  (cat
+    "(def- self-tc ((n i64)) -> i64\n"
+    "  (if (= n 0) 42 (self-tc (- n 1))))\n"
+    "(def self-caller ((n i64)) -> i64\n"
+    "  (self-tc n))\n"
+    "(def run-check () -> i64 (if (= (self-caller 3) 42) 0 1))\n"))
+
+;; Compile src for one lane; return bool whether `needle` appears in stdout.
+(def- w6a-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))
+                (needle str)) -> bool (!exec !io !fs-ro)
+  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
+         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
+                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
+                compile))
+         (ok (and (= (at run 0) 0) (s/contains (at run 1) needle))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
+    (if ok nil (print-err (cat (at run 1) (at run 2))))
+    ok))
+
+;; Confirm `fast-scan-str` and `cold-escape` leave no residual direct-call at `-O2 --emit-air-l`.
+(def- w6a-air-check ((src str)) -> bool (!exec !io)
+  (let* ((lr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
+         (lt (at lr 1))
+         (ok (and (= (at lr 0) 0)
+                  (not (s/contains lt "(call (sym fast-scan-str)"))
+                  (not (s/contains lt "(call (sym cold-escape)"))
+                  (s/contains lt "(call.rt (sym rt_ffi_find_json_special)")
+                  (s/contains lt "(call.rt (sym rt_ffi_copy_at)"))))
+    (print (if ok "[PASS] optimized AIR-L (fast-path + cold-tailcall slow path inlined)"
+                  "[FAIL] optimized AIR-L"))
+    (if ok nil (print-err (cat (at lr 1) "\n" (at lr 2))))
+    ok))
+
+;; Confirm self-tailcalling helper is NEVER inlined into its caller.
+(def- w6a-self-tc-check ((src str)) -> bool (!exec !io)
+  (let* ((lr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
+         (lt (at lr 1))
+         (ok (and (= (at lr 0) 0)
+                  (s/contains lt "(tailcall (sym self-tc)"))))
+    (print (if ok "[PASS] self-recursive tailcall preserved (no false inline)"
+                  "[FAIL] self-recursive tailcall was wrongly inlined"))
+    (if ok nil (print-err (cat (at lr 1) "\n" (at lr 2))))
+    ok))
+
+;; Confirm `alien-ir-verify --file` accepts the W6A source.
+(def- w6a-ir-verify ((src str)) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+         (ok (= (at r 0) 0)))
+    (print (if ok "[PASS] alien-ir-verify --file" "[FAIL] alien-ir-verify --file"))
+    (if ok nil (print-err (cat (at r 1) (at r 2))))
+    ok))
+
+;; Execute the native x86_64 lanes, AArch64 cross-check if qemu is available, and all AIR-L checks.
+;; Regression for shorter-returning `val` tailcall inside multi-value helper: MUST NOT inline into a
+;; mismatched-arity non-tail `call` (verified by both `alien-ir-verify --file` and `-O2 --emit-air-l`).
+(def- w6a-short-tc-src () -> str
+  (cat
+    "(def- cold-one ((x int)) (if (<= x 0) 999 (+ (cold-one (- x 1)) (/ 100 3))))\n"
+    "(def- fast-two ((x int)) (if (= x 0) (values 10 20) (cold-one x)))\n"
+    "(def probe ((x int)) (bind (a b) (fast-two x) (list a b)))\n"
+    "(def run-check () -> i64 !io (print (probe 0)) (print (probe 2)) 0)\n"))
+
+(def- w6a-short-tc-check ((src str)) -> bool (!exec !io)
+  (let* ((r1 (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+         (r2 (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
+         (ok (and (= (at r1 0) 0) (= (at r2 0) 0))))
+    (print (if ok "[PASS] shorter-return tailcall arity guard (HIGH-1 regression)"
+                  "[FAIL] shorter-return tailcall arity guard"))
+    (if ok nil (print-err (cat (at r1 1) (at r1 2) (at r2 1) (at r2 2))))
+    ok))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] W6A cold-call-inline test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w6a_cold_call_inline"))
+           (src (cat tmp "/probe.aln"))
+           (self-src (cat tmp "/self.aln"))
+           (stc-src (cat tmp "/short_tc.aln"))
+           (bin (cat tmp "/probe"))
+           (_ (write-file src (w6a-source)))
+           (_2 (write-file self-src (w6a-self-tc-src)))
+           (_3 (write-file stc-src (w6a-short-tc-src)))
+           (air (w6a-air-check src))
+           (iv (w6a-ir-verify src))
+           (selfp (w6a-self-tc-check self-src))
+           (stc (w6a-short-tc-check stc-src))
+           (o1 (w6a-lane src bin "-O1" "x86_64-linux" nil nil "W6A_OK"))
+           (o2 (w6a-lane src bin "-O2" "x86_64-linux" nil nil "W6A_OK"))
+           (gc (w6a-lane src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W6A_OK"))
+           (qemu (sh/which "qemu-aarch64"))
+           (a64 (if qemu (w6a-lane src bin "-O2" "aarch64-linux" (list qemu) nil "W6A_OK")
+                  (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") t))))
+      (sh/rm-rf tmp)
+      (if (and air iv selfp stc o1 o2 gc a64) 0 1))))

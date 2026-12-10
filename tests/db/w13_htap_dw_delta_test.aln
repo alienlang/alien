@@ -1,0 +1,368 @@
+;;; tests/db/w13_htap_dw_delta_test.aln -- Wave 13-4 End-to-End HTAP DwDeltaTable Bridge Tests
+;;; Verifies:
+;;;   1. Exact analytical parity (COUNT, SUM, AVG, MIN, MAX, GROUP BY on DwStrDict & i64 columns)
+;;;      between live HtapDeltaSession -> dw.aql / DwPlan vs fresh full rebuild across:
+;;;      inserts, upserts (base & delta), deletes (base & delta & full-stripe), delete+reinsert,
+;;;      insert+delete, multi-stripe accumulation, explicit compaction, and auto-compaction.
+;;;   2. Strict monotonic (tx-id, lsn) fencing and fail-closed schema/PK/DDL validation.
+;;;   3. Real ADBW WAL replay via db.wal/wal-replay: full replay, torn-tail clean prefix
+;;;      recovery, mid-frame corruption fail-closed rejection, epoch mismatch, and stale replay.
+
+(import result :as r)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.dw_htap_delta :as hd)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.db_bridge :as dwb)
+(import dw.aql :as da)
+(import dw.format :as fmt)
+(import dw.htap_delta :as dd)
+
+;; Assert a boolean invariant with a case-specific diagnostic.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error label)))
+
+;; Unwrap a DB Result or abort with its error message.
+(def- (db-ok a) ((rr (r/Result a dt/DbErr))) -> a
+  (match rr ((r/Ok x) x) ((r/Err e) (error (dt/db-err-msg e)))))
+
+;; Unwrap a DW Result or abort with its error message.
+(def- (dw-ok a) ((rr (r/Result a s/DwErr))) -> a
+  (match rr ((r/Ok x) x) ((r/Err e) (error (s/dw-err-msg e)))))
+
+;; Build a multi-type analytical table schema with integer PK, string dict group, nullable amount, and real score.
+(def- orders-schema () -> dt/TableSchema
+  (dt/make-tableschema 1 "orders" 1 "id"
+                       (list (dt/make-coldef "id" 'i64 nil "")
+                             (dt/make-coldef "region" 'text nil "")
+                             (dt/make-coldef "part" 'i64 nil "")
+                             (dt/make-coldef "amount" 'i64 t "")
+                             (dt/make-coldef "score" 'f64 nil ""))
+                       nil 'full))
+
+;; Build a deterministic order row.
+(def- order-row ((pk i64) (region str) (part i64) (amount dt/DbVal) (score f64)) -> dt/DbRow
+  (dt/make-dbrow pk (vec (dt/DbInt pk) (dt/DbText region) (dt/DbInt part) amount (dt/DbReal score))))
+
+;; Pick one of four region names by index.
+(def- region-name ((i i64)) -> str
+  (let ((m (fxmod (if (fx< i 0) (fx- 0 i) i) 4)))
+    (cond
+      ((fx= m 0) "us-east")
+      ((fx= m 1) "us-west")
+      ((fx= m 2) "eu-central")
+      (t "ap-south"))))
+
+;; Populate a vector of n deterministic rows starting at pk-base (straddling multiple 2,048-row stripes).
+(def- fill-base-rows ((i i64) (n i64) (pk-base i64) (out (!vec dt/DbRow))) -> (vec dt/DbRow)
+  (if (fx>= i n)
+    out
+    (let* ((pk (fx+ pk-base i))
+           (amt (if (fx= (fxmod i 17) 0) (dt/DbNull) (dt/DbInt (fx+ 10 (fxmod (fx* i 37) 500)))))
+           (sc (f64/ (f64 (fxmod (fx* i 13) 100)) 4.0))
+           (row (order-row pk (region-name i) (fxmod i 8) amt sc)))
+      (fill-base-rows (fx+ i 1) n pk-base (put out i row)))))
+
+;; Execute an AQL query directly on a DwTable.
+(def- run-aql ((tbl c/DwTable) (sql str)) -> (list (pvec s/DwVal))
+  (da/dwaqlresult-rows (dw-ok (da/dw-aql-query (s/dw-default-config) (put (map) "orders" tbl) sql))))
+
+;; Verify full analytical parity (global agg, GROUP BY region StrDict, GROUP BY part, filtered agg)
+;; against BOTH htap-delta-rebuild-baseline AND dw.db_bridge/dw-db-ingest-snap.
+(def- assert-parity ((sess hd/HtapDeltaSession) (label str)) -> bool
+  (let* ((snap (hd/htap-delta-snap sess))
+         (sc (orders-schema))
+         (live-tbl (hd/htap-delta-query-snapshot sess))
+         (rebuilt-dict (dw-ok (hd/htap-delta-rebuild-baseline snap sc t)))
+         (rebuilt-stock (car (dw-ok (dwb/dw-db-ingest-snap (s/dw-sbbf-make-table) snap "orders"))))
+         (q-glob "(query :from orders :select ((count *) (sum amount) (min amount) (max amount) (avg score)))")
+         (q-reg "(query :from orders :group (region) :select (region (count *) (sum amount) (min amount) (max amount)) :order ((asc region)))")
+         (q-part "(query :from orders :where (>= amount 100) :group (part) :select (part (count *) (sum amount)) :order ((asc part)))")
+         (a-glob (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess q-glob))))
+         (a-reg (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess q-reg))))
+         (a-part (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess q-part))))
+         (a-exact (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-exact sess q-reg)))))
+    (and (check (fx= (hd/htap-delta-total-rows sess) (st/db-snap-count snap 1)) (cat label ": row count"))
+         (check (fx= (hd/htap-delta-watermark sess) (st/dbsnap-lsn snap)) (cat label ": watermark LSN"))
+         (check (equal a-glob (run-aql rebuilt-dict q-glob)) (cat label ": global agg vs dict rebuild"))
+         (check (equal a-glob (run-aql rebuilt-stock q-glob)) (cat label ": global agg vs stock rebuild"))
+         (check (equal a-reg (run-aql rebuilt-dict q-reg)) (cat label ": GROUP BY region vs dict rebuild"))
+         (check (equal a-reg (run-aql rebuilt-stock q-reg)) (cat label ": GROUP BY region vs stock rebuild"))
+         (check (equal a-reg a-exact) (cat label ": GROUP BY region vs exact ref eval"))
+         (check (equal a-part (run-aql rebuilt-dict q-part)) (cat label ": filtered GROUP BY part vs dict rebuild"))
+         (check (equal a-part (run-aql rebuilt-stock q-part)) (cat label ": filtered GROUP BY part vs stock rebuild"))
+         (check (fx= (c/dwtable-total-rows live-tbl) (st/db-snap-count snap 1)) (cat label ": snapshot total rows")))))
+
+;; Test typed DwPlan execution via htap-delta-query-plan directly on the live snapshot.
+(def- assert-plan-parity ((sess hd/HtapDeltaSession)) -> bool
+  (let* ((scan (da/aql-scan "orders" (pvec-push (pvec-push (pvec-empty) 1) 3)))
+         (agg (da/aql-agg scan (pvec-push (pvec-empty) 0)
+                          (pvec-push (pvec-push (pvec-empty) (da/aql-count-star "cnt"))
+                                     (da/aql-sum 1 nil "tot"))))
+         (plan (da/aql-sort agg (pvec-push (pvec-empty) (p/make-dwsortkey 0 nil nil))))
+         (got (dw-ok (hd/htap-delta-query-plan sess plan)))
+         (ref (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess
+                "(query :from orders :group (region) :select (region (count *) (sum amount)) :order ((asc region)))")))))
+    (check (equal got ref) "typed DwPlan GROUP BY region parity")))
+
+;; Apply n consecutive small batches to accumulate delta stripes with mixed inserts, upserts, and deletes.
+(def- apply-multi-batches ((sess hd/HtapDeltaSession) (step i64) (n i64)) -> hd/HtapDeltaSession
+  (if (fx>= step n)
+    sess
+    (let* ((tx (fx+ (hd/htap-delta-tx-id sess) 1))
+           (lsn (fx+ (hd/htap-delta-watermark sess) 10))
+           (new-pk (fx+ 50000 (fx* step 5)))
+           (upd-pk (fx+ 100 (fx* step 3)))
+           (del-pk (fx+ 2100 (fx* step 2)))
+           (r-ins (order-row new-pk (cat "zone-" (str (fxmod step 3))) (fxmod step 8)
+                             (dt/DbInt (fx+ 700 step)) 12.5))
+           (r-upd (order-row upd-pk "latam-new" (fxmod (fx+ step 1) 8)
+                             (dt/DbInt (fx+ 900 step)) 25.0))
+           (ops (list (st/TxnPut 1 new-pk r-ins) (st/TxnPut 1 upd-pk r-upd) (st/TxnDel 1 del-pk)))
+           (sess2 (dw-ok (hd/htap-delta-apply-batch sess tx lsn ops))))
+      (apply-multi-batches sess2 (fx+ step 1) n))))
+
+;; Exercise inserts, upserts (base & delta), deletes, delete+reinsert, multi-stripe accumulation, and compaction.
+(def- test-lifecycle-and-parity () -> bool
+  (let* ((sc (orders-schema))
+         (empty (db-ok (st/db-create-table (st/db-empty-snap "w13-htap-000001!") sc)))
+         ;; 4,200 rows starting at PK -100 -> 3 base stripes (2048 + 2048 + 104).
+         (rows (fill-base-rows 0 4200 -100 (vec-make 4200 (order-row 0 "us-east" 0 (dt/DbInt 0) 0.0))))
+         (base (db-ok (st/db-snap-bulk-put-rows empty 1 rows)))
+         (s0 (dw-ok (hd/htap-delta-open base sc 16)))
+         ;; Batch 1: pure inserts with brand-new dictionary string "me-central".
+         (b1-ops (list (st/TxnPut 1 9000 (order-row 9000 "me-central" 3 (dt/DbInt 1000) 9.5))
+                       (st/TxnPut 1 9001 (order-row 9001 "me-central" 3 (dt/DbNull) 1.5))))
+         (s1 (dw-ok (hd/htap-delta-apply-batch s0 1 10 b1-ops)))
+         ;; Batch 2: upsert in base stripe (-50), upsert in delta stripe (9000), delete in base (2000),
+         ;; delete in delta (9001), delete non-existent PK (777777), insert+delete same PK (9999),
+         ;; delete+reinsert same PK (50).
+         (b2-ops (list (st/TxnPut 1 -50 (order-row -50 "apac-upd" 1 (dt/DbInt 888) 4.25))
+                       (st/TxnPut 1 9000 (order-row 9000 "me-central-v2" 3 (dt/DbInt 2500) 8.5))
+                       (st/TxnDel 1 2000)
+                       (st/TxnDel 1 9001)
+                       (st/TxnDel 1 777777)
+                       (st/TxnPut 1 9999 (order-row 9999 "ephemeral" 0 (dt/DbInt 1) 1.0))
+                       (st/TxnDel 1 9999)
+                       (st/TxnDel 1 50)
+                       (st/TxnPut 1 50 (order-row 50 "reborn" 5 (dt/DbInt 333) 3.5))))
+         (s2 (dw-ok (hd/htap-delta-apply-batch s1 2 20 b2-ops)))
+         ;; Batch 3: reinsert previously deleted PK 2000 & 9001, plus empty-ops batch advancing LSN.
+         (s3 (dw-ok (hd/htap-delta-apply-batch s2 3 30
+                      (list (st/TxnPut 1 2000 (order-row 2000 "us-east" 2 (dt/DbInt 444) 2.0))
+                            (st/TxnPut 1 9001 (order-row 9001 "eu-central" 4 (dt/DbInt 555) 5.0))))))
+         (s4 (dw-ok (hd/htap-delta-apply-batch s3 4 40 nil)))
+         ;; Accumulate 10 delta stripes (threshold=16 so still uncompacted), then explicitly compact!
+         (s5 (apply-multi-batches s4 0 10))
+         (scnt-before (hd/htap-delta-stripe-count s5))
+         (wm-before (hd/htap-delta-watermark s5))
+         (s6 (hd/htap-delta-compact s5))
+         ;; Post-compaction batch to verify watermark continuity and further upserts/deletes after compact.
+         (s7 (dw-ok (hd/htap-delta-apply-batch s6 (fx+ (hd/htap-delta-tx-id s6) 1) (fx+ wm-before 5)
+                      (list (st/TxnDel 1 50000)
+                            (st/TxnPut 1 50005 (order-row 50005 "post-compact" 7 (dt/DbInt 777) 7.75)))))))
+    (and (assert-parity s0 "base open")
+         (assert-parity s1 "after pure inserts")
+         (assert-parity s2 "after mixed base/delta upserts & deletes")
+         (assert-parity s3 "after reinsert of deleted PKs")
+         (assert-parity s4 "after empty-ops watermark advance")
+         (check (fx>= scnt-before 10) "multi-stripe accumulation must retain >= 10 delta stripes before compact")
+         (assert-parity s5 "after 10 accumulated delta stripes")
+         (check (fx= (hd/htap-delta-stripe-count s6) 0) "compact must drain delta stripes to 0")
+         (check (fx= (hd/htap-delta-watermark s6) wm-before) "compact must preserve exact watermark LSN")
+         (assert-parity s6 "after explicit htap-delta-compact")
+         (assert-parity s7 "after post-compaction mutations")
+         (assert-plan-parity s7))))
+
+;; Test auto-compaction trigger when delta stripes reach compact-thresh, plus DwStrView mode & full-stripe delete.
+(def- test-autocompact-and-strview () -> bool
+  (let* ((sc (orders-schema))
+         (empty (db-ok (st/db-create-table (st/db-empty-snap "w13-htap-000002!") sc)))
+         (base (db-ok (st/db-snap-bulk-put-rows empty 1
+                        (vec (order-row 1 "alpha" 0 (dt/DbInt 10) 1.0)
+                             (order-row 2 "beta" 1 (dt/DbInt 20) 2.0)))))
+         (s0 (dw-ok (hd/htap-delta-open-opts base sc 3 nil)))
+         (s1 (dw-ok (hd/htap-delta-apply-batch s0 1 1 (list (st/TxnPut 1 3 (order-row 3 "gamma" 2 (dt/DbInt 30) 3.0))))))
+         (s2 (dw-ok (hd/htap-delta-apply-batch s1 2 2 (list (st/TxnPut 1 4 (order-row 4 "alpha" 0 (dt/DbInt 40) 4.0))))))
+         ;; 3rd delta stripe hits compact-thresh=3 -> auto-compacts to 0 delta stripes!
+         (s3 (dw-ok (hd/htap-delta-apply-batch s2 3 3 (list (st/TxnPut 1 5 (order-row 5 "beta" 1 (dt/DbInt 50) 5.0))))))
+         ;; Delete ALL rows -> empty table!
+         (s4 (dw-ok (hd/htap-delta-apply-batch s3 4 4
+                      (list (st/TxnDel 1 1) (st/TxnDel 1 2) (st/TxnDel 1 3) (st/TxnDel 1 4) (st/TxnDel 1 5))))))
+    (and (check (fx= (hd/htap-delta-stripe-count s2) 2) "2 delta stripes before threshold")
+         (check (fx= (hd/htap-delta-stripe-count s3) 0) "auto-compact triggered at threshold=3")
+         (assert-parity s3 "after auto-compact in DwStrView mode")
+         (check (fx= (hd/htap-delta-total-rows s4) 0) "all rows deleted -> 0 total rows")
+         (check (fx= (c/dwtable-total-rows (hd/htap-delta-query-snapshot s4)) 0) "empty snapshot after deleting all rows"))))
+
+;; Verify strict monotonic (tx-id, lsn) fencing and fail-closed schema/PK/DDL validation.
+(def- test-fencing-and-validation () -> bool
+  (let* ((sc (orders-schema))
+         (empty (db-ok (st/db-create-table (st/db-empty-snap "w13-htap-000003!") sc)))
+         (base (db-ok (st/db-snap-put empty 1 (order-row 10 "us-east" 0 (dt/DbInt 50) 1.0))))
+         (s0 (dw-ok (hd/htap-delta-open base sc 8)))
+         (s1 (dw-ok (hd/htap-delta-apply-batch s0 5 100
+                      (list (st/TxnPut 1 11 (order-row 11 "us-west" 1 (dt/DbInt 60) 2.0))))))
+         (bad-pk-row (dt/make-dbrow 99 (vec (dt/DbInt 99) (dt/DbText "x") (dt/DbInt 0) (dt/DbInt 1) (dt/DbReal 0.0))))
+         (bad-type-row (dt/make-dbrow 12 (vec (dt/DbInt 12) (dt/DbInt 123) (dt/DbInt 0) (dt/DbInt 1) (dt/DbReal 0.0))))
+         (bad-null-row (dt/make-dbrow 13 (vec (dt/DbInt 13) (dt/DbNull) (dt/DbInt 0) (dt/DbInt 1) (dt/DbReal 0.0)))))
+    (and (check (r/err-p (hd/htap-delta-apply-batch s1 6 100 nil)) "duplicate LSN must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 99 nil)) "stale LSN must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 5 101 nil)) "duplicate tx-id must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 4 101 nil)) "stale tx-id must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 -1 nil)) "negative LSN must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 101 (list (st/TxnPut 1 12 bad-pk-row))))
+                "TxnPut key != dbrow-pk must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 101 (list (st/TxnPut 1 12 bad-type-row))))
+                "wrong column value type must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 101 (list (st/TxnPut 1 13 bad-null-row))))
+                "NULL in non-nullable column must be rejected")
+         (check (r/err-p (hd/htap-delta-apply-batch s1 6 101 (list (st/TxnSchemaReg sc))))
+                "DDL on watched table must be rejected")
+         (check (fx= (hd/htap-delta-watermark s1) 100) "failed batches must not mutate watermark")
+         (assert-parity s1 "state intact after rejected batches"))))
+
+;; Pure adapter bridging db.wal/wal-replay into htap-delta-apply-wal.
+(def- wal-replay-adapter ((base st/DbSnap) (epoch i64) (bytes str))
+    -> (r/Result (tuple st/DbSnap i64 i64 bool) dt/DbErr)
+  (match (wal/wal-replay base epoch bytes)
+    ((r/Err e) (r/Err e))
+    ((r/Ok rec)
+     (r/Ok (vec (wal/walrecovery-snap rec) (wal/walrecovery-last-valid-off rec)
+                (wal/walrecovery-truncated-bytes rec) (wal/walrecovery-needs-rollover rec))))))
+
+;; Flip one byte at pos in string s to synthesize mid-frame WAL corruption.
+(def- flip-byte-at ((s str) (pos i64)) -> str
+  (let* ((b (byte s pos))
+         (nb (fxxor b 255)))
+    (cat (sub s 0 pos) (bytes-byte nb) (sub s (fx+ pos 1) (len s)))))
+
+;; Verify real ADBW WAL replay: full replay, torn-tail prefix recovery, and mid-frame corruption fail-closed.
+(def- test-wal-replay () -> bool
+  (let* ((sc (orders-schema))
+         (empty (db-ok (st/db-create-table (st/db-empty-snap "w13-wal-0000001!") sc)))
+         (base (db-ok (st/db-snap-bulk-put-rows empty 1
+                        (vec (order-row 1 "us-east" 0 (dt/DbInt 100) 1.0)
+                             (order-row 2 "us-west" 1 (dt/DbInt 200) 2.0)
+                             (order-row 3 "eu-central" 2 (dt/DbInt 300) 3.0)))))
+         (s0 (dw-ok (hd/htap-delta-open base sc 8)))
+         (hdr (db-ok (wal/wal-header-encode (st/dbsnap-db-uuid base) 1)))
+         ;; Txn 1: insert PK 4, upsert PK 1, delete PK 2.
+         (ops1 (list (st/TxnPut 1 4 (order-row 4 "ap-south" 3 (dt/DbInt 400) 4.0))
+                     (st/TxnPut 1 1 (order-row 1 "us-east-v2" 0 (dt/DbInt 150) 1.5))
+                     (st/TxnDel 1 2)))
+         (enc1 (db-ok (wal/wal-encode-txn base 1 1 ops1)))
+         (wal1 (cat hdr enc1))
+         ;; Replay snap1 to encode Txn 2 consecutively on top of Txn 1!
+         (rec1 (db-ok (wal/wal-replay base 1 wal1)))
+         (snap1 (wal/walrecovery-snap rec1))
+         (ops2 (list (st/TxnPut 1 5 (order-row 5 "us-west" 1 (dt/DbInt 500) 5.0))
+                     (st/TxnDel 1 3)))
+         (enc2 (db-ok (wal/wal-encode-txn snap1 (fx+ (st/dbsnap-lsn snap1) 1) 2 ops2)))
+         (wal12 (cat wal1 enc2))
+         ;; 1. Torn-tail single txn: truncate last byte of wal1 -> clean prefix at header (0 txns applied).
+         (torn1 (sub wal1 0 (fx- (len wal1) 1)))
+         (r-torn1 (dw-ok (hd/htap-delta-apply-wal s0 1 torn1 wal-replay-adapter)))
+         ;; 2. Torn-tail multi-txn: full Txn 1 + truncated Txn 2 -> Txn 1 cleanly recovered, Txn 2 dropped!
+         (torn12 (sub wal12 0 (fx- (len wal12) 5)))
+         (r-torn12 (dw-ok (hd/htap-delta-apply-wal s0 1 torn12 wal-replay-adapter)))
+         ;; 3. Full replay of Txn 1 + Txn 2 from s0!
+         (r-full (dw-ok (hd/htap-delta-apply-wal s0 1 wal12 wal-replay-adapter)))
+         ;; 4. Incremental suffix replay: apply Txn 2 on top of r-torn12's session!
+         (wal2-suffix (cat hdr enc2))
+         (r-suffix (dw-ok (hd/htap-delta-apply-wal (hd/htapwalresult-session r-torn12) 1 wal2-suffix wal-replay-adapter)))
+         ;; 5. Mid-frame corruption: flip a byte inside Txn 1 payload while Txn 2 bytes follow -> fail closed!
+         (corrupt (flip-byte-at wal12 (fx+ (len hdr) 40))))
+    (and (check (fx= (hd/htapwalresult-last-valid-off r-torn1) (len hdr)) "torn single txn stops at header")
+         (check (hd/htapwalresult-needs-rollover r-torn1) "torn single txn flags needs-rollover")
+         (check (fx= (hd/htap-delta-watermark (hd/htapwalresult-session r-torn1)) 0) "torn single txn keeps watermark 0")
+         (check (fx= (hd/htapwalresult-last-valid-off r-torn12) (len wal1)) "torn multi-txn recovers exact Txn 1 boundary")
+         (check (fx> (hd/htapwalresult-truncated-bytes r-torn12) 0) "torn multi-txn reports truncated bytes")
+         (check (hd/htapwalresult-needs-rollover r-torn12) "torn multi-txn flags needs-rollover")
+         (assert-parity (hd/htapwalresult-session r-torn12) "after torn-tail prefix recovery (Txn 1 only)")
+         (check (fx= (hd/htapwalresult-last-valid-off r-full) (len wal12)) "full WAL replay reaches end")
+         (check (not (hd/htapwalresult-needs-rollover r-full)) "clean WAL does not need rollover")
+         (assert-parity (hd/htapwalresult-session r-full) "after full 2-txn WAL replay")
+         (assert-parity (hd/htapwalresult-session r-suffix) "after incremental WAL suffix replay")
+         (check (r/err-p (hd/htap-delta-apply-wal s0 1 corrupt wal-replay-adapter))
+                "mid-frame WAL corruption must fail closed")
+         (check (r/err-p (hd/htap-delta-apply-wal s0 2 wal12 wal-replay-adapter))
+                "WAL epoch mismatch must fail closed")
+         (check (r/err-p (hd/htap-delta-apply-wal (hd/htapwalresult-session r-full) 1 wal1 wal-replay-adapter))
+                "stale WAL replay must fail closed"))))
+
+;; Verify every stripe of a DwTable snapshot passes ALNDW1 dw-stripe-validate.
+(def- validate-all-stripes ((sc s/DwSchema) (ss (pvec c/DwStripe)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (check (r/ok-p (fmt/dw-stripe-validate sc (pvec-ref ss i))) "ALNDW1 stripe validation")
+         (validate-all-stripes sc ss (fx+ i 1) n))))
+
+;; Generate n sequential insert ops with bounded or unique region strings and periodic NULL amounts.
+(def- make-bulk-inserts ((i i64) (end i64) (uniq bool) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (if (fx>= i end)
+    (reverse acc)
+    (let ((amt (if (fx= (fxmod i 19) 0) (dt/DbNull) (dt/DbInt i)))
+          (reg (if uniq (cat "uniq-" (str i)) (cat "reg-" (str (fxmod i 16))))))
+      (make-bulk-inserts (fx+ i 1) end uniq
+        (cons (st/TxnPut 1 i (order-row i reg (fxmod i 8) amt 1.0)) acc)))))
+
+;; Verify ALNDW1 stripe validity, pure-insert base-stripes preservation, and prefix chunk sharing across StrDict/StrView.
+(def- test-alndw1-suppression-validity () -> bool
+  (let* ((sc (orders-schema))
+         (e0 (db-ok (st/db-create-table (st/db-empty-snap "w13-alndw1-0001!") sc)))
+         (base (db-ok (st/db-snap-bulk-put-rows e0 1
+                        (vec (order-row 1 "alpha" 0 (dt/DbInt 10) 1.0)
+                             (order-row 2 "beta" 1 (dt/DbInt 20) 2.0)
+                             (order-row 3 "gamma" 2 (dt/DbInt 30) 3.0)
+                             (order-row 4 "delta" 3 (dt/DbInt 40) 4.0)))))
+         (s0 (dw-ok (hd/htap-delta-open-opts base sc 8 t)))
+         ;; Pure insert batch (including fresh PK and non-existent PK delete) must leave base-stripes eq to s0.
+         (bs0 (dd/dwdeltatable-base-stripes (hd/htap-delta-table s0)))
+         (s-ins (dw-ok (hd/htap-delta-apply-batch s0 1 5
+                         (list (st/TxnPut 1 5 (order-row 5 "eps" 4 (dt/DbInt 50) 5.0))
+                               (st/TxnDel 1 999999)))))
+         (bs-ins (dd/dwdeltatable-base-stripes (hd/htap-delta-table s-ins)))
+         ;; Delete 2 of 4 base rows so old dict len (4) > surviving rows (2): must compact dict for ALNDW1 validity.
+         (s1 (dw-ok (hd/htap-delta-apply-batch s-ins 2 10 (list (st/TxnDel 1 2) (st/TxnDel 1 3)))))
+         ;; Insert 4,200 bounded-dict rows (3 chunks: 2048 + 2048 + 104); deleting from chunk 1 keeps chunk 0 eq.
+         (s2 (dw-ok (hd/htap-delta-apply-batch s1 3 20 (make-bulk-inserts 100 4300 nil nil))))
+         (ds2 (dd/dwdeltatable-delta-stripes (hd/htap-delta-table s2)))
+         (ch0-before (pvec-ref (c/dwstripe-chunks (pvec-ref ds2 (fx- (pvec-len ds2) 1))) 0))
+         (s3 (dw-ok (hd/htap-delta-apply-batch s2 4 30 (list (st/TxnDel 1 2200)))))
+         (ds3 (dd/dwdeltatable-delta-stripes (hd/htap-delta-table s3)))
+         (ch0-after (pvec-ref (c/dwstripe-chunks (pvec-ref ds3 (fx- (pvec-len ds3) 1))) 0))
+         ;; Insert 2,100 unique-dict rows, then delete from chunk 0 (triggers combined dict compaction + grid rechunk).
+         (s4 (dw-ok (hd/htap-delta-apply-batch s3 5 40 (make-bulk-inserts 5000 7100 t nil))))
+         (s5 (dw-ok (hd/htap-delta-apply-batch s4 6 50 (list (st/TxnDel 1 5005)))))
+         ;; StrView multi-chunk suppression check (ensures bulk byte-slice rechunk preserves offsets and values).
+         (sv0 (dw-ok (hd/htap-delta-open-opts base sc 8 nil)))
+         (sv1 (dw-ok (hd/htap-delta-apply-batch sv0 1 10 (make-bulk-inserts 100 2300 t nil))))
+         (sv2 (dw-ok (hd/htap-delta-apply-batch sv1 2 20 (list (st/TxnDel 1 105) (st/TxnDel 1 150)))))
+         (t1 (hd/htap-delta-query-snapshot s1))
+         (t3 (hd/htap-delta-query-snapshot s3))
+         (t5 (hd/htap-delta-query-snapshot s5))
+         (tv2 (hd/htap-delta-query-snapshot sv2)))
+    (and (check (eq bs0 bs-ins) "pure insert batch must preserve base-stripes identity")
+         (check (eq ch0-before ch0-after) "chunk-1 suppression must preserve untouched chunk 0 by identity")
+         (validate-all-stripes (c/dwtable-schema t1) (c/dwtable-stripes t1) 0 (pvec-len (c/dwtable-stripes t1)))
+         (validate-all-stripes (c/dwtable-schema t3) (c/dwtable-stripes t3) 0 (pvec-len (c/dwtable-stripes t3)))
+         (validate-all-stripes (c/dwtable-schema t5) (c/dwtable-stripes t5) 0 (pvec-len (c/dwtable-stripes t5)))
+         (validate-all-stripes (c/dwtable-schema tv2) (c/dwtable-stripes tv2) 0 (pvec-len (c/dwtable-stripes tv2)))
+         (assert-parity s1 "after base StrDict shrink")
+         (assert-parity s3 "after chunk-1 delta suppression")
+         (assert-parity s5 "after chunk-0 delta dict+grid suppression")
+         (assert-parity sv2 "after StrView multi-chunk delta suppression"))))
+
+;; Run all Wave 13-4 HTAP DwDeltaTable test suites.
+(def main () -> i64 !io
+  (let* ((_ (test-lifecycle-and-parity))
+         (_ (test-autocompact-and-strview))
+         (_ (test-fencing-and-validation))
+         (_ (test-wal-replay))
+         (_ (test-alndw1-suppression-validity)))
+    (print "PASS: w13_htap_dw_delta_test (lifecycle, parity, DwStrDict, compaction, fencing, ADBW WAL)\n")
+    0))

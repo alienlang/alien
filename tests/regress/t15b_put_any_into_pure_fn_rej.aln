@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 review: put of an unknown value into a field making an effect claim is an unguarded cast.
+(def forge (x) x)
+(def pure-put ((r (record (:h (fn (str) i64 !pure))))) -> i64
+  (funcall (get (put r ':h (forge (lambda (s) (len s)))) ':h) "x"))
+(def main () (pure-put (map ':h (lambda ((s str)) -> i64 (len s)))))

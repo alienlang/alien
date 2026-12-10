@@ -1,0 +1,342 @@
+;;; lib/ml/lora.aln -- Pure Low-Rank Adaptation (LoRA) adapters, application, and merging
+;;;
+;;; 100% pure (--caps none). Implements LoRA adapter initialization with exact
+;;; zero-perturbation (scaled Gaussian A, exact zero B), pure lazy effective
+;;; parameter construction so autograd differentiates only with respect to
+;;; adapters while base weights remain frozen, zero-overhead weight merging,
+;;; and parameter efficiency accounting.
+;;;
+;;; Orientation: for a 2D target W (d0, d1) this module stores <key>.lora_A (d0, r)
+;;; and <key>.lora_B (r, d1) with delta = A @ B. For an HF Linear weight (out, in)
+;;; that is A (out, r) and B (r, in): the transpose-free mirror of HF PEFT, whose
+;;; lora_A.weight is (r, in) and lora_B.weight is (out, r) with delta = B @ A. Use
+;;; lora-adapters-from-peft / lora-adapters-to-peft to convert (a pure key swap).
+;;;
+;;; Effective weights from lora-apply-params are lazy LoRA nodes: any matmul that
+;;; consumes one (x @ W' or x @ W'^T, as in nn/linear-fwd) is built as
+;;; x @ W + ((x @ A) * s) @ B, the low-rank activation projection, so forward and
+;;; backward passes never materialize the (d0, d1) delta.
+
+(module ml.lora
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.philox :as ph)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.nn :as nn)
+  (import ml.autograd :as ag)
+  (export LoraConfig make-loraconfig loraconfig-p
+          loraconfig-rank loraconfig-alpha loraconfig-target-suffixes
+          lora-target-key-p
+          lora-init-adapters lora-apply-params lora-merge-into-base
+          lora-param-count lora-base-param-count
+          lora-adapters-from-peft lora-adapters-to-peft)
+
+  ;; Configuration for LoRA low-rank adapters targeting matching parameter key suffixes.
+  (struct LoraConfig
+    (rank i64)
+    (alpha f64)
+    (target-suffixes (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates LoraConfig rank and alpha hyperparameters.
+  (def- validate-lora-cfg ((cfg LoraConfig)) -> bool
+    (let* ((r (loraconfig-rank cfg))
+           (a (loraconfig-alpha cfg)))
+      (cond
+        ((fx<= r 0) (error "lora: rank must be positive"))
+        ((not (num/f64-finite-p a)) (error "lora: alpha must be finite"))
+        ((f64< a 0.0) (error "lora: alpha must be non-negative"))
+        ((let ((sc (f64/ a (f64 r))))
+           (or (not (num/f64-finite-p sc)) (f64> sc 3.4028234663852886e38)))
+         (error "lora: alpha / rank must be finite in f32"))
+        (t t))))
+
+  ;; Converts an integer seed or Philox key pair into a normalized Philox key pair.
+  (def- seed-to-key ((seed any)) -> (pair i64 i64)
+    (if (pairp seed)
+      (ph/rng-key (car seed) (cdr seed))
+      (ph/rng-key-from-int seed)))
+
+  ;; Returns t iff string key ends with any suffix in suffixes.
+  (def- matches-any-suffix-p ((k str) (suffixes (list str))) -> bool
+    (cond
+      ((null suffixes) nil)
+      ((s/ends-with k (car suffixes)) t)
+      (t (matches-any-suffix-p k (cdr suffixes)))))
+
+  ;; Returns t iff parameter key k matches one of lora-cfg's target suffixes.
+  (def lora-target-key-p ((k str) (lora-cfg LoraConfig)) -> bool
+    (matches-any-suffix-p k (loraconfig-target-suffixes lora-cfg)))
+
+  ;; Returns t iff w is a 2D weight with positive dimensions (a zero-size target needs
+  ;; no adapters, and d0 > 0 keeps the 1/sqrt(d0) init scale finite).
+  (def- adaptable-weight-p ((w ten/Tensor)) -> bool
+    (and (fx= (ten/tensor-rank w) 2)
+         (fx> (car (ten/tensor-shape w)) 0)
+         (fx> (cadr (ten/tensor-shape w)) 0)))
+
+  ;; Initializes LoRA A/B adapter tensors for all matching non-empty 2D weights in sorted key order.
+  (def- init-adapters-loop ((ks (list str)) (base-params (map str ten/Tensor))
+                            (lora-cfg LoraConfig) (key (pair i64 i64))
+                            (idx i64) (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (w (get base-params k)))
+        (if (and (lora-target-key-p k lora-cfg) (adaptable-weight-p w))
+          (let* ((sh (ten/tensor-shape w))
+                 (d0 (car sh))
+                 (d1 (car (cdr sh)))
+                 (dt (ten/tensor-dtype w))
+                 (r (loraconfig-rank lora-cfg))
+                 (std (if (fx<= d0 0) 0.0 (f64/ 1.0 (f64sqrt (f64 d0)))))
+                 (a-f32 (nn/init-normal-tensor (ph/rng-split key idx) (list d0 r) std))
+                 (a (if (eq dt 'f32) a-f32 (ten/ml-eval-pure (ops/t-cast a-f32 dt))))
+                 (b (ten/ml-eval-pure (ten/tensor-zeros (list r d1) dt)))
+                 ((acc1 (!map str ten/Tensor)) (put acc (cat k ".lora_A") a))
+                 ((acc2 (!map str ten/Tensor)) (put acc1 (cat k ".lora_B") b)))
+            (init-adapters-loop (cdr ks) base-params lora-cfg key (fx+ idx 1) acc2))
+          (init-adapters-loop (cdr ks) base-params lora-cfg key idx acc)))))
+
+  ;; Checks a target update before applying it, avoiding accidental broadcasting or the wrong rank scale.
+  (def- validate-lora-update ((w ten/Tensor) (a ten/Tensor) (b ten/Tensor) (rank i64) (key str)) -> bool
+    (let ((shape (ten/tensor-shape w))
+          (dt (ten/tensor-dtype w)))
+      (cond
+        ((not (fx= (ten/tensor-rank w) 2)) (error (cat "lora: expected 2D target weight " key)))
+        ((or (not (eq dt (ten/tensor-dtype a))) (not (eq dt (ten/tensor-dtype b))))
+         (error (cat "lora: adapter dtype does not match target " key)))
+        ((or (not (equal (ten/tensor-shape a) (list (car shape) rank)))
+             (not (equal (ten/tensor-shape b) (list rank (cadr shape)))))
+         (error (cat "lora: adapter shape does not match target and configured rank for " key)))
+        (t t))))
+
+  ;; Rounds f64 to IEEE f32 via zero-alloc bin_codec (bit-identical to num/f32-round).
+  (def- f32-round-fast ((x f64)) -> f64
+    (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+  ;; Packs a contiguous pure pvec of f64 values into a flat f64-vec for fast inner loops.
+  (def- pvec-to-f64-vec-loop ((pv any) (i i64) (acc (list f64))) -> f64-vec
+    (if (fx< i 0)
+      (f64-vec-from-list acc)
+      (pvec-to-f64-vec-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Computes exact left-to-right f64 dot product A[row, :] . B[:, col] matching tensor.aln/eval-matmul.
+  (def- lora-dot-loop ((av f64-vec) (bv f64-vec) (ai i64) (bi i64) (d1 i64) (left i64) (acc f64)) -> f64
+    (if (fx<= left 0)
+      acc
+      (lora-dot-loop av bv (fx+ ai 1) (fx+ bi d1) d1 (fx- left 1)
+                     (f64+ acc (f64* (f64-vec-ref av ai) (f64-vec-ref bv bi))))))
+
+  ;; Fused flat row-major loop computing f32(w[i, j] + f32(f32(dot) * scale_f32)) using one scratch !f32-vec for hardware rounding.
+  (def- lora-merge-loop ((wpv any) (w-is-fill bool) (w-fill f64)
+                         (av f64-vec) (bv f64-vec) (i i64) (j i64)
+                         (d0 i64) (r i64) (d1 i64) (a-row i64) (w-row i64)
+                         (scale-f32 f64) (rbuf !f32-vec) (dst any)) -> any
+    (cond
+      ((fx>= i d0) dst)
+      ((fx>= j d1)
+       (lora-merge-loop wpv w-is-fill w-fill av bv (fx+ i 1) 0 d0 r d1
+                        (fx+ a-row r) (fx+ w-row d1) scale-f32 rbuf dst))
+      (t
+       (let* (((rb1 !f32-vec) (put rbuf 0 (lora-dot-loop av bv a-row j d1 r 0.0)))
+              (dot (f32-vec-ref rb1 0))
+              ((rb2 !f32-vec) (put rb1 0 (f64* dot scale-f32)))
+              (delta (f32-vec-ref rb2 0))
+              (wv (if w-is-fill w-fill (pvec-ref wpv (fx+ w-row j))))
+              ((rb3 !f32-vec) (put rb2 0 (f64+ wv delta)))
+              (out (f32-vec-ref rb3 0)))
+         (lora-merge-loop wpv w-is-fill w-fill av bv i (fx+ j 1) d0 r d1 a-row w-row
+                          scale-f32 rb3 (pvec-push dst out))))))
+
+  ;; Returns t iff tensor t is a contiguous offset-0 pure-buf f32 tensor.
+  (def- pure-contig-f32-p ((t ten/Tensor)) -> bool
+    (and (eq (ten/tensor-dtype t) 'f32)
+         (ten/tensor-is-pure-p t)
+         (ten/tensor-contiguous-p t)
+         (fx= (ten/tensor-offset t) 0)))
+
+  ;; Returns t iff tensor t is a lazy f32 'fill op tensor.
+  (def- lazy-fill-f32-p ((t ten/Tensor)) -> bool
+    (let ((nd (ten/tensor-node t)))
+      (and (eq (ten/tensor-dtype t) 'f32)
+           (null (ten/tensor-storage t))
+           (pairp nd)
+           (eq (car nd) 'op)
+           (eq (car (cdr nd)) 'fill))))
+
+  ;; Keeps runtime-backed weights deferred and realizes host weights when merging.
+  (def- maybe-materialize-weight ((w ten/Tensor) (materialize-p bool) (has-rt bool)) -> ten/Tensor
+    (if (and materialize-p (not has-rt) (not (ten/tensor-is-pure-p w)))
+      (ten/ml-eval-pure w)
+      w))
+
+  ;; Materializes fused f32 W + scale * (A @ B) in one pass when inputs are pure/fill f32, else falls back.
+  (def- materialize-lora-merge ((w ten/Tensor) (a ten/Tensor) (b ten/Tensor)
+                                (combined ten/Tensor) (scale-f32 f64) (has-rt bool)) -> ten/Tensor
+    (cond
+      (has-rt combined)
+      ((and (pure-contig-f32-p a)
+            (pure-contig-f32-p b)
+            (or (pure-contig-f32-p w) (lazy-fill-f32-p w)))
+       (let* ((wsh (ten/tensor-shape w))
+              (d0 (car wsh))
+              (d1 (car (cdr wsh)))
+              (r (car (cdr (ten/tensor-shape a))))
+              (apv (car (cdr (ten/tensor-storage a))))
+              (bpv (car (cdr (ten/tensor-storage b))))
+              (av (pvec-to-f64-vec-loop apv (fx- (pvec-len apv) 1) nil))
+              (bv (pvec-to-f64-vec-loop bpv (fx- (pvec-len bpv) 1) nil))
+              (w-is-fill (lazy-fill-f32-p w))
+              (wpv (if w-is-fill nil (car (cdr (ten/tensor-storage w)))))
+              (w-fill (if w-is-fill (car (car (cdr (cdr (cdr (ten/tensor-node w)))))) 0.0))
+              ((rbuf !f32-vec) (f32-vec-make 1 0.0))
+              (out-pv (lora-merge-loop wpv w-is-fill w-fill av bv 0 0 d0 r d1 0 0 scale-f32 rbuf (pvec-empty))))
+         (ten/make-tensor (ten/tensor-id-lo combined) (ten/tensor-id-hi combined)
+                          'f32 wsh (ten/tensor-strides combined) 0
+                          (list 'pure-buf out-pv) (ten/tensor-node combined))))
+      (t (ten/ml-eval-pure combined))))
+
+  ;; Builds effective or materialized merged parameters from base-params and adapters using affine !map.
+  (def- apply-or-merge-loop ((ks (list str)) (base-params (map str ten/Tensor))
+                             (adapters (map str ten/Tensor)) (lora-cfg LoraConfig)
+                             (scale f64) (scale-f32 f64) (scale-t-f32 ten/Tensor)
+                             (materialize-p bool)
+                             (acc (!map str ten/Tensor))) -> (!map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (w (get base-params k))
+             (base-rt (ten/tensor-is-rt-p w))
+             (out-w
+               (if (lora-target-key-p k lora-cfg)
+                 (let* ((ka (cat k ".lora_A"))
+                        (kb (cat k ".lora_B"))
+                        (a-opt (map-get-or adapters ka nil))
+                        (b-opt (map-get-or adapters kb nil)))
+                   (cond
+                     ((and (null a-opt) (null b-opt))
+                      (maybe-materialize-weight w materialize-p base-rt))
+                     ((or (null a-opt) (null b-opt))
+                      (error (cat "lora: missing A or B adapter for " k)))
+                     (t
+                      (let ((_ (validate-lora-update w a-opt b-opt (loraconfig-rank lora-cfg) k)))
+                        (if (f64= scale 0.0)
+                          (maybe-materialize-weight w materialize-p base-rt)
+                          (let* ((wdt (ten/tensor-dtype w))
+                                 (scale-t (if (eq wdt 'f32) scale-t-f32 (ten/tensor-full '() wdt scale)))
+                                 (delta (ops/t-mul (ops/t-matmul a-opt b-opt) scale-t)))
+                            ;; Keep the lazy low-rank projection for unmerged weights.
+                            (if materialize-p
+                              (materialize-lora-merge w a-opt b-opt (ops/t-add w delta) scale-f32
+                                                      (or base-rt (ten/tensor-is-rt-p a-opt)
+                                                          (ten/tensor-is-rt-p b-opt)))
+                              (ten/make-lora-eff-tensor w delta a-opt b-opt scale-t))))))))
+                 (maybe-materialize-weight w materialize-p base-rt))))
+        (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale scale-f32 scale-t-f32 materialize-p
+                             (put acc k out-w)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public LoRA API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates trainable LoRA adapter map (<key>.lora_A Gaussian [d0, r], <key>.lora_B exact zeros [r, d1]).
+  (def lora-init-adapters ((base-params (map str ten/Tensor)) (lora-cfg LoraConfig) (seed any))
+    -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (key (seed-to-key seed))
+           (sorted-ks (s/sort-strings (map-keys base-params)))
+           ((acc (!map str ten/Tensor)) (make-map)))
+      (init-adapters-loop sorted-ks base-params lora-cfg key 0 acc)))
+
+  ;; Returns lazy effective parameter map where targeted weights equal W + (alpha / r) * (lora_A @ lora_B);
+  ;; matmuls consuming them use the low-rank activation projection instead of the dense delta.
+  (def lora-apply-params ((base-params (map str ten/Tensor))
+                          (adapters (map str ten/Tensor))
+                          (lora-cfg LoraConfig)) -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg))))
+           (scale-f32 (f32-round-fast scale))
+           (scale-t-f32 (ten/tensor-full '() 'f32 scale))
+           ((acc (!map str ten/Tensor)) (make-map)))
+      (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale scale-f32 scale-t-f32 nil acc)))
+
+  ;; Materializes merged weights W + (alpha / r) * (lora_A @ lora_B) for zero-overhead inference/export.
+  (def lora-merge-into-base ((base-params (map str ten/Tensor))
+                             (adapters (map str ten/Tensor))
+                             (lora-cfg LoraConfig)) -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg))))
+           (scale-f32 (f32-round-fast scale))
+           (scale-t-f32 (ten/tensor-full '() 'f32 scale))
+           ((acc (!map str ten/Tensor)) (make-map)))
+      (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale scale-f32 scale-t-f32 t acc)))
+
+  ;; Returns the total number of trainable scalar parameters across all LoRA adapter tensors.
+  (def lora-param-count ((adapters (map str ten/Tensor))) -> i64
+    (ag/tree-count-params adapters))
+
+  ;; Returns the total number of scalar parameters across all base model tensors.
+  (def lora-base-param-count ((base-params (map str ten/Tensor))) -> i64
+    (ag/tree-count-params base-params))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HF PEFT interop (pure key swap; no transposes are needed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts PEFT <module>.lora_A.weight (r, in) / <module>.lora_B.weight (out, r) entries
+  ;; into this module's <module>.weight.lora_A (out, r) / .lora_B (r, in) pairs, accumulating.
+  (def- from-peft-loop ((ks (list str)) (peft (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (module (sub k 0 (if (fx> (len k) 14) (fx- (len k) 14) 0))))
+        (cond
+          ((s/ends-with k ".lora_A.weight")
+           (let ((kb (cat module ".lora_B.weight")))
+             (if (not (has peft kb))
+               (error (cat "lora: PEFT adapter " k " has no matching " kb))
+               (let* ((base (cat module ".weight"))
+                      (acc1 (put acc (cat base ".lora_A") (get peft kb))))
+                 (from-peft-loop (cdr ks) peft (put acc1 (cat base ".lora_B") (get peft k)))))))
+          ((and (s/ends-with k ".lora_B.weight") (not (has peft (cat module ".lora_A.weight"))))
+           (error (cat "lora: PEFT adapter " k " has no matching lora_A")))
+          (t (from-peft-loop (cdr ks) peft acc))))))
+
+  ;; Converts an HF PEFT adapter state dict (keys <module>.lora_A.weight (r, in) and
+  ;; <module>.lora_B.weight (out, r)) into adapters for base keys <module>.weight; the
+  ;; PEFT delta B @ A equals this module's A @ B, so tensors are reused without copies.
+  (def lora-adapters-from-peft ((peft (map str ten/Tensor))) -> (map str ten/Tensor)
+    (from-peft-loop (s/sort-strings (map-keys peft)) peft (map)))
+
+  ;; Converts this module's <base>.lora_A / .lora_B pairs into PEFT keys, accumulating.
+  (def- to-peft-loop ((ks (list str)) (adapters (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (base (sub k 0 (if (fx> (len k) 7) (fx- (len k) 7) 0))))
+        (cond
+          ((s/ends-with k ".lora_A")
+           (let ((kb (cat base ".lora_B")))
+             (cond
+               ((not (has adapters kb)) (error (cat "lora: missing A or B adapter for " base)))
+               ((not (s/ends-with base ".weight"))
+                (error (cat "lora: PEFT keys need a <module>.weight base key, got " base)))
+               (t
+                (let* ((module (sub base 0 (fx- (len base) 7)))
+                       (acc1 (put acc (cat module ".lora_A.weight") (get adapters kb))))
+                  (to-peft-loop (cdr ks) adapters
+                                (put acc1 (cat module ".lora_B.weight") (get adapters k))))))))
+          ((and (s/ends-with k ".lora_B") (not (has adapters (cat base ".lora_A"))))
+           (error (cat "lora: missing A or B adapter for " base)))
+          (t (to-peft-loop (cdr ks) adapters acc))))))
+
+  ;; Converts adapters for HF-style <module>.weight base keys into a PEFT adapter state dict
+  ;; (<module>.lora_A.weight = this B (r, in), <module>.lora_B.weight = this A (out, r)).
+  (def lora-adapters-to-peft ((adapters (map str ten/Tensor))) -> (map str ten/Tensor)
+    (to-peft-loop (s/sort-strings (map-keys adapters)) adapters (map))))

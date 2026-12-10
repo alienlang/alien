@@ -1,0 +1,411 @@
+;;; Wave 11D invariants and renderer-neutral parity vectors.
+(import touch.primitives :as p)
+(import result :as res)
+
+;; Abort on a violated invariant so both script and consolidated runner fail closed.
+(def- need ((ok bool) (msg str)) -> i64
+  (if ok 0 (progn (error (cat "FAIL: " msg)) 1)))
+
+;; Check a half-open window independently of the representation used to compute it.
+(def- window-is ((r p/Range) (first i64) (end i64)) -> bool
+  (and (= (p/Range-first r) first) (= (p/Range-end r) end)))
+
+;; Verify row-major geometry for every index, including the partial last row.
+(def- grid-geometry ((g p/Grid) (i i64)) -> i64
+  (if (= i 10000) 0
+    (let ((r (p/grid-item g i)) (row (/ i 3)) (col (fxmod i 3)))
+      (if (null r) (need nil "missing grid item")
+        (progn
+          (need (and (= (p/ItemRect-row r) row) (= (p/ItemRect-column r) col)
+                     (= (p/ItemRect-x-q4 r) (* col 112)) (= (p/ItemRect-y-q4 r) (* row 184))
+                     (= (p/ItemRect-w-q4 r) 96) (= (p/ItemRect-h-q4 r) 160)) "grid geometry")
+          (grid-geometry g (+ i 1)))))))
+
+;; Check exclusive item edges, gap-only viewports, negative bounce, and exact content extent.
+(def- check-grid () -> i64
+  (let ((g (p/grid 10000 3 96 160 16 24)))
+    (need (= (p/grid-height g) 613432) "grid content height")
+    (need (window-is (p/grid-window g 160 24 0) 3 3) "viewport in row gap")
+    (need (window-is (p/grid-window g 160 24 1) 0 6) "grid overscan")
+    (need (window-is (p/grid-window g -88 88 0) 0 0) "negative overscroll")
+    (need (window-is (p/grid-window g 613272 160 0) 9999 10000) "partial last row")
+    (need (window-is (p/grid-window g 613432 160 0) 10000 10000) "after grid")
+    (need (null (p/grid-item g 10000)) "invalid grid index")
+    (grid-geometry g 0)))
+
+;; A repeatable nonuniform source, including one item spanning thousands of smaller items.
+(def- fill-heights ((i i64) (out !i64-vec)) -> i64-vec
+  (if (= i (len out)) out
+    (fill-heights (+ i 1) (i64-vec-set out i (if (= i 0) 600000 (+ 23 (fxmod (* i 149) 231)))))))
+
+;; Independently replay shortest-column placement and verify each inverse index and rect.
+(def- masonry-geometry ((m p/Masonry) (hs i64-vec) (i i64) (ys !i64-vec) (rows !i64-vec) (peak i64)) -> i64
+  (if (= i (len hs)) peak
+    (let* ((a (at ys 0)) (b (at ys 1)) (c (at ys 2))
+           (col (cond ((and (<= a b) (<= a c)) 0) ((<= b c) 1) (t 2)))
+           (row (at rows col)) (top (at ys col)) (height (at hs i)) (bottom (+ top height))
+           (r (p/masonry-item m i)))
+      (if (null r) (need nil "missing masonry item")
+        (progn
+          (need (and (= (p/ItemRect-row r) row) (= (p/ItemRect-column r) col)
+                     (= (p/ItemRect-y-q4 r) top) (= (p/ItemRect-h-q4 r) height)
+                     (= (p/ItemRect-x-q4 r) (* col 128)) (= (p/ItemRect-w-q4 r) 112)
+                     (= (p/masonry-column-index m col row) i)) "shortest-column placement")
+          (masonry-geometry m hs (+ i 1) (i64-vec-set ys col (+ bottom 16))
+                            (i64-vec-set rows col (+ row 1)) (if (> bottom peak) bottom peak)))))))
+
+;; Compare each item with a brute-force visibility oracle, not a second binary search.
+(def- masonry-scan ((m p/Masonry) (r p/Range) (a p/Range) (b p/Range) (c p/Range)
+                     (lo i64) (hi i64) (i i64) (first i64) (end i64)) -> i64
+  (if (= i 10000)
+    (need (if (= first 10000) (= (p/Range-first r) (p/Range-end r))
+            (and (= (p/Range-first r) first) (>= (p/Range-end r) end))) "masonry envelope contains all visible items")
+    (let ((item (p/masonry-item m i)))
+      (if (null item) (need nil "masonry oracle missing item")
+        (let* ((top (p/ItemRect-y-q4 item)) (row (p/ItemRect-row item))
+               (w (case (p/ItemRect-column item) (0 a) (1 b) (t c)))
+               (in? (and (< top hi) (> (+ top (p/ItemRect-h-q4 item)) lo))))
+          (need (eq in? (and (>= row (p/Range-first w)) (< row (p/Range-end w)))) "exact masonry column visibility")
+          (masonry-scan m r a b c lo hi (+ i 1) (if (and in? (= first 10000)) i first)
+                        (if in? (+ i 1) end)))))))
+
+;; Validate windows with near and distant scroll values and at the end of the content.
+(def- masonry-window-oracle ((m p/Masonry) (y i64) (h i64) (pad i64)) -> i64
+  (masonry-scan m (p/masonry-window m y h pad)
+    (p/masonry-column-window m 0 y h pad) (p/masonry-column-window m 1 y h pad)
+    (p/masonry-column-window m 2 y h pad) (- y pad) (+ y h pad) 0 10000 10000))
+
+;; Verify binary-search bounds with a long-living item that makes the global range sparse.
+(def- check-masonry () -> i64
+  (let* ((hs (fill-heights 0 (i64-vec-make 10000 0))) (m (p/masonry hs 3 112 16 16))
+         (height (masonry-geometry m hs 0 (i64-vec-make 3 0) (i64-vec-make 3 0) 0)))
+    (need (= height (p/masonry-height m)) "masonry content height, no terminal gap")
+    (masonry-window-oracle m 0 1600 100)
+    (masonry-window-oracle m 539206 320 24)
+    (masonry-window-oracle m 700000 2600 0)
+    (masonry-window-oracle m (- height 1) 400 0)
+    (need (window-is (p/masonry-window m height 1 0) 10000 10000) "after masonry")
+    (need (window-is (p/masonry-column-window m 3 0 100 0) 0 0) "nonexistent column")
+    (need (window-is (p/masonry-window (p/masonry (i64-vec-make 0 0) 3 112 16 16) 0 10 0) 0 0) "empty masonry")))
+
+;; Verify collision starts at exactly one header height before the next section starts.
+(def- pinned-is ((x (? p/PinnedHeader)) (id i64) (y i64)) -> bool
+  (and (not (null x)) (= (p/PinnedHeader-id x) id) (= (p/PinnedHeader-y-q4 x) y)))
+
+;; Vary header heights, include pre-section bounce, and check the boundary switches ownership.
+(def- check-sticky () -> i64
+  (let ((xs (vec (p/make-Section 12 100 200) (p/make-Section 54 1000 100) (p/make-Section 82 1600 500))))
+    (need (null (p/sticky-header xs 99)) "no active header")
+    (need (pinned-is (p/sticky-header xs 800) 12 0) "sticky pinned")
+    (need (pinned-is (p/sticky-header xs 801) 12 -1) "sticky first collision")
+    (need (pinned-is (p/sticky-header xs 999) 12 -199) "sticky last collision")
+    (need (pinned-is (p/sticky-header xs 1000) 54 0) "sticky section handoff")
+    (need (pinned-is (p/sticky-header xs 1599) 54 -99) "sticky varying heights")
+    (need (pinned-is (p/sticky-header xs 2600) 82 0) "sticky terminal header")))
+
+;; Use the measured result or surface a UTF-8/style error as a hard test failure.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Mixed style and script, with a ZWJ emoji deliberately spanning two style runs.
+(def- sample-spans () -> (list p/TextSpan)
+  (list (p/make-TextSpan "hi there " nil nil -1 160 0)
+        (p/make-TextSpan "世界👩‍" t nil 1 320 7)
+        (p/make-TextSpan "💻!" nil t 2 160 9)))
+
+;; Test the measured box, exact source-byte stops, word fallback, and cache invalidation.
+(def- check-text () -> i64
+  (let* ((spans (sample-spans)) (m (ok (p/measure-text spans 680 0)))
+         (ls (p/TextMeasure-lines m)) (cut (ok (p/measure-text spans 360 1)))
+         (line (car (p/TextMeasure-lines cut)))
+         (memo (ok (p/text-cache nil spans 680 0)))
+         (hit (ok (p/text-cache memo (sample-spans) 680 0)))
+         (miss (ok (p/text-cache memo spans 679 0)))
+         (empty (ok (p/measure-text nil 100 4)))
+         (hard (ok (p/measure-text (list (p/make-TextSpan "你  \r\n" nil nil 0 160 0)) 64 0)))
+         (accent (ok (p/text-clusters (list (p/make-TextSpan "é🇨🇦" nil nil 0 160 0))))))
+    (need (and (= (p/TextMeasure-width-q4 m) 680) (= (p/TextMeasure-height-q4 m) 1000)
+               (= (p/TextMeasure-line-count m) 3) (not (p/TextMeasure-truncated m))) "mixed text box")
+    (need (and (= (p/TextLine-end (car ls)) 8) (= (p/TextLine-start (car (cdr ls))) 9)
+               (= (p/TextLine-end (car (cdr (cdr ls)))) 27)) "word/emoji byte stops")
+    (need (and (p/TextMeasure-truncated cut) (p/TextLine-ellipsis line)
+               (= (p/TextLine-end line) 2) (= (p/TextLine-width-q4 line) 240)
+               (= (p/TextMeasure-line-count cut) 1)) "max-lines ellipsis")
+    (need (and (eq memo hit) (not (eq memo miss))) "structural measurement memo key")
+    (need (not (eq memo (ok (p/text-cache memo (cons (p/make-TextSpan "hi there " nil nil 5 160 0) (cdr spans)) 680 0))))
+          "cache includes paint attributes")
+    (need (= (p/TextMeasure-line-count empty) 0) "empty input")
+    (need (and (= (p/TextMeasure-line-count hard) 2) (= (p/TextMeasure-width-q4 hard) 64)
+               (= (p/TextLine-start (car (cdr (p/TextMeasure-lines hard)))) 7)) "oversized cluster followed by CRLF")
+    (need (and (= (len accent) 2) (= (p/TextCluster-end (car accent)) 3)
+               (= (p/TextCluster-width (car (cdr accent))) 160)) "combining mark and regional indicator pair")
+    (need (res/err-p (p/measure-text (list (p/make-TextSpan (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)) nil nil 0 160 0)) 400 0))
+          "invalid UTF-8 rejected")))
+
+;; Validate a scalar reducer result without building another state object.
+(def- state-is ((x p/Gesture) (kind i64) (offset i64)) -> bool
+  (and (= (p/state-kind x) kind) (= (p/state-offset x) offset)))
+
+;; Refresh arms on a resistant pull; hysteresis keeps it armed through small reversals.
+(def- check-pull () -> i64
+  (let* ((pull (p/pull-step 0 'drag 800)) (arm (p/pull-step pull 'drag 2048))
+         (retreat (p/pull-step arm 'drag 1700)) (disarm (p/pull-step arm 'drag 1400))
+         (refresh (p/pull-step retreat 'release 0)) (settle (p/pull-step refresh 'finish 0)))
+    (need (state-is pull 1 575) "rubber-band resistance")
+    (need (and (state-is arm 2 1024) (= (p/state-kind retreat) 2) (= (p/state-kind disarm) 1)) "pull hysteresis")
+    (need (and (state-is refresh 3 1024) (= refresh (p/pull-step refresh 'drag 0))) "refresh locked while active")
+    (need (and (state-is settle 4 0) (= (p/pull-step settle 'settled 0) 0)) "refresh settling")
+    (need (state-is (p/pull-step arm 'cancel 0) 4 0) "cancel never starts refresh")))
+
+;; Project signed fling velocity, then resnap around the keyboard without changing the logical detent.
+(def- check-sheet () -> i64
+  (let* ((half (p/sheet-step 0 'release 4600 0 10000 0 1600 400 t))
+         (up (p/sheet-step half 'release 4600 -30000 10000 0 1600 400 t))
+         (down (p/sheet-step half 'release 6000 30000 10000 0 1600 400 t))
+         (avoid (p/sheet-step half 'insets 0 0 10000 3800 1600 400 t))
+         (protect (p/sheet-step avoid 'release 6100 30000 10000 3800 1600 400 t))
+         (open (p/sheet-step 0 'open 0 0 10000 0 1600 400 t)))
+    (need (state-is half 1 5000) "half detent")
+    (need (state-is up 2 400) "fling expand")
+    (need (state-is down 3 10000) "fling dismiss")
+    (need (state-is (p/sheet-step down 'open 0 0 10000 0 1600 400 t) 0 8400) "reopen from dismissed")
+    (need (and (state-is avoid 1 3100) (state-is protect 0 4600)) "keyboard avoidance blocks dismissal")
+    (need (state-is (p/sheet-step protect 'drag -3000 0 10000 3800 1600 400 t) 0 400) "top clamp")
+    ;; A fling slower than 1000/180 Q4/s projects 0 in both directions, so an exact midpoint stays on its detent.
+    (need (and (state-is (p/sheet-step open 'release 6700 -1 10000 0 1600 400 t) 0 8400)
+               (state-is (p/sheet-step half 'release 2700 -5 10000 0 1600 400 t) 1 5000)
+               (state-is (p/sheet-step half 'release 2700 -6 10000 0 1600 400 t) 2 400))
+          "sub-unit upward fling truncates toward zero")))
+
+;; Release either reveals, dismisses once, or bounces to a closed state.
+(def- check-swipe () -> i64
+  (let* ((drag (p/swipe-step 0 'drag 410 1600 640))
+         (reveal (p/swipe-step drag 'release 410 1600 640))
+         (commit (p/swipe-step drag 'release 800 1600 640))
+         (cancel (p/swipe-step reveal 'cancel 0 1600 640)))
+    (need (and (state-is drag 1 410) (state-is reveal 2 640)) "reveal trailing actions")
+    (need (and (state-is commit 3 1600) (= commit (p/swipe-step commit 'release 0 1600 640))) "single commit")
+    (need (and (state-is cancel 4 0) (= 0 (p/swipe-step cancel 'settled 0 1600 640))) "cancel bounce-back")
+    (need (state-is (p/swipe-step drag 'release 319 1600 640) 4 0) "just below reveal threshold")))
+
+;; Construct a screen with an explicit logical sibling index and normalized accessibility properties.
+(def- node ((id i64) (role sym) (label str) (flags i64) (level i64) (z i64) (order i64)
+            (w i64) (h i64) (kids (list p/A11yNode))) -> p/A11yNode
+  (p/make-A11yNode id role label (> (fxand flags 1) 0) (> (fxand flags 2) 0)
+    (> (fxand flags 4) 0) (> (fxand flags 8) 0) (> (fxand flags 16) 0) (> (fxand flags 32) 0)
+    level z order w h kids))
+
+;; Match a single code as well as its originating node, not only the count.
+(def- issue? ((xs (list p/A11yIssue)) (id i64) (code sym)) -> bool
+  (and (not (null xs))
+       (or (and (= (p/A11yIssue-id (car xs)) id) (eq (p/A11yIssue-code (car xs)) code))
+           (issue? (cdr xs) id code))))
+
+;; Check stable z-order and reading order, hidden/disabled subtrees, nested traps, and lint codes.
+(def- check-a11y () -> i64
+  (let* ((h1 (node 1 'heading "Feed" 0 1 1 0 20 20 nil))
+         (h3 (node 3 'heading "Incorrect jump" 0 3 0 0 20 20 nil))
+         (bad (node 8 'group " " 1 0 1 5 703 704 nil))
+         (good (node 9 'button "Refresh" 3 0 1 5 704 704 nil))
+         (orphan (node 7 'heading "" 0 0 0 1 10 10 nil))
+         (hidden (node 2 'group "" 4 0 9 0 0 0 (list good)))
+         (disabled (node 4 'group "" 56 0 10 0 0 0 (list good)))
+         (loose (node 5 'dialog "Alert" 16 0 0 2 0 0 (list orphan)))
+         (body (list h3 h1 bad good hidden disabled loose))
+         (root (node 0 'group "" 0 0 0 0 0 0 body))
+         (inner (node 12 'dialog "Active" 48 0 3 0 0 0 (list good)))
+         (outer (node 11 'dialog "Older" 48 0 2 0 0 0 (list bad inner)))
+         (modal (node 0 'group "" 0 0 0 0 0 0 (cons outer body)))
+         (issues (p/lint-a11y root)))
+    (need (equal (p/focus-order root) (list 1 8 9 3 7)) "focus reading order and pruning")
+    (need (equal (p/focus-order modal) (list 9)) "nested active modal focus trap")
+    (need (and (= (len issues) 6) (issue? issues 8 'missing-label) (issue? issues 8 'missing-role)
+               (issue? issues 8 'small-target) (issue? issues 5 'modal-no-trap)
+               (issue? issues 3 'heading-hierarchy) (issue? issues 7 'heading-hierarchy)) "a11y lint codes")
+    (need (issue? (p/lint-a11y (node 0 'group "" 0 0 0 0 0 0 (list good))) 0 'missing-heading)
+          "missing page heading")))
+
+;; Assign the limited role vocabulary used by the mounted AlienPic snapshot adapter.
+(def- pic-role ((r i64)) -> sym
+  (case r (1 'heading) (2 'button) (3 'textbox) (4 'switch) (5 'tab) (t 'group)))
+
+;; Read one bounded decimal field from the host's numeric snapshot.
+(def- pic-digits ((txt str) (i i64) (v i64)) -> (pair i64 i64)
+  (if (= i (len txt)) (cons i v)
+    (let ((b (byte txt i)))
+      (if (and (>= b 48) (<= b 57) (<= v 429496729)) (pic-digits txt (+ i 1) (+ (* v 10) (- b 48)))
+        (cons i v)))))
+
+;; Decode a space-delimited record stream so the fixture needs no gradual reader or effect tags.
+(def- pic-numbers ((txt str) (i i64) (out (list i64))) -> (list i64)
+  (if (= i (len txt)) (reverse out)
+    (let ((b (byte txt i)))
+      (if (or (= b 32) (= b 10)) (pic-numbers txt (+ i 1) out)
+        (let* ((start (if (= b 45) (+ i 1) i)) (p (pic-digits txt start 0)))
+          (need (> (car p) start) "AlienPic snapshot integer")
+          (pic-numbers txt (car p) (cons (if (= b 45) (- (cdr p)) (cdr p)) out)))))))
+
+;; Consume the preorder fixture's sibling counts, preserving author order.
+(def- pic-kids ((f i64-vec) (i i64) (left i64) (acc (list p/A11yNode))) -> (pair (list p/A11yNode) i64)
+  (if (= left 0) (cons (reverse acc) i)
+    (progn
+      (need (and (> left 0) (<= (+ i 9) (len f))) "AlienPic snapshot field count")
+      (let* ((children (pic-kids f (+ i 9) (at f (+ i 8)) nil))
+             (n (node (at f i) (pic-role (at f (+ i 1))) (if (= (at f (+ i 2)) 0) "" "label")
+                      (at f (+ i 3)) (at f (+ i 4)) (at f (+ i 5)) 0 (at f (+ i 6)) (at f (+ i 7)) (car children))))
+        (pic-kids f (cdr children) (- left 1) (cons n acc))))))
+
+;; Use the companion's stable issue ordinals only at the test boundary.
+(def- issue-code ((code sym)) -> i64
+  (case code (missing-label 0) (small-target 1) (missing-role 2) (modal-no-trap 3)
+        (heading-hierarchy 4) (missing-heading 5) (t -1)))
+
+;; Verify focus order byte-for-byte against the C11 companion's traversal.
+(def- pic-focus-parity ((fields i64-vec) (i i64) (ids (list i64))) -> i64
+  (if (null ids) i
+    (progn
+      (need (= (at fields i) (car ids)) "AlienPic C11 focus order parity")
+      (pic-focus-parity fields (+ i 1) (cdr ids)))))
+
+;; Verify every issue ID, code, and position against the C11 companion.
+(def- pic-lint-parity ((fields i64-vec) (i i64) (issues (list p/A11yIssue))) -> i64
+  (if (null issues) i
+    (let ((x (car issues)))
+      (need (and (= (at fields i) (p/A11yIssue-id x)) (= (at fields (+ i 1)) (issue-code (p/A11yIssue-code x))))
+            "AlienPic C11 lint parity")
+      (pic-lint-parity fields (+ i 2) (cdr issues)))))
+
+;; Inspect the actual initial feed. Existing accessibility findings are reported, not silently fixed by the adapter.
+(def- audit-pic ((path str)) -> i64 (!fs-ro !io)
+  (let* ((fields (i64-vec-from-list (pic-numbers (read-file path) 0 nil))) (root (pic-kids fields 0 1 nil))
+         (view (car (car root))) (ids (p/focus-order view)) (issues (p/lint-a11y view))
+         (focus-start (cdr root)))
+    (need (and (> (len ids) 10) (= (len ids) (at fields focus-start))) "mounted AlienPic focus count")
+    (let ((lint-start (pic-focus-parity fields (+ focus-start 1) ids)))
+      (need (= (at fields lint-start) (len issues)) "AlienPic lint count parity")
+      (need (= (pic-lint-parity fields (+ lint-start 1) issues) (len fields)) "AlienPic snapshot exhausted"))
+    (need (not (issue? issues (p/A11yNode-id view) 'missing-heading)) "AlienPic heading trait preserved")
+    (need (and (> (len issues) 0) (pic-has? issues 'small-target) (pic-has? issues 'missing-label))
+          "mounted AlienPic exposes existing label and target findings")
+    (print (cat "[PASS] mounted AlienPic accessibility audit: " (str (len issues)) " findings"))
+    0))
+
+;; Confirm a screen exposes at least one finding of the requested kind.
+(def- pic-has? ((xs (list p/A11yIssue)) (code sym)) -> bool
+  (and (not (null xs)) (or (eq (p/A11yIssue-code (car xs)) code) (pic-has? (cdr xs) code))))
+
+;; Build a short, canonical ASCII row without struct printing.
+(def- parity-fields ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc
+    (parity-fields (cdr xs) (cat acc (if (= (len acc) 0) "" " ") (str (car xs))))))
+
+;; Print one canonical ASCII row for the C11 differential gate.
+(def- parity-row ((xs (list i64))) -> i64 (!io)
+  (print (parity-fields xs ""))
+  0)
+
+;; Flatten a range without depending on struct printing conventions.
+(def- range-fields ((r p/Range)) -> (list i64) (list (p/Range-first r) (p/Range-end r)))
+
+;; Compare both layouts across bounce, edge, interior, and distant viewports.
+(def- parity-windows ((g p/Grid) (m p/Masonry) (ys (list i64))) -> i64 (!io)
+  (if (null ys) 0
+    (let ((y (car ys)))
+      (parity-row (append (range-fields (p/grid-window g y 320 24))
+                    (append (range-fields (p/masonry-window m y 320 24))
+                      (append (range-fields (p/masonry-column-window m 0 y 320 24))
+                        (append (range-fields (p/masonry-column-window m 1 y 320 24))
+                          (range-fields (p/masonry-column-window m 2 y 320 24)))))))
+      (parity-windows g m (cdr ys)))))
+
+;; Emit Q4 rectangles and (for masonry) index round trips.
+(def- rect-fields ((r (? p/ItemRect))) -> (list i64)
+  (if (null r) (error "missing parity rectangle")
+    (list (p/ItemRect-row r) (p/ItemRect-column r) (p/ItemRect-x-q4 r) (p/ItemRect-y-q4 r)
+          (p/ItemRect-w-q4 r) (p/ItemRect-h-q4 r))))
+
+;; Record representative rectangles, including the last partial row.
+(def- parity-items ((m p/Masonry) (ids (list i64))) -> i64 (!io)
+  (if (null ids) 0
+    (let ((r (p/masonry-item m (car ids))))
+      (if (null r) (need nil "missing parity masonry item")
+        (progn
+          (parity-row (append (rect-fields r) (list (p/masonry-column-index m (p/ItemRect-column r) (p/ItemRect-row r)))))
+          (parity-items m (cdr ids)))))))
+
+;; Emit sticky occupancy and push-up offset for each viewport origin.
+(def- parity-sticky ((sections (vec p/Section)) (ys (list i64))) -> i64 (!io)
+  (if (null ys) 0
+    (let ((pinned (p/sticky-header sections (car ys))))
+      (parity-row (if (null pinned) (list 0 -1 0) (list 1 (p/PinnedHeader-id pinned) (p/PinnedHeader-y-q4 pinned))))
+      (parity-sticky sections (cdr ys)))))
+
+;; Emit the packed scalar transitions, not just phase labels, for reducer parity.
+(def- parity-gestures () -> i64 (!io)
+  (let* ((pull (p/pull-step 0 'drag 800)) (arm (p/pull-step pull 'drag 2048))
+         (retreat (p/pull-step arm 'drag 1700)) (refresh (p/pull-step retreat 'release 0))
+         (settle (p/pull-step refresh 'finish 0)))
+    (parity-row (list pull arm retreat refresh settle (p/pull-step settle 'settled 0))))
+  (let* ((half (p/sheet-step 0 'release 4600 0 10000 0 1600 400 t))
+         (up (p/sheet-step half 'release 4600 -30000 10000 0 1600 400 t))
+         (down (p/sheet-step half 'release 6000 30000 10000 0 1600 400 t))
+         (avoid (p/sheet-step half 'insets 0 0 10000 3800 1600 400 t))
+         (protect (p/sheet-step avoid 'release 6100 30000 10000 3800 1600 400 t))
+         (open (p/sheet-step 0 'open 0 0 10000 0 1600 400 t)))
+    (parity-row (list half up down avoid protect))
+    (parity-row (list (p/sheet-step open 'release 6700 -1 10000 0 1600 400 t)
+                      (p/sheet-step half 'release 2700 -5 10000 0 1600 400 t)
+                      (p/sheet-step half 'release 2700 -6 10000 0 1600 400 t))))
+  (let* ((drag (p/swipe-step 0 'drag 410 1600 640)) (reveal (p/swipe-step drag 'release 410 1600 640))
+         (commit (p/swipe-step drag 'release 800 1600 640)) (cancel (p/swipe-step reveal 'cancel 0 1600 640)))
+    (parity-row (list drag reveal commit cancel (p/swipe-step cancel 'settled 0 1600 640)))))
+
+;; Emit line envelopes as well as source boundaries and ellipsis flags.
+(def- parity-lines ((ls (list p/TextLine))) -> i64 (!io)
+  (if (null ls) 0
+    (let ((l (car ls)))
+      (parity-row (list (p/TextLine-start l) (p/TextLine-end l) (p/TextLine-width-q4 l)
+                        (p/TextLine-height-q4 l) (if (p/TextLine-ellipsis l) 1 0)))
+      (parity-lines (cdr ls)))))
+
+;; Print an aggregate text measurement followed by individual lines.
+(def- parity-text ((m p/TextMeasure)) -> i64 (!io)
+  (parity-row (list (p/TextMeasure-width-q4 m) (p/TextMeasure-height-q4 m) (p/TextMeasure-line-count m)
+                    (if (p/TextMeasure-truncated m) 1 0)))
+  (parity-lines (p/TextMeasure-lines m)))
+
+;; Differential inputs cover geometry, sticky sections, gestures, and styled grapheme metrics.
+(def- parity () -> i64 (!io)
+  (let* ((g (p/grid 10000 3 96 160 16 24))
+         (m (p/masonry (fill-heights 0 (i64-vec-make 10000 0)) 3 112 16 16)))
+    (parity-row (list (p/grid-height g) (p/masonry-height m)))
+    (parity-windows g m (list -400 0 160 539206 700000 72057594037927935))
+    (parity-items m (list 0 1 2 3 99 9999))
+    (parity-row (rect-fields (p/grid-item g 9999))))
+  (parity-sticky (vec (p/make-Section 12 100 200) (p/make-Section 54 1000 100) (p/make-Section 82 1600 500))
+                 (list 99 800 801 999 1000 1599 2600))
+  (parity-gestures)
+  (parity-text (ok (p/measure-text (sample-spans) 680 0)))
+  (parity-text (ok (p/measure-text (sample-spans) 360 1)))
+  (parity-text (ok (p/measure-text (list (p/make-TextSpan "你  \r\n" nil nil 0 160 0)) 64 0))))
+
+;; Run all pure fixtures and optionally the host-captured AlienPic tree.
+(def- fixtures ((args (list str))) -> i64 (!io !fs-ro)
+  (check-grid)
+  (check-masonry)
+  (check-sticky)
+  (check-text)
+  (check-pull)
+  (check-sheet)
+  (check-swipe)
+  (check-a11y)
+  (cond ((null args) (print "[SKIP] mounted AlienPic accessibility audit: supplied by consolidated C11 runner"))
+        ((and (= (len args) 2) (equal (car args) "--alienpic")) (audit-pic (car (cdr args))))
+        (t (need nil "usage: test_touch_primitives.aln [--parity | --alienpic snapshot]")))
+  (print "[PASS] Touch primitives: 8 suites (10,000 grid + 10,000 masonry items)")
+  0)
+
+;; Keep the default regression gate independent of optional host tooling.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--parity")) (parity) (fixtures args))))

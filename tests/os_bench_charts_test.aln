@@ -1,0 +1,337 @@
+#!/usr/bin/env alien-run
+;;; From the repo root: build/alien-run --lib-dir lib tests/os_bench_charts_test.aln
+
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+(type Panels (fn (str map) (list (pair str str))))
+(type Standalone (fn (map) str))
+
+;; Fail with the specific chart invariant rather than a generic comparison error.
+(def- require ((ok bool) (why str)) -> nil
+  (if ok nil (error (cat "AlienOS charts: " why))))
+
+;; Match complete visible phrases or SVG attributes without depending on their offsets.
+(def- contains ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Return the exact SVG emitted for a named light or dark panel.
+(def- asset ((outputs (list (pair str str))) (suffix str)) -> str
+  (cond
+    ((null outputs) (error (cat "missing panel " suffix)))
+    ((s/ends-with (car (car outputs)) (cat "/" suffix ".svg")) (cdr (car outputs)))
+    (t (asset (cdr outputs) suffix))))
+
+;; Keep iteration counts fixed so fixtures exercise the displayed comparison, not conversions alone.
+(def- arm ((label str) (ns (? i64))) -> map
+  (map "label" label "median_ns" ns))
+
+;; Supply an intentionally different SDK value so a Node/SDK comparison cannot pass.
+(def- fixture ((cap i64) (cap-c (? i64)) (node (? i64)) (fork (? i64))) -> map
+  (map "rounds" 1 "workloads"
+    (vec
+      (map "id" "ring" "iterations" 1 "arms" (vec (arm "Alien-S" 95000) (arm "C -O3 reference" 100000)))
+      (map "id" "frame" "iterations" 1 "arms" (vec (arm "Alien-S" 96000) (arm "C -O3 reference" 100000)))
+      (map "id" "cap" "iterations" 1 "arms"
+        (if cap-c (vec (arm "Alien-S" cap) (arm "C -O3 reference" cap-c)) (vec (arm "Alien-S" cap))))
+      (map "id" "recover" "iterations" 1 "arms"
+        (vec (arm "Alien ACR supervisor" 3000) (arm "Linux fork + waitpid" fork) (arm "Node Worker" node)))
+      (map "id" "sdk" "iterations" 1 "arms"
+        (vec (arm "Alien SDK native" 12500) (arm "Alien SDK Wasm32" 27500))))))
+
+;; Find a workload by ID so fixture mutations do not rely on the published order.
+(def- workload-index ((xs (vec map)) (id str) (i i64)) -> i64
+  (cond ((fx>= i (len xs)) (error (cat "fixture missing workload " id)))
+        ((equal (get (at xs i) "id") id) i)
+        (t (workload-index xs id (fx+ i 1)))))
+
+;; Replace one workload field without modifying the snapshot or its other rows.
+(def- replace-work ((data map) (id str) (key str) (value any)) -> map
+  (let* ((xs (get data "workloads")) (i (workload-index xs id 0)))
+    (put data "workloads" (put xs i (put (at xs i) key value)))))
+
+;; Replace just the first measurement in one fixture workload.
+(def- replace-first-arm ((data map) (id str) (label str) (ns any)) -> map
+  (let* ((xs (get data "workloads")) (i (workload-index xs id 0))
+         (arms (get (at xs i) "arms")) (row (map "label" label "median_ns" ns)))
+    (replace-work data id "arms" (put arms 0 row))))
+
+;; Identify the badge pill by geometry, not the neutral fill shared by its bar tracks.
+(def- fills-badge ((svg str) (color str)) -> bool
+  (contains svg (cat "rx=\"6\" fill=\"" color "\"")))
+
+;; Pin the badge's exact direction text and both palettes for these three dispositions.
+(def- badge-case ((outputs (list (pair str str))) (message str) (win bool)) -> nil
+  (let ((light (asset outputs "os-4-light")) (dark (asset outputs "os-4-dark")))
+    (require (and (contains light "Ring: 5.00% lower") (contains dark "Ring: 5.00% lower")
+                  (contains light "Frame: 4.00% lower") (contains dark "Frame: 4.00% lower")
+                  (contains light message) (contains dark message))
+      (cat "unexpected badge text for " message))
+    (require (and (fills-badge light (if win "#ccfbf1" "#eaeef2"))
+                  (fills-badge dark (if win "#0f3d3b" "#21262d"))
+                  (not (contains light (if win "rx=\"6\" fill=\"#eaeef2" "#ccfbf1")))
+                  (not (contains dark (if win "rx=\"6\" fill=\"#21262d" "#0f3d3b"))))
+      (cat "unexpected badge colors for " message))))
+
+;; Assert source order so the recovery comparison cannot be moved into the simulator section.
+(def- ordered ((svg str) (parts (list str)) (start i64)) -> nil
+  (if (null parts) nil
+    (let ((i (string-find svg (car parts) start)))
+      (require (fx>= i start) (cat "missing or misplaced: " (car parts)))
+      (ordered svg (cdr parts) (fx+ i (len (car parts)))))))
+
+;; Check that restart prose references fork/waitpid, while SDK numbers use their own text-only section.
+(def- recovery-case ((svg str)) -> nil
+  (ordered svg '("us/restart" "Linux fork + waitpid" "Node Worker" "4.00x the Linux fork time"
+                 "<line " "SDK simulator (us/cycle)" "Alien SDK native (sim)" ">12.50</text>"
+                 "Alien SDK Wasm32 (sim)" ">27.50</text>") 0)
+  (let ((node (string-find svg ">Node Worker</text>" 0)))
+    (require (fx>= node 0) "missing Node Worker row")
+    (require (not (contains (sub svg node (len svg)) "<rect ")) "Node or SDK borrowed the restart bar scale")))
+
+;; Exercise verbally compared, rounded-away and skipped restart timings without touching the snapshot.
+(def- recovery-fallbacks ((panels Panels)) -> nil
+  (let* ((near (asset (funcall panels "assets" (fixture 97000 100000 100400 100000)) "os-3-light"))
+         (tiny (asset (funcall panels "assets" (fixture 97000 100000 5 100000)) "os-3-light"))
+         (shorter (asset (funcall panels "assets" (fixture 97000 100000 50000 100000)) "os-3-light"))
+         (no-fork (asset (funcall panels "assets" (fixture 97000 100000 400000 nil)) "os-3-light"))
+         (no-node (asset (funcall panels "assets" (fixture 97000 100000 nil 100000)) "os-3-light")))
+    (require (contains near "Similar time to Linux fork") "near-equal restart comparison")
+    (require (and (contains tiny "&lt;0.01 us") (contains tiny "Too small to compare")) "tiny restart comparison")
+    (require (contains shorter "Linux fork took 2.00x as long") "shorter Node restart comparison")
+    (require (contains no-fork "Linux fork timing unavailable") "skipped Linux comparison")
+    (require (contains no-node "Node Worker timing unavailable") "skipped Node comparison")
+    (let* ((data (replace-first-arm (fixture 97000 100000 999996 5) "sdk" "Alien SDK native" 5))
+           (svg (asset (funcall panels "assets" data) "os-3-light")))
+      (ordered svg '("Too small for the restart scale" "Node Worker" ">1.00 ms</text>"
+                     "Too small to compare" "SDK simulator (us/cycle)" ">&lt;0.01</text>") 0)
+      (require (not (contains svg "width=\"0.0\"")) "zero-width restart bar")
+      (check-layout svg))))
+
+;; Require the rounds-specific error, not an unrelated failure on an otherwise valid input.
+(def- rejects-rounds ((data map) (panels Panels) (standalone Standalone)) -> nil !try
+  (let* ((responsive (xa-try (lambda () (funcall panels "assets" data))))
+         (combined (xa-try (lambda () (funcall standalone data)))))
+    (require (and (eq (at responsive 0) 'err) (contains (str (at responsive 1)) "missing positive integer rounds"))
+      "os-1 accepted invalid rounds or failed for the wrong reason")
+    (require (and (eq (at combined 0) 'err) (contains (str (at combined 1)) "missing or invalid benchmark rounds"))
+      "standalone accepted invalid rounds or failed for the wrong reason")))
+
+;; Read a quoted attribute from one generator line, or return empty if it is absent.
+(def- attr ((line str) (name str)) -> str
+  (let* ((marker (cat " " name "=\"")) (i (string-find line marker 0)))
+    (if (fx< i 0) ""
+      (let* ((start (fx+ i (len marker))) (end (string-find line "\"" start)))
+        (sub line start end)))))
+
+;; Measure the displayed text, not the longer source spelling of escaped XML entities.
+(def- visible-text ((line str)) -> str
+  (let* ((start (fx+ 1 (string-find line ">" 0))) (end (string-find line "</text>" start))
+         (text (sub line start end)))
+    (s/replace-all (s/replace-all (s/replace-all text "&lt;" "<") "&gt;" ">") "&amp;" "&")))
+
+;; Read inline font sizes or resolve the standalone chart's first CSS class to its size rule.
+(def- font-size ((svg str) (line str)) -> f64
+  (let ((inline (attr line "font-size")))
+    (if (not (equal inline "")) (f64 inline)
+      (let* ((kind (car (s/split-ws (attr line "class"))))
+             (rule (string-find svg (cat "." kind "{") 0)))
+        (require (fx>= rule 0) (cat "no CSS rule for " kind))
+        (let ((font (string-find svg "font-size:" rule)) (close (string-find svg "}" rule)))
+          (require (and (fx>= font rule) (fx< font close)) (cat "no font-size rule for " kind))
+          (let* ((start (fx+ font 10)) (end (string-find svg "px" start)))
+            (f64 (sub svg start end))))))))
+
+(type TextBox (tuple f64 f64 f64 f64 str))
+
+;; Report missing or non-finite geometry instead of letting NaN bypass comparisons.
+(def- number-attr ((line str) (name str)) -> f64
+  (let* ((raw (attr line name)) (v (f64 raw)))
+    (require (and (not (equal raw "")) (f64= (f64- v v) 0.0)) (cat "invalid SVG coordinate: " name))
+    v))
+
+;; Approximate a sans-serif text box from its baseline and anchor; no font/rendering packages required.
+(def- bounds ((svg str) (line str) (scale f64)) -> TextBox
+  (let* ((x (number-attr line "x")) (y (number-attr line "y")) (px (font-size svg line))
+         (label (visible-text line)) (anchor (attr line "text-anchor"))
+         (width (f64* (f64 (len label)) (f64* px 0.58)))
+         (left (cond ((equal anchor "end") (f64- x width))
+                     ((equal anchor "middle") (f64- x (f64/ width 2.0))) (t x))))
+    (require (and (f64= (f64- px px) 0.0) (not (f64< (f64* px scale) 12.0))) (cat "invalid or small mobile text: " label))
+    (vec left (f64- y (f64* px 0.80)) (f64+ left width) (f64+ y (f64* px 0.24)) label)))
+
+;; Test both axes, allowing labels and values to share a baseline when their boxes are disjoint.
+(def- overlaps ((a TextBox) (b TextBox)) -> bool
+  (and (f64< (at a 0) (at b 2)) (f64< (at b 0) (at a 2))
+       (f64< (at a 1) (at b 3)) (f64< (at b 1) (at a 3))))
+
+;; Report the labels involved so a layout regression is actionable.
+(def- check-neighbors ((a TextBox) (prior (list TextBox))) -> nil
+  (if (null prior) nil
+    (let ((b (car prior)))
+      (require (not (overlaps a b)) (cat "text overlap: " (at a 4) " / " (at b 4)))
+      (check-neighbors a (cdr prior)))))
+
+;; Keep text inside the visible card or canvas and away from its edges.
+(def- contains-box ((inner TextBox) (outer TextBox)) -> bool
+  (not (or (f64< (at inner 0) (at outer 0)) (f64< (at inner 1) (at outer 1))
+           (f64> (at inner 2) (at outer 2)) (f64> (at inner 3) (at outer 3)))))
+
+;; Test emitted text against the inner horizontal gutter and every preceding box.
+(def- text-boxes ((svg str) (lines (list str)) (canvas TextBox) (scale f64) (prior (list TextBox))) -> (list TextBox)
+  (cond
+    ((null lines) prior)
+    ((not (s/starts-with (s/trim (car lines)) "<text ")) (text-boxes svg (cdr lines) canvas scale prior))
+    (t (let ((a (bounds svg (car lines) scale)))
+         (require (contains-box a canvas) (cat "text clipped: " (at a 4)))
+         (check-neighbors a prior)
+         (text-boxes svg (cdr lines) canvas scale (cons a prior))))))
+
+;; Treat rectangles as obstacles with clearance or as the cards holding their text.
+(def- rect-box ((line str) (pad f64) (label str)) -> TextBox
+  (let ((x (number-attr line "x")) (y (number-attr line "y"))
+        (w (number-attr line "width")) (h (number-attr line "height")))
+    (require (and (f64> w 0.0) (f64> h 0.0)) (cat "non-positive SVG rectangle: " label))
+    (vec x y (f64+ x w) (f64+ (f64+ y h) pad) label)))
+
+;; Any text centered vertically on a card or badge must stay inside it.
+(def- check-container ((outer TextBox) (boxes (list TextBox))) -> nil
+  (if (null boxes) nil
+    (let* ((a (car boxes)) (mid (f64/ (f64+ (at a 1) (at a 3)) 2.0)))
+      (if (and (f64> mid (at outer 1)) (f64< mid (at outer 3)))
+        (require (contains-box a outer) (cat "text spills past " (at outer 4) ": " (at a 4))))
+      (check-container outer (cdr boxes)))))
+
+;; Bar tracks have clearance; dividers cannot cross text; cards and badges contain their labels.
+(def- check-elements ((lines (list str)) (boxes (list TextBox))) -> nil
+  (if (null lines) nil
+    (let* ((line (s/trim (car lines))) (cls (attr line "class")) (radius (attr line "rx")))
+      (cond
+        ((and (s/starts-with line "<rect ") (or (equal cls "track") (equal radius "4")))
+         (check-neighbors (rect-box line 3.0 "bar track") boxes))
+        ((and (s/starts-with line "<rect ") (or (equal cls "card") (equal radius "6") (equal radius "10")))
+         (check-container (rect-box line 0.0 "card or badge") boxes))
+        ((s/starts-with line "<line ")
+         (let ((x1 (number-attr line "x1")) (x2 (number-attr line "x2"))
+               (y1 (number-attr line "y1")) (y2 (number-attr line "y2")))
+           (require (and (f64< x1 x2) (f64= y1 y2)) "expected horizontal divider")
+           (check-neighbors (vec x1 (f64- y1 0.5) x2 (f64+ y2 0.5) "divider") boxes))))
+      (check-elements (cdr lines) boxes))))
+
+;; Keep the native check a conservative geometry sanity test, not a browser/font conformance test.
+(def- check-layout ((svg str)) -> nil
+  (let* ((lines (s/split-lines svg)) (view (s/split-ws (attr (car lines) "viewBox")))
+         (w (f64 (nth 2 view))) (h (f64 (nth 3 view))))
+    (require (and (equal (car view) "0") (equal (cadr view) "0") (f64> w 0.0) (f64> h 0.0)
+                  (f64= (f64- w w) 0.0) (f64= (f64- h h) 0.0)) "unexpected viewBox")
+    (let ((boxes (text-boxes svg lines (vec 6.0 0.0 (f64- w 6.0) h "viewBox") (if (f64> w 358.0) (f64/ 358.0 w) 1.0) nil)))
+      (require (not (null boxes)) "no text found for layout check")
+      (check-elements lines boxes))))
+
+;; Confirm that a real overlap and a NaN coordinate both fail the geometry check.
+(def- rejects-bad-layout () -> nil !try
+  (let* ((svg (cat "<svg viewBox=\"0 0 386 90\">\n"
+                   "  <rect class=\"track\" x=\"16\" y=\"36\" width=\"200\" height=\"8\"/>\n"
+                   "  <text x=\"16\" y=\"40\" font-size=\"14.5\">Fixture</text>\n</svg>"))
+         (bad-bar (xa-try (lambda () (check-layout svg))))
+         (bad-x (xa-try (lambda () (check-layout (s/replace-all svg "<text x=\"16\"" "<text x=\"nan\""))))))
+    (require (and (eq (at bad-bar 0) 'err) (contains (str (at bad-bar 1)) "text overlap")) "bar collision passed")
+    (require (and (eq (at bad-x 0) 'err) (contains (str (at bad-x 1)) "invalid SVG coordinate")) "NaN coordinate passed")))
+
+;; Null medians stay skipped; invalid durations, iterations and overflow cannot masquerade as measurements.
+(def- measure-validation ((data map) (panels Panels) (standalone Standalone)) -> nil !try
+  (let* ((skipped (replace-first-arm data "fanout" "Null median fixture" (json/json-null)))
+         (zero (replace-first-arm data "fanout" "Zero median fixture" 0))
+         (bad-n (replace-work data "fanout" "iterations" 0))
+         (bad-metric (xa-try (lambda () (funcall standalone zero))))
+         (bad-count (xa-try (lambda () (funcall standalone bad-n))))
+         (huge (replace-first-arm (fixture 97000 100000 400000 100000) "cap" "Alien-S" (f64 "1e308")))
+         (overflow (asset (funcall panels "assets" (replace-work huge "cap" "iterations" 0.001)) "os-4-light"))
+         (missing-work (xa-try (lambda () (funcall panels "assets" (map "rounds" 1))))))
+    (ordered (funcall standalone skipped) '("Null median fixture" ">skipped</text>") 0)
+    (require (and (eq (at bad-metric 0) 'err) (contains (str (at bad-metric 1)) "invalid benchmark median_ns")) "zero-time median")
+    (require (and (eq (at bad-count 0) 'err) (contains (str (at bad-count 1)) "invalid benchmark iterations")) "zero iteration count")
+    (require (contains overflow "CapSlot: n/a") "overflow was plotted as a measured duration")
+    (require (and (eq (at missing-work 0) 'err) (contains (str (at missing-work 1)) "missing workloads")) "partial report was ignored")))
+
+;; Verify the same checked-in bytes and layout for every requested responsive panel.
+(def- check-panels ((responsive (list (pair str str))) (names (list str))) -> nil !fs-ro
+  (if (null names) nil
+    (let* ((name (car names)) (svg (asset responsive name)))
+      (require (equal svg (read-file (cat "docs/assets/bench/" name ".svg"))) (cat "stale panel: " name))
+      (check-layout svg)
+      (check-panels responsive (cdr names)))))
+
+;; Pin the committed assets to the JSON and reject layout regressions in both color themes.
+(def- check-snapshot ((data map) (panels Panels) (standalone Standalone)) -> nil !fs-ro
+  (let ((responsive (funcall panels "assets" data)) (combined (funcall standalone data)))
+    (require (equal combined (read-file "docs/assets/bench-os.svg")) "standalone SVG is stale")
+    (check-layout combined)
+    (check-panels responsive '("os-1-light" "os-1-dark" "os-2-light" "os-2-dark"
+                               "os-3-light" "os-3-dark" "os-4-light" "os-4-dark"))))
+
+;; Run semantic fixtures through both production chart generators before checking the published art.
+(def chart-tests ((panels Panels) (standalone Standalone)) -> bool (!fs-ro !try)
+  (let* ((base (fixture 97000 100000 400000 100000))
+         (win (funcall panels "assets" base))
+         (decoded (json/decode (read-file "bench/alien_os/results.json")))
+         (_ (require (and (eq (car decoded) 'ok) (mapp (cdr decoded))) "published JSON is invalid"))
+         (published (cdr decoded)))
+    (badge-case win "CapSlot: 3.00% lower" t)
+    (badge-case (funcall panels "assets" (fixture 100770 100000 400000 100000)) "CapSlot: 0.77% higher" nil)
+    (badge-case (funcall panels "assets" (fixture 97000 nil 400000 100000)) "CapSlot: n/a" nil)
+    (badge-case (funcall panels "assets" (fixture 99900 100000 400000 100000)) "CapSlot: parity</text>" t)
+    (badge-case (funcall panels "assets" (fixture 100100 100000 400000 100000)) "CapSlot: parity (higher)" nil)
+    (badge-case (funcall panels "assets" (fixture 100304 100000 400000 100000)) "CapSlot: &gt;0.30% higher" nil)
+    (recovery-case (asset win "os-3-light"))
+    (recovery-case (asset win "os-3-dark"))
+    (recovery-fallbacks panels)
+    (require (contains (asset win "os-1-light") "(1 pinned round)") "singular round caption")
+    (rejects-rounds (del published "rounds") panels standalone)
+    (rejects-rounds (put published "rounds" 0) panels standalone)
+    (rejects-rounds (put published "rounds" -1) panels standalone)
+    (rejects-rounds (put published "rounds" "7") panels standalone)
+    (rejects-rounds (put published "rounds" 1.5) panels standalone)
+    (rejects-rounds (put published "rounds" (json/json-null)) panels standalone)
+    (rejects-rounds (map "rounds" 0) panels standalone)
+    (require (contains (funcall standalone (put published "rounds" 1)) "1 pinned round</text>") "standalone singular round caption")
+    (measure-validation published panels standalone)
+    (rejects-bad-layout)
+    (check-snapshot published panels standalone)
+    t))
+
+;; Stage the generator modules together because the CLI resolves imports under one entry directory.
+(def- stage-modules ((dir str) (paths (list str))) -> nil (!fs-ro !fs)
+  (if (null paths) nil
+    (let ((path (car paths)))
+      (write-file (sh/path-join dir (sh/basename path)) (read-file path))
+      (stage-modules dir (cdr paths)))))
+
+;; Compile the test callbacks against the staged modules; propagate any nested compilation or assertion failure.
+(def- run-staged ((dir str)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((entry (sh/path-join dir "driver.aln")) (src (read-file "tests/os_bench_charts_test.aln")))
+    (stage-modules dir '("tools/scripts/bench_docs_os_svg.aln" "tools/scripts/bench_docs_common.aln"
+                         "tools/scripts/bench_docs_resp_svg.aln" "tools/scripts/bench_docs_stack_svg.aln"
+                         "tools/scripts/bench_docs_svg.aln" "bench/alien_os/os_chart.aln"))
+    (write-file entry
+      (cat src "\n(import bench_docs_os_svg :as os)\n(import os_chart :as chart)\n"
+           ;; Export only the callback so the nested binary honors --call instead of re-running this script.
+           "(export chart-test-driver)\n"
+           "(def- render-panels ((dir str) (data map)) -> (list (pair str str))\n"
+           "  (os/build-os-responsive-svgs dir (map \"os\" data)))\n"
+           "(def chart-test-driver () -> bool (!fs-ro !try)\n"
+           "  (chart-tests render-panels chart/os-svg))\n"))
+    (let* ((bin (sh/path-join dir "driver"))
+           (build (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" entry "--out-elf" bin) "")))
+      (require (fx= (at build 0) 0) (cat (at build 1) (at build 2)))
+      (let ((r (sh/exec-cmd (list bin "--call" "chart-test-driver") "")))
+        (require (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "t")) (cat (at r 1) (at r 2)))))
+    (print "[PASS] AlienOS benchmark chart regression")
+    0))
+
+;; Use a private scratch tree and remove it even on a failing chart assertion.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (if (not (and (sh/exec-p "./build/alien") (sh/sys-which "mktemp") (sh/sys-which "chmod") (sh/sys-which "rm")))
+    (error "AlienOS charts: missing ./build/alien or POSIX mktemp/chmod/rm (run from repo root after make build/alien)")
+    (sh/with-temp-dir "alien-os-charts" run-staged)))

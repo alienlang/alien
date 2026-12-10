@@ -1,0 +1,113 @@
+;;; Representation and registration invariants for the pure static serving path.
+(import result :as res)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.conditional :as cnd)
+(import web.static_bundle :as sb)
+(import web.compress_static :as cs)
+
+;; Use test failures that name the serving invariant that changed.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Surface fixture setup errors rather than silently treating them as serving failures.
+(def- bundle ((r (res/Result sb/StaticBundle str))) -> sb/StaticBundle
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Use one URL throughout so asset replacement must overwrite rather than add a second entry.
+(def- path () -> str "/a.txt")
+
+;; Register fresh identity bytes under the same manifest key.
+(def- asset ((b0 sb/StaticBundle) (body str) (tag str)) -> sb/StaticBundle
+  (bundle (sb/static-bundle-add-asset b0 "/assets" (path) body tag nil)))
+
+;; Serve exact request fields without enabling file IO.
+(def- serve ((b0 sb/StaticBundle) (hs (list (pair str str)))) -> wt/WebResp
+  (sb/static-bundle-serve b0 (wt/make-webreq (wt/ProtoLocal) "GET" (path) "" "localhost" hs (vec)
+                              (wt/ReqEmpty) "" "" 0 "static-test") (wt/make-reqenv 0 0 "" nil "" "")))
+
+;; Assert byte payload rather than mistaking an unresolved asset id for in-memory data.
+(def- body-p ((r wt/WebResp) (want str)) -> bool
+  (match (wt/webresp-body r) ((wt/RespBytes s) (equal s want)) (_ nil)))
+
+;; Read repeated representation headers without hiding duplicates.
+(def- header ((r wt/WebResp) (key str)) -> (list str)
+  (hc/header-values (wt/webresp-headers r) key))
+
+;; Re-registration with either source must never serve the preceding generation's bytes.
+(def- test-replace ((tagged sb/StaticBundle)) -> bool
+  (let* ((headers (list (cons "Accept-Encoding" "gzip"))) (before (serve tagged headers))
+         (memory (asset tagged "replacement" "\"memory\"")) (fresh (serve memory headers))
+         (disk (bundle (sb/static-bundle-add-manifest-asset tagged "/assets" (path) 9 "\"disk\"" nil)))
+         (disk-resp (serve disk headers)))
+    (and (chk "old bundle initially serves registered gzip" (and (body-p before "GZ") (equal (header before "etag") (list "\"exact\""))))
+         (chk "base replacement overwrites contents and clears variants" (and (body-p fresh "replacement")
+           (equal (get (sb/staticbundle-contents memory) (path)) "replacement")
+           (not (has (sb/staticbundle-encoded memory) (path))) (null (header fresh "content-encoding"))
+           (equal (header fresh "etag") (list "\"memory\""))))
+         (chk "manifest replacement clears in-memory bytes and variants" (and (not (has (sb/staticbundle-contents disk) (path)))
+           (not (has (sb/staticbundle-encoded disk) (path))) (null (header disk-resp "content-encoding"))
+           (equal (header disk-resp "etag") (list "\"disk\""))
+           (match (wt/webresp-body disk-resp) ((wt/RespAssetId id) (equal id (path))) (_ nil))))
+         (chk "manifest-only registration cannot verify a new encoding" (match (cs/static-bundle-add-precompressed disk (path) nil 1)
+           ((res/Err _) t) (_ nil))))))
+
+;; Only a distinct strong tag may confirm a byte range on a selected encoded representation.
+(def- test-variants ((base sb/StaticBundle) (weak sb/StaticBundle) (strong sb/StaticBundle)) -> bool
+  (let* ((range (list (cons "Accept-Encoding" "gzip") (cons "Range" "bytes=0-0")))
+         (weak-r (serve weak (cons (cons "If-Range" "W/\"base-gzip\"") range)))
+         (lookalike (serve weak (cons (cons "If-Range" "\"base-gzip\"") range)))
+         (strong-r (serve strong (cons (cons "If-Range" "\"exact\"") range)))
+         (bad-range (serve strong (list (cons "Accept-Encoding" "gzip") (cons "Range" "bytes=12-"))))
+         (bare (asset base "original" "legacy"))
+         (bare-gzip (bundle (sb/static-bundle-add-encoded bare (path) "gzip" "GZ"))))
+    (and (chk "the derived tag is weak and cannot satisfy If-Range" (and (fx= (wt/webresp-status weak-r) 200)
+           (fx= (wt/webresp-status lookalike) 200) (body-p weak-r "GZ") (equal (header weak-r "etag") (list "W/\"base-gzip\""))))
+         (chk "the strong variant tag authorizes its own bytes" (and (fx= (wt/webresp-status strong-r) 206)
+           (body-p strong-r "G") (equal (header strong-r "content-range") (list "bytes 0-0/2"))
+           (equal (header strong-r "content-encoding") (list "gzip"))))
+         (chk "unsatisfied range describes variant length without a coding" (and (fx= (wt/webresp-status bad-range) 416)
+           (equal (header bad-range "content-range") (list "bytes */2")) (null (header bad-range "content-encoding"))
+           (equal (header bad-range "vary") (list "Accept-Encoding"))))
+         (chk "bare legacy identity tag still derives a valid weak variant validator"
+           (equal (header (serve bare-gzip range) "etag") (list "W/\"legacy-gzip\"")))
+         (chk "weak explicit tag refused" (match (sb/static-bundle-add-encoded-tagged base (path) "gzip" "GZ" "W/\"other\"") ((res/Err _) t) (_ nil)))
+         (chk "base collision refused" (match (sb/static-bundle-add-encoded-tagged base (path) "gzip" "GZ" "\"base\"") ((res/Err _) t) (_ nil)))
+         (chk "sibling collision refused" (match (sb/static-bundle-add-encoded-tagged strong (path) "br" "BR" "\"exact\"") ((res/Err _) t) (_ nil))))))
+
+;; A no-savings registration removes stale unverified gzip while preserving other codings.
+(def- test-no-savings ((base sb/StaticBundle)) -> bool
+  (let* ((sibling (bundle (sb/static-bundle-add-encoded-tagged base (path) "br" "BR" "\"sibling\"")))
+         (stale (bundle (sb/static-bundle-add-encoded sibling (path) "gzip" "NOT-GZIP-AT-ALL")))
+         (ready (bundle (cs/static-bundle-add-precompressed stale (path) nil 1)))
+         (gzip (list (cons "Accept-Encoding" "gzip"))) (fresh (serve ready gzip))
+         (br (serve ready (list (cons "Accept-Encoding" "br")))))
+    (and (chk "unverified bytes initially selected" (body-p (serve stale gzip) "NOT-GZIP-AT-ALL"))
+         (chk "incompressible registration discards stale gzip" (and (body-p fresh "original") (null (header fresh "content-encoding"))
+           (equal (header fresh "etag") (list "\"base\"")) (equal (header fresh "vary") (list "Accept-Encoding"))))
+         (chk "drop preserves sibling bytes and tag" (and (body-p br "BR") (equal (header br "etag") (list "\"sibling\"")))))))
+
+;; Startup rejects mismatched bytes and serves verified variants with byte-accurate validators.
+(def- test-precompressed () -> bool
+  (let* ((plain (b/repeat-byte 65 1024)) (base (asset (sb/static-bundle-empty) plain "\"base\""))
+         ;; A single-segment frame with one RLE block expanding to 1,024 A bytes.
+         (zst (cat (bytes-u32 4247762216) (bytes-u32 50528352) (sub (bytes-u32 32) 0 2) "A"))
+         (good (bundle (cs/static-bundle-add-precompressed base (path) zst 1)))
+         (z (serve good (list (cons "Accept-Encoding" "zstd"))))
+         (gz (serve good (list (cons "Accept-Encoding" "gzip")))))
+    (and (chk "verified zstd tag describes wire bytes" (and (body-p z zst) (equal (header z "etag") (list (cnd/etag-strong zst)))))
+         (chk "verified gzip decodes to identity and carries its own strong tag" (match (wt/webresp-body gz)
+           ((wt/RespBytes s) (and (equal (header gz "content-encoding") (list "gzip"))
+                             (equal (header gz "etag") (list (cnd/etag-strong s)))
+                             (match (df/gzip-decompress s) ((res/Ok p) (equal p plain)) (_ nil)))) (_ nil)))
+         (chk "valid zstd for different bytes is refused" (match (cs/static-bundle-add-precompressed base (path)
+           (cat (sub zst 0 (fx- (len zst) 1)) "B") 1) ((res/Err _) t) (_ nil))))))
+
+;; Run static registration and serving tests without filesystem or transport capabilities.
+(def main () -> str
+  (let* ((base (asset (sb/static-bundle-empty) "original" "\"base\""))
+         (weak (bundle (sb/static-bundle-add-encoded base (path) "gzip" "GZ")))
+         (strong (bundle (sb/static-bundle-add-encoded-tagged weak (path) "gzip" "GZ" "\"exact\""))))
+    (if (and (test-replace strong) (test-variants base weak strong) (test-no-savings base) (test-precompressed))
+      "PASS w7_static_conformance_test" (error "FAIL w7_static_conformance_test"))))

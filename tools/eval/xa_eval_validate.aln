@@ -1,0 +1,2142 @@
+;;; Up-front program validation (parity with the compiler's xa-check-no-internal-ops): the whole program is walked
+;;; before anything runs, so malformed special-form shapes (let/case/cond/lambda/... anywhere in a body, reachable or not),
+;;; duplicate else clauses and forbidden internal compiler names are rejected exactly like the compilers do.
+;; Returns proper list length or -1 for improper tails during up-front AST validation.
+(def xae-pv-plen (xs n)
+  (cond
+    ((pairp xs) (xae-pv-plen (cdr xs) (+ n 1)))
+    ((null xs) n)
+    (t -1)))
+
+;; String-equality membership check over small fixed keyword and internal-op lists.
+(def xae-pv-member ((s str) (names xae-str-list)) -> bool
+  (xae-list-any-p (lambda (nm) (equal s nm)) names))
+
+;; Recognizes compiler-internal __xa_* operator names forbidden in user code.
+(def xae-pv-internal-op-p (hn)
+  (xae-pv-member hn
+    (list "__xa_raw_f64_struct" "__xa_raw_f64_ref" "__xa_raw_i64_struct" "__xa_raw_i64_ref"
+          "__xa_recv_stash_take" "__xa_recv_stash_put" "__xa_recv_deadline" "__xa_recv_mbox_raw"
+          "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
+          "__xa_mod_priv_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
+          "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta" "__xa_data_meta"
+          "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref")))
+
+;; Checks whether a symbol name carries the reserved __xa_ compiler prefix.
+(def xae-pv-xa-pfx-p (s)
+  (and (>= (len s) 5) (equal (sub (string-downcase s) 0 5) "__xa_")))
+
+;; Checks whether a symbol name carries the __xa_licm_ loop-invariant code motion prefix allowed in let/setq.
+(def xae-pv-licm-pfx-p (s)
+  (and (>= (len s) 10) (equal (sub (string-downcase s) 0 10) "__xa_licm_")))
+
+;; Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+(def xae-pv-bad-bind-p (s allow-licm)
+  (let ((low (string-downcase s)))
+    (cond
+      ((or (equal low "quote") (equal low "__xa_vec_lit")) t)
+      ((xae-pv-internal-op-p low) t)
+      ((xae-mac-xam-pfx-p low) t)
+      ((and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_")) t)
+      ((xae-pv-xa-pfx-p low) (if allow-licm (null (xae-pv-licm-pfx-p low)) t))
+      (t nil))))
+
+;; Rejects forbidden internal compiler symbols appearing in expression value positions.
+(def xae-pv-bad-val-sym-p (s)
+  (let ((low (string-downcase s)))
+    (or (equal low "__xa_vec_lit") (xae-pv-internal-op-p low)
+        (xae-mac-xam-pfx-p low)
+        (and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_"))
+        (and (xae-pv-xa-pfx-p low) (null (xae-pv-licm-pfx-p low))))))
+
+;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
+(def xae-pv-bad-op-head-p (s)
+  (let ((low (string-downcase s)))
+    (or (xae-pv-internal-op-p low)
+        (xae-mac-xam-pfx-p low)
+        (and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_"))
+        (and (xae-pv-xa-pfx-p low)
+             (not (equal low "__xa_vec_lit"))
+             (null (xae-shielded-bi-alias-name low))))))
+
+;; Raises the compiler-parity error for forbidden internal compiler operators in user code.
+(def xae-pv-forbid (s)
+  (xae-raise (cat "Forbidden internal compiler op in user code: " s)))
+
+;; Recognizes case default clause heads else and t for duplicate-else detection.
+(def xae-pv-case-else-p (hd)
+  (if (null (symbolp hd))
+    nil
+    (let ((nm (str hd)))
+      (or (equal nm "else") (equal nm "t")))))
+
+;; Identifies special forms whose argument list shape is validated up front before execution.
+(def xae-pv-shape-special-p (hn)
+  (xae-pv-member hn
+    (list "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let" "case" "cond" "defvar"
+          "match" "recv-match" "if-some" "when-some" "if-match" "when-match"
+          "def" "defun" "def-" "defun-local" "return-val" "progn" "and" "or" "with-arena"
+          "catch-return" "values" "future" "->>")))
+
+;; Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
+(def xae-pv-shape-let-bnds (bnds hn)
+  (cond
+    ((null bnds) t)
+    ((null (pairp bnds)) (xae-raise (cat "Malformed " hn " bindings list")))
+    (t
+     (let* ((b (car bnds))
+            (n (if (pairp b) (xae-pv-plen b 0) -1)))
+       (if (and (equal n 2) (null (null (car b)))
+                (or (symbolp (car b)) (and (pairp (car b)) (symbolp (car (car b))))))
+         (xae-pv-shape-let-bnds (cdr bnds) hn)
+         (xae-raise (cat "Invalid " hn " binding: " (xae-format-sexp b))))))))
+
+;; Validates that a parameter/binder list is a proper list of non-nil symbols or (name ...) pairs.
+(def xae-pv-shape-params (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) (xae-raise "Malformed argument list"))
+    (t
+     (let ((p (car ps)))
+       (if (or (and (symbolp p) (null (null p))) (and (pairp p) (symbolp (car p))))
+         (xae-pv-shape-params (cdr ps))
+         (xae-raise "Malformed argument list"))))))
+
+;; Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+(def xae-pv-shape-lambda-params (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) (xae-raise "Malformed argument list"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (not (null p)))
+          (if (equal (string-downcase (str p)) "&rest")
+            (xae-pv-shape-lambda-bind-params (cdr ps))
+            (xae-pv-shape-lambda-params (cdr ps))))
+         ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p))
+               (or (null (cddr p)) (and (pairp (cddr p)) (null (cdr (cddr p))) (pairp (nth 2 p)))))
+          (if (xae-type-has-top-bang-p (cadr p))
+            (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
+            (xae-pv-shape-lambda-params (cdr ps))))
+         (t (xae-raise "Malformed argument list")))))))
+
+;; Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+(def xae-pv-shape-lambda-bind-params (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) (xae-raise "Malformed argument list"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (not (null p)))
+          (xae-pv-shape-lambda-bind-params (cdr ps)))
+         ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)) (null (cddr p)))
+          (if (xae-type-has-top-bang-p (cadr p))
+            (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
+            (xae-pv-shape-lambda-bind-params (cdr ps))))
+         (t (xae-raise "Malformed argument list")))))))
+
+;; Validates case clause shapes, proper datum lists, and rejects duplicate else/t clauses.
+(def xae-pv-shape-case-cls (cls seen)
+  (if (null cls)
+    t
+    (let ((cl (car cls)))
+      (cond
+        ((null (pairp cl)) (xae-raise "Malformed case clauses"))
+        ((< (xae-pv-plen cl 0) 1) (xae-raise "Malformed case clauses"))
+        ((and (pairp (car cl)) (< (xae-pv-plen (car cl) 0) 0)) (xae-raise "Malformed case datum list"))
+        ((xae-pv-case-else-p (car cl))
+         (if seen
+           (xae-raise "Duplicate else clause in case")
+           (xae-pv-shape-case-cls (cdr cls) t)))
+        (t (xae-pv-shape-case-cls (cdr cls) seen))))))
+
+;; Validates that every cond clause is a non-empty proper list.
+(def xae-pv-shape-cond-cls (cls)
+  (if (null cls)
+    t
+    (let ((cl (car cls)))
+      (cond
+        ((null cl) (xae-raise "Empty cond clause"))
+        ((< (xae-pv-plen cl 0) 1) (xae-raise "Malformed cond clauses"))
+        (t (xae-pv-shape-cond-cls (cdr cls)))))))
+
+;; Validates that every match clause is a non-empty proper list.
+(def xae-pv-shape-match-cls (cls)
+  (cond
+    ((null cls) t)
+    ((< (xae-pv-plen (car cls) 0) 1) (xae-raise "Malformed match clauses"))
+    ((and (symbolp (car (car cls))) (not (null (car (car cls)))) (equal (string-downcase (str (car (car cls)))) "quote"))
+     (xae-pv-forbid "quote"))
+    (t (xae-pv-shape-match-cls (cdr cls)))))
+
+;; Validates arity and sub-clause structure for case, cond, defvar, match, recv-match, def*, return-val, future, and ->>.
+(def xae-pv-shape-form-b (hn args n)
+  (cond
+    ((equal hn "case")
+     (if (< n 1) (xae-raise "case requires a key expression") (xae-pv-shape-case-cls (cdr args) nil)))
+    ((equal hn "cond") (xae-pv-shape-cond-cls args))
+    ((equal hn "defvar")
+     (if (and (equal n 2) (symbolp (car args)) (null (null (car args))))
+       t
+       (xae-raise "defvar requires name and value")))
+    ((equal hn "match")
+     (if (< n 1) (xae-raise "match requires a scrutinee expression") (xae-pv-shape-match-cls (cdr args))))
+    ((equal hn "recv-match")
+     (if (< n 1) (xae-raise "recv-match: expected at least one clause") (xae-pv-shape-match-cls args)))
+    ((or (equal hn "if-some") (equal hn "when-some"))
+     (progn (xae-t18-parse-some hn args) t))
+    ((or (equal hn "if-match") (equal hn "when-match"))
+     (progn (xae-t18-parse-ifmatch hn args) t))
+    ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+     (if (< n 3)
+       (xae-raise "defun requires name, params, and body")
+       (let ((_h (xae-parse-fn-hdr (car args))))
+         (xae-pv-shape-params (nth 1 args)))))
+    ((equal hn "return-val")
+     (if (> n 1) (xae-raise "return-val expects at most 1 arg") t))
+    ((equal hn "future")
+     (if (equal n 1) t (xae-raise "future expects 1 arg")))
+    ((equal hn "->>")
+     (if (< n 1)
+       (xae-raise "Syntax error: ->> requires at least 1 argument")
+       (xae-thread-validate-steps (cdr args))))
+    (t t)))
+
+;; Validates arity and binder structure for if, let*, quote, setq, while, lambda, and bind/mv-let.
+(def xae-pv-shape-form-a (hn args n)
+  (cond
+    ((equal hn "if")
+     (if (or (< n 2) (> n 3)) (xae-raise "Malformed if") t))
+    ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
+     (if (< n 2) (xae-raise (cat "Malformed " hn)) (xae-pv-shape-let-bnds (car args) hn)))
+    ((equal hn "quote")
+     (if (equal n 1) t (xae-raise "quote expects 1 arg")))
+    ((equal hn "setq")
+     (cond
+       ((null (equal n 2)) (xae-raise "Malformed setq"))
+       ((and (symbolp (car args)) (null (null (car args)))) t)
+       (t (xae-raise (cat "setq target must be symbol: " (xae-format-sexp (car args)))))))
+    ((equal hn "while")
+     (if (< n 1) (xae-raise "Malformed while") t))
+    ((equal hn "lambda")
+     (if (< n 2)
+       (xae-raise "lambda requires params and body")
+       (let* ((_p (xae-pv-shape-lambda-params (car args)))
+              (after (cdr args))
+              (has-ret (and (pairp after) (symbolp (car after))
+                            (equal (string-downcase (str (car after))) "->"))))
+         (if has-ret
+           (cond
+             ((< n 4) (xae-raise "lambda -> requires return type and body"))
+             ((xae-type-has-top-bang-p (cadr after))
+              (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind"))
+             (t t))
+           t))))
+    ((or (equal hn "bind") (equal hn "mv-let"))
+     (if (< n 3)
+       (xae-raise "mv-let requires vars, producer, and body")
+       (xae-pv-shape-lambda-bind-params (car args))))
+    (t (xae-pv-shape-form-b hn args n))))
+
+;; Rejects impure setq/while/defvar up front and delegates remaining special-form shape checks.
+(def xae-pv-shape-form (hn args)
+  (if (or (equal hn "setq") (equal hn "while") (equal hn "defvar"))
+    (xae-raise (cat "Pure error: Alien is strictly pure; " hn " is not supported"))
+    (xae-pv-shape-form-c hn args)))
+
+;; Verifies proper argument lists on recognized special forms before dispatching shape validation.
+(def xae-pv-shape-form-c (hn args)
+  (if (xae-pv-shape-special-p hn)
+    (let ((n (xae-pv-plen args 0)))
+      (if (< n 0)
+        (xae-raise (cat "Malformed " hn ": improper argument list"))
+        (xae-pv-shape-form-a hn args n)))
+    t))
+
+;; declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+;; as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
+(def xae-pv-decl (d)
+  (cond
+    ((symbolp d) (if (xae-pv-bad-bind-p (str d) nil) (xae-pv-forbid (str d)) t))
+    ((vecp d) (xae-pv-decl-vec d 0 (len d)))
+    ((and (pairp d) (eq (car d) 'quote) (pairp (cdr d)) (null (cddr d))) t)
+    ((pairp d) (xae-pv-decl-list d))
+    (t t)))
+
+;; Walks elements of a vector literal inside a declaration with xae-pv-decl.
+(def xae-pv-decl-vec (v (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let ((_a (xae-pv-decl (at v i))))
+      (xae-pv-decl-vec v (fx+ i 1) n))))
+
+;; Walks a declaration list or dotted pair validating every symbol with xae-pv-decl.
+(def xae-pv-decl-list (d)
+  (cond
+    ((pairp d)
+     (let ((_a (xae-pv-decl (car d))))
+       (xae-pv-decl-list (cdr d))))
+    ((null d) t)
+    (t (xae-pv-decl d))))
+
+;; Recursively runs up-front program validation over every expression in a list.
+(def xae-pv-exprs (xs istop)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pv-expr (car xs) istop)))
+       (xae-pv-exprs (cdr xs) istop)))
+    ((null xs) t)
+    (t (xae-pv-expr xs istop))))
+
+;; Validates only the body expressions of case/match clauses (skipping literal keys/patterns).
+(def xae-pv-clauses-bodies (cls)
+  (if (pairp cls)
+    (let* ((cl (car cls))
+           (_a (if (pairp cl) (xae-pv-exprs (cdr cl) nil) (xae-pv-expr cl nil))))
+      (xae-pv-clauses-bodies (cdr cls)))
+    t))
+
+;; Validates both test and body expressions of every cond clause.
+(def xae-pv-clauses-all (cls)
+  (if (pairp cls)
+    (let* ((cl (car cls))
+           (_a (if (pairp cl) (xae-pv-exprs cl nil) (xae-pv-expr cl nil))))
+      (xae-pv-clauses-all (cdr cls)))
+    t))
+
+;; Validates recv-match clause timeouts (:after), guards (:when), and bodies while skipping pattern heads.
+(def xae-pv-recv-clauses (cls)
+  (if (pairp cls)
+    (let* ((cl (car cls))
+           (_a (if (null (pairp cl))
+                 (xae-pv-expr cl nil)
+                 (let ((pat (car cl)))
+                   (if (and (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) ":after"))
+                     (let ((_b (xae-pv-exprs (cdr pat) nil)))
+                       (xae-pv-exprs (cdr cl) nil))
+                     (let ((rest (cdr cl)))
+                       (xae-pv-exprs (if (and (pairp rest) (symbolp (car rest))
+                                              (equal (string-downcase (str (car rest))) ":when"))
+                                       (cdr rest)
+                                       rest)
+                                     nil)))))))
+      (xae-pv-recv-clauses (cdr cls)))
+    t))
+
+;; Validates let/par-let/let* binding names against forbidden internal symbols and checks initializer expressions.
+(def xae-pv-let-bnds (bnds)
+  (if (pairp bnds)
+    (let* ((b (car bnds))
+           (_a
+             (cond
+               ((pairp b)
+                (let* ((v (car b))
+                       (_n (cond
+                             ((symbolp v) (if (xae-pv-bad-bind-p (str v) t) (xae-pv-forbid (str v)) t))
+                             ((and (pairp v) (symbolp (car v)))
+                              (let ((_h (if (xae-pv-bad-bind-p (str (car v)) t) (xae-pv-forbid (str (car v))) t)))
+                                (xae-pv-decl-list (cdr v))))
+                             ((pairp v) (xae-pv-decl v))
+                             (t t))))
+                  (xae-pv-exprs (cdr b) nil)))
+               ((and (symbolp b) (xae-pv-bad-bind-p (str b) t))
+                (xae-pv-forbid (str b)))
+               (t t))))
+      (xae-pv-let-bnds (cdr bnds)))
+    t))
+
+;; Validates lambda/mv-let/bind/export binder lists against forbidden internal symbols.
+(def xae-pv-syms-or-exprs (xs allow-licm)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs))
+     (if (symbolp xs)
+       (if (xae-pv-bad-bind-p (str xs) allow-licm) (xae-pv-forbid (str xs)) t)
+       (xae-pv-expr xs nil)))
+    (t
+     (let* ((x (car xs))
+            (_a (if (symbolp x)
+                  (if (xae-pv-bad-bind-p (str x) allow-licm) (xae-pv-forbid (str x)) t)
+                  (xae-pv-expr x nil))))
+       (xae-pv-syms-or-exprs (cdr xs) allow-licm)))))
+
+;; Validates def/defun typed parameter lists (plain, (name type), or (name type pred)) against forbidden internal names.
+(def xae-pv-typed-params (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps))
+     (if (and (symbolp ps) (xae-pv-bad-bind-p (str ps) nil)) (xae-pv-forbid (str ps)) t))
+    (t
+     (let* ((p (car ps))
+            (_a (cond
+                  ((symbolp p) (if (xae-pv-bad-bind-p (str p) nil) (xae-pv-forbid (str p)) t))
+                  ((and (pairp p) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p))))
+                   (let ((_n (if (symbolp (car p))
+                               (if (xae-pv-bad-bind-p (str (car p)) nil) (xae-pv-forbid (str (car p))) t)
+                               (xae-pv-decl (car p))))
+                         (_t (xae-pv-decl (cadr p))))
+                     (xae-pv-expr (nth 2 p) nil)))
+                  ((pairp p) (xae-pv-decl p))
+                  (t t))))
+       (xae-pv-typed-params (cdr ps))))))
+
+;; Checks whether a def parameter list has valid bare-symbol, (name type), or (name type pred) entries.
+(def xae-pv-param-list-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    (t (let ((p (car ps)))
+         (if (or (symbolp p)
+                 (and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cdr (cdr p))))
+                 (and (pairp p) (symbolp (car p)) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p)))))
+           (xae-pv-param-list-p (cdr ps))
+           nil)))))
+
+;; Fails closed when user source defines a name inside the `__xat_` namespace the trait lowering owns: such a
+;; definition would silently take the place of a generated impl helper or specialization. Calls stay legal.
+(def xae-pv-chk-xat-name ((s str)) -> bool
+  (let ((low (string-downcase s)))
+    (if (fx>= (string-find low "__xat_" 0) 0)
+      (xae-raise (cat "Trait error: forbidden internal compiler name " low
+                      ": the __xat_ prefix is reserved for trait lowering"))
+      t)))
+
+;; Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
+;; a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
+(def xae-pv-def-form (args)
+  (let* ((fn (if (pairp args) (xae-def-hdr-name (car args)) nil))
+         (_x (if (null fn) t (xae-pv-chk-xat-name (str fn)))))
+    (if (and (not (null fn)) (pairp (cdr args)) (xae-pv-param-list-p (nth 1 args)))
+      (let* ((_f (if (xae-pv-bad-bind-p (str fn) nil) (xae-pv-forbid (str fn)) t))
+             (_tp (if (pairp (car args)) (xae-pv-decl-list (cdr (car args))) t))
+             (_p (xae-pv-typed-params (nth 1 args)))
+             (rest (cdr (cdr args))))
+        (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
+          (let ((_r (xae-pv-decl (nth 1 rest))))
+            (xae-pv-exprs (cdr (cdr rest)) nil))
+          (xae-pv-exprs rest nil)))
+      (let ((_d (if (pairp args) (xae-pv-chk-dotted-params (cdr args)) t)))
+        (xae-pv-exprs args nil)))))
+
+;; Rejects a dotted entry in a proper def parameter list (the head of the forms after the def name) with the compiler's message.
+(def xae-pv-chk-dotted-params (rest)
+  (if (and (pairp rest) (xae-proper-list-p (car rest)))
+    (xae-pv-chk-dotted-entries (car rest))
+    t))
+
+;; Walks parameter entries, raising "Malformed expression: improper argument list" at the first improper pair.
+(def xae-pv-chk-dotted-entries (ps)
+  (cond
+    ((not (pairp ps)) t)
+    ((and (pairp (car ps)) (not (xae-proper-list-p (car ps))))
+     (xae-raise "Malformed expression: improper argument list"))
+    (t (xae-pv-chk-dotted-entries (cdr ps)))))
+
+;; Body forms of one impl method clause, skipping its `-> Type` return annotation.
+(def xae-pv-impl-body (after)
+  (if (and (pairp after) (symbolp (car after))
+           (equal (string-downcase (str (car after))) "->")
+           (pairp (cdr after)))
+    (cddr after)
+    after))
+
+;; Validates the executable bodies of every impl method clause up front, like any other top-level code.
+(def xae-pv-impl-clauses (cls)
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (and (pairp (car cls)) (fx>= (xae-pv-plen (car cls) 0) 4))
+        (xae-pv-exprs (xae-pv-impl-body (cdr (cddr (car cls)))) nil)
+        t)
+      (xae-pv-impl-clauses (cdr cls)))))
+
+;; Up-front validation of a Wave-T9C declaration: a trait block holds signatures and (Wave-T11) default method
+;; bodies, an impl holds method bodies; every body is validated like any other top-level code.
+(def xae-pv-trait-form (hn args)
+  (if (equal hn "trait")
+    (xae-pv-impl-clauses (xae-pv-def-items (xae-trait-body-items (if (pairp args) (cdr args) nil)) nil))
+    (xae-pv-impl-clauses (xae-pv-def-items (if (pairp args) (cdr args) nil) nil))))
+
+;; The `(def ...)` default-method items of a trait body.
+(def xae-pv-def-items (xs acc)
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((and (pairp (car xs)) (xae-impl-def-head-p (car (car xs)))) (xae-pv-def-items (cdr xs) (cons (car xs) acc)))
+    (t (xae-pv-def-items (cdr xs) acc))))
+
+;; Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data/type, export, and module forms.
+(def xae-pv-form-b (hn args istop)
+  (cond
+    ((equal hn "lambda")
+     (if (pairp args)
+       (let* ((_a (xae-pv-typed-params (car args)))
+              (after (cdr args)))
+         (if (and (pairp after) (symbolp (car after))
+                  (equal (string-downcase (str (car after))) "->")
+                  (pairp (cdr after)))
+           (let ((_r (xae-pv-decl (cadr after))))
+             (xae-pv-exprs (cddr after) nil))
+           (xae-pv-exprs after nil)))
+       (xae-pv-exprs args nil)))
+    ((or (equal hn "mv-let") (equal hn "bind"))
+     (if (pairp args)
+       (let ((_a (xae-pv-typed-params (car args))))
+         (xae-pv-exprs (cdr args) nil))
+       (xae-pv-exprs args nil)))
+    ((or (equal hn "setq") (equal hn "defvar"))
+     (if (and (pairp args) (symbolp (car args)))
+       (if (xae-pv-bad-bind-p (str (car args)) (equal hn "setq"))
+         (xae-pv-forbid (str (car args)))
+         (xae-pv-exprs (cdr args) nil))
+       (xae-pv-exprs args nil)))
+    ((and istop (equal hn "progn"))
+     (xae-pv-exprs args t))
+    ((and istop (or (equal hn "defun") (equal hn "def") (equal hn "def-") (equal hn "defun-local")))
+     (xae-pv-def-form args))
+    ((and istop (or (equal hn "defstruct") (equal hn "struct") (equal hn "data")))
+     (xae-pv-decl-list args))
+    ((and istop (or (equal hn "trait") (equal hn "impl")))
+     (xae-pv-trait-form hn args))
+    ((and (equal hn "pack-dyn") (pairp args))
+     (progn (xae-pv-decl (car args)) (xae-pv-exprs (cdr args) nil)))
+    ((and istop (equal hn "type"))
+     (let ((n (xae-pv-plen args 0)))
+       (if (not (equal n 2))
+         (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+         (let ((_h (xae-parse-type-alias-hdr (car args))))
+           (xae-pv-decl-list args)))))
+    ((and istop (equal hn "export"))
+     (xae-pv-syms-or-exprs args nil))
+    ((and istop (equal hn "module"))
+     (xae-pv-exprs (if (pairp args) (cdr args) args) t))
+    (t (xae-pv-exprs args nil))))
+
+;; Walks elements of a quasiquote list during up-front program validation.
+(def xae-pv-qq-list (xs depth)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pv-qq-walk (car xs) depth)))
+       (xae-pv-qq-list (cdr xs) depth)))
+    ((null xs) t)
+    (t (xae-pv-qq-walk xs depth))))
+
+;; Walks elements of a quasiquote vector during up-front program validation.
+(def xae-pv-qq-vec (v i n depth)
+  (if (fx>= i n)
+    t
+    (let ((_a (xae-pv-qq-walk (at v i) depth)))
+      (xae-pv-qq-vec v (fx+ i 1) n depth))))
+
+;; Tracks quasiquote nesting depth so only depth-0 unquote/unquote-splicing holes are validated as code.
+(def xae-pv-qq-walk (e depth)
+  (cond
+    ((vecp e) (xae-pv-qq-vec e 0 (len e) depth))
+    ((null (pairp e)) t)
+    (t
+     (let ((hd (car e))
+           (tl (cdr e)))
+       (if (symbolp hd)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((and (or (equal hn "unquote") (equal hn "unquote-splicing"))
+                   (pairp tl) (null (cdr tl)))
+              (if (fx= depth 0)
+                (xae-pv-expr (car tl) nil)
+                (xae-pv-qq-walk (car tl) (fx- depth 1))))
+             ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+              (xae-pv-qq-walk (car tl) (fx+ depth 1)))
+             (t
+              (let ((_a (xae-pv-qq-walk hd depth)))
+                (xae-pv-qq-list tl depth)))))
+         (let ((_a (xae-pv-qq-walk hd depth)))
+           (xae-pv-qq-list tl depth)))))))
+
+;; Duplicate binder / case-key checks (mirror of the compiler's xa-chk-dup-form; same messages)
+;; Extracts the bare symbol name from a plain or (name ...) binder form for duplicate-binder checking.
+(def xae-pv-binder-name (b)
+  (cond
+    ((symbolp b) b)
+    ((and (pairp b) (symbolp (car b))) (car b))
+    (t nil)))
+
+;; Rejects case-insensitive duplicate parameter or variable names in def/lambda/bind/mv-let forms.
+(def xae-pv-dup-binders (xs seen what ctx)
+  (if (null (pairp xs))
+    t
+    (let ((nm (xae-pv-binder-name (car xs))))
+      (if (null nm)
+        (xae-pv-dup-binders (cdr xs) seen what ctx)
+        (let ((key (string-downcase (str nm))))
+          (if (has seen key)
+            (xae-raise (cat "Duplicate " what " " (str nm) " in " ctx))
+            (xae-pv-dup-binders (cdr xs) (put seen key t) what ctx)))))))
+
+;; Rejects case-insensitive duplicate binding names in let and par-let forms.
+(def xae-pv-dup-let-bnds (bnds seen hn)
+  (if (null (pairp bnds))
+    t
+    (let* ((b (car bnds))
+           (nm (if (pairp b) (xae-pv-binder-name (car b)) (xae-pv-binder-name b))))
+      (if (null nm)
+        (xae-pv-dup-let-bnds (cdr bnds) seen hn)
+        (let ((key (string-downcase (str nm))))
+          (if (has seen key)
+            (xae-raise (cat "Duplicate binding " (str nm) " in " hn))
+            (xae-pv-dup-let-bnds (cdr bnds) (put seen key t) hn)))))))
+
+;; Encodes a case datum with a type prefix (y:/n:/s:/o:) so distinct types with matching string forms do not collide.
+(def xae-pv-case-key-tag (k)
+  (cond
+    ((null k) "o:nil")
+    ((symbolp k) (cat "y:" (string-downcase (str k))))
+    ((numberp k) (cat "n:" (str k)))
+    ((stringp k) (cat "s:" k))
+    (t (cat "o:" (str k)))))
+
+;; Checks a clause's case keys against already-seen tags, raising on duplicate case keys.
+(def xae-pv-case-keys (ks seen)
+  (if (null (pairp ks))
+    seen
+    (let ((tag (xae-pv-case-key-tag (car ks))))
+      (if (has seen tag)
+        (xae-raise (cat "Duplicate case key " (if (null (car ks)) "nil" (str (car ks)))))
+        (xae-pv-case-keys (cdr ks) (put seen tag t))))))
+
+;; Scans all non-else clauses of a case form to reject duplicate datum keys across arms.
+(def xae-pv-case-dups (cls seen)
+  (if (null (pairp cls))
+    t
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (null (xae-pv-case-else-p (car cl))))
+        (let ((hd (car cl)))
+          (xae-pv-case-dups (cdr cls)
+            (xae-pv-case-keys
+              (cond
+                ((pairp hd) hd)
+                ((null hd) nil)
+                (t (list hd)))
+              seen)))
+        (xae-pv-case-dups (cdr cls) seen)))))
+
+;; Dispatches up-front duplicate binder and duplicate case-key checks for binding and case forms.
+(def xae-pv-dup-form (hn args)
+  (cond
+    ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+     (let ((fn (if (pairp args) (xae-def-hdr-name (car args)) nil)))
+       (if (and (not (null fn)) (pairp (cdr args)))
+         (xae-pv-dup-binders (nth 1 args) (map) "parameter" (str fn))
+         t)))
+    ((equal hn "lambda")
+     (if (pairp args) (xae-pv-dup-binders (car args) (map) "parameter" "lambda") t))
+    ((or (equal hn "bind") (equal hn "mv-let"))
+     (if (pairp args) (xae-pv-dup-binders (car args) (map) "variable" hn) t))
+    ((or (equal hn "let") (equal hn "par-let"))
+     (if (pairp args) (xae-pv-dup-let-bnds (car args) (map) hn) t))
+    ((and (equal hn "case") (pairp args)) (xae-pv-case-dups (cdr args) (map)))
+    (t t)))
+
+;; Validates one special form or call expression for shape, duplicates, forbidden ops, and sub-expressions.
+(def xae-pv-form (hd hn args istop)
+  (let* ((_shape (xae-pv-shape-form hn args))
+         (_dup (if (equal hn "quote") t (xae-pv-dup-form hn args))))
+    (cond
+      ((equal hn "quote") t)
+      ((equal hn "quasiquote")
+       (if (and (pairp args) (null (cdr args)))
+         (xae-pv-qq-walk (car args) 0)
+         (xae-raise "quasiquote expects 1 arg")))
+      ((equal hn "__xa_vec_lit")
+       (if (< (xae-pv-plen args 0) 0) (xae-raise "Malformed vector literal: improper argument list") t))
+      ((xae-pv-bad-op-head-p hn) (xae-pv-forbid (str hd)))
+      ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
+       (if (pairp args)
+         (let ((_a (xae-pv-let-bnds (car args))))
+           (xae-pv-exprs (cdr args) nil))
+         (xae-pv-exprs args nil)))
+      ((equal hn "cond") (xae-pv-clauses-all args))
+      ((equal hn "case")
+       (if (pairp args)
+         (let ((_a (xae-pv-expr (car args) nil)))
+           (xae-pv-clauses-bodies (cdr args)))
+         (xae-pv-exprs args nil)))
+      ((equal hn "match")
+       (if (pairp args)
+         (let ((_a (xae-pv-expr (car args) nil))
+               (_d (xae-t18-walk-cls-dflts (cdr args) (lambda (e) (xae-pv-expr e nil)))))
+           (xae-pv-clauses-bodies (cdr args)))
+         (xae-pv-exprs args nil)))
+      ((equal hn "recv-match")
+       (progn
+         (xae-t18-walk-cls-dflts args (lambda (e) (xae-pv-expr e nil)))
+         (xae-pv-recv-clauses args)))
+      ((or (equal hn "if-some") (equal hn "when-some"))
+       (xae-t18-pv-some hn args))
+      ((or (equal hn "if-match") (equal hn "when-match"))
+       (xae-t18-pv-ifmatch hn args))
+      (t (xae-pv-form-b hn args istop)))))
+
+;; Recursively validates a single expression node for forbidden symbols and malformed special forms.
+(def xae-pv-expr (e istop)
+  (cond
+    ((symbolp e)
+     (if (and (null (null e)) (xae-pv-bad-val-sym-p (str e))) (xae-pv-forbid (str e)) t))
+    ((null (pairp e)) t)
+    ((symbolp (car e))
+     (xae-pv-form (car e) (string-downcase (str (car e))) (cdr e) istop))
+    (t (xae-pv-exprs e nil))))
+
+;; Entry point running full up-front compiler-parity program validation across top-level forms.
+(def xae-prevalidate (forms)
+  (xae-pv-exprs forms t))
+
+;; Pre-macro internal-op scan (runs even when defmacro is present so unexpanded
+;; defmacro bodies, discarded macro args, and def/def- __xam_* names are checked).
+;; Walks a quasiquote list during the pre-macro internal-op scan.
+(def xae-pvi-qq-list (xs depth)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pvi-qq-walk (car xs) depth)))
+       (xae-pvi-qq-list (cdr xs) depth)))
+    ((null xs) t)
+    (t (xae-pvi-qq-walk xs depth))))
+
+;; Walks a quasiquote vector during the pre-macro internal-op scan.
+(def xae-pvi-qq-vec (v i n depth)
+  (if (fx>= i n)
+    t
+    (let ((_a (xae-pvi-qq-walk (at v i) depth)))
+      (xae-pvi-qq-vec v (fx+ i 1) n depth))))
+
+;; Tracks quasiquote nesting depth during the pre-macro scan to check depth-0 unquote holes for forbidden ops.
+(def xae-pvi-qq-walk (e depth)
+  (cond
+    ((vecp e) (xae-pvi-qq-vec e 0 (len e) depth))
+    ((null (pairp e)) t)
+    (t
+     (let ((hd (car e))
+           (tl (cdr e)))
+       (if (symbolp hd)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((and (or (equal hn "unquote") (equal hn "unquote-splicing"))
+                   (pairp tl) (null (cdr tl)))
+              (if (fx= depth 0)
+                (xae-pvi-expr (car tl))
+                (xae-pvi-qq-walk (car tl) (fx- depth 1))))
+             ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+              (xae-pvi-qq-walk (car tl) (fx+ depth 1)))
+             (t
+              (let ((_a (xae-pvi-qq-walk hd depth)))
+                (xae-pvi-qq-list tl depth)))))
+         (let ((_a (xae-pvi-qq-walk hd depth)))
+           (xae-pvi-qq-list tl depth)))))))
+
+;; Checks let/par-let/let* bindings for forbidden __xa_/__xam_ symbols before macro expansion runs.
+(def xae-pvi-let-bnds (bnds)
+  (if (pairp bnds)
+    (let* ((b (car bnds))
+           (_a
+             (cond
+               ((pairp b)
+                (let* ((v (car b))
+                       (_n (cond
+                             ((symbolp v) (if (xae-pv-bad-bind-p (str v) t) (xae-pv-forbid (str v)) t))
+                             ((and (pairp v) (symbolp (car v)))
+                              (let ((_h (if (xae-pv-bad-bind-p (str (car v)) t) (xae-pv-forbid (str (car v))) t)))
+                                (xae-pv-decl-list (cdr v))))
+                             ((pairp v) (xae-pv-decl v))
+                             (t t))))
+                  (xae-pvi-list (cdr b))))
+               ((and (symbolp b) (xae-pv-bad-bind-p (str b) t))
+                (xae-pv-forbid (str b)))
+               (t t))))
+      (xae-pvi-let-bnds (cdr bnds)))
+    t))
+
+;; Runs the pre-macro internal-op scan across every form in a list.
+(def xae-pvi-list (xs)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pvi-expr (car xs))))
+       (xae-pvi-list (cdr xs))))
+    ((null xs) t)
+    (t (xae-pvi-expr xs))))
+
+;; Rejects forbidden internal prefixes in defmacro parameter lists before macro registration.
+(def xae-pvi-mac-params (ps)
+  (cond
+    ((null ps) t)
+    ((symbolp ps)
+     (let ((low (string-downcase (str ps))))
+       (if (or (xae-pv-xa-pfx-p low) (xae-mac-xam-pfx-p low) (xae-pv-internal-op-p low))
+         (xae-pv-forbid (str ps))
+         t)))
+    ((pairp ps)
+     (let ((_a (xae-pvi-mac-params (car ps))))
+       (xae-pvi-mac-params (cdr ps))))
+    (t t)))
+
+;; Rejects forbidden internal prefixes in def/defun parameter names, types, and refinement predicates pre-macro.
+(def xae-pvi-def-params (ps)
+  (cond
+    ((null ps) t)
+    ((symbolp ps)
+     (if (xae-pv-bad-bind-p (str ps) nil) (xae-pv-forbid (str ps)) t))
+    ((pairp ps)
+     (let* ((p (car ps))
+            (_a (cond
+                  ((symbolp p)
+                   (if (xae-pv-bad-bind-p (str p) nil) (xae-pv-forbid (str p)) t))
+                  ((and (pairp p) (pairp (cdr p)) (pairp (cddr p)))
+                   (let ((_n (if (symbolp (car p))
+                               (if (xae-pv-bad-bind-p (str (car p)) nil) (xae-pv-forbid (str (car p))) t)
+                               (xae-pv-decl (car p))))
+                         (_t (xae-pv-decl (cadr p))))
+                     (xae-pvi-list (cddr p))))
+                  ((pairp p) (xae-pv-decl p))
+                  (t t))))
+       (xae-pvi-def-params (cdr ps))))
+    (t t)))
+
+;; Pre-macro AST walker rejecting forbidden internal ops and malformed quote/quasiquote/vector literals even in unexpanded code.
+(def xae-pvi-expr (e)
+  (cond
+    ((symbolp e)
+     (if (and (not (null e)) (xae-pv-bad-val-sym-p (str e))) (xae-pv-forbid (str e)) t))
+    ((not (pairp e)) t)
+    ((symbolp (car e))
+     (let* ((hd (car e))
+            (hn (string-downcase (str hd)))
+            (tl (cdr e)))
+       (cond
+         ((equal hn "quote")
+          (if (and (pairp tl) (null (cdr tl)))
+            t
+            (xae-raise "Malformed quote: expects 1 argument")))
+         ((equal hn "__xa_vec_lit")
+          (if (< (xae-pv-plen tl 0) 0)
+            (xae-raise "Malformed vector literal: improper argument list")
+            t))
+         ((equal hn "quasiquote")
+          (if (and (pairp tl) (null (cdr tl)))
+            (xae-pvi-qq-walk (car tl) 0)
+            (xae-raise "quasiquote expects 1 arg")))
+         ((xae-pv-bad-op-head-p hn) (xae-pv-forbid (str hd)))
+         ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
+          (if (pairp tl)
+            (let ((_a (xae-pvi-let-bnds (car tl))))
+              (xae-pvi-list (cdr tl)))
+            (xae-pvi-list tl)))
+         ((equal hn "defmacro")
+          (let ((_n (if (and (pairp tl) (symbolp (car tl)) (xae-pv-bad-bind-p (str (car tl)) nil))
+                      (xae-pv-forbid (str (car tl)))
+                      t)))
+            (if (and (pairp tl) (pairp (cdr tl)))
+              (let ((_p (xae-pvi-mac-params (cadr tl))))
+                (xae-pvi-list (cddr tl)))
+              (xae-pvi-list (if (pairp tl) (cdr tl) tl)))))
+         ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+          (let* ((fn (if (pairp tl) (xae-def-hdr-name (car tl)) nil))
+                 (_n (if (and (not (null fn)) (xae-pv-bad-bind-p (str fn) nil))
+                       (xae-pv-forbid (str fn))
+                       t))
+                 (_tp (if (and (pairp tl) (pairp (car tl))) (xae-pv-decl-list (cdr (car tl))) t)))
+            (if (and (pairp tl) (pairp (cdr tl)))
+              (let ((_p (xae-pvi-def-params (cadr tl))))
+                (xae-pvi-list (cddr tl)))
+              (xae-pvi-list (if (pairp tl) (cdr tl) tl)))))
+         (t (xae-pvi-list tl)))))
+    (t (xae-pvi-list e))))
+
+;; Pre-macro internal-op scan for one top-level form, treating only top-level/module/progn `(type ...)` as declarations.
+(def xae-pvi-top (e)
+  (if (and (pairp e) (symbolp (car e)))
+    (let ((hn (string-downcase (str (car e))))
+          (tl (cdr e)))
+      (cond
+        ((equal hn "type") (xae-pv-decl-list tl))
+        ((equal hn "progn") (xae-pvi-top-list tl))
+        ((and (equal hn "module") (pairp tl)) (xae-pvi-top-list (cdr tl)))
+        (t (xae-pvi-expr e))))
+    (xae-pvi-expr e)))
+
+;; Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
+(def xae-pvi-top-list (xs)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pvi-top (car xs))))
+       (xae-pvi-top-list (cdr xs))))
+    ((null xs) t)
+    (t (xae-pvi-expr xs))))
+
+;; Entry point running the pre-macro internal-op scan over a raw program before defmacro expansion.
+(def xae-pvi-forms (forms)
+  (xae-pvi-top-list forms))
+
+;; Evaluates a sequence of top-level forms in order, threading genv and returning the final form's value.
+(def xae-eval-forms-loop (forms genv last) (!io !fs !net !exec !actors !jit !try)
+  (if (null forms)
+    (values last genv)
+    (bind (v ng) (xae-eval (car forms) genv)
+      (xae-eval-forms-loop (cdr forms) ng v))))
+
+;; Adds one non-&rest parameter or binding symbol into a macro-shadowing lexical map.
+(def xae-mac-bind-one (p lex)
+  (let ((s (if (pairp p) (car p) p)))
+    (if (and (symbolp s) (not (null s)) (not (eq s '&rest)))
+      (put lex (string-downcase (str s)) t)
+      lex)))
+
+;; Adds a proper or dotted parameter list into a macro-shadowing lexical map.
+(def xae-mac-bind-ps (ps lex)
+  (cond
+    ((null ps) lex)
+    ((pairp ps) (xae-mac-bind-ps (cdr ps) (xae-mac-bind-one (car ps) lex)))
+    (t (xae-mac-bind-one ps lex))))
+
+;; Fast-path check testing whether a program (including inside modules) defines any defmacro.
+(def xae-has-defmacro-p (forms)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (symbolp (car (car forms))))
+     (let ((hn (string-downcase (str (car (car forms))))))
+       (cond
+         ((equal hn "defmacro") t)
+         ((and (equal hn "module") (pairp (cdr (car forms))) (pairp (cddr (car forms))))
+          (or (xae-has-defmacro-p (cddr (car forms)))
+              (xae-has-defmacro-p (cdr forms))))
+         (t (xae-has-defmacro-p (cdr forms))))))
+    (t (xae-has-defmacro-p (cdr forms)))))
+
+;; Detects !cap annotations on defmacro bodies so impure macros can be rejected.
+(def xae-mac-cap-spec-p (x)
+  (or (xae-sym-bang-p x)
+      (and (pairp x) (xae-sym-bang-p (car x)))))
+
+;; Checks whether a symbol carries the reserved __xam_ internal macro-expander prefix.
+(def xae-mac-xam-pfx-p (s)
+  (let ((low (string-downcase s)))
+    (and (fx>= (len low) 6) (equal (sub low 0 6) "__xam_"))))
+
+;; Lists special forms, contract/proof keywords, and reserved prefixes that cannot be named by defmacro.
+(def xae-mac-reserved-p (hn)
+  (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote")
+      (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
+      (equal hn "case") (equal hn "match") (equal hn "recv-match")
+      (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+      (equal hn "let")
+      (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
+      (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
+      (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+      (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "type")
+      (equal hn "trait") (equal hn "impl") (equal hn "pack-dyn")
+      (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
+      (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
+      (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
+      (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
+      (equal hn "return-val") (equal hn "values") (equal hn "future") (equal hn "map")
+      (equal hn "->>")
+      (and (fx>= (len hn) 5) (equal (sub hn 0 5) "__xa_"))
+      (and (fx>= (len hn) 6) (equal (sub hn 0 6) "__xam_"))
+      (and (fx>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))
+      (and (fx>= (len hn) 8) (equal (sub hn 0 8) "xa-pvec-"))))
+
+;; Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
+(def xae-mac-mgid-loop (s i n acc)
+  (if (fx>= i n)
+    -1
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 95) (if (fx> i 5) acc -1))
+        ((and (fx>= c 48) (fx<= c 57)) (xae-mac-mgid-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
+        (t -1)))))
+
+;; Collects all __mg_<id>_... gensym symbols passed into a macro via its arguments as legitimate pass-throughs.
+(def xae-mac-mg-collect ((stk (list any)) (am xae-str-set)) -> xae-str-set
+  (if (null stk)
+    am
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (let ((s (string-downcase (str x))))
+           (if (and (fx>= (len s) 7) (equal (sub s 0 5) "__mg_") (>= (xae-mac-mgid-loop s 5 (len s) 0) 0))
+             (xae-mac-mg-collect rem (put am s t))
+             (xae-mac-mg-collect rem am))))
+        ((pairp x) (xae-mac-mg-collect (cons (car x) (cons (cdr x) rem)) am))
+        ((vecp x) (xae-mac-mg-collect (xae-push-vec-work x (fx- (len x) 1) rem) am))
+        (t (xae-mac-mg-collect rem am))))))
+
+;; Macro output may only contain gensym-prefixed (__mg_<id>_...) symbols that this expansion generated itself
+;; (id == its own expansion id) or that were handed to it in its arguments; anything else is a forged name.
+;; Inserts a list of allowed keys into a membership set map.
+(def (xae-mac-ids-put k) ((ids (list k)) (am (map k bool))) -> (map k bool)
+  (if (null ids) am (xae-mac-ids-put (cdr ids) (put am (car ids) t))))
+
+;; a name derived from a received/defined gensym: the full name followed by a suffix whose first character is not alphanumeric
+(def xae-mac-derived-p ((s str) (am xae-str-set) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)))))
+     (if (has am (sub s 0 i)) t (xae-mac-derived-p s am (fx+ i 1) n)))
+    (t (xae-mac-derived-p s am (fx+ i 1) n))))
+
+;; Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check).
+(def xae-mac-sym-in-loop ((stk (list any)) (target str)) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (if (equal (string-downcase (str x)) target) t (xae-mac-sym-in-loop rem target)))
+        ((pairp x) (xae-mac-sym-in-loop (cons (car x) (cons (cdr x) rem)) target))
+        ((xae-raw-struct-p x) (xae-mac-sym-in-loop (cons (xae-raw-struct-inner x) rem) target))
+        ((vecp x) (xae-mac-sym-in-loop (xae-push-vec-work x (fx- (len x) 1) rem) target))
+        (t (xae-mac-sym-in-loop rem target))))))
+
+;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+;; in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
+(def xae-mac-chk-out-loop ((stk (list any)) args mid am (dids xae-str-list) (gm (map str any)) (privmap xae-str-map) mac-own) -> (map str any)
+  (if (null stk)
+    gm
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (let ((s (string-downcase (str x))))
+           (cond
+             ((or (and (fx>= (len s) 5) (equal (sub s 0 5) "__xa_"))
+                  (and (fx>= (len s) 6) (equal (sub s 0 6) "__xam_")))
+              (xae-raise (cat "Macro output cannot emit internal symbol " (str x))))
+             ((and (fx> (len privmap) 0)
+                   (let ((pm (get privmap s)))
+                     (and (not (null pm))
+                          (or (null mac-own) (not (equal pm mac-own)))
+                          (not (xae-mac-sym-in-loop (list args) s)))))
+              (let ((pm (get privmap s)))
+                (xae-raise (cat "Module error: symbol " (sub s (fx+ (len pm) 1) (len s)) " is not exported by module " pm))))
+             ((and (fx>= (len s) 7) (equal (sub s 0 5) "__mg_"))
+              (let ((id (xae-mac-mgid-loop s 5 (len s) 0)))
+                (cond
+                  ((< id 0) (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own))
+                  ((= id mid) (xae-mac-chk-out-loop rem args mid am dids (put gm s mid) privmap mac-own))
+                  (t
+                   (let ((am2 (if (numberp am) (xae-mac-ids-put dids (xae-mac-mg-collect (list args) (map))) am)))
+                     (cond
+                       ((has am2 s) (xae-mac-chk-out-loop rem args mid am2 dids gm privmap mac-own))
+                       ((and (xae-mac-derived-p s am2 7 (len s))
+                             (let ((ow (get gm s))) (or (null ow) (equal ow mid))))
+                        (xae-mac-chk-out-loop rem args mid am2 dids (put gm s mid) privmap mac-own))
+                       (t (xae-raise (cat "Macro output cannot emit reserved gensym symbol " (str x))))))))))
+             (t (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own)))))
+        ((pairp x)
+         (if (and (symbolp (car x))
+                  (let ((sh (string-downcase (str (car x)))))
+                    (or (equal sh "__xa_vec_lit")
+                        (not (null (xae-shielded-bi-alias-name sh))))))
+           (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm privmap mac-own)
+           (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm privmap mac-own)))
+        ((xae-raw-struct-p x)
+         (xae-mac-chk-out-loop (cons (xae-raw-struct-inner x) rem) args mid am dids gm privmap mac-own))
+        ((vecp x)
+         (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids gm privmap mac-own))
+        ((or (null x) (numberp x) (f64p x) (stringp x)) (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own))
+        (t (xae-raise (cat "Macro output cannot contain a value with no source syntax: "
+                           (if (xae-futurep x) "#<future>" (format-sexp x)))))))))
+
+;; Push each form of a proper or dotted list onto `stk` as `(in-progn . form)` for `xae-mac-chk-progn-defmacro`.
+(def xae-mac-tag-forms (xs in-pg stk)
+  (cond
+    ((pairp xs) (xae-mac-tag-forms (cdr xs) in-pg (cons (cons in-pg (car xs)) stk)))
+    ((null xs) stk)
+    (t (cons (cons in-pg xs) stk))))
+
+;; Splices every proper `progn` nested in forms the macro expander walks, as the compiler's walker splices each progn
+;; it reaches (`__xam_tl`); only a top-level progn mentioning a macro of the current wave enters it (a user progn that
+;; mentions none stays one top-level expression, see `xae-chk-top-progn-decls`).
+(def xae-mac-flat-progns (xs acc)
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((and (equal (xae-top-head (car xs)) "progn") (xae-proper-list-p (car xs)))
+     (xae-mac-flat-progns (append (cdr (car xs)) (cdr xs)) acc))
+    (t (xae-mac-flat-progns (cdr xs) (cons (car xs) acc)))))
+
+;; Top-level-only declaration heads: one directly inside a top-level progn that is no macro-expansion container is
+;; compiled as a call of that unbound name (a top-level user function of the same name is called instead).
+(def xae-progn-decl-head-p ((hn str) (defs xae-str-set)) -> bool
+  (and (not (has defs hn))
+       (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local") (equal hn "struct")
+           (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c")
+           (equal hn "export-c"))))
+
+;; Names of the top-level definitions among `forms` (module-wrapped ones included), lowercased.
+(def xae-top-def-names (forms (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp forms))
+    acc
+    (let* ((f (xae-unwrap-mod-top (car forms)))
+           (nm (if (and (xae-impl-def-head-p (if (pairp f) (car f) nil)) (pairp (cdr f))) (xae-def-hdr-name (cadr f)) nil)))
+      (xae-top-def-names (cdr forms) (if (and (symbolp nm) (not (null nm))) (put acc (string-downcase (str nm)) t) acc)))))
+
+;; Rejects a declaration inside a user-written top-level or module-level `(progn ...)` left after macro expansion. The
+;; compiler splices a progn only when its macro expander walks it (it mentions a macro); any other progn is one
+;; top-level expression, so `(progn (def f () 1))` fails with `Unbound variable: def` instead of defining `f`.
+(def xae-chk-top-progn-decls (forms (defs xae-str-set)) -> bool
+  (if (not (pairp forms))
+    t
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (progn
+        (if (and (equal (xae-top-head f) "progn") (xae-proper-list-p f)) (xae-chk-progn-body (cdr f) defs) t)
+        (xae-chk-top-progn-decls (cdr forms) defs)))))
+
+;; Walks the elements of a non-spliced progn, nested progns included, for a top-level-only declaration head.
+(def xae-chk-progn-body (xs (defs xae-str-set)) -> bool
+  (if (not (pairp xs))
+    t
+    (let* ((x (car xs))
+           (hn (xae-top-head x)))
+      (cond
+        ((and (equal hn "progn") (xae-proper-list-p x)) (xae-chk-progn-body (append (cdr x) (cdr xs)) defs))
+        ((xae-progn-decl-head-p hn defs) (xae-raise (cat "Unbound variable: " hn)))
+        (t (xae-chk-progn-body (cdr xs) defs))))))
+
+;; Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+;; diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+(def xae-mac-chk-progn-defmacro (stk)
+  (if (not (pairp stk))
+    t
+    (let* ((it (car stk))
+           (f (cdr it))
+           (rem (cdr stk)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (car it) (equal hn "defmacro"))
+             (xae-raise (cat "defmacro must be a top-level form, not inside (progn ...): " (format-sexp (cadr f)))))
+            ((and (car it) (or (equal hn "trait") (equal hn "impl")))
+             (xae-raise (cat "Trait error: " hn " must be a top-level form, not inside (progn ...)")))
+            ((and (equal hn "module") (pairp (cddr f)))
+             (xae-mac-chk-progn-defmacro (xae-mac-tag-forms (cddr f) (car it) rem)))
+            ((equal hn "progn")
+             (xae-mac-chk-progn-defmacro (xae-mac-tag-forms (cdr f) t rem)))
+            (t (xae-mac-chk-progn-defmacro rem))))
+        (xae-mac-chk-progn-defmacro rem)))))
+
+;; Verifies user source code contains no forbidden __xam_ internal macro symbols.
+(def xae-mac-chk-no-xam (stk)
+  (if (null stk)
+    t
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (if (xae-mac-xam-pfx-p (str x))
+           (xae-raise (cat "Forbidden internal macro symbol in user code: " (str x)))
+           (xae-mac-chk-no-xam rem)))
+        ((pairp x) (xae-mac-chk-no-xam (cons (car x) (cons (cdr x) rem))))
+        ((vecp x) (xae-mac-chk-no-xam (xae-push-vec-work x (fx- (len x) 1) rem)))
+        (t (xae-mac-chk-no-xam rem))))))
+
+;; Parses defmacro fixed and &rest/dotted parameters, rejecting reserved, internal, and duplicate names.
+(def xae-mac-parse-params (ps seen fixed mname)
+  (cond
+    ((null ps) (cons (reverse fixed) nil))
+    ((symbolp ps)
+     (let ((pn (string-downcase (str ps))))
+       (cond
+         ((or (equal pn "nil") (equal pn "t") (equal pn "&rest")
+              (xae-mac-xam-pfx-p pn) (xae-pv-bad-bind-p pn nil))
+          (xae-raise (cat "Invalid defmacro rest parameter in " mname)))
+         ((has seen pn)
+          (xae-raise (cat "Duplicate defmacro parameter " pn " in " mname)))
+         (t (cons (reverse fixed) ps)))))
+    ((pairp ps)
+     (let ((p (car ps))
+           (tl (cdr ps)))
+       (if (or (null (symbolp p)) (null p) (eq p t))
+         (xae-raise (cat "Invalid defmacro parameter in " mname))
+         (let ((pn (string-downcase (str p))))
+           (cond
+             ((equal pn "&rest")
+              (if (or (not (pairp tl)) (not (null (cdr tl))) (not (symbolp (car tl))) (null (car tl)) (eq (car tl) t))
+                (xae-raise (cat "Malformed &rest parameter in defmacro " mname))
+                (let ((rn (string-downcase (str (car tl)))))
+                  (cond
+                    ((or (equal rn "&rest") (xae-mac-xam-pfx-p rn) (xae-pv-bad-bind-p rn nil))
+                     (xae-raise (cat "Invalid &rest parameter name in defmacro " mname)))
+                    ((has seen rn)
+                     (xae-raise (cat "Duplicate defmacro parameter " rn " in " mname)))
+                    (t (cons (reverse fixed) (car tl)))))))
+             ((or (xae-mac-xam-pfx-p pn) (xae-pv-bad-bind-p pn nil))
+              (xae-raise (cat "Invalid defmacro parameter " pn " in " mname)))
+             ((has seen pn)
+              (xae-raise (cat "Duplicate defmacro parameter " pn " in " mname)))
+             (t (xae-mac-parse-params tl (put seen pn t) (cons p fixed) mname)))))))
+    (t (xae-raise (cat "Malformed parameter list in defmacro " mname)))))
+
+;; Rewrites auto-gensym foo# symbols inside quasiquoted vectors within a defmacro body.
+(def xae-mac-rw-gs-vec (v i n depth acc)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (xae-mac-rw-gs-vec v (fx+ i 1) n depth (cons (xae-mac-rw-gs (at v i) t depth) acc))))
+
+;; Rewrites depth-0 quasiquoted foo# symbols into ,(sym (cat "__mg_" (str __xam_mid) "_foo")) hygiene forms.
+(def xae-mac-rw-gs (form in-qq depth)
+  (cond
+    ((symbolp form)
+     (if (and in-qq (fx= depth 0))
+       (let* ((st (str form))
+              (n (len st)))
+         (if (and (fx>= n 2) (fx= (at st (fx- n 1)) 35))
+           (list 'unquote (list 'sym (list 'cat "__mg_" (list 'str '__xam_mid) (cat "_" (sub st 0 (fx- n 1))))))
+           form))
+       form))
+    ((vecp form)
+     (if in-qq
+       (xae-mac-rw-gs-vec form 0 (len form) depth nil)
+       form))
+    ((not (pairp form)) form)
+    (t
+     (let ((hd (car form))
+           (tl (cdr form)))
+       (cond
+         ((not in-qq)
+          (cond
+            ((and (symbolp hd)
+                  (let ((hn (string-downcase (str hd))))
+                    (or (equal hn "quote") (equal hn "__xa_vec_lit"))))
+             form)
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+             (list hd (xae-mac-rw-gs (car tl) t 0)))
+            (t (cons (xae-mac-rw-gs hd nil 0) (xae-mac-rw-gs tl nil 0)))))
+         ((and (symbolp hd)
+               (let ((hn (string-downcase (str hd))))
+                 (or (equal hn "unquote") (equal hn "unquote-splicing")))
+               (pairp tl) (null (cdr tl)))
+          (if (fx= depth 0)
+            (list hd (xae-mac-rw-gs (car tl) nil 0))
+            (list hd (xae-mac-rw-gs (car tl) t (fx- depth 1)))))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+          (list hd (xae-mac-rw-gs (car tl) t (fx+ depth 1))))
+         (t (cons (xae-mac-rw-gs hd t depth) (xae-mac-rw-gs tl t depth))))))))
+
+;; Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
+(def xae-mac-parse-mg-id (s i n acc)
+  (if (fx>= i n)
+    -1
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 95) (if (fx> i 5) acc -1))
+        ((and (fx>= c 48) (fx<= c 57))
+         (xae-mac-parse-mg-id s (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
+        (t -1)))))
+
+;; Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.
+(def xae-mac-mg-ids (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (let* ((s (string-downcase (str x)))
+                (n (len s))
+                (v (if (and (fx> n 6) (equal (sub s 0 5) "__mg_")) (xae-mac-parse-mg-id s 5 n 0) -1)))
+           (xae-mac-mg-ids rem (if (>= v 0) (cons s acc) acc))))
+        ((pairp x) (xae-mac-mg-ids (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xae-mac-mg-ids (xae-push-vec-work x (fx- (len x) 1) rem) acc))
+        (t (xae-mac-mg-ids rem acc))))))
+
+;; Finds the highest __mg_<id>_... expansion id already present in source so fresh gensym ids never collide.
+(def xae-mac-max-mg (stk best)
+  (if (null stk)
+    best
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (let* ((s (string-downcase (str x)))
+                (n (len s)))
+           (if (and (fx> n 6) (equal (sub s 0 5) "__mg_"))
+             (let ((v (xae-mac-parse-mg-id s 5 n 0)))
+               (xae-mac-max-mg rem (if (> v best) v best)))
+             (xae-mac-max-mg rem best))))
+        ((pairp x) (xae-mac-max-mg (cons (car x) (cons (cdr x) rem)) best))
+        ((vecp x) (xae-mac-max-mg (xae-push-vec-work x (fx- (len x) 1) rem) best))
+        (t (xae-mac-max-mg rem best))))))
+
+;; Checks whether any depth-0 unquote hole inside a quasiquoted vector references a macro in mset.
+(def xae-mac-uses-code-qq-vec (v i n depth mset lex)
+  (cond
+    ((fx>= i n) nil)
+    ((xae-mac-uses-code-qq (at v i) depth mset lex) t)
+    (t (xae-mac-uses-code-qq-vec v (fx+ i 1) n depth mset lex))))
+
+;; Walks a quasiquote template to detect unshadowed macro references inside evaluated unquote holes.
+(def xae-mac-uses-code-qq (form depth mset lex)
+  (cond
+    ((vecp form) (xae-mac-uses-code-qq-vec form 0 (len form) depth mset lex))
+    ((not (pairp form)) nil)
+    (t
+     (let ((hd (car form))
+           (tl (cdr form)))
+       (cond
+         ((and (symbolp hd)
+               (let ((hn (string-downcase (str hd))))
+                 (or (equal hn "unquote") (equal hn "unquote-splicing")))
+               (pairp tl) (null (cdr tl)))
+          (if (fx= depth 0)
+            (xae-mac-uses-code (list (cons (car tl) lex)) mset)
+            (xae-mac-uses-code-qq (car tl) (fx- depth 1) mset lex)))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+          (xae-mac-uses-code-qq (car tl) (fx+ depth 1) mset lex))
+         (t (or (xae-mac-uses-code-qq hd depth mset lex) (xae-mac-uses-code-qq tl depth mset lex))))))))
+
+;; Pushes each sub-expression paired with the current lexical map onto the macro-usage search work stack.
+(def xae-mac-push-lex (xs lex stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xae-mac-push-lex (cdr xs) lex (cons (cons (car xs) lex) stk)))
+    (t (cons (cons xs lex) stk))))
+
+;; Pushes let/let*/par-let initializers with appropriate shadowing maps onto the macro-usage work stack.
+(def xae-mac-uses-let-bnds (bnds lex blex is-star stk)
+  (if (not (pairp bnds))
+    (cons stk blex)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+        (xae-mac-uses-let-bnds (cdr bnds) lex (xae-mac-bind-one (car b) blex) is-star
+          (cons (cons (cadr b) (if is-star blex lex)) stk))
+        (let ((nb (if (pairp b) (xae-mac-bind-one (car b) blex) (xae-mac-bind-one b blex))))
+          (xae-mac-uses-let-bnds (cdr bnds) lex nb is-star stk))))))
+
+;; Pushes case clause bodies (skipping literal keys) onto the macro-usage work stack.
+(def xae-mac-uses-case-cls (cls lex stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xae-mac-uses-case-cls (cdr cls) lex
+        (if (pairp cl) (xae-mac-push-lex (cdr cl) lex stk) stk)))))
+
+;; Pushes match/recv-match arm bodies (and :after timeouts) with pattern-bound shadowing onto the work stack.
+(def xae-mac-uses-match-cls (cls isrecv lex stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (not (pairp cl))
+        (xae-mac-uses-match-cls (cdr cls) isrecv lex stk)
+        (let ((pat (car cl))
+              (crem (cdr cl)))
+          (if (and isrecv (pairp pat) (symbolp (car pat))
+                   (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
+            (xae-mac-uses-match-cls (cdr cls) isrecv lex
+              (cons (cons (cadr pat) lex) (xae-mac-push-lex crem lex stk)))
+            (let ((nlex (xae-mac-clause-pat-lex pat lex))
+                  (s0 (xae-t18-mac-uses-pat-dflts pat lex stk)))
+              (xae-mac-uses-match-cls (cdr cls) isrecv lex (xae-mac-push-lex crem nlex s0)))))))))
+
+;; Scope-aware check testing whether an AST contains any unshadowed reference to a macro in mset.
+(def xae-mac-uses-code (stk mset)
+  (if (null stk)
+    nil
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (x (car it))
+           (lex (cdr it)))
+      (cond
+        ((symbolp x)
+         (let ((sn (string-downcase (str x))))
+           (if (and (has mset sn) (not (has lex sn))) t (xae-mac-uses-code rem mset))))
+        ((not (pairp x)) (xae-mac-uses-code rem mset))
+        ((not (symbolp (car x)))
+         (xae-mac-uses-code (xae-mac-push-lex x lex rem) mset))
+        (t
+         (let ((hd (car x))
+               (tl (cdr x))
+               (hn (string-downcase (str (car x)))))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (xae-mac-uses-code rem mset))
+             ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+              (if (xae-mac-uses-code-qq (car tl) 0 mset lex) t (xae-mac-uses-code rem mset)))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp tl))
+              (let ((pr (xae-mac-uses-let-bnds (car tl) lex lex (equal hn "let*") rem)))
+                (xae-mac-uses-code (xae-mac-push-lex (cdr tl) (cdr pr) (car pr)) mset)))
+             ((and (or (equal hn "mv-let") (equal hn "bind")) (pairp tl) (pairp (cdr tl)))
+              (let ((nlex (xae-mac-bind-ps (car tl) lex)))
+                (xae-mac-uses-code (cons (cons (cadr tl) lex) (xae-mac-push-lex (cddr tl) nlex rem)) mset)))
+             ((and (equal hn "lambda") (pairp tl))
+              (let* ((after (cdr tl))
+                     (body (if (and (pairp after) (symbolp (car after))
+                                    (equal (string-downcase (str (car after))) "->")
+                                    (pairp (cdr after)))
+                             (cddr after)
+                             after)))
+                (xae-mac-uses-code (xae-mac-push-lex body (xae-mac-bind-ps (car tl) lex) rem) mset)))
+             ((and (equal hn "case") (pairp tl))
+              (xae-mac-uses-code (cons (cons (car tl) lex) (xae-mac-uses-case-cls (cdr tl) lex rem)) mset))
+             ((and (equal hn "match") (pairp tl))
+              (xae-mac-uses-code (cons (cons (car tl) lex) (xae-mac-uses-match-cls (cdr tl) nil lex rem)) mset))
+             ((equal hn "recv-match")
+              (xae-mac-uses-code (xae-mac-uses-match-cls tl t lex rem) mset))
+             ((and (or (equal hn "if-some") (equal hn "when-some")) (pairp tl))
+              (xae-mac-uses-code (xae-t18-mac-uses-some hn tl lex rem) mset))
+             ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp tl) (pairp (cdr tl)) (pairp (cddr tl)))
+              (xae-mac-uses-code (xae-t18-mac-uses-ifmatch hn tl lex rem) mset))
+             (t (xae-mac-uses-code (cons (cons hd lex) (xae-mac-push-lex tl lex rem)) mset)))))))))
+
+;; Fast syntactic pre-check testing whether any symbol in an AST matches a registered macro name.
+(def xae-mac-uses-any ((stk (list any)) (mset xae-str-set)) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x) (if (has mset (string-downcase (str x))) t (xae-mac-uses-any rem mset)))
+        ((pairp x) (xae-mac-uses-any (cons (car x) (cons (cdr x) rem)) mset))
+        ((vecp x) (xae-mac-uses-any (xae-push-vec-work x (fx- (len x) 1) rem) mset))
+        (t (xae-mac-uses-any rem mset))))))
+
+;; Pre-scans top-level defmacro forms to validate names, purity, uniqueness, and parameters before expansion.
+(def xae-mac-collect-set ((forms (list any)) (acc xae-str-set)) -> xae-str-set
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "defmacro"))
+        (if (or (not (xae-proper-list-p f)) (fx< (xae-proper-list-len-loop f 0) 4) (not (symbolp (cadr f))))
+          (xae-raise "Malformed defmacro")
+          (let* ((mn (string-downcase (str (cadr f))))
+                 (body (cdr (cddr f))))
+            (cond
+              ((xae-mac-reserved-p mn)
+               (xae-raise (cat "Cannot define defmacro with reserved name: " mn)))
+              ((has acc mn)
+               (xae-raise (cat "Duplicate defmacro: " mn)))
+              ((and (pairp (cdr body)) (xae-mac-cap-spec-p (car body)))
+               (xae-raise (cat "defmacro must be pure; capability annotations are not allowed on " mn)))
+              (t
+               (let ((_p (xae-mac-parse-params (nth 2 f) (map) nil mn)))
+                 (xae-mac-collect-set (cdr forms) (put acc mn t)))))))
+        (xae-mac-collect-set (cdr forms) acc)))))
+
+;; Binds macro call arguments to fixed parameters and an optional &rest parameter, raising on arity mismatch.
+(def xae-mac-bind-args (fixed rest-sym args lenv mname)
+  (cond
+    ((null fixed)
+     (if (null rest-sym)
+       (if (null args) lenv (xae-raise (cat "Macro " mname " arity mismatch")))
+       (cons (cons rest-sym args) lenv)))
+    ((not (pairp args))
+     (xae-raise (cat "Macro " mname " expects more arguments")))
+    (t (xae-mac-bind-args (cdr fixed) rest-sym (cdr args) (cons (cons (car fixed) (car args)) lenv) mname))))
+
+;; Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
+(def xae-mac-apply (mrec args mid menv gm) (!io !fs !net !exec !actors !jit !try)
+  (let* ((mname (at mrec 0))
+         (fixed (at mrec 1))
+         (rest-sym (at mrec 2))
+         (body (at mrec 3))
+         (lenv0 (list (cons '__xam_mid mid)))
+         (nargs (xae-proper-list-len-loop args 0))
+         (nfix (xae-proper-list-len-loop fixed 0))
+         (_arity (cond
+                   ((fx< nargs 0) t)
+                   ((and (null rest-sym) (not (fx= nargs nfix)))
+                    (xae-raise (cat "Macro " mname " expects " (str nfix) " arg(s)")))
+                   ((and (not (null rest-sym)) (fx< nargs nfix))
+                    (xae-raise (cat "Macro " mname " expects at least " (str nfix) " arg(s)")))
+                   (t t)))
+         (lenv (xae-mac-bind-args fixed rest-sym args lenv0 mname)))
+    (bind (res _ng) (xae-eval-nt body lenv menv)
+      (let ((gm2 (xae-mac-chk-out-loop (list res) args mid 0 (vec-get-or mrec 4 nil) gm
+                   (vec-get-or mrec 5 (map)) (vec-get-or mrec 6 nil))))
+        (values res gm2)))))
+
+;; Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
+(def xae-mac-exp-list (xs mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (null xs)
+    (values (reverse acc) mid tot)
+    (bind (v m1 t1) (xae-mac-exp-expr (car xs) mmap lex 0 mid tot menv)
+      (xae-mac-exp-list (cdr xs) mmap lex m1 t1 menv (cons v acc)))))
+
+;; Macro-expands unquote holes inside a quasiquoted vector literal.
+(def xae-mac-exp-qq-vec (v i n depth mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (fx>= i n)
+    (values (apply vec (reverse acc)) mid tot)
+    (bind (ev m1 t1) (xae-mac-exp-qq (at v i) depth mmap lex mid tot menv)
+      (xae-mac-exp-qq-vec v (fx+ i 1) n depth mmap lex m1 t1 menv (cons ev acc)))))
+
+;; Macro-expands only depth-0 unquote/unquote-splicing holes inside quasiquote templates.
+(def xae-mac-exp-qq (form depth mmap lex mid tot menv) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((vecp form)
+     (xae-mac-exp-qq-vec form 0 (len form) depth mmap lex mid tot menv nil))
+    ((not (pairp form))
+     (values form mid tot))
+    (t
+     (let ((hd (car form))
+           (tl (cdr form)))
+       (cond
+         ((and (symbolp hd)
+               (let ((hn (string-downcase (str hd))))
+                 (or (equal hn "unquote") (equal hn "unquote-splicing")))
+               (pairp tl) (null (cdr tl)))
+          (if (fx= depth 0)
+            (bind (v m1 t1) (xae-mac-exp-expr (car tl) mmap lex 0 mid tot menv)
+              (values (list hd v) m1 t1))
+            (bind (v m1 t1) (xae-mac-exp-qq (car tl) (fx- depth 1) mmap lex mid tot menv)
+              (values (list hd v) m1 t1))))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+          (bind (v m1 t1) (xae-mac-exp-qq (car tl) (fx+ depth 1) mmap lex mid tot menv)
+            (values (list hd v) m1 t1)))
+         (t
+          (bind (a m1 t1) (xae-mac-exp-qq hd depth mmap lex mid tot menv)
+            (bind (d m2 t2) (xae-mac-exp-qq tl depth mmap lex m1 t1 menv)
+              (values (cons a d) m2 t2)))))))))
+
+;; Macro-expands let/let*/par-let initializers while tracking sequential vs parallel lexical shadowing of macros.
+(def xae-mac-exp-let-bnds (bnds mmap lex blex is-star mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp bnds))
+    (values (reverse acc) blex mid tot)
+    (let ((b (car bnds)))
+      (cond
+        ((and (pairp b) (pairp (cdr b)) (null (cddr b)))
+         (bind (v m1 t1) (xae-mac-exp-expr (cadr b) mmap (if is-star blex lex) 0 mid tot menv)
+           (xae-mac-exp-let-bnds (cdr bnds) mmap lex (xae-mac-bind-one (car b) blex) is-star m1 t1 menv
+             (cons (list (car b) v) acc))))
+        ((and (pairp b) (null (cdr b)))
+         (xae-mac-exp-let-bnds (cdr bnds) mmap lex (xae-mac-bind-one (car b) blex) is-star mid tot menv (cons b acc)))
+        ((symbolp b)
+         (xae-mac-exp-let-bnds (cdr bnds) mmap lex (xae-mac-bind-one b blex) is-star mid tot menv (cons b acc)))
+        (t
+         (xae-mac-exp-let-bnds (cdr bnds) mmap lex blex is-star mid tot menv (cons b acc)))))))
+
+;; Macro-expands test and body forms across all clauses of a cond expression.
+(def xae-mac-exp-cond (cls mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp cls))
+    (values (reverse acc) mid tot)
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (bind (ncl m1 t1) (xae-mac-exp-list cl mmap lex mid tot menv nil)
+          (xae-mac-exp-cond (cdr cls) mmap lex m1 t1 menv (cons ncl acc)))
+        (xae-mac-exp-cond (cdr cls) mmap lex mid tot menv (cons cl acc))))))
+
+;; Macro-expands body expressions of case clauses while leaving datum keys unexpanded.
+(def xae-mac-exp-case (cls mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp cls))
+    (values (reverse acc) mid tot)
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (bind (nb m1 t1) (xae-mac-exp-list (cdr cl) mmap lex mid tot menv nil)
+          (xae-mac-exp-case (cdr cls) mmap lex m1 t1 menv (cons (cons (car cl) nb) acc)))
+        (xae-mac-exp-case (cdr cls) mmap lex mid tot menv (cons cl acc))))))
+
+;; Pushes all elements (and dotted tail) of a pattern list onto the pattern-binder extraction stack.
+(def xae-mac-push-any (xs stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xae-mac-push-any (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+;; nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
+(def xae-mac-pat-lex (stk lex)
+  (if (null stk)
+    lex
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null p) (eq p t) (numberp p) (stringp p)) (xae-mac-pat-lex rem lex))
+        ((symbolp p)
+         (let ((s (string-downcase (str p))))
+           (if (equal s "_") (xae-mac-pat-lex rem lex) (xae-mac-pat-lex rem (put lex s t)))))
+        ((pairp p)
+         (cond
+           ((and (symbolp (car p)) (or (eq (car p) 'quote) (eq (car p) '__xa_vec_lit)))
+            (xae-mac-pat-lex rem lex))
+           ((xae-t18-ty-pat-p p)
+            (xae-mac-pat-lex (if (pairp (cdr p)) (cons (cadr p) rem) rem) lex))
+           ((xae-t18-rec-pat-p p)
+            (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+              (xae-mac-pat-lex (xae-mac-push-any (cdr it) rem) (xae-t18-add-binders-set (car it) lex))))
+           (t (xae-mac-pat-lex (xae-mac-push-any (cdr p) rem) lex))))
+        (t (xae-mac-pat-lex rem lex))))))
+
+;; Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
+(def xae-mac-clause-pat-lex (pat lex)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    lex
+    (xae-mac-pat-lex (list pat) lex)))
+
+;; Macro-expands match/recv-match guards, bodies, and :after timeouts under per-arm pattern-bound scopes.
+(def xae-mac-exp-match (cls isrecv mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp cls))
+    (values (reverse acc) mid tot)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (pairp (cdr cl))))
+        (xae-mac-exp-match (cdr cls) isrecv mmap lex mid tot menv (cons cl acc))
+        (let ((pat (car cl))
+              (crem (cdr cl)))
+          (if (and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
+            (bind (nt m1 t1) (xae-mac-exp-expr (cadr pat) mmap lex 0 mid tot menv)
+              (bind (nb m2 t2) (xae-mac-exp-list crem mmap lex m1 t1 menv nil)
+                (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons (list (car pat) nt) nb) acc))))
+            (bind (npat m0 t0) (xae-t18-mac-exp-pat pat mmap lex mid tot menv)
+              (let ((nlex (xae-mac-clause-pat-lex npat lex)))
+                (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cddr crem)))
+                  (bind (ng m1 t1) (xae-mac-exp-expr (cadr crem) mmap nlex 0 m0 t0 menv)
+                    (bind (nb m2 t2) (xae-mac-exp-list (cddr crem) mmap nlex m1 t1 menv nil)
+                      (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons npat (cons (car crem) (cons ng nb))) acc))))
+                  (bind (nb m1 t1) (xae-mac-exp-list crem mmap nlex m0 t0 menv nil)
+                    (xae-mac-exp-match (cdr cls) isrecv mmap lex m1 t1 menv (cons (cons npat nb) acc))))))))))))
+
+;; Macro-expands ->> pipeline steps: expands arguments for symbol-headed steps and head+arguments for compound-headed steps.
+(def xae-mac-exp-tsteps (sts mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp sts))
+    (values (reverse acc) mid tot)
+    (let ((st (car sts)))
+      (cond
+        ((and (pairp st) (symbolp (car st)))
+         (bind (na m1 t1) (xae-mac-exp-list (cdr st) mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons (cons (car st) na) acc))))
+        ((and (pairp st) (pairp (car st)) (xae-proper-list-p st))
+         (bind (ns m1 t1) (xae-mac-exp-list st mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons ns acc))))
+        (t (xae-mac-exp-tsteps (cdr sts) mmap lex mid tot menv (cons st acc)))))))
+
+;; Core recursive macro expander enforcing lexical shadowing, depth limit (256), and total count limit (200,000).
+(def xae-mac-exp-expr (expr mmap lex step mid tot menv) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((not (pairp expr)) (values expr mid tot))
+    ((and (fx= step 0) (not (xae-mac-uses-any (list expr) mmap))) (values expr mid tot))
+    ((not (xae-proper-list-p expr))
+     (if (and (symbolp (car expr))
+              (let ((hn (string-downcase (str (car expr)))))
+                (and (has mmap hn) (not (has lex hn)))))
+       (xae-raise (cat "Malformed macro call: improper argument list in " (str (car expr))))
+       (values expr mid tot)))
+    (t
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (if (not (symbolp hd))
+         (xae-mac-exp-list expr mmap lex mid tot menv nil)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (values expr mid tot))
+             ((and (equal hn "quasiquote") (pairp args) (null (cdr args)))
+              (bind (v m1 t1) (xae-mac-exp-qq (car args) 0 mmap lex mid tot menv)
+                (values (list hd v) m1 t1)))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp args))
+              (bind (nb blex m1 t1) (xae-mac-exp-let-bnds (car args) mmap lex lex (equal hn "let*") mid tot menv nil)
+                (bind (nbody m2 t2) (xae-mac-exp-list (cdr args) mmap blex m1 t1 menv nil)
+                  (values (cons hd (cons nb nbody)) m2 t2))))
+             ((and (or (equal hn "bind") (equal hn "mv-let")) (pairp args) (pairp (cdr args)))
+              (bind (np m1 t1) (xae-mac-exp-expr (cadr args) mmap lex 0 mid tot menv)
+                (bind (nbody m2 t2) (xae-mac-exp-list (cddr args) mmap (xae-mac-bind-ps (car args) lex) m1 t1 menv nil)
+                  (values (cons hd (cons (car args) (cons np nbody))) m2 t2))))
+             ((and (equal hn "lambda") (pairp args))
+              (let* ((after (cdr args))
+                     (hasret (and (pairp after) (symbolp (car after))
+                                  (equal (string-downcase (str (car after))) "->")
+                                  (pairp (cdr after))))
+                     (nlex (xae-mac-bind-ps (car args) lex)))
+                (if hasret
+                  (bind (nbody m1 t1) (xae-mac-exp-list (cddr after) mmap nlex mid tot menv nil)
+                    (values (cons hd (cons (car args) (cons (car after) (cons (cadr after) nbody)))) m1 t1))
+                  (bind (nbody m1 t1) (xae-mac-exp-list after mmap nlex mid tot menv nil)
+                    (values (cons hd (cons (car args) nbody)) m1 t1)))))
+             ((equal hn "cond")
+              (bind (ncls m1 t1) (xae-mac-exp-cond args mmap lex mid tot menv nil)
+                (values (cons hd ncls) m1 t1)))
+             ((and (equal hn "case") (pairp args))
+              (bind (nk m1 t1) (xae-mac-exp-expr (car args) mmap lex 0 mid tot menv)
+                (bind (ncls m2 t2) (xae-mac-exp-case (cdr args) mmap lex m1 t1 menv nil)
+                  (values (cons hd (cons nk ncls)) m2 t2))))
+             ((and (equal hn "match") (pairp args))
+              (bind (ns m1 t1) (xae-mac-exp-expr (car args) mmap lex 0 mid tot menv)
+                (bind (ncls m2 t2) (xae-mac-exp-match (cdr args) nil mmap lex m1 t1 menv nil)
+                  (values (cons hd (cons ns ncls)) m2 t2))))
+             ((equal hn "recv-match")
+              (bind (ncls m1 t1) (xae-mac-exp-match args t mmap lex mid tot menv nil)
+                (values (cons hd ncls) m1 t1)))
+             ((and (or (equal hn "if-some") (equal hn "when-some")) (pairp args))
+              (xae-t18-mac-exp-some hd hn args mmap lex mid tot menv))
+             ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+              (xae-t18-mac-exp-ifmatch hd hn args mmap lex mid tot menv))
+             ((and (equal hn "->>") (pairp args))
+              (bind (nf m1 t1) (xae-mac-exp-expr (car args) mmap lex 0 mid tot menv)
+                (bind (nsts m2 t2) (xae-mac-exp-tsteps (cdr args) mmap lex m1 t1 menv nil)
+                  (values (cons hd (cons nf nsts)) m2 t2))))
+             ((and (has mmap hn) (not (has lex hn)))
+              (cond
+                ((fx>= step 256) (xae-raise (cat "Macro expansion depth limit exceeded in " hn)))
+                ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
+                (t
+                 (bind (ex gm2) (xae-mac-apply (get mmap hn) args mid menv (cdr tot))
+                   (xae-mac-exp-expr (xae-mres-out ex (get mmap hn) lex) mmap lex (fx+ step 1) (+ mid 1)
+                     (cons (fx+ (car tot) 1) gm2) menv)))))
+             (t
+              (bind (na m1 t1) (xae-mac-exp-list args mmap lex mid tot menv nil)
+                (values (cons hd na) m1 t1))))))))))
+
+;; Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+;; output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
+(def xae-mac-exp-top-mac (f mmap step mid tot menv lex) (!io !fs !net !exec !actors !jit !try)
+  (if (and (pairp f) (symbolp (car f)) (has mmap (string-downcase (str (car f)))))
+    (let ((hn (string-downcase (str (car f)))))
+      (cond
+        ((not (xae-proper-list-p f)) (xae-raise (cat "Malformed macro call in " hn)))
+        ((fx>= step 256) (xae-raise (cat "Macro expansion depth limit exceeded in " hn)))
+        ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
+        (t
+         (bind (ex gm2) (xae-mac-apply (get mmap hn) (cdr f) mid menv (cdr tot))
+           (xae-mac-exp-top-mac (xae-mres-out ex (get mmap hn) lex) mmap (fx+ step 1) (+ mid 1)
+             (cons (fx+ (car tot) 1) gm2) menv lex)))))
+    (values f mid tot)))
+
+;; Macro-expands inline refinement predicates on typed (name type pred) parameters.
+(def xae-mac-exp-params (ps mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp ps))
+    (values (reverse acc) mid tot)
+    (let ((p (car ps)))
+      (if (and (pairp p) (fx= (xae-proper-list-len-loop p 0) 3))
+        (bind (np m1 t1) (xae-mac-exp-expr (nth 2 p) mmap lex 0 mid tot menv)
+          (xae-mac-exp-params (cdr ps) mmap lex m1 t1 menv (cons (list (car p) (cadr p) np) acc)))
+        (xae-mac-exp-params (cdr ps) mmap lex mid tot menv (cons p acc))))))
+
+;; Re-wraps macro-expanded forms emitted inside a module body with __xa_mod_top ownership tags.
+(def xae-mac-wrap-mtop-onto (own xs acc)
+  (if (null xs)
+    acc
+    (xae-mac-wrap-mtop-onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))
+
+;; Checks whether a 2-element return-type form (t0 p0) carries a refinement predicate eligible for macro expansion rather than a compound type constructor.
+(def xae-mac-ret-refinement-p (rawret) -> bool
+  (if (and (pairp rawret) (fx= (xae-proper-list-len-loop rawret 0) 2) (pairp (cadr rawret)))
+    (let ((t0 (car rawret))
+          (p0 (cadr rawret)))
+      (if (and (symbolp t0) (not (null t0)))
+        (let ((ts (string-downcase (str t0))))
+          (cond
+            ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct")
+                 (equal ts "?") (equal ts "tuple"))
+             nil)
+            ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
+                 (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
+             (or (xae-ret-mentions-result-p p0) (xae-ret-pred-head-p p0)))
+            (t t)))
+        t))
+    nil))
+
+;; Expands user macros inside every `def` member of an impl block (its parameters, return refinement and body),
+;; leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
+;; has lowered it to an ordinary definition.
+(def xae-mac-exp-impl-members (ms mmap mid tot menv acc own cmap) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp ms))
+    (values (reverse acc) mid tot)
+    (let ((m (car ms)))
+      (if (and (pairp m) (xae-impl-def-head-p (car m)))
+        (bind (out m1 t1) (xae-mac-exp-top-loop (list m) mmap mid tot menv nil own cmap)
+          (xae-mac-exp-impl-members (cdr ms) mmap m1 t1 menv (xae-rev-append out acc) own cmap))
+        (xae-mac-exp-impl-members (cdr ms) mmap mid tot menv (cons m acc) own cmap)))))
+
+;; Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+;; `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+;; resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
+(def xae-mac-exp-top-loop (todo mmap mid tot menv acc own cmap) (!io !fs !net !exec !actors !jit !try)
+  (if (null todo)
+    (values (reverse acc) mid tot)
+    (let ((f (car todo))
+          (rem (cdr todo)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "module")
+             (xae-raise "Macro expansion cannot emit (module ...) declarations"))
+            ((equal hn "import")
+             (xae-raise "Macro expansion cannot emit (import ...) declarations"))
+            ((equal hn "defmacro")
+             (cond
+               ((and (pairp (cdr f)) (symbolp (cadr f)) (has mmap (string-downcase (str (cadr f)))))
+                (xae-mac-exp-top-loop rem mmap mid tot menv acc own cmap))
+               ((and (xae-mac-uses-any (list f) mmap) (fx>= (xae-proper-list-len-loop f 0) 4))
+                (let ((mlex (xae-mac-bind-ps (nth 2 f) (map))))
+                  (bind (nb m1 t1) (xae-mac-exp-list (cdr (cddr f)) mmap mlex mid tot menv nil)
+                    (xae-mac-exp-top-loop rem mmap m1 t1 menv
+                      (cons (cons (car f) (cons (cadr f) (cons (nth 2 f) nb))) acc) own cmap))))
+               (t (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))))
+            ((has mmap hn)
+             (bind (ef m1 t1) (xae-mac-exp-top-mac f mmap 0 mid tot menv (xae-mres-ctx own cmap))
+               (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) "progn") (xae-proper-list-p ef))
+                 (xae-mac-exp-top-loop (append (xae-mac-flat-progns (cdr ef) nil) rem) mmap m1 t1 menv acc own cmap)
+                 (xae-mac-exp-top-loop (cons ef rem) mmap m1 t1 menv acc own cmap))))
+            ((and (equal hn "progn") (xae-proper-list-p f) (xae-mac-uses-any (list f) mmap))
+             (xae-mac-exp-top-loop (append (xae-mac-flat-progns (cdr f) nil) rem) mmap mid tot menv acc own cmap))
+            ((and (or (equal hn "impl") (equal hn "trait")) (xae-proper-list-p f) (pairp (cdr f))
+                  (xae-mac-uses-any (list f) mmap))
+             (bind (ms m1 t1) (xae-mac-exp-impl-members (cddr f) mmap mid tot menv nil own cmap)
+               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons (cons (car f) (cons (cadr f) ms)) acc) own cmap)))
+            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+                 (equal hn "trait") (equal hn "impl"))
+             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))
+            ((not (xae-mac-uses-any (list f) mmap))
+             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))
+            ((and (equal hn "__xa_mod_top") (fx= (xae-proper-list-len-loop f 0) 3))
+             (let ((own2 (cadr f))
+                   (inn (nth 2 f)))
+               (bind (eout m1 t1) (xae-mac-exp-top-loop (list inn) mmap mid tot menv nil own2 cmap)
+                 (xae-mac-exp-top-loop rem mmap m1 t1 menv (xae-mac-wrap-mtop-onto own2 eout acc) own cmap))))
+            ((and (or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
+                  (fx= (xae-proper-list-len-loop f 0) 5))
+             (let ((lex (xae-mac-bind-ps (nth 2 f) (xae-mres-ctx own cmap))))
+               (bind (e1 m1 t1) (xae-mac-exp-expr (nth 3 f) mmap lex 0 mid tot menv)
+                 (bind (e2 m2 t2) (xae-mac-exp-expr (nth 4 f) mmap lex 0 m1 t1 menv)
+                   (xae-mac-exp-top-loop rem mmap m2 t2 menv
+                     (cons (list (car f) (cadr f) (nth 2 f) e1 e2) acc) own cmap)))))
+            ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                  (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f))))
+             (let* ((ps (nth 2 f))
+                    (lex (xae-mac-bind-ps ps (xae-mres-ctx (xae-mres-def-mod own (cadr f)) cmap)))
+                    (after (cdr (cddr f)))
+                    (has-ret (and (pairp after) (symbolp (car after)) (equal (string-downcase (str (car after))) "->") (pairp (cdr after)) (pairp (cddr after))))
+                    (after1 (if has-ret (cddr after) after))
+                    (has-cap (and (pairp after1) (pairp (cdr after1)) (xae-mac-cap-spec-p (car after1))))
+                    (body (if has-cap (cdr after1) after1)))
+               (bind (nps m0 t0) (xae-mac-exp-params ps mmap lex mid tot menv nil)
+                 (bind (nret m1 t1)
+                   (if (and has-ret (xae-mac-ret-refinement-p (cadr after)))
+                     (bind (rp mr tr) (xae-mac-exp-expr (cadr (cadr after)) mmap (put lex "result" t) 0 m0 t0 menv)
+                       (values (list (car (cadr after)) rp) mr tr))
+                     (values (if has-ret (cadr after) nil) m0 t0))
+                   (bind (nb m2 t2) (xae-mac-exp-list body mmap lex m1 t1 menv nil)
+                     (let* ((wcap (if has-cap (cons (car after1) nb) nb))
+                            (wret (if has-ret (cons (car after) (cons nret wcap)) wcap))
+                            (nf (cons (car f) (cons (cadr f) (cons nps wret)))))
+                       (xae-mac-exp-top-loop rem mmap m2 t2 menv (cons nf acc) own cmap)))))))
+            (t
+             (bind (ef m1 t1) (xae-mac-exp-expr f mmap (xae-mres-ctx own cmap) 0 mid tot menv)
+               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons ef acc) own cmap)))))
+        (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap)))))
+
+;; Checks whether a def/defun carries a capability annotation so impure helpers are excluded from the macro env.
+(def xae-mac-def-has-cap-p (f)
+  (let* ((after (cdr (cddr f)))
+         (has-ret (and (pairp after) (symbolp (car after)) (equal (string-downcase (str (car after))) "->") (pairp (cdr after)) (pairp (cddr after))))
+         (after1 (if has-ret (cddr after) after)))
+    (and (pairp after1) (pairp (cdr after1)) (xae-mac-cap-spec-p (car after1)))))
+
+;; Single pass marking helper functions as blocked if they reference any currently blocked macro or helper.
+(def xae-mac-blocked-pass (forms blocked changed)
+  (if (null forms)
+    (cons blocked changed)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
+        (let ((hn (string-downcase (str (car f)))))
+          (if (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                   (pairp (cddr f)) (pairp (cdr (cddr f))))
+            (let ((nm (string-downcase (str (xae-def-hdr-name (cadr f)))))
+                  (hlex (xae-mac-bind-ps (nth 2 f) (map))))
+              (if (and (not (has blocked nm))
+                       (xae-mac-uses-code (xae-mac-push-lex (cdr (cddr f)) hlex nil) blocked))
+                (xae-mac-blocked-pass (cdr forms) (put blocked nm t) t)
+                (xae-mac-blocked-pass (cdr forms) blocked changed)))
+            (xae-mac-blocked-pass (cdr forms) blocked changed)))
+        (xae-mac-blocked-pass (cdr forms) blocked changed)))))
+
+;; Computes the transitive closure of definitions depending on active macros so wave expansion orders dependencies.
+(def xae-mac-blocked-closure (forms blocked)
+  (let ((r (xae-mac-blocked-pass forms blocked nil)))
+    (if (cdr r) (xae-mac-blocked-closure forms (car r)) (car r))))
+
+;; Evaluates a pure helper or type form into the sandboxed macro env, skipping forms that depend on unexpanded macro types.
+(def xae-mac-try-eval (f menv) (!io !fs !net !exec !actors !jit !try)
+  (let ((res (catch-return
+               (bind (_v ng) (xae-eval f menv)
+                 (cons xae-ok-sentinel ng)))))
+    (if (and (pairp res) (eq (car res) xae-ok-sentinel))
+      (cdr res)
+      menv)))
+
+;; Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env.
+(def xae-mac-prep-wave (forms blocked menv mmap privmap hasauth authcounts) (!io !fs !net !exec !actors !jit !try)
+  (if (null forms)
+    (values menv mmap authcounts)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "defmacro")
+             (let* ((mname (string-downcase (str (cadr f))))
+                    (raw-body (cdr (cddr f)))
+                    (body0 (if (null (cdr raw-body)) (car raw-body) (cons 'progn raw-body)))
+                    (mlex (xae-mac-bind-ps (nth 2 f) (map))))
+               (if (xae-mac-uses-code (list (cons body0 mlex)) blocked)
+                 (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
+                 (let* ((_nx (xae-mac-chk-no-xam (list f)))
+                        (ps (xae-mac-parse-params (nth 2 f) (map) nil mname))
+                        (body1 (xae-mac-rw-gs body0 nil 0))
+                        (own0 (xae-mod-priv-of-fn mname))
+                        (mkey (if (and (not (null own0)) hasauth) (cat "mac:" mname) ""))
+                        (has-mkey (and (fx> (len mkey) 0) (has authcounts mkey)))
+                        (mcnt (if has-mkey (get authcounts mkey) 0))
+                        (_redef (if (and has-mkey (fx<= mcnt 0))
+                                  (xae-raise (cat "Module error: identifier cannot contain '/': " (str (cadr f))))
+                                  t))
+                        (mac-own (if (and has-mkey (fx> mcnt 0)) own0 nil))
+                        (ac2 (if (null mac-own) authcounts (put authcounts mkey (fx- mcnt 1)))))
+                   (xae-mac-prep-wave (cdr forms) blocked menv
+                     (put mmap mname (vec mname (car ps) (cdr ps) body1 (xae-mac-mg-ids (list body0) nil) privmap mac-own))
+                     privmap hasauth ac2)))))
+            ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+             (let* ((fnm (if (pairp (cdr f)) (xae-def-hdr-name (cadr f)) nil))
+                    (nm (if (not (null fnm)) (string-downcase (str fnm)) "")))
+               (if (or (xae-mac-xam-pfx-p nm)
+                       (xae-mac-def-has-cap-p f)
+                       (and (pairp (cddr f)) (pairp (cdr (cddr f)))
+                            (xae-mac-uses-code (xae-mac-push-lex (cdr (cddr f)) (xae-mac-bind-ps (nth 2 f) (map)) nil) blocked)))
+                 (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
+                 (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap privmap hasauth authcounts))))
+            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+             (if (xae-mac-uses-code (list (cons f (map))) blocked)
+               (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
+               (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap privmap hasauth authcounts)))
+            (t (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts))))
+        (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)))))
+
+;; Rejects programs that define the same symbol as both a function and a defmacro.
+(def xae-mac-chk-fn-clash (forms mset)
+  (if (not (pairp forms))
+    t
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
+        (let ((hn (string-downcase (str (car f))))
+              (nm (string-downcase (str (xae-def-hdr-name (cadr f))))))
+          (if (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                   (has mset nm))
+            (xae-raise (cat "Name defined as both a function and a macro: " nm))
+            (xae-mac-chk-fn-clash (cdr forms) mset)))
+        (xae-mac-chk-fn-clash (cdr forms) mset)))))
+
+;; Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+;; per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
+(def xae-mac-run-waves-acc (forms start-id pass-num seen-macs unqual privmap hasauth authcounts) (!io !fs !net !exec !actors !jit !try)
+  (let* ((seen2 (xae-trait-macro-names forms seen-macs))
+         (_tchk (if (xae-has-trait-p forms)
+                  (progn
+                    (if (fx> (len seen2) 0) (xae-trait-chk-macros forms seen2) t)
+                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-imports forms unqual) t)
+                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-names forms unqual) t))
+                  t)))
+    (cond
+      ((not (xae-has-defmacro-p forms)) (values forms authcounts))
+      ((fx>= pass-num 16) (xae-raise "Macro expansion meta-pass limit exceeded (max 16)"))
+      (t
+       (let* ((all-mset (xae-mac-collect-set forms (map)))
+              (_clash (xae-mac-chk-fn-clash forms all-mset))
+              (blocked (xae-mac-blocked-closure forms all-mset))
+              (menv0 (xae-make-pure-env))
+              (menv1 (xae-genv-with-structs menv0 (xae-prescan-type-decls-soft forms (xae-genv-structs menv0)))))
+         (bind (menv mmap ac2) (xae-mac-prep-wave forms blocked menv1 (map) privmap hasauth authcounts)
+           (if (fx= (len mmap) 0)
+             (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
+             (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil
+                                       nil (xae-mres-cands forms))
+               (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual privmap hasauth ac2)))))))))
+
+;; Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+;; `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+(def xae-mod-chk-export-priv (syms (privmap xae-str-map)) -> bool
+  (cond
+    ((not (pairp syms)) t)
+    ((and (symbolp (car syms)) (not (null (car syms)))
+          (not (null (xae-mod-priv-hit (string-downcase (str (car syms))) privmap))))
+     (xae-raise (cat "Module error: cannot export private module symbol " (str (car syms)))))
+    (t (xae-mod-chk-export-priv (cdr syms) privmap))))
+
+;; Normalize f64 literals in code position -> (quote <f64>) before macro expansion
+;; (matching the compiler's xa-norm-vec-lits AST view while keeping vecp as vecp).
+;; Iteratively scans an AST to check whether any f64 literal is present before running normalization.
+(def xae-nfl-has-f64 (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((pairp x) (xae-nfl-has-f64 (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((vecp x) (xae-nfl-has-f64 (xae-push-vec-work x (fx- (len x) 1) (cdr stk))))
+        ((f64p x) t)
+        (t (xae-nfl-has-f64 (cdr stk)))))))
+
+;; Pushes vector elements in index order paired with their normalization mode onto the iterative f64-literal stack.
+(def xae-nfl-push-vec-elems (v i mode acc)
+  (if (fx< i 0)
+    acc
+    (xae-nfl-push-vec-elems v (fx- i 1) mode (cons (cons mode (at v i)) acc))))
+
+;; Collects pair-chain elements in reverse order for iterative f64-literal AST traversal.
+(def xae-nfl-rev-kids (x acc)
+  (if (pairp x) (xae-nfl-rev-kids (cdr x) (cons (car x) acc)) acc))
+
+;; Pushes reversed list children onto the f64-literal normalization stack with distinct modes for positions 0, 1, and >=2.
+(def xae-nfl-pk3 (rev i ma mb mc stk)
+  (if (null rev)
+    stk
+    (let ((m (cond ((fx= i 0) ma) ((fx= i 1) mb) (t mc))))
+      (xae-nfl-pk3 (cdr rev) (fx- i 1) ma mb mc (cons (cons m (car rev)) stk)))))
+
+;; Counts cons cells along the spine of a possibly improper list for iterative f64-literal reconstruction.
+(def xae-nfl-list-len (x n)
+  (if (pairp x) (xae-nfl-list-len (cdr x) (fx+ n 1)) n))
+
+;; Returns the terminating tail (nil or dotted cdr) of a pair chain for f64-literal reconstruction.
+(def xae-nfl-list-tail (x)
+  (if (pairp x) (xae-nfl-list-tail (cdr x)) x))
+
+;; Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
+(def xae-nfl-pop-n ((n i64) (vals list) acc) -> pair
+  (if (fx= n 0) (cons acc vals) (xae-nfl-pop-n (fx- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+(def xae-nfl-same-p (a b)
+  (cond
+    ((eq a b) t)
+    ((and (pairp a) (pairp b) (eq (car a) (car b))) (xae-nfl-same-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+(def xae-nfl-vec-same-p (xs v i)
+  (if (null xs) t (and (eq (car xs) (at v i)) (xae-nfl-vec-same-p (cdr xs) v (fx+ i 1)))))
+
+;; Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
+(def xae-nfl-f64-atom (kind x)
+  (cond
+    ((or (fx= kind 4) (fx>= kind 10)) x)
+    ((fx= kind 6)
+     (xae-raise "Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)"))
+    (t (list 'quote x))))
+
+;; Keeps case-key rejection mode and quasiquote nesting mode inside vectors while treating other vector contents as quoted data.
+(def xae-nfl-vec-mode (kind)
+  (cond
+    ((fx= kind 6) kind)
+    ((fx>= kind 10) kind)
+    (t 4)))
+
+;; Selects child traversal modes (code, quoted data, quasiquote template, case clause, case key) based on parent mode and head symbol.
+(def xae-nfl-modes (kind hn)
+  (cond
+    ((fx= kind 4) (list 4 4 4))
+    ((fx= kind 6) (list 6 6 6))
+    ((fx= kind 5) (list 6 1 1))
+    ((equal hn "quote") (list 1 4 4))
+    ((equal hn "quasiquote") (list 1 10 10))
+    ((equal hn "case") (list 1 1 5))
+    ((equal hn "__xa_vec_lit") (list 4 4 4))
+    (t (list 1 1 1))))
+
+;; Schedules child normalization for a pair inside a quasiquote template (kind >= 10), keeping __xa_vec_lit
+;; elements at kind, stepping depth on 1-arg unquote/unquote-splicing/quasiquote, and walking ordinary pairs cons-by-cons.
+(def xae-nfl-visit-qq-pair (kind x stk vals)
+  (let* ((hd (car x))
+         (tl (cdr x))
+         (hn (if (symbolp hd) (string-downcase (str hd)) "")))
+    (cond
+      ((equal hn "__xa_vec_lit")
+       (let* ((n (xae-nfl-list-len x 0))
+              (dtl (xae-nfl-list-tail x))
+              (stk1 (if (not (null dtl))
+                      (cons (cons kind dtl) (cons (cons 7 (cons n x)) stk))
+                      (cons (cons 2 (list n nil x)) stk))))
+         (xae-nfl-loop
+           (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) kind kind kind stk1)
+           vals)))
+      ((and (or (equal hn "unquote") (equal hn "unquote-splicing"))
+            (pairp tl) (null (cdr tl)))
+       (let ((nk (if (fx= kind 10) 1 (fx- kind 1))))
+         (xae-nfl-loop
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
+           vals)))
+      ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+       (xae-nfl-loop
+         (cons (cons 1 hd) (cons (cons (fx+ kind 1) (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
+         vals))
+      (t
+       (xae-nfl-loop
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 x) stk)))
+         vals)))))
+
+;; Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
+(def xae-nfl-visit-pair (kind x stk vals)
+  (if (fx>= kind 10)
+    (xae-nfl-visit-qq-pair kind x stk vals)
+    (let* ((n (xae-nfl-list-len x 0))
+           (tl (xae-nfl-list-tail x))
+           (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
+           (md (xae-nfl-modes kind hn))
+           (stk1 (if (and (not (null tl))
+                          (or (fx= kind 4)
+                              (and (fx= kind 6) (f64p tl))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 (cons n x)) stk))
+                   (cons (cons 2 (list n tl x)) stk))))
+      (xae-nfl-loop
+        (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
+        vals))))
+
+;; Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
+(def xae-nfl-visit (kind x stk vals)
+  (cond
+    ((pairp x) (xae-nfl-visit-pair kind x stk vals))
+    ((vecp x)
+     (let ((n (len x)))
+       (xae-nfl-loop (xae-nfl-push-vec-elems x (fx- n 1) (xae-nfl-vec-mode kind) (cons (cons 3 (cons n x)) stk)) vals)))
+    ((f64p x) (xae-nfl-loop stk (cons (xae-nfl-f64-atom kind x) vals)))
+    (t (xae-nfl-loop stk (cons x vals)))))
+
+;; Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+;; reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
+(def xae-nfl-loop (stk vals)
+  (if (null stk)
+    (car vals)
+    (let* ((fr (car stk))
+           (kind (car fr))
+           (x (cdr fr)))
+      (cond
+        ((fx= kind 2)
+         (let ((pr (xae-nfl-pop-n (car x) vals (nth 1 x))))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-same-p (car pr) (nth 2 x)) (nth 2 x) (car pr)) (cdr pr)))))
+        ((fx= kind 3)
+         (let ((pr (xae-nfl-pop-n (car x) vals nil)))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-vec-same-p (car pr) (cdr x) 0) (cdr x) (apply vec (car pr))) (cdr pr)))))
+        ((fx= kind 7)
+         (let ((pr (xae-nfl-pop-n (car x) (cdr vals) (car vals))))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-same-p (car pr) (cdr x)) (cdr x) (car pr)) (cdr pr)))))
+        ((fx= kind 8)
+         (let ((a (car (cdr vals)))
+               (d (car vals)))
+           (xae-nfl-loop (cdr stk) (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))))))
+        (t (xae-nfl-visit kind x (cdr stk) vals))))))
+
+;; Fast-path entry normalizing code-position f64 literals only when the program actually contains an f64 value.
+(def xae-norm-f64-lits (forms)
+  (if (xae-nfl-has-f64 (list forms))
+    (xae-nfl-loop (list (cons 1 forms)) nil)
+    forms))
+
+;; macro-time helper copies only serve the macro expansion: drop them from the expanded program
+(def xae-mh-copy-form-p (f)
+  (let ((fnm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+               (xae-def-hdr-name (cadr f))
+               nil)))
+    (and (not (null fnm))
+         (let ((hn (string-downcase (str (car f)))))
+           (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
+         (fx>= (string-find (string-downcase (str fnm)) "/__xa_mh_" 0) 0))))
+
+;; Strips temporary /__xa_mh_* macro-time helper copies out of the form list after macro expansion completes.
+(def xae-mh-strip-loop (forms acc)
+  (cond
+    ((null forms) (reverse acc))
+    ((xae-mh-copy-form-p (car forms)) (xae-mh-strip-loop (cdr forms) acc))
+    (t (xae-mh-strip-loop (cdr forms) (cons (car forms) acc)))))

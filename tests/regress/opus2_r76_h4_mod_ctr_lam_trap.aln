@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R76 (R75 HIGH-4): an inline element spec inside a module is qualified like any other spec, so the always-on
+;; guard of `(ys (vec (i64 p (pos-p p))))` calls the module's `m/pos-p` and rejects -5 instead of the top-level `pos-p`.
+(def pos-p ((n i64)) -> bool t)
+(module m
+  (export f)
+  (def- pos-p ((n i64)) -> bool (> n 0))
+  (def f ((x i64)) -> i64 (funcall (lambda ((ys (vec (i64 p (pos-p p))))) -> i64 (len ys)) (vec x))))
+(import m)
+(def main () -> i64 (m/f -5))

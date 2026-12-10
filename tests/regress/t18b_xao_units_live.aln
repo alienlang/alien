@@ -1,0 +1,60 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 B (two-unit XAO builds): (a) an effect-polymorphic trait with its impls in one unit and an
+;; effect-polymorphic generic plus callers in another; (b) dyn values packed in one unit and called in another;
+;; (b2) a sibling type alias naming a dyn type; (c) an !fs dyn value from one unit reaching a pure untyped funcall in another is rejected at link time
+;; (t18b_dyn_any_funcall_rej, two-unit form).
+
+;; Unit A: the trait, a pure Mem impl, an !fs Disk impl and two packing functions.
+(def- xu-unit-a () -> str
+  (cat "(trait (Source s !e) (read-key ((x s) (k str)) -> (? str) !e))\n"
+    (cat "(struct Mem (m (map str str)))\n(struct Disk (dir str))\n"
+      (cat "(impl (Source Mem) (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+        (cat "(impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"
+          (cat "(type SrcFs (dyn (Source !fs)))\n(def mk-disk ((d str)) -> SrcFs (pack-dyn (Source !fs) (make-Disk d)))\n"
+            "(def mk-mem () -> (dyn Source) (pack-dyn Source (make-Mem (map \"t18b_xu_k\" \"m\"))))\n"))))))
+
+;; Unit B (accepted): an effect-polymorphic generic over the sibling's trait and dyn calls on sibling packs.
+(def- xu-unit-b ((dir str)) -> str
+  (cat "(def (lookup a !e :where (Source a !e)) ((st a) (k str)) -> str !e (let ((v (read-key st k))) (if v v \"\")))\n"
+    (cat "(def rd ((d SrcFs)) -> str !fs (or (read-key d \"t18b_xu_k\") \"\"))\n"
+      (cat "(def main () -> str !fs (cat (lookup (make-Mem (map \"t18b_xu_k\" \"g\")) \"t18b_xu_k\") \"|\"\n"
+        (cat "  (lookup (make-Disk \"" (cat dir "\") \"t18b_xu_k\") \"|\" (rd (mk-mem)) \"|\" (rd (mk-disk \"" (cat dir "\"))))\n")))))))
+
+;; Unit B (rejected): a pure function funcalls a slot read out of an untyped value.
+(def- xu-unit-bad () -> str
+  (cat "(def peek (x) (funcall (vec-ref x 2) x \"t18b_xu_k\"))\n"
+    "(def main () -> any (peek 0))\n"))
+
+;; Runs one two-unit manifest through the incremental XAO cache, returning stdout + stderr.
+(def- xu-run ((man str) (cache str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- xu-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- xu-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Builds both manifests and checks the accepted run's value and the rejected link's diagnostic.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_t18b_xu_" (str (sys-time-ns))))
+         (_md (xu-mkpriv dir))
+         (_k (write-file (cat dir "/t18b_xu_k") "disk"))
+         (ua (cat dir "/ua.aln"))
+         (ub (cat dir "/ub.aln"))
+         (ux (cat dir "/ux.aln"))
+         (_w1 (write-file ua (xu-unit-a)))
+         (_w2 (write-file ub (xu-unit-b dir)))
+         (_w3 (write-file ux (xu-unit-bad)))
+         (mgood (cat dir "/good.txt"))
+         (mbad (cat dir "/bad.txt"))
+         (_m1 (write-file mgood (cat ua (cat "\n" (cat ub "\n")))))
+         (_m2 (write-file mbad (cat ua (cat "\n" (cat ux "\n")))))
+         (_c1 (xu-mkpriv (cat dir "/cg")))
+         (_c2 (xu-mkpriv (cat dir "/cb")))
+         (good (xu-run mgood (cat dir "/cg")))
+         (bad (xu-run mbad (cat dir "/cb"))))
+    (list (xu-has good "\"g|disk|m|disk\"") (xu-has bad "cannot link pure dynamic closure call with escaping effectful closure"))))

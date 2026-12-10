@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Sol-1 R5: pin the portable runtime's direct short decimal packing (1..4 digits plus sign), the >=10000 fixnum
+;; formatter, the 18-digit string->number chunk loop, and the single-division floor `/` and tagged-remainder `mod`
+;; fast paths against independent references at every fixnum boundary and on a deterministic LCG sample.
+
+;; Deterministic 64-bit LCG step.
+(def lcg (s) (mod (+ (* s 6364136223846793005) 1442695040888963407) 18446744073709551616))
+
+;; Independent decimal digits of a non-negative integer, one `mod 10` at a time.
+(def dig (x acc)
+  (let ((acc2 (cons (substring "0123456789" (mod x 10) (+ (mod x 10) 1)) acc)))
+    (if (< x 10) acc2 (dig (/ x 10) acc2))))
+
+;; Independent signed decimal rendering.
+(def ref-str (x)
+  (if (< x 0) (cat "-" (string-join (dig (- 0 x) nil) "")) (string-join (dig x nil) "")))
+
+;; t iff str agrees with the reference and int parses the text back to x.
+(def fmt-ok (x)
+  (let ((s (str x)))
+    (and (equal s (ref-str x)) (= (int s) x))))
+
+;; First failing value in xs, or nil.
+(def first-bad (xs)
+  (cond
+    ((null xs) nil)
+    ((fmt-ok (car xs)) (first-bad (cdr xs)))
+    (t (car xs))))
+
+;; Every value in [lo, hi] formats correctly.
+(def range-bad (lo hi)
+  (cond
+    ((> lo hi) nil)
+    ((fmt-ok lo) (range-bad (+ lo 1) hi))
+    (t lo)))
+
+;; Floored quotient/remainder identity and remainder sign/range for one pair.
+(def divmod-ok (a b)
+  (let ((q (/ a b))
+        (m (mod a b)))
+    (and (= a (+ (* q b) m))
+         (if (< b 0) (and (<= m 0) (> m b)) (and (>= m 0) (< m b))))))
+
+;; 2^k.
+(def pw2 (k acc) (if (= k 0) acc (pw2 (- k 1) (* acc 2))))
+
+;; Draw n signed values with magnitudes spanning 1..60 bits; return the first failing value or nil.
+(def lcg-fmt (n s)
+  (if (= n 0)
+    nil
+    (let* ((s1 (lcg s))
+           (bits (+ 1 (mod (/ s1 4096) 60)))
+           (v (mod (/ s1 65536) (pw2 bits 1)))
+           (x (if (= (mod (/ s1 128) 2) 1) (- 0 v) v)))
+      (if (fmt-ok x) (lcg-fmt (- n 1) s1) x))))
+
+
+;; Random fixnum pairs (including both fixnum extremes and tiny divisors); first failing pair or nil.
+(def lcg-divmod (n s)
+  (if (= n 0)
+    nil
+    (let* ((s1 (lcg s))
+           (s2 (lcg s1))
+           (fmin -1152921504606846976)
+           (fmax 1152921504606846975)
+           (sel (mod (/ s2 4096) 8))
+           (a0 (- (mod (/ s1 8) 2305843009213693952) 1152921504606846976))
+           (b0 (- (mod (/ s2 8) 2305843009213693952) 1152921504606846976))
+           (a (cond ((= sel 0) fmin) ((= sel 1) fmax) ((= sel 2) (mod a0 1000)) (t a0)))
+           (b1 (cond ((= sel 3) -1) ((= sel 4) 1) ((= sel 5) (- (mod b0 19) 9)) (t b0)))
+           (b (if (= b1 0) 7 b1)))
+      (if (divmod-ok a b) (lcg-divmod (- n 1) s2) (list a b)))))
+
+;; Edge/range/LCG checks return nil when clean; parse and floor results are pinned literally.
+(def main ()
+  (let* ((fmin -1152921504606846976)
+         (fmax 1152921504606846975)
+         (edges (list 0 9 10 99 100 999 1000 9999 10000 99999 100000 999999999 1000000000
+                      -1 -9 -10 -99 -100 -999 -1000 -9999 -10000 -99999 -100000
+                      fmax fmin (+ fmax 1) (- fmin 1) (- fmax 9999) (+ fmin 9999)
+                      999999999999999999 1000000000000000000 -999999999999999999 -1000000000000000000
+                      4294967295 4294967296 -4294967296 18446744073709551615 18446744073709551616))
+         (parse (list (int "  -0") (int "+42") (int "\t\n 12abc") (int "-") (int "000000000000000000000000012")
+                      (int "-999999999999999999") (int "-1000000000000000000") (int "1152921504606846975")
+                      (int "1152921504606846976") (int "-1152921504606846977")
+                      (int "123456789012345678901234567890123456789x9")))
+         (dm-edges (list (divmod-ok fmin 1) (divmod-ok fmin -1) (divmod-ok fmin 2) (divmod-ok fmin -2)
+                         (divmod-ok fmax -1) (divmod-ok fmax fmin) (divmod-ok fmin fmax) (divmod-ok -7 2)
+                         (divmod-ok 7 -2) (divmod-ok -7 -2) (divmod-ok 0 -5) (divmod-ok -6 3) (divmod-ok 6 -3))))
+    (list (first-bad edges) (range-bad -10050 10050) (lcg-fmt 4000 2026120301) (lcg-divmod 20000 98765)
+          parse dm-edges (/ fmin -1) (mod fmin -1) (/ fmin 1) (mod -7 2) (mod 7 -2) (/ -7 2) (/ 7 -2))))

@@ -1,0 +1,17 @@
+;;; Dependency-free byte comparison for callers that do not need crypto primitives.
+(module ct
+  (export ct-eq)
+
+  ;; Accumulate four-byte chunks and the remaining bytes without branching on their contents.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (cond
+      ((fx>= i n) (fx= diff 0))
+      ((fx<= (fx+ i 4) n)
+       (ct-eq-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
+      (t
+       (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
+
+  ;; Compare bytes with no early exit for mismatches; lengths are public and may differ.
+  (def ct-eq ((a str) (b str)) -> bool
+    (let ((n (len a)))
+      (and (fx= n (len b)) (ct-eq-loop a b 0 n 0)))))

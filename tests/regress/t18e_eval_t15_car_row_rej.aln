@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: the element type of a typed list survives car/cdr, so a mismatched field type is rejected
+;; at a row-polymorphic parameter by alien-eval as by the compiler.
+(def (get-k r) ((v (record (:k i64) &open r))) -> i64 (get v (quote :k)))
+(def f ((xs (list (record (:k str))))) -> i64 (get-k (car (cdr xs))))
+(def main () -> i64 (f (list (map (quote :k) "a") (map (quote :k) "b"))))

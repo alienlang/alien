@@ -1,0 +1,116 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/bt_inline_frames_test.aln -- runtime backtraces keep every frame of a small non-recursive caller
+;;; chain at the default optimization level:
+;;;   1. `bt-inner` and `bt-middle` are tiny single-block wrappers whose only call is non-tail, so the AIR-H inliner
+;;;      used by the default (`-O1`), JIT and AArch64 pipelines must keep them out of line (their frames are live while
+;;;      `bt-boom` raises), on x86-64 `-O1`, `-O1 --gc-size 65536`, the W^X JIT and AArch64 `-O1`/`-O2` (qemu-aarch64,
+;;;      `[SKIP]` when absent).
+;;;   2. A tailcall-only fast path is still spliced (its frame was already gone at the tail call), so `bt-tail` never
+;;;      shows, exactly as without inlining.
+;;;   3. x86-64 `-O2` may inline thin wrappers and erroring leaves (dropping their frames), but keeps the outermost
+;;;      frame and never prints a wrong function name. `-O2` on AArch64 also clones tiny erroring leaves (`trap-ok`), so a
+;;;      wrapper of one may become call-free and inline too; these 4-argument wrappers stay out of line there.
+;;;   4. A runtime helper that raises from the tail of a function (`bt-cell-top`, which splices its tail-called helpers,
+;;;      ends in the `vec-ref` slow path) keeps that function's frame on every `-O1` lane: AArch64 must not turn the
+;;;      call into a sibling tail jump, which would drop the frame x86-64 prints.
+;;; Usage: ./tests/multi_target/bt_inline_frames_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Program raising an error three non-tail calls below `bt-outer`, plus a tailcall-only fast path.
+(def- bt-source () -> str
+  (cat
+    "(defun bt-boom (x) (let ((y (+ x 1))) (error \"kaboom\" y)))\n"
+    "(defun bt-inner (a b c d) (cons a (bt-boom (+ b c d))))\n"
+    "(defun bt-middle (a b c d) (cons a (bt-inner a b c d)))\n"
+    "(defun bt-outer (x) (car (bt-middle 0 x 0 0)))\n"
+    "(defun bt-tail (x) (if (null x) 0 (bt-boom x)))\n"
+    "(defun bt-tail-outer (x) (+ 1 (bt-tail x)))\n"
+    "(defun bt-cell (x0) (if (> x0 13) (vec-ref (vec 1 2) x0) (+ x0 5)))\n"
+    "(defun bt-cell-mid (x0) (bt-cell (- x0 7)))\n"
+    "(defun bt-cell-top (x0 x1) (bt-cell-mid (+ x1 2)))\n"
+    "(defun bt-cell-outer (a) (let ((q (bt-cell-top 24 a))) (+ q 1)))\n"))
+
+;; True when `hay` contains every needle of `ns` in order, starting at byte `from`.
+(def- in-order-p ((hay str) (ns (list str)) (from i64)) -> bool
+  (if (null ns)
+    t
+    (let ((p (string-find hay (car ns) from)))
+      (if (fx< p 0) nil (in-order-p hay (cdr ns) (fx+ p (len (car ns))))))))
+
+;; The members of `deny` that occur in `err`.
+(def- found-denied ((err str) (deny (list str))) -> (list str)
+  (cond
+    ((null deny) nil)
+    ((s/contains err (car deny)) (cons (car deny) (found-denied err (cdr deny))))
+    (t (found-denied err (cdr deny)))))
+
+;; Run `cmd`; pass when it exits 1 and its stderr holds `want` in order and none of `deny`.
+(def- bt-check ((label str) (cmd (list str)) (want (list str)) (deny (list str))) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd cmd ""))
+         (err (at r 2))
+         (ok (and (= (at r 0) 1) (in-order-p err want 0) (null (found-denied err deny)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok nil (print-err (cat "rc=" (str (at r 0)) "\n" (at r 1) err)))
+    ok))
+
+;; Argument vector running `bin` (under `prefix`, with runtime `flags`) on entry `fname` with argument 41.
+(def- bt-cmd ((prefix (list str)) (bin str) (flags (list str)) (fname str)) -> (list str)
+  (append prefix (cons bin (append flags (list "--call" fname "--int-arg" "41")))))
+
+;; Expected `bt-cell-outer` output: the raising tail runtime helper keeps `bt-cell-top`'s frame when `full`.
+(def- cell-chain ((full bool)) -> (list str)
+  (if full
+    (list "LispError: Index out of bounds" "  at bt-cell-top" "  at bt-cell-outer")
+    (list "LispError: Index out of bounds" "  at bt-cell-outer")))
+
+;; Runtime flags of a lane as a label suffix (empty for the default heap).
+(def- flags-label ((flags (list str))) -> str
+  (if (null flags) "" (cat " " (car flags) (flags-label (cdr flags)))))
+
+;; Compile `src` for one target and optimization level, then check both entry points; `full` requires every frame.
+(def- bt-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (flags (list str)) (full bool)) -> bool
+  (!exec !io !fs-ro)
+  (let* ((tag (cat target " " opt (flags-label flags)))
+         (c (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) "")))
+    (if (not (and (= (at c 0) 0) (sh/exec-p bin)))
+      (progn (print (cat "[FAIL] compile " tag)) (print-err (cat (at c 1) (at c 2))) nil)
+      (let* ((chain (if full
+                      (list "  at bt-boom" "  at bt-inner" "  at bt-middle" "  at bt-outer")
+                      (list "  at bt-boom" "  at bt-outer")))
+             (a (bt-check (cat tag " bt-outer frames") (bt-cmd prefix bin flags "bt-outer")
+                  (cons "LispError: kaboom 42" chain) (list "  at bt-tail\n")))
+             (b (bt-check (cat tag " tailcall frame elided") (bt-cmd prefix bin flags "bt-tail-outer")
+                  (if full
+                    (list "LispError: kaboom 42" "  at bt-boom" "  at bt-tail-outer")
+                    (list "LispError: kaboom 42" "  at bt-tail-outer"))
+                  (list "  at bt-tail\n")))
+             (c (bt-check (cat tag " raising tail runtime call keeps its frame") (bt-cmd prefix bin flags "bt-cell-outer")
+                  (cell-chain full) nil)))
+        (and a b c)))))
+
+;; Run every lane (x86-64 -O1, -O1 with a 64 KiB heap, -O2, the JIT, AArch64 -O1/-O2); exit 0 only when all pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (not (and (sh/exec-p "./build/alien") (sh/exec-p "./build/alien-compiler")))
+    (progn (print "[FAIL] backtrace inline-frames test requires build/alien and build/alien-compiler") 1)
+    (let* ((tmp (sh/mktemp-dir "bt_inline_frames"))
+           (src (cat tmp "/bt.aln"))
+           (bin (cat tmp "/bt"))
+           (_ (write-file src (bt-source)))
+           (o1 (bt-lane src bin "-O1" "x86_64-linux" nil nil t))
+           (gc (bt-lane src bin "-O1" "x86_64-linux" nil (list "--gc-size" "65536") t))
+           (o2 (bt-lane src bin "-O2" "x86_64-linux" nil nil nil))
+           (jit (bt-check "x86_64-linux W^X JIT bt-outer frames"
+                  (list "./build/alien-compiler" "--jit-aln" src "--call" "bt-outer" "--int-arg" "41")
+                  (list "LispError: kaboom 42" "  at bt-boom" "  at bt-inner" "  at bt-middle" "  at bt-outer") nil))
+           (jitc (bt-check "x86_64-linux W^X JIT raising tail runtime call keeps its frame"
+                   (list "./build/alien-compiler" "--jit-aln" src "--call" "bt-cell-outer" "--int-arg" "41")
+                   (cell-chain t) nil))
+           (qemu (sh/which "qemu-aarch64"))
+           (a1 (if qemu (bt-lane src bin "-O1" "aarch64-linux" (list qemu) nil t)
+                 (progn (print "[SKIP] AArch64 -O1 backtraces: qemu-aarch64 not found") t)))
+           (a2 (if qemu (bt-lane src bin "-O2" "aarch64-linux" (list qemu) nil t)
+                 (progn (print "[SKIP] AArch64 -O2 backtraces: qemu-aarch64 not found") t))))
+      (sh/rm-rf tmp)
+      (if (and o1 gc o2 jit jitc a1 a2) 0 1))))

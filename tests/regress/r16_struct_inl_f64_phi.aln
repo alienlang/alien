@@ -1,0 +1,104 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; R16 struct accessor inlining and unboxed f64 joins. Covers: (1) cross-module boxed struct accessors on `int`
+;; (fixnum and BigInt), ADT, raw-struct, nested-struct, nullable and `f64` fields, which -O2 lowers inline with a cold
+;; call to the accessor on any failed check; (2) a wrong-struct and a non-struct argument raising the accessor's own
+;; error at every tier; (3) exported thin wrappers (an `f64` max, an abs forwarding to a private kernel that compares
+;; with a `0.0` literal, an `int` getter chain) that -O2 inlines across the module boundary, with NaN, -0.0 and
+;; infinity operands and `eq` identity of a returned argument; (4) nested `if`/`cond`/`let` `f64` joins fed by inlined
+;; helpers, typed-vector reads, literals and opaque calls, consumed by `f64->int`, a packed store and a loop-carried
+;; accumulator, under GC pressure from a list allocated on every iteration.
+
+(module geo
+  (export Mode Fast Slow Lims make-lims lims-lo lims-hi Acc make-acc acc-n acc-mode acc-lim acc-w acc-tag acc-inner
+          Other make-other other-v fmax fabs acc-span acc-lo-w)
+
+  ;; A two-variant mode stored in an ADT field.
+  (data Mode (Fast) (Slow))
+
+  ;; An all-`i64` struct (a raw struct) nested inside `Acc`.
+  (struct Lims (lo i64) (hi i64))
+
+  ;; A boxed struct with `int`, ADT, raw-struct, `f64`, nullable string and nested boxed-struct fields.
+  (struct Acc (n int) (mode Mode) (lim Lims) (w f64) (tag (? str)) (inner (? Other)))
+
+  ;; A second boxed struct of the same shape class, used as the wrong argument.
+  (struct Other (v int))
+
+  ;; The larger value; the second argument wins ties and NaN comparisons.
+  (def fmax ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+  ;; |x| keeping NaN and -0.0 (the private kernel compares with a literal).
+  (def- fabs-k ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Exported thin wrapper over the private kernel.
+  (def fabs ((x f64)) -> f64 (fabs-k x))
+
+  ;; One more than the counter (an `int` getter chain).
+  (def acc-span ((a Acc)) -> int (+ (acc-n a) 1))
+
+  ;; The low bound scaled by the weight.
+  (def acc-lo-w ((a Acc)) -> f64 (f64* (f64 (lims-lo (acc-lim a))) (acc-w a))))
+
+(import geo)
+
+;; Opaque identity that hides a value's static type and origin from the optimizer (the never-taken self call keeps every
+;; inliner from cloning it, so the folded list read cannot reveal the argument).
+(def- hide (x) (if (null x) (hide (list x)) (car (list x))))
+
+;; An opaque f64 producer the inliner never clones (self-recursive).
+(def- slow-half ((x f64) (k i64)) -> f64 (if (fx<= k 0) (f64* x 0.5) (slow-half x (fx- k 1))))
+
+;; x itself, `nan` for any NaN (whose sign and payload differ between x86-64 and AArch64), and `-zero` / `zero` for
+;; the two zeros (which print alike to `=` but not in sign).
+(def- bits ((x f64))
+  (cond
+    ((not (f64= x x)) 'nan)
+    ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) '-zero 'zero))
+    (t x)))
+
+;; Runs a thunk and keeps either its value or its error message.
+(def- try-msg (f) !try
+  (let ((r (xa-try f))) (list (vec-ref r 0) (vec-ref r 1))))
+
+;; Accessor results for one struct: int field, mode, raw-struct bounds, weight, tag and the nested struct's field.
+(def- acc-summary ((a Acc)) -> (list any)
+  (list (acc-n a) (acc-span a) (match (acc-mode a) ((Fast) 'fast) ((Slow) 'slow)) (lims-lo (acc-lim a))
+        (lims-hi (acc-lim a)) (acc-w a) (acc-tag a) (let ((o (acc-inner a))) (if (null o) -1 (other-v o)))
+        (acc-lo-w a)))
+
+;; Nested f64 joins over one sample: an inlined max and abs, a literal arm, an opaque call arm and a `cond`.
+(def- join3 ((x f64) (y f64)) -> f64
+  (let* ((a (if (f64> x y) (fmax x 0.5) (fabs (f64- y 1.0))))
+         (b (cond ((f64< a 1.0) 0.0) ((f64> a 100.0) (slow-half a 3)) (t (f64* a a))))
+         (c (let ((d (if (f64= b 0.0) (fabs x) b))) (f64+ d (fmax y -2.0)))))
+    c))
+
+;; Loop-carried f64 joins with a typed-vector read, `f64->int` of a join and a list allocated every step.
+(def- walk ((v !f64-vec) (i i64) (n i64) (acc f64) (cnt i64) (junk (list i64))) -> (list any)
+  (if (fx>= i n) (list acc cnt (len junk))
+    (let* ((e (if (fx= (fxmod i 3) 0) (at v i) (fabs (f64- 0.0 (at v i)))))
+           (m (fmax e acc))
+           (k (f64->int (if (f64> m 1000000.0) 0.0 m))))
+      (walk (put v i (f64* m 0.5)) (fx+ i 1) n (f64+ (fabs (f64- m acc)) (f64* acc 0.25)) (fx+ cnt k) (cons i junk)))))
+
+;; Builds the f64 vector 0.5, -1.5, 2.5, -3.5, ...
+(def- fill ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (fill (put v i (f64* (f64+ (f64 i) 0.5) (if (fx= (fxmod i 2) 0) 1.0 -1.0))) (fx+ i 1) n)))
+
+(def main () !try
+  (let* ((lim (make-lims -3 9))
+         (big (* 1000000000000 1000000000000))
+         (a1 (make-acc 41 (Fast) lim 2.5 "t" (make-other 7)))
+         (a2 (make-acc big (Slow) lim -0.0 nil nil))
+         (nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (x 3.25)
+         (e1 (try-msg (lambda () (acc-n (hide (make-other 5))))))
+         (e2 (try-msg (lambda () (acc-w (hide "nope")))))
+         (e3 (try-msg (lambda () (fmax (hide "s") 1.0))))
+         (fx (list (bits (fmax nan 1.0)) (bits (fmax 1.0 nan)) (bits (fabs -0.0)) (bits (fabs (f64- 0.0 inf)))
+                   (bits (fabs nan)) (bits (fmax -0.0 0.0)) (eq (fmax x 1.0) x) (eq (fabs x) x)))
+         (js (list (join3 3.0 2.0) (join3 -4.0 9.5) (join3 250.0 1.0) (bits (join3 nan 0.0)) (bits (join3 0.0 nan))
+                   (join3 0.25 0.75)))
+         (w (walk (fill (f64-vec-make 4000 0.0) 0 4000) 0 4000 0.0 0 nil)))
+    (list (acc-summary a1) (acc-summary a2) e1 e2 e3 fx js w)))

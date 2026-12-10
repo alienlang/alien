@@ -1,0 +1,289 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/externc_sandbox_hostclo_r16_test.aln -- Tier-1 sandbox gates on extern-c and ffi-callback (r16)
+;;; Neon e324a724 (HIGH): a host closure handed to xa-jit-sandbox runs AOT host code with TC sandbox == 2, where no static
+;;; capability check applies, so in a C-linked --out-obj / --lib binary its extern-c calls ran getpid, malloc/free,
+;;; strlen and getenv("PATH"), and its ffi-callback built a C entry point and passed it to C, all inside a sandbox
+;;; granted "none" (or "all"). air-lower now emits a TC sandbox test with a cold "Capability violation" trap ahead of
+;;; every extern-c call and ffi-callback address, and the c-str marshalers carry the runtime gate too. The same test
+;;; sends the inline ffi-read/write-i64/u8 fast paths, which skipped the rt_ffi_* entry gates, to that gated call.
+;;; Each probe hands ten such closures (plus a pure one) to xa-jit-sandbox through a JIT unit whose `run (f x)` entry
+;;; calls the closure, as sandboxed code compiled from `(def run (f x) (f x))` does: every FFI closure must be refused
+;;; under both cap sets while returning the same results as before when called directly or through plain
+;;; xa-jit-call. Lanes: an x86-64 standalone object and an x86-64 --lib object linked by cc, and an AArch64 standalone
+;;; object linked freestanding by ld.lld and run under qemu-aarch64; each also checks that no c-str marshaler or FFI
+;;; gate routine is linkable from a JIT unit (rt_jit_symtab).
+;;; Usage: [BUILD=build] [LLD=/abs/ld.lld] ./tests/multi_target/externc_sandbox_hostclo_r16_test.aln
+;;; Optional tools (each missing tool prints [SKIP]): cc, clang, ld.lld, qemu-aarch64.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Fresh (pass fail skip) counter triple threaded through every check group.
+(def- es-st0 ()
+  (vec 0 0 0))
+
+;; Record one named check as [PASS] or [FAIL], returning the updated counter triple.
+(def- es-chk (st ok label) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "[FAIL] " label)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record one honest [SKIP] with its reason (a skip never counts as a pass), returning the updated counters.
+(def- es-skip (st label why) !io
+  (progn (print (cat "[SKIP] " label ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
+
+;; A non-empty environment variable, else fallback.
+(def- es-env (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; The first absolute path among the candidates that is an executable file, or nil.
+(def- es-first-exec (cands) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
+    (t (es-first-exec (cdr cands)))))
+
+;; ld.lld from $LLD, PATH, then any toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. the Lean 4 toolchain).
+(def- es-find-lld () (!fs-ro !exec)
+  (let* ((home (es-env "HOME" "/nonexistent"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/.local/opt/*/bin/ld.lld \"$1\"/.local/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; exit 0; }; done; exit 1" "_" home) ""))
+         (bundled (if (fx= (at r 0) 0) (at r 1) nil)))
+    (es-first-exec (list (sh/getenv "LLD") (sh/which "ld.lld") bundled))))
+
+;; Run argv, returning the sh (rc stdout stderr) result.
+(def- es-run (argv) !exec
+  (sh/exec-cmd argv ""))
+
+;; stdout and stderr of a command result, joined.
+(def- es-out (r)
+  (cat (at r 1) (at r 2)))
+
+;; The probe's shared part: the foreign functions, the callback, the JIT hooks, the attacks and their summary.
+(def- es-common-src () -> str
+  (cat
+    "(extern-c c-getpid \"getpid\" () -> i32)\n"
+    "(extern-c c-malloc \"malloc\" ((n u64)) -> c-ptr)\n"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)\n"
+    "(extern-c c-strlen \"strlen\" ((s c-str)) -> u64)\n"
+    "(extern-c c-getenv \"getenv\" ((s c-str)) -> c-ptr)\n"
+    "(extern-c c-apply-cb \"c_apply_cb\" ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64)\n"
+    "(def cb-double ((x i64)) -> i64 (* x 2))\n"
+    ;; x86-64 run (f x): mov r10, rdi; mov rdi, rsi; mov r11, [r10+4]; jmp r11 (the closure ABI).
+    "(def- es-x64-pkg (base)\n"
+    "  (let* ((code (bytes-concat (list (bytes-byte 195) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                 (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                 (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                 (bytes-byte 144) (bytes-byte 144) (bytes-byte 73) (bytes-byte 137) (bytes-byte 250)\n"
+    "                 (bytes-byte 72) (bytes-byte 137) (bytes-byte 247) (bytes-byte 77) (bytes-byte 139)\n"
+    "                 (bytes-byte 90) (bytes-byte 4) (bytes-byte 65) (bytes-byte 255) (bytes-byte 227))))\n"
+    "         (dva (+ base 65536)))\n"
+    "    (es-pkg code base dva (+ base 16))))\n"
+    ;; AArch64 run (f x): mov x9, x0; mov x0, x1; ldur x16, [x9, #4]; br x16.
+    "(def- es-a64-pkg (base)\n"
+    "  (let ((code (bytes-concat (list (bytes-u32 3596551104) (bytes-u32 2852127721) (bytes-u32 2852193248)\n"
+    "                (bytes-u32 4164960560) (bytes-u32 3592356352)))))\n"
+    "    (es-pkg code base (+ base 65536) (+ base 4))))\n"
+    ";; JIT package: the code, then at +64 KiB the name \"run\", its closure (arity 2) and a one-entry exports table.\n"
+    "(def- es-pkg (code base dva entry)\n"
+    "  (let ((data (bytes-concat (list \"run\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)\n"
+    "                (bytes-u64 10272) (bytes-u64 entry) (bytes-u64 2) (bytes-u64 0) (bytes-u64 7)\n"
+    "                (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 2) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))\n"
+    "    (list (+ 65536 (len data)) 65536 base (+ dva 48) (+ dva 96) (+ dva 96)\n"
+    "          (list code (- 0 (- 65536 (len code))) data))))\n"
+    ";; Names of the c-str marshalers and FFI gate routines that this host's rt_jit_symtab exports.\n"
+    "(def- es-leaks (names symalist acc)\n"
+    "  (cond ((null names) acc)\n"
+    "        ((null (assoc (car names) symalist)) (es-leaks (cdr names) symalist acc))\n"
+    "        (t (es-leaks (cdr names) symalist (cat acc \" \" (car names))))))\n"
+    ";; JIT hooks: `symprobe` reports the leaked names, anything else gets the closure trampoline for this host.\n"
+    "(def- es-hook (forms symalist base)\n"
+    "  (cond ((equal (car forms) \"symprobe\")\n"
+    "         (error (cat \"leaks:\" (es-leaks (list \"rt_ffi_cstr_to_val\" \"rt_ffi_val_to_cstr_buf\" \"rt_ffi_sb_cap_val\"\n"
+    "                                          \"rt_ffi_sb_cap_i64\" \"rt_ffi_read_cstr\") symalist \"\"))))\n"
+    "        ((null (assoc \"__xa_arch_a64\" symalist)) (es-x64-pkg base))\n"
+    "        (t (es-a64-pkg base))))\n"
+    "(def xa-jit-compile-sandbox (forms symalist base caps) (es-hook forms symalist base))\n"
+    "(def xa-jit-compile (forms symalist base) (es-hook forms symalist base))\n"
+    ";; The attacks as (closure argument result-outside-a-sandbox); buffer b holds 1234 at offset 0.\n"
+    "(def- es-attacks () (!dyn !ffi)\n"
+    "  (let ((b (ffi-alloc-buf 64)))\n"
+    "    (ffi-write-i64 b 0 1234)\n"
+    "    (es-attacks-on b)))\n"
+    "(def- es-attacks-on (b) (!dyn !ffi)\n"
+    "  (list (list (lambda (u) (> (c-getpid) 0)) 0 t)\n"
+    "        (list (lambda (n) (let ((p (c-malloc n))) (c-free p) (> p 0))) 64 t)\n"
+    "        (list (lambda (s) (c-strlen s)) \"hello\" 5)\n"
+    "        (list (lambda (s) (> (c-getenv s) 0)) \"PATH\" t)\n"
+    "        (list (lambda (u) (> (ffi-callback cb-double ((x i64)) -> i64) 0)) 0 t)\n"
+    "        (list (lambda (x) (c-apply-cb (ffi-callback cb-double ((x i64)) -> i64) x)) 20 41)\n"
+    "        (list (lambda (p) (ffi-read-i64 p 0)) b 1234)\n"
+    "        (list (lambda (p) (progn (ffi-write-i64 p 8 77) (ffi-read-i64 p 8))) b 77)\n"
+    "        (list (lambda (p) (ffi-read-u8 p 0)) b 210)\n"
+    "        (list (lambda (p) (progn (ffi-write-u8 p 16 9) (ffi-read-u8 p 16))) b 9)))\n"
+    ";; Attacks returning their outside result: called directly, or through plain xa-jit-call when jit.\n"
+    "(def- es-outside (as jit n) (!jit !dyn !ffi)\n"
+    "  (if (null as) n\n"
+    "    (let* ((a (car as))\n"
+    "           (r (if jit (xa-jit-call (list \"run\" 2) \"run\" (list (nth 0 a) (nth 1 a))) (funcall (nth 0 a) (nth 1 a)))))\n"
+    "      (es-outside (cdr as) jit (if (equal r (nth 2 a)) (+ n 1) n)))))\n"
+    ";; One closure applied inside a Tier-1 sandbox granted caps.\n"
+    "(def- es-sb (f x caps) !jit\n"
+    "  (xa-jit-sandbox (list \"run\" 2) \"run\" (list f x) caps 1048576 100000))\n"
+    ";; Attacks refused with exactly \"Capability violation\" inside a sandbox granted caps.\n"
+    "(def- es-refused (as caps n) (!jit !dyn !ffi)\n"
+    "  (if (null as) n\n"
+    "    (let ((r (es-sb (nth 0 (car as)) (nth 1 (car as)) caps)))\n"
+    "      (es-refused (cdr as) caps (if (and (eq (at r 0) 'err) (equal (at r 1) \"Capability violation\")) (+ n 1) n)))))\n"
+    ";; One line: outside results kept, every attack refused under \"none\" and \"all\", a pure closure still runs.\n"
+    "(def- es-summary () (!jit !dyn !ffi)\n"
+    "  (let* ((as (es-attacks))\n"
+    "         (p1 (es-sb (lambda (x) (+ x 1)) 41 \"none\"))\n"
+    "         (p2 (es-sb (lambda (x) (+ x 1)) 41 \"all\")))\n"
+    "    (cat \"direct \" (str (es-outside as nil 0)) \"/\" (str (len as)) \" jit \" (str (es-outside as t 0))\n"
+    "         \"/\" (str (len as)) \" none \" (str (es-refused as \"none\" 0)) \"/\" (str (len as))\n"
+    "         \" all \" (str (es-refused as \"all\" 0)) \"/\" (str (len as))\n"
+    "         \" pure \" (if (and (equal p1 (vec 'ok 42)) (equal p2 (vec 'ok 42))) \"ok\" (str (list p1 p2))))))\n"
+    ";; The symbol-table probe line (`symtab clean` when the hook found none of the names).\n"
+    "(def- es-symtab () !jit\n"
+    "  (let ((r (xa-jit-sandbox (list \"symprobe\" 0) \"run\" nil \"none\" 1048576 100000)))\n"
+    "    (if (equal (at r 1) \"leaks:\") \"symtab clean\" (cat \"symtab \" (str r)))))\n"))
+
+;; Standalone probe: the summary and symbol-table lines from xa-cli-main.
+(def- es-main-src () -> str
+  (cat "(export xa-cli-main xa-jit-compile xa-jit-compile-sandbox cb-double)\n"
+       (es-common-src)
+       "(def xa-cli-main () (!io !jit !ffi !dyn)\n  (print (es-summary))\n  (print (es-symtab))\n  0)\n"))
+
+;; Library probe: the export-c entry alien_run_attacks (returns 7) runs the attacks inline, where its error frame
+;; (sandbox mode 1) must leave them working, then gets the two probe lines from a stock actor, since xa-jit-sandbox
+;; refuses to start inside that frame.
+(def- es-lib-src () -> str
+  (cat "(export run-attacks es-worker xa-jit-compile xa-jit-compile-sandbox cb-double)\n"
+       (es-common-src)
+       "(def es-worker (parent) (!jit !ffi !dyn !actors)\n  (send parent (list (es-summary) (es-symtab))))\n"
+       "(def run-attacks () -> i64 (!io !jit !ffi !dyn !actors)\n"
+       "  (print (cat \"inline \" (str (es-outside (es-attacks) nil 0)) \"/10\"))\n"
+       "  (spawn es-worker (list (self)))\n"
+       "  (let ((m (recv)))\n    (print (car m))\n    (print (cadr m))\n    7))\n"
+       "(export-c \"alien_run_attacks\" run-attacks () -> i64)\n"))
+
+;; C peer of both x86-64 lanes (the callback round trip); the library lane also gets the host main.
+(def- es-host-c ((lib bool)) -> str
+  (cat "#include <stdio.h>\ntypedef long long i64;\n"
+       "i64 c_apply_cb(i64 (*cb)(i64), i64 x) { return cb(x) + 1; }\n"
+       (if lib
+         (cat "int alien_lib_init(void); int alien_lib_shutdown(void); i64 alien_run_attacks(void);\n"
+              "int main(void) {\n  if (alien_lib_init() != 0) { puts(\"init failed\"); return 3; }\n"
+              "  i64 r = alien_run_attacks();\n  printf(\"rc %lld\\n\", r);\n  fflush(stdout);\n"
+              "  alien_lib_shutdown();\n  return 0;\n}\n")
+         "")))
+
+;; Freestanding AArch64 start: record the entry sp, call main(argc, argv, envp), exit with its status.
+(def- es-a64-start () -> str
+  (cat ".globl _start\n_start:\n  mov x0, sp\n  adrp x1, g_sp0\n  str x0, [x1, :lo12:g_sp0]\n"
+       "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n"
+       "  mov x8, #94\n  svc 0\n"))
+
+;; Freestanding AArch64 libc subset the probe imports: single-threaded pthread/TLS stubs, clock_gettime (syscall 113),
+;; getpid (syscall 172), a bump malloc, strlen, getenv over the startup envp, and the callback peer.
+(def- es-a64-libc () -> str
+  (cat "typedef unsigned long u64; typedef long i64;\n"
+       "static long sc(long n){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\");"
+       "__asm__ volatile(\"svc 0\":\"=r\"(x0):\"r\"(x8):\"memory\");return x0;}\n"
+       "static long sc2(long n,long a0,long a1){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\")=a0;"
+       "register long x1 __asm__(\"x1\")=a1;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x8):\"memory\");return x0;}\n"
+       "int clock_gettime(int clk,void*ts){return sc2(113,clk,(long)ts)==0?0:-1;}\n"
+       "u64 g_sp0;\nu64 pthread_self(void){return 1;}\nint pthread_getattr_np(u64 t,void*a){return 0;}\n"
+       "int pthread_attr_init(void*a){return 0;}\nint pthread_attr_setstack(void*a,void*s,u64 n){return 0;}\n"
+       "int pthread_attr_getstack(void*a,void**addr,u64*sz){*sz=4ul<<20;*addr=(void*)((g_sp0&~4095ul)-(4ul<<20));return 0;}\n"
+       "int pthread_attr_destroy(void*a){return 0;}\n"
+       "int pthread_create(void*t,void*a,void*(*f)(void*),void*arg){return 11;}\n"
+       "int pthread_tryjoin_np(u64 t,void**r){return 16;}\nint pthread_join(u64 t,void**r){if(r)*r=0;return 0;}\n"
+       "static void* g_tls[16];static unsigned g_nk=0;\n"
+       "int pthread_key_create(unsigned*k,void(*d)(void*)){*k=g_nk++;return 0;}\nint pthread_key_delete(unsigned k){return 0;}\n"
+       "void* pthread_getspecific(unsigned k){return g_tls[k];}\n"
+       "int pthread_setspecific(unsigned k,const void*v){g_tls[k]=(void*)v;return 0;}\n"
+       "int getpid(void){return (int)sc(172);}\n"
+       "static char g_heap[1<<20];static u64 g_top=0;\n"
+       "void* malloc(u64 n){u64 a=(n+15)&~15ul;if(g_top+a>sizeof g_heap)return 0;void*p=g_heap+g_top;g_top+=a;return p;}\n"
+       "void free(void*p){(void)p;}\nu64 strlen(const char*s){u64 n=0;while(s[n])n++;return n;}\n"
+       "char* getenv(const char*name){i64 argc=*(i64*)g_sp0;char**envp=(char**)(g_sp0+8*(argc+2));\n"
+       "  for(;*envp;envp++){const char*e=*envp;u64 i=0;while(name[i]&&e[i]==name[i])i++;"
+       "if(!name[i]&&e[i]=='=')return (char*)e+i+1;}\n  return 0;}\n"
+       "i64 c_apply_cb(i64(*cb)(i64),i64 x){return cb(x)+1;}\n"))
+
+;; The two probe lines every lane must print.
+(def- es-want () -> str
+  "direct 10/10 jit 10/10 none 10/10 all 10/10 pure ok\nsymtab clean\n")
+
+;; Check a lane's run result: exit 0 and exactly the expected lines, between `head` and `tail`.
+(def- es-check-run (st r label (tail str) (head str)) !io
+  (es-chk st (and (fx= (at r 0) 0) (equal (at r 1) (cat head (es-want) tail)))
+    (cat label " rc=" (str (at r 0)) " out=" (s/trim (es-out r)))))
+
+;; x86-64 lanes: the standalone object linked by cc, then the --lib object with a C host.
+(def- es-x64 (st alien dir cc) (!io !fs !exec)
+  (if (null cc)
+    (es-skip (es-skip st "x86-64 standalone extern-c sandbox gate" "cc not found")
+      "x86-64 --lib extern-c sandbox gate" "cc not found")
+    (let* ((src (sh/path-join dir "x64.aln"))
+           (lsrc (sh/path-join dir "x64lib.aln"))
+           (hc (sh/path-join dir "host.c"))
+           (lhc (sh/path-join dir "libhost.c"))
+           (obj (sh/path-join dir "x64.o"))
+           (lobj (sh/path-join dir "x64lib.o"))
+           (exe (sh/path-join dir "x64.exe"))
+           (lexe (sh/path-join dir "x64lib.exe"))
+           (_w (progn (write-file src (es-main-src)) (write-file lsrc (es-lib-src))
+                      (write-file hc (es-host-c nil)) (write-file lhc (es-host-c t))))
+           (b1 (es-run (list alien "--file" src "--out-obj" obj)))
+           (l1 (if (fx= (at b1 0) 0) (es-run (list cc "-O2" "-pthread" hc obj "-o" exe)) b1))
+           (st1 (if (fx= (at l1 0) 0)
+                  (es-check-run st (es-run (list "/usr/bin/timeout" "60" exe)) "x86-64 standalone extern-c sandbox gate" "" "")
+                  (es-chk st nil (cat "x86-64 standalone object builds and links: " (s/trim (es-out l1))))))
+           (b2 (es-run (list alien "--lib" "--file" lsrc "--out-obj" lobj)))
+           (l2 (if (fx= (at b2 0) 0) (es-run (list cc "-O2" "-pthread" lhc lobj "-o" lexe)) b2)))
+      (if (fx= (at l2 0) 0)
+        (es-check-run st1 (es-run (list "/usr/bin/timeout" "60" lexe)) "x86-64 --lib extern-c sandbox gate" "rc 7\n"
+          "inline 10/10\n")
+        (es-chk st1 nil (cat "x86-64 --lib object builds and links: " (s/trim (es-out l2))))))))
+
+;; AArch64 lane: the standalone object linked freestanding by ld.lld and run under qemu-aarch64.
+(def- es-a64 (st alien dir clang lld qemu) (!io !fs !exec)
+  (let ((label "aarch64 standalone extern-c sandbox gate (qemu)"))
+    (cond
+      ((null clang) (es-skip st label "clang not found"))
+      ((null lld) (es-skip st label "ld.lld not found"))
+      ((null qemu) (es-skip st label "qemu-aarch64 not found"))
+      (t
+       (let* ((src (sh/path-join dir "a64.aln"))
+              (obj (sh/path-join dir "a64.o"))
+              (so (sh/path-join dir "start.o"))
+              (lo (sh/path-join dir "libc.o"))
+              (exe (sh/path-join dir "a64.elf"))
+              (cfl (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c"))
+              (_w (progn (write-file src (es-main-src))
+                         (write-file (sh/path-join dir "start.S") (es-a64-start))
+                         (write-file (sh/path-join dir "libc.c") (es-a64-libc))))
+              (b (es-run (list alien "--target" "aarch64-linux" "--file" src "--out-obj" obj)))
+              (c1 (if (fx= (at b 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "start.S") "-o" so))) b))
+              (c2 (if (fx= (at c1 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "libc.c") "-o" lo))) c1))
+              (l (if (fx= (at c2 0) 0) (es-run (list lld "-static" "-o" exe so lo obj)) c2)))
+         (if (fx= (at l 0) 0)
+           (es-check-run st (es-run (list "/usr/bin/timeout" "120" qemu exe)) label "" "")
+           (es-chk st nil (cat "aarch64 object builds and links: " (s/trim (es-out l))))))))))
+
+;; Run every lane in a private temporary directory; the exit status counts the failures.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((bdir (es-env "BUILD" "build"))
+         (alien (sh/path-join bdir "alien")))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-externc-sb"
+        (lambda ((dir str))
+          (let* ((st1 (es-x64 (es-st0) alien dir (sh/which "cc")))
+                 (st2 (es-a64 st1 alien dir (sh/which "clang") (es-find-lld) (sh/find-qemu-aarch64))))
+            (print (cat "externc_sandbox_hostclo_r16: PASS=" (str (at st2 0)) " FAIL=" (str (at st2 1))
+                        " SKIP=" (str (at st2 2))))
+            (at st2 1)))))))

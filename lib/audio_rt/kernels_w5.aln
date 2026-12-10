@@ -1,0 +1,135 @@
+;;; audio_rt.kernels_w5 -- Wave 5 canonical Voice II kernels:
+;;;   - `w9-aec`: W9 full-duplex PFDAF acoustic echo canceller (`[capture, far_end, cap_valid]` -> `[speaker, send]`)
+;;;   - `w10b-voice-chain`: W10b 10 ms voice component chain (`W7 VAD + W8 NS + AGC2` at 16/32/48 kHz, taking
+;;;     pinned speech probability on `in 1` and outputting processed audio on `out 0` + VAD decision on `out 1`)
+;;;   - `agc2-standalone`: standalone WebRTC AGC2 component kernel at 16/32/48 kHz
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.1, 10.3, and 12). Pure.
+(module audio_rt.kernels_w5
+  (export
+    agc2-standalone w9-aec w10b-voice-chain)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_vad_resamp :as vr)
+  (import audio_rt.nodes_vad :as nvad)
+  (import audio_rt.nodes_ns_bands :as nsb)
+  (import audio_rt.nodes_ns :as nns)
+  (import audio_rt.nodes_agc :as nagc)
+  (import audio_rt.nodes_aec :as naec)
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar f32 expression.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Standalone WebRTC AGC2 component kernel (`sr` in `{16000, 32000, 48000}`).
+  (def agc2-standalone ((sr i64) (fused bool)) -> sc/Program (nagc/agc2-program sr fused))
+
+  ;; W9 full-duplex PFDAF Acoustic Echo Canceller (`sr` in `{16000, 32000, 48000}`).
+  (def w9-aec ((sr i64) (fused bool)) -> sc/Program (naec/w9-aec-program sr fused))
+
+  ;; W10b (`adsp_w10b_voice_<sr>k`): 10 ms voice component chain (`W7 VAD` + `W8 NS` + `AGC2`).
+  ;; Inputs: `in 0` = audio (`[-1, 1]`), `in 1` = host speech probability (`[0, 1]`).
+  ;; Outputs: `out 0` = noise-suppressed + AGC2 audio, `out 1` = W7 VAD decision (`0.0`/`1.0`).
+  ;; Params: `0` = VAD mode (`0..3`), `1` = NS level (`0..3`).
+  (def w10b-voice-chain ((sr i64) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (blk (case sr (16000 160) (32000 320) (48000 480)
+                      (else (error "audio_rt.kernels_w5: sr must be 16000, 32000, or 48000"))))
+           (nb (fx/ sr 16000))
+           (kname (cat "adsp_w10b_voice_" (str (fx/ sr 1000)) "k"))
+           (mode-e (ir/XCvt (ir/CvtFI32) f32 i32
+                            (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
+                                                               (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 0)) (kf32 0.0))
+                                                               (kf32 0.0))
+                                      (kf32 3.0))))
+           (lvl-e (ir/XCvt (ir/CvtFI32) f32 i32
+                           (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
+                                                              (ir/XGuard f32 (ir/XLoad f32 "g_params" (ir/IConst 1)) (kf32 2.0))
+                                                              (kf32 0.0))
+                                     (kf32 3.0))))
+           (vad-extra
+             (case sr
+               (16000 (list (ir/make-region "vad_in" (ir/EI32) 160 16 (ir/KState) "vc")
+                            (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vc")))
+               (32000 (list (ir/make-region "vad_in" (ir/EI32) 320 16 (ir/KState) "vc")
+                            (ir/make-region "vad_wb" (ir/EI32) 160 16 (ir/KState) "vc")
+                            (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vc")))
+               (else (list (ir/make-region "vad_in" (ir/EI32) 480 16 (ir/KState) "vc")
+                           (ir/make-region "vad_r48_tmp" (ir/EI32) 512 16 (ir/KState) "vc")
+                           (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vc")))))
+           (vad-prep
+             (case sr
+               (16000 (append (vr/emit-float-blk-to-pcm16 160 "vad_in")
+                              (vr/emit-vad-downsample2 "vad_in" "vad_nb" "vad_ds" 0 160)))
+               (32000 (append (vr/emit-float-blk-to-pcm16 320 "vad_in")
+                        (append (vr/emit-vad-downsample2 "vad_in" "vad_wb" "vad_ds" 2 320)
+                                (vr/emit-vad-downsample2 "vad_wb" "vad_nb" "vad_ds" 0 160))))
+               (else (append (vr/emit-float-blk-to-pcm16 480 "vad_in")
+                             (vr/emit-resamp-48-to-8 "vad_in" "vad_nb" "vad_r48" "vad_r48_tmp")))))
+           (ns-in
+             (if (fx= nb 1)
+               (list (ir/SFor "i" 160
+                       (list (ir/SStore f32 "ns_b0" (ir/IVar "i")
+                                        (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
+                                                          (kf32 32768.0)))))))
+               (append
+                 (list (ir/SFor "i" blk
+                         (list (ir/SStore f32 "vc_full" (ir/IVar "i")
+                                          (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
+                                                            (kf32 32768.0)))))))
+                 (if (fx= nb 2)
+                   (nsb/emit-split-analysis-32k "vc_full" "ns_b0" "ns_b1" "qmf_st" "nsb")
+                   (nsb/emit-split-analysis-48k fused "vc_full" "ns_b0" "ns_b1" "ns_b2" "nsb")))))
+           (ns-merge
+             (cond
+               ((fx= nb 1)
+                (list (ir/SFor "i" 160 (list (ir/SStore f32 "vc_full" (ir/IVar "i") (safe-f (ir/XLoad f32 "ns_b0" (ir/IVar "i"))))))))
+               ((fx= nb 2) (nsb/emit-split-synthesis-32k "ns_b0" "ns_b1" "vc_full" "qmf_st" "nsb"))
+               (t (nsb/emit-split-synthesis-48k fused "ns_b0" "ns_b1" "ns_b2" "vc_full" "nsb"))))
+           (blk-body
+             (list
+               ;; Stage 1: W7 VAD (scoped to prevent local collisions across stages)
+               (ir/SFor "svad" 1 (append vad-prep (nvad/emit-vad-8khz-10ms "vad_nb" mode-e)))
+               ;; Stage 2: W8 NS (+ 32k/48k split & merge) -> FloatS16 `vc_full[0..blk-1]`
+               (ir/SFor "sns" 1 (append ns-in (append (nns/emit-ns-analyze-process fused nb lvl-e) ns-merge)))
+               ;; Stage 3: AGC2 on FloatS16 `vc_full[0..blk-1]` using pinned speech prob `XBlockIn 1 0`
+               (ir/SFor "sagc" 1 (nagc/emit-agc2-frame fused sr blk "vc_full" (ir/XBlockIn 1 (ir/IConst 0))))
+               ;; Stage 4: scale back to `[-1, 1]` into `vc_out[0..blk-1]` and reset read cursor
+               (ir/SFor "i" blk
+                 (list (ir/SStore f32 "vc_out" (ir/IVar "i")
+                                  (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "vc_full" (ir/IVar "i"))
+                                                    (kf32 (f64/ 1.0 32768.0)))))))
+               (ir/SStore i32 "agc_i" (ir/IConst 10) (ki32 0))))
+           (fr-body (list
+                      (ir/SLet "ri" i32 (ir/XLoad i32 "agc_i" (ir/IConst 10)))
+                      (ir/SOut 0 (ir/XLoad f32 "vc_out" (ir/IClamp 0 (fx- blk 1) (ir/IVar "ri"))))
+                      (ir/SOut 1 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))
+                                             (kf32 1.0) (kf32 0.0)))
+                      (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)))
+                      (ir/SStore i32 "agc_i" (ir/IConst 10)
+                                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ki32 blk)) (ir/XVar "rn") (ki32 0)))))
+           (consts (append (nvad/vad-const-inits) (append (nns/ns-const-inits sr) (nagc/agc-const-inits))))
+           (resets (append (nvad/vad-resets) (append (nns/ns-resets) (nagc/agc-resets))))
+           (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
+                               (append (nvad/vad-const-regions) (append (nns/ns-const-regions sr) (nagc/agc-const-regions))))
+                         (append (nvad/vad-state-regions "vc")
+                           (append vad-extra
+                             (append (nns/ns-state-regions sr "vc")
+                               (append (nagc/agc-state-regions "vc")
+                                       (list (ir/make-region "vc_full" (ir/EF32) blk 16 (ir/KState) "vc")
+                                             (ir/make-region "vc_out" (ir/EF32) blk 16 (ir/KState) "vc"))))))))
+           (ps (list (sc/make-paramspec 0 "vad_mode" "g_params" 0 0.0 3.0 1.0 t 0.0)
+                     (sc/make-paramspec 1 "ns_level" "g_params" 1 0.0 3.0 2.0 t 0.0)))
+           (st-blk (ir/make-step "vc" (ir/SKBlock blk) 2 0 blk-body))
+           (st-fr (ir/make-step "vc" (ir/SKFrame) 0 2 fr-body))
+           (kern (ir/make-kernel kname blk 2 2 (list sr) 6 8 4 fused 134217728 regs (list st-blk st-fr))))
+      (sc/program-build kern blk ps nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
+                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
+                        resets consts nil))))

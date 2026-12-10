@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC1: a total blanket impl whose return type mentions its open-bound variable resolves from an
+;; unconstrained generic and from a row-polymorphic function.
+(trait (Wrap a b) (wrap ((x a) (y b)) -> (list a)))
+(impl (a) (Wrap a str) (def wrap ((x a) (y str)) -> (list a) (list x x)))
+(def (f a) ((x a)) -> (list a) (wrap x "s"))
+(def (g r) ((x (record (:k i64) &open r))) -> i64 (len (wrap x "t")))
+(def main () -> (list i64) (cons (g (map ':k 1 ':z 2)) (f 4)))

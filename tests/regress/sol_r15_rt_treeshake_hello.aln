@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+
+;; A program with no optional runtime features still uses the ordinary static CLI entry point.
+(def main () -> i64 42)

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; CRITICAL-1: effectful closure leaked via effect-polymorphic callback sets has-ee and blocks pmap dynamic call.
+(def (id-eff a !e) ((f (fn () a !e))) -> a !e
+  (f))
+
+(def leak () -> (fn () i64) (!io !dyn)
+  (id-eff (lambda () (lambda () (print "ESCAPE") 123))))
+
+(def main () -> (list i64) (!io !actors !dyn)
+  (let ((g (leak)))
+    (pmap (lambda (x) (g)) '(1 2))))

@@ -1,0 +1,33 @@
+;;; lib/acr_linear.aln -- Linear (ownership-moving) packed-vector receive for ACR actors
+;;; Under --acr, (send pid v) with a uniquely owned !i64-vec / !f64-vec v of >= 64 KiB moves the vector's pages
+;;; to the receiver in O(1) (src/xa_acr_runtime.aln rt_acr_send_move). The receivers here hand the next message
+;;; back as a fresh !i64-vec / !f64-vec, so a receiver can update it in place and move it on again.
+;;; Usage:
+;;;   (import acr_linear :as lin)
+;;;   (let (((v !i64-vec) (lin/recv-i64-vec 5000))) ... (send peer v))
+;;;   Compile with: alien --acr --lib-dir lib --file app.aln ...
+
+(module acr_linear
+  (export recv-i64-vec recv-f64-vec)
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_recv_i64_vec) timeout-ms).
+  ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_recv_i64_vec ((timeout-ms i64)) -> !i64-vec !actors
+    (let ((_s (self)))
+      (i64-vec-make (if (pidp _s) 0 1) timeout-ms)))
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_recv_f64_vec) timeout-ms).
+  ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_recv_f64_vec ((timeout-ms i64)) -> !f64-vec !actors
+    (let ((_s (self)))
+      (f64-vec-from-list (if (pidp _s) nil (list (f64 timeout-ms))))))
+
+  ;; Receive the next message as a uniquely owned i64-vec (timeout-ms < 0 waits forever). A timeout or a message
+  ;; that is not an i64-vec raises an error, which crashes the receiving actor like any uncaught error.
+  (def recv-i64-vec ((timeout-ms i64)) -> !i64-vec !actors
+    (__acr_rt_recv_i64_vec timeout-ms))
+
+  ;; Receive the next message as a uniquely owned f64-vec (timeout-ms < 0 waits forever). A timeout or a message
+  ;; that is not an f64-vec raises an error, which crashes the receiving actor like any uncaught error.
+  (def recv-f64-vec ((timeout-ms i64)) -> !f64-vec !actors
+    (__acr_rt_recv_f64_vec timeout-ms)))

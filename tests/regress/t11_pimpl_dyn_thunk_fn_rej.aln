@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k
+;; Two pack-dyn receivers whose instance names meet must not share one thunk: `(fn (bool) list)` spells its parameter
+;; list `(bool)` by its printed form, which a struct named `|(bool)|` also reads as, so both receivers below name
+;; `t3_fn_z28boolz29_list_list_bool`. The thunk table keeps the receiver each thunk was built for and rejects the
+;; second one instead of calling the `bool` impl on a `(list (list bool))` field. alien-eval generates no names and
+;; runs the program, so the case lists the compiled modes only.
+(struct |(bool)| (v i64))
+(struct (T3 a b c) (f1 a) (f2 b) (f3 c))
+(trait (S a) (s ((x a)) -> i64))
+(trait (W a) (w ((x a)) -> i64))
+(impl (S bool) (def s ((x bool)) -> i64 111))
+(impl (a) (S (list a)) (def s ((xs (list a))) -> i64 222))
+(impl (a b (c S)) (W (T3 a b c)) (def w ((x (T3 a b c))) -> i64 (s (t3-f3 x))))
+(def via ((d (dyn W))) -> i64 (w d))
+(def main ()
+  (let* (((f (fn (bool) list)) (lambda ((x bool)) -> list nil))
+         ((l list) nil)
+         ((g fn) (lambda ((x i64)) -> i64 x))
+         ((q |(bool)|) (|make-(bool)| 1))
+         ((t1 (T3 (fn (bool) list) list bool)) (make-t3 f l t))
+         ((t2 (T3 fn |(bool)| (list (list bool)))) (make-t3 g q (list (list t)))))
+    (list (via (pack-dyn W t1)) (via (pack-dyn W t2)))))

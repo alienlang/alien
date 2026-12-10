@@ -1,0 +1,137 @@
+;;; pdf scale and throughput gates (-O2, --caps io): writes a 200-page report (headings, wrapped paragraphs,
+;;; tables, charts, FlateDecode) and reads back every page's text, opens a 2,000-page document, a 200,000-object
+;;; cross-reference table and a 120,000-operator content stream, decodes a 16 MiB stream, rejects a 10,000-deep page
+;;; tree, reads a 20,000-item outline chain, wraps 20,000 hard lines and refuses 66 MiB of page content, each within
+;;; a wall-clock budget sized for loaded hosts.
+;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/pdf_scale_test.aln --run main
+(import pdf :as pdf)
+(import pdf_obj :as po)
+(import pdf_read :as rd)
+(import pdf_text :as tx)
+(import pdf_write :as pw)
+(import pdf_layout :as pl)
+(import pdf_filter :as pf)
+(import result :as r)
+
+;; Repeats s n times by doubling.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; A paragraph of report text.
+(def- para ((i i64)) -> str
+  (cat "Section " (str i) " summarizes quarterly revenue, capacity and latency across regions. " (rep "Growth remained steady while storage costs declined. " 9)))
+
+;; Table rows.
+(def- rows ((i i64) (k i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx<= k 0) acc (rows i (fx- k 1) (cons (list (cat "Region " (str k)) (str (fx* k i)) (cat (str (fx+ (fx* k 1000) i)) ".00") "notes on capacity") acc))))
+
+;; One report page.
+(def- page ((i i64) (w pw/Writer)) -> pw/Writer
+  (let ((w1 (->> w (pl/new-page) (pl/heading (cat "Section " (str i)) 1) (pl/paragraph (para i) (pl/default-para)) (pl/paragraph (para (fx+ i 1)) (pl/default-para))
+                 (pl/table (list (pl/make-column "Region" 120.0 'left) (pl/make-column "Units" 60.0 'right) (pl/make-column "Revenue" 80.0 'right)
+                                 (pl/make-column "Notes" 208.0 'left))
+                           (rows i 8 nil) (pl/default-table)))))
+    (pl/bar-chart 100.0 (f64- (pw/writer-y w1) 190.0) 380.0 150.0 "Units" (list 3.0 7.0 4.0 9.0 2.0 6.0) (list "a" "b" "c" "d" "e" "f") w1)))
+
+;; n report pages.
+(def- pages ((i i64) (n i64) (w pw/Writer)) -> pw/Writer (if (fx>= i n) w (pages (fx+ i 1) n (page i w))))
+
+;; Milliseconds since t0.
+(def- ms ((t0 i64)) -> i64 !io (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; A one-object-per-page document with n pages under one page-tree node (no content).
+(def- many-pages ((n i64)) -> str
+  (let* ((kids (string-join (kid-refs 3 n nil) " "))
+         (objs (append (list (cat "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n") (cat "2 0 obj\n<< /Type /Pages /Kids [" kids "] /Count " (str n) " /MediaBox [0 0 100 100] >>\nendobj\n"))
+                       (page-objs 3 n nil))))
+    (assemble objs)))
+
+;; "k 0 R" references.
+(def- kid-refs ((k i64) (n i64) (acc (list str))) -> (list str) (if (fx>= (fx- k 3) n) (reverse acc) (kid-refs (fx+ k 1) n (cons (cat (str k) " 0 R") acc))))
+
+;; Page objects.
+(def- page-objs ((k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= (fx- k 3) n) (reverse acc) (page-objs (fx+ k 1) n (cons (cat (str k) " 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n") acc))))
+
+;; Builds a file from consecutive objects 1..n with a classic xref table.
+(def- assemble ((objs (list str))) -> str
+  (let* ((head "%PDF-1.7\n") (body (bytes-concat objs)) (n (fx+ (length objs) 1)))
+    (cat head body "xref\n0 " (str n) "\n0000000000 65535 f\r\n" (bytes-concat (rows-of objs (len head) nil)) "trailer\n<< /Size " (str n)
+         " /Root 1 0 R >>\nstartxref\n" (str (fx+ (len head) (len body))) "\n%%EOF\n")))
+
+;; Xref rows.
+(def- rows-of ((xs (list str)) (pos i64) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (rows-of (cdr xs) (fx+ pos (len (car xs))) (cons (cat (sub (str (fx+ pos 10000000000)) 1 11) " 00000 n\r\n") acc))))
+
+;; A document with n extra small objects (integers) besides one empty page.
+(def- many-objects ((n i64)) -> str
+  (assemble (append (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                          "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n")
+                    (int-objs 4 n nil))))
+
+;; "k 0 obj k endobj" objects.
+(def- int-objs ((k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= (fx- k 4) n) (reverse acc) (int-objs (fx+ k 1) n (cons (cat (str k) " 0 obj\n" (str k) "\nendobj\n") acc))))
+
+;; A one-page document whose content is the given stream data (Helvetica as F1).
+(def- with-content ((content str)) -> str
+  (assemble (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                  "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+                  (cat "4 0 obj\n<< /Length " (str (len content)) " >>\nstream\n" content "\nendstream\nendobj\n")
+                  "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")))
+
+;; A page tree that nests depth single-kid nodes.
+(def- deep-tree ((depth i64)) -> str
+  (assemble (append (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n") (deep-objs 2 depth nil))))
+
+;; Nodes 2..depth+1, each the only kid of the previous.
+(def- deep-objs ((k i64) (depth i64) (acc (list str))) -> (list str)
+  (if (fx> k (fx+ depth 1)) (reverse (cons (cat (str k) " 0 obj\n<< /Type /Page >>\nendobj\n") acc))
+    (deep-objs (fx+ k 1) depth (cons (cat (str k) " 0 obj\n<< /Type /Pages /Kids [" (str (fx+ k 1)) " 0 R] /Count 1 >>\nendobj\n") acc))))
+
+;; A document with an n-item outline chain (items 4..n+3) on one page.
+(def- outline-chain ((n i64)) -> str
+  (assemble (append (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>\nendobj\n" "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+                          (cat "3 0 obj\n<< /Type /Outlines /First 4 0 R /Count " (str n) " >>\nendobj\n"))
+                    (outline-items 4 n nil))))
+
+;; Outline items, each linking to the next.
+(def- outline-items ((k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= (fx- k 4) n) (reverse acc)
+    (outline-items (fx+ k 1) n (cons (cat (str k) " 0 obj\n<< /Title (i) /Parent 3 0 R" (if (fx< (fx- k 3) n) (cat " /Next " (str (fx+ k 1)) " 0 R") "") " >>\nendobj\n") acc))))
+
+;; Number of outline items, or -1.
+(def- count-outlines ((s str)) -> i64
+  (match (rd/open s) ((r/Ok d) (match (rd/pages d) ((r/Ok ps) (length (rd/outlines d ps))) ((r/Err _) -1))) ((r/Err _) -1)))
+
+;; Three content streams of 22 MiB each (66 MiB in all, past the 64 MiB string cap): page text must fail cleanly.
+(def- big-contents () -> str
+  (let ((z (pf/flate-encode (rep "0" 23068672) 1)))
+    (assemble (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                    "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents [4 0 R 4 0 R 4 0 R] >>\nendobj\n"
+                    (cat "4 0 obj\n<< /Length " (str (len z)) " /Filter /FlateDecode >>\nstream\n" z "\nendstream\nendobj\n")))))
+
+;; Opens and counts pages, or -1.
+(def- count-pages ((s str)) -> i64 (match (rd/open s) ((r/Ok d) (match (rd/page-count d) ((r/Ok n) n) ((r/Err _) -1))) ((r/Err _) -1)))
+
+;; Runs every gate and reports timings.
+(def main () -> str !io
+  (let* ((t0 (sys-time-ns)) (bytes (match (pw/render (pages 0 200 (pw/new-writer))) ((r/Ok b) b) ((r/Err e) e))) (wms (ms t0))
+         (t1 (sys-time-ns)) (txt (match (pdf/document-text bytes) ((r/Ok xs) xs) ((r/Err _) nil))) (rms (ms t1))
+         (mp (many-pages 2000)) (t2 (sys-time-ns)) (np (count-pages mp)) (pms (ms t2))
+         (mo (many-objects 200000)) (t3 (sys-time-ns)) (no (count-pages mo)) (oms (ms t3))
+         (ops (with-content (rep "BT /F1 9 Tf 10 10 Td (abc) Tj ET q 1 0 0 1 1 1 cm Q " 20000))) (t4 (sys-time-ns))
+         (otext (match (pdf/document-text ops) ((r/Ok xs) (len (car xs))) ((r/Err _) -1))) (xms (ms t4))
+         (big (pf/flate-encode (rep "0123456789abcdef" 1048576) 1)) (t5 (sys-time-ns))
+         (blen (match (pf/decode-chain big (list (cons "FlateDecode" (po/PNull))) 33554432) ((r/Ok b) (len b)) ((r/Err _) -1))) (bms (ms t5))
+         (dt (deep-tree 10000)) (t6 (sys-time-ns))
+         (derr (match (rd/open dt) ((r/Ok d) (match (rd/pages d) ((r/Ok _) "OK") ((r/Err e) e))) ((r/Err e) e))) (dms (ms t6))
+         (oc (outline-chain 20000)) (t7 (sys-time-ns)) (noc (count-outlines oc)) (ocms (ms t7))
+         (nl (rep "a\n" 20000)) (t8 (sys-time-ns)) (nlines (length (pl/wrap-lines (pw/font-width-table 4 (pw/new-writer)) 10.0 100.0 nl))) (nlms (ms t8))
+         (bc (big-contents)) (t9 (sys-time-ns)) (bcerr (match (pdf/document-text bc) ((r/Ok _) "OK") ((r/Err e) e))) (bcms (ms t9))
+         (ok (and (fx= (length txt) 200) (fx< wms 2000) (fx< rms 2000) (fx= np 2000) (fx< pms 1000) (fx= no 1) (fx< oms 3000)
+                  (fx= otext 60000) (fx< xms 2000) (fx= blen 16777216) (fx< bms 1500) (equal derr "pdf: page tree too deep") (fx< dms 500)
+                  (fx= noc 20000) (fx< ocms 1000) (fx= nlines 20001) (fx< nlms 300) (equal bcerr "pdf: decoded content exceeds limit") (fx< bcms 3000))))
+    (cat (if ok "PDF_SCALE_OK" "FAIL: pdf scale") " write200=" (str wms) "ms bytes=" (str (len bytes)) " read200=" (str rms) "ms pages2000=" (str pms)
+         "ms objects200k=" (str oms) "ms ops120k=" (str xms) "ms inflate16MiB=" (str bms) "ms deep10k=" (str dms) "ms(" derr ") outline20k=" (str ocms)
+         "ms(" (str noc) ") newlines20k=" (str nlms) "ms(" (str nlines) ") contents66MiB=" (str bcms) "ms(" bcerr ")")))

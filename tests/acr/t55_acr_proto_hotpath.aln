@@ -1,0 +1,234 @@
+;;; Loopback correctness and throughput for production ACR protocol and state hot paths.
+;;; Timings are informational, with no host-dependent pass thresholds.
+
+(import acr_ws :as ws)
+(import acr_h2 :as h2)
+(import acr_ets :as ets)
+
+;; Fail at the first incorrect round trip, rather than timing a failed fast path.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t55 protocol hot path: " label))))
+
+;; Print an integer rate using the same elapsed-time clock for every workload.
+(def- report ((label str) (units i64) (scale i64) (start i64)) -> bool !io
+  (let* ((elapsed (fx- (sys-time-ns) start))
+         (ns (if (fx> elapsed 0) elapsed 1)))
+    (print (cat label ": " (str (fx/ (fx* units scale) ns))))
+    t))
+
+;; Build a 64 KiB binary payload with every byte value, including NUL and high-bit bytes.
+(def- binary64k ((i i64) (chunks (list str))) -> str
+  (if (fx= i 16384)
+    (bytes-concat chunks)
+    (let* ((b (fxand (fx* i 4) 255))
+           (word (fxor b (fxor (fxshl (fx+ b 1) 8)
+                            (fxor (fxshl (fx+ b 2) 16) (fxshl (fx+ b 3) 24))))))
+      (binary64k (fx+ i 1) (cons (bytes-u32 word) chunks)))))
+
+;; Echo binary frames until the client closes; reject unexpected messages.
+(def- echo-ws ((conn ws/WsConn)) -> bool !actors
+  (let ((msg (ws/acr-ws-recv-timeout conn 10000)))
+    (cond
+      ((null msg) nil)
+      ((eq (ws/wsmessage-kind msg) 'close) t)
+      (t
+       (check "WS server saw binary" (eq (ws/wsmessage-kind msg) 'binary))
+       (check "WS echo sent" (ws/acr-ws-send-binary conn (ws/wsmessage-data msg)))
+       (echo-ws conn)))))
+
+;; Exercise client masking and server unmasking with exact payload checks on each echo.
+(def- ws-rounds ((conn ws/WsConn) (payload str) (n i64)) -> bool !actors
+  (if (fx= n 0)
+    t
+    (progn
+      (check "WS send" (ws/acr-ws-send-binary conn payload))
+      (let ((msg (ws/acr-ws-recv-timeout conn 10000)))
+        (check "WS binary echo matches"
+          (and (not (null msg)) (eq (ws/wsmessage-kind msg) 'binary)
+               (equal (ws/wsmessage-data msg) payload))))
+      (ws-rounds conn payload (fx- n 1)))))
+
+;; Include every byte-tail length as well as repeated full 64 KiB masked frames.
+(def- test-ws () -> bool (!io !fs-ro !actors !dyn)
+  (let ((server (ws/acr-ws-serve 0 echo-ws)))
+    (if (null server)
+      (check "WS server started" nil)
+      (let ((client (ws/acr-ws-connect "127.0.0.1" (ws/acr-ws-port server) "/bench")))
+        (if (null client)
+          (check "WS connected" nil)
+          (let ((payload (binary64k 0 nil)))
+            (ws-rounds client "" 1)
+            (ws-rounds client (sub payload 0 65535) 1)
+            (ws-rounds client (cat payload "a") 1)
+            (ws-rounds client (cat payload "ab") 1)
+            (ws-rounds client (cat payload "abc") 1)
+            (ws-rounds client (cat payload "abcd") 1)
+            (ws-rounds client (cat payload "abcde") 1)
+            (ws-rounds client (cat payload "abcdef") 1)
+            (let ((start (sys-time-ns)))
+              (ws-rounds client payload 64)
+              (report "WS masked 64 KiB round trips, payload MB/s" (fx* 64 65536) 1000 start))
+            (check "WS client closes" (ws/acr-ws-close client 1000 ""))
+            (check "WS server stops" (ws/acr-ws-stop server))))))))
+
+;; Exercise static and Huffman literals on the first block, then index the same dynamic entry.
+(def- hpack-rounds ((enc h2/HpackCtx) (dec h2/HpackCtx) (headers (list (pair str str))) (n i64)) -> bool
+  (if (fx= n 0)
+    t
+    (let* ((literal (h2/acr-h2-hpack-encode enc headers t))
+           (indexed (h2/acr-h2-hpack-encode (cdr literal) headers t)))
+      (check "HPACK static then three-byte indexed block"
+        (and (fx= (byte (car literal) 0) 130) (fx= (len (car indexed)) 3)
+             (fx= (byte (car indexed) 2) 190)
+             (fx>= (byte (car literal) 3) 128)))
+      (match (h2/acr-h2-hpack-decode dec (car literal))
+        ((h2/HpackOk fields dec1)
+         (check "HPACK Huffman literal fields" (equal fields headers))
+         (match (h2/acr-h2-hpack-decode dec1 (car indexed))
+           ((h2/HpackOk again _) (check "HPACK dynamic fields" (equal again headers)))
+           (_ (check "HPACK dynamic decode" nil))))
+        (_ (check "HPACK literal decode" nil)))
+      (hpack-rounds enc dec headers (fx- n 1)))))
+
+;; Respond with the request path to verify that multiplexed responses are routed correctly.
+(def- h2-echo ((req h2/H2ReqMap)) -> h2/H2RespMap
+  (h2/acr-h2-response 200 (map "content-type" "text/plain") (h2/acr-h2-req-path req)))
+
+;; Submit a burst before awaiting any responses on the shared connection.
+(def- h2-launch ((client h2/H2Client) (n i64) (acc (list h2/H2StreamHandle))) -> (list h2/H2StreamHandle) !actors
+  (if (fx= n 0)
+    acc
+    (h2-launch client (fx- n 1)
+      (cons (h2/acr-h2-request-async client "GET" (cat "/bench/" (str n)) (map) "") acc))))
+
+;; Check the body associated with every stream handle in the burst.
+(def- h2-drain ((handles (list h2/H2StreamHandle)) (i i64)) -> bool !actors
+  (if (null handles)
+    t
+    (match (h2/acr-h2-await (car handles) 10000)
+      ((h2/H2Ok status _ body _ _)
+       (check "H2 stream reply" (and (fx= status 200) (equal body (cat "/bench/" (str i)))))
+       (h2-drain (cdr handles) (fx+ i 1)))
+      (_ (check "H2 stream completed" nil)))))
+
+;; Cycle bursts of 16 in-flight streams on one connection.
+(def- h2-bursts ((client h2/H2Client) (n i64)) -> bool !actors
+  (if (fx= n 0)
+    t
+    (progn
+      (h2-drain (h2-launch client 16 nil) 1)
+      (h2-bursts client (fx- n 1)))))
+
+;; Time independent HPACK blocks and multiplexed live requests separately.
+(def- test-h2 () -> bool (!io !actors !dyn)
+  ;; Two 13-bit NULs and a 5-bit '0' leave 31 pending bits before the 30-bit LF.
+  (let ((full-word (cat (bytes-byte 0) (bytes-byte 0) "0\n")))
+    (check "HPACK 61-bit accumulator round trip"
+      (equal (h2/acr-h2-huffman-decode (h2/acr-h2-huffman-encode full-word)) full-word)))
+  (let* ((enc (h2/acr-h2-hpack-new 4096))
+         (dec (h2/acr-h2-hpack-new 4096))
+         (headers (list (cons ":method" "GET") (cons ":path" "/") (cons "x-example" "www.example.com")))
+         (start (sys-time-ns)))
+    (hpack-rounds enc dec headers 2000)
+    (report "HPACK block round trips/s" 4000 1000000000 start))
+  (let ((server (h2/acr-h2-serve 0 h2-echo)))
+    (if (null server)
+      (check "H2 server started" nil)
+      (let ((client (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port server))))
+        (if (null client)
+          (check "H2 connected" nil)
+          (let ((start (sys-time-ns)))
+            (h2-bursts client 24)
+            (report "H2 multiplexed streams/s" (fx* 24 16) 1000000000 start)
+            (check "H2 client closes" (h2/acr-h2-close client))
+            (check "H2 server stops" (h2/acr-h2-stop server))))))))
+
+;; Distinguish completion reports from the synchronous ETS reply protocol.
+(data EtsBenchMsg (EtsBenchDone (ok bool)))
+
+;; Build 64 keys per worker and vary the value each round to detect stale reads.
+(def- ets-entries ((worker i64) (round i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx= n 0)
+    acc
+    (ets-entries worker round (fx- n 1)
+      (cons (cons (cat (str worker) "/" (str n)) (str round)) acc))))
+
+;; Check batch size and values, not just whether the actor returned a reply.
+(def- batch-equal ((values (map str str)) (entries (list (pair str str)))) -> bool
+  (if (null entries)
+    t
+    (and (equal (get-or values (car (car entries)) nil) (cdr (car entries)))
+         (batch-equal values (cdr entries)))))
+
+;; Run the same writes and reads with one round trip per key as the comparison baseline.
+(def- scalar-round ((tbl ets/EtsTable) (entries (list (pair str str)))) -> bool (!io !actors)
+  (if (null entries)
+    t
+    (let ((entry (car entries)))
+      (and (ets/ets-put tbl (car entry) (cdr entry))
+           (equal (ets/ets-get tbl (car entry)) (cdr entry))
+           (scalar-round tbl (cdr entries))))))
+
+;; Extract the batch's keys without a dynamic call per entry.
+(def- ets-entry-keys ((entries (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null entries)
+    acc
+    (ets-entry-keys (cdr entries) (cons (car (car entries)) acc))))
+
+;; Run one write and one read per occupied shard while other clients do the same.
+(def- ets-rounds ((tbl ets/EtsTable) (worker i64) (n i64) (batch bool)) -> bool (!io !actors)
+  (if (fx= n 0)
+    t
+    (let ((entries (ets-entries worker n 64 nil)))
+      (and
+        (if batch
+          (and (ets/ets-put-many tbl entries)
+               (let ((found (ets/ets-get-many tbl (ets-entry-keys entries nil))))
+                 (and (not (null found)) (fx= (len found) 64) (batch-equal found entries))))
+          (scalar-round tbl entries))
+        (ets-rounds tbl worker (fx- n 1) batch)))))
+
+;; Launch one workload per client; disjoint keys allow deterministic value checks.
+(def- ets-launch ((tbl ets/EtsTable) (parent (pid EtsBenchMsg)) (n i64) (batch bool)) -> bool (!io !actors)
+  (if (fx= n 0)
+    t
+    (progn
+      (spawn (lambda () (send parent (EtsBenchDone (ets-rounds tbl n 32 batch)))) nil)
+      (ets-launch tbl parent (fx- n 1) batch))))
+
+;; Require every concurrent client to finish successfully before reporting throughput.
+(def- ets-await ((n i64)) -> bool !actors
+  (if (fx= n 0)
+    t
+    (recv-match
+      ((EtsBenchDone ok)
+       (check "ETS concurrent result" ok)
+       (ets-await (fx- n 1)))
+      ((:after 20000) (check "ETS completion" nil)))))
+
+;; Verify batch edge cases and time four concurrent clients against four shards.
+(def- test-ets () -> bool (!io !actors)
+  (let ((tbl (ets/ets-new 4)))
+    (check "ETS empty put" (ets/ets-put-many tbl nil))
+    (check "ETS empty get" (equal (ets/ets-get-many tbl nil) (map)))
+    (check "ETS duplicate put" (ets/ets-put-many tbl (list (cons "dup" "old") (cons "dup" "new"))))
+    (check "ETS duplicate get and missing key"
+      (equal (ets/ets-get-many tbl (list "dup" "missing" "dup")) (map "dup" "new")))
+    (let ((start (sys-time-ns)))
+      (ets-launch tbl (self) 4 nil)
+      (ets-await 4)
+      (report "ETS scalar key ops/s" 16384 1000000000 start))
+    (let ((start (sys-time-ns)))
+      (ets-launch tbl (self) 4 t)
+      (ets-await 4)
+      (report "ETS batched key ops/s" 16384 1000000000 start))
+    (check "ETS final size" (fx= (ets/ets-size tbl) 257))
+    (check "ETS delete table" (ets/ets-delete-table tbl))))
+
+;; Run the independent protocol and ETS workloads under the same worker/GC settings.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (test-ws)
+  (test-h2)
+  (test-ets)
+  (print "PASS t55_acr_proto_hotpath")
+  0)

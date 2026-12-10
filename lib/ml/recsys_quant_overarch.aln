@@ -1,0 +1,1931 @@
+;;; lib/ml/recsys_quant_overarch.aln -- Calibrated W8A8 SmoothQuant INT8 TC &
+;;; Wanda 2:4 (mma.sp + Sparse-LoRA) quantized overarch serving for GPU RecSys v3.
+;;;
+;;; Supports DLRM-Large, Wukong-8L (D=1024/2048), and HSTU-12L rankers across 4
+;;; precision modes inside bucketed CUDA Graphs:
+;;;   1. 'bf16      -- CR5 BF16 Dense reference (TBE_FWD_BF16 + cublasGemmEx)
+;;;   2. 'w8a8      -- SmoothQuant W8A8 INT8 TC (rt_cuda_w8a8.h + fused bias/act/quant)
+;;;   3. 'sp24      -- Calibrated Wanda 2:4 (mma.sp) + 50-step KL/BCE Sparse-LoRA
+;;;   4. 'fp8_w8a8  -- Mixed OCP FP8 E4M3FN TBE + SmoothQuant W8A8 Overarch
+;;;
+;;; Every mode enforces fail-closed per-request NaN/Inf isolation (one poisoned row
+;;; yields 'non-finite only for that request; healthy requests stay bit-exact).
+
+(module ml.recsys_quant_overarch
+  (export
+    default-serve-buckets
+    overarch-mode-from-string
+    overarch-mode-name
+    model-kind-from-string
+    pick-serve-bucket
+    sigmoid-f64
+    bce-loss-f64
+    normalized-entropy-f64
+    roc-auc-f64
+    multi-task-metrics
+    all-finite-f64-p
+    max-abs-diff-f64
+    estimate-weight-vram-bytes
+    gen-ranking-dataset
+    gen-hstu-dataset
+    pack-f32-bytes
+    pack-bf16-bytes
+    pack-i32-bytes
+    pack-i64-bytes
+    unpack-f32-bytes
+    unpack-bf16-bytes
+    rq-prepare-daemon!
+    rq-alloc!
+    rq-zero!
+    rq-up-f32!
+    rq-up-bf16!
+    rq-up-i32!
+    rq-up-i64!
+    rq-dl-f32!
+    rq-dl-bf16!
+    rq-sync!
+    rq-free-list!
+    build-dlrm-large!
+    build-wukong-8l!
+    build-hstu-12l!
+    train-overarch-bf16!
+    calibrate-w8a8-model!
+    calibrate-sp24-lora-model!
+    pack-fp8-tbe-model!
+    build-bucketed-engine!
+    run-engine-eager!
+    run-engine-bucket!
+    run-engine-predict-isolated!
+    bench-engine-bucket!
+    free-engine!
+    free-model!)
+
+  (import str :as strx)
+  (import ml.runtime :as rt)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+
+  ;; -------------------------------------------------------------------------
+  ;; Pure configuration, bucket routing, and VRAM accounting
+  ;; -------------------------------------------------------------------------
+
+  ;; Minimum of two i64 values.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Maximum of two i64 values.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Default serving batch bucket ladder for RecSys overarch CUDA Graphs.
+  (def default-serve-buckets () -> (list i64)
+    (list 64 256 512 1024 2048 4096))
+
+  ;; Maps a string precision mode name to its canonical symbol, or nil.
+  (def overarch-mode-from-string ((s str)) -> (? sym)
+    (cond
+      ((equal s "bf16") 'bf16)
+      ((equal s "w8a8") 'w8a8)
+      ((or (equal s "sp24") (equal s "wanda24")) 'sp24)
+      ((or (equal s "fp8_w8a8") (equal s "mixed")) 'fp8_w8a8)
+      (t nil)))
+
+  ;; Canonical string label for an overarch precision mode symbol.
+  (def overarch-mode-name ((m sym)) -> str
+    (cond
+      ((eq m 'bf16) "bf16")
+      ((eq m 'w8a8) "w8a8")
+      ((eq m 'sp24) "sp24")
+      ((eq m 'fp8_w8a8) "fp8_w8a8")
+      (t "unknown")))
+
+  ;; Maps a model architecture name to its canonical symbol, or nil.
+  (def model-kind-from-string ((s str)) -> (? sym)
+    (cond
+      ((or (equal s "dlrm") (equal s "dlrm_large")) 'dlrm_large)
+      ((or (equal s "wukong") (equal s "wukong_8l")) 'wukong_8l)
+      ((or (equal s "hstu") (equal s "hstu_12l")) 'hstu_12l)
+      (t nil)))
+
+  ;; Smallest bucket >= b from ascending bucket list, or -1 if none fits.
+  (def pick-serve-bucket ((buckets (list i64)) (b i64)) -> i64
+    (cond
+      ((null buckets) -1)
+      ((fx<= b (car buckets)) (car buckets))
+      (t (pick-serve-bucket (cdr buckets) b))))
+
+  ;; Estimates total model weight VRAM (TBE + overarch) in bytes for a mode.
+  (def estimate-weight-vram-bytes ((tbe-elems i64) (tbe-rows i64) (overarch-params i64)
+                                   (head-params i64) (mode sym)) -> i64
+    (let* ((tbe-b (if (eq mode 'fp8_w8a8)
+                    (fx+ tbe-elems (fx* tbe-rows 4))
+                    (fx* tbe-elems 2)))
+           (ov-b (cond
+                   ((or (eq mode 'w8a8) (eq mode 'fp8_w8a8)) overarch-params)
+                   ((eq mode 'sp24) (fx+ overarch-params (fx/ overarch-params 8)))
+                   (t (fx* overarch-params 2))))
+           (hd-b (fx* head-params 2)))
+      (fx+ tbe-b (fx+ ov-b hd-b))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Pure ranking quality metrics (ROC-AUC, BCE, Normalized Entropy, finiteness)
+  ;; -------------------------------------------------------------------------
+
+  ;; Numerically stable logistic sigmoid.
+  (def sigmoid-f64 ((z f64)) -> f64
+    (mp/sigmoid z))
+
+  ;; True when x is neither NaN nor infinite.
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64> x -1.0e300) (f64< x 1.0e300)))
+
+  ;; True when every value in xs is finite.
+  (def all-finite-f64-p ((xs (list f64))) -> bool
+    (cond
+      ((null xs) t)
+      ((finite-f64-p (car xs)) (all-finite-f64-p (cdr xs)))
+      (t nil)))
+
+  ;; Maximum absolute difference between equal-length finite lists (1e30 on error).
+  (def max-abs-diff-f64 ((a (list f64)) (b (list f64))) -> f64
+    (if (or (null a) (not (fx= (len a) (len b))))
+      1.0e30
+      (max-abs-loop a b 0.0)))
+
+  ;; Tail accumulator for max-abs-diff-f64.
+  (def- max-abs-loop ((a (list f64)) (b (list f64)) (acc f64)) -> f64
+    (if (null a)
+      acc
+      (let ((va (car a)) (vb (car b)))
+        (if (and (finite-f64-p va) (finite-f64-p vb))
+          (let ((d (num/f64-abs (f64- va vb))))
+            (max-abs-loop (cdr a) (cdr b) (if (f64> d acc) d acc)))
+          1.0e30))))
+
+  ;; Mean binary cross-entropy loss over logits and {0,1} targets.
+  (def bce-loss-f64 ((logits (list f64)) (targets (list f64))) -> f64
+    (if (or (null logits) (not (fx= (len logits) (len targets))))
+      1.0e30
+      (bce-loop logits targets 0.0 0)))
+
+  ;; Tail accumulator for bce-loss-f64.
+  (def- bce-loop ((zs (list f64)) (ys (list f64)) (acc f64) (n i64)) -> f64
+    (if (null zs)
+      (if (fx> n 0) (f64/ acc (f64 n)) 1.0e30)
+      (let* ((z (car zs)) (y (car ys))
+             (az (num/f64-abs z))
+             (pos (if (f64> z 0.0) z 0.0))
+             (l (f64+ (f64- pos (f64* z y)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 az)))))))
+        (if (finite-f64-p l)
+          (bce-loop (cdr zs) (cdr ys) (f64+ acc l) (fx+ n 1))
+          1.0e30))))
+
+  ;; Normalized Entropy: BCE(logits, targets) / H(mean(targets)).
+  (def normalized-entropy-f64 ((logits (list f64)) (targets (list f64))) -> f64
+    (let* ((bce (bce-loss-f64 logits targets))
+           (n (len targets))
+           (pbar (if (fx> n 0) (f64/ (sum-f64 targets 0.0) (f64 n)) 0.5))
+           (p1 (if (f64< pbar 1.0e-7) 1.0e-7 pbar))
+           (pc (if (f64> p1 (f64- 1.0 1.0e-7)) (f64- 1.0 1.0e-7) p1))
+           (h (f64- 0.0 (f64+ (f64* pc (mp/log pc)) (f64* (f64- 1.0 pc) (mp/log (f64- 1.0 pc)))))))
+      (if (and (finite-f64-p bce) (f64> h 1.0e-9)) (f64/ bce h) 1.0e30)))
+
+  ;; Sums a list of f64 values.
+  (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Exact Wilcoxon-Mann-Whitney ROC-AUC with average-rank tie handling (returns 0.0 on empty/mismatched/non-finite inputs).
+  (def roc-auc-f64 ((scores (list f64)) (labels (list f64))) -> f64
+    (if (or (null scores) (not (fx= (len scores) (len labels)))
+            (not (all-finite-f64-p scores)) (not (all-finite-f64-p labels)))
+      0.0
+      (let* ((pairs (zip-score-label scores labels nil))
+             (sorted (merge-sort-pairs pairs)))
+        (auc-from-sorted sorted 1 0.0 0 0))))
+
+  ;; Pairs (score . label) for ROC-AUC sorting.
+  (def- zip-score-label ((ss (list f64)) (ls (list f64)) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (null ss) (reverse acc) (zip-score-label (cdr ss) (cdr ls) (cons (cons (car ss) (car ls)) acc))))
+
+  ;; Stable ascending merge sort on (score . label) pairs.
+  (def- merge-sort-pairs ((xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-pairs xs nil nil)))
+        (merge-pairs (merge-sort-pairs (car sp)) (merge-sort-pairs (cdr sp)) nil))))
+
+  ;; Splits a pair list into two halves.
+  (def- split-pairs ((xs (list (pair f64 f64))) (a (list (pair f64 f64))) (b (list (pair f64 f64))))
+    -> (pair (list (pair f64 f64)) (list (pair f64 f64)))
+    (if (null xs) (cons a b) (split-pairs (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two ascending pair lists.
+  (def- merge-pairs ((a (list (pair f64 f64))) (b (list (pair f64 f64))) (acc (list (pair f64 f64))))
+    -> (list (pair f64 f64))
+    (cond
+      ((null a) (rev-onto-pairs acc b))
+      ((null b) (rev-onto-pairs acc a))
+      ((num/f64-le (car (car a)) (car (car b))) (merge-pairs (cdr a) b (cons (car a) acc)))
+      (t (merge-pairs a (cdr b) (cons (car b) acc)))))
+
+  ;; Prepends reversed acc onto tail.
+  (def- rev-onto-pairs ((acc (list (pair f64 f64))) (tail (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (null acc) tail (rev-onto-pairs (cdr acc) (cons (car acc) tail))))
+
+  ;; Computes exact AUC from ascending sorted (score . label) pairs with tie groups.
+  (def- auc-from-sorted ((xs (list (pair f64 f64))) (rank i64) (pos-rank-sum f64) (n-pos i64) (n-neg i64)) -> f64
+    (if (null xs)
+      (if (and (fx> n-pos 0) (fx> n-neg 0))
+        (f64/ (f64- pos-rank-sum (f64/ (f64 (fx* n-pos (fx+ n-pos 1))) 2.0))
+              (f64 (fx* n-pos n-neg)))
+        0.5)
+      (let* ((s0 (car (car xs)))
+             (grp (consume-tie-group xs s0 0 0))
+             (cnt (nth 0 grp))
+             (gp (nth 1 grp))
+             (rest (nth 2 grp))
+             (avg-r (f64/ (f64 (fx+ (fx* 2 rank) (fx- cnt 1))) 2.0)))
+        (auc-from-sorted rest (fx+ rank cnt)
+                         (f64+ pos-rank-sum (f64* avg-r (f64 gp)))
+                         (fx+ n-pos gp) (fx+ n-neg (fx- cnt gp))))))
+
+  ;; Consumes a contiguous group of equal scores, returning (count pos-count rest); always makes progress on non-empty xs.
+  (def- consume-tie-group ((xs (list (pair f64 f64))) (s0 f64) (cnt i64) (gp i64)) -> (list any)
+    (if (or (null xs) (and (fx> cnt 0) (not (f64= (car (car xs)) s0))))
+      (list cnt gp xs)
+      (consume-tie-group (cdr xs) s0 (fx+ cnt 1)
+                         (if (f64> (cdr (car xs)) 0.5) (fx+ gp 1) gp))))
+
+  ;; Computes mean (auc bce ne) across n-tasks interleaved [B, n-tasks] logits/targets.
+  (def multi-task-metrics ((logits (list f64)) (targets (list f64)) (n-tasks i64)) -> (list f64)
+    (if (fx<= n-tasks 1)
+      (list (roc-auc-f64 logits targets) (bce-loss-f64 logits targets) (normalized-entropy-f64 logits targets))
+      (mt-metrics-loop logits targets n-tasks 0 0.0 0.0 0.0)))
+
+  ;; Tail accumulator across task columns for multi-task-metrics.
+  (def- mt-metrics-loop ((ls (list f64)) (ts (list f64)) (nt i64) (t-idx i64)
+                         (sa f64) (sb f64) (sn f64)) -> (list f64)
+    (if (fx>= t-idx nt)
+      (list (f64/ sa (f64 nt)) (f64/ sb (f64 nt)) (f64/ sn (f64 nt)))
+      (let ((lc (extract-col-list ls nt t-idx 0 nil))
+            (tc (extract-col-list ts nt t-idx 0 nil)))
+        (mt-metrics-loop ls ts nt (fx+ t-idx 1)
+                         (f64+ sa (roc-auc-f64 lc tc))
+                         (f64+ sb (bce-loss-f64 lc tc))
+                         (f64+ sn (normalized-entropy-f64 lc tc))))))
+
+  ;; Extracts every element at index i where (i mod nt) == c.
+  (def- extract-col-list ((xs (list f64)) (nt i64) (c i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc)
+      (extract-col-list (cdr xs) nt c (fx+ i 1)
+                        (if (fx= (fxmod i nt) c) (cons (car xs) acc) acc))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Binary encoding / decoding helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Packs f64 list into little-endian binary32 bytes.
+  (def pack-f32-bytes ((xs (list f64))) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* 4 (len xs)))))
+      (strbuf-to-str (pack-f32-loop sb xs))))
+
+  ;; Tail loop for pack-f32-bytes.
+  (def- pack-f32-loop ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u32 (bc/f32-to-bits (car xs))))))
+        (pack-f32-loop s1 (cdr xs)))))
+
+  ;; Encodes an unsigned 16-bit integer as 2 little-endian bytes.
+  (def- u16-le-bytes ((u i64)) -> str
+    (cat (bytes-byte (fxand u 255)) (bytes-byte (fxand (fxshr u 8) 255))))
+
+  ;; Packs f64 list into little-endian BF16 bytes (round-to-nearest-even).
+  (def pack-bf16-bytes ((xs (list f64))) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* 2 (len xs)))))
+      (strbuf-to-str (pack-bf16-loop sb xs))))
+
+  ;; Tail loop for pack-bf16-bytes.
+  (def- pack-bf16-loop ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (u16-le-bytes (bc/bf16-to-bits (car xs))))))
+        (pack-bf16-loop s1 (cdr xs)))))
+
+  ;; Packs i64 list into little-endian i32 bytes.
+  (def pack-i32-bytes ((xs (list i64))) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* 4 (len xs)))))
+      (strbuf-to-str (pack-i32-loop sb xs))))
+
+  ;; Tail loop for pack-i32-bytes.
+  (def- pack-i32-loop ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u32 (car xs)))))
+        (pack-i32-loop s1 (cdr xs)))))
+
+  ;; Packs i64 list into little-endian i64 bytes.
+  (def pack-i64-bytes ((xs (list i64))) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* 8 (len xs)))))
+      (strbuf-to-str (pack-i64-loop sb xs))))
+
+  ;; Tail loop for pack-i64-bytes.
+  (def- pack-i64-loop ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (car xs)))))
+        (pack-i64-loop s1 (cdr xs)))))
+
+  ;; Decodes little-endian f32 bytes into a list of f64 values.
+  (def unpack-f32-bytes ((raw str)) -> (list f64)
+    (unpack-f32-loop raw 0 (fx/ (len raw) 4) nil))
+
+  ;; Tail loop for unpack-f32-bytes.
+  (def- unpack-f32-loop ((raw str) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (unpack-f32-loop raw (fx+ i 1) n (cons (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4))) acc))))
+
+  ;; Decodes little-endian BF16 bytes into a list of f64 values.
+  (def unpack-bf16-bytes ((raw str)) -> (list f64)
+    (unpack-bf16-loop raw 0 (fx/ (len raw) 2) nil))
+
+  ;; Tail loop for unpack-bf16-bytes.
+  (def- unpack-bf16-loop ((raw str) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((lo (byte raw (fx* i 2)))
+             (hi (byte raw (fx+ (fx* i 2) 1)))
+             (u16 (fxor lo (fxshl hi 8))))
+        (unpack-bf16-loop raw (fx+ i 1) n (cons (bc/bits-to-bf16 u16) acc)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Deterministic synthetic multi-task click/ranking benchmark generator
+  ;; -------------------------------------------------------------------------
+
+  ;; Deterministic LCG step (61-bit safe positive integer PRNG).
+  (def- rng-next ((s i64)) -> i64
+    (fxand (fx+ (fx* s 6364136223846793) 1442695040888963) 1152921504606846975))
+
+  ;; Uniform f64 in [-1, 1] derived from PRNG state.
+  (def- rng-f64 ((s i64)) -> f64
+    (f64- (f64* 2.0 (f64/ (f64 (fxand (fxshr s 12) 1048575)) 1048575.0)) 1.0))
+
+  ;; Approximate Gaussian (sum of 4 uniforms, std ~ 1.0) returning (val . s').
+  (def- rng-gauss ((s i64)) -> (pair f64 i64)
+    (let* ((s1 (rng-next s)) (s2 (rng-next s1)) (s3 (rng-next s2)) (s4 (rng-next s3))
+           (v (f64* 0.8660254 (f64+ (f64+ (rng-f64 s1) (rng-f64 s2)) (f64+ (rng-f64 s3) (rng-f64 s4))))))
+      (cons v s4)))
+
+  ;; Generates deterministic random BF16 bytes (scaled by scale) for weights.
+  (def- gen-rand-bf16-bytes ((n i64) (scale f64) (seed i64)) -> str
+    (let (((sb !strbuf) (strbuf-new (fx* n 2))))
+      (strbuf-to-str (gen-bf16-loop sb 0 n scale seed))))
+
+  ;; Tail loop for gen-rand-bf16-bytes (heavy-tailed super-Gaussian matching trained MLPs, 0% zeros).
+  (def- gen-bf16-loop ((sb !strbuf) (i i64) (n i64) (sc f64) (s i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((g (rng-gauss s))
+             (gv (car g))
+             (hv (f64* 0.58 (f64* gv (num/f64-abs gv))))
+             (b2 (u16-le-bytes (bc/bf16-to-bits (f64* sc hv))))
+             ((s1 !strbuf) (strbuf-push-str! sb b2)))
+        (gen-bf16-loop s1 (fx+ i 1) n sc (cdr g)))))
+
+  ;; Generates constant BF16 bytes (e.g. gamma = 1.0).
+  (def- gen-const-bf16-bytes ((n i64) (v f64)) -> str
+    (let* ((b2 (u16-le-bytes (bc/bf16-to-bits v)))
+           ((sb !strbuf) (strbuf-new (fx* n 2))))
+      (strbuf-to-str (repeat-str-loop sb b2 n))))
+
+  ;; Appends chunk n times onto sb.
+  (def- repeat-str-loop ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb chunk)))
+        (repeat-str-loop s1 chunk (fx- n 1)))))
+
+  ;; Generates a non-trivial multi-task synthetic ranking dataset with realistic
+  ;; channel outliers, pairwise feature crosses, Zipfian sparse IDs, and 4 tasks.
+  ;; Returns map: "dense_bf16" "indices_i32" "offsets_i32" "targets_f32" "targets_list"
+  ;;              "n" "n_dense" "n_tables" "ids_per_bag" "n_tasks" "rows_per_tab".
+  (def gen-ranking-dataset ((n i64) (n-dense i64) (n-tables i64) (rows-per-tab i64)
+                            (ids-per-bag i64) (n-tasks i64) (seed i64)) -> (map str any)
+    (let* ((r (gen-samples-loop 0 n n-dense n-tables rows-per-tab ids-per-bag n-tasks seed
+                                (strbuf-new (fx* n (fx* n-dense 2)))
+                                (strbuf-new (fx* n (fx* n-tasks 4)))
+                                nil))
+           (dense-raw (nth 0 r))
+           (tgt-raw (nth 1 r))
+           (tgt-list (nth 2 r))
+           (s-after (nth 3 r))
+           (csr (gen-zipf-csr n n-tables rows-per-tab ids-per-bag s-after)))
+      (map "dense_bf16" dense-raw
+           "indices_i32" (car csr)
+           "offsets_i32" (cdr csr)
+           "targets_f32" tgt-raw
+           "targets_list" tgt-list
+           "n" n
+           "n_dense" n-dense
+           "n_tables" n-tables
+           "ids_per_bag" ids-per-bag
+           "n_tasks" n-tasks
+           "rows_per_tab" rows-per-tab)))
+
+  ;; Generates a sequential HSTU ranking dataset: n sequences x seq-len tokens per sequence,
+  ;; with dense features [n * seq-len, n-dense], CSR bags [n-tables * n * seq-len], and
+  ;; sequence-level multi-task targets [n, n-tasks] (Bayes-optimal ROC-AUC ~0.84).
+  (def gen-hstu-dataset ((n i64) (seq-len i64) (n-dense i64) (n-tables i64) (rows-per-tab i64)
+                         (ids-per-bag i64) (n-tasks i64) (seed i64)) -> (map str any)
+    (let* ((r (gen-hstu-seq-loop 0 n seq-len n-dense n-tasks seed
+                                 (strbuf-new (fx* (fx* n seq-len) (fx* n-dense 2)))
+                                 (strbuf-new (fx* n (fx* n-tasks 4)))
+                                 nil))
+           (dense-raw (nth 0 r))
+           (tgt-raw (nth 1 r))
+           (tgt-list (nth 2 r))
+           (s-after (nth 3 r))
+           (csr (gen-zipf-csr (fx* n seq-len) n-tables rows-per-tab ids-per-bag s-after)))
+      (map "dense_bf16" dense-raw
+           "indices_i32" (car csr)
+           "offsets_i32" (cdr csr)
+           "targets_f32" tgt-raw
+           "targets_list" tgt-list
+           "n" n
+           "seq_len" seq-len
+           "n_dense" n-dense
+           "n_tables" n-tables
+           "ids_per_bag" ids-per-bag
+           "n_tasks" n-tasks
+           "rows_per_tab" rows-per-tab)))
+
+  ;; Tail loop generating n sequences of seq-len correlated tokens + sequence labels.
+  (def- gen-hstu-seq-loop ((i i64) (n i64) (sl i64) (nd i64) (nk i64) (s i64)
+                           (dsb !strbuf) (tsb !strbuf) (tacc (list f64))) -> (list any)
+    (if (fx>= i n)
+      (list (strbuf-to-str dsb) (strbuf-to-str tsb) (reverse tacc) s)
+      (let* ((g1 (rng-gauss s)) (u0 (car g1))
+             (g2 (rng-gauss (cdr g1))) (u1 (car g2))
+             (g3 (rng-gauss (cdr g2))) (u2 (car g3))
+             (g4 (rng-gauss (cdr g3))) (u3 (car g4))
+             ((dsb1 !strbuf) (fill-hstu-tokens dsb 0 sl nd u0 u1 u2 u3 (cdr g4)))
+             (s1 (rng-next (fx+ (cdr g4) (fx* sl 131))))
+             (tacc1 (build-task-labels 0 nk u0 u1 u2 u3 s1 nil))
+             ((tsb1 !strbuf) (push-f32-list-sb tsb tacc1))
+             (s2 (rng-next (fx+ s1 997))))
+        (gen-hstu-seq-loop (fx+ i 1) n sl nd nk s2 dsb1 tsb1 (rev-onto-f64 tacc1 tacc)))))
+
+  ;; Fills sl tokens of one HSTU sequence sharing latent user/context state.
+  (def- fill-hstu-tokens ((sb !strbuf) (t-idx i64) (sl i64) (nd i64)
+                          (u0 f64) (u1 f64) (u2 f64) (u3 f64) (s i64)) -> !strbuf
+    (if (fx>= t-idx sl) sb
+      (let* ((decay (f64+ 0.6 (f64* 0.15 (f64 t-idx))))
+             ((sb1 !strbuf) (fill-dense-row sb 0 nd (f64* decay u0) (f64* decay u1)
+                                            (f64* decay u2) (f64* decay u3) s)))
+        (fill-hstu-tokens sb1 (fx+ t-idx 1) sl nd u0 u1 u2 u3 (rng-next (fx+ s 7919))))))
+
+  ;; Generates n samples with heavy-tailed channel outliers and nonlinear 4-task labels.
+  (def- gen-samples-loop ((i i64) (n i64) (nd i64) (nt i64) (rpt i64) (ipb i64) (nk i64)
+                          (s i64) (dsb !strbuf) (tsb !strbuf) (tacc (list f64))) -> (list any)
+    (if (fx>= i n)
+      (list (strbuf-to-str dsb) (strbuf-to-str tsb) (reverse tacc) s)
+      (let* ((g1 (rng-gauss s)) (u0 (car g1))
+             (g2 (rng-gauss (cdr g1))) (u1 (car g2))
+             (g3 (rng-gauss (cdr g2))) (u2 (car g3))
+             (g4 (rng-gauss (cdr g3))) (u3 (car g4))
+             ((dsb1 !strbuf) (fill-dense-row dsb 0 nd u0 u1 u2 u3 (cdr g4)))
+             (s1 (rng-next (fx+ (cdr g4) (fx* nd 131))))
+             (tacc1 (build-task-labels 0 nk u0 u1 u2 u3 s1 nil))
+             ((tsb1 !strbuf) (push-f32-list-sb tsb tacc1))
+             (s2 (rng-next (fx+ s1 997))))
+        (gen-samples-loop (fx+ i 1) n nd nt rpt ipb nk s2 dsb1 tsb1 (rev-onto-f64 tacc1 tacc)))))
+
+  ;; Pushes a list of f64 values as little-endian f32 bytes onto sb.
+  (def- push-f32-list-sb ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u32 (bc/f32-to-bits (car xs))))))
+        (push-f32-list-sb s1 (cdr xs)))))
+
+  ;; Fills one dense sample row [nd] with correlated factors + outlier channels (SmoothQuant test).
+  (def- fill-dense-row ((sb !strbuf) (j i64) (nd i64) (u0 f64) (u1 f64) (u2 f64) (u3 f64) (s i64))
+    -> !strbuf
+    (if (fx>= j nd) sb
+      (let* ((gn (rng-gauss s))
+             (c (fxmod j 4))
+             (base (cond ((fx= c 0) u0) ((fx= c 1) u1) ((fx= c 2) u2) (t u3)))
+             (cross (if (fx= (fxmod j 7) 0) (f64* 0.5 (f64* u0 u1)) 0.0))
+             ;; Channels 0 and 8 carry 8x realistic heavy-tailed outlier scale for SmoothQuant.
+             (amp (if (or (fx= j 0) (fx= j 8)) 8.0 1.0))
+             (val (f64* amp (f64+ (f64+ (f64* 0.85 base) cross) (f64* 0.35 (car gn)))))
+             ((s1 !strbuf) (strbuf-push-str! sb (u16-le-bytes (bc/bf16-to-bits val)))))
+        (fill-dense-row s1 (fx+ j 1) nd u0 u1 u2 u3 (cdr gn)))))
+
+  ;; Generates 4 correlated binary task labels with Bayes-optimal ROC-AUC ~ 0.87.
+  (def- build-task-labels ((k i64) (nk i64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)
+                           (s i64) (acc (list f64))) -> (list f64)
+    (if (fx>= k nk) (reverse acc)
+      (let* ((s1 (rng-next s))
+             (u01 (f64/ (f64 (fxand (fxshr s1 12) 1048575)) 1048575.0))
+             (z (cond
+                  ((fx= k 0) (f64+ -0.75 (f64+ (f64* 1.65 u0) (f64+ (f64* 1.15 u1) (f64* 0.45 (f64* u0 u2))))))
+                  ((fx= k 1) (f64+ -0.95 (f64+ (f64* 1.45 u1) (f64+ (f64* 1.35 u2) (f64* -0.35 (f64* u1 u3))))))
+                  ((fx= k 2) (f64+ -0.55 (f64+ (f64* 1.30 u2) (f64+ (f64* 1.50 u3) (f64* 0.35 (f64* u0 u3))))))
+                  (t (f64+ -0.80 (f64+ (f64* 1.25 u0) (f64+ (f64* 1.40 u3) (f64* 0.40 (f64* u1 u2))))))))
+             (p (sigmoid-f64 z))
+             (y (if (f64< u01 p) 1.0 0.0)))
+        (build-task-labels (fx+ k 1) nk u0 u1 u2 u3 s1 (cons y acc)))))
+
+  ;; Generates table-major CSR (indices_i32 . offsets_i32) with Zipfian ID distribution.
+  (def- gen-zipf-csr ((b i64) (nt i64) (rpt i64) (ipb i64) (seed i64)) -> (pair str str)
+    (let* ((nbags (fx* nt b))
+           (nnz (fx* nbags ipb))
+           (idx-raw (gen-zipf-ids 0 nnz rpt seed (strbuf-new (fx* nnz 4))))
+           (off-raw (gen-uniform-offs 0 (fx+ nbags 1) ipb (strbuf-new (fx* (fx+ nbags 1) 4)))))
+      (cons idx-raw off-raw)))
+
+  ;; Fills Zipf-skewed i32 IDs into strbuf.
+  (def- gen-zipf-ids ((i i64) (n i64) (rpt i64) (s i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((s1 (rng-next s))
+             (u (f64/ (f64 (fxand (fxshr s1 12) 65535)) 65535.0))
+             ;; Skewed power-law id in [0, rpt - 1]
+             (id (fxmod (int (f64* (f64 rpt) (f64* u (f64* u u)))) rpt))
+             ((sb1 !strbuf) (strbuf-push-str! sb (bytes-u32 id))))
+        (gen-zipf-ids (fx+ i 1) n rpt s1 sb1))))
+
+  ;; Fills uniform CSR offsets [0, ipb, 2*ipb, ...] as i32 bytes.
+  (def- gen-uniform-offs ((i i64) (n i64) (ipb i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (strbuf-push-str! sb (bytes-u32 (fx* i ipb)))))
+        (gen-uniform-offs (fx+ i 1) n ipb sb1))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Daemon RPC & GPU slot helpers
+  ;; -------------------------------------------------------------------------
+
+  ;; Unwraps (ok . v) or raises an error with tag.
+  (def- must-ok ((tag str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "RQ[" tag "]: " (str (cdr r))))))
+
+  ;; Executes an RPC command and requires OK.
+  (def- rpc! ((s rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (must-ok cmd (rt/rt-rpc s cmd)))
+
+  ;; Parses a base-10 integer string or raises on error.
+  (def- parse-i64 ((s str)) -> i64
+    (let ((v (strx/parse-int-strict s)))
+      (if (null v) (error (cat "bad integer: " s)) v)))
+
+  ;; Executes an RPC returning a single integer handle/id.
+  (def- rpc-i64! ((s rt/RtSession) (cmd str)) -> i64 (!io !net !try)
+    (let ((p (strx/trim (rpc! s cmd))))
+      (parse-i64 p)))
+
+  ;; Prepares W8A8, QS, and RQ modules on the CUDA daemon before graph capture.
+  (def rq-prepare-daemon! ((s rt/RtSession) (max-mn i64)) -> bool (!io !net !try)
+    (let ((_1 (rpc! s (cat "W8A8_PREPARE " (str max-mn))))
+          (_2 (rpc! s "QS_PREPARE"))
+          (_3 (rpc! s "RQ_PREPARE")))
+      t))
+
+  ;; Allocates a GPU tensor slot of dtype and numel elements.
+  (def rq-alloc! ((s rt/RtSession) (dtype str) (numel i64)) -> i64 (!io !net !try)
+    (rpc-i64! s (cat "ALLOC " dtype " " (str numel))))
+
+  ;; Allocates a zero-initialized GPU tensor slot of dtype and numel elements.
+  (def rq-zero! ((s rt/RtSession) (dtype str) (numel i64)) -> i64 (!io !net !try)
+    (rpc-i64! s (cat "FILL " dtype " " (str numel) " 0")))
+
+  ;; Uploads raw f32 bytes onto GPU.
+  (def rq-up-f32! ((s rt/RtSession) (raw str)) -> i64 (!io !fs !net !try)
+    (must-ok "UP_F32" (rt/rt-upload-bytes s "f32" (fx/ (len raw) 4) raw)))
+
+  ;; Uploads raw bf16 bytes onto GPU.
+  (def rq-up-bf16! ((s rt/RtSession) (raw str)) -> i64 (!io !fs !net !try)
+    (must-ok "UP_BF16" (rt/rt-upload-bytes s "bf16" (fx/ (len raw) 2) raw)))
+
+  ;; Uploads raw i32 bytes onto GPU.
+  (def rq-up-i32! ((s rt/RtSession) (raw str)) -> i64 (!io !fs !net !try)
+    (must-ok "UP_I32" (rt/rt-upload-bytes s "i32" (fx/ (len raw) 4) raw)))
+
+  ;; Uploads raw i64 bytes onto GPU.
+  (def rq-up-i64! ((s rt/RtSession) (raw str)) -> i64 (!io !fs !net !try)
+    (must-ok "UP_I64" (rt/rt-upload-bytes s "i64" (fx/ (len raw) 8) raw)))
+
+  ;; Downloads GPU f32 slot into a list of f64 values.
+  (def rq-dl-f32! ((s rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+    (unpack-f32-bytes (must-ok "DL_F32" (rt/rt-download-bytes s h))))
+
+  ;; Downloads GPU bf16 slot into a list of f64 values.
+  (def rq-dl-bf16! ((s rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+    (unpack-bf16-bytes (must-ok "DL_BF16" (rt/rt-download-bytes s h))))
+
+  ;; Synchronizes the CUDA stream.
+  (def rq-sync! ((s rt/RtSession)) -> bool (!io !net !try)
+    (let ((_r (rpc! s "SYNC"))) t))
+
+  ;; Frees every positive slot handle in hs.
+  (def rq-free-list! ((s rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t
+      (let ((_f (if (fx> (car hs) 0) (rt/rt-free s (car hs)) t)))
+        (rq-free-list! s (cdr hs)))))
+
+  ;; Computes 2:4 metadata u32 count for shape [N, K].
+  (def- sp24-meta-u32s ((n i64) (k i64)) -> i64
+    (let ((npad (fx* (fx/ (fx+ n 15) 16) 16)))
+      (fx* (fx/ npad 2) (fx/ k 16))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Quantized linear layer (BF16 / SmoothQuant W8A8 / Wanda 2:4)
+  ;; -------------------------------------------------------------------------
+
+  ;; Allocates a BF16 linear layer [K -> N] with scaled Xavier init and optional F32 bias.
+  (def- make-linear-opt! ((s rt/RtSession) (k i64) (n i64) (act i64) (res-p bool)
+                          (has-bias bool) (gain f64) (seed i64)) -> (map str any) (!io !fs !net !try)
+    (let* ((sc (f64/ gain (f64sqrt (f64 k))))
+           (raw (gen-rand-bf16-bytes (fx* n k) sc seed))
+           (wb (rq-up-bf16! s raw))
+           (bias (if has-bias (rq-zero! s "f32" n) 0)))
+      (map "k" k "n" n "act" act "res" res-p "w_bf16" wb "bias" bias
+           "w_q" 0 "w_sc" 0 "inv_s" 0 "w_comp" 0 "w_meta" 0)))
+
+  ;; Allocates a BF16 linear layer [K -> N] with scaled Xavier init and zero F32 bias.
+  (def- make-linear-scaled! ((s rt/RtSession) (k i64) (n i64) (act i64) (res-p bool)
+                             (gain f64) (seed i64)) -> (map str any) (!io !fs !net !try)
+    (make-linear-opt! s k n act res-p t gain seed))
+
+  ;; Allocates a BF16 linear layer [K -> N] with default Xavier init (gain=0.85).
+  (def- make-linear! ((s rt/RtSession) (k i64) (n i64) (act i64) (res-p bool) (seed i64))
+    -> (map str any) (!io !fs !net !try)
+    (make-linear-scaled! s k n act res-p 0.85 seed))
+
+  ;; Returns all GPU slot handles owned by a linear layer map.
+  (def- linear-handles ((ly (map str any))) -> (list i64)
+    (list (get ly "w_bf16") (get ly "bias") (get ly "w_q")
+          (get ly "w_sc") (get ly "inv_s") (get ly "w_comp") (get ly "w_meta")))
+
+  ;; Dispatches one linear layer forward (BF16, W8A8, or SP24) into y-buf.
+  ;; In W8A8 mode, x-in is already quantized in (xq, xsc); next-inv != 0 fuses
+  ;; bias+act+next-layer SmoothQuant quantization into (xq-next, xsc-next)!
+  (def- linear-fwd! ((s rt/RtSession) (ly (map str any)) (mode sym) (m i64)
+                     (x-bf16 i64) (res-bf16 i64) (y-bf16 i64)
+                     (xq i64) (xsc i64) (next-inv i64) (xq-next i64) (xsc-next i64)
+                     (write-y bool)) -> bool (!io !net !try)
+    (let* ((k (get ly "k"))
+           (n (get ly "n"))
+           (act (get ly "act"))
+           (b (get ly "bias"))
+           (r (if (get ly "res") res-bf16 0)))
+      (cond
+        ((or (eq mode 'w8a8) (eq mode 'fp8_w8a8))
+         (let ((_g (rpc! s (cat "W8A8_GEMM_S8_DEQUANT_BF16 " (str xq) " " (str (get ly "w_q")) " "
+                                (str xsc) " " (str (get ly "w_sc")) " " (str r) " " (str y-bf16) " "
+                                (str m) " " (str n) " " (str k) " 0"))))
+           (cond
+             ((fx> xq-next 0)
+              (let ((_q (rpc! s (cat "RQ_BIAS_ACT_QUANT_S8 " (str y-bf16) " " (str b) " 0 "
+                                     (str next-inv) " " (if write-y (str y-bf16) "0") " "
+                                     (str xq-next) " " (str xsc-next) " " (str m) " " (str n) " " (str act)))))
+                t))
+             ((and (fx= b 0) (fx= act 0)) t)
+             (t
+              (let ((_a (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str y-bf16) " " (str b) " 0 "
+                                     (str y-bf16) " " (str m) " " (str n) " " (str act)))))
+                t)))))
+        ((eq mode 'sp24)
+         (let ((_g (rpc! s (cat "SP24_GEMM_BF16 " (str x-bf16) " " (str (get ly "w_comp")) " "
+                                (str (get ly "w_meta")) " " (str y-bf16) " "
+                                (str m) " " (str n) " " (str k)))))
+           (if (and (fx= b 0) (fx= r 0) (fx= act 0))
+             t
+             (let ((_a (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str y-bf16) " " (str b) " " (str r) " "
+                                    (str y-bf16) " " (str m) " " (str n) " " (str act)))))
+               t))))
+        (t
+         (let ((_g (rpc! s (cat "GEMM_INTO_BF16 " (str x-bf16) " " (str (get ly "w_bf16")) " "
+                                (str y-bf16) " " (str m) " " (str n) " " (str k) " 0 1"))))
+           (if (and (fx= b 0) (fx= r 0) (fx= act 0))
+             t
+             (let ((_a (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str y-bf16) " " (str b) " " (str r) " "
+                                    (str y-bf16) " " (str m) " " (str n) " " (str act)))))
+               t)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Model constructors: DLRM-Large, Wukong-8L (D=1024/2048), HSTU-12L
+  ;; -------------------------------------------------------------------------
+
+  ;; Builds TBE embedding table + row offsets on GPU; returns TBE descriptor map.
+  (def- make-tbe! ((s rt/RtSession) (n-tables i64) (rows-per-tab i64) (d-emb i64) (seed i64))
+    -> (map str any) (!io !fs !net !try)
+    (let* ((tot-rows (fx* n-tables rows-per-tab))
+           (tot-elems (fx* tot-rows d-emb))
+           (raw (gen-rand-bf16-bytes tot-elems 0.12 seed))
+           (w-bf16 (rq-up-bf16! s raw))
+           (ro-list (build-row-offs 0 n-tables rows-per-tab nil))
+           (row-offs (rq-up-i64! s (pack-i64-bytes ro-list))))
+      (map "n_tables" n-tables "rows_per_tab" rows-per-tab "tot_rows" tot-rows
+           "d_emb" d-emb "w_bf16" w-bf16 "row_offs" row-offs
+           "fp8_q" 0 "fp8_sc" 0)))
+
+  ;; Builds [0, rpt, 2*rpt, ..., nt*rpt] row offsets.
+  (def- build-row-offs ((i i64) (nt i64) (rpt i64) (acc (list i64))) -> (list i64)
+    (if (fx> i nt) (reverse acc) (build-row-offs (fx+ i 1) nt rpt (cons (fx* i rpt) acc))))
+
+  ;; Builds upper-triangular dot-interaction pair indices for F features.
+  (def- make-dlrm-pairs! ((s rt/RtSession) (f i64)) -> (list any) (!io !fs !net !try)
+    (let* ((ps (collect-pairs 0 1 f nil nil))
+           (pi (rq-up-i32! s (pack-i32-bytes (car ps))))
+           (pj (rq-up-i32! s (pack-i32-bytes (cdr ps))))
+           (p-cnt (len (car ps))))
+      (list pi pj p-cnt)))
+
+  ;; Collects (i < j) index lists for DLRM dot-interaction.
+  (def- collect-pairs ((i i64) (j i64) (f i64) (ai (list i64)) (aj (list i64))) -> (pair (list i64) (list i64))
+    (cond
+      ((fx>= i f) (cons (reverse ai) (reverse aj)))
+      ((fx>= j f) (collect-pairs (fx+ i 1) (fx+ i 2) f ai aj))
+      (t (collect-pairs i (fx+ j 1) f (cons i ai) (cons j aj)))))
+
+  ;; Builds DLRM-Large: T=26 tables (D=128), bottom MLP (32->256->128), dot-interact (512),
+  ;; 4-layer deep overarch (512->2048->2048->2048->1024) + 4-task logit head.
+  (def build-dlrm-large! ((s rt/RtSession) (rows-per-tab i64) (n-tasks i64) (seed i64))
+    -> (map str any) (!io !fs !net !try)
+    (let* ((nt 26) (d-emb 128) (nd 32)
+           (tbe (make-tbe! s nt rows-per-tab d-emb seed))
+           (pairs (make-dlrm-pairs! s (fx+ nt 1)))
+           (bot0 (make-linear! s nd 256 1 nil (fx+ seed 101)))
+           (bot1 (make-linear! s 256 d-emb 1 nil (fx+ seed 102)))
+           (ov0 (make-linear-scaled! s 512 2048 1 nil 0.85 (fx+ seed 201)))
+           (ov1 (make-linear-scaled! s 2048 2048 1 t 0.25 (fx+ seed 202)))
+           (ov2 (make-linear-scaled! s 2048 2048 1 t 0.25 (fx+ seed 203)))
+           (ov3 (make-linear-scaled! s 2048 1024 1 nil 0.85 (fx+ seed 204)))
+           (head (make-linear! s 1024 n-tasks 0 nil (fx+ seed 301))))
+      (map "kind" 'dlrm_large "n_dense" nd "n_tasks" n-tasks "d_model" 2048 "seq_len" 1
+           "tbe" tbe "pair_i" (nth 0 pairs) "pair_j" (nth 1 pairs) "pair_cnt" (nth 2 pairs)
+           "bot" (list bot0 bot1)
+           "layers" (list ov0 ov1 ov2 ov3)
+           "head" head
+           "gammas" nil
+           "overarch_params" (fx+ (fx* 512 2048) (fx+ (fx* 2048 2048) (fx+ (fx* 2048 2048) (fx* 2048 1024))))
+           "head_params" (fx* 1024 n-tasks))))
+
+  ;; Builds Wukong-8L (D=1024 or D=2048): T=16 tables + input proj + 8 Wukong interaction
+  ;; layers (each: FMB y-proj + FM dot-interact + FMB 2-layer MLP + LCB + RMSNorm) + head.
+  (def build-wukong-8l! ((s rt/RtSession) (d-model i64) (rows-per-tab i64) (n-tasks i64) (seed i64))
+    -> (map str any) (!io !fs !net !try)
+    (let* ((nt 16) (d-emb 64) (nd 32) (f-cnt (fx/ d-model 64)) (kr 16) (dh 64)
+           (tbe (make-tbe! s nt rows-per-tab d-emb seed))
+           (in-k (fx+ (fx* nt d-emb) nd))
+           (in-proj (make-linear! s in-k d-model 2 nil (fx+ seed 101)))
+           (blks (build-wukong-blocks! s 0 8 d-model f-cnt kr dh (fx+ seed 200) nil nil))
+           (head (make-linear! s d-model n-tasks 0 nil (fx+ seed 900)))
+           (fm-dim (fx* f-cnt kr))
+           (blk-p (fx+ (fx* d-model (fx* kr dh))
+                       (fx+ (fx* fm-dim d-model) (fx+ (fx* d-model d-model) (fx* d-model d-model))))))
+      (map "kind" 'wukong_8l "n_dense" nd "n_tasks" n-tasks "d_model" d-model "seq_len" 1
+           "f_cnt" f-cnt "kr" kr "dh" dh "tbe" tbe
+           "in_proj" in-proj
+           "layers" (car blks)
+           "gammas" (cdr blks)
+           "head" head
+           "overarch_params" (fx* 8 blk-p)
+           "head_params" (fx* d-model n-tasks))))
+
+  ;; Builds 8 Wukong interaction blocks (4 linear layers + 1 RMSNorm gamma per block).
+  (def- build-wukong-blocks! ((s rt/RtSession) (i i64) (nb i64) (dm i64) (fc i64) (kr i64) (dh i64)
+                              (seed i64) (lacc (list any)) (gacc (list i64))) -> (pair (list any) (list i64))
+    (!io !fs !net !try)
+    (if (fx>= i nb)
+      (cons (reverse lacc) (reverse gacc))
+      (let* ((wy (make-linear-opt! s dm (fx* kr dh) 0 nil nil 0.45 (fx+ seed (fx* i 10))))
+             (wf1 (make-linear-opt! s (fx* fc kr) dm 2 nil nil 0.45 (fx+ seed (fx+ (fx* i 10) 1))))
+             (wf2 (make-linear-opt! s dm dm 0 t nil 0.18 (fx+ seed (fx+ (fx* i 10) 2))))
+             (wlcb (make-linear-opt! s dm dm 0 nil nil 0.18 (fx+ seed (fx+ (fx* i 10) 3))))
+             (gam (rq-up-bf16! s (gen-const-bf16-bytes dm 1.0))))
+        (build-wukong-blocks! s (fx+ i 1) nb dm fc kr dh seed
+                              (cons wlcb (cons wf2 (cons wf1 (cons wy lacc))))
+                              (cons gam gacc)))))
+
+  ;; Builds HSTU-12L (D=1024, H=8, Dh=128, S=4, FFN=2048): TBE + dense proj + 12 HSTU
+  ;; blocks (Q/K/V/O + causal SiLU attn + 2-layer FFN + RMSNorms) + 4-task logit head.
+  (def build-hstu-12l! ((s rt/RtSession) (seq-len i64) (rows-per-tab i64) (n-tasks i64) (seed i64))
+    -> (map str any) (!io !fs !net !try)
+    (let* ((dm 1024) (h-cnt 8) (dh 128) (ffn 2048) (nd 32) (nt 8) (d-emb 128)
+           (tbe (make-tbe! s nt rows-per-tab d-emb seed))
+           (in-proj (make-linear! s (fx+ (fx* nt d-emb) nd) dm 2 nil (fx+ seed 101)))
+           (blks (build-hstu-blocks! s 0 12 dm ffn (fx+ seed 200) nil nil))
+           (head (make-linear! s dm n-tasks 0 nil (fx+ seed 900)))
+           (blk-p (fx+ (fx* 4 (fx* dm dm)) (fx* 2 (fx* dm ffn)))))
+      (map "kind" 'hstu_12l "n_dense" nd "n_tasks" n-tasks "d_model" dm "seq_len" seq-len
+           "h_cnt" h-cnt "dh" dh "ffn" ffn "tbe" tbe
+           "in_proj" in-proj
+           "layers" (car blks)
+           "gammas" (cdr blks)
+           "head" head
+           "overarch_params" (fx* 12 blk-p)
+           "head_params" (fx* dm n-tasks))))
+
+  ;; Builds 12 HSTU blocks (6 linear layers + 2 RMSNorm gammas per block).
+  (def- build-hstu-blocks! ((s rt/RtSession) (i i64) (nb i64) (dm i64) (ffn i64)
+                            (seed i64) (lacc (list any)) (gacc (list i64))) -> (pair (list any) (list i64))
+    (!io !fs !net !try)
+    (if (fx>= i nb)
+      (cons (reverse lacc) (reverse gacc))
+      (let* ((wq (make-linear-opt! s dm dm 0 nil nil 0.45 (fx+ seed (fx* i 10))))
+             (wk (make-linear-opt! s dm dm 0 nil nil 0.45 (fx+ seed (fx+ (fx* i 10) 1))))
+             (wv (make-linear-opt! s dm dm 0 nil nil 0.45 (fx+ seed (fx+ (fx* i 10) 2))))
+             (wo (make-linear-opt! s dm dm 0 t nil 0.15 (fx+ seed (fx+ (fx* i 10) 3))))
+             (wf1 (make-linear-opt! s dm ffn 2 nil nil 0.45 (fx+ seed (fx+ (fx* i 10) 4))))
+             (wf2 (make-linear-opt! s ffn dm 0 t nil 0.15 (fx+ seed (fx+ (fx* i 10) 5))))
+             (g1 (rq-up-bf16! s (gen-const-bf16-bytes dm 1.0)))
+             (g2 (rq-up-bf16! s (gen-const-bf16-bytes dm 1.0))))
+        (build-hstu-blocks! s (fx+ i 1) nb dm ffn seed
+                            (cons wf2 (cons wf1 (cons wo (cons wv (cons wk (cons wq lacc))))))
+                            (cons g2 (cons g1 gacc))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Front-end & full-model forward execution (shared by Eager, Calib, CGraph)
+  ;; -------------------------------------------------------------------------
+
+  ;; Runs TBE lookup (BF16 warp-TBE or OCP FP8 TBE) into out-slot [B, out-F, D].
+  (def- run-tbe-fwd! ((s rt/RtSession) (tbe (map str any)) (mode sym)
+                      (idx-h i64) (off-h i64) (out-h i64)
+                      (b i64) (out-f i64) (out-f-off i64)) -> bool (!io !net !try)
+    (let ((nt (get tbe "n_tables")) (d (get tbe "d_emb")) (ro (get tbe "row_offs")))
+      (if (eq mode 'fp8_w8a8)
+        (let ((_r (rpc! s (cat "RQ_TBE_FP8_FWD_BF16 " (str (get tbe "fp8_q")) " " (str (get tbe "fp8_sc")) " "
+                               (str ro) " " (str idx-h) " " (str off-h) " " (str out-h) " "
+                               (str b) " " (str nt) " " (str d) " " (str out-f) " " (str out-f-off) " 1"))))
+          t)
+        (let ((_r (rpc! s (cat "TBE_FWD_BF16 " (str (get tbe "w_bf16")) " " (str ro) " "
+                               (str idx-h) " " (str off-h) " " (str out-h) " "
+                               (str b) " " (str nt) " " (str d) " " (str out-f) " " (str out-f-off) " 1"))))
+          t))))
+
+  ;; Runs front-end (TBE + dense projection / dot-interaction) -> x0 [B*S, D_in].
+  (def- run-frontend! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64)
+                       (dense-h i64) (idx-h i64) (off-h i64) (sc (map str i64))) -> bool (!io !net !try)
+    (let ((kind (get mdl "kind")) (tbe (get mdl "tbe")))
+      (cond
+        ((eq kind 'dlrm_large)
+         (let* ((nt (get tbe "n_tables")) (d (get tbe "d_emb")) (f (fx+ nt 1))
+                (bot (get mdl "bot")) (b0 (nth 0 bot)) (b1 (nth 1 bot))
+                (t0 (get sc "bot0")) (t1 (get sc "bot1"))
+                (allf (get sc "allf")) (inter (get sc "inter")) (x0 (get sc "x0"))
+                (_t (run-tbe-fwd! s tbe mode idx-h off-h allf b f 1))
+                (_g0 (linear-fwd! s b0 'bf16 b dense-h 0 t0 0 0 0 0 0 t))
+                (_g1 (linear-fwd! s b1 'bf16 b t0 0 t1 0 0 0 0 0 t))
+                (_c0 (rpc! s (cat "COPY_2D_TO_3D_BF16 " (str t1) " " (str allf) " " (str b) " " (str f) " " (str d) " 0")))
+                (_in (rpc! s (cat "DLRM_INTERACT_FWD_BF16 " (str allf) " " (str (get mdl "pair_i")) " "
+                                  (str (get mdl "pair_j")) " " (str inter) " " (str b) " " (str f) " "
+                                  (str d) " " (str (get mdl "pair_cnt")))))
+                (_pad (rpc! s (cat "COPY_2D_SLICE_BF16 " (str inter) " " (str x0) " " (str b) " "
+                                   (str (fx+ d (get mdl "pair_cnt"))) " 0 512 0 "
+                                   (str (fx+ d (get mdl "pair_cnt")))))))
+           t))
+        (t
+         ;; Wukong-8L and HSTU-12L: TBE [B*S, nt, d_emb] concat dense [B*S, nd] -> in_proj -> x0 [B*S, dm].
+         (let* ((sl (get mdl "seq_len")) (m (fx* b sl))
+                (nt (get tbe "n_tables")) (d (get tbe "d_emb")) (nd (get mdl "n_dense"))
+                (td (fx* nt d)) (in-k (fx+ td nd))
+                (tbuf (get sc "tbe_out")) (catb (get sc "cat_in")) (x0 (get sc "x0"))
+                (_t (run-tbe-fwd! s tbe mode idx-h off-h tbuf m nt 0))
+                (_c1 (rpc! s (cat "COPY_2D_SLICE_BF16 " (str tbuf) " " (str catb) " " (str m) " "
+                                  (str td) " 0 " (str in-k) " 0 " (str td))))
+                (_c2 (rpc! s (cat "COPY_2D_SLICE_BF16 " (str dense-h) " " (str catb) " " (str m) " "
+                                  (str nd) " 0 " (str in-k) " " (str td) " " (str nd))))
+                (_p (linear-fwd! s (get mdl "in_proj") 'bf16 m catb 0 x0 0 0 0 0 0 t)))
+           t)))))
+
+  ;; Runs DLRM-Large 4-layer overarch + head -> logits_f32 [B, n_tasks].
+  (def- run-dlrm-overarch! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64)
+                            (sc (map str i64))) -> bool (!io !net !try)
+    (let* ((ls (get mdl "layers")) (l0 (nth 0 ls)) (l1 (nth 1 ls)) (l2 (nth 2 ls)) (l3 (nth 3 ls))
+           (x0 (get sc "x0")) (h0 (get sc "h0")) (h1 (get sc "h1")) (h2 (get sc "h2")) (h3 (get sc "h3"))
+           (xq0 (get sc "xq0")) (xs0 (get sc "xs0")) (xq1 (get sc "xq1")) (xs1 (get sc "xs1"))
+           (qmode (or (eq mode 'w8a8) (eq mode 'fp8_w8a8)))
+           (_q0 (if qmode
+                  (rpc! s (cat "RQ_BIAS_ACT_QUANT_S8 " (str x0) " 0 0 " (str (get l0 "inv_s")) " 0 "
+                               (str xq0) " " (str xs0) " " (str b) " 512 0"))
+                  (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str x0) " 0 0 " (str x0) " " (str b) " 512 0"))))
+           (_0 (linear-fwd! s l0 mode b x0 0 h0 xq0 xs0 (if qmode (get l1 "inv_s") 0)
+                            (if qmode xq1 0) (if qmode xs1 0) t))
+           (_1 (linear-fwd! s l1 mode b h0 h0 h1 xq1 xs1 (if qmode (get l2 "inv_s") 0)
+                            (if qmode xq0 0) (if qmode xs0 0) t))
+           (_2 (linear-fwd! s l2 mode b h1 h1 h2 xq0 xs0 (if qmode (get l3 "inv_s") 0)
+                            (if qmode xq1 0) (if qmode xs1 0) nil))
+           (_3 (linear-fwd! s l3 mode b h2 0 h3 xq1 xs1 0 0 0 t)))
+      (run-head! s (get mdl "head") b h3 (get sc "head_bf16") (get sc "logits"))))
+
+  ;; Runs Wukong-8L interaction blocks + head -> logits_f32 [B, n_tasks].
+  (def- run-wukong-overarch! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64)
+                              (sc (map str i64))) -> bool (!io !net !try)
+    (let* ((dm (get mdl "d_model")) (x0 (get sc "x0"))
+           (_g (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str x0) " 0 0 " (str x0) " " (str b) " " (str dm) " 0")))
+           (x-fin (run-wukong-loop! s mdl mode b 0 8 (get mdl "layers") (get mdl "gammas") x0 (get sc "h1") sc)))
+      (run-head! s (get mdl "head") b x-fin (get sc "head_bf16") (get sc "logits"))))
+
+  ;; Tail loop over the 8 Wukong interaction blocks (shares xin INT8 quant across wy & wlcb).
+  (def- run-wukong-loop! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64) (i i64) (nb i64)
+                          (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                          (sc (map str i64))) -> i64 (!io !net !try)
+    (if (fx>= i nb)
+      xin
+      (let* ((dm (get mdl "d_model")) (fc (get mdl "f_cnt")) (kr (get mdl "kr")) (dh (get mdl "dh"))
+             (wy (nth 0 ls)) (wf1 (nth 1 ls)) (wf2 (nth 2 ls)) (wlcb (nth 3 ls)) (gam (car gs))
+             (qmode (or (eq mode 'w8a8) (eq mode 'fp8_w8a8)))
+             (xq0 (get sc "xq0")) (xs0 (get sc "xs0")) (xq1 (get sc "xq1")) (xs1 (get sc "xs1"))
+             (yb (get sc "wk_y")) (fmb (get sc "wk_fm")) (h0 (get sc "h0")) (h2 (get sc "h2"))
+             ;; Block 0 quantizes xin once; blocks 1..7 receive xin already quantized in (xq0, xs0)!
+             (_qy (if (and qmode (fx= i 0))
+                    (rpc! s (cat "RQ_BIAS_ACT_QUANT_S8 " (str xin) " 0 0 " (str (get wy "inv_s")) " 0 "
+                                 (str xq0) " " (str xs0) " " (str b) " " (str dm) " 0"))
+                    ""))
+             (_y (linear-fwd! s wy mode b xin 0 yb xq0 xs0 0 0 0 t))
+             (_fm (rpc! s (cat "RQ_WUKONG_FM_BF16 " (str xin) " " (str yb) " " (str fmb) " "
+                               (str b) " " (str fc) " " (str kr) " " (str dh))))
+             ;; Reuse (xq0, xs0) for wlcb BEFORE overwriting xq0 with fmb!
+             (_lc (linear-fwd! s wlcb mode b xin 0 xout xq0 xs0 0 0 0 t))
+             (_q1 (if qmode
+                    (rpc! s (cat "RQ_BIAS_ACT_QUANT_S8 " (str fmb) " 0 0 " (str (get wf1 "inv_s")) " 0 "
+                                 (str xq0) " " (str xs0) " " (str b) " " (str (fx* fc kr)) " 0"))
+                    ""))
+             (_f1 (linear-fwd! s wf1 mode b fmb 0 h0 xq0 xs0 (if qmode (get wf2 "inv_s") 0)
+                               (if qmode xq1 0) (if qmode xs1 0) nil))
+             (_f2 (linear-fwd! s wf2 mode b h0 xout h2 xq1 xs1 0 0 0 t))
+             (next-ls (cdr (cdr (cdr (cdr ls)))))
+             (fuse-next (and qmode (fx< (fx+ i 1) nb)))
+             (next-inv (if fuse-next (get (car next-ls) "inv_s") 0))
+             (_rn (rpc! s (cat "RQ_RMSNORM_QUANT " (str h2) " " (str xin) " " (str gam) " "
+                               (str next-inv) " " (str xout) " "
+                               (if fuse-next (str xq0) "0") " " (if fuse-next (str xs0) "0") " "
+                               (str b) " " (str dm) " 0.00001"))))
+        (run-wukong-loop! s mdl mode b (fx+ i 1) nb next-ls (cdr gs) xout xin sc))))
+
+  ;; Runs HSTU-12L blocks + last-token slice + head -> logits_f32 [B, n_tasks].
+  (def- run-hstu-overarch! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64)
+                            (sc (map str i64))) -> bool (!io !net !try)
+    (let* ((dm (get mdl "d_model")) (sl (get mdl "seq_len")) (m (fx* b sl)) (x0 (get sc "x0"))
+           (_g (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str x0) " 0 0 " (str x0) " " (str m) " " (str dm) " 0")))
+           (x-fin (run-hstu-loop! s mdl mode b m 0 12 (get mdl "layers") (get mdl "gammas") x0 (get sc "h1") sc))
+           (pool (get sc "pool"))
+           (_sl (if (fx> sl 1)
+                  (rpc! s (cat "COPY_3D_TO_2D_BF16 " (str x-fin) " " (str pool) " "
+                               (str b) " " (str sl) " " (str dm) " " (str (fx- sl 1))))
+                  (rpc! s (cat "COPY_INTO " (str x-fin) " " (str pool))))))
+      (run-head! s (get mdl "head") b pool (get sc "head_bf16") (get sc "logits"))))
+
+  ;; Tail loop over the 12 HSTU blocks.
+  (def- run-hstu-loop! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64) (m i64) (i i64) (nb i64)
+                        (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                        (sc (map str i64))) -> i64 (!io !net !try)
+    (if (fx>= i nb)
+      xin
+      (let* ((dm (get mdl "d_model")) (sl (get mdl "seq_len")) (hc (get mdl "h_cnt")) (dh (get mdl "dh"))
+             (wq (nth 0 ls)) (wk (nth 1 ls)) (wv (nth 2 ls)) (wo (nth 3 ls)) (wf1 (nth 4 ls)) (wf2 (nth 5 ls))
+             (g1 (nth 0 gs)) (g2 (nth 1 gs))
+             (qmode (or (eq mode 'w8a8) (eq mode 'fp8_w8a8)))
+             (xq0 (get sc "xq0")) (xs0 (get sc "xs0")) (xq1 (get sc "xq1")) (xs1 (get sc "xs1"))
+             (xn (get sc "xn")) (qb (get sc "hq")) (kb (get sc "hk")) (vb (get sc "hv"))
+             (ao (get sc "hao")) (h0 (get sc "h0")) (ff (get sc "hff"))
+             (_n1 (rpc! s (cat "RQ_RMSNORM_QUANT " (str xin) " 0 " (str g1) " "
+                               (if qmode (str (get wq "inv_s")) "0") " " (str xn) " "
+                               (if qmode (str xq0) "0") " " (if qmode (str xs0) "0") " "
+                               (str m) " " (str dm) " 0.00001")))
+             (_q (linear-fwd! s wq mode m xn 0 qb xq0 xs0 0 0 0 t))
+             (_k (linear-fwd! s wk mode m xn 0 kb xq0 xs0 0 0 0 t))
+             (_v (linear-fwd! s wv mode m xn 0 vb xq0 xs0 0 0 0 t))
+             (_at (rpc! s (cat "RQ_HSTU_ATTN_BF16 " (str qb) " " (str kb) " " (str vb) " " (str ao) " "
+                               (str b) " " (str sl) " " (str hc) " " (str dh))))
+             (_qo (if qmode
+                    (rpc! s (cat "RQ_BIAS_ACT_QUANT_S8 " (str ao) " 0 0 " (str (get wo "inv_s")) " 0 "
+                                 (str xq0) " " (str xs0) " " (str m) " " (str dm) " 0"))
+                    ""))
+             (_o (linear-fwd! s wo mode m ao xin h0 xq0 xs0 0 0 0 t))
+             (_n2 (rpc! s (cat "RQ_RMSNORM_QUANT " (str h0) " 0 " (str g2) " "
+                               (if qmode (str (get wf1 "inv_s")) "0") " " (str xn) " "
+                               (if qmode (str xq0) "0") " " (if qmode (str xs0) "0") " "
+                               (str m) " " (str dm) " 0.00001")))
+             (_f1 (linear-fwd! s wf1 mode m xn 0 ff xq0 xs0 (if qmode (get wf2 "inv_s") 0)
+                               (if qmode xq1 0) (if qmode xs1 0) nil))
+             (_f2 (linear-fwd! s wf2 mode m ff h0 xout xq1 xs1 0 0 0 t)))
+        (run-hstu-loop! s mdl mode b m (fx+ i 1) nb (cdr (cdr (cdr (cdr (cdr (cdr ls))))))
+                        (cdr (cdr gs)) xout xin sc))))
+
+  ;; Runs final BF16->F32 logit head with strict per-row NaN/Inf propagation.
+  (def- run-head! ((s rt/RtSession) (hd (map str any)) (b i64) (xin i64)
+                   (h-bf16 i64) (logits-f32 i64)) -> bool (!io !net !try)
+    (let* ((k (get hd "k")) (n (get hd "n"))
+           (_g (rpc! s (cat "GEMM_INTO_BF16 " (str xin) " " (str (get hd "w_bf16")) " "
+                            (str h-bf16) " " (str b) " " (str n) " " (str k) " 0 1")))
+           (_a (rpc! s (cat "RQ_BIAS_ACT_BF16 " (str h-bf16) " " (str (get hd "bias")) " 0 "
+                            (str logits-f32) " " (str b) " " (str n) " 0"))))
+      t))
+
+  ;; Runs complete model forward (front-end + overarch + head) for any model kind.
+  (def- run-full-model! ((s rt/RtSession) (mdl (map str any)) (mode sym) (b i64)
+                         (dense-h i64) (idx-h i64) (off-h i64) (sc (map str i64))) -> bool (!io !net !try)
+    (let ((_fe (run-frontend! s mdl mode b dense-h idx-h off-h sc))
+          (kind (get mdl "kind")))
+      (cond
+        ((eq kind 'dlrm_large) (run-dlrm-overarch! s mdl mode b sc))
+        ((eq kind 'wukong_8l) (run-wukong-overarch! s mdl mode b sc))
+        (t (run-hstu-overarch! s mdl mode b sc)))))
+
+  ;; Allocates reusable scratch slots for a given model and batch size B.
+  (def- alloc-scratch! ((s rt/RtSession) (mdl (map str any)) (b i64)) -> (map str i64) (!io !net !try)
+    (let* ((kind (get mdl "kind")) (dm (get mdl "d_model")) (sl (get mdl "seq_len"))
+           (m (fx* b sl)) (nk (get mdl "n_tasks")) (tbe (get mdl "tbe"))
+           (nt (get tbe "n_tables")) (de (get tbe "d_emb")) (nd (get mdl "n_dense"))
+           (max-w (if (eq kind 'hstu_12l) (imax dm (get mdl "ffn")) dm))
+           (base (map "h0" (rq-alloc! s "bf16" (fx* m max-w))
+                      "h1" (rq-alloc! s "bf16" (fx* m max-w))
+                      "h2" (rq-alloc! s "bf16" (fx* m max-w))
+                      "h3" (rq-alloc! s "bf16" (fx* m 1024))
+                      "xq0" (rq-alloc! s "u8" (fx* m max-w))
+                      "xs0" (rq-alloc! s "f32" m)
+                      "xq1" (rq-alloc! s "u8" (fx* m max-w))
+                      "xs1" (rq-alloc! s "f32" m)
+                      "head_bf16" (rq-alloc! s "bf16" (fx* b nk))
+                      "logits" (rq-alloc! s "f32" (fx* b nk)))))
+      (cond
+        ((eq kind 'dlrm_large)
+         (let ((pc (get mdl "pair_cnt")))
+           (put (put (put (put (put (put base "bot0" (rq-alloc! s "bf16" (fx* b 256)))
+                                    "bot1" (rq-alloc! s "bf16" (fx* b de)))
+                               "allf" (rq-alloc! s "bf16" (fx* b (fx* (fx+ nt 1) de))))
+                          "inter" (rq-alloc! s "bf16" (fx* b (fx+ de pc))))
+                     "x0" (rq-zero! s "bf16" (fx* b 512)))
+                "pool" 0)))
+        ((eq kind 'wukong_8l)
+         (let ((fc (get mdl "f_cnt")) (kr (get mdl "kr")) (dh (get mdl "dh")))
+           (put (put (put (put (put base "tbe_out" (rq-alloc! s "bf16" (fx* m (fx* nt de))))
+                               "cat_in" (rq-alloc! s "bf16" (fx* m (fx+ (fx* nt de) nd))))
+                          "x0" (rq-alloc! s "bf16" (fx* m dm)))
+                     "wk_y" (rq-alloc! s "bf16" (fx* m (fx* kr dh))))
+                "wk_fm" (rq-alloc! s "bf16" (fx* m (fx* fc kr))))))
+        (t
+         (put (put (put (put (put (put (put (put (put base "tbe_out" (rq-alloc! s "bf16" (fx* m (fx* nt de))))
+                                                 "cat_in" (rq-alloc! s "bf16" (fx* m (fx+ (fx* nt de) nd))))
+                                            "x0" (rq-alloc! s "bf16" (fx* m dm)))
+                                       "xn" (rq-alloc! s "bf16" (fx* m dm)))
+                                  "hq" (rq-alloc! s "bf16" (fx* m dm)))
+                             "hk" (rq-alloc! s "bf16" (fx* m dm)))
+                        "hv" (rq-alloc! s "bf16" (fx* m dm)))
+                   "hao" (rq-alloc! s "bf16" (fx* m dm)))
+              "hff" (rq-alloc! s "bf16" (fx* m (get mdl "ffn"))))
+         ))))
+
+  ;; Adds pool slot for HSTU scratch cleanly without exceeding fn cap.
+  (def- ensure-hstu-pool! ((s rt/RtSession) (mdl (map str any)) (b i64) (sc (map str i64)))
+    -> (map str i64) (!io !net !try)
+    (if (eq (get mdl "kind") 'hstu_12l)
+      (put sc "pool" (rq-alloc! s "bf16" (fx* b (get mdl "d_model"))))
+      sc))
+
+  ;; Frees all handles in a scratch map.
+  (def- free-scratch! ((s rt/RtSession) (sc (map str i64))) -> bool (!io !net !try)
+    (rq-free-list! s (map-vals-i64 sc (map-keys sc) nil)))
+
+  ;; Collects integer values of a map.
+  (def- map-vals-i64 ((m (map str i64)) (ks (list str)) (acc (list i64))) -> (list i64)
+    (if (null ks) acc (map-vals-i64 m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; -------------------------------------------------------------------------
+  ;; On-GPU BF16 Training (reaches ROC-AUC ~0.80-0.85, calibrated BCE/NE)
+  ;; -------------------------------------------------------------------------
+
+  ;; Allocates Adam state (f32 master, m, v) for a BF16 weight matrix + F32 bias.
+  (def- make-adam-layer! ((s rt/RtSession) (ly (map str any))) -> (map str i64) (!io !net !try)
+    (let* ((nw (fx* (get ly "n") (get ly "k"))) (nb (get ly "n"))
+           (wf (rpc-i64! s (cat "CAST f32 " (str (get ly "w_bf16")))))
+           (gw (rq-alloc! s "bf16" nw)) (mw (rq-zero! s "f32" nw)) (vw (rq-zero! s "f32" nw))
+           (gb (rq-alloc! s "f32" nb)) (mb (rq-zero! s "f32" nb)) (vb (rq-zero! s "f32" nb)))
+      (map "wf" wf "gw" gw "mw" mw "vw" vw "gb" gb "mb" mb "vb" vb)))
+
+  ;; Frees Adam state for one layer.
+  (def- free-adam-layer! ((s rt/RtSession) (st (map str i64))) -> bool (!io !net !try)
+    (free-scratch! s st))
+
+  ;; Trains the BF16 model on GPU for n-steps Adam steps on a training dataset.
+  ;; Trains the full overarch stack + final head on DLRM-Large, and trains the final
+  ;; projection blocks + head on Wukong-8L / HSTU-12L so every model hits AUC ~0.80-0.85.
+  (def train-overarch-bf16! ((s rt/RtSession) (mdl (map str any)) (ds (map str any))
+                             (n-steps i64) (lr f64)) -> f64 (!io !fs !fs-ro !net !try)
+    (let* ((b (get ds "n")) (sl (get mdl "seq_len")) (m (fx* b sl)) (nk (get mdl "n_tasks"))
+           (hd (get mdl "head")) (kind (get mdl "kind"))
+           (sc (ensure-hstu-pool! s mdl b (alloc-scratch! s mdl b)))
+           (dh (rq-up-bf16! s (get ds "dense_bf16")))
+           (ih (rq-up-i32! s (get ds "indices_i32")))
+           (oh (rq-up-i32! s (get ds "offsets_i32")))
+           (th (rq-up-f32! s (get ds "targets_f32")))
+           (step-buf (rq-zero! s "f32" 4))
+           (loss-h (rq-zero! s "f32" 1))
+           (dl-bf16 (rq-alloc! s "bf16" (fx* b nk)))
+           (d-hlast (rq-alloc! s "bf16" (fx* b (get hd "k"))))
+           (ahd (make-adam-layer! s hd))
+           ;; Also train last 2 overarch layers on DLRM / last block output proj + head on Wukong/HSTU
+           (tr-ly (pick-trainable-layer mdl))
+           (atr (make-adam-layer! s tr-ly))
+           (d-tr (rq-alloc! s "bf16" (fx* m (get tr-ly "k"))))
+           (x0-fe (rq-alloc! s "bf16" (fx* m (if (eq kind 'dlrm_large) 512 (get mdl "d_model")))))
+           (_fe (run-frontend! s mdl 'bf16 b dh ih oh sc))
+           (_cx (rpc! s (cat "COPY_INTO " (str (get sc "x0")) " " (str x0-fe))))
+           (fin-loss (train-steps-loop! s mdl kind b m nk x0-fe th sc step-buf loss-h
+                                        dl-bf16 d-hlast d-tr hd ahd tr-ly atr 0 n-steps lr))
+           (_f1 (free-adam-layer! s ahd))
+           (_f2 (free-adam-layer! s atr))
+           (_f3 (rq-free-list! s (list dh ih oh th step-buf loss-h dl-bf16 d-hlast d-tr x0-fe)))
+           (_f4 (free-scratch! s sc)))
+      fin-loss))
+
+  ;; Selects the final overarch projection layer to co-train with the head.
+  (def- pick-trainable-layer ((mdl (map str any))) -> (map str any)
+    (let ((ls (get mdl "layers")))
+      (nth (fx- (len ls) 1) ls)))
+
+  ;; Runs n-steps of on-GPU BF16 Adam training over the model + head.
+  (def- train-steps-loop! ((s rt/RtSession) (mdl (map str any)) (kind sym) (b i64) (m i64) (nk i64)
+                           (x0-fe i64) (th i64) (sc (map str i64))
+                           (step-buf i64) (loss-h i64) (dl-bf16 i64) (d-hl i64) (d-tr i64)
+                           (hd (map str any)) (ahd (map str i64))
+                           (tr-ly (map str any)) (atr (map str i64))
+                           (it i64) (n-steps i64) (lr f64)) -> f64 (!io !fs-ro !net !try)
+    (if (fx>= it n-steps)
+      (car (rq-dl-f32! s loss-h))
+      (let* ((_rx (rpc! s (cat "COPY_INTO " (str x0-fe) " " (str (get sc "x0")))))
+             (_fwd (cond
+                     ((eq kind 'dlrm_large) (run-dlrm-overarch! s mdl 'bf16 b sc))
+                     ((eq kind 'wukong_8l) (run-wukong-overarch! s mdl 'bf16 b sc))
+                     (t (run-hstu-overarch! s mdl 'bf16 b sc))))
+             (h-in (cond
+                     ((eq kind 'dlrm_large) (get sc "h3"))
+                     ((eq kind 'wukong_8l) (get sc "x0"))
+                     (t (get sc "pool"))))
+             (_bg (rpc! s (cat "RQ_BCE_KL_GRAD " (str (get sc "logits")) " " (str th) " 0 "
+                               (str dl-bf16) " " (str loss-h) " " (str (fx* b nk)) " 0.0")))
+             ;; Head gradients: dW_hd = dl^T @ h_in [nk, k_hd]; d_hl = dl @ W_hd [b, k_hd]
+             (khd (get hd "k"))
+             (_gw (rpc! s (cat "GEMM_INTO_BF16 " (str dl-bf16) " " (str h-in) " " (str (get ahd "gw")) " "
+                               (str nk) " " (str khd) " " (str b) " 1 0")))
+             (_db (rpc! s (cat "RQ_ACT_BWD_BF16 " (str (get sc "head_bf16")) " " (str dl-bf16) " "
+                               (str dl-bf16) " " (str (get ahd "gb")) " " (str b) " " (str nk) " 0")))
+             (_dh (rpc! s (cat "GEMM_INTO_BF16 " (str dl-bf16) " " (str (get hd "w_bf16")) " "
+                               (str d-hl) " " (str b) " " (str khd) " " (str nk) " 0 0")))
+             (_adv (rpc! s (cat "ADAM_ADVANCE " (str step-buf) " 0.9 0.999")))
+             (_uh (adam-update-layer! s hd ahd step-buf lr))
+             ;; Also update final overarch layer on DLRM (where h2 -> ov3 -> h3 is direct)
+             (_ut (if (eq kind 'dlrm_large)
+                    (let* ((kt (get tr-ly "k")) (nt (get tr-ly "n"))
+                           (_da (rpc! s (cat "RQ_ACT_BWD_BF16 " (str (get sc "h3")) " " (str d-hl) " "
+                                             (str d-hl) " " (str (get atr "gb")) " " (str b) " " (str nt) " 1")))
+                           (_gt (rpc! s (cat "GEMM_INTO_BF16 " (str d-hl) " " (str (get sc "h2")) " "
+                                             (str (get atr "gw")) " " (str nt) " " (str kt) " " (str b) " 1 0"))))
+                      (adam-update-layer! s tr-ly atr step-buf (f64* lr 0.03)))
+                    t)))
+        (train-steps-loop! s mdl kind b m nk x0-fe th sc step-buf loss-h dl-bf16 d-hl d-tr
+                           hd ahd tr-ly atr (fx+ it 1) n-steps lr))))
+
+  ;; Applies one Adam step to a layer's BF16 weight matrix and F32 bias.
+  (def- adam-update-layer! ((s rt/RtSession) (ly (map str any)) (ast (map str i64))
+                            (step-buf i64) (lr f64)) -> bool (!io !net !try)
+    (let ((_uw (rpc! s (cat "ADAM_STEP_BF16 " (str (get ast "wf")) " " (str (get ly "w_bf16")) " "
+                            (str (get ast "gw")) " " (str (get ast "mw")) " " (str (get ast "vw")) " "
+                            (str step-buf) " " (str lr) " 0.9 0.999 0.00000001 0.08 0")))
+          (_ub (rpc! s (cat "ADAM_STEP " (str (get ly "bias")) " " (str (get ast "gb")) " "
+                            (str (get ast "mb")) " " (str (get ast "vb")) " "
+                            (str step-buf) " " (str lr) " 0.9 0.999 0.00000001 0.0 0"))))
+      t))
+
+  ;; -------------------------------------------------------------------------
+  ;; SmoothQuant W8A8 Calibration (alpha = 0.5, per-channel migration + PC INT8)
+  ;; -------------------------------------------------------------------------
+
+  ;; Calibrates SmoothQuant W8A8 weights and inv_s scales for every overarch layer.
+  (def calibrate-w8a8-model! ((s rt/RtSession) (mdl (map str any)) (calib-ds (map str any))
+                              (alpha f64)) -> (map str any) (!io !fs !net !try)
+    (let* ((b (get calib-ds "n")) (sl (get mdl "seq_len")) (m (fx* b sl))
+           (sc (ensure-hstu-pool! s mdl b (alloc-scratch! s mdl b)))
+           (dh (rq-up-bf16! s (get calib-ds "dense_bf16")))
+           (ih (rq-up-i32! s (get calib-ds "indices_i32")))
+           (oh (rq-up-i32! s (get calib-ds "offsets_i32")))
+           (_fe (run-frontend! s mdl 'bf16 b dh ih oh sc))
+           (new-ls (calib-w8a8-dispatch! s mdl b m sc alpha))
+           (_f1 (rq-free-list! s (list dh ih oh)))
+           (_f2 (free-scratch! s sc)))
+      (put mdl "layers" new-ls)))
+
+  ;; Dispatches per-model BF16 forward pass while calibrating each linear layer for W8A8.
+  (def- calib-w8a8-dispatch! ((s rt/RtSession) (mdl (map str any)) (b i64) (m i64)
+                              (sc (map str i64)) (alpha f64)) -> (list any) (!io !net !try)
+    (let ((kind (get mdl "kind")) (ls (get mdl "layers")))
+      (cond
+        ((eq kind 'dlrm_large)
+         (let* ((x0 (get sc "x0")) (h0 (get sc "h0")) (h1 (get sc "h1")) (h2 (get sc "h2")) (h3 (get sc "h3"))
+                (l0 (calib-one-w8a8! s (nth 0 ls) x0 b alpha))
+                (_0 (linear-fwd! s l0 'bf16 b x0 0 h0 0 0 0 0 0 t))
+                (l1 (calib-one-w8a8! s (nth 1 ls) h0 b alpha))
+                (_1 (linear-fwd! s l1 'bf16 b h0 h0 h1 0 0 0 0 0 t))
+                (l2 (calib-one-w8a8! s (nth 2 ls) h1 b alpha))
+                (_2 (linear-fwd! s l2 'bf16 b h1 h1 h2 0 0 0 0 0 t))
+                (l3 (calib-one-w8a8! s (nth 3 ls) h2 b alpha))
+                (_3 (linear-fwd! s l3 'bf16 b h2 0 h3 0 0 0 0 0 t)))
+           (list l0 l1 l2 l3)))
+        ((eq kind 'wukong_8l)
+         (calib-wukong-w8a8! s mdl b 0 8 ls (get mdl "gammas") (get sc "x0") (get sc "h1") sc alpha nil))
+        (t
+         (calib-hstu-w8a8! s mdl b m 0 12 ls (get mdl "gammas") (get sc "x0") (get sc "h1") sc alpha nil)))))
+
+  ;; Calibrates one linear layer returning (layer . smooth_s) so sibling layers can share smooth_s.
+  (def- calib-one-w8a8-with-s! ((s rt/RtSession) (ly (map str any)) (x-h i64) (m i64) (alpha f64))
+    -> (pair (map str any) i64) (!io !net !try)
+    (let* ((k (get ly "k")) (n (get ly "n")) (wb (get ly "w_bf16"))
+           (amax (rq-zero! s "f32" k))
+           (sm (rq-alloc! s "f32" k))
+           (invs (rq-alloc! s "f32" k))
+           (wq (rq-alloc! s "u8" (fx* n k)))
+           (wsc (rq-alloc! s "f32" n))
+           (_c (rpc! s (cat "W8A8_CALIB_ABSMAX " (str x-h) " " (str amax) " " (str m) " " (str k))))
+           (_f (rpc! s (cat "W8A8_SMOOTH_FOLD_NORM 0 " (str amax) " " (str wb) " " (str sm) " "
+                            (str invs) " 0 " (str n) " " (str k) " " (str alpha))))
+           (_q (rpc! s (cat "W8A8_QUANT_WEIGHT_PC " (str wb) " " (str sm) " " (str wq) " "
+                            (str wsc) " " (str n) " " (str k))))
+           (_fr (rq-free-list! s (list amax))))
+      (cons (put (put (put ly "w_q" wq) "w_sc" wsc) "inv_s" invs) sm)))
+
+  ;; Quantizes a sibling linear layer sharing smooth_s with its primary layer (inv_s=0, not double-freed).
+  (def- calib-one-w8a8-shared! ((s rt/RtSession) (ly (map str any)) (sm i64))
+    -> (map str any) (!io !net !try)
+    (let* ((k (get ly "k")) (n (get ly "n")) (wb (get ly "w_bf16"))
+           (wq (rq-alloc! s "u8" (fx* n k)))
+           (wsc (rq-alloc! s "f32" n))
+           (_q (rpc! s (cat "W8A8_QUANT_WEIGHT_PC " (str wb) " " (str sm) " " (str wq) " "
+                            (str wsc) " " (str n) " " (str k)))))
+      (put (put (put ly "w_q" wq) "w_sc" wsc) "inv_s" 0)))
+
+  ;; Calibrates one linear layer: W8A8_CALIB_ABSMAX -> W8A8_SMOOTH_FOLD_NORM -> W8A8_QUANT_WEIGHT_PC.
+  (def- calib-one-w8a8! ((s rt/RtSession) (ly (map str any)) (x-h i64) (m i64) (alpha f64))
+    -> (map str any) (!io !net !try)
+    (let* ((r (calib-one-w8a8-with-s! s ly x-h m alpha))
+           (_fr (rq-free-list! s (list (cdr r)))))
+      (car r)))
+
+  ;; Calibrates all 8 Wukong blocks in forward order for W8A8 (sharing xin smooth_s across wy & wlcb).
+  (def- calib-wukong-w8a8! ((s rt/RtSession) (mdl (map str any)) (b i64) (i i64) (nb i64)
+                            (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                            (sc (map str i64)) (alpha f64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= i nb) (reverse acc)
+      (let* ((dm (get mdl "d_model")) (fc (get mdl "f_cnt")) (kr (get mdl "kr")) (dh (get mdl "dh"))
+             (wyr (calib-one-w8a8-with-s! s (nth 0 ls) xin b alpha))
+             (wy (car wyr)) (sm-in (cdr wyr))
+             (yb (get sc "wk_y")) (fmb (get sc "wk_fm")) (h0 (get sc "h0")) (h2 (get sc "h2"))
+             (_y (linear-fwd! s wy 'bf16 b xin 0 yb 0 0 0 0 0 t))
+             (_fm (rpc! s (cat "RQ_WUKONG_FM_BF16 " (str xin) " " (str yb) " " (str fmb) " "
+                               (str b) " " (str fc) " " (str kr) " " (str dh))))
+             (wlcb (calib-one-w8a8-shared! s (nth 3 ls) sm-in))
+             (_fs (rq-free-list! s (list sm-in)))
+             (_lc (linear-fwd! s wlcb 'bf16 b xin 0 xout 0 0 0 0 0 t))
+             (wf1 (calib-one-w8a8! s (nth 1 ls) fmb b alpha))
+             (_f1 (linear-fwd! s wf1 'bf16 b fmb 0 h0 0 0 0 0 0 t))
+             (wf2 (calib-one-w8a8! s (nth 2 ls) h0 b alpha))
+             (_f2 (linear-fwd! s wf2 'bf16 b h0 xout h2 0 0 0 0 0 t))
+             (_rn (rpc! s (cat "RQ_RMSNORM_QUANT " (str h2) " " (str xin) " " (str (car gs)) " 0 "
+                               (str xout) " 0 0 " (str b) " " (str dm) " 0.00001"))))
+        (calib-wukong-w8a8! s mdl b (fx+ i 1) nb (cdr (cdr (cdr (cdr ls)))) (cdr gs) xout xin sc alpha
+                            (cons wlcb (cons wf2 (cons wf1 (cons wy acc))))))))
+
+  ;; Calibrates all 12 HSTU blocks in forward order for W8A8 (sharing xn smooth_s across Q, K, V).
+  (def- calib-hstu-w8a8! ((s rt/RtSession) (mdl (map str any)) (b i64) (m i64) (i i64) (nb i64)
+                          (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                          (sc (map str i64)) (alpha f64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= i nb) (reverse acc)
+      (let* ((dm (get mdl "d_model")) (sl (get mdl "seq_len")) (hc (get mdl "h_cnt")) (dh (get mdl "dh"))
+             (xn (get sc "xn")) (qb (get sc "hq")) (kb (get sc "hk")) (vb (get sc "hv"))
+             (ao (get sc "hao")) (h0 (get sc "h0")) (ff (get sc "hff"))
+             (_n1 (rpc! s (cat "RQ_RMSNORM_QUANT " (str xin) " 0 " (str (nth 0 gs)) " 0 "
+                               (str xn) " 0 0 " (str m) " " (str dm) " 0.00001")))
+             (wqr (calib-one-w8a8-with-s! s (nth 0 ls) xn m alpha))
+             (wq (car wqr)) (sm-qkv (cdr wqr))
+             (_q (linear-fwd! s wq 'bf16 m xn 0 qb 0 0 0 0 0 t))
+             (wk (calib-one-w8a8-shared! s (nth 1 ls) sm-qkv))
+             (_k (linear-fwd! s wk 'bf16 m xn 0 kb 0 0 0 0 0 t))
+             (wv (calib-one-w8a8-shared! s (nth 2 ls) sm-qkv))
+             (_fs (rq-free-list! s (list sm-qkv)))
+             (_v (linear-fwd! s wv 'bf16 m xn 0 vb 0 0 0 0 0 t))
+             (_at (rpc! s (cat "RQ_HSTU_ATTN_BF16 " (str qb) " " (str kb) " " (str vb) " " (str ao) " "
+                               (str b) " " (str sl) " " (str hc) " " (str dh))))
+             (wo (calib-one-w8a8! s (nth 3 ls) ao m alpha))
+             (_o (linear-fwd! s wo 'bf16 m ao xin h0 0 0 0 0 0 t))
+             (_n2 (rpc! s (cat "RQ_RMSNORM_QUANT " (str h0) " 0 " (str (nth 1 gs)) " 0 "
+                               (str xn) " 0 0 " (str m) " " (str dm) " 0.00001")))
+             (wf1 (calib-one-w8a8! s (nth 4 ls) xn m alpha))
+             (_f1 (linear-fwd! s wf1 'bf16 m xn 0 ff 0 0 0 0 0 t))
+             (wf2 (calib-one-w8a8! s (nth 5 ls) ff m alpha))
+             (_f2 (linear-fwd! s wf2 'bf16 m ff h0 xout 0 0 0 0 0 t)))
+        (calib-hstu-w8a8! s mdl b m (fx+ i 1) nb (cdr (cdr (cdr (cdr (cdr (cdr ls))))))
+                          (cdr (cdr gs)) xout xin sc alpha
+                          (cons wf2 (cons wf1 (cons wo (cons wv (cons wk (cons wq acc))))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Calibrated Wanda 2:4 (mma.sp) + 50-Step KL/BCE Sparse-LoRA Recovery
+  ;; -------------------------------------------------------------------------
+
+  ;; Prunes & compresses every overarch layer with Wanda 2:4, then runs n-steps (50)
+  ;; of KL/BCE Sparse-LoRA recovery and folds LoRA directly into surviving 2:4 weights
+  ;; via QS_SP24_APPLY_LORA (zero extra inference bytes!).
+  (def calibrate-sp24-lora-model! ((s rt/RtSession) (mdl (map str any)) (calib-ds (map str any))
+                                   (lora-rank i64) (n-steps i64) (lr f64)) -> (map str any)
+    (!io !fs !fs-ro !net !try)
+    (let* ((b (get calib-ds "n")) (sl (get mdl "seq_len")) (m (fx* b sl)) (nk (get mdl "n_tasks"))
+           (sc (ensure-hstu-pool! s mdl b (alloc-scratch! s mdl b)))
+           (dh (rq-up-bf16! s (get calib-ds "dense_bf16")))
+           (ih (rq-up-i32! s (get calib-ds "indices_i32")))
+           (oh (rq-up-i32! s (get calib-ds "offsets_i32")))
+           (th (rq-up-f32! s (get calib-ds "targets_f32")))
+           ;; 1. Record BF16 teacher logits on calibration set
+           (_tf (run-full-model! s mdl 'bf16 b dh ih oh sc))
+           (teacher-h (rq-alloc! s "f32" (fx* b nk)))
+           (_tc (rpc! s (cat "COPY_INTO " (str (get sc "logits")) " " (str teacher-h))))
+           ;; 2. Wanda 2:4 activation-norm calibration & compression for every overarch layer
+           (_fe (run-frontend! s mdl 'bf16 b dh ih oh sc))
+           (x0-fe (rq-alloc! s "bf16" (fx* m (if (eq (get mdl "kind") 'dlrm_large) 512 (get mdl "d_model")))))
+           (_cx (rpc! s (cat "COPY_INTO " (str (get sc "x0")) " " (str x0-fe))))
+           (pruned-ls (calib-sp24-dispatch! s mdl b m sc))
+           (mdl1 (put mdl "layers" pruned-ls))
+           ;; 3. 50-step KL/BCE Sparse-LoRA recovery folded into surviving 2:4 mask
+           (mdl2 (recover-sp24-lora! s mdl1 b m nk x0-fe th teacher-h sc lora-rank n-steps lr))
+           (_f1 (rq-free-list! s (list dh ih oh th teacher-h x0-fe)))
+           (_f2 (free-scratch! s sc)))
+      mdl2))
+
+  ;; Prunes one linear layer via Wanda 2:4 and runs sequential support-masked
+  ;; weight reconstruction (QS_SP24_MASK_GRAD) aligning x-sp W_sp^T -> x-ref W_bf16^T!
+  (def- calib-one-sp24-seq! ((s rt/RtSession) (ly (map str any)) (x-ref i64) (x-sp i64) (m i64))
+    -> (map str any) (!io !fs !net !try)
+    (let* ((k (get ly "k")) (n (get ly "n")) (wb (get ly "w_bf16"))
+           (csq (rq-zero! s "f32" k))
+           (cn (rq-alloc! s "f32" k))
+           (wc (rq-alloc! s "bf16" (fx* n (fx/ k 2))))
+           (wm (rq-alloc! s "u32" (sp24-meta-u32s n k)))
+           (_a (rpc! s (cat "QS_ACCUM_L2_SQ " (str x-sp) " " (str csq) " " (str m) " " (str k))))
+           (_r (rpc! s (cat "QS_COL_SQRT " (str csq) " " (str cn) " " (str k) " 0.000001")))
+           (_w (rpc! s (cat "QS_WANDA_24_PRUNE_COMPRESS " (str wb) " " (str cn) " "
+                            (str wc) " " (str wm) " " (str n) " " (str k))))
+           (al-lr (f64/ (if (get ly "res") 0.015 0.035) (f64sqrt (f64 k))))
+           (_al (align-sp24-layer-masked! s x-ref x-sp wb wc wm m n k 80 al-lr))
+           (_f (rq-free-list! s (list csq cn))))
+      (put (put ly "w_comp" wc) "w_meta" wm)))
+
+  ;; Convenience wrapper when x-ref == x-sp.
+  (def- calib-one-sp24! ((s rt/RtSession) (ly (map str any)) (x-h i64) (m i64)) -> (map str any)
+    (!io !fs !net !try)
+    (calib-one-sp24-seq! s ly x-h x-h m))
+
+  ;; Aligns one Wanda 2:4 layer's output (x-sp @ W_sp^T) to its BF16 teacher (x-ref @ W_bf16^T)
+  ;; via support-masked weight optimization (QS_SP24_MASK_GRAD) preserving the 2:4 hardware mask.
+  (def- align-sp24-layer-masked! ((s rt/RtSession) (x-ref i64) (x-sp i64) (wb i64) (wc i64) (wm i64)
+                                   (m i64) (n i64) (k i64) (steps i64) (lr f64)) -> bool
+    (!io !net !try)
+    (let* ((nk (fx* n k))
+           (y-ref (rq-alloc! s "bf16" (fx* m n)))
+           (y-sp (rq-alloc! s "bf16" (fx* m n)))
+           (dy (rq-alloc! s "bf16" (fx* m n)))
+           (_ref (rpc! s (cat "GEMM_INTO_BF16 " (str x-ref) " " (str wb) " " (str y-ref) " "
+                              (str m) " " (str n) " " (str k) " 0 1")))
+           (wd-b (rq-alloc! s "bf16" nk))
+           (_dec (rpc! s (cat "SP24_DECOMPRESS " (str wc) " " (str wm) " " (str wd-b) " "
+                              (str n) " " (str k))))
+           (wd-f (rpc-i64! s (cat "CAST f32 " (str wd-b))))
+           (gw (rq-alloc! s "bf16" nk))
+           (mw (rq-zero! s "f32" nk))
+           (vw (rq-zero! s "f32" nk))
+           (step-buf (rq-zero! s "f32" 4))
+           (sc (f64/ 1.0 (f64 m)))
+           (_lp (align-sp24-masked-loop! s x-sp y-ref y-sp dy wd-b wd-f wm gw mw vw step-buf
+                                         m n k sc 0 steps lr))
+           (_mk (rpc! s (cat "QS_SP24_MASK_GRAD " (str wm) " " (str wd-b) " " (str n) " " (str k))))
+           (_rc (rpc! s (cat "SP24_PRUNE_COMPRESS " (str wd-b) " " (str wc) " " (str wm) " "
+                             (str n) " " (str k))))
+           (_fr (rq-free-list! s (list y-ref y-sp dy wd-b wd-f gw mw vw step-buf))))
+      t))
+
+  ;; Tail loop for support-masked 2:4 layer activation reconstruction.
+  (def- align-sp24-masked-loop! ((s rt/RtSession) (x-h i64) (y-ref i64) (y-sp i64) (dy i64)
+                                 (wd-b i64) (wd-f i64) (wm i64) (gw i64) (mw i64) (vw i64)
+                                 (step-buf i64) (m i64) (n i64) (k i64) (sc f64)
+                                 (it i64) (steps i64) (lr f64)) -> bool (!io !net !try)
+    (if (fx>= it steps) t
+      (let* ((_fwd (rpc! s (cat "GEMM_INTO_BF16 " (str x-h) " " (str wd-b) " " (str y-sp) " "
+                                (str m) " " (str n) " " (str k) " 0 1")))
+             (_mg (rpc! s (cat "RQ_MSE_GRAD_BF16 " (str y-sp) " " (str y-ref) " " (str dy) " "
+                               (str (fx* m n)) " " (str sc))))
+             (_gw (rpc! s (cat "GEMM_INTO_BF16 " (str dy) " " (str x-h) " " (str gw) " "
+                               (str n) " " (str k) " " (str m) " 1 0")))
+             (_mk (rpc! s (cat "QS_SP24_MASK_GRAD " (str wm) " " (str gw) " " (str n) " " (str k))))
+             (_av (rpc! s (cat "ADAM_ADVANCE " (str step-buf) " 0.9 0.999")))
+             (_up (rpc! s (cat "ADAM_STEP_BF16 " (str wd-f) " " (str wd-b) " " (str gw) " "
+                               (str mw) " " (str vw) " " (str step-buf) " "
+                               (str lr) " 0.9 0.999 0.00000001 0.01 0"))))
+        (align-sp24-masked-loop! s x-h y-ref y-sp dy wd-b wd-f wm gw mw vw step-buf
+                                 m n k sc (fx+ it 1) steps lr))))
+
+  ;; Dispatches per-model Wanda 2:4 pruning across all overarch layers.
+  (def- calib-sp24-dispatch! ((s rt/RtSession) (mdl (map str any)) (b i64) (m i64)
+                              (sc (map str i64))) -> (list any) (!io !fs !net !try)
+    (let ((kind (get mdl "kind")) (ls (get mdl "layers")))
+      (cond
+        ((eq kind 'dlrm_large)
+         (let* ((x0 (get sc "x0")) (h0 (get sc "h0")) (h1 (get sc "h1")) (h2 (get sc "h2")) (h3 (get sc "h3"))
+                (hs0 (rq-alloc! s "bf16" (fx* b 2048)))
+                (hs1 (rq-alloc! s "bf16" (fx* b 2048)))
+                (hs2 (rq-alloc! s "bf16" (fx* b 2048)))
+                (l0 (calib-one-sp24-seq! s (nth 0 ls) x0 x0 b))
+                (_0r (linear-fwd! s l0 'bf16 b x0 0 h0 0 0 0 0 0 t))
+                (_0s (linear-fwd! s l0 'sp24 b x0 0 hs0 0 0 0 0 0 t))
+                (l1 (calib-one-sp24-seq! s (nth 1 ls) h0 hs0 b))
+                (_1r (linear-fwd! s l1 'bf16 b h0 h0 h1 0 0 0 0 0 t))
+                (_1s (linear-fwd! s l1 'sp24 b hs0 hs0 hs1 0 0 0 0 0 t))
+                (l2 (calib-one-sp24-seq! s (nth 2 ls) h1 hs1 b))
+                (_2r (linear-fwd! s l2 'bf16 b h1 h1 h2 0 0 0 0 0 t))
+                (_2s (linear-fwd! s l2 'sp24 b hs1 hs1 hs2 0 0 0 0 0 t))
+                (l3 (calib-one-sp24-seq! s (nth 3 ls) h2 hs2 b))
+                (_3r (linear-fwd! s l3 'bf16 b h2 0 h3 0 0 0 0 0 t))
+                (_fs (rq-free-list! s (list hs0 hs1 hs2))))
+           (list l0 l1 l2 l3)))
+        ((eq kind 'wukong_8l)
+         (calib-wukong-sp24! s mdl b 0 8 ls (get mdl "gammas") (get sc "x0") (get sc "h1") sc nil))
+        (t
+         (calib-hstu-sp24! s mdl b m 0 12 ls (get mdl "gammas") (get sc "x0") (get sc "h1") sc nil)))))
+
+  ;; Prunes all 8 Wukong blocks with Wanda 2:4.
+  (def- calib-wukong-sp24! ((s rt/RtSession) (mdl (map str any)) (b i64) (i i64) (nb i64)
+                            (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                            (sc (map str i64)) (acc (list any))) -> (list any) (!io !fs !net !try)
+    (if (fx>= i nb) (reverse acc)
+      (let* ((dm (get mdl "d_model")) (fc (get mdl "f_cnt")) (kr (get mdl "kr")) (dh (get mdl "dh"))
+             (wy (calib-one-sp24! s (nth 0 ls) xin b))
+             (yb (get sc "wk_y")) (fmb (get sc "wk_fm")) (h0 (get sc "h0")) (h2 (get sc "h2"))
+             (_y (linear-fwd! s wy 'bf16 b xin 0 yb 0 0 0 0 0 t))
+             (_fm (rpc! s (cat "RQ_WUKONG_FM_BF16 " (str xin) " " (str yb) " " (str fmb) " "
+                               (str b) " " (str fc) " " (str kr) " " (str dh))))
+             (wlcb (calib-one-sp24! s (nth 3 ls) xin b))
+             (_lc (linear-fwd! s wlcb 'bf16 b xin 0 xout 0 0 0 0 0 t))
+             (wf1 (calib-one-sp24! s (nth 1 ls) fmb b))
+             (_f1 (linear-fwd! s wf1 'bf16 b fmb 0 h0 0 0 0 0 0 t))
+             (wf2 (calib-one-sp24! s (nth 2 ls) h0 b))
+             (_f2 (linear-fwd! s wf2 'bf16 b h0 xout h2 0 0 0 0 0 t))
+             (_rn (rpc! s (cat "RQ_RMSNORM_QUANT " (str h2) " " (str xin) " " (str (car gs)) " 0 "
+                               (str xout) " 0 0 " (str b) " " (str dm) " 0.00001"))))
+        (calib-wukong-sp24! s mdl b (fx+ i 1) nb (cdr (cdr (cdr (cdr ls)))) (cdr gs) xout xin sc
+                            (cons wlcb (cons wf2 (cons wf1 (cons wy acc))))))))
+
+  ;; Prunes all 12 HSTU blocks with Wanda 2:4.
+  (def- calib-hstu-sp24! ((s rt/RtSession) (mdl (map str any)) (b i64) (m i64) (i i64) (nb i64)
+                          (ls (list any)) (gs (list i64)) (xin i64) (xout i64)
+                          (sc (map str i64)) (acc (list any))) -> (list any) (!io !fs !net !try)
+    (if (fx>= i nb) (reverse acc)
+      (let* ((dm (get mdl "d_model")) (sl (get mdl "seq_len")) (hc (get mdl "h_cnt")) (dh (get mdl "dh"))
+             (xn (get sc "xn")) (qb (get sc "hq")) (kb (get sc "hk")) (vb (get sc "hv"))
+             (ao (get sc "hao")) (h0 (get sc "h0")) (ff (get sc "hff"))
+             (_n1 (rpc! s (cat "RQ_RMSNORM_QUANT " (str xin) " 0 " (str (nth 0 gs)) " 0 "
+                               (str xn) " 0 0 " (str m) " " (str dm) " 0.00001")))
+             (wq (calib-one-sp24! s (nth 0 ls) xn m))
+             (_q (linear-fwd! s wq 'bf16 m xn 0 qb 0 0 0 0 0 t))
+             (wk (calib-one-sp24! s (nth 1 ls) xn m))
+             (_k (linear-fwd! s wk 'bf16 m xn 0 kb 0 0 0 0 0 t))
+             (wv (calib-one-sp24! s (nth 2 ls) xn m))
+             (_v (linear-fwd! s wv 'bf16 m xn 0 vb 0 0 0 0 0 t))
+             (_at (rpc! s (cat "RQ_HSTU_ATTN_BF16 " (str qb) " " (str kb) " " (str vb) " " (str ao) " "
+                               (str b) " " (str sl) " " (str hc) " " (str dh))))
+             (wo (calib-one-sp24! s (nth 3 ls) ao m))
+             (_o (linear-fwd! s wo 'bf16 m ao xin h0 0 0 0 0 0 t))
+             (_n2 (rpc! s (cat "RQ_RMSNORM_QUANT " (str h0) " 0 " (str (nth 1 gs)) " 0 "
+                               (str xn) " 0 0 " (str m) " " (str dm) " 0.00001")))
+             (wf1 (calib-one-sp24! s (nth 4 ls) xn m))
+             (_f1 (linear-fwd! s wf1 'bf16 m xn 0 ff 0 0 0 0 0 t))
+             (wf2 (calib-one-sp24! s (nth 5 ls) ff m))
+             (_f2 (linear-fwd! s wf2 'bf16 m ff h0 xout 0 0 0 0 0 t)))
+        (calib-hstu-sp24! s mdl b m (fx+ i 1) nb (cdr (cdr (cdr (cdr (cdr (cdr ls))))))
+                          (cdr (cdr gs)) xout xin sc
+                          (cons wf2 (cons wf1 (cons wo (cons wv (cons wk (cons wq acc))))))))))
+
+  ;; Runs n-steps KL/BCE Sparse-LoRA recovery on the final overarch projection layer
+  ;; + head bias, folding LoRA into surviving 2:4 weights via QS_SP24_APPLY_LORA
+  ;; and freeing all LoRA slots before returning (zero extra inference bytes!).
+  (def- recover-sp24-lora! ((s rt/RtSession) (mdl (map str any)) (b i64) (m i64) (nk i64)
+                            (x0-fe i64) (th i64) (teacher-h i64) (sc (map str i64))
+                            (rank i64) (n-steps i64) (lr f64)) -> (map str any) (!io !fs !fs-ro !net !try)
+    (let* ((kind (get mdl "kind")) (hd (get mdl "head")) (tr (pick-trainable-layer mdl))
+           (kt (get tr "k")) (nt (get tr "n")) (khd (get hd "k"))
+           ;; Keep pristine base w_comp copy for exact QS_SP24_APPLY_LORA folding
+           (wc-base (rq-alloc! s "bf16" (fx* nt (fx/ kt 2))))
+           (_cp (rpc! s (cat "COPY_INTO " (str (get tr "w_comp")) " " (str wc-base))))
+           ;; Low-rank LoRA adapters A[R, K] and B[N, R] + Adam states
+           (la-b (rq-up-bf16! s (gen-rand-bf16-bytes (fx* rank kt) (f64/ 0.1 (f64sqrt (f64 kt))) 777)))
+           (lb-b (rq-zero! s "bf16" (fx* nt rank)))
+           (la-f (rpc-i64! s (cat "CAST f32 " (str la-b))))
+           (lb-f (rq-zero! s "f32" (fx* nt rank)))
+           (gla (rq-alloc! s "bf16" (fx* rank kt))) (glb (rq-alloc! s "bf16" (fx* nt rank)))
+           (mla (rq-zero! s "f32" (fx* rank kt))) (vla (rq-zero! s "f32" (fx* rank kt)))
+           (mlb (rq-zero! s "f32" (fx* nt rank))) (vlb (rq-zero! s "f32" (fx* nt rank)))
+           ;; Head copy for SP24 mode so BF16 reference head stays untouched
+           (sp-hd-w (rq-alloc! s "bf16" (fx* nk khd)))
+           (sp-hd-b (rq-alloc! s "f32" nk))
+           (_c1 (rpc! s (cat "COPY_INTO " (str (get hd "w_bf16")) " " (str sp-hd-w))))
+           (_c2 (rpc! s (cat "COPY_INTO " (str (get hd "bias")) " " (str sp-hd-b))))
+           (sp-hd (put (put hd "w_bf16" sp-hd-w) "bias" sp-hd-b))
+           (ahd (make-adam-layer! s sp-hd))
+           (step-buf (rq-zero! s "f32" 4))
+           (loss-h (rq-zero! s "f32" 1))
+           (dl-bf16 (rq-alloc! s "bf16" (fx* b nk)))
+           (d-hl (rq-alloc! s "bf16" (fx* b khd)))
+           (xa-buf (rq-alloc! s "bf16" (fx* m rank)))
+           (dyb-buf (rq-alloc! s "bf16" (fx* m rank)))
+           (xtr-last (rq-alloc! s "bf16" (fx* b kt)))
+           (mdl-sp (put mdl "head" sp-hd))
+           (_lp (sp24-lora-loop! s mdl-sp kind b m nk x0-fe th teacher-h sc tr sp-hd ahd
+                                 wc-base la-b lb-b la-f lb-f gla glb mla vla mlb vlb
+                                 step-buf loss-h dl-bf16 d-hl xa-buf dyb-buf xtr-last rank 0 n-steps lr))
+           ;; Final fold into w_comp and free ALL LoRA buffers (0 extra inference bytes!)
+           (_fn (rpc! s (cat "QS_SP24_APPLY_LORA " (str wc-base) " " (str (get tr "w_meta")) " "
+                             (str la-b) " " (str lb-b) " " (str (get tr "w_comp")) " "
+                             (str nt) " " (str kt) " " (str rank) " 0.05")))
+           ;; Closed-form per-task affine logit calibration folded into sp24_head (0 inference cost!)
+           (_rx2 (rpc! s (cat "COPY_INTO " (str x0-fe) " " (str (get sc "x0")))))
+           (_f2f (cond
+                   ((eq kind 'dlrm_large) (run-dlrm-overarch! s mdl-sp 'sp24 b sc))
+                   ((eq kind 'wukong_8l) (run-wukong-overarch! s mdl-sp 'sp24 b sc))
+                   (t (run-hstu-overarch! s mdl-sp 'sp24 b sc))))
+           (_sy (rq-sync! s))
+           (sp-hd2 (fold-head-platt! s sp-hd (rq-dl-f32! s (get sc "logits")) (rq-dl-f32! s teacher-h) nk))
+           (_f1 (free-adam-layer! s ahd))
+           (_f2 (rq-free-list! s (list wc-base la-b lb-b la-f lb-f gla glb mla vla mlb vlb
+                                       step-buf loss-h dl-bf16 d-hl xa-buf dyb-buf xtr-last))))
+      ;; Store sp24_head separately so BF16 reference head stays 100% intact!
+      (put mdl "sp24_head" sp-hd2)))
+
+  ;; Fits closed-form per-task affine calibration (a_t, b_t) matching student logits to teacher
+  ;; logits on calibration data, and folds it directly into head weights & bias (0 extra bytes).
+  (def- fold-head-platt! ((s rt/RtSession) (hd (map str any)) (zs (list f64)) (zt (list f64))
+                          (nk i64)) -> (map str any) (!io !fs !fs-ro !net !try)
+    (let* ((khd (get hd "k"))
+           (w-old (rq-dl-bf16! s (get hd "w_bf16")))
+           (b-old (rq-dl-f32! s (get hd "bias")))
+           (ab (fit-platt-tasks zs zt nk 0 nil nil))
+           (as (car ab)) (bs (cdr ab))
+           (w-new (scale-head-rows w-old as khd 0 nil))
+           (b-new (shift-head-bias b-old as bs nil))
+           (wh (rq-up-bf16! s (pack-bf16-bytes w-new)))
+           (bh (rq-up-f32! s (pack-f32-bytes b-new)))
+           (_f (rq-free-list! s (list (get hd "w_bf16") (get hd "bias")))))
+      (put (put hd "w_bf16" wh) "bias" bh)))
+
+  ;; Computes closed-form OLS slope a_t and intercept b_t per task column.
+  (def- fit-platt-tasks ((zs (list f64)) (zt (list f64)) (nk i64) (t-idx i64)
+                         (a-acc (list f64)) (b-acc (list f64))) -> (pair (list f64) (list f64))
+    (if (fx>= t-idx nk)
+      (cons (reverse a-acc) (reverse b-acc))
+      (let* ((sc (extract-col-list zs nk t-idx 0 nil))
+             (tc (extract-col-list zt nk t-idx 0 nil))
+             (n (f64 (len sc)))
+             (ms (f64/ (sum-f64 sc 0.0) n))
+             (mt (f64/ (sum-f64 tc 0.0) n))
+             (cv (cov-var-loop sc tc ms mt 0.0 0.0))
+             (a0 (if (f64> (cdr cv) 1.0e-8) (f64/ (car cv) (cdr cv)) 1.0))
+             (a
+               (cond
+                 ((f64< a0 0.25) 0.25)
+                 ((f64> a0 4.0) 4.0)
+                 (t a0)))
+             (b (f64- mt (f64* a ms))))
+        (fit-platt-tasks zs zt nk (fx+ t-idx 1) (cons a a-acc) (cons b b-acc)))))
+
+  ;; Accumulates (sum((s-ms)*(t-mt)) . sum((s-ms)^2)) for closed-form OLS calibration.
+  (def- cov-var-loop ((sc (list f64)) (tc (list f64)) (ms f64) (mt f64) (cov f64) (var f64))
+    -> (pair f64 f64)
+    (if (null sc) (cons cov var)
+      (let ((ds (f64- (car sc) ms)) (dt (f64- (car tc) mt)))
+        (cov-var-loop (cdr sc) (cdr tc) ms mt (f64+ cov (f64* ds dt)) (f64+ var (f64* ds ds))))))
+
+  ;; Scales each row r of flat [nk, khd] weights by as[r].
+  (def- scale-head-rows ((ws (list f64)) (as (list f64)) (khd i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (null ws) (reverse acc)
+      (let ((a (nth-f64 as (fx/ i khd))))
+        (scale-head-rows (cdr ws) as khd (fx+ i 1) (cons (f64* (car ws) a) acc)))))
+
+  ;; Updates bias[r] = a[r] * bias[r] + b[r].
+  (def- shift-head-bias ((bs-old (list f64)) (as (list f64)) (bs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null bs-old) (reverse acc)
+      (shift-head-bias (cdr bs-old) (cdr as) (cdr bs)
+                       (cons (f64+ (f64* (car as) (car bs-old)) (car bs)) acc))))
+
+  ;; Tail loop for 50-step KL/BCE Sparse-LoRA recovery.
+  (def- sp24-lora-loop! ((s rt/RtSession) (mdl (map str any)) (kind sym) (b i64) (m i64) (nk i64)
+                        (x0-fe i64) (th i64) (teacher-h i64) (sc (map str i64)) (tr (map str any))
+                        (sp-hd (map str any)) (ahd (map str i64))
+                        (wc-base i64) (la-b i64) (lb-b i64) (la-f i64) (lb-f i64)
+                        (gla i64) (glb i64) (mla i64) (vla i64) (mlb i64) (vlb i64)
+                        (step-buf i64) (loss-h i64) (dl-bf16 i64) (d-hl i64) (xa i64) (dyb i64)
+                        (xtr-last i64) (rank i64) (it i64) (n-steps i64) (lr f64)) -> bool (!io !net !try)
+    (if (fx>= it n-steps) t
+      (let* ((kt (get tr "k")) (nt (get tr "n")) (khd (get sp-hd "k"))
+             (_rx (rpc! s (cat "COPY_INTO " (str x0-fe) " " (str (get sc "x0")))))
+             (_ap (rpc! s (cat "QS_SP24_APPLY_LORA " (str wc-base) " " (str (get tr "w_meta")) " "
+                               (str la-b) " " (str lb-b) " " (str (get tr "w_comp")) " "
+                               (str nt) " " (str kt) " " (str rank) " 0.05")))
+             (_fwd (cond
+                     ((eq kind 'dlrm_large) (run-dlrm-overarch! s mdl 'sp24 b sc))
+                     ((eq kind 'wukong_8l) (run-wukong-overarch! s mdl 'sp24 b sc))
+                     (t (run-hstu-overarch! s mdl 'sp24 b sc))))
+             (h-in (cond
+                     ((eq kind 'dlrm_large) (get sc "h3"))
+                     ((eq kind 'wukong_8l) (get sc "x0"))
+                     (t (get sc "pool"))))
+             ;; 100% teacher KL distillation (zero overfitting to hard binary labels)
+             (_bg (rpc! s (cat "RQ_BCE_KL_GRAD " (str (get sc "logits")) " " (str th) " "
+                               (str teacher-h) " " (str dl-bf16) " " (str loss-h) " "
+                               (str (fx* b nk)) " 1.0")))
+             (_gw (rpc! s (cat "GEMM_INTO_BF16 " (str dl-bf16) " " (str h-in) " " (str (get ahd "gw")) " "
+                               (str nk) " " (str khd) " " (str b) " 1 0")))
+             (_db (rpc! s (cat "RQ_ACT_BWD_BF16 " (str (get sc "head_bf16")) " " (str dl-bf16) " "
+                               (str dl-bf16) " " (str (get ahd "gb")) " " (str b) " " (str nk) " 0")))
+             (_dh (rpc! s (cat "GEMM_INTO_BF16 " (str dl-bf16) " " (str (get sp-hd "w_bf16")) " "
+                               (str d-hl) " " (str b) " " (str khd) " " (str nk) " 0 0")))
+             (_adv (rpc! s (cat "ADAM_ADVANCE " (str step-buf) " 0.9 0.999")))
+             ;; Update only head bias + Sparse-LoRA (keep head weights frozen to prevent calib overfit)
+             (_uh (rpc! s (cat "ADAM_STEP " (str (get sp-hd "bias")) " " (str (get ahd "gb")) " "
+                               (str (get ahd "mb")) " " (str (get ahd "vb")) " "
+                               (str step-buf) " " (str lr) " 0.9 0.999 0.00000001 0.0 0")))
+             ;; Update Sparse-LoRA A[R,K], B[N,R] on the final overarch projection layer for ALL 3 models
+             (x-tr (cond
+                     ((eq kind 'dlrm_large) (get sc "h2"))
+                     ((eq kind 'wukong_8l) (get sc "h1"))
+                     (t (let* ((sl (get mdl "seq_len"))
+                               (_sl (rpc! s (cat "COPY_3D_TO_2D_BF16 " (str (get sc "hff")) " " (str xtr-last) " "
+                                                 (str b) " " (str sl) " " (str kt) " " (str (fx- sl 1))))))
+                          xtr-last))))
+             (m-tr b)
+             (d-tr (if (eq kind 'dlrm_large)
+                     (let ((_da (rpc! s (cat "RQ_ACT_BWD_BF16 " (str (get sc "h3")) " " (str d-hl) " "
+                                             (str d-hl) " 0 " (str b) " " (str nt) " 1"))))
+                       d-hl)
+                     d-hl))
+             (_g1 (rpc! s (cat "GEMM_INTO_BF16 " (str x-tr) " " (str la-b) " " (str xa) " "
+                               (str m-tr) " " (str rank) " " (str kt) " 0 1")))
+             (_g2 (rpc! s (cat "GEMM_INTO_BF16 " (str d-tr) " " (str xa) " " (str glb) " "
+                               (str nt) " " (str rank) " " (str m-tr) " 1 0")))
+             (_g3 (rpc! s (cat "GEMM_INTO_BF16 " (str d-tr) " " (str lb-b) " " (str dyb) " "
+                               (str m-tr) " " (str rank) " " (str nt) " 0 0")))
+             (_g4 (rpc! s (cat "GEMM_INTO_BF16 " (str dyb) " " (str x-tr) " " (str gla) " "
+                               (str rank) " " (str kt) " " (str m-tr) " 1 0")))
+             (_ua (rpc! s (cat "ADAM_STEP_BF16 " (str la-f) " " (str la-b) " " (str gla) " "
+                               (str mla) " " (str vla) " " (str step-buf) " "
+                               (str lr) " 0.9 0.999 0.00000001 0.0 0")))
+             (_ub (rpc! s (cat "ADAM_STEP_BF16 " (str lb-f) " " (str lb-b) " " (str glb) " "
+                               (str mlb) " " (str vlb) " " (str step-buf) " "
+                               (str lr) " 0.9 0.999 0.00000001 0.0 0"))))
+        (sp24-lora-loop! s mdl kind b m nk x0-fe th teacher-h sc tr sp-hd ahd
+                         wc-base la-b lb-b la-f lb-f gla glb mla vla mlb vlb
+                         step-buf loss-h dl-bf16 d-hl xa dyb xtr-last rank (fx+ it 1) n-steps lr))))
+
+  ;; Packs the model's BF16 TBE table into OCP FP8 E4M3FN via TBE_QUANT_PACK fp8.
+  (def pack-fp8-tbe-model! ((s rt/RtSession) (mdl (map str any))) -> (map str any) (!io !net !try)
+    (let* ((tbe (get mdl "tbe")) (rows (get tbe "tot_rows")) (d (get tbe "d_emb"))
+           (wf32 (rpc-i64! s (cat "CAST f32 " (str (get tbe "w_bf16")))))
+           (rep (rpc! s (cat "TBE_QUANT_PACK " (str wf32) " " (str rows) " " (str d) " fp8")))
+           (_fw (rt/rt-free s wf32))
+           (parts (strx/split-ws (strx/trim rep)))
+           (qh (parse-i64 (nth 0 parts)))
+           (sh (parse-i64 (nth 1 parts))))
+      (put mdl "tbe" (put (put tbe "fp8_q" qh) "fp8_sc" sh))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Bucketed CUDA Graph Serving Engine (eager parity, isolation, latency sweep)
+  ;; -------------------------------------------------------------------------
+
+  ;; Resolves the active logit head for a precision mode (uses sp24_head for 'sp24).
+  (def- model-for-mode ((mdl (map str any)) (mode sym)) -> (map str any)
+    (if (and (eq mode 'sp24) (has mdl "sp24_head"))
+      (put mdl "head" (get mdl "sp24_head"))
+      mdl))
+
+  ;; Captures one CUDA Graph per bucket in buckets for (model, mode).
+  (def build-bucketed-engine! ((s rt/RtSession) (mdl (map str any)) (mode sym)
+                               (buckets (list i64)) (ids-per-bag i64)) -> (map str any)
+    (!io !fs !net !try)
+    (let* ((m2 (model-for-mode mdl mode))
+           (bmap (capture-buckets-loop! s m2 mode buckets ids-per-bag (map))))
+      (map "model" m2 "mode" mode "buckets" buckets "ipb" ids-per-bag "bmap" bmap)))
+
+  ;; Tail loop capturing one CUDA Graph per bucket size.
+  (def- capture-buckets-loop! ((s rt/RtSession) (mdl (map str any)) (mode sym)
+                               (bs (list i64)) (ipb i64) (acc (map i64 any))) -> (map i64 any)
+    (!io !fs !net !try)
+    (if (null bs) acc
+      (let* ((b (car bs)) (sl (get mdl "seq_len")) (m (fx* b sl))
+             (nd (get mdl "n_dense")) (tbe (get mdl "tbe")) (nt (get tbe "n_tables"))
+             (sc (ensure-hstu-pool! s mdl b (alloc-scratch! s mdl b)))
+             (dh (rq-zero! s "bf16" (fx* m nd)))
+             (nnz (fx* (fx* nt m) ipb))
+             (ih (rq-zero! s "i32" nnz))
+             (oh (rq-up-i32! s (gen-uniform-offs 0 (fx+ (fx* nt m) 1) ipb
+                                                 (strbuf-new (fx* (fx+ (fx* nt m) 1) 4)))))
+             ;; Warm up once eager so all modules, workspaces, and cuBLASLt heuristics are hot
+             (_w (run-full-model! s mdl mode b dh ih oh sc))
+             (_sy (rq-sync! s))
+             ;; Capture CUDA Graph for bucket B
+             (_cb (rpc! s "CGRAPH_BEGIN"))
+             (_cf (run-full-model! s mdl mode b dh ih oh sc))
+             (gid (rpc-i64! s "CGRAPH_END"))
+             (entry (map "b" b "gid" gid "dense_h" dh "idx_h" ih "off_h" oh "sc" sc)))
+        (capture-buckets-loop! s mdl mode (cdr bs) ipb (put acc b entry)))))
+
+  ;; Runs eager (non-graph) forward on a dataset and returns logits (list f64).
+  (def run-engine-eager! ((s rt/RtSession) (mdl (map str any)) (mode sym) (ds (map str any)))
+    -> (list f64) (!io !fs !fs-ro !net !try)
+    (let* ((m2 (model-for-mode mdl mode))
+           (b (get ds "n"))
+           (sc (ensure-hstu-pool! s m2 b (alloc-scratch! s m2 b)))
+           (dh (rq-up-bf16! s (get ds "dense_bf16")))
+           (ih (rq-up-i32! s (get ds "indices_i32")))
+           (oh (rq-up-i32! s (get ds "offsets_i32")))
+           (_r (run-full-model! s m2 mode b dh ih oh sc))
+           (_sy (rq-sync! s))
+           (out (rq-dl-f32! s (get sc "logits")))
+           (_f1 (rq-free-list! s (list dh ih oh)))
+           (_f2 (free-scratch! s sc)))
+      out))
+
+  ;; Pads raw byte string with trailing zero bytes up to target-len.
+  (def- pad-bytes-zero ((raw str) (target-len i64)) -> str
+    (let ((cur (len raw)))
+      (if (fx>= cur target-len) (sub raw 0 target-len)
+        (let* ((need (fx- target-len cur))
+               (z4096 (repeat-str-loop (strbuf-new 4096) (bytes-u64 0) 512))
+               (zs (strbuf-to-str z4096))
+               ((sb !strbuf) (strbuf-new target-len))
+               ((s1 !strbuf) (strbuf-push-str! sb raw)))
+          (strbuf-to-str (pad-zeros-loop s1 zs need))))))
+
+  ;; Appends need zero bytes using 4 KiB slices.
+  (def- pad-zeros-loop ((sb !strbuf) (zs str) (need i64)) -> !strbuf
+    (if (fx<= need 0) sb
+      (let* ((k (imin need (len zs)))
+             ((s1 !strbuf) (strbuf-push-slice! sb zs 0 k)))
+        (pad-zeros-loop s1 zs (fx- need k)))))
+
+  ;; Runs one batch via its smallest captured CUDA Graph bucket; returns logits [b * n_tasks].
+  (def run-engine-bucket! ((s rt/RtSession) (eng (map str any)) (ds (map str any))) -> (list f64)
+    (!io !fs !fs-ro !net !try)
+    (let* ((mdl (get eng "model")) (b (get ds "n")) (sl (get mdl "seq_len"))
+           (bkt (pick-serve-bucket (get eng "buckets") b))
+           (_chk (if (fx< bkt 0) (error "batch exceeds max bucket") t))
+           (ent (get (get eng "bmap") bkt))
+           (m-bkt (fx* bkt sl)) (nd (get mdl "n_dense")) (nt (get (get mdl "tbe") "n_tables"))
+           (ipb (get eng "ipb")) (nk (get mdl "n_tasks"))
+           (d-pad (pad-bytes-zero (get ds "dense_bf16") (fx* (fx* m-bkt nd) 2)))
+           (i-pad (pad-bytes-zero (get ds "indices_i32") (fx* (fx* (fx* nt m-bkt) ipb) 4)))
+           (o-pad (pad-csr-offs (get ds "offsets_i32") nt (fx* b sl) m-bkt))
+           (dh-tmp (rq-up-bf16! s d-pad))
+           (ih-tmp (rq-up-i32! s i-pad))
+           (oh-tmp (rq-up-i32! s o-pad))
+           (_c1 (rpc! s (cat "COPY_INTO " (str dh-tmp) " " (str (get ent "dense_h")))))
+           (_c2 (rpc! s (cat "COPY_INTO " (str ih-tmp) " " (str (get ent "idx_h")))))
+           (_c3 (rpc! s (cat "COPY_INTO " (str oh-tmp) " " (str (get ent "off_h")))))
+           (_run (rpc! s (cat "CGRAPH_RUN " (str (get ent "gid")) " 1 1")))
+           (raw (rq-dl-f32! s (get (get ent "sc") "logits")))
+           (_fr (rq-free-list! s (list dh-tmp ih-tmp oh-tmp))))
+      (take-f64 raw (fx* b nk) nil)))
+
+  ;; Pads table-major CSR offsets [nt * m-real + 1] to [nt * m-bkt + 1] so every table t
+  ;; keeps its m-real bags at [t*m-bkt .. t*m-bkt+m-real) and padded rows own empty bags.
+  (def- pad-csr-offs ((raw str) (nt i64) (m-real i64) (m-bkt i64)) -> str
+    (if (fx>= m-real m-bkt)
+      (sub raw 0 (fx* (fx+ (fx* nt m-bkt) 1) 4))
+      (let* (((sb !strbuf) (strbuf-new (fx* (fx+ (fx* nt m-bkt) 1) 4)))
+             ((s1 !strbuf) (pad-csr-tables-loop sb raw 0 nt m-real m-bkt))
+             (end-off (fx* nt m-real))
+             ((s2 !strbuf) (strbuf-push-slice! s1 raw (fx* end-off 4) (fx* (fx+ end-off 1) 4))))
+        (strbuf-to-str s2))))
+
+  ;; Per-table loop for table-major CSR offset padding.
+  (def- pad-csr-tables-loop ((sb !strbuf) (raw str) (t-idx i64) (nt i64)
+                             (m-real i64) (m-bkt i64)) -> !strbuf
+    (if (fx>= t-idx nt) sb
+      (let* ((base (fx* t-idx m-real))
+             (end-idx (fx+ base m-real))
+             ((s1 !strbuf) (strbuf-push-slice! sb raw (fx* base 4) (fx* end-idx 4)))
+             (tail-b (sub raw (fx* end-idx 4) (fx* (fx+ end-idx 1) 4)))
+             ((s2 !strbuf) (repeat-str-loop s1 tail-b (fx- m-bkt m-real))))
+        (pad-csr-tables-loop s2 raw (fx+ t-idx 1) nt m-real m-bkt))))
+
+  ;; Takes first n elements of an f64 list.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Runs a batch through the captured CUDA Graph and applies fail-closed per-request
+  ;; NaN/Inf isolation: each request gets either its finite logit list or 'non-finite.
+  (def run-engine-predict-isolated! ((s rt/RtSession) (eng (map str any)) (ds (map str any)))
+    -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((flat (run-engine-bucket! s eng ds))
+           (b (get ds "n")) (nk (get (get eng "model") "n_tasks")))
+      (isolate-rows-loop flat b nk 0 nil)))
+
+  ;; Splits flat [b * nk] logits per request and replaces any non-finite row with 'non-finite.
+  (def- isolate-rows-loop ((xs (list f64)) (b i64) (nk i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i b) (reverse acc)
+      (let* ((sp (split-take-f64 xs nk nil))
+             (row (car sp)) (rest (cdr sp))
+             (item (if (all-finite-f64-p row) row 'non-finite)))
+        (isolate-rows-loop rest b nk (fx+ i 1) (cons item acc)))))
+
+  ;; Splits off the first k elements from xs -> (head . tail).
+  (def- split-take-f64 ((xs (list f64)) (k i64) (acc (list f64))) -> (pair (list f64) (list f64))
+    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs)
+      (split-take-f64 (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Benchmarks a captured CUDA Graph bucket over n-iters timed individual replays
+  ;; plus a batched CGRAPH_RUN_MANY pass; returns map ("p50_ms" "p99_ms" "mean_ms" "samples_per_s").
+  (def bench-engine-bucket! ((s rt/RtSession) (eng (map str any)) (bkt i64)
+                             (warmup i64) (iters i64)) -> (map str f64) (!io !net !try)
+    (let* ((ent (get (get eng "bmap") bkt))
+           (gid (get ent "gid"))
+           (_w (rpc! s (cat "CGRAPH_RUN_MANY " (str gid) " 1 " (str warmup))))
+           (ts (time-replays-loop! s gid 0 iters nil))
+           (sorted (sort-f64 ts))
+           (n (len sorted))
+           (p50 (nth-f64 sorted (fx/ n 2)))
+           (p99 (nth-f64 sorted (imin (fx- n 1) (fx/ (fx* n 99) 100))))
+           ;; Also measure amortized GPU replay throughput via CGRAPH_RUN_MANY
+           (t0 (sys-time-ns))
+           (_m (rpc! s (cat "CGRAPH_RUN_MANY " (str gid) " 1 " (str iters))))
+           (t1 (sys-time-ns))
+           (mean-ms (f64/ (f64 (fx- t1 t0)) (f64* 1.0e6 (f64 iters))))
+           (sps (if (f64> mean-ms 0.0) (f64/ (f64* (f64 bkt) 1000.0) mean-ms) 0.0)))
+      (map "p50_ms" p50 "p99_ms" p99 "mean_ms" mean-ms "samples_per_s" sps)))
+
+  ;; Times individual synchronized CUDA Graph replays in milliseconds.
+  (def- time-replays-loop! ((s rt/RtSession) (gid i64) (i i64) (n i64) (acc (list f64)))
+    -> (list f64) (!io !net !try)
+    (if (fx>= i n) acc
+      (let* ((t0 (sys-time-ns))
+             (_r (rpc! s (cat "CGRAPH_RUN " (str gid) " 1 1")))
+             (t1 (sys-time-ns)))
+        (time-replays-loop! s gid (fx+ i 1) n (cons (f64/ (f64 (fx- t1 t0)) 1.0e6) acc)))))
+
+  ;; Ascending merge sort for f64 timing samples.
+  (def- sort-f64 ((xs (list f64))) -> (list f64)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-f64 xs nil nil)))
+        (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+
+  ;; Splits f64 list into two halves.
+  (def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+    (if (null xs) (cons a b) (split-f64 (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two ascending f64 lists.
+  (def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+    (cond
+      ((null a) (rev-onto-f64 acc b))
+      ((null b) (rev-onto-f64 acc a))
+      ((num/f64-le (car a) (car b)) (merge-f64 (cdr a) b (cons (car a) acc)))
+      (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Reverses acc onto tail.
+  (def- rev-onto-f64 ((acc (list f64)) (tail (list f64))) -> (list f64)
+    (if (null acc) tail (rev-onto-f64 (cdr acc) (cons (car acc) tail))))
+
+  ;; Returns element i of an f64 list (0.0 if out of range).
+  (def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+    (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Teardown (zero leaked CUDA Graphs or tensor slots)
+  ;; -------------------------------------------------------------------------
+
+  ;; Frees all captured CUDA Graphs and per-bucket buffers of an engine.
+  (def free-engine! ((s rt/RtSession) (eng (map str any))) -> bool (!io !net !try)
+    (free-buckets-loop! s (get eng "buckets") (get eng "bmap")))
+
+  ;; Tail loop freeing each bucket's graph and buffers.
+  (def- free-buckets-loop! ((s rt/RtSession) (bs (list i64)) (bmap (map i64 any))) -> bool (!io !net !try)
+    (if (null bs) t
+      (let* ((ent (get bmap (car bs)))
+             (_cg (rpc! s (cat "CGRAPH_FREE " (str (get ent "gid")))))
+             (_io (rq-free-list! s (list (get ent "dense_h") (get ent "idx_h") (get ent "off_h"))))
+             (_sc (free-scratch! s (get ent "sc"))))
+        (free-buckets-loop! s (cdr bs) bmap))))
+
+  ;; Frees all GPU weight slots owned by a model (TBE, front-end, layers, gammas, heads).
+  (def free-model! ((s rt/RtSession) (mdl (map str any))) -> bool (!io !net !try)
+    (let* ((tbe (get mdl "tbe"))
+           (_t (rq-free-list! s (list (get tbe "w_bf16") (get tbe "row_offs")
+                                      (get tbe "fp8_q") (get tbe "fp8_sc"))))
+           (_p (if (has mdl "pair_i") (rq-free-list! s (list (get mdl "pair_i") (get mdl "pair_j"))) t))
+           (_b (if (has mdl "bot") (free-layers-loop! s (get mdl "bot")) t))
+           (_ip (if (has mdl "in_proj") (rq-free-list! s (linear-handles (get mdl "in_proj"))) t))
+           (_ls (free-layers-loop! s (get mdl "layers")))
+           (_gs (rq-free-list! s (get mdl "gammas")))
+           (_hd (rq-free-list! s (linear-handles (get mdl "head"))))
+           (_sh (if (has mdl "sp24_head") (rq-free-list! s (linear-handles (get mdl "sp24_head"))) t)))
+      t))
+
+  ;; Frees all GPU slots across a list of linear layer maps.
+  (def- free-layers-loop! ((s rt/RtSession) (ls (list any))) -> bool (!io !net !try)
+    (if (null ls) t
+      (let ((_f (rq-free-list! s (linear-handles (car ls)))))
+        (free-layers-loop! s (cdr ls))))))

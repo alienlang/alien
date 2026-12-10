@@ -1,0 +1,279 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; -O2 SIMD map vectorization of conditional stores: a loop whose `f64-vec-set` (or `f32-vec-set`, `u8-vec-set`,
+;; `i64-vec-set`, `i32-vec-set`, `vec-set`) runs only on some iterations, `(if c (f64-vec-set dst i x) dst)`, must keep
+;; the skipped elements. The 128-bit map matcher once accepted any store block that jumps to the latch, so -O2 stored
+;; every element (the reproducer printed ((1.0 1.0 1.0 1.0) (1.0 1.0 1.0 1.0))). Each variant is checked at 64, 37 and 5
+;; elements (vector loop only, vector loop plus scalar remainder, short trip) against unconditional maps that must
+;; still vectorize.
+
+;; Exact reproducer: `on` is a 0/1 `if` join compared with the loop-invariant `out`.
+(def- sv-proj-plane! ((src f64-vec) (dst !f64-vec) (i i64) (dim i64) (bit i64) (out i64) (inv f64)) -> f64-vec
+  (if (fx>= i dim)
+    dst
+    (let ((on (if (fx= (fxand i bit) 0) 0 1)))
+      (sv-proj-plane! src (if (fx= on out) (f64-vec-set dst i (f64* (f64-vec-ref src i) inv)) dst)
+                      (fx+ i 1) dim bit out inv))))
+
+;; Driver of the reproducer: the first four lanes of the projected plane.
+(def run ((dim i64) (bit i64) (out i64) (inv f64)) -> (list f64)
+  (let* ((re (f64-vec-make dim 0.5))
+         (v (sv-proj-plane! re (f64-vec-make dim 0.0) 0 dim bit out inv)))
+    (list (f64-vec-ref v 0) (f64-vec-ref v 1) (f64-vec-ref v 2) (f64-vec-ref v 3))))
+
+;; Source lanes `i mod 5 + 0.5`, so every product below is an exact small f64.
+(def- mk-src ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (mk-src (f64-vec-set v i (f64+ (f64 (fxmod i 5)) 0.5)) (fx+ i 1) n)))
+;; Position-weighted f64 checksum: lane i contributes `(i + 1) * v[i]`, so a wrongly written lane changes the sum.
+(def- cks ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (cks v (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref v i) (f64 (fx+ i 1)))))))
+;; Checksum of a whole f64 vector.
+(def- ck ((v f64-vec)) -> f64 (cks v 0 (f64-vec-len v) 0.0))
+;; Fresh zeroed f64 destination.
+(def- z ((n i64)) -> !f64-vec (f64-vec-make n 0.0))
+;; Byte lanes `(i * m + 11) & 255`.
+(def- u8-src ((v !u8-vec) (i i64) (n i64) (m i64)) -> u8-vec
+  (if (fx>= i n) v (u8-src (u8-vec-set v i (fxand (fx+ (fx* i m) 11) 255)) (fx+ i 1) n m)))
+;; Position-weighted byte checksum.
+(def- u8-ck ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-ck v (fx+ i 1) n (fx+ acc (fx* (u8-vec-ref v i) (fx+ i 1))))))
+;; Signed 64-bit lanes `i * m - 7`.
+(def- i64-src ((v !i64-vec) (i i64) (n i64) (m i64)) -> i64-vec
+  (if (fx>= i n) v (i64-src (i64-vec-set v i (fx- (fx* i m) 7)) (fx+ i 1) n m)))
+;; Position-weighted i64 checksum.
+(def- i64-ck ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (i64-ck v (fx+ i 1) n (fx+ acc (fx* (i64-vec-ref v i) (fx+ i 1))))))
+;; Generic vector slots `i + 3`.
+(def- vsrc ((v !vec) (i i64) (n i64)) -> vec
+  (if (fx>= i n) v (vsrc (vec-set v i (fx+ i 3)) (fx+ i 1) n)))
+;; Position-weighted generic vector checksum.
+(def- vck ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (vck v (fx+ i 1) n (fx+ acc (fx* (vec-ref v i) (fx+ i 1))))))
+;; `f32` lanes `s + (i & 63) / 4`, exact in single precision.
+(def- f32-src ((v !f32-vec) (i i64) (n i64) (s f64)) -> f32-vec
+  (if (fx>= i n) v (f32-src (f32-vec-set v i (f64+ s (f64* (f64 (fxand i 63)) 0.25))) (fx+ i 1) n s)))
+;; Position-weighted `f32` checksum.
+(def- f32-ck ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (f32-ck v (fx+ i 1) n (f64+ acc (f64* (f32-vec-ref v i) (f64 (fx+ i 1)))))))
+;; Signed 32-bit lanes `(i & 63) * m - 97`.
+(def- i32-src ((v !i32-vec) (i i64) (n i64) (m i64)) -> i32-vec
+  (if (fx>= i n) v (i32-src (i32-vec-set v i (fx- (fx* (fxand i 63) m) 97)) (fx+ i 1) n m)))
+;; Position-weighted `i32` checksum.
+(def- i32-ck ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (i32-ck v (fx+ i 1) n (fx+ acc (fx* (i32-vec-ref v i) (fx+ i 1))))))
+
+;; Negated compare of the 0/1 join.
+(def- c-ne ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (out i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (if (fx= (fxand i bit) 0) 0 1)))
+      (c-ne src (if (not (fx= on out)) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n bit out k))))
+;; Direct bit test as the store condition.
+(def- c-bit ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-bit src (if (fx= (fxand i bit) 0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n bit k)))
+;; `fx<` threshold on the low index bits.
+(def- c-lt ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (t0 i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-lt src (if (fx< (fxand i 7) t0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n t0 k)))
+;; `fx>` threshold.
+(def- c-gt ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (t0 i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-gt src (if (fx> (fxand i 7) t0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n t0 k)))
+;; `fx<=` threshold.
+(def- c-le ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (t0 i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-le src (if (fx<= (fxand i 7) t0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n t0 k)))
+;; `fx>=` threshold.
+(def- c-ge ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (t0 i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-ge src (if (fx>= (fxand i 7) t0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n t0 k)))
+;; Non-0/1 integer join (7 or -3) compared with `out`.
+(def- c-join73 ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (out i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (if (fx= (fxand i bit) 0) 7 -3)))
+      (c-join73 src (if (fx= on out) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n bit out k))))
+;; Boolean `t`/`nil` join compared with a boolean flag.
+(def- c-bool ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (flag bool) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (fx= (fxand i bit) 0)))
+      (c-bool src (if (eq on flag) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n bit flag k))))
+;; Condition on the loaded source lane.
+(def- c-load ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (thr f64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-load src (if (f64< (f64-vec-ref src i) thr) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst)
+            (fx+ i 1) n thr k)))
+;; Nested diamonds: store only when both low index bits are clear.
+(def- c-nest ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-nest src
+            (if (fx= (fxand i 1) 0) (if (fx= (fxand i 2) 0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) dst)
+            (fx+ i 1) n k)))
+;; Conditional `u8-vec` xor map.
+(def- c-u8 ((a u8-vec) (b u8-vec) (dst !u8-vec) (i i64) (n i64) (bit i64)) -> u8-vec
+  (if (fx>= i n)
+    dst
+    (c-u8 a b (if (fx= (fxand i bit) 0) (u8-vec-set dst i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) dst) (fx+ i 1) n bit)))
+;; Conditional `u8-vec` and map through a 0/1 join compared with `out`.
+(def- c-u8j ((a u8-vec) (b u8-vec) (dst !u8-vec) (i i64) (n i64) (bit i64) (out i64)) -> u8-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (if (fx= (fxand i bit) 0) 0 1)))
+      (c-u8j a b (if (fx= on out) (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) dst) (fx+ i 1) n bit out))))
+;; Conditional `i64-vec` add map.
+(def- c-i64 ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64) (bit i64)) -> i64-vec
+  (if (fx>= i n)
+    dst
+    (c-i64 a b (if (fx= (fxand i bit) 0) (i64-vec-set dst i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) dst)
+           (fx+ i 1) n bit)))
+;; Conditional axpy `al * a[i] + b[i]`.
+(def- c-axpy ((a f64-vec) (b f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (al f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-axpy a b (if (fx= (fxand i bit) 0) (f64-vec-set dst i (f64+ (f64* al (f64-vec-ref a i)) (f64-vec-ref b i))) dst)
+            (fx+ i 1) n bit al)))
+;; Conditional two-vector add.
+(def- c-add ((a f64-vec) (b f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-add a b (if (fx= (fxand i bit) 0) (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) dst)
+           (fx+ i 1) n bit)))
+;; Loop-variant `out` that toggles every iteration.
+(def- c-var ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (out i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (if (fx= (fxand i 2) 0) 0 1)))
+      (c-var src (if (fx= on out) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n (fx- 1 out) k))))
+;; Loop-invariant store condition (all lanes or none).
+(def- c-inv ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (out i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-inv src (if (fx= out 1) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n out k)))
+;; Three-way `cond` join compared with `out`.
+(def- c-cond3 ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (out i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (cond ((fx= (fxmod i 3) 0) 0) ((fx= (fxmod i 3) 1) 1) (t 2))))
+      (c-cond3 src (if (fx= on out) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n out k))))
+;; Index window via `and`.
+(def- c-and ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (lo i64) (hi i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-and src (if (and (fx>= i lo) (fx< i hi)) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n lo hi k)))
+;; Outside of an index window via `or`.
+(def- c-or ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (lo i64) (hi i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-or src (if (or (fx< i lo) (fx>= i hi)) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n lo hi k)))
+;; Conditional generic `vec` update.
+(def- c-vec ((src vec) (dst !vec) (i i64) (n i64) (bit i64)) -> vec
+  (if (fx>= i n)
+    dst
+    (c-vec src (if (fx= (fxand i bit) 0) (vec-set dst i (fx* 2 (vec-ref src i))) dst) (fx+ i 1) n bit)))
+;; Store gated by a byte mask vector.
+(def- c-mask ((src f64-vec) (m u8-vec) (dst !f64-vec) (i i64) (n i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-mask src m (if (fx= (u8-vec-ref m i) 1) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n k)))
+;; Conditional store that first reads the destination lane.
+(def- c-rdst ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-rdst src (if (f64< (f64-vec-ref dst i) 2.0) (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) dst) (fx+ i 1) n k)))
+;; Unconditional store of a conditional value.
+(def- c-val ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (bit i64) (k f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (c-val src (f64-vec-set dst i (if (fx= (fxand i bit) 0) (f64* (f64-vec-ref src i) k) 0.0)) (fx+ i 1) n bit k)))
+;; Control: unconditional f64 scale map (vectorized at -O2).
+(def- u-mul ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (k f64)) -> f64-vec
+  (if (fx>= i n) dst (u-mul src (f64-vec-set dst i (f64* (f64-vec-ref src i) k)) (fx+ i 1) n k)))
+;; Control: unconditional byte xor map (vectorized at -O2).
+(def- u-xor ((a u8-vec) (b u8-vec) (dst !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) dst (u-xor a b (u8-vec-set dst i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) (fx+ i 1) n)))
+;; Conditional `f32-vec` add map.
+(def- c-f32 ((a f32-vec) (b f32-vec) (dst !f32-vec) (i i64) (n i64) (bit i64)) -> f32-vec
+  (if (fx>= i n)
+    dst
+    (c-f32 a b (if (fx= (fxand i bit) 0) (f32-vec-set dst i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) dst)
+           (fx+ i 1) n bit)))
+;; Conditional `f32-vec` scale through a 0/1 join compared with `out`.
+(def- c-f32j ((a f32-vec) (dst !f32-vec) (i i64) (n i64) (bit i64) (out i64) (c f64)) -> f32-vec
+  (if (fx>= i n)
+    dst
+    (let ((on (if (fx= (fxand i bit) 0) 0 1)))
+      (c-f32j a (if (fx= on out) (f32-vec-set dst i (f64* (f32-vec-ref a i) c)) dst) (fx+ i 1) n bit out c))))
+;; Conditional store of an `f32` minimum.
+(def- c-f32min ((a f32-vec) (b f32-vec) (dst !f32-vec) (i i64) (n i64) (bit i64)) -> f32-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (c-f32min a b (if (fx= (fxand i bit) 0) (f32-vec-set dst i (if (f64< x y) x y)) dst) (fx+ i 1) n bit))))
+;; Conditional `i32-vec` add map.
+(def- c-i32 ((a i32-vec) (b i32-vec) (dst !i32-vec) (i i64) (n i64) (bit i64)) -> i32-vec
+  (if (fx>= i n)
+    dst
+    (c-i32 a b (if (fx= (fxand i bit) 0) (i32-vec-set dst i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) dst)
+           (fx+ i 1) n bit)))
+;; Control: unconditional `f32-vec` add map (vectorized at -O2).
+(def- u-f32 ((a f32-vec) (b f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst (u-f32 a b (f32-vec-set dst i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) (fx+ i 1) n)))
+;; Control: unconditional `f32` minimum map (vectorized at -O2).
+(def- u-f32min ((a f32-vec) (b f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))) (u-f32min a b (f32-vec-set dst i (if (f64< x y) x y)) (fx+ i 1) n))))
+;; Control: unconditional `i32-vec` add map (vectorized at -O2).
+(def- u-i32 ((a i32-vec) (b i32-vec) (dst !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) dst (u-i32 a b (i32-vec-set dst i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) (fx+ i 1) n)))
+
+;; The 32-bit lane variants at `n` lanes: conditional `f32`/`i32` maps, then their unconditional controls.
+(def- sweep32 ((n i64)) -> list
+  (let* ((fa (f32-src (f32-vec-make n 0.0) 0 n 1.5))
+         (fb (f32-src (f32-vec-make n 0.0) 0 n -2.25))
+         (ia (i32-src (i32-vec-make n 0) 0 n 7))
+         (ib (i32-src (i32-vec-make n 0) 0 n 3)))
+    (list (f32-ck (c-f32 fa fb (f32-vec-make n 0.0) 0 n 1) 0 n 0.0) (f32-ck (c-f32j fa (f32-vec-make n 0.0) 0 n 1 0 3.0) 0 n 0.0)
+          (f32-ck (c-f32j fa (f32-vec-make n 0.0) 0 n 2 1 3.0) 0 n 0.0) (f32-ck (c-f32min fa fb (f32-vec-make n 0.0) 0 n 1) 0 n 0.0)
+          (i32-ck (c-i32 ia ib (i32-vec-make n 0) 0 n 1) 0 n 0) (f32-ck (u-f32 fa fb (f32-vec-make n 0.0) 0 n) 0 n 0.0)
+          (f32-ck (u-f32min fa fb (f32-vec-make n 0.0) 0 n) 0 n 0.0) (i32-ck (u-i32 ia ib (i32-vec-make n 0) 0 n) 0 n 0))))
+
+;; Every variant at `n` lanes: the reproducer's `sv-proj-plane!` over four (bit, out) pairs, then each sibling.
+(def- sweep ((n i64)) -> list
+  (let* ((s (mk-src (f64-vec-make n 0.0) 0 n))
+         (b (mk-src (f64-vec-make n 0.0) 0 n))
+         (ua (u8-src (u8-vec-make n 0) 0 n 13))
+         (ub (u8-src (u8-vec-make n 0) 0 n 7))
+         (mk (u8-src (u8-vec-make n 0) 0 n 1))
+         (ia (i64-src (i64-vec-make n 0) 0 n 13))
+         (ib (i64-src (i64-vec-make n 0) 0 n 5))
+         (gv (vsrc (vec-make n 0) 0 n)))
+    (list n
+      (list (ck (sv-proj-plane! s (z n) 0 n 1 0 2.0)) (ck (sv-proj-plane! s (z n) 0 n 1 1 2.0))
+            (ck (sv-proj-plane! s (z n) 0 n 2 0 2.0)) (ck (sv-proj-plane! s (z n) 0 n 4 1 2.0)))
+      (list (ck (c-ne s (z n) 0 n 1 0 2.0)) (ck (c-bit s (z n) 0 n 1 2.0)) (ck (c-bit s (z n) 0 n 2 2.0))
+            (ck (c-lt s (z n) 0 n 3 2.0)) (ck (c-gt s (z n) 0 n 3 2.0)) (ck (c-le s (z n) 0 n 3 2.0))
+            (ck (c-ge s (z n) 0 n 3 2.0)))
+      (list (ck (c-join73 s (z n) 0 n 1 7 2.0)) (ck (c-join73 s (z n) 0 n 1 -3 2.0)) (ck (c-join73 s (z n) 0 n 1 0 2.0))
+            (ck (c-bool s (z n) 0 n 1 t 2.0)) (ck (c-bool s (z n) 0 n 1 nil 2.0)) (ck (c-cond3 s (z n) 0 n 1 2.0)))
+      (list (ck (c-load s (z n) 0 n 2.0 2.0)) (ck (c-nest s (z n) 0 n 2.0)) (ck (c-var s (z n) 0 n 0 2.0))
+            (ck (c-inv s (z n) 0 n 1 2.0)) (ck (c-inv s (z n) 0 n 0 2.0)) (ck (c-and s (z n) 0 n 5 20 2.0))
+            (ck (c-or s (z n) 0 n 5 20 2.0)) (ck (c-mask s mk (z n) 0 n 2.0)) (ck (c-rdst s (z n) 0 n 2.0))
+            (ck (c-val s (z n) 0 n 1 2.0)))
+      (list (ck (c-axpy s b (z n) 0 n 1 3.0)) (ck (c-add s b (z n) 0 n 1)))
+      (list (u8-ck (c-u8 ua ub (u8-vec-make n 0) 0 n 1) 0 n 0) (u8-ck (c-u8j ua ub (u8-vec-make n 0) 0 n 1 0) 0 n 0)
+            (i64-ck (c-i64 ia ib (i64-vec-make n 0) 0 n 1) 0 n 0) (vck (c-vec gv (vec-make n 0) 0 n 1) 0 n 0))
+      (list (ck (u-mul s (z n) 0 n 2.0)) (u8-ck (u-xor ua ub (u8-vec-make n 0) 0 n) 0 n 0))
+      (sweep32 n))))
+
+;; The reproducer's two results, then the sweep at 64, 37 and 5 lanes.
+(def main () -> list
+  (list (run 64 1 0 2.0) (run 64 1 1 2.0) (sweep 64) (sweep 37) (sweep 5)))

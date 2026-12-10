@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; DF-10: valid nil/list cases for bytes-concat, string-join, and slice/string cases for slice-eq
+(def main ()
+  (let ((s1 (slice "xxabcyy" 2 5))
+        (s2 (slice "zzabcww" 2 5)))
+    (list
+      (bytes-concat nil)
+      (bytes-concat (list "a"))
+      (bytes-concat (list "a" "bc" "d"))
+      (string-join nil ",")
+      (string-join (list "solo") ",")
+      (string-join (list "a" "b" "c") "-")
+      (slice-eq s1 s2)
+      (slice-eq s1 "abc")
+      (slice-eq "abc" s2)
+      (slice-eq "abc" "abc")
+      (slice-eq s1 "abd"))))

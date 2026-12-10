@@ -1,0 +1,212 @@
+;;; bench/db/bench_htap_dw.aln -- 50,000-row Zero-ETL handoff & live ACR HTAP benchmark
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
+;;; Measures:
+;;;   (a) Zero-copy db-snap->dw-table-fast vs row-by-row dw-db-ingest-snap on 50,000 rows
+;;;   (b) Live --acr -O2 HTAP: concurrent OLTP writer (2,000 txns + CDC) and OLAP reader (20 rollups)
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as dbst)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.db_bridge :as dwb)
+(import db.dw_bridge :as br)
+
+;; Format elapsed nanoseconds as milliseconds with 2 decimal places.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Format ratio a/b with 2 decimal places (returns "0.00" when b <= 0).
+(def- fmt-ratio ((a i64) (b i64)) -> str
+  (if (fx<= b 0)
+    "0.00"
+    (let* ((hun (fx/ (fx* a 100) b))
+           (whole (fx/ hun 100))
+           (frac (fxmod hun 100)))
+      (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+;; Compute integer ops/sec from count and elapsed nanoseconds.
+(def- ops-per-sec ((cnt i64) (ns i64)) -> i64
+  (if (fx<= ns 0) 0 (fx/ (fx* cnt 1000000000) ns)))
+
+;; Build 4-column orders TableSchema (id PK, region, amount, qty).
+(def- make-orders-schema () -> dbt/TableSchema
+  (dbt/make-tableschema
+    1 "orders" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "region" 'i64 nil "")
+          (dbt/make-coldef "amount" 'i64 nil "")
+          (dbt/make-coldef "qty" 'i64 nil ""))
+    nil 'local))
+
+;; Construct one deterministic orders DbRow.
+(def- mk-order ((pk i64) (reg i64) (amt i64) (qty i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt reg) (dbt/DbInt amt) (dbt/DbInt qty))))
+
+;; Seed n deterministic orders rows into DbSnap.
+(def- seed-orders ((snap dbst/DbSnap) (i i64) (n i64)) -> dbst/DbSnap
+  (if (fx>= i n)
+    snap
+    (let* ((pk (fx+ i 1))
+           (reg (fxmod pk 16))
+           (amt (fx+ 10 (fxmod (fx* pk 7919) 10000)))
+           (qty (fx+ 1 (fxmod pk 20)))
+           (s2 (res/result-unwrap-or (dbst/db-snap-put snap 1 (mk-order pk reg amt qty)) snap)))
+      (seed-orders s2 (fx+ i 1) n))))
+
+;; Sum all group totals returned by htap-query-sum-by-group into a single bit-exact checksum.
+(def- sum-group-pairs ((pairs (list (pair dws/DwVal dws/DwVal))) (acc i64)) -> i64
+  (if (null pairs)
+    acc
+    (let ((v (match (cdr (car pairs)) ((dws/DwValI64 x) x) (_ 0))))
+      (sum-group-pairs (cdr pairs) (fx+ acc v)))))
+
+;; Compute exact reference sum of column 2 (amount) across all live rows in AlienDB DbSnap.
+(def- ref-snap-amount-sum ((rows (list dbt/DbRow)) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (let ((v (match (at (dbt/dbrow-vals (car rows)) 2) ((dbt/DbInt x) x) (_ 0))))
+      (ref-snap-amount-sum (cdr rows) (fx+ acc v)))))
+
+;; Completion ADT for concurrent HTAP benchmark writer and reader actors.
+(data BenchDone
+  (BenchWriterDone (eng dbst/DbEngine) (ok bool) (elapsed-ns i64))
+  (BenchReaderDone (ok bool) (rollups i64) (last-chk i64) (elapsed-ns i64)))
+
+;; Run n OLTP transactions (updates, inserts, deletes) on DbEngine and stream CDC to HTAP actor.
+(def- bench-oltp-loop ((eng dbst/DbEngine) (apid (pid br/HtapCmd)) (i i64) (n i64) (ok bool))
+    -> (pair dbst/DbEngine bool) !actors
+  (if (fx>= i n)
+    (cons eng ok)
+    (let* ((prev-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng)))
+           (kind (fxmod i 10))
+           (res
+             (cond
+               ((fx= kind 9)
+                (let ((del-pk (fx+ 1 (fxmod (fx* i 13) 50000))))
+                  (dbst/db-exec-txn eng
+                    (lambda ((tx dbst/DbTxn))
+                      (match (dbst/db-txn-del tx 1 del-pk)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t))))))))
+               ((fx= kind 8)
+                (let ((ins-pk (fx+ 50001 i)))
+                  (dbst/db-exec-txn eng
+                    (lambda ((tx dbst/DbTxn))
+                      (match (dbst/db-txn-put tx 1 (mk-order ins-pk (fxmod i 16) (fx+ 500 i) 2))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t))))))))
+               (t
+                (let ((upd-pk (fx+ 1 (fxmod (fx* i 31) 50000))))
+                  (dbst/db-exec-txn eng
+                    (lambda ((tx dbst/DbTxn))
+                      (match (dbst/db-txn-put tx 1 (mk-order upd-pk (fxmod i 16) (fx+ 100 (fxmod i 5000)) 3))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t)))))))))))
+      (match res
+        ((res/Err _) (bench-oltp-loop eng apid (fx+ i 1) n nil))
+        ((res/Ok tup)
+         (let* ((eng2 (vec-ref tup 0))
+                (ops (vec-ref tup 2))
+                (new-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng2)))
+                (cdc (br/db-cdc-events->dw-tx prev-tx new-tx ops))
+                (push-ok (res/ok-p (br/htap-actor-push-cdc apid cdc))))
+           (bench-oltp-loop eng2 apid (fx+ i 1) n (and ok push-ok))))))))
+
+;; Spawned OLTP writer worker reporting elapsed time and final DbEngine state.
+(def- bench-writer-worker ((eng dbst/DbEngine) (apid (pid br/HtapCmd)) (n i64)
+                           (reply-to (pid BenchDone))) -> bool (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (pr (bench-oltp-loop eng apid 0 n t))
+         (el (fx- (sys-time-ns) t0))
+         (_ (send reply-to (BenchWriterDone (car pr) (cdr pr) el))))
+    t))
+
+;; Execute n analytical GROUP BY region SUM(amount) rollups concurrently against HTAP actor.
+(def- bench-olap-loop ((apid (pid br/HtapCmd)) (i i64) (n i64) (ok bool) (last-chk i64))
+    -> (pair bool i64) !actors
+  (if (fx>= i n)
+    (cons ok last-chk)
+    (match (br/htap-actor-query-agg apid 1 2)
+      ((res/Err _) (bench-olap-loop apid (fx+ i 1) n nil last-chk))
+      ((res/Ok pairs)
+       (bench-olap-loop apid (fx+ i 1) n ok (sum-group-pairs pairs 0))))))
+
+;; Spawned OLAP reader worker reporting rollup count, checksum, and elapsed time.
+(def- bench-reader-worker ((apid (pid br/HtapCmd)) (n i64) (reply-to (pid BenchDone))) -> bool (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (pr (bench-olap-loop apid 0 n t 0))
+         (el (fx- (sys-time-ns) t0))
+         (_ (send reply-to (BenchReaderDone (car pr) n (cdr pr) el))))
+    t))
+
+;; Collect both writer and reader completion messages in any order.
+(def- await-bench-workers ((rem i64) (eng dbst/DbEngine) (w-ok bool) (w-ns i64)
+                           (r-ok bool) (r-cnt i64) (r-ns i64))
+    -> (tuple dbst/DbEngine bool i64 bool i64 i64) !actors
+  (if (fx<= rem 0)
+    (vec eng w-ok w-ns r-ok r-cnt r-ns)
+    (recv-match
+      ((BenchWriterDone e2 ok ns) (await-bench-workers (fx- rem 1) e2 ok ns r-ok r-cnt r-ns))
+      ((BenchReaderDone ok cnt _ ns) (await-bench-workers (fx- rem 1) eng w-ok w-ns ok cnt ns))
+      ((:after 60000) (vec eng nil 0 nil 0 0)))))
+
+;; Run 50,000-row Zero-ETL handoff and live concurrent ACR HTAP benchmark.
+(def main () -> i64 (!io !actors)
+  (let* ((nrows 50000)
+         (ntxns 2000)
+         (nrollups 20)
+         (s0 (res/result-unwrap-or
+               (dbst/db-create-table (dbst/db-empty-snap "0123456789abcdef") (make-orders-schema))
+               (dbst/db-empty-snap "0123456789abcdef")))
+         (s-raw (seed-orders s0 0 nrows))
+         (s1 (res/result-unwrap-or (dbst/db-ensure-col-segment s-raw 1 1) s-raw))
+         (s2 (res/result-unwrap-or (dbst/db-ensure-col-segment s1 1 2) s1))
+         (s-col (res/result-unwrap-or (dbst/db-ensure-col-segment s2 1 3) s2))
+         ;; (a) Benchmark row-by-row dw-db-ingest-snap vs zero-copy db-snap->dw-table-fast
+         (sbbf-t (dws/dw-sbbf-make-table))
+         (t0-slow (sys-time-ns))
+         (slow-res (dwb/dw-db-ingest-snap sbbf-t s-raw "orders"))
+         (slow-ns (fx- (sys-time-ns) t0-slow))
+         (t0-fast (sys-time-ns))
+         (fast-res (br/db-snap->dw-table-fast s-col 1))
+         (fast-ns (fx- (sys-time-ns) t0-fast))
+         (slow-rows (match slow-res ((res/Ok pr) (dwc/dwtable-total-rows (car pr))) ((res/Err _) -1)))
+         (fast-rows (match fast-res ((res/Ok tbl) (dwc/dwtable-total-rows tbl)) ((res/Err _) -1)))
+         ;; (b) Benchmark live concurrent ACR HTAP workload (2,000 OLTP txns + 20 OLAP rollups)
+         (eng0 (dbst/make-dbengine s-col nil 0 (map) 1 nil 200000))
+         (v0 (match (br/htap-open s-col 1)
+               ((res/Ok v) v)
+               ((res/Err _) (br/make-htapview 1 1 1 0 (dwc/dw-table-from-stripes (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)) nil (pvec-empty) 0))))
+         (apid (br/htap-actor-start v0))
+         (me (self))
+         (t0-htap (sys-time-ns))
+         (_wp (spawn bench-writer-worker (list eng0 apid ntxns me)))
+         (_rp (spawn bench-reader-worker (list apid nrollups me)))
+         (done (await-bench-workers 2 eng0 nil 0 nil 0 0))
+         (htap-ns (fx- (sys-time-ns) t0-htap))
+         (eng-final (vec-ref done 0))
+         (w-ok (vec-ref done 1))
+         (w-ns (vec-ref done 2))
+         (r-ok (vec-ref done 3))
+         (r-cnt (vec-ref done 4))
+         (r-ns (vec-ref done 5))
+         (final-agg (br/htap-actor-query-agg apid 1 2))
+         (_stop (br/htap-actor-stop apid))
+         (dw-chk (match final-agg ((res/Ok pairs) (sum-group-pairs pairs 0)) ((res/Err _) -1)))
+         (db-chk (ref-snap-amount-sum (dbst/db-snap-all-rows (dbst/dbengine-snap eng-final) 1) 0))
+         (chk-exact (and w-ok r-ok (fx= slow-rows nrows) (fx= fast-rows nrows) (fx= dw-chk db-chk))))
+    (progn
+      (print (cat "=== AlienDB <-> AlienDW Zero-ETL Handoff (" (str nrows) " rows) ==="))
+      (print (cat "  dw-db-ingest-snap (row-by-row): " (fmt-ms slow-ns) " ms (rows=" (str slow-rows) ")"))
+      (print (cat "  db-snap->dw-table-fast (ColSeg): " (fmt-ms fast-ns) " ms (rows=" (str fast-rows) ")"))
+      (print (cat "  Speedup: " (fmt-ratio slow-ns fast-ns) "x"))
+      (print (cat "=== Live ACR HTAP (-O2): " (str ntxns) " OLTP txns + " (str nrollups) " OLAP GROUP BY/SUM rollups ==="))
+      (print (cat "  Wall time: " (fmt-ms htap-ns) " ms"))
+      (print (cat "  OLTP writer (" (str ntxns) " txns+CDC): " (fmt-ms w-ns) " ms (" (str (ops-per-sec ntxns w-ns)) " tx/s)"))
+      (print (cat "  OLAP reader (" (str r-cnt) " rollups):   " (fmt-ms r-ns) " ms (" (str (ops-per-sec r-cnt r-ns)) " rollups/s)"))
+      (print (cat "  Final checksum: dw=" (str dw-chk) " db=" (str db-chk) " exact=" (if chk-exact "PASS" "FAIL")))
+      (if chk-exact 0 1))))

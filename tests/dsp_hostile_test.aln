@@ -1,0 +1,470 @@
+;;; tests/dsp_hostile_test.aln -- Hostile-input and mutation fuzzing for dsp (0 raises, finite Ok, bounded time)
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/dsp_hostile_test.aln --run main
+;;;
+;;; Drives every public entry point of dsp, dsp_filter, dsp_spectral and the vector helpers of
+;;; dsp_core with crafted edge cases (empty and one-sample signals, NaN, +-Inf, 1e300, subnormals, -0.0, fs <= 0,
+;;; cutoffs at 0 and at or beyond Nyquist, Q <= 0, orders 0 and 999, tap counts of 0 and 1e9, factors up to 1e9,
+;;; hostile DspLimits, unstable sections, mismatched lengths, absurd times and thresholds) and then 52,000
+;;; deterministic mutated calls under xa-try. Any raise fails immediately with the call that raised, and every Ok
+;;; payload must be finite (dBFS, SNR and LUFS may be +-inf for silence or identical signals, never NaN). The
+;;; regress entry replays the minimal reproducers of the 2026-12-06 review findings (each failed before its fix).
+;;; Every call is bounded by the DspLimits work budget (2^32 units); the slowest call must finish within 10 s even on
+;;; a heavily loaded host. Prints DSP_HOSTILE_OK with the tallies; smoke runs a short AArch64 subset.
+
+(import result :as res)
+(import dsp :as dsp)
+(import dsp_core :as dc)
+(import dsp_filter :as df)
+(import dsp_spectral :as dsx)
+
+;; Raises with msg unless ok.
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ASSERT FAILED: " msg))))
+
+;; t iff x is finite.
+(def- fin ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; t iff every lane of v is finite.
+(def- all-fin ((v f64-vec) (i i64)) -> bool
+  (cond ((fx>= i (f64-vec-len v)) t) ((fin (f64-vec-ref v i)) (all-fin v (fx+ i 1))) (t nil)))
+
+;; 1 for a finite Ok vector, 0 for Err; raises on a non-finite Ok.
+(def- okv ((x (res/Result f64-vec str))) -> i64
+  (match x ((res/Ok v) (progn (assert! (all-fin v 0) "non-finite Ok vector") 1)) ((res/Err _) 0)))
+
+;; 1 for finite Ok frames, 0 for Err; raises on a non-finite or misshapen Ok.
+(def- okf ((x (res/Result dsp/DspFrames str))) -> i64
+  (match x
+    ((res/Ok f) (progn (assert! (and (all-fin (dsp/dsp-frames-data f) 0)
+                                     (fx= (f64-vec-len (dsp/dsp-frames-data f)) (fx* (dsp/dsp-frames-rows f) (dsp/dsp-frames-cols f))))
+                                "non-finite or misshapen Ok frames")
+                       1))
+    ((res/Err _) 0)))
+
+;; 1 for an Ok cascade with finite coefficients, 0 for Err.
+(def- oks ((x (res/Result dsp/Sos str))) -> i64
+  (match x ((res/Ok s) (progn (assert! (all-fin (dsp/dsp-sos-coefs s) 0) "non-finite Ok cascade") 1)) ((res/Err _) 0)))
+
+;; 1 for a finite Ok scalar, 0 for Err.
+(def- okx ((x (res/Result f64 str))) -> i64
+  (match x ((res/Ok v) (progn (assert! (fin v) (cat "non-finite Ok scalar " (f64->str v))) 1)) ((res/Err _) 0)))
+
+;; 1 for an Ok scalar that is not NaN (+-inf allowed: silence or identical signals), 0 for Err.
+(def- okd ((x (res/Result f64 str))) -> i64
+  (match x ((res/Ok v) (progn (assert! (f64= v v) "NaN Ok scalar") 1)) ((res/Err _) 0)))
+
+;; 1 for Ok bytes, 0 for Err.
+(def- okb ((x (res/Result str str))) -> i64 (match x ((res/Ok _) 1) ((res/Err _) 0)))
+
+;; 1 for a decoded (rate . finite samples), 0 for Err.
+(def- okw ((x (res/Result (pair i64 f64-vec) str))) -> i64
+  (match x ((res/Ok p) (progn (assert! (all-fin (cdr p) 0) "non-finite decoded samples") 1)) ((res/Err _) 0)))
+
+;; 1 for a finite (numtaps . beta), 0 for Err.
+(def- okk ((x (res/Result (pair i64 f64) str))) -> i64
+  (match x ((res/Ok p) (progn (assert! (and (fin (cdr p)) (fx> (car p) 0)) "bad kaiserord result") 1)) ((res/Err _) 0)))
+
+;; Next state of the 31-bit LCG.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; A value in [0, n) from state s.
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 7) n))
+
+;; Hostile sample rates.
+(def- rates () -> (vec f64)
+  (vec 0.0 -1.0 (f64 "nan") (f64 "inf") (f64 "-inf") 1.0e-300 1.0 2.0 8000.0 16000.0 44100.0 48000.0 96000.0 1.0e9 2.0e9 1.0e300))
+
+;; Hostile frequencies (Hz, also used for times and gains).
+(def- freqs () -> (vec f64)
+  (vec 0.0 -5.0 (f64 "nan") (f64 "inf") (f64 "-inf") 1.0e-300 1.0e-9 0.5 1.0 20.0 100.0 440.0 997.0 1000.0 4000.0 11025.0
+       22049.999 22050.0 23999.999 24000.0 48000.0 1.0e6 1.0e300 -0.0))
+
+;; Hostile counts (lengths, orders, taps, factors, threads).
+(def- counts () -> (vec i64)
+  (vec -1000000000 -1 0 1 2 3 4 5 7 8 15 16 17 63 64 128 129 147 160 999 1023 1024 1025 4096 65536 1000000000))
+
+;; Hostile scalar levels.
+(def- levels () -> (vec f64)
+  (vec 0.0 -0.0 1.0 -1.0 0.5 1.0e-310 -1.0e-310 1.0e300 -1.0e300 1.0e308 (f64 "nan") (f64 "inf") (f64 "-inf") 3.0 -80.0 200.0 -200.0 1.0e6))
+
+;; Fills dst with LCG noise scaled by amp.
+(def- noise-loop ((dst !f64-vec) (i i64) (n i64) (s i64) (amp f64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((s1 (lcg s)))
+      (noise-loop (f64-vec-set dst i (f64* amp (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0))) (fx+ i 1) n s1 amp))))
+
+;; A hostile signal of kind k from state s: empty, tiny, noisy, constant, huge, subnormal, alternating or poisoned.
+(def- signal ((k i64) (s i64)) -> f64-vec
+  (let ((n (fx+ 1 (pick s 3000))))
+    (cond
+      ((fx= k 0) (f64-vec-make 0 0.0))
+      ((fx= k 1) (f64-vec-make 1 0.25))
+      ((fx= k 2) (f64-vec-make 2 -1.0))
+      ((fx= k 3) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0))
+      ((fx= k 4) (f64-vec-make n 0.0))
+      ((fx= k 5) (f64-vec-make n 1.0e300))
+      ((fx= k 6) (f64-vec-make n 1.0e-310))
+      ((fx= k 7) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e308))
+      ((fx= k 8) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "nan")))
+      ((fx= k 9) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "inf")))
+      ((fx= k 10) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "-inf")))
+      ((fx= k 11) (f64-vec-make n -0.0))
+      ((fx= k 12) (noise-loop (f64-vec-make (fx+ n 20000) 0.0) 0 (fx+ n 20000) s 0.5))
+      ((fx= k 13) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e200))
+      ((fx= k 14) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e-315))
+      (t (noise-loop (f64-vec-make 7 0.0) 0 7 s 1.0e-3)))))
+
+;; Number of signal kinds.
+(def- signal-kinds () -> i64 16)
+
+;; Hostile DspLimits from state s, clamped like a caller would (dsp-limits-clamp).
+(def- hostile-limits ((s i64)) -> dc/DspLimits
+  (let ((cs (counts)))
+    (dc/dsp-limits-clamp (dc/make-dsplimits (vec-ref cs (pick s 26)) (vec-ref cs (pick (lcg s) 26)) (vec-ref cs (pick (lcg (lcg s)) 26))
+                                            (vec-ref cs (pick (lcg (lcg (lcg s))) 26)) (fx* 1000 (vec-ref cs (pick (fx+ s 77) 26)))))))
+
+;; One hostile call of api id op with parameters drawn from s; returns the number of Ok results.
+(def- call-op ((op i64) (s i64)) -> i64
+  (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (s5 (lcg s4)) (s6 (lcg s5))
+         (x (signal (pick s1 (signal-kinds)) s2))
+         (fs (vec-ref (rates) (pick s3 16)))
+         (f (vec-ref (freqs) (pick s4 24)))
+         (g (vec-ref (freqs) (pick s6 24)))
+         (c (vec-ref (counts) (pick s5 26)))
+         (c2 (vec-ref (counts) (pick s6 26)))
+         (lv (vec-ref (levels) (pick s5 18)))
+         (kinds (vec 'lowpass 'highpass 'bandpass 'notch 'allpass 'peaking 'lowshelf 'highshelf 'bogus))
+         (kind (vec-ref kinds (pick s2 9))))
+    (cond
+      ((fx< op 12) (call-filter op x fs f g c c2 lv kind s3))
+      ((fx< op 30) (call-spectral op x fs f g c c2 lv s4))
+      (t (call-extra op x fs f g c c2 lv s4)))))
+
+;; Filter-side api ids 0..11.
+(def- call-filter ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (kind sym) (s i64)) -> i64
+  (cond
+    ((fx= op 0) (okv (dsp/dsp-biquad-coeffs kind fs f g lv)))
+    ((fx= op 1) (match (dsp/dsp-biquad-coeffs kind fs f (f64* 0.0 g) lv) ((res/Ok b) (okv (dsp/dsp-biquad-filter b x))) ((res/Err _) 0)))
+    ((fx= op 2) (match (dsp/dsp-butter-sos c f fs (if (fx= (fxand s 1) 0) 'lowpass 'highpass))
+                  ((res/Ok so) (progn (assert! (dsp/dsp-sos-stable-p so) "unstable Ok butterworth")
+                                      (fx+ (okv (dsp/dsp-sos-filter so x)) (okv (dsp/dsp-sos-filtfilt so x)))))
+                  ((res/Err _) 0)))
+    ((fx= op 3) (oks (dsp/dsp-sos-new (f64-vec-from-list (list lv f g 1.0 (f64* lv 1.0e-3) (f64* g 1.0e-3))))))
+    ((fx= op 4) (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 -2.5 1.5)))
+                  ((res/Ok so) (fx+ (okv (dsp/dsp-sos-filter so x)) (okv (dsp/dsp-sos-filtfilt so x))))
+                  ((res/Err _) 0)))
+    ((fx= op 5) (okv (dsp/dsp-firwin c (list f) fs (vec-ref (vec 'hann 'hamming 'blackman 'kaiser 'boxcar 'bad) (pick s 6)) lv (fx= (fxand s 2) 0))))
+    ((fx= op 6) (okv (dsp/dsp-firwin c (list f g) fs 'kaiser lv nil)))
+    ((fx= op 7) (okv (dsp/dsp-fir-filter (f64-vec-make (if (and (fx> c 0) (fx< c 4097)) c 3) lv) x)))
+    ((fx= op 8) (okv (dsp/dsp-resample-poly x c c2)))
+    ((fx= op 9) (okv (dsp/dsp-resample-poly-scipy x c c2)))
+    ((fx= op 10) (okv (dsp/dsp-resample-poly-kaiser x c c2 (fxmod (fxshr s 3) 70) lv)))
+    (t (fx+ (okv (dsp/dsp-window (vec-ref (vec 'hann 'hamming 'blackman 'kaiser 'boxcar 'bogus) (pick s 6)) c lv))
+            (okk (dsp/dsp-kaiserord lv f fs))))))
+
+;; Spectral, synthesis, dynamics and metering api ids 12..29.
+(def- call-spectral ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (s i64)) -> i64
+  (cond
+    ((fx= op 12) (okv (dsp/dsp-fft-convolve x (signal (pick s (signal-kinds)) (lcg s)))))
+    ((fx= op 13) (okv (dsp/dsp-fft-convolve-mode x (signal 3 s) (vec-ref (vec 'full 'same 'valid 'odd) (pick s 4)))))
+    ((fx= op 14) (okv (dsp/dsp-convolve-direct x (signal (pick s (signal-kinds)) (lcg s)))))
+    ((fx= op 15) (okf (dsp/dsp-mel-filterbank fs c c2 f g (fx= (fxand s 1) 0) (fx= (fxand s 2) 0))))
+    ((fx= op 16) (okf (dsp/dsp-mel-spectrogram x fs c c2 (fxmod (fxshr s 4) 200) f g (fx= (fxand s 1) 0))))
+    ((fx= op 17) (okf (dsp/dsp-mfcc x fs (fxmod (fxshr s 3) 50) c c2 (fxmod (fxshr s 5) 200))))
+    ((fx= op 18) (okf (dsp/dsp-stft-power x c c2)))
+    ((fx= op 19) (okx (dsp/dsp-yin-pitch x fs f g lv)))
+    ((fx= op 20) (okv (dsp/dsp-yin-track x fs c c2 f g 0.1)))
+    ((fx= op 21) (fx+ (okv (dsp/dsp-osc-sine f fs c lv)) (okv (dsp/dsp-osc-blep-saw f fs c))))
+    ((fx= op 22) (okv (dsp/dsp-osc-blep-square f fs c lv)))
+    ((fx= op 23) (okv (dsp/dsp-adsr f g lv (f64* 0.001 f) fs c c2)))
+    ((fx= op 24) (okv (dsp/dsp-compress x fs lv g f (f64* 0.5 f) (f64* 0.1 g) lv (if (fx= (fxand s 1) 0) 'peak 'rms))))
+    ((fx= op 25) (okv (dsp/dsp-limit x fs lv f g)))
+    ((fx= op 26) (fx+ (fx+ (okx (dsp/dsp-rms x)) (okd (dsp/dsp-peak-dbfs x))) (okd (dsp/dsp-snr-db x (signal (pick s (signal-kinds)) (lcg s))))))
+    ((fx= op 27) (okx (dsp/dsp-thd x fs f c)))
+    ((fx= op 28) (okd (dsp/dsp-lufs x fs)))
+    (t (match (dsp/dsp-wav-encode x (if (f64= fs fs) (if (and (f64> fs 0.0) (f64< fs 4.0e9)) (f64->int fs) -1) -1) c)
+         ((res/Ok b) (fx+ 1 (okw (dsp/dsp-wav-decode-mono b))))
+         ((res/Err _) (okw (dsp/dsp-wav-decode-mono (cat "RIFF" (str c)))))))))
+
+;; The remaining public entry points, api ids 30..43.
+(def- call-extra ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (s i64)) -> i64
+  (cond
+    ((fx= op 30) (call-zi x fs f c lv s))
+    ((fx= op 31) (oks (df/dsp-butter-sos-lim c f fs (if (fx= (fxand s 1) 0) 'lowpass 'highpass) (hostile-limits s))))
+    ((fx= op 32) (let ((lim (hostile-limits s)))
+                   (fx+ (fx+ (okv (df/dsp-firwin-lim c (list f) fs 'hamming lv t lim))
+                             (okv (df/dsp-fir-filter-lim (signal 3 s) x lim)))
+                        (okv (df/dsp-resample-poly-lim x c c2 lim)))))
+    ((fx= op 33) (okv (dsp/dsp-firwin-kaiser c (list f) fs g (fx= (fxand s 1) 0))))
+    ((fx= op 34) (okv (dsp/dsp-resample-poly-par x c c2 (vec-ref (counts) (pick s 26)))))
+    ((fx= op 35) (okv (dsp/dsp-fft-convolve-par x (signal (pick s (signal-kinds)) (lcg s)) (vec-ref (counts) (pick s 26)))))
+    ((fx= op 36) (okf (dsp/dsp-mel-spectrogram-par x fs c c2 (fxmod (fxshr s 4) 200) f g (fx= (fxand s 1) 0) (vec-ref (counts) (pick s 26)))))
+    ((fx= op 37) (call-frames x c c2 lv f g s))
+    ((fx= op 38) (call-dct (pick s 4) c2))
+    ((fx= op 39) (match (dsp/dsp-k-weighting fs)
+                   ((res/Ok so) (progn (assert! (dsp/dsp-sos-stable-p so) "unstable k-weighting")
+                                       (fx+ (if (fin (dsp/dsp-sos-gain-at so f fs)) 1 0) (okv (dsp/dsp-sos-filter so x)))))
+                   ((res/Err _) 0)))
+    ((fx= op 40) (fx+ (if (fin (dsp/dsp-sos-gain-at (match (dsp/dsp-butter-sos 4 1000.0 48000.0 'lowpass) ((res/Ok so) so) ((res/Err e) (error e))) f fs)) 1 0)
+                      (okd (dsp/dsp-rms-dbfs x))))
+    ((fx= op 41) (call-scalars f lv c))
+    ((fx= op 42) (call-core x c c2 lv))
+    (t (fx+ (okx (dsp/dsp-peak x)) (okd (dsp/dsp-snr-db x x))))))
+
+;; Initial-state filtering, the steady-state zi and padded zero-phase filtering of a Butterworth cascade.
+(def- call-zi ((x f64-vec) (fs f64) (f f64) (c i64) (lv f64) (s i64)) -> i64
+  (match (dsp/dsp-butter-sos (fx+ 1 (fxmod (fxshr s 3) 8)) (if (fin f) (dc/dsp-fabs f) 1000.0) (if (fin fs) fs 48000.0) 'lowpass)
+    ((res/Ok so)
+     (let ((zi (dsp/dsp-sos-zi so)))
+       (assert! (all-fin zi 0) "non-finite sos zi")
+       (fx+ (okv (df/dsp-sos-filter-zi so x (if (fx= (fxand s 1) 0) zi (f64-vec-scale zi lv))))
+            (fx+ (okv (df/dsp-sos-filter-zi so x (f64-vec-make (fxmod (fxshr s 6) 13) lv)))
+                 (okv (df/dsp-sos-filtfilt-pad so x c))))))
+    ((res/Err _) 0)))
+
+;; STFT power frames, then power_to_db, MFCCs from dB and the orthonormal DCT on them.
+(def- call-frames ((x f64-vec) (c i64) (c2 i64) (lv f64) (f f64) (g f64) (s i64)) -> i64
+  (match (dsp/dsp-stft-power x c (if (fx> c2 0) c2 512))
+    ((res/Ok st)
+     (fx+ (fx+ (okf (dsp/dsp-power-to-db st lv f g)) (okf (dsx/dsp-dct2-ortho st c2)))
+          (match (dsp/dsp-power-to-db st 1.0 1.0e-10 80.0)
+            ((res/Ok db) (okf (dsx/dsp-mfcc-from-db db (vec-ref (counts) (pick s 26)))))
+            ((res/Err _) 0))))
+    ((res/Err _) (okf (dsp/dsp-power-to-db (match (dsp/dsp-mel-filterbank 48000.0 512 40 0.0 24000.0 nil t) ((res/Ok b) b) ((res/Err e) (error e))) lv f g)))))
+
+;; The DCT basis-size boundary: a one-frame STFT with n_fft of 4,096..32,768 and n-out from the hostile counts.
+(def- call-dct ((k i64) (n-out i64)) -> i64
+  (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) (fxshl 4096 k) (fxshl 4096 k))
+    ((res/Ok st) (fx+ (okf (dsx/dsp-dct2-ortho st n-out)) (okf (dsx/dsp-mfcc-from-db st (fx+ 1 (fxshr (dsp/dsp-frames-cols st) 1))))))
+    ((res/Err _) 0)))
+
+;; Scalar helpers: no raises (NaN in, NaN out is allowed for these pure conversions).
+(def- call-scalars ((f f64) (lv f64) (c i64)) -> i64
+  (let* ((a (dsp/dsp-hz-to-mel f (fx= (fxand c 1) 0))) (b (dsp/dsp-mel-to-hz lv (fx= (fxand c 2) 0)))
+         (d (dsp/dsp-db-to-amp lv)) (e (dsp/dsp-amp-to-db f)) (i0 (dsp/dsp-bessel-i0 lv))
+         (kb (dc/dsp-kaiser-beta lv)) (ka (dc/dsp-kaiser-atten c f)))
+    (if (and (f64= a a) (f64= b b) (f64= d d) (f64= e e) (f64= i0 i0) (f64= kb kb) (f64= ka ka)) 1 0)))
+
+;; dsp_core vector helpers with out-of-range offsets and counts.
+(def- call-core ((x f64-vec) (c i64) (c2 i64) (lv f64)) -> i64
+  (let* ((a (dc/dsp-copy-range x c c2)) (b (dc/dsp-zeros (if (fx> c 4096) (fx- 0 c) c))) (r (dc/dsp-reverse x))
+         (d (dc/dsp-copy-into x c (f64-vec-make 8 lv) c2 0 (fxand c2 15)))
+         (gd (dc/dsp-gcd c c2)) (m (dc/dsp-mul-cap c c2 (dc/dsp-max-lanes))) (p2 (dc/dsp-pow2-norm lv)))
+    (assert! (and (fx>= gd 0) (fx<= (f64-vec-len a) (f64-vec-len x)) (fx= (f64-vec-len r) (f64-vec-len x)) (fx= (f64-vec-len d) 8)
+                  (fin p2) (f64> p2 0.0))
+             "core helper contract")
+    (if (and (fx>= m 0) (fx<= (f64-vec-len b) 4096)) 1 0)))
+
+;; Number of api ids.
+(def- n-ops () -> i64 44)
+
+;; Runs one call under xa-try, raising with its coordinates when the library raised or returned non-finite Ok.
+(def- guarded ((op i64) (s i64)) -> i64 !try
+  (let ((r (xa-try (lambda () -> i64 (call-op op s)))))
+    (if (eq (at r 0) 'ok) (at r 1) (error (cat "UNEXPECTED RAISE op=" (str op) " seed=" (str s) ": " (str (at r 1)))))))
+
+;; Fuzz loop: i calls left, state s; returns (ok-count . max-ns).
+(def- fuzz ((i i64) (n i64) (s i64) (oks i64) (worst i64)) -> (pair i64 i64) (!io !try)
+  (if (fx>= i n)
+    (cons oks worst)
+    (let* ((s1 (lcg (fx+ s i)))
+           (op (pick s1 (n-ops)))
+           (t0 (sys-time-ns))
+           (k (guarded op s1))
+           (dt (fx- (sys-time-ns) t0)))
+      (fuzz (fx+ i 1) n s1 (fx+ oks k) (if (fx> dt worst) dt worst)))))
+
+;; Crafted sweep: every api id against kk fixed seeds (64 in the full run, covering every signal kind).
+(def- sweep ((op i64) (k i64) (kk i64) (acc i64)) -> i64 !try
+  (cond
+    ((fx>= op (n-ops)) acc)
+    ((fx>= k kk) (sweep (fx+ op 1) 0 kk acc))
+    (t (sweep op (fx+ k 1) kk (fx+ acc (guarded op (fx+ (fx* 7919 k) (fx* 104729 op))))))))
+
+;; ---------------------------------------------------------------------------
+;; Review regressions (each check failed on 12a8298bb and passes after its fix)
+;; ---------------------------------------------------------------------------
+
+;; t iff x is Err.
+(def- (is-err a) ((x (res/Result a str))) -> bool (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+;; The Ok scalar, or NaN for Err.
+(def- val ((x (res/Result f64 str))) -> f64 (match x ((res/Ok v) v) ((res/Err _) (f64 "nan"))))
+
+;; The Ok vector, or empty for Err.
+(def- vv ((x (res/Result f64-vec str))) -> f64-vec (match x ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
+
+;; t iff |a - b| <= tol (nil for NaN).
+(def- near ((a f64) (b f64) (tol f64)) -> bool (not (f64> (dc/dsp-fabs (f64- a b)) tol)))
+
+;; t iff every lane of v is within tol of want (and v is non-empty).
+(def- all-near ((v f64-vec) (i i64) (want f64) (tol f64)) -> bool
+  (cond ((fx= (f64-vec-len v) 0) nil) ((fx>= i (f64-vec-len v)) t) ((near (f64-vec-ref v i) want tol) (all-near v (fx+ i 1) want tol)) (t nil)))
+
+;; C1: one-frame STFTs whose DCT basis n-out * n_fft/2 exceeds the vector ceiling must return Err, not raise.
+(def- reg-c1 () -> bool
+  (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 16384 16384)
+    ((res/Ok st) (and (is-err (dsx/dsp-dct2-ortho st 8193)) (is-err (dsx/dsp-mfcc-from-db st 8193))
+                      (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 1048576 1048576)
+                        ((res/Ok big) (is-err (dsx/dsp-dct2-ortho big 65)))
+                        ((res/Err _) nil))))
+    ((res/Err _) nil)))
+
+;; H2: short high-pitched frames (refinement span shorter than a period) keep the exact integer period.
+(def- reg-h2 () -> bool
+  (and (near (val (dsp/dsp-yin-pitch (vv (dsp/dsp-osc-sine 4000.0 48000.0 60 0.0)) 48000.0 3000.0 10000.0 0.1)) 4000.0 0.1)
+       (all-near (vv (dsp/dsp-yin-track (vv (dsp/dsp-osc-sine 500.0 8000.0 200 0.0)) 8000.0 84 42 250.0 2000.0 0.1)) 0 500.0 0.1)))
+
+;; H3: subnormal signals give finite RMS, dBFS and SNR (+inf for identical signals).
+(def- reg-h3 () -> bool
+  (let ((one (f64-vec-from-list (list 1.0e-315))) (two (f64-vec-from-list (list 1.0e-315 0.0))))
+    (and (f64= (val (dsp/dsp-rms one)) 1.0e-315)
+         (near (f64/ (val (dsp/dsp-rms two)) 7.0710678118654752e-316) 1.0 1.0e-7)
+         (near (val (dsp/dsp-rms-dbfs two)) -6303.010299956639 1.0e-6)
+         (f64= (val (dsp/dsp-snr-db two two)) (dc/dsp-inf)))))
+
+;; H4: a 1e200 tone measures 4000 LU above the unit tone (a -60 dB one 60 LU below; a 1e-200 one is gated out
+;; as silence by the -70 LUFS absolute gate), THD is the same at 1e200, 1 and 1e-200, and power spectrograms that
+;; overflow f64 return Err instead of Ok frames with Inf.
+(def- reg-h4 () -> bool
+  (let* ((s1 (vv (dsp/dsp-osc-sine 997.0 48000.0 48000 0.0)))
+         (s2 (f64-vec-axpy 0.1 (vv (dsp/dsp-osc-sine 2000.0 48000.0 4096 0.0)) (vv (dsp/dsp-osc-sine 1000.0 48000.0 4096 0.0))))
+         (base (val (dsp/dsp-thd s2 48000.0 1000.0 5))))
+    (and (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e200) 48000.0)) (f64+ (val (dsp/dsp-lufs s1 48000.0)) 4000.0) 1.0e-6)
+         (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-3) 48000.0)) (f64- (val (dsp/dsp-lufs s1 48000.0)) 60.0) 1.0e-6)
+         (f64= (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-200) 48000.0)) (f64- 0.0 (dc/dsp-inf)))
+         (near base 0.1 1.0e-3)
+         (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e200) 48000.0 1000.0 5)) base 1.0e-9)
+         (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e-200) 48000.0 1000.0 5)) base 1.0e-9)
+         (is-err (dsp/dsp-stft-power (f64-vec-make 64 1.0e200) 32 16))
+         (is-err (dsp/dsp-mel-spectrogram (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil))
+         (is-err (dsp/dsp-mel-spectrogram-par (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil 4)))))
+
+;; M6: window kind and Kaiser beta are validated before the one-tap shortcut.
+(def- reg-m6 () -> bool
+  (and (is-err (dsp/dsp-window 'bogus 1 (f64 "nan"))) (is-err (dsp/dsp-window 'kaiser 1 (f64 "nan")))
+       (is-err (dsp/dsp-firwin 1 (list 1000.0) 48000.0 'bogus (f64 "nan") t))
+       (not (is-err (dsp/dsp-window 'hann 1 0.0)))))
+
+;; M7: Butterworth designs whose poles round onto the unit circle return Err; ordinary designs stay Ok and stable.
+(def- reg-m7 () -> bool
+  (and (is-err (dsp/dsp-butter-sos 2 1.0e-6 48000.0 'lowpass)) (is-err (dsp/dsp-butter-sos 2 23999.999999 48000.0 'lowpass))
+       (match (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil))))
+
+;; M8: YIN pitch/track scale-invariance at 1e200 and 1e-200, biquad unit-circle stability guard, and RMS compressor 1e160 scaling.
+(def- reg-m8 () -> bool
+  (let* ((s0 (vv (dsp/dsp-osc-sine 440.0 48000.0 4096 0.0)))
+         (p0 (val (dsp/dsp-yin-pitch s0 48000.0 60.0 2000.0 0.1)))
+         (p-big (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e200) 48000.0 60.0 2000.0 0.1)))
+         (p-tiny (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e-200) 48000.0 60.0 2000.0 0.1)))
+         (t-big (vv (dsp/dsp-yin-track (f64-vec-scale s0 1.0e200) 48000.0 2048 1024 60.0 2000.0 0.1)))
+         (c-rms (dsp/dsp-compress (f64-vec-make 64 1.0e160) 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms)))
+    (and (near p0 440.0 0.5)
+         (f64= p-big p0)
+         (f64= p-tiny p0)
+         (near (f64-vec-ref t-big 0) 440.0 1.0)
+         (is-err (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1.0e-300 0.7071 0.0))
+         (is-err (dsp/dsp-biquad-coeffs 'highpass 48000.0 23999.999999999996 0.7071 0.0))
+         (is-err (dsp/dsp-biquad-coeffs 'lowshelf 48000.0 1.0e-12 1.0e6 -200.0))
+         (match (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.7071 0.0)
+           ((res/Ok c) (match (dsp/dsp-sos-new c) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil)))
+           ((res/Err _) nil))
+         (match c-rms
+           ((res/Ok y) (and (dc/dsp-all-finite-p y) (f64> (f64-vec-ref y 0) 0.0)))
+           ((res/Err _) nil)))))
+
+;; Fresh copy of x[0..n) for compressor causality reference checks.
+(def- copy-prefix ((x f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (copy-prefix x n (fx+ i 1) (f64-vec-set out i (f64-vec-ref x i)))))
+
+;; Fresh copy of x with lane p replaced by v.
+(def- set-spike ((x f64-vec) (p i64) (v f64)) -> f64-vec
+  (let ((n (f64-vec-len x)))
+    (f64-vec-set (f64-vec-scale x 1.0) p v)))
+
+;; t iff a[i..n) and b[i..n) are bit-identical f64 values.
+(def- prefix-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((f64= (f64-vec-ref a i) (f64-vec-ref b i)) (prefix-eq a b (fx+ i 1) n)) (t nil)))
+
+;; Checks that compressing s with a spike v at p matches ref on every lane in [0..p) and stays finite throughout.
+(def- comp-causal-ok ((s f64-vec) (ref f64-vec) (p i64) (v f64) (thr f64) (det sym)) -> bool
+  (match (dsp/dsp-compress (set-spike s p v) 48000.0 thr 4.0 0.0 5.0 80.0 0.0 det)
+    ((res/Ok y) (and (dc/dsp-all-finite-p y) (prefix-eq y ref 0 p)))
+    ((res/Err _) nil)))
+
+;; M9: RMS compressor prefix causality across mixed-magnitude spikes (S1 0 dBFS + 1e161/DBL_MAX, S2 -160 dBFS + 1e154,
+;; instant post-spike exponent shrink) and YIN lag-tail spike invariance (1e160/1e200/1e300, uniform 1e153, track).
+(def- reg-m9 () -> bool
+  (let* ((s1 (vv (dsp/dsp-osc-sine 1000.0 48000.0 2000 0.25)))
+         (p 1500)
+         (ref-rms (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+         (ref-pk (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'peak)))
+         (sq (f64-vec-scale s1 1.0e-8))
+         (ref-q (vv (dsp/dsp-compress (copy-prefix sq p 0 (f64-vec-make p 0.0)) 48000.0 -200.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+         (rec-in (f64-vec-set (f64-vec-make 16 1.0) 0 1.7976931348623157e308))
+         (rec-y (vv (dsp/dsp-compress rec-in 48000.0 -20.0 4.0 0.0 0.0 0.0 0.0 'rms)))
+         (s220 (vv (dsp/dsp-osc-sine 220.0 48000.0 4096 0.0)))
+         (p220 (val (dsp/dsp-yin-pitch s220 48000.0 60.0 2000.0 0.1)))
+         (tr-sp (vv (dsp/dsp-yin-track (set-spike s220 2000 1.0e300) 48000.0 2048 512 60.0 2000.0 0.1))))
+    (and (comp-causal-ok s1 ref-rms p 1.0e155 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.0e161 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.0e200 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.7976931348623157e308 -20.0 'rms)
+         (comp-causal-ok s1 ref-pk p 1.7976931348623157e308 -20.0 'peak)
+         (comp-causal-ok sq ref-q p 1.0e154 -200.0 'rms)
+         (comp-causal-ok sq ref-q p 1.0e200 -200.0 'rms)
+         (dc/dsp-all-finite-p rec-y)
+         (near (f64-vec-ref rec-y 1) 0.1778279410038923 1.0e-6)
+         (near p220 220.0 0.5)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e160) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e200) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 4090 1.0e300) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (f64-vec-scale s220 1.0e153) 48000.0 60.0 2000.0 0.1)) p220)
+         (near (f64-vec-ref tr-sp 0) 220.0 0.5))))
+
+;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
+(def- reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
+  (let* ((r (xa-try f))
+         (ok (and (eq (at r 0) 'ok) (at r 1))))
+    (print
+      (cat "[REGRESS] "
+        name
+        ": "
+        (cond
+          (ok "PASS")
+          ((eq (at r 0) 'ok) "FAIL")
+          (t (cat "FAIL (raised: " (str (at r 1)) ")")))))
+    (if ok 0 1)))
+
+;; Replays every review reproducer; returns the number of failures.
+(def regress () -> i64 (!io !try)
+  (fx+ (fx+ (fx+ (reg-run "C1 dct2/mfcc basis cap" (lambda () -> bool (reg-c1)))
+                 (reg-run "H2 yin short-frame refinement" (lambda () -> bool (reg-h2))))
+            (fx+ (reg-run "H3 subnormal rms/dbfs/snr" (lambda () -> bool (reg-h3)))
+                 (reg-run "H4 overflow-safe lufs/thd, Err on Inf power" (lambda () -> bool (reg-h4)))))
+       (fx+ (fx+ (reg-run "M6 window validation before n = 1" (lambda () -> bool (reg-m6)))
+                 (reg-run "M7 butterworth unit-circle poles" (lambda () -> bool (reg-m7))))
+            (fx+ (reg-run "M8 yin scaling, biquad stability, rms compressor scaling" (lambda () -> bool (reg-m8)))
+                 (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))))))
+
+;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
+(def main () -> str (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (fails (regress))
+         (swept (sweep 0 0 64 0))
+         (r (fuzz 0 52000 20261206 0 0))
+         (total (fx+ (fx* (n-ops) 64) 52000))
+         (secs (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e9)))
+    (assert! (fx= fails 0) (cat (str fails) " review regressions failed"))
+    (assert! (fx< (cdr r) 10000000000) (cat "slowest call took " (str (cdr r)) " ns"))
+    (print (cat "DSP_HOSTILE calls=" (str total) " raises=0 nonfinite-ok=0 ok-results=" (str (fx+ swept (car r))) " worst-call-ms="
+                (f64->str (f64/ (f64 (cdr r)) 1.0e6)) " total-s=" (f64->str secs)))
+    "DSP_HOSTILE_OK"))
+
+;; Short subset for emulated targets: the regressions, 8 sweep seeds per api id and 1,000 mutated calls.
+(def smoke () -> str (!io !try)
+  (let* ((fails (regress)) (swept (sweep 0 0 8 0)) (r (fuzz 0 1000 777 0 0)))
+    (assert! (fx= fails 0) (cat (str fails) " review regressions failed"))
+    (print (cat "DSP_HOSTILE_SMOKE calls=" (str (fx+ (fx* (n-ops) 8) 1000)) " raises=0 nonfinite-ok=0 ok-results=" (str (fx+ swept (car r)))))
+    "DSP_HOSTILE_OK"))

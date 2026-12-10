@@ -1,0 +1,194 @@
+;; regress: modes=o1,noa64
+;; Wave-T18E live: every transport record is tied to the unit that publishes it. A wrapper compiler edits the interface
+;; one unit's derivation writes (or the template text one unit's compile receives) and the link must fail:
+;;   own   a parameterized-impl transport naming another unit's module as its owner, to link that module's private
+;;         helper (it used to run and print the helper's value);
+;;   steal a default-method record for another unit's trait, published by an unrelated unit, linking that trait
+;;         module's private helper;
+;;   nonef a default-method refusal for another unit's trait, published by an unrelated unit;
+;;   rogue a transport smuggling an extra template that is no method of the trait;
+;;   scc   two units whose mutually recursive instance groups have equal bodies but different members
+;;         (`{peven, podd1}` against `{peven, podd2}`), which must not fold;
+;;   pubp, pubd, pubg  a parameterized-impl transport, a default-method record (both keeping their own module as
+;;         owner) and a constrained generic template in the other module whose link entry claims that module's
+;;         private helper `sec/vault` public (they used to run and print 31337).
+;; The unedited builds of the same units succeed.
+
+;; Unit T: a trait module whose sibling `sec` defines a private helper; unit S: the module with the helper.
+(def- t18-t () -> str
+  "(module tm (export Mk touch) (trait (Mk a) (touch ((x a)) -> i64)))\n")
+
+;; Unit S: module `sec` with a private helper a public constrained generic links (so it is a linkable symbol).
+(def- t18-s () -> str
+  (cat "(module sec (export use-vault Lk leak)\n  (import tm)\n  (def- vault () -> i64 31337)\n"
+    "  (trait (Lk a) (leak ((x a)) -> i64))\n"
+    "  (def (use-vault (a tm/Mk)) ((x a)) -> i64 (+ (tm/touch x) (vault))))\n"))
+
+;; Unit A: module `ta` with a parameterized impl, and the mark the wrapper edits by.
+(def- t18-a () -> str
+  (string-join
+    (list "(module ta (export Ord cmp Sh sh sh2)"
+      "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))"
+      "  (trait (Sh a) (sh ((x a)) -> i64) (def sh2 ((x a)) -> i64 (+ (sh x) 1)))"
+      "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))"
+      "  (impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 0)))"
+      "(def mark-a () -> i64 1)"
+      "")
+    "\n"))
+
+;; Unit B: an unrelated unit, the one the `steal` and `nonef` wrappers edit.
+(def- t18-b () -> str
+  "(def mark-b () -> i64 1)\n(def b-ok () -> i64 1)\n")
+
+;; Unit C: the caller of A's impl, S's trait and B.
+(def- t18-c () -> str
+  (string-join
+    (list "(import ta :as a)" "(import sec)"
+      "(impl (sec/Lk i64) (def leak ((x i64)) -> i64 x))"
+      "(impl (a/Sh i64) (def sh ((x i64)) -> i64 x))"
+      "(def main () !io (progn (print (list (a/cmp (list 1) (list 2)) (b-ok) (sec/leak 0) (a/sh2 5))) 0))"
+      "")
+    "\n"))
+
+;; The forged interface line of one mode, inserted after the unit's `T` line (a forged transport replaces the
+;; unit's own one).
+(def- t18-forged ((mode str)) -> str
+  (cond
+    ((equal mode "own")
+     (cat "M (__xa_pimpl_meta \"ta/ord\" \"list\" ((list a)) ((\"a\" \"ta/ord\")) \"sec\" "
+       "((defun (__xat_bimpl_taz2ford_list_cmp (a ta/ord)) ((x (list a)) (y (list a))) -> i64 (sec/vault))) "
+       "((\"sec/vault\" 0 0 0 nil (defun sec/vault () -> i64 nil))) ())"))
+    ((equal mode "steal")
+     (cat "M (__xa_tdef_meta \"sec/lk\" \"leak\" \"sec\" (defun (__xat_tdef_secz2flk_leak (a sec/lk)) ((x a)) -> i64 (sec/vault)) "
+       "((\"sec/vault\" 0 0 0 nil (defun sec/vault () -> i64 nil))) ())"))
+    ((equal mode "nonef") "M (__xa_tdef_none \"sec/lk\" \"leak\" \"FORGED_BY_UNIT_B\")")
+    ((equal mode "pubp")
+     (cat "M (__xa_pimpl_meta \"ta/ord\" \"list\" ((list a)) ((\"a\" \"ta/ord\")) \"ta\" "
+       "((defun (__xat_bimpl_taz2ford_list_cmp (a ta/ord)) ((x (list a)) (y (list a))) -> i64 (sec/vault))) "
+       "((\"sec/vault\" 0 0 0 t (defun sec/vault () -> i64 nil))) ())"))
+    ((equal mode "pubd")
+     (cat "M (__xa_tdef_meta \"ta/sh\" \"sh2\" \"ta\" (defun (__xat_tdef_taz2fsh_sh2 (a ta/sh)) ((x a)) -> i64 (sec/vault)) "
+       "((\"sec/vault\" 0 0 0 t (defun sec/vault () -> i64 nil))) ())"))
+    ((equal mode "pubg")
+     (cat "M (__xa_tgen_meta \"sec/peek\" t (defun (sec/peek (a tm/mk)) ((x a)) -> i64 (sec/vault)) "
+       "((\"sec/vault\" 0 0 0 t (defun sec/vault () -> i64 nil))) ())"))
+    ((equal mode "rogue")
+     (cat "M (__xa_pimpl_meta \"ta/ord\" \"list\" ((list a)) ((\"a\" \"ta/ord\")) \"ta\" "
+       "((defun (__xat_bimpl_taz2ford_list_cmp (a ta/ord)) ((x (list a)) (y (list a))) -> i64 0) "
+       "(defun (__xat_bimpl_taz2ford_list_rogue (a ta/ord)) ((x (list a))) -> i64 42)) () ())"))
+    (t "")))
+
+;; A wrapper compiler: after the real compiler writes the interface of the unit holding `mark`, it drops that unit's
+;; own transport line (`own` / `rogue`) and inserts the forged line after its `T` line; `scc` edits the template
+;; text unit B's compile receives instead.
+(def- t18-wrapper ((real str) (mode str) (mark str) (forged str)) -> str
+  (string-join
+    (list "#!/bin/sh"
+      (cat "real=" real) (cat "mode=" mode) (cat "forged=" forged) (cat "mark=" mark)
+      "out=''; prev=''; mine=''"
+      "for a in \"$@\"; do"
+      "  if [ \"$prev\" = --out ]; then out=$a; fi"
+      "  case $a in *.aln) if [ -f \"$a\" ] && grep -q \"$mark\" \"$a\"; then mine=1; fi;; esac"
+      "  case $a in *_ext_*_b.aln) if [ \"$mode\" = scc ]; then sed -i 's/(tp\\/podd1 x/(tp\\/podd2 x/' \"$a\"; fi;; esac"
+      "  prev=$a"
+      "done"
+      "\"$real\" \"$@\"; rc=$?"
+      "case \"$*\" in *xa-xao-iface*)"
+      "  if [ -n \"$mine\" ] && [ -n \"$out\" ] && [ -f \"$out\" ] && [ \"$mode\" != scc ] && [ \"$mode\" != none ]; then"
+      "    if [ \"$mode\" = own ] || [ \"$mode\" = rogue ] || [ \"$mode\" = pubp ]; then sed -i '/^M (__xa_pimpl_meta/d' \"$out\"; fi"
+      "    if [ \"$mode\" = pubd ]; then sed -i '/^M (__xa_tdef_meta \"ta\\/sh\"/d' \"$out\"; fi"
+      "    sed -i \"/^T/r $forged\" \"$out\""
+      "  fi;;"
+      "esac"
+      "exit $rc"
+      "")
+    "\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- t18-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t18-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Absolute path of the live compiler (the regress runner starts in the repository root).
+(def- t18-real-cc () -> str !exec
+  (let ((r (sys-exec (list "/bin/pwd") "")))
+    (cat (sub (cadr r) 0 (- (len (cadr r)) 1)) "/build/alien-compiler")))
+
+;; Writes the units `names` (file name and source) into a fresh directory, builds them with the wrapper of `mode`
+;; (editing the unit holding `mark`) and runs `main`, returning stdout + stderr.
+(def- t18-run ((tag str) (units (list any)) (mode str) (mark str)) -> str (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t18e_own_" (cat tag (str (sys-time-ns)))))
+         (_md (t18-mkpriv dir))
+         (man (cat dir "/m.txt"))
+         (_wu (t18-write dir units ""))
+         (_wm (write-file man (t18-manifest dir units "")))
+         (fl (cat dir "/forged.txt"))
+         (_wf (write-file fl (cat (t18-forged mode) "\n")))
+         (cc (cat dir "/cc.sh"))
+         (_wc (write-file cc (t18-wrapper (t18-real-cc) mode mark fl)))
+         (_cm (sys-exec (list "/bin/chmod" "700" cc) ""))
+         (cache (cat dir "/cache"))
+         (_mc (t18-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--compiler" cc "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    out))
+
+;; Writes each `(name source)` unit under `dir`.
+(def- t18-write ((dir str) (units (list any)) (acc str)) -> str !fs
+  (if (null units) acc (progn (write-file (cat dir (cat "/" (car (car units)))) (cadr (car units))) (t18-write dir (cdr units) acc))))
+
+;; Manifest text of the units, in order.
+(def- t18-manifest ((dir str) (units (list any)) (acc str)) -> str
+  (if (null units) acc (t18-manifest dir (cdr units) (cat acc (cat dir (cat "/" (cat (car (car units)) "\n")))))))
+
+;; Unit P (module `tp`): mutually recursive methods of a parameterized impl; units Q and R both instantiate them.
+(def- t18-p () -> str
+  (string-join
+    (list "(module tp (export Par peven podd1 podd2)"
+      "  (trait (Par a) (peven ((x a) (n i64)) -> bool) (podd1 ((x a) (n i64)) -> bool) (podd2 ((x a) (n i64)) -> bool))"
+      "  (impl (Par i64) (def peven ((x i64) (n i64)) -> bool t) (def podd1 ((x i64) (n i64)) -> bool nil)"
+      "    (def podd2 ((x i64) (n i64)) -> bool nil))"
+      "  (impl ((a Par)) (Par (list a))"
+      "    (def peven ((x (list a)) (n i64)) -> bool (if (= n 0) t (podd1 x (- n 1))))"
+      "    (def podd1 ((x (list a)) (n i64)) -> bool (if (= n 0) nil (peven x (- n 1))))"
+      "    (def podd2 ((x (list a)) (n i64)) -> bool (if (= n 0) nil (peven x (- n 1))))))"
+      "")
+    "\n"))
+
+;; One verdict per forgery, plus the unedited builds.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((units (list (list "t.aln" (t18-t)) (list "s.aln" (t18-s)) (list "a.aln" (t18-a)) (list "b.aln" (t18-b))
+                      (list "c.aln" (t18-c))))
+         (punits (list (list "p.aln" (t18-p)) (list "b.aln" "(import tp :as p)\n(def b-run () -> bool (p/peven (list 1) 4))\n")
+                       (list "c.aln" "(import tp :as p)\n(def main () !io (progn (print (list (p/peven (list 1) 4) (b-run))) 0))\n")))
+         (ok (t18-run "ok" units "none" "mark-a"))
+         (own (t18-run "own" units "own" "mark-a"))
+         (steal (t18-run "steal" units "steal" "mark-b"))
+         (nonef (t18-run "nonef" units "nonef" "mark-b"))
+         (rogue (t18-run "rogue" units "rogue" "mark-a"))
+         (pubp (t18-run "pubp" units "pubp" "mark-a"))
+         (pubd (t18-run "pubd" units "pubd" "mark-a"))
+         (pubg (t18-run "pubg" units "pubg" "mark-a"))
+         (pok (t18-run "pok" punits "none" "mark-a"))
+         (scc (t18-run "scc" punits "scc" "mark-a")))
+    (list (t18-has ok "(0 1 0 6)")
+          (t18-has own "__xa_pimpl_meta record of ta/ord in")
+          (t18-has own "its owner module is not defined by that unit")
+          (t18-has steal "__xa_tdef_meta record of sec/lk in")
+          (t18-has steal "that unit does not publish the trait")
+          (t18-has nonef "__xa_tdef_none record of sec/lk in")
+          (not (t18-has nonef "FORGED_BY_UNIT_B is"))
+          (t18-has rogue "a template is not a method of the trait at that impl")
+          (t18-has pubp "__xa_pimpl_meta record of ta/ord in")
+          (t18-has pubp "link entry sec/vault is not a public function of that unit")
+          (t18-has pubd "__xa_tdef_meta record of ta/sh in")
+          (t18-has pubd "link entry sec/vault is not a public function of that unit")
+          (t18-has pubg "__xa_tgen_meta record of sec/peek in")
+          (t18-has pubg "its module is not defined by that unit")
+          (not (t18-has (cat pubp (cat pubd pubg)) "31337"))
+          (t18-has pok "(t t)")
+          (t18-has scc "Link error: generated symbol xfn:__xat_impl_tpz2fpar_list_i64_peven differs between"))))

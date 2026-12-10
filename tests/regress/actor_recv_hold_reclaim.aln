@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k
+;; An actor that receives futures or large strings and drops them may allocate almost nothing in its own heap, so it
+;; never collected and kept every 4 MiB future result and every shared-binary string it was sent mapped (R51 MEDIUM-1:
+;; about 830 MiB and 800 MiB after 200 messages). Decoding a message that carries such holds now runs the receiver-side
+;; collection trigger, so resident memory stays bounded.
+
+;; Resident set size in MiB from the second field of /proc/self/statm (4 KiB pages).
+(def- rss-mib () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/statm"))
+         (a (+ (string-find s " " 0) 1))
+         (b (string-find s " " a)))
+    (fx/ (string-to-number (sub s a b)) 256)))
+
+;; Receiver: acknowledges and drops every future or string it gets; any other message ends it with its count.
+(def- sink ((p pid) (n i64)) (!actors)
+  (let ((m (recv)))
+    (if (or (futurep m) (stringp m))
+      (progn (send p 1) (sink p (+ n 1)))
+      (send p n))))
+
+;; Double s n times (22 doublings of one byte make a 4 MiB string).
+(def- dbl ((s str) (n i64)) -> str
+  (if (= n 0) s (dbl (cat s s) (- n 1))))
+
+;; Send k futures with 4 MiB results to r, forcing each here so only r keeps its future registered.
+(def- send-futs ((r pid) (k i64) (acc i64)) -> i64 (!actors)
+  (if (= k 0)
+    acc
+    (let* ((f (future (u8-vec-make 4194304 (mod k 250))))
+           (_s (send r f))
+           (v (at (force f) 7))
+           (ack (recv)))
+      (send-futs r (- k 1) (+ acc v ack)))))
+
+;; Send k fresh 4 MiB strings (shared binaries once sent) to r.
+(def- send-strs ((r pid) (k i64) (acc i64)) -> i64 (!actors)
+  (if (= k 0)
+    acc
+    (let* ((s (dbl (str (mod k 10)) 22))
+           (_s (send r s))
+           (ack (recv)))
+      (send-strs r (- k 1) (+ acc ack (at s 5))))))
+
+;; Warm both paths up, then compare resident memory before and after 200 rounds of each (800 MiB per scenario).
+(def main () -> list (!actors !fs-ro)
+  (let* ((me (self))
+         (r (spawn sink (list me 0)))
+         (warm (+ (send-futs r 8 0) (send-strs r 8 0)))
+         (b0 (rss-mib))
+         (s0 (send-futs r 200 0))
+         (g0 (- (rss-mib) b0))
+         (b1 (rss-mib))
+         (s1 (send-strs r 200 0))
+         (g1 (- (rss-mib) b1))
+         (_x (send r (quote stop)))
+         (n (recv)))
+    (list warm s0 (< g0 512) s1 (< g1 512) n)))

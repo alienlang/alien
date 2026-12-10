@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; apply with a non-list / improper last argument: legacy text names the offending tail's type (all backends must agree).
+(def id (x) x)
+(def f (a b) (+ a b))
+(def msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def try-s (th) (!try) (msg (xa-try th)))
+(def main () (!try)
+  (list (try-s (lambda () (apply (id f) 5)))
+        (try-s (lambda () (apply (id f) 1 5)))
+        (try-s (lambda () (apply (id f) (cons 1 2))))
+        (try-s (lambda () (apply (id f) "ab")))
+        (try-s (lambda () (apply (id f) (vec 1 2))))
+        (try-s (lambda () (apply (id f) (id 1.5))))
+        (try-s (lambda () (apply (id f) (list 1 2))))))

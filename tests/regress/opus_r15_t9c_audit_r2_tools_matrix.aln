@@ -1,0 +1,88 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Opus r15 round-2 review (Neon e2cdf750): #2 a trait or impl method parameter named `result` (which every contract
+;; reads as the return value) is rejected by the compiler, alien-eval, alien-verify, alien-lean, `alien --verify` and
+;; `alien --verify-native` alike; #7 trait calls inside inline parameter and return refinements and in `ensures`
+;; clauses on `result` are resolved, so `--check-contracts` enforces them in compiled code and in alien-eval, as it
+;; enforces trait contracts carried onto impls.
+
+;; Runs a command, requiring its exit status (any nonzero status when `want` is -1) and a token in its output.
+(def- tm-expect ((cmd (list str)) (want i64) (token str)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (text (cat (cadr r) (nth 2 r))))
+    (if (and (if (fx< want 0) (not (fx= (car r) 0)) (fx= (car r) want)) (fx>= (string-find text token 0) 0))
+      (cadr r)
+      (error (cat "t9c tools matrix: expected " token " rc=" (str want) " from " (str cmd) ": " text)))))
+
+;; Writes one source file into the scratch directory and returns its path.
+(def- tm-file ((dir str) (name str) (src str)) -> str !fs
+  (let ((p (cat dir "/" name ".aln")))
+    (write-file p src)
+    p))
+
+;; Every tool refuses a program binding `result` as a trait or impl method parameter.
+(def- tm-all-reject ((dir str) (p str)) -> str (!fs !exec)
+  (let ((tok "may not name a parameter result"))
+    (tm-expect (list "./build/alien" "--file" p "--call" "main") -1 tok)
+    (tm-expect (list "./build/alien-eval" "--eval-file" p "--call" "main") -1 tok)
+    (tm-expect (list "./build/alien-verify" "--file" p) -1 tok)
+    (tm-expect (list "./build/alien-lean" "--file" p "--out" (cat dir "/out.lean")) -1 tok)
+    (tm-expect (list "./build/alien" "--file" p "--verify") -1 tok)
+    (tm-expect (list "./build/alien" "--file" p "--verify-native") -1 tok)))
+
+;; #2: `result` as an impl parameter (the Lean 4 false proof of `-50 >= 50`) and as a trait parameter.
+(def- tm-result ((dir str)) -> str (!fs !exec)
+  (tm-all-reject dir
+    (tm-file dir "r1" (cat "(trait (Pos a) (bump ((x a)) -> i64 (ensures (>= result 50))))\n"
+                           "(impl (Pos i64) (def bump ((result i64)) -> i64 (- result 100)))\n"
+                           "(def main () -> i64 (bump 50))\n")))
+  (tm-all-reject dir
+    (tm-file dir "r2" (cat "(trait (Pos a) (bump ((result a)) -> i64 (ensures (>= result 50))))\n"
+                           "(impl (Pos i64) (def bump ((result i64)) -> i64 (- result 100)))\n"
+                           "(def main () -> i64 (bump 50))\n"))))
+
+;; A program whose contract fails: `--check-contracts` reports it at -O1, -O2 and in alien-eval, while the plain
+;; compile runs it.
+(def- tm-violates ((dir str) (name str) (src str)) -> str (!fs !exec)
+  (let ((p (tm-file dir name src)))
+    (tm-expect (list "./build/alien" "--file" p "--check-contracts" "--call" "main") -1 "Contract violation")
+    (tm-expect (list "./build/alien" "--file" p "-O2" "--check-contracts" "--call" "main") -1 "Contract violation")
+    (tm-expect (list "./build/alien-eval" "--eval-file" p "--check-contracts" "--call" "main") -1 "Contract violation")
+    (tm-expect (list "./build/alien" "--file" p "--call" "main") 0 "")))
+
+;; A program whose contracts hold prints `want` under `--check-contracts` in compiled code and alien-eval.
+(def- tm-holds ((dir str) (name str) (src str) (want str)) -> str (!fs !exec)
+  (let ((p (tm-file dir name src)))
+    (tm-expect (list "./build/alien" "--file" p "--check-contracts" "--call" "main") 0 want)
+    (tm-expect (list "./build/alien-eval" "--eval-file" p "--check-contracts" "--call" "main") 0 want)))
+
+;; #7: trait calls in parameter refinements, return refinements and `ensures` on `result`, in ordinary definitions
+;; and specializations; M10: a trait contract carried onto an impl.
+(def- tm-contracts ((dir str)) -> str (!fs !exec)
+  (let ((h (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
+                "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n")))
+    (tm-violates dir "c1" (cat h "(def f ((n i64 (> (cmp n 10) 0))) -> i64 n)\n(def main () -> i64 (f 5))\n"))
+    (tm-violates dir "c2" (cat h "(def g ((n i64)) -> (i64 (> (cmp result 10) 0)) n)\n(def main () -> i64 (g 5))\n"))
+    (tm-violates dir "c3" (cat h "(def g ((n i64)) -> i64 (ensures (> (cmp result 10) 0)) n)\n(def main () -> i64 (g 5))\n"))
+    (tm-violates dir "c4"
+      (cat h "(def (k (a Ord)) ((x a) (y a (> (cmp y x) 0))) -> a y)\n(def main () -> str (k \"abc\" \"d\"))\n"))
+    (tm-violates dir "c5" (cat h "(def (k (a Ord)) ((x a) (y a)) -> (a (> (cmp result x) 100)) y)\n(def main () -> i64 (k 1 5))\n"))
+    (tm-violates dir "c6"
+      (cat h "(def (k (a Ord)) ((x a) (y a)) -> a (ensures (> (cmp result x) 100)) y)\n(def main () -> i64 (k 1 5))\n"))
+    (tm-violates dir "c7"
+      (cat "(trait (Pos a) (bump ((x a)) -> i64 (ensures (>= result 50))))\n"
+           "(impl (Pos i64) (def bump ((n i64)) -> i64 (- n 100)))\n(def main () -> i64 (bump 5))\n"))
+    (tm-holds dir "c8"
+      (cat h "(def (k (a Ord)) ((x a) (y a (> (cmp y x) 0))) -> (a (>= (cmp result x) 0)) (ensures (>= (cmp result y) 0)) y)\n"
+           "(def main () -> (list any) (list (k 1 5) (k \"a\" \"bcd\")))\n")
+      "(5 \"bcd\")")))
+
+;; Scopes every scratch file to a private directory removed on success and failure.
+(def main () -> i64 (!fs !exec !try)
+  (let* ((tmp (tm-expect (list "/usr/bin/mktemp" "-d" "/tmp/opus-r15-t9c-tools.XXXXXXXX") 0 ""))
+         (dir (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try (lambda ()
+                      (tm-result dir)
+                      (tm-contracts dir)))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) 42 (error (at r 1)))))

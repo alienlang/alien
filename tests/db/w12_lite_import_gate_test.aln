@@ -1,0 +1,497 @@
+;;; tests/db/w12_lite_import_gate_test.aln -- Wave 12-0 Zero-Bloat Import-Graph Gate & Lite Profiles E2E Test
+;;; 1. Parses ALL (import ...) forms across lib/db/*.aln, computes transitive closure, and
+;;;    FAILS CLOSED via a strict allowlist if any core/lite module transitively imports any non-core
+;;;    or external module (e.g. dw.*, acr_raft, db.{vector*,fts*,jsonb*,graph*,aql_multi,...}).
+;;; 2. Runs in-memory unit regressions verifying 2-hop transitive and external-module leak rejection.
+;;; 3. Compiles and tests lib/db/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
+;;; 4. Compiles and tests lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
+;;;    (ELF64 header check + QEMU execution when aarch64-linux-gnu-gcc and qemu-aarch64 are present).
+;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
+;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
+
+;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
+(def- trim-end ((s str) (n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (let ((b (byte s (fx- n 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))
+        (trim-end s (fx- n 1))
+        (sub s 0 n)))))
+
+;; Trim trailing whitespace from s.
+(def- rtrim ((s str)) -> str
+  (trim-end s (len s)))
+
+;; True when s starts with prefix p.
+(def- starts-with-p ((s str) (p str)) -> bool
+  (and (fx>= (len s) (len p))
+       (equal (sub s 0 (len p)) p)))
+
+;; True when s ends with suffix suf.
+(def- ends-with-p ((s str) (suf str)) -> bool
+  (let ((ls (len s)) (lf (len suf)))
+    (and (fx>= ls lf)
+         (equal (sub s (fx- ls lf) ls) suf))))
+
+;; True when needle occurs inside hay.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; True when byte b is ASCII whitespace.
+(def- ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; True when byte b terminates an S-expression symbol token.
+(def- tok-delim-p ((b i64)) -> bool
+  (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34)))
+
+;; Advance index i past a ';' line comment until newline or end of string.
+(def- skip-comment ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 10) (fx+ i 1))
+    (t (skip-comment s (fx+ i 1) n))))
+
+;; Advance index i past a double-quoted string literal (i points just after opening '"').
+(def- skip-string ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 92) (skip-string s (fx+ i 2) n))
+    ((fx= (byte s i) 34) (fx+ i 1))
+    (t (skip-string s (fx+ i 1) n))))
+
+;; Advance index i past whitespace and line comments.
+(def- skip-ws-and-comments ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((ws-byte-p (byte s i)) (skip-ws-and-comments s (fx+ i 1) n))
+    ((fx= (byte s i) 59) (skip-ws-and-comments s (skip-comment s (fx+ i 1) n) n))
+    (t i)))
+
+;; Scan one symbol token starting at i, returning (token . next-index).
+(def- scan-token ((s str) (start i64) (i i64) (n i64)) -> (pair str i64)
+  (if (or (fx>= i n) (tok-delim-p (byte s i)))
+    (cons (sub s start i) i)
+    (scan-token s start (fx+ i 1) n)))
+
+;; Scan source text s for all (import <mod> ...) forms outside strings and comments, returning module names.
+(def- extract-imports-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((p (skip-ws-and-comments s i n)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 34) (extract-imports-loop s (skip-string s (fx+ p 1) n) n acc))
+          ((fx= b 40)
+           (let* ((p1 (skip-ws-and-comments s (fx+ p 1) n))
+                  (t1 (scan-token s p1 p1 n)))
+             (if (equal (car t1) "import")
+               (let* ((p2 (skip-ws-and-comments s (cdr t1) n))
+                      (t2 (scan-token s p2 p2 n))
+                      (mod-name (car t2)))
+                 (extract-imports-loop s (cdr t2) n
+                                       (if (fx> (len mod-name) 0) (cons mod-name acc) acc)))
+               (extract-imports-loop s (cdr t1) n acc))))
+          (t (extract-imports-loop s (fx+ p 1) n acc)))))))
+
+;; Split newline-separated output string into non-empty lines.
+(def- split-lines-loop ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((tail (if (fx> i start) (cons (sub s start i) acc) acc)))
+       (reverse tail)))
+    ((fx= (byte s i) 10)
+     (let ((next-acc (if (fx> i start) (cons (sub s start i) acc) acc)))
+       (split-lines-loop s (fx+ i 1) (fx+ i 1) n next-acc)))
+    (t (split-lines-loop s start (fx+ i 1) n acc))))
+
+;; Convert a path like "lib/db/aql.aln" into its full module name "db.aql".
+(def- path->mod-name ((path str)) -> str
+  (let* ((p1 (if (starts-with-p path "lib/db/") (sub path (len "lib/db/") (len path)) path))
+         (p2 (if (ends-with-p p1 ".aln") (sub p1 0 (fx- (len p1) 4)) p1)))
+    (cat "db." p2)))
+
+;; Build adjacency map (full mod-name -> ALL direct (import ...) targets) across all lib/db/*.aln files.
+(def- build-graph-loop ((paths (list str)) (g (map str (list str)))) -> (map str (list str)) (!fs-ro)
+  (if (null paths)
+    g
+    (let* ((p (car paths))
+           (name (path->mod-name p))
+           (src (read-file p))
+           (imps (extract-imports-loop src 0 (len src) nil)))
+      (build-graph-loop (cdr paths) (put g name imps)))))
+
+;; Queue push-all helper for BFS transitive closure.
+(def- enqueue-unseen ((xs (list str)) (seen (map str bool)) (q (list str))) -> (pair (map str bool) (list str))
+  (if (null xs)
+    (cons seen q)
+    (let ((x (car xs)))
+      (if (has seen x)
+        (enqueue-unseen (cdr xs) seen q)
+        (enqueue-unseen (cdr xs) (put seen x t) (cons x q))))))
+
+;; BFS transitive closure of reachable db.* modules starting from root (excluding root itself).
+(def- bfs-reachable ((g (map str (list str))) (q (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null q)
+    (reverse acc)
+    (let* ((cur (car q))
+           (rest (cdr q))
+           (nbrs (get-or g cur nil))
+           (st (enqueue-unseen nbrs seen rest)))
+      (bfs-reachable g (cdr st) (car st) (cons cur acc)))))
+
+;; Compute all modules transitively imported by mod-name.
+(def- transitive-imports ((g (map str (list str))) (mod-name str)) -> (list str)
+  (let* ((direct (get-or g mod-name nil))
+         (st (enqueue-unseen direct (put (map) mod-name t) nil)))
+    (bfs-reachable g (cdr st) (car st) nil)))
+
+;; Full module names of the core/lite modules allowed inside the zero-bloat core.
+(def- core-lite-modules () -> (list str)
+  (list "db.types" "db.btree" "db.cidx" "db.store" "db.dense"
+        "db.dsl" "db.ssi" "db.wal" "db.storage" "db.pager"
+        "db.pager_wb" "db.pager_gap" "db.pager_inline" "db.pager_mmap" "db.pager_schema" "db.wal_fast" "db.aql" "db.aql_opt"
+        "db.pitr" "db.embed_c" "db.embed_reactive" "db.embed_reactive_core"
+        "db.embed_wasm_accounts" "db.embed_lite_core" "db.embed_lite_wasm" "db.embed_lite_c" "db.acr_alnr_srv"))
+
+;; True when string list xs contains target.
+(def- list-contains-p ((xs (list str)) (target str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (list-contains-p (cdr xs) target))))
+
+;; Strict fail-closed allowlist for any transitive import m of core/lite module root.
+;; Permits only result, std/*, math, acr_net (for db.acr_alnr_srv only), and the core modules.
+(def- allowed-import-p ((root str) (m str) (cores (list str))) -> bool
+  (or (equal m "result")
+      (starts-with-p m "std/")
+      (starts-with-p m "std.")
+      (equal m "math")
+      (and (equal root "db.acr_alnr_srv") (equal m "acr_net"))
+      (list-contains-p cores m)))
+
+;; Collect all non-allowlisted modules present in reachable list xs for root.
+(def- find-violations ((root str) (xs (list str)) (cores (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (find-violations root (cdr xs) cores
+                     (if (allowed-import-p root (car xs) cores) acc (cons (car xs) acc)))))
+
+;; Join a list of strings with separator sep.
+(def- join-strs ((xs (list str)) (sep str) (acc str)) -> str
+  (if (null xs)
+    acc
+    (join-strs (cdr xs) sep (if (equal acc "") (car xs) (cat acc sep (car xs))))))
+
+;; In-memory unit regressions ensuring the strict allowlist rejects transitive and external leaks.
+(def- test-gate-unit-regressions ((all-cores (list str))) -> i64 !io
+  (let* ((g1 (put (put (map) "db.aql" (list "db.store"))
+                  "db.store" (list "db.vector_quant")))
+         (v1 (find-violations "db.aql" (transitive-imports g1 "db.aql") all-cores nil))
+         (ok1 (list-contains-p v1 "db.vector_quant"))
+         (g2 (put (put (map) "db.pitr" (list "db.wal"))
+                  "db.wal" (list "dw.db_bridge")))
+         (v2 (find-violations "db.pitr" (transitive-imports g2 "db.pitr") all-cores nil))
+         (ok2 (list-contains-p v2 "dw.db_bridge"))
+         (g3 (put (map) "db.acr_alnr_srv" (list "acr_net" "acr_raft")))
+         (v3 (find-violations "db.acr_alnr_srv" (transitive-imports g3 "db.acr_alnr_srv") all-cores nil))
+         (ok3 (and (list-contains-p v3 "acr_raft") (not (list-contains-p v3 "acr_net"))))
+         (g4 (put (map) "db.embed_lite_c" (list "result" "acr_net")))
+         (v4 (find-violations "db.embed_lite_c" (transitive-imports g4 "db.embed_lite_c") all-cores nil))
+         (ok4 (list-contains-p v4 "acr_net"))
+         (ok5 (equal (path->mod-name "lib/db/aql.aln") "db.aql"))
+         (_ (print (cat (if ok5 "  [PASS] " "  [FAIL] ") "unit-regression: maps lib/db paths to db modules")))
+         (_ (print (cat (if ok1 "  [PASS] " "  [FAIL] ")
+                        "unit-regression: rejects 2-hop transitive db.vector_quant leak")))
+         (_ (print (cat (if ok2 "  [PASS] " "  [FAIL] ")
+                        "unit-regression: rejects external dw.db_bridge leak")))
+         (_ (print (cat (if ok3 "  [PASS] " "  [FAIL] ")
+                        "unit-regression: rejects external acr_raft leak (permits acr_net for acr_alnr_srv)")))
+         (_ (print (cat (if ok4 "  [PASS] " "  [FAIL] ")
+                        "unit-regression: rejects acr_net leak into non-server core module"))))
+    (+ (if ok1 0 1) (if ok2 0 1) (if ok3 0 1) (if ok4 0 1) (if ok5 0 1))))
+
+;; Check every core/lite module against the strict allowlist import-graph gate, returning violation count.
+(def- check-core-modules ((g (map str (list str))) (cores (list str)) (all-cores (list str)) (fails i64)) -> i64 !io
+  (if (null cores)
+    fails
+    (let ((c (car cores)))
+      (if (not (has g c))
+        (progn
+          (print (cat "  [FAIL] core/lite module missing from lib/db/: " c))
+          (check-core-modules g (cdr cores) all-cores (fx+ fails 1)))
+        (let* ((reach (transitive-imports g c))
+               (bad (find-violations c reach all-cores nil)))
+          (if (null bad)
+            (progn
+              (print (cat "  [PASS] import-gate: " c " (" (str (len reach)) " transitive deps, 0 disallowed)"))
+              (check-core-modules g (cdr cores) all-cores fails))
+            (progn
+              (print (cat "  [FAIL] import-gate: " c " transitively imports disallowed modules: "
+                          (join-strs bad ", " "")))
+              (check-core-modules g (cdr cores) all-cores (fx+ fails 1)))))))))
+
+;; Locate a host executable by checking PATH, $HOME/.local/bin/<name>, and $HOME/bin/<name>.
+(def- find-tool ((name str)) -> str (!exec)
+  (let* ((cmd (cat "command -v " name " 2>/dev/null"
+                   " || (test -x \"$HOME/.local/bin/" name "\" && printf '%s' \"$HOME/.local/bin/" name "\")"
+                   " || (test -x \"$HOME/bin/" name "\" && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (r (sys-exec (list "sh" "-c" cmd) "")))
+    (rtrim (at r 1))))
+
+;; Inline JS verification harness for all 10 embed_lite_wasm.aln database exports and bounds checks.
+(def- wasm-lite-verify-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "function genBal(id) { return ((id * 7919) + 13) % 100000; }\n"
+    "function genCode(id) { return ((id * 31337) + 7) % 5000; }\n"
+    "function probeKey(i, n) { return (((i % n) * (2654435761 % n)) % n); }\n"
+    "const N = 1000, PK_N = 5000, IDX_N = 1000;\n"
+    "let wantPk = 0n;\n"
+    "for (let i = 0; i < PK_N; i++) wantPk += BigInt(genBal(probeKey(i, N)));\n"
+    "const byCode = new Map();\n"
+    "for (let id = 0; id < N; id++) {\n"
+    "  const c = genCode(id);\n"
+    "  if (!byCode.has(c)) byCode.set(c, []);\n"
+    "  byCode.get(c).push(genBal(id));\n"
+    "}\n"
+    "let wantIdx = 0n;\n"
+    "for (let i = 0; i < IDX_N; i++) {\n"
+    "  const c = genCode(probeKey(i, N));\n"
+    "  for (const b of (byCode.get(c) || [])) wantIdx += BigInt(b);\n"
+    "}\n"
+    "let wantSumGe = 0n;\n"
+    "for (let id = 0; id < N; id++) { const b = genBal(id); if (b >= 50000) wantSumGe += BigInt(b); }\n"
+    "let reactBals = new Array(256);\n"
+    "for (let id = 0; id < 256; id++) reactBals[id] = genBal(id);\n"
+    "let wantDeltas = 0n;\n"
+    "for (let i = 0; i < 1000; i++) {\n"
+    "  const pk = (i * 37) % 256;\n"
+    "  const oldB = reactBals[pk];\n"
+    "  const newB = (i * 7919 + 101) % 100000;\n"
+    "  const dsum = (newB >= 50000 ? newB : 0) - (oldB >= 50000 ? oldB : 0);\n"
+    "  const dcnt = (newB >= 50000 ? 1 : 0) - (oldB >= 50000 ? 1 : 0);\n"
+    "  if (dsum !== 0 || dcnt !== 0) wantDeltas += 1n;\n"
+    "  reactBals[pk] = newB;\n"
+    "}\n"
+    "let wantReact = 0n;\n"
+    "for (let id = 0; id < 256; id++) if (reactBals[id] >= 50000) wantReact += BigInt(reactBals[id]);\n"
+    "WebAssembly.instantiate(bytes, {}).then(({instance, module}) => {\n"
+    "  if (WebAssembly.Module.imports(module).length || WebAssembly.Module.customSections(module, 'name').length) throw Error('unexpected Wasm imports or debug metadata');\n"
+    "  const e = instance.exports;\n"
+    "  const chk = (name, got, want) => {\n"
+    "    if (got !== want) { console.error('FAIL', name, 'got=' + got, 'want=' + want); process.exit(1); }\n"
+    "  };\n"
+    "  chk('ping', e.alndb_wasm_ping(42n), BigInt(genBal(42)));\n"
+    "  chk('build_10k', e.alndb_wasm_build_10k(BigInt(N)), BigInt(N));\n"
+    "  chk('build_10k_single', e.alndb_wasm_build_10k_single(BigInt(N)), BigInt(N));\n"
+    "  chk('build_staged', e.alndb_wasm_build_staged(BigInt(N)), BigInt(N));\n"
+    "  const sz = N * 16 + 1;\n"
+    "  const ptr = e.alien_wasm_alloc(sz);\n"
+    "  if (!ptr) { console.error('FAIL alien_wasm_alloc'); process.exit(1); }\n"
+    "  const u8 = new Uint8Array(e.memory.buffer, ptr, sz);\n"
+    "  const putU28 = (off, v) => {\n"
+    "    u8[off] = 0x80 | (v & 0x7f); u8[off + 1] = 0x80 | ((v >>> 7) & 0x7f);\n"
+    "    u8[off + 2] = 0x80 | ((v >>> 14) & 0x7f); u8[off + 3] = 0x80 | ((v >>> 21) & 0x7f);\n"
+    "  };\n"
+    "  for (let id = 0; id < N; id++) {\n"
+    "    const off = id * 16;\n"
+    "    putU28(off, id); putU28(off + 4, genCode(id));\n"
+    "    putU28(off + 8, genBal(id)); putU28(off + 12, id & 3);\n"
+    "  }\n"
+    "  u8[N * 16] = 0;\n"
+    "  chk('put_batch_cnt', e.alndb_put_batch(ptr, BigInt(N), -1n), BigInt(N));\n"
+    "  chk('put_batch_sum', e.alndb_put_batch(ptr, BigInt(N), 50000n), wantSumGe);\n"
+    "  e.alien_wasm_free(ptr, sz);\n"
+    "  chk('pk_batch', e.alndb_wasm_pk_batch(BigInt(N), BigInt(PK_N)), wantPk);\n"
+    "  chk('idx_batch', e.alndb_wasm_idx_batch(BigInt(N), BigInt(IDX_N)), wantIdx);\n"
+    "  chk('sum_ge', e.alndb_wasm_sum_ge(BigInt(N), 50000n, 5n), wantSumGe);\n"
+    "  chk('reactive_sum', e.alndb_wasm_reactive_bench(256n, 1000n, 50000n), wantReact);\n"
+    "  chk('reactive_delta_count', e.alndb_wasm_reactive_delta_count(256n, 1000n, 50000n), wantDeltas);\n"
+    "  chk('bounds_build', e.alndb_wasm_build_10k(0n), -1n);\n"
+    "  chk('bounds_react', e.alndb_wasm_reactive_delta_count(0n, 10n, 0n), -1n);\n"
+    "  if (e.alndb_wasm_hnsw_query !== undefined) { console.error('FAIL unexpected HNSW export in lite wasm'); process.exit(1); }\n"
+    "  if (e.alndb_wasm_fts_bench !== undefined) { console.error('FAIL unexpected FTS export in lite wasm'); process.exit(1); }\n"
+    "  chk('database_export_count', Object.keys(e).filter(name => name.startsWith('alndb_')).length, 10);\n"
+    "  console.log('EMBED_LITE_WASM_E2E_OK');\n"
+    "}).catch((err) => { console.error(err); process.exit(1); });\n"))
+
+;; Inline C11 verification harness for all 5 embed_lite_c.aln C-ABI exports + fail-closed bounds checks.
+(def- embed-lite-c-harness () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "extern int64_t alndb_lite_pk_batch(int64_t n_rows, int64_t n_lookups);\n"
+    "extern int64_t alndb_lite_idx_batch(int64_t n_rows, int64_t n_lookups);\n"
+    "extern int64_t alndb_lite_sum_ge(int64_t n_rows, int64_t thresh, int64_t reps);\n"
+    "extern int64_t alndb_lite_wal_roundtrip(int64_t n_rows);\n"
+    "extern int64_t alndb_lite_reactive_delta(int64_t n_rows, int64_t n_ticks, int64_t thresh);\n"
+    "static int64_t gen_bal(int64_t id) { return ((id * 7919) + 13) % 100000; }\n"
+    "static int64_t gen_code(int64_t id) { return ((id * 31337) + 7) % 5000; }\n"
+    "static int64_t probe_key(int64_t i, int64_t n) { return ((i % n) * (2654435761LL % n)) % n; }\n"
+    "int main(void) {\n"
+    "  const int64_t N = 500, PK_N = 2000, IDX_N = 500;\n"
+    "  int64_t want_pk = 0, want_idx = 0, want_sum = 0;\n"
+    "  for (int64_t i = 0; i < PK_N; i++) want_pk += gen_bal(probe_key(i, N));\n"
+    "  for (int64_t i = 0; i < IDX_N; i++) {\n"
+    "    int64_t c = gen_code(probe_key(i, N));\n"
+    "    for (int64_t id = 0; id < N; id++) if (gen_code(id) == c) want_idx += gen_bal(id);\n"
+    "  }\n"
+    "  for (int64_t id = 0; id < N; id++) { int64_t b = gen_bal(id); if (b >= 50000) want_sum += b; }\n"
+    "  int64_t bals[128];\n"
+    "  for (int64_t id = 0; id < 128; id++) bals[id] = gen_bal(id);\n"
+    "  for (int64_t i = 0; i < 400; i++) bals[(i * 37) % 128] = (i * 7919 + 101) % 100000;\n"
+    "  int64_t want_react = 0;\n"
+    "  for (int64_t id = 0; id < 128; id++) if (bals[id] >= 50000) want_react += bals[id];\n"
+    "  int64_t got_pk = alndb_lite_pk_batch(N, PK_N);\n"
+    "  int64_t got_idx = alndb_lite_idx_batch(N, IDX_N);\n"
+    "  int64_t got_sum = alndb_lite_sum_ge(N, 50000, 3);\n"
+    "  int64_t got_wal = alndb_lite_wal_roundtrip(64);\n"
+    "  int64_t got_react = alndb_lite_reactive_delta(128, 400, 50000);\n"
+    "  if (got_pk != want_pk) { fprintf(stderr, \"FAIL pk %lld != %lld\\n\", (long long)got_pk, (long long)want_pk); return 1; }\n"
+    "  if (got_idx != want_idx) { fprintf(stderr, \"FAIL idx %lld != %lld\\n\", (long long)got_idx, (long long)want_idx); return 1; }\n"
+    "  if (got_sum != want_sum) { fprintf(stderr, \"FAIL sum %lld != %lld\\n\", (long long)got_sum, (long long)want_sum); return 1; }\n"
+    "  if (got_wal != 65) { fprintf(stderr, \"FAIL wal %lld != 65\\n\", (long long)got_wal); return 1; }\n"
+    "  if (got_react != want_react) { fprintf(stderr, \"FAIL react %lld != %lld\\n\", (long long)got_react, (long long)want_react); return 1; }\n"
+    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk low\\n\"); return 1; }\n"
+    "  if (alndb_lite_pk_batch(10, 1000001) != -1) { fprintf(stderr, \"FAIL bounds pk cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_idx_batch(10, 200001) != -1) { fprintf(stderr, \"FAIL bounds idx cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_sum_ge(10, 50000, 10001) != -1) { fprintf(stderr, \"FAIL bounds sum cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal low\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(100001) != -1) { fprintf(stderr, \"FAIL bounds wal cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(10, 100001, 50000) != -1) { fprintf(stderr, \"FAIL bounds react ticks cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(4097, 10, 50000) != -1) { fprintf(stderr, \"FAIL bounds react rows cap\\n\"); return 1; }\n"
+    "  printf(\"EMBED_LITE_C_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Parse a non-negative base-10 ASCII integer from s, skipping leading whitespace.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
+        ((ws-byte-p b) (parse-dec-loop s (fx+ i 1) n acc))
+        (t acc)))))
+
+;; Compile the release lib/db/embed_lite_wasm.aln (native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16)
+;; and verify it on Node.js and Bun, returning 0 on success.
+(def- test-embed-lite-wasm ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wasm-path (cat tmp "/embed_lite_wasm.wasm"))
+         (js-path (cat tmp "/verify_lite_wasm.js"))
+         (b (sys-exec (list "build/alien" "--target" "wasm32" "--caps" "none" "--strict-types" "-O2"
+                            "--lib" "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                            "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
+    (if (not (fx= (at b 0) 0))
+      (progn (print (cat "  [FAIL] compile embed_lite_wasm.aln: " (at b 2))) 1)
+      (let* ((_ (write-file js-path (wasm-lite-verify-js)))
+             (gz-r (sys-exec (list "sh" "-c" (cat "gzip -9 -n -c \"" wasm-path "\" | wc -c")) ""))
+             (gz-s (rtrim (at gz-r 1)))
+             (gz-bytes (parse-dec-loop gz-s 0 (len gz-s) 0))
+             (node-bin (find-tool "node"))
+             (bun-bin (find-tool "bun"))
+             (ok-sz (and (fx> gz-bytes 0) (fx< gz-bytes 87000)))
+             (_ (print (cat (if ok-sz "  [PASS] " "  [FAIL] ")
+                            "embed_lite_wasm.wasm.gz size = " (str gz-bytes) " B (< 87,000 B release budget)")))
+             (f0 (if ok-sz 0 1))
+             (f1 (if (equal node-bin "")
+                   (progn (print "  [SKIP] embed_lite_wasm Node.js E2E: node not found") f0)
+                   (let ((rn (sys-exec (list node-bin js-path wasm-path) "")))
+                     (if (and (fx= (at rn 0) 0) (contains-p (at rn 1) "EMBED_LITE_WASM_E2E_OK"))
+                       (progn (print "  [PASS] embed_lite_wasm Node.js E2E (all 10 exports + zero heavy exports)") f0)
+                       (progn (print (cat "  [FAIL] embed_lite_wasm Node.js: " (at rn 2))) (fx+ f0 1))))))
+             (f2 (if (equal bun-bin "")
+                   (progn (print "  [SKIP] embed_lite_wasm Bun E2E: bun not found") f1)
+                   (let ((rb (sys-exec (list bun-bin js-path wasm-path) "")))
+                     (if (and (fx= (at rb 0) 0) (contains-p (at rb 1) "EMBED_LITE_WASM_E2E_OK"))
+                       (progn (print "  [PASS] embed_lite_wasm Bun E2E (all 10 exports + zero heavy exports)") f1)
+                       (progn (print (cat "  [FAIL] embed_lite_wasm Bun: " (at rb 2))) (fx+ f1 1)))))))
+        f2))))
+
+;; True when binary bytes of obj-path begin with ELF64 little-endian AArch64 relocatable header.
+(def- elf64-aarch64-obj-p ((obj-path str)) -> bool (!fs-ro)
+  (let ((bs (read-file obj-path)))
+    (and (fx>= (len bs) 20)
+         (fx= (byte bs 0) 127)
+         (fx= (byte bs 1) 69)
+         (fx= (byte bs 2) 76)
+         (fx= (byte bs 3) 70)
+         (fx= (byte bs 4) 2)
+         (fx= (byte bs 16) 1)
+         (fx= (byte bs 18) 183))))
+
+;; Compile and verify lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
+(def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj-x64 (cat tmp "/embed_lite_c_x64.o"))
+         (obj-arm (cat tmp "/embed_lite_c_arm64.o"))
+         (c-path (cat tmp "/harness_lite_c.c"))
+         (bin-x64 (cat tmp "/harness_lite_c_x64"))
+         (bin-arm (cat tmp "/harness_lite_c_arm64"))
+         (bx (sys-exec (list "build/alien" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-x64) ""))
+         (ba (sys-exec (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-arm) "")))
+    (cond
+      ((not (fx= (at bx 0) 0))
+       (progn (print (cat "  [FAIL] compile embed_lite_c x86-64: " (at bx 2))) 1))
+      ((not (fx= (at ba 0) 0))
+       (progn (print (cat "  [FAIL] compile embed_lite_c aarch64-linux: " (at ba 2))) 1))
+      (t
+       (let* ((_ (write-file c-path (embed-lite-c-harness)))
+              (arm-ok (elf64-aarch64-obj-p obj-arm))
+              (_ (print (cat (if arm-ok "  [PASS] " "  [FAIL] ")
+                             "embed_lite_c aarch64-linux valid ELF64 AArch64 relocatable object")))
+              (f0 (if arm-ok 0 1))
+              (cc (let ((c1 (find-tool "cc")))
+                    (if (not (equal c1 "")) c1 (find-tool "gcc"))))
+              (f1 (if (equal cc "")
+                    (progn (print "  [SKIP] embed_lite_c x86-64 C11 harness: cc/gcc not found") f0)
+                    (let ((lc (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                              c-path obj-x64 "-pthread" "-lm" "-o" bin-x64) "")))
+                      (if (not (fx= (at lc 0) 0))
+                        (progn (print (cat "  [FAIL] link embed_lite_c x86-64 C11 harness: " (at lc 2))) (fx+ f0 1))
+                        (let ((rr (sys-exec (list bin-x64) "")))
+                          (if (and (fx= (at rr 0) 0) (contains-p (at rr 1) "EMBED_LITE_C_OK"))
+                            (progn (print "  [PASS] embed_lite_c x86-64 C11 harness (PK, B+Tree, ColSegment, WAL, reactive)") f0)
+                            (progn (print (cat "  [FAIL] run embed_lite_c x86-64 C11 harness: " (at rr 2))) (fx+ f0 1))))))))
+              (arm-cc (find-tool "aarch64-linux-gnu-gcc"))
+              (qemu (find-tool "qemu-aarch64"))
+              (f2 (if (or (equal arm-cc "") (equal qemu ""))
+                    (progn
+                      (print "  [SKIP] embed_lite_c aarch64-linux QEMU C11 harness: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
+                      f1)
+                    (let ((la (sys-exec (list arm-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                              c-path obj-arm "-pthread" "-lm" "-o" bin-arm) "")))
+                      (if (not (fx= (at la 0) 0))
+                        (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux C11 harness: " (at la 2))) (fx+ f1 1))
+                        (let ((ra (sys-exec (list qemu bin-arm) "")))
+                          (if (and (fx= (at ra 0) 0) (contains-p (at ra 1) "EMBED_LITE_C_OK"))
+                            (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU C11 harness") f1)
+                            (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1)))))))))
+         f2)))))
+
+;; Entry point: run unit regressions, strict allowlist import-graph gate, and E2E lite Wasm & C-ABI checks.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ls-r (sys-exec (list "sh" "-c" "ls lib/db/*.aln") ""))
+         (paths (split-lines-loop (at ls-r 1) 0 0 (len (at ls-r 1)) nil))
+         (g (build-graph-loop paths (map)))
+         (cores (core-lite-modules))
+         (_ (print "=== Wave 12-0 Import-Graph Gate Unit Regressions ==="))
+         (f-unit (test-gate-unit-regressions cores))
+         (_ (print (cat "=== Wave 12-0 Strict Allowlist Import-Graph Gate (" (str (len paths)) " modules in lib/db/) ===")))
+         (f-gate (check-core-modules g cores cores 0))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/w12_lite_gate.XXXXXX") ""))
+         (tmp (rtrim (at mk 1)))
+         (_ (print "=== Wave 12-0 Featherweight Wasm32 & C-ABI Profile E2E ==="))
+         (f-wasm (test-embed-lite-wasm tmp))
+         (f-c (test-embed-lite-c tmp))
+         (_ (sys-exec (list "rm" "-rf" "--" tmp) ""))
+         (total-fails (fx+ f-unit (fx+ f-gate (fx+ f-wasm f-c)))))
+    (if (fx= total-fails 0)
+      (progn (print "W12_LITE_IMPORT_GATE_OK") 0)
+      (progn (print (cat "W12_LITE_IMPORT_GATE_FAILED (" (str total-fails) " failures)")) (error "W12_LITE_IMPORT_GATE_FAILED")))))

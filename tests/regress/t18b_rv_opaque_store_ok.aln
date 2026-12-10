@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: storing dyn values (list and vector elements, map values) and passing them stays legal.
+
+(trait (Show s) (show-v ((x s)) -> i64))
+(struct A (v i64))
+(impl (Show A) (def show-v ((x A)) -> i64 (A-v x)))
+(def first-show ((xs (list (dyn Show)))) -> i64 (show-v (car xs)))
+(def main () -> i64
+  (let* ((d (pack-dyn Show (make-A 5)))
+         (m (map "k" d))
+         (v (vec d d)))
+    (+ (first-show (list d)) (+ (vec-len v) (len m)))))

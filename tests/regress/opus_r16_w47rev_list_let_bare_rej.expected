@@ -1,0 +1,1 @@
+COMPILE-ERROR: let binding expected list, got (list (fn ((fn (i64) i64)) i64))

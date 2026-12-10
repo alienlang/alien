@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Mock linker hooks return invalid metadata without emitting any executable bytes.
+
+;; Check that the nursery and collecting paths both build a usable symbol alist.
+(def- broken-package (mode symalist)
+  (let* ((arch (or (assoc "__xa_arch_x64_air" symalist)
+                   (assoc "__xa_arch_a64" symalist)))
+         (tick (assoc "rt_sandbox_tick" symalist)))
+    (if (and (pairp arch) (= (cdr arch) 1) (pairp tick) (> (cdr tick) 0))
+      (if (eq mode 'short)
+        (cons 65536 0)
+        (list 65536 "not a byte count" 0 0 0 0 nil))
+      (error "JIT linker symbol alist changed"))))
+
+;; Exercise the shared loader through plain xa-jit-call.
+(def xa-jit-compile (forms symalist jitvbase)
+  (broken-package forms symalist))
+
+;; Exercise the same loader behind the sandbox's unwind boundary.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (broken-package forms symalist))
+
+;; Check the public error instead of an incidental reader or linker diagnostic.
+(def- load-error-p (result)
+  (and (eq (at result 0) 'err)
+       (equal (at result 1) "JIT compilation or mmap failed")))
+
+;; Repeated rejection must leave both entry paths usable with a small nursery.
+(def- exercise ((n i64)) (!jit !try)
+  (if (= n 0)
+    t
+    (let* ((plain (xa-try (lambda () (xa-jit-call 'short "unused" nil))))
+           (stats (xa-jit-sandbox-stats 'tag "unused" nil "none" 1048576 1000)))
+      (and (load-error-p plain) (load-error-p stats)
+           (= (at stats 2) 0) (= (at stats 3) 0)
+           (exercise (- n 1))))))
+
+;; Report identical loader behavior for both native backends and optimization tiers.
+(def main () (!jit !try)
+  (exercise 12))

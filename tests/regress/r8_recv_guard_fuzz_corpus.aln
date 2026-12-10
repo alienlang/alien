@@ -1,0 +1,1735 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R5-H1 fuzz corpus: 12 randomized recv-match :when guard scenarios (nested guards up to 3 deep, plain
+;; recv, selective takes, self-sends, xa-try aborts inside nested guards and errors escaping the outer guard).
+;; Scenarios 1-11 failed on both 1ba3ef3 and fa7f497; scenario 12 failed only on fa7f497, in all three variants.
+;; Every scenario runs as a duplicate-symbol (d), fixnum/nil (i) and unique box twin (b) variant; each report must
+;; equal the exact reference mailbox model result embedded in `main`.
+
+;; Fuzz counter/logger actor: RPC call index, ordered log, and final (total . log) report.
+(def r8c-counter ((n i64) log) !actors
+  (recv-match
+    ((cons 'next pid) (send pid (cons 'cnt n)) (r8c-counter (+ n 1) log))
+    ((cons 'log v) (r8c-counter n (cons v log)))
+    ((cons 'get pid) (send pid (cons 'total (cons n (reverse log)))))))
+
+;; Synchronous RPC to the counter (a nested recv-match that rebuilds the caller's stash).
+(def r8c-ask (c) !actors (send c (cons 'next (self))) (recv-match ((cons 'cnt n) n)))
+
+;; Appends a value to the counter's ordered log.
+(def r8c-log (c v) !actors (send c (cons 'log v)) t)
+
+;; Plain non-blocking receive of the first mailbox message, logged.
+(def r8c-pop (c) !actors
+  (let ((r (recv-timeout 0))) (if (null r) (progn (r8c-log c 'none) nil) (progn (r8c-log c (cdr r)) t))))
+
+;; Drains all immediately available messages in FIFO order.
+(def r8c-drain (acc) !actors
+  (let ((got (recv-timeout 0))) (if (null got) (reverse acc) (r8c-drain (cons (cdr got) acc)))))
+
+;; Fuzz-corpus scenario r8c-1d.
+(def r8c-1d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me 'c))
+         (_m1 (send me 'c))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('b :when (let* ((k (r8c-ask c))
+                                 (v1 (r8c-pop c))
+                                 (v2 (progn (send me 'a) t))
+                                 (v3 (recv-match
+                                       ('c :when (let* ((k2 (r8c-ask c))
+                                                        (w1 (recv-match
+                                                              (x (r8c-log c x))
+                                                              ((:after 0) (r8c-log c 'none) nil)))
+                                                        (w2 (progn (send me 'c) t)))
+                                                   (= k2 4))
+                                        (r8c-log c 'c))
+                                       ((:after 0) (r8c-log c 'none) nil))))
+                            v3)
+                 (list 'arm0 'b))
+                ('b :when (let* ((k (r8c-ask c))) nil) (list 'arm1 'b))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ('a :when (progn
+                                                          (progn (send me 'c) t)
+                                                          (progn (send me 'c) t)
+                                                          (error "fz"))
+                                               'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k 2))
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-1d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-1i.
+(def r8c-1i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me nil))
+         (_m1 (send me nil))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (2 :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (progn (send me 1) t))
+                          (v3 (recv-match
+                                (nil :when
+                                     (let* ((k2 (r8c-ask c))
+                                            (w1 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil)))
+                                            (w2 (progn (send me nil) t)))
+                                       (= k2 4))
+                                     (r8c-log c nil))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     v3)
+                   (list 'arm0 2))
+                (2 :when (let* ((k (r8c-ask c))) nil) (list 'arm1 2))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              (1 :when
+                                                 (progn
+                                                   (progn (send me nil) t)
+                                                   (progn (send me nil) t)
+                                                   (error "fz"))
+                                                 'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k 2))
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-1i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-1b.
+(def r8c-1b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me (cons 'c 1)))
+         (_m1 (send me (cons 'c 2)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'b id) :when (let* ((k (r8c-ask c))
+                                           (v1 (r8c-pop c))
+                                           (v2 (progn (send me (cons 'a (+ 1000 (* k 100) 1))) t))
+                                           (v3 (recv-match
+                                                 ((cons 'c id) :when (let* ((k2 (r8c-ask c))
+                                                                            (w1 (recv-match
+                                                                                  (x (r8c-log c x))
+                                                                                  ((:after 0) (r8c-log c 'none) nil)))
+                                                                            (w2 (progn
+                                                                                  (send me
+                                                                                        (cons 'c
+                                                                                              (+ 1000 (* k2 100) 2)))
+                                                                                  t)))
+                                                                       (= k2 4))
+                                                  (r8c-log c (cons 'c id)))
+                                                 ((:after 0) (r8c-log c 'none) nil))))
+                                      v3)
+                 (list 'arm0 (cons 'b id)))
+                ((cons 'b id) :when (let* ((k (r8c-ask c))) nil) (list 'arm1 (cons 'b id)))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ((cons 'a id) :when (progn
+                                                                    (progn
+                                                                      (send me (cons 'c (+ 1000 (* k 100) 3)))
+                                                                      t)
+                                                                    (progn
+                                                                      (send me (cons 'c (+ 1000 (* k 100) 4)))
+                                                                      t)
+                                                                    (error "fz"))
+                                               'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k 2))
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-1b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-2d.
+(def r8c-2d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'c))
+         (_m1 (send me 'c))
+         (_m2 (send me 'c))
+         (_g (send me 'go))
+         (_m3 (send me 'c))
+         (_m4 (send me 'c))
+         (_m5 (send me 'c))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ('b :when (progn (r8c-pop c) (r8c-pop c) (error "fz")) 'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v2 (r8c-pop c))
+                          (v3 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     (>= k 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-2d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-2i.
+(def r8c-2i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me nil))
+         (_m1 (send me nil))
+         (_m2 (send me nil))
+         (_g (send me 'go))
+         (_m3 (send me nil))
+         (_m4 (send me nil))
+         (_m5 (send me nil))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              (2 :when (progn (r8c-pop c) (r8c-pop c) (error "fz")) 'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v2 (r8c-pop c))
+                          (v3 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     (>= k 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-2i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-2b.
+(def r8c-2b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'c 1)))
+         (_m1 (send me (cons 'c 2)))
+         (_m2 (send me (cons 'c 3)))
+         (_g (send me 'go))
+         (_m3 (send me (cons 'c 4)))
+         (_m4 (send me (cons 'c 5)))
+         (_m5 (send me (cons 'c 6)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ((cons 'b id) :when (progn (r8c-pop c) (r8c-pop c) (error "fz"))
+                                               'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v2 (r8c-pop c))
+                          (v3 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     (>= k 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-2b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-3d.
+(def r8c-3d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me 'a))
+         (_m1 (send me 'a))
+         (_m2 (send me 'a))
+         (_m3 (send me 'a))
+         (_m4 (send me 'a))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('b :when (let* ((k (r8c-ask c))
+                                 (v1 (recv-match
+                                       (x :when
+                                          (let* ((k2 (r8c-ask c))
+                                                 (w1 (progn (send me 'a) t))
+                                                 (w2 (progn (send me 'c) t)))
+                                            (>= k2 4))
+                                          (r8c-log c x))
+                                       ((:after 0) (r8c-log c 'none) nil))))
+                            nil)
+                 (list 'arm0 'b))
+                ('c :when (let* ((k (r8c-ask c))) nil) (list 'arm1 'c))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (recv-match
+                                ('c :when (let* ((k2 (r8c-ask c)) (w1 (r8c-pop c))) t) (r8c-log c 'c))
+                                ((:after 0) (r8c-log c 'none) nil)))
+                          (v2 (recv-match ('a (r8c-log c 'a)) ((:after 0) (r8c-log c 'none) nil))))
+                     t)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-3d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-3i.
+(def r8c-3i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me 1))
+         (_m1 (send me 1))
+         (_m2 (send me 1))
+         (_m3 (send me 1))
+         (_m4 (send me 1))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (2 :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (recv-match
+                                (x :when
+                                   (let* ((k2 (r8c-ask c))
+                                          (w1 (progn (send me 1) t))
+                                          (w2 (progn (send me nil) t)))
+                                     (>= k2 4))
+                                   (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     nil)
+                   (list 'arm0 2))
+                (nil :when (let* ((k (r8c-ask c))) nil) (list 'arm1 nil))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (recv-match
+                                (nil :when (let* ((k2 (r8c-ask c)) (w1 (r8c-pop c))) t) (r8c-log c nil))
+                                ((:after 0) (r8c-log c 'none) nil)))
+                          (v2 (recv-match (1 (r8c-log c 1)) ((:after 0) (r8c-log c 'none) nil))))
+                     t)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-3i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-3b.
+(def r8c-3b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me (cons 'a 1)))
+         (_m1 (send me (cons 'a 2)))
+         (_m2 (send me (cons 'a 3)))
+         (_m3 (send me (cons 'a 4)))
+         (_m4 (send me (cons 'a 5)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'b id) :when (let* ((k (r8c-ask c))
+                                           (v1 (recv-match
+                                                 (x :when
+                                                    (let* ((k2 (r8c-ask c))
+                                                           (w1 (progn (send me (cons 'a (+ 1000 (* k2 100) 1))) t))
+                                                           (w2 (progn (send me (cons 'c (+ 1000 (* k2 100) 2))) t)))
+                                                      (>= k2 4))
+                                                    (r8c-log c x))
+                                                 ((:after 0) (r8c-log c 'none) nil))))
+                                      nil)
+                 (list 'arm0 (cons 'b id)))
+                ((cons 'c id) :when (let* ((k (r8c-ask c))) nil) (list 'arm1 (cons 'c id)))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (recv-match
+                                ((cons 'c id) :when (let* ((k2 (r8c-ask c)) (w1 (r8c-pop c))) t)
+                                 (r8c-log c (cons 'c id)))
+                                ((:after 0) (r8c-log c 'none) nil)))
+                          (v2 (recv-match
+                                ((cons 'a id) (r8c-log c (cons 'a id)))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     t)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-3b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-4d.
+(def r8c-4d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'b))
+         (_m1 (send me 'b))
+         (_m2 (send me 'c))
+         (_m3 (send me 'b))
+         (_m4 (send me 'b))
+         (_g (send me 'go))
+         (_m5 (send me 'b))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('a :when (let* ((k (r8c-ask c))
+                                 (v1 (progn (send me 'a) t))
+                                 (v2 (recv-match ('a (r8c-log c 'a)) ((:after 0) (r8c-log c 'none) nil))))
+                            t)
+                 (list 'arm0 'a))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     v2)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-4d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-4i.
+(def r8c-4i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 2))
+         (_m1 (send me 2))
+         (_m2 (send me nil))
+         (_m3 (send me 2))
+         (_m4 (send me 2))
+         (_g (send me 'go))
+         (_m5 (send me 2))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (1 :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (progn (send me 1) t))
+                          (v2 (recv-match (1 (r8c-log c 1)) ((:after 0) (r8c-log c 'none) nil))))
+                     t)
+                   (list 'arm0 1))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     v2)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-4i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-4b.
+(def r8c-4b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'b 1)))
+         (_m1 (send me (cons 'b 2)))
+         (_m2 (send me (cons 'c 3)))
+         (_m3 (send me (cons 'b 4)))
+         (_m4 (send me (cons 'b 5)))
+         (_g (send me 'go))
+         (_m5 (send me (cons 'b 6)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'a id) :when (let* ((k (r8c-ask c))
+                                           (v1 (progn (send me (cons 'a (+ 1000 (* k 100) 1))) t))
+                                           (v2 (recv-match
+                                                 ((cons 'a id) (r8c-log c (cons 'a id)))
+                                                 ((:after 0) (r8c-log c 'none) nil))))
+                                      t)
+                 (list 'arm0 (cons 'a id)))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (recv-match
+                                (x :when (let* ((k2 (r8c-ask c))) nil) (r8c-log c x))
+                                ((:after 0) (r8c-log c 'none) nil))))
+                     v2)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-4b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-5d.
+(def r8c-5d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'b))
+         (_m1 (send me 'b))
+         (_g (send me 'go))
+         (_m2 (send me 'b))
+         (_m3 (send me 'b))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('c :when (let* ((k (r8c-ask c))) (= k 3)) (list 'arm0 'c))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (r8c-pop c))
+                          (v3 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ('b :when (progn
+                                                          (recv-match
+                                                            (x (r8c-log c x))
+                                                            ((:after 0) (r8c-log c 'none) nil))
+                                                          (error "fz"))
+                                               'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v3)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-5d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-5i.
+(def r8c-5i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 2))
+         (_m1 (send me 2))
+         (_g (send me 'go))
+         (_m2 (send me 2))
+         (_m3 (send me 2))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (nil :when (let* ((k (r8c-ask c))) (= k 3)) (list 'arm0 nil))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (r8c-pop c))
+                          (v3 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              (2 :when
+                                                 (progn
+                                                   (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil))
+                                                   (error "fz"))
+                                                 'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v3)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-5i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-5b.
+(def r8c-5b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'b 1)))
+         (_m1 (send me (cons 'b 2)))
+         (_g (send me 'go))
+         (_m2 (send me (cons 'b 3)))
+         (_m3 (send me (cons 'b 4)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'c id) :when (let* ((k (r8c-ask c))) (= k 3)) (list 'arm0 (cons 'c id)))
+                (x :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (r8c-pop c))
+                          (v2 (r8c-pop c))
+                          (v3 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              ((cons 'b id) :when (progn
+                                                                    (recv-match
+                                                                      (x (r8c-log c x))
+                                                                      ((:after 0) (r8c-log c 'none) nil))
+                                                                    (error "fz"))
+                                               'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v3)
+                   (list 'arm1 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-5b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-6d.
+(def r8c-6d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'a))
+         (_m1 (send me 'b))
+         (_g (send me 'go))
+         (_m2 (send me 'b))
+         (_m3 (send me 'a))
+         (_m4 (send me 'b))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('b :when (let* ((k (r8c-ask c))
+                                 (v1 (recv-match
+                                       ('a :when (let* ((k2 (r8c-ask c)) (w1 (progn (send me 'c) t))) w1)
+                                        (r8c-log c 'a))
+                                       ((:after 0) (r8c-log c 'none) nil)))
+                                 (v2 (progn (send me 'a) t))
+                                 (v3 (let ((tr (xa-try
+                                                 (lambda ()
+                                                   (recv-match
+                                                     ('a :when (progn (r8c-pop c) (error "fz")) 'never)
+                                                     ((:after 0) 'none))))))
+                                       (if (eq (vec-ref tr 0) 'err) t nil))))
+                            (>= k 2))
+                 (list 'arm0 'b))
+                ('b :when (let* ((k (r8c-ask c))) (>= k 3)) (list 'arm1 'b))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-6d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-6i.
+(def r8c-6i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 1))
+         (_m1 (send me 2))
+         (_g (send me 'go))
+         (_m2 (send me 2))
+         (_m3 (send me 1))
+         (_m4 (send me 2))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (2 :when
+                   (let* ((k (r8c-ask c))
+                          (v1 (recv-match
+                                (1 :when (let* ((k2 (r8c-ask c)) (w1 (progn (send me nil) t))) w1) (r8c-log c 1))
+                                ((:after 0) (r8c-log c 'none) nil)))
+                          (v2 (progn (send me 1) t))
+                          (v3 (let ((tr (xa-try
+                                          (lambda ()
+                                            (recv-match
+                                              (1 :when (progn (r8c-pop c) (error "fz")) 'never)
+                                              ((:after 0) 'none))))))
+                                (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (>= k 2))
+                   (list 'arm0 2))
+                (2 :when (let* ((k (r8c-ask c))) (>= k 3)) (list 'arm1 2))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-6i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-6b.
+(def r8c-6b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'a 1)))
+         (_m1 (send me (cons 'b 2)))
+         (_g (send me 'go))
+         (_m2 (send me (cons 'b 3)))
+         (_m3 (send me (cons 'a 4)))
+         (_m4 (send me (cons 'b 5)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'b id) :when (let* ((k (r8c-ask c))
+                                           (v1 (recv-match
+                                                 ((cons 'a id) :when (let* ((k2 (r8c-ask c))
+                                                                            (w1 (progn
+                                                                                  (send me
+                                                                                        (cons 'c
+                                                                                              (+ 1000 (* k2 100) 1)))
+                                                                                  t)))
+                                                                       w1)
+                                                  (r8c-log c (cons 'a id)))
+                                                 ((:after 0) (r8c-log c 'none) nil)))
+                                           (v2 (progn (send me (cons 'a (+ 1000 (* k 100) 2))) t))
+                                           (v3 (let ((tr (xa-try
+                                                           (lambda ()
+                                                             (recv-match
+                                                               ((cons 'a id) :when (progn (r8c-pop c) (error "fz"))
+                                                                'never)
+                                                               ((:after 0) 'none))))))
+                                                 (if (eq (vec-ref tr 0) 'err) t nil))))
+                                      (>= k 2))
+                 (list 'arm0 (cons 'b id)))
+                ((cons 'b id) :when (let* ((k (r8c-ask c))) (>= k 3)) (list 'arm1 (cons 'b id)))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-6b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-7d.
+(def r8c-7d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'b))
+         (_m1 (send me 'b))
+         (_m2 (send me 'b))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('b :when (let* ((k1 (r8c-ask c))
+                                 (v1_1 (progn (send me 'c) t))
+                                 (v1_2 (let ((tr (xa-try
+                                                   (lambda ()
+                                                     (recv-match
+                                                       ('b :when (progn (error "fz")) 'never)
+                                                       ((:after 0) 'none))))))
+                                         (if (eq (vec-ref tr 0) 'err) t nil)))
+                                 (v1_3 (let ((tr (xa-try
+                                                   (lambda ()
+                                                     (recv-match
+                                                       (x :when
+                                                          (progn
+                                                            (recv-match
+                                                              ('b :when (let* ((k3 (r8c-ask c))
+                                                                               (v3_1 (recv-match
+                                                                                       (x (r8c-log c x))
+                                                                                       ((:after 0)
+                                                                                        (r8c-log c 'none)
+                                                                                        nil)))
+                                                                               (v3_2 (r8c-pop c)))
+                                                                          nil)
+                                                               (r8c-log c 'b))
+                                                              ((:after 0) (r8c-log c 'none) nil))
+                                                            (recv-match
+                                                              ('c (r8c-log c 'c))
+                                                              ((:after 0) (r8c-log c 'none) nil))
+                                                            (error "fz"))
+                                                          'never)
+                                                       ((:after 0) 'none))))))
+                                         (if (eq (vec-ref tr 0) 'err) t nil))))
+                            nil)
+                 (list 'arm0 'b))
+                ('a (list 'arm1 'a))
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ('a :when (progn
+                                                            (let ((tr (xa-try
+                                                                        (lambda ()
+                                                                          (recv-match
+                                                                            ('b :when (progn
+                                                                                        (r8c-pop c)
+                                                                                        (error "fz"))
+                                                                             'never)
+                                                                            ((:after 0) 'none))))))
+                                                              (if (eq (vec-ref tr 0) 'err) t nil))
+                                                            (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v1_1)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-7d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-7i.
+(def r8c-7i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 2))
+         (_m1 (send me 2))
+         (_m2 (send me 2))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (2 :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (progn (send me nil) t))
+                          (v1_2 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match (2 :when (progn (error "fz")) 'never) ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_3 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (x :when
+                                                   (progn
+                                                     (recv-match
+                                                       (2 :when
+                                                          (let* ((k3 (r8c-ask c))
+                                                                 (v3_1 (recv-match
+                                                                         (x (r8c-log c x))
+                                                                         ((:after 0) (r8c-log c 'none) nil)))
+                                                                 (v3_2 (r8c-pop c)))
+                                                            nil)
+                                                          (r8c-log c 2))
+                                                       ((:after 0) (r8c-log c 'none) nil))
+                                                     (recv-match
+                                                       (nil (r8c-log c nil))
+                                                       ((:after 0) (r8c-log c 'none) nil))
+                                                     (error "fz"))
+                                                   'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     nil)
+                   (list 'arm0 2))
+                (1 (list 'arm1 1))
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (1 :when
+                                                   (progn
+                                                     (let ((tr (xa-try
+                                                                 (lambda ()
+                                                                   (recv-match
+                                                                     (2 :when
+                                                                        (progn (r8c-pop c) (error "fz"))
+                                                                        'never)
+                                                                     ((:after 0) 'none))))))
+                                                       (if (eq (vec-ref tr 0) 'err) t nil))
+                                                     (error "fz"))
+                                                   'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v1_1)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-7i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-7b.
+(def r8c-7b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'b 1)))
+         (_m1 (send me (cons 'b 2)))
+         (_m2 (send me (cons 'b 3)))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'b id) :when (let* ((k1 (r8c-ask c))
+                                           (v1_1 (progn (send me (cons 'c (+ 1000 (* k1 100) 1))) t))
+                                           (v1_2 (let ((tr (xa-try
+                                                             (lambda ()
+                                                               (recv-match
+                                                                 ((cons 'b id) :when (progn (error "fz")) 'never)
+                                                                 ((:after 0) 'none))))))
+                                                   (if (eq (vec-ref tr 0) 'err) t nil)))
+                                           (v1_3 (let ((tr (xa-try
+                                                             (lambda ()
+                                                               (recv-match
+                                                                 (x :when
+                                                                    (progn
+                                                                      (recv-match
+                                                                        ((cons 'b id) :when (let* ((k3 (r8c-ask c))
+                                                                                                   (v3_1 (recv-match
+                                                                                                           (x (r8c-log c
+                                                                                                                       x))
+                                                                                                           ((:after 0)
+                                                                                                            (r8c-log c
+                                                                                                                     'none)
+                                                                                                            nil)))
+                                                                                                   (v3_2 (r8c-pop c)))
+                                                                                              nil)
+                                                                         (r8c-log c (cons 'b id)))
+                                                                        ((:after 0) (r8c-log c 'none) nil))
+                                                                      (recv-match
+                                                                        ((cons 'c id) (r8c-log c (cons 'c id)))
+                                                                        ((:after 0) (r8c-log c 'none) nil))
+                                                                      (error "fz"))
+                                                                    'never)
+                                                                 ((:after 0) 'none))))))
+                                                   (if (eq (vec-ref tr 0) 'err) t nil))))
+                                      nil)
+                 (list 'arm0 (cons 'b id)))
+                ((cons 'a id) (list 'arm1 (cons 'a id)))
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ((cons 'a id) :when (progn
+                                                                      (let ((tr (xa-try
+                                                                                  (lambda ()
+                                                                                    (recv-match
+                                                                                      ((cons 'b id) :when (progn
+                                                                                                            (r8c-pop c)
+                                                                                                            (error "fz"))
+                                                                                       'never)
+                                                                                      ((:after 0) 'none))))))
+                                                                        (if (eq (vec-ref tr 0) 'err) t nil))
+                                                                      (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     v1_1)
+                   (list 'arm2 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-7b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-8d.
+(def r8c-8d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'c))
+         (_m1 (send me 'a))
+         (_m2 (send me 'a))
+         (_m3 (send me 'a))
+         (_g (send me 'go))
+         (_m4 (send me 'a))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ('c :when (let* ((k1 (r8c-ask c))) nil) (list 'arm0 'c))
+                ('c :when (let* ((k1 (r8c-ask c))
+                                 (v1_1 (recv-match ('c (r8c-log c 'c)) ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_2 (recv-match
+                                         ('a :when (let* ((k2 (r8c-ask c))
+                                                          (v2_1 (let ((tr (xa-try
+                                                                            (lambda ()
+                                                                              (recv-match
+                                                                                ('a :when (progn
+                                                                                            (progn (send me 'c) t)
+                                                                                            (error "fz"))
+                                                                                 'never)
+                                                                                ((:after 0) 'none))))))
+                                                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                                                          (v2_2 (recv-match
+                                                                  ('b :when (let* ((k3 (r8c-ask c))
+                                                                                   (v3_1 (r8c-pop c))
+                                                                                   (v3_2 (r8c-pop c)))
+                                                                              t)
+                                                                   (r8c-log c 'b))
+                                                                  ((:after 0) (r8c-log c 'none) nil))))
+                                                     t)
+                                          (r8c-log c 'a))
+                                         ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_3 (recv-match
+                                         ('a :when (let* ((k2 (r8c-ask c))) t) (r8c-log c 'a))
+                                         ((:after 0) (r8c-log c 'none) nil))))
+                            nil)
+                 (list 'arm1 'c))
+                ('b :when (let* ((k1 (r8c-ask c))
+                                 (v1_1 (recv-match
+                                         ('b :when (let* ((k2 (r8c-ask c))
+                                                          (v2_1 (r8c-pop c))
+                                                          (v2_2 (recv-match
+                                                                  (x :when
+                                                                     (let* ((k3 (r8c-ask c))
+                                                                            (v3_1 (progn (send me 'b) t)))
+                                                                       (= k3 3))
+                                                                     (r8c-log c x))
+                                                                  ((:after 0) (r8c-log c 'none) nil))))
+                                                     (>= k2 2))
+                                          (r8c-log c 'b))
+                                         ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_2 (recv-match ('c (r8c-log c 'c)) ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_3 (recv-match ('c (r8c-log c 'c)) ((:after 0) (r8c-log c 'none) nil))))
+                            nil)
+                 (list 'arm2 'b))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-8d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-8i.
+(def r8c-8i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me nil))
+         (_m1 (send me 1))
+         (_m2 (send me 1))
+         (_m3 (send me 1))
+         (_g (send me 'go))
+         (_m4 (send me 1))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (nil :when (let* ((k1 (r8c-ask c))) nil) (list 'arm0 nil))
+                (nil :when
+                     (let* ((k1 (r8c-ask c))
+                            (v1_1 (recv-match (nil (r8c-log c nil)) ((:after 0) (r8c-log c 'none) nil)))
+                            (v1_2 (recv-match
+                                    (1 :when
+                                       (let* ((k2 (r8c-ask c))
+                                              (v2_1 (let ((tr (xa-try
+                                                                (lambda ()
+                                                                  (recv-match
+                                                                    (1 :when
+                                                                       (progn (progn (send me nil) t) (error "fz"))
+                                                                       'never)
+                                                                    ((:after 0) 'none))))))
+                                                      (if (eq (vec-ref tr 0) 'err) t nil)))
+                                              (v2_2 (recv-match
+                                                      (2 :when
+                                                         (let* ((k3 (r8c-ask c))
+                                                                (v3_1 (r8c-pop c))
+                                                                (v3_2 (r8c-pop c)))
+                                                           t)
+                                                         (r8c-log c 2))
+                                                      ((:after 0) (r8c-log c 'none) nil))))
+                                         t)
+                                       (r8c-log c 1))
+                                    ((:after 0) (r8c-log c 'none) nil)))
+                            (v1_3 (recv-match
+                                    (1 :when (let* ((k2 (r8c-ask c))) t) (r8c-log c 1))
+                                    ((:after 0) (r8c-log c 'none) nil))))
+                       nil)
+                     (list 'arm1 nil))
+                (2 :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (recv-match
+                                  (2 :when
+                                     (let* ((k2 (r8c-ask c))
+                                            (v2_1 (r8c-pop c))
+                                            (v2_2 (recv-match
+                                                    (x :when
+                                                       (let* ((k3 (r8c-ask c))
+                                                              (v3_1 (progn (send me 2) t)))
+                                                         (= k3 3))
+                                                       (r8c-log c x))
+                                                    ((:after 0) (r8c-log c 'none) nil))))
+                                       (>= k2 2))
+                                     (r8c-log c 2))
+                                  ((:after 0) (r8c-log c 'none) nil)))
+                          (v1_2 (recv-match (nil (r8c-log c nil)) ((:after 0) (r8c-log c 'none) nil)))
+                          (v1_3 (recv-match (nil (r8c-log c nil)) ((:after 0) (r8c-log c 'none) nil))))
+                     nil)
+                   (list 'arm2 2))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-8i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-8b.
+(def r8c-8b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'c 1)))
+         (_m1 (send me (cons 'a 2)))
+         (_m2 (send me (cons 'a 3)))
+         (_m3 (send me (cons 'a 4)))
+         (_g (send me 'go))
+         (_m4 (send me (cons 'a 5)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                ((cons 'c id) :when (let* ((k1 (r8c-ask c))) nil) (list 'arm0 (cons 'c id)))
+                ((cons 'c id) :when (let* ((k1 (r8c-ask c))
+                                           (v1_1 (recv-match
+                                                   ((cons 'c id) (r8c-log c (cons 'c id)))
+                                                   ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_2 (recv-match
+                                                   ((cons 'a id) :when (let* ((k2 (r8c-ask c))
+                                                                              (v2_1 (let ((tr (xa-try
+                                                                                                (lambda ()
+                                                                                                  (recv-match
+                                                                                                    ((cons 'a id) :when (progn
+                                                                                                                          (progn
+                                                                                                                            (send me
+                                                                                                                                  (cons 'c
+                                                                                                                                        (+ 1000
+                                                                                                                                           (* k2
+                                                                                                                                              100)
+                                                                                                                                           1)))
+                                                                                                                            t)
+                                                                                                                          (error "fz"))
+                                                                                                     'never)
+                                                                                                    ((:after 0)
+                                                                                                     'none))))))
+                                                                                      (if (eq (vec-ref tr 0) 'err)
+                                                                                        t
+                                                                                        nil)))
+                                                                              (v2_2 (recv-match
+                                                                                      ((cons 'b id) :when (let* ((k3 (r8c-ask c))
+                                                                                                                 (v3_1 (r8c-pop c))
+                                                                                                                 (v3_2 (r8c-pop c)))
+                                                                                                            t)
+                                                                                       (r8c-log c (cons 'b id)))
+                                                                                      ((:after 0)
+                                                                                       (r8c-log c 'none)
+                                                                                       nil))))
+                                                                         t)
+                                                    (r8c-log c (cons 'a id)))
+                                                   ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_3 (recv-match
+                                                   ((cons 'a id) :when (let* ((k2 (r8c-ask c))) t)
+                                                    (r8c-log c (cons 'a id)))
+                                                   ((:after 0) (r8c-log c 'none) nil))))
+                                      nil)
+                 (list 'arm1 (cons 'c id)))
+                ((cons 'b id) :when (let* ((k1 (r8c-ask c))
+                                           (v1_1 (recv-match
+                                                   ((cons 'b id) :when (let* ((k2 (r8c-ask c))
+                                                                              (v2_1 (r8c-pop c))
+                                                                              (v2_2 (recv-match
+                                                                                      (x :when
+                                                                                         (let* ((k3 (r8c-ask c))
+                                                                                                (v3_1 (progn
+                                                                                                        (send me
+                                                                                                              (cons 'b
+                                                                                                                    (+ 1000
+                                                                                                                       (* k3
+                                                                                                                          100)
+                                                                                                                       2)))
+                                                                                                        t)))
+                                                                                           (= k3 3))
+                                                                                         (r8c-log c x))
+                                                                                      ((:after 0)
+                                                                                       (r8c-log c 'none)
+                                                                                       nil))))
+                                                                         (>= k2 2))
+                                                    (r8c-log c (cons 'b id)))
+                                                   ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_2 (recv-match
+                                                   ((cons 'c id) (r8c-log c (cons 'c id)))
+                                                   ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_3 (recv-match
+                                                   ((cons 'c id) (r8c-log c (cons 'c id)))
+                                                   ((:after 0) (r8c-log c 'none) nil))))
+                                      nil)
+                 (list 'arm2 (cons 'b id)))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-8b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-9d.
+(def r8c-9d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'b))
+         (_g (send me 'go))
+         (_m1 (send me 'b))
+         (_m2 (send me 'b))
+         (_m3 (send me 'b))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil))))
+                     nil)
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-9d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-9i.
+(def r8c-9i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 2))
+         (_g (send me 'go))
+         (_m1 (send me 2))
+         (_m2 (send me 2))
+         (_m3 (send me 2))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil))))
+                     nil)
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-9i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-9b.
+(def r8c-9b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'b 1)))
+         (_g (send me 'go))
+         (_m1 (send me (cons 'b 2)))
+         (_m2 (send me (cons 'b 3)))
+         (_m3 (send me (cons 'b 4)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil))))
+                     nil)
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-9b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-10d.
+(def r8c-10d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me 'b))
+         (_m1 (send me 'b))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match ('c :when (progn (error "fz")) 'never) ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (recv-match ('c (r8c-log c 'c)) ((:after 0) (r8c-log c 'none) nil)))
+                          (v1_3 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ('b :when (progn
+                                                            (recv-match
+                                                              (x :when
+                                                                 (let* ((k3 (r8c-ask c))
+                                                                        (v3_1 (r8c-pop c))
+                                                                        (v3_2 (progn (send me 'c) t)))
+                                                                   (= k3 3))
+                                                                 (r8c-log c x))
+                                                              ((:after 0) (r8c-log c 'none) nil))
+                                                            (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k1 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-10d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-10i.
+(def r8c-10i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me 2))
+         (_m1 (send me 2))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (nil :when (progn (error "fz")) 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (recv-match (nil (r8c-log c nil)) ((:after 0) (r8c-log c 'none) nil)))
+                          (v1_3 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (2 :when
+                                                   (progn
+                                                     (recv-match
+                                                       (x :when
+                                                          (let* ((k3 (r8c-ask c))
+                                                                 (v3_1 (r8c-pop c))
+                                                                 (v3_2 (progn (send me nil) t)))
+                                                            (= k3 3))
+                                                          (r8c-log c x))
+                                                       ((:after 0) (r8c-log c 'none) nil))
+                                                     (error "fz"))
+                                                   'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k1 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-10i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-10b.
+(def r8c-10b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_g (send me 'go))
+         (_m0 (send me (cons 'b 1)))
+         (_m1 (send me (cons 'b 2)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ((cons 'c id) :when (progn (error "fz")) 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (recv-match
+                                  ((cons 'c id) (r8c-log c (cons 'c id)))
+                                  ((:after 0) (r8c-log c 'none) nil)))
+                          (v1_3 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ((cons 'b id) :when (progn
+                                                                      (recv-match
+                                                                        (x :when
+                                                                           (let* ((k3 (r8c-ask c))
+                                                                                  (v3_1 (r8c-pop c))
+                                                                                  (v3_2 (progn
+                                                                                          (send me
+                                                                                                (cons 'c
+                                                                                                      (+ 1000
+                                                                                                         (* k3 100)
+                                                                                                         1)))
+                                                                                          t)))
+                                                                             (= k3 3))
+                                                                           (r8c-log c x))
+                                                                        ((:after 0) (r8c-log c 'none) nil))
+                                                                      (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                     (= k1 1))
+                   (list 'arm0 x))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-10b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-11d.
+(def r8c-11d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'c))
+         (_g (send me 'go))
+         (_m1 (send me 'c))
+         (_m2 (send me 'c))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ('b :when (progn
+                                                            (let ((tr (xa-try
+                                                                        (lambda ()
+                                                                          (recv-match
+                                                                            (x :when
+                                                                               (progn (r8c-pop c) (error "fz"))
+                                                                               'never)
+                                                                            ((:after 0) 'none))))))
+                                                              (if (eq (vec-ref tr 0) 'err) t nil))
+                                                            (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ('c :when (progn (r8c-pop c) (error "fz")) 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_3 (progn (send me 'b) t)))
+                     v1_3)
+                   (list 'arm0 x))
+                ('c :when (let* ((k1 (r8c-ask c))
+                                 (v1_1 (recv-match
+                                         ('b :when (let* ((k2 (r8c-ask c))
+                                                          (v2_1 (let ((tr (xa-try
+                                                                            (lambda ()
+                                                                              (recv-match
+                                                                                ('a :when (progn
+                                                                                            (r8c-pop c)
+                                                                                            (r8c-pop c)
+                                                                                            (error "fz"))
+                                                                                 'never)
+                                                                                ((:after 0) 'none))))))
+                                                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                                                          (v2_2 (let ((tr (xa-try
+                                                                            (lambda ()
+                                                                              (recv-match
+                                                                                ('a :when (progn
+                                                                                            (r8c-pop c)
+                                                                                            (r8c-pop c)
+                                                                                            (error "fz"))
+                                                                                 'never)
+                                                                                ((:after 0) 'none))))))
+                                                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                                                     t)
+                                          (r8c-log c 'b))
+                                         ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_2 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil)))
+                                 (v1_3 (progn (send me 'c) t)))
+                            t)
+                 (list 'arm1 'c))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-11d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-11i.
+(def r8c-11i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me nil))
+         (_g (send me 'go))
+         (_m1 (send me nil))
+         (_m2 (send me nil))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (2 :when
+                                                   (progn
+                                                     (let ((tr (xa-try
+                                                                 (lambda ()
+                                                                   (recv-match
+                                                                     (x :when
+                                                                        (progn (r8c-pop c) (error "fz"))
+                                                                        'never)
+                                                                     ((:after 0) 'none))))))
+                                                       (if (eq (vec-ref tr 0) 'err) t nil))
+                                                     (error "fz"))
+                                                   'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                (nil :when (progn (r8c-pop c) (error "fz")) 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_3 (progn (send me 2) t)))
+                     v1_3)
+                   (list 'arm0 x))
+                (nil :when
+                     (let* ((k1 (r8c-ask c))
+                            (v1_1 (recv-match
+                                    (2 :when
+                                       (let* ((k2 (r8c-ask c))
+                                              (v2_1 (let ((tr (xa-try
+                                                                (lambda ()
+                                                                  (recv-match
+                                                                    (1 :when
+                                                                       (progn (r8c-pop c) (r8c-pop c) (error "fz"))
+                                                                       'never)
+                                                                    ((:after 0) 'none))))))
+                                                      (if (eq (vec-ref tr 0) 'err) t nil)))
+                                              (v2_2 (let ((tr (xa-try
+                                                                (lambda ()
+                                                                  (recv-match
+                                                                    (1 :when
+                                                                       (progn (r8c-pop c) (r8c-pop c) (error "fz"))
+                                                                       'never)
+                                                                    ((:after 0) 'none))))))
+                                                      (if (eq (vec-ref tr 0) 'err) t nil))))
+                                         t)
+                                       (r8c-log c 2))
+                                    ((:after 0) (r8c-log c 'none) nil)))
+                            (v1_2 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil)))
+                            (v1_3 (progn (send me nil) t)))
+                       t)
+                     (list 'arm1 nil))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-11i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-11b.
+(def r8c-11b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'c 1)))
+         (_g (send me 'go))
+         (_m1 (send me (cons 'c 2)))
+         (_m2 (send me (cons 'c 3)))
+         (_w (recv-match ('go 'ok)))
+         (res (recv-match
+                (x :when
+                   (let* ((k1 (r8c-ask c))
+                          (v1_1 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ((cons 'b id) :when (progn
+                                                                      (let ((tr (xa-try
+                                                                                  (lambda ()
+                                                                                    (recv-match
+                                                                                      (x :when
+                                                                                         (progn
+                                                                                           (r8c-pop c)
+                                                                                           (error "fz"))
+                                                                                         'never)
+                                                                                      ((:after 0) 'none))))))
+                                                                        (if (eq (vec-ref tr 0) 'err) t nil))
+                                                                      (error "fz"))
+                                                 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_2 (let ((tr (xa-try
+                                            (lambda ()
+                                              (recv-match
+                                                ((cons 'c id) :when (progn (r8c-pop c) (error "fz")) 'never)
+                                                ((:after 0) 'none))))))
+                                  (if (eq (vec-ref tr 0) 'err) t nil)))
+                          (v1_3 (progn (send me (cons 'b (+ 1000 (* k1 100) 1))) t)))
+                     v1_3)
+                   (list 'arm0 x))
+                ((cons 'c id) :when (let* ((k1 (r8c-ask c))
+                                           (v1_1 (recv-match
+                                                   ((cons 'b id) :when (let* ((k2 (r8c-ask c))
+                                                                              (v2_1 (let ((tr (xa-try
+                                                                                                (lambda ()
+                                                                                                  (recv-match
+                                                                                                    ((cons 'a id) :when (progn
+                                                                                                                          (r8c-pop c)
+                                                                                                                          (r8c-pop c)
+                                                                                                                          (error "fz"))
+                                                                                                     'never)
+                                                                                                    ((:after 0)
+                                                                                                     'none))))))
+                                                                                      (if (eq (vec-ref tr 0) 'err)
+                                                                                        t
+                                                                                        nil)))
+                                                                              (v2_2 (let ((tr (xa-try
+                                                                                                (lambda ()
+                                                                                                  (recv-match
+                                                                                                    ((cons 'a id) :when (progn
+                                                                                                                          (r8c-pop c)
+                                                                                                                          (r8c-pop c)
+                                                                                                                          (error "fz"))
+                                                                                                     'never)
+                                                                                                    ((:after 0)
+                                                                                                     'none))))))
+                                                                                      (if (eq (vec-ref tr 0) 'err)
+                                                                                        t
+                                                                                        nil))))
+                                                                         t)
+                                                    (r8c-log c (cons 'b id)))
+                                                   ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_2 (recv-match (x (r8c-log c x)) ((:after 0) (r8c-log c 'none) nil)))
+                                           (v1_3 (progn (send me (cons 'c (+ 1000 (* k1 100) 2))) t)))
+                                      t)
+                 (list 'arm1 (cons 'c id)))
+                ((:after 0) 'timeout)))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-11b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-12d.
+(def r8c-12d ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me 'c))
+         (_m1 (send me 'c))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (let ((tr (xa-try
+                          (lambda ()
+                            (recv-match
+                              ('a (list 'arm0 'a))
+                              ('c :when (let* ((k1 (r8c-ask c))
+                                               (v1_1 (let ((tr (xa-try
+                                                                 (lambda ()
+                                                                   (recv-match
+                                                                     (x :when (progn (error "fz")) 'never)
+                                                                     ((:after 0) 'none))))))
+                                                       (if (eq (vec-ref tr 0) 'err) t nil))))
+                                          t)
+                               (list 'arm1 'c))
+                              ('b :when (let* ((k1 (r8c-ask c))) (if (>= k1 4) (error "esc") nil)) (list 'arm2 'b))
+                              ((:after 0) 'timeout))))))
+                (if (eq (vec-ref tr 0) 'err) (list 'escaped (vec-ref tr 1)) (vec-ref tr 1))))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-12d res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-12i.
+(def r8c-12i ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me nil))
+         (_m1 (send me nil))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (let ((tr (xa-try
+                          (lambda ()
+                            (recv-match
+                              (1 (list 'arm0 1))
+                              (nil :when
+                                   (let* ((k1 (r8c-ask c))
+                                          (v1_1 (let ((tr (xa-try
+                                                            (lambda ()
+                                                              (recv-match
+                                                                (x :when (progn (error "fz")) 'never)
+                                                                ((:after 0) 'none))))))
+                                                  (if (eq (vec-ref tr 0) 'err) t nil))))
+                                     t)
+                                   (list 'arm1 nil))
+                              (2 :when (let* ((k1 (r8c-ask c))) (if (>= k1 4) (error "esc") nil)) (list 'arm2 2))
+                              ((:after 0) 'timeout))))))
+                (if (eq (vec-ref tr 0) 'err) (list 'escaped (vec-ref tr 1)) (vec-ref tr 1))))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-12i res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Fuzz-corpus scenario r8c-12b.
+(def r8c-12b ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (c (spawn r8c-counter (list 0 nil)))
+         (_m0 (send me (cons 'c 1)))
+         (_m1 (send me (cons 'c 2)))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (res (let ((tr (xa-try
+                          (lambda ()
+                            (recv-match
+                              ((cons 'a id) (list 'arm0 (cons 'a id)))
+                              ((cons 'c id) :when (let* ((k1 (r8c-ask c))
+                                                         (v1_1 (let ((tr (xa-try
+                                                                           (lambda ()
+                                                                             (recv-match
+                                                                               (x :when (progn (error "fz")) 'never)
+                                                                               ((:after 0) 'none))))))
+                                                                 (if (eq (vec-ref tr 0) 'err) t nil))))
+                                                    t)
+                               (list 'arm1 (cons 'c id)))
+                              ((cons 'b id) :when (let* ((k1 (r8c-ask c))) (if (>= k1 4) (error "esc") nil))
+                               (list 'arm2 (cons 'b id)))
+                              ((:after 0) 'timeout))))))
+                (if (eq (vec-ref tr 0) 'err) (list 'escaped (vec-ref tr 1)) (vec-ref tr 1))))
+         (dr (r8c-drain nil)))
+    (send c (cons 'get me))
+    (send parent (list 'r8c-12b res dr (recv-match ((cons 'total tl) tl))))))
+
+;; Awaits one scenario report (20 s budget), returning (name hang) when it never arrives.
+(def r8c-await (name) !actors (let ((r (recv-timeout 20000))) (if (null r) (list name 'hang) (cdr r))))
+
+;; Records a mismatch between a scenario report and the reference model's expected report.
+(def r8c-check (got want bad) (if (equal got want) bad (cons (list got want) bad)))
+
+;; Runs every corpus scenario in its own actor and compares each report with the embedded model result.
+(def main () (!actors !try)
+  (let* ((me (self))
+         (_s1 (spawn r8c-1d (list me)))
+         (b1 (r8c-check (r8c-await 'r8c-1d) '(r8c-1d timeout nil (2 c c)) nil))
+         (_s2 (spawn r8c-1i (list me)))
+         (b2 (r8c-check (r8c-await 'r8c-1i) '(r8c-1i timeout nil (2 nil nil)) b1))
+         (_s3 (spawn r8c-1b (list me)))
+         (b3 (r8c-check (r8c-await 'r8c-1b) '(r8c-1b timeout nil (2 (c . 1) (c . 2))) b2))
+         (_s4 (spawn r8c-2d (list me)))
+         (b4 (r8c-check (r8c-await 'r8c-2d) '(r8c-2d (arm0 c) (c c c c) (11 c none c none)) b3))
+         (_s5 (spawn r8c-2i (list me)))
+         (b5 (r8c-check (r8c-await 'r8c-2i) '(r8c-2i (arm0 nil) (nil nil nil nil) (11 nil none nil none)) b4))
+         (_s6 (spawn r8c-2b (list me)))
+         (b6 (r8c-check (r8c-await 'r8c-2b)
+                        '(r8c-2b (arm0 (c . 2)) ((c . 3) (c . 4) (c . 5) (c . 6)) (11 (c . 1) none (c . 2) none))
+                        b5))
+         (_s7 (spawn r8c-3d (list me)))
+         (b7 (r8c-check (r8c-await 'r8c-3d) '(r8c-3d (arm2 a) (a a a a) (1 none a)) b6))
+         (_s8 (spawn r8c-3i (list me)))
+         (b8 (r8c-check (r8c-await 'r8c-3i) '(r8c-3i (arm2 1) (1 1 1 1) (1 none 1)) b7))
+         (_s9 (spawn r8c-3b (list me)))
+         (b9 (r8c-check (r8c-await 'r8c-3b)
+                        '(r8c-3b (arm2 (a . 1)) ((a . 2) (a . 3) (a . 4) (a . 5)) (1 none (a . 1)))
+                        b8))
+         (_s10 (spawn r8c-4d (list me)))
+         (b10 (r8c-check (r8c-await 'r8c-4d)
+                         '(r8c-4d timeout nil (21 b none b none c none b none b none b none))
+                         b9))
+         (_s11 (spawn r8c-4i (list me)))
+         (b11 (r8c-check (r8c-await 'r8c-4i)
+                         '(r8c-4i timeout nil (21 2 none 2 none nil none 2 none 2 none 2 none))
+                         b10))
+         (_s12 (spawn r8c-4b (list me)))
+         (b12 (r8c-check (r8c-await 'r8c-4b)
+                         '(r8c-4b timeout
+                                  nil
+                                  (21 (b . 1) none (b . 2) none (c . 3) none (b . 4) none (b . 5) none (b . 6) none))
+                         b11))
+         (_s13 (spawn r8c-5d (list me)))
+         (b13 (r8c-check (r8c-await 'r8c-5d) '(r8c-5d (arm1 b) (b) (1 b b b)) b12))
+         (_s14 (spawn r8c-5i (list me)))
+         (b14 (r8c-check (r8c-await 'r8c-5i) '(r8c-5i (arm1 2) (2) (1 2 2 2)) b13))
+         (_s15 (spawn r8c-5b (list me)))
+         (b15 (r8c-check (r8c-await 'r8c-5b) '(r8c-5b (arm1 (b . 1)) ((b . 4)) (1 (b . 1) (b . 2) (b . 3))) b14))
+         (_s16 (spawn r8c-6d (list me)))
+         (b16 (r8c-check (r8c-await 'r8c-6d) '(r8c-6d (arm0 b) (b c a c a) (4 a b a b)) b15))
+         (_s17 (spawn r8c-6i (list me)))
+         (b17 (r8c-check (r8c-await 'r8c-6i) '(r8c-6i (arm0 2) (2 nil 1 nil 1) (4 1 2 1 2)) b16))
+         (_s18 (spawn r8c-6b (list me)))
+         (b18 (r8c-check (r8c-await 'r8c-6b)
+                         '(r8c-6b (arm0 (b . 3))
+                                  ((b . 5) (c . 1101) (a . 1002) (c . 1301) (a . 1202))
+                                  (4 (a . 1) (b . 2) (a . 4) (b . 3)))
+                         b17))
+         (_s19 (spawn r8c-7d (list me)))
+         (b19 (r8c-check (r8c-await 'r8c-7d) '(r8c-7d timeout nil (3 b b b c none none)) b18))
+         (_s20 (spawn r8c-7i (list me)))
+         (b20 (r8c-check (r8c-await 'r8c-7i) '(r8c-7i timeout nil (3 2 2 2 nil none none)) b19))
+         (_s21 (spawn r8c-7b (list me)))
+         (b21 (r8c-check (r8c-await 'r8c-7b)
+                         '(r8c-7b timeout nil (3 (b . 1) (b . 2) (b . 3) (c . 1001) none none))
+                         b20))
+         (_s22 (spawn r8c-8d (list me)))
+         (b22 (r8c-check (r8c-await 'r8c-8d) '(r8c-8d timeout nil (10 c none a a c none a a c none none)) b21))
+         (_s23 (spawn r8c-8i (list me)))
+         (b23 (r8c-check (r8c-await 'r8c-8i) '(r8c-8i timeout nil (10 nil none 1 1 nil none 1 1 nil none none)) b22))
+         (_s24 (spawn r8c-8b (list me)))
+         (b24 (r8c-check (r8c-await 'r8c-8b)
+                         '(r8c-8b timeout
+                                  nil
+                                  (10 (c . 1)
+                                      none
+                                      (a . 2)
+                                      (a . 3)
+                                      (c . 1201)
+                                      none
+                                      (a . 4)
+                                      (a . 5)
+                                      (c . 1601)
+                                      none
+                                      none))
+                         b23))
+         (_s25 (spawn r8c-9d (list me)))
+         (b25 (r8c-check (r8c-await 'r8c-9d) '(r8c-9d timeout nil (4 b b b b)) b24))
+         (_s26 (spawn r8c-9i (list me)))
+         (b26 (r8c-check (r8c-await 'r8c-9i) '(r8c-9i timeout nil (4 2 2 2 2)) b25))
+         (_s27 (spawn r8c-9b (list me)))
+         (b27 (r8c-check (r8c-await 'r8c-9b) '(r8c-9b timeout nil (4 (b . 1) (b . 2) (b . 3) (b . 4))) b26))
+         (_s28 (spawn r8c-10d (list me)))
+         (b28 (r8c-check (r8c-await 'r8c-10d) '(r8c-10d timeout nil (6 none b b c c c c)) b27))
+         (_s29 (spawn r8c-10i (list me)))
+         (b29 (r8c-check (r8c-await 'r8c-10i) '(r8c-10i timeout nil (6 none 2 2 nil nil nil nil)) b28))
+         (_s30 (spawn r8c-10b (list me)))
+         (b30 (r8c-check (r8c-await 'r8c-10b)
+                         '(r8c-10b timeout nil (6 none (b . 1) (b . 2) (c . 1101) (c . 1101) (c . 1201) (c . 1301)))
+                         b29))
+         (_s31 (spawn r8c-11d (list me)))
+         (b31 (r8c-check (r8c-await 'r8c-11d) '(r8c-11d (arm0 c) (c c b) (1 c)) b30))
+         (_s32 (spawn r8c-11i (list me)))
+         (b32 (r8c-check (r8c-await 'r8c-11i) '(r8c-11i (arm0 nil) (nil nil 2) (1 nil)) b31))
+         (_s33 (spawn r8c-11b (list me)))
+         (b33 (r8c-check (r8c-await 'r8c-11b)
+                         '(r8c-11b (arm0 (c . 1)) ((c . 2) (c . 3) (b . 1001)) (1 (c . 1)))
+                         b32))
+         (_s34 (spawn r8c-12d (list me)))
+         (b34 (r8c-check (r8c-await 'r8c-12d) '(r8c-12d (arm1 c) (c) (1)) b33))
+         (_s35 (spawn r8c-12i (list me)))
+         (b35 (r8c-check (r8c-await 'r8c-12i) '(r8c-12i (arm1 nil) (nil) (1)) b34))
+         (_s36 (spawn r8c-12b (list me)))
+         (b36 (r8c-check (r8c-await 'r8c-12b) '(r8c-12b (arm1 (c . 1)) ((c . 2)) (1)) b35)))
+    (if (null b36) (list 'ok 36) (cons 'mismatch (reverse b36)))))

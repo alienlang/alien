@@ -1,0 +1,138 @@
+;;; Render benchmark data as an accessible theme-aware SVG, with no filesystem effects.
+(module os_chart
+  (export os-svg)
+  (import bench :as b)
+  (import sjson :as json)
+  (import str :as s)
+
+  ;; Escape data-derived labels before they become XML text.
+  (def- xml ((x str)) -> str
+    (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+  ;; Draw a rounded card or bar using the current color theme.
+  (def- rect ((kind str) (x i64) (y i64) (w i64) (h i64) (r i64)) -> str
+    (cat "  <rect class=\"" kind "\" x=\"" (str x) "\" y=\"" (str y) "\" width=\"" (str w)
+         "\" height=\"" (str h) "\" rx=\"" (str r) "\"/>\n"))
+
+  ;; Place an escaped label; right-aligned values share the same right gutter.
+  (def- label ((kind str) (x i64) (y i64) (right bool) (value str)) -> str
+    (cat "  <text class=\"" kind "\" x=\"" (str x) "\" y=\"" (str y) "\""
+         (if right " text-anchor=\"end\"" "") ">" (xml value) "</text>\n"))
+
+  ;; Reject invalid measured values before formatting or computing bar widths.
+  (def- positive-metric ((raw any) (field str)) -> f64
+    (let ((value (if (or (numberp raw) (f64p raw)) (f64 raw) 0.0)))
+      (if (and (f64> value 0.0) (f64= (f64- value value) 0.0)) value
+        (error (cat "missing or invalid benchmark " field)))))
+
+  ;; Absent or null medians are skipped, never treated as zero-time measurements.
+  (def- row-metric ((raw any) (kind str) (n f64)) -> (? f64)
+    (if (or (null raw) (json/json-null-p raw)) nil
+      (let* ((ns (positive-metric raw "median_ns"))
+             (metric (cond ((equal kind "fanout") (f64/ (f64* 1000.0 n) ns))
+                           ((equal kind "us") (f64/ ns (f64* n 1000.0)))
+                           (t (f64/ ns n)))))
+        (positive-metric metric "chart metric"))))
+
+  ;; Pair each included arm with its metric in the units shown by the panel.
+  (def- rows-loop ((arms (vec map)) (prefix str) (kind str) (n f64) (i i64) (acc (list map))) -> (list map)
+    (if (fx< i 0) acc
+      (let* ((arm (at arms i)) (name (get arm "label"))
+             (metric (row-metric (get-or arm "median_ns" nil) kind n)))
+        (rows-loop arms prefix kind n (fx- i 1)
+                   (cons (map "label" (cat prefix name) "alien" (s/starts-with name "Alien") "metric" metric) acc)))))
+
+  ;; Compute comparable row values from a workload with a positive iteration count.
+  (def- rows ((work map) (prefix str) (kind str)) -> (list map)
+    (let ((arms (get work "arms")) (n (positive-metric (get-or work "iterations" nil) "iterations")))
+      (rows-loop arms prefix kind n (fx- (len arms) 1) nil)))
+
+  ;; Select a workload by stable ID, independently of measurement order.
+  (def- find-workload ((xs (vec map)) (id str) (i i64)) -> map
+    (if (fx>= i (len xs)) (error (cat "missing chart workload " id))
+      (let ((w (at xs i)))
+        (if (equal (get w "id") id) w (find-workload xs id (fx+ i 1))))))
+
+  ;; The data contains extra emulator rows that do not contribute to native bars.
+  (def- workload ((data map) (id str)) -> map
+    (find-workload (get data "workloads") id 0))
+
+  ;; Scale bars only within one comparable panel; context rows deliberately have no bars.
+  (def- bar-width ((value f64) (maxval f64) (sqrt bool)) -> i64
+    (if (or (not (f64> maxval 0.0)) (not (f64> value 0.0))) 1
+      (let* ((ratio (f64/ value maxval))
+             (width (int (f64* 346.0 (if sqrt (f64sqrt ratio) ratio)))))
+        (if (fx> width 1) width 1))))
+
+  ;; Leave clearance between the bottom of one bar and the next label.
+  (def- row-step () -> i64 30)
+
+  ;; Paint each raw median next to its label, with an explicit skip where applicable.
+  (def- draw-rows ((xs (list map)) (x i64) (y i64) (scale str) (maxval f64)) -> str
+    (if (null xs) ""
+      (let* ((entry (car xs)) (m (get entry "metric")) (alien (get entry "alien")))
+        (cat (label (if alien "name bold" "name") x y nil (get entry "label"))
+             (label (if alien "name bold" "name") (fx+ x 346) y t (if m (b/fmt-f64-2 m) "skipped"))
+             (if (and m (not (equal scale "none")))
+               (cat (rect "track" x (fx+ y 5) 346 8 3)
+                    (rect (if alien "alien" "other") x (fx+ y 5) (bar-width m maxval (equal scale "sqrt")) 8 3)) "")
+             (draw-rows (cdr xs) x (fx+ y (row-step)) scale maxval)))))
+
+  ;; Find the largest measured row, ignoring optional arms that were skipped.
+  (def- max-metric ((xs (list map)) (best f64)) -> f64
+    (if (null xs) best
+      (let ((m (get (car xs) "metric")))
+        (max-metric (cdr xs) (if (and m (f64> m best)) m best)))))
+
+  ;; One card has independent units and declares whether shorter or longer is better.
+  (def- panel ((y i64) (title str) (subtitle str) (scale str) (xs (list map))) -> (pair i64 str)
+    (let* ((maxval (max-metric xs 0.0))
+           (height (fx+ 56 (fx* (row-step) (len xs)))))
+      (cons (fx+ y (fx+ height 12))
+            (cat (rect "card" 6 y 374 height 8)
+                 (label "heading" 20 (fx+ y 23) nil title)
+                 (label "muted" 20 (fx+ y 43) nil subtitle)
+                 (draw-rows xs 20 (fx+ y 66) scale maxval)))))
+
+  ;; Combine exact C/Alien-S primitive controls without implying syscall equivalence.
+  (def- layer-zero ((data map)) -> (list map)
+    (append (rows (workload data "ring") "Two-ring IPC / " "ns")
+            (rows (workload data "cap") "CapSlot / " "ns")
+            (rows (workload data "frame") "Frame / " "ns")))
+
+  ;; Style the figure with a readable white fallback and native dark-theme colors.
+  (def- svg-style () -> str
+    (cat "  <style>\n"
+         "    svg{--bg:#fff;--card:#f6f8fa;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--track:#e6ebf0;--alien:#0f766e;--other:#64748b}\n"
+         "    @media(prefers-color-scheme:dark){svg{--bg:#0d1117;--card:#161b22;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--track:#27313c;--alien:#2dd4bf;--other:#94a3b8}}\n"
+         "    text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}\n"
+         "    .bg{fill:var(--bg);stroke:var(--line)}.card{fill:var(--card);stroke:var(--line)}\n"
+         "    .track{fill:var(--track)}.alien{fill:var(--alien)}.other{fill:var(--other)}\n"
+         "    .title{font-size:19px;font-weight:700}.heading{font-size:17px;font-weight:700}\n"
+         "    .muted{fill:var(--muted);font-size:13.5px}.name{font-size:14.5px}.bold{font-weight:700}\n"
+         "  </style>\n"))
+
+  ;; Render the native chart; the raw companion data also contains the emulator runs.
+  (def os-svg ((data map)) -> str
+    (let* ((raw-rounds (get-or data "rounds" nil))
+           (rounds (if (and (fixnump raw-rounds) (fx> raw-rounds 0)) raw-rounds
+                     (error "missing or invalid benchmark rounds")))
+           (p (panel 65 "Scheduled IPC ping-pong" "ns/round-trip | lower is better | sqrt bars" "sqrt" (rows (workload data "ping") "" "ns")))
+           (f (panel (car p) "Four-worker fan-out / fan-in" "M completed requests/s | higher is better" "linear" (rows (workload data "fanout") "" "fanout")))
+           (r (panel (car f) "Crash and replacement readiness" "us/restart | lower is better | sqrt bars" "sqrt" (rows (workload data "recover") "" "us")))
+           (s (panel (car r) "SDK reference simulator" "us/cycle | in-process simulation only" "none" (rows (workload data "sdk") "" "us")))
+           (l (panel (car s) "Layer-0 vs same-work C -O3" "ns/op | local ring, CapSlot, and Frame" "none" (layer-zero data)))
+           (c (panel (car l) "Linux syscall context" "ns/op | not equivalent to Layer-0" "none"
+                (append (rows (workload data "mmap") "" "ns") (rows (workload data "getpid") "" "ns"))))
+           (y (car c))
+           (h (str (fx+ y 45))))
+      (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " h "\" width=\"386\" height=\"" h
+           "\" role=\"img\" aria-labelledby=\"title desc\">\n"
+           "  <title id=\"title\">AlienOS IPC, concurrency, and recovery</title>\n"
+           "  <desc id=\"desc\">Pinned medians for scheduled IPC, fan-out, and crashes. Separate panels isolate primitive controls and the SDK simulator.</desc>\n"
+           (svg-style) (rect "bg" 1 1 384 (fx+ y 43) 10)
+           (label "title" 20 29 nil "AlienOS: IPC and recovery")
+           (label "muted" 20 49 nil (cat "x86-64 medians | " (str rounds) " pinned " (if (= rounds 1) "round" "rounds")))
+           (cdr p) (cdr f) (cdr r) (cdr s) (cdr l) (cdr c)
+           (label "muted" 20 (fx+ y 6) nil "Isolation differs across runtimes.")
+           (label "muted" 20 (fx+ y 25) nil "Method and QEMU data: bench/alien_os/.") "</svg>\n"))))

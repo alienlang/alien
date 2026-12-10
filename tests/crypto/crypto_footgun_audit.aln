@@ -1,0 +1,508 @@
+#!/usr/bin/env alien-run
+;;; From the repository root: PATH="$PWD/build:$PATH" tests/crypto/crypto_footgun_audit.aln
+;;; The default is the fast source gate. Add --caps to also compile the pure crypto
+;;; import closure with --caps none --strict-types and check the Web Live import-size budget.
+;;; The builtin reader gate reports the first issue per file. It recognizes names, byte transforms,
+;;; and local let aliases, but does not prove provenance across calls, timing, or TLS correctness.
+;;;
+;;; TLS/QUIC and MVC/Web entropy is OS-sourced at the I/O boundary; pure APIs accept caller entropy.
+;;; Record nonces and counters need uniqueness, not fresh entropy. Reply tags and deadlines are public.
+;;; Remaining compatibility debt: acr_pg is a plaintext TCP driver that answers MD5 and cleartext
+;;; challenges; it needs authenticated transport and SCRAM for use over untrusted networks.
+;;; X.509 SHA-1 verification is opt-in; Git/FLAC and WebSocket hashes are not authentication.
+
+(import ct :as ct)
+(import str :as s)
+(import sh :as sh)
+;; Compare names independent of import alias spelling; leave non-symbol forms alone.
+(def- name ((x any)) -> str
+  (if (symbolp x)
+    (let* ((n (str x)) (i (string-find n "/" 0)))
+      (if (fx< i 0) n
+        (let ((j (if (fx< (string-find n "/" (fx+ i 1)) 0) i (s/last-index-of n "/"))))
+          (sub n (fx+ j 1) (len n)))))
+    ""))
+;; Read a proper prefix of a form without throwing on atoms or dotted tails.
+(def- arg ((x any) (i i64)) -> any
+  (cond ((not (pairp x)) nil) ((fx= i 0) (car x)) (t (arg (cdr x) (fx- i 1)))))
+;; Scope clock and PRNG checks to authentication and network/security entrypoints.
+(def- security-path-p ((p str)) -> bool
+  (or (pure-module-p p) (jose-p p) (s/starts-with p "lib/acr_") (s/starts-with p "lib/web/")
+      (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/") (s/starts-with p "lib/db_mobile/")
+      (s/starts-with p "lib/dw/") (s/starts-with p "lib/browser/") (s/starts-with p "lib/privacy/")
+      (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
+      (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln"
+                  "lib/touch/dev_server.aln"))))
+;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
+(def- auth-name-p ((n str)) -> bool
+  (and (fx>= (len n) 3) (or (s/starts-with n "hmac-")
+      (member n '("hmac" "api-key" "token" "access-token" "refresh-token" "bearer-token" "secret"
+                   "mac" "raw-mac" "expected-mac" "hmac-tag" "auth-tag" "csrf-token" "expected-token"
+                   "cookie-tok" "req-tok" "stored-key" "recovered-stored" "got-sig" "exp-sig" "signature"
+                   "sig-bytes" "binder" "verify-data" "expected-state" "expected-challenge" "session-id"
+                   "got-auth" "want-auth" "argon2phc-hash" "reload-hmac-sha256" "expected-accept" "unmasked" "ct-tag"
+                   "password" "attachgrant-session-id" "streamattachgrant-sid" "streamattachreq-sid" "streamsub-sid"
+                   "ageheader-mac" "qpath-challenge" "oidcverifycfg-nonce"
+                   "stored-hash" "password-hash" "challenge-response" "csrf-compute-mac" "tls13-finished-verify" "tls-psk-compute-binder"
+                   "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac")))))
+
+;; Descend byte transforms used at comparison sites, but not public lengths or parser predicates.
+(def- auth-operand-p ((x any) (secrets (list str))) -> bool
+  (if (not (pairp x)) (and (symbolp x) (let ((n (name x))) (or (auth-name-p n) (member n secrets))))
+    (let ((op (name (car x))))
+      (or (and (symbolp (car x)) (not (equal op "token")) (auth-name-p op))
+          (and (member op '("sub" "slice" "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode" "hex-decode"
+                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "bytes-ascii-downcase" "string-downcase"
+                            "base64-encode" "base64-decode" "base64url-encode" "base64url-decode"
+                            "base64url-nopad-encode" "base64url-nopad-decode" "cat" "string-append" "bytes-concat"
+                            "list" "cons" "vec"
+                            "compare" "string-compare" "bytes-compare"))
+               (auth-args-p (cdr x) secrets))))))
+;; Preserve auth provenance across byte transformations regardless of the operand position.
+(def- auth-args-p ((xs any) (secrets (list str))) -> bool
+  (and (pairp xs) (or (auth-operand-p (car xs) secrets) (auth-args-p (cdr xs) secrets))))
+;; These comparison helpers use generic local names, so guard the function itself.
+(def- compare-helper-p ((p str) (fnm str)) -> bool
+  (or (member fnm '("ct-eq" "ct-eq-loop" "bytes-ct-eq" "bytes-ct-eq-loop" "secret-ct-eq" "secret-ct-eq-bytes"
+                    "auth-ct-eq" "tls-finished-ok" "has-path-resp" "hs-cli-fin" "hs-srv-fin"
+                    "bearer-hdr-matches-p"))
+      (and (equal p "lib/acr_quic.aln") (s/contains fnm "path-response"))
+      (and (equal p "lib/ml/serve_gpu.aln") (s/contains fnm "shutdown"))))
+
+;; Restrict public comparisons in otherwise sensitive helpers to their specific structural check.
+(def- public-comparison-p ((p str) (fnm str) (x any)) -> bool
+  (or (and (equal p "lib/acr_tls_pqc.aln") (equal fnm "tls-pqc-self-check")
+           (equal (name (arg (arg x 1) 0)) "hmac-sha384-impl")
+           (equal (name (arg (arg x 2) 0)) "unhex"))
+      (and (equal p "lib/ml/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
+      ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
+      (and (equal p "lib/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
+      (and (equal p "lib/acr_grpc.aln")
+           (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
+               (and (member fnm '("gs-await-emit" "gs-await-pull")) (equal x '(fx= tok token)))))
+      (and (equal p "lib/touch/app.aln") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
+      (and (equal p "lib/websocket.aln") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
+      (and (equal p "lib/web/http_cond.aln")
+           (or (and (equal fnm "coding-parse") (eq (arg x 0) 'equal) (eq (arg x 1) 's)
+                    (member (arg x 2) '("identity" "gzip" "x-gzip" "deflate" "zstd" "br")))
+               (and (equal fnm "commas") (equal x '(equal token "")))))
+      ;; Public JWT header base64url prefix ("{\"alg\":\"...\"}") check before signature verification.
+      (and (equal p "lib/webauth.aln") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
+      ;; cron's mac is macro-expanded schedule text, not a message authentication code.
+      (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))))
+
+;; Clock reads are suspicious inside generators or bindings that name secret material, not deadlines.
+(def- entropy-name-p ((n str)) -> bool
+  (or (s/starts-with n "random-")
+      (member n '("seed" "secret" "salt" "iv" "nonce" "token" "session-id" "csrf-token" "ticket-key" "challenge" "key" "prng-seed" "password-salt" "private-key" "secret-key"
+                   "api-key" "access-token" "refresh-token" "client-nonce" "signing-key"))
+      (and (or (s/starts-with n "new-") (s/starts-with n "make-") (s/starts-with n "generate-")
+               (s/starts-with n "mint-") (s/starts-with n "fresh-"))
+           (or (s/ends-with n "-key") (s/ends-with n "-token") (s/ends-with n "-nonce")
+               (s/ends-with n "-salt") (s/ends-with n "-challenge") (s/ends-with n "-session-id")))))
+
+;; ACR HTTP uses monotonic integers as local reply correlations, not on-wire credentials.
+(def- clock-exception-p ((p str) (x any)) -> bool
+  (and (equal p "lib/acr_http.aln") (equal x '(nonce (sys-time-ns)))))
+
+;; Find clock reads or values propagated from clock-tainted local bindings.
+(def- clock-p ((x any) (clocks (list str))) -> bool
+  (if (pairp x) (or (clock-p (car x) clocks) (clock-p (cdr x) clocks))
+    (or (member x '(sys-time-ns sys-wall-seconds))
+        (and (not (null clocks)) (member (name x) clocks)))))
+;; Keep local auth and clock provenance separate; clocks are harmless outside entropy sinks.
+(struct Aliases (auth (list str)) (clocks (list str)))
+
+;; Catch known weak algorithm names and common suite spellings, not arbitrary substrings like 'desc'.
+(def- weak-p ((n str)) -> bool
+  (and (fx>= (len n) 3) (let ((lc (bytes-ascii-downcase n)))
+    (or (and (s/contains lc "sha1") (or (equal lc "sha1") (s/starts-with lc "sha1-") (s/ends-with lc "-sha1") (s/contains lc "-sha1-")))
+        (and (s/contains lc "md5") (or (equal lc "md5") (s/starts-with lc "md5-") (s/ends-with lc "-md5") (s/contains lc "-md5-")))
+        (and (s/contains lc "rc4") (or (equal lc "rc4") (s/contains lc "_rc4_") (s/contains lc "rc4-")))
+        (and (s/contains lc "des") (or (member lc '("des" "des3" "3des" "des-ede" "des-ede3"))
+                                       (s/contains lc "_des_") (s/contains lc "_3des_") (s/contains lc "des-cbc") (s/contains lc "des-ede3-")))
+        (and (fx<= (len lc) 7) (member lc '("md4" "sha-1" "arcfour" "ssh-rsa" "ssh-dss")))))))
+
+;; Compatibility entries do not exempt comparison, randomness, or TLS-default checks.
+(def- legacy-p ((p str) (fnm str) (n str)) -> bool
+  (cond
+    ;; RFC 6455 Sec-WebSocket-Accept, not a MAC. Keep generic hash calls out of other web code.
+    ((equal p "lib/acr_ws_wire.aln")
+     (or (and (equal fnm "acr-ws-sha1") (equal n "bytes-sha1"))
+         (and (equal fnm "acr-ws-accept-key") (equal n "acr-ws-sha1"))))
+    ((equal p "lib/acr_ws.aln") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
+    ((equal p "lib/web/ws.aln")
+     (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
+         (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
+    ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
+    ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
+    ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
+    ((equal p "lib/webauth.aln") (and (equal fnm "otp-mac") (equal n "bytes-hmac-sha1")))
+    ;; Compatibility primitives only; call sites elsewhere are checked independently.
+    ((equal p "lib/crypto_hash.aln")
+     (or (and (equal fnm "sha1-hex") (equal n "sha1"))
+         (and (member fnm '("sha1" "sha1-span" "sha1-pair")) (equal n "bytes-sha1"))))
+    ;; Git object identifiers/checksums and FLAC STREAMINFO sample checksums are public.
+    ((member p '("lib/git_obj.aln" "lib/git_index.aln" "lib/git_pack.aln"))
+     (member n '("sha1" "sha1-pair" "sha1-span")))
+    ((member p '("lib/flac.aln" "lib/flac_crc.aln" "lib/flac_meta.aln" "lib/flac_enc.aln" "lib/audio_pcm.aln" "lib/audio.aln"))
+     (or (s/starts-with n "md5") (s/ends-with n "-md5") (equal n "def-md5-run")))
+    ;; Explicit X.509 legacy support, disabled by default; SHA-1 also parses historical OIDs and computes SKI.
+    ((member p '("lib/x509.aln" "lib/x509_crypto.aln" "lib/x509_verify.aln"))
+     (member n '("sha1" "rsa-sha1" "allow-sha1" "verifyopts-allow-sha1-leaf")))
+    ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
+    ((equal p "lib/acr_pg.aln")
+     (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
+         (and (member fnm '("pg-md5-password" "pg-md5-hex" "md5-rounds" "md5-blocks"))
+              (or (s/starts-with n "md5") (equal n "pg-md5-hex")))))
+    (t nil)))
+
+;; A quoted or literal "none" must not become a selected JWT/JOSE algorithm. Allow only existing reject arms.
+(def- none-guard-p ((p str) (fnm str) (x any)) -> bool
+  (and (equal p "lib/web/oidc.aln")
+       (or (and (equal fnm "header-check") (equal x '((equal (wt/ascii-lower alg) "none") (res/Err "oidc: alg=none refused"))))
+           (and (equal fnm "algs-hmac-count") (equal x '((or (fx= (len (car xs)) 0) (equal (wt/ascii-lower (car xs)) "none")) -1)))
+           (and (equal fnm "jwks-algs-error") (equal x '((equal (wt/ascii-lower (car algs)) "none") "oidc: allowed-algs must not contain none"))))))
+
+;; Limit the unsigned-algorithm rule to JOSE/OIDC/auth code (SSH 'none' also describes on-disk key wrapping).
+(def- jose-p ((p str)) -> bool
+  (or (s/starts-with p "lib/webauth") (s/contains p "/jwt") (s/contains p "/jose")
+      (s/contains p "/oidc") (s/contains p "/oauth") (s/contains p "/auth.")))
+
+;; Reject insecure TLS configuration uses other than the known explicit opt-in plumbing.
+(def- tls-option-p ((x any)) -> bool
+  (let ((n (if (stringp x) x (name x))))
+    (member n '("insecure-skip-verify" "insecure_skip_verify" "skip-cert-verify" "skip_certificate_verification"))))
+
+;; Allow only explicit opt-in plumbing, security-scope keying, and the pinned dial rejection checks.
+(def- tls-safe-form-p ((p str) (fnm str) (x any)) -> bool
+  (cond
+    ((equal p "lib/acr_tls.aln")
+     (and (equal fnm "acr-tls-connect-opts") (equal x '(get-or opts 'insecure-skip-verify "false"))))
+    ((equal p "lib/acr_http_client.aln")
+     (and (equal fnm "https-fetch-dial-impl") (equal x '(equal (get-or tls-opts 'insecure-skip-verify "false") "false"))))
+    ((equal p "lib/browser/net_live.aln")
+     (and (equal fnm "tls-opts-trust-ok?") (equal x '(equal (get-or opts 'insecure-skip-verify "false") "false"))))
+    ((equal p "lib/acr_http_pool.aln")
+     (cond ((equal fnm "http-pool-dial-error")
+            (equal x '((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")))
+           ((equal fnm "tls-scope-digest")
+            (member x '((insec (if (equal (get-or topts 'insecure-skip-verify "false") "true") "true" "false"))
+                        (put (put (put m0 'sni sni) 'alpn alpn) 'insecure-skip-verify insec))))
+           (t nil)))
+    ;; AlienNet mode-3 PIN-only TLS opt-in: strictly gated to NET-TLS-MODE-PIN inside os-net-tls-build-opts.
+    ((equal p "lib/os_net_tls_host.aln")
+     (and (equal fnm "os-net-tls-build-opts")
+          (equal x '(if (fx= tls-mode (NET-TLS-MODE-PIN))
+                      (put m0 'insecure-skip-verify "true")
+                      (put m0 'ca-pem ca-pem)))))
+    (t nil)))
+
+;; Emit stable rule IDs so self-tests cannot pass because of an unrelated failure.
+(def- atom-rule ((p str) (fnm str) (x any) (security bool) (jose bool)) -> (? str)
+  (cond
+    ((stringp x)
+     (let ((lc (bytes-ascii-downcase x)))
+       (cond ((s/contains x "/proc/sys/kernel/random/uuid") "uuid-rng")
+             ((or (equal lc "alg=none") (and jose (equal lc "none"))) "unsigned-alg")
+             ((and security (or (weak-p lc) (equal lc "rc2")) (not (legacy-p p fnm lc))) "legacy-alg")
+             ((and (or (s/contains p "tls") (s/contains p "quic"))
+                   (member lc '("ssl2" "ssl3" "tls1.0" "tls1.1" "tlsv1" "tlsv1.0" "tlsv1.1"))) "tls-version")
+             ((tls-option-p x) "tls-default") (t nil))))
+    ((symbolp x)
+     (let ((n (name x)))
+       (cond ((and jose (equal n "none")) "unsigned-alg")
+             ((tls-option-p x) "tls-default")
+             ((equal n "acr-tls-connect-insecure") "tls-insecure-call")
+             ((and (equal n "tlsclientcfg-with-insecure")
+                   (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
+             ((equal n "verifyopts-with-allow-sha1-leaf") "legacy-alg")
+             ((and (member n '("read-file" "write-file" "print" "sys-exec" "sys-time-ns" "sys-wall-seconds"
+                               "sys-random-bytes" "sys-stat" "sys-lstat" "ffi-open")) (pure-module-p p)) "pure-module-effect")
+             ((and (s/starts-with n "!") (member n '("!io" "!net" "!fs" "!fs-ro" "!fs-rw" "!ffi" "!exec" "!actors" "!dyn" "!jit" "!try"))
+                   (pure-module-p p)) "pure-module-effect")
+             ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
+                   (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
+             ;; Algorithm data can be quoted; qualified references can also be used via funcall.
+             ((and (or (and security (or (weak-p n) (equal n "rc2")))
+                       (and (s/contains (str x) "/") (weak-p n)))
+                   (not (legacy-p p fnm n))) "legacy-alg")
+             (t nil))))
+    (t nil)))
+
+;; True when op is a non-constant-time equality, ordering, membership, or prefix/suffix comparator.
+(def- non-ct-cmp-op-p ((op str)) -> bool
+  (member op '("equal" "=" "eq" "!=" "fx!=" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="
+               "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare" "member" "assoc"
+               "starts-with" "ends-with")))
+
+;; Detect known comparisons and unqualified legacy calls, rather than flagging bare field names.
+(def- form-rule ((p str) (fnm str) (x any) (security bool) (aliases Aliases)) -> (? str)
+  (let* ((op0 (name (car x)))
+         (ho (and (or (equal op0 "funcall") (equal op0 "apply")) (pairp (cdr x)) (non-ct-cmp-op-p (name (arg x 1)))))
+         (op (if ho (name (arg x 1)) op0))
+         (cargs (if ho (cdr (cdr x)) (cdr x))))
+    (cond
+      ((and (equal op "make-verifyopts") (not (null (arg x 7)))
+            (not (and (equal p "lib/x509_verify.aln")
+                      (or (equal (arg x 7) '(verifyopts-allow-sha1-leaf o))
+                          (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg x 7) 'allow)))))) "sha1-default")
+      ((and (equal op "make-tlsclientcfg") (not (null (arg x 11)))
+            (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg x 11) 'insecure)))) "tls-default")
+      ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
+            (not (equal x '(insecure (equal verify-opt "true"))))) "tls-default")
+      ((and (non-ct-cmp-op-p op)
+            (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
+                (auth-args-p cargs (aliases-auth aliases)))
+            (not (public-comparison-p p fnm x))) "non-ct-compare")
+      ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
+            ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
+            (not (and (equal p "lib/ml/trainer.aln") (equal x '(sha1 (at w-res 2)))))) "legacy-alg")
+      ((and security (entropy-name-p op) (pairp (cdr x))
+            (clock-p (cdr x) (aliases-clocks aliases)) (not (clock-exception-p p x))) "clock-rng")
+      (t nil))))
+
+;; Find the first failure in the reader tree, keeping its enclosing definition as diagnostic context.
+(def- scan-form ((p str) (fnm str) (x any) (security bool) (jose bool) (aliases Aliases)) -> (? str)
+  (cond
+    ((vecp x) (scan-vec p fnm x 0 security jose aliases))
+    ((not (pairp x)) (atom-rule p fnm x security jose))
+    ((or (none-guard-p p fnm x) (tls-safe-form-p p fnm x)) nil)
+    ((member (car x) '(def def- defun defun-local defmacro))
+     (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (body (cdr (cdr x))))
+       (cond
+         ((and security (entropy-name-p n) (clock-p body nil)) (cat n ": clock-rng"))
+         (t (scan-forms p n body security jose (make-aliases nil nil))))))
+    ((member (car x) '(module import export struct data))
+     (cond
+       ((eq (car x) 'module) (scan-forms p fnm (cdr (cdr x)) security jose aliases))
+       ((and (eq (car x) 'import) (s/starts-with p "lib/") (not (equal p "lib/crypto_slhdsa.aln"))
+             (equal (name (arg x 1)) "crypto_slhdsa_internal"))
+        "slhdsa-internal-import")
+       (t nil)))
+    ((member (car x) '(let let*))
+     (scan-let p fnm (arg x 1) (cdr (cdr x)) security jose aliases aliases (eq (car x) 'let*)))
+    (t (let ((r (form-rule p fnm x security aliases)))
+         (if (null r) (scan-forms p fnm x security jose aliases) (cat fnm ": " r " (" (name (car x)) ")"))))))
+
+;; Replace prior provenance when a local binding shadows an alias.
+(def- set-alias ((n str) (known (list str)) (tainted bool)) -> (list str)
+  (cond ((null known) (if tainted (list n) nil))
+        ((equal n (car known)) (if tainted known (cdr known)))
+        (t (cons (car known) (set-alias n (cdr known) tainted)))))
+
+;; Check initializers in their own scope, then carry auth and clock aliases into the body.
+(def- scan-let ((p str) (fnm str) (bindings any) (body any) (security bool) (jose bool)
+               (outer Aliases) (known Aliases) (seq bool)) -> (? str)
+  (if (not (pairp bindings)) (scan-forms p fnm body security jose known)
+    (let* ((b (car bindings)) (head (arg b 0)) (n (name (if (pairp head) (car head) head)))
+           (value (arg b 1)) (scope (if seq known outer))
+           (from-clock (and security (not (equal n "")) (clock-p value (aliases-clocks scope)))))
+      (if (and (pairp head) from-clock (entropy-name-p n))
+        (cat fnm ": clock-rng (" n ")")
+        (or (scan-form p fnm b security jose scope)
+            (let ((next (make-aliases
+                          (set-alias n (aliases-auth known) (and (not (equal n "")) (auth-operand-p value (aliases-auth scope))))
+                          (set-alias n (aliases-clocks known) from-clock))))
+              (scan-let p fnm (cdr bindings) body security jose outer next seq)))))))
+
+;; Visit elements, not cdrs as independent calls; dotted tails still receive the atom checks.
+(def- scan-forms ((p str) (fnm str) (xs any) (security bool) (jose bool) (aliases Aliases)) -> (? str)
+  (if (not (pairp xs)) (atom-rule p fnm xs security jose)
+    (let ((r (scan-form p fnm (car xs) security jose aliases)))
+      (if (null r) (scan-forms p fnm (cdr xs) security jose aliases) r))))
+
+;; Apply the same policy to forms carried in vector literals.
+(def- scan-vec ((p str) (fnm str) (xs (vec any)) (i i64) (security bool) (jose bool) (aliases Aliases)) -> (? str)
+  (if (fx>= i (len xs)) nil
+    (let ((r (scan-form p fnm (at xs i) security jose aliases)))
+      (if (null r) (scan-vec p fnm xs (fx+ i 1) security jose aliases) r))))
+
+;; A malformed shipped source fails the audit instead of silently losing coverage.
+(def- scan ((p str) (src str)) -> (? str)
+  (let ((parsed (try-parse-lisp src)))
+    (if (eq (at parsed 0) 'ok)
+      (scan-forms p "<top>" (at parsed 1) (security-path-p p) (jose-p p) (make-aliases nil nil))
+      "reader-error")))
+;; Public identifiers must not hide regressions in the known credential-name inventory.
+(def- compare-names-tested-p ((path str) (names (list str))) -> bool
+  (or (null names) (and (equal (scan path (cat "(equal " (car names) " given)")) "<top>: non-ct-compare (equal)")
+                        (compare-names-tested-p path (cdr names)))))
+;; Exercise chunk and tail mismatches, embedded NULs, and the public-length check.
+(def- ct-tests-p () -> bool
+  (let ((a (cat "AB" (bytes-byte 0) "CD")))
+    (and (ct/ct-eq "" "") (ct/ct-eq a (cat "AB" (bytes-byte 0) "CD"))
+         (not (ct/ct-eq a "ABXCD")) (not (ct/ct-eq a (cat "AB" (bytes-byte 0) "CE")))
+         (not (ct/ct-eq "AAAAA" "BAAAB"))
+         (not (ct/ct-eq a "AB")))))
+
+;; The pinned checks are allowed only at their real sites, with a false default and the rejection predicate intact.
+(def- pinned-tls-tests-p () -> bool
+  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln")
+        (browser "lib/browser/net_live.aln") (host-tls "lib/os_net_tls_host.aln"))
+    (and (null (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"false\"))"))
+         (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"true\"))") "tls-default")
+         (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"true\") \"false\"))") "tls-default")
+         (null (scan client "(def (https-fetch-dial-impl k u) (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))"))
+         (equal (scan client "(def https-fetch-dial-impl (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"true\") \"false\"))") "tls-default")
+         (equal (scan client "(def elsewhere (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))") "tls-default")
+         (null (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"false\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))"))
+         (equal (scan pool "(def http-pool-dial-error (to) (cond ((equal (get-or to 'insecure-skip-verify \"false\") \"false\") \"ERR_POOL_TLS_INSECURE\")))") "tls-default")
+         (equal (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"true\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))") "tls-default")
+         (null (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))"))
+         (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-CA)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default")
+         (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (put m0 'insecure-skip-verify \"true\"))") "tls-default")
+         (equal (scan host-tls "(def elsewhere (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default"))))
+;; Exercise the same source path as the file walk, including multiline and bar-quoted comparators.
+(def- self-tests-p () -> bool
+  (let ((auth "lib/web/auth.aln") (tls "lib/acr_tls.aln"))
+    (and (equal (scan auth "(def verify (hmac-tag got) (|equal|\n ; multiline\n got hmac-tag))") "verify: non-ct-compare (equal)")
+         (equal (scan auth "(string-eq-at hmac-tag 0 got)") "<top>: non-ct-compare (string-eq-at)")
+         (equal (scan auth "(fx= (string-compare expected-mac got) 0)") "<top>: non-ct-compare (fx=)")
+         (equal (scan auth "(bytes-compare got bearer-token)") "<top>: non-ct-compare (bytes-compare)")
+         (equal (scan auth "(equal (hmac k m) tag)") "<top>: non-ct-compare (equal)")
+         (compare-names-tested-p auth '("api-key" "token" "access-token" "refresh-token" "secret"))
+         (equal (scan auth "(= (cipher/hmac-sha256 secret msg) tag)") "<top>: non-ct-compare (=)")
+         (equal (scan auth "(equal (hex hmac-tag) (hex got))") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(read-file \"/proc/sys/kernel/random/uuid\")") "uuid-rng")
+         (equal (scan auth "(def- new-token () (hex (sys-wall-seconds)))") "new-token: clock-rng")
+         (equal (scan auth "(def token-check (token) (let ((seed (mix (sys-time-ns)))) seed))") "token-check: clock-rng (seed)")
+         (equal (scan auth "(case alg (\"none\" (Ok claims)))") "unsigned-alg")
+         (equal (scan auth "(case alg (\"alg=none\" (Ok claims)))") "unsigned-alg")
+         (equal (scan auth "(set-cipher \"RC4\")") "legacy-alg")
+         (equal (scan auth "(set-cipher 'rc4)") "legacy-alg")
+         (equal (scan "lib/acr_ws_wire.aln" "(def acr-ws-accept-key (k) (md5 k))") "acr-ws-accept-key: legacy-alg (md5)")
+         (equal (scan auth "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
+         (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (equal (scan "lib/db_mobile/engine.aln" "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
+         (equal (scan "lib/privacy/policy.aln" "(bytes-hmac-sha1 k m)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (null (scan "lib/os_vault_store.aln" "(wa/totp-sha1 key now 30 6)"))
+         (equal (scan "lib/os_vault_store.aln" "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (equal (scan "lib/browser/net_live.aln" "(def- new-nonce () (sys-time-ns))") "new-nonce: clock-rng")
+         (equal (scan tls "(set-min-version \"TLSv1.1\")") "tls-version")
+         (equal (scan auth "(mint-token 32 (sys-time-ns))") "<top>: clock-rng (mint-token)")
+         (equal (scan auth "(let* ((a (sys-time-ns)) (b (fx+ a 5))) (new-key b))") "<top>: clock-rng (new-key)")
+         (null (scan auth "(let ((tick (sys-time-ns))) (let ((tick (sys-random-bytes 32))) (new-key tick)))"))
+         (equal (scan "lib/web/live.aln" "(equal (attachgrant-session-id grant) sid)") "<top>: non-ct-compare (equal)")
+         (equal (scan "lib/acr_quic.aln" "(def- has-path-resp (d want) (equal d want))") "has-path-resp: non-ct-compare (equal)")
+         (equal (scan "lib/ml/serve_gpu.aln" "(def- shutdown-route (token given) (equal given token))")
+                "shutdown-route: non-ct-compare (equal)")
+         (equal (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"true\"))") "tls-default")
+         (equal (scan "lib/crypto_hash.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa_hash.aln" "(def leak () -> str !io (print \"x\"))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa_internal.aln" "(def leak () -> str !ffi (ffi-zeroize! 0 0))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
+         (equal (scan "lib/web/auth.aln" "(import crypto_slhdsa_internal :as bad)") "slhdsa-internal-import")
+         (null (scan "lib/crypto_slhdsa.aln" "(import crypto_slhdsa_internal :as core)"))
+         (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (b (trim-ows a))) (= b got))") "<top>: non-ct-compare (=)")
+         (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (ok (= a got))) ok)") "<top>: non-ct-compare (=)")
+         (equal (scan auth "(let (((salt str) (hex (sys-wall-seconds)))) salt)") "<top>: clock-rng (salt)")
+         (equal (scan "lib/mvc/stream.aln" "(equal (streamattachgrant-sid g) sid)") "<top>: non-ct-compare (equal)")
+         (null (scan auth "(let ((a (hmac-sha256 secret msg))) (let ((a 0)) (= a 0)))"))
+         (equal (scan tls "(make-tlsclientcfg sni pin pem t suites alpn nil \"\" 'none groups t)") "<top>: tls-default (make-tlsclientcfg)")
+         (equal (scan "lib/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
+         (equal (scan "lib/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
+         (equal (scan auth "(def broken (") "reader-error")
+         (equal (scan auth "(bytes-span-eq hmac-tag 0 got)") "<top>: non-ct-compare (bytes-span-eq)")
+         (equal (scan auth "(!= expected-mac got)") "<top>: non-ct-compare (!=)")
+         (equal (scan auth "(member got (list hmac-tag))") "<top>: non-ct-compare (member)")
+         (equal (scan auth "(starts-with hmac-tag got)") "<top>: non-ct-compare (starts-with)")
+         (equal (scan auth "(funcall equal got (hmac-sha256 k m))") "<top>: non-ct-compare (funcall)")
+         (equal (scan auth "(apply equal (list got (hmac-sha256 k m)))") "<top>: non-ct-compare (apply)")
+         (equal (scan auth "(equal (hex-decode got) auth-tag)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal (bytes-ascii-downcase got) (bytes-ascii-downcase auth-tag))") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal (cat \"Bearer \" token) hdr)") "<top>: non-ct-compare (equal)")
+         (null (scan auth "; (equal x hmac-tag) /proc/sys/kernel/random/uuid\n(def verify (tag) (ct-eq tag (hmac-sha256 k m)))"))
+         (null (scan auth "(def new-token () (hex (sys-random-bytes 32)))\n(equal alg \"HS256\")\n(= (len token) 32)"))
+         (null (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"false\"))")))))
+
+;; Source-level decisions are independent of filesystem discovery and reporting.
+(def- scan-files ((files (list str)) (failures i64)) -> i64 (!fs-ro !io)
+  (cond
+    ((null files) failures)
+    ((equal (car files) "") (scan-files (cdr files) failures))
+    (t (let* ((p (car files)) (bad (scan p (read-file p))))
+         (if (null bad) (scan-files (cdr files) failures)
+           (progn (print (cat "[FAIL] " p ": " bad)) (scan-files (cdr files) (fx+ failures 1))))))))
+
+;; Discover the pure crypto family automatically; SecretBuf adapters intentionally need capabilities.
+(def- pure-module-p ((p str)) -> bool
+  (and (not (equal p "lib/crypto_secret.aln"))
+       (not (equal p "lib/crypto_slhdsa_secret.aln"))
+       (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
+                       "lib/webauth.aln" "lib/x509.aln" "lib/pem.aln" "lib/bech32.aln"))
+           (s/starts-with p "lib/crypto_") (s/starts-with p "lib/x509_")
+           (s/starts-with p "lib/webauth_") (s/starts-with p "lib/asn1_") (s/starts-with p "lib/noise_")
+           (s/starts-with p "lib/age_"))))
+
+;; Import each module so one compiler invocation checks every definition and transitive dependency.
+(def- imports ((files (list str)) (i i64) (acc (list str))) -> (pair i64 str)
+  (cond
+    ((null files) (cons i (bytes-concat acc)))
+    ((not (pure-module-p (car files))) (imports (cdr files) i acc))
+    (t (let* ((p (car files)) (m (sub p 4 (fx- (len p) 4))))
+         (imports (cdr files) (fx+ i 1)
+           (cons (cat "(import " (format-sexp (sym m)) " :as m" (str i) ")\n") acc))))))
+
+;; Report missing host commands before entering the compiler/temp-directory adapters.
+(def- missing-tool ((tools (list str))) -> (? str) (!fs-ro !exec)
+  (cond ((null tools) nil)
+        ((null (sh/sys-which (car tools))) (car tools))
+        (t (missing-tool (cdr tools)))))
+
+;; Bound a minimal x86-64 Web Live importer to catch accidental heavy crypto dependencies.
+(def- check-live-size ((compiler str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (cat dir "/live.aln")) (bin (cat dir "/live"))
+         (_ (write-file src "(import web.live)\n(def main () -> i64 0)\n"))
+         (r (sh/exec-cmd (list compiler "--target" "x86-64-linux" "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) nil))
+         (size (sh/file-size bin)))
+    (cond
+      ((or (not (fx= (at r 0) 0)) (null size) (fx<= size 0))
+       (print (cat "[FAIL] Web Live importer build\n" (at r 1) (at r 2))) 1)
+      ((fx> size 819200) (print (cat "[FAIL] Web Live import-size budget: " (str size) " > 819200 B")) 1)
+      (t (print (cat "[PASS] Web Live import-size budget: " (str size) " <= 819200 B")) 0))))
+
+;; Compile the inventory in a private temp directory; failed builds do not count as a pass.
+(def- compile-modules ((files (list str))) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((compiler (sh/realpath-existing "build/alien")) (mods (imports files 0 (list "(def main () -> i64 0)\n"))))
+    (cond
+      ((or (null compiler) (not (sh/safe-exe-p compiler)))
+       (progn (print "[SKIP] pure crypto compile: build/alien not found") 1))
+      ((fx< (car mods) 15) (progn (print "[FAIL] pure crypto module inventory is incomplete") 1))
+      (t (sh/with-temp-dir "crypto-audit"
+           (lambda ((dir str)) -> i64
+             (let* ((src (cat dir "/imports.aln")) (_ (write-file src (cdr mods)))
+                    (r (sh/exec-cmd (list compiler "--no-shake" "--caps" "none" "--strict-types" "--lib-dir" "lib"
+                                          "--file" src "--bin" (cat dir "/audit")) nil)))
+               (if (fx= (at r 0) 0)
+                 (progn (print (cat "[PASS] " (str (car mods)) " pure crypto modules (--caps none --strict-types)"))
+                   (check-live-size compiler dir))
+                 (progn (print (cat "[FAIL] pure crypto compile\n" (at r 1) (at r 2))) 1)))))))))
+
+;; Fail the compile gate if one of the helper commands cannot be run.
+(def- check-caps ((files (list str))) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((missing (missing-tool '("sh" "env" "readlink" "mktemp" "chmod" "rm" "stat"))))
+    (if (null missing) (compile-modules files)
+      (progn (print (cat "[SKIP] pure crypto compile: " missing " not found")) 1))))
+
+;; Enumerate every shipped library source, with NUL separators for unambiguous filenames.
+(def- run-audit ((caps bool)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((find-bin (sh/sys-which "find")))
+    (if (null find-bin) (progn (print "[SKIP] crypto source audit: find not found") 1)
+      (let ((r (sh/exec-cmd (list find-bin "lib" "-type" "f" "-name" "*.aln" "-print0") nil)))
+        (if (not (fx= (at r 0) 0)) (progn (print (cat "[FAIL] source enumeration: " (at r 2))) 1)
+          (let ((files (s/split-char (at r 1) 0)))
+            (cond
+              ((not (member "lib/crypto.aln" files)) (progn (print "[FAIL] run from the repository root") 1))
+              ((fx> (scan-files files 0) 0) 1)
+              (t (print "[PASS] crypto footgun source audit and rule self-tests")
+                 (if caps (check-caps files) 0)))))))))
+
+;; Return a nonzero status for syntax, discovery, rule regression, or compiler failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (or (null args) (equal args '("--caps")) (equal args '("--source-only"))))
+       (print "usage: crypto_footgun_audit.aln [--caps | --source-only]") 2)
+      ((not (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p))) (print "[FAIL] crypto comparison or footgun rule self-tests") 1)
+      (t (run-audit (equal args '("--caps")))))))

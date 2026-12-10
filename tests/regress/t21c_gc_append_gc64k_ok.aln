@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: GC safety under GC64K for boxed vecs holding young heap values across vec-append/push/sub.
+(def loop-gc (i acc)
+  (if (fx>= i 160)
+    acc
+    (let* ((s (cat "k" (str i)))
+           (p (cons i s))
+           (v1 (vec-push acc p))
+           (v2 (vec-append (vec-take v1 4) (vec-drop v1 (fx- (vec-len v1) 4))))
+           (v3 (vec-sub v2 1 (fx- (vec-len v2) 1))))
+      (loop-gc (fx+ i 1) (vec-append v3 (vec (cons i (cat "v" (str i)))))))))
+
+(def main ()
+  (let* ((seed (vec (cons -4 "a") (cons -3 "b") (cons -2 "c") (cons -1 "d")))
+         (res (loop-gc 0 seed))
+         (n (vec-len res))
+         (last (vec-ref res (fx- n 1))))
+    (list n (car last) (cdr last))))

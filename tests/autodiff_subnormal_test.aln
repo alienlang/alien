@@ -1,0 +1,78 @@
+;;; Regression: hypot and variable-exponent pow partials at subnormal and tiny magnitudes. Pure (`--caps none
+;;; --strict-types`). The hypot gradient was x / v for the rounded subnormal norm v, so at (5e-324, 5e-324) it was
+;;; (1, 1) instead of (0.7071..., 0.7071...); b^2 / v and a^2 / v underflowed through b^2 (yy at (5e-324, 1e-160) was 0,
+;;; not 2.44e-167); and the pow second partial dx (y - 1) / x lost y (y - 1) x^(y - 2) when dx = y x^(y - 1) underflowed
+;;; (xx at (1e-300, 3) was 0, not 6e-300). The fixed-exponent rule formed y (y - 1) first, which overflows for
+;;; |y| > 1.3e154 while x^(y - 2) underflows to 0, so the Hessian of pow-const at (0.5, 1e300) was Err (NaN), not 0.
+;;; Forward, hyper-dual and reverse drivers share these rules.
+
+(import autodiff :as ad)
+(import autodiff_rev :as rev)
+(import result :as res)
+
+;; Encodes each subcase independently so a failing run reports every broken check.
+(def- bit ((ok bool)) -> str (if ok "1" "0"))
+
+;; |got - want| <= tol |want| (false for NaN or infinity).
+(def- near? ((got f64) (want f64) (tol f64)) -> bool
+  (let ((d (f64- got want)) (s (f64* tol (if (f64< want 0.0) (f64- 0.0 want) want))))
+    (and (f64= (f64- got got) 0.0) (not (f64> d s)) (not (f64< d (f64- 0.0 s))))))
+
+;; Lane i of an Ok vector is within tol of want.
+(def- lane? ((r (res/Result f64-vec str)) (i i64) (want f64) (tol f64)) -> bool
+  (match r ((res/Ok v) (and (fx< i (f64-vec-len v)) (near? (f64-vec-ref v i) want tol))) ((res/Err _) nil)))
+
+;; Two-lane input.
+(def- pt ((a f64) (b f64)) -> f64-vec (f64-vec-from-list (list a b)))
+
+;; hypot through the forward dual driver.
+(def- fwd-hypot ((v (vec ad/Dual))) -> ad/Dual (ad/dual-hypot (at v 0) (at v 1)))
+
+;; hypot through the hyper-dual Hessian driver.
+(def- hyp-hypot ((v (vec ad/HyperDual))) -> ad/HyperDual (ad/hyper-hypot (at v 0) (at v 1)))
+
+;; Variable-exponent x0^x1 through the hyper-dual Hessian driver (both lanes seeded, so the generic pow rule).
+(def- hyp-pow ((v (vec ad/HyperDual))) -> ad/HyperDual (ad/hyper-pow (at v 0) (at v 1)))
+
+;; hypot through the reverse tape driver.
+(def- rev-hypot ((t0 rev/Tape) (_n i64)) -> rev/Tape (rev/ad-tape-hypot t0 0 1))
+
+;; Gradient of hypot at (x, y) through the forward, reverse and hyper-dual drivers, against (gx, gy).
+(def- grad3 ((x f64) (y f64) (gx f64) (gy f64)) -> str
+  (let* ((p (pt x y)) (l (ad/ad-limits)) (f (ad/ad-fwd-grad fwd-hypot p l)) (r (rev/ad-rev-grad rev-hypot p l)))
+    (cat (bit (and (lane? f 0 gx 1.0e-15) (lane? f 1 gy 1.0e-15))) (bit (and (lane? r 0 gx 1.0e-15) (lane? r 1 gy 1.0e-15))))))
+
+;; Second derivative of the fixed-exponent power x^y at x through the hyper-dual Hessian driver, against want.
+(def- powc-hess ((x f64) (y f64) (want f64) (tol f64)) -> str
+  (bit (lane? (ad/ad-hessian (lambda ((v (vec ad/HyperDual))) -> ad/HyperDual (ad/hyper-pow-const (at v 0) y))
+                (f64-vec-from-list (list x)) (ad/ad-limits))
+              0 want tol)))
+
+;; First derivative of the fixed-exponent power x^y at x through the forward dual driver, against want.
+(def- powc-grad ((x f64) (y f64) (want f64)) -> str
+  (bit (lane? (ad/ad-fwd-grad (lambda ((v (vec ad/Dual))) -> ad/Dual (ad/dual-pow-const (at v 0) y)) (f64-vec-from-list (list x))
+                (ad/ad-limits))
+              0 want 0.0)))
+
+;; Hessian lanes (row-major 2 x 2) of f at p against h00 h01 h11, relative tolerance tol.
+(def- hess3 ((f ad/HyperFn) (p f64-vec) (h00 f64) (h01 f64) (h11 f64) (tol f64)) -> str
+  (let ((h (ad/ad-hessian f p (ad/ad-limits))))
+    (cat (bit (lane? h 0 h00 tol)) (bit (and (lane? h 1 h01 tol) (lane? h 2 h01 tol))) (bit (lane? h 3 h11 tol)))))
+
+;; References computed with 80-digit decimal arithmetic from the exact binary64 inputs.
+(def main () -> str
+  (let* ((s 4.9406564584124654e-324) (c 0.7071067811865476)
+         (bits (cat (grad3 s s c c) (grad3 s (f64- 0.0 s) c (f64- 0.0 c))
+                    (grad3 3.0e-310 -4.0e-310 0.6 -0.8) (grad3 3.0 4.0 0.6 0.8)
+                    (hess3 hyp-hypot (pt s 1.0e-160) 1.0e160 -4.940656458412466e-4 2.441008624005281e-167 1.0e-14)
+                    (hess3 hyp-hypot (pt 3.0 4.0) 0.128 -0.096 0.072 1.0e-15)
+                    (bit (lane? (ad/ad-hessian hyp-pow (pt 1.0e-300 3.0) (ad/ad-limits)) 0 6.0e-300 1.0e-14))
+                    (bit (lane? (ad/ad-hessian hyp-pow (pt 1.0e-160 3.141592653589793) (ad/ad-limits)) 0 1.489574286338942e-182
+                           1.0e-12))
+                    (bit (lane? (ad/ad-hessian hyp-pow (pt 2.0 3.0) (ad/ad-limits)) 0 12.0 1.0e-15))
+                    (powc-hess 0.5 1.0e300 0.0 0.0) (powc-hess 0.5 1.0e307 0.0 0.0) (powc-hess 2.0 -1.0e300 0.0 0.0)
+                    (powc-hess -0.5 1.0e300 0.0 0.0) (powc-grad 0.5 1.0e300 0.0) (powc-hess 1.7 3.5 19.394627155477878 1.0e-16)
+                    (powc-hess -2.0 3.0 -12.0 0.0))))
+    (if (equal bits "111111111111111111111111")
+      (cat "AUTODIFF_SUBNORMAL_OK checks=24 ALL_TESTS_PASSED")
+      (cat "AUTODIFF_SUBNORMAL_FAIL " bits))))

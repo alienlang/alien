@@ -1,0 +1,1 @@
+{"format":"aln-mlp-v1","description":"Same shape as v1 with a shifted output bias","input_dim":3,"layers":[{"weight":[[1,0],[0,1],[1,-1]],"bias":[0.5,-10],"activation":"relu"},{"weight":[[2,1],[0,1]],"bias":[100,100]}]}

@@ -1,0 +1,679 @@
+;;; tests/web/fuzz_webhook_adversarial_test.aln -- Deterministic adversarial fuzz + chaos suite for Wave 6 Webhooks
+;;; Seeded (xorshift64) fuzzing and hand-crafted hostile probes against web.{webhook_core,webhook,tls_trust}:
+;;; X-Alien-Signature grammar, clock skew & key expiry exact boundaries, length-framing collisions, SSRF & URL
+;;; confusion, IPv4/IPv6 transition/mapped/zone-ID/extra-CIDR/DNS-answer-cap defenses, 2,000-tenant breaker
+;;; pool starvation & churn resilience, and live loopback HTTP delivery chaos.
+;;; Run with:
+;;;   ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O2 --lib-dir lib \
+;;;     --file tests/web/fuzz_webhook_adversarial_test.aln --run main
+;;; main prints "PASS fuzz_webhook_adversarial_test" with exact check count and returns 42.
+
+(import result :as res)
+(import acr_net :as net)
+(import cidr :as cidr)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.proxy :as proxy)
+(import web.tls_trust :as trust)
+(import web.webhook_core :as core)
+(import web.webhook :as wh)
+
+;; Fail immediately with the probe label when an adversarial assertion does not hold.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap a mandatory optional handle or abort with label.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "FAIL: " label)) v))
+
+;; Repeat string s n times into sb using a single linear buffer.
+(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s n times.
+(def- rep ((s str) (n i64)) -> str
+  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+;; One xorshift64 step kept inside 48 bits so every intermediate remains a positive fixnum.
+(def- rng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+         (b (fxxor a (fxshr a 7)))
+         (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+    (if (fx= c 0) 918273645514233 c)))
+
+;; Uniform index in 0..n-1 derived from PRNG state.
+(def- rng-pick ((x i64) (n i64)) -> i64
+  (fxmod (fxshr x 5) n))
+
+;; Build a random string of k tokens drawn from tv, returning (string . next-state).
+(def- rand-str ((x i64) (k i64) (tv (vec str)) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (strbuf-to-str sb) x)
+    (let ((x1 (rng-next x)))
+      (rand-str x1 (fx- k 1) tv (strbuf-push-str! sb (at tv (rng-pick x1 (len tv))))))))
+
+;; Return primary 32-byte fixture signing key.
+(def- key-active () -> str "0123456789abcdef0123456789abcdef")
+
+;; Return secondary 32-byte fixture signing key for rotation tests.
+(def- key-prev () -> str "fedcba9876543210fedcba9876543210")
+
+;; Single active keyset with no previous key.
+(def- single-ks () -> core/WebhookKeySet
+  (core/make-webhookkeyset (key-active) nil 0))
+
+;; Dual keyset with previous key expiring at exact Unix timestamp expires.
+(def- dual-ks ((expires i64)) -> core/WebhookKeySet
+  (core/make-webhookkeyset (key-active) (key-prev) expires))
+
+;; Sign or abort on unexpected signing error.
+(def- sign-ok ((ks core/WebhookKeySet) (id str) (unix i64) (payload str) (meta (? str))) -> str
+  (match (core/webhook-sign ks id unix payload meta)
+    ((res/Ok s) s)
+    ((res/Err _) (error "FAIL: unexpected webhook-sign error"))))
+
+;; True iff webhook-verify-signature returns Err matching want.
+(def- verify-err-is ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (now i64)
+                     (id str) (sig str) (payload str) (meta (? str)) (want core/WebhookError)) -> bool
+  (match (core/webhook-verify-signature ks cfg now id sig payload meta)
+    ((res/Err e) (equal e want))
+    ((res/Ok _) nil)))
+
+;; Build a string containing all 256 byte values 0..255.
+(def- all-bytes-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (all-bytes-loop (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Return the 256-byte binary payload covering every octet 0x00..0xFF.
+(def- all-256-bytes () -> str
+  (all-bytes-loop 0 (strbuf-new 256)))
+
+;; ---------------------------------------------------------------------------
+;; 1. X-Alien-Signature Grammar, Clock Skew, Dual-Key & Framing Collision Fuzz
+;; ---------------------------------------------------------------------------
+
+;; Verify every rejected signature in xs returns the expected WebhookError, returning check count.
+(def- check-bad-sigs ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (now i64)
+                      (xs (list str)) (want core/WebhookError) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-sig:" (car xs)) (verify-err-is ks cfg now "evt-1" (car xs) "hello" nil want))
+      (check-bad-sigs ks cfg now (cdr xs) want (fx+ n 1)))))
+
+;; Deterministic adversarial probes for signature syntax, timestamps, tag limits, and controls.
+(def- fuzz-sig-grammar () -> i64
+  (let* ((ks (single-ks))
+         (cfg (core/webhook-default-verify-cfg))
+         (good (sign-ok ks "evt-1" 1000 "hello" nil))
+         (tag (sub good 10 (len good)))
+         (v1 (cat "v1=" tag))
+         (wrong (cat "v1=" (if (fx= (byte tag 0) 48) "1" "0") (sub tag 1 64)))
+         (upper (cat "v1=" (bytes-ascii-upcase tag)))
+         (nonhex (cat "v1=g" (sub tag 1 64)))
+         (manual-t0 (cat "t=0,v1=" (crypto/hmac-sha256-hex (key-active) "evt-1.0.hello")))
+         (bad (list "" " " "," ",," "=" "t=" "v1=" "t=1000" v1
+                    (cat "t=0," v1) (cat "t=00," v1) (cat "t=01000," v1) (cat "t=+1000," v1)
+                    (cat "t=-0," v1) (cat "t=-1," v1) (cat "t=9999999999999999999," v1)
+                    (cat "t=1152921504606846976," v1) (cat "t=1000,t=1000," v1) (cat "t=1000,t=1001," v1)
+                    (cat "t=1000," v1 "," wrong "," wrong "," wrong "," wrong)
+                    (cat "t=1000," wrong "," wrong "," wrong "," wrong "," v1)
+                    (cat "t=1000," upper) (cat "t=1000," nonhex)
+                    (cat "t=1000,v1= " tag) (cat "t=1000,v1=" (sub tag 0 63)) (cat "t=1000,v1=" tag "a")
+                    (cat "t=1000,v1=" tag (bytes-byte 0)) (cat "t=1000,v1=" tag ",")
+                    (cat ",t=1000," v1) (cat "t=1000,," v1) (cat "t=1000,v2=," v1)
+                    (cat "t=1000,v2=ok," v1 "\r") (cat "t=1000,v2=ok," v1 "\n")
+                    (cat "t=1000,v2=" (bytes-byte 0) "," v1) (cat "t=1000,v2=" (bytes-byte 127) "," v1)
+                    (cat "t=1000,v2=" (bytes-byte 255) "," v1) (cat good ",v2=" (rep "x" 500))))
+         (c1 (check-bad-sigs ks cfg 1000 bad (core/WebhookErrInvalidSignature) 0)))
+    ;; Regression for Bug 6: t=0 must be rejected even when now <= replay-window and HMAC matches id.0.payload.
+    (chk "regress-t0-within-window" (verify-err-is ks cfg 100 "evt-1" manual-t0 "hello" nil (core/WebhookErrInvalidSignature)))
+    ;; Unknown schemes with valid printable values are ignored when paired with valid t and <= 4 v1 tags.
+    (chk "unknown-v2-ignored"
+      (match (core/webhook-verify-signature ks cfg 1000 "evt-1" (cat "v2=abc,t=1000,v99=xyz," v1) "hello" nil)
+        ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+    ;; Exact clock skew boundaries: now-t == window vs +1, t-now == skew vs +1.
+    (chk "skew-past-exact"
+      (match (core/webhook-verify-signature ks cfg 1300 "evt-1" good "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+    (chk "skew-past-plus1"
+      (verify-err-is ks cfg 1301 "evt-1" good "hello" nil (core/WebhookErrReplayExpired)))
+    (chk "skew-future-exact"
+      (match (core/webhook-verify-signature ks cfg 970 "evt-1" good "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+    (chk "skew-future-plus1"
+      (verify-err-is ks cfg 969 "evt-1" good "hello" nil (core/WebhookErrReplayFuture)))
+    ;; Dual-key expiry exact boundary: now == expires (accepted) vs now == expires + 1 (rejected).
+    (let ((old-sig (sign-ok (core/make-webhookkeyset (key-prev) nil 0) "evt-1" 1000 "hello" nil)))
+      (chk "dual-expiry-exact"
+        (match (core/webhook-verify-signature (dual-ks 1000) cfg 1000 "evt-1" old-sig "hello" nil)
+          ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+      (chk "dual-expiry-plus1"
+        (verify-err-is (dual-ks 1000) cfg 1001 "evt-1" old-sig "hello" nil (core/WebhookErrInvalidSignature)))
+      (chk "dual-active-after-expiry"
+        (match (core/webhook-verify-signature (dual-ks 1000) cfg 1001 "evt-1" good "hello" nil)
+          ((res/Ok ts) (fx= ts 1000)) (_ nil))))
+    ;; Binary/NUL/empty payloads round-trip cleanly.
+    (let* ((bin (all-256-bytes))
+           (s-empty (sign-ok ks "evt-bin" 1000 "" nil))
+           (s-nul (sign-ok ks "evt-bin" 1000 (cat (bytes-byte 0) "a" (bytes-byte 0)) nil))
+           (s-bin (sign-ok ks "evt-bin" 1000 bin nil)))
+      (chk "payload-empty" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-empty "" nil)))
+      (chk "payload-nul" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-nul (cat (bytes-byte 0) "a" (bytes-byte 0)) nil)))
+      (chk "payload-all256" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-bin bin nil))))
+    (fx+ c1 12)))
+
+;; Probe 100 iterations (400 checks) of domain-separation and metadata length-framing collisions.
+(def- fuzz-framing-loop ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (i i64) (cnt i64)) -> i64
+  (if (fx>= i 100) cnt
+    (let* ((m1 (cat "meta" (str i)))
+           (m2 (cat "meta" (str i) ".x"))
+           (id1 (cat "id-" (str i)))
+           (p1 (cat "body-" (str i)))
+           (sig-nometa (sign-ok ks id1 2000 p1 nil))
+           (sig-meta (sign-ok ks id1 2000 p1 m1))
+           ;; Craft payload attempting to mimic metadata-framed input without metadata.
+           (spoof-payload (cat "." (str (len m1)) ":" m1 "." id1 ".2000." p1)))
+      (chk "meta-vs-nometa" (verify-err-is ks cfg 2000 id1 sig-nometa p1 m1 (core/WebhookErrInvalidSignature)))
+      (chk "nometa-vs-meta" (verify-err-is ks cfg 2000 id1 sig-meta p1 nil (core/WebhookErrInvalidSignature)))
+      (chk "meta-shifted" (verify-err-is ks cfg 2000 id1 sig-meta p1 m2 (core/WebhookErrInvalidSignature)))
+      (chk "spoof-domain-sep" (verify-err-is ks cfg 2000 id1 sig-meta spoof-payload nil (core/WebhookErrInvalidSignature)))
+      (fuzz-framing-loop ks cfg (fx+ i 1) (fx+ cnt 4)))))
+
+;; Hostile signature token alphabet for seeded random fuzzing.
+(def- sig-tokens () -> (vec str)
+  (vec "t=" "v1=" "v2=" "," "=" " " "\t" "\r" "\n" (bytes-byte 0) (bytes-byte 127) (bytes-byte 255)
+       "0" "1" "1000" "-1" "+1" "01000" "deadbeef" "DEADBEEF" "g" "z"
+       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "x" ":"))
+
+;; Fuzz 1,000 seeded random signature strings; none may crash or verify as authentic.
+(def- fuzz-random-sigs ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg)
+                        (tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+  (if (fx<= left 0) cnt
+    (let* ((x1 (rng-next x))
+           (k (fx+ 1 (rng-pick x1 16)))
+           (p (rand-str x1 k tv (strbuf-new 64)))
+           (r (core/webhook-verify-signature ks cfg 1000 "evt-fuzz" (car p) "payload" nil)))
+      (chk "random-sig-must-err" (res/err-p r))
+      (fuzz-random-sigs ks cfg tv (cdr p) (fx- left 1) (fx+ cnt 1)))))
+
+;; Fuzz webhook-verify-request duplicate headers and WebhookDedupCache collision/boundary invariants.
+(def- fuzz-req-and-dedup () -> i64
+  (let* ((ks (single-ks))
+         (cfg (core/webhook-default-verify-cfg))
+         (sig (sign-ok ks "evt-1" 1000 "body" nil))
+         (r-dup-id (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "a"
+                     (list (cons "X-Alien-Webhook-Id" "evt-1") (cons "x-alien-webhook-id" "evt-2")
+                           (cons "X-Alien-Signature" sig))
+                     #() (wt/ReqBytes "body") "" "" 0 ""))
+         (r-dup-sig (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "a"
+                      (list (cons "X-Alien-Webhook-Id" "evt-1") (cons "X-Alien-Signature" sig)
+                            (cons "x-alien-signature" sig))
+                      #() (wt/ReqBytes "body") "" "" 0 ""))
+         (c0 (need "dedup-new" (core/webhook-dedup-new 2 60)))
+         (s1 (core/webhook-dedup-check c0 "ab" "c" 1000))
+         (s2 (core/webhook-dedup-check (cdr s1) "a" "bc" 1000))
+         (s3 (core/webhook-dedup-check (cdr s2) "ab" "c" 1000))
+         (s4 (core/webhook-dedup-check (cdr s3) "z" "full" 1000))
+         (s5 (core/webhook-dedup-check (cdr s4) "z" "rollback" 999))
+         (s6 (core/webhook-dedup-check (cdr s4) "z" "after-exp" 1061)))
+    (chk "dup-id-err" (match (core/webhook-verify-request ks cfg 1000 r-dup-id nil) ((res/Err (core/WebhookErrInvalidId)) t) (_ nil)))
+    (chk "dup-sig-err" (match (core/webhook-verify-request ks cfg 1000 r-dup-sig nil) ((res/Err (core/WebhookErrInvalidSignature)) t) (_ nil)))
+    (chk "dedup-new-1" (equal (car s1) (core/WebhookNew)))
+    (chk "dedup-scope-sep" (equal (car s2) (core/WebhookNew)))
+    (chk "dedup-dup" (equal (car s3) (core/WebhookDuplicate)))
+    (chk "dedup-full-rej" (equal (car s4) (core/WebhookDedupRejected)))
+    (chk "dedup-rollback-rej" (equal (car s5) (core/WebhookDedupRejected)))
+    (chk "dedup-pruned-after-ret" (equal (car s6) (core/WebhookNew)))
+    8))
+
+;; ---------------------------------------------------------------------------
+;; 2. SSRF & URL Parser Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Verify every URL in xs is rejected by webhook-validate-url or fails Stage 2 IP validation.
+(def- check-blocked-urls ((pol core/SsrfPolicy) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (let* ((u (car xs))
+           (ok (match (core/webhook-validate-url pol u)
+                 ((res/Err _) t)
+                 ((res/Ok parsed)
+                  (let ((ip (core/webhookurl-ip parsed)))
+                    (and (not (null ip)) (not (core/webhook-ssrf-ip-allowed-p pol ip))))))))
+      (chk (cat "ssrf-url-blocked:" u) ok)
+      (check-blocked-urls pol (cdr xs) (fx+ n 1)))))
+
+;; Verify every IP string in xs is rejected by webhook-validate-resolved-ips under pol.
+(def- check-blocked-ips ((pol core/SsrfPolicy) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (let ((r (core/webhook-validate-resolved-ips pol (list (car xs)))))
+      (chk (cat "ssrf-ip-blocked:" (car xs)) (res/err-p r))
+      (check-blocked-ips pol (cdr xs) (fx+ n 1)))))
+
+;; Build a list of n copies of ip string.
+(def- dup-list ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (dup-list s (fx- n 1) (cons s acc))))
+
+;; Insert bad at index pos inside a 16-element answer list of clean global IPs.
+(def- poisoned-16 ((pos i64) (i i64) (bad str) (acc (list str))) -> (list str)
+  (if (fx>= i 16) (reverse acc)
+    (poisoned-16 pos (fx+ i 1) bad (cons (if (fx= i pos) bad "93.184.216.34") acc))))
+
+;; Verify 1 bad IP anywhere in 16 DNS answers fails closed, across all 16 positions.
+(def- check-poison-positions ((pol core/SsrfPolicy) (pos i64) (cnt i64)) -> i64
+  (if (fx>= pos 16) cnt
+    (progn
+      (chk (cat "poison-v4-pos-" (str pos))
+        (match (core/webhook-validate-resolved-ips pol (poisoned-16 pos 0 "169.254.169.254" nil))
+          ((res/Err (core/WebhookErrSsrfBlocked)) t) (_ nil)))
+      (chk (cat "poison-v6-pos-" (str pos))
+        (match (core/webhook-validate-resolved-ips pol (poisoned-16 pos 0 "::ffff:127.0.0.1" nil))
+          ((res/Err (core/WebhookErrSsrfBlocked)) t) (_ nil)))
+      (check-poison-positions pol (fx+ pos 1) (fx+ cnt 2)))))
+
+;; Exhaustive SSRF URL, alternate IP, IPv6 transition, redirect, CIDR block, and DNS cap tests.
+(def- fuzz-ssrf-static () -> i64
+  (let* ((pol (core/webhook-default-ssrf-policy))
+         (urls (list
+                 "" " " "https://" "https:///path" "https:example.com/hook"
+                 "http://example.com/hook" "HTTP://example.com/hook" "HtTp://example.com/hook"
+                 "file:///etc/passwd" "file://localhost/etc/passwd" "gopher://127.0.0.1:70/"
+                 "ftp://example.com/" "javascript:alert(1)" "data:text/plain,hi"
+                 "https://0x7f000001/" "https://2130706433/" "https://0177.0.0.1/" "https://127.1/"
+                 "https://127.0.1/" "https://0x7f.0.0.1/" "https://0177.0x0.0.1/" "https://0x7f.1/"
+                 "https://127.0.0.1/" "https://127.255.255.254/" "https://0.0.0.0/" "https://10.0.0.1/"
+                 "https://172.16.0.1/" "https://192.168.1.1/" "https://169.254.169.254/latest/meta-data/"
+                 "https://100.64.0.1/" "https://192.0.2.1/" "https://224.0.0.1/" "https://255.255.255.255/"
+                 "https://[::1]/" "https://[::ffff:127.0.0.1]/" "https://[::ffff:7f00:1]/"
+                 "https://[::ffff:169.254.169.254]/" "https://[::ffff:10.0.0.1]/"
+                 "https://[fe80::1%25eth0]/" "https://[fe80::1%eth0]/" "https://[fe80::1]/"
+                 "https://[fc00::1]/" "https://[fd00::1]/" "https://[64:ff9b::127.0.0.1]/"
+                 "https://[2002:7f00:1::]/" "https://[2001:db8::1]/" "https://[::]/" "https://[ff02::1]/"
+                 "https://[v1.fe80::1]/" "https://::1/"
+                 "https://example.com@127.0.0.1/" "https://user:pass@example.com/"
+                 "https://example.com:443@127.0.0.1/" "https://127.0.0.1\\@example.com/"
+                 "https://example.com\\127.0.0.1/" "https://example.com:0/" "https://example.com:65536/"
+                 "https://example.com:-1/" "https://example.com:9999999999/" "https://example.com:80/"
+                 "https://example.com:8443/" "https://example.com/a#frag" "https://ex%61mple.com/"
+                 (cat "https://example.com/\r\nX: 1") (cat "https://example.com/" (bytes-byte 0))
+                 (cat "https://example.com/" (rep "a" 4097)) (cat "https://" (rep "a" 254) "/")))
+         (c1 (check-blocked-urls pol urls 0))
+         (bad-ips (list "" "not-an-ip" "0.0.0.0" "127.0.0.1" "127.0.0.2" "10.0.0.1" "172.16.0.1"
+                        "192.168.0.1" "169.254.169.254" "100.64.0.1" "192.0.2.1" "198.18.0.1"
+                        "224.0.0.1" "240.0.0.1" "255.255.255.255" "::" "::1" "::ffff:127.0.0.1"
+                        "::ffff:7f00:1" "::ffff:169.254.169.254" "::ffff:10.0.0.1" "fe80::1"
+                        "fc00::1" "fd12:3456::1" "ff02::1" "64:ff9b::127.0.0.1" "2002:7f00:1::"
+                        "2001:db8::1" "0x7f000001" "0177.0.0.1" "127.1"))
+         (c2 (check-blocked-ips pol bad-ips 0))
+         (c3 (check-poison-positions pol 0 0))
+         (base (match (core/webhook-validate-url (core/make-ssrfpolicy nil (list 443) nil 2 nil) "https://hooks.example.com/v1/in")
+                 ((res/Ok u) u) ((res/Err _) (error "FAIL: base url"))))
+         (redir-pol (core/make-ssrfpolicy t (list 80 443) nil 2 t))
+         (bad-redirs (list "" "https://127.0.0.1/v1" "https://169.254.169.254/latest"
+                           "http://hooks.example.com/v1/in" "//127.0.0.1/v1" "//evil.example.com/v1"
+                           "https://hooks.example.com:8443/v1" "/v2, /v3" "/v2#bad frag"
+                           "https://evil.example.com/v2#frag" "http://hooks.example.com/v2#frag"
+                           (cat "/v2\r\nEvil: 1") (cat "/" (rep "a" 4365))))
+         (c4 (check-bad-redirs redir-pol base bad-redirs 0))
+         ;; Extra blocked CIDRs must block both raw IPv4 and IPv4-mapped IPv6 forms.
+         (extra-cidr (match (cidr/cidr-parse "93.184.216.0/24") ((res/Ok x) x) ((res/Err _) (error "FAIL: cidr"))))
+         (extra-pol (core/make-ssrfpolicy nil (list 443) (list extra-cidr) 0 nil)))
+    (chk "redir-same-origin-ok" (res/ok-p (core/webhook-redirect-url redir-pol base "/v2/next?x=1")))
+    (chk "redir-same-origin-frag-stripped"
+      (match (core/webhook-redirect-url redir-pol base "/v2#frag")
+        ((res/Ok u) (equal (core/webhookurl-target u) "/v2")) (_ nil)))
+    (chk "extra-cidr-blocks-v4" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.216.34"))))
+    (chk "extra-cidr-blocks-mapped" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "::ffff:93.184.216.34"))))
+    (chk "extra-cidr-allows-other" (res/ok-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.217.34"))))
+    (chk "dns-empty-err" (match (core/webhook-validate-resolved-ips pol nil) ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+    (chk "dns-16-ok" (res/ok-p (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 16 nil))))
+    (chk "dns-17-err" (match (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 17 nil))
+                        ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+    (chk "dns-100-err" (match (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 100 nil))
+                         ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 9))))))
+
+;; Verify every redirect Location in xs is rejected by webhook-redirect-url.
+(def- check-bad-redirs ((pol core/SsrfPolicy) (from core/WebhookUrl) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-redir:" (car xs)) (res/err-p (core/webhook-redirect-url pol from (car xs))))
+      (check-bad-redirs pol from (cdr xs) (fx+ n 1)))))
+
+;; Hostile URL token alphabet for seeded random SSRF URL fuzzing.
+(def- url-tokens () -> (vec str)
+  (vec "https://" "http://" "HTTP://" "file://" "gopher://" "//" "/" "\\" "@" ":" "[" "]"
+       "127.0.0.1" "0x7f000001" "0177.0.0.1" "127.1" "::1" "::ffff:127.0.0.1" "169.254.169.254"
+       "example.com" "443" "80" "0" "65536" "%25" "%2F" "#" "?" "\r" "\n" (bytes-byte 0) "a" "."))
+
+;; Valid public DNS hosts for structured URL mutation fuzzing.
+(def- valid-dns-hosts () -> (vec str)
+  (vec "hooks.example.com" "api-1.webhooks.test" "sub.domain.org" "a.b.c.example.net" "wh-09.service.io"))
+
+;; Valid global literal IP authorities (IPv4 and bracketed IPv6) for structured URL mutation fuzzing.
+(def- valid-global-ip-hosts () -> (vec str)
+  (vec "93.184.216.34" "1.1.1.1" "8.8.8.8" "151.101.1.69"
+       "[2606:2800:220:1:248:1893:25c8:1946]" "[2606:4700:4700::1111]"))
+
+;; Hostile non-global literal IP authorities (must be blocked by Stage 1 or Stage 2 SSRF checks).
+(def- hostile-ip-hosts () -> (vec str)
+  (vec "127.0.0.1" "127.0.0.2" "169.254.169.254" "10.0.0.1" "172.16.0.1" "192.168.1.1"
+       "100.64.0.1" "0.0.0.0" "[::1]" "[::ffff:127.0.0.1]" "[::ffff:169.254.169.254]"
+       "[::ffff:10.0.0.1]" "[fe80::1]" "[fc00::1]" "[64:ff9b::127.0.0.1]" "[2002:7f00:1::]"))
+
+;; Valid request paths and queries for structured URL mutation fuzzing.
+(def- valid-url-paths () -> (vec str)
+  (vec "/" "/hook" "/v1/events" "/v1/events?a=1&b=2" "/webhooks/receive?src=test"))
+
+;; Verify Stage 1 invariants plus the Stage 2 global-IP check on any accepted URL, returning actual chk count.
+(def- check-accepted-url ((pol core/SsrfPolicy) (parsed core/WebhookUrl) (expect-ip bool)) -> i64
+  (let* ((tgt (core/webhookurl-target parsed))
+         (ip (core/webhookurl-ip parsed)))
+    (chk "rand-url-https" (equal (core/webhookurl-scheme parsed) "https"))
+    (chk "rand-url-port443" (fx= (core/webhookurl-port parsed) 443))
+    (chk "rand-url-clean-target"
+      (and (fx< (string-find tgt "\r" 0) 0) (fx< (string-find tgt "\n" 0) 0)
+           (fx< (bytes-find-byte tgt 0 0) 0) (fx< (string-find tgt "#" 0) 0)))
+    (cond
+      (expect-ip
+       (chk "rand-url-ip-present" (not (null ip)))
+       (chk "rand-url-ip-allowed" (and (not (null ip)) (core/webhook-ssrf-ip-allowed-p pol ip)))
+       (chk "rand-url-ip-global"
+         (and (not (null ip)) (equal (cidr/ip-classify (cidr/ip-unwrap-mapped ip)) 'global)))
+       6)
+      ((not (null ip))
+       (if (core/webhook-ssrf-ip-allowed-p pol ip)
+         (progn
+           (chk "rand-url-soup-ip-global" (equal (cidr/ip-classify (cidr/ip-unwrap-mapped ip)) 'global))
+           4)
+         3))
+      (t 3))))
+
+;; Mutate a valid base host+path with one hostile Stage-1 SSRF/parser-confusion injection.
+(def- mutate-hostile-stage1 ((x i64) (host str) (path str)) -> str
+  (case (rng-pick x 12)
+    (0 (cat "http://" host path))
+    (1 (cat "HTTP://" host path))
+    (2 (cat "file://" host path))
+    (3 (cat "gopher://" host path))
+    (4 (cat "https://" host ":80" path))
+    (5 (cat "https://" host ":8443" path))
+    (6 (cat "https://" host ":0" path))
+    (7 (cat "https://" host ":65536" path))
+    (8 (cat "https://user@" host path))
+    (9 (cat "https://" host path "#frag"))
+    (10 (cat "https://" host path "\r\nX: 1"))
+    (else (cat "https://0x7f000001" path))))
+
+;; Fuzz 1,000 structured mutated valid + adversarial URLs, counting only actual chk calls executed.
+(def- fuzz-random-urls-loop ((pol core/SsrfPolicy) (tv (vec str)) (dns (vec str)) (gips (vec str))
+                             (hips (vec str)) (paths (vec str)) (x i64) (left i64)
+                             (cnt i64) (dns-acc i64) (ip-acc i64) (hostile-rej i64)) -> i64
+  (if (fx<= left 0)
+    (progn
+      (chk "rand-urls-coverage" (and (fx>= dns-acc 100) (fx>= ip-acc 100) (fx>= hostile-rej 200)))
+      (fx+ cnt 1))
+    (let* ((x1 (rng-next x))
+           (x2 (rng-next x1))
+           (x3 (rng-next x2))
+           (mode (rng-pick x1 20))
+           (port-suf (if (fx= (rng-pick x2 2) 0) "" ":443"))
+           (path (at paths (rng-pick x3 (len paths)))))
+      (cond
+        ;; Mode 0..4 (25%): valid public DNS URLs -> must pass Stage 1 with clean invariants and nil ip.
+        ((fx< mode 5)
+         (let* ((u (cat "https://" (at dns (rng-pick x2 (len dns))) port-suf path))
+                (r (core/webhook-validate-url pol u)))
+           (match r
+             ((res/Err _) (error (cat "FAIL: rand-url-valid-dns rejected: " u)))
+             ((res/Ok parsed)
+              (let ((c (check-accepted-url pol parsed nil)))
+                (chk "rand-url-dns-no-ip" (null (core/webhookurl-ip parsed)))
+                (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+                  (fx+ cnt (fx+ c 1)) (fx+ dns-acc 1) ip-acc hostile-rej))))))
+        ;; Mode 5..8 (20%): valid global literal-IP URLs -> must pass Stage 1 + Stage 2 global-IP check.
+        ((fx< mode 9)
+         (let* ((u (cat "https://" (at gips (rng-pick x2 (len gips))) port-suf path))
+                (r (core/webhook-validate-url pol u)))
+           (match r
+             ((res/Err _) (error (cat "FAIL: rand-url-valid-ip rejected: " u)))
+             ((res/Ok parsed)
+              (let ((c (check-accepted-url pol parsed t)))
+                (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+                  (fx+ cnt c) dns-acc (fx+ ip-acc 1) hostile-rej))))))
+        ;; Mode 9..13 (25%): hostile non-global literal-IP URLs -> must be blocked at Stage 1 or Stage 2.
+        ((fx< mode 14)
+         (let* ((u (cat "https://" (at hips (rng-pick x2 (len hips))) port-suf path))
+                (blocked (match (core/webhook-validate-url pol u)
+                           ((res/Err _) t)
+                           ((res/Ok parsed)
+                            (let ((ip (core/webhookurl-ip parsed)))
+                              (and (not (null ip)) (not (core/webhook-ssrf-ip-allowed-p pol ip))))))))
+           (chk (cat "rand-url-hostile-ip-blocked:" u) blocked)
+           (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+             (fx+ cnt 1) dns-acc ip-acc (fx+ hostile-rej 1))))
+        ;; Mode 14..17 (20%): valid base mutated with hostile Stage-1 injection -> must fail Stage 1.
+        ((fx< mode 18)
+         (let* ((host (at dns (rng-pick x2 (len dns))))
+                (u (mutate-hostile-stage1 x3 host path)))
+           (chk (cat "rand-url-hostile-mut-err:" u) (res/err-p (core/webhook-validate-url pol u)))
+           (fuzz-random-urls-loop pol tv dns gips hips paths (rng-next x3) (fx- left 1)
+             (fx+ cnt 1) dns-acc ip-acc (fx+ hostile-rej 1))))
+        ;; Mode 18..19 (10%): pure random token soup -> if accepted, assert invariants + global-IP check.
+        (t
+         (let* ((k (fx+ 1 (rng-pick x2 10)))
+                (p (rand-str x2 k tv (strbuf-new 64)))
+                (c (match (core/webhook-validate-url pol (car p))
+                     ((res/Err _) 0)
+                     ((res/Ok parsed) (check-accepted-url pol parsed nil)))))
+           (fuzz-random-urls-loop pol tv dns gips hips paths (cdr p) (fx- left 1)
+             (fx+ cnt c) dns-acc ip-acc hostile-rej)))))))
+
+;; Entrypoint for 1,000 structured mutated + adversarial URL fuzz cases.
+(def- fuzz-random-urls ((pol core/SsrfPolicy) (tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+  (fuzz-random-urls-loop pol tv (valid-dns-hosts) (valid-global-ip-hosts)
+    (hostile-ip-hosts) (valid-url-paths) x left cnt 0 0 0))
+
+;; ---------------------------------------------------------------------------
+;; 3. Multi-Tenant Breaker Pool Fuzzing (2,000 Tenants Churn & Non-Starvation)
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic validated WebhookUrl for origin index i.
+(def- tenant-url ((i i64)) -> core/WebhookUrl
+  (match (core/webhook-validate-url (core/webhook-default-ssrf-policy) (cat "https://h" (str i) ".example.com/hook"))
+    ((res/Ok u) u)
+    ((res/Err _) (error "FAIL: tenant-url"))))
+
+;; Churn 2,000 hostile tenants with open/close/neutral transitions while proving honest tenants are never starved.
+(def- churn-tenants-loop ((pool wh/WebhookBreakerPool) (honest-url core/WebhookUrl) (i i64) (cnt i64)) -> i64 (!io !actors !try)
+  (if (fx>= i 2000) cnt
+    (let* ((u (tenant-url i))
+           (dl (fx+ (net/acr-monotonic-ns) 2000000000))
+           (tenant (cat "hostile-" (str i)))
+           (lease (wh/webhook-breaker-acquire pool u tenant dl)))
+      (chk (cat "hostile-acquire-" (str i)) (not (null lease)))
+      ;; Mix success, failure, and neutral outcomes (mod 3: 0=success, 1=failure, 2=neutral; cooldown=1ms so half-open/eviction churns).
+      (let ((out (case (fxmod i 3) (0 (wh/WebhookSuccess)) (1 (wh/WebhookFailure)) (else (wh/WebhookNeutral)))))
+        (chk (cat "hostile-report-" (str i)) (wh/webhook-breaker-report (need "lease" lease) out)))
+      (let ((honest-cnt
+              (if (fx= (fxmod i 50) 0)
+                (let* ((hl (wh/webhook-breaker-acquire pool honest-url "honest-tenant" (fx+ (net/acr-monotonic-ns) 2000000000))))
+                  (chk (cat "honest-not-starved-at-" (str i)) (not (null hl)))
+                  (chk "honest-report" (wh/webhook-breaker-report (need "hl" hl) (wh/WebhookSuccess)))
+                  2)
+                0)))
+        (churn-tenants-loop pool honest-url (fx+ i 1) (fx+ cnt (fx+ 2 honest-cnt)))))))
+
+;; Run 2,000-tenant churn test with short cooldown to exercise open -> half-open -> close -> cross-tenant eviction.
+(def- fuzz-breaker-2000-tenants () -> i64 (!io !actors !fs-ro !try)
+  (let* ((cfg (proxy/make-circuitcfg 1 1 500 2000 1024))
+         (pool (need "breaker-start" (wh/webhook-breaker-start cfg 64 16)))
+         (honest-url (tenant-url 999999))
+         (c1 (churn-tenants-loop pool honest-url 0 0))
+         ;; Probe 10 distinct honest tenants after the 2,000-tenant hostile storm.
+         (c2 (check-honest-post-storm pool 0 0)))
+    (chk "breaker-stop-clean" (wh/webhook-breaker-stop pool))
+    (fx+ c1 (fx+ c2 1))))
+
+;; Verify 10 fresh honest tenants immediately obtain leases after 2,000 hostile tenants churned the table.
+(def- check-honest-post-storm ((pool wh/WebhookBreakerPool) (i i64) (cnt i64)) -> i64 (!io !actors !try)
+  (if (fx>= i 10) cnt
+    (let* ((u (tenant-url (fx+ 500000 i)))
+           (l (wh/webhook-breaker-acquire pool u (cat "honest-post-" (str i)) (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (chk (cat "honest-post-" (str i)) (not (null l)))
+      (chk "honest-post-report" (wh/webhook-breaker-report (need "hl" l) (wh/WebhookSuccess)))
+      (check-honest-post-storm pool (fx+ i 1) (fx+ cnt 2)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live Loopback Delivery Chaos & tls_trust Fail-Closed Probes
+;; ---------------------------------------------------------------------------
+
+;; Chaos server action for one accepted TCP connection.
+(data ChaosAction
+  (SendRaw (wire str))
+  (SlowStall (ms i64))
+  (CloseImmediate)
+  (SendTwoParts (p1 str) (delay-ms i64) (p2 str)))
+
+;; Drain one incoming HTTP request head on fd up to 4096 bytes.
+(def- read-some ((fd i64)) -> str !io
+  (or (net/acr-tcp-read-opt fd 4096 1000) ""))
+
+;; Serve one scripted ChaosAction on each accepted TCP connection.
+(def- chaos-server ((listener i64) (actions (list ChaosAction))) -> bool (!io !actors)
+  (if (null actions) t
+    (let ((fd (net/acr-tcp-accept-opt listener 4000)))
+      (if (null fd) nil
+        (progn
+          (read-some fd)
+          (match (car actions)
+            ((SendRaw wire) (net/acr-tcp-write-opt fd wire 1500) (net/acr-tcp-close fd))
+            ((SlowStall ms) (recv-match ((:after ms) (net/acr-tcp-close fd))))
+            ((CloseImmediate) (net/acr-tcp-close fd))
+            ((SendTwoParts p1 d p2)
+             (net/acr-tcp-write-opt fd p1 1000)
+             (recv-match ((:after d) (progn (net/acr-tcp-write-opt fd p2 1000) (net/acr-tcp-close fd))))))
+          (chaos-server listener (cdr actions)))))))
+
+;; Deliver one signed payload to loopback port under pol.
+(def- deliver-local ((pool wh/WebhookBreakerPool) (port i64) (redir i64) (id str)) -> wh/WebhookDeliveryResult (!io !actors !fs-ro !try)
+  (let* ((pol (core/make-ssrfpolicy t (list port) nil redir t))
+         (url (cat "http://127.0.0.1:" (str port) "/hook")))
+    (wh/webhook-deliver-with-test-resolver pool "chaos-tenant" pol "" url id (single-ks) "{}" nil
+      (lambda ((_h str) (_ms i64)) (list "127.0.0.1")))))
+
+;; Exercise live loopback chaos: slow/truncated/garbage/1xx-5xx/huge-body/chunked/early-EOF + tls_trust fail-closed.
+(def- fuzz-live-loopback-chaos () -> i64 (!io !actors !fs-ro !try)
+  (let* ((sock (need "chaos-listen" (net/acr-tcp-listen-opt 0)))
+         (listener (car sock))
+         (port (cdr sock))
+         (huge-body (rep "A" 65536))
+         (tiny-chunks (cat (rep "1\r\nx\r\n" 3000) "0\r\n\r\n"))
+         (actions
+           (list
+             (SendRaw "HTTP/1.1 200 OK\r\nContent-Type: text/plain")
+             (SendRaw "NOT_HTTP_GARBAGE\r\n\r\n")
+             (SendRaw "HTTP/1.1 999 Weird\r\n\r\n")
+             (SendRaw "HTTP/1.1 200 OK\r\nX-Obs:\r\n folded\r\n\r\n")
+             (SendRaw "HTTP/1.1 101 Switching Protocols\r\n\r\n")
+             (SendRaw (cat (rep "HTTP/1.1 100 Continue\r\n\r\n" 6) "HTTP/1.1 200 OK\r\n\r\n"))
+             (SendRaw "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+             (SendRaw "HTTP/1.1 204 No Content\r\n\r\n")
+             (SendRaw "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\n12345")
+             (SendRaw "HTTP/1.1 301 Moved Permanently\r\nLocation: /other\r\n\r\n")
+             (SendRaw "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/latest\r\n\r\n")
+             (SendRaw "HTTP/1.1 307 Temporary Redirect\r\nLocation: /a\r\nLocation: /b\r\n\r\n")
+             (SendRaw "HTTP/1.1 307 Temporary Redirect\r\nLocation: /ok-next\r\n\r\n")
+             (SendRaw "HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\ndone")
+             (SendRaw "HTTP/1.1 400 Bad Request\r\n\r\n")
+             (SendRaw "HTTP/1.1 404 Not Found\r\n\r\n")
+             (SendRaw "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\n\r\n")
+             (SendRaw "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 17\r\n\r\n")
+             (SendRaw (cat "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n" huge-body))
+             (SendRaw (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" tiny-chunks))
+             (CloseImmediate)
+             (SendTwoParts "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\npart" 10 "")
+             (SlowStall 500)))
+         (_srv (spawn (lambda () -> bool (chaos-server listener actions)) nil))
+         (cfg (proxy/make-circuitcfg 100 1000 300 250 1024))
+         (pool (need "chaos-pool" (wh/webhook-breaker-start cfg 32 16)))
+         (r2 (deliver-local pool port 0 "c2"))
+         (r3 (deliver-local pool port 0 "c3"))
+         (r4 (deliver-local pool port 0 "c4"))
+         (r5 (deliver-local pool port 0 "c5"))
+         (r6 (deliver-local pool port 0 "c6"))
+         (r7 (deliver-local pool port 0 "c7"))
+         (r8 (deliver-local pool port 0 "c8"))
+         (r9 (deliver-local pool port 0 "c9"))
+         (r10 (deliver-local pool port 0 "c10"))
+         (r11 (deliver-local pool port 1 "c11"))
+         (r12 (deliver-local pool port 1 "c12"))
+         (r13 (deliver-local pool port 1 "c13"))
+         (r14 (deliver-local pool port 1 "c14"))
+         (r15 (deliver-local pool port 0 "c15"))
+         (r16 (deliver-local pool port 0 "c16"))
+         (r17 (deliver-local pool port 0 "c17"))
+         (r18 (deliver-local pool port 0 "c18"))
+         (r19 (deliver-local pool port 0 "c19"))
+         (r20 (deliver-local pool port 0 "c20"))
+         (r21 (deliver-local pool port 0 "c21"))
+         (r22 (deliver-local pool port 0 "c22"))
+         (r1 (deliver-local pool port 0 "c1")))
+    (wh/webhook-breaker-stop pool)
+    (net/acr-tcp-close listener)
+    (chk "chaos-slow-timeout" (match r1 ((wh/WebhookRetryable (wh/WebhookErrTimeout) _) t) (_ nil)))
+    (chk "chaos-truncated-head" (match r2 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-garbage" (match r3 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-status-999" (match r4 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-obs-fold" (match r5 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-101-reject" (match r6 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-1xx-flood" (match r7 ((wh/WebhookRetryable (wh/WebhookErrBadResponse) _) t) (_ nil)))
+    (chk "chaos-100-then-200" (match r8 ((wh/WebhookDelivered 200 "ok") t) (_ nil)))
+    (chk "chaos-204" (match r9 ((wh/WebhookDelivered 204 "") t) (_ nil)))
+    (chk "chaos-205-empty" (match r10 ((wh/WebhookDelivered 205 "") t) (_ nil)))
+    (chk "chaos-301-perm" (match r11 ((wh/WebhookPermanentFail (wh/WebhookErrHttpStatus 301)) t) (_ nil)))
+    (chk "chaos-307-ssrf" (match r12 ((wh/WebhookPermanentFail (wh/WebhookErrRedirect)) t) (_ nil)))
+    (chk "chaos-307-dup-loc" (match r13 ((wh/WebhookPermanentFail (wh/WebhookErrRedirect)) t) (_ nil)))
+    (chk "chaos-307-follow-ok" (match r14 ((wh/WebhookDelivered 201 "done") t) (_ nil)))
+    (chk "chaos-400-perm" (match r15 ((wh/WebhookPermanentFail (wh/WebhookErrHttpStatus 400)) t) (_ nil)))
+    (chk "chaos-404-perm" (match r16 ((wh/WebhookPermanentFail (wh/WebhookErrHttpStatus 404)) t) (_ nil)))
+    (chk "chaos-429-retry-after" (match r17 ((wh/WebhookRetryable (wh/WebhookErrHttpStatus 429) ra) (equal ra 42)) (_ nil)))
+    (chk "chaos-503-retry-after" (match r18 ((wh/WebhookRetryable (wh/WebhookErrHttpStatus 503) ra) (equal ra 17)) (_ nil)))
+    (chk "chaos-huge-body-capped" (match r19 ((wh/WebhookDelivered 200 sn) (fx= (len sn) 1024)) (_ nil)))
+    (chk "chaos-tiny-chunks-capped" (match r20 ((wh/WebhookDelivered 200 sn) (fx<= (len sn) 1024)) (_ nil)))
+    (chk "chaos-eof-retryable" (match r21 ((wh/WebhookRetryable _ _) t) (_ nil)))
+    (chk "chaos-post200-eof-delivered" (match r22 ((wh/WebhookDelivered 200 "part") t) (_ nil)))
+    ;; tls_trust fail-closed probes.
+    (chk "trust-missing-path" (null (trust/load-ca-or-system "/nonexistent/alien_webhook_ca_404.pem")))
+    (chk "trust-garbage-str" (null (trust/load-ca-or-system "not-a-pem-and-not-a-file")))
+    (chk "trust-inline-pem" (not (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"))))
+    25))
+
+;; Fuzz 500 seeded random backoff / Retry-After inputs proving strict [0, cap] bounds and zero overflow.
+(def- fuzz-backoff-loop ((x i64) (left i64) (cnt i64)) -> i64
+  (if (fx<= left 0) cnt
+    (let* ((x1 (rng-next x))
+           (att (rng-pick x1 120))
+           (base (fx+ 1 (rng-pick (rng-next x1) 5000)))
+           (cap (fx+ base (rng-pick (rng-next (rng-next x1)) 300000)))
+           (draw (fxshl (fxand x1 1073741823) 30))
+           (ms (core/webhook-backoff-ms att base cap draw nil))
+           (ra-secs (rng-pick x1 900000))
+           (ms-ra (core/webhook-backoff-ms att base cap draw ra-secs)))
+      (chk "backoff-bounded" (and (fx>= ms 0) (fx<= ms cap)))
+      (chk "backoff-ra-bounded" (and (fx>= ms-ra 0) (fx<= ms-ra cap)))
+      (fuzz-backoff-loop (rng-next x1) (fx- left 1) (fx+ cnt 2)))))
+
+;; Run the full adversarial webhook fuzz + chaos suite and return 42 on success.
+(def main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((ks (single-ks))
+         (cfg (core/webhook-default-verify-cfg))
+         (pol (core/webhook-default-ssrf-policy))
+         (c1 (fuzz-sig-grammar))
+         (c2 (fuzz-framing-loop ks cfg 0 0))
+         (c3 (fuzz-random-sigs ks cfg (sig-tokens) 13370001 1000 0))
+         (c4 (fuzz-req-and-dedup))
+         (c5 (fuzz-ssrf-static))
+         (c6 (fuzz-random-urls pol (url-tokens) 99887766 1000 0))
+         (c7 (fuzz-backoff-loop 55112233 500 0))
+         (c8 (fuzz-breaker-2000-tenants))
+         (c9 (fuzz-live-loopback-chaos))
+         (total (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 c9))))))))))
+    (print (cat "PASS fuzz_webhook_adversarial_test (checks=" (str total) ")"))
+    42))

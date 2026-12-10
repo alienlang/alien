@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Quoted data that looks like alien-opt's internal float encoding must stay data (also checked by
+;; alien-opt --self-test, "enc-*"): lists headed by %f64, dotted float tails, vectors, +-inf literals.
+(def main () (format-sexp (list '(%f64 "1.5") '(a (%f64 "x") b) '(a . 1.5) '#(1.5 (%f64 "2.5") %f64) 1e999 -1e999)))

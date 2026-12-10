@@ -1,0 +1,210 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Neon R15 CLI Lean 4 multi-line '#print axioms' parser hardening regression:
+;; exercises build/alien --verify --json end-to-end against wrapped 2-4 line axiom lists
+;; (propext, Classical.choice, Quot.sound, CRLF, tabs, duplicate reports) and fail-closed
+;; rejections (wrapped sorryAx/Lean.ofReduceBool/decide+native, unclosed '[', nested '[',
+;; trailing garbage after ']', >8 continuation lines, empty/trailing-comma/missing-comma
+;; entries, unanchored reports, trailing no-axiom text, orphan/blank continuation lines).
+
+;; Strip trailing LF and CR bytes from a captured command line.
+(def- r15-rstrip ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (at s (fx- n 1)) 10) (fx= (at s (fx- n 1)) 13)))
+      (r15-rstrip (sub s 0 (fx- n 1)))
+      s)))
+
+;; Test whether needle occurs anywhere inside hay.
+(def- r15-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Walk up from CWD to find the repo root holding build/alien and tools/xa_cli.aln.
+(def- r15-repo-root () -> any !exec
+  (let ((r (sys-exec
+             (list "/bin/sh" "-c"
+                   "d=$PWD; i=0; while [ $i -lt 6 ]; do if [ -x \"$d/build/alien\" ] && [ -f \"$d/tools/xa_cli.aln\" ]; then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1")
+             "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Write one mock Lean stdout payload and invoke build/alien --verify --json with the stub lean on PATH.
+(def- r15-run-case ((alien str) (bindir str) (mock-out str) (src str) (payload str)) -> (list any) (!fs-rw !exec)
+  (write-file mock-out payload)
+  (sys-exec
+    (list "/usr/bin/env"
+          (cat "PATH=" bindir ":/usr/bin:/bin")
+          (cat "ALIEN_MOCK_LEAN_OUT=" mock-out)
+          alien "--verify" "--file" src "--json")
+    ""))
+
+;; Assert that a mock Lean payload is accepted with rc=0 and verified JSON fields.
+(def- r15-ok-p ((alien str) (bindir str) (mock-out str) (src str) (payload str)) -> bool (!fs-rw !exec)
+  (let* ((r (r15-run-case alien bindir mock-out src payload))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (and (fx= (car r) 0)
+         (r15-has txt "\"ok\":true")
+         (r15-has txt "\"stage\":\"verify\"")
+         (r15-has txt "\"theorems\":1")
+         (r15-has txt "\"sorry\":0"))))
+
+;; Assert that a mock Lean payload is rejected (rc!=0, ok:false) with the expected diagnostic token.
+(def- r15-rej-p ((alien str) (bindir str) (mock-out str) (src str) (payload str) (tok str)) -> bool (!fs-rw !exec)
+  (let* ((r (r15-run-case alien bindir mock-out src payload))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (and (not (fx= (car r) 0))
+         (r15-has txt "\"ok\":false")
+         (r15-has txt tok))))
+
+;; Build all 28 positive and adversarial multi-line axiom-parser checks and return their boolean outcomes.
+(def- r15-run-suite ((alien str) (bindir str) (mock-out str) (src str)) -> (list bool) (!fs-rw !exec)
+  (let* ((thm "AlienExtracted.very_long_multiline_axiom_wrap_regression_contract_kernel_check_spec")
+         (hdr (cat "'" thm "' depends on axioms: ["))
+         (noax (cat "'" thm "' does not depend on any axioms"))
+         (cr (bytes-byte 13))
+         (crlf (cat cr "\n")))
+    (list
+      ;; 1. 3-line wrapped [propext, Classical.choice, Quot.sound] -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n Quot.sound]\n"))
+      ;; 2. 2-line wrapped [propext, Classical.choice, \n Quot.sound] -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "propext, Classical.choice,\n Quot.sound]\n"))
+      ;; 3. CRLF 3-line wrapped -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "propext," crlf " Classical.choice," crlf " Quot.sound]" crlf))
+      ;; 4. Break immediately after '[' -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "\n propext,\n Classical.choice,\n Quot.sound]\n"))
+      ;; 5. Tab-indented continuation lines -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "propext,\n\tClassical.choice,\n\tQuot.sound]\n"))
+      ;; 6. Clean no-axioms report -> VERIFIED
+      (r15-ok-p alien bindir mock-out src (cat noax "\n"))
+      ;; 7. Duplicate clean wrapped reports (as emitted by alien-lean + xa_cli) -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n Quot.sound]\n"
+             hdr "propext,\n Classical.choice,\n Quot.sound]\n"))
+      ;; 8. Wrapped sorryAx on line 2 -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n sorryAx,\n Quot.sound]\n")
+        "sorryAx")
+      ;; 9. Wrapped sorryAx on line 3 -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n sorryAx]\n")
+        "sorryAx")
+      ;; 10. Wrapped Lean.ofReduceBool on line 2 -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Lean.ofReduceBool,\n Quot.sound]\n")
+        "Lean.ofReduceBool")
+      ;; 11. Wrapped Lean.ofReduceBool on line 3 -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n Lean.ofReduceBool]\n")
+        "Lean.ofReduceBool")
+      ;; 12. Wrapped decide +native generated axiom on line 4 -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n Quot.sound,\n " thm "._native.decide.ax_1_1]\n")
+        "forbidden Lean axiom")
+      ;; 13. Clean first report followed by dirty wrapped second report -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext]\n"
+             hdr "propext,\n Lean.ofReduceBool]\n")
+        "Lean.ofReduceBool")
+      ;; 14. Unclosed '[' at EOF -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice\n")
+        "unclosed '['")
+      ;; 15. Unclosed '[' interrupted by next report -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n" noax "\n")
+        "unclosed '['")
+      ;; 16. Nested '[' on continuation line -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n [Quot.sound]]\n")
+        "nested '['")
+      ;; 17. Trailing garbage after ']' on final continuation line -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n Classical.choice,\n Quot.sound] extra\n")
+        "trailing text after ']'")
+      ;; 18. Exceeding 8-line continuation bound (9 continuation lines) -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n propext,\n propext,\n propext,\n propext,\n propext,\n propext,\n propext,\n propext,\n propext]\n")
+        "too many continuation lines")
+      ;; 19. Empty axiom list '[]' -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "]\n")
+        "empty axiom entry")
+      ;; 20. Trailing comma before ']' on continuation line -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n ]\n")
+        "empty axiom entry")
+      ;; 21. Missing comma across line break -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext\n Classical.choice]\n")
+        "missing comma")
+      ;; 22. Unanchored / indented report line -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat "  " hdr "propext]\n")
+        "malformed Lean axiom report")
+      ;; 23. Trailing text on 'does not depend on any axioms' -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat noax " extra\n")
+        "malformed Lean axiom report")
+      ;; 24. Orphan continuation line after valid closed report -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext]\n Lean.ofReduceBool]\n")
+        "malformed Lean axiom report")
+      ;; 25. Blank line inside wrapped continuation -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat hdr "propext,\n\n Quot.sound]\n")
+        "unclosed '['")
+      ;; 26. Missing '#print axioms' report for the target theorem -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        ""
+        "missing Lean #print axioms verification")
+      ;; 27. Primed theorem name ('foo'') with multi-line allowed axioms -> VERIFIED
+      (r15-ok-p alien bindir mock-out src
+        (cat "'AlienExtracted.helper_prime'' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n"
+             hdr "propext,\n Classical.choice,\n Quot.sound]\n"))
+      ;; 28. Primed theorem name ('foo'') with wrapped Lean.ofReduceBool -> REJECTED
+      (r15-rej-p alien bindir mock-out src
+        (cat "'AlienExtracted.helper_prime'' depends on axioms: [propext,\n Lean.ofReduceBool]\n"
+             hdr "propext]\n")
+        "Lean.ofReduceBool"))))
+
+;; Run the multi-line axiom-parser regression matrix inside a private temp directory and clean up.
+(def main () (!io !fs-ro !fs-rw !exec !try)
+  (let ((root (r15-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let* ((mk (sys-exec (list "mktemp" "-d" "--" "/tmp/neon_r15_cli_ax.XXXXXX") ""))
+             (work (r15-rstrip (nth 1 mk))))
+        (if (or (not (fx= (car mk) 0)) (fx= (len work) 0))
+          "MKTEMP-FAIL"
+          (let* ((bindir (cat work "/bin"))
+                 (fake-lean (cat bindir "/lean"))
+                 (mock-out (cat work "/mock_out.txt"))
+                 (src (cat work "/long_spec.aln"))
+                 (alien (cat root "/build/alien"))
+                 (res (xa-try
+                        (lambda ()
+                          (sys-mkdir bindir)
+                          (bytes-write-file
+                            (cat "#!/bin/sh\n"
+                                 "target='AlienExtracted.very_long_multiline_axiom_wrap_regression_contract_kernel_check_spec'\n"
+                                 "grep '^#print axioms AlienExtracted\\.' \"$1\" | while IFS= read -r ln; do\n"
+                                 "  nm=${ln#\\#print axioms }\n"
+                                 "  if [ \"$nm\" != \"$target\" ]; then\n"
+                                 "    printf \"'%s' does not depend on any axioms\\n\" \"$nm\"\n"
+                                 "  fi\n"
+                                 "done\n"
+                                 "cat \"$ALIEN_MOCK_LEAN_OUT\"\n"
+                                 "exit 0\n")
+                            fake-lean 448)
+                          (write-file src
+                            (cat "(def very-long-multiline-axiom-wrap-regression-contract-kernel-check ((x i64)) -> i64\n"
+                                 "  (requires (and (<= 0 x) (<= x 100)))\n"
+                                 "  (ensures (and (<= 1 result) (<= result 101)))\n"
+                                 "  (+ x 1))\n"))
+                          (r15-run-suite alien bindir mock-out src))))
+                 (_rm (sys-exec (list "/bin/rm" "-rf" "--" work) "")))
+            (if (eq (at res 0) 'ok)
+              (at res 1)
+              res)))))))

@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w9a_ffi_store_burst_test.aln -- W9A FFI store burst test:
+;;;   Verifies sb-pos optimizations across consecutive ffi-write-i64 calls with proven fixnum args.
+;;;   Checks disassembly (single sandbox load & zero fixnum tag checks), alien-ir-verify,
+;;;   x86-64 (O1, O2, GC64K), and AArch64 (O2 via qemu-aarch64).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- w9a-count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (< hit 0)
+      acc
+      (w9a-count-sub hay needle (+ hit (len needle)) (+ acc 1)))))
+
+;; Compile, run, and verify one target.
+(def- w9a-lane ((tmp str) (src str) (tgt str) (opt str) (extra (list str))
+                (prefix (list str))) -> bool (!exec !io !fs-ro)
+  (let* ((tag (if (null extra) "" "_gc64k"))
+         (bin (cat tmp "/w9a_" tgt "_" opt tag))
+         (compile (sh/exec-cmd (append (list "./build/alien" "--file" src opt "--target" tgt "--out-elf" bin) extra) ""))
+         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
+                (sh/exec-cmd (append prefix (list bin)) "")
+                (vec 1 "" "compile-fail")))
+         (ok (and (= (at run 0) 0) (s/contains (at run 1) "ok")))
+         (label (cat tgt "-linux " opt (if (null extra) "" " gc64k"))))
+    (print (cat "[" (if ok "PASS" "FAIL") "] " label))
+    ok))
+
+;; Verify x86-64 -O2 disassembly of burst(): <= 1 %gs:0x140 sandbox load and 0 test $0x7 tag checks.
+(def- w9a-check-disasm ((tmp str) (src str)) -> bool (!exec !io !fs-ro)
+  (let* ((obj (cat tmp "/w9a_burst.o"))
+         (c (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--out-obj" obj) ""))
+         (ok-c (= (at c 0) 0)))
+    (if (not ok-c)
+      (progn (print "[FAIL] disasm compile") nil)
+      (let* ((od (sh/exec-cmd (list "objdump" "-d" obj) ""))
+             (txt (at od 1))
+             (s0 (string-find txt "<xfn_1>:" 0))
+             (e0 (if (< s0 0) -1 (string-find txt "\n\n" (+ s0 8))))
+             (body (if (< s0 0) "" (sub txt s0 (- (if (< e0 0) (len txt) e0) s0))))
+             (sb-n (w9a-count-sub body "%gs:0x140" 0 0))
+             (t7-n (w9a-count-sub body "test   $0x7," 0 0))
+             (ok (and (= (at od 0) 0) (>= s0 0) (<= sb-n 1) (= t7-n 0))))
+        (print (cat "[" (if ok "PASS" "FAIL") "] x86-64 objdump burst (sb=" (str sb-n) " tag7=" (str t7-n) ")"))
+        ok))))
+
+;; Write the test source.
+(def- w9a-write-test ((path str)) (!io !fs)
+  (write-file path
+    (cat "(def burst ((p fixnum) (a fixnum) (b fixnum) (c fixnum) (d fixnum)) !ffi\n"
+         "  (ffi-write-i64 p 8 a)\n"
+         "  (ffi-write-i64 p 16 b)\n"
+         "  (ffi-write-i64 p 24 c)\n"
+         "  (ffi-write-i64 p 32 d)\n"
+         "  (ffi-read-u8 p 0))\n"
+         "(def main () (!ffi !io !try)\n"
+         "  (let* ((buf (ffi-alloc-buf 64))\n"
+         "         (_r0 (burst buf 1 2 3 4))\n         (r (burst buf 10 20 30 40))\n"
+         "         (a (ffi-read-i64 buf 8))\n"
+         "         (b (ffi-read-i64 buf 16))\n"
+         "         (c (ffi-read-i64 buf 24))\n"
+         "         (d (ffi-read-i64 buf 32))\n"
+         "         (trapped (eq (at (xa-try (lambda () (ffi-write-i64 0 8 1) t)) 0) 'err)))\n"
+         "    (if (and (= a 10) (= b 20) (= c 30) (= d 40) (fixnump r) trapped)\n"
+         "      (print \"ok\")\n"
+         "      (print \"FAIL\"))\n"
+         "    (ffi-free-buf buf 64)))\n"
+         "(main)\n")))
+
+;; Run alien-ir-verify.
+(def- w9a-ir-verify ((src str)) -> bool (!exec !io !fs-ro)
+  (if (sh/exec-p "./build/alien-ir-verify")
+    (let* ((vr (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+           (ok (= (at vr 0) 0)))
+      (print (cat "[" (if ok "PASS" "FAIL") "] alien-ir-verify"))
+      ok)
+    (progn (print "[SKIP] alien-ir-verify: not found") t)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec !ffi !fs !fs-ro)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] W9A burst test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w9a_burst_"))
+           (src (cat tmp "/w9a_burst_test.aln"))
+           (qemu (sh/which "qemu-aarch64")))
+      (w9a-write-test src)
+      (let* ((ok-iv (w9a-ir-verify src))
+             (ok-od (w9a-check-disasm tmp src))
+             (ok-o1 (w9a-lane tmp src "x86-64" "-O1" nil nil))
+             (ok-o2 (w9a-lane tmp src "x86-64" "-O2" nil nil))
+             (ok-gc (w9a-lane tmp src "x86-64" "-O2" (list "--gc-size" "65536") nil))
+             (ok-a64 (if (and (stringp qemu) (> (len qemu) 0))
+                       (w9a-lane tmp src "aarch64" "-O2" nil (list qemu))
+                       (progn (print "[SKIP] aarch64-linux: qemu-aarch64 not found") t)))
+             (all-ok (and ok-iv ok-od ok-o1 ok-o2 ok-gc ok-a64)))
+        (sh/rm-rf tmp)
+        (if all-ok
+          (progn (print "W9A store burst: all passed") 0)
+          (progn (print "W9A store burst: FAILED") 1))))))

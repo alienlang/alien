@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 merge review Core-H6: `xa-ref-lam-form-p` demanded a non-empty parameter list, so a 0-argument
+;; `(lambda () -> Port ...)` was never recognized as a refinable lambda and its refined RETURN was dropped.
+;; A null parameter list is now accepted and the return check is attached as on any other lambda.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def app0 ((f (fn () i64))) -> i64 (funcall f))
+(def main () -> (list any) !try
+  (list (app0 (lambda () -> Port 80))
+        (rt-msg (xa-try (lambda () (app0 (lambda () -> Port 70000)))))))

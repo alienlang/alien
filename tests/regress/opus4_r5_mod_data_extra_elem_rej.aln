@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A 3-element ADT field spec inside a module is rejected exactly as at top level (it used to be truncated).
+(module mm
+  (export A)
+  (data Foo (A (a i64 x) (b i64))))
+(import mm)
+
+;; Never reached: compilation must fail.
+(def main () (A 1 2))

@@ -1,0 +1,173 @@
+#!/usr/bin/env alien-run
+;;; Pinned, interleaved checksum and sketch comparison. Offline after dependencies are prepared.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+
+(struct Arm (name str) (argv (list str)) (xxh bool) (alien bool))
+(struct Opt (cpu str) (reps i64) (against str))
+
+;; Parse the three controlled benchmark inputs without treating unexpected arguments as defaults.
+(def- options ((args (list str)) (o Opt)) -> Opt
+  (cond
+    ((null args) o)
+    ((null (cdr args)) (error "expected --cpu N, --reps N, or --against DRIVER"))
+    ((equal (car args) "--cpu")
+     (if (numberp (s/parse-uint (cadr args))) (options (cddr args) (make-opt (cadr args) (opt-reps o) (opt-against o)))
+       (error "--cpu must name one logical CPU")))
+    ((equal (car args) "--reps")
+     (let ((n (s/parse-pos-int (cadr args))))
+       (if (and (numberp n) (fx>= n 3) (fx<= n 51))
+           (options (cddr args) (make-opt (opt-cpu o) n (opt-against o)))
+           (error "--reps must be 3..51"))))
+    ((equal (car args) "--against") (options (cddr args) (make-opt (opt-cpu o) (opt-reps o) (cadr args))))
+    (t (error "unknown hash/sketch option"))))
+
+;; Fail closed on a nonzero build or sample exit.
+(def- checked ((args (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat label ": " (at r 2))))))
+
+;; Use absolute tool paths so all child processes use the preflighted binaries.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/which name))) (if (null p) "" p)))
+
+;; Build the independent reference using the pinned header, without fetching dependencies.
+(def- build-c ((src str) (dir str) (cc str) (include-dir str)) -> Arm !exec
+  (let ((out (cat dir "/c")))
+    (checked (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" (cat "-I" include-dir)
+                   (cat src "/oracle.c") "-lcrypto" "-o" out) "C oracle build")
+    (make-arm "C" (list out) t nil)))
+
+;; Compile the locked Rust and Go baselines, or explicitly report a missing tool.
+(def- compiled ((kind str) (src str) (dir str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((go? (equal kind "Go")) (compiler (tool (if go? "go" "cargo"))) (out (cat dir "/" kind)))
+    (if (equal compiler "")
+        (progn (print (cat "[SKIP] " kind ": " (if go? "go" "cargo") " not found")) nil)
+        (progn
+          (if go?
+              (checked (list "/usr/bin/env" "GOFLAGS=" "GOPROXY=off" "GOTOOLCHAIN=local" "CGO_ENABLED=0"
+                             compiler "-C" (cat src "/go_ref") "build" "-p" "6" "-mod=readonly" "-o" out ".") "Go build")
+              (let ((target (cat dir "/rust")))
+                (checked (list compiler "build" "-j6" "--offline" "--locked" "--release" "--target-dir" target
+                               "--manifest-path" (cat src "/rust_ref/Cargo.toml")) "Rust build")))
+          (list (make-arm kind (list (if go? out (cat dir "/rust/release/hash-sketch-reference"))) t nil))))))
+
+;; Keep sketches and SHA available when an interpreted arm lacks its optional XXH package.
+(def- interpreted ((kind str) (src str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((node? (equal kind "Node")) (p (if node? "/usr/bin/node" "/usr/bin/python3")))
+    (if (not (sh/exec-p p)) (progn (print (cat "[SKIP] " kind ": " p " not found")) nil)
+        (let* ((cmd (if node?
+                        (list p "-e" "const p=require('node:path').resolve(process.env.HASH_SKETCH_NODE_MODULE||'node_modules/xxhash-wasm'); if(require(p+'/package.json').version!=='1.1.0')process.exit(1);require(p)")
+                        (list p "-c" "import xxhash; assert xxhash.VERSION == '3.5.0'")))
+               (good (fx= 0 (at (sh/exec-cmd cmd "") 0))))
+          (if (not good) (print (cat "[SKIP] " kind "/xxh32,xxh64: pinned package not found")) nil)
+          (list (make-arm kind (list p (cat src (if node? "/baseline.js" "/baseline.py"))) good nil))))))
+
+;; Hash-only comparisons exclude an arm whose optional package was not available.
+(def- eligible ((arms (list Arm)) (need-xxh bool)) -> (list Arm)
+  (cond ((null arms) nil)
+        ((and need-xxh (not (arm-xxh (car arms)))) (eligible (cdr arms) need-xxh))
+        (t (cons (car arms) (eligible (cdr arms) need-xxh)))))
+
+;; One worker runs at a time. Verification happens after its own kernel timer ends.
+(def- argv ((prefix (list str)) (a Arm) (work str) (input str) (output str)) -> (list str)
+  (append prefix (arm-argv a) (list work input output)))
+
+;; Check the whole binary payload, not a sampled signature or just the estimated cardinality.
+(def- sample ((prefix (list str)) (a Arm) (work str) (input str) (output str) (digest str)) -> i64 (!fs-ro !exec)
+  (let* ((name (cat (arm-name a) "/" work))
+         (ns (s/parse-pos-int (checked (argv prefix a work input output) name))))
+    (if (and (numberp ns) (equal (sha256 (read-file output)) digest)) ns
+      (error (cat name ": invalid timing or full SHA-256 mismatch")))))
+
+;; Build a round of checked timings before rotating the order of languages.
+(def- round ((arms (list Arm)) (prefix (list str)) (work str) (input str) (out str) (digest str)
+             (rows (map str (list i64)))) -> (map str (list i64)) (!fs-ro !exec)
+  (if (null arms) rows
+    (let* ((a (car arms)) (name (arm-name a)) (ns (sample prefix a work input out digest)))
+      (round (cdr arms) prefix work input out digest (put rows name (cons ns (get-or rows name nil)))))))
+
+;; Use the same number of samples for each arm and rotate the starting position per round.
+(def- rounds ((arms (list Arm)) (prefix (list str)) (work str) (input str) (out str) (digest str)
+              (n i64) (rows (map str (list i64)))) -> (map str (list i64)) (!fs-ro !exec)
+  (if (fx= n 0) rows
+    (rounds (append (cdr arms) (list (car arms))) prefix work input out digest (fx- n 1)
+      (round arms prefix work input out digest rows))))
+
+;; Parse the runtime's process-wide allocated-byte counter from a separate, untimed run.
+(def- alloc-stat ((words (list str))) -> i64
+  (cond ((null words) (error "Alien did not emit ALLOC_BYTES"))
+        ((s/starts-with (car words) "ALLOC_BYTES=") (s/parse-uint (sub (car words) 12 (len (car words)))))
+        (t (alloc-stat (cdr words)))))
+
+;; Print median kernel milliseconds, plus total Alien allocation including verification serialization.
+(def- rows ((arms (list Arm)) (prefix (list str)) (work str) (input str) (out str) (digest str)
+            (times (map str (list i64)))) -> i64 (!io !fs-ro !exec)
+  (if (null arms) 0
+    (let* ((a (car arms)) (name (arm-name a)) (ns (bench/median-i64 (get times name)))
+           (extra (if (arm-alien a)
+                      (let ((r (sh/exec-cmd (append (list "/usr/bin/env" "ALIEN_GC_STATS=1")
+                                                    (argv prefix a work input out)) "")))
+                        (if (and (fx= (at r 0) 0) (equal (sha256 (read-file out)) digest))
+                            (cat " ALLOC_BYTES=" (str (alloc-stat (s/split-ws (at r 2)))))
+                            (error "allocation sample failed")))
+                      "")))
+      (print (cat name " " (str (f64/ (f64 ns) 1000000.0)) " ms" extra))
+      (rows (cdr arms) prefix work input out digest times))))
+
+;; Warm each worker once and verify every result against the C reference before sampling.
+(def- workloads ((keys (list str)) (arms (list Arm)) (c Arm) (prefix (list str)) (dir str) (n i64)) -> i64 (!io !fs-ro !exec)
+  (if (null keys) 0
+    (let* ((w (car keys)) (input (cat dir "/10m")) (out (cat dir "/output"))
+           (as (eligible arms (s/starts-with w "xxh")))
+           (_ (checked (argv prefix c w input out) "reference preflight"))
+           (digest (sha256 (read-file out)))
+           (_ (print (cat "[RUN] " w " SHA-256=" (s/bytes-to-hex digest))))
+           (_ (round as prefix w input out digest (map)))
+           (times (rounds as prefix w input out digest n (map))))
+      (rows as prefix w input out digest times)
+      (workloads (cdr keys) arms c prefix dir n))))
+
+;; Prepare fixtures and arms before pinning each individual measurement to the chosen CPU.
+(def- execute ((o Opt) (src str) (root str) (dir str) (cc str) (include-dir str) (taskset str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((c (build-c src dir cc include-dir))
+         (p (checked (list (cat root "/build/alien-run") "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
+         (before
+           (cond
+             ((equal (opt-against o) "") nil)
+             ((sh/exec-p (opt-against o))
+              (list (make-arm "Alien before" (list (sh/abs-path (opt-against o))) t t)))
+             (t (error "--against must name an executable driver"))))
+         (as (append before (list (make-arm "Alien after" (list p) t t) c)
+                     (compiled "Rust" src dir) (compiled "Go" src dir) (interpreted "Node" src) (interpreted "Python" src)))
+         (prefix (list "/usr/bin/env" "GOMAXPROCS=1" taskset "-c" (opt-cpu o) "/usr/bin/timeout" "120"))
+         (_ (checked (list taskset "-c" (opt-cpu o) "/usr/bin/true") "CPU pin"))
+         (_ (checked (append (arm-argv c) (list "corpus" dir)) "fixture generation"))
+         (input (read-file (cat dir "/input"))))
+    (if (not (equal (s/bytes-to-hex (sha256 input)) "5258123e4c362f44c207e19b59890cee560d8e7a5e6d0527bb4462a272043600"))
+        (error "fixture SHA-256 mismatch")
+        (progn (write-file (cat dir "/10m") (cat input input input input input))
+               (print (cat "CPU " (opt-cpu o) "; " (str (opt-reps o)) " timed samples per arm"))
+               (workloads (list "xxh32" "xxh64" "sha256" "bloom" "cms" "hll") as c prefix dir (opt-reps o))))))
+
+;; Choose the first allowed logical CPU if the caller does not specify one.
+(def- default-cpu () -> str !fs-ro
+  (let* ((status (read-file "/proc/self/status")) (p (string-find status "Cpus_allowed_list:" 0))
+         (line (if (fx>= p 0) (car (s/split-lines (sub status p (len status)))) (error "CPU affinity not found")))
+         (allowed (s/trim (cadr (s/split-char line 58)))))
+    (car (s/split-char (car (s/split-char allowed 44)) 45))))
+
+;; Locate the benchmark sources and reject absent or changed reference dependencies before any timing.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src)))
+         (o (options (cdr (sys-argv)) (make-opt (default-cpu) 7 "")))
+         (inc (sh/getenv-or "HASH_SKETCH_XXHASH_DIR" "/usr/include")) (hdr (cat inc "/xxhash.h"))
+         (cc (tool "cc")) (taskset (tool "taskset")))
+    (cond
+      ((or (equal cc "") (equal taskset "") (not (sh/exec-p "/usr/bin/timeout")))
+       (print "[SKIP] hash_sketch: cc, taskset and timeout are required") 77)
+      ((not (sh/file-p hdr)) (print "[SKIP] hash_sketch: xxHash v0.8.3 header not found") 77)
+      ((not (equal (s/bytes-to-hex (sha256 (read-file hdr))) "17973c0dc49d9854ca26caa191f0e12f7a424b68858d9a78de3860d959d85e4b"))
+       (error "xxHash header is not the pinned upstream v0.8.3 copy"))
+      (t (sh/with-temp-dir "alien-hash-sketch" (lambda (dir) (execute o src root dir cc inc taskset)))))))

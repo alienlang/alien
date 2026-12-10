@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a defmacro, a dotted parameter list fails with the frontend diagnostic instead of an Expected pair crash.
+(defmacro twice (x) `(* 2 ,x))
+(def f (x . y) 1)
+(def main () (twice (f 1)))

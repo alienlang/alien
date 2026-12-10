@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Codegen parity: SIMD typed-vector reductions at every tail length 0..17, large logical/arithmetic
+;; immediates (bitmask and movz/movk ranges), and a frame with 24 values live across calls.
+(def op (s) (car (parse-lisp s)))
+
+;; Ascending list 1..n prepended to acc.
+(def iota (n acc) (if (= n 0) acc (iota (- n 1) (cons n acc))))
+
+;; Converts a list of integers to floats.
+(def map-f (xs acc) (if (null xs) (reverse acc) (map-f (cdr xs) (cons (f64 (car xs)) acc))))
+
+;; One row of reductions over vectors of length n built from 1..n.
+(def row (n)
+  (let* ((l (iota n nil)) (fs (map-f l nil)) (fv (f64-vec-from-list fs)) (iv (i32-vec-from-list l))
+         (lv (i64-vec-from-list l)) (sv (f32-vec-from-list fs)) (uv (u8-vec-from-list l)))
+    (list n (f64-vec-sum fv) (f64-vec-dot fv fv) (i32-vec-sum iv) (i32-vec-dot iv iv) (i64-vec-sum lv)
+          (f32-vec-sum sv) (f32-vec-dot sv sv) (u8-vec-sum uv) (u8-vec-find uv (mod n 256) 0)
+          (f64-vec-sum (f64-vec-add fv fv)) (f64-vec-sum (f64-vec-scale fv 0.5)) (f64-vec-sum (f64-vec-axpy 2.0 fv fv)))))
+
+;; Rows for lengths 0..n.
+(def rows (n acc) (if (< n 0) acc (rows (- n 1) (cons (row n) acc))))
+
+;; Large and patterned immediates on an opaque fixnum.
+(def imms (x)
+  (list (+ x 4095) (+ x 4096) (+ x 65535) (+ x 65536) (+ x 16777215) (+ x 4294967295) (+ x 4294967296)
+        (- x 281474976710655) (+ x 1152921504606846975) (* x 72057594037927936) (fxand x 4095) (fxand x 65280)
+        (fxand x 384307168202282325) (fxand x 1085102592571150095) (fxand x 71777214294589695)
+        (fxor x 4294967296) (fxor x 768614336404564650) (fxxor x 9007199254740993) (fxxor x -768614336404564651)
+        (fxshl x 60) (fxshr x 1) (= x 1152921504606846975) (< x -1152921504606846976) (fx+ x 1152921504606846975)))
+
+;; Identity used to force values live across calls.
+(def id (x) x)
+
+;; Twenty-four chained values all live until the final sum.
+(def many (a)
+  (let* ((b (id (+ a 1))) (c (id (+ b 1))) (d (id (+ c 1))) (e (id (+ d 1))) (f (id (+ e 1))) (g (id (+ f 1)))
+         (h (id (+ g 1))) (i (id (+ h 1))) (j (id (+ i 1))) (k (id (+ j 1))) (l (id (+ k 1))) (m (id (+ l 1)))
+         (n (id (+ m 1))) (o (id (+ n 1))) (p (id (+ o 1))) (q (id (+ p 1))) (r (id (+ q 1))) (s (id (+ r 1)))
+         (t1 (id (+ s 1))) (u (id (+ t1 1))) (v (id (+ u 1))) (w (id (+ v 1))) (x (id (+ w 1))) (y (id (+ x 1))))
+    (list a y (+ a b c d e f g h i j k l m n o p q r s t1 u v w x y))))
+
+;; Entry point.
+(def main ()
+  (list (rows 17 nil) (imms (op "0")) (imms (op "1")) (imms (op "-1")) (imms (op "123456789"))
+        (many 1) (many 1152921504606846970)))

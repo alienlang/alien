@@ -1,0 +1,405 @@
+;;; tests/web/slice_w_dev_reload_test.aln -- Slice W Part 3 unit + live TCP integration suite
+;;; Run with:
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/slice_w_dev_reload_test.aln --run main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/slice_w_dev_reload_test.aln --run main
+;;;   ALIEN_ACR_SIM_SEED=12345 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/slice_w_dev_reload_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import web.types :as wt)
+(import web.mw :as mw)
+(import web.static_bundle :as sb)
+(import web.ws :as ws)
+(import web.dev_reload :as dr)
+
+;; Fail loudly with label if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Lookup a response header by lowercase name.
+(def- resp-hdr-get ((resp wt/WebResp) (key str)) -> (? str)
+  (resp-hdr-loop (wt/webresp-headers resp) (wt/ascii-lower key)))
+
+;; Scan response header list case-insensitively for lk.
+(def- resp-hdr-loop ((hs (list (pair str str))) (lk str)) -> (? str)
+  (cond
+    ((null hs) nil)
+    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+    (t (resp-hdr-loop (cdr hs) lk))))
+
+;; Build a minimal synthetic GET WebReq for pure middleware and static bundle tests.
+(def- mk-req ((meth str) (path str) (hdrs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "127.0.0.1:8080" hdrs (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+
+;; Build a synthetic ReqEnv with optional CSP nonce.
+(def- mk-env ((nonce str)) -> wt/ReqEnv
+  (wt/make-reqenv 1700000000 1700000000000 nonce nil "" ""))
+
+;; ---------------------------------------------------------------------------
+;; 1. Profile A CSP Tests (web.mw)
+;; ---------------------------------------------------------------------------
+
+;; Verify default CSP is unchanged when allow-wasm-eval=nil and emits Profile A when allow-wasm-eval=t.
+(def- test-profile-a-csp () -> bool
+  (let* ((nonce "AbCdEfGhIjKlMnOpQrStUvWx")
+         (base-h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+         (h-orig (funcall (mw/mw-security-headers nil) base-h))
+         (h-off (funcall (mw/mw-csp-header-wasm nil nil) base-h))
+         (h-on (funcall (mw/mw-csp-header-wasm nil t) base-h))
+         (h-dev (funcall (mw/mw-security-headers-opt nil (mw/wasm-csp-cfg 8081)) base-h))
+         (req (mk-req "GET" "/" nil))
+         (env-n (mk-env nonce))
+         (env-0 (mk-env ""))
+         (csp-orig-n (resp-hdr-get (funcall h-orig req env-n) "content-security-policy"))
+         (csp-off-n (resp-hdr-get (funcall h-off req env-n) "content-security-policy"))
+         (csp-orig-0 (resp-hdr-get (funcall h-orig req env-0) "content-security-policy"))
+         (csp-off-0 (resp-hdr-get (funcall h-off req env-0) "content-security-policy"))
+         (csp-on-n (resp-hdr-get (funcall h-on req env-n) "content-security-policy"))
+         (csp-on-0 (resp-hdr-get (funcall h-on req env-0) "content-security-policy"))
+         (csp-dev-n (resp-hdr-get (funcall h-dev req env-n) "content-security-policy"))
+         (nosniff (resp-hdr-get (funcall h-on req env-n) "x-content-type-options"))
+         (s-on-n (if (null csp-on-n) "" csp-on-n))
+         (s-on-0 (if (null csp-on-0) "" csp-on-0))
+         (s-dev-n (if (null csp-dev-n) "" csp-dev-n)))
+    (and
+      (chk "csp-default-nonce-unchanged" (and (not (null csp-orig-n)) (equal csp-orig-n csp-off-n)))
+      (chk "csp-default-nononce-unchanged" (and (not (null csp-orig-0)) (equal csp-orig-0 csp-off-0)))
+      (chk "csp-default-no-wasm-eval" (fx< (string-find (if (null csp-off-n) "" csp-off-n) "wasm-unsafe-eval" 0) 0))
+      (chk "csp-wasm-nonce-has-wasm-unsafe-eval" (fx>= (string-find s-on-n "'wasm-unsafe-eval'" 0) 0))
+      (chk "csp-wasm-nonce-has-strict-dynamic" (fx>= (string-find s-on-n (cat "'nonce-" nonce "' 'strict-dynamic' 'wasm-unsafe-eval'") 0) 0))
+      (chk "csp-wasm-no-unsafe-eval" (fx< (string-find s-on-n "'unsafe-eval'" 0) 0))
+      (chk "csp-wasm-no-unsafe-inline" (fx< (string-find s-on-n "'unsafe-inline'" 0) 0))
+      (chk "csp-wasm-frame-ancestors-none" (fx>= (string-find s-on-n "frame-ancestors 'none'" 0) 0))
+      (chk "csp-wasm-nononce-self" (fx>= (string-find s-on-0 "script-src 'self' 'wasm-unsafe-eval'" 0) 0))
+      (chk "csp-wasm-dev-ws-connect" (fx>= (string-find s-dev-n "ws://127.0.0.1:8081 ws://localhost:8081 ws://[::1]:8081" 0) 0))
+      (chk "csp-wasm-nosniff" (equal nosniff "nosniff")))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Verified Static Bundle Tests (web.static_bundle)
+;; ---------------------------------------------------------------------------
+
+;; Unwrap Result StaticBundle or fail loudly.
+(def- ok-bundle ((r (res/Result sb/StaticBundle str))) -> sb/StaticBundle
+  (match r
+    ((res/Ok b) b)
+    ((res/Err e) (error (cat "bundle build error: " e)))))
+
+;; Build a representative AlienPic static bundle for testing.
+(def- build-test-bundle () -> sb/StaticBundle
+  (let* ((b0 (ok-bundle (sb/static-bundle-with-sw-scope (sb/static-bundle-empty) "/")))
+         (b1 (ok-bundle (sb/static-bundle-add-asset b0 "/srv/dist" "/index.html" "<!doctype html><title>AlienPic</title>" "\"idx-1\"" t)))
+         (b2 (ok-bundle (sb/static-bundle-add-asset b1 "/srv/dist" "/manifest.webmanifest" "{\"name\":\"AlienPic\"}" "\"mf-1\"" nil)))
+         (b3 (ok-bundle (sb/static-bundle-add-asset b2 "/srv/dist" "/sw.js" "self.addEventListener('fetch',()=>{});" "\"sw-1\"" nil)))
+         (b4 (ok-bundle (sb/static-bundle-add-asset b3 "/srv/dist" "/__sw_state.json" "{}" "\"st-1\"" nil)))
+         (b5 (ok-bundle (sb/static-bundle-add-asset b4 "/srv/dist" "/v/abcdef012345/alien_touch_vm.wasm" "wasm-bytes" "\"wasm-1\"" nil)))
+         (b6 (ok-bundle (sb/static-bundle-add-asset b5 "/srv/dist" "/v/abcdef012345/am_web_host.mjs" "export const x=1;" "\"mjs-1\"" nil)))
+         (b7 (ok-bundle (sb/static-bundle-add-asset b6 "/srv/dist" "/v/abcdef012345/alienpic.ambc" "AMBC-bytes" "\"ambc-1\"" nil)))
+         (b8 (ok-bundle (sb/static-bundle-add-asset b7 "/srv/dist" "/v/abcdef012345/photo_0.png" "PNG" "\"png-1\"" nil))))
+    b8))
+
+;; Verify MIME types, raw SVG rejection, traversal rejection, ETag/304, sw.js no-cache, and Profile A CSP.
+(def- test-static-bundle () -> bool
+  (let* ((b (build-test-bundle))
+         (env (mk-env "AbCdEfGhIjKlMnOpQrStUvWx"))
+         (svg-rej (sb/static-bundle-add-asset b "/srv/dist" "/logo.svg" "<svg/>" "\"s1\"" t))
+         (trav-reg (sb/static-bundle-add-asset b "/srv/dist" "/../secret.wasm" "x" "\"t1\"" nil))
+         (r-root (sb/static-bundle-handle-req b (mk-req "GET" "/" nil) env))
+         (r-wasm (sb/static-bundle-handle-req b (mk-req "GET" "/v/abcdef012345/alien_touch_vm.wasm" nil) env))
+         (r-mjs (sb/static-bundle-handle-req b (mk-req "GET" "/v/abcdef012345/am_web_host.mjs" nil) env))
+         (r-mf (sb/static-bundle-handle-req b (mk-req "GET" "/manifest.webmanifest" nil) env))
+         (r-ambc (sb/static-bundle-handle-req b (mk-req "GET" "/v/abcdef012345/alienpic.ambc" nil) env))
+         (r-sw (sb/static-bundle-handle-req b (mk-req "GET" "/sw.js" nil) env))
+         (r-st (sb/static-bundle-handle-req b (mk-req "GET" "/__sw_state.json" nil) env))
+         (r-304 (sb/static-bundle-handle-req b (mk-req "GET" "/v/abcdef012345/alien_touch_vm.wasm" (list (cons "if-none-match" "\"wasm-1\""))) env))
+         (r-304-w (sb/static-bundle-handle-req b (mk-req "GET" "/sw.js" (list (cons "if-none-match" "W/\"sw-1\""))) env))
+         (r-trav (sb/static-bundle-handle-req b (mk-req "GET" "/../etc/passwd" nil) env))
+         (r-405 (sb/static-bundle-handle-req b (mk-req "POST" "/sw.js" nil) env))
+         (root-csp (resp-hdr-get r-root "content-security-policy"))
+         (wasm-csp (resp-hdr-get r-wasm "content-security-policy")))
+    (and
+      (chk "sb-reject-raw-svg" (match svg-rej ((res/Err _) t) (_ nil)))
+      (chk "sb-reject-traversal-register" (match trav-reg ((res/Err _) t) (_ nil)))
+      (chk "sb-root-serves-html" (and (fx= (wt/webresp-status r-root) 200)
+                                      (equal (resp-hdr-get r-root "content-type") "text/html; charset=utf-8")
+                                      (match (wt/validate-resp-headers r-root) ((res/Ok _) t) (_ nil))))
+      (chk "sb-root-csp-self-no-strict-dynamic"
+           (and (not (null root-csp))
+                (fx>= (string-find root-csp "script-src 'self' 'wasm-unsafe-eval'" 0) 0)
+                (fx< (string-find root-csp "'strict-dynamic'" 0) 0)
+                (fx< (string-find root-csp "'nonce-" 0) 0)))
+      (chk "sb-wasm-mime-immutable" (and (equal (resp-hdr-get r-wasm "content-type") "application/wasm")
+                                         (equal (resp-hdr-get r-wasm "cache-control") "public, max-age=31536000, immutable")
+                                         (equal (resp-hdr-get r-wasm "x-content-type-options") "nosniff")
+                                         (equal (resp-hdr-get r-wasm "etag") "\"wasm-1\"")))
+      (chk "sb-mjs-mime" (equal (resp-hdr-get r-mjs "content-type") "text/javascript; charset=utf-8"))
+      (chk "sb-webmanifest-mime" (and (equal (resp-hdr-get r-mf "content-type") "application/manifest+json")
+                                      (equal (resp-hdr-get r-mf "cache-control") "no-cache")))
+      (chk "sb-ambc-mime" (equal (resp-hdr-get r-ambc "content-type") "application/octet-stream"))
+      (chk "sb-sw-no-cache-and-scope" (and (equal (resp-hdr-get r-sw "content-type") "text/javascript; charset=utf-8")
+                                           (equal (resp-hdr-get r-sw "cache-control") "no-cache")
+                                           (equal (resp-hdr-get r-sw "service-worker-allowed") "/")))
+      (chk "sb-sw-state-no-cache" (equal (resp-hdr-get r-st "cache-control") "no-cache"))
+      (chk "sb-etag-304-empty" (and (fx= (wt/webresp-status r-304) 304)
+                                    (match (wt/webresp-body r-304) ((wt/RespEmpty) t) (_ nil))
+                                    (equal (resp-hdr-get r-304 "x-content-type-options") "nosniff")))
+      (chk "sb-weak-etag-304" (fx= (wt/webresp-status r-304-w) 304))
+      (chk "sb-traversal-400" (and (fx= (wt/webresp-status r-trav) 400)
+                                   (equal (resp-hdr-get r-trav "x-content-type-options") "nosniff")))
+      (chk "sb-method-405" (and (fx= (wt/webresp-status r-405) 405)
+                                (equal (resp-hdr-get r-405 "allow") "GET, HEAD")))
+      (chk "sb-profile-a-csp" (and (not (null wasm-csp))
+                                   (fx>= (string-find wasm-csp "'wasm-unsafe-eval'" 0) 0)
+                                   (fx< (string-find wasm-csp "'unsafe-eval'" 0) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Live TCP Dev Reload Server Helpers & Tests (web.dev_reload)
+;; ---------------------------------------------------------------------------
+
+;; Write all bytes of data to fd within timeout-ms.
+(def- tcp-write-all ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let* ((chunk (if (fx= off 0) data (sub data off n)))
+           (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
+      (if (or (null w) (fx<= w 0))
+        nil
+        (tcp-write-all fd data (fx+ off w) n timeout-ms)))))
+
+;; Read HTTP response head ending in "\r\n\r\n" from fd, returning (cons head extra-bytes).
+(def- read-http-head ((fd i64) (buf str) (dl-ns i64)) -> (res/Result (pair str str) str) !io
+  (let ((hit (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
+    (if (fx>= hit 0)
+      (res/Ok (cons (sub buf 0 (fx+ hit 4)) (sub buf (fx+ hit 4) (len buf))))
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (res/Err "timeout reading HTTP head")
+          (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              (res/Err "eof reading HTTP head")
+              (read-http-head fd (cat buf chunk) dl-ns))))))))
+
+;; Read one unmasked server-to-client RFC 6455 frame from fd+buf, returning (cons frame remaining-buf).
+(def- read-ws-frame ((fd i64) (buf str) (dl-ns i64)) -> (res/Result (pair ws/WsFrameData str) str) !io
+  (match (ws/ws-decode-frame buf nil 65536)
+    ((ws/WsFrame f consumed)
+     (res/Ok (cons f (sub buf consumed (len buf)))))
+    ((ws/WsErr code msg)
+     (res/Err (cat "ws decode err " (str code) ": " msg)))
+    ((ws/WsNeedMore _)
+     (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+       (if (fx<= rem-ms 0)
+         (res/Err "timeout reading ws frame")
+         (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
+           (if (or (null chunk) (fx= (len chunk) 0))
+             (res/Err "eof reading ws frame")
+             (read-ws-frame fd (cat buf chunk) dl-ns))))))))
+
+;; Send raw HTTP request on loopback port and return status line + headers.
+(def- raw-probe ((port i64) (req-wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (tcp-write-all fd req-wire 0 (len req-wire) 2000))
+             (r (read-http-head fd "" (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (_c (net/acr-tcp-close fd)))
+        (match r ((res/Ok p) (car p)) ((res/Err _) ""))))))
+
+;; Build a raw HTTP/1.1 WebSocket upgrade request with configurable path, host, origin, and subproto.
+(def- build-ws-req ((path str) (host str) (origin str) (subproto str)) -> str
+  (cat "GET " path " HTTP/1.1\r\n"
+       "Host: " host "\r\n"
+       "Upgrade: websocket\r\n"
+       "Connection: Upgrade\r\n"
+       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+       "Sec-WebSocket-Version: 13\r\n"
+       (if (fx> (len origin) 0) (cat "Origin: " origin "\r\n") "")
+       (if (fx> (len subproto) 0) (cat "Sec-WebSocket-Protocol: " subproto "\r\n") "")
+       "\r\n"))
+
+;; Connect a valid alien-dev-v1 client to 127.0.0.1:port, returning (tuple fd resp-head extra).
+(def- connect-valid-client ((port i64)) -> (tuple i64 str str) !io
+  (let* ((ps (str port))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      (error "FAIL: connect-valid-client tcp connect")
+      (let ((wire (build-ws-req "/__alien_dev/ws" (cat "127.0.0.1:" ps) (cat "http://127.0.0.1:" ps) "alien-dev-v1")))
+        (if (not (tcp-write-all fd wire 0 (len wire) 2000))
+          (error "FAIL: connect-valid-client write")
+          (match (read-http-head fd "" (fx+ (net/acr-monotonic-ns) 2000000000))
+            ((res/Err e) (net/acr-tcp-close fd) (error (cat "FAIL: connect-valid-client head: " e)))
+            ((res/Ok ph) (vec fd (car ph) (cdr ph)))))))))
+
+;; Read a binary frame from fd+buf and verify exact rev and ambc payload; returns remaining buf.
+(def- expect-bin-rev ((label str) (fd i64) (buf str) (want-rev i64) (want-ambc str)) -> str !io
+  (match (read-ws-frame fd buf (fx+ (net/acr-monotonic-ns) 2000000000))
+    ((res/Err e) (error (cat "FAIL: " label " read: " e)))
+    ((res/Ok fr)
+     (let* ((f (car fr))
+            (rest (cdr fr))
+            (op (ws/wsframedata-opcode f))
+            (pl (ws/wsframedata-payload f)))
+       (if (not (fx= op (ws/WS-OP-BIN)))
+         (error (cat "FAIL: " label " expected binary opcode 2, got " (str op)))
+         (match (dr/dev-reload-decode-payload pl)
+           ((res/Err e) (error (cat "FAIL: " label " decode: " e)))
+           ((res/Ok rv)
+            (if (and (fx= (car rv) want-rev) (equal (cdr rv) want-ambc))
+              rest
+              (error (cat "FAIL: " label " payload mismatch"))))))))))
+
+;; Extract 16-bit big-endian WebSocket Close status code from frame payload.
+(def- close-code-of ((f ws/WsFrameData)) -> i64
+  (let ((pl (ws/wsframedata-payload f)))
+    (if (fx< (len pl) 2) 0 (fxor (fxshl (byte pl 0) 8) (byte pl 1)))))
+
+;; Test rejected upgrade requests (negative port, missing/wrong subproto, evil Origin/Host, unknown path).
+(def- test-dev-reload-rejections ((port i64)) -> bool (!io !fs-ro !actors)
+  (let* ((ps (str port))
+         (good-host (cat "127.0.0.1:" ps))
+         (good-orig (cat "http://127.0.0.1:" ps))
+         (neg-port (dr/dev-reload-start -8080 "alienpic"))
+         (r-no-sp (raw-probe port (build-ws-req "/__alien_dev/ws" good-host good-orig "")))
+         (r-bad-sp (raw-probe port (build-ws-req "/__alien_dev/ws" good-host good-orig "chat")))
+         (r-evil-orig (raw-probe port (build-ws-req "/__alien_dev/ws" good-host "https://evil.example" "alien-dev-v1")))
+         (r-no-orig (raw-probe port (build-ws-req "/__alien_dev/ws" good-host "" "alien-dev-v1")))
+         (r-evil-host (raw-probe port (build-ws-req "/__alien_dev/ws" "evil.example" good-orig "alien-dev-v1")))
+         (r-bad-path (raw-probe port (build-ws-req "/other" good-host good-orig "alien-dev-v1"))))
+    (and
+      (chk "dr-reject-neg-port" (match neg-port ((res/Err _) t) (_ nil)))
+      (chk "dr-reject-missing-subproto" (fx>= (string-find r-no-sp "400" 0) 0))
+      (chk "dr-reject-wrong-subproto" (fx>= (string-find r-bad-sp "400" 0) 0))
+      (chk "dr-reject-evil-origin" (fx>= (string-find r-evil-orig "403" 0) 0))
+      (chk "dr-reject-missing-origin" (fx>= (string-find r-no-orig "403" 0) 0))
+      (chk "dr-reject-evil-host" (fx>= (string-find r-evil-host "403" 0) 0))
+      (chk "dr-reject-bad-path" (fx>= (string-find r-bad-path "404" 0) 0)))))
+
+;; Repeat string s n times via a list accumulator.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Connect a client, drain hello + initial snapshot, send wire, and assert Close with want-code.
+(def- expect-client-close-code ((label str) (port i64) (wire str) (want-code i64)) -> bool !io
+  (let* ((c (connect-valid-client port))
+         (fd (at c 0))
+         (b0 (at c 2))
+         (b1 (match (read-ws-frame fd b0 (fx+ (net/acr-monotonic-ns) 2000000000))
+               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: " label " hello: " e)))))
+         (b2 (match (read-ws-frame fd b1 (fx+ (net/acr-monotonic-ns) 2000000000))
+               ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: " label " snap: " e)))))
+         (_w (tcp-write-all fd wire 0 (len wire) 2000))
+         (cf (read-ws-frame fd b2 (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (net/acr-tcp-close fd)
+    (match cf
+      ((res/Err e) (chk (cat label ": " e) nil))
+      ((res/Ok fr)
+       (let ((f (car fr)))
+         (and (chk (cat label "-is-close") (fx= (ws/wsframedata-opcode f) (ws/WS-OP-CLOSE)))
+              (chk (cat label "-code") (fx= (close-code-of f) want-code))))))))
+
+;; Test > 1,024 cumulative raw frame bytes (171 x 6-byte empty masked Pong = 1,026 raw bytes) -> Close 1009,
+;; and client application text/binary data frames -> Close 1008.
+(def- test-dev-reload-rx-cap ((port i64)) -> bool !io
+  (let* ((empty-pong (match (ws/ws-encode-masked-frame t (ws/WS-OP-PONG) "1234" "") ((res/Ok s) s) (_ "")))
+         (flood-wire (repeat-str empty-pong 171 nil))
+         (txt-frame (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "1234" "hi") ((res/Ok s) s) (_ "")))
+         (bin-frame (match (ws/ws-encode-masked-frame t (ws/WS-OP-BIN) "5678" "hi") ((res/Ok s) s) (_ ""))))
+    (and
+      (expect-client-close-code "dr-raw-cap-1009" port flood-wire 1009)
+      (expect-client-close-code "dr-client-text-1008" port txt-frame 1008)
+      (expect-client-close-code "dr-client-bin-1008" port bin-frame 1008))))
+
+;; Poll until hub client count reaches want, or fail after retries.
+(def- wait-client-count ((srv dr/DevReloadServer) (want i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx= (dr/dev-reload-client-count srv) want) t)
+    ((fx<= tries 0) nil)
+    (t
+     (progn
+       (recv-match ((:after 10) nil))
+       (wait-client-count srv want (fx- tries 1))))))
+
+;; End-to-end live TCP test for dev_reload.aln (handshake, atomic snapshot, monotonic rev 2/3, 1 KiB cap, clean stop + immediate rebind).
+(def- test-dev-reload-live () -> bool (!io !fs-ro !actors)
+  (let ((ambc1 (cat "AMBC" (bytes-byte 1) "init-v1"))
+        (ambc2 (cat "AMBC" (bytes-byte 2) "reload-v2"))
+        (ambc3 (cat "AMBC" (bytes-byte 3) "reload-v3")))
+    (match (dr/dev-reload-start-with 0 "alienpic" 1 ambc1)
+      ((res/Err e) (chk (cat "dr-start: " e) nil))
+      ((res/Ok srv)
+       (let* ((port (dr/dev-reload-port srv))
+              (sid (dr/dev-reload-session-id srv))
+              (rej-ok (test-dev-reload-rejections port))
+              ;; Client 1 connects: verify 101 + Sec-WebSocket-Protocol: alien-dev-v1 + atomic hello + rev 1 snapshot.
+              (c1 (connect-valid-client port))
+              (fd1 (at c1 0))
+              (h1 (at c1 1))
+              (b1a (at c1 2))
+              (c1-101-ok (and (fx>= (string-find h1 "101 Switching Protocols" 0) 0)
+                              (fx>= (string-find h1 "Sec-WebSocket-Protocol: alien-dev-v1" 0) 0)
+                              (fx>= (string-find h1 "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" 0) 0)))
+              (hello1 (match (read-ws-frame fd1 b1a (fx+ (net/acr-monotonic-ns) 2000000000))
+                        ((res/Ok fr) fr) ((res/Err e) (error (cat "FAIL: c1 hello: " e)))))
+              (hello1-txt (ws/wsframedata-payload (car hello1)))
+              (hello1-ok (and (fx= (ws/wsframedata-opcode (car hello1)) (ws/WS-OP-TEXT))
+                              (fx>= (string-find hello1-txt "\"type\":\"hello\"" 0) 0)
+                              (fx>= (string-find hello1-txt "\"protocol\":\"alien-dev-v1\"" 0) 0)
+                              (fx>= (string-find hello1-txt sid 0) 0)
+                              (fx>= (string-find hello1-txt "\"rev\":1" 0) 0)))
+              (b1b (expect-bin-rev "c1-init-rev1" fd1 (cdr hello1) 1 ambc1))
+              ;; Client 2 connects: verify atomic snapshot at rev 1.
+              (c2 (connect-valid-client port))
+              (fd2 (at c2 0))
+              (b2a (match (read-ws-frame fd2 (at c2 2) (fx+ (net/acr-monotonic-ns) 2000000000))
+                     ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: c2 hello: " e)))))
+              (b2b (expect-bin-rev "c2-init-rev1" fd2 b2a 1 ambc1))
+              (cnt2-ok (wait-client-count srv 2 50))
+              ;; Publish rev 2 and rev 3 -> verify exact monotonic binary frames on BOTH clients.
+              (p2 (dr/dev-reload-publish srv ambc2))
+              (p3 (dr/dev-reload-publish srv ambc3))
+              (b1c (expect-bin-rev "c1-rev2" fd1 b1b 2 ambc2))
+              (b1d (expect-bin-rev "c1-rev3" fd1 b1c 3 ambc3))
+              (b2c (expect-bin-rev "c2-rev2" fd2 b2b 2 ambc2))
+              (b2d (expect-bin-rev "c2-rev3" fd2 b2c 3 ambc3))
+              ;; Test > 1 KiB cumulative raw client frame cap (1009) & client data frame rejection (1008).
+              (cap-ok (test-dev-reload-rx-cap port))
+              ;; Clean stop -> clients receive Close 1000 and listener closes synchronously before return.
+              (_st (dr/dev-reload-stop srv))
+              (cls1 (read-ws-frame fd1 b1d (fx+ (net/acr-monotonic-ns) 2000000000)))
+              (cls2 (read-ws-frame fd2 b2d (fx+ (net/acr-monotonic-ns) 2000000000)))
+              (_c1 (net/acr-tcp-close fd1))
+              (_c2 (net/acr-tcp-close fd2))
+              (stop-c1-ok (match cls1
+                            ((res/Ok fr) (and (fx= (ws/wsframedata-opcode (car fr)) (ws/WS-OP-CLOSE))
+                                              (fx= (close-code-of (car fr)) 1000)))
+                            ((res/Err _) nil)))
+              (stop-c2-ok (match cls2
+                            ((res/Ok fr) (and (fx= (ws/wsframedata-opcode (car fr)) (ws/WS-OP-CLOSE))
+                                              (fx= (close-code-of (car fr)) 1000)))
+                            ((res/Err _) nil)))
+              ;; Immediate rebind on the exact same port verifies synchronous acceptor close (no EADDRINUSE)
+              ;; and fresh CSPRNG 128-bit hex sessionId.
+              (rebind-ok (match (dr/dev-reload-start port "alienpic")
+                           ((res/Err _) nil)
+                           ((res/Ok srv2)
+                            (let ((sid2 (dr/dev-reload-session-id srv2)))
+                              (dr/dev-reload-stop srv2)
+                              (and (fx= (len sid2) 32) (not (equal sid sid2))))))))
+         (and rej-ok
+              (chk "dr-sid-csprng-32hex" (fx= (len sid) 32))
+              (chk "dr-101-subproto-echo" c1-101-ok)
+              (chk "dr-hello-session-rev1" hello1-ok)
+              (chk "dr-two-clients-registered" cnt2-ok)
+              (chk "dr-publish-rev2-rev3" (and (fx= (car p2) 2) (fx= (cdr p2) 2)
+                                               (fx= (car p3) 3) (fx= (cdr p3) 2)))
+              cap-ok
+              (chk "dr-stop-close-1000-c1" stop-c1-ok)
+              (chk "dr-stop-close-1000-c2" stop-c2-ok)
+              (chk "dr-immediate-rebind-fresh-sid" rebind-ok)))))))
+
+;; Run all Slice W Part 3 unit and live TCP integration tests.
+(def main () -> i64 (!io !fs-ro !actors)
+  (and (test-profile-a-csp)
+       (test-static-bundle)
+       (test-dev-reload-live))
+  (print "slice_w_dev_reload_test: ALL PASS")
+  0)

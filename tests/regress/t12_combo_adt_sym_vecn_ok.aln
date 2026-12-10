@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 integration: an ADT whose variant carries both a refined field invariant (`NonNeg`) and a closed
+;; singleton symbol union (`Kind`), destructured by `match` and dispatched by an exhaustive `case` with no
+;; catch-all arm, while the same generic reads a length-indexed `(f64-vec N)` whose length parameter is shared
+;; with a second vector argument. The `case` runs behind the `Kind`-annotated `at-lane`; since Wave-T14 the ADT
+;; `match` binder `k` is itself typed `Kind`, so `pickv-direct` runs the same exhaustive `case` on it directly.
+(type NonNeg (i64 n (>= n 0)))
+(type Kind (or 'head 'tail))
+(data Sel (At (i NonNeg) (k Kind)) (Whole))
+(def (at-lane N) ((k Kind) (i NonNeg) (v (f64-vec N)) (w (f64-vec N))) -> f64
+  (case k
+    ((head) (f64+ (f64-vec-ref v 0) (f64-vec-ref w 0)))
+    ((tail) (f64+ (f64-vec-ref v i) (f64-vec-ref w i)))))
+(def (pickv N) ((s Sel) (v (f64-vec N)) (w (f64-vec N))) -> f64
+  (match s
+    ((At i k) (at-lane k i v w))
+    (Whole (f64+ (f64-vec-sum v) (f64-vec-sum w)))))
+(def (pickv-direct N) ((s Sel) (v (f64-vec N))) -> f64
+  (match s
+    ((At i k) (case k ((head) (f64-vec-ref v 0)) ((tail) (f64-vec-ref v i))))
+    (Whole (f64-vec-sum v))))
+(def main () -> (list f64)
+  (let ((v (f64-vec-from-list (list 1.0 2.0 3.0)))
+        (w (f64-vec-from-list (list 10.0 20.0 30.0))))
+    (list (pickv (At 2 'tail) v w) (pickv (At 0 'head) v w) (pickv (Whole) v w)
+          (pickv-direct (At 2 'tail) v) (pickv-direct (At 1 'head) v) (pickv-direct (Whole) w))))

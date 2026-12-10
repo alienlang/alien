@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Soundness: one-way only: plain `(pair sym any)` must NEVER narrow into `(pair (or 'ok 'err) any)`.
+(def bad ((p (pair sym i64))) -> (pair (or 'ok 'err) i64) p)
+(def main () -> i64 0)

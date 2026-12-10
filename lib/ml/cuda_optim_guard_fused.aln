@@ -1,0 +1,1011 @@
+;;; lib/ml/cuda_optim_guard_fused.aln -- Fused guarded optimizer step PTX kernels and plan lines.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Collapses a device-side NaN/Inf guarded optimizer step (the
+;;; GRAD_FINITE_CHECK / ADAMW_STEP_GUARDED / ROWWISE_ADAGRAD_GUARDED / GRAD_GUARD_STEP_ADVANCE chain of
+;;; lib/ml/optim_guard.aln) into two zero-spill sm_80+ PTX launches:
+;;;   * ogf-check-ptx: multi-tensor finite check over up to 4 gradients (f32, bf16, f16, or an f32 gradient
+;;;     also checked for overflow under its bf16 / f16 rounding, the fused cast check) with 128-bit loads.
+;;;     Blocks OR a private accumulator; the last block to finish (ticket counter) publishes the verdict
+;;;     flag, counts applied / skipped steps and advances the AdamW step state {t, b1^t, b2^t} on an applied
+;;;     step, so no separate check-per-tensor / GUARD_ADVANCE launch and no host join is needed.
+;;;   * ogf-update-ptx: guarded AdamW on a dense tensor (blocks [0, A)) and guarded rowwise Adagrad on a
+;;;     sparse table (blocks [A, A+S), one warp per row) in ONE launch, f32 or bf16 parameters, 8 elements
+;;;     per thread through 128-bit loads / stores, scalar tails, bias correction read from the device step
+;;;     state. The table gradient may be the bf16 rounding of the dense f32 gradient (fused cast).
+;;; Arithmetic matches the CR11 guard kernels (one IEEE round per op: mul.rn / add.rn / div.rn / sqrt.rn,
+;;; no FMA). Every bound comes from the runtime slice lengths (no out-of-range access for any shape), a
+;;; malformed flag / counter / state tensor fails closed (flag 2, no update), and no branch is .uni.
+;;;
+;;; Plan contract (ogf-plan-lines): pre lines produce the gradients, then one GRAD_GUARD_STEP_ADVANCE tick,
+;;; the check launch(es) and the update launch(es). Tensors a launch updates in place are resident handles
+;;; (h:N) passed as read slices: the runtime refuses to CUDA-Graph-capture KERNEL_LAUNCH ops that declare
+;;; caller-tensor writes, and the tick (an in-place guard op) keeps the plan classified as mutating caller
+;;; tensors (conservative async fencing, poison instead of an eager rerun after a failed replay).
+;;; Tick handshake: the runtime's pre-capture warm-up executes KERNEL_LAUNCH ops but runs guard ops dry, so
+;;; the tick (GRAD_GUARD_STEP_ADVANCE on the always-zero ctr[0] and the f64[3] tick tensor) advances tick[0]
+;;; only on a real run. The check runs only when tick[0] differs from the checked tick ctr[6] (and records
+;;; it), the update only when ctr[6] == tick[0] != the consumed tick ctr[7] (its last block records it). A
+;;; warm-up or any replay without a new tick therefore never applies a step twice.
+;;; Counters ctr (i32[8], all zero initially): {0, check ticket, applied, skipped, accumulator, update ticket,
+;;; checked tick, consumed tick}.
+;;; One flag / ctr / tick set serves one optimizer step whose launches run in order on one stream; reset ctr
+;;; and tick together (ogf-ctr-init, ogf-state-init). The first run of each plan variant captures its graph
+;;; (one-time host joins); every later replay is join-free.
+
+(module ml.cuda_optim_guard_fused
+  (import ml.bin_codec :as bc)
+  (export OgfDense make-ogfdense ogfdense-p ogfdense-param ogfdense-grad ogfdense-m ogfdense-v ogfdense-pdt
+          ogfdense-gdt ogfdense-n
+          OgfSparse make-ogfsparse ogfsparse-p ogfsparse-weight ogfsparse-grad ogfsparse-sum ogfsparse-rows
+          ogfsparse-dim ogfsparse-wdt ogfsparse-gdt
+          OgfHyper make-ogfhyper ogfhyper-p ogfhyper-lr ogfhyper-b1 ogfhyper-b2 ogfhyper-eps ogfhyper-wd
+          ogfhyper-glr ogfhyper-gwd ogfhyper-geps
+          OgfGuard make-ogfguard ogfguard-p ogfguard-flag ogfguard-state ogfguard-ctr ogfguard-inv
+          OgfKernel make-ogfkernel ogfkernel-p ogfkernel-name ogfkernel-ptx ogfkernel-threads
+          OgfSpec make-ogfspec ogfspec-p ogfspec-guard ogfspec-hyper ogfspec-dense ogfspec-sparse
+          OgfPlan make-ogfplan ogfplan-p ogfplan-lines ogfplan-status-reg ogfplan-n-launches
+          ogf-threads ogf-check-kind-ok-p ogf-param-dt-ok-p ogf-grad-dt-ok-p ogf-sparse-gdt-ok-p
+          ogf-ptx-module ogf-f32-hex ogf-bra-uni-count
+          ogf-check-name ogf-check-ptx ogf-update-name ogf-update-ptx
+          ogf-spec-ok ogf-spec-kernels ogf-plan-lines ogf-ctr-init ogf-state-init)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Specification
+  ;; ---------------------------------------------------------------------------
+
+  ;; One AdamW tensor: operand refs of param / grad / first / second moment, param+moment dtype pdt
+  ;; ('f32 / 'bf16), grad dtype gdt ('f32 / 'bf16 / 'f16) and element count n.
+  (struct OgfDense (param str) (grad str) (m str) (v str) (pdt sym) (gdt sym) (n i64))
+
+  ;; One rowwise-Adagrad table [rows, dim]: weight / grad / per-row f32 accumulator refs, weight dtype wdt
+  ;; ('f32 / 'bf16) and grad dtype gdt ('f32 / 'bf16, or 'cast: the bf16 rounding of the paired dense f32
+  ;; grad, whose ref grad must name).
+  (struct OgfSparse (weight str) (grad str) (sum str) (rows i64) (dim i64) (wdt sym) (gdt sym))
+
+  ;; AdamW lr / beta1 / beta2 / eps / weight decay and Adagrad lr / weight decay / eps.
+  (struct OgfHyper (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (glr f64) (gwd f64) (geps f64))
+
+  ;; Guard tensors: i32[1] verdict flag (0 applied, 1 skipped, 2 malformed guard tensors), f64[3] AdamW step
+  ;; state, i32[8] counters (ogf-ctr-init), f64[3] tick (ogf-state-init) and an optional f32[1] gradient
+  ;; unscale factor (inv "" = none).
+  (struct OgfGuard (flag str) (state str) (ctr str) (tick str) (inv str))
+
+  ;; One PTX kernel to load: entry name, module text and CTA thread count.
+  (struct OgfKernel (name str) (ptx str) (threads i64))
+
+  ;; A fused guarded step: guard tensors, hyperparameters, AdamW tensors and Adagrad tables.
+  (struct OgfSpec (guard OgfGuard) (hyper OgfHyper) (dense (list OgfDense)) (sparse (list OgfSparse)))
+
+  ;; Compiled plan lines, the register of the final update launch (a u32[1] launch status) and the number
+  ;; of KERNEL_LAUNCH lines.
+  (struct OgfPlan (lines (list str)) (status-reg i64) (n-launches i64))
+
+  ;; CTA size of every fused kernel (8 warps).
+  (def ogf-threads () -> i64 256)
+
+  ;; True for a gradient kind of the finite check.
+  (def ogf-check-kind-ok-p ((k sym)) -> bool
+    (or (eq k 'f32) (eq k 'bf16) (eq k 'f16) (eq k 'f32-bf16) (eq k 'f32-f16)))
+
+  ;; True for a supported parameter / moment / table dtype.
+  (def ogf-param-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16)))
+
+  ;; True for a supported dense gradient dtype.
+  (def ogf-grad-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True for a supported table gradient dtype ('cast = bf16 rounding of the paired dense f32 grad).
+  (def ogf-sparse-gdt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'cast)))
+
+  ;; Initial i32[8] counters {0, check ticket, applied, skipped, accumulator, update ticket, checked tick,
+  ;; consumed tick}: all zero.
+  (def ogf-ctr-init () -> (list i64)
+    (list 0 0 0 0 0 0 0 0))
+
+  ;; Initial f64[3] AdamW step state {t = 0, beta1^0, beta2^0} (also the initial tick).
+  (def ogf-state-init () -> (list f64)
+    (list 0.0 1.0 1.0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX emission helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats one indented PTX instruction line.
+  (def- ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Flattens a list of line lists in order.
+  (def- cat-lines ((xs (list (list str)))) -> (list str)
+    (cat-acc (reverse xs) nil))
+
+  ;; Tail accumulator for cat-lines.
+  (def- cat-acc ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (cat-acc (cdr xs) (append (car xs) acc))))
+
+  ;; Concatenates (gen i) for i in [0, n).
+  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+    (cat-lines (for-acc 0 n gen nil)))
+
+  ;; Tail loop for for-n.
+  (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list (list str))
+    (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
+
+  ;; Register name %<pfx><i>.
+  (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; f32 register %f<base + j>.
+  (def- fr ((base i64) (j i64)) -> str (rg "f" (fx+ base j)))
+
+  ;; Joins entry line lists into a complete sm_80 PTX 7.1 module string.
+  (def ogf-ptx-module ((entries (list (list str)))) -> str
+    (cat (string-join (append (list ".version 7.1" ".target sm_80" ".address_size 64" "") (cat-lines entries)) "\n")
+         "\n"))
+
+  ;; Lowercase hex digit of a nibble.
+  (def- hex-digit ((v i64)) -> str
+    (sub "0123456789abcdef" v (fx+ v 1)))
+
+  ;; Eight-digit hex of the low 32 bits of u (tail loop over nibbles, most significant first).
+  (def- hex8 ((u i64) (i i64) (acc str)) -> str
+    (if (fx>= i 8) acc (hex8 u (fx+ i 1) (cat acc (hex-digit (fxand (fxshr u (fx- 28 (fx* 4 i))) 15))))))
+
+  ;; Exact KERNEL_LAUNCH f32 literal (0x + IEEE bits) of x rounded to nearest-even f32, as a C (float) cast.
+  (def ogf-f32-hex ((x f64)) -> str
+    (cat "0x" (hex8 (bc/f32-to-bits x) 0 "")))
+
+  ;; Counts occurrences of "bra.uni" in a PTX text (the fused kernels emit none).
+  (def ogf-bra-uni-count ((ptx str)) -> i64
+    (count-from ptx "bra.uni" 0 0))
+
+  ;; Tail loop of ogf-bra-uni-count.
+  (def- count-from ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (fx< i 0) acc (count-from hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; Declares slice (ptr + len) and scalar PTX params from (kind . name) pairs (kind 'u32 / 'f32 / 'f64 /
+  ;; anything else = slice).
+  (def- decl-params ((ps (list any))) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cons (cond
+                ((eq k 'u32) (cat ".param .u32 p_" n))
+                ((eq k 'f32) (cat ".param .f32 p_" n))
+                ((eq k 'f64) (cat ".param .f64 p_" n))
+                (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
+              (decl-params (cdr ps))))))
+
+  ;; Entry header with register files and (for the check kernel) the per-warp verdict array.
+  (def- head ((name str) (params (list any)) (smem bool)) -> (list str)
+    (append
+      (list (cat ".visible .entry " name "(" (string-join (decl-params params) ", ") ")")
+            (cat ".maxntid " (str (ogf-threads)) ", 1, 1")
+            "{"
+            "  .reg .pred %p<32>;"
+            "  .reg .b16 %hs<4>;"
+            "  .reg .b32 %r<64>;"
+            "  .reg .b32 %w<8>;"
+            "  .reg .b64 %rd<64>;"
+            "  .reg .f32 %f<128>;"
+            "  .reg .f64 %fd<12>;")
+      (if smem (list "  .shared .align 16 .b32 ogf_wbad[8];") nil)))
+
+  ;; Loads a slice param pointer (global) and its element count.
+  (def- ld-slice ((name str) (preg str) (lreg str)) -> (list str)
+    (list (ins (cat "ld.param.u64 " preg ", [p_" name "]"))
+          (ins (cat "ld.param.u64 " lreg ", [p_" name "_len]"))
+          (ins (cat "cvta.to.global.u64 " preg ", " preg))))
+
+  ;; Global thread index (%rd40) and grid-wide stride (%rd41) of a 1-D launch. Any non-256 CTA or multi-row / multi-plane
+  ;; grid (gridDim.y != 1 or gridDim.z != 1) traps before the first global access (fail closed: ticket counters count
+  ;; gridDim.x blocks only, and both kernels index 8 warps per CTA).
+  (def- gtid-lines () -> (list str)
+    (list (ins "mov.u32 %r40, %ctaid.x") (ins "mov.u32 %r41, %ntid.x") (ins "mov.u32 %r42, %tid.x")
+          (ins "mov.u32 %r43, %nctaid.x") (ins (cat "setp.ne.u32 %p31, %r41, " (str (ogf-threads))))
+          (ins "mov.u32 %r1, %nctaid.y") (ins "setp.ne.u32 %p30, %r1, 1") (ins "or.pred %p31, %p31, %p30")
+          (ins "mov.u32 %r1, %nctaid.z") (ins "setp.ne.u32 %p30, %r1, 1") (ins "or.pred %p31, %p31, %p30")
+          (ins "@%p31 trap")
+          (ins "mul.wide.u32 %rd40, %r40, %r41") (ins "cvt.u64.u32 %rd42, %r42") (ins "add.u64 %rd40, %rd40, %rd42")
+          (ins "mul.wide.u32 %rd41, %r43, %r41")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: fused multi-tensor finite check + guard bookkeeping
+  ;; ---------------------------------------------------------------------------
+
+  ;; One-letter kind tag used in kernel names (unambiguous when concatenated).
+  (def- kind-tag ((k sym)) -> str
+    (cond ((eq k 'f32-bf16) "c") ((eq k 'f32-f16) "d") ((eq k 'bf16) "b") ((eq k 'f16) "h") (t "f")))
+
+  ;; Entry name of ogf-check-ptx (book = publishes the verdict; state = also advances the AdamW state).
+  (def ogf-check-name ((kinds (list sym)) (book bool) (state bool)) -> str
+    (cat "alien_ogf_check_" (string-join (map-list kind-tag kinds) "") (if book "_k" "") (if state "s" "")))
+
+  ;; Maps f over a list.
+  (def- map-list ((f (fn (sym) str)) (xs (list sym))) -> (list str)
+    (map-acc f xs nil))
+
+  ;; Tail loop of map-list.
+  (def- map-acc ((f (fn (sym) str)) (xs (list sym)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-acc f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Non-finite threshold on |bits|: 32-bit words for f32 kinds, 16-bit halves for bf16 / f16.
+  (def- kind-thr ((k sym)) -> str
+    (cond ((eq k 'f32-bf16) "0x7F7F8000") ((eq k 'f32-f16) "0x477FF000") ((eq k 'bf16) "0x00007F80")
+          ((eq k 'f16) "0x00007C00") (t "0x7F800000")))
+
+  ;; True for the kinds checked per 32-bit f32 element.
+  (def- word32-kind-p ((k sym)) -> bool
+    (or (eq k 'f32) (eq k 'f32-bf16) (eq k 'f32-f16)))
+
+  ;; ORs (|w| >= thr) of one f32 word into %r9.
+  (def- nf32 ((w str) (thr str)) -> (list str)
+    (list (ins (cat "and.b32 %r5, " w ", 0x7FFFFFFF")) (ins (cat "setp.ge.u32 %p2, %r5, " thr))
+          (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6")))
+
+  ;; ORs the non-finite test of both 16-bit halves of word w into %r9.
+  (def- nf16 ((w str) (thr str)) -> (list str)
+    (list (ins (cat "and.b32 %r5, " w ", 0x7FFF")) (ins (cat "setp.ge.u32 %p2, %r5, " thr))
+          (ins (cat "shr.b32 %r7, " w ", 16")) (ins "and.b32 %r7, %r7, 0x7FFF") (ins (cat "setp.ge.u32 %p3, %r7, " thr))
+          (ins "or.pred %p2, %p2, %p3") (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6")))
+
+  ;; 128-bit grid-stride word loop over nvec (%rd3) 16-byte vectors of %rd1, then scalar tail words up to
+  ;; nwords (%rd2); test emits the per-word check.
+  (def- word-loops ((lb str) (test (fn (str) (list str)))) -> (list str)
+    (cat-lines
+      (list (list (ins "mov.u64 %rd4, %rd40") (cat lb "_V:") (ins "setp.ge.u64 %p1, %rd4, %rd3") (ins (cat "@%p1 bra " lb "_VE"))
+                  (ins "shl.b64 %rd5, %rd4, 4") (ins "add.u64 %rd5, %rd1, %rd5")
+                  (ins "ld.global.nc.v4.u32 {%r1, %r2, %r3, %r4}, [%rd5]"))
+            (funcall test "%r1") (funcall test "%r2") (funcall test "%r3") (funcall test "%r4")
+            (list (ins "add.u64 %rd4, %rd4, %rd41") (ins (cat "bra " lb "_V")) (cat lb "_VE:")
+                  (ins "shl.b64 %rd4, %rd3, 2") (ins "add.u64 %rd4, %rd4, %rd40")
+                  (cat lb "_T:") (ins "setp.ge.u64 %p1, %rd4, %rd2") (ins (cat "@%p1 bra " lb "_TE"))
+                  (ins "shl.b64 %rd5, %rd4, 2") (ins "add.u64 %rd5, %rd1, %rd5") (ins "ld.global.nc.u32 %r1, [%rd5]"))
+            (funcall test "%r1")
+            (list (ins "add.u64 %rd4, %rd4, %rd41") (ins (cat "bra " lb "_T")) (cat lb "_TE:")))))
+
+  ;; A base that is not 16-byte aligned checks every word through the scalar tail loop (nvec = 0).
+  (def- vec-align-guard () -> (list str)
+    (list (ins "and.b64 %rd6, %rd1, 15") (ins "setp.ne.u64 %p4, %rd6, 0") (ins "@%p4 mov.u64 %rd3, 0")))
+
+  ;; Check code of tensor i: an f32 kind checks len words; a 16-bit kind checks len/2 words plus the odd
+  ;; last half (thread 0) so the 4-byte allocation padding is never read as data. A 2-byte-aligned 16-bit base
+  ;; (an element-aligned caller view) has its first half checked by thread 0 and the rest from the next 4-byte
+  ;; boundary; an odd base (never element-aligned) fails closed as non-finite without a load.
+  (def- check-tensor ((i i64) (k sym)) -> (list str)
+    (let* ((lb (cat "LC" (str i))) (thr (kind-thr k)) (nm (cat "g" (str i))))
+      (if (word32-kind-p k)
+        (append (ld-slice nm "%rd1" "%rd2") (list (ins "shr.u64 %rd3, %rd2, 2")) (vec-align-guard)
+                (word-loops lb (lambda ((w str)) -> (list str) (nf32 w thr))))
+        (append (ld-slice nm "%rd1" "%rd8") (peel16 thr) (list (ins "shr.u64 %rd2, %rd8, 1") (ins "shr.u64 %rd3, %rd2, 2"))
+                (vec-align-guard)
+                (list (ins "and.b64 %rd6, %rd1, 3") (ins "setp.ne.u64 %p4, %rd6, 0") (ins "setp.ne.u64 %p5, %rd8, 0")
+                      (ins "and.pred %p4, %p4, %p5") (ins "and.b64 %rd6, %rd1, 1") (ins "setp.ne.u64 %p5, %rd6, 0")
+                      (ins "or.pred %p4, %p4, %p5") (ins "selp.u32 %r6, 1, 0, %p4") (ins "or.b32 %r9, %r9, %r6")
+                      (ins "@%p4 mov.u64 %rd2, 0") (ins "@%p4 mov.u64 %rd8, 0"))
+                (word-loops lb (lambda ((w str)) -> (list str) (nf16 w thr)))
+                (list (ins "and.b64 %rd6, %rd8, 1") (ins "setp.ne.u64 %p4, %rd6, 0") (ins "setp.eq.u64 %p5, %rd40, 0")
+                      (ins "and.pred %p4, %p4, %p5") (ins (cat "@!%p4 bra " lb "_O"))
+                      (ins "shl.b64 %rd5, %rd2, 2") (ins "add.u64 %rd5, %rd1, %rd5") (ins "ld.global.nc.b16 %hs1, [%rd5]")
+                      (ins "cvt.u32.u16 %r1, %hs1") (ins "and.b32 %r5, %r1, 0x7FFF") (ins (cat "setp.ge.u32 %p2, %r5, " thr))
+                      (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6") (cat lb "_O:"))))))
+
+  ;; Peels the first half of a 16-bit tensor (base %rd1, length %rd8) whose base is 2 mod 4: global thread 0 ORs its
+  ;; non-finite test (threshold thr) into %r9, then the base advances by one element and the length shrinks by one.
+  (def- peel16 ((thr str)) -> (list str)
+    (list (ins "and.b64 %rd6, %rd1, 3") (ins "setp.eq.u64 %p4, %rd6, 2") (ins "setp.ne.u64 %p5, %rd8, 0") (ins "and.pred %p4, %p4, %p5")
+          (ins "setp.eq.u64 %p5, %rd40, 0") (ins "and.pred %p5, %p5, %p4") (ins "mov.u32 %r1, 0") (ins "@%p5 ld.global.nc.b16 %hs1, [%rd1]")
+          (ins "@%p5 cvt.u32.u16 %r1, %hs1") (ins "and.b32 %r5, %r1, 0x7FFF") (ins (cat "setp.ge.u32 %p2, %r5, " thr))
+          (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6") (ins "@%p4 add.u64 %rd1, %rd1, 2") (ins "@%p4 sub.u64 %rd8, %rd8, 1")))
+
+  ;; Tensor check code for every kind, numbered from i.
+  (def- check-all ((kinds (list sym)) (i i64) (acc (list (list str)))) -> (list str)
+    (if (null kinds) (cat-lines (reverse acc)) (check-all (cdr kinds) (fx+ i 1) (cons (check-tensor i (car kinds)) acc))))
+
+  ;; Ordered params of ogf-check-ptx: g0.. (read), flag (i32), ctr (i32[4]), [state (f64[3]), b1, b2].
+  (def- check-params ((n i64) (state bool)) -> (list any)
+    (append (check-gparams 0 n nil) (list (cons 'r "flag") (cons 'r "ctr") (cons 'r "tick"))
+            (if state (list (cons 'r "st") (cons 'f64 "b1") (cons 'f64 "b2")) nil)))
+
+  ;; Gradient slice params g0 .. g(n-1).
+  (def- check-gparams ((i i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (check-gparams (fx+ i 1) n (cons (cons 'r (cat "g" (str i))) acc))))
+
+  ;; Config guard: a flag shorter than 1, counters shorter than 8 or a state shorter than 3 elements make
+  ;; global thread 0 publish flag = 2 (when the flag exists) so the update launch no-ops; all threads return.
+  ;; An untickled step (tick[0] == checked tick ctr[6]: a warm-up or a replay without a new tick) returns
+  ;; untouched; %r11 holds the low 32 bits of tick[0].
+  (def- check-guard ((state bool)) -> (list str)
+    (append (ld-slice "flag" "%rd20" "%rd21") (ld-slice "ctr" "%rd22" "%rd23") (ld-slice "tick" "%rd26" "%rd27")
+            (list (ins "setp.lt.u64 %p10, %rd21, 1") (ins "setp.lt.u64 %p11, %rd23, 8") (ins "or.pred %p10, %p10, %p11")
+                  (ins "setp.lt.u64 %p11, %rd27, 1") (ins "or.pred %p10, %p10, %p11"))
+            (if state
+              (append (ld-slice "st" "%rd24" "%rd25") (list (ins "setp.lt.u64 %p11, %rd25, 3") (ins "or.pred %p10, %p10, %p11")))
+              nil)
+            (list (ins "@!%p10 bra LC_OK") (ins "setp.eq.u64 %p11, %rd40, 0") (ins "setp.ge.u64 %p12, %rd21, 1")
+                  (ins "and.pred %p11, %p11, %p12") (ins "@%p11 st.global.u32 [%rd20], 2") (ins "bra LC_DONE") "LC_OK:"
+                  (ins "ld.global.f64 %fd8, [%rd26]") (ins "cvt.rzi.u64.f64 %rd28, %fd8") (ins "cvt.u32.u64 %r11, %rd28")
+                  (ins "ld.global.u32 %r10, [%rd22+24]") (ins "setp.eq.u32 %p13, %r10, %r11") (ins "@%p13 bra LC_DONE"))))
+
+  ;; Block reduction of %r9 into thread 0's %r30 through per-warp votes in shared memory.
+  (def- check-block-reduce () -> (list str)
+    (list (ins "setp.ne.u32 %p5, %r9, 0") (ins "vote.sync.any.pred %p6, %p5, 0xffffffff")
+          (ins "and.b32 %r21, %r42, 31") (ins "shr.u32 %r22, %r42, 5") (ins "setp.eq.u32 %p7, %r21, 0")
+          (ins "selp.u32 %r23, 1, 0, %p6") (ins "mov.u64 %rd30, ogf_wbad") (ins "mul.wide.u32 %rd31, %r22, 4")
+          (ins "add.u64 %rd31, %rd30, %rd31") (ins "@%p7 st.shared.u32 [%rd31], %r23") (ins "bar.sync 0")
+          (ins "setp.ne.u32 %p8, %r42, 0") (ins "@%p8 bra LC_DONE")
+          (ins "ld.shared.v4.u32 {%r24, %r25, %r26, %r27}, [%rd30]") (ins "or.b32 %r30, %r24, %r25")
+          (ins "or.b32 %r30, %r30, %r26") (ins "or.b32 %r30, %r30, %r27")
+          (ins "ld.shared.v4.u32 {%r24, %r25, %r26, %r27}, [%rd30+16]") (ins "or.b32 %r30, %r30, %r24")
+          (ins "or.b32 %r30, %r30, %r25") (ins "or.b32 %r30, %r30, %r26") (ins "or.b32 %r30, %r30, %r27")
+          (ins "setp.ne.u32 %p9, %r30, 0") (ins "@%p9 red.global.or.b32 [%rd22+16], 1")))
+
+  ;; Last-block bookkeeping (thread 0): ticket, verdict, applied / skipped counters, state advance, then
+  ;; (after a fence) the checked tick ctr[6] = %r11 (verdict published for this tick).
+  (def- check-book ((state bool)) -> (list str)
+    (append
+      (list (ins "membar.gl") (ins "atom.global.add.u32 %r31, [%rd22+4], 1") (ins "sub.u32 %r32, %r43, 1")
+            (ins "setp.ne.u32 %p10, %r31, %r32") (ins "@%p10 bra LC_DONE") (ins "membar.gl")
+            (ins "atom.global.exch.b32 %r33, [%rd22+16], 0") (ins "st.global.u32 [%rd22+4], 0")
+            (ins "setp.ne.u32 %p11, %r33, 0") (ins "selp.u32 %r34, 1, 0, %p11") (ins "st.global.u32 [%rd20], %r34")
+            (ins "@%p11 bra LC_SKIP") (ins "ld.global.u32 %r35, [%rd22+8]") (ins "add.u32 %r35, %r35, 1")
+            (ins "st.global.u32 [%rd22+8], %r35"))
+      (if state
+        (list (ins "ld.param.f64 %fd4, [p_b1]") (ins "ld.param.f64 %fd5, [p_b2]")
+              (ins "ld.global.f64 %fd1, [%rd24]") (ins "ld.global.f64 %fd2, [%rd24+8]") (ins "ld.global.f64 %fd3, [%rd24+16]")
+              (ins "add.rn.f64 %fd1, %fd1, 0d3FF0000000000000") (ins "mul.rn.f64 %fd2, %fd2, %fd4")
+              (ins "mul.rn.f64 %fd3, %fd3, %fd5") (ins "st.global.f64 [%rd24], %fd1") (ins "st.global.f64 [%rd24+8], %fd2")
+              (ins "st.global.f64 [%rd24+16], %fd3"))
+        nil)
+      (list (ins "bra LC_PUB") "LC_SKIP:" (ins "ld.global.u32 %r35, [%rd22+12]") (ins "add.u32 %r35, %r35, 1")
+            (ins "st.global.u32 [%rd22+12], %r35") "LC_PUB:" (ins "membar.gl") (ins "st.global.u32 [%rd22+24], %r11"))))
+
+  ;; Fails closed on an invalid check configuration.
+  (def- check-kinds! ((who str) (kinds (list sym))) -> bool
+    (cond
+      ((or (null kinds) (fx> (length kinds) 4)) (error (cat who ": 1..4 gradient tensors per check launch")))
+      ((not (all-kinds-ok kinds)) (error (cat who ": unsupported gradient kind")))
+      (t t)))
+
+  ;; True when every kind is supported.
+  (def- all-kinds-ok ((ks (list sym))) -> bool
+    (cond ((null ks) t) ((ogf-check-kind-ok-p (car ks)) (all-kinds-ok (cdr ks))) (t nil)))
+
+  ;; PTX entry of the fused finite check over kinds (1..4 tensors); book publishes the verdict and
+  ;; counters (the last check launch of a step), state additionally advances the AdamW step state.
+  (def ogf-check-ptx ((kinds (list sym)) (book bool) (state bool)) -> (list str)
+    (check-kinds! "ogf-check-ptx" kinds)
+    (if (and state (not book)) (error "ogf-check-ptx: the state advance needs the bookkeeping variant") nil)
+    (let ((name (ogf-check-name kinds book state)))
+      (cat-lines
+        (list (head name (check-params (length kinds) state) t)
+              (gtid-lines) (check-guard state) (list (ins "mov.u32 %r9, 0"))
+              (check-all kinds 0 nil) (check-block-reduce)
+              (if book (check-book state) nil)
+              (list "LC_DONE:" (ins "ret") "}" "")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: fused guarded AdamW (dense) + rowwise Adagrad (sparse) update
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte shift (log2 element size) of a dtype.
+  (def- esh ((dt sym)) -> i64 (if (eq dt 'f32) 2 1))
+
+  ;; Loads 8 elements of 16-byte-aligned chunk c (%rd regs) of base into %f<dst..dst+7>; addr receives the
+  ;; chunk address. dt 'cast loads f32 and rounds each value to bf16.
+  (def- ld8 ((dt sym) (nc bool) (base str) (c str) (addr str) (dst i64)) -> (list str)
+    (let ((ld (if nc "ld.global.nc" "ld.global")))
+      (cond
+        ((or (eq dt 'f32) (eq dt 'cast))
+         (append (list (ins (cat "shl.b64 " addr ", " c ", 5")) (ins (cat "add.u64 " addr ", " addr ", " base))
+                       (ins (cat ld ".v4.f32 {" (fr dst 0) ", " (fr dst 1) ", " (fr dst 2) ", " (fr dst 3) "}, [" addr "]"))
+                       (ins (cat ld ".v4.f32 {" (fr dst 4) ", " (fr dst 5) ", " (fr dst 6) ", " (fr dst 7) "}, [" addr "+16]")))
+                 (if (eq dt 'cast) (for-n 4 (lambda ((j i64)) -> (list str) (round-pair-bf16 dst j))) nil)))
+        (t (append (list (ins (cat "shl.b64 " addr ", " c ", 4")) (ins (cat "add.u64 " addr ", " addr ", " base))
+                         (ins (cat ld ".v4.b32 {%w0, %w1, %w2, %w3}, [" addr "]")))
+                   (for-n 4 (lambda ((j i64)) -> (list str) (unpack-word dt dst j))))))))
+
+  ;; Rounds f32 pair (dst+2j, dst+2j+1) to bf16 in place (cvt.rn.bf16x2 then widen).
+  (def- round-pair-bf16 ((dst i64) (j i64)) -> (list str)
+    (append (list (ins (cat "cvt.rn.bf16x2.f32 %w" (str j) ", " (fr dst (fx+ (fx* 2 j) 1)) ", " (fr dst (fx* 2 j)))))
+            (unpack-word 'bf16 dst j)))
+
+  ;; Widens 16-bit halves of %w<j> into %f<dst+2j> (low) and %f<dst+2j+1> (high).
+  (def- unpack-word ((dt sym) (dst i64) (j i64)) -> (list str)
+    (let ((w (rg "w" j)) (lo (fr dst (fx* 2 j))) (hi (fr dst (fx+ (fx* 2 j) 1))))
+      (if (eq dt 'bf16)
+        (list (ins (cat "shl.b32 %r50, " w ", 16")) (ins (cat "mov.b32 " lo ", %r50"))
+              (ins (cat "and.b32 %r51, " w ", 0xFFFF0000")) (ins (cat "mov.b32 " hi ", %r51")))
+        (list (ins (cat "mov.b32 {%hs0, %hs1}, " w)) (ins (cat "cvt.f32.f16 " lo ", %hs0")) (ins (cat "cvt.f32.f16 " hi ", %hs1"))))))
+
+  ;; Stores %f<src..src+7> into the chunk at addr (dt 'f32 / 'bf16, round to nearest even).
+  (def- st8 ((dt sym) (addr str) (src i64)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ins (cat "st.global.v4.f32 [" addr "], {" (fr src 0) ", " (fr src 1) ", " (fr src 2) ", " (fr src 3) "}"))
+            (ins (cat "st.global.v4.f32 [" addr "+16], {" (fr src 4) ", " (fr src 5) ", " (fr src 6) ", " (fr src 7) "}")))
+      (append (for-n 4 (lambda ((j i64)) -> (list str)
+                         (list (ins (cat "cvt.rn.bf16x2.f32 %w" (str j) ", " (fr src (fx+ (fx* 2 j) 1)) ", " (fr src (fx* 2 j)))))))
+              (list (ins (cat "st.global.v4.b32 [" addr "], {%w0, %w1, %w2, %w3}"))))))
+
+  ;; Loads element i (u64 reg) of base into f32 register dst; addr receives the element address.
+  (def- ld1 ((dt sym) (nc bool) (base str) (i str) (addr str) (dst str)) -> (list str)
+    (let ((ld (if nc "ld.global.nc" "ld.global")))
+      (append (list (ins (cat "shl.b64 " addr ", " i ", " (str (if (eq dt 'cast) 2 (esh dt)))))
+                    (ins (cat "add.u64 " addr ", " addr ", " base)))
+              (cond
+                ((eq dt 'f32) (list (ins (cat ld ".f32 " dst ", [" addr "]"))))
+                ((eq dt 'cast) (list (ins (cat ld ".f32 " dst ", [" addr "]")) (ins (cat "cvt.rn.bf16.f32 %hs2, " dst))
+                                     (ins "cvt.u32.u16 %r50, %hs2") (ins "shl.b32 %r50, %r50, 16") (ins (cat "mov.b32 " dst ", %r50"))))
+                ((eq dt 'bf16) (list (ins (cat ld ".b16 %hs2, [" addr "]")) (ins "cvt.u32.u16 %r50, %hs2")
+                                     (ins "shl.b32 %r50, %r50, 16") (ins (cat "mov.b32 " dst ", %r50"))))
+                (t (list (ins (cat ld ".b16 %hs2, [" addr "]")) (ins (cat "cvt.f32.f16 " dst ", %hs2"))))))))
+
+  ;; Stores f32 register src into the element at addr.
+  (def- st1 ((dt sym) (addr str) (src str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ins (cat "st.global.f32 [" addr "], " src)))
+      (list (ins (cat "cvt.rn.bf16.f32 %hs3, " src)) (ins (cat "st.global.b16 [" addr "], %hs3")))))
+
+  ;; Structural shape of one update kernel: dense dtypes (pdt 'none = no dense part), sparse dtypes
+  ;; (wdt 'none = no sparse part), vectorized rows, gradient unscale, sparse weight decay and final (the
+  ;; step's last update launch, which records the consumed tick).
+  (struct UpdCfg (pdt sym) (gdt sym) (wdt sym) (sgdt sym) (svec bool) (inv bool) (swd bool) (final bool))
+
+  ;; True when the update kernel has a dense AdamW part.
+  (def- has-dense ((c UpdCfg)) -> bool (not (eq (updcfg-pdt c) 'none)))
+
+  ;; True when the update kernel has a sparse Adagrad part.
+  (def- has-sparse ((c UpdCfg)) -> bool (not (eq (updcfg-wdt c) 'none)))
+
+  ;; Entry name of an update kernel.
+  (def ogf-update-name ((pdt sym) (gdt sym) (wdt sym) (sgdt sym) (svec bool) (inv bool) (swd bool) (final bool)) -> str
+    (cat "alien_ogf_upd" (if (eq pdt 'none) "" (cat "_a" (str pdt) (str gdt)))
+         (if (eq wdt 'none) "" (cat "_r" (str wdt) (str sgdt) (if svec "v" "s") (if swd "w" "")))
+         (if inv "_i" "") (if final "_f" "")))
+
+  ;; Ordered params of an update kernel: flag, ctr, tick, [st w g m v], [e gs sum], [inv], [nblk = sparse
+  ;; block count], dense scalars,
+  ;; sparse scalars (gs is omitted for the fused cast: the paired dense grad g is read instead).
+  (def- upd-params ((c UpdCfg)) -> (list any)
+    (let ((d (has-dense c)) (sp (has-sparse c)))
+      (append (list (cons 'r "flag") (cons 'r "ctr") (cons 'r "tick"))
+              (if d (list (cons 'r "st") (cons 'r "w") (cons 'r "g") (cons 'r "m") (cons 'r "v")) nil)
+              (if sp (append (list (cons 'r "e")) (if (eq (updcfg-sgdt c) 'cast) nil (list (cons 'r "gs"))) (list (cons 'r "sum"))) nil)
+              (if (updcfg-inv c) (list (cons 'r "inv")) nil)
+              (if (and d sp) (list (cons 'u32 "nblk")) nil)
+              (if d (list (cons 'f64 "lr") (cons 'f32 "b1") (cons 'f32 "omb1") (cons 'f32 "b2") (cons 'f32 "omb2")
+                          (cons 'f32 "eps") (cons 'f32 "decay")) nil)
+              (if sp (list (cons 'u32 "rows") (cons 'u32 "dim") (cons 'f32 "slr") (cons 'f32 "swd") (cons 'f32 "seps")
+                           (cons 'f32 "df")) nil))))
+
+  ;; Common prologue: returns unless this tick's verdict is published and not yet consumed (ctr[6] ==
+  ;; tick[0] != ctr[7]); a missing or nonzero flag or a missing unscale factor skips the update (still
+  ;; consuming the tick); unscale factor into %f100.
+  (def- upd-prologue ((c UpdCfg)) -> (list str)
+    (append (gtid-lines) (ld-slice "flag" "%rd1" "%rd2") (ld-slice "ctr" "%rd44" "%rd45")
+            (ld-slice "tick" "%rd46" "%rd47")
+            (list (ins "setp.lt.u64 %p1, %rd45, 8") (ins "@%p1 bra LU_RET") (ins "setp.lt.u64 %p1, %rd47, 1") (ins "@%p1 bra LU_RET")
+                  (ins "ld.global.f64 %fd9, [%rd46]") (ins "cvt.rzi.u64.f64 %rd48, %fd9") (ins "cvt.u32.u64 %r12, %rd48")
+                  (ins "ld.global.u32 %r9, [%rd44+24]") (ins "setp.ne.u32 %p1, %r9, %r12") (ins "@%p1 bra LU_RET")
+                  (ins "ld.global.u32 %r9, [%rd44+28]") (ins "setp.eq.u32 %p1, %r9, %r12") (ins "@%p1 bra LU_RET")
+                  (ins "setp.lt.u64 %p1, %rd2, 1") (ins "@%p1 bra LU_DONE") (ins "ld.global.u32 %r1, [%rd1]")
+                  (ins "setp.ne.u32 %p1, %r1, 0") (ins "@%p1 bra LU_DONE") (ins "mov.f32 %f100, 0f3F800000")
+)
+            (if (updcfg-inv c)
+              (append (ld-slice "inv" "%rd19" "%rd20")
+                      (list (ins "setp.lt.u64 %p1, %rd20, 1") (ins "@%p1 bra LU_DONE") (ins "ld.global.f32 %f100, [%rd19]")))
+              nil)))
+
+  ;; Epilogue every block reaches: the final update launch's last block (ticket ctr[5]) records the consumed
+  ;; tick (ctr[7]) once every block has read the counters.
+  (def- upd-epilogue ((c UpdCfg)) -> (list str)
+    (append (list "LU_DONE:")
+            (if (updcfg-final c)
+              (list (ins "bar.sync 0") (ins "setp.ne.u32 %p1, %r42, 0") (ins "@%p1 bra LU_RET") (ins "membar.gl")
+                    (ins "atom.global.add.u32 %r10, [%rd44+20], 1") (ins "sub.u32 %r11, %r43, 1") (ins "setp.ne.u32 %p1, %r10, %r11")
+                    (ins "@%p1 bra LU_RET") (ins "membar.gl") (ins "st.global.u32 [%rd44+20], 0") (ins "st.global.u32 [%rd44+28], %r12"))
+              nil)
+            (list "LU_RET:" (ins "ret") "}" "")))
+
+  ;; u64 min of a and b into dst.
+  (def- min64 ((dst str) (a str) (b str)) -> str
+    (ins (cat "min.u64 " dst ", " a ", " b)))
+
+  ;; Dense scalar setup: bias terms from the device state (%f107 step size, %f108 sqrt(bc2)), literals,
+  ;; n (%rd21) = min of the 4 lengths, chunk count (%rd22, 0 when any base is not 16-byte aligned).
+  (def- dense-setup ((both bool)) -> (list str)
+    (append
+      (ld-slice "st" "%rd3" "%rd4") (ld-slice "w" "%rd5" "%rd6") (ld-slice "g" "%rd7" "%rd8")
+      (ld-slice "m" "%rd9" "%rd10") (ld-slice "v" "%rd11" "%rd12")
+      (list (ins "setp.lt.u64 %p1, %rd4, 3") (ins "@%p1 bra LU_DONE")
+            (ins "ld.global.f64 %fd1, [%rd3+8]") (ins "ld.global.f64 %fd2, [%rd3+16]") (ins "ld.param.f64 %fd3, [p_lr]")
+            (ins "mov.f64 %fd4, 0d3FF0000000000000") (ins "sub.rn.f64 %fd5, %fd4, %fd1") (ins "div.rn.f64 %fd5, %fd3, %fd5")
+            (ins "cvt.rn.f32.f64 %f107, %fd5") (ins "sub.rn.f64 %fd6, %fd4, %fd2") (ins "sqrt.rn.f64 %fd6, %fd6")
+            (ins "cvt.rn.f32.f64 %f108, %fd6")
+            (ins "ld.param.f32 %f102, [p_b1]") (ins "ld.param.f32 %f103, [p_omb1]") (ins "ld.param.f32 %f104, [p_b2]")
+            (ins "ld.param.f32 %f105, [p_omb2]") (ins "ld.param.f32 %f106, [p_eps]") (ins "ld.param.f32 %f101, [p_decay]")
+            (min64 "%rd21" "%rd6" "%rd8") (min64 "%rd21" "%rd21" "%rd10") (min64 "%rd21" "%rd21" "%rd12")
+            (ins "shr.u64 %rd22, %rd21, 3")
+            (ins "or.b64 %rd32, %rd5, %rd7") (ins "or.b64 %rd32, %rd32, %rd9") (ins "or.b64 %rd32, %rd32, %rd11")
+            (ins "and.b64 %rd32, %rd32, 15") (ins "setp.ne.u64 %p2, %rd32, 0") (ins "@%p2 mov.u64 %rd22, 0"))
+      (if both
+        (list (ins "ld.param.u32 %r2, [p_nblk]") (ins "sub.u32 %r14, %r40, %r2") (ins "sub.u32 %r13, %r43, %r2")
+              (ins "mul.wide.u32 %rd24, %r13, %r41"))
+        (list (ins "mov.u32 %r14, %r40") (ins "mov.u64 %rd24, %rd41")))))
+
+  ;; AdamW math on element j of the W/G/M/V register blocks (f0 / f8 / f16 / f24), one round per op.
+  (def- adam-elem ((inv bool) (j i64)) -> (list str)
+    (let ((w (fr 0 j)) (g (fr 8 j)) (m (fr 16 j)) (v (fr 24 j)))
+      (append (if inv (list (ins (cat "mul.rn.f32 " g ", " g ", %f100"))) nil)
+              (list (ins (cat "mul.rn.f32 " w ", " w ", %f101"))
+                    (ins (cat "mul.rn.f32 %f32, %f102, " m)) (ins (cat "mul.rn.f32 %f33, %f103, " g)) (ins (cat "add.rn.f32 " m ", %f32, %f33"))
+                    (ins (cat "mul.rn.f32 %f34, " g ", " g)) (ins (cat "mul.rn.f32 %f35, %f104, " v)) (ins "mul.rn.f32 %f36, %f105, %f34")
+                    (ins (cat "add.rn.f32 " v ", %f35, %f36"))
+                    (ins (cat "sqrt.rn.f32 %f37, " v)) (ins "div.rn.f32 %f37, %f37, %f108") (ins "add.rn.f32 %f37, %f37, %f106")
+                    (ins (cat "div.rn.f32 %f38, " m ", %f37")) (ins "mul.rn.f32 %f38, %f107, %f38") (ins (cat "sub.rn.f32 " w ", " w ", %f38"))))))
+
+  ;; Dense body: 8-element vector grid-stride loop over chunks, then a scalar grid-stride loop over the rest.
+  (def- dense-body ((c UpdCfg)) -> (list str)
+    (let ((pdt (updcfg-pdt c)) (gdt (updcfg-gdt c)) (inv (updcfg-inv c)))
+      (cat-lines
+        (list (list (ins "mul.wide.u32 %rd23, %r14, %r41") (ins "add.u64 %rd23, %rd23, %rd42") (ins "mov.u64 %rd25, %rd23")
+                    "LD_V:" (ins "setp.ge.u64 %p3, %rd25, %rd22") (ins "@%p3 bra LD_VE"))
+              (ld8 pdt nil "%rd5" "%rd25" "%rd26" 0) (ld8 gdt t "%rd7" "%rd25" "%rd27" 8)
+              (ld8 pdt nil "%rd9" "%rd25" "%rd28" 16) (ld8 pdt nil "%rd11" "%rd25" "%rd29" 24)
+              (for-n 8 (lambda ((j i64)) -> (list str) (adam-elem inv j)))
+              (st8 pdt "%rd26" 0) (st8 pdt "%rd28" 16) (st8 pdt "%rd29" 24)
+              (list (ins "add.u64 %rd25, %rd25, %rd24") (ins "bra LD_V") "LD_VE:"
+                    (ins "shl.b64 %rd25, %rd22, 3") (ins "add.u64 %rd25, %rd25, %rd23")
+                    "LD_S:" (ins "setp.ge.u64 %p3, %rd25, %rd21") (ins "@%p3 bra LU_DONE"))
+              (ld1 pdt nil "%rd5" "%rd25" "%rd26" "%f0") (ld1 gdt t "%rd7" "%rd25" "%rd27" "%f8")
+              (ld1 pdt nil "%rd9" "%rd25" "%rd28" "%f16") (ld1 pdt nil "%rd11" "%rd25" "%rd29" "%f24")
+              (adam-elem inv 0)
+              (st1 pdt "%rd26" "%f0") (st1 pdt "%rd28" "%f16") (st1 pdt "%rd29" "%f24")
+              (list (ins "add.u64 %rd25, %rd25, %rd24") (ins "bra LD_S"))))))
+
+  ;; Sparse scalar setup: rows_eff (%rd21) = min(rows, |sum|, |e| / dim, |gs| / dim), lane / warp,
+  ;; first row (%rd23) and row stride (%rd24); dim == 0 selects no rows, a misaligned vector base or dim % 8 != 0
+  ;; selects the scalar row loop (%p20 = vector path usable).
+  (def- sparse-setup ((c UpdCfg)) -> (list str)
+    (let ((cast (eq (updcfg-sgdt c) 'cast)) (both (has-dense c)))
+      (append
+        (ld-slice "e" "%rd13" "%rd14") (if cast (ld-slice "g" "%rd15" "%rd16") (ld-slice "gs" "%rd15" "%rd16"))
+        (ld-slice "sum" "%rd17" "%rd18")
+        (list (ins "ld.param.u32 %r3, [p_rows]") (ins "ld.param.u32 %r4, [p_dim]") (ins "setp.eq.u32 %p1, %r4, 0")
+              (ins "@%p1 bra LU_DONE") (ins "cvt.u64.u32 %rd36, %r4") (ins "cvt.u64.u32 %rd21, %r3")
+              (min64 "%rd21" "%rd21" "%rd18") (ins "div.u64 %rd32, %rd14, %rd36") (min64 "%rd21" "%rd21" "%rd32")
+              (ins "div.u64 %rd32, %rd16, %rd36") (min64 "%rd21" "%rd21" "%rd32")
+              (ins "ld.param.f32 %f110, [p_slr]") (ins "ld.param.f32 %f111, [p_swd]") (ins "ld.param.f32 %f112, [p_seps]")
+              (ins "ld.param.f32 %f113, [p_df]")
+              (ins "and.b32 %r5, %r42, 31") (ins "cvt.u64.u32 %rd38, %r5") (ins "shr.u32 %r6, %r42, 5")
+              (ins "setp.eq.u32 %p21, %r5, 0"))
+        (if both
+          (list (ins "ld.param.u32 %r2, [p_nblk]") (ins "mov.u32 %r7, %r40") (ins "mov.u32 %r8, %r2"))
+          (list (ins "mov.u32 %r7, %r40") (ins "mov.u32 %r8, %r43")))
+        (list (ins "shl.b32 %r7, %r7, 3") (ins "add.u32 %r7, %r7, %r6") (ins "cvt.u64.u32 %rd23, %r7")
+              (ins "shl.b32 %r8, %r8, 3") (ins "cvt.u64.u32 %rd24, %r8")
+              (ins "or.b64 %rd32, %rd13, %rd15") (ins "and.b64 %rd32, %rd32, 15") (ins "and.b64 %rd31, %rd36, 7")
+              (ins "or.b64 %rd32, %rd32, %rd31") (ins "setp.eq.u64 %p20, %rd32, 0")
+              (ins "shr.u64 %rd35, %rd36, 3")))))
+
+  ;; Prepares the Adagrad gradient of element block (GS f48.., E f40..) count k: unscale, then + wd * w.
+  (def- sgrad-prep ((c UpdCfg) (k i64)) -> (list str)
+    (for-n k (lambda ((j i64)) -> (list str)
+               (append (if (updcfg-inv c) (list (ins (cat "mul.rn.f32 " (fr 48 j) ", " (fr 48 j) ", %f100"))) nil)
+                       (if (updcfg-swd c)
+                         (list (ins (cat "mul.rn.f32 %f117, %f111, " (fr 40 j))) (ins (cat "add.rn.f32 " (fr 48 j) ", " (fr 48 j) ", %f117")))
+                         nil)))))
+
+  ;; Loads k (8 = vector chunk %rd34, 1 = element %rd34) gradient (and, with weight decay, weight) values of
+  ;; the current row (element base %rd33) into GS f48.. / E f40..; vec selects 128-bit loads.
+  (def- srow-load ((c UpdCfg) (vec bool) (need-e bool)) -> (list str)
+    (let ((sg (updcfg-sgdt c)) (wdt (updcfg-wdt c)))
+      (if vec
+        (append (list (ins "shr.u64 %rd39, %rd33, 3") (ins "add.u64 %rd39, %rd39, %rd34"))
+                (ld8 sg t "%rd15" "%rd39" "%rd31" 48) (if need-e (ld8 wdt nil "%rd13" "%rd39" "%rd30" 40) nil))
+        (append (list (ins "add.u64 %rd39, %rd33, %rd34"))
+                (ld1 sg t "%rd15" "%rd39" "%rd31" "%f48") (if need-e (ld1 wdt nil "%rd13" "%rd39" "%rd30" "%f40") nil)))))
+
+  ;; Correctly rounded f32 quotient a / b through one f64 division (53 >= 2 * 24 + 2 bits, so the double
+  ;; rounding equals div.rn.f32 exactly) without the f32 division slow-path call some targets outline with a
+  ;; stack frame; used for the two per-row divisions.
+  (def- div-f32-via-f64 ((dst str) (a str) (b str)) -> str
+    (cat "  cvt.f64.f32 %fd10, " a "; cvt.f64.f32 %fd11, " b "; div.rn.f64 %fd10, %fd10, %fd11; cvt.rn.f32.f64 " dst ", %fd10;"))
+
+  ;; One row loop (vector or scalar variant, label suffix sfx): pass A sums squared gradients, the warp
+  ;; butterfly reduces them, lane 0 commits sum[row], pass B updates the weight row.
+  (def- srow-loop ((c UpdCfg) (vec bool) (sfx str)) -> (list str)
+    (let* ((k (if vec 8 1)) (lim (if vec "%rd35" "%rd36")) (wd (updcfg-swd c)) (wdt (updcfg-wdt c)))
+      (cat-lines
+        (list (list (cat "LR" sfx ":") (ins "setp.ge.u64 %p4, %rd23, %rd21") (ins "@%p4 bra LU_DONE")
+                    (ins "mul.lo.u64 %rd33, %rd23, %rd36") (ins "mov.f32 %f114, 0f00000000") (ins "mov.u64 %rd34, %rd38")
+                    (cat "LA" sfx ":") (ins (cat "setp.ge.u64 %p5, %rd34, " lim)) (ins (cat "@%p5 bra LAE" sfx)))
+              (srow-load c vec wd) (sgrad-prep c k)
+              (for-n k (lambda ((j i64)) -> (list str)
+                         (list (ins (cat "mul.rn.f32 %f117, " (fr 48 j) ", " (fr 48 j))) (ins "add.rn.f32 %f114, %f114, %f117"))))
+              (list (ins "add.u64 %rd34, %rd34, 32") (ins (cat "bra LA" sfx)) (cat "LAE" sfx ":"))
+              (for-n 5 (lambda ((s i64)) -> (list str)
+                         (list (ins (cat "shfl.sync.bfly.b32 %f118, %f114, " (str (fxshr 16 s)) ", 31, 0xffffffff"))
+                               (ins "add.rn.f32 %f114, %f114, %f118"))))
+              (list (ins "shl.b64 %rd37, %rd23, 2") (ins "add.u64 %rd37, %rd37, %rd17") (ins "ld.global.f32 %f115, [%rd37]")
+                    (div-f32-via-f64 "%f119" "%f114" "%f113") (ins "add.rn.f32 %f115, %f115, %f119")
+                    (ins "sqrt.rn.f32 %f116, %f115") (ins "add.rn.f32 %f116, %f116, %f112") (div-f32-via-f64 "%f116" "%f110" "%f116")
+                    (ins "mov.u64 %rd34, %rd38")
+                    (cat "LB" sfx ":") (ins (cat "setp.ge.u64 %p5, %rd34, " lim)) (ins (cat "@%p5 bra LBE" sfx)))
+              (srow-load c vec t) (sgrad-prep c k)
+              (for-n k (lambda ((j i64)) -> (list str)
+                         (list (ins (cat "mul.rn.f32 %f117, " (fr 48 j) ", %f116")) (ins (cat "sub.rn.f32 " (fr 40 j) ", " (fr 40 j) ", %f117")))))
+              (if vec (st8 wdt "%rd30" 40) (st1 wdt "%rd30" "%f40"))
+              (list (ins "add.u64 %rd34, %rd34, 32") (ins (cat "bra LB" sfx)) (cat "LBE" sfx ":")
+                    (ins "bar.warp.sync 0xffffffff") (ins "@%p21 st.global.f32 [%rd37], %f115")
+                    (ins "add.u64 %rd23, %rd23, %rd24") (ins (cat "bra LR" sfx)))))))
+
+  ;; Sparse body: the vector row loop when rows are 8-element aligned (and every base is 16-byte aligned),
+  ;; else the scalar row loop.
+  (def- sparse-body ((c UpdCfg)) -> (list str)
+    (append (sparse-setup c)
+            (if (updcfg-svec c)
+              (append (list (ins "@!%p20 bra LRS")) (srow-loop c t "V"))
+              nil)
+            (srow-loop c nil "S")))
+
+  ;; Fails closed on an invalid update kernel shape.
+  (def- check-upd! ((c UpdCfg)) -> bool
+    (let ((d (has-dense c)) (sp (has-sparse c)))
+      (cond
+        ((not (or d sp)) (error "ogf-update-ptx: needs a dense or a sparse part"))
+        ((and d (not (and (ogf-param-dt-ok-p (updcfg-pdt c)) (ogf-grad-dt-ok-p (updcfg-gdt c)))))
+         (error (cat "ogf-update-ptx: unsupported dense dtypes " (str (updcfg-pdt c)) "/" (str (updcfg-gdt c)))))
+        ((and sp (not (and (ogf-param-dt-ok-p (updcfg-wdt c)) (ogf-sparse-gdt-ok-p (updcfg-sgdt c)))))
+         (error (cat "ogf-update-ptx: unsupported sparse dtypes " (str (updcfg-wdt c)) "/" (str (updcfg-sgdt c)))))
+        ((and sp (eq (updcfg-sgdt c) 'cast) (not (and d (eq (updcfg-gdt c) 'f32))))
+         (error "ogf-update-ptx: the fused bf16 cast needs a paired dense f32 gradient"))
+        (t t))))
+
+  ;; PTX entry of a fused update kernel. pdt 'none drops the dense AdamW part, wdt 'none the sparse
+  ;; rowwise Adagrad part; with both, blocks [0, nblk) run the heavier Adagrad rows first and blocks
+  ;; [nblk, grid) run AdamW, so the light dense blocks fill the tail.
+  ;; final marks the step's last update launch (it consumes the arm word).
+  (def ogf-update-ptx ((pdt sym) (gdt sym) (wdt sym) (sgdt sym) (svec bool) (inv bool) (swd bool) (final bool)) -> (list str)
+    (let ((c (make-updcfg pdt gdt wdt sgdt svec inv swd final)))
+      (check-upd! c)
+      (cat-lines
+        (list (head (ogf-update-name pdt gdt wdt sgdt svec inv swd final) (upd-params c) nil)
+              (upd-prologue c)
+              (cond
+                ((and (has-dense c) (has-sparse c))
+                 (append (list (ins "ld.param.u32 %r2, [p_nblk]") (ins "setp.lt.u32 %p1, %r40, %r2") (ins "@%p1 bra LU_SPARSE"))
+                         (dense-setup t) (dense-body c) (list "LU_SPARSE:") (sparse-body c)))
+                ((has-dense c) (append (dense-setup nil) (dense-body c)))
+                (t (sparse-body c)))
+              (upd-epilogue c)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Step specification -> kernels and plan lines
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a resident handle reference (in-place tensors must be h:N so a graph replay updates them).
+  ;; Canonical form: h: then [1-9][0-9]*, so distinct strings always name distinct handles.
+  (def- resident-p ((r str)) -> bool
+    (and (fx> (len r) 2) (equal (sub r 0 2) "h:") (fx> (byte r 2) 48) (digits-from-p r 2)))
+
+  ;; True when every byte of r from i on is an ASCII decimal digit.
+  (def- digits-from-p ((r str) (i i64)) -> bool
+    (cond ((fx>= i (len r)) t) ((or (fx< (byte r i) 48) (fx> (byte r i) 57)) nil) (t (digits-from-p r (fx+ i 1)))))
+
+  ;; True for a canonical operand reference: a resident h:N, or r: / p: then "0" or [1-9][0-9]*.
+  (def- ref-p ((r str)) -> bool
+    (or (resident-p r)
+        (and (fx> (len r) 2) (or (equal (sub r 0 2) "r:") (equal (sub r 0 2) "p:")) (digits-from-p r 2)
+             (or (fx= (len r) 3) (fx> (byte r 2) 48)))))
+
+  ;; Fails closed with who: msg unless ok.
+  (def- need! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "ogf-spec: " msg))))
+
+  ;; Validates one AdamW tensor.
+  (def- dense-ok! ((d OgfDense)) -> bool
+    (need! (and (resident-p (ogfdense-param d)) (resident-p (ogfdense-m d)) (resident-p (ogfdense-v d)))
+           "AdamW param / m / v must be resident h: handles")
+    (need! (ref-p (ogfdense-grad d)) "AdamW grad ref missing")
+    (need! (and (ogf-param-dt-ok-p (ogfdense-pdt d)) (ogf-grad-dt-ok-p (ogfdense-gdt d))) "unsupported AdamW dtypes")
+    (need! (and (fx>= (ogfdense-n d) 1) (fx< (ogfdense-n d) 1099511627776)) "AdamW numel out of range"))
+
+  ;; Validates one Adagrad table (paired dense tensor pd or nil for the cast rules).
+  (def- sparse-ok! ((s OgfSparse) (pd (? OgfDense))) -> bool
+    (need! (and (resident-p (ogfsparse-weight s)) (resident-p (ogfsparse-sum s))) "Adagrad weight / sum must be resident h: handles")
+    (need! (ref-p (ogfsparse-grad s)) "Adagrad grad ref missing")
+    (need! (and (ogf-param-dt-ok-p (ogfsparse-wdt s)) (ogf-sparse-gdt-ok-p (ogfsparse-gdt s))) "unsupported Adagrad dtypes")
+    (need! (and (fx>= (ogfsparse-rows s) 1) (fx< (ogfsparse-rows s) 4294967296) (fx>= (ogfsparse-dim s) 1)
+                (fx< (ogfsparse-dim s) 4294967296) (fx< (fx* (ogfsparse-rows s) (ogfsparse-dim s)) 1099511627776))
+           "Adagrad rows / dim out of range")
+    (if (eq (ogfsparse-gdt s) 'cast)
+      (need! (and (not (null pd)) (eq (ogfdense-gdt pd) 'f32) (equal (ogfdense-grad pd) (ogfsparse-grad s))
+                  (fx<= (fx* (ogfsparse-rows s) (ogfsparse-dim s)) (ogfdense-n pd)))
+             "the fused cast needs the paired dense f32 grad ref with >= rows * dim elements")
+      t))
+
+  ;; Smallest positive normal f32: eps values below it would flush to zero (or a subnormal) after narrowing.
+  (def- f32-min-normal () -> f64 1.1754943508222875e-38)
+
+  ;; True for x >= 0 (false for NaN).
+  (def- nonneg-p ((x f64)) -> bool (or (f64> x 0.0) (f64= x 0.0)))
+
+  ;; Validates a guard: resident flag / ctr (and state when AdamW tensors exist), finite hyperparameters.
+  (def- guard-ok! ((g OgfGuard) (h OgfHyper) (has-adam bool)) -> bool
+    (need! (and (resident-p (ogfguard-flag g)) (resident-p (ogfguard-ctr g)) (resident-p (ogfguard-tick g))
+                (not (equal (ogfguard-ctr g) (ogfguard-tick g))))
+           "flag / ctr / tick must be distinct resident h: handles")
+    (need! (or (not has-adam) (resident-p (ogfguard-state g))) "AdamW needs a resident h: step state")
+    (need! (or (equal (ogfguard-inv g) "") (ref-p (ogfguard-inv g))) "bad inv ref")
+    (need! (and (f64> (ogfhyper-eps h) 0.0) (f64> (ogfhyper-geps h) 0.0) (nonneg-p (ogfhyper-lr h)) (nonneg-p (ogfhyper-glr h))
+                (nonneg-p (ogfhyper-b1 h)) (f64< (ogfhyper-b1 h) 1.0) (nonneg-p (ogfhyper-b2 h)) (f64< (ogfhyper-b2 h) 1.0)
+                (f64< (ogfhyper-lr h) 1.0e30) (f64< (ogfhyper-glr h) 1.0e30) (nonneg-p (ogfhyper-wd h)) (nonneg-p (ogfhyper-gwd h))
+                (f64< (ogfhyper-wd h) 1.0e30) (f64< (ogfhyper-gwd h) 1.0e30))
+           "hyperparameters out of range (eps > 0, 0 <= beta < 1, finite lr / wd >= 0)")
+    (need! (and (not (f64< (ogfhyper-eps h) (f32-min-normal))) (not (f64< (ogfhyper-geps h) (f32-min-normal)))
+                (f64< (f64* (ogfhyper-lr h) (ogfhyper-wd h)) 1.0))
+           "eps must stay a normal f32 and lr * wd < 1 (decoupled decay factor in (0, 1])"))
+
+  ;; Validates a whole spec (raises on the first violation; returns t). In-place tensors reach the kernels
+  ;; as read slices (outside the runtime's alias check), so every in-place ref must be distinct from every
+  ;; other in-place ref and from every gradient / unscale ref.
+  (def ogf-spec-ok ((sp OgfSpec)) -> bool
+    (let* ((ds (ogfspec-dense sp)) (ss (ogfspec-sparse sp)) (g (ogfspec-guard sp))
+           (inplace (append (list (ogfguard-flag g) (ogfguard-ctr g) (ogfguard-tick g)) (if (null ds) nil (list (ogfguard-state g)))
+                            (dense-inplace ds nil) (sparse-inplace ss nil)))
+           (reads (append (if (equal (ogfguard-inv g) "") nil (list (ogfguard-inv g))) (grad-refs-of ds ss nil))))
+      (need! (not (and (null ds) (null ss))) "empty step")
+      (guard-ok! g (ogfspec-hyper sp) (not (null ds)))
+      (dense-all-ok! ds)
+      (sparse-all-ok! ss ds)
+      (need! (distinct-p inplace) "in-place tensors (flag / ctr / tick / state / params / moments / tables / sums) must be distinct")
+      (need! (disjoint-p reads inplace) "a gradient or unscale ref aliases an in-place tensor")))
+
+  ;; In-place refs of AdamW tensors.
+  (def- dense-inplace ((ds (list OgfDense)) (acc (list str))) -> (list str)
+    (if (null ds) acc (dense-inplace (cdr ds) (append (list (ogfdense-param (car ds)) (ogfdense-m (car ds)) (ogfdense-v (car ds))) acc))))
+
+  ;; In-place refs of Adagrad tables.
+  (def- sparse-inplace ((ss (list OgfSparse)) (acc (list str))) -> (list str)
+    (if (null ss) acc (sparse-inplace (cdr ss) (append (list (ogfsparse-weight (car ss)) (ogfsparse-sum (car ss))) acc))))
+
+  ;; Gradient refs of every tensor.
+  (def- grad-refs-of ((ds (list OgfDense)) (ss (list OgfSparse)) (acc (list str))) -> (list str)
+    (cond ((not (null ds)) (grad-refs-of (cdr ds) ss (cons (ogfdense-grad (car ds)) acc)))
+          ((not (null ss)) (grad-refs-of nil (cdr ss) (cons (ogfsparse-grad (car ss)) acc)))
+          (t acc)))
+
+  ;; True when no string repeats.
+  (def- distinct-p ((xs (list str))) -> bool
+    (cond ((null xs) t) ((not (null (member (car xs) (cdr xs)))) nil) (t (distinct-p (cdr xs)))))
+
+  ;; True when no element of xs occurs in ys.
+  (def- disjoint-p ((xs (list str)) (ys (list str))) -> bool
+    (cond ((null xs) t) ((not (null (member (car xs) ys))) nil) (t (disjoint-p (cdr xs) ys))))
+
+  ;; Validates every AdamW tensor.
+  (def- dense-all-ok! ((ds (list OgfDense))) -> bool
+    (if (null ds) t (progn (dense-ok! (car ds)) (dense-all-ok! (cdr ds)))))
+
+  ;; Validates every table against its positional dense pair.
+  (def- sparse-all-ok! ((ss (list OgfSparse)) (ds (list OgfDense))) -> bool
+    (if (null ss) t
+      (progn (sparse-ok! (car ss) (if (null ds) nil (car ds)))
+             (sparse-all-ok! (cdr ss) (if (null ds) nil (cdr ds))))))
+
+  ;; Check kind of an AdamW grad, widened to the fused cast check when its paired table casts it.
+  (def- dense-kind ((d OgfDense) (ps (? OgfSparse))) -> sym
+    (if (and (not (null ps)) (eq (ogfsparse-gdt ps) 'cast)) 'f32-bf16 (ogfdense-gdt d)))
+
+  ;; (ref . kind) of every gradient to check, in order (cast tables reuse their dense grad's check).
+  (def- grad-checks ((ds (list OgfDense)) (ss (list OgfSparse)) (acc (list any))) -> (list any)
+    (cond
+      ((and (null ds) (null ss)) (reverse acc))
+      ((null ds) (grad-checks nil (cdr ss) (cons (cons (ogfsparse-grad (car ss)) (ogfsparse-gdt (car ss))) acc)))
+      (t (let* ((ps (if (null ss) nil (car ss)))
+                (a1 (cons (cons (ogfdense-grad (car ds)) (dense-kind (car ds) ps)) acc))
+                (a2 (if (or (null ps) (eq (ogfsparse-gdt ps) 'cast)) a1 (cons (cons (ogfsparse-grad ps) (ogfsparse-gdt ps)) a1))))
+           (grad-checks (cdr ds) (if (null ss) nil (cdr ss)) a2)))))
+
+  ;; Splits a list into chunks of at most k elements.
+  (def- chunks ((xs (list any)) (k i64) (cur (list any)) (acc (list (list any)))) -> (list (list any))
+    (cond
+      ((null xs) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+      ((fx>= (length cur) k) (chunks xs k nil (cons (reverse cur) acc)))
+      (t (chunks (cdr xs) k (cons (car xs) cur) acc))))
+
+  ;; Kinds of a check chunk.
+  (def- chunk-kinds ((ch (list any)) (acc (list sym))) -> (list sym)
+    (if (null ch) (reverse acc) (chunk-kinds (cdr ch) (cons (cdr (car ch)) acc))))
+
+  ;; (kernel-name kinds book state refs) of every check launch (the last one publishes the verdict).
+  (def- check-launches ((sp OgfSpec)) -> (list any)
+    (let* ((chs (chunks (grad-checks (ogfspec-dense sp) (ogfspec-sparse sp) nil) 4 nil nil))
+           (state (not (null (ogfspec-dense sp)))))
+      (check-launch-acc chs state nil)))
+
+  ;; Tail loop of check-launches.
+  (def- check-launch-acc ((chs (list (list any))) (state bool) (acc (list any))) -> (list any)
+    (if (null chs) (reverse acc)
+      (let* ((last (null (cdr chs))) (ks (chunk-kinds (car chs) nil)) (st (and last state)))
+        (check-launch-acc (cdr chs) state (cons (list (ogf-check-name ks last st) ks last st (car chs)) acc)))))
+
+  ;; Update kernel shape of positional pair (d, s) (either may be nil); final for the last pair.
+  (def- pair-cfg ((d (? OgfDense)) (s (? OgfSparse)) (inv bool) (swd bool) (final bool)) -> UpdCfg
+    (make-updcfg (if (null d) 'none (ogfdense-pdt d)) (if (null d) 'none (ogfdense-gdt d))
+                 (if (null s) 'none (ogfsparse-wdt s)) (if (null s) 'none (ogfsparse-gdt s))
+                 (and (not (null s)) (fx= 0 (fxand (ogfsparse-dim s) 7))) inv swd final))
+
+  ;; (d s cfg) of every update launch: tensors paired by position.
+  (def- update-pairs ((ds (list OgfDense)) (ss (list OgfSparse)) (inv bool) (swd bool) (acc (list any))) -> (list any)
+    (if (and (null ds) (null ss)) (reverse acc)
+      (let* ((d (if (null ds) nil (car ds))) (s (if (null ss) nil (car ss)))
+             (rd (if (null ds) nil (cdr ds))) (rs (if (null ss) nil (cdr ss))))
+        (update-pairs rd rs inv swd (cons (list d s (pair-cfg d s inv swd (and (null rd) (null rs)))) acc)))))
+
+  ;; Update pairs of a spec.
+  (def- spec-pairs ((sp OgfSpec)) -> (list any)
+    (update-pairs (ogfspec-dense sp) (ogfspec-sparse sp) (not (equal (ogfguard-inv (ogfspec-guard sp)) ""))
+                  (f64> (ogfhyper-gwd (ogfspec-hyper sp)) 0.0) nil))
+
+  ;; Name of an update cfg.
+  (def- cfg-name ((c UpdCfg)) -> str
+    (ogf-update-name (updcfg-pdt c) (updcfg-gdt c) (updcfg-wdt c) (updcfg-sgdt c) (updcfg-svec c) (updcfg-inv c) (updcfg-swd c)
+                     (updcfg-final c)))
+
+  ;; Every distinct kernel a spec needs (validated), each as its own PTX module.
+  (def ogf-spec-kernels ((sp OgfSpec)) -> (list OgfKernel)
+    (ogf-spec-ok sp)
+    (dedupe-kernels (append (check-kernels (check-launches sp) nil) (update-kernels (spec-pairs sp) nil)) nil nil))
+
+  ;; Kernels of the check launches.
+  (def- check-kernels ((ls (list any)) (acc (list OgfKernel))) -> (list OgfKernel)
+    (if (null ls) (reverse acc)
+      (let ((l (car ls)))
+        (check-kernels (cdr ls) (cons (make-ogfkernel (car l) (ogf-ptx-module (list (ogf-check-ptx (at l 1) (at l 2) (at l 3))))
+                                                      (ogf-threads)) acc)))))
+
+  ;; Kernels of the update launches.
+  (def- update-kernels ((ps (list any)) (acc (list OgfKernel))) -> (list OgfKernel)
+    (if (null ps) (reverse acc)
+      (let ((c (at (car ps) 2)))
+        (update-kernels (cdr ps)
+                        (cons (make-ogfkernel (cfg-name c)
+                                              (ogf-ptx-module (list (ogf-update-ptx (updcfg-pdt c) (updcfg-gdt c) (updcfg-wdt c)
+                                                                                    (updcfg-sgdt c) (updcfg-svec c) (updcfg-inv c)
+                                                                                    (updcfg-swd c) (updcfg-final c))))
+                                              (ogf-threads))
+                              acc)))))
+
+  ;; Drops repeated kernel names, keeping first occurrences in order.
+  (def- dedupe-kernels ((ks (list OgfKernel)) (seen (list str)) (acc (list OgfKernel))) -> (list OgfKernel)
+    (cond
+      ((null ks) (reverse acc))
+      ((not (null (member (ogfkernel-name (car ks)) seen))) (dedupe-kernels (cdr ks) seen acc))
+      (t (dedupe-kernels (cdr ks) (cons (ogfkernel-name (car ks)) seen) (cons (car ks) acc)))))
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Ceiling division for positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Clamps x into [lo, hi].
+  (def- clamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; 16-byte vectors a check tensor of kind k with ref grads of an n-element tensor holds.
+  (def- check-vecs ((n i64) (k sym)) -> i64
+    (if (word32-kind-p k) (ceil-div n 4) (ceil-div n 8)))
+
+  ;; Formats an operand arg "<kind>:<dtype>:<ref>".
+  (def- slice-arg ((dt sym) (r str)) -> str
+    (cat "r:" (str (if (eq dt 'cast) 'f32 dt)) ":" r))
+
+  ;; Kernel id of name in kids (fails closed when the kernel was not loaded).
+  (def- kid-of ((kids (map str i64)) (name str)) -> i64
+    (if (has kids name) (get kids name) (error (cat "ogf-plan-lines: kernel not loaded: " name))))
+
+  ;; KERNEL_LAUNCH line (block 256, unchecked) of kernel name with grid gx.
+  (def- launch-line ((kids (map str i64)) (name str) (gx i64) (args (list str))) -> str
+    (string-join (append (list "KERNEL_LAUNCH" (str (kid-of kids name)) (str gx) "1" "1" (str (ogf-threads)) "1" "1" "0"
+                               (str (length args)))
+                         args)
+                 " "))
+
+  ;; Element count of the tensor behind check ref r (largest declared extent naming it).
+  (def- ref-numel ((sp OgfSpec) (r str)) -> i64
+    (imax (dense-numel (ogfspec-dense sp) r 0) (sparse-numel (ogfspec-sparse sp) r 0)))
+
+  ;; Largest AdamW numel whose grad is r.
+  (def- dense-numel ((ds (list OgfDense)) (r str) (m i64)) -> i64
+    (if (null ds) m (dense-numel (cdr ds) r (if (equal (ogfdense-grad (car ds)) r) (imax m (ogfdense-n (car ds))) m))))
+
+  ;; Largest table extent whose grad is r.
+  (def- sparse-numel ((ss (list OgfSparse)) (r str) (m i64)) -> i64
+    (if (null ss) m
+      (sparse-numel (cdr ss) r (if (equal (ogfsparse-grad (car ss)) r)
+                                 (imax m (fx* (ogfsparse-rows (car ss)) (ogfsparse-dim (car ss)))) m))))
+
+  ;; Check launch line: grid sized for ~2 vectors per thread (1..1024 blocks).
+  (def- check-line ((sp OgfSpec) (kids (map str i64)) (l (list any))) -> str
+    (let* ((g (ogfspec-guard sp)) (h (ogfspec-hyper sp)) (refs (at l 4))
+           (vecs (sum-vecs sp refs 0)) (gx (clamp (ceil-div vecs (fx* 2 (ogf-threads))) 1 1024))
+           (args (append (map-refs refs nil) (list (cat "r:i32:" (ogfguard-flag g)) (cat "r:i32:" (ogfguard-ctr g))
+                                                   (cat "r:f64:" (ogfguard-tick g)))
+                         (if (at l 3)
+                           (list (cat "r:f64:" (ogfguard-state g)) (cat "s:f64:" (str (ogfhyper-b1 h))) (cat "s:f64:" (str (ogfhyper-b2 h))))
+                           nil))))
+      (launch-line kids (car l) gx args)))
+
+  ;; Total vectors of check refs.
+  (def- sum-vecs ((sp OgfSpec) (refs (list any)) (acc i64)) -> i64
+    (if (null refs) acc
+      (sum-vecs sp (cdr refs) (fx+ acc (check-vecs (ref-numel sp (car (car refs))) (cdr (car refs)))))))
+
+  ;; Slice args of check refs.
+  (def- map-refs ((refs (list any)) (acc (list str))) -> (list str)
+    (if (null refs) (reverse acc)
+      (let* ((k (cdr (car refs))) (dt (cond ((word32-kind-p k) 'f32) (t k))))
+        (map-refs (cdr refs) (cons (slice-arg dt (car (car refs))) acc)))))
+
+  ;; Dense AdamW blocks of a tensor (256 threads x 8 elements per block iteration, 1..2048 blocks).
+  (def- dense-blocks ((d OgfDense)) -> i64
+    (clamp (ceil-div (ceil-div (ogfdense-n d) 8) (ogf-threads)) 1 2048))
+
+  ;; Sparse Adagrad blocks of a table (8 rows per block iteration, 1..2048 blocks).
+  (def- sparse-blocks ((s OgfSparse)) -> i64
+    (clamp (ceil-div (ogfsparse-rows s) 8) 1 2048))
+
+  ;; Update launch line of pair p = (d s cfg).
+  (def- update-line ((sp OgfSpec) (kids (map str i64)) (p (list any))) -> str
+    (let* ((d (car p)) (s (at p 1)) (c (at p 2)) (g (ogfspec-guard sp)) (h (ogfspec-hyper sp))
+           (na (if (null d) 0 (dense-blocks d))) (ns (if (null s) 0 (sparse-blocks s)))
+           (args (append (list (cat "r:i32:" (ogfguard-flag g)) (cat "r:i32:" (ogfguard-ctr g)) (cat "r:f64:" (ogfguard-tick g)))
+                         (if (null d) nil
+                           (list (cat "r:f64:" (ogfguard-state g)) (slice-arg (ogfdense-pdt d) (ogfdense-param d))
+                                 (slice-arg (ogfdense-gdt d) (ogfdense-grad d)) (slice-arg (ogfdense-pdt d) (ogfdense-m d))
+                                 (slice-arg (ogfdense-pdt d) (ogfdense-v d))))
+                         (if (null s) nil
+                           (append (list (slice-arg (ogfsparse-wdt s) (ogfsparse-weight s)))
+                                   (if (eq (ogfsparse-gdt s) 'cast) nil (list (slice-arg (ogfsparse-gdt s) (ogfsparse-grad s))))
+                                   (list (cat "r:f32:" (ogfsparse-sum s)))))
+                         (if (updcfg-inv c) (list (cat "r:f32:" (ogfguard-inv g))) nil)
+                         (if (and d s) (list (cat "s:u32:" (str ns))) nil)
+                         (if (null d) nil (dense-scalars h))
+                         (if (null s) nil (sparse-scalars s h)))))
+      (launch-line kids (cfg-name c) (fx+ na ns) args)))
+
+  ;; AdamW literal args: lr (f64) and the exact f32 roundings of b1, 1-b1, b2, 1-b2, eps, 1-lr*wd.
+  (def- dense-scalars ((h OgfHyper)) -> (list str)
+    (list (cat "s:f64:" (str (ogfhyper-lr h))) (cat "s:f32:" (ogf-f32-hex (ogfhyper-b1 h)))
+          (cat "s:f32:" (ogf-f32-hex (f64- 1.0 (ogfhyper-b1 h)))) (cat "s:f32:" (ogf-f32-hex (ogfhyper-b2 h)))
+          (cat "s:f32:" (ogf-f32-hex (f64- 1.0 (ogfhyper-b2 h)))) (cat "s:f32:" (ogf-f32-hex (ogfhyper-eps h)))
+          (cat "s:f32:" (ogf-f32-hex (f64- 1.0 (f64* (ogfhyper-lr h) (ogfhyper-wd h)))))))
+
+  ;; Adagrad literal args: rows, dim, lr, wd, eps and f32(dim).
+  (def- sparse-scalars ((s OgfSparse) (h OgfHyper)) -> (list str)
+    (list (cat "s:u32:" (str (ogfsparse-rows s))) (cat "s:u32:" (str (ogfsparse-dim s)))
+          (cat "s:f32:" (ogf-f32-hex (ogfhyper-glr h))) (cat "s:f32:" (ogf-f32-hex (ogfhyper-gwd h)))
+          (cat "s:f32:" (ogf-f32-hex (ogfhyper-geps h))) (cat "s:f32:" (ogf-f32-hex (f64 (ogfsparse-dim s))))))
+
+  ;; Plan lines of a fused guarded step: pre, the tick (GRAD_GUARD_STEP_ADVANCE on ctr[0] == 0 and tick),
+  ;; check and update launches.
+  ;; kids maps kernel names (ogf-spec-kernels) to loaded kernel ids.
+  (def ogf-plan-lines ((sp OgfSpec) (pre (list str)) (kids (map str i64))) -> OgfPlan
+    (ogf-spec-ok sp)
+    (let* ((cls (map-checks sp kids (check-launches sp) nil))
+           (uls (map-updates sp kids (spec-pairs sp) nil))
+           (g (ogfspec-guard sp))
+           (lines (append pre (cons (cat "GRAD_GUARD_STEP_ADVANCE " (ogfguard-ctr g) " " (ogfguard-tick g) " 0.5 0.5")
+                                    (append cls uls)))))
+      (make-ogfplan lines (fx- (length lines) 1) (fx+ (length cls) (length uls)))))
+
+  ;; Check launch lines.
+  (def- map-checks ((sp OgfSpec) (kids (map str i64)) (ls (list any)) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc) (map-checks sp kids (cdr ls) (cons (check-line sp kids (car ls)) acc))))
+
+  ;; Update launch lines.
+  (def- map-updates ((sp OgfSpec) (kids (map str i64)) (ps (list any)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (map-updates sp kids (cdr ps) (cons (update-line sp kids (car ps)) acc)))))

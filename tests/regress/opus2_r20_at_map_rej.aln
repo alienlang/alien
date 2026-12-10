@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; at never indexes maps at runtime (use get); an integer key must not let a typed map through the checker.
+
+;; Indexes a map positionally.
+(def- map-at ((m (map i64 i64))) -> i64 (at m 0))
+
+;; Calls the helper on a one-entry map.
+(def main () -> i64 (map-at (map-put (map) 0 7)))

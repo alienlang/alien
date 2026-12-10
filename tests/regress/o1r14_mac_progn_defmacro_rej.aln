@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A defmacro is collected only at top level or directly in a module body; one hidden in a user-written (progn ...)
+;; used to fail later as "Unbound variable: m" (compiler) or expand anyway (alien-eval, when another macro ran a wave).
+(defmacro top () 1)
+(progn (defmacro m () 7) (def f () 1))
+(def main () (list (top) (m) (f)))

@@ -1,0 +1,109 @@
+;;; Native throughput and fail-fast budgets for DER, OID and certificate inspection.
+(import asn1 :as a)
+(import crypto :as crypto)
+(import result :as r)
+
+;; Use a real Ed25519 certificate so the timed certificate path inspects names, keys, and extensions.
+(def- certificate () -> str
+  (match (crypto/hex-decode
+           (cat "3082024c308201fea0030201020203012345300506032b65703066310b3009060355040613025553310b300906035504080c0243413113"
+                "301106035504070c0a4d656e6c6f205061726b310e300c060355040a0c05416c69656e310e300c060355040b0c05436f64656331153013"
+                "06035504030c0c666978747572652e74657374301e170d3236313230353139333930365a170d3236313230373139333930365a3066310b"
+                "3009060355040613025553310b300906035504080c0243413113301106035504070c0a4d656e6c6f205061726b310e300c060355040a0c"
+                "05416c69656e310e300c060355040b0c05436f6465633115301306035504030c0c666978747572652e74657374302a300506032b657003"
+                "2100b4cdb22608e7ef5054c8cba720d094bdfbdd28976bce4bfba9b257c6c2457005a381ce3081cb301d0603551d0e04160414f4cf1366"
+                "7596b4896bf00da8ca0479c4233d2ad4301f0603551d23041830168014f4cf13667596b4896bf00da8ca0479c4233d2ad430120603551d"
+                "130101ff040830060101ff020101300e0603551d0f0101ff040403020186301d0603551d250416301406082b0601050507030106082b06"
+                "01050507030230460603551d11043f303d820c666978747572652e746573748704c0000201871020010db8000000000000000000000001"
+                "861568747470733a2f2f666978747572652e746573742f300506032b6570034100d95b6f0798871b4bbfe8b22171df26a1bc81659db0e"
+                "9298dd1557e7022b07df7f3c7175d261d9cecf7b662ae5f51ac26bf777659be6ddee599c3944646a29c02"))
+    ((r/Ok b) b) ((r/Err _) "")))
+
+;; Exercise both directions of DER with changing payloads and a constructed wrapper.
+(def- der-round ((i i64)) -> bool
+  (let ((input (cat (bytes-u32 50595632) (sub (bytes-u32 i) 0 2) (sub (bytes-u32 1400) 0 3))))
+    (match (a/der-decode input)
+      ((r/Some v) (equal (a/der-encode v) (r/Some input)))
+      ((r/None) nil))))
+
+;; Exercise dotted-decimal and binary OIDs with changing final arcs.
+(def- oid-round ((i i64)) -> bool
+  (let ((oid (cat "1.2.840.113549.1.1." (str i))))
+    (match (a/oid-encode oid)
+      ((r/Some raw) (equal (a/oid-decode raw) (r/Some oid)))
+      ((r/None) nil))))
+
+;; Inspect one certificate and re-encode its DER tree byte-for-byte.
+(def- cert-round ((der str)) -> bool
+  (and (match (a/x509-parse der)
+         ((r/Some v) (equal (a/x509-san-dns v) (r/Some '("fixture.test")))) ((r/None) nil))
+       (match (a/der-decode der)
+         ((r/Some v) (equal (a/der-encode v) (r/Some der))) ((r/None) nil))))
+
+;; Each 50-cycle mix has 40 DER, 9 OID, and 1 complete X.509 round-trip.
+(def- work ((der str) (i i64)) -> bool
+  (or (fx= i 0)
+      (let ((phase (fxmod i 50)))
+        (and (cond ((fx= phase 0) (cert-round der)) ((fx< phase 10) (oid-round i)) (else (der-round i)))
+             (work der (fx- i 1))))))
+
+;; Run all 50,000 cycles each repetition; keep the best valid run to limit preemption noise.
+(def- work-best ((der str) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let* ((start (sys-time-ns)) (ok (work der 50000)) (ns (fx- (sys-time-ns) start)))
+      (if (and ok (fx> ns 0)) (work-best der (fx- left 1) (if (fx< ns best) ns best)) -1))))
+
+;; Build a genuinely deep, definite-length input whose child lengths are all canonical.
+(def- nest ((s str) (left i64)) -> str
+  (if (fx= left 0) s
+    (let ((n (len s)))
+      (nest (cond ((fx< n 128) (cat (bytes-byte 48) (bytes-byte n) s))
+                  ((fx< n 256) (cat (sub (bytes-u32 33072) 0 2) (bytes-byte n) s))
+                  (else (cat (sub (bytes-u32 33328) 0 2) (bytes-byte (fxshr n 8)) (bytes-byte n) s)))
+            (fx- left 1)))))
+
+;; Share precisely the same child twice per level instead of constructing an exponential test fixture.
+(def- (dag v w) ((v v) (left i64)) -> w
+  (if (fx= left 0) (let ((k 1)) (vec-ref (vec 0 v) k))
+    (dag (r/some-val (a/asn1-constructed 0 16 (list v v))) (fx- left 1))))
+
+;; Allocate the 64 MiB string outside the timed region.
+(def- double ((s str) (left i64)) -> str
+  (if (fx= left 0) s (double (cat s s) (fx- left 1))))
+
+;; Measure a single rejection including the public API, excluding fixture allocation.
+(def- (reject-ns v w) ((mode i64) (deep str) (huge str) (shared v) (oversize w)) -> i64 !io
+  (let* ((start (sys-time-ns))
+         (ok (case mode
+               (0 (r/none-p (a/der-decode deep)))
+               (1 (r/none-p (a/der-decode (bytes-u32 32816))))
+               (2 (r/none-p (a/der-encode shared)))
+               (else (and (r/none-p (a/der-decode huge)) (r/none-p (a/der-encode oversize))
+                          (r/none-p (a/pem-decode-all huge)) (r/none-p (a/x509-parse huge))))))
+         (ns (fx- (sys-time-ns) start)))
+    (if ok ns -1)))
+
+;; Calibrate the rejection gate independently for each rejection category.
+(def- (reject-best v w) ((mode i64) (deep str) (huge str) (shared v) (oversize w) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let ((ns (reject-ns mode deep huge shared oversize)))
+      (if (fx> ns 0) (reject-best mode deep huge shared oversize (fx- left 1) (if (fx< ns best) ns best)) -1))))
+
+;; Track positivity and the strict time limit for each independent bomb case.
+(def- fast-reject? ((ns i64)) -> bool
+  (and (fx> ns 0) (fx< ns 1000000)))
+
+;; Use a single pass/fail marker and report measured nanoseconds for all five gates.
+(def main () -> str !io
+  (let* ((run (work-best (certificate) 7 10000000000))
+         (deep (nest (sub (bytes-u32 5) 0 2) 128)) (huge (double "x" 26))
+         (shared (dag (r/some-val (a/asn1-primitive 0 5 "")) 30))
+         (oversize (r/some-val (a/asn1-primitive 0 4 huge)))
+         (depth (reject-best 0 deep huge shared oversize 9 1000000000))
+         (indef (reject-best 1 deep huge shared oversize 9 1000000000))
+         (expand (reject-best 2 deep huge shared oversize 9 1000000000))
+         (bytes (reject-best 3 deep huge shared oversize 9 1000000000)))
+    (cat (if (and (fx> run 0) (fx< run 100000000) (fast-reject? depth) (fast-reject? indef) (fast-reject? expand) (fast-reject? bytes))
+           "ASN1_SCALE_OK " "FAIL: ")
+         "50000 mixed rounds=" (str run) " ns; depth=" (str depth) ", indefinite=" (str indef)
+         ", shared DAG=" (str expand) ", 64 MiB=" (str bytes) " ns")))

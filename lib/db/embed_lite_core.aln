@@ -1,0 +1,110 @@
+;;; lib/db/embed_lite_core.aln -- Shared fixture generators and benchmark kernels for the embedded profiles
+;;; 100% pure (--caps none --strict-types -O2), no export-c: embed_lite_wasm and embed_lite_c link
+;;; these kernels instead of carrying copy-pasted PK, secondary-index, ColSegment and reactive loops.
+
+(module db.embed_lite_core
+  (export gen-bal gen-code account-fixture-row pk-sum idx-sum seg-sum-ge sum-ge-reps fixture-sum-ge-reps reactive-run)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.btree :as bt)
+  (import db.embed_wasm_accounts :as acct)
+
+  ;; Deterministic balance in [0, 99999]; reducing id first keeps the multiply inside the 61-bit range.
+  (def gen-bal ((id i64)) -> i64
+    (fxmod (fx+ (fx* (fxmod id 100000) 7919) 13) 100000))
+
+  ;; Deterministic secondary index code in [0, 4999]; reduces out-of-range IDs before multiply to prevent 61-bit wrap.
+  (def gen-code ((id i64)) -> i64
+    (let ((r (if (fx= (fxshr id 45) 0) id (fxmod id 5000))))
+      (fxmod (fx+ (fx* r 31337) 7) 5000)))
+
+  ;; Fixture row for account id with balance bal and the deterministic code.
+  (def account-fixture-row ((id i64) (bal i64)) -> dbt/DbRow
+    (acct/account-row id bal (gen-code id)))
+
+  ;; Overflow-safe pseudo-random probe key in [0, n-1] matching the JS, C and Python baselines.
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
+    (fxmod (fx* im cm) n))
+
+  ;; Advance im = i mod n by one step without division.
+  (def- next-mod ((im i64) (n i64)) -> i64
+    (let ((j (fx+ im 1)))
+      (if (fx>= j n) 0 j)))
+
+  ;; Probe the persistent PK map directly, bypassing per-lookup Result allocation.
+  (def- pk-loop ((rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((row (get rows (probe-key im cm n))))
+        (pk-loop rows n cm (next-mod im n) (fx- rem 1) (if row (fx+ acc (acct/row-balance row)) acc)))))
+
+  ;; Balance checksum of n-lookups probes over the n fixture rows.
+  (def pk-sum ((rows (map i64 dbt/DbRow)) (n i64) (n-lookups i64)) -> i64
+    (pk-loop rows n (fxmod 2654435761 n) 0 n-lookups 0))
+
+  ;; Walk each equality range of the fixed secondary tree directly instead of materializing matches.
+  (def- idx-loop ((tree bt/OrdTree) (rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((c (gen-code (probe-key im cm n))))
+        (idx-loop tree rows n cm (next-mod im n) (fx- rem 1) (acct/code-balance tree rows c acc)))))
+
+  ;; Balance checksum of n-lookups secondary-index equality probes over the n fixture rows.
+  (def idx-sum ((tree bt/OrdTree) (rows (map i64 dbt/DbRow)) (n i64) (n-lookups i64)) -> i64
+    (idx-loop tree rows n (fxmod 2654435761 n) 0 n-lookups 0))
+
+  ;; Checked (sum . count) of accounts balances >= thresh via a fresh ColSegment, or nil on error.
+  (def seg-sum-ge ((snap st/DbSnap) (thresh i64)) -> (? (pair i64 i64))
+    (match (st/db-build-col-segment snap 1 2)
+      ((res/Err _) nil)
+      ((res/Ok seg)
+       (match (st/db-col-sum-where-ge seg thresh)
+         ((res/Ok pr) pr)
+         ((res/Err _) nil)))))
+
+  ;; Repeat st/db-col-sum-where-ge rem times over one ColSegment, returning the last sum or -1.
+  (def- col-sum-rep-loop ((seg st/ColSegment) (thresh i64) (rem i64) (last i64)) -> i64
+    (if (fx<= rem 0) last
+      (match (st/db-col-sum-where-ge seg thresh)
+        ((res/Ok pr) (col-sum-rep-loop seg thresh (fx- rem 1) (car pr)))
+        ((res/Err _) -1))))
+
+  ;; Build the balance ColSegment once and run reps filtered SUM (>= thresh) scans, or -1 on error.
+  (def sum-ge-reps ((snap st/DbSnap) (thresh i64) (reps i64)) -> i64
+    (match (st/db-build-col-segment snap 1 2)
+      ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
+      ((res/Err _) -1)))
+
+  ;; Fill a ColSegment's balance lane from the deterministic accounts fixture without boxing DbRows.
+  (def- fill-fixture-vals ((vals !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) vals
+      (fill-fixture-vals (i64-vec-set vals i (gen-bal i)) (fx+ i 1) n)))
+
+  ;; Build the balance ColSegment directly from the fixture and run reps filtered SUM (>= thresh) scans.
+  (def fixture-sum-ge-reps ((n-rows i64) (thresh i64) (reps i64)) -> i64
+    (let ((seg (st/make-colsegment "0123456789abcdef" 1 0 2 (i64-vec-make 0 0)
+                 (fill-fixture-vals (i64-vec-make n-rows 0) 0 n-rows) (i64-vec-make n-rows 1))))
+      (col-sum-rep-loop seg thresh reps 0)))
+
+  ;; Apply ticks i..n-ticks to snap while maintaining the live (sum, count) and published delta version.
+  ;; At the end the aggregate must equal a ColSegment recompute; any mismatch or failed update yields nil.
+  (def- react-loop ((snap st/DbSnap) (th i64) (sum i64) (cnt i64) (ver i64) (n-rows i64) (i i64) (n-ticks i64))
+      -> (? (pair i64 i64))
+    (if (fx>= i n-ticks)
+      (let ((pr (seg-sum-ge snap th)))
+        (if (and pr (fx= (car pr) sum) (fx= (cdr pr) cnt)) (cons sum ver) nil))
+      (let* ((pk (fxmod (fx* i 37) n-rows))
+             (new-bal (fxmod (fx+ (fx* (fxmod i 100000) 7919) 101) 100000))
+             (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))
+             (next (acct/try-update-balance-row snap (account-fixture-row pk new-bal)))
+             (dsum (fx- (if (fx>= new-bal th) new-bal 0) (if (fx>= old-bal th) old-bal 0)))
+             (dcnt (fx- (if (fx>= new-bal th) 1 0) (if (fx>= old-bal th) 1 0))))
+        (if (null next) nil
+          (react-loop next th (fx+ sum dsum) (fx+ cnt dcnt)
+            (if (and (fx= dsum 0) (fx= dcnt 0)) ver (fx+ ver 1)) n-rows (fx+ i 1) n-ticks)))))
+
+  ;; Run n-ticks incremental balance updates over a fixture snapshot of n-rows rows.
+  ;; Returns the verified (live-sum . delta-version), or nil when the view disagrees with a recompute.
+  (def reactive-run ((snap st/DbSnap) (n-rows i64) (n-ticks i64) (thresh i64)) -> (? (pair i64 i64))
+    (let ((pr (seg-sum-ge snap thresh)))
+      (if (null pr) nil (react-loop snap thresh (car pr) (cdr pr) 0 n-rows 0 n-ticks)))))

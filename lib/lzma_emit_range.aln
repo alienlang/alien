@@ -1,0 +1,95 @@
+;;; Adaptive LZMA range encoder with packed, checked output storage.
+(module lzma_emit_range
+  (export start bit tree reverse-tree direct finish overflow? bytes-written)
+  (import result :as res)
+  (import lzma_model :as m)
+
+  ;; LZMA's standard lc=3, lp=0 model uses 8006 lanes. Output occupies 24 bits per lane.
+  (def start ((cap i64)) -> !i32-vec
+    (let* (((v !i32-vec) (i32-vec-make (fx+ 8006 (fx/ (fx+ cap 2) 3)) 1024))
+           ((v !i32-vec) (i32-vec-set v 0 -1)) ((v !i32-vec) (i32-vec-set v 1 0))
+           ((v !i32-vec) (i32-vec-set v 2 0)) ((v !i32-vec) (i32-vec-set v 3 0))
+           ((v !i32-vec) (i32-vec-set v 4 0)) ((v !i32-vec) (i32-vec-set v 5 0))
+           ((v !i32-vec) (i32-vec-set v 9 0)) ((v !i32-vec) (i32-vec-set v 10 cap)))
+      (i32-vec-set v 11 1)))
+
+  ;; Overflow is sticky; callers can select a bounded raw LZMA2 chunk instead.
+  (def overflow? ((v i32-vec)) -> bool (fx< (at v 9) 0))
+
+  ;; Returns the count of fully committed output bytes, without pending carry bytes.
+  (def bytes-written ((v i32-vec)) -> i64 (at v 9))
+
+  ;; Stores one byte without requiring a full word per byte or overrunning the cap.
+  (def- put-byte ((v !i32-vec) (b i64)) -> !i32-vec
+    (let ((p (at v 9)))
+      (cond ((fx< p 0) v)
+            ((fx= p (at v 10)) (i32-vec-set v 9 -1))
+            (t (let* ((j (fx+ 8006 (fx/ p 3))) (k (fxshl (fxmod p 3) 3))
+                      (word (if (fx= k 0) b (fxor (at v j) (fxshl b k))))
+                      ((v !i32-vec) (i32-vec-set v j word)))
+                 (i32-vec-set v 9 (fx+ p 1)))))))
+
+  ;; Outputs postponed 0xff bytes with the resolved carry.
+  (def- deferred ((v !i32-vec) (left i64) (b i64)) -> !i32-vec
+    (if (or (fx= left 0) (fx< (at v 9) 0)) v
+      (deferred (put-byte v b) (fx- left 1) b)))
+
+  ;; Resolves carry before shifting in a fresh low byte. Keep the 33rd bit separate from the low word.
+  (def- shift-low ((v !i32-vec)) -> !i32-vec
+    (let* ((low (m/as-u32 (at v 1))) (carry (at v 2)) (cache (at v 3)) (n (at v 11))
+           (flush (or (fx< low 4278190080) (fx> carry 0)))
+           ((v !i32-vec) (if flush (deferred (put-byte v (fxand (fx+ cache carry) 255)) (fx- n 1)
+                                              (fxand (fx+ 255 carry) 255)) v))
+           ((v !i32-vec) (i32-vec-set v 3 (if flush (fxshr low 24) cache)))
+           ((v !i32-vec) (i32-vec-set v 11 (if flush 1 (fx+ n 1))))
+           ((v !i32-vec) (i32-vec-set v 1 (m/as-s32 (m/as-u32 (fxshl low 8))))))
+      (i32-vec-set v 2 0)))
+
+  ;; Writes the post-decision interval and normalizes its high byte when necessary.
+  (def- set-interval ((v !i32-vec) (range i64) (low i64)) -> !i32-vec
+    (let* ((short (fx< range 16777216))
+           ((v !i32-vec) (i32-vec-set v 0 (m/as-s32 (if short (fxshl range 8) range))))
+           ((v !i32-vec) (i32-vec-set v 1 (m/as-s32 (m/as-u32 low))))
+           ((v !i32-vec) (i32-vec-set v 2 (fxshr low 32))))
+      (if short (shift-low v) v)))
+
+  ;; Codes a bit with the selected 11-bit adaptive model.
+  (def bit ((v !i32-vec) (idx i64) (b i64)) -> !i32-vec
+    (let* ((r (m/as-u32 (at v 0))) (lo (fxor (fxshl (at v 2) 32) (m/as-u32 (at v 1))))
+           (pr (at v idx)) (split (fx* (fxshr r 11) pr)))
+      (if (fx= b 0) (set-interval (i32-vec-set v idx (fx+ pr (fxshr (fx- 2048 pr) 5))) split lo)
+        (set-interval (i32-vec-set v idx (fx- pr (fxshr pr 5))) (fx- r split) (fx+ lo split)))))
+
+  ;; Walks from the root to the code's leaf in either wire bit order.
+  (def- tree-loop ((v !i32-vec) (base i64) (n i64) (k i64) (x i64) (q i64) (rev bool)) -> !i32-vec
+    (if (fx= k n) v
+      (let ((b (fxand (fxshr x (if rev k (fx- (fx- n 1) k))) 1)))
+        (tree-loop (bit v (fx+ base q) b) base n (fx+ k 1) x (fxor (fxshl q 1) b) rev))))
+
+  ;; Emits ordinary MSB-first paths for literal-independent lengths and slots.
+  (def tree ((v !i32-vec) (base i64) (n i64) (x i64)) -> !i32-vec (tree-loop v base n 0 x 1 nil))
+
+  ;; Emits LSB-first paths for distance suffix and alignment trees.
+  (def reverse-tree ((v !i32-vec) (base i64) (n i64) (x i64)) -> !i32-vec (tree-loop v base n 0 x 1 t))
+
+  ;; Emits equiprobable MSB-first bits without modifying the adaptive probability table.
+  (def direct ((v !i32-vec) (n i64) (x i64)) -> !i32-vec
+    (if (fx= n 0) v
+      (let* ((k (fx- n 1)) (b (fxand (fxshr x k) 1)) (r (fxshr (m/as-u32 (at v 0)) 1))
+             (lo (fxor (fxshl (at v 2) 32) (m/as-u32 (at v 1)))))
+        (direct (set-interval v r (if (fx= b 0) lo (fx+ lo r))) k x))))
+
+  ;; Turns the final interval into exactly five byte shifts as required by LZMA.
+  (def- seal ((v !i32-vec) (left i64)) -> i32-vec
+    (if (fx= left 0) v (seal (shift-low v) (fx- left 1))))
+
+  ;; Converts checked output words to a string, without reading their unused padding bytes.
+  (def- unpack ((v i32-vec) (p i64) (n i64) (dst !strbuf)) -> str
+    (if (fx= p n) (strbuf-to-str dst)
+      (let* ((j (fx+ 8006 (fx/ p 3))) (k (fxshl (fxmod p 3) 3)))
+        (unpack v (fx+ p 1) n (strbuf-push-byte! dst (fxand (fxshr (at v j) k) 255))))))
+
+  ;; Produces the finished range payload or None if it exceeded its caller's byte limit.
+  (def finish ((v !i32-vec)) -> (res/Option str)
+    (let* ((done (seal v 5)) (n (bytes-written done)))
+      (if (fx< n 0) (res/None) (res/Some (unpack done 0 n (strbuf-new n)))))))

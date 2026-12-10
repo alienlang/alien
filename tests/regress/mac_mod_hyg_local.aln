@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; template-bound names and macro params are not qualified; quoted data stays data
+(module m3
+  (export f twice)
+  (def f (x) (+ x 1))
+  (defmacro twice (f2 x) `(let ((f (lambda (y) (* y 3)))) (list (f ,x) (,f2 ,x) 'f))))
+(import m3)
+(def main () (twice f 5))

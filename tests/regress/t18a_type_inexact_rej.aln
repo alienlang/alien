@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: An inexact element type is not admissible against any.
+(def f (v) (match v ((: w (vec i64)) (len w)) (_ 0)))
+(def main () (f (vec 1)))

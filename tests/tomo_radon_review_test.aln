@@ -1,0 +1,111 @@
+;;; Review regressions for fan seams, outer detector bins and binary64 iteration scale.
+(import result :as r)
+(import tomo_fbp :as fb)
+(import tomo_iter :as it)
+(import tomo_radon :as tr)
+
+;; A macro keeps a checked setup failure local to its oracle.
+(defmacro with-ok (xs body)
+  (let ((go (lambda (self bs)
+              (if (null bs) body
+                (list 'match (car (cdr (car bs))) (list (list 'r/Err '_) nil)
+                      (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+    (go go xs)))
+;; A duplicated full-scan endpoint is invalid even when the subtracted span rounds below a turn.
+(def- fan-wrap ((lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-from-list (list 100.3 101.8 103.4 104.9 (f64+ 100.3 6.283185307179586)))))
+    (with-ok ((g (tr/tomo-geometry 'fan-flat 1 1 7 1.0 0.25 2.0 4.0 a lim)))
+      (match (fb/tomo-fbp-fan g (f64-vec-make 35 1.0) 'ram-lak nil lim) ((r/Ok _) nil) ((r/Err _) t)))))
+;; Zero interior detector bins isolate the two endpoint samples in each view.
+(def- edges ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len out)) out
+    (let ((j (fxmod i 7)))
+      (edges (fx+ i 1) (f64-vec-set out i (if (or (fx= j 0) (fx= j 6)) 1.0 0.0))))))
+;; The reconstructed center must keep the nonzero ramp response from the outermost fan rays.
+(def- fan-endpoint ((lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-from-list (list 0.0 1.5707963267948966 3.141592653589793 4.71238898038469)))
+        (b (f64-vec-from-list (list 0.0 1.5707963267948966))) (d 59653333.333333336))
+    (with-ok ((sc (tr/tomo-fan-sincos 'fan-flat (f64* d 3.0) 4.0))
+              (gf (tr/tomo-geometry 'fan-flat 1 1 7 1.0 d 2.0 4.0 a lim))
+              (gp (tr/tomo-geometry 'parallel 1 1 7 1.0 (f64/ (f64* 4.0 (car sc)) 6.0) 0.0 0.0 b lim))
+              (f (fb/tomo-fbp-fan gf (edges 0 (f64-vec-make 28 0.0)) 'ram-lak nil lim))
+              (p (fb/tomo-fbp-parallel gp (edges 0 (f64-vec-make 14 0.0)) 'ram-lak lim)))
+      (let* ((ref (f64-vec-ref p 0)) (delta (f64- (f64-vec-ref f 0) ref)))
+        (and (f64< ref -0.01) (f64< delta 1.0e-13) (f64> delta -1.0e-13))))))
+;; One pixel and one unit-length ray give a known scalar solution at all finite scales.
+(def- scale-check ((z f64) (lim tr/TomoLimits)) -> bool
+  (let ((zero (f64-vec-make 1 0.0)) (observed (f64-vec-make 1 z)))
+    (with-ok ((g (tr/tomo-geometry 'parallel 1 1 1 1.0 1.0 0.0 0.0 zero lim)) (p (tr/tomo-plan g lim))
+              (u (it/tomo-sirt p observed zero 2 1.0 t lim)) (v (it/tomo-fista-tv p observed zero 0.0 2 2 t lim)))
+      (and (f64= (f64-vec-ref u 0) z) (f64= (f64-vec-ref v 0) z)))))
+;; Independent unit rays yield the 2-pixel TV prox of (0,1), namely (lambda,1-lambda).
+(def- tiny-tv ((lambda f64) (lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-make 1 0.0)) (z (f64-vec-make 2 0.0)) (y (f64-vec-from-list (list 0.0 1.0))))
+    (with-ok ((g (tr/tomo-geometry 'parallel 2 1 2 1.0 1.0 0.0 0.0 a lim)) (p (tr/tomo-plan g lim))
+              (v (it/tomo-fista-tv p y z lambda 1 2 t lim)))
+      (let ((ratio (f64/ (f64-vec-ref v 0) lambda)))
+        (and (f64> ratio 0.999999999999) (f64< ratio 1.000000000001) (f64= (f64-vec-ref v 1) 1.0))))))
+;; Uniformly spaced angle vector for seam-rounding fan regression tests.
+(def- lin-angles ((v !f64-vec) (i i64) (n i64) (a0 f64) (da f64)) -> f64-vec
+  (if (fx= i n) v
+    (lin-angles (f64-vec-set v i (f64+ a0 (f64* (f64 i) da))) (fx+ i 1) n a0 da)))
+;; Nearly-axis-aligned rays on grid lines must choose the exact entry cell when o + start*d rounds to an integer.
+(def- siddon-entry ((lim tr/TomoLimits)) -> bool
+  (let ((ap (f64-vec-from-list (list 1.5707963267948966 1.0e-100)))
+        (af (f64-vec-from-list (list 1.5707963267948966))))
+    (with-ok ((gp (tr/tomo-geometry 'parallel 4 4 9 1.0 0.5 0.0 0.0 ap lim)) (pp (tr/tomo-plan gp lim))
+              (rp (tr/tomo-radon-adjoint pp (f64-vec-set (f64-vec-make 18 0.0) 6 1.0)))
+              (rt (tr/tomo-radon-adjoint pp (f64-vec-set (f64-vec-make 18 0.0) 11 1.0)))
+              (gf (tr/tomo-geometry 'fan-flat 4 4 3 1.0 0.5 4.0 8.0 af lim)) (pf (tr/tomo-plan gf lim))
+              (rf (tr/tomo-radon-adjoint pf (f64-vec-set (f64-vec-make 3 0.0) 1 1.0))))
+      (and (f64= (f64-vec-ref rp 10) 1.0) (f64= (f64-vec-ref rp 11) 1.0)
+           (f64= (f64-vec-ref rp 14) 0.0) (f64= (f64-vec-ref rp 15) 0.0)
+           (f64= (f64-vec-ref rt 1) 1.0) (f64= (f64-vec-ref rt 0) 0.0)
+           (f64= (f64-vec-ref rf 14) 1.0) (f64= (f64-vec-ref rf 13) 0.0)))))
+;; Maximum absolute difference across all elements of two equal-length vectors.
+(def- max-diff ((u f64-vec) (v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx= i (f64-vec-len u)) acc
+    (let* ((d (f64- (f64-vec-ref u i) (f64-vec-ref v i))) (a (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-diff u v (fx+ i 1) (if (f64> a acc) a acc)))))
+;; Minimal Parker short scans must not drop or mis-clamp a seam ray when span rounds below pi+2*gmax.
+(def- parker-seam ((lim tr/TomoLimits)) -> bool
+  (let* ((ag 0.5235987755982988) (req (f64+ 3.141592653589793 (f64* 2.0 ag)))
+         (a0 (lin-angles (f64-vec-make 12 0.0) 0 12 0.0 (f64/ req 11.0)))
+         (au (lin-angles (f64-vec-make 12 0.0) 0 12 0.0 (f64/ (f64- req 5.0e-13) 11.0)))
+         (ar (lin-angles (f64-vec-make 12 0.0) 0 12 0.0 (f64/ (f64+ req 1.0e-9) 11.0)))
+         (a10 (lin-angles (f64-vec-make 12 0.0) 0 12 10.0 (f64/ req 11.0)))
+         (a10r (lin-angles (f64-vec-make 12 0.0) 0 12 10.0 (f64/ (f64+ req 1.0e-9) 11.0)))
+         (y (f64-vec-make 36 1.0)) (ell (f64-vec-from-list (list 1.0 2.6 2.1 0.35 -0.25 0.4))))
+    (with-ok ((g0 (tr/tomo-geometry 'fan-angular 4 4 3 0.1 ag 3.0 6.0 a0 lim))
+              (gu (tr/tomo-geometry 'fan-angular 4 4 3 0.1 ag 3.0 6.0 au lim))
+              (gr (tr/tomo-geometry 'fan-angular 4 4 3 0.1 ag 3.0 6.0 ar lim))
+              (g10 (tr/tomo-geometry 'fan-angular 4 4 3 0.1 ag 3.0 6.0 a10 lim))
+              (g10r (tr/tomo-geometry 'fan-angular 4 4 3 0.1 ag 3.0 6.0 a10r lim))
+              (v0 (fb/tomo-fbp-fan g0 y 'ram-lak t lim)) (vu (fb/tomo-fbp-fan gu y 'ram-lak t lim))
+              (v10 (fb/tomo-fbp-fan g10 y 'ram-lak t lim))
+              (eu (tr/tomo-ellipse-sinogram gu ell lim)) (er (tr/tomo-ellipse-sinogram gr ell lim))
+              (e10 (tr/tomo-ellipse-sinogram g10 ell lim)) (e10r (tr/tomo-ellipse-sinogram g10r ell lim))
+              (ru (fb/tomo-fbp-fan gu eu 'ram-lak t lim)) (rr (fb/tomo-fbp-fan gr er 'ram-lak t lim))
+              (r10 (fb/tomo-fbp-fan g10 e10 'ram-lak t lim)) (r10r (fb/tomo-fbp-fan g10r e10r 'ram-lak t lim)))
+      (let ((d0 (f64- (f64-vec-ref v10 0) (f64-vec-ref v0 0))))
+        (and (f64= (f64-vec-ref vu 0) (f64-vec-ref v0 0)) (f64> d0 -1.0e-3) (f64< d0 1.0e-3)
+             (f64< (max-diff ru rr 0 0.0) 1.0e-6) (f64< (max-diff r10 r10r 0 0.0) 1.0e-6))))))
+;; Huge TV penalties must neither overflow step*lambda to NaN nor underflow tiny image differences to zero.
+(def- huge-tv ((lim tr/TomoLimits)) -> bool
+  (let ((a2 (f64-vec-from-list (list 0.0 1.5707963267948966))) (a1 (f64-vec-make 1 0.0)))
+    (with-ok ((g1 (tr/tomo-geometry 'parallel 2 2 2 0.1 0.1 0.0 0.0 a2 lim)) (p1 (tr/tomo-plan g1 lim))
+              (v1 (it/tomo-fista-tv p1 (f64-vec-from-list (list 0.0 1.0 0.0 1.0))
+                                    (f64-vec-from-list (list 0.0 1.0 2.0 3.0)) 1.0e307 5 10 t lim))
+              (g2 (tr/tomo-geometry 'parallel 2 1 2 1.0 10.0 0.0 0.0 a1 lim)) (p2 (tr/tomo-plan g2 lim))
+              (v2 (it/tomo-fista-tv p2 (f64-vec-make 2 0.0) (f64-vec-from-list (list 0.0 1.0e-20)) 1.0e305 1 20 t lim)))
+      (and (tr/tomo-data-finite? v1) (f64> (f64-vec-ref v2 0) 4.0e-21) (f64< (f64-vec-ref v2 1) 6.0e-21)))))
+;; Report independent outcomes so the old-library run proves the expected failures without short-circuiting.
+(def main () -> str
+  (let* ((lim (tr/tomo-default-limits)) (w (fan-wrap lim)) (e (fan-endpoint lim))
+         (lo (scale-check 1.0e-165 lim)) (hi (scale-check 1.0e160 lim))
+         (norm (tiny-tv 1.0e-200 lim)) (sub (tiny-tv 1.0e-310 lim))
+         (se (siddon-entry lim)) (ps (parker-seam lim)) (ht (huge-tv lim)))
+    (cat "TOMO_REVIEW wrap=" (str w) " edge=" (str e) " low=" (str lo) " high=" (str hi)
+         " tiny_tv=" (str norm) " subnormal_tv=" (str sub)
+         " entry=" (str se) " seam=" (str ps) " huge_tv=" (str ht)
+         (if (and w e lo hi norm sub se ps ht) " ALL_TESTS_PASSED" ""))))

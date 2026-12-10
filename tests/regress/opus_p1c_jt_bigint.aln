@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Jump threading (opus p1c) evaluates join branches from edge constants: a fixnum whose tagged word does not fit a
+;; fixnum (|n| >= 2^57) once crashed the compiler with "Expected integer". Exact words stay fixnum-sized (large
+;; constants only prove their fixnum tag), at both boundaries of the exact range and at the fixnum limits.
+(def p1c-big-pos (p)
+  (let ((v (if p 144115188075855872 (cons 1 2))))
+    (if (pairp v) (car v) v)))
+
+(def p1c-big-neg (p)
+  (let ((v (if p -144115188075855873 (cons 3 4))))
+    (if (pairp v) (car v) v)))
+
+(def p1c-edge-neg (p)
+  (let ((v (if p -144115188075855872 (cons 5 6))))
+    (if (pairp v) (car v) v)))
+
+(def p1c-big-max (p)
+  (let ((v (if p 1152921504606846975 nil)))
+    (if (null v) 'none v)))
+
+(def p1c-big-min (p)
+  (let ((v (if p -1152921504606846976 'sym)))
+    (if (symbolp v) 'symbol v)))
+
+(def p1c-big-eq (p x)
+  (let ((v (if p 1152921504606846975 x)))
+    (cond
+      ((eq v 1152921504606846975) 'max)
+      ((pairp v) (car v))
+      (t 'other))))
+
+(def main ()
+  (list (p1c-big-pos t) (p1c-big-pos nil) (p1c-big-neg t) (p1c-big-neg nil) (p1c-edge-neg t) (p1c-edge-neg nil)
+    (p1c-big-max t) (p1c-big-max nil) (p1c-big-min t) (p1c-big-min nil)
+    (p1c-big-eq t nil) (p1c-big-eq nil '(9)) (p1c-big-eq nil 'z)))

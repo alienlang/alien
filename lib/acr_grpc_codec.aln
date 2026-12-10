@@ -1,0 +1,530 @@
+;;; lib/acr_grpc_codec.aln -- Pure gRPC Wire Codec, Metadata, Header Validation & HPACK Helpers
+;;; Macro-free internal helper sub-module imported by lib/acr_grpc.aln and lib/acr_grpc_tls.aln.
+
+(module acr_grpc_codec
+  (export
+    imin ms-until u32-be u16-be rd-u16 rd-u32 starts-with ends-with
+    grpc-pct-encode grpc-pct-decode grpc-base64-encode grpc-base64-decode grpc-binary-metadata-values
+    grpc-parse-timeout grpc-format-timeout grpc-http-status-to-code parse-digits
+    md-to-wire md-decode pairs-to-map grpc-content-type-p
+    GsReqHdrs make-gsreqhdrs gsreqhdrs-err gsreqhdrs-pseudo gsreqhdrs-headers
+    gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len
+    header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok)
+  (import acr_h2 :as h2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status Mapping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smaller of two integers.
+  (def imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Convert a monotonic deadline to a receive timeout without expiring early.
+  (def ms-until ((deadline i64) (now i64)) -> i64
+    (if (fx<= deadline now) 0 (ceil-div (fx- deadline now) 1000000)))
+
+  ;; Encode v as 4 big-endian bytes.
+  (def u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Encode v as 2 big-endian bytes.
+  (def u16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Read a big-endian 16-bit integer at off.
+  (def rd-u16 ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Read a big-endian 32-bit integer at off.
+  (def rd-u32 ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 24)
+          (fxor (fxshl (byte s (fx+ off 1)) 16)
+                (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
+
+  ;; True when s begins with prefix.
+  (def starts-with ((s str) (prefix str)) -> bool
+    (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+
+  ;; True when s ends with suffix.
+  (def ends-with ((s str) (suffix str)) -> bool
+    (let ((n (len s)) (k (len suffix)))
+      (and (fx>= n k) (equal (sub s (fx- n k) n) suffix))))
+
+  ;; Upper-case hexadecimal digit for a nibble.
+  (def- hex-char ((n i64)) -> str
+    (sub "0123456789ABCDEF" n (fx+ n 1)))
+
+  ;; Value of an ASCII hexadecimal digit, or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
+  ;; or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
+  (def- pct-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (pct-enc-loop s (fx+ i 1) n
+          (cons (if (or (fx< c 32) (fx> c 126) (fx= c 37) (and (fx= c 32) (or (fx= i 0) (fx= i (fx- n 1)))))
+                  (cat "%" (hex-char (fxshr c 4)) (hex-char (fxand c 15)))
+                  (sub s i (fx+ i 1)))
+                acc)))))
+
+  ;; Percent-encode a status message for the grpc-message header.
+  (def grpc-pct-encode ((s str)) -> str
+    (pct-enc-loop s 0 (len s) nil))
+
+  ;; Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
+  (def- pct-dec-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (if (and (fx= c 37) (fx< (fx+ i 2) n)
+                 (fx>= (hex-val (byte s (fx+ i 1))) 0) (fx>= (hex-val (byte s (fx+ i 2))) 0))
+          (pct-dec-loop s (fx+ i 3) n
+            (cons (bytes-byte (fxor (fxshl (hex-val (byte s (fx+ i 1))) 4) (hex-val (byte s (fx+ i 2))))) acc))
+          (pct-dec-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+
+  ;; Decode a percent-encoded grpc-message value.
+  (def grpc-pct-decode ((s str)) -> str
+    (pct-dec-loop s 0 (len s) nil))
+
+  ;; The standard Base64 alphabet.
+  (def- b64-alpha () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; One Base64 output character for a 6-bit value.
+  (def- b64-char ((v i64)) -> str
+    (sub (b64-alpha) v (fx+ v 1)))
+
+  ;; Padded Base64 encoding, three input bytes per step.
+  (def- b64-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((r (fx- n i))
+             (b0 (byte s i))
+             (b1 (if (fx> r 1) (byte s (fx+ i 1)) 0))
+             (b2 (if (fx> r 2) (byte s (fx+ i 2)) 0))
+             (chunk (cat (b64-char (fxshr b0 2)) (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))
+                         (if (fx> r 1) (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) "=")
+                         (if (fx> r 2) (b64-char (fxand b2 63)) "="))))
+        (b64-enc-loop s (fx+ i 3) n (cons chunk acc)))))
+
+  ;; Base64-encode binary metadata ("-bin" header values).
+  (def grpc-base64-encode ((s str)) -> str
+    (b64-enc-loop s 0 (len s) nil))
+
+  ;; Value of a standard RFC 4648 Base64 character, or -1.
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+      ((fx= c 43) 62)
+      ((fx= c 47) 63)
+      (t -1)))
+
+  ;; Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
+  (def- b64-dec-loop ((s str) (i i64) (n i64) (bits i64) (nbits i64) (acc (list str))) -> (? str)
+    (if (fx>= i n)
+      (if (or (fx>= nbits 6) (not (fx= (fxand bits (fx- (fxshl 1 nbits) 1)) 0)))
+        nil
+        (bytes-concat (reverse acc)))
+      (let ((v (b64-val (byte s i))))
+        (if (fx< v 0)
+          nil
+          (let ((b (fxand (fxor (fxshl bits 6) v) 4095))
+                (nb (fx+ nbits 6)))
+            (if (fx>= nb 8)
+              (b64-dec-loop s (fx+ i 1) n b (fx- nb 8)
+                (cons (bytes-byte (fxand (fxshr b (fx- nb 8)) 255)) acc))
+              (b64-dec-loop s (fx+ i 1) n b nb acc)))))))
+
+  ;; Strip trailing '=' padding (at most two) before decoding.
+  (def- b64-unpadded-len ((s str) (n i64) (k i64)) -> i64
+    (if (and (fx> n 0) (fx< k 2) (fx= (byte s (fx- n 1)) 61))
+      (b64-unpadded-len s (fx- n 1) (fx+ k 1))
+      n))
+
+  ;; Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
+  (def grpc-base64-decode ((s str)) -> (? str)
+    (let* ((n (b64-unpadded-len s (len s) 0))
+           (r (fxmod n 4))
+           (pad (fx- (len s) n)))
+      (if (or (fx= r 1) (and (fx> pad 0) (or (fx< r 2) (not (fx= pad (fx- 4 r))))))
+        nil
+        (b64-dec-loop s 0 n 0 0 nil))))
+
+  ;; Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+  (def parse-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Ceiling division for non-negative operands.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+  ;; rounding sub-millisecond units up; -1 when malformed.
+  (def grpc-parse-timeout ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 2) (fx> n 9))
+        -1
+        (let ((v (parse-digits s 0 (fx- n 1) 0))
+              (unit (byte s (fx- n 1))))
+          (cond
+            ((fx< v 0) -1)
+            ((fx= unit 72) (fx* v 3600000))
+            ((fx= unit 77) (fx* v 60000))
+            ((fx= unit 83) (fx* v 1000))
+            ((fx= unit 109) v)
+            ((fx= unit 117) (ceil-div v 1000))
+            ((fx= unit 110) (ceil-div v 1000000))
+            (t -1))))))
+
+  ;; Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+  ;; one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
+  (def grpc-format-timeout ((ms i64)) -> str
+    (cond
+      ((fx<= ms 0) "0m")
+      ((fx<= ms 99999999) (cat (str ms) "m"))
+      (t (cat (str (imin (fx+ (fx/ ms 1000) (if (fx= (fxmod ms 1000) 0) 0 1)) 99999999)) "S"))))
+
+  ;; Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+  (def grpc-http-status-to-code ((status i64)) -> i64
+    (cond
+      ((fx= status 400) 13)
+      ((fx= status 401) 16)
+      ((fx= status 403) 7)
+      ((fx= status 404) 12)
+      ((or (fx= status 429) (fx= status 502) (fx= status 503) (fx= status 504)) 14)
+      (t 2)))
+
+  ;; True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
+  (def- md-name-byte-ok ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+        (fx= c 45) (fx= c 95) (fx= c 46)))
+
+  ;; Check every byte of a metadata name from i.
+  (def- md-name-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((md-name-byte-ok (byte s i)) (md-name-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a non-empty, lowercase gRPC metadata name.
+  (def- md-name-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (md-name-loop s 0 (len s))))
+
+  ;; Check every byte of an ASCII metadata value from i (printable ASCII and space only).
+  (def- md-value-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 32) (fx<= (byte s i) 126)) (md-value-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a printable-ASCII metadata value.
+  (def- md-value-ok ((s str)) -> bool
+    (md-value-loop s 0 (len s)))
+
+  ;; Names an application may never set as custom metadata (transport and gRPC-reserved headers).
+  (def- md-reserved ((k str)) -> bool
+    (or (starts-with k "grpc-") (equal k "content-type") (equal k "te") (equal k "user-agent")
+        (equal k "host") (equal k "connection") (equal k "keep-alive") (equal k "proxy-connection")
+        (equal k "transfer-encoding") (equal k "upgrade") (equal k "content-length")))
+
+  ;; Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
+  ;; are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
+  ;; (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
+  (def md-to-wire ((md (map str str)) (keys (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null keys)
+      (reverse acc)
+      (let* ((k0 (car keys))
+             (k (string-downcase k0))
+             (v0 (get md k0))
+             (start (md-left v0 0 (len v0)))
+             (v (if (ends-with k "-bin") v0 (sub v0 start (md-right v0 start (len v0))))))
+        (cond
+          ((or (not (md-name-ok k)) (md-reserved k)) (md-to-wire md (cdr keys) acc))
+          ((ends-with k "-bin") (md-to-wire md (cdr keys) (cons (cons k (grpc-base64-encode v)) acc)))
+          ((md-value-ok v) (md-to-wire md (cdr keys) (cons (cons k v) acc)))
+          (t (md-to-wire md (cdr keys) acc))))))
+
+  ;; Trim HTTP optional whitespace from the left of one metadata value.
+  (def- md-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (md-left s (fx+ i 1) end) i))
+
+  ;; Trim HTTP optional whitespace from the right of one metadata value.
+  (def- md-right ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx< start end) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9)))
+      (md-right s start (fx- end 1)) end))
+
+  ;; Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
+  (def- md-bin-decode ((s str) (i i64) (acc (list str))) -> (list str)
+    (let* ((comma (bytes-find-byte s i 44))
+           (end (if (fx< comma 0) (len s) comma))
+           (start (md-left s i end))
+           (v (grpc-base64-decode (sub s start (md-right s start end)))))
+      (cond
+        ((null v) nil)
+        ((fx< comma 0) (reverse (cons v acc)))
+        (t (md-bin-decode s (fx+ comma 1) (cons v acc))))))
+
+  ;; Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
+  (def- md-bin-key ((k str)) -> str
+    (cat ":grpc-bin:" k))
+
+  ;; Read all decoded occurrences of a binary metadata key, in wire order.
+  ;; The ordinary metadata lookup still returns the first occurrence for compatibility.
+  (def grpc-binary-metadata-values ((md (map str str)) (k str)) -> (list str)
+    (let ((multi (md-bin-key k)))
+      (cond
+        ((has md multi) (md-bin-decode (get md multi) 0 nil))
+        ((and (ends-with k "-bin") (has md k)) (list (get md k)))
+        (t nil))))
+
+  ;; Decode binary metadata, retaining repeated occurrences and dropping malformed values.
+  (def- md-from-wire ((hdrs (map str str)) (keys (list str)) (acc (map str str))) -> (map str str)
+    (if (null keys)
+      acc
+      (let* ((k (car keys))
+             (v (get hdrs k)))
+        (if (ends-with k "-bin")
+          (let ((ds (md-bin-decode v 0 nil)))
+            (md-from-wire hdrs (cdr keys)
+              (cond
+                ((null ds) acc)
+                ((null (cdr ds)) (put acc k (car ds)))
+                (t (put (put acc k (car ds)) (md-bin-key k) v)))))
+          (md-from-wire hdrs (cdr keys) (put acc k v))))))
+
+  ;; Decode all "-bin" values of a header map.
+  (def md-decode ((hdrs (map str str))) -> (map str str)
+    (md-from-wire hdrs (map-keys hdrs) (map)))
+
+  ;; Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
+  (def pairs-to-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null ps) acc (pairs-to-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
+  (def grpc-content-type-p ((ct str)) -> bool
+    (let ((c (string-downcase ct)))
+      (or (equal c "application/grpc") (starts-with c "application/grpc+") (starts-with c "application/grpc;"))))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP/2 Header Validation & Bounded HPACK Decoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validated request header block: err is "" when well-formed.
+  (struct GsReqHdrs
+    (err str)
+    (pseudo (map str str))
+    (headers (map str str)))
+
+
+  ;; Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
+  (def- conn-specific-p ((k str)) -> bool
+    (or (equal k "connection") (equal k "keep-alive") (equal k "proxy-connection")
+        (equal k "transfer-encoding") (equal k "upgrade")))
+
+  ;; True when a header value holds no NUL, CR or LF byte.
+  (def- hv-ok-loop ((v str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (byte v i))) (or (fx= c 0) (fx= c 10) (fx= c 13))) nil)
+      (t (hv-ok-loop v (fx+ i 1) n))))
+
+  ;; True for ASCII SP or HTAB.
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
+  ;; SP or HTAB.
+  (def- hv-ok ((v str)) -> bool
+    (let ((n (len v)))
+      (and (hv-ok-loop v 0 n)
+           (or (fx= n 0) (not (or (ws-byte-p (byte v 0)) (ws-byte-p (byte v (fx- n 1)))))))))
+
+  ;; True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+  (def- hn-ok-loop ((k str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (byte k i))) (or (fx<= c 32) (fx>= c 127) (and (fx>= c 65) (fx<= c 90)) (fx= c 58))) nil)
+      (t (hn-ok-loop k (fx+ i 1) n))))
+
+  ;; A failed header validation result carrying detail d.
+  (def make-gsreqhdrs-err ((ps (map str str)) (hs (map str str)) (d str)) -> GsReqHdrs
+    (make-gsreqhdrs d ps hs))
+
+  ;; Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
+  (def- gs-join-hdrs ((frags (map str (list str))) (ks (list str)) (out (map str str))) -> (map str str)
+    (if (null ks)
+      out
+      (let* ((k (car ks))
+             (parts (get frags k)))
+        (gs-join-hdrs frags (cdr ks) (put out k (bytes-concat (reverse parts)))))))
+
+  ;; Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
+  (def gs-parse-hdrs ((pairs (list (pair str str))) (trailers-p bool) (seen-reg bool) (r GsReqHdrs)
+                      (frags (map str (list str)))) -> GsReqHdrs
+    (if (null pairs)
+      (gsreqhdrs-with-headers r (if trailers-p (map) (gs-join-hdrs frags (map-keys frags) (map))))
+      (let* ((k (car (car pairs)))
+             (v (cdr (car pairs)))
+             (ps (gsreqhdrs-pseudo r))
+             (hs (gsreqhdrs-headers r)))
+        (cond
+          ((fx= (len k) 0) (make-gsreqhdrs-err ps hs "empty header name"))
+          ((not (hv-ok v)) (make-gsreqhdrs-err ps hs "invalid header value"))
+          ((fx= (byte k 0) 58)
+           (cond
+             (trailers-p (make-gsreqhdrs-err ps hs "pseudo-header in trailers"))
+             (seen-reg (make-gsreqhdrs-err ps hs "pseudo-header after regular header"))
+             ((not (or (equal k ":method") (equal k ":scheme") (equal k ":path") (equal k ":authority")))
+              (make-gsreqhdrs-err ps hs (cat "unknown pseudo-header " k)))
+             ((has ps k) (make-gsreqhdrs-err ps hs (cat "duplicate pseudo-header " k)))
+             (t (gs-parse-hdrs (cdr pairs) trailers-p nil (gsreqhdrs-with-pseudo r (put ps k v)) frags))))
+          ((not (hn-ok-loop k 0 (len k))) (make-gsreqhdrs-err ps hs "invalid header name"))
+          ((conn-specific-p k) (make-gsreqhdrs-err ps hs (cat "connection-specific header " k)))
+          ((and (equal k "te") (not (equal v "trailers"))) (make-gsreqhdrs-err ps hs "te other than trailers"))
+          (t
+           (let* ((prev (get-or frags k nil))
+                  (parts (if (null prev) (list v) (cons v (cons (if (equal k "cookie") "; " ", ") prev)))))
+             (gs-parse-hdrs (cdr pairs) trailers-p t r (if trailers-p frags (put frags k parts)))))))))
+
+  ;; Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+  (def gs-req-hdrs ((pairs (list (pair str str)))) -> GsReqHdrs
+    (let* ((r (gs-parse-hdrs pairs nil nil (make-gsreqhdrs "" (map) (map)) (map)))
+           (ps (gsreqhdrs-pseudo r)))
+      (cond
+        ((not (equal (gsreqhdrs-err r) "")) r)
+        ((not (and (has ps ":method") (has ps ":scheme") (has ps ":path")))
+         (gsreqhdrs-with-err r "missing required pseudo-header"))
+        ((or (fx= (len (get ps ":method")) 0) (fx= (len (get ps ":scheme")) 0) (fx= (len (get ps ":path")) 0))
+         (gsreqhdrs-with-err r "empty required pseudo-header"))
+        (t r))))
+
+  ;; Skip a length-prefixed HPACK literal without decoding its string bytes.
+  (def- gs-hpack-skip-str ((block str) (pos i64)) -> i64
+    (match (h2/acr-h2-hpack-int-decode block pos 7)
+      ((h2/HpackIntErr _) -1)
+      ((h2/HpackIntOk size start)
+       (if (fx> size (fx- (len block) start)) -1 (fx+ start size)))))
+
+  ;; Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
+  (def- gs-hpack-field-end ((block str) (pos i64) (prefix i64)) -> i64
+    (match (h2/acr-h2-hpack-int-decode block pos prefix)
+      ((h2/HpackIntErr _) -1)
+      ((h2/HpackIntOk idx next)
+       (if (or (fx= prefix 7) (fx= prefix 5)) next
+         (let ((val (if (fx= idx 0) (gs-hpack-skip-str block next) next)))
+           (if (fx< val 0) -1 (gs-hpack-skip-str block val)))))))
+
+  ;; Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
+  ;; table size updates before retaining any pair. On overflow close the connection.
+  (def gs-hpack-decode ((ctx h2/HpackCtx) (block str) (pos i64) (size i64) (count i64) (upds i64)
+                         (acc (list (pair str str)))) -> h2/HpackDecodeRes
+    (if (fx= pos (len block))
+      (h2/HpackOk (reverse acc) ctx)
+      (let* ((b (byte block pos))
+             (prefix (cond ((fx>= b 128) 7) ((fx>= b 64) 6) ((fx>= b 32) 5) (t 4)))
+             (next (gs-hpack-field-end block pos prefix)))
+        (cond
+          ((fx< next 0) (h2/HpackErr "truncated HPACK representation"))
+          ((and (fx= prefix 5) (fx> count 0)) (h2/HpackErr "HPACK size update after header field"))
+          ((and (fx= prefix 5) (fx>= upds 32)) (h2/HpackErr "too many HPACK dynamic table size updates"))
+          ((and (not (fx= prefix 5)) (fx>= count 128)) (h2/HpackErr "too many decoded header fields"))
+          (t
+           (match (h2/acr-h2-hpack-decode ctx (sub block pos next))
+             ((h2/HpackErr detail) (h2/HpackErr detail))
+             ((h2/HpackOk fields ctx1)
+              (if (null fields)
+                (gs-hpack-decode ctx1 block next size count (fx+ upds 1) acc)
+                (let* ((p (car fields))
+                       (total (fx+ size (fx+ 32 (fx+ (len (car p)) (len (cdr p)))))))
+                  (if (fx> total 65536)
+                    (h2/HpackErr "decoded header list exceeds 64 KiB")
+                    (gs-hpack-decode ctx1 block next total (fx+ count 1) upds (cons p acc))))))))))))
+
+  ;; Strip PADDED and PRIORITY fields from a validated HEADERS payload.
+  (def strip-headers ((flags i64) (payload str)) -> str
+    (let* ((padded (not (fx= (fxand flags 8) 0)))
+           (prio (not (fx= (fxand flags 32) 0)))
+           (pad (if padded (byte payload 0) 0))
+           (start (fx+ (if padded 1 0) (if prio 5 0))))
+      (sub payload start (fx- (len payload) pad))))
+
+  ;; Strip PADDED bytes from a validated DATA payload.
+  (def strip-data ((flags i64) (payload str)) -> str
+    (if (fx= (fxand flags 8) 0)
+      payload
+      (sub payload 1 (fx- (len payload) (byte payload 0)))))
+
+  ;; Sum of fragment lengths.
+  (def chunks-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+  (def header-frames ((sid i64) (block str) (off i64) (max-frame i64) (es bool) (first bool)
+                      (acc (list str))) -> str
+    (let* ((n (len block))
+           (take (imin (fx- n off) max-frame))
+           (last (fx>= (fx+ off take) n))
+           (flags (fxor (if (and first es) 1 0) (if last 4 0)))
+           (frame (h2/acr-h2-encode-frame (if first 1 9) flags sid (sub block off (fx+ off take))))
+           (acc1 (cons frame acc)))
+      (if last
+        (bytes-concat (reverse acc1))
+        (header-frames sid block (fx+ off take) max-frame es nil acc1))))
+
+  ;; Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+  ;; metadata (the same rules as client metadata).
+  (def status-pairs ((status i64) (message str) (md (map str str))) -> (list (pair str str))
+    (let ((base (if (fx= (len message) 0)
+                  (list (cons "grpc-status" (str status)))
+                  (list (cons "grpc-status" (str status)) (cons "grpc-message" (grpc-pct-encode message))))))
+      (append base (md-to-wire md (map-keys md) nil))))
+
+  ;; Initial response header pairs for a gRPC response.
+  (def resp-pairs () -> (list (pair str str))
+    (list (cons ":status" "200") (cons "content-type" "application/grpc")
+          (cons "grpc-accept-encoding" "identity")))
+
+  ;; Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+  ;; and validated custom metadata.
+  (def call-headers ((md (map str str)) (timeout-ms i64)) -> (map str str)
+    (let* ((base (map "content-type" "application/grpc" "te" "trailers" "user-agent" "alien-grpc/1.0"))
+           (b1 (if (fx> timeout-ms 0) (put base "grpc-timeout" (grpc-format-timeout timeout-ms)) base)))
+      (pairs-to-map (md-to-wire md (map-keys md) nil) b1)))
+
+  ;; Parse a grpc-status value: a decimal code, or -1 when malformed.
+  (def parse-status ((s str)) -> i64
+    (if (or (fx= (len s) 0) (fx> (len s) 2)) -1
+      (let ((v (parse-digits s 0 (len s) 0)))
+        (if (fx> v 16) -1 v))))
+
+  ;; Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+  (def- path-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (byte s i))) (and (fx>= c 33) (fx<= c 126))) (path-ok-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+  (def grpc-path-ok ((path str)) -> bool
+    (and (fx> (len path) 0) (fx= (byte path 0) 47) (path-ok-loop path 0 (len path)))))

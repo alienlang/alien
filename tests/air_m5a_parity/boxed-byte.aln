@@ -1,0 +1,27 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: boxed-byte
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: boxed string/index byte and char-code-at reads, negative indices, UTF-8 multi-byte code units, escape chars.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Accumulate byte and char-code-at reads through opaque boxed arguments.
+(def- sum-boxed-bytes (s idx n acc)
+  (if (>= idx n)
+    acc
+    (let ((b (byte (box s) (box idx)))
+          (c (char-code-at (box s) (box idx))))
+      (sum-boxed-bytes s (+ idx 1) n (+ acc b c)))))
+
+(let* ((ascii (box "Az09!"))
+       (utf8 (box "λaΩ"))
+       (esc (box "A\t\nZ")))
+  (print (byte ascii (box 0)) (byte ascii (box 4)) (byte ascii (box -1)) (byte ascii (box -5)))
+  (print (char-code-at ascii (box 1)) (char-code-at ascii (box -2)))
+  (print (byte utf8 (box 0)) (byte utf8 (box 1)) (byte utf8 (box 2)) (byte utf8 (box -1)) (byte utf8 (box -2)))
+  (print (byte esc (box 0)) (byte esc (box 1)) (byte esc (box 2)) (byte esc (box 3)) (byte esc (box -2)))
+  (print (sum-boxed-bytes ascii 0 (len ascii) 0) (sum-boxed-bytes utf8 0 (len utf8) 0)))

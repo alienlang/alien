@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T11 Feature 2 rule 3: the joined effect set is the union, so it never satisfies the pure side again.
+(struct (Route !e) (h (fn (i64) i64 !e)))
+
+(def pure-h ((x i64)) -> i64 x)
+(def io-h ((x i64)) -> i64 !io (progn (print x) x))
+
+(def bad ((c bool)) -> (Route !pure) !io (if c (make-Route pure-h) (make-Route io-h)))
+
+(def main () -> i64 0)

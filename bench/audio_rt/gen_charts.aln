@@ -1,0 +1,200 @@
+#!/usr/bin/env alien-run
+;;; bench/audio_rt/gen_charts.aln -- Data-driven mobile-friendly Light/Dark SVG generator for Alien Audio DSP
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md section 10.6 & AGENTS.md responsive SVG rules).
+;;; Reads live timings directly from `bench/audio_rt/results_mac_a64.json` and `bench/audio_rt/results_w45.json`
+;;; (so `--check` fails immediately on JSON/SVG drift), XML-escapes all text, and enforces iPhone 13 358px
+;;; rendered font floors (`effective_px = font_size * 358 / 390 >= 12.0px` notes/badges, `>= 13.0px` labels,
+;;; `>= 15.0px` titles):
+;;;   - `docs/assets/bench/audio-rt-mac-{light,dark}.svg`
+;;;   - `docs/assets/bench/audio-rt-voice-{light,dark}.svg`
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/audio_rt/gen_charts.aln [--check]
+(import sh :as sh)
+(import str :as s)
+(import sjson :as sj)
+
+;; Color palette for Light (`dark-p = nil`) or Dark (`dark-p = t`) SVG themes.
+(struct Theme (bg str) (card str) (border str) (fg str) (muted str) (bar1 str) (bar2 str) (track str) (badge-bg str) (badge-fg str))
+
+;; Build Light or Dark color palette.
+(def- mk-theme ((dark-p bool)) -> Theme
+  (if dark-p
+    (make-theme "#0d1117" "#161b22" "#30363d" "#f0f6fc" "#8b949e" "#3fb950" "#58a6ff" "#21262d" "#1f3d2b" "#56d364")
+    (make-theme "#ffffff" "#f6f8fa" "#d0d7de" "#1f2328" "#59636e" "#1a7f37" "#0969da" "#eaeef2" "#dafbe1" "#116329")))
+
+;; XML-escape `<`, `>`, `&`, `"` in SVG text nodes.
+(def- xml-esc-loop ((t0 str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((b (byte t0 i)))
+      (xml-esc-loop t0 (fx+ i 1) n
+        (cat acc (cond ((fx= b 38) "&amp;") ((fx= b 60) "&lt;") ((fx= b 62) "&gt;")
+                       ((fx= b 34) "&quot;") (t (sub t0 i (fx+ i 1)))))))))
+
+;; Escape XML special characters for safe SVG text interpolation.
+(def- xml-esc ((t0 str)) -> str (xml-esc-loop t0 0 (len t0) ""))
+
+;; Format non-negative f64 with 2 decimal places (`x.yy`).
+(def- fmt2 ((x f64)) -> str
+  (let* ((sc (f64+ (f64* x 100.0) 0.5))
+         (n (int sc))
+         (ip (fx/ n 100))
+         (fp (fxmod n 100)))
+    (cat (str ip) "." (if (fx< fp 10) "0" "") (str fp))))
+
+;; Format non-negative f64 rounded to nearest integer.
+(def- fmt0 ((x f64)) -> str (str (int (f64+ x 0.5))))
+
+;; Clamp bar width into `[10, max-w]`.
+(def- bar-w ((val f64) (vmax f64) (max-w i64)) -> i64
+  (let* ((r (if (f64> vmax 0.0) (f64/ val vmax) 0.0))
+         (w (int (f64* r (f64 max-w)))))
+    (cond ((fx< w 10) 10) ((fx> w max-w) max-w) (t w))))
+
+;; Find workload map with `"id" == want-id` inside decoded JSON vector `arr`.
+(def- find-wl-loop ((arr (vec any)) (i i64) (n i64) (want-id str)) -> (map str any)
+  (cond
+    ((fx>= i n) (error (cat "gen_charts: missing workload id " want-id)))
+    ((equal (sj/jget-str (at arr i) "id" "") want-id) (at arr i))
+    (t (find-wl-loop arr (fx+ i 1) n want-id))))
+
+;; Find workload map by `"id"` in JSON vector `arr`.
+(def- find-wl ((arr (vec any)) (want-id str)) -> (map str any)
+  (find-wl-loop arr 0 (len arr) want-id))
+
+;; Render one two-bar workload comparison group at y-offset `y` (all fonts sized for >= 12.4/13.3/16.5px at 358px!).
+(def- svg-row ((th Theme) (y i64) (title str) (l1 str) (v1 f64) (l2 str) (v2 f64) (vmax f64) (unit str) (badge str)) -> str
+  (let* ((bw1 (bar-w v1 vmax 204))
+         (bw2 (bar-w v2 vmax 204))
+         (y1 (fx+ y 24))
+         (y2 (fx+ y 48)))
+    (cat
+      "  <text x=\"16\" y=\"" (str (fx+ y 15)) "\" font-size=\"15.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">" (xml-esc title) "</text>\n"
+      "  <rect x=\"246\" y=\"" (str (fx- y 1)) "\" width=\"128\" height=\"22\" rx=\"11\" fill=\"" (theme-badge-bg th) "\"/>\n"
+      "  <text x=\"310\" y=\"" (str (fx+ y 14)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (theme-badge-fg th) "\">" (xml-esc badge) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str y1) "\" width=\"204\" height=\"18\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str y1) "\" width=\"" (str bw1) "\" height=\"18\" rx=\"4\" fill=\"" (theme-bar1 th) "\"/>\n"
+      "  <text x=\"228\" y=\"" (str (fx+ y1 14)) "\" font-size=\"14.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">" (xml-esc l1) ": " (fmt2 v1) " " (xml-esc unit) "</text>\n"
+      "  <rect x=\"16\" y=\"" (str y2) "\" width=\"204\" height=\"16\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
+      "  <rect x=\"16\" y=\"" (str y2) "\" width=\"" (str bw2) "\" height=\"16\" rx=\"4\" fill=\"" (theme-bar2 th) "\"/>\n"
+      "  <text x=\"228\" y=\"" (str (fx+ y2 13)) "\" font-size=\"14.5\" fill=\"" (theme-muted th) "\">" (xml-esc l2) ": " (fmt2 v2) " " (xml-esc unit) "</text>\n")))
+
+;; Find entry matching `("workload" == wl, "arm" == arm)` in decoded JSON result vector `arr`.
+(def- find-res-loop ((arr (vec any)) (i i64) (n i64) (wl str) (arm str)) -> (map str any)
+  (cond
+    ((fx>= i n) (error (cat "gen_charts: missing result " wl "/" arm)))
+    ((and (equal (sj/jget-str (at arr i) "workload" "") wl)
+          (equal (sj/jget-str (at arr i) "arm" "") arm))
+     (at arr i))
+    (t (find-res-loop arr (fx+ i 1) n wl arm))))
+
+;; Extract `us_median` from result vector `arr` for `(wl, arm)`.
+(def- find-us ((arr (vec any)) (wl str) (arm str)) -> f64
+  (let ((v (sj/jget-f64 (find-res-loop arr 0 (len arr) wl arm) "us_median" 0.0)))
+    (if (f64> v 0.0) v (error (cat "gen_charts: invalid us_median for " wl "/" arm)))))
+
+;; Render Apple M4 Pro `[MAC]` Direct NEON vs JUCE 8.0.6 chart directly from parsed `results_mac_a64.json`.
+(def- render-mac-svg ((dark-p bool) (mac-doc (map str any))) -> str
+  (let* ((th (mk-theme dark-p))
+         (nr (sj/jget-vec (sj/jget-map mac-doc "direct_neon_vs_cpp_matched" (map)) "results" (vec)))
+         (jr (sj/jget-vec (sj/jget-map mac-doc "juce_product_cohort" (map)) "results" (vec)))
+         (n1 (find-us nr "W1_biquad8" "alien_a64_neon"))
+         (j1 (find-us jr "W1_biquad8" "juce_8_0_6"))
+         (n2 (find-us nr "W2_svf16" "alien_a64_neon"))
+         (j2 (find-us jr "W2_svf16" "juce_8_0_6"))
+         (n6 (find-us nr "W6_comp_lim" "alien_a64_neon"))
+         (j6 (find-us jr "W6_comp_lim" "juce_8_0_6"))
+         (n3 (find-us nr "W3_synth64" "alien_a64_neon"))
+         (j3 (find-us jr "W3_synth64" "juce_8_0_6")))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 444\" width=\"390\" height=\"444\" role=\"img\" aria-label=\"Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6\">\n"
+      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"444\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Apple M4 Pro [MAC]</text>\n"
+      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)</text>\n"
+      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Lower us/block is faster; 0-ULP vs reference</text>\n"
+      (svg-row th 88 "W1 Biquad8 (8-sec IIR)" "NEON" n1 "JUCE" j1 (f64* j1 1.1) "us" (cat (fmt2 (f64/ j1 n1)) "x vs JUCE"))
+      (svg-row th 170 "W2 SVF16 (16 filters)" "NEON" n2 "JUCE" j2 (f64* j2 1.1) "us" (cat (fmt2 (f64/ j2 n2)) "x vs JUCE"))
+      (svg-row th 252 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 (f64* j6 1.1) "us" (cat (fmt2 (f64/ j6 n6)) "x vs JUCE"))
+      (svg-row th 334 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" j3 (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
+      "  <text x=\"16\" y=\"428\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_mac_a64.json</text>\n"
+      "</svg>\n")))
+
+;; Render Wave 4 & Wave 5 Voice/Spectral chart directly from parsed `results_w45.json`.
+(def- render-voice-svg ((dark-p bool) (w45-doc (map str any))) -> str
+  (let* ((th (mk-theme dark-p))
+         (ws (sj/jget-vec w45-doc "workloads" (vec)))
+         (w8 (find-wl ws "w8_ns_16k"))
+         (w10b (find-wl ws "w10b_voice_16k"))
+         (w4 (find-wl ws "w4_conv_reverb"))
+         (w5 (find-wl ws "w5_freeverb"))
+         (a8 (sj/jget-f64 w8 "linux_c11_us" 0.0)) (r8 (sj/jget-f64 w8 "linux_webrtc_us" 0.0))
+         (a10 (sj/jget-f64 w10b "linux_c11_us" 0.0)) (r10 (sj/jget-f64 w10b "linux_webrtc_us" 0.0))
+         (a4 (sj/jget-f64 w4 "linux_c11_us" 0.0)) (m4 (sj/jget-f64 w4 "wasm_v8_us" 0.0))
+         (b4 (sj/jget-f64 w4 "budget_us" 0.0))
+         (a5 (sj/jget-f64 w5 "linux_c11_us" 0.0)) (m5 (sj/jget-f64 w5 "wasm_v8_us" 0.0))
+         (vmax4 (if (f64> a4 m4) a4 m4))
+         (qp (sj/jget-map w45-doc "quality_parity" (map)))
+         (aecq (sj/jget-map qp "w9_aec_16k_quality" (map)))
+         (aec3 (sj/jget-map aecq "speech_like_vs_webrtc_1_3_aec3" (map)))
+         (a9s (sj/jget-f64 aec3 "alien_w9_c11_us_per_10ms" 0.0))
+         (r9s (sj/jget-f64 aec3 "webrtc_aec3_us_per_10ms" 0.0))
+         (erle-s (sj/jget-f64 aec3 "alien_w9_speech_erle_db" 0.0))
+         (dt-s (sj/jget-f64 aec3 "alien_w9_speech_dt_sisdr_db" 0.0))
+         (_chk (if (and (f64> a8 0.0) (f64> r8 0.0) (f64> a10 0.0) (f64> r10 0.0)
+                        (f64> a4 0.0) (f64> m4 0.0) (f64> b4 0.0) (f64> a5 0.0) (f64> m5 0.0)
+                        (f64> a9s 0.0) (f64> r9s 0.0) (f64> erle-s 0.0) (f64> dt-s 0.0))
+                 t
+                 (error "gen_charts: missing or non-positive results_w45.json timing/quality metrics"))))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 462\" width=\"390\" height=\"462\" role=\"img\" aria-label=\"Alien Audio DSP Voice and Spectral Performance\">\n"
+      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"462\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Spectral &amp; Voice</text>\n"
+      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]</text>\n"
+      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W9 Speech AEC: " (fmt2 erle-s) " dB ERLE, " (fmt2 dt-s) " dB DT</text>\n"
+      (svg-row th 88 "W9 AEC vs AEC3 (10 ms)" "Alien" a9s "AEC3" r9s (f64* r9s 1.1) "us" (cat (fmt2 (f64/ r9s a9s)) "x AEC3"))
+      (svg-row th 170 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 (f64* r8 1.1) "us" (cat (fmt2 (f64/ r8 a8)) "x WebRTC"))
+      (svg-row th 252 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 (f64* r10 1.1) "us" (cat (fmt2 (f64/ r10 a10)) "x WebRTC"))
+      (svg-row th 334 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* vmax4 1.1) "us"
+               (cat (fmt0 (f64/ b4 a4)) "x / " (fmt0 (f64/ b4 m4)) "x RT"))
+      "  <text x=\"16\" y=\"426\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W5 Freeverb: " (fmt2 a5) "/" (fmt2 m5) " us (C11/Wasm)</text>\n"
+      "  <text x=\"16\" y=\"446\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_w45.json</text>\n"
+      "</svg>\n")))
+
+;; Write or check one SVG file at `path`.
+(def- sync-one ((path str) (want str) (check-p bool)) -> i64 (!io !fs !fs-ro)
+  (if check-p
+    (if (and (sh/file-p path) (equal (read-file path) want))
+      0
+      (progn (print-err (cat "[DRIFT] " path " is out of date (run bench/audio_rt/gen_charts.aln)")) 1))
+    (progn (write-file path want) (print (cat "[OK] wrote " path)) 0)))
+
+;; Decode JSON file `path` or fail closed on parse error.
+(def- load-json ((path str)) -> (map str any) !fs-ro
+  (let ((r (sj/decode (read-file path))))
+    (if (car r) (cdr r) (error (cat "gen_charts: failed to parse " path)))))
+
+;; Parse optional `--root <dir>` argument (default ".").
+(def- parse-root ((args (list str)) (def-r str)) -> str
+  (cond
+    ((null args) def-r)
+    ((and (equal (car args) "--root") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-root (cdr args) def-r))))
+
+;; Main CLI entry point (`--check` verifies freshness directly against both JSON snapshots without writing;
+;; `--root <dir>` resolves input JSONs and output SVG paths relative to `<dir>`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (check-p (not (null (member "--check" args))))
+         (root (parse-root args "."))
+         (mac-doc (load-json (sh/path-join root "bench/audio_rt/results_mac_a64.json")))
+         (w45-doc (load-json (sh/path-join root "bench/audio_rt/results_w45.json")))
+         (dir (sh/path-join root "docs/assets/bench"))
+         (_ (if check-p nil (sh/exec-cmd (list "mkdir" "-p" dir) "")))
+         (r1 (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p))
+         (r2 (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p))
+         (r3 (sync-one (sh/path-join dir "audio-rt-voice-light.svg") (render-voice-svg nil w45-doc) check-p))
+         (r4 (sync-one (sh/path-join dir "audio-rt-voice-dark.svg") (render-voice-svg t w45-doc) check-p)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0))
+      (progn (if check-p (print "[OK] all 4 audio_rt SVG charts are up to date") nil) 0)
+      1)))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,noa64
+(struct Row (ns (list i64)))
+(def (id a) ((x a)) -> a x)
+(def main () (put (make-row (list 1)) 1 (id (list "wrong"))))

@@ -1,0 +1,388 @@
+#!/usr/bin/env alien-run
+;;; CUDA GEMV and fused transformer inference regression, with a CPU-only skip.
+
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.num :as num)
+
+;; Unwraps a runtime response without hiding errors from a live GPU.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+;; Stops the test with the name of the failed invariant.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "GAP-3: " label))))
+
+;; Releases every logged slot after its final use.
+(def- release! ((s rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (must (rt/rt-free s (car hs)))
+      (release! s (cdr hs)))))
+
+;; Renders integer operands with the protocol's exact separators.
+(def- arg-text ((args (list i64)) (acc str)) -> str
+  (if (null args) acc (arg-text (cdr args) (cat acc " " (str (car args))))))
+
+;; Sends a CUDA verb with integer operands after host-side fixture construction.
+(def- rpc! ((s rt/RtSession) (verb str) (args (list i64))) -> any (!io !net !try)
+  (must (rt/rt-rpc s (arg-text args verb))))
+
+;; Makes a varying, exactly representable fixture for both BF16 and FP32.
+(def- pattern ((i i64) (salt i64)) -> f64
+  (f64 (fx- (fxmod (fx+ (fx* (fxmod i 17) 7) salt) 17) 8)))
+
+;; Constructs contiguous fixtures without boxing one number per device element.
+(def- fill ((v !f32-vec) (i i64) (n i64) (salt i64)) -> !f32-vec
+  (if (fx= i n)
+    v
+    (fill (put v i (pattern i salt)) (fx+ i 1) n salt)))
+
+;; Stages a tensor in the specified precision, rounding each BF16 input once.
+(def- up! ((s rt/RtSession) (v f32-vec) (dt str)) -> i64 (!io !fs !net !try)
+  (let ((a (must (rt/rt-upload-f32 s v))))
+    (if (equal dt "f32")
+      a
+      (let ((b (must (cg/cg-alloc! s dt (len v)))))
+        (must (xf/xf-cast! s a b (len v)))
+        (release! s (list a))
+        b))))
+
+;; Downloads BF16 as exact F32 values for host-side reference checks.
+(def- down! ((s rt/RtSession) (a i64) (n i64) (dt str)) -> f32-vec (!io !fs-ro !net !try)
+  (if (equal dt "f32")
+    (must (rt/rt-download-f32 s a))
+    (let* ((b (must (cg/cg-alloc! s "f32" n)))
+           (_ (must (xf/xf-cast! s a b n)))
+           (v (must (rt/rt-download-f32 s b))))
+      (release! s (list b))
+      v)))
+
+;; Computes a dot product from small integers, exactly representable in FP32.
+(def- dot ((a i64) (b i64) (i i64) (k i64) (sum f64)) -> f64
+  (if (fx= i k)
+    sum
+    (dot a b (fx+ i 1) k (f64+ sum (f64* (pattern (fx+ a i) 3) (pattern (fx+ b i) 8))))))
+
+;; Accepts equal values and treats two NaNs as the same classification.
+(def- elem-eq ((x f64) (y f64)) -> bool
+  (or (f64= x y) (and (not (f64= x x)) (not (f64= y y)))))
+
+;; Compares finite entries with an absolute error bound; NaNs must agree.
+(def- close ((a f32-vec) (b f32-vec) (i i64) (tol f64)) -> bool
+  (if (fx= i (len a))
+    t
+    (let* ((x (at a i)) (y (at b i)) (d (f64- x y)))
+      (and (or (elem-eq x y) (and (not (f64< tol d)) (not (f64< d (f64- 0.0 tol))) (f64= d d)))
+           (close a b (fx+ i 1) tol)))))
+
+;; Builds all reference entries in row-major order for exact BF16 comparison.
+(def- gemv-ref ((v !f32-vec) (i i64) (m i64) (n i64) (k i64)) -> !f32-vec
+  (if (fx= i (fx* m n))
+    v
+    (let ((a (fx* (fx/ i n) k)) (b (fx* (fxmod i n) k)))
+      (gemv-ref (put v i (dot a b 0 k 0.0)) (fx+ i 1) m n k))))
+
+;; A cold graph still accepts XFORM_GEMM via cuBLAS before the PTX is loaded.
+(def- gemm-cold! ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (must (rt/rt-upload-bf16 s (f32-vec-make 16 1.0))))
+         (w (must (rt/rt-upload-bf16 s (f32-vec-make 32 2.0))))
+         (y (must (cg/cg-alloc! s "bf16" 2))))
+    (must (cg/cg-begin! s))
+    (must (xf/xf-gemm! s x w y 1 1 2 16 nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (let ((graph (must (cg/cg-end! s))))
+      (must (cg/cg-run! s graph t 2))
+      (check "cold GEMM graph" (close (must (rt/rt-download-bf16 s y)) (f32-vec-make 2 32.0) 0 0.0))
+      (must (cg/cg-free! s graph)))
+    (release! s (list x w y))))
+
+;; Exercises aligned and scalar GEMV, automatic XFORM dispatch, and packed prefill GEMM.
+(def- gemv! ((s rt/RtSession) (m i64) (n i64) (k i64) (blas bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nx (fx* m k)) (nw (fx* n k)) (ny (fx* m n))
+         (x (up! s (fill (f32-vec-make nx 0.0) 0 nx 3) "bf16"))
+         (w (up! s (fill (f32-vec-make nw 0.0) 0 nw 8) "bf16"))
+         (y (must (cg/cg-alloc! s "bf16" ny)))
+         (ref (up! s (gemv-ref (f32-vec-make ny 0.0) 0 m n k) "bf16"))
+         (ref-values (down! s ref ny "bf16")))
+    (if (fx<= m 8)
+      (progn
+        (rpc! s "CUDA_BF16_GEMV" (list x w y m n k))
+        (check "explicit GEMV exact" (close (down! s y ny "bf16") ref-values 0 0.0)))
+      t)
+    (if (or blas (fx= m 1))
+      (progn
+        (must (xf/xf-gemm! s x w y 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (check "automatic GEMM exact" (close (down! s y ny "bf16") ref-values 0 0.0)))
+      t)
+    (release! s (list x w y ref))))
+
+;; Covers every small M with a scalar K tail and a tensor tile tail.
+(def- gemv-batches! ((s rt/RtSession) (m i64) (blas bool)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx> m 8)
+    t
+    (progn
+      (gemv! s m 19 37 blas)
+      (gemv! s m 19 80 blas)
+      (gemv! s m 19 96 blas)
+      (gemv-batches! s (fx+ m 1) blas))))
+
+;; Every GEMV row must preserve the non-finite classifications after replay.
+(def- gemv-edge-rows ((v f32-vec) (i i64) (k i64)) -> bool
+  (or (fx= i (len v))
+      (and (elem-eq (at v i) (num/f64-inf))
+           (f64= (at v (fx+ i 1)) (f64 k))
+           (elem-eq (at v (fx+ i 2)) (num/f64-nan))
+           (gemv-edge-rows v (fx+ i 3) k))))
+
+;; Checks that both GEMV paths propagate IEEE non-finite inputs after replay.
+(def- gemv-edges! ((s rt/RtSession) (m i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (up! s (f32-vec-make (fx* m k) 1.0) "bf16"))
+         ((wv !f32-vec) (f32-vec-make (fx* k 3) 1.0))
+         ((wi !f32-vec) (put wv 0 (num/f64-inf)))
+         (w (up! s (put wi (fx* k 2) (num/f64-nan)) "bf16"))
+         (y (must (cg/cg-alloc! s "bf16" (fx* m 3))))
+         (argv (list x w y m 3 k)))
+    (must (cg/cg-begin! s))
+    (rpc! s "CUDA_BF16_GEMV" argv)
+    (let ((graph (must (cg/cg-end! s))))
+      (must (cg/cg-run! s graph t 2))
+      (check "GEMV finite/Inf/NaN columns" (gemv-edge-rows (down! s y (fx* m 3) "bf16") 0 k))
+      (must (cg/cg-free! s graph)))
+    (release! s (list x w y))))
+
+;; Exercises unaligned GEMV input views without requiring padded storage.
+(def- gemv-offset! ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (must (rt/rt-upload-bf16 s (f32-vec-make 65 1.0))))
+         (w (must (rt/rt-upload-bf16 s (f32-vec-make 98 2.0))))
+         (y (must (cg/cg-alloc! s "bf16" 6))))
+    (must (rt/rt-rpc s (cat "CUDA_BF16_GEMV " (str x) "+1 " (str w) "+2 " (str y) " 2 3 32")))
+    (check "GEMV unaligned views" (close (down! s y 6 "bf16") (f32-vec-make 6 64.0) 0 0.0))
+    (release! s (list x w y))))
+
+;; Places nonzero activations far apart in K so partial sums cannot omit later tiles.
+(def- long-gemv-x ((x !f32-vec) (i i64) (off i64) (k i64)) -> !f32-vec
+  (if (fx= i 4)
+    x
+    (let ((base (fx+ off (fx* i k))))
+      (long-gemv-x (put (put x (fx+ base (fx/ k 2)) 1.0) (fx- (fx+ base k) 1) (f64 (fx+ i 1)))
+                   (fx+ i 1) off k))))
+
+;; Checks each row and every CTA, with a distinct final column in the grid tail.
+(def- long-gemv-exact ((v f32-vec) (i i64) (n i64)) -> bool
+  (or (fx= i (len v))
+      (let* ((r (fx/ i n))
+             (tail (if (fx= (fxmod i n) (fx- n 1)) (fx* 7 (fx+ r 1)) 0))
+             (expect (f64 (fx+ (fx* 2 (fx+ r 2)) tail))))
+        (and (f64= (at v i) expect) (long-gemv-exact v (fx+ i 1) n)))))
+
+;; Covers 63 CTAs and repeated K tiles in both aligned and +2 offset paths without cuBLAS.
+;; With cuBLAS enabled the same fixture and counters verify the preferred library route.
+(def- gemv-long! ((s rt/RtSession) (blas bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 4) (n 1000) (k 4096) (nx (fx* m k)) (nw (fx* n k)) (ny (fx* m n))
+         ((wv !f32-vec) (f32-vec-make nw 2.0))
+         (w (up! s (put wv (fx- nw 1) 9.0) "bf16"))
+         (x (up! s (long-gemv-x (f32-vec-make nx 0.0) 0 0 k) "bf16"))
+         (x2 (up! s (long-gemv-x (f32-vec-make (fx+ nx 2) 0.0) 0 2 k) "bf16"))
+         (y (must (cg/cg-alloc! s "bf16" ny)))
+         (before (get-or (must (rt/rt-info s)) "cublas_calls" "missing")))
+    (rpc! s "CUDA_BF16_GEMV" (list x w y m n k))
+    (check "GEMV long aligned exact" (long-gemv-exact (down! s y ny "bf16") 0 n))
+    (must (rt/rt-rpc s (arg-text (list w y m n k) (cat "CUDA_BF16_GEMV " (str x2) "+2"))))
+    (check "GEMV long offset exact" (long-gemv-exact (down! s y ny "bf16") 0 n))
+    (let ((after (get-or (must (rt/rt-info s)) "cublas_calls" "missing")))
+      (check "GEMV multirow dispatch" (and (not (equal before "missing")) (not (equal after "missing"))
+                                           (if blas (not (equal before after)) (equal before after)))))
+    (release! s (list w x x2 y))))
+
+;; Verifies the shared cuBLAS route accepts matching F16 tensors without conversion.
+(def- gemm-f16! ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (must (rt/rt-upload-f16 s (f32-vec-make 144 1.0))))
+         (w (must (rt/rt-upload-f16 s (f32-vec-make 32 2.0))))
+         (y (must (cg/cg-alloc! s "f16" 18))))
+    (must (xf/xf-gemm! s x w y 1 9 2 16 nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (check "F16 packed GEMM" (close (must (rt/rt-download-f16 s y)) (f32-vec-make 18 32.0) 0 0.0))
+    (release! s (list x w y))))
+
+;; Compares the vectorized norm against generic residual RMSNorm (forced by inv output).
+(def- norm! ((s rt/RtSession) (m i64) (d i64) (dt str) (edges bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* m d))
+         ((xv !f32-vec) (fill (f32-vec-make n 0.0) 0 n 2))
+         (x (up! s (if edges (put (put xv 0 (num/f64-inf)) d (num/f64-nan)) xv) dt))
+         (r (up! s (fill (f32-vec-make n 0.0) 0 n 8) dt))
+         (w (up! s (f32-vec-make d 0.5) dt))
+         (y (must (cg/cg-alloc! s dt n)))
+         (ref (must (cg/cg-alloc! s dt n)))
+         (sum (must (cg/cg-alloc! s dt n)))
+         (inv (must (cg/cg-alloc! s "f32" m))))
+    (must (xf/xf-residual-rmsnorm-fwd! s x r nil w sum ref inv m d 0.00001))
+    (must (cg/cg-begin! s))
+    (must (rt/rt-rpc s (cat (arg-text (list x r 0 w (if edges 0 x) y 0 m d) "CUDA_RMS_NORM_RESIDUAL") " 0.00001")))
+    (let ((graph (must (cg/cg-end! s))))
+      (must (cg/cg-run! s graph t 1))
+      (must (cg/cg-free! s graph)))
+    (if edges t (check "norm residual sum exact" (close (down! s x n dt) (down! s sum n dt) 0 0.0)))
+    (check "norm parity" (close (down! s y n dt) (down! s ref n dt) 0 (if (equal dt "bf16") 0.004 0.000002)))
+    (release! s (list x r w y ref sum inv))))
+
+;; Uses a strided [gate|up] input with an offset view, as in transformer prefill.
+(def- swiglu! ((s rt/RtSession) (m i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((f 1040) (ld (fx* f 2)) (n (fx* m f)) (sz (fx* m ld))
+         ((seed !f32-vec) (fill (f32-vec-make sz 0.0) 0 sz 3))
+         (host (put (put (put (put (put seed 0 -88.5) 1 -89.0) 2 (f64- 0.0 (num/f64-inf)))
+                          3 (num/f64-inf))
+                    4 (num/f64-nan)))
+         (gu (up! s host "bf16"))
+         (gu-ref (up! s host "f32"))
+         (y (must (cg/cg-alloc! s "bf16" n)))
+         (ref-f (must (cg/cg-alloc! s "f32" n)))
+         (ref (must (cg/cg-alloc! s "bf16" n))))
+    (must (xf/xf-swiglu-fwd! s (xf/xf-at gu-ref 0) (xf/xf-at gu-ref f) ref-f m f ld))
+    (must (xf/xf-cast! s ref-f ref n))
+    (must (cg/cg-begin! s))
+    (must (rt/rt-rpc s (arg-text (list y m f ld)
+                         (cat "CUDA_BF16_GATE_UP_SWIGLU " (str gu) " " (str gu) "+" (str f)))))
+    (let ((graph (must (cg/cg-end! s))))
+      (must (cg/cg-run! s graph t 2))
+      (must (cg/cg-free! s graph)))
+    (check "SwiGLU BF16 parity" (close (down! s y n "bf16") (down! s ref n "bf16") 0 0.0))
+    (release! s (list gu gu-ref y ref-f ref))))
+
+;; Analytic quarter-turn reference for half-split and interleaved rotations.
+(def- rope-val ((base i64) (i i64) (inter i64) (turn bool)) -> f64
+  (cond
+    ((not turn) (pattern (fx+ base i) 1))
+    ((fx= inter 0)
+     (if (fx< i 4)
+       (f64- 0.0 (pattern (fx+ base (fx+ i 4)) 1))
+       (pattern (fx+ base (fx- i 4)) 1)))
+    ((fx= (fxmod i 2) 0) (f64- 0.0 (pattern (fx+ base (fx+ i 1)) 1)))
+    (t (pattern (fx+ base (fx- i 1)) 1))))
+
+;; Checks both K/V destinations and verifies that unused cache lanes remain zero.
+(def- rope-cache ((k f32-vec) (v f32-vec) (i i64) (inter i64) (replayed bool)) -> bool
+  (if (fx= i 32)
+    t
+    (let* ((slot (fx/ i 8)) (lane (fxmod i 8))
+           (a (if replayed 2 3)) (b (if replayed 1 0))
+           (base (cond ((fx= slot a) 0) ((fx= slot b) 40) (t -1)))
+           (turn (if replayed (fx= slot b) (fx= slot a)))
+           (kr (if (fx< base 0) 0.0 (rope-val (fx+ base 16) lane inter turn)))
+           (vr (if (fx< base 0) 0.0 (pattern (fx+ (fx+ base 24) lane) 1))))
+      (and (f64= (at k i) kr) (f64= (at v i) vr)
+           (rope-cache k v (fx+ i 1) inter replayed)))))
+
+;; Q is always produced, even for the token whose slot is negative.
+(def- rope-query ((q f32-vec) (i i64) (inter i64) (replayed bool)) -> bool
+  (if (fx= i 48)
+    t
+    (let* ((token (fx/ i 16)) (head (fxmod (fx/ i 8) 2)) (lane (fxmod i 8))
+           (turn (if replayed (fx= token 1) (not (fx= token 1))))
+           (ref (rope-val (fx+ (fx* token 40) (fx* head 8)) lane inter turn)))
+      (and (f64= (at q i) ref) (rope-query q (fx+ i 1) inter replayed)))))
+
+;; Validates Q rotation and K/V scatter from the same fused launch.
+(def- rope-check! ((s rt/RtSession) (q i64) (k i64) (v i64) (dt str) (inter i64) (replayed bool))
+  -> bool (!io !fs-ro !net !try)
+  (check "RoPE Q" (rope-query (down! s q 48 dt) 0 inter replayed))
+  (check "RoPE scatter" (rope-cache (down! s k 32 dt) (down! s v 32 dt) 0 inter replayed)))
+
+;; Changes device positions AND slot mappings after capture without rebuilding the graph.
+(def- rope! ((s rt/RtSession) (dt str) (inter i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qkv (up! s (fill (f32-vec-make 120 0.0) 0 120 1) dt))
+         (q (must (cg/cg-alloc! s dt 48)))
+         (k (up! s (f32-vec-make 32 0.0) dt))
+         (v (up! s (f32-vec-make 32 0.0) dt))
+         (c (up! s (f32-vec-from-list '(1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0)) "f32"))
+         (sn (up! s (f32-vec-from-list '(0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0)) "f32"))
+         (pos (must (rt/rt-upload-i32 s (i32-vec-from-list '(1 0 1)))))
+         (slots (must (rt/rt-upload-i32 s (i32-vec-from-list '(3 0 -1)))))
+         (pos2 (must (rt/rt-upload-i32 s (i32-vec-from-list '(0 1 0)))))
+         (scalar (must (rt/rt-upload-i32 s (i32-vec-from-list '(0)))))
+         (bad (must (rt/rt-upload-i32 s (i32-vec-from-list '(-1 2 1)))))
+         (slots2 (must (rt/rt-upload-i32 s (i32-vec-from-list '(2 1 4)))))
+         (argv (list qkv q k v c sn pos slots 3 2 1 8 40 2 inter)))
+    (rpc! s "ROPE_PAGED_KV_WRITE" argv)
+    (rope-check! s q k v dt inter nil)
+    (must (cg/cg-begin! s))
+    (must (xf/xf-zero! s k 32))
+    (must (xf/xf-zero! s v 32))
+    (rpc! s "ROPE_PAGED_KV_WRITE" argv)
+    (let ((graph (must (cg/cg-end! s))))
+      (must (cg/cg-copy-into! s pos2 pos))
+      (must (cg/cg-copy-into! s slots2 slots))
+      (must (cg/cg-run! s graph t 2))
+      (rope-check! s q k v dt inter t)
+      (must (cg/cg-free! s graph)))
+    (rpc! s "ROPE_PAGED_KV_WRITE" (list qkv q k v c sn scalar slots2 3 2 1 8 40 2 inter))
+    (let ((qv (down! s q 48 dt)))
+      (check "scalar RoPE position broadcasts" (and (f64= (at qv 0) (pattern 0 1))
+                                                   (f64= (at qv 16) (pattern 40 1))
+                                                   (f64= (at qv 32) (pattern 80 1)))))
+    (rpc! s "ROPE_PAGED_KV_WRITE" (list qkv q k v c sn bad slots2 3 2 1 8 40 2 inter))
+    (let ((qv (down! s q 48 dt)) (kv (down! s k 32 dt)) (vv (down! s v 32 dt)))
+      (check "invalid RoPE positions poison Q and K, not V"
+             (and (elem-eq (at qv 0) (num/f64-nan)) (elem-eq (at qv 16) (num/f64-nan))
+                  (elem-eq (at kv 16) (num/f64-nan)) (elem-eq (at kv 8) (num/f64-nan))
+                  (f64= (at vv 16) (pattern 24 1)) (f64= (at vv 8) (pattern 64 1)))))
+    (release! s (list qkv q k v c sn pos slots pos2 slots2 scalar bad))))
+
+;; Uses geometric decode and prefill sizes for both dtypes.
+(def- norm-batches! ((s rt/RtSession) (bs (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    t
+    (progn
+      (norm! s (car bs) 256 "bf16" nil)
+      (norm! s (car bs) 256 "f32" nil)
+      (norm-batches! s (cdr bs)))))
+
+;; Allows an explicitly built runtime via --rt without silently replacing it.
+(def- runtime-bin ((args (list str))) -> str (!fs !fs-ro !exec)
+  (cond
+    ((or (null args) (null (cdr args))) (must (rt/rt-build-daemon "." nil)))
+    ((equal (car args) "--rt")
+     (let ((p (car (cdr args))))
+       (check "--rt executable" (sh/exec-p p))
+       p))
+    (t (runtime-bin (cdr args)))))
+
+;; Runs all parity and replay checks on the selected device and audits handle cleanup; without a CUDA device nothing
+;; runs, so it declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((res (rt/rt-start-device (runtime-bin (cdr (sys-argv))) "cuda" 0)))
+    (if (eq (car res) 'err)
+      (progn
+        (tk/skip-suite! "GAP-3 CUDA test" (str (cdr res)))
+        0)
+      (let* ((s (cdr res))
+             (blas (equal (get-or (must (rt/rt-info s)) "cublas" "missing") "1")))
+        (if blas
+          (progn (gemm-cold! s) (gemv! s 32 18 48 blas) (gemm-f16! s))
+          (print "[SKIP] GAP-3 cuBLAS-specific XFORM cases: cuBLAS not loaded"))
+        (gemv-batches! s 1 blas)
+        (gemv-long! s blas)
+        (gemv-edges! s 1 1040)
+        (gemv-edges! s 8 32)
+        (gemv-edges! s 3 48)
+        (gemv-edges! s 2 19)
+        (gemv-offset! s)
+        (norm! s 2 8192 "bf16" nil)
+        (norm! s 2 4096 "f32" nil)
+        (norm! s 2 264 "bf16" t)
+        (norm-batches! s '(1 8 32 128 512))
+        (swiglu! s 512)
+        (rope! s "f32" 0)
+        (rope! s "f32" 1)
+        (rope! s "bf16" 0)
+        (rope! s "bf16" 1)
+        (check "active_handles == 0" (equal (get-or (must (rt/rt-info s)) "active_handles" "missing") "0"))
+        (rt/rt-stop s)
+        (print "M14_GAP3_DECODE_GEMV_FUSED_PASSED")
+        0))))
+
+;; Supports direct binary compilation as well as alien-run.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (xa-cli-main))

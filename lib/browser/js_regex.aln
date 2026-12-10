@@ -1,0 +1,847 @@
+;;; lib/browser/js_regex.aln -- Single-pass priority-preserving UTF-8 Pike VM RegExp engine for AlienBrowser V15.
+;;; Guarantees worst-case linear per-search transitions <= 2 * S * (suffix_cps + 1) with S <= 128 NFA instructions,
+;;; shared global /g hard ceiling <= 1,048,576 transitions, strict UTF-8 code-point boundary integrity (never splits
+;;; multibyte code points or emits malformed UTF-8), explicit EOF single-emit rule for zero-length /g matches, and
+;;; fail-closed rejection of backreferences, lookarounds, and nested quantifier blowup before allocation.
+;;; 100% pure (--caps none --strict-types), zero !dyn, 100% tail-recursive, Wasm32-clean.
+
+(module browser.js_regex
+  (export
+    RX-MAX-PAT-BYTES RX-MAX-STATES RX-MAX-DEPTH RX-MAX-QUANT RX-MAX-INPUT-BYTES
+    RX-MAX-GLOBAL-STEPS RX-MAX-REPLACE-BYTES RX-MAX-GROUPS
+    RxInst make-rxinst rxinst-op rxinst-a rxinst-b rxinst-cs rxinst-neg
+    RxProg make-rxprog rxprog-insts rxprog-ngroups rxprog-icase rxprog-global rxprog-multiline
+    RxMatch make-rxmatch rxmatch-ok rxmatch-start rxmatch-end rxmatch-groups rxmatch-steps
+    rx-valid-utf8? rx-utf8-cp-len rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
+
+  (import result :as res)
+  (import browser.verify_sec :as vs)
+
+  (def RX-MAX-PAT-BYTES () -> i64 256)
+  (def RX-MAX-STATES () -> i64 128)
+  (def RX-MAX-DEPTH () -> i64 8)
+  (def RX-MAX-QUANT () -> i64 64)
+  (def RX-MAX-INPUT-BYTES () -> i64 65536)
+  (def RX-MAX-GLOBAL-STEPS () -> i64 1048576)
+  (def RX-MAX-REPLACE-BYTES () -> i64 65536)
+  (def RX-MAX-GROUPS () -> i64 8)
+
+  ;; NFA opcodes:
+  ;; 0=Match, 1=Char(cp), 2=AnyNonNl, 3=AnyCp(internal search prefix), 4=Class(cs-spec, neg),
+  ;; 5=Split(a, b), 6=Jmp(a), 7=Save(slot), 8=Bol, 9=Eol.
+  (struct RxInst (op i64) (a i64) (b i64) (cs str) (neg bool))
+  (struct RxProg (insts (vec RxInst)) (ngroups i64) (icase bool) (global bool) (multiline bool))
+  (struct RxMatch (ok bool) (start i64) (end i64) (groups (vec (pair i64 i64))) (steps i64))
+
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  (def- ascii-lo ((cp i64)) -> i64
+    (if (and (fx>= cp 65) (fx<= cp 90)) (fx+ cp 32) cp))
+
+  ;; UTF-8 sequence byte width at s[i] (1..4), or -1 if ill-formed UTF-8.
+  (def rx-utf8-cp-len ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) 1)
+          ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
+           (let ((b1 (byte s (fx+ i 1))))
+             (if (and (fx>= b1 128) (fx<= b1 191)) 2 -1)))
+          ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
+           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+             (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191)
+                      (not (and (fx= b0 224) (fx< b1 160)))
+                      (not (and (fx= b0 237) (fx>= b1 160))))
+               3 -1)))
+          ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
+           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+             (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)
+                      (not (and (fx= b0 240) (fx< b1 144)))
+                      (not (and (fx= b0 244) (fx>= b1 144))))
+               4 -1)))
+          (t -1)))))
+
+  ;; Decode UTF-8 code point at s[i] assuming rx-utf8-cp-len >= 1.
+  (def- decode-cp ((s str) (i i64) (w i64)) -> i64
+    (cond
+      ((fx= w 1) (byte s i))
+      ((fx= w 2) (fxor (fxshl (fxand (byte s i) 31) 6) (fxand (byte s (fx+ i 1)) 63)))
+      ((fx= w 3) (fxor (fxshl (fxand (byte s i) 15) 12)
+                       (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63))))
+      (t (fxor (fxshl (fxand (byte s i) 7) 18)
+               (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                     (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63)))))))
+
+  ;; Validate entire string is well-formed UTF-8 (tail-recursive).
+  (def- valid-utf8-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((w (rx-utf8-cp-len s i n)))
+        (if (fx< w 1) nil (valid-utf8-go s (fx+ i w) n)))))
+
+  (def rx-valid-utf8? ((s str)) -> bool (valid-utf8-go s 0 (len s)))
+
+  ;; Parse flags string ("i", "g", "m" only; duplicates or unknown flags fail closed).
+  (def- parse-flags-go ((f str) (i i64) (n i64) (ic bool) (gl bool) (ml bool)) -> (res/Result (vec bool) str)
+    (if (fx>= i n) (res/Ok (vec ic gl ml))
+      (let ((b (byte f i)))
+        (cond
+          ((and (fx= b 105) (not ic)) (parse-flags-go f (fx+ i 1) n t gl ml))
+          ((and (fx= b 103) (not gl)) (parse-flags-go f (fx+ i 1) n ic t ml))
+          ((and (fx= b 109) (not ml)) (parse-flags-go f (fx+ i 1) n ic gl t))
+          (t (res/Err "SyntaxError: unsupported RegExp flag"))))))
+
+  ;; Compiler state accumulating NFA instructions (pre-checked against RX-MAX-STATES before every emit).
+  (struct CSt (insts (list RxInst)) (pc i64) (ng i64) (max-q i64))
+
+  (def- cst-emit ((st CSt) (ins RxInst)) -> (res/Result CSt str)
+    (if (fx>= (cst-pc st) (RX-MAX-STATES))
+      (res/Err "SyntaxError: RegExp state limit (128) exceeded")
+      (res/Ok (make-cst (cons ins (cst-insts st)) (fx+ (cst-pc st) 1) (cst-ng st) (cst-max-q st)))))
+
+  ;; Patch instruction at absolute index `idx` inside reversed inst list.
+  (def- patch-rev-go ((xs (list RxInst)) (cur i64) (idx i64) (fn-a i64) (fn-b i64) (acc (list RxInst))) -> (list RxInst)
+    (if (null xs) (reverse acc)
+      (let* ((it (car xs))
+             (it1 (if (fx= cur idx)
+                    (make-rxinst (rxinst-op it)
+                                 (if (fx>= fn-a 0) fn-a (rxinst-a it))
+                                 (if (fx>= fn-b 0) fn-b (rxinst-b it))
+                                 (rxinst-cs it) (rxinst-neg it))
+                    it)))
+        (patch-rev-go (cdr xs) (fx- cur 1) idx fn-a fn-b (cons it1 acc)))))
+
+  (def- cst-patch ((st CSt) (idx i64) (na i64) (nb i64)) -> CSt
+    (make-cst (patch-rev-go (cst-insts st) (fx- (cst-pc st) 1) idx na nb nil)
+              (cst-pc st) (cst-ng st) (cst-max-q st)))
+
+  ;; Extract reversed slice [from-pc .. cur-pc) of emitted instructions for bounded {m,n} cloning (shifted by delta).
+  (def- slice-insts-go ((xs (list RxInst)) (cur i64) (lo i64) (acc (list RxInst))) -> (list RxInst)
+    (cond
+      ((or (null xs) (fx< cur lo)) acc)
+      (t (slice-insts-go (cdr xs) (fx- cur 1) lo (cons (car xs) acc)))))
+
+  (def- shift-inst ((ins RxInst) (delta i64)) -> RxInst
+    (let ((op (rxinst-op ins)))
+      (cond
+        ((fx= op 5) (make-rxinst 5 (fx+ (rxinst-a ins) delta) (fx+ (rxinst-b ins) delta) "" nil))
+        ((fx= op 6) (make-rxinst 6 (fx+ (rxinst-a ins) delta) 0 "" nil))
+        (t ins))))
+
+  (def- emit-cloned-go ((xs (list RxInst)) (delta i64) (st CSt)) -> (res/Result CSt str)
+    (if (null xs) (res/Ok st)
+      (match (cst-emit st (shift-inst (car xs) delta))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1) (emit-cloned-go (cdr xs) delta st1)))))
+
+  ;; Parse integer in pat[i, n) for {m,n}; returns (val . next-i).
+  (def- parse-qint-go ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons (if (fx> digs 0) acc -1) i)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (if (fx> acc 1000) (cons 1001 (fx+ i 1))
+            (parse-qint-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digs 1)))
+          (cons (if (fx> digs 0) acc -1) i)))))
+
+  ;; Parse {m}, {m,}, {m,n} starting after '{' at i; returns Ok (m, n-or-neg1, next-i) or Err.
+  (def- parse-brace-quant ((s str) (i i64) (n i64)) -> (res/Result (vec i64) str)
+    (let* ((r1 (parse-qint-go s i n 0 0)) (m (car r1)) (i1 (cdr r1)))
+      (cond
+        ((or (fx< m 0) (fx> m (RX-MAX-QUANT)) (fx>= i1 n))
+         (res/Err "SyntaxError: invalid or oversized RegExp quantifier"))
+        ((fx= (byte s i1) 125) (res/Ok (vec m m (fx+ i1 1))))
+        ((fx= (byte s i1) 44)
+         (let ((i2 (fx+ i1 1)))
+           (cond
+             ((and (fx< i2 n) (fx= (byte s i2) 125)) (res/Ok (vec m -1 (fx+ i2 1))))
+             (t
+              (let* ((r2 (parse-qint-go s i2 n 0 0)) (hi (car r2)) (i3 (cdr r2)))
+                (if (or (fx< hi m) (fx> hi (RX-MAX-QUANT)) (fx>= i3 n) (not (fx= (byte s i3) 125)))
+                  (res/Err "SyntaxError: invalid or oversized RegExp quantifier")
+                  (res/Ok (vec m hi (fx+ i3 1)))))))))
+        (t (res/Err "SyntaxError: unterminated RegExp quantifier")))))
+
+  ;; Parse character class [...] starting after '[' at i; returns Ok (spec, neg, next-i).
+  (def- parse-class-go ((s str) (i i64) (n i64) (sb !strbuf) (first bool)) -> (res/Result (pair str i64) str)
+    (if (fx>= i n) (res/Err "SyntaxError: unterminated character class")
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 93) (not first)) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n) (res/Err "SyntaxError: dangling escape in class")
+             (let* ((b1 (byte s (fx+ i 1)))
+                    ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 92) b1)))
+               (parse-class-go s (fx+ i 2) n s1 nil))))
+          (t (parse-class-go s (fx+ i 1) n (strbuf-push-byte! sb b) nil))))))
+
+  ;; Parse a single regex atom at pat[i, n) with group nesting depth `d`. Returns Ok (st, atom-start, next-i).
+  (def- parse-atom ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
+    (if (fx>= i n) (res/Err "SyntaxError: unexpected end of RegExp")
+      (let ((b (byte s i)) (a0 (cst-pc st)))
+        (cond
+          ((fx= b 46)
+           (match (cst-emit st (make-rxinst 2 0 0 "" nil))
+             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
+          ((fx= b 94)
+           (match (cst-emit st (make-rxinst 8 0 0 "" nil))
+             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
+          ((fx= b 36)
+           (match (cst-emit st (make-rxinst 9 0 0 "" nil))
+             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
+          ((fx= b 91)
+           (let* ((neg (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 94)))
+                  (i0 (if neg (fx+ i 2) (fx+ i 1))))
+             (match (parse-class-go s i0 n (strbuf-new 32) t)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (match (cst-emit st (make-rxinst 4 0 0 (car pr) neg))
+                  ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (cdr pr))))))))))
+          ((fx= b 40)
+           (if (fx>= d (RX-MAX-DEPTH))
+             (res/Err "SyntaxError: RegExp group nesting limit (8) exceeded")
+             (let ((is-q (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 63))))
+               (cond
+                 ((and is-q (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 58))
+                  ;; Non-capturing (?:...)
+                  (match (parse-alt s (fx+ i 3) n (fx+ d 1) st)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let ((st1 (car pr)) (ni (cdr pr)))
+                       (if (or (fx>= ni n) (not (fx= (byte s ni) 41)))
+                         (res/Err "SyntaxError: unclosed RegExp group")
+                         (res/Ok (cons st1 (cons a0 (fx+ ni 1)))))))))
+                 (is-q (res/Err "SyntaxError: lookaround assertions not supported in linear RegExp"))
+                 (t
+                  (let* ((gid (fx+ (cst-ng st) 1))
+                         (cap? (fx<= gid (RX-MAX-GROUPS)))
+                         (st0 (make-cst (cst-insts st) (cst-pc st) (if cap? gid (cst-ng st)) (cst-max-q st))))
+                    (match (if cap? (cst-emit st0 (make-rxinst 7 (fx* gid 2) 0 "" nil)) (res/Ok st0))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok st1)
+                       (match (parse-alt s (fx+ i 1) n (fx+ d 1) st1)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok pr)
+                          (let ((st2 (car pr)) (ni (cdr pr)))
+                            (if (or (fx>= ni n) (not (fx= (byte s ni) 41)))
+                              (res/Err "SyntaxError: unclosed RegExp group")
+                              (match (if cap? (cst-emit st2 (make-rxinst 7 (fx+ (fx* gid 2) 1) 0 "" nil)) (res/Ok st2))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok st3) (res/Ok (cons st3 (cons a0 (fx+ ni 1))))))))))))))))))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n) (res/Err "SyntaxError: trailing backslash in RegExp")
+             (let ((b1 (byte s (fx+ i 1))))
+               (cond
+                 ((and (fx>= b1 49) (fx<= b1 57))
+                  (res/Err "SyntaxError: backreferences not supported in linear RegExp"))
+                 ((or (fx= b1 98) (fx= b1 66))
+                  (res/Err "SyntaxError: word boundary assertions not supported"))
+                 ((fx= b1 100)
+                  (match (cst-emit st (make-rxinst 4 0 0 "0-9" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 68)
+                  (match (cst-emit st (make-rxinst 4 0 0 "0-9" t))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 119)
+                  (match (cst-emit st (make-rxinst 4 0 0 "a-zA-Z0-9_" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 87)
+                  (match (cst-emit st (make-rxinst 4 0 0 "a-zA-Z0-9_" t))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 115)
+                  (match (cst-emit st (make-rxinst 4 0 0 " \t\n\r\f" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 83)
+                  (match (cst-emit st (make-rxinst 4 0 0 " \t\n\r\f" t))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 110)
+                  (match (cst-emit st (make-rxinst 1 10 0 "" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 116)
+                  (match (cst-emit st (make-rxinst 1 9 0 "" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 ((fx= b1 114)
+                  (match (cst-emit st (make-rxinst 1 13 0 "" nil))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+                 (t
+                  (let* ((w (rx-utf8-cp-len s (fx+ i 1) n))
+                         (cp (if (fx>= w 1) (decode-cp s (fx+ i 1) w) -1)))
+                    (if (fx< cp 0) (res/Err "SyntaxError: invalid UTF-8 in RegExp")
+                      (match (cst-emit st (make-rxinst 1 cp 0 "" nil))
+                        ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ (fx+ i 1) w)))))))))))))
+          ((or (fx= b 42) (fx= b 43) (fx= b 63) (fx= b 41) (fx= b 124))
+           (res/Err "SyntaxError: unexpected RegExp quantifier or delimiter"))
+          (t
+           (let ((w (rx-utf8-cp-len s i n)))
+             (if (fx< w 1) (res/Err "SyntaxError: invalid UTF-8 in RegExp")
+               (match (cst-emit st (make-rxinst 1 (decode-cp s i w) 0 "" nil))
+                 ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i w)))))))))))))
+
+  ;; Wrap atom [a0..a1) emitted on st with optional quantifier (*, +, ?, {m,n}, plus lazy ?).
+  ;; Opcode 10 = ClearSlots(lo-slot, hi-slot) clears capture slots on repetition entry!
+  (def- atom-slot-range ((xs (list RxInst)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null xs) (cons lo hi)
+      (let ((ins (car xs)))
+        (if (and (fx= (rxinst-op ins) 7) (fx>= (rxinst-a ins) 2))
+          (let ((k (rxinst-a ins)))
+            (atom-slot-range (cdr xs) (if (or (fx< lo 0) (fx< k lo)) k lo) (if (fx> k hi) k hi)))
+          (atom-slot-range (cdr xs) lo hi)))))
+
+  (def- clear-slots-go ((sl (vec i64)) (k i64) (hi i64)) -> (vec i64)
+    (if (or (fx> k hi) (fx>= k (len sl))) sl
+      (clear-slots-go (vec-set sl k -1) (fx+ k 1) hi)))
+
+  ;; Apply ?, *, + (kind: 0=?, 1=*, 2=+) to atom [a0..a1) in `st`; clears nested captures on repeat!
+  (def- apply-star-or-opt ((st CSt) (a0 i64) (a1 i64) (kind i64) (lazy bool)) -> (res/Result CSt str)
+    (let* ((atom-len (fx- a1 a0))
+           (atom-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) a0 nil))
+           (sr (atom-slot-range atom-xs -1 -1)) (has-c (fx>= (car sr) 2))
+           (c-extra (if has-c 1 0))
+           (need (fx+ c-extra (cond ((fx= kind 2) 1) ((fx= kind 0) 1) (t 2)))))
+      (cond
+        ((fx<= atom-len 0) (res/Err "SyntaxError: nothing to repeat in RegExp"))
+        ((fx> (fx+ (cst-pc st) need) (RX-MAX-STATES)) (res/Err "SyntaxError: RegExp state limit (128) exceeded"))
+        (t
+         (cond
+          ((fx= kind 2)
+           (if (not has-c)
+             (let ((sp (cst-pc st)))
+               (cst-emit st (make-rxinst 5 (if lazy (fx+ sp 1) a0) (if lazy a0 (fx+ sp 1)) "" nil)))
+             (let* ((pre-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) 0 nil))
+                    (st0 (make-cst (reverse (take-n-go pre-xs a0 nil)) a0 (cst-ng st) (cst-max-q st))))
+               (match (cst-emit st0 (make-rxinst 10 (car sr) (cdr sr) "" nil))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st1)
+                  (match (emit-cloned-go atom-xs 1 st1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok st2)
+                     (let ((sp (cst-pc st2)))
+                       (cst-emit st2 (make-rxinst 5 (if lazy (fx+ sp 1) a0) (if lazy a0 (fx+ sp 1)) "" nil))))))))))
+          (t
+           ;; Rebuild prefix before a0, insert Split at a0, optional ClearSlots, re-emit shifted atom, and for '*' Jmp(a0).
+           (let* ((pre-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) 0 nil))
+                  (pre-only (take-n-go pre-xs a0 nil))
+                  (st0 (make-cst (reverse pre-only) a0 (cst-ng st) (cst-max-q st)))
+                  (after (fx+ (fx+ a0 1) (fx+ (fx+ atom-len c-extra) (if (fx= kind 1) 1 0))))
+                  (sp-a (if lazy after (fx+ a0 1)))
+                  (sp-b (if lazy (fx+ a0 1) after)))
+             (match (cst-emit st0 (make-rxinst 5 sp-a sp-b "" nil))
+               ((res/Err e) (res/Err e))
+               ((res/Ok st1)
+                (match (if has-c (cst-emit st1 (make-rxinst 10 (car sr) (cdr sr) "" nil)) (res/Ok st1))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st1b)
+                   (match (emit-cloned-go atom-xs (fx+ 1 c-extra) st1b)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok st2)
+                      (if (fx= kind 1)
+                        (cst-emit st2 (make-rxinst 6 a0 0 "" nil))
+                        (res/Ok st2)))))))))))))))
+
+  (def- take-n-go ((xs (list RxInst)) (k i64) (acc (list RxInst))) -> (list RxInst)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-n-go (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Repeat cloned atom `rem` times on st (optionally wrapped as `?`), clearing nested captures on each repetition!
+  (def- repeat-clone-go ((atom-xs (list RxInst)) (a0 i64) (rem i64) (opt? bool) (lazy bool) (st CSt)) -> (res/Result CSt str)
+    (if (fx<= rem 0) (res/Ok st)
+      (let* ((sr (atom-slot-range atom-xs -1 -1)) (has-c (fx>= (car sr) 2)) (c-ex (if has-c 1 0))
+             (base (cst-pc st)) (delta (fx- base a0)))
+        (if (not opt?)
+          (match (if has-c (cst-emit st (make-rxinst 10 (car sr) (cdr sr) "" nil)) (res/Ok st))
+            ((res/Err e) (res/Err e))
+            ((res/Ok st0)
+             (match (emit-cloned-go atom-xs (fx+ delta c-ex) st0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok st1) (repeat-clone-go atom-xs a0 (fx- rem 1) nil lazy st1)))))
+          (let ((after (fx+ (fx+ base 1) (fx+ (len atom-xs) c-ex))))
+            (match (cst-emit st (make-rxinst 5 (if lazy after (fx+ base 1)) (if lazy (fx+ base 1) after) "" nil))
+              ((res/Err e) (res/Err e))
+              ((res/Ok st1)
+               (match (if has-c (cst-emit st1 (make-rxinst 10 (car sr) (cdr sr) "" nil)) (res/Ok st1))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st1b)
+                  (match (emit-cloned-go atom-xs (fx+ (fx+ delta 1) c-ex) st1b)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok st2) (repeat-clone-go atom-xs a0 (fx- rem 1) t lazy st2))))))))))))
+
+  ;; Apply {m, hi} quantifier (hi = -1 means unbounded m..inf) with pre-allocation state budget check!
+  (def- apply-brace ((st CSt) (a0 i64) (a1 i64) (m i64) (hi i64) (lazy bool)) -> (res/Result CSt str)
+    (let* ((atom-len (fx- a1 a0))
+           (atom-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) a0 nil))
+           (st-mq (make-cst (cst-insts st) (cst-pc st) (cst-ng st)
+                            (let ((q (if (fx>= hi 0) hi m))) (if (fx> q (cst-max-q st)) q (cst-max-q st)))))
+           ;; Pre-check total states BEFORE allocating!
+           (extra-states (cond
+                           ((fx= m 0)
+                            (if (fx< hi 0) 2 (fx+ (fx* hi (fx+ atom-len 1)) 1)))
+                           ((fx< hi 0) (fx+ (fx* (fx- m 1) atom-len) (fx+ atom-len 2)))
+                           (t (fx+ (fx* (fx- m 1) atom-len) (fx* (fx- hi m) (fx+ atom-len 1)))))))
+      (if (fx> (fx+ (cst-pc st) extra-states) (RX-MAX-STATES))
+        (res/Err "SyntaxError: RegExp quantifier expansion exceeds 128-state limit")
+        (cond
+          ((and (fx= m 0) (fx= hi 0))
+           ;; Drop atom completely
+           (let* ((pre-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) 0 nil))
+                  (pre-only (take-n-go pre-xs a0 nil)))
+             (res/Ok (make-cst (reverse pre-only) a0 (cst-ng st) (cst-max-q st-mq)))))
+          ((and (fx= m 0) (fx< hi 0)) (apply-star-or-opt st-mq a0 a1 1 lazy))
+          ((fx= m 0)
+           (match (apply-star-or-opt st-mq a0 a1 0 lazy)
+             ((res/Err e) (res/Err e))
+             ((res/Ok st1) (repeat-clone-go atom-xs a0 (fx- hi 1) t lazy st1))))
+          ((fx< hi 0)
+           (match (repeat-clone-go atom-xs a0 (fx- m 1) nil lazy st-mq)
+             ((res/Err e) (res/Err e))
+             ((res/Ok st1)
+              (let ((last-a0 (fx- (cst-pc st1) atom-len)))
+                (apply-star-or-opt st1 last-a0 (cst-pc st1) 2 lazy)))))
+          (t
+           (match (repeat-clone-go atom-xs a0 (fx- m 1) nil lazy st-mq)
+             ((res/Err e) (res/Err e))
+             ((res/Ok st1) (repeat-clone-go atom-xs a0 (fx- hi m) t lazy st1))))))))
+
+  ;; Parse sequence of quantified atoms until '|', ')', or end of pattern.
+  (def- parse-seq ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt i64) str)
+    (if (or (fx>= i n) (fx= (byte s i) 124) (fx= (byte s i) 41))
+      (res/Ok (cons st i))
+      (match (parse-atom s i n d st)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((st1 (car pr)) (a0 (car (cdr pr))) (i1 (cdr (cdr pr))) (a1 (cst-pc st1)))
+           (if (fx>= i1 n) (res/Ok (cons st1 i1))
+             (let ((qb (byte s i1)))
+               (cond
+                 ((or (fx= qb 42) (fx= qb 43) (fx= qb 63))
+                  (let* ((lazy (and (fx< (fx+ i1 1) n) (fx= (byte s (fx+ i1 1)) 63)))
+                         (i2 (if lazy (fx+ i1 2) (fx+ i1 1)))
+                         (kind (cond ((fx= qb 63) 0) ((fx= qb 42) 1) (t 2))))
+                    (match (apply-star-or-opt st1 a0 a1 kind lazy)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok st2) (parse-seq s i2 n d st2)))))
+                 ((fx= qb 123)
+                  (match (parse-brace-quant s (fx+ i1 1) n)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok qv)
+                     (let* ((m (at qv 0)) (hi (at qv 1)) (i2 (at qv 2))
+                            (lazy (and (fx< i2 n) (fx= (byte s i2) 63)))
+                            (i3 (if lazy (fx+ i2 1) i2)))
+                       (match (apply-brace st1 a0 a1 m hi lazy)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok st2) (parse-seq s i3 n d st2)))))))
+                 (t (parse-seq s i1 n d st1))))))))))
+
+  ;; Parse alternation branches `seq ('|' seq)*` preserving leftmost-first priority.
+  (def- parse-alt-more ((s str) (i i64) (n i64) (d i64) (lhs-start i64) (st CSt)) -> (res/Result (pair CSt i64) str)
+    (if (or (fx>= i n) (not (fx= (byte s i) 124)))
+      (res/Ok (cons st i))
+      (let* ((lhs-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) lhs-start nil))
+             (pre-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) 0 nil))
+             (pre-only (take-n-go pre-xs lhs-start nil))
+             (st0 (make-cst (reverse pre-only) lhs-start (cst-ng st) (cst-max-q st)))
+             (sp-pc lhs-start))
+        (match (cst-emit st0 (make-rxinst 5 (fx+ sp-pc 1) 0 "" nil))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st1)
+           (match (emit-cloned-go lhs-xs 1 st1)
+             ((res/Err e) (res/Err e))
+             ((res/Ok st2)
+              (let ((jmp-pc (cst-pc st2)))
+                (match (cst-emit st2 (make-rxinst 6 0 0 "" nil))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st3)
+                   (let ((rhs-pc (cst-pc st3)))
+                     (match (parse-seq s (fx+ i 1) n d (cst-patch st3 sp-pc -1 rhs-pc))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (let* ((st4 (car pr)) (i1 (cdr pr)) (end-pc (cst-pc st4)))
+                          (parse-alt-more s i1 n d lhs-start (cst-patch st4 jmp-pc end-pc -1))))))))))))))))
+
+  (def- parse-alt ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt i64) str)
+    (let ((start (cst-pc st)))
+      (match (parse-seq s i n d st)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (parse-alt-more s (cdr pr) n d start (car pr))))))
+
+  (def- list-to-inst-vec ((xs (list RxInst)) (i i64) (v (vec RxInst))) -> (vec RxInst)
+    (if (null xs) v (list-to-inst-vec (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+  ;; Compile pattern + flags into bounded Pike VM RxProg; validates UTF-8 and vs/sec-regex-compile-ok.
+  (def rx-compile ((pat str) (flags str)) -> (res/Result RxProg str)
+    (let ((pn (len pat)))
+      (cond
+        ((fx> pn (RX-MAX-PAT-BYTES)) (res/Err "SyntaxError: RegExp pattern exceeds 256 bytes"))
+        ((not (rx-valid-utf8? pat)) (res/Err "SyntaxError: invalid UTF-8 in RegExp pattern"))
+        (t
+         (match (parse-flags-go flags 0 (len flags) nil nil nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fv)
+            ;; Prefix with Save(0) ... body ... Save(1) + Match; unanchored wrapper added in VM via 2 extra insts.
+            (match (cst-emit (make-cst nil 0 0 0) (make-rxinst 7 0 0 "" nil))
+              ((res/Err e) (res/Err e))
+              ((res/Ok st0)
+               (match (parse-alt pat 0 pn 0 st0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (let ((st1 (car pr)) (ni (cdr pr)))
+                    (if (not (fx= ni pn))
+                      (res/Err "SyntaxError: unmatched ')' in RegExp")
+                      (match (cst-emit st1 (make-rxinst 7 1 0 "" nil))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok st2)
+                         (match (cst-emit st2 (make-rxinst 0 0 0 "" nil))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok st3)
+                            (let* ((nst (cst-pc st3))
+                                   (ok (vs/sec-regex-compile-ok pn nst 0 (clampi (cst-max-q st3) 0 1000) 1)))
+                              (if (not (fx= ok 1))
+                                (res/Err "SyntaxError: RegExp compile guard rejected")
+                                (let ((iv (list-to-inst-vec (reverse (cst-insts st3)) 0
+                                                            (vec-make nst (make-rxinst 0 0 0 "" nil)))))
+                                  (res/Ok (make-rxprog iv (cst-ng st3) (at fv 0) (at fv 1) (at fv 2))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-Pass Priority-Preserving Pike VM Execution
+  ;; ---------------------------------------------------------------------------
+  ;; Check whether code point `cp` matches character class spec `cs` (with optional `icase` and `neg`).
+  (def- match-cs-go ((cs str) (i i64) (n i64) (cp i64) (ic bool)) -> bool
+    (if (fx>= i n) nil
+      (let* ((c (if ic (ascii-lo cp) cp))
+             (b (byte cs i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (let* ((b1 (byte cs (fx+ i 1)))
+                  (hit (cond
+                         ((fx= b1 100) (and (fx>= cp 48) (fx<= cp 57)))
+                         ((fx= b1 68) (not (and (fx>= cp 48) (fx<= cp 57))))
+                         ((fx= b1 119) (or (and (fx>= cp 97) (fx<= cp 122)) (and (fx>= cp 65) (fx<= cp 90))
+                                           (and (fx>= cp 48) (fx<= cp 57)) (fx= cp 95)))
+                         ((fx= b1 87) (not (or (and (fx>= cp 97) (fx<= cp 122)) (and (fx>= cp 65) (fx<= cp 90))
+                                               (and (fx>= cp 48) (fx<= cp 57)) (fx= cp 95))))
+                         ((fx= b1 115) (or (fx= cp 32) (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= cp 12)))
+                         ((fx= b1 83) (not (or (fx= cp 32) (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= cp 12))))
+                         ((fx= b1 110) (fx= cp 10))
+                         ((fx= b1 116) (fx= cp 9))
+                         ((fx= b1 114) (fx= cp 13))
+                         (t (fx= c (if ic (ascii-lo b1) b1))))))
+             (if hit t (match-cs-go cs (fx+ i 2) n cp ic))))
+          ((and (fx< (fx+ i 2) n) (fx= (byte cs (fx+ i 1)) 45))
+           (let* ((lo (if ic (ascii-lo b) b)) (hi (if ic (ascii-lo (byte cs (fx+ i 2))) (byte cs (fx+ i 2)))))
+             (if (and (fx>= c lo) (fx<= c hi)) t (match-cs-go cs (fx+ i 3) n cp ic))))
+          (t
+           (let* ((w (rx-utf8-cp-len cs i n))
+                  (v (if (fx>= w 1) (decode-cp cs i w) b))
+                  (vc (if ic (ascii-lo v) v)))
+             (if (fx= c vc) t (match-cs-go cs (fx+ i (if (fx>= w 1) w 1)) n cp ic))))))))
+
+  ;; Pike VM thread: current pc and 18 capture slots (s0,e0 .. s8,e8).
+  (struct PikeTh (pc i64) (slots (vec i64)))
+
+  ;; Build unanchored program by prepending [Split(2, 1), AnyCp] shifted by +2 (total <= 130 insts).
+  (def- build-search-vec ((v (vec RxInst)) (i i64) (n i64) (out (vec RxInst))) -> (vec RxInst)
+    (if (fx>= i n) out
+      (build-search-vec v (fx+ i 1) n (vec-set out (fx+ i 2) (shift-inst (at v i) 2)))))
+
+  (def- make-search-insts ((p RxProg)) -> (vec RxInst)
+    (let* ((v (rxprog-insts p)) (n (len v))
+           (out0 (vec-make (fx+ n 2) (make-rxinst 0 0 0 "" nil)))
+           (out1 (vec-set (vec-set out0 0 (make-rxinst 5 2 1 "" nil)) 1 (make-rxinst 3 0 0 "" nil))))
+      ;; Op 1 (AnyCp) naturally falls through to pc=2? No, after consuming 1 cp we want to loop back to pc=0!
+      ;; Use 3 prefix insts: 0:Split(3,1), 1:AnyCp, 2:Jmp(0), 3..body(+3).
+      (let* ((o0 (vec-make (fx+ n 3) (make-rxinst 0 0 0 "" nil)))
+             (o1 (vec-set (vec-set (vec-set o0 0 (make-rxinst 5 3 1 "" nil))
+                                   1 (make-rxinst 3 0 0 "" nil))
+                          2 (make-rxinst 6 0 0 "" nil))))
+        (build-search-vec3 v 0 n o1))))
+
+  (def- build-search-vec3 ((v (vec RxInst)) (i i64) (n i64) (out (vec RxInst))) -> (vec RxInst)
+    (if (fx>= i n) out
+      (build-search-vec3 v (fx+ i 1) n (vec-set out (fx+ i 3) (shift-inst (at v i) 3)))))
+
+  ;; Add thread at `pc` with insertion-time dedup via `seen[pc] == gen` (guarantees <= 1 thread per state!).
+  ;; Uses an explicit stack (list PikeTh) for 100% tail-recursive epsilon closure in leftmost-first priority order.
+  (struct EpsSt (threads (list PikeTh)) (seen (vec i64)) (steps i64) (budget-hit bool))
+
+  (def- at-bol? ((s str) (pos i64) (ml bool)) -> bool
+    (or (fx= pos 0) (and ml (fx> pos 0) (fx= (byte s (fx- pos 1)) 10))))
+
+  (def- at-eol? ((s str) (pos i64) (n i64) (ml bool)) -> bool
+    (or (fx= pos n) (and ml (fx< pos n) (fx= (byte s pos) 10))))
+
+  (def- eps-loop ((iv (vec RxInst)) (stk (list PikeTh)) (s str) (pos i64) (n i64) (ml bool)
+                  (gen i64) (max-steps i64) (es EpsSt)) -> EpsSt
+    (cond
+      ((null stk) es)
+      ((fx>= (epsst-steps es) max-steps)
+       (make-epsst (epsst-threads es) (epsst-seen es) (epsst-steps es) t))
+      (t
+       (let* ((th (car stk)) (rest (cdr stk)) (pc (piketh-pc th)) (sn (epsst-seen es)))
+         (if (or (fx< pc 0) (fx>= pc (len iv)) (fx= (at sn pc) gen))
+           (eps-loop iv rest s pos n ml gen max-steps es)
+           (let* ((sn1 (vec-set sn pc gen))
+                  (st1 (fx+ (epsst-steps es) 1))
+                  (ins (at iv pc)) (op (rxinst-op ins)))
+             (cond
+               ((fx= op 6) ;; Jmp
+                (eps-loop iv (cons (make-piketh (rxinst-a ins) (piketh-slots th)) rest) s pos n ml gen max-steps
+                          (make-epsst (epsst-threads es) sn1 st1 nil)))
+               ((fx= op 5) ;; Split(a, b): push b then a so a runs FIRST (leftmost-first priority!)
+                (let ((sl (piketh-slots th)))
+                  (eps-loop iv (cons (make-piketh (rxinst-a ins) sl)
+                                     (cons (make-piketh (rxinst-b ins) sl) rest))
+                            s pos n ml gen max-steps (make-epsst (epsst-threads es) sn1 st1 nil))))
+               ((fx= op 7) ;; Save(slot)
+                (let* ((sl (piketh-slots th)) (k (rxinst-a ins))
+                       (sl1 (if (and (fx>= k 0) (fx< k (len sl))) (vec-set sl k pos) sl)))
+                  (eps-loop iv (cons (make-piketh (fx+ pc 1) sl1) rest) s pos n ml gen max-steps
+                            (make-epsst (epsst-threads es) sn1 st1 nil))))
+               ((fx= op 8) ;; Bol
+                (let ((stk1 (if (at-bol? s pos ml) (cons (make-piketh (fx+ pc 1) (piketh-slots th)) rest) rest)))
+                  (eps-loop iv stk1 s pos n ml gen max-steps (make-epsst (epsst-threads es) sn1 st1 nil))))
+               ((fx= op 9) ;; Eol
+                (let ((stk1 (if (at-eol? s pos n ml) (cons (make-piketh (fx+ pc 1) (piketh-slots th)) rest) rest)))
+                  (eps-loop iv stk1 s pos n ml gen max-steps (make-epsst (epsst-threads es) sn1 st1 nil))))
+               ((fx= op 10) ;; ClearSlots(lo, hi) on repetition entry
+                (let* ((sl (piketh-slots th))
+                       (sl1 (clear-slots-go sl (rxinst-a ins) (rxinst-b ins))))
+                  (eps-loop iv (cons (make-piketh (fx+ pc 1) sl1) rest) s pos n ml gen max-steps
+                            (make-epsst (epsst-threads es) sn1 st1 nil))))
+               (t ;; Consuming op (Char/Any/Class) or Match(0): retain in active frontier in priority order
+                (eps-loop iv rest s pos n ml gen max-steps
+                          (make-epsst (cons th (epsst-threads es)) sn1 st1 nil))))))))))
+
+  ;; Step current frontier threads over one UTF-8 code point `cp` (width `w`) at `pos`, advancing to `pos + w`.
+  ;; Stops accepting lower-priority threads once a Match(0) thread is encountered (Pike leftmost-first!).
+  (def- step-frontier-go ((iv (vec RxInst)) (ths (list PikeTh)) (s str) (pos i64) (n i64) (w i64) (cp i64)
+                          (ic bool) (ml bool) (next-gen i64) (max-steps i64)
+                          (best (? (vec i64))) (es EpsSt)) -> (pair (? (vec i64)) EpsSt)
+    (cond
+      ((or (null ths) (epsst-budget-hit es)) (cons best es))
+      (t
+       (let* ((th (car ths)) (pc (piketh-pc th)) (ins (at iv pc)) (op (rxinst-op ins)))
+         (cond
+           ((fx= op 0)
+            ;; Leftmost-first match found! Drop all lower-priority threads in current frontier.
+            (cons (piketh-slots th) es))
+           ((fx<= w 0)
+            ;; At EOF: only Match(0) can succeed; keep scanning higher-priority frontier for Match.
+            (step-frontier-go iv (cdr ths) s pos n w cp ic ml next-gen max-steps best es))
+           (t
+            (let* ((cs-cost (if (fx= op 4) (fx+ 1 (fxshr (len (rxinst-cs ins)) 2)) 0))
+                   (st1 (fx+ (epsst-steps es) cs-cost))
+                   (es-c (make-epsst (epsst-threads es) (epsst-seen es) st1 (fx>= st1 max-steps))))
+              (if (epsst-budget-hit es-c) (cons best es-c)
+                (let ((ok (cond
+                            ((fx= op 3) t) ;; AnyCp (matches \n too)
+                            ((fx= op 2) (not (fx= cp 10))) ;; '.' excludes \n
+                            ((fx= op 1) (if ic (fx= (ascii-lo cp) (ascii-lo (rxinst-a ins))) (fx= cp (rxinst-a ins))))
+                            ((fx= op 4) (let ((h (match-cs-go (rxinst-cs ins) 0 (len (rxinst-cs ins)) cp ic)))
+                                          (if (rxinst-neg ins) (not h) h)))
+                            (t nil))))
+                  (if (not ok)
+                    (step-frontier-go iv (cdr ths) s pos n w cp ic ml next-gen max-steps best es-c)
+                    (let ((es1 (eps-loop iv (list (make-piketh (fx+ pc 1) (piketh-slots th)))
+                                         s (fx+ pos w) n ml next-gen max-steps es-c)))
+                      (step-frontier-go iv (cdr ths) s pos n w cp ic ml next-gen max-steps best es1))))))))))))
+
+  ;; Main Pike VM code-point scan loop from `pos` through `n`.
+  (def- pike-scan-go ((iv (vec RxInst)) (ths (list PikeTh)) (s str) (pos i64) (n i64)
+                      (ic bool) (ml bool) (gen i64) (max-steps i64) (seen (vec i64))
+                      (steps i64) (best (? (vec i64)))) -> (res/Result (pair (? (vec i64)) i64) str)
+    (cond
+      ((fx>= steps max-steps) (res/Err "RangeError: RegExp step limit exceeded"))
+      ((null ths) (res/Ok (cons best steps)))
+      ((fx>= pos n)
+       ;; Terminal EOF check over current frontier (charges EOF step).
+       (let* ((r (step-frontier-go iv ths s pos n 0 0 ic ml (fx+ gen 1) max-steps best
+                                   (make-epsst nil seen (fx+ steps 1) nil)))
+              (es1 (cdr r)))
+         (if (epsst-budget-hit es1) (res/Err "RangeError: RegExp step limit exceeded")
+           (res/Ok (cons (car r) (epsst-steps es1))))))
+      (t
+       (let ((w (rx-utf8-cp-len s pos n)))
+         (if (fx<= w 0) (res/Err "RangeError: invalid UTF-8 offset in RegExp scan")
+           (let* ((cp (decode-cp s pos w))
+                  (r (step-frontier-go iv ths s pos n w cp ic ml (fx+ gen 1) max-steps best
+                                       (make-epsst nil seen steps nil)))
+                  (best1 (car r)) (es1 (cdr r)))
+             (if (epsst-budget-hit es1) (res/Err "RangeError: RegExp step limit exceeded")
+               (let ((next-ths (reverse (epsst-threads es1))))
+                 (if (and (null next-ths) (not (null best1)))
+                   (res/Ok (cons best1 (epsst-steps es1)))
+                   (pike-scan-go iv next-ths s (fx+ pos w) n ic ml (fx+ gen 1) max-steps
+                                 (epsst-seen es1) (epsst-steps es1) best1))))))))))
+
+  ;; Build groups vector from slots vector.
+  (def- build-groups-go ((sl (vec i64)) (i i64) (ng i64) (out (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx> i ng) out
+      (build-groups-go sl (fx+ i 1) ng (vec-set out i (cons (at sl (fx* i 2)) (at sl (fx+ (fx* i 2) 1)))))))
+
+  ;; Fast internal Pike VM search on already-validated UTF-8 `s` with pre-built search inst vector `iv`.
+  (def- rx-exec-from-pre ((p RxProg) (iv (vec RxInst)) (s str) (n i64) (from i64) (rem-budget i64)) -> (res/Result RxMatch str)
+    (cond
+      ((or (fx< from 0) (fx> from n)) (res/Ok (make-rxmatch nil -1 -1 (vec) 0)))
+      ((and (fx< from n) (fx= (fxand (byte s from) 192) 128))
+       (res/Err "RangeError: RegExp offset is not a UTF-8 code-point boundary"))
+      (t
+       (let* ((nst (len iv))
+              (seen0 (vec-make nst 0))
+              (slots0 (vec-make (fx* (fx+ (RX-MAX-GROUPS) 1) 2) -1))
+              (es0 (eps-loop iv (list (make-piketh 0 slots0)) s from n (rxprog-multiline p) 1 rem-budget
+                             (make-epsst nil seen0 0 nil))))
+         (if (epsst-budget-hit es0) (res/Err "RangeError: RegExp step limit exceeded")
+           (match (pike-scan-go iv (reverse (epsst-threads es0)) s from n (rxprog-icase p) (rxprog-multiline p)
+                                1 rem-budget (epsst-seen es0) (epsst-steps es0) nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (let ((bsl (car pr)) (stps (cdr pr)))
+                (if (null bsl)
+                  (res/Ok (make-rxmatch nil -1 -1 (vec) stps))
+                  (let* ((ng (rxprog-ngroups p))
+                         (gs (build-groups-go bsl 0 ng (vec-make (fx+ ng 1) (cons -1 -1)))))
+                    (res/Ok (make-rxmatch t (at bsl 0) (at bsl 1) gs stps))))))))))))
+
+  ;; Execute single linear-time Pike VM search on `s` starting at UTF-8 byte offset `from` under `rem-budget`.
+  (def rx-exec-from ((p RxProg) (s str) (from i64) (rem-budget i64)) -> (res/Result RxMatch str)
+    (let ((n (len s)))
+      (cond
+        ((fx> n (RX-MAX-INPUT-BYTES)) (res/Err "RangeError: RegExp input exceeds 65536 bytes"))
+        ((not (rx-valid-utf8? s)) (res/Err "RangeError: invalid UTF-8 in RegExp input"))
+        ((or (fx< from 0) (fx> from n)) (res/Ok (make-rxmatch nil -1 -1 (vec) 0)))
+        ((and (fx< from n) (fx= (fxand (byte s from) 192) 128))
+         (res/Err "RangeError: RegExp offset is not a UTF-8 code-point boundary"))
+        (t (rx-exec-from-pre p (make-search-insts p) s n from rem-budget)))))
+
+  ;; Boolean test wrapper.
+  (def rx-test ((p RxProg) (s str)) -> (res/Result bool str)
+    (match (rx-exec-from p s 0 (RX-MAX-GLOBAL-STEPS))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m) (res/Ok (rxmatch-ok m)))))
+
+  (def RX-MAX-MATCHES () -> i64 1024)
+
+  ;; Global match loop: validates UTF-8 and builds search insts ONCE, enforces shared step cap AND 1024-match cap
+  ;; (allows up to exactly 1024 matches and fails only if a 1025th match occurs!).
+  (def- match-all-go ((p RxProg) (iv (vec RxInst)) (s str) (pos i64) (n i64) (rem i64) (used i64)
+                      (cnt i64) (acc (list str))) -> (res/Result (pair (list str) i64) str)
+    (if (fx> pos n) (res/Ok (cons (reverse acc) used))
+      (match (rx-exec-from-pre p iv s n pos rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok m)
+         (let ((u1 (fx+ used (rxmatch-steps m))) (r1 (fx- rem (rxmatch-steps m))))
+           (cond
+             ((not (rxmatch-ok m)) (res/Ok (cons (reverse acc) u1)))
+             ((fx>= cnt (RX-MAX-MATCHES)) (res/Err "RangeError: RegExp global match limit exceeded"))
+             (t
+              (let* ((ms (rxmatch-start m)) (me (rxmatch-end m))
+                     (acc1 (cons (sub s ms me) acc)))
+                (cond
+                  ((fx> me ms) (match-all-go p iv s me n r1 u1 (fx+ cnt 1) acc1))
+                  ((fx>= me n) (res/Ok (cons (reverse acc1) u1))) ;; Terminal EOF empty match emitted ONCE!
+                  (t
+                   (let ((w (rx-utf8-cp-len s me n)))
+                     (match-all-go p iv s (fx+ me (if (fx>= w 1) w 1)) n r1 u1 (fx+ cnt 1) acc1))))))))))))
+
+  (def rx-match-all-cap ((p RxProg) (s str) (step-cap i64)) -> (res/Result (pair (list str) i64) str)
+    (let ((cap (if (fx< step-cap 0) 0 (if (fx> step-cap (RX-MAX-GLOBAL-STEPS)) (RX-MAX-GLOBAL-STEPS) step-cap))))
+      (cond
+        ((fx> (len s) (RX-MAX-INPUT-BYTES)) (res/Err "RangeError: RegExp input exceeds 65536 bytes"))
+        ((not (rx-valid-utf8? s)) (res/Err "RangeError: invalid UTF-8 in RegExp input"))
+        (t
+         (let ((iv (make-search-insts p)) (n (len s)))
+           (if (not (rxprog-global p))
+             (match (rx-exec-from-pre p iv s n 0 cap)
+               ((res/Err e) (res/Err e))
+               ((res/Ok m)
+                (if (not (rxmatch-ok m)) (res/Ok (cons nil (rxmatch-steps m)))
+                  (let* ((gs (rxmatch-groups m)) (gn (len gs)))
+                    (res/Ok (cons (groups-to-strs s gs 0 gn nil) (rxmatch-steps m)))))))
+             (match-all-go p iv s 0 n cap 0 0 nil)))))))
+
+  (def rx-match-all ((p RxProg) (s str)) -> (res/Result (pair (list str) i64) str)
+    (rx-match-all-cap p s (RX-MAX-GLOBAL-STEPS)))
+
+  (def- groups-to-strs ((s str) (gs (vec (pair i64 i64))) (i i64) (gn i64) (acc (list str))) -> (list str)
+    (if (fx>= i gn) (reverse acc)
+      (let* ((gp (at gs i))
+             (seg (if (and (fx>= (car gp) 0) (fx>= (cdr gp) (car gp))) (sub s (car gp) (cdr gp)) "")))
+        (groups-to-strs s gs (fx+ i 1) gn (cons seg acc)))))
+
+  ;; Expand replacement template (`$$`, `$&`, `$1`..`$8`) into strbuf under strict 64 KiB cap.
+  (def- expand-repl-go ((repl str) (i i64) (rn i64) (s str) (m RxMatch) (out-len i64) (sb !strbuf)) -> (pair bool (pair i64 str))
+    (cond
+      ((fx> out-len (RX-MAX-REPLACE-BYTES)) (cons nil (cons out-len "")))
+      ((fx>= i rn) (cons t (cons out-len (strbuf-to-str sb))))
+      (t
+       (let ((b (byte repl i)))
+         (if (and (fx= b 36) (fx< (fx+ i 1) rn))
+           (let ((b1 (byte repl (fx+ i 1))))
+             (cond
+               ((fx= b1 36) (expand-repl-go repl (fx+ i 2) rn s m (fx+ out-len 1) (strbuf-push-byte! sb 36)))
+               ((fx= b1 38)
+                (let* ((seg (sub s (rxmatch-start m) (rxmatch-end m))) (nl (fx+ out-len (len seg))))
+                  (if (fx> nl (RX-MAX-REPLACE-BYTES)) (cons nil (cons nl ""))
+                    (expand-repl-go repl (fx+ i 2) rn s m nl (strbuf-push-str! sb seg)))))
+               ((and (fx>= b1 49) (fx<= b1 56))
+                (let* ((gi (fx- b1 48)) (gs (rxmatch-groups m))
+                       (seg (if (fx< gi (len gs))
+                              (let ((gp (at gs gi)))
+                                (if (and (fx>= (car gp) 0) (fx>= (cdr gp) (car gp))) (sub s (car gp) (cdr gp)) ""))
+                              ""))
+                       (nl (fx+ out-len (len seg))))
+                  (if (fx> nl (RX-MAX-REPLACE-BYTES)) (cons nil (cons nl ""))
+                    (expand-repl-go repl (fx+ i 2) rn s m nl (strbuf-push-str! sb seg)))))
+               (t (expand-repl-go repl (fx+ i 1) rn s m (fx+ out-len 1) (strbuf-push-byte! sb b)))))
+           (expand-repl-go repl (fx+ i 1) rn s m (fx+ out-len 1) (strbuf-push-byte! sb b)))))))
+
+  ;; Charges replacement template scan work (len repl) against shared step budget AND enforces 1024-match cap!
+  (def- replace-go ((p RxProg) (iv (vec RxInst)) (s str) (repl str) (pos i64) (n i64) (rem i64) (used i64)
+                    (cnt i64) (out-len i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+    (if (fx> pos n) (res/Ok (cons (strbuf-to-str sb) used))
+      (match (rx-exec-from-pre p iv s n pos rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok m)
+         (let* ((rc (fx+ 1 (len repl)))
+                (u1 (fx+ used (fx+ (rxmatch-steps m) rc)))
+                (r1 (fx- rem (fx+ (rxmatch-steps m) rc))))
+           (cond
+             ((not (rxmatch-ok m))
+              (let* ((tail (sub s pos n)) (nl (fx+ out-len (len tail))))
+                (if (fx> nl (RX-MAX-REPLACE-BYTES)) (res/Err "RangeError: RegExp replace output exceeds 65536 bytes")
+                  (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb tail)) u1)))))
+             ((fx< r1 0) (res/Err "RangeError: RegExp step limit exceeded"))
+             ((fx>= cnt (RX-MAX-MATCHES)) (res/Err "RangeError: RegExp global replace match limit exceeded"))
+             (t
+              (let* ((ms (rxmatch-start m)) (me (rxmatch-end m))
+                     (pre (sub s pos ms)) (nl1 (fx+ out-len (len pre))))
+                (if (fx> nl1 (RX-MAX-REPLACE-BYTES)) (res/Err "RangeError: RegExp replace output exceeds 65536 bytes")
+                  (let* (((sb1 !strbuf) (strbuf-push-str! sb pre))
+                         (ex (expand-repl-go repl 0 (len repl) s m nl1 (strbuf-new 32))))
+                    (if (not (car ex))
+                      (res/Err "RangeError: RegExp replace output exceeds 65536 bytes")
+                      (let* ((nl2 (car (cdr ex))) (rep-s (cdr (cdr ex)))
+                             ((sb2 !strbuf) (strbuf-push-str! sb1 rep-s)))
+                        (cond
+                          ((not (rxprog-global p))
+                           (let* ((tail (sub s me n)) (nl3 (fx+ nl2 (len tail))))
+                             (if (fx> nl3 (RX-MAX-REPLACE-BYTES))
+                               (res/Err "RangeError: RegExp replace output exceeds 65536 bytes")
+                               (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb2 tail)) u1)))))
+                          ((fx> me ms) (replace-go p iv s repl me n r1 u1 (fx+ cnt 1) nl2 sb2))
+                          ((fx>= me n) (res/Ok (cons (strbuf-to-str sb2) u1))) ;; Terminal EOF empty match ONCE!
+                          (t
+                           (let* ((w (rx-utf8-cp-len s me n)) (w1 (if (fx>= w 1) w 1))
+                                  (ch (sub s me (fx+ me w1))) (nl3 (fx+ nl2 w1)))
+                             (if (fx> nl3 (RX-MAX-REPLACE-BYTES))
+                               (res/Err "RangeError: RegExp replace output exceeds 65536 bytes")
+                               (replace-go p iv s repl (fx+ me w1) n r1 u1 (fx+ cnt 1) nl3 (strbuf-push-str! sb2 ch))))))))))))))))))
+
+  ;; Replace first (or all under /g) matches with `repl` bounded by caller step cap `step-cap`!
+  (def rx-replace-cap ((p RxProg) (s str) (repl str) (step-cap i64)) -> (res/Result (pair str i64) str)
+    (let ((cap (if (fx< step-cap 0) 0 (if (fx> step-cap (RX-MAX-GLOBAL-STEPS)) (RX-MAX-GLOBAL-STEPS) step-cap))))
+      (cond
+        ((fx> (len s) (RX-MAX-INPUT-BYTES)) (res/Err "RangeError: RegExp input exceeds 65536 bytes"))
+        ((not (and (rx-valid-utf8? s) (rx-valid-utf8? repl))) (res/Err "RangeError: invalid UTF-8 in RegExp replace"))
+        (t (replace-go p (make-search-insts p) s repl 0 (len s) cap 0 0 0 (strbuf-new (len s)))))))
+
+  (def rx-replace ((p RxProg) (s str) (repl str)) -> (res/Result (pair str i64) str)
+    (rx-replace-cap p s repl (RX-MAX-GLOBAL-STEPS)))
+)

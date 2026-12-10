@@ -1,0 +1,336 @@
+;;; lib/ml/cuda_optim.aln -- Multi-Tensor Optimizer, Global L2 Grad-Clip & GradScaler GPU Client
+;;;
+;;; Client for the alien-ml-rt built-in PTX multi-tensor engine (ext/ml/rt_cuda_optim.h).
+;;; A parameter set (K tensors of any sizes) is packed once into a device descriptor
+;;; (optim-pack-list!), after which a full optimizer step is:
+;;;   optim-grad-norm!  1 launch: global L2 norm of unscaled grads + inf/NaN flag + clip coef
+;;;   optim-adamw!      1 launch: GradScaler unscale + found_inf skip + clip + Adam/AdamW
+;;;                     (f32, or AMP f32 master + bf16 grads/model) + on-device step/scaler update
+;;; Both calls are stream-ordered and CUDA-Graph-capturable (cg-begin!/cg-end! in
+;;; ml.cuda_graph); replay does zero host work. optim-sgd! and optim-zero! cover
+;;; SGD(+momentum/nesterov) and multi-tensor zero-grad. Several lists can share one
+;;; state per step: norms with 'no-finalize except the last, optimizers with
+;;; 'no-advance except the last (the runtime rejects mis-ordered USE_NORM steps).
+
+(module ml.cuda_optim
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export OptimList optimlist-p optimlist-lid optimlist-kind optimlist-bytes
+          optimlist-nblocks optimlist-total optimlist-chunk
+          optim-flags optim-norm-flags
+          optim-state-new! optim-state-read! optim-state-set!
+          optim-list-new! optim-list-add! optim-list-wd! optim-pack! optim-pack-list!
+          optim-list-free! optim-grad-norm! optim-adamw! optim-sgd! optim-zero!
+          optim-adamw-step! optim-adamw-multi-line optim-adamw-multi-step!)
+
+  ;; A packed list: runtime list id, kind ("G" "ADAM" "AMP" "SGD"), private device
+  ;; descriptor size in bytes, CTA count, total elements and per-CTA chunk.
+  (struct OptimList
+    (lid i64)
+    (kind str)
+    (bytes i64)
+    (nblocks i64)
+    (total i64)
+    (chunk i64))
+
+  ;; Positive per-RPC request id from the monotonic clock (matches ml.cuda_graph).
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1 RPC and returns (ok . payload) after checking the echoed request id.
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "optim rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  ;; RPC whose payload is a single integer.
+  (def- rpc-i64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (let ((v (s/parse-int-strict (s/trim (cdr r)))))
+          (if (null v) (cons 'err (cat "expected int, got: " (cdr r))) (cons 'ok v))))))
+
+  ;; Bit value of one optimizer flag name (0 for unknown names).
+  (def- flag-bit ((name sym)) -> i64
+    (cond
+      ((eq name 'use-norm) 1)
+      ((eq name 'use-scaler) 2)
+      ((eq name 'decoupled) 4)
+      ((eq name 'nesterov) 4)
+      ((eq name 'zero-grad) 8)
+      ((eq name 'scaler-update) 16)
+      ((eq name 'lr-from-state) 32)
+      ((eq name 'no-advance) 64)
+      (t 0)))
+
+  ;; Accumulates the bitmask of a flag-name list.
+  (def- flags-go ((names (list sym)) (acc i64)) -> i64
+    (if (null names) acc (flags-go (cdr names) (fxor acc (flag-bit (car names))))))
+
+  ;; Optimizer launch flags from names: use-norm use-scaler decoupled (AdamW) / nesterov (SGD)
+  ;; zero-grad scaler-update lr-from-state no-advance.
+  (def optim-flags ((names (list sym))) -> i64
+    (flags-go names 0))
+
+  ;; Grad-norm launch flags: use-scaler (unscale by 1/scale), no-finalize (accumulate only).
+  (def optim-norm-flags ((use-scaler bool) (no-finalize bool)) -> i64
+    (fx+ (if use-scaler 1 0) (if no-finalize 2 0)))
+
+  ;; Allocates and initializes the GPU-resident optimizer/GradScaler state; returns (ok . handle).
+  (def optim-state-new! ((sess rt/RtSession) (init-scale f64) (growth f64) (backoff f64) (interval i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc-i64! sess (string-join (list "OPTIM_STATE_NEW" (str init-scale) (str growth) (str backoff) (str interval)) " ")))
+
+  ;; Scans exponent digits [0-9]+ starting at i after an optional sign.
+  (def- float-exp-loop ((raw str) (i i64) (n i64) (digits bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (float-exp-loop raw (fx+ i 1) n t)
+          nil))))
+
+  ;; Scans decimal mantissa digits with at most one dot and optional exponent.
+  (def- float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
+          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
+          ((and digits (or (fx= c 101) (fx= c 69)))
+           (let* ((j (fx+ i 1))
+                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
+             (float-exp-loop raw k n nil)))
+          (t nil)))))
+
+  ;; True iff tok is a strict decimal float or signed/unsigned nan/inf emitted by OPTIM_STATE_READ.
+  (def- valid-f64-tok-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (fx= n 0)
+        nil
+        (let* ((c0 (byte tok 0))
+               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0))
+               (body (sub tok start n)))
+          (or (equal body "nan")
+              (equal body "inf")
+              (float-mant-loop tok start n nil nil))))))
+
+  ;; Parses whitespace-separated numbers into f64s (nil on any bad token).
+  (def- parse-f64s-go ((toks (list str)) (acc (list f64))) -> (? (list f64))
+    (if (null toks)
+      (reverse acc)
+      (let ((tok (car toks)))
+        (if (not (valid-f64-tok-p tok))
+          nil
+          (parse-f64s-go (cdr toks) (cons (f64 tok) acc))))))
+
+  ;; Reads the state: (ok . (total-norm found-inf clip-coef step scale growth-tracker skipped norm-sq)).
+  (def optim-state-read! ((sess rt/RtSession) (state i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess (cat "OPTIM_STATE_READ " (str state)))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vals (parse-f64s-go (s/split-ws (s/trim (cdr r))) nil)))
+          (if (or (null vals) (not (fx= (length vals) 8)))
+            (cons 'err (cat "bad OPTIM_STATE_READ payload: " (cdr r)))
+            (cons 'ok vals))))))
+
+  ;; Sets a host-controlled state field ("lr" for LR_FROM_STATE schedules, or "scale"); not capturable.
+  (def optim-state-set! ((sess rt/RtSession) (state i64) (field str) (val f64)) -> (pair sym any) (!io !net !try)
+    (if (not (or (equal field "lr") (equal field "scale")))
+      (cons 'err (cat "optim-state-set!: field must be 'lr' or 'scale', got: " field))
+      (rpc! sess (string-join (list "OPTIM_STATE_SET" (str state) field (str val)) " "))))
+
+  ;; Creates an empty list of n tuples of the given kind; returns (ok . lid).
+  (def optim-list-new! ((sess rt/RtSession) (kind str) (n i64)) -> (pair sym any) (!io !net !try)
+    (if (fx= (kind-arity kind) 0)
+      (cons 'err (cat "unknown optim list kind: " kind))
+      (rpc-i64! sess (cat "OPTIM_LIST_NEW " kind " " (str n)))))
+
+  ;; Stringifies a list of numbers (reversed accumulator).
+  (def- strs-go ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (strs-go (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Joins i64 handles with spaces.
+  (def- join-handles ((hs (list i64))) -> str
+    (string-join (strs-go hs nil) " "))
+
+  ;; Splits off the first n elements: (head . tail).
+  (def- take-drop ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (or (fx<= n 0) (null xs))
+      (cons (reverse acc) xs)
+      (take-drop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Appends flattened tuple handles (arity 1..5) in batches that fit the 253-token RPC limit.
+  (def optim-list-add! ((sess rt/RtSession) (lid i64) (arity i64) (flat (list i64))) -> (pair sym any) (!io !net !try)
+    (cond
+      ((or (fx< arity 1) (fx> arity 5)) (cons 'err (cat "optim-list-add!: arity must be 1..5, got " (str arity))))
+      ((not (fx= (fxmod (length flat) arity) 0))
+       (cons 'err (cat "optim-list-add!: handle count " (str (length flat)) " not divisible by arity " (str arity))))
+      ((null flat) (cons 'ok 0))
+      (t
+       (let* ((per (fx* arity (fx/ 240 arity)))
+              (td (take-drop flat per nil))
+              (r (rpc! sess (cat "OPTIM_LIST_ADD " (str lid) " " (join-handles (car td))))))
+         (if (eq (car r) 'err) r (optim-list-add! sess lid arity (cdr td)))))))
+
+  ;; Sets per-tensor weight-decay overrides from index start (negative = launch default).
+  (def optim-list-wd! ((sess rt/RtSession) (lid i64) (start i64) (wds (list f64))) -> (pair sym any) (!io !net !try)
+    (if (null wds)
+      (cons 'ok 0)
+      (let* ((n (if (fx> (length wds) 200) 200 (length wds)))
+             (head (take-f64 wds n nil))
+             (r (rpc! sess (string-join (cons "OPTIM_LIST_WD" (cons (str lid) (cons (str start) (strs-go head nil)))) " "))))
+        (if (eq (car r) 'err) r (optim-list-wd! sess lid (fx+ start n) (drop-f64 wds n))))))
+
+  ;; First n elements of an f64 list.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drops the first n elements of an f64 list.
+  (def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+  ;; Packs a filled list into its device descriptor (chunk 0 = auto); returns (ok . OptimList).
+  (def optim-pack! ((sess rt/RtSession) (lid i64) (kind str) (chunk i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess (cat "OPTIM_PACK_LIST " (str lid) " " (str chunk)))))
+      (if (eq (car r) 'err)
+        r
+        (let ((ws (s/split-ws (s/trim (cdr r)))))
+          (if (not (fx= (length ws) 4))
+            (cons 'err (cat "bad OPTIM_PACK_LIST payload: " (cdr r)))
+            (let ((nb (s/parse-int-strict (at ws 0)))
+                  (tot (s/parse-int-strict (at ws 1)))
+                  (ch (s/parse-int-strict (at ws 2)))
+                  (by (s/parse-int-strict (at ws 3))))
+              (if (or (null nb) (null tot) (null ch) (null by))
+                (cons 'err (cat "bad OPTIM_PACK_LIST payload: " (cdr r)))
+                (cons 'ok (make-optimlist lid kind by nb tot ch)))))))))
+
+  ;; Tuple arity of a list kind.
+  (def- kind-arity ((kind str)) -> i64
+    (cond ((equal kind "G") 1) ((equal kind "ADAM") 4) ((equal kind "AMP") 5) ((equal kind "SGD") 3) (t 0)))
+
+  ;; Flattens a list of handle tuples.
+  (def- flatten-go ((ts (list (list i64))) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc) (flatten-go (cdr ts) (flat-one (car ts) acc))))
+
+  ;; Pushes one tuple onto a reversed accumulator.
+  (def- flat-one ((t1 (list i64)) (acc (list i64))) -> (list i64)
+    (if (null t1) acc (flat-one (cdr t1) (cons (car t1) acc))))
+
+  ;; Frees a runtime list id after a failed setup step and returns the original error.
+  (def- free-on-err! ((sess rt/RtSession) (lid i64) (r (pair sym any))) -> (pair sym any) (!io !net !try)
+    (let ((_f (rpc! sess (cat "OPTIM_LIST_FREE " (str lid))))) r))
+
+  ;; Returns t iff every tuple in ts has exact length ar.
+  (def- tuples-arity-ok-p ((ts (list (list i64))) (ar i64)) -> bool
+    (cond
+      ((null ts) t)
+      ((fx= (length (car ts)) ar) (tuples-arity-ok-p (cdr ts) ar))
+      (t nil)))
+
+  ;; One-call setup: NEW + batched ADD + optional per-tensor wd + PACK.
+  ;; kind: "G" (grad), "ADAM" (param grad m v), "AMP" (master grad-bf16 m v model-bf16),
+  ;; "SGD" (param grad momentum-buf). wds: nil or one f64 per tuple (negative = default).
+  (def optim-pack-list! ((sess rt/RtSession) (kind str) (tuples (list (list i64))) (wds (list f64)) (chunk i64))
+    -> (pair sym any) (!io !net !try)
+    (let ((ar (kind-arity kind))
+          (nt (length tuples)))
+      (cond
+        ((fx= ar 0) (cons 'err (cat "unknown optim list kind: " kind)))
+        ((not (tuples-arity-ok-p tuples ar))
+         (cons 'err (cat "optim-pack-list!: every tuple for kind " kind " must have length " (str ar))))
+        ((and (not (null wds)) (not (fx= (length wds) nt)))
+         (cons 'err (cat "optim-pack-list!: wds length " (str (length wds)) " != tuple count " (str nt))))
+        (t
+         (let ((rn (optim-list-new! sess kind nt)))
+           (if (eq (car rn) 'err)
+             rn
+             (let* ((lid (cdr rn))
+                    (ra (optim-list-add! sess lid ar (flatten-go tuples nil))))
+               (if (eq (car ra) 'err)
+                 (free-on-err! sess lid ra)
+                 (let ((rw (optim-list-wd! sess lid 0 wds)))
+                   (if (eq (car rw) 'err)
+                     (free-on-err! sess lid rw)
+                     (let ((rp (optim-pack! sess lid kind chunk)))
+                       (if (eq (car rp) 'err) (free-on-err! sess lid rp) rp))))))))))))
+
+  ;; Frees a list and its private descriptor.
+  (def optim-list-free! ((sess rt/RtSession) (l OptimList)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "OPTIM_LIST_FREE " (str (optimlist-lid l)))))
+
+  ;; 1-launch global L2 grad norm + inf/NaN detection + clip coefficient into the state.
+  (def optim-grad-norm! ((sess rt/RtSession) (l OptimList) (state i64) (max-norm f64) (flags i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "OPTIM_MULTI_GRAD_NORM" (str (optimlist-lid l)) (str state)
+                                  (str max-norm) (str flags)) " ")))
+
+  ;; 1-launch fused unscale + skip + clip + Adam/AdamW over an ADAM or AMP list.
+  (def optim-adamw! ((sess rt/RtSession) (l OptimList) (state i64) (lr f64) (beta1 f64) (beta2 f64)
+                     (eps f64) (wd f64) (flags i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "OPTIM_MULTI_ADAMW" (str (optimlist-lid l)) (str state) (str lr)
+                                  (str beta1) (str beta2) (str eps) (str wd) (str flags)) " ")))
+
+  ;; 1-launch fused unscale + skip + clip + SGD (momentum, dampening, nesterov flag, wd).
+  (def optim-sgd! ((sess rt/RtSession) (l OptimList) (state i64) (lr f64) (momentum f64)
+                   (dampening f64) (wd f64) (flags i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "OPTIM_MULTI_SGD" (str (optimlist-lid l)) (str state) (str lr)
+                                  (str momentum) (str dampening) (str wd) (str flags)) " ")))
+
+  ;; 1-launch zero of every grad buffer in the list.
+  (def optim-zero! ((sess rt/RtSession) (l OptimList)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "OPTIM_MULTI_ZERO " (str (optimlist-lid l)))))
+
+  ;; Flattens string ref tuples ((p g m v) ...) in order for ADAMW_MULTI_STEP.
+  (def- flatten-ref-tuples ((ts (list (list str))) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let ((t4 (car ts)))
+        (flatten-ref-tuples (cdr ts)
+                            (cons (at t4 3) (cons (at t4 2) (cons (at t4 1) (cons (car t4) acc))))))))
+
+  ;; Formats one ADAMW_MULTI_STEP plan op line from state ref, hyperparams, flags, and ((p g m v) ...) ref tuples.
+  (def optim-adamw-multi-line ((state-ref str) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                               (flags i64) (tuples (list (list str)))) -> str
+    (string-join
+      (append (list "ADAMW_MULTI_STEP" state-ref (str lr) (str beta1) (str beta2) (str eps)
+                    (str wd) (str flags) (str (length tuples)))
+              (flatten-ref-tuples tuples nil))
+      " "))
+
+  ;; Runs standalone ADAMW_MULTI_STEP over K (p-h g-h m-h v-h) handle tuples in one fused GPU/CPU launch.
+  (def optim-adamw-multi-step! ((sess rt/RtSession) (state i64) (lr f64) (beta1 f64) (beta2 f64)
+                                (eps f64) (wd f64) (flags i64) (tuples (list (list i64))))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess
+          (cat (string-join (list "ADAMW_MULTI_STEP" (str state) (str lr) (str beta1) (str beta2)
+                                  (str eps) (str wd) (str flags) (str (length tuples))) " ")
+               " " (join-handles (flatten-go tuples nil)))))
+
+  ;; Full 2-launch AdamW training-step tail: grad norm (clip at max-norm, 0 = off) then the
+  ;; fused AdamW with found_inf skip, optional GradScaler unscale/update and zero-grad.
+  (def optim-adamw-step! ((sess rt/RtSession) (l OptimList) (state i64) (lr f64) (beta1 f64) (beta2 f64)
+                          (eps f64) (wd f64) (max-norm f64) (use-scaler bool) (zero-grad bool))
+    -> (pair sym any) (!io !net !try)
+    (let ((rn (optim-grad-norm! sess l state max-norm (optim-norm-flags use-scaler nil))))
+      (if (eq (car rn) 'err)
+        rn
+        (optim-adamw! sess l state lr beta1 beta2 eps wd
+                      (optim-flags (append (list 'use-norm 'decoupled)
+                                           (append (if use-scaler (list 'use-scaler 'scaler-update) nil)
+                                                   (if zero-grad (list 'zero-grad) nil)))))))))

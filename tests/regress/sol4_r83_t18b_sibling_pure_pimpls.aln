@@ -1,0 +1,106 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Sol-4 R83: a pure parameterized impl of an effect-polymorphic trait that a sibling unit declares keeps its
+;; effect-free 5-slot Wave-T11 `__xa_impl_meta` record (its unit does not see the trait as a Wave-T15 trait), which
+;; seeds no `pp:` record, so before the fix every importer that pulled its `__xa_pimpl_meta` transport failed under
+;; `alien-link` with "parameterized impl record of trait ... has no matching impl record", while the whole-program
+;; build accepts all three shapes checked here: unconstrained `(a)`, inline `((a Show))` and `:where`-only
+;; `(a :where (Source a !fs))`. The case also checks that the slot-4 constraint list of such a record stops at
+;; `:where` (it held the constraint `("src/source" "a" "!fs")`, which is not a `("<var>" "<trait>" ...)` entry), an
+;; x86-64 link run at the default and 64 KiB nurseries, an AArch64 link (run under qemu-aarch64 when it is installed)
+;; and the whole-program diagnostic for an instance whose `:where` constraint fails.
+
+;; Trait unit: the effect-polymorphic trait, two plain traits and a determined-effect generic.
+(def- r83p-src () -> str
+  (cat "(module s83src (export Source read-key fetch Show show Tag tag)\n"
+    (cat "  (trait (Source s !e) (read-key ((x s) (k str)) -> (? str) !e))\n"
+      (cat "  (trait (Show a) (show ((x a)) -> str))\n  (trait (Tag a) (tag ((x a)) -> str))\n"
+        "  (def (fetch a !e :where (Source a !e)) ((st a) (k str)) -> str !e (let ((v (read-key st k))) (if v v \"\"))))\n"))))
+
+;; Impl unit: an !fs impl, then pure parameterized impls of the sibling trait in the three shapes, and a `:where`-only
+;; parameterized impl of a plain sibling trait.
+(def- r83p-imp () -> str
+  (cat "(module s83imp (export Disk make-disk PBox make-pbox SBox make-sbox Wrap make-wrap) (import s83src :as s)\n"
+    (cat "  (struct Disk (dir str))\n  (struct (PBox a) (v a))\n  (struct (SBox a) (v a))\n  (struct (Wrap a) (v a))\n"
+      (cat "  (impl (s/Source Disk !fs) (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"
+        (cat "  (impl (s/Show i64) (def show ((x i64)) -> str (str x)))\n"
+          (cat "  (impl (a) (s/Source (PBox a)) (def read-key ((x (PBox a)) (k str)) -> (? str) (cat \"p\" k)))\n"
+            (cat "  (impl ((a s/Show)) (s/Source (SBox a)) (def read-key ((x (SBox a)) (k str)) -> (? str) (cat \"s\" (s/show (SBox-v x)))))\n"
+              (cat "  (impl (a :where (s/Source a !fs)) (s/Source (Wrap a)) (def read-key ((x (Wrap a)) (k str)) -> (? str) (cat \"w\" k)))\n"
+                "  (impl (a :where (s/Source a !fs)) (s/Tag (Wrap a)) (def tag ((x (Wrap a))) -> str \"t\")))\n"))))))))
+
+;; Valid program: each pure parameterized impl through the generic and a pure pack, and the Tag impl.
+(def- r83p-ok ((dir str)) -> str
+  (cat "(import s83src :as s)\n(import s83imp :as i)\n"
+    (cat "(def via-p ((b (i/PBox i64))) -> str (cat (s/fetch b \"1\") (or (s/read-key (pack-dyn s/Source b) \"2\") \"\")))\n"
+      (cat "(def via-s ((b (i/SBox i64))) -> str (cat (s/fetch b \"k\") (or (s/read-key (pack-dyn s/Source b) \"k\") \"\")))\n"
+        (cat "(def via-w ((w (i/Wrap i/Disk))) -> str (cat (s/fetch w \"3\") (or (s/read-key (pack-dyn s/Source w) \"4\") \"\") (s/tag w)))\n"
+          (cat "(def main () -> str (cat (via-p (i/make-pbox 7)) \"|\" (via-s (i/make-sbox 42)) \"|\" (via-w (i/make-wrap (i/make-disk \""
+            (cat dir "\")))))\n")))))))
+
+;; Invalid program: the `:where` constraint of the Wrap impl fails at i64.
+(def- r83p-bad () -> str
+  (cat "(import s83src :as s)\n(import s83imp :as i)\n(def main () -> str (s/fetch (i/make-wrap 5) \"k\"))\n"))
+
+;; Runs a command, returning (status . stdout+stderr).
+(def- r83p-run ((cmd (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec cmd ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- r83p-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Fails the case with a labelled message.
+(def- r83p-fail ((label str) (got str)) -> bool (error (cat "r83 sibling pure pimpls: " (cat label (cat ": " got)))))
+
+;; Links one manifest for a target with a private cache, returning (status . output).
+(def- r83p-link ((dir str) (mf str) (out str) (target str) (cache str)) -> (pair i64 str) !exec
+  (r83p-run (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" (cat dir "/key"))
+              "./build/alien-link" "--target" target "--compiler" "./build/alien-compiler" "--manifest" mf
+              "--out-elf" out "--cache-dir" (cat dir (cat "/" cache)) "--workers" "1")))
+
+;; Requires a successful run printing exactly `want`.
+(def- r83p-expect-run ((label str) (cmd (list str)) (want str)) -> bool !exec
+  (let ((r (r83p-run cmd)))
+    (if (and (fx= (car r) 0) (equal (cdr r) want)) t (r83p-fail label (cdr r)))))
+
+;; The XIF1 records, both targets of the valid program and the rejected instance.
+(def- r83p-check ((dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/s83src.aln")) (imp (cat dir "/s83imp.aln")) (okf (cat dir "/s83ok.aln")) (badf (cat dir "/s83bad.aln"))
+         (_w (progn (write-file src (r83p-src)) (write-file imp (r83p-imp)) (write-file okf (r83p-ok dir))
+                    (write-file badf (r83p-bad))
+                    (write-file (cat dir "/ok.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat okf "\n"))))))
+                    (write-file (cat dir "/bad.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat badf "\n"))))))))
+         (iface (r83p-run (list "/usr/bin/timeout" "300" "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" imp)))
+         (want "\"p1p2|s42s42|w3w4t\"\n")
+         (x64 (cat dir "/ok_x64")) (a64 (cat dir "/ok_a64"))
+         (q (r83p-run (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static")))
+         (qemu (if (fx= (car q) 0) (sub (cdr q) 0 (fx- (len (cdr q)) 1)) "")))
+    (and
+      (or (and (fx= (car iface) 0)
+               (r83p-has (cdr iface) "(__xa_impl_meta \\\"s83src/source\\\" \\\"s83imp/pbox\\\" ((\\\"read-key\\\" \\\"__xat_bimpl_s83srcz2fsource_s83impz2fpbox_readz2dkey\\\")) nil)")
+               (r83p-has (cdr iface) "\\\"s83imp/sbox\\\" ((\\\"read-key\\\" \\\"__xat_bimpl_s83srcz2fsource_s83impz2fsbox_readz2dkey\\\")) ((\\\"a\\\" \\\"s83src/show\\\")))")
+               (r83p-has (cdr iface) "(__xa_impl_meta \\\"s83src/source\\\" \\\"s83imp/wrap\\\" ((\\\"read-key\\\" \\\"__xat_bimpl_s83srcz2fsource_s83impz2fwrap_readz2dkey\\\")) nil)")
+               (r83p-has (cdr iface) "(__xa_impl_meta \\\"s83src/tag\\\" \\\"s83imp/wrap\\\" ((\\\"tag\\\" \\\"__xat_bimpl_s83srcz2ftag_s83impz2fwrap_tag\\\")) nil)")
+               (not (r83p-has (cdr iface) "\\\"a\\\" \\\"!fs\\\"")))
+          (r83p-fail "XIF1 Wave-T11 parameterized impl records" (cdr iface)))
+      (let ((r (r83p-link dir (cat dir "/ok.manifest") x64 "x86_64-linux" "cx"))) (or (fx= (car r) 0) (r83p-fail "x86-64 link" (cdr r))))
+      (r83p-expect-run "x86-64 run" (list x64 "--call" "main") want)
+      (r83p-expect-run "x86-64 GC64K run" (list x64 "--gc-size" "65536" "--call" "main") want)
+      (let ((r (r83p-link dir (cat dir "/ok.manifest") a64 "aarch64-linux" "ca"))) (or (fx= (car r) 0) (r83p-fail "aarch64 link" (cdr r))))
+      (if (equal qemu "")
+        (progn (print-err "[SKIP] r83 sibling pure pimpls AArch64 run: qemu-aarch64 not found") t)
+        (r83p-expect-run "aarch64 run" (list qemu a64 "--gc-size" "65536" "--call" "main") want))
+      (let ((r (r83p-link dir (cat dir "/bad.manifest") (cat dir "/bad") "x86_64-linux" "cb")))
+        (or (and (not (fx= (car r) 0)) (r83p-has (cdr r) "Type error: type (s83imp/wrap i64) does not implement trait s83src/source"))
+            (r83p-fail "failed :where constraint of the Wrap impl" (cdr r)))))))
+
+;; Builds the fixture in a private temporary directory and always removes it.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/s83_t18b_pure_XXXXXX") ""))
+         (line (nth 1 mk)))
+    (if (not (fx= (car mk) 0))
+      (error (nth 2 mk))
+      (let* ((dir (sub line 0 (fx- (len line) 1)))
+             (_c (sys-exec (list "/bin/chmod" "700" dir) ""))
+             (r (xa-try (lambda () (r83p-check dir)))))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (eq (at r 0) 'ok) "ok" (error (str (at r 1))))))))

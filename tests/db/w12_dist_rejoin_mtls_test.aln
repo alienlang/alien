@@ -1,0 +1,563 @@
+;;; tests/db/w12_dist_rejoin_mtls_test.aln -- Wave 12-3 distributed ALNR hardening suite over live loopback TCP.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w12_dist_rejoin_mtls_test.aln --run main
+;;; Phases: (1) cursor-paginated online split + merge of > 2 MiB under concurrent writers, (2) double failover with
+;;; automatic follower rejoin (rf 3 -> 2 -> 3 -> 2), (3) online 2PC reaper under live 2PC traffic, (4) group-commit
+;;; crash recovery of a shard under 16 concurrent writers, (5) keep-alive mTLS ALNR client pool (bad keys rejected,
+;;; no descriptor leak across connect/close cycles, reconnect after a server restart). Every shard is a separate
+;;; OS process of this binary under one mktemp -d root; the root and every process are removed on exit (graceful
+;;; shutdown, then pkill -9 as a safety net).
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.acr_alnr_srv :as rpc)
+(import db.acr_alnr_client :as cli)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+
+;; Abort on a failed assertion, keeping the invariant name in the error.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok (let ((_ (print (cat "[PASS] " label)))) t) (error (cat "[FAIL] " label))))
+
+;; Sleep the calling actor without consuming queued client reports.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Park-Miller minimal standard generator step.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Unwrap a launch or control result.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Unwrap a process lookup.
+(def- must-proc ((p (? da/DanProc))) -> da/DanProc (if (null p) (error "missing process") p))
+
+;; ---------------------------------------------------------------------------
+;; Shared Workload Clients
+;; ---------------------------------------------------------------------------
+
+;; Key of account i in range mode (spread evenly over [0, 2^20)).
+(def- acct ((i i64)) -> i64 (fx+ (fx* i 16384) 7))
+
+;; Seed accounts i..n-1 with balance 1000 each.
+(def- seed ((s da/DanSess) (i i64) (n i64)) -> da/DanSess (!io !actors)
+  (if (fx= i n) s
+    (let ((p (da/dist-alnr-put s (acct i) 1000))) (if (fx= (cdr p) 0) (seed (car p) (fx+ i 1) n) (error "seed put failed")))))
+
+;; Messages from client actors: acknowledged / uncertain (key . value) writes, bank outcomes, failures.
+(data CMsg
+  (CPuts (docs bool) (acked (list (pair i64 i64))) (unsure (list (pair i64 i64))))
+  (CBank (commits (list (tuple i64 i64 i64))) (doubts (list (pair i64 i64))) (recovered i64) (aborts i64))
+  (CReap (committed i64) (aborted i64))
+  (CInject (txns i64))
+  (CFail (why str)))
+
+;; Writer loop: put keys base + step * i (i < m) with value i + 1, or (docs) store document base + step * i.
+(def- put-loop ((s da/DanSess) (base i64) (step i64) (docs bool) (i i64) (m i64) (ak (list (pair i64 i64))) (un (list (pair i64 i64))))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64))) (!io !actors)
+  (if (fx= i m) (let ((_ (da/dist-alnr-close s))) (cons ak un))
+    (let* ((k (fx+ base (fx* step i)))
+           (p (if docs (da/dist-alnr-doc-put s k (doc-vec k) (doc-text k 1024)) (da/dist-alnr-put s k (fx+ i 1)))))
+      (if (fx= (cdr p) 0) (put-loop (car p) base step docs (fx+ i 1) m (cons (cons k (fx+ i 1)) ak) un)
+        (put-loop (car p) base step docs (fx+ i 1) m ak (cons (cons k (fx+ i 1)) un))))))
+
+;; Spawn a writer actor that reports CPuts (or CFail) to the caller.
+(def- spawn-writer ((seeds (list i64)) (id i64) (base i64) (step i64) (docs bool) (m i64)) -> bool (!io !actors !try)
+  (let ((_ (spawn (lambda ((sd (list i64)) (cid i64) (b i64) (st i64) (d bool) (n i64) (par (pid CMsg))) -> i64
+                    (match (res/from-try (xa-try (lambda () -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+                                                   (put-loop (da/dist-alnr-session sd nil cid) b st d 0 n nil nil))))
+                      ((res/Ok r) (let ((_ (send par (CPuts d (car r) (cdr r))))) 0))
+                      ((res/Err e) (let ((_ (send par (CFail e)))) 1))))
+             (list seeds id base step docs m (self)))))
+    t))
+
+;; Collect one writer report: (documents? . (acked . uncertain)).
+(def- join-tagged () -> (pair bool (pair (list (pair i64 i64)) (list (pair i64 i64)))) (!actors !io)
+  (recv-match ((CPuts d ak un) (cons d (cons ak un))) ((CFail why) (error (cat "writer failed: " why))) ((:after 240000) (error "writer join timed out"))))
+
+;; Collect one writer report as (acked . uncertain).
+(def- join-puts () -> (pair (list (pair i64 i64)) (list (pair i64 i64))) (!actors !io) (cdr (join-tagged)))
+
+;; True when each acknowledged key holds its value.
+(def- puts-ok ((s da/DanSess) (ak (list (pair i64 i64)))) -> bool (!io !actors)
+  (if (null ak) t
+    (let* ((g (da/dist-alnr-get s (car (car ak)))) (v (cdr g)))
+      (and (not (null v)) (fx= (car v) (cdr (car ak))) (puts-ok (car g) (cdr ak))))))
+
+;; (count . sum) of uncertain puts that did land.
+(def- landed ((s da/DanSess) (un (list (pair i64 i64))) (n i64) (sum i64)) -> (pair i64 i64) (!io !actors)
+  (if (null un) (cons n sum)
+    (let* ((g (da/dist-alnr-get s (car (car un)))) (v (cdr g)))
+      (if (null v) (landed (car g) (cdr un) n sum) (landed (car g) (cdr un) (fx+ n 1) (fx+ sum (car v)))))))
+
+;; Sum of values.
+(def- vsum ((xs (list (pair i64 i64))) (acc i64)) -> i64 (if (null xs) acc (vsum (cdr xs) (fx+ acc (cdr (car xs))))))
+
+;; Deterministic 8-dimensional test vector of document key k.
+(def- doc-vec ((k i64)) -> f32-vec
+  (let* ((x (rng (fx+ 1000 (fxmod (fx* k 31) 1000003)))) (y (rng x)) (z (rng y)) (w (rng z)))
+    (f32-vec-from-list (list (f64 (fxmod x 1000)) (f64 (fxmod y 1000)) (f64 (fxmod z 1000)) (f64 (fxmod w 1000))
+                         (f64 (fxmod (fx/ x 1000) 1000)) (f64 (fxmod (fx/ y 1000) 1000)) (f64 (fxmod (fx/ z 1000) 1000)) (f64 (fxmod (fx/ w 1000) 1000))))))
+
+;; Word w of the test vocabulary.
+(def- word ((w i64)) -> str
+  (nth (fxmod w 16) (list "raft" "quorum" "shard" "vector" "search" "commit" "durable" "replica" "index" "range"
+                        "merge" "split" "crash" "ledger" "router" "kernel")))
+
+;; Deterministic document text of about n bytes for key k.
+(def- doc-text ((k i64) (n i64)) -> str (text-from (rng (fx+ 5 (fxmod k 1000003))) n (strbuf-new n)))
+
+;; Append words until the buffer holds n bytes.
+(def- text-from ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= (strbuf-len sb) n) (strbuf-to-str sb) (text-from (rng x) n (strbuf-push-str! (strbuf-push-str! sb (word (fxmod x 13))) " "))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Cursor-Paginated Online Split & Merge Under Writers
+;; ---------------------------------------------------------------------------
+
+;; Store n large documents (4 KiB text) at keys base + 37 i; returns the oracle corpus.
+(def- big-docs ((s da/DanSess) (base i64) (i i64) (n i64) (acc (list (tuple i64 f32-vec str)))) -> (pair da/DanSess (list (tuple i64 f32-vec str))) (!io !actors)
+  (if (fx= i n) (cons s acc)
+    (let* ((k (fx+ base (fx* 37 i))) (p (da/dist-alnr-doc-put s k (doc-vec k) (doc-text k 4096))))
+      (if (fx= (cdr p) 0) (big-docs (car p) base (fx+ i 1) n (cons (vec k (doc-vec k) (doc-text k 4096)) acc)) (error "doc put failed")))))
+
+;; Oracle corpus entries of acknowledged writer documents.
+(def- doc-corpus ((ak (list (pair i64 i64))) (acc (list (tuple i64 f32-vec str)))) -> (list (tuple i64 f32-vec str))
+  (if (null ak) acc (doc-corpus (cdr ak) (cons (vec (car (car ak)) (doc-vec (car (car ak))) (doc-text (car (car ak)) 1024)) acc))))
+
+;; Total documents over the HEALTH of every port (-1 when one is unreachable).
+(def- doc-total ((ports (list i64)) (n i64)) -> i64 !io
+  (if (null ports) n
+    (let ((h (da/dist-alnr-health (car ports)))) (if (null h) -1 (doc-total (cdr ports) (if (da/danhealth-primary h) (fx+ n (da/danhealth-docs h)) n))))))
+
+;; Keys of hits.
+(def- pks ((hs (? (list (pair i64 f64))))) -> (list i64) (if (null hs) nil (cons (car (car hs)) (pks (cdr hs)))))
+
+;; Number of vector queries q.. whose distributed top-10 keys differ from the brute-force oracle.
+(def- vec-miss ((s da/DanSess) (docs (list (tuple i64 f32-vec str))) (q i64) (left i64) (bad i64)) -> (pair da/DanSess i64) (!io !actors)
+  (if (fx= left 0) (cons s bad)
+    (let* ((qv (doc-vec (fx+ 77777 q))) (v (da/dist-alnr-vec-search s qv 10)))
+      (vec-miss (car v) docs (fx+ q 1) (fx- left 1) (if (equal (pks (cdr v)) (pks (da/dist-alnr-oracle-vec docs qv 10))) bad (fx+ bad 1))))))
+
+;; Run a paged move and report it; returns the session and (rows, sum, pages, bytes).
+(def- paged ((s da/DanSess) (label str) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair da/DanSess (tuple i64 i64 i64 i64)) (!io !actors)
+  (let* ((m (da/dist-alnr-move-paged s src dst lo hi (dn/dan-page-limit))) (v (must (cdr m)))
+         (_ (check (cat label ": " (str (at v 0)) " rows (KV sum " (str (at v 1)) ") in " (str (at v 2)) " pages, "
+                     (str (at v 3)) " bytes > 2 MiB with exact checksum")
+              (and (fx> (at v 2) 2) (fx> (at v 3) 2097152)))))
+    (cons (car m) v)))
+
+;; Phase 1: > 2 MiB of documents and rows split away and merged back in 256 KiB cursor pages while a KV writer
+;; and a document writer keep writing into the moved interval.
+(def- move-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/m") 2 1 1 0 nil 1048575)))
+         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1201) 0 64))
+         (d (big-docs s 600000 0 600 nil))
+         (_w (spawn-writer seeds 1202 700001 50 nil 900)) (_x (spawn-writer seeds 1203 650003 13 t 220)) (_n (nap 40))
+         (sp (paged (car d) "paged split of group 1 at 560000 into spare group 2 under writers" 1 2 560000 (dbt/DB-I61-MAX)))
+         (mg (paged (car sp) "paged merge of group 2 back into group 1 under writers" 2 1 560000 (dbt/DB-I61-MAX)))
+         (j1 (join-tagged)) (j2 (join-tagged)) (puts (if (car j1) (cdr j2) (cdr j1))) (docs (if (car j1) (cdr j1) (cdr j2)))
+         (s2 (da/dist-alnr-refresh (car mg)))
+         (_a (check (cat "zero lost KV writes across both moves (" (str (len (car puts))) " acked, " (str (len (cdr puts))) " uncertain)")
+               (puts-ok s2 (car puts))))
+         (ln (landed s2 (cdr puts) 0 0)) (agg (da/dist-alnr-agg-sum s2))
+         (_c (check "exact KV row-count and sum conservation after the paged moves"
+               (equal (cdr agg) (cons (fx+ 64000 (fx+ (vsum (car puts) 0) (cdr ln))) (fx+ 64 (fx+ (len (car puts)) (car ln)))))))
+         (nd (doc-total seeds 0))
+         (_d (check (cat "zero lost documents (" (str nd) " stored = 600 seeded + " (str (len (car docs))) " acked + <= "
+                      (str (len (cdr docs))) " uncertain)")
+               (and (fx>= nd (fx+ 600 (len (car docs)))) (fx<= nd (fx+ 600 (fx+ (len (car docs)) (len (cdr docs))))))))
+         (h2 (da/dist-alnr-health (da/danproc-port (must-proc (da/dist-alnr-proc cl 2 0)))))
+         (_e (check "merged-away group 2 is empty with an empty interval"
+               (and (not (null h2)) (fx= (da/danhealth-kv h2) 0) (fx= (da/danhealth-docs h2) 0) (fx> (da/danhealth-lo h2) (da/danhealth-hi h2)))))
+         (vm (if (null (cdr docs)) (vec-miss (car agg) (doc-corpus (car docs) (cdr d)) 0 4 0) (cons (car agg) 0)))
+         (_v (check "vector top-10 over the moved documents still equals the brute-force oracle" (fx= (cdr vm) 0)))
+         (_z (da/dist-alnr-close (car vm))))
+    (check "move cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 3))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Double Failover With Automatic Follower Rejoin (rf 3 -> 2 -> 3 -> 2)
+;; ---------------------------------------------------------------------------
+
+;; Replica of gid currently marked primary.
+(def- primary-proc ((ps (list da/DanProc)) (gid i64)) -> da/DanProc
+  (cond ((null ps) (error "no primary")) ((and (fx= (da/danproc-gid (car ps)) gid) (da/danproc-primary (car ps))) (car ps))
+        (t (primary-proc (cdr ps) gid))))
+
+;; HEALTH seq of the replica at port (-1 when unreachable).
+(def- seq-at ((port i64)) -> i64 !io (let ((h (da/dist-alnr-health port))) (if (null h) -1 (da/danhealth-seq h))))
+
+;; Follower replica of gid (non-primary).
+(def- follower-proc ((ps (list da/DanProc)) (gid i64)) -> da/DanProc
+  (cond ((null ps) (error "no follower")) ((and (fx= (da/danproc-gid (car ps)) gid) (not (da/danproc-primary (car ps)))) (car ps))
+        (t (follower-proc (cdr ps) gid))))
+
+;; M7 regression: send forged stale-epoch REPL and network INSTALL frames (1-byte phase 0, stale-epoch 9-byte
+;; phase 0, forged high-epoch 9-byte phase 0, and stale-epoch phase 2) to a fenced follower and verify every one
+;; is rejected with status 4 while leaving seq intact.
+(def- check-stale-epoch-fenced ((fport i64)) -> bool !io
+  (let* ((fseq (seq-at fport))
+         (row-b (match (dbt/enc-dbrow 1 (dbt/make-dbrow 899999 (vec (dbt/DbInt 899999) (dbt/DbInt 12345) (dbt/DbInt 1))))
+                  ((res/Ok bs) bs) ((res/Err _) (error "enc-dbrow failed"))))
+         (put-body (cat (bytes-u32 1) row-b))
+         (repl-body (cat (dn/dan-i61 0) (dn/dan-i61 (fx+ fseq 1)) (bytes-byte 3) put-body))
+         (inst0-1b (bytes-byte 0))
+         (inst0-stale (cat (bytes-byte 0) (dn/dan-i61 0)))
+         (inst0-high (cat (bytes-byte 0) (dn/dan-i61 999999)))
+         (inst2-body (cat (bytes-byte 2) (dn/dan-i61 0) (dn/dan-i61 100) (dn/dan-i61 1) (dn/dan-i61 0) (dn/dan-i61 999) (dn/dan-i61 0)))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" fport 2000))
+         (r (if (null fd) nil (rpc/alnr-client-call fd 57 1 repl-body)))
+         (ri0-1b (if (null fd) nil (rpc/alnr-client-call fd 61 2 inst0-1b)))
+         (ri0-st (if (null fd) nil (rpc/alnr-client-call fd 61 3 inst0-stale)))
+         (ri0-hi (if (null fd) nil (rpc/alnr-client-call fd 61 4 inst0-high)))
+         (ri2 (if (null fd) nil (rpc/alnr-client-call fd 61 5 inst2-body)))
+         (_ (if (null fd) t (net/acr-tcp-close fd)))
+         (ok1 (check "M7 fenced follower rejects stale-epoch (epoch 0) REPL frame with status 4 and keeps seq unchanged"
+                (and (not (null r)) (fx>= (len r) 1) (fx= (byte r 0) 4) (fx= (seq-at fport) fseq))))
+         (ok2 (check "fenced follower rejects 1-byte, stale-epoch, high-epoch and phase-2 network INSTALL frames with status 4 without wiping seq"
+                (and (not (null ri0-1b)) (fx>= (len ri0-1b) 1) (fx= (byte ri0-1b 0) 4)
+                     (not (null ri0-st)) (fx>= (len ri0-st) 1) (fx= (byte ri0-st 0) 4)
+                     (not (null ri0-hi)) (fx>= (len ri0-hi) 1) (fx= (byte ri0-hi 0) 4)
+                     (not (null ri2)) (fx>= (len ri2) 1) (fx= (byte ri2 0) 4)
+                     (fx= (seq-at fport) fseq)))))
+    (and ok1 ok2)))
+
+;; Phase 2: kill the primary under writes, promote, restart the old primary as a rejoining follower until rf = 3
+;; is restored, kill the new primary and promote the rejoined replica: every acknowledged write must survive.
+(def- rejoin-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/r") 1 0 3 0 nil 1048575)))
+         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1301) 0 32)) (_c0 (da/dist-alnr-close s))
+         (_w (spawn-writer seeds 1302 810001 7 nil 400)) (_n (nap 60))
+         (old (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0))
+         (_k (check "SIGKILL of the group primary under writes (exit 137)" (fx= (cdr k) 137)))
+         (p1 (must (da/dist-alnr-promote (car k) 0)))
+         (_p (check "follower promoted with the other follower attached (rf 3 -> 2 live replicas)" (fx= (cdr p1) 1)))
+         (a (join-puts))
+         (_m7 (check-stale-epoch-fenced (da/danproc-port (follower-proc (da/dancluster-procs (car p1)) 0))))
+         (_w2 (spawn-writer seeds 1303 820001 7 nil 400))
+         (cl2 (must (da/dist-alnr-rejoin (car p1) old)))
+         (nf (da/dist-alnr-wait-followers cl2 0 2 30000))
+         (_r (check (cat "restarted old primary rejoined via paginated snapshot + WAL tail (followers " (str nf) ", rf 3 restored)") (fx= nf 2)))
+         (b (join-puts)) (pr (primary-proc (da/dancluster-procs cl2) 0))
+         (pseq (seq-at (da/danproc-port pr))) (rseq (seq-at (da/danproc-port (must-proc (da/dist-alnr-proc cl2 0 0)))))
+         (_q (check (cat "rejoined replica holds the primary's exact replication seq (" (str rseq) " = " (str pseq) ")") (and (fx> pseq 0) (fx= pseq rseq))))
+         (k2 (da/dist-alnr-kill9 cl2 0 (da/danproc-rep pr)))
+         (_k2 (check "SIGKILL of the NEW primary (exit 137)" (fx= (cdr k2) 137)))
+         (p2 (must (da/dist-alnr-promote-to (car k2) 0 0)))
+         (_p2 (check "the rejoined replica takes over as primary with the last follower attached (rf 3 -> 2)" (fx= (cdr p2) 1)))
+         (s2 (da/dist-alnr-session (da/dancluster-seeds (car p2)) nil 1304))
+         (acked (append (car a) (car b)))
+         (_a (check (cat "zero lost acknowledged writes across both failovers (" (str (len acked)) " acked)") (puts-ok s2 acked)))
+         (ln (landed s2 (append (cdr a) (cdr b)) 0 0)) (agg (da/dist-alnr-agg-sum s2))
+         (_s (check "exact SUM/COUNT after double failover" (equal (cdr agg) (cons (fx+ 32000 (fx+ (vsum acked 0) (cdr ln))) (fx+ 32 (fx+ (len acked) (car ln)))))))
+         (np (da/dist-alnr-put (car agg) 830001 5))
+         (_n2 (check "the rejoined primary quorum-acknowledges new writes" (fx= (cdr np) 0)))
+         (_z (da/dist-alnr-close (car np))))
+    (check "rejoin cluster clean shutdown (2 surviving replicas)" (fx= (da/dist-alnr-shutdown (car p2)) 2))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Online 2PC Reaper Under Live 2PC Traffic
+;; ---------------------------------------------------------------------------
+
+;; Bank account j < 48: the first 12 accounts of each group's 16 (the last 4 per group stay spare).
+(def- bacct ((j i64)) -> i64 (acct (fx+ (fx* 16 (fx/ j 12)) (fxmod j 12))))
+
+;; Spare account j < 16 (4 per group, never touched by the bank).
+(def- spare ((j i64)) -> i64 (acct (fx+ (fx* 16 (fx/ j 4)) (fx+ 12 (fxmod j 4)))))
+
+;; Bank loop over bank accounts 0..n-1: delta transfers, classifying commits, in-doubt and recovery aborts.
+(def- bank-loop ((s da/DanSess) (x i64) (left i64) (n i64) (cs (list (tuple i64 i64 i64))) (ds (list (pair i64 i64))) (rec i64) (ab i64))
+    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64) (!io !actors)
+  (if (fx= left 0) (let ((_ (da/dist-alnr-close s))) (vec cs ds rec ab))
+    (let* ((x1 (rng x)) (x2 (rng x1)) (a (bacct (fxmod x1 n))) (b0 (bacct (fxmod x2 n))) (b (if (fx= a b0) (bacct (fxmod (fx+ (fxmod x2 n) 1) n)) b0))
+           (amt (fx+ 1 (fxmod (fx/ x2 7) 40))) (r (da/dist-alnr-transfer s a b amt)))
+      (match (cdr r)
+        ((da/TxCommitted _) (bank-loop (car r) x2 (fx- left 1) n (cons (vec a b amt) cs) ds rec ab))
+        ((da/TxInDoubt txid prim) (bank-loop (car r) x2 (fx- left 1) n cs (cons (cons txid prim) ds) rec ab))
+        ((da/TxAborted _ why) (bank-loop (car r) x2 (fx- left 1) n cs ds (if (equal why "aborted by recovery") (fx+ rec 1) rec) (fx+ ab 1)))))))
+
+;; Spawn c bank clients of m transfers each.
+(def- spawn-bank ((seeds (list i64)) (i i64) (c i64) (m i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx= i c) t
+    (let ((_ (spawn (lambda ((sd (list i64)) (id i64) (mm i64) (nn i64) (par (pid CMsg))) -> i64
+                      (match (res/from-try (xa-try (lambda () -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64)
+                                                     (bank-loop (da/dist-alnr-session sd nil id) (fx+ 17 (fx* id 7919)) mm nn nil nil 0 0))))
+                        ((res/Ok v) (let ((_ (send par (CBank (at v 0) (at v 1) (at v 2) (at v 3))))) 0))
+                        ((res/Err e) (let ((_ (send par (CFail e)))) 1))))
+               (list seeds (fx+ 1400 i) m n (self)))))
+      (spawn-bank seeds (fx+ i 1) c m n))))
+
+;; Abandon one 2-participant prepare on spare accounts of different groups (spare j mod 8 on groups 0..1 and spare
+;; j mod 8 + 8 on groups 2..3) like a coordinator that crashed between the phases; returns the participants staged.
+(def- abandon ((s da/DanSess) (j i64)) -> (pair da/DanSess i64) (!io !actors)
+  (let* ((a (spare (fxmod j 8)))
+         (b (spare (fx+ 8 (fxmod j 8))))
+         (ga (da/dist-alnr-get s a))
+         (gb (da/dist-alnr-get (car ga) b))
+         (va (cdr ga))
+         (vb (cdr gb))
+         (txid (fx+ 990000 j)))
+    (if (or (null va) (null vb))
+      (cons (car gb) 0)
+      (let* ((p1 (da/dist-alnr-prepare-raw (car gb) (da/dist-alnr-shard-of (car gb) a) txid (da/dist-alnr-shard-of (car gb) a) (list (vec a (cdr va) (fx- (car va) 1)))))
+             (p2 (if (fx= (cdr p1) 0) (da/dist-alnr-prepare-raw (car p1) (da/dist-alnr-shard-of (car p1) b) txid (da/dist-alnr-shard-of (car p1) a) (list (vec b (cdr vb) (fx+ (car vb) 1)))) p1)))
+        (cons (car p2)
+          (cond
+            ((and (fx= (cdr p1) 0) (fx= (cdr p2) 0)) 2)
+            ((fx= (cdr p1) 0) 1)
+            (t 0)))))))
+
+;; Injector loop: abandon a prepare every 40 ms, n times; reports the number of abandoned participant prepares.
+(def- inject ((s da/DanSess) (j i64) (n i64) (got i64)) -> i64 (!io !actors)
+  (if (fx= j n) (let ((_ (da/dist-alnr-close s))) got)
+    (let* ((r (abandon s j)) (_ (nap 40))) (inject (car r) (fx+ j 1) n (fx+ got (cdr r))))))
+
+;; Reaper loop: dist-alnr-reap-online with a 300 ms age threshold every 100 ms, n rounds.
+(def- reap-loop ((s da/DanSess) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!io !actors)
+  (if (fx= n 0) (let ((_ (da/dist-alnr-close s))) acc)
+    (let* ((r (da/dist-alnr-reap-online s 300)) (_ (nap 100)))
+      (reap-loop (car r) (fx- n 1) (cons (fx+ (car acc) (car (cdr r))) (fx+ (cdr acc) (cdr (cdr r))))))))
+
+;; Expected balances after applying committed transfers to accounts of 1000.
+(def- expect ((cs (list (tuple i64 i64 i64))) (m (map i64 i64))) -> (map i64 i64)
+  (if (null cs) m
+    (let ((c (car cs))) (expect (cdr cs) (put (put m (at c 0) (fx- (get-or m (at c 0) 1000) (at c 2))) (at c 1) (fx+ (get-or m (at c 1) 1000) (at c 2)))))))
+
+;; True when accounts i..n-1 hold exactly the modeled balances.
+(def- balances-ok ((s da/DanSess) (m (map i64 i64)) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx= i n) t
+    (let* ((g (da/dist-alnr-get s (acct i))) (v (cdr g)))
+      (and (not (null v)) (fx= (car v) (get-or m (acct i) 1000)) (balances-ok (car g) m (fx+ i 1) n)))))
+
+;; Collect n client reports of any kind into (commits, doubts, recovery aborts, aborts, reaped, injected).
+(def- join-all ((n i64) (cs (list (tuple i64 i64 i64))) (ds (list (pair i64 i64))) (rec i64) (ab i64) (rp (pair i64 i64)) (inj i64))
+    -> (tuple (list (tuple i64 i64 i64)) (list (pair i64 i64)) i64 i64 (pair i64 i64) i64) (!actors !io)
+  (if (fx= n 0) (vec cs ds rec ab rp inj)
+    (recv-match
+      ((CBank c d r a) (join-all (fx- n 1) (append c cs) (append d ds) (fx+ rec r) (fx+ ab a) rp inj))
+      ((CReap c a) (join-all (fx- n 1) cs ds rec ab (cons (fx+ (car rp) c) (fx+ (cdr rp) a)) inj))
+      ((CInject k) (join-all (fx- n 1) cs ds rec ab rp (fx+ inj k)))
+      ((CFail why) (error (cat "client failed: " why)))
+      ((:after 240000) (error "reaper phase join timed out")))))
+
+;; Commits plus in-doubt transfers that resolved as committed at their primary.
+(def- settle ((s da/DanSess) (ds (list (pair i64 i64)))) -> i64 !io
+  (if (null ds) 0 (let ((st (da/dist-alnr-txstatus s (car (car ds)) (cdr (car ds))))) (fx+ (if (fx= (cdr st) 0) 1 0) (settle (car st) (cdr ds))))))
+
+;; Phase 3: six live 2PC bank clients plus an injector of abandoned prepares, while the online reaper resolves
+;; every prepare older than 300 ms; live transfers must never be aborted by it.
+(def- reaper-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/p") 4 0 1 0 nil 1048575)))
+         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1501) 0 64)) (_c (da/dist-alnr-close s))
+         (_b (spawn-bank seeds 0 6 250 48))
+         (_i (spawn (lambda ((sd (list i64)) (par (pid CMsg))) -> i64 (let ((_ (send par (CInject (inject (da/dist-alnr-session sd nil 1502) 0 24 0))))) 0))
+               (list seeds (self))))
+         (_r (spawn (lambda ((sd (list i64)) (par (pid CMsg))) -> i64
+                      (let* ((v (reap-loop (da/dist-alnr-session sd nil 1503) 20 (cons 0 0))) (_ (send par (CReap (car v) (cdr v))))) 0))
+               (list seeds (self))))
+         (o (join-all 8 nil nil 0 0 (cons 0 0) 0)) (_n (nap 400))
+         (s2 (da/dist-alnr-session seeds nil 1504)) (fin (da/dist-alnr-reap-online s2 300))
+         (reaped (cons (fx+ (car (at o 4)) (car (cdr fin))) (fx+ (cdr (at o 4)) (cdr (cdr fin)))))
+         (_p (print (cat "  reaper: " (str (at o 5)) " abandoned participant prepares injected; online reaped (commit . abort) " (str (at o 4))
+                     ", final pass " (str (cdr fin)) "; bank commits " (str (len (at o 0))) ", aborts " (str (at o 3)))))
+         (_l (check "online reaper never aborted a live 2PC transfer (0 'aborted by recovery')" (fx= (at o 2) 0)))
+         (_k (check "abandoned prepares were reaped as aborts only (none committed, at most one resolution per participant)"
+               (and (fx> (at o 5) 0) (fx= (car reaped) 0) (fx> (cdr reaped) 0) (fx<= (cdr reaped) (at o 5)))))
+         (_z (check "zero in-doubt intents left after reaping" (fx= (da/dist-alnr-in-doubt (car fin)) 0)))
+         (_d (check "live transfers left no unresolved doubt" (fx= (settle (car fin) (at o 1)) 0)))
+         (_m (check "exact per-account balances of live transfers; abandoned accounts untouched"
+               (balances-ok (car fin) (expect (at o 0) (map)) 0 64)))
+         (agg (da/dist-alnr-agg-sum (car fin)))
+         (_s (check "global balance conserved under concurrent reaping" (equal (cdr agg) (cons 64000 64))))
+         (_x (da/dist-alnr-close (car agg))))
+    (check "reaper cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 4))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Group-Commit Crash Recovery
+;; ---------------------------------------------------------------------------
+
+;; Spawn c writers of m puts each at disjoint keys.
+(def- spawn-writers ((seeds (list i64)) (i i64) (c i64) (m i64)) -> bool (!io !actors !try)
+  (if (fx= i c) t (let ((_ (spawn-writer seeds (fx+ 1600 i) (fx+ 900000 i) 16 nil m))) (spawn-writers seeds (fx+ i 1) c m))))
+
+;; Join c writer reports into (acked . unsure).
+(def- join-writers ((c i64) (ak (list (pair i64 i64))) (un (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64))) (!actors !io)
+  (if (fx= c 0) (cons ak un) (let ((r (join-puts))) (join-writers (fx- c 1) (append (car r) ak) (append (cdr r) un)))))
+
+;; Phase 4: 16 concurrent writers against one fdatasync shard (commit groups coalesce their WAL appends and
+;; fdatasyncs), SIGKILL mid-run, WAL restart: every acknowledged put was durable before its reply.
+(def- crash-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/c") 1 0 1 0 nil 1048575))) (seeds (da/dancluster-seeds cl))
+         (_w (spawn-writers seeds 0 16 600)) (_n (nap 120))
+         (st (da/dist-alnr-stats (car seeds)))
+         (_g (check (cat "concurrent writers share commit groups (txns, followers, groups, largest group) " (str st))
+               (and (not (null st)) (fx> (nth 3 st) 1) (fx< (nth 2 st) (nth 0 st)))))
+         (v (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0))
+         (_k (check "SIGKILL of the group-committing shard mid-run (exit 137)" (fx= (cdr k) 137)))
+         (_n2 (nap 200)) (cl2 (must (da/dist-alnr-restart (car k) v)))
+         (o (join-writers 16 nil nil)) (s (da/dist-alnr-session (da/dancluster-seeds cl2) nil 1650))
+         (_a (check (cat "every acknowledged put survived SIGKILL + WAL recovery (" (str (len (car o))) " acked, " (str (len (cdr o))) " uncertain)")
+               (puts-ok s (car o))))
+         (ln (landed s (cdr o) 0 0)) (agg (da/dist-alnr-agg-sum s))
+         (_s (check "exact SUM/COUNT = acknowledged + landed uncertain puts"
+               (equal (cdr agg) (cons (fx+ (vsum (car o) 0) (cdr ln)) (fx+ (len (car o)) (car ln))))))
+         (_x (da/dist-alnr-close (car agg))))
+    (check "crash cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl2) 1))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Keep-Alive mTLS ALNR Client Pool
+;; ---------------------------------------------------------------------------
+
+;; Unwrap a storage result.
+(def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Integer column.
+(def- icol ((name str)) -> dbt/ColDef (dbt/make-coldef name 'i64 nil ""))
+
+;; TRANSFER schema: tables 1..3 (id, balance), table 4 history (id, aid, bid, tid, delta).
+(def- tschema ((id i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema id name 1 "id"
+    (if (fx= id 4) (list (icol "id") (icol "aid") (icol "bid") (icol "tid") (icol "delta")) (list (icol "id") (icol "balance"))) nil 'full))
+
+;; Rows i..n of table tid with balance 0.
+(def- zero-rows ((snap st/DbSnap) (tid i64) (i i64) (n i64)) -> st/DbSnap
+  (if (fx> i n) snap (zero-rows (db-ok (st/db-snap-put-direct snap tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 0))) 0)) tid (fx+ i 1) n)))
+
+;; Create a TRANSFER database (1000 accounts, 10 branches, 100 tellers) as one durable checkpoint.
+(def- seed-alnr ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((d (db-ok (disk/disk-db-create dir "w12-mtls-pool-01" (disk/DurableTier2Sync) 0 0)))
+         (s1 (db-ok (st/db-create-table (disk/diskdb-snap d) (tschema 1 "accounts"))))
+         (s2 (db-ok (st/db-create-table s1 (tschema 2 "branches")))) (s3 (db-ok (st/db-create-table s2 (tschema 3 "tellers"))))
+         (s4 (db-ok (st/db-create-table s3 (tschema 4 "history"))))
+         (eng (st/make-dbengine (zero-rows (zero-rows (zero-rows s4 1 1 1000) 2 1 10) 3 1 100) nil 0 (map) 1 nil 0))
+         (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng (disk/diskdb-crc-tbl d)
+                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0 ""))
+         (saved (db-ok (disk/disk-db-checkpoint staged))) (_ (disk/disk-db-close saved)))
+    t))
+
+;; TRANSFER body number i (+1 / -1 alternating deltas, unique history key i).
+(def- tbody ((i i64)) -> str (rpc/alnr-transfer-body (fx+ 1 (fxmod (fx* i 7919) 1000)) (fx+ 1 (fxmod i 10)) (fx+ 1 (fxmod i 100)) (if (fx= (fxmod i 2) 0) -1 1) i))
+
+;; Run transfers i..n-1 on slot 0; returns the pool and the number acknowledged with status 0.
+(def- transfers ((p cli/AlnrPool) (i i64) (n i64) (ok i64)) -> (pair cli/AlnrPool i64) (!io !fs-ro)
+  (if (fx>= i n) (cons p ok)
+    (let ((r (cli/alnr-pool-call p 0 7 i (tbody i))))
+      (transfers (car r) (fx+ i 1) n (if (equal (cdr r) (bytes-byte 0)) (fx+ ok 1) ok)))))
+
+;; (SUM . COUNT) of column col of table tid over a pool (AGG with threshold DB-I61-MIN), or nil.
+(def- agg ((p cli/AlnrPool) (tid i64) (col i64)) -> (pair cli/AlnrPool (? (pair i64 i64))) (!io !fs-ro)
+  (let* ((r (cli/alnr-pool-call p 0 6 1 (cat (bytes-u32 tid) (bytes-u32 col) (rpc/alnr-i61 (dbt/DB-I61-MIN))))) (b (cdr r)))
+    (if (or (null b) (not (fx= (len b) 17)) (not (fx= (byte b 0) 0))) (cons (car r) nil)
+      (cons (car r) (cons (dn/dan-rd-i61 b 1) (dn/dan-rd-i61 b 9))))))
+
+;; Live ALNR server plus its mTLS adapter.
+(struct Srv (alnr rpc/AlnrServer) (mtls cli/AlnrMtlsServer))
+
+;; Start (or restart on fixed ports) the ALNR server on dir and its mTLS adapter.
+(def- start-srv ((dir str) (port i64) (tport i64) (cert (pair str str)) (keys (map str str))) -> Srv (!io !fs !fs-ro !actors !try)
+  (let ((a (must (rpc/alnr-srv-start dir nil 0 port))))
+    (make-srv a (must (cli/alnr-mtls-srv-start a (car cert) (cdr cert) keys tport)))))
+
+;; Stop the adapter, then the ALNR server.
+(def- stop-srv ((s Srv)) -> bool (!actors !io) (and (cli/alnr-mtls-srv-stop (srv-mtls s)) (rpc/alnr-srv-stop (srv-alnr s))))
+
+;; Pipeline of 16 TRANSFER entries from i; true when every sub-reply is a status-0 TRANSFER.
+(def- pipe-ok ((p cli/AlnrPool) (i i64)) -> (pair cli/AlnrPool bool) (!io !fs-ro)
+  (let* ((es (map-pipe i 16 nil)) (r (cli/alnr-pool-pipeline p 0 99 es)) (b (cdr r)))
+    (cons (car r) (and (not (null b)) (fx= (len b) (fx+ 5 (fx* 6 16))) (fx= (byte b 0) 0) (fx= (bytes-u32-at b 1) 16) (subs-ok b 5 16)))))
+
+;; n TRANSFER pipeline entries from i.
+(def- map-pipe ((i i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx= n 0) (reverse acc) (map-pipe (fx+ i 1) (fx- n 1) (cons (cons 7 (tbody i)) acc))))
+
+;; True when n pipeline sub-replies from off are status-0 TRANSFER replies.
+(def- subs-ok ((b str) (off i64) (n i64)) -> bool
+  (or (fx= n 0) (and (fx= (byte b off) 7) (fx= (bytes-u32-at b (fx+ off 1)) 1) (fx= (byte b (fx+ off 5)) 0) (subs-ok b (fx+ off 6) (fx- n 1)))))
+
+;; Open descriptors of this process (client pools and the in-process mTLS adapter share it).
+(def- fd-count () -> i64 !fs-ro (len (sys-readdir "/proc/self/fd")))
+
+;; n keep-alive cycles: fresh pool, authenticated connect, one PING, alnr-pool-close; counts acknowledged PINGs.
+(def- ka-cycles ((cfg cli/AlnrPoolCfg) (n i64) (ok i64)) -> i64 (!io !fs-ro)
+  (if (fx= n 0) ok
+    (let* ((r (cli/alnr-pool-call (cli/alnr-pool-open cfg 1) 0 1 n "")) (_c (cli/alnr-pool-close (car r))))
+      (ka-cycles cfg (fx- n 1) (if (null (cdr r)) ok (fx+ ok 1))))))
+
+;; Poll (up to tries x 50 ms) until the descriptor count drops back to at most lim; returns the last count.
+(def- fds-settle ((lim i64) (tries i64)) -> i64 (!fs-ro !actors)
+  (let ((n (fd-count))) (if (or (fx<= n lim) (fx<= tries 0)) n (let ((_ (nap 50))) (fds-settle lim (fx- tries 1))))))
+
+;; Repeated keep-alive mTLS connect -> RPC -> close cycles must not grow the descriptor table (server sessions close
+;; their socket on the client's close_notify).
+(def- fd-leak-ok ((cfg cli/AlnrPoolCfg)) -> bool (!io !fs-ro !actors)
+  (let* ((_w (ka-cycles cfg 2 0)) (f0 (fds-settle 0 20)) (ok (ka-cycles cfg 20 0)) (f1 (fds-settle f0 100)))
+    (check (cat "20 keep-alive mTLS connect/PING/close cycles leak no descriptors (" (str f0) " -> " (str f1) " fds, " (str ok) " PINGs)")
+      (and (fx= ok 20) (fx<= f1 f0)))))
+
+;; Phase 5: keep-alive mTLS pool, plaintext pool, one-shot acr_mtls baseline, bad keys and reconnect after restart.
+(def- mtls-phase ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((dir (cat base "/alnr")) (_m (sys-exec (list "mkdir" "-p" dir) "")) (_s (seed-alnr dir))
+         (cert (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cert))) (key (sys-random-bytes 32))
+         (pk (if (null pin) (error "no pin") pin)) (keys (put (map) "w12" key))
+         (s0 (start-srv dir 0 0 cert keys)) (port (rpc/alnrserver-port (srv-alnr s0))) (tport (cli/alnrmtlsserver-port (srv-mtls s0)))
+         (kp (cli/alnr-pool-open (cli/alnr-pool-mtls-cfg "127.0.0.1" tport pk "w12" key) 1))
+         (t1 (transfers kp 0 200 0))
+         (_a (check (cat "keep-alive mTLS pool: 200 TRANSFERs acknowledged over ONE authenticated TLS session (stats "
+                      (str (cli/alnr-pool-stats (car t1))) ")")
+               (and (fx= (cdr t1) 200) (equal (cli/alnr-pool-stats (car t1)) (list 1 0 200 0)))))
+         (pp (pipe-ok (car t1) 200))
+         (_p (check "keep-alive mTLS OP_PIPELINE batch of 16 TRANSFERs on the same session" (cdr pp)))
+         (pl (transfers (cli/alnr-pool-open (cli/alnr-pool-plain-cfg "127.0.0.1" port) 1) 216 266 0))
+         (_l (check "plaintext TCP pool: 50 TRANSFERs acknowledged" (fx= (cdr pl) 50)))
+         (fr (transfers (cli/alnr-pool-open (cli/alnr-pool-fresh-cfg "127.0.0.1" tport pk "w12" key) 1) 266 276 0))
+         (_f (check "one-shot db.acr_mtls mtls-call clients are served by the same adapter (10 TRANSFERs)" (fx= (cdr fr) 10)))
+         (bad (cli/alnr-pool-call (cli/alnr-pool-open (cli/alnr-pool-mtls-cfg "127.0.0.1" tport pk "w12" (sys-random-bytes 32)) 1) 0 1 1 ""))
+         (_b (check "wrong PSK is rejected (no session, no reply)" (null (cdr bad))))
+         (unk (cli/alnr-pool-call (cli/alnr-pool-open (cli/alnr-pool-mtls-cfg "127.0.0.1" tport pk "intruder" key) 1) 0 1 1 ""))
+         (_u (check "unknown peer id is rejected" (null (cdr unk))))
+         (wp (cli/alnr-pool-call (cli/alnr-pool-open (cli/alnr-pool-mtls-cfg "127.0.0.1" tport (sys-random-bytes 32) "w12" key) 1) 0 1 1 ""))
+         (_w (check "wrong server pin is rejected by the client" (null (cdr wp))))
+         (_fd (fd-leak-ok (cli/alnr-pool-mtls-cfg "127.0.0.1" tport pk "w12" key)))
+         (_x (check "server stops cleanly" (stop-srv s0)))
+         (s1 (start-srv dir port tport cert keys))
+         (t2 (transfers (car pp) 1000 1010 0))
+         (st2 (cli/alnr-pool-stats (car t2)))
+         (_r (check (cat "after a server restart the pooled session reconnects and retries the unexecuted TRANSFER (stats " (str st2) ")")
+               (and (fx= (cdr t2) 10) (fx= (nth 0 st2) 2) (fx>= (nth 1 st2) 1))))
+         (ag (agg (car t2) 4 4))
+         (_h (check (cat "history holds exactly the acknowledged TRANSFERs (" (str (cdr ag)) ")") (equal (cdr ag) (cons 0 286))))
+         (bal (agg (car ag) 1 1))
+         (_z (check "account balances conserve the +1/-1 transfer deltas" (equal (cdr bal) (cons 0 1000))))
+         (_c (cli/alnr-pool-close (car bal))))
+    (check "mTLS phase clean stop" (stop-srv s1))))
+
+;; ---------------------------------------------------------------------------
+;; Suite Driver
+;; ---------------------------------------------------------------------------
+
+;; Run every phase.
+(def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (and (move-phase exe base) (rejoin-phase exe base) (reaper-phase exe base) (crash-phase exe base) (mtls-phase base)))
+
+;; Own the scratch root and remove it, and every node process, even when a phase fails.
+(def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w12-test.XXXXXXXX") "")) ((out str) (at mk 1)))
+    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
+      (let* ((base (sub out 0 (fx- (len out) 1)))
+             (r (res/from-try (xa-try (lambda () -> bool (run-all (sys-readlink "/proc/self/exe") base)))))
+             (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
+             (left (da/dist-alnr-lingering base)) (rm (sys-exec (list "rm" "-rf" "--" base) "")))
+        (match r
+          ((res/Err e) (error e))
+          ((res/Ok _)
+           (let* ((_p (check "zero lingering shard processes" (fx= left 0)))
+                  (_d (check "scratch directory removed" (and (fx= (at rm 0) 0) (null (sys-lstat base)))))
+                  (_ (print "[PASS] ALL W12 DISTRIBUTED REJOIN / REAPER / mTLS POOL CHECKS PASSED")))
+             0)))))))
+
+;; Shard node children and the suite share one binary.
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((args (cli-args)))
+    (if (da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-suite))))

@@ -1,0 +1,49 @@
+;;; Shared safe Euclidean kernels for row-major tree and clustering inputs.
+(module trees_num
+  (export valid-coordinates? distance2 row-vector)
+
+  ;; Checks four contiguous coordinates for finiteness and workspace bounds.
+  (defmacro bounded-four (x i)
+    `(let ((v0 (f64-vec-ref ,x ,i)) (v1 (f64-vec-ref ,x (fx+ ,i 1)))
+           (v2 (f64-vec-ref ,x (fx+ ,i 2))) (v3 (f64-vec-ref ,x (fx+ ,i 3))))
+       (and (f64< v0 1e140) (f64> v0 -1e140) (f64< v1 1e140) (f64> v1 -1e140)
+            (f64< v2 1e140) (f64> v2 -1e140) (f64< v3 1e140) (f64> v3 -1e140))))
+
+  ;; Keeps squared distances and all practical reductions well within binary64 range.
+  (def- bounded ((x f64-vec) (i i64) (size i64)) -> bool
+    (cond ((fx<= (fx+ i 4) size) (and (bounded-four x i) (bounded x (fx+ i 4) size)))
+      ((fx= i size) t)
+      (t (let ((v (f64-vec-ref x i)))
+           (and (f64< v 1e140) (f64> v -1e140) (bounded x (fx+ i 1) size))))))
+
+  ;; Rejects NaN/Inf and magnitudes outside the documented numeric workspace.
+  ;; Uses an AVX2 sum-of-squares certificate for large vectors, falling back on overflow or non-finite lanes.
+  (def valid-coordinates? ((x f64-vec)) -> bool
+    (let ((size (f64-vec-len x)))
+      (if (fx>= size 64)
+        (let ((s (f64-vec-dot x x)))
+          (if (f64< s 1e279) t (bounded x 0 size)))
+        (bounded x 0 size))))
+
+  ;; Adds one squared coordinate difference to sum in fixed lane order.
+  (defmacro d2-lane (x a y b j sum)
+    `(let ((d (f64- (f64-vec-ref ,x (fx+ ,a ,j)) (f64-vec-ref ,y (fx+ ,b ,j)))))
+       (f64+ ,sum (f64* d d))))
+
+  ;; Computes squared L2 in fixed lane order, avoiding cancellation from the dot identity.
+  (def distance2 ((x f64-vec) (a i64) (y f64-vec) (b i64) (j i64) (dim i64) (sum f64)) -> f64
+    (cond
+      ((fx<= (fx+ j 4) dim)
+       (let* ((s0 (d2-lane x a y b j sum)) (s1 (d2-lane x a y b (fx+ j 1) s0))
+              (s2 (d2-lane x a y b (fx+ j 2) s1)) (s3 (d2-lane x a y b (fx+ j 3) s2)))
+         (distance2 x a y b (fx+ j 4) dim s3)))
+      ((fx= j dim) sum)
+      (t (distance2 x a y b (fx+ j 1) dim (d2-lane x a y b j sum)))))
+
+  ;; Gathers one flat matrix row from the last lane to the first.
+  (def- row-lanes ((x f64-vec) (off i64) (j i64) (xs (list f64))) -> (list f64)
+    (if (fx< j 0) xs (row-lanes x off (fx- j 1) (cons (f64-vec-ref x (fx+ off j)) xs))))
+
+  ;; Packs a row for native SIMD dot kernels without exposing a mutable buffer.
+  (def row-vector ((x f64-vec) (row i64) (dim i64)) -> f64-vec
+    (f64-vec-from-list (row-lanes x (fx* row dim) (fx- dim 1) nil))))

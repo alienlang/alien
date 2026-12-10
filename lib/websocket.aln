@@ -1,0 +1,775 @@
+;;; lib/websocket.aln -- Pure sans-I/O RFC 6455 WebSocket handshake, framing, masking and message codec
+;;; Usage:
+;;;   (import websocket :as ws)
+;;;   (ws/ws-accept-key "dGhlIHNhbXBsZSBub25jZQ==")      ; "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+;;;   (let ((srv (ws/ws-conn-new t (ws/ws-limits-default) "")))
+;;;     (bind ((srv2 ws/WsConn) (events (list ws/WsEvent)) (reply str)) (ws/ws-conn-feed srv wire-bytes) ...))
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`): no sockets, clocks or randomness (a client supplies a seed from which
+;;; masking keys are derived with SHA-256). Implements the Section 1.3/4 opening handshake (Sec-WebSocket-Accept,
+;;; strict 16-octet keys, request and response validation, raw parsing through http1), Section 5 framing (FIN,
+;;; RSV1..3, the six opcodes, 7/16/64-bit lengths with minimal-encoding and MSB checks, length caps applied from the
+;;; header before any payload is buffered), masking with 7-octet SWAR words, and the message layer: fragmentation
+;;; reassembly with interleaved PING/PONG/CLOSE, control frames limited to 125 octets and FIN, incremental UTF-8
+;;; validation of TEXT messages across fragments (fail fast), CLOSE status-code and reason validation, the server
+;;; must-mask and client must-not-mask policies, and message/fragment caps. Never raises on any input bytes.
+
+(module websocket
+  (export ws-guid ws-accept-key ws-key-valid ws-handshake-request ws-check-request ws-handshake-response
+          ws-check-response ws-accept-handshake ws-verify-handshake
+          WsFrame make-wsframe wsframe-p wsframe-fin wsframe-rsv wsframe-opcode wsframe-masked wsframe-payload
+          WsLimits make-wslimits wslimits-p wslimits-max-frame-bytes wslimits-max-message-bytes wslimits-max-fragments
+          wslimits-max-reply-bytes ws-limits-with-max-reply-bytes
+          wslimits-require-mask wslimits-reject-mask wslimits-allowed-rsv ws-limits ws-limits-default
+          ws-limits-client ws-hard-max-frame-bytes ws-hard-max-message-bytes
+          WsDecode WsNeedMore WsGot WsFail wsdecode-p wsneedmore-p wsgot-p wsfail-p wsneedmore-needed wsgot-frame
+          wsgot-next wsfail-code wsfail-msg
+          ws-op-continuation ws-op-text ws-op-binary ws-op-close ws-op-ping ws-op-pong
+          ws-frame-encode ws-frame-encode-span ws-frame-decode ws-mask ws-mask-span ws-utf8-valid ws-utf8-step ws-close-code-valid
+          ws-close-payload ws-parse-close
+          WsEvent WsText WsBinary WsPing WsPong WsClose WsError wsevent-p wstext-p wsbinary-p wsping-p wspong-p
+          wsclose-p wserror-p wstext-data wsbinary-data wsping-data wspong-data wsclose-code wsclose-reason
+          wserror-code wserror-msg
+          WsConn wsconn-p ws-conn-new ws-conn-feed ws-conn-state ws-conn-closed ws-conn-buffered ws-send ws-send-text
+          ws-send-binary ws-send-ping ws-send-pong ws-send-close ws-send-fragments)
+
+  (import result :as res)
+  (import crypto_hash :as ch)
+  (import http1 :as http)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Handshake (RFC 6455 Sections 1.3 and 4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The Section 1.3 GUID appended to Sec-WebSocket-Key.
+  (def ws-guid () -> str
+    "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+
+  ;; RFC 4648 Base64 alphabet.
+  (def- b64-alphabet () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; Base64 of s[i..n) with = padding.
+  (def- b64-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (let ((a (b64-alphabet))
+          (r (fx- n i)))
+      (cond
+        ((fx>= r 3)
+         (let ((w (fxor (fxor (fxshl (byte s i) 16) (fxshl (byte s (fx+ i 1)) 8)) (byte s (fx+ i 2)))))
+           (b64-loop s (fx+ i 3) n
+                     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
+                                                                              (byte a (fxand (fxshr w 12) 63)))
+                                                           (byte a (fxand (fxshr w 6) 63)))
+                                        (byte a (fxand w 63))))))
+        ((fx= r 2)
+         (let ((w (fxor (fxshl (byte s i) 16) (fxshl (byte s (fx+ i 1)) 8))))
+           (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
+                                                                                   (byte a (fxand (fxshr w 12) 63)))
+                                                                (byte a (fxand (fxshr w 6) 63)))
+                                             61))))
+        ((fx= r 1)
+         (let ((w (fxshl (byte s i) 16)))
+           (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
+                                                                                   (byte a (fxand (fxshr w 12) 63)))
+                                                                61)
+                                             61))))
+        (t (strbuf-to-str sb)))))
+
+  ;; Base64 encoding of s.
+  (def- b64 ((s str)) -> str
+    (b64-loop s 0 (len s) (strbuf-new (fx+ (fx* 4 (fx/ (fx+ (len s) 2) 3)) 4))))
+
+  ;; Sec-WebSocket-Accept for a client key: Base64(SHA-1(key + GUID)).
+  (def ws-accept-key ((key str)) -> str
+    (b64 (ch/sha1-pair key (ws-guid))))
+
+  ;; True for a Base64 alphabet octet.
+  (def- b64-byte ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 47)))
+
+  ;; True when s[i..n) are all Base64 alphabet octets.
+  (def- b64-run ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((b64-byte (byte s i)) (b64-run s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a canonical Sec-WebSocket-Key: Base64 of exactly 16 octets (24 characters, unused bits zero, "==").
+  (def ws-key-valid ((key str)) -> bool
+    (and (fx= (len key) 24) (b64-run key 0 22) (fx= (byte key 22) 61) (fx= (byte key 23) 61)
+         (let ((last (byte key 21)))
+           (or (fx= last 65) (fx= last 81) (fx= last 103) (fx= last 119)))))
+
+  ;; True when every byte of s[i..n) is printable ASCII VCHAR (0x21..0x7E).
+  (def- vchar-run ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (and (fx>= b 33) (fx<= b 126))) (vchar-run s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when s is a non-empty VCHAR token (request-line target, Host, or Sec-WebSocket-Accept).
+  (def- clean-token ((s str)) -> bool
+    (and (fx> (len s) 0) (vchar-run s 0 (len s))))
+
+  ;; True when every (name . value) pair has an RFC 9110 token name and a CTL-free field value.
+  (def- clean-headers ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) t)
+      ((and (http/http-token? (car (car hs))) (http/http-field-value? (cdr (car hs))))
+       (clean-headers (cdr hs)))
+      (t nil)))
+
+  ;; Header lines "Name: value\r\n" for pairs.
+  (def- header-lines ((hs (list (pair str str))) (acc (list str))) -> str
+    (if (null hs)
+      (string-join (reverse acc) "")
+      (header-lines (cdr hs) (cons (cat (car (car hs)) ": " (cdr (car hs)) "\r\n") acc))))
+
+  ;; The client opening handshake request for host, path, a 16-octet Base64 key and extra headers (for example
+  ;; Origin or Sec-WebSocket-Protocol); fails unless host and path are printable-ASCII (VCHAR) tokens, the path
+  ;; starts with "/", the key is valid and every extra header has an RFC 9110 token name and a CTL-free value.
+  (def ws-handshake-request ((host str) (path str) (key str) (extra (list (pair str str)))) -> (res/Result str str)
+    (cond
+      ((not (ws-key-valid key)) (res/Err "websocket: Sec-WebSocket-Key must be Base64 of 16 octets"))
+      ((or (not (clean-token path)) (not (fx= (byte path 0) 47))) (res/Err "websocket: invalid request path"))
+      ((not (clean-token host)) (res/Err "websocket: invalid host"))
+      ((not (clean-headers extra)) (res/Err "websocket: invalid extra header"))
+      (t (res/Ok (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: " key "\r\nSec-WebSocket-Version: 13\r\n" (header-lines extra nil) "\r\n")))))
+
+  ;; Values of every header named name (ASCII case-insensitive), in order.
+  (def- header-all ((hs (list (pair str str))) (name str) (acc (list str))) -> (list str)
+    (cond
+      ((null hs) (reverse acc))
+      ((equal (string-downcase (car (car hs))) name) (header-all (cdr hs) name (cons (cdr (car hs)) acc)))
+      (t (header-all (cdr hs) name acc))))
+
+  ;; Trims leading and trailing SP/HTAB.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (i (trim-left s 0 n))
+           (j (trim-right s i n)))
+      (sub s i j)))
+
+  ;; First index at or after i that is not SP/HTAB.
+  (def- trim-left ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-left s (fx+ i 1) n) i))
+
+  ;; End index after trimming trailing SP/HTAB down to lo.
+  (def- trim-right ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (trim-right s lo (fx- j 1)) j))
+
+  ;; True when any comma-separated element of any value equals token (case-insensitive).
+  (def- has-token ((vs (list str)) (token str)) -> bool
+    (cond
+      ((null vs) nil)
+      ((token-in (string-downcase (car vs)) token 0) t)
+      (t (has-token (cdr vs) token))))
+
+  ;; True when the comma-separated list s contains token starting the scan at i.
+  (def- token-in ((s str) (token str) (i i64)) -> bool
+    (if (fx> i (len s))
+      nil
+      (let* ((c (string-find s "," i))
+             (e (if (fx< c 0) (len s) c)))
+        (cond
+          ((equal (trim-ows (sub s i e)) token) t)
+          ((fx< c 0) nil)
+          (t (token-in s token (fx+ c 1)))))))
+
+  ;; The single value of a header that must appear exactly once, or nil.
+  (def- header-one ((hs (list (pair str str))) (name str)) -> (? str)
+    (let ((vs (header-all hs name nil)))
+      (if (and (pairp vs) (null (cdr vs))) (trim-ows (car vs)) nil)))
+
+  ;; Server-side validation of a parsed opening request (method, HTTP version, headers): GET over HTTP/1.1, one non-empty Host,
+  ;; Upgrade: websocket, Connection: Upgrade, a valid Sec-WebSocket-Key and Sec-WebSocket-Version 13. Returns the
+  ;; Sec-WebSocket-Accept value.
+  (def ws-check-request ((method str) (version str) (hs (list (pair str str)))) -> (res/Result str str)
+    (let ((key (header-one hs "sec-websocket-key"))
+          (ver (header-one hs "sec-websocket-version"))
+          (host (header-one hs "host")))
+      (cond
+        ((not (equal method "GET")) (res/Err "websocket: handshake method must be GET"))
+        ((not (equal version "HTTP/1.1")) (res/Err "websocket: handshake requires HTTP/1.1"))
+        ((or (null host) (equal host "")) (res/Err "websocket: missing, empty or repeated Host"))
+        ((not (has-token (header-all hs "upgrade" nil) "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
+        ((not (has-token (header-all hs "connection" nil) "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
+        ((or (null ver) (not (equal ver "13"))) (res/Err "websocket: Sec-WebSocket-Version must be 13"))
+        ((or (null key) (not (ws-key-valid key))) (res/Err "websocket: invalid Sec-WebSocket-Key"))
+        (t (res/Ok (ws-accept-key key))))))
+
+  ;; The 101 Switching Protocols response for an accept value and extra headers (malformed headers/accept fail).
+  (def ws-handshake-response ((accept str) (extra (list (pair str str)))) -> (res/Result str str)
+    (if (or (not (clean-token accept)) (not (clean-headers extra)))
+      (res/Err "websocket: invalid response header")
+      (res/Ok (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                   accept "\r\n" (header-lines extra nil) "\r\n"))))
+
+  ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, the exact accept value
+  ;; for our key, and no Sec-WebSocket-Extensions (none were offered).
+  (def ws-check-response ((status i64) (hs (list (pair str str))) (key str)) -> (res/Result bool str)
+    (let ((acc (header-one hs "sec-websocket-accept")))
+      (cond
+        ((not (fx= status 101)) (res/Err (cat "websocket: handshake status " (str status) " is not 101")))
+        ((not (has-token (header-all hs "upgrade" nil) "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
+        ((not (has-token (header-all hs "connection" nil) "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
+        ((or (null acc) (not (equal acc (ws-accept-key key)))) (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
+        ((pairp (header-all hs "sec-websocket-extensions" nil)) (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
+        (t (res/Ok t)))))
+
+  ;; Server: parses a raw opening request with http1 and returns (response-bytes . consumed-octets), or
+  ;; (res/Err "websocket: incomplete") until the whole head has arrived.
+  (def ws-accept-handshake ((raw str)) -> (res/Result (pair str i64) str)
+    (match (http/http-parse-request-head raw)
+      ((res/Err e) (res/Err (cat "websocket: " e)))
+      ((res/Ok o)
+       (match o
+         ((http/Incomplete _) (res/Err "websocket: incomplete"))
+         ((http/Complete h)
+          (match (ws-check-request (http/httprequesthead-method h) (http/httprequesthead-version h) (http/httprequesthead-headers h))
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc) (match (ws-handshake-response acc nil)
+                            ((res/Ok wire) (res/Ok (cons wire (http/httprequesthead-consumed-bytes h))))
+                            ((res/Err e) (res/Err e))))))))))
+
+  ;; Client: parses a raw response head with http1 and checks it against our key; returns the consumed octets
+  ;; (frames may follow in the same buffer).
+  (def ws-verify-handshake ((raw str) (key str)) -> (res/Result i64 str)
+    (match (http/http-parse-response-head raw)
+      ((res/Err e) (res/Err (cat "websocket: " e)))
+      ((res/Ok o)
+       (match o
+         ((http/Incomplete _) (res/Err "websocket: incomplete"))
+         ((http/Complete h)
+          (match (ws-check-response (http/httpresponsehead-status h) (http/httpresponsehead-headers h) key)
+            ((res/Ok _) (res/Ok (http/httpresponsehead-consumed-bytes h)))
+            ((res/Err e) (res/Err e))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frames (RFC 6455 Section 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opcode 0x0, continuation.
+  (def ws-op-continuation () -> i64
+    0)
+
+  ;; Opcode 0x1, text.
+  (def ws-op-text () -> i64
+    1)
+
+  ;; Opcode 0x2, binary.
+  (def ws-op-binary () -> i64
+    2)
+
+  ;; Opcode 0x8, close.
+  (def ws-op-close () -> i64
+    8)
+
+  ;; Opcode 0x9, ping.
+  (def ws-op-ping () -> i64
+    9)
+
+  ;; Opcode 0xA, pong.
+  (def ws-op-pong () -> i64
+    10)
+
+  ;; One decoded frame; payload is already unmasked.
+  (struct WsFrame
+    (fin bool)
+    (rsv i64)
+    (opcode i64)
+    (masked bool)
+    (payload str))
+
+  ;; Decoder limits and policy: payload octets per frame, octets per reassembled message, frames per message,
+  ;; whether incoming frames must be masked (a server) or must not be (a client), and the RSV bits an extension
+  ;; negotiated.
+  (struct WsLimits
+    (max-frame-bytes i64)
+    (max-message-bytes i64)
+    (max-fragments i64)
+    (require-mask bool)
+    (reject-mask bool)
+    (allowed-rsv i64)
+    (max-reply-bytes i64))
+
+  ;; Largest frame payload accepted (32 MiB, so a whole frame always fits one string).
+  (def ws-hard-max-frame-bytes () -> i64
+    33554432)
+
+  ;; Largest reassembled message (the 64 MiB runtime string cap).
+  (def ws-hard-max-message-bytes () -> i64
+    67108864)
+
+  ;; Builds limits with every size clamped to its hard cap.
+  (def ws-limits ((max-frame i64) (max-message i64) (max-fragments i64) (require-mask bool) (reject-mask bool) (rsv i64))
+    -> WsLimits
+    (make-wslimits (if (fx< max-frame 0) 0 (if (fx> max-frame 33554432) 33554432 max-frame))
+                   (if (fx< max-message 0) 0 (if (fx> max-message 67108864) 67108864 max-message))
+                   (if (fx< max-fragments 1) 1 (if (fx> max-fragments 1048576) 1048576 max-fragments))
+                   require-mask reject-mask (fxand rsv 7) 33554432))
+
+  ;; Limits with a different cap on the automatic replies (PONG, CLOSE) one ws-conn-feed may produce, clamped to
+  ;; 1..32 MiB (the default is 32 MiB).
+  (def ws-limits-with-max-reply-bytes ((lim WsLimits) (n i64)) -> WsLimits
+    (wslimits-with-max-reply-bytes lim (if (fx< n 1) 1 (if (fx> n 33554432) 33554432 n))))
+
+  ;; Server defaults: 16 MiB frames, 32 MiB messages, 4096 fragments, masked input required, no RSV bits, 32 MiB of
+  ;; automatic replies per feed.
+  (def ws-limits-default () -> WsLimits
+    (make-wslimits 16777216 33554432 4096 t nil 0 33554432))
+
+  ;; Client defaults: as ws-limits-default but masked input is rejected.
+  (def ws-limits-client () -> WsLimits
+    (make-wslimits 16777216 33554432 4096 nil t 0 33554432))
+
+  ;; Outcome of decoding one frame: more octets needed (total from the offset), a frame and the offset after it, or
+  ;; a failure with the close code to send (1002 protocol error, 1009 too big).
+  (data WsDecode
+    (WsNeedMore (needed i64))
+    (WsGot (frame WsFrame) (next i64))
+    (WsFail (code i64) (msg str)))
+
+  ;; 7-octet mask word for phase p (0..3) of the little-endian 32-bit key k.
+  (def- mask-word ((k i64) (p i64)) -> i64
+    (let* ((sh (fxshl p 3))
+           (r (if (fx= p 0) k (fxand (fxor (fxshr k sh) (fxshl k (fx- 32 sh))) 4294967295))))
+      (fxand (fxor r (fxshl r 32)) 72057594037927935)))
+
+  ;; Masks the tail: 7-octet words while they fit, then single octets; key phase follows the payload offset.
+  (def- mask-tail ((s str) (base i64) (i i64) (n i64) (k i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (mask-tail s base (fx+ i 7) n k (strbuf-push-u56! sb (fxxor (bytes-u56-at s (fx+ base i)) (mask-word k (fxand i 3))))))
+      ((fx< i n)
+       (mask-tail s base (fx+ i 1) n k
+                  (strbuf-push-byte! sb (fxxor (byte s (fx+ base i)) (fxand (fxshr k (fxshl (fxand i 3) 3)) 255)))))
+      (t sb)))
+
+  ;; SWAR body: 28 octets (four 7-octet words, phases 0, 3, 2, 1) per step.
+  (def- mask-28 ((s str) (base i64) (i i64) (n i64) (m0 i64) (m3 i64) (m2 i64) (m1 i64) (k i64) (sb !strbuf)) -> !strbuf
+    (if (fx> (fx+ i 28) n)
+      (mask-tail s base i n k sb)
+      (let* ((p (fx+ base i))
+             ((s1 !strbuf) (strbuf-push-u56! sb (fxxor (bytes-u56-at s p) m0)))
+             ((s2 !strbuf) (strbuf-push-u56! s1 (fxxor (bytes-u56-at s (fx+ p 7)) m3)))
+             ((s3 !strbuf) (strbuf-push-u56! s2 (fxxor (bytes-u56-at s (fx+ p 14)) m2))))
+        (mask-28 s base (fx+ i 28) n m0 m3 m2 m1 k (strbuf-push-u56! s3 (fxxor (bytes-u56-at s (fx+ p 21)) m1))))))
+
+  ;; XORs s[base..base+n) with the 4-octet key (as a little-endian word k), key phase 0 at base.
+  (def- mask-run ((s str) (base i64) (n i64) (k i64)) -> str
+    (strbuf-to-str (mask-28 s base 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
+                            (strbuf-new (fx+ n 8)))))
+
+  ;; Masks (or unmasks) s[start..start+n) with a 4-octet key; out-of-range spans or keys yield "".
+  (def ws-mask-span ((s str) (start i64) (n i64) (key str)) -> str
+    (if (or (not (fx= (len key) 4)) (fx< start 0) (fx< n 0) (fx> start (len s)) (fx> n (fx- (len s) start)))
+      ""
+      (mask-run s start n (bytes-u32-at key 0))))
+
+  ;; Masks (or unmasks) all of s with a 4-octet key.
+  (def ws-mask ((s str) (key str)) -> str
+    (ws-mask-span s 0 (len s) key))
+
+  ;; Appends the first two header octets and the extended length (7-bit, 16-bit or 64-bit form) of an n-octet
+  ;; payload; mb is the mask bit (0 or 128).
+  (def- push-header ((sb !strbuf) (fin bool) (rsv i64) (op i64) (n i64) (mb i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxor (if fin 128 0) (fxshl (fxand rsv 7) 4)) (fxand op 15)))))
+      (cond
+        ((fx< n 126) (strbuf-push-byte! s1 (fxor mb n)))
+        ((fx< n 65536) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 (fxor mb 126)) (fxshr n 8)) (fxand n 255)))
+        (t (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! s1 (fxor mb 127)) 0)
+                             (fxor (fxor (fxshl (fxand n 255) 24) (fxshl (fxand (fxshr n 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr n 16) 255) 8) (fxand (fxshr n 24) 255))))))))
+
+  ;; Encodes one frame carrying s[start..end) without copying the span first; key is "" for an unmasked frame or 4
+  ;; octets to mask it while copying. The length always uses the minimal form; an out-of-range span yields "".
+  (def ws-frame-encode-span ((fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> str
+    (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
+      ""
+      (let ((n (fx- end start)))
+        (if (fx= (len key) 4)
+          (let ((k (bytes-u32-at key 0)))
+            (strbuf-to-str (mask-28 s start 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
+                                    (strbuf-push-str! (push-header (strbuf-new (fx+ n 22)) fin rsv op n 128) key))))
+          (strbuf-to-str (strbuf-push-slice! (push-header (strbuf-new (fx+ n 14)) fin rsv op n 0) s start end))))))
+
+  ;; Encodes one frame; key is "" for an unmasked frame or 4 octets to mask it. The length always uses the minimal
+  ;; form.
+  (def ws-frame-encode ((fin bool) (rsv i64) (op i64) (payload str) (key str)) -> str
+    (ws-frame-encode-span fin rsv op payload 0 (len payload) key))
+
+  ;; Payload length for a 7-bit field value l7 at off (header already available); -1 non-minimal, -2 MSB set,
+  ;; -3 above 4 GiB.
+  (def- ext-len ((s str) (off i64) (l7 i64)) -> i64
+    (cond
+      ((fx< l7 126) l7)
+      ((fx= l7 126) (let ((v (bytes-u16be-at s (fx+ off 2)))) (if (fx< v 126) -1 v)))
+      (t (let ((hi (bytes-u32be-at s (fx+ off 2)))
+               (lo (bytes-u32be-at s (fx+ off 6))))
+           (cond
+             ((fx>= hi 2147483648) -2)
+             ((fx> hi 0) -3)
+             ((fx< lo 65536) -1)
+             (t lo))))))
+
+  ;; Checks the first two octets against the opcode, RSV, control-frame and masking rules; "" when acceptable.
+  (def- header-error ((b0 i64) (b1 i64) (lim WsLimits)) -> str
+    (let ((op (fxand b0 15))
+          (masked (fx>= b1 128)))
+      (cond
+        ((not (fx= (fxand (fxshr b0 4) (fxxor 7 (wslimits-allowed-rsv lim))) 0)) "reserved bits set")
+        ((or (and (fx> op 2) (fx< op 8)) (fx> op 10)) (cat "reserved opcode " (str op)))
+        ((and (fx>= op 8) (fx< b0 128)) "fragmented control frame")
+        ((and (fx>= op 8) (fx> (fxand b1 127) 125)) "control frame payload longer than 125 octets")
+        ((and (wslimits-require-mask lim) (not masked)) "unmasked frame from a client")
+        ((and (wslimits-reject-mask lim) masked) "masked frame from a server")
+        (t ""))))
+
+  ;; Decodes the frame at off of buf under lim. Lengths and policy are checked from the header alone, so an
+  ;; oversized or malformed frame fails before its payload is buffered.
+  (def ws-frame-decode ((buf str) (off i64) (lim WsLimits)) -> WsDecode
+    (let ((avail (fx- (len buf) off)))
+      (cond
+        ((or (fx< off 0) (fx< avail 0)) (WsFail 1011 "websocket: offset outside the buffer"))
+        ((fx< avail 2) (WsNeedMore 2))
+        (t (let* ((b0 (byte buf off))
+                  (b1 (byte buf (fx+ off 1)))
+                  (err (header-error b0 b1 lim))
+                  (l7 (fxand b1 127))
+                  (masked (fx>= b1 128))
+                  (hl (fx+ (fx+ 2 (cond ((fx= l7 126) 2) ((fx= l7 127) 8) (t 0))) (if masked 4 0))))
+             (cond
+               ((not (equal err "")) (WsFail 1002 (cat "websocket: " err)))
+               ((fx< avail hl) (WsNeedMore hl))
+               (t (let ((n (ext-len buf off l7)))
+                    (cond
+                      ((fx= n -1) (WsFail 1002 "websocket: non-minimal payload length"))
+                      ((fx= n -2) (WsFail 1002 "websocket: 64-bit payload length with the most significant bit set"))
+                      ((or (fx= n -3) (fx> n (wslimits-max-frame-bytes lim))) (WsFail 1009 "websocket: frame exceeds max-frame-bytes"))
+                      ((fx< avail (fx+ hl n)) (WsNeedMore (fx+ hl n)))
+                      (t (let ((p (fx+ off hl)))
+                           (WsGot (make-wsframe (fx>= b0 128) (fxand (fxshr b0 4) 7) (fxand b0 15) masked
+                                                (if masked (mask-run buf p n (bytes-u32-at buf (fx- p 4))) (sub buf p (fx+ p n))))
+                                  (fx+ p n)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; UTF-8 (incremental, Unicode Table 3-7) and close payloads
+  ;; ---------------------------------------------------------------------------
+
+  ;; State after a lead octet: 0 ASCII, 1..3 continuations pending, 4 after E0, 5 after ED, 6 after F0, 7 after F4,
+  ;; 8 invalid.
+  (def- utf8-lead ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 0)
+      ((fx< b 194) 8)
+      ((fx< b 224) 1)
+      ((fx= b 224) 4)
+      ((fx= b 237) 5)
+      ((fx< b 240) 2)
+      ((fx= b 240) 6)
+      ((fx< b 244) 3)
+      ((fx= b 244) 7)
+      (t 8)))
+
+  ;; Next state for octet b in state st (8 is sticky).
+  (def- utf8-next ((st i64) (b i64)) -> i64
+    (case st
+      ((0) (utf8-lead b))
+      ((1) (if (and (fx>= b 128) (fx<= b 191)) 0 8))
+      ((2) (if (and (fx>= b 128) (fx<= b 191)) 1 8))
+      ((3) (if (and (fx>= b 128) (fx<= b 191)) 2 8))
+      ((4) (if (and (fx>= b 160) (fx<= b 191)) 1 8))
+      ((5) (if (and (fx>= b 128) (fx<= b 159)) 1 8))
+      ((6) (if (and (fx>= b 144) (fx<= b 191)) 2 8))
+      ((7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
+      (else 8)))
+
+  ;; Runs the validator over s[i..n), skipping ASCII runs with the SIMD non-ASCII scan.
+  (def- utf8-run ((st i64) (s str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx= st 8)) st)
+      ((fx= st 0)
+       (let ((j (bytes-find-non-ascii s i)))
+         (if (fx>= j n) 0 (utf8-run (utf8-lead (byte s j)) s (fx+ j 1) n))))
+      (t (utf8-run (utf8-next st (byte s i)) s (fx+ i 1) n))))
+
+  ;; Continues UTF-8 validation from state st over all of s; 0 means complete, 1..7 a sequence still open, 8 invalid.
+  (def ws-utf8-step ((st i64) (s str)) -> i64
+    (utf8-run (if (or (fx< st 0) (fx> st 8)) 8 st) s 0 (len s)))
+
+  ;; True when s is complete, well-formed UTF-8 (no overlongs, surrogates or values above U+10FFFF).
+  (def ws-utf8-valid ((s str)) -> bool
+    (fx= (ws-utf8-step 0 s) 0))
+
+  ;; True for a close code that may appear on the wire: 1000-1003, 1007-1014 and 3000-4999.
+  (def ws-close-code-valid ((c i64)) -> bool
+    (or (and (fx>= c 1000) (fx<= c 1003)) (and (fx>= c 1007) (fx<= c 1014)) (and (fx>= c 3000) (fx<= c 4999))))
+
+  ;; CLOSE payload for code and reason (code 0 sends an empty payload); fails on an invalid code, invalid UTF-8 or a
+  ;; payload above 125 octets.
+  (def ws-close-payload ((code i64) (reason str)) -> (res/Result str str)
+    (cond
+      ((and (fx= code 0) (equal reason "")) (res/Ok ""))
+      ((not (ws-close-code-valid code)) (res/Err (cat "websocket: close code " (str code) " cannot be sent")))
+      ((not (ws-utf8-valid reason)) (res/Err "websocket: close reason is not valid UTF-8"))
+      ((fx> (fx+ 2 (len reason)) 125) (res/Err "websocket: close reason longer than 123 octets"))
+      (t (res/Ok (cat (bytes-byte (fxshr code 8)) (bytes-byte (fxand code 255)) reason)))))
+
+  ;; Parses a received CLOSE payload into (values code reason error-code): code 1005 for an empty payload,
+  ;; error-code 1002 for a one-octet payload or an invalid code, 1007 for a reason that is not UTF-8, else 0.
+  (def ws-parse-close ((p str)) -> (values i64 str i64)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (values 1005 "" 0))
+        ((fx= n 1) (values 0 "" 1002))
+        (t (let ((code (bytes-u16be-at p 0))
+                 (reason (sub p 2 n)))
+             (cond
+               ((not (ws-close-code-valid code)) (values code "" 1002))
+               ((not (ws-utf8-valid reason)) (values code "" 1007))
+               (t (values code reason 0))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sans-I/O message layer
+  ;; ---------------------------------------------------------------------------
+
+  ;; A message-level event. Automatic replies (PONG, the echoed CLOSE, a CLOSE for a protocol error) are already in
+  ;; the outbound bytes.
+  (data WsEvent
+    (WsText (data str))
+    (WsBinary (data str))
+    (WsPing (data str))
+    (WsPong (data str))
+    (WsClose (code i64) (reason str))
+    (WsError (code i64) (msg str)))
+
+  ;; Unparsed input: the start of an incomplete frame, later chunks not yet joined to it (newest first) with their
+  ;; total length, and the octet count the frame decoder needs from the start of head. Chunks are joined only once
+  ;; that need is met, so a large frame trickled in small chunks costs linear rather than quadratic copying.
+  (struct WsIn
+    (head str)
+    (parts (list str))
+    (plen i64)
+    (need i64))
+
+  ;; Connection: role, state (0 open, 1 we sent CLOSE, 2 closed), unconsumed input, limits, the message being
+  ;; reassembled (opcode 0 when none, fragments newest first, octets, fragment count, UTF-8 state), and the masking
+  ;; key seed and counter of a client.
+  (struct WsConn
+    (server bool)
+    (state i64)
+    (buf WsIn)
+    (limits WsLimits)
+    (msg-op i64)
+    (parts (list str))
+    (msg-bytes i64)
+    (msg-frags i64)
+    (utf8 i64)
+    (seed str)
+    (counter i64))
+
+  ;; A connection: a server (masked input required) or a client whose masking keys derive from seed (supply at
+  ;; least 16 octets of OS entropy). The mask policy of lim is forced to match the role.
+  (def ws-conn-new ((server bool) (lim WsLimits) (seed str)) -> WsConn
+    (make-wsconn server 0 (in-empty) (make-wslimits (wslimits-max-frame-bytes lim) (wslimits-max-message-bytes lim)
+                                            (wslimits-max-fragments lim) server (not server) (wslimits-allowed-rsv lim)
+                                            (wslimits-max-reply-bytes lim))
+                 0 nil 0 0 0 seed 0))
+
+  ;; Connection state: 0 open, 1 closing (our CLOSE sent), 2 closed.
+  (def ws-conn-state ((c WsConn)) -> i64
+    (wsconn-state c))
+
+  ;; True once closed.
+  (def ws-conn-closed ((c WsConn)) -> bool
+    (fx= (wsconn-state c) 2))
+
+  ;; Unconsumed input octets held for the next feed.
+  (def ws-conn-buffered ((c WsConn)) -> i64
+    (fx+ (len (wsin-head (wsconn-buf c))) (wsin-plen (wsconn-buf c))))
+
+  ;; No unparsed input.
+  (def- in-empty () -> WsIn
+    (make-wsin "" nil 0 0))
+
+  ;; Next masking key (4 octets of SHA-256(seed || counter)) for a client, "" for a server.
+  (def- next-key ((c WsConn)) -> (values WsConn str)
+    (if (wsconn-server c)
+      (values c "")
+      (values (wsconn-with-counter c (fx+ (wsconn-counter c) 1)) (sub (sha256 (cat (wsconn-seed c) (bytes-u64 (wsconn-counter c)))) 0 4))))
+
+  ;; One outbound frame with the role's masking.
+  (def- out-frame ((c WsConn) (fin bool) (op i64) (payload str)) -> (values WsConn str)
+    (bind ((c2 WsConn) (key str)) (next-key c)
+      (values c2 (ws-frame-encode fin 0 op payload key))))
+
+  ;; Fails the connection: CLOSE with code (unless already sent), WsError, state closed.
+  (def- fail ((c WsConn) (code i64) (msg str) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
+    (if (fx= (wsconn-state c) 0)
+      (bind ((c2 WsConn) (wire str)) (out-frame c t 8 (cat (bytes-byte (fxshr code 8)) (bytes-byte (fxand code 255))))
+        (values (wsconn-with-buf (wsconn-with-state c2 2) (in-empty)) (cons (WsError code msg) ev) (cons wire out)))
+      (values (wsconn-with-buf (wsconn-with-state c 2) (in-empty)) (cons (WsError code msg) ev) out)))
+
+  ;; Clears the reassembly state.
+  (def- msg-reset ((c WsConn)) -> WsConn
+    (make-wsconn (wsconn-server c) (wsconn-state c) (wsconn-buf c) (wsconn-limits c) 0 nil 0 0 0 (wsconn-seed c)
+                 (wsconn-counter c)))
+
+  ;; Handles a control frame (PING, PONG, CLOSE).
+  (def- on-control ((c WsConn) (f WsFrame) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
+    (let ((op (wsframe-opcode f))
+          (p (wsframe-payload f)))
+      (cond
+        ((fx= op 9)
+         (if (fx= (wsconn-state c) 0)
+           (bind ((c2 WsConn) (wire str)) (out-frame c t 10 p)
+             (values c2 (cons (WsPing p) ev) (cons wire out)))
+           (values c (cons (WsPing p) ev) out)))
+        ((fx= op 10) (values c (cons (WsPong p) ev) out))
+        (t (bind ((code i64) (reason str) (err i64)) (ws-parse-close p)
+             (cond
+               ((fx> err 0) (fail c err (if (fx= err 1007) "websocket: close reason is not valid UTF-8" "websocket: invalid close payload") ev out))
+               ((fx= (wsconn-state c) 0)
+                (bind ((c2 WsConn) (wire str)) (out-frame c t 8 (if (fx= code 1005) "" (sub p 0 2)))
+                  (values (wsconn-with-state c2 2) (cons (WsClose code reason) ev) (cons wire out))))
+               (t (values (wsconn-with-state c 2) (cons (WsClose code reason) ev) out))))))))
+
+  ;; Appends a data fragment, enforcing the message caps and incremental UTF-8 for text.
+  (def- on-data ((c WsConn) (f WsFrame) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
+    (let* ((op (wsframe-opcode f))
+           (lim (wsconn-limits c))
+           (cur (wsconn-msg-op c))
+           (mop (if (fx= op 0) cur op))
+           (p (wsframe-payload f))
+           (nb (fx+ (wsconn-msg-bytes c) (len p)))
+           (nf (fx+ (wsconn-msg-frags c) 1)))
+      (cond
+        ((and (fx= op 0) (fx= cur 0)) (fail c 1002 "websocket: continuation frame without a message" ev out))
+        ((and (not (fx= op 0)) (not (fx= cur 0))) (fail c 1002 "websocket: new message before the previous one finished" ev out))
+        ((fx> nb (wslimits-max-message-bytes lim)) (fail c 1009 "websocket: message exceeds max-message-bytes" ev out))
+        ((fx> nf (wslimits-max-fragments lim)) (fail c 1009 "websocket: message exceeds max-fragments" ev out))
+        (t (let ((u (if (fx= mop 1) (ws-utf8-step (wsconn-utf8 c) p) 0)))
+             (cond
+               ((fx= u 8) (fail c 1007 "websocket: text message is not valid UTF-8" ev out))
+               ((and (wsframe-fin f) (not (fx= u 0))) (fail c 1007 "websocket: text message ends inside a UTF-8 sequence" ev out))
+               ((wsframe-fin f)
+                (let ((data (if (null (wsconn-parts c)) p (bytes-concat (reverse (cons p (wsconn-parts c)))))))
+                  (values (msg-reset c) (cons (if (fx= mop 1) (WsText data) (WsBinary data)) ev) out)))
+               (t (values (make-wsconn (wsconn-server c) (wsconn-state c) (wsconn-buf c) lim mop (cons p (wsconn-parts c)) nb nf u
+                                       (wsconn-seed c) (wsconn-counter c))
+                          ev out))))))))
+
+  ;; Octets of the frames a handler consed onto out (the prefix of out2 before the shared tail out).
+  (def- new-bytes ((out2 (list str)) (out (list str)) (acc i64)) -> i64
+    (if (or (null out2) (eq out2 out)) acc (new-bytes (cdr out2) out (fx+ acc (len (car out2))))))
+
+  ;; Smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Reply flood: once the automatic replies of one feed pass max-reply-bytes the connection fails with CLOSE 1008 at
+  ;; once (pending replies dropped); a handler that already closed the connection keeps only its own CLOSE.
+  (def- reply-flood ((c WsConn) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
+    (if (fx= (wsconn-state c) 2)
+      (values c ev (if (null out) nil (list (car out))))
+      (fail c 1008 "websocket: automatic replies to one feed exceed max-reply-bytes" ev nil)))
+
+  ;; Parses and handles frames from off until more input is needed or the connection closes; ob counts the reply
+  ;; octets of this feed so far, checked after every frame so a flood stops at the cap instead of at the next piece.
+  (def- feed-loop ((c WsConn) (buf str) (off i64) (ev (list WsEvent)) (out (list str)) (ob i64))
+    -> (values WsConn (list WsEvent) (list str) i64)
+    (if (fx= (wsconn-state c) 2)
+      (values (wsconn-with-buf c (in-empty)) ev out ob)
+      (match (ws-frame-decode buf off (wsconn-limits c))
+        ((WsNeedMore k) (values (wsconn-with-buf c (make-wsin (if (fx>= off (len buf)) "" (sub buf off (len buf))) nil 0 k)) ev out ob))
+        ((WsFail code msg) (bind ((c2 WsConn) (ev2 (list WsEvent)) (out2 (list str))) (fail c code msg ev out)
+                             (values c2 ev2 out2 (new-bytes out2 out ob))))
+        ((WsGot f next)
+         (bind ((c2 WsConn) (ev2 (list WsEvent)) (out2 (list str)))
+               (if (fx>= (wsframe-opcode f) 8) (on-control c f ev out) (on-data c f ev out))
+           (let ((ob2 (new-bytes out2 out ob)))
+             (if (fx> ob2 (imin (wslimits-max-reply-bytes (wsconn-limits c2)) 33554432))
+               (bind ((c3 WsConn) (ev3 (list WsEvent)) (out3 (list str))) (reply-flood c2 ev2 out2)
+                 (values (wsconn-with-buf c3 (in-empty)) ev3 out3 ob2))
+               (feed-loop c2 buf next ev2 out2 ob2))))))))
+
+  ;; Feeds data from p in pieces of at most 16 MiB after the held bytes (shorter than one frame, so at most 32 MiB +
+  ;; 13 octets): a joined piece stays below the 64 MiB string cap. A client answers each 2-octet PING with a 6-octet
+  ;; masked PONG, so feed-loop treats replies past max-reply-bytes (at most 32 MiB) within one feed as abuse.
+  (def- feed-pieces ((c WsConn) (held str) (data str) (p i64) (ev (list WsEvent)) (out (list str)) (ob i64))
+    -> (values WsConn (list WsEvent) (list str))
+    (let* ((n (len data))
+           (q (if (fx< (fx- n p) 16777216) n (fx+ p 16777216)))
+           (piece (if (and (fx= p 0) (fx= q n)) data (sub data p q)))
+           (buf (if (fx= (len held) 0) piece (cat held piece))))
+      (bind ((c2 WsConn) (ev2 (list WsEvent)) (out2 (list str)) (ob2 i64)) (feed-loop c buf 0 ev out ob)
+        (if (or (fx>= q n) (fx= (wsconn-state c2) 2))
+          (values c2 ev2 out2)
+          (feed-pieces (wsconn-with-buf c2 (in-empty)) (wsin-head (wsconn-buf c2)) data q ev2 out2 ob2)))))
+
+  ;; Feeds incoming bytes; returns (values next-conn events outbound-bytes). Input that still cannot complete the
+  ;; pending frame is only queued; closed connections ignore input.
+  (def ws-conn-feed ((c WsConn) (data str)) -> (values WsConn (list WsEvent) str)
+    (let* ((in (wsconn-buf c))
+           (have (fx+ (fx+ (len (wsin-head in)) (wsin-plen in)) (len data))))
+      (cond
+        ((or (fx= (wsconn-state c) 2) (fx= (len data) 0)) (values c nil ""))
+        ((fx< have (wsin-need in))
+         (values (wsconn-with-buf c (make-wsin (wsin-head in) (cons data (wsin-parts in)) (fx+ (wsin-plen in) (len data)) (wsin-need in)))
+                 nil ""))
+        (t (let ((held (if (null (wsin-parts in)) (wsin-head in) (bytes-concat (cons (wsin-head in) (reverse (wsin-parts in)))))))
+             (bind ((c2 WsConn) (ev (list WsEvent)) (out (list str))) (feed-pieces (wsconn-with-buf c (in-empty)) held data 0 nil nil 0)
+               (values c2 (reverse ev) (bytes-concat (reverse out)))))))))
+
+  ;; Sends one complete message or control frame with opcode op; text must be valid UTF-8, control payloads at most
+  ;; 125 octets, and nothing but CLOSE handling may follow our CLOSE.
+  (def ws-send ((c WsConn) (op i64) (payload str)) -> (res/Result (pair WsConn str) str)
+    (cond
+      ((not (fx= (wsconn-state c) 0)) (res/Err "websocket: connection is closing or closed"))
+      ((not (or (fx= op 1) (fx= op 2) (fx= op 9) (fx= op 10))) (res/Err "websocket: use ws-send-close for CLOSE"))
+      ((and (fx>= op 8) (fx> (len payload) 125)) (res/Err "websocket: control payload longer than 125 octets"))
+      ((and (fx= op 1) (not (ws-utf8-valid payload))) (res/Err "websocket: text is not valid UTF-8"))
+      (t (bind ((c2 WsConn) (wire str)) (out-frame c t op payload) (res/Ok (cons c2 wire))))))
+
+  ;; Sends a text message.
+  (def ws-send-text ((c WsConn) (text str)) -> (res/Result (pair WsConn str) str)
+    (ws-send c 1 text))
+
+  ;; Sends a binary message.
+  (def ws-send-binary ((c WsConn) (data str)) -> (res/Result (pair WsConn str) str)
+    (ws-send c 2 data))
+
+  ;; Sends a PING.
+  (def ws-send-ping ((c WsConn) (data str)) -> (res/Result (pair WsConn str) str)
+    (ws-send c 9 data))
+
+  ;; Sends an unsolicited PONG (a heartbeat).
+  (def ws-send-pong ((c WsConn) (data str)) -> (res/Result (pair WsConn str) str)
+    (ws-send c 10 data))
+
+  ;; Starts (or answers) the closing handshake with code and reason (code 0: empty payload).
+  (def ws-send-close ((c WsConn) (code i64) (reason str)) -> (res/Result (pair WsConn str) str)
+    (if (not (fx= (wsconn-state c) 0))
+      (res/Err "websocket: CLOSE already sent")
+      (match (ws-close-payload code reason)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (bind ((c2 WsConn) (wire str)) (out-frame c t 8 p) (res/Ok (cons (wsconn-with-state c2 1) wire)))))))
+
+  ;; Frames for the remaining chunks: continuation frames, FIN on the last.
+  (def- frag-loop ((c WsConn) (op i64) (chunks (list str)) (acc (list str))) -> (values WsConn str)
+    (if (null chunks)
+      (values c (bytes-concat (reverse acc)))
+      (bind ((c2 WsConn) (wire str)) (out-frame c (null (cdr chunks)) op (car chunks))
+        (frag-loop c2 0 (cdr chunks) (cons wire acc)))))
+
+  ;; Sends one text or binary message split into the given non-empty list of fragments.
+  (def ws-send-fragments ((c WsConn) (op i64) (chunks (list str))) -> (res/Result (pair WsConn str) str)
+    (cond
+      ((not (fx= (wsconn-state c) 0)) (res/Err "websocket: connection is closing or closed"))
+      ((not (or (fx= op 1) (fx= op 2))) (res/Err "websocket: fragments carry text or binary messages"))
+      ((null chunks) (res/Err "websocket: no fragments"))
+      ((and (fx= op 1) (not (ws-utf8-valid (bytes-concat chunks)))) (res/Err "websocket: text is not valid UTF-8"))
+      (t (bind ((c2 WsConn) (wire str)) (frag-loop c op chunks nil) (res/Ok (cons c2 wire)))))))

@@ -1,0 +1,411 @@
+;;; tests/db/aql_engine_w10_test.aln -- Wave 10 AlienQL (AQL) engine, composite index and SQL-rendering tests
+;;; Covers db.cidx (IEEE-754 / signed-int / NUL-free key order, seeks, prefix and range scans, UNIQUE,
+;;; TxnOp maintenance), db.aql (PK / secondary / composite access, three-valued predicates, pipeline,
+;;; overflow-checked aggregates and SIMD sums, grouped aggregates, windows, hash vs sort-merge joins with
+;;; -0.0 == +0.0, materialized views, HNSW / BM25 / RRF / JSONB / graph composition) and db.sql_render
+;;; (rendering only). Every section is pure; main is the shell.
+;;; Run with: build/alien --lib-dir lib --file tests/db/aql_engine_w10_test.aln --run main -O2 --strict-types
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.cidx :as cx)
+(import db.aql :as aq)
+(import db.aql_multi :as aqm)
+(import db.sql_render :as sr)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.graph :as gr)
+
+;; Failed-check names of one check: nil when ok holds, else the check's name.
+(def- ck ((name str) (ok bool)) -> (list str)
+  (if ok nil (list name)))
+
+;; Concatenation of the per-check failure lists of one section.
+(def- sum-fails ((xs (list (list str))) (acc (list str))) -> (list str)
+  (if (null xs) acc (sum-fails (cdr xs) (append acc (car xs)))))
+
+;; Table 1 "emp": id, dept, salary, score (f64), name, doc (JSON text); hash index on dept, ordered on salary.
+(def- emp-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "emp" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "dept" 'str nil "")
+          (dbt/make-coldef "salary" 'i64 t "") (dbt/make-coldef "score" 'f64 t "")
+          (dbt/make-coldef "name" 'str nil "") (dbt/make-coldef "doc" 'str nil ""))
+    (list (dbt/make-indexdef "idx_dept" "dept" nil) (dbt/make-indexdef "idx_sal" "salary" t)) 'full))
+
+;; Table 2 "dept": id, dept name, budget.
+(def- dept-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "dept" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "dname" 'str nil "") (dbt/make-coldef "budget" 'i64 nil ""))
+    nil 'full))
+
+;; One emp row.
+(def- emp ((id i64) (dept str) (sal dbt/DbVal) (score dbt/DbVal) (name str) (doc str)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText dept) sal score (dbt/DbText name) (dbt/DbText doc))))
+
+;; Fixture rows (salary NULL for id 7; score -0.0 for id 3 and +0.0 for id 4; the store rejects NaN).
+(def- emp-rows () -> (list dbt/DbRow)
+  (list (emp 1 "eng" (dbt/DbInt 100) (dbt/DbReal 2.5) "ann" "{\"lang\":\"aln\",\"lvl\":3}")
+        (emp 2 "eng" (dbt/DbInt 300) (dbt/DbReal -1.5) "bob" "{\"lang\":\"c\",\"lvl\":2}")
+        (emp 3 "ops" (dbt/DbInt 200) (dbt/DbReal -0.0) "cy" "{\"lang\":\"aln\",\"tags\":[\"x\",\"y\"]}")
+        (emp 4 "eng" (dbt/DbInt 300) (dbt/DbReal 0.0) "dee" "{\"lang\":\"go\"}")
+        (emp 5 "ops" (dbt/DbInt 50) (dbt/DbReal 9.0) "eve" "{\"lang\":\"aln\",\"lvl\":1}")
+        (emp 6 "hr" (dbt/DbInt 75) (dbt/DbReal 1.0e300) "fay" "{}")
+        (emp 7 "hr" (dbt/DbNull) (dbt/DbReal 3.0) "gus" "{\"lang\":\"c\"}")
+        (emp 8 "eng" (dbt/DbInt 120) (dbt/DbReal 5.0e10) "hal" "not json")))
+
+;; Puts every row into table tid of snap.
+(def- put-rows ((snap st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> st/DbSnap
+  (if (null rows) snap (put-rows (res/result-unwrap-or (st/db-snap-put snap tid (car rows)) snap) tid (cdr rows))))
+
+;; Fixture snapshot holding emp and dept.
+(def- fixture () -> st/DbSnap
+  (let* ((e (st/db-empty-snap "aqlw10test012345"))
+         (s1 (res/result-unwrap-or (st/db-create-table e (emp-schema)) e))
+         (s2 (res/result-unwrap-or (st/db-create-table s1 (dept-schema)) s1))
+         (s3 (put-rows s2 1 (emp-rows))))
+    (put-rows s3 2 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "eng") (dbt/DbInt 1000)))
+                         (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbText "ops") (dbt/DbInt 500)))
+                         (dbt/make-dbrow 12 (vec (dbt/DbInt 12) (dbt/DbText "law") (dbt/DbInt 10)))))))
+
+;; Integer at column c of row r (or -999).
+(def- int-at ((r (vec dbt/DbVal)) (c i64)) -> i64
+  (match (at r c) ((dbt/DbInt n) n) (_ -999)))
+
+;; Pk column of each row.
+(def- pks ((rows (list (vec dbt/DbVal))) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (pks (cdr rows) (cons (int-at (car rows) 0) acc))))
+
+;; Integer column c of each row.
+(def- ints ((rows (list (vec dbt/DbVal))) (c i64) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (ints (cdr rows) (c-next c) (cons (int-at (car rows) c) acc))))
+
+;; Identity helper keeping ints tail-recursive with a stable column argument.
+(def- c-next ((c i64)) -> i64 c)
+
+;; Ids of (pk . value) hits.
+(def- hit-ids ((xs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (hit-ids (cdr xs) (cons (car (car xs)) acc))))
+
+;; True when encoded keys of vs are strictly increasing.
+(def- increasing ((vs (list dbt/DbVal))) -> bool
+  (or (null vs) (null (cdr vs))
+      (and (fx< (dbt/dbval-compare (dbt/DbText (cx/cidx-enc-one (car vs))) (dbt/DbText (cx/cidx-enc-one (car (cdr vs))))) 0)
+           (increasing (cdr vs)))))
+
+;; True when s holds no NUL byte.
+(def- nul-free ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (not (fx= (byte s i) 0)) (nul-free s (fx+ i 1)))))
+
+;; Section 1: composite key encoding order, seeks, scans, UNIQUE and TxnOp maintenance.
+(def- test-cidx () -> (list str)
+  (let* ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (snap (fixture))
+         (c0 (res/result-unwrap-or (cx/cidx-of-snap snap "emp_dept_score" 1 (list 1 3) nil) (cx/cidx-create "x" 1 nil nil)))
+         (u0 (cx/cidx-create "u" 1 (list 1 3) t))
+         (u1 (res/result-unwrap-or (cx/cidx-put u0 (emp 1 "eng" (dbt/DbInt 1) (dbt/DbReal 0.0) "a" "")) u0))
+         (dup-zero (cx/cidx-put u1 (emp 2 "eng" (dbt/DbInt 1) (dbt/DbReal -0.0) "b" "")))
+         (n1 (res/result-unwrap-or (cx/cidx-put u1 (emp 3 "eng" (dbt/DbInt 1) (dbt/DbNull) "c" "")) u1))
+         (n2 (cx/cidx-put n1 (emp 4 "eng" (dbt/DbInt 1) (dbt/DbNull) "d" "")))
+         (moved (res/result-unwrap-or (cx/cidx-put u1 (emp 1 "ops" (dbt/DbInt 1) (dbt/DbReal 0.0) "a" "")) u1))
+         (ops (list (st/TxnPut 1 9 (emp 9 "eng" (dbt/DbInt 5) (dbt/DbReal 1.0) "i" "")) (st/TxnDel 1 2) (st/TxnDel 2 10)))
+         (c1 (res/result-unwrap-or (cx/cidx-maintain c0 ops) c0))
+         (key (cx/cidx-encode-key (list (dbt/DbText (cat "a" (bytes-byte 0) "b")) (dbt/DbInt -5)) 77)))
+    (sum-fails
+      (list (ck "enc-real-order" (increasing (list (dbt/DbReal (f64- 0.0 inf)) (dbt/DbReal -1.5) (dbt/DbReal 0.0)
+                                                   (dbt/DbReal 1.0e-300) (dbt/DbReal 2.5) (dbt/DbReal inf) (dbt/DbReal nan))))
+            (ck "enc-neg-zero" (equal (cx/cidx-enc-one (dbt/DbReal -0.0)) (cx/cidx-enc-one (dbt/DbReal 0.0))))
+            (ck "enc-int-order" (increasing (list (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt -5) (dbt/DbInt -1) (dbt/DbInt 0)
+                                                  (dbt/DbInt 7) (dbt/DbInt (dbt/DB-I61-MAX)))))
+            (ck "enc-type-order" (increasing (list (dbt/DbNull) (dbt/DbBool nil) (dbt/DbBool t) (dbt/DbInt 3) (dbt/DbReal 1.0)
+                                                   (dbt/DbText "a") (dbt/DbBytes "a"))))
+            (ck "enc-text-escape-order" (increasing (list (dbt/DbText "a") (dbt/DbText (cat "a" (bytes-byte 0)))
+                                                          (dbt/DbText (cat "a" (bytes-byte 0) "b")) (dbt/DbText "ab"))))
+            (ck "enc-nul-free" (nul-free key 0))
+            (ck "seek-full" (equal (cx/cidx-seek c0 (list (dbt/DbText "eng") (dbt/DbReal 2.5))) (list 1)))
+            (ck "prefix-ieee-order" (equal (cx/cidx-prefix-scan c0 (list (dbt/DbText "eng")) -1) (list 2 4 1 8)))
+            (ck "prefix-limit" (equal (cx/cidx-prefix-scan c0 (list (dbt/DbText "eng")) 2) (list 2 4)))
+            (ck "range-neg-zero-incl" (equal (cx/cidx-range-scan c0 (list (dbt/DbText "ops")) (dbt/DbReal 0.0) (dbt/DbReal 9.0) -1) (list 3 5)))
+            (ck "range-desc" (equal (cx/cidx-range-scan-desc c0 (list (dbt/DbText "eng")) (dbt/DbReal -2.0) (dbt/DbReal 3.0) -1) (list 1 4 2)))
+            (ck "unique-neg-zero-dup" (match dup-zero ((res/Err (dbt/DbErrConstraint _)) t) (_ nil)))
+            (ck "unique-null-exempt" (match n2 ((res/Ok c) (fx= (cx/cidx-count c) 3)) (_ nil)))
+            (ck "update-moves-key" (and (fx= (cx/cidx-count moved) 1) (null (cx/cidx-seek moved (list (dbt/DbText "eng"))))))
+            (ck "maintain-ops" (equal (cx/cidx-prefix-scan c1 (list (dbt/DbText "eng")) -1) (list 4 9 1 8)))
+            (ck "maintain-count" (fx= (cx/cidx-count c1) 8)))
+      nil)))
+
+;; Section 2: PK, secondary and composite access through aql over the snapshot.
+(def- test-access () -> (list str)
+  (let* ((snap (fixture))
+         (c0 (res/result-unwrap-or (cx/cidx-of-snap snap "ds" 1 (list 1 3) nil) (cx/cidx-create "x" 1 nil nil))))
+    (sum-fails
+      (list (ck "pk-hit" (let ((r (aq/aql-pk snap 1 5))) (and (not (null r)) (fx= (int-at r 2) 50))))
+            (ck "pk-miss" (null (aq/aql-pk snap 1 99)))
+            (ck "pk-range" (equal (pks (aq/aql-pk-range snap 1 2 5 -1) nil) (list 2 3 4 5)))
+            (ck "idx-eq-hash" (equal (pks (aq/aql-order-by (aq/aql-idx-eq snap 1 "idx_dept" (dbt/DbText "hr")) (list (cons 0 nil))) nil) (list 6 7)))
+            (ck "idx-range-ordered" (equal (pks (aq/aql-idx-range snap 1 "idx_sal" (dbt/DbInt 100) (dbt/DbInt 200) -1) nil) (list 1 8 3)))
+            (ck "idx-range-desc" (equal (pks (aq/aql-idx-range-desc snap 1 "idx_sal" (dbt/DbInt 0) (dbt/DbInt 1000) 3) nil) (list 4 2 3)))
+            (ck "cidx-seek" (equal (pks (aq/aql-cidx-seek snap c0 (list (dbt/DbText "ops") (dbt/DbReal 9.0))) nil) (list 5)))
+            (ck "cidx-prefix" (equal (pks (aq/aql-cidx-prefix snap c0 (list (dbt/DbText "hr")) -1) nil) (list 7 6)))
+            (ck "cidx-range" (equal (pks (aq/aql-cidx-range snap c0 (list (dbt/DbText "eng")) (dbt/DbReal 0.0) (dbt/DbReal 100.0) -1) nil) (list 4 1))))
+      nil)))
+
+;; Section 3: three-valued predicates and the relational pipeline.
+(def- test-pipeline () -> (list str)
+  (let* ((snap (fixture)) (rows (aq/aql-scan snap 1))
+         (rich (aq/aql-where snap 1 (aq/AqlGe 2 (dbt/DbInt 200))))
+         (not-rich (aq/aql-filter rows (aq/AqlNot (aq/AqlGe 2 (dbt/DbInt 200)))))
+         (either (aq/aql-filter rows (aq/AqlOr (aq/AqlIsNull 2) (aq/AqlEq 1 (dbt/DbText "ops")))))
+         (in-p (aq/aql-filter rows (aq/AqlIn 2 (list (dbt/DbInt 50) (dbt/DbNull) (dbt/DbInt 75)))))
+         (nin-p (aq/aql-filter rows (aq/AqlNot (aq/AqlIn 2 (list (dbt/DbInt 50) (dbt/DbNull))))))
+         (btw (aq/aql-filter rows (aq/AqlBetween 3 (dbt/DbReal -0.0) (dbt/DbReal 3.0))))
+         (proj (aq/aql-project (aq/aql-distinct (aq/aql-project rows (list 1))) (list 0)))
+         (top (aq/aql-top-k rows (list (cons 2 t) (cons 0 nil)) 3))
+         (page (aq/aql-limit (aq/aql-order-by rows (list (cons 0 t))) 2 3)))
+    (sum-fails
+      (list (ck "where-ge" (equal (pks rich nil) (list 2 3 4)))
+            (ck "not-drops-null" (equal (pks not-rich nil) (list 1 5 6 8)))
+            (ck "or-isnull" (equal (pks either nil) (list 3 5 7)))
+            (ck "in-match" (equal (pks in-p nil) (list 5 6)))
+            (ck "not-in-null-unknown" (null nin-p))
+            (ck "between-neg-zero" (equal (pks btw nil) (list 1 3 4 7)))
+            (ck "distinct" (fx= (len proj) 3))
+            (ck "top-k-desc-ties" (equal (pks top nil) (list 2 4 3)))
+            (ck "order-limit-offset" (equal (pks page nil) (list 6 5 4))))
+      nil)))
+
+;; Integer value of an Ok DbVal result (or -999).
+(def- ok-int ((r (res/Result dbt/DbVal dbt/DbErr))) -> i64
+  (match r ((res/Ok (dbt/DbInt n)) n) (_ -999)))
+
+;; Real value of an Ok DbVal result (or -999.0).
+(def- ok-real ((r (res/Result dbt/DbVal dbt/DbErr))) -> f64
+  (match r ((res/Ok (dbt/DbReal x)) x) (_ -999.0)))
+
+;; Section 4: COUNT / SUM / MIN / MAX / AVG, overflow, compensated reals, SIMD sums and GROUP BY.
+(def- test-aggregates () -> (list str)
+  (let* ((snap (fixture)) (rows (aq/aql-scan snap 1))
+         (a (res/result-unwrap-or (aq/aql-agg rows 2) (aq/aql-agg-empty)))
+         (big (list (vec (dbt/DbInt (dbt/DB-I61-MAX))) (vec (dbt/DbInt 1))))
+         (ovf (aq/aql-agg big 0))
+         (kahan (res/result-unwrap-or (aq/aql-agg (list (vec (dbt/DbReal 1.0e16)) (vec (dbt/DbReal 1.0)) (vec (dbt/DbReal -1.0e16))) 0)
+                                      (aq/aql-agg-empty)))
+         (simd (aq/aql-sum-ge snap 1 2 100))
+         (scal (res/result-unwrap-or (aq/aql-agg (aq/aql-filter rows (aq/AqlGe 2 (dbt/DbInt 100))) 2) (aq/aql-agg-empty)))
+         (txt (res/result-unwrap-or (aq/aql-agg rows 4) (aq/aql-agg-empty)))
+         (g (res/result-unwrap-or (aq/aql-agg-group rows (list 1) 2) nil))
+         (pa (res/result-unwrap-or (aq/aql-agg (aq/aql-limit rows 0 4) 2) (aq/aql-agg-empty)))
+         (pb (res/result-unwrap-or (aq/aql-agg (aq/aql-limit rows 4 -1) 2) (aq/aql-agg-empty)))
+         (merged (res/result-unwrap-or (aq/aql-agg-merge pa pb) (aq/aql-agg-empty))))
+    (sum-fails
+      (list (ck "count-star-vs-col" (and (fx= (aq/aqlagg-rows a) 8) (fx= (aq/aqlagg-count a) 7)))
+            (ck "sum-exact" (fx= (ok-int (aq/aql-agg-sum a)) 1145))
+            (ck "min-max" (and (equal (aq/aqlagg-min a) (dbt/DbInt 50)) (equal (aq/aqlagg-max a) (dbt/DbInt 300))))
+            (ck "avg" (f64< (f64-abs (f64- (ok-real (aq/aql-agg-avg a)) (f64/ 1145.0 7.0))) 1.0e-9))
+            (ck "overflow-detected" (match ovf ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+            (ck "neumaier-sum" (f64= (ok-real (aq/aql-agg-sum kahan)) 1.0))
+            (ck "simd-sum-ge" (match simd ((res/Ok p) (and (fx= (car p) 1020) (fx= (cdr p) 5))) (_ nil)))
+            (ck "simd-scalar-parity" (fx= (ok-int (aq/aql-agg-sum scal)) 1020))
+            (ck "sum-text-rejected" (match (aq/aql-agg-sum txt) ((res/Err _) t) (_ nil)))
+            (ck "group-count" (fx= (len g) 3))
+            (ck "group-eng" (let ((r (car g))) (and (equal (at r 0) (dbt/DbText "eng")) (fx= (int-at r 1) 4) (fx= (int-at r 3) 820))))
+            (ck "group-hr-null" (let ((r (nth 1 g))) (and (fx= (int-at r 1) 2) (fx= (int-at r 2) 1) (fx= (int-at r 3) 75))))
+            (ck "merge-partials" (and (fx= (ok-int (aq/aql-agg-sum merged)) 1145) (fx= (aq/aqlagg-rows merged) 8)
+                                      (equal (aq/aqlagg-min merged) (dbt/DbInt 50)))))
+      nil)))
+
+;; Absolute value of x.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Last column of each row as integers.
+(def- last-ints ((rows (list (vec dbt/DbVal))) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (last-ints (cdr rows) (cons (int-at (car rows) (fx- (len (car rows)) 1)) acc))))
+
+;; Section 5: window functions over sorted partitions.
+(def- test-windows () -> (list str)
+  (let* ((snap (fixture)) (rows (aq/aql-filter (aq/aql-scan snap 1) (aq/AqlEq 1 (dbt/DbText "eng"))))
+         (ord (list (cons 2 t) (cons 0 nil)))
+         (rn (aq/aql-win-row-number rows (list 1) ord))
+         (rk (aq/aql-win-rank rows (list 1) (list (cons 2 t))))
+         (dr (aq/aql-win-dense-rank rows (list 1) (list (cons 2 t))))
+         (rs (res/result-unwrap-or (aq/aql-win-running-sum rows (list 1) (list (cons 0 nil)) 2) nil))
+         (ma (aq/aql-win-moving-avg rows (list 1) (list (cons 0 nil)) 2 2))
+         (lag (aq/aql-win-lag-lead rows (list 1) (list (cons 0 nil)) 2 -1 (dbt/DbInt -1)))
+         (lead (aq/aql-win-lag-lead rows (list 1) (list (cons 0 nil)) 2 1 (dbt/DbInt -1)))
+         (all-rn (aq/aql-win-row-number (aq/aql-scan snap 1) (list 1) (list (cons 0 nil))))
+         (ovf (aq/aql-win-running-sum (list (vec (dbt/DbInt 1) (dbt/DbInt (dbt/DB-I61-MAX))) (vec (dbt/DbInt 2) (dbt/DbInt 5)))
+                                      nil (list (cons 0 nil)) 1)))
+    (sum-fails
+      (list (ck "row-number-order" (and (equal (pks rn nil) (list 2 4 8 1)) (equal (last-ints rn nil) (list 1 2 3 4))))
+            (ck "rank-gaps" (equal (last-ints rk nil) (list 1 1 3 4)))
+            (ck "dense-rank" (equal (last-ints dr nil) (list 1 1 2 3)))
+            (ck "running-sum" (equal (last-ints rs nil) (list 100 400 700 820)))
+            (ck "moving-avg" (match (at (nth 1 ma) 6) ((dbt/DbReal x) (f64= x 200.0)) (_ nil)))
+            (ck "lag" (equal (last-ints lag nil) (list -1 100 300 300)))
+            (ck "lead" (equal (last-ints lead nil) (list 300 300 120 -1)))
+            (ck "partitions-restart" (equal (last-ints all-rn nil) (list 1 2 3 4 1 2 1 2)))
+            (ck "running-sum-overflow" (match ovf ((res/Err _) t) (_ nil))))
+      nil)))
+
+;; Canonical sorted multiset of joined rows (by every column).
+(def- canon ((rows (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null rows) nil (aq/aql-order-by rows (all-keys (len (car rows)) nil))))
+
+;; Ascending sort keys over columns 0..n-1.
+(def- all-keys ((n i64) (acc (list (pair i64 bool)))) -> (list (pair i64 bool))
+  (if (fx<= n 0) acc (all-keys (fx- n 1) (cons (cons (fx- n 1) nil) acc))))
+
+;; Section 6: hash join and sort-merge join agree (INNER / LEFT), including signed zero, NULL and NaN keys.
+(def- test-joins () -> (list str)
+  (let* ((nan (f64/ 0.0 0.0))
+         (l (list (vec (dbt/DbInt 1) (dbt/DbReal 0.0)) (vec (dbt/DbInt 2) (dbt/DbReal -0.0)) (vec (dbt/DbInt 3) (dbt/DbNull))
+                  (vec (dbt/DbInt 4) (dbt/DbReal nan)) (vec (dbt/DbInt 5) (dbt/DbReal 7.0)) (vec (dbt/DbInt 6) (dbt/DbReal 2.0))))
+         (r (list (vec (dbt/DbReal -0.0) (dbt/DbText "neg")) (vec (dbt/DbReal 0.0) (dbt/DbText "pos")) (vec (dbt/DbNull) (dbt/DbText "nul"))
+                  (vec (dbt/DbReal nan) (dbt/DbText "nan")) (vec (dbt/DbReal 7.0) (dbt/DbText "sev"))))
+         (hi (aq/aql-hash-join (aq/AqlInner) l r (list 1) (list 0) 2))
+         (mi (aq/aql-sort-merge-join (aq/AqlInner) l r (list 1) (list 0) 2))
+         (hl (aq/aql-hash-join (aq/AqlLeft) l r (list 1) (list 0) 2))
+         (ml (aq/aql-sort-merge-join (aq/AqlLeft) l r (list 1) (list 0) 2))
+         (snap (fixture))
+         (ed (aq/aql-hash-join (aq/AqlLeft) (aq/aql-scan snap 1) (aq/aql-scan snap 2) (list 1) (list 1) 3))
+         (ed2 (aq/aql-sort-merge-join (aq/AqlLeft) (aq/aql-scan snap 1) (aq/aql-scan snap 2) (list 1) (list 1) 3)))
+    (sum-fails
+      (list (ck "hash-inner-zero-product" (equal (pks hi nil) (list 1 1 2 2 5)))
+            (ck "merge-inner-equal" (equal (canon hi) (canon mi)))
+            (ck "hash-left-count" (fx= (len hl) 8))
+            (ck "left-null-nan-padded" (equal (len (aq/aql-filter hl (aq/AqlIsNull 3))) 3))
+            (ck "merge-left-equal" (equal (aq/aql-project (canon hl) (list 0 3)) (aq/aql-project (canon ml) (list 0 3))))
+            (ck "table-left-join" (and (fx= (len ed) 8) (fx= (len (aq/aql-filter ed (aq/AqlIsNull 6))) 2)))
+ (ck "join-out-of-range-key-is-null" (null (aq/aql-hash-join (aq/AqlInner) l r (list 9) (list 0) 2)))
+            (ck "order-out-of-range-key" (fx= (len (aq/aql-order-by l (list (cons 7 nil)))) 6))
+            (ck "table-join-parity" (equal (aq/aql-project (canon ed) (list 0 6)) (aq/aql-project (canon ed2) (list 0 6)))))
+      nil)))
+
+;; Section 7: plans and materialized views (create, query, stale detection, refresh, drop).
+(def- test-matviews () -> (list str)
+  (let* ((snap (fixture))
+         (plan (aq/AqlPGroup (aq/AqlPFilter (aq/AqlPScan 1) (aq/AqlGe 2 (dbt/DbInt 100))) (list 1) 2))
+         (jplan (aq/AqlPProject (aq/AqlPHashJoin (aq/AqlInner) (aq/AqlPScan 1) (aq/AqlPScan 2) (list 1) (list 1) 3) (list 0 8)))
+         (r0 (res/result-unwrap-or (aq/aql-matview-create (map) "rich_by_dept" snap plan) (map)))
+         (dup (aq/aql-matview-create r0 "rich_by_dept" snap plan))
+         (q0 (res/result-unwrap-or (aq/aql-matview-query r0 "rich_by_dept" (aq/AqlEq 0 (dbt/DbText "eng"))) nil))
+         (snap2 (res/result-unwrap-or (st/db-snap-put-direct snap 1 (emp 20 "eng" (dbt/DbInt 1000) (dbt/DbReal 1.0) "zed" "{}") 1000000) snap))
+         (mv0 (aq/aql-matview-get r0 "rich_by_dept"))
+         (r1 (res/result-unwrap-or (aq/aql-matview-refresh r0 "rich_by_dept" snap2) r0))
+         (q1 (res/result-unwrap-or (aq/aql-matview-query r1 "rich_by_dept" (aq/AqlEq 0 (dbt/DbText "eng"))) nil))
+         (r2 (res/result-unwrap-or (aq/aql-matview-drop r1 "rich_by_dept") r1))
+         (jrows (res/result-unwrap-or (aq/aql-run snap jplan) nil))
+         (bad (aq/aql-run snap (aq/AqlPScan 99))))
+    (sum-fails
+      (list (ck "mv-create" (fx= (len q0) 1))
+            (ck "mv-dup-rejected" (match dup ((res/Err _) t) (_ nil)))
+            (ck "mv-sum" (fx= (int-at (car q0) 3) 820))
+            (ck "mv-stale" (and (not (null mv0)) (aq/aql-matview-stale-p mv0 snap2) (not (aq/aql-matview-stale-p mv0 snap))))
+            (ck "mv-refresh" (and (fx= (int-at (car q1) 3) 1820)
+                                  (let ((mv1 (aq/aql-matview-get r1 "rich_by_dept"))) (and (not (null mv1)) (fx= (aq/aqlmatview-refreshes mv1) 1)))))
+            (ck "mv-old-intact" (fx= (int-at (car q0) 3) 820))
+            (ck "mv-drop" (and (null (aq/aql-matview-get r2 "rich_by_dept")) (match (aq/aql-matview-drop r2 "rich_by_dept") ((res/Err _) t) (_ nil))))
+            (ck "plan-join-project" (and (fx= (len jrows) 6) (fx= (len (car jrows)) 2)))
+            (ck "plan-unknown-table" (match bad ((res/Err _) t) (_ nil))))
+      nil)))
+
+;; Unit-ish 4-d vector.
+(def- v4 ((a f64) (b f64) (c f64) (d f64)) -> f32-vec (f32-vec-from-list (list a b c d)))
+
+;; Graph fixture: 1 -> 2, 3; 2 -> 4, 5; 3 -> 5, 1; 4 -> 6.
+(def- graph () -> gr/GraphStore
+  (let* ((g0 (gr/graph-empty)) (g1 (gr/graph-edge-add g0 1 'knows 2 1 "")) (g2 (gr/graph-edge-add g1 1 'knows 3 2 ""))
+         (g3 (gr/graph-edge-add g2 2 'knows 4 3 "")) (g4 (gr/graph-edge-add g3 2 'knows 5 4 ""))
+         (g5 (gr/graph-edge-add g4 3 'knows 5 5 "")) (g6 (gr/graph-edge-add g5 3 'knows 1 6 "")))
+    (gr/graph-edge-add g6 4 'knows 6 7 "")))
+
+;; Parsed JSON pattern (null on failure).
+(def- js ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) (res/result-unwrap-or (jb/jsonb-parse "null") (jb/make-jsonb "")))))
+
+;; Section 8: multimodal composition (HNSW / filtered HNSW / flat, BM25, RRF, hybrid, JSONB, graph).
+(def- test-multimodal () -> (list str)
+  (let* ((snap (fixture)) (ids (i64-vec-from-list (list 1 2 3 4 5 6 7 8)))
+         (vs (vec (v4 1.0 0.0 0.0 0.0) (v4 0.9 0.1 0.0 0.0) (v4 0.0 1.0 0.0 0.0) (v4 0.0 0.9 0.1 0.0)
+                  (v4 0.0 0.0 1.0 0.0) (v4 0.0 0.0 0.9 0.1) (v4 0.0 0.0 0.0 1.0) (v4 0.7 0.7 0.0 0.0)))
+         (hn (vec/hnsw-build-batch (vec/VecDistL2) 4 8 32 vs))
+         (flat (vec/flat-vec-build (vec/VecDistL2) 4 ids vs))
+         (q (v4 1.0 0.05 0.0 0.0))
+         (knn (aqm/aql-vec-knn hn ids q 2 32))
+         (fknn (aqm/aql-vec-knn-where snap 1 hn ids q 2 32 (aq/AqlEq 1 (dbt/DbText "ops"))))
+         (ex (aqm/aql-vec-exact flat q 2))
+         (docs (vec "alien database engine" "alien vector search" "gardening notes" "database replication"
+                    "alien alien alien" "vector index tuning" "notes on alien search" "unrelated"))
+         (fx (fts/fts-build (fts/fts-config-default) docs))
+         (bm (aqm/aql-fts fx ids "alien" 3))
+         (rrf (aq/aql-rrf (list (list (cons 10 0.0) (cons 20 0.0) (cons 30 0.0)) (list (cons 30 0.0) (cons 10 0.0))) 3 60.0))
+         (hyb (aqm/aql-hybrid hn ids fx ids "vector" (v4 0.0 0.0 1.0 0.0) 2 32))
+         (rows (aq/aql-scan snap 1))
+         (g (graph)))
+    (sum-fails
+      (list (ck "knn" (equal (hit-ids knn nil) (list 1 2)))
+            (ck "knn-exact-agree" (equal (hit-ids ex nil) (list 1 2)))
+            (ck "knn-filtered" (equal (hit-ids fknn nil) (list 3 5)))
+            (ck "bm25-top" (and (fx= (len bm) 3) (fx= (car (car bm)) 5)))
+            (ck "rrf-fused" (equal (hit-ids rrf nil) (list 10 30 20)))
+            (ck "rrf-score" (f64< (f64-abs (f64- (cdr (car rrf)) (f64+ (f64/ 1.0 61.0) (f64/ 1.0 62.0)))) 1.0e-12))
+            (ck "hybrid" (and (fx= (len hyb) 2) (fx= (car (car hyb)) 6)))
+            (ck "jsonb-contains" (equal (pks (aqm/aql-jsonb-contains rows 5 (js "{\"lang\":\"aln\"}")) nil) (list 1 3 5)))
+            (ck "jsonb-contains-array" (equal (pks (aqm/aql-jsonb-contains rows 5 (js "{\"tags\":[\"y\"]}")) nil) (list 3)))
+            (ck "jsonb-path" (equal (pks (aqm/aql-jsonb-path-eq rows 5 (list "lvl") "2") nil) (list 2)))
+            (ck "graph-1hop" (equal (aqm/aql-graph-1hop g 1 'knows 10) (list 3 2)))
+            (ck "graph-2hop" (equal (aqm/aql-graph-2hop g 1 'knows 10 10) (list 4 5)))
+            (ck "graph-bfs" (equal (aqm/aql-graph-bfs g 1 'knows 3 100)
+                                   (list (cons 1 0) (cons 3 1) (cons 2 1) (cons 5 2) (cons 4 2) (cons 6 3))))
+            (ck "graph-bfs-limit" (fx= (len (aqm/aql-graph-bfs g 1 'knows 3 3)) 3))
+            (ck "graph-bfs-limit-zero" (null (aqm/aql-graph-bfs g 1 'knows 3 0)))
+            (ck "graph-bfs-neg-depth" (null (aqm/aql-graph-bfs g 1 'knows -1 10)))
+            (ck "rrf-neg-k-empty" (null (aq/aql-rrf (list (list (cons 1 1.0))) 5 -1.0)))
+            (ck "rrf-nan-k-empty" (null (aq/aql-rrf (list (list (cons 1 1.0))) 5 (f64/ 0.0 0.0))))
+            (ck "hybrid-zero-k-empty" (null (aqm/aql-hybrid hn ids fx ids "vector" q 0 32)))
+            (ck "smj-key-arity-parity"
+                (let ((jl (list (vec (dbt/DbInt 1) (dbt/DbInt 10))))
+                      (jr (list (vec (dbt/DbInt 1) (dbt/DbInt 20)))))
+                  (and (null (aq/aql-hash-join (aq/AqlInner) jl jr (list 0 1) (list 0) 2))
+                       (null (aq/aql-sort-merge-join (aq/AqlInner) jl jr (list 0 1) (list 0) 2))
+                       (fx= (len (aq/aql-sort-merge-join (aq/AqlLeft) jl jr (list 0 1) (list 0) 2)) 1))))
+            (ck "run-pkrange-unknown-table"
+                (match (aq/aql-run snap (aq/AqlPPkRange 999 0 10)) ((res/Err _) t) (_ nil)))
+            (ck "run-idxeq-unknown-table"
+                (match (aq/aql-run snap (aq/AqlPIdxEq 999 "idx" (dbt/DbInt 1))) ((res/Err _) t) (_ nil))))
+      nil)))
+
+;; Section 9: SQL rendering only (exports to external databases); AlienDB never executes SQL.
+(def- test-sql-render () -> (list str)
+  (let ((pg (sr/db-render-ddl (sr/DialectPostgres) (emp-schema)))
+        (sq (sr/db-render-ddl (sr/DialectSqlite) (emp-schema)))
+        (evil (sr/sql-quote-ident "a\"b; DROP TABLE x;--")))
+    (sum-fails
+      (list (ck "render-pg-ddl" (match pg ((res/Ok s) (fx>= (string-find s "CREATE TABLE" 0) 0)) (_ nil)))
+            (ck "render-sqlite-ddl" (match sq ((res/Ok s) (fx>= (string-find s "INTEGER PRIMARY KEY" 0) 0)) (_ nil)))
+            (ck "render-quote-ident" (match evil ((res/Ok s) (equal s "\"a\"\"b; DROP TABLE x;--\"")) (_ nil)))
+            (ck "render-reject-empty-ident" (match (sr/sql-quote-ident "") ((res/Err _) t) (_ nil))))
+      nil)))
+
+;; Prints one section verdict (naming every failed check) and returns its failure count.
+(def- report ((name str) (fails (list str))) -> i64 !io
+  (let ((_ (print (if (null fails) (cat "[PASS] " name) (cat "[FAIL] " name ": " (string-join fails ", "))))))
+    (len fails)))
+
+;; Sum of section failure counts.
+(def- sum-n ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-n (cdr xs) (fx+ acc (car xs)))))
+
+;; Entry: runs every section and returns the total failure count (0 prints AQL_ENGINE_W10_OK).
+(def main () -> i64 !io
+  (let ((total (sum-n (list (report "cidx composite keys" (test-cidx))
+                            (report "aql access paths" (test-access))
+                            (report "aql pipeline" (test-pipeline))
+                            (report "aql aggregates" (test-aggregates))
+                            (report "aql windows" (test-windows))
+                            (report "aql joins" (test-joins))
+                            (report "aql matviews" (test-matviews))
+                            (report "aql multimodal" (test-multimodal))
+                            (report "sql_render (render only)" (test-sql-render)))
+                      0)))
+    (if (fx= total 0) (let ((_ (print "AQL_ENGINE_W10_OK"))) 0) total)))

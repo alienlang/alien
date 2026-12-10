@@ -1,0 +1,566 @@
+;;; lib/ml_mobile/gguf_stream.aln -- Pure streaming GGUF v2/v3 header & tensor-directory parser,
+;;; BF16/F16->F32 exact wideners, and GGUF v3 writer (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 9.1).
+;;;
+;;; Parses only the GGUF header + KV metadata + tensor directory (always << 64 MiB), distinguishing
+;;; "need-more-bytes" from malformed inputs so callers using `fd-pread` grow their header buffer on
+;;; demand and stream multi-GiB tensor payloads one tensor at a time.
+;;; Compiles cleanly with `--lib-dir lib --strict-types --caps none`.
+
+(module ml_mobile.gguf_stream
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ref_numerics :as rn)
+  (export GgufKv make-ggufkv ggufkv-key ggufkv-vtype ggufkv-elem-type ggufkv-ival ggufkv-ival-ok
+          ggufkv-sval ggufkv-fval ggufkv-arr ggufkv-iarr
+          GgufTensor make-gguftensor gguftensor-name gguftensor-dims gguftensor-dtype
+          gguftensor-offset gguftensor-nbytes
+          GgufHeader make-ggufheader ggufheader-version ggufheader-kvs ggufheader-tensors
+          ggufheader-data-offset ggufheader-alignment
+          GgufWriteTensor make-ggufwritetensor
+          gguf-parse-header gguf-find-kv gguf-find-tensor
+          gguf-kv-is-int-p gguf-kv-is-float-p gguf-kv-int gguf-kv-f32-bits
+          gguf-supported-dtype-p gguf-dtype-name gguf-tensor-bytes
+          bf16-to-f32-bytes f16-to-f32-bytes gguf-write-v3)
+
+  ;; GGUF tensor payload specification for gguf-write-v3.
+  (struct GgufWriteTensor (name str) (dims (list i64)) (dtype i64) (raw str))
+
+  ;; GGUF KV value types (v2/v3 specification).
+  ;; 0=u8 1=i8 2=u16 3=i16 4=u32 5=i32 6=f32 7=bool 8=str 9=arr 10=u64 11=i64 12=f64.
+  (struct GgufKv (key str) (vtype i64) (elem-type i64) (ival i64) (ival-ok bool)
+                 (sval str) (fval i64) (arr (list str)) (iarr (list i64)))
+
+  ;; One tensor entry from the GGUF tensor directory: name, dims (fastest first), GGUF type id,
+  ;; absolute file byte offset, and exact byte length (-1 only for unsupported dtypes).
+  (struct GgufTensor (name str) (dims (list i64)) (dtype i64) (offset i64) (nbytes i64))
+
+  ;; Parsed GGUF header + metadata + tensor directory.
+  (struct GgufHeader (version i64) (kvs (list GgufKv)) (tensors (list GgufTensor))
+                     (data-offset i64) (alignment i64))
+
+  ;; True when KV holds a scalar integer type (u8/i8/u16/i16/u32/i32/u64/i64).
+  (def gguf-kv-is-int-p ((kv GgufKv)) -> bool
+    (let ((vt (ggufkv-vtype kv)))
+      (and (ggufkv-ival-ok kv)
+           (or (fx= vt 0) (fx= vt 1) (fx= vt 2) (fx= vt 3) (fx= vt 4) (fx= vt 5) (fx= vt 10) (fx= vt 11)))))
+
+  ;; True when KV holds an f32 scalar.
+  (def gguf-kv-is-float-p ((kv GgufKv)) -> bool (fx= (ggufkv-vtype kv) 6))
+
+  ;; Extract scalar integer KV value if present and valid, else nil.
+  (def gguf-kv-int ((kvs (list GgufKv)) (key str)) -> (? i64)
+    (let ((kv (gguf-find-kv kvs key)))
+      (if (and (not (null kv)) (gguf-kv-is-int-p kv)) (ggufkv-ival kv) nil)))
+
+  ;; Extract f32 bit-pattern KV value if present and valid, else nil.
+  (def gguf-kv-f32-bits ((kvs (list GgufKv)) (key str)) -> (? i64)
+    (let ((kv (gguf-find-kv kvs key)))
+      (if (and (not (null kv)) (gguf-kv-is-float-p kv)) (ggufkv-fval kv) nil)))
+
+  ;; True when GGUF dtype is supported by AMPK Wave 1/2 packer (Section 9.1):
+  ;; F32(0), F16(1), Q4_0(2), Q8_0(8), Q4_K(12), Q6_K(14), BF16(30 -> exact F32).
+  (def gguf-supported-dtype-p ((dt i64)) -> bool
+    (or (fx= dt 0) (fx= dt 1) (fx= dt 2) (fx= dt 8) (fx= dt 12) (fx= dt 14) (fx= dt 30)))
+
+  ;; Human-readable GGUF dtype name for diagnostics.
+  (def gguf-dtype-name ((dt i64)) -> str
+    (cond
+      ((fx= dt 0) "F32") ((fx= dt 1) "F16") ((fx= dt 2) "Q4_0") ((fx= dt 3) "Q4_1")
+      ((fx= dt 6) "Q5_0") ((fx= dt 7) "Q5_1") ((fx= dt 8) "Q8_0") ((fx= dt 10) "Q2_K")
+      ((fx= dt 11) "Q3_K") ((fx= dt 12) "Q4_K") ((fx= dt 13) "Q5_K") ((fx= dt 14) "Q6_K")
+      ((fx= dt 30) "BF16") (t (cat "GGUF_TYPE_" (str dt)))))
+
+  ;; Elements per block and bytes per block for supported GGUF dtypes; returns (0 . 0) for unsupported.
+  (def- gguf-block-geom ((dt i64)) -> (pair i64 i64)
+    (cond
+      ((fx= dt 0) (cons 1 4))
+      ((or (fx= dt 1) (fx= dt 30)) (cons 1 2))
+      ((fx= dt 2) (cons 32 18))
+      ((fx= dt 8) (cons 32 34))
+      ((fx= dt 12) (cons 256 144))
+      ((fx= dt 14) (cons 256 210))
+      (t (cons 0 0))))
+
+  ;; Product of dimensions (rows = product of dims[1..]).
+  (def- prod-dims ((ds (list i64)) (acc i64)) -> i64
+    (if (null ds) acc (prod-dims (cdr ds) (ad/mul48 acc (car ds)))))
+
+  ;; Compute exact byte size of a tensor with GGUF dtype `dt` and `dims` (fastest first), or -1 if invalid.
+  (def gguf-tensor-bytes ((dt i64) (dims (list i64))) -> i64
+    (let ((g (gguf-block-geom dt)))
+      (cond
+        ((or (null dims) (fx= (car g) 0)) -1)
+        ((not (fx= (fxmod (car dims) (car g)) 0)) -1)
+        (t (let* ((nb (fx/ (car dims) (car g)))
+                  (row-b (ad/mul48 nb (cdr g)))
+                  (rows (prod-dims (cdr dims) 1)))
+             (if (or (fx< row-b 0) (fx< rows 0)) -1 (ad/mul48 row-b rows)))))))
+
+  ;; Exact BF16 -> F32 widening; returns (t . f32-bytes) or (nil . error) when input length is odd.
+  (def bf16-to-f32-bytes ((bf16 str)) -> (pair bool str)
+    (if (not (fx= (fxand (len bf16) 1) 0))
+      (cons nil "bf16 byte length must be even")
+      (cons t (bf16-loop bf16 0 (len bf16) nil))))
+
+  ;; Loop for bf16-to-f32-bytes.
+  (def- bf16-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (bf16-loop s (fx+ i 2) n (cons (cat (ad/zeros 2) (sub s i (fx+ i 2))) acc))))
+
+  ;; Exact F16 -> F32 widening; returns (t . f32-bytes) or (nil . error) when input length is odd.
+  (def f16-to-f32-bytes ((f16 str)) -> (pair bool str)
+    (if (not (fx= (fxand (len f16) 1) 0))
+      (cons nil "f16 byte length must be even")
+      (cons t (f16-loop f16 0 (len f16) nil))))
+
+  ;; Loop for f16-to-f32-bytes.
+  (def- f16-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((bits (rn/f32-bits (rn/f16-bits-to-f32 (ad/u16 s i)))))
+        (f16-loop s (fx+ i 2) n (cons (ad/le32 bits) acc)))))
+
+  ;; Read bounded u64 (< 2^48); returns -2 when truncated (need-more-bytes), -1 when >= 2^48.
+  (def- read-u64-48 ((b str) (off i64)) -> i64
+    (if (fx> (fx+ off 8) (len b))
+      -2
+      (let* ((lo (ad/u32 b off)) (hi (ad/u32 b (fx+ off 4))))
+        (if (fx>= hi 65536) -1 (fx+ lo (fxshl hi 32))))))
+
+  ;; Read bounded signed i64 in [-2^47, 2^47 - 1]; returns (ok . val).
+  (def- read-i64-48 ((b str) (off i64)) -> (pair bool i64)
+    (let* ((lo (ad/u32 b off)) (hi (ad/u32 b (fx+ off 4))))
+      (cond
+        ((fx< hi 32768) (cons t (fx+ lo (fxshl hi 32))))
+        ((fx>= hi 4294934528) (cons t (fx+ lo (fxshl (fx- hi 4294967296) 32))))
+        (t (cons nil 0)))))
+
+  ;; Sign-extend unsigned width-bit value (8, 16, or 32 bits).
+  (def- sext ((u i64) (bits i64)) -> i64
+    (let ((sign (fxshl 1 (fx- bits 1))))
+      (if (fx>= u sign) (fx- u (fxshl 1 bits)) u)))
+
+  ;; Read a GGUF length-prefixed string (`u64 len` + bytes); returns (tag . (next-off . str-or-err)).
+  ;; tag is "ok", "more", or "err".
+  (def- read-gstr ((b str) (off i64)) -> (pair str (pair i64 str))
+    (let ((slen (read-u64-48 b off)))
+      (cond
+        ((fx= slen -2) (cons "more" (cons off "need-more-bytes")))
+        ((or (fx< slen 0) (fx> slen 16777216)) (cons "err" (cons off "GGUF string length out of range")))
+        ((fx> (fx+ (fx+ off 8) slen) (len b)) (cons "more" (cons off "need-more-bytes")))
+        (t (let ((s0 (fx+ off 8))) (cons "ok" (cons (fx+ s0 slen) (sub b s0 (fx+ s0 slen)))))))))
+
+  ;; Fixed scalar byte width of GGUF KV value type `vt` (-1 for unknown or non-scalar).
+  (def- kv-scalar-size ((vt i64)) -> i64
+    (cond
+      ((or (fx= vt 0) (fx= vt 1) (fx= vt 7)) 1)
+      ((or (fx= vt 2) (fx= vt 3)) 2)
+      ((or (fx= vt 4) (fx= vt 5) (fx= vt 6)) 4)
+      ((or (fx= vt 10) (fx= vt 11) (fx= vt 12)) 8)
+      (t -1)))
+
+  ;; Skip `cnt` scalar elements of type `vt` starting at `off`; returns (tag . next-off).
+  (def- skip-scalars ((b str) (off i64) (vt i64) (cnt i64)) -> (pair str i64)
+    (let* ((sz (kv-scalar-size vt)) (tot (if (fx> sz 0) (ad/mul48 sz cnt) -1)))
+      (cond
+        ((fx< tot 0) (cons "err" off))
+        ((fx> (fx+ off tot) (len b)) (cons "more" off))
+        (t (cons "ok" (fx+ off tot))))))
+
+  ;; Read `cnt` string elements of a string array.
+  (def- read-str-arr ((b str) (off i64) (rem i64) (keep bool) (acc (list str)))
+    -> (pair str (pair i64 (list str)))
+    (if (fx<= rem 0)
+      (cons "ok" (cons off (if keep (reverse acc) nil)))
+      (let ((r (read-gstr b off)))
+        (if (not (equal (car r) "ok"))
+          (cons (car r) (cons off nil))
+          (read-str-arr b (car (cdr r)) (fx- rem 1) keep (if keep (cons (cdr (cdr r)) acc) acc))))))
+
+  ;; Read `cnt` i32/u32 elements of an integer array (used for tokenizer.ggml.token_type).
+  (def- read-i32-arr ((b str) (off i64) (rem i64) (signed bool) (acc (list i64)))
+    -> (pair str (pair i64 (list i64)))
+    (cond
+      ((fx<= rem 0) (cons "ok" (cons off (reverse acc))))
+      ((fx> (fx+ off 4) (len b)) (cons "more" (cons off nil)))
+      (t (let* ((u (ad/u32 b off)) (v (if signed (sext u 32) u)))
+           (read-i32-arr b (fx+ off 4) (fx- rem 1) signed (cons v acc))))))
+
+  ;; Parse GGUF array value (`vt = 9`) starting at `p2`.
+  (def- read-arr-kv ((b str) (key str) (p2 i64)) -> (pair str (pair i64 (? GgufKv)))
+    (if (fx> (fx+ p2 12) (len b))
+      (cons "more" (cons p2 nil))
+      (let* ((et (ad/u32 b p2)) (alen (read-u64-48 b (fx+ p2 4))) (p3 (fx+ p2 12)))
+        (cond
+          ((fx= alen -2) (cons "more" (cons p2 nil)))
+          ((or (fx< alen 0) (fx> alen 2097152)) (cons "err" (cons p2 nil)))
+          ((fx= et 9) (cons "err" (cons p2 nil)))
+          ((equal key "tokenizer.ggml.token_type")
+           (if (or (fx= et 4) (fx= et 5))
+             (let ((ar (read-i32-arr b p3 alen (fx= et 5) nil)))
+               (if (not (equal (car ar) "ok"))
+                 (cons (car ar) (cons p3 nil))
+                 (cons "ok" (cons (car (cdr ar))
+                                  (make-ggufkv key 9 et alen t "" 0 nil (cdr (cdr ar)))))))
+             (cons "err" (cons p2 nil))))
+          ((or (equal key "tokenizer.ggml.tokens") (equal key "tokenizer.ggml.merges"))
+           (if (fx= et 8)
+             (let ((ar (read-str-arr b p3 alen t nil)))
+               (if (not (equal (car ar) "ok"))
+                 (cons (car ar) (cons p3 nil))
+                 (cons "ok" (cons (car (cdr ar))
+                                  (make-ggufkv key 9 et alen t "" 0 (cdr (cdr ar)) nil)))))
+             (cons "err" (cons p2 nil))))
+          ((fx= et 8)
+           (let ((ar (read-str-arr b p3 alen nil nil)))
+             (if (not (equal (car ar) "ok"))
+               (cons (car ar) (cons p3 nil))
+               (cons "ok" (cons (car (cdr ar))
+                                (make-ggufkv key 9 et alen t "" 0 nil nil))))))
+          (t (let ((sk (skip-scalars b p3 et alen)))
+               (if (not (equal (car sk) "ok"))
+                 (cons (car sk) (cons p3 nil))
+                 (cons "ok" (cons (cdr sk) (make-ggufkv key 9 et alen t "" 0 nil nil))))))))))
+
+  ;; Parse one KV entry at `off`; returns (tag . (next-off . GgufKv-or-nil)).
+  (def- read-one-kv ((b str) (off i64)) -> (pair str (pair i64 (? GgufKv)))
+    (let ((kr (read-gstr b off)))
+      (if (not (equal (car kr) "ok"))
+        (cons (car kr) (cons off nil))
+        (let ((key (cdr (cdr kr))) (p1 (car (cdr kr))))
+          (if (fx> (fx+ p1 4) (len b))
+            (cons "more" (cons p1 nil))
+            (let ((vt (ad/u32 b p1)) (p2 (fx+ p1 4)))
+              (cond
+                ((fx= vt 8)
+                 (let ((sr (read-gstr b p2)))
+                   (if (not (equal (car sr) "ok"))
+                     (cons (car sr) (cons p2 nil))
+                     (cons "ok" (cons (car (cdr sr)) (make-ggufkv key vt 0 0 nil (cdr (cdr sr)) 0 nil nil))))))
+                ((fx= vt 9) (read-arr-kv b key p2))
+                ((or (fx= vt 0) (fx= vt 1) (fx= vt 7))
+                 (if (fx>= p2 (len b))
+                   (cons "more" (cons p2 nil))
+                   (let* ((raw (byte b p2)) (v (if (fx= vt 1) (sext raw 8) raw)))
+                     (if (and (fx= vt 7) (fx> raw 1))
+                       (cons "err" (cons p2 nil))
+                       (cons "ok" (cons (fx+ p2 1) (make-ggufkv key vt 0 v t "" 0 nil nil)))))))
+                ((or (fx= vt 2) (fx= vt 3))
+                 (if (fx> (fx+ p2 2) (len b))
+                   (cons "more" (cons p2 nil))
+                   (let* ((raw (ad/u16 b p2)) (v (if (fx= vt 3) (sext raw 16) raw)))
+                     (cons "ok" (cons (fx+ p2 2) (make-ggufkv key vt 0 v t "" 0 nil nil))))))
+                ((or (fx= vt 4) (fx= vt 5) (fx= vt 6))
+                 (if (fx> (fx+ p2 4) (len b))
+                   (cons "more" (cons p2 nil))
+                   (let* ((u (ad/u32 b p2)) (v (if (fx= vt 5) (sext u 32) u)))
+                     (cons "ok" (cons (fx+ p2 4)
+                                      (make-ggufkv key vt 0 (if (fx= vt 6) 0 v) (not (fx= vt 6))
+                                                   "" (if (fx= vt 6) u 0) nil nil))))))
+                ((fx= vt 10)
+                 (let ((v64 (read-u64-48 b p2)))
+                   (if (fx= v64 -2)
+                     (cons "more" (cons p2 nil))
+                     (cons "ok" (cons (fx+ p2 8) (make-ggufkv key vt 0 (if (fx< v64 0) 0 v64) (fx>= v64 0) "" 0 nil nil))))))
+                ((fx= vt 11)
+                 (if (fx> (fx+ p2 8) (len b))
+                   (cons "more" (cons p2 nil))
+                   (let ((iv (read-i64-48 b p2)))
+                     (cons "ok" (cons (fx+ p2 8) (make-ggufkv key vt 0 (cdr iv) (car iv) "" 0 nil nil))))))
+                ((fx= vt 12)
+                 (if (fx> (fx+ p2 8) (len b))
+                   (cons "more" (cons p2 nil))
+                   (cons "ok" (cons (fx+ p2 8) (make-ggufkv key vt 0 0 nil "" 0 nil nil)))))
+                (t (cons "err" (cons p2 nil))))))))))
+
+  ;; Parse `rem` KV entries starting at `off`.
+  (def- read-kvs ((b str) (off i64) (rem i64) (acc (list GgufKv))) -> (pair str (pair i64 (list GgufKv)))
+    (if (fx<= rem 0)
+      (cons "ok" (cons off (reverse acc)))
+      (let* ((r (read-one-kv b off)) (kv (cdr (cdr r))))
+        (if (or (not (equal (car r) "ok")) (null kv))
+          (cons (car r) (cons off nil))
+          (read-kvs b (car (cdr r)) (fx- rem 1) (cons kv acc))))))
+
+  ;; Read `nd` u64 tensor dimensions.
+  (def- read-dims ((b str) (off i64) (nd i64) (acc (list i64))) -> (pair str (pair i64 (list i64)))
+    (if (fx<= nd 0)
+      (cons "ok" (cons off (reverse acc)))
+      (let ((d (read-u64-48 b off)))
+        (cond
+          ((fx= d -2) (cons "more" (cons off nil)))
+          ((or (fx<= d 0) (fx>= d 2147483648)) (cons "err" (cons off nil)))
+          (t (read-dims b (fx+ off 8) (fx- nd 1) (cons d acc)))))))
+
+  ;; Parse `rem` tensor directory entries (rejecting bad geometry for supported dtypes immediately).
+  (def- read-tensors ((b str) (off i64) (rem i64) (acc (list GgufTensor)))
+    -> (pair str (pair i64 (list GgufTensor)))
+    (if (fx<= rem 0)
+      (cons "ok" (cons off (reverse acc)))
+      (let ((nr (read-gstr b off)))
+        (if (not (equal (car nr) "ok"))
+          (cons (car nr) (cons off nil))
+          (let ((nm (cdr (cdr nr))) (p1 (car (cdr nr))))
+            (if (fx> (fx+ p1 4) (len b))
+              (cons "more" (cons p1 nil))
+              (let ((nd (ad/u32 b p1)))
+                (if (or (fx< nd 1) (fx> nd 4))
+                  (cons "err" (cons p1 nil))
+                  (let ((dr (read-dims b (fx+ p1 4) nd nil)))
+                    (if (not (equal (car dr) "ok"))
+                      (cons (car dr) (cons p1 nil))
+                      (let ((dims (cdr (cdr dr))) (p2 (car (cdr dr))))
+                        (if (fx> (fx+ p2 12) (len b))
+                          (cons "more" (cons p2 nil))
+                          (let* ((dt (ad/u32 b p2))
+                                 (roff (read-u64-48 b (fx+ p2 4)))
+                                 (nb (gguf-tensor-bytes dt dims)))
+                            (cond
+                              ((fx= roff -2) (cons "more" (cons p2 nil)))
+                              ((fx< roff 0) (cons "err" (cons p2 nil)))
+                              ((and (gguf-supported-dtype-p dt) (fx< nb 0)) (cons "err" (cons p2 nil)))
+                              (t (read-tensors b (fx+ p2 12) (fx- rem 1)
+                                               (cons (make-gguftensor nm dims dt roff nb) acc)))))))))))))))))
+
+  ;; Lexicographic byte comparison `a < b` for pure duplicate detection.
+  (def- str-lt-p ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Loop for str-lt-p.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Merge-sort list of strings ascending.
+  (def- sort-strs ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-strs xs nil nil)))
+        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp))))))
+
+  ;; Split string list.
+  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons a b) (split-strs (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed string accumulator onto tail (tail-recursive).
+  (def- rev-app-strs ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-app-strs (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two sorted string lists (O(1) stack for up to 65,536 keys/tensors).
+  (def- merge-strs-acc ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (rev-app-strs acc b))
+      ((null b) (rev-app-strs acc a))
+      ((str-lt-p (car b) (car a)) (merge-strs-acc a (cdr b) (cons (car b) acc)))
+      (t (merge-strs-acc (cdr a) b (cons (car a) acc)))))
+
+  ;; Merge two sorted string lists without recursion depth O(N).
+  (def- merge-strs ((a (list str)) (b (list str))) -> (list str)
+    (merge-strs-acc a b nil))
+
+  ;; True when a sorted string list contains adjacent duplicates.
+  (def- has-adj-dup-str ((xs (list str))) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) nil)
+      ((equal (car xs) (cadr xs)) t)
+      (t (has-adj-dup-str (cdr xs)))))
+
+  ;; Collect KV keys (tail-recursive).
+  (def- kv-keys ((kvs (list GgufKv)) (acc (list str))) -> (list str)
+    (if (null kvs) acc (kv-keys (cdr kvs) (cons (ggufkv-key (car kvs)) acc))))
+
+  ;; Collect tensor names (tail-recursive).
+  (def- tensor-names ((ts (list GgufTensor)) (acc (list str))) -> (list str)
+    (if (null ts) acc (tensor-names (cdr ts) (cons (gguftensor-name (car ts)) acc))))
+
+  ;; Tail-recursively validate alignment + 48-bit bounds and absolutize tensor offsets.
+  ;; Returns (ok . (err . absolutized-tensors)).
+  (def- absolutize-tensors ((ts (list GgufTensor)) (data-off i64) (al i64) (acc (list GgufTensor)))
+    -> (pair bool (pair str (list GgufTensor)))
+    (if (null ts)
+      (cons t (cons "" (reverse acc)))
+      (let* ((t0 (car ts))
+             (roff (gguftensor-offset t0))
+             (nb (gguftensor-nbytes t0))
+             (aoff (fx+ data-off roff))
+             (end (if (fx> nb 0) (fx+ aoff nb) aoff)))
+        (cond
+          ((not (fx= (fxmod roff al) 0))
+           (cons nil (cons (cat "unaligned GGUF tensor offset on '" (cat (gguftensor-name t0) "'")) nil)))
+          ((or (fx>= aoff (ad/value-limit)) (fx>= end (ad/value-limit)))
+           (cons nil (cons (cat "GGUF tensor offset/size exceeds 2^48 on '" (cat (gguftensor-name t0) "'")) nil)))
+          (t (absolutize-tensors (cdr ts) data-off al
+                                 (cons (make-gguftensor (gguftensor-name t0) (gguftensor-dims t0)
+                                                        (gguftensor-dtype t0) aoff nb) acc)))))))
+
+  ;; Collect (offset . end) ranges for tensors with known positive size.
+  (def- tensor-ranges ((ts (list GgufTensor)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ts)
+      acc
+      (let* ((t0 (car ts)) (nb (gguftensor-nbytes t0)))
+        (tensor-ranges (cdr ts)
+                       (if (fx> nb 0) (cons (cons (gguftensor-offset t0) (fx+ (gguftensor-offset t0) nb)) acc) acc)))))
+
+  ;; Sort (offset . end) pairs ascending by offset.
+  (def- sort-ranges ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-ranges xs nil nil)))
+        (merge-ranges (sort-ranges (car sp)) (sort-ranges (cdr sp))))))
+
+  ;; Split range list.
+  (def- split-ranges ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64))))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-ranges (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed range accumulator onto tail (tail-recursive).
+  (def- rev-app-ranges ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev) tail (rev-app-ranges (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two sorted range lists (O(1) stack for up to 65,536 tensors).
+  (def- merge-ranges-acc ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                          (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (rev-app-ranges acc b))
+      ((null b) (rev-app-ranges acc a))
+      ((fx<= (car (car a)) (car (car b))) (merge-ranges-acc (cdr a) b (cons (car a) acc)))
+      (t (merge-ranges-acc a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge two sorted range lists without recursion depth O(N).
+  (def- merge-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (merge-ranges-acc a b nil))
+
+  ;; True when any two sorted half-open byte ranges overlap.
+  (def- ranges-overlap-p ((rs (list (pair i64 i64)))) -> bool
+    (cond
+      ((or (null rs) (null (cdr rs))) nil)
+      ((fx> (cdr (car rs)) (car (cadr rs))) t)
+      (t (ranges-overlap-p (cdr rs)))))
+
+  ;; Find KV entry by exact key name, or nil.
+  (def gguf-find-kv ((kvs (list GgufKv)) (key str)) -> (? GgufKv)
+    (cond ((null kvs) nil) ((equal (ggufkv-key (car kvs)) key) (car kvs)) (t (gguf-find-kv (cdr kvs) key))))
+
+  ;; Find tensor entry by exact name, or nil.
+  (def gguf-find-tensor ((ts (list GgufTensor)) (name str)) -> (? GgufTensor)
+    (cond ((null ts) nil) ((equal (gguftensor-name (car ts)) name) (car ts)) (t (gguf-find-tensor (cdr ts) name))))
+
+  ;; Check whether integer a is a power of two in [1, 65536].
+  (def- pow2-ok ((a i64)) -> bool (and (fx>= a 1) (fx<= a 65536) (fx= (fxand a (fx- a 1)) 0)))
+
+  ;; Parse GGUF v2/v3 header, KV metadata, and tensor directory from byte buffer `b`.
+  ;; Returns (t . ("" . GgufHeader)) on success or (nil . (err . nil)) on failure.
+  ;; Returns err = "need-more-bytes" specifically when `b` ends before the full header/directory.
+  (def gguf-parse-header ((b str)) -> (pair bool (pair str (? GgufHeader)))
+    (cond
+      ((fx< (len b) 24) (cons nil (cons "need-more-bytes" nil)))
+      ((not (equal (sub b 0 4) "GGUF")) (cons nil (cons "bad GGUF magic" nil)))
+      (t (let ((ver (ad/u32 b 4))
+               (nt (read-u64-48 b 8))
+               (nk (read-u64-48 b 16)))
+           (cond
+             ((and (not (fx= ver 2)) (not (fx= ver 3))) (cons nil (cons "unsupported GGUF version (need 2 or 3)" nil)))
+             ((or (fx< nt 0) (fx> nt 65536) (fx< nk 0) (fx> nk 65536)) (cons nil (cons "GGUF counts out of range" nil)))
+             (t (let ((kvr (read-kvs b 24 nk nil)))
+                  (cond
+                    ((equal (car kvr) "more") (cons nil (cons "need-more-bytes" nil)))
+                    ((not (equal (car kvr) "ok")) (cons nil (cons "malformed GGUF KV section" nil)))
+                    (t (let* ((kvs (cdr (cdr kvr)))
+                              (tr (read-tensors b (car (cdr kvr)) nt nil)))
+                         (cond
+                           ((equal (car tr) "more") (cons nil (cons "need-more-bytes" nil)))
+                           ((not (equal (car tr) "ok")) (cons nil (cons "malformed GGUF tensor directory" nil)))
+                           ((has-adj-dup-str (sort-strs (kv-keys kvs nil)))
+                            (cons nil (cons "duplicate GGUF KV key" nil)))
+                           ((has-adj-dup-str (sort-strs (tensor-names (cdr (cdr tr)) nil)))
+                            (cons nil (cons "duplicate GGUF tensor name" nil)))
+                           (t (finish-parse-header ver kvs (cdr (cdr tr)) (car (cdr tr)))))))))))))))
+
+  ;; Validate alignment, absolutize offsets, and check non-overlapping tensor extents.
+  (def- finish-parse-header ((ver i64) (kvs (list GgufKv)) (raw-ts (list GgufTensor)) (hend i64))
+    -> (pair bool (pair str (? GgufHeader)))
+    (let ((akv (gguf-find-kv kvs "general.alignment")))
+      (cond
+        ((and (not (null akv)) (not (gguf-kv-is-int-p akv)))
+         (cons nil (cons "general.alignment must be an integer KV" nil)))
+        (t (let ((al (if (null akv) 32 (ggufkv-ival akv))))
+             (if (not (pow2-ok al))
+               (cons nil (cons "invalid general.alignment (must be power of two in 1..65536)" nil))
+               (let* ((doff (ad/align-up hend al))
+                      (ar (absolutize-tensors raw-ts doff al nil)))
+                 (cond
+                   ((not (car ar)) (cons nil (cons (car (cdr ar)) nil)))
+                   ((ranges-overlap-p (sort-ranges (tensor-ranges (cdr (cdr ar)) nil)))
+                    (cons nil (cons "overlapping GGUF tensor byte ranges" nil)))
+                   (t (cons t (cons "" (make-ggufheader ver kvs (cdr (cdr ar)) doff al))))))))))))
+
+  ;; ---- GGUF v3 binary writer (for deterministic round-trip packer self-tests) ----
+
+  ;; Encode GGUF length-prefixed string.
+  (def- enc-gstr ((s str)) -> str (cat (ad/le64 (len s)) s))
+
+  ;; Encode one GgufKv supporting u8/i8/bool, u16/i16, u32/i32, f32, u64/i64, str, str-arr, i32-arr.
+  (def- enc-kv ((kv GgufKv)) -> str
+    (let ((vt (ggufkv-vtype kv)) (iv (ggufkv-ival kv)))
+      (cat (enc-gstr (ggufkv-key kv))
+           (cat (ad/le32 vt)
+                (cond
+                  ((or (fx= vt 0) (fx= vt 1) (fx= vt 7)) (bytes-byte (fxand iv 255)))
+                  ((or (fx= vt 2) (fx= vt 3)) (ad/le16 (fxand iv 65535)))
+                  ((or (fx= vt 4) (fx= vt 5)) (ad/le32 (fxand iv 4294967295)))
+                  ((fx= vt 6) (ad/le32 (ggufkv-fval kv)))
+                  ((or (fx= vt 10) (fx= vt 11) (fx= vt 12)) (ad/le64 iv))
+                  ((fx= vt 8) (enc-gstr (ggufkv-sval kv)))
+                  ((and (fx= vt 9) (or (fx= (ggufkv-elem-type kv) 4) (fx= (ggufkv-elem-type kv) 5)))
+                   (cat (ad/le32 (ggufkv-elem-type kv))
+                        (cat (ad/le64 (len (ggufkv-iarr kv))) (enc-i32-list (ggufkv-iarr kv) nil))))
+                  ((and (fx= vt 9) (fx= (ggufkv-elem-type kv) 8))
+                   (cat (ad/le32 8) (cat (ad/le64 (len (ggufkv-arr kv))) (enc-str-list (ggufkv-arr kv) nil))))
+                  (t (error (cat "gguf-write-v3: unsupported KV type " (str vt)))))))))
+
+  ;; Encode list of GGUF strings.
+  (def- enc-str-list ((xs (list str)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (enc-str-list (cdr xs) (cons (enc-gstr (car xs)) acc))))
+
+  ;; Encode list of little-endian i32s.
+  (def- enc-i32-list ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (enc-i32-list (cdr xs) (cons (ad/le32 (fxand (car xs) 4294967295)) acc))))
+
+  ;; Encode all KVs.
+  (def- enc-kvs ((kvs (list GgufKv)) (acc (list str))) -> str
+    (if (null kvs) (bytes-concat (reverse acc)) (enc-kvs (cdr kvs) (cons (enc-kv (car kvs)) acc))))
+
+  ;; Encode dims list as u64s.
+  (def- enc-dims ((ds (list i64)) (acc (list str))) -> str
+    (if (null ds) (bytes-concat (reverse acc)) (enc-dims (cdr ds) (cons (ad/le64 (car ds)) acc))))
+
+  ;; Lay out tensor entries honoring general.alignment (default 32) and emit a complete GGUF v3 binary.
+  (def gguf-write-v3 ((kvs (list GgufKv)) (tensors (list GgufWriteTensor))) -> str
+    (let* ((akv (gguf-find-kv kvs "general.alignment"))
+           (al (if (and (not (null akv)) (gguf-kv-is-int-p akv) (pow2-ok (ggufkv-ival akv))) (ggufkv-ival akv) 32))
+           (laid (lay-gguf-tensors tensors 0 al nil nil))
+           (tdir (bytes-concat (reverse (car laid))))
+           (tdata (bytes-concat (reverse (cdr laid))))
+           (hdr (bytes-concat (list "GGUF" (ad/le32 3) (ad/le64 (len tensors)) (ad/le64 (len kvs))
+                                    (enc-kvs kvs nil) tdir)))
+           (pad (fx- (ad/align-up (len hdr) al) (len hdr))))
+      (cat hdr (cat (ad/zeros pad) tdata))))
+
+  ;; Loop laying out GGUF tensor descriptors and aligned payloads.
+  (def- lay-gguf-tensors ((ts (list GgufWriteTensor)) (off i64) (al i64) (d-acc (list str)) (b-acc (list str)))
+    -> (pair (list str) (list str))
+    (if (null ts)
+      (cons d-acc b-acc)
+      (let* ((t0 (car ts))
+             (nm (ggufwritetensor-name t0)) (dims (ggufwritetensor-dims t0))
+             (dt (ggufwritetensor-dtype t0)) (raw (ggufwritetensor-raw t0))
+             (aoff (ad/align-up off al))
+             (pad (ad/zeros (fx- aoff off)))
+             (desc (bytes-concat (list (enc-gstr nm) (ad/le32 (len dims)) (enc-dims dims nil)
+                                       (ad/le32 dt) (ad/le64 aoff)))))
+        (lay-gguf-tensors (cdr ts) (fx+ aoff (len raw)) al (cons desc d-acc) (cons raw (cons pad b-acc)))))))

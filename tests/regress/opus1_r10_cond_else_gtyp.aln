@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R10 bug #1 (generic checker): `else`/`otherwise` catch-alls, test-only clauses and never-nil local tests in
+;; modules with parameterized types, `(? T)` narrowing and `(values ...)` returns (xa-gtyp-check-mod runs).
+
+;; Nullable lookup used by the test-only clause below.
+(def find-pos ((k i64)) -> (? i64)
+  (if (fx> k 0) k nil))
+
+;; `else` after a `null` test on a generic list parameter.
+(def head-or ((xs (list i64)) (d i64)) -> i64
+  (cond
+    ((null xs) d)
+    (else (car xs))))
+
+;; `otherwise` after flow-narrowing a nullable string.
+(def name-len ((s (? str))) -> i64
+  (cond
+    ((null s) 0)
+    (otherwise (string-length s))))
+
+;; Test-only clause: its value is the truthy, nil-stripped test (`(? i64)` -> i64).
+(def first-pos ((k i64)) -> i64
+  (cond
+    ((find-pos k))
+    (else 0)))
+
+;; Narrowed nullable local closes the cond as a test-only clause and as a body clause.
+(def pick ((x (? i64))) -> i64
+  (cond
+    ((null x) 0)
+    (x (fx+ x 100))))
+
+;; Test-only clause on a narrowed nullable string.
+(def or-none ((s (? str))) -> str
+  (cond
+    ((null s) "none")
+    (s)))
+
+;; Multiple values through `else`, bound with typed binders.
+(def divmod-or ((a i64) (b i64)) -> (values i64 i64)
+  (cond
+    ((fx= b 0) (values 0 0))
+    (else (values (fx/ a b) (fxmod a b)))))
+
+;; Typed lambda returning `(? i64)` with `else` falling back to nil.
+(def opt-lam ((x i64)) -> (? i64)
+  (funcall (lambda ((v i64)) -> (? i64) (cond ((fx< v 0) nil) (else v))) x))
+
+;; Collects every result.
+(def main ()
+  (bind ((q i64) (r i64)) (divmod-or 17 5)
+    (list (head-or nil 7) (head-or (list 4 5) 7) (name-len nil) (name-len "abcd") (first-pos 6) (first-pos -6)
+          (pick nil) (pick 5) (or-none nil) (or-none "x") q r (opt-lam -1) (opt-lam 3))))

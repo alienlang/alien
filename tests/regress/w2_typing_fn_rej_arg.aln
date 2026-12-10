@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+(def greet ((s str)) -> str s)
+(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (funcall f x))
+(def main () (apply-fn greet 5))

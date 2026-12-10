@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-1 R42 HIGH-1: `-> (vec (or nil (Box i64)))` keeps its nullable user-type element type under a vector return.
+(struct (Box a) (v a))
+
+(def bad () -> (vec (or nil (Box i64))) (vec "wrong"))
+
+(def main () -> i64 (vec-len (bad)))

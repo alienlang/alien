@@ -1,0 +1,1098 @@
+;;; lib/acr_pg.aln -- Zero-dependency Pure-Alien PostgreSQL v3.0 wire protocol
+;;; encoder/decoder (with pure-Alien RFC 1321 MD5 auth) and ACR TCP client.
+;;; Usage:
+;;;   (import acr_pg :as pg)
+;;;   Compile with: alien --acr --strict-types --lib-dir lib --file app.aln ...
+
+(module acr_pg
+  (export
+    PG-PROTOCOL-V3 PG-MAX-MSG-LEN PG-MAX-COLS PG-MAX-ROWS PG-MAX-RESULT-BYTES PG-MAX-STARTUP-MSGS
+    PG-MAX-QUERY-MSGS PG-MAX-STARTUP-LEN PG-MAX-ERR-FIELDS PG-MAX-TIMEOUT-MS
+    PgColDesc make-pgcoldesc pgcoldesc-p
+    pgcoldesc-name pgcoldesc-table-oid pgcoldesc-attr-num pgcoldesc-type-oid
+    pgcoldesc-type-size pgcoldesc-type-mod pgcoldesc-fmt-code
+    PgMsg PgAuthOk PgAuthCleartext PgAuthMD5 PgAuthUnsupported
+    PgParamStatus PgBackendKey PgReadyForQuery PgRowDesc PgDataRow
+    PgCmdComplete PgEmptyQuery PgErrorResp PgNoticeResp PgUnknown
+    PgQueryResult make-pgqueryresult pgqueryresult-p
+    pgqueryresult-cols pgqueryresult-rows pgqueryresult-command-tag
+    PgConn make-pgconn pgconn-p pgconn-actor pgconn-backend-pid pgconn-backend-secret pgconn-params
+    pgconn-timeout-ms
+    PgConnMsg PgReqQuery PgReqClose
+    PgConnReply PgQueryReply PgCloseReply
+    pg-md5-hex pg-md5-password pg-error-message
+    pg-encode-startup pg-encode-password pg-encode-query pg-encode-terminate pg-encode-copy-fail
+    pg-encode-auth-ok pg-encode-auth-cleartext pg-encode-auth-md5
+    pg-encode-param-status pg-encode-backend-key pg-encode-ready
+    pg-encode-row-desc pg-encode-data-row pg-encode-cmd-complete pg-encode-error
+    pg-decode-msg-at pg-decode-msg
+    pg-connect pg-query pg-close)
+
+  (import acr_net :as net)
+  (import result)
+
+  ;; ============================================================================
+  ;; 1. Protocol Constants and Security Bounds
+  ;; ============================================================================
+
+  ;; PostgreSQL v3.0 protocol version number (3 << 16 = 196608).
+  (def PG-PROTOCOL-V3 () -> i64 196608)
+
+  ;; Maximum wire message length accepted (16 MiB, including the 4-byte length field).
+  (def PG-MAX-MSG-LEN () -> i64 16777216)
+
+  ;; Maximum number of columns accepted in RowDescription or DataRow.
+  (def PG-MAX-COLS () -> i64 4096)
+
+  ;; Maximum number of rows buffered in a single simple-query result.
+  (def PG-MAX-ROWS () -> i64 100000)
+
+  ;; Maximum DataRow payload bytes buffered in a single simple-query result (64 MiB).
+  (def PG-MAX-RESULT-BYTES () -> i64 67108864)
+
+  ;; Maximum backend messages accepted during startup before ReadyForQuery.
+  (def PG-MAX-STARTUP-MSGS () -> i64 4096)
+
+  ;; Maximum non-DataRow backend messages accepted while one simple query awaits ReadyForQuery.
+  (def PG-MAX-QUERY-MSGS () -> i64 65536)
+
+  ;; Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
+  (def PG-MAX-STARTUP-LEN () -> i64 10000)
+
+  ;; Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message.
+  (def PG-MAX-ERR-FIELDS () -> i64 256)
+
+  ;; Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
+  (def PG-MAX-TIMEOUT-MS () -> i64 3600000)
+
+  ;; ============================================================================
+  ;; 2. Data Types and Typed Actor Protocols
+  ;; ============================================================================
+
+  ;; Metadata describing one column from a PostgreSQL RowDescription message.
+  (struct PgColDesc
+    ((name str)
+     (table-oid i64)
+     (attr-num i64)
+     (type-oid i64)
+     (type-size i64)
+     (type-mod i64)
+     (fmt-code i64)))
+
+  ;; Decoded PostgreSQL v3.0 backend wire message.
+  (data PgMsg
+    (PgAuthOk)
+    (PgAuthCleartext)
+    (PgAuthMD5 (salt str))
+    (PgAuthUnsupported (code i64))
+    (PgParamStatus (name str) (val str))
+    (PgBackendKey (pid i64) (secret i64))
+    (PgReadyForQuery (status i64))
+    (PgRowDesc (cols (list PgColDesc)))
+    (PgDataRow (fields (list (? str))))
+    (PgCmdComplete (tag str))
+    (PgEmptyQuery)
+    (PgErrorResp (fields (list (pair i64 str))))
+    (PgNoticeResp (fields (list (pair i64 str))))
+    (PgUnknown (tag i64) (body str)))
+
+  ;; Result of a PostgreSQL simple query containing columns, rows (nil = SQL NULL), and command tag.
+  (struct PgQueryResult
+    ((cols (list PgColDesc))
+     (rows (list (list (? str))))
+     (command-tag str)))
+
+  ;; Typed request protocol sent to a PostgreSQL connection actor.
+  (data PgConnMsg
+    (PgReqQuery (reply (pid PgConnReply)) (ref i64) (sql str))
+    (PgReqClose (reply (pid PgConnReply)) (ref i64)))
+
+  ;; Typed response protocol returned by a PostgreSQL connection actor.
+  (data PgConnReply
+    (PgQueryReply (ref i64) (res (Result PgQueryResult str)))
+    (PgCloseReply (ref i64) (ok bool)))
+
+  ;; Live PostgreSQL connection handle wrapping its typed actor, startup session metadata, and the
+  ;; per-request timeout bounding each query end to end.
+  (struct PgConn
+    ((actor (pid PgConnMsg))
+     (backend-pid i64)
+     (backend-secret i64)
+     (params (list (pair str str)))
+     (timeout-ms i64)))
+
+  ;; Internal startup state accumulated between authentication and ReadyForQuery.
+  (struct PgStartupState
+    ((pid i64)
+     (secret i64)
+     (params (list (pair str str)))
+     (buf str)))
+
+  ;; ============================================================================
+  ;; 3. Big-Endian Binary Helpers
+  ;; ============================================================================
+
+  ;; Mask an integer to unsigned 32-bit range (0 .. 4294967295).
+  (def- u32 ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Wrapping unsigned 32-bit addition.
+  (def- u32+ ((a i64) (b i64)) -> i64
+    (u32 (fx+ a b)))
+
+  ;; Unsigned 32-bit left rotation by n bits (1 <= n <= 31).
+  (def- u32-rotl ((v i64) (n i64)) -> i64
+    (u32 (fxor (fxshl v n) (fxshr (u32 v) (fx- 32 n)))))
+
+  ;; Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
+  (def- encode-i16-be ((v i64)) -> str
+    (sub (bytes-u32 (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))) 0 2))
+
+  ;; Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
+  (def- encode-i32-be ((v i64)) -> str
+    (bytes-u32
+      (fxor (fxand (fxshr v 24) 255)
+        (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+          (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+            (fxshl (fxand v 255) 24))))))
+
+  ;; Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
+  (def- encode-msg-hdr ((tag i64) (mlen i64)) -> str
+    (sub (bytes-u64
+           (fxor (fxand tag 255)
+             (fxor (fxshl (fxand (fxshr mlen 24) 255) 8)
+               (fxor (fxshl (fxand (fxshr mlen 16) 255) 16)
+                 (fxor (fxshl (fxand (fxshr mlen 8) 255) 24)
+                   (fxshl (fxand mlen 255) 32))))))
+         0 5))
+
+  ;; Decode an unsigned 16-bit big-endian integer at pos.
+  (def- decode-u16-be ((s str) (pos i64)) -> i64
+    (fxor (fxshl (byte s pos) 8) (byte s (fx+ pos 1))))
+
+  ;; Decode a signed 16-bit big-endian integer at pos.
+  (def- decode-i16-be ((s str) (pos i64)) -> i64
+    (let ((u (decode-u16-be s pos)))
+      (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Decode an unsigned 32-bit big-endian integer at pos.
+  (def- decode-u32-be ((s str) (pos i64)) -> i64
+    (fxor (fxshl (byte s pos) 24)
+      (fxor (fxshl (byte s (fx+ pos 1)) 16)
+        (fxor (fxshl (byte s (fx+ pos 2)) 8)
+          (byte s (fx+ pos 3))))))
+
+  ;; Decode a signed 32-bit big-endian integer at pos.
+  (def- decode-i32-be ((s str) (pos i64)) -> i64
+    (let ((u (decode-u32-be s pos)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Decode an unsigned 32-bit little-endian integer at pos.
+  (def- decode-u32-le ((s str) (pos i64)) -> i64
+    (fxor (byte s pos)
+      (fxor (fxshl (byte s (fx+ pos 1)) 8)
+        (fxor (fxshl (byte s (fx+ pos 2)) 16)
+          (fxshl (byte s (fx+ pos 3)) 24)))))
+
+  ;; ============================================================================
+  ;; 4. Pure-Alien RFC 1321 MD5 (for PostgreSQL AuthenticationMD5Password)
+  ;; ============================================================================
+
+  ;; Return the 64-entry RFC 1321 MD5 sine constant table.
+  (def- md5-k-table () -> (vec i64)
+    (vec
+      3614090360 3905402710 606105819 3250441966 4118548399 1200080426 2821735955 4249261313
+      1770035416 2336552879 4294925233 2304563134 1804603682 4254626195 2792965006 1236535329
+      4129170786 3225465664 643717713 3921069994 3593408605 38016083 3634488961 3889429448
+      568446438 3275163606 4107603335 1163531501 2850285829 4243563512 1735328473 2368359562
+      4294588738 2272392833 1839030562 4259657740 2763975236 1272893353 4139469664 3200236656
+      681279174 3936430074 3572445317 76029189 3654602809 3873151461 530742520 3299628645
+      4096336452 1126891415 2878612391 4237533241 1700485571 2399980690 4293915773 2240044497
+      1873313359 4264355552 2734768916 1309151649 4149444226 3174756917 718787259 3951481745))
+
+  ;; Return the 64-entry RFC 1321 MD5 per-round rotation shift counts.
+  (def- md5-s-table () -> (vec i64)
+    (vec
+      7 12 17 22 7 12 17 22 7 12 17 22 7 12 17 22
+      5 9 14 20 5 9 14 20 5 9 14 20 5 9 14 20
+      4 11 16 23 4 11 16 23 4 11 16 23 4 11 16 23
+      6 10 15 21 6 10 15 21 6 10 15 21 6 10 15 21))
+
+  ;; Produce a string of count zero bytes.
+  (def- zero-bytes ((count i64) (acc (list str))) -> str
+    (if (fx<= count 0)
+      (bytes-concat acc)
+      (zero-bytes (fx- count 1) (cons (bytes-byte 0) acc))))
+
+  ;; Pad input bytes per RFC 1321 (0x80 + zeros to 56 mod 64 + 64-bit LE bit length).
+  (def- md5-pad ((msg str)) -> str
+    (let* ((n (len msg))
+           (rem (fxmod (fx+ n 1) 64))
+           (pad-zeros (if (fx<= rem 56) (fx- 56 rem) (fx- 120 rem)))
+           (bit-lo (u32 (fxshl n 3)))
+           (bit-hi (u32 (fxshr n 29))))
+      (bytes-concat
+        (list msg (bytes-byte 128) (zero-bytes pad-zeros nil)
+              (bytes-u32 bit-lo) (bytes-u32 bit-hi)))))
+
+  ;; Execute the 64 MD5 compression rounds on one 64-byte block at block-off.
+  (def- md5-rounds ((blk str) (off i64) (ktab (vec i64)) (stab (vec i64))
+                    (i i64) (a i64) (b i64) (c i64) (d i64)) -> (tuple i64 i64 i64 i64)
+    (if (fx= i 64)
+      (vec a b c d)
+      (let* ((f (cond
+                  ((fx< i 16) (u32 (fxor (fxand b c) (fxand (fxxor b 4294967295) d))))
+                  ((fx< i 32) (u32 (fxor (fxand d b) (fxand (fxxor d 4294967295) c))))
+                  ((fx< i 48) (u32 (fxxor b (fxxor c d))))
+                  (t (u32 (fxxor c (fxor b (fxxor d 4294967295)))))))
+             (g (cond
+                  ((fx< i 16) i)
+                  ((fx< i 32) (fxmod (fx+ (fx* 5 i) 1) 16))
+                  ((fx< i 48) (fxmod (fx+ (fx* 3 i) 5) 16))
+                  (t (fxmod (fx* 7 i) 16))))
+             (mg (decode-u32-le blk (fx+ off (fx* g 4))))
+             (ki (vec-ref ktab i))
+             (si (vec-ref stab i))
+             (tmp (u32+ a (u32+ f (u32+ ki mg))))
+             (nb (u32+ b (u32-rotl tmp si))))
+        (md5-rounds blk off ktab stab (fx+ i 1) d nb b c))))
+
+  ;; Process all 64-byte blocks of the padded message sequentially.
+  (def- md5-blocks ((padded str) (n i64) (off i64) (ktab (vec i64)) (stab (vec i64))
+                    (a i64) (b i64) (c i64) (d i64)) -> (tuple i64 i64 i64 i64)
+    (if (fx>= off n)
+      (vec a b c d)
+      (let* ((r (md5-rounds padded off ktab stab 0 a b c d))
+             (na (u32+ a (at r 0)))
+             (nb (u32+ b (at r 1)))
+             (nc (u32+ c (at r 2)))
+             (nd (u32+ d (at r 3))))
+        (md5-blocks padded n (fx+ off 64) ktab stab na nb nc nd))))
+
+  ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hex character.
+  (def- hex-nibble ((v i64)) -> str
+    (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+  ;; Convert a byte string to lowercase hexadecimal.
+  (def- bytes-to-hex-loop ((s str) (n i64) (i i64) (acc (list str))) -> str
+    (if (fx= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (bytes-to-hex-loop s n (fx+ i 1)
+          (cons (hex-nibble (fxand b 15)) (cons (hex-nibble (fxshr b 4)) acc))))))
+
+  ;; Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg.
+  (def pg-md5-hex ((msg str)) -> str
+    (let* ((padded (md5-pad msg))
+           (st (md5-blocks padded (len padded) 0 (md5-k-table) (md5-s-table)
+                 1732584193 4023233417 2562383102 271733878))
+           (raw (bytes-concat
+                  (list (bytes-u32 (at st 0)) (bytes-u32 (at st 1))
+                        (bytes-u32 (at st 2)) (bytes-u32 (at st 3))))))
+      (bytes-to-hex-loop raw 16 0 nil)))
+
+  ;; Compute the PostgreSQL MD5 authentication password string: "md5" + md5(md5(pw + user) + salt).
+  (def pg-md5-password ((user str) (password str) (salt str)) -> str
+    (let ((inner (pg-md5-hex (cat password user))))
+      (cat "md5" (pg-md5-hex (cat inner salt)))))
+
+  ;; ============================================================================
+  ;; 5. Frontend and Backend Wire Encoders
+  ;; ============================================================================
+
+  ;; Return t iff s contains a NUL byte (which would truncate or inject C-string wire fields).
+  (def- has-nul ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Return t iff v fits a signed 16-bit wire field.
+  (def- i16-p ((v i64)) -> bool
+    (and (fx>= v -32768) (fx<= v 32767)))
+
+  ;; Return t iff v fits a signed 32-bit wire field.
+  (def- i32-p ((v i64)) -> bool
+    (and (fx>= v -2147483648) (fx<= v 2147483647)))
+
+  ;; Return t iff v fits an unsigned 32-bit wire field (PostgreSQL OIDs).
+  (def- u32-p ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v 4294967295)))
+
+  ;; Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
+  (def- extra-startup-params-ok-p ((ps (list (pair str str))) (has-db bool)) -> bool
+    (if (null ps)
+      t
+      (let ((k (car (car ps)))
+            (v (cdr (car ps))))
+        (cond
+          ((or (fx= (len k) 0) (has-nul k) (has-nul v)) nil)
+          ((equal k "user") nil)
+          ((and has-db (equal k "database")) nil)
+          (t (extra-startup-params-ok-p (cdr ps) has-db))))))
+
+  ;; Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
+  (def- startup-params-size ((ps (list (pair str str))) (acc i64) (limit i64)) -> i64
+    (cond
+      ((fx> acc limit) acc)
+      ((null ps) acc)
+      (t
+       (let* ((kv (car ps))
+              (klen (len (car kv)))
+              (vlen (len (cdr kv))))
+         (if (or (fx> klen limit) (fx> vlen limit))
+           (fx+ limit 1)
+           (startup-params-size (cdr ps) (fx+ (fx+ (fx+ acc klen) vlen) 2) limit))))))
+
+  ;; Encode a list of (key . val) startup parameter pairs as NUL-terminated C-strings.
+  (def- encode-startup-params ((ps (list (pair str str))) (acc (list str))) -> str
+    (if (null ps)
+      (bytes-concat (reverse acc))
+      (let ((kv (car ps)))
+        (encode-startup-params (cdr ps)
+          (cons (bytes-byte 0)
+            (cons (cdr kv)
+              (cons (bytes-byte 0)
+                (cons (car kv) acc))))))))
+
+  ;; Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
+  ;; closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
+  (def pg-encode-startup ((user str) (database str) (params (list (pair str str)))) -> (Result str str)
+    (let ((has-db (fx> (len database) 0)))
+      (cond
+        ((fx= (len user) 0) (Err "protocol: empty Postgres user"))
+        ((or (has-nul user) (has-nul database))
+         (Err "protocol: NUL byte in Postgres user or database"))
+        ((not (extra-startup-params-ok-p params has-db))
+         (Err "protocol: invalid, NUL, or reserved key in Postgres startup parameters"))
+        (t
+         (let* ((base (cons (cons "user" user)
+                        (if has-db (cons (cons "database" database) params) params)))
+                (total (startup-params-size base 9 10000)))
+           (if (fx> total 10000)
+             (Err "limit: Postgres StartupMessage exceeds 10000 bytes")
+             (let ((pbytes (cat (encode-startup-params base nil) (bytes-byte 0))))
+               (Ok (bytes-concat (list (encode-i32-be total) (encode-i32-be 196608) pbytes))))))))))
+
+  ;; Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body, failing closed when the
+  ;; frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
+  (def- encode-tagged-msg ((tag i64) (body str)) -> (Result str str)
+    (let ((blen (len body)))
+      (if (fx> blen 16777212)
+        (Err "limit: Postgres message body exceeds 16 MiB")
+        (Ok (cat (encode-msg-hdr tag (fx+ 4 blen)) body)))))
+
+  ;; Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs.
+  (def- encode-cstr-msg ((tag i64) (s str) (what str)) -> (Result str str)
+    (let ((slen (len s)))
+      (cond
+        ((has-nul s) (Err (cat "protocol: NUL byte in Postgres " what)))
+        ((fx> slen 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t (Ok (cat (encode-msg-hdr tag (fx+ 5 slen)) s (bytes-byte 0)))))))
+
+  ;; Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
+  (def pg-encode-password ((secret str)) -> (Result str str)
+    (encode-cstr-msg 112 secret "password"))
+
+  ;; Encode a PostgreSQL simple Query ('Q') message with NUL-terminated SQL string.
+  (def pg-encode-query ((sql str)) -> (Result str str)
+    (encode-cstr-msg 81 sql "simple-query SQL"))
+
+  ;; Encode a PostgreSQL Terminate ('X') message.
+  (def pg-encode-terminate () -> str
+    (encode-msg-hdr 88 4))
+
+  ;; Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
+  (def pg-encode-copy-fail ((reason str)) -> (Result str str)
+    (encode-cstr-msg 102 reason "CopyFail reason"))
+
+  ;; Encode a backend AuthenticationOk ('R', code=0) message.
+  (def pg-encode-auth-ok () -> str
+    (cat (encode-msg-hdr 82 8) (bytes-u32 0)))
+
+  ;; Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
+  (def pg-encode-auth-cleartext () -> str
+    (cat (encode-msg-hdr 82 8) (encode-i32-be 3)))
+
+  ;; Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
+  (def pg-encode-auth-md5 ((salt str)) -> (Result str str)
+    (if (not (fx= (len salt) 4))
+      (Err "protocol: AuthenticationMD5Password salt must be 4 bytes")
+      (Ok (cat (encode-msg-hdr 82 12) (encode-i32-be 5) salt))))
+
+  ;; Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
+  (def pg-encode-param-status ((name str) (val str)) -> (Result str str)
+    (let ((blen (fx+ (fx+ (len name) (len val)) 2)))
+      (cond
+        ((or (has-nul name) (has-nul val)) (Err "protocol: NUL byte in Postgres ParameterStatus"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t (Ok (cat (encode-msg-hdr 83 (fx+ 4 blen)) name (bytes-byte 0) val (bytes-byte 0)))))))
+
+  ;; Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
+  (def pg-encode-backend-key ((pid i64) (secret i64)) -> (Result str str)
+    (if (and (i32-p pid) (i32-p secret))
+      (Ok (cat (encode-msg-hdr 75 12) (encode-i32-be pid) (encode-i32-be secret)))
+      (Err "protocol: BackendKeyData pid/secret outside signed 32-bit range")))
+
+  ;; Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
+  (def pg-encode-ready ((status i64)) -> (Result str str)
+    (if (or (fx= status 73) (fx= status 84) (fx= status 69))
+      (Ok (sub (bytes-u64 (fxor 90 (fxor (fxshl 5 32) (fxshl status 40)))) 0 6))
+      (Err "protocol: ReadyForQuery status must be I, T, or E")))
+
+  ;; Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols).
+  (def- col-descs-measure ((cols (list PgColDesc)) (cnt i64) (blen i64)) -> (pair i64 i64)
+    (cond
+      ((fx> cnt 4096) (cons -2 0))
+      ((null cols) (cons cnt blen))
+      (t
+       (let ((c (car cols)))
+         (if (and (not (has-nul (pgcoldesc-name c)))
+                  (u32-p (pgcoldesc-table-oid c))
+                  (i16-p (pgcoldesc-attr-num c))
+                  (u32-p (pgcoldesc-type-oid c))
+                  (i16-p (pgcoldesc-type-size c))
+                  (i32-p (pgcoldesc-type-mod c))
+                  (i16-p (pgcoldesc-fmt-code c)))
+           (let ((nlen (len (pgcoldesc-name c))))
+             (col-descs-measure (cdr cols) (fx+ cnt 1)
+               (if (or (fx> blen 16777212) (fx> nlen 16777212)) 16777213 (fx+ blen (fx+ nlen 19)))))
+           (cons -1 0))))))
+
+  ;; Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
+  (def- push-col-descs ((cols (list PgColDesc)) (acc (list str))) -> (list str)
+    (if (null cols)
+      acc
+      (let* ((c (car cols))
+             (toid (pgcoldesc-table-oid c))
+             (anum (pgcoldesc-attr-num c))
+             (tyoid (pgcoldesc-type-oid c))
+             (tsize (pgcoldesc-type-size c))
+             (tmod (pgcoldesc-type-mod c))
+             (fcode (pgcoldesc-fmt-code c))
+             (nul-b (bytes-byte 0)))
+        (push-col-descs (cdr cols)
+          (cons (encode-i16-be fcode)
+            (cons (encode-i32-be tmod)
+              (cons (encode-i16-be tsize)
+                (cons (encode-i32-be tyoid)
+                  (cons (encode-i16-be anum)
+                    (cons (encode-i32-be toid)
+                      (cons nul-b
+                        (cons (pgcoldesc-name c) acc))))))))))))
+
+  ;; Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy.
+  (def pg-encode-row-desc ((cols (list PgColDesc))) -> (Result str str)
+    (let* ((m (col-descs-measure cols 0 2))
+           (cnt (car m))
+           (blen (cdr m)))
+      (cond
+        ((fx= cnt -2) (Err "limit: RowDescription exceeds 4096 columns"))
+        ((fx= cnt -1) (Err "protocol: invalid RowDescription column descriptor"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t
+         (Ok (bytes-concat
+               (reverse
+                 (push-col-descs cols
+                   (cons (encode-i16-be cnt) (list (encode-msg-hdr 84 (fx+ 4 blen))))))))))))
+
+  ;; Count DataRow fields and compute total body byte length in one pass.
+  (def- data-row-measure ((fields (list (? str))) (cnt i64) (blen i64)) -> (pair i64 i64)
+    (cond
+      ((fx> cnt 4096) (cons -2 0))
+      ((null fields) (cons cnt blen))
+      (t
+       (let* ((f (car fields))
+              (flen (if (null f) 0 (len f))))
+         (data-row-measure (cdr fields) (fx+ cnt 1)
+           (if (or (fx> blen 16777212) (fx> flen 16777212)) 16777213 (fx+ blen (fx+ 4 flen))))))))
+
+  ;; Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
+  (def- push-row-fields ((fields (list (? str))) (acc (list str))) -> (list str)
+    (if (null fields)
+      acc
+      (let ((f (car fields)))
+        (if (null f)
+          (push-row-fields (cdr fields) (cons (bytes-u32 4294967295) acc))
+          (push-row-fields (cdr fields) (cons f (cons (encode-i32-be (len f)) acc)))))))
+
+  ;; Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
+  (def pg-encode-data-row ((fields (list (? str)))) -> (Result str str)
+    (let* ((m (data-row-measure fields 0 2))
+           (cnt (car m))
+           (blen (cdr m)))
+      (cond
+        ((fx= cnt -2) (Err "limit: DataRow exceeds 4096 fields"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t
+         (Ok (bytes-concat
+               (reverse
+                 (push-row-fields fields
+                   (cons (encode-i16-be cnt) (list (encode-msg-hdr 68 (fx+ 4 blen))))))))))))
+
+  ;; Encode a backend CommandComplete ('C') message.
+  (def pg-encode-cmd-complete ((tag str)) -> (Result str str)
+    (encode-cstr-msg 67 tag "CommandComplete tag"))
+
+  ;; Return t iff every error field has a non-zero code byte and a NUL-free value.
+  (def- err-fields-ok-p ((fields (list (pair i64 str)))) -> bool
+    (cond
+      ((null fields) t)
+      ((or (fx< (car (car fields)) 1) (fx> (car (car fields)) 255) (has-nul (cdr (car fields)))) nil)
+      (t (err-fields-ok-p (cdr fields)))))
+
+  ;; Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit.
+  (def- err-fields-body-size ((fields (list (pair i64 str))) (acc i64) (limit i64)) -> i64
+    (cond
+      ((fx> acc limit) acc)
+      ((null fields) acc)
+      (t
+       (let ((vlen (len (cdr (car fields)))))
+         (if (fx> vlen limit)
+           (fx+ limit 1)
+           (err-fields-body-size (cdr fields) (fx+ (fx+ acc 2) vlen) limit))))))
+
+  ;; Encode error/notice field pairs followed by a terminating NUL byte.
+  (def- encode-err-fields ((fields (list (pair i64 str))) (acc (list str))) -> str
+    (if (null fields)
+      (bytes-concat (reverse (cons (bytes-byte 0) acc)))
+      (let ((kv (car fields)))
+        (encode-err-fields (cdr fields)
+          (cons (bytes-byte 0) (cons (cdr kv) (cons (bytes-byte (car kv)) acc)))))))
+
+  ;; Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
+  (def pg-encode-error ((fields (list (pair i64 str)))) -> (Result str str)
+    (cond
+      ((fx> (len fields) 256) (Err "limit: ErrorResponse exceeds 256 fields"))
+      ((not (err-fields-ok-p fields)) (Err "protocol: invalid ErrorResponse field code or NUL in text"))
+      ((fx> (err-fields-body-size fields 1 16777212) 16777212)
+       (Err "limit: Postgres message body exceeds 16 MiB"))
+      (t (encode-tagged-msg 69 (encode-err-fields fields nil)))))
+
+  ;; ============================================================================
+  ;; 6. Strict Bounded Backend Wire Decoder
+  ;; ============================================================================
+
+  ;; Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+  (defmacro let-ok (bnds &rest body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  (if (null (cdr body)) (car body) (cons 'progn body))
+                  (let ((v (car (car bs)))
+                        (expr (car (cdr (car bs)))))
+                    (list 'match expr
+                      (list (list 'Err '__e) (list 'Err '__e))
+                      (list (list 'Ok v) (self self (cdr bs)))))))))
+      (go go bnds)))
+
+  ;; Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+  (defmacro decode-pg-counted (blen buf bstart bend label dec-fn ctor)
+    (list 'if (list 'fx< blen 2)
+      (list 'Err (cat "protocol: truncated " label " header"))
+      (list 'let (list (list 'ncols (list 'decode-i16-be buf bstart)))
+        (list 'if (list 'or '(fx< ncols 0) '(fx> ncols 4096))
+          (list 'Err (cat "limit: " label " column count out of bounds"))
+          (list 'let-ok (list (list 'items (list dec-fn buf (list 'fx+ bstart 2) bend 'ncols 'nil)))
+            (list 'Ok (list ctor 'items)))))))
+
+  ;; Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+  (defmacro pg-conn-rpc (conn req-ctor req-args reply-ctor timeout-val)
+    (list 'progn
+      (list 'drain-pg-replies)
+      (list 'let (list (list 'actor (list 'pgconn-actor conn))
+                       (list 'ref (list 'fresh-ref))
+                       (list 'wait (list 'reply-wait-ms conn)))
+        (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
+        (list 'recv-match
+          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+          (list '(:after wait) timeout-val)))))
+
+  ;; Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
+  (def- read-cstr ((buf str) (pos i64) (end i64)) -> (Result (pair str i64) str)
+    (if (fx>= pos end)
+      (Err "protocol: missing NUL terminator in Postgres string")
+      (let ((nul (bytes-find-byte buf pos 0)))
+        (if (or (fx< nul 0) (fx>= nul end))
+          (Err "protocol: unterminated C-string in Postgres message")
+          (Ok (cons (sub buf pos nul) (fx+ nul 1)))))))
+
+  ;; Decode rem column descriptors from a RowDescription body that must end exactly at end.
+  (def- decode-row-desc-cols ((buf str) (pos i64) (end i64) (rem i64) (acc (list PgColDesc)))
+      -> (Result (list PgColDesc) str)
+    (cond
+      ((fx= rem 0)
+       (if (fx= pos end) (Ok (reverse acc)) (Err "protocol: trailing bytes in RowDescription")))
+      ((fx>= pos end) (Err "protocol: missing NUL terminator in Postgres string"))
+      (t
+       (let ((nul (bytes-find-byte buf pos 0)))
+         (if (or (fx< nul 0) (fx>= nul end))
+           (Err "protocol: unterminated C-string in Postgres message")
+           (let ((p (fx+ nul 1)))
+             (if (fx> (fx+ p 18) end)
+               (Err "protocol: truncated RowDescription column metadata")
+               (let ((col (make-pgcoldesc
+                            (sub buf pos nul)
+                            (decode-u32-be buf p)
+                            (decode-i16-be buf (fx+ p 4))
+                            (decode-u32-be buf (fx+ p 6))
+                            (decode-i16-be buf (fx+ p 10))
+                            (decode-i32-be buf (fx+ p 12))
+                            (decode-i16-be buf (fx+ p 16)))))
+                 (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1) (cons col acc))))))))))
+
+  ;; Decode rem column values from a DataRow body that must end exactly at end.
+  (def- decode-data-row-fields ((buf str) (pos i64) (end i64) (rem i64) (acc (list (? str)))) -> (Result (list (? str)) str)
+    (cond
+      ((fx= rem 0)
+       (if (fx= pos end) (Ok (reverse acc)) (Err "protocol: trailing bytes in DataRow")))
+      ((fx> (fx+ pos 4) end)
+       (Err "protocol: truncated DataRow column length"))
+      (t
+       (let ((flen (decode-i32-be buf pos))
+             (vstart (fx+ pos 4)))
+         (cond
+           ((fx= flen -1)
+            (decode-data-row-fields buf vstart end (fx- rem 1) (cons nil acc)))
+           ((fx< flen -1)
+            (Err "protocol: invalid negative DataRow field length"))
+           ((fx> flen (fx- end vstart))
+            (Err "protocol: DataRow field length exceeds message body"))
+           (t
+            (decode-data-row-fields buf (fx+ vstart flen) end (fx- rem 1)
+              (cons (sub buf vstart (fx+ vstart flen)) acc))))))))
+
+  ;; Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body.
+  (def- decode-err-fields ((buf str) (pos i64) (end i64) (count i64) (acc (list (pair i64 str))))
+      -> (Result (list (pair i64 str)) str)
+    (if (fx>= pos end)
+      (Err "protocol: ErrorResponse missing terminating NUL byte")
+      (let ((code (byte buf pos)))
+        (cond
+          ((fx= code 0)
+           (if (fx= (fx+ pos 1) end)
+             (Ok (reverse acc))
+             (Err "protocol: trailing bytes in ErrorResponse")))
+          ((fx>= count 256)
+           (Err "limit: ErrorResponse exceeds 256 fields"))
+          (t
+           (let-ok ((sp (read-cstr buf (fx+ pos 1) end)))
+             (decode-err-fields buf (cdr sp) end (fx+ count 1) (cons (cons code (car sp)) acc))))))))
+
+  ;; Decode a framed backend message body given its tag byte and body bounds [bstart, bend), requiring
+  ;; every known message to consume its body exactly.
+  (def- decode-pg-body ((tag i64) (buf str) (bstart i64) (bend i64)) -> (Result PgMsg str)
+    (let ((blen (fx- bend bstart)))
+      (cond
+        ;; 'R' Authentication
+        ((fx= tag 82)
+         (if (fx< blen 4)
+           (Err "protocol: truncated Authentication message")
+           (let ((code (decode-i32-be buf bstart)))
+             (cond
+               ((fx= code 0)
+                (if (fx= blen 4) (Ok (PgAuthOk)) (Err "protocol: AuthenticationOk must be 4 bytes")))
+               ((fx= code 3)
+                (if (fx= blen 4)
+                  (Ok (PgAuthCleartext))
+                  (Err "protocol: AuthenticationCleartextPassword must be 4 bytes")))
+               ((fx= code 5)
+                (if (not (fx= blen 8))
+                  (Err "protocol: AuthenticationMD5Password requires 4-byte salt")
+                  (Ok (PgAuthMD5 (sub buf (fx+ bstart 4) bend)))))
+               (t (Ok (PgAuthUnsupported code)))))))
+        ;; 'S' ParameterStatus
+        ((fx= tag 83)
+         (let-ok ((np (read-cstr buf bstart bend))
+                  (vp (read-cstr buf (cdr np) bend)))
+           (if (fx= (cdr vp) bend)
+             (Ok (PgParamStatus (car np) (car vp)))
+             (Err "protocol: trailing bytes in ParameterStatus"))))
+        ;; 'K' BackendKeyData
+        ((fx= tag 75)
+         (if (not (fx= blen 8))
+           (Err "protocol: BackendKeyData must be 8 bytes")
+           (Ok (PgBackendKey (decode-i32-be buf bstart) (decode-i32-be buf (fx+ bstart 4))))))
+        ;; 'Z' ReadyForQuery
+        ((fx= tag 90)
+         (if (not (fx= blen 1))
+           (Err "protocol: ReadyForQuery must be 1 byte")
+           (let ((st (byte buf bstart)))
+             (if (or (fx= st 73) (fx= st 84) (fx= st 69))
+               (Ok (PgReadyForQuery st))
+               (Err "protocol: invalid ReadyForQuery transaction status")))))
+        ;; 'T' RowDescription
+        ((fx= tag 84) (decode-pg-counted blen buf bstart bend "RowDescription" decode-row-desc-cols PgRowDesc))
+        ;; 'D' DataRow
+        ((fx= tag 68) (decode-pg-counted blen buf bstart bend "DataRow" decode-data-row-fields PgDataRow))
+        ;; 'C' CommandComplete
+        ((fx= tag 67)
+         (if (fx>= bstart bend)
+           (Err "protocol: missing NUL terminator in Postgres string")
+           (let ((nul (bytes-find-byte buf bstart 0)))
+             (cond
+               ((or (fx< nul 0) (fx>= nul bend))
+                (Err "protocol: unterminated C-string in Postgres message"))
+               ((fx= (fx+ nul 1) bend) (Ok (PgCmdComplete (sub buf bstart nul))))
+               (t (Err "protocol: trailing bytes in CommandComplete"))))))
+        ;; 'I' EmptyQueryResponse
+        ((fx= tag 73)
+         (if (fx= blen 0) (Ok (PgEmptyQuery)) (Err "protocol: EmptyQueryResponse must be empty")))
+        ;; 'E' ErrorResponse
+        ((fx= tag 69)
+         (let-ok ((fs (decode-err-fields buf bstart bend 0 nil))) (Ok (PgErrorResp fs))))
+        ;; 'N' NoticeResponse
+        ((fx= tag 78)
+         (let-ok ((fs (decode-err-fields buf bstart bend 0 nil))) (Ok (PgNoticeResp fs))))
+        (t (Ok (PgUnknown tag (sub buf bstart bend)))))))
+
+  ;; Decode one PostgreSQL backend wire frame starting at pos, enforcing the 16 MiB message bound.
+  ;; Bounds are written as `pos > n - k` so an extreme pos can never wrap the 61-bit fixnum sum.
+  (def pg-decode-msg-at ((buf str) (pos i64)) -> (Result (pair PgMsg i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((fx< pos 0) (Err "protocol: negative decode offset"))
+        ((fx> pos (fx- n 5)) (Err "incomplete: awaiting 5-byte Postgres header"))
+        (t
+         (let ((tag (byte buf pos))
+               (mlen (decode-i32-be buf (fx+ pos 1))))
+           (cond
+             ((fx< mlen 4) (Err "limit: Postgres message length < 4"))
+             ((fx> mlen 16777216) (Err "limit: Postgres message length exceeds 16 MiB"))
+             ((fx> mlen (fx- n (fx+ pos 1)))
+              (Err "incomplete: awaiting Postgres message payload"))
+             (t
+              (let ((bstart (fx+ pos 5))
+                    (bend (fx+ (fx+ pos 1) mlen)))
+                (let-ok ((msg (decode-pg-body tag buf bstart bend)))
+                  (Ok (cons msg bend)))))))))))
+
+  ;; Decode a single PostgreSQL backend wire message starting at offset 0.
+  (def pg-decode-msg ((buf str)) -> (Result PgMsg str)
+    (let-ok ((p (pg-decode-msg-at buf 0))) (Ok (car p))))
+
+  ;; Find the first field value matching byte code in an ErrorResponse field list.
+  (def- find-err-field ((fields (list (pair i64 str))) (code i64)) -> (? str)
+    (if (null fields)
+      nil
+      (let ((kv (car fields)))
+        (if (fx= (car kv) code) (cdr kv) (find-err-field (cdr fields) code)))))
+
+  ;; Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+  ;; to the non-localized 'V' severity field when localized 'S' is absent.
+  (def pg-error-message ((fields (list (pair i64 str)))) -> str
+    (let* ((sev-s (find-err-field fields 83))
+           (sev (if (null sev-s) (find-err-field fields 86) sev-s))
+           (sqlstate (find-err-field fields 67))
+           (msg (find-err-field fields 77)))
+      (cat (if (null sev) "ERROR" sev)
+           (if (null sqlstate) "" (cat " [" sqlstate "]"))
+           ": "
+           (if (null msg) "unknown Postgres error" msg))))
+
+  ;; ============================================================================
+  ;; 7. Buffered TCP I/O, Startup Handshake, and Connection Actor
+  ;; ============================================================================
+
+  ;; Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+  ;; before each request, so a late reply to a timed-out request can never match a later one.
+  (def- fresh-ref () -> i64 !io
+    (sys-time-ns))
+
+  ;; Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
+  (def- err-incomplete-p ((err str)) -> bool
+    (string-eq-at err 0 "incomplete:"))
+
+  ;; Monotonic deadline in nanoseconds timeout-ms from now.
+  (def- deadline-after ((timeout-ms i64)) -> i64 !io
+    (fx+ (sys-time-ns) (fx* timeout-ms 1000000)))
+
+  ;; Milliseconds left before deadline (rounded up), or 0 once it has passed.
+  (def- remaining-ms ((deadline i64)) -> i64 !io
+    (let ((left (fx- deadline (sys-time-ns))))
+      (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1))))
+
+  ;; Write all bytes of data to fd before deadline.
+  (def- tcp-write-all ((fd i64) (data str) (deadline i64)) -> bool !io
+    (let ((tmo (remaining-ms deadline)))
+      (if (fx<= tmo 0)
+        nil
+        (let ((w (net/acr-tcp-write-opt fd data tmo)))
+          (and (not (null w)) (fx= w (len data)))))))
+
+  ;; Encode a fallible frontend message and write it before deadline, returning nil on any failure.
+  (def- write-msg ((fd i64) (msg (Result str str)) (deadline i64)) -> bool !io
+    (match msg
+      ((Err _) nil)
+      ((Ok wire) (tcp-write-all fd wire deadline))))
+
+  ;; Join a newest-first chunk list into one buffer with a single copy.
+  (def- join-chunks ((chunks (list str))) -> str
+    (if (null (cdr chunks))
+      (car chunks)
+      (bytes-concat (reverse chunks))))
+
+  ;; Total bytes buf must reach before its leading frame can decode: the 5-byte header, then the exact
+  ;; frame size the header declares.
+  (def- pg-need ((buf str)) -> i64
+    (let ((n (len buf)))
+      (if (fx< n 5)
+        5
+        (let ((mlen (decode-i32-be buf 1)))
+          (if (or (fx< mlen 4) (fx> mlen 16777216)) (fx+ n 1) (fx+ 1 mlen))))))
+
+  ;; Accumulate socket chunks without re-copying until total reaches need, then join once and decode.
+  (def- pg-fill ((fd i64) (chunks (list str)) (total i64) (need i64) (deadline i64))
+      -> (Result (pair PgMsg (pair str i64)) str) !io
+    (if (fx>= total need)
+      (read-one-pg-msg fd (cons (join-chunks chunks) 0) deadline)
+      (let ((tmo (remaining-ms deadline)))
+        (if (fx<= tmo 0)
+          (Err "io: Postgres request deadline exceeded")
+          (let ((chunk (net/acr-tcp-read-opt fd 65536 tmo)))
+            (cond
+              ((null chunk) (Err "io: TCP read timeout or error"))
+              ((fx= (len chunk) 0) (Err "io: unexpected EOF from Postgres server"))
+              (t (pg-fill fd (cons chunk chunks) (fx+ total (len chunk)) need deadline))))))))
+
+  ;; Read one complete PostgreSQL backend message at cursor cur (buffer . offset). Buffered messages
+  ;; decode in place without copying; otherwise the unread tail is compacted once and more is read.
+  (def- read-one-pg-msg ((fd i64) (cur (pair str i64)) (deadline i64)) -> (Result (pair PgMsg (pair str i64)) str) !io
+    (let ((buf (car cur))
+          (pos (cdr cur)))
+      (match (pg-decode-msg-at buf pos)
+        ((Ok p) (Ok (cons (car p) (cons buf (cdr p)))))
+        ((Err e)
+         (if (err-incomplete-p e)
+           (let ((rest (if (fx= pos 0) buf (sub buf pos (len buf)))))
+             (pg-fill fd (list rest) (len rest) (pg-need rest) deadline))
+           (Err e))))))
+
+  ;; Compact a cursor to its unread tail, copying at most once per request.
+  (def- cur-rest ((cur (pair str i64))) -> str
+    (let ((buf (car cur))
+          (pos (cdr cur)))
+      (cond
+        ((fx= pos 0) buf)
+        ((fx>= pos (len buf)) "")
+        (t (sub buf pos (len buf))))))
+
+  ;; Drive the PostgreSQL v3.0 startup and authentication loop until ReadyForQuery. auth-st is 0 before
+  ;; any challenge, 1 after answering the single permitted challenge, and 2 after AuthenticationOk;
+  ;; ReadyForQuery, ParameterStatus, and BackendKeyData are accepted only once authenticated, and the
+  ;; loop fails closed after PG-MAX-STARTUP-MSGS messages.
+  (def- pg-startup-loop ((fd i64) (cur (pair str i64)) (user str) (password str) (deadline i64)
+                         (bpid i64) (bsec i64) (params (list (pair str str))) (steps i64) (auth-st i64))
+      -> (Result PgStartupState str) !io
+    (match (if (fx>= steps 4096) (Err "limit: Postgres startup exceeded 4096 messages") (read-one-pg-msg fd cur deadline))
+      ((Err e) (Err e))
+      ((Ok p)
+       (let ((msg (car p))
+             (nbuf (cdr p))
+             (next (fx+ steps 1)))
+         (match msg
+           ((PgAuthOk)
+            (if (fx= auth-st 2)
+              (Err "protocol: duplicate AuthenticationOk")
+              (pg-startup-loop fd nbuf user password deadline bpid bsec params next 2)))
+           ((PgAuthCleartext)
+            (cond
+              ((not (fx= auth-st 0)) (Err "auth: repeated or post-authentication challenge rejected"))
+              ((not (write-msg fd (pg-encode-password password) deadline))
+               (Err "io: failed sending cleartext PasswordMessage"))
+              (t (pg-startup-loop fd nbuf user password deadline bpid bsec params next 1))))
+           ((PgAuthMD5 salt)
+            (cond
+              ((not (fx= auth-st 0)) (Err "auth: repeated or post-authentication challenge rejected"))
+              ((not (write-msg fd (pg-encode-password (pg-md5-password user password salt)) deadline))
+               (Err "io: failed sending MD5 PasswordMessage"))
+              (t (pg-startup-loop fd nbuf user password deadline bpid bsec params next 1))))
+           ((PgAuthUnsupported code)
+            (Err (cat "auth: unsupported Postgres auth method " (str code))))
+           ((PgParamStatus k v)
+            (if (fx= auth-st 2)
+              (pg-startup-loop fd nbuf user password deadline bpid bsec (cons (cons k v) params) next auth-st)
+              (Err "protocol: ParameterStatus before AuthenticationOk")))
+           ((PgBackendKey pid sec)
+            (if (fx= auth-st 2)
+              (pg-startup-loop fd nbuf user password deadline pid sec params next auth-st)
+              (Err "protocol: BackendKeyData before AuthenticationOk")))
+           ((PgErrorResp fs)
+            (Err (pg-error-message fs)))
+           ((PgNoticeResp _)
+            (pg-startup-loop fd nbuf user password deadline bpid bsec params next auth-st))
+           ((PgReadyForQuery _)
+            (if (fx= auth-st 2)
+              (Ok (make-pgstartupstate bpid bsec (reverse params) (cur-rest nbuf)))
+              (Err "auth: ReadyForQuery before AuthenticationOk")))
+           ((PgUnknown utag _)
+            (if (fx= utag 118)
+              (pg-startup-loop fd nbuf user password deadline bpid bsec params next auth-st)
+              (Err "protocol: unexpected backend message during Postgres startup")))
+           (_ (Err "protocol: unexpected backend message during Postgres startup")))))))
+
+  ;; Sum the payload bytes of one DataRow (SQL NULL counts as 0) plus 16 bytes per-field overhead.
+  (def- row-bytes ((fs (list (? str))) (acc i64)) -> i64
+    (if (null fs)
+      acc
+      (let ((f (car fs)))
+        (row-bytes (cdr fs) (fx+ acc (fx+ 16 (if (null f) 0 (len f))))))))
+
+  ;; Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
+  ;; Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
+  ;; Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+  ;; PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+  ;; CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
+  (def- pg-query-loop ((fd i64) (cur (pair str i64)) (deadline i64)
+                       (cols (list PgColDesc)) (has-rd bool) (ncols i64)
+                       (rows (list (list (? str)))) (nrows i64) (nbytes i64)
+                       (tag str) (err-msg (? str)) (steps i64) (copy-failed bool))
+      -> (Result (pair (Result PgQueryResult str) (pair str i64)) str) !io
+    (match (if (fx>= steps 65536)
+             (Err "limit: Postgres query exceeded 65536 non-DataRow messages")
+             (read-one-pg-msg fd cur deadline))
+      ((Err e)
+       (if (null err-msg) (Err e) (Err (cat err-msg " (connection lost: " e ")"))))
+      ((Ok p)
+       (let ((msg (car p))
+             (nbuf (cdr p))
+             (next (fx+ steps 1)))
+         (match msg
+           ((PgRowDesc cs)
+            (pg-query-loop fd nbuf deadline cs t (len cs) rows nrows nbytes tag err-msg next copy-failed))
+           ((PgDataRow fs)
+            (let ((nb (row-bytes fs nbytes)))
+              (cond
+                ((or (not has-rd) (not (fx= (len fs) ncols)))
+                 (Err "protocol: DataRow column count does not match RowDescription"))
+                ((fx>= nrows 100000) (Err "limit: Postgres query result exceeded 100000 rows"))
+                ((fx> nb 67108864) (Err "limit: Postgres query result exceeded 64 MiB"))
+                (t (pg-query-loop fd nbuf deadline cols has-rd ncols (cons fs rows) (fx+ nrows 1) nb tag err-msg steps copy-failed)))))
+           ((PgCmdComplete ctag)
+            (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes ctag err-msg next copy-failed))
+           ((PgEmptyQuery)
+            (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes "" err-msg next copy-failed))
+           ((PgErrorResp fs)
+            (let ((first-err (if (null err-msg) (pg-error-message fs) err-msg)))
+              (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes tag first-err next copy-failed)))
+           ((PgReadyForQuery _)
+            (if (not (null err-msg))
+              (Ok (cons (Err err-msg) nbuf))
+              (Ok (cons (Ok (make-pgqueryresult cols (reverse rows) tag)) nbuf))))
+           ((PgUnknown utag _)
+            (cond
+              ((or (fx= utag 71) (fx= utag 87))
+               (cond
+                 (copy-failed (Err "protocol: repeated CopyInResponse after CopyFail"))
+                 ((write-msg fd (pg-encode-copy-fail "COPY is not supported by acr_pg") deadline)
+                  (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next t))
+                 (t (Err "io: failed sending CopyFail"))))
+              ((fx= utag 72)
+               (Err "protocol: COPY TO STDOUT (CopyOutResponse) is not supported by acr_pg"))
+              ((or (fx= utag 100) (fx= utag 99))
+               (Err "protocol: unexpected CopyData/CopyDone outside COPY"))
+              (t (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next copy-failed))))
+           (_ (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next copy-failed)))))))
+
+  ;; Tail-recursive Wave-T9A connection actor serializing PostgreSQL queries and socket lifetime.
+  ;; Each query runs against one monotonic deadline of timeout-ms covering its write and all reads.
+  (def- pg-conn-loop ((fd i64) (buf str) (timeout-ms i64) (closed bool)) -> sym (!io !actors)
+    (progn
+      (recv-match
+        ((PgReqQuery reply ref sql)
+         (if closed
+           (progn
+             (send reply (PgQueryReply ref (Err "io: Postgres connection closed")))
+             (pg-conn-loop fd buf timeout-ms t))
+           (match (pg-encode-query sql)
+             ((Err e)
+              (send reply (PgQueryReply ref (Err e)))
+              (pg-conn-loop fd buf timeout-ms nil))
+             ((Ok wbytes)
+              (let ((deadline (deadline-after timeout-ms)))
+                (if (not (tcp-write-all fd wbytes deadline))
+                  (progn
+                    (net/acr-tcp-close fd)
+                    (send reply (PgQueryReply ref (Err "io: failed writing Query message")))
+                    (pg-conn-loop fd "" timeout-ms t))
+                  (match (pg-query-loop fd (cons buf 0) deadline nil nil 0 nil 0 0 "" nil 0 nil)
+                    ((Ok p)
+                     (send reply (PgQueryReply ref (car p)))
+                     (pg-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
+                    ((Err e)
+                     (net/acr-tcp-close fd)
+                     (send reply (PgQueryReply ref (Err e)))
+                     (pg-conn-loop fd "" timeout-ms t)))))))))
+        ((PgReqClose reply ref)
+         (if (not closed)
+           (progn
+             (tcp-write-all fd (pg-encode-terminate) (deadline-after timeout-ms))
+             (net/acr-tcp-close fd))
+           nil)
+         (send reply (PgCloseReply ref t))
+         'closed))))
+
+  ;; Return t iff res is an Err.
+  (def- is-err-p ((res (Result str str))) -> bool
+    (match res
+      ((Err _) t)
+      ((Ok _) nil)))
+
+  ;; ============================================================================
+  ;; 8. Public PostgreSQL Client API
+  ;; ============================================================================
+
+  ;; Connect to a PostgreSQL v3.0 server, complete authentication, and spawn a connection actor.
+  ;; timeout-ms (1..PG-MAX-TIMEOUT-MS) bounds the whole handshake and later each query end to end.
+  (def pg-connect ((host str) (port i64) (user str) (password str) (database str) (timeout-ms i64)) -> (Result PgConn str) (!io !actors)
+    (let ((startup (pg-encode-startup user database nil)))
+      (cond
+        ((or (fx< timeout-ms 1) (fx> timeout-ms 3600000))
+         (Err "io: Postgres timeout-ms must be in 1..3600000"))
+        ((has-nul password) (Err "protocol: NUL byte in Postgres password"))
+        ((is-err-p startup)
+         (match startup
+           ((Err e) (Err e))
+           ((Ok _) (Err "protocol: invalid StartupMessage"))))
+        (t
+         (let* ((deadline (deadline-after timeout-ms))
+                (fd (net/acr-tcp-connect-opt host port timeout-ms)))
+           (cond
+             ((null fd) (Err "io: failed to connect to Postgres server"))
+             ((not (write-msg fd startup deadline))
+              (progn
+                (net/acr-tcp-close fd)
+                (Err "io: failed sending Postgres StartupMessage")))
+             (t
+              (match (pg-startup-loop fd (cons "" 0) user password deadline 0 0 nil 0 0)
+                ((Err e)
+                 (net/acr-tcp-close fd)
+                 (Err e))
+                ((Ok st)
+                 (let ((actor (spawn (lambda ()
+                                       (pg-conn-loop fd (pgstartupstate-buf st) timeout-ms nil))
+                                nil)))
+                   (Ok (make-pgconn actor
+                         (pgstartupstate-pid st)
+                         (pgstartupstate-secret st)
+                         (pgstartupstate-params st)
+                         timeout-ms))))))))))))
+
+  ;; Caller-side reply wait: the actor's own request deadline plus queueing and scheduling slack.
+  (def- reply-wait-ms ((conn PgConn)) -> i64
+    (fx+ (fx* 2 (pgconn-timeout-ms conn)) 1000))
+
+  ;; Discard stale connection replies left by earlier timed-out requests of this (synchronous) caller.
+  (def- drain-pg-replies () -> bool !actors
+    (let ((got (recv-match
+                 ((PgQueryReply _ _) t)
+                 ((PgCloseReply _ _) t)
+                 ((:after 0) nil))))
+      (if got (drain-pg-replies) t)))
+
+  ;; Execute a simple SQL query on conn and return (Ok PgQueryResult) or (Err message).
+  (def pg-query ((conn PgConn) (sql str)) -> (Result PgQueryResult str) (!io !actors)
+    (cond
+      ((has-nul sql) (Err "protocol: NUL byte in Postgres simple-query SQL"))
+      ((fx> (len sql) 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
+      (t (pg-conn-rpc conn PgReqQuery (sql) PgQueryReply (Err "io: pg-query actor reply timeout")))))
+
+  ;; Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
+  (def pg-close ((conn PgConn)) -> bool (!io !actors)
+    (pg-conn-rpc conn PgReqClose () PgCloseReply nil)))

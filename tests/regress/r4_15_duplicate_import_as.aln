@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+(module m (export f) (def f () 1))
+(import m :as one :as two)
+;; Exercise the regression through the normal executable entry point.
+(def main () 42)

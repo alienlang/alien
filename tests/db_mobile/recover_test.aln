@@ -1,0 +1,500 @@
+;;; Pure tests for lib/db_mobile/recover.aln (open-select, directory inspection, unlisted higher-log scanning incl.
+;;; damaged/mismatched headers & >16 MiB cap, segment + available-StructEntry + search-del exact cut + genesis ADMG
+;;; replica-id & schema verification across migrations, overflow-safe DB-U60-MAX replay, repeated clean opens, and
+;;; 12-log fence / 16-log cap open-end planner). Pure (--caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.recover :as rc)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract RecErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a rc/RecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (rc/rec-err-code e))))
+
+;; Repeat byte ch n times (100% tail-recursive).
+(def- rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Build a string of 2^k copies of pat by repeated doubling (fast 16 MiB buffer builder, 100% tail-recursive).
+(def- pow2-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (pow2-str (cat s s) (fx- k 1))))
+
+;; Unwrap str Result or "".
+(def- ok-str ((r (res/Result str rc/RecErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Unwrap log encoder Result or "".
+(def- ok-lg ((r (res/Result str str))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Unwrap sg/SegErr str Result or "".
+(def- ok-sg ((r (res/Result str sg/SegErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Fixed 32-byte schema fingerprints used across fixtures.
+(def- fp32 ((b i64)) -> str (rep-b b 32 (strbuf-new 32)))
+
+;; Build a complete genesis.adms segment carrying ADMG v1 (mode, cls, hb, replica-id=987654321, init-schema).
+(def- mk-genesis-seg ((mode i64) (cls i64) (hb i64) (sv i64)) -> str
+  (let ((gp (ok-str (rc/genesis-payload-encode (rc/make-genesisparams mode cls hb 987654321 "ADSC-INIT-V1")))))
+    (ok-sg (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32 42) sv 0 0 0 (len gp) 0) gp))))
+
+;; Build a row segment with fingerprint byte fpb, checkpoint-id cid, cut-lsn cut, schema-version sv, payload p.
+(def- mk-row-seg ((fpb i64) (cid i64) (cut i64) (sv i64) (p str)) -> str
+  (ok-sg (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 fpb) sv 0 0 cut (len p) cid) p)))
+
+;; Build an owned search, search-del, or vector segment.
+(def- mk-owned-seg ((kind i64) (fpb i64) (sv i64) (oid i64) (dv i64) (cut i64) (cid i64) (p str)) -> str
+  (ok-sg (sg/adms-encode (sg/make-segheader kind (fp32 fpb) sv oid dv cut (len p) cid) p)))
+
+;; Build an ADML log with header (seq, salt, first-lsn) plus consecutive frames [first-lsn .. last-lsn].
+(def- append-frames ((salt str) (lsn i64) (last i64) (acc str)) -> str
+  (if (fx> lsn last)
+    acc
+    (let ((fr (ok-lg (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) lsn "payload"))))
+      (if (fx= lsn last) (cat acc fr) (append-frames salt (fx+ lsn 1) last (cat acc fr))))))
+
+;; Encode a log containing frames [first .. last] (empty body when last < first).
+(def- mk-log ((seq i64) (salt str) (first i64) (last i64)) -> str
+  (append-frames salt first last (ok-lg (lg/adml-header-encode seq salt first))))
+
+;; Extract the segment's CRC32C (over bytes [0 .. len-4), matching ADMS trailer).
+(def- seg-crc ((b str)) -> i64 (bytes-crc32c b 0 (fx- (len b) (sg/ADMS-TRAILER-BYTES))))
+
+;; Set one byte at idx in s to val.
+(def- set-b ((s str) (idx i64) (val i64)) -> str
+  (cat (sub s 0 idx) (cat (bytes-byte val) (sub s (fx+ idx 1) (len s)))))
+
+;; Reseal trailing 4-byte CRC32C on a manifest slot or ADMS segment.
+(def- reseal ((b str)) -> str
+  (let* ((n (len b))
+         (crc (bytes-crc32c b 0 (fx- n 4)))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) (sub b 0 (fx- n 4))) crc)))
+    (strbuf-to-str sb)))
+
+;; Group 1: all 12 RecErr codes/messages, u60-to-dec, parse-log-seq, parse-seg-ckpt-id, ADMG v1 genesis payload.
+(def- g-basics () -> bool
+  (let* ((gp (rc/make-genesisparams 2 2 4194304 987654321 "ADSC-V1-SCHEMA"))
+         (gpb (ok-str (rc/genesis-payload-encode gp))))
+    (and (chk "all 12 RecErr codes and constant messages"
+              (and (fx= (rc/rec-err-code (rc/RecBadArg)) 1) (fx= (rc/rec-err-code (rc/RecNoValidSlot)) 2)
+                   (fx= (rc/rec-err-code (rc/RecSlotConflict)) 3) (fx= (rc/rec-err-code (rc/RecCorruptManifest)) 4)
+                   (fx= (rc/rec-err-code (rc/RecMissingFile)) 5) (fx= (rc/rec-err-code (rc/RecManifestCorrupt)) 6)
+                   (fx= (rc/rec-err-code (rc/RecSegmentCorrupt)) 7) (fx= (rc/rec-err-code (rc/RecLogTruncated)) 8)
+                   (fx= (rc/rec-err-code (rc/RecLogCorrupt)) 9) (fx= (rc/rec-err-code (rc/RecOverBudget)) 10)
+                   (fx= (rc/rec-err-code (rc/RecInconsistentManifest)) 11)
+                   (fx= (rc/rec-err-code (rc/RecCheckpointRequired)) 12)
+                   (fx> (len (rc/rec-err-msg (rc/RecManifestCorrupt))) 5)))
+         (chk "u60-to-dec & filename sequence/checkpoint-id parsers (incl. DB-U60-MAX & overflow)"
+              (and (equal (rc/u60-to-dec 0) "0") (equal (rc/u60-to-dec 123456) "123456")
+                   (equal (rc/u60-to-dec (dbt/DB-U60-MAX)) "1152921504606846975")
+                   (fx= (rc/parse-log-seq "log-1.adml") 1)
+                   (fx= (rc/parse-log-seq "log-1152921504606846975.adml") (dbt/DB-U60-MAX))
+                   (fx= (rc/parse-log-seq "log-1152921504606846976.adml") -1)
+                   (fx= (rc/parse-log-seq "log-0.adml") -1)
+                   (fx= (rc/parse-log-seq "log-01.adml") -1)
+                   (fx= (rc/parse-seg-ckpt-id "seg-42-0.adms") 42)
+                   (fx= (rc/parse-seg-ckpt-id "seg-1152921504606846975-0.adms") (dbt/DB-U60-MAX))
+                   (fx= (rc/parse-seg-ckpt-id "seg-1152921504606846976-0.adms") -1)
+                   (fx= (rc/parse-seg-ckpt-id "genesis.adms") -1)))
+         (chk "ADMG v1 genesis payload (creation params, 60-bit replica-id, init-schema) round-trip & rejections"
+              (and (fx= (len gpb) (fx+ (rc/GENESIS-PAYLOAD-HEADER-BYTES) 14))
+                   (match (rc/genesis-payload-decode gpb)
+                     ((res/Err _) nil)
+                     ((res/Ok g2) (and (fx= (rc/genesisparams-dur-mode g2) 2)
+                                       (fx= (rc/genesisparams-dur-class g2) 2)
+                                       (fx= (rc/genesisparams-heap-budget g2) 4194304)
+                                       (fx= (rc/genesisparams-replica-id g2) 987654321)
+                                       (equal (rc/genesisparams-init-schema g2) "ADSC-V1-SCHEMA"))))
+                   (fx= (err-code (rc/genesis-payload-encode (rc/make-genesisparams 2 0 100 1 "s"))) 1)
+                   (fx= (err-code (rc/genesis-payload-encode (rc/make-genesisparams 2 2 0 1 "s"))) 1)
+                   (fx= (err-code (rc/genesis-payload-encode (rc/make-genesisparams 2 2 100 0 "s"))) 1)
+                   (fx= (err-code (rc/genesis-payload-encode (rc/make-genesisparams 2 2 100 1 ""))) 1)
+                   (fx= (err-code (rc/genesis-payload-decode "short")) 7)
+                   (fx= (err-code (rc/genesis-payload-decode (cat "BADG" (sub gpb 4 (len gpb))))) 7)
+                   (fx= (err-code (rc/genesis-payload-decode (set-b gpb 10 1))) 7)
+                   (fx= (err-code (rc/genesis-payload-decode (set-b gpb 32 1))) 7))))))
+
+;; Group 2: open-select (incl. RecCorruptManifest), inspect-dir (dedup + obsolete contents + batch cap),
+;; and check-higher-unlisted-log (damaged/wrong-seq headers, exact-EOF zero-byte frame, bad seq, >16 MiB cap).
+(def- g-select-inspect () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (rb (mk-row-seg 42 5 10 1 "rows"))
+         (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb) (seg-crc gb) 0 0 0))
+         (rs (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb) (seg-crc rb) 10 0 0))
+         (l1 (sg/make-logentry 2 "log-2.adml" "SALT0002" 11 0))
+         (m1 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 2 nil (list gs rs) (list l1)))
+         (m2 (sg/make-manifest 2 2 2 1048576 (fp32 42) 1 10 10 2 nil (list gs rs) (list l1)))
+         (m2b (sg/make-manifest 2 2 2 1048576 (fp32 42) 1 10 11 2 nil (list gs rs) (list l1)))
+         (s1 (ok-sg (sg/admn-encode m1)))
+         (s2 (ok-sg (sg/admn-encode m2)))
+         (s2b (ok-sg (sg/admn-encode m2b)))
+         (s2-sem-bad (reseal (set-b s2 18 1)))
+         (files (list "manifest.0" "manifest.1" "genesis.adms" "seg-5-0.adms" "log-2.adml"
+                      "log-1.adml" "log-1.adml" "seg-3-0.adms" "seg-9-1.adms" "log-7.adml" "log-7.adml" ".created"))
+         (h-empty "")
+         (h-hdr (mk-log 7 "SALT0007" 20 19))
+         (h-torn (cat h-hdr "short-torn-bytes"))
+         (h-valid (mk-log 7 "SALT0007" 20 20))
+         (h-zero-eof (cat h-hdr (ok-lg (lg/adml-frame-encode "SALT0007" 1 20 ""))))
+         (h-bad-magic (cat "XXXX" (sub h-valid 4 (len h-valid))))
+         (h-bad-hcrc (set-b h-valid 32 99))
+         (h-hidden (cat h-hdr (cat "GARBAGE-PREFIX-BYTES!!" (ok-lg (lg/adml-frame-encode "SALT0007" 1 21 "x")))))
+         (h-over16m (cat (pow2-str "A" 24) "X")))
+    (and (chk "open-select picks higher gen, rejects no-valid (2), equal-gen conflict (3), & corrupt newest (4)"
+              (and (match (rc/open-select s1 s2) ((res/Ok p) (fx= (sg/slotpick-slot p) 1)) ((res/Err _) nil))
+                   (fx= (err-code (rc/open-select "bad" "bad")) 2)
+                   (fx= (err-code (rc/open-select s2 s2b)) 3)
+                   (fx= (err-code (rc/open-select s1 s2-sem-bad)) 4)))
+         (chk "inspect-dir deduplicates, verifies exact obsolete entries, caps batch, tracks max seq/ckpt-id"
+              (and (fx= (err-code (rc/inspect-dir m2 (list "genesis.adms" "log-2.adml") 10)) 5)
+                   (match (rc/inspect-dir m2 files 2)
+                     ((res/Err _) nil)
+                     ((res/Ok sum)
+                      (let ((obs (rc/inspectsummary-obsolete-files sum)))
+                        (and (fx= (rc/inspectsummary-max-log-seq sum) 7)
+                             (fx= (rc/inspectsummary-max-ckpt-id sum) 9)
+                             (fx= (len (rc/inspectsummary-suspect-higher-logs sum)) 1)
+                             (equal (cdr (car (rc/inspectsummary-suspect-higher-logs sum))) "log-7.adml")
+                             (fx= (len obs) 2)
+                             (equal (car obs) "log-1.adml")
+                             (equal (car (cdr obs)) "seg-3-0.adms")
+                             (rc/inspectsummary-has-more-obsolete sum)))))))
+         (chk "check-higher-unlisted-log catches valid frames (incl. 0-byte EOF, damaged/wrong-seq hdr) & >16 MiB"
+              (and (fx= (err-code (rc/check-higher-unlisted-log h-empty 0)) 1)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-empty 7)) 0)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-hdr 7)) 0)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-torn 7)) 0)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-valid 7)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-zero-eof 7)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-hidden 7)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-bad-magic 7)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-bad-hcrc 7)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-valid 8)) 6)
+                   (fx= (err-code (rc/check-higher-unlisted-log h-over16m 7)) 6))))))
+
+;; Group 3: verify-segments (rows schema-fp/sv/cut/cid, genesis mode/cls/hb/cut/ckpt-id/saw-gen, search/vector
+;; retained across migrations, search-del exact cut == manifest-cut, available StructEntry id/dv/kind & cut match).
+(def- g-verify-segs () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gb-bad-hb (mk-genesis-seg 2 2 2097152 1))
+         (gb-bad-m (mk-genesis-seg 1 2 1048576 1))
+         (gb-bad-c (mk-genesis-seg 2 1 1048576 1))
+         (rb (mk-row-seg 42 5 10 1 "rows"))
+         (rb-sv2 (mk-row-seg 99 5 10 2 "rows"))
+         (rb-cut9 (mk-row-seg 42 5 9 1 "rows"))
+         (rb-cut11 (mk-row-seg 42 5 11 1 "rows"))
+         (rb-fp99 (mk-row-seg 99 5 10 1 "rows"))
+         ;; Retained search (cut=5), fresh search-del (cut=10 ok vs cut=5 stale!), retained vector (cut=5 ok!):
+         (sb-v1 (mk-owned-seg (sg/SEG-KIND-SEARCH) 42 1 7 1 5 2 "srch"))
+         (sd-ok (mk-owned-seg (sg/SEG-KIND-SEARCH-DEL) 42 1 7 1 10 5 "sdel"))
+         (sd-stale (mk-owned-seg (sg/SEG-KIND-SEARCH-DEL) 42 1 7 1 5 2 "sdel"))
+         (vb-ok (mk-owned-seg (sg/SEG-KIND-VECTOR) 42 1 9 1 5 2 "vecs"))
+         (sb-cut11 (mk-owned-seg (sg/SEG-KIND-SEARCH) 42 1 7 1 11 2 "srch"))
+         (st-s7-v1 (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) t))
+         (st-s7-unav (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) nil))
+         (st-s8-v1 (sg/make-structentry 8 1 (sg/STRUCT-KIND-SEARCH) t))
+         (st-s7-v2 (sg/make-structentry 7 2 (sg/STRUCT-KIND-SEARCH) t))
+         (st-v7-v1 (sg/make-structentry 7 1 (sg/STRUCT-KIND-VECTOR) t))
+         (st-v9-v1 (sg/make-structentry 9 1 (sg/STRUCT-KIND-VECTOR) t))
+         (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb) (seg-crc gb) 0 0 0))
+         (gs-bhb (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb-bad-hb) (seg-crc gb-bad-hb) 0 0 0))
+         (gs-bm (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb-bad-m) (seg-crc gb-bad-m) 0 0 0))
+         (gs-bc (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb-bad-c) (seg-crc gb-bad-c) 0 0 0))
+         (rs (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb) (seg-crc rb) 10 0 0))
+         (rs-sv2 (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb-sv2) (seg-crc rb-sv2) 10 0 0))
+         (rs-cid (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-99-0.adms" (len rb) (seg-crc rb) 10 0 0))
+         (rs-cut9 (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb-cut9) (seg-crc rb-cut9) 9 0 0))
+         (rs-cut11 (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb-cut11) (seg-crc rb-cut11) 11 0 0))
+         (rs-fp99 (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" (len rb-fp99) (seg-crc rb-fp99) 10 0 0))
+         (ss-v1 (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" (len sb-v1) (seg-crc sb-v1) 5 7 1))
+         (ss-hcut (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" (len sb-v1) (seg-crc sb-v1) 6 7 1))
+         (sse-ok (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-5-1.adms" (len sd-ok) (seg-crc sd-ok) 10 7 1))
+         (sse-st (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-2-1.adms" (len sd-stale) (seg-crc sd-stale) 5 7 1))
+         (sv-ok (sg/make-segentry (sg/SEG-KIND-VECTOR) "seg-2-2.adms" (len vb-ok) (seg-crc vb-ok) 5 9 1))
+         (ss-cut11 (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" (len sb-cut11) (seg-crc sb-cut11) 11 7 1))
+         (ss-bad-oid (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" (len sb-v1) (seg-crc sb-v1) 5 8 1))
+         (ss-bad-dv (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" (len sb-v1) (seg-crc sb-v1) 5 7 2))
+         (ss-bad-k (sg/make-segentry (sg/SEG-KIND-VECTOR) "seg-2-0.adms" (len sb-v1) (seg-crc sb-v1) 5 7 1))
+         (l1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))
+         (m-ok (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 (list st-s7-v1 st-v9-v1)
+                                 (list gs rs ss-v1 sse-ok sv-ok) (list l1)))
+         (m-mig (sg/make-manifest 2 2 2 1048576 (fp32 99) 2 10 10 1 (list st-s7-v1 st-v9-v1)
+                                  (list gs rs-sv2 ss-v1 sse-ok sv-ok) (list l1)))
+         (sm-ok (put (put (put (put (put (map) "genesis.adms" gb) "seg-5-0.adms" rb)
+                               "seg-2-0.adms" sb-v1) "seg-5-1.adms" sd-ok) "seg-2-2.adms" vb-ok))
+         (sm-mig (put sm-ok "seg-5-0.adms" rb-sv2)))
+    (and (chk "valid rows + retained search + fresh search-del + retained vector pass v1 AND migrated v2"
+              (and (fx= (err-code (rc/verify-segments m-ok sm-ok)) 0)
+                   (fx= (err-code (rc/verify-segments m-mig sm-mig)) 0)))
+         (chk "missing seg (5), CRC (7), genesis hb/mode/class/cut!=0 (7), missing genesis saw-gen (11)"
+              (let ((gb-cut1 (ok-sg (sg/adms-encode
+                                      (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32 42) 1 0 0 1 48 0)
+                                      (ok-str (rc/genesis-payload-encode
+                                                (rc/make-genesisparams 2 2 1048576 1 "ADSC-INIT-V1")))))))
+                (and (fx= (err-code (rc/verify-segments m-ok (put (map) "genesis.adms" gb))) 5)
+                     (fx= (err-code (rc/verify-segments m-ok (put sm-ok "seg-5-0.adms" (mk-row-seg 42 5 10 1 "ROWT"))))
+                          7)
+                     (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                          (list gs-bhb rs) (list l1))
+                                                        (put sm-ok "genesis.adms" gb-bad-hb))) 7)
+                     (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                          (list gs-bm rs) (list l1))
+                                                        (put sm-ok "genesis.adms" gb-bad-m))) 7)
+                     (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                          (list gs-bc rs) (list l1))
+                                                        (put sm-ok "genesis.adms" gb-bad-c))) 7)
+                     (fx= (err-code (rc/verify-segments
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                        (list (sg/make-segentry 1 "genesis.adms" (len gb-cut1) (seg-crc gb-cut1) 1 0 0))
+                                        (list l1))
+                                      (put (map) "genesis.adms" gb-cut1))) 7)
+                     (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                          (list rs) (list l1)) sm-ok)) 11))))
+         (chk "rows schema-fp, schema-ver, cut!=manifest-cut (9 & 11), filename cid, and stale search-del fail (7)"
+              (and (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                        (list gs rs-fp99) (list l1))
+                                                      (put sm-ok "seg-5-0.adms" rb-fp99))) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 2 10 10 1 nil
+                                                        (list gs rs) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                        (list gs rs-cut9) (list l1))
+                                                      (put sm-ok "seg-5-0.adms" rb-cut9))) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                        (list gs rs-cut11) (list l1))
+                                                      (put sm-ok "seg-5-0.adms" rb-cut11))) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                                        (list gs rs-cid) (list l1))
+                                                      (put sm-ok "seg-99-0.adms" rb))) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-v1) (list gs sse-st) (list l1))
+                                                      (put sm-ok "seg-2-1.adms" sd-stale))) 7)))
+         (chk "owned seg cross-check: missing id (w/ other struct!), unavailable, stale dv, wrong kind, hdr cut"
+              (and (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s8-v1) (list gs ss-v1) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-unav) (list gs ss-v1) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-v2) (list gs ss-v1) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-v7-v1) (list gs ss-v1) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-v1) (list gs ss-hcut) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-v1) (list gs ss-cut11) (list l1))
+                                                      (put sm-ok "seg-2-0.adms" sb-cut11))) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s8-v1) (list gs ss-bad-oid) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-s7-v2) (list gs ss-bad-dv) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
+                                                        (list st-v7-v1) (list gs ss-bad-k) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                      (list (sg/make-segentry 1 "../genesis.adms" (len gb) (seg-crc gb) 0 0 0))
+                                      (list l1))
+                                    (put (map) "../genesis.adms" gb))) 7)
+                   (fx= (err-code (rc/verify-segments
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                      (list (sg/make-segentry 1 "seg-1-0.adms" (len gb) (seg-crc gb) 0 0 0))
+                                      (list l1))
+                                    (put (map) "seg-1-0.adms" gb))) 7))))))
+
+;; Build a manifest with n logs (1..n) each holding 1 frame above cut=0 for 11/12/16-log boundary testing.
+(def- mk-many-logs ((i i64) (n i64) (acc (list sg/LogEntry)) (lm (map str str)))
+    -> (pair (list sg/LogEntry) (map str str))
+  (if (fx> i n)
+    (cons (reverse acc) lm)
+    (let* ((nm (cat "log-" (cat (rc/u60-to-dec i) ".adml")))
+           (salt "SALT0000")
+           (re (if (fx= i n) 0 i))
+           (le (sg/make-logentry i nm salt i re))
+           (lb (mk-log i salt i i)))
+      (mk-many-logs (fx+ i 1) n (cons le acc) (put lm nm lb)))))
+
+;; Repeat n clean opens (replay + build-open-end-manifest with 0 new writes); return final listed log count (<0 err).
+(def- repeat-clean-opens ((rem i64) (slot i64) (m sg/Manifest) (lm (map str str)) (seq i64)) -> i64
+  (if (fx<= rem 0)
+    (len (sg/manifest-logs m))
+    (match (rc/replay-log-chain m lm 100)
+      ((res/Err e) (fx- 0 (rc/rec-err-code e)))
+      ((res/Ok rep)
+       (match (rc/build-open-end-manifest slot m rep seq (fx+ seq 1) "SALTNEW!")
+         ((res/Err e) (fx- 0 (fx+ 100 (rc/rec-err-code e))))
+         ((res/Ok plan)
+          (repeat-clean-opens (fx- rem 1) (rc/openendplan-target-slot plan) (rc/openendplan-manifest plan)
+                              (put lm (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan))
+                              (fx+ seq 1))))))))
+
+;; Replay one single-log manifest whose entry is (sq, nm) over a valid 5-frame log, returning the RecErr code.
+(def- name-case ((gs sg/SegEntry) (sq i64) (nm str)) -> i64
+  (err-code (rc/replay-log-chain (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 sq nil (list gs)
+                                                   (list (sg/make-logentry sq nm "SALT0001" 1 0)))
+                                 (put (map) nm (mk-log sq "SALT0001" 1 5)) 100)))
+
+;; Group 4: multi-log replay chain, repeated clean opens (no log pileup!), DB-U60-MAX overflow-safe replay,
+;; recorded-end mismatches, 11/12/16-log fence thresholds, slot 1 -> 0, salt reuse, max-seen < 0, frontier regress.
+(def- g-replay-open-end () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gb) (seg-crc gb) 0 0 0))
+         (u60m (dbt/DB-U60-MAX))
+         (le1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 5))
+         (le2 (sg/make-logentry 2 "log-2.adml" "SALT0002" 6 0))
+         (le3 (sg/make-logentry 3 "log-3.adml" "SALT0003" 9 0))
+         (m (sg/make-manifest 3 2 2 1048576 (fp32 42) 1 5 9 3 nil (list gs) (list le1 le2 le3)))
+         (b1 (mk-log 1 "SALT0001" 1 5))
+         (b2 (mk-log 2 "SALT0002" 6 8))
+         (b2-ov (mk-log 2 "SALT0002" 6 9))
+         (b3-ok (cat (mk-log 3 "SALT0003" 9 11) "TORN-TAIL"))
+         (b3-tr (mk-log 3 "SALT0003" 9 8))
+         (lm-ok (put (put (put (map) "log-1.adml" b1) "log-2.adml" b2) "log-3.adml" b3-ok))
+         (lm-ov (put (put (put (map) "log-1.adml" b1) "log-2.adml" b2-ov) "log-3.adml" b3-ok))
+         (lm-tr (put (put (put (map) "log-1.adml" b1) "log-2.adml" b2) "log-3.adml" b3-tr))
+         (p11 (mk-many-logs 1 11 nil (map)))
+         (m11 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 11 11 nil (list gs) (car p11)))
+         (p12 (mk-many-logs 1 12 nil (map)))
+         (m12 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 12 12 nil (list gs) (car p12)))
+         (p16 (mk-many-logs 1 16 nil (map)))
+         (m16 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 16 16 nil (list gs) (car p16)))
+         (m-rep0 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
+                                   (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+         (lm-rep0 (put (map) "log-1.adml" b1))
+         (m-u60 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 u60m u60m 1 nil (list gs)
+                                  (list (sg/make-logentry 1 "log-1.adml" "SALT0001" u60m 0))))
+         (lm-u60 (put (map) "log-1.adml" (mk-log 1 "SALT0001" u60m (fx- u60m 1)))))
+    (and (chk "multi-log replay + open-end (slot 0->1 & 1->0) + stable second recovery"
+              (match (rc/replay-log-chain m lm-ok 100)
+                ((res/Err _) nil)
+                ((res/Ok rep)
+                 (and (fx= (len (rc/replayresult-frames rep)) 6)
+                      (fx= (rc/replayresult-final-lsn rep) 11)
+                      (rc/replayresult-any-tail-ended rep)
+                      ;; Reject reused salt from retained log-2 ("SALT0002"), bad salt len, max-seen < 0:
+                      (fx= (err-code (rc/build-open-end-manifest 0 m rep 7 8 "SALT0002")) 1)
+                      (fx= (err-code (rc/build-open-end-manifest 0 m rep 7 8 "SHORT")) 1)
+                      (fx= (err-code (rc/build-open-end-manifest 0 m rep -1 8 "NEWSALT8")) 1)
+                      (match (rc/build-open-end-manifest 0 m rep 7 8 "NEWSALT8")
+                        ((res/Err _) nil)
+                        ((res/Ok plan)
+                         (let* ((nm (rc/openendplan-manifest plan))
+                                (lm2 (put lm-ok (rc/openendplan-new-log-name plan)
+                                          (rc/openendplan-new-log-header plan))))
+                           (and (fx= (rc/openendplan-target-slot plan) 1)
+                                (not (rc/openendplan-fence-required plan))
+                                (fx= (sg/manifest-generation nm) 4)
+                                (fx= (sg/manifest-durable-frontier nm) 11)
+                                (equal (rc/openendplan-new-log-name plan) "log-8.adml")
+                                (fx= (len (rc/openendplan-newly-obsolete plan)) 1)
+                                (equal (car (rc/openendplan-newly-obsolete plan)) "log-1.adml")
+                                (match (rc/replay-log-chain nm lm2 100)
+                                  ((res/Err _) nil)
+                                  ((res/Ok rep2)
+                                   (and (fx= (len (rc/replayresult-frames rep2)) 6)
+                                        (fx= (rc/replayresult-final-lsn rep2) 11)
+                                        (not (rc/replayresult-any-tail-ended rep2))
+                                        (match (rc/build-open-end-manifest 1 nm rep2 8 9 "NEWSALT9")
+                                          ((res/Ok p2) (fx= (rc/openendplan-target-slot p2) 0))
+                                          ((res/Err _) nil)))))))))))))
+         (chk "20 repeated clean opens never accumulate empty logs (listed log count stays at 2)"
+              (fx= (repeat-clean-opens 20 0 m-rep0 lm-rep0 1) 2))
+         (chk "DB-U60-MAX cut/frontier replay succeeds; build-open-end at fin=DB-U60-MAX fails 11"
+              (match (rc/replay-log-chain m-u60 lm-u60 100)
+                ((res/Err _) nil)
+                ((res/Ok ru) (fx= (err-code (rc/build-open-end-manifest 0 m-u60 ru 1 2 "NEWSALT2")) 11))))
+         (chk "overlap (9), truncation (8), missing log (5), neg budget (1), over-budget (10), inconsistent re/fr (11)"
+              (let ((m-bad-re (sg/make-manifest 3 2 2 1048576 (fp32 42) 1 5 9 3 nil (list gs)
+                                                (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 4) le2 le3)))
+                    (m-act-re (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
+                                                (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 5))))
+                    (m-fr-lt (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 5 1 nil (list gs)
+                                               (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+                    (m-gap (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 9 1 nil (list gs)
+                                             (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 7 0)))))
+                (and (fx= (err-code (rc/replay-log-chain m lm-ov 100)) 9)
+                     (fx= (err-code (rc/replay-log-chain m lm-tr 100)) 8)
+                     (fx= (err-code (rc/replay-log-chain m (put (map) "log-1.adml" b1) 100)) 5)
+                     (fx= (err-code (rc/replay-log-chain m lm-ok -1)) 1)
+                     (fx= (err-code (rc/replay-log-chain m lm-ok 5)) 10)
+                     (fx= (err-code (rc/replay-log-chain m-bad-re lm-ok 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain m-act-re lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain m-fr-lt lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain m-gap lm-ok 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 9 3 nil (list gs)
+                                                        (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 5)
+                                                              (sg/make-logentry 1 "log-1.adml" "SALT0001" 6 8)
+                                                              (sg/make-logentry 3 "log-3.adml" "SALT0003" 9 0)))
+                                      (put (put (put (map) "log-2.adml" (mk-log 2 "SALT0002" 1 5))
+                                                "log-1.adml" (mk-log 1 "SALT0001" 6 8))
+                                           "log-3.adml" b3-ok)
+                                      100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
+                                                        (list (sg/make-logentry 1 "../log-1.adml" "SALT0001" 1 0)))
+                                      (put (map) "../log-1.adml" b1) 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 99 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))
+                                      lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 0 1 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 0 0)))
+                                      lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 9 2 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 5 0)
+                                                              (sg/make-logentry 2 "log-2.adml" "SALT0002" 4 0)))
+                                      lm-ok 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 9 3 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 -1)
+                                                              le2 le3))
+                                      lm-ok 100)) 11))))
+         (chk "canonical log-<seq>.adml names (prefix, dot, suffix, leading zero, digit count/value) and duplicate seq (11)"
+              (and (fx= (name-case gs 1 "log-1.adml") 0) (fx= (name-case gs 100 "log-100.adml") 0)
+                   (fx= (name-case gs 1 "xog-1.adml") 11) (fx= (name-case gs 1 "log-1xadml") 11)
+                   (fx= (name-case gs 1 "log-1.admx") 11) (fx= (name-case gs 17 "log-A.adml") 11)
+                   (fx= (name-case gs 4 "log-04.adml") 11) (fx= (name-case gs 100 "log-:0.adml") 11)
+                   (fx= (name-case gs 100 "log-0100.adml") 11) (fx= (name-case gs 1100 "log-100.adml") 11)
+                   (fx= (name-case gs 123 "log-124.adml") 11)
+                   (fx= (err-code (rc/replay-log-chain
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 0 2 nil (list gs)
+                                                      (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
+                                                            (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
+                                                            (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 0)))
+                                    (put (put (map) "log-1.adml" (mk-log 1 "SALT0001" 1 0))
+                                         "log-2.adml" (mk-log 2 "SALT0002" 1 0))
+                                    100)) 11)))
+         (chk "11 logs -> fence=nil; 12 logs -> fence=t; 16 logs -> 12; frontier regress & gen=u60m -> 11"
+              (let ((m-gmax (sg/make-manifest u60m 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
+                                              (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+                    (m-fr20 (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 20 1 nil (list gs)
+                                              (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+                    (rep-lo (rc/make-replayresult nil 8 (list (rc/make-closedlog le1 8)) nil)))
+                (and (match (rc/replay-log-chain m11 (cdr p11) 100)
+                       ((res/Ok r11) (match (rc/build-open-end-manifest 0 m11 r11 11 12 "SALT0012")
+                                       ((res/Ok pl) (not (rc/openendplan-fence-required pl))) ((res/Err _) nil)))
+                       ((res/Err _) nil))
+                     (match (rc/replay-log-chain m12 (cdr p12) 100)
+                       ((res/Ok r12) (match (rc/build-open-end-manifest 0 m12 r12 12 13 "SALT0013")
+                                       ((res/Ok pl) (rc/openendplan-fence-required pl)) ((res/Err _) nil)))
+                       ((res/Err _) nil))
+                     (match (rc/replay-log-chain m16 (cdr p16) 100)
+                       ((res/Ok r16)
+                        (and (fx= (err-code (rc/build-open-end-manifest 0 m16 r16 16 17 "SALT0017")) 12)
+                             (fx= (err-code (rc/build-open-end-manifest 0 m16 r16 20 20 "SALT0020")) 1)))
+                       ((res/Err _) nil))
+                     (fx= (err-code (rc/build-open-end-manifest 0 m-gmax rep-lo 1 2 "NEWSALT2")) 11)
+                     (fx= (err-code (rc/build-open-end-manifest 0 m-fr20 rep-lo 1 2 "NEWSALT2")) 11)))))))
+
+;; Return 0 when all groups pass, else the 1-based index of the first failing group.
+(def main () -> i64
+  (cond
+    ((not (g-basics)) 1)
+    ((not (g-select-inspect)) 2)
+    ((not (g-verify-segs)) 3)
+    ((not (g-replay-open-end)) 4)
+    (t 0)))

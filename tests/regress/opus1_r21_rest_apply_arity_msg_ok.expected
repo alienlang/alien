@@ -1,0 +1,1 @@
+(#(err "Arity mismatch: two expects at least 2 arguments, got 1\n") #(err "Arity mismatch: function expects at least 1 argument, got 0\n") #(err "Arity mismatch: fixed2 expects 2 arguments, got 1\n") #(ok (1 2 3)))

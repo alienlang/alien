@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: newtype predicate userid-p cannot be used as a value

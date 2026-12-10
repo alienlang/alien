@@ -1,0 +1,366 @@
+// [Alien pure view (go) | 14 fns, 0 structs | 3 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+
+// Shared trait prelude: a two-parameter trait with two concrete impls in both directions.
+// local
+func xanStT15Conv() string {
+	return alCat("(trait (Convert a b) (convert ((x a)) -> b))", " (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))", " (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0)))")
+}
+
+// Shared associated-type prelude: a parameterized impl over lists and a concrete impl, each binding Elem.
+// local
+func xanStT15Seq() string {
+	return alCat("(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem)))", " (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs))", " (def seq-nil ((xs (list a))) -> (? a) nil))", " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1) (def seq-nil ((xs i64)) -> (? i64) nil))")
+}
+
+// Shared record prelude: a refined port, a closed record with required, nullable and optional keys.
+// local
+func xanStT15Cfg() string {
+	return alCat("(type Port (i64 p (and (>= p 1) (<= p 65535))))", " (type Config (record (:host i64) (:port Port) (:tls (? bool)) (:timeout :opt i64)))")
+}
+
+// Wave-T15 positives: every program must verify.
+// local
+func xanStT15Good() any {
+	c := xanStT15Conv()
+	s := xanStT15Seq()
+	r := xanStT15Cfg()
+	return []any{
+		alCat(c, " (def demo () -> bool (let (((s bool) (convert 42))) s))"),
+		alCat(c, " (trait (Show a) (shw ((x a)) -> i64)) (impl (Show i64) (def shw ((x i64)) -> i64 x))", " (def demo ((x i64)) -> bool (if (> (shw x) 0) (convert x) nil))"),
+		alCat(c, " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))"),
+		alCat(c, " (def (to2 a b :where (Convert a b)) ((x a)) -> b (convert x)) (def demo () -> bool (to2 5))"),
+		alCat(c, " (def demo () -> bool (convert 7))"),
+		alCat(c, " (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z)))", " (impl (Bij i64 bool)) (def u () -> bool (back 3 t))"),
+		alCat(s, " (def u ((xs (list i64))) -> i64 (ensures (>= result 0)) (seq-len xs))"),
+		alCat(s, " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))", " (def u ((xs (list i64))) -> i64 (sum-seq xs))"),
+		alCat(s, " (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-nil xs))) (if (null h) d h)))", " (def u ((xs (list i64))) -> i64 (first-or xs 0))"),
+		alCat("(trait (Sz a) (sz ((x a)) -> i64)) (impl (Sz i64) (def sz ((x i64)) -> i64 1))", " (def (g a :where (Sz a)) ((x a)) -> i64 (sz x)) (def u () -> i64 (g 3))"),
+		alCat(r, " (def h ((c Config)) -> i64 (get c ':host))"),
+		alCat(r, " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))"),
+		alCat(r, " (def tm ((c Config)) -> i64 (get-or c ':timeout 5000))"),
+		alCat(r, " (def tm ((c Config)) -> bool (has c ':timeout))"),
+		alCat(r, " (def s ((c Config)) -> Config (put c ':port 443))"),
+		alCat(r, " (def s ((c Config)) -> Config (put c ':timeout 9))"),
+		alCat(r, " (def s ((c Config)) -> Config (del c ':timeout))"),
+		alCat(r, " (def n ((c Config)) -> i64 (ensures (>= result 3)) (len c))"),
+		alCat(r, " (def mk () -> Config (map ':host 1 ':port 8080 ':tls nil))", " (def u () -> i64 (ensures (= result 8080)) (get (mk) ':port))"),
+		alCat("(type A (record (:x i64) (:y i64))) (type B (record (:y i64)))", " (def m ((a A) (b B)) -> A (map-merge a b))"),
+		alCat("(type In (record (:z i64))) (type Out (record (:i In)))", " (def z ((o Out)) -> In (get o ':i))"),
+	}
+}
+
+// Wave-T15 negatives: each must be rejected, and for the expected reason (`(source . message-substring)`).
+// local
+func xanStT15Bad() any {
+	c := xanStT15Conv()
+	s := xanStT15Seq()
+	r := xanStT15Cfg()
+	return []any{
+		alCons(alCat(c, " (def demo () -> any (convert 42))"), "cannot determine type parameter b"),
+		alCons(alCat(c, " (def demo () -> i64 (convert \"s\"))"), "do not implement trait convert"),
+		alCons(alCat(c, " (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def ok ((x a) (y b)) -> bool t)) (impl (Bij i64 str))"), "required by the impl of bij"),
+		alCons("(trait (D a b) (def dd ((x a) (y b)) -> i64 1))", "default method dd of trait d has zero checked instances"),
+		alCons(alCat("(type Flags (record (:flag :opt bool))) (def ub ((f Flags)) -> i64 (requires (has f ':flag))", " (requires (null (get f ':flag))) (ensures (= result 1)) (if (null (get-or f ':flag t)) 0 1))"), "could not prove ensures in ub"),
+		alCons("(type Cfg (record (:timeout :opt i64))) (def bad-put ((c Cfg)) -> Cfg (put c ':timeout nil))", "Type mismatch in let binding __xan_ov"),
+		alCons("(type Cfg (record (:timeout :opt i64))) (def bad-lit () -> Cfg (map ':timeout nil))", "Type mismatch in let binding __xan_ov"),
+		alCons(alCat("(type R (record (:x i64))) (def bad-bind () -> i64 (ensures (= result 10)) (let (((r R) (map ':x 10)))", " (bind (get y) (values (lambda (m k) 999) 1) (get r ':x))))"), "record value passed to get"),
+		alCons(alCat("(trait (T a b) (def m ((x a) (y b)) -> i64 (ensures (= result 999)) 0))", " (impl (T i64 bool) (def m ((x i64) (y bool)) -> i64 (ensures (= result 999)) 999)) (def demo () -> i64 (m 1 t))"), "default method m of trait t has zero checked instances"),
+		alCons("(type Port (i64 p (>= p 1))) (type Inner (record (:port Port))) (type Outer (record (:in Inner))) (def mk () -> Outer (map ':in (map ':port 0)))", "record with refined fields nested in record field :in"),
+		alCons(alCat("(type I i64) (trait (C a b) (cv ((x a) (y b)) -> i64)) (impl (C i64 bool) (def cv ((x i64) (y bool)) -> i64 1))", " (impl (C I bool) (def cv ((x I) (y bool)) -> i64 2)) (def demo ((x I)) -> i64 (ensures (= result 2)) (cv x t))"), "names a type alias"),
+		alCons(alCat("(trait (T1 a b) (:type Elem) (foo ((x a) (y b)) -> i64)) (trait (T2 a b) (:type Elem) (foo ((x a) (y b)) -> i64))", " (impl (T1 i64 bool) (:type Elem i64) (def foo ((x i64) (y bool)) -> i64 1))", " (impl (T2 i64 bool) (:type Elem bool) (def foo ((x i64) (y bool)) -> i64 2)) (def demo () -> i64 (foo 1 t))"), "method foo is declared by traits t1 and t2"),
+		alCons(alCat("(trait (Show a) (shw ((x a)) -> i64)) (impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> i64 1))", " (struct Unshow (v i64)) (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42))", " (def demo ((xs (list Unshow))) -> i64 (wrp xs))"), "do not implement trait wrap"),
+		alCons("(type Cfg (record (:host i64))) (def del-missing ((c Cfg)) -> Cfg (del c ':nonexistent))", "record has no key :nonexistent to delete"),
+		alCons("(trait (C a b) (f ((x a)) -> i64))", "does not mention type parameter b"),
+		alCons("(trait (C a a) (f ((x a)) -> a))", "declares type parameter a twice"),
+		alCons("(trait (C a :b) (f ((x a)) -> a))", "keyword :b is not a type parameter"),
+		alCons("(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64 bool) (def f ((x i64) (y bool)) -> i64 1)) (impl (a) (C i64 a) (def f ((x i64) (y a)) -> i64 2))", "overlapping impls of trait c"),
+		alCons("(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (a b) (C a b) (def f ((x a) (y b)) -> i64 1))", "must anchor at least one position"),
+		alCons("(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (a) (C (pair a a) i64) (def f ((x (pair a a)) (y i64)) -> i64 1))", "occurs twice in the target"),
+		alCons("(trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64) (def f ((x i64) (y i64)) -> i64 1))", "expects 2 type arguments, got 1"),
+		alCons(alCat(c, " (trait (D a b) (dd ((x a)) -> b)) (def (ok1 a b :where (Convert a b)) ((x a)) -> b (convert x))", " (def (zero a b :where (D a b)) ((x a)) -> b (dd x))"), "zero has zero checked instances"),
+		alCons("(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (a) (Seq (vec a)) (:type Elem a) (def n ((xs (vec a))) -> i64 0))", "has zero checked instances"),
+		alCons("(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (def n ((xs i64)) -> i64 0))", "does not bind associated type elem"),
+		alCons("(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (:type Elem bool) (:type Foo i64) (def n ((xs i64)) -> i64 0))", "foo is not an associated type"),
+		alCons("(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) (impl (Seq i64) (:type Elem (fn (i64) i64)) (def n ((xs i64)) -> i64 0))", "Unmodelled associated type binding"),
+		alCons(alCat(s, " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))", " (def u ((xs (list bool))) -> i64 (sum-seq xs))"), "is bool, but sum-seq requires i64"),
+		alCons(alCat(s, " (def (g c :where (Seq c)) ((e (Elem c))) -> i64 1)"), "type parameter c of g is not determined"),
+		alCons(alCat(s, " (trait (Sz a) (sz ((x a)) -> i64)) (def (g c :where (Sz c)) ((xs c) (e (Elem c))) -> i64 1)"), "requires a (seq c) constraint"),
+		alCons(alCat(c, " (def (g a :where) ((x a)) -> i64 1)"), ":where needs at least one constraint"),
+		alCons("(trait (| c| a) (f ((x a)) -> a))", "names may not start with a space"),
+		alCons("(trait (C a) (:type | e|) (f ((x a)) -> a))", "names may not start with a space"),
+		alCons(alCat(r, " (def g ((c Config)) -> any (get c ':prot))"), "record has no key :prot"),
+		alCons(alCat(r, " (def g ((c Config)) -> Config (del c ':host))"), "cannot delete required record key :host"),
+		alCons(alCat(r, " (def g ((c Config) (k sym)) -> any (get c k))"), "dynamic key"),
+		alCons(alCat(r, " (def g () -> Config (map ':host 1 ':tls nil))"), "missing required key :port"),
+		alCons(alCat(r, " (def g () -> Config (map ':host 1 ':port 80 ':tls nil ':x 1))"), "closed record does not accept key :x"),
+		alCons("(def g ((c (record (:a i64) (:a i64)))) -> i64 1)", "duplicate record key :a"),
+		alCons("(def g ((c (record (a i64)))) -> i64 1)", "record key must be a keyword symbol"),
+		alCons("(def g ((c (record (:a)))) -> i64 1)", "malformed record field"),
+		alCons("(def g ((c (record (:a (list (record (:b i64))))))) -> i64 1)", "nested inside a container"),
+		alCons("(type Port (i64 p (> p 0))) (def g ((c (record (:a (list Port))))) -> i64 1)", "Wave-T12 type nested inside record field"),
+		alCons(alCat(r, " (def g ((f (fn () any))) -> any (get (funcall f) ':host))"), "closure result"),
+		alCons("(def g ((x any)) -> i64 (let (((c (record (:a i64))) x)) (get c ':a)))", "cannot cast an untyped value"),
+		alCons(alCat(r, " (def g ((c Config)) -> any (print c))"), "record value passed to print"),
+		alCons("(def g ((c (record (:a i64) &open))) -> any (get c ':b))", "undeclared key :b of an open record"),
+		alCons("(def g ((c (record (:a i64) &open r))) -> i64 1)", "row variable"),
+		alCons(alCat(r, " (def g ((c Config)) -> i64 (ensures (>= result 1)) (get (put c ':port 0) ':port))"), "could not prove"),
+		alCons(alCat(r, " (def g ((c Config)) -> Config (put c ':port 0))"), "could not prove"),
+		alCons(alCat("(type A (record (:x i64) (:y :opt i64))) (type B (record (:y :opt bool)))", " (def m ((a A) (b B)) -> A (map-merge a b))"), "map-merge joins key :y at two types"),
+		alCons("(type D (record (:z i64) &open)) (def g ((d D)) -> i64 (len d))", "len of an open record"),
+		alCons("(def __xan_rec_x () -> i64 (let ((c 1)) c)) (def g ((c (record (:a i64)))) -> i64 1)", "Reserved verifier name"),
+		alCons("(trait (Show a) (shw ((v a)) -> str)) (impl (Show (record (:a i64))) (def shw ((v (record (:a i64)))) -> str \"x\"))", "a structural record type cannot be an impl target"),
+	}
+}
+
+// Shared module prelude (OM6): the two-parameter trait declared and exported inside a module.
+// local
+func xanStT15Mcv() string {
+	return alCat("(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b))", " (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))", " (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0))))")
+}
+
+// Shared module prelude (OM6): an associated type declared, bound and exported inside a module.
+// local
+func xanStT15Msq() string {
+	return alCat("(module sq (export Seq seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))", " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1)))")
+}
+
+// Module-scoped Wave-T15 positives (OM6): flattened exactly as the compiler does, each verifies as its flat twin.
+// local
+func xanStT15ModGood() any {
+	c := xanStT15Mcv()
+	s := xanStT15Msq()
+	return []any{
+		alCat("(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0))) (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0)))) ", "(module sq (export Seq seq-len first-or) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem))) (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)) (def seq-nil ((xs (list a))) -> (? a) nil)) (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1) (def seq-nil ((xs i64)) -> (? i64) nil)) (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-nil xs))) (if (null h) d h)))) ", "(module bj (import cv) (export Bij back) (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z))) (impl (Bij i64 bool))) ", "(module m2 (import sq :as q) (export z) (impl (q/Seq str) (:type q/Elem str) (def seq-len ((xs str)) -> i64 (len xs)) (def seq-nil ((xs str)) -> (? str) nil)) (def z ((s str)) -> i64 (ensures (>= result 0)) (q/seq-len s))) ", "(import cv) ", "(import sq) ", "(import bj) ", "(import m2) ", "(def demo1 ((b bool)) -> i64 (ensures (>= result 0)) (convert b)) ", "(def (sum-seq c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs)) ", "(def demo2 ((xs (list i64))) -> i64 (ensures (>= result 0)) (sum-seq xs)) ", "(def demo3 ((xs (list i64))) -> i64 (first-or xs 0)) ", "(def demo4 () -> bool (back 3 t)) ", "(def demo5 ((s str)) -> i64 (ensures (>= result 0)) (z s))"),
+		alCat(c, " (import cv :as k) (def (to2 a b :where (k/Convert a b)) ((x a)) -> b (k/convert x)) (def demo () -> bool (to2 5))"),
+		alCat(s, " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))", " (def f () -> i64 (ensures (= result 1)) (g 3))"),
+		alCat("(module e (export E eqv R rv) (trait (E a b) (eqv ((x a) (y b)) -> i64)) (trait (R a b) :super ((E b a)) (rv ((x a) (y b)) -> i64))", " (impl (E bool i64) (def eqv ((x bool) (y i64)) -> i64 5)) (impl (E i64 bool) (def eqv ((x i64) (y bool)) -> i64 9))", " (impl (R i64 bool) (def rv ((x i64) (y bool)) -> i64 6))) (import e)", " (def (g a b :where (R a b)) ((x a) (y b)) -> i64 (eqv y x)) (def f ((n i64)) -> i64 (ensures (= result 5)) (g n t))"),
+		alCat("(module w (export Show shw Wrap wrp) (trait (Show a) (shw ((x a)) -> i64)) (impl (Show i64) (def shw ((x i64)) -> i64 x))", " (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42)))", " (import w) (def demo ((n i64)) -> i64 (ensures (= result 42)) (wrp n))"),
+		alCat("(module cv (export Conv conv) (trait (Conv a b) (conv ((x a)) -> b)) (impl (a) (Conv (list a) i64) (def conv ((x (list a))) -> i64 (len x)))", " (impl (Conv i64 bool) (def conv ((x i64)) -> bool (> x 0)))) (import cv) (def f ((xs (list bool))) -> i64 (ensures (>= result 0)) (conv xs))"),
+		alCat("(module u (export one) (def one () -> i64 1)) (import u) (trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))", " (impl (Seq i64) (:type Elem i64) (def hd ((xs i64)) -> i64 (one))) (def (g c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (hd xs))", " (def f () -> i64 (ensures (= result 1)) (g 5))"),
+	}
+}
+
+// Module-scoped Wave-T15 negatives (OM6): flattening accepts nothing the flat passes would refuse, and module
+// visibility still applies to traits and associated types (`(source . message-substring)`).
+// local
+func xanStT15ModBad() any {
+	c := xanStT15Mcv()
+	s := xanStT15Msq()
+	return []any{
+		alCons(alCat(c, " (import cv) (def demo ((b bool)) -> i64 (ensures (>= result 2)) (convert b))"), "could not prove ensures in demo"),
+		alCons(alCat(c, " (import cv) (def demo () -> any (convert 42))"), "cannot determine type parameter b of trait cv__convert"),
+		alCons(alCat(s, " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))", " (def f () -> i64 (ensures (= result 4)) (g 3))"), "could not prove ensures in f"),
+		alCons(alCat(s, " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) bool)) ((xs c)) -> i64 (sq/seq-len xs)) (def u () -> i64 (g 1))"), "g has zero checked instances"),
+		alCons(alCat(s, " (module m2 (import sq) (export z) (impl (Seq str) (def seq-len ((xs str)) -> i64 2)) (def z () -> i64 1)) (import m2)"), "does not bind associated type sq__elem"),
+		alCons(alCat(s, " (module m2 (import sq) (export z) (impl (Seq str) (:type Elem str) (def seq-len ((xs str)) -> i64 (len xs)))", " (def z ((s str)) -> i64 (ensures (>= result 1)) (seq-len s))) (import m2)"), "could not prove ensures in m2__z"),
+		alCons(alCat("(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))", " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (sq/Seq c)) ((xs c)) -> i64 1)"), "'seq' is not exported by module sq"),
+		alCons(alCat("(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))", " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (= (sq/Elem c) i64)) ((xs c)) -> i64 1)"), "'elem' is not exported by module sq"),
+		alCons("(module m (export C f) (trait (C a b) (f ((x a)) -> i64)))", "method m__f of trait m__c does not mention type parameter b"),
+		alCons("(module m (export C f) (trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64) (def f ((x i64) (y i64)) -> i64 1)))", "trait m__c expects 2 type arguments, got 1"),
+		alCons("(module m (export C) (trait (C a b) (:type m/E) (f ((x a) (y b)) -> i64)))", "malformed associated type in module m"),
+	}
+}
+
+// Every negative is rejected with a message containing its expected substring; returns `(cons ok count-or-detail)`.
+// local
+// !caps: (!try)
+func xanStT15AllBad(cases any, n int64) any {
+	if (cases == nil) {
+		return alCons(true, n)
+	} else {
+		r := xanVerifySource(alHead(alHead(cases)))
+		if alTruthy(alHead(r)) {
+			return alCons(nil, alCat("accepted: ", alHead(alHead(cases))))
+		} else if (!(alTruthy(xanStrContainsP(alTail(r), alTail(alHead(cases)))))) {
+			return alCons(nil, alCat("wrong reason (", alTail(r), ") for: ", alHead(alHead(cases))))
+		} else {
+			return xanStT15AllBad(alTail(cases), alWrap((n + 1)))
+		}
+	}
+}
+
+// Every positive verifies; returns `(cons ok count-or-detail)`.
+// local
+// !caps: (!try)
+func xanStT15AllGood(srcs any, n int64) any {
+	if (srcs == nil) {
+		return alCons(true, n)
+	} else {
+		r := xanVerifySource(alHead(srcs))
+		if alTruthy(alHead(r)) {
+			return xanStT15AllGood(alTail(srcs), alWrap((n + 1)))
+		} else {
+			return alCons(nil, alCat(alTail(r), " in: ", alHead(srcs)))
+		}
+	}
+}
+
+// T9C abstract-body soundness positives for Wave-T15 generics and binderless refined caller-TV returns.
+// local
+func xanStT15T9cGood() any {
+	cv := "(trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 i64) (def convert ((x i64)) -> i64 x))"
+	sq := "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 7))"
+	ord := "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (> x y) 1 0))))"
+	return []any{
+		alCat(cv, " (def (ok a :where (Convert a i64)) ((x a)) -> i64 (convert x)) (def f () -> i64 (ok 7))"),
+		alCat(sq, " (def (ok1 c :where (Seq c)) ((xs c)) -> (Elem c) (seq-at xs 0)) (def f ((b Box)) -> i64 (ok1 b))"),
+		alCat(sq, " (def (ok2 c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (fx+ (seq-at xs 0) 1)) (def f ((b Box)) -> i64 (ok2 b))"),
+		alCat(ord, " (def (k (a Ord)) ((x a) (y a)) -> (a (>= 0 0)) y) (def f () -> i64 (k 1 2))"),
+		alCat(ord, " (def (k (a Ord)) ((x a) (y a)) -> (a (>= (cmp result x) 0)) x) (def f () -> i64 (k 1 2))"),
+		alCat(sq, " (def (ok3 c :where (Seq c)) ((xs c) (m (map sym str))) -> (Elem c) (match m ((record (:path (: p str)) &open) (seq-at xs (len p))) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+		alCat(sq, " (def (ok4 c :where (Seq c)) ((xs c) (v any)) -> (Elem c) (match v ((: s str) (seq-at xs (len s))) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+		alCat(sq, " (def (ok5 c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (if-match (record (:a x) &open) m (seq-at xs x) (seq-at xs 0))) (def main () -> i64 0)"),
+		alCat(sq, " (type R (record (:a i64) (:b i64))) (def (ok6 c :where (Seq c)) ((xs c) (r R)) -> (Elem c) (match r ((record (:a x) (:b y)) (seq-at xs x)))) (def main () -> i64 0)"),
+	}
+}
+
+// T9C abstract-body soundness negatives for multi-parameter and associated-type Wave-T15 generics, plus native byte
+// scans whose fixed i64 result is returned as the type variable (rejected by the audit, not by a later instance).
+// local
+func xanStT15T9cBad() any {
+	cv := "(trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 i64) (def convert ((x i64)) -> i64 x))"
+	sh := "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\"))"
+	sq := "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 (Box-v b)))"
+	sq7 := "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 7))"
+	return []any{
+		alCons(alCat(cv, " (def (bad a :where (Convert a i64)) ((x a)) -> i64 x) (def f () -> i64 (bad 7))"), "Trait error: return in constrained generic bad expected i64, got a"),
+		alCons(alCat(cv, " (def (bad a b :where (Convert a b)) ((x a) (y b)) -> i64 (convert x)) (def f () -> i64 (bad 7 8))"), "Trait error: return in constrained generic bad expected i64, got b"),
+		alCons(alCat(cv, " (def (bad a b :where (Convert a b)) ((x a) (y b)) -> b x) (def f () -> i64 (bad 1 2))"), "Trait error: return in constrained generic bad expected b, got a"),
+		alCons(alCat(cv, " (def (bad a :where (Convert a i64)) ((x a)) -> (i64 (>= result 0)) x) (def f () -> i64 (bad 7))"), "Trait error: return in constrained generic bad expected i64, got a"),
+		alCons(alCat(sq, " (def (bad c :where (Seq c)) ((xs c)) -> i64 (seq-at xs 0)) (def f () -> i64 (bad (make-Box 7)))"), "Trait error: return in constrained generic bad expected i64, got __xat_at_elem_c"),
+		alCons(alCat(sq, " (def (bad c :where (Seq c)) ((xs c)) -> i64 (fx+ (seq-at xs 0) 1)) (def f () -> i64 (bad (make-Box 7)))"), "Trait error: call argument in constrained generic bad expected i64, got __xat_at_elem_c"),
+		alCons(alCat(sq, " (def (bad c :where (Seq c)) ((xs c)) -> (Elem c) (seq-len xs)) (def f () -> i64 (bad (make-Box 7)))"), "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"),
+		alCons(alCat(sq, " (def (h c :where (Seq c)) ((xs c)) -> (Elem c) (seq-at xs 0)) (def (bad c :where (Seq c)) ((xs c)) -> i64 (h xs)) (def f () -> i64 (bad (make-Box 7)))"), "Trait error: return in constrained generic bad expected i64, got __xat_at_elem_c"),
+		alCons(alCat(sq, " (def (bad c d :where (Seq c) (Seq d)) ((xs c) (ys d)) -> (Elem d) (seq-at xs 0)) (def f () -> i64 (bad (make-Box 7) (make-Box 8)))"), "Trait error: return in constrained generic bad expected __xat_at_elem_d, got __xat_at_elem_c"),
+		alCons(alCat("(trait (Eq2 a b) (eqv ((x a) (y b)) -> i64)) (trait (R a b) :super (Eq2 b a) (rf ((x a) (y b)) -> i64))", " (impl (Eq2 i64 i64) (def eqv ((x i64) (y i64)) -> i64 1)) (impl (R i64 i64) (def rf ((x i64) (y i64)) -> i64 1))", " (def (bad a b :where (R a b)) ((x a) (y b)) -> i64 (eqv x y)) (def f () -> i64 (bad 1 2))"), "Trait error: call argument in constrained generic bad expected b, got a"),
+		alCons(alCat(sq7, " (def (bad c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (match m ((record (:a x) &open) x) (_ (seq-at xs 0)))) (def main () -> i64 0)"), "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"),
+		alCons(alCat(sq7, " (def (bad c :where (Seq c)) ((xs c) (v any)) -> (Elem c) (match v ((: n i64) n) (_ (seq-at xs 0)))) (def main () -> i64 0)"), "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"),
+		alCons(alCat(sq7, " (def (bad c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (if-match (record (:a x) &open) m x (seq-at xs 0))) (def main () -> i64 0)"), "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"),
+		alCons(alCat(sh, " (def (bad (a Sh)) ((x a) (s str)) -> a (bytes-find-byte s 0 60)) (def f () -> i64 (bad 1 \"<\"))"), "Trait error: return in constrained generic bad expected a, got i64"),
+		alCons(alCat(sh, " (def (bad (a Sh)) ((x a) (s str)) -> a (bytes-find-html-special s 0)) (def f () -> i64 (bad 1 \"<\"))"), "Trait error: return in constrained generic bad expected a, got i64"),
+	}
+}
+
+// Wave-T15 suite: positives verify, negatives fail for their own reason, counted proofs ran, and the equivalence
+// checker never certifies an unsound literal-get fold.
+// !caps: (!io !try)
+func xanStT15TraitsRecords() any {
+	gr := xanStT15AllGood(
+		xanAppendFast(xanStT15Good(), xanAppendFast(xanStT15ModGood(), xanStT15T9cGood())),
+		0,
+	)
+	br := xanStT15AllBad(
+		xanAppendFast(xanStT15Bad(), xanAppendFast(xanStT15ModBad(), xanStT15T9cBad())),
+		0,
+	)
+	cnt := xanVerifySource(alCat(xanStT15Cfg(), " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))"))
+	cnt2 := xanVerifySource(alCat(xanStT15Conv(), " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))"))
+	eqb := xanVerifyOptEquiv(
+		"(def f ((x any)) -> any (get (map ':a 1 ':b (car x)) ':a))",
+		"(def f ((x any)) -> any 1)",
+	)
+	ok := alAnd(
+		alHead(gr),
+		func() any {
+			return alAnd(
+				alHead(br),
+				func() any {
+					return alAnd(
+						alHead(cnt),
+						func() any {
+							return alAnd(alHead(cnt2), func() any { return (alHead(eqb) == nil) })
+						},
+					)
+				},
+			)
+		},
+	)
+	ok15 := xanStReport(
+		"t15-traits-records",
+		ok,
+		func() any {
+			if (!alTruthy(alHead(gr))) {
+				return alCat("positive suite failed: ", alStr(alTail(gr)))
+			} else if (!alTruthy(alHead(br))) {
+				return alCat("negative suite failed: ", alStr(alTail(br)))
+			} else if (!alTruthy(alHead(cnt))) {
+				return alCat("counted record positive failed: ", alStr(alTail(cnt)))
+			} else if (!alTruthy(alHead(cnt2))) {
+				return alCat("counted trait positive failed: ", alStr(alTail(cnt2)))
+			} else if alTruthy(alHead(eqb)) {
+				return "an unsound literal-get fold was certified as equivalent"
+			} else {
+				return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " record_vcs=", alStr(alAt(alTail(cnt), 3)), " record_kernel_certs=", alStr(alAt(alTail(cnt), 4)), " trait_vcs=", alStr(alAt(alTail(cnt2), 3)), " trait_kernel_certs=", alStr(alAt(alTail(cnt2), 4)), " equiv_unsound_rejected=1/1")
+			}
+		}(),
+	)
+	return alAnd(ok15, func() any { return xanStT18bEffTraitsDyn() })
+}
+

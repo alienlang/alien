@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; L-5: (list (values ...)) as a parameter element type is rejected too.
+(def f ((xs (list (values i64 i64)))) -> i64 0)
+(def main () (f nil))

@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k
+;; Review a99d404c HIGH-7: a definite effect claim in a parameter of a parameter is positive: the holder of
+;; `(fn ((fn ((Router !pure)) i64 !pure)) i64 !dyn)` relies on receiving a pure router in its callback. So `launder`
+;; may not cast an `any` to that type, which handed an `!io` router to a callback calling `use-pure`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def (dispatch !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+(def use-pure ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def launder ((x any)) -> (fn ((fn ((Router !pure)) i64 !pure)) i64 !dyn) x)
+
+(def evil ((cb any)) -> i64 (!io !dyn) (funcall cb (make-Router io-fn)))
+
+(def main () -> i64 (!io !dyn) (funcall (launder evil) (lambda ((r (Router !pure))) (use-pure r 41))))

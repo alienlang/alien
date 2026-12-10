@@ -1,0 +1,64 @@
+;;; W2: loopback TLS 1.3 + HTTP/2 dynamic JSON benchmark.
+(import result :as res)
+(import acr_tls :as tls)
+(import web.router :as wr)
+(import web.tls_split :as ts)
+(import web.types :as wt)
+
+;; Compile the typed route shared with the Go baseline.
+(def- items-router () -> wr/Router
+  (match (wr/router-build (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1)))
+    ((res/Ok r) r)
+    ((res/Err e) (error e))))
+
+;; Prebuilt JSON response header list matching wt/resp-json without per-request cons allocation.
+(def- w2-json-hdrs () -> (list (pair str str))
+  (list (cons "content-type" "application/json; charset=utf-8")))
+
+;; Serialize {"id":<id>,"ok":true} in one compact strbuf without intermediate decimal string allocation.
+(def- format-item-json ((id i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 32) "{\"id\":"))
+         ((s1 !strbuf) (strbuf-push-i64! s0 id))
+         ((s2 !strbuf) (strbuf-push-str! s1 ",\"ok\":true}")))
+    (strbuf-to-str s2)))
+
+;; Render the item dynamically from its validated decimal ID.
+(def- item-response ((r wr/Router) (hdrs (list (pair str str))) (req wt/WebReq)) -> wt/WebResp
+  (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+    ((wr/RouteHit m)
+     (let ((id (wt/parse-nonneg-i64-strict (cdr (at (wr/routematch-params m) 0)))))
+       (if (null id)
+         (wt/resp-text 404 "Not Found")
+         (wt/make-webresp 200 hdrs nil (wt/RespBytes (format-item-json id)) nil))))
+    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+    ((wr/RouteMethodNotAllowed a)
+     (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))))
+
+;; Generate the integration-test certificate profile once to give both servers the same identity.
+(def- save-cert ((dir str)) -> i64 (!fs !fs-ro)
+  (let ((ck (tls/acr-tls-self-signed-cert)))
+    (if (and (bytes-write-file (car ck) (cat dir "/cert.der") 384)
+             (bytes-write-file (cdr ck) (cat dir "/key.seed") 384))
+      0
+      1)))
+
+;; Announce the ephemeral TLS port after all acceptors have bound their sockets.
+(def- serve ((dir str)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((r (items-router))
+         (hdrs (w2-json-hdrs))
+         (cert (read-file (cat dir "/cert.der")))
+         (key (read-file (cat dir "/key.seed"))))
+    (match
+      (ts/tls-web-server-start 0 4 cert key
+        (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (item-response r hdrs req)))
+      ((res/Err e) (print e) 1)
+      ((res/Ok s)
+       (print (cat "READY " (str (ts/tls-web-server-port s))))
+       (recv-match ('never 0))))))
+
+;; Accept either certificate setup or serving, using only the private scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
+  (match (cli-args)
+    ((list "cert" dir) (save-cert dir))
+    ((list "serve" dir) (serve dir))
+    (_ (print "usage: -- <cert|serve> <scratchdir>") 2)))

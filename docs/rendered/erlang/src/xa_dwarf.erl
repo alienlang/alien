@@ -1,0 +1,2347 @@
+% [Alien pure view (erlang) | 131 fns, 0 structs | 5 effectful]
+-module(alien_mod).
+-export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_offs/2, xa_dw_forms_lines/3, xa_dw_ents_offs/2, xa_dw_ents_names/2, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/5, xa_dw_scan_rt_source/4, xa_dw_scan_rt_sources/4, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_abbrev/0, xa_dw_base_type_die/0, xa_dw_param_dies/3, xa_dw_subprogram_die/1, xa_dw_subprogram_die_params/3, xa_dw_subprogram_dies/4, xa_dw_cu_info/6, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_label_syms/4, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_last/1, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
+
+%% One-byte string.
+xa_dw_u8(V) ->
+    bytes_byte((V band 255)).
+
+%% Little-endian 16-bit string.
+xa_dw_u16(V) ->
+    al_sub(bytes_u32((V band 65535)), 0, 2).
+
+%% Little-endian 32-bit string.
+xa_dw_u32(V) ->
+    bytes_u32((V band 4294967295)).
+
+%% Little-endian 64-bit string of a non-negative fixnum.
+xa_dw_u64(V) ->
+    bytes_u64(V).
+
+%% NUL-terminated copy of a string.
+xa_dw_cstr(S) ->
+    (S ++ bytes_byte(0)).
+
+%% ULEB128 encoding of a non-negative integer.
+xa_dw_uleb(V) ->
+    xa_dwc_bytes(xa_dwc_uleb(V, nil)).
+
+%% Push the SLEB128 encoding of an integer onto a reversed byte list.
+xa_dw_sleb_rev(V, Acc) ->
+    Lo = (V band 127),
+    Hi = (V bsr 7),
+    Done = (((Hi =:= 0) andalso ((Lo band 64) =:= 0)) orelse
+        ((Hi =:= -1) andalso (not ((Lo band 64) =:= 0)))),
+    case al_truthy(Done) of
+        true -> al_cons(Lo, Acc);
+        false -> xa_dw_sleb_rev(Hi, al_cons((Lo bor 128), Acc))
+    end.
+
+%% SLEB128 encoding of an integer.
+xa_dw_sleb(V) ->
+    xa_dwc_bytes(xa_dw_sleb_rev(V, nil)).
+
+%% Concatenate a list of strings (the empty string for an empty list).
+xa_dw_join(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> "";
+        false -> bytes_concat(Xs)
+    end.
+
+%% Zero bytes that pad `n` up to a multiple of `a`.
+xa_dw_pad(N, A) ->
+    R = al_mod(N, A),
+    case (R =:= 0) of
+        true -> "";
+        false -> xa_dw_zeros(al_wrap((A - R)))
+    end.
+
+%% String of `n` zero bytes.
+xa_dw_zeros(N) ->
+    case (N =< 0) of
+        true -> "";
+        false -> xa_dw_zeros_loop(N, bytes_u64(0))
+    end.
+
+%% Grow a zero string geometrically until it covers `n` bytes.
+xa_dw_zeros_loop(N, Z) ->
+    case (al_len(Z) >= N) of
+        true -> al_sub(Z, 0, N);
+        false -> xa_dw_zeros_loop(N, (Z ++ Z))
+    end.
+
+%% True when `s` starts with `p`.
+xa_dw_prefix_p(S, P) ->
+    case (al_len(S) >= al_len(P)) of true -> string_eq_at(S, 0, P); false -> nil end.
+
+%% Parse the decimal digits of `s` from `i` to the end (nil when any byte is not a digit or there are none).
+xa_dw_digits(S, I) ->
+    N = al_len(S),
+    case (I >= N) of
+        true -> nil;
+        false -> xa_dw_digits_loop(S, I, N, 0)
+    end.
+
+%% Accumulate decimal digits of `s[i..n)` into `acc`.
+xa_dw_digits_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            D = al_wrap((al_at(S, I) - 48)),
+            case ((D >= 0) andalso (D =< 9)) of
+                true -> xa_dw_digits_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)));
+                false -> nil
+            end
+    end.
+
+%% Skip whitespace and `;` comments from `i`.
+xa_dw_skip_ws(S, I, N) ->
+    J = xa_std_skip_ws(S, I, N),
+    case ((J < N) andalso (al_at(S, J) =:= 59)) of
+        true -> xa_dw_skip_ws(S, xa_std_skip_comment(S, al_wrap((J + 1)), N), N);
+        false -> J
+    end.
+
+%% Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
+xa_dw_skip_delim(S, I, N, Term) ->
+    case (I >= N) of
+        true -> N;
+        false -> case (al_at(S, I) =:= 92) of
+            true -> xa_dw_skip_delim(S, al_wrap((I + 2)), N, Term);
+            false -> case (al_at(S, I) =:= Term) of
+                true -> al_wrap((I + 1));
+                false -> xa_dw_skip_delim(S, al_wrap((I + 1)), N, Term)
+            end
+        end
+    end.
+
+%% Index just past the complete datum that starts at or after `i` (`depth` open lists so far); n at end of text.
+xa_dw_skip_datum(S, I, N, Depth) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case (J >= N) of
+        true -> N;
+        false ->
+            C = al_at(S, J),
+            case (C =:= 40) of
+                true -> xa_dw_skip_datum(S, al_wrap((J + 1)), N, al_wrap((Depth + 1)));
+                false -> case ((C =:= 35) andalso (al_wrap((J + 1)) < N) andalso (al_at(S, al_wrap((J + 1))) =:= 40)) of
+                    true -> xa_dw_skip_datum(S, al_wrap((J + 2)), N, al_wrap((Depth + 1)));
+                    false -> case (C =:= 41) of
+                        true -> case (Depth =< 1) of
+                            true -> al_wrap((J + 1));
+                            false -> xa_dw_skip_datum(S, al_wrap((J + 1)), N, al_wrap((Depth - 1)))
+                        end;
+                        false -> case ((C =:= 39) orelse (C =:= 96)) of
+                            true -> xa_dw_skip_datum(S, al_wrap((J + 1)), N, Depth);
+                            false -> case (C =:= 44) of
+                                true -> xa_dw_skip_datum(
+                                    S,
+                                    case ((al_wrap((J + 1)) < N) andalso (al_at(S, al_wrap((J + 1))) =:= 64)) of
+                                        true -> al_wrap((J + 2));
+                                        false -> al_wrap((J + 1))
+                                    end,
+                                    N,
+                                    Depth
+                                );
+                                false -> case ((C =:= 34) orelse (C =:= 124)) of
+                                    true -> E = xa_dw_skip_delim(S, al_wrap((J + 1)), N, C),
+                                    case (Depth =:= 0) of
+                                        true -> E;
+                                        false -> xa_dw_skip_datum(S, E, N, Depth)
+                                    end;
+                                    false -> E_1 = xa_std_scan_atom(S, al_wrap((J + 1)), N),
+                                    case (Depth =:= 0) of
+                                        true -> E_1;
+                                        false -> xa_dw_skip_datum(S, E_1, N, Depth)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
+xa_dw_unbar(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_dw_join(lists:reverse(Acc));
+        false -> case ((al_at(S, I) =:= 92) andalso (al_wrap((I + 1)) < N)) of
+            true -> xa_dw_unbar(
+                S,
+                al_wrap((I + 2)),
+                N,
+                al_cons(xa_std_unesc(al_sub(S, al_wrap((I + 1)), al_wrap((I + 2)))), Acc)
+            );
+            false -> xa_dw_unbar(S, al_wrap((I + 1)), N, al_cons(al_sub(S, I, al_wrap((I + 1))), Acc))
+        end
+    end.
+
+%% The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
+xa_dw_read_sym(S, I, N) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case (J >= N) of
+        true -> nil;
+        false -> case (al_at(S, J) =:= 124) of
+            true -> E = xa_dw_skip_delim(S, al_wrap((J + 1)), N, 124),
+            al_cons(string:lowercase(xa_dw_unbar(S, al_wrap((J + 1)), al_wrap((E - 1)), nil)), E);
+            false -> case al_truthy(xa_std_is_delim(al_at(S, J))) of
+                true -> nil;
+                false -> E_1 = xa_std_scan_atom(S, al_wrap((J + 1)), N),
+                al_cons(string:lowercase(al_sub(S, J, E_1)), E_1)
+            end
+        end
+    end.
+
+%% The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
+xa_dw_read_def_name(S, I, N) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case ((J < N) andalso (al_at(S, J) =:= 40)) of
+        true ->
+            R = xa_dw_read_sym(S, al_wrap((J + 1)), N),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> al_car(R)
+            end;
+        false ->
+            R_1 = xa_dw_read_sym(S, J, N),
+            case (R_1 =:= nil orelse R_1 =:= []) of
+                true -> nil;
+                false -> al_car(R_1)
+            end
+    end.
+
+%% True for a head that defines one compiled function named by the form's second element.
+xa_dw_def_head_p(Hd) ->
+    ((Hd =:= "def") orelse (Hd =:= "def-") orelse (Hd =:= "defun") orelse (Hd =:= "defun-local")).
+
+%% True for a head that declares rather than runs code (it does not start the top-level init code).
+xa_dw_decl_head_p(Hd) ->
+    case xa_dw_def_head_p(Hd) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Hd =:= "defmacro") orelse
+                (Hd =:= "struct") orelse
+                (Hd =:= "defstruct") orelse
+                (Hd =:= "data") orelse
+                (Hd =:= "type") orelse
+                (Hd =:= "module") orelse
+                (Hd =:= "import") orelse
+                (Hd =:= "export") orelse
+                (Hd =:= "trait") orelse
+                (Hd =:= "impl") orelse
+                (Hd =:= "newtype") orelse
+                (Hd =:= "declare") orelse
+                (Hd =:= "extern") orelse
+                (Hd =:= "ffi-extern"))
+    end.
+
+%% Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
+xa_dw_struct_names(Nm, Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> [("make-" ++ Nm) | al_cons((Nm ++ "-p"), Acc)];
+        false ->
+            F = al_car(Fields),
+            xa_dw_struct_names(Nm, al_cdr(Fields), [(Nm ++ ("-with-" ++ F)) | al_cons((Nm ++ ("-" ++ F)), Acc)])
+    end.
+
+%% Field names of the struct field specs from `i` up to the form's closing parenthesis.
+xa_dw_struct_fields(S, I, N, Acc) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case ((J >= N) orelse (al_at(S, J) =:= 41)) of
+        true -> lists:reverse(Acc);
+        false -> case (al_at(S, J) =:= 40) of
+            true -> R = xa_dw_read_sym(S, al_wrap((J + 1)), N),
+            xa_dw_struct_fields(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                case (R =:= nil orelse R =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_car(R), Acc)
+                end
+            );
+            false -> R_1 = xa_dw_read_sym(S, J, N),
+            xa_dw_struct_fields(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                case (R_1 =:= nil orelse R_1 =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_car(R_1), Acc)
+                end
+            )
+        end
+    end.
+
+%% Record `(name . off)` for every name in `names`, each qualified by `pfx`.
+xa_dw_add_names(Names, Pfx, Off, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> xa_dw_add_names(al_cdr(Names), Pfx, Off, al_cons(al_cons((Pfx ++ al_car(Names)), Off), Acc))
+    end.
+
+%% Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
+%% generated names, or nothing.
+xa_dw_form_entries(S, N, J, Hd, He, Pfx, Acc) ->
+    case al_truthy(xa_dw_def_head_p(Hd)) of
+        true -> Nm = xa_dw_read_def_name(S, He, N),
+        case (Nm =:= nil orelse Nm =:= []) of
+            true -> Acc;
+            false -> al_cons(al_cons((Pfx ++ Nm), J), Acc)
+        end;
+        false -> case ((Hd =:= "struct") orelse (Hd =:= "defstruct")) of
+            true -> K = xa_dw_skip_ws(S, He, N),
+            Nm_1 = xa_dw_read_def_name(S, He, N),
+            After = xa_dw_skip_datum(S, K, N, 0),
+            case (Nm_1 =:= nil orelse Nm_1 =:= []) of
+                true -> Acc;
+                false -> xa_dw_add_names(xa_dw_struct_names(Nm_1, xa_dw_struct_fields(S, After, N, nil), nil), Pfx, J, Acc)
+            end;
+            false -> case (Hd =:= "data") of
+                true -> K_1 = xa_dw_skip_ws(S, He, N),
+                Nm_2 = xa_dw_read_def_name(S, He, N),
+                case (Nm_2 =:= nil orelse Nm_2 =:= []) of
+                    true -> Acc;
+                    false ->
+                        xa_dw_add_names(
+                            al_cons((Nm_2 ++ "-p"), xa_dw_data_names(S, xa_dw_skip_datum(S, K_1, N, 0), N, nil)),
+                            Pfx,
+                            J,
+                            Acc
+                        )
+                end;
+                false -> case (Hd =:= "impl") of
+                    true -> xa_dw_impl_entries(S, N, He, Acc);
+                    false -> Acc
+                end
+            end
+        end
+    end.
+
+%% Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
+%% constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
+xa_dw_data_names(S, I, N, Acc) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case ((J >= N) orelse (al_at(S, J) =:= 41)) of
+        true -> Acc;
+        false -> case (al_at(S, J) =:= 40) of
+            true -> R = xa_dw_read_sym(S, al_wrap((J + 1)), N),
+            xa_dw_data_names(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                case (R =:= nil orelse R =:= []) of
+                    true -> Acc;
+                    false ->
+                        xa_dw_variant_names(
+                            al_car(R),
+                            xa_dw_struct_fields(S, al_cdr(R), N, nil),
+                            [al_car(R) | al_cons((al_car(R) ++ "-p"), Acc)]
+                        )
+                end
+            );
+            false -> R_1 = xa_dw_read_sym(S, J, N),
+            xa_dw_data_names(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                case (R_1 =:= nil orelse R_1 =:= []) of
+                    true -> Acc;
+                    false -> [al_car(R_1) | al_cons((al_car(R_1) ++ "-p"), Acc)]
+                end
+            )
+        end
+    end.
+
+%% Accessor names `<variant>-<field>` of a variant's fields.
+xa_dw_variant_names(V, Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> Acc;
+        false -> xa_dw_variant_names(V, al_cdr(Fields), al_cons((V ++ ("-" ++ al_car(Fields))), Acc))
+    end.
+
+%% Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
+%% `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
+%% structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
+xa_dw_impl_entries(S, N, He, Acc) ->
+    K = xa_dw_skip_ws(S, He, N),
+    case (not ((K < N) andalso (al_at(S, K) =:= 40))) of
+        true -> Acc;
+        false ->
+            Tr = xa_dw_read_sym(S, al_wrap((K + 1)), N),
+            Ty = case (Tr =:= nil orelse Tr =:= []) of
+                true -> nil;
+                false -> xa_dw_read_sym(S, al_cdr(Tr), N)
+            end,
+            case ((Tr =:= nil orelse Tr =:= []) orelse (Ty =:= nil orelse Ty =:= [])) of
+                true -> Acc;
+                false -> xa_dw_impl_methods(S, xa_dw_skip_datum(S, K, N, 0), N, al_car(Tr), al_car(Ty), Acc)
+            end
+    end.
+
+%% Method entries of an impl body from `i` to its closing parenthesis.
+xa_dw_impl_methods(S, I, N, Tr, Ty, Acc) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case ((J >= N) orelse (al_at(S, J) =:= 41)) of
+        true -> Acc;
+        false -> case (al_at(S, J) =:= 40) of
+            true -> H = xa_dw_read_sym(S, al_wrap((J + 1)), N),
+            Nm = case (al_truthy(H) andalso al_truthy(xa_dw_def_head_p(al_car(H)))) of
+                true -> xa_dw_read_def_name(S, al_cdr(H), N);
+                false -> nil
+            end,
+            xa_dw_impl_methods(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                Tr,
+                Ty,
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(xa_tr_impl_name(Tr, Ty, Nm), J), Acc)
+                end
+            );
+            false -> xa_dw_impl_methods(S, xa_dw_skip_datum(S, J, N, 0), N, Tr, Ty, Acc)
+        end
+    end.
+
+%% Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
+xa_dw_scan_module(S, I, N, Pfx, Acc) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case ((J >= N) orelse (al_at(S, J) =:= 41)) of
+        true -> Acc;
+        false -> case (al_at(S, J) =:= 40) of
+            true -> H = xa_dw_read_sym(S, al_wrap((J + 1)), N),
+            xa_dw_scan_module(
+                S,
+                xa_dw_skip_datum(S, J, N, 0),
+                N,
+                Pfx,
+                case (H =:= nil orelse H =:= []) of
+                    true -> Acc;
+                    false -> xa_dw_form_entries(S, N, J, al_car(H), al_cdr(H), Pfx, Acc)
+                end
+            );
+            false -> xa_dw_scan_module(S, xa_dw_skip_datum(S, J, N, 0), N, Pfx, Acc)
+        end
+    end.
+
+%% Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
+%% `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
+%% forms every top-level datum as reversed `(offset . declaration-p)` pairs.
+xa_dw_scan_top(S, I, N, Acc, Init, Forms) ->
+    J = xa_dw_skip_ws(S, I, N),
+    case (J >= N) of
+        true -> al_vec([Acc, Init, Forms]);
+        false ->
+            E = xa_dw_skip_datum(S, J, N, 0),
+            H = case (al_at(S, J) =:= 40) of
+                true -> xa_dw_read_sym(S, al_wrap((J + 1)), N);
+                false -> nil
+            end,
+            Hd = case (H =:= nil orelse H =:= []) of
+                true -> "";
+                false -> al_car(H)
+            end,
+            Decl = xa_dw_decl_head_p(Hd),
+            Init2 = case ((Init < 0) andalso (not al_truthy(Decl))) of
+                true -> J;
+                false -> Init
+            end,
+            Forms2 = al_cons(al_cons(J, Decl), Forms),
+            case (Hd =:= "module") of
+                true -> M = xa_dw_read_sym(S, al_cdr(H), N),
+                xa_dw_scan_top(
+                    S,
+                    E,
+                    N,
+                    case (M =:= nil orelse M =:= []) of
+                        true -> Acc;
+                        false -> xa_dw_scan_module(S, al_cdr(M), N, (al_car(M) ++ "/"), Acc)
+                    end,
+                    Init2,
+                    Forms2
+                );
+                false -> case (H =:= nil orelse H =:= []) of
+                    true -> xa_dw_scan_top(S, E, N, Acc, Init2, Forms2);
+                    false -> xa_dw_scan_top(S, E, N, xa_dw_form_entries(S, N, J, Hd, al_cdr(H), "", Acc), Init2, Forms2)
+                end
+            end
+    end.
+
+%% One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
+xa_dw_offs_lines(S, Offs, Pos, Line, Acc) ->
+    case (Offs =:= nil orelse Offs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nl = string_find(S, "\n", Pos),
+            case ((Nl >= 0) andalso (Nl < al_car(Offs))) of
+                true -> xa_dw_offs_lines(S, Offs, al_wrap((Nl + 1)), al_wrap((Line + 1)), Acc);
+                false -> xa_dw_offs_lines(S, al_cdr(Offs), Pos, Line, al_cons(Line, Acc))
+            end
+    end.
+
+%% Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
+%% definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
+xa_dw_lines_map(Names, Lines, File, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false ->
+            xa_dw_lines_map(
+                al_cdr(Names),
+                al_cdr(Lines),
+                File,
+                al_put(M, al_car(Names), al_cons(File, al_car(Lines)))
+            )
+    end.
+
+%% Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
+%% `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
+%% top-level form as ascending `(line . declaration-p)` pairs.
+xa_dw_scan_source(S, File, M) ->
+    N = al_len(S),
+    Start = case ((N >= 2) andalso al_truthy(string_eq_at(S, 0, "#!"))) of
+        true -> xa_std_tok_comment(S, 2, N);
+        false -> 0
+    end,
+    R = xa_dw_scan_top(S, Start, N, nil, -1, nil),
+    Ents = lists:reverse(al_at(R, 0)),
+    Fofs = lists:reverse(al_at(R, 2)),
+    Offs = (xa_dw_ents_offs(Ents, nil) ++ xa_dw_forms_offs(Fofs, nil)),
+    Sorted = xa_dwc_dedup(xa_dwc_isort(Offs), -1, nil),
+    Lm = xa_dw_off_line_map(Sorted, xa_dw_offs_lines(S, Sorted, 0, 1, nil), #{}),
+    al_vec([
+        xa_dw_lines_map(xa_dw_ents_names(Ents, nil), xa_dw_ents_lines(Ents, Lm, nil), File, M),
+        case (al_at(R, 1) < 0) of
+            true -> -1;
+            false -> maps:get(al_at(R, 1), Lm, nil)
+        end,
+        xa_dw_forms_lines(Fofs, Lm, nil)
+    ]).
+
+%% Offsets of `(offset . declaration-p)` forms, in order.
+xa_dw_forms_offs(Fofs, Acc) ->
+    case (Fofs =:= nil orelse Fofs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_forms_offs(al_cdr(Fofs), al_cons(al_car(al_car(Fofs)), Acc))
+    end.
+
+%% `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
+xa_dw_forms_lines(Fofs, Lm, Acc) ->
+    case (Fofs =:= nil orelse Fofs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_dw_forms_lines(
+                al_cdr(Fofs),
+                Lm,
+                al_cons(al_cons(maps:get(al_car(al_car(Fofs)), Lm, nil), al_cdr(al_car(Fofs))), Acc)
+            )
+    end.
+
+%% Offsets of scanner entries, in order.
+xa_dw_ents_offs(Ents, Acc) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_ents_offs(al_cdr(Ents), al_cons(al_cdr(al_car(Ents)), Acc))
+    end.
+
+%% Names of scanner entries, in order.
+xa_dw_ents_names(Ents, Acc) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_ents_names(al_cdr(Ents), al_cons(al_car(al_car(Ents)), Acc))
+    end.
+
+%% Lines of scanner entries, in order, through an offset -> line map.
+xa_dw_ents_lines(Ents, Lm, Acc) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_ents_lines(al_cdr(Ents), Lm, al_cons(maps:get(al_cdr(al_car(Ents)), Lm, nil), Acc))
+    end.
+
+%% Map each offset to its line.
+xa_dw_off_line_map(Offs, Lines, M) ->
+    case (Offs =:= nil orelse Offs =:= []) of
+        true -> M;
+        false -> xa_dw_off_line_map(al_cdr(Offs), al_cdr(Lines), al_put(M, al_car(Offs), al_car(Lines)))
+    end.
+
+%% True for a code label that starts a function (not a local block, jump-table landing or `-g` statement label).
+xa_dw_fn_label_p(Lbl) ->
+    (is_list(Lbl) andalso
+        (al_len(Lbl) > 0) andalso
+        (not (al_at(Lbl, 0) =:= 46)) andalso
+        (not al_truthy(xa_dw_prefix_p(Lbl, "xjta_"))) andalso
+        (not al_truthy(xa_dw_prefix_p(Lbl, "xjtd_"))) andalso
+        (not al_truthy(xa_dw_prefix_p(Lbl, "xdbg_")))).
+
+%% Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64).
+xa_dw_lbl_addr(V) ->
+    case (is_list(V) andalso V =/= []) of
+        true -> al_car(V);
+        false -> V
+    end.
+
+%% Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
+xa_dw_code_labels(Lbls, Tbl, Lo, Hi, M) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> M;
+        false ->
+            L = al_car(Lbls),
+            A = case is_list(L) of
+                true -> xa_dw_lbl_addr(maps:get(L, Tbl, nil));
+                false -> nil
+            end,
+            case (is_number(A) andalso (A >= Lo) andalso (A < Hi) andalso al_truthy(xa_dw_fn_label_p(L))) of
+                true -> xa_dw_code_labels(al_cdr(Lbls), Tbl, Lo, Hi, al_put(M, A, al_cons(L, maps:get(A, M, nil))));
+                false -> xa_dw_code_labels(al_cdr(Lbls), Tbl, Lo, Hi, M)
+            end
+    end.
+
+%% fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
+xa_dw_fid_names(Names, Funs, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false ->
+            Rec = xa_sb_get_val(al_car(Names), Funs),
+            xa_dw_fid_names(
+                al_cdr(Names),
+                Funs,
+                case ((is_list(Rec) andalso Rec =/= []) andalso is_number(al_car(Rec))) of
+                    true -> al_put(M, al_car(Rec), al_car(Names));
+                    false -> M
+                end
+            )
+    end.
+
+%% `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
+%% definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+xa_dw_chunk_split(L) ->
+    case (al_truthy(xa_dw_prefix_p(L, "_c")) andalso (al_len(L) > 3)) of
+        true ->
+            Us = string_find(L, "_", 2),
+            case ((Us > 2) andalso (not al_null(xa_dw_digits(al_sub(L, 0, Us), 2)))) of
+                true -> al_cons(al_sub(L, 0, al_wrap((Us + 1))), al_sub(L, al_wrap((Us + 1)), al_len(L)));
+                false -> al_cons("", L)
+            end;
+        false -> al_cons("", L)
+    end.
+
+%% Lambda key (chunk prefix and index) -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` /
+%% `xclo_lam_t_<idx>` closure labels of the label table, chunk-prefixed or not.
+xa_dw_lam_owners(Lbls, M) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> M;
+        false ->
+            L = al_car(Lbls),
+            Cs = case is_list(L) of
+                true -> xa_dw_chunk_split(L);
+                false -> al_cons("", "")
+            end,
+            R = al_cdr(Cs),
+            case al_truthy(xa_dw_prefix_p(R, "xclo_lam_t_")) of
+                true -> Idx = xa_dw_digits(R, 11),
+                xa_dw_lam_owners(
+                    al_cdr(Lbls),
+                    case (Idx =:= nil orelse Idx =:= []) of
+                        true -> M;
+                        false -> al_put(M, xa_dw_lam_key(al_car(Cs), Idx), -1)
+                    end
+                );
+                false -> case al_truthy(xa_dw_prefix_p(R, "xclo_lam_f")) of
+                    true -> Us = string_find(R, "_", 10),
+                    Fid = case (Us < 0) of
+                        true -> nil;
+                        false -> xa_dw_digits(al_sub(R, 0, Us), 10)
+                    end,
+                    Idx_1 = case (Us < 0) of
+                        true -> nil;
+                        false -> xa_dw_digits(R, al_wrap((Us + 1)))
+                    end,
+                    xa_dw_lam_owners(
+                        al_cdr(Lbls),
+                        case ((Fid =:= nil orelse Fid =:= []) orelse (Idx_1 =:= nil orelse Idx_1 =:= [])) of
+                            true -> M;
+                            false -> al_put(M, xa_dw_lam_key(al_car(Cs), Idx_1), Fid)
+                        end
+                    );
+                    false -> xa_dw_lam_owners(al_cdr(Lbls), M)
+                end
+            end
+    end.
+
+%% Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+xa_dw_lam_key(Pfx, Idx) ->
+    (Pfx ++ al_str(Idx)).
+
+%% Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
+%% for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+xa_dw_user_name(Lbl, Fidn, Lamo) ->
+    case (Lbl =:= "xfn___air_top_init") of
+        true -> "__air_top_init";
+        false -> case al_truthy(xa_dw_prefix_p(al_cdr(xa_dw_chunk_split(Lbl)), "xfn_lam_")) of
+            true -> Cs = xa_dw_chunk_split(Lbl),
+            Idx = xa_dw_digits(al_cdr(Cs), 8),
+            Ofid = case (Idx =:= nil orelse Idx =:= []) of
+                true -> nil;
+                false -> maps:get(xa_dw_lam_key(al_car(Cs), Idx), Lamo, nil)
+            end,
+            Owner = case (Ofid =:= nil orelse Ofid =:= []) of
+                true -> nil;
+                false -> case (Ofid < 0) of
+                    true -> "toplevel";
+                    false -> maps:get(Ofid, Fidn, nil)
+                end
+            end,
+            case (Idx =:= nil orelse Idx =:= []) of
+                true -> nil;
+                false ->
+                    (case (Owner =:= nil orelse Owner =:= []) of
+    true -> "lambda";
+    false -> Owner
+end ++ (".lambda" ++ al_str(Idx)))
+            end;
+            false -> case al_truthy(xa_dw_prefix_p(Lbl, "xfn_")) of
+                true -> Fid = xa_dw_digits(Lbl, 4),
+                case (Fid =:= nil orelse Fid =:= []) of
+                    true -> nil;
+                    false -> maps:get(Fid, Fidn, nil)
+                end;
+                false -> case al_truthy(xa_dw_prefix_p(Lbl, "xfn:")) of
+                    true -> al_sub(Lbl, 4, al_len(Lbl));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+%% `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+xa_dw_strip_lam(Name, I, Best) ->
+    D = string_find(Name, ".lambda", I),
+    case (D < 0) of
+        true ->
+            case ((Best > 0) andalso al_truthy(xa_dw_digits(Name, al_wrap((Best + 7))))) of
+                true -> al_sub(Name, 0, Best);
+                false -> Name
+            end;
+        false -> xa_dw_strip_lam(Name, al_wrap((D + 1)), D)
+    end.
+
+%% Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+%% specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
+xa_dw_line_key(Name) ->
+    Base = xa_dw_strip_lam(Name, 0, -1),
+    X = string_find(Base, "__xat_", 0),
+    case (X > 0) of
+        true -> al_sub(Base, 0, X);
+        false -> Base
+    end.
+
+%% CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+%% entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+%% frame, else 0.
+xa_dw_seed_kind(Lbls) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> 0;
+        false -> case ((al_car(Lbls) =:= "_start") orelse
+            (al_car(Lbls) =:= "rt_acr_ctx_trampoline") orelse
+            (al_car(Lbls) =:= "rt_acr_a64_ctx_trampoline")) of
+            true -> 2;
+            false -> case ((al_car(Lbls) =:= "rt_tail_guard_ret") orelse (al_car(Lbls) =:= "rt_try_catch")) of
+                true -> 1;
+                false -> xa_dw_seed_kind(al_cdr(Lbls))
+            end
+        end
+    end.
+
+%% Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
+xa_dw_primary_label(Lbls, Best) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> Best;
+        false -> case (Best =:= nil orelse Best =:= []) of
+            true -> xa_dw_primary_label(al_cdr(Lbls), al_car(Lbls));
+            false -> case (al_truthy(xa_dw_prefix_p(al_car(Lbls), "xfn")) andalso
+                (not al_truthy(xa_dw_prefix_p(Best, "xfn")))) of
+                true -> xa_dw_primary_label(al_cdr(Lbls), al_car(Lbls));
+                false -> case (al_truthy(xa_dw_prefix_p(Best, "xfn")) andalso
+                    (not al_truthy(xa_dw_prefix_p(al_car(Lbls), "xfn")))) of
+                    true -> xa_dw_primary_label(al_cdr(Lbls), Best);
+                    false -> case (al_len(al_car(Lbls)) < al_len(Best)) of
+                        true -> xa_dw_primary_label(al_cdr(Lbls), al_car(Lbls));
+                        false -> case ((al_len(al_car(Lbls)) =:= al_len(Best)) andalso
+                            al_truthy(xa_dw_str_less_p(al_car(Lbls), Best, 0))) of
+                            true -> xa_dw_primary_label(al_cdr(Lbls), al_car(Lbls));
+                            false -> xa_dw_primary_label(al_cdr(Lbls), Best)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Byte-wise lexicographic order of two strings of equal length from index `i`.
+xa_dw_str_less_p(A, B, I) ->
+    case (I >= al_len(A)) of
+        true -> nil;
+        false -> case (al_at(A, I) < al_at(B, I)) of
+            true -> true;
+            false -> case (al_at(A, I) > al_at(B, I)) of
+                true -> nil;
+                false -> xa_dw_str_less_p(A, B, al_wrap((I + 1)))
+            end
+        end
+    end.
+
+%% First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
+xa_dw_rt_line(Lbls, M, Pseudo) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> al_cons(Pseudo, 1);
+        false -> case maps:is_key(al_car(Lbls), M) of
+            true -> maps:get(al_car(Lbls), M, nil);
+            false -> xa_dw_rt_line(al_cdr(Lbls), M, Pseudo)
+        end
+    end.
+
+%% Build the function records from ascending start addresses `starts` (the last ends at `hi`). `ctx` is
+%% `#(addr->labels fid->name lambda->owner name->(file . line) init-line rt-name->(file . line) rt-pseudo-file)`;
+%% user records take file indices of the program's sources, runtime records those of the runtime CU.
+xa_dw_fn_records(Starts, Hi, Ctx, Acc) ->
+    case (Starts =:= nil orelse Starts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Starts),
+            End = case al_null(al_cdr(Starts)) of
+                true -> Hi;
+                false -> al_car(al_cdr(Starts))
+            end,
+            Lbls = maps:get(A, al_at(Ctx, 0), nil),
+            Prim = xa_dw_primary_label(Lbls, nil),
+            Uname = xa_dw_user_name(Prim, al_at(Ctx, 1), al_at(Ctx, 2)),
+            TopP = (Prim =:= "xfn___air_top_init"),
+            Kf = case (Uname =:= nil orelse Uname =:= []) of
+                true -> al_cons(nil, xa_dw_rt_line(Lbls, al_at(Ctx, 5), al_at(Ctx, 6)));
+                false -> case al_truthy(TopP) of
+                    true -> al_cons(true, case (al_at(Ctx, 4) < 0) of
+    true -> nil;
+    false -> al_cons(1, al_at(Ctx, 4))
+end);
+                    false -> xa_dw_user_fl(Uname, Ctx)
+                end
+            end,
+            Fl = al_cdr(Kf),
+            xa_dw_fn_records(
+                al_cdr(Starts),
+                Hi,
+                Ctx,
+                al_cons(al_vec([
+                    A,
+                    End,
+                    case (Uname =:= nil orelse Uname =:= []) of
+                        true -> Prim;
+                        false -> Uname
+                    end,
+                    al_car(Kf),
+                    case (Fl =:= nil orelse Fl =:= []) of
+                        true -> 0;
+                        false -> al_car(Fl)
+                    end,
+                    case (Fl =:= nil orelse Fl =:= []) of
+                        true -> 0;
+                        false -> al_cdr(Fl)
+                    end,
+                    xa_dw_seed_kind(Lbls),
+                    Lbls
+                ]), Acc)
+            )
+    end.
+
+%% `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+%% its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+%% `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+%% The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+xa_dw_user_fl(Uname, Ctx) ->
+    Key = xa_dw_line_key(Uname),
+    Ufl = xa_dw_get2(al_at(Ctx, 3), Uname, Key),
+    Sfl = case (Ufl =:= nil orelse Ufl =:= []) of
+        true -> xa_dw_get2(al_at(Ctx, 5), Uname, Key);
+        false -> nil
+    end,
+    case (Sfl =:= nil orelse Sfl =:= []) of
+        true -> al_cons(true, Ufl);
+        false -> al_cons(rt, Sfl)
+    end.
+
+%% Value of key `a` in map `m`, else of key `b` (nil when neither is present).
+xa_dw_get2(M, A, B) ->
+    V = maps:get(A, M, nil),
+    case (V =:= nil orelse V =:= []) of
+        true -> maps:get(B, M, nil);
+        false -> V
+    end.
+
+%% Function id of a record's `xfn_<fid>` label, or -1.
+xa_dw_rec_fid(Lbls) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> -1;
+        false -> case (al_truthy(xa_dw_prefix_p(al_car(Lbls), "xfn_")) andalso
+            al_truthy(xa_dw_digits(al_car(Lbls), 4))) of
+            true -> xa_dw_digits(al_car(Lbls), 4);
+            false -> xa_dw_rec_fid(al_cdr(Lbls))
+        end
+    end.
+
+%% fid -> `(file . line)` of the user records with a line.
+xa_dw_known_fids(Fs, M) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> M;
+        false ->
+            F = al_car(Fs),
+            Fid = xa_dw_rec_fid(al_at(F, 7)),
+            xa_dw_known_fids(
+                al_cdr(Fs),
+                case ((al_at(F, 3) =:= true) andalso (al_at(F, 5) > 0) andalso (Fid >= 0)) of
+                    true -> al_put(M, Fid, al_cons(al_at(F, 4), al_at(F, 5)));
+                    false -> M
+                end
+            )
+    end.
+
+%% Largest key of ascending `ks` below `u` (-1 when none).
+xa_dw_below(Ks, U, Best) ->
+    case ((Ks =:= nil orelse Ks =:= []) orelse (al_car(Ks) >= U)) of
+        true -> Best;
+        false -> xa_dw_below(al_cdr(Ks), U, al_car(Ks))
+    end.
+
+%% Smallest key of ascending `ks` above `u` (-1 when none).
+xa_dw_above(Ks, U) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> -1;
+        false -> case (al_car(Ks) > U) of
+            true -> al_car(Ks);
+            false -> xa_dw_above(al_cdr(Ks), U)
+        end
+    end.
+
+%% Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
+xa_dw_form_between(Forms, Lo, Hi) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> 0;
+        false -> case ((al_car(al_car(Forms)) > Lo) andalso
+            (al_car(al_car(Forms)) < Hi) andalso
+            (not al_truthy(al_cdr(al_car(Forms))))) of
+            true -> al_car(al_car(Forms));
+            false -> xa_dw_form_between(al_cdr(Forms), Lo, Hi)
+        end
+    end.
+
+%% `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+%% and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
+xa_dw_fallback_line(U, Km, Ks, Fm) ->
+    Lo = xa_dw_below(Ks, U, -1),
+    Hi = xa_dw_above(Ks, U),
+    Lof = case (Lo < 0) of
+        true -> nil;
+        false -> maps:get(Lo, Km, nil)
+    end,
+    Hif = case (Hi < 0) of
+        true -> nil;
+        false -> maps:get(Hi, Km, nil)
+    end,
+    File = case al_truthy(Lof) of
+        true -> al_car(Lof);
+        false -> case al_truthy(Hif) of
+            true -> al_car(Hif);
+            false -> 1
+        end
+    end,
+    Lol = case (al_truthy(Lof) andalso (al_car(Lof) =:= File)) of
+        true -> al_cdr(Lof);
+        false -> 0
+    end,
+    Hil = case (al_truthy(Hif) andalso (al_car(Hif) =:= File)) of
+        true -> al_cdr(Hif);
+        false -> 1073741823
+    end,
+    Between = xa_dw_form_between(maps:get(File, Fm, nil), Lol, Hil),
+    al_cons(File, case (Between > 0) of
+    true -> Between;
+    false -> case (Lol > 0) of
+        true -> Lol;
+        false -> case (Hil < 1073741823) of
+            true -> Hil;
+            false -> Fs = maps:get(File, Fm, nil),
+            case (Fs =:= nil orelse Fs =:= []) of
+                true -> 1;
+                false -> al_car(al_car(Fs))
+            end
+        end
+    end
+end).
+
+%% Copy of record `f` with file and line.
+xa_dw_with_line(F, Fl) ->
+    al_vec([
+        al_at(F, 0),
+        al_at(F, 1),
+        al_at(F, 2),
+        al_at(F, 3),
+        al_car(Fl),
+        al_cdr(Fl),
+        al_at(F, 6),
+        al_at(F, 7)
+    ]).
+
+%% Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
+%% names to `(file . line)`).
+xa_dw_fill_pass(Fs, Km, Ks, Fm, Nm, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Fid = xa_dw_rec_fid(al_at(F, 7)),
+            Owner = case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false -> maps:get(xa_dw_line_key(al_at(F, 2)), Nm, nil)
+            end,
+            xa_dw_fill_pass(
+                al_cdr(Fs),
+                Km,
+                Ks,
+                Fm,
+                Nm,
+                al_cons(case ((not al_truthy(al_at(F, 3))) orelse (al_at(F, 5) > 0)) of
+                    true -> F;
+                    false -> case ((Nm =:= nil orelse Nm =:= []) andalso (Fid >= 0)) of
+                        true -> xa_dw_with_line(F, xa_dw_fallback_line(Fid, Km, Ks, Fm));
+                        false -> case (Nm =:= nil orelse Nm =:= []) of
+                            true -> F;
+                            false -> case al_truthy(Owner) of
+                                true -> xa_dw_with_line(F, Owner);
+                                false -> xa_dw_with_line(
+                                    F,
+                                    al_cons(1, begin
+                                        Fs1 = maps:get(1, Fm, nil),
+                                        case (Fs1 =:= nil orelse Fs1 =:= []) of
+                                            true -> 1;
+                                            false -> al_car(al_car(Fs1))
+                                        end
+                                    end)
+                                )
+                            end
+                        end
+                    end
+                end, Acc)
+            )
+    end.
+
+%% name -> `(file . line)` of the lined user records.
+xa_dw_name_lines(Fs, M) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> M;
+        false ->
+            xa_dw_name_lines(
+                al_cdr(Fs),
+                case ((al_at(al_car(Fs), 3) =:= true) andalso (al_at(al_car(Fs), 5) > 0)) of
+                    true -> al_put(M, al_at(al_car(Fs), 2), al_cons(al_at(al_car(Fs), 4), al_at(al_car(Fs), 5)));
+                    false -> M
+                end
+            )
+    end.
+
+%% Records with a line for every user function (see the section comment).
+xa_dw_fill_lines(Fs, Fm) ->
+    Km = xa_dw_known_fids(Fs, #{}),
+    Ks = xa_dwc_isort(maps:keys(Km)),
+    P1 = xa_dw_fill_pass(Fs, Km, Ks, Fm, nil, nil),
+    xa_dw_fill_pass(P1, Km, Ks, Fm, xa_dw_name_lines(P1, #{}), nil).
+
+%% Scan every readable program source of `paths` (file indices from 1) into one name -> `(file . line)` map;
+%% returns `#(map init-line forms)` with the init line of the first (main) source and a file -> forms map. The
+%% main source is scanned last, so its definitions win over same-named ones of the files it imports.
+% !caps: (!fs-ro !try)
+xa_dw_scan_sources(Paths) ->
+    R = xa_dw_scan_files(al_cdr(Paths), 2, #{}, -1, #{}),
+    M = xa_dw_scan_files(
+        case (Paths =:= nil orelse Paths =:= []) of
+            true -> nil;
+            false -> [al_car(Paths)]
+        end,
+        1,
+        al_at(R, 0),
+        -1,
+        al_at(R, 2)
+    ),
+    M.
+
+%% Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
+%% line found for file 1. Returns `#(map init-line forms)`.
+% !caps: (!fs-ro !try)
+xa_dw_scan_files(Paths, File, M, Init, Fm) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> al_vec([M, Init, Fm]);
+        false ->
+            R = al_try(fun() -> read_file(al_car(Paths)) end),
+            Txt = case ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1))) of
+                true -> al_at(R, 1);
+                false -> nil
+            end,
+            Sr = case (Txt =:= nil orelse Txt =:= []) of
+                true -> nil;
+                false -> xa_dw_scan_source(Txt, File, M)
+            end,
+            xa_dw_scan_files(
+                al_cdr(Paths),
+                al_wrap((File + 1)),
+                case (Sr =:= nil orelse Sr =:= []) of
+                    true -> M;
+                    false -> al_at(Sr, 0)
+                end,
+                case (al_truthy(Sr) andalso (File =:= 1)) of
+                    true -> al_at(Sr, 1);
+                    false -> Init
+                end,
+                case (Sr =:= nil orelse Sr =:= []) of
+                    true -> Fm;
+                    false -> al_put(Fm, File, al_at(Sr, 2))
+                end
+            )
+    end.
+
+%% Earliest of two `string-find` results (-1 = absent).
+xa_dw_min_pos(A, B) ->
+    case (A < 0) of
+        true -> B;
+        false -> case (B < 0) of
+            true -> A;
+            false -> case (A < B) of
+                true -> A;
+                false -> B
+            end
+        end
+    end.
+
+%% Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
+%% v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+%% (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+%% definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+xa_dw_rt_entries(S, I, N, A64, Acc) ->
+    R = string_find(S, "routine \"", I),
+    L = case al_truthy(A64) of
+        true -> -1;
+        false -> string_find(S, "(label \"", I)
+    end,
+    A = case al_truthy(A64) of
+        true -> string_find(S, "\n    (list 'lbl \"", I);
+        false -> -1
+    end,
+    C = case al_truthy(A64) of
+        true -> string_find(S, "(cons '(lbl \"", I);
+        false -> -1
+    end,
+    D = string_find(S, "(def rt_", I),
+    U = string_find(S, "(defun ", I),
+    K = string_find(S, "(defun-local ", I),
+    J = xa_dw_min_pos(
+        xa_dw_min_pos(xa_dw_min_pos(R, L), xa_dw_min_pos(A, C)),
+        xa_dw_min_pos(D, xa_dw_min_pos(U, K))
+    ),
+    case (J < 0) of
+        true -> lists:reverse(Acc);
+        false -> case ((J =:= D) orelse (J =:= U) orelse (J =:= K)) of
+            true -> B = al_wrap((J + case (J =:= D) of
+    true -> 5;
+    false -> case (J =:= U) of
+        true -> 7;
+        false -> 13
+    end
+end)),
+            E = case (B < N) of
+                true -> xa_std_scan_atom(S, al_wrap((B + 1)), N);
+                false -> B
+            end,
+            xa_dw_rt_entries(
+                S,
+                E,
+                N,
+                A64,
+                case ((B >= N) orelse al_truthy(xa_std_is_delim(al_at(S, B)))) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(al_sub(S, B, E), J), Acc)
+                end
+            );
+            false -> Q = al_wrap((string_find(S, "\"", J) + 1)),
+            E_1 = string_find(S, "\"", Q),
+            Off = case (J =:= A) of
+                true -> al_wrap((J + 1));
+                false -> J
+            end,
+            case (E_1 < 0) of
+                true -> lists:reverse(Acc);
+                false -> xa_dw_rt_entries(S, al_wrap((E_1 + 1)), N, A64, al_cons(al_cons(al_sub(S, Q, E_1), Off), Acc))
+            end
+        end
+    end.
+
+%% Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+%% (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+xa_dw_scan_rt_source(S, File, M, A64) ->
+    Ents = xa_dw_rt_entries(S, 0, al_len(S), A64, nil),
+    Offs = xa_dw_ents_offs(Ents, nil),
+    Lm = xa_dw_off_line_map(Offs, xa_dw_offs_lines(S, Offs, 0, 1, nil), #{}),
+    xa_dw_lines_map(xa_dw_ents_names(Ents, nil), xa_dw_ents_lines(Ents, Lm, nil), File, M).
+
+%% Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
+% !caps: (!fs-ro !try)
+xa_dw_scan_rt_sources(Paths, File, M, A64) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> M;
+        false ->
+            R = al_try(fun() -> read_file(al_car(Paths)) end),
+            Txt = case ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1))) of
+                true -> al_at(R, 1);
+                false -> nil
+            end,
+            xa_dw_scan_rt_sources(
+                al_cdr(Paths),
+                al_wrap((File + 1)),
+                case (Txt =:= nil orelse Txt =:= []) of
+                    true -> M;
+                    false -> xa_dw_scan_rt_source(Txt, File, M, A64)
+                end,
+                A64
+            )
+    end.
+
+%% Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
+%% removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
+xa_dw_norm_path(P) ->
+    case (not (is_list(P) andalso (al_len(P) > 0) andalso (al_at(P, 0) =:= 47))) of
+        true -> P;
+        false ->
+            Segs = xa_dw_norm_segs(P, 1, al_len(P), nil),
+            case (Segs =:= nil orelse Segs =:= []) of
+                true -> "/";
+                false -> xa_dw_join(xa_dw_norm_join(lists:reverse(Segs), nil))
+            end
+    end.
+
+%% Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
+xa_dw_norm_segs(P, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            J = string_find(P, "/", I),
+            E = case (J < 0) of
+                true -> N;
+                false -> J
+            end,
+            Seg = al_sub(P, I, E),
+            xa_dw_norm_segs(
+                P,
+                al_wrap((E + 1)),
+                N,
+                case ((al_len(Seg) =:= 0) orelse (Seg =:= ".")) of
+                    true -> Acc;
+                    false -> case (Seg =:= "..") of
+                        true -> case (Acc =:= nil orelse Acc =:= []) of
+                            true -> Acc;
+                            false -> al_cdr(Acc)
+                        end;
+                        false -> al_cons(Seg, Acc)
+                    end
+                end
+            )
+    end.
+
+%% `("/" a "/" b ...)` from the segments `(a b ...)`.
+xa_dw_norm_join(Segs, Acc) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_norm_join(al_cdr(Segs), [al_car(Segs) | al_cons("/", Acc)])
+    end.
+
+%% `xa-dw-norm-path` over a list of paths.
+xa_dw_norm_all(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_norm_all(al_cdr(Ps), al_cons(xa_dw_norm_path(al_car(Ps)), Acc))
+    end.
+
+%% The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
+xa_dw_resolve_maps(Maps, Cdir, Acc) ->
+    case (Maps =:= nil orelse Maps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Old = al_car(al_car(Maps)),
+            Abs = case ((al_len(Old) > 0) andalso (al_at(Old, 0) =:= 47)) of
+                true -> Old;
+                false -> (Cdir ++ ("/" ++ Old))
+            end,
+            xa_dw_resolve_maps(
+                al_cdr(Maps),
+                Cdir,
+                al_cons(al_cons(xa_dw_norm_path(Abs), al_cdr(al_car(Maps))), Acc)
+            )
+    end.
+
+%% The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
+xa_dw_map_find(Maps, P) ->
+    case (Maps =:= nil orelse Maps =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_dw_dir_prefix_p(P, al_car(al_car(Maps)))) of
+            true -> al_car(Maps);
+            false -> xa_dw_map_find(al_cdr(Maps), P)
+        end
+    end.
+
+%% True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
+xa_dw_dir_prefix_p(P, Old) ->
+    N = al_len(Old),
+    case (N > 0) of
+        true ->
+            case al_truthy(xa_dw_prefix_p(P, Old)) of
+                true ->
+                    ((N =:= al_len(P)) orelse (al_at(Old, al_wrap((N - 1))) =:= 47) orelse (al_at(P, N) =:= 47));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
+%% the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
+xa_dw_map_path(Maps, P) ->
+    M = xa_dw_map_find(Maps, P),
+    case (M =:= nil orelse M =:= []) of
+        true -> P;
+        false ->
+            Rest0 = al_sub(P, al_len(al_car(M)), al_len(P)),
+            Rest = case ((al_len(Rest0) > 0) andalso (not (al_at(Rest0, 0) =:= 47))) of
+                true -> ("/" ++ Rest0);
+                false -> Rest0
+            end,
+            Nw = al_cdr(M),
+            Nn = al_len(Nw),
+            Nw2 = case ((Nn > 0) andalso (al_at(Nw, al_wrap((Nn - 1))) =:= 47) andalso (al_len(Rest) > 0)) of
+                true -> al_sub(Nw, 0, al_wrap((Nn - 1)));
+                false -> Nw
+            end,
+            (Nw2 ++ Rest)
+    end.
+
+%% `xa-dw-map-path` over a list of paths.
+xa_dw_map_all(Maps, Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_map_all(Maps, al_cdr(Ps), al_cons(xa_dw_map_path(Maps, al_car(Ps)), Acc))
+    end.
+
+%% Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
+xa_dw_rel_all(Root, Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            R = case is_list(Root) of
+                true -> (Root ++ "/");
+                false -> nil
+            end,
+            xa_dw_rel_all(
+                Root,
+                al_cdr(Ps),
+                al_cons(case (al_truthy(R) andalso al_truthy(xa_dw_prefix_p(P, R))) of
+                    true -> al_sub(P, al_len(R), al_len(P));
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% Displayed names of the `-g` source description `(comp-dir programs runtimes maps runtime-root)`:
+%% `#(comp-dir programs runtime-comp-dir runtimes)`, normalized and mapped (relative map prefixes resolved against
+%% comp-dir). The runtime compilation directory is the mapped checkout root when a map covers it, else "." (runtime
+%% file names are then `src/...` relative to wherever the debugger runs).
+xa_dw_display(Dbg) ->
+    Cdir = xa_dw_norm_path(al_nth(0, Dbg)),
+    Maps = xa_dw_resolve_maps(
+        al_nth(3, Dbg),
+        case is_list(Cdir) of
+            true -> Cdir;
+            false -> "/"
+        end,
+        nil
+    ),
+    Root = case is_list(al_nth(4, Dbg)) of
+        true -> xa_dw_norm_path(al_nth(4, Dbg));
+        false -> nil
+    end,
+    al_vec([
+        xa_dw_map_path(Maps, Cdir),
+        xa_dw_map_all(Maps, xa_dw_norm_all(al_nth(1, Dbg), nil), nil),
+        case (is_list(Root) andalso al_truthy(xa_dw_map_find(Maps, Root))) of
+            true -> xa_dw_map_path(Maps, Root);
+            false -> "."
+        end,
+        xa_dw_rel_all(al_nth(4, Dbg), al_nth(2, Dbg), nil)
+    ]).
+
+%% Producer string of the compile units.
+xa_dw_producer() ->
+    "Alien compiler (alien -g, DWARF 4 statement lines)".
+
+%% DWARF language code of the CUs: the start of the user range (0x8000), so consumers treat the source as an
+%% unknown language instead of applying C or assembler conventions.
+xa_dw_lang() ->
+    32768.
+
+%% The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
+%% subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
+%% location, 7 base type.
+xa_dw_abbrev() ->
+    xa_dwc_bytes(
+        lists:reverse([
+            1,
+            17,
+            1,
+            37,
+            8,
+            19,
+            5,
+            3,
+            8,
+            27,
+            8,
+            17,
+            1,
+            85,
+            23,
+            16,
+            23,
+            0,
+            0,
+            2,
+            46,
+            0,
+            3,
+            8,
+            58,
+            15,
+            59,
+            15,
+            17,
+            1,
+            18,
+            6,
+            0,
+            0,
+            3,
+            46,
+            0,
+            3,
+            8,
+            17,
+            1,
+            18,
+            6,
+            0,
+            0,
+            4,
+            46,
+            1,
+            3,
+            8,
+            58,
+            15,
+            59,
+            15,
+            17,
+            1,
+            18,
+            6,
+            0,
+            0,
+            5,
+            5,
+            0,
+            3,
+            8,
+            73,
+            19,
+            2,
+            23,
+            0,
+            0,
+            6,
+            5,
+            0,
+            3,
+            8,
+            73,
+            19,
+            0,
+            0,
+            7,
+            36,
+            0,
+            3,
+            8,
+            62,
+            11,
+            11,
+            11,
+            0,
+            0,
+            0
+        ])
+    ).
+
+%% DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
+%% fixnums).
+xa_dw_base_type_die() ->
+    xa_dw_join([xa_dw_u8(7), xa_dw_cstr("aln_value"), xa_dw_u8(5), xa_dw_u8(8)]).
+
+%% DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
+xa_dw_param_dies(Ps, Ty, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> xa_dw_join(lists:reverse(Acc));
+        false ->
+            P = al_car(Ps),
+            xa_dw_param_dies(
+                al_cdr(Ps),
+                Ty,
+                al_cons(case al_null(al_cdr(P)) of
+                    true -> xa_dw_join([xa_dw_u8(6), xa_dw_cstr(al_car(P)), xa_dw_u32(Ty)]);
+                    false -> xa_dw_join([xa_dw_u8(5), xa_dw_cstr(al_car(P)), xa_dw_u32(Ty), xa_dw_u32(al_cdr(P))])
+                end, Acc)
+            )
+    end.
+
+%% DIE bytes of one function record.
+xa_dw_subprogram_die(F) ->
+    case (al_at(F, 5) > 0) of
+        true ->
+            xa_dw_join(
+                [
+                    xa_dw_u8(2),
+                    xa_dw_cstr(al_at(F, 2)),
+                    xa_dw_uleb(al_at(F, 4)),
+                    xa_dw_uleb(al_at(F, 5)),
+                    xa_dw_u64(al_at(F, 0)),
+                    xa_dw_u32(al_wrap((al_at(F, 1) - al_at(F, 0))))
+                ]
+            );
+        false ->
+            xa_dw_join(
+                [
+                    xa_dw_u8(3),
+                    xa_dw_cstr(al_at(F, 2)),
+                    xa_dw_u64(al_at(F, 0)),
+                    xa_dw_u32(al_wrap((al_at(F, 1) - al_at(F, 0))))
+                ]
+            )
+    end.
+
+%% DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
+xa_dw_subprogram_die_params(F, Ps, Ty) ->
+    xa_dw_join(
+        [
+            xa_dw_u8(4),
+            xa_dw_cstr(al_at(F, 2)),
+            xa_dw_uleb(al_at(F, 4)),
+            xa_dw_uleb(al_at(F, 5)),
+            xa_dw_u64(al_at(F, 0)),
+            xa_dw_u32(al_wrap((al_at(F, 1) - al_at(F, 0)))),
+            xa_dw_param_dies(Ps, Ty, nil),
+            xa_dw_u8(0)
+        ]
+    ).
+
+%% DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
+%% the CU has no parameter information).
+xa_dw_subprogram_dies(Fs, Pm, Ty, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Ps = case (al_truthy(Pm) andalso (al_at(F, 5) > 0)) of
+                true -> maps:get(al_at(F, 0), Pm, nil);
+                false -> nil
+            end,
+            xa_dw_subprogram_dies(
+                al_cdr(Fs),
+                Pm,
+                Ty,
+                al_cons(case (Ps =:= nil orelse Ps =:= []) of
+                    true -> xa_dw_subprogram_die(F);
+                    false -> xa_dw_subprogram_die_params(F, Ps, Ty)
+                end, Acc)
+            )
+    end.
+
+%% One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
+%% list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
+%% and the subprograms of `fs`.
+xa_dw_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Pm) ->
+    Cu = xa_dw_join(
+        [
+            xa_dw_u8(1),
+            xa_dw_cstr(xa_dw_producer()),
+            xa_dw_u16(xa_dw_lang()),
+            xa_dw_cstr(Name),
+            xa_dw_cstr(CompDir),
+            xa_dw_u64(0),
+            xa_dw_u32(RangesOff),
+            xa_dw_u32(LineOff)
+        ]
+    ),
+    Ty = al_wrap((11 + al_len(Cu))),
+    Bt = case (Pm =:= nil orelse Pm =:= []) of
+        true -> nil;
+        false -> [xa_dw_base_type_die()]
+    end,
+    Body = xa_dw_join(al_cons(Cu, (Bt ++ (xa_dw_subprogram_dies(Fs, Pm, Ty, nil) ++ [xa_dw_u8(0)])))),
+    Hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]),
+    xa_dw_join([xa_dw_u32(al_wrap((al_len(Hdr) + al_len(Body)))), Hdr, Body]).
+
+%% Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
+%% (0 = all, 1 = with a known line).
+xa_dw_runs(Fs, Keep, Cur, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(case (Cur =:= nil orelse Cur =:= []) of
+    true -> Acc;
+    false -> al_cons(Cur, Acc)
+end);
+        false -> case ((Keep =:= 1) andalso (al_at(al_car(Fs), 5) =:= 0)) of
+            true -> xa_dw_runs(
+                al_cdr(Fs),
+                Keep,
+                nil,
+                case (Cur =:= nil orelse Cur =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Cur, Acc)
+                end
+            );
+            false -> case ((is_list(Cur) andalso Cur =/= []) andalso (al_cdr(Cur) =:= al_at(al_car(Fs), 0))) of
+                true -> xa_dw_runs(al_cdr(Fs), Keep, al_cons(al_car(Cur), al_at(al_car(Fs), 1)), Acc);
+                false -> xa_dw_runs(
+                    al_cdr(Fs),
+                    Keep,
+                    al_cons(al_at(al_car(Fs), 0), al_at(al_car(Fs), 1)),
+                    case (Cur =:= nil orelse Cur =:= []) of
+                        true -> Acc;
+                        false -> al_cons(Cur, Acc)
+                    end
+                )
+            end
+        end
+    end.
+
+%% One `.debug_ranges` list: the CU's address ranges (absolute, base 0) and the end-of-list entry.
+xa_dw_ranges(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> xa_dw_join(lists:reverse([xa_dw_u64(0) | al_cons(xa_dw_u64(0), Acc)]));
+        false ->
+            xa_dw_ranges(
+                al_cdr(Runs),
+                [xa_dw_u64(al_cdr(al_car(Runs))) | al_cons(xa_dw_u64(al_car(al_car(Runs))), Acc)]
+            )
+    end.
+
+%% One `.debug_aranges` set for the CU at `.debug_info` offset `cu-off` (header padded to 16 bytes), its
+%% `(address, length)` tuples and the terminator.
+xa_dw_aranges(Runs, CuOff) ->
+    Tuples = xa_dw_aranges_tuples(Runs, nil),
+    Body = xa_dw_join(
+        [
+            xa_dw_u16(2),
+            xa_dw_u32(CuOff),
+            xa_dw_u8(8),
+            xa_dw_u8(0),
+            xa_dw_u32(0),
+            Tuples,
+            xa_dw_u64(0),
+            xa_dw_u64(0)
+        ]
+    ),
+    (xa_dw_u32(al_len(Body)) ++ Body).
+
+%% `(address, length)` tuple bytes of the runs.
+xa_dw_aranges_tuples(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> xa_dw_join(lists:reverse(Acc));
+        false ->
+            xa_dw_aranges_tuples(
+                al_cdr(Runs),
+                al_cons((xa_dw_u64(al_car(al_car(Runs))) ++ xa_dw_u64(al_wrap((al_cdr(al_car(Runs)) - al_car(al_car(Runs)))))), Acc)
+            )
+    end.
+
+%% Bytes closing the current line sequence `st` (`(addr file line end)`): advance to its end, end_sequence.
+xa_dw_line_close(St) ->
+    xa_dw_join(
+        [
+            xa_dw_u8(2),
+            xa_dw_uleb(al_wrap((al_nth(3, St) - al_car(St)))),
+            xa_dw_u8(0),
+            xa_dw_uleb(1),
+            xa_dw_u8(1)
+        ]
+    ).
+
+%% Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+xa_dw_line_row_at(Addr, File, Line, St) ->
+    File0 = case (St =:= nil orelse St =:= []) of
+        true -> 1;
+        false -> al_nth(1, St)
+    end,
+    Line0 = case (St =:= nil orelse St =:= []) of
+        true -> 1;
+        false -> al_nth(2, St)
+    end,
+    xa_dw_join(
+        [
+            case (St =:= nil orelse St =:= []) of
+                true -> xa_dw_join([xa_dw_u8(0), xa_dw_uleb(9), xa_dw_u8(2), xa_dw_u64(Addr)]);
+                false -> (xa_dw_u8(2) ++ xa_dw_uleb(al_wrap((Addr - al_car(St)))))
+            end,
+            case (File0 =:= File) of
+                true -> "";
+                false -> (xa_dw_u8(4) ++ xa_dw_uleb(File))
+            end,
+            case (Line0 =:= Line) of
+                true -> "";
+                false -> (xa_dw_u8(3) ++ xa_dw_sleb(al_wrap((Line - Line0))))
+            end,
+            xa_dw_u8(1)
+        ]
+    ).
+
+%% Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
+xa_dw_line_row(F, St) ->
+    xa_dw_line_row_at(al_at(F, 0), al_at(F, 4), al_at(F, 5), St).
+
+%% Statement rows `ss` (ascending `(addr . src)`) from the first one at or after `lo`.
+xa_dw_rows_from(Ss, Lo) ->
+    case ((is_list(Ss) andalso Ss =/= []) andalso (al_car(al_car(Ss)) < Lo)) of
+        true -> xa_dw_rows_from(al_cdr(Ss), Lo);
+        false -> Ss
+    end.
+
+%% Emit the statement rows of `ss` below `end` into the open sequence `st` (one row wherever the position moves to
+%% another line); returns `(remaining-rows st acc)`.
+xa_dw_stmt_rows(Ss, End, St, Acc) ->
+    case ((Ss =:= nil orelse Ss =:= []) orelse (al_car(al_car(Ss)) >= End)) of
+        true -> [Ss, St, Acc];
+        false ->
+            A = al_car(al_car(Ss)),
+            File = xa_dws_src_file(al_cdr(al_car(Ss))),
+            Line = xa_dws_src_line(al_cdr(al_car(Ss))),
+            case ((A =< al_car(St)) orelse ((File =:= al_nth(1, St)) andalso (Line =:= al_nth(2, St)))) of
+                true -> xa_dw_stmt_rows(al_cdr(Ss), End, St, Acc);
+                false ->
+                    xa_dw_stmt_rows(
+                        al_cdr(Ss),
+                        End,
+                        [A, File, Line, al_nth(3, St)],
+                        al_cons(xa_dw_line_row_at(A, File, Line, St), Acc)
+                    )
+            end
+    end.
+
+%% Line-program rows for the records `fs` (ascending) and statement rows `ss`: one sequence per contiguous run of
+%% records with a known line, each record's definition row followed by its statement rows. `st` is nil outside a
+%% sequence, else `(addr file line end)`; returns the reversed list of byte strings.
+xa_dw_line_rows(Fs, Ss, St, Acc) ->
+    case ((Fs =:= nil orelse Fs =:= []) andalso (St =:= nil orelse St =:= [])) of
+        true -> Acc;
+        false -> case ((Fs =:= nil orelse Fs =:= []) orelse
+            (al_at(al_car(Fs), 5) =:= 0) orelse
+            ((is_list(St) andalso St =/= []) andalso (not (al_nth(3, St) =:= al_at(al_car(Fs), 0))))) of
+            true -> case (St =:= nil orelse St =:= []) of
+                true -> xa_dw_line_rows(al_cdr(Fs), Ss, nil, Acc);
+                false -> xa_dw_line_rows(Fs, Ss, nil, al_cons(xa_dw_line_close(St), Acc))
+            end;
+            false -> F = al_car(Fs),
+            St1 = [al_at(F, 0), al_at(F, 4), al_at(F, 5), al_at(F, 1)],
+            R = xa_dw_stmt_rows(
+                xa_dw_rows_from(Ss, al_wrap((al_at(F, 0) + 1))),
+                al_at(F, 1),
+                St1,
+                al_cons(xa_dw_line_row(F, St), Acc)
+            ),
+            xa_dw_line_rows(al_cdr(Fs), al_car(R), al_car(al_cdr(R)), al_nth(2, R))
+        end
+    end.
+
+%% File-name entries of a line-program header (directory 0 = the compilation directory).
+xa_dw_line_files(Paths, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> xa_dw_join(lists:reverse(al_cons(xa_dw_u8(0), Acc)));
+        false ->
+            xa_dw_line_files(
+                al_cdr(Paths),
+                al_cons(xa_dw_join([xa_dw_cstr(al_car(Paths)), xa_dw_uleb(0), xa_dw_uleb(0), xa_dw_uleb(0)]), Acc)
+            )
+    end.
+
+%% One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
+%% directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
+xa_dw_line(Fs, Paths, Ss) ->
+    Fixed = xa_dwc_bytes(lists:reverse([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])),
+    Hrest = (Fixed ++ xa_dw_line_files(Paths, nil)),
+    Prog = xa_dw_join(lists:reverse(xa_dw_line_rows(Fs, Ss, nil, nil))),
+    AfterLen = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(Hrest)), Hrest, Prog]),
+    (xa_dw_u32(al_len(AfterLen)) ++ AfterLen).
+
+%% The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
+%% `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
+%% `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+xa_dw_debug_sections(Ufs, Uss, Upar, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
+    L1 = xa_dw_line(Ufs, Usrcs, Uss),
+    L2 = xa_dw_line(Rfs, Rsrcs, nil),
+    URuns = xa_dw_runs(Ufs, 0, nil, nil),
+    RRuns = xa_dw_runs(Rfs, 0, nil, nil),
+    Rg1 = xa_dw_ranges(URuns, nil),
+    I1 = xa_dw_cu_info(
+        Ufs,
+        case (Usrcs =:= nil orelse Usrcs =:= []) of
+            true -> "<unknown>";
+            false -> al_car(Usrcs)
+        end,
+        CompDir,
+        0,
+        0,
+        case (Upar =:= nil orelse Upar =:= []) of
+            true -> nil;
+            false -> al_car(Upar)
+        end
+    ),
+    I2 = xa_dw_cu_info(Rfs, "<alien-runtime>", RtCompDir, al_len(Rg1), al_len(L1), nil),
+    al_vec([
+        (I1 ++ I2),
+        (L1 ++ L2),
+        (Rg1 ++ xa_dw_ranges(RRuns, nil)),
+        (xa_dw_aranges(URuns, 0) ++ xa_dw_aranges(RRuns, al_len(I1))),
+        case (Upar =:= nil orelse Upar =:= []) of
+            true -> "";
+            false -> al_cdr(Upar)
+        end
+    ]).
+
+%% Section record constructor.
+xa_dw_sec(Name, Type, Flags, Addr, Off, Size, Link, Info, Align, Entsize, Data) ->
+    al_vec([Name, Type, Flags, Addr, Off, Size, Link, Info, Align, Entsize, Data]).
+
+%% `.shstrtab` bytes and the name offset of each section, in order: `(bytes . offsets)`.
+xa_dw_shstrtab(Secs, Pos, Parts, Offs) ->
+    case (Secs =:= nil orelse Secs =:= []) of
+        true -> al_cons(xa_dw_join(lists:reverse(Parts)), lists:reverse(Offs));
+        false ->
+            Nm = xa_dw_cstr(al_at(al_car(Secs), 0)),
+            xa_dw_shstrtab(al_cdr(Secs), al_wrap((Pos + al_len(Nm))), al_cons(Nm, Parts), al_cons(Pos, Offs))
+    end.
+
+%% One 64-byte section header.
+xa_dw_shdr(Sec, NameOff) ->
+    xa_dw_join(
+        [
+            xa_dw_u32(NameOff),
+            xa_dw_u32(al_at(Sec, 1)),
+            xa_dw_u64(al_at(Sec, 2)),
+            xa_dw_u64(al_at(Sec, 3)),
+            xa_dw_u64(al_at(Sec, 4)),
+            xa_dw_u64(al_at(Sec, 5)),
+            xa_dw_u32(al_at(Sec, 6)),
+            xa_dw_u32(al_at(Sec, 7)),
+            xa_dw_u64(al_at(Sec, 8)),
+            xa_dw_u64(al_at(Sec, 9))
+        ]
+    ).
+
+%% Place the data of appended sections from file offset `pos`: returns `(blob . placed-secs)` where blob is the
+%% padded bytes to append and every appended section has its final offset and size.
+xa_dw_place(Secs, Pos, Parts, Acc) ->
+    case (Secs =:= nil orelse Secs =:= []) of
+        true -> al_cons(xa_dw_join(lists:reverse(Parts)), lists:reverse(Acc));
+        false ->
+            S = al_car(Secs),
+            case al_null(al_at(S, 10)) of
+                true -> xa_dw_place(al_cdr(Secs), Pos, Parts, al_cons(S, Acc));
+                false ->
+                    Pad = xa_dw_pad(Pos, al_at(S, 8)),
+                    Off = al_wrap((Pos + al_len(Pad))),
+                    D = al_at(S, 10),
+                    xa_dw_place(
+                        al_cdr(Secs),
+                        al_wrap((Off + al_len(D))),
+                        [D | al_cons(Pad, Parts)],
+                        al_cons(xa_dw_sec(
+                            al_at(S, 0),
+                            al_at(S, 1),
+                            al_at(S, 2),
+                            al_at(S, 3),
+                            Off,
+                            al_len(D),
+                            al_at(S, 6),
+                            al_at(S, 7),
+                            al_at(S, 8),
+                            al_at(S, 9),
+                            nil
+                        ), Acc)
+                    )
+            end
+    end.
+
+%% Section header table bytes for placed sections with their `.shstrtab` name offsets.
+xa_dw_shdrs(Secs, Offs, Acc) ->
+    case (Secs =:= nil orelse Secs =:= []) of
+        true -> xa_dw_join(lists:reverse(Acc));
+        false -> xa_dw_shdrs(al_cdr(Secs), al_cdr(Offs), al_cons(xa_dw_shdr(al_car(Secs), al_car(Offs)), Acc))
+    end.
+
+%% `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
+xa_dw_symtab(Syms, Shndx, Pos, Sparts, Nparts) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> al_cons(xa_dw_join(lists:reverse(Sparts)), xa_dw_join(lists:reverse(Nparts)));
+        false ->
+            S = al_car(Syms),
+            Nm = xa_dw_cstr(al_nth(0, S)),
+            Ent = xa_dw_join(
+                [
+                    xa_dw_u32(Pos),
+                    xa_dw_u8(2),
+                    xa_dw_u8(0),
+                    xa_dw_u16(Shndx),
+                    xa_dw_u64(al_nth(1, S)),
+                    xa_dw_u64(al_nth(2, S))
+                ]
+            ),
+            xa_dw_symtab(
+                al_cdr(Syms),
+                Shndx,
+                al_wrap((Pos + al_len(Nm))),
+                al_cons(Ent, Sparts),
+                al_cons(Nm, Nparts)
+            )
+    end.
+
+%% Function symbols of the records: one per label (aliases share an address), user functions named by source name.
+xa_dw_fn_syms(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            xa_dw_fn_syms(
+                al_cdr(Fs),
+                case al_truthy(al_at(F, 3)) of
+                    true -> al_cons([al_at(F, 2), al_at(F, 0), al_wrap((al_at(F, 1) - al_at(F, 0)))], Acc);
+                    false -> xa_dw_label_syms(al_at(F, 7), al_at(F, 0), al_wrap((al_at(F, 1) - al_at(F, 0))), Acc)
+                end
+            )
+    end.
+
+%% One symbol per label of a non-user function.
+xa_dw_label_syms(Lbls, Addr, Size, Acc) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> Acc;
+        false -> xa_dw_label_syms(al_cdr(Lbls), Addr, Size, al_cons([al_car(Lbls), Addr, Size], Acc))
+    end.
+
+%% Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
+xa_dw_patch_ehdr(Img, Shoff, Shnum, Shstrndx) ->
+    xa_dw_join(
+        [
+            al_sub(Img, 0, 40),
+            xa_dw_u64(Shoff),
+            al_sub(Img, 48, 58),
+            xa_dw_u16(64),
+            xa_dw_u16(Shnum),
+            xa_dw_u16(Shstrndx),
+            al_sub(Img, 64, al_len(Img))
+        ]
+    ).
+
+%% Append the sections to the image: lay out the appended data after the last image byte, the section header table
+%% after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
+xa_dw_assemble(Img, Secs0) ->
+    Names = xa_dw_shstrtab(Secs0, 0, nil, nil),
+    Secs1 = (xa_dw_butlast(Secs0, nil) ++ [xa_dw_set_data(xa_dw_last(Secs0), al_car(Names))]),
+    Pl = xa_dw_place(Secs1, al_len(Img), nil, nil),
+    Endpos = al_wrap((al_len(Img) + al_len(al_car(Pl)))),
+    Pad = xa_dw_pad(Endpos, 8),
+    Shoff = al_wrap((Endpos + al_len(Pad))),
+    Table = xa_dw_shdrs(al_cdr(Pl), al_cdr(Names), nil),
+    xa_dw_join([xa_dw_patch_ehdr(Img, Shoff, al_len(Secs1), al_wrap((al_len(Secs1) - 1))), al_car(Pl), Pad, Table]).
+
+%% All but the last element of a list.
+xa_dw_butlast(Xs, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
+        true -> lists:reverse(Acc);
+        false -> xa_dw_butlast(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Last element of a non-empty list.
+xa_dw_last(Xs) ->
+    case al_null(al_cdr(Xs)) of
+        true -> al_car(Xs);
+        false -> xa_dw_last(al_cdr(Xs))
+    end.
+
+%% Copy of a section record with new appended data.
+xa_dw_set_data(S, D) ->
+    xa_dw_sec(
+        al_at(S, 0),
+        al_at(S, 1),
+        al_at(S, 2),
+        al_at(S, 3),
+        al_at(S, 4),
+        al_at(S, 5),
+        al_at(S, 6),
+        al_at(S, 7),
+        al_at(S, 8),
+        al_at(S, 9),
+        D
+    ).
+
+%% Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
+xa_dw_word_str(Ch) ->
+    case is_list(Ch) of
+        true -> Ch;
+        false -> case (Ch < 0) of
+            true -> xa_dw_zeros(al_wrap((0 - Ch)));
+            false -> N = (Ch bsr 56),
+            al_sub(bytes_u64((Ch band 72057594037927935)), 0, N)
+        end
+    end.
+
+%% Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
+xa_dw_pvec_str(Pv, Plen, Rv, Rlen, Pi, Ri, Acc) ->
+    case (Pi >= Plen) of
+        true -> xa_dw_join(lists:reverse(Acc));
+        false ->
+            Hit = ((Ri < Rlen) andalso (Pi =:= al_at(Rv, Ri))),
+            W = case al_truthy(Hit) of
+                true -> al_at(Rv, al_wrap((Ri + 1)));
+                false -> al_at(Pv, Pi)
+            end,
+            xa_dw_pvec_str(
+                Pv,
+                Plen,
+                Rv,
+                Rlen,
+                al_wrap((Pi + 1)),
+                case al_truthy(Hit) of
+                    true -> al_wrap((Ri + 2));
+                    false -> Ri
+                end,
+                al_cons(xa_dw_word_str(W), Acc)
+            )
+    end.
+
+%% Bytes of any chunk form of the packed ELF writer.
+xa_dw_chunk_str(Ch) ->
+    case (is_tuple(Ch) andalso element(1, Ch) =:= al_vec) of
+        true -> xa_dw_pvec_str(al_at(Ch, 0), al_len(al_at(Ch, 0)), al_at(Ch, 1), al_len(al_at(Ch, 1)), 0, 0, nil);
+        false -> xa_dw_word_str(Ch)
+    end.
+
+%% Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
+xa_dw_flatten(Chunks, Blk, Nblk, Done) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> xa_dw_join(
+            lists:reverse(case (Blk =:= nil orelse Blk =:= []) of
+                true -> Done;
+                false -> al_cons(xa_dw_join(lists:reverse(Blk)), Done)
+            end)
+        );
+        false -> case (Nblk >= 1024) of
+            true -> xa_dw_flatten(Chunks, nil, 0, al_cons(xa_dw_join(lists:reverse(Blk)), Done));
+            false -> xa_dw_flatten(
+                al_cdr(Chunks),
+                al_cons(xa_dw_chunk_str(al_car(Chunks)), Blk),
+                al_wrap((Nblk + 1)),
+                Done
+            )
+        end
+    end.
+
+%% ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
+%% module flagged `:dbg` gets `#(xa-dwarf-capture layout funs)` instead, carrying the finisher's layout and the
+%% module's function table up to `xa-compile-air-m4b-elf-dbg`.
+xa_dwarf_finish_elf(Cmod, Sst, Rtdata, Udata, NoteDesc) ->
+    case al_null(xa_cmod_xcmdbg(Cmod)) of
+        true -> xa_stream_finish_elf_opts(Sst, Rtdata, Udata, 0, NoteDesc);
+        false ->
+            al_vec([
+                'xa-dwarf-capture',
+                xa_stream_finish_elf_parts(Sst, Rtdata, Udata, 0, NoteDesc),
+                xa_cmod_xcmfuns(Cmod),
+                begin
+                    Tt = xa_cmod_typtbl(Cmod),
+                    case (is_list(Tt) andalso Tt =/= []) of
+                        true -> al_car(Tt);
+                        false -> nil
+                    end
+                end
+            ])
+    end.
+
+%% The user-code records (`want` t) or the other records (`want` nil), in order.
+xa_dw_filter_user(Fs, Want, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_dw_filter_user(
+                al_cdr(Fs),
+                Want,
+                case ((al_at(al_car(Fs), 3) =:= true) =:= Want) of
+                    true -> al_cons(al_car(Fs), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `(code-offset length seed-kind)` CFI inputs of the records, offsets relative to the code start `lo`.
+xa_dw_cfi_funcs(Fs, Lo, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            xa_dw_cfi_funcs(
+                al_cdr(Fs),
+                Lo,
+                al_cons([al_wrap((al_at(F, 0) - Lo)), al_wrap((al_at(F, 1) - al_at(F, 0))), al_at(F, 6)], Acc)
+            )
+    end.
+
+%% Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
+%% (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
+%% `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
+xa_dw_elf_sections(Lay, Dw, Fs, Frames) ->
+    Codeoff = al_at(Lay, 0),
+    Dataoff = al_at(Lay, 2),
+    Datasz = al_at(Lay, 3),
+    Dva = al_at(Lay, 5),
+    Vb = 4194304,
+    Syms = xa_dw_fn_syms(Fs, nil),
+    St = xa_dw_symtab(Syms, 1, 1, [xa_dw_zeros(24)], [xa_dw_u8(0)]),
+    [
+        xa_dw_sec("", 0, 0, 0, 0, 0, 0, 0, 0, 0, nil),
+        xa_dw_sec(
+            ".text",
+            1,
+            6,
+            al_wrap((Vb + Codeoff)),
+            Codeoff,
+            al_wrap((al_at(Lay, 1) - Codeoff)),
+            0,
+            0,
+            32,
+            0,
+            nil
+        ),
+        xa_dw_sec(".data", 1, 3, Dva, Dataoff, Datasz, 0, 0, 16, 0, nil),
+        xa_dw_sec(
+            ".bss",
+            8,
+            3,
+            al_wrap((Dva + Datasz)),
+            al_wrap((Dataoff + Datasz)),
+            al_wrap((al_at(Lay, 4) - Datasz)),
+            0,
+            0,
+            16,
+            0,
+            nil
+        ),
+        xa_dw_sec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xa_dw_abbrev()),
+        xa_dw_sec(".debug_info", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 0)),
+        xa_dw_sec(".debug_line", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 1)),
+        xa_dw_sec(".debug_ranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 2)),
+        xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 3)),
+        xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, Frames),
+        xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 4)),
+        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 12, al_wrap((al_len(Syms) + 1)), 8, 24, al_car(St)),
+        xa_dw_sec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, al_cdr(St)),
+        xa_dw_sec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, "")
+    ].
+
+%% Build the `-g` ELF from a capture: the unchanged image (its header's section-table fields aside) followed by the
+%% debug sections. `dbg` is `(comp-dir (program-sources ...) (runtime-sources ...) ((old . new) ...) runtime-root)`,
+%% main program source first (see `xa-dw-display`); `a64` selects AArch64 code (CFI decoder and registers).
+% !caps: (!fs-ro !try)
+xa_dwarf_elf_from_capture(Cap, Dbg, A64) ->
+    Parts = al_at(Cap, 1),
+    Funs = al_at(Cap, 2),
+    Usrcs = al_nth(1, Dbg),
+    Rsrcs = al_nth(2, Dbg),
+    Img = xa_dw_flatten(al_cdr(al_at(Parts, 0)), nil, 0, nil),
+    Tbl = al_at(Parts, 1),
+    Codeoff = case al_truthy(al_at(Parts, 6)) of
+        true -> xa_elf_air_jit_code_off();
+        false -> xa_elf_code_off()
+    end,
+    Lo = al_wrap((4194304 + Codeoff)),
+    Hi = al_wrap((4194304 + al_at(Parts, 2))),
+    Lmap = xa_dw_code_labels(maps:keys(Tbl), Tbl, Lo, Hi, #{}),
+    Sc = xa_dw_scan_sources(Usrcs),
+    Ctx = al_vec([
+        Lmap,
+        xa_dw_fid_names(
+            case (Funs =:= nil orelse Funs =:= []) of
+                true -> nil;
+                false -> maps:keys(Funs)
+            end,
+            Funs,
+            #{}
+        ),
+        xa_dw_lam_owners(maps:keys(Tbl), #{}),
+        al_at(Sc, 0),
+        al_at(Sc, 1),
+        xa_dw_scan_rt_sources(Rsrcs, 1, #{}, A64),
+        al_wrap((al_len(Rsrcs) + 1))
+    ]),
+    Fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), Hi, Ctx, nil), al_at(Sc, 2)),
+    Frames = xa_dwc_debug_frame(al_sub(Img, Codeoff, al_at(Parts, 2)), Lo, xa_dw_cfi_funcs(Fs, Lo, nil), A64),
+    Disp = xa_dw_display(Dbg),
+    Ufs = xa_dw_filter_user(Fs, true, nil),
+    Dw = xa_dw_debug_sections(
+        Ufs,
+        xa_dws_label_rows(Tbl, Lo, Hi),
+        xa_dwl_cu_params(
+            Ufs,
+            Funs,
+            case (al_len(Cap) > 3) of
+                true -> al_at(Cap, 3);
+                false -> nil
+            end,
+            Img,
+            4194304,
+            #{},
+            0,
+            nil,
+            A64
+        ),
+        al_at(Disp, 1),
+        xa_dw_filter_user(Fs, nil, nil),
+        (al_at(Disp, 3) ++ ["<alien-runtime>"]),
+        al_at(Disp, 0),
+        al_at(Disp, 2)
+    ),
+    Lay = al_vec([
+        Codeoff,
+        al_at(Parts, 2),
+        al_at(Parts, 3),
+        al_at(Parts, 4),
+        al_at(Parts, 5),
+        case (al_len(Parts) > 7) of
+            true -> al_at(Parts, 7);
+            false -> al_wrap((4194304 + al_at(Parts, 3)))
+        end
+    ]),
+    xa_dw_assemble(Img, xa_dw_elf_sections(Lay, Dw, Fs, al_at(Frames, 0))).
+
+%% `-g` twin of `xa-compile-air-m4b-elf-full-prof`: compiles exactly as it does, with the module flagged `:dbg`,
+%% then appends DWARF 4 debug info, CFI and a symbol table to the unchanged image. `dbg` is the source description
+%% of `xa-dwarf-elf-from-capture`; the result is the finished ELF as one byte string.
+% !caps: (!jit !io !fs-ro !try)
+xa_compile_air_m4b_elf_dbg(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, Dbg) ->
+    Hd = xa_air_prep_cmod_head(
+        Forms,
+        CapsStr,
+        Shk,
+        Prof,
+        Pure,
+        O2,
+        Contracts,
+        TraceFn,
+        true,
+        xa_air_cli_tc_mode(),
+        nil,
+        nil,
+        nil
+    ),
+    Mod1c = xa_cmod_upd(al_at(Hd, 0), ':dbg', xa_dws_ctx(al_nth(1, Dbg))),
+    Cap = xa_air_m4b_elf_from_prep(Mod1c, al_at(Hd, 1), O2, Prof),
+    case ((is_tuple(Cap) andalso element(1, Cap) =:= al_vec) andalso
+        (al_at(Cap, 0) =:= 'xa-dwarf-capture')) of
+        true -> xa_dwarf_elf_from_capture(Cap, Dbg, nil);
+        false -> error("-g: internal error: the M4b pipeline dropped the debug-info request")
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

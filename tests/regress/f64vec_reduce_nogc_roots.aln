@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; f64-vec-dot and f64-vec-sum calls are non-collecting call sites, so a caller keeps no GC frame or root spill for
+;; them: heap values (lists, strings, vectors, a closure) live across those calls between allocating calls, in a loop,
+;; across nested calls and in a caller that otherwise allocates, must survive every collection (a 64 KiB heap collects
+;; constantly) and read back intact, with the reductions' raising paths still caught.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine checks it.
+(def- dyn (x) x)
+
+;; n lanes, lane i = (i mod 3) - 0.5.
+(def- ramp ((n i64)) -> f64-vec (ramp-fill n 0 (f64-vec-make n 0.0)))
+
+;; Fill lanes i .. n-1 of v for `ramp`.
+(def- ramp-fill ((n i64) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (ramp-fill n (fx+ i 1) (put v i (f64- (f64 (fxmod i 3)) 0.5)))))
+
+;; Each step conses a fresh list cell and string around two reductions; the list, the string and the closure stay
+;; live across the calls.
+(def- step ((a f64-vec) (b f64-vec) (k i64) (xs list) (s str) (f (fn (f64) f64)) (acc f64)) -> list
+  (if (fx<= k 0)
+    (list (len xs) (car xs) (len s) acc)
+    (let* ((d (f64-vec-dot a b))
+           (xs2 (cons (cat "c" (str k)) xs))
+           (t2 (f64-vec-sum a))
+           (s2 (if (fx= (fxmod k 50) 0) "" (cat s "x"))))
+      (step a b (fx- k 1) xs2 s2 f (f64+ acc (f (f64+ d t2)))))))
+
+;; A reduction nested inside an allocating argument list.
+(def- nested ((a f64-vec) (b f64-vec)) -> list
+  (list (f64-vec-dot a b) (cons (f64-vec-sum b) (list (f64-vec-dot b b) "tail")) (f64-vec-sum a)))
+
+;; The error message of one call, or ok.
+(def- err-of (thunk) !try
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok) 'ok (at r 1))))
+
+;; The loop, big-vector, nested and raising results, as one list.
+(def main () !try
+  (let* ((a (ramp 13))
+         (b (ramp 13))
+         (big (ramp 20000))
+         (scale 0.5)
+         (f (lambda ((x f64)) -> f64 (f64* x scale))))
+    (list
+      (step a b 3000 nil "" f 0.0)
+      (step big big 20 nil "" f 0.0)
+      (nested a b)
+      (err-of (lambda () (step a (dyn (ramp 4)) 3 nil "" f 0.0)))
+      (err-of (lambda () (step (dyn (list 1)) b 3 nil "" f 0.0)))
+      (err-of (lambda () (f64+ 1.0 (f64-vec-sum (dyn "s"))))))))

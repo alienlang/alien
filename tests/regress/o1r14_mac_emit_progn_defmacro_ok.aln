@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A macro may still emit a (progn ...) holding a defmacro: the walker splices it and the next wave collects the macro.
+(defmacro mk () '(progn (defmacro m2 (x) (list '* x 3)) (def g () (m2 3))))
+(mk)
+(def main () (list (g) (m2 5)))

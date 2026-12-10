@@ -1,0 +1,423 @@
+;;; Pure upload screening, attachment responses, quota accounting, and S3 request signing.
+(module mvc.storage_core
+  (import result :as res)
+  (import crypto :as crypto)
+  (import webauth :as url)
+  (import datetime :as dt)
+  (import cidr :as cidr)
+  (import json_scan :as scan)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.upload :as up)
+  (export StorageUploadPolicy make-storageuploadpolicy storageuploadpolicy-max-total-bytes
+    storageuploadpolicy-allowed-mimes storageuploadpolicy-allow-plain-text storage-default-policy
+    storage-sniff-mime storage-verify-mime StorageErr make-storageerr storageerr-status storageerr-message
+    ObjectKey objectkey-namespace objectkey-sha256-hex objectkey-gen-id storage-object-key
+    storage-namespace-p storage-object-path storage-tenant-namespace storage-generation-id
+    storage-download-resp storage-safe-filename storage-known-mimes
+    storage-blob-etag storage-download-full-resp storage-download-partial-resp storage-download-unsatisfiable-resp
+    storage-download-head-resp DownloadPlan PlanHead PlanFull PlanRange storage-download-plan storage-range-clamp
+    storage-range-spec-cap
+    MemStorePure memstorepure-total-bytes mem-store-new mem-store-put mem-store-get mem-store-delete
+    S3SigningCfg make-s3signingcfg s3signingcfg-scheme s3signingcfg-port
+    SignedS3Request signeds3request-method signeds3request-host signeds3request-authority
+    signeds3request-canonical-uri signeds3request-canonical-query signeds3request-headers
+    signeds3request-payload-sha256 signeds3request-date-stamp s3-sigv4-sign-request s3-request-target)
+
+  (struct StorageUploadPolicy (max-total-bytes i64) (allowed-mimes (list str)) (allow-plain-text bool))
+  (struct StorageErr (status i64) (message str))
+  (struct ObjectKey (namespace str) (sha256-hex str) (gen-id str))
+  (struct MemStorePure (blobs (map str str)) (total-bytes i64) (max-total-bytes i64))
+  (type Headers (list (pair str str)))
+
+  ;; The closed set of recognized media types. Recognition is screening, not polyglot detection.
+  (def storage-known-mimes () -> (list str)
+    (list "image/png" "image/jpeg" "image/gif" "image/webp" "application/pdf" "application/zip"
+          "application/gzip" "application/zstd" "video/mp4" "text/plain"))
+
+  ;; Default to the MVC buffered body budget and leave plain text opt-in.
+  (def storage-default-policy () -> StorageUploadPolicy
+    (make-storageuploadpolicy (wt/WEB-DEFAULT-BODY-BYTES) (storage-known-mimes) nil))
+
+  ;; Detect a full supported binary signature without treating a filename as evidence.
+  (def- binary-mime ((s str)) -> (? str)
+    (cond
+      ((string-eq-at s 0 (cat (bytes-byte 137) "PNG\r\n" (bytes-byte 26) "\n")) "image/png")
+      ((string-eq-at s 0 (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255))) "image/jpeg")
+      ((or (string-eq-at s 0 "GIF87a") (string-eq-at s 0 "GIF89a")) "image/gif")
+      ((and (string-eq-at s 0 "RIFF") (string-eq-at s 8 "WEBP")) "image/webp")
+      ((string-eq-at s 0 "%PDF-") "application/pdf")
+      ((or (string-eq-at s 0 (cat "PK" (bytes-byte 3) (bytes-byte 4)))
+           (string-eq-at s 0 (cat "PK" (bytes-byte 5) (bytes-byte 6)))
+           (string-eq-at s 0 (cat "PK" (bytes-byte 7) (bytes-byte 8)))) "application/zip")
+      ((string-eq-at s 0 (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8))) "application/gzip")
+      ((string-eq-at s 0 (bytes-u32 4247762216)) "application/zstd")
+      ((mp4-p s) "video/mp4")
+      (t nil)))
+
+  ;; Check MP4 brands in a bounded initial ftyp box (offset 12 holds the minor version).
+  (def- mp4-brand-p ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) nil)
+          ((fx= i 12) (mp4-brand-p s 16 end))
+          ((string-eq-at s i "mp4") t)
+          (t (mp4-brand-p s (fx+ i 4) end))))
+
+  ;; Use the WHATWG ftyp box checks, including box length/alignment and an mp4 brand.
+  (def- mp4-p ((s str)) -> bool
+    (and (fx>= (len s) 12) (string-eq-at s 4 "ftyp")
+         (let ((n (fx+ (fxshl (byte s 0) 24) (fx+ (fxshl (byte s 1) 16)
+                       (fx+ (fxshl (byte s 2) 8) (byte s 3))))))
+           (and (fx>= n 16) (fx<= n (len s)) (fx= (fxand n 3) 0) (mp4-brand-p s 8 n)))))
+
+  ;; Enforce the plain-text control policy across the entire payload.
+  (def- text-bytes-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 32) (not (fx= b 127))) (fx= b 9) (fx= b 10) (fx= b 13))
+             (text-bytes-p s (fx+ i 1))))))
+
+  ;; Skip leading ASCII whitespace and UTF-8 BOMs for active-prefix screening.
+  (def- skip-space ((s str) (i i64)) -> i64
+    (let ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+      (cond
+        ((and (fx< i (len s)) (member (byte s i) (list 9 10 12 13 32))) (skip-space s (fx+ i 1)))
+        ((string-eq-at s i bom) (skip-space s (fx+ i 3)))
+        (t i))))
+
+  ;; Refuse HTML/XML signatures conservatively, even when a tag delimiter is missing.
+  (def- active-prefix-p ((s str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (string-eq-at s 0 (car xs)) (active-prefix-p s (cdr xs)))))
+
+  ;; Screen the binary formats first; plain text additionally requires whole-file UTF-8.
+  (def storage-sniff-mime ((bytes str) (allow-plain-text bool)) -> (? str)
+    (let ((binary (binary-mime bytes)))
+      (cond
+        ((not (null binary)) binary)
+        ((and allow-plain-text (scan/valid-utf8-p bytes) (text-bytes-p bytes 0))
+         (let* ((p (skip-space bytes 0))
+                (end (if (fx< (fx+ p 10) (len bytes)) (fx+ p 10) (len bytes)))
+                (prefix (wt/ascii-lower (sub bytes p end))))
+           (if (active-prefix-p prefix (list "<!--" "<!doctype" "<?xml" "<html" "<head" "<body" "<title"
+                   "<script" "<style" "<iframe" "<img" "<svg" "<h1" "<div" "<font" "<table" "<a" "<b" "<br" "<p"))
+             nil "text/plain")))
+        (t nil))))
+
+  ;; Require an explicit allowlist and agreement with any non-generic declared media type.
+  (def storage-verify-mime ((policy StorageUploadPolicy) (bytes str) (declared str)) -> (res/Result str StorageErr)
+    (let* ((mime (storage-sniff-mime bytes (storageuploadpolicy-allow-plain-text policy)))
+           (sep (bytes-find-byte declared 0 59))
+           (claim (wt/ascii-lower (wt/trim-ows (if (fx< sep 0) declared (sub declared 0 sep))))))
+      (if (and (not (null mime)) (member mime (storageuploadpolicy-allowed-mimes policy))
+               (or (equal claim "application/octet-stream") (equal claim mime)))
+        (res/Ok mime) (res/Err (make-storageerr 415 "unsupported or mismatched upload media type")))))
+
+  ;; Lowercase alphanumeric bytes form the start of namespaces and DNS labels.
+  (def- alnum ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Check the non-leading part of a tenant namespace.
+  (def- ns-tail-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (let ((b (byte s i)))
+      (and (or (alnum b) (fx= b 95) (fx= b 45)) (ns-tail-p s (fx+ i 1))))))
+
+  ;; Only this namespace grammar may enter a shard path.
+  (def storage-namespace-p ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 63) (alnum (byte s 0)) (ns-tail-p s 1)))
+
+  ;; Derive the same namespace for allocation, authorization and orphan enumeration.
+  (def storage-tenant-namespace ((tenant i64)) -> str (cat "t-" (str tenant)))
+
+  ;; Validate lowercase hex without decoding it into a path component.
+  (def- hex-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (let ((b (byte s i)))
+      (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (hex-p s (fx+ i 1))))))
+
+  ;; Construct an opaque generation-specific object identity.
+  (def storage-object-key ((namespace str) (hash str) (gen str)) -> (res/Result ObjectKey StorageErr)
+    (if (and (storage-namespace-p namespace) (fx= (len hash) 64) (hex-p hash 0)
+             (fx>= (len gen) 16) (fx<= (len gen) 32) (hex-p gen 0))
+      (res/Ok (make-objectkey namespace hash gen))
+      (res/Err (make-storageerr 400 "invalid object key"))))
+
+  ;; Encode the repo's nonnegative counter at fixed width so lexical and numeric order agree.
+  (def storage-generation-id ((n i64)) -> str
+    (crypto/hex-encode (bytes-concat (gen-bytes n 8 nil))))
+
+  ;; Serialize a generation as eight big-endian octets, independent of host byte order.
+  (def- gen-bytes ((n i64) (left i64) (out (list str))) -> (list str)
+    (if (fx= left 0) out
+      (gen-bytes (fxshr n 8) (fx- left 1) (cons (bytes-byte (fxand n 255)) out))))
+
+  ;; Same four-component relative key for LocalFs, Memory and S3.
+  (def storage-object-path ((key ObjectKey)) -> str
+    (let ((h (objectkey-sha256-hex key)))
+      (cat (objectkey-namespace key) "/" (sub h 0 2) "/" (sub h 2 4) "/" h "-" (objectkey-gen-id key))))
+
+  ;; Drop invalid UTF-8 filenames rather than emitting an invalid RFC 5987 value.
+  (def storage-safe-filename ((raw str)) -> str
+    (let ((name (up/upload-sanitize-filename raw 128)))
+      (if (and (fx> (len name) 0) (scan/valid-utf8-p name)) name "download")))
+
+  ;; Produce a strictly printable ASCII fallback with no quoted-string metacharacters.
+  (def- ascii-name ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str sb)
+      (let* ((b (byte s i)) (next (fx+ i 1)))
+        (cond ((or (fx< b 32) (member b (list 34 47 59 92 127))) (ascii-name s next sb))
+              (t (ascii-name s next (strbuf-push-byte! sb (if (fx>= b 128) 95 b))))))))
+
+  ;; Only a recognized committed MIME is echoed; anything else downloads as opaque bytes.
+  (def- download-mime ((mime str)) -> str
+    (if (member mime (storage-known-mimes)) mime "application/octet-stream"))
+
+  ;; Force download, disable MIME sniffing, sandbox any rendering and prohibit shared or local caching.
+  (def storage-download-resp ((mime str) (raw-name str) (bytes str)) -> wt/WebResp
+    (download-decorate (wt/resp-bytes 200 (download-mime mime) bytes) raw-name))
+
+  ;; Attachment metadata shared by every download reply (200, 206 and HEAD): disposition, nosniff, sandbox CSP and
+  ;; private no-store caching.
+  (def- download-decorate ((r0 wt/WebResp) (raw-name str)) -> wt/WebResp
+    (let* ((name (storage-safe-filename raw-name))
+           (ascii (ascii-name name 0 (strbuf-new (len name))))
+           (fallback (if (equal ascii "") "download" ascii))
+           (extended (if (equal name ascii) ""
+             (match (url/pct-encode name) ((res/Ok a) (cat "; filename*=UTF-8''" a)) (_ ""))))
+           (r (wt/resp-with-header r0 "Content-Disposition" (cat "attachment; filename=\"" fallback "\"" extended)))
+           (r (wt/resp-with-header r "X-Content-Type-Options" "nosniff"))
+           (r (wt/resp-with-header r "Content-Security-Policy" "default-src 'none'; sandbox")))
+      (wt/resp-with-header r "Cache-Control" "private, no-store")))
+
+  ;; Strong entity-tag of an immutable content-addressed blob: its SHA-256, so equal tags mean equal bytes.
+  (def storage-blob-etag ((key ObjectKey)) -> str
+    (cat "\"" (objectkey-sha256-hex key) "\""))
+
+  ;; Advertise single byte-range support and the strong validator If-Range is checked against.
+  (def- ranged-meta ((r wt/WebResp) (etag str)) -> wt/WebResp
+    (wt/resp-with-header (wt/resp-with-header r "Accept-Ranges" "bytes") "ETag" etag))
+
+  ;; Full 200 download of verified bytes, advertising Accept-Ranges and the blob ETag.
+  (def storage-download-full-resp ((mime str) (raw-name str) (etag str) (bytes str)) -> wt/WebResp
+    (ranged-meta (storage-download-resp mime raw-name bytes) etag))
+
+  ;; 206 Partial Content carrying bytes start..end of total with a matching Content-Range.
+  (def storage-download-partial-resp ((mime str) (raw-name str) (etag str) (start i64) (end i64) (total i64) (bytes str))
+    -> wt/WebResp
+    (wt/resp-with-header (ranged-meta (download-decorate (wt/resp-bytes 206 (download-mime mime) bytes) raw-name) etag)
+      "Content-Range" (hc/content-range-value start end total)))
+
+  ;; 416 Range Not Satisfiable with Content-Range: bytes */total and no representation metadata.
+  (def storage-download-unsatisfiable-resp ((total i64)) -> wt/WebResp
+    (let* ((r (wt/resp-with-header (wt/resp-empty 416) "Content-Range" (hc/content-range-unsatisfied total)))
+           (r (wt/resp-with-header r "Accept-Ranges" "bytes"))
+           (r (wt/resp-with-header r "X-Content-Type-Options" "nosniff")))
+      (wt/resp-with-header r "Cache-Control" "private, no-store")))
+
+  ;; Bodyless HEAD download metadata: the GET headers and RespHeadLen total, so the transport frames the exact
+  ;; Content-Length with zero body bytes.
+  (def storage-download-head-resp ((mime str) (raw-name str) (etag str) (total i64)) -> wt/WebResp
+    (ranged-meta
+      (download-decorate (wt/make-webresp 200 (list (cons "content-type" (download-mime mime))) nil (wt/RespHeadLen total) nil)
+        raw-name)
+      etag))
+
+  ;; What a download request asks for: HEAD metadata, the full body, or one validated byte range.
+  (data DownloadPlan (PlanHead) (PlanFull) (PlanRange (spec hc/RangeSpec)))
+
+  ;; Plan a GET/HEAD download: HEAD never ranges; a Range applies only when it is one field line parseable as one
+  ;; byte-range-spec and If-Range is absent or strongly matches etag (repeated Range lines, or a weak, malformed or
+  ;; mismatched If-Range, mean a full 200).
+  (def storage-download-plan ((req wt/WebReq) (etag str)) -> DownloadPlan
+    (let ((rh (hc/range-field (wt/req-headers-all req "range"))))
+      (cond
+        ((equal (wt/webreq-method req) "HEAD") (PlanHead))
+        ((or (null rh) (not (hc/if-range-permits-p (wt/req-headers-all req "if-range") etag))) (PlanFull))
+        (t (let ((spec (hc/range-spec-parse rh))) (if (null spec) (PlanFull) (PlanRange spec)))))))
+
+  ;; Last byte actually served for a satisfied range, bounded so at most cap bytes are ever read; a cap <= 0 yields
+  ;; start - 1 (an empty span), which callers treat as a failed read. Overflow-safe for all fixnum bounds.
+  (def storage-range-clamp ((start i64) (end i64) (cap i64)) -> i64
+    (cond ((fx<= cap 0) (fx- start 1))
+          ((and (fx>= end start) (fx>= (fx- end start) cap)) (fx+ start (fx- cap 1)))
+          (t end)))
+
+  ;; Bound a range-spec to at most cap bytes before the length is known; nil when cap <= 0 (nothing may be read, so
+  ;; the caller fails closed). Shared across LocalFs, Memory, and S3 so suffix ranges always return the true tail.
+  (def storage-range-spec-cap ((spec hc/RangeSpec) (cap i64)) -> (? hc/RangeSpec)
+    (if (fx<= cap 0) nil
+      (match spec
+        ((hc/RangeFromTo a b) (hc/RangeFromTo a (storage-range-clamp a b cap)))
+        ((hc/RangeFrom a)
+         (let ((step (fx- cap 1)) (fx-max 1152921504606846975))
+           (hc/RangeFromTo a (if (fx>= (fx- fx-max a) step) (fx+ a step) fx-max))))
+        ((hc/RangeSuffix k) (hc/RangeSuffix (if (fx> k cap) cap k))))))
+
+  ;; Create empty quota state; a negative capacity cannot permit writes.
+  (def mem-store-new ((cap i64)) -> MemStorePure (make-memstorepure (map) 0 (if (fx< cap 0) 0 cap)))
+
+  ;; Exclusive insert charges the exact string length and leaves state intact on quota failure.
+  (def mem-store-put ((s MemStorePure) (key ObjectKey) (bytes str)) -> (res/Result MemStorePure StorageErr)
+    (let ((p (storage-object-path key)) (m (memstorepure-blobs s)) (n (memstorepure-total-bytes s))
+          (cap (memstorepure-max-total-bytes s)))
+      (cond ((has m p) (res/Err (make-storageerr 409 "object already exists")))
+            ((fx> (len bytes) (fx- cap n)) (res/Err (make-storageerr 413 "memory store quota exceeded")))
+            (t (res/Ok (make-memstorepure (put m p bytes) (fx+ n (len bytes)) cap))))))
+
+  ;; Look up an exact generation (empty content differs from absence).
+  (def mem-store-get ((s MemStorePure) (key ObjectKey)) -> (? str)
+    (get (memstorepure-blobs s) (storage-object-path key)))
+
+  ;; Reclaim quota only if the exact object existed.
+  (def mem-store-delete ((s MemStorePure) (key ObjectKey)) -> MemStorePure
+    (let* ((m (memstorepure-blobs s)) (p (storage-object-path key)) (bytes (get m p)))
+      (if (null bytes) s (make-memstorepure (del m p) (fx- (memstorepure-total-bytes s) (len bytes))
+                          (memstorepure-max-total-bytes s)))))
+
+  (struct S3SigningCfg (scheme str) (host str) (port i64) (bucket str) (path-style bool)
+    (region str) (access-key str) (secret-key str) (session-token (? str)))
+  (struct SignedS3Request (method str) (host str) (authority str) (canonical-uri str) (canonical-query str)
+    (headers Headers) (payload-sha256 str) (date-stamp str))
+
+  ;; Match an ASCII host label with no leading/trailing hyphen or empty labels.
+  (def- dns-loop ((s str) (i i64) (start i64) (dots bool)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx>= i n) (and (fx> i start) (alnum (byte s (fx- i 1)))))
+        ((fx= (byte s i) 46)
+         (and dots (fx> i start) (alnum (byte s (fx- i 1))) (dns-loop s (fx+ i 1) (fx+ i 1) dots)))
+        ((or (fx>= (fx- i start) 63) (not (or (alnum (byte s i)) (and (fx> i start) (fx= (byte s i) 45))))) nil)
+        (t (dns-loop s (fx+ i 1) start dots)))))
+
+  ;; Accept DNS or a bracketed IPv6 literal in the signer, not arbitrary URI authority syntax.
+  (def- host-p ((s str) (path-style bool)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 253)
+         (or (dns-loop s 0 0 t)
+             (and path-style (fx>= (len s) 4) (fx= (byte s 0) 91) (fx= (byte s (fx- (len s) 1)) 93)
+                  (res/ok-p (cidr/ipv6-parse (sub s 1 (fx- (len s) 1))))))))
+
+  ;; Encode each slash-delimited segment, retaining empty and dot segments verbatim.
+  (def- encode-path ((s str) (i i64) (acc (list str))) -> (res/Result str str)
+    (let ((j (bytes-find-byte s i 47)))
+      (match (url/pct-encode (sub s i (if (fx< j 0) (len s) j)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok seg)
+         (if (fx< j 0) (res/Ok (string-join (reverse (cons seg acc)) "/"))
+           (encode-path s (fx+ j 1) (cons seg acc)))))))
+
+  ;; Compare ASCII bytes for deterministic query/header order (encoded values are ASCII).
+  (def- lex-less ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len a)) (fx< i (len b))) ((fx>= i (len b)) nil)
+          ((fx= (byte a i) (byte b i)) (lex-less a b (fx+ i 1)))
+          (t (fx< (byte a i) (byte b i)))))
+
+  ;; Insert a pair ordered by key then value. Preserve repeats rather than going through a map.
+  (def- insert-pair ((p (pair str str)) (xs Headers) (acc Headers)) -> Headers
+    (if (or (null xs) (lex-less (car p) (car (car xs)) 0)
+            (and (equal (car p) (car (car xs))) (lex-less (cdr p) (cdr (car xs)) 0)))
+      (append (reverse acc) (cons p xs))
+      (insert-pair p (cdr xs) (cons (car xs) acc))))
+
+  ;; Percent-encode before sorting, with bounded aggregate canonical size.
+  (def- query-sort ((xs Headers) (out Headers) (size i64)) -> (res/Result Headers str)
+    (cond ((null xs) (res/Ok out)) ((fx> size 65536) (res/Err "S3 query too long"))
+          (t (let ((p (car xs)))
+               (match (url/pct-encode (car p))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok k) (match (url/pct-encode (cdr p))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok v)
+                    (let ((n (fx+ size (fx+ 2 (fx+ (len k) (len v))))))
+                      (if (fx> n 65536) (res/Err "S3 query too long")
+                        (query-sort (cdr xs) (insert-pair (cons k v) out nil) n)))))))))))
+
+  ;; Join canonical pairs in order, optionally discarding values for SignedHeaders.
+  (def- pair-lines ((xs Headers) (sep str) (names bool) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((p (car xs))) (pair-lines (cdr xs) sep names (cons (if names (car p) (cat (car p) sep (cdr p))) acc)))))
+
+  ;; Collapse spaces and tabs in a trimmed canonical header value.
+  (def- collapse-ows ((s str) (i i64) (ws bool) (sb !strbuf)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9)) (collapse-ows s (fx+ i 1) t sb)
+          (collapse-ows s (fx+ i 1) nil (strbuf-push-byte! (if ws (strbuf-push-byte! sb 32) sb) b))))))
+
+  ;; Admit only unique, non-owned headers. Sign exactly the normalized values sent on the wire.
+  (def- header-sort ((xs Headers) (out Headers) (seen (map str bool))) -> (res/Result Headers str)
+    (if (null xs) (res/Ok out)
+      (let* ((p (car xs)) (k (wt/ascii-lower (car p))) (v (cdr p)))
+        (if (or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v)) (fx> (len v) 8192)
+                (has seen k) (member k (list "host" "authorization" "x-amz-date" "x-amz-content-sha256"
+                    "x-amz-security-token" "content-length" "transfer-encoding" "connection" "expect")))
+          (res/Err "invalid, duplicate or signer-owned S3 header")
+          (header-sort (cdr xs) (insert-pair (cons k (collapse-ows (wt/trim-ows v) 0 nil (strbuf-new (len v)))) out nil)
+            (put seen k t))))))
+
+  ;; Require an actual UTC calendar timestamp; the signing scope derives its date from this value alone.
+  (def- amz-date-p ((s str)) -> bool
+    (and (fx= (len s) 16) (string-eq-at s 8 "T") (string-eq-at s 15 "Z")
+         (res/ok-p (dt/datetime-parse (cat (sub s 0 4) "-" (sub s 4 6) "-" (sub s 6 8) "T"
+                                          (sub s 9 11) ":" (sub s 11 13) ":" (sub s 13 15) "Z")))))
+
+  ;; Credential atoms appear in Authorization, so forbid whitespace, separators and non-ASCII.
+  (def- credential-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (let ((b (byte s i)))
+      (and (or (alnum b) (and (fx>= b 65) (fx<= b 90)) (fx= b 45) (fx= b 95)) (credential-p s (fx+ i 1))))))
+
+  ;; SigV4's intermediate signing keys are binary, not the printable hex MAC.
+  (def- derive-key ((key str) (input str)) -> str
+    (crypto/hmac-sha256 key input))
+
+  ;; Build the signature from exactly the emitted URI, query and headers.
+  (def- sign-canonical ((cfg S3SigningCfg) (method str) (host str) (authority str) (uri str) (query str)
+                         (hdrs Headers) (hash str) (date str)) -> SignedS3Request
+    (let* ((stamp (sub date 0 8)) (region (s3signingcfg-region cfg))
+           (scope (cat stamp "/" region "/s3/aws4_request"))
+           (names (string-join (pair-lines hdrs "" t nil) ";"))
+           (canonical (cat method "\n" uri "\n" query "\n" (string-join (pair-lines hdrs ":" nil nil) "\n") "\n\n" names "\n" hash))
+           (to-sign (cat "AWS4-HMAC-SHA256\n" date "\n" scope "\n" (crypto/sha256-hex canonical)))
+           (dkey (derive-key (cat "AWS4" (s3signingcfg-secret-key cfg)) stamp))
+           (rkey (derive-key dkey region)) (skey (derive-key (derive-key rkey "s3") "aws4_request"))
+           (auth (cat "AWS4-HMAC-SHA256 Credential=" (s3signingcfg-access-key cfg) "/" scope
+                      ", SignedHeaders=" names ", Signature=" (crypto/hmac-sha256-hex skey to-sign))))
+      (make-signeds3request method host authority uri query (cons (cons "authorization" auth) hdrs) hash stamp)))
+
+  ;; Accept a bounded, whitespace-free STS token without altering its wire bytes.
+  (def- token-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 33) (fx<= (byte s i) 126) (token-p s (fx+ i 1)))))
+
+  ;; Sign path-style or virtual-hosted S3 requests without normalizing the object key.
+  (def s3-sigv4-sign-request ((cfg S3SigningCfg) (method str) (key str) (query Headers) (extra Headers)
+                             (bytes str) (date str)) -> (res/Result SignedS3Request str)
+    (let* ((scheme (s3signingcfg-scheme cfg)) (endpoint (wt/ascii-lower (s3signingcfg-host cfg)))
+           (port (s3signingcfg-port cfg)) (bucket (s3signingcfg-bucket cfg)) (path-style (s3signingcfg-path-style cfg))
+           (token (s3signingcfg-session-token cfg)) (access (s3signingcfg-access-key cfg)) (region (s3signingcfg-region cfg)))
+      (if (not (and (member scheme (list "https" "http")) (fx>= port 1) (fx<= port 65535)
+                    (host-p endpoint path-style) (fx>= (len bucket) 3) (fx<= (len bucket) 63) (dns-loop bucket 0 0 path-style)
+                    (not (res/ok-p (cidr/ipv4-parse bucket)))
+                    (fx> (len key) 0) (fx<= (len key) 1024) (fx<= (len query) 128) (fx<= (len extra) 64)
+                    (wt/valid-header-name-p method) (equal method (bytes-ascii-upcase method)) (amz-date-p date)
+                    (fx> (len region) 0) (fx<= (len region) 64) (credential-p region 0)
+                    (fx> (len access) 0) (fx<= (len access) 128) (credential-p access 0)
+                    (fx> (len (s3signingcfg-secret-key cfg)) 0) (fx<= (len (s3signingcfg-secret-key cfg)) 4096)
+                    (or (null token) (and (fx> (len token) 0) (fx<= (len token) 8192) (token-p token 0)))))
+        (res/Err "invalid S3 signing inputs")
+        (let* ((host (if path-style endpoint (cat bucket "." endpoint)))
+               (authority (if (fx= port (if (equal scheme "https") 443 80)) host (cat host ":" (str port))))
+               (hash (crypto/sha256-hex bytes))
+               (owned (list (cons "host" authority) (cons "x-amz-content-sha256" hash) (cons "x-amz-date" date)))
+               (hdrs (if (null token) owned (append owned (list (cons "x-amz-security-token" token))))))
+          (if (fx> (len host) 253) (res/Err "S3 host too long")
+            (match (encode-path key 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok uri)
+               (match (query-sort query nil 0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok q)
+                  (match (header-sort extra hdrs (map))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok hs)
+                     (res/Ok (sign-canonical cfg method host authority (cat "/" (if path-style (cat bucket "/") "") uri)
+                             (string-join (pair-lines q "=" nil nil) "&") hs hash date)))))))))))))
+
+  ;; Emit the exact origin-form request target that was signed.
+  (def s3-request-target ((req SignedS3Request)) -> str
+    (let ((q (signeds3request-canonical-query req)) (p (signeds3request-canonical-uri req)))
+      (if (equal q "") p (cat p "?" q)))))

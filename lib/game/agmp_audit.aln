@@ -1,0 +1,466 @@
+;;; lib/game/agmp_audit.aln -- Independent fail-closed Wasm 1.0 binary structural &
+;;; closed opcode-allowlist auditor for AGMP v1 live mutator modules.
+;;;
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; Enforces:
+;;;   - Valid Wasm 1.0 magic & version, total size <= 65,536 B
+;;;   - Strict monotone section allowlist {1, 3, 5, 6, 7, 10} (zero imports, tables, start, data, custom)
+;;;   - Type (section 1) & Function (section 3): valid MVP signatures, exact body-count match
+;;;   - Memory (section 5): exactly 1 memory with explicit max <= 16 pages
+;;;   - Globals (section 6): exact 4 mutable i32 globals (g0 in [0, 250000], g1..g3 == 0)
+;;;   - Exports (section 7): exact 2 unique exports ("memory" mem 0, "agmp_mutate" func >= 7 with (i32)->i32)
+;;;   - Closed MVP opcode allowlist & zero-alloc control-stack audit across EVERY body in Section 10:
+;;;     - Rejects memory.grow, call_indirect, unreachable, SIMD/EH/atomics/tail-call prefixes, memarg align > 3
+;;;     - Strict ULEB32 5th-byte & SLEB32/SLEB64 canonical sign-extension checks, total locals <= 256
+;;;     - Strictly acyclic call graph: `call target` requires `target < current_func_idx` (zero recursion!)
+;;;     - Zero loops in helpers `0..6`; every loop back-edge in user funcs `>= 7` requires an unconditional
+;;;       canonical fuel-decrement-and-return sequence (`g0 -= w; if g0 <= 0 return -10`), and `g0` cannot
+;;;       be reset or incremented inside any loop.
+;;;     - i32 wrap guard: a non-exported function opens with a check of w <= 4096, so the at most ~65.6K
+;;;       failing checks a 64 KiB module can swallow after exhaustion move g0 by < 2^28 (never past -2^31),
+;;;       and agmp_mutate must reset g0 at depth 0 before any fuel check or user call (no cross-call carry).
+;;;     - Fuel-free helper fan-out cap: f0 body <= 256 B, f1..f6 bodies <= 512 B with <= 8 calls each, and at
+;;;       most 1,024 helper calls per user function, so one pass over a user body runs <= 1,024 x 2,560
+;;;       helper instructions (helper calls cost no fuel; the compiler emits <= 5 calls per helper).
+
+(module game.agmp_audit
+  (import game.core :as gcore)
+  (export agmp-audit-wasm)
+
+  ;; Decodes canonical unsigned 32-bit LEB128; returns (val . next-pos) or (-1 . -1) on error.
+  (def- read-uleb-loop ((b str) (pos i64) (end i64) (shift i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx>= pos end) (fx> shift 28))
+      (cons -1 -1)
+      (let ((x (byte b pos)))
+        (if (fx= shift 28)
+          (if (not (fx= (fxand x 240) 0))
+            (cons -1 -1)
+            (cons (fxor acc (fxshl (fxand x 15) 28)) (fx+ pos 1)))
+          (let ((acc1 (fxor acc (fxshl (fxand x 127) shift))))
+            (if (fx= (fxand x 128) 0)
+              (cons acc1 (fx+ pos 1))
+              (read-uleb-loop b (fx+ pos 1) end (fx+ shift 7) acc1)))))))
+
+  ;; Entry point for strict ULEB32 decoding at `pos`.
+  (def- read-uleb ((b str) (pos i64) (end i64)) -> (pair i64 i64)
+    (read-uleb-loop b pos end 0 0))
+
+  ;; Decodes canonical signed 32-bit LEB128; returns (val . next-pos) or (0 . -1) on error.
+  (def- read-sleb32-loop ((b str) (pos i64) (end i64) (shift i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx>= pos end) (fx> shift 28))
+      (cons 0 -1)
+      (let ((x (byte b pos)))
+        (cond
+          ((fx= (fxand x 128) 0)
+           (if (fx= shift 28)
+             (let ((top (fxand x 120)))
+               (cond
+                 ((fx= top 0) (cons (fxor acc (fxshl (fxand x 7) 28)) (fx+ pos 1)))
+                 ((fx= top 120)
+                  (cons (fx- (fxor acc (fxshl (fxand x 15) 28)) 4294967296) (fx+ pos 1)))
+                 (t (cons 0 -1))))
+             (let* ((acc1 (fxor acc (fxshl (fxand x 127) shift)))
+                    (val (if (fx= (fxand x 64) 0) acc1 (fxor acc1 (fxshl -1 (fx+ shift 7))))))
+               (cons val (fx+ pos 1)))))
+          ((fx= shift 28) (cons 0 -1))
+          (t
+           (read-sleb32-loop b (fx+ pos 1) end (fx+ shift 7) (fxor acc (fxshl (fxand x 127) shift))))))))
+
+  ;; Entry point for strict SLEB32 decoding at `pos`.
+  (def- read-sleb32 ((b str) (pos i64) (end i64)) -> (pair i64 i64)
+    (read-sleb32-loop b pos end 0 0))
+
+  ;; Skips canonical signed 64-bit LEB128 (enforcing canonical 10th-byte sign bits); returns next-pos or -1.
+  (def- skip-sleb64 ((b str) (pos i64) (end i64) (cnt i64)) -> i64
+    (if (or (fx>= pos end) (fx>= cnt 10))
+      -1
+      (let ((x (byte b pos)))
+        (cond
+          ((fx= cnt 9) (if (or (fx= x 0) (fx= x 127)) (fx+ pos 1) -1))
+          ((fx= (fxand x 128) 0) (fx+ pos 1))
+          (t (skip-sleb64 b (fx+ pos 1) end (fx+ cnt 1)))))))
+
+  ;; True when `vt` is a valid MVP scalar value type (f64=124, f32=125, i64=126, i32=127).
+  (def- valtype-ok? ((vt i64)) -> bool
+    (and (fx>= vt 124) (fx<= vt 127)))
+
+  ;; Validates `rem` consecutive MVP scalar value types starting at `pos`.
+  (def- check-valtypes ((b str) (pos i64) (end i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) pos)
+      ((or (fx>= pos end) (not (valtype-ok? (byte b pos)))) -1)
+      (t (check-valtypes b (fx+ pos 1) end (fx- rem 1)))))
+
+  ;; Walks Section 1 (Type) entries, returning (type-count . i32->i32-mask) or (-1 . 0).
+  (def- audit-types-loop ((b str) (pos i64) (end i64) (idx i64) (cnt i64) (mask i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= idx cnt) (if (fx= pos end) (cons cnt mask) (cons -1 0)))
+      ((or (fx>= pos end) (not (fx= (byte b pos) 96))) (cons -1 0))
+      (t
+       (let* ((rp (read-uleb b (fx+ pos 1) end))
+              (np (car rp))
+              (pp (cdr rp)))
+         (if (or (fx< np 0) (fx> np 16))
+           (cons -1 0)
+           (let ((p-end (check-valtypes b pp end np)))
+             (if (fx< p-end 0)
+               (cons -1 0)
+               (let* ((rr (read-uleb b p-end end))
+                      (nr (car rr))
+                      (pr (cdr rr)))
+                 (if (or (fx< nr 0) (fx> nr 1))
+                   (cons -1 0)
+                   (let ((r-end (check-valtypes b pr end nr)))
+                     (if (fx< r-end 0)
+                       (cons -1 0)
+                       (let* ((is-i32 (and (fx= np 1) (fx= nr 1)
+                                           (fx= (byte b pp) 127) (fx= (byte b pr) 127)))
+                              (mask1 (if is-i32 (fxor mask (fxshl 1 idx)) mask)))
+                         (audit-types-loop b r-end end (fx+ idx 1) cnt mask1)))))))))))))
+
+  ;; Validates Section 1 (Type): 1..60 MVP function signatures.
+  (def- audit-types ((b str) (pos i64) (end i64)) -> (pair i64 i64)
+    (let ((rc (read-uleb b pos end)))
+      (if (or (fx< (car rc) 1) (fx> (car rc) 60))
+        (cons -1 0)
+        (audit-types-loop b (cdr rc) end 0 (car rc) 0))))
+
+  ;; Walks Section 3 (Function) type indices, returning (func-count . i32->i32-func-mask) or (-1 . 0).
+  (def- audit-funcs-loop ((b str) (pos i64) (end i64) (idx i64) (cnt i64)
+                          (tcnt i64) (tmask i64) (fmask i64)) -> (pair i64 i64)
+    (if (fx>= idx cnt)
+      (if (fx= pos end) (cons cnt fmask) (cons -1 0))
+      (let* ((rt (read-uleb b pos end))
+             (ti (car rt)))
+        (if (or (fx< ti 0) (fx>= ti tcnt))
+          (cons -1 0)
+          (let ((fmask1 (if (not (fx= (fxand (fxshr tmask ti) 1) 0))
+                          (fxor fmask (fxshl 1 idx))
+                          fmask)))
+            (audit-funcs-loop b (cdr rt) end (fx+ idx 1) cnt tcnt tmask fmask1))))))
+
+  ;; Validates Section 3 (Function): 8..60 functions with valid Section 1 type indices.
+  (def- audit-funcs ((b str) (pos i64) (end i64) (tcnt i64) (tmask i64)) -> (pair i64 i64)
+    (let ((rc (read-uleb b pos end)))
+      (if (or (fx< (car rc) 8) (fx> (car rc) 60))
+        (cons -1 0)
+        (audit-funcs-loop b (cdr rc) end 0 (car rc) tcnt tmask 0))))
+
+  ;; Verifies Memory section (id=5): 1 memory, flag=1 (has max), 1 <= min <= max <= 16.
+  (def- audit-memory ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (if (or (not (fx= (car rc) 1)) (fx>= (cdr rc) end))
+        nil
+        (let ((flags (byte b (cdr rc))))
+          (if (not (fx= flags 1))
+            nil
+            (let* ((rmin (read-uleb b (fx+ (cdr rc) 1) end))
+                   (rmax (if (fx< (car rmin) 0) (cons -1 -1) (read-uleb b (cdr rmin) end))))
+              (and (fx>= (car rmin) 1) (fx<= (car rmin) 16)
+                   (fx>= (car rmax) (car rmin)) (fx<= (car rmax) 16)
+                   (fx= (cdr rmax) end))))))))
+
+  ;; Verifies Global section (id=6): exact 4 mutable i32 globals (g0 in [0, 250000], g1..g3 == 0).
+  (def- audit-globals-loop ((b str) (pos i64) (end i64) (idx i64)) -> bool
+    (cond
+      ((fx>= idx 4) (fx= pos end))
+      ((fx> (fx+ pos 4) end) nil)
+      (t
+       (let ((vt (byte b pos))
+             (mut (byte b (fx+ pos 1)))
+             (init-op (byte b (fx+ pos 2))))
+         (if (or (not (fx= vt 127)) (not (fx= mut 1)) (not (fx= init-op 65)))
+           nil
+           (let* ((rs (read-sleb32 b (fx+ pos 3) end))
+                  (val (car rs))
+                  (np (cdr rs))
+                  (val-ok (if (fx= idx 0) (and (fx>= val 0) (fx<= val 250000)) (fx= val 0))))
+             (if (or (fx< np 0) (fx>= np end) (not (fx= (byte b np) 11)) (not val-ok))
+               nil
+               (audit-globals-loop b (fx+ np 1) end (fx+ idx 1)))))))))
+
+  ;; Entry point for Section 6 (Global) verification.
+  (def- audit-globals ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (and (fx= (car rc) 4) (audit-globals-loop b (cdr rc) end 0))))
+
+  ;; Verifies Export section (id=7): exact 2 unique exports ("memory" mem 0, "agmp_mutate" (i32)->i32 func >= 7).
+  (def- audit-exports-loop ((b str) (pos i64) (end i64) (rem i64) (fcnt i64) (fmask i64)
+                            (seen-mem bool) (xi i64)) -> i64
+    (if (fx<= rem 0)
+      (if (and (fx= pos end) seen-mem (fx>= xi 0)) xi -1)
+      (let* ((rn (read-uleb b pos end))
+             (nlen (car rn))
+             (p0 (cdr rn)))
+        (if (or (fx< nlen 0) (fx> (fx+ p0 (fx+ nlen 1)) end))
+          -1
+          (let* ((nm (sub b p0 (fx+ p0 nlen)))
+                 (kind (byte b (fx+ p0 nlen)))
+                 (ri (read-uleb b (fx+ p0 (fx+ nlen 1)) end))
+                 (idx (car ri))
+                 (p1 (cdr ri)))
+            (cond
+              ((fx< idx 0) -1)
+              ((and (not seen-mem) (gcore/ag-bytes-eq? nm "memory") (fx= kind 2) (fx= idx 0))
+               (audit-exports-loop b p1 end (fx- rem 1) fcnt fmask t xi))
+              ((and (fx< xi 0) (gcore/ag-bytes-eq? nm "agmp_mutate") (fx= kind 0)
+                    (fx>= idx 7) (fx< idx fcnt) (not (fx= (fxand (fxshr fmask idx) 1) 0)))
+               (audit-exports-loop b p1 end (fx- rem 1) fcnt fmask seen-mem idx))
+              (t -1)))))))
+
+  ;; Entry point for Section 7 (Export) verification; returns the agmp_mutate function index or -1.
+  (def- audit-exports ((b str) (pos i64) (end i64) (fcnt i64) (fmask i64)) -> i64
+    (let ((rc (read-uleb b pos end)))
+      (if (not (fx= (car rc) 2))
+        -1
+        (audit-exports-loop b (cdr rc) end 2 fcnt fmask nil -1))))
+
+  ;; Validates function local declarations with a strict cumulative cap of 256 locals.
+  (def- skip-locals ((b str) (pos i64) (end i64) (rem i64) (tot i64)) -> i64
+    (if (fx<= rem 0)
+      pos
+      (let* ((rc (read-uleb b pos end))
+             (c (car rc))
+             (p (cdr rc))
+             (tot1 (fx+ tot c)))
+        (cond
+          ((or (fx< c 0) (fx> tot1 256) (fx>= p end)) -1)
+          ((valtype-ok? (byte b p))
+           (skip-locals b (fx+ p 1) end (fx- rem 1) tot1))
+          (t -1)))))
+
+  ;; Matches the exact canonical fuel-decrement-and-return sequence at `pos`; returns next-pos or -1.
+  (def- match-fuel-check ((b str) (pos i64) (end i64) (wmax i64)) -> i64
+    (if (or (fx> (fx+ pos 16) end)
+            (not (fx= (byte b pos) 35)) (not (fx= (byte b (fx+ pos 1)) 0))
+            (not (fx= (byte b (fx+ pos 2)) 65)))
+      -1
+      (let* ((rs (read-sleb32 b (fx+ pos 3) end))
+             (w (car rs))
+             (p (cdr rs)))
+        (cond
+          ((or (fx< p 0) (fx< w 1) (fx> w wmax) (fx> (fx+ p 14) end)) -1)
+          ((and (fx= (byte b p) 107)            ;; i32.sub
+                (fx= (byte b (fx+ p 1)) 36)     ;; global.set 0
+                (fx= (byte b (fx+ p 2)) 0)
+                (fx= (byte b (fx+ p 3)) 35)     ;; global.get 0
+                (fx= (byte b (fx+ p 4)) 0)
+                (fx= (byte b (fx+ p 5)) 65)     ;; i32.const 0
+                (fx= (byte b (fx+ p 6)) 0)
+                (fx= (byte b (fx+ p 7)) 76)     ;; i32.le_s
+                (fx= (byte b (fx+ p 8)) 4)      ;; if void
+                (fx= (byte b (fx+ p 9)) 64)
+                (fx= (byte b (fx+ p 10)) 65)    ;; i32.const -10
+                (fx= (byte b (fx+ p 11)) 118)
+                (fx= (byte b (fx+ p 12)) 15)    ;; return
+                (fx= (byte b (fx+ p 13)) 11)) ;; end
+           (fx+ p 14))
+          (t -1)))))
+
+  ;; Audits `i32.const` plus an optional immediately following `global.set` (prologue/epilogue reset only).
+  (def- audit-i32-const ((b str) (p1 i64) (end i64) (func-idx i64)
+                         (depth i64) (lmask i64) (fmask i64) (imask i64) (resets i64) (nc i64)) -> bool
+    (let* ((rs (read-sleb32 b p1 end))
+           (val (car rs))
+           (np (cdr rs)))
+      (cond
+        ((fx< np 0) nil)
+        ((and (fx< (fx+ np 1) end) (fx= (byte b np) 36))
+         (let* ((rg (read-uleb b (fx+ np 1) end))
+                (g (car rg))
+                (gp (cdr rg)))
+           (cond
+             ((or (fx< g 0) (fx>= g 4)) nil)
+             ((fx= g 0)
+              (if (and (fx>= func-idx 7) (fx= lmask 0) (fx< resets 16) (fx< (fxand resets 3) 2)
+                       (fx>= val 1) (fx<= val 250000))
+                (audit-opcodes b gp end func-idx depth lmask fmask imask
+                  (fxor (fx+ resets 1) (if (fx= depth 0) 4 0)) nc)
+                nil))
+             ((and (fx>= func-idx 7) (fx= lmask 0) (fx= val 0))
+              (audit-opcodes b gp end func-idx depth lmask fmask imask resets nc))
+             ((fx< func-idx 7)
+              (audit-opcodes b gp end func-idx depth lmask fmask imask resets nc))
+             (t nil))))
+        (t (audit-opcodes b np end func-idx depth lmask fmask imask resets nc)))))
+
+  ;; Closed MVP opcode allowlist walker with zero-alloc bitmask control stack & loop fuel enforcement.
+  (def- audit-opcodes ((b str) (pos i64) (end i64) (func-idx i64)
+                       (depth i64) (lmask i64) (fmask i64) (imask i64) (resets i64) (nc i64)) -> bool
+    (if (fx>= pos end)
+      nil
+      (let ((op (byte b pos))
+            (p1 (fx+ pos 1)))
+        (cond
+          ;; end(11): pops control frame or closes function body cleanly at exact `end`
+          ((fx= op 11)
+           (if (fx= depth 0)
+             (fx= p1 end)
+             (audit-opcodes b p1 end func-idx (fx- depth 1) (fxshr lmask 1) (fxshr fmask 1) (fxshr imask 1) resets nc)))
+          ;; else(5): only inside an active `if` then-branch (at most once)
+          ((fx= op 5)
+           (if (and (fx> depth 0) (fx= (fxand imask 1) 1))
+             (audit-opcodes b p1 end func-idx depth lmask fmask (fxand imask -2) resets nc)
+             nil))
+          ;; 0-immediate control/value ops: nop(1), return(15), drop(26), select(27)
+          ((or (fx= op 1) (fx= op 15) (fx= op 26) (fx= op 27))
+           (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc))
+          ;; block(2), loop(3), if(4) + 1-byte blocktype (0x40, 0x7c..0x7f), max depth 58
+          ((or (fx= op 2) (fx= op 3) (fx= op 4))
+           (if (or (fx>= p1 end) (fx>= depth 58) (and (fx= op 3) (fx< func-idx 7)))
+             nil
+             (let ((bt (byte b p1)))
+               (if (or (fx= bt 64) (valtype-ok? bt))
+                 (audit-opcodes b (fx+ p1 1) end func-idx (fx+ depth 1)
+                   (if (fx= op 3) (fxor (fxshl lmask 1) 1) (fxshl lmask 1))
+                   (fxshl fmask 1)
+                   (if (fx= op 4) (fxor (fxshl imask 1) 1) (fxshl imask 1))
+                   resets nc)
+                 nil))))
+          ;; br(12), br_if(13): check depth bounds; any back-edge to a loop MUST already be fueled!
+          ((or (fx= op 12) (fx= op 13))
+           (let* ((ru (read-uleb b p1 end))
+                  (d (car ru)))
+             (cond
+               ((or (fx< d 0) (fx> d depth)) nil)
+               ((and (fx< d depth) (fx= (fxand (fxshr lmask d) 1) 1)
+                     (fx= (fxand (fxshr fmask d) 1) 0))
+                nil)
+               (t (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc)))))
+          ;; call(16): strictly acyclic target < func-idx; agmp_mutate calls user funcs only after its depth-0 reset
+          ((fx= op 16)
+           (let ((ru (read-uleb b p1 end)))
+             (if (or (fx< (car ru) 0) (fx>= (car ru) func-idx)
+                     (and (fx< func-idx 7) (not (fx= (car ru) 0)))
+                     (and (fx>= (car ru) 7) (fx< resets 4))
+                     (and (fx< (car ru) 7) (fx>= nc (if (fx< func-idx 7) 8 1024))))
+               nil
+               (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets
+                 (if (fx< (car ru) 7) (fx+ nc 1) nc)))))
+          ;; local.get/set/tee(32..34)
+          ((and (fx>= op 32) (fx<= op 34))
+           (let ((ru (read-uleb b p1 end)))
+             (if (fx< (car ru) 0) nil (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc))))
+          ;; global.get(35): detect canonical fuel-decrement block on g0, else allow valid g0..g3 read
+          ((fx= op 35)
+           (let ((fc (if (fx>= func-idx 7) (match-fuel-check b pos end 250000) -1)))
+             (cond
+               ((and (fx>= fc 0) (fx< resets 4)) nil) ;; agmp_mutate fuel use before its depth-0 g0 reset
+               ((fx>= fc 0)
+                (let ((fmask1 (if (and (fx> depth 0) (fx= (fxand lmask 1) 1)) (fxor fmask 1) fmask)))
+                  (audit-opcodes b fc end func-idx depth lmask fmask1 imask resets nc)))
+               (t
+                (let ((ru (read-uleb b p1 end)))
+                  (if (or (fx< (car ru) 0) (fx>= (car ru) 4))
+                    nil
+                    (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc)))))))
+          ;; standalone global.set(36): never allowed on g0, and only on g1..g3 in loop-free helpers 0..6
+          ((fx= op 36)
+           (let ((ru (read-uleb b p1 end)))
+             (if (or (fx>= func-idx 7) (fx< (car ru) 1) (fx>= (car ru) 4))
+               nil
+               (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc))))
+          ;; mem load/store (40..62) + align ULEB <= 3 + offset ULEB (rejects memory.size 63 & memory.grow 64!);
+          ;; align bit 6 is the multi-memory memidx flag: the engine then reads one more ULEB than this walk
+          ((and (fx>= op 40) (fx<= op 62))
+           (let ((ra (read-uleb b p1 end)))
+             (if (or (fx< (car ra) 0) (fx> (car ra) 3)) nil
+               (let ((ro (read-uleb b (cdr ra) end)))
+                 (if (fx< (car ro) 0) nil
+                   (audit-opcodes b (cdr ro) end func-idx depth lmask fmask imask resets nc))))))
+          ;; i32.const (65) + validated SLEB32 (+ checked prologue/epilogue reset)
+          ((fx= op 65) (audit-i32-const b p1 end func-idx depth lmask fmask imask resets nc))
+          ;; i64.const (66) + strict SLEB64
+          ((fx= op 66)
+           (let ((np (skip-sleb64 b p1 end 0)))
+             (if (fx< np 0) nil (audit-opcodes b np end func-idx depth lmask fmask imask resets nc))))
+          ;; f32.const (67) + 4 bytes
+          ((fx= op 67)
+           (if (fx> (fx+ p1 4) end) nil (audit-opcodes b (fx+ p1 4) end func-idx depth lmask fmask imask resets nc)))
+          ;; f64.const (68) + 8 bytes
+          ((fx= op 68)
+           (if (fx> (fx+ p1 8) end) nil (audit-opcodes b (fx+ p1 8) end func-idx depth lmask fmask imask resets nc)))
+          ;; Pure scalar numeric ops (69..191)
+          ((and (fx>= op 69) (fx<= op 191))
+           (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc))
+          ;; Everything else REJECTED fail-closed
+          (t nil)))))
+
+  ;; Walks every function body in Section 10 (Code), verifying locals and opcodes.
+  (def- audit-code-loop ((b str) (pos i64) (end i64) (idx i64) (cnt i64) (xidx i64)) -> bool
+    (if (fx>= idx cnt)
+      (fx= pos end)
+      (let* ((rs (read-uleb b pos end))
+             (bsz (car rs))
+             (bstart (cdr rs))
+             (bend (fx+ bstart bsz)))
+        (if (or (fx<= bsz 0) (fx> bend end))
+          nil
+          (let* ((rl (read-uleb b bstart bend))
+                 (code-start (if (fx< (car rl) 0) -1 (skip-locals b (cdr rl) bend (car rl) 0))))
+            (cond
+              ((or (fx< code-start 0) (fx>= code-start bend)) nil)
+              ((and (fx< idx 7) (fx> bsz (if (fx= idx 0) 256 512))) nil)
+              ((and (fx>= idx 7) (not (fx= idx xidx)) (fx< (match-fuel-check b code-start bend 4096) 0)) nil)
+              ;; resets: agmp_mutate = reset count (bits 0-1) + bit 2 once a depth-0 reset ran; others 16 (none);
+              ;; the last arg counts calls to helpers f0..f6 (<= 8 in a helper, <= 1,024 in a user function)
+              ((audit-opcodes b code-start bend idx 0 0 0 0 (if (fx= idx xidx) 0 16) 0)
+               (audit-code-loop b bend end (fx+ idx 1) cnt xidx))
+              (t nil)))))))
+
+  ;; Entry point for Section 10 (Code) verification; body count must equal Section 3 function count.
+  (def- audit-code ((b str) (pos i64) (end i64) (fcnt i64) (xidx i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (if (not (fx= (car rc) fcnt))
+        nil
+        (audit-code-loop b (cdr rc) end 0 fcnt xidx))))
+
+  ;; Walks top-level Wasm sections with strict monotone order {1, 3, 5, 6, 7, 10} and zero duplicates.
+  (def- audit-sections ((b str) (pos i64) (end i64) (prev-sid i64) (count i64)
+                        (tcnt i64) (tmask i64) (fcnt i64) (fmask i64) (xidx i64)) -> bool
+    (if (fx>= pos end)
+      (and (fx= pos end) (fx= count 6))
+      (let* ((sid (byte b pos))
+             (rs (read-uleb b (fx+ pos 1) end))
+             (ssz (car rs))
+             (sstart (cdr rs))
+             (send (fx+ sstart ssz)))
+        (cond
+          ((or (fx<= sid prev-sid) (fx< ssz 0) (fx> send end)) nil)
+          ((fx= sid 1)
+           (let ((rt (audit-types b sstart send)))
+             (if (fx< (car rt) 0) nil
+               (audit-sections b send end sid (fx+ count 1) (car rt) (cdr rt) fcnt fmask xidx))))
+          ((fx= sid 3)
+           (let ((rf (audit-funcs b sstart send tcnt tmask)))
+             (if (fx< (car rf) 0) nil
+               (audit-sections b send end sid (fx+ count 1) tcnt tmask (car rf) (cdr rf) xidx))))
+          ((fx= sid 5)
+           (if (audit-memory b sstart send)
+             (audit-sections b send end sid (fx+ count 1) tcnt tmask fcnt fmask xidx)
+             nil))
+          ((fx= sid 6)
+           (if (audit-globals b sstart send)
+             (audit-sections b send end sid (fx+ count 1) tcnt tmask fcnt fmask xidx)
+             nil))
+          ((fx= sid 7)
+           (let ((xi (audit-exports b sstart send fcnt fmask)))
+             (if (fx< xi 0)
+               nil
+               (audit-sections b send end sid (fx+ count 1) tcnt tmask fcnt fmask xi))))
+          ((fx= sid 10)
+           (if (audit-code b sstart send fcnt xidx)
+             (audit-sections b send end sid (fx+ count 1) tcnt tmask fcnt fmask xidx)
+             nil))
+          (t nil)))))
+
+  ;; Audits a Wasm 1.0 binary fail-closed; returns 0 on PASS, negative AG_ERR_* on reject.
+  (def agmp-audit-wasm ((wasm str)) -> i64
+    (let ((n (len wasm)))
+      (cond
+        ((or (fx< n 16) (fx> n 65536)) (gcore/ag-err-limit))
+        ((or (not (fx= (bytes-u32-at wasm 0) 1836278016)) ;; \0asm LE
+             (not (fx= (bytes-u32-at wasm 4) 1)))         ;; version 1
+         (gcore/ag-err-corrupt))
+        ((audit-sections wasm 8 n 0 0 0 0 0 0 -1) 0)
+        (t (gcore/ag-err-bad-input))))))

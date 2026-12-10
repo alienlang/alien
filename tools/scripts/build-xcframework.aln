@@ -1,0 +1,480 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/build-xcframework.aln -- Build an Apple XCFramework (macOS + iOS + iOS Simulator) from one Alien source.
+;;; For each of aarch64-apple-darwin, aarch64-apple-ios and aarch64-apple-ios-sim it runs alien-cli
+;;; (--out-obj --lib --emit-header --emit-modulemap), archives the object into lib<Name>.a deterministically,
+;;; then runs `xcodebuild -create-xcframework` when xcodebuild exists; otherwise it writes a deterministic
+;;; build plan/manifest (xcframework-plan.json) and prints [SKIP] xcodebuild not found.
+;;; Usage: tools/scripts/build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]
+;;;        [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only | --dry-run]
+;;;        [--acr] [--gc-size <bytes|K|M|G>] [--slices <csv>] [--emit-swift-package <dir> [--swift-module <Name>]]
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+
+;; The three Apple slices packaged into the XCFramework, with their minos option key.
+(def xcf-slices () -> (list (list str))
+  (list (list "aarch64-apple-darwin" "macos-arm64" "minos-macos")
+        (list "aarch64-apple-ios" "ios-arm64" "minos-ios")
+        (list "aarch64-apple-ios-sim" "ios-arm64-simulator" "minos-ios")))
+
+;; Print usage to stderr and return exit code 2.
+(def usage () -> i64 !io
+  (progn
+    (print-err "usage: build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]")
+    (print-err "       [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only | --dry-run]")
+    (print-err "       [--acr] [--gc-size <bytes|K|M|G>] [--slices <csv>] [--emit-swift-package <dir> [--swift-module <Name>]]")
+    2))
+
+;; Match the CLI's numeric Mach-O deployment version fields before embedding them in Swift.
+(def- minos-loop ((version str) (i i64) (dots i64) (digits i64) (acc i64)) -> bool
+  (if (fx= i (len version))
+    (and (fx>= dots 1) (fx> digits 0))
+    (let ((c (byte version i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (let ((v (fx+ (fx* acc 10) (fx- c 48))))
+           (and (fx< digits 18) (fx<= v (if (fx= dots 0) 65535 255))
+                (minos-loop version (fx+ i 1) dots (fx+ digits 1) v))))
+        ((and (fx= c 46) (fx> digits 0) (fx< dots 2)) (minos-loop version (fx+ i 1) (fx+ dots 1) 0 0))
+        (t nil)))))
+
+;; Parse argv into an options map, or return (err . message) on invalid options.
+(def parse-args (args opts)
+  (cond
+    ((null args) opts)
+    ((equal (car args) "-O2") (parse-args (cdr args) (put opts "o2" t)))
+    ((equal (car args) "--acr") (parse-args (cdr args) (put opts "acr" t)))
+    ((equal (car args) "--plan-only") (parse-args (cdr args) (put opts "plan-only" t)))
+    ((equal (car args) "--dry-run") (parse-args (cdr args) (put opts "dry-run" t)))
+    ((or (equal (car args) "-h") (equal (car args) "--help")) (put opts "help" t))
+    ((s/starts-with (car args) "--")
+     (let ((k (sub (car args) 2 (len (car args)))))
+       (cond
+         ((not (or (equal k "file") (equal k "name") (equal k "out") (equal k "lib-prefix") (equal k "minos-macos")
+                   (equal k "minos-ios") (equal k "alien") (equal k "lib-dir")
+                   (equal k "emit-swift-package") (equal k "emit-swift-pkg") (equal k "swift-module")
+                   (equal k "gc-size") (equal k "slices")))
+          (cons 'err (cat "unknown option: " (car args))))
+         ((or (null (cdr args)) (s/starts-with (cadr args) "--")) (cons 'err (cat "missing value for " (car args))))
+         ((and (or (equal k "minos-macos") (equal k "minos-ios")) (not (minos-loop (cadr args) 0 0 0 0)))
+          (cons 'err (cat (car args) " must be a version: major.minor[.patch] (Mach-O field limits)")))
+         (t (parse-args (cdr (cdr args)) (put opts (if (equal k "emit-swift-pkg") "emit-swift-package" k) (cadr args)))))))
+    (t (cons 'err (cat "unexpected argument: " (car args))))))
+
+;; Return t when s is a valid Clang/Swift module identifier ([A-Za-z_][A-Za-z0-9_]*).
+(def ident-p (s)
+  (and (stringp s) (fx> (len s) 0) (ident-loop s 0 (len s))))
+
+;; Check each byte of an identifier candidate.
+(def ident-loop (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)
+              (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+        (ident-loop s (fx+ i 1) n)
+        nil))))
+
+;; Parse a bounded decimal prefix without overflowing the CLI's maximum nursery byte count.
+(def- gc-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57) (fx<= acc 429496729))
+        (gc-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        0))))
+
+;; Convert a positive byte count or binary-unit size to the decimal argument accepted by alien-cli.
+(def- gc-bytes ((s str)) -> (? str)
+  (let* ((n (len s))
+         (last (if (fx> n 0) (byte s (fx- n 1)) 0))
+         (scale (cond ((or (fx= last 75) (fx= last 107)) 1024)
+                  ((or (fx= last 77) (fx= last 109)) 1048576)
+                  ((or (fx= last 71) (fx= last 103)) 1073741824)
+                  (t 1)))
+         (v (gc-digits s 0 (if (fx= scale 1) n (fx- n 1)) 0)))
+    (if (and (fx> v 0) (fx<= v (fx/ 4294967296 scale))) (str (fx* v scale)) nil)))
+
+;; Retain the selected slices in canonical plan order and let the caller detect unknown or repeated IDs.
+(def- select-slices ((ids (list str)) (slices (list (list str)))) -> (list (list str))
+  (cond
+    ((null slices) nil)
+    ((member (nth 1 (car slices)) ids) (cons (car slices) (select-slices ids (cdr slices))))
+    (t (select-slices ids (cdr slices)))))
+
+;; Locate the alien CLI: --alien, $ALIEN, <repo>/build/alien (this script lives in <repo>/tools/scripts/), then PATH.
+(def find-alien (opts) (!fs-ro !exec)
+  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (repo (if (stringp sp) (sh/dirname (sh/dirname (sh/dirname (let ((r (sh/realpath sp))) (if (null r) sp r))))) nil))
+         (cands (list (get opts "alien") (sh/getenv "ALIEN") (if (null repo) nil (sh/path-join repo "build/alien")) (sh/which "alien"))))
+    (first-exec cands)))
+
+;; Return the first executable candidate path, or nil.
+(def first-exec (cands) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
+    (t (first-exec (cdr cands)))))
+
+;; Pick a deterministic static archiver: Darwin libtool, then llvm-ar (BSD/darwin format, D mode).
+(def find-archiver () (!fs-ro !exec)
+  (let ((lt (if (host-darwin-p) (sh/which "libtool") nil)))
+    (if (not (null lt))
+      (cons "libtool" lt)
+      (let ((la (first-exec (list (sh/getenv "LLVM_AR") (sh/which "llvm-ar") "/opt/llvm/bin/llvm-ar"))))
+        (if (null la) nil (cons "llvm-ar" la))))))
+
+;; Report whether the host is macOS (uname -s == Darwin).
+(def host-darwin-p () !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+;; Build the alien-cli argv for one slice: object + header + modulemap in the slice directory.
+(def slice-compile-argv ((alien str) (opts (map str any)) (tgt str) (minos-key str) (obj str) (hdr str) (mm str) (acr bool)) -> (list str)
+  (let* ((base (list alien "--target" tgt "--out-obj" obj "--lib"))
+         (mode (if acr (list "--acr") (list "--emit-header" hdr "--emit-modulemap" mm)))
+         (pfx (get-or opts "lib-prefix" ""))
+         (minos (get opts minos-key))
+         (gc (get opts "gc-size"))
+         (ld (get opts "lib-dir")))
+    (append base mode
+      (if (fx> (len pfx) 0) (list "--lib-prefix" pfx) nil)
+      (if (and (not acr) minos) (list "--minos" minos) nil)
+      (if gc (list "--gc-size" gc) nil)
+      (if ld (list "--lib-dir" ld) nil)
+      (if (get opts "o2") (list "-O2") nil)
+      (list "--file" (get opts "file")))))
+
+;; Build the deterministic archiver argv producing lib<Name>.a from the slice object.
+(def archive-argv (arch lib obj)
+  (if (equal (car arch) "libtool")
+    (list (cdr arch) "-static" "-D" "-o" lib obj)
+    (list (cdr arch) "rcsD" "--format=darwin" lib obj)))
+
+;; Hex-encode the SHA-256 of a file, or "" when unreadable.
+(def file-sha256 (p) (!fs-ro !try)
+  (if (sh/file-p p) (s/bytes-to-hex (sha256 (read-file p))) ""))
+
+;; Return path p relative to root: the part under root when p lies inside it, or a `../` path when both are absolute
+;; (a package directory outside --out keeps the plan portable for a Linux dry-run to macOS handoff), else p unchanged.
+(def rel-to (root p)
+  (cond
+    ((s/starts-with p (cat root "/")) (sub p (fx+ (len root) 1) (len p)))
+    ((and (s/starts-with root "/") (s/starts-with p "/")) (up-path (path-segs root) (path-segs p)))
+    (t p)))
+
+;; Nonempty `/`-separated segments of a path.
+(def path-segs (p)
+  (seg-filter (s/split-char p "/") nil))
+
+;; Drop the empty strings of xs.
+(def seg-filter (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) "") (seg-filter (cdr xs) acc))
+    (t (seg-filter (cdr xs) (cons (car xs) acc)))))
+
+;; Step out of the root segments rs not shared with the target segments ps with `..`, then down into the rest of ps;
+;; a target equal to the root is the root itself.
+(def up-path (rs ps)
+  (cond
+    ((and (pairp rs) (pairp ps) (equal (car rs) (car ps))) (up-path (cdr rs) (cdr ps)))
+    ((and (null rs) (null ps)) ".")
+    (t (string-join (append (dot-dots rs nil) ps) "/"))))
+
+;; One `..` per segment of rs.
+(def dot-dots (rs acc)
+  (if (null rs) acc (dot-dots (cdr rs) (cons ".." acc))))
+
+;; Render a JSON string literal.
+(def js (x)
+  (cat "\"" (j/json-escape x) "\""))
+
+;; Render a JSON array of strings.
+(def js-arr (xs)
+  (cat "[" (string-join (js-arr-loop xs nil) ",") "]"))
+
+;; Quote every string of xs as a JSON literal in order.
+(def js-arr-loop (xs acc)
+  (if (null xs) (reverse acc) (js-arr-loop (cdr xs) (cons (js (car xs)) acc))))
+
+;; Build, archive and hash one slice; returns (ok-p json-entry xcodebuild-args error-or-nil).
+(def build-slice (alien arch opts out slice) (!io !fs !exec !try)
+  (let* ((tgt (nth 0 slice))
+         (sid (nth 1 slice))
+         (name (get opts "name"))
+         (dir (sh/path-join out (cat "slices/" sid)))
+         (hdir (sh/path-join dir "Headers"))
+         (plan-only (get opts "plan-only"))
+         (_m (if plan-only nil (sh/mkdir-p hdir)))
+         (obj (sh/path-join dir (cat name ".o")))
+         (hdr (sh/path-join hdir (cat name ".h")))
+         (mm (sh/path-join hdir "module.modulemap"))
+         (lib (sh/path-join dir (cat "lib" name ".a")))
+         (acr (not (null (get opts "acr"))))
+         (cargv (slice-compile-argv alien opts tgt (nth 2 slice) obj hdr mm acr))
+         (probe (sh/path-join dir (cat name ".headers.o")))
+         (hargv (if acr (slice-compile-argv alien opts tgt (nth 2 slice) probe hdr mm nil) nil))
+         (rh (if (and acr (not plan-only)) (sh/exec-cmd hargv "") (vec 0 "" "")))
+         (_rp (if (and acr (not plan-only) (sh/file-p probe)) (sh/rm-rf probe) nil))
+         (rc (if (and (not plan-only) (fx= (at rh 0) 0)) (sh/exec-cmd cargv "") rh))
+         (_rm (if (and (not plan-only) arch (sh/file-p lib)) (sh/rm-rf lib) nil))
+         (ra (if (and (not plan-only) arch (fx= (at rc 0) 0)) (sh/exec-cmd (archive-argv arch lib obj) "") (vec 0 "" "")))
+         (ok (or plan-only (and (fx= (at rc 0) 0) (fx= (at ra 0) 0) (sh/file-p obj)
+                               (or (null arch) (sh/file-p lib)) (sh/file-p hdr) (sh/file-p mm))))
+         (entry (cat "{\"target\":" (js tgt) ",\"slice\":" (js sid)
+                     ",\"library\":" (js (rel-to out lib)) ",\"library_sha256\":" (js (if (and arch (not plan-only)) (file-sha256 lib) ""))
+                     ",\"headers\":" (js (rel-to out hdir)) ",\"header_sha256\":" (js (if plan-only "" (file-sha256 hdr)))
+                     ",\"modulemap_sha256\":" (js (if plan-only "" (file-sha256 mm)))
+                     ",\"compile\":" (js-arr (cons "alien" (map-rel out (cdr cargv) nil)))
+                     (if acr (cat ",\"headers_compile\":" (js-arr (cons "alien" (map-rel out (cdr hargv) nil)))) "")
+                     "}")))
+    (if ok
+      (progn (if plan-only nil (print (cat "[OK] " tgt ": " (rel-to out (if arch lib obj)) " + Headers/" name ".h + Headers/module.modulemap")))
+             (list t entry (list "-library" lib "-headers" hdir) nil))
+      (list nil entry nil (cat tgt ": " (s/trim (cat (at rc 1) (at rc 2) (at ra 1) (at ra 2))))))))
+
+;; Rewrite each argv element relative to out when it lives under out (plan stays relocatable and deterministic).
+(def map-rel (out xs acc)
+  (if (null xs) (reverse acc) (map-rel out (cdr xs) (cons (rel-to out (car xs)) acc))))
+
+;; Build every slice in order, collecting JSON entries, xcodebuild args and the first error.
+(def build-slices (alien arch opts out slices entries xargs err) (!io !fs !exec !try)
+  (if (null slices)
+    (list (reverse entries) xargs err)
+    (let ((r (build-slice alien arch opts out (car slices))))
+      (build-slices alien arch opts out (cdr slices) (cons (nth 1 r) entries)
+                    (if (nth 0 r) (append xargs (nth 2 r)) xargs)
+                    (if (or err (nth 0 r)) err (nth 3 r))))))
+
+;; Write the deterministic plan/manifest JSON (relative paths, artifact hashes, exact xcodebuild argv).
+(def write-plan (out name xcf entries xc-argv) (!fs !try)
+  (let* ((p (sh/path-join out "xcframework-plan.json"))
+         (body (cat "{\"schema\":\"alien-xcframework-plan/1\",\"name\":" (js name)
+                    ",\"output\":" (js (rel-to out xcf))
+                    ",\"slices\":[" (string-join entries ",") "]"
+                    ",\"xcodebuild\":" (js-arr (map-rel out xc-argv nil)) "}\n")))
+    (write-file p body)
+    p))
+
+;; Find whether any selected slice uses the platform's deployment option (shared by iOS and Simulator).
+(def- slice-platform-p ((slices (list (list str))) (key str)) -> bool
+  (and (not (null slices))
+       (or (equal (nth 2 (car slices)) key) (slice-platform-p (cdr slices) key))))
+
+;; Declare only selected platforms, using the same deployment versions as their Mach-O slices.
+(def- swift-manifest ((name str) (wrapper str) (tests str) (slices (list (list str))) (macos str) (ios str)) -> str
+  (let* ((mac (if (slice-platform-p slices "minos-macos") (list (cat ".macOS(\"" macos "\")")) nil))
+         (phone (if (slice-platform-p slices "minos-ios") (list (cat ".iOS(\"" ios "\")")) nil))
+         (platforms (string-join (append mac phone) ", ")))
+    (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
+         "let package = Package(\n    name: \"" name "\",\n    platforms: [" platforms "],\n"
+         "    products: [.library(name: \"" wrapper "\", targets: [\"" wrapper "\"])],\n"
+         "    targets: [\n"
+         "        .binaryTarget(name: \"" name "\", path: \"" name ".xcframework\"),\n"
+         "        .target(name: \"" wrapper "\", dependencies: [\"" name "\"]),\n"
+         "        .testTarget(name: \"" tests "\", dependencies: [\"" wrapper "\"])\n"
+         "    ]\n)\n")))
+
+;; Adapt the five lifecycle exports without holding borrowed C error pointers across calls.
+(def- swift-runtime ((name str) (runtime str) (pfx str)) -> str
+  (cat "import `" name "`\n\n"
+       "public enum " runtime " {\n"
+       "    public struct LifecycleError: Error {\n        public let status: Int32\n        public let message: String\n    }\n\n"
+       "    public static var abiVersion: Int64 { Int64(" pfx "alien_abi_version()) }\n\n"
+       "    @discardableResult\n    public static func initialize() -> Int32 { " pfx "alien_lib_init() }\n\n"
+       "    /// Permanently shuts down the runtime in this process for a static XCFramework.\n"
+       "    /// Call only at process exit or in dedicated teardown, after all workers finish and detach or are joined.\n"
+       "    @discardableResult\n    public static func shutdown() -> Int32 { " pfx "alien_lib_shutdown() }\n\n"
+       "    @discardableResult\n    public static func threadDetach() -> Int32 { " pfx "alien_lib_thread_detach() }\n\n"
+       "    @discardableResult\n    public static func detachCurrentThread() -> Int32 { threadDetach() }\n\n"
+       "    public static func initializeChecked() throws { try check(initialize()) }\n"
+       "    public static func threadDetachChecked() throws { try check(threadDetach()) }\n"
+       "    public static func shutdownChecked() throws { try check(shutdown()) }\n\n"
+       "    private static func check(_ status: Int32) throws {\n"
+       "        guard status != 0 else { return }\n"
+       "        throw LifecycleError(status: status, message: lastError() ?? \"Alien lifecycle call failed\")\n"
+       "    }\n\n"
+       "    /// Copy the calling thread's error before another Alien call invalidates it.\n"
+       "    public static func lastError() -> String? {\n"
+       "        guard let message = " pfx "alien_last_error() else { return nil }\n"
+       "        return String(cString: message)\n"
+       "    }\n}\n"))
+
+;; Smoke-test the linked C lifecycle exports through the public Swift wrapper.
+(def- swift-tests ((wrapper str) (tests str) (runtime str)) -> str
+  (cat "import Foundation\nimport XCTest\nimport " wrapper "\n\n"
+       "final class " tests ": XCTestCase {\n"
+       "    /// For static XCFrameworks, shutdown() is process-final. Reserve it for\n"
+       "    /// process exit or dedicated teardown, not tests that share an XCTest process.\n"
+       "    func testRuntimeLifecycle() {\n"
+       "        XCTAssertGreaterThan(" runtime ".abiVersion, 0)\n"
+       "        guard " runtime ".initialize() == 0 else {\n"
+       "            XCTFail(" runtime ".lastError() ?? \"Alien initialization failed\")\n"
+       "            return\n"
+       "        }\n"
+       "        XCTAssertNil(" runtime ".lastError())\n"
+       "        XCTAssertEqual(" runtime ".detachCurrentThread(), 0)\n"
+       "        XCTAssertNil(" runtime ".lastError())\n"
+       "        // Opt in only with a dedicated swift test --filter testRuntimeLifecycle process.\n"
+       "        if ProcessInfo.processInfo.environment[\"ALIEN_XCTEST_SHUTDOWN\"] == \"1\" {\n"
+       "            XCTAssertNoThrow(try " runtime ".shutdownChecked())\n"
+       "        }\n"
+       "    }\n}\n"))
+
+;; Write a complete package source tree; the real build installs its binary directly beside Package.swift.
+(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str)))) -> str (!io !fs)
+  (let* ((module-name (get-or opts "swift-module" name))
+         (wrapper (cat module-name "Swift"))
+         (tests (cat wrapper "Tests"))
+         (runtime (cat module-name "Runtime"))
+         (src-dir (sh/path-join pkg (cat "Sources/" wrapper)))
+         (test-dir (sh/path-join pkg (cat "Tests/" tests)))
+         (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
+         (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
+         (test-file (sh/path-join test-dir (cat tests ".swift"))))
+    (if (and (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))
+      (progn
+        (write-file (sh/path-join pkg "Package.swift") manifest)
+        (write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")))
+        (write-file test-file (swift-tests wrapper tests runtime))
+        (print (cat "[OK] SwiftPM: " pkg "/Package.swift, " runtime-file ", " test-file))
+        manifest)
+      (error (cat "could not create SwiftPM source directories in " pkg)))))
+
+;; Describe one arm64 library slice in the dry-run XCFramework plist preview.
+(def- preview-entry ((name str) (id str) (platform str) (variant (? str))) -> str
+  (cat "  <dict>\n    <key>LibraryIdentifier</key><string>" id "</string>\n"
+       "    <key>LibraryPath</key><string>lib" name ".a</string>\n"
+       "    <key>HeadersPath</key><string>Headers</string>\n"
+       "    <key>SupportedArchitectures</key><array><string>arm64</string></array>\n"
+       "    <key>SupportedPlatform</key><string>" platform "</string>\n"
+       (if variant (cat "    <key>SupportedPlatformVariant</key><string>" variant "</string>\n") "")
+       "  </dict>\n"))
+
+;; Render only the selected slices in canonical plan order.
+(def- preview-slices ((name str) (slices (list (list str)))) -> str
+  (if (null slices)
+    ""
+    (let ((id (nth 1 (car slices))))
+      (cat (preview-entry name id (if (equal id "macos-arm64") "macos" "ios")
+             (if (equal id "ios-arm64-simulator") "simulator" nil))
+           (preview-slices name (cdr slices))))))
+
+;; Preview the planned slice metadata without creating a placeholder binary target.
+(def- write-preview ((out str) (name str) (slices (list (list str)))) -> str (!fs)
+  (let* ((dir (sh/path-join out "xcframework-preview"))
+         (path (sh/path-join dir "Info.plist")))
+    (if (sh/mkdir-p dir)
+      (progn
+        (write-file path
+          (cat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+               "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+               "<plist version=\"1.0\">\n<dict>\n"
+               "  <key>CFBundlePackageType</key><string>XFWK</string>\n"
+               "  <key>XCFrameworkFormatVersion</key><string>1.0</string>\n"
+               "  <key>AvailableLibraries</key>\n  <array>\n"
+               (preview-slices name slices)
+               "  </array>\n</dict>\n</plist>\n"))
+        path)
+      (error (cat "could not create plist preview directory " dir)))))
+
+;; Validate inputs, build all slices, then run xcodebuild or emit the plan with an honest [SKIP].
+(def run-build ((opts (map str any)) (slices (list (list str)))) -> i64 (!io !fs !exec !try)
+  (let* ((name (get opts "name"))
+         (out0 (map-get-or opts "out" (cat "build/xcframework/" name)))
+         (_mk (sh/mkdir-p out0))
+         (out (let ((r (sh/realpath out0))) (if (null r) out0 r)))
+         (plan-only (get opts "plan-only"))
+         (alien (if plan-only "alien" (find-alien opts)))
+         (arch (if plan-only nil (find-archiver)))
+         (dry (get opts "dry-run"))
+         (pkg (get opts "emit-swift-package")))
+    (cond
+      ((null alien) (progn (print-err "error: alien CLI not found (pass --alien <path> or set ALIEN)") 1))
+      ((and (null arch) (not dry) (not plan-only)) (progn (print-err "error: no deterministic static archiver found (need Darwin libtool or llvm-ar)") 1))
+      (t
+       (let* ((_i (print (cat "[INFO] alien: " alien)))
+              (_a (cond (arch (print (cat "[INFO] archiver: " (cdr arch))))
+                    (dry (if plan-only nil (print "[SKIP] dry-run static archives: llvm-ar not found")))
+                    (t nil)))
+              (res (build-slices alien arch opts out slices nil nil nil))
+              (manifest (if (and pkg (null (nth 2 res))) (write-swift-package pkg name opts slices) ""))
+              (xcf (sh/path-join (if (and pkg (null (nth 2 res))) (sh/realpath pkg) out) (cat name ".xcframework")))
+              (xc-argv (append (list "xcodebuild" "-create-xcframework") (nth 1 res) (list "-output" xcf)))
+              (plan (write-plan out name xcf (nth 0 res) xc-argv))
+              (_p (print (cat "[OK] plan: " plan))))
+         (cond
+           ((not (null (nth 2 res))) (progn (print-err (cat "error: slice build failed: " (nth 2 res))) 1))
+           (plan-only (progn (print "[SKIP] compile, archive and xcodebuild: --plan-only requested") 0))
+           (dry (progn
+                  (print (cat "[OK] plist preview: " (write-preview out name slices)))
+                  (if pkg (print manifest) nil)
+                  (print "[SKIP] xcodebuild -create-xcframework: --dry-run requested")
+                  0))
+           (t
+            (let ((xb (sh/which "xcodebuild")))
+              (if (null xb)
+                (progn (print "[SKIP] xcodebuild not found (wrote deterministic build plan; run its xcodebuild argv on macOS)") 0)
+                (let* ((_rm (if (sh/exists-p xcf) (sh/rm-rf xcf) nil))
+                       (r (sh/exec-cmd (cons xb (cdr xc-argv)) "")))
+                  (if (fx= (at r 0) 0)
+                    (progn (print (cat "[OK] " xcf)) 0)
+                    (progn (print-err (cat "error: xcodebuild failed: " (s/trim (cat (at r 1) (at r 2))))) 1))))))))))))
+
+;; Swift, XCTest and the common Apple SDK modules a generated target or the binary target may not shadow, compared
+;; case-insensitively as on a default (case-insensitive) APFS volume.
+(def- swift-reserved-p ((low str)) -> bool
+  (or (equal low "_") (equal low "swift") (equal low "swiftui") (equal low "xctest") (equal low "foundation")
+      (equal low "corefoundation") (equal low "darwin") (equal low "dispatch") (equal low "objectivec")
+      (equal low "os") (equal low "uikit") (equal low "appkit") (equal low "combine") (equal low "coregraphics")
+      (equal low "security") (equal low "network")))
+
+;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
+;; case-insensitively with the generated wrapper and test targets.
+(def- swift-option-error ((opts (map str any))) -> (? str)
+  (let* ((pkg (get opts "emit-swift-package"))
+         (name (get opts "name"))
+         (module-name (get-or opts "swift-module" name))
+         (low (string-downcase name)))
+    (cond
+      ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
+      ((fx= (len pkg) 0) "--emit-swift-package requires a nonempty directory path")
+      ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
+      ((or (swift-reserved-p low)
+           (equal low (string-downcase (cat module-name "Swift"))) (equal low (string-downcase (cat module-name "SwiftTests"))))
+       (cat "--name " name " collides with a reserved Swift package name"))
+      (t nil))))
+
+;; Validate source, target selection and compile flags before touching build output.
+(def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str))) -> (? str) !fs-ro
+  (let ((pfx (get-or opts "lib-prefix" "")))
+    (cond
+      ((or (null (get opts "file")) (not (sh/file-p (get opts "file")))) "--file <src.aln> is required and must exist")
+      ((not (ident-p (get opts "name"))) "--name must be a C/Swift module identifier")
+      ((and (fx> (len pfx) 0) (not (ident-p pfx))) "--lib-prefix must be a valid ASCII C identifier")
+      ((and (has opts "gc-size") (null gc)) "--gc-size must be a positive byte count or K/M/G size (at most 4 GiB)")
+      ((not slices-ok) "--slices must list unique slice IDs: macos-arm64,ios-arm64,ios-arm64-simulator")
+      ((and (get opts "acr") (or (has opts "minos-macos") (has opts "minos-ios")))
+       "--acr uses the default deployment versions; omit --minos-macos and --minos-ios")
+      (t (swift-option-error opts)))))
+
+;; Select slices and normalize the GC size using the live alien-cli argument grammar.
+(def- xcf-dispatch ((opts (map str any))) -> i64 (!io !fs !exec !try)
+  (let* ((csv (get opts "slices"))
+         (ids (if csv (s/split-char csv ",") nil))
+         (slices (if csv (select-slices ids (xcf-slices)) (xcf-slices)))
+         (gc (if (has opts "gc-size") (gc-bytes (get opts "gc-size")) nil))
+         (err (xcf-option-error opts (and slices (or (null csv) (equal (len ids) (len slices)))) gc)))
+    (if err
+      (progn (print-err (cat "error: " err)) (usage))
+      (run-build (if gc (put opts "gc-size" gc) opts) slices))))
+
+;; Entry point: validate the CLI before compiling any slices or writing the package.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((opts (parse-args (cdr (sys-argv)) (map))))
+    (cond
+      ((and (pairp opts) (eq (car opts) 'err)) (progn (print-err (cat "error: " (cdr opts))) (usage)))
+      ((get opts "help") (progn (usage) 0))
+      (t (xcf-dispatch opts)))))

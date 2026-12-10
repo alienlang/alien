@@ -1,0 +1,934 @@
+;;; Live AlienMVC integration fixture, independent of the board example.
+;;; Run main with --acr --strict-types --lib-dir lib, at both -O1 and -O2. Success returns 42.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import crypto :as crypto)
+(import db.store :as db)
+(import db.types :as dbt)
+(import json :as json)
+(import mvc.app :as app)
+(import mvc.controller :as ctrl)
+(import mvc.core :as core)
+(import mvc.job :as job)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.router :as routes)
+(import mvc.session :as sess)
+(import mvc.stream :as stream)
+(import mvc.test_acr :as http)
+(import mvc.types :as mvc)
+(import web.auth :as auth)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.server :as srv)
+(import web.types :as wt)
+(import webauth :as jwt)
+
+;; A short model with an intentionally private column and an index for compound snapshot reads.
+(mdl/defmodel Entry
+  (:table-id 20)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create) :expose t :index :ordered)
+  (:col note str :permit () :expose nil :default ""))
+
+;; Install the independent fixture table through the real migration path.
+(mig/defmigration create-entries
+  (:version 1)
+  (:schema-key "fullstack:entries:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (db/db-txn-create-table tx (entry-schema)))))
+
+;; Abort on the first failed invariant; callers with resources catch this to clean up first.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap fixture operations while retaining their boundary label.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+;; Include actual status and body when a wire assertion fails (zero is a transport failure).
+(def- status ((label str) (r http/HttpReply) (want i64)) -> bool
+  (check (cat label ": wanted " (str want) ", got " (str (http/httpreply-status r)) " " (http/httpreply-body r))
+    (fx= (http/httpreply-status r) want)))
+
+;; Search exact wire or markup text without pattern interpretation.
+(def- contains ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Deliberately inert markup-shaped data must remain text in full pages and fragments.
+(def- markup () -> str "<b id=fixture>unsafe & text</b>")
+
+;; Escaped form expected from the safe builder, rather than a second call to the escaper.
+(def- escaped () -> str "&lt;b id=fixture&gt;unsafe &amp; text&lt;/b&gt;")
+
+;; Render user data through the escaped text path with a reserved user-id prefix.
+(def- paragraph ((b html/SafeHtmlBuilder) (id str) (text str)) -> html/SafeHtmlBuilder
+  (html/html-sb-close (html/html-sb-text (html/html-sb-attr-id (html/html-sb-open b 'p) id) text)))
+
+;; Pre-login and post-login page: the real asset manifest stamps executable script markup.
+(def- home ((svc app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let* ((b (paragraph (html/html-builder-new) "viewer" (str (or (mvc/ctx-user-id ctx) 0))))
+         (b1 (paragraph b "flash" (mvc/flash-message (mvc/sessiondata-flash (mvc/mvcctx-session ctx)))))
+         (b2 (paragraph b1 "text" (markup)))
+         (b3 (html/html-sb-json-script b2 "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))
+         (b4 (html/html-sb-bootstrap b3 (app/mvcservices-scripts svc) 'fixture (wt/reqenv-nonce (mvc/mvcctx-env ctx)))))
+    (ctrl/render-page ctx (html/html-sb-finish b4))))
+
+;; Identity transition deliberately leaves rotation to the authoritative dispatcher.
+(def- login ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let ((s (mvc/mvcctx-session ctx)))
+    (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
+      (mvc/make-sessiondata (mvc/sessiondata-sid s) 77 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
+      (mvc/FlashNotice (cat "signed in: " (markup))))))
+
+;; Render a typed model from the verified bearer principal, not supplied body fields or browser state.
+(def- api ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let ((env (mvc/mvcctx-env ctx)))
+    (if (and (wt/reqenv-authenticated env) (equal (mvc/mvcctx-effective-method ctx) "POST")
+             (equal (mvc/ctx-csrf ctx) "") (null (mvc/mvcctx-user ctx))
+             (equal (mvc/sessiondata-sid (mvc/mvcctx-session ctx)) ""))
+      (ctrl/render-json 201 (entry->json (make-entry 99 (wt/reqenv-principal env) "private-db-note" 1)))
+      (ctrl/render-status 500 "Bearer context isolation failed"))))
+
+;; Dispatch fixture-specific route ids; method override must choose DELETE rather than POST.
+(def- action ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (case id
+    (0 (home svc ctx))
+    (1 (login ctx))
+    (2 (ctrl/render-status 200 (cat (mvc/mvcctx-effective-method ctx) ":" (str (or (mvc/ctx-user-id ctx) 0)))))
+    (3 (api ctx))
+    (else (ctrl/render-status 500 "unexpected fixture route"))))
+
+;; Route ids are the declaration indices in the built router's policy vector.
+(def- fixture-router () -> (res/Result routes/MvcRoutes wt/WebErr)
+  (routes/mvc__build-routes
+    (list (core/make-routedoc "GET" "/" "fixture/home" 'session 'html "home")
+          (core/make-routedoc "POST" "/login" "fixture/login" 'session 'html "login")
+          (core/make-routedoc "DELETE" "/entries" "fixture/delete" 'session 'html "delete")
+          (core/make-routedoc "POST" "/api/entry" "fixture/api" 'bearer 'json "api")
+          (core/make-routedoc "GET" "/api/v1/posts" "fixture/api" 'bearer 'json "posts"))
+    (routes/mvc__bearer-scopes (list "/api"))))
+
+;; Direct fixture boots use the same routes and abort with a labelled diagnostic if invalid.
+(def- fixture-routes () -> routes/MvcRoutes (must "build fixture routes" (fixture-router)))
+
+;; Authorize precisely one viewer and one channel, leaving all other paths denied.
+(def- allow-channel ((svc app/MvcServices) (s mvc/SessionData) (ch str)) -> bool
+  (and (fx= (mvc/sessiondata-uid s) 77) (equal ch "fixture")))
+
+;; Snapshot rows come from the app's same-read pipeline, after its own cursor read.
+(def- snapshot-ops ((ch str)) -> (list mdl/ReadSubOp)
+  (list (mdl/SubIndexEq (entry-table-id) "entry_title" (dbt/DbText (markup)) 16)))
+
+;; The same safe renderer is used for snapshots and individual published patches.
+(def- entry-fragment ((row Entry)) -> html/SafeHtmlFragment
+  (must "make fragment"
+    (html/safehtml-to-fragment (html/html-sb-finish
+      (paragraph (html/html-builder-new) (cat "entry-" (str (entry-id row))) (entry-title row))))))
+
+;; Render the first indexed row, or an explicit empty marker, without another read.
+(def- snapshot-html ((ch str) (vals (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment)
+  (if (null vals) nil
+    (match (car vals)
+      ((mdl/ValRows rows)
+       (if (null rows) (must "empty fragment" (html/safehtml-to-fragment
+         (html/html-sb-finish (paragraph (html/html-builder-new) "empty" "no fixture rows"))))
+         (entry-fragment (must "snapshot row" (dbrow->entry (car rows))))))
+      (_ nil))))
+
+;; Use separate key material for the synthetic JWT issuer and app session cookies.
+(def- jwt-key () -> str "mvc-test-jwt-key-not-for-production")
+
+;; Every test uses its own app config; no ambient secret, proxy, or port assumptions.
+(def- fixture-cfg ((dir str) (origin str) (secret str) (dev bool) (kid str) (provision bool)
+    (rate (? auth/RateLimitCfg)) (live bool)) -> app/MvcAppCfg (!io !actors)
+  (app/make-mvcappcfg 0 origin dir (if (equal dir "") (mig/DurableMemory) (mig/DurableTier2Sync))
+    secret dev kid provision 2 2 (list (create-entries)) (list (entry-table-meta))
+    (mw/make-jwtprofile (mw/PinHs256) (jwt-key) "fixture-issuer" "fixture-audience" 120)
+    (if live (app/make-mvcstreamcfg 1 1 allow-channel snapshot-ops snapshot-html) nil)
+    rate (proxy/trusted-proxy-empty-cfg) (list (app/make-mvcasset "/static/fixture.js" "void 0;" 'fixture)) nil nil))
+
+;; Compile and boot the named API with an env-supplied secret and a caller parameter named like a macro local.
+(app/defapp secret-app
+  (:params ((routes str))) (:routes fixture-router action) (:origin routes)
+  (:secret-env "ALIEN_MVC_TEST_SECRET") (:durability (mig/DurableMemory)) (:dev-ephemeral-secret nil)
+  (:provision-key-id t) (:readers 0) (:security (:gzip nil)))
+
+;; Keep an unavailable environment name distinct from the explicit ephemeral development opt-in.
+(app/defapp missing-secret-app
+  (:routes fixture-router action) (:secret-env "") (:dev-ephemeral-secret nil))
+
+;; Fail on purpose after the durable DB and stream services are open, but before the listeners start accepting.
+(app/defapp failed-jobs-app
+  (:params ((dir str))) (:routes fixture-router action) (:db-dir dir) (:secret "independent-fixture-master-secret-value")
+  (:key-id "jobs") (:provision-key-id t) (:readers 1) (:acceptors 2)
+  (:jobs (app/make-mvcjobscfg "fixture" 1 500 5) app/mvc-no-jobs)
+  (:streams (app/make-mvcstreamcfg 1 1 allow-channel snapshot-ops snapshot-html)))
+
+;; Always stop the app after a failed assertion, and retain the original diagnostic.
+(def- (with-app a !e) ((cfg app/MvcAppCfg) (f (fn (app/MvcAppHandle) a !e))) -> a (!io !actors !try !fs-ro !fs !e)
+  (let* ((h (must "start fixture" (app/mvc-serve cfg (fixture-routes) action)))
+         (out (res/from-try (xa-try (lambda () -> a (funcall f h)))))
+         (stopped (app/mvc-drain-stop h 5000)))
+    (match out
+      ((res/Err message) (error message))
+      ((res/Ok v)
+       (check "fixture app stopped" stopped)
+       (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 250)))
+         (if (null fd) v (progn (net/acr-tcp-close fd) (error "FAIL: listener still accepts after stop"))))))))
+
+;; A rejection is not enough if startup leaked a listening app, so stop unexpected successes.
+(def- rejects-start ((label str) (cfg app/MvcAppCfg)) -> bool (!io !actors !try !fs-ro !fs)
+  (match (app/mvc-serve cfg (fixture-routes) action)
+    ((res/Err _) t)
+    ((res/Ok h) (app/mvc-drain-stop h 5000) (check label nil))))
+
+;; Keep the TCP write side open and transmit headers only; the client's 2s read deadline is shorter
+;; than the server's 5s body read, so a status proves the app did not wait for the announced bytes.
+(def- h1-admission ((h app/MvcAppHandle)) -> bool !io
+  (let* ((c (http/http-client (app/mvc-app-port h))) (large (list (cons "Content-Length" "900000")))
+         (host (cat "127.0.0.1:" (str (app/mvc-app-port h))))
+         (missing (http/http-request c "POST" "/api/v1/posts" large "")))
+    (status "GET body rejected before reading" (http/http-request c "GET" "/" large "") 400)
+    (status "HEAD body rejected before reading" (http/http-request c "HEAD" "/" large "") 400)
+    (status "OPTIONS body rejected before reading" (http/http-request c "OPTIONS" "/" large "") 400)
+    (status "POST to static path rejected before reading" (http/http-request c "POST" "/static/x.js" large "") 405)
+    (status "stream script body rejected before reading" (http/http-request c "GET" "/mvc/stream.js" large "") 400)
+    (status "stream script OPTIONS rejected before reading" (http/http-request c "OPTIONS" "/mvc/stream.js" large "") 405)
+    (status "bearer scope checks missing JWT before reading, even on wrong method" missing 401)
+    (check "pre-body JWT error challenges with Bearer" (equal (http/http-header missing "WWW-Authenticate") "Bearer"))
+    (status "bearer scope checks malformed JWT before reading"
+      (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" "Bearer invalid") large) "") 401)
+    (status "reject conflicting H1 body framing"
+      (http/http-request c "POST" "/login" (list (cons "Content-Length" "10") (cons "Transfer-Encoding" "chunked")) "") 400)
+    (status "reject duplicate Host"
+      (http/http-request c "GET" "/" (list (cons "Host" host) (cons "HOST" host)) "") 400)
+    (status "reject oversized body without reading"
+      (http/http-request c "POST" "/login" (list (cons "Content-Length" "1048577")) "") 413)
+    (status "TRACE rejected" (http/http-request c "TRACE" "/" nil "") 405)))
+
+;; Use a canonical browser form header set with independent control of origin and token.
+(def- raw-form ((c http/MvcHttpClient) (path str) (origin str) (site str) (body str)) -> http/HttpReply !io
+  (http/http-request c "POST" path (list (cons "Origin" origin) (cons "Sec-Fetch-Site" site)
+    (cons "Content-Type" "application/x-www-form-urlencoded")) body))
+
+;; Only accept the nonce from the real bootstrap tag, then check it against the CSP header.
+(def- csp-nonce ((r http/HttpReply)) -> str
+  (let* ((tag "<script src=\"/static/fixture.js\" nonce=\"") (body (http/httpreply-body r))
+         (i (string-find body tag 0)))
+    (check "registered script rendered" (fx>= i 0))
+    (let* ((start (fx+ i (len tag))) (end (bytes-find-byte body start 34))
+           (_ (check "closed script nonce" (fx> end start))) (nonce (sub body start end))
+           (csp (or (http/http-header r "Content-Security-Policy") "")))
+      (check "CSP has matching nonce and self-only form policy"
+        (and (html/html-nonce-valid-p nonce) (contains csp (cat "'nonce-" nonce "'"))
+          (contains csp "form-action 'self'") (not (contains csp "'unsafe-inline'"))))
+      nonce)))
+
+;; Exercise origin, synchronizer token, dispatch, redirect, flash consumption and CSP with a real cookie jar.
+(def- browser ((h app/MvcAppHandle)) -> http/MvcHttpClient (!io !actors)
+  (let* ((origin (app/mvc-app-origin h)) (fresh (http/http-client (app/mvc-app-port h)))
+         (first (http/http-request fresh "GET" "/" nil ""))
+         (_ (status "anonymous page" first 200)) (c (http/httpreply-client first))
+         (nonce (csp-nonce first))
+         (body (cat "u-_csrf=" (http/mvchttpclient-csrf c))))
+    (check "synthesized origin matches actual listener" (equal origin (cat "http://127.0.0.1:" (str (app/mvc-app-port h)))))
+    (check "session cookie confined; typed page escapes text"
+      (and (contains (or (http/http-header first "Set-Cookie") "") "; Path=/; HttpOnly")
+           (equal (http/http-header first "Cache-Control") "private, no-store")
+           (contains (http/httpreply-body first) (escaped)) (not (contains (http/httpreply-body first) (markup)))
+           (fx= (len (http/mvchttpclient-csrf c)) 86)))
+    (status "wrong Host cannot select the app origin"
+      (http/http-request c "GET" "/" (list (cons "Host" "other.invalid")) "") 400)
+    (status "no cookie fails closed" (raw-form fresh "/login" origin "same-origin" body) 403)
+    (status "foreign Origin despite valid cookie/token" (raw-form c "/login" "https://other.invalid" "same-origin" body) 403)
+    (status "cross-site metadata despite matching Origin" (raw-form c "/login" origin "cross-site" body) 403)
+    (status "missing CSRF" (raw-form c "/login" origin "same-origin" "x=y") 403)
+    (status "another session's masked CSRF" (raw-form (http/httpreply-client
+      (http/http-request fresh "GET" "/" nil "")) "/login" origin "same-origin" body) 403)
+    (must "initialize viewer epoch" (mdl/repo-set-user-role! (app/mvc-app-repo h) 77 "reader"))
+    (let* ((logged (http/http-post-form c "/login" nil))
+           (_ (status "login redirect" logged 303))
+           (next (http/httpreply-client logged))
+           (_ (status "login rotates the binding of the pre-login CSRF token"
+                (raw-form next "/entries" origin "same-origin" (cat "_method=DELETE&" body)) 403))
+           (after (http/http-request next "GET" (or (http/http-header logged "Location") "/bad") nil ""))
+           (_ (status "redirect destination" after 200))
+           (current (http/httpreply-client after))
+           (again (http/http-request current "GET" "/" nil "")))
+      (check "CSP varies and authenticated flash is escaped"
+        (and (not (equal nonce (csp-nonce after))) (contains (http/httpreply-body after) "id=\"u-viewer\">77</p>")
+          (contains (http/httpreply-body after) (cat "signed in: " (escaped)))
+          (not (contains (http/httpreply-body after) (markup)))))
+      (status "second page" again 200)
+      (check "flash consumed after one GET and CSRF is remasked"
+        (and (not (contains (http/httpreply-body again) "signed in:"))
+             (not (equal (http/mvchttpclient-csrf current)
+                         (http/mvchttpclient-csrf (http/httpreply-client again))))))
+      (status "query override ignored" (http/http-post-form current "/entries?_method=DELETE" nil) 405)
+      (status "form override still needs CSRF" (raw-form current "/entries" origin "same-origin" "_method=DELETE") 403)
+      (let ((deleted (http/http-post-form current "/entries" (list (cons "_method" "DELETE")))))
+        (status "valid method override" deleted 200)
+        (check "effective DELETE retains authenticated user" (equal (http/httpreply-body deleted) "DELETE:77"))
+        (http/httpreply-client deleted)))))
+
+;; Sign a fixture JWT for audience aud, valid for 90 s.
+(def- fixture-jwt ((key str) (aud str)) -> str (!io !fs-ro)
+  (let* ((now (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000)))
+         (claims (cat "\",\"sub\":\"test-principal\",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 90)) "}")))
+    (must "sign fixture JWT" (jwt/jwt-sign-hs256 key (cat "{\"iss\":\"fixture-issuer\",\"aud\":\"" aud claims)))))
+
+;; Verify bearer-only API admission, JWT validation, and the model's exact exposed JSON fields.
+(def- bearer-api ((c http/MvcHttpClient)) -> bool (!io !fs-ro)
+  (let* ((now (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000)))
+         (claims (cat "\",\"sub\":\"test-principal\",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 90)) "}"))
+         (prefix "{\"iss\":\"fixture-issuer\",\"aud\":\"")
+         (payload (cat prefix "fixture-audience" claims))
+         (token (fixture-jwt (jwt-key) "fixture-audience"))
+         (other (must "sign with other key" (jwt/jwt-sign-hs256 "different-integration-test-key-32-bytes" payload)))
+         (bad-aud (must "sign with other audience" (jwt/jwt-sign-hs256 (jwt-key) (cat prefix "other" claims))))
+         (hs (list (cons "Content-Type" "application/json") (cons "Origin" "https://other.invalid")))
+         (body "{\"title\":\"not-the-principal\",\"note\":\"not-public\",\"_method\":\"DELETE\"}")
+         (missing (http/http-request c "POST" "/api/entry" hs body)))
+    (status "browser session not bearer authentication" missing 401)
+    (check "advertises Bearer challenge" (equal (http/http-header missing "WWW-Authenticate") "Bearer"))
+    (status "JWT signed with another key rejected"
+      (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" (cat "Bearer " other)) hs) body) 401)
+    (status "JWT for another audience rejected despite valid signature"
+      (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" (cat "Bearer " bad-aud)) hs) body) 401)
+    (let* ((auth-h (cons "Authorization" (cat "Bearer " token)))
+           (api-reply (http/http-request c "POST" "/api/entry" (cons auth-h hs) body)))
+      (status "valid bearer bypasses browser CSRF, not auth" api-reply 201)
+      (check "API emits only exposed model fields without a session write"
+        (and (equal (http/httpreply-body api-reply) "{\"id\":99,\"title\":\"test-principal\"}")
+          (null (http/http-header api-reply "Set-Cookie"))))
+      (status "bearer empty body without Content-Type admitted"
+        (http/http-request c "POST" "/api/entry" (list auth-h) "") 201)
+      (status "bearer empty body with JSON Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "Content-Type" "application/json")) "") 400)
+      (status "bearer empty body with mixed-case JSON Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "cOnTeNt-TyPe" "application/json")) "") 400)
+      (status "bearer empty body with duplicate Content-Type rejected"
+        (http/http-request c "POST" "/api/entry"
+          (list auth-h (cons "Content-Type" "application/json") (cons "content-type" "text/plain")) "") 400)
+      (status "bearer empty body with malformed multipart Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "Content-Type" "multipart/form-data")) "") 400))))
+
+;; Read a typed snapshot cursor and its index data in one repository operation.
+(def- check-index-view ((repo mdl/MvcRepo) (tx i64) (seq i64) (n i64)) -> bool (!io !actors)
+  (let ((vs (must "compound cursor/index read" (mdl/repo-compound-read-at repo
+               (cons (app/mvc-stream-watermark-op "fixture") (snapshot-ops "fixture")) tx))))
+    (and (check "compound shape" (fx= (len vs) 2))
+         (check "compound watermark first" (fx= (app/mvc-stream-watermark (car vs)) seq))
+         (match (car (cdr vs))
+           ((mdl/ValRows rows) (check "compound row count" (fx= (len rows) n)))
+           (_ (check "compound index result" nil))))))
+
+;; Commit the row and cursor atomically, then publish exactly the IDs returned in operation order.
+(def- append-entry ((h app/MvcAppHandle) (pk i64) (seq i64)) -> bool (!io !actors)
+  (let* ((repo (app/mvc-app-repo h)) (b (app/mvc-app-broker h))
+         (row (make-entry 0 (markup) "private-db-note" 1))
+         (batch (must "synchronous row and cursor commit" (mdl/repo-write-batch-sync repo nil
+                  (list (mdl/OpPutRow (entry-table-id) (entry->dbrow row) (entry-table-id))
+                        (mdl/OpBumpStreamWatermark "fixture")))))
+         (ids (mdl/writebatchresult-allocated-ids batch)))
+    (check "allocated row ID precedes stream watermark" (equal ids (list pk seq)))
+    (let* ((saved (entry-with-id row (car ids))) (cursor (car (cdr ids)))
+           (op (must "typed stream patch" (mvc/stream-op-make "fixture" cursor (mvc/StreamAppend)
+                  "u-target" (entry-fragment saved)))))
+      (check "publish committed operation" (and (not (null b)) (stream/stream-publish b op))))
+    (check-index-view repo (mdl/writebatchresult-tx-id batch) seq seq)))
+
+;; Read an authorized finite HTTP snapshot with a lower bound on its watermark.
+(def- snapshot ((c http/MvcHttpClient) (channel str) (floor i64)) -> http/HttpReply !io
+  (http/http-request c "GET" (cat "/mvc/stream/snapshot?channel=" channel "&min_seq=" (str floor)) nil ""))
+
+;; Mint using the same JSON/header CSRF flow as the browser stream client.
+(def- grant ((h app/MvcAppHandle) (c http/MvcHttpClient) (ch str) (seq i64) (token str)) -> http/HttpReply !io
+  (http/http-request c "POST" "/mvc/stream/grant"
+    (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin h))
+          (cons "Sec-Fetch-Site" "same-origin") (cons "X-CSRF-Token" token))
+    (cat "{\"channel\":" (json/quote-str ch) ",\"after_seq\":" (str seq) "}")))
+
+;; Assert the ticket was minted for this cursor and return its one-use SSE URL.
+(def- grant-url ((h app/MvcAppHandle) (c http/MvcHttpClient) (seq i64)) -> str !io
+  (let* ((r (grant h c "fixture" seq (http/mvchttpclient-csrf c)))
+         (_ (status "authorized grant" r 200))
+         (parsed (json/parse-unique (http/httpreply-body r))) (obj (cdr parsed))
+         (id (json/get-str obj "grant" "")))
+    (check "grant binds channel and cursor" (and (car parsed) (fx>= (len id) 16)
+      (equal (json/get-str obj "channel" "") "fixture") (fx= (json/get-int obj "after_seq" -1) seq)))
+    (cat "/mvc/stream?grant=" id "&channel=fixture")))
+
+;; Once the stream acknowledges its subscription, test cap enforcement, patch delivery and revocation.
+(def- active-stream ((h app/MvcAppHandle) (c http/MvcHttpClient) (fd i64) (url str)) -> bool (!io !actors)
+  (let ((head (http/http-read-until fd "\r\n\r\n" 2500)))
+    (check "attached SSE returns a live event-stream" (and (string-eq-at head 0 "HTTP/1.1 200 ")
+      (contains head "text/event-stream") (contains head "no-store")))
+    (status "spent grant cannot attach again" (http/http-request c "GET" url nil "") 403)
+    (status "second connection exceeds live cap" (http/http-request c "GET" (grant-url h c 1) nil "") 403)
+    (append-entry h 3 2)
+    (let ((patch (http/http-read-until fd "\n\n" 2500)))
+      (check "SSE patch is the next committed, escaped row"
+        (and (contains patch "event: mvc-op\n") (contains patch "id: 0-2\n") (contains patch "\"seq\":2")
+             (contains patch "u-entry-3") (contains patch (escaped)) (not (contains patch (markup))))))
+    (let ((pending (grant-url h c 2)))
+      (must "synchronous epoch revocation" (mdl/repo-bump-user-epoch! (app/mvc-app-repo h) 77 "reader"))
+      (check "active SSE observes epoch revocation" (contains (http/http-read-until fd "\n\n" 2500) "event: mvc-revoked\n"))
+      (check "revoked stream reaches EOF, not merely silence" (equal (net/acr-tcp-read-opt fd 1 1500) ""))
+      (status "revocation also fences outstanding ticket" (http/http-request c "GET" pending nil "") 403)
+      (status "revoked session cannot snapshot" (snapshot c "fixture" 2) 403))))
+
+;; Exercise snapshot authorization, atomic cursor/rendering and the grant-to-SSE handoff.
+(def- live-stream ((h app/MvcAppHandle) (c http/MvcHttpClient)) -> bool (!io !actors !try)
+  (let ((repo (app/mvc-app-repo h)))
+    (must "offset row IDs from stream sequences" (mdl/repo-write-batch-sync repo nil (list (mdl/OpAllocSeq (entry-table-id)))))
+    (append-entry h 2 1)
+    (status "snapshot rejects another channel" (snapshot c "elsewhere" 0) 403)
+    (status "snapshot never returns under its requested floor" (snapshot c "fixture" 2) 503)
+    (let* ((r (snapshot c "fixture" 1)) (_ (status "authorized snapshot" r 200))
+           (p (json/parse-unique (http/httpreply-body r))) (obj (cdr p))
+           (markup-bytes (json/get-str obj "html" "")))
+      (check "snapshot atomically exposes committed cursor and safe indexed row"
+        (and (car p) (fx= (json/get-int obj "snap_seq" -1) 1) (contains markup-bytes "u-entry-2")
+             (contains markup-bytes (escaped)) (not (contains markup-bytes (markup))))))
+    (status "grant requires its CSRF header" (grant h c "fixture" 1 "") 403)
+    (status "grant enforces channel policy" (grant h c "elsewhere" 1 (http/mvchttpclient-csrf c)) 403)
+    (let* ((url (grant-url h c 1))
+           (_ (status "SSE rejects foreign Origin without consuming ticket"
+                (http/http-request c "GET" url (list (cons "Origin" "https://other.invalid")) "") 403))
+           (fd (http/http-open c "GET" url (list (cons "Sec-Fetch-Site" "same-origin")) "")))
+      (if (null fd) (check "open SSE socket" nil)
+        (let* ((out (res/from-try (xa-try (lambda () -> bool (active-stream h c fd url)))))
+               (_ (net/acr-tcp-close fd)))
+          (match out ((res/Ok ok) ok) ((res/Err message) (error message))))))))
+
+;; Read from fd until EOF (t) or the deadline passes (nil), accumulating every byte received.
+(def- read-to-eof ((fd i64) (acc str) (until i64)) -> (pair str bool) !io
+  (let ((left (fx/ (fx- until (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= left 0) (cons acc nil)
+      (let ((chunk (net/acr-tcp-read-opt fd 65536 left)))
+        (cond ((null chunk) (cons acc nil)) ((equal chunk "") (cons acc t)) (t (read-to-eof fd (cat acc chunk) until)))))))
+
+;; Send raw (possibly pipelined) HTTP/1.1 bytes on one fresh connection; return everything read until EOF.
+(def- raw-exchange ((h app/MvcAppHandle) (wire str)) -> (pair str bool) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 1000)))
+    (if (null fd) (cons "" nil)
+      (let* ((_w (net/acr-tcp-write-opt fd wire 1000)) (out (read-to-eof fd "" (fx+ (net/acr-monotonic-ns) 3000000000))))
+        (net/acr-tcp-close fd)
+        out))))
+
+;; Occurrences of needle in s at or after i.
+(def- count-from ((s str) (needle str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-from s needle (fx+ j 1) (fx+ n 1)))))
+
+;; One request head on the app's canonical Host, with extra raw header lines.
+(def- wire-req ((h app/MvcAppHandle) (method str) (path str) (extra str)) -> str
+  (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str (app/mvc-app-port h)) "\r\n" extra "\r\n"))
+
+;; HTTP/1.1 keep-alive: pipelined requests on one socket are answered in order, the connection persists until the
+;; client asks to close, a fully read body keeps it, and anything that leaves request bytes unread (or is a framing
+;; error, or HTTP/1.0 without keep-alive) closes it so unread bytes can never be parsed as a smuggled request.
+(def- keep-alive-wire ((h app/MvcAppHandle)) -> bool (!io !fs-ro)
+  (let* ((script (wire-req h "GET" "/static/fixture.js" ""))
+         (closing (wire-req h "GET" "/static/fixture.js" "Connection: close\r\n"))
+         (two (raw-exchange h (cat script closing)))
+         (smuggled (wire-req h "GET" "/static/fixture.js" ""))
+         (early (raw-exchange h (cat (wire-req h "POST" "/api/entry" (cat "Content-Length: " (str (len smuggled)) "\r\n")) smuggled)))
+         (body "{\"title\":\"keep-alive\"}")
+         (api (wire-req h "POST" "/api/entry" (cat "Authorization: Bearer " (fixture-jwt (jwt-key) "fixture-audience")
+                                                "\r\nContent-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n")))
+         (consumed (raw-exchange h (cat api body closing)))
+         (bad (raw-exchange h (cat script "BROKEN\r\n\r\n" script)))
+         (old (raw-exchange h (cat "GET /static/fixture.js HTTP/1.0\r\nHost: 127.0.0.1:" (str (app/mvc-app-port h)) "\r\n\r\n" script))))
+    (check "pipelined keep-alive requests answered in order, then closed on request"
+      (and (cdr two) (fx= (count-from (car two) "HTTP/1.1 200 OK\r\n" 0 0) 2)
+           (fx= (count-from (car two) "connection: keep-alive\r\n" 0 0) 1) (fx= (count-from (car two) "connection: close\r\n" 0 0) 1)
+           (fx< (string-find (car two) "connection: keep-alive\r\n" 0) (string-find (car two) "connection: close\r\n" 0))))
+    (check "rejection before reading an announced body closes without parsing the body as a request"
+      (and (cdr early) (fx= (count-from (car early) "HTTP/1.1 " 0 0) 1) (string-eq-at (car early) 0 "HTTP/1.1 401 ")
+           (contains (car early) "connection: close\r\n")))
+    (check "a fully read body keeps the connection for the next pipelined request"
+      (and (cdr consumed) (string-eq-at (car consumed) 0 "HTTP/1.1 201 ")
+           (fx= (count-from (car consumed) "HTTP/1.1 " 0 0) 2) (contains (car consumed) "HTTP/1.1 200 OK\r\n")))
+    (check "a framing error closes the connection and drops the rest of the pipeline"
+      (and (cdr bad) (fx= (count-from (car bad) "HTTP/1.1 " 0 0) 2) (contains (car bad) "HTTP/1.1 400 ")
+           (fx= (count-from (car bad) "HTTP/1.1 200 OK\r\n" 0 0) 1)))
+    (check "HTTP/1.0 without keep-alive closes after one response"
+      (and (cdr old) (fx= (count-from (car old) "HTTP/1.1 " 0 0) 1) (contains (car old) "connection: close\r\n")))))
+
+;; An idle keep-alive connection must not hold up a graceful stop: the app stops promptly and the client sees EOF.
+(def- idle-keep-alive-stop ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 1000)))
+    (if (null fd) (check "open idle keep-alive connection" nil)
+      (let* ((_w (net/acr-tcp-write-opt fd (wire-req h "GET" "/static/fixture.js" "") 1000))
+             (first (http/http-read-until fd "void 0;" 2000))
+             (start (net/acr-monotonic-ns)) (stopped (app/mvc-drain-stop h 5000))
+             (elapsed (fx- (net/acr-monotonic-ns) start))
+             (eof (cdr (read-to-eof fd "" (fx+ (net/acr-monotonic-ns) 1000000000)))))
+        (net/acr-tcp-close fd)
+        (check "idle connection served its keep-alive response" (and (contains first "connection: keep-alive") (contains first "void 0;")))
+        (check "idle keep-alive connection does not delay a graceful stop" (and stopped (fx< elapsed 2500000000)))
+        (check "stopped app closes the idle keep-alive connection" eof)))))
+
+;; One generated builder-program operation: opcode byte, tag or attribute code, and operand indices.
+(struct GenOp (op i64) (code i64) (x i64) (y i64))
+
+;; Tags and attribute names a program may use (codes resolved through the builder's own tables).
+(def- gen-tags () -> (vec sym)
+  (vec 'div 'p 'li 'a 'button 'form 'br 'input 'img 'title 'textarea 'meta 'link 'html 'body 'span 'ul))
+(def- gen-attrs () -> (vec sym) (vec 'class 'id 'name 'href 'for 'value 'charset 'content 'rel 'src 'action))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Random operations (newest first), drawn from seed s.
+(def- gen-ops ((s i64) (n i64) (acc (list GenOp))) -> (list GenOp)
+  (if (fx<= n 0) acc
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (k (fxmod (fxshr s1 8) 12))
+           (op (case k ((0 1 2) 111) ((3 4) 99) (5 101) ((6 7) 116) (8 97) (9 117) (10 100) (else 114)))
+           (code (if (fx= op 111) (fxmod (fxshr s2 8) (len (gen-tags))) (fxmod (fxshr s2 8) (len (gen-attrs))))))
+      (gen-ops s4 (fx- n 1) (cons (make-genop op code (fxmod (fxshr s3 8) 9) (fxmod (fxshr s4 8) 9)) acc)))))
+
+;; Program text of ops (oldest first).
+(def- gen-prog ((ops (list GenOp)) (acc str)) -> str
+  (if (null ops) acc
+    (let* ((g (car ops)) (op (genop-op g)) (c (lambda ((i i64)) -> str (html/html-prog-char i)))
+           (piece (case op
+                    (111 (cat "o" (funcall c (html/html-prog-tag-code (at (gen-tags) (genop-code g))))))
+                    ((99 101) (if (fx= op 99) "c" "e"))
+                    (116 (cat "t" (funcall c (genop-x g))))
+                    ((97 117) (cat (if (fx= op 97) "a" "u") (funcall c (html/html-prog-attr-code (at (gen-attrs) (genop-code g))))
+                                (funcall c (genop-y g))))
+                    (else (cat (if (fx= op 100) "d" "r") (funcall c (genop-x g)) (funcall c (genop-y g)))))))
+      (gen-prog (cdr ops) (cat acc piece)))))
+
+;; Reference fold of ops over b with the public primitive builder operations.
+(def- gen-fold ((b html/SafeHtmlBuilder) (ops (list GenOp))) -> html/SafeHtmlBuilder
+  (if (null ops) b
+    (let* ((g (car ops)) (vs (gen-run-vals)) (x (at vs (genop-x g))) (y (at vs (genop-y g)))
+           (nm (if (or (fx= (genop-op g) 97) (fx= (genop-op g) 117)) (at (gen-attrs) (genop-code g)) 'class))
+           (next (case (genop-op g)
+                   (111 (html/html-sb-open b (at (gen-tags) (genop-code g))))
+                   (99 (html/html-sb-close b))
+                   (101 (html/html-sb-end-open b))
+                   (116 (html/html-sb-text b x))
+                   (97 (html/html-sb-attr b nm y))
+                   (117 (html/html-sb-attr-url b nm y))
+                   (100 (html/html-sb-data b x y))
+                   (else (html/html-sb-aria b x y)))))
+      (gen-fold next (cdr ops)))))
+
+;; Operand pool shared by every generated program: valid and invalid data/aria suffixes, markup-shaped, URL,
+;; meta/link-sensitive and empty values.
+(def- gen-run-vals () -> (vec str)
+  (vec "k" "<b>&\"'" "java\tscript:alert(1)" "/ok?a=1&b=2" "viewport" "stylesheet" "" "aw-x" "caf\xc3\xa9 \x01"))
+
+;; Everything observable about a builder: its finished bytes, the checked finish, the fragment check, and
+;; whether a form or a link may be embedded at its current position (form/interactive/depth metadata).
+(def- builder-view ((b html/SafeHtmlBuilder)) -> str
+  (let* ((form (html/html-sb-finish (html/html-sb-close (html/html-sb-open (html/html-builder-new) 'form))))
+         (link (html/html-sb-finish (html/html-sb-close (html/html-sb-open (html/html-builder-new) 'a))))
+         (why (lambda ((r (res/Result html/SafeHtmlBuilder str))) -> str (match r ((res/Ok n) (html/safehtml-bytes (html/html-sb-finish n))) ((res/Err e) e))))
+         (doc (html/html-sb-finish b)))
+    (cat (html/safehtml-bytes doc) "|" (match (html/html-sb-finish-checked b) ((res/Ok _) "ok") ((res/Err e) e))
+         "|" (match (html/safehtml-to-fragment doc) ((res/Ok _) "frag") ((res/Err e) e))
+         "|" (funcall why (html/html-sb-embed-checked b form)) "|" (funcall why (html/html-sb-embed-checked b link)))))
+
+;; Starting builders: fresh, pending start tag, inside RCDATA, inside a form and a link, tight byte cap, deep nesting.
+(def- gen-start ((k i64)) -> html/SafeHtmlBuilder
+  (case k
+    (0 (html/html-builder-new))
+    (1 (html/html-sb-open (html/html-builder-new) 'p))
+    (2 (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'title) "t"))
+    (3 (html/html-sb-open (html/html-sb-open (html/html-builder-new) 'form) 'a))
+    (4 (html/html-builder-new-with-limit 160))
+    (else (deep-open (html/html-builder-new) 124))))
+
+;; n nested divs.
+(def- deep-open ((b html/SafeHtmlBuilder) (n i64)) -> html/SafeHtmlBuilder
+  (if (fx<= n 0) b (deep-open (html/html-sb-open b 'div) (fx- n 1))))
+
+;; Differential check: for many random programs and starting builders, one, two and three consecutive runs (the
+;; later ones through the document's compiled plan) are indistinguishable from the primitive fold.
+(def- program-parity ((seed i64) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((ops (reverse (gen-ops seed (fx+ 1 (fxmod n 23)) nil))) (prog (gen-prog ops "")) (vals (gen-run-vals))
+           (b (gen-start (fxmod n 6)))
+           (once (html/html-sb-run b prog vals)) (twice (html/html-sb-run once prog vals)) (thrice (html/html-sb-run twice prog vals))
+           (ref1 (gen-fold b ops)) (ref2 (gen-fold ref1 ops)) (ref3 (gen-fold ref2 ops)))
+      (check (cat "builder program equals the primitive fold: " prog)
+        (and (equal (builder-view once) (builder-view ref1)) (equal (builder-view twice) (builder-view ref2))
+             (equal (builder-view thrice) (builder-view ref3))))
+      (program-parity (lcg (lcg seed)) (fx- n 1)))))
+
+;; Malformed programs (unknown opcodes, bad codes, missing operands) overflow instead of emitting anything.
+(def- malformed-programs () -> bool
+  (let ((bad (lambda ((p str)) -> bool
+               (match (html/html-sb-finish-checked (html/html-sb-run (html/html-builder-new) p (vec "x"))) ((res/Err _) t) (_ nil)))))
+    (check "malformed builder programs fail closed"
+      (and (funcall bad "z") (funcall bad "o") (funcall bad "o\\") (funcall bad "t") (funcall bad "t$") (funcall bad "a#")))))
+
+;; Exercise only the independent in-memory full-stack fixture, not the example application.
+(def- run-live ((h app/MvcAppHandle)) -> bool (!io !actors !try !fs-ro)
+  (let* ((c (browser h)) (script (http/http-request c "GET" "/static/fixture.js" nil "")))
+    (status "manifest script served" script 200)
+    (check "served script bytes match manifest asset" (equal (http/httpreply-body script) "void 0;"))
+    (and (h1-admission h) (keep-alive-wire h) (bearer-api c) (live-stream h c))))
+
+;; Bounded burst: changing untrusted forwarded headers must not buy a new anonymous bucket.
+(def- exhaust-rate ((c http/MvcHttpClient) (i i64)) -> bool !io
+  (if (fx>= i 16) (check "rate limiter did not reject a bounded loopback burst" nil)
+    (let* ((r (http/http-request c "GET" "/" (list (cons "X-Forwarded-For" (cat "192.0.2." (str i)))) ""))
+           (code (http/httpreply-status r)))
+      (if (fx= code 429)
+        (and (check "a real request used the initial token" (fx> i 1))
+             (check "429 includes a positive retry delay" (equal (http/http-header r "Retry-After") "1")))
+        (and (status "request admitted while tokens remain" r 200) (exhaust-rate c (fx+ i 1)))))))
+
+;; Begin drain leaves listeners alive so new requests receive an explicit terminal 503.
+(def- run-rate-drain ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let ((c (http/http-client (app/mvc-app-port h))))
+    (exhaust-rate c 1)
+    (check "begin drain" (app/mvc-begin-drain h 1000))
+    (let ((r (http/http-request c "GET" "/" nil "")))
+      (status "draining listener returns 503, not rate response" r 503)
+      (check "draining response closes connection" (equal (http/http-header r "Connection") "close")))))
+
+;; Keep the canonical authority stable across ephemeral loopback listener ports.
+(def- disk-authority () -> str "127.0.0.1:65000")
+
+;; Enable explicit provisioning only when testing key rotation.
+(def- disk-cfg ((dir str) (kid str) (provision bool)) -> app/MvcAppCfg (!io !actors)
+  (fixture-cfg dir (cat "http://" (disk-authority)) "independent-fixture-master-secret-value" nil kid provision nil nil))
+
+;; Extract a complete Cookie header from the first Set-Cookie field.
+(def- cookie-pair ((s str)) -> str
+  (let ((semi (bytes-find-byte s 0 59)))
+    (check "cookie attributes present" (fx> semi 0))
+    (sub s 0 semi)))
+
+;; The AEAD frame begins with its encoded public nonce; no decryption is needed.
+(def- cookie-nonce ((cookie str) (kid str)) -> str
+  (let* ((eq-at (bytes-find-byte cookie 0 61)) (dot (bytes-find-byte cookie 0 46))
+         (_ (check "cookie uses configured durable key id" (and (fx> eq-at 0) (fx> dot eq-at)
+              (equal (sub cookie (fx+ eq-at 1) dot) kid))))
+         (raw (must "decode cookie framing" (crypto/base64url-nopad-decode (sub cookie (fx+ dot 1) (len cookie))))))
+    (check "nontrivial sealed frame" (fx> (len raw) 28))
+    (sub raw 0 12)))
+
+;; Extract a case-insensitive header from a direct dispatch response.
+(def- response-header ((hs (list (pair str str))) (key str)) -> str
+  (cond ((null hs) "")
+        ((equal (wt/ascii-lower (car (car hs))) key) (cdr (car hs)))
+        (t (response-header (cdr hs) key))))
+
+;; Direct dispatch must use a different seal slot than the wire dispatchers.
+(def- direct-nonce ((h app/MvcAppHandle) (kid str)) -> str (!io !actors !try !fs-ro !fs)
+  (let* ((authority (disk-authority))
+         (q (wt/make-webreq (wt/ProtoLocal) "GET" "/" "" authority (list (cons "Host" authority))
+               #() (wt/ReqEmpty) "127.0.0.1" "" 0 "nonce-fixture"))
+         (r (app/mvc-dispatch h q action)))
+    (check "direct dispatch succeeds" (fx= (wt/webresp-status r) 200))
+    (cookie-nonce (cookie-pair (response-header (wt/webresp-headers r) "set-cookie")) kid)))
+
+;; Check the 32-bit big-endian boot prefix without sharing the allocator's encoder.
+(def- expect-boot ((nonce str) (epoch i64)) -> bool
+  (check "cookie nonce carries expected durable epoch"
+    (and (fx= (byte nonce 0) 0) (fx= (byte nonce 1) 0)
+         (fx= (byte nonce 2) 0) (fx= (byte nonce 3) epoch))))
+
+;; Reach the real listener with the fixed authority rather than its bound loopback port.
+(def- disk-get ((h app/MvcAppHandle)) -> http/HttpReply !io
+  (http/http-request (http/http-client (app/mvc-app-port h)) "GET" "/" (list (cons "Host" (disk-authority))) ""))
+
+;; Compare independent seals in one boot, then save an old cookie and token for the reboot.
+(def- first-disk-state ((h app/MvcAppHandle) (cfg app/MvcAppCfg)) -> (pair str str) (!io !actors !try !fs-ro !fs)
+  (let* ((r (disk-get h)) (_ (status "first durable request" r 200))
+         (cookie (cookie-pair (or (http/http-header r "Set-Cookie") "")))
+         (n (cookie-nonce cookie "persistent")) (other (direct-nonce h "persistent"))
+         (next (direct-nonce h "persistent")))
+    (check "explicit origin preserved" (equal (app/mvc-app-origin h) (cat "http://" (disk-authority))))
+    (expect-boot n 1)
+    (expect-boot other 1)
+    (expect-boot next 1)
+    (check "HTTP and direct dispatch slots do not overlap" (not (equal (sub n 4 6) (sub other 4 6))))
+    (check "direct dispatch increments its seal sequence" (and (equal (sub other 4 6) (sub next 4 6))
+                                                             (not (equal other next))))
+    (rejects-start "concurrent boot must not allocate another nonce epoch" cfg)
+    (cons cookie (http/mvchttpclient-csrf (http/httpreply-client r)))))
+
+;; The same durable key reopens old cookies, but all new seals use the incremented epoch.
+(def- restarted ((h app/MvcAppHandle) (state (pair str str))) -> bool !io
+  (let* ((r (disk-get h)) (_ (status "durable restart serves request" r 200))
+         (after (cookie-nonce (cookie-pair (or (http/http-header r "Set-Cookie") "")) "persistent"))
+         (c (http/http-client (app/mvc-app-port h)))
+         (headers (list (cons "Host" (disk-authority)) (cons "Origin" (app/mvc-app-origin h))
+                    (cons "Content-Type" "application/x-www-form-urlencoded") (cons "Cookie" (car state)))))
+    (expect-boot after 2)
+    (status "old cookie and CSRF remain valid on durable restart"
+      (http/http-request c "POST" "/entries" headers (cat "_method=DELETE&u-_csrf=" (cdr state))) 200)))
+
+;; Reject a prior boot's cookie even when origin and configured master secret have not changed.
+(def- memory-cookie-restart () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((cfg (disk-cfg "" "ignored-in-memory" nil))
+         (old (with-app cfg (lambda ((h app/MvcAppHandle)) -> http/HttpReply (disk-get h))))
+         (cookie (cookie-pair (or (http/http-header old "Set-Cookie") "")))
+         (token (http/mvchttpclient-csrf (http/httpreply-client old))))
+    (status "first memory boot issued a session" old 200)
+    (with-app cfg (lambda ((h app/MvcAppHandle)) -> bool
+      (let* ((fresh (disk-get h)) (new-cookie (cookie-pair (or (http/http-header fresh "Set-Cookie") "")))
+             (c (http/http-client (app/mvc-app-port h)))
+             (hs (list (cons "Host" (disk-authority)) (cons "Origin" (app/mvc-app-origin h))
+                       (cons "Content-Type" "application/x-www-form-urlencoded"))))
+        (status "second memory boot issued a session" fresh 200)
+        (status "reject prior boot's cookie and CSRF"
+          (http/http-request c "POST" "/entries" (cons (cons "Cookie" cookie) hs) (cat "_method=DELETE&u-_csrf=" token)) 403)
+        (status "accept current boot's cookie and CSRF"
+          (http/http-request c "POST" "/entries" (cons (cons "Cookie" new-cookie) hs)
+            (cat "_method=DELETE&u-_csrf=" (http/mvchttpclient-csrf (http/httpreply-client fresh)))) 200))))))
+
+;; Check each failure while keeping the epoch intact, then restore the registry for rotation tests.
+(def- registry-failures ((dir str) (cfg app/MvcAppCfg)) -> bool (!io !actors !try !fs-ro !fs)
+  (let ((path (cat dir "/.mvc_key_ids")))
+    (check "remove registry" (sys-unlink path))
+    (rejects-start "existing database requires registry" cfg)
+    (check "write torn registry" (bytes-write-file "persistent" path 384))
+    (rejects-start "torn registry cannot be repaired by provisioning" (disk-cfg dir "persistent" t))
+    (check "write registry with wrong key id" (bytes-write-file "other\n" path 384))
+    (rejects-start "epoch key id must appear in registry" cfg)
+    (check "restore registry for epoch tests" (bytes-write-file "persistent\n" path 384))))
+
+;; An unavailable factory must fail startup and release the database for a new app on the same directory.
+(def- failed-job-boot ((dir str)) -> bool (!io !actors !try !fs-ro !fs)
+  (match (failed-jobs-app dir)
+    ((res/Ok h) (app/mvc-drain-stop h 1000) (check "missing job supervisor accepted" nil))
+    ((res/Err e)
+     (check "startup failed at the job factory" (equal e "mvc: job supervisor did not start"))
+     (with-app (disk-cfg dir "jobs" nil) (lambda ((h app/MvcAppHandle)) -> bool
+       (status "job failure released durable DB" (disk-get h) 200))))))
+
+;; Remove the epoch to exercise fail-closed startup, safe rotation and lock release after rejected boots.
+(def- durable-boots ((dir str)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((cfg (disk-cfg dir "persistent" nil))
+         (state (with-app cfg (lambda ((h app/MvcAppHandle)) -> (pair str str) (first-disk-state h cfg)))))
+    (with-app cfg (lambda ((h app/MvcAppHandle)) -> bool (restarted h state)))
+    (registry-failures dir cfg)
+    (check "remove durable epoch for failure fixture" (sys-unlink (cat dir "/.mvc_nonce_epoch.persistent")))
+    (rejects-start "missing epoch must fail closed" cfg)
+    (rejects-start "provisioning must not recycle a burned key id" (disk-cfg dir "persistent" t))
+    (rejects-start "new key id requires explicit provisioning" (disk-cfg dir "rotated" nil))
+    (with-app (disk-cfg dir "rotated" t)
+      (lambda ((h app/MvcAppHandle)) -> bool
+        (let ((r (disk-get h)))
+          (status "fresh key can be provisioned after failed startups" r 200)
+          (expect-boot (cookie-nonce (cookie-pair (or (http/http-header r "Set-Cookie") "")) "rotated") 1))))
+    (check "set the exhausted epoch fixture" (bytes-write-file "2147483647" (cat dir "/.mvc_nonce_epoch.rotated") 384))
+    (rejects-start "epoch cannot cross the signed 31-bit limit" (disk-cfg dir "rotated" t))
+    (failed-job-boot dir)))
+
+;; Delete all database files, including hidden allocator metadata, even after a failed assertion.
+(def- clean-files ((dir str) (names (list str)) (ok bool)) -> bool !fs
+  (if (null names) ok
+    (let ((name (car names)))
+      (if (or (equal name ".") (equal name "..")) (clean-files dir (cdr names) ok)
+        (clean-files dir (cdr names) (and (sys-unlink (cat dir "/" name)) ok))))))
+
+;; Use a gate-owned temp tree when available. A standalone run still isolates and unlinks DB files.
+(def- run-durable () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (dir (cat (if (equal root "") "/tmp" root) "/alienmvc-fullstack-" (crypto/base64url-nopad-encode (sys-random-bytes 16))))
+         (_ (check "create isolated durable fixture directory" (and (null (sys-stat dir)) (sys-mkdir dir))))
+         (out (res/from-try (xa-try (lambda () -> bool (durable-boots dir)))))
+         (clean (and (clean-files dir (sys-readdir dir) t) (null (sys-readdir dir)))))
+    (match out
+      ((res/Err message) (error message))
+      ((res/Ok ok) (and (check "removed durable fixture files" clean) ok)))))
+
+;; Direct dispatch must release drain admission even when the action throws.
+(def- trap-action ((_ app/MvcServices) (_id i64) (_ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (error "deliberate fixture action fault"))
+
+;; Run the same CSRF and cookie pipeline without a listening socket, then fence the writer.
+(def- run-local () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((env (must "boot socket-free fixture" (http/test-env-start nil (list (create-entries))
+                (list (entry-table-meta)) nil (fixture-routes) action)))
+         (h (http/mvcacrtestenv-app env))
+         (out (res/from-try (xa-try (lambda () -> bool
+           (let* ((first (http/test-local-request h (http/mvcacrtestenv-client env) "GET" "/" nil "" action))
+                  (c (http/httpreply-client first)))
+             (check "no listener in local fixture" (fx= (app/mvc-app-port h) 0))
+             (status "direct bootstrap" first 200)
+             (status "direct auto-CSRF" (http/test-local-post-form h c "/entries" (list (cons "_method" "DELETE")) action) 200)
+             (status "direct action fault is isolated" (http/test-local-request h c "GET" "/" nil "" trap-action) 500)
+             (check "direct writer fence" (http/test-inject-fence! h)))))))
+         (stopped (http/test-app-stop h 3000)))
+    (check "socket-free fixture stopped" stopped)
+    (must "direct fixture" out)))
+
+;; Queue an immediately due job so real workers exercise the repository and completion protocol.
+(def- enqueue ((repo mdl/MvcRepo) (name str) (attempts i64)) -> i64 (!io !actors)
+  (must "enqueue fixture job" (job/enqueue-job! repo
+    (must "build fixture job" (job/make-job-insert "fixture" name "{}" "" attempts 0)))))
+
+;; The actual supervisor must keep processing jobs even if one handler crashes.
+(def- start-jobs ((cfg app/MvcJobsCfg) (repo mdl/MvcRepo)) -> (? (pid sup/SupCtl)) (!io !actors !try)
+  (job/jobpool-sup (http/test-job-pool-start cfg repo (lambda ((j job/MvcJob)) -> (res/Result bool str)
+    (let ((name (job/mvcjob-job-name j)))
+      (cond ((equal name "crash") (http/test-inject-job-crash j))
+            ((equal name "slow") (recv-match ((:after 30000) (res/Ok t))))
+            (t (res/Ok t))))))))
+
+;; Wait for a dead-letter record from the crash and successful deletion of the next job.
+(def- jobs-finished ((repo mdl/MvcRepo) (crash i64) (good i64) (until i64)) -> bool (!io !actors)
+  (let ((dlq (must "read fixture DLQ" (job/job-list-dlq repo "fixture" 10))))
+    (cond ((and (not (null dlq)) (fx= (job/mvcdlqjob-id (car dlq)) crash)
+                (contains (job/mvcdlqjob-last-err (car dlq)) "injected MVC job crash")
+                (null (must "read completed job" (job/job-get repo good)))) t)
+          ((fx>= (net/acr-monotonic-ns) until) nil)
+          (t (recv-match ((:after 10) nil)) (jobs-finished repo crash good until)))))
+
+;; Wait for the worker to own the slow job before forcing the app to shut down.
+(def- job-running ((repo mdl/MvcRepo) (id i64) (until i64)) -> bool (!io !actors)
+  (let ((j (must "inspect slow job" (job/job-get repo id))))
+    (cond ((and (not (null j)) (equal (job/mvcjob-status j) "running")) t)
+          ((fx>= (net/acr-monotonic-ns) until) nil)
+          (t (recv-match ((:after 10) nil)) (job-running repo id until)))))
+
+;; Expiry and replacement epochs must both fence the crashed worker.
+(def- expired-lease ((repo mdl/MvcRepo)) -> bool (!io !actors)
+  (let* ((id (enqueue repo "abandoned" 2)) (claim (must "claim abandoned job" (job/job-claim-next! repo "fixture" 500))))
+    (if (null claim) (check "claim abandoned job" nil)
+      (let ((old (job/mvcjob-lease-epoch claim)))
+        (must "expire without renewal" (http/test-expire-job-lease! repo claim))
+        (check "expired lease cannot complete" (match (job/job-complete! repo id old) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+        (let ((next (must "reclaim abandoned job" (job/job-claim-next! repo "fixture" 500))))
+          (check "new worker has a distinct epoch" (and (not (null next)) (fx> (job/mvcjob-lease-epoch next) old)))
+          (check "stale lease cannot renew" (match (job/job-renew-lease! repo id old 500) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+          (and (not (null next)) (must "replacement lease can complete" (job/job-complete! repo id (job/mvcjob-lease-epoch next)))))))))
+
+;; Use the harness clock to cover abandoned leases without waiting on a worker or a wall timer.
+(def- run-stale-lease () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (must "boot deterministic job repo" (http/test-job-repo-start 1000)))
+         (out (res/from-try (xa-try (lambda () -> bool (expired-lease repo)))))
+         (stopped (mdl/mvc-repo-stop repo)))
+    (check "deterministic job repo stopped" stopped)
+    (must "stale lease fixture" out)))
+
+;; Hold an admitted action for longer than the drain grace period, after a repository-visible signal.
+(def- slow-action ((svc app/MvcServices) (_id i64) (_ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors)
+  (must "signal admission" (mdl/repo-set-user-role! (app/mvcservices-repo svc) 88 "admitted"))
+  (recv-match ((:after 30000) (ctrl/render-status 200 "Not drained"))))
+
+;; Wait until the action has committed the signal; connecting alone does not prove drain admission.
+(def- await-admission ((repo mdl/MvcRepo) (until i64)) -> bool (!io !actors)
+  (match (mdl/repo-check-session-auth repo 88 1 "drain-fixture" 1)
+    ((res/Ok _) t)
+    ((res/Err _) (if (fx>= (net/acr-monotonic-ns) until) nil
+                   (progn (recv-match ((:after 10) nil)) (await-admission repo until))))))
+
+;; A genuinely in-flight request must not prevent teardown. Inspect all owned actors and the real socket.
+(def- forced-stop ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let ((fd (http/http-open (http/http-client (app/mvc-app-port h)) "GET" "/" nil "")))
+    (if (null fd) (progn (app/mvc-drain-stop h 10) (check "open slow connection" nil))
+      (let* ((admitted (await-admission (app/mvc-app-repo h) (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (drained (app/mvc-begin-drain h 10)) (start (net/acr-monotonic-ns))
+             (stopped (app/mvc-drain-stop h 10))
+             (elapsed (fx- (net/acr-monotonic-ns) start))
+             (eof (equal (net/acr-tcp-read-opt fd 1 500) "")) (_ (net/acr-tcp-close fd))
+             (other (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 250)))
+        (if (not (null other)) (net/acr-tcp-close other) nil)
+        (check "slow action confirmed its admission" admitted)
+        (check "slow request exceeded drain deadline" (not drained))
+        (check "forced path is faster than waiting another body deadline" (fx< elapsed 4000000000))
+        (check "forced teardown closes client and listener" (and (null other) eof))
+        (check "forced teardown reaps every app service" (and stopped (app/mvc-app-stopped-p h)))
+        (let* ((before (net/acr-monotonic-ns)) (retry (app/mvc-drain-stop h 10)))
+          (check "shutdown retry skips the exited Writer" (and retry (fx< (fx- (net/acr-monotonic-ns) before) 1000000000))))))))
+
+;; Use the generated mvc-serve-with-jobs path to start a real pool and a deliberately slow action.
+(app/defapp fixture-with-jobs
+  (:routes fixture-router slow-action) (:dev-ephemeral-secret t) (:readers 1) (:acceptors 2)
+  (:jobs (app/make-mvcjobscfg "fixture" 1 500 5) start-jobs)
+  (:streams (app/make-mvcstreamcfg 1 1 allow-channel snapshot-ops snapshot-html)))
+
+;; Verify a live job factory and forced shutdown on one app with all optional actors enabled.
+(def- run-jobs () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((h (must "boot app with jobs" (fixture-with-jobs)))
+         (repo (app/mvc-app-repo h))
+         (out (res/from-try (xa-try (lambda () -> bool
+           (let* ((crash (enqueue repo "crash" 1)) (good (enqueue repo "ok" 1)))
+             (check "live pool handles crash and completes another job"
+               (jobs-finished repo crash good (fx+ (net/acr-monotonic-ns) 3000000000)))
+             (check "pool has a running job during shutdown"
+               (job-running repo (enqueue repo "slow" 2) (fx+ (net/acr-monotonic-ns) 3000000000)))))))))
+    (match out
+      ((res/Err e) (app/mvc-drain-stop h 10) (error e))
+      ((res/Ok _) (forced-stop h)))))
+
+;; The gate supplies the secret through the executable's environment; standalone runs can omit it.
+(def- run-secret-env () -> bool (!io !actors !try !fs-ro !fs)
+  (match (missing-secret-app)
+    ((res/Ok h) (app/mvc-drain-stop h 1000) (check "missing :secret-env accepted" nil))
+    ((res/Err e) (check "missing :secret-env fails before boot" (contains e "master secret"))))
+  (if (equal (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR") "") t
+    (let* ((h (must "boot using :secret-env" (secret-app "http://127.0.0.1:65000")))
+           (origin (app/mvc-app-origin h)) (stopped (app/mvc-drain-stop h 1000)))
+      (check "named config preserves a caller binding and shuts down" (and stopped (equal origin "http://127.0.0.1:65000"))))))
+
+;; Regression check: empty program "" must be a pure no-op even on compiled plan repeats with pending start/void tags.
+(def- empty-program-parity () -> bool
+  (let* ((v (vec))
+         (b1 (html/html-sb-attr (html/html-sb-run (html/html-sb-run (html/html-sb-open (html/html-builder-new) 'div) "" v) "" v) 'class "hi"))
+         (s1 (html/safehtml-bytes (html/html-sb-finish b1)))
+         (b2 (html/html-sb-text (html/html-sb-close (html/html-sb-run (html/html-sb-run (html/html-sb-open (html/html-sb-open (html/html-builder-new) 'div) 'br) "" v) "" v)) "inside"))
+         (s2 (html/safehtml-bytes (html/html-sb-finish b2))))
+    (and (check "empty html-sb-run keeps pending start tag open" (equal s1 "<div class=\"hi\"></div>"))
+         (check "empty html-sb-run keeps pending void tag unpopped" (equal s2 "<div><br>inside</div>")))))
+
+;; Regression check: PreVerified minted under evil-cfg must NOT authenticate under victim-cfg.
+(def- cross-cfg-preverified-rejected () -> bool
+  (let* ((now 1796580000)
+         (evil-k "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+         (vic-k "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv")
+         (evil-jwt (mw/make-jwtprofile (mw/PinHs256) evil-k "iss" "aud" 3600))
+         (vic-jwt (mw/make-jwtprofile (mw/PinHs256) vic-k "iss" "aud" 3600))
+         (keys (match (sess/session-derive-keys vic-k "db1" "k1") ((res/Ok k) k) ((res/Err e) (error e))))
+         (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (sess/sessionkeys-cookie-aead-key keys)) "127.0.0.1" nil 3600 "Lax"))
+         (scfg (sess/make-sessioncfg ccfg (sess/sessionkeys-csrf-hmac-key keys) "http://127.0.0.1:8080" 3600))
+         (evil-cfg (ctrl/make-mvcdispatchcfg scfg 'epoch-checked evil-jwt))
+         (vic-cfg (ctrl/make-mvcdispatchcfg scfg 'epoch-checked vic-jwt))
+         (tok (match (auth/jwt-sign-hs256 evil-k "{\"sub\":\"admin\",\"iss\":\"iss\",\"aud\":\"aud\",\"iat\":1796579900,\"exp\":1796583600}")
+                ((res/Ok t1) t1) ((res/Err e) (error e))))
+         (req (wt/make-webreq (wt/ProtoLocal) "GET" "/api/v1/posts" "" "127.0.0.1:8080"
+                (list (cons "authorization" (cat "Bearer " tok)) (cons "host" "127.0.0.1:8080"))
+                (vec) (wt/ReqEmpty) "" "" 0 "r1"))
+         (pv (ctrl/mvc-pre-verify-bearer evil-cfg req now))
+         (env (wt/make-reqenv now 1 "n1" nil "" ""))
+         (ent (match (mvc/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" "BBBBBBBBBBBBBBBBBBBBBB" "12345678901234567890123456789012")
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (tbl (fixture-routes))
+         (resp (ctrl/mvc-dispatch-pure-pre vic-cfg tbl req env ent "123456789012" pv
+                 (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (res/Err (wt/WebErrForbidden "no")))
+                 (lambda ((id i64) (c mvc/MvcCtx)) -> mvc/MvcResp (ctrl/render-status 200 "FORGED")))))
+    (and (check "evil-cfg minted PreVerified" (not (null pv)))
+         (check "victim-cfg rejects cross-cfg PreVerified with 401" (fx= (wt/webresp-status resp) 401)))))
+
+;; A short secret is never accepted outside opt-in ephemeral development mode.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (if (and (empty-program-parity) (cross-cfg-preverified-rejected) (program-parity 12345 600) (malformed-programs)
+           (rejects-start "missing production secret accepted" (fixture-cfg "" "" "" nil "test" nil nil nil))
+           (rejects-start "short production secret accepted" (fixture-cfg "" "" "short" nil "test" nil nil nil))
+           (rejects-start "a path is not a canonical origin"
+             (fixture-cfg "" "http://127.0.0.1/not-an-origin" "" t "test" nil nil nil))
+           (run-secret-env)
+           (run-local)
+           (memory-cookie-restart)
+           (run-stale-lease)
+           (run-jobs)
+           (with-app (fixture-cfg "" "" "" t "test" nil nil t) run-live)
+           (with-app (fixture-cfg "" "" "" t "test" nil nil nil) idle-keep-alive-stop)
+           (with-app (fixture-cfg "" "" "" t "test" nil (auth/make-ratelimitcfg 1 1 16) nil) run-rate-drain)
+           (run-durable)) 42 1))

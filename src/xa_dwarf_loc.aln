@@ -1,0 +1,475 @@
+;;; xa_dwarf_loc.aln
+;;; `-g` formal parameters for x86-64 and AArch64 static ELFs: parameter names from the compiler's function table
+;;; and DWARF location lists that follow each argument from its ABI register through the straight-line entry code.
+
+;; ---------------------------------------------------------------------------
+;; Parameters of a function
+;; ---------------------------------------------------------------------------
+;; The function table entry `(fid arity params body ...)` holds the parameter names exactly as the compiler lowers
+;; them (their types live in the type table). Parameter k arrives in the k-th ABI argument register (x86-64: k < 6
+;; in rdi, rsi, rdx, rcx, r8, r9; AArch64: k < 8 in x0..x7). A function with an `f64`/`f32`/SIMD parameter (a `def-`
+;; may take it unboxed in an xmm/v register, shifting the others) or a non-plain parameter gets none.
+
+;; Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
+(def xa-dwl-param-name (p)
+  (cond
+    ((symbolp p)
+     (let ((n (symbol-to-string p))) (if (or (fx= (string-length n) 0) (fx= (char-code-at n 0) 38)) nil n)))
+    ((and (pairp p) (symbolp (car p))) (xa-dwl-param-name (car p)))
+    (t nil)))
+
+;; True when a type-table parameter type is an FP/SIMD type (passed in xmm/v0..v7 rather than GPRs; aliases are
+;; already resolved there; a refinement keeps the base type at its head).
+(def xa-dwl-f64-type-p (ty)
+  (cond
+    ((stringp ty)
+     (or (equal ty "f64") (equal ty "f32") (equal ty "f64x2") (equal ty "f32x4")
+         (equal ty "i64x2") (equal ty "i32x4") (equal ty "i16x8") (equal ty "i8x16")))
+    ((symbolp ty) (xa-dwl-f64-type-p (symbol-to-string ty)))
+    ((pairp ty) (xa-dwl-f64-type-p (car ty)))
+    (t nil)))
+
+;; True when function `name` has an `f64` parameter according to the type table `ftypes` (name -> `(ptypes . rtype)`).
+(def xa-dwl-f64-fn-p (name ftypes)
+  (let ((hit (if (null ftypes) nil (xa-sb-get name ftypes))))
+    (and (pairp hit) (pairp (cdr hit)) (xa-dwl-any-f64-p (car (cdr hit))))))
+
+;; True when a parameter type list holds an `f64`.
+(def xa-dwl-any-f64-p (tys)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xa-dwl-f64-type-p (car tys)) t)
+    (t (xa-dwl-any-f64-p (cdr tys)))))
+
+;; Parameter names of the function table entry `rec`, or nil (none, or not describable).
+(def xa-dwl-params (rec)
+  (if (and (pairp rec) (pairp (cdr rec)) (pairp (cddr rec))) (xa-dwl-params-loop (nth 2 rec) nil) nil))
+
+;; Collect the names of the parameter specs `ps`; nil as soon as one cannot be described.
+(def xa-dwl-params-loop (ps acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((not (pairp ps)) nil)
+    (t (let ((n (xa-dwl-param-name (car ps)))) (if (null n) nil (xa-dwl-params-loop (cdr ps) (cons n acc)))))))
+
+;; ---------------------------------------------------------------------------
+;; General-register effects of one x86-64 instruction
+;; ---------------------------------------------------------------------------
+;; Effects: `(0)` no fall-through, `(1 mask)` writes at most the registers of `mask` (bit r = hardware register r),
+;; `(2 dst src)` a 64-bit register-to-register move, `(3)` a call (the caller-saved registers change), `(4)` any
+;; register may change. Only forms whose destinations are certain are recognised; everything else is `(4)`, which
+;; ends every location, so the analysis can lose coverage but never claim a stale register.
+
+;; Mask of the x86-64 registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are
+;; preserved, r12, r13, rbp and rsp pinned).
+(def xa-dwl-call-mask () 4039)
+
+;; Mask of the AArch64 registers a call may change: x0..x18, x26, x27 and x30 (x19..x25, x28 and x29 survive calls).
+(def xa-dwl-call-mask-a64 () 1275592703)
+
+;; Bit of hardware register `r`.
+(def xa-dwl-bit (r) (fxshl 1 r))
+
+;; Bit of AArch64 GPR `r` (0 for xzr/sp = 31).
+(def xa-dwl-a64-bit (r) (if (or (fx< r 0) (fx>= r 31)) 0 (fxshl 1 r)))
+
+;; Write-mask effect for a single AArch64 destination GPR `r` (xzr/sp writes no tracked register).
+(def xa-dwl-a64-w1 (r) (list 1 (xa-dwl-a64-bit r)))
+
+;; ModRM reg field extended by REX.R.
+(def xa-dwl-reg (m rex) (fxor (fxand (fxshr m 3) 7) (if (fx= (fxand rex 4) 0) 0 8)))
+
+;; ModRM rm field extended by REX.B.
+(def xa-dwl-rm (m rex) (fxor (fxand m 7) (if (fx= (fxand rex 1) 0) 0 8)))
+
+;; Register in the low three opcode bits, extended by REX.B.
+(def xa-dwl-opreg (op rex) (fxor (fxand op 7) (if (fx= (fxand rex 1) 0) 0 8)))
+
+;; Write effect on the rm operand: its register when the operand is a register (mod 3), nothing for memory.
+(def xa-dwl-rm-write (m rex) (list 1 (if (fx= (fxshr m 6) 3) (xa-dwl-bit (xa-dwl-rm m rex)) 0)))
+
+;; Effect of the instruction `[i, end)` of `s` (decoded length known).
+(def xa-dwl-effect (s i end) (xa-dwl-eff-pfx s i end))
+
+;; Skip legacy prefixes, then a REX byte, and classify the opcode.
+(def xa-dwl-eff-pfx (s i end)
+  (if (fx>= i end)
+    (list 4)
+    (let ((b (char-code-at s i)))
+      (cond
+        ((xa-dwc-legacy-pfx-p b) (xa-dwl-eff-pfx s (fx+ i 1) end))
+        ((and (fx>= b 64) (fx<= b 79)) (xa-dwl-eff-op s (fx+ i 1) end b))
+        (t (xa-dwl-eff-op s i end 0))))))
+
+;; ALU block `00`-`3F`: rows 0-6 write their destination, `cmp` (row 7) writes nothing.
+(def xa-dwl-eff-alu (op m rex)
+  (let ((lo (fxand op 7)))
+    (cond
+      ((fx>= lo 6) (list 4))
+      ((fx= (fxand op 56) 56) (list 1 0))
+      ((fx< lo 2) (xa-dwl-rm-write m rex))
+      ((fx< lo 4) (list 1 (xa-dwl-bit (xa-dwl-reg m rex))))
+      (t (list 1 1)))))
+
+;; Groups `F6`/`F7` (test, not, neg, mul/imul/div/idiv) and `FE`/`FF` (inc, dec, call, jmp, push) by ModRM reg `g`.
+(def xa-dwl-eff-grp (op g m rex)
+  (cond
+    ((fx< op 254)
+     (cond ((fx< g 2) (list 1 0)) ((fx< g 4) (xa-dwl-rm-write m rex)) (t (list 1 5))))
+    ((fx< g 2) (xa-dwl-rm-write m rex))
+    ((fx< g 4) (list 3))
+    ((fx< g 6) (list 0))
+    ((fx= g 6) (list 1 0))
+    (t (list 4))))
+
+;; One-byte opcodes `40`-`FF`.
+(def xa-dwl-eff-1b (op m rex)
+  (let ((w (not (fx= (fxand rex 8) 0)))
+        (mod3 (fx= (fxshr m 6) 3))
+        (reg (xa-dwl-reg m rex)))
+    (cond
+      ((and (fx>= op 80) (fx<= op 87)) (list 1 0))
+      ((and (fx>= op 88) (fx<= op 95)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+      ((or (fx= op 104) (fx= op 106) (fx= op 132) (fx= op 133) (fx= op 168) (fx= op 169)) (list 1 0))
+      ((or (fx= op 105) (fx= op 107) (fx= op 138) (fx= op 141)) (list 1 (xa-dwl-bit reg)))
+      ((and (fx>= op 112) (fx<= op 127)) (list 1 0))
+      ((and (fx>= op 128) (fx<= op 131)) (if (fx= (fxand (fxshr m 3) 7) 7) (list 1 0) (xa-dwl-rm-write m rex)))
+      ((or (fx= op 134) (fx= op 135)) (list 1 (fxor (xa-dwl-bit reg) (if mod3 (xa-dwl-bit (xa-dwl-rm m rex)) 0))))
+      ((fx= op 136) (xa-dwl-rm-write m rex))
+      ((fx= op 137) (if (and mod3 w) (list 2 (xa-dwl-rm m rex) reg) (xa-dwl-rm-write m rex)))
+      ((fx= op 139) (if (and mod3 w) (list 2 reg (xa-dwl-rm m rex)) (list 1 (xa-dwl-bit reg))))
+      ((and (fx>= op 144) (fx<= op 151))
+       (let ((r (xa-dwl-opreg op rex))) (if (fx= r 0) (list 1 0) (list 1 (fxor 1 (xa-dwl-bit r))))))
+      ((fx= op 152) (list 1 1))
+      ((fx= op 153) (list 1 4))
+      ((and (fx>= op 176) (fx<= op 191)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+      ((or (fx= op 192) (fx= op 193) (and (fx>= op 208) (fx<= op 211)) (fx= op 198) (fx= op 199))
+       (xa-dwl-rm-write m rex))
+      ((or (fx= op 194) (fx= op 195) (fx= op 204) (fx= op 205) (fx= op 233) (fx= op 235)) (list 0))
+      ((fx= op 201) (list 1 48))
+      ((fx= op 232) (list 3))
+      ((or (fx= op 246) (fx= op 247) (fx= op 254) (fx= op 255)) (xa-dwl-eff-grp op (fxand (fxshr m 3) 7) m rex))
+      (t (list 4)))))
+
+;; Opcode at `i` (after prefixes and REX `rex`).
+(def xa-dwl-eff-op (s i end rex)
+  (if (fx>= i end)
+    (list 4)
+    (let ((op (char-code-at s i))
+          (m (if (fx< (fx+ i 1) end) (char-code-at s (fx+ i 1)) 0)))
+      (cond
+        ((fx= op 15) (xa-dwl-eff-0f s (fx+ i 1) end rex))
+        ((fx< op 64) (xa-dwl-eff-alu op m rex))
+        (t (xa-dwl-eff-1b op m rex))))))
+
+;; Two-byte opcodes `0F xx`: the general-register forms used by the code generator and the SSE forms whose only
+;; destination is a vector register (or memory or flags).
+(def xa-dwl-eff-0f (s i end rex)
+  (if (fx>= i end)
+    (list 4)
+    (let* ((op (char-code-at s i))
+           (m (if (fx< (fx+ i 1) end) (char-code-at s (fx+ i 1)) 0))
+           (reg (xa-dwl-reg m rex)))
+      (cond
+        ((fx= op 5) (list 1 2051))
+        ((fx= op 11) (list 0))
+        ((or (fx= op 31) (fx= op 163) (and (fx>= op 128) (fx<= op 143))) (list 1 0))
+        ((fx= op 49) (list 1 5))
+        ((fx= op 162) (list 1 15))
+        ((or (and (fx>= op 64) (fx<= op 79)) (fx= op 175) (fx= op 182) (fx= op 183) (fx= op 190) (fx= op 191)
+             (fx= op 188) (fx= op 189) (fx= op 184) (fx= op 44) (fx= op 45) (fx= op 80) (fx= op 197) (fx= op 215))
+         (list 1 (xa-dwl-bit reg)))
+        ((or (and (fx>= op 144) (fx<= op 159)) (fx= op 171) (fx= op 179) (fx= op 187) (fx= op 164) (fx= op 165)
+             (fx= op 172) (fx= op 173) (fx= op 126))
+         (xa-dwl-rm-write m rex))
+        ((fx= op 186) (if (fx= (fxand (fxshr m 3) 7) 4) (list 1 0) (xa-dwl-rm-write m rex)))
+        ((and (fx>= op 200) (fx<= op 207)) (list 1 (xa-dwl-bit (xa-dwl-opreg op rex))))
+        ((or (fx= op 16) (fx= op 17) (fx= op 40) (fx= op 41) (fx= op 46) (fx= op 47) (and (fx>= op 81) (fx<= op 95))
+             (fx= op 110) (fx= op 194) (fx= op 198) (fx= op 214) (fx= op 127) (fx= op 111))
+         (list 1 0))
+        (t (list 4))))))
+
+;; ---------------------------------------------------------------------------
+;; General-register effects of one AArch64 instruction
+;; ---------------------------------------------------------------------------
+;; Same effect tuple as x86-64: `(0)` no fall-through, `(1 mask)` writes at most GPRs in 31-bit `mask` (x0..x30),
+;; `(2 dst src)` 64-bit GPR move (`mov xd, xm` or `add xd, xn, #0`), `(3)` call, `(4)` unknown.
+
+;; AArch64 branch, exception and system register effects.
+(def xa-dwl-eff-a64-br (w)
+  (cond
+    ((fx= (fxand w 4227858432) 335544320) (list 0))
+    ((fx= (fxand w 4227858432) 2483027968) (list 3))
+    ((or (fx= (fxand w 4278190096) 1409286144)
+         (fx= (fxand w 2113929216) 872415232)
+         (fx= (fxand w 2113929216) 905969664))
+     (list 1 0))
+    ((fx= (fxand w 4294966303) 3592355840) (list 0))
+    ((fx= (fxand w 4294966303) 3594452992) (list 3))
+    ((fx= (fxand w 4294966303) 3596550144) (list 0))
+    ((or (fx= (fxand w 4292870175) 3558866944) (fx= (fxshr w 16) 0)) (list 0))
+    ((or (and (fx= (fxand w 4294967071) 3573751839) (fx<= w 3573751999))
+         (fx= (fxand w 4294967103) 3573752863)
+         (fx= w 3573752479)
+         (fx= (fxand w 4294963231) 3573755935))
+     (list 1 0))
+    ((fx= (fxand w 4293918720) 3576692736) (xa-dwl-a64-w1 (fxand w 31)))
+    (t (list 4))))
+
+;; AArch64 data-processing immediate register effects.
+(def xa-dwl-eff-a64-imm (w)
+  (let ((rd (fxand w 31))
+        (rn (fxand (fxshr w 5) 31)))
+    (cond
+      ((and (fx= (fxand w 4294966272) 2432696320) (fx< rd 31) (fx< rn 31)) (list 2 rd rn))
+      ((or (fx= (fxand w 520093696) 268435456)
+           (fx= (fxand w 520093696) 285212672)
+           (fx= (fxand w 528482304) 301989888)
+           (fx= (fxand w 528482304) 310378496)
+           (fx= (fxand w 528482304) 318767104)
+           (fx= (fxand w 528482304) 327155712))
+       (xa-dwl-a64-w1 rd))
+      (t (list 4)))))
+
+;; AArch64 data-processing register effects (GPR instructions).
+(def xa-dwl-eff-a64-reg (w)
+  (let ((rd (fxand w 31))
+        (rm (fxand (fxshr w 16) 31)))
+    (cond
+      ((fx= (fxand w 4292935648) 2852127712)
+       (if (and (fx< rd 31) (fx< rm 31)) (list 2 rd rm) (xa-dwl-a64-w1 rd)))
+      ((fx= (fxand w 534773760) 440401920) (list 1 0))
+      (t (xa-dwl-a64-w1 rd)))))
+
+;; AArch64 load/store register effects (pairs, single-reg unscaled/scaled/reg-offset, literals).
+(def xa-dwl-eff-a64-ldst (w)
+  (let ((rt (fxand w 31))
+        (rn (fxand (fxshr w 5) 31))
+        (rt2 (fxand (fxshr w 10) 31))
+        (v (not (fx= (fxand w 67108864) 0))))
+    (cond
+      ((fx= (fxand w 973078528) 671088640)
+       (let* ((load (not (fx= (fxand w 4194304) 0)))
+              (idx (fxand (fxshr w 23) 3))
+              (wb (or (fx= idx 1) (fx= idx 3)))
+              (m0 (if (and load (not v)) (fxor (xa-dwl-a64-bit rt) (xa-dwl-a64-bit rt2)) 0)))
+         (list 1 (if wb (fxor m0 (xa-dwl-a64-bit rn)) m0))))
+      ((and (fx= (fxand w 991952896) 941621248) (not (fx= (fxand w 3072) 2048))) (list 4))
+      ((or (fx= (fxand w 989855744) 939524096) (fx= (fxand w 989855744) 956301312))
+       (let* ((opc (fxand (fxshr w 22) 3))
+              (wb (fx= (fxand w 18875392) 1024))
+              (m0 (if (and (not v) (not (fx= opc 0))) (xa-dwl-a64-bit rt) 0)))
+         (list 1 (if wb (fxor m0 (xa-dwl-a64-bit rn)) m0))))
+      ((fx= (fxand w 989855744) 402653184) (if v (list 1 0) (xa-dwl-a64-w1 rt)))
+      (t (list 4)))))
+
+;; AArch64 scalar FP and Advanced SIMD register effects (vector-only ops write no GPR; FP/SIMD-to-GPR writes Rd).
+(def xa-dwl-eff-a64-fp (w)
+  (cond
+    ((or (fx= (fxand w 1595935744) 505415680)
+         (fx= (fxand w 1595964416) 505430016)
+         (fx= (fxand w 1593835520) 520093696)
+         (fx= (fxand w 1595935744) 505416704)
+         (fx= (fxand w 1595939840) 505417728)
+         (fx= (fxand w 1595948032) 505421824))
+     (list 1 0))
+    ((fx= (fxand w 520093696) 234881024)
+     (if (fx= (fxand w 2682317824) 234892288) (xa-dwl-a64-w1 (fxand w 31)) (list 1 0)))
+    (t (xa-dwl-a64-w1 (fxand w 31)))))
+
+;; General-register effect of one 32-bit AArch64 instruction word `w`.
+(def xa-dwl-effect-a64 (w)
+  (let ((op0 (fxand (fxshr w 25) 15)))
+    (cond
+      ((fx= (fxand op0 14) 10) (xa-dwl-eff-a64-br w))
+      ((fx= (fxand op0 14) 8) (xa-dwl-eff-a64-imm w))
+      ((fx= (fxand op0 5) 4) (xa-dwl-eff-a64-ldst w))
+      ((fx= (fxand op0 7) 5) (xa-dwl-eff-a64-reg w))
+      ((fx= (fxand op0 7) 7) (xa-dwl-eff-a64-fp w))
+      (t (if (fx= (fxshr w 16) 0) (list 0) (list 4))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry-region tracking
+;; ---------------------------------------------------------------------------
+;; From the function entry, each parameter's value is followed through the straight-line code: a 64-bit register
+;; move copies it, a write ends a register's copy and a call ends the caller-saved ones. The walk stops at the first
+;; internal branch target (another path may arrive there with other values), at the first instruction with no
+;; fall-through, or at an undecodable byte. Per parameter the state is `#(mask primary start ranges)`, ranges being
+;; reversed `(begin end hardware-register)` code offsets.
+
+;; Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64).
+(def xa-dwl-init (k n acc a64)
+  (if (fx>= k n)
+    (reverse acc)
+    (let ((r
+            (cond
+              (a64 (if (fx< k 8) k -1))
+              ((fx< k 6) (nth k (list 7 6 2 1 8 9)))
+              (t -1))))
+      (xa-dwl-init (fx+ k 1) n (cons (vec (if (fx< r 0) 0 (xa-dwl-bit r)) r 0 nil) acc) a64))))
+
+;; Lowest register of a non-zero mask.
+(def xa-dwl-low (mask r)
+  (if (fx= (fxand mask (xa-dwl-bit r)) 0) (xa-dwl-low mask (fx+ r 1)) r))
+
+;; One parameter state after effect `eff` of the instruction `[i, nxt)`. A register that loses the value ends its
+;; range at `nxt`, except across a call, where it ends at `i`: a debugger looks a caller frame up at its return
+;; address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
+;; (after a call, a callee-saved one) takes over from the same point.
+(def xa-dwl-step (p eff i nxt a64)
+  (let* ((mask (at p 0))
+         (k (car eff))
+         (m2 (cond
+               ((fx= k 1) (fxand mask (xa-dwl-not (cadr eff) a64)))
+               ((fx= k 2) (if (fx= (fxand mask (xa-dwl-bit (nth 2 eff))) 0)
+                            (fxand mask (xa-dwl-not (xa-dwl-bit (cadr eff)) a64))
+                            (fxor (fxand mask (xa-dwl-not (xa-dwl-bit (cadr eff)) a64)) (xa-dwl-bit (cadr eff)))))
+               ((fx= k 3) (fxand mask (xa-dwl-not (if a64 (xa-dwl-call-mask-a64) (xa-dwl-call-mask)) a64)))
+               ((fx= k 4) 0)
+               (t mask)))
+         (prim (at p 1))
+         (cut (if (fx= k 3) i nxt)))
+    (if (and (fx>= prim 0) (not (fx= (fxand m2 (xa-dwl-bit prim)) 0)))
+      (vec m2 prim (at p 2) (at p 3))
+      (vec m2 (if (fx= m2 0) -1 (xa-dwl-low m2 0)) cut
+           (if (and (fx>= prim 0) (fx< (at p 2) cut)) (cons (list (at p 2) cut prim) (at p 3)) (at p 3))))))
+
+;; Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64).
+(def xa-dwl-not (x a64)
+  (let ((all (if a64 2147483647 65535)))
+    (fxand (fxxor x all) all)))
+
+;; States of all parameters after effect `eff` of the instruction `[i, nxt)`.
+(def xa-dwl-step-all (ps eff i nxt acc a64)
+  (if (null ps) (reverse acc) (xa-dwl-step-all (cdr ps) eff i nxt (cons (xa-dwl-step (car ps) eff i nxt a64) acc) a64)))
+
+;; Ranges of all parameters, closing every open range at `e`; each list ascending.
+(def xa-dwl-close (ps e acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (rs (if (and (fx>= (at p 1) 0) (fx< (at p 2) e)) (cons (list (at p 2) e (at p 1)) (at p 3)) (at p 3))))
+      (xa-dwl-close (cdr ps) e (cons (reverse rs) acc)))))
+
+;; True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+;; that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+(def xa-dwl-call-stub-p (s off fnlen nxt pk tcnt a64)
+  (if (and (fx= (xa-dwc-pk-kind pk) 10) (equal (get tcnt nxt) 1))
+    (let ((ctgt (fx+ nxt (xa-dwc-pk-arg pk))))
+      (if (and (fx>= ctgt 0) (fx< ctgt fnlen) (equal (get tcnt ctgt) 1))
+        (let ((pk1 (if a64 (xa-dwa-decode s (fx+ off ctgt) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off ctgt) (fx+ off fnlen)))))
+          (if (and (not (fx= pk1 0)) (fx= (xa-dwc-pk-kind pk1) 18))
+            (let* ((c2 (fx+ ctgt (xa-dwc-pk-len pk1)))
+                   (pk2 (if a64 (xa-dwa-decode s (fx+ off c2) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off c2) (fx+ off fnlen)))))
+              (and (not (fx= pk2 0))
+                   (fx= (xa-dwc-pk-kind pk2) 9)
+                   (fx= (fx+ (fx+ c2 (xa-dwc-pk-len pk2)) (xa-dwc-pk-arg pk2)) nxt)))
+            nil))
+        nil))
+    nil))
+
+;; True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
+;; whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
+(def xa-dwl-a64-far-trap-p (s off fnlen nxt pk tcnt a64)
+  (if (and a64 (fx= (xa-dwc-pk-kind pk) 10) (fx= (xa-dwc-pk-arg pk) 4)
+           (fx< (fx+ nxt 4) fnlen) (equal (get tcnt (fx+ nxt 4)) 1))
+    (let ((pk1 (xa-dwa-decode s (fx+ off nxt) (fx+ off fnlen))))
+      (and (not (fx= pk1 0))
+           (or (fx= (xa-dwc-pk-kind pk1) 12)
+               (and (fx= (xa-dwc-pk-kind pk1) 9)
+                    (let ((tg (fx+ (fx+ nxt 4) (xa-dwc-pk-arg pk1))))
+                      (or (fx< tg 0) (fx>= tg fnlen)))))))
+    nil))
+
+;; Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+;; `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
+;; widened external trap branch.
+(def xa-dwl-walk (s off fnlen i tcnt skip-p ps a64)
+  (if (or (fx>= i fnlen) (and (not skip-p) (fx> i 0) (has tcnt i)))
+    (xa-dwl-close ps i nil)
+    (let ((pk (if a64 (xa-dwa-decode s (fx+ off i) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off i) (fx+ off fnlen)))))
+      (if (fx= pk 0)
+        (xa-dwl-close ps i nil)
+        (let* ((nxt (fx+ i (xa-dwc-pk-len pk)))
+               (far-p (xa-dwl-a64-far-trap-p s off fnlen nxt pk tcnt a64)))
+          (if far-p
+            (xa-dwl-walk s off fnlen (fx+ nxt 4) tcnt t ps a64)
+            (let* ((stub-p (xa-dwl-call-stub-p s off fnlen nxt pk tcnt a64))
+                   (eff (cond
+                          (stub-p (list 3))
+                          (a64 (xa-dwl-effect-a64 (xa-dwa-word s (fx+ off i))))
+                          (t (xa-dwl-effect s (fx+ off i) (fx+ off nxt)))))
+                   (ps2 (xa-dwl-step-all ps eff i nxt nil a64)))
+              (if (fx= (car eff) 0) (xa-dwl-close ps2 nxt nil) (xa-dwl-walk s off fnlen nxt tcnt stub-p ps2 a64)))))))))
+
+;; Count occurrences of each internal branch target offset in `xs`.
+(def xa-dwl-target-counts (xs m)
+  (if (null xs)
+    m
+    (let* ((k (car xs))
+           (c (get m k)))
+      (xa-dwl-target-counts (cdr xs) (put m k (if (null c) 1 (fx+ c 1)))))))
+
+;; Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
+;; function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
+(def xa-dwl-fn-locs (s off fnlen n a64)
+  (let ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil a64)))
+    (if (not (car dec))
+      nil
+      (xa-dwl-walk s off fnlen 0 (xa-dwl-target-counts (xa-dwc-fn-targets (reverse (cdr dec)) fnlen nil a64) (map))
+        nil (xa-dwl-init 0 n nil a64) a64))))
+
+;; ---------------------------------------------------------------------------
+;; `.debug_loc` and the parameter DIEs
+;; ---------------------------------------------------------------------------
+
+;; DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
+;; rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15.
+(def xa-dwl-dwreg (r a64)
+  (cond
+    (a64 r)
+    ((fx>= r 8) r)
+    (t (nth r (list 0 2 1 3 7 6 4 5)))))
+
+;; Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
+;; (low three bits clear), as a computed value.
+(def xa-dwl-expr (r a64)
+  (xa-dwc-bytes (reverse (list (fx+ 112 (xa-dwl-dwreg r a64)) 0 18 55 26 40 2 0 51 38 159))))
+
+;; Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
+(def xa-dwl-loclist (rs base acc a64)
+  (if (null rs)
+    (xa-dw-join (reverse (cons (xa-dw-join (list (xa-dw-u64 0) (xa-dw-u64 0))) acc)))
+    (let* ((r (car rs))
+           (e (xa-dwl-expr (nth 2 r) a64)))
+      (xa-dwl-loclist (cdr rs) base
+        (cons (xa-dw-join (list (xa-dw-u64 (fx+ base (nth 0 r))) (xa-dw-u64 (fx+ base (nth 1 r))) (xa-dw-u16 (string-length e)) e))
+              acc)
+        a64))))
+
+;; Parameter entries `(name . loclist-offset-or-nil)` of one function, appending its lists to `loc` (reversed byte
+;; strings, `pos` bytes so far); returns `(entries pos . loc)`.
+(def xa-dwl-fn-params (names ranges base pos loc acc a64)
+  (if (null names)
+    (cons (reverse acc) (cons pos loc))
+    (let ((rs (if (pairp ranges) (car ranges) nil)))
+      (if (null rs)
+        (xa-dwl-fn-params (cdr names) (if (pairp ranges) (cdr ranges) nil) base pos loc (cons (cons (car names) nil) acc) a64)
+        (let ((ll (xa-dwl-loclist rs base nil a64)))
+          (xa-dwl-fn-params (cdr names) (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc)
+            (cons (cons (car names) pos) acc) a64))))))
+
+;; Parameter information of the user records `fs` over the image `img` (mapped at `vb`), the function table `funs`
+;; and the type table `ftypes`: `(start->entries . debug-loc-bytes)`.
+(def xa-dwl-cu-params (fs funs ftypes img vb m pos loc a64)
+  (if (null fs)
+    (cons m (xa-dw-join (reverse loc)))
+    (let* ((f (car fs))
+           (names (if (and (at f 3) (fx= (at f 6) 0) (not (xa-dwl-f64-fn-p (at f 2) ftypes)))
+                    (xa-dwl-params (xa-sb-get-val (at f 2) funs))
+                    nil)))
+      (if (null names)
+        (xa-dwl-cu-params (cdr fs) funs ftypes img vb m pos loc a64)
+        (let* ((rngs (xa-dwl-fn-locs img (fx- (at f 0) vb) (fx- (at f 1) (at f 0)) (length names) a64))
+               (r (xa-dwl-fn-params names rngs (at f 0) pos loc nil a64)))
+          (xa-dwl-cu-params (cdr fs) funs ftypes img vb (put m (at f 0) (car r)) (cadr r) (cddr r) a64))))))

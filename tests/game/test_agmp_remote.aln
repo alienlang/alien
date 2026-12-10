@@ -1,0 +1,45 @@
+;;; tests/game/test_agmp_remote.aln -- Pure (--caps none --strict-types) verification of
+;;; AGMP1 Ed25519 signed live-mutation stream framing, replay rejection, session-id binding, and tamper detection.
+
+(import result :as r)
+(import crypto :as cr)
+(import game.agmp_remote :as grem)
+
+(def main () -> i64
+  (let* ((seed "0123456789abcdef0123456789abcdef")
+         (pub (match (cr/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+         (sid 987654321012345)
+         (st0 (grem/make-agmp1state "saucer_breaker" sid 0 pub))
+         (src "(set-param 0 420.0)")
+         (sig1 (grem/agmp1-sign-frame seed "saucer_breaker" sid 1 src)))
+    ;; 1. Valid seq=1 frame must accept and advance last-seq to 1
+    (match (grem/agmp1-verify-frame st0 "saucer_breaker" sid 1 src sig1)
+      ((r/Err _) 1)
+      ((r/Ok st1)
+       (if (not (fx= (grem/agmp1state-last-seq st1) 1))
+         2
+         ;; 2. Replaying seq=1 must fail
+         (match (grem/agmp1-verify-frame st1 "saucer_breaker" sid 1 src sig1)
+           ((r/Ok _) 3)
+           ((r/Err _)
+            ;; 3. Wrong session_id must fail
+            (let ((sig-ws (grem/agmp1-sign-frame seed "saucer_breaker" (fx+ sid 1) 2 src)))
+              (match (grem/agmp1-verify-frame st1 "saucer_breaker" (fx+ sid 1) 2 src sig-ws)
+                ((r/Ok _) 4)
+                ((r/Err _)
+                 ;; 4. Wrong game_id must fail
+                 (let ((sig-wg (grem/agmp1-sign-frame seed "nebula_drop" sid 2 src)))
+                   (match (grem/agmp1-verify-frame st1 "nebula_drop" sid 2 src sig-wg)
+                     ((r/Ok _) 5)
+                     ((r/Err _)
+                      ;; 5. Tampered source with valid sig1 must fail with corrupt (-7)
+                      (match (grem/agmp1-verify-frame st1 "saucer_breaker" sid 2 "(set-param 0 999.0)" sig1)
+                        ((r/Ok _) 6)
+                        ((r/Err rc)
+                         (if (not (fx= rc -7))
+                           7
+                           ;; 6. Valid seq=2 frame must accept!
+                           (let ((sig2 (grem/agmp1-sign-frame seed "saucer_breaker" sid 2 "(set-param 1 130.0)")))
+                             (match (grem/agmp1-verify-frame st1 "saucer_breaker" sid 2 "(set-param 1 130.0)" sig2)
+                               ((r/Err _) 8)
+                               ((r/Ok st2) (if (fx= (grem/agmp1state-last-seq st2) 2) 0 9))))))))))))))))))))

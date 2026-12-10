@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R41 Mission 1: generic ADT holding (pid A) in a variant is invariant in A and rejects widening.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(data (Chan A) (Open (p (pid A))) (Closed))
+
+(def bad ((c (Chan (fn (i64) i64 !pure))) (r (Router !io))) -> i64 !actors
+  (let (((c2 (Chan (fn (i64) i64 !io))) c))
+    (match c2
+      ((Open p) (send p (Router-h r)) 0)
+      (Closed 0))))
+
+(def main () -> i64 0)

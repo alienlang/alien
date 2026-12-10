@@ -1,0 +1,219 @@
+#!/usr/bin/env alien-run
+;; Alien arm of bench/tsdb: Gorilla compress (tsdb_gorilla), decompress + range aggregate, and the label
+;; query + rate + 1-minute rollup over an tsdb store. Each kernel runs reps times and the best time is
+;; printed, or it runs once and writes the canonical output to verify-out for the SHA-256 check.
+;; Usage: driver.aln <compress|decompress|query|query-par> <dir> <reps> [verify-out]
+;;        (or a binary built from it: <bin> --call xa-cli-main -- <same arguments>)
+(import tsdb :as db)
+(import tsdb_gorilla :as g)
+(import tsdb_index :as ix)
+(import tsdb_query :as q)
+(import result :as r)
+
+;; Appends the k low hex digits of x, most significant first.
+(def- hex-digits ((x i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx= k 0) sb
+    (hex-digits x (fx- k 1) (strbuf-push-byte! sb (byte "0123456789abcdef" (fxand (fxshr x (fxshl (fx- k 1) 2)) 15))))))
+
+;; The IEEE-754 bits of x as 16 hex digits, or "nan" for any NaN.
+(def- hex-f64 ((tab str) (x f64)) -> str
+  (if (not (f64= x x)) "nan"
+    (bind ((h i64) (l i64) (k i64)) (g/f64-split tab x 1074)
+      (strbuf-to-str (hex-digits l 8 (hex-digits h 8 (strbuf-new 16)))))))
+
+;; The whitespace-separated fields of s.
+(def- fields ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((let ((c (byte s i))) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)))
+     (fields s (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (fields s (fx+ i 1) start acc))))
+
+;; Field i of fs as an exact integer.
+(def- field-int ((fs (list str)) (i i64)) -> int
+  (int (nth i fs)))
+
+;; The timestamp column of 16-byte (i64 ts, u64 bits) records.
+(def- ts-col ((raw str) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v
+    (ts-col raw (fx+ i 1) n (i64-vec-set v i (let ((x (bytes-i64-at raw (fxshl i 4)))) (if (fixnump x) x 0))))))
+
+;; The value-bit column of 16-byte records.
+(def- bits-col ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((o (fxshl i 4)))
+      (bits-col raw (fx+ i 1) n (strbuf-push-u32! (strbuf-push-u32! sb (bytes-u32-at raw (fx+ o 8))) (bytes-u32-at raw (fx+ o 12)))))))
+
+;; Writes the verification output or prints the kernel time.
+(def- report ((verify str) (out str) (stats str) (best i64)) -> i64 (!io !fs)
+  (if (fx> (len verify) 0)
+    (progn (write-file verify out) 0)
+    (progn (print (cat stats "kernel_ns=" (str best))) 0)))
+
+;; ---------------------------------------------------------------------------
+;; compress
+;; ---------------------------------------------------------------------------
+
+;; Runs the encoder k times: (values best-ns chunk).
+(def- rep-compress ((ts i64-vec) (bits str) (k i64) (best i64) (out str)) -> (values i64 str) !io
+  (if (fx= k 0) (values best out)
+    (let* ((t0 (sys-time-ns))
+           (c (match (g/gorilla-encode-bits ts bits (g/default-limits)) ((r/Ok c) c) ((r/Err e) e)))
+           (dt (fx- (sys-time-ns) t0)))
+      (rep-compress ts bits (fx- k 1) (if (fx< dt best) dt best) c))))
+
+;; Workload compress: 1,000,000 samples from samples.bin into one Gorilla chunk.
+(def- run-compress ((dir str) (reps i64) (verify str)) -> i64 (!io !fs-ro !fs)
+  (let* ((raw (read-file (cat dir "/samples.bin"))) (n (fxshr (len raw) 4))
+         (ts (ts-col raw 0 n (i64-vec-make n 0))) (bits (bits-col raw 0 n (strbuf-new (fx* n 8)))))
+    (bind ((best i64) (chunk str)) (rep-compress ts bits reps 1000000000000 "")
+      (report verify chunk (cat "n=" (str n) " bytes=" (str (len chunk)) " ") best))))
+
+;; ---------------------------------------------------------------------------
+;; decompress + range aggregate
+;; ---------------------------------------------------------------------------
+
+;; Decodes the chunk and aggregates count/sum/min/max over [lo, hi] as the canonical line.
+(def- decompress-once ((tab str) (chunk str) (lo int) (hi int)) -> str
+  (match (g/gorilla-decode chunk (g/default-limits))
+    ((r/Err e) (cat "error " e))
+    ((r/Ok sm)
+     (bind ((cnt i64) (sum f64) (mn f64) (mx f64)) (q/range-summary sm lo hi)
+       (cat "n=" (str (q/samples-len sm)) " count=" (str cnt) " sum=" (hex-f64 tab sum) " min=" (hex-f64 tab mn)
+            " max=" (hex-f64 tab mx) "\n")))))
+
+;; Runs the decompress kernel k times: (values best-ns line).
+(def- rep-decompress ((tab str) (chunk str) (lo int) (hi int) (k i64) (best i64) (out str)) -> (values i64 str) !io
+  (if (fx= k 0) (values best out)
+    (let* ((t0 (sys-time-ns)) (line (decompress-once tab chunk lo hi)) (dt (fx- (sys-time-ns) t0)))
+      (rep-decompress tab chunk lo hi (fx- k 1) (if (fx< dt best) dt best) line))))
+
+;; Workload decompress: chunk.bin decoded and aggregated over the range in range.txt.
+(def- run-decompress ((dir str) (reps i64) (verify str)) -> i64 (!io !fs-ro !fs)
+  (let* ((chunk (read-file (cat dir "/chunk.bin"))) (rg (fields (read-file (cat dir "/range.txt")) 0 0 nil)))
+    (bind ((best i64) (line str)) (rep-decompress (g/pow-table) chunk (field-int rg 0) (field-int rg 1) reps 1000000000000 "")
+      (report verify line (if (fx> (len line) 0) (cat (sub line 0 (fx- (len line) 1)) " ") line) best))))
+
+;; ---------------------------------------------------------------------------
+;; label query + rate + 1-minute rollup
+;; ---------------------------------------------------------------------------
+
+;; Word-wise FNV-1a step over one 32-bit word.
+(def- fnv ((h i64) (w i64)) -> i64
+  (fxand (fx* (fxxor h (fxand w 4294967295)) 16777619) 4294967295))
+
+;; FNV-1a step over the bits of x (lo word, then hi; any NaN hashes as the canonical NaN): (values h2 hint2),
+;; the exponent hint speeding up the bit split of similar consecutive values.
+(def- fnv-f ((tab str) (h i64) (x f64) (hint i64)) -> (values i64 i64)
+  (bind ((hi i64) (lo i64) (k i64)) (g/f64-split tab x hint)
+    (values (fnv (fnv h lo) hi) k)))
+
+;; The low 32 bits of an exact integer timestamp.
+(def- low32 ((x int)) -> i64
+  (let ((m (mod x 4294967296))) (if (fixnump m) m 0)))
+
+;; Hashes the rate points of rs from i.
+(def- hash-rates ((tab str) (rs g/Samples) (i i64) (h i64) (hint i64)) -> i64
+  (if (fx>= i (q/samples-len rs)) h
+    (bind ((h2 i64) (k i64)) (fnv-f tab (fnv h (low32 (i64-vec-ref (g/samples-ts rs) i))) (f64-vec-ref (g/samples-vals rs) i) hint)
+      (hash-rates tab rs (fx+ i 1) h2 k))))
+
+;; Hashes the buckets (start, count, avg, max) from lane i.
+(def- hash-buckets ((tab str) (bs (list (pair int (pair i64 i64)))) (avg f64-vec) (mx f64-vec) (i i64) (h i64) (hint i64)) -> i64
+  (if (null bs) h
+    (let* ((b (car bs)) (cnt (fx- (cdr (cdr b)) (car (cdr b)))))
+      (bind ((h1 i64) (k1 i64)) (fnv-f tab (fnv (fnv h (low32 (car b))) cnt) (f64-vec-ref avg i) hint)
+        (bind ((h2 i64) (k2 i64)) (fnv-f tab h1 (f64-vec-ref mx i) k1)
+          (hash-buckets tab (cdr bs) avg mx (fx+ i 1) h2 k2))))))
+
+;; Query parameters: evaluation range, step, rate window, rollup bucket, env and host prefix.
+(struct Qp (start int) (end int) (step int) (win int) (bucket int) (env str) (hostp str))
+
+;; One series' output line ("S host rates buckets hash") with its rate-point and bucket counts.
+(struct Line (text str) (nr i64) (nb i64))
+
+;; The rate at every step and the 1-minute rollup (avg and max) of one series, folded into its line.
+(def- series-line ((tab str) (d db/SeriesData) (p Qp)) -> Line
+  (let* ((sm (db/seriesdata-samples d))
+         (rs (match (q/eval-steps sm (qp-start p) (qp-end p) (qp-step p) (qp-win p) 0)
+               ((r/Ok x) x)
+               ((r/Err e) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))))
+         (bs (q/bucket-bounds sm (qp-bucket p)))
+         (h (hash-buckets tab bs (q/bucket-values sm bs 0) (q/bucket-values sm bs 2) 0 (hash-rates tab rs 0 2166136261 1074) 1074))
+         (nr (q/samples-len rs)) (nb (length bs))
+         (host (ix/labels-get (db/seriesdata-labels d) "host")))
+    (make-line (strbuf-to-str (strbuf-push-byte! (hex-digits h 8 (strbuf-push-str! (strbuf-new 64) (cat "S " host " " (str nr) " " (str nb) " "))) 10))
+               nr nb)))
+
+;; Appends every series line, then the totals line.
+(def- query-lines ((ls (list Line)) (sb !strbuf) (ns i64) (nr i64) (nb i64)) -> str
+  (if (null ls) (strbuf-to-str (strbuf-push-str! sb (cat "T " (str ns) " " (str nr) " " (str nb) "\n")))
+    (let ((l (car ls)))
+      (query-lines (cdr ls) (strbuf-push-str! sb (line-text l)) (fx+ ns 1) (fx+ nr (line-nr l)) (fx+ nb (line-nb l))))))
+
+;; One query: select, then read [start - win, end] of each series (chunk-pruned) and compute its rates and
+;; rollup inside one tsdb-scan, so the store's pmap-vec fan-out (query-par) covers the analytics too.
+(def- query-once ((d db/Tsdb) (p Qp)) -> str
+  (match (ix/parse-selector (cat "http_requests_total{env=\"" (qp-env p) "\",host=~\"" (qp-hostp p) ".*\"}"))
+    ((r/Err e) (cat "error " e))
+    ((r/Ok ms)
+     (let ((tab (g/pow-table)))
+       (match (db/tsdb-scan d ms (- (qp-start p) (qp-win p)) (qp-end p) (lambda ((x db/SeriesData)) -> Line (series-line tab x p)))
+         ((r/Err e) (cat "error " e))
+         ((r/Ok ls) (query-lines ls (strbuf-new 65536) 0 0 0)))))))
+
+;; Runs the query kernel k times: (values best-ns output).
+(def- rep-query ((d db/Tsdb) (p Qp) (k i64) (best i64) (out str)) -> (values i64 str) !io
+  (if (fx= k 0) (values best out)
+    (let* ((t0 (sys-time-ns)) (o (query-once d p)) (dt (fx- (sys-time-ns) t0)))
+      (rep-query d p (fx- k 1) (if (fx< dt best) dt best) o))))
+
+;; A length-prefixed string at p: (values text next-p).
+(def- rd-str ((s str) (p i64)) -> (values str i64)
+  (let ((n (bytes-u32-at s p))) (values (sub s (fx+ p 4) (fx+ (fx+ p 4) n)) (fx+ (fx+ p 4) n))))
+
+;; Reads n labels at p as raw pairs: (values pairs next-p).
+(def- rd-labels ((s str) (p i64) (n i64) (acc (list (pair str str)))) -> (values (list (pair str str)) i64)
+  (if (fx= n 0) (values acc p)
+    (bind ((nm str) (p1 i64)) (rd-str s p)
+      (bind ((v str) (p2 i64)) (rd-str s p1)
+        (rd-labels s p2 (fx- n 1) (cons (cons nm v) acc))))))
+
+;; Loads series i..n-1 of series.bin into the store (decoding each chunk and bulk-ingesting its raw bits).
+(def- load-series ((s str) (p i64) (i i64) (n i64) (d db/Tsdb)) -> db/Tsdb
+  (if (fx>= i n) d
+    (bind ((metric str) (p1 i64)) (rd-str s p)
+      (bind ((ps (list (pair str str))) (p2 i64)) (rd-labels s (fx+ p1 4) (bytes-u32-at s p1) nil)
+        (bind ((chunk str) (p3 i64)) (rd-str s p2)
+          (let ((d2 (match (g/gorilla-decode-bits chunk (g/default-limits))
+                      ((r/Err e) d)
+                      ((r/Ok bs) (match (db/tsdb-ingest-bits d (cons (cons "__name__" metric) ps) (g/bitsamples-ts bs) (g/bitsamples-bits bs))
+                                   ((r/Ok x) x) ((r/Err e) d))))))
+            (load-series s p3 (fx+ i 1) n d2)))))))
+
+;; Workload query (par: fan out across series with pmap-vec).
+(def- run-query ((dir str) (reps i64) (verify str) (par bool)) -> i64 (!io !fs-ro !fs)
+  (let* ((s (read-file (cat dir "/series.bin")))
+         (o (db/default-options))
+         (o2 (db/make-tsdboptions (db/tsdboptions-chunk-samples o) (db/tsdboptions-chunk-span o) (db/tsdboptions-limits o) (if par 1 0)))
+         (d (load-series s 4 0 (bytes-u32-at s 0) (db/tsdb-new-with o2)))
+         (fs (fields (read-file (cat dir "/query.txt")) 0 0 nil))
+         (p (make-qp (field-int fs 0) (field-int fs 1) (field-int fs 2) (field-int fs 3) (field-int fs 4) (nth 5 fs) (nth 6 fs))))
+    (bind ((best i64) (out str)) (rep-query d p reps 1000000000000 "")
+      (report verify out (cat "bytes=" (str (len out)) " ") best))))
+
+;; The arguments after "--" (a binary run with --call), or nil.
+(def- after-dashes ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dashes (cdr xs)))))
+
+;; Dispatches the workload named by the first argument.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (let ((a (after-dashes (sys-argv)))) (if (null a) (cdr (sys-argv)) a))) (w (car args)) (dir (cadr args))
+         (reps (let ((k (int (nth 2 args)))) (if (and (fixnump k) (fx> k 0)) k 1)))
+         (verify (if (fx> (length args) 3) (nth 3 args) "")))
+    (cond
+      ((equal w "compress") (run-compress dir reps verify))
+      ((equal w "decompress") (run-decompress dir reps verify))
+      ((equal w "query") (run-query dir reps verify nil))
+      ((equal w "query-par") (run-query dir reps verify t))
+      (t (progn (print-err (cat "unknown workload: " w)) 2)))))

@@ -1,0 +1,181 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w3b_leaf_collapse_test.aln -- W3B regression: 2-hop pure DAG + pure
+;;; direct-tailcall inlining lets a tailcall wrapper AND a 2-hop pure chain collapse into a
+;;; single #267 TC-free export-c leaf on x86-64 --lib builds.
+;;;
+;;; Audits 3 invariants on one synthesized module:
+;;;   T1  `tc_wrap` (one-line pure direct tailcall into a pure leaf) is a #267 TC-free leaf
+;;;       and the AIR-L body has no residual `(tailcall (sym ...)` into its callee.
+;;;   T2  `chain_a` (A -> B -> C 2-hop pure switch-DAG) is a #267 TC-free leaf and the
+;;;       AIR-L body has no residual `(call (sym chain-b))` / `(call (sym chain-c))`.
+;;;   T3  Negative test: `guarded_wrap` (1-ret `-> str`) tailcalling `bad-leaf -> any`
+;;;       carries a `ret-guard` attr that MUST NOT be dropped; runtime traps on k=0.
+;;;   T4  Mutual tail recursion (100k steps) completes in O(1) stack.
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/w3b_leaf_collapse_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+(def- w3b-check ((name str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "[FAIL] " name))))
+
+(def- w3b-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Synthesized module exercising T1/T2/T3 invariants in one build.
+;;   leaf-fn / chain-c / chain-b: pure arithmetic / switch leaves (all i64 -> i64).
+;;   tc-wrap: single-block (tailcall leaf-fn ...) -> T1.
+;;   tc-multi: multi-block (tailcall chain-c ...) -> T1b.
+;;   chain-a: calls chain-b which calls chain-c (2-hop)                 -> T2.
+(def- w3b-source () -> str
+  (cat
+    "(def- leaf-fn ((x i64) (y i64)) -> i64 (fx+ (fx* x 3) (fx* y 5)))\n"
+    "(def- tc-wrap ((x i64) (y i64)) -> i64 (leaf-fn x y))\n"
+    "(def- chain-c ((n i64)) -> i64\n"
+    "  (cond ((fx= n 0) 10) ((fx= n 1) 20) ((fx= n 2) 30)\n"
+    "        ((fx= n 3) 40) ((fx= n 4) 50) ((fx= n 5) 60)\n"
+    "        ((fx= n 6) 70) ((fx= n 7) 80) ((fx= n 8) 90)\n"
+    "        (t 0)))\n"
+    "(def- chain-b ((n i64) (k i64)) -> i64 (fx+ k (chain-c n)))\n"
+    "(def- chain-a ((n i64) (m i64)) -> i64 (fx+ n (chain-b m 1)))\n"
+    "(def- tc-multi ((n i64)) -> i64 (chain-c n))\n"
+    "(export-c \"tc_wrap\"  tc-wrap  ((x i64) (y i64)) -> i64)\n"
+    "(export-c \"tc_multi\" tc-multi ((n i64)) -> i64)\n"
+    "(export-c \"chain_a\"  chain-a  ((n i64) (m i64)) -> i64)\n"))
+
+;; Report whether `sym`'s objdump body reaches `ret` before calling `rt_lib_enter`.
+(def- w3b-leaf-prefix-ok-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
+  (cond
+    ((or (null rows) (fx<= fuel 0)) nil)
+    (in (cond
+          ((s/contains (car rows) "<rt_lib_enter>") nil)
+          ((or (s/contains (car rows) " ret ") (s/contains (car rows) " retq")
+               (s/ends-with (s/trim (car rows)) "ret")
+               (s/ends-with (s/trim (car rows)) "retq")) t)
+          (t (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))))
+    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
+     (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))
+    (t (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) nil))))
+
+;; True when `sym`'s body in objdump -d output contains no `call <needle>`; nil when `sym` never appears, so a renamed
+;; or missing symbol cannot pass vacuously.
+(def- w3b-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
+  (cond
+    ((null rows) in)
+    (in (cond
+          ((s/blank-p (car rows)) t)
+          ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)
+          (t (w3b-no-call-needle-p (cdr rows) sym needle t))))
+    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
+     (w3b-no-call-needle-p (cdr rows) sym needle t))
+    (t (w3b-no-call-needle-p (cdr rows) sym needle nil))))
+
+(def- w3b-strip-exports ((text str)) -> str
+  (s/join-nonempty (w3b-filter-lines (s/split-lines text) nil) "\n"))
+
+(def- w3b-filter-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (s/trim (car lines)) "(export-c")
+     (w3b-filter-lines (cdr lines) acc))
+    (t (w3b-filter-lines (cdr lines) (cons (car lines) acc)))))
+
+(def- w3b-airl-has-call-p ((airl str) (nm str)) -> bool
+  (s/contains airl (cat "(call (sym " nm ")")))
+
+(def- w3b-airl-has-tailcall-p ((airl str) (nm str)) -> bool
+  (s/contains airl (cat "(tailcall (sym " nm ")")))
+
+;; Negative-T3 source (true 1-return MergeRev HIGH-1): `bad-leaf -> any` (1-ret multi-block pure val)
+;; tailcalled by `guarded-wrap -> str` (1-ret val with `ret-guard`), so `(null (xa-air-term-attrs term))`
+;; is the SOLE guard blocking devirt. Must trap at runtime on k=0 and return "ok" on k=1.
+(def- w3b-neg-source () -> str
+  (cat
+    "(def- bad-leaf ((k i64)) -> any (if (fx= k 0) 42 \"ok\"))\n"
+    "(def- guarded-wrap ((k i64)) -> str (bad-leaf k))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (guarded-wrap 1))\n"
+    "  (print (guarded-wrap 0))\n"
+    "  0)\n"))
+
+;; Deep self- and mutual-tail-recursion check (T4): verifies TCO is never broken by multi-block tc-devirt.
+(def- w3b-tco-source () -> str
+  (cat
+    "(def- even-loop ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (odd-loop (fx- n 1) (fx+ acc 1))))\n"
+    "(def- odd-loop ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (even-loop (fx- n 1) (fx+ acc 2))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (str (even-loop 100000 0)))\n"
+    "  0)\n"))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-build (sh/getenv "BUILD"))
+         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (dir (sh/mktemp-dir "w3b-leaf-collapse"))
+         (src (cat dir "/w3b.aln"))
+         (obj (cat dir "/w3b.o"))
+         (airl-src (cat dir "/w3b_airl.aln"))
+         (airl (cat dir "/w3b.l"))
+         (neg-src (cat dir "/w3b_neg.aln")))
+    (w3b-check "native alien binary present" (sh/file-p alien))
+    (write-file src (w3b-source))
+    (w3b-run (list alien "-O2" "--lib" "--out-obj" obj "--file" src))
+    (w3b-check "ELF .o emitted" (sh/file-p obj))
+    (let* ((od (sh/which "objdump"))
+           (rows (if (null od) nil (s/split-lines (w3b-run (list od "-d" obj))))))
+      (if (null rows)
+        (print "[SKIP] objdump not found")
+        (progn
+          (w3b-check "T1 tc_wrap hits #267 TC-free leaf fast path"
+            (w3b-leaf-prefix-ok-p rows "tc_wrap" 100000 nil))
+          (w3b-check "T1 tc_wrap body contains no `call <leaf-fn>`"
+            (w3b-no-call-needle-p rows "tc_wrap" "<leaf-fn>" nil))
+          (w3b-check "T1b tc_multi (multi-block pure tailcall) hits #267 TC-free leaf fast path"
+            (w3b-leaf-prefix-ok-p rows "tc_multi" 100000 nil))
+          (w3b-check "T1b tc_multi body contains no `call <chain-c>`"
+            (w3b-no-call-needle-p rows "tc_multi" "<chain-c>" nil))
+          (w3b-check "T2 chain_a hits #267 TC-free leaf fast path (2-hop collapse)"
+            (w3b-leaf-prefix-ok-p rows "chain_a" 100000 nil))
+          (w3b-check "T2 chain_a body contains no `call <chain-b>`"
+            (w3b-no-call-needle-p rows "chain_a" "<chain-b>" nil))
+          (w3b-check "T2 chain_a body contains no `call <chain-c>` (B->C hop folded in)"
+            (w3b-no-call-needle-p rows "chain_a" "<chain-c>" nil)))))
+    ;; AIR-L: same module (no export-c) to audit the inliner / tc-devirt output directly.
+    (write-file airl-src
+      (cat (w3b-strip-exports (w3b-source))
+        "(def xa-cli-main () -> i64 !io (print (str (fx+ (tc-wrap 3 4) (fx+ (tc-multi 5) (chain-a 1 2))))) 0)\n"))
+    (w3b-run (list alien "-O2" "--emit-air-l" "--out" airl "--file" airl-src))
+    (let ((text (read-file airl)))
+      (w3b-check "AIR-L: tc-wrap has no `(call (sym leaf-fn))` (pure tailcall devirted+inlined)"
+        (not (w3b-airl-has-call-p text "leaf-fn")))
+      (w3b-check "AIR-L: tc-wrap has no `(tailcall (sym leaf-fn))` (pure devirted)"
+        (not (w3b-airl-has-tailcall-p text "leaf-fn")))
+      (w3b-check "AIR-L: chain-a has no `(call (sym chain-b))` (2-hop inlined)"
+        (not (w3b-airl-has-call-p text "chain-b")))
+      (w3b-check "AIR-L: chain-a has no `(call (sym chain-c))` (2-hop inlined)"
+        (not (w3b-airl-has-call-p text "chain-c"))))
+    ;; T3: true 1-return MergeRev HIGH-1 soundness check: must keep ret-guard & trap at runtime!
+    (write-file neg-src (w3b-neg-source))
+    (let ((neg-bin (cat dir "/w3b_neg_bin"))
+          (tco-src (cat dir "/w3b_tco.aln"))
+          (tco-bin (cat dir "/w3b_tco_bin")))
+      (w3b-run (list alien "-O2" "--out-elf" neg-bin "--file" neg-src))
+      (let ((nr (sys-exec (list neg-bin) "")))
+        (w3b-check "T3 (MergeRev HIGH-1) 1-ret guarded-wrap prints ok then traps with nonzero rc"
+          (and (not (fx= (at nr 0) 0)) (s/contains (at nr 1) "ok"))))
+      ;; T4: 100,000-step mutual tail recursion must stay O(1) stack!
+      (write-file tco-src (w3b-tco-source))
+      (w3b-run (list alien "-O2" "--out-elf" tco-bin "--file" tco-src))
+      (let ((tr (w3b-run (list tco-bin))))
+        (w3b-check "T4 mutual tail recursion 100k steps completes O(1) stack (=150000)"
+          (equal (s/trim tr) "150000"))))
+    (sh/rm-rf dir)
+    (print "=== W3B 2-hop pure DAG + pure tailcall leaf collapse checks complete ===")
+    0))

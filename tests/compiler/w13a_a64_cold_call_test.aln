@@ -1,0 +1,529 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/w13a_a64_cold_call_test.aln -- Wave 13 track A gate: AArch64 cold-path safepoint calls.
+;;; 1. Compiler selftests: `xa-be-a64-w13a-csp-selftest` (MIR conversion of safepoint calls in cold blocks, the nogc,
+;;;    `call.clo`, NHR-demoted, hot-block and handler negatives, the emitted save/reload/scrub and the producer's
+;;;    `csp-v1` evidence) and the `csp-a64` group of `xa-air-ra-bench-suite` (counted save plans, post-RA checker
+;;;    negatives for `call.clo`, a missing safepoint bit, clobbers and an uncounted frame).
+;;; 2. A corpus of cold-call kernels (`val` and raw values live across cold `call.rt` slow paths with bignum growth and
+;;;    a forced-GC 64 KiB nursery, a loop-exit call, an `f64` loop over a cold slow path, `call.clo` and multi-value
+;;;    slow paths, `trap user` and the divide traps) runs under `qemu-aarch64` at `-O1`, `-O2` and GC64K with the
+;;;    x86-64 output (values and errors) as the reference ([SKIP] without qemu-aarch64).
+;;; 3. `alien-ir-verify --arch aarch64 --file` accepts every kernel at `-O1` and `-O2` (mandatory `-v2` evidence).
+;;; 4. The `-v2` dump binds at least one `val` cold-safepoint site, and forged evidence (a deleted site, a `raw` class
+;;;    for a GC slot, a flipped safepoint bit, an AIR call relabeled as a backend call, an imap naming another
+;;;    function, a `-v1` root without `--legacy-dump`) is rejected under `--strict-binding`.
+;;; Usage: [COMPILER=...] [ALIEN=...] [IRV=...] ./tests/compiler/w13a_a64_cold_call_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Directory and file name joined.
+(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Prints one PASS/FAIL line and returns its failure count.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 600 "..."))))
+  (if ok 0 1))
+
+;; A qemu-aarch64 binary on PATH or in the user bin directories, or "".
+(def- find-qemu () -> str !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                          (cat "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; "
+                               "for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do "
+                               "if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done"))
+            "")))
+    (s/trim (vec-ref r 1))))
+
+;; Kernel sources `(name . text)`; each prints its results and the last one ends in a runtime error.
+(def- kernels () -> list
+  (list
+    (cons "cold_vals"
+      (cat "(def build (n i acc) (if (>= i n) acc (build n (+ i 1) (cons (cat \"s\" (str i)) acc))))\n"
+           "(def walk (xs k acc big)\n"
+           "  (if (null xs) (list acc big k)\n"
+           "    (let* ((s (car xs)) (b2 (+ big (* big 3))) (k2 (+ k (len s))))\n"
+           "      (walk (cdr xs) k2 (+ acc (len s)) (if (> b2 100000000000000000000000000000) 7 b2)))))\n"
+           "(def sum-loop (v n i acc) (if (>= i n) acc (sum-loop v n (+ i 1) (+ acc (vec-ref v i)))))\n"
+           "(def main () !io\n"
+           "  (let* ((xs (build 4000 0 nil)) (v (vec 1 2 3 4 5 6 7 8 9 10)))\n"
+           "    (print (walk xs 0 0 4611686018427387000))\n"
+           "    (print (sum-loop v 10 0 4611686018427387900))\n"
+           "    (print (len (car xs))) 0))\n(main)\n"))
+    (cons "loop_exit"
+      (cat "(def- helper ((x i64)) -> i64 (fx+ (fx* x 3) 1))\n"
+           "(def- lx ((i i64) (n i64) (acc i64) (k i64)) -> i64\n"
+           "  (if (fx< i n) (lx (fx+ i 1) n (fx+ acc (fx* i i)) (fxxor k i)) (fx+ (helper acc) k)))\n"
+           "(def- fsum (v n i (acc f64)) (if (>= i n) acc (fsum v n (+ i 1) (+ acc (* 1.5 (vec-ref v i))))))\n"
+           "(def main () !io (print (lx 0 100000 0 0)) (print (fsum (vec 1.0 2.0 3.5 4.0) 4 0 0.25)) 0)\n(main)\n"))
+    (cons "clo_mv"
+      (cat "(def pick (f x y) (if (> x 1000000) (f x y) (+ x y)))\n"
+           "(def two (a b) (values (+ a b) (- a b)))\n"
+           "(def use2 (a b) (bind (p q) (two a b) (+ (* p 2) q)))\n"
+           "(def main () !io\n"
+           "  (print (pick (lambda (a b) (* a b)) 4611686018427387000 3))\n"
+           "  (print (pick (lambda (a b) (* a b)) 5 3))\n"
+           "  (print (use2 4611686018427387900 7)) 0)\n(main)\n"))
+    (cons "traps"
+      (cat "(def d (a b) (fx/ a b))\n(def m (a b) (fxmod a b))\n"
+           "(def g (x y) (if (fx> x 0) x (error \"bad\" x y)))\n"
+           "(def main () !io (print (d 7 2)) (print (m -7 3)) (print (g 5 6)) (print (g 0 9)) 0)\n(main)\n"))))
+
+;; `(rc . stdout)` of running executable `exe` (through `qemu` when non-empty).
+(def- run-exe ((qemu str) (exe str)) -> any !exec
+  (let ((r (sh/exec-cmd (if (fx= (len qemu) 0) (list exe) (list qemu exe)) "")))
+    (cons (vec-ref r 0) (vec-ref r 1))))
+
+;; Builds `src` with the extra flags `flags` into `exe`; true on success.
+(def- build-exe ((alien str) (flags list) (src str) (exe str)) -> bool !exec
+  (fx= (vec-ref (sh/exec-cmd (append (list alien) (append flags (list "--bin" exe "--file" src))) "") 0) 0))
+
+;; Failures of the AArch64 builds of kernel `k` (source `src`) with each flag set of `fls` against `ref` under qemu.
+(def- run-flag-sets ((alien str) (qemu str) (work str) (k any) (src str) (ref any) (fls list) (i i64) (acc i64)) -> i64
+  (!io !exec !fs)
+  (if (null fls)
+    acc
+    (let* ((fl (car fls))
+           (ae (join-path work (cat (car k) (cat "_a64_" (str i)))))
+           (got (if (build-exe alien (append (list "--target" "aarch64-linux") fl) src ae) (run-exe qemu ae)
+                  (cons -2 "build failed")))
+           (f (ck (and (equal got ref) (fx>= (car ref) 0))
+                (cat (car k) (cat " aarch64 " (cat (format-sexp fl) " == x86-64 (values and exit status)")))
+                (cat "x86-64 " (cat (format-sexp ref) (cat " aarch64 " (format-sexp got)))))))
+      (run-flag-sets alien qemu work k src ref (cdr fls) (fx+ i 1) (fx+ acc f)))))
+
+;; Check 2 for one kernel: x86-64 reference vs AArch64 -O1, -O2 and GC64K under qemu.
+(def- check-kernel-run ((alien str) (qemu str) (work str) (k any)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work (cat (car k) ".aln")))
+         (_w (write-file src (cdr k)))
+         (xe (join-path work (cat (car k) "_x64")))
+         (ref (if (build-exe alien nil src xe) (run-exe "" xe) (cons -1 "build failed"))))
+    (if (fx= (len qemu) 0)
+      (progn (print (cat "[SKIP] AArch64 qemu runs of " (cat (car k) ": qemu-aarch64 not found"))) 0)
+      (run-flag-sets alien qemu work k src ref
+        (list nil (list "-O2") (list "--gc-size" "65536") (list "-O2" "--gc-size" "65536")) 0 0))))
+
+;; Checks 2 and 3 over the kernels `ks`.
+(def- check-kernels ((alien str) (comp str) (irv str) (qemu str) (work str) (ks list) (acc i64)) -> i64 (!io !exec !fs)
+  (if (null ks)
+    acc
+    (let* ((f1 (check-kernel-run alien qemu work (car ks)))
+           (f2 (check-kernel-irv irv comp work (car ks))))
+      (check-kernels alien comp irv qemu work (cdr ks) (fx+ acc (fx+ f1 f2))))))
+
+;; Check 3 for one kernel: alien-ir-verify --arch aarch64 --file (-O1 and -O2).
+(def- check-kernel-irv ((irv str) (comp str) (work str) (k any)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list irv "--arch" "aarch64" "--compiler" comp "--file" (join-path work (cat (car k) ".aln"))) "")))
+    (ck (and (fx= (vec-ref r 0) 0) (s/contains (vec-ref r 1) "IR-VERIFY PASS"))
+      (cat "alien-ir-verify --arch aarch64 " (car k)) (cat (vec-ref r 1) (vec-ref r 2)))))
+
+;; Text of `s` with the first `old` replaced by `new` (unchanged when absent).
+(def- replace1 ((s str) (old str) (new str)) -> str
+  (let ((p (string-find s old 0)))
+    (if (fx< p 0) s (cat (sub s 0 p) (cat new (sub s (fx+ p (len old)) (len s)))))))
+
+;; Text of the first `(site ...)` record of dump text `d` (balanced parentheses), or "".
+(def- first-site ((d str)) -> str
+  (let ((p (string-find d "(site " 0)))
+    (if (fx< p 0) "" (sub d p (fx+ (string-find d ")))" p) 3)))))
+
+;; Writes `txt` to `path` and returns `(rc . output)` of `irv --air-file path` (default strict mode, no --strict-binding).
+(def- irv-file ((irv str) (comp str) (path str) (txt str)) -> any (!exec !fs)
+  (let* ((_w (write-file path txt))
+         (r (sh/exec-cmd (list irv "--compiler" comp "--air-file" path) "")))
+    (cons (vec-ref r 0) (cat (vec-ref r 1) (vec-ref r 2)))))
+
+;; Text of `s` with the occurrence of `old` at or after `from` replaced by `new` (unchanged when absent).
+(def- replace-from ((s str) (from i64) (old str) (new str)) -> str
+  (let ((p (if (fx< from 0) -1 (string-find s old from))))
+    (if (fx< p 0) s (cat (sub s 0 p) (cat new (sub s (fx+ p (len old)) (len s)))))))
+
+;; Text of `d` with `(site K ...)` for `rt_alloc` (the first site) deleted AND its nil scrub replaced by a nop.
+(def- drop-alloc-scrub ((d str) (site str)) -> str
+  (replace1 (replace1 d site "") "(stur-x 16 29 -56)" "(mov-rr 16 16)"))
+
+;; Text of `d` with `x16` live across a label injected into the no-cold-call `xfn___air_top_init` entry.
+(def- inject-x16-nocold ((d str)) -> str
+  (let* ((p (string-find d "(\"xfn___air_top_init\"" 0))
+         (d1 (replace-from d p "(b \"xfn_4\")"
+               "(movz 16 1 0)\n(lbl \".L_adv_x16\")\n(mov-rr 0 16)\n(b \"xfn_4\")")))
+    (replace-from d1 p "(0 0 main 4 5)" "(0 0 main 4 8)")))
+
+;; Text of `d` with `xfn_2`'s `site 95` saving `val`s `x0`/`x3` to raw slots [x29, #-80]/#-72 and claiming them `raw`.
+(def- mutate-raw-val-save ((d str)) -> str
+  (let* ((p (string-find d "(\"xfn_2\"" 0))
+         (d1 (replace-from d p "(stp-off 0 3 29 -7)" "(stp-off 0 3 29 -10)"))
+         (d2 (replace-from d1 p "(ldp-off 0 3 29 -7)" "(ldp-off 0 3 29 -10)"))
+         (d3 (replace-from d2 p "(stp-off 16 16 29 -7)" "(stp-off 16 16 29 -10)"))
+         (d4 (replace-from d3 p "(\"x0\" val -56)" "(\"x0\" raw -80)")))
+    (replace-from d4 p "(\"x3\" val -48)" "(\"x3\" raw -72)")))
+
+;; Text of `d` with a raw-slot `val` param store (`mov-rr 21 2` -> `stur-x 2 29 -80`) in `xfn_2`.
+(def- mutate-unrooted-param ((d str)) -> str
+  (replace-from d (string-find d "(\"xfn_2\"" 0) "(mov-rr 21 2)" "(stur-x 2 29 -80)"))
+
+;; Text of `d` with a load of unwritten raw frame slot [x29 - 80] in `xfn_1`.
+(def- mutate-unwritten-raw ((d str)) -> str
+  (replace-from d (string-find d "(\"xfn_1\"" 0) "(mov-rr 20 22)" "(ldur-x 0 29 -80)"))
+
+;; Text of `d` with an unwritten GC-slot load in `xfn_1` (before `stp-off 16 16 29 -8` initializes -56).
+(def- mutate-unwritten-gc-slot ((d str)) -> str
+  (replace-from d (string-find d "(\"xfn_1\"" 0) "(stp-off 16 22 29 -6)" "(ldur-x 0 29 -56)\n(stp-off 16 22 29 -6)"))
+
+;; Multi-value cold-call negative tests (7a: `x1` reload before capture; 7b: `x1` clobber before reload).
+(def- check-mv-negatives ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work "mv_neg.aln"))
+         (_w (write-file src
+               (cat "(def pair2 (x n) (if (fx<= n 0) (values (+ x 1) (+ x 2)) (pair2 (+ x 1) (fx- n 1))))\n"
+                    "(def cold-mv (a b c d e)\n"
+                    "  (if (fx> a 1000000) (bind (p q) (pair2 a 2) (+ (+ p q) (+ (+ b c) (+ d e)))) (fx+ a b)))\n"
+                    "(def main () !io (print (cold-mv 5 6 7 8 9)) (print (cold-mv 1000001 6 7 8 9)) 0)\n(main)\n")))
+         (dp (join-path work "mv_neg.a64dump"))
+         (r (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" dp) ""))
+         (d (if (fx= (vec-ref r 0) 0) (read-file dp) ""))
+         (ok (irv-file irv comp (join-path work "mv_ok.dump") d))
+         (f0 (ck (fx= (car ok) 0) "mv_neg baseline -v2 dump verifies in default mode" (cdr ok)))
+         (p (string-find d "(\"xfn_2\"" 0))
+         (d-clob (replace-from d p "(bl \"xfn_1\")" "(bl \"xfn_1\")\n(movz 1 0 0)"))
+         (r-clob (irv-file irv comp (join-path work "mv_clob.dump") d-clob))
+         (f1 (ck (not (fx= (car r-clob) 0)) "R2-7b: multi-value x1 clobber between bl and reload rejected (default mode)"
+               (cdr r-clob)))
+         (d-swap (replace-from d p "(csel 1 1 16 \"gt\")" "(movz 1 7 0)\n(csel 1 1 16 \"gt\")"))
+         (r-swap (irv-file irv comp (join-path work "mv_swap.dump") d-swap))
+         (f2 (ck (not (fx= (car r-swap) 0)) "R2-7a: multi-value x1 overwrite before capture rejected (default mode)"
+               (cdr r-swap))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Text of the first `(air BLK IDX PATH)` call origin of dump text `d`, or "".
+(def- first-air ((d str)) -> str
+  (let ((p (string-find d "(air " 0)))
+    (if (fx< p 0) "" (sub d p (fx+ (string-find d ")" p) 1)))))
+
+;; Round-3 finding #2 negative test (F1): `(sel . specs)` must reject a fresh `mul` replacing branchless `csel`.
+(def- check-r3-sel-negative ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work "sel_neg.aln"))
+         (_w (write-file src
+               (cat "(def g (x) (if (fx> x 0) x 1))\n"
+                    "(def f (c a b) (let ((y (if c a b))) (cons (g y) y)))\n"
+                    "(def main () !io (print (f t 1 2)) 0)\n(main)\n")))
+         (dp (join-path work "sel_neg.a64dump"))
+         (r (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" dp) ""))
+         (d (if (fx= (vec-ref r 0) 0) (read-file dp) ""))
+         (ok (irv-file irv comp (join-path work "sel_ok.dump") d))
+         (f0 (ck (fx= (car ok) 0) "R3-F1 baseline csel dump verifies in default mode" (cdr ok)))
+         (d-mul (replace-from d (string-find d "(\"xfn_2\"" 0) "(csel 1 1 2 \"ne\")" "(mul 1 1 2)"))
+         (r-mul (irv-file irv comp (join-path work "sel_mul.dump") d-mul))
+         (f1 (ck (and (not (fx= (car r-mul) 0)) (s/contains (cdr r-mul) "root register or GC slot"))
+               "R3-F1: fresh mul replacing csel at branchless merge rejected (default mode)" (cdr r-mul))))
+    (fx+ f0 f1)))
+
+;; Round-4 finding #2 (K8/K9 cold-tail reload corruption before rejoin) and Low nit #1 (S03/S06 wrong-operand csel).
+(def- check-r4-cold-rejoin-negatives ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work "sel_r4.aln"))
+         (_w (write-file src
+               (cat "(def g (x) (cons x x))\n"
+                    "(def f (c a b) (let ((y (if c a b))) (cons (g y) y)))\n"
+                    "(def main () !io (print (f 1 (cons 1 2) (cons 3 4))) 0)\n(main)\n")))
+         (dp (join-path work "sel_r4.a64dump"))
+         (r (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" dp) ""))
+         (d (if (fx= (vec-ref r 0) 0) (read-file dp) ""))
+         (ok (irv-file irv comp (join-path work "sel_r4_ok.dump") d))
+         (f0 (ck (fx= (car ok) 0) "R4 baseline csel + cold-alloc dump verifies in default mode" (cdr ok)))
+         (p2 (string-find d "(\"xfn_2\"" 0))
+         (d-k9 (replace-from
+                 (replace-from d p2 "(ldur-x 1 29 -16)\n(movz 16 7 0)\n(stur-x 16 29 -16)"
+                   "(ldur-x 1 29 -16)\n(add-i 1 1 16)\n(movz 16 7 0)\n(stur-x 16 29 -16)")
+                 p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 43)"))
+         (d-k8 (replace-from
+                 (replace-from d p2 "(ldur-x 1 29 -16)\n(movz 16 7 0)\n(stur-x 16 29 -16)"
+                   "(ldur-x 1 29 -16)\n(movz 1 7 0)\n(movz 16 7 0)\n(stur-x 16 29 -16)")
+                 p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 43)"))
+         (d-k10 (replace-from
+                  (replace-from d p2 "(ldp-post 29 30 31 2)\n(b 10)"
+                    "(ldp-post 29 30 31 2)\n(tbnz 27 3 10)\n(add-i 1 1 16)\n(b 10)")
+                  p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 44)"))
+         (d-k16 (replace-from
+                  (replace-from d p2 "(ldp-post 29 30 31 2)\n(b 10)"
+                    "(ldp-post 29 30 31 2)\n(b 901)\n(lbl 902)\n(add-i 1 1 16)\n(b 10)\n(lbl 901)\n(b 902)\n(b 10)")
+                  p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 48)"))
+         (cases
+           (list
+             (list "R4-K9: cold-tail add-i 1 1 16 after reload before rejoin rejected (default mode)"
+               d-k9 "no longer held anywhere")
+             (list "R4-K8: cold-tail movz 1 7 0 after reload before rejoin rejected (default mode)"
+               d-k8 "no longer held anywhere")
+             (list "R5-K10: cold-tail tbnz split before add-i 1 1 16 corruption rejected (default mode)"
+               d-k10 "no longer held anywhere")
+             (list "R6-K16: cold-tail backward branch to lbl before add-i 1 1 16 corruption rejected (default mode)"
+               d-k16 "no longer held anywhere")
+             (list "R4-S03: wrong-operand csel (c instead of a) at merge rejected (default mode)"
+               (replace-from d p2 "(csel 1 1 2 \"ne\")" "(csel 1 0 2 \"ne\")")
+               "clobbered")
+             (list "R4-S06: wrong-operand csel (xzr instead of b) at merge rejected (default mode)"
+               (replace-from d p2 "(csel 1 1 2 \"ne\")" "(csel 1 1 31 \"ne\")")
+               "clobbered"))))
+    (fx+ f0 (check-raw-cases comp irv work cases 0))))
+
+;; Round-5 finding #1 negative tests: tag0-arm untag (T1/T5), non-8B frame load overlap (U2), and FP source propagation (U3).
+(def- check-r5-ptr-negatives ((comp str) (irv str) (work str) (d str)) -> i64 (!io !exec !fs)
+  (let* ((p2 (string-find d "(\"xfn_2\"" 0))
+         (blk "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)")
+         (d-t1 (replace-from
+                 (replace-from
+                   (replace-from d p2 blk
+                     "(and-bm 9 19 61 60)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 8)"))
+         (d-t5 (replace-from
+                 (replace-from
+                   (replace-from d p2 blk
+                     "(and-bm 9 19 61 60)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-r 22 0)" "(str-x 21 9 8)"))
+         (d-u2 (replace-from
+                 (replace-from
+                   (replace-from d p2 blk
+                     "(stur-x 19 29 -80)\n(movz 11 3 0)\n(mov-rr 11 11)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-q 16 29 -80)")
+                 p2 "(cmp-r 22 0)" "(fmov-xd 9 16)"))
+         (d-u3 (replace-from
+                 (replace-from
+                   (replace-from d p2 blk
+                     "(fmov-dx 16 19)\n(fcsel-d 16 16 16 \"eq\")\n(movz 11 3 0)\n(mul 2 3 11)\n(fmov-xd 9 16)\n(stur-x 9 29 -80)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+         (d-f8 (replace-from
+                 (replace-from
+                   (replace-from d p2 blk
+                     "(stur-x 19 29 -80)\n(movz 11 3 0)\n(mov-rr 11 11)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(sub-r 10 29 22)")
+                 p2 "(cmp-r 22 0)" "(ldur-x 9 10 0)"))
+         (d-tc2 (replace-from
+                  (replace-from
+                    (replace-from d p2 blk
+                      "(str-x 19 28 512)\n(movz 11 3 0)\n(mov-rr 11 11)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                    p2 "(tst-bm 2 0 2)" "(ldr-x 9 28 512)")
+                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+         (cases
+           (list
+             (list "R5-T1: and-bm untag of val x19 in raw slot deref after safepoint rejected (default mode)"
+               d-t1 "stale")
+             (list "R5-T5: and-bm untag of val x19 in raw slot heap store after safepoint rejected (default mode)"
+               d-t5 "stale")
+             (list "R5-U2: ldur-q overlapping stale raw slot after safepoint rejected (default mode)"
+               d-u2 "stale")
+             (list "R5-U3: fcsel-d FP-source laundering of val x19 across safepoint rejected (default mode)"
+               d-u3 "stale")
+             (list "R6-F8: load through unknown-offset fpu frame base after safepoint rejected (default mode)"
+               d-f8 "load through an x29-derived register of unknown offset")
+             (list "R6-TC2: pointer reloaded from TC extra-arg slot [x28 + 512] after call/safepoint rejected (default mode)"
+               d-tc2 "clobbered"))))
+    (check-raw-cases comp irv work cases 0)))
+
+;; Round-7 & Round-8 adversarial negative tests: register-offset frame/stack/TC loads (B4, B5, A14), x28-copy TC loads
+;; (A3, A15), and sp push/pop (stp-pre + bl + ldp-post + deref) laundering across a safepoint (R8-PP).
+(def- check-r7-negatives ((comp str) (irv str) (work str) (d str)) -> i64 (!io !exec !fs)
+  (let* ((p2 (string-find d "(\"xfn_2\"" 0))
+         (blk "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)")
+         (pre-f "(stur-x 19 29 -80)\n(movz 11 3 0)\n(mov-rr 11 11)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+         (pre-t "(str-x 19 28 512)\n(movz 11 3 0)\n(mov-rr 11 11)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+         (d-b4 (replace-from (replace-from (replace-from d p2 blk pre-f) p2 "(tst-bm 2 0 2)" "(movn 10 79 0)")
+                 p2 "(cmp-r 22 0)" "(ldr-rx 9 29 10 0)"))
+         (d-b5 (replace-from (replace-from (replace-from d p2 blk pre-f) p2 "(tst-bm 2 0 2)" "(movz 10 48 0)")
+                 p2 "(cmp-r 22 0)" "(ldr-rx 9 31 10 0)"))
+         (d-a14 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(movz 11 512 0)")
+                  p2 "(cmp-r 22 0)" "(ldr-rx 9 28 11 0)"))
+         (d-a3 (replace-from
+                 (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(add-i 10 28 512)")
+                   p2 "(cmp-r 22 0)" "(ldr-x 9 10 0)")
+                 p2 "(bcond \"le\" 40)" "(ldur-x 9 9 7)"))
+         (d-a15 (replace-from
+                  (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(add-i 10 28 512)")
+                    p2 "(cmp-r 22 0)" "(ldar-x 9 10)")
+                  p2 "(bcond \"le\" 40)" "(ldur-x 9 9 7)"))
+         (d-pp (replace-from
+                 (replace-from
+                   (replace-from
+                     (replace-from d p2
+                       "(lbl 43)\n(stp-off 0 3 29 -7)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)"
+                       "(lbl 43)\n(stp-off 0 3 29 -7)\n(stp-pre 0 3 31 -2)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)\n(ldp-post 9 10 31 2)\n(ldur-x 9 9 7)")
+                     p2 "(1 1 (rt-cold 0) 141 151)" "(1 1 (rt-cold 0) 141 154)")
+                   p2 "(144 (rt alloc) 1)" "(145 (rt alloc) 1)")
+                 p2 "(site 144 " "(site 145 "))
+         (cases
+           (list
+             (list "R7-B4: register-offset ldr-rx from x29 frame rejected (default mode)"
+               d-b4 "register-offset memory access through frame/stack/TC")
+             (list "R7-B5: register-offset ldr-rx from sp stack rejected (default mode)"
+               d-b5 "register-offset memory access through frame/stack/TC")
+             (list "R7-A14: register-offset ldr-rx from x28 TC rejected (default mode)"
+               d-a14 "register-offset memory access through frame/stack/TC")
+             (list "R7-A3: TC extra-arg reload through add-i x28 copy after call rejected (default mode)"
+               d-a3 "clobbered")
+             (list "R7-A15: TC extra-arg ldar-x reload through add-i x28 copy after call rejected (default mode)"
+               d-a15 "clobbered")
+             (list "R8-PP: stp-pre + bl + ldp-post + deref laundering across safepoint rejected (default mode)"
+               d-pp "stale"))))
+    (check-raw-cases comp irv work cases 0)))
+
+;; Check 4: the cold_vals dump carries `-v2` evidence with a `val` site, and all forged + R2/R3/R4/R5 adversarial
+;; mutations are rejected in default strict mode (without --strict-binding).
+(def- check-evidence ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((dp (join-path work "cold_vals.a64dump"))
+         (r (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" (join-path work "cold_vals.aln")
+                           "--arg" dp) ""))
+         (d (if (fx= (vec-ref r 0) 0) (read-file dp) ""))
+         (site (first-site d))
+         (ok-pass (irv-file irv comp (join-path work "ev_ok.dump") d))
+         (f0 (ck (and (string-eq-at d 0 "(xa-air-a64-mir-dump-v2 ") (s/contains site " val ") (fx= (car ok-pass) 0))
+               "cold_vals -v2 dump verifies with a val cold-safepoint site (default strict mode)" (cat site (cdr ok-pass)))))
+    (if (fx> f0 0)
+      f0
+      (fx+ (check-forgeries comp irv work d (forgeries site (first-air d)) 0)
+           (fx+ (check-r2-negatives comp irv work d site)
+                (fx+ (check-r5-ptr-negatives comp irv work d)
+                     (fx+ (check-r7-negatives comp irv work d)
+                          (fx+ (check-mv-negatives comp irv work)
+                               (fx+ (check-r3-sel-negative comp irv work) (check-r4-cold-rejoin-negatives comp irv work))))))))))
+
+;; Round-2/Round-3/Round-4 adversarial negative tests in default strict mode (no --strict-binding).
+(def- check-r2-negatives ((comp str) (irv str) (work str) (d str) (site str)) -> i64 (!io !exec !fs)
+  (let* ((p1 (string-find d "(\"xfn_1\"" 0))
+         (p2 (string-find d "(\"xfn_2\"" 0))
+         (d-a1 (replace-from d p2 "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                 "(movz 16 7 0)\n(movz 11 3 0)\n(csel 16 16 31 \"eq\")\n(mul 2 3 11)\n(mul 16 16 19)\n(stur-x 16 29 -56)"))
+         (d-a3 (replace-from d p2 "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                 "(movz 16 7 0)\n(movz 11 3 0)\n(csel 16 16 31 \"eq\")\n(mul 2 3 11)\n(add-r 16 16 16)\n(stur-x 16 29 -56)"))
+         (d-c2 (replace-from
+                 (replace-from
+                   (replace-from d p2
+                     "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                     "(mov-rr 9 22)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-r 22 0)" "(stur-x 9 29 -56)"))
+         (d-cv5 (replace-from
+                  (replace-from
+                    (replace-from d p2
+                      "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                      "(add-i 9 19 0)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                    p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+         (d-cv6 (replace-from
+                  (replace-from
+                    (replace-from d p2
+                      "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                      "(orr-r 9 19 31)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                    p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                  p2 "(cmp-r 22 0)" "(ldur-x 9 9 7)"))
+         (d-p2 (replace-from
+                 (replace-from
+                   (replace-from d p2
+                     "(stur-x 11 29 -96)\n(movz 11 3 0)\n(smulh 16 3 11)\n(mul 2 3 11)\n(cmp-r-asr63 16 2)\n(ldur-x 11 29 -96)"
+                     "(add-i 9 19 7)\n(movz 11 3 0)\n(stur-x 9 29 -80)\n(mul 2 3 11)\n(mov-rr 11 11)\n(mov-rr 11 11)")
+                   p2 "(tst-bm 2 0 2)" "(ldur-x 9 29 -80)")
+                 p2 "(cmp-r 22 0)" "(ldur-x 9 9 0)"))
+         (d-d1 (replace-from
+                 (replace-from d p1 "(mov-rr 0 21)\n(str-x 31 28 224)"
+                   "(bl \"rt_b_i64_bit_raw\")\n(stur-x 0 29 -56)")
+                 p1 "(calls " "(calls (50 (call \"rt_b_i64_bit_raw\") 1) "))
+         (cases
+           (list
+             (list "R2-1: cold_vals swap reload before capture (default mode)"
+               (replace-from d p2 "(mov-rr 1 0)\n(ldp-off 0 3 29 -7)" "(ldp-off 0 3 29 -7)\n(mov-rr 1 0)")
+               "no longer held anywhere")
+             (list "R2-2: cold_vals raw-slot val save (default mode)" (mutate-raw-val-save d) "stale")
+             (list "R2-3: corrupt imap on AIR-bearing dump (default mode)"
+               (replace-from d p2 "(0 0 main 15 16)" "(0 0 main 15 15)") "gap or overlap")
+             (list "R2-4: x16 across lbl in no-cold-call AIR fn (default mode)" (inject-x16-nocold d) "x16 read after a call clobbered it")
+             (list "R2-5: unrooted param in raw slot outside saved-names (default mode)" (mutate-unrooted-param d)
+               "root register or GC slot")
+             (list "R2-6a: raw i64 stored into GC slot (default mode)"
+               (replace1 d "(cmp-r-asr63 16 2)" "(stur-x 16 29 -56)") "into a GC slot")
+             (list "R2-6b: raw l.alloc ptr stored into GC slot (default mode)"
+               (replace1 d "(stur-x 21 1 16)" "(stur-x 1 29 -56)") "into a GC slot")
+             (list "R2-6c: raw constant 12345 (tag 1) stored into GC slot (default mode)"
+               (replace-from d p1 "(movz 16 6152 0)\n(stp-off 16 0 1 0)"
+                 "(movz 16 12345 0)\n(stur-x 16 29 -56)")
+               "raw constant 12345")
+             (list "R2-8: heap/non-frame store of clobbered x17 (default mode)"
+               (replace1 d "(stur-x 21 1 16)" "(stur-x 17 1 16)") "forbidden store escaping TC/frame/stack pointer")
+             (list "R2-8b: heap/non-frame store of clobbered x15 (default mode)"
+               (replace1 d "(stur-x 21 1 16)" "(stur-x 15 1 16)") "x15 read after a call clobbered it")
+             (list "R2-9a: load of unwritten raw frame slot [x29 - 80] (default mode)" (mutate-unwritten-raw d)
+               "no store on some path to it writes")
+             (list "R2-9b: load of unwritten GC frame slot [x29 - 56] (default mode)" (mutate-unwritten-gc-slot d)
+               "differs from the prologue")
+             (list "R2-10: dropped nil scrub on rt_alloc with omitted site record (default mode)"
+               (drop-alloc-scrub d site) "without a nil scrub")
+             (list "R3-A1: mul of fxk (nil/0) * x19 (val/eroot) stored into GC slot rejected (default mode)"
+               d-a1 "word of unproven type")
+             (list "R3-A3: add-r of fxk (nil/0) + fxk stored into GC slot rejected (default mode)"
+               d-a3 "word of unproven type")
+             (list "R3-C2: entry root x22 in raw slot stale after safepoint rejected (default mode)"
+               d-c2 "stale")
+             (list "R3-D1: raw i64 return of rt_b_i64_bit_raw stored into GC slot rejected (default mode)"
+               d-d1 "word of unproven type")
+             (list "R4-CV5: add-i 0 copy of val/root x19 in raw slot deref after safepoint rejected (default mode)"
+               d-cv5 "stale")
+             (list "R4-CV6: orr-r copy of val/root x19 in raw slot deref after safepoint rejected (default mode)"
+               d-cv6 "stale")
+             (list "R4-P2: interior pointer add-i 7 of val/root x19 in raw slot deref after safepoint rejected (default mode)"
+               d-p2 "stale"))))
+    (check-raw-cases comp irv work cases 0)))
+
+;; Runs `(name mutated-dump want-substr)` cases in default mode; each must fail and match `want-substr`.
+(def- check-raw-cases ((comp str) (irv str) (work str) (cs list) (acc i64)) -> i64 (!io !exec !fs)
+  (if (null cs)
+    acc
+    (let* ((c (car cs))
+           (rr (irv-file irv comp (join-path work "ev_r2_bad.dump") (nth 1 c)))
+           (ok (and (not (fx= (car rr) 0)) (or (fx= (len (nth 2 c)) 0) (s/contains (cdr rr) (nth 2 c)))))
+           (f (ck ok (nth 0 c) (cdr rr))))
+      (check-raw-cases comp irv work (cdr cs) (fx+ acc f)))))
+
+;; Forged-evidence cases `(name old new want)` of a dump whose first site record is `site` and first AIR call origin
+;; `air`.
+(def- forgeries ((site str) (air str)) -> list
+  (list (list "deleted site" site "" "has no site record")
+        (list "val slot claimed raw" site (replace1 site " val " " raw ") "differs from the machine saves")
+        (list "safepoint bit flipped" (cat air " 1)") (cat air " 0)") "recorded safepoint bit")
+        (list "AIR call recorded as alloc" air "(rt alloc)" "does not match its machine shape")
+        (list "imap names another function" "(imap (fn \"" "(imap (fn \"zz_" "names no AIR-L function")
+        (list "-v1 root without --legacy-dump" "(xa-air-a64-mir-dump-v2 " "(xa-air-a64-mir-dump " "requires --legacy-dump")))
+
+;; Failures of the forged copies `cs` of dump text `d`: each must be rejected for its reason.
+(def- check-forgeries ((comp str) (irv str) (work str) (d str) (cs list) (acc i64)) -> i64 (!io !exec !fs)
+  (if (null cs)
+    acc
+    (let* ((c (car cs))
+           (rr (irv-file irv comp (join-path work "ev_bad.dump") (replace1 d (nth 1 c) (nth 2 c))))
+           (f (ck (and (not (fx= (car rr) 0)) (s/contains (cdr rr) (nth 3 c))) (cat "forged evidence rejected: " (nth 0 c))
+                (cdr rr))))
+      (check-forgeries comp irv work d (cdr cs) (fx+ acc f)))))
+
+;; Runs every W13-A check; exits nonzero on any failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car (reverse args)) (sh/mktemp-dir "w13acsp")))
+         (_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (find-qemu))
+         (st (sh/exec-cmd (list comp "--call" "xa-be-a64-w13a-csp-selftest") ""))
+         (f-st (ck (and (fx= (vec-ref st 0) 0) (equal (s/trim (vec-ref st 1)) "t")) "compiler xa-be-a64-w13a-csp-selftest"
+                 (cat (vec-ref st 1) (vec-ref st 2))))
+         (bs (sh/exec-cmd (list comp "--call" "xa-air-ra-bench-suite") ""))
+         (f-bs (ck (and (fx= (vec-ref bs 0) 0) (s/contains (vec-ref bs 1) "(csp-a64 t)") (string-eq-at (vec-ref bs 1) 0 "(t "))
+                 "xa-air-ra-bench-suite csp-a64 group (AArch64 cold-safepoint plans and post-RA negatives)"
+                 (cat (vec-ref bs 1) (vec-ref bs 2))))
+         (f-run (check-kernels alien comp irv qemu work (kernels) 0))
+         (f-ev (check-evidence comp irv work))
+         (fails (fx+ f-st (fx+ f-bs (fx+ f-run f-ev)))))
+    (print (if (fx= fails 0) "w13a_a64_cold_call_test: PASS" (cat "w13a_a64_cold_call_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))

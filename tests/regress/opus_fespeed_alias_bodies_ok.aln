@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Frontend-speed guard for the alias/annotation pre-checks: bodies whose only typed forms are aliased `let`, `bind`,
+;; `lambda` binders keep their rewrites (and lambda runtime guards), while plain bodies are left untouched.
+(type num i64)
+(type strs (list str))
+(type (pr a) (pair a a))
+(def plain (n) (let ((a n) (b (+ n 1))) (if (fx> a 0) (+ a b) b)))
+(def typed-let (n) (let (((x num) n) ((ys strs) (list "p" "q"))) (+ x (len ys))))
+(def typed-lam (n) (let ((f (lambda ((k num)) -> num (* k 2)))) (f n)))
+(def typed-bind (n) (bind ((a num) (b num)) (values n (+ n 1)) (+ a b)))
+(def with-case (n) (case n (0 "zero") (1 "one") (else (let (((s str) "many")) s))))
+(def with-cond (n) (cond ((fx< n 0) 'neg) ((fx= n 0) (let () 'zero)) (t 'pos)))
+(def mk-pr ((a num)) -> (pr num) (cons a a))
+(def dyn-call (f x) (f x))
+(def guard-err () !try
+  (at (xa-try (lambda () (dyn-call (lambda ((k num)) -> num k) (vec-ref (vec 1 "s") 1)))) 0))
+(def main () !try
+  (list (plain 3) (typed-let 4) (typed-lam 5) (typed-bind 6) (with-case 1) (with-case 7) (with-cond 0) (with-cond 2)
+        (car (mk-pr 9)) (guard-err)))

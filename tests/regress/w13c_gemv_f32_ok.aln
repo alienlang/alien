@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C blocked GEMV over a `(vec f32 (* 4 C))` tile and a `(vec f32 C)` vector (literal coefficient 4): the exact
+;; guard certifies `(len-lin 0 (4 x))` on the tile, so the column loop of the twin carries no bounds checks.
+(def- gemv-cols ((tile f32-vec) (x f32-vec) (j i64) (acc f64)) -> f64
+  (if (< j (len x))
+    (gemv-cols tile x (+ j 1) (f64+ acc (f64* (f32-vec-ref tile j) (f32-vec-ref x j))))
+    acc))
+
+;; Exported entry with the runtime shape check.
+(def gemv (tile x)
+  (if (= (len tile) (* 4 (len x))) (gemv-cols tile x 0 0.0) (error "gemv: bad shape")))
+
+(def main ()
+  (gemv (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)) (f32-vec-from-list (list 0.5 0.25))))

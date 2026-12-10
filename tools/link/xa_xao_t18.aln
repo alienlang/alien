@@ -1,0 +1,697 @@
+;;; xa_xao_t18.aln -- Wave-T18 linker support
+
+;;; ---- Pillar C: borrow masks
+;;;
+;;; A unit with `&` borrow parameters publishes `UNIQ_BORROW <fn> <mask>` (bit i: parameter i < 60 is a read-only
+;;; borrow) and records `UNIQ_BORROW_CHECKED <fn> <mask>` for every extern whose borrow slots its callers relied on.
+;;; Binary objects carry both as two extra sections in the `XAO8` wire format (slots 25 and 26 of the decoded
+;;; XaoObject); an object without borrows stays byte-identical `XAO7`. The source signature scanner publishes the same
+;;; masks (summary slot 11), the extern channel hands them to the compiler as `(arity umask cmask . bmask)`, and
+;;; `xal-verify-borrow-links` refuses a link where a caller relied on a borrow its callee no longer publishes.
+
+;; True when a binary object payload is a Wave-T18 `XAO8` object (magic plus the 100-byte header).
+(def xal-t18c-xao8-p ((raw str)) -> bool
+  (and (fx>= (len raw) 100) (string-eq-at raw 0 "XAO8")))
+
+;; XAO8 wire section names in header order: the 20 XAO7 sections, then the borrow-mask sections.
+(def xal-t18c-xao8-sec-names () -> (list str)
+  '("obj_id" "init_sym" "text" "gdata" "mdata" "cdata" "text_defs" "gdata_defs" "mdata_defs" "cdata_defs"
+    "text_rel32" "cdata_rel64" "rel_syms" "exports" "xclo_defs" "uexp" "uchk" "cexp" "cchk" "btbl" "bexp" "bchk"))
+
+;; Packed `UNIQ_BORROW` map of a decoded object (slot 25), empty for an XAO7 object or an older vector.
+(def xal-t18c-obj-bexp ((obj vec)) -> str
+  (if (fx> (len obj) 25) (at obj 25) ""))
+
+;; Packed `UNIQ_BORROW_CHECKED` map of a decoded object (slot 26), empty for an XAO7 object or an older vector.
+(def xal-t18c-obj-bchk ((obj vec)) -> str
+  (if (fx> (len obj) 26) (at obj 26) ""))
+
+;; True when `[pos, end)` is a well-framed `[u32 slen, name, u64 mask]*` borrow table whose every mask fits 60 bits.
+(def xal-t18c-bor-bin-ok-p ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         nil
+         (let* ((vpos (fx+ (fx+ pos 4) slen))
+                (npos (fx+ vpos 8)))
+           (and (fx<= npos end)
+                (fx< (bytes-u32-at bin (fx+ vpos 4)) 268435456)
+                (xal-t18c-bor-bin-ok-p bin npos end))))))))
+
+;; Validates both XAO8 borrow sections given the section start offsets `pv` of the decoder.
+(def xal-t18c-bor-secs-ok ((raw str) (pv vec)) -> bool
+  (and (xal-t18c-bor-bin-ok-p raw (at pv 20) (at pv 21))
+       (xal-t18c-bor-bin-ok-p raw (at pv 21) (at pv 22))))
+
+;; Packed exported borrow masks of a cached signature summary (slot 11), empty for an older summary.
+(def xal-t18c-sum-bor ((sum vec)) -> str
+  (if (fx> (len sum) 11) (at sum 11) ""))
+
+;; Reserved capability-map key carrying function `nm`'s borrow mask on the extern channel (no symbol starts with a
+;; space, so the key never collides with a capability entry).
+(def xal-t18c-bor-key ((nm str)) -> str
+  (cat " ?b " nm))
+
+;; Folds one unit's packed borrow masks into the capability map under the reserved borrow keys.
+(def xal-t18c-merge-bor-loop ((bin str) (pos i64) (n i64) (cmap xal-IntMap)) -> xal-IntMap
+  (if (fx>= pos n)
+    cmap
+    (bind (nm p1) (xal-read-str-at bin pos)
+      (xal-t18c-merge-bor-loop bin (fx+ p1 8) n (put cmap (xal-t18c-bor-key nm) (xal-read-u64-at bin p1))))))
+
+;; Folds a unit's packed borrow masks into the extern channel's capability map.
+(def xal-t18c-merge-bor ((bin str) (cmap xal-IntMap)) -> xal-IntMap
+  (if (fx= (len bin) 0) cmap (xal-t18c-merge-bor-loop bin 0 (len bin) cmap)))
+
+;; Drops a stale borrow mask when a later unit redefines `nm` (mirrors the umap / cmap deletion).
+(def xal-t18c-del-bor ((cmap xal-IntMap) (nm str)) -> xal-IntMap
+  (let ((k (xal-t18c-bor-key nm)))
+    (if (has cmap k) (del cmap k) cmap)))
+
+;; Borrow mask the extern channel publishes for `sym`, or 0.
+(def xal-t18c-bor-of ((cmap xal-IntMap) (sym str)) -> i64
+  (let ((b (map-get-or cmap (xal-t18c-bor-key sym) 0)))
+    (if (fx> b 0) b 0)))
+
+;; True for an exact borrow head token (`&vec`, `&strbuf` ...), never `&rest` or another `&` marker.
+(def xal-t18c-bor-tok-p ((tok str)) -> bool
+  (or (equal tok "&vec") (equal tok "&map") (equal tok "&record") (equal tok "&strbuf") (equal tok "&i64-vec")
+      (equal tok "&f64-vec") (equal tok "&f32-vec") (equal tok "&i32-vec") (equal tok "&u8-vec")))
+
+;; Signature-scanner step for the current parameter list: sets bit `pc - 1` of the definition's borrow mask (scanner
+;; state slot 14) for a bare borrow type `(x &strbuf)` (relative depth 3, second token) or a borrow application head
+;; `(x (&vec T))` (relative depth 4), mirroring the `!` detection; returns the new slot-14 mask.
+(def xal-t18c-scan-bor-bit ((mst vec) (rdepth i64) (pc i64) (is-sym bool) (tok str)) -> i64
+  (let* ((bm0 (at mst 14))
+         (k (fx- pc 1))
+         (ptok (at mst 8))
+         (hit (and is-sym (fx>= k 0) (fx< k 60) (xal-t18c-bor-tok-p tok)
+                   (or (and (fx= rdepth 3) (fx= ptok 1)) (and (fx= rdepth 4) (fx= ptok 2))))))
+    (if (and hit (fx= (fxand bm0 (fxshl 1 k)) 0)) (fxor bm0 (fxshl 1 k)) bm0)))
+
+;; Adds the borrow masks of a closing `(module ...)` block's exported definitions (qualified `<mod>/<name>`) to the
+;; unit's exported borrow map; `mdefs` holds `(vec kind name arity umask cmask bmask)` entries.
+(def xal-t18c-mod-bor ((cur-mod str) (mexp xal-StrSet) (mdefs list) (bmap xal-IntMap)) -> xal-IntMap
+  (if (null mdefs)
+    bmap
+    (let* ((ent (car mdefs))
+           (raw (at ent 1))
+           (bm (if (fx> (len ent) 5) (at ent 5) 0))
+           (is-exp (or (has mexp raw) (has mexp "*") (has mexp ":all"))))
+      (xal-t18c-mod-bor cur-mod mexp (cdr mdefs)
+        (if (and (fx= (at ent 0) 1) is-exp (fx> bm 0)) (put bmap (cat cur-mod "/" raw) bm) bmap)))))
+
+;; Two definers of one COMDAT symbol must publish the same borrow mask for its function `fn`.
+(def xal-t18c-comdat-bor-agree-p ((fn str) (a vec) (b vec)) -> bool
+  (equal (get (xal-unpack-u64-map (xal-t18c-obj-bexp a)) fn) (get (xal-unpack-u64-map (xal-t18c-obj-bexp b)) fn)))
+
+;; Union of every object's exported borrow masks (name -> mask; COMDAT definers agree by `xal-check-dup-syms`).
+(def xal-t18c-all-bexp ((iobjs (list xal-IdxObjPair)) (mp xal-IntMap)) -> xal-IntMap
+  (if (null iobjs)
+    mp
+    (let ((be (xal-t18c-obj-bexp (cdr (car iobjs)))))
+      (xal-t18c-all-bexp (cdr iobjs) (if (fx= (len be) 0) mp (xal-unpack-u64-map-loop be 0 (len be) mp))))))
+
+;; Checks one caller's checked borrow masks for the functions it calls directly (`refs`): every bit must be published by
+;; the callee, else the caller lent a `!T` value to a parameter that may now consume or retain it. A checked name the
+;; caller never calls (a constrained generic its own Pass B instantiated, an interface stub it only imported) owns no
+;; cross-unit call to protect, exactly as `xal-check-obj-uniq-rels` only checks relocated callees.
+(def xal-t18c-chk-bchk ((ks (list str)) (bchk xal-IntMap) (all-bexp xal-IntMap) (refs xal-IntMap)) -> any
+  (if (null ks)
+    nil
+    (let* ((fn (car ks))
+           (want (get bchk fn))
+           (have (map-get-or all-bexp fn 0)))
+      (if (and (fx> want 0) (has refs fn) (not (fx= (fxand want have) want)))
+        (cat "Link error: cross-unit &borrow contract mismatch for " fn)
+        (xal-t18c-chk-bchk (cdr ks) bchk all-bexp refs)))))
+
+;; Set of function names an object's external relocations call (`xfn:` / `xa_fn_` symbols, with and without a `$u`
+;; unchecked-entry suffix), read from its packed rel-syms table.
+(def xal-t18c-rel-fns ((rbin str) (pos i64) (n i64) (acc xal-IntMap)) -> xal-IntMap
+  (if (fx>= pos n)
+    acc
+    (bind (sym npos) (xal-read-str-at rbin pos)
+      (let ((pr (xal-parse-rel-sym sym)))
+        (xal-t18c-rel-fns rbin npos n
+          (if (and pr (eq (at pr 0) 'fn))
+            (let ((a1 (put acc (at pr 1) 1))) (if (at pr 2) (put a1 (at pr 2) 1) a1))
+            acc))))))
+
+;; Verifies every object's `UNIQ_BORROW_CHECKED` map against the published borrow masks.
+(def xal-t18c-verify-bor-loop ((iobjs (list xal-IdxObjPair)) (all-bexp xal-IntMap)) -> any
+  (if (null iobjs)
+    nil
+    (let* ((obj (cdr (car iobjs)))
+           (bchk (xal-unpack-u64-map (xal-t18c-obj-bchk obj)))
+           (err (if (fx= (len bchk) 0)
+                  nil
+                  (xal-t18c-chk-bchk (map-keys bchk) bchk all-bexp
+                    (xal-t18c-rel-fns (at obj 13) 0 (len (at obj 13)) (map))))))
+      (if err err (xal-t18c-verify-bor-loop (cdr iobjs) all-bexp)))))
+
+;; Link-time borrow contract check, run next to `xal-verify-uniq-links`: iterates every caller's checked borrow map
+;; unconditionally (also when no unit publishes any borrow mask). Returns an error string or nil.
+(def xal-verify-borrow-links ((iobjs (list xal-IdxObjPair))) -> any
+  (xal-t18c-verify-bor-loop iobjs (xal-t18c-all-bexp iobjs (map))))
+
+;; XAO1 text of a one-function self-test object `id` defining `fn` (and calling `callee` when non-empty), with extra
+;; metadata `meta` lines before END.
+(def xal-t18c-st-obj ((id str) (fn str) (callee str) (meta str)) -> str
+  (bytes-concat
+    (list "XAO1 " id "\nINIT NONE\n"
+          (if (fx= (len callee) 0) "TEXT_LEN 1\nTEXT_HEX c3\n" "TEXT_LEN 5\nTEXT_HEX e800000000\n")
+          "TEXT_DEF xfn:" fn " 0\n"
+          (if (fx= (len callee) 0) "" (cat "TEXT_REL32 1 xfn:" callee "\n"))
+          "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \n" meta "END\n")))
+
+;; Parses and re-encodes a self-test object through the binary wire format: (vec obj wire-bytes) or an error string.
+(def xal-t18c-st-wire ((text str)) -> any
+  (bind (o e) (xal-parse-xao1 text)
+    (if e
+      (cat "Self-test failed: t18c XAO1 parse: " e)
+      (let ((w (xal-encode-xao2 o)))
+        (bind (o2 e2) (xal-decode-xao2 w)
+          (if e2 (cat "Self-test failed: t18c XAO decode: " e2) (vec o2 w)))))))
+
+;; Wave-T18 borrow-mask linker checks over objects: XAO8 only with borrows, XAO7 decoding with empty borrow slots,
+;; XAO1 round trip, the unconditional checked-map verification and the COMDAT borrow comparison. nil or an error.
+(def xal-st-t18c-obj-checks () -> any
+  (let* ((rc (xal-t18c-st-wire (xal-t18c-st-obj "o_b1_" "rd" "" "UNIQ_BORROW rd 1\n")))
+         (rn (xal-t18c-st-wire (xal-t18c-st-obj "o_b2_" "rd" "" "")))
+         (rk (xal-t18c-st-wire (xal-t18c-st-obj "o_b3_" "main" "rd" "UNIQ_BORROW_CHECKED rd 1\n")))
+         (rd1 (xal-t18c-st-wire (xal-t18c-st-obj "o_d1_" "__xat_f" "" "UNIQ_BORROW __xat_f 1\nCAP_EXPORT __xat_gid:__xat_f 7\n")))
+         (rd2 (xal-t18c-st-wire (xal-t18c-st-obj "o_d2_" "__xat_f" "" "CAP_EXPORT __xat_gid:__xat_f 7\n"))))
+    (cond
+      ((stringp rc) rc) ((stringp rn) rn) ((stringp rk) rk) ((stringp rd1) rd1) ((stringp rd2) rd2)
+      ((not (string-eq-at (at rc 1) 0 "XAO8")) "Self-test failed: t18c borrowing object not encoded as XAO8")
+      ((not (string-eq-at (at rn 1) 0 "XAO7")) "Self-test failed: t18c borrow-free object not encoded as XAO7")
+      ((not (and (equal (xal-t18c-obj-bexp (at rn 0)) "") (equal (xal-t18c-obj-bchk (at rn 0)) "")))
+       "Self-test failed: t18c XAO7 object did not decode with empty borrow slots")
+      ((not (equal (get (xal-unpack-u64-map (xal-t18c-obj-bexp (at rc 0))) "rd") 1))
+       "Self-test failed: t18c XAO8 bexp slot lost")
+      ((fx< (string-find (xal-serialize-xao1 (at rk 0)) "UNIQ_BORROW_CHECKED rd 1\n" 0) 0)
+       "Self-test failed: t18c UNIQ_BORROW_CHECKED missing from XAO1 serialization")
+      ((xal-verify-borrow-links (xal-idx-list (list (at rc 0) (at rk 0)) 0 nil))
+       "Self-test failed: t18c valid borrow link rejected")
+      ((not (equal (xal-verify-borrow-links (xal-idx-list (list (at rn 0) (at rk 0)) 0 nil))
+                   "Link error: cross-unit &borrow contract mismatch for rd"))
+       "Self-test failed: t18c stale callee borrow mask not rejected (no unit exports any mask)")
+      ((null (xal-check-dup-syms (xal-idx-list (list (at rd1 0) (at rd2 0)) 0 nil)))
+       "Self-test failed: t18c COMDAT duplicates with different borrow masks were folded")
+      ((xal-check-dup-syms (xal-idx-list (list (at rd1 0) (at rd1 0)) 0 nil))
+       "Self-test failed: t18c identical COMDAT borrow masks rejected")
+      (t nil))))
+
+;; Source with a 61-parameter function whose only borrow is parameter 60 (never published).
+(def xal-t18c-st-p60-src ((i i64) (acc str)) -> str
+  (if (fx>= i 60)
+    (cat "(def wide (" acc " (z &strbuf)) -> i64 0)\n")
+    (xal-t18c-st-p60-src (fx+ i 1) (cat acc " (p" (str i) " i64)"))))
+
+;; Wave-T18 signature-scan and extern-channel checks: the scanner publishes borrow masks (summary slot 11, also in a
+;; module), never one for a parameter at index 60, the warm XSG8 cache keeps slot 11, and the extern value carries
+;; `(arity umask cmask . bmask)`.
+(def xal-st-t18c-sig-checks () -> any
+  (let* ((h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (src "(def rd ((a i64) (v (&vec i64)) (s &strbuf) (w !vec)) -> i64 (len v))\n(def plain ((xs &rest)) 0)\n")
+         (sum (xal-scan-summary src (len src) 1 h))
+         (bm (xal-unpack-u64-map (xal-t18c-sum-bor sum)))
+         (um (xal-unpack-u64-map (at sum 8)))
+         (msrc "(module mb (export rd) (def rd ((v (&map str i64))) -> i64 0) (def hid ((v &u8-vec)) -> i64 0))\n")
+         (mbm (xal-unpack-u64-map (xal-t18c-sum-bor (xal-scan-summary msrc (len msrc) 1 h))))
+         (wsrc (xal-t18c-st-p60-src 0 ""))
+         (wbm (xal-unpack-u64-map (xal-t18c-sum-bor (xal-scan-summary wsrc (len wsrc) 1 h))))
+         (blob (xal-enc-sig-entries (list "u.aln") (put (map) "u.aln" sum) (list (bytes-u32 1) "XSG8")))
+         (warm (get (xal-dec-sig-entries blob 8 (len blob) 1 (map)) "u.aln"))
+         (cm (xal-t18c-merge-bor (xal-t18c-sum-bor sum) (map)))
+         (ev (xal-ext-sig-val "rd" 4 um cm)))
+    (cond
+      ((not (equal (get bm "rd") 6)) (cat "Self-test failed: t18c scanner borrow mask for rd: " (str (get bm "rd"))))
+      ((has bm "plain") "Self-test failed: t18c scanner took &rest for a borrow")
+      ((not (equal (get um "rd") 8)) "Self-test failed: t18c scanner unique mask changed by borrows")
+      ((not (and (equal (get mbm "mb/rd") 1) (not (has mbm "mb/hid")))) "Self-test failed: t18c module borrow masks")
+      ((has wbm "wide") "Self-test failed: t18c borrow at parameter index 60 was published")
+      ((not (equal (xal-t18c-sum-bor warm) (xal-t18c-sum-bor sum))) "Self-test failed: t18c warm sig cache lost bor-bin")
+      ((not (equal ev (cons 4 (cons 8 (cons 0 6))))) (cat "Self-test failed: t18c extern value " (str ev)))
+      ((not (equal (xal-format-externs (list (cons "rd" ev))) "((\"rd\" 4 8 0 . 6))\n"))
+       (cat "Self-test failed: t18c extern format " (xal-format-externs (list (cons "rd" ev)))))
+      (t nil))))
+
+;; Every Wave-T18 borrow-mask linker self-test.
+(def xal-st-t18c-borrow-checks () -> any
+  (or (xal-st-t18c-obj-checks) (xal-st-t18c-sig-checks)))
+
+;; Real two-unit XIF1 / XAO builds with borrows (x86-64): a `&` helper exported from one unit is lent a `!vec` and a
+;; `!strbuf` from another, which updates both in place afterwards; a constrained generic with a `&` parameter, which
+;; the caller instantiates itself, links; a borrow escape and a sibling update of a lent variable are rejected.
+(def xal-st-t18c-xif ((comp str)) (!io !fs !exec !actors !try)
+  (or
+    (xal-st-xif-build comp "cross-unit &borrow lend"
+      (list "(def rd ((v (&vec i64))) -> i64 (len v)) (def rd2 ((a i64) (s &strbuf)) -> i64 (fx+ a (strbuf-len s)))"
+        "(def main () -> i64
+           (let* (((v (!vec i64)) (vec 1 2 3)) (n (rd v)) ((w (!vec i64)) (vec-set v 0 40))
+                  ((s !strbuf) (strbuf-push-str! (strbuf-new 4) \"ab\")) (m (rd2 1 s))
+                  ((s2 !strbuf) (strbuf-push-str! s \"c\")))
+             (fx+ (fx+ n (at w 0)) (fx+ m (strbuf-len s2)))))")
+      "49" nil)
+    (xal-st-xif-build comp "cross-unit &borrow sibling update"
+      (list "(def rd2 ((v (&vec i64)) (w (vec i64))) -> i64 (fx+ (len v) (len w)))"
+        "(def main () -> i64 (let (((v (!vec i64)) (vec 1 2))) (rd2 v (vec-set v 0 9))))")
+      "cannot consume borrowed unique variable v in sibling argument" t)
+    (xal-st-xif-build comp "cross-unit &borrow constrained generic"
+      (list "(trait (Tag a) (tag ((x a)) -> i64)) (impl (Tag i64) (def tag ((x i64)) -> i64 x))
+             (def (rd (a Tag)) ((x a) (v (&vec i64))) -> i64 (+ (tag x) (len v)))
+             (def u1-call () -> i64
+               (let* (((v (!vec i64)) (vec 1 2)) (n (rd 5 v)) ((v2 (!vec i64)) (vec-set v 0 10))) (+ n (at v2 0))))"
+        "(def main () -> i64
+           (let* (((v (!vec i64)) (vec 1 2 3)) (n (rd 7 v)) ((v2 (!vec i64)) (vec-set v 0 20)))
+             (+ (u1-call) (+ n (at v2 0)))))")
+      "47" nil)
+    (xal-st-xif-build comp "cross-unit &borrow escape"
+      (list "(def keep ((v (&vec i64))) -> (vec i64) v)" "(def main () -> i64 (len (keep (vec 1))))")
+      "Borrow error: borrowed parameter v of keep cannot be returned" t)))
+
+
+;;; ---- Pillar B: t18 marker, trait2/impl2 effect slots
+
+;; True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21.
+(def xal-t18-feat-marker-p ((m str)) -> bool
+  (or (equal m "(__xa_xif_feat \"t15\")") (equal m "(__xa_xif_feat \"t18\")") (equal m "(__xa_xif_feat \"t21\")")))
+
+;; Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
+(def xal-t18-cap-base-p ((low str)) -> bool
+  (or (equal low "io")
+      (equal low "fs-ro")
+      (equal low "fs-rw")
+      (equal low "fs")
+      (equal low "net")
+      (equal low "exec")
+      (equal low "actors")
+      (equal low "jit")
+      (equal low "try")
+      (equal low "dyn")
+      (equal low "ffi")))
+
+;; FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/xa_comp_mac.aln.
+(def xal-t18-fbip-base-p ((low str)) -> bool
+  (or (equal low "strbuf")
+      (equal low "vec")
+      (equal low "map")
+      (equal low "i64-vec")
+      (equal low "f64-vec")
+      (equal low "f32-vec")
+      (equal low "i32-vec")
+      (equal low "u8-vec")))
+
+;; True for a lowercase `"!cap"` capability string (excluding `!pure` and effect variables).
+(def xal-t18-cap-str-p (x) -> bool
+  (and (stringp x) (fx>= (len x) 2) (fx= (at x 0) 33) (equal x (string-downcase x))
+       (xal-t18-cap-base-p (sub x 1 (len x)))))
+
+;; True for a valid lowercase `"!e"` effect variable string (not pure, unique, a capability, or an FBIP base).
+(def xal-t18-eff-var-str-p (x) -> bool
+  (and (stringp x) (fx>= (len x) 2) (fx= (at x 0) 33) (equal x (string-downcase x))
+       (fx< (string-find x "/" 0) 0) (fx< (string-find x " " 0) 0)
+       (let ((low (sub x 1 (len x))))
+         (and (not (equal low "pure"))
+              (not (equal low "unique"))
+              (not (xal-t18-cap-base-p low))
+              (not (xal-t18-fbip-base-p low))))))
+
+;; True for a proper list of valid effect variable strings.
+(def xal-t18-eff-vars-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-eff-var-str-p (car xs)) (xal-t18-eff-vars-p (cdr xs)))
+    (t nil)))
+
+;; True for one valid effect-parameter variance string (`"co"`, `"contra"`, or `"inv"`).
+(def xal-t18-variance-p (x) -> bool
+  (and (stringp x) (or (equal x "co") (equal x "contra") (equal x "inv"))))
+
+;; True for a proper list of valid variance strings.
+(def xal-t18-variances-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-variance-p (car xs)) (xal-t18-variances-p (cdr xs)))
+    (t nil)))
+
+;; Byte-order strict less-than comparison helper on two strings starting at index `i`.
+(def xal-t18-str-lt-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) nil)
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xal-t18-str-lt-at a b (fx+ i 1) na nb))))
+
+;; Strict byte-value ordering on strings for checking normal-form sorted, deduplicated effect lists.
+(def xal-t18-str-lt-p ((a str) (b str)) -> bool
+  (xal-t18-str-lt-at a b 0 (len a) (len b)))
+
+;; True for the `:eff` keyword symbol heading a Wave-T18 trait2 or impl2 effect slot.
+(def xal-t18-eff-kw-p (x) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":eff")))
+
+;; Validates index 8 of `__xa_trait_meta2`: `(:eff ("!e" ...) ("co"|"contra"|"inv" ...))` with equal non-empty lengths.
+(def xal-t18-trait-eff-p (slot) -> bool
+  (and (pairp slot) (xal-xif-proper-list-p slot) (fx= (xal-list-len slot) 3)
+       (xal-t18-eff-kw-p (nth 0 slot))
+       (pairp (nth 1 slot)) (xal-t18-eff-vars-p (nth 1 slot)) (xal-t15-distinct-p (nth 1 slot) (map))
+       (xal-t18-variances-p (nth 2 slot))
+       (fx= (xal-list-len (nth 1 slot)) (xal-list-len (nth 2 slot)))))
+
+;; True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
+(def xal-t18-method-eff-ok-p (e (eparams xal-StrList)) -> bool
+  (and (stringp e)
+       (or (equal e "!pure")
+           (xal-t18-cap-str-p e)
+           (xal-t15-member-p e eparams))))
+
+;; Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
+(def xal-t18-method-effs-p (es (eparams xal-StrList)) -> bool
+  (cond
+    ((null es) t)
+    ((not (pairp es)) nil)
+    ((xal-t18-method-eff-ok-p (car es) eparams) (xal-t18-method-effs-p (cdr es) eparams))
+    (t nil)))
+
+;; Validates one slot-4 variable entry of `__xa_impl_meta2`, rejecting `"!e"` effect params and `":where"` keywords.
+(def xal-t18-ivar-entry-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (xal-t15-str-p (car xs)) (not (fx= (at (car xs) 0) 33)) (not (fx= (at (car xs) 0) 58)))
+     (xal-t18-ivar-entry-p (cdr xs)))
+    (t nil)))
+
+;; Validates a normal-form effect list in `impl_meta2` index 6: strictly ascending valid capability or listed param strings, no `"!pure"`.
+(def xal-t18-eff-norm-list-p (xs (eparams xal-StrList) (prev (? str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t
+     (let ((s (car xs)))
+       (and (stringp s)
+            (or (xal-t18-cap-str-p s) (xal-t15-member-p s eparams))
+            (or (null prev) (xal-t18-str-lt-p prev s))
+            (xal-t18-eff-norm-list-p (cdr xs) eparams s))))))
+
+;; Validates one effect argument `E` in `impl_meta2` index 6: either a normal-form list or a bare listed `"!e"` string.
+(def xal-t18-eff-arg-p (e (eparams xal-StrList)) -> bool
+  (cond
+    ((stringp e) (xal-t15-member-p e eparams))
+    ((null e) t)
+    ((and (pairp e) (xal-xif-proper-list-p e)) (xal-t18-eff-norm-list-p e eparams nil))
+    (t nil)))
+
+;; Validates a proper list of effect arguments in `impl_meta2` index 6.
+(def xal-t18-eff-args-p (es (eparams xal-StrList)) -> bool
+  (cond
+    ((null es) t)
+    ((not (pairp es)) nil)
+    ((xal-t18-eff-arg-p (car es) eparams) (xal-t18-eff-args-p (cdr es) eparams))
+    (t nil)))
+
+;; Records any listed effect parameters appearing in a validated effect argument `e` into `det`.
+(def xal-t18-collect-det (e (eparams xal-StrList) (det xal-StrSet)) -> xal-StrSet
+  (cond
+    ((null e) det)
+    ((stringp e) (if (xal-t15-member-p e eparams) (put det e t) det))
+    ((pairp e)
+     (let ((d1 (if (and (stringp (car e)) (xal-t15-member-p (car e) eparams)) (put det (car e) t) det)))
+       (xal-t18-collect-det (cdr e) eparams d1)))
+    (t det)))
+
+;; Validates the effect-argument tail of one `:where` constraint in `impl_meta2` index 6 and tracks determined params.
+(def xal-t18-cons-effs-p (es (eparams xal-StrList) (det xal-StrSet))
+  (cond
+    ((null es) (cons t det))
+    ((not (pairp es)) nil)
+    ((xal-t18-eff-arg-p (car es) eparams)
+     (xal-t18-cons-effs-p (cdr es) eparams (xal-t18-collect-det (car es) eparams det)))
+    (t nil)))
+
+;; Validates the type-argument prefix and effect-argument tail of one `:where` constraint in `impl_meta2` index 6.
+(def xal-t18-cons-args-p (args (ivars xal-StrList) (eparams xal-StrList) (ntys i64) (det xal-StrSet))
+  (cond
+    ((null args) (if (fx> ntys 0) (cons t det) nil))
+    ((not (pairp args)) nil)
+    ((and (stringp (car args)) (fx> (len (car args)) 0) (not (fx= (at (car args) 0) 33)))
+     (if (and (equal (car args) (string-downcase (car args))) (or (xal-t15-member-p (car args) ivars) (fx= (at (car args) 0) 40)))
+       (xal-t18-cons-args-p (cdr args) ivars eparams (fx+ ntys 1) det)
+       nil))
+    ((fx> ntys 0) (xal-t18-cons-effs-p args eparams det))
+    (t nil)))
+
+;; Validates all `:where` constraints in `impl_meta2` index 6, returning `(cons t det-set)` or nil.
+(def xal-t18-cons-list-p (cs (ivars xal-StrList) (eparams xal-StrList) (det xal-StrSet))
+  (cond
+    ((null cs) (cons t det))
+    ((not (pairp cs)) nil)
+    (t
+     (let ((c (car cs)))
+       (if (and (pairp c) (xal-xif-proper-list-p c) (xal-t15-name-p (car c)) (pairp (cdr c)))
+         (let ((r (xal-t18-cons-args-p (cdr c) ivars eparams 0 det)))
+           (if (null r) nil (xal-t18-cons-list-p (cdr cs) ivars eparams (cdr r))))
+         nil)))))
+
+;; Checks the determination rule: every listed effect parameter appears in `det`.
+(def xal-t18-all-det-p ((eparams xal-StrList) (det xal-StrSet)) -> bool
+  (cond
+    ((null eparams) t)
+    ((has det (car eparams)) (xal-t18-all-det-p (cdr eparams) det))
+    (t nil)))
+
+;; Validates index 6 of `__xa_impl_meta2`: `(:eff ("!e" ...) (E1 ...) (("<trait>" "<tyarg>" ... E ...) ...))`.
+(def xal-t18-impl-eff-p (slot (ivars xal-StrList)) -> bool
+  (and (pairp slot) (xal-xif-proper-list-p slot) (fx= (xal-list-len slot) 4)
+       (xal-t18-eff-kw-p (nth 0 slot))
+       (xal-t18-eff-vars-p (nth 1 slot))
+       (xal-t15-distinct-p (nth 1 slot) (map))
+       (or (pairp (nth 1 slot)) (pairp (nth 2 slot)))
+       (xal-t18-eff-args-p (nth 2 slot) (nth 1 slot))
+       (let ((r (xal-t18-cons-list-p (nth 3 slot) ivars (nth 1 slot) (map))))
+         (and (not (null r)) (xal-t18-all-det-p (nth 1 slot) (cdr r))))))
+
+;; True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
+(def xal-t18-meta-needs-marker-p ((m str)) -> bool
+  (let ((h (xal-t15-meta-head m)))
+    (if (not (or (equal h "__xa_trait_meta2") (equal h "__xa_impl_meta2")))
+      nil
+      (let ((r (try-parse-lisp m)))
+        (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
+          nil
+          (let ((n (xal-list-len (car (at r 1)))))
+            (or (and (equal h "__xa_trait_meta2") (fx= n 9))
+                (and (equal h "__xa_impl_meta2") (fx= n 7)))))))))
+
+;; Scans one interface's metadata list to verify whether any record requires the `t18` feature marker.
+(def xal-t18-metas-need-marker-p ((ms xal-StrList)) -> bool
+  (cond
+    ((null ms) nil)
+    ((xal-t18-meta-needs-marker-p (car ms)) t)
+    (t (xal-t18-metas-need-marker-p (cdr ms)))))
+
+;; Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
+(def xal-t18-iface-meta-ok-p ((metas xal-StrList)) -> bool
+  (if (xal-t15-member-p "(__xa_xif_feat \"t18\")" metas)
+    t
+    (not (xal-t18-metas-need-marker-p metas))))
+
+;; True for a `!`-prefixed effect symbol allowed inside a list effect argument (valid cap or effect var, not `!pure`).
+(def xal-t18-eff-list-sym-p (x) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((raw (str x)))
+         (and (fx>= (len raw) 2) (fx= (at raw 0) 33) (fx< (string-find raw "/" 0) 0)
+              (let ((low (string-downcase (sub raw 1 (len raw)))))
+                (and (not (equal low "pure")) (not (equal low "unique")) (not (xal-t18-fbip-base-p low))))))))
+
+;; True for a non-empty proper list of effect symbols such as `(!io !fs)` in a stub constraint header.
+(def xal-t18-hdr-eff-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-eff-list-sym-p (car xs)) (xal-t18-hdr-eff-list-p (cdr xs)))
+    (t nil)))
+
+;; Validates arguments of a parenthesized generic header entry, allowing list effect args like `(!io !fs)`.
+(def xal-t18-hdr-entry-args-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((or (and (symbolp (car xs)) (not (null (car xs))))
+         (and (pairp (car xs)) (xal-xif-proper-list-p (car xs)) (xal-t18-hdr-eff-list-p (car xs))))
+     (xal-t18-hdr-entry-args-p (cdr xs)))
+    (t nil)))
+
+;; True for the `dyn` type head symbol in an XIF1 signature stub.
+(def xal-t18-dyn-head-p (h) -> bool
+  (and (symbolp h) (not (null h)) (equal (string-downcase (str h)) "dyn")))
+
+;; True for a plain trait or associated-type name symbol (non-nil, not `t`, no leading `:`, `!`, or space).
+(def xal-t18-trait-sym-p (x) -> bool
+  (and (symbolp x) (not (null x)) (not (eq x t))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 33)) (not (fx= (at s 0) 32))))))
+
+;; True for one effect symbol inside `(dyn ...)`, rejecting `!dyn`, `!unique`, FBIP bases, and `!pure` in lists.
+(def xal-t18-dyn-eff-sym-p (x (allow-pure bool)) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((raw (str x)))
+         (and (fx>= (len raw) 2) (fx= (at raw 0) 33) (fx< (string-find raw "/" 0) 0)
+              (let ((low (string-downcase (sub raw 1 (len raw)))))
+                (cond
+                  ((equal low "pure") allow-pure)
+                  ((or (equal low "dyn") (equal low "unique") (xal-t18-fbip-base-p low)) nil)
+                  (t t)))))))
+
+;; True for a non-empty proper list of distinct valid `dyn` effect symbols (e.g. `(!fs)` or `(!fs !io)`).
+(def xal-t18-dyn-eff-list-p (xs (seen xal-StrSet)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-dyn-eff-sym-p (car xs) nil)
+     (let ((k (string-downcase (str (car xs)))))
+       (if (has seen k) nil (xal-t18-dyn-eff-list-p (cdr xs) (put seen k t)))))
+    (t nil)))
+
+;; True for one effect argument in a `(dyn (<trait> <E> ...))` type: `!pure`, `!cap`/`!e`, or `(!c ...)`.
+(def xal-t18-dyn-eff-arg-p (x) -> bool
+  (or (xal-t18-dyn-eff-sym-p x t)
+      (and (pairp x) (xal-xif-proper-list-p x) (xal-t18-dyn-eff-list-p x (map)))))
+
+;; True for an associated-type binding `(= (<Assoc>) T)` inside a `(dyn ...)` spec.
+(def xal-t18-dyn-assoc-p (x) -> bool
+  (and (pairp x) (xal-xif-proper-list-p x) (fx= (xal-list-len x) 3)
+       (symbolp (nth 0 x)) (not (null (nth 0 x))) (equal (str (nth 0 x)) "=")
+       (pairp (nth 1 x)) (xal-xif-proper-list-p (nth 1 x)) (fx= (xal-list-len (nth 1 x)) 1)
+       (xal-t18-trait-sym-p (car (nth 1 x)))
+       (not (null (nth 2 x)))))
+
+;; Validates the tail `<E> ... (= (<A>) T) ...` of a `(dyn (<trait> ...))` type with no duplicate associated types.
+(def xal-t18-dyn-items-p (xs (in-assocs bool) (seen xal-StrSet)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-dyn-assoc-p (car xs))
+     (let ((k (string-downcase (str (car (nth 1 (car xs)))))))
+       (if (has seen k) nil (xal-t18-dyn-items-p (cdr xs) t (put seen k t)))))
+    ((and (not in-assocs) (xal-t18-dyn-eff-arg-p (car xs)))
+     (xal-t18-dyn-items-p (cdr xs) nil seen))
+    (t nil)))
+
+;; Validates a `(dyn <trait>)` or `(dyn (<trait> <E> ... (= (<A>) T) ...))` type in an XIF1 signature stub.
+(def xal-t18-dyn-type-p (x) -> bool
+  (and (pairp x) (xal-xif-proper-list-p x) (fx= (xal-list-len x) 2)
+       (xal-t18-dyn-head-p (car x))
+       (let ((spec (nth 1 x)))
+         (or (xal-t18-trait-sym-p spec)
+             (and (pairp spec) (xal-xif-proper-list-p spec)
+                  (xal-t18-trait-sym-p (car spec))
+                  (xal-t18-dyn-items-p (cdr spec) nil (map)))))))
+
+;; Pushes every associated-type RHS inside a validated `(dyn ...)` form onto `rem` for nested type checking.
+(def xal-t18-dyn-push-items (xs rem)
+  (cond
+    ((not (pairp xs)) rem)
+    ((xal-t18-dyn-assoc-p (car xs)) (xal-t18-dyn-push-items (cdr xs) (cons (nth 2 (car xs)) rem)))
+    (t (xal-t18-dyn-push-items (cdr xs) rem))))
+
+;; Collects nested type expressions from a validated `(dyn ...)` type onto `rem`.
+(def xal-t18-dyn-push-types (x rem)
+  (let ((spec (nth 1 x)))
+    (if (pairp spec) (xal-t18-dyn-push-items (cdr spec) rem) rem)))
+
+;;; ---- Pillar B self-tests
+
+;; Positive and negative checks for Wave-T18 Pillar B feature markers, 9-element trait2, and 7-element impl2 records.
+(def xal-t18-st-meta () -> (? str)
+  (let* ((tr8c "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s) (\"m\" str)) i64 (\"!io\") nil)) nil nil nil)")
+         (tr9 "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))")
+         (im6 "(__xa_impl_meta2 \"store\" (\"mem\") ((\"store-get\" \"__xat_impl_store_mem_storez2dget\")) nil nil)")
+         (im7c "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))")
+         (im7p "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))")
+         (im7b "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") (\"!e\") ((\"store\" \"s\" \"!e\"))))")
+         (im7m "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\" \"!io\")) ((\"store\" \"s\" (\"!e\")))))")
+         (tgen "(__xa_tgen_meta \"lookup\" t (defun (lookup a !e :where (store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\"))) nil (\"store-get\"))")
+         (bad (list "(__xa_xif_feat \"t99\")"
+                    "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s)) i64 (\"!x\") nil)) nil nil nil)"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"bogus\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\" \"!e\") (\"co\" \"inv\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!x\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!io\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!vec\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff () ()))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\" \"inv\")))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) nil))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"show\" \"s\"))))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\"!e\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\":where\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!io\" \"!fs\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!fs\" \"!fs\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!pure\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!x\")) nil))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"z\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))")))
+    (cond
+      ((not (and (xal-xif-valid-meta-p "(__xa_xif_feat \"t15\")")
+                 (xal-xif-valid-meta-p "(__xa_xif_feat \"t18\")")
+                 (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t18\")"))))
+       "Self-test failed: Wave-T18 feature marker validation or dup key")
+      ((not (and (xal-xif-valid-meta-p tr8c) (xal-xif-valid-meta-p tr9) (xal-xif-valid-meta-p im6) (xal-xif-valid-meta-p im7c)
+                 (xal-xif-valid-meta-p im7p) (xal-xif-valid-meta-p im7b) (xal-xif-valid-meta-p im7m)
+                 (xal-xif-valid-meta-p tgen)))
+       "Self-test failed: Wave-T18 rejected a well-formed trait2/impl2/tgen record")
+      ((xal-st-any-valid-meta-p bad)
+       "Self-test failed: Wave-T18 accepted a malformed meta2 or feature record")
+      ((not (equal (xal-xif-trait-methods-of (list tr9) nil) (list (cons "store-get" "store"))))
+       "Self-test failed: 9-element trait2 members were not collected")
+      (t nil))))
+
+;; Interface-level marker gating, overlap invariance over index 6, `:where` list effect args, and `(dyn ...)` stubs.
+(def xal-t18-st-iface () -> (? str)
+  (let* ((tr9 "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))")
+         (im6 "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil)")
+         (im7 "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))")
+         (xif-ok (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM (__xa_xif_feat \"t18\")\nM " tr9 "\nM " im7 "\nS lookup 2 (def (lookup a !e) ((st a) (k str)) -> str !e nil)\n")))
+         (xif-no-t18-tr (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM " tr9 "\n")))
+         (xif-no-t18-im (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM " im7 "\n")))
+         (imap (put (put (map) 0 (vec nil (list im6))) 1 (vec nil (list im7))))
+         (paths (list "u1.xao" "u2.xao")))
+    (cond
+      ((xal-err-of (xal-xif-parse xif-ok))
+       "Self-test failed: XIF1 rejected a valid Wave-T18 interface with t18 marker")
+      ((not (and (xal-err-of (xal-xif-parse xif-no-t18-tr)) (xal-err-of (xal-xif-parse xif-no-t18-im))))
+       "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker")
+      ((not (xal-st-has-p (xal-t15-overlap-check 0 2 imap paths nil) "overlapping impls of trait store"))
+       "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2")
+      ((not (and (xal-xif-valid-stub-p "lookup" "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)")
+                 (xal-xif-valid-stub-p "lookup" "(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)")
+                 (xal-xif-hdr-tparam-p (car (at (try-parse-lisp "(Store a (!io !fs))") 1)))))
+       "Self-test failed: XIF1 rejected :where effect args in generic stub header")
+      ((not (and (xal-xif-valid-stub-p "total" "(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)")
+                 (xal-xif-valid-stub-p "mk" "(def mk () -> (dyn (source !pure)) nil)")
+                 (xal-xif-valid-stub-p "it" "(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)")
+                 (xal-xif-valid-stub-p "bare" "(def bare ((x (dyn show))) -> str nil)")
+                 (xal-xif-valid-stub-p "param-dyn" "(def param-dyn ((dyn i64)) -> i64 nil)")))
+       "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub")
+      ((or (xal-xif-valid-stub-p "bad1" "(def bad1 ((x (dyn))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad2" "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad3" "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad4" "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad5" "(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad6" "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)"))
+       "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub")
+      (t nil))))
+
+;; Runs all Wave-T18 Pillar B linker self-tests, returning the first failure message or nil.
+(def xal-run-self-test-t18 () -> (? str)
+  (or (xal-t18-st-meta) (xal-t18-st-iface)))

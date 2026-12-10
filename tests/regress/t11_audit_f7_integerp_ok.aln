@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T11 audit F7: `integerp` is wired in `tools/xa_eval_ext.aln` as an exact alias of `numberp`, so
+;; `alien-eval` answers it instead of raising `Unbound symbol: integerp` and agrees with the compiled runtime:
+;; true for a fixnum and a BigInt, false for an f64 and every non-number.
+(def main ()
+  (list (integerp 42) (integerp 1000000000000000000000000) (integerp 1.5) (integerp "42") (integerp 'k)
+        (integerp nil) (integerp (list 1))))

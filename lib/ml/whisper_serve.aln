@@ -1,0 +1,960 @@
+;;; lib/ml/whisper_serve.aln -- End-to-end Native FP16 Whisper-Large-v3 speech-to-text GPU engine
+;;;
+;;; Runs Whisper-Large-v3 (1.55B: 128-bin Slaney Log-Mel frontend, 2x Conv1D+GELU, 32-layer
+;;; bidirectional audio encoder with Tensor Core FP16 FlashAttention-2, precomputed 32-layer
+;;; static cross-attention KV caches, and CUDA-Graph-captured 32-layer autoregressive decoder
+;;; with In-CTA Split-K Tensor Core small-M GEMM and 16B-vectorized Split-KV Cross-Attention).
+;;; Native FP16 weights/activations with F32 reductions and exact erf GELU.
+
+(module ml.whisper_serve
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_cublaslt :as lt)
+  (export WhConfig make-whconfig whconfig-enc-layers whconfig-dec-layers whconfig-dim
+          whconfig-n-heads whconfig-head-dim whconfig-ffn whconfig-n-mels whconfig-max-src
+          whconfig-max-tgt whconfig-vocab whconfig-vocab-pad whconfig-eps
+          wh-config-large-v3 wh-config-scaled wh-parse-config-json
+          WhModel whmodel-cfg whmodel-handles whmodel-load-ms whmodel-weight-bytes
+          wh-load-dir! wh-make-synthetic-model! wh-model-free!
+          WhEngine whengine-model whengine-batch whengine-max-t whengine-enc-gid whengine-dec-gid
+          whengine-mel whengine-enc-out whengine-dec-logits whengine-hist whengine-tok whengine-pos-gpu
+          wh-engine-new! wh-engine-free!
+          wh-wav-to-mel! wh-encode! wh-decode-step! wh-transcribe!
+          wh-bench-run! wh-download-f32! wh-download-i32! wh-vram-used-bytes!
+          WhTokenizer wh-load-tokenizer wh-decode-tokens
+          wh-x! wh-call! wh-alloc! wh-free-all!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Whisper encoder-decoder architecture hyper-parameters.
+  (struct WhConfig
+    (enc-layers i64)
+    (dec-layers i64)
+    (dim i64)
+    (n-heads i64)
+    (head-dim i64)
+    (ffn i64)
+    (n-mels i64)
+    (max-src i64)
+    (max-tgt i64)
+    (vocab i64)
+    (vocab-pad i64)
+    (eps f64))
+
+  ;; Rounds n up to a multiple of 16 for Tensor Core alignment.
+  (def- align16 ((n i64)) -> i64
+    (fx* 16 (fx/ (fx+ n 15) 16)))
+
+  ;; Canonical Whisper-Large-v3 configuration (1.55B parameters, 128 Mel bins).
+  (def wh-config-large-v3 () -> WhConfig
+    (make-whconfig 32 32 1280 20 64 5120 128 1500 448 51866 (align16 51866) 0.00001))
+
+  ;; Scaled Whisper configuration for fast synthetic parity and smoke tests.
+  (def wh-config-scaled ((enc-l i64) (dec-l i64) (dim i64) (heads i64) (ffn i64)
+                         (n-mels i64) (max-src i64) (max-tgt i64) (vocab i64)) -> WhConfig
+    (make-whconfig enc-l dec-l dim heads (fx/ dim heads) ffn n-mels max-src max-tgt vocab (align16 vocab) 0.00001))
+
+  ;; Parses a HuggingFace Whisper config.json string into (ok . WhConfig) or (err . msg).
+  (def wh-parse-config-json ((src str)) -> (pair sym any)
+    (let ((dec (sj/decode src)))
+      (if (not (eq (car dec) 'ok))
+        dec
+        (let ((m (cdr dec)))
+          (if (not (mapp m))
+            (cons 'err "wh-parse-config-json: root must be a JSON object")
+            (let* ((el (sj/jget-int m "encoder_layers" 32))
+                   (dl (sj/jget-int m "decoder_layers" 32))
+                   (d (sj/jget-int m "d_model" 1280))
+                   (nh (sj/jget-int m "encoder_attention_heads" 20))
+                   (ffn (sj/jget-int m "encoder_ffn_dim" 5120))
+                   (nm (sj/jget-int m "num_mel_bins" 128))
+                   (ms (sj/jget-int m "max_source_positions" 1500))
+                   (mt (sj/jget-int m "max_target_positions" 448))
+                   (v (sj/jget-int m "vocab_size" 51866)))
+              (if (or (fx< el 1) (fx< dl 1) (fx< d 64) (fx< nh 1) (not (fx= (fxmod d nh) 0)))
+                (cons 'err "wh-parse-config-json: invalid Whisper config fields")
+                (cons 'ok (make-whconfig el dl d nh (fx/ d nh) ffn nm ms mt v (align16 v) 0.00001)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RPC Transport Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Positive per-RPC request id from the monotonic clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1 command over the shared ring when attached (socket fallback).
+  (def wh-x! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (line (cat "V1 " rid " " cmd))
+           (rr (if (fx<= (len line) 2000) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)) (okp (cat "OK " rid)))
+          (cond
+            ((equal resp okp) (cons 'ok ""))
+            ((s/starts-with resp (cat okp " ")) (cons 'ok (sub resp (fx+ (len okp) 1) (len resp))))
+            (t (cons 'err (cat cmd " -> " resp))))))))
+
+  ;; Issues a V1 command and raises on error, returning the reply payload.
+  (def wh-call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (let ((r (wh-x! sess cmd)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "whisper_serve: " (str (cdr r)))))))
+
+  ;; Unwraps (ok . val) or raises a tagged error message.
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "whisper_serve: " what ": " (str (cdr r))))))
+
+  ;; Joins mixed string/int/float tokens with single spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Converts each item in xs to string.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Allocates an uninitialized device slot and returns its handle.
+  (def wh-alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((v (s/parse-int-strict (s/trim (wh-call! sess (cat "ALLOC " dt " " (str n)))))))
+      (if (null v) (error "whisper_serve: ALLOC returned no handle") v)))
+
+  ;; Allocates and zero-fills a device slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (wh-alloc! sess dt n)))
+      (wh-call! sess (cat "WHISPER_ZERO " (str h)))
+      h))
+
+  ;; Frees every handle in hs (ignoring already-freed slots).
+  (def wh-free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t (let ((_f (wh-x! sess (cat "FREE " (str (car hs)))))) (wh-free-all! sess (cdr hs)))))
+
+  ;; Allocates n identical zeroed slots and returns their handles.
+  (def- alloc-many! ((sess rt/RtSession) (dt str) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) (reverse acc) (alloc-many! sess dt (fx- n 1) numel (cons (zalloc! sess dt numel) acc))))
+
+  ;; Fills a mutable i32-vec from an i64 list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Overwrites an existing device i32 slot in place without moving its device address.
+  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let* (((v !i32-vec) (i32-vec-make (length xs) 0))
+           (src (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+      (wh-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
+      (wh-call! sess (cat "FREE " (str src)))
+      t))
+
+  ;; Builds a list repeating val n times.
+  (def- rep-i64 ((val i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-i64 val (fx- n 1) (cons val acc))))
+
+  ;; Queries driver-reported VRAM currently in use (total - free bytes) via POOL_STATS.
+  (def wh-vram-used-bytes! ((sess rt/RtSession)) -> i64 (!io !net !try)
+    (let* ((line (wh-call! sess "POOL_STATS"))
+           (toks (s/split-ws line))
+           (free-b (kv-find-int toks "driver_free_bytes=" 0))
+           (tot-b (kv-find-int toks "driver_total_bytes=" 0)))
+      (if (fx> tot-b free-b) (fx- tot-b free-b) 0)))
+
+  ;; Finds a key=int token in a whitespace-split reply.
+  (def- kv-find-int ((toks (list str)) (prefix str) (defv i64)) -> i64
+    (cond
+      ((null toks) defv)
+      ((s/starts-with (car toks) prefix)
+       (let ((v (s/parse-int-strict (sub (car toks) (len prefix) (len (car toks))))))
+         (if (null v) defv v)))
+      (t (kv-find-int (cdr toks) prefix defv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model Representation & Checkpoint Loading (Native FP16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One Whisper Transformer encoder layer (fused QKV weight/bias, O, FFN, LayerNorms).
+  (struct WhEncLayer
+    (ln1-w i64) (ln1-b i64)
+    (qkv-w i64) (qkv-b i64)
+    (o-w i64) (o-b i64)
+    (ln2-w i64) (ln2-b i64)
+    (fc1-w i64) (fc1-b i64)
+    (fc2-w i64) (fc2-b i64))
+
+  ;; One Whisper Transformer decoder layer (fused self-QKV, cross-Q, fused cross-KV, O, FFN, LayerNorms).
+  (struct WhDecLayer
+    (ln1-w i64) (ln1-b i64)
+    (sqkv-w i64) (sqkv-b i64)
+    (so-w i64) (so-b i64)
+    (ln2-w i64) (ln2-b i64)
+    (cq-w i64) (cq-b i64)
+    (ckv-w i64) (ckv-b i64)
+    (co-w i64) (co-b i64)
+    (ln3-w i64) (ln3-b i64)
+    (fc1-w i64) (fc1-b i64)
+    (fc2-w i64) (fc2-b i64))
+
+  ;; Loaded Whisper model weights on GPU (native FP16).
+  (struct WhModel
+    (cfg WhConfig)
+    (conv1-w i64) (conv1-b i64)
+    (conv2-w i64) (conv2-b i64)
+    (enc-pos i64) (enc-ln-w i64) (enc-ln-b i64)
+    (enc-layers (list WhEncLayer))
+    (dec-tok i64) (dec-pos i64) (dec-ln-w i64) (dec-ln-b i64)
+    (dec-layers (list WhDecLayer))
+    (handles (list i64))
+    (load-ms f64)
+    (weight-bytes i64))
+
+  ;; Loads a single native FP16 tensor by name from an open safetensors file.
+  (def- ld-f16! ((sess rt/RtSession) (fid i64) (name str)) -> i64 (!io !net !try)
+    (ok! name (st/st-load! sess fid name "f16")))
+
+  ;; Loads and fuses [q; k; v] weights [3*d, d] and [q_b; 0; v_b] biases [3*d] in FP16.
+  (def- ld-fused-qkv! ((sess rt/RtSession) (fid i64) (pfx str) (d i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((dd (fx* d d))
+           (w (wh-alloc! sess "f16" (fx* 3 dd)))
+           (b (zalloc! sess "f16" (fx* 3 d))))
+      (ok! "q_w" (st/st-load-into! sess fid (cat pfx "q_proj.weight") w 0))
+      (ok! "k_w" (st/st-load-into! sess fid (cat pfx "k_proj.weight") w dd))
+      (ok! "v_w" (st/st-load-into! sess fid (cat pfx "v_proj.weight") w (fx* 2 dd)))
+      (ok! "q_b" (st/st-load-into! sess fid (cat pfx "q_proj.bias") b 0))
+      (ok! "v_b" (st/st-load-into! sess fid (cat pfx "v_proj.bias") b (fx* 2 d)))
+      (cons w b)))
+
+  ;; Loads and fuses cross-attention [k; v] weights [2*d, d] and [0; v_b] biases [2*d] in FP16.
+  (def- ld-fused-kv! ((sess rt/RtSession) (fid i64) (pfx str) (d i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((dd (fx* d d))
+           (w (wh-alloc! sess "f16" (fx* 2 dd)))
+           (b (zalloc! sess "f16" (fx* 2 d))))
+      (ok! "ck_w" (st/st-load-into! sess fid (cat pfx "k_proj.weight") w 0))
+      (ok! "cv_w" (st/st-load-into! sess fid (cat pfx "v_proj.weight") w dd))
+      (ok! "cv_b" (st/st-load-into! sess fid (cat pfx "v_proj.bias") b d))
+      (cons w b)))
+
+  ;; Loads encoder layers l..n-1 from safetensors fid, accumulating handles.
+  (def- ld-enc-layers! ((sess rt/RtSession) (fid i64) (c WhConfig) (l i64)
+                        (lys (list WhEncLayer)) (hs (list i64)))
+    -> (pair (list WhEncLayer) (list i64)) (!io !net !try)
+    (if (fx>= l (whconfig-enc-layers c))
+      (cons (reverse lys) hs)
+      (let* ((d (whconfig-dim c))
+             (p (cat "model.encoder.layers." (str l) "."))
+             (ln1w (ld-f16! sess fid (cat p "self_attn_layer_norm.weight")))
+             (ln1b (ld-f16! sess fid (cat p "self_attn_layer_norm.bias")))
+             (qkv (ld-fused-qkv! sess fid (cat p "self_attn.") d))
+             (ow (ld-f16! sess fid (cat p "self_attn.out_proj.weight")))
+             (ob (ld-f16! sess fid (cat p "self_attn.out_proj.bias")))
+             (ln2w (ld-f16! sess fid (cat p "final_layer_norm.weight")))
+             (ln2b (ld-f16! sess fid (cat p "final_layer_norm.bias")))
+             (f1w (ld-f16! sess fid (cat p "fc1.weight")))
+             (f1b (ld-f16! sess fid (cat p "fc1.bias")))
+             (f2w (ld-f16! sess fid (cat p "fc2.weight")))
+             (f2b (ld-f16! sess fid (cat p "fc2.bias")))
+             (ly (make-whenclayer ln1w ln1b (car qkv) (cdr qkv) ow ob ln2w ln2b f1w f1b f2w f2b))
+             (nhs (append (list ln1w ln1b (car qkv) (cdr qkv) ow ob ln2w ln2b f1w f1b f2w f2b) hs)))
+        (ld-enc-layers! sess fid c (fx+ l 1) (cons ly lys) nhs))))
+
+  ;; Loads decoder layers l..n-1 from safetensors fid, accumulating handles.
+  (def- ld-dec-layers! ((sess rt/RtSession) (fid i64) (c WhConfig) (l i64)
+                        (lys (list WhDecLayer)) (hs (list i64)))
+    -> (pair (list WhDecLayer) (list i64)) (!io !net !try)
+    (if (fx>= l (whconfig-dec-layers c))
+      (cons (reverse lys) hs)
+      (let* ((d (whconfig-dim c))
+             (p (cat "model.decoder.layers." (str l) "."))
+             (ln1w (ld-f16! sess fid (cat p "self_attn_layer_norm.weight")))
+             (ln1b (ld-f16! sess fid (cat p "self_attn_layer_norm.bias")))
+             (sqkv (ld-fused-qkv! sess fid (cat p "self_attn.") d))
+             (sow (ld-f16! sess fid (cat p "self_attn.out_proj.weight")))
+             (sob (ld-f16! sess fid (cat p "self_attn.out_proj.bias")))
+             (ln2w (ld-f16! sess fid (cat p "encoder_attn_layer_norm.weight")))
+             (ln2b (ld-f16! sess fid (cat p "encoder_attn_layer_norm.bias")))
+             (cqw (ld-f16! sess fid (cat p "encoder_attn.q_proj.weight")))
+             (cqb (ld-f16! sess fid (cat p "encoder_attn.q_proj.bias")))
+             (ckv (ld-fused-kv! sess fid (cat p "encoder_attn.") d))
+             (cow (ld-f16! sess fid (cat p "encoder_attn.out_proj.weight")))
+             (cob (ld-f16! sess fid (cat p "encoder_attn.out_proj.bias")))
+             (ln3w (ld-f16! sess fid (cat p "final_layer_norm.weight")))
+             (ln3b (ld-f16! sess fid (cat p "final_layer_norm.bias")))
+             (f1w (ld-f16! sess fid (cat p "fc1.weight")))
+             (f1b (ld-f16! sess fid (cat p "fc1.bias")))
+             (f2w (ld-f16! sess fid (cat p "fc2.weight")))
+             (f2b (ld-f16! sess fid (cat p "fc2.bias")))
+             (ly (make-whdeclayer ln1w ln1b (car sqkv) (cdr sqkv) sow sob ln2w ln2b
+                                  cqw cqb (car ckv) (cdr ckv) cow cob ln3w ln3b f1w f1b f2w f2b))
+             (nhs (append (list ln1w ln1b (car sqkv) (cdr sqkv) sow sob ln2w ln2b
+                                cqw cqb (car ckv) (cdr ckv) cow cob ln3w ln3b f1w f1b f2w f2b) hs)))
+        (ld-dec-layers! sess fid c (fx+ l 1) (cons ly lys) nhs))))
+
+  ;; Preps a Conv1D weight [C_out, C_in, 3] into [C_out, 3*C_in] and frees the raw slot.
+  (def- prep-conv1d! ((sess rt/RtSession) (raw i64) (cout i64) (cin i64)) -> i64 (!io !net !try)
+    (let ((dst (wh-alloc! sess "f16" (fx* cout (fx* cin 3)))))
+      (wh-call! sess (j (list "WHISPER_CONV1D_WPREP" raw dst cout cin 3)))
+      (wh-call! sess (cat "FREE " (str raw)))
+      dst))
+
+  ;; Loads a HuggingFace Whisper checkpoint directory (config.json + model.safetensors) to GPU FP16.
+  (def wh-load-dir! ((sess rt/RtSession) (ckpt-dir str)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((cfg-p (sh/path-join ckpt-dir "config.json"))
+           (st-p (sh/path-join ckpt-dir "model.safetensors"))
+           (cfg-r (wh-parse-config-json (read-file cfg-p))))
+      (if (eq (car cfg-r) 'err)
+        cfg-r
+        (let* ((c (cdr cfg-r))
+               (t0 (sys-time-ns))
+               (op (st/st-open! sess st-p)))
+          (if (eq (car op) 'err)
+            op
+            (let* ((fid (car (cdr op)))
+                   (d (whconfig-dim c)) (nm (whconfig-n-mels c)) (vp (whconfig-vocab-pad c))
+                   (res (xa-try (lambda ()
+                          (wh-call! sess "WHISPER_PREPARE")
+                          (let* ((c1raw (ld-f16! sess fid "model.encoder.conv1.weight"))
+                                 (c1w (prep-conv1d! sess c1raw d nm))
+                                 (c1b (ld-f16! sess fid "model.encoder.conv1.bias"))
+                                 (c2raw (ld-f16! sess fid "model.encoder.conv2.weight"))
+                                 (c2w (prep-conv1d! sess c2raw d d))
+                                 (c2b (ld-f16! sess fid "model.encoder.conv2.bias"))
+                                 (epos (ld-f16! sess fid "model.encoder.embed_positions.weight"))
+                                 (elnw (ld-f16! sess fid "model.encoder.layer_norm.weight"))
+                                 (elnb (ld-f16! sess fid "model.encoder.layer_norm.bias"))
+                                 (enc-r (ld-enc-layers! sess fid c 0 nil nil))
+                                 (dtok (zalloc! sess "f16" (fx* vp d)))
+                                 (_dt (ok! "dec_tok" (st/st-load-into! sess fid "model.decoder.embed_tokens.weight" dtok 0)))
+                                 (dpos (ld-f16! sess fid "model.decoder.embed_positions.weight"))
+                                 (dlnw (ld-f16! sess fid "model.decoder.layer_norm.weight"))
+                                 (dlnb (ld-f16! sess fid "model.decoder.layer_norm.bias"))
+                                 (dec-r (ld-dec-layers! sess fid c 0 nil nil))
+                                 (base-hs (list c1w c1b c2w c2b epos elnw elnb dtok dpos dlnw dlnb))
+                                 (all-hs (append base-hs (append (cdr enc-r) (cdr dec-r))))
+                                 (_s (wh-call! sess "SYNC"))
+                                 (_tr (wh-call! sess "L3_TRIM_POOL"))
+                                 (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+                                 (wb (nth 2 (cdr op))))
+                            (make-whmodel c c1w c1b c2w c2b epos elnw elnb (car enc-r)
+                                          dtok dpos dlnw dlnb (car dec-r) all-hs ms wb)))))
+                   (_cl (st/st-close! sess fid)))
+              (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))))))
+
+  ;; Allocates an FP16 slot filled with deterministic Gaussian-like random values.
+  (def- randn-f16! ((sess rt/RtSession) (n i64) (seed i64) (mean f64) (sd f64)) -> i64 (!io !net !try)
+    (let ((h (wh-alloc! sess "f16" n)))
+      (wh-call! sess (j (list "WHISPER_RANDN_F16" h seed mean sd)))
+      h))
+
+  ;; Builds synthetic encoder layers for unit testing without checkpoint files.
+  (def- syn-enc-layers! ((sess rt/RtSession) (c WhConfig) (l i64) (seed i64)
+                         (lys (list WhEncLayer)) (hs (list i64)))
+    -> (pair (list WhEncLayer) (list i64)) (!io !net !try)
+    (if (fx>= l (whconfig-enc-layers c))
+      (cons (reverse lys) hs)
+      (let* ((d (whconfig-dim c)) (f (whconfig-ffn c)) (s0 (fx+ seed (fx* l 17)))
+             (ln1w (randn-f16! sess d (fx+ s0 1) 1.0 0.02)) (ln1b (zalloc! sess "f16" d))
+             (qkvw (randn-f16! sess (fx* 3 (fx* d d)) (fx+ s0 2) 0.0 0.02))
+             (qkvb (zalloc! sess "f16" (fx* 3 d)))
+             (ow (randn-f16! sess (fx* d d) (fx+ s0 3) 0.0 0.02)) (ob (zalloc! sess "f16" d))
+             (ln2w (randn-f16! sess d (fx+ s0 4) 1.0 0.02)) (ln2b (zalloc! sess "f16" d))
+             (f1w (randn-f16! sess (fx* f d) (fx+ s0 5) 0.0 0.02)) (f1b (zalloc! sess "f16" f))
+             (f2w (randn-f16! sess (fx* d f) (fx+ s0 6) 0.0 0.02)) (f2b (zalloc! sess "f16" d))
+             (ly (make-whenclayer ln1w ln1b qkvw qkvb ow ob ln2w ln2b f1w f1b f2w f2b))
+             (nhs (append (list ln1w ln1b qkvw qkvb ow ob ln2w ln2b f1w f1b f2w f2b) hs)))
+        (syn-enc-layers! sess c (fx+ l 1) seed (cons ly lys) nhs))))
+
+  ;; Builds synthetic decoder layers for unit testing without checkpoint files.
+  (def- syn-dec-layers! ((sess rt/RtSession) (c WhConfig) (l i64) (seed i64)
+                         (lys (list WhDecLayer)) (hs (list i64)))
+    -> (pair (list WhDecLayer) (list i64)) (!io !net !try)
+    (if (fx>= l (whconfig-dec-layers c))
+      (cons (reverse lys) hs)
+      (let* ((d (whconfig-dim c)) (f (whconfig-ffn c)) (s0 (fx+ seed (fx* l 29)))
+             (ln1w (randn-f16! sess d (fx+ s0 1) 1.0 0.02)) (ln1b (zalloc! sess "f16" d))
+             (sqkvw (randn-f16! sess (fx* 3 (fx* d d)) (fx+ s0 2) 0.0 0.02))
+             (sqkvb (zalloc! sess "f16" (fx* 3 d)))
+             (sow (randn-f16! sess (fx* d d) (fx+ s0 3) 0.0 0.02)) (sob (zalloc! sess "f16" d))
+             (ln2w (randn-f16! sess d (fx+ s0 4) 1.0 0.02)) (ln2b (zalloc! sess "f16" d))
+             (cqw (randn-f16! sess (fx* d d) (fx+ s0 5) 0.0 0.02)) (cqb (zalloc! sess "f16" d))
+             (ckvw (randn-f16! sess (fx* 2 (fx* d d)) (fx+ s0 6) 0.0 0.02))
+             (ckvb (zalloc! sess "f16" (fx* 2 d)))
+             (cow (randn-f16! sess (fx* d d) (fx+ s0 7) 0.0 0.02)) (cob (zalloc! sess "f16" d))
+             (ln3w (randn-f16! sess d (fx+ s0 8) 1.0 0.02)) (ln3b (zalloc! sess "f16" d))
+             (f1w (randn-f16! sess (fx* f d) (fx+ s0 9) 0.0 0.02)) (f1b (zalloc! sess "f16" f))
+             (f2w (randn-f16! sess (fx* d f) (fx+ s0 10) 0.0 0.02)) (f2b (zalloc! sess "f16" d))
+             (ly (make-whdeclayer ln1w ln1b sqkvw sqkvb sow sob ln2w ln2b
+                                  cqw cqb ckvw ckvb cow cob ln3w ln3b f1w f1b f2w f2b))
+             (nhs (append (list ln1w ln1b sqkvw sqkvb sow sob ln2w ln2b
+                                cqw cqb ckvw ckvb cow cob ln3w ln3b f1w f1b f2w f2b) hs)))
+        (syn-dec-layers! sess c (fx+ l 1) seed (cons ly lys) nhs))))
+
+  ;; Creates a deterministic synthetic Whisper model on GPU for offline unit tests.
+  (def wh-make-synthetic-model! ((sess rt/RtSession) (c WhConfig) (seed i64)) -> (pair sym any) (!io !net !try)
+    (let ((res (xa-try (lambda ()
+                 (wh-call! sess "WHISPER_PREPARE")
+                 (let* ((d (whconfig-dim c)) (nm (whconfig-n-mels c)) (ms (whconfig-max-src c))
+                        (mt (whconfig-max-tgt c)) (vp (whconfig-vocab-pad c))
+                        (c1w (randn-f16! sess (fx* d (fx* nm 3)) (fx+ seed 1) 0.0 0.02))
+                        (c1b (zalloc! sess "f16" d))
+                        (c2w (randn-f16! sess (fx* d (fx* d 3)) (fx+ seed 2) 0.0 0.02))
+                        (c2b (zalloc! sess "f16" d))
+                        (epos (randn-f16! sess (fx* ms d) (fx+ seed 3) 0.0 0.02))
+                        (elnw (randn-f16! sess d (fx+ seed 4) 1.0 0.02))
+                        (elnb (zalloc! sess "f16" d))
+                        (enc-r (syn-enc-layers! sess c 0 (fx+ seed 100) nil nil))
+                        (dtok (randn-f16! sess (fx* vp d) (fx+ seed 5) 0.0 0.02))
+                        (dpos (randn-f16! sess (fx* mt d) (fx+ seed 6) 0.0 0.02))
+                        (dlnw (randn-f16! sess d (fx+ seed 7) 1.0 0.02))
+                        (dlnb (zalloc! sess "f16" d))
+                        (dec-r (syn-dec-layers! sess c 0 (fx+ seed 1000) nil nil))
+                        (base-hs (list c1w c1b c2w c2b epos elnw elnb dtok dpos dlnw dlnb))
+                        (all-hs (append base-hs (append (cdr enc-r) (cdr dec-r)))))
+                   (wh-call! sess "SYNC")
+                   (make-whmodel c c1w c1b c2w c2b epos elnw elnb (car enc-r)
+                                 dtok dpos dlnw dlnb (car dec-r) all-hs 0.0 0))))))
+      (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))
+
+  ;; Frees every GPU weight slot owned by a WhModel.
+  (def wh-model-free! ((sess rt/RtSession) (m WhModel)) -> bool (!io !net !try)
+    (wh-free-all! sess (whmodel-handles m)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine Construction, Encoder & Decoder Execution (CUDA-Graph-Captured)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static per-batch Whisper execution state, caches, and captured CUDA graphs.
+  (struct WhEngine
+    (model WhModel)
+    (batch i64) (max-t i64) (cross-splits i64) (use-graph bool)
+    ;; Audio frontend scratch (1 clip at a time to keep VRAM compact)
+    (dft-w i64) (mel-fb i64) (wav-buf i64) (frames-buf i64) (dft-buf i64) (pow-buf i64) (mlin-buf i64)
+    ;; Encoder input and scratch (enc-big reused for col2, enc-qkv, enc-ffn, enc-ckv; enc-q reused for col1)
+    (mel i64) (c1out i64) (enc-h i64) (enc-h2 i64) (enc-out i64)
+    (enc-q i64) (enc-k i64) (enc-v i64) (enc-o i64) (enc-big i64)
+    ;; Static 32-layer encoder cross-attention KV caches and growing self-KV caches
+    (cross-k (list i64)) (cross-v (list i64))
+    (self-k (list i64)) (self-v (list i64))
+    ;; Decoder step state and scratch
+    (tok i64) (pos-gpu i64) (hist i64)
+    (dec-h i64) (dec-h2 i64) (dec-xn i64) (dec-qkv i64) (dec-attn i64) (dec-ffn i64)
+    (dec-logits i64) (cross-scr i64)
+    ;; Captured CUDA Graph IDs (0 when eager)
+    (enc-gid i64) (dec-gid i64)
+    (handles (list i64)))
+
+  ;; Selects Split-KV partition count for static cross-attention decode to saturate all 108 SMs.
+  (def- pick-cross-splits ((b i64) (s-enc i64)) -> i64
+    (cond
+      ((fx< s-enc 128) 1)
+      ((fx= b 1) 16)
+      ((fx<= b 4) 8)
+      ((fx<= b 8) 4)
+      ((fx<= b 16) 2)
+      (t 1)))
+
+  ;; Emits one Whisper encoder layer (native FP16 Tensor Core FlashAttention-2 + fused LayerNorm).
+  (def- emit-enc-layer! ((sess rt/RtSession) (e WhEngine) (ly WhEncLayer) (next-lw i64) (next-lb i64))
+    -> bool (!io !net !try)
+    (let* ((c (whmodel-cfg (whengine-model e)))
+           (b (whengine-batch e)) (s (whconfig-max-src c)) (d (whconfig-dim c))
+           (h (whconfig-n-heads c)) (hd (whconfig-head-dim c)) (f (whconfig-ffn c))
+           (bs (fx* b s)) (sc (f64/ 1.0 (f64sqrt (f64 hd)))) (eps (whconfig-eps c))
+           (eh (whengine-enc-h e)) (eh2 (whengine-enc-h2 e)) (xn (whengine-enc-out e))
+           (big (whengine-enc-big e)))
+      (ok! "enc qkv" (lt/lt-gemm-bias! sess xn (whenclayer-qkv-w ly) big bs (fx* 3 d) d nil t (whenclayer-qkv-b ly)))
+      (wh-call! sess (j (list "WHISPER_SPLIT_QKV_BHSD" big (whengine-enc-q e) (whengine-enc-k e)
+                              (whengine-enc-v e) b s h hd)))
+      (wh-call! sess (j (list "WHISPER_ENC_ATTN_F16" (whengine-enc-q e) (whengine-enc-k e)
+                              (whengine-enc-v e) (whengine-enc-o e) b h s hd sc)))
+      (wh-call! sess (j (list "WHISPER_BHSD_TO_BSD" (whengine-enc-o e) eh2 b h s hd)))
+      (ok! "enc o" (lt/lt-gemm-bias! sess eh2 (whenclayer-o-w ly) big bs d d nil t (whenclayer-o-b ly)))
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" eh big 0
+                              (whenclayer-ln2-w ly) (whenclayer-ln2-b ly) eh xn bs d eps)))
+      (ok! "enc fc1" (lt/lt-gemm-bias! sess xn (whenclayer-fc1-w ly) big bs f d nil t (whenclayer-fc1-b ly)))
+      (wh-call! sess (j (list "WHISPER_GELU_EXACT" big big (fx* bs f))))
+      (ok! "enc fc2" (lt/lt-gemm-bias! sess big (whenclayer-fc2-w ly) eh2 bs d f nil t (whenclayer-fc2-b ly)))
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" eh eh2 0
+                              next-lw next-lb eh xn bs d eps)))
+      t))
+
+  ;; Emits all encoder layers sequentially, fusing each layer's residual into the next LayerNorm.
+  (def- emit-enc-layers! ((sess rt/RtSession) (e WhEngine) (lys (list WhEncLayer))) -> bool (!io !net !try)
+    (if (null lys)
+      t
+      (let* ((m (whengine-model e))
+             (nxt (cdr lys))
+             (nlw (if (null nxt) (whmodel-enc-ln-w m) (whenclayer-ln1-w (car nxt))))
+             (nlb (if (null nxt) (whmodel-enc-ln-b m) (whenclayer-ln1-b (car nxt)))))
+        (emit-enc-layer! sess e (car lys) nlw nlb)
+        (emit-enc-layers! sess e nxt))))
+
+  ;; Precomputes static encoder cross-attention K/V caches for all decoder layers.
+  (def- emit-cross-kv! ((sess rt/RtSession) (e WhEngine) (dlys (list WhDecLayer))
+                        (cks (list i64)) (cvs (list i64))) -> bool (!io !net !try)
+    (if (null dlys)
+      t
+      (let* ((c (whmodel-cfg (whengine-model e)))
+             (b (whengine-batch e)) (s (whconfig-max-src c)) (d (whconfig-dim c))
+             (h (whconfig-n-heads c)) (hd (whconfig-head-dim c)) (bs (fx* b s))
+             (ly (car dlys)) (big (whengine-enc-big e)))
+        (ok! "cross kv" (lt/lt-gemm-bias! sess (whengine-enc-out e) (whdeclayer-ckv-w ly) big
+                                          bs (fx* 2 d) d nil t (whdeclayer-ckv-b ly)))
+        (wh-call! sess (j (list "WHISPER_SPLIT_KV_BHSD" big (car cks) (car cvs) b s h hd)))
+        (emit-cross-kv! sess e (cdr dlys) (cdr cks) (cdr cvs)))))
+
+  ;; Emits the full audio encoder (Conv1 + Conv2 + PosEmb + 32 layers + Final LN + 32 cross-KV).
+  ;; Reuses enc-big for col1/col2/qkv/ffn/ckv to minimize peak VRAM.
+  (def- emit-encode-ops! ((sess rt/RtSession) (e WhEngine)) -> bool (!io !net !try)
+    (let* ((m (whengine-model e)) (c (whmodel-cfg m))
+           (b (whengine-batch e)) (nm (whconfig-n-mels c)) (s (whconfig-max-src c))
+           (t-in (fx* 2 s)) (d (whconfig-dim c)) (eps (whconfig-eps c))
+           (first-ly (car (whmodel-enc-layers m))))
+      (wh-call! sess (j (list "WHISPER_IM2COL_CONV1" (whengine-mel e) (whengine-enc-big e) b nm t-in)))
+      (ok! "conv1" (lt/lt-gemm-bias! sess (whengine-enc-big e) (whmodel-conv1-w m) (whengine-c1out e)
+                                     (fx* b t-in) d (fx* 3 nm) nil t (whmodel-conv1-b m)))
+      (wh-call! sess (j (list "WHISPER_GELU_IM2COL_S2" (whengine-c1out e) (whengine-enc-big e) b t-in d)))
+      (ok! "conv2" (lt/lt-gemm-bias! sess (whengine-enc-big e) (whmodel-conv2-w m) (whengine-enc-h2 e)
+                                     (fx* b s) d (fx* 3 d) nil t (whmodel-conv2-b m)))
+      (wh-call! sess (j (list "WHISPER_GELU_ADD_POS" (whengine-enc-h2 e) (whmodel-enc-pos m)
+                              (whengine-enc-h e) b s d)))
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" (whengine-enc-h e) 0 0
+                              (whenclayer-ln1-w first-ly) (whenclayer-ln1-b first-ly)
+                              0 (whengine-enc-out e) (fx* b s) d eps)))
+      (emit-enc-layers! sess e (whmodel-enc-layers m))
+      (emit-cross-kv! sess e (whmodel-dec-layers m) (whengine-cross-k e) (whengine-cross-v e))
+      t))
+
+  ;; Dispatches a decoder linear projection: 16B-vectorized FP16 GEMV for B=1, cuBLASLt TC for B>=2.
+  (def- dec-linear! ((sess rt/RtSession) (x i64) (w i64) (bias i64) (out i64)
+                     (b i64) (n i64) (k i64) (gelu bool)) -> bool (!io !net !try)
+    (if (fx= b 1)
+      (wh-call! sess (j (list "WHISPER_F16_GEMM_SMALLM" x w bias out b n k (if gelu 1 0))))
+      (let ((_g (if (fx= bias 0)
+                  (ok! "dec gemm" (lt/lt-gemm! sess x w out b n k nil t))
+                  (ok! "dec gemm b" (lt/lt-gemm-bias! sess x w out b n k nil t bias)))))
+        (if gelu (wh-call! sess (j (list "WHISPER_GELU_EXACT" out out (fx* b n)))) "")))
+    t)
+
+  ;; Emits one decoder layer (self-attn, static cross-attn, FFN, fused residual+bias+LayerNorm).
+  (def- emit-dec-layer! ((sess rt/RtSession) (e WhEngine) (ly WhDecLayer)
+                         (sk i64) (sv i64) (ck i64) (cv i64) (next-lw i64) (next-lb i64))
+    -> bool (!io !net !try)
+    (let* ((c (whmodel-cfg (whengine-model e)))
+           (b (whengine-batch e)) (d (whconfig-dim c)) (h (whconfig-n-heads c)) (hd (whconfig-head-dim c))
+           (f (whconfig-ffn c)) (s-enc (whconfig-max-src c)) (mt (whengine-max-t e))
+           (sc (f64/ 1.0 (f64sqrt (f64 hd)))) (eps (whconfig-eps c))
+           (dh (whengine-dec-h e)) (dh2 (whengine-dec-h2 e)) (xn (whengine-dec-xn e))
+           (qkv (whengine-dec-qkv e)) (att (whengine-dec-attn e)) (ffn (whengine-dec-ffn e)))
+      (dec-linear! sess xn (whdeclayer-sqkv-w ly) (whdeclayer-sqkv-b ly) qkv b (fx* 3 d) d nil)
+      (wh-call! sess (j (list "WHISPER_SELF_ATTN_DECODE" qkv sk sv att (whengine-pos-gpu e) b h mt hd sc)))
+      (dec-linear! sess att (whdeclayer-so-w ly) (whdeclayer-so-b ly) dh2 b d d nil)
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" dh dh2 0
+                              (whdeclayer-ln2-w ly) (whdeclayer-ln2-b ly) dh xn b d eps)))
+      (dec-linear! sess xn (whdeclayer-cq-w ly) (whdeclayer-cq-b ly) qkv b d d nil)
+      (wh-call! sess (j (list "WHISPER_CROSS_ATTN_DECODE" qkv ck cv att (whengine-cross-scr e)
+                              b h s-enc hd (whengine-cross-splits e) sc)))
+      (dec-linear! sess att (whdeclayer-co-w ly) (whdeclayer-co-b ly) dh2 b d d nil)
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" dh dh2 0
+                              (whdeclayer-ln3-w ly) (whdeclayer-ln3-b ly) dh xn b d eps)))
+      (dec-linear! sess xn (whdeclayer-fc1-w ly) (whdeclayer-fc1-b ly) ffn b f d t)
+      (dec-linear! sess ffn (whdeclayer-fc2-w ly) (whdeclayer-fc2-b ly) dh2 b d f nil)
+      (wh-call! sess (j (list "WHISPER_LAYERNORM_F16" dh dh2 0
+                              next-lw next-lb dh xn b d eps)))
+      t))
+
+  ;; Emits all decoder layers sequentially.
+  (def- emit-dec-layers! ((sess rt/RtSession) (e WhEngine) (lys (list WhDecLayer))
+                          (sks (list i64)) (svs (list i64)) (cks (list i64)) (cvs (list i64)))
+    -> bool (!io !net !try)
+    (if (null lys)
+      t
+      (let* ((m (whengine-model e))
+             (nxt (cdr lys))
+             (nlw (if (null nxt) (whmodel-dec-ln-w m) (whdeclayer-ln1-w (car nxt))))
+             (nlb (if (null nxt) (whmodel-dec-ln-b m) (whdeclayer-ln1-b (car nxt)))))
+        (emit-dec-layer! sess e (car lys) (car sks) (car svs) (car cks) (car cvs) nlw nlb)
+        (emit-dec-layers! sess e nxt (cdr sks) (cdr svs) (cdr cks) (cdr cvs)))))
+
+  ;; Emits one full decode step (Embed+LN0 -> 32 layers -> Tied LM Head -> Argmax -> Pos+1).
+  (def- emit-decode-ops! ((sess rt/RtSession) (e WhEngine)) -> bool (!io !net !try)
+    (let* ((m (whengine-model e)) (c (whmodel-cfg m)) (b (whengine-batch e))
+           (d (whconfig-dim c)) (v (whconfig-vocab c)) (vp (whconfig-vocab-pad c))
+           (mt (whengine-max-t e)) (ly0 (car (whmodel-dec-layers m))))
+      (wh-call! sess (j (list "WHISPER_DEC_EMBED_LN" (whengine-tok e) (whengine-pos-gpu e)
+                              (whmodel-dec-tok m) (whmodel-dec-pos m)
+                              (whdeclayer-ln1-w ly0) (whdeclayer-ln1-b ly0)
+                              (whengine-dec-h e) (whengine-dec-xn e) b d v (whconfig-max-tgt c)
+                              (whconfig-eps c))))
+      (emit-dec-layers! sess e (whmodel-dec-layers m)
+                        (whengine-self-k e) (whengine-self-v e)
+                        (whengine-cross-k e) (whengine-cross-v e))
+      (if (fx= b 1)
+        (dec-linear! sess (whengine-dec-xn e) (whmodel-dec-tok m) 0 (whengine-dec-logits e) b vp d nil)
+        (ok! "lm head" (lt/lt-gemm! sess (whengine-dec-xn e) (whmodel-dec-tok m) (whengine-dec-logits e) b vp d nil t)))
+      (wh-call! sess (j (list "WHISPER_ARGMAX_STEP" (whengine-dec-logits e) (whengine-tok e)
+                              (whengine-hist e) (whengine-pos-gpu e) b v vp mt 1)))
+      (wh-call! sess (j (list "WHISPER_POS_ADVANCE" (whengine-pos-gpu e) 1)))
+      t))
+
+  ;; Captures the full encoder + static cross-KV CUDA graph.
+  (def- capture-enc-graph! ((sess rt/RtSession) (e WhEngine)) -> i64 (!io !net !try)
+    (ok! "cg begin enc" (cg/cg-begin! sess))
+    (let ((cap (xa-try (lambda () (emit-encode-ops! sess e)))))
+      (if (eq (at cap 0) 'ok)
+        (ok! "cg end enc" (cg/cg-end! sess))
+        (let ((_e (cg/cg-end! sess)))
+          (error (cat "whisper_serve: enc graph capture failed: " (str (at cap 1))))))))
+
+  ;; Captures the full 32-layer decode step CUDA graph.
+  (def- capture-dec-graph! ((sess rt/RtSession) (e WhEngine)) -> i64 (!io !net !try)
+    (ok! "cg begin dec" (cg/cg-begin! sess))
+    (let ((cap (xa-try (lambda () (emit-decode-ops! sess e)))))
+      (if (eq (at cap 0) 'ok)
+        (ok! "cg end dec" (cg/cg-end! sess))
+        (let ((_e (cg/cg-end! sess)))
+          (error (cat "whisper_serve: dec graph capture failed: " (str (at cap 1))))))))
+
+  ;; Creates a Whisper engine for batch size b and max decode length max-t, capturing graphs if use-graph.
+  (def wh-engine-new! ((sess rt/RtSession) (m WhModel) (b i64) (max-t i64) (use-graph bool))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((res (xa-try (lambda () (engine-new-inner! sess m b max-t use-graph)))))
+      (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))
+
+  ;; Inner engine constructor (raises on error).
+  (def- engine-new-inner! ((sess rt/RtSession) (m WhModel) (b i64) (max-t i64) (use-graph bool))
+    -> WhEngine (!io !fs !net !try)
+    (let* ((c (whmodel-cfg m)) (d (whconfig-dim c)) (h (whconfig-n-heads c))
+           (f (whconfig-ffn c)) (nm (whconfig-n-mels c)) (s (whconfig-max-src c)) (t-in (fx* 2 s))
+           (dl (whconfig-dec-layers c)) (vp (whconfig-vocab-pad c))
+           (splits (pick-cross-splits b s))
+           (bs (fx* b s))
+           (n-col1 (fx* b (fx* t-in (fx* 3 nm))))
+           (n-ffn (fx* bs f))
+           (n-qkv (fx* bs (fx* 3 d)))
+           (big0 (if (fx> n-ffn n-qkv) n-ffn n-qkv))
+           (big-n (if (fx> big0 n-col1) big0 n-col1))
+           (_t0 (wh-call! sess "L3_TRIM_POOL"))
+           (_pr (wh-call! sess "WHISPER_PREPARE"))
+           (dft-w (wh-alloc! sess "f32" (fx* 402 400)))
+           (mel-fb (wh-alloc! sess "f32" (fx* 128 201)))
+           (_mt (wh-call! sess (j (list "WHISPER_MEL_TABLES" dft-w mel-fb))))
+           (wav-buf (zalloc! sess "f32" 480000))
+           (frames-buf (zalloc! sess "f32" (fx* 3000 400)))
+           (dft-buf (zalloc! sess "f32" (fx* 3000 402)))
+           (pow-buf (zalloc! sess "f32" (fx* 3000 201)))
+           (mlin-buf (zalloc! sess "f32" (fx* 3000 128)))
+           (mel (zalloc! sess "f16" (fx* b (fx* nm t-in))))
+           (c1out (zalloc! sess "f16" (fx* b (fx* t-in d))))
+           (enc-h (zalloc! sess "f16" (fx* bs d)))
+           (enc-h2 (zalloc! sess "f16" (fx* bs d)))
+           (enc-out (zalloc! sess "f16" (fx* bs d)))
+           (enc-q (zalloc! sess "f16" (fx* bs d)))
+           (enc-k (zalloc! sess "f16" (fx* bs d)))
+           (enc-v (zalloc! sess "f16" (fx* bs d)))
+           (enc-o (zalloc! sess "f16" (fx* bs d)))
+           (enc-big (zalloc! sess "f16" big-n))
+           (ck (alloc-many! sess "f16" dl (fx* bs d) nil))
+           (cv (alloc-many! sess "f16" dl (fx* bs d) nil))
+           (sk (alloc-many! sess "f16" dl (fx* b (fx* max-t d)) nil))
+           (sv (alloc-many! sess "f16" dl (fx* b (fx* max-t d)) nil))
+           (tok (zalloc! sess "i32" b))
+           (pos-gpu (zalloc! sess "i32" 1))
+           (hist (zalloc! sess "i32" (fx* b max-t)))
+           (dec-h (zalloc! sess "f16" (fx* b d)))
+           (dec-h2 (zalloc! sess "f16" (fx* b d)))
+           (dec-xn (zalloc! sess "f16" (fx* b d)))
+           (dec-qkv (zalloc! sess "f16" (fx* b (fx* 3 d))))
+           (dec-attn (zalloc! sess "f16" (fx* b d)))
+           (dec-ffn (zalloc! sess "f16" (fx* b f)))
+           (dec-logits (zalloc! sess "f16" (fx* b vp)))
+           (cross-scr (if (fx> splits 1) (zalloc! sess "f32" (fx* b (fx* h (fx* splits 66)))) 0))
+           (hs0 (list dft-w mel-fb wav-buf frames-buf dft-buf pow-buf mlin-buf
+                      mel c1out enc-h enc-h2 enc-out enc-q enc-k enc-v enc-o enc-big
+                      tok pos-gpu hist dec-h dec-h2 dec-xn dec-qkv dec-attn dec-ffn dec-logits))
+           (hs1 (if (fx= cross-scr 0) hs0 (cons cross-scr hs0)))
+           (all-hs (append hs1 (append ck (append cv (append sk sv)))))
+           (e0 (make-whengine m b max-t splits use-graph
+                              dft-w mel-fb wav-buf frames-buf dft-buf pow-buf mlin-buf
+                              mel c1out enc-h enc-h2 enc-out enc-q enc-k enc-v enc-o enc-big
+                              ck cv sk sv tok pos-gpu hist
+                              dec-h dec-h2 dec-xn dec-qkv dec-attn dec-ffn dec-logits cross-scr
+                              0 0 all-hs)))
+      (emit-encode-ops! sess e0)
+      (emit-decode-ops! sess e0)
+      (wh-call! sess "SYNC")
+      (wh-call! sess "L3_TRIM_POOL")
+      (if (not use-graph)
+        e0
+        (let* ((egid (capture-enc-graph! sess e0))
+               (dgid (capture-dec-graph! sess e0)))
+          (make-whengine m b max-t splits use-graph
+                         dft-w mel-fb wav-buf frames-buf dft-buf pow-buf mlin-buf
+                         mel c1out enc-h enc-h2 enc-out enc-q enc-k enc-v enc-o enc-big
+                         ck cv sk sv tok pos-gpu hist
+                         dec-h dec-h2 dec-xn dec-qkv dec-attn dec-ffn dec-logits cross-scr
+                         egid dgid all-hs)))))
+
+  ;; Destroys captured CUDA graphs and frees all device slots owned by an engine.
+  (def wh-engine-free! ((sess rt/RtSession) (e WhEngine)) -> bool (!io !net !try)
+    (if (fx> (whengine-enc-gid e) 0) (cg/cg-free! sess (whengine-enc-gid e)) nil)
+    (if (fx> (whengine-dec-gid e) 0) (cg/cg-free! sess (whengine-dec-gid e)) nil)
+    (wh-free-all! sess (whengine-handles e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Audio Frontend, Encode, Decode, Transcription & Benchmarking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extracts exact 128-bin Whisper Log-Mel spectrogram for clip idx from wav-path into eng.mel[idx].
+  (def- wav-clip-to-mel! ((sess rt/RtSession) (e WhEngine) (wav-path str) (idx i64)) -> bool (!io !net !try)
+    (wh-call! sess (j (list "WHISPER_WAV_LOAD_F32" wav-path (whengine-wav-buf e) 0 480000)))
+    (wh-call! sess (j (list "WHISPER_AUDIO_FRAME" (whengine-wav-buf e) (whengine-frames-buf e) 1 480000 3000)))
+    (ok! "dft gemm" (lt/lt-gemm! sess (whengine-frames-buf e) (whengine-dft-w e) (whengine-dft-buf e)
+                                 3000 402 400 nil t))
+    (wh-call! sess (j (list "WHISPER_DFT_POWER" (whengine-dft-buf e) (whengine-pow-buf e) 3000)))
+    (ok! "mel gemm" (lt/lt-gemm! sess (whengine-pow-buf e) (whengine-mel-fb e) (whengine-mlin-buf e)
+                                 3000 128 201 nil t))
+    (wh-call! sess (j (list "WHISPER_LOG_MEL_NORM" (whengine-mlin-buf e) (whengine-mel e) 1 128 3000 idx)))
+    t)
+
+  ;; Runs the GPU Log-Mel audio frontend over a list of 16kHz WAV file paths (length == engine batch).
+  (def wh-wav-to-mel! ((sess rt/RtSession) (e WhEngine) (wav-paths (list str))) -> bool (!io !net !try)
+    (wav-clips-loop! sess e wav-paths 0))
+
+  ;; Tail-recursive clip loader for wh-wav-to-mel!.
+  (def- wav-clips-loop! ((sess rt/RtSession) (e WhEngine) (ps (list str)) (idx i64)) -> bool (!io !net !try)
+    (if (null ps)
+      (let ((_s (wh-call! sess "SYNC"))) t)
+      (let ((_c (wav-clip-to-mel! sess e (car ps) idx)))
+        (wav-clips-loop! sess e (cdr ps) (fx+ idx 1)))))
+
+  ;; Runs the 32-layer Audio Encoder and precomputes all 32 static cross-attention KV caches.
+  (def wh-encode! ((sess rt/RtSession) (e WhEngine) (do-sync bool)) -> bool (!io !net !try)
+    (if (fx> (whengine-enc-gid e) 0)
+      (ok! "enc run" (cg/cg-run! sess (whengine-enc-gid e) do-sync 1))
+      (let ((_o (emit-encode-ops! sess e)))
+        (if do-sync (wh-call! sess "SYNC") "")))
+    t)
+
+  ;; Runs one autoregressive 32-layer decode step (CUDA Graph replay or eager).
+  (def wh-decode-step! ((sess rt/RtSession) (e WhEngine) (do-sync bool)) -> bool (!io !net !try)
+    (if (fx> (whengine-dec-gid e) 0)
+      (ok! "dec run" (cg/cg-run! sess (whengine-dec-gid e) do-sync 1))
+      (let ((_o (emit-decode-ops! sess e)))
+        (if do-sync (wh-call! sess "SYNC") "")))
+    t)
+
+  ;; Feeds the forced prefix tokens one step at a time (leaving the first predicted token in eng.tok).
+  (def- feed-prefix! ((sess rt/RtSession) (e WhEngine) (pfx (list i64)) (pos i64)) -> i64 (!io !fs !net !try)
+    (if (null pfx)
+      pos
+      (let ((b (whengine-batch e)))
+        (update-i32! sess (whengine-tok e) (rep-i64 (car pfx) b nil))
+        (wh-call! sess (j (list "WHISPER_POS_SET" (whengine-pos-gpu e) pos)))
+        (wh-decode-step! sess e nil)
+        (feed-prefix! sess e (cdr pfx) (fx+ pos 1)))))
+
+  ;; Replays decode steps remaining times (via cg-run-many! when graphed).
+  (def- run-decode-steps! ((sess rt/RtSession) (e WhEngine) (n i64) (do-sync bool)) -> bool (!io !net !try)
+    (cond
+      ((fx<= n 0) (if do-sync (let ((_s (wh-call! sess "SYNC"))) t) t))
+      ((fx> (whengine-dec-gid e) 0)
+       (ok! "dec many" (cg/cg-run-many! sess (whengine-dec-gid e) do-sync n))
+       t)
+      (t (let ((_d (wh-decode-step! sess e nil))) (run-decode-steps! sess e (fx- n 1) do-sync)))))
+
+  ;; Converts an i32-vec slice [i..n) into a list of i64 values.
+  (def- i32-vec-to-list ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (i32-vec-to-list v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Downloads an i32 device slot into a list of i64 values.
+  (def wh-download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
+    (let* ((p (wh-call! sess (cat "DOWNLOAD_INLINE " (str h))))
+           (parts (s/split-ws p)))
+      (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
+        (hex-i32s (nth 2 parts) 0 n nil)
+        (let ((v (ok! "download i32" (rt/rt-download-i32 sess h))))
+          (i32-vec-to-list v 0 n nil)))))
+
+  ;; Decodes n little-endian i32 values from a lowercase hex string.
+  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((o (fx* i 8))
+             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
+                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
+        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+  ;; Converts two hex characters at offset o to a byte 0..255.
+  (def- hexbyte ((h str) (o i64)) -> i64
+    (fxor (fxshl (hexnib (byte h o)) 4) (hexnib (byte h (fx+ o 1)))))
+
+  ;; Value of an ASCII hex digit byte.
+  (def- hexnib ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          (t (fx- c 55))))
+
+  ;; Downloads an FP16 or F32 device slot as an f32-vec by casting on GPU when needed.
+  (def wh-download-f32! ((sess rt/RtSession) (h i64) (n i64) (is-f16 bool)) -> f32-vec (!io !fs !net !try)
+    (if (not is-f16)
+      (ok! "dl f32" (rt/rt-download-f32 sess h))
+      (let ((tmp (wh-alloc! sess "f32" n)))
+        (wh-call! sess (j (list "WHISPER_CAST_F16_TO_F32" h tmp n)))
+        (let ((v (ok! "dl f32" (rt/rt-download-f32 sess tmp))))
+          (wh-call! sess (cat "FREE " (str tmp)))
+          v))))
+
+  ;; Slices per-clip generated tokens up to eos-id from flat hist[B, max-t] starting at pfx-end.
+  (def- extract-clip-tokens ((flat (list i64)) (b i64) (max-t i64) (start i64) (n-new i64) (eos i64))
+    -> (list (list i64))
+    (extract-clips-go flat 0 b max-t start n-new eos nil))
+
+  ;; Tail-recursive clip extractor.
+  (def- extract-clips-go ((flat (list i64)) (bi i64) (b i64) (max-t i64) (start i64) (n-new i64)
+                          (eos i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= bi b)
+      (reverse acc)
+      (let ((toks (slice-until-eos flat (fx+ (fx* bi max-t) start) n-new eos nil)))
+        (extract-clips-go flat (fx+ bi 1) b max-t start n-new eos (cons toks acc)))))
+
+  ;; Takes up to n-new tokens from flat starting at off, stopping right after eos (included).
+  (def- slice-until-eos ((flat (list i64)) (off i64) (rem i64) (eos i64) (acc (list i64))) -> (list i64)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (let ((tid (nth off flat)))
+        (if (fx= tid eos)
+          (reverse (cons tid acc))
+          (slice-until-eos flat (fx+ off 1) (fx- rem 1) eos (cons tid acc))))))
+
+  ;; Runs full Encode + Autoregressive Decode for the current eng.mel and returns per-clip token lists.
+  (def wh-transcribe! ((sess rt/RtSession) (e WhEngine) (prefix (list i64)) (max-new i64) (eos-id i64))
+    -> (list (list i64)) (!io !fs !fs-ro !net !try)
+    (wh-encode! sess e nil)
+    (let* ((pfx-len (length prefix))
+           (_p (feed-prefix! sess e prefix 0))
+           (_r (run-decode-steps! sess e (fx- max-new 1) t))
+           (b (whengine-batch e))
+           (mt (whengine-max-t e))
+           (flat (wh-download-i32! sess (whengine-hist e) (fx* b mt))))
+      (extract-clip-tokens flat b mt (fx- pfx-len 1) max-new eos-id)))
+
+  ;; Times one full 30s-clip encode + fixed-length decode run: returns (enc-ms dec-ms tot-ms).
+  (def wh-bench-run! ((sess rt/RtSession) (e WhEngine) (prefix (list i64)) (gen-tokens i64))
+    -> (list f64) (!io !fs !net !try)
+    (wh-call! sess "SYNC")
+    (let* ((t0 (sys-time-ns))
+           (_e (wh-encode! sess e t))
+           (t1 (sys-time-ns))
+           (_p (feed-prefix! sess e prefix 0))
+           (_d (run-decode-steps! sess e gen-tokens t))
+           (t2 (sys-time-ns))
+           (enc-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+           (dec-ms (f64/ (f64 (fx- t2 t1)) 1000000.0))
+           (tot-ms (f64/ (f64 (fx- t2 t0)) 1000000.0)))
+      (list enc-ms dec-ms tot-ms)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure-Alien Whisper GPT-2 Byte-Level BPE Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loaded Whisper vocabulary maps for pure-Alien token-id -> UTF-8 text decoding.
+  (struct WhTokenizer
+    (id-to-tok (map i64 str))
+    (special (map i64 bool))
+    (u2b (map i64 i64)))
+
+  ;; Builds the GPT-2 Unicode-codepoint -> raw-byte table used by Whisper BPE tokens.
+  (def- build-gpt2-u2b () -> (map i64 i64)
+    (let* ((m0 (fill-id-range 33 126 (make-map)))
+           (m1 (fill-id-range 161 172 m0))
+           (m2 (fill-id-range 174 255 m1)))
+      (fill-extra-bytes 0 0 m2)))
+
+  ;; Maps printable byte range [lo..hi] to itself.
+  (def- fill-id-range ((lo i64) (hi i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (fx> lo hi) m (fill-id-range (fx+ lo 1) hi (put m lo lo))))
+
+  ;; Maps non-printable bytes 0..255 not already in m to codepoints 256+n.
+  (def- fill-extra-bytes ((b i64) (n i64) (m (map i64 i64))) -> (map i64 i64)
+    (cond
+      ((fx>= b 256) m)
+      ((has m b) (fill-extra-bytes (fx+ b 1) n m))
+      (t (fill-extra-bytes (fx+ b 1) (fx+ n 1) (put m (fx+ 256 n) b)))))
+
+  ;; Inverts a JSON object {tok-str: id} into (map i64 str).
+  (def- invert-vocab ((ks (list str)) (src (map str any)) (acc (map i64 str))) -> (map i64 str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (get src k)))
+        (invert-vocab (cdr ks) src (if (numberp v) (put acc v k) acc)))))
+
+  ;; Marks every added token id as special.
+  (def- mark-special ((ks (list str)) (src (map str any)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks)
+      acc
+      (let ((v (get src (car ks))))
+        (mark-special (cdr ks) src (if (numberp v) (put acc v t) acc)))))
+
+  ;; Loads vocab.json and added_tokens.json from a Whisper checkpoint directory.
+  (def wh-load-tokenizer ((ckpt-dir str)) -> (pair sym any) (!fs-ro)
+    (let* ((vr (sj/decode (read-file (sh/path-join ckpt-dir "vocab.json"))))
+           (ar (sj/decode (read-file (sh/path-join ckpt-dir "added_tokens.json")))))
+      (cond
+        ((not (eq (car vr) 'ok)) vr)
+        ((not (eq (car ar) 'ok)) ar)
+        (t (let* ((vm (cdr vr)) (am (cdr ar))
+                  (i2t0 (invert-vocab (map-keys vm) vm (make-map)))
+                  (i2t (invert-vocab (map-keys am) am i2t0))
+                  (sp (mark-special (map-keys am) am (make-map))))
+             (cons 'ok (make-whtokenizer i2t sp (build-gpt2-u2b))))))))
+
+  ;; Returns t iff b is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Decodes one UTF-8 character starting at byte offset i within length n, returning (codepoint . next-i).
+  ;; Malformed or truncated sequences return (-1 . i+1) so the caller emits the raw byte safely without OOB access.
+  (def- utf8-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) (cons b0 (fx+ i 1)))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))))
+         (cons (fxor (fxshl (fxand b0 31) 6) (fxand (byte s (fx+ i 1)) 63)) (fx+ i 2)))
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n)
+              (utf8-cont-p (byte s (fx+ i 1))) (utf8-cont-p (byte s (fx+ i 2))))
+         (cons (fxor (fxshl (fxand b0 15) 12)
+                     (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63)))
+               (fx+ i 3)))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n)
+              (utf8-cont-p (byte s (fx+ i 1))) (utf8-cont-p (byte s (fx+ i 2))) (utf8-cont-p (byte s (fx+ i 3))))
+         (cons (fxor (fxshl (fxand b0 7) 18)
+                     (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                           (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63))))
+               (fx+ i 4)))
+        (t (cons -1 (fx+ i 1))))))
+
+  ;; Converts GPT-2 byte-level BPE string pieces back to raw UTF-8 bytes.
+  (def- decode-bpe-str ((raw str) (u2b (map i64 i64)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((cp-nxt (utf8-next raw i n))
+             (cp (car cp-nxt))
+             (nxt (cdr cp-nxt))
+             (piece (if (and (fx>= cp 0) (has u2b cp)) (bytes-byte (get u2b cp)) (sub raw i nxt))))
+        (decode-bpe-str raw u2b nxt n (cons piece acc)))))
+
+  ;; Concatenates non-special token strings for a list of token ids.
+  (def- collect-pieces ((tok WhTokenizer) (ids (list i64)) (skip-special bool) (acc (list str))) -> str
+    (if (null ids)
+      (bytes-concat (reverse acc))
+      (let* ((tid (car ids))
+             (is-sp (has (whtokenizer-special tok) tid))
+             (piece (if (and skip-special is-sp) "" (get-or (whtokenizer-id-to-tok tok) tid ""))))
+        (collect-pieces tok (cdr ids) skip-special (cons piece acc)))))
+
+  ;; Decodes Whisper token IDs into a trimmed UTF-8 transcript string.
+  (def wh-decode-tokens ((tok WhTokenizer) (ids (list i64)) (skip-special bool)) -> str
+    (let ((joined (collect-pieces tok ids skip-special nil)))
+      (s/trim (decode-bpe-str joined (whtokenizer-u2b tok) 0 (len joined) nil)))))

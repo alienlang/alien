@@ -1,0 +1,1293 @@
+;;; tests/h2_ws_test.aln -- RFC vector and conformance suite for hpack, http2 and websocket
+;;;
+;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and aarch64-linux -O2 (qemu-aarch64). Covers every
+;;; RFC 7541 Appendix C example byte for byte (C.1 integers, C.2 field representations, C.3/C.4 request sequences,
+;;; C.5/C.6 response sequences with evictions, decoded tables included), Huffman edge cases, dynamic table size
+;;; updates, RFC 9113 frame, stream, flow-control, CONTINUATION and field validation vectors, gRPC framing, and the
+;;; RFC 6455 handshake, framing, masking, fragmentation, close-code and UTF-8 vectors. Prints a deterministic digest
+;;; of the encoded corpora so the per-mode runs can be compared byte for byte.
+
+(import result :as res)
+(import hpack :as hp)
+(import http2 :as h2)
+(import http2_frame :as fr)
+(import websocket :as ws)
+
+;; ---------------------------------------------------------------------------
+;; Tally and byte helpers
+;; ---------------------------------------------------------------------------
+
+;; Executed check count and reversed failure labels.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean assertion.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Value of one hex digit, or -1.
+(def- hexv ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Decodes hex digits (whitespace ignored) into bytes.
+(def- hx-loop ((s str) (i i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((v (hexv (byte s i))))
+      (cond
+        ((fx< v 0) (hx-loop s (fx+ i 1) hi sb))
+        ((fx< hi 0) (hx-loop s (fx+ i 1) v sb))
+        (t (hx-loop s (fx+ i 1) -1 (strbuf-push-byte! sb (fxor (fxshl hi 4) v))))))))
+
+;; Bytes for a hex string such as "8286 8441".
+(def- hx ((s str)) -> str
+  (hx-loop s 0 -1 (strbuf-new (fx+ (fxshr (len s) 1) 1))))
+
+;; Lowercase hex of s.
+(def- to-hex-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (to-hex-loop s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Lowercase hex of s.
+(def- to-hex ((s str)) -> str
+  (to-hex-loop s 0 (strbuf-new (fx+ (fx* 2 (len s)) 1))))
+
+;; Repeats s k times.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; All 256 byte values in order.
+(def- all-bytes ((i i64) (sb !strbuf)) -> str
+  (if (fx> i 255) (strbuf-to-str sb) (all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; ---------------------------------------------------------------------------
+;; HPACK helpers
+;; ---------------------------------------------------------------------------
+
+;; Renders fields as "name: value" lines (rep in brackets) for comparisons.
+(def- show-fields ((fs (list hp/HpackField))) -> str
+  (if (null fs)
+    ""
+    (let ((f (car fs)))
+      (cat (hp/hpackfield-name f) ": " (hp/hpackfield-value f) "\n" (show-fields (cdr fs))))))
+
+;; Renders pairs the same way as show-fields.
+(def- show-pairs ((ps (list (pair str str)))) -> str
+  (if (null ps) "" (cat (car (car ps)) ": " (cdr (car ps)) "\n" (show-pairs (cdr ps)))))
+
+;; Renders the dynamic table of a decoder newest first as "[i] (s = n) name: value" lines.
+(def- show-table ((d hp/HpackDecoder) (i i64)) -> str
+  (if (fx>= i (hp/hpack-decoder-table-count d))
+    ""
+    (let ((f (hp/hpack-decoder-entry d (fx+ 62 i))))
+      (if (null f)
+        "?"
+        (cat "[" (str (fx+ i 1)) "] (s = " (str (hp/hpack-entry-size (hp/hpackfield-name f) (hp/hpackfield-value f))) ") "
+             (hp/hpackfield-name f) ": " (hp/hpackfield-value f) "\n" (show-table d (fx+ i 1)))))))
+
+;; Decodes block with d, returning the new decoder or nil and the field rendering.
+(def- dec1 ((d hp/HpackDecoder) (block str)) -> (values (? hp/HpackDecoder) str)
+  (match (hp/hpack-decode d block)
+    ((res/Ok r) (values (car r) (show-fields (cdr r))))
+    ((res/Err e) (values nil (hp/hpackerror-msg e)))))
+
+;; Expected decode error kind for block (1 malformed, 2 limit).
+(def- dec-err-kind ((d hp/HpackDecoder) (block str)) -> i64
+  (match (hp/hpack-decode d block)
+    ((res/Ok _) 0)
+    ((res/Err e) (hp/hpackerror-kind e))))
+
+;; One step of an Appendix C sequence: encode pairs, compare bytes, decode, compare fields, table and size.
+(struct SeqStep (enc hp/HpackEncoder) (dec hp/HpackDecoder) (tl Tally))
+
+;; Runs one RFC example block through both the encoder and the decoder.
+(def- seq-step ((label str) (ps (list (pair str str))) (wire str) (table str) (size i64) (st SeqStep)) -> SeqStep
+  (bind ((e2 hp/HpackEncoder) (got str)) (hp/hpack-encode-pairs (seqstep-enc st) ps)
+    (let ((tl1 (ck (cat label " encode " (to-hex got)) (equal got (hx wire)) (seqstep-tl st))))
+      (bind ((d2 (? hp/HpackDecoder)) (txt str)) (dec1 (seqstep-dec st) (hx wire))
+        (if (null d2)
+          (make-seqstep e2 (seqstep-dec st) (ck (cat label " decode: " txt) nil tl1))
+          (let* ((tl2 (ck (cat label " fields") (equal txt (show-pairs ps)) tl1))
+                 (tl3 (ck (cat label " table:\n" (show-table d2 0)) (equal (show-table d2 0) table) tl2))
+                 (tl4 (ck (cat label " size") (fx= (hp/hpack-decoder-table-size d2) size) tl3))
+                 (tl5 (ck (cat label " encoder size") (fx= (hp/hpack-encoder-table-size e2) size) tl4)))
+            (make-seqstep e2 d2 tl5)))))))
+
+;; ---------------------------------------------------------------------------
+;; RFC 7541 Appendix C
+;; ---------------------------------------------------------------------------
+
+;; C.1 prefix integers, plus overflow and truncation rejection.
+(def- t-c1 ((tl Tally)) -> Tally
+  (bind ((v1 i64) (n1 i64)) (hp/hpack-int-decode (hx "1f9a0a") 0 5)
+    (bind ((v2 i64) (n2 i64)) (hp/hpack-int-decode (hx "1f ff ff ff ff 0f") 0 5)
+      (bind ((v3 i64) (n3 i64)) (hp/hpack-int-decode (hx "1f 80 80 80 80 80 00") 0 5)
+        (bind ((v4 i64) (n4 i64)) (hp/hpack-int-decode (hx "1f 9a") 0 5)
+          (bind ((v5 i64) (n5 i64)) (hp/hpack-int-decode (hx "7f 80 ff ff ff 07") 0 7)
+            (->> tl
+              (ck "C.1.1 10 in 5-bit prefix" (equal (hp/hpack-int-encode 0 5 10) (hx "0a")))
+              (ck "C.1.2 1337 in 5-bit prefix" (equal (hp/hpack-int-encode 0 5 1337) (hx "1f9a0a")))
+              (ck "C.1.3 42 at an octet boundary" (equal (hp/hpack-int-encode 0 8 42) (hx "2a")))
+              (ck "C.1.2 decode 1337" (and (fx= v1 1337) (fx= n1 3)))
+              (ck "integer above 2^31-1 rejected" (fx= v2 -2))
+              (ck "6 continuation octets rejected" (fx= v3 -2))
+              (ck "truncated integer rejected" (fx= v4 -1))
+              (ck "2^31-1 accepted in 7-bit prefix" (and (fx= v5 2147483647) (fx= n5 6)))
+              (ck "prefix flags kept" (equal (hp/hpack-int-encode 128 7 62) (hx "be"))))))))))
+
+;; C.2 field representations, one block each on a fresh decoder.
+(def- t-c2 ((tl Tally)) -> Tally
+  (let* ((d0 (hp/hpack-decoder-new))
+         (e0 (hp/hpack-encoder-new-opts 4096 4096 0)))
+    (bind ((d1 (? hp/HpackDecoder)) (t1 str)) (dec1 d0 (hx "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572"))
+      (bind ((_e hp/HpackEncoder) (w1 str)) (hp/hpack-encode e0 (list (hp/hpack-field "custom-key" "custom-header")))
+        (bind ((_e2 hp/HpackEncoder) (w2 str)) (hp/hpack-encode e0 (list (hp/hpack-field-rep ":path" "/sample/path" 2)))
+          (bind ((_e3 hp/HpackEncoder) (w3 str)) (hp/hpack-encode e0 (list (hp/hpack-field-never "password" "secret")))
+            (bind ((_e4 hp/HpackEncoder) (w4 str)) (hp/hpack-encode e0 (list (hp/hpack-field ":method" "GET")))
+              (->> tl
+                (ck "C.2.1 decode" (and (not (null d1)) (equal t1 "custom-key: custom-header\n")))
+                (ck "C.2.1 table" (and (not (null d1)) (equal (show-table d1 0) "[1] (s = 55) custom-key: custom-header\n")
+                                       (fx= (hp/hpack-decoder-table-size d1) 55)))
+                (ck "C.2.1 encode" (equal w1 (hx "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572")))
+                (ck "C.2.2 encode" (equal w2 (hx "040c 2f73 616d 706c 652f 7061 7468")))
+                (ck "C.2.3 encode" (equal w3 (hx "1008 7061 7373 776f 7264 0673 6563 7265 74")))
+                (ck "C.2.4 encode" (equal w4 (hx "82")))
+                (ck "C.2.2 decode rep without"
+                    (match (hp/hpack-decode d0 (hx "040c 2f73 616d 706c 652f 7061 7468"))
+                      ((res/Ok r) (and (fx= (hp/hpack-decoder-table-count (car r)) 0)
+                                       (equal (show-fields (cdr r)) ":path: /sample/path\n")
+                                       (fx= (hp/hpackfield-rep (car (cdr r))) 2)))
+                      (_ nil)))
+                (ck "C.2.3 decode rep never"
+                    (match (hp/hpack-decode d0 (hx "1008 7061 7373 776f 7264 0673 6563 7265 74"))
+                      ((res/Ok r) (and (fx= (hp/hpack-decoder-table-count (car r)) 0)
+                                       (equal (show-fields (cdr r)) "password: secret\n")
+                                       (fx= (hp/hpackfield-rep (car (cdr r))) 3)))
+                      (_ nil)))
+                (ck "C.2.4 decode rep indexed"
+                    (match (hp/hpack-decode d0 (hx "82"))
+                      ((res/Ok r) (and (equal (show-fields (cdr r)) ":method: GET\n") (fx= (hp/hpackfield-rep (car (cdr r))) 0)))
+                      (_ nil)))))))))))
+
+;; The three request header lists of C.3 and C.4.
+(def- req1 () -> (list (pair str str))
+  (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":path" "/") (cons ":authority" "www.example.com")))
+
+;; Second request of C.3/C.4.
+(def- req2 () -> (list (pair str str))
+  (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":path" "/") (cons ":authority" "www.example.com")
+        (cons "cache-control" "no-cache")))
+
+;; Third request of C.3/C.4.
+(def- req3 () -> (list (pair str str))
+  (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/index.html") (cons ":authority" "www.example.com")
+        (cons "custom-key" "custom-value")))
+
+;; Table after the first request.
+(def- req-tab1 () -> str
+  "[1] (s = 57) :authority: www.example.com\n")
+
+;; Table after the second request.
+(def- req-tab2 () -> str
+  "[1] (s = 53) cache-control: no-cache\n[2] (s = 57) :authority: www.example.com\n")
+
+;; Table after the third request.
+(def- req-tab3 () -> str
+  "[1] (s = 54) custom-key: custom-value\n[2] (s = 53) cache-control: no-cache\n[3] (s = 57) :authority: www.example.com\n")
+
+;; C.3 requests without Huffman coding.
+(def- t-c3 ((tl Tally)) -> Tally
+  (->> (make-seqstep (hp/hpack-encoder-new-opts 4096 4096 0) (hp/hpack-decoder-new) tl)
+    (seq-step "C.3.1" (req1) "8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d" (req-tab1) 57)
+    (seq-step "C.3.2" (req2) "8286 84be 5808 6e6f 2d63 6163 6865" (req-tab2) 110)
+    (seq-step "C.3.3" (req3) "8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65" (req-tab3) 164)
+    (seqstep-tl)))
+
+;; C.4 requests with Huffman coding.
+(def- t-c4 ((tl Tally)) -> Tally
+  (->> (make-seqstep (hp/hpack-encoder-new-opts 4096 4096 1) (hp/hpack-decoder-new) tl)
+    (seq-step "C.4.1" (req1) "8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff" (req-tab1) 57)
+    (seq-step "C.4.2" (req2) "8286 84be 5886 a8eb 1064 9cbf" (req-tab2) 110)
+    (seq-step "C.4.3" (req3) "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf" (req-tab3) 164)
+    (seqstep-tl)))
+
+;; First response of C.5/C.6.
+(def- resp1 () -> (list (pair str str))
+  (list (cons ":status" "302") (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:21 GMT")
+        (cons "location" "https://www.example.com")))
+
+;; Second response of C.5/C.6.
+(def- resp2 () -> (list (pair str str))
+  (list (cons ":status" "307") (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:21 GMT")
+        (cons "location" "https://www.example.com")))
+
+;; Third response of C.5/C.6.
+(def- resp3 () -> (list (pair str str))
+  (list (cons ":status" "200") (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:22 GMT")
+        (cons "location" "https://www.example.com") (cons "content-encoding" "gzip")
+        (cons "set-cookie" "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")))
+
+;; Table after the first response.
+(def- resp-tab1 () -> str
+  (cat "[1] (s = 63) location: https://www.example.com\n[2] (s = 65) date: Mon, 21 Oct 2013 20:13:21 GMT\n"
+       "[3] (s = 52) cache-control: private\n[4] (s = 42) :status: 302\n"))
+
+;; Table after the second response (":status: 302" evicted).
+(def- resp-tab2 () -> str
+  (cat "[1] (s = 42) :status: 307\n[2] (s = 63) location: https://www.example.com\n"
+       "[3] (s = 65) date: Mon, 21 Oct 2013 20:13:21 GMT\n[4] (s = 52) cache-control: private\n"))
+
+;; Table after the third response.
+(def- resp-tab3 () -> str
+  (cat "[1] (s = 98) set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n"
+       "[2] (s = 52) content-encoding: gzip\n[3] (s = 65) date: Mon, 21 Oct 2013 20:13:22 GMT\n"))
+
+;; A 256-octet decoder for the response examples.
+(def- dec256 () -> hp/HpackDecoder
+  (hp/hpack-decoder-new-limits (hp/hpack-limits 256 65536 256 65536)))
+
+;; C.5 responses without Huffman coding (256-octet table, evictions).
+(def- t-c5 ((tl Tally)) -> Tally
+  (->> (make-seqstep (hp/hpack-encoder-new-opts 256 256 0) (dec256) tl)
+    (seq-step "C.5.1" (resp1)
+      (cat "4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3120 474d"
+           "546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d")
+      (resp-tab1) 222)
+    (seq-step "C.5.2" (resp2) "4803 3330 37c1 c0bf" (resp-tab2) 222)
+    (seq-step "C.5.3" (resp3)
+      (cat "88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d 54c0 5a04 677a 6970 7738 666f"
+           "6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b"
+           "2076 6572 7369 6f6e 3d31")
+      (resp-tab3) 215)
+    (seqstep-tl)))
+
+;; C.6 responses with Huffman coding.
+(def- t-c6 ((tl Tally)) -> Tally
+  (->> (make-seqstep (hp/hpack-encoder-new-opts 256 256 1) (dec256) tl)
+    (seq-step "C.6.1" (resp1)
+      (cat "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7"
+           "8f0b 97c8 e9ae 82ae 43d3")
+      (resp-tab1) 222)
+    (seq-step "C.6.2" (resp2) "4883 640e ffc1 c0bf" (resp-tab2) 222)
+    (seq-step "C.6.3" (resp3)
+      (cat "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335"
+           "dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07")
+      (resp-tab3) 215)
+    (seqstep-tl)))
+
+;; ---------------------------------------------------------------------------
+;; HPACK edge cases: Huffman padding and EOS, size updates, indexes, limits, encoder policy
+;; ---------------------------------------------------------------------------
+
+;; Huffman round trip of s through hpack-huffman-encode/decode.
+(def- huff-rt ((s str)) -> bool
+  (match (hp/hpack-huffman-decode (hp/hpack-huffman-encode s))
+    ((res/Ok d) (and (equal d s) (fx= (len (hp/hpack-huffman-encode s)) (hp/hpack-huffman-len s))))
+    (_ nil)))
+
+;; True when hpack-huffman-decode rejects raw.
+(def- huff-bad ((raw str)) -> bool
+  (match (hp/hpack-huffman-decode raw) ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Deterministic pseudo-random bytes (xorshift) of length n.
+(def- prng-bytes ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+      (prng-bytes c (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr c 7) 255))))))
+
+;; Huffman round trips over pseudo-random strings of every length 0..k-1.
+(def- huff-rt-many ((k i64) (i i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((huff-rt (prng-bytes (fx+ i 7) i (strbuf-new (fx+ i 1)))) (huff-rt-many k (fx+ i 1)))
+    (t nil)))
+
+;; Huffman section 5.2 rules.
+(def- t-huffman ((tl Tally)) -> Tally
+  (->> tl
+    (ck "huffman round trip of all 256 octets" (huff-rt (all-bytes 0 (strbuf-new 256))))
+    (ck "huffman round trip of 30-bit codes" (huff-rt (rep "\r\n" 50)))
+    (ck "huffman round trips 0..299 random octets" (huff-rt-many 300 0))
+    (ck "huffman empty string" (and (equal (hp/hpack-huffman-encode "") "") (huff-rt "")))
+    (ck "huffman EOS symbol rejected" (huff-bad (hx "ffffffff")))
+    (ck "huffman EOS after a symbol rejected" (huff-bad (hx "1fffffff fc")))
+    (ck "huffman padding over 7 bits rejected" (huff-bad (hx "1f ff")))
+    (ck "huffman zero padding rejected" (huff-bad (hx "18")))
+    (ck "huffman 'a' with 3-bit padding accepted" (match (hp/hpack-huffman-decode (hx "1f")) ((res/Ok d) (equal d "a")) (_ nil)))
+    (ck "huffman 7-bit all-ones padding accepted" (match (hp/hpack-huffman-decode (hx "028a7f")) ((res/Ok d) (equal d "0  ")) (_ nil)))
+    (ck "huffman 8 ones of padding rejected" (huff-bad (hx "ff")))
+    (ck "huffman code length bound" (fx= (hp/hpack-huffman-len (rep "0" 8)) 5))))
+
+;; Size updates: only at the start, at most two, bounded by the protocol limit, required after a reduction.
+(def- t-size-updates ((tl Tally)) -> Tally
+  (let* ((d0 (hp/hpack-decoder-new))
+         (d1 (match (hp/hpack-decode d0 (hx "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572"))
+               ((res/Ok r) (car r)) (_ d0)))
+         (dred (hp/hpack-decoder-set-max-table-size d1 0)))
+    (->> tl
+      (ck "size update at start" (fx= (dec-err-kind d1 (hx "3f e1 1f 82")) 0))
+      (ck "size update 0 evicts" (match (hp/hpack-decode d1 (hx "20 82"))
+                                   ((res/Ok r) (fx= (hp/hpack-decoder-table-count (car r)) 0)) (_ nil)))
+      (ck "two size updates accepted" (fx= (dec-err-kind d1 (hx "20 3f e1 1f 82")) 0))
+      (ck "three size updates rejected" (fx= (dec-err-kind d1 (hx "20 20 20 82")) 1))
+      (ck "size update after a field rejected" (fx= (dec-err-kind d1 (hx "82 20")) 1))
+      (ck "size update above the limit rejected" (fx= (dec-err-kind d1 (hx "3f e2 1f")) 1))
+      (ck "required size update missing" (fx= (dec-err-kind dred (hx "82")) 1))
+      (ck "required size update missing on an empty block" (fx= (dec-err-kind dred "") 1))
+      (ck "required size update present" (fx= (dec-err-kind dred (hx "20 82")) 0))
+      (ck "required update must respect the new limit" (fx= (dec-err-kind dred (hx "3f e1 1f 82")) 1))
+      (ck "reduction keeps entries until the update" (fx= (hp/hpack-decoder-table-count dred) 1)))))
+
+;; Index and literal validation plus limit errors.
+(def- t-hpack-errors ((tl Tally)) -> Tally
+  (let ((d (hp/hpack-decoder-new))
+        (tiny (hp/hpack-decoder-new-limits (hp/hpack-limits 4096 100 3 40))))
+    (->> tl
+      (ck "index 0 rejected" (fx= (dec-err-kind d (hx "80")) 1))
+      (ck "index past the table rejected" (fx= (dec-err-kind d (hx "be")) 1))
+      (ck "static index 61 accepted" (fx= (dec-err-kind d (hx "bd")) 0))
+      (ck "name index past the table rejected" (fx= (dec-err-kind d (hx "7e 01 61")) 1))
+      (ck "truncated integer rejected" (fx= (dec-err-kind d (hx "ff")) 1))
+      (ck "oversized integer rejected" (fx= (dec-err-kind d (hx "ff ff ff ff ff ff 0f")) 1))
+      (ck "string longer than the block rejected" (fx= (dec-err-kind d (hx "40 0a 61")) 1))
+      (ck "truncated literal rejected" (fx= (dec-err-kind d (hx "40")) 1))
+      (ck "invalid huffman literal rejected" (fx= (dec-err-kind d (hx "40 81 00 01 61")) 1))
+      (ck "header list limit" (fx= (dec-err-kind tiny (hx (cat "40 01 61 3c " (rep "61" 60)))) 2))
+      (ck "field count limit" (fx= (dec-err-kind tiny (hx "82 82 82 82")) 2))
+      (ck "string limit" (fx= (dec-err-kind tiny (hx (cat "40 01 61 29 " (rep "62" 41)))) 2))
+      (ck "limits allow small blocks" (fx= (dec-err-kind tiny (hx "82 86")) 0)))))
+
+;; Decodes block with d, returning the decoder or the original on failure.
+(def- dec-or ((d hp/HpackDecoder) (block str)) -> hp/HpackDecoder
+  (match (hp/hpack-decode d block) ((res/Ok r) (car r)) (_ d)))
+
+;; Random header list number k: a few stable names with changing values and some never-indexed fields.
+(def- rand-fields ((k i64) (i i64) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i 6)
+    acc
+    (let* ((v (prng-bytes (fx+ (fx* k 31) i) (fxand (fx+ k i) 15) (strbuf-new 16)))
+           (f (case (fxmod (fx+ k i) 4)
+                ((0) (hp/hpack-field (cat "x-k" (str (fxand i 3))) (to-hex v)))
+                ((1) (hp/hpack-field ":path" (cat "/p/" (str (fxand k 7)))))
+                ((2) (hp/hpack-field-never "authorization" (to-hex v)))
+                (else (hp/hpack-field-rep "x-raw" v 2)))))
+      (rand-fields k (fx+ i 1) (cons f acc)))))
+
+;; Encodes and decodes n random blocks through a small table, checking every block and both table sizes.
+(def- sync-loop ((e hp/HpackEncoder) (d hp/HpackDecoder) (k i64) (n i64)) -> bool
+  (if (fx>= k n)
+    t
+    (let ((fs (rand-fields k 0 nil)))
+      (bind ((e2 hp/HpackEncoder) (block str)) (hp/hpack-encode e fs)
+        (match (hp/hpack-decode d block)
+          ((res/Ok r) (and (equal (show-fields (cdr r)) (show-fields fs))
+                           (fx= (hp/hpack-decoder-table-size (car r)) (hp/hpack-encoder-table-size e2))
+                           (sync-loop e2 (car r) (fx+ k 1) n)))
+          (_ nil))))))
+
+;; Encoder policy, size-update signalling and encoder/decoder synchronization.
+(def- t-encoder ((tl Tally)) -> Tally
+  (let* ((e0 (hp/hpack-encoder-new-opts 4096 4096 0))
+         (big (rep "v" 5000)))
+    (bind ((e1 hp/HpackEncoder) (w1 str)) (hp/hpack-encode e0 (list (hp/hpack-field "x-big" big)))
+      (bind ((e2 hp/HpackEncoder) (w2 str)) (hp/hpack-encode (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-set-max-table-size e0 0) 4096) (list (hp/hpack-field ":method" "GET")))
+        (bind ((_e3 hp/HpackEncoder) (w3 str)) (hp/hpack-encode (hp/hpack-encoder-set-max-table-size e0 256) nil)
+          (bind ((_e4 hp/HpackEncoder) (w4 str)) (hp/hpack-encode (hp/hpack-encoder-new-opts 4096 0 0) nil)
+            (->> tl
+              (ck "entry larger than the table is not indexed" (and (fx= (hp/hpack-encoder-table-count e1) 0) (fx= (byte w1 0) 0)))
+              (ck "min then final size update signalled" (equal (sub w2 0 4) (hx "20 3f e1 1f")))
+              (ck "single size update signalled" (equal w3 (hx "3f e1 01")))
+              (ck "zero preferred table signalled on the first block" (equal w4 (hx "20")))
+              (ck "encoder and decoder stay in sync over 400 blocks (256-octet table)"
+                  (sync-loop (hp/hpack-encoder-new-opts 256 256 2) (dec256) 0 400))
+              (ck "encoder and decoder stay in sync (huffman always, 4096)"
+                  (sync-loop (hp/hpack-encoder-new-opts 4096 4096 1) (hp/hpack-decoder-new) 0 200))
+              (ck "never-indexed fields decode as never-indexed"
+                  (bind ((_e hp/HpackEncoder) (w str)) (hp/hpack-encode e0 (list (hp/hpack-field-never "authorization" "secret")))
+                    (match (hp/hpack-decode (hp/hpack-decoder-new) w)
+                      ((res/Ok r) (and (fx= (hp/hpackfield-rep (car (cdr r))) 3) (fx= (hp/hpack-decoder-table-count (car r)) 0)))
+                      (_ nil))))
+              (ck "pairs helpers" (equal (show-pairs (hp/hpack-fields-to-pairs (hp/hpack-pairs-to-fields (req1)))) (show-pairs (req1))))
+              (ck "static entry lookup" (match (hp/hpack-static-entry 16) ((hp/HpackField n v _) (and (equal n "accept-encoding") (equal v "gzip, deflate"))) (_ nil)))
+              (ck "static entry out of range" (null (hp/hpack-static-entry 62))))))))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/2 frame codec (RFC 9113 Sections 4 and 6)
+;; ---------------------------------------------------------------------------
+
+;; A frame header with an explicit (possibly lying) length followed by payload.
+(def- raw ((n i64) (ty i64) (fl i64) (sid i64) (payload str)) -> str
+  (cat (fr/h2-frame-header n ty fl sid) payload))
+
+;; A frame whose header length matches payload.
+(def- rawf ((ty i64) (fl i64) (sid i64) (payload str)) -> str
+  (raw (len payload) ty fl sid payload))
+
+;; Parse outcome code: -1 frame, -2 need more, a connection error code, or 100 + a stream error code.
+(def- parse-code ((wire str)) -> i64
+  (match (fr/h2-frame-parse wire 0 16384)
+    ((fr/H2Got _ _) -1)
+    ((fr/H2NeedMore _) -2)
+    ((fr/H2StreamErr _ code _ _) (fx+ 100 code))
+    ((fr/H2ConnErr code _) code)))
+
+;; True when f survives encode, parse and re-encode unchanged.
+(def- frame-rt ((f fr/H2Frame)) -> bool
+  (let ((w (fr/h2-frame-encode f)))
+    (match (fr/h2-frame-parse w 0 16777215)
+      ((fr/H2Got g next) (and (fx= next (len w)) (equal (fr/h2-frame-encode g) w) (fx= (fr/h2-frame-type g) (fr/h2-frame-type f))))
+      (_ nil))))
+
+;; Frame round trips for all ten types plus an unknown type.
+(def- t-frame-rt ((tl Tally)) -> Tally
+  (->> tl
+    (ck "DATA round trip" (frame-rt (fr/FData 1 t "hello" 5)))
+    (ck "HEADERS round trip" (frame-rt (fr/FHeaders 3 nil t (hx "8286") -1 16 nil)))
+    (ck "HEADERS with priority round trip" (frame-rt (fr/FHeaders 5 t nil (hx "82") 3 200 t)))
+    (ck "PRIORITY round trip" (frame-rt (fr/FPriority 7 1 15 nil)))
+    (ck "RST_STREAM round trip" (frame-rt (fr/FRstStream 9 8)))
+    (ck "SETTINGS round trip" (frame-rt (fr/FSettings nil (list (cons 1 0) (cons 4 1048576) (cons 5 32768)))))
+    (ck "SETTINGS ACK round trip" (frame-rt (fr/FSettings t nil)))
+    (ck "PUSH_PROMISE round trip" (frame-rt (fr/FPushPromise 1 t 2 (hx "82"))))
+    (ck "PING round trip" (frame-rt (fr/FPing nil "abcdefgh")))
+    (ck "GOAWAY round trip" (frame-rt (fr/FGoaway 7 2 "debug")))
+    (ck "WINDOW_UPDATE round trip" (frame-rt (fr/FWindowUpdate 0 1000)))
+    (ck "CONTINUATION round trip" (frame-rt (fr/FContinuation 3 t (hx "86"))))
+    (ck "unknown frame kept" (frame-rt (fr/FUnknown 250 3 5 "xyz")))
+    (ck "padded DATA strips padding, flow keeps it"
+        (match (fr/h2-frame-parse (fr/h2-encode-data-padded 1 "abc" t 4) 0 16384)
+          ((fr/H2Got (fr/FData sid es d flow) _) (and (fx= sid 1) es (equal d "abc") (fx= flow 8)))
+          (_ nil)))
+    (ck "padded HEADERS strips padding"
+        (match (fr/h2-frame-parse (fr/h2-encode-headers-padded 1 (hx "8286") t t 10) 0 16384)
+          ((fr/H2Got (fr/FHeaders _ _ _ b _ _ _) _) (equal b (hx "8286")))
+          (_ nil)))
+    (ck "preface" (equal (fr/h2-preface) "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))))
+
+;; Section 4-6 frame validation vectors.
+(def- t-frame-errors ((tl Tally)) -> Tally
+  (->> tl
+    (ck "DATA on stream 0" (fx= (parse-code (rawf 0 0 0 "hello")) 1))
+    (ck "DATA padding equal to payload" (fx= (parse-code (rawf 0 8 1 (cat (bytes-byte 5) "abcd"))) 1))
+    (ck "DATA padding one short of payload" (fx= (parse-code (rawf 0 8 1 (cat (bytes-byte 4) "abcd"))) -1))
+    (ck "padded DATA without Pad Length" (fx= (parse-code (rawf 0 8 1 "")) 6))
+    (ck "HEADERS on stream 0" (fx= (parse-code (rawf 1 4 0 (hx "82"))) 1))
+    (ck "HEADERS padding exceeds payload" (fx= (parse-code (rawf 1 12 1 (cat (bytes-byte 5) "ab"))) 1))
+    (ck "HEADERS priority fields truncated" (fx= (parse-code (rawf 1 36 1 "abc")) 6))
+    (ck "PRIORITY length 4 is a stream error" (fx= (parse-code (rawf 2 0 1 "abcd")) 106))
+    (ck "PRIORITY on stream 0" (fx= (parse-code (rawf 2 0 0 (hx "0000000110"))) 1))
+    (ck "PRIORITY self-dependency" (fx= (parse-code (rawf 2 0 3 (hx "0000000310"))) 101))
+    (ck "RST_STREAM length 3" (fx= (parse-code (rawf 3 0 1 "abc")) 6))
+    (ck "RST_STREAM on stream 0" (fx= (parse-code (rawf 3 0 0 (hx "00000008"))) 1))
+    (ck "SETTINGS on stream 1" (fx= (parse-code (rawf 4 0 1 "")) 1))
+    (ck "SETTINGS ACK with payload" (fx= (parse-code (rawf 4 1 0 (hx "000100001000"))) 6))
+    (ck "SETTINGS length not a multiple of 6" (fx= (parse-code (rawf 4 0 0 (hx "0001000010"))) 6))
+    (ck "SETTINGS_ENABLE_PUSH = 2" (fx= (parse-code (rawf 4 0 0 (hx "000200000002"))) 1))
+    (ck "SETTINGS_INITIAL_WINDOW_SIZE = 2^31" (fx= (parse-code (rawf 4 0 0 (hx "000480000000"))) 3))
+    (ck "SETTINGS_MAX_FRAME_SIZE = 16383" (fx= (parse-code (rawf 4 0 0 (hx "000500003fff"))) 1))
+    (ck "SETTINGS_MAX_FRAME_SIZE = 2^24" (fx= (parse-code (rawf 4 0 0 (hx "000501000000"))) 1))
+    (ck "SETTINGS_MAX_FRAME_SIZE = 2^24-1 accepted" (fx= (parse-code (rawf 4 0 0 (hx "000500ffffff"))) -1))
+    (ck "SETTINGS_ENABLE_CONNECT_PROTOCOL = 2" (fx= (parse-code (rawf 4 0 0 (hx "000800000002"))) 1))
+    (ck "unknown SETTINGS identifier ignored" (fx= (parse-code (rawf 4 0 0 (hx "009900000007"))) -1))
+    (ck "PUSH_PROMISE on stream 0" (fx= (parse-code (rawf 5 4 0 (hx "0000000282"))) 1))
+    (ck "PUSH_PROMISE too short" (fx= (parse-code (rawf 5 4 1 "ab")) 6))
+    (ck "PING length 7" (fx= (parse-code (rawf 6 0 0 "1234567")) 6))
+    (ck "PING on stream 1" (fx= (parse-code (rawf 6 0 1 "12345678")) 1))
+    (ck "GOAWAY length 7" (fx= (parse-code (rawf 7 0 0 "1234567")) 6))
+    (ck "GOAWAY on stream 1" (fx= (parse-code (rawf 7 0 1 "12345678")) 1))
+    (ck "WINDOW_UPDATE length 3" (fx= (parse-code (rawf 8 0 0 "abc")) 6))
+    (ck "WINDOW_UPDATE zero increment on the connection" (fx= (parse-code (rawf 8 0 0 (hx "00000000"))) 1))
+    (ck "WINDOW_UPDATE zero increment on a stream" (fx= (parse-code (rawf 8 0 1 (hx "00000000"))) 101))
+    (ck "WINDOW_UPDATE reserved bit ignored"
+        (match (fr/h2-frame-parse (rawf 8 0 0 (hx "80000001")) 0 16384) ((fr/H2Got (fr/FWindowUpdate 0 1) _) t) (_ nil)))
+    (ck "CONTINUATION on stream 0" (fx= (parse-code (rawf 9 4 0 (hx "82"))) 1))
+    (ck "length above SETTINGS_MAX_FRAME_SIZE fails from the header alone" (fx= (parse-code (raw 16385 0 0 1 "")) 6))
+    (ck "length 0xFFFFFF fails from the header alone" (fx= (parse-code (raw 16777215 0 0 1 "")) 6))
+    (ck "partial header needs more" (fx= (parse-code (sub (rawf 6 0 0 "12345678") 0 5)) -2))
+    (ck "partial payload needs more" (fx= (parse-code (sub (rawf 6 0 0 "12345678") 0 12)) -2))
+    (ck "reserved stream bit ignored"
+        (match (fr/h2-frame-parse (cat (hx "000008 06 00 80000000") "12345678") 0 16384) ((fr/H2Got (fr/FPing _ _) _) t) (_ nil)))
+    (ck "unknown frame type parsed" (fx= (parse-code (rawf 250 0 0 "x")) -1))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/2 connection state machine
+;; ---------------------------------------------------------------------------
+
+;; Frames of a byte string (stops at the first incomplete or invalid frame).
+(def- frames-of ((s str) (off i64) (acc (list fr/H2Frame))) -> (list fr/H2Frame)
+  (match (fr/h2-frame-parse s off 16777215)
+    ((fr/H2Got f next) (frames-of s next (cons f acc)))
+    (_ (reverse acc))))
+
+;; GOAWAY error code among frames, or -1.
+(def- goaway-in ((fs (list fr/H2Frame))) -> i64
+  (if (null fs) -1 (match (car fs) ((fr/FGoaway _ code _) code) (_ (goaway-in (cdr fs))))))
+
+;; GOAWAY error code in out, or -1.
+(def- goaway-code ((out str)) -> i64
+  (goaway-in (frames-of out 0 nil)))
+
+;; RST_STREAM error code for sid among frames, or -1.
+(def- rst-in ((fs (list fr/H2Frame)) (sid i64)) -> i64
+  (if (null fs) -1 (match (car fs) ((fr/FRstStream s code) (if (fx= s sid) code (rst-in (cdr fs) sid))) (_ (rst-in (cdr fs) sid)))))
+
+;; RST_STREAM code for sid in out, or -1.
+(def- rst-code ((out str) (sid i64)) -> i64
+  (rst-in (frames-of out 0 nil) sid))
+
+;; Number of frames of type ty in out.
+(def- count-type ((fs (list fr/H2Frame)) (ty i64) (acc i64)) -> i64
+  (if (null fs) acc (count-type (cdr fs) ty (if (fx= (fr/h2-frame-type (car fs)) ty) (fx+ acc 1) acc))))
+
+;; Fields marked literal-without-indexing so a fresh encoder never touches the peer's table.
+(def- without ((ps (list (pair str str)))) -> (list hp/HpackField)
+  (if (null ps) nil (cons (hp/hpack-field-rep (car (car ps)) (cdr (car ps)) 2) (without (cdr ps)))))
+
+;; HPACK block for pairs from a fresh encoder.
+(def- blk ((ps (list (pair str str)))) -> str
+  (bind ((_e hp/HpackEncoder) (b str)) (hp/hpack-encode (hp/hpack-encoder-new-opts 4096 4096 0) (without ps)) b))
+
+;; A GET request.
+(def- get-req () -> (list (pair str str))
+  (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "example.com")))
+
+;; A POST request with content-length n.
+(def- post-req ((n i64)) -> (list (pair str str))
+  (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/upload") (cons ":authority" "example.com")
+        (cons "content-length" (str n))))
+
+;; HEADERS frame (END_HEADERS) for pairs on sid.
+(def- hdrs ((sid i64) (ps (list (pair str str))) (es bool)) -> str
+  (fr/h2-encode-headers sid (blk ps) es t -1 16 nil))
+
+;; A server whose handshake (client preface, empty SETTINGS, ACK of the server's SETTINGS) is complete.
+(def- srv-with ((st h2/H2Settings) (lim h2/H2Limits)) -> h2/H2Conn
+  (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t st lim)
+    (bind ((s2 h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
+          (h2/h2-conn-feed s (cat (fr/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
+      s2)))
+
+;; A ready server with default settings and limits.
+(def- srv0 () -> h2/H2Conn
+  (srv-with (h2/h2-settings-default) (h2/h2-limits-default)))
+
+;; Outbound bytes of a ready server after feeding b.
+(def- s-out ((b str)) -> str
+  (bind ((_s h2/H2Conn) (_ev (list h2/H2Event)) (out str)) (h2/h2-conn-feed (srv0) b) out))
+
+;; Events of a ready server after feeding b.
+(def- s-ev ((b str)) -> (list h2/H2Event)
+  (bind ((_s h2/H2Conn) (ev (list h2/H2Event)) (_out str)) (h2/h2-conn-feed (srv0) b) ev))
+
+;; RST code a ready server sends for sid after b.
+(def- s-rst ((b str) (sid i64)) -> i64
+  (rst-code (s-out b) sid))
+
+;; Kinds of events as a compact string (H headers, T trailers, D data, P push, R reset, S settings, A ack, G goaway,
+;; W window, X stream error, C connection error, I ping, J ping ack, Y priority).
+(def- ev-kinds ((evs (list h2/H2Event))) -> str
+  (if (null evs)
+    ""
+    (cat (match (car evs)
+           ((h2/EvHeaders _ _ _) "H") ((h2/EvTrailers _ _) "T") ((h2/EvData _ _ _) "D") ((h2/EvPushPromise _ _ _) "P")
+           ((h2/EvPriority _ _ _ _) "Y") ((h2/EvReset _ _) "R") ((h2/EvSettings _) "S") ((h2/EvSettingsAck) "A")
+           ((h2/EvPing _) "I") ((h2/EvPingAck _) "J") ((h2/EvGoaway _ _ _) "G") ((h2/EvWindowUpdate _ _) "W")
+           ((h2/EvStreamError _ _ _) "X") ((h2/EvConnError _ _) "C"))
+         (ev-kinds (cdr evs)))))
+
+;; Preface, SETTINGS-first and the basic request path on a raw server.
+(def- t-conn-basic ((tl Tally)) -> Tally
+  (bind ((s1 h2/H2Conn) (hello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+    (bind ((s2 h2/H2Conn) (ev2 (list h2/H2Event)) (out2 str)) (h2/h2-conn-feed s1 (sub (fr/h2-preface) 0 10))
+      (->> tl
+        (ck "server hello is one SETTINGS frame" (match (frames-of hello 0 nil) ((list (fr/FSettings nil _)) t) (_ nil)))
+        (ck "partial preface waits" (and (null ev2) (equal out2 "") (not (h2/h2-conn-closed s2))))
+        (ck "invalid preface is a PROTOCOL_ERROR" (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed s1 "PRI * HTTP/1.1\r\n") (fx= (goaway-code o) 1)))
+        (ck "HTTP/1.1 request instead of a preface" (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed s1 "GET / HTTP/1.1\r\n") (h2/h2-conn-closed c)))
+        (ck "first frame must be SETTINGS"
+            (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed s1 (cat (fr/h2-preface) (fr/h2-encode-ping "12345678" nil)))
+              (fx= (goaway-code o) 1)))
+        (ck "SETTINGS acknowledged" (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed s1 (cat (fr/h2-preface) (fr/h2-encode-settings nil)))
+                                      (fx= (count-type (frames-of o 0 nil) 4 0) 1)))
+        (ck "request headers event" (equal (ev-kinds (s-ev (hdrs 1 (get-req) t))) "H"))
+        (ck "request opens a half-closed (remote) stream"
+            (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv0) (hdrs 1 (get-req) t))
+              (and (fx= (h2/h2-stream-state c 1) 5) (fx= (h2/h2-conn-last-peer-stream c) 1))))
+        (ck "PING answered with the same payload"
+            (match (frames-of (s-out (fr/h2-encode-ping "pingdata" nil)) 0 nil) ((list (fr/FPing ack d)) (and ack (equal d "pingdata"))) (_ nil)))
+        (ck "second SETTINGS ACK without pending SETTINGS" (fx= (goaway-code (s-out (fr/h2-encode-settings-ack))) 1))
+        (ck "GOAWAY event" (equal (ev-kinds (s-ev (fr/h2-encode-goaway 0 0 "bye"))) "G"))
+        (ck "unknown frame ignored" (equal (s-out (rawf 250 0 0 "zz")) ""))
+        (ck "PRIORITY on an idle stream accepted" (equal (ev-kinds (s-ev (fr/h2-encode-priority 9 0 16 nil))) "Y"))
+        (ck "PRIORITY self-dependency on an idle stream is dropped (no RST_STREAM)" (equal (s-out (rawf 2 0 3 (hx "0000000310"))) ""))
+        (ck "PRIORITY self-dependency on an open stream resets" (fx= (s-rst (cat (hdrs 3 (get-req) nil) (rawf 2 0 3 (hx "0000000310"))) 3) 1))
+        (ck "PUSH_PROMISE to a server" (fx= (goaway-code (s-out (cat (hdrs 1 (get-req) nil) (fr/h2-encode-push-promise 1 2 (blk (get-req)) t)))) 1))))))
+
+;; CONTINUATION assembly and interleaving.
+(def- t-continuation ((tl Tally)) -> Tally
+  (let* ((b (blk (get-req)))
+         (h1 (fr/h2-encode-headers 1 (sub b 0 3) t nil -1 16 nil))
+         (c1 (fr/h2-encode-continuation 1 (sub b 3 (len b)) t)))
+    (->> tl
+      (ck "HEADERS + CONTINUATION assembled" (equal (ev-kinds (s-ev (cat h1 c1))) "H"))
+      (ck "HEADERS + 3 CONTINUATION assembled"
+          (equal (ev-kinds (s-ev (cat (fr/h2-encode-headers 1 (sub b 0 1) t nil -1 16 nil) (fr/h2-encode-continuation 1 (sub b 1 2) nil)
+                                      (fr/h2-encode-continuation 1 (sub b 2 3) nil) (fr/h2-encode-continuation 1 (sub b 3 (len b)) t))))
+                 "H"))
+      (ck "frame interleaved in a header block" (fx= (goaway-code (s-out (cat h1 (fr/h2-encode-ping "12345678" nil) c1))) 1))
+      (ck "DATA interleaved in a header block" (fx= (goaway-code (s-out (cat h1 (fr/h2-encode-data 1 "x" nil) c1))) 1))
+      (ck "CONTINUATION on another stream" (fx= (goaway-code (s-out (cat h1 (fr/h2-encode-continuation 3 (sub b 3 (len b)) t)))) 1))
+      (ck "CONTINUATION without HEADERS" (fx= (goaway-code (s-out c1)) 1))
+      (ck "CONTINUATION after END_HEADERS" (fx= (goaway-code (s-out (cat (hdrs 1 (get-req) t) c1))) 1))
+      (ck "CONTINUATION flood" (fx= (goaway-code (s-out (cat h1 (rep (fr/h2-encode-continuation 1 "" nil) 300)))) 11))
+      (ck "header block octet cap" (fx= (goaway-code (s-out (cat h1 (rep (fr/h2-encode-continuation 1 (rep "a" 16000) nil) 5)))) 11))
+      (ck "malformed HPACK block" (fx= (goaway-code (s-out (fr/h2-encode-headers 1 (hx "80") t t -1 16 nil))) 9))
+      (ck "split frame across feeds"
+          (bind ((c h2/H2Conn) (e1 (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv0) (sub (cat h1 c1) 0 7))
+            (bind ((_c2 h2/H2Conn) (e2 (list h2/H2Event)) (_o2 str)) (h2/h2-conn-feed c (sub (cat h1 c1) 7 (len (cat h1 c1))))
+              (and (null e1) (equal (ev-kinds e2) "H"))))))))
+
+;; Stream lifecycle and identifier rules.
+(def- t-streams ((tl Tally)) -> Tally
+  (let ((open1 (hdrs 1 (post-req 3) nil)))
+    (->> tl
+      (ck "DATA on an idle stream" (fx= (goaway-code (s-out (fr/h2-encode-data 1 "x" t))) 1))
+      (ck "lower stream identifier after a higher one" (fx= (goaway-code (s-out (cat (hdrs 3 (get-req) t) (hdrs 1 (get-req) t)))) 1))
+      (ck "client-initiated even stream" (fx= (goaway-code (s-out (hdrs 2 (get-req) t))) 1))
+      (ck "RST_STREAM on an idle stream" (fx= (goaway-code (s-out (fr/h2-encode-rst-stream 5 8))) 1))
+      (ck "WINDOW_UPDATE on an idle stream" (fx= (goaway-code (s-out (fr/h2-encode-window-update 5 10))) 1))
+      (ck "DATA after END_STREAM" (fx= (s-rst (cat (hdrs 1 (get-req) t) (fr/h2-encode-data 1 "x" t)) 1) 5))
+      (ck "HEADERS after END_STREAM" (fx= (s-rst (cat (hdrs 1 (get-req) t) (hdrs 1 (list (cons "x" "y")) t)) 1) 5))
+      (ck "data and trailers"
+          (equal (ev-kinds (s-ev (cat open1 (fr/h2-encode-data 1 "abc" nil) (hdrs 1 (list (cons "x-trailer" "1")) t)))) "HDT"))
+      (ck "trailers without END_STREAM" (fx= (s-rst (cat open1 (fr/h2-encode-data 1 "abc" nil) (hdrs 1 (list (cons "x-trailer" "1")) nil)) 1) 1))
+      (ck "trailers with a pseudo-header" (fx= (s-rst (cat open1 (fr/h2-encode-data 1 "abc" nil) (hdrs 1 (list (cons ":path" "/")) t)) 1) 1))
+      (ck "content-length longer than DATA" (fx= (s-rst (cat open1 (fr/h2-encode-data 1 "ab" t)) 1) 1))
+      (ck "DATA longer than content-length" (fx= (s-rst (cat open1 (fr/h2-encode-data 1 "abcd" nil)) 1) 1))
+      (ck "content-length matching DATA" (equal (ev-kinds (s-ev (cat open1 (fr/h2-encode-data 1 "a" nil) (fr/h2-encode-data 1 "bc" t)))) "HDD"))
+      (ck "peer RST_STREAM event" (equal (ev-kinds (s-ev (cat open1 (fr/h2-encode-rst-stream 1 8)))) "HR"))
+      (ck "frames after our RST are ignored"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv0) open1)
+            (let ((r (h2/h2-send-rst-stream c 1 8)))
+              (bind ((_c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str)) (h2/h2-conn-feed (car r) (fr/h2-encode-data 1 "abc" t))
+                (and (null e2) (fx= (rst-code o2 1) -1) (fx= (rst-code (cdr r) 1) 8))))))
+      (ck "concurrency limit refuses a stream"
+          (fx= (rst-code (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str))
+                               (h2/h2-conn-feed (srv-with (h2/h2settings-with-max-concurrent-streams (h2/h2-settings-default) 2) (h2/h2-limits-default))
+                                                (cat (hdrs 1 (get-req) nil) (hdrs 3 (get-req) nil) (hdrs 5 (get-req) nil)))
+                             o)
+                         5)
+               7))
+      (ck "closed streams no longer count" (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv0) (cat open1 (fr/h2-encode-rst-stream 1 8)))
+                                             (fx= (h2/h2-conn-open-streams c) 0))))))
+
+;; RFC 9113 Section 8 field validation on received requests (each a stream error PROTOCOL_ERROR).
+(def- t-fields ((tl Tally)) -> Tally
+  (let ((base (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "example.com"))))
+    (->> tl
+      (ck "missing :path" (fx= (s-rst (hdrs 1 base t) 1) 1))
+      (ck "missing :method" (fx= (s-rst (hdrs 1 (list (cons ":scheme" "https") (cons ":path" "/")) t) 1) 1))
+      (ck "uppercase field name" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "Foo" "bar"))) t) 1) 1))
+      (ck "connection header" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "connection" "close"))) t) 1) 1))
+      (ck "transfer-encoding header" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "transfer-encoding" "chunked"))) t) 1) 1))
+      (ck "te other than trailers" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "te" "gzip"))) t) 1) 1))
+      (ck "te: trailers accepted" (equal (ev-kinds (s-ev (hdrs 1 (append (get-req) (list (cons "te" "trailers"))) t))) "H"))
+      (ck "CR LF injection in a value" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "x" "a\r\nb: c"))) t) 1) 1))
+      (ck "NUL in a value" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "x" (cat "a" (bytes-byte 0))))) t) 1) 1))
+      (ck "leading space in a value" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "x" " a"))) t) 1) 1))
+      (ck "colon in a regular name" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "x:y" "a"))) t) 1) 1))
+      (ck "pseudo-header after a regular field" (fx= (s-rst (hdrs 1 (cons (cons "x" "1") (get-req)) t) 1) 1))
+      (ck "duplicate :method" (fx= (s-rst (hdrs 1 (cons (cons ":method" "GET") (get-req)) t) 1) 1))
+      (ck "unknown pseudo-header" (fx= (s-rst (hdrs 1 (cons (cons ":foo" "1") (get-req)) t) 1) 1))
+      (ck ":status in a request" (fx= (s-rst (hdrs 1 (cons (cons ":status" "200") (get-req)) t) 1) 1))
+      (ck ":protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL"
+          (fx= (s-rst (hdrs 1 (list (cons ":method" "CONNECT") (cons ":protocol" "websocket") (cons ":scheme" "https")
+                                    (cons ":path" "/chat") (cons ":authority" "example.com")) t) 1) 1))
+      (ck "CONNECT without :authority" (fx= (s-rst (hdrs 1 (list (cons ":method" "CONNECT")) t) 1) 1))
+      (ck "CONNECT with :path" (fx= (s-rst (hdrs 1 (list (cons ":method" "CONNECT") (cons ":authority" "a:443") (cons ":path" "/")) t) 1) 1))
+      (ck "CONNECT accepted" (equal (ev-kinds (s-ev (hdrs 1 (list (cons ":method" "CONNECT") (cons ":authority" "a:443")) nil))) "H"))
+      (ck "empty :path" (fx= (s-rst (hdrs 1 (cons (cons ":path" "") base) t) 1) 1))
+      (ck ":path without a leading slash" (fx= (s-rst (hdrs 1 (cons (cons ":path" "index.html") base) t) 1) 1))
+      (ck "OPTIONS *" (equal (ev-kinds (s-ev (hdrs 1 (list (cons ":method" "OPTIONS") (cons ":scheme" "https") (cons ":path" "*")
+                                                          (cons ":authority" "a")) t))) "H"))
+      (ck "userinfo in :authority" (fx= (s-rst (hdrs 1 (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")
+                                                             (cons ":authority" "u@a")) t) 1) 1))
+      (ck "host differs from :authority" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "host" "evil.example"))) t) 1) 1))
+      (ck "invalid content-length" (fx= (s-rst (hdrs 1 (append (get-req) (list (cons "content-length" "1a"))) t) 1) 1))
+      (ck "conflicting content-length" (fx= (s-rst (hdrs 1 (append (post-req 3) (list (cons "content-length" "4"))) t) 1) 1)))))
+
+;; A ready server whose receive windows are only replenished manually.
+(def- srv-manual ((cw i64)) -> h2/H2Conn
+  (srv-with (h2/h2-settings-default) (h2/h2limits-with-auto-window (h2/h2limits-with-conn-window (h2/h2-limits-default) cw) nil)))
+
+;; Flow control (Sections 5.2 and 6.9).
+(def- t-flow ((tl Tally)) -> Tally
+  (let ((open1 (hdrs 1 (get-req) nil))
+        (d16k (fr/h2-encode-data 1 (rep "z" 16384) nil)))
+    (->> tl
+      (ck "connection window exceeded"
+          (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed (srv-manual 65535) (cat open1 (rep d16k 4)))
+            (fx= (goaway-code o) 3)))
+      (ck "stream window exceeded"
+          (bind ((_c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed (srv-manual 1048576) (cat open1 (rep d16k 4)))
+            (fx= (rst-code o 1) 3)))
+      (ck "exactly the window is accepted"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (o str))
+                (h2/h2-conn-feed (srv-manual 65535) (cat open1 (rep d16k 3) (fr/h2-encode-data 1 (rep "z" 16383) nil)))
+            (and (fx= (goaway-code o) -1) (fx= (h2/h2-conn-recv-window c) 0) (fx= (h2/h2-recv-window c 1) 0))))
+      (ck "padding counts against the window"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv-manual 65535) (cat open1 (fr/h2-encode-data-padded 1 "ab" nil 10)))
+            (fx= (h2/h2-conn-recv-window c) (fx- 65535 13))))
+      (ck "auto window updates replenish"
+          (let ((o (s-out (cat open1 (rep d16k 3)))))
+            (and (fx= (goaway-code o) -1) (fx>= (count-type (frames-of o 0 nil) 8 0) 2))))
+      (ck "manual consume emits WINDOW_UPDATE"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv-manual 65535) (cat open1 (rep d16k 2)))
+            (let ((r (h2/h2-conn-consume c 1 32768)))
+              (and (fx= (count-type (frames-of (cdr r) 0 nil) 8 0) 2) (fx= (h2/h2-conn-recv-window (car r)) 65535)))))
+      (ck "connection WINDOW_UPDATE overflow" (fx= (goaway-code (s-out (fr/h2-encode-window-update 0 2147483647))) 3))
+      (ck "stream WINDOW_UPDATE overflow" (fx= (s-rst (cat open1 (fr/h2-encode-window-update 1 2147483647)) 1) 3))
+      (ck "WINDOW_UPDATE raises the send window"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (h2/h2-conn-feed (srv0) (cat open1 (fr/h2-encode-window-update 0 1000)))
+            (fx= (h2/h2-conn-send-window c) 66535)))
+      (ck "SETTINGS_INITIAL_WINDOW_SIZE shifts open streams"
+          (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (_o str))
+                (h2/h2-conn-feed (srv0) (cat open1 (fr/h2-encode-settings (list (cons 4 100000)))))
+            (bind ((c2 h2/H2Conn) (_e2 (list h2/H2Event)) (_o2 str)) (h2/h2-conn-feed c (fr/h2-encode-settings (list (cons 4 1000))))
+              (and (fx= (h2/h2settings-initial-window-size (h2/h2-conn-remote-settings c)) 100000)
+                   (fx= (h2/h2-send-window c 1) 65535) (fx= (h2/h2-send-window c2 1) 1000)))))
+      (ck "SETTINGS_INITIAL_WINDOW_SIZE overflow"
+          (fx= (goaway-code (s-out (cat open1 (fr/h2-encode-window-update 1 2147418112) (fr/h2-encode-settings (list (cons 4 65536)))))) 3)))))
+
+;; Pumps bytes between a client and a server until both sides are quiet, collecting events.
+(struct Duo (cli h2/H2Conn) (srv h2/H2Conn) (cev (list h2/H2Event)) (sev (list h2/H2Event)))
+
+;; Delivers to-srv and to-cli, then whatever each side answers, up to k rounds.
+(def- pump ((p Duo) (to-srv str) (to-cli str) (k i64)) -> Duo
+  (if (or (fx>= k 32) (and (equal to-srv "") (equal to-cli "")))
+    p
+    (bind ((s2 h2/H2Conn) (sev (list h2/H2Event)) (sout str)) (h2/h2-conn-feed (duo-srv p) to-srv)
+      (bind ((c2 h2/H2Conn) (cev (list h2/H2Event)) (cout str)) (h2/h2-conn-feed (duo-cli p) to-cli)
+        (pump (make-duo c2 s2 (append (duo-cev p) cev) (append (duo-sev p) sev)) cout sout (fx+ k 1))))))
+
+;; A connected client/server pair with events cleared; the client advertises push when push is true.
+(def- pair-new ((push bool)) -> Duo
+  (bind ((c h2/H2Conn) (cout str)) (h2/h2-conn-new nil (h2/h2settings-with-enable-push (h2/h2-settings-default) (if push 1 0)) (h2/h2-limits-default))
+    (bind ((s h2/H2Conn) (sout str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+      (let ((p (pump (make-duo c s nil nil) cout sout 0)))
+        (make-duo (duo-cli p) (duo-srv p) nil nil)))))
+
+;; Applies a send result to the client side and pumps.
+(def- cli-send ((p Duo) (r (res/Result (pair h2/H2Conn str) str))) -> Duo
+  (match r
+    ((res/Ok v) (pump (make-duo (car v) (duo-srv p) (duo-cev p) (duo-sev p)) (cdr v) "" 0))
+    ((res/Err e) (make-duo (duo-cli p) (duo-srv p) (duo-cev p) (cons (h2/EvConnError 999 e) (duo-sev p))))))
+
+;; Applies a send result to the server side and pumps.
+(def- srv-send ((p Duo) (r (res/Result (pair h2/H2Conn str) str))) -> Duo
+  (match r
+    ((res/Ok v) (pump (make-duo (duo-cli p) (car v) (duo-cev p) (duo-sev p)) "" (cdr v) 0))
+    ((res/Err e) (make-duo (duo-cli p) (duo-srv p) (cons (h2/EvConnError 999 e) (duo-cev p)) (duo-sev p)))))
+
+;; True when s ends with suffix.
+(def- ends-with ((s str) (suffix str)) -> bool
+  (and (fx>= (len s) (len suffix)) (equal (sub s (fx- (len s) (len suffix)) (len s)) suffix)))
+
+;; The fields of the last EvHeaders in evs as rendered text, or "".
+(def- last-headers ((evs (list h2/H2Event)) (acc str)) -> str
+  (if (null evs) acc (last-headers (cdr evs) (match (car evs) ((h2/EvHeaders _ fs _) (show-fields fs)) (_ acc)))))
+
+;; Concatenated DATA payloads of stream sid in evs.
+(def- data-of ((evs (list h2/H2Event)) (sid i64) (acc str)) -> str
+  (if (null evs) acc (data-of (cdr evs) sid (match (car evs) ((h2/EvData s d _) (if (fx= s sid) (cat acc d) acc)) (_ acc)))))
+
+;; Fields for a pairs list with automatic indexing.
+(def- auto ((ps (list (pair str str)))) -> (list hp/HpackField)
+  (hp/hpack-pairs-to-fields ps))
+
+;; End-to-end exchanges between the client and server state machines.
+(def- t-end-to-end ((tl Tally)) -> Tally
+  (let* ((p0 (pair-new nil))
+         (p1 (cli-send p0 (h2/h2-send-headers (duo-cli p0) 1 (auto (post-req 5)) nil)))
+         (p2 (cli-send p1 (h2/h2-send-data (duo-cli p1) 1 "hello" t)))
+         (resp (list (cons ":status" "200") (cons "content-type" "text/plain")))
+         (p3 (srv-send p2 (h2/h2-send-headers (duo-srv p2) 1 (auto resp) nil)))
+         (p4 (srv-send p3 (h2/h2-send-data (duo-srv p3) 1 "world" nil)))
+         (p5 (srv-send p4 (h2/h2-send-headers (duo-srv p4) 1 (auto (list (cons "grpc-status" "0"))) t)))
+         (big (rep "q" 20000))
+         (p6 (cli-send p5 (h2/h2-send-headers (duo-cli p5) 3 (auto (append (get-req) (list (cons "x-big" big)))) t))))
+    (->> tl
+      (ck "handshake settles quietly" (and (not (h2/h2-conn-closed (duo-cli p0))) (not (h2/h2-conn-closed (duo-srv p0)))))
+      (ck "server sees request headers and data" (equal (ev-kinds (duo-sev p2)) "HD"))
+      (ck "server sees the request fields" (equal (last-headers (duo-sev p2) "") (show-pairs (post-req 5))))
+      (ck "server sees the body" (equal (data-of (duo-sev p2) 1 "") "hello"))
+      (ck "client sees response, data and trailers" (equal (ev-kinds (duo-cev p5)) "HDT"))
+      (ck "client sees the response fields" (equal (last-headers (duo-cev p5) "") (show-pairs resp)))
+      (ck "stream closed on both sides" (and (fx= (h2/h2-stream-state (duo-cli p5) 1) 6) (fx= (h2/h2-stream-state (duo-srv p5) 1) 6)))
+      (ck "no open streams left" (and (fx= (h2/h2-conn-open-streams (duo-cli p5)) 0) (fx= (h2/h2-conn-open-streams (duo-srv p5)) 0)))
+      (ck "large header block crosses CONTINUATION frames" (equal (last-headers (duo-sev p6) "") (show-pairs (append (get-req) (list (cons "x-big" big))))))
+      (ck "next client stream id" (fx= (h2/h2-next-stream-id (duo-cli p6)) 5))
+      (ck "client stream ids must increase" (match (h2/h2-send-headers (duo-cli p6) 1 (auto (get-req)) t) ((res/Err _) t) (_ nil)))
+      (ck "CR LF injection refused when sending" (match (h2/h2-send-headers (duo-cli p6) 5 (auto (append (get-req) (list (cons "x" "a\r\nb")))) t) ((res/Err _) t) (_ nil)))
+      (ck "uppercase name refused when sending" (match (h2/h2-send-headers (duo-cli p6) 5 (auto (append (get-req) (list (cons "X-A" "b")))) t) ((res/Err _) t) (_ nil)))
+      (ck "DATA on a closed stream refused" (match (h2/h2-send-data (duo-cli p6) 1 "x" t) ((res/Err _) t) (_ nil)))
+      (ck "DATA beyond the send window refused"
+          (let ((pp (cli-send p6 (h2/h2-send-headers (duo-cli p6) 5 (auto (post-req 70000)) nil))))
+            (match (h2/h2-send-data (duo-cli pp) 5 (rep "x" 70000) t) ((res/Err _) t) (_ nil)))))))
+
+;; Sends n octets on stream sid from the client in window-sized pieces, pumping between pieces.
+(def- push-body ((p Duo) (sid i64) (n i64) (k i64)) -> Duo
+  (if (or (fx<= n 0) (fx>= k 64))
+    p
+    (let* ((w (h2/h2-send-window (duo-cli p) sid))
+           (m (if (fx< n w) n w)))
+      (if (fx<= m 0)
+        p
+        (push-body (cli-send p (h2/h2-send-data (duo-cli p) sid (rep "b" m) (fx= m n))) sid (fx- n m) (fx+ k 1))))))
+
+;; Flow-controlled transfers, informational responses, HEAD, table-size reductions and server push end to end.
+(def- t-end-to-end-2 ((tl Tally)) -> Tally
+  (let* ((p0 (pair-new t))
+         (p1 (cli-send p0 (h2/h2-send-headers (duo-cli p0) 1 (auto (post-req 200000)) nil)))
+         (p2 (push-body p1 1 200000 0))
+         (p3 (cli-send p2 (h2/h2-send-headers (duo-cli p2) 3 (auto (list (cons ":method" "HEAD") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a"))) t)))
+         (p4 (srv-send p3 (h2/h2-send-headers (duo-srv p3) 3 (auto (list (cons ":status" "100"))) nil)))
+         (p5 (srv-send p4 (h2/h2-send-headers (duo-srv p4) 3 (auto (list (cons ":status" "200") (cons "content-length" "1234"))) t)))
+         (s6 (h2/h2-send-settings (duo-srv p5) (h2/h2settings-with-header-table-size (h2/h2-settings-default) 0)))
+         (p6 (pump (make-duo (duo-cli p5) (car s6) nil nil) "" (cdr s6) 0))
+         (p7 (cli-send p6 (h2/h2-send-headers (duo-cli p6) 5 (auto (append (get-req) (list (cons "x-new" "after-reduction")))) t)))
+         (p8 (srv-send p7 (h2/h2-send-push-promise (duo-srv p7) 5 2 (auto (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/style.css") (cons ":authority" "a"))))))
+         (p9 (srv-send p8 (h2/h2-send-headers (duo-srv p8) 2 (auto (list (cons ":status" "200"))) nil)))
+         (p10 (srv-send p9 (h2/h2-send-data (duo-srv p9) 2 "body{}" t))))
+    (->> tl
+      (ck "200,000-octet body crosses windows" (equal (data-of (duo-sev p2) 1 "") (rep "b" 200000)))
+      (ck "body ends the stream" (fx= (h2/h2-stream-state (duo-srv p2) 1) 5))
+      (ck "informational then final response to HEAD" (ends-with (ev-kinds (duo-cev p5)) "WHH"))
+      (ck "HEAD response with content-length and no DATA" (fx= (h2/h2-stream-state (duo-cli p5) 3) 6))
+      (ck "table size reduction acknowledged" (equal (ev-kinds (duo-cev p6)) "S"))
+      (ck "client encoder signals the reduced table size" (and (equal (ev-kinds (duo-sev p7)) "AH") (not (h2/h2-conn-closed (duo-srv p7)))))
+      (ck "push promise delivered" (equal (ev-kinds (duo-cev p8)) "SP"))
+      (ck "pushed response delivered" (and (equal (ev-kinds (duo-cev p10)) "SPHD") (equal (data-of (duo-cev p10) 2 "") "body{}")))
+      (ck "pushed stream closed" (fx= (h2/h2-stream-state (duo-cli p10) 2) 6)))))
+
+;; ---------------------------------------------------------------------------
+;; gRPC length-prefixed messages
+;; ---------------------------------------------------------------------------
+
+;; Data of a decoded message or "!" on failure.
+(def- grpc1 ((buf str) (mx i64) (enc str)) -> str
+  (match (h2/grpc-frame-decode buf 0 mx enc)
+    ((fr/GrpcGot m _) (fr/grpcmessage-data m))
+    ((fr/GrpcNeedMore n) (cat "need " (str n)))
+    ((fr/GrpcErr e) (cat "!" e))))
+
+;; gRPC framing, compression and caps.
+(def- t-grpc ((tl Tally)) -> Tally
+  (let* ((payload (rep "grpc payload " 100))
+         (gz (h2/grpc-frame-encode-compressed payload "gzip"))
+         (df (h2/grpc-frame-encode-compressed payload "deflate"))
+         (bomb (h2/grpc-frame-encode-compressed (rep "0" 8000000) "gzip")))
+    (->> tl
+      (ck "identity frame layout" (equal (h2/grpc-frame-encode "hello" nil) (cat (hx "0000000005") "hello")))
+      (ck "identity decode" (equal (grpc1 (h2/grpc-frame-encode "hello" nil) 100 "identity") "hello"))
+      (ck "gzip round trip" (and (fx= (byte gz 0) 1) (equal (grpc1 gz 1000000 "gzip") payload)))
+      (ck "deflate round trip" (equal (grpc1 df 1000000 "deflate") payload))
+      (ck "decode-all three messages"
+          (match (h2/grpc-frame-decode-all (cat (h2/grpc-frame-encode "a" nil) gz (h2/grpc-frame-encode "" nil)) 1000000 "gzip")
+            ((res/Ok ms) (and (fx= (len ms) 3) (equal (fr/grpcmessage-data (car (cdr ms))) payload))) (_ nil)))
+      (ck "reserved flag bits" (equal (sub (grpc1 (cat (hx "02 00000001") "x") 100 "identity") 0 1) "!"))
+      (ck "length above max-message fails from the prefix" (equal (sub (grpc1 (hx "00 7fffffff") 4194304 "identity") 0 1) "!"))
+      (ck "partial message needs more" (equal (grpc1 (cat (hx "00 00000005") "he") 100 "identity") "need 10"))
+      (ck "truncated body in decode-all" (match (h2/grpc-frame-decode-all (cat (hx "00 00000005") "he") 100 "identity") ((res/Err _) t) (_ nil)))
+      (ck "compressed flag without an encoding" (equal (sub (grpc1 gz 1000000 "identity") 0 1) "!"))
+      (ck "decompression bomb capped" (equal (sub (grpc1 bomb 1048576 "gzip") 0 1) "!")))))
+
+;; ---------------------------------------------------------------------------
+;; WebSocket (RFC 6455)
+;; ---------------------------------------------------------------------------
+
+;; Decoder limits without a masking policy, for the Section 5.7 examples.
+(def- ws-lax () -> ws/WsLimits
+  (ws/ws-limits 16777216 33554432 4096 nil nil 0))
+
+;; Summary of one decoded frame: "F0/1U:payload@next", "need N" or "fail CODE".
+(def- wsd ((wire str) (lim ws/WsLimits)) -> str
+  (match (ws/ws-frame-decode wire 0 lim)
+    ((ws/WsGot f next) (cat (if (ws/wsframe-fin f) "F" "-") (str (ws/wsframe-rsv f)) "/" (str (ws/wsframe-opcode f))
+                            (if (ws/wsframe-masked f) "M" "U") ":" (ws/wsframe-payload f) "@" (str next)))
+    ((ws/WsNeedMore n) (cat "need " (str n)))
+    ((ws/WsFail c _) (cat "fail " (str c)))))
+
+;; Handshake: accept key, key validation, request/response building and checking.
+(def- t-ws-handshake ((tl Tally)) -> Tally
+  (let ((key "dGhlIHNhbXBsZSBub25jZQ==")
+        (hs (list (cons "Host" "server.example.com") (cons "Upgrade" "websocket") (cons "Connection" "keep-alive, Upgrade")
+                  (cons "Sec-WebSocket-Key" "dGhlIHNhbXBsZSBub25jZQ==") (cons "Sec-WebSocket-Version" "13"))))
+    (->> tl
+      (ck "RFC 6455 Section 1.3 accept key" (equal (ws/ws-accept-key key) "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+      (ck "valid key" (ws/ws-key-valid key))
+      (ck "key with non-zero unused bits" (not (ws/ws-key-valid "dGhlIHNhbXBsZSBub25jZR==")))
+      (ck "key without padding" (not (ws/ws-key-valid "dGhlIHNhbXBsZSBub25jZQ")))
+      (ck "key with an invalid character" (not (ws/ws-key-valid "dGhlIHNhbXBsZSBub25j*Q==")))
+      (ck "check request" (match (ws/ws-check-request "GET" "HTTP/1.1" hs) ((res/Ok a) (equal a "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")) (_ nil)))
+      (ck "POST handshake refused" (match (ws/ws-check-request "POST" "HTTP/1.1" hs) ((res/Err _) t) (_ nil)))
+      (ck "HTTP/1.0 handshake refused" (match (ws/ws-check-request "GET" "HTTP/1.0" hs) ((res/Err _) t) (_ nil)))
+      (ck "missing Upgrade refused" (match (ws/ws-check-request "GET" "HTTP/1.1" (cdr (cdr hs))) ((res/Err _) t) (_ nil)))
+      (ck "version 8 refused" (match (ws/ws-check-request "GET" "HTTP/1.1" (append hs (list (cons "Sec-WebSocket-Version" "8")))) ((res/Err _) t) (_ nil)))
+      (ck "request builder refuses CR LF in the host"
+          (match (ws/ws-handshake-request "a\r\nX: y" "/" key nil) ((res/Err _) t) (_ nil)))
+      (ck "request builder refuses a bad key" (match (ws/ws-handshake-request "a" "/" "short" nil) ((res/Err _) t) (_ nil)))
+      (ck "raw handshake round trip"
+          (match (ws/ws-handshake-request "server.example.com" "/chat" key (list (cons "Origin" "http://example.com")))
+            ((res/Ok req)
+             (match (ws/ws-accept-handshake req)
+               ((res/Ok r) (and (fx= (cdr r) (len req))
+                                (match (ws/ws-verify-handshake (cat (car r) "frames") key) ((res/Ok n) (fx= n (len (car r)))) (_ nil))))
+               (_ nil)))
+            (_ nil)))
+      (ck "incomplete raw handshake" (match (ws/ws-accept-handshake "GET /chat HTTP/1.1\r\nHost: a\r\n") ((res/Err e) (equal e "websocket: incomplete")) (_ nil)))
+      (ck "response with a wrong accept refused"
+          (match (ws/ws-check-response 101 (list (cons "Upgrade" "websocket") (cons "Connection" "Upgrade") (cons "Sec-WebSocket-Accept" "x")) key)
+            ((res/Err _) t) (_ nil)))
+      (ck "response status 200 refused" (match (ws/ws-check-response 200 nil key) ((res/Err _) t) (_ nil)))
+      (ck "unexpected extension refused"
+          (match (ws/ws-check-response 101 (list (cons "Upgrade" "websocket") (cons "Connection" "Upgrade")
+                                                (cons "Sec-WebSocket-Accept" "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                                                (cons "Sec-WebSocket-Extensions" "permessage-deflate")) key)
+            ((res/Err _) t) (_ nil))))))
+
+;; Byte-at-a-time XOR with a 4-octet key, for checking the SWAR masker.
+(def- naive-mask ((s str) (key str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (naive-mask s key (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s i) (byte key (fxand i 3)))))))
+
+;; SWAR masking equals byte-wise masking for every length below k.
+(def- mask-ok ((i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((let ((p (prng-bytes (fx+ i 3) i (strbuf-new (fx+ i 1))))
+           (key (prng-bytes (fx+ i 99) 4 (strbuf-new 4))))
+       (and (equal (ws/ws-mask p key) (naive-mask p key 0 (strbuf-new (fx+ i 1))))
+            (equal (ws/ws-mask (ws/ws-mask p key) key) p)
+            (or (fx< i 2) (equal (ws/ws-mask-span p 1 (fx- i 1) key) (naive-mask (sub p 1 i) key 0 (strbuf-new i))))))
+     (mask-ok (fx+ i 1) k))
+    (t nil)))
+
+;; Section 5 framing vectors.
+(def- t-ws-frames ((tl Tally)) -> Tally
+  (let ((b256 (prng-bytes 5 256 (strbuf-new 256)))
+        (b64k (prng-bytes 6 65536 (strbuf-new 65536))))
+    (->> tl
+      (ck "5.7 unmasked text" (equal (wsd (hx "810548656c6c6f") (ws-lax)) "F0/1U:Hello@7"))
+      (ck "5.7 masked text" (equal (wsd (hx "818537fa213d7f9f4d5158") (ws-lax)) "F0/1M:Hello@11"))
+      (ck "5.7 fragment 1" (equal (wsd (hx "010348656c") (ws-lax)) "-0/1U:Hel@5"))
+      (ck "5.7 fragment 2" (equal (wsd (hx "80026c6f") (ws-lax)) "F0/0U:lo@4"))
+      (ck "5.7 unmasked ping" (equal (wsd (hx "890548656c6c6f") (ws-lax)) "F0/9U:Hello@7"))
+      (ck "5.7 masked pong" (equal (wsd (hx "8a8537fa213d7f9f4d5158") (ws-lax)) "F0/10M:Hello@11"))
+      (ck "5.7 masked text encode" (equal (ws/ws-frame-encode t 0 1 "Hello" (hx "37fa213d")) (hx "818537fa213d7f9f4d5158")))
+      (ck "5.7 unmasked text encode" (equal (ws/ws-frame-encode t 0 1 "Hello" "") (hx "810548656c6c6f")))
+      (ck "5.7 256-octet binary" (equal (ws/ws-frame-encode t 0 2 b256 "") (cat (hx "827e0100") b256)))
+      (ck "5.7 64 KiB binary" (equal (ws/ws-frame-encode t 0 2 b64k "") (cat (hx "827f0000000000010000") b64k)))
+      (ck "64 KiB masked frame decodes" (match (ws/ws-frame-decode (ws/ws-frame-encode t 0 2 b64k "wxyz") 0 (ws-lax))
+                                          ((ws/WsGot f _) (equal (ws/wsframe-payload f) b64k)) (_ nil)))
+      (ck "non-minimal 16-bit length" (equal (wsd (cat (hx "817e0005") "hello") (ws-lax)) "fail 1002"))
+      (ck "non-minimal 64-bit length" (equal (wsd (cat (hx "817f0000000000000005") "hello") (ws-lax)) "fail 1002"))
+      (ck "64-bit length with the MSB set" (equal (wsd (hx "827f8000000000010000") (ws-lax)) "fail 1002"))
+      (ck "64-bit length above 4 GiB" (equal (wsd (hx "827f0000000100000000") (ws-lax)) "fail 1009"))
+      (ck "length above max-frame-bytes fails from the header" (equal (wsd (hx "827f0000000001000001") (ws-lax)) "fail 1009"))
+      (ck "header without payload waits" (equal (wsd (hx "827f0000000000010000") (ws-lax)) "need 65546"))
+      (ck "one octet waits" (equal (wsd (hx "81") (ws-lax)) "need 2"))
+      (ck "RSV1 without an extension" (equal (wsd (hx "c1 00") (ws-lax)) "fail 1002"))
+      (ck "RSV1 with an extension" (equal (wsd (hx "c1 00") (ws/ws-limits 1000 1000 10 nil nil 4)) "F4/1U:@2"))
+      (ck "reserved opcode 3" (equal (wsd (hx "83 00") (ws-lax)) "fail 1002"))
+      (ck "reserved opcode 11" (equal (wsd (hx "8b 00") (ws-lax)) "fail 1002"))
+      (ck "fragmented control frame" (equal (wsd (hx "09 00") (ws-lax)) "fail 1002"))
+      (ck "control payload of 126 octets" (equal (wsd (cat (hx "897e007e") (rep "p" 126)) (ws-lax)) "fail 1002"))
+      (ck "control payload of 125 octets" (equal (sub (wsd (cat (hx "897d") (rep "p" 125)) (ws-lax)) 0 4) "F0/9"))
+      (ck "server refuses unmasked frames" (equal (wsd (hx "810548656c6c6f") (ws/ws-limits-default)) "fail 1002"))
+      (ck "client refuses masked frames" (equal (wsd (hx "818537fa213d7f9f4d5158") (ws/ws-limits-client)) "fail 1002"))
+      (ck "SWAR masking matches byte-wise masking (lengths 0..199)" (mask-ok 0 200)))))
+
+;; Kinds of WebSocket events (T text, B binary, I ping, O pong, C close, E error).
+(def- ws-kinds ((evs (list ws/WsEvent))) -> str
+  (if (null evs)
+    ""
+    (cat (match (car evs)
+           ((ws/WsText _) "T") ((ws/WsBinary _) "B") ((ws/WsPing _) "I") ((ws/WsPong _) "O")
+           ((ws/WsClose c _) (cat "C" (str c))) ((ws/WsError c _) (cat "E" (str c))))
+         (ws-kinds (cdr evs)))))
+
+;; A masked client frame.
+(def- cf ((fin bool) (op i64) (payload str)) -> str
+  (ws/ws-frame-encode fin 0 op payload "k3y!"))
+
+;; Events and outbound bytes of a fresh server fed wire (limits lim).
+(def- ws-run ((wire str) (lim ws/WsLimits)) -> (values (list ws/WsEvent) str)
+  (bind ((_c ws/WsConn) (ev (list ws/WsEvent)) (out str)) (ws/ws-conn-feed (ws/ws-conn-new t lim "") wire)
+    (values ev out)))
+
+;; Event kinds of a default server fed wire.
+(def- wk ((wire str)) -> str
+  (bind ((ev (list ws/WsEvent)) (_o str)) (ws-run wire (ws/ws-limits-default)) (ws-kinds ev)))
+
+;; Text of the first WsText event, or "".
+(def- first-text ((evs (list ws/WsEvent))) -> str
+  (if (null evs) "" (match (car evs) ((ws/WsText d) d) (_ (first-text (cdr evs))))))
+
+;; Feeds wire one octet at a time, collecting events.
+(def- ws-bytewise ((c ws/WsConn) (wire str) (i i64) (acc (list ws/WsEvent))) -> (list ws/WsEvent)
+  (if (fx>= i (len wire))
+    acc
+    (bind ((c2 ws/WsConn) (ev (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed c (sub wire i (fx+ i 1)))
+      (ws-bytewise c2 wire (fx+ i 1) (append acc ev)))))
+
+;; Close payload frame for code (masked client frame).
+(def- close-frame ((code i64) (reason str)) -> str
+  (cf t 8 (cat (bytes-byte (fxshr code 8)) (bytes-byte (fxand code 255)) reason)))
+
+;; Message layer: fragmentation, interleaved control frames, UTF-8, close codes and caps (Autobahn-style).
+(def- t-ws-messages ((tl Tally)) -> Tally
+  (let ((kosme (hx "cebae1bdb9cf83cebcceb5")))
+    (bind ((ev1 (list ws/WsEvent)) (out1 str)) (ws-run (cat (cf nil 1 "Hel") (cf t 9 "p") (cf t 0 "lo")) (ws/ws-limits-default))
+      (bind ((ev2 (list ws/WsEvent)) (out2 str)) (ws-run (close-frame 1000 "bye") (ws/ws-limits-default))
+        (bind ((_ev3 (list ws/WsEvent)) (out3 str)) (ws-run (cf t 8 "") (ws/ws-limits-default))
+          (->> tl
+            (ck "masked text message" (equal (wk (cf t 1 "Hello")) "T"))
+            (ck "ping inside a fragmented message" (and (equal (ws-kinds ev1) "IT") (equal (first-text ev1) "Hello")))
+            (ck "pong answered unmasked" (equal out1 (hx "8a0170")))
+            (ck "continuation without a message" (equal (wk (cf t 0 "x")) "E1002"))
+            (ck "new message inside a fragmented one" (equal (wk (cat (cf nil 1 "a") (cf t 1 "b"))) "E1002"))
+            (ck "UTF-8 split across fragments" (equal (wk (cat (cf nil 1 (sub kosme 0 1)) (cf nil 0 (sub kosme 1 4)) (cf t 0 (sub kosme 4 11)))) "T"))
+            (ck "UTF-8 split text content" (bind ((e (list ws/WsEvent)) (_o str)) (ws-run (cat (cf nil 1 (sub kosme 0 1)) (cf t 0 (sub kosme 1 11))) (ws/ws-limits-default))
+                                             (equal (first-text e) kosme)))
+            (ck "invalid UTF-8 fails before the final fragment" (equal (wk (cat (cf nil 1 "ab") (cf nil 0 (hx "ff")))) "E1007"))
+            (ck "text ends inside a UTF-8 sequence" (equal (wk (cf t 1 (hx "ce"))) "E1007"))
+            (ck "overlong encoding" (equal (wk (cf t 1 (hx "c080"))) "E1007"))
+            (ck "UTF-16 surrogate" (equal (wk (cf t 1 (hx "eda080"))) "E1007"))
+            (ck "code point above U+10FFFF" (equal (wk (cf t 1 (hx "f4908080"))) "E1007"))
+            (ck "4-octet code point" (equal (wk (cf t 1 (hx "f09f9880"))) "T"))
+            (ck "invalid UTF-8 allowed in binary" (equal (wk (cf t 2 (hx "ff fe"))) "B"))
+            (ck "close 1000 with a reason" (equal (ws-kinds ev2) "C1000"))
+            (ck "close echoed with the same code" (equal out2 (hx "880203e8")))
+            (ck "empty close reports 1005 and echoes empty" (equal out3 (hx "8800")))
+            (ck "one-octet close payload" (equal (wk (cf t 8 "x")) "E1002"))
+            (ck "close 999" (equal (wk (close-frame 999 "")) "E1002"))
+            (ck "close 1004" (equal (wk (close-frame 1004 "")) "E1002"))
+            (ck "close 1005" (equal (wk (close-frame 1005 "")) "E1002"))
+            (ck "close 1006" (equal (wk (close-frame 1006 "")) "E1002"))
+            (ck "close 1015" (equal (wk (close-frame 1015 "")) "E1002"))
+            (ck "close 1016" (equal (wk (close-frame 1016 "")) "E1002"))
+            (ck "close 2999" (equal (wk (close-frame 2999 "")) "E1002"))
+            (ck "close 5000" (equal (wk (close-frame 5000 "")) "E1002"))
+            (ck "close 65535" (equal (wk (close-frame 65535 "")) "E1002"))
+            (ck "close 1001" (equal (wk (close-frame 1001 "")) "C1001"))
+            (ck "close 1011" (equal (wk (close-frame 1011 "")) "C1011"))
+            (ck "close 1014" (equal (wk (close-frame 1014 "")) "C1014"))
+            (ck "close 3000" (equal (wk (close-frame 3000 "")) "C3000"))
+            (ck "close 4999" (equal (wk (close-frame 4999 "")) "C4999"))
+            (ck "close reason with invalid UTF-8" (equal (wk (close-frame 1000 (hx "ff"))) "E1007"))
+            (ck "frames after close ignored" (equal (wk (cat (close-frame 1000 "") (cf t 1 "late"))) "C1000"))
+            (ck "message cap" (bind ((e (list ws/WsEvent)) (_o str)) (ws-run (cat (cf nil 2 (rep "a" 60)) (cf t 0 (rep "b" 60))) (ws/ws-limits 100 100 10 t nil 0))
+                                (equal (ws-kinds e) "E1009")))
+            (ck "fragment cap" (bind ((e (list ws/WsEvent)) (_o str)) (ws-run (cat (rep (cf nil 2 "") 1) (rep (cf nil 0 "") 3) (cf t 0 "x")) (ws/ws-limits 100 100 4 t nil 0))
+                                 (equal (ws-kinds e) "E1009")))
+            (ck "empty fragment flood capped" (equal (wk (cat (cf nil 2 "") (rep (cf nil 0 "") 5000))) "E1009"))
+            (ck "protocol error answered with CLOSE 1002" (bind ((_e (list ws/WsEvent)) (o str)) (ws-run (cf t 0 "x") (ws/ws-limits-default)) (equal o (hx "880203ea"))))
+            (ck "byte-at-a-time feeding"
+                (equal (ws-kinds (ws-bytewise (ws/ws-conn-new t (ws/ws-limits-default) "") (cat (cf nil 1 "Hel") (cf t 9 "p") (cf t 0 "lo") (close-frame 1000 "")) 0 nil))
+                       "ITC1000"))))))))
+
+;; Client and server message layers talking to each other, plus the send API.
+(def- t-ws-conn ((tl Tally)) -> Tally
+  (let ((cli (ws/ws-conn-new nil (ws/ws-limits-client) "client-seed-0123456789abcdef"))
+        (srv (ws/ws-conn-new t (ws/ws-limits-default) "")))
+    (match (ws/ws-send-text cli "hi there")
+      ((res/Err _) (ck "client send" nil tl))
+      ((res/Ok r)
+       (bind ((srv2 ws/WsConn) (sev (list ws/WsEvent)) (_so str)) (ws/ws-conn-feed srv (cdr r))
+         (let ((wire (cdr r)))
+           (match (ws/ws-send-binary srv2 (rep "z" 70000))
+             ((res/Err _) (ck "server send" nil tl))
+             ((res/Ok r2)
+              (bind ((_cli3 ws/WsConn) (cev (list ws/WsEvent)) (_co str)) (ws/ws-conn-feed (car r) (cdr r2))
+                (->> tl
+                  (ck "client frames are masked" (fx>= (byte wire 1) 128))
+                  (ck "server decodes the client text" (equal (first-text sev) "hi there"))
+                  (ck "server frames are unmasked" (fx< (byte (cdr r2) 1) 128))
+                  (ck "client decodes a 70,000-octet binary message" (equal (ws-kinds cev) "B"))
+                  (ck "masking keys change per frame"
+                      (match (ws/ws-send-text (car r) "hi there") ((res/Ok r3) (not (equal (sub (cdr r3) 2 6) (sub wire 2 6)))) (_ nil)))
+                  (ck "invalid UTF-8 text refused" (match (ws/ws-send-text srv (hx "ff")) ((res/Err _) t) (_ nil)))
+                  (ck "126-octet ping refused" (match (ws/ws-send-ping srv (rep "p" 126)) ((res/Err _) t) (_ nil)))
+                  (ck "close code 1005 cannot be sent" (match (ws/ws-send-close srv 1005 "") ((res/Err _) t) (_ nil)))
+                  (ck "close then no more data"
+                      (match (ws/ws-send-close srv 1000 "done")
+                        ((res/Ok rc) (and (equal (cdr rc) (cat (hx "8806 03e8") "done"))
+                                          (match (ws/ws-send-text (car rc) "x") ((res/Err _) t) (_ nil))
+                                          (fx= (ws/ws-conn-state (car rc)) 1)))
+                        (_ nil)))
+                  (ck "fragmented send"
+                      (match (ws/ws-send-fragments srv 1 (list "ab" "cd" "ef"))
+                        ((res/Ok rf) (equal (cdr rf) (cat (hx "0102") "ab" (hx "0002") "cd" (hx "8002") "ef")))
+                        (_ nil)))
+                  (ck "closing handshake completes"
+                      (match (ws/ws-send-close srv 1000 "")
+                        ((res/Ok rc) (bind ((c2 ws/WsConn) (e (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed (car rc) (close-frame 1000 ""))
+                                       (and (ws/ws-conn-closed c2) (equal (ws-kinds e) "C1000"))))
+                        (_ nil)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Joins failure labels with newlines.
+(def- join-fails ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "\n" (join-fails (cdr xs))))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic digest (compared byte for byte across -O1, -O2, GC64K and aarch64)
+;; ---------------------------------------------------------------------------
+
+;; Header list n of the digest corpus: rotating names, numeric and printable values, a never-indexed credential.
+(def- corpus-fields ((n i64)) -> (list hp/HpackField)
+  (list (hp/hpack-field ":method" (if (fx= (fxmod n 3) 0) "POST" "GET")) (hp/hpack-field ":path" (cat "/r/" (str (fxmod (fx* n 7919) 1009))))
+        (hp/hpack-field (cat "x-k" (str (fxmod n 13))) (rep (bytes-byte (fx+ 32 (fxmod n 95))) (fxmod n 40)))
+        (hp/hpack-field-never "authorization" (cat "Bearer " (str (fx* n 2654435761)))) (hp/hpack-field "cookie" (cat "id=" (str (fxmod n 50))))))
+
+;; Encodes and decodes corpus lists n..499, cycling the Huffman policy and switching the table between 256 and 4096
+;; octets every 97 lists; prepends every block and decoded rendering to acc.
+(def- hp-corpus ((n i64) (e hp/HpackEncoder) (d hp/HpackDecoder) (acc (list str))) -> (list str)
+  (if (fx>= n 500)
+    acc
+    (let* ((resize (fx= (fxmod n 97) 96))
+           (sz (if (fx= (fxmod n 2) 0) 256 4096))
+           (e1 (hp/hpack-encoder-with-huffman e (fxmod n 3)))
+           (e2 (if resize (hp/hpack-encoder-set-max-table-size e1 sz) e1))
+           (d2 (if resize (hp/hpack-decoder-set-max-table-size d sz) d)))
+      (bind ((e3 hp/HpackEncoder) (blk str)) (hp/hpack-encode e2 (corpus-fields n))
+        (bind ((d3 (? hp/HpackDecoder)) (txt str)) (dec1 d2 blk)
+          (cond
+            ((null d3) (cons "BAD:decode" acc))
+            ((not (equal txt (show-fields (corpus-fields n)))) (cons "BAD:round-trip" acc))
+            (t (hp-corpus (fx+ n 1) e3 d3 (cons txt (cons blk acc))))))))))
+
+;; One frame of every type (and the padded and priority variants), each followed by its parsed end offset.
+(def- frame-corpus () -> (list str)
+  (let ((fs (list (fr/h2-encode-data 1 "data" t) (fr/h2-encode-data-padded 3 "pad" nil 7) (fr/h2-encode-headers 5 "blk" t t 3 200 t)
+                  (fr/h2-encode-headers-padded 7 "blk" nil nil 4) (fr/h2-encode-priority 9 1 16 nil) (fr/h2-encode-rst-stream 11 8)
+                  (fr/h2-encode-settings (list (cons 1 0) (cons 4 1000000) (cons 5 32768))) (fr/h2-encode-settings-ack)
+                  (fr/h2-encode-push-promise 1 2 "pp" t) (fr/h2-encode-ping "pingpong" nil) (fr/h2-encode-goaway 9 2 "bye")
+                  (fr/h2-encode-window-update 0 65535) (fr/h2-encode-continuation 7 "rest" t))))
+    (frame-offsets fs nil)))
+
+;; Prepends each frame and the end offset h2-frame-parse reports for it (-1 when it does not parse whole).
+(def- frame-offsets ((fs (list str)) (acc (list str))) -> (list str)
+  (if (null fs)
+    acc
+    (frame-offsets (cdr fs)
+                   (cons (str (match (fr/h2-frame-parse (car fs) 0 16384) ((fr/H2Got _ next) next) (_ -1))) (cons (car fs) acc)))))
+
+;; Masked frames of assorted lengths (all three length forms), their decoded payloads, and accept keys.
+(def- ws-corpus ((ls (list i64)) (k i64) (acc (list str))) -> (list str)
+  (if (null ls)
+    (append (list (ws/ws-accept-key "dGhlIHNhbXBsZSBub25jZQ==") (ws/ws-accept-key "x3JJHMbDL1EzLkh9GBhXDw==")) acc)
+    (let* ((payload (sub (rep (all-bytes 0 (strbuf-new 256)) 300) (fxmod k 256) (fx+ (fxmod k 256) (car ls))))
+           (key (sub (rep "k3Y!q" 4) (fxmod k 5) (fx+ (fxmod k 5) 4)))
+           (wire (ws/ws-frame-encode (fx= (fxmod k 2) 0) 0 (if (fx= (fxmod k 2) 0) 2 1) payload key))
+           (back (match (ws/ws-frame-decode wire 0 (ws/ws-limits 1048576 1048576 16 t nil 0)) ((ws/WsGot f _) (ws/wsframe-payload f)) (_ "?"))))
+      (ws-corpus (cdr ls) (fx+ k 1) (cons (if (equal back payload) back "BAD:ws") (cons wire acc))))))
+
+;; Outbound bytes of a short client/server exchange: request headers and body, response headers, data and trailers.
+(def- conn-corpus () -> (list str)
+  (let* ((p0 (pair-new nil))
+         (r1 (h2/h2-send-headers (duo-cli p0) 1 (auto (post-req 5)) nil))
+         (p1 (cli-send p0 r1))
+         (r2 (h2/h2-send-data (duo-cli p1) 1 "hello" t))
+         (p2 (cli-send p1 r2))
+         (r3 (h2/h2-send-headers (duo-srv p2) 1 (auto (list (cons ":status" "200") (cons "content-type" "text/plain"))) nil))
+         (p3 (srv-send p2 r3))
+         (r4 (h2/h2-send-headers (duo-srv p3) 1 (auto (list (cons "grpc-status" "0"))) t)))
+    (send-bytes (list r1 r2 r3 r4) nil)))
+
+;; Wire bytes of send results ("BAD:send" for a refused send).
+(def- send-bytes ((rs (list (res/Result (pair h2/H2Conn str) str))) (acc (list str))) -> (list str)
+  (if (null rs) acc (send-bytes (cdr rs) (cons (match (car rs) ((res/Ok v) (cdr v)) (_ "BAD:send")) acc))))
+
+;; Lowercase hex of a byte string.
+(def- hex-of ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (hex-of s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr (byte s i) 4))) (byte "0123456789abcdef" (fxand (byte s i) 15))))))
+
+;; SHA-256 over the HPACK, frame, gRPC, WebSocket and connection corpora.
+(def- digest () -> str
+  (hex-of (sha256 (bytes-concat (digest-parts))) 0 (strbuf-new 64)))
+
+;; Every corpus piece in digest order.
+(def- digest-parts () -> (list str)
+  (append (hp-corpus 0 (hp/hpack-encoder-new) (hp/hpack-decoder-new) nil) (frame-corpus)
+          (list (h2/grpc-frame-encode (rep "grpc" 50) nil) (h2/grpc-frame-encode-compressed (rep "grpc" 50) "gzip"))
+          (ws-corpus (list 0 1 7 125 126 127 300 65535 65536 70000) 0 nil) (conn-corpus)))
+
+;; Number of corpus pieces flagged as failures ("BAD:..."), unparsed frames ("-1") included.
+(def- bad-count ((xs (list str)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (bad-count (cdr xs) (if (or (equal (car xs) "-1") (and (fx>= (len (car xs)) 4) (equal (sub (car xs) 0 4) "BAD:"))) (fx+ acc 1) acc))))
+
+;; The digest corpora themselves: 500 HPACK lists round-trip across Huffman policies and table resizes, every frame
+;; parses whole, WebSocket payloads round-trip in all three length forms, and every send succeeds.
+(def- t-digest-corpus ((tl Tally)) -> Tally
+  (let ((parts (digest-parts)))
+    (->> tl
+      (ck "digest corpora round-trip without failures" (fx= (bad-count parts 0) 0))
+      (ck "digest corpora are complete" (fx= (len parts) 1054)))))
+
+;; Runs every suite and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-c1)
+              (t-c2)
+              (t-c3)
+              (t-c4)
+              (t-c5)
+              (t-c6)
+              (t-huffman)
+              (t-size-updates)
+              (t-hpack-errors)
+              (t-encoder)
+              (t-frame-rt)
+              (t-frame-errors)
+              (t-conn-basic)
+              (t-continuation)
+              (t-streams)
+              (t-fields)
+              (t-flow)
+              (t-end-to-end)
+              (t-end-to-end-2)
+              (t-grpc)
+              (t-ws-handshake)
+              (t-ws-frames)
+              (t-ws-messages)
+              (t-ws-conn)
+              (t-digest-corpus))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks) digest=" (digest))
+      (error (cat "h2_ws_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
+                  (join-fails (reverse (tally-fails tl))))))))

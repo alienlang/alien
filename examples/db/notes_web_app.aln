@@ -1,0 +1,714 @@
+;;; Durable notes app: AlienWeb routes over on-disk AlienDB rows, live db.embed_reactive stats, encrypted backups.
+;;; The reactive view is db.embed_reactive's implementation module (db.embed_reactive_core): AlienWeb needs an --acr
+;;; ELF, which rejects export-c and --link-exe, so the app skips the alndb_react_* C-ABI facade.
+;;; build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app
+;;; /tmp/notes-app -- --self-test                         # full HTTP, backup and restart check on port 0
+;;; /tmp/notes-app -- --data DIR [--port P] [--key-hex K]  # serve DIR on 127.0.0.1:P (default 8080)
+(import result :as res)
+(import acr_net :as net)
+(import json :as json)
+(import db.backup_enc :as be)
+(import db.embed_reactive_core :as rx)
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.store :as st)
+(import db.types :as dt)
+(import web.html :as html)
+(import web.router :as router)
+(import web.server :as server)
+(import web.types :as web)
+
+;; One note as stored on disk: the primary key plus three typed columns.
+(struct Note (id i64) (priority i64) (done bool) (title str))
+
+;; One published read of the db.embed_reactive subscriptions: results, row revision since boot, the dirty mask
+;; sampled before polling, and how many subscriptions polled as changed.
+(struct Stats (total int) (open int) (prio int) (open-prio int) (revision i64) (dirty i64) (changed i64))
+
+;; The reactive handle and its revision after the boot reseed, the next pk, the next backup generation, key and data dir.
+(struct Live (h int) (base i64) (next-id i64) (gen i64) (key str) (dir str))
+
+;; Everything the storage actor can answer; transport objects never cross the actor boundary.
+(data DbReply
+  (RId (id i64))
+  (RNotes (notes (list Note)))
+  (RStats (stats Stats))
+  (RDashboard (notes (list Note)) (stats Stats))
+  (RBlob (blob str) (gen i64))
+  (RMissing)
+  (RFull)
+  (RFail (msg str))
+  (RClosed (rc i64)))
+
+;; Requests to the single owner of the pager_schema handle.
+(data DbCmd
+  (CAdd (title str) (priority i64) (reply (pid DbReply)))
+  (CDone (id i64) (reply (pid DbReply)))
+  (CList (reply (pid DbReply)))
+  (CStats (reply (pid DbReply)))
+  (CDashboard (reply (pid DbReply)))
+  (CBackup (reply (pid DbReply)))
+  (CStop (reply (pid DbReply))))
+
+;; db.embed_reactive tables hold at most 256 rows each, so the app caps notes at 256 (well within one 1,024-row scan).
+(def- MAX-NOTES () -> i64 256)
+
+;; ---------------------------------------------------------------------------
+;; 1. Durable storage (db.pager_schema) and the backup snapshot schema (db.store)
+;; ---------------------------------------------------------------------------
+
+;; On-disk columns; the pk is the note id.
+(def- cols () -> (list ps/PCol)
+  (list (ps/make-pcol "priority" 'i64) (ps/make-pcol "done" 'bool) (ps/make-pcol "title" 'str)))
+
+;; Open (or create) the table in dir with a 64-page pool, fdatasyncing every commit.
+(def- open-table ((dir str)) -> !i64-vec (!fs !fs-ro !try)
+  (ps/pschema-open dir (cols) 64 1))
+
+;; Error register of the table handle (0 when healthy).
+(def- terr ((tb &i64-vec)) -> i64 (i64-vec-ref tb (ps/pschema-ix-err)))
+
+;; The stored row of a note.
+(def- note-row ((n Note)) -> dt/DbRow
+  (dt/make-dbrow (note-id n) (vec (dt/DbInt (note-priority n)) (dt/DbBool (note-done n)) (dt/DbText (note-title n)))))
+
+;; Decode a stored row, or nil when its shape is not a note.
+(def- row-note ((r dt/DbRow)) -> (? Note)
+  (let ((v (dt/dbrow-vals r)))
+    (if (not (fx= (len v) 3)) nil
+      (match (vec (at v 0) (at v 1) (at v 2))
+        ((vec (dt/DbInt p) (dt/DbBool d) (dt/DbText x)) (make-note (dt/dbrow-pk r) p d x))
+        (_ nil)))))
+
+;; Notes for scan-buffer pairs i .. n - 1 of the last pschema-scan-range, in reverse pk order onto acc.
+(def- scan-notes ((tb &i64-vec) (i i64) (n i64) (acc (list Note))) -> (list Note) (!fs-ro !try)
+  (if (fx>= i n) acc
+    (let* ((pk (i64-vec-ref tb (pg/pager-ix-scan-key i)))
+           (row (ps/pschema-row (i64-vec-ref tb (ps/pschema-ix-fd)) (i64-vec-ref tb (pg/pager-ix-scan-val i)) pk))
+           (note (if (null row) nil (row-note row))))
+      (scan-notes tb (fx+ i 1) n (if (null note) acc (cons note acc))))))
+
+;; Backup snapshot schema: the same note columns, pk first, in a volatile db.store table 1.
+(def- snap-schema () -> dt/TableSchema
+  (dt/make-tableschema 1 "notes" 1 "id"
+    (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "priority" 'i64 nil "")
+          (dt/make-coldef "done" 'bool nil "") (dt/make-coldef "title" 'str nil "")) nil 'off))
+
+;; The snapshot row of a note (pk column included).
+(def- snap-row ((n Note)) -> dt/DbRow
+  (dt/make-dbrow (note-id n) (vec (dt/DbInt (note-id n)) (dt/DbInt (note-priority n)) (dt/DbBool (note-done n))
+                                  (dt/DbText (note-title n)))))
+
+;; Load notes into snap table 1.
+(def- snap-load ((snap st/DbSnap) (ns (list Note))) -> (res/Result st/DbSnap dt/DbErr)
+  (if (null ns) (res/Ok snap)
+    (match (st/db-snap-put snap 1 (snap-row (car ns)))
+      ((res/Ok s2) (snap-load s2 (cdr ns)))
+      ((res/Err e) (res/Err e)))))
+
+;; A db.store snapshot holding exactly the given notes.
+(def- notes-snap ((ns (list Note))) -> (res/Result st/DbSnap dt/DbErr)
+  (match (st/db-create-table (st/db-empty-snap "alien-notes-app!") (snap-schema))
+    ((res/Ok s0) (snap-load s0 ns))
+    ((res/Err e) (res/Err e))))
+
+;; Notes of a restored snapshot for ids in the reference list, nil on any missing or malformed row.
+(def- snap-notes ((snap st/DbSnap) (ids (list Note)) (acc (list Note))) -> (? (list Note))
+  (if (null ids) (reverse acc)
+    (match (st/db-snap-get snap 1 (note-id (car ids)))
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (let ((v (dt/dbrow-vals r)))
+         (match (if (fx= (len v) 4) (vec (at v 1) (at v 2) (at v 3)) (vec (dt/DbNull) (dt/DbNull) (dt/DbNull)))
+           ((vec (dt/DbInt p) (dt/DbBool d) (dt/DbText x))
+            (snap-notes snap (cdr ids) (cons (make-note (dt/dbrow-pk r) p d x) acc)))
+           (_ nil)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Live reactive view (db.embed_reactive): count and priority-sum subscriptions over two i64 tables
+;; ---------------------------------------------------------------------------
+
+;; Reactive table 0 maps every note id to its priority.
+(def- T-ALL () -> i64 0)
+
+;; Reactive table 1 maps only open (not done) note ids to their priority.
+(def- T-OPEN () -> i64 1)
+
+;; Subscription ids, in registration order on a fresh handle: count and priority sum of each table.
+(def- S-TOTAL () -> i64 1)
+(def- S-PRIO () -> i64 2)
+(def- S-OPEN () -> i64 3)
+(def- S-OPEN-PRIO () -> i64 4)
+
+;; Register count and sum over priorities 1..5 on both tables; t when they received ids 1..4.
+(def- react-subscribe-all ((h int)) -> bool !ffi
+  (let* ((a (rx/react-subscribe-table h (T-ALL) 2 1 5)) (b (rx/react-subscribe-table h (T-ALL) 3 1 5))
+         (c (rx/react-subscribe-table h (T-OPEN) 2 1 5)) (d (rx/react-subscribe-table h (T-OPEN) 3 1 5)))
+    (and (fx= a (S-TOTAL)) (fx= b (S-PRIO)) (fx= c (S-OPEN)) (fx= d (S-OPEN-PRIO)))))
+
+;; Mirror one committed note into both tables; nil when the handle rejects a write (bad args or capacity).
+(def- react-apply ((h int) (n Note)) -> bool !ffi
+  (let* ((a (rx/react-put-i64 h (T-ALL) (note-id n) (note-priority n)))
+         (b (if (note-done n) (rx/react-del h (T-OPEN) (note-id n))
+              (rx/react-put-i64 h (T-OPEN) (note-id n) (note-priority n)))))
+    (and (fx>= a 0) (fx>= b 0))))
+
+;; Reseed the tables from the notes recovered from disk; nil on the first rejected write.
+(def- react-seed ((h int) (ns (list Note))) -> bool !ffi
+  (cond ((null ns) t) ((react-apply h (car ns)) (react-seed h (cdr ns))) (t nil)))
+
+;; 1 when poll published a net change of subscription id, else 0.
+(def- poll1 ((h int) (id i64)) -> i64 !ffi
+  (if (fx= (rx/react-poll-dirty h id) 1) 1 0))
+
+;; Publish every subscription and read the aggregates; the dirty mask is sampled before polling,
+;; and revision counts row changes since boot (the reseed is revision 0).
+(def- react-read ((h int) (base i64)) -> Stats !ffi
+  (let* ((mask (rx/react-dirty-mask h))
+         (changed (fx+ (fx+ (poll1 h (S-TOTAL)) (poll1 h (S-PRIO))) (fx+ (poll1 h (S-OPEN)) (poll1 h (S-OPEN-PRIO))))))
+    (make-stats (rx/react-result-i64 h (S-TOTAL)) (rx/react-result-i64 h (S-OPEN)) (rx/react-result-i64 h (S-PRIO))
+                (rx/react-result-i64 h (S-OPEN-PRIO)) (fx- (rx/react-revision h) base) mask changed)))
+
+;; The same Live with a new next id or backup generation.
+(def- live-with ((l Live) (next-id i64) (gen i64)) -> Live
+  (make-live (live-h l) (live-base l) next-id gen (live-key l) (live-dir l)))
+
+;; Trim trailing ASCII whitespace from s.
+(def- rtrim-ws ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (let ((b (byte s (fx- n 1)))) (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))))
+      (rtrim-ws (sub s 0 (fx- n 1)))
+      s)))
+
+;; Load the persisted next backup generation from dir/backup_gen (1 when absent, -1 when corrupt).
+(def- load-backup-gen ((dir str)) -> i64 (!fs-ro !try)
+  (let ((p (cat dir "/backup_gen")))
+    (if (null (sys-stat p))
+      1
+      (match (res/from-try (xa-try (lambda () -> str (read-file p))))
+        ((res/Err _) -1)
+        ((res/Ok raw)
+         (let ((n (web/parse-nonneg-i64-strict (rtrim-ws raw))))
+           (if (and (not (null n)) (fx>= n 1)) n -1)))))))
+
+;; Atomically persist and sync the next backup generation in dir/backup_gen before returning a backup blob.
+(def- save-backup-gen ((dir str) (next-gen i64)) -> bool (!fs !try)
+  (let* ((tmp (cat dir "/backup_gen.tmp"))
+         (dst (cat dir "/backup_gen"))
+         (data (str next-gen))
+         (fd (fd-open tmp 22 420)))
+    (if (fx< fd 0) nil
+      (let* ((wrc (fd-pwrite fd data 0))
+             (src (if (fx= wrc (len data)) (fd-fdatasync fd) -1))
+             (crc (fd-close fd)))
+        (if (or (not (fx= wrc (len data))) (fx< src 0) (fx< crc 0))
+          nil
+          (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp dst))))
+            ((res/Err _) nil)
+            ((res/Ok ok) (and ok (fx>= (fd-fsync-dir dir) 0)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. The storage actor: the one owner of the table handle and the reactive handle
+;; ---------------------------------------------------------------------------
+
+;; Every stored note, in pk order (MAX-NOTES keeps the table within one 1,024-row scan).
+(defmacro with-notes (t0 t1 ns body)
+  `(let* (((,t1 !i64-vec) (ps/pschema-scan-range ,t0 0 (ps/pschema-max-pk) 1024))
+          (,ns (reverse (scan-notes ,t1 0 (i64-vec-ref ,t1 (ps/pschema-ix-count)) nil))))
+     ,body))
+
+;; Reply to a durable commit of n: mirror it into the reactive tables, then acknowledge id.
+(def- ack-commit ((h int) (n Note) (reply (pid DbReply))) -> bool (!ffi !actors)
+  (if (react-apply h n) (progn (send reply (RId (note-id n))) t)
+    (progn (send reply (RFail "reactive view rejected the commit")) nil)))
+
+;; Insert a new note, commit it durably, then apply it to the reactive tables.
+(def- do-add ((tb !i64-vec) (l Live) (title str) (p i64) (reply (pid DbReply))) -> i64 (!io !fs !fs-ro !try !actors !ffi)
+  (let ((id (live-next-id l)))
+    (if (fx> id (MAX-NOTES)) (progn (send reply (RFull)) (serve tb l))
+      (let* ((n (make-note id p nil title))
+             ((t1 !i64-vec) (ps/pschema-commit (ps/pschema-put tb (note-row n)))))
+        (if (fx= (terr t1) 0)
+          (progn (ack-commit (live-h l) n reply) (serve t1 (live-with l (fx+ id 1) (live-gen l))))
+          (progn (send reply (RFail "commit failed")) (serve t1 l)))))))
+
+;; Mark a stored note done (idempotent), commit, then apply it (a repeat is a reactive no-op).
+(def- do-done ((tb !i64-vec) (l Live) (id i64) (reply (pid DbReply))) -> i64 (!io !fs !fs-ro !try !actors !ffi)
+  (let* (((t1 !i64-vec) (ps/pschema-get tb id))
+         (found (fx= (i64-vec-ref t1 (ps/pschema-ix-found)) 1))
+         (row (if found (ps/pschema-row (i64-vec-ref t1 (ps/pschema-ix-fd)) (i64-vec-ref t1 (ps/pschema-ix-loc)) id) nil))
+         (old (if (null row) nil (row-note row))))
+    (if (null old) (progn (send reply (RMissing)) (serve t1 l))
+      (let* ((n (make-note id (note-priority old) t (note-title old)))
+             ((t2 !i64-vec) (ps/pschema-commit (ps/pschema-put t1 (note-row n)))))
+        (if (fx= (terr t2) 0)
+          (progn (ack-commit (live-h l) n reply) (serve t2 l))
+          (progn (send reply (RFail "commit failed")) (serve t2 l)))))))
+
+;; Seal every stored note into a Suite 2 (AES-256-GCM-SIV) ADBE stream with a fresh CSPRNG salt.
+(def- do-backup ((tb !i64-vec) (l Live) (reply (pid DbReply))) -> i64 (!io !fs !fs-ro !try !actors !ffi)
+  (with-notes tb t1 ns
+    (match (notes-snap ns)
+      ((res/Err e) (send reply (RFail (dt/db-err-msg e))) (serve t1 l))
+      ((res/Ok snap)
+       (match (be/backup-enc-snap-export-siv snap "" (live-key l) (sys-random-bytes 16) (live-gen l))
+         ((res/Err e) (send reply (RFail e)) (serve t1 l))
+         ((res/Ok blob)
+          (let ((next-gen (fx+ (live-gen l) 1)))
+            (if (not (save-backup-gen (live-dir l) next-gen))
+              (progn (send reply (RFail "backup generation persistence failed")) (serve t1 l))
+              (progn (send reply (RBlob blob (live-gen l)))
+                     (serve t1 (live-with l (live-next-id l) next-gen)))))))))))
+
+;; Serve storage requests until CStop, which frees the reactive handle, then checkpoints and closes the table.
+(def- serve ((tb !i64-vec) (l Live)) -> i64 (!io !fs !fs-ro !try !actors !ffi)
+  (recv-match
+    ((CAdd title p reply) (do-add tb l title p reply))
+    ((CDone id reply) (do-done tb l id reply))
+    ((CList reply) (with-notes tb t1 ns (progn (send reply (RNotes ns)) (serve t1 l))))
+    ((CStats reply) (send reply (RStats (react-read (live-h l) (live-base l)))) (serve tb l))
+    ((CDashboard reply)
+     (with-notes tb t1 ns
+       (progn (send reply (RDashboard ns (react-read (live-h l) (live-base l)))) (serve t1 l))))
+    ((CBackup reply) (do-backup tb l reply))
+    ((CStop reply)
+     (let* ((_r (rx/react-close (live-h l))) (rc (ps/pschema-close tb))) (send reply (RClosed rc)) rc))))
+
+;; Largest note id in ns (0 when empty).
+(def- max-id ((ns (list Note)) (m i64)) -> i64
+  (if (null ns) m (max-id (cdr ns) (if (fx> (note-id (car ns)) m) (note-id (car ns)) m))))
+
+;; Subscribe on a fresh reactive handle, reseed it from the recovered notes, report to parent and serve.
+;; Subscriptions come first so the reseed itself flows through the incremental path (first poll is dirty).
+(def- db-serve-seeded ((tb !i64-vec) (h int) (ns (list Note)) (key str) (dir str) (parent (pid DbReply))) -> i64
+  (!io !fs !fs-ro !try !actors !ffi)
+  (let ((gen (load-backup-gen dir)))
+    (if (and (fx>= gen 1) (react-subscribe-all h) (fx<= (len ns) (MAX-NOTES)) (react-seed h ns))
+      (progn (send parent (RId 0)) (serve tb (make-live h (rx/react-revision h) (fx+ (max-id ns 0) 1) gen key dir)))
+      (let ((_r (rx/react-close h))) (send parent (RFail "reactive seed or backup_gen load failed")) (ps/pschema-close tb)))))
+
+;; Owner actor body: open dir and a reactive handle, recover every committed note, seed and serve.
+;; The affine table handle is created inside the actor because a closure cannot capture it.
+(def- db-boot ((dir str) (key str) (parent (pid DbReply))) -> i64 (!io !fs !fs-ro !try !actors !ffi)
+  (let (((t0 !i64-vec) (open-table dir)) (h (rx/react-open)))
+    (cond
+      ((ffi-ptr-null? h) (send parent (RFail "reactive open failed")) (ps/pschema-close t0))
+      ((not (fx= (terr t0) 0)) (rx/react-close h) (send parent (RFail "open failed")) (ps/pschema-close t0))
+      (t (with-notes t0 t1 ns (db-serve-seeded t1 h ns key dir parent))))))
+
+;; Spawn the storage owner for dir and wait until it is ready (nil on failure).
+(def- db-start ((dir str) (key str)) -> (? (pid DbCmd)) (!io !fs !fs-ro !try !actors !ffi)
+  (let* (((me (pid DbReply)) (self))
+         ((owner (pid DbCmd)) (spawn (lambda () (db-boot dir key me)) nil)))
+    (recv-match
+      ((RId _) owner)
+      ((RFail _) nil)
+      ((:after 10000) nil))))
+
+;; One request and its reply; at most one request is outstanding per caller.
+(def- ask ((owner (pid DbCmd)) (mk (fn ((pid DbReply)) DbCmd))) -> DbReply !actors
+  (let (((me (pid DbReply)) (self)))
+    (send owner (funcall mk me))
+    ;; Match only DbReply constructors so unrelated mailbox messages stay queued for their owner.
+    (recv-match
+      ((RId x) (RId x)) ((RNotes ns) (RNotes ns)) ((RStats x) (RStats x))
+      ((RDashboard ns x) (RDashboard ns x)) ((RBlob b g) (RBlob b g))
+      ((RMissing) (RMissing)) ((RFull) (RFull)) ((RFail m) (RFail m)) ((RClosed rc) (RClosed rc))
+      ((:after 10000) (RFail "storage actor timeout")))))
+
+;; ---------------------------------------------------------------------------
+;; 4. JSON and HTML rendering (titles are always escaped, never raw markup)
+;; ---------------------------------------------------------------------------
+
+;; One note as a JSON object.
+(def- note-json ((n Note)) -> str
+  (cat "{\"id\":" (str (note-id n)) ",\"priority\":" (str (note-priority n)) ",\"done\":"
+       (if (note-done n) "true" "false") ",\"title\":" (json/quote-str (note-title n)) "}"))
+
+;; JSON objects of ns, in order.
+(def- notes-strs ((ns (list Note)) (acc (list str))) -> (list str)
+  (if (null ns) (reverse acc) (notes-strs (cdr ns) (cons (note-json (car ns)) acc))))
+
+;; A JSON array of notes.
+(def- notes-json ((ns (list Note))) -> str
+  (cat "[" (string-join (notes-strs ns nil) ",") "]"))
+
+;; The live aggregates as JSON (done is total minus open).
+(def- stats-json ((x Stats)) -> str
+  (cat "{\"total\":" (str (stats-total x)) ",\"done\":" (str (- (stats-total x) (stats-open x))) ",\"open\":"
+       (str (stats-open x)) ",\"priority_total\":" (str (stats-prio x))
+       ",\"open_priority\":" (str (stats-open-prio x)) ",\"revision\":" (str (stats-revision x))
+       ",\"dirty_mask\":" (str (stats-dirty x)) ",\"changed\":" (str (stats-changed x)) "}"))
+
+;; Full recompute of the aggregates from a note list, for parity checks against the reactive view.
+(def- recompute ((ns (list Note)) (x Stats)) -> Stats
+  (if (null ns) x
+    (let* ((n (car ns)) (p (note-priority n)) (o (if (note-done n) 0 1)))
+      (recompute (cdr ns) (make-stats (+ (stats-total x) 1) (+ (stats-open x) o) (+ (stats-prio x) p)
+                                      (+ (stats-open-prio x) (* o p)) (stats-revision x) (stats-dirty x)
+                                      (stats-changed x))))))
+
+;; One list item; done notes carry a class instead of different markup.
+(def- note-li ((n Note)) -> html/HtmlNode
+  (html/h-el 'li (list (html/AAttr 'class (if (note-done n) "done" "open")))
+    (list (html/h-text (cat "#" (str (note-id n)) " [p" (str (note-priority n)) "] " (note-title n)
+                            (if (note-done n) " (done)" ""))))))
+
+;; List items of ns, in order.
+(def- note-lis ((ns (list Note)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+  (if (null ns) (reverse acc) (note-lis (cdr ns) (cons (note-li (car ns)) acc))))
+
+;; The dashboard: reactive counters plus every note, rendered through the safe HTML serializer.
+(def- dashboard ((ns (list Note)) (x Stats)) -> html/SafeHtml
+  (html/html-render-safe
+    (html/h-el 'main nil
+      (list (html/h-el 'h1 nil (list (html/h-text "Alien Notes")))
+            (html/h-el 'p (list (html/AAttr 'id "stats"))
+              (list (html/h-text (cat (str (stats-total x)) " notes, " (str (- (stats-total x) (stats-open x)))
+                                      " done, open priority "
+                                      (str (stats-open-prio x))))))
+            (html/h-el 'ul nil (note-lis ns nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. HTTP routes (web.router + web.server)
+;; ---------------------------------------------------------------------------
+
+;; Method-aware routes; ids are dispatched in handle.
+(def- routes () -> router/Router
+  (match (router/router-build
+           (list (router/make-routespec "GET" "/" 1) (router/make-routespec "GET" "/api/notes" 2)
+                 (router/make-routespec "POST" "/api/notes" 3) (router/make-routespec "POST" "/api/notes/:id<i64>/done" 4)
+                 (router/make-routespec "GET" "/api/stats" 5) (router/make-routespec "POST" "/api/backup" 6)
+                 (router/make-routespec "GET" "/healthz" 7)))
+    ((res/Ok r) r)
+    ((res/Err err) (error err))))
+
+;; The captured value of name among route params i .. ("" when absent).
+(def- param-at ((ps (vec (pair str str))) (i i64) (name str)) -> str
+  (cond ((fx>= i (len ps)) "") ((equal (car (at ps i)) name) (cdr (at ps i))) (t (param-at ps (fx+ i 1) name))))
+
+;; The captured value of name in a route match ("" when absent).
+(def- param ((m router/RouteMatch) (name str)) -> str
+  (param-at (router/routematch-params m) 0 name))
+
+;; The request body bytes ("" when empty).
+(def- body ((req web/WebReq)) -> str
+  (match (web/webreq-body req) ((web/ReqBytes b) b) (_ "")))
+
+;; Map a storage reply that carries no payload to an HTTP error.
+(def- reply-err ((r DbReply)) -> web/WebResp
+  (match r
+    ((RMissing) (web/resp-json 404 "{\"error\":\"no such note\"}"))
+    ((RFull) (web/resp-json 409 "{\"error\":\"note limit reached\"}"))
+    ((RFail m) (web/resp-json 500 (cat "{\"error\":" (json/quote-str m) "}")))
+    (_ (web/resp-json 500 "{\"error\":\"unexpected storage reply\"}"))))
+
+;; A storable title: 1..200 bytes with no ASCII control bytes (the JSON parser already enforces UTF-8).
+(def- title-ok? ((s str) (i i64)) -> bool
+  (cond ((fx> (len s) 200) nil) ((fx= i (len s)) (fx> i 0)) ((fx< (byte s i) 32) nil) ((fx= (byte s i) 127) nil)
+        (t (title-ok? s (fx+ i 1)))))
+
+;; POST /api/notes: {"title": 1..200 bytes without control bytes, "priority": 1..5}.
+(def- create ((owner (pid DbCmd)) (req web/WebReq)) -> web/WebResp !actors
+  (let* ((pr (json/parse-unique (body req)))
+         (title (if (car pr) (json/get-str (cdr pr) "title" "") ""))
+         (p (if (car pr) (json/get-int (cdr pr) "priority" 0) 0)))
+    (if (or (not (title-ok? title 0)) (fx< p 1) (fx> p 5))
+      (web/resp-json 400 "{\"error\":\"want {\\\"title\\\": 1..200 bytes, \\\"priority\\\": 1..5}\"}")
+      (match (ask owner (lambda ((me (pid DbReply))) (CAdd title p me)))
+        ((RId id) (web/resp-json 201 (cat "{\"id\":" (str id) "}")))
+        (r (reply-err r))))))
+
+;; Read notes and stats atomically for the dashboard in a single actor RPC.
+(def- dashboard-resp ((owner (pid DbCmd))) -> web/WebResp !actors
+  (match (ask owner (lambda ((me (pid DbReply))) (CDashboard me)))
+    ((RDashboard ns x) (web/resp-html-safe 200 nil (dashboard ns x)))
+    (_ (web/resp-text 500 "storage unavailable"))))
+
+;; Dispatch one routed request to the storage actor.
+(def- route ((owner (pid DbCmd)) (id i64) (m router/RouteMatch) (req web/WebReq)) -> web/WebResp !actors
+  (case id
+    (1 (dashboard-resp owner))
+    (2 (match (ask owner (lambda ((me (pid DbReply))) (CList me)))
+         ((RNotes ns) (web/resp-json 200 (notes-json ns)))
+         (r (reply-err r))))
+    (3 (create owner req))
+    (4 (let ((n (web/parse-nonneg-i64-strict (param m "id"))))
+         (if (null n) (web/resp-json 404 "{\"error\":\"no such note\"}")
+           (match (ask owner (lambda ((me (pid DbReply))) (CDone n me)))
+             ((RId x) (web/resp-json 200 (cat "{\"id\":" (str x) ",\"done\":true}")))
+             (r (reply-err r))))))
+    (5 (match (ask owner (lambda ((me (pid DbReply))) (CStats me)))
+         ((RStats x) (web/resp-json 200 (stats-json x)))
+         (r (reply-err r))))
+    (6 (match (ask owner (lambda ((me (pid DbReply))) (CBackup me)))
+         ((RBlob b g) (web/resp-with-header (web/resp-bytes 200 "application/octet-stream" b)
+                        "x-backup-generation" (str g)))
+         (r (reply-err r))))
+    (else (web/resp-json 200 "{\"status\":\"ok\"}"))))
+
+;; Route one request, with automatic 404, 405 + Allow and HEAD handling.
+(def- handle ((r router/Router) (owner (pid DbCmd)) (req web/WebReq)) -> web/WebResp !actors
+  (match (router/router-match-with-head r (web/webreq-method req) (web/webreq-path req))
+    ((router/RouteNotFound) (web/resp-text 404 "Not Found"))
+    ((router/RouteMethodNotAllowed a) (web/resp-with-header (web/resp-text 405 "Method Not Allowed") "allow" a))
+    ((router/RouteHit m) (route owner (router/routematch-id m) m req))))
+
+;; A running app: the storage owner plus the HTTP server.
+(struct App (owner (pid DbCmd)) (srv server/WebServer))
+
+;; Open (creating if needed) the data directory and serve it on port (0 picks an ephemeral port).
+(def- app-start ((dir str) (port i64) (key str)) -> (res/Result App str) (!io !fs !fs-ro !try !actors !ffi)
+  (let* ((_mk (if (null (sys-stat dir)) (sys-mkdir dir) nil)) (owner (db-start dir key)) (r (routes)))
+    (if (null owner) (res/Err (cat "cannot open " dir))
+      (match (server/web-server-start port (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp (handle r owner req)))
+        ((res/Err e) (ask owner (lambda ((me (pid DbReply))) (CStop me))) (res/Err e))
+        ((res/Ok srv) (res/Ok (make-app owner srv)))))))
+
+;; Stop accepting requests, then checkpoint and close storage; returns pschema-close's code.
+(def- app-stop ((a App)) -> i64 !actors
+  (server/web-server-stop (app-srv a))
+  (recv-match ((:after 100) t))
+  (match (ask (app-owner a) (lambda ((me (pid DbReply))) (CStop me)))
+    ((RClosed rc) rc)
+    (_ -1)))
+
+;; ---------------------------------------------------------------------------
+;; 6. --self-test: real HTTP on 127.0.0.1:0, backup round trip, restart durability
+;; ---------------------------------------------------------------------------
+
+;; Print one check line; returns ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") name))
+  ok)
+
+;; Write all of data to fd.
+(def- tcp-write ((fd i64) (data str)) -> bool !io
+  (if (fx= (len data) 0) t
+    (let ((w (net/acr-tcp-write-opt fd data 2000)))
+      (and (not (null w)) (fx> w 0) (tcp-write fd (sub data w (len data)))))))
+
+;; Read until EOF (the requests ask for Connection: close).
+(def- tcp-read ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0)) (bytes-concat (reverse acc)) (tcp-read fd (cons chunk acc)))))
+
+;; One HTTP/1.1 exchange: (status . body), status 0 when the connection or response failed.
+(def- http ((port i64) (method str) (path str) (payload str)) -> (pair i64 str) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (cons 0 "")
+      (let* ((wire (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                        (if (fx= (len payload) 0) "" "Content-Type: application/json\r\n")
+                        "Content-Length: " (str (len payload)) "\r\n\r\n" payload))
+             (sent (tcp-write fd wire))
+             (raw (if sent (tcp-read fd nil) ""))
+             (_c (net/acr-tcp-close fd))
+             (hdr-end (string-find raw "\r\n\r\n" 0))
+             (code (if (fx< (len raw) 12) nil (web/parse-nonneg-i64-strict (sub raw 9 12)))))
+        (if (or (null code) (fx< hdr-end 0)) (cons 0 raw) (cons code (sub raw (fx+ hdr-end 4) (len raw))))))))
+
+;; n copies of s appended to acc.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (rep s (fx- n 1) (cat acc s))))
+
+;; True when needle occurs in hay.
+(def- has? ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Run argv, returning its stdout without the final newline ("" on failure).
+(def- run-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (car r) 0) (let ((o (nth 1 r))) (if (fx> (len o) 0) (sub o 0 (fx- (len o) 1)) o)) "")))
+
+;; The notes stored in dir, read straight from disk with a fresh pager_schema handle (nil on error).
+(def- disk-notes ((dir str)) -> (? (list Note)) (!fs !fs-ro !try)
+  (let (((t0 !i64-vec) (open-table dir)))
+    (with-notes t0 t1 ns
+      (let ((e (terr t1)) (rc (ps/pschema-close t1)))
+        (if (and (fx= e 0) (fx= rc 0)) ns nil)))))
+
+;; Stored rows of ns, in order.
+(def- note-rows ((ns (list Note)) (acc (list dt/DbRow))) -> (list dt/DbRow)
+  (if (null ns) (reverse acc) (note-rows (cdr ns) (cons (note-row (car ns)) acc))))
+
+;; Write notes into a fresh pager_schema directory, returning pschema-close's code.
+(def- disk-restore ((dir str) (ns (list Note))) -> i64 (!fs !fs-ro !try)
+  (let (((t0 !i64-vec) (open-table dir)))
+    (ps/pschema-close (ps/pschema-commit (ps/pschema-put-batch t0 (apply vec (note-rows ns nil)))))))
+
+;; Flip one bit of byte i.
+(def- flip ((b str) (i i64)) -> str
+  (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) 1)) (sub b (fx+ i 1) (len b))))
+
+;; The expected /api/stats body: a full recompute over ns with the given revision, dirty mask and changed count.
+(def- want-stats ((ns (list Note)) (rev i64) (mask i64) (changed i64)) -> str
+  (stats-json (recompute ns (make-stats 0 0 0 0 rev mask changed))))
+
+;; Create three notes over HTTP, complete one, and check validation, reactive stats and the escaped dashboard.
+(def- probe-crud ((port i64)) -> bool !io
+  (let* ((s0 (http port "GET" "/api/stats" ""))
+         (a (http port "POST" "/api/notes" "{\"title\":\"Ship <b>AlienDB</b> & co\",\"priority\":3}"))
+         (b (http port "POST" "/api/notes" "{\"title\":\"Write the quickstart\",\"priority\":2}"))
+         (c (http port "POST" "/api/notes" "{\"title\":\"Fuzz the WAL\",\"priority\":5}"))
+         (bad (http port "POST" "/api/notes" "{\"title\":\"\",\"priority\":3}"))
+         (ctl (http port "POST" "/api/notes" "{\"title\":\"a\\u0000b\",\"priority\":3}"))
+         (big (http port "POST" "/api/notes" (cat "{\"title\":\"" (rep "A" 201 "") "\",\"priority\":3}")))
+         (prio (http port "POST" "/api/notes" "{\"title\":\"ok\",\"priority\":9}"))
+         (junk (http port "POST" "/api/notes" "not json"))
+         (done (http port "POST" "/api/notes/1/done" ""))
+         (missing (http port "POST" "/api/notes/99/done" ""))
+         (wrong (http port "DELETE" "/api/notes" ""))
+         (stats (http port "GET" "/api/stats" ""))
+         (clean (http port "GET" "/api/stats" ""))
+         (again (http port "POST" "/api/notes/1/done" ""))
+         (noop (http port "GET" "/api/stats" ""))
+         (page (http port "GET" "/" ""))
+         (lst (http port "GET" "/api/notes" "")))
+    (and (chk "GET /api/stats on an empty store: zero aggregates, revision 0, clean dirty mask"
+              (and (fx= (car s0) 200) (equal (cdr s0) (want-stats nil 0 0 0))))
+         (chk "POST /api/notes creates ids 1, 2, 3"
+              (and (fx= (car a) 201) (equal (cdr a) "{\"id\":1}") (fx= (car b) 201) (equal (cdr c) "{\"id\":3}")))
+         (chk "POST /api/notes rejects empty, control-byte, oversized, bad-priority and non-JSON input"
+              (and (fx= (car bad) 400) (fx= (car ctl) 400) (fx= (car big) 400) (fx= (car prio) 400) (fx= (car junk) 400)))
+         (chk "POST /api/notes/1/done" (and (fx= (car done) 200) (has? (cdr done) "\"done\":true")))
+         (chk "unknown note 404, wrong method 405" (and (fx= (car missing) 404) (fx= (car wrong) 405)))
+         (chk "GET /api/stats: tables 0 and 1 dirty (mask 3), all 4 subscriptions changed, 7 row changes"
+              (and (fx= (car stats) 200)
+                   (equal (cdr stats) (cat "{\"total\":3,\"done\":1,\"open\":2,\"priority_total\":10,\"open_priority\":7,"
+                                           "\"revision\":7,\"dirty_mask\":3,\"changed\":4}"))
+                   (equal (cdr stats) (want-stats (expected) 7 3 4))))
+         (chk "GET /api/stats again: polling acknowledged every subscription (mask 0, changed 0)"
+              (and (fx= (car clean) 200) (equal (cdr clean) (want-stats (expected) 7 0 0))))
+         (chk "re-marking a done note is a reactive no-op (revision stays 7, mask 0)"
+              (and (fx= (car again) 200) (equal (cdr noop) (want-stats (expected) 7 0 0))))
+         (chk "GET / escapes titles and shows live counts"
+              (and (fx= (car page) 200) (has? (cdr page) "Ship &lt;b&gt;AlienDB&lt;/b&gt; &amp; co (done)")
+                   (not (has? (cdr page) "<b>AlienDB")) (has? (cdr page) "3 notes, 1 done, open priority 7")))
+         (chk "GET /api/notes lists all three"
+              (and (fx= (car lst) 200) (has? (cdr lst) "\"id\":1,\"priority\":3,\"done\":true")
+                   (has? (cdr lst) "\"title\":\"Fuzz the WAL\""))))))
+
+;; The notes probe-crud leaves behind.
+(def- expected () -> (list Note)
+  (list (make-note 1 3 t "Ship <b>AlienDB</b> & co") (make-note 2 2 nil "Write the quickstart")
+        (make-note 3 5 nil "Fuzz the WAL")))
+
+;; Restored notes of a backup blob, or nil when it does not authenticate (or is older than min-gen).
+(def- restore ((blob str) (key str) (min-gen i64)) -> (? (list Note))
+  (match (be/backup-enc-snap-restore blob key min-gen)
+    ((res/Err _) nil)
+    ((res/Ok out) (if (fx= (st/db-snap-count (at out 0) 1) (len (expected))) (snap-notes (at out 0) (expected) nil) nil))))
+
+;; Fetch two backups, check Suite 2 headers, exact restore parity, tamper and rollback rejection, then rebuild the
+;; notes into a fresh on-disk directory and read them back.
+(def- probe-backup ((port i64) (key str) (fresh str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((r1 (http port "POST" "/api/backup" ""))
+         (r2 (http port "POST" "/api/backup" ""))
+         (b1 (cdr r1)) (b2 (cdr r2))
+         (h1 (be/backup-enc-parse-header b1))
+         (h2 (be/backup-enc-parse-header b2))
+         (got (restore b1 key 1))
+         (rebuilt (if (null got) -1 (disk-restore fresh got)))
+         (back (if (fx= rebuilt 0) (disk-notes fresh) nil)))
+    (and (chk "POST /api/backup returns two ADBE streams" (and (fx= (car r1) 200) (fx= (car r2) 200)))
+         (chk "backup header: Suite 2 AES-256-GCM-SIV, generations 1 and 2"
+              (match (vec h1 h2)
+                ((vec (res/Ok x) (res/Ok y))
+                 (and (fx= (be/backupheader-cipher-suite x) (be/BACKUP-CIPHER-AES256-GCM-SIV))
+                      (fx= (be/backupheader-generation x) 1) (fx= (be/backupheader-generation y) 2)))
+                (_ nil)))
+         (chk "restore matches every note exactly" (equal got (expected)))
+         (chk "tampered ciphertext and header are rejected"
+              (and (null (restore (flip b1 (fx- (len b1) 20)) key 1)) (null (restore (flip b1 30) key 1))))
+         (chk "wrong key is rejected" (null (restore b1 (sys-random-bytes 32) 1)))
+         (chk "stale generation is rejected (anti-rollback)" (and (null (restore b1 key 2)) (not (null (restore b2 key 2)))))
+         (chk "restore into a fresh pager_schema directory survives reopen" (equal back (expected))))))
+
+;; Restart on the same directory: rows come back from disk, reactive views rebuild, and backup_gen stays monotonic.
+(def- probe-restart ((dir str) (key str)) -> bool (!io !fs !fs-ro !try !actors !ffi)
+  (match (app-start dir 0 key)
+    ((res/Err e) (chk (cat "restart: " e) nil))
+    ((res/Ok a)
+     (let* ((port (server/web-server-port (app-srv a)))
+            (stats (http port "GET" "/api/stats" ""))
+            (next (http port "POST" "/api/notes" "{\"title\":\"After restart\",\"priority\":1}"))
+            (b3 (http port "POST" "/api/backup" ""))
+            (h3 (be/backup-enc-parse-header (cdr b3)))
+            (rc (app-stop a))
+            (disk (disk-notes dir)))
+       (and (chk "restart: reactive tables reseeded from disk rows (revision 0, first poll dirty on both tables)"
+                 (equal (cdr stats) (want-stats (expected) 0 3 4)))
+            (chk "restart: next id continues at 4" (equal (cdr next) "{\"id\":4}"))
+            (chk "restart: backup generation stays monotonic (gen == 3 >= 2)"
+                 (and (fx= (car b3) 200)
+                      (match h3
+                        ((res/Ok x) (fx= (be/backupheader-generation x) 3))
+                        (_ nil))))
+            (chk "restart: clean close and all four notes on disk"
+                 (and (fx= rc 0) (equal disk (append (expected) (list (make-note 4 1 nil "After restart")))))))))))
+
+;; Serve on an ephemeral port in a private temp directory, then remove it and confirm nothing lingers.
+(def- self-test () -> i64 (!io !exec !fs !fs-ro !try !actors !ffi)
+  (let* ((dir (run-out (list "mktemp" "-d" "/tmp/alien-notes.XXXXXXXX")))
+         (key (sys-random-bytes 32))
+         (ok (if (fx= (len dir) 0) (chk "mktemp" nil)
+               (and (fx= (car (sys-exec (list "mkdir" "--" (cat dir "/live") (cat dir "/fresh")) "")) 0)
+                    (match (app-start (cat dir "/live") 0 key)
+                      ((res/Err e) (chk e nil))
+                      ((res/Ok a)
+                       (let* ((port (server/web-server-port (app-srv a)))
+                              (c1 (probe-crud port))
+                              (c2 (and c1 (probe-backup port key (cat dir "/fresh"))))
+                              (rc (app-stop a))
+                              (disk (disk-notes (cat dir "/live"))))
+                         (and c2 (chk "shutdown: clean close, every note durable on disk"
+                                      (and (fx= rc 0) (equal disk (expected))))
+                              (probe-restart (cat dir "/live") key))))))))
+         (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil))
+         (left (if (and (fx> (len dir) 0) (not (null (sys-stat dir)))) 1 0)))
+    (print (cat "data_dir=" dir " lingering=" (str left)))
+    (if (and ok (fx= left 0))
+      (progn (print "notes-web-app self-test: PASS") 0)
+      (progn (print "notes-web-app self-test: FAIL") 1))))
+
+;; The value after flag in args, or fallback.
+(def- arg ((args (list str)) (flag str) (fallback str)) -> str
+  (cond ((or (null args) (null (cdr args))) fallback)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (arg (cdr args) flag fallback))))
+
+;; Value 0..15 of one hex digit byte, or -1.
+(def- hexv ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+
+;; Decode hex digits i .. into bytes onto acc, or nil on a bad digit.
+(def- unhex ((h str) (i i64) (acc (list str))) -> (? str)
+  (if (fx>= (fx+ i 1) (len h)) (if (fx= i (len h)) (bytes-concat (reverse acc)) nil)
+    (let ((a (hexv (byte h i))) (b (hexv (byte h (fx+ i 1)))))
+      (if (or (fx< a 0) (fx< b 0)) nil (unhex h (fx+ i 2) (cons (bytes-byte (fx+ (fx* a 16) b)) acc))))))
+
+;; True when flag appears anywhere in args.
+(def- flag? ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (flag? (cdr args) flag))))
+
+;; The 32-byte backup key: a fresh random one when --key-hex is omitted (backups then only restore in this
+;; process), the decoded key when it is 64 hex digits, or nil (fail closed) when it is given but invalid.
+(def- backup-key ((args (list str))) -> (? str) !fs-ro
+  (if (not (flag? args "--key-hex")) (sys-random-bytes 32)
+    (let ((hex (arg args "--key-hex" "")))
+      (if (fx= (len hex) 64) (unhex hex 0 nil) nil))))
+
+;; Run the self-test, or serve a data directory on 127.0.0.1 until the process is stopped.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors !ffi)
+  (let* ((args (cli-args))
+         (dir (arg args "--data" ""))
+         (port (web/parse-nonneg-i64-strict (arg args "--port" "8080")))
+         (key (if (equal args (list "--self-test")) "" (backup-key args))))
+    (cond
+      ((equal args (list "--self-test")) (self-test))
+      ((or (fx= (len dir) 0) (null port) (fx> port 65535))
+       (print "Usage: notes-app -- --self-test | --data DIR [--port P] [--key-hex 64-HEX]") 2)
+      ((null key) (print "--key-hex must be exactly 64 hex digits (32 bytes)") 2)
+      (t
+       (match (app-start dir port key)
+         ((res/Err e) (print e) 1)
+         ((res/Ok a) (print (cat "READY " (str (server/web-server-port (app-srv a))))) (recv-match ('stop 0))))))))

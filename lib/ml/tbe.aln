@@ -1,0 +1,637 @@
+;;; lib/ml/tbe.aln -- Pure multi-table batched embeddings, INT8/INT4 quantization, and sharding planner
+;;;
+;;; 100% pure (--caps none). Provides TBE table/CSR batch packing, row-wise affine
+;;; INT8 and INT4 quantization/dequantization references, and a deterministic greedy
+;;; embedding sharding planner with full coverage verification.
+
+(module ml.tbe
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.tensor :as ten)
+  (export TbeTableSpec make-tbetablespec tbetablespec-p
+          tbetablespec-name tbetablespec-num-embeddings
+          tbetablespec-embedding-dim tbetablespec-pooling-factor
+          ShardPlacement make-shardplacement shardplacement-p
+          shardplacement-table-name shardplacement-strategy
+          shardplacement-rank shardplacement-row-start shardplacement-row-count
+          shardplacement-col-start shardplacement-col-count
+          tbe-pack-tables tbe-pack-csr-batch
+          tbe-quantize-int8-ref tbe-dequantize-int8-ref
+          tbe-quantize-int4-ref tbe-dequantize-int4-ref
+          plan-embedding-shards verify-shard-plan)
+
+  ;; Specification of a single embedding table in a multi-table batched collection.
+  (struct TbeTableSpec
+    (name str)
+    (num-embeddings i64)
+    (embedding-dim i64)
+    (pooling-factor f64))
+
+  ;; Placement of one contiguous shard (table-wise, row-wise, or column-wise) on a rank.
+  (struct ShardPlacement
+    (table-name str)
+    (strategy sym)
+    (rank i64)
+    (row-start i64)
+    (row-count i64)
+    (col-start i64)
+    (col-count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure list and numeric helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends elements of xs in reverse order onto acc (tail-recursive).
+  (def- rev-append ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs)
+      acc
+      (rev-append (cdr xs) (cons (car xs) acc))))
+
+  ;; Takes the first n elements of xs, returning (pair taken-rev rest).
+  (def- take-split-loop ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs))
+      (cons (reverse acc) xs)
+      (take-split-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Converts an integer or f64 number to f64.
+  (def- to-f64 ((v any)) -> f64
+    (if (f64p v) v (f64 v)))
+
+  ;; Computes floor(x) as an exact integer for finite f64 x.
+  (def- floor-i64 ((x f64)) -> i64
+    (let ((tr (f64->int x)))
+      (if (f64< x (f64 tr)) (fx- tr 1) tr)))
+
+  ;; Clamps integer q into [lo, hi].
+  (def- clamp-i64 ((q i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< q lo) lo)
+      ((fx> q hi) hi)
+      (t q)))
+
+  ;; Computes exact contiguous rank shard bounds [floor(r*n/w), floor((r+1)*n/w)).
+  (def- shard-bounds ((n i64) (r i64) (w i64)) -> (pair i64 i64)
+    (cons (fx/ (fx* r n) w) (fx/ (fx* (fx+ r 1) n) w)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-table weight packing & CSR batch packing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates and flattens a list of 2D host tensors with shared embedding dim d.
+  (def- pack-tables-loop ((tables (list ten/Tensor))
+                          (d i64)
+                          (row-off i64)
+                          (offs-rev (list i64))
+                          (vals-rev (list f64))) -> (pair ten/Tensor ten/Tensor)
+    (if (null tables)
+      (let* ((offs (reverse offs-rev))
+             (vals (reverse vals-rev))
+             (flat-t (ten/tensor-from-f32-list (list row-off d) vals))
+             (offs-t (ten/tensor-from-i64-list (list (length offs)) offs)))
+        (cons flat-t offs-t))
+      (let* ((tbl (car tables))
+             (sh (ten/tensor-shape tbl)))
+        (cond
+          ((not (fx= (ten/tensor-rank tbl) 2))
+           (error "tbe-pack-tables: every table must have rank 2 (V, D)"))
+          ((not (fx= (car (cdr sh)) d))
+           (error "tbe-pack-tables: all tables must share the same embedding dim D"))
+          (t
+           (let* ((v (car sh))
+                  (elems (ten/tensor-to-list tbl))
+                  (next-off (fx+ row-off v)))
+             (pack-tables-loop (cdr tables) d next-off
+                               (cons next-off offs-rev)
+                               (rev-append elems vals-rev))))))))
+
+  ;; Packs a non-empty list of 2D f32/f64 tables into (pair flat-weights table-row-offsets).
+  (def tbe-pack-tables ((tables-list (list ten/Tensor))) -> (pair ten/Tensor ten/Tensor)
+    (if (null tables-list)
+      (error "tbe-pack-tables: tables-list must be non-empty")
+      (let* ((first-t (car tables-list))
+             (sh (ten/tensor-shape first-t)))
+        (if (not (fx= (ten/tensor-rank first-t) 2))
+          (error "tbe-pack-tables: every table must have rank 2 (V, D)")
+          (pack-tables-loop tables-list (car (cdr sh)) 0 '(0) '())))))
+
+  ;; Packs all bags for one table into reversed index and offset lists.
+  (def- pack-bags-for-table ((bags (list (list i64)))
+                             (cur-off i64)
+                             (offs-rev (list i64))
+                             (idx-rev (list i64))) -> (pair i64 (pair (list i64) (list i64)))
+    (if (null bags)
+      (cons cur-off (cons offs-rev idx-rev))
+      (let* ((bag (car bags))
+             (next-off (fx+ cur-off (length bag))))
+        (pack-bags-for-table (cdr bags) next-off
+                             (cons next-off offs-rev)
+                             (rev-append bag idx-rev)))))
+
+  ;; Iterates over T tables of B bags each, asserting uniform batch size B across tables.
+  (def- pack-csr-tables-loop ((tables-bags (list (list (list i64))))
+                              (batch-size i64)
+                              (cur-off i64)
+                              (offs-rev (list i64))
+                              (idx-rev (list i64))) -> (pair ten/Tensor ten/Tensor)
+    (if (null tables-bags)
+      (let* ((offs (reverse offs-rev))
+             (idxs (reverse idx-rev))
+             (idx-t (ten/tensor-from-i64-list (list (length idxs)) idxs))
+             (off-t (ten/tensor-from-i64-list (list (length offs)) offs)))
+        (cons idx-t off-t))
+      (let ((tbags (car tables-bags)))
+        (if (not (fx= (length tbags) batch-size))
+          (error "tbe-pack-csr-batch: every table must have the same number of bags B")
+          (let* ((res (pack-bags-for-table tbags cur-off offs-rev idx-rev))
+                 (next-off (car res))
+                 (next-offs (car (cdr res)))
+                 (next-idxs (cdr (cdr res))))
+            (pack-csr-tables-loop (cdr tables-bags) batch-size next-off next-offs next-idxs))))))
+
+  ;; Packs T tables x B bags of local row indices into (pair indices-i64 bag-offsets-i64).
+  (def tbe-pack-csr-batch ((bags-per-table (list (list (list i64))))) -> (pair ten/Tensor ten/Tensor)
+    (if (null bags-per-table)
+      (cons (ten/tensor-from-i64-list '(0) '()) (ten/tensor-from-i64-list '(1) '(0)))
+      (pack-csr-tables-loop bags-per-table (length (car bags-per-table)) 0 '(0) '())))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure row-wise affine INT8 and INT4 quantization/dequantization references
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finds (pair min max) over a non-empty list of f64 values.
+  (def- row-minmax-loop ((xs (list f64)) (mn f64) (mx f64)) -> (pair f64 f64)
+    (if (null xs)
+      (cons mn mx)
+      (let ((v (to-f64 (car xs))))
+        (row-minmax-loop (cdr xs)
+                         (if (f64< v mn) v mn)
+                         (if (f64> v mx) v mx)))))
+
+  ;; Rounds every weight to binary32, the precision TBE_QUANT_PACK reads from its f32 table.
+  (def- round-f32-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (round-f32-loop (cdr xs) (cons (num/f32-round (to-f64 (car xs))) acc))))
+
+  ;; Returns t iff every element of xs is finite.
+  (def- all-finite-p ((xs (list f64))) -> bool
+    (cond
+      ((null xs) t)
+      ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs)))
+      (t nil)))
+
+  ;; Mirrors the native scale adjustment when an f32-rounded scale would decode the top code to infinity.
+  (def- finite-row-scale ((scale f64) (qmax f64) (mn f64)) -> f64
+    (let* ((prod (f64* scale qmax))
+           (rounded (if (f64> prod 3.4028234663852886e38) prod (num/f32-round prod))))
+      (if (f64< (f64+ rounded mn) 3.4028235677973366e38)
+        scale
+        (finite-row-scale (bc/bits-to-f32 (fx- (bc/f32-rounded-to-bits scale) 1)) qmax mn))))
+
+  ;; Computes the native packer's bias, f64 coding scale and finite f32 storage scale, rejecting non-finite weights.
+  (def- quant-row-params ((row (list f64)) (qmax f64) (who str)) -> (list f64)
+    (if (not (all-finite-p row))
+      (error (cat who ": non-finite weight"))
+      (let* ((mm (row-minmax-loop (cdr row) (car row) (car row)))
+             (mn (car mm))
+             (mx (cdr mm))
+             (rng (f64- mx mn))
+             (scale (if (f64> rng 0.0) (f64/ rng qmax) 0.0))
+             (stored (num/f32-round scale)))
+        (list mn scale (if (f64> mx 1.7014117331926443e38) (finite-row-scale stored qmax mn) stored)))))
+
+  ;; Emulates TBE_QUANT_PACK's code floor((x - min) / scale + 0.5) in f64, clamped to [0, qmax], and 0
+  ;; for every element of a row whose stored f32 scale is zero.
+  (def- quant-code ((x f64) (prm (list f64)) (qmax i64)) -> i64
+    (if (f64= (nth 2 prm) 0.0)
+      0
+      (clamp-i64 (floor-i64 (f64+ (f64/ (f64- x (nth 0 prm)) (nth 1 prm)) 0.5)) 0 qmax)))
+
+  ;; Quantizes one row of f32-rounded values to u8 codes in [0, 255] using row-wise affine params.
+  (def- quant-row-int8-loop ((xs (list f64)) (prm (list f64)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (quant-row-int8-loop (cdr xs) prm (cons (quant-code (to-f64 (car xs)) prm 255) acc))))
+
+  ;; Share row framing and (scale, bias) accumulation while specializing the pack loop by bit width.
+  (defmacro quant-rows-body (again pack-row qmax who rem rows-left d q-rev p-rev)
+    `(if (fx<= ,rows-left 0)
+       (cons (reverse ,q-rev) (reverse ,p-rev))
+       (let* ((sp (take-split-loop ,rem ,d '()))
+              (row (car sp))
+              (rest (cdr sp))
+              (prm (quant-row-params row ,qmax ,who))
+              (qrow (,pack-row row prm '())))
+         (,again rest (fx- ,rows-left 1) ,d
+                 (rev-append qrow ,q-rev)
+                 (cons (nth 0 prm) (cons (nth 2 prm) ,p-rev))))))
+
+  ;; Raise the same extent error from either quantizer without embedding the error special form in a macro.
+  (def- tbe-quant-extent-error ((msg str)) -> any
+    (error msg))
+
+  ;; Validates rows, d and the weights length of a quantize entry point before packing.
+  (defmacro quantize-ref-body (who body weights rows d)
+    `(cond
+       ((or (fx< ,rows 0) (fx<= ,d 0))
+        (tbe-quant-extent-error ,(cat who ": rows must be >= 0 and d > 0")))
+       ((not (fx= (length ,weights) (fx* ,rows ,d)))
+        (tbe-quant-extent-error ,(cat who ": weights length must equal rows * d")))
+       (t ,body)))
+
+  ;; Quantizes INT8 rows into reversed codes and (scale, bias) params.
+  (def- quant-int8-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
+                              (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
+    (quant-rows-body quant-int8-rows-loop quant-row-int8-loop 255.0
+      "tbe-quantize-int8-ref" rem rows-left d q-rev p-rev))
+
+  ;; Pure reference row-wise affine INT8 quantization, bit-exact with TBE_QUANT_PACK (f32 inputs and
+  ;; stored scale, f64 range and codes, same rejections): returns (pair u8-codes params-scale-bias).
+  (def tbe-quantize-int8-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
+    (quantize-ref-body "tbe-quantize-int8-ref"
+      (quant-int8-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
+
+  ;; Returns t iff every element of xs is a byte value in [0, 255].
+  (def- all-u8-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((and (fx>= (car xs) 0) (fx<= (car xs) 255)) (all-u8-p (cdr xs)))
+      (t nil)))
+
+  ;; Dequantizes one row of INT8 codes using scale and bias.
+  (def- dequant-row-int8-loop ((qs (list i64)) (scale f64) (bias f64) (acc (list f64))) -> (list f64)
+    (if (null qs)
+      (reverse acc)
+      (dequant-row-int8-loop (cdr qs) scale bias
+                             (cons (f64+ (f64* (f64 (car qs)) scale) bias) acc))))
+
+  ;; Iterates over rows to dequantize INT8 codes and (scale, bias) pairs back to f64.
+  (def- dequant-int8-rows-loop ((qrem (list i64)) (prem (list f64)) (rows-left i64) (d i64)
+                                (out-rev (list f64))) -> (list f64)
+    (if (fx<= rows-left 0)
+      (reverse out-rev)
+      (let* ((qsp (take-split-loop qrem d '()))
+             (qrow (car qsp))
+             (qrest (cdr qsp))
+             (scale (to-f64 (car prem)))
+             (bias (to-f64 (car (cdr prem))))
+             (drow (dequant-row-int8-loop qrow scale bias '())))
+        (dequant-int8-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d
+                                (rev-append drow out-rev)))))
+
+  ;; Pure reference row-wise affine INT8 dequantization back to flat f64 list of length rows * d.
+  (def tbe-dequantize-int8-ref ((q-bytes (list i64)) (q-params (list f64))
+                                (rows i64) (d i64)) -> (list f64)
+    (cond
+      ((or (fx< rows 0) (fx<= d 0))
+       (error "tbe-dequantize-int8-ref: rows must be >= 0 and d > 0"))
+      ((not (fx= (length q-bytes) (fx* rows d)))
+       (error "tbe-dequantize-int8-ref: q-bytes length must equal rows * d"))
+      ((not (fx= (length q-params) (fx* rows 2)))
+       (error "tbe-dequantize-int8-ref: q-params length must equal rows * 2"))
+      ((not (all-u8-p q-bytes))
+       (error "tbe-dequantize-int8-ref: q-bytes must be codes in [0, 255]"))
+      (t
+       (dequant-int8-rows-loop q-bytes q-params rows d '()))))
+
+  ;; Packs one row of f32-rounded values into 4-bit nibble pairs: (q0 & 0xF) | ((q1 & 0xF) << 4).
+  (def- quant-row-int4-loop ((xs (list f64)) (prm (list f64)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (let* ((q0 (quant-code (to-f64 (car xs)) prm 15))
+             (rest1 (cdr xs))
+             (q1 (if (null rest1) 0 (quant-code (to-f64 (car rest1)) prm 15)))
+             (packed (fx+ q0 (fx* q1 16)))
+             (next-xs (if (null rest1) '() (cdr rest1))))
+        (quant-row-int4-loop next-xs prm (cons packed acc)))))
+
+  ;; Quantizes rows x d f32-rounded weights row-by-row into packed INT4 bytes and (scale, bias) params.
+  (def- quant-int4-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
+                              (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
+    (quant-rows-body quant-int4-rows-loop quant-row-int4-loop 15.0
+      "tbe-quantize-int4-ref" rem rows-left d q-rev p-rev))
+
+  ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte), bit-exact with TBE_QUANT_PACK
+  ;; like tbe-quantize-int8-ref: returns (pair u8-bytes params).
+  (def tbe-quantize-int4-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
+    (quantize-ref-body "tbe-quantize-int4-ref"
+      (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
+
+  ;; Unpacks and dequantizes one row of packed INT4 bytes into exactly d-left f64 elements.
+  (def- dequant-row-int4-loop ((qs (list i64)) (d-left i64) (scale f64) (bias f64)
+                               (acc (list f64))) -> (list f64)
+    (if (or (fx<= d-left 0) (null qs))
+      (reverse acc)
+      (let* ((byte (car qs))
+             (q0 (fxmod byte 16))
+             (q1 (fx/ byte 16))
+             (v0 (f64+ (f64* (f64 q0) scale) bias)))
+        (if (fx= d-left 1)
+          (reverse (cons v0 acc))
+          (let ((v1 (f64+ (f64* (f64 q1) scale) bias)))
+            (dequant-row-int4-loop (cdr qs) (fx- d-left 2) scale bias
+                                   (cons v1 (cons v0 acc))))))))
+
+  ;; Iterates over rows to unpack and dequantize INT4 bytes back to flat f64 list.
+  (def- dequant-int4-rows-loop ((qrem (list i64)) (prem (list f64)) (rows-left i64)
+                                (d i64) (q-stride i64) (out-rev (list f64))) -> (list f64)
+    (if (fx<= rows-left 0)
+      (reverse out-rev)
+      (let* ((qsp (take-split-loop qrem q-stride '()))
+             (qrow (car qsp))
+             (qrest (cdr qsp))
+             (scale (to-f64 (car prem)))
+             (bias (to-f64 (car (cdr prem))))
+             (drow (dequant-row-int4-loop qrow d scale bias '())))
+        (dequant-int4-rows-loop qrest (cdr (cdr prem)) (fx- rows-left 1) d q-stride
+                                (rev-append drow out-rev)))))
+
+  ;; Pure reference row-wise affine INT4 dequantization back to flat f64 list of length rows * d.
+  (def tbe-dequantize-int4-ref ((q-bytes (list i64)) (q-params (list f64))
+                                (rows i64) (d i64)) -> (list f64)
+    (let ((q-stride (fx/ (fx+ d 1) 2)))
+      (cond
+        ((or (fx< rows 0) (fx<= d 0))
+         (error "tbe-dequantize-int4-ref: rows must be >= 0 and d > 0"))
+        ((not (fx= (length q-bytes) (fx* rows q-stride)))
+         (error "tbe-dequantize-int4-ref: q-bytes length must equal rows * ((d + 1) / 2)"))
+        ((not (fx= (length q-params) (fx* rows 2)))
+         (error "tbe-dequantize-int4-ref: q-params length must equal rows * 2"))
+        ((not (all-u8-p q-bytes))
+         (error "tbe-dequantize-int4-ref: q-bytes must be bytes in [0, 255]"))
+        (t
+         (dequant-int4-rows-loop q-bytes q-params rows d q-stride '())))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic greedy embedding sharding planner (table / row / column-wise)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the estimated f32 byte footprint of an embedding table spec.
+  (def- spec-bytes ((sp TbeTableSpec)) -> i64
+    (fx* (fx* (tbetablespec-num-embeddings sp) (tbetablespec-embedding-dim sp)) 4))
+
+  ;; Inserts a TbeTableSpec into a list sorted by descending byte footprint (stable tie-break).
+  (def- insert-spec-desc ((sp TbeTableSpec) (sorted (list TbeTableSpec))) -> (list TbeTableSpec)
+    (cond
+      ((null sorted) (list sp))
+      ((fx> (spec-bytes sp) (spec-bytes (car sorted))) (cons sp sorted))
+      (t (cons (car sorted) (insert-spec-desc sp (cdr sorted))))))
+
+  ;; Sorts table specs in descending memory footprint order for greedy bin packing.
+  (def- sort-specs-desc ((specs (list TbeTableSpec)) (acc (list TbeTableSpec))) -> (list TbeTableSpec)
+    (if (null specs)
+      acc
+      (sort-specs-desc (cdr specs) (insert-spec-desc (car specs) acc))))
+
+  ;; Builds a list of n zeros representing initial per-rank byte loads.
+  (def- zeros-i64-list ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (zeros-i64-list (fx- n 1) (cons 0 acc))))
+
+  ;; Finds the rank index with the minimum current memory load (lowest rank wins ties).
+  (def- argmin-load-loop ((loads (list i64)) (idx i64) (best-idx i64) (best-val i64)) -> i64
+    (if (null loads)
+      best-idx
+      (let ((cur (car loads)))
+        (if (fx< cur best-val)
+          (argmin-load-loop (cdr loads) (fx+ idx 1) idx cur)
+          (argmin-load-loop (cdr loads) (fx+ idx 1) best-idx best-val)))))
+
+  ;; Adds delta bytes to rank target-idx in the per-rank load list.
+  (def- add-load-at ((loads (list i64)) (target-idx i64) (delta i64)) -> (list i64)
+    (cond
+      ((null loads) '())
+      ((fx= target-idx 0) (cons (fx+ (car loads) delta) (cdr loads)))
+      (t (cons (car loads) (add-load-at (cdr loads) (fx- target-idx 1) delta)))))
+
+  ;; Specialize contiguous partitioning by axis, charging each rank only for nonempty placements.
+  (defmacro emit-shards-body (again name v d r w loads acc rows-p)
+    (let ((extent (if rows-p v d))
+          (strategy (if rows-p 'row-wise 'column-wise))
+          (r0 (if rows-p 's0 0)) (rc (if rows-p 'sc v))
+          (c0 (if rows-p 0 's0)) (cc (if rows-p d 'sc)))
+      `(if (fx>= ,r ,w)
+         (cons ,acc ,loads)
+         (let* ((b (shard-bounds ,extent ,r ,w))
+                (s0 (car b))
+                (sc (fx- (cdr b) s0)))
+           (if (fx<= sc 0)
+             (,again ,name ,v ,d (fx+ ,r 1) ,w ,loads ,acc)
+             (let ((p (make-shardplacement ,name ',strategy ,r ,r0 ,rc ,c0 ,cc))
+                   (next-loads (add-load-at ,loads ,r (fx* (fx* ,rc ,cc) 4))))
+               (,again ,name ,v ,d (fx+ ,r 1) ,w next-loads (cons p ,acc))))))))
+
+  ;; Emits row-wise ShardPlacements across all ranks [r, w) and updates per-rank loads.
+  (def- emit-row-shards-loop ((name str) (v i64) (d i64) (r i64) (w i64)
+                              (loads (list i64)) (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
+    (emit-shards-body emit-row-shards-loop name v d r w loads acc t))
+
+  ;; Emits column-wise ShardPlacements across all ranks [r, w) and updates per-rank loads.
+  (def- emit-col-shards-loop ((name str) (v i64) (d i64) (r i64) (w i64)
+                              (loads (list i64)) (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
+    (emit-shards-body emit-col-shards-loop name v d r w loads acc nil))
+
+  ;; Places one table with emit and continues planning the remaining specs with its (acc . loads).
+  (defmacro plan-next-with (emit specs world-size max-mem-per-rank)
+    `(let ((res ,emit))
+       (plan-shards-loop (cdr ,specs) ,world-size ,max-mem-per-rank (cdr res) (car res))))
+
+  ;; Greedily assigns table-wise, row-wise, or column-wise placements for sorted table specs.
+  (def- plan-shards-loop ((specs (list TbeTableSpec))
+                          (world-size i64)
+                          (max-mem-per-rank i64)
+                          (loads (list i64))
+                          (acc (list ShardPlacement))) -> (list ShardPlacement)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (name (tbetablespec-name sp))
+             (v (tbetablespec-num-embeddings sp))
+             (d (tbetablespec-embedding-dim sp))
+             (bytes (spec-bytes sp)))
+        (cond
+          ((or (fx<= v 0) (fx<= d 0))
+           (error "plan-embedding-shards: num-embeddings and embedding-dim must be positive"))
+          ;; Wide tables exceeding per-rank memory threshold -> column-wise sharding.
+          ((and (fx> world-size 1)
+                (fx> bytes max-mem-per-rank)
+                (fx>= d (fx* 2 world-size))
+                (fx<= v (fx* d 8)))
+           (plan-next-with (emit-col-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
+          ;; Huge tall tables exceeding per-rank memory threshold -> row-wise sharding.
+          ((and (fx> world-size 1)
+                (fx> bytes max-mem-per-rank)
+                (fx>= v world-size))
+           (plan-next-with (emit-row-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
+          ;; Fallback column-wise if tall split was impossible (v < world-size) but d >= world-size.
+          ((and (fx> world-size 1)
+                (fx> bytes max-mem-per-rank)
+                (fx>= d world-size))
+           (plan-next-with (emit-col-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
+          ;; Standard tables -> greedy min-load table-wise placement.
+          (t
+           (let* ((best-r (argmin-load-loop (cdr loads) 1 0 (car loads)))
+                  (p (make-shardplacement name 'table-wise best-r 0 v 0 d))
+                  (next-loads (add-load-at loads best-r bytes)))
+             (plan-shards-loop (cdr specs) world-size max-mem-per-rank next-loads (cons p acc))))))))
+
+  ;; Returns t iff name appears as a table name in specs.
+  (def- spec-name-member-p ((name str) (specs (list TbeTableSpec))) -> bool
+    (cond
+      ((null specs) nil)
+      ((equal (tbetablespec-name (car specs)) name) t)
+      (t (spec-name-member-p name (cdr specs)))))
+
+  ;; Returns t iff no two specs share a table name: placements are keyed by name, so a duplicate
+  ;; would let one table's shards stand in for another's.
+  (def- unique-spec-names-p ((specs (list TbeTableSpec))) -> bool
+    (cond
+      ((null specs) t)
+      ((spec-name-member-p (tbetablespec-name (car specs)) (cdr specs)) nil)
+      (t (unique-spec-names-p (cdr specs)))))
+
+  ;; Deterministic greedy planner assigning table-wise, row-wise, or column-wise shards across ranks.
+  (def plan-embedding-shards ((table-specs (list TbeTableSpec))
+                              (world-size i64)
+                              (max-mem-per-rank i64)) -> (list ShardPlacement)
+    (cond
+      ((fx<= world-size 0)
+       (error "plan-embedding-shards: world-size must be positive"))
+      ((fx<= max-mem-per-rank 0)
+       (error "plan-embedding-shards: max-mem-per-rank must be positive"))
+      ((not (unique-spec-names-p table-specs))
+       (error "plan-embedding-shards: table names must be unique"))
+      (t
+       (plan-shards-loop (sort-specs-desc table-specs '())
+                         world-size max-mem-per-rank
+                         (zeros-i64-list world-size '()) '()))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure shard plan invariant verifier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Looks up a TbeTableSpec by name in table-specs, or returns nil.
+  (def- find-spec-by-name ((name str) (specs (list TbeTableSpec))) -> (? TbeTableSpec)
+    (cond
+      ((null specs) nil)
+      ((equal (tbetablespec-name (car specs)) name) (car specs))
+      (t (find-spec-by-name name (cdr specs)))))
+
+  ;; Collects all ShardPlacements matching table-name.
+  (def- filter-placements-for ((name str) (plan (list ShardPlacement))
+                               (acc (list ShardPlacement))) -> (list ShardPlacement)
+    (if (null plan)
+      (reverse acc)
+      (let ((p (car plan)))
+        (filter-placements-for name (cdr plan)
+                               (if (equal (shardplacement-table-name p) name) (cons p acc) acc)))))
+
+  ;; Verifies every placement in plan has valid rank, strategy, positive sizes, and known table.
+  (def- verify-all-placements-basic ((plan (list ShardPlacement))
+                                     (specs (list TbeTableSpec))
+                                     (world-size i64)) -> bool
+    (if (null plan)
+      t
+      (let* ((p (car plan))
+             (sp (find-spec-by-name (shardplacement-table-name p) specs))
+             (st (shardplacement-strategy p))
+             (r (shardplacement-rank p))
+             (r0 (shardplacement-row-start p))
+             (rc (shardplacement-row-count p))
+             (c0 (shardplacement-col-start p))
+             (cc (shardplacement-col-count p)))
+        (if (and (not (null sp))
+                 (or (eq st 'table-wise) (eq st 'row-wise) (eq st 'column-wise))
+                 (fx>= r 0) (fx< r world-size)
+                 (fx>= r0 0) (fx> rc 0) (fx<= (fx+ r0 rc) (tbetablespec-num-embeddings sp))
+                 (fx>= c0 0) (fx> cc 0) (fx<= (fx+ c0 cc) (tbetablespec-embedding-dim sp)))
+          (verify-all-placements-basic (cdr plan) specs world-size)
+          nil))))
+
+  ;; Inserts an interval (pair start count) into a list sorted by ascending start.
+  (def- insert-interval-asc ((iv (pair i64 i64)) (sorted (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null sorted) (list iv))
+      ((fx<= (car iv) (car (car sorted))) (cons iv sorted))
+      (t (cons (car sorted) (insert-interval-asc iv (cdr sorted))))))
+
+  ;; Sorts intervals by ascending start position.
+  (def- sort-intervals-asc ((ivs (list (pair i64 i64)))
+                            (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ivs)
+      acc
+      (sort-intervals-asc (cdr ivs) (insert-interval-asc (car ivs) acc))))
+
+  ;; Verifies sorted intervals tile [cur, target) contiguously with zero gaps and zero overlap.
+  (def- verify-exact-tiling ((ivs (list (pair i64 i64))) (cur i64) (target i64)) -> bool
+    (if (null ivs)
+      (fx= cur target)
+      (let* ((iv (car ivs))
+             (s (car iv))
+             (c (cdr iv)))
+        (if (and (fx= s cur) (fx> c 0))
+          (verify-exact-tiling (cdr ivs) (fx+ cur c) target)
+          nil))))
+
+  ;; Collect intervals only when each placement spans the entire other axis.
+  (defmacro collect-intervals-body (ps full acc placement strategy full-start full-count start count again)
+    `(if (null ,ps)
+       ,acc
+       (let ((,placement (car ,ps)))
+         (if (and (eq (shardplacement-strategy ,placement) ',strategy)
+                  (fx= ,full-start 0)
+                  (fx= ,full-count ,full))
+           (,again (cdr ,ps) ,full (cons (cons ,start ,count) ,acc))
+           nil))))
+
+  ;; Collects row intervals for row-wise placements, returning nil if any placement violates full cols.
+  (def- collect-row-intervals ((ps (list ShardPlacement)) (d i64)
+                               (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
+    (collect-intervals-body ps d acc p row-wise (shardplacement-col-start p) (shardplacement-col-count p)
+      (shardplacement-row-start p) (shardplacement-row-count p) collect-row-intervals))
+
+  ;; Collects column intervals for column-wise placements, returning nil if any violates full rows.
+  (def- collect-col-intervals ((ps (list ShardPlacement)) (v i64)
+                               (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
+    (collect-intervals-body ps v acc p column-wise (shardplacement-row-start p) (shardplacement-row-count p)
+      (shardplacement-col-start p) (shardplacement-col-count p) collect-col-intervals))
+
+  ;; Verifies exact non-overlapping full coverage for one table spec.
+  (def- verify-table-coverage ((sp TbeTableSpec) (plan (list ShardPlacement))) -> bool
+    (let* ((name (tbetablespec-name sp))
+           (v (tbetablespec-num-embeddings sp))
+           (d (tbetablespec-embedding-dim sp))
+           (ps (filter-placements-for name plan '())))
+      (if (null ps)
+        nil
+        (let ((st (shardplacement-strategy (car ps))))
+          (cond
+            ((eq st 'table-wise)
+             (and (null (cdr ps))
+                  (fx= (shardplacement-row-start (car ps)) 0)
+                  (fx= (shardplacement-row-count (car ps)) v)
+                  (fx= (shardplacement-col-start (car ps)) 0)
+                  (fx= (shardplacement-col-count (car ps)) d)))
+            ((eq st 'row-wise)
+             (let ((ivs (collect-row-intervals ps d '())))
+               (if (null ivs) nil (verify-exact-tiling (sort-intervals-asc ivs '()) 0 v))))
+            ((eq st 'column-wise)
+             (let ((ivs (collect-col-intervals ps v '())))
+               (if (null ivs) nil (verify-exact-tiling (sort-intervals-asc ivs '()) 0 d))))
+            (t nil))))))
+
+  ;; Verifies all table specs in specs have exact non-overlapping full coverage in plan.
+  (def- verify-specs-loop ((specs (list TbeTableSpec)) (plan (list ShardPlacement))) -> bool
+    (cond
+      ((null specs) t)
+      ((verify-table-coverage (car specs) plan) (verify-specs-loop (cdr specs) plan))
+      (t nil)))
+
+  ;; Proves exact non-overlapping full coverage of every (table, row, col) across [0, world-size);
+  ;; duplicate table names are rejected, since one table's placements would also cover its namesake.
+  (def verify-shard-plan ((table-specs (list TbeTableSpec))
+                          (world-size i64)
+                          (plan (list ShardPlacement))) -> bool
+    (and (fx> world-size 0)
+         (unique-spec-names-p table-specs)
+         (verify-all-placements-basic plan table-specs world-size)
+         (verify-specs-loop table-specs plan))))

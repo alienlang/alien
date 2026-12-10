@@ -1,0 +1,275 @@
+;;; Pure graph algorithm regressions and independent small certificate checks.
+(import graph :as g)
+(import result :as res)
+
+;; Fail loudly at the first broken invariant without requiring any I/O capability.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "graph test: " label))))
+
+;; Preserve unexpected library diagnostics instead of masking them with a default value.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err msg) (error msg))))
+
+;; Invalid inputs must use the graph Result protocol, not throw or succeed.
+(def- (err a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err msg) (equal (sub msg 0 7) "graph: ")) (_ nil)))
+
+;; Checks empty arrays, no-op algorithms and the distinct one-vertex path contract.
+(def- empty-and-single () -> bool
+  (let* ((empty (ok (g/graph-directed 0 nil))) (undirected (ok (g/graph-undirected 0 nil)))
+         (single (ok (g/graph-directed 1 '((0 0 0) (0 0 9)))))
+         (p (ok (g/graph-dijkstra single 0))) (scc (ok (g/graph-tarjan-scc single))))
+    (and (check (and (fx= (len (g/graph-offsets empty)) 1) (fx= (at (g/graph-offsets empty) 0) 0)
+                     (null (ok (g/graph-topo-sort empty))) (null (g/scc-components (ok (g/graph-tarjan-scc empty))))
+                     (fx= (g/mst-component-count (ok (g/graph-kruskal-mst undirected))) 0)
+                     (fx= (g/matching-size (ok (g/graph-bipartite-matching 0 1 #()))) 0)
+                     (err (g/graph-bfs empty 0))) "empty graph")
+         (check (and (equal (ok (g/graph-reconstruct-path p 0)) '(0))
+                     (equal (g/scc-components scc) '((0))) (err (g/graph-topo-sort single))
+                     (fx= (at (g/paths-distances p) 0) 0) (fx= (at (g/paths-parents p) 0) -1)) "one-vertex self-loops"))))
+
+;; The same graph exposes hop, weighted, parallel-edge, reconstruction and unreachable semantics.
+(def- paths-test () -> bool
+  (let* ((g (ok (g/graph-directed 6 #(#(0 1 20) #(0 2 4) #(0 2 2) #(0 3 9) #(2 1 1) #(1 3 1) #(3 4 0)))))
+         (b (ok (g/graph-bfs g 0))) (d (ok (g/graph-dijkstra g 0))) (f (ok (g/graph-bellman-ford g 0))))
+    (and (check (equal (g/graph-offsets g) (i64-vec-from-list '(0 4 5 6 7 7 7))) "CSR offsets")
+         (check (equal (g/graph-to g) (i64-vec-from-list '(1 2 2 3 3 1 4))) "stable CSR parallel arcs")
+         (check (equal (g/graph-weights g) (i64-vec-from-list '(20 4 2 9 1 1 0))) "CSR weights")
+         (check (equal (g/paths-distances b) (i64-vec-from-list (list 0 1 1 1 2 (g/graph-infinity)))) "BFS hop distances")
+         (check (and (equal (g/paths-distances d) (i64-vec-from-list (list 0 3 2 4 4 (g/graph-infinity))))
+                     (equal (g/paths-distances d) (g/paths-distances f))) "Dijkstra decrease-key and Bellman-Ford")
+         (check (and (equal (ok (g/graph-reconstruct-path d 4)) '(0 2 1 3 4))
+                     (equal (ok (g/graph-reconstruct-path f 4)) '(0 2 1 3 4))
+                     (null (ok (g/graph-reconstruct-path d 5)))) "reconstruct weighted and unreachable paths")
+         (check (and (err (g/graph-bfs g -1)) (err (g/graph-dijkstra g 6)) (err (g/graph-bellman-ford g 1.0))
+                     (err (g/graph-reconstruct-path d 99999999999999999999)) (err (g/graph-reconstruct-path d "1")))
+           "invalid source and target"))))
+
+;; Bellman-Ford must not reject cycles it cannot reach or saturate valid large negative distances.
+(def- negative-test () -> bool
+  (let* ((g (ok (g/graph-directed 5 '((0 1 1099511627776) (1 2 -1099511627776) (2 3 -1099511627776) (4 4 -1)))))
+         (p (ok (g/graph-bellman-ford g 0)))
+         (cycle (ok (g/graph-directed 4 '((0 1 1) (1 2 -4) (2 1 3) (2 3 0)))))
+         (isolated (ok (g/graph-directed 2 '((1 1 -1))))))
+    (and (check (and (err (g/graph-dijkstra g 0)) (err (g/graph-dijkstra isolated 0))) "Dijkstra rejects all negative weights")
+         (check (equal (g/paths-distances p)
+                  (i64-vec-from-list (list 0 1099511627776 0 -1099511627776 (g/graph-infinity)))) "signed distance and unreachable cycle")
+         (check (and (err (g/graph-bellman-ford g 4)) (err (g/graph-bellman-ford cycle 0))) "reachable negative cycles"))))
+
+;; Nontrivial cycles must be reported in forward order, not merely as leftover Kahn vertices.
+(def- topology-test () -> bool
+  (let* ((dag (ok (g/graph-directed 6 '((0 2 0) (0 2 1) (3 4 0) (1 4 0) (2 5 0)))))
+         (cycle (ok (g/graph-directed 4 '((0 1 0) (1 2 0) (2 0 0) (2 3 0))))))
+    (and (check (equal (ok (g/graph-topo-sort dag)) '(0 1 2 3 4 5)) "lexicographic topo with parallel arcs")
+         (check (match (g/graph-topo-sort cycle)
+                  ((res/Err msg) (equal msg "graph: cycle (2 0 1 2)")) (_ nil)) "closed cycle witness"))))
+
+;; Each inter-component arc must go forward in the condensation ordering.
+(def- condensation ((edges (list (list i64))) (ids i64-vec)) -> bool
+  (if (null edges) t
+    (let* ((e (car edges)) (u (car e)) (v (car (cdr e))))
+      (and (fx<= (at ids u) (at ids v)) (condensation (cdr edges) ids)))))
+
+;; Tests back/cross edges to live and already-popped vertices, plus an isolated vertex.
+(def- scc-test () -> bool
+  (let* ((es '((0 1 0) (1 2 0) (2 0 0) (2 3 0) (3 4 0) (4 3 0) (4 5 0) (1 5 0) (5 5 0)))
+         (scc (ok (g/graph-tarjan-scc (ok (g/graph-directed 7 es))))) (ids (g/scc-component-id scc)))
+    (and (check (and (fx= (len (g/scc-components scc)) 4) (fx= (at ids 0) (at ids 1))
+                     (fx= (at ids 0) (at ids 2)) (fx= (at ids 3) (at ids 4))
+                     (fx< (at ids 2) (at ids 3)) (fx< (at ids 4) (at ids 5))
+                     (not (fx= (at ids 5) (at ids 6)))) "SCC partition")
+         (check (condensation es ids) "condensation DAG order"))))
+
+;; Remove a selected forest edge to expose its fundamental cut.
+(def- without ((es (list (tuple i64 i64 i64))) (remove (tuple i64 i64 i64))
+               (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (cond ((null es) acc) ((equal (car es) remove) (append acc (cdr es)))
+    (t (without (cdr es) remove (cons (car es) acc)))))
+
+;; No lighter original edge may cross the fundamental cut of a selected edge.
+(def- cut-lightest ((es (list (tuple i64 i64 i64))) (dist i64-vec) (w i64)) -> bool
+  (if (null es) t
+    (let* ((e (car es)) (inf (g/graph-infinity)) (a (fx= inf (at dist (at e 0)))) (b (fx= inf (at dist (at e 1)))))
+      (and (or (eq a b) (fx>= (at e 2) w)) (cut-lightest (cdr es) dist w)))))
+
+;; Test every selected cut against the original multigraph, not just the optimal total.
+(def- forest-cuts ((rest (list (tuple i64 i64 i64))) (tree (list (tuple i64 i64 i64)))
+                   (es (list (tuple i64 i64 i64)))) -> bool
+  (if (null rest) t
+    (let* ((e (car rest)) (g (ok (g/graph-undirected 5 (without tree e nil))))
+           (dist (g/paths-distances (ok (g/graph-bfs g (at e 0))))))
+      (and (fx= (at dist (at e 1)) (g/graph-infinity)) (cut-lightest es dist (at e 2)) (forest-cuts (cdr rest) tree es)))))
+
+;; Signed weights, parallel alternatives, loops and an isolate feature in the forest certificate.
+(def- mst-test () -> bool
+  (let* (((es (list (tuple i64 i64 i64))) (list (vec 0 1 4) (vec 1 0 2) (vec 1 2 -1) (vec 2 3 3)
+                                            (vec 0 3 8) (vec 3 3 -90) (vec 1 3 3)))
+         (g (ok (g/graph-undirected 5 es))) (m (ok (g/graph-kruskal-mst g))) (tree (g/mst-edges m)))
+    (and (check (and (equal (g/graph-offsets g) (i64-vec-from-list '(0 3 7 9 14 14))) (g/graph-undirected-p g))
+           "undirected incidences include two loop arcs")
+         (check (and (fx= (g/mst-weight m) 4) (fx= (g/mst-component-count m) 2) (fx= (len tree) 3)) "forest total and components")
+         (check (forest-cuts tree tree es) "Kruskal fundamental cuts")
+         (check (err (g/graph-kruskal-mst (ok (g/graph-directed 5 es)))) "Kruskal rejects directed graph"))))
+
+;; Convert any three-by-three graph mask into distinct bipartite edges.
+(def- matching-edges ((mask i64) (i i64) (acc (list (tuple i64 i64)))) -> (list (tuple i64 i64))
+  (if (fx< i 0) acc
+    (matching-edges mask (fx- i 1) (if (fx= 0 (fxand 1 (fxshr mask i))) acc (cons (vec (/ i 3) (mod i 3)) acc)))))
+
+;; Popcount via removing the lowest set bit.
+(def- bits ((mask i64) (count i64)) -> i64
+  (if (fx= mask 0) count (bits (fxand mask (fx- mask 1)) (fx+ count 1))))
+
+;; A vertex cover touches every edge; Hall's neighbor union is computed independently.
+(def- cover ((es (list (tuple i64 i64))) (mask i64)) -> bool
+  (if (null es) t
+    (let* ((e (car es)) (both (fxor (fxshl 1 (at e 0)) (fxshl 1 (fx+ 3 (at e 1))))))
+      (and (fx> (fxand both mask) 0) (cover (cdr es) mask)))))
+
+;; Union of right neighbors of a selected left subset.
+(def- neighbors ((es (list (tuple i64 i64))) (mask i64) (acc i64)) -> i64
+  (if (null es) acc
+    (let ((e (car es)))
+      (neighbors (cdr es) mask (if (fx= 0 (fxand mask (fxshl 1 (at e 0)))) acc (fxor acc (fxshl 1 (at e 1))))))))
+
+;; Exhaustive small covers give an upper bound that must equal the returned matching size.
+(def- konig ((es (list (tuple i64 i64))) (mask i64) (best i64)) -> i64
+  (if (fx= mask 64) best
+    (let ((k (bits mask 0)))
+      (konig es (fx+ mask 1) (if (and (fx< k best) (cover es mask)) k best)))))
+
+;; The maximum deficiency over left subsets gives another independent cardinality bound.
+(def- hall ((es (list (tuple i64 i64))) (mask i64) (best i64)) -> i64
+  (if (fx= mask 8) (fx- 3 best)
+    (let ((d (fx- (bits mask 0) (bits (neighbors es mask 0) 0))))
+      (hall es (fx+ mask 1) (if (fx> d best) d best)))))
+
+;; Check that every matched pair is an input edge and no endpoint is reused.
+(def- matching-valid ((pairs (list (tuple i64 i64))) (es (list (tuple i64 i64))) (used i64)) -> bool
+  (if (null pairs) t
+    (let* ((e (car pairs)) (mask (fxor (fxshl 1 (at e 0)) (fxshl 1 (fx+ 3 (at e 1))))))
+      (and (member e es) (fx= 0 (fxand used mask)) (matching-valid (cdr pairs) es (fxor used mask))))))
+
+;; Every simple three-by-three bipartite graph must satisfy the matching, König and Hall certificates.
+(def- matching-exhaustive ((mask i64)) -> bool
+  (if (fx= mask 512) t
+    (let* ((es (matching-edges mask 8 nil)) (m (ok (g/graph-bipartite-matching 3 3 es))) (size (g/matching-size m)))
+      (and (check (and (fx= size (len (g/matching-pairs m))) (matching-valid (g/matching-pairs m) es 0)
+                       (fx= size (konig es 0 6)) (fx= size (hall es 0 0))) (cat "matching mask " (str mask)))
+           (matching-exhaustive (fx+ mask 1))))))
+
+;; Check each flow lane and accumulate its exact cut capacity, signed balances and input-order index.
+(def- flow-certificate ((es (list (list i64))) (f g/Flow) (i i64) (cut i64) (balance !i64-vec)) -> bool
+  (if (null es)
+    (let ((value (at (g/flow-value f) 0)))
+      (and (fx= i (len (g/flow-edge-flows f))) (fx= value cut) (fx= (at balance 0) value)
+           (fx= (at balance 1) 0) (fx= (at balance 2) 0) (fx= (at balance 3) (fx- 0 value))))
+    (let* ((e (car es)) (u (car e)) (v (car (cdr e))) (c (car (cdr (cdr e))))
+           (flow (at (g/flow-edge-flows f) i)) (s (g/flow-source-side f))
+           (next-cut (if (and (member u s) (not (member v s))) (fx+ cut c) cut))
+           ((balance !i64-vec) (put balance u (fx+ (at balance u) flow)))
+           ((balance !i64-vec) (put balance v (fx- (at balance v) flow))))
+      (and (fx<= 0 flow) (fx<= flow c) (flow-certificate (cdr es) f (fx+ i 1) next-cut balance)))))
+
+;; Mix zero-capacity, parallel, antiparallel, and self edges with a known minimum cut.
+(def- flow-test () -> bool
+  (let* ((es '((0 1 3) (0 1 2) (0 2 2) (1 2 1) (2 1 4) (1 3 3) (2 3 4) (1 1 99) (0 3 0) (3 0 6)))
+         (f (ok (g/graph-dinic-max-flow 4 es 0 3))) (empty (ok (g/graph-dinic-max-flow 2 nil 0 1))))
+    (and (check (and (fx= (at (g/flow-value f) 0) 6) (equal (g/flow-source-side f) '(0 1))) "max-flow/min-cut")
+         (check (flow-certificate es f 0 0 (i64-vec-make 4 0)) "bounds, cut and conservation")
+         (check (and (fx= 0 (at (g/flow-value empty) 0)) (equal (g/flow-source-side empty) '(0))
+                     (fx= 0 (len (g/flow-edge-flows empty)))) "disconnected flow")
+         (check (let* ((wide (ok (g/graph-dinic-max-flow 3 '((0 1 9223372036854775807) (0 1 4294967296)
+                                                           (1 2 9223372036854775807) (1 0 9223372036854775807)) 0 2)))
+                       (flows (g/flow-edge-flows wide)))
+                  (and (equal 9223372036854775807 (at (g/flow-value wide) 0))
+                       (equal flows (i64-vec-from-list '(9223372036854775807 0 9223372036854775807 0)))
+                       (equal (g/flow-source-side wide) '(0 1)))) "signed 64-bit capacities without conservative rejection")
+         (check (let ((wide (ok (g/graph-dinic-max-flow 2 '((0 1 4611686018427387904) (0 1 4611686018427387903)) 0 1))))
+                  (equal 9223372036854775807 (at (g/flow-value wide) 0))) "carry into the largest representable flow")
+         (check (let ((rerouted (ok (g/graph-dinic-max-flow 6 '((0 1 1) (0 2 1) (1 3 1) (1 4 1) (2 3 1) (3 5 1) (4 5 1)) 0 5))))
+                  (and (fx= 2 (at (g/flow-value rerouted) 0))
+                       (equal (g/flow-edge-flows rerouted) (i64-vec-from-list '(1 1 0 1 1 1 1)))))
+           "reverse arc cancels the first blocking flow's middle edge")
+         (check (err (g/graph-dinic-max-flow 2 '((0 1 9223372036854775807) (0 1 1)) 0 1)) "max-flow overflow"))))
+
+;; Reuse one edge object while crossing the million-edge input limit.
+(def- repeated-edges ((n i64) (edge (tuple i64 i64 i64)) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx= n 0) acc (repeated-edges (fx- n 1) edge (cons edge acc))))
+
+;; Reject wrong tags, negative and oversized counts, improper tails, arity errors, and numeric overflow.
+(def- invalid-test () -> bool
+  (and (check (and (err (g/graph-directed -1 nil)) (err (g/graph-directed 200001 nil)) (err (g/graph-directed 1.0 nil))
+                   (err (g/graph-directed "1" nil)) (err (g/graph-directed 18446744073709551617 nil))
+                   (err (g/graph-directed 0 '((0 0 0)))) (err (g/graph-directed 1 (repeated-edges 1000001 (vec 0 0 0) nil)))
+                   (fx= (g/graph-n (ok (g/graph-directed 200000 nil))) 200000)) "graph size and edge limit")
+       (check (and (err (g/graph-directed 1 '((0 0 0) . bad))) (err (g/graph-directed 1 '((0 0 . 1))))
+                   (err (g/graph-directed 1 "edge")) (err (g/graph-directed 1 '(nil)))
+                   (err (g/graph-directed 1 '((0 0)))) (err (g/graph-directed 1 #(#(0 0 0 0))))
+                   (err (g/graph-directed 1 '((0 0 0 0))))) "edge shape errors")
+       (check (and (err (g/graph-directed 3 '((0 -1 1)))) (err (g/graph-directed 3 '((3 1 1))))
+                   (err (g/graph-directed 3 '((1 1.0 1)))) (err (g/graph-directed 3 '((1 999999999999999999999 1))))
+                   (err (g/graph-directed 3 '((1 2 1.0)))) (err (g/graph-directed 3 '((1 2 "1"))))
+                   (err (g/graph-directed 3 '((1 2 1099511627777)))) (err (g/graph-directed 3 '((1 2 -1099511627777)))))
+         "weighted edge values")
+       (check (and (err (g/graph-bipartite-matching 100001 100000 nil)) (err (g/graph-bipartite-matching 0 1 '((0 0))))
+                   (err (g/graph-bipartite-matching 1 1 '((0 0 . 1)))) (err (g/graph-bipartite-matching nil 1 nil))
+                   (fx= 1 (g/matching-size (ok (g/graph-bipartite-matching 1 1 '((0 0) (0 0))))))) "matching input bounds and duplicates")
+       (check (and (err (g/graph-dinic-max-flow 2 nil 0 0)) (err (g/graph-dinic-max-flow 2 nil 0 2))
+                   (err (g/graph-dinic-max-flow 2 nil "0" 1)) (err (g/graph-dinic-max-flow 2 nil 0 nil))
+                   (err (g/graph-dinic-max-flow 2 '((0 1 -1)) 0 1)) (err (g/graph-dinic-max-flow 2 '((0 1 1.0)) 0 1))
+                   (err (g/graph-dinic-max-flow 2 '((0 1 9223372036854775808)) 0 1))) "flow endpoint and capacity limits")))
+
+;; Builds the test chain in ascending vertex order with bounded stack depth.
+(def- chain ((i i64) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx< i 0) acc (chain (fx- i 1) (cons (vec i (fx+ i 1) 1) acc))))
+
+;; Greedy first-layer choices force a single alternating path across all left vertices.
+(def- alternating-chain ((i i64) (acc (list (tuple i64 i64)))) -> (list (tuple i64 i64))
+  (if (fx< i 0) acc (alternating-chain (fx- i 1) (cons (vec i (fx+ i 1)) (cons (vec i i) acc)))))
+
+;; Deep DFS frames, augmentations, predecessor walks, and repeated frontier rounds stay on the heap.
+(def scale ((n i64)) -> bool
+  (let* ((last (fx- n 1)) (es (chain (fx- last 1) nil)) (d (ok (g/graph-directed n es)))
+         (u (ok (g/graph-undirected n es))) (f (ok (g/graph-dinic-max-flow n es 0 last)))
+         (s (ok (g/graph-tarjan-scc d))) (p (ok (g/graph-bellman-ford d 0)))
+         (matching-edges (alternating-chain (fx- last 1) (list (vec last last)))))
+    (and (check (and (fx= (at (g/scc-component-id s) last) last) (fx= (len (g/scc-components s)) n)
+                     (fx= (len (ok (g/graph-topo-sort d))) n)
+                     (fx= (g/mst-weight (ok (g/graph-kruskal-mst u))) last)) "deep structure")
+         (check (and (fx= (at (g/paths-distances p) last) last) (fx= (len (ok (g/graph-reconstruct-path p last))) n)
+                     (fx= (at (g/paths-distances (ok (g/graph-bfs d 0))) last) last)
+                     (fx= (at (g/paths-distances (ok (g/graph-dijkstra d 0))) last) last)) "deep paths")
+         (check (fx= (g/matching-size (ok (g/graph-bipartite-matching n n matching-edges))) n) "deep matching augmentation")
+         (check (and (fx= 1 (at (g/flow-value f) 0)) (equal (g/flow-source-side f) '(0))
+                     (fx= last (i64-vec-sum (g/flow-edge-flows f)))) "deep blocking flow"))))
+
+;; Sums endpoints of any i64-element sequence via Wave-T15 associated type projection.
+(def- (seq-ends-sum c :where (g/Seq c) (= (g/Elem c) i64)) ((xs c)) -> i64
+  (let ((n (g/seq-len xs)))
+    (if (fx= n 0) 0 (fx+ (g/seq-at xs 0) (g/seq-at xs (fx- n 1))))))
+
+;; Reads element 1 of any sequence, returning its projected Elem type.
+(def- (seq-second c :where (g/Seq c)) ((xs c)) -> (g/Elem c)
+  (g/seq-at xs 1))
+
+;; Exercises graph/Seq and Elem across vec, pvec, list, and str.
+(def- seq-trait-test () -> bool
+  (let* (((v (vec i64)) (vec 10 20 30))
+         ((vs (vec str)) (vec "a" "b" "c"))
+         ((pv (pvec i64)) (pvec-push (pvec-push (pvec-push (pvec-empty) 4) 5) 6))
+         ((ls (list i64)) (list 7 8 9))
+         ((empty-l (list i64)) nil))
+    (and (check (and (fx= (g/seq-len v) 3) (fx= (seq-ends-sum v) 40) (fx= (seq-second v) 20)) "Seq vec i64")
+         (check (equal (seq-second vs) "b") "Seq vec str projection")
+         (check (and (fx= (g/seq-len pv) 3) (fx= (seq-ends-sum pv) 10) (fx= (seq-second pv) 5)) "Seq pvec i64")
+         (check (and (fx= (g/seq-len ls) 3) (fx= (seq-ends-sum ls) 16) (fx= (seq-second ls) 8)
+                     (fx= (seq-ends-sum empty-l) 0)) "Seq list i64")
+         (check (and (fx= (g/seq-len "ABC") 3) (fx= (seq-ends-sum "ABC") 132) (fx= (seq-second "ABC") 66))
+                "Seq str"))))
+
+;; Test gates check this marker only after every certificate and rejection has passed.
+(def main () -> str
+  (if (and (empty-and-single) (paths-test) (negative-test) (topology-test) (scc-test) (mst-test)
+           (matching-exhaustive 0) (flow-test) (invalid-test) (seq-trait-test) (scale 10000))
+    "ALL_TESTS_PASSED" "FAILED"))

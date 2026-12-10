@@ -1,0 +1,748 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_cluster_migrate_70b.aln -- Wave 6 8-GPU Live Zero-Downtime
+;;; Mid-Generation KV-Cache Migration, DP=2 x TP=4 1B->70B Speculative Cluster,
+;;; and Dynamic Load-Rebalancing Benchmark on Real 80-Layer Llama-3.3-70B-Instruct.
+;;;
+;;; Suites (--suite pause|pingpong|spec|rebalance|all):
+;;;   pause     -- Live migration pause latency (ms) at S=512,2048,4096,8192 (BF16,
+;;;                FP8, BF16->FP8 wire) vs re-prefill time + zero-impact background
+;;;                migration into busy Replica 1 (B=8 in-flight decode).
+;;;   pingpong  -- 6 real prompts x 256 tokens (1,536 tokens per dtype, BF16 & FP8):
+;;;                uninterrupted single-replica vs 3-hop ping-pong (R0->R1->R0->R1)
+;;;                and single-hop @ token 64, proving 100% bit-exact parity & 0 leaks.
+;;;   spec      -- DP=2 x TP=4 lossless 1B->70B speculative decoding cluster (K=5,
+;;;                all 8 GPUs) across 6 real prompts x 256 tokens (BF16 & FP8):
+;;;                per-replica tok/s, cluster aggregate tok/s, linear scaling %,
+;;;                mean accepted tokens/step, and 100% bit-exact parity vs 70B.
+;;;   rebalance -- Dynamic load-rebalancing demo on real 80L 70B: overload Replica 0
+;;;                with B=16 (plus B=32, B=64, and SLA-capped 2xB=8) while Replica 1
+;;;                is idle, live-migrate half the active mid-generation streams to
+;;;                Replica 1, and measure ITL drop, throughput jump, & 100% parity.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
+(import ml.cluster_migrate_70b :as cm)
+
+;; Unwraps (ok . v) or raises with context label.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" what "]: " (str (cdr r))))))
+
+;; Raises unless cond-ok is true.
+(def- check! ((label str) (cond-ok bool)) -> bool !try
+  (if cond-ok t (error (cat "FAILED [" label "]"))))
+
+;; Parses optional CLI flag value or default.
+(def- arg-or ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-or (cdr args) flag default))))
+
+;; Parses integer in [lo, hi] strictly or raises.
+(def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
+  (let ((n (s/parse-int-strict text)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text)))))
+
+;; Synchronizes all 8 ranks on world communicator pg 0.
+(def- wbar! ((sess rt/RtSession) (seq i64)) -> bool (!io !net !try)
+  (must (cat "wbar " (str seq)) (rt/rt-dist-barrier sess 0 seq))
+  t)
+
+;; World maximum of one i64 across all 8 ranks.
+(def- wmax8! ((sess rt/RtSession) (seq i64) (v i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h (must "wmax8 up" (rt/rt-upload-f32 sess (f32-vec-make 1 (f64 v)))))
+         (_a (must "wmax8 ar" (rt/rt-dist-allreduce-into sess 0 seq "max" h h)))
+         (r (must "wmax8 dl" (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    (int (f32-vec-ref r 0))))
+
+;; Prints a line on world rank 0 only.
+(def- say0 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 0) (print msg) nil)
+  t)
+
+;; Prints a line on world rank 4 only.
+(def- say4 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 4) (print msg) nil)
+  t)
+
+;; Builds a reproducible token list of length n.
+(def- mk-tokens ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (mk-tokens n (fx+ i 1) (cons (fx+ 10 (fxmod (fx* (fx+ i 3) 29) 1000)) acc))))
+
+;; Repeats v n times.
+(def- rep-val ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-val (fx- n 1) v (cons v acc))))
+
+;; Formats an i64 list as space-separated text.
+(def- toks-text ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (toks-text (cdr xs) (cons (str (car xs)) acc))))
+
+;; Drops the 4-int l3-run! header to get the B sampled tokens.
+(def- drop4 ((xs (list i64))) -> (list i64)
+  (cdr (cdr (cdr (cdr xs)))))
+
+;; Polls until sentinel file exists (prevents RPC socket timeouts during long asymmetric runs).
+(def- wait-file! ((path str)) -> bool (!fs-ro !exec)
+  (if (sh/exists-p path)
+    t
+    (progn (sh/exec-cmd (list "/bin/sleep" "0.2") "") (wait-file! path))))
+
+;; Converts a JSON array vector of ints to (list i64).
+(def- vec-to-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-to-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Parses eval JSON list of {name, tokens} objects into (list (pair str (list i64))).
+(def- load-eval-prompts ((path str)) -> (list (pair str (list i64))) (!fs-ro !try)
+  (let ((arr (must "parse eval json" (sj/decode (read-file path)))))
+    (parse-prompt-objs arr 0 (len arr) nil)))
+
+;; Accumulates prompt entries from a parsed JSON vector.
+(def- parse-prompt-objs ((arr any) (i i64) (n i64) (acc (list (pair str (list i64)))))
+  -> (list (pair str (list i64)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((obj (at arr i))
+           (nm (str (sj/jget-str obj "name" (cat "prompt_" (str i)))))
+           (tv (sj/jget-vec obj "tokens" (vec))))
+      (parse-prompt-objs arr (fx+ i 1) n (cons (cons nm (vec-to-ints tv 0 (len tv) nil)) acc)))))
+
+;; Maximum prompt length across prompts.
+(def- max-prompt-len ((ps (list (pair str (list i64)))) (mx i64)) -> i64
+  (if (null ps) mx (let ((n (len (cdr (car ps))))) (max-prompt-len (cdr ps) (if (fx> n mx) n mx)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: Live Migration Pause Latency (S=512..8192) & Zero-Impact Busy Replica
+;; ---------------------------------------------------------------------------
+
+;; Runs n timed live migration pause trials (send + reclaim on R0, recv on R1) for seq-len tokens.
+;; Returns (median-xfer-us median-reclaim-us bytes-per-rank n-blocks).
+(def- pause-trials! ((sess rt/RtSession) (m pd/PdMesh) (s-len i64) (mode str)
+                     (trials i64) (bseq i64) (xacc (list i64)) (racc (list i64)))
+  -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (fx<= trials 0)
+    (list (pd/pd-percentile-i64 xacc 50) (pd/pd-percentile-i64 racc 50) 0 0)
+    (let* ((is-r0 (eq (pd/pdmesh-role m) 'prefill))
+           (lane (pd/pdmesh-lane-pg m))
+           (peer (pd/pdmesh-lane-peer m))
+           (_b (wbar! sess bseq))
+           (res (if is-r0
+                  (let ((sr (must "pause send" (cm/mig-send! sess lane peer 0 s-len 42 mode t))))
+                    (list (nth 0 sr) (nth 1 sr) (nth 2 sr) (nth 3 sr)))
+                  (let ((rr (must "pause recv" (cm/mig-recv! sess lane peer 0 0 "bulk"))))
+                    (list (nth 0 rr) 0 (nth 1 rr) (nth 5 rr)))))
+           (wx (wmax8! sess (fx+ bseq 1) (nth 0 res)))
+           (wr (wmax8! sess (fx+ bseq 2) (nth 1 res))))
+      (if (fx= trials 1)
+        (list (pd/pd-percentile-i64 (cons wx xacc) 50)
+              (pd/pd-percentile-i64 (cons wr racc) 50)
+              (nth 2 res) (nth 3 res))
+        (pause-trials! sess m s-len mode (fx- trials 1) (fx+ bseq 3) (cons wx xacc) (cons wr racc))))))
+
+;; Sweeps S in {512, 2048, 4096, 8192} for one KV dtype, measuring pause ms, reclaim ms, and BW.
+(def- pause-sweep-lens! ((sess rt/RtSession) (m pd/PdMesh) (kv str) (lens (list i64)) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null lens)
+    t
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (s-len (car lens))
+           (r1 (pause-trials! sess m s-len "bulk" 3 bseq nil nil))
+           (xus (nth 0 r1)) (rus (nth 1 r1)) (b (nth 2 r1)) (blks (nth 3 r1)))
+      (say0 rank (cat "MIG_PAUSE_ROW mode=" kv "_native S=" (str s-len) " xfer_us=" (str xus)
+                      " reclaim_us=" (str rus) " total_pause_us=" (str (fx+ xus rus))
+                      " blocks=" (str blks) " bytes_rank=" (str b) " bytes_agg=" (str (fx* 4 b))
+                      " bw_agg_gbps=" (s/fmt-f64-2 (pd/pd-bw-gbps (fx* 4 b) xus))))
+      (if (equal kv "bf16")
+        (let* ((r2 (pause-trials! sess m s-len "bulk_fp8" 3 (fx+ bseq 15) nil nil))
+               (wus (nth 0 r2)) (wrus (nth 1 r2)) (wb (nth 2 r2)) (wblks (nth 3 r2)))
+          (say0 rank (cat "MIG_PAUSE_ROW mode=bf16_wire_fp8 S=" (str s-len) " xfer_us=" (str wus)
+                          " reclaim_us=" (str wrus) " total_pause_us=" (str (fx+ wus wrus))
+                          " blocks=" (str wblks) " bytes_rank=" (str wb) " bytes_agg=" (str (fx* 4 wb))
+                          " bw_agg_gbps=" (s/fmt-f64-2 (pd/pd-bw-gbps (fx* 4 wb) wus)))))
+        nil)
+      (pause-sweep-lens! sess m kv (cdr lens) (fx+ bseq 35)))))
+
+;; Measures live migration pause across S=512..8192 for BF16 & FP8, plus spec=16 re-prefill cost
+;; and zero-impact concurrent migration into busy Replica 1 (B=8 in-flight decode).
+(def- suite-pause! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (dir str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let ((rank (pd/pdmesh-world-rank m))
+        (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+        (tp (pd/pdmesh-tp-pg m)))
+    (say0 rank "=== SUITE 1: LIVE MIGRATION PAUSE (S=512..8192) & ZERO-IMPACT BUSY REPLICA (80L 70B) ===")
+    ;; 1A. BF16 native + BF16->FP8 wire migration pause sweep
+    (must "pause bf16 open" (l3/l3-open-opts! sess tp "full" 1 8320 1 weights "kv=bf16,bi"))
+    (must "pause bf16 reset" (l3/l3-reset! sess 8192 (list 1)))
+    (wbar! sess bseq)
+    (pause-trials! sess m 512 "bulk" 1 (fx+ bseq 1) nil nil)
+    (pause-sweep-lens! sess m "bf16" (list 512 2048 4096 8192) (fx+ bseq 10))
+    (must "pause bf16 close" (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 180))
+    ;; 1B. FP8 native migration pause sweep + real spec=16 re-prefill latency comparison
+    (must "pause fp8 open" (l3/l3-open-opts! sess tp "full" (if is-r0 16 1) 8320 1 weights
+                                             (if is-r0 "kv=fp8,spec=16" "kv=fp8,bi")))
+    (if is-r0
+      (must "pause fp8 r0 reset" (l3/l3-reset! sess 8192 (rep-val 16 1 nil)))
+      (must "pause fp8 r1 reset" (l3/l3-reset! sess 0 (list 1))))
+    (wbar! sess (fx+ bseq 181))
+    (pause-trials! sess m 512 "bulk" 1 (fx+ bseq 182) nil nil)
+    (pause-sweep-lens! sess m "fp8" (list 512 2048 4096 8192) (fx+ bseq 190))
+    ;; Measure real spec=16 re-prefill time at S=512, 2048, 4096, 8192 on Replica 0
+    (if is-r0 (measure-reprefill! sess m (list 512 2048 4096 8192)) nil)
+    (must "pause fp8 close" (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 360))
+    ;; 1C. Zero-impact background migration into busy Replica 1 (B=8 in-flight decode at S=2048)
+    (bench-busy-replica! sess m weights dir (fx+ bseq 370))))
+
+;; Measures real spec=16 chunked re-prefill latency on Replica 0 for each context length in lens.
+(def- measure-reprefill! ((sess rt/RtSession) (m pd/PdMesh) (lens (list i64))) -> bool (!io !net !try)
+  (if (null lens)
+    t
+    (let* ((s-len (car lens))
+           (toks (mk-tokens s-len 0 nil))
+           (pf (must "reprefill" (pd/pd-prefill-chunked! sess (pd/pdmesh-tp-rank m) 16 toks))))
+      (say0 (pd/pdmesh-world-rank m)
+            (cat "REPREFILL_ROW S=" (str s-len) " spec16_prefill_us=" (str (car pf))))
+      (measure-reprefill! sess m (cdr lens)))))
+
+;; Runs n individual B-wide decode steps, returning (step-us-list . token-rows).
+(def- timed-batch-steps! ((sess rt/RtSession) (n i64) (uacc (list i64)) (racc (list (list i64))))
+  -> (pair (list i64) (list (list i64))) (!io !net !try)
+  (if (fx<= n 0)
+    (cons (reverse uacc) (reverse racc))
+    (let* ((t0 (sys-time-ns))
+           (rr (must "timed batch step" (l3/l3-run! sess 1)))
+           (dt (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (timed-batch-steps! sess (fx- n 1) (cons dt uacc) (cons (drop4 rr) racc)))))
+
+;; Collective max of one i64 across this rank's TP=4 pool (pg 1).
+(def- tp4-max! ((sess rt/RtSession) (tp-pg i64) (seq i64) (v i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h (must "tp4-max up" (rt/rt-upload-f32 sess (f32-vec-make 1 (f64 v)))))
+         (_a (must "tp4-max ar" (rt/rt-dist-allreduce-into sess tp-pg seq "max" h h)))
+         (r (must "tp4-max dl" (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    (int (f32-vec-ref r 0))))
+
+;; Runs live B=8 decode steps while polling kvx-recv-poll!, then commits into free slot 8.
+(def- busy-decode-overlap! ((sess rt/RtSession) (tp-pg i64) (seq i64) (steps i64) (committed bool)
+                            (uacc (list i64)) (racc (list (list i64))) (unpack-us i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= steps 0)
+    (if committed
+      (list (reverse uacc) (reverse racc) unpack-us)
+      (let* ((cm (must "busy final commit" (cm/mig-recv-commit! sess 8 2))))
+        (list (reverse uacc) (reverse racc) (nth 1 cm))))
+    (let* ((t0 (sys-time-ns))
+           (rr (must "busy overlap step" (l3/l3-run! sess 1)))
+           (dt (fx/ (fx- (sys-time-ns) t0) 1000))
+           (ready (if committed nil (must "busy poll" (pd/kvx-recv-poll! sess))))
+           (do-commit (if committed nil (fx= (tp4-max! sess tp-pg seq (if ready 0 1)) 0))))
+      (if do-commit
+        (let* ((tc0 (sys-time-ns))
+               (cm (must "busy commit slot8" (cm/mig-recv-commit! sess 8 2)))
+               (cus (fx/ (fx- (sys-time-ns) tc0) 1000)))
+          (busy-decode-overlap! sess tp-pg (fx+ seq 1) (fx- steps 1) t
+                                (cons (fx+ dt cus) uacc) (cons (drop4 rr) racc) (nth 1 cm)))
+        (busy-decode-overlap! sess tp-pg (fx+ seq 1) (fx- steps 1) committed
+                              (cons dt uacc) (cons (drop4 rr) racc) unpack-us)))))
+
+;; Extracts stream column s-idx from rows.
+(def- stream-col ((rows (list (list i64))) (s-idx i64) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (stream-col (cdr rows) s-idx (cons (nth s-idx (car rows)) acc))))
+
+;; Formats all B streams (one per line).
+(def- format-streams ((rows (list (list i64))) (i i64) (b i64) (acc (list str))) -> str
+  (if (fx>= i b)
+    (string-join (reverse acc) "\n")
+    (format-streams rows (fx+ i 1) b (cons (toks-text (stream-col rows i nil) nil) acc))))
+
+;; Proves zero impact on busy Replica 1's 8 in-flight batched requests during live 80L migration.
+(def- bench-busy-replica! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (dir str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (seeds8 (mk-tokens 8 0 nil))
+         (ref-p (sh/path-join dir "busy8-ref.txt"))
+         (live-p (sh/path-join dir "busy8-live.txt")))
+    (must "busy open" (l3/l3-open-opts! sess tp "full" (if is-r0 1 16) 8320 1 weights "kv=fp8,bi"))
+    (if (not is-r0)
+      (progn
+        (must "busy r1 setb 8" (cm/mig-set-batch! sess 8))
+        (must "busy r1 warm reset" (l3/l3-reset! sess 2048 seeds8))
+        (must "busy r1 warm" (l3/l3-run! sess 5))
+        (must "busy r1 ref reset" (l3/l3-reset! sess 2048 seeds8))
+        (let ((iso (timed-batch-steps! sess 24 nil nil)))
+          (if (fx= rank 4)
+            (progn
+              (sh/write-atomic ref-p (format-streams (cdr iso) 0 8 nil) 384)
+              (print (cat "BUSY_REPLICA_ROW mode=isolated_B8 S_mig=0 p50_us="
+                          (str (pd/pd-percentile-i64 (car iso) 50))
+                          " p95_us=" (str (pd/pd-percentile-i64 (car iso) 95))
+                          " p99_us=" (str (pd/pd-percentile-i64 (car iso) 99)))))
+            nil))
+        (must "busy r1 live reset" (l3/l3-reset! sess 2048 seeds8)))
+      (must "busy r0 reset" (l3/l3-reset! sess 8192 (list 42))))
+    (wbar! sess bseq)
+    ;; Concurrent live 8K FP8 80L KV migration into busy Replica 1 free slot 8!
+    (if is-r0
+      (must "busy r0 send 8K" (cm/mig-send! sess lane peer 0 8192 42 "bulk" t))
+      (let* ((_ra (must "busy r1 async 8K" (pd/kvx-recv-async! sess lane peer 8192 2)))
+             (ov (busy-decode-overlap! sess tp (fx+ bseq 10) 24 nil nil nil 0)))
+        (if (fx= rank 4)
+          (progn
+            (sh/write-atomic live-p (format-streams (nth 1 ov) 0 8 nil) 384)
+            (let ((bit-ok (equal (read-file ref-p) (read-file live-p))))
+              (check! "busy R1 in-flight B=8 streams differed during 8K live migration!" bit-ok)
+              (print (cat "BUSY_REPLICA_ROW mode=concurrent_mig_8K_into_B8 S_mig=8192 p50_us="
+                          (str (pd/pd-percentile-i64 (nth 0 ov) 50))
+                          " p95_us=" (str (pd/pd-percentile-i64 (nth 0 ov) 95))
+                          " p99_us=" (str (pd/pd-percentile-i64 (nth 0 ov) 99))
+                          " unpack_us=" (str (nth 2 ov)) " inflight_bit_exact=yes"))))
+          nil)))
+    (wbar! sess (fx+ bseq 50))
+    (must "busy close" (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 51))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: 6 Real Prompts x 256 Tokens, 3-Hop Ping-Pong Migration (BF16 & FP8)
+;; ---------------------------------------------------------------------------
+
+;; Writes each local ping-pong segment file so rank 0 can assemble all 256 tokens.
+(def- save-seg-files! ((dir str) (tag str) (rank i64) (first-tok i64) (segs (list any)))
+  -> bool (!io !fs !try)
+  (if (null segs)
+    t
+    (let* ((rec (car segs))
+           (sidx (nth 0 rec))
+           (owner (nth 1 rec))
+           (toks (if (fx= sidx 0) (cons first-tok (nth 2 rec)) (nth 2 rec)))
+           (leader (if (fx= owner 0) 0 4)))
+      (if (fx= rank leader)
+        (sh/write-atomic (sh/path-join dir (cat tag "-seg-" (str sidx) ".txt")) (toks-text toks nil) 384)
+        nil)
+      (save-seg-files! dir tag rank first-tok (cdr segs)))))
+
+;; Reads and joins segment files 0..n-1 into one space-separated token string.
+(def- assemble-seg-files ((dir str) (tag str) (i i64) (n i64) (acc (list str))) -> str (!fs-ro !try)
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (let ((txt (s/trim (read-file (sh/path-join dir (cat tag "-seg-" (str i) ".txt"))))))
+      (assemble-seg-files dir tag (fx+ i 1) n (cons txt acc)))))
+
+;; Runs uninterrupted single-replica B=1,bi golden baselines for prompts indices in idxs.
+(def- run-golden-subset! ((sess rt/RtSession) (rank i64) (leader i64) (base-dir str) (kv str)
+                          (prompts (list (pair str (list i64)))) (idxs (list i64)) (n-gen i64))
+  -> bool (!io !fs !net !try)
+  (if (null idxs)
+    t
+    (let* ((idx (car idxs))
+           (p (nth idx prompts))
+           (nm (car p))
+           (toks (cdr p))
+           (out-p (sh/path-join base-dir (cat "base-" kv "-" (str idx) ".txt")))
+           (pf (must (cat nm " base pf") (pd/pd-prefill-b1! sess toks)))
+           (t0 (sys-time-ns))
+           (dl (must (cat nm " base dec") (pd/pd-decode-steps! sess (fx- n-gen 1))))
+           (dec-ns (fx- (sys-time-ns) t0))
+           (full (cons (cdr pf) (cdr dl)))
+           (tok-s (f64/ (f64 (fx- n-gen 1)) (f64/ (f64 dec-ns) 1000000000.0))))
+      (if (fx= rank leader)
+        (progn
+          (sh/write-atomic out-p (toks-text full nil) 384)
+          (print (cat "PP_BASE kv=" kv " prompt=" nm " plen=" (str (len toks)) " gen=" (str (len full))
+                      " prefill_ms=" (s/fmt-f64-1 (f64/ (f64 (car pf)) 1000.0))
+                      " tok_s=" (s/fmt-f64-2 tok-s))))
+        nil)
+      (run-golden-subset! sess rank leader base-dir kv prompts (cdr idxs) n-gen))))
+
+;; Runs 3-hop ping-pong migration (R0 0..63 -> R1 64..127 -> R0 128..191 -> R1 192..255) on all prompts.
+(def- pingpong-prompt-loop! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (base-dir str) (kv str)
+                             (prompts (list (pair str (list i64)))) (idx i64) (n-gen i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= idx (len prompts))
+    t
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+           (p (nth idx prompts))
+           (nm (car p))
+           (toks (cdr p))
+           (q (fx/ n-gen 4))
+           (segs (list (fx- q 1) q q (fx- n-gen (fx* 3 q))))
+           (tag (cat "pp-" kv "-" (str idx)))
+           (pf-ok (sh/path-join dir (cat tag "-pf.ok")))
+           ;; Prefill on Replica 0 while Replica 1 waits on sentinel file (zero RPC timeout on 8K prompts).
+           (first-tok
+             (if is-r0
+               (let ((pf (must (cat nm " 3hop pf") (pd/pd-prefill-b1! sess toks))))
+                 (if (fx= rank 0) (sh/write-atomic pf-ok "ok\n" 384) nil)
+                 (cdr pf))
+               (progn (wait-file! pf-ok) 0)))
+           (pp (must (cat nm " 3hop") (cm/mig-pingpong-decode! sess m (len toks) first-tok segs "bulk" t bseq)))
+           (hops (nth 2 pp))
+           (mi (must (cat nm " mi") (cm/mig-info! sess))))
+      (save-seg-files! dir tag rank (nth 0 pp) (nth 1 pp))
+      (check! (cat nm ": active KV pages != 0 after 3-hop reclaim") (fx= (nth 3 mi) 0))
+      (wbar! sess (fx+ bseq 20))
+      (if (fx= rank 0)
+        (let* ((ref-s (s/trim (read-file (sh/path-join base-dir (cat "base-" kv "-" (str idx) ".txt")))))
+               (mig-s (assemble-seg-files dir tag 0 4 nil))
+               (h0 (nth 0 hops)) (h1 (nth 1 hops)) (h2 (nth 2 hops)))
+          (check! (cat "3-HOP BIT-EXACT FAIL [" kv " " nm "]") (equal ref-s mig-s))
+          (print (cat "PP_3HOP_ROW kv=" kv " prompt=" nm " plen=" (str (len toks)) " gen=" (str n-gen)
+                      " hop1_us=" (str (nth 2 h0)) " hop2_us=" (str (nth 2 h1)) " hop3_us=" (str (nth 2 h2))
+                      " hop1_reclaim_us=" (str (nth 3 h0)) " hop1_bytes_agg=" (str (fx* 4 (nth 4 h0)))
+                      " r0_reclaimed_pages=" (str (nth 2 mi)) " active_pages=0 bit_exact=yes")))
+        nil)
+      (wbar! sess (fx+ bseq 21))
+      (pingpong-prompt-loop! sess m dir base-dir kv prompts (fx+ idx 1) n-gen (fx+ bseq 30)))))
+
+;; Runs Suite 2 (6 real prompts x 256 tokens, BF16 & FP8, golden baseline + 3-hop ping-pong).
+(def- suite-pingpong-dtype! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (dir str) (base-dir str)
+                             (kv str) (prompts (list (pair str (list i64)))) (n-gen i64) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (cap (fx+ (max-prompt-len prompts 64) (fx+ n-gen 32)))
+         (d0-p (sh/path-join dir (cat "g0-done-" kv ".ok")))
+         (d1-p (sh/path-join dir (cat "g1-done-" kv ".ok"))))
+    (say0 rank (cat "=== SUITE 2: 3-HOP PING-PONG MIGRATION (kv=" kv ", 6 prompts x " (str n-gen) " tok) ==="))
+    (must (cat "pp open " kv) (l3/l3-open-opts! sess tp "full" 1 cap 1 weights (cat "kv=" kv ",bi")))
+    (wbar! sess bseq)
+    ;; Compute uninterrupted golden baselines in parallel across R0 (prompts 0..4) & R1 (prompt 5 = 8K)!
+    (if (not (sh/exists-p (sh/path-join base-dir (cat "base-" kv "-5.txt"))))
+      (progn
+        (if is-r0
+          (progn
+            (run-golden-subset! sess rank 0 base-dir kv prompts (list 0 1 2 3 4) n-gen)
+            (if (fx= rank 0) (sh/write-atomic d0-p "ok\n" 384) nil)
+            (wait-file! d1-p))
+          (progn
+            (run-golden-subset! sess rank 4 base-dir kv prompts (list 5) n-gen)
+            (if (fx= rank 4) (sh/write-atomic d1-p "ok\n" 384) nil)
+            (wait-file! d0-p)))
+        (wbar! sess (fx+ bseq 1)))
+      (say0 rank (cat "  [reusing cached uninterrupted golden baseline for kv=" kv "]")))
+    ;; Run live 3-hop ping-pong (R0 0..63 -> R1 64..127 -> R0 128..191 -> R1 192..255) on all 6 prompts!
+    (pingpong-prompt-loop! sess m dir base-dir kv prompts 0 n-gen (fx+ bseq 10))
+    ;; Also run dedicated single-hop @ token 64 (R0 0..63 -> R1 64..255) on coding prompt!
+    (let* ((p2 (nth 2 prompts))
+           (tag1 (cat "pp1-" kv "-code"))
+           (pp1 (must "1hop code" (cm/mig-pingpong-run! sess m (cdr p2) (list 63 (fx- n-gen 64)) "bulk" t (fx+ bseq 300))))
+           (mi1 (must "1hop mi" (cm/mig-info! sess))))
+      (save-seg-files! dir tag1 rank (nth 0 pp1) (nth 1 pp1))
+      (check! "1hop active pages != 0" (fx= (nth 3 mi1) 0))
+      (wbar! sess (fx+ bseq 320))
+      (if (fx= rank 0)
+        (let ((ref-s (s/trim (read-file (sh/path-join base-dir (cat "base-" kv "-2.txt")))))
+              (mig-s (assemble-seg-files dir tag1 0 2 nil)))
+          (check! (cat "1-HOP BIT-EXACT FAIL [" kv " code_algo]") (equal ref-s mig-s))
+          (print (cat "PP_1HOP_ROW kv=" kv " prompt=" (car p2) " gen=" (str n-gen)
+                      " hop1_us=" (str (nth 2 (nth 0 (nth 2 pp1)))) " active_pages=0 bit_exact=yes")))
+        nil))
+    (must (cat "pp close " kv) (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 330))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: DP=2 x TP=4 Lossless 1B -> 70B Speculative Decoding Cluster (K=5)
+;; ---------------------------------------------------------------------------
+
+;; Runs simultaneous DP=2 x TP=4 (and single-replica baseline) 1B->70B speculative decoding.
+;; Returns (tot-toks tot-r0-ns tot-r1-ns tot-wall-ns tot-rounds tot-acc tot-single-ns).
+(def- spec-prompt-loop! ((sess rt/RtSession) (m pd/PdMesh) (draft any) (dir str) (base-dir str) (kv str)
+                         (prompts (list (pair str (list i64)))) (idx i64) (n-gen i64) (bseq i64)
+                         (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= idx (len prompts))
+    acc
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+           (p (nth idx prompts))
+           (nm (car p))
+           (toks (cdr p))
+           (ref-p (sh/path-join base-dir (cat "base-" kv "-" (str idx) ".txt")))
+           (has-ref (sh/exists-p ref-p))
+           ;; 1. Single-replica TP=4 speculative baseline (Replica 0 alone; sentinel file avoids RPC timeout on 8K).
+           (_b0 (wbar! sess bseq))
+           (s-ok (sh/path-join dir (cat "sp-sin-" kv "-" (str idx) ".ok")))
+           (s-ns (if is-r0
+                   (let ((r (nth 4 (must (cat nm " spec single") (cm/dp2-spec-generate! sess m 5 draft toks n-gen)))))
+                     (if (fx= rank 0) (sh/write-atomic s-ok "ok\n" 384) nil)
+                     r)
+                   (progn (wait-file! s-ok) 0)))
+           (single-us (wmax8! sess (fx+ bseq 1) (fx/ s-ns 1000)))
+           ;; 2. Simultaneous DP=2 x TP=4 speculative decoding across ALL 8 GPUs!
+           (_b1 (wbar! sess (fx+ bseq 2)))
+           (g (must (cat nm " spec dp2") (cm/dp2-spec-generate! sess m 5 draft toks n-gen)))
+           (gen-toks (nth 0 g))
+           (rounds (nth 1 g))
+           (n-acc (nth 2 g))
+           (dec-us (fx/ (nth 4 g) 1000))
+           (worst-us (wmax8! sess (fx+ bseq 3) dec-us))
+           (r0-us (wmax8! sess (fx+ bseq 4) (if is-r0 dec-us 0)))
+           (r1-us (wmax8! sess (fx+ bseq 5) (if (not is-r0) dec-us 0)))
+           (gen-cnt (fx- (len gen-toks) 1))
+           (r0-ts (f64/ (f64 gen-cnt) (f64/ (f64 r0-us) 1000000.0)))
+           (r1-ts (f64/ (f64 gen-cnt) (f64/ (f64 r1-us) 1000000.0)))
+           (agg-ts (f64/ (f64 (fx* 2 gen-cnt)) (f64/ (f64 worst-us) 1000000.0)))
+           (sin-ts (f64/ (f64 gen-cnt) (f64/ (f64 single-us) 1000000.0)))
+           (scale-pct (cm/mig-linear-scale-pct sin-ts agg-ts))
+           (tpr (f64/ (f64 gen-cnt) (f64 (if (fx> rounds 0) rounds 1))))
+           (alpha (f64/ (f64 n-acc) (f64 (if (fx> rounds 0) (fx* rounds 5) 1)))))
+      ;; Verify 100.0% bit-exact greedy parity on BOTH Replica 0 (rank 0) and Replica 1 (rank 4)!
+      (if (and has-ref (or (fx= rank 0) (fx= rank 4)))
+        (let ((rf (s/trim (read-file ref-p)))
+              (gt (toks-text gen-toks nil)))
+          (check! (cat "SPEC BIT-EXACT FAIL [" kv " " nm " rank=" (str rank) "]") (equal rf gt)))
+        nil)
+      (say0 rank (cat "DP2_SPEC_ROW kv=" kv " prompt=" nm " plen=" (str (len toks)) " gen=" (str (len gen-toks))
+                      " rounds=" (str rounds) " alpha=" (s/fmt-f64-2 alpha)
+                      " tok_per_step=" (s/fmt-f64-2 tpr)
+                      " single_tp4_tok_s=" (s/fmt-f64-2 sin-ts)
+                      " r0_tok_s=" (s/fmt-f64-2 r0-ts) " r1_tok_s=" (s/fmt-f64-2 r1-ts)
+                      " agg_tok_s=" (s/fmt-f64-2 agg-ts) " linear_scale_pct=" (s/fmt-f64-2 scale-pct)
+                      " bit_exact=" (if has-ref "yes" "skipped")))
+      (spec-prompt-loop! sess m draft dir base-dir kv prompts (fx+ idx 1) n-gen (fx+ bseq 10)
+                         (list (fx+ (nth 0 acc) gen-cnt)
+                               (fx+ (nth 1 acc) r0-us)
+                               (fx+ (nth 2 acc) r1-us)
+                               (fx+ (nth 3 acc) worst-us)
+                               (fx+ (nth 4 acc) rounds)
+                               (fx+ (nth 5 acc) n-acc)
+                               (fx+ (nth 6 acc) single-us))))))
+
+;; Runs Suite 3 for one KV dtype (bf16 or fp8) across all 6 real prompts.
+(def- suite-spec-dtype! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (draft-dir str)
+                         (dir str) (base-dir str) (kv str) (prompts (list (pair str (list i64))))
+                         (n-gen i64) (bseq i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (cap (fx+ (max-prompt-len prompts 64) (fx+ n-gen 32))))
+    (say0 rank (cat "=== SUITE 3: DP=2 x TP=4 1B->70B SPECULATIVE CLUSTER (K=5, kv=" kv ", 8x A100) ==="))
+    (let* ((draft (must (cat "spec open " kv) (cm/dp2-spec-open! sess m 5 cap weights draft-dir kv 'w4)))
+           (_b0 (wbar! sess bseq))
+           ;; Warmup both replicas simultaneously on prompt 0 (16 tokens)
+           (_w (must "spec warm" (cm/dp2-spec-generate! sess m 5 draft (cdr (car prompts)) 16)))
+           (tot (spec-prompt-loop! sess m draft dir base-dir kv prompts 0 n-gen (fx+ bseq 5)
+                                   (list 0 0 0 0 0 0 0)))
+           (gt (nth 0 tot)) (r0u (nth 1 tot)) (r1u (nth 2 tot)) (wu (nth 3 tot))
+           (rds (nth 4 tot)) (nac (nth 5 tot)) (su (nth 6 tot))
+           (r0-ts (f64/ (f64 gt) (f64/ (f64 r0u) 1000000.0)))
+           (r1-ts (f64/ (f64 gt) (f64/ (f64 r1u) 1000000.0)))
+           (agg-ts (f64/ (f64 (fx* 2 gt)) (f64/ (f64 wu) 1000000.0)))
+           (sin-ts (f64/ (f64 gt) (f64/ (f64 su) 1000000.0))))
+      (say0 rank (cat "DP2_SPEC_SUMMARY kv=" kv " k=5 prompts=" (str (len prompts))
+                      " gen_per_replica=" (str gt) " rounds=" (str rds)
+                      " alpha=" (s/fmt-f64-2 (f64/ (f64 nac) (f64 (if (fx> rds 0) (fx* rds 5) 1))))
+                      " tok_per_step=" (s/fmt-f64-2 (f64/ (f64 gt) (f64 (if (fx> rds 0) rds 1))))
+                      " single_tp4_tok_s=" (s/fmt-f64-2 sin-ts)
+                      " r0_tok_s=" (s/fmt-f64-2 r0-ts) " r1_tok_s=" (s/fmt-f64-2 r1-ts)
+                      " agg_tok_s=" (s/fmt-f64-2 agg-ts)
+                      " linear_scale_pct=" (s/fmt-f64-2 (cm/mig-linear-scale-pct sin-ts agg-ts))))
+      (must (cat "spec close " kv) (cm/dp2-spec-close! sess m draft))
+      (wbar! sess (fx+ bseq 100)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: Dynamic Load-Rebalancing Demo on Real 80-Layer 70B
+;; ---------------------------------------------------------------------------
+
+;; Returns the last row of a list of batched token rows.
+(def- last-row ((rows (list (list i64)))) -> (list i64)
+  (if (null (cdr rows)) (car rows) (last-row (cdr rows))))
+
+;; Slices columns [start .. start+cnt) from each row of rows.
+(def- take-cols ((rows (list (list i64))) (start i64) (cnt i64)) -> (list (list i64))
+  (if (null rows) nil (cons (slice-i64 (car rows) start cnt nil) (take-cols (cdr rows) start cnt))))
+
+;; Slices cnt elements starting at start from xs.
+(def- slice-i64 ((xs (list i64)) (start i64) (cnt i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((or (null xs) (fx<= cnt 0)) (reverse acc))
+    ((fx> start 0) (slice-i64 (cdr xs) (fx- start 1) cnt acc))
+    (t (slice-i64 (cdr xs) 0 (fx- cnt 1) (cons (car xs) acc)))))
+
+;; Joins matching pre- and post-rebalance stream lines.
+(def- join-halves ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (or (null a) (null b)) (reverse acc) (join-halves (cdr a) (cdr b) (cons (cat (car a) " " (car b)) acc))))
+
+;; Runs one real 80L 70B dynamic load-rebalance point: B_total -> B_half + B_half mid-generation.
+;; Proves 100% bit-exact output on all B_total streams and measures ITL drop & throughput jump.
+(def- rebalance-point! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (dir str)
+                        (kv str) (b-tot i64) (ctx i64) (n-pre i64) (n-post i64)
+                        (check-parity bool) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (b-half (fx/ b-tot 2))
+         (cap (fx+ ctx (fx+ n-pre (fx+ n-post 32))))
+         (seeds (mk-tokens b-tot 0 nil))
+         (tag (cat "rb-" kv "-b" (str b-tot) "-s" (str ctx)))
+         (ref-p (sh/path-join dir (cat tag "-ref.txt")))
+         (r0-p  (sh/path-join dir (cat tag "-r0.txt")))
+         (r1-p  (sh/path-join dir (cat tag "-r1.txt"))))
+    (must (cat tag " open") (l3/l3-open-opts! sess tp "full" b-tot cap 1 weights (cat "kv=" kv ",bi")))
+    ;; Warmup B_tot on Replica 0
+    (if is-r0
+      (progn
+        (must (cat tag " warm reset") (l3/l3-reset! sess ctx seeds))
+        (must (cat tag " warm run") (l3/l3-run! sess 3)))
+      nil)
+    (wbar! sess bseq)
+    ;; Optional uninterrupted golden reference on Replica 0 (n-pre + n-post steps)
+    (if (and check-parity is-r0)
+      (progn
+        (must (cat tag " ref reset") (l3/l3-reset! sess ctx seeds))
+        (let ((ref-r (timed-batch-steps! sess (fx+ n-pre n-post) nil nil)))
+          (if (fx= rank 0) (sh/write-atomic ref-p (format-streams (cdr ref-r) 0 b-tot nil) 384) nil)))
+      nil)
+    (wbar! sess (fx+ bseq 1))
+    ;; Phase 1 (Before rebalance): Replica 0 serves all B_tot requests; Replica 1 is idle (B=0).
+    (let* ((pre-r (if is-r0
+                    (progn
+                      (must (cat tag " live reset") (l3/l3-reset! sess ctx seeds))
+                      (timed-batch-steps! sess n-pre nil nil))
+                    (cons nil nil)))
+           (before-itl-us (wmax8! sess (fx+ bseq 2) (if is-r0 (pd/pd-percentile-i64 (car pre-r) 50) 0)))
+           (mid-toks (if is-r0 (last-row (cdr pre-r)) seeds))
+           ;; Live mid-generation rebalance: migrate tail B_half streams R0 -> R1 + reclaim + SET_BATCH!
+           (rb (must (cat tag " split") (cm/mig-rebalance-split! sess m b-tot b-half (fx+ ctx n-pre) mid-toks "bulk" (fx+ bseq 4))))
+           ;; Phase 2 (After rebalance): BOTH replicas decode B_half simultaneously!
+           (post-r (timed-batch-steps! sess n-post nil nil))
+           (after-r0-us (wmax8! sess (fx+ bseq 10) (if is-r0 (pd/pd-percentile-i64 (car post-r) 50) 0)))
+           (after-r1-us (wmax8! sess (fx+ bseq 11) (if (not is-r0) (pd/pd-percentile-i64 (car post-r) 50) 0)))
+           (after-itl-us (if (fx>= after-r0-us after-r1-us) after-r0-us after-r1-us))
+           (mi (must (cat tag " mi") (cm/mig-info! sess)))
+           (before-tps (f64/ (f64 b-tot) (f64/ (f64 before-itl-us) 1000000.0)))
+           (after-tps  (f64/ (f64 b-tot) (f64/ (f64 after-itl-us) 1000000.0)))
+           (itl-drop   (cm/mig-itl-speedup before-itl-us after-itl-us)))
+      (if (and check-parity (fx= rank 0))
+        (sh/write-atomic r0-p (format-streams (append (take-cols (cdr pre-r) 0 b-half) (cdr post-r)) 0 b-half nil) 384)
+        nil)
+      (if (and check-parity (fx= rank 4))
+        (sh/write-atomic r1-p (format-streams (cdr post-r) 0 b-half nil) 384)
+        nil)
+      (if is-r0 (check! (cat tag ": r0 leaked KV pages") (fx= (nth 3 mi) 0)) nil)
+      (wbar! sess (fx+ bseq 12))
+      (if (fx= rank 0)
+        (let ((bit-ok
+                (if check-parity
+                  (let* ((ref-ls (s/split-lines (read-file ref-p)))
+                         (r0-ls  (s/split-lines (read-file r0-p)))
+                         (r1-po  (s/split-lines (read-file r1-p)))
+                         (r1-pr  (s/split-lines (format-streams (take-cols (cdr pre-r) b-half b-half) 0 b-half nil)))
+                         (got-ls (append r0-ls (join-halves r1-pr r1-po nil))))
+                    (check! (cat "REBALANCE BIT-EXACT FAIL [" tag "]") (equal ref-ls got-ls))
+                    t)
+                  nil)))
+          (print (cat "REBALANCE_ROW kv=" kv " B_tot=" (str b-tot) " split=" (str b-half) "+" (str b-half)
+                      " S=" (str ctx) " before_itl_us=" (str before-itl-us)
+                      " after_itl_us=" (str after-itl-us) " itl_drop_x=" (s/fmt-f64-2 itl-drop)
+                      " before_tok_s=" (s/fmt-f64-2 before-tps) " after_tok_s=" (s/fmt-f64-2 after-tps)
+                      " mig_xfer_us=" (str (nth 0 rb)) " reclaim_us=" (str (nth 1 rb))
+                      " graph_switch_us=" (str (nth 2 rb)) " mig_bytes_agg=" (str (fx* 4 (nth 3 rb)))
+                      " reclaimed_pages=" (str (nth 2 mi))
+                      " bit_exact=" (if check-parity (if bit-ok "yes" "NO") "n/a"))))
+        nil))
+    (must (cat tag " close") (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 15))))
+
+;; Runs Suite 4: Dynamic load-rebalancing demos on real 80L 70B.
+(def- suite-rebalance! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (dir str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (say0 (pd/pdmesh-world-rank m) "=== SUITE 4: DYNAMIC LOAD-REBALANCING DEMO (80L 70B, 8x A100) ===")
+  ;; 1. B=16 -> B=8 + B=8 (FP8 & BF16, S=512 & S=2048) with 100% bit-exact 16/16 stream proof!
+  (rebalance-point! sess m weights dir "fp8"  16 512  32 32 t bseq)
+  (rebalance-point! sess m weights dir "fp8"  16 2048 32 32 t (fx+ bseq 30))
+  (rebalance-point! sess m weights dir "bf16" 16 2048 32 32 t (fx+ bseq 60))
+  ;; 2. High-load B=32 -> 16+16 and B=64 -> 32+32 (FP8 S=2048 & S=4096) for max ITL drop!
+  (rebalance-point! sess m weights dir "fp8"  32 2048 16 16 t (fx+ bseq 90))
+  (rebalance-point! sess m weights dir "fp8"  64 2048 16 16 nil (fx+ bseq 120))
+  (rebalance-point! sess m weights dir "fp8"  64 4096 16 16 nil (fx+ bseq 150)))
+
+;; ---------------------------------------------------------------------------
+;; Worker & 8-Rank Process Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs selected benchmark suites on one GPU rank (0..7).
+(def- worker! ((rt-bin str) (rank i64) (port i64) (dir str) (base-dir str) (weights str)
+               (draft-dir str) (eval-json str) (suite str) (n-gen i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device rt-bin "cuda" rank)))
+         (m (must "pd-mesh-init" (pd/pd-mesh-init! sess rank "127.0.0.1" port
+                                                   (cat "bench-cm-" (str port)) 300000)))
+         (_ipc (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+         (prompts (if (equal eval-json "") nil (load-eval-prompts eval-json))))
+    (if (or (equal suite "pause") (equal suite "all"))
+      (suite-pause! sess m weights dir 100)
+      nil)
+    (if (or (equal suite "pingpong") (equal suite "all"))
+      (progn
+        (suite-pingpong-dtype! sess m weights dir base-dir "bf16" prompts n-gen 1000)
+        (suite-pingpong-dtype! sess m weights dir base-dir "fp8"  prompts n-gen 2000))
+      nil)
+    (if (or (equal suite "spec") (equal suite "all"))
+      (progn
+        (suite-spec-dtype! sess m weights draft-dir dir base-dir "bf16" prompts n-gen 3000)
+        (suite-spec-dtype! sess m weights draft-dir dir base-dir "fp8"  prompts n-gen 4000))
+      nil)
+    (if (or (equal suite "rebalance") (equal suite "all"))
+      (suite-rebalance! sess m weights dir 5000)
+      nil)
+    (must "pd-mesh-destroy" (pd/pd-mesh-destroy! sess m))
+    (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
+
+;; Spawns 8 rank worker processes on GPUs 0..7.
+(def- spawn-all! ((exe str) (args (list str)) (port i64) (dir str) (base-dir str) (r i64) (acc (list i64)))
+  -> (list i64) !exec
+  (if (fx= r 8)
+    (reverse acc)
+    (let ((p (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str r)
+                                       "--port" (str port) "--dir" dir "--base-dir" base-dir) args))))
+      (spawn-all! exe args port dir base-dir (fx+ r 1) (cons p acc)))))
+
+;; Relays child stdout lines until exit and returns exit status.
+(def- relay! ((proc i64)) -> i64 (!io !exec)
+  (let ((ln (proc-read-line proc)))
+    (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
+
+;; Waits for all 8 rank processes.
+(def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps)
+    (not failed)
+    (let ((st (relay! (car ps))))
+      (wait-all! (cdr ps) (or failed (not (fx= st 0)))))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (arg-or args "--rt" "build/alien-ml-rt"))
+         (weights (arg-or args "--weights" ""))
+         (draft-dir (arg-or args "--draft" ""))
+         (eval-json (arg-or args "--eval-json" ""))
+         (suite (arg-or args "--suite" "all"))
+         (rank (req-int "rank" (arg-or args "--rank" "-1") -1 7))
+         (port (req-int "port" (arg-or args "--port" (str (fx+ 28000 (fxmod (sys-time-ns) 16000)))) 1024 65535))
+         (n-gen (req-int "gen-tokens" (arg-or args "--gen-tokens" "256") 16 1024))
+         (dir (arg-or args "--dir" ""))
+         (base-dir (arg-or args "--base-dir" "")))
+    (if (fx>= rank 0)
+      (worker! rt-bin rank port dir base-dir weights draft-dir eval-json suite n-gen)
+      (let* ((tmp (cat "/tmp/bench-cm-70b-" (str (fxand (sys-time-ns) 1073741823))))
+             (bdir (if (equal base-dir "") (sh/path-join tmp "golden") base-dir))
+             (_mk1 (sh/mkdir-p tmp))
+             (_mk2 (sh/mkdir-p bdir))
+             (ws (spawn-all! (car (sys-argv)) args port tmp bdir 0 nil))
+             (ok (wait-all! ws nil)))
+        (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")
+        (if ok
+          (progn (print "BENCH_CLUSTER_MIGRATE_70B_PASS") 0)
+          (error "one or more 8-GPU benchmark ranks failed"))))))
+
+;; Direct alien-run entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

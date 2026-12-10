@@ -1,0 +1,946 @@
+;;; xa_lean_t21c.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-lean.
+;;; Parses and normalizes linear length expressions in vector signatures, emits anchored linear
+;;; requires/ensures facts (failing closed with C10 on unmodelled float-lane anchors or self-anchor
+;;; divisibility), supplies the Lean 4 prelude definitions and 0-sorry length lemmas for aVecAppend,
+;;; aVecPush, aVecSub, aVecTake, aVecDrop and aVecTail, and lowers them through proof-carrying
+;;; checked operations discharged by Lean omega.
+
+;;; ============================================================================
+;;; Section 1: Linear length grammar, canonical form, budgets and diagnostics
+;;; ============================================================================
+
+;; Surface parse node cap per linear length expression (Wave-T21 Section 4.2).
+(def xal-t21c-max-nodes () -> i64 32)
+
+;; Surface parse nesting depth cap per linear length expression.
+(def xal-t21c-max-depth () -> i64 8)
+
+;; Distinct length variable cap per linear length expression.
+(def xal-t21c-max-vars () -> i64 8)
+
+;; Surface literal and final canonical coefficient bound ([-1048576, 1048576]).
+(def xal-t21c-max-lit () -> i64 1048576)
+
+;; Intermediate exact arithmetic work bound ([-2^30, 2^30]).
+(def xal-t21c-max-work () -> i64 1073741824)
+
+;; True when a type-position length expression is a compound list rather than an atom.
+(def xal-t21c-lin-shape-p ((x any)) -> bool
+  (and (pairp x) (xal-proper-list-p x) (symbolp (car x)) (not (null (car x))) (not (eq (car x) t))))
+
+;; True when a compound form is headed by a boolean predicate rather than a linear length operator.
+(def xal-t21c-pred-head-p ((p0 any)) -> bool
+  (if (not (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))))
+    nil
+    (let ((s (string-downcase (str (car p0)))))
+      (or (equal s "=") (equal s "<") (equal s ">") (equal s "<=") (equal s ">=")
+          (equal s "fx=") (equal s "fx<") (equal s "fx>") (equal s "fx<=") (equal s "fx>=")
+          (equal s "and") (equal s "or") (equal s "not") (equal s "eq") (equal s "equal")
+          (equal s "null") (equal s "pairp") (equal s "vecp") (equal s "mapp")))))
+
+;; Build a C10 fail-closed diagnostic for an unmodelled linear-length obligation.
+(def xal-t21c-c10 ((ctx str) (reason str)) -> (pair bool any)
+  (cons nil (cat "Unmodelled length obligation in " ctx ": " reason)))
+
+;; Test whether an exact integer lies within [-lim, lim].
+(def- xal-t21c-in-bound-p ((v any) (lim i64)) -> bool
+  (and (>= v (- 0 lim)) (<= v lim)))
+
+;; Byte-wise < comparison for canonical variable ordering in linear length terms.
+(def- xal-t21c-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx> nb na))
+    ((fx>= i nb) nil)
+    (t
+     (let ((ca (byte a i)) (cb (byte b i)))
+       (cond
+         ((fx< ca cb) t)
+         ((fx> ca cb) nil)
+         (t (xal-t21c-str-lt-loop a b (fx+ i 1) na nb)))))))
+
+;; Compare two symbols by lowercased string name.
+(def- xal-t21c-sym-lt-p ((a sym) (b sym)) -> bool
+  (let ((sa (string-downcase (str a)))
+        (sb (string-downcase (str b))))
+    (xal-t21c-str-lt-loop sa sb 0 (len sa) (len sb))))
+
+;; Merge two sorted (sym . coeff) lists with exact addition, checking intermediate bounds.
+(def- xal-t21c-merge-terms ((as any) (bs any) (acc (list any))) -> (pair bool any)
+  (cond
+    ((and (null as) (null bs)) (cons t (reverse acc)))
+    ((null as) (cons t (xal-rev-append acc bs)))
+    ((null bs) (cons t (xal-rev-append acc as)))
+    (t
+     (let* ((a (car as)) (b (car bs)) (va (car a)) (vb (car b)))
+       (cond
+         ((eq va vb)
+          (let ((c (+ (cdr a) (cdr b))))
+            (if (not (xal-t21c-in-bound-p c (xal-t21c-max-work)))
+              (cons nil "budget")
+              (xal-t21c-merge-terms (cdr as) (cdr bs) (if (= c 0) acc (cons (cons va c) acc))))))
+         ((xal-t21c-sym-lt-p va vb)
+          (xal-t21c-merge-terms (cdr as) bs (cons a acc)))
+         (t (xal-t21c-merge-terms as (cdr bs) (cons b acc))))))))
+
+;; Scale every coefficient in a term list by non-negative integer k.
+(def- xal-t21c-scale-terms ((ts any) (k any) (acc (list any))) -> (pair bool any)
+  (cond
+    ((null ts) (cons t (reverse acc)))
+    ((= k 0) (cons t nil))
+    (t
+     (let ((c (* (cdr (car ts)) k)))
+       (if (not (xal-t21c-in-bound-p c (xal-t21c-max-work)))
+         (cons nil "budget")
+         (xal-t21c-scale-terms (cdr ts) k (cons (cons (car (car ts)) c) acc)))))))
+
+;; Negate every coefficient in a term list, checking intermediate bounds.
+(def- xal-t21c-neg-terms ((ts any) (acc (list any))) -> (pair bool any)
+  (if (null ts)
+    (cons t (reverse acc))
+    (let ((c (- 0 (cdr (car ts)))))
+      (if (not (xal-t21c-in-bound-p c (xal-t21c-max-work)))
+        (cons nil "budget")
+        (xal-t21c-neg-terms (cdr ts) (cons (cons (car (car ts)) c) acc))))))
+
+;; Add two canonical linear forms (c0 . terms) within intermediate work and variable caps.
+(def- xal-t21c-lin-add ((l1 any) (l2 any)) -> (pair bool any)
+  (let ((c0 (+ (car l1) (car l2))))
+    (if (not (xal-t21c-in-bound-p c0 (xal-t21c-max-work)))
+      (cons nil "budget")
+      (xal-let-ok ((ts (xal-t21c-merge-terms (cdr l1) (cdr l2) nil)))
+        (if (fx> (xal-proper-list-len ts) (xal-t21c-max-vars))
+          (cons nil "budget")
+          (cons t (cons c0 ts)))))))
+
+;; Subtract canonical linear form l2 from l1.
+(def- xal-t21c-lin-sub ((l1 any) (l2 any)) -> (pair bool any)
+  (let ((c0 (- 0 (car l2))))
+    (if (not (xal-t21c-in-bound-p c0 (xal-t21c-max-work)))
+      (cons nil "budget")
+      (xal-let-ok ((nts (xal-t21c-neg-terms (cdr l2) nil)))
+        (xal-t21c-lin-add l1 (cons c0 nts))))))
+
+;; Scale canonical linear form l by non-negative integer k.
+(def- xal-t21c-lin-scale ((l any) (k any)) -> (pair bool any)
+  (let ((c0 (* (car l) k)))
+    (if (not (xal-t21c-in-bound-p c0 (xal-t21c-max-work)))
+      (cons nil "budget")
+      (xal-let-ok ((ts (xal-t21c-scale-terms (cdr l) k nil)))
+        (cons t (cons c0 ts))))))
+
+;; Check that every final canonical coefficient lies within [-1048576, 1048576].
+(def- xal-t21c-canon-bounds-ok-p ((ts any)) -> bool
+  (cond
+    ((null ts) t)
+    ((not (xal-t21c-in-bound-p (cdr (car ts)) (xal-t21c-max-lit))) nil)
+    (t (xal-t21c-canon-bounds-ok-p (cdr ts)))))
+
+;; Parse + operands and accumulate their canonical sum and AST node count.
+(def- xal-t21c-parse-sum ((args any) (tparams any) (depth i64) (nodes i64) (acc any) (root any)) -> (pair bool any)
+  (if (null args)
+    (cons t (cons acc nodes))
+    (xal-let-ok ((r (xal-t21c-parse-rec (car args) tparams depth nodes root)))
+      (let ((sr (xal-t21c-lin-add acc (car r))))
+        (if (null (car sr))
+          (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+          (xal-t21c-parse-sum (cdr args) tparams depth (cdr r) (cdr sr) root))))))
+
+;; Parse (* a b): at least one operand must be a non-negative integer literal within budget.
+(def- xal-t21c-parse-mul ((a any) (b any) (tparams any) (depth i64) (nodes i64) (root any)) -> (pair bool any)
+  (let ((a-lit (and (numberp a) (not (f64p a))))
+        (b-lit (and (numberp b) (not (f64p b)))))
+    (cond
+      ((and (not a-lit) (not b-lit))
+       (cons nil (cat "Type error: nonlinear length " (format-sexp root)
+                      ": a length may multiply a variable only by a non-negative integer literal")))
+      ((or (and a-lit (< a 0)) (and b-lit (< b 0)))
+       (cons nil (cat "Type error: nonlinear length " (format-sexp root)
+                      ": a length may multiply a variable only by a non-negative integer literal")))
+      ((or (and a-lit (> a (xal-t21c-max-lit))) (and b-lit (> b (xal-t21c-max-lit))))
+       (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget")))
+      (a-lit
+       (xal-let-ok ((r (xal-t21c-parse-rec b tparams depth (fx+ nodes 1) root)))
+         (let ((sr (xal-t21c-lin-scale (car r) a)))
+           (if (null (car sr))
+             (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+             (cons t (cons (cdr sr) (cdr r)))))))
+      (t
+       (xal-let-ok ((r (xal-t21c-parse-rec a tparams depth (fx+ nodes 1) root)))
+         (let ((sr (xal-t21c-lin-scale (car r) b)))
+           (if (null (car sr))
+             (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+             (cons t (cons (cdr sr) (cdr r))))))))))
+
+;; Recursively parse and fold one length expression under node and depth caps.
+(def- xal-t21c-parse-rec ((e any) (tparams any) (depth i64) (nodes i64) (root any)) -> (pair bool any)
+  (let ((n1 (fx+ nodes 1)))
+    (cond
+      ((or (fx> depth (xal-t21c-max-depth)) (fx> n1 (xal-t21c-max-nodes)))
+       (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget")))
+      ((f64p e)
+       (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget")))
+      ((numberp e)
+       (cond
+         ((< e 0) (cons nil (cat "Type error: length " (format-sexp e) " is negative")))
+         ((> e (xal-t21c-max-lit)) (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget")))
+         (t (cons t (cons (cons e nil) n1)))))
+      ((and (symbolp e) (not (null e)) (not (eq e t)) (not (eq e '_)))
+       (if (not (null (member e tparams)))
+         (cons t (cons (cons 0 (list (cons e 1))) n1))
+         (cons nil (cat "Type error: undeclared length parameter " (str e)))))
+      ((not (xal-t21c-lin-shape-p e))
+       (cons nil (cat "Type error: invalid length expression " (format-sexp e))))
+      (t
+       (let* ((op (car e))
+              (args (cdr e))
+              (argc (xal-proper-list-len args))
+              (d1 (fx+ depth 1)))
+         (cond
+           ((eq op '+)
+            (if (or (fx< argc 2) (fx> argc 8))
+              (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+              (xal-t21c-parse-sum args tparams d1 n1 (cons 0 nil) root)))
+           ((eq op '-)
+            (if (not (fx= argc 2))
+              (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+              (xal-let-ok ((r1 (xal-t21c-parse-rec (nth 0 args) tparams d1 n1 root))
+                           (r2 (xal-t21c-parse-rec (nth 1 args) tparams d1 (cdr r1) root)))
+                (let ((sr (xal-t21c-lin-sub (car r1) (car r2))))
+                  (if (null (car sr))
+                    (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+                    (cons t (cons (cdr sr) (cdr r2))))))))
+           ((eq op '*)
+            (if (not (fx= argc 2))
+              (cons nil (cat "Type error: length " (format-sexp root) " exceeds the length budget"))
+              (xal-t21c-parse-mul (nth 0 args) (nth 1 args) tparams d1 n1 root)))
+           (t
+            (cons nil (cat "Type error: " (str op)
+                           " is not a length operator; lengths use +, - and * by an integer literal")))))))))
+
+;; Parse and canonicalize a surface length expression, enforcing final bounds and non-negative constants.
+(def xal-t21c-parse-lin ((expr any) (tparams any)) -> (pair bool any)
+  (xal-let-ok ((r (xal-t21c-parse-rec expr tparams 0 0 expr)))
+    (let* ((lin (car r))
+           (c0 (car lin))
+           (ts (cdr lin)))
+      (cond
+        ((or (not (xal-t21c-in-bound-p c0 (xal-t21c-max-lit)))
+             (not (xal-t21c-canon-bounds-ok-p ts))
+             (fx> (xal-proper-list-len ts) (xal-t21c-max-vars)))
+         (cons nil (cat "Type error: length " (format-sexp expr) " exceeds the length budget")))
+        ((and (null ts) (< c0 0))
+         (cons nil (cat "Type error: length " (format-sexp expr) " is negative")))
+        (t (cons t lin))))))
+
+;; Collect all 0-arity type-parameter symbols from tmap for type-expression validation.
+(def- xal-t21c-tmap-zero-syms ((ks any) (tmap any) (acc (list any))) -> (list any)
+  (if (not (pairp ks))
+    acc
+    (xal-t21c-tmap-zero-syms (cdr ks) tmap
+      (if (xal-tmap-entry-is-zero-p (get tmap (car ks))) (cons (car ks) acc) acc))))
+
+;; True when x is a valid compound linear length slot under tmap (admitted by xal-t12-vlen-slot-ok-p).
+(def xal-t21c-lin-slot-ok-p ((x any) (tmap any)) -> bool
+  (if (not (xal-t21c-lin-shape-p x))
+    nil
+    (let ((tps (if (null tmap) nil (xal-t21c-tmap-zero-syms (map-keys tmap) tmap nil))))
+      (not (null (car (xal-t21c-parse-lin x tps)))))))
+
+;; True when a type expression contains a compound linear vector length anywhere (used to fail closed on let/mv-let).
+(def xal-t21c-type-has-lin-p ((ty any)) -> bool
+  (cond
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    ((let ((p (xal-t12-vec-type-parts ty)))
+       (and (not (null p)) (xal-t21c-lin-shape-p (cdr p))))
+     t)
+    (t (xal-t21c-list-has-lin-p (cdr ty)))))
+
+;; True when any element of a type-argument list contains a compound linear vector length.
+(def- xal-t21c-list-has-lin-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t21c-type-has-lin-p (car xs)) t)
+    (t (xal-t21c-list-has-lin-p (cdr xs)))))
+
+;; True when a length slot is a literal, symbolic variable, or compound linear expression.
+(def xal-t21c-len-slot-k-p ((x any)) -> bool
+  (or (not (null (xal-vec-len-lit-p x))) (xal-t12-len-sym-p x) (xal-t21c-lin-shape-p x)))
+
+;; True when any parameter or return type has a compound length slot.
+(def xal-t21c-sig-has-compound-p ((types any) (rawret any)) -> bool
+  (cond
+    ((pairp types)
+     (let ((p (xal-t12-vec-type-parts (car types))))
+       (if (and (not (null p)) (xal-t21c-lin-shape-p (cdr p)))
+         t
+         (xal-t21c-sig-has-compound-p (cdr types) rawret))))
+    (t
+     (let ((p (xal-t12-vec-type-parts rawret)))
+       (and (not (null p)) (xal-t21c-lin-shape-p (cdr p)))))))
+
+;;; ============================================================================
+;;; Section 2: Anchoring and implicit linear facts in xal-t12-pass
+;;; ============================================================================
+
+;; True when canonical form c0 + sum(ci * vi) is syntactically non-negative.
+(def- xal-t21c-nonneg-syn-p ((lin any)) -> bool
+  (and (>= (car lin) 0) (xal-t21c-coeffs-nonneg-p (cdr lin))))
+
+;; True when every coefficient in a canonical term list is non-negative.
+(def- xal-t21c-coeffs-nonneg-p ((ts any)) -> bool
+  (cond
+    ((null ts) t)
+    ((< (cdr (car ts)) 0) nil)
+    (t (xal-t21c-coeffs-nonneg-p (cdr ts)))))
+
+;; Build a positive Alien arithmetic term for (v . c) with c > 0 using anchor-expr.
+(def- xal-t21c-pos-term-expr ((c any) (aexpr any)) -> any
+  (if (= c 1) aexpr (list '* c aexpr)))
+
+;; Partition canonical terms into positive and negated-negative Alien arithmetic operand lists.
+(def- xal-t21c-split-expr-terms ((ts any) (amap (map any any)) (pos (list any)) (neg (list any))) -> (pair any any)
+  (if (null ts)
+    (cons (reverse pos) (reverse neg))
+    (let* ((v (car (car ts)))
+           (c (cdr (car ts)))
+           (ae (at (get amap v) 2)))
+      (if (> c 0)
+        (xal-t21c-split-expr-terms (cdr ts) amap (cons (xal-t21c-pos-term-expr c ae) pos) neg)
+        (xal-t21c-split-expr-terms (cdr ts) amap pos (cons (xal-t21c-pos-term-expr (- 0 c) ae) neg))))))
+
+;; Fold a non-empty list of Alien terms into binary + expressions.
+(def- xal-t21c-fold-plus ((xs any)) -> any
+  (cond
+    ((null xs) 0)
+    ((null (cdr xs)) (car xs))
+    (t (list '+ (car xs) (xal-t21c-fold-plus (cdr xs))))))
+
+;; Instantiate a canonical linear form over the anchor map as an Alien arithmetic expression.
+(def- xal-t21c-subst-lin ((lin any) (amap (map any any))) -> any
+  (let* ((c0 (car lin))
+         (sp (xal-t21c-split-expr-terms (cdr lin) amap nil nil))
+         (pos0 (car sp))
+         (neg0 (cdr sp))
+         (pos (if (> c0 0) (cons c0 pos0) pos0))
+         (neg (if (< c0 0) (cons (- 0 c0) neg0) neg0)))
+    (cond
+      ((and (null pos) (null neg)) 0)
+      ((null neg) (xal-t21c-fold-plus pos))
+      ((null pos) (list '- 0 (xal-t21c-fold-plus neg)))
+      (t (list '- (xal-t21c-fold-plus pos) (xal-t21c-fold-plus neg))))))
+
+;; True when any nested (non-top-level) position carries a vector length slot (atomic or compound).
+(def- xal-t21c-nested-len-p ((ty any) (top-p bool) (tparams any)) -> bool
+  (cond
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    (t
+     (let ((parts (xal-t12-vec-type-parts ty)))
+       (cond
+         ((and (not (null parts)) (not top-p)
+               (or (not (null (xal-vec-len-lit-p (cdr parts))))
+                   (xal-t21c-lin-shape-p (cdr parts))
+                   (and (symbolp (cdr parts)) (not (null (member (cdr parts) tparams))))))
+          t)
+         ((and (not (null parts)) top-p)
+          (if (equal (car parts) "vec") (xal-t21c-nested-len-p (cadr ty) nil tparams) nil))
+         (t (xal-t21c-nested-len-list (cdr ty) tparams)))))))
+
+;; Scan a type-argument list for nested vector length indices.
+(def- xal-t21c-nested-len-list ((xs any) (tparams any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t21c-nested-len-p (car xs) nil tparams) t)
+    (t (xal-t21c-nested-len-list (cdr xs) tparams))))
+
+;; Check that no parameter or return type carries a nested length index.
+(def- xal-t21c-check-no-nested ((types any) (rawret any) (tparams any)) -> (? str)
+  (cond
+    ((pairp types)
+     (if (xal-t21c-nested-len-p (car types) t tparams)
+       "Type error: a length index is only allowed at the top level of a parameter or return type"
+       (xal-t21c-check-no-nested (cdr types) rawret tparams)))
+    ((xal-t21c-nested-len-p rawret t tparams)
+     "Type error: a length index is only allowed at the top level of a parameter or return type")
+    (t nil)))
+
+;; Parse every parameter's length slot into entries (vec pname fam op lin is-compound).
+(def- xal-t21c-collect-param-lens ((names any) (types any) (tparams any) (acc (list any))) -> (pair bool any)
+  (if (or (not (pairp names)) (not (pairp types)))
+    (cons t (reverse acc))
+    (let* ((ty (car types))
+           (parts (xal-t12-vec-type-parts ty)))
+      (if (null parts)
+        (xal-t21c-collect-param-lens (cdr names) (cdr types) tparams acc)
+        (xal-let-ok ((lin (xal-t21c-parse-lin (cdr parts) tparams)))
+          (let ((fam (car parts))
+                (op (xal-t12-family-lenop (car parts))))
+            (xal-t21c-collect-param-lens (cdr names) (cdr types) tparams
+              (cons (vec (car names) fam op lin (xal-t21c-lin-shape-p (cdr parts))) acc))))))))
+
+;; Collect distinct length variables from all parsed parameter entries and an optional return lin.
+(def- xal-t21c-collect-all-lvs ((pents any) (ret-lin any) (acc (list any))) -> (list any)
+  (cond
+    ((pairp pents)
+     (xal-t21c-collect-all-lvs (cdr pents) ret-lin (xal-t21c-add-term-vars (cdr (at (car pents) 3)) acc)))
+    ((not (null ret-lin)) (xal-t21c-add-term-vars (cdr ret-lin) acc))
+    (t (reverse acc))))
+
+;; Push variable names from a canonical term list onto acc without duplicates.
+(def- xal-t21c-add-term-vars ((ts any) (acc (list any))) -> (list any)
+  (if (null ts)
+    acc
+    (let ((v (car (car ts))))
+      (xal-t21c-add-term-vars (cdr ts) (if (not (null (member v acc))) acc (cons v acc))))))
+
+;; Check whether any collected length variable clashes with an ordinary element/type variable position.
+(def- xal-t21c-check-lv-clashes ((lvs any) (types any) (rawret any)) -> (? str)
+  (cond
+    ((null lvs) nil)
+    ((xal-t21c-lv-elem-clash-p types (car lvs) rawret)
+     (cat "Type error: header parameter " (str (car lvs))
+          " is used as both a length variable and an element type variable"))
+    (t (xal-t21c-check-lv-clashes (cdr lvs) types rawret))))
+
+;; Check whether lv occurs outside top-level length slots in types or rawret.
+(def- xal-t21c-lv-elem-clash-p ((types any) (lv any) (rawret any)) -> bool
+  (cond
+    ((not (pairp types)) (xal-t12-ty-nonlen-mentions-p rawret lv))
+    ((xal-t12-ty-nonlen-mentions-p (car types) lv) t)
+    (t (xal-t21c-lv-elem-clash-p (cdr types) lv rawret))))
+
+;; Count how many parameter length entries mention variable v.
+(def- xal-t21c-count-var-params ((pents any) (v any) (n i64)) -> i64
+  (if (null pents)
+    n
+    (let ((has-v (not (null (assoc v (cdr (at (car pents) 3)))))))
+      (xal-t21c-count-var-params (cdr pents) v (if has-v (fx+ n 1) n)))))
+
+;; Find leftmost atomic parameter (c0=0, terms=((v . 1))) for v, preferring modelled families.
+(def- xal-t21c-find-atomic-anchor ((pents any) (v any) (want-modelled bool)) -> any
+  (if (null pents)
+    nil
+    (let* ((e (car pents))
+           (op (at e 2))
+           (lin (at e 3))
+           (ts (cdr lin))
+           (is-atom (and (= (car lin) 0) (pairp ts) (null (cdr ts))
+                         (eq (car (car ts)) v) (= (cdr (car ts)) 1))))
+      (if (and is-atom (or (not want-modelled) (not (null op))))
+        e
+        (xal-t21c-find-atomic-anchor (cdr pents) v want-modelled)))))
+
+;; Find a unique self-anchor parameter for v: terms=((v . k)) with k >= 1 and v in no other param.
+(def- xal-t21c-find-self-anchor ((pents any) (v any)) -> any
+  (if (not (fx= (xal-t21c-count-var-params pents v 0) 1))
+    nil
+    (xal-t21c-find-self-anchor-loop pents v)))
+
+;; Scan parameter entries for the unique single-variable linear entry mentioning v with k > 0.
+(def- xal-t21c-find-self-anchor-loop ((pents any) (v any)) -> any
+  (if (null pents)
+    nil
+    (let* ((e (car pents))
+           (ts (cdr (at e 3))))
+      (if (and (pairp ts) (null (cdr ts)) (eq (car (car ts)) v) (> (cdr (car ts)) 0))
+        e
+        (xal-t21c-find-self-anchor-loop (cdr pents) v)))))
+
+;; Resolve the anchor for one length variable v, failing closed with C10 when unmodelled.
+(def- xal-t21c-resolve-one-anchor ((v any) (pents any) (ctx str)) -> (pair bool any)
+  (let ((mod-at (xal-t21c-find-atomic-anchor pents v t)))
+    (if (not (null mod-at))
+      (cons t (cons (vec 'atomic (at mod-at 0) (list (at mod-at 2) (at mod-at 0))) nil))
+      (let ((flt-at (xal-t21c-find-atomic-anchor pents v nil)))
+        (if (not (null flt-at))
+          (cons t (cons (vec 'float (at flt-at 0) nil) nil))
+          (let ((sa (xal-t21c-find-self-anchor pents v)))
+            (if (null sa)
+              (xal-t21c-c10 ctx (cat "length variable " (str v) " has no modelled anchor parameter"))
+              (let* ((pname (at sa 0))
+                     (op (at sa 2))
+                     (lin (at sa 3))
+                     (c0 (car lin))
+                     (k (cdr (car (cdr lin)))))
+                (cond
+                  ((> k 1)
+                   (xal-t21c-c10 ctx (cat "self-anchor for " (str v) " requires divisibility by " (str k))))
+                  ((null op)
+                   (xal-t21c-c10 ctx (cat "self-anchor for " (str v) " depends on an unmodelled float lane")))
+                  (t
+                   (let* ((lt (list op pname))
+                          (aexpr (cond ((= c0 0) lt)
+                                       ((> c0 0) (list '- lt c0))
+                                       (t (list '+ lt (- 0 c0)))))
+                          (req (if (> c0 0) (list (list '>= lt c0)) nil)))
+                     (cons t (cons (vec 'self pname aexpr) req)))))))))))))
+
+;; Resolve anchors for all length variables in a signature.
+(def- xal-t21c-build-anchors ((lvs any) (pents any) (ctx str) (amap (map any any)) (reqs (list any))) -> (pair bool any)
+  (if (null lvs)
+    (cons t (cons amap (reverse reqs)))
+    (xal-let-ok ((r (xal-t21c-resolve-one-anchor (car lvs) pents ctx)))
+      (xal-t21c-build-anchors (cdr lvs) pents ctx
+        (put amap (car lvs) (car r))
+        (xal-rev-append (cdr r) reqs)))))
+
+;; Verify no variable in a canonical term list depends on a float-lane anchor.
+(def- xal-t21c-check-no-float-anchor ((ts any) (amap (map any any)) (ctx str)) -> (pair bool any)
+  (if (null ts)
+    (cons t nil)
+    (let* ((v (car (car ts)))
+           (a (get amap v)))
+      (if (or (null a) (eq (at a 0) 'float))
+        (xal-t21c-c10 ctx (cat "length variable " (str v) " depends on an unmodelled float-lane anchor"))
+        (xal-t21c-check-no-float-anchor (cdr ts) amap ctx)))))
+
+;; True when parameter entry e is the atomic or self anchor for its sole variable.
+(def- xal-t21c-is-anchor-param-p ((e any) (amap (map any any))) -> bool
+  (let* ((ts (cdr (at e 3)))
+         (v (if (and (pairp ts) (null (cdr ts))) (car (car ts)) nil))
+         (a (if (null v) nil (get amap v))))
+    (and (not (null a)) (eq (at a 1) (at e 0)))))
+
+;; Emit implicit linear entry preconditions for each parameter length entry.
+(def- xal-t21c-emit-param-facts ((pents any) (amap (map any any)) (ctx str) (acc (list any))) -> (pair bool any)
+  (if (null pents)
+    (cons t (reverse acc))
+    (let* ((e (car pents))
+           (pname (at e 0))
+           (fam (at e 1))
+           (op (at e 2))
+           (lin (at e 3))
+           (is-cmp (at e 4)))
+      (cond
+        ((null op)
+         (if is-cmp
+           (xal-t21c-c10 ctx (cat "compound length on unmodelled float lane " fam))
+           (xal-t21c-emit-param-facts (cdr pents) amap ctx acc)))
+        ((and (null (cdr lin)) (not is-cmp))
+         ;; Plain literal lengths are already handled by xal-vlen-param-facts.
+         (xal-t21c-emit-param-facts (cdr pents) amap ctx acc))
+        (t
+         (xal-let-ok ((_f (xal-t21c-check-no-float-anchor (cdr lin) amap ctx)))
+           (let* ((expr (xal-t21c-subst-lin lin amap))
+                  (acc1 (if (xal-t21c-is-anchor-param-p e amap)
+                          acc
+                          (cons (list '= (list op pname) expr) acc)))
+                  (acc2 (if (or (xal-t21c-nonneg-syn-p lin) (xal-t21c-is-anchor-param-p e amap))
+                          acc1
+                          (cons (list '>= expr 0) acc1))))
+             (xal-t21c-emit-param-facts (cdr pents) amap ctx acc2))))))))
+
+;; Emit implicit return length obligation and any return-only L >= 0 entry guard.
+(def- xal-t21c-emit-ret-facts ((rawret any) (ret-lin any) (amap (map any any)) (ctx str)) -> (pair bool any)
+  (if (null ret-lin)
+    (cons t (cons nil nil))
+    (let* ((parts (xal-t12-vec-type-parts rawret))
+           (fam (car parts))
+           (op (xal-t12-family-lenop fam))
+           (is-cmp (xal-t21c-lin-shape-p (cdr parts))))
+      (cond
+        ((null op)
+         (xal-t21c-c10 ctx (cat "return length on unmodelled float lane " fam)))
+        ((and (null (cdr ret-lin)) (not is-cmp))
+         (cons t (cons nil nil)))
+        (t
+         (xal-let-ok ((_f (xal-t21c-check-no-float-anchor (cdr ret-lin) amap ctx)))
+           (let* ((expr (xal-t21c-subst-lin ret-lin amap))
+                  (req (if (xal-t21c-nonneg-syn-p ret-lin) nil (list (list '>= expr 0))))
+                  (ens (list (list '= (list op 'result) expr))))
+             (cons t (cons req ens)))))))))
+
+;; Whole-signature Pillar C length-fact builder called from xal-t12-pass when a compound length appears.
+(def xal-t21c-vlen-sig-facts ((names any) (types any) (rawret any) (tparams any) (ctx str)) -> (pair bool any)
+  (let ((nest-msg (xal-t21c-check-no-nested types rawret tparams)))
+    (if (not (null nest-msg))
+      (cons nil nest-msg)
+      (xal-let-ok ((pents (xal-t21c-collect-param-lens names types tparams nil))
+                   (ret-lin (let ((rp (xal-t12-vec-type-parts rawret)))
+                              (if (null rp) (cons t nil) (xal-t21c-parse-lin (cdr rp) tparams)))))
+        (let* ((lvs (xal-t21c-collect-all-lvs pents ret-lin nil))
+               (clash (xal-t21c-check-lv-clashes lvs types rawret)))
+          (if (not (null clash))
+            (cons nil clash)
+            (xal-let-ok ((ar (xal-t21c-build-anchors lvs pents ctx (map) nil))
+                         (preqs (xal-t21c-emit-param-facts pents (car ar) ctx nil))
+                         (rres (xal-t21c-emit-ret-facts rawret ret-lin (car ar) ctx)))
+              (cons t (cons (xal-append-fast (cdr ar) (xal-append-fast preqs (car rres)))
+                            (cdr rres))))))))))
+
+;;; ============================================================================
+;;; Section 3: Lean 4 Prelude (aVecAppend, aVecPush, aVecSub + 0-sorry lemmas)
+;;; ============================================================================
+
+;; Emit AVal definitions for vec-append, vec-push, vec-sub, vec-take, vec-drop and vec-tail.
+(def- xal-emit-prelude-t21c-aval () -> str
+  (bytes-concat (list
+    "@[simp] def aVecAppend : AVal -> AVal -> AVal\n"
+    "  | AVal.vec xs, AVal.vec ys => if xs.length + ys.length ≤ 33554432 then AVal.vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | AVal.i64vec xs, AVal.i64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.i64vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | AVal.i32vec xs, AVal.i32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.i32vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | AVal.u8vec xs, AVal.u8vec ys => if xs.length + ys.length ≤ 268435456 then AVal.u8vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | AVal.f32vec xs, AVal.f32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.f32vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | AVal.f64vec xs, AVal.f64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.f64vec (xs ++ ys) else AVal.err \"oob\"\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aVecPush : AVal -> AVal -> AVal\n"
+    "  | AVal.vec xs, x => if xs.length + 1 ≤ 33554432 then AVal.vec (xs ++ [x]) else AVal.err \"oob\"\n"
+    "  | AVal.i64vec xs, AVal.int n =>\n"
+    "    if -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807 then\n"
+    "      if xs.length + 1 ≤ 33554432 then AVal.i64vec (xs ++ [n]) else AVal.err \"oob\"\n"
+    "    else AVal.err \"type\"\n"
+    "  | AVal.i32vec xs, AVal.int n =>\n"
+    "    if -2147483648 ≤ n ∧ n ≤ 2147483647 then\n"
+    "      if xs.length + 1 ≤ 134217724 then AVal.i32vec (xs ++ [n]) else AVal.err \"oob\"\n"
+    "    else AVal.err \"i32-range\"\n"
+    "  | AVal.u8vec xs, AVal.int n =>\n"
+    "    if 0 ≤ n ∧ n ≤ 255 then\n"
+    "      if xs.length + 1 ≤ 268435456 then AVal.u8vec (xs ++ [n]) else AVal.err \"oob\"\n"
+    "    else AVal.err \"u8-range\"\n"
+    "  | AVal.f32vec xs, x =>\n"
+    "    if aIsNum x then\n"
+    "      if xs.length + 1 ≤ 134217724 then AVal.f32vec (xs ++ [aValToF32Bits x]) else AVal.err \"oob\"\n"
+    "    else AVal.err \"type\"\n"
+    "  | AVal.f64vec xs, x =>\n"
+    "    if aIsNum x then\n"
+    "      if xs.length + 1 ≤ 33554432 then AVal.f64vec (xs ++ [aValToF64Bits x]) else AVal.err \"oob\"\n"
+    "    else AVal.err \"type\"\n"
+    "  | _, _ => AVal.err \"type\"\n"
+    "@[simp] def aVecSub : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | AVal.i64vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | AVal.i32vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | AVal.u8vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.u8vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | AVal.f32vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | AVal.f64vec xs, AVal.int lo, AVal.int hi =>\n"
+    "    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err \"oob\"\n"
+    "  | _, _, _ => AVal.err \"type\"\n"
+    "@[simp] def aVecTake (v k : AVal) : AVal := aVecSub v (AVal.int 0) k\n"
+    "@[simp] def aVecDrop (v k : AVal) : AVal := aVecSub v k (aLen v)\n"
+    "@[simp] def aVecTail (v : AVal) : AVal := aVecSub v (AVal.int 1) (aLen v)\n")))
+
+;; Emit proved 0-sorry AVal length lemmas for aVecAppend, aVecPush and aVecSub.
+(def- xal-emit-prelude-t21c-aval-lemmas () -> str
+  (bytes-concat (list
+    "theorem aVecAppend_vec_len (xs ys : List AVal) (h : xs.length + ys.length ≤ 33554432) :\n"
+    "    aLen (aVecAppend (AVal.vec xs) (AVal.vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by\n"
+    "  simp [aVecAppend, h, aLen]\n"
+    "theorem aVecAppend_i64_len (xs ys : List Int) (h : xs.length + ys.length ≤ 33554432) :\n"
+    "    aLen (aVecAppend (AVal.i64vec xs) (AVal.i64vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by\n"
+    "  simp [aVecAppend, h, aLen]\n"
+    "theorem aVecAppend_i32_len (xs ys : List Int) (h : xs.length + ys.length ≤ 134217724) :\n"
+    "    aLen (aVecAppend (AVal.i32vec xs) (AVal.i32vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by\n"
+    "  simp [aVecAppend, h, aLen]\n"
+    "theorem aVecAppend_u8_len (xs ys : List Int) (h : xs.length + ys.length ≤ 268435456) :\n"
+    "    aLen (aVecAppend (AVal.u8vec xs) (AVal.u8vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by\n"
+    "  simp [aVecAppend, h, aLen]\n"
+    "theorem aVecPush_vec_len (xs : List AVal) (x : AVal) (h : xs.length + 1 ≤ 33554432) :\n"
+    "    aLen (aVecPush (AVal.vec xs) x) = AVal.int (Int.ofNat xs.length + 1) := by\n"
+    "  simp [aVecPush, h, aLen]\n"
+    "theorem aVecPush_i64_len (xs : List Int) (n : Int)\n"
+    "    (hr : -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807) (h : xs.length + 1 ≤ 33554432) :\n"
+    "    aLen (aVecPush (AVal.i64vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by\n"
+    "  simp [aVecPush, hr, h, aLen]\n"
+    "theorem aVecPush_i32_len (xs : List Int) (n : Int)\n"
+    "    (hr : -2147483648 ≤ n ∧ n ≤ 2147483647) (h : xs.length + 1 ≤ 134217724) :\n"
+    "    aLen (aVecPush (AVal.i32vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by\n"
+    "  simp [aVecPush, hr, h, aLen]\n"
+    "theorem aVecPush_u8_len (xs : List Int) (n : Int)\n"
+    "    (hr : 0 ≤ n ∧ n ≤ 255) (h : xs.length + 1 ≤ 268435456) :\n"
+    "    aLen (aVecPush (AVal.u8vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by\n"
+    "  simp [aVecPush, hr, h, aLen]\n"
+    "theorem aVecSub_vec_len (xs : List AVal) (lo hi : Int)\n"
+    "    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :\n"
+    "    aLen (aVecSub (AVal.vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by\n"
+    "  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega\n"
+    "theorem aVecSub_i64_len (xs : List Int) (lo hi : Int)\n"
+    "    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :\n"
+    "    aLen (aVecSub (AVal.i64vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by\n"
+    "  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega\n")))
+
+;; Emit proof-carrying checked typed vector operations and @[simp] .length lemmas discharged by omega.
+(def- xal-emit-prelude-t21c-checked () -> str
+  (bytes-concat (list
+    "def aVecAppendChecked {α : Type} (cap : Int) (xs ys : List α)\n"
+    "    (_h_size : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  xs ++ ys\n"
+    "@[simp] theorem aVecAppendChecked_length {α : Type} (cap : Int) (xs ys : List α)\n"
+    "    (h : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap) :\n"
+    "    (aVecAppendChecked cap xs ys h).length = xs.length + ys.length := by\n"
+    "  simp [aVecAppendChecked]\n"
+    "def aVecPushChecked {α : Type} (cap : Int) (xs : List α) (x : α)\n"
+    "    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  xs ++ [x]\n"
+    "@[simp] theorem aVecPushChecked_length {α : Type} (cap : Int) (xs : List α) (x : α)\n"
+    "    (h : Int.ofNat xs.length + 1 ≤ cap) :\n"
+    "    (aVecPushChecked cap xs x h).length = xs.length + 1 := by\n"
+    "  simp [aVecPushChecked]\n"
+    "def aVecPushIntChecked (cap lo hi : Int) (xs : List Int) (x : Int)\n"
+    "    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega))\n"
+    "    (_h_elem : lo ≤ x ∧ x ≤ hi := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List Int :=\n"
+    "  xs ++ [x]\n"
+    "@[simp] theorem aVecPushIntChecked_length (cap lo hi : Int) (xs : List Int) (x : Int)\n"
+    "    (hs : Int.ofNat xs.length + 1 ≤ cap) (he : lo ≤ x ∧ x ≤ hi) :\n"
+    "    (aVecPushIntChecked cap lo hi xs x hs he).length = xs.length + 1 := by\n"
+    "  simp [aVecPushIntChecked]\n"
+    "def aVecSubChecked {α : Type} (xs : List α) (lo hi : Int)\n"
+    "    (_h_bounds : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  (xs.drop lo.toNat).take (hi - lo).toNat\n"
+    "@[simp] theorem aVecSubChecked_length {α : Type} (xs : List α) (lo hi : Int)\n"
+    "    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :\n"
+    "    (aVecSubChecked xs lo hi h).length = (hi - lo).toNat := by\n"
+    "  simp only [aVecSubChecked, List.length_take, List.length_drop]; simp only [Int.ofNat_eq_natCast] at *; omega\n"
+    "def aVecTakeChecked {α : Type} (xs : List α) (k : Int)\n"
+    "    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  xs.take k.toNat\n"
+    "@[simp] theorem aVecTakeChecked_length {α : Type} (xs : List α) (k : Int)\n"
+    "    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :\n"
+    "    (aVecTakeChecked xs k h).length = k.toNat := by\n"
+    "  simp only [aVecTakeChecked, List.length_take]; simp only [Int.ofNat_eq_natCast] at *; omega\n"
+    "def aVecDropChecked {α : Type} (xs : List α) (k : Int)\n"
+    "    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  xs.drop k.toNat\n"
+    "@[simp] theorem aVecDropChecked_length {α : Type} (xs : List α) (k : Int)\n"
+    "    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :\n"
+    "    (aVecDropChecked xs k h).length = xs.length - k.toNat := by\n"
+    "  simp only [aVecDropChecked, List.length_drop]\n"
+    "def aVecTailChecked {α : Type} (xs : List α)\n"
+    "    (_h_nonempty : 1 ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=\n"
+    "  xs.drop 1\n"
+    "@[simp] theorem aVecTailChecked_length {α : Type} (xs : List α)\n"
+    "    (h : 1 ≤ Int.ofNat xs.length) :\n"
+    "    (aVecTailChecked xs h).length = xs.length - 1 := by\n"
+    "  simp only [aVecTailChecked, List.length_drop]\n")))
+
+;; Concatenates all Pillar C prelude definitions and proved 0-sorry lemmas.
+(def xal-emit-prelude-t21c () -> str
+  (bytes-concat (list
+    (xal-emit-prelude-t21c-aval)
+    (xal-emit-prelude-t21c-aval-lemmas)
+    (xal-emit-prelude-t21c-checked))))
+
+;; Export list of all Pillar C prelude declarations re-exported into each self-test namespace.
+(def xal-emit-prelude-t21c-exports () -> str
+  (bytes-concat (list
+    " aVecAppend aVecPush aVecSub aVecTake aVecDrop aVecTail "
+    "aVecAppend_vec_len aVecAppend_i64_len aVecAppend_i32_len aVecAppend_u8_len "
+    "aVecPush_vec_len aVecPush_i64_len aVecPush_i32_len aVecPush_u8_len "
+    "aVecSub_vec_len aVecSub_i64_len "
+    "aVecAppendChecked aVecAppendChecked_length aVecPushChecked aVecPushChecked_length "
+    "aVecPushIntChecked aVecPushIntChecked_length aVecSubChecked aVecSubChecked_length "
+    "aVecTakeChecked aVecTakeChecked_length aVecDropChecked aVecDropChecked_length "
+    "aVecTailChecked aVecTailChecked_length")))
+
+;; True when a typed function body contains a proof-carrying Pillar C checked vector call.
+(def xal-t21c-checked-body-p ((s str)) -> bool
+  (or (xal-str-contains-p s "aVecAppendChecked")
+      (xal-str-contains-p s "aVecPushChecked")
+      (xal-str-contains-p s "aVecPushIntChecked")
+      (xal-str-contains-p s "aVecSubChecked")
+      (xal-str-contains-p s "aVecTakeChecked")
+      (xal-str-contains-p s "aVecDropChecked")
+      (xal-str-contains-p s "aVecTailChecked")))
+
+;;; ============================================================================
+;;; Section 4: Typed / contract lowering, audit and exact-length propagation
+;;; ============================================================================
+
+;; True when op is one of the six Wave-T21 Pillar C vector builtins.
+(def xal-t21c-vecx-op-p ((op any)) -> bool
+  (or (eq op 'vec-append) (eq op 'vec-push) (eq op 'vec-sub)
+      (eq op 'vec-take) (eq op 'vec-drop) (eq op 'vec-tail)))
+
+;; Maximum runtime vector length cap for a typed vector kind, or 0 for unmodelled/non-vector kinds.
+(def- xal-t21c-kind-cap ((k any)) -> i64
+  (cond
+    ((or (eq k 'i64vec) (eq k 'bvec)) (xal-i64vec-max-len))
+    ((or (eq k 'i32vec) (eq k 'f32vec)) (xal-i32vec-max-len))
+    ((eq k 'u8vec) (xal-u8vec-max-len))
+    (t 0)))
+
+;; True when k is one of the five modelled typed-vector kinds (f64vec fails closed with C10).
+(def- xal-t21c-modelled-vec-kind-p ((k any)) -> bool
+  (or (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec) (eq k 'f32vec) (eq k 'bvec)))
+
+;; Translate a subexpression in either contract mode (in-c = t) or typed-body mode (in-c = nil).
+(def- xal-t21c-sub ((e any) (vt any) (tsigs any) (tenv any) (exp-k any) (in-c bool)) -> any
+  (if in-c
+    (xal-contract-term e vt tsigs tenv exp-k)
+    (xal-typed-expr e vt tsigs tenv nil exp-k)))
+
+;; Lower (vec-push v x) onto the exact checked helper for each vector family.
+(def- xal-t21c-lower-push ((v-expr any) (x-expr any) (rv any) (vt any) (tsigs any) (tenv any) (in-c bool)) -> any
+  (let ((vk (car rv))
+        (vs (cdr rv)))
+    (cond
+      ((eq vk 'i64vec)
+       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+         (cond
+           ((or (null rx) (not (xaln-tag-p rx 'int))) nil)
+           ((xal-fix61-expr-p x-expr vt)
+            (cons 'i64vec (cat "(aVecPushChecked 33554432 " vs " " (cdr rx) ")")))
+           (t
+            (cons 'i64vec (cat "(aVecPushIntChecked 33554432 (-9223372036854775808) 9223372036854775807 "
+                               vs " " (cdr rx) ")"))))))
+      ((eq vk 'i32vec)
+       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+         (if (or (null rx) (not (xaln-tag-p rx 'int)))
+           nil
+           (cons 'i32vec (cat "(aVecPushIntChecked 134217724 (-2147483648) 2147483647 "
+                              vs " " (cdr rx) ")")))))
+      ((eq vk 'u8vec)
+       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+         (if (or (null rx) (not (xaln-tag-p rx 'int)))
+           nil
+           (cons 'u8vec (cat "(aVecPushIntChecked 268435456 0 255 " vs " " (cdr rx) ")")))))
+      ((eq vk 'f32vec)
+       (let ((fx (if in-c
+                   (xal-contract-as-float x-expr vt tsigs tenv)
+                   (xal-typed-as-float x-expr vt tsigs tenv))))
+         (if (null fx)
+           nil
+           (cons 'f32vec (cat "(aVecPushChecked 134217724 " vs " (aF32Cast " fx "))")))))
+      ((eq vk 'bvec)
+       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv nil in-c)))
+         (if (null rx)
+           nil
+           (let ((bx (xal-t18-box (car rx) (cdr rx))))
+             (if (null bx) nil (cons 'bvec (cat "(aVecPushChecked 33554432 " vs " " bx ")")))))))
+      (t nil))))
+
+;; Lower any of the six Pillar C vector builtins in typed expressions or contract terms.
+(def xal-t21c-typed-expr ((hd sym) (args any) (alen i64) (vt any) (tsigs any) (tenv any) (in-c bool)) -> any
+  (cond
+    ((and (eq hd 'vec-append) (fx= alen 2))
+     (let ((ra (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
+           (rb (xal-t21c-sub (nth 1 args) vt tsigs tenv nil in-c)))
+       (if (and (not (null ra)) (not (null rb)) (eq (car ra) (car rb))
+                (xal-t21c-modelled-vec-kind-p (car ra)))
+         (cons (car ra) (cat "(aVecAppendChecked " (str (xal-t21c-kind-cap (car ra)))
+                             " " (cdr ra) " " (cdr rb) ")"))
+         nil)))
+    ((and (eq hd 'vec-push) (fx= alen 2))
+     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c)))
+       (if (null rv) nil (xal-t21c-lower-push (nth 0 args) (nth 1 args) rv vt tsigs tenv in-c))))
+    ((and (eq hd 'vec-sub) (fx= alen 3))
+     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
+           (rlo (xal-t21c-sub (nth 1 args) vt tsigs tenv 'int in-c))
+           (rhi (xal-t21c-sub (nth 2 args) vt tsigs tenv 'int in-c)))
+       (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv))
+                (not (null rlo)) (xaln-tag-p rlo 'int)
+                (not (null rhi)) (xaln-tag-p rhi 'int))
+         (cons (car rv) (cat "(aVecSubChecked " (cdr rv) " " (cdr rlo) " " (cdr rhi) ")"))
+         nil)))
+    ((and (or (eq hd 'vec-take) (eq hd 'vec-drop)) (fx= alen 2))
+     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
+           (rk (xal-t21c-sub (nth 1 args) vt tsigs tenv 'int in-c)))
+       (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv))
+                (not (null rk)) (xaln-tag-p rk 'int))
+         (cons (car rv) (cat "(" (if (eq hd 'vec-take) "aVecTakeChecked" "aVecDropChecked")
+                             " " (cdr rv) " " (cdr rk) ")"))
+         nil)))
+    ((and (eq hd 'vec-tail) (fx= alen 1))
+     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c)))
+       (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv)))
+         (cons (car rv) (cat "(aVecTailChecked " (cdr rv) ")"))
+         nil)))
+    (t nil)))
+
+;; Infer the vector kind of a simple expression during the standalone safety audit.
+(def- xal-t21c-audit-vec-kind ((e any) (vt any)) -> any
+  (cond
+    ((symbolp e) (get vt e))
+    ((and (pairp e) (xal-proper-list-p e) (symbolp (car e)))
+     (let ((h (car e)))
+       (cond
+         ((or (eq h 'i64-vec-make) (eq h 'i64-vec-from-list) (eq h 'i64-vec-set)) 'i64vec)
+         ((or (eq h 'i32-vec-make) (eq h 'i32-vec-from-list) (eq h 'i32-vec-set) (eq h 'i32-vec-add)) 'i32vec)
+         ((or (eq h 'u8-vec-make) (eq h 'u8-vec-from-list) (eq h 'u8-vec-set)
+              (eq h 'u8-vec-set-u16) (eq h 'u8-vec-set-u32) (eq h 'u8-vec-set-u56)
+              (eq h 'u8-vec-copy) (eq h 'u8-vec-fill)) 'u8vec)
+         ((or (eq h 'f32-vec-make) (eq h 'f32-vec-from-list) (eq h 'f32-vec-set)
+              (eq h 'f32-vec-add) (eq h 'f32-vec-scale)) 'f32vec)
+         ((or (eq h 'f64-vec-make) (eq h 'f64-vec-from-list) (eq h 'f64-vec-set)) 'f64vec)
+         ((and (xal-t21c-vecx-op-p h) (pairp (cdr e))) (xal-t21c-audit-vec-kind (cadr e) vt))
+         (t nil))))
+    (t nil)))
+
+;; Standalone safety audit for Pillar C vector builtins: fail closed C10 on f64-vec and obvious mismatches.
+(def xal-t21c-audit-vecx-expr ((hd sym) (args any) (vt any) (fn-name str)) -> (pair bool any)
+  (let* ((k0 (if (pairp args) (xal-t21c-audit-vec-kind (nth 0 args) vt) nil))
+         (k1 (if (and (pairp args) (pairp (cdr args))) (xal-t21c-audit-vec-kind (nth 1 args) vt) nil)))
+    (cond
+      ((or (eq k0 'f64vec) (and (eq hd 'vec-append) (eq k1 'f64vec)))
+       (xal-t21c-c10 fn-name "f64-vec is an unmodelled float lane"))
+      ((and (eq hd 'vec-append) (not (null k0)) (not (null k1)) (not (eq k0 k1)))
+       (cons nil (cat "Lean verify error: vec-append family mismatch in " fn-name
+                      ": " (str k0) " vs " (str k1))))
+      ((and (eq hd 'vec-push) (pairp (cdr args))
+            (or (eq k0 'i64vec) (eq k0 'i32vec) (eq k0 'u8vec) (eq k0 'f32vec))
+            (or (stringp (nth 1 args)) (null (nth 1 args)) (eq (nth 1 args) t)))
+       (cons nil (cat "Lean verify error: vec-push element type mismatch in " fn-name
+                      " for " (str k0))))
+      (t (cons t nil)))))
+
+;; Propagate exact constant length for literal-length return checks (xal-expr-exact-vec-len).
+(def xal-t21c-exact-vec-len ((hd sym) (args any) (vt any) (tsigs any)) -> any
+  (let ((alen (xal-proper-list-len args)))
+    (cond
+      ((and (eq hd 'vec-append) (fx= alen 2))
+       (let ((la (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
+             (lb (xal-expr-exact-vec-len (nth 1 args) vt tsigs)))
+         (if (and (not (null la)) (not (null lb))) (+ la lb) nil)))
+      ((and (eq hd 'vec-push) (fx= alen 2))
+       (let ((lv (xal-expr-exact-vec-len (nth 0 args) vt tsigs)))
+         (if (not (null lv)) (+ lv 1) nil)))
+      ((and (eq hd 'vec-sub) (fx= alen 3))
+       (let ((lv (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
+             (lo (xal-expr-ibound (nth 1 args) vt))
+             (hi (xal-expr-ibound (nth 2 args) vt)))
+         (if (and (not (null lv)) (not (null (car lo))) (equal (car lo) (cdr lo))
+                  (not (null (car hi))) (equal (car hi) (cdr hi))
+                  (>= (car lo) 0) (<= (car lo) (car hi)) (<= (car hi) lv))
+           (- (car hi) (car lo))
+           nil)))
+      ((and (eq hd 'vec-take) (fx= alen 2))
+       (let ((lv (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
+             (kb (xal-expr-ibound (nth 1 args) vt)))
+         (if (and (not (null lv)) (not (null (car kb))) (equal (car kb) (cdr kb))
+                  (>= (car kb) 0) (<= (car kb) lv))
+           (car kb)
+           nil)))
+      ((and (eq hd 'vec-drop) (fx= alen 2))
+       (let ((lv (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
+             (kb (xal-expr-ibound (nth 1 args) vt)))
+         (if (and (not (null lv)) (not (null (car kb))) (equal (car kb) (cdr kb))
+                  (>= (car kb) 0) (<= (car kb) lv))
+           (- lv (car kb))
+           nil)))
+      ((and (eq hd 'vec-tail) (fx= alen 1))
+       (let ((lv (xal-expr-exact-vec-len (nth 0 args) vt tsigs)))
+         (if (and (not (null lv)) (>= lv 1)) (- lv 1) nil)))
+      (t nil))))
+
+;; Compute (min-len . exact-len) for Pillar C vector builtins in xal-vec-known-len-range.
+(def xal-t21c-vec-known-len-range ((hd sym) (args any) (vt any)) -> (pair any any)
+  (let ((alen (xal-proper-list-len args)))
+    (cond
+      ((and (eq hd 'vec-append) (fx= alen 2))
+       (let ((ra (xal-vec-known-len-range (nth 0 args) vt))
+             (rb (xal-vec-known-len-range (nth 1 args) vt)))
+         (cons (+ (car ra) (car rb))
+               (if (and (not (null (cdr ra))) (not (null (cdr rb)))) (+ (cdr ra) (cdr rb)) nil))))
+      ((and (eq hd 'vec-push) (fx= alen 2))
+       (let ((rv (xal-vec-known-len-range (nth 0 args) vt)))
+         (cons (+ (car rv) 1) (if (not (null (cdr rv))) (+ (cdr rv) 1) nil))))
+      ((and (eq hd 'vec-tail) (fx= alen 1))
+       (let ((rv (xal-vec-known-len-range (nth 0 args) vt)))
+         (cons (if (>= (car rv) 1) (- (car rv) 1) 0)
+               (if (and (not (null (cdr rv))) (>= (cdr rv) 1)) (- (cdr rv) 1) nil))))
+      (t (cons 0 nil)))))

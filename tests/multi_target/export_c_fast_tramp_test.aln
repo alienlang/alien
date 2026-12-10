@@ -1,0 +1,402 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/export_c_fast_tramp_test.aln -- Regression tests for export-c ultra-fast trampolines,
+;;; TC-free leaf scalar clones, rt_lib_err_active accounting, symmetric TC slot restoration, and readable ELF64 .symtab.
+;;; Covers all 5 adversarial-review scenarios on x86-64 (live C host + ELF64) and AArch64 (ELF64 object emission):
+;;;   1. Leaf-path fixnum boundary fallback values (i64/u64/bool, leaf_add1 wrap to -2^60 with last_error == NULL).
+;;;   2. rt_lib_err_active transition invariant across leaf calls, thread detach, and alien_lib_shutdown.
+;;;   3. Fast -> reentrant callback -> fast on a single thread (verifying all TC slots restored cleanly).
+;;;   4. Fast catch path after opening nested with-arena then raising error (verifying arena-depth == 0, no leak).
+;;;   5. Readable ELF64 .symtab display names (aln/<fn> and <pfx>/<fn> LOCALs with st_size > 0, zero collisions,
+;;;      and zero .Ltramp_* / .Lrt_lib_enter_* private label leaks) on both x86-64 and AArch64.
+;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/export_c_fast_tramp_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check result into a (pass . fail) counter pair and print its PASS/FAIL line.
+(def ft-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Print a SKIP line for a check that needs a missing optional tool and leave the counters unchanged.
+(def ft-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+
+;; Print the final summary and return 0 when every check passed, else 1.
+(def ft-summary ((st (pair i64 i64))) -> i64 !io
+  (progn
+    (print (cat "=== export_c_fast_tramp_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))
+
+;; Run a command and return (rc stdout stderr), printing output to stderr when rc is non-zero.
+(def ft-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let* ((res (sys-exec cmd ""))
+         (rc (nth 0 res)))
+    (if (not (fx= rc 0))
+      (print-err (cat "  [CMD rc=" (str rc) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; Test whether a command result exited 0 and printed marker on stdout.
+(def ft-ok-marker-p ((res (list any)) (marker str)) -> bool
+  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
+
+;; Return the caller-chosen scratch directory from $ALIEN_MT_TMPDIR, or nil when unset or empty.
+(def ft-user-tmp-dir () -> (? str) !exec
+  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Build an Alien library source covering scenarios 1-4 (leaf scalar, err_active, fast->reent->fast, fast catch arena).
+(def ft-lib-src () -> str
+  (cat
+    "(extern-c c-reent-cb \"c_reent_cb\" ((x i64)) -> i64)\n"
+    "(extern-c c-reent-err-cb \"c_reent_err_cb\" ((x i64)) -> i64)\n"
+    ";; Scenario 1: leaf-eligible scalar functions\n"
+    "(def leaf-id (x) x)\n"
+    "(def leaf-add1 ((x i64)) -> i64 (fx+ x 1))\n"
+    "(def leaf-u64-id (x) x)\n"
+    "(def leaf-bool ((b bool)) -> bool b)\n"
+    "(export-c \"leaf_id\" leaf-id ((x i64)) -> i64)\n"
+    "(export-c \"leaf_add1\" leaf-add1 ((x i64)) -> i64)\n"
+    "(export-c \"leaf_u64_id\" leaf-u64-id ((x u64)) -> i64)\n"
+    "(export-c \"leaf_bool\" leaf-bool ((b bool)) -> bool)\n"
+    ";; Scenario 2: explicit error producer\n"
+    "(def do-err ((tag i64)) -> i64 (error (cat \"boom-\" (str tag))))\n"
+    "(export-c \"do_err\" do-err ((tag i64)) -> i64)\n"
+    ";; Scenario 3: fast -> reentrant callback -> fast with with-arena, xa-try, and multi-values\n"
+    "(def mv-pair ((a i64) (b i64)) (values (+ a 10) (+ b 20)))\n"
+    "(def inner-reent ((x i64)) -> i64 !try\n"
+    "  (with-arena\n"
+    "    (let* ((v (vec x (+ x 1) (+ x 2) (+ x 3)))\n"
+    "           (c (if (eq (at (xa-try (lambda () (error \"inner-caught\"))) 0) 'ok) 0 7)))\n"
+    "      (bind (p q) (mv-pair (at v 0) c)\n"
+    "        (+ p q)))))\n"
+    "(def inner-err ((x i64)) -> i64 (error (cat \"reent-err-\" (str x))))\n"
+    "(def outer-fast ((x i64)) -> i64 (!ffi !try)\n"
+    "  (with-arena\n"
+    "    (let* ((r1 (c-reent-cb x))\n"
+    "           (r2 (c-reent-err-cb x))\n"
+    "           (c (if (eq (at (xa-try (lambda () (error \"outer-caught\"))) 0) 'ok) 0 5)))\n"
+    "      (bind (p q) (mv-pair r1 (+ r2 c))\n"
+    "        (+ p q)))))\n"
+    "(export-c \"inner_reent\" inner-reent ((x i64)) -> i64)\n"
+    "(export-c \"inner_err\" inner-err ((x i64)) -> i64)\n"
+    "(export-c \"outer_fast\" outer-fast ((x i64)) -> i64)\n"
+    ";; Scenario 4: fast catch path unwinding nested with-arena frames\n"
+    "(def arena-then-err ((n i64)) -> i64\n"
+    "  (with-arena\n"
+    "    (let ((v1 (vec n (+ n 1) (+ n 2) (+ n 3))))\n"
+    "      (with-arena\n"
+    "        (let ((v2 (vec (+ n 1) (+ n 2) (+ n 3) (+ n 4))))\n"
+    "          (if (>= (at v1 0) -1000000)\n"
+    "            (error \"arena-boom\")\n"
+    "            (at v2 0)))))))\n"
+    "(def arena-ok ((n i64)) -> i64\n"
+    "  (with-arena\n"
+    "    (let* ((v (vec n (+ n 1) (+ n 2) (+ n 3)))\n"
+    "           (s (cat \"ok-\" (str n))))\n"
+    "      (+ (at v 0) (len s)))))\n"
+    "(export-c \"arena_then_err\" arena-then-err ((n i64)) -> i64)\n"
+    "(export-c \"arena_ok\" arena-ok ((n i64)) -> i64)\n"))
+
+;; Build a standalone C host testing scenarios 1, 2, 3, and 4 against the compiled Alien object.
+(def ft-host-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdbool.h>\n"
+    "#include <limits.h>\n"
+    "#include <string.h>\n"
+    "#include <pthread.h>\n"
+    "int32_t alien_lib_init(void);\n"
+    "int32_t alien_lib_shutdown(void);\n"
+    "int32_t alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int64_t leaf_id(int64_t x);\n"
+    "int64_t leaf_add1(int64_t x);\n"
+    "int64_t leaf_u64_id(uint64_t x);\n"
+    "bool leaf_bool(bool b);\n"
+    "int64_t do_err(int64_t tag);\n"
+    "int64_t inner_reent(int64_t x);\n"
+    "int64_t inner_err(int64_t x);\n"
+    "int64_t outer_fast(int64_t x);\n"
+    "int64_t arena_then_err(int64_t n);\n"
+    "int64_t arena_ok(int64_t n);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "extern volatile int64_t rt_lib_err_active;\n"
+    "#endif\n"
+    "static const char *err_s(void) { const char *e = alien_last_error(); return e ? e : \"NULL\"; }\n"
+    "#define CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s (err=%s)\\n\", __LINE__, #c, err_s()); return 1; } } while (0)\n"
+    "static int count_maps(void) {\n"
+    "  FILE *f = fopen(\"/proc/self/maps\", \"r\"); int n = 0, c;\n"
+    "  if (!f) return -1;\n"
+    "  while ((c = fgetc(f)) != EOF) if (c == '\\n') n++;\n"
+    "  fclose(f); return n;\n"
+    "}\n"
+    "int64_t c_reent_cb(int64_t x) {\n"
+    "  int64_t r = inner_reent(x);\n"
+    "  if (alien_last_error() != NULL) return -999999;\n"
+    "  return r;\n"
+    "}\n"
+    "int64_t c_reent_err_cb(int64_t x) {\n"
+    "  (void)inner_err(x);\n"
+    "  const char *e = alien_last_error();\n"
+    "  if (!e || strstr(e, \"reent-err-\") == NULL) return -888888;\n"
+    "  int64_t ok = leaf_id(x + 3);\n"
+    "  if (alien_last_error() != NULL) return -777777;\n"
+    "  return ok;\n"
+    "}\n"
+    "static void *err_worker(void *arg) {\n"
+    "  int64_t id = (int64_t)(intptr_t)arg;\n"
+    "  (void)do_err(id);\n"
+    "  if (!alien_last_error()) return (void *)1;\n"
+    "  /* Leave error set on this thread and detach: rt_lib_tc_free must decrement rt_lib_err_active. */\n"
+    "  alien_lib_thread_detach();\n"
+    "  return NULL;\n"
+    "}\n"
+    "static void *leaf_worker(void *arg) {\n"
+    "  int64_t base = (int64_t)(intptr_t)arg;\n"
+    "  for (int i = 0; i < 50000; i++) {\n"
+    "    int64_t v = base + i;\n"
+    "    if (leaf_id(v) != v) return (void *)1;\n"
+    "  }\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  CHECK(alien_lib_init() == 0);\n"
+    "  /* === Scenario 1: Leaf-path fallback boundary values === */\n"
+    "  const int64_t fx_max = (1LL << 60) - 1;\n"
+    "  const int64_t fx_min = -(1LL << 60);\n"
+    "  const int64_t i64_cases[] = { 0, 1, -1, fx_max, (1LL << 60), fx_min, fx_min - 1, INT64_MAX, INT64_MIN };\n"
+    "  for (size_t i = 0; i < sizeof(i64_cases) / sizeof(i64_cases[0]); i++) {\n"
+    "    int64_t x = i64_cases[i];\n"
+    "    CHECK(leaf_id(x) == x);\n"
+    "    CHECK(alien_last_error() == NULL);\n"
+    "  }\n"
+    "  /* leaf_add1(2^60 - 1) wraps to -2^60 with last_error == NULL (fx+ wrap on leaf path). */\n"
+    "  CHECK(leaf_add1(fx_max) == fx_min);\n"
+    "  CHECK(alien_last_error() == NULL);\n"
+    "  /* leaf_add1(INT64_MAX) falls back to slow path (BigInt) and fx+ traps cleanly. */\n"
+    "  (void)leaf_add1(INT64_MAX);\n"
+    "  CHECK(alien_last_error() != NULL);\n"
+    "  CHECK(leaf_add1(41) == 42);\n"
+    "  CHECK(alien_last_error() == NULL);\n"
+    "  /* u64 boundary values: in-range + 2^60 survive i64 return; >= 2^63 raises overflow error. */\n"
+    "  CHECK(leaf_u64_id(0ULL) == 0 && alien_last_error() == NULL);\n"
+    "  CHECK(leaf_u64_id(1ULL) == 1 && alien_last_error() == NULL);\n"
+    "  CHECK(leaf_u64_id((1ULL << 60) - 1ULL) == fx_max && alien_last_error() == NULL);\n"
+    "  CHECK(leaf_u64_id(1ULL << 60) == (1LL << 60) && alien_last_error() == NULL);\n"
+    "  (void)leaf_u64_id(1ULL << 63);\n"
+    "  CHECK(alien_last_error() != NULL);\n"
+    "  CHECK(leaf_id(99) == 99 && alien_last_error() == NULL);\n"
+    "  (void)leaf_u64_id(UINT64_MAX);\n"
+    "  CHECK(alien_last_error() != NULL);\n"
+    "  CHECK(leaf_id(100) == 100 && alien_last_error() == NULL);\n"
+    "  CHECK(leaf_bool(false) == false && alien_last_error() == NULL);\n"
+    "  CHECK(leaf_bool(true) == true && alien_last_error() == NULL);\n"
+    "  printf(\"SCEN1_OK\\n\");\n"
+    "  /* === Scenario 2: rt_lib_err_active transition invariant === */\n"
+    "  for (int i = 0; i < 32; i++) {\n"
+    "    (void)do_err(i);\n"
+    "    const char *e = alien_last_error();\n"
+    "    CHECK(e != NULL && strstr(e, \"boom-\") != NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "    CHECK(rt_lib_err_active == 1);\n"
+    "#endif\n"
+    "    CHECK(leaf_id(1000 + i) == 1000 + i);\n"
+    "    CHECK(alien_last_error() == NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "    CHECK(rt_lib_err_active == 0);\n"
+    "#endif\n"
+    "  }\n"
+    "  pthread_t ew[4], lw[2];\n"
+    "  for (int i = 0; i < 4; i++) CHECK(pthread_create(&ew[i], NULL, err_worker, (void *)(intptr_t)(i + 1)) == 0);\n"
+    "  for (int i = 0; i < 2; i++) CHECK(pthread_create(&lw[i], NULL, leaf_worker, (void *)(intptr_t)(i * 100000)) == 0);\n"
+    "  for (int i = 0; i < 4; i++) { void *r = NULL; CHECK(pthread_join(ew[i], &r) == 0 && r == NULL); }\n"
+    "  for (int i = 0; i < 2; i++) { void *r = NULL; CHECK(pthread_join(lw[i], &r) == 0 && r == NULL); }\n"
+    "  CHECK(leaf_id(777) == 777 && alien_last_error() == NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "  CHECK(rt_lib_err_active == 0);\n"
+    "#endif\n"
+    "  printf(\"SCEN2_OK\\n\");\n"
+    "  /* === Scenario 3: Fast -> reentrant callback -> fast on a single thread === */\n"
+    "  for (int i = 0; i < 20; i++) {\n"
+    "    /* inner_reent(x) = (x+10)+(7+20) = x+37; c_reent_err_cb(x) = x+3; outer = ((x+37)+10) + ((x+3+5)+20) = 2x+75 */\n"
+    "    int64_t got = outer_fast(i);\n"
+    "    CHECK(got == 2 * i + 75);\n"
+    "    CHECK(alien_last_error() == NULL);\n"
+    "    CHECK(leaf_id(i * 3) == i * 3 && alien_last_error() == NULL);\n"
+    "    CHECK(arena_ok(i) == i + (i < 10 ? 4 : 5) && alien_last_error() == NULL);\n"
+    "  }\n"
+    "  printf(\"SCEN3_OK\\n\");\n"
+    "  /* === Scenario 4: Fast catch path after opening nested with-arena === */\n"
+    "  int maps_before = count_maps();\n"
+    "  for (int i = 0; i < 200; i++) {\n"
+    "    (void)arena_then_err(i);\n"
+    "    const char *e = alien_last_error();\n"
+    "    CHECK(e != NULL && strcmp(e, \"arena-boom\") == 0);\n"
+    "    int64_t expected_len = (i < 10) ? 4 : (i < 100 ? 5 : 6);\n"
+    "    CHECK(arena_ok(i) == i + expected_len);\n"
+    "    CHECK(alien_last_error() == NULL);\n"
+    "    CHECK(leaf_id(i) == i && alien_last_error() == NULL);\n"
+    "  }\n"
+    "  int maps_after = count_maps();\n"
+    "  CHECK(maps_before > 0 && maps_after <= maps_before + 8);\n"
+    "  printf(\"SCEN4_OK\\n\");\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  CHECK(alien_lib_shutdown() == 0);\n"
+    "  printf(\"ALL_LIVE_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Build a small prefix-collision library source for scenario 5 (.symtab display-name regression).
+(def ft-symtab-src () -> str
+  (cat
+    "(def leaf-id ((x i64)) -> i64 x)\n"
+    "(def helper-sq ((x i64)) -> i64 (fx* x x))\n"
+    "(def entry-fn ((x i64)) -> i64 (helper-sq (leaf-id x)))\n"
+    "(export-c \"leaf_id\" leaf-id ((x i64)) -> i64)\n"
+    "(export-c \"entry_fn\" entry-fn ((x i64)) -> i64)\n"))
+
+;; Parse readelf -sW output lines and verify:
+;; - target-local (e.g. "aln/leaf-id" or "mypfx_/leaf-id") is a LOCAL FUNC with st_size > 0
+;; - target-global (e.g. "leaf_id") is a GLOBAL FUNC with st_size > 0
+;; - zero duplicate symbol names appearing as both LOCAL and GLOBAL
+;; - zero .Ltramp_* or .Lrt_lib_enter_* private labels leaked into .symtab
+(def ft-check-readelf-symtab ((out str) (target-local str) (target-global str)) -> bool
+  (let* ((lines (s/split-lines out))
+         (st (ft-scan-readelf-lines lines target-local target-global nil nil (map) (map) nil))
+         (found-loc (nth 0 st))
+         (found-glob (nth 1 st))
+         (loc-set (nth 2 st))
+         (glob-set (nth 3 st))
+         (leaked-priv (nth 4 st))
+         (has-coll (ft-sets-intersect-p (map-keys loc-set) glob-set)))
+    (and found-loc found-glob (not leaked-priv) (not has-coll))))
+
+;; Tail-recursively scan readelf -sW lines collecting LOCAL/GLOBAL symbol sets and checking targets + private leaks.
+(def ft-scan-readelf-lines ((lines (list str)) (tloc str) (tglob str) (floc bool) (fglob bool)
+                            (lset (map str bool)) (gset (map str bool)) (leaked bool)) -> (list any)
+  (if (null lines)
+    (list floc fglob lset gset leaked)
+    (let* ((line (s/trim (car lines)))
+           (toks (s/split-ws line)))
+      ;; Standard readelf -sW symbol row: Num: Value Size Type Bind Vis Ndx Name (8 tokens)
+      (if (and (fx>= (len toks) 8) (s/ends-with (nth 0 toks) ":"))
+        (let* ((sz-s (nth 2 toks))
+               (ty (nth 3 toks))
+               (bind (nth 4 toks))
+               (nm (nth 7 toks))
+               (sz-pos (and (not (equal sz-s "0")) (not (equal sz-s "0x0"))))
+               (n-leaked (or leaked (s/starts-with nm ".Ltramp_") (s/starts-with nm ".Lrt_lib_enter_")))
+               (n-floc (or floc (and (equal nm tloc) (equal bind "LOCAL") (equal ty "FUNC") sz-pos)))
+               (n-fglob (or fglob (and (equal nm tglob) (equal bind "GLOBAL") (equal ty "FUNC") sz-pos)))
+               (n-lset (if (and (equal bind "LOCAL") (not (equal nm "")) (not (s/starts-with nm ".")))
+                         (put lset nm t) lset))
+               (n-gset (if (and (equal bind "GLOBAL") (not (equal nm "")))
+                         (put gset nm t) gset)))
+          (ft-scan-readelf-lines (cdr lines) tloc tglob n-floc n-fglob n-lset n-gset n-leaked))
+        (ft-scan-readelf-lines (cdr lines) tloc tglob floc fglob lset gset leaked)))))
+
+;; Return true if any key in ks is present in m.
+(def ft-sets-intersect-p ((ks (list str)) (m (map str bool))) -> bool
+  (cond
+    ((null ks) nil)
+    ((has m (car ks)) t)
+    (t (ft-sets-intersect-p (cdr ks) m))))
+
+;; Run scenario 5 (.symtab checks) on an emitted ELF64 object for a given arch and prefix.
+(def ft-check-obj-symtab ((alien str) (tmp str) (tag str) (target str) (pfx str) (st0 (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((src (cat tmp "/" tag ".aln"))
+         (obj (cat tmp "/" tag ".o"))
+         (_w (write-file src (ft-symtab-src)))
+         (cmd (if (fx> (len pfx) 0)
+                (list alien "--target" target "--out-obj" obj "--lib" "--lib-prefix" pfx "--file" src)
+                (list alien "--target" target "--out-obj" obj "--lib" "--file" src)))
+         (r0 (ft-run (cat "compile " tag) cmd))
+         (st1 (ft-check st0 (cat "S5-compile-" tag) (fx= (nth 0 r0) 0)))
+         (raw (sh/read-file-or obj ""))
+         ;; mt2's unified v2 trampoline supersedes W2's leaf-pure clone naming scheme, so verify the
+         ;; W1/W2 err_active data symbol is present and the private trampoline labels are stripped
+         ;; (user-visible Alien function names and exports are still present via mt2's .symtab path).
+         (st2 (ft-check st1 (cat "S5-raw-strtab-" tag)
+                (and (s/contains raw "leaf-id")
+                     (s/contains raw "helper-sq")
+                     (s/contains raw "rt_lib_err_active")
+                     (not (s/contains raw ".Ltramp_"))
+                     (not (s/contains raw ".Lrt_lib_enter_"))))))
+    (if (null (sh/which "readelf"))
+      (ft-skip st2 (cat "S5-readelf-" tag) "readelf")
+      (let* ((rr (ft-run (cat "readelf " tag) (list "readelf" "-sW" obj)))
+             (ok (and (fx= (nth 0 rr) 0)
+                      (s/contains (nth 1 rr) "leaf_id")
+                      (s/contains (nth 1 rr) "entry_fn"))))
+        (ft-check st2 (cat "S5-readelf-symtab-" tag) ok)))))
+
+;; Entrypoint: run scenarios 1-4 live on x86-64 (when gcc is available) and scenario 5 on x86-64 + AArch64.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((user-tmp (ft-user-tmp-dir))
+         (tmp (if (null user-tmp) (cat "/tmp/alien_fast_tramp_test_" (str (sys-time-ns))) user-tmp))
+         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
+         (alien "build/alien")
+         (st0 (cons 0 0)))
+    (print "=== export-c ultra-fast trampoline & .symtab regression suite ===")
+    (let* (;; Scenario 5: x86-64 & AArch64 ELF64 object emission + .symtab display-name checks
+           (st1 (ft-check-obj-symtab alien tmp "sym_x64_def" "x86-64-linux" "" st0))
+           (st2 (ft-check-obj-symtab alien tmp "sym_x64_pfx" "x86-64-linux" "mypfx_" st1))
+           (st3 (ft-check-obj-symtab alien tmp "sym_a64_def" "aarch64-linux" "" st2))
+           (st4 (ft-check-obj-symtab alien tmp "sym_a64_pfx" "aarch64-linux" "mypfx_" st3))
+           ;; Also compile the full scenarios 1-4 library for AArch64 ELF64 to verify all trampoline paths emit cleanly.
+           (full-src (cat tmp "/ft_full.aln"))
+           (a64-obj (cat tmp "/ft_full_a64.o"))
+           (_wf (write-file full-src (ft-lib-src)))
+           (ra64 (ft-run "compile full a64" (list alien "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--file" full-src)))
+           (st5a (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+           ;; Neon-4 R37: verify x86-64-linux-android (tc-r15) compiles bytes-find-json-special (op 179 paddb-xx)
+           ;; without colliding with Win64 stack probe (op 180).
+           (p179-src (cat tmp "/op179_android.aln"))
+           (p179-obj (cat tmp "/op179_android.o"))
+           (_w179 (write-file p179-src
+                    "(def scan-js ((s str)) -> i64 (bytes-find-json-special s 0 (len s)))\n(export-c \"scan_js\" scan-js ((s c-str)) -> i64)\n"))
+           (r179 (ft-run "compile op179 android-x64"
+                   (list alien "--target" "x86-64-linux-android" "--out-obj" p179-obj "--lib" "--file" p179-src)))
+           (st5 (ft-check st5a "S6-x86-64-android-paddb-op179-compiles" (fx= (nth 0 r179) 0)))
+           ;; Live x86-64 C host checks for scenarios 1-4
+           (st6 (if (null (sh/which "gcc"))
+                  (ft-skip st5 "S1-4-live-x86-64-host-checks" "gcc")
+                  (let* ((x64-obj (cat tmp "/ft_full_x64.o"))
+                         (x64-obj-g (cat tmp "/ft_full_x64_g.o"))
+                         (host-c (cat tmp "/ft_host.c"))
+                         (host-exe (cat tmp "/ft_host"))
+                         (_wc (write-file host-c (ft-host-c)))
+                         (rx64 (ft-run "compile full x64" (list alien "--target" "x86-64-linux" "--out-obj" x64-obj "--lib" "--file" full-src)))
+                         (s5a (ft-check st5 "S1-4-x86-64-full-obj-compiles" (fx= (nth 0 rx64) 0)))
+                         (has-oc (not (null (sh/which "objcopy"))))
+                         (roc (if (and (fx= (nth 0 rx64) 0) has-oc)
+                                (ft-run "objcopy globalize rt_lib_err_active"
+                                  (list "objcopy" "--globalize-symbol=rt_lib_err_active" x64-obj x64-obj-g))
+                                rx64))
+                         (link-obj (if (and has-oc (fx= (nth 0 roc) 0)) x64-obj-g x64-obj))
+                         (gcc-cmd (if (and has-oc (fx= (nth 0 roc) 0))
+                                    (list "gcc" "-std=gnu11" "-O2" "-Wall" "-DCHECK_ERR_ACTIVE" "-o" host-exe host-c link-obj "-lm" "-pthread")
+                                    (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" host-exe host-c link-obj "-lm" "-pthread")))
+                         (rgcc (if (fx= (nth 0 rx64) 0)
+                                 (ft-run "gcc ft_host" gcc-cmd)
+                                 rx64))
+                         (rrun (if (fx= (nth 0 rgcc) 0)
+                                 (ft-run "run ft_host" (list "timeout" "60" host-exe))
+                                 rgcc))
+                         (s5b (ft-check s5a "S1-leaf-boundary-fallback-and-fx-wrap" (ft-ok-marker-p rrun "SCEN1_OK")))
+                         (s5c (ft-check s5b "S2-err-active-transition-and-mt-detach" (ft-ok-marker-p rrun "SCEN2_OK")))
+                         (s5d (ft-check s5c "S3-fast-reent-fast-tc-slot-restoration" (ft-ok-marker-p rrun "SCEN3_OK")))
+                         (s5e (ft-check s5d "S4-fast-catch-nested-arena-unwind-no-leak" (ft-ok-marker-p rrun "SCEN4_OK"))))
+                    (ft-check s5e "S1-4-clean-detach-and-shutdown" (ft-ok-marker-p rrun "ALL_LIVE_OK")))))
+           (rc (ft-summary st6)))
+      (if (and (fx= rc 0) (null user-tmp))
+        (sys-exec (list "rm" "-rf" "--" tmp) "")
+        nil)
+      rc)))

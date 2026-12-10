@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar B rejection (B1): a par-let branch cannot return an outer !T owner.
+
+;; Rejects returning outer !i64-vec v from par-let branch 1.
+(def main ()
+  (let (((v !i64-vec) (i64-vec-make 4 1)))
+    (par-let ((a v) (b (i64-vec-len v)))
+      (list (i64-vec-len a) b))))

@@ -1,0 +1,941 @@
+;;; tests/acr/t_r12_acr_net_sup_cluster.aln -- R12 hardening & regression suite for
+;;; lib/acr_net.aln, lib/acr_supervisor.aln, and lib/acr_cluster.aln under --acr --strict-types.
+;;; Verifies:
+;;;   Phase 1 (acr_net): RFC-1035 DNS parser hardening (forward pointer, self-loop, 2-node cycle,
+;;;     >255B uncompressed & compressed names, truncated label, bogus NSCOUNT/ARCOUNT, truncated
+;;;     authority RR, QDCOUNT>1, mismatched question QNAME/QTYPE, non-zero OPCODE, bad A/AAAA
+;;;     RDLENGTH, NUL/control hostnames, invalid server/port/qtype, huge timeout-ms fixnum clamp,
+;;;     stray UDP flood tolerance, valid multi-hop backward compression + NS/AR RRs + exact 255B
+;;;     name + 0x20 mixed-case echo + non-canonical server literals + /etc/hosts uppercase lookup).
+;;;   Phase 2 (acr_supervisor): synchronous validation (duplicate child IDs, wrong spec arity,
+;;;     non-callable fn, non-list args, negative max-restarts, non-positive max-seconds, legacy
+;;;     overload validation), strict sequential reverse-start-order teardown on stop/one-for-all/
+;;;     rest-for-one, rest-for-one boundary crashes (first/middle/last), max-restarts=0, huge
+;;;     max-seconds overflow safety, and tight instant crash-loop termination.
+;;;   Phase 3 (acr_cluster): cluster-tls-listen seed/cert/port validation, tls-accept-loop fast
+;;;     garbage-probe DoS survival, cumulative Slow-Loris frame deadline, trailing unsolicited
+;;;     bytes rejection, small/empty/multi-record RPC framing, malformed registry message survival,
+;;;     self-connect rejection, and multi-process stale-peer cluster reconnection.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import acr_cluster :as cluster)
+(import acr_tls :as tls)
+
+;; Assert ok is true, aborting with label otherwise.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r12_acr_net_sup_cluster FAIL: " label))))
+
+;; Assert that invoking thunk raises an error (captured by xa-try).
+(def- (assert-raises r) ((label str) (thunk (fn () r))) -> bool (!try !dyn)
+  (let ((r (xa-try thunk)))
+    (assert-ok label (and (vecp r) (eq (at r 0) 'err)))))
+
+;; Repeat byte string s k times by doubling.
+(def- dbl-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl-str (cat s s) (fx- k 1))))
+
+;; Encode an unsigned 16-bit big-endian integer into 2 bytes.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Encode an unsigned 32-bit big-endian integer into 4 bytes.
+(def- u32-be ((v i64)) -> str
+  (bytes-u32
+    (fxor (fxand (fxshr v 24) 255)
+      (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+        (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+              (fxshl (fxand v 255) 24))))))
+
+;; Build a 2-byte RFC-1035 compression pointer to offset off.
+(def- dns-ptr ((off i64)) -> str
+  (cat (bytes-byte (fxor 192 (fxand (fxshr off 8) 63)))
+       (bytes-byte (fxand off 255))))
+
+;; Build one wire label [len][bytes] from s.
+(def- dns-lbl ((s str)) -> str
+  (cat (bytes-byte (len s)) s))
+
+;; Skip uncompressed QNAME in DNS packet starting at off.
+(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
+  (if (fx>= off plen)
+    -1
+    (let ((b (byte pkt off)))
+      (if (fx= b 0) (fx+ off 1) (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+
+;; Build a standard IN A resource record with custom name prefix and 4-byte IPv4 RDATA.
+(def- mk-a-rr ((name str) (a i64) (b i64) (c i64) (d i64)) -> str
+  (cat name (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+       (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d)))
+
+;; Build an IN AAAA resource record with custom name prefix and 16-byte RDATA.
+(def- mk-aaaa-rr ((name str) (rdata str)) -> str
+  (cat name (u16-be 28) (u16-be 1) (u32-be 60) (u16-be 16) rdata))
+
+;; Parse a non-negative decimal integer string into an i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Parse decimal string s into an i64.
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-loop s 0 (len s) 0))
+
+;; Build argv prefix to re-exec this binary, delegating AArch64 ELFs through PATH qemu-aarch64.
+(def- self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+    (if is-a64
+      (list "qemu-aarch64" exe)
+      (list exe))))
+
+;; Drain all stdout lines from a child process handle until EOF.
+(def- drain-proc-loop ((h i64) (acc str)) -> str (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; ============================================================================
+;; Phase 1: lib/acr_net.aln RFC-1035 DNS Parser & Input Hardening
+;; ============================================================================
+
+;; Construct a DNS reply packet for a given adversarial or valid scenario tag.
+(def- build-dns-scenario ((req str) (mode sym)) -> str
+  (let* ((plen (len req))
+         (txid (sub req 0 2))
+         (qend (skip-qname req 12 plen))
+         (question (sub req 12 (fx+ qend 4)))
+         (aoff (fx+ 12 (len question)))
+         (ptr12 (dns-ptr 12))
+         (lbl63 (dbl-str "a" 6))
+         (lbl63-exact (sub lbl63 0 63))
+         (l63 (dns-lbl lbl63-exact)))
+    (cond
+      ;; Valid multi-hop backward compression + valid NSCOUNT=1 + valid ARCOUNT=1 + RFC-5952 AAAA check
+      ((eq mode 'valid-multihop-ns-ar)
+       (let* ((rr1-name (cat (dns-lbl "sub") ptr12))
+              (rr1 (mk-a-rr rr1-name 198 51 100 10))
+              (rr2-name (cat (dns-lbl "v2") (dns-ptr aoff)))
+              (rr2 (mk-a-rr rr2-name 198 51 100 20))
+              (ns-rr (cat ptr12 (u16-be 2) (u16-be 1) (u32-be 60) (u16-be 2) ptr12))
+              (ar-rr (mk-a-rr ptr12 198 51 100 99)))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 1) (u16-be 1)
+              question rr1 rr2 ns-rr ar-rr)))
+      ;; Valid 0x20 mixed-case echoed Question QNAME
+      ((eq mode 'valid-mixed-case-q)
+       (let ((mc-q (cat (dns-lbl "SeRvIcE") (dns-lbl "AlIeN") (dns-lbl "TeSt") (bytes-byte 0)
+                        (u16-be 1) (u16-be 1))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              mc-q (mk-a-rr ptr12 198 51 100 30))))
+      ;; Valid exact 255B QNAME answer + AAAA RFC-5952 formatting
+      ((eq mode 'valid-255b)
+       (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+            question (mk-a-rr ptr12 198 51 100 40)))
+      ((eq mode 'valid-aaaa)
+       (let ((rdata (cat (u16-be 8193) (u16-be 3512) (u16-be 0) (u16-be 0)
+                         (u16-be 1) (u16-be 0) (u16-be 0) (u16-be 43981))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              question (mk-aaaa-rr ptr12 rdata))))
+      ;; Forward compression pointer: RR1 name jumps forward to RR2's name
+      ((eq mode 'forward-ptr)
+       (let* ((fwd-target (fx+ aoff 16))
+              (rr1 (mk-a-rr (dns-ptr fwd-target) 203 0 113 1))
+              (rr2 (mk-a-rr (cat (dns-lbl "later") (bytes-byte 0)) 203 0 113 2)))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+              question rr1 rr2)))
+      ;; Intra-segment self-loop: \x03foo\xc0<aoff>
+      ((eq mode 'intra-loop)
+       (let ((bad-name (cat (dns-lbl "foo") (dns-ptr aoff))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              question (mk-a-rr bad-name 203 0 113 3))))
+      ;; Mutual 2-node compression cycle between RR1 (forward to RR2) and RR2 (back to RR1)
+      ((eq mode 'mutual-cycle)
+       (let* ((rr2-off (fx+ aoff 16))
+              (rr1 (mk-a-rr (dns-ptr rr2-off) 203 0 113 4))
+              (rr2 (mk-a-rr (dns-ptr aoff) 203 0 113 5)))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+              question rr1 rr2)))
+      ;; >255B uncompressed domain name (4 x 64B = 256B + 0x00 = 257B)
+      ((eq mode 'over255-raw)
+       (let ((long-name (cat l63 l63 l63 l63 (bytes-byte 0))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              question (mk-a-rr long-name 203 0 113 6))))
+      ;; >255B compressed expansion bomb: RR1 has 2x63B (129B), RR2 has 2x63B + ptr to RR1 (257B)
+      ((eq mode 'over255-comp)
+       (let* ((rr1 (mk-a-rr (cat l63 l63 (bytes-byte 0)) 203 0 113 7))
+              (rr2 (mk-a-rr (cat l63 l63 (dns-ptr aoff)) 203 0 113 8)))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+              question rr1 rr2)))
+      ;; Truncated label missing trailing terminator
+      ((eq mode 'trunc-label)
+       (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+            question (bytes-byte 5) "abc"))
+      ;; Impossible NSCOUNT=50000 with valid Answer RR
+      ((eq mode 'bad-nscount)
+       (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 50000) (u16-be 0)
+            question (mk-a-rr ptr12 203 0 113 9)))
+      ;; Truncated Authority RR (NSCOUNT=1 cut short mid-RDATA)
+      ((eq mode 'trunc-ns-rr)
+       (let ((bad-ns (cat ptr12 (u16-be 2) (u16-be 1) (u32-be 60) (u16-be 10) "short")))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 1) (u16-be 0)
+              question (mk-a-rr ptr12 203 0 113 10) bad-ns)))
+      ;; Malformed QDCOUNT=2
+      ((eq mode 'qdcount-2)
+       (cat txid (u16-be 33152) (u16-be 2) (u16-be 1) (u16-be 0) (u16-be 0)
+            question question (mk-a-rr ptr12 203 0 113 11)))
+      ;; Mismatched Question QNAME
+      ((eq mode 'wrong-qname)
+       (let ((evil-q (cat (dns-lbl "evil") (dns-lbl "test") (bytes-byte 0) (u16-be 1) (u16-be 1))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              evil-q (mk-a-rr ptr12 203 0 113 12))))
+      ;; Non-zero OPCODE (QR=1, OPCODE=1 -> 0x8800 = 34816)
+      ((eq mode 'bad-opcode)
+       (cat txid (u16-be 34816) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+            question (mk-a-rr ptr12 203 0 113 13)))
+      ;; Malformed IN A record with rdlen=3 instead of 4
+      ((eq mode 'bad-a-rdlen)
+       (let ((bad-a (cat ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 3)
+                         (bytes-byte 1) (bytes-byte 2) (bytes-byte 3))))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+              question (mk-a-rr ptr12 203 0 113 14) bad-a)))
+      ;; Malformed IN AAAA record with rdlen=12 instead of 16
+      (t
+       (let ((bad-aaaa (cat ptr12 (u16-be 28) (u16-be 1) (u32-be 60) (u16-be 12)
+                            "0123456789ab")))
+         (cat txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+              question bad-aaaa))))))
+
+;; Send n spoofed UDP datagrams from a separate local socket to target-ip:target-port.
+(def- send-udp-spoof-loop ((fd i64) (ip str) (port i64) (rem i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (progn
+      (net/acr-udp-send-to-opt fd ip port "spoofed-unrelated-port-pkt" 1000)
+      ;; Pause briefly every 64 datagrams (and after the last) so stock Linux UDP rmem_default (~212 KiB)
+      ;; drains instead of tail-dropping the real DNS reply that follows the 300-packet spoof flood.
+      (if (fx= (fxand rem 63) 1) (progn (recv-timeout 2) t) t)
+      (send-udp-spoof-loop fd ip port (fx- rem 1)))))
+
+;; Run one mock DNS server transaction for mode (optionally prepending stray or unrelated-port flood packets).
+(def- run-dns-case ((sfd i64) (sport i64) (host str) (srv-ip str) (qtype i64) (tmo i64) (mode sym) (pre-stray i64)) -> (list str) (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda ()
+             (let ((rec (net/acr-udp-recv-from-opt sfd 4096 5000)))
+               (if (null rec)
+                 (send me (list 'dns-srv-err mode))
+                 (let* ((req (car rec))
+                        (pip (car (cdr rec)))
+                        (pport (car (cdr (cdr rec))))
+                        (rep (build-dns-scenario req mode)))
+                   ;; pre-stray = 2: stray wrong-txid from server; pre-stray = 300: unrelated-port spoof flood (>256).
+                   (cond
+                     ((fx>= pre-stray 100)
+                      (let ((sp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+                        (if (null sp)
+                          nil
+                          (progn
+                            (send-udp-spoof-loop (car sp) pip pport pre-stray)
+                            (net/acr-udp-close (car sp))))))
+                     ((fx> pre-stray 0)
+                      (let ((bad-txid (cat (u16-be (fxand (fx+ (byte req 0) 1) 255)) (sub rep 2 (len rep)))))
+                        (net/acr-udp-send-to-opt sfd pip pport bad-txid 2000)
+                        (net/acr-udp-send-to-opt sfd pip pport "short" 2000)))
+                     (t nil))
+                   (net/acr-udp-send-to-opt sfd pip pport rep 2000)
+                   (send me (list 'dns-srv-ok mode))))))
+           nil)
+    (let* ((res (net/acr-dns-query-server host srv-ip sport qtype tmo))
+           (srv-r (recv-match
+                    ((list 'dns-srv-ok m) :when (eq m mode) t)
+                    ((:after 5000) nil))))
+      (assert-ok (cat "dns-srv-done-" (str mode)) srv-r)
+      res)))
+
+;; Execute Phase 1: comprehensive RFC-1035 DNS parser and input validation tests.
+(def- test-phase1-net-dns () -> bool (!io !fs-ro !try !actors)
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp)
+      (error "t_r12: udp bind failed")
+      (let* ((sfd (car bp))
+             (sport (cdr bp))
+             (s63 (sub (dbl-str "x" 6) 0 63))
+             (s61 (sub (dbl-str "y" 6) 0 61))
+             (host253 (cat s63 "." s63 "." s63 "." s61)))
+        ;; Positive cases
+        (assert-ok "dns-valid-multihop-ns-ar"
+          (equal (run-dns-case sfd sport "service.alien.test" "127.0.0.1" 1 5000 'valid-multihop-ns-ar 2)
+                 (list "198.51.100.10" "198.51.100.20")))
+        ;; 300 spoofed datagrams from an unrelated port must NOT exhaust the server stray-packet cap (256)
+        (assert-ok "dns-survive-unrelated-port-flood"
+          (equal (run-dns-case sfd sport "service.alien.test" "127.0.0.1" 1 5000 'valid-multihop-ns-ar 300)
+                 (list "198.51.100.10" "198.51.100.20")))
+        (assert-ok "dns-valid-mixed-case-q"
+          (equal (run-dns-case sfd sport "service.alien.test" "localhost" 1 5000 'valid-mixed-case-q 0)
+                 (list "198.51.100.30")))
+        (assert-ok "dns-valid-255b-exact"
+          (equal (run-dns-case sfd sport host253 "127.000.000.001" 1 5000 'valid-255b 0)
+                 (list "198.51.100.40")))
+        ;; Huge timeout-ms (would overflow 61-bit fx* before clamping!)
+        (assert-ok "dns-huge-timeout-clamped"
+          (equal (run-dns-case sfd sport "service.alien.test" "127.0.0.1" 1 2000000000000 'valid-multihop-ns-ar 0)
+                 (list "198.51.100.10" "198.51.100.20")))
+        ;; RFC-5952 AAAA formatting (longest zero run compressed, trailing 2-zero run vs leading 2-zero run: leftmost wins)
+        (assert-ok "dns-valid-aaaa-rfc5952"
+          (equal (run-dns-case sfd sport "v6.alien.test" "127.0.0.1" 28 5000 'valid-aaaa 0)
+                 (list "2001:db8::1:0:0:abcd")))
+        ;; Adversarial malformed response cases (all MUST return nil)
+        (assert-ok "dns-reject-forward-ptr"
+          (null (run-dns-case sfd sport "fwd.alien.test" "127.0.0.1" 1 5000 'forward-ptr 0)))
+        (assert-ok "dns-reject-intra-loop"
+          (null (run-dns-case sfd sport "loop.alien.test" "127.0.0.1" 1 5000 'intra-loop 0)))
+        (assert-ok "dns-reject-mutual-cycle"
+          (null (run-dns-case sfd sport "cyc.alien.test" "127.0.0.1" 1 5000 'mutual-cycle 0)))
+        (assert-ok "dns-reject-over255-raw"
+          (null (run-dns-case sfd sport "big1.alien.test" "127.0.0.1" 1 5000 'over255-raw 0)))
+        (assert-ok "dns-reject-over255-comp"
+          (null (run-dns-case sfd sport "big2.alien.test" "127.0.0.1" 1 5000 'over255-comp 0)))
+        (assert-ok "dns-reject-trunc-label"
+          (null (run-dns-case sfd sport "tr.alien.test" "127.0.0.1" 1 5000 'trunc-label 0)))
+        (assert-ok "dns-reject-bad-nscount"
+          (null (run-dns-case sfd sport "ns.alien.test" "127.0.0.1" 1 5000 'bad-nscount 0)))
+        (assert-ok "dns-reject-trunc-ns-rr"
+          (null (run-dns-case sfd sport "ns2.alien.test" "127.0.0.1" 1 5000 'trunc-ns-rr 0)))
+        (assert-ok "dns-reject-qdcount-2"
+          (null (run-dns-case sfd sport "qd.alien.test" "127.0.0.1" 1 5000 'qdcount-2 0)))
+        (assert-ok "dns-reject-wrong-qname"
+          (null (run-dns-case sfd sport "good.alien.test" "127.0.0.1" 1 5000 'wrong-qname 0)))
+        (assert-ok "dns-reject-bad-opcode"
+          (null (run-dns-case sfd sport "op.alien.test" "127.0.0.1" 1 5000 'bad-opcode 0)))
+        (assert-ok "dns-reject-bad-a-rdlen"
+          (null (run-dns-case sfd sport "rda.alien.test" "127.0.0.1" 1 5000 'bad-a-rdlen 0)))
+        (assert-ok "dns-reject-bad-aaaa-rdlen"
+          (null (run-dns-case sfd sport "rd6.alien.test" "127.0.0.1" 28 5000 'bad-aaaa-rdlen 0)))
+        ;; Malformed client input guards (rejected locally without binding any socket)
+        (assert-ok "dns-reject-nul-host"
+          (null (net/acr-dns-query-server (cat "a" (bytes-byte 0) "b.test") "127.0.0.1" sport 1 500)))
+        (assert-ok "dns-reject-space-host"
+          (null (net/acr-dns-query-server "a b.test" "127.0.0.1" sport 1 500)))
+        (assert-ok "dns-reject-crlf-host"
+          (null (net/acr-dns-query-server "a\r\nb.test" "127.0.0.1" sport 1 500)))
+        (assert-ok "dns-reject-bad-server-ip"
+          (null (net/acr-dns-query-server "ok.test" "not-an-ip" sport 1 500)))
+        (assert-ok "dns-reject-bad-port-0"
+          (null (net/acr-dns-query-server "ok.test" "127.0.0.1" 0 1 500)))
+        (assert-ok "dns-reject-bad-port-hi"
+          (null (net/acr-dns-query-server "ok.test" "127.0.0.1" 65536 1 500)))
+        (assert-ok "dns-reject-bad-qtype"
+          (null (net/acr-dns-query-server "ok.test" "127.0.0.1" sport 70000 500)))
+        ;; acr-dns-resolve input guards + case-insensitive /etc/hosts lookup
+        (assert-ok "dns-resolve-reject-empty" (null (net/acr-dns-resolve "" 500)))
+        (assert-ok "dns-resolve-reject-nul" (null (net/acr-dns-resolve (cat "lo" (bytes-byte 0) "cal") 500)))
+        (assert-ok "dns-resolve-reject-space" (null (net/acr-dns-resolve "bad host" 500)))
+        (assert-ok "dns-resolve-upper-localhost" (pairp (net/acr-dns-resolve "LOCALHOST" 1000)))
+        (assert-ok "dns-close-srv" (net/acr-udp-close sfd))
+        t))))
+
+;; ============================================================================
+;; Phase 2: lib/acr_supervisor.aln Validation, Teardown Order & Crash Loops
+;; ============================================================================
+
+;; Notices a stateful supervised worker sends its test driver: (w-up cid pid), (w-inc cid pid n), (w-val cid pid n).
+(type WorkerNotice (list (or sym i64 (pid sym))))
+
+;; Stateful supervised worker reporting startup and supporting 'inc, 'get, 'crash, and 'stop.
+(def- sup-worker-loop ((parent (pid WorkerNotice)) (cid sym) (cnt i64)) -> sym !actors
+  (let ((m (recv)))
+    (cond
+      ((eq m 'stop) 'normal)
+      ((eq m 'crash) (error (cat "r12-crash-" (str cid))))
+      ((eq m 'inc)
+       (let ((nxt (fx+ cnt 1)))
+         (send parent (list 'w-inc cid (self) nxt))
+         (sup-worker-loop parent cid nxt)))
+      ((eq m 'get)
+       (send parent (list 'w-val cid (self) cnt))
+       (sup-worker-loop parent cid cnt))
+      (t (sup-worker-loop parent cid cnt)))))
+
+;; Entry point for stateful supervised worker.
+(def- sup-worker ((parent (pid WorkerNotice)) (cid sym)) -> sym !actors
+  (send parent (list 'w-up cid (self)))
+  (sup-worker-loop parent cid 0))
+
+;; Worker that crashes immediately upon startup to exercise tight crash-loop bounds.
+(def- instant-crash-worker () -> sym
+  (error "r12-instant-crash"))
+
+;; Wait for (w-up cid pid) notification and return its pid.
+(def- await-w-up ((cid sym) (label str)) -> (pid sym) !actors
+  (let ((r (recv-match
+             ((list 'w-up c p) :when (eq c cid) (cons t p))
+             ((:after 5000) nil))))
+    (assert-ok label (pairp r))
+    (cdr r)))
+
+;; Collect the next n (down pid reason) pids in exact mailbox FIFO arrival order.
+(def- collect-down-order ((n i64) (acc (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((p (recv-match
+               ((list 'down dp _r) (if (pidp dp) dp nil))
+               ((:after 5000) nil))))
+      (if (null p)
+        (error "t_r12_acr_net_sup_cluster FAIL: collect-down-not-timeout")
+        (collect-down-order (fx- n 1) (cons p acc))))))
+
+;; Execute Phase 2: synchronous validation, strict reverse teardown order, rest-for-one edges, crash loops.
+(def- test-phase2-supervisor () -> bool (!io !actors !try !dyn)
+  (let ((me (self)))
+    ;; 2A. Synchronous startup validation (zero orphan children spawned)
+    (assert-raises "sup-reject-dup-sym-id"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'dup sup-worker (list me 'dup))
+                (list 'dup sup-worker (list me 'dup)))
+          3 10)))
+    (assert-raises "sup-reject-dup-str-id"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list "same" sup-worker (list me 'a))
+                (list "same" sup-worker (list me 'b)))
+          3 10)))
+    (assert-raises "sup-reject-short-spec"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'bad sup-worker))
+          3 10)))
+    (assert-raises "sup-reject-non-fn"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'bad 12345 nil))
+          3 10)))
+    (assert-raises "sup-reject-non-list-args"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'bad sup-worker 99))
+          3 10)))
+    (assert-raises "sup-reject-neg-restarts"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'ok sup-worker (list me 'ok)))
+          -1 10)))
+    (assert-raises "sup-reject-zero-seconds"
+      (lambda ()
+        (sup/start-supervisor-opts 'one-for-one
+          (list (list 'ok sup-worker (list me 'ok)))
+          3 0)))
+    (assert-raises "sup-reject-legacy-dup"
+      (lambda ()
+        (sup/start-supervisor me
+          (list (list 'dup sup-worker (list me 'dup))
+                (list 'dup sup-worker (list me 'dup)))
+          3)))
+    ;; Ensure none of the rejected calls spawned any worker that sent 'w-up.
+    (assert-ok "sup-rejected-spawned-nothing" (null (recv-timeout 20)))
+
+    ;; 2B. Strict sequential reverse-start-order teardown on 'stop ([c0, c1, c2] -> down order c2, c1, c0)
+    (let* ((specs (list (list 'c0 sup-worker (list me 'c0))
+                        (list 'c1 sup-worker (list me 'c1))
+                        (list 'c2 sup-worker (list me 'c2))))
+           (s1 (sup/start-supervisor-opts 'one-for-all specs 5 60))
+           (_rdy1 (assert-ok "sup-ord-ready"
+                    (recv-match ((list 'sup-ready p _) :when (equal p s1) t) ((:after 5000) nil))))
+           (p0 (await-w-up 'c0 "ord-p0"))
+           (p1 (await-w-up 'c1 "ord-p1"))
+           (p2 (await-w-up 'c2 "ord-p2")))
+      (monitor p0)
+      (monitor p1)
+      (monitor p2)
+      ;; Crash p1 under one-for-all: surviving siblings p2 then p0 must die in reverse order (p2 before p0)!
+      (send p1 'crash)
+      (let* ((_d1 (assert-ok "ofa-p1-down"
+                    (recv-match ((list 'down p _) :when (equal p p1) t) ((:after 5000) nil))))
+             (sib-downs (collect-down-order 2 nil))
+             (_rst (assert-ok "ofa-restarted"
+                     (recv-match ((list 'children-restarted 'one-for-all 'c1 dp _ _) :when (equal dp p1) t)
+                                 ((:after 5000) nil))))
+             (q0 (await-w-up 'c0 "ord-q0"))
+             (q1 (await-w-up 'c1 "ord-q1"))
+             (q2 (await-w-up 'c2 "ord-q2")))
+        (assert-ok "ofa-reverse-kill-order" (equal sib-downs (list p2 p0)))
+        ;; Now stop supervisor: q2, q1, q0 MUST die in strict reverse start order!
+        (monitor q0)
+        (monitor q1)
+        (monitor q2)
+        (send s1 'stop)
+        (let* ((stop-downs (collect-down-order 3 nil))
+               (_st (assert-ok "ord-stopped"
+                      (recv-match ((list 'sup-stopped p) :when (equal p s1) t) ((:after 5000) nil)))))
+          (assert-ok "stop-reverse-kill-order" (equal stop-downs (list q2 q1 q0))))))
+
+    ;; 2C. rest-for-one boundary crashes: last child (r2) AND first child (r0)
+    (let* ((specs-r (list (list 'r0 sup-worker (list me 'r0))
+                          (list 'r1 sup-worker (list me 'r1))
+                          (list 'r2 sup-worker (list me 'r2))))
+           (sr (sup/start-supervisor-opts 'rest-for-one specs-r 5 999999999999))
+           (_rdyr (assert-ok "rfo-ready"
+                    (recv-match ((list 'sup-ready p _) :when (equal p sr) t) ((:after 5000) nil))))
+           (a0 (await-w-up 'r0 "rfo-a0"))
+           (a1 (await-w-up 'r1 "rfo-a1"))
+           (a2 (await-w-up 'r2 "rfo-a2")))
+      ;; Increment a0 and a1 so we prove state preservation when a2 crashes.
+      (send a0 'inc)
+      (assert-ok "rfo-a0-inc" (recv-match ((list 'w-inc 'r0 p 1) :when (equal p a0) t) ((:after 5000) nil)))
+      (send a1 'inc)
+      (assert-ok "rfo-a1-inc" (recv-match ((list 'w-inc 'r1 p 1) :when (equal p a1) t) ((:after 5000) nil)))
+      ;; Crash last child a2 -> only a2 restarts; a0 and a1 keep PID & counter 1.
+      (send a2 'crash)
+      (assert-ok "rfo-last-restarted"
+        (recv-match ((list 'children-restarted 'rest-for-one 'r2 dp _ 1) :when (equal dp a2) t) ((:after 5000) nil)))
+      (let ((b2 (await-w-up 'r2 "rfo-b2")))
+        (assert-ok "rfo-b2-new" (not (equal a2 b2)))
+        (send a0 'get)
+        (assert-ok "rfo-a0-kept" (recv-match ((list 'w-val 'r0 p 1) :when (equal p a0) t) ((:after 5000) nil)))
+        (send a1 'get)
+        (assert-ok "rfo-a1-kept" (recv-match ((list 'w-val 'r1 p 1) :when (equal p a1) t) ((:after 5000) nil)))
+        ;; Crash first child a0 -> b2 then a1 die in strict reverse order, all 3 respawn in spec order!
+        (monitor a1)
+        (monitor b2)
+        (send a0 'crash)
+        (let* ((sfx-downs (collect-down-order 2 nil))
+               (_rst0 (assert-ok "rfo-first-restarted"
+                        (recv-match ((list 'children-restarted 'rest-for-one 'r0 dp _ 2) :when (equal dp a0) t)
+                                    ((:after 5000) nil))))
+               (c0 (await-w-up 'r0 "rfo-c0"))
+               (c1 (await-w-up 'r1 "rfo-c1"))
+               (c2 (await-w-up 'r2 "rfo-c2")))
+          (assert-ok "rfo-reverse-suffix-order" (equal sfx-downs (list b2 a1)))
+          (assert-ok "rfo-all-new-pids" (and (not (equal a0 c0)) (not (equal a1 c1)) (not (equal b2 c2))))
+          (send sr 'stop)
+          (assert-ok "rfo-stopped"
+            (recv-match ((list 'sup-stopped p) :when (equal p sr) t) ((:after 5000) nil))))))
+
+    ;; 2D. max-restarts = 0 with abnormal crash immediately stops supervisor and kills siblings
+    (let* ((s0 (sup/start-supervisor-opts 'one-for-one
+                 (list (list 'z0 sup-worker (list me 'z0))
+                       (list 'z1 sup-worker (list me 'z1)))
+                 0 10))
+           (_m0 (monitor s0))
+           (_r0 (assert-ok "z-ready" (recv-match ((list 'sup-ready p _) :when (equal p s0) t) ((:after 5000) nil))))
+           (z0 (await-w-up 'z0 "z0"))
+           (z1 (await-w-up 'z1 "z1")))
+      (monitor z0)
+      (send z1 'crash)
+      (assert-ok "z-max-restarts-0"
+        (recv-match ((list 'sup-max-restarts 'z1 dp 0) :when (equal dp z1) t) ((:after 5000) nil)))
+      (assert-ok "z-sib-killed"
+        (recv-match ((list 'down p r) :when (and (equal p z0) (not (eq r 'normal))) t) ((:after 5000) nil)))
+      (assert-ok "z-sup-clean-exit"
+        (recv-match ((list 'down p 'normal) :when (equal p s0) t) ((:after 5000) nil))))
+
+    ;; 2E. Tight instant crash-loop terminates cleanly after exact max-restarts=3
+    (let* ((sl (sup/start-supervisor-opts 'one-for-one
+                 (list (list 'boom instant-crash-worker nil))
+                 3 10))
+           (_ml (monitor sl)))
+      (assert-ok "loop-max-3"
+        (recv-match ((list 'sup-max-restarts 'boom _ 3) t) ((:after 5000) nil)))
+      (assert-ok "loop-sup-clean-exit"
+        (recv-match ((list 'down p 'normal) :when (equal p sl) t) ((:after 5000) nil))))
+    t))
+
+;; ============================================================================
+;; Phase 3: lib/acr_cluster.aln TLS Framing, DoS Resilience & Registry Hardening
+;; ============================================================================
+
+;; Send n rapid raw TCP garbage probes to port to verify tls-accept-loop never exits on fast errors.
+(def- send-garbage-probes ((port i64) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd)
+        nil
+        (progn
+          (net/acr-tcp-write-opt fd "NOT_TLS_GARBAGE\r\n" 1000)
+          (net/acr-tcp-close fd)
+          (send-garbage-probes port (fx- rem 1)))))))
+
+;; Sleep helper using a dedicated actor so caller mailbox traffic does not cut the sleep short.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (let ((me (self)))
+    (spawn (lambda () (recv-timeout ms) (send me 'r12-slept)) nil)
+    (recv-match ('r12-slept t) ((:after (fx+ ms 5000)) nil))))
+
+;; Send each byte of s in its own 1-byte encrypted TLS record to exercise partial-header & multi-chunk reassembly.
+(def- send-byte-by-byte ((conn tls/TLSConnection) (s str) (i i64) (n i64)) -> (? tls/TLSConnection) !io
+  (if (fx>= i n)
+    conn
+    (let ((c2 (tls/acr-tls-write conn (sub s i (fx+ i 1)))))
+      (if (null c2) nil (send-byte-by-byte c2 s (fx+ i 1) n)))))
+
+;; Completion notice a raw TLS adversary sends its test driver: (adv-done mode ok).
+(type AdvNotice (list (? (or sym bool))))
+
+;; Raw TLS server that replies with 'slowloris, 'trailing, or 'split-1b (1-byte records across header+body).
+(def- raw-tls-adversary ((lfd i64) (cert-der str) (seed str) (mode sym) (parent (pid AdvNotice))) -> bool (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-accept lfd cert-der seed 5000)))
+    (if (null conn)
+      (progn (send parent (list 'adv-done mode nil)) nil)
+      (let ((rd (tls/acr-tls-read conn 5000)))
+        (if (or (null rd) (eq (cdr rd) 'eof))
+          (progn (tls/acr-tls-close conn) (send parent (list 'adv-done mode nil)) nil)
+          (let ((c1 (car rd)))
+            (cond
+              ((eq mode 'trailing)
+               (let* ((valid-reply (cat (u32-be 2) "OK"))
+                      (c2 (tls/acr-tls-write c1 (cat valid-reply "EXTRA"))))
+                 (if (not (null c2)) (tls/acr-tls-close c2) nil)
+                 (send parent (list 'adv-done mode t))
+                 t))
+              ((eq mode 'split-1b)
+               (let* ((frame (cat (u32-be 5) "SPLIT"))
+                      (c2 (send-byte-by-byte c1 frame 0 (len frame))))
+                 (if (not (null c2)) (tls/acr-tls-close c2) nil)
+                 (send parent (list 'adv-done mode t))
+                 t))
+              (t
+               ;; slowloris: advertise a 10-byte payload, drip 1 byte every 70ms (exceeds 180ms total budget).
+               (let ((c2 (tls/acr-tls-write c1 (u32-be 10))))
+                 (if (null c2)
+                   (progn (send parent (list 'adv-done mode t)) t)
+                   (let ((fin (drip-bytes c2 10 70)))
+                     (if (not (null fin)) (tls/acr-tls-close fin) nil)
+                     (send parent (list 'adv-done mode t))
+                     t)))))))))))
+
+;; Drip rem 1-byte encrypted TLS records spaced by delay-ms until peer closes or rem reaches 0.
+(def- drip-bytes ((conn tls/TLSConnection) (rem i64) (delay-ms i64)) -> (? tls/TLSConnection) (!io !actors)
+  (if (fx<= rem 0)
+    conn
+    (progn
+      (sleep-ms delay-ms)
+      (let ((c2 (tls/acr-tls-write conn "x")))
+        (if (null c2) nil (drip-bytes c2 (fx- rem 1) delay-ms))))))
+
+;; Start a cluster node retrying +3 on port collision, returning (cons node port).
+(def- cluster-start-retry ((nid i64) (port i64) (tries i64)) -> (pair cluster/ClusterNode i64) (!net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cluster/cluster-start nid port)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) (cons (at r 1) port))
+      ((fx> tries 1) (cluster-start-retry nid (fx+ port 3) (fx- tries 1)))
+      (t (cons (cluster/cluster-start nid port) port)))))
+
+;; Find local actor ID of target on node nid by scanning [cur..limit]; local ids are not reused, so the registry
+;; started in phase 3D sits past every actor the earlier phases spawned.
+(def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
+  (cond
+    ((fx> cur limit) -1)
+    ((equal (make-pid nid cur) target) cur)
+    (t (find-local-id nid target (fx+ cur 1) limit))))
+
+;; Poll cluster-whereis until target-pid matches or retries exhaust.
+(def- (wait-whereis-eq m) ((c cluster/ClusterNode) (name str) (want (pid m)) (tries i64)) -> bool (!actors !dyn)
+  (if (fx<= tries 0)
+    nil
+    (let ((p (cluster/cluster-whereis c name)))
+      (if (and (not (null p)) (equal p want))
+        t
+        (progn
+          (recv-timeout 25)
+          (wait-whereis-eq c name want (fx- tries 1)))))))
+
+;; Poll cluster-nodes (sleeping between polls without touching the caller's mailbox) until node nid has left the
+;; cluster view, or give up when retries exhaust.
+(def- wait-node-gone ((c cluster/ClusterNode) (nid i64) (tries i64)) -> bool (!actors !dyn)
+  (cond
+    ((null (member nid (cluster/cluster-nodes c))) t)
+    ((fx<= tries 0) nil)
+    (t
+     (sleep-ms 25)
+     (wait-node-gone c nid (fx- tries 1)))))
+
+;; Echo worker protocol: 'quit, or (ping reply-to) answered with 'pong.
+(type EchoMsg (or sym (list (or sym (pid sym)))))
+
+;; Echo worker for cluster registry verification.
+(def- cluster-echo-worker () -> sym (!actors !dyn)
+  (let ((m (recv)))
+    (cond
+      ((eq m 'quit) 'done)
+      ((and (pairp m) (eq (car m) 'ping))
+       (send (nth 1 m) 'pong)
+       (cluster-echo-worker))
+      (t (cluster-echo-worker)))))
+
+;; Child Node 2 command loop supporting repeated cluster-connect and clean shutdown.
+(def- peer2-cmd-loop ((c2 cluster/ClusterNode) (p1 i64) (reg1-lid i64) (w (pid EchoMsg))) -> i64 (!net !actors !dyn)
+  (let ((m (recv-timeout 15000)))
+    (if (null m)
+      (progn (send w 'quit) (cluster/cluster-stop c2) 2)
+      (let ((cmd (cdr m)))
+        (cond
+          ((eq cmd 'peer2-exit)
+           (send w 'quit)
+           (cluster/cluster-stop c2)
+           0)
+          ((and (pairp cmd) (eq (car cmd) 'peer2-reconnect) (pairp (cdr cmd)))
+           (let ((ok (cluster/cluster-connect c2 1 "127.0.0.1" p1 (make-pid 1 reg1-lid))))
+             (send (car (cdr cmd)) (list 'peer2-reconn-res ok))
+             (peer2-cmd-loop c2 p1 reg1-lid w)))
+          (t (peer2-cmd-loop c2 p1 reg1-lid w)))))))
+
+;; Child Node 2 helper: connects to Node 1, registers named worker, handles repeat-connect and exit commands.
+(def- run-peer2 ((p1 i64) (p2 i64) (reg1-lid i64) (svc-name str)) -> i64 (!io !net !actors !try !dyn)
+  (let* ((c2p (cluster-start-retry 2 p2 16))
+         (c2 (car c2p))
+         (ok (cluster/cluster-connect c2 1 "127.0.0.1" p1 (make-pid 1 reg1-lid)))
+         (_c (assert-ok "peer2-connect" ok))
+         (w (spawn cluster-echo-worker nil))
+         (_r (assert-ok "peer2-register" (cluster/cluster-register c2 svc-name w))))
+    (send (make-pid 1 1) (list 'peer2-up svc-name w (self)))
+    (peer2-cmd-loop c2 p1 reg1-lid w)))
+
+;; Deliver a deliberately malformed wire message past the typed registry mailbox protocol (as a hostile peer would).
+(def- (send-raw m n) ((p (pid m)) (msg n)) -> bool (!actors !dyn)
+  (let ((wire (if (fx= 0 1) 'wire msg)))
+    (send p wire)
+    t))
+
+;; Execute Phase 3: TLS framing, accept-loop DoS survival, registry resilience & stale-peer reconnection.
+(def- test-phase3-cluster ((exe str)) -> bool (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((cert-pair (tls/acr-tls-self-signed-cert))
+         (cert-der (car cert-pair))
+         (seed (cdr cert-pair))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (me (self)))
+    (if (null pub)
+      (error "t_r12: cert pubkey nil")
+      (progn
+        ;; 3A. cluster-tls-listen synchronous validation
+        (assert-raises "tls-listen-bad-seed"
+          (lambda () (cluster/cluster-tls-listen 0 cert-der "too-short" (lambda ((s str)) s))))
+        (assert-raises "tls-listen-bad-cert"
+          (lambda () (cluster/cluster-tls-listen 0 "not-a-cert" seed (lambda ((s str)) s))))
+        (assert-raises "tls-listen-bad-port"
+          (lambda () (cluster/cluster-tls-listen 70000 cert-der seed (lambda ((s str)) s))))
+
+        ;; 3B. tls-accept-loop survives 15 rapid garbage TCP probes, an idle TCP client never blocks
+        ;;     new pinned TLS clients (<500ms x64) or cluster-tls-stop (<500ms), and small/empty/multi-record RPCs work
+        (let* ((srv (cluster/cluster-tls-listen 0 cert-der seed (lambda ((req str)) -> str (cat "R12:" req))))
+               (tport (cluster/cluster-tls-port srv)))
+          (assert-ok "tls-garbage-probes-sent" (send-garbage-probes tport 15))
+          ;; Open an idle raw TCP socket (sends 0 bytes, stays open during real TLS RPC AND cluster-tls-stop!)
+          (let ((idle-fd (net/acr-tcp-connect-opt "127.0.0.1" tport 2000)))
+            (assert-ok "tls-idle-tcp-connected" (not (null idle-fd)))
+            (recv-timeout 25)
+            (let* ((t-conn0 (sys-time-ns))
+                   (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" tport pub 5000)))
+              (if (null conn)
+                (progn
+                  (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                  (cluster/cluster-tls-stop srv)
+                  (error "t_r12: tls server blocked or died after idle/garbage clients"))
+                (let ((r1 (cluster/cluster-tls-send conn "hello" 5000))
+                      (conn-ms (fx/ (fx- (sys-time-ns) t-conn0) 1000000)))
+                  (if (null r1)
+                    (progn
+                      (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                      (cluster/cluster-tls-stop srv)
+                      (error "t_r12: tls rpc1 failed"))
+                    (progn
+                      (assert-ok (cat "tls-unblocked-by-idle-ms=" (str conn-ms)) (fx< conn-ms 1500))
+                      (assert-ok "tls-rpc-small" (equal (cdr r1) "R12:hello"))
+                      (let ((r2 (cluster/cluster-tls-send (car r1) "" 5000)))
+                        (if (null r2)
+                          (progn
+                            (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                            (cluster/cluster-tls-stop srv)
+                            (error "t_r12: tls rpc2 failed"))
+                          (progn
+                            (assert-ok "tls-rpc-empty" (equal (cdr r2) "R12:"))
+                            (let* ((big (cat (dbl-str "ABCD" 13) "Z"))
+                                   (r3 (cluster/cluster-tls-send (car r2) big 10000)))
+                              (if (null r3)
+                                (progn
+                                  (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                                  (cluster/cluster-tls-stop srv)
+                                  (error "t_r12: tls rpc3 failed"))
+                                (progn
+                                  (assert-ok "tls-rpc-multirecord" (equal (cdr r3) (cat "R12:" big)))
+                                  (cluster/cluster-tls-close (car r3))))))))))
+                  ;; Stop listener WHILE idle-fd is STILL open: cluster-tls-stop must finish promptly (<500ms)!
+                  (let* ((t-stop0 (sys-time-ns))
+                         (st-ok (cluster/cluster-tls-stop srv))
+                         (stop-ms (fx/ (fx- (sys-time-ns) t-stop0) 1000000))
+                         (post-conn (net/acr-tcp-connect-opt "127.0.0.1" tport 300)))
+                    (if (not (null idle-fd)) (net/acr-tcp-close idle-fd) nil)
+                    (if (not (null post-conn)) (net/acr-tcp-close post-conn) nil)
+                    (assert-ok "tls-stop-returned-true" st-ok)
+                    (assert-ok (cat "tls-stop-prompt-with-idle-ms=" (str stop-ms)) (fx< stop-ms 500))
+                    (assert-ok "tls-port-closed-after-stop" (null post-conn))))))))
+
+        ;; 3C. Trailing unsolicited bytes, combined >64 empty records, & Slow-Loris cumulative deadline
+        (let ((lp (net/acr-tcp-listen-opt 0)))
+          (if (null lp)
+            (error "t_r12: raw tls listen failed")
+            (let ((lfd (car lp))
+                  (lport (cdr lp)))
+              ;; Trailing bytes scenario
+              (spawn (lambda () (raw-tls-adversary lfd cert-der seed 'trailing me)) nil)
+              (let ((ct (cluster/cluster-tls-connect-pinned "127.0.0.1" lport pub 5000)))
+                (if (null ct)
+                  (progn (net/acr-tcp-close lfd) (error "t_r12: trailing connect failed"))
+                  (assert-ok "tls-reject-trailing-bytes" (null (cluster/cluster-tls-send ct "hi" 5000)))))
+              (assert-ok "adv-trailing-done"
+                (recv-match ((list 'adv-done 'trailing ok) ok) ((:after 5000) nil)))
+              ;; 1-byte-per-record split header+body reassembly exercises partial-header + rem-empty handoff
+              (spawn (lambda () (raw-tls-adversary lfd cert-der seed 'split-1b me)) nil)
+              (let ((ce (cluster/cluster-tls-connect-pinned "127.0.0.1" lport pub 5000)))
+                (if (null ce)
+                  (progn (net/acr-tcp-close lfd) (error "t_r12: split-1b connect failed"))
+                  (let ((rs (cluster/cluster-tls-send ce "sp" 5000)))
+                    (assert-ok "tls-split-1b-ok" (and (not (null rs)) (equal (cdr rs) "SPLIT")))
+                    (if (not (null rs)) (cluster/cluster-tls-close (car rs)) nil))))
+              (assert-ok "adv-split-1b-done"
+                (recv-match ((list 'adv-done 'split-1b ok) ok) ((:after 5000) nil)))
+              ;; Slow-Loris scenario: 180ms total budget vs 10 x 70ms = 700ms drip
+              (spawn (lambda () (raw-tls-adversary lfd cert-der seed 'slowloris me)) nil)
+              (let ((cs (cluster/cluster-tls-connect-pinned "127.0.0.1" lport pub 5000)))
+                (if (null cs)
+                  (progn (net/acr-tcp-close lfd) (error "t_r12: slowloris connect failed"))
+                  (let* ((t0 (sys-time-ns))
+                         (res (cluster/cluster-tls-send cs "drip" 180))
+                         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                    (assert-ok "tls-slowloris-rejected" (null res))
+                    (assert-ok (cat "tls-slowloris-bounded-ms=" (str dt-ms)) (fx< dt-ms 650)))))
+              (assert-ok "adv-slowloris-done"
+                (recv-match ((list 'adv-done 'slowloris ok) ok) ((:after 5000) nil)))
+              (net/acr-tcp-close lfd))))
+
+        ;; 3D. Cluster registry malformed-message / BigInt / improper-alist survival,
+        ;;     repeated cluster-connect (0 :noconnection), forged peer-hello rejection, and stale-peer reconnect
+        (let* ((base (fx+ 29000 (fxand (fxshr (sys-time-ns) 8) 1023)))
+               (c1p (cluster-start-retry 1 base 16))
+               (c1 (car c1p))
+               (p1 (cdr c1p))
+               (reg1 (cluster/cluster-reg-pid c1))
+               (reg1-lid (find-local-id 1 reg1 1 1048576))
+               (pfx (self-exec-prefix exe))
+               (cookie "acr_r12_cluster_cookie_0123456789abcdef")
+               (huge-id (* 1000000000000000 100000000)))
+          (assert-ok "reg1-lid-ok" (fx> reg1-lid 0))
+          ;; Send malformed messages, improper alist tails, and BigInt node/port/ref values directly to reg1!
+          (send-raw reg1 'garbage-atom)
+          (send-raw reg1 (list 'cmd-register))
+          (send-raw reg1 (list 'cmd-register me 123 'not-a-pid))
+          (send-raw reg1 (list 'cmd-whereis me))
+          (send-raw reg1 (list 'peer-hello 2))
+          (send-raw reg1 (list 'peer-hello 1 "127.0.0.1" p1 reg1 nil me))
+          (send-raw reg1 (list 'peer-hello 2 "127.0.0.1" 0 reg1 (cons (list "x" me) 5) me))
+          (send-raw reg1 (list 'peer-hello 99 "127.0.0.1" p1 (make-pid 99 1) (list (list "self-hijack" me)) me))
+          (send-raw reg1 (list 'peer-hello huge-id "127.0.0.1" 12345 reg1 nil me))
+          (send-raw reg1 (list 'peer-hello 2 "127.0.0.1" huge-id reg1 nil me))
+          (send-raw reg1 (list 'peer-hello-ack 2))
+          (send-raw reg1 (list 'peer-hello-ack 2 reg1 (cons 1 2) me))
+          (send-raw reg1 (list 'peer-hello-ack huge-id reg1 nil me))
+          (send-raw reg1 (list 'cmd-add-peer me huge-id "127.0.0.1" 12345 reg1))
+          (send-raw reg1 (list 'peer-reg 999 "not-a-pid"))
+          (send-raw reg1 (list 'peer-unreg))
+          (send-raw reg1 (list ':DOWN))
+          (send-raw reg1 (list ':DOWN huge-id me 'error))
+          (send-raw reg1 (list 'down))
+          ;; Self-connect & bad port must return nil cleanly
+          (assert-ok "cluster-reject-self-connect"
+            (null (cluster/cluster-connect c1 1 "127.0.0.1" p1 reg1)))
+          (assert-ok "cluster-reject-bad-port"
+            (null (cluster/cluster-connect c1 2 "127.0.0.1" 0 reg1)))
+          ;; Registry still alive and unpoisoned after all malformed/BigInt/improper-alist traffic!
+          (assert-ok "reg-no-self-hijack" (null (cluster/cluster-whereis c1 "self-hijack")))
+          (let ((loc (spawn cluster-echo-worker nil)))
+            (assert-ok "reg-alive-register" (cluster/cluster-register c1 "local-ok" loc))
+            (assert-ok "reg-alive-whereis" (equal (cluster/cluster-whereis c1 "local-ok") loc))
+            (assert-ok "reg-alive-unreg" (cluster/cluster-unregister c1 "local-ok"))
+            (send loc 'quit))
+          ;; Live peer tests: repeated cluster-connect (0 :noconnection), forged peer-hello hijack rejection,
+          ;; and genuine stale-peer reconnect after incarnation #1 exits!
+          (let* ((cmd-a (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
+                          (append pfx (list "--peer2" (str p1) (str (fx+ p1 1)) (str reg1-lid) "svc-inc1"))))
+                 (ha (proc-spawn cmd-a))
+                 (info-a (recv-match
+                           ((list 'peer2-up "svc-inc1" wa pa) (vec wa pa))
+                           ((:after 15000) nil))))
+            (if (null info-a)
+              (error "t_r12: peer2 incarnation 1 failed to start")
+              (let* ((wa (at info-a 0))
+                     (pa (at info-a 1))
+                     (_v1 (assert-ok "peer2-inc1-visible" (wait-whereis-eq c1 "svc-inc1" wa 80)))
+                     (ref-live (monitor wa)))
+                (assert-ok "live-mon-ref-pos" (and (numberp ref-live) (fx> ref-live 0)))
+                ;; 1. Repeated cluster-connect from live Node 2 must succeed with ZERO :noconnection!
+                (send pa (list 'peer2-reconnect me))
+                (assert-ok "repeat-connect-ok"
+                  (recv-match ((list 'peer2-reconn-res ok) ok) ((:after 5000) nil)))
+                ;; 2. Forged peer-hello targeting live Node 2 (different fake port/reg) & forged ack MUST be rejected!
+                (send-raw reg1 (list 'peer-hello 2 "127.0.0.1" (fx+ p1 9) (make-pid 2 999) (list (list "hijacked" me)) me))
+                (send-raw reg1 (list 'peer-hello-ack 2 (make-pid 99 9) (list (list "ack-poison" me)) me))
+                ;; Wait 150ms and verify ref-live did NOT receive :noconnection and no poisoned name appeared!
+                (let ((spurious (recv-match
+                                  ((list ':DOWN r _p _reason) :when (fx= r ref-live) 'flushed)
+                                  ((:after 150) 'alive))))
+                  (assert-ok "repeat-and-forge-zero-noconnection" (eq spurious 'alive)))
+                (assert-ok "forged-hello-no-poison" (null (cluster/cluster-whereis c1 "hijacked")))
+                (assert-ok "forged-ack-no-poison" (null (cluster/cluster-whereis c1 "ack-poison")))
+                (send wa (list 'ping me))
+                (assert-ok "live-worker-still-responds" (recv-match ('pong t) ((:after 5000) nil)))
+                (cluster/demonitor ref-live)
+                ;; 3. Stop incarnation 1 and immediately launch incarnation 2 on a different port with same node-id 2!
+                (send pa 'peer2-exit)
+                ;; Node id 2 is reused only after incarnation 1 has exited and node 1's failure detector has
+                ;; evicted it: a second live incarnation of one node id is not a supported cluster topology.
+                (drain-proc-loop ha "")
+                (assert-ok "peer2-inc1-exit-0" (fx= (proc-wait ha) 0))
+                (assert-ok "peer2-inc1-evicted" (wait-node-gone c1 2 400))
+                (let* ((cmd-b (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
+                                (append pfx (list "--peer2" (str p1) (str (fx+ p1 5)) (str reg1-lid) "svc-inc2"))))
+                       (hb (proc-spawn cmd-b))
+                       (info-b (recv-match
+                                 ((list 'peer2-up "svc-inc2" wb pb) (vec wb pb))
+                                 ((:after 15000) nil))))
+                  (if (null info-b)
+                    (error "t_r12: peer2 incarnation 2 failed to reconnect")
+                    (let ((wb (at info-b 0))
+                          (pb (at info-b 1)))
+                      (assert-ok "peer2-inc2-visible" (wait-whereis-eq c1 "svc-inc2" wb 80))
+                      (send wb (list 'ping me))
+                      (assert-ok "peer2-inc2-rpc" (recv-match ('pong t) ((:after 5000) nil)))
+                      (send pb 'peer2-exit)
+                      (drain-proc-loop hb "")
+                      (assert-ok "peer2-inc2-exit-0" (fx= (proc-wait hb) 0))))))))
+          (assert-ok "cluster-stop-c1" (cluster/cluster-stop c1))
+          t)))))
+
+;; Entry point dispatching parent vs peer2 child role with ALIEN_NODE_COOKIE bootstrapped.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (cond
+      ((equal mode "--peer2")
+       (run-peer2 (parse-dec (nth 2 argv)) (parse-dec (nth 3 argv)) (parse-dec (nth 4 argv)) (nth 5 argv)))
+      ((equal mode "--parent")
+       (test-phase1-net-dns)
+       (test-phase2-supervisor)
+       (test-phase3-cluster exe)
+       (print "PASS t_r12_acr_net_sup_cluster: dns_hardening=ok sup_order_validate_loop=ok cluster_tls_dos_reconn=ok")
+       0)
+      (t
+       (let* ((pfx (self-exec-prefix exe))
+              (cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_r12_cluster_cookie_0123456789abcdef")
+                     (append pfx (list "--parent"))))
+              (h (proc-spawn cmd))
+              (out (drain-proc-loop h ""))
+              (rc (proc-wait h)))
+         (if (fx> (len out) 0) (print out) nil)
+         rc)))))

@@ -1,0 +1,246 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Lane-for-lane parity of the family 3 maps that -O2 gives a 256-bit arm on x86-64 beside the 128-bit one (selected on
+;; the AVX2 startup flag, exit through vzeroupper): `f32` add / mul maps with vector and scalar-broadcast operands
+;; (vaddps / vmulps / vbroadcastss ymm), `i32` xor / or maps (vpxor / vpor ymm, vpbroadcast via vbroadcastss), `u8`
+;; xor / or maps (32 lanes per vector) and `i64` fills of one and two vectors (the single-latch SLP plan, vpxor /
+;; vbroadcastsd ymm). 128-bit-only shapes ride along as controls: an `f32` sub, an in-place `f32` map (the dispatch
+;; rejects dst == src) and an overflow-tracked `i32` add. Every kernel runs trip counts 0..35 at start offsets 0, 1 and
+;; 3 over IEEE-754 `f32` corner bit patterns (signed zeros, infinities, FLT_MAX, subnormals, quiet and signaling NaN
+;; payloads of both signs, values that round) and integer corners, and is compared bit for bit with a list-based
+;; scalar reference (no vectorizer touches lists). An `f32` scalar operand that is not exactly representable in `f32`
+;; (0.1, 1e300, NaN) keeps the scalar loop through the dispatch's exactness test. The printed checksums count every
+;; NaN as 1 (payload choice differs between x86-64 and AArch64; the bit comparison covers it on the running target).
+;; Every `f32` lane is built by narrowing an `f64`, so every NaN lane is quiet.
+
+;; 24 `f32` corners as the f64 bit patterns of their exact widening: 1.5 -2.25 0 -0 FLT_MAX inf -0.75 -inf 7
+;; qNaN(payload) 0.1f min-subnormal 2 -qNaN(payload) 3.4e38 qNaN(payload 1) -1e-38 max-subnormal 5.5 -qNaN 0.3f
+;; min-normal -4 1+ulp.
+(def- f32-corners () -> list
+  (list (bits->f64 4609434218613702656) (bits->f64 13835621005235585024) 0.0 (bits->f64 9223372036854775808)
+        (bits->f64 5183643170566569984) (bits->f64 9218868437227405312) (bits->f64 13828302655841107968)
+        (bits->f64 18442240474082181120) 7.0 (bits->f64 9221160268820643840) (bits->f64 4591870180174331904)
+        (bits->f64 3936146074321813504) 2.0 (bits->f64 18444532305675419648) (bits->f64 5183635696786604032)
+        (bits->f64 9222246137484804096) (bits->f64 13261756180557987840) (bits->f64 4039728864677593088) 5.5
+        (bits->f64 18444492274432737280) (bits->f64 4599075939685498880) (bits->f64 4039728865751334912) -4.0
+        (bits->f64 4607182419336888320)))
+
+;; 12 `i32` corners (both extremes of the range, signs, bit patterns).
+(def- i32-corners () -> list
+  (list 0 -1 2147483647 -2147483648 1431655765 -1431655766 7 -8 65535 -65536 305419896 -19088744))
+
+;; 12 byte corners.
+(def- u8-corners () -> list (list 0 255 1 128 127 170 85 15 240 254 3 200))
+
+;; List of m elements of the corner list `cs` (length `nc`) starting at corner `k`, stepping by `st`.
+(def- clist ((cs list) (nc i64) (k i64) (st i64) (m i64) (acc list)) -> list
+  (if (fx<= m 0) (reverse acc) (clist cs nc (fx+ k st) st (fx- m 1) (cons (nth (fxmod k nc) cs) acc))))
+
+;; The bit patterns of the exact `f64` widenings of the first n lanes of the `f32-vec` v, as a list (injective here:
+;; every f32 NaN lane is quiet).
+(def- bits-of-f32 ((v f32-vec) (n i64)) -> list (wbits v 0 n nil))
+
+;; Loop of bits-of-f32.
+(def- wbits ((v f32-vec) (i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n) (reverse acc) (wbits v (fx+ i 1) n (cons (f64->bits (f32-vec-ref v i)) acc))))
+
+;; Kernel 1 (f32 map, 256-bit arm): out[i] = a[i] + b[i].
+(def- k-fadd ((out !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) out (k-fadd (f32-vec-set out i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 2 (f32 map, 256-bit arm): out[i] = a[i] * b[i].
+(def- k-fmul ((out !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) out (k-fmul (f32-vec-set out i (f64* (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 3 (f32 scalar map, 256-bit arm when s is exactly an f32): out[i] = a[i] * s.
+(def- k-fmuls ((out !f32-vec) (a f32-vec) (s f64) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) out (k-fmuls (f32-vec-set out i (f64* (f32-vec-ref a i) s)) a s (fx+ i 1) n)))
+
+;; Kernel 4 (f32 scalar map, broadcast first operand): out[i] = s + a[i].
+(def- k-fadds ((out !f32-vec) (a f32-vec) (s f64) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) out (k-fadds (f32-vec-set out i (f64+ s (f32-vec-ref a i))) a s (fx+ i 1) n)))
+
+;; Kernel 5 (f32 map, 128-bit only): out[i] = a[i] - b[i].
+(def- k-fsub ((out !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) out (k-fsub (f32-vec-set out i (f64- (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 6 (in-place f32 map: dst == src keeps the scalar loop): v[i] = v[i] * b[i].
+(def- k-finpl ((v !f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (k-finpl (f32-vec-set v i (f64* (f32-vec-ref v i) (f32-vec-ref b i))) b (fx+ i 1) n)))
+
+;; Kernel 7 (i32 map, 256-bit arm): out[i] = a[i] xor b[i].
+(def- k-ixor ((out !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) out (k-ixor (i32-vec-set out i (fxxor (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 8 (i32 scalar map, 256-bit arm): out[i] = a[i] or s.
+(def- k-iors ((out !i32-vec) (a i32-vec) (s i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) out (k-iors (i32-vec-set out i (fxor (i32-vec-ref a i) s)) a s (fx+ i 1) n)))
+
+;; Kernel 9 (overflow-tracked i32 map, 128-bit only): out[i] = a[i] + b[i] (inputs below 2^30 in magnitude).
+(def- k-iadd ((out !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) out (k-iadd (i32-vec-set out i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 10 (u8 map, 32 lanes per 256-bit vector): out[i] = a[i] xor b[i].
+(def- k-bxor ((out !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (k-bxor (u8-vec-set out i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 11 (u8 map, 32 lanes per 256-bit vector): out[i] = a[i] or b[i].
+(def- k-bor ((out !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (k-bor (u8-vec-set out i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Kernel 12 (i64 fill, single-latch SLP plan with a 256-bit arm): v[i] = k.
+(def- k-fill ((v !i64-vec) (k i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (k-fill (i64-vec-set v i k) k (fx+ i 1) n)))
+
+;; Kernel 13 (two i64 fills, one SLP lane group per vector): p[i] = k, q[i] = -1.
+(def- k-fill2 ((p !i64-vec) (q !i64-vec) (k i64) (i i64) (n i64)) -> list
+  (if (fx>= i n) (list p q) (k-fill2 (i64-vec-set p i k) (i64-vec-set q i -1) k (fx+ i 1) n)))
+
+;; Scalar f32 reference over the widened lane lists (k selects the formula; the caller narrows to f32).
+(def- fref ((k i64) (as list) (bs list) (s f64) (acc list)) -> list
+  (if (null as)
+    (reverse acc)
+    (let* ((x (car as))
+           (y (if (pairp bs) (car bs) 0.0))
+           (r (cond ((fx= k 1) (f64+ x y)) ((fx= k 2) (f64* x y)) ((fx= k 3) (f64* x s)) ((fx= k 4) (f64+ s x))
+                    ((fx= k 5) (f64- x y)) (t 0.0))))
+      (fref k (cdr as) (if (pairp bs) (cdr bs) nil) s (cons r acc)))))
+
+;; Scalar integer reference over lists (k selects the formula).
+(def- iref ((k i64) (as list) (bs list) (s i64) (acc list)) -> list
+  (if (null as)
+    (reverse acc)
+    (let* ((x (car as))
+           (y (if (pairp bs) (car bs) 0))
+           (r (cond ((fx= k 7) (fxxor x y)) ((fx= k 8) (fxor x s)) ((fx= k 9) (fx+ x y)) (t 0))))
+      (iref k (cdr as) (if (pairp bs) (cdr bs) nil) s (cons r acc)))))
+
+;; Widened lanes [0, m) of an f32-vec as a list (lists are never vectorized).
+(def- f32-list ((v f32-vec) (i i64) (m i64) (acc list)) -> list
+  (if (fx>= i m) (reverse acc) (f32-list v (fx+ i 1) m (cons (f32-vec-ref v i) acc))))
+
+;; Lanes [lo, hi) of the f32-vec v whose bits differ from the f32 narrowing of the matching reference list elements
+;; (`rs` covers lanes [0, hi)); the other lanes must keep the bits of the input `in`.
+(def- fmism ((v f32-vec) (in f32-vec) (rs list) (lo i64) (hi i64) (m i64)) -> i64
+  (fmism-go (bits-of-f32 v m) (bits-of-f32 (f32-vec-from-list rs) (len rs)) (bits-of-f32 in m) 0 lo hi 0))
+
+;; Loop of fmism over the lane bit lists from lane j.
+(def- fmism-go ((got list) (want list) (orig list) (j i64) (lo i64) (hi i64) (acc i64)) -> i64
+  (if (null got)
+    acc
+    (let ((ok (if (and (fx>= j lo) (fx< j hi)) (equal (car got) (car want)) (equal (car got) (car orig)))))
+      (fmism-go (cdr got) (if (pairp want) (cdr want) nil) (cdr orig) (fx+ j 1) lo hi (if ok acc (fx+ acc 1))))))
+
+;; Integer lanes [lo, hi) of v that differ from the reference list `rs` (lanes [0, hi)), lanes outside it from `orig`.
+(def- imism ((get-fn (fn (i64) i64)) (rs list) (orig list) (j i64) (lo i64) (hi i64) (m i64) (acc i64)) -> i64
+  (if (fx>= j m)
+    acc
+    (let ((ok (if (and (fx>= j lo) (fx< j hi)) (fx= (get-fn j) (car rs)) (fx= (get-fn j) (car orig)))))
+      (imism get-fn (if (pairp rs) (cdr rs) nil) (if (pairp orig) (cdr orig) nil) (fx+ j 1) lo hi m (if ok acc (fx+ acc 1))))))
+
+;; The first n elements of the list xs, padded to n with `pad`.
+(def- takep ((xs list) (n i64) (pad i64) (acc list)) -> list
+  (if (fx<= n 0) (reverse acc) (takep (if (pairp xs) (cdr xs) nil) (fx- n 1) pad (cons (if (pairp xs) (car xs) pad) acc))))
+
+;; Reference list of lanes [0, hi): the input lanes below lo, the formula results from lo.
+(def- splice ((orig list) (res list) (j i64) (lo i64) (hi i64) (acc list)) -> list
+  (if (fx>= j hi) (reverse acc)
+    (splice (cdr orig) (cdr res) (fx+ j 1) lo hi (cons (if (fx< j lo) (car orig) (car res)) acc))))
+
+;; Mismatches of the f32 kernels at start lo, trip count n, corner starts ka / kb, scalar operand s.
+(def- run-f32 ((lo i64) (n i64) (ka i64) (kb i64) (s f64)) -> i64
+  (let* ((hi (fx+ lo n)) (m (fx+ hi 3))
+         (a (f32-vec-from-list (clist (f32-corners) 24 ka 5 m nil)))
+         (b (f32-vec-from-list (clist (f32-corners) 24 kb 7 m nil)))
+         (o (f32-vec-from-list (clist (f32-corners) 24 (fx+ ka 3) 11 m nil)))
+         (al (f32-list a 0 m nil)) (bl (f32-list b 0 m nil)) (ol (f32-list o 0 m nil)))
+    (fx+ (fx+ (fx+ (fmism (k-fadd (f32-vec-from-list ol) a b lo hi) o (splice ol (fref 1 al bl s nil) 0 lo hi nil) lo hi m)
+                   (fmism (k-fmul (f32-vec-from-list ol) a b lo hi) o (splice ol (fref 2 al bl s nil) 0 lo hi nil) lo hi m))
+              (fx+ (fmism (k-fmuls (f32-vec-from-list ol) a s lo hi) o (splice ol (fref 3 al nil s nil) 0 lo hi nil) lo hi m)
+                   (fmism (k-fadds (f32-vec-from-list ol) a s lo hi) o (splice ol (fref 4 al nil s nil) 0 lo hi nil) lo hi m)))
+         (fx+ (fmism (k-fsub (f32-vec-from-list ol) a b lo hi) o (splice ol (fref 5 al bl s nil) 0 lo hi nil) lo hi m)
+              (fmism (k-finpl (f32-vec-from-list al) b lo hi) a (splice al (fref 2 al bl s nil) 0 lo hi nil) lo hi m)))))
+
+;; Mismatches of the i32 kernels at start lo, trip count n, corner starts ka / kb, scalar operand s.
+(def- run-i32 ((lo i64) (n i64) (ka i64) (kb i64) (s i64)) -> i64
+  (let* ((hi (fx+ lo n)) (m (fx+ hi 3))
+         (al (clist (i32-corners) 12 ka 5 m nil)) (bl (clist (i32-corners) 12 kb 7 m nil))
+         (ol (clist (i32-corners) 12 (fx+ ka 1) 11 m nil))
+         (hal (map-sar al)) (hbl (map-sar bl))
+         (a (i32-vec-from-list al)) (b (i32-vec-from-list bl))
+         (ha (i32-vec-from-list hal)) (hb (i32-vec-from-list hbl))
+         (r7 (k-ixor (i32-vec-from-list ol) a b lo hi))
+         (r8 (k-iors (i32-vec-from-list ol) a s lo hi))
+         (r9 (k-iadd (i32-vec-from-list ol) ha hb lo hi)))
+    (fx+ (fx+ (imism (lambda ((j i64)) -> i64 (i32-vec-ref r7 j)) (splice ol (iref 7 al bl s nil) 0 lo hi nil) ol 0 lo hi m 0)
+              (imism (lambda ((j i64)) -> i64 (i32-vec-ref r8 j)) (splice ol (iref 8 al nil s nil) 0 lo hi nil) ol 0 lo hi m 0))
+         (imism (lambda ((j i64)) -> i64 (i32-vec-ref r9 j)) (splice ol (iref 9 hal hbl s nil) 0 lo hi nil) ol 0 lo hi m 0))))
+
+;; Every element of xs shifted right by 2 (so two of them add without leaving the i32 range).
+(def- map-sar ((xs list)) -> list (if (null xs) nil (cons (fxshr (car xs) 2) (map-sar (cdr xs)))))
+
+;; Mismatches of the u8 kernels at start lo, trip count n.
+(def- run-u8 ((lo i64) (n i64) (ka i64) (kb i64)) -> i64
+  (let* ((hi (fx+ lo n)) (m (fx+ hi 3))
+         (al (clist (u8-corners) 12 ka 5 m nil)) (bl (clist (u8-corners) 12 kb 7 m nil))
+         (ol (clist (u8-corners) 12 (fx+ ka 2) 11 m nil))
+         (a (u8-vec-from-list al)) (b (u8-vec-from-list bl))
+         (rx (k-bxor (u8-vec-from-list ol) a b lo hi))
+         (ro (k-bor (u8-vec-from-list ol) a b lo hi)))
+    (fx+ (imism (lambda ((j i64)) -> i64 (u8-vec-ref rx j)) (splice ol (iref 7 al bl 0 nil) 0 lo hi nil) ol 0 lo hi m 0)
+         (imism (lambda ((j i64)) -> i64 (u8-vec-ref ro j)) (splice ol (bor-l al bl nil) 0 lo hi nil) ol 0 lo hi m 0))))
+
+;; Elementwise or of two integer lists.
+(def- bor-l ((as list) (bs list) (acc list)) -> list
+  (if (or (null as) (null bs)) (reverse acc) (bor-l (cdr as) (cdr bs) (cons (fxor (car as) (car bs)) acc))))
+
+;; Mismatches of the i64 fills at start lo, trip count n, fill value k.
+(def- run-fill ((lo i64) (n i64) (k i64)) -> i64
+  (let* ((hi (fx+ lo n)) (m (fx+ hi 3))
+         (ol (takep (list 5 -5 6 -6 7 -7 8 -8) m 9 nil))
+         (kl (takep nil m k nil))
+         (ml (takep nil m -1 nil))
+         (r1 (k-fill (i64-vec-from-list ol) k lo hi))
+         (r2 (k-fill2 (i64-vec-from-list ol) (i64-vec-from-list ol) k lo hi)))
+    (fx+ (imism (lambda ((j i64)) -> i64 (i64-vec-ref r1 j)) (splice ol kl 0 lo hi nil) ol 0 lo hi m 0)
+         (fx+ (imism (lambda ((j i64)) -> i64 (i64-vec-ref (car r2) j)) (splice ol kl 0 lo hi nil) ol 0 lo hi m 0)
+              (imism (lambda ((j i64)) -> i64 (i64-vec-ref (cadr r2) j)) (splice ol ml 0 lo hi nil) ol 0 lo hi m 0)))))
+
+;; Mismatches of every kernel at trip count n and start lo over several corner starts and scalar operands (exact f32
+;; scalars 2.5, -0.0 and inf take the 256-bit arm; 0.1, 1e300 and NaN keep the scalar loop).
+(def- run-all ((lo i64) (n i64)) -> i64
+  (fx+ (fx+ (fx+ (run-f32 lo n 0 3 2.5) (run-f32 lo n 9 1 -0.0))
+            (fx+ (run-f32 lo n 5 13 (bits->f64 9218868437227405312)) (run-f32 lo n 2 7 0.1)))
+       (fx+ (fx+ (run-f32 lo n 11 4 1e300) (run-f32 lo n 6 17 (bits->f64 9221120237041090851)))
+            (fx+ (fx+ (run-i32 lo n 0 3 -1431655766) (run-i32 lo n 7 2 65535))
+                 (fx+ (fx+ (run-u8 lo n 0 3) (run-u8 lo n 5 8)) (fx+ (run-fill lo n 0) (run-fill lo n -123456789)))))))
+
+;; Total mismatches over trip counts n..35 at start offsets 0, 1 and 3.
+(def- sweep ((n i64) (acc i64)) -> i64
+  (if (fx> n 35) acc (sweep (fx+ n 1) (fx+ acc (fx+ (run-all 0 n) (fx+ (run-all 1 n) (run-all 3 n)))))))
+
+;; Checksum of the widened bits of lanes [0, n) of an f32-vec, every NaN counted as 1.
+(def- fsum ((v f32-vec) (n i64)) -> int (fsum-go v 0 n 0))
+
+;; Loop of fsum.
+(def- fsum-go ((v f32-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let ((x (f32-vec-ref v i)))
+      (fsum-go v (fx+ i 1) n (mod (+ (* acc 1000003) (if (f64= x x) (f64->bits x) 1)) 2305843009213693951)))))
+
+;; Checksum of integer lanes [0, n) read through get-fn.
+(def- isum ((get-fn (fn (i64) i64)) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) acc (isum get-fn (fx+ i 1) n (mod (+ (* acc 1000003) (get-fn i) 4294967296) 2305843009213693951))))
+
+;; Checksums of fixed 37-lane runs of the 256-bit kernels, then the total mismatch count over the sweep.
+(def main ()
+  (let* ((n 37) (m 40)
+         (a (f32-vec-from-list (clist (f32-corners) 24 0 5 m nil))) (b (f32-vec-from-list (clist (f32-corners) 24 3 7 m nil)))
+         (ia (i32-vec-from-list (clist (i32-corners) 12 0 5 m nil))) (ib (i32-vec-from-list (clist (i32-corners) 12 3 7 m nil)))
+         (ua (u8-vec-from-list (clist (u8-corners) 12 0 5 m nil))) (ub (u8-vec-from-list (clist (u8-corners) 12 3 7 m nil)))
+         (rx (k-ixor (i32-vec-make m 0) ia ib 0 n))
+         (rb (k-bxor (u8-vec-make m 0) ua ub 0 n))
+         (rf (k-fill (i64-vec-make m 0) -7 0 n)))
+    (list (fsum (k-fadd (f32-vec-make m 0.0) a b 0 n) n) (fsum (k-fmul (f32-vec-make m 0.0) a b 0 n) n)
+          (fsum (k-fmuls (f32-vec-make m 0.0) a 2.5 0 n) n) (fsum (k-fadds (f32-vec-make m 0.0) a -0.75 0 n) n)
+          (isum (lambda ((j i64)) -> i64 (i32-vec-ref rx j)) 0 n 0) (isum (lambda ((j i64)) -> i64 (u8-vec-ref rb j)) 0 n 0)
+          (isum (lambda ((j i64)) -> i64 (i64-vec-ref rf j)) 0 n 0) (sweep 0 0))))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC2: a row variable may not absorb a field owing a negative effect claim, since the
+;; row-polymorphic body can widen its parameter (row included) to a map and forget the claim.
+(def to-map ((m map)) -> map m)
+(def (f r) ((x (record (:a i64) &open r))) -> map (to-map x))
+(def pure-runner ((g (fn (i64) i64 !pure))) -> i64 (funcall g 41))
+(def main () -> i64 (!io !dyn)
+  (let* (((r (record (:a i64) (:cb (fn ((fn (i64) i64 !pure)) i64)))) (map ':a 1 ':cb pure-runner))
+         (m (f r))
+         (cb (get m ':cb)))
+    (funcall cb (lambda ((x i64)) (progn (print "IMPURE") x)))))

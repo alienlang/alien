@@ -1,0 +1,133 @@
+;;; Bounded hostile-input corpus for the articulated robotics APIs (51,200 trials per heap mode).
+(import result :as r)
+(import robo_spatial :as s)
+(import robo_dyn :as d)
+(import robo_ik :as k)
+
+;; Shared fixtures keep failure testing under a bounded heap.
+(struct Fixture (m s/RoboModel) (small s/RoboLimits) (b f64-vec) (ic f64-vec) (q f64-vec)
+  (z f64-vec) (empty f64-vec) (target f64-vec) (lo f64-vec) (hi f64-vec) (dense s/RoboModel))
+;; Deliberately use a raw-f64 struct as a non-model value in the hostile corpus.
+(struct NonModel (x f64) (y f64) (z f64))
+
+;; Decode forged shapes without relying on a nominal type conversion.
+(def- (forged a) ((x str)) -> a (car (parse-lisp x)))
+;; Successful setup calls get unwrapped separately from the rejection campaign.
+(def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok y) y) ((r/Err e) (error e))))
+;; Any unexpected Ok is an oracle failure, not a rejection.
+(def- (reject? a) ((x (r/Result a str))) -> bool (match x ((r/Ok _) nil) ((r/Err _) t)))
+;; Reject representatives above, below and far outside signed 61-bit fixnums.
+(def- wide ((i i64)) -> int
+  (case (fxmod i 4) ((0) 1152921504606846976) ((1) 4611686018427387904) ((2) -9223372036854775808)
+    (else 1267650600228229401496703205376)))
+;; Rotate through infinities and multiple quiet NaN payloads.
+(def- nf ((i i64)) -> f64
+  (case (fxmod i 4) ((0) (bits->f64 9218868437227405312)) ((1) (bits->f64 18442240474082181120))
+    ((2) (bits->f64 9221120237041090626)) (else (bits->f64 18444492273895866369))))
+;; Use a lightweight 32-bit recurrence to vary lanes and malformed alternatives reproducibly.
+(def- rng ((x i64)) -> i64 (fxand (fx+ (fx* 1664525 x) 1013904223) 2147483647))
+;; Populate a true serial chain for the policy test where dense storage alone exceeds the cap.
+(def- chain ((i i64) (out (!vec int))) -> (vec int)
+  (if (fx= i 40) out (chain (fx+ i 1) (put out i (fx- i 1)))))
+;; Setup includes a valid model which permits linear passes but not a 40x40 dense output.
+(def- fixtures () -> Fixture
+  (let* ((m (ok (k/robo-example '2r))) (small (ok (s/robo-limits 1 36 4)))
+         (ic (f64-vec-from-list (list 0.2 0.0 0.0 0.0 0.2 0.0 0.0 0.0 0.2)))
+         (b (ok (s/robo-body (s/robo-identity) 0.5 (s/v3 0.0 0.0 0.0) ic)))
+         (q (f64-vec-make 2 0.0)) (z (s/v3 0.0 0.0 0.0)) (nilv (f64-vec-make 0 0.0))
+         (target (at (ok (d/robo-fk m q)) 2))
+         (dense (ok (s/robo-model (ok (s/robo-limits 40 1440 4)) (chain 0 (vec-make 40 -1)) (vec-make 40 1) (vec-make 40 b)))))
+    (make-fixture m small b ic q z nilv target (f64-vec-make 2 -1.0) (f64-vec-make 2 1.0) dense)))
+;; Attack integer guards, topology ordering, representation checks and workspace caps.
+(def- model-edge ((f Fixture) (mode i64) (x i64)) -> bool
+  (let ((j (wide x)) (b (fixture-b f)) (l (s/robo-default-limits)))
+    (case mode
+      ((0) (reject? (s/robo-limits j 36 4)))
+      ((1) (reject? (s/robo-limits 1 j 4)))
+      ((2) (reject? (s/robo-limits 1 36 j)))
+      ((3) (reject? (s/robo-limits (fx+ 33554433 (fxmod x 31)) 36 4)))
+      ((4) (reject? (s/robo-limits 1 (fx+ 33554433 (fxmod x 31)) 4)))
+      ((5) (reject? (s/robo-model l (vec -1 j) (vec 1 1) (vec b b))))
+      ((6) (reject? (s/robo-model l (vec -1 0) (vec 1 j) (vec b b))))
+      ((7) (reject? (s/robo-model l (vec 1 0) (vec 1 2) (vec b b))))
+      ((8) (reject? (s/robo-model l (vec -1 1) (vec 1 2) (vec b b))))
+      ((9) (reject? (s/robo-model l (vec -1 -1) (vec 1 2) (vec b b))))
+      ((10) (reject? (s/robo-model (fixture-small f) (vec -1 0) (vec 1 2) (vec b b))))
+      ((11) (reject? (s/robo-model l (vec -1 0) (vec 0) (vec b b))))
+      ((12) (reject? (s/robo-model (forged "#(__struct_robo_spatial/robolimits 10 4611686018427387904 4)") (vec -1) (vec 1) (vec b))))
+      ((13) (reject? (s/robo-model (forged "#(__struct_robo_spatial/robolimits 10)") (vec -1) (vec 1) (vec b))))
+      ((14) (reject? (d/robo-fk (forged "#(__struct_robo_spatial/robomodel nope)") (fixture-q f))))
+      ((15) (reject? (s/robo-model-data (make-nonmodel 1.0 2.0 3.0))))
+      ((16) (reject? (s/robo-model l (vec -1) (vec (fx+ 7 (fxmod x 31))) (vec b))))
+      ((17) (reject? (d/robo-crba (fixture-dense f) (f64-vec-make 40 0.0))))
+      ((18) (reject? (s/robo-model-data (forged "#(__struct_robo_spatial/robomodel #(__struct_robo_spatial/robolimits 1 36 4) #(-1) #(1) #(1.25))"))))
+      (else (reject? (s/robo-model-data (forged "#(__struct_robo_spatial/robomodel #(__struct_robo_spatial/robolimits 1 36 4) #(-1) #(1) not-a-vector)")))))))
+;; Attack rotation handedness, parallel-axis inputs, physically impossible inertias and forged packed links.
+(def- space-edge ((f Fixture) (mode i64) (x i64)) -> bool
+  (let* ((ic (fixture-ic f)) (z (fixture-z f)) (p (s/robo-identity)) (bad (nf x)))
+    (case mode
+      ((20) (reject? (s/robo-body p 0.0 z ic)))
+      ((21) (reject? (s/robo-body p (f64- -1.0 (f64 (fxmod x 99))) z ic)))
+      ((22) (reject? (s/robo-inertia bad z ic)))
+      ((23) (reject? (s/robo-inertia 1.0 z (f64-vec-set ic 8 -0.1))))
+      ((24) (reject? (s/robo-inertia 1.0 z (f64-vec-set ic 8 0.5))))
+      ((25) (reject? (s/robo-inertia 1.0 z (f64-vec-set ic 1 0.07))))
+      ((26) (reject? (s/robo-inertia 1.0 (f64-vec-set z 0 bad) ic)))
+      ((27) (reject? (s/robo-body (f64-vec-set p 8 -1.0) 1.0 z ic)))
+      ((28) (reject? (s/robo-body (f64-vec-set p 1 0.2) 1.0 z ic)))
+      ((29) (reject? (s/robo-se3-log (f64-vec-set p 8 bad))))
+      ((30) (reject? (s/robo-se3-exp (f64-vec-make 6 bad))))
+      ((31) (reject? (s/robo-so3-exp (f64-vec-make (fxmod x 3) 0.0))))
+      ((32) (reject? (s/robo-xform-motion p (f64-vec-make 5 0.0))))
+      ((33) (reject? (s/robo-xform-force p (f64-vec-make 6 bad))))
+      ((34) (reject? (s/robo-cross-motion (f64-vec-make 6 bad) (f64-vec-make 6 0.0))))
+      (else (reject? (s/robo-model (s/robo-default-limits) (vec -1) (vec 1) (vec (f64-vec-set (fixture-b f) 12 bad))))))))
+;; Attack all generalized input dimensions and both IK options, including wide scalar indices.
+(def- solve-edge ((f Fixture) (mode i64) (x i64)) -> bool
+  (let* ((m (fixture-m f)) (j (wide x)) (z (fixture-z f)) (emp (fixture-empty f))
+         (q (fixture-q f)) (lo (fixture-lo f)) (hi (fixture-hi f)) (p (fixture-target f))
+         (bad (nf x)) (qn (f64-vec-set q (fxmod x 2) bad)))
+    (case mode
+      ((36) (reject? (d/robo-fk m qn)))
+      ((37) (reject? (d/robo-rnea m q z q z emp)))
+      ((38) (reject? (d/robo-rnea m q q q z (f64-vec-make 18 bad))))
+      ((39) (reject? (d/robo-aba m q q z z emp)))
+      ((40) (reject? (d/robo-aba m q q q (f64-vec-set z 2 bad) emp)))
+      ((41) (reject? (d/robo-aba m q q q z z)))
+      ((42) (reject? (d/robo-crba m z)))
+      ((43) (reject? (d/robo-energy m q qn z)))
+      ((44) (reject? (d/robo-simulate-rk4 m q q q z emp bad)))
+      ((45) (reject? (k/robo-jacobian m q j 'body)))
+      ((46) (reject? (k/robo-manipulability m q j t)))
+      ((47) (reject? (k/robo-ik-solve m j p q lo hi nil emp 0.0 1.0e-12 20)))
+      ((48) (reject? (k/robo-ik-solve m 2 p q lo hi nil emp 0.0 1.0e-12 j)))
+      ((49) (reject? (k/robo-ik-solve m 2 p q hi lo nil emp 0.0 1.0e-12 20)))
+      ((50) (reject? (k/robo-ik-solve m 2 p q lo hi nil emp bad 1.0e-12 20)))
+      ((51) (reject? (k/robo-ik-solve m 2 p q lo hi nil emp 0.0 bad 20)))
+      ((52) (reject? (k/robo-ik-solve m 2 p q lo hi nil emp 0.5 1.0e-12 20)))
+      ((53) (reject? (k/robo-ik-solve m 2 p q lo hi nil emp 0.0 1.0e-12 513)))
+      ((54) (reject? (k/robo-jacobian m q 2 'invalid)))
+      ((55) (reject? (d/robo-gravity m emp z)))
+      ((56) (reject? (s/robo-model (forged "#(__struct_robo_spatial/robolimits -9223372036854775808 36 4)") (vec -1) (vec 0) (vec (fixture-b f)))))
+      ((57) (reject? (d/robo-aba (forged "#(__struct_robo_spatial/robomodel 10 36 4 1)") q q q z emp)))
+      ((58) (reject? (s/robo-model-data (forged "#(__struct_robo_spatial/robomodel #(__struct_robo_spatial/robolimits bad 36 4) #(-1) #(1) #(0))"))))
+      (else (reject? (d/robo-bias m q qn z))))))
+;; Check valid zero/finite responses in the same bounded campaign, without treating Err as success.
+(def- good ((f Fixture) (mode i64) (x i64)) -> bool
+  (let* ((m (fixture-m f)) (z (fixture-z f)) (q (fixture-q f)) (emp (fixture-empty f))
+         (p (f64-vec-set q 0 (f64* 0.001 (f64 (fxmod x 99))))))
+    (case mode
+      ((60) (match (d/robo-aba m p q q z emp) ((r/Ok a) (s/lanes-finite? a)) (_ nil)))
+      ((61) (match (d/robo-rnea m p q q z emp) ((r/Ok a) (s/lanes-finite? a)) (_ nil)))
+      ((62) (match (k/robo-jacobian m p 2 'body) ((r/Ok a) (s/lanes-finite? a)) (_ nil)))
+      (else (match (k/robo-ik-solve m 2 (fixture-target f) q (fixture-lo f) (fixture-hi f) t emp 0.0 1.0e-12 2)
+        ((r/Ok a) (and (at a 3) (s/lanes-finite? (at a 0)) (s/scalar-finite? (at a 1)) (s/scalar-finite? (at a 2)))) (_ nil))))))
+;; Every case is run 800 times, with variation independent of the case selector.
+(def- loop ((f Fixture) (i i64) (seed i64)) -> str
+  (if (fx= i 51200) "ROBO_EDGE_OK trials=51200 rejected=48000 valid=3200 raises=0 nonfinite_ok=0"
+    (let* ((j (fxmod i 64)) (next (rng seed)) (x (fxshr next 8))
+           (pass (cond ((fx< j 20) (model-edge f j x)) ((fx< j 36) (space-edge f j x))
+                   ((fx< j 60) (solve-edge f j x)) (t (good f j x)))))
+      (if pass (loop f (fx+ i 1) next) (error (cat "robo edge case failed: " (str (list i j x))))))))
+;; Test entry has no effects or catch-and-suppress paths.
+(def main () -> str (loop (fixtures) 0 17))

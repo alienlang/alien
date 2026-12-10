@@ -1,0 +1,446 @@
+;;; lib/ml/plan_jagged_wire.aln -- Pure compiled-plan & CUDA-Graph builders for jagged BMM and jagged HSTU
+;;;
+;;; 100% pure (--caps none, zero !dyn). Builds validated PLAN_CREATE op-lines, kernel cache keys, launch grids,
+;;; and stream-capturable option lists for:
+;;;   * Packed-CSR jagged-dense BMM + broadcast add (ml.cuda_jagged_bmm, f32/bf16/f16, i32/i64 offsets, odd+even)
+;;;   * Packed-CSR jagged-jagged BMM reduce-sum (ml.cuda_jagged_bmm, f32/bf16/f16, i32/i64 offsets, odd+even)
+;;;   * Variable-length multi-layer Jagged HSTU stacks (QKVU LT_GEMM + 128-bit fused 4-way split +
+;;;     HSTU_ATTN_FWD/BWD with fused LayerNorm * SiLU(u) gate + LT_GEMM_ACC residual O-projection)
+
+(module ml.plan_jagged_wire
+  (import str :as s)
+  (import ml.cuda_jagged_bmm :as jb)
+  (import ml.cuda_split_cat_fused :as scf)
+  (import ml.cuda_jagged_hstu_attn :as ha)
+  (import ml.cuda_jagged_hstu_gate :as hg)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (export jagged-wired-gir
+          jagged-offsets-error jagged-cu-seqlens-error jagged-cu-i32-error
+          JaggedDenseBmmCfg make-jaggeddensebmmcfg jaggeddensebmmcfg-p
+          jaggeddensebmmcfg-dt jaggeddensebmmcfg-off-ty jaggeddensebmmcfg-b-cnt jaggeddensebmmcfg-total-l
+          jaggeddensebmmcfg-k-dim jaggeddensebmmcfg-n-dim jaggeddensebmmcfg-has-bias
+          jagged-dense-bmm-cfg-error jagged-dense-bmm-kernel-key jagged-dense-bmm-kernel-ast
+          jagged-dense-bmm-n-inputs jagged-dense-bmm-out-shape jagged-dense-bmm-plan-lines
+          JaggedJaggedBmmCfg make-jaggedjaggedbmmcfg jaggedjaggedbmmcfg-p
+          jaggedjaggedbmmcfg-dt jaggedjaggedbmmcfg-off-ty jaggedjaggedbmmcfg-b-cnt jaggedjaggedbmmcfg-total-l
+          jaggedjaggedbmmcfg-d1-dim jaggedjaggedbmmcfg-d2-dim
+          jagged-jagged-bmm-cfg-error jagged-jagged-bmm-kernel-key jagged-jagged-bmm-kernel-ast
+          jagged-jagged-bmm-out-shape jagged-jagged-bmm-plan-lines
+          JaggedHstuCfg make-jaggedhstucfg jaggedhstucfg-p
+          jaggedhstucfg-dt jaggedhstucfg-total-l jaggedhstucfg-num-heads jaggedhstucfg-head-dim
+          jaggedhstucfg-num-layers jaggedhstucfg-max-seq-len jaggedhstucfg-causal
+          jaggedhstucfg-pos-bias-len jaggedhstucfg-eps jaggedhstucfg-has-qkvu-bias jaggedhstucfg-has-o-bias
+          jagged-hstu-cfg-error jagged-hstu-d-model jagged-hstu-fast-p
+          jagged-hstu-attn-key jagged-hstu-attn-ptx jagged-hstu-attn-grid jagged-hstu-attn-args
+          jagged-hstu-gate-key jagged-hstu-gate-ptx jagged-hstu-gate-grid jagged-hstu-gate-args
+          jagged-hstu-split4-key jagged-hstu-split4-ast jagged-hstu-split4-grid jagged-hstu-split4-args
+          jagged-hstu-o-res-n-inputs jagged-hstu-o-res-plan-lines
+          jagged-hstu-fwd-opts jagged-hstu-bwd-opts)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses and statically verifies a GPU-IR kernel AST, returning (ok . unchecked GirKernel) or (err . msg).
+  (def jagged-wired-gir ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (not (eq (car pr) 'ok))
+        (cons 'err (cat "jagged wired kernel parse error: " (str (cdr pr))))
+        (let ((vr (gv/verify-kernel (cdr pr))))
+          (if (eq (car vr) 'ok)
+            (cons 'ok (ir/gir-with-checked (cdr vr) nil))
+            (cons 'err (cat "jagged wired kernel verify error: " (str (cdr vr)))))))))
+
+  ;; True when a * b fits in 2^31 - 1 elements without fixnum overflow.
+  (def- safe-mul2-p ((a i64) (b i64)) -> bool
+    (cond
+      ((or (fx< a 0) (fx< b 0)) nil)
+      ((or (fx= a 0) (fx= b 0)) t)
+      (t (fx<= a (fx/ 2147483647 b)))))
+
+  ;; True when a * b * c fits in 2^31 - 1 elements without fixnum overflow.
+  (def- safe-mul3-p ((a i64) (b i64) (c i64)) -> bool
+    (and (safe-mul2-p a b) (safe-mul2-p (fx* a b) c)))
+
+  ;; True when off-ty is i32 or i64.
+  (def- off-ty-p ((ot any)) -> bool
+    (and (symbolp ot) (or (eq ot 'i32) (eq ot 'i64))))
+
+  ;; Formats a KERNEL_LAUNCH plan line from kid, grid, block, and arg tokens.
+  (def- fmt-klaunch ((kid i64) (g (list i64)) (bx i64) (args (list str))) -> str
+    (string-join
+      (append (list "KERNEL_LAUNCH" (str kid) (str (car g)) (str (cadr g)) (str (at g 2))
+                    (str bx) "1" "1" "0" (str (length args)))
+              args)
+      " "))
+
+  ;; Tail loop checking CSR offsets[i..b-cnt] for monotonicity, [0, total-l] bounds, and optional max-seq-len bound.
+  (def- check-offs-loop ((offs i64-vec) (i i64) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> str
+    (if (fx>= i b-cnt)
+      ""
+      (let ((a (at offs i))
+            (e (at offs (fx+ i 1))))
+        (cond
+          ((or (fx< a 0) (fx> a total-l))
+           (cat "offset out of [0, total-l] at batch " (str i) ": " (str a)))
+          ((or (fx< e 0) (fx> e total-l))
+           (cat "offset out of [0, total-l] at batch " (str (fx+ i 1)) ": " (str e)))
+          ((fx< e a) (cat "non-monotonic offsets at batch " (str i) ": " (str a) " > " (str e)))
+          ((and (fx> max-seq-len 0) (fx> (fx- e a) max-seq-len))
+           (cat "sequence length " (str (fx- e a)) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          (t (check-offs-loop offs (fx+ i 1) b-cnt total-l max-seq-len))))))
+
+  ;; Pure host-side CSR offsets validator: checks length B+1, offsets[0]==0, monotonic,
+  ;; offsets[B]==total-l, and optional max sequence length <= max-seq-len (pass 0 to skip max check).
+  (def jagged-offsets-error ((offs i64-vec) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> str
+    (cond
+      ((fx< b-cnt 1) "b-cnt must be >= 1")
+      ((fx< total-l 0) "total-l must be >= 0")
+      ((fx< max-seq-len 0) "max-seq-len must be >= 0")
+      ((not (fx= (len offs) (fx+ b-cnt 1)))
+       (cat "offsets length must be b-cnt + 1 (" (str (fx+ b-cnt 1)) "), got " (str (len offs))))
+      ((not (fx= (at offs 0) 0))
+       (cat "offsets[0] must be 0, got " (str (at offs 0))))
+      ((not (fx= (at offs b-cnt) total-l))
+       (cat "offsets[b-cnt] must equal total-l (" (str total-l) "), got " (str (at offs b-cnt))))
+      (t (check-offs-loop offs 0 b-cnt total-l max-seq-len))))
+
+  ;; Tail loop checking sequence lengths for non-negativity, max-seq-len bound, and overflow-safe total sum.
+  (def- check-lens-loop ((lens (list i64)) (i i64) (acc i64) (total-l i64) (max-seq-len i64)) -> str
+    (if (null lens)
+      (if (fx= acc total-l) "" (cat "sum(lens)=" (str acc) " does not equal total-l=" (str total-l)))
+      (let ((l (car lens)))
+        (cond
+          ((fx< l 0) (cat "negative sequence length " (str l) " at index " (str i)))
+          ((and (fx> max-seq-len 0) (fx> l max-seq-len))
+           (cat "sequence length " (str l) " at index " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          ((fx> l (fx- total-l acc))
+           (cat "sequence length sum exceeds total-l=" (str total-l) " at index " (str i)))
+          (t (check-lens-loop (cdr lens) (fx+ i 1) (fx+ acc l) total-l max-seq-len))))))
+
+  ;; Tail loop checking i32 cu_seqlens[i..b-cnt] for monotonicity and max-seq-len bound.
+  (def- check-cu-i32-loop ((cu i32-vec) (i i64) (b-cnt i64) (max-seq-len i64)) -> str
+    (if (fx>= i b-cnt)
+      ""
+      (let* ((a (i32-vec-ref cu i))
+             (e (i32-vec-ref cu (fx+ i 1)))
+             (slen (fx- e a)))
+        (cond
+          ((fx< e a) (cat "non-monotonic cu_seqlens at batch " (str i) ": " (str a) " > " (str e)))
+          ((and (fx> max-seq-len 0) (fx> slen max-seq-len))
+           (cat "sequence length " (str slen) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          (t (check-cu-i32-loop cu (fx+ i 1) b-cnt max-seq-len))))))
+
+  ;; Pure host-side i32 cu_seqlens validator: checks 1 <= B <= 65535, max-seq-len >= 0, cu[0]==0, cu[B]==total-l, monotonic, len <= max-seq-len.
+  (def jagged-cu-i32-error ((cu i32-vec) (total-l i64) (max-seq-len i64)) -> str
+    (let ((n (i32-vec-len cu)))
+      (cond
+        ((fx< n 2) "cu_seqlens must have length >= 2")
+        ((fx> (fx- n 1) 65535) "cu_seqlens batch count exceeds CUDA gridDim.z limit 65535")
+        ((fx< total-l 0) "total-l must be >= 0")
+        ((fx< max-seq-len 0) "max-seq-len must be >= 0")
+        ((not (fx= (i32-vec-ref cu 0) 0))
+         (cat "cu_seqlens[0] must be 0, got " (str (i32-vec-ref cu 0))))
+        ((not (fx= (i32-vec-ref cu (fx- n 1)) total-l))
+         (cat "cu_seqlens[B] must equal total-l (" (str total-l) "), got " (str (i32-vec-ref cu (fx- n 1)))))
+        (t (check-cu-i32-loop cu 0 (fx- n 1) max-seq-len)))))
+
+  ;; Pure host-side sequence-lengths validator: checks non-empty, non-negative, max <= max-seq-len, sum == total-l.
+  (def jagged-cu-seqlens-error ((lens (list i64)) (total-l i64) (max-seq-len i64)) -> str
+    (cond
+      ((null lens) "lens must be non-empty")
+      ((fx< total-l 0) "total-l must be >= 0")
+      ((fx< max-seq-len 0) "max-seq-len must be >= 0")
+      (t (check-lens-loop lens 0 0 total-l max-seq-len))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Jagged-Dense BMM + Broadcast Add Compiled Plan
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static shape/dtype specification for a compiled jagged_dense_bmm_broadcast_add plan.
+  (struct JaggedDenseBmmCfg
+    (dt sym) (off-ty sym) (b-cnt i64) (total-l i64) (k-dim i64) (n-dim i64) (has-bias bool))
+
+  ;; Validates cfg and returns "" on success or a diagnostic error string.
+  (def jagged-dense-bmm-cfg-error ((cfg JaggedDenseBmmCfg)) -> str
+    (let ((dt (jaggeddensebmmcfg-dt cfg))
+          (ot (jaggeddensebmmcfg-off-ty cfg))
+          (b (jaggeddensebmmcfg-b-cnt cfg))
+          (tl (jaggeddensebmmcfg-total-l cfg))
+          (k (jaggeddensebmmcfg-k-dim cfg))
+          (n (jaggeddensebmmcfg-n-dim cfg)))
+      (cond
+        ((not (jb/jagged-bmm-dt-p dt)) (cat "unsupported dtype: " (str dt)))
+        ((not (off-ty-p ot)) (cat "unsupported offset type: " (str ot)))
+        ((fx< b 1) "b-cnt must be >= 1")
+        ((fx< tl 0) "total-l must be >= 0")
+        ((fx< k 0) "k-dim must be >= 0")
+        ((fx< n 1) "n-dim must be >= 1")
+        ((not (safe-mul2-p tl k)) "total-l * k-dim overflows i32 element bound")
+        ((not (safe-mul2-p tl n)) "total-l * n-dim overflows i32 element bound")
+        ((not (safe-mul3-p b k n)) "b-cnt * k-dim * n-dim overflows i32 element bound")
+        ((not (safe-mul2-p b n)) "b-cnt * n-dim overflows i32 element bound")
+        (t ""))))
+
+  ;; Canonical kernel-cache key for cfg.
+  (def jagged-dense-bmm-kernel-key ((cfg JaggedDenseBmmCfg)) -> str
+    (let* ((dt (jaggeddensebmmcfg-dt cfg))
+           (ot (jaggeddensebmmcfg-off-ty cfg))
+           (odd (jb/jagged-bmm-odd-half-p dt (jaggeddensebmmcfg-n-dim cfg))))
+      (cat "alien_jagged_dense_bmm" (if odd "_odd_" "_") (str dt) "_" (str ot))))
+
+  ;; Verified GPU-IR kernel AST for cfg.
+  (def jagged-dense-bmm-kernel-ast ((cfg JaggedDenseBmmCfg)) -> any
+    (jb/jagged-dense-bmm-ast-for (jaggeddensebmmcfg-dt cfg) (jaggeddensebmmcfg-off-ty cfg)
+                                 (jaggeddensebmmcfg-n-dim cfg)))
+
+  ;; Plan input count: 4 (jagged, dense, bias, offsets) when has-bias else 3 (jagged, dense, offsets).
+  (def jagged-dense-bmm-n-inputs ((cfg JaggedDenseBmmCfg)) -> i64
+    (if (jaggeddensebmmcfg-has-bias cfg) 4 3))
+
+  ;; Output tensor shape (total-l n-dim).
+  (def jagged-dense-bmm-out-shape ((cfg JaggedDenseBmmCfg)) -> (list i64)
+    (list (jaggeddensebmmcfg-total-l cfg) (jaggeddensebmmcfg-n-dim cfg)))
+
+  ;; Builds PLAN_CREATE op lines for jagged_dense_bmm_broadcast_add using loaded kernel kid.
+  ;; Output lands in register r:0. When total-l == 0, emits only ALLOC <dt> 0.
+  (def jagged-dense-bmm-plan-lines ((cfg JaggedDenseBmmCfg) (kid i64)) -> (list str)
+    (let* ((dt (jaggeddensebmmcfg-dt cfg))
+           (ds (str dt))
+           (os (str (jaggeddensebmmcfg-off-ty cfg)))
+           (b (jaggeddensebmmcfg-b-cnt cfg))
+           (tl (jaggeddensebmmcfg-total-l cfg))
+           (k (jaggeddensebmmcfg-k-dim cfg))
+           (n (jaggeddensebmmcfg-n-dim cfg))
+           (hb (jaggeddensebmmcfg-has-bias cfg))
+           (odd (jb/jagged-bmm-odd-half-p dt n))
+           (out-n (fx* tl n))
+           (alloc-line (cat "ALLOC " ds " " (str out-n) (if (fx> out-n 0) " UNINIT" ""))))
+      (if (fx= tl 0)
+        (list alloc-line)
+        (let* ((g (jb/jagged-dense-bmm-grid dt b tl n))
+               (bx (if odd 128 256))
+               (bias-ref (if hb "p:2" "p:1"))
+               (off-ref (if hb "p:3" "p:2"))
+               (args (list (cat "r:" ds ":p:0") (cat "r:" ds ":p:1") (cat "r:" ds ":" bias-ref)
+                           (cat "r:" os ":" off-ref) (cat "w:" ds ":r:0")
+                           (cat "s:i64:" (str b)) (cat "s:i64:" (str tl))
+                           (cat "s:i64:" (str k)) (cat "s:i64:" (str n))
+                           (cat "s:i32:" (if hb "1" "0")))))
+          (list alloc-line (fmt-klaunch kid g bx args))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Jagged-Jagged BMM Reduce-Sum Compiled Plan
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static shape/dtype specification for a compiled jagged_jagged_bmm_reduce_sum plan.
+  (struct JaggedJaggedBmmCfg
+    (dt sym) (off-ty sym) (b-cnt i64) (total-l i64) (d1-dim i64) (d2-dim i64))
+
+  ;; Validates cfg and returns "" on success or a diagnostic error string.
+  (def jagged-jagged-bmm-cfg-error ((cfg JaggedJaggedBmmCfg)) -> str
+    (let ((dt (jaggedjaggedbmmcfg-dt cfg))
+          (ot (jaggedjaggedbmmcfg-off-ty cfg))
+          (b (jaggedjaggedbmmcfg-b-cnt cfg))
+          (tl (jaggedjaggedbmmcfg-total-l cfg))
+          (d1 (jaggedjaggedbmmcfg-d1-dim cfg))
+          (d2 (jaggedjaggedbmmcfg-d2-dim cfg)))
+      (cond
+        ((not (jb/jagged-bmm-dt-p dt)) (cat "unsupported dtype: " (str dt)))
+        ((not (off-ty-p ot)) (cat "unsupported offset type: " (str ot)))
+        ((fx< b 1) "b-cnt must be >= 1")
+        ((fx< tl 0) "total-l must be >= 0")
+        ((fx< d1 1) "d1-dim must be >= 1")
+        ((fx< d2 1) "d2-dim must be >= 1")
+        ((not (safe-mul2-p tl d1)) "total-l * d1-dim overflows i32 element bound")
+        ((not (safe-mul2-p tl d2)) "total-l * d2-dim overflows i32 element bound")
+        ((not (safe-mul3-p b d1 d2)) "b-cnt * d1-dim * d2-dim overflows i32 element bound")
+        (t ""))))
+
+  ;; Canonical kernel-cache key for cfg.
+  (def jagged-jagged-bmm-kernel-key ((cfg JaggedJaggedBmmCfg)) -> str
+    (let* ((dt (jaggedjaggedbmmcfg-dt cfg))
+           (ot (jaggedjaggedbmmcfg-off-ty cfg))
+           (odd (jb/jagged-bmm-odd-half-p dt (jaggedjaggedbmmcfg-d2-dim cfg))))
+      (cat "alien_jagged_jagged_bmm" (if odd "_odd_" "_") (str dt) "_" (str ot))))
+
+  ;; Verified GPU-IR kernel AST for cfg.
+  (def jagged-jagged-bmm-kernel-ast ((cfg JaggedJaggedBmmCfg)) -> any
+    (jb/jagged-jagged-bmm-ast-for (jaggedjaggedbmmcfg-dt cfg) (jaggedjaggedbmmcfg-off-ty cfg)
+                                  (jaggedjaggedbmmcfg-d2-dim cfg)))
+
+  ;; Output tensor shape (b-cnt d1-dim d2-dim).
+  (def jagged-jagged-bmm-out-shape ((cfg JaggedJaggedBmmCfg)) -> (list i64)
+    (list (jaggedjaggedbmmcfg-b-cnt cfg) (jaggedjaggedbmmcfg-d1-dim cfg) (jaggedjaggedbmmcfg-d2-dim cfg)))
+
+  ;; Builds PLAN_CREATE op lines for jagged_jagged_bmm_reduce_sum using loaded kernel kid.
+  ;; Inputs: p:0 = a [total_l, d1], p:1 = b [total_l, d2], p:2 = offsets [b+1]. Output lands in r:0.
+  (def jagged-jagged-bmm-plan-lines ((cfg JaggedJaggedBmmCfg) (kid i64)) -> (list str)
+    (let* ((dt (jaggedjaggedbmmcfg-dt cfg))
+           (ds (str dt))
+           (os (str (jaggedjaggedbmmcfg-off-ty cfg)))
+           (b (jaggedjaggedbmmcfg-b-cnt cfg))
+           (tl (jaggedjaggedbmmcfg-total-l cfg))
+           (d1 (jaggedjaggedbmmcfg-d1-dim cfg))
+           (d2 (jaggedjaggedbmmcfg-d2-dim cfg))
+           (odd (jb/jagged-bmm-odd-half-p dt d2))
+           (out-n (fx* (fx* b d1) d2))
+           (alloc-line (cat "ALLOC " ds " " (str out-n) " UNINIT"))
+           (g (jb/jagged-jagged-bmm-grid dt b d1 d2))
+           (bx (if odd 128 256))
+           (args (list (cat "r:" ds ":p:0") (cat "r:" ds ":p:1") (cat "r:" os ":p:2")
+                       (cat "w:" ds ":r:0")
+                       (cat "s:i64:" (str b)) (cat "s:i64:" (str tl))
+                       (cat "s:i64:" (str d1)) (cat "s:i64:" (str d2)))))
+      (list alloc-line (fmt-klaunch kid g bx args))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Compiled Multi-Layer Jagged HSTU Stack (Pure Specs & Helpers)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for a CUDA-Graph-captured multi-layer Jagged HSTU stack (f32 or bf16, D in {64, 128}).
+  (struct JaggedHstuCfg
+    (dt sym) (total-l i64) (num-heads i64) (head-dim i64) (num-layers i64)
+    (max-seq-len i64) (causal bool) (pos-bias-len i64) (eps f64)
+    (has-qkvu-bias bool) (has-o-bias bool))
+
+  ;; Model hidden dimension D_model = num-heads * head-dim.
+  (def jagged-hstu-d-model ((cfg JaggedHstuCfg)) -> i64
+    (fx* (jaggedhstucfg-num-heads cfg) (jaggedhstucfg-head-dim cfg)))
+
+  ;; Validates cfg and returns "" on success or a diagnostic error string.
+  (def jagged-hstu-cfg-error ((cfg JaggedHstuCfg)) -> str
+    (let ((dt (jaggedhstucfg-dt cfg))
+          (tl (jaggedhstucfg-total-l cfg))
+          (h (jaggedhstucfg-num-heads cfg))
+          (d (jaggedhstucfg-head-dim cfg))
+          (l (jaggedhstucfg-num-layers cfg))
+          (ms (jaggedhstucfg-max-seq-len cfg))
+          (p (jaggedhstucfg-pos-bias-len cfg))
+          (eps (jaggedhstucfg-eps cfg)))
+      (cond
+        ((not (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+         (cat "unsupported HSTU dtype: " (str dt) " (expected f32, bf16, or f16)"))
+        ((not (or (fx= d 64) (fx= d 128))) (cat "unsupported head-dim: " (str d) " (expected 64 or 128)"))
+        ((and (eq dt 'f16) (not (ha/hstu-attn-fast-p dt d p)))
+         "f16 HSTU stack requires head-dim=64 and pos-bias-len=0")
+        ((or (fx< h 1) (fx> h 65535)) "num-heads must be in 1..65535")
+        ((or (fx< l 1) (fx> l 32)) "num-layers must be in 1..32")
+        ((fx< tl 1) "total-l must be >= 1")
+        ((fx< ms 1) "max-seq-len must be >= 1")
+        ((or (fx< p 0) (fx> p 268435456)) "pos-bias-len must be in 0..268435456")
+        ((or (not (f64= eps eps)) (not (f64> eps 0.0)) (not (f64< eps 1.0))) "eps must be finite in (0, 1)")
+        ((not (safe-mul3-p tl 4 (fx* h d))) "total-l * 4 * D_model overflows i32 element bound")
+        ((not (safe-mul3-p 4 (fx* h d) (fx* h d))) "4 * D_model * D_model overflows i32 element bound")
+        (t ""))))
+
+  ;; True when cfg qualifies for the fused strided-QKVU Flash-HSTU + warp-per-row Gate-LN fast path.
+  (def jagged-hstu-fast-p ((cfg JaggedHstuCfg)) -> bool
+    (ha/hstu-attn-fast-p (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg) (jaggedhstucfg-pos-bias-len cfg)))
+
+  ;; Canonical kernel-cache key for the strided-QKVU Flash-HSTU kernel of cfg.
+  (def jagged-hstu-attn-key ((cfg JaggedHstuCfg)) -> str
+    (ha/hstu-attn-kernel-name (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg)))
+
+  ;; PTX module text for the strided-QKVU Flash-HSTU kernel of cfg on target arch.
+  (def jagged-hstu-attn-ptx ((cfg JaggedHstuCfg) (arch sym)) -> str
+    (ha/hstu-attn-ptx-module (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg) arch))
+
+  ;; Launch grid for the strided-QKVU Flash-HSTU kernel given batch count b.
+  (def jagged-hstu-attn-grid ((cfg JaggedHstuCfg) (b i64)) -> (list i64)
+    (ha/hstu-attn-grid (jaggedhstucfg-dt cfg) b (jaggedhstucfg-num-heads cfg) (jaggedhstucfg-max-seq-len cfg)))
+
+  ;; rt-kernel-launch arg specs for the strided-QKVU Flash-HSTU kernel.
+  (def jagged-hstu-attn-args ((cfg JaggedHstuCfg) (b i64) (qkvu i64) (cu i64) (out i64)
+                              (alpha f64) (inv-n f64)) -> (list any)
+    (ha/hstu-attn-args (jaggedhstucfg-dt cfg) qkvu cu out b (jaggedhstucfg-total-l cfg)
+                       (jaggedhstucfg-num-heads cfg) (jaggedhstucfg-head-dim cfg)
+                       (jaggedhstucfg-max-seq-len cfg) (jaggedhstucfg-causal cfg) alpha inv-n))
+
+  ;; Canonical kernel-cache key for the fused strided-U LayerNorm * SiLU(U) gate kernel of cfg.
+  (def jagged-hstu-gate-key ((cfg JaggedHstuCfg)) -> str
+    (hg/hstu-gate-kernel-name (jaggedhstucfg-dt cfg) (jagged-hstu-d-model cfg)))
+
+  ;; PTX module text for the fused strided-U LayerNorm * SiLU(U) gate kernel of cfg on target arch.
+  (def jagged-hstu-gate-ptx ((cfg JaggedHstuCfg) (arch sym)) -> str
+    (hg/hstu-gate-ptx-module (jaggedhstucfg-dt cfg) (jagged-hstu-d-model cfg) arch))
+
+  ;; Launch grid for the fused strided-U LayerNorm * SiLU(U) gate kernel.
+  (def jagged-hstu-gate-grid ((cfg JaggedHstuCfg)) -> (list i64)
+    (hg/hstu-gate-grid (jaggedhstucfg-total-l cfg)))
+
+  ;; rt-kernel-launch arg specs for the fused strided-U LayerNorm * SiLU(U) gate kernel reading U from qkvu.
+  (def jagged-hstu-gate-args ((cfg JaggedHstuCfg) (attn i64) (qkvu i64) (gamma i64) (beta i64) (gated i64))
+    -> (list any)
+    (let ((dm (jagged-hstu-d-model cfg)))
+      (hg/hstu-gate-args (jaggedhstucfg-dt cfg) attn qkvu gamma beta gated
+                         (jaggedhstucfg-total-l cfg) dm (fx* 4 dm) (fx* 3 dm) (jaggedhstucfg-eps cfg))))
+
+  ;; Canonical kernel-cache key for the 128-bit dual-u64 fused 4-way QKVU split kernel.
+  (def jagged-hstu-split4-key ((dt sym)) -> str
+    (cat "alien_fused_split_4_u64_" (str dt)))
+
+  ;; Verified GPU-IR AST for the 128-bit dual-u64 fused 4-way QKVU split kernel.
+  (def jagged-hstu-split4-ast ((dt sym)) -> any
+    (scf/fused-split-u64-ast dt 4))
+
+  ;; Launch grid for splitting [total-l, 4*d-model] -> 4 x [total-l, d-model] in dt.
+  (def jagged-hstu-split4-grid ((cfg JaggedHstuCfg)) -> (list i64)
+    (let* ((dt (jaggedhstucfg-dt cfg))
+           (dv (scf/split-cat-u64-div dt))
+           (d-model (jagged-hstu-d-model cfg)))
+      (scf/split-cat-u64-grid (jaggedhstucfg-total-l cfg) (fx/ (fx* 4 d-model) dv))))
+
+  ;; rt-kernel-launch arg specs for splitting qkvu -> (q, k, v, u).
+  (def jagged-hstu-split4-args ((cfg JaggedHstuCfg) (qkvu i64) (q i64) (k i64) (v i64) (u i64)) -> (list any)
+    (let* ((dt (jaggedhstucfg-dt cfg))
+           (dv (scf/split-cat-u64-div dt))
+           (dm-w (fx/ (jagged-hstu-d-model cfg) dv)))
+      (list (list 'r dt qkvu) (list 'w dt q) (list 'w dt k) (list 'w dt v) (list 'w dt u)
+            (list 's 'i64 (jaggedhstucfg-total-l cfg)) (list 's 'i64 (fx* 4 dm-w))
+            (list 's 'i64 dm-w) (list 's 'i64 dm-w) (list 's 'i64 dm-w) (list 's 'i64 dm-w))))
+
+  ;; Number of plan inputs for the fused O-projection + residual LT_GEMM_ACC plan (4 with bias, 3 without).
+  (def jagged-hstu-o-res-n-inputs ((cfg JaggedHstuCfg)) -> i64
+    (if (jaggedhstucfg-has-o-bias cfg) 4 3))
+
+  ;; Builds the 1-op LT_GEMM_ACC plan line: x_next = x_res + gated @ w_o^T [+ b_o].
+  ;; Inputs: p:0 = gated, p:1 = w_o [D_model, D_model], p:2 = x_res, optional p:3 = b_o [D_model].
+  (def jagged-hstu-o-res-plan-lines ((cfg JaggedHstuCfg)) -> (list str)
+    (let* ((tl (str (jaggedhstucfg-total-l cfg)))
+           (dm (str (jagged-hstu-d-model cfg)))
+           (hb (jaggedhstucfg-has-o-bias cfg)))
+      (list (cat "LT_GEMM_ACC " (if hb "bias" "none") " p:0 p:1 " (if hb "p:3" "none")
+                 " p:2 " tl " " dm " " dm " 0 1"))))
+
+  ;; Option alist for HSTU_ATTN_FWD with fused LayerNorm * SiLU(u) gate and optional relative position bias.
+  (def jagged-hstu-fwd-opts ((y i64) (u i64) (gamma i64) (beta i64) (eps f64)
+                             (mean i64) (rstd i64) (pos-w i64) (pos-p i64)) -> (list any)
+    (let* ((o0 (list (cons "y" y) (cons "u" u) (cons "eps" eps)))
+           (o1 (if (fx> gamma 0) (cons (cons "gamma" gamma) o0) o0))
+           (o2 (if (fx> beta 0) (cons (cons "beta" beta) o1) o1))
+           (o3 (if (fx> mean 0) (cons (cons "mean" mean) o2) o2))
+           (o4 (if (fx> rstd 0) (cons (cons "rstd" rstd) o3) o3)))
+      (if (and (fx> pos-w 0) (fx> pos-p 0))
+        (cons (cons "pos_w" pos-w) (cons (cons "P" pos-p) o4))
+        o4)))
+
+  ;; Option alist for HSTU_ATTN_BWD with fused LayerNorm * SiLU(u) gate backward and optional rel pos bias grad.
+  (def jagged-hstu-bwd-opts ((dy i64) (attn i64) (u i64) (du i64) (mean i64) (rstd i64)
+                             (gamma i64) (beta i64) (dgamma i64) (dbeta i64)
+                             (pos-w i64) (pos-p i64) (dpos-w i64)) -> (list any)
+    (let* ((o0 (list (cons "dy" dy) (cons "attn" attn) (cons "mean" mean) (cons "rstd" rstd)))
+           (o1 (if (fx> u 0) (cons (cons "u" u) o0) o0))
+           (o2 (if (fx> du 0) (cons (cons "du" du) o1) o1))
+           (o3 (if (fx> gamma 0) (cons (cons "gamma" gamma) o2) o2))
+           (o4 (if (fx> beta 0) (cons (cons "beta" beta) o3) o3))
+           (o5 (if (fx> dgamma 0) (cons (cons "dgamma" dgamma) o4) o4))
+           (o6 (if (fx> dbeta 0) (cons (cons "dbeta" dbeta) o5) o5))
+           (o7 (if (and (fx> pos-w 0) (fx> pos-p 0))
+                 (cons (cons "pos_w" pos-w) (cons (cons "P" pos-p) o6))
+                 o6)))
+      (if (and (fx> pos-w 0) (fx> pos-p 0) (fx> dpos-w 0))
+        (cons (cons "dpos_w" dpos-w) o7)
+        o7))))

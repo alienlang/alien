@@ -1,0 +1,752 @@
+;;; lib/git_obj.aln -- Pure Git object model, limits, OID codecs, loose object and commit/tree/tag parsers
+;;;
+;;; 100% pure (--caps none --strict-types). Every fallible parser validates bounds and limits
+;;; before allocation and returns (res/Ok value) or (res/Err "git: ...") without raising.
+
+(module git_obj
+  (import result :as res)
+  (import deflate :as zlib)
+  (import crypto_hash :as ch)
+  (export GitObjType GitBlob GitTree GitCommit GitTag
+          obj-type-name obj-type-from-name obj-type-code obj-type-from-code obj-type-eq?
+          GitLimits make-gitlimits
+          gitlimits-max-object-bytes gitlimits-max-delta-depth gitlimits-max-decompressed-bytes
+          gitlimits-max-tree-entries gitlimits-max-index-entries gitlimits-max-revwalk-commits
+          gitlimits-verify-checksums
+          max-string-bytes default-limits fast-limits clamp-limits
+          limits-with-max-object-bytes limits-with-max-delta-depth limits-with-max-decompressed-bytes
+          limits-with-max-tree-entries limits-with-max-index-entries limits-with-max-revwalk-commits
+          limits-with-verify-checksums
+          GitObject make-gitobject gitobject-kind gitobject-oid gitobject-size gitobject-data
+          GitIdent make-gitident gitident-name gitident-email gitident-timestamp gitident-tz-offset
+          GitCommitData make-gitcommitdata gitcommitdata-oid gitcommitdata-tree gitcommitdata-parents
+          gitcommitdata-author gitcommitdata-committer gitcommitdata-encoding gitcommitdata-gpgsig
+          gitcommitdata-extra-headers gitcommitdata-message
+          GitCommitMeta make-gitcommitmeta gitcommitmeta-oid gitcommitmeta-tree
+          gitcommitmeta-parents gitcommitmeta-committer-time
+          GitTreeEntry make-gittreeentry gittreeentry-mode gittreeentry-mode-str
+          gittreeentry-name gittreeentry-oid
+          GitTagData make-gittagdata gittagdata-oid gittagdata-target-oid gittagdata-target-type
+          gittagdata-tag-name gittagdata-tagger gittagdata-message
+          be16-at be32-at be64-at
+          oid-to-hex oid-push-hex! oid-from-hex oid-from-hex-span oid-hex-valid? oid-compare oid-compare-at
+          git-hash-object git-hash-object-hex git-hash-object-sha256
+          tree-mode-format tree-entry-type
+          parse-object-raw parse-loose-object-with parse-loose-object
+          parse-ident parse-commit parse-commit-meta
+          parse-tree-with parse-tree parse-tag)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core Types and Resource Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; The four canonical Git object types.
+  (data GitObjType (GitBlob) (GitTree) (GitCommit) (GitTag))
+
+  ;; Resource limits guarding every parser and walker against untrusted or hostile inputs.
+  (struct GitLimits
+    (max-object-bytes i64)
+    (max-delta-depth i64)
+    (max-decompressed-bytes i64)
+    (max-tree-entries i64)
+    (max-index-entries i64)
+    (max-revwalk-commits i64)
+    (verify-checksums bool))
+
+  ;; Decoded Git object with its canonical type, 20-byte raw SHA-1 OID, byte length, and payload.
+  (struct GitObject (kind GitObjType) (oid str) (size i64) (data str))
+
+  ;; Git author, committer, or tagger identity with Unix epoch timestamp and timezone offset.
+  (struct GitIdent (name str) (email str) (timestamp i64) (tz-offset str))
+
+  ;; Fully parsed Git commit object preserving exact parent order and extra/continuation headers.
+  (struct GitCommitData
+    (oid str)
+    (tree str)
+    (parents (list str))
+    (author GitIdent)
+    (committer GitIdent)
+    (encoding str)
+    (gpgsig str)
+    (extra-headers (list (pair str str)))
+    (message str))
+
+  ;; Lightweight commit metadata extracted without allocating full ident or message strings.
+  (struct GitCommitMeta (oid str) (tree str) (parents (list str)) (committer-time i64))
+
+  ;; Single entry of a Git tree object with parsed mode, 6-digit octal mode string, name, and 20-byte OID.
+  (struct GitTreeEntry (mode i64) (mode-str str) (name str) (oid str))
+
+  ;; Fully parsed annotated Git tag object.
+  (struct GitTagData
+    (oid str)
+    (target-oid str)
+    (target-type GitObjType)
+    (tag-name str)
+    (tagger (? GitIdent))
+    (message str))
+
+  ;; Hard runtime string ceiling (64 MiB); no object or decompression cap may exceed this.
+  (def max-string-bytes () -> i64
+    67108864)
+
+  ;; Clamp a non-negative cap into [0, hi].
+  (def- clamp-cap ((v i64) (hi i64)) -> i64
+    (cond
+      ((fx< v 0) 0)
+      ((fx> v hi) hi)
+      (t v)))
+
+  ;; Default safe resource limits with SHA-1 checksum verification enabled.
+  (def default-limits () -> GitLimits
+    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 t))
+
+  ;; Default resource limits with whole-file/object SHA-1 verification disabled for read-only speed.
+  (def fast-limits () -> GitLimits
+    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 nil))
+
+  ;; Normalize every cap in lim into safe runtime bounds so allocations can never trap.
+  (def clamp-limits ((lim GitLimits)) -> GitLimits
+    (let ((mx (max-string-bytes)))
+      (make-gitlimits
+        (clamp-cap (gitlimits-max-object-bytes lim) mx)
+        (clamp-cap (gitlimits-max-delta-depth lim) 4096)
+        (clamp-cap (gitlimits-max-decompressed-bytes lim) 536870912)
+        (clamp-cap (gitlimits-max-tree-entries lim) 10000000)
+        (clamp-cap (gitlimits-max-index-entries lim) 10000000)
+        (clamp-cap (gitlimits-max-revwalk-commits lim) 10000000)
+        (gitlimits-verify-checksums lim))))
+
+  ;; Return a copy of lim with max-object-bytes updated and clamped.
+  (def limits-with-max-object-bytes ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-object-bytes lim v)))
+
+  ;; Return a copy of lim with max-delta-depth updated and clamped.
+  (def limits-with-max-delta-depth ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-delta-depth lim v)))
+
+  ;; Return a copy of lim with max-decompressed-bytes updated and clamped.
+  (def limits-with-max-decompressed-bytes ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-decompressed-bytes lim v)))
+
+  ;; Return a copy of lim with max-tree-entries updated and clamped.
+  (def limits-with-max-tree-entries ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-tree-entries lim v)))
+
+  ;; Return a copy of lim with max-index-entries updated and clamped.
+  (def limits-with-max-index-entries ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-index-entries lim v)))
+
+  ;; Return a copy of lim with max-revwalk-commits updated and clamped.
+  (def limits-with-max-revwalk-commits ((lim GitLimits) (v i64)) -> GitLimits
+    (clamp-limits (gitlimits-with-max-revwalk-commits lim v)))
+
+  ;; Return a copy of lim with verify-checksums set to v.
+  (def limits-with-verify-checksums ((lim GitLimits) (v bool)) -> GitLimits
+    (gitlimits-with-verify-checksums lim v))
+
+  ;; Return the lowercase Git wire name ("blob", "tree", "commit", or "tag") for kind.
+  (def obj-type-name ((kind GitObjType)) -> str
+    (match kind
+      ((GitBlob) "blob")
+      ((GitTree) "tree")
+      ((GitCommit) "commit")
+      ((GitTag) "tag")))
+
+  ;; Parse a lowercase Git object type name into GitObjType.
+  (def obj-type-from-name ((name str)) -> (res/Result GitObjType str)
+    (cond
+      ((equal name "blob") (res/Ok (GitBlob)))
+      ((equal name "tree") (res/Ok (GitTree)))
+      ((equal name "commit") (res/Ok (GitCommit)))
+      ((equal name "tag") (res/Ok (GitTag)))
+      (t (res/Err "git: unknown object type"))))
+
+  ;; Return the packfile type code (1=commit, 2=tree, 3=blob, 4=tag) for kind.
+  (def obj-type-code ((kind GitObjType)) -> i64
+    (match kind
+      ((GitCommit) 1)
+      ((GitTree) 2)
+      ((GitBlob) 3)
+      ((GitTag) 4)))
+
+  ;; Decode a non-delta packfile object type code (1..4) into GitObjType.
+  (def obj-type-from-code ((code i64)) -> (res/Result GitObjType str)
+    (case code
+      (1 (res/Ok (GitCommit)))
+      (2 (res/Ok (GitTree)))
+      (3 (res/Ok (GitBlob)))
+      (4 (res/Ok (GitTag)))
+      (t (res/Err "git: invalid object type code"))))
+
+  ;; Check equality of two GitObjType values.
+  (def obj-type-eq? ((a GitObjType) (b GitObjType)) -> bool
+    (fx= (obj-type-code a) (obj-type-code b)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Big-Endian Binary Readers and OID Utilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read an unsigned 16-bit big-endian integer from s at byte offset p (caller checks bounds).
+  (def be16-at ((s str) (p i64)) -> i64
+    (bytes-u16be-at s p))
+
+  ;; Read an unsigned 32-bit big-endian integer from s at byte offset p via native big-endian load.
+  (def be32-at ((s str) (p i64)) -> i64
+    (bytes-u32be-at s p))
+
+  ;; Read an unsigned 64-bit big-endian integer from s at p, returning -1 if it exceeds 60-bit fixnum range.
+  (def be64-at ((s str) (p i64)) -> i64
+    (let ((hi (be32-at s p))
+          (lo (be32-at s (fx+ p 4))))
+      (if (fx>= hi 268435456)
+        -1
+        (fxor (fxshl hi 32) lo))))
+
+  ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Decode one ASCII hex digit byte code (0..9, a..f, A..F) to 0..15, or -1 if invalid.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Encode bytes s[i..n) as lowercase hex into sb.
+  (def- oid-hex-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((b (byte s i)) (hi (hex-nib (fxshr b 4))) (lo (hex-nib (fxand b 15))))
+        (oid-hex-loop (strbuf-push-u16! sb (fxor hi (fxshl lo 8))) s (fx+ i 1) n))))
+
+  ;; Append raw binary OID bytes encoded as lowercase hex directly into affine strbuf sb.
+  (def oid-push-hex! ((sb !strbuf) (oid str)) -> !strbuf
+    (oid-hex-loop sb oid 0 (len oid)))
+
+  ;; Encode a raw binary OID (20 bytes for SHA-1, or 32 bytes for SHA-256) as lowercase hex.
+  (def oid-to-hex ((oid str)) -> str
+    (let ((n (len oid)))
+      (strbuf-to-str (oid-hex-loop (strbuf-new (fxshl n 1)) oid 0 n))))
+
+  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb.
+  (def- hex-span-loop ((s str) (pos i64) (i i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx= i 20)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((p (fx+ pos (fxshl i 1)))
+             (hi (hex-val (byte s p)))
+             (lo (hex-val (byte s (fx+ p 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err "git: invalid hex oid")
+          (hex-span-loop s pos (fx+ i 1) (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Decode a 40-character ASCII hex SHA-1 OID starting at s[start..start+40) without slicing s.
+  (def oid-from-hex-span ((s str) (start i64)) -> (res/Result str str)
+    (let ((n (len s)))
+      (if (or (fx< start 0) (fx> start (fx- n 40)))
+        (res/Err "git: truncated hex oid")
+        (hex-span-loop s start 0 (strbuf-new 20)))))
+
+  ;; Decode a 40-character hexadecimal SHA-1 OID string into its 20-byte raw binary form.
+  (def oid-from-hex ((hex str)) -> (res/Result str str)
+    (if (not (fx= (len hex) 40))
+      (res/Err "git: hex oid must be 40 bytes")
+      (oid-from-hex-span hex 0)))
+
+  ;; Check whether all bytes in hex[i..40) are valid ASCII hexadecimal digits.
+  (def- hex-valid-loop ((hex str) (i i64)) -> bool
+    (cond
+      ((fx= i 40) t)
+      ((fx< (hex-val (byte hex i)) 0) nil)
+      (t (hex-valid-loop hex (fx+ i 1)))))
+
+  ;; Return true iff hex is a valid 40-character ASCII hexadecimal SHA-1 string.
+  (def oid-hex-valid? ((hex str)) -> bool
+    (and (fx= (len hex) 40) (hex-valid-loop hex 0)))
+
+  ;; Compare two 20-byte raw OIDs word-by-word from word index w (0..4), returning -1, 0, or 1.
+  (def- oid-cmp-words ((buf str) (off i64) (oid str) (w i64)) -> i64
+    (if (fx= w 5)
+      0
+      (let* ((d (fxshl w 2))
+             (a (be32-at buf (fx+ off d)))
+             (b (be32-at oid d)))
+        (cond
+          ((fx< a b) -1)
+          ((fx> a b) 1)
+          (t (oid-cmp-words buf off oid (fx+ w 1)))))))
+
+  ;; Safe byte-by-byte lexicographical comparison of arbitrary byte spans a[ao..ao+la) and b[bo..bo+lb).
+  (def- bytes-cmp-safe ((a str) (ao i64) (la i64) (b str) (bo i64) (lb i64) (i i64)) -> i64
+    (cond
+      ((and (fx< i la) (fx< i lb))
+       (let ((ca (byte a (fx+ ao i)))
+             (cb (byte b (fx+ bo i))))
+         (cond
+           ((fx< ca cb) -1)
+           ((fx> ca cb) 1)
+           (t (bytes-cmp-safe a ao la b bo lb (fx+ i 1))))))
+      ((fx< la lb) -1)
+      ((fx> la lb) 1)
+      (t 0)))
+
+  ;; Compare the 20-byte OID at buf[off..off+20) lexicographically against raw 20-byte oid (-1, 0, 1).
+  (def oid-compare-at ((buf str) (off i64) (oid str)) -> i64
+    (let ((nb (len buf))
+          (no (len oid)))
+      (if (and (fx>= off 0) (fx<= off (fx- nb 20)) (fx= no 20))
+        (oid-cmp-words buf off oid 0)
+        (let* ((s0 (cond ((fx< off 0) 0) ((fx> off nb) nb) (t off)))
+               (rem (fx- nb s0))
+               (la (if (fx< rem 20) rem 20)))
+          (bytes-cmp-safe buf s0 la oid 0 no 0)))))
+
+  ;; Compare two raw OIDs lexicographically (-1, 0, or 1), safely handling non-20-byte inputs.
+  (def oid-compare ((a str) (b str)) -> i64
+    (if (and (fx= (len a) 20) (fx= (len b) 20))
+      (oid-cmp-words a 0 b 0)
+      (bytes-cmp-safe a 0 (len a) b 0 (len b) 0)))
+
+  ;; Build the canonical Git object header "<type> <size>\0" for kind and payload byte length n.
+  (def- make-obj-header ((kind GitObjType) (n i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 32))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-name kind)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 32))
+           ((sb3 !strbuf) (strbuf-push-i64! sb2 n))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 0)))
+      (strbuf-to-str sb4)))
+
+  ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data without copying data.
+  (def git-hash-object ((kind GitObjType) (data str)) -> str
+    (ch/sha1-pair (make-obj-header kind (len data)) data))
+
+  ;; Compute the 40-character lowercase hex Git SHA-1 OID for an object of kind and payload data.
+  (def git-hash-object-hex ((kind GitObjType) (data str)) -> str
+    (oid-to-hex (git-hash-object kind data)))
+
+  ;; Compute the raw 32-byte Git SHA-256 OID for an object of kind and payload data.
+  (def git-hash-object-sha256 ((kind GitObjType) (data str)) -> str
+    (ch/digest (cat (make-obj-header kind (len data)) data)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tree Mode Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Normalize legacy Git tree file modes (e.g. 100664/100600 -> 100644, 100775 -> 100755) matching git canon_mode.
+  (def- canon-tree-mode ((mode i64)) -> i64
+    (if (fx= (fxand mode 61440) 32768)
+      (if (not (fx= (fxand mode 64) 0)) 33261 33188)
+      mode))
+
+  ;; Format a POSIX/Git file mode integer as a 6-digit zero-padded octal string, zero-alloc for common modes.
+  (def tree-mode-format ((mode i64)) -> str
+    (case mode
+      (33188 "100644")
+      (16384 "040000")
+      (33261 "100755")
+      (40960 "120000")
+      (57344 "160000")
+      (t
+       (let* (((sb !strbuf) (strbuf-new 6))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr mode 15) 7))))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr mode 12) 7))))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr mode 9) 7))))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr mode 6) 7))))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr mode 3) 7))))
+              ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand mode 7)))))
+         (strbuf-to-str sb)))))
+
+  ;; Map a Git tree entry mode to its referenced GitObjType (040000 -> tree, 160000 -> commit, else blob).
+  (def tree-entry-type ((mode i64)) -> GitObjType
+    (cond
+      ((fx= mode 16384) (GitTree))
+      ((fx= mode 57344) (GitCommit))
+      (t (GitBlob))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Loose Object Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse a canonical non-negative decimal integer in s[i..end), rejecting leading zeros except "0".
+  (def- parse-dec-loop ((s str) (i i64) (end i64) (acc i64) (max-v i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (res/Ok acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (res/Err "git: invalid object size digit")
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nxt max-v)
+              (res/Err "git: object exceeds max-object-bytes")
+              (parse-dec-loop s (fx+ i 1) end nxt max-v)))))))
+
+  ;; Parse and validate the decimal size field of a Git loose object header.
+  (def- parse-obj-size ((s str) (start i64) (end i64) (max-v i64)) -> (res/Result i64 str)
+    (cond
+      ((fx>= start end) (res/Err "git: empty object size"))
+      ((and (fx> (fx- end start) 1) (fx= (byte s start) 48)) (res/Err "git: leading zero in object size"))
+      ((fx> (fx- end start) 15) (res/Err "git: object size too large"))
+      (t (parse-dec-loop s start end 0 max-v))))
+
+  ;; Parse an uncompressed Git object buffer ("<type> <size>\0<body>"), enforcing limits and optional SHA-1 check.
+  (def parse-object-raw ((raw str) (expected-oid (? str)) (lim GitLimits)) -> (res/Result GitObject str)
+    (let* ((cl (clamp-limits lim))
+           (n (len raw))
+           (hdr-end (if (fx< n 64) n 64))
+           (nul (bytes-find-byte-in raw 0 hdr-end 0)))
+      (if (fx< nul 0)
+        (res/Err "git: missing object header NUL")
+        (let ((sp (bytes-find-byte-in raw 0 nul 32)))
+          (if (fx<= sp 0)
+            (res/Err "git: malformed object header")
+            (match (obj-type-from-name (sub raw 0 sp))
+              ((res/Err m) (res/Err m))
+              ((res/Ok kind)
+                (let ((max-obj (gitlimits-max-object-bytes cl)))
+                  (match (parse-obj-size raw (fx+ sp 1) nul max-obj)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok decl-sz)
+                      (let ((body-start (fx+ nul 1))
+                            (actual-sz (fx- n (fx+ nul 1))))
+                        (if (not (fx= decl-sz actual-sz))
+                          (res/Err "git: object size mismatch")
+                          (let* ((need-hash (or (gitlimits-verify-checksums cl) (null expected-oid)))
+                                 (oid
+                                   (cond
+                                     (need-hash (ch/sha1 raw))
+                                     ((stringp expected-oid) expected-oid)
+                                     (t ""))))
+                            (cond
+                              ((and (not (null expected-oid)) (not (fx= (len expected-oid) 20)))
+                               (res/Err "git: expected oid must be 20 bytes"))
+                              ((and (not (null expected-oid)) (gitlimits-verify-checksums cl) (not (equal oid expected-oid)))
+                               (res/Err "git: loose object sha1 mismatch"))
+                              (t (res/Ok (make-gitobject kind oid actual-sz (sub raw body-start n))))))))))))))))))
+
+  ;; Decompress and parse a zlib-compressed Git loose object under lim, verifying expected-oid if given.
+  (def parse-loose-object-with ((compressed str) (expected-oid (? str)) (lim GitLimits)) -> (res/Result GitObject str)
+    (let* ((cl (clamp-limits lim))
+           (cap-obj (fx+ (gitlimits-max-object-bytes cl) 64))
+           (cap-dec (gitlimits-max-decompressed-bytes cl))
+           (cap0 (if (fx< cap-obj cap-dec) cap-obj cap-dec))
+           (cap (if (fx> cap0 (max-string-bytes)) (max-string-bytes) cap0)))
+      (match (zlib/zlib-decompress-limit compressed cap)
+        ((res/Err m) (res/Err (cat "git: loose object " m)))
+        ((res/Ok raw) (parse-object-raw raw expected-oid cl)))))
+
+  ;; Decompress and parse a zlib-compressed Git loose object using default-limits.
+  (def parse-loose-object ((compressed str)) -> (res/Result GitObject str)
+    (parse-loose-object-with compressed nil (default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Identity, Commit, Tree, and Tag Parsers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan backward in s from index i down to start for byte b, returning index or -1.
+  (def- rfind-byte ((s str) (start i64) (i i64) (b i64)) -> i64
+    (cond
+      ((fx< i start) -1)
+      ((fx= (byte s i) b) i)
+      (t (rfind-byte s start (fx- i 1) b))))
+
+  ;; Skip ASCII spaces (0x20) forward from i up to end.
+  (def- skip-spaces ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 32))
+      (skip-spaces s (fx+ i 1) end)
+      i))
+
+  ;; Trim trailing ASCII spaces from end back toward start.
+  (def- trim-right-spaces ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start) (fx= (byte s (fx- end 1)) 32))
+      (trim-right-spaces s start (fx- end 1))
+      end))
+
+  ;; Parse a signed base-10 integer timestamp in s[i..end), bounding digit count against overflow.
+  (def- parse-ts-digits ((s str) (i i64) (end i64) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (res/Ok acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (res/Err "git: invalid ident timestamp")
+          (parse-ts-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))))))
+
+  ;; Parse a possibly negative decimal Unix timestamp in s[start..end).
+  (def- parse-timestamp ((s str) (start i64) (end i64)) -> (res/Result i64 str)
+    (if (fx>= start end)
+      (res/Err "git: empty ident timestamp")
+      (let* ((neg (fx= (byte s start) 45))
+             (d0 (if neg (fx+ start 1) start))
+             (dlen (fx- end d0)))
+        (if (or (fx<= dlen 0) (fx> dlen 17))
+          (res/Err "git: invalid ident timestamp")
+          (match (parse-ts-digits s d0 end 0)
+            ((res/Err m) (res/Err m))
+            ((res/Ok v) (res/Ok (if neg (fx- 0 v) v))))))))
+
+  ;; Parse a Git ident span ("Name <email> <timestamp> <tz>") in s[start..end), validating bounds safely.
+  (def parse-ident ((s str) (start i64) (end i64)) -> (res/Result GitIdent str)
+    (let ((n (len s)))
+      (if (or (fx< start 0) (fx< end start) (fx> end n))
+        (res/Err "git: ident span out of bounds")
+        (let ((gt (rfind-byte s start (fx- end 1) 62)))
+          (if (fx< gt 0)
+            (res/Err "git: missing '>' in ident")
+            (let ((lt (rfind-byte s start (fx- gt 1) 60)))
+              (if (fx< lt 0)
+                (res/Err "git: missing '<' in ident")
+                (let* ((name-end (trim-right-spaces s start lt))
+                       (ts-start (skip-spaces s (fx+ gt 1) end))
+                       (sp (bytes-find-byte-in s ts-start end 32)))
+                  (if (fx< sp 0)
+                    (res/Err "git: missing timezone in ident")
+                    (match (parse-timestamp s ts-start sp)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok ts)
+                       (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
+                              (tz-end (trim-right-spaces s tz-start end)))
+                         (if (fx>= tz-start tz-end)
+                           (res/Err "git: empty timezone in ident")
+                           (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tz-start tz-end))))))))))))))))
+
+  ;; Extract only the committer timestamp from a Git ident span without allocating name/email/tz strings.
+  (def- parse-ident-time-only ((s str) (start i64) (end i64)) -> (res/Result i64 str)
+    (let ((gt (rfind-byte s start (fx- end 1) 62)))
+      (if (fx< gt 0)
+        (res/Err "git: missing '>' in committer")
+        (let* ((ts-start (skip-spaces s (fx+ gt 1) end))
+               (sp (bytes-find-byte-in s ts-start end 32)))
+          (if (fx< sp 0)
+            (res/Err "git: missing timezone in committer")
+            (parse-timestamp s ts-start sp))))))
+
+  ;; Accumulate a multi-line commit header whose continuation lines begin with ASCII space (0x20).
+  (def- read-cont-lines ((data str) (pos i64) (n i64) (sb !strbuf)) -> (pair str i64)
+    (if (or (fx>= pos n) (not (fx= (byte data pos) 32)))
+      (cons (strbuf-to-str sb) pos)
+      (let* ((nl (bytes-find-byte-in data pos n 10))
+             (eol (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             ((sb1 !strbuf) (strbuf-push-byte! sb 10))
+             ((sb2 !strbuf) (strbuf-push-slice! sb1 data (fx+ pos 1) eol)))
+        (read-cont-lines data nxt n sb2))))
+
+  ;; Skip continuation lines starting with ASCII space without copying bytes (for lightweight metadata scans).
+  (def- skip-cont-lines ((data str) (pos i64) (n i64)) -> i64
+    (if (or (fx>= pos n) (not (fx= (byte data pos) 32)))
+      pos
+      (let ((nl (bytes-find-byte-in data pos n 10)))
+        (if (fx< nl 0) n (skip-cont-lines data (fx+ nl 1) n)))))
+
+  ;; Finalize a parsed commit once header scanning reaches the blank separator line or EOF.
+  (def- finish-commit ((oid str) (tree str) (parents (list str)) (author (? GitIdent))
+                       (committer (? GitIdent)) (enc str) (gpg str)
+                       (extras (list (pair str str))) (msg str)) -> (res/Result GitCommitData str)
+    (cond
+      ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
+      ((null author) (res/Err "git: commit missing author header"))
+      ((null committer) (res/Err "git: commit missing committer header"))
+      (t (res/Ok (make-gitcommitdata oid tree (reverse parents) author committer enc gpg (reverse extras) msg)))))
+
+  ;; Scan commit headers sequentially from pos until a blank line or end of data.
+  (def- commit-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
+                     (author (? GitIdent)) (committer (? GitIdent)) (enc str) (gpg str)
+                     (extras (list (pair str str)))) -> (res/Result GitCommitData str)
+    (if (fx>= pos n)
+      (finish-commit oid tree parents author committer enc gpg extras "")
+      (let* ((nl (bytes-find-byte-in data pos n 10))
+             (eol (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (fx= eol pos)
+          (finish-commit oid tree parents author committer enc gpg extras (sub data nxt n))
+          (let ((sp (bytes-find-byte-in data pos eol 32)))
+            (if (fx<= sp pos)
+              (res/Err "git: malformed commit header line")
+              (let ((klen (fx- sp pos))
+                    (vstart (fx+ sp 1)))
+                (cond
+                  ((and (fx= klen 4) (bytes-span-eq data pos "tree"))
+                   (cond
+                     ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
+                     ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
+                     (t (match (oid-from-hex-span data vstart)
+                          ((res/Err m) (res/Err m))
+                          ((res/Ok toid) (commit-loop oid data nxt n toid parents author committer enc gpg extras))))))
+                  ((and (fx= klen 6) (bytes-span-eq data pos "parent"))
+                   (if (not (fx= (fx- eol vstart) 40))
+                     (res/Err "git: invalid commit parent oid")
+                     (match (oid-from-hex-span data vstart)
+                       ((res/Err m) (res/Err m))
+                       ((res/Ok poid)
+                        (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)))))
+                  ((and (fx= klen 6) (bytes-span-eq data pos "author"))
+                   (match (parse-ident data vstart eol)
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
+                  ((and (fx= klen 9) (bytes-span-eq data pos "committer"))
+                   (match (parse-ident data vstart eol)
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
+                  ((and (fx= klen 8) (bytes-span-eq data pos "encoding"))
+                   (commit-loop oid data nxt n tree parents author committer (sub data vstart eol) gpg extras))
+                  ((and (fx= klen 6) (bytes-span-eq data pos "gpgsig"))
+                   (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 64)) data vstart eol))
+                          (pr (read-cont-lines data nxt n sb)))
+                     (commit-loop oid data (cdr pr) n tree parents author committer enc (car pr) extras)))
+                  (t
+                   (let* ((k (sub data pos sp))
+                          ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 32)) data vstart eol))
+                          (pr (read-cont-lines data nxt n sb)))
+                     (commit-loop oid data (cdr pr) n tree parents author committer enc gpg
+                                  (cons (cons k (car pr)) extras))))))))))))
+
+  ;; Parse raw commit payload bytes into a GitCommitData record.
+  (def parse-commit ((oid str) (data str)) -> (res/Result GitCommitData str)
+    (commit-loop oid data 0 (len data) "" nil nil nil "" "" nil))
+
+  ;; Returns the key width for the three revwalk fields, zero for another valid header, and -1 otherwise.
+  (def- meta-key ((data str) (pos i64) (eol i64)) -> i64
+    (let* ((n (fx- eol pos))
+           (k (case (byte data pos)
+                (116 (if (and (fx>= n 5) (string-eq-at data pos "tree ")) 4 0))
+                (112 (if (and (fx>= n 7) (string-eq-at data pos "parent ")) 6 0))
+                (99 (if (and (fx>= n 10) (string-eq-at data pos "committer ")) 9 0))
+                (else 0))))
+      (cond
+        ((fx> k 0) k)
+        ((fx> (bytes-find-byte-in data pos eol 32) pos) 0)
+        (t -1))))
+
+  ;; Scan only tree, parent OIDs, and committer timestamp from raw commit bytes for fast revwalk.
+  (def- commit-meta-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
+                          (has-ct bool) (ct i64)) -> (res/Result GitCommitMeta str)
+    (if (fx>= pos n)
+      (cond
+        ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
+        ((not has-ct) (res/Err "git: commit missing committer header"))
+        (t (res/Ok (make-gitcommitmeta oid tree (reverse parents) ct))))
+      (let* ((nl (bytes-find-byte-in data pos n 10))
+             (eol (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (fx= eol pos)
+          (cond
+            ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
+            ((not has-ct) (res/Err "git: commit missing committer header"))
+            (t (res/Ok (make-gitcommitmeta oid tree (reverse parents) ct))))
+          (let ((klen (meta-key data pos eol)))
+            (case klen
+              (-1 (res/Err "git: malformed commit header line"))
+              (4 (let ((vstart (fx+ pos 5)))
+                   (cond ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
+                         ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
+                         (t (match (oid-from-hex-span data vstart)
+                              ((res/Err m) (res/Err m))
+                              ((res/Ok toid) (commit-meta-loop oid data nxt n toid parents has-ct ct)))))))
+              (6 (let ((vstart (fx+ pos 7)))
+                   (if (not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit parent oid")
+                     (match (oid-from-hex-span data vstart)
+                       ((res/Err m) (res/Err m))
+                       ((res/Ok poid) (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct))))))
+              (9 (match (parse-ident-time-only data (fx+ pos 10) eol)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok ts) (commit-meta-loop oid data nxt n tree parents t ts))))
+              (else (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))))))))
+
+  ;; Extract lightweight commit metadata (tree, parents, committer timestamp) without full header allocation.
+  (def parse-commit-meta ((oid str) (data str)) -> (res/Result GitCommitMeta str)
+    (commit-meta-loop oid data 0 (len data) "" nil nil 0))
+
+  ;; Parse octal mode digits in data[i..end) until a space byte (0x20), returning (mode . space-pos).
+  (def- parse-octal-mode ((data str) (i i64) (end i64) (digits i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= i end)
+      (res/Err "git: truncated tree entry mode")
+      (let ((c (byte data i)))
+        (cond
+          ((fx= c 32)
+           (if (fx= digits 0) (res/Err "git: empty tree entry mode") (res/Ok (cons acc i))))
+          ((and (fx>= c 48) (fx<= c 55) (fx< digits 7))
+           (parse-octal-mode data (fx+ i 1) end (fx+ digits 1) (fxor (fxshl acc 3) (fx- c 48))))
+          (t (res/Err "git: invalid tree entry mode"))))))
+
+  ;; Parse binary tree entries sequentially from pos while enforcing max-entries.
+  (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
+                   (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
+    (cond
+      ((fx>= pos n) (res/Ok (reverse acc)))
+      ((fx>= cnt max-ents) (res/Err "git: tree exceeds max-tree-entries"))
+      (t
+       (match (parse-octal-mode data pos n 0 0)
+         ((res/Err m) (res/Err m))
+         ((res/Ok mp)
+          (let* ((mode (car mp))
+                 (name-start (fx+ (cdr mp) 1))
+                 (nul (bytes-find-byte-in data name-start n 0)))
+            (cond
+              ((fx< nul 0) (res/Err "git: unterminated tree entry name"))
+              ((fx= nul name-start) (res/Err "git: empty tree entry name"))
+              ((fx>= (bytes-find-byte-in data name-start nul 47) 0)
+               (res/Err "git: slash in tree entry name"))
+              ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
+              (t
+               (let ((nm (sub data name-start nul)))
+                 (if (or (equal nm ".") (equal nm ".."))
+                   (res/Err "git: dot segment in tree entry name")
+                   (let* ((cmode (canon-tree-mode mode))
+                          (oid (sub data (fx+ nul 1) (fx+ nul 21)))
+                          (ent (make-gittreeentry cmode (tree-mode-format cmode) nm oid)))
+                     (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc)))))))))))))
+
+  ;; Parse a raw Git tree payload under lim, returning entries in exact on-disk order.
+  (def parse-tree-with ((data str) (lim GitLimits)) -> (res/Result (list GitTreeEntry) str)
+    (let ((cl (clamp-limits lim)))
+      (tree-loop data 0 (len data) 0 (gitlimits-max-tree-entries cl) nil)))
+
+  ;; Parse a raw Git tree payload using default-limits.
+  (def parse-tree ((data str)) -> (res/Result (list GitTreeEntry) str)
+    (parse-tree-with data (default-limits)))
+
+  ;; Finalize a parsed annotated tag object once headers complete.
+  (def- finish-tag ((oid str) (target str) (ttype (? GitObjType)) (tname str) (has-name bool)
+                    (tagger (? GitIdent)) (msg str)) -> (res/Result GitTagData str)
+    (cond
+      ((not (fx= (len target) 20)) (res/Err "git: tag missing object header"))
+      ((null ttype) (res/Err "git: tag missing type header"))
+      ((not has-name) (res/Err "git: tag missing tag header"))
+      (t (res/Ok (make-gittagdata oid target ttype tname tagger msg)))))
+
+  ;; Scan annotated tag headers sequentially from pos until a blank line or end of data.
+  (def- tag-loop ((oid str) (data str) (pos i64) (n i64) (target str) (ttype (? GitObjType))
+                  (tname str) (has-name bool) (tagger (? GitIdent))) -> (res/Result GitTagData str)
+    (if (fx>= pos n)
+      (finish-tag oid target ttype tname has-name tagger "")
+      (let* ((nl (bytes-find-byte-in data pos n 10))
+             (eol (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (fx= eol pos)
+          (finish-tag oid target ttype tname has-name tagger (sub data nxt n))
+          (let ((sp (bytes-find-byte-in data pos eol 32)))
+            (if (fx<= sp pos)
+              (res/Err "git: malformed tag header line")
+              (let ((klen (fx- sp pos))
+                    (vstart (fx+ sp 1)))
+                (cond
+                  ((and (fx= klen 6) (bytes-span-eq data pos "object"))
+                   (if (not (fx= (fx- eol vstart) 40))
+                     (res/Err "git: invalid tag target oid")
+                     (match (oid-from-hex-span data vstart)
+                       ((res/Err m) (res/Err m))
+                       ((res/Ok toid) (tag-loop oid data nxt n toid ttype tname has-name tagger)))))
+                  ((and (fx= klen 4) (bytes-span-eq data pos "type"))
+                   (match (obj-type-from-name (sub data vstart eol))
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok k) (tag-loop oid data nxt n target k tname has-name tagger))))
+                  ((and (fx= klen 3) (bytes-span-eq data pos "tag"))
+                   (tag-loop oid data nxt n target ttype (sub data vstart eol) t tagger))
+                  ((and (fx= klen 6) (bytes-span-eq data pos "tagger"))
+                   (match (parse-ident data vstart eol)
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok id) (tag-loop oid data nxt n target ttype tname has-name id))))
+                  (t (tag-loop oid data (skip-cont-lines data nxt n) n target ttype tname has-name tagger))))))))))
+
+  ;; Parse raw annotated tag payload bytes into a GitTagData record.
+  (def parse-tag ((oid str) (data str)) -> (res/Result GitTagData str)
+    (tag-loop oid data 0 (len data) "" nil "" nil nil)))

@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; T17 RT-5: the inline `has`/`get-or` lookups keep the exact runtime errors: a non-map receiver, and a default
+;; argument that raises before the lookup even when the key is present.
+(def- msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def- try-s (th) (!try) (msg (xa-try th)))
+(def- id (x) x)
+(def- g (m k d) (get-or m k d))
+(def- gt ((m (map sym any)) (k sym) d) (get-or m k d))
+(def- mg (m k d) (map-get-or m k d))
+(def- h (m k) (has m k))
+(def- mh (m k) (map-has m k))
+(def main () (!try)
+  (let ((m (put (make-map) 'a 1)))
+    (list
+      (try-s (lambda () (g (id (vec 1 2)) 'a 1)))
+      (try-s (lambda () (mg (id "str") 'a 1)))
+      (try-s (lambda () (g (id nil) 'a 1)))
+      (try-s (lambda () (h (id (vec 1 2)) 'a)))
+      (try-s (lambda () (mh (id 5) 'a)))
+      (try-s (lambda () (h (id nil) "a")))
+      (try-s (lambda () (gt m 'a (car (id 5)))))
+      (try-s (lambda () (g m 'b (cdr (id 5)))))
+      (try-s (lambda () (g m 'a 0)))
+      (try-s (lambda () (h m 'a))))))

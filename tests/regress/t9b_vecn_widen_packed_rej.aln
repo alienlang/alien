@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9B Feature 2: an unindexed packed vector never widens back into a length-indexed one.
+(def bad ((v f64-vec)) -> (f64-vec 4) v)
+
+(def main () -> i64 0)

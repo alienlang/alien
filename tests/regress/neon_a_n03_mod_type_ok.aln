@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-03 control: ordinary module type/struct/data names still export and import fine
+(module a
+  (export Score Pt make-pt pt-x Shape Circle score-of)
+  (type Score i64)
+  (struct Pt (x i64) (y i64))
+  (data Shape (Circle (r i64)))
+  (def score-of ((p Pt)) -> Score (+ (pt-x p) 1)))
+(import a)
+(def main () (list (score-of (make-pt 41 0)) (match (Circle 3) ((Circle r) r))))

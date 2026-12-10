@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R67 (R66 MED-1): a module trait's required method return `-> (i64 (pos-p result))` qualifies the module helper
+;; as its impl's return does; read as a plain type it stayed bare and every impl was rejected for returning
+;; `(i64 (m/pos-p result))`.
+(def pos-p ((x i64)) -> bool t)
+(module m
+  (export C g)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (trait (C a)
+    (g ((x a) (y i64)) -> (i64 (pos-p result))))
+  (impl (C i64)
+    (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))
+(import m)
+(def main () -> i64 (m/g 0 5))

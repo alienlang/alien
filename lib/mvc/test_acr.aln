@@ -1,0 +1,345 @@
+;;; DurableMemory and loopback HTTP fixtures for full-stack MVC tests.
+(module mvc.test_acr
+  (export MvcHttpClient http-client mvchttpclient-csrf mvchttpclient-cookies
+    HttpReply httpreply-client httpreply-status httpreply-body http-header
+    http-request http-post-form http-open http-read-until assert-openapi
+    MvcAcrTestEnv mvcacrtestenv-app mvcacrtestenv-client test-env-start
+    test-app-cfg test-app-start test-app-stop test-dispatch test-local-request test-local-post-form test-inject-fence! test-revoke-sid!
+    test-job-pool-start test-job-repo-start test-inject-job-crash test-expire-job-lease!)
+  (import result :as res)
+  (import acr_net :as net)
+  (import crypto :as crypto)
+  (import uri :as uri)
+  (import mvc.app :as app)
+  (import mvc.core :as core)
+  (import mvc.job :as job)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+  (import mvc.openapi :as api)
+  (import web.openapi :as oa)
+  (import mvc.router :as routes)
+  (import mvc.types :as mvc)
+  (import web.html :as html)
+  (import web.proxy :as proxy)
+  (import web.types :as wt)
+
+  ;; Thread the client from each reply to retain the latest cookies and form token.
+  (struct MvcHttpClient (port i64) (cookies (map str str)) (csrf str))
+  ;; Status zero denotes a transport or response decoding failure, not an HTTP status.
+  (struct HttpReply (client MvcHttpClient) (status i64) (headers (map str (list str))) (body str))
+
+  ;; Initial browser state and the volatile application are kept together for fixture cleanup.
+  (struct MvcAcrTestEnv (app app/MvcAppHandle) (client MvcHttpClient))
+
+  ;; Start an empty browser session on the app's actual loopback port.
+  (def http-client ((port i64)) -> MvcHttpClient
+    (make-mvchttpclient port (map) ""))
+
+  ;; Fetch the first value of a case-insensitive response header.
+  (def http-header ((reply HttpReply) (name str)) -> (? str)
+    (let ((values (get-or (httpreply-headers reply) (wt/ascii-lower name) nil)))
+      (if (null values) nil (car values))))
+
+  ;; Preserve repeated wire media declarations so conformance rejects ambiguous response headers.
+  (def- media-headers ((types (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null types) (reverse acc) (media-headers (cdr types) (cons (cons "content-type" (car types)) acc))))
+
+  ;; Check a live HTTP response against the same metadata used to generate the artifact.
+  (def assert-openapi ((spec oa/OpenApiSpec) (opts oa/OaEmitOpts) (op-id str) (reply HttpReply)) -> bool
+    (let* ((hs (media-headers (get-or (httpreply-headers reply) "content-type" nil) nil))
+           (r (wt/make-webresp (httpreply-status reply) hs nil (wt/RespBytes (httpreply-body reply)) nil)))
+      (res/ok-p (api/mvc-openapi-conformance spec opts op-id r))))
+
+  ;; Render the host-local jar as one Cookie field.
+  (def- cookie-line ((jar (map str str)) (ks (list str)) (acc str)) -> str
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (cookie-line jar (cdr ks) (cat acc (if (equal acc "") "" "; ") k "=" (get-or jar k ""))))))
+
+  ;; Explicit request headers can suppress defaults (e.g. an empty Cookie field).
+  (def- has-header ((hs (list (pair str str))) (key str)) -> bool
+    (and (not (null hs))
+         (or (equal (wt/ascii-lower (car (car hs))) key) (has-header (cdr hs) key))))
+
+  ;; Supply a transport default without masking caller-supplied fields.
+  (def- header-default ((hs (list (pair str str))) (name str) (value str)) -> (list (pair str str))
+    (if (has-header hs (wt/ascii-lower name)) hs (cons (cons name value) hs)))
+
+  ;; Validate request methods and header names before interpolation.
+  (def- wire-token ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) (fx> i 0)
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                 (and (fx>= b 97) (fx<= b 122)) (fx>= (bytes-find-byte "!#$%&'*+-.^_`|~" 0 b) 0))
+             (wire-token s (fx+ i 1))))))
+
+  ;; An HTTP request target cannot contain whitespace or controls.
+  (def- wire-target ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) (fx> i 0)
+      (let ((b (byte s i)))
+        (and (fx> b 32) (not (fx= b 127)) (wire-target s (fx+ i 1))))))
+
+  ;; Reject line delimiters and NUL so one field stays one wire line.
+  (def- header-value-p ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 13) 0) (fx< (bytes-find-byte s 0 10) 0) (fx< (bytes-find-byte s 0 0) 0)))
+
+  ;; Keep the list representation so tests can exercise repeated fields without coalescing them.
+  (def- header-lines ((hs (list (pair str str))) (acc (list str))) -> (? (list str))
+    (if (null hs) (reverse acc)
+      (let* ((h (car hs)) (k (car h)) (v (cdr h)))
+        (if (and (wire-token k 0) (header-value-p v))
+          (header-lines (cdr hs) (cons (cat k ": " v "\r\n") acc)) nil))))
+
+  ;; Build a one-shot loopback request, with cookie replay unless explicitly overridden.
+  (def- request-wire ((c MvcHttpClient) (method str) (path str) (hs (list (pair str str))) (body str)) -> (? str)
+    (if (not (and (wire-token method 0) (wire-target path 0))) nil
+      (let* ((jar (mvchttpclient-cookies c))
+             (h1 (if (null (map-keys jar)) hs (header-default hs "Cookie" (cookie-line jar (map-keys jar) ""))))
+             (h2 (header-default (header-default h1 "Host" (cat "127.0.0.1:" (str (mvchttpclient-port c)))) "Connection" "close"))
+             (h3 (if (or (has-header h2 "transfer-encoding")
+                         (and (equal body "") (or (equal method "GET") (equal method "HEAD")))) h2
+                   (header-default h2 "Content-Length" (str (len body)))))
+             (lines (header-lines h3 (list (cat method " " path " HTTP/1.1\r\n")))))
+        (if (null lines) nil (cat (bytes-concat lines) "\r\n" body)))))
+
+  ;; Open a request without reading. The caller owns the fd, including on an HTTP rejection.
+  (def http-open ((c MvcHttpClient) (method str) (path str) (hs (list (pair str str))) (body str)) -> (? i64) !io
+    (let ((wire (request-wire c method path hs body)))
+      (if (null wire)
+        nil
+        (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (mvchttpclient-port c) 2000)))
+          (cond
+            ((null fd) nil)
+            ((equal (net/acr-tcp-write-opt fd wire 2000) (len wire)) fd)
+            (t (progn (net/acr-tcp-close fd) nil)))))))
+
+  ;; Bound SSE reads by a single monotonic deadline rather than refreshing the budget for each heartbeat.
+  (def- read-until ((fd i64) (needle str) (deadline i64) (acc str) (start i64) (limit i64)) -> str !io
+    (let ((left (fx- deadline (net/acr-monotonic-ns))))
+      (if (or (fx>= (string-find acc needle start) 0) (fx<= left 0) (fx>= (len acc) limit)) acc
+        (let ((chunk (net/acr-tcp-read-opt fd 8192 (fx/ (fx+ left 999999) 1000000))))
+          (if (or (null chunk) (equal chunk "")) acc
+            (let ((overlap (fx+ (fx- (len acc) (len needle)) 1)))
+              (read-until fd needle deadline (cat acc chunk) (if (fx> overlap 0) overlap 0) limit)))))))
+
+  ;; Return wire bytes through the read containing needle, possibly including following bytes.
+  ;; EOF, timeout and the 1 MiB read cap return whatever was collected.
+  (def http-read-until ((fd i64) (needle str) (timeout-ms i64)) -> str !io
+    (if (fx<= timeout-ms 0) ""
+      (read-until fd needle (fx+ (net/acr-monotonic-ns) (fx* (if (fx> timeout-ms 60000) 60000 timeout-ms) 1000000)) "" 0 1048576)))
+
+  ;; Extract the URL-safe masked CSRF token used by MVC form fields and aw-csrf JSON.
+  (def- token-at ((s str) (start i64)) -> (? str)
+    (let ((end (bytes-find-byte s start 34)))
+      (if (fx= (fx- end start) 86)
+        (let ((tok (sub s start end)))
+          (match (crypto/base64url-nopad-decode tok)
+            ((res/Ok raw) (if (fx= (len raw) 64) tok nil))
+            ((res/Err _) nil))) nil)))
+
+  ;; Look only at hidden MVC CSRF inputs, not similarly named controls or surrounding markup.
+  (def- form-token ((s str) (offset i64)) -> (? str)
+    (let ((i (string-find s "<input " offset)))
+      (if (fx< i 0) nil
+        (let ((end (bytes-find-byte s i 62)))
+          (if (fx< end 0) nil
+            (let* ((tag (sub s i end)) (v (string-find tag " value=\"" 0))
+                   (token (if (and (fx>= v 0) (fx>= (string-find tag " name=\"u-_csrf\"" 0) 0)
+                                   (fx>= (string-find tag " type=\"hidden\"" 0) 0))
+                            (token-at tag (fx+ v 8)) nil)))
+              (if (null token) (form-token s (fx+ end 1)) token)))))))
+
+  ;; Live pages can expose the token in a JSON script even without a form.
+  (def- csrf-token ((body str)) -> (? str)
+    (let* ((marker "<script type=\"application/json\" id=\"aw-csrf\">\"") (i (string-find body marker 0)))
+      (or (form-token body 0) (if (fx< i 0) nil (token-at body (fx+ i (len marker)))))))
+
+  ;; Apply repeated Set-Cookie fields in wire order. Empty and Max-Age=0 cookies remove the entry.
+  (def- update-cookies ((jar (map str str)) (values (list str))) -> (map str str)
+    (if (null values) jar
+      (let* ((s (car values)) (semi (bytes-find-byte s 0 59)) (end (if (fx< semi 0) (len s) semi))
+             (eq-at (bytes-find-byte s 0 61)))
+        (if (or (fx< eq-at 1) (fx>= eq-at end)) (update-cookies jar (cdr values))
+          (let* ((key (sub s 0 eq-at)) (value (sub s (fx+ eq-at 1) end))
+                 (attrs (wt/ascii-lower (sub s end (len s))))
+                 (expired (string-find (cat attrs ";") "; max-age=0;" 0)))
+            (update-cookies (if (or (equal value "") (fx>= expired 0)) (del jar key) (put jar key value)) (cdr values)))))))
+
+  ;; Parse the fixture server's headers without importing the TLS stack. Keep a reversed list until collection.
+  (def- parse-headers ((raw str) (i i64) (end i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
+    (if (fx>= i end) acc
+      (let ((colon (bytes-find-byte raw i 58)) (eol (string-find raw "\r\n" i)))
+        (if (or (fx< colon 0) (fx< eol 0) (fx> eol end) (fx>= colon eol)) nil
+          (let ((key (sub raw i colon)) (value (sub raw (fx+ colon 1) eol)))
+            (if (not (and (wire-token key 0) (header-value-p value))) nil
+              (parse-headers raw (fx+ eol 2) end (cons (cons key (wt/trim-ows value)) acc))))))))
+
+  ;; Bound decimal framing values before multiplication or allocation.
+  (def- decimal ((s str) (i i64) (end i64) (v i64)) -> i64
+    (if (fx= i end) v
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> v 1677721)) -1
+          (decimal s (fx+ i 1) end (fx+ (fx* v 10) d))))))
+
+  ;; Read a length-delimited body, or a close-delimited body when no length was declared.
+  (def- read-body ((fd i64) (deadline i64) (need i64) (total i64) (rev (list str))) -> (? str) !io
+    (cond
+      ((or (fx> total 16777216) (and (fx>= need 0) (fx> total need))) nil)
+      ((fx= total need) (bytes-concat (reverse rev)))
+      (t
+       (let ((left (fx- deadline (net/acr-monotonic-ns))))
+         (if (fx<= left 0) nil
+           (let ((s (net/acr-tcp-read-opt fd 8192 (fx/ (fx+ left 999999) 1000000))))
+             (cond ((null s) nil)
+                   ((equal s "") (if (fx< need 0) (bytes-concat (reverse rev)) nil))
+                   (t (read-body fd deadline need (fx+ total (len s)) (cons s rev))))))))))
+
+  ;; Carry forward the page's token across redirects and routine reseals of the same session.
+  (def- make-reply ((c MvcHttpClient) (status i64) (hs (map str (list str))) (body str)) -> HttpReply
+    (let* ((jar (update-cookies (mvchttpclient-cookies c) (get-or hs "set-cookie" nil)))
+           (csrf (or (csrf-token body) (if (null (map-keys jar)) "" (mvchttpclient-csrf c)))))
+      (make-httpreply (make-mvchttpclient (mvchttpclient-port c) jar csrf) status hs body)))
+
+  ;; Decode finite replies from the app's HTTP/1.1 serializer. Transfer-coded bodies and upgrades use http-open.
+  (def- read-reply ((c MvcHttpClient) (fd i64) (method str) (buf str) (deadline i64) (interim i64)) -> HttpReply !io
+    (let* ((raw (read-until fd "\r\n\r\n" deadline buf 0 65536)) (end (string-find raw "\r\n\r\n" 0))
+           (line (string-find raw "\r\n" 0))
+           (status (if (and (fx>= line 12) (fx>= end 0) (fx< end 65536)
+                            (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 "))
+                            (or (fx= line 12) (fx= (byte raw 12) 32)))
+                     (decimal raw 9 12 0) 0))
+           (fail (make-httpreply c 0 (map) "")))
+      (cond
+        ((or (fx< status 100) (fx> status 599) (fx= status 101)) fail)
+        ((fx< status 200)
+         (if (fx= interim 0) fail (read-reply c fd method (sub raw (fx+ end 4) (len raw)) deadline (fx- interim 1))))
+        (t
+         (let* ((headers (parse-headers raw (fx+ line 2) end nil)) (hs (collect-headers headers (map)))
+                (cl (get-or hs "content-length" nil)) (size (if (null cl) -1 (decimal (car cl) 0 (len (car cl)) 0)))
+                (rest (sub raw (fx+ end 4) (len raw)))
+                (body (cond
+                        ((or (equal method "HEAD") (fx= status 204) (fx= status 304)) "")
+                        ((or (has hs "transfer-encoding") (and (not (null cl))
+                             (or (not (null (cdr cl))) (equal (car cl) "") (fx< size 0) (fx> size 16777216)))) nil)
+                        (t (read-body fd deadline size (len rest) (list rest))))))
+           (if (or (null body) (and (fx< line end) (null headers))) fail (make-reply c status hs body)))))))
+
+  ;; Request and decode a finite reply (not SSE), always closing the socket.
+  (def http-request ((c MvcHttpClient) (method str) (path str) (hs (list (pair str str))) (body str)) -> HttpReply !io
+    (let ((fd (http-open c method path hs body)))
+      (if (null fd) (make-httpreply c 0 (map) "")
+        (let ((reply (read-reply c fd method "" (fx+ (net/acr-monotonic-ns) 2000000000) 16)))
+          (net/acr-tcp-close fd)
+          reply))))
+
+  ;; Post MVC form fields with the current masked token and same-origin browser headers.
+  (def http-post-form ((c MvcHttpClient) (path str) (fields (list (pair str str)))) -> HttpReply !io
+    (match (uri/uri-query-encode (cons (cons "u-_csrf" (mvchttpclient-csrf c)) fields) 'form)
+      ((res/Err e) (make-httpreply c 0 (map) e))
+      ((res/Ok body)
+       (http-request c "POST" path
+         (list (cons "Content-Type" "application/x-www-form-urlencoded")
+               (cons "Origin" (cat "http://127.0.0.1:" (str (mvchttpclient-port c))))
+               (cons "Sec-Fetch-Site" "same-origin")) body))))
+
+  ;; Build an isolated in-memory app, requesting a fresh development key and an ephemeral loopback port.
+  (def test-app-cfg ((migrations (list mig/MigrationDef)) (tables (list mdl/TableMeta))
+                    (streams (? app/MvcStreamCfg))) -> app/MvcAppCfg
+    (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "test" nil 1 1 migrations tables nil streams nil
+      (proxy/trusted-proxy-empty-cfg) nil nil nil))
+
+  ;; Start the real server so a fixture can mix local dispatch and loopback requests against one repository.
+  (def test-app-start ((cfg app/MvcAppCfg) (table routes/MvcRoutes)
+      (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> (res/Result app/MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (app/mvc-serve cfg table action))
+
+  ;; Start a socket-free shared repo/broker fixture or opt into serving the same routes on loopback.
+  (def test-env-start ((bind-loopback bool) (migrations (list mig/MigrationDef)) (tables (list mdl/TableMeta))
+      (streams (? app/MvcStreamCfg)) (table routes/MvcRoutes)
+      (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAcrTestEnv str) (!io !actors !try !fs-ro !fs)
+    (let* ((cfg (test-app-cfg migrations tables streams))
+           (out (if bind-loopback (app/mvc-serve cfg table action) (app/mvc-boot-local cfg table action))))
+      (match out ((res/Err e) (res/Err e))
+        ((res/Ok h) (res/Ok (make-mvcacrtestenv h (http-client (app/mvc-app-port h))))))))
+
+  ;; Drain the listener and stop all owned services with a bounded wait.
+  (def test-app-stop ((h app/MvcAppHandle) (timeout-ms i64)) -> bool (!io !actors !try !fs-ro !fs)
+    (app/mvc-drain-stop h timeout-ms))
+
+  ;; Split the target as the wire adapter would, then bypass TCP without bypassing MVC middleware.
+  (def test-dispatch ((h app/MvcAppHandle) (method str) (target str) (hs (list (pair str str))) (body wt/ReqBody)
+      (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((q (bytes-find-byte target 0 63)) (path (if (fx< q 0) target (sub target 0 q)))
+           (query (if (fx< q 0) "" (sub target (fx+ q 1) (len target))))
+           (origin (app/mvc-app-origin h)) (authority (sub origin (if (string-eq-at origin 0 "https://") 8 7) (len origin)))
+           (req (wt/make-webreq (wt/ProtoLocal) method path query authority (header-default hs "Host" authority)
+                  #() body "127.0.0.1" "" 0 "mvc-test")))
+      (app/mvc-dispatch h req action)))
+
+  ;; Collect reversed response headers as a lowercase multimap with values in wire order.
+  (def- collect-headers ((hs (list (pair str str))) (acc (map str (list str)))) -> (map str (list str))
+    (if (null hs) acc
+      (let* ((p (car hs)) (key (wt/ascii-lower (car p))))
+        (collect-headers (cdr hs) (put acc key (cons (cdr p) (get-or acc key nil)))))))
+
+  ;; Exercise in-process dispatch with the same browser state and reply helpers as the HTTP client.
+  (def test-local-request ((h app/MvcAppHandle) (c MvcHttpClient) (method str) (target str)
+      (hs (list (pair str str))) (body str)
+      (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> HttpReply (!io !actors !try !fs-ro !fs)
+    (let* ((jar (mvchttpclient-cookies c)) (keys (map-keys jar))
+           (headers (if (null keys) hs (header-default hs "Cookie" (cookie-line jar keys ""))))
+           (r (test-dispatch h method target headers (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) action))
+           (bytes (match (wt/webresp-body r)
+                    ((wt/RespBytes data) data)
+                    ((wt/RespHtml doc) (html/safehtml-bytes doc))
+                    (_ ""))))
+      (make-reply c (wt/webresp-status r) (collect-headers (reverse (wt/webresp-headers r)) (map)) bytes)))
+
+  ;; Reuse the loopback client's masked token on the socket-free transport.
+  (def test-local-post-form ((h app/MvcAppHandle) (c MvcHttpClient) (path str) (fields (list (pair str str)))
+      (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> HttpReply (!io !actors !try !fs-ro !fs)
+    (match (uri/uri-query-encode (cons (cons "u-_csrf" (mvchttpclient-csrf c)) fields) 'form)
+      ((res/Err e) (make-httpreply c 0 (map) e))
+      ((res/Ok body) (test-local-request h c "POST" path
+        (list (cons "Content-Type" "application/x-www-form-urlencoded") (cons "Origin" (app/mvc-app-origin h))) body action))))
+
+  ;; Use the real worker pool with fixture-sized restart and backoff limits.
+  (def (test-job-pool-start !e) ((cfg app/MvcJobsCfg) (repo mdl/MvcRepo)
+      (dispatch (fn (job/MvcJob) (res/Result bool str) !e))) -> job/JobPool (!io !actors !try !e)
+    (job/job-pool-start repo (app/mvcjobscfg-queue cfg) (app/mvcjobscfg-workers cfg)
+      (app/mvcjobscfg-lease-ms cfg) (app/mvcjobscfg-poll-ms cfg) 10 2 dispatch))
+
+  ;; Load the real job tables with a deterministic Writer clock, so lease expiry needs no sleeps.
+  ;; The fixture owns the returned repository and must stop it.
+  (def test-job-repo-start ((now-ms i64)) -> (res/Result mdl/MvcRepo core/RepoErr) (!io !actors !try !fs-ro !fs)
+    (match (mig/disk-db-create "" "mvc-fixture-jobs" (mig/DurableMemory) 10000)
+      ((res/Err e) (res/Err (mig/db-err->repo-err e)))
+      ((res/Ok d)
+       (let* ((ready (mig/mvc-ensure-system-tables! d)) (db (car ready))
+              (out (match (cdr ready)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok _) (mdl/mvc-repo-start-cfg db nil (mdl/make-mvcrepocfg 1 nil nil 0 t now-ms))))))
+         (match out ((res/Err _) (mig/disk-db-close db) out) (_ out))))))
+
+  ;; Crash from inside a handler so the actual pool must isolate and record the fault.
+  (def test-inject-job-crash ((_ job/MvcJob)) -> (res/Result bool str)
+    (error "injected MVC job crash"))
+
+  ;; Move a test-clock Writer one millisecond past expiry, leaving the old epoch in the job value.
+  (def test-expire-job-lease! ((repo mdl/MvcRepo) (claim job/MvcJob)) -> (res/Result bool core/RepoErr) (!io !actors)
+    (mdl/repo-set-test-clock-ms! repo (fx+ (job/mvcjob-lease-until-unix-ms claim) 1)))
+
+  ;; Fence the real writer through its test hook; subsequent mutations should fail closed.
+  (def test-inject-fence! ((h app/MvcAppHandle)) -> bool (!io !actors)
+    (mdl/repo-inject-fence-for-test! (app/mvc-app-repo h)))
+
+  ;; Revoke through the repository barrier so existing streams and new requests observe the same fence.
+  (def test-revoke-sid! ((h app/MvcAppHandle) (session mvc/SessionData))
+      -> (res/Result mdl/WriteBatchResult core/RepoErr) (!io !actors)
+    (mdl/repo-revoke-sid! (app/mvc-app-repo h) (mvc/sessiondata-uid session) (mvc/sessiondata-sid session)
+      (mvc/sessiondata-abs-exp session))))

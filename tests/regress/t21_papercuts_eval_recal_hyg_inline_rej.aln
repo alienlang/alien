@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval parity (T18D-2): a record alias with an inline field refinement must be hygiene-checked at use sites.
+
+;; Positive integer predicate.
+(def pos-p ((x i64)) -> bool (> x 0))
+
+(type E (record (:port (i64 p (pos-p p)))))
+
+;; Parameter pos-p shadows the helper called by E's inline field refinement.
+(def f ((r E) (pos-p (fn (i64) bool))) -> i64 (get r ':port))
+
+;; Entry point invoking f with a shadowing predicate.
+(def main () -> i64 (f (map ':port -5) (lambda ((z i64)) -> bool t)))

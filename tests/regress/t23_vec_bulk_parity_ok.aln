@@ -1,0 +1,105 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T23: vec-append / vec-push / vec-sub / vec-take / vec-drop / vec-tail payload copies stay exact for all six
+;; families at unaligned lengths (including the 256..447-byte loop band), inside with-arena scopes, and for boxed
+;; vectors of fresh pairs large enough to land in the old generation under GC64K, checked after allocation churn.
+
+;; Ascending list (f k) .. (f 0) built in reverse, so the result runs from index 0 to k.
+(def- mk-list (fam k acc)
+  (if (< k 0)
+    acc
+    (mk-list fam (- k 1) (cons (elem fam k) acc))))
+
+;; The element stored at index i for family fam (integers valid for every lane type).
+(def- elem (fam i)
+  (cond
+    ((equal fam "u8") (mod (+ (* i 7) 3) 256))
+    ((equal fam "i32") (- (mod (* i 9973) 200003) 100001))
+    ((equal fam "i64") (- (* i 1000003) 4611686018427387))
+    ((equal fam "f32") (f64 (- (mod (* i 37) 4093) 2046)))
+    ((equal fam "f64") (f64 (- (* i 3) 50000)))
+    (t (list i (* i 2)))))
+
+;; A vector of family fam holding elements 0 .. n-1.
+(def- mk (fam n)
+  (let ((xs (mk-list fam (- n 1) nil)))
+    (cond
+      ((equal fam "u8") (u8-vec-from-list xs))
+      ((equal fam "i32") (i32-vec-from-list xs))
+      ((equal fam "i64") (i64-vec-from-list xs))
+      ((equal fam "f32") (f32-vec-from-list xs))
+      ((equal fam "f64") (f64-vec-from-list xs))
+      (t (apply vec xs)))))
+
+;; Integer image of one element (pairs contribute both fields).
+(def- ival (x)
+  (cond
+    ((pairp x) (+ (* (car x) 3) (car (cdr x))))
+    ((f64p x) (f64->int x))
+    (t x)))
+
+;; Position-weighted checksum of v from index i, folded modulo a large prime.
+(def- csum (v i n acc)
+  (if (>= i n)
+    acc
+    (csum v (+ i 1) n (mod (+ (* acc 31) (+ (ival (at v i)) (* i 17))) 1000000007))))
+
+;; Checksum of a whole vector, mixed with its length.
+(def- vsum (v) (+ (* (len v) 1000003) (csum v 0 (len v) 7)))
+
+;; Runs all six operations on a length-n vector of family fam and folds their checksums.
+(def- ops (fam n)
+  (let* ((v (mk fam n))
+         (w (mk fam (+ (mod n 5) 1)))
+         (h (if (> n 0) (/ n 2) 0))
+         (x
+           (cond
+             ((equal fam "f32") 2.5)
+             ((equal fam "f64") -3.0)
+             ((equal fam "vec") (list 9 8))
+             (t 42)))
+         (a (vsum (vec-append v w)))
+         (b (vsum (vec-append w v)))
+         (c (vsum (vec-append v v)))
+         (d (vsum (vec-push v x)))
+         (e (vsum (vec-sub v (if (> n 1) 1 0) (if (> n 1) (- n 1) n))))
+         (f (vsum (vec-take v h)))
+         (g (vsum (vec-drop v h)))
+         (k (if (> n 0) (vsum (vec-tail v)) 0)))
+    (mod (+ a (* b 3) (* c 5) (* d 7) (* e 11) (* f 13) (* g 17) (* k 19)) 1000000007)))
+
+;; Same operations inside a with-arena scope, returning only a fixnum.
+(def- arena-ops (fam n)
+  (with-arena (ops fam n)))
+
+;; Folds ops (or arena-ops) over every length for one family.
+(def- fam-sum (fam ns arena acc)
+  (if (null ns)
+    acc
+    (fam-sum fam (cdr ns) arena
+      (mod (+ (* acc 7) (if arena (arena-ops fam (car ns)) (ops fam (car ns)))) 1000000007))))
+
+;; Folds every family.
+(def- all-sum (fams ns arena acc)
+  (if (null fams)
+    acc
+    (all-sum (cdr fams) ns arena (mod (+ (* acc 13) (fam-sum (car fams) ns arena 1)) 1000000007))))
+
+;; Allocates k short-lived lists so minor collections run between building and reading old-generation vectors.
+(def- churn (k acc)
+  (if (<= k 0) acc (churn (- k 1) (+ acc (len (list k k k k))))))
+
+;; Boxed vectors of fresh pairs appended, pushed and sliced into large (old-generation under GC64K) results, read
+;; back after allocation churn so every pair pointer must have survived the minor collections.
+(def- old-gen-check ()
+  (let* ((src (mk "vec" 8193))
+         (big (vec-append src src))
+         (pu (vec-push src (list 5 6)))
+         (sb (vec-sub big 3 16000))
+         (_c (churn 200000 0)))
+    (list (vsum big) (vsum pu) (vsum sb) (ival (at big 16385)))))
+
+;; Entry point: plain and arena checksums over all lengths, then the old-generation check.
+(def main ()
+  (let ((ns (list 0 1 2 3 7 8 9 15 16 17 31 32 33 65 66 111 257 300 447 448 513 8193))
+        (fams (list "u8" "i32" "f32" "i64" "f64" "vec")))
+    (list (all-sum fams ns nil 1) (all-sum fams ns t 1) (old-gen-check))))

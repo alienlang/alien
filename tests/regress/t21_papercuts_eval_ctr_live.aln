@@ -1,0 +1,79 @@
+;; regress: modes=eval
+;; T21 eval parity (T18D-1b): drives ./build/alien-eval with and without --check-contracts to verify
+;; container-element refinements on (list Port), (vec Port), (pvec Port), (map K Port), aliases, returns,
+;; and write checks on vec-set, put, map-put, pvec-set, pvec-push, and map-merge.
+
+;; Source program containing one entry point per container-element refinement and write-check case.
+(def- t21-ctr-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(type Ports (vec Port))"
+      "(def l-len ((xs (list Port))) -> i64 (len xs))"
+      "(def v-len ((xs (vec Port))) -> i64 (len xs))"
+      "(def p-len ((xs (pvec Port))) -> i64 (pvec-len xs))"
+      "(def mv-len ((m (map str Port))) -> i64 (len (map-keys m)))"
+      "(def mk-len ((m (map Port str))) -> i64 (len (map-keys m)))"
+      "(def a-len ((xs Ports)) -> i64 (len xs))"
+      "(def mk ((n i64)) -> (list Port) (list 1 n))"
+      "(def w-vs ((xs (vec Port)) (v i64)) -> (vec i64) (vec-set xs 0 v))"
+      "(def w-put ((m (map str Port)) (v i64)) -> (map str i64) (put m \"a\" v))"
+      "(def w-mput ((m (map Port str)) (k i64)) -> (map i64 str) (map-put m k \"x\"))"
+      "(def w-pset ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-set xs 0 v))"
+      "(def w-push ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-push xs v))"
+      "(def w-merge ((m (map str Port))) -> (map str i64) (map-merge m (map \"a\" 0)))"
+      "(def pv1 ((n i64)) -> (pvec i64) (pvec-push (pvec-empty) n))"
+      "(def ok () -> (list any)"
+      "  (list (l-len (list 1 2)) (v-len (vec 3)) (p-len (pv1 4)) (mv-len (map \"a\" 5)) (mk-len (map 6 \"a\"))"
+      "    (a-len (vec 7)) (len (mk 8)) (w-vs (vec 1) 9) (len (w-put (map) 10)) (len (w-mput (map) 11))"
+      "    (pvec-len (w-pset (pv1 1) 12)) (pvec-len (w-push (pv1 1) 13))))"
+      "(def bad-list () -> any (l-len (list 1 0)))"
+      "(def bad-vec () -> any (v-len (vec 70000)))"
+      "(def bad-pvec () -> any (p-len (pv1 0)))"
+      "(def bad-mval () -> any (mv-len (map \"a\" 0)))"
+      "(def bad-mkey () -> any (mk-len (map 0 \"a\")))"
+      "(def bad-alias () -> any (a-len (vec -1)))"
+      "(def bad-ret () -> any (mk 0))"
+      "(def bad-vs () -> any (w-vs (vec 1) 0))"
+      "(def bad-put () -> any (w-put (map) 0))"
+      "(def bad-mput () -> any (w-mput (map) 0))"
+      "(def bad-pset () -> any (w-pset (pv1 1) 0))"
+      "(def bad-push () -> any (w-push (pv1 1) 0))"
+      "(def bad-merge () -> any (w-merge (map \"b\" 80)))")
+    "\n"))
+
+;; Invokes ./build/alien-eval on path with optional --check-contracts and returns combined stdout and stderr.
+(def- t21-eval-run ((path str) (ctr bool) (fn str)) -> str (!io !fs !exec)
+  (let* ((argv (if ctr
+                 (list "./build/alien-eval" "--check-contracts" "--eval-file" path "--call" fn)
+                 (list "./build/alien-eval" "--eval-file" path "--call" fn)))
+         (r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when needle occurs in hay.
+(def- t21-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Checks every positive, negative, write-check, and unchecked passthrough case against build/alien-eval.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t21_eval_ctr_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (t21-ctr-src)))
+         (res (list
+                (t21-has (t21-eval-run path t "ok") "(2 1 1 1 1 1 2 #(9) 1 1 1 2)")
+                (t21-has (t21-eval-run path t "bad-list") "Contract violation (requires) in l-len")
+                (t21-has (t21-eval-run path t "bad-vec") "Contract violation (requires) in v-len")
+                (t21-has (t21-eval-run path t "bad-pvec") "Contract violation (requires) in p-len")
+                (t21-has (t21-eval-run path t "bad-mval") "Contract violation (requires) in mv-len")
+                (t21-has (t21-eval-run path t "bad-mkey") "Contract violation (requires) in mk-len")
+                (t21-has (t21-eval-run path t "bad-alias") "Contract violation (requires) in a-len")
+                (t21-has (t21-eval-run path t "bad-ret") "Contract violation (ensures) in mk")
+                (t21-has (t21-eval-run path t "bad-vs") "Contract violation: vec-set element written into xs failed refinement check")
+                (t21-has (t21-eval-run path t "bad-put") "Contract violation: put element written into m failed refinement check")
+                (t21-has (t21-eval-run path t "bad-mput") "Contract violation: map-put element written into m failed refinement check")
+                (t21-has (t21-eval-run path t "bad-pset") "Contract violation: pvec-set element written into xs failed refinement check")
+                (t21-has (t21-eval-run path t "bad-push") "Contract violation: pvec-push element written into xs failed refinement check")
+                (t21-has (t21-eval-run path t "bad-merge") "Contract violation: map-merge entries merged into m failed refinement check")
+                (t21-has (t21-eval-run path nil "bad-list") "2")
+                (t21-has (t21-eval-run path nil "bad-vs") "#(0)")))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

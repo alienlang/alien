@@ -1,0 +1,41 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: case-values
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: case dispatch across symbols (case-folded), fixnums, strings, nil, multi-datum clauses, else, nested case.
+
+;; Recursive helper defeating AIR-H inlining and fact propagation.
+(def- box-r ((n i64) x)
+  (if (<= n 0) x (box-r (fx- n 1) x)))
+
+;; Return x through an opaque runtime barrier.
+(def box (x) (box-r 1 x))
+
+;; Dispatch v across symbol, fixnum, string, nil, t, and else clauses.
+(def- dispatch (v)
+  (case v
+    ((alpha beta) (list "sym-ab" v))
+    ((0 -1 42) (list "num" v))
+    (("hi" "λ" "") (list "str" (len v)))
+    ((nil) "is-nil")
+    ((t) "is-t")
+    (else (list "other" v))))
+
+;; Dispatch nested case over boxed integer a and symbol b.
+(def- nested-case (a b)
+  (case a
+    ((1 2)
+     (case b
+       ((x y) "12-xy")
+       (else "12-other")))
+    ((3) "three")
+    (else "outer-other")))
+
+(print (dispatch (box (quote ALPHA)))
+       (dispatch (box (quote beta)))
+       (dispatch (box (quote gamma))))
+(print (dispatch (box 0)) (dispatch (box -1)) (dispatch (box 42)) (dispatch (box 7)))
+(print (dispatch (box (cat "h" "i"))) (dispatch (box "λ")) (dispatch (box "")) (dispatch (box "nope")))
+(print (dispatch (box nil)) (dispatch (box t)) (dispatch (box (cons 1 2))))
+(print (nested-case (box 1) (box (quote Y)))
+       (nested-case (box 2) (box (quote z)))
+       (nested-case (box 3) (box (quote x)))
+       (nested-case (box 9) (box (quote x))))

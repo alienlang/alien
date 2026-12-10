@@ -1,0 +1,46 @@
+;;; Matched Alien `pulse_feed` implementation used by docs/TOUCH.md §7.2
+;;; compile & iteration suite: 10,000 virtualized rows + header + filter
+;;; toggle + search field + row-tap state. Semantically identical to the
+;;; matched C11, C++, ObjC, Java/JNI, and Go implementations under
+;;; bench/touch/compile/.
+(struct State
+  (bumped i64)
+  (filter-on i64)
+  (query str))
+
+;; Fresh app: zero likes, filter on, empty query.
+(def init () -> State (make-State 0 1 ""))
+
+;; Handler id convention (deterministic across all 5 matched implementations):
+;;   1 -> bump like-count       (EV_TAP on row 0)
+;;   2 -> toggle filter         (EV_TOGGLE on the toggle widget)
+;;   3 -> text-change on query  (EV_TEXT_CHANGE on the search field)
+(def update ((s State) (ev Event))
+  (cons
+    (cond
+      ((= (ev-handler-id ev) 1)
+       (make-State (+ (State-bumped s) 1) (State-filter-on s) (State-query s)))
+      ((= (ev-handler-id ev) 2)
+       (make-State (State-bumped s) (ev-arg0 ev) (State-query s)))
+      ((= (ev-handler-id ev) 3)
+       (make-State (State-bumped s) (State-filter-on s) (ev-text ev)))
+      (t s))
+    nil))
+
+;; Header + toggle + search field + 10k virtualized feed.
+(def view ((s State))
+  (let* ((title (str-cat "Pulse Feed (" (int->str (State-bumped s)) " likes)"))
+         (header (v-text 1 (default-style) title))
+         (toggle (v-toggle 2 (default-style) (not (= (State-filter-on s) 0)) 2))
+         (search (v-text-field 3 (default-style) 17 (State-query s) 3))
+         (feed (v-lazy-list 4 (default-style) 42 10000 640 2 4 0 0 0)))
+    (v-vstack 100 (default-style)
+      (vec header toggle search feed))))
+
+;; Row renderer: row 0 reflects the bump counter (matched iteration edit site).
+(def render-row ((s State) (list-id i64) (idx i64))
+  (if (= idx 0)
+    (v-text idx (default-style)
+            (str-cat "Likes: " (int->str (State-bumped s))))
+    (v-text idx (default-style)
+            (str-cat "Pulse " (int->str idx)))))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Verify H1: default arg 2 to vec-get-or IS consumed (so a !vec default cannot be reused afterward).
+
+(def bad ((v (!vec (vec i64))) (d (!vec i64))) -> (!vec i64)
+  (let ((_x (vec-get-or v 99 d)))
+    (vec-set d 0 1)))
+
+(def main () (bad (vec (vec 1)) (vec 2)))

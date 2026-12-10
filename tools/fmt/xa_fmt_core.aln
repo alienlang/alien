@@ -1,0 +1,2037 @@
+;;; xa_fmt.aln -- Pure-Alien Comment-Preserving AST Flattener & Transformer
+;;; Zero Python, zero gcc, zero libc.
+;;; Flattens:
+;;;   1. Nested sequential (let ...) chains -> (let* ...)
+;;;   2. Linear / accumulator (let* ...) pipelines -> (->> ...)
+;;;   3. Nested else-if chains -> (cond ...)
+;;;   4. Identical-else then-if guards -> (if (and ...) ...)
+;;;   5. Opt-in (--fold-macros) deterministic Tier 1 & Tier 2 macro folding
+;;;   6. Opt-in (--discover-macros) deterministic Plotkin anti-unification + MDL discovery
+;;; Preserves all comments, string literals, quotes, #(...) vectors, and untouched spans; only the structural indentation of
+;;; top-level forms, module bodies and definition bodies is canonicalized (Section 5c, xa_fmt_emit.aln).
+
+;;; ============================================================================
+;;; Section 1: Pure Macros & Low-level Byte / String / List Utilities
+;;; ============================================================================
+
+;; Rebuild CST item replacing its node while preserving lead-triv & eol-cmt (single-eval).
+(defmacro xaf-item-with-node (it nd)
+  `(let ((it# ,it))
+     (xaf-mk-item (xaf-item-triv it#) ,nd (xaf-item-eol it#))))
+
+;; Return (values t (xaf-mk-list-node items trail)) if chg, else (values nil orig).
+(defmacro xaf-ret-list-if (chg items trail orig)
+  `(if ,chg
+     (values (not nil) (xaf-mk-list-node ,items ,trail))
+     (values nil ,orig)))
+
+;; Eager self-test runner (runs every form without short-circuiting) + unchanged helper.
+(defmacro xaf-all-pass (&rest forms)
+  (if (null forms)
+    `(not nil)
+    (if (null (cdr forms))
+      (car forms)
+      `(let ((ok# ,(car forms))
+             (rest# (xaf-all-pass ,@(cdr forms))))
+         (and ok# rest#)))))
+
+;; Self-test helper asserting that formatting leaves a source snippet byte-identical.
+(defmacro xaf-st-unchanged (name src flags)
+  `(let ((s# ,src))
+     (xaf-st-case ,name s# s# ,flags)))
+
+;; Shared type aliases for common formatter containers and pure higher-order callbacks.
+(type xaf-StrList (list str))
+(type xaf-StrSet (map str bool))
+(type xaf-StrMap (map str str))
+(type xaf-ParseRes (pair bool any))
+(type (xaf-Pred a) (fn (a) bool))
+(type (xaf-Cmp a) (fn (a a) bool))
+
+;; Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization.
+(def xaf-ws-p ((cc i64)) -> bool
+  (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
+
+;; Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
+(def xaf-delim-p ((cc i64)) -> bool
+  (or (xaf-ws-p cc) (fx= cc 40) (fx= cc 41) (fx= cc 59) (fx= cc 34) (fx= cc 39)
+      (fx= cc 44) (fx= cc 96)))
+
+;; Tail-recursive accumulator measuring list length without stack growth.
+(def (xaf-list-len-loop a) ((xs (list a)) (n i64)) -> i64
+  (if (null xs) n (xaf-list-len-loop (cdr xs) (fx+ n 1))))
+
+;; Compute proper list length for AST/CST arity and bounds checks.
+(def (xaf-list-len a) ((xs (list a))) -> i64
+  (xaf-list-len-loop xs 0))
+
+;; Prepend reversed elements onto a tail list in linear time.
+(def (xaf-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
+  (if (null rxs) tail (xaf-rev-append (cdr rxs) (cons (car rxs) tail))))
+
+;; Non-destructively concatenate two lists for trivia and AST item splicing.
+(def (xaf-append a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xaf-rev-append (reverse xs) ys))
+
+;; Check whether a pure predicate holds for at least one element of a list.
+(def (xaf-any-p a) ((xs (list a)) (pred (xaf-Pred a))) -> bool
+  (cond
+    ((null xs) nil)
+    ((pred (car xs)) t)
+    (t (xaf-any-p (cdr xs) pred))))
+
+;; Check whether a pure predicate holds for every element of a list.
+(def (xaf-all-p a) ((xs (list a)) (pred (xaf-Pred a))) -> bool
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xaf-all-p (cdr xs) pred))
+    (t nil)))
+
+;; Build an indentation string using 16-, 4-, and 1-space chunks to cut allocations.
+(def xaf-spaces-loop ((n i64) (acc xaf-StrList)) -> str
+  (cond
+    ((fx<= n 0) (bytes-concat acc))
+    ((fx>= n 16) (xaf-spaces-loop (fx- n 16) (cons "                " acc)))
+    ((fx>= n 4) (xaf-spaces-loop (fx- n 4) (cons "    " acc)))
+    (t (xaf-spaces-loop (fx- n 1) (cons " " acc)))))
+
+;; Produce an indentation prefix of ASCII spaces for emitted lines.
+(def xaf-spaces ((n i64)) -> str
+  (if (fx<= n 0) "" (xaf-spaces-loop n nil)))
+
+;; Scan backward from a byte offset to the preceding newline to find its column.
+(def xaf-line-col-loop ((src str) (pos i64) (i i64)) -> i64
+  (cond
+    ((fx< i 0) pos)
+    ((fx= (at src i) 10) (fx- pos (fx+ i 1)))
+    (t (xaf-line-col-loop src pos (fx- i 1)))))
+
+;; Compute the 0-based source column of a token for span-preserving reindentation.
+(def xaf-line-col ((src str) (pos i64)) -> i64
+  (xaf-line-col-loop src pos (fx- pos 1)))
+
+;; Check whether a rendered fragment spans multiple lines to decide inline vs. block layout.
+(def xaf-has-nl ((s str)) -> bool
+  (fx>= (bytes-find-byte s 0 10) 0))
+
+;; Strip trailing horizontal whitespace and CR bytes from the end of a comment slice.
+(def xaf-trim-right-loop ((s str) (i i64)) -> str
+  (if (fx<= i 0)
+    ""
+    (let ((c (at s (fx- i 1))))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13))
+        (xaf-trim-right-loop s (fx- i 1))
+        (sub s 0 i)))))
+
+;; Normalize captured comment text by removing trailing spaces, tabs, and CR.
+(def xaf-trim-right ((s str)) -> str
+  (xaf-trim-right-loop s (len s)))
+
+;; Locate the first newline byte in a string, or -1 if single-line.
+(def xaf-first-nl-pos ((s str)) -> i64
+  (bytes-find-byte s 0 10))
+
+;; Scanner state shared by every raw-text scanner below; it mirrors the builtin reader's tokenizer (parse-lisp) exactly.
+;; Mode: nil = at a token start (after whitespace, a delimiter or a closed literal), 1 = inside a plain atom (a `|` there is an
+;; ordinary byte), 34 = inside "string", 124 = inside |symbol|. Inside a literal a backslash escapes the next byte and only the
+;; matching unescaped terminator closes it (`;` `(` `"` ... are ordinary bytes there). `esc` = previous byte was an escaping
+;; backslash.
+;; Check whether the raw-text scanner is currently inside a string or |symbol| literal.
+(def xaf-lit-p (m)
+  (and m (or (fx= m 34) (fx= m 124))))
+
+;; Advance the raw-text scanner mode on one non-literal, non-comment byte.
+(def xaf-step-mode (c)
+  (cond
+    ((fx= c 34) 34)
+    ((fx= c 124) 124)
+    ((xaf-delim-p c) nil)
+    (t 1)))
+
+;; True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+;; stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+(def xaf-splice-at-p ((s str) (i i64) (end i64)) -> bool
+  (and (fx= (byte s i) 44) (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 64)))
+
+;; Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
+(def xaf-scan-mode (s i end m esc)
+  (if (fx>= i end)
+    (if (eq m 1) nil m)
+    (let ((c (at s i)))
+      (cond
+        ((xaf-lit-p m)
+         (cond
+           (esc (xaf-scan-mode s (fx+ i 1) end m nil))
+           ((fx= c 92) (xaf-scan-mode s (fx+ i 1) end m t))
+           ((fx= c m) (xaf-scan-mode s (fx+ i 1) end nil nil))
+           (t (xaf-scan-mode s (fx+ i 1) end m nil))))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte s i 10)))
+           (if (or (fx< nl 0) (fx>= nl end)) nil (xaf-scan-mode s nl end nil nil))))
+        ((xaf-splice-at-p s i end) (xaf-scan-mode s (fx+ i 2) end nil nil))
+        ((and (eq m 1) (fx= c 124)) (xaf-scan-mode s (fx+ i 1) end 1 nil))
+        (t (xaf-scan-mode s (fx+ i 1) end (xaf-step-mode c) nil))))))
+
+;; Does s[i,n) (one line, starting in mode m) contain a `;` comment outside any literal?
+(def xaf-line-has-cmt-loop (s i n m esc)
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((xaf-lit-p m)
+         (cond
+           (esc (xaf-line-has-cmt-loop s (fx+ i 1) n m nil))
+           ((fx= c 92) (xaf-line-has-cmt-loop s (fx+ i 1) n m t))
+           ((fx= c m) (xaf-line-has-cmt-loop s (fx+ i 1) n nil nil))
+           (t (xaf-line-has-cmt-loop s (fx+ i 1) n m nil))))
+        ((fx= c 59) t)
+        ((xaf-splice-at-p s i n) (xaf-line-has-cmt-loop s (fx+ i 2) n nil nil))
+        ((and (eq m 1) (fx= c 124)) (xaf-line-has-cmt-loop s (fx+ i 1) n 1 nil))
+        (t (xaf-line-has-cmt-loop s (fx+ i 1) n (xaf-step-mode c) nil))))))
+
+;; Detect a live `;` comment on a rendered block's final line so closing parens break safely.
+(def xaf-has-trailing-line-cmt (s)
+  (if (fx< (bytes-find-byte s 0 59) 0)
+    nil
+    (let* ((n (len s))
+           (ls (xaf-find-last-nl s (fx- n 1)))
+           (st (fx+ ls 1))
+           (m0 (xaf-scan-mode s 0 st nil nil)))
+      (xaf-line-has-cmt-loop s st n m0 nil))))
+
+;; Scan backward for the final newline byte to isolate a string's last line.
+(def xaf-find-last-nl (s i)
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at s i) 10) i)
+    (t (xaf-find-last-nl s (fx- i 1)))))
+
+;;; ============================================================================
+;;; Section 2: CST Data Model & Trivia-Preserving Explicit-Stack Parser
+;;; ============================================================================
+;;; Item: #(item lead-triv node eol-cmt)
+;;;   lead-triv: list of (cons 'blank 1) | (cons 'cmt ";...")
+;;;   eol-cmt: "" or ";..."
+;;; Node:
+;;;   #(atom raw low start end col)
+;;;   #(quote qstr inner-item start end col)
+;;;   #(list items trail-triv start end col)
+;;;   #(vec items trail-triv start end col)
+;;;   #(dot items tail-item trail-triv start end col)
+;;; Synthetic/modified nodes have start = -1.
+
+;; Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+(def xaf-mk-item (triv node eol)
+  (vec 'item triv node eol))
+
+;; Access the leading comments and blank-line markers attached to a CST item.
+(def xaf-item-triv (it) (at it 1))
+;; Access the underlying CST node wrapped by an item.
+(def xaf-item-node (it) (at it 2))
+;; Access the trailing same-line comment string attached to a CST item.
+(def xaf-item-eol (it) (at it 3))
+
+;; Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+(def xaf-node-kind (nd) (at nd 0))
+
+;; Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
+(def xaf-node-start (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'atom) (at nd 3))
+      ((eq k 'quote) (at nd 3))
+      ((eq k 'dot) (at nd 4))
+      (t (at nd 3)))))
+
+;; Read a CST node's original source end offset for verbatim span emission.
+(def xaf-node-end (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'atom) (at nd 4))
+      ((eq k 'quote) (at nd 4))
+      ((eq k 'dot) (at nd 5))
+      (t (at nd 4)))))
+
+;; Read a CST node's original starting column to compute reindentation deltas.
+(def xaf-node-col (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'atom) (at nd 5))
+      ((eq k 'quote) (at nd 5))
+      ((eq k 'dot) (at nd 6))
+      (t (at nd 5)))))
+
+;; Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+(def xaf-is-sym-node (nd)
+  (and (eq (at nd 0) 'atom) (at nd 6)))
+
+;; Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
+;; [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
+;; `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
+;; Scan past a contiguous ASCII digit run for reader-exact number classification.
+(def xaf-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (xaf-digits-end s (fx+ i 1) n) i))))
+
+;; Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
+(def xaf-exp-end (s i n)
+  (if (and (fx< i n) (or (fx= (at s i) 101) (fx= (at s i) 69)))
+    (let* ((j (if (and (fx< (fx+ i 1) n) (or (fx= (at s (fx+ i 1)) 45) (fx= (at s (fx+ i 1)) 43))) (fx+ i 2) (fx+ i 1)))
+           (k (xaf-digits-end s j n)))
+      (if (fx= k j) -1 k))
+    i))
+
+;; Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
+(def xaf-atom-is-num-p (raw)
+  (let ((n (len raw)))
+    (if (fx= n 0)
+      nil
+      (let ((c0 (at raw 0)))
+        (if (not (or (and (fx>= c0 48) (fx<= c0 57)) (fx= c0 45) (fx= c0 43)))
+          nil
+          (let* ((i1 (if (or (fx= c0 45) (fx= c0 43)) 1 0))
+                 (e1 (xaf-digits-end raw i1 n)))
+            (if (fx= e1 i1)
+              nil
+              (let* ((dot (and (fx< e1 n) (fx= (at raw e1) 46)))
+                     (e2 (if dot (xaf-digits-end raw (fx+ e1 1) n) e1)))
+                (cond
+                  ((and dot (fx= e2 (fx+ e1 1))) nil)
+                  ((and (not dot) (fx= e1 n)) (not (fx= c0 43)))
+                  (t (let ((e3 (xaf-exp-end raw e2 n)))
+                       (and (fx= e3 n) (or dot (fx> e3 e2))))))))))))))
+
+;; Name of a |...| symbol token: the bytes between the bars with `\n` `\t` `\r` unescaped and any other `\x` read as x.
+(def xaf-bar-name-loop (raw i n acc)
+  (cond
+    ((fx>= i (fx- n 1)) (bytes-concat (reverse acc)))
+    ((fx= (at raw i) 92)
+     (let ((e (at raw (fx+ i 1))))
+       (xaf-bar-name-loop raw (fx+ i 2) n
+         (cons (cond ((fx= e 110) "\n") ((fx= e 116) "\t") ((fx= e 114) "\r") (t (sub raw (fx+ i 1) (fx+ i 2)))) acc))))
+    (t (xaf-bar-name-loop raw (fx+ i 1) n (cons (sub raw i (fx+ i 1)) acc)))))
+
+;; Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
+;; (so it keys like it, including |t| / |T| -> "t"), except that names the reader would not read back as a symbol (nil,
+;; numbers, `.`, `"`-leading names, the empty name) or names already starting with "|" get a "|" prefix so the map is
+;; bijective and no plain atom, string literal, or distinct bar symbol can ever alias another.
+(def xaf-bar-low (raw)
+  (let* ((name (xaf-bar-name-loop raw 1 (len raw) nil))
+         (low (string-downcase name)))
+    (if (or (equal low "nil") (equal name ".") (fx= (len name) 0)
+            (fx= (at low 0) 124) (fx= (at low 0) 34) (xaf-atom-is-num-p name))
+      (cat "|" low)
+      low)))
+
+;; Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+(def xaf-sym-low (nd)
+  (if (xaf-is-sym-node nd) (at nd 2) nil))
+
+;; Extract the lowercased head symbol name of a non-empty list node for form dispatch.
+(def xaf-list-head-low ((nd vec))
+  (if (eq (at nd 0) 'list)
+    (let ((hd (list-head-or (at nd 1) nil)))
+      (if (null hd) nil (xaf-sym-low (xaf-item-node hd))))
+    nil))
+
+;; Scan an escaped string or |symbol| in one pass, carrying the last line start.
+(def xaf-skip-lit-loop ((src str) (i i64) (n i64) (term i64) (ls i64))
+  (if (fx>= i n)
+    (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|") ls)
+    (let* ((c (byte src i))
+           (next (fx+ i 1)))
+      (cond
+        ((fx= c term) (values t next ls))
+        ((fx= c 92)
+         (if (fx>= next n)
+           (xaf-skip-lit-loop src n n term ls)
+           (let ((after (fx+ next 1)))
+             (xaf-skip-lit-loop src after n term (if (fx= (byte src next) 10) after ls)))))
+        (t (xaf-skip-lit-loop src next n term (if (fx= c 10) next ls)))))))
+
+;; Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
+(def- xaf-has-upper-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (byte s i)))
+      (if (and (fx>= c 65) (fx<= c 90))
+        t
+        (xaf-has-upper-p s (fx+ i 1) n)))))
+
+;; Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
+(def- xaf-fast-downcase ((s str)) -> str
+  (if (xaf-has-upper-p s 0 (len s)) (string-downcase s) s))
+
+;; Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
+(def- xaf-skip-horiz-ws ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((c (byte src i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13))
+        (xaf-skip-horiz-ws src (fx+ i 1) n)
+        i))))
+
+;; Consume horizontal whitespace and an optional trailing `;` comment on the same line.
+(def xaf-scan-eol-cmt ((src str) (i i64) (n i64))
+  (let ((p (xaf-skip-horiz-ws src i n)))
+    (if (and (fx< p n) (fx= (byte src p) 59))
+      (let* ((nl (bytes-find-byte src p 10))
+             (end (if (fx< nl 0) n nl))
+             (txt (xaf-trim-right (sub src p end))))
+        (values txt end))
+      (values "" p))))
+
+;; Advance past leading trivia, also tracking current line-start offset ls in O(1).
+;; Collect leading comments and blank-line separators preceding the next token.
+(def xaf-scan-trivia-loop ((src str) (i i64) (n i64) (nls i64) (ls i64) acc)
+  (if (fx>= i n)
+    (values (reverse acc) i ls)
+    (let ((c (byte src i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9) (fx= c 13))
+         (xaf-scan-trivia-loop src (xaf-skip-horiz-ws src (fx+ i 1) n) n nls ls acc))
+        ((fx= c 10)
+         ;; Keep the latest line start and emit a blank marker exactly when the count reaches two.
+         (let* ((next (bytes-skip-ws src (fx+ i 1)))
+                (last (xaf-find-last-nl src (fx- next 1)))
+                (blank (or (fx> nls 0) (fx> last i)))
+                (n2 (if blank 2 1)))
+           (xaf-scan-trivia-loop src next n n2 (fx+ last 1)
+             (if (and blank (fx< nls 2)) (cons (cons 'blank 1) acc) acc))))
+        ((fx= c 59)
+         (let* ((nl (bytes-find-byte src i 10))
+                (end (if (fx< nl 0) n nl))
+                (txt (xaf-trim-right (sub src i end)))
+                (nxt (if (fx< nl 0) n (fx+ nl 1)))
+                (ls2 (if (fx< nl 0) ls (fx+ nl 1))))
+           (xaf-scan-trivia-loop src nxt n 1 ls2 (cons (cons 'cmt txt) acc))))
+        (t (values (reverse acc) i ls))))))
+
+;; Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
+(def- xaf-attach-node ((src str) (node vec) (end-pos i64) (quotes (list vec)) (triv (list pair)))
+  (if (null quotes)
+    (bind (eol nxt) (xaf-scan-eol-cmt src end-pos (len src))
+      (values nxt (xaf-mk-item triv node eol)))
+    (let* ((q (car quotes))
+           (inner (xaf-mk-item triv node ""))
+           (wrapped (vec 'quote (at q 0) inner (at q 1) end-pos (at q 2))))
+      (xaf-attach-node src wrapped end-pos (cdr quotes) (at q 3)))))
+
+;; Dotted pairs follow parse-lisp exactly: a bare unquoted `.` token is a normal item until its list closes; it is the
+;; dotted-pair marker only when it is the PENULTIMATE item and at least one item precedes it (so `(. a)`, `(a . b c)` and
+;; `#(. 1)` keep `.` as an ordinary symbol, while `(a . b)` is dotted and `#(a . b)` is rejected). A quoted dot (`'.`) or
+;; the symbol |.| is never a marker (those are quote / bar nodes, not the bare atom ".").
+;; Recognize a bare unquoted `.` atom that may serve as a dotted-pair separator on list close.
+(def xaf-bare-dot-item-p (it)
+  (let ((nd (xaf-item-node it)))
+    (and (eq (at nd 0) 'atom) (equal (at nd 1) "."))))
+
+;; Check whether a reversed list's penultimate item is a bare `.` with at least one head element.
+(def xaf-dot-penult-p (ritems)
+  (and (pairp ritems) (pairp (cdr ritems)) (pairp (cdr (cdr ritems)))
+       (xaf-bare-dot-item-p (car (cdr ritems)))))
+
+;; Fold any leading/EOL comments on the `.` separator into the dotted tail item so none are lost.
+(def xaf-merge-dot-tail (dot-it tail-it)
+  (let* ((eol (xaf-item-eol dot-it))
+         (extra (if (fx> (len eol) 0) (list (cons 'cmt eol)) nil)))
+    (xaf-mk-item (xaf-append (xaf-item-triv dot-it) (xaf-append extra (xaf-item-triv tail-it)))
+                 (xaf-item-node tail-it)
+                 (xaf-item-eol tail-it))))
+
+;; Finish one streaming item at top level; otherwise tail-call the specialized reader.
+(defmacro xaf-parse-next (single loop src pos n ls frames item ritems)
+  (let ((resume `(,loop ,src ,pos ,n ,ls ,frames nil (cons ,item ,ritems))))
+    (if single `(if (null ,frames) (values 'ok ,item ,pos ,ls) ,resume) resume)))
+
+;; Preserve the two reader result protocols without branching on mode at runtime.
+(defmacro xaf-parse-error (single msg pos ls)
+  (if single `(values 'err ,msg ,pos ,ls) `(values nil ,msg nil)))
+
+;; Generate the shared EOL fast path, with the appropriate top-level continuation.
+(defmacro xaf-define-parse-add (single name loop)
+  `(def- ,name ((src str) (end-pos i64) (n i64) (ls i64) (frames (list vec))
+                (quotes (list vec)) (triv (list pair)) (ritems (list vec)) (node vec))
+     (cond
+       ((not (null quotes))
+        (bind (next item) (xaf-attach-node src node end-pos quotes triv)
+          (xaf-parse-next ,single ,loop src next n ls frames item ritems)))
+       ((fx>= end-pos n)
+        (xaf-parse-next ,single ,loop src n n ls frames (vec 'item triv node "") ritems))
+       (t
+        (let ((c1 (byte src end-pos)))
+          (cond
+            ((or (fx= c1 41) (fx= c1 10))
+             (xaf-parse-next ,single ,loop src end-pos n ls frames (vec 'item triv node "") ritems))
+            ((and (fx= c1 32) (fx< (fx+ end-pos 1) n)
+                  (let ((c2 (byte src (fx+ end-pos 1))))
+                    (and (fx> c2 32) (not (fx= c2 59)))))
+             (xaf-parse-next ,single ,loop src (fx+ end-pos 1) n ls frames (vec 'item triv node "") ritems))
+            (t
+             (bind (eol next) (xaf-scan-eol-cmt src end-pos n)
+               (xaf-parse-next ,single ,loop src next n ls frames (vec 'item triv node eol) ritems)))))))))
+
+;; Generate both readers from one scanner so full and streaming mode recognize identical tokens.
+(defmacro xaf-define-parse-loop (single loop attach)
+  `(def- ,loop ((src str) (i i64) (n i64) (ls i64) (frames (list vec))
+                (quotes (list vec)) (ritems (list vec)))
+     (bind (triv p ls1)
+       (if (and (fx< i n) (let ((c0 (byte src i))) (and (fx> c0 32) (not (fx= c0 59)))))
+         (values nil i ls)
+         (xaf-scan-trivia-loop src i n 0 ls nil))
+       (if (fx>= p n)
+         (if (or (pairp frames) (pairp quotes))
+           (xaf-parse-error ,single "Unclosed '(' or '#(' or dangling quote" n ls1)
+           ,(if single '(values 'eof nil n ls1) '(values t (reverse ritems) triv)))
+         (let ((c (byte src p)))
+           (cond
+             ((or (fx= c 39) (fx= c 96) (fx= c 44))
+              (let* ((splice (and (fx= c 44) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 64)))
+                     (qstr (cond ((fx= c 39) "'") ((fx= c 96) "`") (splice ",@") (t ",")))
+                     (next (fx+ p (if splice 2 1))))
+                (,loop src next n ls1 frames (cons (vec qstr p (fx- p ls1) triv) quotes) ritems)))
+             ((or (fx= c 40) (and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40)))
+              (let ((fr (vec (if (fx= c 40) 'list 'vec) p (fx- p ls1) ritems quotes triv)))
+                (,loop src (fx+ p (if (fx= c 40) 1 2)) n ls1 (cons fr frames) nil nil)))
+             ((fx= c 41)
+              (if (or (null frames) (pairp quotes))
+                (xaf-parse-error ,single "Unexpected ')'" p ls1)
+                (let* ((fr (car frames))
+                       (kind (at fr 0))
+                       (start (at fr 1))
+                       (col (at fr 2))
+                       (end-pos (fx+ p 1))
+                       (dotted (xaf-dot-penult-p ritems)))
+                  (if (and dotted (eq kind 'vec))
+                    (xaf-parse-error ,single "Dotted pair syntax not allowed inside vector literal" p ls1)
+                    (let ((node (if dotted
+                                  (vec 'dot (reverse (cddr ritems)) (xaf-merge-dot-tail (cadr ritems) (car ritems))
+                                    triv start end-pos col)
+                                  (vec kind (reverse ritems) triv start end-pos col))))
+                      (,attach src end-pos n ls1 (cdr frames) (at fr 4) (at fr 5) (at fr 3) node))))))
+             ((or (fx= c 34) (fx= c 124))
+              (bind (ok end-pos ls2) (xaf-skip-lit-loop src (fx+ p 1) n c ls1)
+                (if (null ok)
+                  (xaf-parse-error ,single end-pos p ls1)
+                  (let* ((raw (sub src p end-pos))
+                         (node (vec 'atom raw (if (fx= c 34) raw (xaf-bar-low raw)) p end-pos (fx- p ls1) (not (fx= c 34)))))
+                    (,attach src end-pos n ls2 frames quotes triv ritems node)))))
+             (t
+              (let* ((end-pos (bytes-scan-atom src p))
+                     (raw (sub src p end-pos))
+                     (numeric (and (or (fx= c 45) (fx= c 43) (and (fx>= c 48) (fx<= c 57))) (xaf-atom-is-num-p raw)))
+                     (node (vec 'atom raw (xaf-fast-downcase raw) p end-pos (fx- p ls1) (not numeric))))
+                (,attach src end-pos n ls1 frames quotes triv ritems node)))))))))
+
+;; Full-file reader collects the top-level items and trailing trivia.
+(xaf-define-parse-add nil xaf-parse-add-fast xaf-parse-loop)
+(xaf-define-parse-loop nil xaf-parse-loop xaf-parse-add-fast)
+
+;; Streaming reader returns each top-level item to the caller's per-form arena.
+(xaf-define-parse-add t xaf-parse-one-add xaf-parse-one-loop)
+(xaf-define-parse-loop t xaf-parse-one-loop xaf-parse-one-add)
+
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xaf-shebang-end ((src str)) -> i64
+  (let ((n (len src)))
+    (if (and (fx>= n 2) (fx= (at src 0) 35) (fx= (at src 1) 33))
+      (let ((nl (bytes-find-byte src 2 10)))
+        (if (fx< nl 0) n (fx+ nl 1)))
+      0)))
+
+;; Parse Alien source text into top-level CST items plus trailing end-of-file trivia.
+(def xaf-parse-cst (src)
+  (let* ((n (len src))
+         (sb-end (xaf-shebang-end src))
+         (start (if (and (fx> sb-end 0) (fx= (at src (fx- sb-end 1)) 10))
+                  (fx- sb-end 1)
+                  sb-end)))
+    (xaf-parse-loop src start n sb-end nil nil nil)))
+
+;;; ============================================================================
+;;; Section 3: AST Analysis Helpers (Free Symbols, Purity, Structural Equality)
+;;; ============================================================================
+
+;; Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
+(def xaf-thread-bad-head-p (hn)
+  (or (equal hn "quote") (equal hn "quasiquote") (equal hn "unquote")
+      (equal hn "unquote-splicing") (equal hn "defmacro")
+      (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
+      (equal hn "pack-dyn")
+      (equal hn "case") (equal hn "match") (equal hn "recv-match")
+      (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+      (equal hn "let")
+      (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
+      (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
+      (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "module")
+      (equal hn "trait") (equal hn "impl")
+      (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+      (equal hn "ffi-callback") (equal hn "c-fn")
+      (equal hn "setq") (equal hn "defvar")
+      (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
+      (equal hn "return-val") (equal hn "values") (equal hn "future")
+      (equal hn "map") (equal hn "->>")))
+
+;; Check whether a node is a colon-prefixed keyword symbol (e.g., `:field`).
+(def xaf-is-kw-sym-p (nd)
+  (and (xaf-is-sym-node nd)
+       (let ((s (at nd 2)))
+         (and (fx> (len s) 1) (fx= (at s 0) 58)))))
+
+;; Detect keyword arguments in a call so keyword-macro invocations are never threaded.
+(def xaf-has-kw-arg-p ((items (list vec))) -> bool
+  (xaf-any-p items (lambda (it) (xaf-is-kw-sym-p (xaf-item-node it)))))
+
+;; Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
+(def- xaf-has-mac-p ((name str) (bound map)) -> bool
+  (let ((ms (get bound "__xaf_mac_set__")))
+    (and (not (null ms)) (has ms name))))
+
+;; Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+(def- xaf-put-mac ((bmap map) (name str)) -> map
+  (let ((ms (get bmap "__xaf_mac_set__")))
+    (put bmap "__xaf_mac_set__" (put (if (null ms) (map) ms) name t))))
+
+;; Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
+(def- xaf-put-ldef ((bmap map) (name str)) -> map
+  (let ((ls (get bmap "__xaf_ldef_set__")))
+    (put bmap "__xaf_ldef_set__" (put (if (null ls) (map) ls) name t))))
+
+;; Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
+(def xaf-is-user-mac-p (hn bound)
+  (and (not (null hn))
+       (or (and (fx> (len hn) 2) (fx= (byte hn 0) 120)
+                (or (equal hn "xa-asm") (equal hn "xa-emit")
+                    (equal hn "xa-cmod-upd") (equal hn "xa-fnctx-upd")))
+           (xaf-has-mac-p hn bound)
+           (and (has bound "__xaf_ext_imp__")
+                (let ((ls (get bound "__xaf_ldef_set__")))
+                  (or (null ls) (not (has ls hn))))
+                (not (xaf-thread-bad-head-p hn))
+                (not (xaf-is-core-fn-p hn))))))
+
+;; Whitelist built-in core functions known not to be macros even when opaque imports are present.
+(def xaf-is-core-fn-p (hn)
+  (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")
+      (equal hn "=") (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+      (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx/") (equal hn "fxmod")
+      (equal hn "fx=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=")
+      (equal hn "cons") (equal hn "car") (equal hn "cdr") (equal hn "cadr") (equal hn "cddr")
+      (equal hn "list") (equal hn "null") (equal hn "not") (equal hn "eq") (equal hn "equal")
+      (equal hn "pairp") (equal hn "symbolp") (equal hn "stringp") (equal hn "numberp")
+      (equal hn "append") (equal hn "reverse") (equal hn "nth") (equal hn "len") (equal hn "at")
+      (equal hn "put") (equal hn "get") (equal hn "has") (equal hn "del") (equal hn "cat")
+      (equal hn "sub") (equal hn "str") (equal hn "sym") (equal hn "int") (equal hn "vec")
+      (equal hn "map-get-or") (equal hn "get-or") (equal hn "vec-get-or")
+      (equal hn "pvec-get-or") (equal hn "list-head-or") (equal hn "try-parse-lisp")
+      (equal hn "print") (equal hn "error")))
+
+;; Register macro names (bare or module-prefixed) into the lexical bound/macro tracking map.
+(def xaf-add-mac-names (pfx mns acc)
+  (if (null mns)
+    acc
+    (xaf-add-mac-names pfx (cdr mns)
+      (xaf-put-mac acc (if (null pfx) (car mns) (cat pfx "/" (car mns)))))))
+
+;; Gather `defmacro` names declared directly inside a `(module ...)` body.
+(def xaf-collect-mod-macs (items acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (if (and (equal hn "defmacro") (pairp (cdr xs)))
+            (let ((mn (xaf-sym-low (xaf-item-node (cadr xs)))))
+              (xaf-collect-mod-macs (cdr items) (if (null mn) acc (cons mn acc))))
+            (xaf-collect-mod-macs (cdr items) acc)))
+        (xaf-collect-mod-macs (cdr items) acc)))))
+
+;; Collect exported symbol names listed inside an `(export ...)` clause.
+(def xaf-collect-export-syms (items acc)
+  (if (null items)
+    acc
+    (let ((s (xaf-sym-low (xaf-item-node (car items)))))
+      (xaf-collect-export-syms (cdr items) (if (null s) acc (cons s acc))))))
+
+;; Aggregate all symbols exported by a `(module ...)` body for import resolution.
+(def xaf-collect-mod-exports (items acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (if (equal hn "export")
+            (xaf-collect-mod-exports (cdr items) (xaf-collect-export-syms (cdr xs) acc))
+            (xaf-collect-mod-exports (cdr items) acc)))
+        (xaf-collect-mod-exports (cdr items) acc)))))
+
+;; First-pass scope scan indexing top-level macros, local defs, and in-file module definitions.
+(def xaf-collect-top-pass1 (items bmap mmods mexports)
+  (if (null items)
+    (values bmap mmods mexports)
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (cond
+            ((and (equal hn "defmacro") (pairp (cdr xs)))
+             (let ((mn (xaf-sym-low (xaf-item-node (cadr xs)))))
+               (xaf-collect-top-pass1 (cdr items)
+                 (if (null mn) bmap (xaf-put-mac bmap mn)) mmods mexports)))
+            ((and (xaf-defun-head-p hn) (pairp (cdr xs)))
+             (let ((fn (xaf-type-hdr-name (xaf-item-node (cadr xs)))))
+               (xaf-collect-top-pass1 (cdr items)
+                 (if (null fn) bmap (xaf-put-ldef bmap fn)) mmods mexports)))
+            ((and (equal hn "module") (pairp (cdr xs)))
+             (let ((modn (xaf-sym-low (xaf-item-node (cadr xs)))))
+               (if (null modn)
+                 (xaf-collect-top-pass1 (cdr items) bmap mmods mexports)
+                 (let* ((mmacs (xaf-collect-mod-macs (cddr xs) nil))
+                        (mexps (xaf-collect-mod-exports (cddr xs) nil))
+                        (b2 (xaf-add-mac-names modn mmacs bmap)))
+                   (xaf-collect-top-pass1 (cdr items) b2
+                     (put mmods modn mmacs) (put mexports modn mexps))))))
+            (t (xaf-collect-top-pass1 (cdr items) bmap mmods mexports))))
+        (xaf-collect-top-pass1 (cdr items) bmap mmods mexports)))))
+
+;; Second-pass scan resolving `(import ...)` forms to propagate module macro visibility and external-import flags.
+(def xaf-collect-imports-pass2 (items mmods bmap)
+  (if (null items)
+    bmap
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (cond
+            ((and (equal hn "import") (pairp (cdr xs)))
+             (let ((modn (xaf-sym-low (xaf-item-node (cadr xs)))))
+               (cond
+                 ((null modn) (xaf-collect-imports-pass2 (cdr items) mmods bmap))
+                 ((not (has mmods modn))
+                  (xaf-collect-imports-pass2 (cdr items) mmods (put bmap "__xaf_ext_imp__" t)))
+                 (t
+                  (let* ((mmacs (get-or mmods modn nil))
+                         (rest (cddr xs))
+                         (r0 (list-head-or rest nil))
+                         (kw (if (null r0) nil (xaf-sym-low (xaf-item-node r0))))
+                         (b2 (cond
+                               ((and (equal kw ":as") (pairp (cdr rest)))
+                                (let ((al (xaf-sym-low (xaf-item-node (cadr rest)))))
+                                  (if (null al) bmap (xaf-add-mac-names al mmacs bmap))))
+                               (t (xaf-add-mac-names nil mmacs bmap)))))
+                    (xaf-collect-imports-pass2 (cdr items) mmods b2))))))
+            ((and (equal hn "module") (pairp (cdr xs)) (pairp (cddr xs)))
+             (xaf-collect-imports-pass2 (cdr items) mmods
+               (xaf-collect-imports-pass2 (cddr xs) mmods bmap)))
+            (t (xaf-collect-imports-pass2 (cdr items) mmods bmap))))
+        (xaf-collect-imports-pass2 (cdr items) mmods bmap)))))
+
+;; Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+(def xaf-collect-scope-types (items owner acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (cond
+            ((and (equal hn "type") (fx= (xaf-list-len xs) 3))
+             (let* ((hdr-nd (xaf-item-node (cadr xs)))
+                    (tname (xaf-type-hdr-name hdr-nd)))
+               (xaf-collect-scope-types (cdr items) owner
+                 (if (null tname)
+                   acc
+                   (put acc tname (vec (xaf-type-hdr-tparams hdr-nd) (xaf-item-node (nth 2 xs)) owner tname))))))
+            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype"))
+                  (pairp (cdr xs)))
+             (let* ((hdr-nd (xaf-item-node (cadr xs)))
+                    (sname (xaf-type-hdr-name hdr-nd))
+                    (tag (if (and (eq (at hdr-nd 0) 'list)
+                                  (pairp (at hdr-nd 1))
+                                  (pairp (cdr (at hdr-nd 1))))
+                           'nominal-param
+                           'nominal)))
+               (xaf-collect-scope-types (cdr items) owner
+                 (if (or (null sname) (has acc sname)) acc (put acc sname tag)))))
+            (t (xaf-collect-scope-types (cdr items) owner acc))))
+        (xaf-collect-scope-types (cdr items) owner acc)))))
+
+;; Collect raw local type and struct/data tables for every top-level `(module ...)` body in the file.
+(def xaf-collect-mod-raw-types (items acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (if (and (equal hn "module") (pairp (cdr xs)))
+            (let ((modn (xaf-sym-low (xaf-item-node (cadr xs)))))
+              (if (null modn)
+                (xaf-collect-mod-raw-types (cdr items) acc)
+                (let ((mt (xaf-collect-scope-types (cddr xs) modn (map))))
+                  (xaf-collect-mod-raw-types (cdr items) (if (fx> (map-len mt) 0) (put acc modn mt) acc)))))
+            (xaf-collect-mod-raw-types (cdr items) acc)))
+        (xaf-collect-mod-raw-types (cdr items) acc)))))
+
+;; Overlay all key-value entries from one scope map onto another.
+(def xaf-merge-map-keys (ks src dst)
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (xaf-merge-map-keys (cdr ks) src (put dst k (get src k))))))
+
+;; Bind exported module type aliases and nominal types into an importing scope map respecting `:as` and `:only`.
+(def xaf-bind-imp-types-loop (exps mt pfx alias onlymap has-only tmap)
+  (if (null exps)
+    tmap
+    (let ((tn (car exps)))
+      (if (not (has mt tn))
+        (xaf-bind-imp-types-loop (cdr exps) mt pfx alias onlymap has-only tmap)
+        (let* ((ent (get mt tn))
+               (in-only (or (not has-only) (has onlymap tn)))
+               (t1 (if (or (null alias) in-only) (put tmap (cat pfx "/" tn) ent) tmap))
+               (t2 (if (and (null alias) in-only) (put t1 tn ent) t1)))
+          (xaf-bind-imp-types-loop (cdr exps) mt pfx alias onlymap has-only t2))))))
+
+;; Apply in-file `(import ...)` clauses in one scope to bring exported module type aliases into view.
+(def xaf-apply-type-imports (items raw-mtypes mexports tmap)
+  (if (null items)
+    tmap
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (if (and (equal hn "import") (pairp (cdr xs)))
+            (let ((modn (xaf-sym-low (xaf-item-node (cadr xs)))))
+              (if (or (null modn) (not (has raw-mtypes modn)))
+                (xaf-apply-type-imports (cdr items) raw-mtypes mexports tmap)
+                (bind (ok alias onlymap onlykeys has-only)
+                  (xaf-parse-macros-imp-opts (cddr xs) nil (map) nil nil)
+                  (if (null ok)
+                    (xaf-apply-type-imports (cdr items) raw-mtypes mexports tmap)
+                    (let ((pfx (if (null alias) modn alias))
+                          (exps (get-or mexports modn nil))
+                          (mt (get raw-mtypes modn)))
+                      (xaf-apply-type-imports (cdr items) raw-mtypes mexports
+                        (xaf-bind-imp-types-loop exps mt pfx alias onlymap has-only tmap)))))))
+            (xaf-apply-type-imports (cdr items) raw-mtypes mexports tmap)))
+        (xaf-apply-type-imports (cdr items) raw-mtypes mexports tmap)))))
+
+;; Build per-module effective type maps combining top-level types, module imports, and local overrides.
+(def xaf-build-mod-type-maps (items top-raw raw-mtypes mexports acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (and (eq (at nd 0) 'list) (pairp (at nd 1)))
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (if (and (equal hn "module") (pairp (cdr xs)))
+            (let ((modn (xaf-sym-low (xaf-item-node (cadr xs)))))
+              (if (null modn)
+                (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports acc)
+                (let* ((m-raw (get-or raw-mtypes modn (map)))
+                       (m-imp (xaf-apply-type-imports (cddr xs) raw-mtypes mexports top-raw))
+                       (m-tmap (xaf-merge-map-keys (map-keys m-raw) m-raw m-imp)))
+                  (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports (put acc modn m-tmap)))))
+            (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports acc)))
+        (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports acc)))))
+
+;; Collect the `!`-prefixed effect-variable names of one parameterized header `(Name !e ...)`.
+(def xaf-collect-hdr-evars (pitems acc)
+  (if (null pitems)
+    acc
+    (let ((pn (xaf-item-node (car pitems))))
+      (if (and (xaf-is-sym-node pn)
+               (let ((s (at pn 2)))
+                 (and (fx> (len s) 1) (fx= (at s 0) 33))))
+        (xaf-collect-hdr-evars (cdr pitems) (put acc (at pn 2) t))
+        (xaf-collect-hdr-evars (cdr pitems) acc)))))
+
+;; Scan a scope's `type`/`struct`/`data`/`def` headers (descending into inline modules) for declared
+;; effect variables, so `!e` in a type argument is never mistaken for a unique `!Type` marker.
+(def xaf-collect-evars-items (items acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (not (and (eq (at nd 0) 'list) (pairp (at nd 1))))
+        (xaf-collect-evars-items (cdr items) acc)
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (cond
+            ((and (equal hn "module") (pairp (cdr xs)))
+             (xaf-collect-evars-items (cdr items) (xaf-collect-evars-items (cddr xs) acc)))
+            ((and (xaf-trait-impl-head-p hn) (pairp (cdr xs)))
+             (bind (hdr members) (xaf-split-trait-impl-hdr hn (cdr xs))
+               (let* ((h0 (xaf-item-node (car hdr)))
+                      (acc1 (cond
+                              ((and (equal hn "trait") (eq (at h0 0) 'list) (pairp (at h0 1)))
+                               (xaf-collect-hdr-evars (cdr (at h0 1)) acc))
+                              ((and (equal hn "impl") (pairp (cdr hdr)) (eq (at h0 0) 'list) (pairp (at h0 1)))
+                               (xaf-collect-hdr-evars (at h0 1) acc))
+                              (t acc))))
+                 (xaf-collect-evars-items (cdr items) (xaf-collect-evars-items members acc1)))))
+            ((and (or (equal hn "type") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
+                      (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+                  (pairp (cdr xs)))
+             (let ((hdr (xaf-item-node (cadr xs))))
+               (xaf-collect-evars-items (cdr items)
+                 (if (and (eq (at hdr 0) 'list) (pairp (at hdr 1)))
+                   (xaf-collect-hdr-evars (cdr (at hdr 1)) acc)
+                   acc))))
+            (t (xaf-collect-evars-items (cdr items) acc))))))))
+
+;; Attach top-level and per-module type-alias maps onto the scope map when any type declarations exist.
+(def xaf-attach-type-maps (items mexports bmap)
+  (let ((top-raw (xaf-collect-scope-types items "" (map)))
+        (raw-mtypes (xaf-collect-mod-raw-types items (map))))
+    (if (and (fx= (map-len top-raw) 0) (fx= (map-len raw-mtypes) 0))
+      bmap
+      (let* ((top-tmap (xaf-apply-type-imports items raw-mtypes mexports top-raw))
+             (all-tmaps (xaf-build-mod-type-maps items top-raw raw-mtypes mexports (put (map) "" top-tmap))))
+        (put (put bmap "__xaf_types__" top-tmap) "__xaf_mtypes__" all-tmaps)))))
+
+;; Run both collection passes to build the macro/def/type-alias map alongside per-module macro and export tables.
+(def xaf-collect-macros-with-mods (items acc)
+  (bind (b1 mmods mexports) (xaf-collect-top-pass1 items acc (map) (map))
+    (let* ((b2 (xaf-collect-imports-pass2 items mmods b1))
+           (evars (xaf-collect-evars-items items (map)))
+           (b2e (if (fx= (map-len evars) 0) b2 (put b2 "__xaf_evars__" evars)))
+           (b3 (xaf-attach-type-maps items mexports b2e)))
+      (values b3 mmods mexports))))
+
+;; Convenience wrapper returning the collected macro map and per-module macro table.
+(def xaf-collect-macros-with-mmods (items acc)
+  (bind (b2 mmods mexports) (xaf-collect-macros-with-mods items acc)
+    (values b2 mmods)))
+
+;; Convenience wrapper returning only the collected macro/def visibility map.
+(def xaf-collect-macros-loop (items acc)
+  (bind (b2 mmods mexports) (xaf-collect-macros-with-mods items acc)
+    b2))
+
+;; Push the CST nodes of an item list onto an explicit traversal stack.
+(def xaf-push-item-nodes (items stk)
+  (if (null items)
+    stk
+    (xaf-push-item-nodes (cdr items) (cons (xaf-item-node (car items)) stk))))
+
+;; Push CST nodes paired with their current quasiquote nesting depth onto a traversal stack.
+(def xaf-push-item-nodes-qq (items qq stk)
+  (if (null items)
+    stk
+    (xaf-push-item-nodes-qq (cdr items) qq (cons (cons (xaf-item-node (car items)) qq) stk))))
+
+;; Expand a compound CST node onto the mention-search stack while updating quasiquote depth accurately.
+(def xaf-mentions-push-children (nd qq rem)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'quote)
+       (let ((qstr (at nd 1))
+             (inner (xaf-item-node (at nd 2))))
+         (cond
+           ((equal qstr "'")
+            (if (fx= qq 0) rem (cons (cons inner qq) rem)))
+           ((equal qstr "`")
+            (cons (cons inner (fx+ qq 1)) rem))
+           ((or (equal qstr ",") (equal qstr ",@"))
+            (cons (cons inner (if (fx> qq 0) (fx- qq 1) 0)) rem))
+           (t (cons (cons inner qq) rem)))))
+      ((eq k 'vec)
+       (xaf-push-item-nodes-qq (at nd 1) qq rem))
+      ((eq k 'dot)
+       (cons (cons (xaf-item-node (at nd 2)) qq) (xaf-push-item-nodes-qq (at nd 1) qq rem)))
+      ((eq k 'list)
+       (let ((items (at nd 1)))
+         (if (null items)
+           rem
+           (let ((hn (xaf-sym-low (xaf-item-node (car items)))))
+             (cond
+               ((equal hn "quote")
+                (if (fx= qq 0) rem (xaf-push-item-nodes-qq (cdr items) qq rem)))
+               ((equal hn "quasiquote")
+                (xaf-push-item-nodes-qq (cdr items) (fx+ qq 1) rem))
+               ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+                (xaf-push-item-nodes-qq (cdr items) (if (fx> qq 0) (fx- qq 1) 0) rem))
+               (t (xaf-push-item-nodes-qq items qq rem)))))))
+      (t rem))))
+
+;; Explicit-stack search checking whether a target symbol appears evaluated (qq=0) in a subtree.
+(def xaf-mentions-sym-loop (stk target)
+  (if (null stk)
+    nil
+    (let* ((ent (car stk))
+           (nd (car ent))
+           (qq (cdr ent))
+           (rem (cdr stk)))
+      (if (eq (at nd 0) 'atom)
+        (if (and (fx= qq 0) (xaf-is-sym-node nd) (equal (at nd 2) target))
+          t
+          (xaf-mentions-sym-loop rem target))
+        (xaf-mentions-sym-loop (xaf-mentions-push-children nd qq rem) target)))))
+
+;; Determine if a CST subtree references a symbol in evaluated position (guarding against capture).
+(def xaf-mentions-sym (nd target)
+  (xaf-mentions-sym-loop (list (cons nd 0)) target))
+
+;; Explicit-stack search checking if any symbol from a map appears evaluated in a subtree.
+(def xaf-mentions-any-loop (stk tmap)
+  (if (null stk)
+    nil
+    (let* ((ent (car stk))
+           (nd (car ent))
+           (qq (cdr ent))
+           (rem (cdr stk)))
+      (if (eq (at nd 0) 'atom)
+        (if (and (fx= qq 0) (xaf-is-sym-node nd) (has tmap (at nd 2)))
+          t
+          (xaf-mentions-any-loop rem tmap))
+        (xaf-mentions-any-loop (xaf-mentions-push-children nd qq rem) tmap)))))
+
+;; Determine if a CST subtree references any symbol in a set (used for parallel-let safety).
+(def xaf-mentions-any (nd tmap)
+  (if (fx= (len tmap) 0) nil (xaf-mentions-any-loop (list (cons nd 0)) tmap)))
+
+;; t if nd contains (at quasiquote depth 0, outside quotes) a call whose head is a user/opaque macro.
+;; Such calls may expand to arbitrary symbols, so textual capture checks are unsound.
+(def xaf-has-user-mac-call-loop (stk bound)
+  (if (null stk)
+    nil
+    (let* ((ent (car stk))
+           (nd (car ent))
+           (qq (cdr ent))
+           (rem (cdr stk))
+           (k (at nd 0)))
+      (cond
+        ((and (eq k 'list) (fx= qq 0))
+         (let* ((items (at nd 1))
+                (hn (if (pairp items) (xaf-sym-low (xaf-item-node (car items))) nil)))
+           (cond
+             ((equal hn "quote") (xaf-has-user-mac-call-loop rem bound))
+             ((xaf-is-user-mac-p hn bound) t)
+             (t (xaf-has-user-mac-call-loop (xaf-mentions-push-children nd qq rem) bound)))))
+        ((or (eq k 'quote) (eq k 'vec) (eq k 'dot) (eq k 'list))
+         (xaf-has-user-mac-call-loop (xaf-mentions-push-children nd qq rem) bound))
+        (t (xaf-has-user-mac-call-loop rem bound))))))
+
+;; Check whether an expression contains an unquoted user/opaque macro call whose expansion could capture variables.
+(def xaf-has-user-mac-call-p (nd bound)
+  (xaf-has-user-mac-call-loop (list (cons nd 0)) bound))
+
+;; Check whether any item in a list contains an unquoted user or opaque macro call.
+(def xaf-items-have-user-mac-call-p (items bound)
+  (cond
+    ((null items) nil)
+    ((xaf-has-user-mac-call-p (xaf-item-node (car items)) bound) t)
+    (t (xaf-items-have-user-mac-call-p (cdr items) bound))))
+
+;; t if nd contains (anywhere, including inside quotes) a compiler-internal __xa*/__xam* symbol.
+(def xaf-has-internal-sym-loop (stk)
+  (if (null stk)
+    nil
+    (let* ((nd (car stk))
+           (rem (cdr stk))
+           (k (at nd 0)))
+      (cond
+        ((eq k 'atom)
+         (let ((low (at nd 2)))
+           (if (and (xaf-is-sym-node nd) (fx>= (len low) 4) (string-eq-at low 0 "__xa"))
+             t
+             (xaf-has-internal-sym-loop rem))))
+        ((eq k 'quote)
+         (xaf-has-internal-sym-loop (cons (xaf-item-node (at nd 2)) rem)))
+        ((or (eq k 'list) (eq k 'vec))
+         (xaf-has-internal-sym-loop (xaf-push-item-nodes (at nd 1) rem)))
+        ((eq k 'dot)
+         (xaf-has-internal-sym-loop
+           (cons (xaf-item-node (at nd 2)) (xaf-push-item-nodes (at nd 1) rem))))
+        (t (xaf-has-internal-sym-loop rem))))))
+
+;; Check whether any item in a list references compiler-internal `__xa*` symbols.
+(def xaf-items-have-internal-sym-p (items)
+  (xaf-has-internal-sym-loop (xaf-push-item-nodes items nil)))
+
+;; Test whether any item in a list references a given symbol in evaluated position.
+(def xaf-items-mention-sym (items target)
+  (cond
+    ((null items) nil)
+    ((xaf-mentions-sym (xaf-item-node (car items)) target) t)
+    (t (xaf-items-mention-sym (cdr items) target))))
+
+;; Check whether a node is an atom or simple quote that cannot have evaluation side effects.
+(def xaf-pure-atom-p (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'atom) t)
+      ((eq k 'quote) (equal (at nd 1) "'"))
+      ((and (eq k 'list) (equal (xaf-list-head-low nd) "quote")) t)
+      (t nil))))
+
+;; Verify that all intermediate arguments in a nested call are pure atoms so unwrapping preserves evaluation order.
+(def xaf-all-pure-atoms-p ((items (list vec))) -> bool
+  (xaf-all-p items (lambda (it) (xaf-pure-atom-p (xaf-item-node it)))))
+
+;; Recognize pure constant literals (nil, t, numbers, strings, quoted atoms) safe to deduplicate in guards.
+(def xaf-pure-literal-p (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'atom)
+       (let ((raw (at nd 1))
+             (low (at nd 2)))
+         (or (equal low "nil") (equal low "t")
+             (and (fx> (len raw) 0) (fx= (at raw 0) 34))
+             (xaf-atom-is-num-p raw))))
+      ((eq k 'quote)
+       (and (equal (at nd 1) "'")
+            (eq (at (xaf-item-node (at nd 2)) 0) 'atom)))
+      ((and (eq k 'list) (equal (xaf-list-head-low nd) "quote")
+            (fx= (xaf-list-len (at nd 1)) 2))
+       (eq (at (xaf-item-node (cadr (at nd 1))) 0) 'atom))
+      (t nil))))
+
+;; Recursively compare two item lists for structural AST equality ignoring comments and spans.
+(def xaf-node-struct-eq-list (xs ys)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((xaf-node-struct-eq (xaf-item-node (car xs)) (xaf-item-node (car ys)))
+     (xaf-node-struct-eq-list (cdr xs) (cdr ys)))
+    (t nil)))
+
+;; Compare two CST nodes for canonical structural equality (using lowercased symbol keys and atom-kind parity).
+(def xaf-node-struct-eq (a b)
+  (let ((ka (at a 0))
+        (kb (at b 0)))
+    (cond
+      ((not (eq ka kb)) nil)
+      ((eq ka 'atom)
+       (and (eq (xaf-is-sym-node a) (xaf-is-sym-node b))
+            (equal (at a 2) (at b 2))))
+      ((eq ka 'quote)
+       (and (equal (at a 1) (at b 1))
+            (xaf-node-struct-eq (xaf-item-node (at a 2)) (xaf-item-node (at b 2)))))
+      ((or (eq ka 'list) (eq ka 'vec))
+       (xaf-node-struct-eq-list (at a 1) (at b 1)))
+      ((eq ka 'dot)
+       (and (xaf-node-struct-eq-list (at a 1) (at b 1))
+            (xaf-node-struct-eq (xaf-item-node (at a 2)) (xaf-item-node (at b 2)))))
+      (t nil))))
+
+;; Extract the bound variable name from either a plain `x` or typed `(x Type)` binding LHS.
+(def xaf-bnd-lhs-sym (bnd-nd)
+  (if (and (eq (at bnd-nd 0) 'list) (fx= (xaf-list-len (at bnd-nd 1)) 2))
+    (let ((lhs (xaf-item-node (car (at bnd-nd 1)))))
+      (cond
+        ((xaf-is-sym-node lhs) (at lhs 2))
+        ((and (eq (at lhs 0) 'list) (pairp (at lhs 1))
+              (xaf-is-sym-node (xaf-item-node (car (at lhs 1)))))
+         (at (xaf-item-node (car (at lhs 1))) 2))
+        (t nil)))
+    nil))
+
+;; Extract the bound variable name only when the binding LHS is an untyped plain symbol.
+(def xaf-bnd-plain-sym (bnd-nd)
+  (if (and (eq (at bnd-nd 0) 'list) (fx= (xaf-list-len (at bnd-nd 1)) 2))
+    (let ((lhs (xaf-item-node (car (at bnd-nd 1)))))
+      (if (xaf-is-sym-node lhs) (at lhs 2) nil))
+    nil))
+
+;; Return the RHS expression item of a two-element `(lhs rhs)` let-binding node.
+(def xaf-bnd-rhs-item (bnd-nd)
+  (cadr (at bnd-nd 1)))
+
+;; Verify that a let-binding node is a well-formed 2-element list with a recognizable LHS symbol.
+(def xaf-bnd-valid-p (bnd-nd)
+  (and (eq (at bnd-nd 0) 'list)
+       (fx= (xaf-list-len (at bnd-nd 1)) 2)
+       (not (null (xaf-bnd-lhs-sym bnd-nd)))))
+
+;; Ensure every binding in a let/let* header is well-formed before attempting flattening.
+(def xaf-all-bnds-valid-p ((bitems (list vec))) -> bool
+  (xaf-all-p bitems (lambda (it) (xaf-bnd-valid-p (xaf-item-node it)))))
+
+;; Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
+(def xaf-par-let-seq-safe-loop (bitems seen bound)
+  (if (null bitems)
+    t
+    (let* ((bnd (xaf-item-node (car bitems)))
+           (nm (xaf-bnd-lhs-sym bnd))
+           (rhs (xaf-item-node (xaf-bnd-rhs-item bnd))))
+      (if (or (xaf-mentions-any rhs seen)
+              (and (fx> (map-len seen) 0) (xaf-has-user-mac-call-p rhs bound)))
+        nil
+        (xaf-par-let-seq-safe-loop (cdr bitems) (if (null nm) seen (put seen nm t)) bound)))))
+
+;; Decide whether a parallel `let` can be safely converted to sequential `let*` without changing scoping.
+(def xaf-par-let-seq-safe-p (bitems bound)
+  (if (or (null bitems) (null (cdr bitems)))
+    t
+    (xaf-par-let-seq-safe-loop bitems (map) bound)))
+
+;; Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
+(def xaf-cap-sym-p (s)
+  (or (equal s "!io") (equal s "!fs") (equal s "!fs-ro") (equal s "!fs-rw")
+      (equal s "!net") (equal s "!exec") (equal s "!actors") (equal s "!jit")
+      (equal s "!try") (equal s "!dyn") (equal s "!ffi") (equal s "!pure")))
+
+;; Recognize built-in Alien type names and keywords so unresolved external types can be distinguished.
+(def xaf-is-builtin-type-name-p (s)
+  (or (equal s "any") (equal s "t") (equal s "nil") (equal s "_")
+      (equal s "i64") (equal s "int") (equal s "fixnum")
+      (equal s "num") (equal s "number")
+      (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
+      (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+      (equal s "slice") (equal s "bytes") (equal s "chan")
+      (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
+      (equal s "i32-vec") (equal s "u8-vec")
+      (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "map")
+      (equal s "record")
+      (equal s "pid") (equal s "pair") (equal s "list")
+      (equal s "?") (equal s "or") (equal s "tuple") (equal s "future")
+      (equal s "fn") (equal s "function") (equal s "values")
+      (equal s "struct") (equal s "data") (equal s "type")
+      (equal s "module") (equal s "import")))
+
+;; Test whether a symbol string is a non-capability linear/unique `!Type` marker.
+(def xaf-bang-type-sym-p (s)
+  (and (fx> (len s) 1) (fx= (at s 0) 33) (not (xaf-cap-sym-p s))))
+
+;; Push type-argument CST nodes onto the uniqueness-resolution worklist under the caller's scope.
+(def xaf-push-type-items (items tmap tps top-p stk)
+  (if (null items)
+    stk
+    (xaf-push-type-items (cdr items) tmap tps top-p
+      (cons (vec (xaf-item-node (car items)) tmap tps top-p) stk))))
+
+;; Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+(def xaf-nominal-entry-p (ent)
+  (or (eq ent 'nominal) (eq ent 'nominal-param)))
+
+;; Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+(def xaf-is-singleton-type-p (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'quote)
+       (and (equal (at nd 1) "'")
+            (xaf-is-sym-node (xaf-item-node (at nd 2)))))
+      ((eq k 'list)
+       (let ((items (at nd 1)))
+         (and (pairp items)
+              (pairp (cdr items))
+              (null (cddr items))
+              (equal (xaf-sym-low (xaf-item-node (car items))) "quote")
+              (xaf-is-sym-node (xaf-item-node (cadr items))))))
+      (t nil))))
+
+;; Check whether any item in a union type arm list is a singleton symbol literal type.
+(def xaf-items-have-singleton-type-p ((items (list vec))) -> bool
+  (xaf-any-p items (lambda (it) (xaf-is-singleton-type-p (xaf-item-node it)))))
+
+;; Recognize built-in non-parameterized atomic base types valid as refinement bases.
+(def xaf-is-atomic-base-type-p (s)
+  (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (equal s "f64") (equal s "float") (equal s "num") (equal s "number")
+      (equal s "str") (equal s "string") (equal s "bool") (equal s "boolean")
+      (equal s "sym") (equal s "symbol") (equal s "bytes") (equal s "slice")
+      (equal s "any")))
+
+;; Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+(def xaf-is-type-ctor-head-p (s)
+  (or (equal s "?") (equal s "list") (equal s "vec") (equal s "vector")
+      (equal s "pvec") (equal s "map") (equal s "record") (equal s "!record")
+      (equal s "pair") (equal s "tuple")
+      (equal s "future") (equal s "fn") (equal s "function") (equal s "values")
+      (equal s "pid") (equal s "chan")
+      (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
+      (equal s "i32-vec") (equal s "u8-vec")))
+
+;; Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+(def xaf-is-refinement-base-sym-p (s tmap)
+  (and (not (null s))
+       (fx> (len s) 0)
+       (not (fx= (byte s 0) 58))
+       (not (fx= (byte s 0) 33))
+       (not (fx= (byte s 0) 38))
+       (not (or (equal s "or") (equal s "+") (equal s "-") (equal s "*") (xaf-is-type-ctor-head-p s)
+                (equal s "quote") (equal s "quasiquote")
+                (equal s "unquote") (equal s "unquote-splicing")
+                (equal s "struct") (equal s "defstruct") (equal s "data")
+                (equal s "type") (equal s "module") (equal s "import")
+                (equal s "trait") (equal s "impl") (equal s "->")
+                (equal s "nil") (equal s "t") (equal s "_")))
+       (if (and (not (null tmap)) (has tmap s))
+         (let ((ent (get tmap s)))
+           (cond
+             ((eq ent 'nominal) t)
+             ((eq ent 'nominal-param) nil)
+             (t (fx= (map-len (at ent 0)) 0))))
+         t)))
+
+;; Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+;; non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+;; heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+(def xaf-is-refinement-type-p (nd tmap)
+  (and (eq (at nd 0) 'list)
+       (let ((items (at nd 1)))
+         (and (pairp items)
+              (pairp (cdr items))
+              (pairp (cddr items))
+              (let ((base (xaf-item-node (car items)))
+                    (binder (xaf-item-node (cadr items)))
+                    (preds (cddr items)))
+                (and (xaf-is-sym-node base)
+                     (let ((bs (at base 2)))
+                       (and (xaf-is-refinement-base-sym-p bs tmap)
+                            (xaf-is-sym-node binder)
+                            (let ((bnm (at binder 2)))
+                              (and (not (equal bnm "nil"))
+                                   (not (xaf-is-kw-sym-p binder))
+                                   (xaf-all-p preds
+                                     (lambda (it)
+                                       (let ((pnd (xaf-item-node it)))
+                                         (and (eq (at pnd 0) 'list) (pairp (at pnd 1))))))
+                                   (or (xaf-is-atomic-base-type-p bs)
+                                       (and (not (null tmap)) (has tmap bs))
+                                       (and (xaf-items-mention-sym preds bnm)
+                                            (xaf-all-p preds
+                                              (lambda (it)
+                                                (let ((ph (xaf-list-head-low (xaf-item-node it))))
+                                                  (or (null ph) (not (xaf-is-type-ctor-head-p ph))))))))))))))))))
+
+;; Check whether an untouched single-line CST node extends past the given column budget.
+(def xaf-node-over-col-p (nd src limit)
+  (let ((st (xaf-node-start nd)))
+    (and (fx>= st 0)
+         (not (null src))
+         (let* ((en (xaf-node-end nd))
+                (col (xaf-node-col nd))
+                (nl (bytes-find-byte src st 10)))
+           (and (or (fx< nl 0) (fx>= nl en))
+                (fx> (fx+ col (fx- en st)) limit))))))
+
+;; Return true when a parameterized type alias body can expose a type argument at top-level position.
+(def xaf-type-alias-arg-top-p (ebody etps ntmap)
+  (cond
+    ((xaf-is-sym-node ebody) (has etps (at ebody 2)))
+    ((and (eq (at ebody 0) 'list) (pairp (at ebody 1)))
+     (let ((hd (xaf-item-node (car (at ebody 1)))))
+       (if (not (xaf-is-sym-node hd))
+         nil
+         (let ((hs (at hd 2)))
+           (or (equal hs "or")
+               (and (not (xaf-is-builtin-type-name-p hs))
+                    (not (and (not (null ntmap)) (xaf-nominal-entry-p (get ntmap hs))))))))))
+    (t nil)))
+
+;; True when a `!`-prefixed type argument names an effect variable declared by a header in this file
+;; (`(struct (Router !e) ...)`) rather than a linear/unique `!Type` ownership marker.
+(def xaf-evar-sym-p (s evars) -> bool
+  (and (not (null evars)) (has evars s)))
+
+;; Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
+;; with cycle/DAG memoization) for any linear/unique `!Type` ownership marker.
+(def xaf-node-has-bang-type-loop (stk all-tmaps has-ext-imp evars seen)
+  (if (null stk)
+    nil
+    (let* ((fr (car stk))
+           (rem (cdr stk))
+           (nd (at fr 0))
+           (tmap (at fr 1))
+           (tps (at fr 2))
+           (top-p (at fr 3))
+           (k (at nd 0)))
+      (cond
+        ((xaf-is-sym-node nd)
+         (let ((s (at nd 2)))
+           (cond
+             ((xaf-bang-type-sym-p s)
+              (if (xaf-evar-sym-p s evars)
+                (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+                t))
+             ((and (not (null tps)) (has tps s))
+              (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
+             ((and (not (null tmap)) (has tmap s))
+              (let ((ent (get tmap s)))
+                (if (or (xaf-nominal-entry-p ent) (fx> (map-len (at ent 0)) 0))
+                  (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+                  (let* ((eowner (at ent 2))
+                         (ckey (cat (str (len eowner)) ":" eowner ":" (at ent 3))))
+                    (if (has seen ckey)
+                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+                      (let ((ntmap (if (null all-tmaps) tmap (get-or all-tmaps eowner tmap))))
+                        (xaf-node-has-bang-type-loop
+                          (cons (vec (at ent 1) ntmap (at ent 0) top-p) rem)
+                          all-tmaps has-ext-imp evars (put seen ckey t))))))))
+             ((and top-p has-ext-imp (not (xaf-is-builtin-type-name-p s))) t)
+             (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)))))
+        ((eq k 'list)
+         (let ((items (at nd 1)))
+           (if (null items)
+             (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+             (let ((hd-nd (xaf-item-node (car items)))
+                   (args (cdr items)))
+               (if (not (xaf-is-sym-node hd-nd))
+                 (xaf-node-has-bang-type-loop
+                   (xaf-push-type-items items tmap tps nil rem)
+                   all-tmaps has-ext-imp evars seen)
+                 (let ((hs (at hd-nd 2)))
+                   (cond
+                     ((xaf-bang-type-sym-p hs) t)
+                     ((or (equal hs "struct") (equal hs "fn") (equal hs "function") (equal hs "quote"))
+                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
+                     ((xaf-is-refinement-type-p nd tmap)
+                      (xaf-node-has-bang-type-loop
+                        (cons (vec hd-nd tmap tps top-p) rem)
+                        all-tmaps has-ext-imp evars seen))
+                     ((and (not (and (not (null tps)) (has tps hs)))
+                           (not (null tmap)) (has tmap hs))
+                      (let ((ent (get tmap hs)))
+                        (if (xaf-nominal-entry-p ent)
+                          (xaf-node-has-bang-type-loop
+                            (xaf-push-type-items args tmap tps nil rem)
+                            all-tmaps has-ext-imp evars seen)
+                          (let* ((etps (at ent 0))
+                                 (ebody (at ent 1))
+                                 (eowner (at ent 2))
+                                 (ntmap (if (null all-tmaps) tmap (get-or all-tmaps eowner tmap)))
+                                 (arg-top (and top-p (xaf-type-alias-arg-top-p ebody etps ntmap)))
+                                 (rem1 (xaf-push-type-items args tmap tps arg-top rem))
+                                 (ckey (cat (str (len eowner)) ":" eowner ":" (at ent 3))))
+                            (if (has seen ckey)
+                              (xaf-node-has-bang-type-loop rem1 all-tmaps has-ext-imp evars seen)
+                              (xaf-node-has-bang-type-loop
+                                (cons (vec ebody ntmap etps top-p) rem1)
+                                all-tmaps has-ext-imp evars (put seen ckey t)))))))
+                     ((and top-p has-ext-imp
+                           (not (and (not (null tps)) (has tps hs)))
+                           (not (xaf-is-builtin-type-name-p hs)))
+                      t)
+                     (t
+                      (xaf-node-has-bang-type-loop
+                        (xaf-push-type-items args tmap tps (if (equal hs "or") top-p nil) rem)
+                        all-tmaps has-ext-imp evars seen)))))))))
+        (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))))))
+
+;; Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
+(def- xaf-items-have-uq-or-imp-loop ((items (list vec)) (stack (list (list vec)))) -> bool
+  (if (null items)
+    (and (pairp stack) (xaf-items-have-uq-or-imp-loop (car stack) (cdr stack)))
+    (let* ((nd (xaf-item-node (car items)))
+           (rest (cdr items))
+           (kind (at nd 0)))
+      (cond
+        ((eq kind 'list)
+         (let ((children (at nd 1)))
+           (cond
+             ((null children) (xaf-items-have-uq-or-imp-loop rest stack))
+             ((equal (xaf-sym-low (xaf-item-node (car children))) "import") t)
+             (t (xaf-items-have-uq-or-imp-loop children (if (null rest) stack (cons rest stack)))))))
+        ((and (eq kind 'atom) (at nd 6)
+              (let ((name (at nd 2)))
+                (and (fx> (len name) 1) (fx= (at name 0) 33) (not (xaf-cap-sym-p name)))))
+         t)
+        (t (xaf-items-have-uq-or-imp-loop rest stack))))))
+
+;; Check whether a typed binding or parameter carries (directly or via `(type ...)` aliases) a unique `!Type` annotation.
+(def xaf-lhs-is-uniq-p (lhs-nd bmap)
+  (and (eq (at lhs-nd 0) 'list)
+       (pairp (at lhs-nd 1))
+       (pairp (cdr (at lhs-nd 1)))
+       (let ((tmap (if (null bmap) nil (get bmap "__xaf_types__")))
+             (all-tmaps (if (null bmap) nil (get bmap "__xaf_mtypes__")))
+             (fn-tps (if (null bmap) nil (get bmap "__xaf_fn_tparams__")))
+             (evars (if (null bmap) nil (get bmap "__xaf_evars__")))
+             (has-ext (and (not (null bmap)) (has bmap "__xaf_ext_imp__"))))
+         (xaf-node-has-bang-type-loop
+           (list (vec (xaf-item-node (cadr (at lhs-nd 1))) tmap fn-tps t))
+           all-tmaps has-ext evars (map)))))
+
+;; Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
+;; so no `->>` fold threads through them, and skipping `&rest`) in the lexical scope map.
+(def xaf-bind-params-map (pitems bmap)
+  (if (null pitems)
+    bmap
+    (let ((pn (xaf-item-node (car pitems))))
+      (cond
+        ((xaf-is-sym-node pn)
+         (let ((s (at pn 2)))
+           (xaf-bind-params-map (cdr pitems) (if (equal s "&rest") bmap (put bmap s t)))))
+        ((and (eq (at pn 0) 'list) (pairp (at pn 1))
+              (xaf-is-sym-node (xaf-item-node (car (at pn 1)))))
+         (let ((nm (at (xaf-item-node (car (at pn 1))) 2)))
+           (if (equal nm "&rest")
+             (xaf-bind-params-map (cdr pitems) bmap)
+             (let ((tag (if (or (xaf-lhs-is-uniq-p pn bmap) (xaf-t18c-bor-param-p pn)) 'uniq t)))
+               (xaf-bind-params-map (cdr pitems) (put bmap nm tag))))))
+        (t (xaf-bind-params-map (cdr pitems) bmap))))))
+
+;; Record let-binding LHS names (tagging unique `!Type` bindings) in the lexical scope map.
+(def xaf-bind-let-bnds-map (bitems bmap)
+  (if (null bitems)
+    bmap
+    (let* ((bnd (xaf-item-node (car bitems)))
+           (nm (xaf-bnd-lhs-sym bnd)))
+      (if (null nm)
+        (xaf-bind-let-bnds-map (cdr bitems) bmap)
+        (let* ((lhs-nd (xaf-item-node (car (at bnd 1))))
+               (tag (if (xaf-lhs-is-uniq-p lhs-nd bmap) 'uniq t)))
+          (xaf-bind-let-bnds-map (cdr bitems) (put bmap nm tag)))))))
+
+;; Record let-binding LHS names as shadowed in the lexical scope map.
+(def xaf-bind-bnds-map (bitems bmap)
+  (if (null bitems)
+    bmap
+    (let ((nm (xaf-bnd-lhs-sym (xaf-item-node (car bitems)))))
+      (xaf-bind-bnds-map (cdr bitems) (if (null nm) bmap (put bmap nm t))))))
+
+;; Filter blank-line entries out of trivia lists, retaining only actual comment entries.
+(def xaf-strip-blank-triv (triv acc)
+  (cond
+    ((null triv) (reverse acc))
+    ((eq (car (car triv)) 'cmt)
+     (xaf-strip-blank-triv (cdr triv) (cons (car triv) acc)))
+    (t (xaf-strip-blank-triv (cdr triv) acc))))
+
+;; Attach relocated comments to the front of a CST item's leading trivia so comments survive rewrites.
+(def xaf-prepend-triv-to-item (extra it)
+  (if (null extra)
+    it
+    (xaf-mk-item (xaf-append extra (xaf-item-triv it)) (xaf-item-node it) (xaf-item-eol it))))
+
+;; Collect both leading and EOL comments from an absorbed wrapper item for lossless relocation.
+(def xaf-item-extra-cmts (it)
+  (let* ((lead (xaf-strip-blank-triv (xaf-item-triv it) nil))
+         (eol (xaf-item-eol it)))
+    (if (fx> (len eol) 0)
+      (xaf-append lead (list (cons 'cmt eol)))
+      lead)))
+
+;; Create a synthetic symbol CST item with no trivia for newly synthesized form heads.
+(def xaf-mk-sym-item (name)
+  (xaf-mk-item nil (vec 'atom name (string-downcase name) -1 -1 -1 t) ""))
+
+;; Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
+(def xaf-mk-list-node (items trail)
+  (vec 'list items trail -1 -1 -1))
+
+;; Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+(def xaf-mk-type-or-node (items trail)
+  (vec 'list items trail -1 -1 -1 'type-or))
+
+;;; ============================================================================
+;;; Section 4: Semantics-Preserving AST Flattening Transforms
+;;; ============================================================================
+;;; Flags vector: #(do-letstar do-thread do-cond do-and do-fold-macros)
+
+;; Split a non-empty list into its leading prefix elements and its final element.
+(def (xaf-split-last-loop a) ((xs (list a)) (acc (list a)))
+  (if (null (cdr xs))
+    (values (reverse acc) (car xs))
+    (xaf-split-last-loop (cdr xs) (cons (car xs) acc))))
+
+;; Check whether a CST item carries any leading or end-of-line comments.
+(def xaf-item-has-cmts-p ((it vec)) -> bool
+  (or (not (null (xaf-strip-blank-triv (xaf-item-triv it) nil)))
+      (fx> (len (xaf-item-eol it)) 0)))
+
+;; Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
+(def xaf-items-have-cmts-p ((items (list vec))) -> bool
+  (xaf-any-p items xaf-item-has-cmts-p))
+
+;; Match call (fn a1 ... ak target) or nested pure-arg (fn1 a... (fn2 b... target))
+;; where target does not occur in intermediate args and comments will not be dropped/reordered.
+;; Returns (values t step-pairs-list) in execution order, or (values nil nil).
+(def xaf-match-thread-step (nd target allow-unwrap bound)
+  (if (or (not (eq (at nd 0) 'list))
+          (not (null (xaf-strip-blank-triv (at nd 2) nil))))
+    (values nil nil)
+    (let ((items (at nd 1)))
+      (if (or (null items) (null (cdr items)))
+        (values nil nil)
+        (let* ((hd-it (car items))
+               (hd-nd (xaf-item-node hd-it))
+               (hn (xaf-sym-low hd-nd)))
+          (if (or (null hn) (equal hn target) (xaf-thread-bad-head-p hn)
+                  (xaf-is-user-mac-p hn bound)
+                  (xaf-has-kw-arg-p (cdr items))
+                  (xaf-item-has-cmts-p hd-it))
+            (values nil nil)
+            (bind (mid last-it) (xaf-split-last-loop (cdr items) nil)
+              (let ((last-nd (xaf-item-node last-it)))
+                (cond
+                  ((or (xaf-items-mention-sym mid target) (xaf-item-has-cmts-p last-it))
+                   (values nil nil))
+                  ((and (xaf-is-sym-node last-nd) (equal (at last-nd 2) target))
+                   (let ((step-nd (if (null mid)
+                                    hd-nd
+                                    (xaf-mk-list-node (cons (xaf-mk-item nil hd-nd "") mid) nil))))
+                     (values t (list (cons nil step-nd)))))
+                  ((and allow-unwrap
+                        (not (equal hn "f64-vec-axpy"))
+                        (eq (at last-nd 0) 'list)
+                        (xaf-all-pure-atoms-p mid)
+                        (not (xaf-items-have-cmts-p mid)))
+                   (bind (ok inner-pairs) (xaf-match-thread-step last-nd target allow-unwrap bound)
+                     (if (null ok)
+                       (values nil nil)
+                       (let ((step-nd (if (null mid)
+                                        hd-nd
+                                        (xaf-mk-list-node (cons (xaf-mk-item nil hd-nd "") mid) nil))))
+                         (values t (xaf-append inner-pairs (list (cons nil step-nd))))))))
+                  (t (values nil nil)))))))))))
+
+;; Convert matched thread-step nodes into CST items, attaching absorbed leading and EOL comments.
+(def xaf-pairs-to-step-items (pairs lead-cmts tail-eol firstp acc)
+  (if (null pairs)
+    (reverse acc)
+    (let* ((p (car pairs))
+           (extra (car p))
+           (nd (cdr p))
+           (triv (if firstp (xaf-append lead-cmts extra) extra))
+           (eol (if (null (cdr pairs)) tail-eol ""))
+           (it (xaf-mk-item triv nd eol)))
+      (xaf-pairs-to-step-items (cdr pairs) lead-cmts tail-eol nil (cons it acc)))))
+
+;; Walk bindings backwards from body to find longest sound thread-last suffix.
+;; rbitems: reversed list of binding items (b_N, b_{N-1}, ...)
+;; cur-step-items: accumulated step items (in forward order)
+;; absorbed: number of bindings absorbed so far
+;; Returns (values prefix-bitems-rev init-item steps-items absorbed-cnt)
+(def xaf-thread-suffix-loop (rbitems cur-var cur-step-items absorbed allow-unwrap bound)
+  (if (null rbitems)
+    (values nil nil cur-step-items absorbed)
+    (let* ((bi (car rbitems))
+           (bnd (xaf-item-node bi))
+           (vnm (xaf-bnd-plain-sym bnd)))
+      (if (or (null vnm) (not (equal vnm cur-var)))
+        (values rbitems nil cur-step-items absorbed)
+        (let* ((lhs-it (car (at bnd 1)))
+               (rhs-it (xaf-bnd-rhs-item bnd))
+               (rhs-nd (xaf-item-node rhs-it))
+               (rem-rb (cdr rbitems))
+               (b-pre (xaf-append (xaf-strip-blank-triv (xaf-item-triv bi) nil)
+                                  (xaf-item-extra-cmts lhs-it)))
+               (b-post (xaf-append (xaf-strip-blank-triv (at bnd 2) nil)
+                         (if (fx> (len (xaf-item-eol bi)) 0)
+                           (list (cons 'cmt (xaf-item-eol bi)))
+                           nil)))
+               (steps-post (if (and (pairp cur-step-items) (not (null b-post)))
+                             (cons (xaf-prepend-triv-to-item b-post (car cur-step-items)) (cdr cur-step-items))
+                             cur-step-items)))
+          ;; Check if rem-rb has a previous binding we can chain into
+          (if (null rem-rb)
+            (values nil (xaf-prepend-triv-to-item b-pre rhs-it) steps-post (fx+ absorbed 1))
+            (let* ((prev-bnd (xaf-item-node (car rem-rb)))
+                   (prev-var (xaf-bnd-plain-sym prev-bnd)))
+              (if (null prev-var)
+                (values rem-rb (xaf-prepend-triv-to-item b-pre rhs-it) steps-post (fx+ absorbed 1))
+                (bind (ok st-pairs) (xaf-match-thread-step rhs-nd prev-var allow-unwrap bound)
+                  (if (or (null ok)
+                          ;; prev-var must not be used in any later step unless shadowed by cur-var
+                          (and (not (equal prev-var cur-var))
+                               (xaf-items-mention-sym steps-post prev-var)))
+                    (values rem-rb (xaf-prepend-triv-to-item b-pre rhs-it) steps-post (fx+ absorbed 1))
+                    (let* ((lead (xaf-append b-pre (xaf-strip-blank-triv (xaf-item-triv rhs-it) nil)))
+                           (new-its (xaf-pairs-to-step-items st-pairs lead (xaf-item-eol rhs-it) t nil)))
+                      (xaf-thread-suffix-loop rem-rb prev-var (xaf-append new-its steps-post)
+                        (fx+ absorbed 1) allow-unwrap bound))))))))))))
+
+;; Return the peelable leaf symbol key if an initial call peels safely to a non-unique symbol
+;; without reordering side effects, borrows, or comments; otherwise nil.
+(def xaf-peel-leaf-safe-sym (nd bound)
+  (cond
+    ((xaf-is-sym-node nd)
+     (let ((s (at nd 2)))
+       (if (eq (get bound s) 'uniq) nil s)))
+    ((and (eq (at nd 0) 'list)
+          (null (xaf-strip-blank-triv (at nd 2) nil))
+          (pairp (at nd 1)) (pairp (cdr (at nd 1))))
+     (let* ((items (at nd 1))
+            (hd-it (car items))
+            (hn (xaf-sym-low (xaf-item-node hd-it))))
+       (if (or (null hn) (equal hn "f64-vec-axpy") (xaf-thread-bad-head-p hn)
+               (xaf-is-user-mac-p hn bound)
+               (xaf-has-kw-arg-p (cdr items))
+               (xaf-item-has-cmts-p hd-it))
+         nil
+         (bind (mid last-it) (xaf-split-last-loop (cdr items) nil)
+           (if (and (xaf-all-pure-atoms-p mid)
+                    (not (xaf-items-have-cmts-p mid))
+                    (not (xaf-item-has-cmts-p last-it)))
+             (let ((leaf (xaf-peel-leaf-safe-sym (xaf-item-node last-it) bound)))
+               (if (and (not (null leaf)) (not (xaf-items-mention-sym mid leaf)))
+                 leaf
+                 nil))
+             nil)))))
+    (t nil)))
+
+;; Optionally peel init-item = (fn a1 ... ak init0) -> init0 + (fn a1 ... ak)
+;; recursively while evaluation order, borrow/consume order, comment order, and !T uniqueness are preserved.
+(def xaf-maybe-peel-init (init-it steps bound allow-nested)
+  (let ((nd (xaf-item-node init-it)))
+    (if (or (not (eq (at nd 0) 'list))
+            (not (null (xaf-strip-blank-triv (at nd 2) nil))))
+      (values init-it steps)
+      (let ((items (at nd 1)))
+        (if (or (null items) (null (cdr items)))
+          (values init-it steps)
+          (let* ((hd-it (car items))
+                 (hd-nd (xaf-item-node hd-it))
+                 (hn (xaf-sym-low hd-nd)))
+            (if (or (null hn) (equal hn "f64-vec-axpy") (xaf-thread-bad-head-p hn)
+                    (xaf-is-user-mac-p hn bound)
+                    (xaf-has-kw-arg-p (cdr items))
+                    (xaf-item-has-cmts-p hd-it))
+              (values init-it steps)
+              (bind (mid last-it) (xaf-split-last-loop (cdr items) nil)
+                (let* ((last-nd (xaf-item-node last-it))
+                       (ok-sym (and (xaf-is-sym-node last-nd)
+                                    (not (eq (get bound (at last-nd 2)) 'uniq))
+                                    (not (xaf-items-mention-sym mid (at last-nd 2)))
+                                    (not (xaf-items-have-user-mac-call-p mid bound))))
+                       (nest-leaf (if (and allow-nested
+                                           (eq (at last-nd 0) 'list)
+                                           (xaf-all-pure-atoms-p mid))
+                                    (xaf-peel-leaf-safe-sym last-nd bound)
+                                    nil))
+                       (ok-nest (and (not (null nest-leaf))
+                                     (not (xaf-items-mention-sym mid nest-leaf)))))
+                  (if (and (or ok-sym ok-nest)
+                           (not (xaf-item-has-cmts-p last-it))
+                           (not (xaf-items-have-cmts-p mid)))
+                    (let* ((init-cmts (xaf-strip-blank-triv (xaf-item-triv init-it) nil))
+                           (st-nd (if (null mid)
+                                    hd-nd
+                                    (xaf-mk-list-node (cons (xaf-mk-item nil hd-nd "") mid) nil)))
+                           (st-it (xaf-mk-item nil st-nd (xaf-item-eol init-it)))
+                           (new-init (xaf-mk-item init-cmts last-nd "")))
+                      (xaf-maybe-peel-init new-init (cons st-it steps) bound allow-nested))
+                    (values init-it steps)))))))))))
+
+;; Match body against last-var: either a normal call (fn ... last-var) OR an existing (->> init s1 ...)
+;; where init is last-var (or matches last-var) and last-var does not occur in s1...
+(def xaf-match-thread-body (body-it last-var allow-unwrap bound)
+  (let ((bnd (xaf-item-node body-it)))
+    (if (and (equal (xaf-list-head-low bnd) "->>")
+             (pairp (cdr (at bnd 1)))
+             (not (xaf-item-has-cmts-p (car (at bnd 1)))))
+      (let* ((args (cdr (at bnd 1)))
+             (init-it (car args))
+             (init-nd (xaf-item-node init-it))
+             (steps (cdr args))
+             (blead (xaf-strip-blank-triv (xaf-item-triv body-it) nil))
+             (beol (if (fx> (len (xaf-item-eol body-it)) 0)
+                     (list (cons 'cmt (xaf-item-eol body-it)))
+                     nil))
+             (btr (xaf-append (xaf-strip-blank-triv (at bnd 2) nil) beol)))
+        (cond
+          ((xaf-items-mention-sym steps last-var) (values nil nil nil))
+          ((and (xaf-is-sym-node init-nd) (equal (at init-nd 2) last-var) (pairp steps))
+           (let* ((icmts (xaf-append blead (xaf-item-extra-cmts init-it)))
+                  (steps2 (cons (xaf-prepend-triv-to-item icmts (car steps)) (cdr steps))))
+             (values t steps2 btr)))
+          (t
+           (bind (ok bpairs) (xaf-match-thread-step init-nd last-var allow-unwrap bound)
+             (if (null ok)
+               (values nil nil nil)
+               (let* ((ilead (xaf-append blead (xaf-strip-blank-triv (xaf-item-triv init-it) nil)))
+                      (psteps (xaf-pairs-to-step-items bpairs ilead (xaf-item-eol init-it) t nil)))
+                 (values t (xaf-append psteps steps) btr)))))))
+      (bind (ok bpairs) (xaf-match-thread-step bnd last-var allow-unwrap bound)
+        (if (null ok)
+          (values nil nil nil)
+          (let* ((blead (xaf-strip-blank-triv (xaf-item-triv body-it) nil))
+                 (first-steps (xaf-pairs-to-step-items bpairs blead (xaf-item-eol body-it) t nil)))
+            (values t first-steps nil)))))))
+
+;; Try turning suffix of (let* bnds-it body-it) into (->> ...)
+;; Requires >= 2 chained bindings (i.e. >= 3 expressions) so trivial 1-let stays readable.
+(def xaf-try-thread-letstar (hd-it bnds-it body-it trail bound)
+  (if (has bound "->>")
+    (values nil nil)
+    (let* ((bnds-nd (xaf-item-node bnds-it))
+           (bitems (at bnds-nd 1))
+           (allow-unwrap (null (get bound "__xaf_uq_file__"))))
+      (if (or (null bitems) (null (cdr bitems)))
+        (values nil nil)
+        (let* ((rbitems (reverse bitems))
+               (last-bnd (xaf-item-node (car rbitems)))
+               (last-var (xaf-bnd-plain-sym last-bnd)))
+          (if (null last-var)
+            (values nil nil)
+            (bind (ok first-steps0 btrail) (xaf-match-thread-body body-it last-var allow-unwrap bound)
+              (if (null ok)
+                (values nil nil)
+                (let* ((b-after (xaf-append (xaf-strip-blank-triv (at bnds-nd 2) nil)
+                                  (if (fx> (len (xaf-item-eol bnds-it)) 0)
+                                    (list (cons 'cmt (xaf-item-eol bnds-it)))
+                                    nil)))
+                       (first-steps (if (and (pairp first-steps0) (not (null b-after)))
+                                      (cons (xaf-prepend-triv-to-item b-after (car first-steps0)) (cdr first-steps0))
+                                      first-steps0)))
+                  (bind (rem-rb init-it steps absorbed)
+                    (xaf-thread-suffix-loop rbitems last-var first-steps 0 allow-unwrap bound)
+                    (if (fx< absorbed 2)
+                      (values nil nil)
+                      (let* ((hd-cmts (xaf-append (xaf-item-extra-cmts hd-it)
+                                                  (xaf-strip-blank-triv (xaf-item-triv bnds-it) nil)))
+                             (pfx (reverse rem-rb))
+                             (init-bound (xaf-bind-let-bnds-map pfx bound)))
+                        (if (or (has init-bound "->>")
+                                (and (not (null pfx)) (not (null (cdr pfx))) (has bound "let*")))
+                          (values nil nil)
+                          (bind (init2 steps2) (xaf-maybe-peel-init init-it steps init-bound allow-unwrap)
+                            (let* ((init3 (if (and (null pfx) (not (null hd-cmts)))
+                                            (xaf-prepend-triv-to-item hd-cmts init2)
+                                            init2))
+                                   (th-nd (xaf-mk-list-node (cons (xaf-mk-sym-item "->>") (cons init3 steps2))
+                                                            (xaf-append btrail trail))))
+                              (if (null pfx)
+                                (values t th-nd)
+                                (let* ((hd-sym (if (null (cdr pfx)) "let" "let*"))
+                                       (pfx2 (if (null hd-cmts)
+                                               pfx
+                                               (cons (xaf-prepend-triv-to-item hd-cmts (car pfx)) (cdr pfx)))))
+                                  (values t (xaf-mk-list-node
+                                              (list (xaf-mk-sym-item hd-sym)
+                                                    (xaf-mk-item nil (xaf-mk-list-node pfx2 nil) "")
+                                                    (xaf-mk-item nil th-nd ""))
+                                              nil)))))))))))))))))))
+
+;; Transform A: Flatten nested (let ...) / (let* ...) into a single (let* ...)
+;; Preserves every comment in exact source order!
+(def xaf-flatten-let-loop (cur-nd acc-bnds acc-trail any-merged bound)
+  (let* ((items (at cur-nd 1))
+         (body (cddr items)))
+    (if (and (null any-merged)
+             (or (null body) (not (null (cdr body)))
+                 (let ((b0-hn (xaf-list-head-low (xaf-item-node (car body)))))
+                   (not (or (equal b0-hn "let") (equal b0-hn "let*"))))))
+      (values nil cur-nd)
+      (let* ((hd-it (car items))
+             (hn (xaf-sym-low (xaf-item-node hd-it)))
+             (bnds-it (cadr items))
+             (bnds-nd (xaf-item-node bnds-it))
+             (cur-trail (xaf-strip-blank-triv (at cur-nd 2) nil)))
+        (if (or (not (eq (at bnds-nd 0) 'list))
+                (null body)
+                (not (xaf-all-bnds-valid-p (at bnds-nd 1))))
+          (values nil cur-nd)
+          (let* ((bitems (at bnds-nd 1))
+                 (is-let (equal hn "let"))
+                 (seq-ok (if is-let (xaf-par-let-seq-safe-p bitems bound) t)))
+            (if (and (null any-merged) (not seq-ok))
+              (values nil cur-nd)
+              (let* ((pre-bnds (xaf-append (xaf-item-extra-cmts hd-it)
+                                           (xaf-strip-blank-triv (xaf-item-triv bnds-it) nil)))
+                     (bitems2 (if (and (pairp bitems) (not (null pre-bnds)))
+                                (cons (xaf-prepend-triv-to-item pre-bnds (car bitems)) (cdr bitems))
+                                bitems))
+                     (nacc (xaf-append acc-bnds bitems2))
+                     (after-bnds0 (xaf-append (if (null bitems) pre-bnds nil)
+                                              (xaf-strip-blank-triv (at bnds-nd 2) nil)))
+                     (after-bnds (if (fx> (len (xaf-item-eol bnds-it)) 0)
+                                   (xaf-append after-bnds0 (list (cons 'cmt (xaf-item-eol bnds-it))))
+                                   after-bnds0))
+                     (ntrail (xaf-append cur-trail acc-trail)))
+                (cond
+                  ((null (cdr body))
+                   (let* ((b0-it (car body))
+                          (b0-nd (xaf-item-node b0-it))
+                          (b0-hn (xaf-list-head-low b0-nd)))
+                     (cond
+                       ((and (or (equal b0-hn "let") (equal b0-hn "let*"))
+                             (fx>= (xaf-list-len (at b0-nd 1)) 3)
+                             (let ((ib (xaf-item-node (cadr (at b0-nd 1)))))
+                               (and (eq (at ib 0) 'list)
+                                    (xaf-all-bnds-valid-p (at ib 1))
+                                    (or (equal b0-hn "let*") (xaf-par-let-seq-safe-p (at ib 1) bound)))))
+                        ;; Merge inner let/let* into nacc, keeping all comments in exact source order!
+                        (let* ((b0-lead (xaf-append after-bnds (xaf-strip-blank-triv (xaf-item-triv b0-it) nil)))
+                               (b0-eol (if (fx> (len (xaf-item-eol b0-it)) 0)
+                                         (list (cons 'cmt (xaf-item-eol b0-it)))
+                                         nil))
+                               (iitems (at b0-nd 1))
+                               (ihd-it (xaf-prepend-triv-to-item b0-lead (car iitems)))
+                               (next-nd (xaf-mk-list-node (cons ihd-it (cdr iitems)) (at b0-nd 2))))
+                          (xaf-flatten-let-loop next-nd nacc (xaf-append b0-eol ntrail) t bound)))
+                       (any-merged
+                        (let ((body2 (if (null after-bnds)
+                                       body
+                                       (cons (xaf-prepend-triv-to-item after-bnds (car body)) (cdr body)))))
+                          (values t (xaf-mk-list-node
+                                      (cons (xaf-mk-sym-item "let*")
+                                            (cons (xaf-mk-item nil (xaf-mk-list-node nacc nil) "") body2))
+                                      ntrail))))
+                       (t (values nil cur-nd)))))
+                  (any-merged
+                   (let ((body2 (if (null after-bnds)
+                                  body
+                                  (cons (xaf-prepend-triv-to-item after-bnds (car body)) (cdr body)))))
+                     (values t (xaf-mk-list-node
+                                 (cons (xaf-mk-sym-item "let*")
+                                       (cons (xaf-mk-item nil (xaf-mk-list-node nacc nil) "") body2))
+                                 ntrail))))
+                  (t (values nil cur-nd)))))))))))
+
+;; Transform C: Nested else-if chains -> (cond ...)
+;; Reject `t`/`else`/`otherwise` as `if` tests when building `cond` so default clauses aren't misread.
+(def xaf-cond-test-safe-p (tst-nd)
+  (let ((low (xaf-sym-low tst-nd)))
+    (not (or (equal low "t") (equal low "else") (equal low "otherwise")))))
+
+;; Flatten a right-nested chain of 3-arg `if` forms (and trailing `cond`) into `cond` clauses while preserving comments.
+(def xaf-collect-elseif-loop (cur-nd acc-cls acc-trail)
+  (let ((hn (xaf-list-head-low cur-nd)))
+    (cond
+      ((and (equal hn "if") (fx= (xaf-list-len (at cur-nd 1)) 4))
+       (let* ((items (at cur-nd 1))
+              (hd-it (car items))
+              (tst-it (cadr items))
+              (thn-it (nth 2 items))
+              (els-it (nth 3 items)))
+         (if (not (xaf-cond-test-safe-p (xaf-item-node tst-it)))
+           (values (reverse acc-cls) (xaf-mk-item nil cur-nd "") acc-trail)
+           (let* ((cl-lead (xaf-append (xaf-item-extra-cmts hd-it)
+                                       (xaf-strip-blank-triv (xaf-item-triv tst-it) nil)))
+                  (cl-nd (xaf-mk-list-node (list (xaf-mk-item nil (xaf-item-node tst-it) (xaf-item-eol tst-it))
+                                                 thn-it)
+                                           nil))
+                  (cl-it (xaf-mk-item cl-lead cl-nd ""))
+                  (els-cmts (xaf-strip-blank-triv (xaf-item-triv els-it) nil))
+                  (els-eol (if (fx> (len (xaf-item-eol els-it)) 0)
+                             (list (cons 'cmt (xaf-item-eol els-it)))
+                             nil))
+                  (els-nd (xaf-item-node els-it))
+                  (cur-tr (xaf-strip-blank-triv (at cur-nd 2) nil))
+                  (ntrail (xaf-append cur-tr acc-trail)))
+             (cond
+               ((and (equal (xaf-list-head-low els-nd) "if")
+                     (fx= (xaf-list-len (at els-nd 1)) 4)
+                     (xaf-cond-test-safe-p (xaf-item-node (cadr (at els-nd 1)))))
+                (let* ((eitems (at els-nd 1))
+                       (ehd (xaf-prepend-triv-to-item els-cmts (car eitems)))
+                       (nxt (xaf-mk-list-node (cons ehd (cdr eitems)) (at els-nd 2))))
+                  (xaf-collect-elseif-loop nxt (cons cl-it acc-cls) (xaf-append els-eol ntrail))))
+               ((and (equal (xaf-list-head-low els-nd) "cond")
+                     (pairp (cdr (at els-nd 1))))
+                ;; Absorb already-flattened inner cond!
+                (let* ((icls (cdr (at els-nd 1)))
+                       (ihd-cmts (xaf-append els-cmts (xaf-item-extra-cmts (car (at els-nd 1)))))
+                       (icls2 (if (null ihd-cmts) icls (cons (xaf-prepend-triv-to-item ihd-cmts (car icls)) (cdr icls))))
+                       (all-cls (xaf-append (reverse (cons cl-it acc-cls)) icls2))
+                       (inner-tr (xaf-strip-blank-triv (at els-nd 2) nil)))
+                  (values all-cls nil (xaf-append inner-tr (xaf-append els-eol ntrail)))))
+               (t (values (reverse (cons cl-it acc-cls)) els-it ntrail)))))))
+      (t (values (reverse acc-cls) (xaf-mk-item nil cur-nd "") acc-trail)))))
+
+;; Transform C: rewrite nested else-if chains into `(cond ...)` when `t` and `cond` are unshadowed.
+(def xaf-try-elseif-to-cond (nd bound)
+  (if (or (has bound "t") (has bound "cond"))
+    (values nil nd)
+    (let ((items (at nd 1)))
+      (if (not (fx= (xaf-list-len items) 4))
+        (values nil nd)
+        (let* ((els-nd (xaf-item-node (nth 3 items)))
+               (ehn (xaf-list-head-low els-nd)))
+          (if (or (and (equal ehn "if") (fx= (xaf-list-len (at els-nd 1)) 4))
+                  (and (equal ehn "cond") (pairp (cdr (at els-nd 1)))))
+            (bind (cls last-els trail) (xaf-collect-elseif-loop nd nil nil)
+              (if (or (null cls) (and (not (null last-els)) (null (cdr cls))))
+                (values nil nd)
+                (let* ((all-cls (if (null last-els)
+                                  cls
+                                  (let ((t-cl (xaf-mk-item
+                                                (xaf-strip-blank-triv (xaf-item-triv last-els) nil)
+                                                (xaf-mk-list-node
+                                                  (list (xaf-mk-sym-item "t")
+                                                        (xaf-mk-item nil (xaf-item-node last-els) (xaf-item-eol last-els)))
+                                                  nil)
+                                                "")))
+                                    (xaf-append cls (list t-cl))))))
+                  (values t (xaf-mk-list-node (cons (xaf-mk-sym-item "cond") all-cls) trail)))))
+            (values nil nd)))))))
+
+;; Transform D: (if c1 (if c2 body alt) alt) -> (if (and c1 c2) body alt)
+;; Check that an existing `(and ...)` test has no inner wrapper comments blocking argument splicing.
+(def xaf-and-splice-ok-p (nd)
+  (if (and (equal (xaf-list-head-low nd) "and") (pairp (cdr (at nd 1))))
+    (and (not (xaf-item-has-cmts-p (car (at nd 1))))
+         (null (xaf-strip-blank-triv (at nd 2) nil)))
+    t))
+
+;; Extract the operand list of an `(and ...)` node, or wrap a non-`and` test as a singleton list.
+(def xaf-and-parts (nd)
+  (if (and (equal (xaf-list-head-low nd) "and") (pairp (cdr (at nd 1))))
+    (cdr (at nd 1))
+    (list (xaf-mk-item nil nd ""))))
+
+;; Transform D: collapse `(if c1 (if c2 body alt) alt)` with identical pure-literal `alt` into `(if (and c1 c2) body alt)`.
+(def xaf-try-then-guard (nd bound)
+  (if (has bound "and")
+    (values nil nd)
+    (let ((items (at nd 1)))
+      (if (not (fx= (xaf-list-len items) 4))
+        (values nil nd)
+        (let* ((hd1-it (car items))
+               (tst1-it (cadr items))
+               (thn1-it (nth 2 items))
+               (els1-it (nth 3 items))
+               (thn1-nd (xaf-item-node thn1-it))
+               (els1-nd (xaf-item-node els1-it)))
+          (if (and (equal (xaf-list-head-low thn1-nd) "if")
+                   (fx= (xaf-list-len (at thn1-nd 1)) 4)
+                   (xaf-pure-literal-p els1-nd)
+                   (xaf-node-struct-eq els1-nd (xaf-item-node (nth 3 (at thn1-nd 1)))))
+            (let* ((titems (at thn1-nd 1))
+                   (hd2-it (car titems))
+                   (tst2-it (cadr titems))
+                   (body-it (nth 2 titems))
+                   (els2-it (nth 3 titems)))
+              ;; Skip if absorbed wrappers/inner-else have comments that would be lost or reordered
+              (if (or (xaf-item-has-cmts-p hd1-it)
+                      (xaf-item-has-cmts-p hd2-it)
+                      (fx> (len (xaf-item-eol tst1-it)) 0)
+                      (fx> (len (xaf-item-eol tst2-it)) 0)
+                      (fx> (len (xaf-item-eol thn1-it)) 0)
+                      (xaf-item-has-cmts-p els2-it)
+                      (not (null (xaf-strip-blank-triv (at thn1-nd 2) nil)))
+                      (not (xaf-and-splice-ok-p (xaf-item-node tst1-it)))
+                      (not (xaf-and-splice-ok-p (xaf-item-node tst2-it))))
+                (values nil nd)
+                (let* ((p1 (xaf-and-parts (xaf-item-node tst1-it)))
+                       (p2 (xaf-and-parts (xaf-item-node tst2-it)))
+                       (and-nd (xaf-mk-list-node (cons (xaf-mk-sym-item "and") (xaf-append p1 p2)) nil))
+                       (cmts (xaf-append (xaf-strip-blank-triv (xaf-item-triv tst1-it) nil)
+                               (xaf-append (xaf-strip-blank-triv (xaf-item-triv thn1-it) nil)
+                                           (xaf-strip-blank-triv (xaf-item-triv tst2-it) nil)))))
+                  (values t (xaf-mk-list-node
+                              (list (xaf-mk-sym-item "if")
+                                    (xaf-mk-item cmts and-nd "")
+                                    body-it
+                                    els1-it)
+                              (at nd 2))))))
+            (values nil nd)))))))
+
+;; True for an exact Wave-T18 borrow head name, never a prefix (`&rest` is not a borrow).
+(def xaf-t18c-bor-name-p (s) -> bool
+  (and (stringp s)
+       (let ((l (string-downcase s)))
+         (or (equal l "&vec") (equal l "&map") (equal l "&record") (equal l "&strbuf") (equal l "&i64-vec")
+             (equal l "&f64-vec") (equal l "&f32-vec") (equal l "&i32-vec") (equal l "&u8-vec")))))
+
+;; True when a `(name Type ...)` parameter node's type is a borrow type (`&strbuf` or `(&vec T)`).
+(def xaf-t18c-bor-param-p (pn) -> bool
+  (and (eq (at pn 0) 'list)
+       (pairp (at pn 1))
+       (pairp (cdr (at pn 1)))
+       (let ((tn (xaf-item-node (cadr (at pn 1)))))
+         (cond
+           ((xaf-is-sym-node tn) (xaf-t18c-bor-name-p (at tn 2)))
+           ((and (eq (at tn 0) 'list) (pairp (at tn 1)) (xaf-is-sym-node (xaf-item-node (car (at tn 1)))))
+            (xaf-t18c-bor-name-p (at (xaf-item-node (car (at tn 1))) 2)))
+           (t nil)))))

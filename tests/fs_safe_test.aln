@@ -1,0 +1,610 @@
+;;; tests/fs_safe_test.aln: Comprehensive integration test suite for fs_safe
+;;;
+;;; Validates:
+;;;   - symlink-p on regular files, directories, symlinks, dangling symlinks, loops, empty, and NUL
+;;;   - realpath-m on absolute, relative, '.', '..', nested symlinks, dangling, loops, and NUL
+;;;   - resolve-canonical confinement checks, absolute/relative escapes, symlink/.. escapes, and loops
+;;;   - walk-files-safe traversal filtering out escapes, dangling symlinks, FIFOs, and directory cycles
+;;;   - 12-level symlink diamond (24 symlinks -> 1 leaf) terminating in O(N) with count = 1
+;;;   - wave-1 regressions: fail-closed lstat failures (H2), walk confinement to dir + hidden entries (M7),
+;;;     unreadable subdirectories as errors (M15), non-directory intermediates (LOW 12), textual containment of
+;;;     every walk result (H4), linear-time deep walks and symlink farms (M16/M17)
+
+(import path :as path)
+(import fs_safe :as fs)
+(import str :as s)
+(import sh :as sh)
+
+;; Asserts condition is truthy, raising descriptive error on failure.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts condition is false/nil, raising descriptive error on failure.
+(def assert-false (name cond-val)
+  (if (not cond-val)
+    t
+    (error (cat "ASSERTION FAILED (expected false): " name))))
+
+;; Asserts expected value equals actual value, raising formatted error on mismatch.
+(def assert-equal (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+;; Asserts r is a failure pair (cons nil msg) whose message contains needle.
+(def assert-fail-msg (name r needle)
+  (if (and (pairp r) (null (car r)) (stringp (cdr r)) (s/contains (cdr r) needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected (nil . \"..." needle "...\") but got " (format-sexp r)))))
+
+;; Asserts every walk result path lies strictly beneath root (H4: results never leave the walk root).
+(def assert-all-under (name files root)
+  (cond
+    ((null files) t)
+    ((path/starts-with-p (car files) (cat root "/")) (assert-all-under name (cdr files) root))
+    (t (error (cat "ASSERTION FAILED in " name ": path outside walk root: " (car files))))))
+
+;; Runs a fixture command (absolute argv) and aborts the suite unless it exits 0.
+(def sh-ok (argv) !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      t
+      (error (cat "fixture command failed: " (format-sexp argv) " -> " (format-sexp r))))))
+
+;; Builds a list holding n copies of s (prepended to acc) for large-path fixtures.
+(def- rep-list ((s str) (n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (rep-list s (fx- n 1) (cons s acc))))
+
+;; Tests symlink-p on regular files, directories, symlinks, dangling links, loops, and NUL bytes.
+(def test-symlink-p (ws outside) (!fs-ro !try)
+  (let ((reg-f (cat ws "/f1.txt"))
+        (sub-d (cat ws "/subdir"))
+        (sym-f (cat ws "/link_f1"))
+        (sym-d (cat ws "/link_sub"))
+        (dang (cat ws "/dangling"))
+        (loop1 (cat ws "/loop1"))
+        (esc (cat ws "/esc_abs"))
+        (nosuch (cat ws "/nonexistent_path"))
+        (nul-p (cat ws "/f" (bytes-byte 0) "1.txt")))
+    (assert-false "symlink-p on reg file" (fs/symlink-p reg-f))
+    (assert-false "symlink-p on dir" (fs/symlink-p sub-d))
+    (assert-false "symlink-p on non-existent" (fs/symlink-p nosuch))
+    (assert-true "symlink-p on symlink to file" (fs/symlink-p sym-f))
+    (assert-true "symlink-p on symlink to dir" (fs/symlink-p sym-d))
+    (assert-true "symlink-p on dangling symlink" (fs/symlink-p dang))
+    (assert-true "symlink-p on symlink loop" (fs/symlink-p loop1))
+    (assert-true "symlink-p on escaping symlink" (fs/symlink-p esc))
+    ;; Embedded NUL byte and empty path handling
+    (assert-false "symlink-p on NUL path returns nil" (fs/symlink-p nul-p))
+    (assert-false "symlink-p on empty path returns nil" (fs/symlink-p ""))
+    ;; ELOOP through symlink-loop intermediate returns nil instead of throwing
+    (assert-false "symlink-p through symlink loop returns nil" (fs/symlink-p (cat loop1 "/child")))))
+
+;; Tests realpath-m on empty paths, relative, '.', '..', nested symlinks, dangling, loops, and NUL.
+(def test-realpath-m (ws outside) (!fs-ro !try)
+  ;; Empty path
+  (let ((r-empty (fs/realpath-m "")))
+    (assert-false "realpath-m empty path fails" (car r-empty)))
+  ;; Normal file
+  (let ((r-f1 (fs/realpath-m (cat ws "/f1.txt"))))
+    (assert-true "realpath-m normal file ok" (car r-f1))
+    (assert-equal "realpath-m normal file target" (cat ws "/f1.txt") (cdr r-f1)))
+  ;; Path with . and ..
+  (let ((r-dotdot (fs/realpath-m (cat ws "/subdir/../f1.txt"))))
+    (assert-true "realpath-m dotdot ok" (car r-dotdot))
+    (assert-equal "realpath-m dotdot target" (cat ws "/f1.txt") (cdr r-dotdot)))
+  ;; Root .. stays root
+  (let ((r-root-dotdot (fs/realpath-m "/../../f1.txt")))
+    (assert-true "realpath-m root dotdot ok" (car r-root-dotdot))
+    (assert-equal "realpath-m root dotdot target" "/f1.txt" (cdr r-root-dotdot)))
+  ;; Symlink to file
+  (let ((r-symf (fs/realpath-m (cat ws "/link_f1"))))
+    (assert-true "realpath-m symlink ok" (car r-symf))
+    (assert-equal "realpath-m symlink target" (cat ws "/f1.txt") (cdr r-symf)))
+  ;; Symlink to directory
+  (let ((r-symd (fs/realpath-m (cat ws "/link_sub"))))
+    (assert-true "realpath-m symlink dir ok" (car r-symd))
+    (assert-equal "realpath-m symlink dir target" (cat ws "/subdir") (cdr r-symd)))
+  ;; Nested intermediate symlinks: ws/link_sub/link_sub2/f3.txt -> ws/subdir/sub2/f3.txt
+  (let ((r-nested (fs/realpath-m (cat ws "/link_sub/link_sub2/f3.txt"))))
+    (assert-true "realpath-m nested intermediate ok" (car r-nested))
+    (assert-equal "realpath-m nested intermediate target" (cat ws "/subdir/sub2/f3.txt") (cdr r-nested)))
+  ;; Dangling symlink resolves to intended leaf target
+  (let ((r-dang (fs/realpath-m (cat ws "/dangling"))))
+    (assert-true "realpath-m dangling resolves leaf" (car r-dang))
+    (assert-equal "realpath-m dangling target" (cat ws "/missing_target.txt") (cdr r-dang)))
+  ;; Symlink loop returns bounded error
+  (let ((r-loop (fs/realpath-m (cat ws "/loop1"))))
+    (assert-false "realpath-m loop returns error" (car r-loop)))
+  ;; Embedded NUL byte returns error without crashing
+  (let* ((nul-p (cat ws "/f" (bytes-byte 0) "1.txt"))
+         (r-nul (fs/realpath-m nul-p)))
+    (assert-false "realpath-m on NUL path fails" (car r-nul))
+    (assert-equal "realpath-m on NUL error message" "path contains NUL byte" (cdr r-nul))))
+
+;; Tests resolve-canonical confinement, detecting escaping symlinks, symlink parents, and loops.
+(def test-resolve-canonical (ws outside base-dir) (!fs-ro !try)
+  ;; Normal file inside workspace
+  (let ((res-f1 (fs/resolve-canonical ws "f1.txt")))
+    (assert-true "resolve-canonical f1 ok" (car res-f1))
+    (assert-equal "resolve-canonical f1 path" (cat ws "/f1.txt") (cdr res-f1)))
+  ;; Subdirectory file inside workspace
+  (let ((res-f2 (fs/resolve-canonical ws "subdir/f2.txt")))
+    (assert-true "resolve-canonical f2 ok" (car res-f2))
+    (assert-equal "resolve-canonical f2 path" (cat ws "/subdir/f2.txt") (cdr res-f2)))
+  ;; Empty raw-path or workspace
+  (let ((res-empty (fs/resolve-canonical ws "")))
+    (assert-false "resolve-canonical empty path fails" (car res-empty)))
+  (let ((res-empty-ws (fs/resolve-canonical "" "f1.txt")))
+    (assert-false "resolve-canonical empty ws fails" (car res-empty-ws)))
+  ;; Embedded NUL byte in path or workspace
+  (let ((r-nul-p (fs/resolve-canonical ws (cat "f" (bytes-byte 0) "1.txt")))
+        (r-nul-ws (fs/resolve-canonical (cat ws (bytes-byte 0) "extra") "f1.txt")))
+    (assert-false "resolve-canonical NUL path fails" (car r-nul-p))
+    (assert-equal "resolve-canonical NUL path msg" "path contains NUL byte" (cdr r-nul-p))
+    (assert-false "resolve-canonical NUL ws fails" (car r-nul-ws))
+    (assert-equal "resolve-canonical NUL ws msg" "workspace path contains NUL byte" (cdr r-nul-ws)))
+  ;; Lexical .. escape
+  (let ((res-lex-esc (fs/resolve-canonical ws "../outside.txt")))
+    (assert-false "resolve-canonical lexical escape fails" (car res-lex-esc)))
+  ;; Symlink pointing inside workspace
+  (let ((res-sym (fs/resolve-canonical ws "link_f1")))
+    (assert-true "resolve-canonical link_f1 ok" (car res-sym))
+    (assert-equal "resolve-canonical link_f1 path" (cat ws "/f1.txt") (cdr res-sym)))
+  ;; Intermediate symlink pointing inside workspace
+  (let ((res-nest (fs/resolve-canonical ws "link_sub/link_sub2/f3.txt")))
+    (assert-true "resolve-canonical nested link ok" (car res-nest))
+    (assert-equal "resolve-canonical nested link path" (cat ws "/subdir/sub2/f3.txt") (cdr res-nest)))
+  ;; Absolute symlink escaping workspace -> /tmp/.../outside/secret.txt
+  (let ((res-esc-abs (fs/resolve-canonical ws "esc_abs")))
+    (assert-false "resolve-canonical esc_abs fails" (car res-esc-abs)))
+  ;; Relative symlink escaping workspace -> ../../outside/secret.txt
+  (let ((res-esc-rel (fs/resolve-canonical ws "subdir/esc_rel")))
+    (assert-false "resolve-canonical esc_rel fails" (car res-esc-rel)))
+  ;; Intermediate symlink directory escaping workspace
+  (let ((res-esc-dir (fs/resolve-canonical ws "link_outside_dir/secret.txt")))
+    (assert-false "resolve-canonical link_outside_dir fails" (car res-esc-dir)))
+  ;; [CRITICAL Finding 1 regression] link_out_sub/../secret.txt (symlink to outside/sub followed by ..) MUST be rejected!
+  (let ((res-esc-sub (fs/resolve-canonical ws "link_out_sub/../secret.txt")))
+    (assert-false "resolve-canonical link_out_sub/../secret.txt rejected" (car res-esc-sub)))
+  ;; [CRITICAL Finding 1 regression] Valid symlinked workspace + canonical absolute path MUST SUCCEED!
+  (let* ((sym-ws (cat base-dir "/sym_ws"))
+         (res-symws (fs/resolve-canonical sym-ws (cat ws "/f1.txt"))))
+    (assert-true "resolve-canonical symlinked ws ok" (car res-symws))
+    (assert-equal "resolve-canonical symlinked ws path" (cat ws "/f1.txt") (cdr res-symws)))
+  ;; [CRITICAL Finding 1 regression] link_deep/../../b/c/deep.txt inside workspace MUST SUCCEED!
+  (let ((res-deep (fs/resolve-canonical ws "link_deep/../../b/c/deep.txt")))
+    (assert-true "resolve-canonical link_deep/../../b/c/deep.txt ok" (car res-deep))
+    (assert-equal "resolve-canonical link_deep path" (cat ws "/b/c/deep.txt") (cdr res-deep)))
+  ;; Symlink loop
+  (let ((res-loop (fs/resolve-canonical ws "loop1")))
+    (assert-false "resolve-canonical loop fails" (car res-loop))))
+
+;; Tests walk-files-safe traversal filtering out escapes, dangling links, FIFOs, and directory loops.
+(def test-walk-files-safe (ws outside) (!fs-ro !try)
+  (let ((res (fs/walk-files-safe ws ws)))
+    (assert-true "walk-files-safe ok" (car res))
+    (assert-all-under "walk-files-safe containment" (cdr res) ws)
+    (let ((files (cdr res)))
+      ;; Must contain regular files
+      (assert-true "contains f1.txt" (not (null (member (cat ws "/f1.txt") files))))
+      (assert-true "contains subdir/f2.txt" (not (null (member (cat ws "/subdir/f2.txt") files))))
+      (assert-true "contains subdir/sub2/f3.txt" (not (null (member (cat ws "/subdir/sub2/f3.txt") files))))
+      ;; Must contain internal file symlink
+      (assert-true "contains link_f1" (not (null (member (cat ws "/link_f1") files))))
+      ;; Must NOT contain escaping symlinks
+      (assert-false "no esc_abs" (member (cat ws "/esc_abs") files))
+      (assert-false "no esc_rel" (member (cat ws "/subdir/esc_rel") files))
+      (assert-false "no link_outside_dir" (member (cat ws "/link_outside_dir/secret.txt") files))
+      (assert-false "no link_out_sub" (member (cat ws "/link_out_sub") files))
+      ;; Must NOT contain dangling symlink
+      (assert-false "no dangling" (member (cat ws "/dangling") files))
+      ;; Must NOT contain symlink loops
+      (assert-false "no loop1" (member (cat ws "/loop1") files))
+      (assert-false "no loop2" (member (cat ws "/loop2") files))
+      ;; [MEDIUM Finding 3 regression] Must NOT contain FIFO or symlink to FIFO
+      (assert-false "no my_fifo" (member (cat ws "/my_fifo") files))
+      (assert-false "no link_fifo" (member (cat ws "/link_fifo") files)))))
+
+;; Recursively constructs an N-level symlink diamond with 2 symlinks per level down to 1 leaf file.
+(def- setup-diamond ((diam-dir str) (i i64) (n i64)) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (if (fx>= i n)
+    (write-file (cat diam-dir "/d" (number-to-string i) "/leaf.txt") "leaf content")
+    (let* ((cur-d (cat diam-dir "/d" (number-to-string i)))
+           (next-i (fx+ i 1))
+           (next-d (cat diam-dir "/d" (number-to-string next-i)))
+           (_m (sys-mkdir next-d))
+           (rel-tgt (cat "../d" (number-to-string next-i)))
+           (_l1 (sys-exec (list "/bin/ln" "-s" rel-tgt (cat cur-d "/left")) ""))
+           (_l2 (sys-exec (list "/bin/ln" "-s" rel-tgt (cat cur-d "/right")) "")))
+      (setup-diamond diam-dir next-i n))))
+
+;; Tests walk-files-safe on a 12-level symlink diamond to verify O(1) visited checks and single collection.
+(def test-symlink-diamond (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((diam-dir (cat base-dir "/diamond"))
+         (d0 (cat diam-dir "/d0"))
+         (_m0 (sys-mkdir diam-dir))
+         (_md0 (sys-mkdir d0)))
+    (setup-diamond diam-dir 0 12)
+    ;; Walking the whole diamond: 24 symlinks reach d12 by 4096 paths, but the visited set collects the leaf once.
+    (let ((res (fs/walk-files-safe diam-dir diam-dir)))
+      (assert-true "diamond walk ok" (car res))
+      (let ((files (cdr res)))
+        (if (stringp files) (error files)
+          (progn
+            (assert-equal "diamond count 1" 1 (len files))
+            (assert-equal "diamond leaf target" (cat diam-dir "/d12/leaf.txt") (car files))))))
+    ;; [M7] Walking d0 alone stays inside d0: its left/right links point at sibling dirs outside d0.
+    (let ((res0 (fs/walk-files-safe d0 diam-dir)))
+      (assert-true "diamond d0 walk ok" (car res0))
+      (assert-equal "diamond d0 walk confined to d0" nil (cdr res0)))))
+
+;; [LOW 12] Non-directory intermediates fail like the kernel's ENOTDIR; missing components resolve lexically and
+;; re-enter real directories after "..", where symlinks are resolved again.
+(def test-resolution-edges (ws) (!fs-ro !try)
+  (assert-fail-msg "realpath-m file/.. fails" (fs/realpath-m (cat ws "/f1.txt/..")) "not a directory")
+  (assert-fail-msg "resolve-canonical f1.txt/.. fails" (fs/resolve-canonical ws "f1.txt/..") "not a directory")
+  (assert-false "resolve-canonical through file fails" (car (fs/resolve-canonical ws "subdir/f2.txt/deeper/x")))
+  (assert-false "resolve-canonical through file symlink fails" (car (fs/resolve-canonical ws "link_f1/x")))
+  (assert-false "resolve-canonical file/. fails" (car (fs/resolve-canonical ws "f1.txt/.")))
+  ;; EXP-8: trailing '/' on regular files, FIFOs, and symlink targets fails with ENOTDIR ("not a directory")
+  (assert-fail-msg "EXP-8 realpath-m file/ fails" (fs/realpath-m (cat ws "/f1.txt/")) "not a directory")
+  (assert-fail-msg "EXP-8 realpath-m link_f1/ fails" (fs/realpath-m (cat ws "/link_f1/")) "not a directory")
+  (assert-fail-msg "EXP-8 realpath-m fifo/ fails" (fs/realpath-m (cat ws "/my_fifo/")) "not a directory")
+  (assert-fail-msg "EXP-8 realpath-m bad_file_slash fails" (fs/realpath-m (cat ws "/bad_file_slash")) "not a directory")
+  (assert-fail-msg "EXP-8 realpath-m bad_file_chain fails" (fs/realpath-m (cat ws "/bad_file_chain")) "not a directory")
+  (assert-fail-msg "EXP-8 resolve-canonical file/ fails" (fs/resolve-canonical ws "f1.txt/") "not a directory")
+  (assert-fail-msg "EXP-8 resolve-canonical bad_file_slash fails" (fs/resolve-canonical ws "bad_file_slash") "not a directory")
+  (assert-fail-msg "EXP-8 resolve-canonical bad_file_chain fails" (fs/resolve-canonical ws "bad_file_chain") "not a directory")
+  (assert-fail-msg "EXP-8 resolve-canonical file/ workspace fails" (fs/resolve-canonical (cat ws "/f1.txt/") "x") "not a directory")
+  (assert-equal "EXP-8 realpath-m dir/ succeeds" (cons t (cat ws "/subdir")) (fs/realpath-m (cat ws "/subdir/")))
+  (assert-equal "EXP-8 realpath-m link_sub/ succeeds" (cons t (cat ws "/subdir")) (fs/realpath-m (cat ws "/link_sub/")))
+  (assert-equal "EXP-8 realpath-m good_dir_slash succeeds" (cons t (cat ws "/subdir")) (fs/realpath-m (cat ws "/good_dir_slash")))
+  (assert-equal "EXP-8 realpath-m good_dir_slash/f2.txt succeeds"
+                (cons t (cat ws "/subdir/f2.txt"))
+                (fs/realpath-m (cat ws "/good_dir_slash/f2.txt")))
+  (let* ((wres (fs/walk-files-safe ws ws)) (files (cdr wres)))
+    (assert-true "EXP-8 walk-files-safe ok" (car wres))
+    (if (stringp files) (error files)
+      (progn
+        (assert-false "EXP-8 walk skips bad_file_slash" (member (cat ws "/bad_file_slash") files))
+        (assert-false "EXP-8 walk skips bad_file_chain" (member (cat ws "/bad_file_chain") files)))))
+  (let ((r1 (fs/realpath-m (cat ws "/nonexistent_dir/../link_f1"))))
+    (assert-true "missing/.. then symlink ok" (car r1))
+    (assert-equal "missing/.. then symlink target" (cat ws "/f1.txt") (cdr r1)))
+  (let ((r2 (fs/realpath-m (cat ws "/nonexistent_dir/a/b/../c"))))
+    (assert-true "missing tail ok" (car r2))
+    (assert-equal "missing tail lexical" (cat ws "/nonexistent_dir/a/c") (cdr r2)))
+  (assert-equal "trailing slash dir symlink" (cons t (cat ws "/subdir")) (fs/realpath-m (cat ws "/link_sub/")))
+  (assert-equal "realpath-m root" (cons t "/") (fs/realpath-m "/"))
+  (assert-equal "realpath-m root dotdot" (cons t "/") (fs/realpath-m "/.."))
+  (assert-fail-msg "walk of a file fails" (fs/walk-files-safe "f1.txt" ws) "not a directory")
+  (assert-false "walk of escaping dir fails" (car (fs/walk-files-safe "link_outside_dir" ws)))
+  ;; R12: NAME_MAX (>255 byte component) fails closed instead of treating ENAMETOOLONG as missing, while 255 bytes works
+  (let ((seg255 (s/repeat "a" 255))
+        (seg256 (s/repeat "a" 256)))
+    (assert-equal "NAME_MAX 255-byte component accepted by realpath-m"
+                  (cons t (cat ws "/" seg255))
+                  (fs/realpath-m (cat ws "/" seg255)))
+    (assert-equal "NAME_MAX 255-byte component accepted by resolve-canonical"
+                  (cons t (cat ws "/" seg255))
+                  (fs/resolve-canonical ws seg255))
+    (assert-fail-msg "NAME_MAX 256-byte component fails closed in realpath-m"
+                     (fs/realpath-m (cat ws "/" seg256))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component fails closed in resolve-canonical"
+                     (fs/resolve-canonical ws seg256)
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component before .. fails closed"
+                     (fs/resolve-canonical ws (cat seg256 "/../f1.txt"))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component after missing dir fails closed"
+                     (fs/realpath-m (cat ws "/missing_dir/" seg256))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component in workspace fails closed"
+                     (fs/resolve-canonical (cat ws "/" seg256) "f1.txt")
+                     "NAME_MAX"))
+  ;; R12 rev-M3: PATH_MAX (>= 4096 bytes) fails closed even after hitting a missing component
+  (let* ((seg250 (s/repeat "a" 250))
+         (tail17 (cat "definitely-missing/" (string-join (rep-list seg250 17 nil) "/")))
+         (back18 (string-join (rep-list ".." 18 nil) "/"))
+         (base-miss (cat ws "/m"))
+         (rem-4095 (fx- 4095 (len base-miss)))
+         ;; Build exact 4095-byte (valid) and 4096-byte (too long) paths under ws/m using <= 202-byte segments
+         (n-chunks (fx/ (fx- rem-4095 2) 201))
+         (chunk200 (s/repeat "b" 200))
+         (mid-segs (string-join (rep-list chunk200 n-chunks nil) "/"))
+         (used-len (fx+ (len base-miss) (fx+ 1 (len mid-segs))))
+         (last-len (fx- 4095 (fx+ used-len 1)))
+         (p4095 (cat "m/" mid-segs "/" (s/repeat "c" last-len)))
+         (p4096 (cat "m/" mid-segs "/" (s/repeat "c" (fx+ last-len 1)))))
+    (assert-fail-msg "PATH_MAX 17x250 after missing component fails in resolve-canonical"
+                     (fs/resolve-canonical ws tail17)
+                     "PATH_MAX")
+    (assert-fail-msg "PATH_MAX 17x250 after missing component fails in realpath-m"
+                     (fs/realpath-m (cat ws "/" tail17))
+                     "PATH_MAX")
+    (assert-fail-msg "PATH_MAX 17x250 followed by .. fails closed"
+                     (fs/resolve-canonical ws (cat tail17 "/" back18 "/ok"))
+                     "PATH_MAX")
+    (assert-equal "PATH_MAX exact 4095-byte missing path succeeds"
+                  (cons t (cat ws "/" p4095))
+                  (fs/resolve-canonical ws p4095))
+    (assert-fail-msg "PATH_MAX exact 4096-byte missing path fails closed"
+                     (fs/resolve-canonical ws p4096)
+                     "PATH_MAX")))
+
+;; Builds a chain of n relative symlinks dir/<pfx><i> -> <pfx><i+1> ending at the regular file dir/<pfx><n>.
+(def- setup-chain ((dir str) (pfx str) (i i64) (n i64)) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (if (fx>= i n)
+    (write-file (cat dir "/" pfx (number-to-string n)) "end of chain")
+    (progn
+      (sh-ok (list "/bin/ln" "-s" (cat pfx (number-to-string (fx+ i 1))) (cat dir "/" pfx (number-to-string i))))
+      (setup-chain dir pfx (fx+ i 1) n))))
+
+;; Checks the kernel-compatible symlink budget: 40 chained links resolve, 41 fail as a loop.
+(def test-symlink-budget (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((cd (cat base-dir "/chains"))
+         (_m (sys-mkdir cd)))
+    (setup-chain cd "c" 0 40)
+    (setup-chain cd "e" 0 41)
+    (assert-equal "40 chained symlinks resolve" (cons t (cat cd "/c40")) (fs/resolve-canonical cd "c0"))
+    (assert-fail-msg "41 chained symlinks fail" (fs/resolve-canonical cd "e0") "too many levels")
+    (let ((w (fs/walk-files-safe cd cd)))
+      (assert-true "chain walk ok (looping/over-budget links skipped)" (car w))
+      (assert-all-under "chain walk containment" (cdr w) cd))))
+
+;; [M7] walk-files-safe stays inside dir (an in-workspace `up -> ..` link no longer reaches the workspace root)
+;; and skips hidden entries (.env, .secret, .git/, hidden symlinks) as documented.
+(def test-walk-confinement (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((w (cat base-dir "/m7ws"))
+         (sub (cat w "/sub"))
+         (_m1 (sys-mkdir w))
+         (_m2 (sys-mkdir sub))
+         (_m3 (sys-mkdir (cat w "/other")))
+         (_m4 (sys-mkdir (cat sub "/vis")))
+         (_m5 (sys-mkdir (cat sub "/.git")))
+         (_w1 (write-file (cat w "/other/outside_of_dir.txt") "A"))
+         (_w2 (write-file (cat sub "/in.txt") "B"))
+         (_w3 (write-file (cat w "/.env") "SECRET=1"))
+         (_w4 (write-file (cat sub "/.secret") "G"))
+         (_w5 (write-file (cat sub "/.git/config") "[core]"))
+         (_w6 (write-file (cat sub "/vis/v.txt") "V"))
+         (_w7 (write-file (cat sub "/vis/.hidden") "H")))
+    (sh-ok (list "/bin/ln" "-s" ".." (cat sub "/up")))
+    (sh-ok (list "/bin/ln" "-s" "." (cat sub "/self")))
+    (sh-ok (list "/bin/ln" "-s" "in.txt" (cat sub "/flink")))
+    (sh-ok (list "/bin/ln" "-s" "in.txt" (cat sub "/.hlink")))
+    (sh-ok (list "/bin/ln" "-s" "../other/outside_of_dir.txt" (cat sub "/out_file")))
+    ;; [Neon M4] visible symlinks to hidden files or into hidden directories must not expose them
+    (sh-ok (list "/bin/ln" "-s" ".env" (cat w "/leak_env")))
+    (sh-ok (list "/bin/ln" "-s" "../.env" (cat sub "/leak_env_rel")))
+    (sh-ok (list "/bin/ln" "-s" ".git/config" (cat sub "/gitcfg")))
+    (sh-ok (list "/bin/ln" "-s" "vis/.hidden" (cat sub "/leak_hidden_in_vis")))
+    (let* ((r-sub (fs/walk-files-safe sub w)) (files (cdr r-sub)))
+      (assert-true "M7 sub walk ok" (car r-sub))
+      (if (stringp files) (error files)
+        (progn
+          (assert-all-under "M7 sub walk containment" files sub)
+          (assert-equal "M7 sub walk stays in dir, no hidden entries"
+                        (list (cat sub "/flink") (cat sub "/in.txt") (cat sub "/vis/v.txt"))
+                        (s/sort-strings files)))))
+    (let* ((r-ws (fs/walk-files-safe w w)) (files (cdr r-ws)))
+      (assert-true "M7 ws walk ok" (car r-ws))
+      (if (stringp files) (error files)
+        (progn
+          (assert-all-under "M7 ws walk containment" files w)
+          (assert-equal "M7 ws walk skips hidden entries"
+                        (list (cat w "/other/outside_of_dir.txt") (cat sub "/flink") (cat sub "/in.txt")
+                              (cat sub "/out_file") (cat sub "/vis/v.txt"))
+                        (s/sort-strings files)))))
+    (let ((r-rel (fs/walk-files-safe "sub/vis" w)))
+      (assert-equal "M7 relative dir resolves against workspace" (cons t (list (cat sub "/vis/v.txt"))) r-rel))))
+
+;; [H2 + M15] Permission-denied components fail closed: an unsearchable directory never hides an escaping
+;; symlink, listed-but-unstat-able entries are errors, and unreadable directories fail the walk.
+(def test-permission-fail-closed (base-dir outside) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((pw (cat base-dir "/permws"))
+         (priv (cat pw "/priv"))
+         (xdir (cat base-dir "/xws/empty_711"))
+         (wdir (cat base-dir "/wxws/wx_300"))
+         (_m1 (sys-mkdir pw))
+         (_m2 (sys-mkdir priv))
+         (_m3 (sys-mkdir (cat base-dir "/xws")))
+         (_m4 (sys-mkdir xdir))
+         (_m5 (sys-mkdir (cat base-dir "/wxws")))
+         (_m6 (sys-mkdir wdir))
+         (_w1 (write-file (cat priv "/inner.txt") "inner"))
+         (_w2 (write-file (cat wdir "/hidden_by_mode.txt") "x")))
+    (sh-ok (list "/bin/ln" "-s" outside (cat priv "/out_link")))
+    ;; mode 000: neither listable nor searchable
+    (sh-ok (list "/bin/chmod" "000" priv))
+    (assert-false "M-2 symlink-p under unsearchable dir returns nil" (fs/symlink-p (cat priv "/inner.txt")))
+    (assert-fail-msg "H2 unsearchable dir denies escaping path"
+                     (fs/resolve-canonical pw "priv/out_link/secret.txt") "cannot read directory")
+    (assert-fail-msg "H2 realpath-m fails closed" (fs/realpath-m (cat priv "/out_link/secret.txt")) "cannot read directory")
+    (assert-false "H2 missing entry under unsearchable dir fails closed" (car (fs/resolve-canonical pw "priv/nope.txt")))
+    (assert-fail-msg "M15 walk with unreadable subdir fails" (fs/walk-files-safe pw pw) priv)
+    ;; mode 0444: names listable, entries not stat-able
+    (sh-ok (list "/bin/chmod" "444" priv))
+    (assert-fail-msg "H2 listed-but-unstatable component fails closed"
+                     (fs/resolve-canonical pw "priv/out_link/secret.txt") "cannot stat path component")
+    (assert-fail-msg "dot cannot traverse a non-searchable directory"
+                     (fs/realpath-m (cat priv "/.")) "cannot search directory")
+    (assert-fail-msg "dotdot cannot traverse a non-searchable directory"
+                     (fs/resolve-canonical pw "priv//../priv") "cannot search directory")
+    (assert-equal "H2 genuinely missing entry under r-- dir is still missing"
+                  (cons t (cat priv "/missing.txt")) (fs/resolve-canonical pw "priv/missing.txt"))
+    (assert-fail-msg "M15 walk r-- dir fails (unsearchable)" (fs/walk-files-safe pw pw) "cannot search directory")
+    ;; restored search permission: the escape is reported as an escape
+    (sh-ok (list "/bin/chmod" "755" priv))
+    (assert-fail-msg "H2 searchable dir still denies escape"
+                     (fs/resolve-canonical pw "priv/out_link/secret.txt") "escapes workspace")
+    (assert-equal "walk after restore" (cons t (list (cat priv "/inner.txt"))) (fs/walk-files-safe pw pw))
+    ;; empty dir whose mode lets some class search without reading: emptiness cannot be proven -> error
+    (sh-ok (list "/bin/chmod" "711" xdir))
+    (assert-fail-msg "M15 x-without-r empty dir fails closed" (fs/walk-files-safe xdir xdir) "cannot verify")
+    (sh-ok (list "/bin/chmod" "755" xdir))
+    (assert-equal "empty readable dir walks to nothing" (cons t nil) (fs/walk-files-safe xdir xdir))
+    ;; [Neon LOW] readable but unsearchable (0400) directory holding only hidden entries fails closed
+    (sh-ok (list "/bin/mkdir" "-p" (cat base-dir "/rows/ro")))
+    (write-file (cat base-dir "/rows/ro/.h") "hidden")
+    (sh-ok (list "/bin/chmod" "400" (cat base-dir "/rows/ro")))
+    (assert-fail-msg "LOW 0400 dir with only hidden entries fails closed"
+                     (fs/walk-files-safe (cat base-dir "/rows") (cat base-dir "/rows")) "cannot search directory")
+    (sh-ok (list "/bin/chmod" "755" (cat base-dir "/rows/ro")))
+    ;; owner write+search only (0300): contents unreadable
+    (sh-ok (list "/bin/chmod" "300" wdir))
+    (assert-false "M15 wx-only dir fails" (car (fs/walk-files-safe wdir wdir)))
+    (sh-ok (list "/bin/chmod" "755" wdir))
+    t))
+
+;; Runs the permission suite unless running as root, where mode bits do not restrict access ([SKIP]).
+(def test-permissions (base-dir outside) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let ((uid (at (sys-exec (list "id" "-u") "") 1)))
+    (if (equal uid "0\n")
+      (print "[SKIP] fs_safe permission checks: running as root (mode bits do not restrict root)")
+      (test-permission-fail-closed base-dir outside))))
+
+;; Builds the M17 symlink farm: links dir/l<i> whose ~4 KB targets descend `depth` real directories and climb
+;; back before naming l<i+1>, ending at the regular file dir/l<n>.
+(def- setup-farm ((dir str) (down str) (up str) (i i64) (n i64)) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (if (fx>= i n)
+    (write-file (cat dir "/l" (number-to-string n)) "farm end")
+    (progn
+      (sh-ok (list "/bin/ln" "-s" (cat down "/" up "/l" (number-to-string (fx+ i 1))) (cat dir "/l" (number-to-string i))))
+      (setup-farm dir down up (fx+ i 1) n))))
+
+;; Returns elapsed wall-clock milliseconds since t0 (a sys-time-ns reading).
+(def- ms-since (t0) !io
+  (/ (- (sys-time-ns) t0) 1000000))
+
+;; Returns this process's user+system CPU time in ms from /proc/self/stat (fields 14-15, 100 Hz ticks), or nil
+;; when /proc is unavailable; CPU time keeps the perf bounds meaningful on a heavily loaded host.
+(def- cpu-ms () !fs-ro
+  (let* ((st (if (car (sys-stat "/proc/self/stat")) (read-file "/proc/self/stat") ""))
+         (close (s/last-index-of st ")")))
+    (if (or (null close) (fx< close 0))
+      nil
+      (let ((fields (s/split-ws (sub st (fx+ close 1) (len st)))))
+        (if (fx< (len fields) 13)
+          nil
+          (fx* 10 (fx+ (s/parse-uint (nth 11 fields)) (s/parse-uint (nth 12 fields)))))))))
+
+;; Prints a perf line with wall and CPU milliseconds and asserts the CPU (or, without /proc, wall) bound.
+(def- check-perf (label t0 c0 bound-ms) (!io !fs-ro)
+  (let* ((wall (ms-since t0))
+         (c1 (cpu-ms))
+         (cpu (if (and c0 c1) (fx- c1 c0) nil)))
+    (print (cat "[PERF] " label ": wall " (str wall) " ms, cpu " (if cpu (str cpu) "n/a") " ms"))
+    (assert-true (cat label " < " (str bound-ms) " ms") (< (if cpu cpu wall) bound-ms))))
+
+;; [M16/M17] Linear-time path joins, deep walks and symlink farms (bounds are generous regression guards against
+;; the old super-linear behaviour: 2.2 s / 54.7 s / 950 ms; actual timings are printed).
+(def test-performance (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((p (cat "/" (string-join (rep-list "ab" 100000 nil) "/")))
+         (t0 (sys-time-ns))
+         (c0 (cpu-ms))
+         (n (path/normalize-lexical p))
+         (r (path/resolve-lexical "/" p)))
+    (assert-equal "M16 normalize 100k segments" p n)
+    (assert-equal "M16 resolve-lexical 100k segments" (cons t p) r)
+    (check-perf "M16 normalize+resolve-lexical, 100k segments" t0 c0 2000))
+  (let* ((deep (cat base-dir "/deep"))
+         (leafdir (cat deep "/" (string-join (rep-list "d" 1800 nil) "/")))
+         (_mk (sh-ok (list "/bin/mkdir" "-p" leafdir)))
+         (_w (write-file (cat leafdir "/leaf.txt") "leaf"))
+         (t0 (sys-time-ns))
+         (c0 (cpu-ms))
+         (res (fs/walk-files-safe deep deep)))
+    (assert-equal "M17 1800-deep walk finds the leaf" (cons t (list (cat leafdir "/leaf.txt"))) res)
+    (check-perf "M17 walk-files-safe 1800-deep tree" t0 c0 5000))
+  (let* ((amp (cat base-dir "/amp"))
+         (down (string-join (rep-list "a" 800 nil) "/"))
+         (up (string-join (rep-list ".." 800 nil) "/"))
+         (_mk (sh-ok (list "/bin/mkdir" "-p" (cat amp "/" down)))))
+    (setup-farm amp down up 0 40)
+    (let* ((t0 (sys-time-ns))
+           (c0 (cpu-ms))
+           (r (fs/resolve-canonical amp "l0")))
+      (assert-equal "M17 40-link farm resolves" (cons t (cat amp "/l40")) r)
+      (check-perf "M17 resolve-canonical through 40 x 4 KB symlink farm" t0 c0 3000))))
+
+;; Sets up real test directories and files, invokes all test suites, and cleans up resources.
+(def test-fs-safe-all (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((ws (cat base-dir "/workspace"))
+         (outside (cat base-dir "/outside"))
+         (out-sub (cat outside "/sub"))
+         (sub (cat ws "/subdir"))
+         (sub2 (cat sub "/sub2"))
+         (ws-b (cat ws "/b"))
+         (ws-bc (cat ws-b "/c"))
+         (sym-ws (cat base-dir "/sym_ws"))
+         (_m1 (sys-mkdir ws))
+         (_m2 (sys-mkdir outside))
+         (_m2s (sys-mkdir out-sub))
+         (_m3 (sys-mkdir sub))
+         (_m4 (sys-mkdir sub2))
+         (_mb (sys-mkdir ws-b))
+         (_mbc (sys-mkdir ws-bc))
+         ;; Normal files
+         (_w1 (write-file (cat ws "/f1.txt") "file 1 content"))
+         (_w2 (write-file (cat sub "/f2.txt") "file 2 content"))
+         (_w3 (write-file (cat sub2 "/f3.txt") "file 3 content"))
+         (_wdeep (write-file (cat ws-bc "/deep.txt") "deep file content"))
+         (_wo (write-file (cat outside "/secret.txt") "secret outside content"))
+         (_wos (write-file (cat out-sub "/subfile.txt") "outside sub content"))
+         ;; Normal internal symlinks
+         (_l1 (sys-exec (list "/bin/ln" "-s" "f1.txt" (cat ws "/link_f1")) ""))
+         (_l2 (sys-exec (list "/bin/ln" "-s" "subdir" (cat ws "/link_sub")) ""))
+         (_l3 (sys-exec (list "/bin/ln" "-s" "sub2" (cat sub "/link_sub2")) ""))
+         (_ldp (sys-exec (list "/bin/ln" "-s" "b/c" (cat ws "/link_deep")) ""))
+         ;; Escaping symlinks (absolute and relative)
+         (_le1 (sys-exec (list "/bin/ln" "-s" (cat outside "/secret.txt") (cat ws "/esc_abs")) ""))
+         (_le2 (sys-exec (list "/bin/ln" "-s" "../../outside/secret.txt" (cat sub "/esc_rel")) ""))
+         (_le3 (sys-exec (list "/bin/ln" "-s" outside (cat ws "/link_outside_dir")) ""))
+         (_los (sys-exec (list "/bin/ln" "-s" out-sub (cat ws "/link_out_sub")) ""))
+         ;; Symlinked workspace
+         (_lsw (sys-exec (list "/bin/ln" "-s" ws sym-ws) ""))
+         ;; FIFO node and symlink to FIFO (Finding 3)
+         (_mf (sys-exec (list "/bin/mkfifo" (cat ws "/my_fifo")) ""))
+         (_lf (sys-exec (list "/bin/ln" "-s" "my_fifo" (cat ws "/link_fifo")) ""))
+         ;; Dangling symlink
+         (_ld (sys-exec (list "/bin/ln" "-s" "missing_target.txt" (cat ws "/dangling")) ""))
+         ;; Symlink loop
+         (_ll1 (sys-exec (list "/bin/ln" "-s" "loop2" (cat ws "/loop1")) ""))
+         (_ll2 (sys-exec (list "/bin/ln" "-s" "loop1" (cat ws "/loop2")) ""))
+         ;; Directory symlink loops (pointing to . and ..)
+         (_ldl1 (sys-exec (list "/bin/ln" "-s" "." (cat sub "/dir_loop")) ""))
+         (_ldl2 (sys-exec (list "/bin/ln" "-s" ".." (cat sub2 "/dir_loop_parent")) ""))
+         ;; EXP-8 trailing-slash symlink fixtures (file/ rejected, dir/ accepted)
+         (_lts1 (sys-exec (list "/bin/ln" "-s" "f1.txt/" (cat ws "/bad_file_slash")) ""))
+         (_lts2 (sys-exec (list "/bin/ln" "-s" "link_f1/" (cat ws "/bad_file_chain")) ""))
+         (_lts3 (sys-exec (list "/bin/ln" "-s" "subdir/" (cat ws "/good_dir_slash")) "")))
+    ;; Run individual test suites
+    (test-symlink-p ws outside)
+    (test-realpath-m ws outside)
+    (test-resolve-canonical ws outside base-dir)
+    (test-walk-files-safe ws outside)
+    (test-symlink-diamond base-dir)
+    (test-resolution-edges ws)
+    (test-symlink-budget base-dir)
+    (test-walk-confinement base-dir)
+    (test-permissions base-dir outside)
+    (test-performance base-dir)
+    ;; Clean up
+    (sys-exec (list "/bin/rm" "-rf" base-dir) "")
+    t))
+
+;; Entry point for exp_fs_safe integration tests in private scratch under TMPDIR.
+(def main () (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let ((base-dir (sh/mktemp-dir "alien_fs_safe_test")))
+    (if (null base-dir)
+      (error "could not create private fs_safe test directory"))
+    (test-fs-safe-all base-dir)
+    (print "ALL_TESTS_PASSED")
+    0))

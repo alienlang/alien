@@ -1,0 +1,367 @@
+;;; tests/ml/t12_ml_types_test.aln -- Wave-T12 type features adopted by ml.{shape_rank,math_pure,ann,optim}
+;;; Covers singleton symbol unions with exhaustive case (Activation, AnnMetric, AnnKind), polymorphic
+;;; length-indexed vectors ((f64-vec N), (f32-vec N), (i64-vec N)), and refined aliases and struct field
+;;; invariants (Dim, PosDim, AnnDim, AdamWCfg). Section 4 compiles probe programs in subprocesses:
+;;; --strict-types --caps none at -O1/-O2, static rejection of mismatches, --check-contracts violations,
+;;; and --verify-native plus Lean 4 --verify of shape_rank.aln ([SKIP] when lean is not found).
+;;; Run from repo root (any of -O1, -O2, --check-contracts):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/t12_ml_types_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.shape_rank :as sr)
+(import ml.math_pure :as mp)
+(import ml.ann :as ann)
+(import ml.tensor :as ten)
+(import ml.optim :as opt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raise a descriptive error unless cond-val is truthy.
+(def- assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Raise a descriptive error unless expected and actual are structurally equal.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Compare two f64 values bit-for-bit (NaN equal to NaN, -0.0 distinct from +0.0).
+(def- assert-bits ((name str) (expected f64) (actual f64)) -> bool
+  (if (or (and (num/f64-nan-p expected) (num/f64-nan-p actual))
+          (and (f64= expected actual) (equal (num/f64-signbit expected) (num/f64-signbit actual))))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (str expected) " got " (str actual)))))
+
+;; Gradual boundary: an unindexed vector becomes length-indexed only through the runtime return guard.
+(def- dyn ((x any)) -> any
+  x)
+
+;; Build a 4-lane f32 vector; the (f32-vec 4) return guard checks the lane count at runtime.
+(def- f32v4 ((xs (list f64))) -> (f32-vec 4)
+  (dyn (f32-vec-from-list xs)))
+
+;; Build a 3-lane f32 vector.
+(def- f32v3 ((xs (list f64))) -> (f32-vec 3)
+  (dyn (f32-vec-from-list xs)))
+
+;; Build a 5-lane f64 vector of activation inputs.
+(def- f64v5 ((xs (list f64))) -> (f64-vec 5)
+  (dyn (f64-vec-from-list xs)))
+
+;; Build a rank-3 index, shape, or stride vector.
+(def- i64v3 ((xs (list i64))) -> (i64-vec 3)
+  (dyn (i64-vec-from-list xs)))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: singleton symbol unions with exhaustive case
+;; ---------------------------------------------------------------------------
+
+;; Every Activation member dispatches to its scalar implementation.
+(def- test-activation-dispatch! () -> bool !io
+  (let ((x -0.75))
+    (assert-bits "activate identity" x (mp/activation-apply 'identity x))
+    (assert-bits "activate relu negative" 0.0 (mp/activation-apply 'relu x))
+    (assert-bits "activate relu positive" 2.5 (mp/activation-apply 'relu 2.5))
+    (assert-true "relu propagates NaN" (num/f64-nan-p (mp/activation-apply 'relu (num/f64-nan))))
+    (assert-bits "activate sigmoid" (mp/sigmoid x) (mp/activation-apply 'sigmoid x))
+    (assert-bits "activate tanh" (mp/tanh x) (mp/activation-apply 'tanh x))
+    (assert-bits "activate silu" (mp/silu x) (mp/activation-apply 'silu x))
+    (assert-bits "activate gelu (exact)" (mp/gelu-exact x) (mp/activation-apply 'gelu x))
+    (assert-bits "activate gelu-tanh" (mp/gelu-tanh x) (mp/activation-apply 'gelu-tanh x))
+    (print "  [PASS] Activation: 7-member exhaustive dispatch matches scalar libm")
+    t))
+
+;; Typed ANN tokens and spec construction agree with the sym-based API.
+(def- test-ann-unions! () -> bool !io
+  (assert-eq "metric token l2" "l2" (ann/ann-metric-token 'l2))
+  (assert-eq "metric token ip" "ip" (ann/ann-metric-token 'ip))
+  (assert-eq "kind token flat" "flat" (ann/ann-kind-token 'flat))
+  (assert-eq "kind token ivf-flat" "ivf_flat" (ann/ann-kind-token 'ivf-flat))
+  (assert-eq "kind token ivf-pq" "ivf_pq" (ann/ann-kind-token 'ivf-pq))
+  (assert-eq "kind token hnsw" "hnsw" (ann/ann-kind-token 'hnsw))
+  (assert-eq "typed flat spec" (ann/ann-flat-spec 'l2 8) (ann/ann-typed-spec 'flat 'l2 8 1 8 1234 10))
+  (assert-eq "typed ivf-flat spec" (ann/ann-ivf-flat-spec 'ip 16 4 7 3) (ann/ann-typed-spec 'ivf-flat 'ip 16 4 8 7 3))
+  (assert-eq "typed ivf-pq spec" (ann/ann-ivf-pq-spec 'l2 16 4 4 nil 7 3) (ann/ann-typed-spec 'ivf-pq 'l2 16 4 4 7 3))
+  (assert-eq "typed hnsw spec" (ann/ann-hnsw-spec 'ip 32 12 40 5) (ann/ann-typed-spec 'hnsw 'ip 32 4 12 5 0))
+  (assert-eq "typed spec validates" 'ok (car (ann/ann-spec-validate (ann/ann-typed-spec 'ivf-pq 'l2 16 4 4 7 3))))
+  (assert-eq "typed create args" "hnsw ip 32 nlist=1 m=8 nbits=8 store=0 hnsw_m=12 efc=40 seed=5 iters=10"
+             (ann/ann-spec-create-args (ann/ann-typed-spec 'hnsw 'ip 32 4 12 5 0)))
+  (print "  [PASS] AnnMetric / AnnKind: exhaustive tokens and typed specs match the sym API")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 2: polymorphic length-indexed vectors
+;; ---------------------------------------------------------------------------
+
+;; activation-apply-n maps lane by lane, keeps the length, and leaves its input untouched.
+(def- test-activation-apply-n! () -> bool !io
+  (let* ((xs (f64v5 (list -2.0 -0.0 0.5 3.0 (num/f64-ninf))))
+         (ys (mp/activation-apply-n 'gelu-tanh xs))
+         (rs (mp/activation-apply-n 'relu xs)))
+    (assert-eq "activation-apply-n length" 5 (len ys))
+    (assert-bits "activation-apply-n lane 0" (mp/gelu-tanh -2.0) (f64-vec-ref ys 0))
+    (assert-bits "activation-apply-n lane 2" (mp/gelu-tanh 0.5) (f64-vec-ref ys 2))
+    (assert-bits "activation-apply-n lane 4 (-inf)" 0.0 (f64-vec-ref ys 4))
+    (assert-bits "activation-apply-n relu lane 3" 3.0 (f64-vec-ref rs 3))
+    (assert-bits "activation-apply-n input unchanged" -2.0 (f64-vec-ref xs 0))
+    (assert-bits "activation-apply-n input -0.0 unchanged" -0.0 (f64-vec-ref xs 1))
+    (print "  [PASS] activation-apply-n: (f64-vec N) -> (f64-vec N), pure, lane-exact")
+    t))
+
+;; ann-dist-n is bit-identical to the offset-based SEQ reference on whole vectors.
+(def- test-ann-dist-n! () -> bool !io
+  (let* ((a (f32v4 (list 0.1 -2.5 3.25 1.0e10)))
+         (b (f32v4 (list 0.3 0.75 -1.5 1.0e10)))
+         (raw-l2 (ann/ann-seq-raw a 0 b 0 4 'l2))
+         (raw-ip (ann/ann-seq-raw a 0 b 0 4 'ip)))
+    (assert-bits "ann-dist-n l2" raw-l2 (ann/ann-dist-n 'l2 a b))
+    (assert-bits "ann-dist-n ip" raw-ip (ann/ann-dist-n 'ip a b))
+    (assert-bits "ann-score-n l2" (ann/ann-raw-score raw-l2 'l2) (ann/ann-score-n 'l2 a b))
+    (assert-bits "ann-score-n ip" (ann/ann-raw-score raw-ip 'ip) (ann/ann-score-n 'ip a b))
+    (assert-bits "ann-dist-n self l2 is zero" 0.0 (ann/ann-dist-n 'l2 a a))
+    (assert-eq "3-lane vectors also typecheck" t (f64= (ann/ann-dist-n 'ip (f32v3 (list 1.0 2.0 3.0)) (f32v3 (list 1.0 1.0 1.0))) 6.0))
+    (print "  [PASS] ann-dist-n / ann-score-n: (f32-vec N) distances bit-exact vs ann-seq-raw")
+    t))
+
+;; Rank-N bounds and flat offsets over (i64-vec N), including the overflow and negative sentinels.
+(def- test-shape-rank! () -> bool !io
+  (let ((dims (i64v3 (list 2 3 4)))
+        (strides (i64v3 (list 12 4 1))))
+    (assert-true "index in bounds" (sr/index-in-bounds-n (i64v3 (list 1 2 3)) dims))
+    (assert-true "index out of bounds" (not (sr/index-in-bounds-n (i64v3 (list 1 3 0)) dims)))
+    (assert-true "negative index rejected" (not (sr/index-in-bounds-n (i64v3 (list 0 -1 0)) dims)))
+    (assert-eq "flat offset" 23 (sr/flat-offset-n (i64v3 (list 1 2 3)) strides))
+    (assert-eq "flat offset origin" 0 (sr/flat-offset-n (i64v3 (list 0 0 0)) strides))
+    (assert-eq "flat offset negative stride" -1 (sr/flat-offset-n (i64v3 (list 1 1 1)) (i64v3 (list 4 -1 1))))
+    (assert-eq "flat offset overflow" -1
+               (sr/flat-offset-n (i64v3 (list 1048576 1048576 0)) (i64v3 (list 1073741824 1073741824 1))))
+    (assert-eq "flat offset zero index times huge stride" 7
+               (sr/flat-offset-n (i64v3 (list 0 7 0)) (i64v3 (list 1152921504606846975 1 1152921504606846975))))
+    (assert-eq "flat offset just past 2^50 - 1" -1
+               (sr/flat-offset-n (i64v3 (list 1 1 0)) (i64v3 (list 1125899906842623 1 0))))
+    (assert-eq "flat offset 2^50 - 1 boundary" 1125899906842623
+               (sr/flat-offset-n (i64v3 (list 1 0 0)) (i64v3 (list 1125899906842623 0 0))))
+    (assert-eq "tile-extent interior" 32 (sr/tile-extent 32 100))
+    (assert-eq "tile-extent ragged tail" 4 (sr/tile-extent 32 4))
+    (assert-eq "tile-extent empty tail" 0 (sr/tile-extent 32 0))
+    (print "  [PASS] shape_rank: index-in-bounds-n / flat-offset-n over (i64-vec N), tile-extent")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: refined aliases and struct field invariants
+;; ---------------------------------------------------------------------------
+
+;; AdamWCfg carries PyTorch defaults and adamw-step-cfg equals the positional adamw-step.
+(def- test-adamw-cfg! () -> bool !io
+  (let* ((cfg (opt/adamw-default-cfg 0.1))
+         (p (ten/tensor-from-f64-list '(2) '(2.0 -1.0)))
+         (g (ten/tensor-from-f64-list '(2) '(3.0 0.5)))
+         (s0 (opt/adamw-init p))
+         (a (opt/adamw-step-cfg p g s0 cfg))
+         (b (opt/adamw-step p g s0 0.1 0.9 0.999 1e-8 0.01)))
+    (assert-true "cfg predicate" (opt/adamwcfg-p cfg))
+    (assert-bits "cfg lr" 0.1 (opt/adamwcfg-lr cfg))
+    (assert-bits "cfg beta1" 0.9 (opt/adamwcfg-beta1 cfg))
+    (assert-bits "cfg beta2" 0.999 (opt/adamwcfg-beta2 cfg))
+    (assert-bits "cfg eps" 1e-8 (opt/adamwcfg-eps cfg))
+    (assert-bits "cfg weight decay" 0.01 (opt/adamwcfg-weight-decay cfg))
+    (assert-eq "adamw-step-cfg params" (ten/tensor-to-list (car b)) (ten/tensor-to-list (car a)))
+    (assert-eq "adamw-step-cfg step" 1 (opt/adamstate-step (cdr a)))
+    (assert-eq "adamw-step-cfg m" (ten/tensor-to-list (opt/adamstate-m (cdr b))) (ten/tensor-to-list (opt/adamstate-m (cdr a))))
+    (assert-eq "adamw-step-cfg v" (ten/tensor-to-list (opt/adamstate-v (cdr b))) (ten/tensor-to-list (opt/adamstate-v (cdr a))))
+    (print "  [PASS] AdamWCfg: refined fields, PyTorch defaults, adamw-step-cfg == adamw-step")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: subprocess compile, rejection, contract, and verification probes
+;; ---------------------------------------------------------------------------
+
+;; Environment for child compiles: ~/.local/bin (lean) and build/ ahead of PATH.
+(def- child-env () -> (list (pair str str)) !exec
+  (let* ((home (sh/getenv-or "HOME" "/tmp"))
+         (cur (sh/getenv-or "PATH" "/usr/bin:/bin")))
+    (list (cons "PATH" (cat (sh/path-join home ".local/bin") ":build:" cur)))))
+
+;; Write src to tmp-dir/name and run build/alien with flags on it from the repo root.
+(def- run-probe ((tmp-dir str) (name str) (src str) (flags (list str))) -> any (!fs !exec)
+  (let ((path (sh/path-join tmp-dir name)))
+    (write-file path src)
+    (sh/exec-in-dir "." (child-env) (append (cons "build/alien" flags) (list "--lib-dir" "lib" "--file" path "--run" "main")) "")))
+
+;; Assert a probe compiles and runs with rc 0 and prints marker.
+(def- expect-run ((tmp-dir str) (label str) (src str) (flags (list str)) (marker str)) -> bool (!io !fs !exec)
+  (let ((r (run-probe tmp-dir "probe_ok.aln" src flags)))
+    (assert-eq (cat label " rc (stderr: " (at r 2) ")") 0 (at r 0))
+    (assert-true (cat label " marker " marker) (strx/contains (at r 1) marker))
+    (print (cat "  [PASS] " label))
+    t))
+
+;; Assert a probe is rejected (non-zero rc) with diagnostic text containing needle.
+(def- expect-reject ((tmp-dir str) (label str) (src str) (flags (list str)) (needle str)) -> bool (!io !fs !exec)
+  (let* ((r (run-probe tmp-dir "probe_bad.aln" src flags))
+         (out (cat (at r 1) (at r 2))))
+    (assert-true (cat label " must fail") (not (fx= (at r 0) 0)))
+    (assert-true (cat label " diagnostic contains '" needle "': " out) (strx/contains out needle))
+    (print (cat "  [PASS] " label " (rejected: " needle ")"))
+    t))
+
+;; Strict-typed, capability-free program over the strict-clean shape_rank and math_pure APIs.
+(def- strict-probe-src () -> str
+  (cat "(import ml.shape_rank :as sr)\n"
+       "(import ml.math_pure :as mp)\n"
+       ";; Three-lane input vector.\n"
+       "(def v3 () -> (f64-vec 3) (f64-vec-from-list (list -1.0 0.0 2.0)))\n"
+       ";; Rank-2 vector.\n"
+       "(def i2 ((a i64) (b i64)) -> (i64-vec 2) (i64-vec-from-list (list a b)))\n"
+       ";; Pick an activation through the exported union.\n"
+       "(def pick ((a mp/Activation) (x f64)) -> f64 (mp/activation-apply a x))\n"
+       ";; Entry point.\n"
+       "(def main () -> str\n"
+       "  (let ((ys (mp/activation-apply-n 'relu (v3))))\n"
+       "    (if (and (f64= (f64-vec-ref ys 2) 2.0) (f64= (pick 'identity 1.5) 1.5)\n"
+       "             (fx= (sr/flat-offset-n (i2 1 2) (i2 10 1)) 12)\n"
+       "             (sr/index-in-bounds-n (i2 1 2) (i2 2 3)))\n"
+       "      \"T12_STRICT_OK\" \"T12_STRICT_BAD\")))\n"))
+
+;; Compile a strict-types --caps none probe at -O1 and -O2.
+(def- test-strict-probe! ((tmp-dir str)) -> bool (!io !fs !exec)
+  (expect-run tmp-dir "strict-types --caps none -O1" (strict-probe-src)
+              (list "-O1" "--strict-types" "--caps" "none") "T12_STRICT_OK")
+  (expect-run tmp-dir "strict-types --caps none -O2" (strict-probe-src)
+              (list "-O2" "--strict-types" "--caps" "none") "T12_STRICT_OK"))
+
+;; Each rejection probe is a whole program that must fail to compile.
+(def- test-static-rejections! ((tmp-dir str)) -> bool (!io !fs !exec)
+  (let ((pre (cat "(import ml.math_pure :as mp)\n(import ml.ann :as ann)\n(import ml.shape_rank :as sr)\n"
+                  "(def f4 () -> (f32-vec 4) (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))\n"
+                  "(def f3 () -> (f32-vec 3) (f32-vec-from-list (list 1.0 2.0 3.0)))\n"))
+        (o1 (list "-O1")))
+    (expect-reject tmp-dir "(f32-vec 4) vs (f32-vec 3) length mismatch"
+                   (cat pre "(def main () -> f64 (ann/ann-dist-n 'l2 (f4) (f3)))\n") o1 "length mismatch")
+    (expect-reject tmp-dir "unindexed f64-vec against (f64-vec N)"
+                   (cat pre "(def h ((v f64-vec)) -> any (mp/activation-apply-n 'relu v))\n(def main () -> any (h (f64-vec-from-list (list 1.0))))\n")
+                   o1 "f64-vec")
+    (expect-reject tmp-dir "(i64-vec 2) vs (i64-vec 3) rank mismatch"
+                   (cat pre "(def a () -> (i64-vec 2) (i64-vec-from-list (list 1 2)))\n"
+                        "(def b () -> (i64-vec 3) (i64-vec-from-list (list 1 2 3)))\n"
+                        "(def main () -> i64 (sr/flat-offset-n (a) (b)))\n") o1 "length mismatch")
+    (expect-reject tmp-dir "non-member activation symbol"
+                   (cat pre "(def main () -> f64 (mp/activation-apply 'gelu-exact 1.0))\n") o1 "gelu-exact")
+    (expect-reject tmp-dir "non-member metric symbol"
+                   (cat pre "(def main () -> str (ann/ann-metric-token 'cosine))\n") o1 "cosine")
+    (expect-reject tmp-dir "sym does not narrow to AnnKind"
+                   (cat pre "(def k ((s sym)) -> str (ann/ann-kind-token s))\n(def main () -> str (k 'flat))\n") o1 "expected")
+    (expect-reject tmp-dir "quoted case key on Activation"
+                   (cat pre "(def g ((a mp/Activation)) -> i64 (case a (('relu) 1) (t 0)))\n(def main () -> i64 (g 'relu))\n")
+                   o1 "relu")
+    (expect-reject tmp-dir "non-exhaustive case on AnnMetric"
+                   (cat pre "(def g ((m ann/AnnMetric)) -> i64 (case m ((l2) 1)))\n(def main () -> i64 (g 'l2))\n")
+                   o1 "ip")))
+
+;; Field and alias refinements fire under --check-contracts and are erased without it.
+(def- test-contract-probes! ((tmp-dir str)) -> bool (!io !fs !exec)
+  (let ((bad-cfg (cat "(import ml.optim :as opt)\n"
+                      "(def main () -> str (if (opt/adamwcfg-p (opt/make-adamwcfg 0.1 1.0 0.999 1e-8 0.0)) \"CFG_BUILT\" \"NO\"))\n"))
+        (nan-cfg (cat "(import ml.optim :as opt)\n(import ml.num :as num)\n"
+                      "(def main () -> str (if (opt/adamwcfg-p (opt/make-adamwcfg (num/f64-nan) 0.9 0.999 1e-8 0.0)) \"CFG_BUILT\" \"NO\"))\n"))
+        (good-cfg (cat "(import ml.optim :as opt)\n"
+                       "(def main () -> str (if (fx= (opt/adamstate-step (cdr (opt/adamw-step-cfg nil nil (opt/adamw-init nil) "
+                       "(opt/adamw-default-cfg 0.001)))) 1) \"CFG_OK\" \"NO\"))\n"))
+        (bad-dim (cat "(import ml.ann :as ann)\n"
+                      "(def main () -> str (if (ann/annspec-p (ann/ann-typed-spec 'flat 'l2 0 1 8 1 1)) \"SPEC_BUILT\" \"NO\"))\n"))
+        (bad-tile (cat "(import ml.shape_rank :as sr)\n"
+                       "(def main () -> str (if (fx= (sr/tile-extent 0 5) 0) \"TILE_RAN\" \"NO\"))\n"))
+        (cc1 (list "-O1" "--check-contracts"))
+        (cc2 (list "-O2" "--check-contracts")))
+    (expect-run tmp-dir "AdamWCfg beta1 = 1.0 erased without --check-contracts" bad-cfg (list "-O1") "CFG_BUILT")
+    (expect-reject tmp-dir "AdamWCfg beta1 = 1.0 under --check-contracts" bad-cfg cc1
+                   "Contract violation: requires in ml.optim/make-adamwcfg")
+    (expect-reject tmp-dir "AdamWCfg lr = NaN under --check-contracts" nan-cfg cc2
+                   "Contract violation: requires in ml.optim/make-adamwcfg")
+    (expect-run tmp-dir "valid AdamWCfg step under --check-contracts" good-cfg cc2 "CFG_OK")
+    (expect-reject tmp-dir "AnnDim d = 0 under --check-contracts" bad-dim cc2
+                   "Contract violation: requires in ml.ann/ann-typed-spec")
+    (expect-run tmp-dir "PosDim tile = 0 erased without --check-contracts" bad-tile (list "-O2") "TILE_RAN")
+    (expect-reject tmp-dir "PosDim tile = 0 under --check-contracts" bad-tile cc1
+                   "Contract violation: requires in ml.shape_rank/tile-extent")))
+
+;; Decode the last JSON line of a verifier's stdout.
+(def- last-json ((name str) (out str)) -> any
+  (let* ((lines (reverse (strx/split-lines (strx/trim out))))
+         (res (sjson/decode (if (null lines) "" (car lines)))))
+    (if (and (pairp res) (eq (car res) 'ok))
+      (cdr res)
+      (error (cat name ": undecodable verifier JSON: " out)))))
+
+;; shape_rank.aln passes the CLI verifiers (which prune contract-free wrappers) and the direct whole-module
+;; alien-verify / alien-lean + Lean kernel runs, which also check the exported (i64-vec N) wrappers' calls.
+(def- test-verify-shape! () -> bool (!io !fs-ro !exec)
+  (let* ((path "lib/ml/shape_rank.aln")
+         (rn (sh/exec-in-dir "." (child-env) (list "build/alien" "--lib-dir" "lib" "--verify-native" "--file" path "--json") ""))
+         (jn (last-json "verify-native" (at rn 1)))
+         (cn (get jn "contracts"))
+         (rd (sh/exec-in-dir "." (child-env) (list "build/alien-verify" "--file" path "--json") ""))
+         (jd (last-json "alien-verify" (at rd 1)))
+         (lean (sh/find-lean)))
+    (assert-eq (cat "shape_rank.aln --verify-native rc: " (at rn 2)) 0 (at rn 0))
+    (assert-true "verify-native ok" (sjson/json-true-p (get jn "ok")))
+    (assert-eq "verify-native caps" "none" (get jn "caps"))
+    (assert-eq "verify-native checks all three rank-N contracts" 3 cn)
+    (assert-eq (cat "direct alien-verify rc: " (at rd 2)) 0 (at rd 0))
+    (assert-true "direct alien-verify ok" (sjson/json-true-p (get jd "ok")))
+    (assert-eq "direct alien-verify covers all five definitions" 5 (get jd "defuns"))
+    (print (cat "  [PASS] shape_rank.aln --verify-native (" (str cn) " contracts) + direct alien-verify ("
+                (str (get jd "defuns")) " defuns, " (str (get jd "vcs")) " VCs)"))
+    (if (null lean)
+      (progn (print "  [SKIP] shape_rank.aln Lean 4 --verify and kernel check: lean not found") t)
+      (let* ((rl (sh/exec-in-dir "." (child-env) (list "build/alien" "--lib-dir" "lib" "--verify" "--file" path "--json") ""))
+             (jl (last-json "verify" (at rl 1)))
+             (rx (sh/exec-cmd (list "build/alien-lean" "--file" path) ""))
+             (rk (sh/exec-cmd (list lean "--stdin" "-j1" "-DwarningAsError=true") (at rx 1))))
+        (assert-eq (cat "shape_rank.aln --verify rc: " (at rl 2)) 0 (at rl 0))
+        (assert-eq "Lean sorry" 0 (get jl "sorry"))
+        (assert-eq "native contracts == Lean theorems" cn (get jl "theorems"))
+        (assert-eq (cat "direct alien-lean extraction rc: " (at rx 2)) 0 (at rx 0))
+        (assert-true "extraction includes the flat-offset-n wrapper" (strx/contains (at rx 1) "flat_offset_n"))
+        (assert-eq (cat "whole-module Lean kernel: " (at rk 1) (at rk 2)) 0 (at rk 0))
+        (assert-true "whole-module Lean has no sorryAx" (not (strx/contains (at rk 1) "sorryAx")))
+        (print (cat "  [PASS] shape_rank.aln Lean 4 --verify (" (str (get jl "theorems"))
+                    " theorems, 0 sorry) + whole-module kernel check"))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Run every section; prints T12_ML_TYPES_ALL_PASSED on success.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (print "=== Wave-T12 ML types: singleton unions, (vec T N), refined aliases ===")
+  (let ((tmp-dir (sh/mktemp-dir "t12_ml_types")))
+    (assert-true "mktemp-dir succeeded" (stringp tmp-dir))
+    (let ((res (xa-try
+                 (lambda ()
+                   (test-activation-dispatch!)
+                   (test-ann-unions!)
+                   (test-activation-apply-n!)
+                   (test-ann-dist-n!)
+                   (test-shape-rank!)
+                   (test-adamw-cfg!)
+                   (test-strict-probe! tmp-dir)
+                   (test-static-rejections! tmp-dir)
+                   (test-contract-probes! tmp-dir)
+                   (test-verify-shape!)
+                   t))))
+      (sh/rm-rf tmp-dir)
+      (if (eq (at res 0) 'ok)
+        (progn
+          (print "T12_ML_TYPES_ALL_PASSED")
+          0)
+        (error (str (at res 1)))))))

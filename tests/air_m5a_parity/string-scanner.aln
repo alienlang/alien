@@ -1,0 +1,32 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: string-scanner
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: byte-level string scanner loop (char-code-at scanning to delimiter or backslash 92, escape skipping, tokenizing).
+
+;; Scan s from idx up to n stopping at byte term or backslash (92).
+(def- scan-run (s idx n term)
+  (if (>= idx n)
+    idx
+    (let ((cc (char-code-at s idx)))
+      (if (or (equal cc term) (equal cc 92))
+        idx
+        (scan-run s (+ idx 1) n term)))))
+
+;; Scan a double-quoted string with backslash escapes starting at idx.
+(def- scan-quoted (s idx n acc)
+  (let ((stop (scan-run s idx n 34)))
+    (if (>= stop n)
+      (list "unterminated" acc stop)
+      (let ((cc (char-code-at s stop)))
+        (if (equal cc 92)
+          (if (< (+ stop 1) n)
+            (scan-quoted s (+ stop 2) n (cat acc (substring s idx stop) (substring s (+ stop 1) (+ stop 2))))
+            (list "dangling-esc" acc stop))
+          (list "ok" (cat acc (substring s idx stop)) (+ stop 1)))))))
+
+(let ((s1 "hello\\\"world\\\\end\"tail")
+      (s2 "plain\"rest")
+      (s3 "no-close\\n"))
+  (print (scan-run s1 0 (len s1) 34) (scan-run s2 0 (len s2) 34) (scan-run s3 0 (len s3) 34))
+  (print (scan-quoted s1 0 (len s1) ""))
+  (print (scan-quoted s2 0 (len s2) ""))
+  (print (scan-quoted s3 0 (len s3) "")))

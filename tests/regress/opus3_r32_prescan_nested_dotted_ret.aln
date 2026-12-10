@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A dotted pair nested inside a return type reaches the type error instead of crashing alien-eval's def prescan.
+(def f () -> (list (i64 . 1)) nil)
+(def main () (f))

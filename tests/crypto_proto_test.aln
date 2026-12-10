@@ -1,0 +1,715 @@
+;;; tests/crypto_proto_test.aln -- Pure standards-vector regression suite for
+;;; lib/bech32.aln, lib/argon2.aln, lib/noise.aln, and lib/age.aln
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
+;;; Verifies BIP-173/BIP-350 official valid and invalid vectors, RFC 7693 BLAKE2b, RFC 9106
+;;; Sections 5.1-5.3 Argon2d/2i/2id + multi-address-block + pmap-vec parallel lanes + PHC format,
+;;; official Noise Protocol rev 34 XX/IK/NK (SHA256 & BLAKE2b) handshake + bidirectional transport
+;;; + Rekey + nonce exhaustion + low-order DH + 65,535-byte cap, and C2SP age v1 X25519
+;;; single/multi-recipient + STREAM edge cases and hostile attacks.
+
+(import result :as res)
+(import crypto :as c)
+(import bech32 :as b32)
+(import argon2 :as a2)
+(import noise :as ns)
+(import age :as age)
+
+;; ---------------------------------------------------------------------------
+;; Test tally and pure helpers
+;; ---------------------------------------------------------------------------
+
+;; Checks executed so far, failure descriptions (newest first), and digest material.
+(struct Tally (n i64) (fails (list str)) (dig (list str)))
+
+;; Record one assertion into tally tl.
+(def- rec ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl))) (tally-dig tl)))
+
+;; Assert exact string equality and fold value into the cross-mode parity digest.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (let ((ok (equal want got)))
+    (make-tally (fx+ (tally-n tl) 1)
+      (if ok (tally-fails tl) (cons (cat label ": want " (format-sexp want) " got " (format-sexp got)) (tally-fails tl)))
+      (cons got (tally-dig tl)))))
+
+;; Assert boolean predicate ok holds.
+(def- ckb ((label str) (ok bool) (tl Tally)) -> Tally
+  (rec ok label tl))
+
+;; Decode hex fixture string; raises only if the test source itself has invalid hex.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "invalid hex fixture: " e)))))
+
+;; Unwrap a string Result as hex, or "ERR:<msg>".
+(def- ok-hex ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) (c/hex-encode v)) ((res/Err e) (cat "ERR:" e))))
+
+;; Unwrap a string Result, or "ERR:<msg>".
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (cat "ERR:" e))))
+
+;; Assert a Result is Err whose message contains needle.
+(def- (ckerr a) ((label str) (needle str) (r (res/Result a str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _v) (rec nil (cat label ": expected Err(" needle ") got Ok") tl))
+    ((res/Err e)
+     (rec (fx>= (string-find e needle 0) 0)
+       (cat label ": expected Err(" needle ") got Err(" e ")") tl))))
+
+;; Build a byte string repeating byte b n times.
+(def- rep-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Return n repetitions of byte b.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-byte-loop b n (strbuf-new n)))
+
+;; Build bytes [0..n-1] mod 256.
+(def- iota-bytes-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (iota-bytes-loop (fx+ i 1) n (strbuf-push-byte! sb (fxand i 255)))))
+
+;; Return a string of bytes 0, 1, ..., n-1 mod 256.
+(def- iota-bytes ((n i64)) -> str
+  (iota-bytes-loop 0 n (strbuf-new n)))
+
+;; Flip byte mask at offset pos in s.
+(def- flip-byte ((s str) (pos i64) (mask i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s))))
+
+;; ---------------------------------------------------------------------------
+;; 1. BIP-173 (Bech32) & BIP-350 (Bech32m) Official Test Vectors
+;; ---------------------------------------------------------------------------
+
+;; Verify one valid Bech32 vector decodes, re-encodes identically (lowercased), and is rejected by Bech32m.
+(def- ck-b32-valid ((s str) (tl Tally)) -> Tally
+  (match (b32/bech32-decode s)
+    ((res/Err e) (rec nil (cat "bip173 valid failed on " s ": " e) tl))
+    ((res/Ok dec)
+     (let* ((re (ok-str (b32/bech32-encode (b32/bech32decoded-hrp dec) (b32/bech32decoded-data dec))))
+            (want-lo (bytes-ascii-downcase s)))
+       (->> tl
+         (ck (cat "bip173 roundtrip " s) want-lo re)
+         (ckb (cat "bip173 tag " s) (eq (b32/bech32decoded-encoding dec) 'bech32))
+         (ckerr (cat "bip173 rejected by bech32m " s) "mismatch" (b32/bech32m-decode s)))))))
+
+;; Verify one valid Bech32m vector decodes, re-encodes identically (lowercased), and is rejected by Bech32.
+(def- ck-b32m-valid ((s str) (tl Tally)) -> Tally
+  (match (b32/bech32m-decode s)
+    ((res/Err e) (rec nil (cat "bip350 valid failed on " s ": " e) tl))
+    ((res/Ok dec)
+     (let* ((re (ok-str (b32/bech32m-encode (b32/bech32decoded-hrp dec) (b32/bech32decoded-data dec))))
+            (want-lo (bytes-ascii-downcase s)))
+       (->> tl
+         (ck (cat "bip350 roundtrip " s) want-lo re)
+         (ckb (cat "bip350 tag " s) (eq (b32/bech32decoded-encoding dec) 'bech32m))
+         (ckerr (cat "bip350 rejected by bech32 " s) "mismatch" (b32/bech32-decode s)))))))
+
+;; Verify BIP-173 and BIP-350 official valid and invalid vectors plus convert-bits strict padding rules.
+(def- t-bech32 ((tl Tally)) -> Tally
+  (let* ((d32 (iota-bytes 32))
+         (enc32 (ok-str (b32/bech32-encode-bytes "age" d32)))
+         (enc32-up (ok-str (b32/bech32-encode-bytes-upper "AGE-SECRET-KEY-" d32)))
+         (dec32 (match (b32/bech32-decode-bytes enc32) ((res/Ok d) (b32/bech32decoded-data d)) ((res/Err e) e)))
+         (dec32-up (match (b32/bech32-decode-bytes enc32-up) ((res/Ok d) (b32/bech32decoded-data d)) ((res/Err e) e))))
+    (->> tl
+      ;; BIP-173 valid vectors
+      (ck-b32-valid "A12UEL5L")
+      (ck-b32-valid "a12uel5l")
+      (ck-b32-valid "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs")
+      (ck-b32-valid "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw")
+      (ck-b32-valid "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j")
+      (ck-b32-valid "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w")
+      (ck-b32-valid "?1ezyfcl")
+      ;; BIP-350 Bech32m valid vectors
+      (ck-b32m-valid "A1LQFN3A")
+      (ck-b32m-valid "a1lqfn3a")
+      (ck-b32m-valid "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6")
+      (ck-b32m-valid "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx")
+      (ck-b32m-valid "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8")
+      (ck-b32m-valid "split1checkupstagehandshakeupstreamerranterredcaperredlc445v")
+      (ck-b32m-valid "?1v759aa")
+      ;; Official invalid vectors (char range, length > 90, mixed case, bad separator, bad data, bad checksum)
+      (ckerr "bip173 inv 0x20" "outside ASCII" (b32/bech32-decode (cat (bytes-byte 32) "1nwldj5")))
+      (ckerr "bip173 inv 0x7f" "outside ASCII" (b32/bech32-decode (cat (bytes-byte 127) "1axkwrx")))
+      (ckerr "bip173 inv 0x80" "outside ASCII" (b32/bech32-decode (cat (bytes-byte 128) "1eym55h")))
+      (ckerr "bip173 inv 91 chars" "max-len"
+        (b32/bech32-decode "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx"))
+      (ckerr "bech32 HRP cap holds with a relaxed total length" "hrp exceeds 83"
+        (b32/bech32-decode-limit "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx" 91))
+      (ckerr "bech32m encoder HRP cap holds with a relaxed total length" "hrp exceeds 83"
+        (b32/bech32m-encode-limit (rep-byte 97 84) "" 100))
+      (ckerr "bip173 inv no sep" "missing or empty hrp" (b32/bech32-decode "pzry9x0s0muk"))
+      (ckerr "bip173 inv empty hrp" "missing or empty hrp" (b32/bech32-decode "1pzry9x0s0muk"))
+      (ckerr "bip173 inv bad char b" "invalid data" (b32/bech32-decode "x1b4n0q5v"))
+      (ckerr "bip173 inv short chk" "too short" (b32/bech32-decode "li1dgmt3"))
+      (ckerr "bip173 inv 0xff" "outside ASCII" (b32/bech32-decode (cat "de1lg7wt" (bytes-byte 255))))
+      (ckerr "bip173 inv bad chk" "invalid checksum" (b32/bech32-decode "A1G7SGD8"))
+      (ckerr "bip173 inv empty hrp 10a06t8" "too short" (b32/bech32-decode "10a06t8"))
+      (ckerr "bip173 inv empty hrp 1qzzfhee" "missing or empty hrp" (b32/bech32-decode "1qzzfhee"))
+      (ckerr "bip173 inv mixed case" "mixed case" (b32/bech32-decode "A12UEL5l"))
+      (ckerr "bip173 inv mixed hrp" "mixed case" (b32/bech32-encode "Age" ""))
+      (ckerr "bip350 inv bad chk" "invalid checksum" (b32/bech32m-decode "A1G7SGD8"))
+      ;; 8-bit <-> 5-bit convert-bits round-trips & strict padding rejections
+      (ck "bech32 32B roundtrip" (c/hex-encode d32) (c/hex-encode dec32))
+      (ck "bech32 upper 32B roundtrip" (c/hex-encode d32) (c/hex-encode dec32-up))
+      (ckb "bech32 age1 prefix" (string-eq-at enc32 0 "age1"))
+      (ckb "bech32 AGE-SECRET-KEY-1 prefix" (string-eq-at enc32-up 0 "AGE-SECRET-KEY-1"))
+      (ckerr "convert-bits nonzero pad" "non-zero padding" (b32/bech32-convert-bits (cat (bytes-byte 31) (bytes-byte 1)) 5 8 nil))
+      (ckerr "convert-bits excess zero pad 1x5" "excess zero" (b32/bech32-convert-bits (bytes-byte 0) 5 8 nil))
+      (ckerr "convert-bits excess zero pad 3x5" "excess zero" (b32/bech32-convert-bits (rep-byte 0 3) 5 8 nil))
+      (ckerr "convert-bits out of range" "exceeds frombits" (b32/bech32-convert-bits (bytes-byte 32) 5 8 nil))
+      (ckerr "convert-bits bad width" "bit width" (b32/bech32-convert-bits "a" 0 8 t)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. RFC 7693 BLAKE2b & RFC 9106 Argon2d / Argon2i / Argon2id + PHC
+;; ---------------------------------------------------------------------------
+
+;; Verify RFC 7693 BLAKE2b unkeyed, keyed, and variable-length digests plus bounds rejections.
+(def- t-blake2b ((tl Tally)) -> Tally
+  (->> tl
+    (ck "blake2b-512 empty"
+      "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+      (c/hex-encode (a2/blake2b-512 "")))
+    (ck "blake2b-512 abc"
+      "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+      (c/hex-encode (a2/blake2b-512 "abc")))
+    (ck "blake2b-256 abc"
+      "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+      (ok-hex (a2/blake2b "abc" 32)))
+    (ck "blake2b keyed 32B"
+      "e284e5ae9e9ee34777499c886c42fce0466a813b7e278dc806db57bcfe2255f1"
+      (ok-hex (a2/blake2b-keyed (iota-bytes 32) "hello world" 32)))
+    (ck "blake2b keyed empty msg"
+      "f6159d30772dc867ac7e98aff4ad71bc"
+      (ok-hex (a2/blake2b-keyed "secret-key" "" 16)))
+    ;; OpenSSL 3.5.9 BLAKE2b-512: before, at, and after the final-block boundary.
+    (ck "blake2b-512 127B"
+      "b6292669ccd38d5f01caae96ba272c76a879a45743afa0725d83b9ebb26665b731f1848c52f11972b6644f554c064fa90780dbbbf3a89d4fc31f67df3e5857ef"
+      (c/hex-encode (a2/blake2b-512 (iota-bytes 127))))
+    (ck "blake2b-512 128B"
+      "2319e3789c47e2daa5fe807f61bec2a1a6537fa03f19ff32e87eecbfd64b7e0e8ccff439ac333b040f19b0c4ddd11a61e24ac1fe0f10a039806c5dcc0da3d115"
+      (c/hex-encode (a2/blake2b-512 (iota-bytes 128))))
+    (ck "blake2b-512 129B"
+      "f59711d44a031d5f97a9413c065d1e614c417ede998590325f49bad2fd444d3e4418be19aec4e11449ac1a57207898bc57d76a1bcf3566292c20c683a5c4648f"
+      (c/hex-encode (a2/blake2b-512 (iota-bytes 129))))
+    (ck "blake2b-512 256B"
+      "1ecc896f34d3f9cac484c73f75f6a5fb58ee6784be41b35f46067b9c65c63a6794d3d744112c653f73dd7deb6666204c5a9bfa5b46081fc10fdbe7884fa5cbf8"
+      (c/hex-encode (a2/blake2b-512 (iota-bytes 256))))
+    (ckerr "blake2b out-len 0" "1..64" (a2/blake2b "a" 0))
+    (ckerr "blake2b out-len 65" "1..64" (a2/blake2b "a" 65))
+    (ckerr "blake2b key 65B" "exceeds 64" (a2/blake2b-keyed (rep-byte 1 65) "a" 32))))
+
+;; Verify RFC 9106 Sections 5.1-5.3, OpenSSL edge vectors, pmap-vec parallel lanes, and PHC encode/parse/verify.
+(def- t-argon2 ((tl Tally)) -> Tally
+  (let* ((p32 (rep-byte 1 32))
+         (s16 (rep-byte 2 16))
+         (k8 (rep-byte 3 8))
+         (x12 (rep-byte 4 12))
+         (lim (a2/argon2-default-limits))
+         (phc-params (a2/argon2-params 'argon2id 64 2 2 32))
+         (phc-str (ok-str (a2/argon2-hash-phc phc-params "hunter2" "0123456789abcdef" lim)))
+         (ver-ok (match (a2/argon2-verify "hunter2" phc-str) ((res/Ok b) b) ((res/Err _e) nil)))
+         (ver-bad (match (a2/argon2-verify "hunter3" phc-str) ((res/Ok b) (not b)) ((res/Err _e) nil))))
+    (->> tl
+      ;; Official RFC 9106 Sections 5.1, 5.2, 5.3
+      (ck "rfc9106 5.1 argon2d"
+        "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"
+        (ok-hex (a2/argon2-hash-raw (a2/argon2-params 'argon2d 32 3 4 32) p32 s16 k8 x12 lim)))
+      (ck "rfc9106 5.2 argon2i"
+        "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"
+        (ok-hex (a2/argon2-hash-raw (a2/argon2-params 'argon2i 32 3 4 32) p32 s16 k8 x12 lim)))
+      (ck "rfc9106 5.3 argon2id"
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+        (ok-hex (a2/argon2-hash-raw (a2/argon2-params 'argon2id 32 3 4 32) p32 s16 k8 x12 lim)))
+      ;; OpenSSL Node v24.19.0 cross-checked edge vectors (T=4/64/65/96, SL=130 multi-addr, non-4p m, pmap-vec p=4 sl=64)
+      (ck "argon2id min m=8 t=1 p=1 T=4" "d5943821" (ok-hex (a2/argon2id "" "12345678" 8 1 1 4)))
+      (ck "argon2id T=64"
+        "b6f73e5507476432cfe6dc9a366a1ccc4ecbb3353c5b0a3833e61a5b0fcb0647af44500fe19ab91b8c192b42a7fb22e838b9ffa7af1cb5249ae1a05c57dac9a5"
+        (ok-hex (a2/argon2id "pw" "saltsalt" 16 2 1 64)))
+      (ck "argon2id T=65 H' multi-block"
+        "c4950700e4a0160df49a65cbf3732f933f10a067cc1e94d14d352ded226210dab3baa5c6e502bf39269809d74438c3af221d9d9e4212177447a163bedfbb5f79aa"
+        (ok-hex (a2/argon2id "pw" "saltsalt" 16 2 1 65)))
+      (ck "argon2id T=96 H' exact 64 tail"
+        "ccadb245fc2facf88e45147e45050184e2e32288d2c6bf4923644c286eaacbfde0323ccddff649b890e5036dc638d945fa4287029da5f0fe934d4402be455757b8f37d5226107e5cd3d68ce1d31edb08e70b37fb17dda0317ad6b8ad9a752af0"
+        (ok-hex (a2/argon2id "pw" "saltsalt" 16 2 1 96)))
+      (ck "argon2i SL=130 multi-addr-block"
+        "bab6b008ae82de124f07fcca76af21d9b7f71540cb4cca0ed285c3cdb16a7a1e"
+        (ok-hex (a2/argon2i "multi-addr-block" "0123456789abcdef" 520 1 1 32)))
+      (ck "argon2id SL=130 p=2 multi-addr-block"
+        "319a4583802c7b9159d40ebd95aa19d913615bdf15c6af460b34a634834344db"
+        (ok-hex (a2/argon2id "multi-addr-block" "0123456789abcdef" 1040 2 2 32)))
+      (ck "argon2d non-4p aligned m=35 p=3"
+        "29a691b9ac44609383093dcb5fd884c0b39a5e2509ee1aa68340ef1c316d3a52"
+        (ok-hex (a2/argon2d "non-aligned" "abcdefgh" 35 2 3 32)))
+      (ck "argon2id pmap-vec p=4 m=1024 t=1"
+        "8c15366b81af9fd9e20b9600f66377956f48a1f6e869f1c901ee0d979f98ec90"
+        (ok-hex (a2/argon2id "parallel-lane-test" "0123456789abcdef" 1024 1 4 32)))
+      (ck "argon2id pmap-vec p=4 m=1024 t=2"
+        "cc317cb68bbda4478acc7a12553ee3f5d3e2215b241e41cf4086213340adbb7d"
+        (ok-hex (a2/argon2id "parallel-lane-test" "0123456789abcdef" 1024 2 4 32)))
+      ;; PHC format round-trip, constant-time verify, and hostile bombs
+      (ckb "argon2 phc prefix" (string-eq-at phc-str 0 "$argon2id$v=19$m=64,t=2,p=2$"))
+      (ckb "argon2 verify correct" ver-ok)
+      (ckb "argon2 verify wrong password" ver-bad)
+      (ckerr "argon2 bomb huge m" "exceeds limit"
+        (a2/argon2-verify "pw" "$argon2id$v=19$m=999999999,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+      (ckerr "argon2 bomb huge t" "exceeds limit"
+        (a2/argon2-verify "pw" "$argon2id$v=19$m=64,t=999999,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+      (ckerr "argon2 bomb huge p" "exceeds limit"
+        (a2/argon2-verify "pw" "$argon2id$v=19$m=64,t=1,p=99999$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+      (ckerr "argon2 bad version" "v=19"
+        (a2/argon2-phc-parse "$argon2id$v=16$m=64,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+      (ckerr "argon2 padded b64" "invalid base64"
+        (a2/argon2-phc-parse "$argon2id$v=19$m=64,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+      (ckerr "argon2 m < 8*p" "below 8"
+        (a2/argon2-phc-parse "$argon2id$v=19$m=16,t=1,p=4$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+      (ckerr "argon2 leading zero" "leading zero"
+        (a2/argon2-phc-parse "$argon2id$v=19$m=064,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")))))
+
+;; Check four-lane phase changes, unrounded H0 costs, multiple address blocks, and PHC work bounds.
+(def- t-argon2-audit ((tl Tally)) -> Tally
+  (let ((tag (rep-byte 0 32))
+        (suffix "$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    (->> tl
+      ;; OpenSSL 3.5.9 EVP_KDF, lanes=4, threads=1, memcost=2065, iter=3.
+      (ck "argon2d OpenSSL four lanes" "fb6d6ceae4b4cd877940a808fe8bb468145125be320eb49eea7430f58e6d7ff9"
+        (ok-hex (a2/argon2d "password" "somesalt" 2065 3 4 32)))
+      (ck "argon2i OpenSSL four lanes" "baaf4a8bc388053de1a477e2c920f3b8b0f2181f066d7b3d8c2f33206bc5245b"
+        (ok-hex (a2/argon2i "password" "somesalt" 2065 3 4 32)))
+      (ck "argon2id OpenSSL four lanes" "f027a3ecb172154baa83c262253be8f3c0a6b8dec26be219548433442b5de3c4"
+        (ok-hex (a2/argon2id "password" "somesalt" 2065 3 4 32)))
+      (ckerr "argon2 combined raw work cap" "work limit" (a2/argon2id "pw" "somesalt" 131072 9 4 32))
+      (ckerr "argon2 combined PHC work cap" "work limit"
+        (a2/argon2-phc-parse (cat "$argon2id$v=19$m=131072,t=9,p=4" suffix)))
+      (ckerr "argon2 PHC single-digit pass over budget" "exceeds limit"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=2,p=1" suffix) (a2/argon2-limits 64 1 1 32 256)))
+      (ckerr "argon2 PHC encode rejects overflowing minimum-memory calculation" "lanes out of RFC range"
+        (a2/argon2-phc-encode (a2/argon2-params 'argon2id 8 1 288230376151711744 32) "somesalt" tag))
+      (ckerr "argon2 zero pass budget forbids hashing" "passes out of range"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2id 8 1 1 32) "pw" "somesalt" "" "" (a2/argon2-limits 8 0 1 32 64)))
+      (ckerr "argon2 PHC encode rejects inconsistent tag length" "hash length"
+        (a2/argon2-phc-encode (a2/argon2-params 'argon2id 8 1 1 16) "somesalt" tag))
+      (ckerr "argon2 PHC hash will not emit output its configured reader rejects" "PHC output exceeds max-input-bytes"
+        (a2/argon2-hash-phc (a2/argon2-params 'argon2id 8 1 1 32) "pw" "somesalt" (a2/argon2-limits 8 1 1 32 64))))))
+
+;; Pin independent-oracle vectors for keyed BLAKE2b block seams, HMAC-BLAKE2b long keys, Bech32 HRP edge bytes,
+;; and pmap-vec Argon2 lane counts other than 2 and 4 (hashlib and OpenSSL 3.5.9 EVP_KDF, threads=1).
+(def- t-proto-oracle-audit ((tl Tally)) -> Tally
+  (->> tl
+    (ck "blake2b 64B key + 128B msg (key block then one final block)"
+      "e56b0cdcb224cd0688985cec92386a855762f40a0d2ffb3dc74f3bbc3c72e01b2742a5137e6fa12f757d1db173ff2bec32251ee7ebbdacd19cee8fb4c0ccad6e"
+      (ok-hex (a2/blake2b-keyed (rep-byte 7 64) (iota-bytes 128) 64)))
+    (ck "blake2b 1B key, empty msg, 1B digest" "ea" (ok-hex (a2/blake2b-keyed (bytes-byte 1) "" 1)))
+    (ck "hmac-blake2b 128B key (block-sized, not hashed)"
+      "620c441854d83362857ab6a6004614e975806297112f463ec1163a462496b4f7407c095359f879021e93410e3a6490cde4743798ff334dd7e804901265771de2"
+      (c/hex-encode (a2/blake2b-hmac (rep-byte 5 128) "noise")))
+    (ck "hmac-blake2b 129B key (hashed to 64B first)"
+      "fc6750436e86078c1a412d4e94a05c020b38abdeb7b5dd1c48b2ee315355f6cab7507953fa7d89baa11c6a53123237b55b1ef17960f78f1bf8efc75fe6bda142"
+      (c/hex-encode (a2/blake2b-hmac (rep-byte 5 129) "noise")))
+    (ck-b32-valid "!~1ql8lfdm4u")
+    (ck-b32m-valid "!~1ql824ahs7")
+    (ck "argon2d pmap-vec p=3 m=771 t=1" "9dcb30a46a3a8c38a2030e69122c19b33b8a0a0cf8b5fa6250a43150e17d3305"
+      (ok-hex (a2/argon2d "lanes-3" "saltsalt03" 771 1 3 32)))
+    (ck "argon2i pmap-vec p=5 m=1283 t=3" "b985650800e3cb0b8a99d988f493920cdb7cf0e5fb8f15b902ca570687426abd"
+      (ok-hex (a2/argon2i "lanes-5" "saltsalt05" 1283 3 5 32)))
+    (ck "argon2id pmap-vec p=5 m=1280 t=3" "606cd5dfe35e6133b998e6a12bfa6f0414b8b0030ca90e299a32681c90fc80a8"
+      (ok-hex (a2/argon2id "lanes-5" "saltsalt05" 1280 3 5 32)))
+    (ck "argon2id pmap-vec p=8 m=2048 t=3" "b06b88d9679458093ac5ec82fa9ac4d1740fdcfd711ada48d2398cd5f5e56025"
+      (ok-hex (a2/argon2id "lanes-8" "saltsalt08" 2048 3 8 32)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Noise Protocol Framework rev 34 (XX, IK, NK x SHA256 & BLAKE2b)
+;; ---------------------------------------------------------------------------
+
+;; Unwrap a Result or abort with a descriptive test failure.
+(def- (unwrap-ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected Err: " e)))))
+
+;; Run a complete XX handshake + 2 transport messages and compare all wire hexes + handshake hash.
+(def- check-noise-xx ((proto str) (want-h str) (want-m0 str) (want-m1 str) (want-m2 str)
+                      (want-t0 str) (want-t1 str) (tl Tally)) -> Tally
+  (let* ((pro (hx "4a6f686e2047616c74"))
+         (is (unwrap-ok (ns/noise-keypair-from-priv (hx "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"))))
+         (ie (hx "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a"))
+         (rs (unwrap-ok (ns/noise-keypair-from-priv (hx "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"))))
+         (re (hx "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b"))
+         (p0 (hx "4c756477696720766f6e204d69736573"))
+         (p1 (hx "4d757272617920526f746862617264"))
+         (p2 (hx "462e20412e20486179656b"))
+         (p3 (hx "4361726c204d656e676572"))
+         (p4 (hx "4a65616e2d426170746973746520536179"))
+         (hi0 (unwrap-ok (ns/noise-handshake-init proto t pro is nil)))
+         (hr0 (unwrap-ok (ns/noise-handshake-init proto nil pro rs nil)))
+         (w0 (unwrap-ok (ns/noise-write-message hi0 p0 ie)))
+         (r0 (unwrap-ok (ns/noise-read-message hr0 (ns/handshakewriteresult-message w0))))
+         (w1 (unwrap-ok (ns/noise-write-message (ns/handshakereadresult-state r0) p1 re)))
+         (r1 (unwrap-ok (ns/noise-read-message (ns/handshakewriteresult-state w0) (ns/handshakewriteresult-message w1))))
+         (w2 (unwrap-ok (ns/noise-write-message (ns/handshakereadresult-state r1) p2 nil)))
+         (r2 (unwrap-ok (ns/noise-read-message (ns/handshakewriteresult-state w1) (ns/handshakewriteresult-message w2))))
+         (ti (ns/handshakewriteresult-transport w2))
+         (tr (ns/handshakereadresult-transport r2)))
+    (if (or (null ti) (null tr))
+      (rec nil (cat proto ": missing transport state") tl)
+      (let* ((tw0 (unwrap-ok (ns/noise-encrypt-transport tr p3)))
+             (td0 (unwrap-ok (ns/noise-decrypt-transport ti (ns/transportstepresult-data tw0))))
+             (tw1 (unwrap-ok (ns/noise-encrypt-transport (ns/transportstepresult-state td0) p4)))
+             (td1 (unwrap-ok (ns/noise-decrypt-transport (ns/transportstepresult-state tw0) (ns/transportstepresult-data tw1))))
+             (ti-rk (unwrap-ok (ns/noise-rekey-send (ns/transportstepresult-state tw1))))
+             (tr-rk (unwrap-ok (ns/noise-rekey-recv (ns/transportstepresult-state td1))))
+             (rk-enc (unwrap-ok (ns/noise-encrypt-transport ti-rk "after-rekey")))
+             (rk-dec (unwrap-ok (ns/noise-decrypt-transport tr-rk (ns/transportstepresult-data rk-enc)))))
+        (->> tl
+          (ck (cat proto " msg0") want-m0 (c/hex-encode (ns/handshakewriteresult-message w0)))
+          (ck (cat proto " msg1") want-m1 (c/hex-encode (ns/handshakewriteresult-message w1)))
+          (ck (cat proto " msg2") want-m2 (c/hex-encode (ns/handshakewriteresult-message w2)))
+          (ck (cat proto " h") want-h (c/hex-encode (ns/transportstate-handshake-hash ti)))
+          (ck (cat proto " h eq") (c/hex-encode (ns/transportstate-handshake-hash ti))
+            (c/hex-encode (ns/transportstate-handshake-hash tr)))
+          (ck (cat proto " t0") want-t0 (c/hex-encode (ns/transportstepresult-data tw0)))
+          (ck (cat proto " t1") want-t1 (c/hex-encode (ns/transportstepresult-data tw1)))
+          (ck (cat proto " p0") p0 (ns/handshakereadresult-payload r0))
+          (ck (cat proto " p1") p1 (ns/handshakereadresult-payload r1))
+          (ck (cat proto " p2") p2 (ns/handshakereadresult-payload r2))
+          (ck (cat proto " td0") p3 (ns/transportstepresult-data td0))
+          (ck (cat proto " td1") p4 (ns/transportstepresult-data td1))
+          (ck (cat proto " rekey") "after-rekey" (ns/transportstepresult-data rk-dec))
+          (ckerr (cat proto " pre-rekey rejects") "authentication failed"
+            (ns/noise-decrypt-transport (ns/transportstepresult-state td1) (ns/transportstepresult-data rk-enc))))))))
+
+;; Run a complete 2-message IK or NK handshake + 3 transport messages and compare all hex vectors.
+(def- check-noise-2msg ((proto str) (nk bool) (want-h str) (want-m0 str) (want-m1 str)
+                        (want-t0 str) (want-t1 str) (want-t2 str) (tl Tally)) -> Tally
+  (let* ((pro (hx "4a6f686e2047616c74"))
+         (is (unwrap-ok (ns/noise-keypair-from-priv (hx "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"))))
+         (ie (hx "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a"))
+         (rs (unwrap-ok (ns/noise-keypair-from-priv (hx "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"))))
+         (re (hx "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b"))
+         (p0 (hx "4c756477696720766f6e204d69736573"))
+         (p1 (hx "4d757272617920526f746862617264"))
+         (p2 (hx "462e20412e20486179656b"))
+         (p3 (hx "4361726c204d656e676572"))
+         (p4 (hx "4a65616e2d426170746973746520536179"))
+         (hi0 (unwrap-ok (ns/noise-handshake-init proto t pro (if nk nil is) (ns/noisekeypair-pub rs))))
+         (hr0 (unwrap-ok (ns/noise-handshake-init proto nil pro rs nil)))
+         (w0 (unwrap-ok (ns/noise-write-message hi0 p0 ie)))
+         (r0 (unwrap-ok (ns/noise-read-message hr0 (ns/handshakewriteresult-message w0))))
+         (w1 (unwrap-ok (ns/noise-write-message (ns/handshakereadresult-state r0) p1 re)))
+         (r1 (unwrap-ok (ns/noise-read-message (ns/handshakewriteresult-state w0) (ns/handshakewriteresult-message w1))))
+         (ti (ns/handshakereadresult-transport r1))
+         (tr (ns/handshakewriteresult-transport w1)))
+    (if (or (null ti) (null tr))
+      (rec nil (cat proto ": missing transport state") tl)
+      (let* ((tw0 (unwrap-ok (ns/noise-encrypt-transport ti p2)))
+             (td0 (unwrap-ok (ns/noise-decrypt-transport tr (ns/transportstepresult-data tw0))))
+             (tw1 (unwrap-ok (ns/noise-encrypt-transport (ns/transportstepresult-state td0) p3)))
+             (td1 (unwrap-ok (ns/noise-decrypt-transport (ns/transportstepresult-state tw0) (ns/transportstepresult-data tw1))))
+             (tw2 (unwrap-ok (ns/noise-encrypt-transport (ns/transportstepresult-state td1) p4)))
+             (td2 (unwrap-ok (ns/noise-decrypt-transport (ns/transportstepresult-state tw1) (ns/transportstepresult-data tw2)))))
+        (->> tl
+          (ck (cat proto " msg0") want-m0 (c/hex-encode (ns/handshakewriteresult-message w0)))
+          (ck (cat proto " msg1") want-m1 (c/hex-encode (ns/handshakewriteresult-message w1)))
+          (ck (cat proto " h") want-h (c/hex-encode (ns/transportstate-handshake-hash ti)))
+          (ck (cat proto " t0") want-t0 (c/hex-encode (ns/transportstepresult-data tw0)))
+          (ck (cat proto " t1") want-t1 (c/hex-encode (ns/transportstepresult-data tw1)))
+          (ck (cat proto " t2") want-t2 (c/hex-encode (ns/transportstepresult-data tw2)))
+          (ck (cat proto " td0") p2 (ns/transportstepresult-data td0))
+          (ck (cat proto " td1") p3 (ns/transportstepresult-data td1))
+          (ck (cat proto " td2") p4 (ns/transportstepresult-data td2)))))))
+
+;; Verify Noise security edge cases: nonce exhaustion, low-order DH rejection, 65,535-byte cap, and turn checks.
+(def- t-noise-edges ((tl Tally)) -> Tally
+  (let* ((k (rep-byte 7 32))
+         (cs0 (unwrap-ok (ns/cipher-init k)))
+         (cs-near (unwrap-ok (ns/cipher-set-nonce cs0 4294967295 4294967294)))
+         (enc-last (unwrap-ok (ns/cipher-encrypt-with-ad cs-near "" "last")))
+         (cs-max (car enc-last))
+         (dec-last (unwrap-ok (ns/cipher-decrypt-with-ad cs-near "" (cdr enc-last))))
+         (rs (unwrap-ok (ns/noise-keypair-from-priv (rep-byte 9 32))))
+         (hr0 (unwrap-ok (ns/noise-handshake-init "Noise_NK_25519_ChaChaPoly_SHA256" nil "" rs nil)))
+         (low-msg (cat (rep-byte 0 32) (rep-byte 0 16)))
+         (ts (ns/make-transportstate cs0 cs0 (rep-byte 0 32) nil t))
+         (max-pt (rep-byte 65 65519))
+         (max-enc (unwrap-ok (ns/noise-encrypt-transport ts max-pt)))
+         (max-dec (unwrap-ok (ns/noise-decrypt-transport ts (ns/transportstepresult-data max-enc)))))
+    (->> tl
+      (ck "noise nonce 2^64-2 ok" "last" (cdr dec-last))
+      (ckerr "noise nonce 2^64-1 encrypt" "exhausted" (ns/cipher-encrypt-with-ad cs-max "" "x"))
+      (ckerr "noise nonce 2^64-1 decrypt" "exhausted" (ns/cipher-decrypt-with-ad cs-max "" (cdr enc-last)))
+      (ckerr "noise low-order DH" "low-order" (ns/noise-read-message hr0 low-msg))
+      (ckb "noise 65519B pt ok" (and (fx= (len (ns/transportstepresult-data max-enc)) 65535)
+                                     (equal (ns/transportstepresult-data max-dec) max-pt)))
+      (ckerr "noise 65520B pt rejected" "65519" (ns/noise-encrypt-transport ts (rep-byte 65 65520)))
+      (ckerr "noise 65536B ct rejected" "65535" (ns/noise-decrypt-transport ts (rep-byte 65 65536)))
+      (ckerr "noise out-of-turn write" "out-of-turn" (ns/noise-write-message hr0 "" (rep-byte 1 32)))
+      (ckerr "noise unknown suite" "unsupported" (ns/noise-handshake-init "Noise_NN_25519_AESGCM_SHA256" t "" nil nil)))))
+
+;; Exercise the nonce carry and require transport API authentication even for caller-constructed states.
+(def- t-noise-audit ((tl Tally)) -> Tally
+  (let* ((key (rep-byte 7 32))
+         (keyed (unwrap-ok (ns/cipher-init key)))
+         (invalid (ns/make-cipherstate key 0 4294967296))
+         (unkeyed (unwrap-ok (ns/cipher-init nil)))
+         (carry (unwrap-ok (ns/cipher-set-nonce keyed 1 4294967295)))
+         (sent (unwrap-ok (ns/cipher-encrypt-with-ad carry "ad" "message")))
+         (next (car sent))
+         (bad-tag (flip-byte (cdr sent) 22 1))
+         (no-key (ns/make-transportstate unkeyed unkeyed "" nil t)))
+    (->> tl
+      (ckerr "noise send rejects unkeyed transport" "missing transport send key" (ns/noise-encrypt-transport no-key "message"))
+      (ckerr "noise receive rejects unkeyed transport" "missing transport receive key"
+        (ns/noise-decrypt-transport no-key (rep-byte 0 16)))
+      (ckerr "noise encrypt rejects a non-u32 nonce" "out of u32 range" (ns/cipher-encrypt-with-ad invalid "" "message"))
+      (ckerr "noise decrypt rejects a non-u32 nonce" "out of u32 range" (ns/cipher-decrypt-with-ad invalid "ad" (cdr sent)))
+      (ckb "noise nonce carry" (and (fx= (ns/cipherstate-n-hi next) 2) (fx= (ns/cipherstate-n-lo next) 0)))
+      (ck "noise nonce is 64-bit little-endian after four zero bytes"
+        (ok-hex (c/chacha20-poly1305-seal key (hx "00000000ffffffff01000000") "ad" "message"))
+        (c/hex-encode (cdr sent)))
+      (ckerr "noise failed authentication releases no plaintext" "authentication failed" (ns/cipher-decrypt-with-ad carry "ad" bad-tag))
+      (ck "noise ciphertext opens at the original nonce" "message" (cdr (unwrap-ok (ns/cipher-decrypt-with-ad carry "ad" (cdr sent))))))))
+
+;; Check low-order peer keys at ee, se, and ss; t-noise-edges separately covers es.
+(def- t-noise-dh-audit ((tl Tally)) -> Tally
+  (let* ((initiator-priv (rep-byte 7 32))
+         (bad-static (ns/make-noisekeypair initiator-priv (rep-byte 0 32)))
+         (r (unwrap-ok (ns/noise-keypair-from-priv (rep-byte 9 32))))
+         (xx "Noise_XX_25519_ChaChaPoly_BLAKE2b")
+         (ik "Noise_IK_25519_ChaChaPoly_SHA256")
+         (i0 (unwrap-ok (ns/noise-handshake-init xx t "" bad-static nil)))
+         (r0 (unwrap-ok (ns/noise-handshake-init xx nil "" r nil)))
+         (w0 (unwrap-ok (ns/noise-write-message i0 "" (rep-byte 11 32))))
+         (i1 (ns/handshakewriteresult-state w0))
+         (r1 (unwrap-ok (ns/noise-read-message r0 (ns/handshakewriteresult-message w0))))
+         (w1 (unwrap-ok (ns/noise-write-message (ns/handshakereadresult-state r1) "" (rep-byte 13 32))))
+         (i2 (unwrap-ok (ns/noise-read-message i1 (ns/handshakewriteresult-message w1))))
+         (w2 (unwrap-ok (ns/noise-write-message (ns/handshakereadresult-state i2) "" nil)))
+         (ik-i (unwrap-ok (ns/noise-handshake-init ik t "" bad-static (ns/noisekeypair-pub r))))
+         (ik-r (unwrap-ok (ns/noise-handshake-init ik nil "" r nil)))
+         (ik-w (unwrap-ok (ns/noise-write-message ik-i "" (rep-byte 15 32)))))
+    (->> tl
+      (ckerr "noise low-order ee" "low-order" (ns/noise-read-message i1 (rep-byte 0 96)))
+      (ckerr "noise low-order se" "low-order"
+        (ns/noise-read-message (ns/handshakewriteresult-state w1) (ns/handshakewriteresult-message w2)))
+      (ckerr "noise low-order ss" "low-order" (ns/noise-read-message ik-r (ns/handshakewriteresult-message ik-w))))))
+
+;; Verify all 6 Noise XX/IK/NK SHA256 and BLAKE2b Cacophony vectors plus security edge cases.
+(def- t-noise ((tl Tally)) -> Tally
+  (->> tl
+    (check-noise-xx "Noise_XX_25519_ChaChaPoly_SHA256"
+      "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad"
+      "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030"
+      "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df"
+      "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5")
+    (check-noise-2msg "Noise_IK_25519_ChaChaPoly_SHA256" nil
+      "0b0f68fb0c27e03ce9b97565995ed4838cc0581b762ef72b062f6a546419fad7"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944718da798efbcd91528520204f904b9bd6c7413dccdc214d951e15253e39987f18146e8cd0873654207148333479d4d16c289f0294b29960a72f48e0b7bba2e89083169825e59642148d492020664ccf7"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088435361e70b2ed446e6c9ec387d1d6b3b840f194e373979d241b203c4acafccf5"
+      "050e9f3c8fac16b68dbce8f8c4bfbf6617c897f9ada4aa29aa19c8"
+      "344233a6cabb7141d80f3da2fedc311d9646bbb0f505afe403a667"
+      "62cdeeb172ad7ade7aa7d9e069da5790f12331bfa00177787a1d0810c67dc3b2b4")
+    (check-noise-2msg "Noise_NK_25519_ChaChaPoly_SHA256" t
+      "2efa38a9c7c93ac98f3a097af25c2f58b9e7673787717bc27e98827118c2c1a5"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79448134d00711fdb390a0d178fa008f6d47d2891e5ea18ae136c3b4c23ac384efb0"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438ea16e3701bc0d77744f117bee22451c9afa7f4cdbbcff00c04a8ee0913c88"
+      "a62de29ce27cb80245d440d986ed816c156e9d757d7008df2198b0"
+      "174a35f11c689f4530d7208618e0564ae12f2f50ba8eb4df5382ff"
+      "337e475ebb8eae60f91974c4e455a5af38d1d8628d1803b160d60442874b0a1777")
+    (check-noise-xx "Noise_XX_25519_ChaChaPoly_BLAKE2b"
+      "8cf47d7b3cb5804c0109d48e8bcdbee2cbb65687d8ea2c92994ca361fb86151ad93627b98936cbb32de56e8abb21def3925011ac3e35db9cbeea73ab9a4392c2"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088430505b6745ce64a5f33f0e8e3b83f11ce8802bca507f4f2d8b564dbe277e1966116e132faa2dfd70b8b077b9f94b913df5056ae1319469b824a98d54bbaa82c325595587064f978c4b6d104f7596e6f"
+      "99579e1c1ee15e422a57ddd6b16d37087b17558e8369c18991b4b2ca3a824abf904cdcf5458b5431a75af034ca9e9b982de039eaaf156775e2d580cd4e5ebae89c3f8cb2594b556d8a8169"
+      "fc56eea290b3f3a21aac0c70cd5787b5ee99be37d2f4d751329b55"
+      "bb31c9da10d5639a4cdb88a12f5c61de41bbc7df09bf75d94f8184fe4157f5c68f")
+    (check-noise-2msg "Noise_IK_25519_ChaChaPoly_BLAKE2b" nil
+      "1c8fa891cb414fedba6daa7c6f4ae0a6d98e5f9768cc9cecd27e805614943ee9c8a1b27fbfb76dc197255c8aa69f6b4285c423840b8bedf45e652ca64f797d81"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ba83a447b38c83e327ad936929812f624884847b7831e95e197b2f797088efdd2f88f1db7e1fb0e99c64419097af91cee64e470f4b6fcd9298ce0b56fe20f86e13bf70439c538e3602a7127af71a29cc"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088439f069b267a06b3de3ecb1043bcb098e9af91d9c64748d998c7b47890871571"
+      "cd54383060e7a28434cca27fb1cc524cfbabeb18181589df219d07"
+      "a856d3bf0246bfc476c655009cd1ed677b8dcc5b349ae8ef2a05f2"
+      "49063084b2c51f098337cb8a13739ac848f907e67cfb2cc8a8b60586467aa02fc7")
+    (check-noise-2msg "Noise_NK_25519_ChaChaPoly_BLAKE2b" t
+      "f87aa4eb6416e5b0d2b6e6f0b7bc41f3c5986a5d32d55c08d67cbd412f3ec2fa04d8e358ab95b3bbfab054a140a98eccf4284bb6309b600981d451ecac484932"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f3041e39b0c8ba56008f2d1183fea6ac83564ead0267b0842ec4c521ed1e1407"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432281dcc1835131f305dca14525e15e27d1f32294aa835e40fc18be480c1db9"
+      "357e24e9f28ba22080666f7efacc01b2a0a4e358e742aeeff2aaf5"
+      "8b23b34ff3169de06a39551e969ca7876cc5122a4acff74bf2ec29"
+      "5c104779b6f36e59fca73ed94b0ae092eae1d76dd109caf5060aaaedba385d7076")
+    (t-noise-edges)))
+
+;; ---------------------------------------------------------------------------
+;; 4. C2SP age-encryption.org/v1 Vectors, Multi-Recipient, and STREAM Attacks
+;; ---------------------------------------------------------------------------
+
+;; Verify C2SP age v1 OpenSSL parity across empty, short, 64 KiB, 64 KiB + 1, 200 KiB, and multi-recipient files.
+(def- t-age-valid ((tl Tally)) -> Tally
+  (let* ((id1 (unwrap-ok (age/age-identity-from-secret (rep-byte 66 32))))
+         (id2 (unwrap-ok (age/age-identity-from-secret (rep-byte 67 32))))
+         (id3 (unwrap-ok (age/age-identity-from-secret (rep-byte 68 32))))
+         (id4 (unwrap-ok (age/age-identity-from-secret (rep-byte 69 32))))
+         (fk (hx "000102030405060708090a0b0c0d0e0f"))
+         (eph1 (rep-byte 17 32))
+         (eph2 (rep-byte 18 32))
+         (eph3 (rep-byte 19 32))
+         (nonce (hx "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"))
+         (rec1 (age/ageidentity-recipient id1))
+         (sec1 (age/ageidentity-identity-str id1))
+         (enc-empty (unwrap-ok (age/age-encrypt-x25519 rec1 "" fk eph1 nonce)))
+         (enc-hello (unwrap-ok (age/age-encrypt-x25519 rec1 "hello age v1 world\n" fk eph1 nonce)))
+         (pt-64k (rep-byte 97 65536))
+         (enc-64k (unwrap-ok (age/age-encrypt-x25519 rec1 pt-64k fk eph1 nonce)))
+         (pt-64k1 (rep-byte 98 65537))
+         (enc-64k1 (unwrap-ok (age/age-encrypt-x25519 rec1 pt-64k1 fk eph1 nonce)))
+         (pt-200k (iota-bytes 204800))
+         (enc-200k (unwrap-ok (age/age-encrypt-x25519 rec1 pt-200k fk eph1 nonce)))
+         (enc-multi (unwrap-ok (age/age-encrypt-x25519-multi
+                                 (list rec1 (age/ageidentity-recipient id2) (age/ageidentity-recipient id3))
+                                 "multi-recipient secret" fk (list eph1 eph2 eph3) nonce))))
+    (->> tl
+      ;; Independent OpenSSL Node v24.19.0 bit-for-bit SHA-256 parity
+      (ck "age pub hex" "132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f472"
+        (c/hex-encode (age/ageidentity-public-key id1)))
+      (ck "age empty sha256" "5b657e0a08bb8fdfd6936ef33e3c4b025545dca6458de59b6522954d71dd3e7d"
+        (c/sha256-hex enc-empty))
+      (ck "age hello sha256" "171725e4c7de78f2e99dec9a49d15e21fd6a64581254661d2e7507909bf9f8a2"
+        (c/sha256-hex enc-hello))
+      (ck "age 64k sha256" "388ca4f7bbb685f12e14a00e1005c7bdd16be5673a016b85aa57f8259133a217"
+        (c/sha256-hex enc-64k))
+      (ck "age 64k+1 sha256" "fae723c917dc8a4833b12adedb38de4eb11106f8f1497f816e65a57d7862fb10"
+        (c/sha256-hex enc-64k1))
+      ;; Round-trip decrypt checks
+      (ck "age dec empty" "" (ok-str (age/age-decrypt-x25519 sec1 enc-empty)))
+      (ck "age dec hello" "hello age v1 world\n" (ok-str (age/age-decrypt-x25519 sec1 enc-hello)))
+      (ck "age dec 64k" (c/sha256-hex pt-64k) (c/sha256-hex (ok-str (age/age-decrypt-x25519 sec1 enc-64k))))
+      (ck "age dec 64k+1" (c/sha256-hex pt-64k1) (c/sha256-hex (ok-str (age/age-decrypt-x25519 sec1 enc-64k1))))
+      (ck "age dec 200k" (c/sha256-hex pt-200k) (c/sha256-hex (ok-str (age/age-decrypt-x25519 sec1 enc-200k))))
+      ;; Multi-recipient checks
+      (ck "age multi dec id1" "multi-recipient secret" (ok-str (age/age-decrypt-x25519 sec1 enc-multi)))
+      (ck "age multi dec id2" "multi-recipient secret" (ok-str (age/age-decrypt-x25519 (age/ageidentity-identity-str id2) enc-multi)))
+      (ck "age multi dec id3" "multi-recipient secret" (ok-str (age/age-decrypt-x25519 (age/ageidentity-identity-str id3) enc-multi)))
+      (ckerr "age multi wrong id4" "no identity matched" (age/age-decrypt-x25519 (age/ageidentity-identity-str id4) enc-multi)))))
+
+;; Craft an age v1 ciphertext with an illegal empty non-first final chunk (counter 1, final=1, pt="") to verify rejection.
+(def- craft-empty-second-chunk ((sec str) (rec str)) -> str
+  (let* ((fk (hx "000102030405060708090a0b0c0d0e0f"))
+         (eph (rep-byte 17 32))
+         (nonce (hx "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"))
+         (valid2 (unwrap-ok (age/age-encrypt-x25519 rec (rep-byte 98 65537) fk eph nonce)))
+         (hdr (unwrap-ok (age/age-parse-header valid2)))
+         (poff (age/ageheader-payload-offset hdr))
+         (prefix (sub valid2 0 (fx+ poff (fx+ 16 65552))))
+         (pk (unwrap-ok (c/hkdf-sha256 nonce fk "payload" 32)))
+         (bad-nonce (cat (rep-byte 0 10) (bytes-byte 1) (bytes-byte 1)))
+         (empty-final-tag (unwrap-ok (c/chacha20-poly1305-seal pk bad-nonce "" ""))))
+    (cat prefix empty-final-tag)))
+
+;; Verify hostile C2SP age v1 rejections: empty non-first final chunk, truncation, reorder, MAC flip, trailing data, low-order DH, bad base64.
+(def- t-age-hostile ((tl Tally)) -> Tally
+  (let* ((id1 (unwrap-ok (age/age-identity-from-secret (rep-byte 66 32))))
+         (rec1 (age/ageidentity-recipient id1))
+         (sec1 (age/ageidentity-identity-str id1))
+         (fk (hx "000102030405060708090a0b0c0d0e0f"))
+         (eph (rep-byte 17 32))
+         (nonce (hx "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"))
+         (enc-hello (unwrap-ok (age/age-encrypt-x25519 rec1 "hello age" fk eph nonce)))
+         (enc-200k (unwrap-ok (age/age-encrypt-x25519 rec1 (iota-bytes 140000) fk eph nonce)))
+         (hdr200 (unwrap-ok (age/age-parse-header enc-200k)))
+         (p200 (age/ageheader-payload-offset hdr200))
+         (c0 (sub enc-200k (fx+ p200 16) (fx+ p200 (fx+ 16 65552))))
+         (c1 (sub enc-200k (fx+ p200 (fx+ 16 65552)) (fx+ p200 (fx+ 16 (fx* 2 65552)))))
+         (rest200 (sub enc-200k (fx+ p200 (fx+ 16 (fx* 2 65552))) (len enc-200k)))
+         (reordered (cat (sub enc-200k 0 (fx+ p200 16)) c1 c0 rest200))
+         (trunc-chunk (sub enc-200k 0 (fx+ p200 (fx+ 16 65552))))
+         (hdr-h (unwrap-ok (age/age-parse-header enc-hello)))
+         (mac-pos (fx- (age/ageheader-payload-offset hdr-h) 3))
+         (flipped-mac (flip-byte enc-hello mac-pos 1))
+         (empty-2nd (craft-empty-second-chunk sec1 rec1))
+         (low-order-stanza (cat "age-encryption.org/v1\n-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+                                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+                                "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+                                (rep-byte 0 32)))
+         (bad-b64-pad (cat "age-encryption.org/v1\n-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n"
+                           "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" (rep-byte 0 32)))
+         (crlf-hdr (cat "age-encryption.org/v1\r\n-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\n"
+                        "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" (rep-byte 0 32))))
+    (->> tl
+      (ckerr "age empty non-first final chunk" "empty non-first" (age/age-decrypt-x25519 sec1 empty-2nd))
+      (ckerr "age truncated at chunk boundary" "authentication failed" (age/age-decrypt-x25519 sec1 trunc-chunk))
+      (ckerr "age reordered chunks" "authentication failed" (age/age-decrypt-x25519 sec1 reordered))
+      (ckerr "age trailing byte after final chunk" "authentication failed" (age/age-decrypt-x25519 sec1 (cat enc-hello "X")))
+      (ckerr "age bit-flipped header MAC" "MAC" (age/age-decrypt-x25519 sec1 flipped-mac))
+      (ckerr "age header MAC is checked before payload authentication" "MAC"
+        (age/age-decrypt-x25519 sec1 (flip-byte flipped-mac (fx- (len flipped-mac) 1) 1)))
+      (ckerr "age low-order X25519 ephemeral" "low-order" (age/age-decrypt-x25519 sec1 low-order-stanza))
+      (ckerr "age non-canonical base64 padding" "length" (age/age-decrypt-x25519 sec1 bad-b64-pad))
+      (ckerr "age CRLF header rejected" "version header" (age/age-decrypt-x25519 sec1 crlf-hdr))
+      (ckerr "age uppercase recipient rejected" "lowercase age1" (age/age-parse-recipient (bytes-ascii-upcase rec1)))
+      (ckerr "age lowercase identity rejected" "uppercase AGE-SECRET-KEY-1"
+        (age/age-parse-identity (bytes-ascii-downcase sec1)))
+      (ckerr "age zero stanzas rejected" "at least one"
+        (age/age-parse-header "age-encryption.org/v1\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")))))
+
+;; Repeat constant fixtures without per-copy header construction overhead in limit tests.
+(def- repeat-text ((n i64) (text str) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-text (fx- n 1) text (cons text acc))))
+
+;; Verify asymmetric-work limits, recipient header limits, and canonical encodings.
+(def- t-age-audit ((tl Tally)) -> Tally
+  (let* ((id (unwrap-ok (age/age-identity-from-secret (rep-byte 66 32))))
+         (sec (age/ageidentity-identity-str id))
+         (rec (age/ageidentity-recipient id))
+         (stanza "-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+         (footer "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+         (many (cat "age-encryption.org/v1\n" (bytes-concat (repeat-text 17 stanza nil)) footer))
+         (normal (cat "age-encryption.org/v1\n" stanza footer))
+         (full-line (cat "age-encryption.org/v1\n-> unknown\n" (rep-byte 65 64) "\n"))
+         (m-rec (ok-str (b32/bech32m-encode-bytes "age" (age/ageidentity-public-key id))))
+         (lim (age/age-limits 65536 1024 1 16384 67108864)))
+    (->> tl
+      (ckerr "age work cap covers identities times X25519 stanzas" "unwrap work exceeds limit"
+        (age/age-decrypt-x25519-identities (repeat-text 64 sec nil) many lim))
+      (ckerr "age identity count cap" "identity count exceeds limit"
+        (age/age-decrypt-x25519-identities (repeat-text 65 sec nil) normal lim))
+      (ckerr "age writer cannot emit an oversized default header" "header exceeds default header limit"
+        (age/age-encrypt-x25519-multi (repeat-text 669 rec nil) "" (rep-byte 0 16) nil (rep-byte 0 16)))
+      (ckb "age stanza type does not consume an argument slot" (res/ok-p (age/age-parse-header-limits normal lim)))
+      (ckerr "age zero body budget rejects an X25519 stanza body" "max-stanza-body-bytes"
+        (age/age-parse-header-limits normal (age/age-limits 65536 1 1 0 67108864)))
+      (ck "age full body line followed by empty terminator decodes to 48 bytes" (rep-byte 0 48)
+        (match (age/age-parse-header (cat full-line "\n" footer))
+          ((res/Ok hdr) (age/agestanza-body (car (age/ageheader-stanzas hdr))))
+          ((res/Err e) (cat "ERR:" e))))
+      (ckerr "age full body line without empty terminator is rejected" "invalid base64 in stanza body"
+        (age/age-parse-header (cat full-line footer)))
+      (ckerr "age Bech32m is not accepted" "encoding mismatch" (age/age-parse-recipient m-rec))
+      (ckerr "age MAC rejects non-zero unused bits" "invalid header MAC base64"
+        (age/age-parse-header (flip-byte normal (fx- (len normal) 2) 3)))
+      (ckerr "age MAC rejects trailing token" "MAC base64 length"
+        (age/age-parse-header (cat (sub normal 0 (fx- (len normal) 1)) " X\n"))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Pure standards suite returning ALL_TESTS_PASSED plus deterministic cross-mode SHA-256 digest.
+(def main () -> str
+  (let* ((tl (->> (make-tally 0 nil nil)
+               (t-bech32)
+               (t-blake2b)
+               (t-argon2)
+               (t-argon2-audit)
+               (t-proto-oracle-audit)
+               (t-noise)
+               (t-noise-audit)
+               (t-noise-dh-audit)
+               (t-age-valid)
+               (t-age-hostile)
+               (t-age-audit)))
+         (digest (c/sha256-hex (bytes-concat (reverse (tally-dig tl))))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks DIGEST=" digest)
+      (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

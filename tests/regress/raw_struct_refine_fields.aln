@@ -1,0 +1,82 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Raw f64 and i64 struct parameters whose body-wrapping struct guard stays (a `def-` reached through an unchecked cast,
+;; so the closed-world pass cannot drop it) keep the guard's known-struct fact on the variable the guard refines: their
+;; field reads are unchecked, unboxed loads. Field values, f64 arithmetic and comparisons on them, a field handed to a
+;; raw f64 parameter, an i64 struct beside it and a NaN field agree across every mode, and a forged record (a plain
+;; vector, or another struct of the same size) still fails the guard.
+(module m.rawref
+  (export Particle Cells particle cells kick-of cells-of forged-kick forged-cells)
+
+  ;; A raw f64 record (subtag 120) and a raw i64 record (subtag 152).
+  (struct Particle (mass f64) (charge f64) (light f64))
+  (struct Cells (nx i64) (ny i64) (nz i64))
+
+  ;; Unchecked cast: the static type changes, the runtime value does not.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Checked raw f64 constructor.
+  (def particle ((m f64) (q f64) (c f64)) -> Particle (make-particle m q c))
+
+  ;; Checked raw i64 constructor.
+  (def cells ((x i64) (y i64) (z i64)) -> Cells (make-cells x y z))
+
+  ;; A raw f64 parameter fed from a field.
+  (def- scaled ((c f64) (dt f64)) -> f64 (f64* (f64* c dt) 0.5))
+
+  ;; Every field read and combined in f64 arithmetic, a comparison and a call.
+  (def- kick ((p Particle) (dt f64)) -> f64
+    (let* ((m (particle-mass p)) (q (particle-charge p)) (c (particle-light p)) (qm (f64/ q m)))
+      (if (and (f64> m 0.0) (f64> c 0.0))
+        (f64+ (f64* qm dt) (scaled c dt))
+        (f64- (f64* m 2.0) (f64+ q c)))))
+
+  ;; Fields of a raw i64 record.
+  (def- volume ((g Cells)) -> i64 (fx* (cells-nx g) (fx* (cells-ny g) (cells-nz g))))
+
+  ;; Checked f64 entry: the predicate, then the cast into the guarded kernel.
+  (def (kick-of a) ((p a) (dt f64)) -> f64
+    (if (particle-p p) (let (((k Particle) (narrow p))) (kick k dt)) -1.0))
+
+  ;; Checked i64 entry: the predicate, then the cast into the guarded kernel.
+  (def (cells-of a) ((g a)) -> i64
+    (if (cells-p g) (let (((k Cells) (narrow g))) (volume k)) -1))
+
+  ;; Unchecked f64 entry: only the kernel's own guard stands between a forged value and the field reads.
+  (def (forged-kick a) ((p a)) -> f64 (let (((k Particle) (narrow p))) (kick k 1.0)))
+
+  ;; Unchecked i64 entry, likewise.
+  (def (forged-cells a) ((g a)) -> i64 (let (((k Cells) (narrow g))) (volume k))))
+
+(import m.rawref :as r)
+
+;; Hide a value from the type checker and the optimizer.
+(def dyn-id ((x any)) -> any x)
+
+;; ok and the value, or err when the call raises.
+(def ok-err ((th (fn () any))) -> any !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))
+
+;; Sum of k kicks with a varying step, so the guarded kernel runs in a loop.
+(def kicks ((p any) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (kicks p (fx- k 1) (f64+ acc (r/kick-of p (f64* 0.001 (f64 k)))))))
+
+;; Field-derived values, predicate rejections and guard failures, as one list.
+(def main () -> any !try
+  (let* ((p (r/particle 2.0 -3.0 1.5))
+         (n (r/particle -1.0 4.0 0.25))
+         (z (r/particle (f64/ 0.0 0.0) 1.0 1.0))
+         (g (r/cells 3 4 5)))
+    (list
+      (r/kick-of p 0.5)
+      (r/kick-of n 0.5)
+      (f64= (r/kick-of z 0.5) (r/kick-of z 0.5))
+      (kicks p 2000 0.0)
+      (r/cells-of g)
+      (r/kick-of (dyn-id g) 1.0)
+      (r/cells-of (dyn-id p))
+      (r/kick-of (dyn-id (vec 1.0 2.0 3.0)) 1.0)
+      (ok-err (lambda () (r/forged-kick (dyn-id (vec 1.0 2.0 3.0)))))
+      (ok-err (lambda () (r/forged-kick (dyn-id g))))
+      (ok-err (lambda () (r/forged-cells (dyn-id p))))
+      (ok-err (lambda () (r/forged-kick (dyn-id p)))))))

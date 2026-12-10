@@ -1,0 +1,132 @@
+;;; tests/yaml_bomb_time.aln -- Times yaml bomb rejections (< 2 ms) and linear-time emit/dup/merge scaling
+;;;
+;;; Verifies binary 2^26 Billion Laughs, decupling 10^10 Billion Laughs, 1 KB 700B x 10^5 alias string-byte bomb,
+;;; alias depth-amplification, and 200-deep nesting bombs are each rejected in under 2000 us (< 1000 us for the
+;;; string-byte bomb, best of 7 runs), and that 50k-entry emit, 20k duplicate keys, and 20k repeated '<<: {}' merges
+;;; stay strictly linear (< 500 ms each). Run with `--strict-types --caps io`.
+
+(import yaml :as y)
+(import result :as res)
+
+;; Builds repeated strings in O(log n) concatenations.
+(def- repeat-str ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((h (repeat-str s (fxshr n 1))))
+         (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Classic 26-level binary doubling YAML Billion Laughs (> 134M logical nodes).
+(def- bomb-binary26 () -> str
+  (cat "a: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: &d [*c, *c]\n"
+       "e: &e [*d, *d]\nf: &f [*e, *e]\ng: &g [*f, *f]\nh: &h [*g, *g]\n"
+       "i: &i [*h, *h]\nj: &j [*i, *i]\nk: &k [*j, *j]\nl: &l [*k, *k]\n"
+       "m: &m [*l, *l]\nn: &n [*m, *m]\no: &o [*n, *n]\np: &p [*o, *o]\n"
+       "q: &q [*p, *p]\nr: &r [*q, *q]\ns: &s [*r, *r]\nt: &t [*s, *s]\n"
+       "u: &u [*t, *t]\nv: &v [*u, *u]\nw: &w [*v, *v]\nx: &x [*w, *w]\n"
+       "y: &y [*x, *x]\nz: [*y, *y]\n"))
+
+;; Classic 10-level decupling YAML Billion Laughs (> 10^10 logical nodes).
+(def- bomb-decuple10 () -> str
+  (cat "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+       "a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]\n"
+       "a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]\n"
+       "a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]\n"
+       "a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]\n"
+       "a5: &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]\n"
+       "a6: &a6 [*a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5]\n"
+       "a7: &a7 [*a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6]\n"
+       "a8: &a8 [*a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7]\n"
+       "a9: [*a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8]\n"))
+
+;; 1000-byte alias string-byte amplification bomb (700B x 10^5 = 70 MB expanded within 200k node cap).
+(def- bomb-str-amp () -> str
+  (cat "a0: &a0 " (repeat-str "A" 700) "\n"
+       "a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]\n"
+       "a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]\n"
+       "a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]\n"
+       "a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]\n"
+       "a5: [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]\n"))
+
+;; Alias depth-amplification bomb exceeding max-depth via chained aliases.
+(def- bomb-alias-depth () -> str
+  (cat "a: &a [[[[1]]]]\nb: &b [[[[*a]]]]\nc: &c [[[[*b]]]]\nd: &d [[[[*c]]]]\n"
+       "e: &e [[[[*d]]]]\nf: &f [[[[*e]]]]\ng: &g [[[[*f]]]]\nh: &h [[[[*g]]]]\n"
+       "i: &i [[[[*h]]]]\nj: &j [[[[*i]]]]\nk: &k [[[[*j]]]]\nl: &l [[[[*k]]]]\n"
+       "m: &m [[[[*l]]]]\nn: &n [[[[*m]]]]\no: &o [[[[*n]]]]\np: &p [[[[*o]]]]\n"
+       "q: [[[[*p]]]]\n"))
+
+;; Direct 200-level nested sequence bomb.
+(def- bomb-nest200 () -> str
+  (cat (repeat-str "[" 200) "1" (repeat-str "]" 200)))
+
+;; Builds a non-aliased YMap with n distinct keys to verify O(N) yaml-emit scaling.
+(def- build-large-map ((n i64) (acc (list (pair str y/YVal)))) -> y/YVal
+  (if (fx<= n 0)
+    (y/YMap acc)
+    (build-large-map (fx- n 1) (cons (cons (cat "k" (str n)) (y/YInt n)) acc))))
+
+;; Builds n distinct YAML mapping lines to construct a 2n-line duplicate-key fixture.
+(def- build-dup-lines ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (build-dup-lines (fx- n 1) (cons (cat "k" (str n) ": 1\n") acc))))
+
+;; Builds n repeated '<<: {}' lines to verify O(N) merge-list accumulation.
+(def- build-merge-lines ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (build-merge-lines (fx- n 1) (cons "<<: {}\n" acc))))
+
+;; Returns t iff payload is rejected cleanly under opts with an Err containing needle.
+(def- rejected-opts? ((payload str) (opts y/YamlOpts) (needle str)) -> bool
+  (match (y/yaml-parse-opts payload opts)
+    ((res/Ok _) nil)
+    ((res/Err msg) (and (string-eq-at msg 0 "yaml: ") (fx>= (string-find msg needle 0) 0)))))
+
+;; Measures best wall-clock rejection time in microseconds across k runs, or -1 if not rejected.
+(def- best-us ((payload str) (opts y/YamlOpts) (needle str) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (rejected-opts? payload opts needle))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if ok (best-us payload opts needle (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Times all bomb rejections and linear-time emit/duplicate/merge workloads.
+(def main () -> str !io
+  (let* ((o-def (y/yaml-default-opts))
+         (o-big-nodes (y/yamlopts-with-max-expanded-nodes o-def 200000))
+         (o-dup (y/yamlopts-with-reject-duplicate-keys o-def nil))
+         (t1 (best-us (bomb-binary26) o-def "max-expanded-nodes" 7 -1))
+         (t2 (best-us (bomb-decuple10) o-def "max-expanded-nodes" 7 -1))
+         (t3 (best-us (bomb-str-amp) o-big-nodes "max-bytes" 7 -1))
+         (t4 (best-us (bomb-alias-depth) o-def "nesting depth" 7 -1))
+         (t5 (best-us (bomb-nest200) o-def "nesting depth" 7 -1))
+         (m50k (build-large-map 50000 nil))
+         (te0 (sys-time-ns))
+         (em-ok (res/ok-p (y/yaml-emit m50k)))
+         (te-ms (fx/ (fx- (sys-time-ns) te0) 1000000))
+         (half10k (build-dup-lines 10000 nil))
+         (dup20k (cat half10k half10k))
+         (td0 (sys-time-ns))
+         (dup-ok (res/ok-p (y/yaml-parse-opts dup20k o-dup)))
+         (td-ms (fx/ (fx- (sys-time-ns) td0) 1000000))
+         (mrg20k (build-merge-lines 20000 nil))
+         (tm0 (sys-time-ns))
+         (mrg-ok (res/ok-p (y/yaml-parse-opts mrg20k o-dup)))
+         (tm-ms (fx/ (fx- (sys-time-ns) tm0) 1000000)))
+    (cond
+      ((or (fx< t1 0) (fx< t2 0) (fx< t3 0) (fx< t4 0) (fx< t5 0))
+       "FAIL: bomb was not rejected")
+      ((or (fx>= t1 2000) (fx>= t2 2000) (fx>= t3 1000) (fx>= t4 2000) (fx>= t5 2000))
+       (cat "FAIL: rejection took bin26=" (str t1) " dec10=" (str t2)
+            " str_amp=" (str t3) " depth_alias=" (str t4) " nest200=" (str t5) " us"))
+      ((or (not em-ok) (not dup-ok) (not mrg-ok))
+       "FAIL: linear workload failed")
+      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500))
+       (cat "FAIL: linear workload too slow emit50k=" (str te-ms) "ms dup20k=" (str td-ms)
+            "ms mrg20k=" (str tm-ms) "ms (limit 500ms)"))
+      (t (cat "YAML_BOMB_OK bin26=" (str t1) "us dec10=" (str t2) "us str_amp=" (str t3)
+              "us depth_alias=" (str t4) "us nest200=" (str t5) "us emit50k=" (str te-ms)
+              "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms")))))

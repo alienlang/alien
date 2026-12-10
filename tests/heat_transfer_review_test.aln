@@ -1,0 +1,160 @@
+;;; Scale and cancellation regressions. Each boolean corresponds to an independently callable case.
+(import result :as r)
+(import heat_cond :as c)
+(import heat_rad :as rad)
+(import heat_exch :as hx)
+(import quant_math :as m)
+
+;; Load typed fixtures without a wrapper around the solver result.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Keep fixture construction separate from the numerical reference rules.
+(defmacro fv (xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Require an absolute tolerance and a finite result; Err must not pass as a numerical zero.
+(def- near ((v (r/Result f64 str)) (ref f64) (tol f64)) -> bool
+  (match v ((r/Ok x) (f64< (m/abs-f (f64- x ref)) tol)) ((r/Err _) nil)))
+
+;; Independent 75-digit evaluations of the analytic primitive cover both axes and a narrow strip.
+(def aligned () -> bool
+  (and (near (rad/heat-view-factor-aligned 1.0e-6 1.0e-6 1.0e6 1.0e6 1.0) 0.9999999999967268 1.0e-14)
+       (near (rad/heat-view-factor-aligned 1.0 1.0 1.0e5 1.0e5 1.0) 0.999999999672676 1.0e-14)
+       (near (rad/heat-view-factor-aligned 0.01 3.0 10.0 4.0 1.0) 0.8347191577648534 1.0e-14)
+       (near (rad/heat-view-factor-aligned 10.0 4.0 0.01 3.0 1.0) 0.0006260393683236401 1.0e-17)))
+
+;; The short-side factor approaches 1/2 from below even when the width squared underflows.
+(def perpendicular () -> bool
+  (and (near (rad/heat-view-factor 'perpendicular 1.0e-12 1.0e6 1.0) 0.49999999999536365 1.0e-14)
+       (near (rad/heat-view-factor 'perpendicular 1.0e-17 1.0 1.0) 0.5 1.0e-15)
+       (near (rad/heat-view-factor 'perpendicular 1.0e-180 1.0 1.0) 0.5 1.0e-15)
+       (near (rad/heat-view-factor 'perpendicular 1.0e6 1.0e-12 1.0) 4.9999999999536365e-19 1.0e-31)))
+
+;; The fixed-to-Robin slab has an exact linear profile, independent of its cross-sectional area.
+(def steady () -> bool
+  (let* ((a (must (c/heat-boundary 'fixed 400.0 0.0 0.0))) (b (must (c/heat-boundary 'robin 300.0 1.0 0.0)))
+         (ext 1.0e-16) (lim (c/heat-default-limits)))
+    (match (c/heat-cond-1d-steady 'slab (fv (0.0 0.5 1.0)) ext 1.0 0.0 300.0 a b lim)
+      ((r/Err _) nil)
+      ((r/Ok s) (and (near (r/Ok (f64-vec-ref (c/heatsteady-temperature s) 2)) 350.0 1.0e-12)
+                     (near (r/Ok (f64/ (c/heatsteady-inlet s) ext)) 50.0 1.0e-12)
+                     (near (r/Ok (f64/ (c/heatsteady-outlet s) ext)) 50.0 1.0e-12))))))
+
+;; In the stiff limit the insulated two-cell CN update reflects each cell across their conserved mean.
+(def transient () -> bool
+  (let ((b (must (c/heat-boundary 'adiabatic 300.0 0.0 0.0))))
+    (match (c/heat-cond-1d-transient 'slab 0.0 1.0 1.0 1.0 (fv (1.0 3.0)) b b 1.0e17 1 (c/heat-default-limits))
+      ((r/Err _) nil)
+      ((r/Ok u) (and (near (r/Ok (f64-vec-ref u 0)) 3.0 1.0e-13)
+                     (near (r/Ok (f64-vec-ref u 1)) 1.0 1.0e-13)
+                     (near (r/Ok (f64+ (f64-vec-ref u 0) (f64-vec-ref u 1))) 4.0 1.0e-13))))))
+
+;; A flux-free surface has E_b=J even as its emissivity tends to zero.
+(def flux () -> bool
+  (match (rad/heat-radiosity-solve 3 (fv (1.0 1.0 1.0)) (fv (0.8 1.0e-18 0.6))
+           (fv (0.0 0.5 0.5 0.5 0.0 0.5 0.5 0.5 0.0)) (i64-vec-from-list (list 0 1 0))
+           (fv (1000.0 0.0 500.0)) (c/heat-default-limits))
+    ((r/Err _) nil)
+    ((r/Ok x) (let* ((j (f64-vec-ref (rad/heatradiosity-j x) 1)) (tj (f64-vec-ref (rad/heatradiosity-temperature x) 1))
+                    (t0 (f64sqrt (f64sqrt (f64/ j 5.670374419e-8)))))
+               (and (f64> tj 500.0) (f64< tj 1000.0) (near (r/Ok tj) t0 1.0e-12))))))
+
+;; Rescaling areas must distinguish a valid underflowed exchange product from a nonreciprocal one.
+(def reciprocity () -> bool
+  (let* ((areas (fv (1.0e-200 2.0e-200))) (eps (fv (0.8 0.6))) (mode (i64-vec-make 2 0))
+         (temp (fv (400.0 300.0))) (lim (c/heat-default-limits))
+         (good (rad/heat-radiosity-solve 2 areas eps (fv (1.0 2.0e-150 1.0e-150 1.0)) mode temp lim))
+         (bad (rad/heat-radiosity-solve 2 areas eps (fv (1.0 1.0e-150 2.0e-150 1.0)) mode temp lim)))
+    (and (match good ((r/Err _) nil) ((r/Ok v) (finite-energy? (rad/heatradiosity-q v))))
+         (match bad ((r/Err _) t) ((r/Ok _) nil)))))
+
+;; The scale test's representable heat exchange rounds to zero in watts.
+(def- finite-energy? ((x f64-vec)) -> bool
+  (and (f64= (f64-vec-ref x 0) 0.0) (f64= (f64-vec-ref x 1) 0.0)))
+
+;; Build a uniform 1D mesh on [a, b] with n nodes for steady Newton-floor regression testing.
+(def- uniform-nodes ((a f64) (b f64) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx= i n) v
+    (let ((q (f64/ (f64 i) (f64 (fx- n 1)))))
+      (uniform-nodes a b (fx+ i 1) n (f64-vec-set v i (f64+ a (f64* q (f64- b a))))))))
+
+;; Large smooth 1D steady meshes must converge cleanly at the binary64 residual floor without stalling.
+(def steady-mesh () -> bool
+  (let* ((a (must (c/heat-boundary 'fixed 1000.0 0.0 0.0))) (b (must (c/heat-boundary 'fixed 300.0 0.0 0.0)))
+         (lim (c/heat-default-limits))
+         (s600 (c/heat-cond-1d-steady 'slab (uniform-nodes 0.0 1.0 0 600 (f64-vec-make 600 0.0)) 1.0 10.0 0.001 300.0 a b lim))
+         (s1000 (c/heat-cond-1d-steady 'slab (uniform-nodes 0.0 1.0 0 1000 (f64-vec-make 1000 0.0)) 1.0 10.0 0.001 300.0 a b lim)))
+    (and (match s600 ((r/Err _) nil) ((r/Ok s) (and (near (r/Ok (c/heatsteady-inlet s)) 9450.0 1.0e-8)
+                                                    (near (r/Ok (c/heatsteady-outlet s)) 9450.0 1.0e-8))))
+         (match s1000 ((r/Err _) nil) ((r/Ok s) (and (near (r/Ok (c/heatsteady-inlet s)) 9450.0 1.0e-8)
+                                                     (near (r/Ok (c/heatsteady-outlet s)) 9450.0 1.0e-8)))))))
+
+;; Subnormal C_r must take the exact zero-C_r limit in crossflow effectiveness, inverse, and rating.
+(def subnormal-cr () -> bool
+  (and (near (hx/heat-ntu-effectiveness 'cross-max-mixed 1.0 5.0e-324) 0.6321205588285577 1.0e-15)
+       (near (hx/heat-ntu-effectiveness 'cross-max-mixed 1.0 1.0e-320) 0.6321205588285577 1.0e-15)
+       (near (hx/heat-ntu-effectiveness 'cross-min-mixed 0.6 5.0e-324) 0.4511883639059735 1.0e-15)
+       (near (hx/heat-ntu-effectiveness 'cross-min-mixed 1.4 5.0e-324) 0.7534030360583935 1.0e-15)
+       (near (hx/heat-effectiveness-to-ntu 'cross-max-mixed 0.7 5.0e-324) 1.2039728043259361 1.0e-14)
+       (near (hx/heat-effectiveness-to-ntu 'cross-min-mixed 0.7 5.0e-324) 1.2039728043259361 1.0e-14)
+       (match (hx/heat-exchanger-rate 'cross-max-mixed 1.0e-300 1.0e-300 2.0e23 400.0 300.0)
+         ((r/Err _) nil)
+         ((r/Ok rt) (and (near (r/Ok (hx/heatrating-duty rt)) 6.321205588285577e-299 1.0e-313)
+                         (near (r/Ok (hx/heatrating-hot-out rt)) 336.7879441171442 1.0e-12))))))
+
+;; Narrow-gap high-m annular fins must preserve m*(b-a) instead of subtracting rounded m*b - m*a.
+(def annular-gap () -> bool
+  (and (near (hx/heat-fin-efficiency 'annular 3.0e15 1.0 (f64+ 1.0 2.220446049250313e-16)) 0.874345284582572 1.0e-14)
+       (near (hx/heat-fin-efficiency 'annular 1.0e16 1.0 (f64+ 1.0 1.0e-15)) 0.09007199250645131 1.0e-14)
+       (near (hx/heat-fin-efficiency 'annular 1.0e17 1.0 (f64+ 1.0 2.220446049250313e-16)) 0.04503599627370496 1.0e-14)))
+
+;; Check a two-surface radiosity solve for expected net power on surface 0 and exact pairwise conservation.
+(def- pair-ok? ((res (r/Result rad/HeatRadiosity str)) (ref f64) (tol f64)) -> bool
+  (match res
+    ((r/Err _) nil)
+    ((r/Ok v) (let* ((q (rad/heatradiosity-q v)) (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1)))
+                (and (near (r/Ok q0) ref tol) (f64= (f64+ q0 q1) 0.0))))))
+
+;; Extreme-aspect parallel strips, short cylinders, and tiny/huge/wide-ratio enclosures must stay accurate.
+(def rad-extremes () -> bool
+  (let* ((lim (c/heat-default-limits)) (m0 (i64-vec-from-list (list 0 0)))
+         (q-tiny (rad/heat-radiosity-solve 2 (fv (1.0e-200 1.0e-200)) (fv (0.8 0.8))
+                   (fv (0.9999999999999999 1.0e-130 1.0e-130 0.9999999999999999)) m0 (fv (1.0e30 5.0e29)) lim))
+         (q-huge (rad/heat-radiosity-solve 2 (fv (1.0e280 1.0e280)) (fv (1.0 1.0))
+                   (fv (1.0 1.0e-280 1.0e-280 1.0)) m0 (fv (1.0e-10 5.0e-11)) lim))
+         (q-ratio (rad/heat-radiosity-solve 2 (fv (1.0 1.0e200)) (fv (1.0 1.0))
+                    (fv (0.0 1.0 1.0e-200 1.0)) m0 (fv (1.0e-30 2.0e-30)) lim))
+         (q-wide (rad/heat-radiosity-solve 2 (fv (1.0e-160 1.0e160)) (fv (1.0 1.0))
+                   (fv (0.0 1.0 1.0e-320 1.0)) m0 (fv (1000.0 300.0)) lim))
+         (q-m1 (rad/heat-radiosity-solve 2 (fv (1.0e15 2.0e15)) (fv (1.0 1.0))
+                 (fv (1.0 1.5e-323 1.0e-323 1.0)) m0 (fv (1.0e20 5.0e19)) lim))
+         (q-m2 (rad/heat-radiosity-solve 2 (fv (1.0 1.0e10)) (fv (1.0 1.0))
+                 (fv (1.0 2.0e-308 2.0e-318 1.0)) m0 (fv (1.0e20 5.0e19)) lim))
+         (m3 (i64-vec-from-list (list 0 0 0)))
+         (f-c (fv (1.0 0.0 0.0 1.0 0.0 1.0e-290 1.0 1.0e-290 0.0)))
+         (q-c (rad/heat-radiosity-solve 3 (fv (1.0e300 1.0e-30 1.0e-30)) (fv (1.0 1.0 1.0))
+                f-c m3 (fv (1000.0 500.0 (f64/ 1000.0 3.0))) lim))
+         (q-chi (rad/heat-radiosity-solve 3 (fv (1.0e300 1.0e-30 1.0e-30)) (fv (1.0 1.0 1.0))
+                  f-c m3 (fv (1.0e42 5.0e41 (f64/ 1.0e42 3.0))) lim)))
+    (and (near (rad/heat-view-factor 'parallel 1.0e160 1.0 1.0) 0.41421356237309504 1.0e-14)
+         (near (rad/heat-view-factor 'parallel 1.0e200 2.0 1.0) 0.6180339887498949 1.0e-14)
+         (near (rad/heat-view-factor-aligned 1.0 2.0 1.0e200 3.0 1.0) 0.7872742074086786 1.0e-14)
+         (near (rad/heat-view-factor 'cylinder-in 0.5 1.0 1.0e-200) 1.1453303747256391e-200 1.0e-214)
+         (near (rad/heat-view-factor 'cylinder-in 0.999 1.0 1.0e-200) 5.0024087244463694e-198 1.0e-211)
+         (pair-ok? q-tiny 5.3159760178125e-218 1.0e-231)
+         (pair-ok? q-huge 5.3159760178125e-48 1.0e-61)
+         (pair-ok? q-ratio -8.5055616285e-127 1.0e-140)
+         (pair-ok? q-wide 5.62441307825017e-156 1.0e-169)
+         (pair-ok? q-m1 9.1925439358098875e-236 1.0e-249)
+         (pair-ok? q-m2 1.0631958514863244e-235 1.0e-248)
+         (match q-c ((r/Err _) nil) ((r/Ok v) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q v) 0)) 5.4581729071778553e-26 1.0e-39)))
+         (match q-chi ((r/Err _) nil) ((r/Ok v) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q v) 0)) 5.4581729071778553e130 1.0e117))))))
+
+;; Do not short-circuit across categories: the old implementation must show every failing row.
+(def main () -> str
+  (let ((a (aligned)) (b (perpendicular)) (c0 (steady)) (d (transient)) (e (flux)) (f (reciprocity))
+        (g (steady-mesh)) (h (subnormal-cr)) (i (annular-gap)) (j (rad-extremes)))
+    (cat (if (and a b c0 d e f g h i j) "HEAT_REVIEW_OK " "HEAT_REVIEW_FAIL ")
+         "aligned=" (str a) " perpendicular=" (str b) " steady=" (str c0) " transient=" (str d)
+         " flux=" (str e) " reciprocity=" (str f) " mesh=" (str g) " subcr=" (str h)
+         " annular=" (str i) " radext=" (str j))))

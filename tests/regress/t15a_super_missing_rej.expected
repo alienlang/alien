@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: types (str i64) must implement supertrait convert required by bijection

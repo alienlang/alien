@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: (a Show) and :where (Show a) are the same constraint and share one specialization naming rule.
+(trait (Show a) (shw ((v a)) -> str))
+(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+(impl (Show str) (def shw ((v str)) -> str v))
+(def (s1 (a Show)) ((x a)) -> str (shw x))
+(def (s2 a :where (Show a)) ((x a)) -> str (shw x))
+(def (s3 a b :where (Show a) (Show b)) ((x a) (y b)) -> str (cat (shw x) (shw y)))
+(def main () -> (list str) (list (s1 1) (s2 2) (s1 "a") (s2 "b") (s3 3 "c") (__xat_impl_show_i64_shw 7)))

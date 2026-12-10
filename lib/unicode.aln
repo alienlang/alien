@@ -1,0 +1,462 @@
+;;; lib/unicode.aln -- Pure zero-dependency Unicode 16.0.0 text library: UTF-8, UAX #15 normalization, full
+;;; case mapping and folding, UAX #29 segmentation, character properties and terminal display width
+;;; Usage:
+;;;   (import unicode :as uc)
+;;;   (uc/nfkc "ﬁve Ⅻ")                ; -> (res/Ok "five XII")
+;;;   (uc/case-fold "Straße")          ; -> (res/Ok "strasse")
+;;;   (uc/grapheme-count "नमस्ते")       ; -> (res/Ok 3)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`); imports only `result` and its own shards (unicode_utf8,
+;;; unicode_norm, unicode_case, unicode_seg and the generated unicode_data_* tables, built from the
+;;; Unicode 16.0.0 UCD by tools/scripts/gen-unicode-tables.aln). Nothing raises: text functions take any value and
+;;; return (res/Ok v) or (res/Err "unicode: ..."), for a non-string, ill-formed UTF-8 (overlong forms, surrogates,
+;;; values above U+10FFFF, truncated sequences) or a result over 64 MiB; code point functions take any value and
+;;; answer "" or -1 for anything that is not an integer in 0..0x10FFFF.
+
+(module unicode
+  (export unicode-version
+          utf8-valid? utf8-check utf8-error-offset utf8-sanitize utf8-encode utf8-code-points utf8-from-code-points
+          utf8-count utf8-decode-at utf8-next cp-fold
+          nfc nfd nfkc nfkd normalize nfc? nfd? nfkc? nfkd? quick-check
+          to-lower to-upper to-title case-fold case-fold-simple to-lower-turkic to-upper-turkic to-title-turkic
+          case-fold-turkic caseless-equal? canonical-caseless-equal?
+          cp-to-lower cp-to-upper cp-to-title cp-case-fold cased? case-ignorable? lowercase? uppercase?
+          graphemes grapheme-count grapheme-bounds grapheme-next words word-bounds sentences sentence-bounds
+          general-category general-category-name script script-name east-asian-width default-ignorable? emoji?
+          combining-class cp-width display-width display-width-cjk)
+  (import result :as res)
+  (import unicode_utf8 :as u)
+  (import unicode_norm :as nm)
+  (import unicode_case :as cs)
+  (import unicode_seg :as sg)
+  (import unicode_data_prop :as pd)
+
+  ;; The Unicode Character Database version every table was generated from.
+  (def unicode-version () -> str
+    "16.0.0")
+
+  ;; ---------------------------------------------------------------------------
+  ;; Argument checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unchecked view of x at another static type; callers test the runtime type first.
+  (def- (narrow a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; x as a string, or Err for any other value.
+  (def- (text a) ((x a)) -> (res/Result str str)
+    (if (stringp x) (res/Ok (str x)) (res/Err "unicode: expected a string")))
+
+  ;; x as a code point (0..0x10FFFF, surrogates included), or -1.
+  (def- (cp-of a) ((x a)) -> i64
+    (if (fixnump x)
+      (let (((v i64) (narrow x))) (if (and (fx>= v 0) (fx<= v 1114111)) v -1))
+      -1))
+
+  ;; Applies a string function to x after the type check.
+  (def- (with-text a b) ((x a) (f (fn (str) (res/Result b str)))) -> (res/Result b str)
+    (match (text x) ((res/Ok s) (funcall f s)) ((res/Err e) (res/Err e))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; UTF-8
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when x is a string of well-formed UTF-8.
+  (def (utf8-valid? a) ((x a)) -> bool
+    (and (stringp x) (let ((s (str x))) (fx>= (u/valid-to s 0 (len s)) (len s)))))
+
+  ;; Ok x when x is well-formed UTF-8, else Err naming the byte offset of the first ill-formed sequence.
+  (def (utf8-check a) ((x a)) -> (res/Result str str)
+    (with-text x
+      (lambda ((s str)) -> (res/Result str str)
+        (let ((j (u/valid-to s 0 (len s))))
+          (if (fx>= j (len s)) (res/Ok s) (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))))))
+
+  ;; Byte offset of the first ill-formed sequence of x, -1 when x is well-formed, or 0 when x is not a string.
+  (def (utf8-error-offset a) ((x a)) -> i64
+    (if (stringp x)
+      (let* ((s (str x)) (j (u/valid-to s 0 (len s)))) (if (fx>= j (len s)) -1 j))
+      0))
+
+  ;; x with every maximal ill-formed subpart replaced by U+FFFD (Unicode 16.0 section 3.9); Err only for a
+  ;; non-string or a repaired string over 64 MiB.
+  (def (utf8-sanitize a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (u/sanitize s))))
+
+  ;; UTF-8 encoding of a Unicode scalar value, or Err for surrogates, out-of-range values and non-integers.
+  (def (utf8-encode a) ((x a)) -> (res/Result str str)
+    (let ((cp (cp-of x)))
+      (if (u/scalar? cp)
+        (res/Ok (strbuf-to-str (u/push-cp (strbuf-new 4) cp)))
+        (res/Err "unicode: not a Unicode scalar value"))))
+
+  ;; Collects the scalars of s from byte i in reverse.
+  (def- cps-loop ((s str) (n i64) (i i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let ((d (u/dec s i n)))
+        (if (fx< d 0)
+          (res/Err (cat "unicode: invalid UTF-8 at byte " (str i)))
+          (cps-loop s n (fx+ i (fxand d 7)) (cons (fxshr d 3) acc))))))
+
+  ;; The scalar values of x in order.
+  (def (utf8-code-points a) ((x a)) -> (res/Result (list i64) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (cps-loop s (len s) 0 nil))))
+
+  ;; Encodes the remaining values of xs (any value: an improper tail is an Err, not a raise); fails on the first
+  ;; element that is not a scalar.
+  (def- (enc-loop a) ((xs a) (out !strbuf) (k i64)) -> (res/Result str str)
+    (cond
+      ((null xs) (res/Ok (strbuf-to-str out)))
+      ((not (pairp xs)) (res/Err "unicode: expected a proper list of code points"))
+      (t (let* (((l (list a)) (narrow xs)) (cp (cp-of (car l))) (rest (narrow (cdr l))))
+           (cond
+             ((not (u/scalar? cp)) (res/Err (cat "unicode: element " (str k) " is not a Unicode scalar value")))
+             ((fx> (fx+ (strbuf-len out) (u/cp-len cp)) (u/max-bytes)) (res/Err (u/limit-error)))
+             (t (enc-loop rest (u/push-cp out cp) (fx+ k 1))))))))
+
+  ;; The UTF-8 string of a list of scalar values (a non-list, an improper list or a non-scalar element is an Err).
+  (def (utf8-from-code-points a) ((xs a)) -> (res/Result str str)
+    (cond ((null xs) (res/Ok ""))
+          ((pairp xs) (enc-loop xs (strbuf-new 64) 0))
+          (t (res/Err "unicode: expected a list of code points"))))
+
+  ;; Number of scalars in x.
+  (def (utf8-count a) ((x a)) -> (res/Result i64 str)
+    (with-text x
+      (lambda ((s str)) -> (res/Result i64 str)
+        (let ((j (u/valid-to s 0 (len s))))
+          (if (fx>= j (len s))
+            (res/Ok (u/count-cps s 0 (len s) 0))
+            (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))))))
+
+  ;; True when i is an exact integer index into string x.
+  (def- (index-in? a b) ((x a) (i b)) -> bool
+    (and (stringp x) (fixnump i) (let (((k i64) (narrow i))) (and (fx>= k 0) (fx< k (len (str x)))))))
+
+  ;; Scalar at byte i of x, or -1 when x is not a string, i is out of range or the bytes there are ill-formed.
+  (def (utf8-decode-at a b) ((x a) (i b)) -> i64
+    (if (index-in? x i)
+      (let* ((s (str x)) ((k i64) (narrow i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fxshr d 3)))
+      -1))
+
+  ;; Byte offset just after the scalar at byte i of x, or -1 under the conditions of utf8-decode-at.
+  (def (utf8-next a b) ((x a) (i b)) -> i64
+    (if (index-in? x i)
+      (let* ((s (str x)) ((k i64) (narrow i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fx+ k (fxand d 7))))
+      -1))
+
+  ;; Folds f over the scalars of s from byte i, reading each maximal ill-formed subpart as U+FFFD.
+  (def- (fold-loop b !e) ((s str) (n i64) (i i64) (acc b) (f (fn (b i64) b !e))) -> b !e
+    (if (fx>= i n)
+      acc
+      (let ((d (u/dec s i n)))
+        (if (fx< d 0)
+          (fold-loop s n (fx+ i (u/bad-len s i n)) (funcall f acc 65533) f)
+          (fold-loop s n (fx+ i (fxand d 7)) (funcall f acc (fxshr d 3)) f)))))
+
+  ;; (f ... (f (f init cp0) cp1) ...) over the scalars of x, never raising: each maximal ill-formed subpart is
+  ;; passed as U+FFFD, and a non-string x folds nothing.
+  (def (cp-fold a b !e) ((x a) (init b) (f (fn (b i64) b !e))) -> b !e
+    (if (stringp x) (let ((s (str x))) (fold-loop s (len s) 0 init f)) init))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Normalization (UAX #15)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Normalization Form C (canonical decomposition, then canonical composition) of x.
+  (def (nfc a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 0))))
+
+  ;; Normalization Form D (canonical decomposition) of x.
+  (def (nfd a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 1))))
+
+  ;; Normalization Form KC (compatibility decomposition, then canonical composition) of x.
+  (def (nfkc a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 2))))
+
+  ;; Normalization Form KD (compatibility decomposition) of x.
+  (def (nfkd a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 3))))
+
+  ;; Form number of 'nfc, 'nfd, 'nfkc or 'nfkd (or the strings "NFC" ... in any case), else -1.
+  (def- (form-of a) ((form a)) -> i64
+    (let ((name (cond ((symbolp form) (string-downcase (str form)))
+                      ((stringp form) (string-downcase (str form)))
+                      (t ""))))
+      (cond ((equal name "nfc") 0) ((equal name "nfd") 1) ((equal name "nfkc") 2) ((equal name "nfkd") 3) (t -1))))
+
+  ;; x in the normalization form named by form ('nfc, 'nfd, 'nfkc or 'nfkd, or a string such as "NFKC").
+  (def (normalize a b) ((form a) (x b)) -> (res/Result str str)
+    (let ((f (form-of form)))
+      (if (fx< f 0)
+        (res/Err "unicode: unknown normalization form")
+        (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s f))))))
+
+  ;; True when x is a well-formed UTF-8 string already in form f.
+  (def- (is-form a) ((x a) (f i64)) -> bool
+    (and (stringp x) (nm/normalized? (str x) f)))
+
+  ;; True when x is a string in Normalization Form C.
+  (def (nfc? a) ((x a)) -> bool (is-form x 0))
+
+  ;; True when x is a string in Normalization Form D.
+  (def (nfd? a) ((x a)) -> bool (is-form x 1))
+
+  ;; True when x is a string in Normalization Form KC.
+  (def (nfkc? a) ((x a)) -> bool (is-form x 2))
+
+  ;; True when x is a string in Normalization Form KD.
+  (def (nfkd? a) ((x a)) -> bool (is-form x 3))
+
+  ;; UAX #15 quick check of x under form ('nfc, 'nfd, 'nfkc, 'nfkd): 'yes, 'maybe or 'no ('no also for an unknown
+  ;; form, a non-string or ill-formed UTF-8).
+  (def (quick-check a b) ((form a) (x b)) -> sym
+    (let ((f (form-of form)))
+      (if (or (fx< f 0) (not (stringp x)))
+        'no
+        (let ((q (nm/quick-check (str x) f))) (cond ((fx= q 0) 'yes) ((fx= q 1) 'maybe) (t 'no))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Case mapping and folding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Full lowercase of x (SpecialCasing.txt mappings and Final_Sigma).
+  (def (to-lower a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 0 nil))))
+
+  ;; Full uppercase of x.
+  (def (to-upper a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 1 nil))))
+
+  ;; Titlecase of x: in each UAX #29 word, the first cased character to titlecase and the rest to lowercase.
+  (def (to-title a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/title-case s nil))))
+
+  ;; Full case folding of x (CaseFolding.txt statuses C and F), for caseless matching.
+  (def (case-fold a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 3 nil))))
+
+  ;; Simple case folding of x (statuses C and S): one code point for one, so offsets are preserved per character.
+  (def (case-fold-simple a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 4 nil))))
+
+  ;; Lowercase of x under the Turkish and Azerbaijani rules (I to dotless i, U+0130 to i, I U+0307 to i).
+  (def (to-lower-turkic a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 0 t))))
+
+  ;; Uppercase of x under the Turkish and Azerbaijani rules (i to U+0130).
+  (def (to-upper-turkic a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 1 t))))
+
+  ;; Titlecase of x under the Turkish and Azerbaijani rules.
+  (def (to-title-turkic a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/title-case s t))))
+
+  ;; Full case folding of x with the Turkic status T mappings (I to dotless i, U+0130 to i).
+  (def (case-fold-turkic a) ((x a)) -> (res/Result str str)
+    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 3 t))))
+
+  ;; True when two strings match under default caseless matching (Unicode 16.0 D144: equal full case foldings).
+  (def (caseless-equal? a b) ((x a) (y b)) -> bool
+    (match (case-fold x)
+      ((res/Ok fx) (match (case-fold y) ((res/Ok fy) (equal fx fy)) (_ nil)))
+      (_ nil)))
+
+  ;; Canonical caseless key NFD(fold(NFD(s))) (Unicode 16.0 D145), or "" with ok nil on error.
+  (def- canon-key ((s str)) -> (res/Result str str)
+    (match (nm/normalize s 1)
+      ((res/Ok d) (match (cs/map-case d 3 nil) ((res/Ok f) (nm/normalize f 1)) ((res/Err e) (res/Err e))))
+      ((res/Err e) (res/Err e))))
+
+  ;; True when two strings match under canonical caseless matching (D145), so precomposed and decomposed
+  ;; spellings compare equal.
+  (def (canonical-caseless-equal? a b) ((x a) (y b)) -> bool
+    (and (stringp x) (stringp y)
+         (match (canon-key (str x))
+           ((res/Ok kx) (match (canon-key (str y)) ((res/Ok ky) (equal kx ky)) (_ nil)))
+           (_ nil))))
+
+  ;; Simple mapping of code point x under op, x itself for unmapped code points, or -1 for a non-code point.
+  (def- (cp-map a) ((x a) (op i64)) -> i64
+    (let ((cp (cp-of x))) (if (fx< cp 0) -1 (cs/simple-map cp op))))
+
+  ;; Simple lowercase mapping of a code point (UnicodeData.txt), or -1 for a non-code point.
+  (def (cp-to-lower a) ((x a)) -> i64 (cp-map x 0))
+
+  ;; Simple uppercase mapping of a code point, or -1.
+  (def (cp-to-upper a) ((x a)) -> i64 (cp-map x 1))
+
+  ;; Simple titlecase mapping of a code point, or -1.
+  (def (cp-to-title a) ((x a)) -> i64 (cp-map x 2))
+
+  ;; Simple case folding of a code point (statuses C and S), or -1.
+  (def (cp-case-fold a) ((x a)) -> i64 (cp-map x 4))
+
+  ;; True for a code point with the Cased property.
+  (def (cased? a) ((x a)) -> bool (let ((cp (cp-of x))) (and (fx>= cp 0) (cs/cased? cp))))
+
+  ;; True for a code point with the Case_Ignorable property.
+  (def (case-ignorable? a) ((x a)) -> bool (let ((cp (cp-of x))) (and (fx>= cp 0) (cs/case-ignorable? cp))))
+
+  ;; True for a code point with the Lowercase property.
+  (def (lowercase? a) ((x a)) -> bool (let ((cp (cp-of x))) (and (fx>= cp 0) (cs/lowercase? cp))))
+
+  ;; True for a code point with the Uppercase property.
+  (def (uppercase? a) ((x a)) -> bool (let ((cp (cp-of x))) (and (fx>= cp 0) (cs/uppercase? cp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Segmentation (UAX #29)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The substrings of s between consecutive boundaries bs (offsets in order, 0 first).
+  (def- pieces ((s str) (bs (list i64)) (acc (list str))) -> (list str)
+    (if (or (null bs) (null (cdr bs)))
+      (reverse acc)
+      (pieces s (cdr bs) (cons (sub s (car bs) (cadr bs)) acc))))
+
+  ;; Splits a string at the boundaries a segmenter returns.
+  (def- split-with ((r (res/Result (list i64) str)) (s str)) -> (res/Result (list str) str)
+    (match r ((res/Ok bs) (res/Ok (pieces s bs nil))) ((res/Err e) (res/Err e))))
+
+  ;; The extended grapheme clusters of x (UAX #29, emoji ZWJ sequences and Indic conjuncts included).
+  (def (graphemes a) ((x a)) -> (res/Result (list str) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/grapheme-bounds s) s))))
+
+  ;; Number of extended grapheme clusters of x.
+  (def (grapheme-count a) ((x a)) -> (res/Result i64 str)
+    (with-text x
+      (lambda ((s str)) -> (res/Result i64 str)
+        (let ((k (sg/grapheme-count s)))
+          (if (fx< k 0) (res/Err (cat "unicode: invalid UTF-8 at byte " (str (u/valid-to s 0 (len s))))) (res/Ok k))))))
+
+  ;; Grapheme cluster boundaries of x as byte offsets, 0 and (len x) included.
+  (def (grapheme-bounds a) ((x a)) -> (res/Result (list i64) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/grapheme-bounds s))))
+
+  ;; The grapheme cluster boundary after the boundary i of x (0, or a value grapheme-next returned), or -1 when x
+  ;; is not a string, i is not in 0..(len x) - 1 or the UTF-8 at i is ill-formed.
+  (def (grapheme-next a b) ((x a) (i b)) -> i64
+    (if (index-in? x i)
+      (let ((s (str x)) ((k i64) (narrow i))) (sg/grapheme-next s k (len s)))
+      -1))
+
+  ;; The UAX #29 word segments of x: words, and the spaces and punctuation between them.
+  (def (words a) ((x a)) -> (res/Result (list str) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/word-bounds s) s))))
+
+  ;; Word boundaries of x as byte offsets, 0 and (len x) included.
+  (def (word-bounds a) ((x a)) -> (res/Result (list i64) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/word-bounds s))))
+
+  ;; The UAX #29 sentences of x.
+  (def (sentences a) ((x a)) -> (res/Result (list str) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/sentence-bounds s) s))))
+
+  ;; Sentence boundaries of x as byte offsets, 0 and (len x) included.
+  (def (sentence-bounds a) ((x a)) -> (res/Result (list i64) str)
+    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/sentence-bounds s))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Properties and display width
+  ;; ---------------------------------------------------------------------------
+
+  ;; General_Category alias of a code point ("Lu", "Cn" for unassigned), or "" for a non-code point.
+  (def (general-category a) ((x a)) -> str
+    (let ((cp (cp-of x))) (if (fx< cp 0) "" (pd/gc-abbrev (pd/gc-of cp)))))
+
+  ;; Long General_Category name ("Uppercase_Letter"), or "".
+  (def (general-category-name a) ((x a)) -> str
+    (let ((cp (cp-of x))) (if (fx< cp 0) "" (pd/gc-long-name (pd/gc-of cp)))))
+
+  ;; ISO 15924 Script code of a code point ("Latn", "Zyyy" Common, "Zinh" Inherited, "Zzzz" Unknown), or "".
+  (def (script a) ((x a)) -> str
+    (let ((cp (cp-of x))) (if (fx< cp 0) "" (pd/script-code (pd/script-of cp)))))
+
+  ;; Long Script name ("Latin"), or "".
+  (def (script-name a) ((x a)) -> str
+    (let ((cp (cp-of x))) (if (fx< cp 0) "" (pd/script-long-name (pd/script-of cp)))))
+
+  ;; East_Asian_Width of a code point: "A", "F", "H", "N", "Na" or "W", or "".
+  (def (east-asian-width a) ((x a)) -> str
+    (let ((cp (cp-of x))) (if (fx< cp 0) "" (pd/eaw-abbrev (pd/misc-eaw (pd/misc-of cp))))))
+
+  ;; True for a code point with the Default_Ignorable_Code_Point property.
+  (def (default-ignorable? a) ((x a)) -> bool
+    (let ((cp (cp-of x))) (and (fx>= cp 0) (fx= (fxand (pd/misc-flags (pd/misc-of cp)) 1) 1))))
+
+  ;; True for a code point with the Emoji property (emoji-data.txt).
+  (def (emoji? a) ((x a)) -> bool
+    (let ((cp (cp-of x))) (and (fx>= cp 0) (fx= (fxand (pd/misc-flags (pd/misc-of cp)) 2) 2))))
+
+  ;; Canonical_Combining_Class of a code point, or -1 for a non-code point.
+  (def (combining-class a) ((x a)) -> i64
+    (let ((cp (cp-of x))) (if (fx< cp 0) -1 (nm/ccc-of cp))))
+
+  ;; Terminal width class of a scalar: 0, 1, 2, or 3 for East Asian ambiguous.
+  (def- width-class ((cp i64)) -> i64
+    (if (and (fx>= cp 32) (fx< cp 127)) 1 (pd/misc-width (pd/misc-of cp))))
+
+  ;; Terminal columns of one code point: 0 for controls, combining and default-ignorable characters and Hangul
+  ;; medial vowels and final consonants, 2 for East_Asian_Width W and F, else 1 (ambiguous counts 1); -1 for a
+  ;; non-code point.
+  (def (cp-width a) ((x a)) -> i64
+    (let ((cp (cp-of x))) (if (fx< cp 0) -1 (let ((w (width-class cp))) (if (fx= w 3) 1 w)))))
+
+  ;; True for a regional indicator U+1F1E6..U+1F1FF.
+  (def- ri? ((cp i64)) -> bool
+    (and (fx>= cp 127462) (fx<= cp 127487)))
+
+  ;; Columns of a finished cluster whose first scalar is first (-1: no cluster yet): 2 for a regional-indicator
+  ;; pair (ri: its second scalar is one too) or an emoji with U+FE0F (vs), else the first scalar's class, with amb
+  ;; for East Asian ambiguous.
+  (def- cluster-cols ((first i64) (ri bool) (vs bool) (amb i64)) -> i64
+    (cond
+      ((fx< first 0) 0)
+      ((and (fx>= first 32) (fx< first 127)) 1)
+      ((fx= first 65533) amb)
+      ((and ri (ri? first)) 2)
+      ((and vs (emoji? first)) 2)
+      (t (let ((w (width-class first))) (if (fx= w 3) amb w)))))
+
+  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy): st is the
+  ;; grapheme state, first the first scalar of the open cluster, pos its scalar count, ri and vs the flags of
+  ;; cluster-cols and acc the columns of the clusters already closed. Printable ASCII and U+FFFD are decided inline:
+  ;; like any plain character (Grapheme_Cluster_Break Other, not pictographic) they start a cluster unless they follow
+  ;; Prepend, and leave the state at 0.
+  (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64))
+                    -> i64
+    (if (fx>= i n)
+      (fx+ acc (cluster-cols first ri vs amb))
+      (let* ((b (byte s i))
+             (d (if (and (fx>= b 32) (fx< b 127)) (fxor (fxshl b 3) 1) (u/dec s i n)))
+             (cp (if (fx< d 0) 65533 (fxshr d 3)))
+             (j (if (fx< d 0) (fx+ i (u/bad-len s i n)) (fx+ i (fxand d 7)))))
+        (cond
+          ((not (or (fx< d 0) (and (fx>= b 32) (fx< b 127)))) (width-step s n j amb st first pos ri vs acc cp))
+          ((fx= (fxand st 15) 7) (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc))
+          (t (width-scan s n j amb 0 cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb))))))))
+
+  ;; width-scan over the scalar cp, which ends at byte j: a grapheme state step that opens a cluster or extends one.
+  (def- width-step ((s str) (n i64) (j i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64)
+                    (cp i64)) -> i64
+    (let ((r (sg/grapheme-step st cp)))
+      (if (fx>= r 512)
+        (width-scan s n j amb (fxand r 511) cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))
+        (width-scan s n j amb r first (fx+ pos 1) (or ri (and (fx= pos 1) (ri? cp))) (or vs (fx= cp 65039)) acc))))
+
+  ;; Columns of x on a terminal: the sum over its grapheme clusters, each as wide as its first character, or 2 for
+  ;; an emoji with U+FE0F or a regional-indicator flag pair; each maximal ill-formed subpart counts as U+FFFD (an
+  ;; East Asian ambiguous character) and a non-string as 0. Linear, with no copy of the input.
+  (def- (width-of a) ((x a) (amb i64)) -> i64
+    (if (stringp x)
+      (let ((s (str x))) (width-scan s (len s) 0 amb (sg/grapheme-start) -1 0 nil nil 0))
+      0))
+
+  ;; Terminal columns of x with East Asian ambiguous characters one column wide.
+  (def (display-width a) ((x a)) -> i64 (width-of x 1))
+
+  ;; Terminal columns of x in an East Asian context, where ambiguous characters are two columns wide.
+  (def (display-width-cjk a) ((x a)) -> i64 (width-of x 2)))

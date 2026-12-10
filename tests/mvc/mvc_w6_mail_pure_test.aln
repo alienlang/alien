@@ -1,0 +1,91 @@
+;;; Pure mail injection tests, render tests, and serialized outbox bound.
+(import mvc.mail_core :as mc)
+(import result :as res)
+(import web.html :as html)
+(import web.types :as wt)
+
+;; Report the first broken invariant.
+(def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+
+;; Convert a test success branch into its value.
+(def- (must a) ((x (res/Result a mc/MailErr))) -> a
+  (match x ((res/Ok v) v) ((res/Err (mc/MailErrInvalid s)) (error s)) (_ (error "mail unexpectedly rejected"))))
+
+;; Construct a draft whose blind recipient is distinct from anything else in the message.
+(def- draft ((subject str) (headers (list (pair str str)))) -> mc/EmailDraft
+  (mc/make-emaildraft "sender@example.com" (list "to@example.com") (list "cc@example.com")
+    (list "hidden@example.com") "reply@example.com" subject headers))
+
+;; Repeat without depending on I/O or ambient locale.
+(def- repeat ((x str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat x (fx- n 1) (cons x acc))))
+
+;; Check line lengths and non-whitespace content up to the actual header/body separator.
+(def- header-lines ((s str) (i i64) (end i64)) -> bool
+  (let ((p (string-find s "\r\n" i)))
+    (and (fx> p i) (fx<= p end) (fx<= (fx- p i) 998)
+         (fx> (len (wt/trim-ows (sub s i p))) 0)
+         (or (fx= p end) (header-lines s (fx+ p 2) end)))))
+
+;; Long space runs may exceed the soft column target, but cannot create an empty continuation.
+(def- folding-case ((date str) (id str)) -> bool
+  (let* ((spaces (repeat " " 200 nil)) (subject (cat "abc" spaces "z" spaces))
+         (trailing (cat "left right" (repeat " " 985 nil)))
+         (msg (must (mc/mail-build (draft subject (list (cons "X-Tail" trailing))) "body" nil)))
+         (wire (must (mc/mail-render-rfc5322 msg date id))) (end (string-find wire "\r\n\r\n" 0)))
+    (check "whitespace runs do not create blank or whitespace-only header lines"
+      (and (header-lines wire 0 end) (equal (sub wire (fx+ end 4) (len wire)) "body")))
+    (check "long interior space run preserved" (fx>= (string-find wire (cat "abc" spaces "z") 0) 0))
+    (check "trailing spaces are preserved on a line containing text" (fx>= (string-find wire (cat " right" (repeat " " 985 nil) "\r\n") 0) 0))
+    (check "unfoldable trailing space run rejected"
+      (res/err-p (mc/mail-build (draft "hi" (list (cons "X-Tail" (cat "x" (repeat " " 1000 nil))))) "" nil)))))
+
+;; Validate each address slot, date, EHLO and SASL independently for both line separators.
+(def- injection-cases ((msg mc/ValidatedEmail) (date str) (id str) (sep str)) -> bool
+  (let* ((addr "ok@example.com") (bad (cat addr sep "X-Test: text")) (to (list addr)))
+    (and (check "From injection" (res/err-p (mc/mail-build (mc/make-emaildraft bad to nil nil nil "hi" nil) "" nil)))
+         (check "To injection" (res/err-p (mc/mail-build (mc/make-emaildraft addr (list bad) nil nil nil "hi" nil) "" nil)))
+         (check "Cc injection" (res/err-p (mc/mail-build (mc/make-emaildraft addr to (list bad) nil nil "hi" nil) "" nil)))
+         (check "Reply-To injection" (res/err-p (mc/mail-build (mc/make-emaildraft addr to nil nil bad "hi" nil) "" nil)))
+         (check "date injection" (res/err-p (mc/mail-render-rfc5322 msg (cat date sep "X-Test: text") id)))
+         (check "EHLO line break" (not (mc/mail-ehlo-domain-p (cat "example.com" sep "NOOP"))))
+         (check "SASL line break" (not (mc/mail-sasl-credential-p (cat "secret" sep "more")))))))
+
+;; Assert envelope-only Bcc, bounded header folding, sanitized fields and exact JSON round-trip.
+(def main () -> i64
+  (let* ((date "Thu, 01 Jan 1970 00:00:00 +0000") (id "<abc@example.com>")
+         (msg (must (mc/mail-build (draft (repeat "café " 80 nil) (list (cons "X-Many" (repeat "x " 800 nil)))) ".body\r.more" nil)))
+         (wire (must (mc/mail-render-rfc5322 msg date id)))
+         (p (must (mc/mail-build-job-payload "mail" "hello" msg date id "send-1" 3 0)))
+         (d (must (mc/mail-decode-job-payload (mc/mailjobpayload-payload-json p))))
+         (api (must (mc/mail-render-provider-json msg date id))))
+    (check "deferred HTML rejected"
+      (let ((page (html/html-render-table-page-safe "T" 0 1 (lambda ((i i64)) -> str (str i))
+                    (lambda ((i i64)) -> str "/u") "go")))
+        (match (mc/mail-build (draft "hello" nil) "" page)
+          ((res/Err e) (match e ((mc/MailErrHtmlNotMaterialized) t) (_ nil))) (_ nil))))
+    (check "UTC date roundtrip" (equal (must (mc/mail-date-utc 0)) date))
+    (check "invalid weekday" (not (mc/mail-date-p "Fri, 01 Jan 1970 00:00:00 +0000")))
+    (check "invalid message ID" (res/err-p (mc/mail-render-rfc5322 msg date "<id@example.com>\r\nBcc: nope")))
+    (check "RFC 2047" (fx>= (string-find wire "=?UTF-8?B?" 0) 0))
+    (check "all header lines bounded" (header-lines wire 0 (string-find wire "\r\n\r\n" 0)))
+    (folding-case date id)
+    (injection-cases msg date id "\r")
+    (injection-cases msg date id "\n")
+    (check "Bcc never in RFC5322" (fx< (string-find wire "hidden@example.com" 0) 0))
+    (check "Bcc in provider envelope" (fx>= (string-find api "\"bcc\":[\"hidden@example.com\"]" 0) 0))
+    (check "Bcc from decoded envelope" (not (null (member "hidden@example.com" (mc/mail-recipients (mc/maildelivery-email d))))))
+    (check "message ID stable" (equal (mc/maildelivery-msg-id d) id))
+    (check "unfoldable token" (res/err-p (mc/mail-build (draft "hi" (list (cons "X-A" (repeat "x" 1000 nil)))) "" nil)))
+    (check "reserved override" (res/err-p (mc/mail-build (draft "hi" (list (cons "bCc" "bad@example.com"))) "" nil)))
+    (check "subject injection" (res/err-p (mc/mail-build (draft "hi\r\nInjected: x" nil) "" nil)))
+    (check "SASL NUL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 0) "pass"))))
+    (check "header DEL" (not (mc/mail-http-authorization-p (cat "Bearer test" (bytes-byte 127)))))
+    (check "HTTP override" (not (mc/mail-http-headers-p (list (cons "tRaNsFeR-EnCoDiNg" "chunked")))))
+    (check "mixed line endings" (equal (mc/mail-smtp-dot-stuff ".a\r.b\n.c\r\n..d") "..a\r\n..b\r\n..c\r\n...d"))
+    (check "empty idempotency key" (res/err-p (mc/mail-build-job-payload "mail" "hello" msg date id "" 3 0)))
+    (check "serialized size cap" (res/err-p (mc/mail-build-job-payload "mail" "hello"
+      (must (mc/mail-build (draft "hello" nil) (repeat "\n" 34000 nil) nil)) date id "id" 3 0)))
+    (check "Retry-After seconds" (equal (mc/mail-retry-after-ms "11" 0) 11000))
+    (check "Retry-After date" (equal (mc/mail-retry-after-ms "Thu, 01 Jan 1970 00:01:00 GMT" 1) 59000))
+    42))

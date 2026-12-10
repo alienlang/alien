@@ -1,0 +1,453 @@
+;;; lib/acr_tls_asn1.aln -- Unified TLS/QUIC adapter over lib/x509.aln, lib/x509_ext.aln, and lib/pem.aln
+;;;
+;;; Checked with `--strict-types` (macro-free, zero-dependency). Delegates all ASN.1/DER, PEM, PKCS#8/SEC1,
+;;; X.509 v3 extension/date/SPKI parsing, and RFC 6125 hostname/IP matching to the single hardened PKI
+;;; parser stack (`lib/x509.aln`, `lib/x509_ext.aln`, `lib/x509_crypto.aln`, `lib/x509_pqc.aln`, `lib/pem.aln`).
+
+(module acr_tls_asn1
+  (export hostname-ip-literal x509-endpoint-match x509-hostname-match pem-parse-certs pem-load-system-ca
+          pem-parse-ec-key x509-self-check X509PublicKey make-x509publickey x509publickey-kind
+          x509publickey-key x509publickey-exponent X509Certificate x509certificate-tbs
+          x509certificate-sig-alg x509certificate-signature x509certificate-common-name
+          x509certificate-san-dns-names x509certificate-san-ip-names x509certificate-san-present
+          x509certificate-public-key tls-extract-cert-ed25519-pub x509-cert-pubkey decimal-at
+          x509-now-seconds x509-time-valid X509PathRes make-x509pathres x509pathres-ok x509pathres-budget
+          x509-max-sig-checks x509-issuer-eligible x509-eku-permits x509-without x509-leaf-usage-ok
+          x509-parse-list x509-parse-roots x509-load-ca-argument tls-extract-leaf-cert
+          tls-extract-cert-chain X509Extensions)
+  (import acr_net)
+  (import acr_tls_crypto)
+  (import result :as r)
+  (import pem :as pem)
+  (import x509 :as x509)
+  (import x509_crypto :as xcrypto)
+  (import x509_ext :as xext)
+  (import x509_pqc :as pqc)
+
+  ;; ============================================================
+  ;; 1. RFC 6125 hostname / IP literal matching (via x509_ext)
+  ;; ============================================================
+
+  ;; Parse an IPv4 or IPv6 literal (allowing RFC 3986 brackets around IPv6) into 4 or 16 raw bytes, or nil.
+  (def- parse-ip-literal ((s str)) -> (? str)
+    (let ((n (len s)))
+      (if (and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
+        (match (xext/x509-parse-ip-bytes (sub s 1 (fx- n 1)))
+          ((r/Ok raw) (if (fx= (len raw) 16) raw nil))
+          ((r/Err _) nil))
+        (match (xext/x509-parse-ip-bytes s)
+          ((r/Ok raw) raw)
+          ((r/Err _) nil)))))
+
+  ;; Return true when s is an IPv4 or IPv6 literal (including bracketed IPv6).
+  (def hostname-ip-literal ((s str)) -> bool
+    (not (null (parse-ip-literal s))))
+
+  ;; Match one RFC 6125 IP identity by canonical 4- or 16-byte equality.
+  (def- hostname-ip-pattern-match ((host str) (pattern str)) -> bool
+    (let ((hb (parse-ip-literal host))
+          (pb (parse-ip-literal pattern)))
+      (and (not (null hb)) (not (null pb)) (equal hb pb))))
+
+  ;; Match a DNS host against any presented dNSName SAN identity via x509_ext.
+  (def- hostname-dns-any-match ((host str) (names (list str))) -> bool
+    (and (not (null names))
+         (or (xext/x509-match-hostname (car names) host)
+             (hostname-dns-any-match host (cdr names)))))
+
+  ;; Match an IP literal against any presented iPAddress SAN identity.
+  (def- hostname-ip-any-match ((host str) (names (list str))) -> bool
+    (and (not (null names))
+         (or (hostname-ip-pattern-match host (car names))
+             (hostname-ip-any-match host (cdr names)))))
+
+  ;; Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+  (def x509-endpoint-match ((host str) (san-dns (list str)) (san-ips (list str))
+                            (common-name str) (san-present bool)) -> bool
+    (cond
+      ((hostname-ip-literal host) (hostname-ip-any-match host san-ips))
+      (san-present (hostname-dns-any-match host san-dns))
+      (t (xext/x509-match-hostname common-name host))))
+
+  ;; Match a host against SAN identities, falling back to CN only when SAN is absent.
+  (def x509-hostname-match ((host str) (san-names (list str)) (common-name str) (san-present bool)) -> bool
+    (cond
+      ((hostname-ip-literal host)
+       (and san-present (hostname-ip-any-match host san-names)))
+      (san-present (hostname-dns-any-match host san-names))
+      (t (xext/x509-match-hostname common-name host))))
+
+  ;; ============================================================
+  ;; 2. PEM certificates & private keys (via pem & x509)
+  ;; ============================================================
+
+  ;; Collect DER bytes of all CERTIFICATE blocks from decoded PEM blocks in order.
+  (def- collect-cert-blocks ((blks (list pem/PemBlock)) (acc (list str))) -> (list str)
+    (cond
+      ((null blks) (reverse acc))
+      ((equal (pem/pemblock-label (car blks)) "CERTIFICATE")
+       (collect-cert-blocks (cdr blks) (cons (pem/pemblock-bytes (car blks)) acc)))
+      (t (collect-cert-blocks (cdr blks) acc))))
+
+  ;; Extract every CERTIFICATE PEM block into raw DER byte strings (empty list on malformed PEM).
+  (def pem-parse-certs ((pem-text str)) -> (list str)
+    (match (pem/pem-decode-all pem-text)
+      ((r/Ok blks) (collect-cert-blocks blks nil))
+      ((r/Err _) nil)))
+
+  ;; Load the conventional system CA bundle, preferring Debian-style then Red Hat-style paths.
+  (def pem-load-system-ca () -> str (!fs-ro !try)
+    (let ((first (xa-try (lambda () (read-file "/etc/ssl/certs/ca-certificates.crt")))))
+      (if (eq (at first 0) 'ok) (at first 1)
+        (let ((second (xa-try (lambda () (read-file "/etc/pki/tls/certs/ca-bundle.crt")))))
+          (if (eq (at second 0) 'ok) (at second 1) "")))))
+
+  ;; Convert a parsed x509/X509PrivateKey into the TLS key pair ('p256/'ed25519/'mldsaNN . raw-secret).
+  (def- map-private-key ((k x509/X509PrivateKey)) -> (? (pair sym str))
+    (match k
+      ((x509/PrivEcdsaP256 d _pub) (cons 'p256 d))
+      ((x509/PrivEd25519 seed _pub) (cons 'ed25519 seed))
+      ((x509/PrivMldsa mk)
+       (if (fx= (len (pqc/mldsaprivkey-seed mk)) 32)
+         (cons (pqc/mldsa-kind (pqc/mldsaprivkey-level mk)) (pqc/mldsaprivkey-seed mk))
+         nil))
+      ((x509/PrivRsa _n _e _d _p _q _bits) nil)))
+
+  ;; Find the first PEM block matching label (for multi-block bundles containing certs + key).
+  (def- find-pem-block ((blks (list pem/PemBlock)) (label str)) -> (? pem/PemBlock)
+    (cond
+      ((null blks) nil)
+      ((equal (pem/pemblock-label (car blks)) label) (car blks))
+      (t (find-pem-block (cdr blks) label))))
+
+  ;; Parse a single PEM block through x509/pkcs8-parse-pem, rejecting encrypted/legacy headers.
+  (def- parse-key-block ((blk (? pem/PemBlock))) -> (? (pair sym str))
+    (if (or (null blk) (not (null (pem/pemblock-headers blk))))
+      nil
+      (match (pem/pem-encode (pem/pemblock-label blk) (pem/pemblock-bytes blk))
+        ((r/Err _) nil)
+        ((r/Ok one-pem)
+         (match (x509/pkcs8-parse-pem one-pem)
+           ((r/Ok k) (map-private-key k))
+           ((r/Err _) nil))))))
+
+  ;; Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
+  ;; (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+  ;; (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
+  (def pem-parse-ec-key ((pem-text str)) -> (? (pair sym str))
+    (match (pem/pem-decode-all pem-text)
+      ((r/Err _) nil)
+      ((r/Ok blks)
+       (let ((ec (find-pem-block blks "EC PRIVATE KEY")))
+         (if (not (null ec))
+           (parse-key-block ec)
+           (parse-key-block (find-pem-block blks "PRIVATE KEY")))))))
+
+  ;; ============================================================
+  ;; 3. X.509 v3 adapter & TLS path validation helpers
+  ;; ============================================================
+
+  ;; Public-key material decoded from SubjectPublicKeyInfo.
+  (struct X509PublicKey (kind sym) (key str) (exponent i64))
+
+  ;; Parsed extension summary exposed for TLS self-checks and adapter compatibility.
+  (struct X509Extensions
+    (san-dns-names (list str)) (san-ip-names (list str)) (san-present bool) (is-ca bool) (path-len i64)
+    (key-usage-present bool) (key-cert-sign bool) (digital-signature bool)
+    (eku-server-auth bool) (eku-client-auth bool))
+
+  ;; Parsed certificate fields required by TLS path and endpoint validation.
+  (struct X509Certificate
+    (der str) (tbs str) (sig-alg sym) (signature str)
+    (issuer str) (subject str) (not-before i64) (not-after i64)
+    (common-name str) (san-dns-names (list str)) (san-ip-names (list str)) (san-present bool)
+    (is-ca bool) (path-len i64) (key-usage-present bool) (key-cert-sign bool)
+    (digital-signature bool) (eku-server-auth bool)
+    (public-key X509PublicKey) (eku-client-auth bool))
+
+  ;; Map x509_ext SigAlg into the TLS certificate signature algorithm symbol (requiring SHA-256 PSS params).
+  (def- map-sig-alg ((sa xext/SigAlg)) -> (? sym)
+    (let ((k (xext/sigalg-kind sa)))
+      (cond
+        ((or (eq k 'ed25519) (eq k 'ecdsa-sha256) (eq k 'rsa-sha256)
+             (eq k 'mldsa44) (eq k 'mldsa65) (eq k 'mldsa87)) k)
+        ((eq k 'rsa-pss)
+         (let ((pp (xext/sigalg-pss sa)))
+           (if (and (not (null pp))
+                    (eq (xext/pssparams-hash-alg pp) 'sha256)
+                    (eq (xext/pssparams-mgf-hash pp) 'sha256)
+                    (fx= (xext/pssparams-salt-len pp) 32))
+             'rsa-pss-sha256
+             nil)))
+        (t nil))))
+
+  ;; Convert a positive BigInt modulus into big-endian bytes of exact byte width nlen.
+  (def- rsa-mod-bytes ((n int) (bits i64)) -> (? str)
+    (let ((nb (fx/ (fx+ bits 7) 8)))
+      (if (or (fx< nb 256) (fx> nb 512))
+        nil
+        (match (xcrypto/uint->bytes-be n nb)
+          ((r/Err _) nil)
+          ((r/Ok raw) (if (and (fx= (len raw) nb) (fx>= (byte raw 0) 128)) raw nil))))))
+
+  ;; Map x509_ext X509PublicKey into TLS X509PublicKey, enforcing uncompressed P-256 and 2048..4096-bit RSA.
+  (def- map-spki ((pk xext/X509PublicKey)) -> (? X509PublicKey)
+    (match pk
+      ((xext/PkEd25519 k) (if (fx= (len k) 32) (make-x509publickey 'ed25519 k 0) nil))
+      ((xext/PkEcdsa _oid curve pt)
+       (if (and (eq curve 'p256) (not (null (p256-decode-public pt))))
+         (make-x509publickey 'p256 pt 0)
+         nil))
+      ((xext/PkRsa n e bits)
+       (if (or (< e 3) (> e 4294967295))
+         nil
+         (let ((ei (f64->int (f64 e)))
+               (nb (rsa-mod-bytes n bits)))
+           (if (or (null nb) (fx= (fxand ei 1) 0)) nil (make-x509publickey 'rsa nb ei)))))
+      ((xext/PkRsaPss _n _e _bits _pp) nil)
+      ((xext/PkMldsa lvl k)
+       (if (fx= (len k) (pqc/mldsa-pk-len lvl)) (make-x509publickey (pqc/mldsa-kind lvl) k 0) nil))
+      ((xext/PkUnknown _oid _raw) nil)))
+
+  ;; True when oid appears in eku-oids (or oid-eku-any is present).
+  (def- eku-has-oid ((oids (list str)) (want str)) -> bool
+    (cond
+      ((null oids) nil)
+      ((or (equal (car oids) want) (equal (car oids) (xext/oid-eku-any))) t)
+      (t (eku-has-oid (cdr oids) want))))
+
+  ;; Fail closed on any critical extension that acr_tls does not enforce (only BC, KU, EKU, SAN are enforced).
+  (def- has-unhandled-critical-ext ((exts (list xext/RawExtension))) -> bool
+    (if (null exts)
+      nil
+      (let* ((e (car exts))
+             (oid (xext/rawextension-oid e)))
+        (if (and (xext/rawextension-critical? e)
+                 (not (or (equal oid (xext/oid-ext-basic-constraints))
+                          (equal oid (xext/oid-ext-key-usage))
+                          (equal oid (xext/oid-ext-eku))
+                          (equal oid (xext/oid-ext-san)))))
+          t
+          (has-unhandled-critical-ext (cdr exts))))))
+
+  ;; Parse an X.509 DER certificate via lib/x509.aln and project it into X509Certificate.
+  (def- x509-parse-certificate ((der str)) -> (? X509Certificate)
+    (match (x509/x509-parse-der der)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let* ((kind (map-sig-alg (xext/x509cert-sig-alg c)))
+              (key (map-spki (xext/x509cert-spki c)))
+              (nb (xext/x509cert-not-before-unix c))
+              (na (xext/x509cert-not-after-unix c))
+              (ext (xext/x509cert-extensions c))
+              (nc (xext/x509extensions-name-constraints ext))
+              (mldsa-ku-bad (match (xext/x509cert-spki c)
+                              ((xext/PkMldsa _lvl _k)
+                               (and (xext/x509extensions-has-key-usage? ext)
+                                    (not (pqc/mldsa-ku-allowed? (xext/x509extensions-key-usage-bits ext)))))
+                              (_ nil))))
+         (if (or (null kind) (null key) (fx< nb 0) (fx< na 0) (fx> nb na)
+                 mldsa-ku-bad
+                 (xext/nameconstraints-present? nc)
+                 (has-unhandled-critical-ext (xext/x509extensions-all-extensions ext)))
+           nil
+           (let* ((san (xext/x509extensions-san ext))
+                  (bc (xext/x509extensions-basic-constraints ext))
+                  (ekus (xext/x509extensions-eku-oids ext))
+                  (eku-any (null ekus))
+                  (cn-opt (xext/x509-name-cn (xext/x509cert-subject c))))
+             (make-x509certificate
+               der
+               (xext/x509cert-tbs-der c)
+               kind
+               (xext/x509cert-sig-bytes c)
+               (xext/x509name-raw-der (xext/x509cert-issuer c))
+               (xext/x509name-raw-der (xext/x509cert-subject c))
+               nb na
+               (if (null cn-opt) "" cn-opt)
+               (xext/subjectaltname-dns-names san)
+               (xext/subjectaltname-ip-strings san)
+               (xext/subjectaltname-present? san)
+               (xext/basicconstraints-ca? bc)
+               (if (xext/basicconstraints-has-path-len? bc) (xext/basicconstraints-path-len bc) -1)
+               (xext/x509extensions-has-key-usage? ext)
+               (xext/x509-has-key-usage? c (xext/ku-key-cert-sign))
+               (xext/x509-has-key-usage? c (xext/ku-digital-signature))
+               (or eku-any (eku-has-oid ekus (xext/oid-eku-server-auth)))
+               key
+               (or eku-any (eku-has-oid ekus (xext/oid-eku-client-auth))))))))))
+
+  ;; Extract Ed25519 32-byte public key structurally from an X.509 DER certificate via lib/x509.aln.
+  (def tls-extract-cert-ed25519-pub ((cert-der str)) -> (? str)
+    (match (x509/x509-parse-der cert-der)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (match (xext/x509cert-spki c)
+         ((xext/PkEd25519 k) (if (fx= (len k) 32) k nil))
+         (_ nil)))))
+
+  ;; Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
+  (def x509-cert-pubkey ((cert-der str)) -> (? str)
+    (tls-extract-cert-ed25519-pub cert-der))
+
+  ;; Wrap a raw BasicConstraints extnValue byte list inside an Extensions SEQUENCE and parse via x509_ext.
+  (def- x509-bc-probe ((bytes (list i64)) (acc (list str))) -> (? xext/BasicConstraints)
+    (if (null bytes)
+      (let* ((val (bytes-concat (reverse acc)))
+             (ext (cat (bytes-byte 48) (bytes-byte (fx+ 7 (len val)))
+                       (bytes-byte 6) (bytes-byte 3) (bytes-byte 85) (bytes-byte 29) (bytes-byte 19)
+                       (bytes-byte 4) (bytes-byte (len val)) val))
+             (seq (cat (bytes-byte 48) (bytes-byte (len ext)) ext)))
+        (match (xext/parse-extensions-der seq 0 (len seq) (xext/x509-default-limits) t)
+          ((r/Ok ex) (xext/x509extensions-basic-constraints ex))
+          ((r/Err _) nil)))
+      (x509-bc-probe (cdr bytes) (cons (bytes-byte (car bytes)) acc))))
+
+  ;; A CA certificate stub valid from nb through na, for validity-window checks.
+  (def- x509-window-cert ((nb i64) (na i64)) -> X509Certificate
+    (make-x509certificate "" "" 'none "" "" "" nb na "" nil nil nil t -1 nil nil nil t (make-x509publickey 'none "" 0) t))
+
+  ;; Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
+  ;; certificate validity window under the trailing epoch clock.
+  (def x509-self-check () -> bool
+    (let ((empty (x509-bc-probe (list 48 0) nil))
+          (ca (x509-bc-probe (list 48 3 1 1 255) nil))
+          (ca0 (x509-bc-probe (list 48 6 1 1 255 2 1 0) nil))
+          (v6 (parse-ip-literal "::ffff:127.0.0.1")))
+      (and (not (null empty)) (not (xext/basicconstraints-ca? empty)) (not (xext/basicconstraints-has-path-len? empty))
+           (not (null ca)) (xext/basicconstraints-ca? ca) (not (xext/basicconstraints-has-path-len? ca))
+           (not (null ca0)) (xext/basicconstraints-ca? ca0) (xext/basicconstraints-has-path-len? ca0)
+           (fx= (xext/basicconstraints-path-len ca0) 0)
+           (null (x509-bc-probe (list 48 2 255 255) nil))
+           (null (x509-bc-probe (list 48 3 1 1 1) nil))
+           (null (x509-bc-probe (list 48 4 1 2 255 255) nil))
+           (null (x509-bc-probe (list 48 5 1 1 255 255 255) nil))
+           (null (x509-bc-probe (list 48 8 1 1 255 2 1 0 5 0) nil))
+           (null (x509-bc-probe (list 48 3 4 1 0) nil))
+           (not (xext/x509-match-hostname "*.com." "bank.com."))
+           (not (xext/x509-match-hostname "*.com" "bank.com"))
+           (not (xext/x509-match-hostname "*..com" "a..com"))
+           (not (xext/x509-match-hostname "*.*.com" "a.b.com"))
+           (not (xext/x509-match-hostname "127.0.0.1." "127.0.0.1."))
+           (not (xext/x509-match-hostname "www.example.com" "www.example.com.."))
+           (xext/x509-match-hostname "www.example.com" "www.example.com.")
+           (xext/x509-match-hostname "*.example.com." "a.example.com")
+           (not (null v6)) (equal v6 (parse-ip-literal "0:0:0:0:0:ffff:7f00:1"))
+           (not (null (parse-ip-literal "[::1.2.3.4]")))
+           (equal (parse-ip-literal "[::1.2.3.4]") (parse-ip-literal "::102:304"))
+           (null (parse-ip-literal "::ffff:127.0.0.256")) (null (parse-ip-literal "1:2:3:4:5:6:7:1.2.3.4"))
+           (null (parse-ip-literal "::ffff:1.2.3.4:5")) (null (parse-ip-literal "[1.2.3.4]"))
+           (x509-issuer-valid (x509-window-cert 1001 2000) 1000) (not (x509-issuer-valid (x509-window-cert 1002 2000) 1000))
+           (x509-issuer-valid (x509-window-cert 0 1000) 1000) (not (x509-issuer-valid (x509-window-cert 0 999) 1000)))))
+
+  ;; Parse a decimal integer beginning at off, stopping at the first nondigit.
+  (def decimal-at ((s str) (off i64) (v i64)) -> i64
+    (if (fx>= off (len s)) v
+      (let ((c (byte s off)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (decimal-at s (fx+ off 1) (fx+ (fx* v 10) (fx- c 48))) v))))
+
+  ;; Obtain current Unix epoch seconds via CLOCK_REALTIME (Linux vDSO under --acr, clock_gettime / OS PAL elsewhere);
+  ;; returns -1 on error so certificate and ticket validity checks fail closed.
+  (def x509-now-seconds () -> i64 !io
+    (sys-wall-seconds))
+
+  ;; Whole seconds of slack for cross-process certificate issuance within the same clock tick.
+  (def- x509-clock-slack () -> i64 1)
+
+  ;; Return t if now is a valid non-negative Unix timestamp and cert's validity period contains [now, now + slack]
+  ;; (notAfter keeps the strict lower bound). Negative clock error sentinel (-1) fails closed even for notBefore == 0.
+  (def x509-time-valid ((cert X509Certificate) (now i64)) -> bool
+    (and (fx>= now 0)
+         (fx>= (fx+ now (x509-clock-slack)) (x509certificate-not-before cert))
+         (fx<= now (x509certificate-not-after cert))))
+
+  ;; Require current validity and CA/keyCertSign constraints for an issuing certificate.
+  (def- x509-issuer-valid ((cert X509Certificate) (now i64)) -> bool
+    (and (x509-time-valid cert now)
+         (x509certificate-is-ca cert)
+         (or (not (x509certificate-key-usage-present cert)) (x509certificate-key-cert-sign cert))))
+
+  ;; Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+  ;; allowance left, so an exhaustive search can never cost more checks than it started with.
+  (struct X509PathRes (ok bool) (budget i64))
+
+  ;; Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+  ;; Colliding CA candidates would otherwise make path building factorial in the chain length.
+  (def x509-max-sig-checks () -> i64 100)
+
+  ;; Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+  (def x509-issuer-eligible ((cert X509Certificate) (issuer X509Certificate) (now i64) (ca-below i64)) -> bool
+    (and (equal (x509certificate-issuer cert) (x509certificate-subject issuer))
+         (x509-issuer-valid issuer now)
+         (or (fx< (x509certificate-path-len issuer) 0)
+             (fx<= ca-below (x509certificate-path-len issuer)))))
+
+  ;; EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
+  (def x509-eku-permits ((cert X509Certificate) (client-auth bool)) -> bool
+    (if client-auth (x509certificate-eku-client-auth cert) (x509certificate-eku-server-auth cert)))
+
+  ;; Drop every intermediate whose DER equals used, so a path never revisits a certificate.
+  (def x509-without ((certs (list X509Certificate)) (used X509Certificate) (acc (list X509Certificate)))
+                     -> (list X509Certificate)
+    (cond
+      ((null certs) (reverse acc))
+      ((equal (x509certificate-der (car certs)) (x509certificate-der used)) (x509-without (cdr certs) used acc))
+      (t (x509-without (cdr certs) used (cons (car certs) acc)))))
+
+  ;; Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present.
+  (def x509-leaf-usage-ok ((cert X509Certificate) (client-auth bool)) -> bool
+    (and (or (not (x509certificate-key-usage-present cert)) (x509certificate-digital-signature cert))
+         (x509-eku-permits cert client-auth)))
+
+  ;; Parse all certificates in a DER list, failing closed if any is malformed.
+  (def x509-parse-list ((ders (list str)) (acc (list X509Certificate))) -> (? (list X509Certificate))
+    (if (null ders) (reverse acc)
+      (let ((cert (x509-parse-certificate (car ders))))
+        (if (null cert) nil (x509-parse-list (cdr ders) (cons cert acc))))))
+
+  ;; Parse usable anchors from a heterogeneous system bundle, skipping unsupported algorithms.
+  (def x509-parse-roots ((ders (list str)) (acc (list X509Certificate))) -> (list X509Certificate)
+    (if (null ders) (reverse acc)
+      (let ((cert (x509-parse-certificate (car ders))))
+        (x509-parse-roots (cdr ders) (if (null cert) acc (cons cert acc))))))
+
+  ;; Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
+  (def x509-load-ca-argument ((pem-or-path str)) -> str !fs-ro
+    (cond
+      ((fx= (len pem-or-path) 0) "")
+      ((fx>= (string-find pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) pem-or-path)
+      (t (read-file pem-or-path))))
+
+  ;; Check each CertificateEntry length without treating the chain as PKI trust. This client requests
+  ;; no status_request or SCT, so any CertificateEntry extension is unsolicited and rejected (RFC 8446 4.4.2).
+  (def- tls-cert-entries-ok ((msg str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx= i end) t)
+      ((fx> (fx+ i 5) end) nil)
+      (t
+       (let* ((n (u24-be-at msg i)) (ext (fx+ (fx+ i 3) n)) (off (fx+ ext 2)))
+         (and (fx> n 0) (fx<= off end) (fx= (u16-be-at msg ext) 0)
+              (tls-cert-entries-ok msg off end))))))
+
+  ;; Extract leaf DER only from a well-framed server Certificate with an empty request context.
+  (def tls-extract-leaf-cert ((msg str)) -> (? str)
+    (let ((n (len msg)))
+      (if (and (fx>= n 14) (fx= (byte msg 4) 0) (fx= (u24-be-at msg 5) (fx- n 8))
+               (tls-cert-entries-ok msg 8 n))
+        (sub msg 11 (fx+ 11 (u24-be-at msg 8))) nil)))
+
+  ;; Collect every DER certificate from a validated TLS Certificate list.
+  (def- tls-cert-list-loop ((msg str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx= i end) (reverse acc)
+      (let* ((n (u24-be-at msg i)) (cert-end (fx+ (fx+ i 3) n))
+             (next (fx+ (fx+ cert-end 2) (u16-be-at msg cert-end))))
+        (tls-cert-list-loop msg next end (cons (sub msg (fx+ i 3) cert-end) acc)))))
+
+  ;; Extract a complete, nonempty DER chain from a framed TLS Certificate message.
+  (def tls-extract-cert-chain ((msg str)) -> (? (list str))
+    (let ((n (len msg)))
+      (if (and (fx>= n 14) (fx= (byte msg 4) 0) (fx= (u24-be-at msg 5) (fx- n 8))
+               (tls-cert-entries-ok msg 8 n))
+        (let ((out (tls-cert-list-loop msg 8 n nil)))
+          (if (null out) nil out)) nil))))

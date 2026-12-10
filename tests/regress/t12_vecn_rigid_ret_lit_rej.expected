@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected (f64-vec n), got (f64-vec 4)

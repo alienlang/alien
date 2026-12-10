@@ -1,0 +1,212 @@
+;;; bench/h2_ws/driver.aln -- Alien arm of the HPACK / HTTP/2 frame / WebSocket head-to-head benchmark
+;;; Usage: driver hpack - [OUT] | driver h2frames FILE [OUT] | driver ws FILE [OUT]
+;;;
+;;; Prints "<signature> ns=<codec nanoseconds>" (the codec section only, after input generation or file reading);
+;;; with OUT it writes the full encoded output instead, for the harness's SHA-256 check. The three workloads are
+;;; specified in bench/h2_ws/README.md and implemented identically by every baseline.
+
+(import hpack :as hp)
+(import http2_frame :as fr)
+(import websocket :as ws)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; HPACK: 50,000 realistic API request header blocks, encode + decode with one dynamic table pair
+;; ---------------------------------------------------------------------------
+
+;; Lowercase 8-digit hex of a 32-bit value.
+(def- hex8 ((v i64)) -> str
+  (let ((d "0123456789abcdef"))
+    (strbuf-to-str (hex-digits d v 28 (strbuf-new 8)))))
+
+;; Pushes the nibbles of v from bit sh down.
+(def- hex-digits ((d str) (v i64) (sh i64) (sb !strbuf)) -> !strbuf
+  (if (fx< sh 0) sb (hex-digits d v (fx- sh 4) (strbuf-push-byte! sb (byte d (fxand (fxshr v sh) 15))))))
+
+;; (a * b) mod 2^32.
+(def- mul32 ((a i64) (b i64)) -> i64
+  (fxand (fx* a b) 4294967295))
+
+;; The header list of request i (see README.md).
+(def- request ((i i64)) -> (list hp/HpackField)
+  (let* ((post (fx= (fxand i 3) 0))
+         (base (list (hp/hpack-field ":method" (if post "POST" "GET")) (hp/hpack-field ":scheme" "https")
+                     (hp/hpack-field ":authority" "api.example.com")
+                     (hp/hpack-field ":path" (cat "/v1/users/" (str (fxmod i 1000)) "/orders?page=" (str (fxmod i 7))))
+                     (hp/hpack-field "user-agent" "example-client/2.4.1 (linux; x86_64)")
+                     (hp/hpack-field "accept" "application/json") (hp/hpack-field "accept-encoding" "gzip, deflate, br")
+                     (hp/hpack-field "accept-language" "en-US,en;q=0.9")
+                     (hp/hpack-field-never "authorization" (cat "Bearer " (hex8 (mul32 (fx/ i 100) 2654435761)) (hex8 (mul32 (fx/ i 100) 40503))))
+                     (hp/hpack-field "x-request-id" (cat (hex8 (mul32 i 2246822519)) (hex8 (mul32 i 3266489917))))
+                     (hp/hpack-field "cookie" (cat "session=" (hex8 (mul32 (fx/ i 1000) 668265263)) "; theme=dark")))))
+    (if post
+      (append base (list (hp/hpack-field "content-type" "application/json") (hp/hpack-field "content-length" (str (fx+ 100 (fxmod i 900))))))
+      base)))
+
+;; Sums name and value octets of decoded fields.
+(def- field-bytes ((fs (list hp/HpackField)) (acc i64)) -> i64
+  (if (null fs) acc (field-bytes (cdr fs) (fx+ acc (fx+ (len (hp/hpackfield-name (car fs))) (len (hp/hpackfield-value (car fs))))))))
+
+;; HPACK statistics: encoded octets, decoded fields, decoded name+value octets.
+(struct HpStats (enc i64) (fields i64) (bytes i64))
+
+;; Runs cycles i..n-1, keeping every block in out when keep is set.
+(def- hp-loop ((i i64) (n i64) (e hp/HpackEncoder) (d hp/HpackDecoder) (st HpStats) (keep bool) (out (list str)))
+  -> (values HpStats (list str))
+  (if (fx>= i n)
+    (values st out)
+    (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e (request i))
+      (match (hp/hpack-decode d blk)
+        ((r/Err x) (error (hp/hpackerror-msg x)))
+        ((r/Ok res)
+         (let ((fs (cdr res)))
+           (hp-loop (fx+ i 1) n e2 (car res)
+                    (make-hpstats (fx+ (hpstats-enc st) (len blk)) (fx+ (hpstats-fields st) (len fs)) (field-bytes fs (hpstats-bytes st)))
+                    keep (if keep (cons blk out) out))))))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/2: parse 100,000 frames, apply RFC 9113 frame rules and flow control, emit replies
+;; ---------------------------------------------------------------------------
+
+;; Frame-loop state: connection receive window and pending octets, connection send window, per-stream tables
+;; (receive window, pending, send window; index = stream id / 2), counters, and emitted frames.
+(struct H2St (crecv i64) (cpend i64) (csend i64) (frames i64) (emitted i64) (ebytes i64) (data i64))
+
+;; Fixed response header block emitted for each HEADERS frame.
+(def- resp-block () -> str
+  (cat (bytes-byte 136) (bytes-byte 15) (bytes-byte 13) (bytes-byte 1) "0"))
+
+;; Records one emitted frame.
+(def- emit ((st H2St) (w str)) -> H2St
+  (make-h2st (h2st-crecv st) (h2st-cpend st) (h2st-csend st) (h2st-frames st) (fx+ (h2st-emitted st) 1) (fx+ (h2st-ebytes st) (len w)) (h2st-data st)))
+
+;; DATA bookkeeping after the stream table reads: connection window and pending octets, WINDOW_UPDATE replies
+;; when half a window is pending (connection first, then the stream with its new pending total sp).
+(def- data-step ((st H2St) (sid i64) (sp i64) (flow i64) (dlen i64) (out (list str)) (keep bool)) -> (values H2St (list str))
+  (let* ((cr (fx- (h2st-crecv st) flow))
+         (cp (fx+ (h2st-cpend st) flow))
+         (w1 (if (fx>= cp 32768) (fr/h2-encode-window-update 0 cp) ""))
+         (w2 (if (fx>= sp 32768) (fr/h2-encode-window-update sid sp) ""))
+         (n (fx+ (if (fx>= cp 32768) 1 0) (if (fx>= sp 32768) 1 0))))
+    (if (fx< cr 0) (error "connection flow-control window exceeded") nil)
+    (values (make-h2st (if (fx>= cp 32768) (fx+ cr cp) cr) (if (fx>= cp 32768) 0 cp) (h2st-csend st) (fx+ (h2st-frames st) 1)
+                       (fx+ (h2st-emitted st) n) (fx+ (h2st-ebytes st) (fx+ (len w1) (len w2))) (fx+ (h2st-data st) dlen))
+            (if (and keep (fx> n 0)) (cons (cat w1 w2) out) out))))
+
+;; Every other frame: HEADERS answered with a response HEADERS, SETTINGS and PING acknowledged, connection
+;; WINDOW_UPDATE applied with the 2^31-1 overflow check, everything else counted.
+(def- other-step ((f fr/H2Frame) (st H2St) (out (list str)) (keep bool)) -> (values H2St (list str))
+  (let ((st1 (h2st-with-frames st (fx+ (h2st-frames st) 1))))
+    (match f
+      ((fr/FHeaders sid _ _ _ _ _ _)
+       (let ((w (fr/h2-encode-headers sid (resp-block) nil t -1 16 nil))) (values (emit st1 w) (if keep (cons w out) out))))
+      ((fr/FSettings ack _)
+       (if ack (values st1 out) (let ((w (fr/h2-encode-settings-ack))) (values (emit st1 w) (if keep (cons w out) out)))))
+      ((fr/FPing ack d)
+       (if ack (values st1 out) (let ((w (fr/h2-encode-ping d t))) (values (emit st1 w) (if keep (cons w out) out)))))
+      ((fr/FWindowUpdate _ inc)
+       (if (fx> (fx+ (h2st-csend st1) inc) 2147483647) (error "window overflow") (values (h2st-with-csend st1 (fx+ (h2st-csend st1) inc)) out)))
+      (_ (values st1 out)))))
+
+;; Frame loop: parses at off and applies the frame; per-stream windows live in the three !i64-vec tables
+;; (index = stream id / 2).
+(def- h2-loop ((buf str) (off i64) (st H2St) (recv !i64-vec) (pend !i64-vec) (send !i64-vec) (out (list str)) (keep bool))
+  -> (values H2St (list str))
+  (match (fr/h2-frame-parse buf off 16384)
+    ((fr/H2NeedMore _) (if (fx= off (len buf)) (values st out) (error "truncated frame stream")))
+    ((fr/H2ConnErr _ m) (error m))
+    ((fr/H2StreamErr _ _ m _) (error m))
+    ((fr/H2Got f next)
+     (match f
+       ((fr/FData sid _ d flow)
+        (let* ((k (fxshr sid 1))
+               (sr (fx- (i64-vec-ref recv k) flow))
+               (sp (fx+ (i64-vec-ref pend k) flow)))
+          (if (fx< sr 0) (error "stream flow-control window exceeded") nil)
+          (bind ((st2 H2St) (out2 (list str))) (data-step st sid sp flow (len d) out keep)
+            (if (fx>= sp 32768)
+              (h2-loop buf next st2 (i64-vec-set recv k (fx+ sr sp)) (i64-vec-set pend k 0) send out2 keep)
+              (h2-loop buf next st2 (i64-vec-set recv k sr) (i64-vec-set pend k sp) send out2 keep)))))
+       ((fr/FWindowUpdate sid inc)
+        (if (fx= sid 0)
+          (bind ((st2 H2St) (out2 (list str))) (other-step f st out keep) (h2-loop buf next st2 recv pend send out2 keep))
+          (let* ((k (fxshr sid 1))
+                 (w (fx+ (i64-vec-ref send k) inc)))
+            (if (fx> w 2147483647) (error "stream window overflow") nil)
+            (h2-loop buf next (h2st-with-frames st (fx+ (h2st-frames st) 1)) recv pend (i64-vec-set send k w) out keep))))
+       (_ (bind ((st2 H2St) (out2 (list str))) (other-step f st out keep) (h2-loop buf next st2 recv pend send out2 keep)))))))
+
+;; ---------------------------------------------------------------------------
+;; WebSocket: mask 64 MiB as 64 x 1 MiB binary frames, then parse and unmask every frame
+;; ---------------------------------------------------------------------------
+
+;; The 4-octet masking key of frame k.
+(def- ws-key ((k i64)) -> str
+  (bytes-u32 (fxand (fx+ (fx* k 2654435761) 12345) 4294967295)))
+
+;; Encodes the frames of the 1 MiB chunks of input from chunk k (masking straight from the input span).
+(def- ws-encode ((input str) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= k n)
+    (reverse acc)
+    (ws-encode input (fx+ k 1) n (cons (ws/ws-frame-encode-span t 0 2 input (fxshl k 20) (fxshl (fx+ k 1) 20) (ws-key k)) acc))))
+
+;; Server limits: masked input required, 1 MiB frames.
+(def- ws-lim () -> ws/WsLimits
+  (ws/ws-limits 1048576 67108864 64 t nil 0))
+
+;; Parses and unmasks every frame, comparing each payload with its input span in place; returns (values octets ok).
+(def- ws-decode ((wire (list str)) (lim ws/WsLimits) (input str) (off i64) (ok bool)) -> (values i64 bool)
+  (if (null wire)
+    (values off ok)
+    (match (ws/ws-frame-decode (car wire) 0 lim)
+      ((ws/WsGot f next)
+       (let ((p (ws/wsframe-payload f)))
+         (if (fx= next (len (car wire)))
+           (ws-decode (cdr wire) lim input (fx+ off (len p)) (and ok (string-eq-at input off p)))
+           (error "trailing bytes"))))
+      ((ws/WsNeedMore _) (error "truncated frame"))
+      ((ws/WsFail _ m) (error m)))))
+
+;; Total length of strings.
+(def- total ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (len (car xs))))))
+
+;; Appends every frame to path.
+(def- write-all ((path str) (xs (list str))) -> bool !fs
+  (if (null xs) t (progn (append-file path (car xs)) (write-all path (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs one workload: timed (prints the signature and codec nanoseconds) or verifying (writes the full output).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv)))
+         (wk (car args))
+         (out (car (cddr args)))
+         (keep (stringp out)))
+    (cond
+      ((equal wk "hpack")
+       (let ((t0 (sys-time-ns)))
+         (bind ((st HpStats) (blocks (list str))) (hp-loop 0 50000 (hp/hpack-encoder-new) (hp/hpack-decoder-new) (make-hpstats 0 0 0) keep nil)
+           (let ((dt (fx- (sys-time-ns) t0)))
+             (if keep (write-file out (bytes-concat (reverse blocks)))
+               (print (cat "hpack 50000 " (str (hpstats-enc st)) " " (str (hpstats-fields st)) " " (str (hpstats-bytes st)) " ns=" (str dt))))
+             0))))
+      ((equal wk "h2frames")
+       (let* ((buf (read-file (cadr args)))
+              (t0 (sys-time-ns)))
+         (bind ((st H2St) (frames (list str)))
+               (h2-loop buf 0 (make-h2st 65535 0 65535 0 0 0 0) (i64-vec-make 256 65535) (i64-vec-make 256 0) (i64-vec-make 256 65535) nil keep)
+           (let ((dt (fx- (sys-time-ns) t0)))
+             (if keep (write-file out (bytes-concat (reverse frames)))
+               (print (cat "h2 " (str (h2st-frames st)) " " (str (h2st-emitted st)) " " (str (h2st-ebytes st)) " " (str (h2st-data st)) " ns=" (str dt))))
+             0))))
+      (t
+       (let* ((input (read-file (cadr args)))
+              (t0 (sys-time-ns))
+              (wire (ws-encode input 0 64 nil)))
+         (bind ((plain i64) (ok bool)) (ws-decode wire (ws-lim) input 0 t)
+           (let ((dt (fx- (sys-time-ns) t0)))
+             (if keep (progn (write-file out "") (write-all out wire) 0)
+               (progn (print (cat "ws 64 " (str (total wire 0)) " " (str plain) " " (if (and ok (fx= plain (len input))) "1" "0") " ns=" (str dt))) 0)))))))))

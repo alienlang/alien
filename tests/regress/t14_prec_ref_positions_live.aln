@@ -1,0 +1,68 @@
+;; regress: modes=o1,noa64
+;; T14-6 live gate: verifies refined aliases in nullable `(? Port)`, multi-value returns `-> (values Port Port)`,
+;; and typed `let` / `let*` / `bind` binders under `--check-contracts` across `-O1`, `-O2`, GC64K, and default
+;; unchecked builds (zero cost / erased).
+
+;; Program exercising all newly supported refinement positions.
+(def- t14-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(def opt-p ((p (? Port))) -> (? Port) p)"
+      "(def opt-ret ((x i64)) -> (? Port) x)"
+      "(def mv-ports ((a i64) (b i64)) -> (values Port Port) (values a b))"
+      "(def let-p ((x i64)) -> i64 (let (((p Port) x)) p))"
+      "(def letstar-p ((x i64)) -> i64 (let* (((p Port) x) ((q Port) (+ p 1))) q))"
+      "(def bind-p ((a i64) (b i64)) -> i64 (bind ((p Port) (q Port)) (values a b) (+ p q)))"
+      "(def ok () -> (list any)"
+      "  (list (opt-p nil) (opt-p 80) (bind (x y) (mv-ports 80 443) (+ x y))"
+      "        (let-p 22) (letstar-p 10) (bind-p 1 2)))"
+      "(def bad-opt-param () -> any (opt-p 0))"
+      "(def bad-opt-ret () -> any (opt-ret 0))"
+      "(def bad-mv-0 () -> any (bind (x y) (mv-ports 0 443) (+ x y)))"
+      "(def bad-mv-1 () -> any (bind (x y) (mv-ports 80 0) (+ x y)))"
+      "(def bad-let () -> i64 (let-p 0))"
+      "(def bad-letstar () -> i64 (letstar-p 65535))"
+      "(def bad-bind () -> i64 (bind-p 80 0))")
+    "\n"))
+
+;; Runs `./build/alien --file <path> <extra...> --run <fn>` and concatenates stdout + stderr.
+(def- t14-run ((path str) (extra (list str)) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--run" fn))) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when `fn` traps on `Contract violation` under `--check-contracts` at this tier.
+(def- t14-traps-p ((path str) (tier (list str)) (fn str)) -> bool (!io !fs !exec)
+  (t14-has (t14-run path (append tier (list "--check-contracts")) fn) "Contract violation"))
+
+;; True when `ok` succeeds and prints the expected result list at this tier.
+(def- t14-ok-p ((path str) (tier (list str))) -> bool (!io !fs !exec)
+  (t14-has (t14-run path (append tier (list "--check-contracts")) "ok") "(nil 80 523 22 11 3)"))
+
+;; Checks all 7 trap sites plus `ok` at `-O1`, representative checks at `-O2` and GC64K, and erased mode without flag.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t14_prec_ref_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (t14-src)))
+         (res (list
+                (t14-traps-p path nil "bad-opt-param")
+                (t14-traps-p path nil "bad-opt-ret")
+                (t14-traps-p path nil "bad-mv-0")
+                (t14-traps-p path nil "bad-mv-1")
+                (t14-traps-p path nil "bad-let")
+                (t14-traps-p path nil "bad-letstar")
+                (t14-traps-p path nil "bad-bind")
+                (t14-ok-p path nil)
+                (t14-traps-p path (list "-O2") "bad-mv-1")
+                (t14-traps-p path (list "-O2") "bad-letstar")
+                (t14-ok-p path (list "-O2"))
+                (t14-traps-p path (list "--gc-size" "65536") "bad-opt-param")
+                (t14-traps-p path (list "--gc-size" "65536") "bad-bind")
+                (t14-ok-p path (list "--gc-size" "65536"))
+                (t14-has (t14-run path nil "bad-let") "0")
+                (t14-has (t14-run path nil "bad-mv-1") "80")))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

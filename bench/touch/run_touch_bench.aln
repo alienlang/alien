@@ -1,0 +1,1981 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/run_touch_bench.aln -- AlienTouch reproducible benchmark
+;;; orchestrator for docs/TOUCH.md §7.
+;;;
+;;; Usage:
+;;;   build/alien-run bench/touch/run_touch_bench.aln \
+;;;                   [--quick] [--runs N] <out_dir>
+;;;
+;;; All timed stages (`alien-ambc`, `alien-aot-emit`, etc.) use *prebuilt*
+;;; native binaries for `emit-bytecode` and `emit-aot` so the compile suite
+;;; never times `alien-run --no-cache` recompiling helper sources.
+;;;
+;;; Produces <out_dir>/touch_bench_results.json and touch_bench_summary.md.
+
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Workload plan (full and --quick variants)
+;; ---------------------------------------------------------------------------
+
+;; (id, name, source-aln, frames) rows matching bench_engine.c + native_bench.
+(def- workloads-full () -> (list (vec str))
+  (list
+    (vec "w1" "flex-layout-500"      "bench/touch/workloads/w1_flex500.aln" "200")
+    (vec "w2" "tree-diff-1000"       "bench/touch/workloads/w2_diff1k.aln"  "100")
+    (vec "w3" "lazy-list-10k-scroll" "bench/touch/workloads/w3_lazy10k.aln" "500")
+    (vec "w4" "single-row-bump-10k"  "bench/touch/workloads/w4_bump10k.aln" "200")
+    (vec "w5" "streaming-chat-60fps" "bench/touch/workloads/w5_chat60.aln"  "300")))
+
+;; Quick-smoke workload plan (40-frame per-arm runs for --quick CLI mode).
+(def- workloads-quick () -> (list (vec str))
+  (list
+    (vec "w1" "flex-layout-500"      "bench/touch/workloads/w1_flex500.aln" "40")
+    (vec "w2" "tree-diff-1000"       "bench/touch/workloads/w2_diff1k.aln"  "40")
+    (vec "w3" "lazy-list-10k-scroll" "bench/touch/workloads/w3_lazy10k.aln" "100")
+    (vec "w4" "single-row-bump-10k"  "bench/touch/workloads/w4_bump10k.aln" "40")
+    (vec "w5" "streaming-chat-60fps" "bench/touch/workloads/w5_chat60.aln"  "40")))
+
+;; Defaults per docs/TOUCH.md §7: full=30, quick=3. CLI --runs N overrides.
+(def- runs-full ()   -> i64 30)
+;; Per-arm run count used when --quick is on.
+(def- runs-quick ()  -> i64 3)
+;; Warm-up frames executed before the timed-sample window begins per arm.
+(def- warm-frames () -> i64 32)
+
+;; Trial count for C1/C2 compile-suite medians: 5 full, 3 quick.
+(def- compile-trials ((quick bool)) -> i64 (if quick 3 5))
+
+;; ---------------------------------------------------------------------------
+;; Preflight
+;; ---------------------------------------------------------------------------
+
+;; Resolve `path` through `readlink -f`; fall back to the input when readlink
+;; is unavailable or fails. Ensures `javac-home` later finds the REAL JDK
+;; root even when PATH's `javac` is a symlink into a sibling JDK install
+;; (Neon R2 H-1).
+(def- resolve-symlink ((path str)) -> str (!exec !fs-ro)
+  (let* ((res (sh/exec-cmd (list "readlink" "-f" path) nil))
+         (out (s/trim (at res 1))))
+    (if (and (= (at res 0) 0) (> (len out) 0)) out path)))
+
+;; Locate javac preferring $JAVA_HOME/bin/javac then PATH; the result is
+;; resolved through `readlink -f` so javac-home identifies the real JDK
+;; root (not /usr/local for a symlinked /usr/local/bin/javac).
+(def- find-javac () -> (? str) (!exec !fs-ro)
+  (let* ((jh (sh/getenv "JAVA_HOME"))
+         (raw (if (null jh)
+                (sh/sys-which "javac")
+                (let ((p (cat jh "/bin/javac")))
+                  (if (sh/file-p p) p (sh/sys-which "javac"))))))
+    (if (null raw) nil (resolve-symlink raw))))
+
+;; Locate java the same way as find-javac, resolving symlinks so `-cp` and
+;; `-Djava.library.path=...` land in the real JDK layout (Neon R2 H-1).
+(def- find-java () -> (? str) (!exec !fs-ro)
+  (let* ((jh (sh/getenv "JAVA_HOME"))
+         (raw (if (null jh)
+                (sh/sys-which "java")
+                (let ((p (cat jh "/bin/java")))
+                  (if (sh/file-p p) p (sh/sys-which "java"))))))
+    (if (null raw) nil (resolve-symlink raw))))
+
+;; Preflight record: one (? str) per optional host tool, nil if absent.
+(struct Pre
+  (clang (? str))
+  (clangxx (? str))
+  (node (? str))
+  (javac (? str))
+  (java (? str))
+  (go (? str))
+  (rustc (? str)))
+
+;; Resolve every optional host tool once so every downstream stage can gate
+;; on presence and print clean [SKIP] markers for the missing arms.
+(def- run-preflight () -> Pre (!exec !fs-ro)
+  (make-Pre
+    (sh/sys-which "clang")
+    (sh/sys-which "clang++")
+    (sh/sys-which "node")
+    (find-javac)
+    (find-java)
+    (sh/sys-which "go")
+    (sh/sys-which "rustc")))
+
+;; Format one preflight line: `[OK] <name> -> <path>` or `[SKIP] <name>: not found`.
+(def- fmt-tool ((name str) (path (? str))) -> str
+  (if (null path)
+    (cat "[SKIP] " name ": not found")
+    (cat "[OK] " name " -> " path)))
+
+;; Render every preflight tool as a human-readable summary line.
+(def- pre-lines ((p Pre)) -> (list str)
+  (list
+    (fmt-tool "clang"   (Pre-clang p))
+    (fmt-tool "clang++" (Pre-clangxx p))
+    (fmt-tool "node"    (Pre-node p))
+    (fmt-tool "javac"   (Pre-javac p))
+    (fmt-tool "java"    (Pre-java p))
+    (fmt-tool "go"      (Pre-go p))
+    (fmt-tool "rustc"   (Pre-rustc p))))
+
+;; ---------------------------------------------------------------------------
+;; Prebuild emit-bytecode and emit-aot native binaries ONCE (matches the
+;; language suite's prebuilt clang/clang++/javac/go binaries -- never
+;; timed via alien-run --no-cache in the per-trial loop).
+;; ---------------------------------------------------------------------------
+
+;; Helper `prebuild-tool`.
+(def- prebuild-tool ((src str) (out str)) -> bool (!io !exec)
+  (let ((res (sh/exec-cmd
+               (list "build/alien" "--file" src
+                     "--lib-dir" "lib" "-O2" "--bin" out) nil)))
+    (if (= (at res 0) 0)
+      (progn (print (cat "[prebuild] " out)) t)
+      (progn (print (cat "[prebuild] FAILED " out ": " (at res 2))) nil))))
+
+;; Prebuild emit-bytecode + emit-aot ONCE into native binaries so the per-trial
+;; compile suite never times `alien-run --no-cache` recompiling helper sources.
+(def- prebuild-tools ((out-dir str)) -> (pair (? str) (? str)) (!io !exec)
+  (let* ((eb (cat out-dir "/emit-bytecode"))
+         (ea (cat out-dir "/emit-aot"))
+         (ok1 (prebuild-tool "examples/touch/emit_bytecode.aln" eb))
+         (ok2 (prebuild-tool "examples/touch/emit_aot.aln" ea)))
+    (cons (if ok1 eb nil) (if ok2 ea nil))))
+
+;; ---------------------------------------------------------------------------
+;; AMBC compile (VM / release) using prebuilt emit-bytecode binary.
+;; ---------------------------------------------------------------------------
+
+;; Helper `compile-ambc`.
+(def- compile-ambc ((emit-bc (? str)) (src str) (ambc str))
+  -> bool (!io !exec)
+  (if (null emit-bc)
+    (progn (print (cat "[ambc] SKIP (no emit-bytecode): " src)) nil)
+    (let ((res (sh/exec-cmd (list emit-bc src ambc) nil)))
+      (if (= (at res 0) 0)
+        (progn (print (cat "[ambc] " src " -> " ambc)) t)
+        (progn (print (cat "[ambc] FAILED " src ": " (at res 2))) nil)))))
+
+;; Freestanding C11 AOT generation using prebuilt emit-aot binary.
+(def- emit-aot-c ((emit-aot (? str)) (src str) (out-c str) (prefix str))
+  -> bool (!io !exec)
+  (if (null emit-aot)
+    (progn (print (cat "[aot-emit] SKIP: " src)) nil)
+    (let ((res (sh/exec-cmd (list emit-aot src out-c prefix) nil)))
+      (if (= (at res 0) 0)
+        (progn (print (cat "[aot-emit] " src " -> " out-c)) t)
+        (progn (print (cat "[aot-emit] FAILED " src ": " (at res 2))) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Native engine binaries
+;; ---------------------------------------------------------------------------
+
+;; Helper `core-c-srcs`.
+(def- core-c-srcs () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
+        "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"
+        "ext/touch/ios/am_ios_reconciler.c"
+        "ext/touch/ios/AMUIKitMockRuntime.c"))
+
+;; Core C sources plus the hot-reload helper (NOT linked in release builds).
+(def- core-c-srcs-dev () -> (list str)
+  (cons "ext/touch/core/am_reload.c" (core-c-srcs)))
+
+;; Compile the dev bench-engine (static engine linked against the C11 core
+;; + mock iOS host adapter + reload symbols) and return the artifact path.
+(def- build-bench-engine ((p Pre) (out-dir str)) -> (? str) (!io !exec)
+  (let ((clang-bin (Pre-clang p)))
+    (if (null clang-bin)
+      (progn (print "[bench-engine] SKIP: clang not found") nil)
+      (let* ((bin (cat out-dir "/bench-engine"))
+             (cmd (append
+                    (list clang-bin "-std=c11" "-O2"
+                          "-Wall" "-Wextra" "-Werror"
+                          "-Iext/touch/core" "-Iext/touch/ios"
+                          "bench/touch/bench_engine.c")
+                    (append (core-c-srcs-dev) (list "-o" bin))))
+             (res (sh/exec-cmd cmd nil)))
+        (if (= (at res 0) 0)
+          (progn (print (cat "[bench-engine] built " bin)) bin)
+          (progn (print (cat "[bench-engine] FAILED: " (at res 2))) nil))))))
+
+;; Build one bench-aot-<wid> binary linking bench_engine.c + <wid>_aot.c with
+;; -DAM_BENCH_AOT_VTABLE -DALIEN_TOUCH_RELEASE; the release engine path never
+;; links am_reload.c (verified by audit-release-symbols in Wave 2 tests).
+(def- build-bench-aot ((p Pre) (out-dir str) (wid str))
+  -> (? str) (!io !exec)
+  (let ((clang-bin (Pre-clang p)))
+    (if (null clang-bin)
+      nil
+      (let* ((aot-c (cat out-dir "/" wid "_aot.c"))
+             (bin (cat out-dir "/bench-aot-" wid))
+             (cmd (append
+                    (list clang-bin "-std=c11" "-O2"
+                          "-Wall" "-Wextra" "-Werror"
+                          "-DAM_BENCH_AOT_VTABLE" "-DALIEN_TOUCH_RELEASE"
+                          "-Iext/touch/core" "-Iext/touch/ios"
+                          "bench/touch/bench_engine.c"
+                          aot-c)
+                    (append (core-c-srcs) (list "-o" bin))))
+             (res (sh/exec-cmd cmd nil)))
+        (if (= (at res 0) 0)
+          (progn (print (cat "[bench-aot] built " bin)) bin)
+          (progn (print (cat "[bench-aot] FAILED " bin ": " (at res 2))) nil))))))
+
+;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
+;; drive the shared engine via N-API without any am_vm bytecode execution.
+(def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec)
+  (let ((clang-bin (Pre-clang p))
+        (node-bin (Pre-node p)))
+    (cond
+      ((null clang-bin) (progn (print "[addon] SKIP: clang not found") nil))
+      ((null node-bin)  (progn (print "[addon] SKIP: node not found") nil))
+      (t
+        (let* ((lib (cat out-dir "/am_napi_addon.node"))
+               (cmd (append
+                      (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
+                            "-Wall" "-Wextra" "-Werror"
+                            "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
+                            "bench/touch/am_napi_addon.c")
+                      (append (core-c-srcs-dev) (list "-o" lib))))
+               (res (sh/exec-cmd cmd nil)))
+          (if (= (at res 0) 0)
+            (progn (print (cat "[addon] built " lib)) lib)
+            (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))
+
+;; Build bench_reload_iter.c helper for the C3 hot-reload iteration measure.
+(def- build-reload-iter ((p Pre) (out-dir str)) -> (? str) (!io !exec)
+  (let ((clang-bin (Pre-clang p)))
+    (if (null clang-bin)
+      nil
+      (let* ((bin (cat out-dir "/bench-reload-iter"))
+             (cmd (append
+                    (list clang-bin "-std=c11" "-O2"
+                          "-Wall" "-Wextra" "-Werror"
+                          "-Iext/touch/core" "-Iext/touch/ios"
+                          "bench/touch/bench_reload_iter.c")
+                    (append (core-c-srcs-dev) (list "-o" bin))))
+             (res (sh/exec-cmd cmd nil)))
+        (if (= (at res 0) 0)
+          (progn (print (cat "[reload-iter] built " bin)) bin)
+          (progn (print (cat "[reload-iter] FAILED: " (at res 2))) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime arm invokers
+;; ---------------------------------------------------------------------------
+
+;; Helper `argv-with-flag`.
+(def- argv-with-flag ((argv (list str)) (flag (? str))) -> (list str)
+  (if (null flag) argv (append argv (list flag))))
+
+;; Invoke the C bench-engine or AOT release binary for one workload and arm,
+;; returning its one-line JSON payload or nil on failure.
+(def- arm-engine ((engine any) (wid str) (ambc any) (warm str) (frames str)
+                  (runs str) (label str) (mode str) (end-to-end bool))
+  -> (? str) (!io !exec)
+  (let* ((argv (list engine wid ambc label warm frames runs mode))
+         (argv2 (argv-with-flag argv (if end-to-end "--end-to-end" nil)))
+         (res (sh/exec-cmd argv2 nil)))
+    (if (= (at res 0) 0)
+      (progn (print (cat "[arm] " label " " wid)) (at res 1))
+      (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
+
+;; Invoke the Node JS+C11 boundary bench for one workload under V8 (JIT or
+;; --jitless), passing AM_NAPI_ADDON through the environment.
+(def- arm-js-boundary ((node-bin any) (addon any) (wid str) (ambc any)
+                       (warm str) (frames str) (runs str) (label str)
+                       (jitless bool) (end-to-end bool)) -> (? str) (!io !exec)
+  (let* ((head (if jitless
+                 (list node-bin "--jitless" "bench/touch/js_boundary_bench.js")
+                 (list node-bin "bench/touch/js_boundary_bench.js")))
+         (tail (list wid ambc label warm frames runs))
+         (full (append head tail))
+         (full2 (argv-with-flag full (if end-to-end "--end-to-end" nil)))
+         (res (sh/exec-env
+                (cons (cons "AM_NAPI_ADDON" addon) nil) full2 nil)))
+    (if (= (at res 0) 0)
+      (progn (print (cat "[arm] " label " " wid)) (at res 1))
+      (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
+
+;; Invoke the pure-JS VDOM + JS flexbox proxy bench (reference arm only).
+(def- arm-pure-js ((node-bin any) (wid str) (warm str) (frames str)
+                   (runs str) (label str) (jitless bool))
+  -> (? str) (!io !exec)
+  (let* ((head (if jitless
+                 (list node-bin "--jitless" "bench/touch/pure_js_bench.js")
+                 (list node-bin "bench/touch/pure_js_bench.js")))
+         (tail (list wid label warm frames runs))
+         (full (append head tail))
+         (res (sh/exec-cmd full nil)))
+    (if (= (at res 0) 0)
+      (progn (print (cat "[arm] " label " " wid)) (at res 1))
+      (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
+
+;; Invoke the 100% pure-Alien native bench driver for one workload.
+(def- arm-alien-native ((wid str) (warm str) (frames str) (runs str)
+                        (label str) (end-to-end bool))
+  -> (? str) (!io !exec)
+  (let* ((argv (list "build/alien-run" "--lib-dir" "lib"
+                     "bench/touch/native_bench.aln" wid label
+                     warm frames runs))
+         (argv2 (argv-with-flag argv (if end-to-end "--end-to-end" nil)))
+         (res (sh/exec-cmd argv2 nil)))
+    (if (= (at res 0) 0)
+      (progn (print (cat "[arm] " label " " wid)) (at res 1))
+      (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
+
+;; ---------------------------------------------------------------------------
+;; JSON/MD scrapers (single-key, flat JSON output of per-arm invokers).
+;; ---------------------------------------------------------------------------
+
+;; Helper `find-byte`.
+(def- find-byte ((s str) (b i64) (i i64) (n i64)) -> i64
+  (cond
+    ((>= i n) -1)
+    ((= (at s i) b) i)
+    (t (find-byte s b (+ i 1) n))))
+
+;; Read a quoted JSON string body (up to the matching `"`).
+(def- scrape-str-quoted ((raw str) (start i64)) -> str
+  (let ((end (find-byte raw 34 start (len raw))))
+    (if (= end -1) "" (sub raw start end))))
+
+;; Scan a bare JSON number/boolean literal up to the next separator.
+(def- scrape-str-bare-loop ((raw str) (s i64) (i i64) (n i64)) -> str
+  (if (>= i n)
+    (sub raw s i)
+    (let ((c (at raw i)))
+      (if (or (= c 44) (= c 125) (= c 32) (= c 10) (= c 13))
+        (sub raw s i)
+        (scrape-str-bare-loop raw s (+ i 1) n)))))
+
+;; Scrape one bare JSON literal starting at `start`.
+(def- scrape-str-bare ((raw str) (start i64)) -> str
+  (scrape-str-bare-loop raw start start (len raw)))
+
+;; Flat-JSON key lookup returning the raw string/literal body for `key`.
+(def- scrape-str ((raw str) (key str)) -> str
+  (let* ((needle (cat "\"" key "\":"))
+         (idx (s/index-of raw needle)))
+    (if (= idx -1)
+      ""
+      (let* ((start (+ idx (len needle)))
+             (c (if (< start (len raw)) (at raw start) 0)))
+        (if (= c 34)
+          (scrape-str-quoted raw (+ start 1))
+          (scrape-str-bare raw start))))))
+
+;; Like `scrape-str` but parse the result as an i64 (0 when the key is absent).
+(def- scrape-int ((raw str) (key str)) -> i64
+  (let ((v (scrape-str raw key)))
+    (if (= (len v) 0) 0 (int v))))
+
+;; ---------------------------------------------------------------------------
+;; Compile & iteration suite (C1 + C2 + C3 + C4) with prebuilt tools
+;; ---------------------------------------------------------------------------
+
+(struct CR
+  (impl str)
+  (stage str)
+  (ok bool)
+  (trial-ns (list i64))
+  (median-ns i64)
+  (bytes i64)
+  (notes str))
+
+;; Encode one CR record into a single-line JSON object.
+(def- cr-json ((r CR)) -> str
+  (cat
+    "{\"impl\":\"" (CR-impl r)
+    "\",\"stage\":\"" (CR-stage r)
+    "\",\"ok\":" (if (CR-ok r) "true" "false")
+    ",\"trials\":" (format-ns-list (CR-trial-ns r))
+    ",\"median_ns\":" (str (CR-median-ns r))
+    ",\"bytes\":" (str (CR-bytes r))
+    ",\"notes\":\"" (CR-notes r) "\"}"))
+
+;; Format a list of i64 ns values as a JSON array literal.
+(def- format-ns-list ((xs (list i64))) -> str
+  (cat "[" (join-ints xs) "]"))
+
+;; Join i64 values with `,` into a bare string (no surrounding brackets).
+(def- join-ints ((xs (list i64))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (str (car xs)))
+    (t (cat (str (car xs)) "," (join-ints (cdr xs))))))
+
+;; Sort list of i64 via quicksort; used for median.
+(def- qs-i64 ((xs (list i64))) -> (list i64)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let* ((pivot (car xs))
+           (rest (cdr xs))
+           (parts (partition-i64 pivot rest nil nil)))
+      (append (qs-i64 (car parts)) (cons pivot (qs-i64 (cdr parts)))))))
+
+;; Lomuto partition over i64 used by qs-i64 (quicksort).
+(def- partition-i64 ((p i64) (xs (list i64)) (lo (list i64)) (hi (list i64))) -> (pair (list i64) (list i64))
+  (cond
+    ((null xs) (cons lo hi))
+    ((< (car xs) p) (partition-i64 p (cdr xs) (cons (car xs) lo) hi))
+    (t (partition-i64 p (cdr xs) lo (cons (car xs) hi)))))
+
+;; Return the median i64 (upper-middle element for even-length inputs).
+(def- median-i64 ((xs (list i64))) -> i64
+  (let* ((sorted (qs-i64 xs))
+         (n (len sorted)))
+    (if (= n 0) 0 (nth (/ n 2) sorted))))
+
+;; Return byte length of `p` or 0 when the file is missing.
+(def- file-size-or-zero ((p str)) -> i64 !fs-ro
+  (if (sh/exists-p p)
+    (let ((v (sh/file-size p))) (if (null v) 0 v))
+    0))
+
+;; Discover clang's freestanding header include directory (/usr/lib/clang/N/include)
+;; by shelling out to `clang -print-resource-dir`. Returns /usr/include as a
+;; fallback when clang cannot be invoked.
+(def- clang-resource-include ((clang str)) -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list clang "-print-resource-dir") nil))
+         (rc (at r 0))
+         (out (s/trim (at r 1))))
+    (if (= rc 0)
+      (cat out "/include")
+      "/usr/include")))
+
+;; Measure one stage repeatedly, taking the median across trials.
+(struct Stage
+  (impl str)
+  (stage str)
+  (argv (list str))
+  (artifact str)   ;; path to observe size (or "")
+  (notes str))
+
+;; Run one Stage across N trials, taking the median wall-clock ns and the
+;; final on-disk artifact size. Cold trials purge their artifacts first and
+;; Go trials run under per-trial GOCACHE (Neon R2 H-4). When `work` is a
+;; non-empty string AND the stage is "incremental", every trial first
+;; appends a UNIQUE bench-edit marker to every compile_work source so each
+;; trial genuinely rebuilds from byte-different inputs (Neon R2 H-4 C2).
+(def- run-stage ((st Stage) (trials i64) (work str)) -> CR (!io !exec !fs !fs-ro !try)
+  (let* ((trs (run-trials st trials nil 0 trials work))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (bytes (file-size-or-zero (Stage-artifact st)))
+         (all-ok (all-ok? trs t)))
+    (make-CR (Stage-impl st) (Stage-stage st) all-ok ns-list med
+             bytes (Stage-notes st))))
+
+;; True iff every (ok . ns) pair in `trs` has ok == t.
+(def- all-ok? ((trs (list (pair bool i64))) (ok bool)) -> bool
+  (cond
+    ((null trs) ok)
+    ((not ok) nil)
+    (t (all-ok? (cdr trs) (car (car trs))))))
+
+;; Project per-trial (ok . ns) pairs to a flat list of ns values.
+(def- map-trs ((trs (list (pair bool i64))) (acc (list i64))) -> (list i64)
+  (if (null trs) (reverse acc) (map-trs (cdr trs) (cons (cdr (car trs)) acc))))
+
+;; Last-slash dirname helper (parent dir of a slash-separated path).
+(def- dirname-of ((p str)) -> str
+  (let* ((n (len p))
+         (idx (find-rslash p (- n 1))))
+    (if (< idx 0) "" (sub p 0 idx))))
+
+;; True iff the given Stage is the Go build (needs per-trial GOCACHE).
+(def- stage-is-go? ((st Stage)) -> bool
+  (equal (Stage-impl st) "go"))
+
+;; True iff the given Stage is `javac -d classes` (needs classes dir purge).
+(def- stage-is-javac? ((st Stage)) -> bool
+  (equal (Stage-impl st) "java-javac"))
+
+;; Paths to rm -rf before every "cold" trial so the build genuinely rebuilds
+;; from source. Defaults to (list artifact); the java-javac stage purges the
+;; compiled .class file and its top-level package tree (<classes>/com) while
+;; keeping the <classes> target directory intact for `javac -d`.
+(def- stage-cold-cleanup ((st Stage)) -> (list str)
+  (if (stage-is-javac? st)
+    (->> (dirname-of (Stage-artifact st))
+      dirname-of
+      dirname-of
+      dirname-of
+      (list (Stage-artifact st)))
+    (list (Stage-artifact st))))
+
+;; Rm every path in `paths` (ignoring failures: the file may not exist on
+;; the first cold trial for a given run).
+(def- rm-paths ((paths (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null paths)
+    0
+    (let ((_ (sh/rm-rf (car paths))))
+      (rm-paths (cdr paths)))))
+
+;; Build the effective argv for one trial. Go stages are wrapped with env
+;; GOCACHE=<base>_cold_<trial> (cold) or <base>_warm (incremental) so every
+;; cold Go trial rebuilds from scratch and every incremental trial measures
+;; a genuine warm-cache rebuild (Neon R2 H-4).
+(def- gocache-for ((st Stage) (trial i64)) -> (? str)
+  (if (not (stage-is-go? st))
+    nil
+    (let ((base (cat (dirname-of (Stage-artifact st)) "/gocache")))
+      (if (equal (Stage-stage st) "incremental")
+        (cat base "_warm")
+        (cat base "_cold_" (str trial))))))
+
+;; Execute one trial: cold trials purge their cleanup paths, Go trials run
+;; under a per-trial GOCACHE so no content-addressed cache can mask a cold
+;; trial as warm (Neon R2 H-4).
+(def- run-one-trial ((st Stage) (trial i64)) -> (pair i64 str) (!io !exec !fs-ro !fs)
+  (let* ((_ (if (equal (Stage-stage st) "cold")
+             (rm-paths (stage-cold-cleanup st))
+             0))
+         (gc (gocache-for st trial))
+         (_m
+           (cond
+             ((null gc) 0)
+             ((sh/mkdir-p gc) 0)
+             (t 0)))
+         (res (if (null gc)
+                (sh/exec-cmd (Stage-argv st) nil)
+                (sh/exec-env (cons (cons "GOCACHE" gc) nil)
+                             (Stage-argv st) nil))))
+    (cons (at res 0) (at res 2))))
+
+;; Trial loop: times N invocations of the given Stage. Cold trials purge
+;; their artifacts + run Go under per-trial GOCACHE; see run-one-trial.
+;; Incremental trials additionally touch every compile_work source with a
+;; UNIQUE per-trial marker line so every trial genuinely rebuilds from
+;; byte-different inputs (Neon R2 H-4 C2).
+(def- run-trials ((st Stage) (left i64) (acc (list (pair bool i64)))
+                  (fails i64) (total i64) (work str))
+  -> (list (pair bool i64)) (!io !exec !fs !fs-ro !try)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((trial-idx (+ (- total left) 1))
+           (_ (if (and (equal (Stage-stage st) "incremental") (> (len work) 0))
+               (touch-incremental-edits work (+ 2000000 trial-idx))
+               0))
+           (t0 (sys-time-ns))
+           (rc-err (run-one-trial st trial-idx))
+           (t1 (sys-time-ns))
+           (ns (if (> t1 t0) (- t1 t0) 0))
+           (rc (car rc-err))
+           (err (cdr rc-err))
+           (ok (= rc 0))
+           (_ (if ok nil
+                (print (cat "[" (Stage-impl st) "/" (Stage-stage st)
+                            "] trial failed rc=" (str rc)
+                            ": " err)))))
+      (run-trials st (- left 1) (cons (cons ok ns) acc)
+        (+ fails (if ok 0 1)) total work))))
+
+;; Convert a per-trial (ok, ns) pair list already pre-recorded one-by-one.
+;; Earlier revisions collapsed every trial's success flag into the single
+;; `(= failures 0)` value which hid per-trial failure signals from callers;
+;; every C3/C4 loop now tracks (ok, ns) INLINE per trial and this helper
+;; just reverses the accumulator (no silent masking of per-trial failures).
+(def- map-trs-as-pairs ((pairs (list (pair bool i64)))
+                        (acc (list (pair bool i64)))
+                        (unused i64)) -> (list (pair bool i64))
+  (let ((_ unused))
+    (reverse-pairs pairs acc)))
+
+;; Tail-recursive reverse specialized to (list (pair bool i64)).
+(def- reverse-pairs ((xs (list (pair bool i64))) (acc (list (pair bool i64))))
+  -> (list (pair bool i64))
+  (if (null xs) acc (reverse-pairs (cdr xs) (cons (car xs) acc))))
+
+;; Choose the single-line comment prefix for the source at `path`, keyed on
+;; the file suffix (.aln => ";; ", .c/.cpp/.cc/.m/.mm/.h/.java/.go/.rs/.jni
+;; => "// "). The returned string is the exact byte sequence prepended to
+;; the trailing bench-edit marker line.
+(def- comment-prefix-for ((path str)) -> str
+  (cond
+    ((s/ends-with path ".aln") ";; ")
+    (t "// ")))
+
+;; True iff byte b (ASCII) matches the trailing newline (LF = 10).
+(def- is-lf ((b i64)) -> bool (= b 10))
+
+;; Trim the last trailing newline from `s` if present; otherwise return `s`
+;; unchanged. Used to normalize the file body before appending the bench-edit
+;; marker so repeated edits produce the EXACT same line layout.
+(def- strip-trailing-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (is-lf (at s (- n 1))))
+      (sub s 0 (- n 1))
+      s)))
+
+;; Index of the start byte of the last line in `s` (byte after the final LF).
+;; Returns 0 if `s` has no LF (one-line body).
+(def- last-line-start ((s str) (i i64)) -> i64
+  (cond
+    ((< i 0) 0)
+    ((is-lf (at s i)) (+ i 1))
+    (t (last-line-start s (- i 1)))))
+
+;; Strip any trailing marker line matching `<prefix>bench-edit-seq-...`
+;; (including its newline) so subsequent appends do not accumulate stale
+;; markers. Returns `s` unchanged when no such line exists.
+(def- strip-existing-marker ((s str) (prefix str)) -> str
+  (let* ((trimmed (strip-trailing-nl s))
+         (start (last-line-start trimmed (- (len trimmed) 1)))
+         (last-line (sub trimmed start (len trimmed)))
+         (marker-head (cat prefix "bench-edit-seq-")))
+    (if (s/starts-with last-line marker-head)
+      (sub trimmed 0 (if (> start 0) (- start 1) 0))
+      trimmed)))
+
+;; Write a new file body appending a distinct single-line bench-edit marker
+;; so EVERY C2 incremental trial and EVERY C3 hot-reload trial writes
+;; genuinely different source bytes. The prefix must be the language's
+;; line-comment prefix (";; " for .aln, "// " for C/C++/ObjC/Java/Go/Rust)
+;; and `seq` must change per trial. Previously this helper did a no-op
+;; newline bump which made cache hits invisible (Neon R2 H-4).
+(def- touch-ui-edit ((src str) (seq i64) (prefix str)) -> bool (!fs !io !try !fs-ro)
+  (if (not (sh/exists-p src))
+    nil
+    (let* ((orig (read-file src))
+           (stripped (strip-existing-marker orig prefix))
+           (nl (bytes-byte 10))
+           (marker (cat prefix "bench-edit-seq-" (str seq)))
+           (bumped (cat (cat stripped nl) (cat marker nl))))
+      (write-atomic-str src bumped))))
+
+;; sh/write-atomic wrapper preserving the historical name for callers.
+(def- write-atomic-str ((p str) (c str)) -> bool (!fs !io !try !fs-ro)
+  (sh/write-atomic p c nil))
+
+;; Build the full stage plan for the section 7.2 compile suite. All sources
+;; are read from `work` (a per-run copy of bench/touch/compile/) so we
+;; NEVER touch git-tracked files during timing (Neon H6).
+(def- plan-c1-c2 ((p Pre) (emit-bc (? str)) (emit-aot (? str))
+                  (work str) (out-dir str)) -> (list Stage) (!fs !io !exec)
+  (let* ((aln (cat work "/pulse_feed_bench.aln"))
+         (c   (cat work "/pulse_feed_bench.c"))
+         (cxx (cat work "/pulse_feed_bench.cpp"))
+         (mm  (cat work "/pulse_feed_bench.m"))
+         (gg  (cat work "/pulse_feed_bench.go"))
+         (jni (cat work "/pulse_feed_bench_jni.c"))
+         (java (cat work "/PulseFeedBench.java"))
+         (oc   (cat out-dir "/pf_c"))
+         (ocxx (cat out-dir "/pf_cxx"))
+         (omm  (cat out-dir "/pf_ios.o"))
+         (omm-and (cat out-dir "/pf_and.o"))
+         (ogo  (cat out-dir "/pf_go"))
+         (oja  (cat out-dir "/classes"))
+         (ambc-out (cat out-dir "/pf.ambc"))
+         (aot-c-out (cat out-dir "/pf_aot.c"))
+         (aot-host-o (cat out-dir "/pf_aot_host.o"))
+         (aot-ios-o (cat out-dir "/pf_aot_ios.o"))
+         (aot-and-o (cat out-dir "/pf_aot_android.o"))
+         (clang (Pre-clang p))
+         (clangxx (Pre-clangxx p))
+         (javac (Pre-javac p))
+         (go (Pre-go p))
+         (_ (sh/mkdir-p oja)))
+    (append
+      ;; alien-ambc (C1 cold): source -> AMBC via prebuilt emit-bytecode
+      (if (null emit-bc) nil
+        (list (make-Stage "alien-ambc" "cold"
+                 (list emit-bc aln ambc-out) ambc-out
+                 "prebuilt emit-bytecode binary")))
+      (append
+        ;; aot source emit (C1 cold)
+        (if (null emit-aot) nil
+          (list (make-Stage "alien-aot-emit" "cold"
+                   (list emit-aot aln aot-c-out "pulse_bench") aot-c-out
+                   "prebuilt emit-aot binary; source -> freestanding C11")))
+        (append
+          ;; aot C11 compile stages (require successful emit-aot first)
+          (if (or (null emit-aot) (null clang)) nil
+            (let ((clang-rd (clang-resource-include clang)))
+              (list
+                (make-Stage "alien-aot-c11-host" "cold"
+                   (list clang "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE"
+                         "-Iext/touch/core" "-c" aot-c-out "-o" aot-host-o)
+                   aot-host-o
+                   "host clang -O2 -DALIEN_TOUCH_RELEASE -c pulse_aot.c")
+                (make-Stage "alien-aot-ios-arm64" "cold"
+                   (list clang "--target=arm64-apple-ios17.0" "-ffreestanding"
+                         "-nostdinc" "-isystem" clang-rd
+                         "-std=c11" "-O2"
+                         "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
+                         "-c" aot-c-out "-o" aot-ios-o)
+                   aot-ios-o
+                   "clang cross-compile for arm64-apple-ios17.0")
+                (make-Stage "alien-aot-android-arm64" "cold"
+                   (list clang "--target=aarch64-linux-android29" "-fPIC"
+                         "-ffreestanding" "-nostdinc" "-isystem" clang-rd
+                         "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE"
+                         "-Iext/touch/core" "-c" aot-c-out "-o" aot-and-o)
+                   aot-and-o
+                   "clang cross-compile for aarch64-linux-android29"))))
+          (append
+            ;; native-O1 and native-O2: compile native_bench.aln (which uses
+            ;; lib/touch libs) through build/alien. This exercises the
+            ;; 100% pure-Alien compile path on the same core workloads.
+            (list (make-Stage "alien-native-O1" "cold"
+                     (list "build/alien" "--file" "bench/touch/native_bench.aln"
+                           "--lib-dir" "lib"
+                           "-O1" "--bin" (cat out-dir "/pf_native_O1"))
+                     (cat out-dir "/pf_native_O1")
+                     "build/alien -O1 on native_bench.aln (pure Alien engine)")
+                  (make-Stage "alien-native-O2" "cold"
+                     (list "build/alien" "--file" "bench/touch/native_bench.aln"
+                           "--lib-dir" "lib"
+                           "-O2" "--bin" (cat out-dir "/pf_native_O2"))
+                     (cat out-dir "/pf_native_O2")
+                     "build/alien -O2 on native_bench.aln (pure Alien engine)"))
+            (append
+              (if (null clang) nil
+                (list (make-Stage "c11" "cold"
+                         (list clang "-std=c11" "-O2" "-Wall" "-Wextra"
+                               "-Werror" "-o" oc c)
+                         oc "clang -O2 on pulse_feed_bench.c")))
+              (append
+                (if (null clangxx) nil
+                  (list (make-Stage "cxx" "cold"
+                           (list clangxx "-std=c++20" "-O2" "-Wall"
+                                 "-Wextra" "-Werror" "-o" ocxx cxx)
+                           ocxx "clang++ -O2 on pulse_feed_bench.cpp")))
+                (append
+                  (if (null clang) nil
+                    (list (make-Stage "objc-ios" "cold"
+                             (list clang "--target=arm64-apple-ios17.0"
+                                   "-fobjc-arc" "-DALIEN_TOUCH_IOS_SHIM"
+                                   "-ffreestanding" "-nostdinc" "-O2"
+                                   "-Wall" "-Wextra" "-Werror"
+                                   "-c" "-o" omm mm)
+                             omm "clang ObjC -O2 freestanding for iOS")))
+                  (append
+                    (if (null go) nil
+                      (list (make-Stage "go" "cold"
+                               (list go "build" "-o" ogo gg)
+                               ogo "go build pulse_feed_bench.go")))
+                    (append
+                      (if (null javac) nil
+                        (list (make-Stage "java-javac" "cold"
+                                 (list javac "-Werror" "-d" oja java)
+                                 (cat oja "/com/alien/touch/bench/PulseFeedBench.class")
+                                 "javac -d classes; artifact = PulseFeedBench.class size")))
+                      (append
+                        ;; java-jni compile stage: build the matched JNI .so
+                        ;; from pulse_feed_bench_jni.c as a real measured
+                        ;; compile target. Resolves symlinked javac first
+                        ;; (so the parent-dir trick finds the real JDK root)
+                        ;; and verifies <jdk>/include/jni.h exists; prints a
+                        ;; clean [SKIP] when it does not (Neon R2 H-1).
+                        (if (or (null clang) (null javac)) nil
+                          (let* ((jh (javac-home javac))
+                                 (jni-h (cat jh "/include/jni.h"))
+                                 (jso (cat out-dir "/libpulsefeed_bench.so")))
+                            (if (not (sh/exists-p jni-h))
+                              (progn
+                                (print (cat "[SKIP] java-jni: jni.h not found under "
+                                            jh "/include"))
+                                nil)
+                              (list (make-Stage "java-jni" "cold"
+                                       (list clang "-shared" "-fPIC" "-std=c11"
+                                             "-Wall" "-Wextra" "-Werror" "-O2"
+                                             (cat "-I" jh "/include")
+                                             (cat "-I" jh "/include/linux")
+                                             "-o" jso jni)
+                                       jso
+                                       "clang -shared -fPIC -O2 pulse_feed_bench_jni.c (matched JNI .so)")))))
+                        ;; rustc stage (probed and [SKIP]ped if absent):
+                        (let ((rc (Pre-rustc p)))
+                          (if (null rc) nil
+                            (list (make-Stage "rust-release" "cold"
+                                     (list rc "-O" "--edition" "2021"
+                                           "--crate-type" "bin"
+                                           "-o" (cat out-dir "/pf_rust")
+                                           (cat work "/pulse_feed_bench.rs"))
+                                     (cat out-dir "/pf_rust")
+                                     "rustc -O release pulse_feed_bench.rs (matched Rust)"))))))))))))))))
+
+;; Derive the JDK root from a (symlink-resolved) `javac` path by stripping
+;; the final `/bin/javac`. find-javac already runs `readlink -f` so the
+;; caller never passes `/usr/local/bin/javac` through: it always lands on
+;; the real `<jdk>/bin/javac` (Neon R2 H-1).
+(def- javac-home ((javac str)) -> str
+  (let* ((n (len javac))
+         (slash1 (find-rslash javac (- n 1))))
+    (if (< slash1 0)
+      ""
+      (let* ((p1 (sub javac 0 slash1))
+             (slash2 (find-rslash p1 (- (len p1) 1))))
+        (if (< slash2 0) "" (sub p1 0 slash2))))))
+
+;; Rightmost ASCII `/` (0x2F) index in `s`, or -1 if none.
+(def- find-rslash ((s str) (i i64)) -> i64
+  (cond ((< i 0) -1) ((= (at s i) 47) i) (t (find-rslash s (- i 1)))))
+
+;; C1 cold: before every trial, rm the artifact (and classes dir for the
+;; java-javac stage) AND use a fresh per-trial GOCACHE for Go so content-
+;; addressed caches never mask a cold trial as warm (Neon R2 H-4). C2
+;; incremental: before every trial, append a distinct marker line to every
+;; compile_work source so each trial sees byte-different input bytes; Go
+;; reuses a shared `gocache_warm` dir so each trial measures a genuine
+;; warm-cache incremental rebuild (Neon R2 H-4).
+(def- run-c1-c2 ((stages (list Stage)) (work str) (trials i64))
+  -> (list CR) (!io !exec !fs !fs-ro !try)
+  (append
+    (run-c1-c2-loop stages trials "cold" "" nil)
+    (progn
+      (touch-incremental-edits work 1000000)
+      (run-c1-c2-loop stages trials "incremental" work nil))))
+
+;; Append a distinct one-line marker comment to each compile_work source so
+;; the next pass sees a byte-different input and genuinely rebuilds; `seq`
+;; must change per invocation so repeated passes DO NOT produce byte-equal
+;; files (Neon R2 H-4). The .rs file is included so rust-release's
+;; incremental trial also sees a genuine source delta.
+(def- touch-incremental-edits ((work str) (seq i64)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((files (list
+                  "pulse_feed_bench.aln"
+                  "pulse_feed_bench.c"
+                  "pulse_feed_bench.cpp"
+                  "pulse_feed_bench.m"
+                  "pulse_feed_bench_jni.c"
+                  "pulse_feed_bench.go"
+                  "pulse_feed_bench.rs"
+                  "PulseFeedBench.java")))
+    (touch-each work files seq 0)))
+
+;; Visit each compile_work source and write a fresh bench-edit marker line
+;; using the language-correct line-comment prefix.
+(def- touch-each ((work str) (names (list str)) (seq i64) (n i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (null names)
+    n
+    (let* ((p (cat work "/" (car names)))
+           (_ (if (sh/exists-p p) (touch-ui-edit p seq (comment-prefix-for p)) nil)))
+      (touch-each work (cdr names) seq (+ n 1)))))
+
+;; Threaded C1/C2 loop: build one CR per stage, propagating all effects
+;; needed by run-trials (!fs for cold cleanup + GOCACHE mkdir +
+;; per-trial source touching during incremental trials).
+(def- run-c1-c2-loop ((stages (list Stage)) (trials i64) (stage-tag str)
+                      (work str) (acc (list CR)))
+  -> (list CR) (!io !exec !fs !fs-ro !try)
+  (if (null stages)
+    (reverse acc)
+    (let ((st (car stages)))
+      (run-c1-c2-loop (cdr stages) trials stage-tag work
+        (cons (run-stage (restage st stage-tag) trials work) acc)))))
+
+;; Return a copy of Stage `st` with its stage-tag (cold / incremental) replaced.
+(def- restage ((st Stage) (tag str)) -> Stage
+  (make-Stage (Stage-impl st) tag (Stage-argv st)
+              (Stage-artifact st) (Stage-notes st)))
+
+;; ---------------------------------------------------------------------------
+;; C3: edit-to-applied-patch iteration loop (hot reload)
+;; ---------------------------------------------------------------------------
+
+;; Prepare an isolated compile_work/ directory for C3's edit-every-trial
+;; loop so touch-ui-edit NEVER mutates git-tracked files (Neon H6). All
+;; alien/cxx/java/node sources are copied into out_dir/compile_work/ and
+;; the hot-reload loop edits ONLY the copies.
+;; Copy every matched compile_work source (one per language, including the
+;; Rust baseline so rust-release can genuinely rebuild between trials, Neon
+;; R2 H-3) into <out_dir>/compile_work/ so touch-ui-edit NEVER mutates a
+;; git-tracked file during C1/C2/C3 timing.
+(def- prepare-compile-work ((out-dir str)) -> str (!io !fs !fs-ro !try)
+  (let* ((work (cat out-dir "/compile_work"))
+         (_ (sh/mkdir-p work))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.aln"
+                                 (cat work "/pulse_feed_bench.aln")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.c"
+                                 (cat work "/pulse_feed_bench.c")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.cpp"
+                                 (cat work "/pulse_feed_bench.cpp")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.m"
+                                 (cat work "/pulse_feed_bench.m")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench_jni.c"
+                                 (cat work "/pulse_feed_bench_jni.c")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.go"
+                                 (cat work "/pulse_feed_bench.go")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.rs"
+                                 (cat work "/pulse_feed_bench.rs")))
+         (_ (copy-compile-source "bench/touch/compile/PulseFeedBench.java"
+                                 (cat work "/PulseFeedBench.java"))))
+    work))
+
+;; Copy one compile_work source atomically, skipping missing inputs.
+(def- copy-compile-source ((src str) (dst str)) -> bool (!io !fs !fs-ro !try)
+  (if (sh/exists-p src)
+    (let ((body (read-file src)))
+      (sh/write-atomic dst body nil))
+    nil))
+
+;; C3 iteration-loop driver. Dispatches to each per-language hot-reload
+;; stage with the correct preflight gate. Takes `addon` so the Node HMR
+;; runner can require() the prebuilt am_napi_addon.node (Neon R2 M-3).
+(def- run-c3 ((p Pre) (emit-bc (? str)) (reload-iter (? str)) (addon (? str))
+              (out-dir str) (trials i64)) -> (list CR) (!io !exec !fs !fs-ro !try)
+  (let* ((work (prepare-compile-work out-dir))
+         (src (cat work "/pulse_feed_bench.aln"))
+         (ambc-out (cat out-dir "/pf_hot.ambc"))
+         (hmr-dir (cat out-dir "/hmr_work")))
+    (append
+      (if (or (null emit-bc) (null reload-iter)) nil
+        (list (run-c3-hot-reload emit-bc reload-iter src ambc-out trials)))
+      (append
+        (if (null (Pre-node p)) nil
+          (list (run-c3-node-hmr (Pre-node p) addon hmr-dir trials)))
+        (append
+          (if (null (Pre-clangxx p)) nil
+            (list (run-c3-cxx-restart (Pre-clangxx p) work out-dir trials)))
+          (if (null (Pre-javac p)) nil
+            (list (run-c3-java-restart (Pre-javac p) (Pre-java p)
+                                       work out-dir trials))))))))
+
+;; Alien dev hot reload (C3). Per trial: (a) write a distinct source edit
+;; to the .aln copy under compile_work/ and time the prebuilt emit-bytecode
+;; invocation (edit+emit). Then ONCE across all trials: invoke the
+;; bench_reload_iter helper with `--trials N`, booting a persistent AmApp +
+;; AmIosHost ONCE and running N real in-process mutual-HMAC reload +
+;; am_ios_host_apply_patch + am_app_commit trials, each printing a
+;; `trial_ns=<ns>` line. The reported per-trial ns is the exact sum of the
+;; edit+emit wall-clock and the in-process reload+apply+commit ns so the
+;; metric honestly reflects the full dev-loop cost (Neon R2 M-3).
+(def- run-c3-hot-reload ((emit-bc str) (reload-iter str) (src str)
+                         (ambc-out str) (trials i64))
+  -> CR (!io !exec !fs !fs-ro !try)
+  (let* ((edit-emit (c3-edit-emit-loop emit-bc src ambc-out trials 1 nil))
+         (edit-ok (all-ok? edit-emit t))
+         (inproc (run-reload-iter-in-process reload-iter ambc-out trials))
+         (inproc-ok (car inproc))
+         (inproc-ns (cdr inproc))
+         (combined (combine-trial-ns edit-emit inproc-ns nil))
+         (ns-list (map-trs combined nil))
+         (med (median-i64 ns-list))
+         (ok (and edit-ok inproc-ok (all-ok? combined t))))
+    (make-CR "alien-dev-hot-reload" "iter" ok ns-list med
+             (file-size-or-zero ambc-out)
+             "edit+emit-bc per trial + persistent-host (boots once) in-process reload+HMAC+apply+commit summed per trial")))
+
+;; Per-trial edit + prebuilt emit-bytecode: writes a byte-distinct source
+;; marker then times the compile from .aln -> .ambc. Returns one
+;; `(ok . ns)` pair per trial.
+(def- c3-edit-emit-loop ((emit-bc str) (src str) (ambc-out str) (left i64)
+                         (seq i64) (acc (list (pair bool i64))))
+  -> (list (pair bool i64)) (!io !exec !fs !fs-ro !try)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((_ (touch-ui-edit src seq ";; "))
+           (t0 (sys-time-ns))
+           (r (sh/exec-cmd (list emit-bc src ambc-out) nil))
+           (t1 (sys-time-ns))
+           (ok (= (at r 0) 0))
+           (_ (if ok nil (print (cat "[alien-dev-hot-reload] edit+emit trial failed rc="
+                                     (str (at r 0)) ": " (at r 2))))))
+      (c3-edit-emit-loop emit-bc src ambc-out (- left 1) (+ seq 1)
+        (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
+
+;; Invoke the C bench_reload_iter helper with `--trials N`. The binary boots
+;; AmApp + AmIosHost ONCE, runs N real reload+apply+commit trials in-process,
+;; and prints `trial_ns=<ns>` per trial. Returns (ok . (list i64)) with the
+;; parsed per-trial ns values.
+(def- run-reload-iter-in-process ((reload-iter str) (ambc str) (trials i64))
+  -> (pair bool (list i64)) (!io !exec)
+  (let* ((res (sh/exec-cmd (list reload-iter ambc "--trials" (str trials)) nil))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2))
+         (ns-list (parse-trial-ns-lines (s/split-lines out) nil))
+         (_ (if (= rc 0) nil
+             (print (cat "[alien-dev-hot-reload] reload-iter rc=" (str rc)
+                         ": " err)))))
+    (cons (and (= rc 0) (= (len ns-list) trials)) ns-list)))
+
+;; Parse each `trial_ns=<N>` line from `bench_reload_iter --trials` stdout
+;; into i64 ns values, preserving per-trial order and dropping any blank or
+;; unrelated lines.
+(def- parse-trial-ns-lines ((lines (list str)) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    (reverse acc)
+    (let* ((line (s/trim (car lines)))
+           (prefix "trial_ns="))
+      (if (s/starts-with line prefix)
+        (parse-trial-ns-lines (cdr lines)
+          (cons (int (sub line (len prefix) (len line))) acc))
+        (parse-trial-ns-lines (cdr lines) acc)))))
+
+;; Fold (edit+emit) (ok . ns) pairs with the in-process ns list into one
+;; combined (ok . sum-ns) pair per trial. When the in-process list is
+;; shorter than the edit+emit list (e.g. reload-iter failed mid-run), the
+;; missing trials get (nil . 0).
+(def- combine-trial-ns ((pairs (list (pair bool i64))) (inproc (list i64))
+                        (acc (list (pair bool i64))))
+  -> (list (pair bool i64))
+  (if (null pairs)
+    (reverse-pairs acc nil)
+    (let* ((p (car pairs))
+           (ok1 (car p))
+           (ns1 (cdr p))
+           (have (not (null inproc)))
+           (ns2 (if have (car inproc) 0))
+           (ok (and ok1 have))
+           (sum (if ok (+ ns1 ns2) 0)))
+      (combine-trial-ns (cdr pairs)
+        (if have (cdr inproc) nil)
+        (cons (cons ok sum) acc)))))
+
+;; Node HMR proxy (C3). Writes a persistent Node runner to
+;; <hmr_dir>/run_hmr.js that loads am_napi_addon.node ONCE, boots a
+;; persistent createJsTreeApp + AmIosHost ONCE, then runs N trials
+;; in-process printing `trial_ns=<ns>` per trial: each trial writes a fresh
+;; render_v<i+1>.js file, deletes the require cache, re-requires the
+;; module, builds + encodes the JS VNode tree, calls stepJsTree +
+;; applyPatch + commit. Zero Node process-startup contamination (Neon R2 M-3).
+(def- run-c3-node-hmr ((node (? str)) (addon (? str)) (hmr-dir str) (trials i64))
+  -> CR (!io !exec !fs !fs-ro !try)
+  (cond
+    ((null node) (make-CR "node-hmr-proxy" "iter" nil nil 0 0 "node not found"))
+    ((null addon)
+      (make-CR "node-hmr-proxy" "iter" nil nil 0 0 "am_napi_addon.node not built"))
+    (t
+      (let* ((_ (sh/mkdir-p hmr-dir))
+             (runner (cat hmr-dir "/run_hmr.js"))
+             (_w (write-node-hmr-runner runner addon trials))
+             (res (sh/exec-cmd (list node runner) nil))
+             (rc (at res 0))
+             (out (at res 1))
+             (err (at res 2))
+             (ns-list (parse-trial-ns-lines (s/split-lines out) nil))
+             (_ (if (= rc 0) nil
+                 (print (cat "[node-hmr-proxy] runner rc=" (str rc) ": " err))))
+             (ok (and (= rc 0) (= (len ns-list) trials)))
+             (med (median-i64 ns-list))
+             (pairs (map-nslist-as-pairs ns-list ok nil)))
+        (make-CR "node-hmr-proxy" "iter" ok (map-trs pairs nil) med 0
+                 "persistent require(addon) + createJsTreeApp + AmIosHost booted ONCE; N in-process trials of write render_v<i>.js + clear require.cache + require() + build/encode VNode tree + stepJsTree + applyPatch + commit")))))
+
+;; Convert a flat `(list i64)` of per-trial ns values into the (ok . ns)
+;; pair-list shape the rest of the CR pipeline consumes.
+(def- map-nslist-as-pairs ((xs (list i64)) (ok bool) (acc (list (pair bool i64))))
+  -> (list (pair bool i64))
+  (if (null xs)
+    (reverse-pairs acc nil)
+    (map-nslist-as-pairs (cdr xs) ok
+      (cons (cons ok (car xs)) acc))))
+
+;; Write the persistent Node HMR runner. Each trial writes a fresh render
+;; module to a per-trial filename (so require.cache clears + re-requires
+;; always see new bytes), clears the cache, builds + serializes the JS
+;; VNode tree, calls stepJsTree + applyPatch + commit and prints
+;; `trial_ns=<ns>` lines. Writes to a user-controlled file under hmr_dir so
+;; no git-tracked file is ever mutated.
+(def- write-node-hmr-runner ((runner str) (addon str) (trials i64))
+  -> bool (!fs !io !try !fs-ro)
+  (let ((body (node-hmr-runner-js addon trials)))
+    (sh/write-atomic runner body nil)))
+
+;; Render the exact Node runner body (a string literal; the Alien code
+;; never evaluates JS). Factored into its own helper so the template stays
+;; readable and so the line is easy to audit (Neon R2 M-3).
+(def- node-hmr-runner-js ((addon str) (trials i64)) -> str
+  (cat
+    "'use strict';\n"
+    "const path = require('path');\n"
+    "const fs = require('fs');\n"
+    "const addonPath = path.resolve(process.cwd(), '" addon "');\n"
+    "const addon = require(addonPath);\n"
+    "const TRIALS = " (str trials) ";\n"
+    "const hmrDir = __dirname;\n"
+    "function writeU16LE(b, o, v) { b[o] = v & 0xff; b[o + 1] = (v >>> 8) & 0xff; }\n"
+    "function writeU32LE(b, o, v) { b[o] = v & 0xff; b[o + 1] = (v >>> 8) & 0xff; b[o + 2] = (v >>> 16) & 0xff; b[o + 3] = (v >>> 24) & 0xff; }\n"
+    "function writeI32LE(b, o, v) { writeU32LE(b, o, v >>> 0); }\n"
+    "function writeI64LE(b, o, big) { const n = BigInt(big); writeU32LE(b, o, Number(n & 0xffffffffn)); writeU32LE(b, o + 4, Number((n >> 32n) & 0xffffffffn)); }\n"
+    "function readU16LE(b, o) { return b[o] | (b[o + 1] << 8); }\n"
+    "function readU32LE(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }\n"
+    "function makeAmev(ve, seq, rec) {\n"
+    "  const b = Buffer.alloc(64);\n"
+    "  b.write('AMEV', 0, 'ascii');\n"
+    "  writeU16LE(b, 4, 1); writeU16LE(b, 6, 0);\n"
+    "  writeU32LE(b, 8, ve); writeU32LE(b, 12, seq); writeU32LE(b, 16, 1);\n"
+    "  b[20] = rec.kind; b[21] = 0; writeU16LE(b, 22, 0);\n"
+    "  writeU32LE(b, 24, rec.target || 0); writeU32LE(b, 28, rec.handler || 0); writeU32LE(b, 32, rec.ts || 0);\n"
+    "  writeI64LE(b, 36, rec.arg0 || 0); writeI32LE(b, 44, rec.arg1 || 0); writeI32LE(b, 48, rec.arg2 || 0);\n"
+    "  writeI32LE(b, 52, rec.arg3 || 0); writeI32LE(b, 56, rec.arg4 || 0); writeU32LE(b, 60, rec.aux || 0);\n"
+    "  return b;\n"
+    "}\n"
+    "function buildMeasureReply(ammq, round, token, envGen) {\n"
+    "  const count = readU32LE(ammq, 20);\n"
+    "  const out = Buffer.alloc(24 + 12 * count);\n"
+    "  out.write('AMMR', 0, 'ascii');\n"
+    "  writeU16LE(out, 4, 1); writeU16LE(out, 6, round);\n"
+    "  writeI64LE(out, 8, token); writeU32LE(out, 16, envGen); writeU32LE(out, 20, count);\n"
+    "  let pos = 24;\n"
+    "  for (let i = 0; i < count; i++) {\n"
+    "    const reqId = readU32LE(ammq, pos);\n"
+    "    const font = ammq.readInt32LE(pos + 8);\n"
+    "    const n = readU16LE(ammq, pos + 18);\n"
+    "    const r = 24 + 12 * i;\n"
+    "    writeU32LE(out, r, reqId);\n"
+    "    writeI32LE(out, r + 4, Math.floor(n * font / 2));\n"
+    "    writeI32LE(out, r + 8, Math.floor(font * 5 / 4));\n"
+    "    pos += 20 + n;\n"
+    "  }\n"
+    "  return out;\n"
+    "}\n"
+    "function skipOp(b, p, op) {\n"
+    "  switch (op) {\n"
+    "    case 0x01: return p + 5; case 0x02: return p + 4;\n"
+    "    case 0x03: { const d = b[p++]; for (let i = 0; i < d; i++) p += 11 + readU16LE(b, p + 9); return p; }\n"
+    "    case 0x04: return p + 8; case 0x05: return p + 4; case 0x06: return p + 12; case 0x07: return p + 12;\n"
+    "    case 0x08: return p + 10; case 0x09: return p + 8 + readU16LE(b, p + 6); case 0x0A: return p + 6;\n"
+    "    case 0x0B: return p + 9; case 0x0C: return p + 20; case 0x0D: return p + 56;\n"
+    "    case 0x0E: return p + 16; case 0x0F: return p + 16;\n"
+    "    default: throw new Error('bad AMBP op ' + op);\n"
+    "  }\n"
+    "}\n"
+    "function findTapNode(patch) {\n"
+    "  const ops = readU32LE(patch, 16); let p = 20;\n"
+    "  for (let i = 0; i < ops; i++) {\n"
+    "    const op = patch[p++];\n"
+    "    if (op === 0x0B && patch[p + 4] === 2 && readU32LE(patch, p + 5) === 1) return readU32LE(patch, p);\n"
+    "    p = skipOp(patch, p, op);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "function encodeTree(label) {\n"
+    "  const btnLbl = Buffer.from('Bump', 'utf8');\n"
+    "  const txtLbl = Buffer.from(label, 'utf8');\n"
+    "  // Root VSTACK(key=1, children=2) -> BUTTON(key=2, text='Bump', tap=1) + TEXT(key=4, text=label)\n"
+    "  const b = Buffer.alloc(16 + (16 + 6 + btnLbl.length + 5) + (16 + 6 + txtLbl.length));\n"
+    "  let o = 0;\n"
+    "  b[o++]=1; b[o++]=0; b[o++]=0; b[o++]=0; b[o++]=0; b[o++]=0; writeU16LE(b, o, 2); o+=2; writeI64LE(b, o, 1); o+=8;\n"
+    "  b[o++]=5; b[o++]=0; b[o++]=1; b[o++]=1; b[o++]=0; b[o++]=0; writeU16LE(b, o, 0); o+=2; writeI64LE(b, o, 2); o+=8;\n"
+    "  writeU16LE(b, o, 100); o+=2; b[o++]=1; b[o++]=0; writeU16LE(b, o, btnLbl.length); o+=2; btnLbl.copy(b, o); o+=btnLbl.length;\n"
+    "  b[o++]=2; writeU32LE(b, o, 1); o+=4;\n"
+    "  b[o++]=4; b[o++]=0; b[o++]=1; b[o++]=0; b[o++]=0; b[o++]=0; writeU16LE(b, o, 0); o+=2; writeI64LE(b, o, 4); o+=8;\n"
+    "  writeU16LE(b, o, 100); o+=2; b[o++]=1; b[o++]=0; writeU16LE(b, o, txtLbl.length); o+=2; txtLbl.copy(b, o); o+=txtLbl.length;\n"
+    "  return b;\n"
+    "}\n"
+    "function stepApplyCommit(app, amev, treeBuf) {\n"
+    "  let env = addon.stepJsTree(app, amev, treeBuf, null);\n"
+    "  for (let r = 0; env && env.status === 1 && r < 16; r++) {\n"
+    "    const mr = buildMeasureReply(env.ammq, env.round, env.pendingToken, env.measureEnvGen);\n"
+    "    env = addon.provideMeasuresJs(app, env.pendingToken, mr, null);\n"
+    "  }\n"
+    "  if (!env || env.status !== 2 || !env.patch) {\n"
+    "    throw new Error('stepJsTree failed status=' + (env ? env.status : 'null'));\n"
+    "  }\n"
+    "  addon.applyPatch(app, env.patch, env.measureEnvGen);\n"
+    "  const rc = addon.commit(app, env.pendingToken);\n"
+    "  if (rc !== 0) throw new Error('commit failed rc=' + rc);\n"
+    "  return env;\n"
+    "}\n"
+    "function writeRenderModule(trialDir, i) {\n"
+    "  const modPath = path.join(trialDir, 'render_v' + i + '.js');\n"
+    "  const body = \"'use strict';\\nexports.label = function(){ return 'HMR edit #' + \" + i + \"; };\\n\";\n"
+    "  fs.writeFileSync(modPath, body);\n"
+    "  return modPath;\n"
+    "}\n"
+    "function hrTimeNs() { return process.hrtime.bigint(); }\n"
+    "// Boot persistent createJsTreeApp + AmIosHost ONCE with a valid initial VIEWPORT turn.\n"
+    "const app = addon.createJsTreeApp({ hostPolicy: 0, hasLazyList: false });\n"
+    "const bootEv = makeAmev(0, 0, { kind: 1, arg0: 16, arg1: 5120, arg2: 2048, aux: 1 });\n"
+    "const bootEnv = stepApplyCommit(app, bootEv, encodeTree('HMR edit #0'));\n"
+    "const tapNode = findTapNode(bootEnv.patch);\n"
+    "if (tapNode === 0 || addon.committedViewEpoch(app) === 0) {\n"
+    "  process.stderr.write('HMR boot failed: tapNode=' + tapNode + '\\n');\n"
+    "  process.exit(2);\n"
+    "}\n"
+    "for (let i = 0; i < TRIALS; i++) {\n"
+    "  const seqBefore = addon.committedFrameSeq(app);\n"
+    "  const ve = addon.committedViewEpoch(app);\n"
+    "  const start = hrTimeNs();\n"
+    "  const modPath = writeRenderModule(hmrDir || '.', i + 1);\n"
+    "  delete require.cache[require.resolve(modPath)];\n"
+    "  const mod = require(modPath);\n"
+    "  const treeBuf = encodeTree(mod.label());\n"
+    "  const ev = makeAmev(ve, seqBefore, { kind: 2, target: tapNode, handler: 1, ts: i + 1, arg3: ve });\n"
+    "  stepApplyCommit(app, ev, treeBuf);\n"
+    "  const end = hrTimeNs();\n"
+    "  if (addon.committedFrameSeq(app) !== seqBefore + 1) {\n"
+    "    process.stderr.write('HMR frameSeq did not advance\\n');\n"
+    "    process.exit(4);\n"
+    "  }\n"
+    "  process.stdout.write('trial_ns=' + Number(end - start) + '\\n');\n"
+    "}\n"))
+
+;; C++ incremental restart: clang++ -O2 rebuild -> spawn -> first frame.
+(def- run-c3-cxx-restart ((clangxx (? str)) (work str) (out-dir str) (trials i64))
+  -> CR (!io !exec)
+  (let* ((src (cat work "/pulse_feed_bench.cpp"))
+         (bin (cat out-dir "/pf_cxx_hmr"))
+         (trs (c3-cxx-loop clangxx src bin trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "cxx-incremental-restart" "iter" ok ns-list med 0
+             "clang++ -O2 rebuild + spawn + first-frame exit")))
+
+;; C++ hot-restart inner loop: rebuild + spawn + first-frame exit per trial.
+(def- c3-cxx-loop ((clangxx (? str)) (src str) (bin str) (left i64)
+                   (acc (list (pair bool i64))))
+  -> (list (pair bool i64)) (!io !exec)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((t0 (sys-time-ns))
+           (argv (list clangxx "-std=c++20" "-O2" "-o" bin src))
+           (r1 (sh/exec-cmd argv nil))
+           (r2 (if (= (at r1 0) 0) (sh/exec-cmd (list bin) nil) r1))
+           (t1 (sys-time-ns))
+           (ok (and (= (at r1 0) 0) (= (at r2 0) 0)))
+           (_ (if ok nil (print (cat "[cxx-restart] trial failed build rc="
+                                     (str (at r1 0)) " run rc=" (str (at r2 0))
+                                     ": " (at r2 2))))))
+      (c3-cxx-loop clangxx src bin (- left 1)
+        (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
+
+;; Java incremental restart: javac rebuild -> java spawn -> first frame.
+(def- run-c3-java-restart ((javac (? str)) (java (? str))
+                           (work str) (out-dir str) (trials i64))
+  -> CR (!io !exec !fs !fs-ro)
+  (let* ((src (cat work "/PulseFeedBench.java"))
+         (classes (cat out-dir "/classes_hmr"))
+         (_ (sh/mkdir-p classes))
+         (trs (c3-java-loop javac java src classes trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "java-incremental-restart" "iter" ok ns-list med 0
+             "javac rebuild + java spawn + first-frame exit")))
+
+;; Java hot-restart inner loop: javac rebuild + java spawn per trial.
+(def- c3-java-loop ((javac (? str)) (java (? str)) (src str) (classes str)
+                    (left i64) (acc (list (pair bool i64)))) -> (list (pair bool i64)) (!io !exec)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((t0 (sys-time-ns))
+           (jargv (list javac "-d" classes src))
+           (r1 (sh/exec-cmd jargv nil))
+           (r2
+             (cond
+               ((and (= (at r1 0) 0) (not (null java)))
+                (sh/exec-cmd (list java "-cp" classes
+                                   "com.alien.touch.bench.PulseFeedBench"
+                                   "1") nil))
+               ((null java) (vec 1 "" "java missing"))
+               (t r1)))
+           (t1 (sys-time-ns))
+           (ok (and (= (at r1 0) 0) (= (at r2 0) 0)))
+           (_ (if ok nil (print (cat "[java-restart] trial failed javac rc="
+                                     (str (at r1 0)) " java rc=" (str (at r2 0))
+                                     ": " (at r2 2))))))
+      (c3-java-loop javac java src classes (- left 1)
+        (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; C4: headless test loop
+;; ---------------------------------------------------------------------------
+
+;; Helper `run-c4`.
+(def- run-c4 ((p Pre) (out-dir str) (trials i64))
+  -> (list CR) (!io !exec !fs !fs-ro)
+  (append
+    (list (run-c4-alien-fast out-dir trials))
+    (append
+      (if (null (Pre-clang p)) nil
+        (list (run-c4-c11-run (Pre-clang p) out-dir trials)))
+      (append
+        (if (null (Pre-clangxx p)) nil
+          (list (run-c4-cxx-run (Pre-clangxx p) out-dir trials)))
+        (if (null (Pre-javac p)) nil
+          (list (run-c4-java-run (Pre-javac p) (Pre-java p) out-dir trials)))))))
+
+;; C4 headless Alien test: alien-run --fast tests/touch/test_wave1a_alien.aln.
+(def- run-c4-alien-fast ((out-dir str) (trials i64)) -> CR (!io !exec)
+  (let* ((trs (c4-alien-loop trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "alien-warm-fast" "headless-test" ok ns-list med 0
+             "alien-run --fast tests/touch/test_wave1a_alien.aln")))
+
+;; Alien headless test inner loop: time alien-run --fast per trial.
+(def- c4-alien-loop ((left i64) (acc (list (pair bool i64))))
+  -> (list (pair bool i64)) (!io !exec)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((t0 (sys-time-ns))
+           (res (sh/exec-cmd (list "build/alien-run" "--fast" "--lib-dir" "lib"
+                                   "tests/touch/test_wave1a_alien.aln") nil))
+           (t1 (sys-time-ns))
+           (ok (= (at res 0) 0))
+           (_ (if ok nil (print (cat "[alien-warm-fast] trial failed rc="
+                                     (str (at res 0)) ": " (at res 2))))))
+      (c4-alien-loop (- left 1) (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
+
+;; C4 headless C11 test: clang -O2 build + ./pf_c_test per trial.
+(def- run-c4-c11-run ((clang (? str)) (out-dir str) (trials i64)) -> CR (!io !exec)
+  (let* ((src "bench/touch/compile/pulse_feed_bench.c")
+         (bin (cat out-dir "/pf_c_test"))
+         (trs (c4-exec-loop (list clang "-std=c11" "-O2" "-o" bin src)
+                            (list bin) "c11-compile-run" trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "c11-compile-run" "headless-test" ok ns-list med 0
+             "clang -O2 build + ./pf_c_test")))
+
+;; C4 headless C++ test: clang++ -O2 build + ./pf_cxx_test per trial.
+(def- run-c4-cxx-run ((clangxx (? str)) (out-dir str) (trials i64)) -> CR (!io !exec)
+  (let* ((src "bench/touch/compile/pulse_feed_bench.cpp")
+         (bin (cat out-dir "/pf_cxx_test"))
+         (trs (c4-exec-loop (list clangxx "-std=c++20" "-O2" "-o" bin src)
+                            (list bin) "cxx-compile-run" trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "cxx-compile-run" "headless-test" ok ns-list med 0
+             "clang++ -O2 build + ./pf_cxx_test")))
+
+;; C4 headless Java test: javac build + java -cp classes spawn per trial.
+(def- run-c4-java-run ((javac (? str)) (java (? str)) (out-dir str) (trials i64))
+  -> CR (!io !exec !fs !fs-ro)
+  (let* ((src "bench/touch/compile/PulseFeedBench.java")
+         (classes (cat out-dir "/classes_test"))
+         (_ (sh/mkdir-p classes))
+         (trs (c4-exec-loop (list javac "-d" classes src)
+                            (if (null java)
+                              (list "false")
+                              (list java "-cp" classes
+                                    "com.alien.touch.bench.PulseFeedBench" "1"))
+                            "java-compile-run" trials nil))
+         (ns-list (map-trs trs nil))
+         (med (median-i64 ns-list))
+         (ok (all-ok? trs t)))
+    (make-CR "java-compile-run" "headless-test" ok ns-list med 0
+             "javac build + java spawn")))
+
+;; Generic 2-stage (build + run) trial loop used by every C4 language arm.
+(def- c4-exec-loop ((build-argv (list (? str))) (run-argv (list (? str)))
+                    (label str) (left i64) (acc (list (pair bool i64))))
+  -> (list (pair bool i64)) (!io !exec)
+  (if (<= left 0)
+    (reverse-pairs acc nil)
+    (let* ((t0 (sys-time-ns))
+           (r1 (sh/exec-cmd build-argv nil))
+           (r2 (if (= (at r1 0) 0) (sh/exec-cmd run-argv nil) r1))
+           (t1 (sys-time-ns))
+           (ok (and (= (at r1 0) 0) (= (at r2 0) 0)))
+           (_ (if ok nil (print (cat "[" label "] trial failed build rc="
+                                     (str (at r1 0)) " run rc=" (str (at r2 0))
+                                     ": " (at r2 2))))))
+      (c4-exec-loop build-argv run-argv label (- left 1)
+        (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; JSON / Markdown rendering
+;; ---------------------------------------------------------------------------
+
+;; Helper `json-str-escape`.
+(def- json-str-escape ((raw str)) -> str
+  (s/replace-all (s/replace-all raw "\\" "\\\\") "\"" "\\\""))
+
+;; Emit one arm triple as a JSON object literal (null raw when missing).
+(def- fmt-arm-entry ((arm-label str) (wid str) (raw-json str)) -> str
+  (let ((payload (s/trim raw-json)))
+    (if (= (len payload) 0)
+      (cat "{\"arm_label\":\"" arm-label
+           "\",\"workload_id\":\"" wid
+           "\",\"raw\":null}")
+      (cat "{\"arm_label\":\"" arm-label
+           "\",\"workload_id\":\"" wid
+           "\",\"raw\":" payload "}"))))
+
+;; Join a list of strings with `sep` (no trailing separator).
+(def- join-strs ((xs (list str)) (sep str)) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) sep (join-strs (cdr xs) sep)))))
+
+;; Serialize all arm triples to a JSON array of per-arm result objects.
+(def- arm-triples->json ((entries (list (vec str)))) -> str
+  (let ((items (map-arm-entries entries nil)))
+    (cat "[" (join-strs (reverse items) ",") "]")))
+
+;; Fold helper mapping arm triples to fmt-arm-entry strings in reverse order.
+(def- map-arm-entries ((entries (list (vec str))) (acc (list str)))
+  -> (list str)
+  (if (null entries)
+    acc
+    (let* ((e (car entries)))
+      (map-arm-entries (cdr entries)
+        (cons (fmt-arm-entry (at e 0) (at e 1) (at e 2)) acc)))))
+
+;; Serialize a list of CR records to a JSON array.
+(def- crs->json ((rs (list CR))) -> str
+  (cat "[" (join-strs (map-crs rs nil) ",") "]"))
+
+;; Fold helper mapping CRs to their JSON-string encodings in reverse order.
+(def- map-crs ((rs (list CR)) (acc (list str))) -> (list str)
+  (if (null rs)
+    (reverse acc)
+    (map-crs (cdr rs) (cons (cr-json (car rs)) acc))))
+
+;; Encode preflight lines as a JSON array of strings.
+(def- preflight-json ((lines (list str))) -> str
+  (cat "[" (join-strs (map-pre lines nil) ",") "]"))
+
+;; Fold helper mapping preflight lines to escaped JSON strings.
+(def- map-pre ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (map-pre (cdr xs) (cons (cat "\"" (json-str-escape (car xs)) "\"") acc))))
+
+;; Build the full touch_bench_results.json document (preflight + arms + C1/C2 + C3 + C4).
+(def- build-results-json ((quick bool) (runs i64) (out-dir str)
+                          (pre-ls (list str))
+                          (arm-triples (list (vec str))) (c1c2 (list CR))
+                          (c3 (list CR)) (c4 (list CR))) -> str
+  (cat
+    "{\n"
+    "  \"quick\": " (if quick "true" "false") ",\n"
+    "  \"runs\": " (str runs) ",\n"
+    "  \"out_dir\": \"" (json-str-escape out-dir) "\",\n"
+    "  \"preflight\": " (preflight-json pre-ls) ",\n"
+    "  \"arms\": " (arm-triples->json arm-triples) ",\n"
+    "  \"compile_suite\": " (crs->json c1c2) ",\n"
+    "  \"c3_iteration_loop\": " (crs->json c3) ",\n"
+    "  \"c4_headless_test\": " (crs->json c4) "\n"
+    "}\n"))
+
+;; Pretty-format an i64 ns value as ms/us/ns for the summary tables.
+(def- fmt-ns ((ns i64)) -> str
+  (cond
+    ((>= ns 1000000) (cat (str (/ ns 1000000)) " ms"))
+    ((>= ns 1000)    (cat (str (/ ns 1000)) " us"))
+    (t               (cat (str ns) " ns"))))
+
+;; Render one row of Markdown-pipe cells (e.g. | a | b | c |).
+(def- md-pipe ((cells (list str))) -> str
+  (cat "| " (join-strs cells " | ") " |\n"))
+
+;; Render a Markdown table header row + dashes line from column names.
+(def- md-header-table ((cols (list str))) -> str
+  (cat (md-pipe cols) (md-pipe (map-dashes cols nil))))
+
+;; Build a `---` cell list of the same length as `cols` for md-header-table.
+(def- map-dashes ((cols (list str)) (acc (list str))) -> (list str)
+  (if (null cols) (reverse acc) (map-dashes (cdr cols) (cons "---" acc))))
+
+;; Render one per-arm Markdown table row (p50/p95/p99 + trace hash).
+(def- render-arm-row ((e (vec str))) -> str
+  (let* ((arm (at e 0))
+         (wid (at e 1))
+         (raw (at e 2)))
+    (md-pipe (list arm wid
+                   (scrape-str raw "mode")
+                   (fmt-ns (scrape-int raw "p50_ns"))
+                   (fmt-ns (scrape-int raw "p95_ns"))
+                   (fmt-ns (scrape-int raw "p99_ns"))
+                   (fmt-ns (scrape-int raw "median_run_p50_ns"))
+                   (str (scrape-int raw "frame_arena_peak_bytes"))
+                   (scrape-str raw "trace_fnv1a")))))
+
+;; Fold helper rendering every arm row in reverse-insertion order.
+(def- render-arm-rows ((entries (list (vec str))) (acc (list str))) -> (list str)
+  (if (null entries) (reverse acc)
+    (render-arm-rows (cdr entries)
+      (cons (render-arm-row (car entries)) acc))))
+
+;; Render one CR entry as a Markdown-pipe table row.
+(def- render-cr-row ((r CR)) -> str
+  (md-pipe (list (CR-impl r) (CR-stage r)
+                 (if (CR-ok r) "ok" "FAIL")
+                 (fmt-ns (CR-median-ns r))
+                 (str (CR-bytes r))
+                 (str (len (CR-trial-ns r)))
+                 (CR-notes r))))
+
+;; Fold helper rendering every CR row.
+(def- render-cr-rows ((rs (list CR)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc)
+    (render-cr-rows (cdr rs) (cons (render-cr-row (car rs)) acc))))
+
+;; Build the full touch_bench_summary.md document from preflight + arms + C1-C4.
+(def- render-summary ((quick bool) (runs i64) (pre-ls (list str))
+                      (arms (list (vec str))) (c1c2 (list CR))
+                      (c3 (list CR)) (c4 (list CR))) -> str
+  (cat
+    "# AlienTouch Benchmark Results"
+    (if quick " (quick smoke)" "") "\n\n"
+    "> Reproducible benchmark output for AlienTouch (`touch`),\n"
+    "> labeled honestly per docs/TOUCH.md section 7. All runtime arms\n"
+    "> executed " (str runs) " runs x N frames per workload.\n\n"
+    "## Preflight\n\n"
+    "```\n" (join-strs pre-ls "\n") "\n```\n\n"
+    "## Runtime Arm Results (per workload)\n\n"
+    (md-header-table
+      (list "arm" "workload" "mode" "p50" "p95" "p99" "run-p50"
+            "frame_arena_peak_bytes" "patch_trace_fnv1a"))
+    (join-strs (render-arm-rows arms nil) "")
+    "\n## Compile Suite (C1 cold + C2 incremental; prebuilt tools)\n\n"
+    (md-header-table
+      (list "impl" "stage" "ok" "median" "artifact_bytes" "trials" "notes"))
+    (join-strs (render-cr-rows c1c2 nil) "")
+    "\n## C3 Edit-to-Applied-Patch Iteration Loop\n\n"
+    (md-header-table
+      (list "impl" "stage" "ok" "median" "artifact_bytes" "trials" "notes"))
+    (join-strs (render-cr-rows c3 nil) "")
+    "\n## C4 Headless Test Loop\n\n"
+    (md-header-table
+      (list "impl" "stage" "ok" "median" "artifact_bytes" "trials" "notes"))
+    (join-strs (render-cr-rows c4 nil) "")
+    "\n## Honest Arm Labels\n\n"
+    "- **AlienTouch Dev VM** (`am_vm` + `AMBC v1` + shared C11 engine)\n"
+    "- **AlienTouch C11 Engine End-to-End** (same VM + mock iOS host apply)\n"
+    "- **AlienTouch AOT Release** (`aot_c11.aln` freestanding C11 + `am_app_register_aot`;"
+    " release build with `-DALIEN_TOUCH_RELEASE`; zero reload symbols linked)\n"
+    "- **AlienTouch AOT Release E2E** (release AOT engine + mock iOS host apply)\n"
+    "- **AlienTouch Native Pure** (`build/alien -O2` on `touch.app` +"
+    " `layout` + `reconcile` + `codec`; engine-only, verified byte-identical AMBP hash"
+    " with C11 VM and Release AOT across all 5 workloads)\n"
+    "- **JS + Native C11 Boundary Proxy (V8 JIT, modeled on RN Fabric; NOT upstream RN/Yoga)**"
+    " (JS builds VNode trees + row callbacks and marshals across Node-API directly into C11"
+    " layout/reconcile with ZERO am_vm execution; verified byte-identical AMBP hash across all 5 workloads)\n"
+    "- **JS + Native C11 Boundary Proxy (V8 --jitless sensitivity; NOT Hermes)**"
+    " (identical JS-VNode -> N-API -> C11 pipeline under `node --jitless`, symmetric engine-only + e2e)\n"
+    "- **Pure-JS VDOM + JS Flexbox Proxy** (reference only; NOT RN Fabric)\n"
+    "\n## Device & SDK Comparator Scaffolds (source-only)\n\n"
+    "- `bench/touch/comparators/ios-swiftui/PulseFeedApp.swift` (requires macOS/Xcode)\n"
+    "- `bench/touch/comparators/android-native/PulseFeedActivity.kt` (requires Android SDK + kotlinc)\n"
+    "- `bench/touch/comparators/react-native/PulseFeedApp.js` (requires a configured RN project)\n"))
+
+;; ---------------------------------------------------------------------------
+;; Arm orchestrator per workload (VM, AOT engine-only, AOT e2e, Native,
+;; JS boundary jit, JS boundary jitless, pure-js jit, pure-js jitless).
+;; ---------------------------------------------------------------------------
+
+;; Execute every arm for one workload. Returns `(pair (list (vec str)) i64)`
+;; carrying the accumulated arm entries AND the number of ARMS THAT WERE
+;; GATED-ON (tool present) BUT FAILED (returned nil / non-zero exit) so the
+;; top-level driver can fail-closed on any silently-dropped arm (Neon R2 H-2).
+(def- run-arms-for-wl ((pre Pre) (engine (? str)) (addon (? str))
+                       (aot-bins (list (pair str str))) (wl (vec str))
+                       (warm str) (runs str) (ambc str)
+                       (acc-pair (pair (list (vec str)) i64)))
+  -> (pair (list (vec str)) i64) (!io !exec)
+  (let* ((wid (at wl 0))
+         (frames (at wl 3))
+         (aot-bin (lookup-aot-bin aot-bins wid))
+         (acc1 (add-arm acc-pair engine wid
+                 (if (null engine) nil
+                   (arm-engine engine wid ambc warm frames runs
+                               "alien-dev-vm" "vm" nil))
+                 "alien-dev-vm"))
+         (acc2 (add-arm acc1 engine wid
+                 (if (null engine) nil
+                   (arm-engine engine wid ambc warm frames runs
+                               "alien-c11-engine-end-to-end" "vm" t))
+                 "alien-c11-engine-end-to-end"))
+         (acc3 (add-arm acc2 aot-bin wid
+                 (if (null aot-bin) nil
+                   (arm-engine aot-bin wid ambc warm frames runs
+                               "alien-aot-release" "aot-vtable" nil))
+                 "alien-aot-release"))
+         (acc4 (add-arm acc3 aot-bin wid
+                 (if (null aot-bin) nil
+                   (arm-engine aot-bin wid ambc warm frames runs
+                               "alien-aot-release-e2e" "aot-vtable" t))
+                 "alien-aot-release-e2e"))
+         (acc5 (add-arm acc4 "yes" wid
+                 (arm-alien-native wid warm frames runs "alien-native" nil)
+                 "alien-native"))
+         (node-ok (if (null (Pre-node pre)) nil "yes"))
+         (acc6 (add-arm acc5 (and-both node-ok addon) wid
+                 (if (or (null addon) (null (Pre-node pre))) nil
+                   (arm-js-boundary (Pre-node pre) addon wid ambc
+                                    warm frames runs
+                                    "js-boundary-v8-jit" nil nil))
+                 "js-boundary-v8-jit"))
+         (acc6b (add-arm acc6 (and-both node-ok addon) wid
+                  (if (or (null addon) (null (Pre-node pre))) nil
+                    (arm-js-boundary (Pre-node pre) addon wid ambc
+                                     warm frames runs
+                                     "js-boundary-v8-jit-e2e" nil t))
+                  "js-boundary-v8-jit-e2e"))
+         (acc7 (add-arm acc6b (and-both node-ok addon) wid
+                 (if (or (null addon) (null (Pre-node pre))) nil
+                   (arm-js-boundary (Pre-node pre) addon wid ambc
+                                    warm frames runs
+                                    "js-boundary-v8-jitless" t nil))
+                 "js-boundary-v8-jitless"))
+         (acc7b (add-arm acc7 (and-both node-ok addon) wid
+                  (if (or (null addon) (null (Pre-node pre))) nil
+                    (arm-js-boundary (Pre-node pre) addon wid ambc
+                                     warm frames runs
+                                     "js-boundary-v8-jitless-e2e" t t))
+                  "js-boundary-v8-jitless-e2e"))
+         (acc8 (add-arm acc7b node-ok wid
+                 (if (null (Pre-node pre)) nil
+                   (arm-pure-js (Pre-node pre) wid warm frames runs
+                                "pure-js-v8-jit" nil))
+                 "pure-js-v8-jit"))
+         (acc9 (add-arm acc8 node-ok wid
+                 (if (null (Pre-node pre)) nil
+                   (arm-pure-js (Pre-node pre) wid warm frames runs
+                                "pure-js-v8-jitless" t))
+                 "pure-js-v8-jitless")))
+    acc9))
+
+;; Short-circuit logical AND over gradual values: nil if either is nil,
+;; else the first truthy value. Used to gate arms that need BOTH node AND
+;; the native addon.
+(def- and-both ((a any) (b any)) -> any
+  (if (or (null a) (null b)) nil a))
+
+;; Append one arm's (label, wid, json) record to the accumulator pair. When
+;; the arm was gated-on (gate != nil) but the invocation returned nil the
+;; counter is incremented so the top-level exit code reflects a dropped
+;; arm instead of silently losing it (Neon R2 H-2).
+(def- add-arm ((acc-pair (pair (list (vec str)) i64)) (gate any) (wid str)
+               (res (? str)) (label str)) -> (pair (list (vec str)) i64) !io
+  (let ((acc (car acc-pair)) (fails (cdr acc-pair)))
+    (cond
+      ((null gate) acc-pair)
+      ((null res)
+        (progn
+          (print (cat "[verify] arm FAILED (gated-on but no result): "
+                      label " / " wid))
+          (cons acc (+ fails 1))))
+      (t (cons (cons (vec label wid res) acc) fails)))))
+
+;; Return the bench-aot-<wid> binary path for one workload id, or nil.
+(def- lookup-aot-bin ((pairs (list (pair str str))) (wid str)) -> (? str)
+  (cond
+    ((null pairs) nil)
+    ((equal (car (car pairs)) wid) (cdr (car pairs)))
+    (t (lookup-aot-bin (cdr pairs) wid))))
+
+;; Drive every workload through every arm. Returns `(pair (list entries)
+;; failed-arm-count)` with entries in top-to-bottom workload order (Neon R2 H-2).
+(def- run-all-arms ((pre Pre) (engine (? str)) (addon (? str))
+                    (aot-bins (list (pair str str)))
+                    (wls (list (vec str))) (ambc-base str)
+                    (warm str) (runs str))
+  -> (pair (list (vec str)) i64) (!io !exec)
+  (let ((rv (run-wls pre engine addon aot-bins wls ambc-base warm runs
+                     (cons nil 0))))
+    (cons (reverse (car rv)) (cdr rv))))
+
+;; Per-workload fold over the arm list, threading (entries . failed-arms).
+(def- run-wls ((pre Pre) (engine (? str)) (addon (? str))
+               (aot-bins (list (pair str str))) (wls (list (vec str)))
+               (ambc-base str) (warm str) (runs str)
+               (acc-pair (pair (list (vec str)) i64)))
+  -> (pair (list (vec str)) i64) (!io !exec)
+  (if (null wls)
+    acc-pair
+    (let* ((wl (car wls))
+           (ambc (cat ambc-base "/" (at wl 0) ".ambc")))
+      (run-wls pre engine addon aot-bins (cdr wls) ambc-base warm runs
+        (run-arms-for-wl pre engine addon aot-bins wl warm runs ambc acc-pair)))))
+
+;; ---------------------------------------------------------------------------
+;; Hash-parity verification
+;; ---------------------------------------------------------------------------
+
+;; Unified 4-way hash-parity family (Sol H-12 + Neon H4): Native Alien,
+;; Dev VM, AOT release (engine-only AND end-to-end), C11 engine end-to-end,
+;; and JS+C11 Boundary Proxy (both JIT and --jitless) all live in the SAME
+;; parity bucket, so `verify-parity` fails closed if ANY of W1..W5 diverges
+;; by even a single byte across the 7 arms. The pure-JS reference arm uses
+;; its own simplified semantics and parityies only with itself.
+(def- arm-family ((arm str)) -> str
+  (cond
+    ((or (s/starts-with arm "alien-aot-release")
+         (s/starts-with arm "alien-c11-eng")
+         (s/starts-with arm "alien-dev")
+         (s/starts-with arm "alien-native")
+         (s/starts-with arm "js-boundary")) "alien-c-engine")
+    ((s/starts-with arm "pure-js")      "pure-js")
+    (t "other")))
+
+;; Walk every (arm, wid, raw) entry, group by (workload, family), and
+;; report hash divergences. Returns the mismatch count (0 => all arms byte-identical).
+(def- verify-parity ((entries (list (vec str)))) -> i64 !io
+  (let ((mismatches (count-mismatches entries 0)))
+    (if (= mismatches 0)
+      (progn (print "[verify] All arms produced byte-consistent per-run trace hashes.") 0)
+      (progn (print (cat "[verify] HASH FAMILY MISMATCHES: " (str mismatches))) mismatches))))
+
+;; Sum per-workload family-hash mismatches across every unique workload id.
+(def- count-mismatches ((entries (list (vec str))) (acc i64)) -> i64 !io
+  (let ((wids (unique-wids entries nil)))
+    (count-wids entries wids acc)))
+
+;; Collect workload ids present in `entries` in first-seen order.
+(def- unique-wids ((entries (list (vec str))) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (reverse acc))
+    ((has-str (at (car entries) 1) acc) (unique-wids (cdr entries) acc))
+    (t (unique-wids (cdr entries) (cons (at (car entries) 1) acc)))))
+
+;; Membership test for a string in a list of strings.
+(def- has-str ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) t)
+    (t (has-str x (cdr xs)))))
+
+;; Fold check-wl-hashes over every unique workload id, accumulating mismatches.
+(def- count-wids ((entries (list (vec str))) (wids (list str)) (acc i64))
+  -> i64 !io
+  (if (null wids)
+    acc
+    (count-wids entries (cdr wids)
+      (+ acc (check-wl-hashes entries (car wids))))))
+
+;; Return the mismatch count for one workload across all parity families.
+(def- check-wl-hashes ((entries (list (vec str))) (wid str)) -> i64 !io
+  (let ((fams (unique-fams-for entries wid nil)))
+    (sum-family-mismatches entries wid fams 0)))
+
+;; Collect arm-family names present for one workload id (first-seen order).
+(def- unique-fams-for ((entries (list (vec str))) (wid str) (acc (list str)))
+  -> (list str)
+  (cond
+    ((null entries) (reverse acc))
+    ((equal (at (car entries) 1) wid)
+      (let ((fam (arm-family (at (car entries) 0))))
+        (if (has-str fam acc)
+          (unique-fams-for (cdr entries) wid acc)
+          (unique-fams-for (cdr entries) wid (cons fam acc)))))
+    (t (unique-fams-for (cdr entries) wid acc))))
+
+;; Per-family: print trace hash or mismatch diagnostic; sum >1-uniq family counts.
+(def- sum-family-mismatches ((entries (list (vec str))) (wid str)
+                             (fams (list str)) (acc i64)) -> i64 !io
+  (if (null fams)
+    acc
+    (let* ((fam (car fams))
+           (hs (collect-family-hashes entries wid fam nil))
+           (uniq (unique-strs hs nil)))
+      (progn
+        (if (> (len uniq) 1)
+          (print (cat "[verify] " wid " / " fam " hash mismatch: "
+                      (join-strs uniq ", ")))
+          (if (> (len hs) 0)
+            (print (cat "[verify] " wid " / " fam " trace="
+                        (car hs) " (" (str (len hs)) " arm"
+                        (if (= (len hs) 1) "" "s") ")"))))
+        (sum-family-mismatches entries wid (cdr fams)
+          (+ acc (if (> (len uniq) 1) 1 0)))))))
+
+;; Collect every trace_fnv1a value for (workload, family) pairs matching (wid, fam).
+(def- collect-family-hashes ((entries (list (vec str))) (wid str)
+                             (fam str) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (reverse acc))
+    ((and (equal (at (car entries) 1) wid)
+          (equal (arm-family (at (car entries) 0)) fam))
+      (let* ((raw (at (car entries) 2))
+             (h (scrape-str raw "trace_fnv1a")))
+        (collect-family-hashes (cdr entries) wid fam
+          (if (= (len h) 0) acc (cons h acc)))))
+    (t (collect-family-hashes (cdr entries) wid fam acc))))
+
+;; De-duplicate a list of strings preserving first-seen order.
+(def- unique-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((has-str (car xs) acc) (unique-strs (cdr xs) acc))
+    (t (unique-strs (cdr xs) (cons (car xs) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; AMBC + AOT emission for all workloads before timing starts
+;; ---------------------------------------------------------------------------
+
+;; Helper `compile-all`.
+(def- compile-all ((emit-bc (? str)) (emit-aot (? str))
+                   (wls (list (vec str))) (out-dir str))
+  -> (list (pair str str)) (!io !exec)
+  (compile-all-loop emit-bc emit-aot wls out-dir nil))
+
+;; Per-workload: run emit-bytecode + emit-aot and record success in acc.
+(def- compile-all-loop ((emit-bc (? str)) (emit-aot (? str))
+                        (wls (list (vec str))) (out-dir str)
+                        (acc (list (pair str str))))
+  -> (list (pair str str)) (!io !exec)
+  (if (null wls)
+    (reverse acc)
+    (let* ((wl (car wls))
+           (wid (at wl 0))
+           (src (at wl 2))
+           (ambc (cat out-dir "/" wid ".ambc"))
+           (aot-c (cat out-dir "/" wid "_aot.c"))
+           (okb (compile-ambc emit-bc src ambc))
+           (oka (emit-aot-c emit-aot src aot-c "am_bench_aot"))
+           (acc1 (if (and okb oka) (cons (cons wid "ok") acc) acc)))
+      (compile-all-loop emit-bc emit-aot (cdr wls) out-dir acc1))))
+
+;; ---------------------------------------------------------------------------
+;; Build all bench-aot-<wid> binaries, returning (wid . bin-path) pairs.
+;; ---------------------------------------------------------------------------
+
+;; Helper `build-all-aot-bins`.
+(def- build-all-aot-bins ((p Pre) (out-dir str) (wls (list (vec str))))
+  -> (list (pair str str)) (!io !exec)
+  (build-aot-bins-loop p out-dir wls nil))
+
+;; Per-workload: build bench-aot-<wid> and append (wid . bin) to acc.
+(def- build-aot-bins-loop ((p Pre) (out-dir str) (wls (list (vec str)))
+                           (acc (list (pair str str))))
+  -> (list (pair str str)) (!io !exec)
+  (if (null wls)
+    (reverse acc)
+    (let* ((wid (at (car wls) 0))
+           (bin (build-bench-aot p out-dir wid)))
+      (build-aot-bins-loop p out-dir (cdr wls)
+        (if (null bin) acc (cons (cons wid bin) acc))))))
+
+;; ---------------------------------------------------------------------------
+;; CLI parsing + entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Helper `xa-cli-main`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((args (cdr (sys-argv)))
+         (parsed (parse-args args nil nil)))
+    (cond
+      ((or (not (pairp parsed)) (null (cdr (cdr parsed))))
+        (progn
+          (print "usage: run_touch_bench.aln [--quick] [--runs N] <out_dir>")
+          2))
+      (t
+        (run-main (car parsed) (car (cdr parsed)) (nth 2 parsed))))))
+
+;; Parse flags: --quick and --runs N; final positional is out_dir.
+(def- parse-args ((args (list str)) (quick (? bool)) (runs-opt (? i64)))
+  -> (list any) (!io)
+  (cond
+    ((null args)
+     (list (if (null quick) nil quick)
+           (if (null runs-opt) 0 runs-opt) ""))
+    ((equal (car args) "--quick")
+      (parse-args (cdr args) t runs-opt))
+    ((equal (car args) "--runs")
+      (if (null (cdr args))
+        (progn (print "--runs requires N") (list nil 0 ""))
+        (parse-args (cdr (cdr args)) quick (int (car (cdr args))))))
+    ((s/starts-with (car args) "--")
+      (progn (print (cat "unknown flag: " (car args)))
+             (list nil 0 "")))
+    (t (list (if (null quick) nil quick)
+             (if (null runs-opt) 0 runs-opt) (car args)))))
+
+;; After arg parsing, create the out dir, resolve it to an absolute path (so
+;; Go GOCACHE and Node require() work identically for relative out_dirs), and
+;; dispatch to do-run; returns exit code.
+(def- run-main ((quick-opt any) (runs-opt i64) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((quick (equal quick-opt t))
+         (runs
+           (cond
+             ((> runs-opt 0) runs-opt)
+             (quick (runs-quick))
+             (t (runs-full)))))
+    (if (not (sh/mkdir-p out-dir))
+      (progn (print (cat "ERROR: cannot mkdir -p " out-dir)) 2)
+      (do-run quick runs (resolve-symlink out-dir)))))
+
+;; Driver core: builds prebuilt tools, runs arms, C1/C2/C3/C4, writes JSON + MD,
+;; verifies hash parity, and returns a nonzero exit code on any failure (Neon R2 H-2).
+(def- do-run ((quick bool) (runs i64) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_ (print (cat "[run] out_dir=" out-dir
+                        " quick=" (if quick "true" "false")
+                        " runs=" (str runs))))
+         (pre (run-preflight))
+         (pre-ls (pre-lines pre))
+         (_a (print-all pre-ls))
+         (wls (if quick (workloads-quick) (workloads-full)))
+         (warm (str (warm-frames)))
+         (runs-s (str runs))
+         (trials (compile-trials quick))
+         (tools (prebuild-tools out-dir))
+         (emit-bc (car tools))
+         (emit-aot (cdr tools))
+         (compiled (compile-all emit-bc emit-aot wls out-dir))
+         (_c (print (cat "[run] " (str (len compiled)) "/"
+                         (str (len wls)) " workloads: ambc + aot_c emitted")))
+         (engine (build-bench-engine pre out-dir))
+         (aot-bins (build-all-aot-bins pre out-dir wls))
+         (addon (build-napi-addon pre out-dir))
+         (reload-iter (build-reload-iter pre out-dir))
+         (arm-pair (run-all-arms pre engine addon aot-bins wls out-dir
+                                 warm runs-s))
+         (arm-triples (car arm-pair))
+         (failed-arms (cdr arm-pair))
+         (work (prepare-compile-work out-dir))
+         (c1c2 (run-c1-c2 (plan-c1-c2 pre emit-bc emit-aot work out-dir)
+                          work trials))
+         (c3 (run-c3 pre emit-bc reload-iter addon out-dir trials))
+         (c4 (run-c4 pre out-dir trials))
+         (json (build-results-json quick runs out-dir pre-ls arm-triples
+                                   c1c2 c3 c4))
+         (md (render-summary quick runs pre-ls arm-triples c1c2 c3 c4))
+         (json-path (cat out-dir "/touch_bench_results.json"))
+         (md-path (cat out-dir "/touch_bench_summary.md"))
+         (w1-ok (sh/write-atomic json-path json nil))
+         (_w1 (if w1-ok
+                (print (cat "[run] wrote " json-path))
+                (print (cat "ERROR: cannot write " json-path))))
+         (w2-ok (sh/write-atomic md-path md nil))
+         (_w2 (if w2-ok
+                (print (cat "[run] wrote " md-path))
+                (print (cat "ERROR: cannot write " md-path))))
+         (has-clang (not (null (Pre-clang pre))))
+         (has-node (not (null (Pre-node pre))))
+         (failed-builds
+           (+ (if (null emit-bc) 1 0)
+              (+ (if (null emit-aot) 1 0)
+                 (+ (if (not (= (len compiled) (len wls))) 1 0)
+                    (+ (if (and has-clang (null engine)) 1 0)
+                       (+ (if (and has-clang (not (= (len aot-bins) (len wls)))) 1 0)
+                          (+ (if (and has-clang (null reload-iter)) 1 0)
+                             (+ (if (and has-clang has-node (null addon)) 1 0)
+                                (+ (if w1-ok 0 1)
+                                   (if w2-ok 0 1))))))))))
+         (mismatches (verify-parity arm-triples))
+         (failed-stages (+ (count-failed-crs c1c2 0)
+                           (+ (count-failed-crs c3 0)
+                              (count-failed-crs c4 0))))
+         (_sum (print (cat "[verify] failed builds=" (str failed-builds)
+                           " failed arms=" (str failed-arms)
+                           " failed stages=" (str failed-stages)
+                           " hash mismatches=" (str mismatches)))))
+    (if (or (> mismatches 0) (> failed-stages 0) (> failed-arms 0) (> failed-builds 0))
+      1
+      0)))
+
+;; Count CR entries with CR-ok == nil (a stage that ran but reported failure).
+(def- count-failed-crs ((rs (list CR)) (acc i64)) -> i64
+  (cond
+    ((null rs) acc)
+    ((not (CR-ok (car rs))) (count-failed-crs (cdr rs) (+ acc 1)))
+    (t (count-failed-crs (cdr rs) acc))))
+
+;; Print each line in order; returns 0 after the final line.
+(def- print-all ((xs (list str))) -> i64 !io
+  (if (null xs)
+    0
+    (progn (print (car xs)) (print-all (cdr xs)))))

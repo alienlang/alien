@@ -1,0 +1,1459 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m14_w5_tbe_vec4_test.aln -- Legacy raw TBE_FWD / TBE_BWD_ADAGRAD D=64 vec4 parity, fallback, and graph suite.
+;;; Covers the in-place CUDA RecSys TBE verbs in rt_cuda_recsys.h (not PLAN TBE verbs):
+;;;   1. Exact D=64 scalar-vs-vec4 forward comparison (B >= 8 vec4 vs B_tile < 8 scalar tiling, sum & mean, odd out_f_off).
+;;;   2. Exact D=64 scalar-vs-vec4 backward comparison (max_active >= 8 vec4 vs max_active < 8 scalar, <=7 rows or nnz,
+;;;      scratch guards, active row sets, untouched rows, sum & mean, non-det & deterministic CSR).
+;;;   3. Dimension fallback parity for D in {32, 60, 128, 62, 63}, empty bags (mixed & all-empty/nnz=0), malformed offsets
+;;;      clamped, OOB indices skipped, repeated indices, and nonzero/odd out_f_off (256B aligned for D=64).
+;;;   4. eps/lr sweep (lr=0, small/large eps, nonzero initial row_acc, multi-step), stale scratch clearing (NaN & dirty
+;;;      reuse), deterministic CSR bit-exactness, CUDA Graph capture/replay, and active_handles == 0.
+;;;   5. Optional bitwise scalar A/B and B=4096 CUDA event timings when W5_TBE_SCALAR_RT points to a scalar daemon.
+;;; Without a CUDA device it declares a clean skip. Set W5_TBE_REQUIRE_CUDA=1 to fail instead.
+
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.num :as num)
+
+;; Unwraps an (ok . v) runtime response or fails with context.
+(def- must ((ctx str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Fails the test with a diagnostic message when ok is nil.
+(def- check! ((ctx str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " ctx))))
+
+;; Releases every device handle in hs in order.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (must "rt-free" (rt/rt-free sess (car hs)))
+      (free-all! sess (cdr hs)))))
+
+;; Advances a 31-bit deterministic LCG state.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Produces a quiet NaN in f64.
+(def- make-nan () -> f64
+  (f64/ 0.0 0.0))
+
+;; Returns |x| in f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Returns max(a, b) for finite f64 inputs.
+(def- fmax ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))
+
+;; Fills an affine !i32-vec from a list of integers starting at index i.
+(def- i32v-fill ((xs (list i64)) (v !i32-vec) (i i64)) -> i32-vec
+  (if (null xs)
+    v
+    (let (((v1 !i32-vec) (put v i (car xs))))
+      (i32v-fill (cdr xs) v1 (fx+ i 1)))))
+
+;; Converts a list of integers into an i32-vec.
+(def- i32v-of ((xs (list i64))) -> i32-vec
+  (i32v-fill xs (i32-vec-make (length xs) 0) 0))
+
+;; Fills an affine !i64-vec from a list of integers starting at index i.
+(def- i64v-fill ((xs (list i64)) (v !i64-vec) (i i64)) -> i64-vec
+  (if (null xs)
+    v
+    (let (((v1 !i64-vec) (put v i (car xs))))
+      (i64v-fill (cdr xs) v1 (fx+ i 1)))))
+
+;; Converts a list of integers into an i64-vec.
+(def- i64v-of ((xs (list i64))) -> i64-vec
+  (i64v-fill xs (i64-vec-make (length xs) 0) 0))
+
+;; Copies i32-vec[off..off+n) into an affine destination vector.
+(def- i32v-slice-loop ((src i32-vec) (dst !i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let (((dst1 !i32-vec) (put dst i (i32-vec-ref src (fx+ off i)))))
+      (i32v-slice-loop src dst1 off (fx+ i 1) n))))
+
+;; Returns slice [off, off + n) of an i32-vec.
+(def- i32v-slice ((src i32-vec) (off i64) (n i64)) -> i32-vec
+  (i32v-slice-loop src (i32-vec-make n 0) off 0 n))
+
+;; Populates an affine !f32-vec with LCG uniform values in [-amp, amp).
+(def- f32v-uniform-loop ((v !f32-vec) (i i64) (n i64) (s i64) (amp f64)) -> f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((s1 (lcg s))
+           (u (f64- (f64* (f64/ (f64 (fxshr s1 7)) 16777216.0) 2.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u amp))))
+      (f32v-uniform-loop v1 (fx+ i 1) n s1 amp))))
+
+;; Generates n deterministic f32 values uniformly in [-amp, amp).
+(def- f32v-uniform ((n i64) (seed i64) (amp f64)) -> f32-vec
+  (f32v-uniform-loop (f32-vec-make n 0.0) 0 n seed amp))
+
+;; Copies an f32-vec into a fresh f64-vec for host reference math.
+(def- f32v->f64v-loop ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let (((dst1 !f64-vec) (put dst i (f32-vec-ref src i))))
+      (f32v->f64v-loop src dst1 (fx+ i 1) n))))
+
+;; Converts an f32-vec to an f64-vec with exact values.
+(def- f32v->f64v ((src f32-vec)) -> f64-vec
+  (f32v->f64v-loop src (f64-vec-make (f32-vec-len src) 0.0) 0 (f32-vec-len src)))
+
+;; Inserts integer x into ascending sorted list xs.
+(def- insert-sorted-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted-i64 x (cdr xs))))))
+
+;; Sorts a small list of integers in ascending order.
+(def- sort-i64s-loop ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64s-loop (cdr xs) (insert-sorted-i64 (car xs) acc))))
+
+;; Returns an ascending sorted copy of xs.
+(def- sort-i64s ((xs (list i64))) -> (list i64)
+  (sort-i64s-loop xs nil))
+
+;; Collects i32-vec[0..n) into a list in order.
+(def- i32v-prefix-list ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i32v-prefix-list v (fx- i 1) (cons (i32-vec-ref v i) acc))))
+
+;; Checks exact element equality of two integer lists.
+(def- check-i64-list-eq ((ctx str) (a (list i64)) (b (list i64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) (error (cat "FAIL [" ctx "]: list length mismatch")))
+    ((fx= (car a) (car b)) (check-i64-list-eq ctx (cdr a) (cdr b)))
+    (t (error (cat "FAIL [" ctx "]: mismatch got=" (str (car a)) " exp=" (str (car b)))))))
+
+;; Compares widened finite f32 values exactly, including the sign of zero.
+(def- f64-exact-p ((a f64) (b f64)) -> bool
+  (and (f64= a b)
+       (or (not (f64= a 0.0)) (fx= (num/f64-signbit a) (num/f64-signbit b)))))
+
+;; True when got matches ref within atol + rtol * |ref| with finite checks.
+(def- f64-close-p ((got f64) (ref f64) (atol f64) (rtol f64)) -> bool
+  (cond
+    ((num/f64-nan-p ref) (num/f64-nan-p got))
+    ((num/f64-nan-p got) nil)
+    ((and (num/f64-finite-p got) (num/f64-finite-p ref))
+     (num/f64-le (fabs (f64- got ref)) (f64+ atol (f64* rtol (fabs ref)))))
+    (t (f64= got ref))))
+
+;; Checks every lane of two f32-vecs for exact bit-level value equality.
+(def- check-f32-exact-loop ((ctx str) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (if (f64-exact-p x y)
+        (check-f32-exact-loop ctx a b (fx+ i 1) n)
+        (error (cat "FAIL [" ctx "] exact mismatch at " (str i) ": a=" (str x) " b=" (str y)))))))
+
+;; Verifies two f32-vecs have identical lengths and values.
+(def- check-f32-exact ((ctx str) (a f32-vec) (b f32-vec)) -> bool
+  (check! (cat ctx " len") (fx= (f32-vec-len a) (f32-vec-len b)))
+  (check-f32-exact-loop ctx a b 0 (f32-vec-len a)))
+
+;; Checks f32-vec a against f32-vec b within atol + rtol * max(|a|, |b|).
+(def- check-f32-pair-loop ((ctx str) (a f32-vec) (b f32-vec) (i i64) (n i64) (atol f64) (rtol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (f32-vec-ref a i))
+           (y (f32-vec-ref b i))
+           (scale (fmax (fabs x) (fabs y))))
+      (if (and (num/f64-finite-p x) (num/f64-finite-p y)
+               (num/f64-le (fabs (f64- x y)) (f64+ atol (f64* rtol scale))))
+        (check-f32-pair-loop ctx a b (fx+ i 1) n atol rtol)
+        (error (cat "FAIL [" ctx "] pair mismatch at " (str i) ": a=" (str x) " b=" (str y)))))))
+
+;; Verifies two f32-vecs agree within atol and rtol.
+(def- check-f32-pair ((ctx str) (a f32-vec) (b f32-vec) (atol f64) (rtol f64)) -> bool
+  (check! (cat ctx " len") (fx= (f32-vec-len a) (f32-vec-len b)))
+  (check-f32-pair-loop ctx a b 0 (f32-vec-len a) atol rtol))
+
+;; Checks f32-vec got against f64-vec ref within atol + rtol * |ref|.
+(def- check-f32-ref-loop ((ctx str) (got f32-vec) (ref f64-vec) (i i64) (n i64) (atol f64) (rtol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((g (f32-vec-ref got i)) (r (f64-vec-ref ref i)))
+      (if (f64-close-p g r atol rtol)
+        (check-f32-ref-loop ctx got ref (fx+ i 1) n atol rtol)
+        (error (cat "FAIL [" ctx "] ref mismatch at " (str i) ": got=" (str g) " ref=" (str r)))))))
+
+;; Verifies an f32-vec matches an f64-vec host reference within tolerance.
+(def- check-f32-ref ((ctx str) (got f32-vec) (ref f64-vec) (atol f64) (rtol f64)) -> bool
+  (check! (cat ctx " len") (fx= (f32-vec-len got) (f64-vec-len ref)))
+  (check-f32-ref-loop ctx got ref 0 (f32-vec-len got) atol rtol))
+
+;; Verifies feature slices outside [out_f_off, out_f_off + T) still hold sentinel bit-identically.
+(def- check-out-canaries-loop ((ctx str) (out f32-vec) (b-cnt i64) (t-cnt i64) (d i64)
+                               (out-f i64) (f-off i64) (sent f64) (b i64) (f i64) (k i64)) -> bool
+  (cond
+    ((fx>= b b-cnt) t)
+    ((fx>= f out-f) (check-out-canaries-loop ctx out b-cnt t-cnt d out-f f-off sent (fx+ b 1) 0 0))
+    ((and (fx>= f f-off) (fx< f (fx+ f-off t-cnt)))
+     (check-out-canaries-loop ctx out b-cnt t-cnt d out-f f-off sent b (fx+ f 1) 0))
+    ((fx>= k d) (check-out-canaries-loop ctx out b-cnt t-cnt d out-f f-off sent b (fx+ f 1) 0))
+    (t
+     (let* ((idx (fx+ (fx* (fx+ (fx* b out-f) f) d) k))
+            (v (f32-vec-ref out idx)))
+       (if (f64= v sent)
+         (check-out-canaries-loop ctx out b-cnt t-cnt d out-f f-off sent b f (fx+ k 1))
+         (error (cat "FAIL [" ctx "] canary clobbered at b=" (str b) " f=" (str f) " d=" (str k)
+                     " got=" (str v) " exp=" (str sent))))))))
+
+;; Checks untouched feature slices of a [B, out_F, D] forward output against a sentinel value.
+(def- check-out-canaries ((ctx str) (out f32-vec) (b-cnt i64) (t-cnt i64) (d i64)
+                          (out-f i64) (f-off i64) (sent f64)) -> bool
+  (check-out-canaries-loop ctx out b-cnt t-cnt d out-f f-off sent 0 0 0))
+
+;; ---------------------------------------------------------------------------
+;; Pure Host Reference Model (exact mirror of rt_cuda_recsys.h TBE semantics)
+;; ---------------------------------------------------------------------------
+
+;; Bundles dimensions and host input buffers for one TBE forward/backward workload.
+(struct Workload
+  (b i64) (t-cnt i64) (d i64) (out-f i64) (f-off i64) (total-rows i64)
+  (row-offs i64-vec) (indices i32-vec) (offsets i32-vec)
+  (tables f32-vec) (row-acc f32-vec) (dout f32-vec))
+
+;; Holds host reference outputs for one TBE_BWD_ADAGRAD step.
+(struct RefBwd
+  (tables f64-vec) (row-acc f64-vec) (active-rows (list i64)) (grads f64-vec) (active-flags i32-vec))
+
+;; Computes valid row count for table t using the PTX unsigned range check.
+(def- table-row-count ((row-offs i64-vec) (t-idx i64) (t-cnt i64) (total-rows i64)) -> i64
+  (let* ((base (i64-vec-ref row-offs t-idx))
+         (end (if (fx< (fx+ t-idx 1) t-cnt) (i64-vec-ref row-offs (fx+ t-idx 1)) total-rows)))
+    (if (and (fx>= base 0) (fx<= base end) (fx<= end total-rows))
+      (fx- end base)
+      0)))
+
+;; Clamps bag start offset to >= 0.
+(def- clamp-start ((s i64)) -> i64 (if (fx< s 0) 0 s))
+
+;; Clamps bag end offset to <= nnz-cap.
+(def- clamp-end ((e i64) (nnz-cap i64)) -> i64 (if (fx> e nnz-cap) nnz-cap e))
+
+;; Sums valid embedding rows for one bag (t-idx, b-idx) at lane dim-k in f64.
+(def- ref-fwd-bag-lane ((wl Workload) (base i64) (t-rows i64) (s i64) (e i64) (dim-k i64) (acc f64)) -> f64
+  (if (fx>= s e)
+    acc
+    (let* ((idx (i32-vec-ref (workload-indices wl) s))
+           (valid (and (fx>= idx 0) (fx< idx t-rows) (fx< (fx+ base idx) (workload-total-rows wl)))))
+      (ref-fwd-bag-lane wl base t-rows (fx+ s 1) e dim-k
+                        (if valid
+                          (f64+ acc (f32-vec-ref (workload-tables wl)
+                                                 (fx+ (fx* (fx+ base idx) (workload-d wl)) dim-k)))
+                          acc)))))
+
+;; Writes all D lanes of one bag (t-idx, b-idx) into the host forward output vector.
+(def- ref-fwd-bag-dims ((wl Workload) (out !f64-vec) (b-idx i64) (t-idx i64) (base i64) (t-rows i64)
+                        (s i64) (e i64) (mean-p bool) (dim-k i64)) -> !f64-vec
+  (let ((d (workload-d wl)))
+    (if (fx>= dim-k d)
+      out
+      (let* ((raw (ref-fwd-bag-lane wl base t-rows s e dim-k 0.0))
+             (span (fx- e s))
+             (val (if (and mean-p (fx> span 0)) (f64/ raw (f64 span)) raw))
+             (pos (fx+ (fx* (fx+ (fx* b-idx (workload-out-f wl)) (fx+ t-idx (workload-f-off wl))) d) dim-k))
+             ((out1 !f64-vec) (put out pos val)))
+        (ref-fwd-bag-dims wl out1 b-idx t-idx base t-rows s e mean-p (fx+ dim-k 1))))))
+
+;; Evaluates every (t-idx, b-idx) bag for host TBE_FWD reference.
+(def- ref-fwd-bags-loop ((wl Workload) (out !f64-vec) (mean-p bool) (t-idx i64) (b-idx i64)) -> f64-vec
+  (let ((b-cnt (workload-b wl))
+        (t-cnt (workload-t-cnt wl)))
+    (cond
+      ((fx>= t-idx t-cnt) out)
+      ((fx>= b-idx b-cnt) (ref-fwd-bags-loop wl out mean-p (fx+ t-idx 1) 0))
+      (t
+       (let* ((bag (fx+ (fx* t-idx b-cnt) b-idx))
+              (nnz-cap (i32-vec-len (workload-indices wl)))
+              (s (clamp-start (i32-vec-ref (workload-offsets wl) bag)))
+              (e (clamp-end (i32-vec-ref (workload-offsets wl) (fx+ bag 1)) nnz-cap))
+              (base (i64-vec-ref (workload-row-offs wl) t-idx))
+              (t-rows (table-row-count (workload-row-offs wl) t-idx t-cnt (workload-total-rows wl)))
+              ((out1 !f64-vec) (ref-fwd-bag-dims wl out b-idx t-idx base t-rows s e mean-p 0)))
+         (ref-fwd-bags-loop wl out1 mean-p t-idx (fx+ b-idx 1)))))))
+
+;; Computes exact host FP64 reference for TBE_FWD starting from canary-filled output.
+(def- ref-tbe-fwd ((wl Workload) (mean-p bool) (canary f64)) -> f64-vec
+  (let ((n (fx* (workload-b wl) (fx* (workload-out-f wl) (workload-d wl)))))
+    (ref-fwd-bags-loop wl (f64-vec-make n canary) mean-p 0 0)))
+
+;; Accumulates one bag's dout slice into grads[grow, 0..D).
+(def- ref-bwd-add-row ((dout f32-vec) (grads !f64-vec) (d-off i64) (g-off i64) (d i64)
+                       (scale f64) (k i64)) -> !f64-vec
+  (if (fx>= k d)
+    grads
+    (let* ((g0 (f64-vec-ref grads (fx+ g-off k)))
+           (dv (f64* (f32-vec-ref dout (fx+ d-off k)) scale))
+           ((grads1 !f64-vec) (put grads (fx+ g-off k) (f64+ g0 dv))))
+      (ref-bwd-add-row dout grads1 d-off g-off d scale (fx+ k 1)))))
+
+;; Walks occurrences [s, e) of one bag, accumulating valid row gradients into grads.
+(def- ref-bwd-bag-grads ((wl Workload) (grads !f64-vec) (base i64) (t-rows i64)
+                         (d-off i64) (scale f64) (s i64) (e i64)) -> !f64-vec
+  (if (fx>= s e)
+    grads
+    (let* ((idx (i32-vec-ref (workload-indices wl) s))
+           (grow (fx+ base idx))
+           (valid (and (fx>= idx 0) (fx< idx t-rows) (fx< grow (workload-total-rows wl)))))
+      (if valid
+        (let (((g1 !f64-vec) (ref-bwd-add-row (workload-dout wl) grads d-off (fx* grow (workload-d wl))
+                                              (workload-d wl) scale 0)))
+          (ref-bwd-bag-grads wl g1 base t-rows d-off scale (fx+ s 1) e))
+        (ref-bwd-bag-grads wl grads base t-rows d-off scale (fx+ s 1) e)))))
+
+;; Walks occurrences [s, e) of one bag, marking valid global rows in flags.
+(def- ref-bwd-bag-flags ((wl Workload) (flags !i32-vec) (base i64) (t-rows i64) (s i64) (e i64)) -> !i32-vec
+  (if (fx>= s e)
+    flags
+    (let* ((idx (i32-vec-ref (workload-indices wl) s))
+           (grow (fx+ base idx))
+           (valid (and (fx>= idx 0) (fx< idx t-rows) (fx< grow (workload-total-rows wl)))))
+      (if valid
+        (let (((f1 !i32-vec) (put flags grow 1)))
+          (ref-bwd-bag-flags wl f1 base t-rows (fx+ s 1) e))
+        (ref-bwd-bag-flags wl flags base t-rows (fx+ s 1) e)))))
+
+;; Accumulates gradients across all bags for host TBE_BWD_ADAGRAD reference.
+(def- ref-bwd-accum-loop ((wl Workload) (grads !f64-vec) (flags !i32-vec) (mean-p bool)
+                          (t-idx i64) (b-idx i64)) -> (pair f64-vec i32-vec)
+  (let ((b-cnt (workload-b wl))
+        (t-cnt (workload-t-cnt wl)))
+    (cond
+      ((fx>= t-idx t-cnt) (cons grads flags))
+      ((fx>= b-idx b-cnt) (ref-bwd-accum-loop wl grads flags mean-p (fx+ t-idx 1) 0))
+      (t
+       (let* ((bag (fx+ (fx* t-idx b-cnt) b-idx))
+              (nnz-cap (i32-vec-len (workload-indices wl)))
+              (s (clamp-start (i32-vec-ref (workload-offsets wl) bag)))
+              (e (clamp-end (i32-vec-ref (workload-offsets wl) (fx+ bag 1)) nnz-cap))
+              (span (fx- e s)))
+         (if (fx<= span 0)
+           (ref-bwd-accum-loop wl grads flags mean-p t-idx (fx+ b-idx 1))
+           (let* ((base (i64-vec-ref (workload-row-offs wl) t-idx))
+                  (t-rows (table-row-count (workload-row-offs wl) t-idx t-cnt (workload-total-rows wl)))
+                  (d-off (fx* (fx+ (fx* b-idx (workload-out-f wl)) (fx+ t-idx (workload-f-off wl))) (workload-d wl)))
+                  (scale (if mean-p (f64/ 1.0 (f64 span)) 1.0))
+                  ((g1 !f64-vec) (ref-bwd-bag-grads wl grads base t-rows d-off scale s e))
+                  ((f1 !i32-vec) (ref-bwd-bag-flags wl flags base t-rows s e)))
+             (ref-bwd-accum-loop wl g1 f1 mean-p t-idx (fx+ b-idx 1)))))))))
+
+;; Computes sum_{k=0}^{D-1} g[row, k]^2 in FP64.
+(def- ref-row-g2 ((grads f64-vec) (off i64) (d i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k d)
+    acc
+    (let ((g (f64-vec-ref grads (fx+ off k))))
+      (ref-row-g2 grads off d (fx+ k 1) (f64+ acc (f64* g g))))))
+
+;; Applies RowWiseAdagrad weight update across all D lanes of one active row.
+(def- ref-apply-row-dims ((tables !f64-vec) (grads f64-vec) (off i64) (d i64) (step f64) (k i64)) -> !f64-vec
+  (if (fx>= k d)
+    tables
+    (let* ((w0 (f64-vec-ref tables (fx+ off k)))
+           (g (f64-vec-ref grads (fx+ off k)))
+           ((tables1 !f64-vec) (put tables (fx+ off k) (f64- w0 (f64* step g)))))
+      (ref-apply-row-dims tables1 grads off d step (fx+ k 1)))))
+
+;; Applies RowWiseAdagrad to every flagged active row and collects active row ids.
+(def- ref-adagrad-loop ((tables !f64-vec) (row-acc !f64-vec) (grads f64-vec) (flags i32-vec)
+                        (r i64) (total-rows i64) (d i64) (lr f64) (eps f64)
+                        (active (list i64))) -> RefBwd
+  (cond
+    ((fx>= r total-rows)
+     (make-refbwd tables row-acc (reverse active) grads flags))
+    ((fx= (i32-vec-ref flags r) 0)
+     (ref-adagrad-loop tables row-acc grads flags (fx+ r 1) total-rows d lr eps active))
+    (t
+     (let* ((off (fx* r d))
+            (mean-g2 (f64/ (ref-row-g2 grads off d 0 0.0) (f64 d)))
+            (acc-new (f64+ (f64-vec-ref row-acc r) mean-g2))
+            (step (f64/ lr (f64+ (f64sqrt acc-new) eps)))
+            ((acc1 !f64-vec) (put row-acc r acc-new))
+            ((tbl1 !f64-vec) (ref-apply-row-dims tables grads off d step 0)))
+       (ref-adagrad-loop tbl1 acc1 grads flags (fx+ r 1) total-rows d lr eps (cons r active))))))
+
+;; Computes host FP64 reference for one TBE_BWD_ADAGRAD step from given tables and row_acc.
+(def- ref-tbe-bwd-from ((wl Workload) (tables0 f64-vec) (acc0 f64-vec) (mean-p bool)
+                        (lr f64) (eps f64)) -> RefBwd
+  (let* ((tr (workload-total-rows wl))
+         (d (workload-d wl))
+         (ag (ref-bwd-accum-loop wl (f64-vec-make (fx* tr d) 0.0) (i32-vec-make tr 0) mean-p 0 0))
+         ((tbl-copy !f64-vec) (f64-vec-make (f64-vec-len tables0) 0.0))
+         ((acc-copy !f64-vec) (f64-vec-make (f64-vec-len acc0) 0.0)))
+    (ref-adagrad-loop (copy-f64v tables0 tbl-copy 0 (f64-vec-len tables0))
+                      (copy-f64v acc0 acc-copy 0 (f64-vec-len acc0))
+                      (car ag) (cdr ag) 0 tr d lr eps nil)))
+
+;; Copies src[0..n) into affine !f64-vec dst.
+(def- copy-f64v ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let (((dst1 !f64-vec) (put dst i (f64-vec-ref src i))))
+      (copy-f64v src dst1 (fx+ i 1) n))))
+
+;; Computes host FP64 reference for one TBE_BWD_ADAGRAD step from Workload initial state.
+(def- ref-tbe-bwd ((wl Workload) (mean-p bool) (lr f64) (eps f64)) -> RefBwd
+  (ref-tbe-bwd-from wl (f32v->f64v (workload-tables wl)) (f32v->f64v (workload-row-acc wl)) mean-p lr eps))
+
+;; Computes host FP64 reference after n consecutive TBE_BWD_ADAGRAD steps.
+(def- ref-tbe-bwd-steps ((wl Workload) (mean-p bool) (lr f64) (eps f64) (steps i64)) -> RefBwd
+  (ref-tbe-bwd-steps-loop wl (f32v->f64v (workload-tables wl)) (f32v->f64v (workload-row-acc wl)) mean-p lr eps steps))
+
+;; Tail-recursive driver for multi-step host Adagrad reference.
+(def- ref-tbe-bwd-steps-loop ((wl Workload) (tbl f64-vec) (acc f64-vec) (mean-p bool)
+                              (lr f64) (eps f64) (rem i64)) -> RefBwd
+  (let ((r (ref-tbe-bwd-from wl tbl acc mean-p lr eps)))
+    (if (fx<= rem 1)
+      r
+      (ref-tbe-bwd-steps-loop wl (refbwd-tables r) (refbwd-row-acc r) mean-p lr eps (fx- rem 1)))))
+
+;; ---------------------------------------------------------------------------
+;; GPU Execution Helpers for Legacy In-Place Raw TBE_FWD / TBE_BWD_ADAGRAD
+;; ---------------------------------------------------------------------------
+
+;; Downloaded results of a single GPU TBE_BWD_ADAGRAD invocation.
+(struct BwdOut
+  (tables f32-vec) (row-acc f32-vec) (active-rows i32-vec) (active-cnt i64) (active-grads f32-vec))
+
+;; Runs legacy raw TBE_FWD on a canary-filled output buffer and returns the downloaded f32-vec.
+(def- run-tbe-fwd! ((sess rt/RtSession) (wl Workload) (mean-p bool) (canary f64))
+  -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((out-n (fx* (workload-b wl) (fx* (workload-out-f wl) (workload-d wl))))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-ro (must "up row_offs" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-off (must "up offs" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-out (must "up out" (rt/rt-upload-f32 sess (f32-vec-make out-n canary))))
+         (_f (must "cg-tbe-fwd!"
+                   (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-out
+                                   (workload-b wl) (workload-t-cnt wl) (workload-d wl)
+                                   (workload-out-f wl) (workload-f-off wl) mean-p)))
+         (out (must "dl out" (rt/rt-download-f32 sess h-out))))
+    (free-all! sess (list h-tbl h-ro h-idx h-off h-out))
+    out))
+
+;; Executes backward with poisoned scratch and optional physical padding beyond the declared capacity.
+(def- run-tbe-bwd-padded! ((sess rt/RtSession) (wl Workload) (mean-p bool) (det bool)
+                           (ht-cap i64) (max-active i64) (lr f64) (eps f64) (poison-nan bool)
+                           (pad i64) (sentinel-row i64))
+  -> BwdOut (!io !fs !fs-ro !net !try)
+  (let* ((nnz (i32-vec-len (workload-indices wl)))
+         (slots (fx+ max-active pad))
+         (ag-init (if poison-nan (make-nan) 7777.25))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess (workload-row-acc wl))))
+         (h-ro (must "up row_offs" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-off (must "up offs" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess (workload-dout wl))))
+         (h-hk (must "up hk" (rt/rt-upload-i32 sess (i32-vec-make ht-cap 77777))))
+         (h-hs (must "up hs" (rt/rt-upload-i32 sess (i32-vec-make ht-cap 88888))))
+         (h-ar (must "up ar" (rt/rt-upload-i32 sess (i32-vec-make slots sentinel-row))))
+         (h-ac (must "up ac" (rt/rt-upload-i32 sess (i32-vec-make 1 12345))))
+         (h-ns (must "up ns" (rt/rt-upload-i32 sess (i32-vec-make nnz 54321))))
+         (h-ag (must "up ag" (rt/rt-upload-f32 sess (f32-vec-make (fx* slots (workload-d wl)) ag-init))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess det)))
+         (_b (must "cg-tbe-bwd-adagrad!"
+                   (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                           h-hk h-hs h-ar h-ac h-ns h-ag
+                                           (workload-b wl) (workload-t-cnt wl) (workload-d wl)
+                                           (workload-out-f wl) (workload-f-off wl) mean-p
+                                           ht-cap max-active lr eps)))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil)))
+         (out-tbl (must "dl tbl" (rt/rt-download-f32 sess h-tbl)))
+         (out-acc (must "dl acc" (rt/rt-download-f32 sess h-acc)))
+         (out-ar (must "dl ar" (rt/rt-download-i32 sess h-ar)))
+         (out-ac (must "dl ac" (rt/rt-download-i32 sess h-ac)))
+         (out-ag (must "dl ag" (rt/rt-download-f32 sess h-ag))))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-hk h-hs h-ar h-ac h-ns h-ag))
+    (make-bwdout out-tbl out-acc out-ar (i32-vec-ref out-ac 0) out-ag)))
+
+;; Runs backward with exact-sized scratch for the ordinary parity cases.
+(def- run-tbe-bwd! ((sess rt/RtSession) (wl Workload) (mean-p bool) (det bool)
+                    (ht-cap i64) (max-active i64) (lr f64) (eps f64) (poison-nan bool))
+  -> BwdOut (!io !fs !fs-ro !net !try)
+  (run-tbe-bwd-padded! sess wl mean-p det ht-cap max-active lr eps poison-nan 0 -777))
+
+;; Verifies active_rows[active_cnt..max_active) still hold the untouched guard sentinel.
+(def- check-ar-guard-loop ((ctx str) (ar i32-vec) (i i64) (n i64) (sent i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i32-vec-ref ar i) sent)
+     (check-ar-guard-loop ctx ar (fx+ i 1) n sent))
+    (t
+     (error (cat "FAIL [" ctx "] active_rows guard clobbered at " (str i)
+                 ": got=" (str (i32-vec-ref ar i)) " exp=" (str sent))))))
+
+;; Verifies the gradient tail remains at the exact guard sentinel.
+(def- check-ag-guard-loop ((ctx str) (ag f32-vec) (i i64) (n i64) (sent f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((v (f32-vec-ref ag i)))
+      (if (f64= v sent)
+        (check-ag-guard-loop ctx ag (fx+ i 1) n sent)
+        (error (cat "FAIL [" ctx "] active_grads tail clobbered at " (str i) ": got=" (str v)))))))
+
+;; Verifies each active slot's gradient row matches ref_grads[active_rows[slot], 0..D).
+(def- check-active-grads-loop ((ctx str) (bo BwdOut) (ref RefBwd) (d i64) (slot i64) (k i64)) -> bool
+  (cond
+    ((fx>= slot (bwdout-active-cnt bo)) t)
+    ((fx>= k d) (check-active-grads-loop ctx bo ref d (fx+ slot 1) 0))
+    (t
+     (let* ((row (i32-vec-ref (bwdout-active-rows bo) slot))
+            (g (f32-vec-ref (bwdout-active-grads bo) (fx+ (fx* slot d) k)))
+            (r (f64-vec-ref (refbwd-grads ref) (fx+ (fx* row d) k))))
+       (if (f64-close-p g r 2.0e-5 5.0e-5)
+         (check-active-grads-loop ctx bo ref d slot (fx+ k 1))
+         (error (cat "FAIL [" ctx "] active_grad mismatch slot=" (str slot) " row=" (str row)
+                     " d=" (str k) " got=" (str g) " ref=" (str r))))))))
+
+;; Verifies every untouched row in tables and row_acc remained bit-identical to initial state.
+(def- check-untouched-rows-loop ((ctx str) (wl Workload) (bo BwdOut) (flags i32-vec)
+                                 (r i64) (k i64)) -> bool
+  (let ((tr (workload-total-rows wl))
+        (d (workload-d wl)))
+    (cond
+      ((fx>= r tr) t)
+      ((fx= (i32-vec-ref flags r) 1) (check-untouched-rows-loop ctx wl bo flags (fx+ r 1) 0))
+      ((fx= k 0)
+       (let ((a0 (f32-vec-ref (workload-row-acc wl) r))
+             (a1 (f32-vec-ref (bwdout-row-acc bo) r)))
+         (if (f64= a0 a1)
+           (check-untouched-rows-loop ctx wl bo flags r 1)
+           (error (cat "FAIL [" ctx "] untouched row_acc modified at row=" (str r))))))
+      ((fx> k d) (check-untouched-rows-loop ctx wl bo flags (fx+ r 1) 0))
+      (t
+       (let* ((idx (fx+ (fx* r d) (fx- k 1)))
+              (w0 (f32-vec-ref (workload-tables wl) idx))
+              (w1 (f32-vec-ref (bwdout-tables bo) idx)))
+         (if (f64= w0 w1)
+           (check-untouched-rows-loop ctx wl bo flags r (fx+ k 1))
+           (error (cat "FAIL [" ctx "] untouched table modified at row=" (str r) " d=" (str (fx- k 1))))))))))
+
+;; Full verification of a BwdOut against host RefBwd, active set, untouched rows, and scratch guards.
+(def- verify-bwd! ((ctx str) (wl Workload) (bo BwdOut) (ref RefBwd) (check-ag-guard bool)) -> bool
+  (let* ((exp-rows (refbwd-active-rows ref))
+         (exp-cnt (length exp-rows))
+         (got-cnt (bwdout-active-cnt bo))
+         (got-rows (sort-i64s (i32v-prefix-list (bwdout-active-rows bo) (fx- got-cnt 1) nil)))
+         (max-act (i32-vec-len (bwdout-active-rows bo))))
+    (check! (cat ctx " active_cnt=" (str got-cnt) " exp=" (str exp-cnt)) (fx= got-cnt exp-cnt))
+    (check-i64-list-eq (cat ctx " active_rows") got-rows exp-rows)
+    (check-ar-guard-loop ctx (bwdout-active-rows bo) got-cnt max-act -777)
+    (check-active-grads-loop ctx bo ref (workload-d wl) 0 0)
+    (if check-ag-guard
+      (check-ag-guard-loop ctx (bwdout-active-grads bo) (fx* got-cnt (workload-d wl))
+                           (f32-vec-len (bwdout-active-grads bo)) 7777.25)
+      t)
+    (check-untouched-rows-loop ctx wl bo (refbwd-active-flags ref) 0 0)
+    (check-f32-ref (cat ctx " row_acc") (bwdout-row-acc bo) (refbwd-row-acc ref) 2.0e-5 5.0e-5)
+    (check-f32-ref (cat ctx " tables") (bwdout-tables bo) (refbwd-tables ref) 2.0e-5 5.0e-5)))
+
+;; ---------------------------------------------------------------------------
+;; Workload Builders (sum/mean, empty bags, malformed offsets, OOB, repeats)
+;; ---------------------------------------------------------------------------
+
+;; Builds a T=1, B=17 workload with malformed offsets (negative, >nnz, reversed), empty bags, OOB, and repeats.
+(def- make-t1-malformed-wl ((d i64) (out-f i64) (f-off i64) (seed i64)) -> Workload
+  (let* ((b 17)
+         (total-rows 12)
+         (ro (i64v-of (list 0)))
+         ;; 24 indices: mix of valid [0..11], duplicates (2, 5, 7), negative OOB (-1, -9), and high OOB (12, 99).
+         (idx (i32v-of (list 2 5 2 -1 7 12 3 3 0 11 99 4 5 7 7 1 -9 6 8 9 10 2 5 13)))
+         ;; 18 offsets for 17 non-overlapping bags covering all malformed clamping cases:
+         ;;   b=0: [-2, -5) inverted+neg (empty), b=1: [-5, 3) neg start clamped to 0,
+         ;;   b=2: [3, 6) mixed valid+OOB, b=3/7/9: empty, b=6/11: all-OOB bags,
+         ;;   b=14: [21, 35) end > nnz_cap clamped to 24, b=15: [35, 29) inverted > nnz_cap, b=16: [29, 40) > nnz_cap.
+         (offs (i32v-of (list -2 -5 3 6 6 8 10 11 11 14 14 16 17 19 21 35 29 40)))
+         (tbl (f32v-uniform (fx* total-rows d) seed 0.75))
+         (acc (f32v-uniform total-rows (fx+ seed 19) 0.25))
+         (dout (f32v-uniform (fx* b (fx* out-f d)) (fx+ seed 37) 0.9)))
+    (make-workload b 1 d out-f f-off total-rows ro idx offs tbl (abs-f32v acc) dout)))
+
+;; Returns an f32-vec with elementwise absolute value (nonnegative row_acc).
+(def- abs-f32v-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n)
+    dst
+    (let (((dst1 !f32-vec) (put dst i (fabs (f32-vec-ref src i)))))
+      (abs-f32v-loop src dst1 (fx+ i 1) n))))
+
+;; Returns elementwise |v| for an f32-vec.
+(def- abs-f32v ((v f32-vec)) -> f32-vec
+  (abs-f32v-loop v (f32-vec-make (f32-vec-len v) 0.0) 0 (f32-vec-len v)))
+
+;; Generates cumulative table row offsets [0, r0, r0+r1, ...].
+(def- build-row-offs ((t-cnt i64) (rows-per-t i64) (i i64) (acc (list i64))) -> i64-vec
+  (if (fx>= i t-cnt)
+    (i64v-of (reverse acc))
+    (build-row-offs t-cnt rows-per-t (fx+ i 1) (cons (fx* i rows-per-t) acc))))
+
+;; Builds bag index entries for multi-table workloads with repeats, empty bags, and per-table/global OOB indices.
+(def- gen-bag-indices ((b-cnt i64) (t-cnt i64) (rows-per-t i64) (bag i64) (total-bags i64)
+                       (s i64) (cur-off i64) (idx-acc (list i64)) (off-acc (list i64)))
+  -> (pair i32-vec i32-vec)
+  (if (fx>= bag total-bags)
+    (cons (i32v-of (reverse idx-acc)) (i32v-of (reverse (cons cur-off off-acc))))
+    (let* ((s1 (lcg s))
+           (m (fxmod bag 7))
+           ;; Bag lengths include empty (0), singleton (1), and multi-element bags (2..4).
+           (blen (cond ((fx= m 0) 0) ((fx= m 3) 1) ((fx= m 5) 4) (t 3)))
+           (res (gen-one-bag rows-per-t bag 0 blen s1 idx-acc)))
+      (gen-bag-indices b-cnt t-cnt rows-per-t (fx+ bag 1) total-bags (cdr res)
+                       (fx+ cur-off blen) (car res) (cons cur-off off-acc)))))
+
+;; Emits blen indices for one bag, injecting repeats, negative OOB, and per-table OOB (>= rows-per-t).
+(def- gen-one-bag ((rows-per-t i64) (bag i64) (k i64) (blen i64) (s i64) (acc (list i64)))
+  -> (pair (list i64) i64)
+  (if (fx>= k blen)
+    (cons acc s)
+    (let* ((s1 (lcg s))
+           (idx (cond
+                  ;; Periodic negative OOB and per-table OOB (which is < total_rows for early tables!).
+                  ((and (fx= (fxmod bag 9) 2) (fx= k 1)) -3)
+                  ((and (fx= (fxmod bag 9) 4) (fx= k 0)) rows-per-t)
+                  ((and (fx= (fxmod bag 11) 6) (fx= k 2)) (fx+ rows-per-t 7))
+                  ;; Deliberate repeated indices within the same bag and across bags.
+                  ((and (fx> rows-per-t 2) (fx= (fxmod k 2) 1)) (fxmod bag (fx- rows-per-t 1)))
+                  (t (fxmod (fxshr s1 8) (if (fx> rows-per-t 1) (fx- rows-per-t 1) 1))))))
+      (gen-one-bag rows-per-t bag (fx+ k 1) blen s1 (cons idx acc)))))
+
+;; Applies safe non-overlapping malformed offset edge cases (neg first start, >nnz last end).
+(def- apply-malformed-ends ((offs i32-vec) (nnz i64)) -> i32-vec
+  (let* ((n (i32-vec-len offs))
+         ((v !i32-vec) (i32v-slice-loop offs (i32-vec-make n 0) 0 0 n))
+         ((v1 !i32-vec) (put v 0 -4))
+         ((v2 !i32-vec) (put v1 (fx- n 1) (fx+ nnz 9))))
+    v2))
+
+;; Builds a multi-table workload with optional malformed clamped end offsets.
+(def- make-multi-wl ((b i64) (t-cnt i64) (d i64) (out-f i64) (f-off i64)
+                     (rows-per-t i64) (seed i64) (malformed bool)) -> Workload
+  (let* ((total-rows (fx* t-cnt rows-per-t))
+         (ro (build-row-offs t-cnt rows-per-t 0 nil))
+         (gen (gen-bag-indices b t-cnt rows-per-t 0 (fx* b t-cnt) seed 0 nil nil))
+         (idx (car gen))
+         (offs (if malformed (apply-malformed-ends (cdr gen) (i32-vec-len idx)) (cdr gen)))
+         (tbl (f32v-uniform (fx* total-rows d) (fx+ seed 11) 0.8))
+         (acc (abs-f32v (f32v-uniform total-rows (fx+ seed 23) 0.3)))
+         (dout (f32v-uniform (fx* b (fx* out-f d)) (fx+ seed 41) 0.9)))
+    (make-workload b t-cnt d out-f f-off total-rows ro idx offs tbl acc dout)))
+
+;; Builds a D=64, B=16, T=2 workload with total_rows=7 (<=7 so max_active=7 forces scalar vs max_active=16 vec4).
+(def- make-small-rows-wl ((seed i64)) -> Workload
+  (let* ((b 16)
+         (t-cnt 2)
+         (d 64)
+         (out-f 5)
+         (f-off 1)
+         (total-rows 7)
+         ;; Table 0: rows [0..4), Table 1: rows [4..7). Row 2 is never indexed -> active_cnt=6, 1 untouched row.
+         (ro (i64v-of (list 0 4)))
+         ;; 32 bags (16 for table 0, 16 for table 1), heavy repeats + OOB (-1, 4 on T0, 3 on T1, 99) + empty bags.
+         (idx (i32v-of (list 0 1 0 3 -1 4 1 3 0 0 1 1 3 0 99 1 3 0 1 3 0 1
+                             0 2 0 3 1 -2 2 2 1 0 2 1 0 0 2 1 2 0 1 2 0 1)))
+         (offs (i32v-of (list -2 3 6 6 8 10 12 13 15 16 18 19 20 20 21 22 22
+                              24 27 27 29 31 33 34 36 37 38 39 40 41 42 43 49)))
+         (tbl (f32v-uniform (fx* total-rows d) seed 0.7))
+         (acc (abs-f32v (f32v-uniform total-rows (fx+ seed 13) 0.25)))
+         (dout (f32v-uniform (fx* b (fx* out-f d)) (fx+ seed 29) 0.85)))
+    (make-workload b t-cnt d out-f f-off total-rows ro idx offs tbl acc dout)))
+
+;; Builds a D=64, B=12, T=3 workload with total_rows=30 and nnz=7 (<=7 so max_active=7 forces scalar vs 16 vec4).
+(def- make-small-nnz-wl ((seed i64)) -> Workload
+  (let* ((b 12)
+         (t-cnt 3)
+         (d 64)
+         (out-f 6)
+         (f-off 3)
+         (total-rows 30)
+         (ro (i64v-of (list 0 10 20)))
+         ;; nnz = 7: T0 gets [1, 1, -1] (1 active), T1 gets [4, 10] (1 active, 10 is T1 OOB), T2 gets [2, 8] (2 active).
+         (idx (i32v-of (list 1 1 -1 4 10 2 8)))
+         ;; 36 bags (37 offsets), most empty, non-empty spread across B and T.
+         (offs (i32v-of (list 0 0 2 2 2 3 3 3 3 3 3 3 3
+                              3 3 3 4 4 4 5 5 5 5 5 5
+                              5 5 5 5 6 6 6 6 6 6 7 7)))
+         (tbl (f32v-uniform (fx* total-rows d) seed 0.65))
+         (acc (abs-f32v (f32v-uniform total-rows (fx+ seed 17) 0.2)))
+         (dout (f32v-uniform (fx* b (fx* out-f d)) (fx+ seed 31) 0.8)))
+    (make-workload b t-cnt d out-f f-off total-rows ro idx offs tbl acc dout)))
+
+;; Builds an all-empty-bags workload at D=64, B=12, T=2 (either nnz=0 or non-empty indices with all-zero offsets).
+(def- make-all-empty-wl ((zero-nnz bool) (seed i64)) -> Workload
+  (let* ((b 12)
+         (t-cnt 2)
+         (d 64)
+         (out-f 5)
+         (f-off 1)
+         (total-rows 16)
+         (ro (i64v-of (list 0 8)))
+         (idx (if zero-nnz (i32-vec-make 0 0) (i32v-of (list 0 1 2 3))))
+         ;; When zero-nnz is t, inject out-of-range offsets clamped to [0, 0).
+         (offs (if zero-nnz
+                 (i32v-of (list -5 0 3 0 7 2 0 0 -1 4 0 0 0
+                                0 0 2 0 -3 0 5 0 0 1 0 9))
+                 (i32-vec-make (fx+ (fx* b t-cnt) 1) 0)))
+         (tbl (f32v-uniform (fx* total-rows d) seed 0.7))
+         (acc (abs-f32v (f32v-uniform total-rows (fx+ seed 7) 0.2)))
+         (dout (f32v-uniform (fx* b (fx* out-f d)) (fx+ seed 19) 0.8)))
+    (make-workload b t-cnt d out-f f-off total-rows ro idx offs tbl acc dout)))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: Exact D=64 Forward Scalar-vs-Vec4 (B<8 Tiling vs B>=8 + Host Ref)
+;; ---------------------------------------------------------------------------
+
+;; Copies tile output [bc, out_F, D] into full assembled output [B, out_F, D] at batch offset b0.
+(def- blit-fwd-tile ((tile f32-vec) (dst !f32-vec) (b0 i64) (bc i64) (row-stride i64) (i i64)) -> !f32-vec
+  (let ((n (fx* bc row-stride)))
+    (if (fx>= i n)
+      dst
+      (let (((dst1 !f32-vec) (put dst (fx+ (fx* b0 row-stride) i) (f32-vec-ref tile i))))
+        (blit-fwd-tile tile dst1 b0 bc row-stride (fx+ i 1))))))
+
+;; Tiles a T=1 workload into B_tile <= 7 chunks by slicing offsets directly on the same indices buffer.
+(def- run-t1-tiled-scalar-fwd! ((sess rt/RtSession) (wl Workload) (mean-p bool) (canary f64)
+                                (b0 i64) (chunk i64) (dst !f32-vec)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let ((b-cnt (workload-b wl)))
+    (if (fx>= b0 b-cnt)
+      dst
+      (let* ((bc (if (fx< (fx- b-cnt b0) chunk) (fx- b-cnt b0) chunk))
+             (sub-offs (i32v-slice (workload-offsets wl) b0 (fx+ bc 1)))
+             (sub-wl (make-workload bc 1 (workload-d wl) (workload-out-f wl) (workload-f-off wl)
+                                    (workload-total-rows wl) (workload-row-offs wl)
+                                    (workload-indices wl) sub-offs
+                                    (workload-tables wl) (workload-row-acc wl) (workload-dout wl)))
+             (tile (run-tbe-fwd! sess sub-wl mean-p canary))
+             (stride (fx* (workload-out-f wl) (workload-d wl)))
+             ((dst1 !f32-vec) (blit-fwd-tile tile dst b0 bc stride 0)))
+        (run-t1-tiled-scalar-fwd! sess wl mean-p canary (fx+ b0 bc) chunk dst1)))))
+
+;; Appends indices[s..e) onto reversed list acc.
+(def- push-idx-slice ((src i32-vec) (s i64) (e i64) (acc (list i64))) -> (list i64)
+  (if (fx>= s e) acc (push-idx-slice src (fx+ s 1) e (cons (i32-vec-ref src s) acc))))
+
+;; Packs a multi-table tile [b0, b0+bc) into contiguous tile indices and offsets.
+(def- pack-tile-bags ((wl Workload) (b0 i64) (bc i64) (t-idx i64) (lb i64) (cur i64)
+                      (idx-acc (list i64)) (off-acc (list i64))) -> (pair i32-vec i32-vec)
+  (cond
+    ((fx>= t-idx (workload-t-cnt wl))
+     (cons (i32v-of (reverse idx-acc)) (i32v-of (reverse (cons cur off-acc)))))
+    ((fx>= lb bc) (pack-tile-bags wl b0 bc (fx+ t-idx 1) 0 cur idx-acc off-acc))
+    (t
+     (let* ((bag (fx+ (fx* t-idx (workload-b wl)) (fx+ b0 lb)))
+            (nnz-cap (i32-vec-len (workload-indices wl)))
+            (s (clamp-start (i32-vec-ref (workload-offsets wl) bag)))
+            (e (clamp-end (i32-vec-ref (workload-offsets wl) (fx+ bag 1)) nnz-cap))
+            (span (if (fx> e s) (fx- e s) 0))
+            (idx2 (if (fx> span 0) (push-idx-slice (workload-indices wl) s e idx-acc) idx-acc)))
+       (pack-tile-bags wl b0 bc t-idx (fx+ lb 1) (fx+ cur span) idx2 (cons cur off-acc))))))
+
+;; Tiles a multi-table workload into B_tile <= 7 chunks (forcing scalar TBE_FWD) and assembles full output.
+(def- run-multi-tiled-scalar-fwd! ((sess rt/RtSession) (wl Workload) (mean-p bool) (canary f64)
+                                   (b0 i64) (chunk i64) (dst !f32-vec)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let ((b-cnt (workload-b wl)))
+    (if (fx>= b0 b-cnt)
+      dst
+      (let* ((bc (if (fx< (fx- b-cnt b0) chunk) (fx- b-cnt b0) chunk))
+             (packed (pack-tile-bags wl b0 bc 0 0 0 nil nil))
+             (sub-wl (make-workload bc (workload-t-cnt wl) (workload-d wl) (workload-out-f wl)
+                                    (workload-f-off wl) (workload-total-rows wl)
+                                    (workload-row-offs wl) (car packed) (cdr packed)
+                                    (workload-tables wl) (workload-row-acc wl) (workload-dout wl)))
+             (tile (run-tbe-fwd! sess sub-wl mean-p canary))
+             (stride (fx* (workload-out-f wl) (workload-d wl)))
+             ((dst1 !f32-vec) (blit-fwd-tile tile dst b0 bc stride 0)))
+        (run-multi-tiled-scalar-fwd! sess wl mean-p canary (fx+ b0 bc) chunk dst1)))))
+
+;; Checks one forward workload against host ref, canaries, and B<8 scalar tiling.
+(def- check-fwd-tiled! ((sess rt/RtSession) (ctx str) (wl Workload) (mean-p bool) (t1-direct bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((canary -3.75)
+         (out-n (fx* (workload-b wl) (fx* (workload-out-f wl) (workload-d wl))))
+         (got (run-tbe-fwd! sess wl mean-p canary))
+         (ref (ref-tbe-fwd wl mean-p canary))
+         (tiled (if t1-direct
+                  (run-t1-tiled-scalar-fwd! sess wl mean-p canary 0 7 (f32-vec-make out-n canary))
+                  (run-multi-tiled-scalar-fwd! sess wl mean-p canary 0 5 (f32-vec-make out-n canary)))))
+    (check-out-canaries ctx got (workload-b wl) (workload-t-cnt wl) (workload-d wl)
+                        (workload-out-f wl) (workload-f-off wl) canary)
+    (check-f32-ref (cat ctx " host-ref") got ref 1.0e-5 2.0e-5)
+    (check-f32-exact (cat ctx " vec4-vs-scalar-tile") got tiled)))
+
+;; Runs Suite 1: D=64 forward vec4 (B>=8) vs scalar tiling (B<8), odd/even out_f_off, empty/malformed/OOB.
+(def- suite-fwd-scalar-vs-vec4! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((w-t1 (make-t1-malformed-wl 64 4 1 101))
+        (w-m3 (make-multi-wl 13 3 64 6 3 16 202 nil))
+        (w-m0 (make-multi-wl 16 4 64 7 0 20 303 t))
+        (w-m2 (make-multi-wl 16 3 64 6 2 12 404 t))
+        (w-e0 (make-all-empty-wl nil 505))
+        (w-e1 (make-all-empty-wl t 606)))
+    (check-fwd-tiled! sess "fwd-d64-t1-malformed-sum" w-t1 nil t)
+    (check-fwd-tiled! sess "fwd-d64-t1-malformed-mean" w-t1 t t)
+    (check-fwd-tiled! sess "fwd-d64-t3-odd-foff3-sum" w-m3 nil nil)
+    (check-fwd-tiled! sess "fwd-d64-t3-odd-foff3-mean" w-m3 t nil)
+    (check-fwd-tiled! sess "fwd-d64-t4-foff0-sum" w-m0 nil nil)
+    (check-fwd-tiled! sess "fwd-d64-t4-foff0-mean" w-m0 t nil)
+    (check-fwd-tiled! sess "fwd-d64-t3-foff2-sum" w-m2 nil nil)
+    (check-fwd-tiled! sess "fwd-d64-empty-offsets-mean" w-e0 t nil)
+    (check-fwd-tiled! sess "fwd-d64-nnz0-mean" w-e1 t nil)
+    (print "  [PASS] Suite 1: D=64 TBE_FWD vec4 (B>=8) vs scalar tiling (B<8), sum/mean, odd out_f_off, empty/malformed/OOB")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: Exact D=64 Backward Scalar-vs-Vec4 (max_active<8 vs max_active>=8)
+;; ---------------------------------------------------------------------------
+
+;; Finds a logical row independently of the nondeterministic hash insertion order.
+(def- active-slot ((rows i32-vec) (row i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) (error (cat "missing active row " (str row))))
+    ((fx= row (i32-vec-ref rows i)) i)
+    (t (active-slot rows row (fx+ i 1) n))))
+
+;; Checks the scratch rows by logical key, not by the hash table's slot assignment.
+(def- check-active-exact! ((ctx str) (a BwdOut) (b BwdOut) (slot i64) (col i64)) -> bool
+  (if (fx>= slot (bwdout-active-cnt a))
+    t
+    (let* ((row (i32-vec-ref (bwdout-active-rows a) slot))
+           (j (active-slot (bwdout-active-rows b) row 0 (bwdout-active-cnt b)))
+           (x (f32-vec-ref (bwdout-active-grads a) (fx+ (fx* slot 64) col)))
+           (y (f32-vec-ref (bwdout-active-grads b) (fx+ (fx* j 64) col))))
+      (check! (cat ctx " exact scratch gradient row=" (str row) " col=" (str col)) (f64-exact-p x y))
+      (if (fx= col 63)
+        (check-active-exact! ctx a b (fx+ slot 1) 0)
+        (check-active-exact! ctx a b slot (fx+ col 1))))))
+
+;; Requires bit parity for deterministic accumulation; fast atomics may round in a different order.
+(def- check-adagrad-parity! ((ctx str) (a BwdOut) (b BwdOut) (det bool)) -> bool
+  (check! (cat ctx " active count") (fx= (bwdout-active-cnt a) (bwdout-active-cnt b)))
+  (if det
+    (progn
+      (check-active-exact! ctx a b 0 0)
+      (check-f32-exact (cat ctx " tables") (bwdout-tables a) (bwdout-tables b))
+      (check-f32-exact (cat ctx " row_acc") (bwdout-row-acc a) (bwdout-row-acc b)))
+    (progn
+      (check-f32-pair (cat ctx " tables") (bwdout-tables a) (bwdout-tables b) 1.0e-5 2.0e-5)
+      (check-f32-pair (cat ctx " row_acc") (bwdout-row-acc a) (bwdout-row-acc b) 1.0e-5 2.0e-5))))
+
+;; Compares forced-scalar (max_active=7) vs candidate-vec4 (max_active=16) on one <=7-uniq D=64 workload.
+(def- check-bwd-scalar-vs-vec4! ((sess rt/RtSession) (ctx str) (wl Workload) (mean-p bool) (det bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((lr 0.125)
+         (eps 1.0e-6)
+         (ref (ref-tbe-bwd wl mean-p lr eps))
+         (sc (run-tbe-bwd! sess wl mean-p det 16 7 lr eps nil))
+         (v4 (run-tbe-bwd! sess wl mean-p det 32 16 lr eps nil)))
+    (verify-bwd! (cat ctx "-scalar") wl sc ref t)
+    (verify-bwd! (cat ctx "-vec4") wl v4 ref t)
+    (check-adagrad-parity! ctx v4 sc det)))
+
+;; Runs Suite 2: D=64 backward scalar (max_active<8) vs vec4 (max_active>=8), large active set, and all-empty.
+(def- suite-bwd-scalar-vs-vec4! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((w-sr (make-small-rows-wl 701))
+        (w-sn (make-small-nnz-wl 702))
+        (w-lg (make-multi-wl 16 4 64 7 1 16 703 t))
+        (w-e0 (make-all-empty-wl nil 704))
+        (w-e1 (make-all-empty-wl t 705)))
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-rows7-sum-nondet" w-sr nil nil)
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-rows7-mean-nondet" w-sr t nil)
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-rows7-sum-det" w-sr nil t)
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-rows7-mean-det" w-sr t t)
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-nnz7-sum-nondet" w-sn nil nil)
+    (check-bwd-scalar-vs-vec4! sess "bwd-d64-nnz7-mean-det" w-sn t t)
+    ;; Large multi-table D=64 backward with >32 active rows, odd out_f_off=1, malformed end clamping.
+    (verify-bwd! "bwd-d64-large-sum-nondet" w-lg
+                 (run-tbe-bwd! sess w-lg nil nil 128 64 0.1 1.0e-7 nil)
+                 (ref-tbe-bwd w-lg nil 0.1 1.0e-7) t)
+    (verify-bwd! "bwd-d64-large-mean-det" w-lg
+                 (run-tbe-bwd! sess w-lg t t 128 64 0.1 1.0e-7 nil)
+                 (ref-tbe-bwd w-lg t 0.1 1.0e-7) t)
+    ;; All-empty bags (active_cnt == 0) with max_active >= 8.
+    (verify-bwd! "bwd-d64-empty-offsets" w-e0
+                 (run-tbe-bwd! sess w-e0 t nil 32 16 0.1 1.0e-7 nil)
+                 (ref-tbe-bwd w-e0 t 0.1 1.0e-7) t)
+    (verify-bwd! "bwd-d64-nnz0-det" w-e1
+                 (run-tbe-bwd! sess w-e1 nil t 32 16 0.1 1.0e-7 nil)
+                 (ref-tbe-bwd w-e1 nil 0.1 1.0e-7) t)
+    (print "  [PASS] Suite 2: D=64 TBE_BWD_ADAGRAD max_active<8 vs >=8 parity, guards, large active set, empty/nnz=0")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: Dimension Fallback Parity (including odd D = 63)
+;; ---------------------------------------------------------------------------
+
+;; Verifies forward and backward (sum/mean, non-det/det) for one embedding dimension D.
+(def- check-dim-case! ((sess rt/RtSession) (d i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl (make-multi-wl 12 3 d 6 1 12 seed t))
+         (w-t1 (make-t1-malformed-wl d 4 1 (fx+ seed 5)))
+         (tag (cat "dim-" (str d)))
+         (canary -5.25))
+    (let ((o-sum (run-tbe-fwd! sess w-t1 nil canary))
+          (o-mean (run-tbe-fwd! sess wl t canary)))
+      (check-out-canaries (cat tag "-t1-fwd") o-sum (workload-b w-t1) 1 d 4 1 canary)
+      (check-out-canaries (cat tag "-m3-fwd") o-mean (workload-b wl) 3 d 6 1 canary)
+      (check-f32-ref (cat tag "-t1-fwd") o-sum (ref-tbe-fwd w-t1 nil canary) 1.0e-5 2.0e-5)
+      (check-f32-ref (cat tag "-m3-fwd") o-mean (ref-tbe-fwd wl t canary) 1.0e-5 2.0e-5))
+    (verify-bwd! (cat tag "-bwd-sum-nondet") wl
+                 (run-tbe-bwd! sess wl nil nil 64 36 0.08 1.0e-6 nil)
+                 (ref-tbe-bwd wl nil 0.08 1.0e-6) t)
+    (verify-bwd! (cat tag "-bwd-mean-det") wl
+                 (run-tbe-bwd! sess wl t t 64 36 0.08 1.0e-6 nil)
+                 (ref-tbe-bwd wl t 0.08 1.0e-6) t)
+    (verify-bwd! (cat tag "-t1-malformed-bwd") w-t1
+                 (run-tbe-bwd! sess w-t1 t nil 32 16 0.1 1.0e-6 nil)
+                 (ref-tbe-bwd w-t1 t 0.1 1.0e-6) t)))
+
+;; Runs Suite 3 across D in {32, 60, 128, 62, 63}.
+(def- suite-dim-fallback! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-dim-case! sess 32 801)
+  (check-dim-case! sess 60 802)
+  (check-dim-case! sess 128 803)
+  (check-dim-case! sess 62 804)
+  (check-dim-case! sess 63 805)
+  (print "  [PASS] Suite 3: Dimension fallback parity for D in {32, 60, 128, 62, 63} (fwd + bwd, sum/mean, non-det/det)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: eps/lr Sweep, Nonzero Initial row_acc, and Multi-Step Accumulation
+;; ---------------------------------------------------------------------------
+
+;; Runs two consecutive GPU TBE_BWD_ADAGRAD steps on persistent tables/row_acc and returns (tables . row-acc).
+(def- run-two-steps! ((sess rt/RtSession) (wl Workload) (mean-p bool) (det bool)
+                      (ht-cap i64) (max-active i64) (lr f64) (eps f64))
+  -> (pair f32-vec f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((nnz (i32-vec-len (workload-indices wl)))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess (workload-row-acc wl))))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess (workload-dout wl))))
+         (h-hk (must "alloc hk" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-hs (must "alloc hs" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-ar (must "alloc ar" (cg/cg-alloc! sess "i32" max-active)))
+         (h-ac (must "alloc ac" (cg/cg-alloc! sess "i32" 1)))
+         (h-ns (must "alloc ns" (cg/cg-alloc! sess "i32" nnz)))
+         (h-ag (must "alloc ag" (cg/cg-alloc! sess "f32" (fx* max-active (workload-d wl)))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess det)))
+         (_s1 (must "step1" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                    h-hk h-hs h-ar h-ac h-ns h-ag
+                                                    (workload-b wl) (workload-t-cnt wl) (workload-d wl)
+                                                    (workload-out-f wl) (workload-f-off wl) mean-p
+                                                    ht-cap max-active lr eps)))
+         (_s2 (must "step2" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                    h-hk h-hs h-ar h-ac h-ns h-ag
+                                                    (workload-b wl) (workload-t-cnt wl) (workload-d wl)
+                                                    (workload-out-f wl) (workload-f-off wl) mean-p
+                                                    ht-cap max-active lr eps)))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil)))
+         (tbl (must "dl tbl" (rt/rt-download-f32 sess h-tbl)))
+         (acc (must "dl acc" (rt/rt-download-f32 sess h-acc))))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-hk h-hs h-ar h-ac h-ns h-ag))
+    (cons tbl acc)))
+
+;; Runs Suite 4: lr=0, small/large eps, nonzero initial row_acc, and 2-step Adagrad parity at D=64.
+(def- suite-eps-lr! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl (make-multi-wl 16 3 64 6 1 12 901 t))
+         (bo-lr0 (run-tbe-bwd! sess wl nil nil 64 36 0.0 1.0e-8 nil))
+         (ref-lr0 (ref-tbe-bwd wl nil 0.0 1.0e-8))
+         (bo-sm (run-tbe-bwd! sess wl t nil 64 36 0.1 1.0e-8 nil))
+         (bo-lg (run-tbe-bwd! sess wl t t 64 36 0.05 1.0 nil))
+         (bo-nz (run-tbe-bwd! sess wl nil t 64 36 0.25 1.0e-3 nil))
+         (two (run-two-steps! sess wl t t 64 36 0.15 1.0e-4))
+         (ref2 (ref-tbe-bwd-steps wl t 0.15 1.0e-4 2)))
+    ;; With lr=0.0, tables must stay bit-identical while row_acc updates normally.
+    (check-f32-exact "lr0 tables unchanged" (bwdout-tables bo-lr0) (workload-tables wl))
+    (verify-bwd! "lr0-eps1e-8" wl bo-lr0 ref-lr0 t)
+    (verify-bwd! "lr0.1-eps1e-8" wl bo-sm (ref-tbe-bwd wl t 0.1 1.0e-8) t)
+    (verify-bwd! "lr0.05-eps1.0" wl bo-lg (ref-tbe-bwd wl t 0.05 1.0) t)
+    (verify-bwd! "lr0.25-eps1e-3" wl bo-nz (ref-tbe-bwd wl nil 0.25 1.0e-3) t)
+    (check-f32-ref "2step tables" (car two) (refbwd-tables ref2) 3.0e-5 6.0e-5)
+    (check-f32-ref "2step row_acc" (cdr two) (refbwd-row-acc ref2) 3.0e-5 6.0e-5)
+    (print "  [PASS] Suite 4: eps/lr sweep (lr=0, eps=1e-8/1e-3/1.0, nonzero row_acc, 2-step Adagrad)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: Stale Scratch Clearing, Dirty Reuse, Deterministic CSR & Overlap Safety
+;; ---------------------------------------------------------------------------
+
+;; Verifies reusing dirty scratch from step 1 (rows 0..9) into step 2 (rows 10..13) never leaks stale state.
+(def- check-dirty-scratch-reuse! ((sess rt/RtSession) (det bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((d 64)
+         (b 12)
+         (total-rows 20)
+         (ro (i64v-of (list 0)))
+         (idx1 (i32v-of (list 0 1 2 3 4 5 6 7 8 9 0 1)))
+         (offs1 (i32v-of (list 0 1 2 3 4 5 6 7 8 9 10 11 12)))
+         (idx2 (i32v-of (list 10 11 12 13 10 11 12 13 10 11 12 13)))
+         (offs2 (i32v-of (list 0 1 2 3 4 5 6 7 8 9 10 11 12)))
+         (tbl0 (f32v-uniform (fx* total-rows d) 1011 0.7))
+         (acc0 (abs-f32v (f32v-uniform total-rows 1012 0.2)))
+         (dout (f32v-uniform (fx* b (fx* 3 d)) 1013 0.9))
+         (wl1 (make-workload b 1 d 3 1 total-rows ro idx1 offs1 tbl0 acc0 dout))
+         (wl2 (make-workload b 1 d 3 1 total-rows ro idx2 offs2 tbl0 acc0 dout))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess tbl0)))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess acc0)))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess ro)))
+         (h-i1 (must "up i1" (rt/rt-upload-i32 sess idx1)))
+         (h-o1 (must "up o1" (rt/rt-upload-i32 sess offs1)))
+         (h-i2 (must "up i2" (rt/rt-upload-i32 sess idx2)))
+         (h-o2 (must "up o2" (rt/rt-upload-i32 sess offs2)))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess dout)))
+         (h-hk (must "up hk" (rt/rt-upload-i32 sess (i32-vec-make 32 77777))))
+         (h-hs (must "up hs" (rt/rt-upload-i32 sess (i32-vec-make 32 88888))))
+         (h-ar (must "up ar" (rt/rt-upload-i32 sess (i32-vec-make 16 -777))))
+         (h-ac (must "up ac" (rt/rt-upload-i32 sess (i32-vec-make 1 9999))))
+         (h-ns (must "up ns" (rt/rt-upload-i32 sess (i32-vec-make 12 5555))))
+         (h-ag (must "up ag" (rt/rt-upload-f32 sess (f32-vec-make (fx* 16 d) (make-nan)))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess det)))
+         (_s1 (must "dirty1" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-i1 h-o1 h-dout
+                                                     h-hk h-hs h-ar h-ac h-ns h-ag
+                                                     b 1 d 3 1 nil 32 16 0.1 1.0e-6)))
+         (tbl-mid (must "dl mid tbl" (rt/rt-download-f32 sess h-tbl)))
+         (_s2 (must "dirty2" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-i2 h-o2 h-dout
+                                                     h-hk h-hs h-ar h-ac h-ns h-ag
+                                                     b 1 d 3 1 nil 32 16 0.1 1.0e-6)))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil)))
+         (tbl-fin (must "dl fin tbl" (rt/rt-download-f32 sess h-tbl)))
+         (acc-fin (must "dl fin acc" (rt/rt-download-f32 sess h-acc)))
+         (ar-fin (must "dl fin ar" (rt/rt-download-i32 sess h-ar)))
+         (ac-fin (i32-vec-ref (must "dl fin ac" (rt/rt-download-i32 sess h-ac)) 0))
+         (ref1 (ref-tbe-bwd wl1 nil 0.1 1.0e-6))
+         (ref2 (ref-tbe-bwd-from wl2 (refbwd-tables ref1) (refbwd-row-acc ref1) nil 0.1 1.0e-6)))
+    (free-all! sess (list h-tbl h-acc h-ro h-i1 h-o1 h-i2 h-o2 h-dout h-hk h-hs h-ar h-ac h-ns h-ag))
+    (check! (cat "dirty-reuse active_cnt==4 (det=" (str det) ")") (fx= ac-fin 4))
+    (check-i64-list-eq "dirty-reuse active_rows"
+                       (sort-i64s (i32v-prefix-list ar-fin 3 nil)) (list 10 11 12 13))
+    ;; Rows 0..9 (updated in step 1) must be bit-identical before and after step 2.
+    (check-f32-exact-loop "dirty-reuse rows 0..9 frozen" tbl-mid tbl-fin 0 (fx* 10 d))
+    (check-f32-ref "dirty-reuse fin tables" tbl-fin (refbwd-tables ref2) 2.0e-5 5.0e-5)
+    (check-f32-ref "dirty-reuse fin row_acc" acc-fin (refbwd-row-acc ref2) 2.0e-5 5.0e-5)))
+
+;; Verifies overlapping malformed bags complete without hanging in deterministic mode at D=64, B=12, max_active=16.
+(def- check-det-overlap-safety! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((d 64)
+         (b 12)
+         (h-tbl (must "fill w" (rt/rt-fill sess "f32" (fx* 4 d) 1.0)))
+         (h-acc (must "fill acc" (rt/rt-fill sess "f32" 4 0.0)))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (i64v-of (list 0)))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (i32v-of (list 0 1)))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (i32v-of (list 0 2 0 2 0 2 0 2 0 2 0 2 0)))))
+         (h-dout (must "fill dout" (rt/rt-fill sess "f32" (fx* b (fx* 2 d)) 0.5)))
+         (h-hk (must "alloc hk" (cg/cg-alloc! sess "i32" 32)))
+         (h-hs (must "alloc hs" (cg/cg-alloc! sess "i32" 32)))
+         (h-ar (must "alloc ar" (cg/cg-alloc! sess "i32" 16)))
+         (h-ac (must "alloc ac" (cg/cg-alloc! sess "i32" 1)))
+         (h-ns (must "alloc ns" (cg/cg-alloc! sess "i32" 2)))
+         (h-ag (must "alloc ag" (cg/cg-alloc! sess "f32" (fx* 16 d))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess t)))
+         (_b (must "det-overlap" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                         h-hk h-hs h-ar h-ac h-ns h-ag
+                                                         b 1 d 2 1 nil 32 16 0.01 1.0e-8)))
+         (sy (rt/rt-sync sess))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil))))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-hk h-hs h-ar h-ac h-ns h-ag))
+    (check! "det overlapping bags D=64 completes cleanly" (eq (car sy) 'ok))))
+
+;; Runs Suite 5: NaN stale scratch clearing, dirty reuse, deterministic CSR parity, and overlap safety.
+(def- suite-stale-scratch-and-det! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl (make-multi-wl 16 3 64 6 1 12 1001 t))
+         (ref-s (ref-tbe-bwd wl nil 0.1 1.0e-6))
+         (ref-m (ref-tbe-bwd wl t 0.1 1.0e-6))
+         ;; Pre-poison active_grads with NaN and all integer scratch with nonzero garbage.
+         (bo-nd-s (run-tbe-bwd! sess wl nil nil 64 36 0.1 1.0e-6 t))
+         (bo-d1-s (run-tbe-bwd! sess wl nil t 64 36 0.1 1.0e-6 t))
+         (bo-d2-s (run-tbe-bwd! sess wl nil t 64 36 0.1 1.0e-6 nil))
+         (bo-nd-m (run-tbe-bwd! sess wl t nil 64 36 0.1 1.0e-6 t))
+         (bo-d1-m (run-tbe-bwd! sess wl t t 64 36 0.1 1.0e-6 t))
+         (bo-d2-m (run-tbe-bwd! sess wl t t 64 36 0.1 1.0e-6 nil)))
+    (verify-bwd! "stale-nan-nondet-sum" wl bo-nd-s ref-s nil)
+    (verify-bwd! "stale-nan-det1-sum" wl bo-d1-s ref-s nil)
+    (verify-bwd! "stale-clean-det2-sum" wl bo-d2-s ref-s t)
+    (verify-bwd! "stale-nan-nondet-mean" wl bo-nd-m ref-m nil)
+    (verify-bwd! "stale-nan-det1-mean" wl bo-d1-m ref-m nil)
+    (verify-bwd! "stale-clean-det2-mean" wl bo-d2-m ref-m t)
+    ;; Deterministic CSR runs must be bit-identical regardless of prior NaN scratch state.
+    (check-f32-exact "det-csr sum tables bit-identical" (bwdout-tables bo-d1-s) (bwdout-tables bo-d2-s))
+    (check-f32-exact "det-csr sum row_acc bit-identical" (bwdout-row-acc bo-d1-s) (bwdout-row-acc bo-d2-s))
+    (check-f32-exact "det-csr mean tables bit-identical" (bwdout-tables bo-d1-m) (bwdout-tables bo-d2-m))
+    (check-f32-exact "det-csr mean row_acc bit-identical" (bwdout-row-acc bo-d1-m) (bwdout-row-acc bo-d2-m))
+    ;; Deterministic and non-deterministic paths agree closely.
+    (check-f32-pair "det-vs-nondet sum tables" (bwdout-tables bo-d1-s) (bwdout-tables bo-nd-s) 2.0e-5 5.0e-5)
+    (check-f32-pair "det-vs-nondet mean tables" (bwdout-tables bo-d1-m) (bwdout-tables bo-nd-m) 2.0e-5 5.0e-5)
+    (check-dirty-scratch-reuse! sess nil)
+    (check-dirty-scratch-reuse! sess t)
+    (check-det-overlap-safety! sess)
+    (print "  [PASS] Suite 5: Stale NaN scratch clearing, dirty reuse, deterministic CSR parity, overlap safety")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: CUDA Graph Capture & Replay (TBE_FWD + TBE_BWD_ADAGRAD, D=64)
+;; ---------------------------------------------------------------------------
+
+;; Captures sum and mean TBE_FWD at D=64, B=16, odd out_f_off=1, replays repeat=3, checks bit-exact parity.
+(def- graph-fwd-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl (make-multi-wl 16 3 64 6 1 16 1101 t))
+         (canary -4.5)
+         (out-n (fx* (workload-b wl) (fx* (workload-out-f wl) (workload-d wl))))
+         (eager-s (run-tbe-fwd! sess wl nil canary))
+         (eager-m (run-tbe-fwd! sess wl t canary))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-os (must "up os" (rt/rt-upload-f32 sess (f32-vec-make out-n canary))))
+         (h-om (must "up om" (rt/rt-upload-f32 sess (f32-vec-make out-n canary))))
+         (_b (must "cg-begin" (cg/cg-begin! sess)))
+         (_fs (must "cap fwd sum" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-os 16 3 64 6 1 nil)))
+         (_fm (must "cap fwd mean" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-om 16 3 64 6 1 t)))
+         (gid (must "cg-end" (cg/cg-end! sess)))
+         (_r (must "cg-run" (cg/cg-run! sess gid t 3)))
+         (got-s (must "dl os" (rt/rt-download-f32 sess h-os)))
+         (got-m (must "dl om" (rt/rt-download-f32 sess h-om))))
+    (must "cg-free" (cg/cg-free! sess gid))
+    (free-all! sess (list h-tbl h-ro h-idx h-off h-os h-om))
+    (check-out-canaries "graph-fwd-sum" got-s 16 3 64 6 1 canary)
+    (check-out-canaries "graph-fwd-mean" got-m 16 3 64 6 1 canary)
+    (check-f32-exact "graph-fwd-sum replay vs eager" got-s eager-s)
+    (check-f32-exact "graph-fwd-mean replay vs eager" got-m eager-m)))
+
+;; Runs eager 2-step + live-input-swapped 3rd-step deterministic TBE_FWD+TBE_BWD_ADAGRAD reference on GPU.
+(def- run-eager-3step-det! ((sess rt/RtSession) (wl1 Workload) (wl2 Workload)
+                            (ht-cap i64) (max-active i64) (lr f64) (eps f64))
+  -> (list f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((d (workload-d wl1))
+         (out-n (fx* (workload-b wl1) (fx* (workload-out-f wl1) d)))
+         (nnz (i32-vec-len (workload-indices wl1)))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl1))))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess (workload-row-acc wl1))))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (workload-row-offs wl1))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl1))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (workload-offsets wl1))))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess (workload-dout wl1))))
+         (h-i2 (must "up i2" (rt/rt-upload-i32 sess (workload-indices wl2))))
+         (h-o2 (must "up o2" (rt/rt-upload-i32 sess (workload-offsets wl2))))
+         (h-d2 (must "up d2" (rt/rt-upload-f32 sess (workload-dout wl2))))
+         (h-out (must "up out" (rt/rt-upload-f32 sess (f32-vec-make out-n -2.5))))
+         (h-hk (must "alloc hk" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-hs (must "alloc hs" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-ar (must "alloc ar" (cg/cg-alloc! sess "i32" max-active)))
+         (h-ac (must "alloc ac" (cg/cg-alloc! sess "i32" 1)))
+         (h-ns (must "alloc ns" (cg/cg-alloc! sess "i32" nnz)))
+         (h-ag (must "alloc ag" (cg/cg-alloc! sess "f32" (fx* max-active d))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess t)))
+         (_f1 (must "ef1" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-out 16 3 d 6 1 t)))
+         (_b1 (must "eb1" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                  h-hk h-hs h-ar h-ac h-ns h-ag
+                                                  16 3 d 6 1 t ht-cap max-active lr eps)))
+         (_f2 (must "ef2" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-out 16 3 d 6 1 t)))
+         (_b2 (must "eb2" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                  h-hk h-hs h-ar h-ac h-ns h-ag
+                                                  16 3 d 6 1 t ht-cap max-active lr eps)))
+         (o2 (must "dl o2" (rt/rt-download-f32 sess h-out)))
+         (t2 (must "dl t2" (rt/rt-download-f32 sess h-tbl)))
+         (a2 (must "dl a2" (rt/rt-download-f32 sess h-acc)))
+         (_ci (must "ci" (cg/cg-copy-into! sess h-i2 h-idx)))
+         (_co (must "co" (cg/cg-copy-into! sess h-o2 h-off)))
+         (_cd (must "cd" (cg/cg-copy-into! sess h-d2 h-dout)))
+         (_f3 (must "ef3" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-out 16 3 d 6 1 t)))
+         (_b3 (must "eb3" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                  h-hk h-hs h-ar h-ac h-ns h-ag
+                                                  16 3 d 6 1 t ht-cap max-active lr eps)))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil)))
+         (o3 (must "dl o3" (rt/rt-download-f32 sess h-out)))
+         (t3 (must "dl t3" (rt/rt-download-f32 sess h-tbl)))
+         (a3 (must "dl a3" (rt/rt-download-f32 sess h-acc))))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-i2 h-o2 h-d2 h-out
+                          h-hk h-hs h-ar h-ac h-ns h-ag))
+    (list o2 t2 a2 o3 t3 a3)))
+
+;; Captures deterministic TBE_FWD+TBE_BWD_ADAGRAD, replays repeat=2, swaps inputs via COPY_INTO, and replays once more.
+(def- graph-fwd-bwd-det-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl1 (make-multi-wl 16 3 64 6 1 12 1102 t))
+         ;; Same shapes/nnz with different indices and dout for live in-place input update before replay 3.
+         (wl2 (make-multi-wl 16 3 64 6 1 12 1199 t))
+         (ht-cap 128)
+         (max-active 36)
+         (lr 0.12)
+         (eps 1.0e-5)
+         (eager (run-eager-3step-det! sess wl1 wl2 ht-cap max-active lr eps))
+         (d 64)
+         (out-n (fx* 16 (fx* 6 d)))
+         (nnz (i32-vec-len (workload-indices wl1)))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl1))))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess (workload-row-acc wl1))))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (workload-row-offs wl1))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl1))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (workload-offsets wl1))))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess (workload-dout wl1))))
+         (h-i2 (must "up i2" (rt/rt-upload-i32 sess (workload-indices wl2))))
+         (h-o2 (must "up o2" (rt/rt-upload-i32 sess (workload-offsets wl2))))
+         (h-d2 (must "up d2" (rt/rt-upload-f32 sess (workload-dout wl2))))
+         (h-out (must "up out" (rt/rt-upload-f32 sess (f32-vec-make out-n -2.5))))
+         ;; Pre-poison scratch before capture so replay proves stale scratch clearing inside a graph.
+         (h-hk (must "up hk" (rt/rt-upload-i32 sess (i32-vec-make ht-cap 77777))))
+         (h-hs (must "up hs" (rt/rt-upload-i32 sess (i32-vec-make ht-cap 88888))))
+         (h-ar (must "up ar" (rt/rt-upload-i32 sess (i32-vec-make max-active -777))))
+         (h-ac (must "up ac" (rt/rt-upload-i32 sess (i32-vec-make 1 12345))))
+         (h-ns (must "up ns" (rt/rt-upload-i32 sess (i32-vec-make nnz 54321))))
+         (h-ag (must "up ag" (rt/rt-upload-f32 sess (f32-vec-make (fx* max-active d) (make-nan)))))
+         (_sd (must "set-det" (rt/rt-set-deterministic sess t)))
+         (_bg (must "cg-begin" (cg/cg-begin! sess)))
+         (_cf (must "cap fwd" (cg/cg-tbe-fwd! sess h-tbl h-ro h-idx h-off h-out 16 3 d 6 1 t)))
+         (_cb (must "cap bwd" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                      h-hk h-hs h-ar h-ac h-ns h-ag
+                                                      16 3 d 6 1 t ht-cap max-active lr eps)))
+         (gid (must "cg-end" (cg/cg-end! sess)))
+         (_r2 (must "cg-run 2" (cg/cg-run! sess gid t 2)))
+         (o2 (must "dl o2" (rt/rt-download-f32 sess h-out)))
+         (t2 (must "dl t2" (rt/rt-download-f32 sess h-tbl)))
+         (a2 (must "dl a2" (rt/rt-download-f32 sess h-acc)))
+         (_ci (must "ci" (cg/cg-copy-into! sess h-i2 h-idx)))
+         (_co (must "co" (cg/cg-copy-into! sess h-o2 h-off)))
+         (_cd (must "cd" (cg/cg-copy-into! sess h-d2 h-dout)))
+         (_r3 (must "cg-run 1" (cg/cg-run! sess gid t 1)))
+         (o3 (must "dl o3" (rt/rt-download-f32 sess h-out)))
+         (t3 (must "dl t3" (rt/rt-download-f32 sess h-tbl)))
+         (a3 (must "dl a3" (rt/rt-download-f32 sess h-acc)))
+         (_rd (must "reset-det" (rt/rt-set-deterministic sess nil))))
+    (must "cg-free" (cg/cg-free! sess gid))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-i2 h-o2 h-d2 h-out
+                          h-hk h-hs h-ar h-ac h-ns h-ag))
+    (check-f32-exact "graph-det step2 out" o2 (nth 0 eager))
+    (check-f32-exact "graph-det step2 tables" t2 (nth 1 eager))
+    (check-f32-exact "graph-det step2 row_acc" a2 (nth 2 eager))
+    (check-f32-exact "graph-det step3-swapped out" o3 (nth 3 eager))
+    (check-f32-exact "graph-det step3-swapped tables" t3 (nth 4 eager))
+    (check-f32-exact "graph-det step3-swapped row_acc" a3 (nth 5 eager))))
+
+;; Captures non-deterministic TBE_BWD_ADAGRAD (D=64, B=16, max_active=16, odd out_f_off=3), replays 2x vs host ref.
+(def- graph-bwd-nondet-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wl (make-multi-wl 16 2 64 7 3 8 1103 t))
+         (ref2 (ref-tbe-bwd-steps wl t 0.1 1.0e-5 2))
+         (nnz (i32-vec-len (workload-indices wl)))
+         (h-tbl (must "up tbl" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-acc (must "up acc" (rt/rt-upload-f32 sess (workload-row-acc wl))))
+         (h-ro (must "up ro" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-idx (must "up idx" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-off (must "up off" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-dout (must "up dout" (rt/rt-upload-f32 sess (workload-dout wl))))
+         (h-hk (must "alloc hk" (cg/cg-alloc! sess "i32" 32)))
+         (h-hs (must "alloc hs" (cg/cg-alloc! sess "i32" 32)))
+         (h-ar (must "alloc ar" (cg/cg-alloc! sess "i32" 16)))
+         (h-ac (must "alloc ac" (cg/cg-alloc! sess "i32" 1)))
+         (h-ns (must "alloc ns" (cg/cg-alloc! sess "i32" nnz)))
+         (h-ag (must "alloc ag" (cg/cg-alloc! sess "f32" (fx* 16 64))))
+         (_sd (must "set-nondet" (rt/rt-set-deterministic sess nil)))
+         (_bg (must "cg-begin" (cg/cg-begin! sess)))
+         (_cb (must "cap bwd nd" (cg/cg-tbe-bwd-adagrad! sess h-tbl h-acc h-ro h-idx h-off h-dout
+                                                         h-hk h-hs h-ar h-ac h-ns h-ag
+                                                         16 2 64 7 3 t 32 16 0.1 1.0e-5)))
+         (gid (must "cg-end" (cg/cg-end! sess)))
+         (_r2 (must "cg-run 2" (cg/cg-run! sess gid t 2)))
+         (tbl (must "dl tbl" (rt/rt-download-f32 sess h-tbl)))
+         (acc (must "dl acc" (rt/rt-download-f32 sess h-acc))))
+    (must "cg-free" (cg/cg-free! sess gid))
+    (free-all! sess (list h-tbl h-acc h-ro h-idx h-off h-dout h-hk h-hs h-ar h-ac h-ns h-ag))
+    (check-f32-ref "graph-nondet 2step tables" tbl (refbwd-tables ref2) 3.0e-5 6.0e-5)
+    (check-f32-ref "graph-nondet 2step row_acc" acc (refbwd-row-acc ref2) 3.0e-5 6.0e-5)))
+
+;; Runs Suite 6: CUDA Graph capture and replay for forward, deterministic fwd+bwd+swap, and non-det backward.
+(def- suite-cuda-graph! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (graph-fwd-case! sess)
+  (graph-fwd-bwd-det-case! sess)
+  (graph-bwd-nondet-case! sess)
+  (print "  [PASS] Suite 6: CUDA Graph capture + replay (D=64 fwd, det fwd+bwd+COPY_INTO swap, non-det bwd)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: Optional External Scalar-vs-Vec4 A/B via W5_TBE_SCALAR_RT
+;; ---------------------------------------------------------------------------
+
+;; Compares candidate and external scalar daemon on one large D=64 workload (fwd + bwd, sum/mean, det/non-det).
+(def- ab-one-workload! ((cand rt/RtSession) (scal rt/RtSession) (ctx str) (wl Workload)
+                        (mean-p bool) (det bool) (ht-cap i64) (max-active i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((canary -6.25)
+         (fc (run-tbe-fwd! cand wl mean-p canary))
+         (fs (run-tbe-fwd! scal wl mean-p canary))
+         (bc (run-tbe-bwd! cand wl mean-p det ht-cap max-active 0.1 1.0e-6 nil))
+         (bs (run-tbe-bwd! scal wl mean-p det ht-cap max-active 0.1 1.0e-6 nil))
+         (c-rows (sort-i64s (i32v-prefix-list (bwdout-active-rows bc) (fx- (bwdout-active-cnt bc) 1) nil)))
+         (s-rows (sort-i64s (i32v-prefix-list (bwdout-active-rows bs) (fx- (bwdout-active-cnt bs) 1) nil))))
+    (check-f32-exact (cat ctx " fwd cand-vs-scalar") fc fs)
+    (check-i64-list-eq (cat ctx " bwd active_rows") c-rows s-rows)
+    (check-adagrad-parity! ctx bc bs det)))
+
+;; Times a warmed graph with device events, excluding allocation, upload, and download.
+(def- bench-graph-us! ((sess rt/RtSession) (gid i64)) -> f64 (!io !net !try)
+  (must "bench warmup" (cg/cg-run! sess gid t 30))
+  (must "bench replay" (cg/cg-run! sess gid t 200))
+  (let* ((info (must "bench info" (rt/rt-info sess)))
+         (us (f64* 1000.0 (f64 (get-or info "last_batch_ms" "0.0")))))
+    (check! "positive CUDA event time" (f64> us 0.0))
+    us))
+
+;; Captures both in-place verbs on the same inputs, yielding forward and backward us/op.
+(def- bench-tbe! ((sess rt/RtSession) (wl Workload)) -> (pair f64 f64) (!io !fs !net !try)
+  (let* ((b (workload-b wl))
+         (tables (workload-t-cnt wl))
+         (d (workload-d wl))
+         (rows (workload-total-rows wl))
+         (ht-cap (fx* rows 2))
+         (h-w (must "bench tables" (rt/rt-upload-f32 sess (workload-tables wl))))
+         (h-a (must "bench accumulator" (rt/rt-upload-f32 sess (workload-row-acc wl))))
+         (h-r (must "bench row offsets" (rt/rt-upload-i64 sess (workload-row-offs wl))))
+         (h-i (must "bench indices" (rt/rt-upload-i32 sess (workload-indices wl))))
+         (h-o (must "bench offsets" (rt/rt-upload-i32 sess (workload-offsets wl))))
+         (h-y (must "bench output" (cg/cg-alloc! sess "f32" (fx* b (fx* tables d)))))
+         (h-dy (must "bench dout" (rt/rt-upload-f32 sess (workload-dout wl))))
+         (h-hk (must "bench hash keys" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-hs (must "bench hash slots" (cg/cg-alloc! sess "i32" ht-cap)))
+         (h-ar (must "bench active rows" (cg/cg-alloc! sess "i32" rows)))
+         (h-ac (must "bench active count" (cg/cg-alloc! sess "i32" 1)))
+         (h-ns (must "bench occurrence slots" (cg/cg-alloc! sess "i32" (i32-vec-len (workload-indices wl)))))
+         (h-ag (must "bench active grads" (cg/cg-alloc! sess "f32" (fx* rows d))))
+         (_f (must "bench begin fwd" (cg/cg-begin! sess)))
+         (_fc (must "bench capture fwd" (cg/cg-tbe-fwd! sess h-w h-r h-i h-o h-y b tables d tables 0 nil)))
+         (g-fwd (must "bench end fwd" (cg/cg-end! sess)))
+         (_n (must "bench fast accumulation" (rt/rt-set-deterministic sess nil)))
+         (_b (must "bench begin backward" (cg/cg-begin! sess)))
+         (_bc (must "bench capture backward" (cg/cg-tbe-bwd-adagrad! sess h-w h-a h-r h-i h-o h-dy h-hk h-hs h-ar h-ac h-ns h-ag
+                                                                    b tables d tables 0 nil ht-cap rows 0.01 1.0e-6)))
+         (g-bwd (must "bench end backward" (cg/cg-end! sess)))
+         (fwd-us (bench-graph-us! sess g-fwd))
+         (bwd-us (bench-graph-us! sess g-bwd)))
+    (must "bench free fwd graph" (cg/cg-free! sess g-fwd))
+    (must "bench free bwd graph" (cg/cg-free! sess g-bwd))
+    (free-all! sess (list h-w h-a h-r h-i h-o h-y h-dy h-hk h-hs h-ar h-ac h-ns h-ag))
+    (cons fwd-us bwd-us)))
+
+;; Reports A/B speedup without making a noisy timing comparison a correctness assertion.
+(def- bench-ab! ((cand rt/RtSession) (scalar rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((wl (make-multi-wl 4096 4 64 4 0 1024 811 nil))
+         (base (bench-tbe! scalar wl))
+         (vec4 (bench-tbe! cand wl)))
+    (print (cat "W5_TBE_AB B=4096 D=64 T=4 (us/op, scalar -> vec4): FWD " (str (car base)) " -> " (str (car vec4))
+                ", BWD_ADAGRAD " (str (cdr base)) " -> " (str (cdr vec4))))
+    t))
+
+;; Runs optional external A/B against W5_TBE_SCALAR_RT when set; fails loudly if set but unusable.
+(def- suite-external-scalar-ab! ((cand rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((scalar-bin (sh/getenv "W5_TBE_SCALAR_RT")))
+    (if (or (not (stringp scalar-bin)) (fx= (len scalar-bin) 0))
+      (progn
+        (print "  [INFO] Suite 7: W5_TBE_SCALAR_RT unset (built-in B<8 / max_active<8 scalar parity ran in Suites 1-2)")
+        t)
+      (let* ((sr (rt/rt-start-device scalar-bin "cuda" 0))
+             (scal (must "start W5_TBE_SCALAR_RT" sr))
+             (w-lg (make-multi-wl 32 4 64 7 1 32 1201 t))
+             (w-t1 (make-t1-malformed-wl 64 5 3 1202))
+             (res (xa-try
+                    (lambda ()
+                      (ab-one-workload! cand scal "ext-ab-lg-sum-nd" w-lg nil nil 256 128)
+                      (ab-one-workload! cand scal "ext-ab-lg-mean-nd" w-lg t nil 256 128)
+                      (ab-one-workload! cand scal "ext-ab-lg-sum-det" w-lg nil t 256 128)
+                      (ab-one-workload! cand scal "ext-ab-lg-mean-det" w-lg t t 256 128)
+                      (ab-one-workload! cand scal "ext-ab-t1-malf-mean-det" w-t1 t t 32 16)
+                      (bench-ab! cand scal)
+                      (let ((handles (get-or (must "scalar rt-info" (rt/rt-info scal)) "active_handles" "?")))
+                        (check! (cat "W5_TBE_SCALAR_RT active_handles == 0 (got " handles ")") (equal handles "0")))))))
+        (rt/rt-stop scal)
+        (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil)
+        (print (cat "  [PASS] Suite 7: External scalar A/B against " scalar-bin " (active_handles=0)"))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint & Runtime Discovery (CPU Clean Skip)
+;; ---------------------------------------------------------------------------
+
+;; Parses optional --rt <path> CLI override; returns nil when absent.
+(def- cli-rt-override ((args (list str))) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) "--rt") (car (cdr args)))
+    (t (cli-rt-override (cdr args)))))
+
+;; Resolves an explicit daemon override, or rebuilds from the current source tree.
+(def- resolve-daemon! ((args (list str))) -> (pair sym any) (!fs !fs-ro !exec)
+  (let ((cli (cli-rt-override args))
+        (env (sh/getenv "ALIEN_ML_RT"))
+        (bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp cli) (fx> (len cli) 0)) (cons 'ok cli))
+      ((and (stringp env) (fx> (len env) 0)) (cons 'ok env))
+      ((and (stringp bin) (fx> (len bin) 0)) (cons 'ok bin))
+      (t (rt/rt-build-daemon "." nil)))))
+
+;; Duplicates nine physical occurrences across two tables to overfill a nine-row scratch cap.
+(def- check-rounded-grid! ((sess rt/RtSession) (det bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ro (i64v-of '(0 10)))
+         (idx (i32v-of '(0 1 2 3 4 5 6 7 8)))
+         (w (f32v-uniform 1280 779 0.9))
+         (acc (f32-vec-make 20 0.125))
+         (dy (f32-vec-make 256 0.5))
+         (odd (make-workload 2 2 64 2 0 20 ro idx (i32v-of '(0 9 9 9 9)) w acc dy))
+         (ovf (make-workload 2 2 64 2 0 20 ro idx (i32v-of '(0 9 0 9 9)) w acc dy))
+         (row-19-only (put (i32-vec-make 20 1) 19 0))
+         (a (run-tbe-bwd! sess odd nil det 32 16 0.1 1.0e-6 nil))
+         ;; Physical padding detects out-of-capacity writes without making the test depend on CUDA fault handling.
+         (b (run-tbe-bwd-padded! sess ovf nil det 32 9 0.1 1.0e-6 nil 7 19)))
+    (verify-bwd! "odd active count" odd a (ref-tbe-bwd odd nil 0.1 1.0e-6) t)
+    (check! "overlapping cross-table offsets produced 18 claims" (fx= (bwdout-active-cnt b) 18))
+    (check-ar-guard-loop "rounded-grid rows" (bwdout-active-rows b) 9 16 19)
+    (check-ag-guard-loop "rounded-grid grads" (bwdout-active-grads b) (fx* 9 64) (fx* 16 64) 7777.25)
+    (check-untouched-rows-loop "rounded-grid sentinel table row" ovf b row-19-only 19 0)))
+
+;; Runs every TBE vec4 verification suite on an open CUDA session.
+(def- run-all-suites! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (suite-fwd-scalar-vs-vec4! sess)
+  (suite-bwd-scalar-vs-vec4! sess)
+  (suite-dim-fallback! sess)
+  (suite-eps-lr! sess)
+  (suite-stale-scratch-and-det! sess)
+  (check-rounded-grid! sess nil)
+  (check-rounded-grid! sess t)
+  (print "  [PASS] Odd active counts and cross-table overlap leave rounded-grid scratch guards intact")
+  (suite-cuda-graph! sess)
+  (suite-external-scalar-ab! sess))
+
+;; Checks handle cleanup before shutting down so an unexpected CUDA failure cannot look like a skip.
+(def- run-on-cuda! ((sess rt/RtSession)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((r (xa-try (lambda ()
+                    (run-all-suites! sess)
+                    (let ((handles (get-or (must "rt-info" (rt/rt-info sess)) "active_handles" "?")))
+                      (check! (cat "active_handles == 0 (got " handles ")") (equal handles "0")))))))
+    (rt/rt-stop sess)
+    (if (not (eq (at r 0) 'ok)) (error (str (at r 1))) nil)
+    (print "M14_W5_TBE_VEC4_PASSED (active_handles=0)")
+    0))
+
+;; Uses auto detection for CPU-only hosts. Require CUDA explicitly in a GPU verification job.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((built (resolve-daemon! (cdr (sys-argv))))
+         (require (equal (sh/getenv "W5_TBE_REQUIRE_CUDA") "1")))
+    (if (and (eq (car built) 'no-cc) (not require))
+      (progn (tk/skip-suite! "m14_w5_tbe_vec4" "C11 compiler not found") 0)
+      (let* ((bin (must "resolve CUDA daemon" built))
+             (sess (must "start daemon" (if require (rt/rt-start-device bin "cuda" 0) (rt/rt-start bin "auto")))))
+        (if (equal (rt/rtsession-backend sess) "cuda")
+          (run-on-cuda! sess)
+          (progn
+            (rt/rt-stop sess)
+            (check! "a CUDA backend is required" (not require))
+            (tk/skip-suite! "m14_w5_tbe_vec4" "no CUDA device")
+            0))))))
+
+;; Exposes main to alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

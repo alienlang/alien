@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: an associated type cannot be bound to a unique type.
+(trait (Store c) (:type Buf) (store-len ((xs c)) -> i64))
+(impl (Store str) (:type Buf (!vec i64)) (def store-len ((xs str)) -> i64 (len xs)))
+(def main () -> i64 0)

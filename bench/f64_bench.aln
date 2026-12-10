@@ -1,0 +1,40 @@
+;; f64 print/parse benchmark (runtime Ryu printer + Eisel-Lemire parser): values m1/m2 and m1*m2 of widely varied
+;; magnitude (about 1e-9 .. 1e18, mostly 16-17 significant digits).
+;;   --call print : 1000000 f64->str          --call parse : 1000000 (f64 str) of 17-digit strings
+;;   --call rt    : 200000 shortest round-trips (print, re-parse, bit-compare); prints the number of failures
+;; Each prints a checksum so two builds can be compared for identical results.
+(def fb-next (r) (fxand (+ (* r 69069) 12345) 2147483647))
+
+(def fb-val (r)
+  (let* ((r2 (fb-next r))
+         (r3 (fb-next (fb-next r)))
+         (a (+ 1 (fxshr r (+ 1 (mod r2 17)))))
+         (b (+ 1 (fxshr r3 (+ 1 (mod r 17))))))
+    (if (= (mod r3 3) 0) (f64* (f64 a) (f64 b)) (f64/ (f64 a) (f64 b)))))
+
+(def fb-print-loop (r i n acc)
+  (if (>= i n) acc
+    (let ((r1 (fb-next r)))
+      (fb-print-loop r1 (+ i 1) n (+ acc (len (f64->str (fb-val r1))))))))
+
+(def fb-strs (r i n acc)
+  (if (>= i n) acc
+    (let ((r1 (fb-next r)))
+      (fb-strs r1 (+ i 1) n (cons (f64->str (fb-val r1)) acc)))))
+
+(def fb-parse-list (xs acc)
+  (if (null xs) acc (fb-parse-list (cdr xs) (+ acc (if (f64> (f64 (car xs)) (f64 1)) 1 0)))))
+
+(def fb-parse-rep (xs k acc)
+  (if (= k 0) acc (fb-parse-rep xs (- k 1) (fxand (+ acc (fb-parse-list xs 0)) 1073741823))))
+
+(def fb-rt-loop (r i n bad)
+  (if (>= i n)
+    bad
+    (let* ((r1 (fb-next r))
+           (v (fb-val r1)))
+      (fb-rt-loop r1 (+ i 1) n (if (f64= v (f64 (f64->str v))) bad (+ bad 1))))))
+
+(def print () (fb-print-loop 12345 0 1000000 0))
+(def parse () (fb-parse-rep (fb-strs 777 0 100000 nil) 10 0))
+(def rt () (fb-rt-loop 99 0 200000 0))

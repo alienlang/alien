@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; !unique FBIP: borrows before an in-place update see the old value; plain aliases, rebindings, arena-crossing
+;; owners and lambdas update by copy; fresh containers and update chains update in place.
+(def- borrow ((v !vec)) -> list
+  (let* ((x (at v 0))
+         ((v2 !vec) (put v 0 99)))
+    (list x (at v2 0))))
+(def- alias ((v !vec)) -> list
+  (let ((w v))
+    (list (at (put w 0 9) 0) (at w 0))))
+(def- rebind ((v !vec)) -> list
+  (let ((v v))
+    (list (at (put v 0 9) 0) (at v 0))))
+(def- arena ((v !vec)) -> i64
+  (with-arena (len (put v 0 5))))
+(def- chain ((m !map)) -> !map (put (put m 'b 2) 'c 3))
+(def main ()
+  (let* (((a !vec) (vec 1 2 3))
+         ((b !vec) (vec 4 5 6))
+         ((c !vec) (vec 7 8 9))
+         ((d !vec) (vec 1 2))
+         ((m !map) (put (map) 'a 1)))
+    (list (borrow a) (alias b) (rebind c) (arena d) (at (put (vec 1 2 3) 1 7) 1) (len (chain m))
+          (funcall (lambda (q) (at (put q 0 5) 0)) (vec 0 1)))))

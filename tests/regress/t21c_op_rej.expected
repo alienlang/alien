@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: / is not a length operator; lengths use +, - and * by an integer literal

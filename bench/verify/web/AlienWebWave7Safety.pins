@@ -1,0 +1,8 @@
+;;; bench/verify/web/AlienWebWave7Safety.pins -- Whole-prefix model pin for Wave 7 Lean 4 proofs
+;;; Pins the exact Lean 4 toolchain version and the SHA-256 of the entire normalized prefix of
+;;; `bench/verify/web/AlienWebWave7Safety.lean` before `-- BEGIN GENERATED W7 VECTORS`
+;;; (docs/ALIEN-WEB-WAVE7-DESIGN.md §7.1). Update only in a reviewed diff when changing model code.
+
+(w7-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "89e3cd42734432097a5723f06beace51804b1f1b3cf7d850ec0a6094adf2afb2"))

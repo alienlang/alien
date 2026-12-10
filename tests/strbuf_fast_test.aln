@@ -1,0 +1,202 @@
+;;; Parity and edge-case tests for inline strbuf fast paths and short-span byte scanners.
+
+;; Push n wrapping bytes into a unique strbuf, exercising the inline AIR-L fast path and growth.
+(def- push-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fx+ 65 (fxmod i 26)))))
+      (push-bytes-loop sb1 (fx+ i 1) n))))
+
+;; Verify strbuf-to-str across every short-copy length branch (0..65 and 128).
+(def- check-to-str-lens ((k i64)) -> bool
+  (if (fx> k 66)
+    (let* (((sb !strbuf) (push-bytes-loop (strbuf-new 8) 0 128))
+           (s (strbuf-to-str sb)))
+      (and (fx= (len s) 128)
+           (bytes-span-eq s 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+           (bytes-span-eq s 104 "ABCDEFGHIJKLMNOPQRSTUVWX")))
+    (let* (((sb !strbuf) (push-bytes-loop (strbuf-new 1) 0 k))
+           (s (strbuf-to-str sb))
+           (ok (and (fx= (len s) k)
+                    (fx= (strbuf-len sb) k)
+                    (or (fx= k 0) (fx= (byte s 0) 65))
+                    (or (fx= k 0) (fx= (byte s (fx- k 1)) (fx+ 65 (fxmod (fx- k 1) 26)))))))
+      (and ok (check-to-str-lens (fx+ k 1))))))
+
+;; Allocate garbage strings to force minor GC promotions under both default and GC64K nurseries.
+(def- gc-churn ((i i64) (acc i64)) -> i64
+  (if (fx<= i 0) acc
+    (let ((s (cat "churn-payload-" (str i) "-0123456789abcdef0123456789abcdef")))
+      (gc-churn (fx- i 1) (fx+ acc (len s))))))
+
+;; Exercise old-gen strbuf reuse after minor GC across all FBIP strbuf operations.
+(def- check-oldgen-fbip () -> bool
+  (let* (((sb0 !strbuf) (strbuf-new 64))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "seed:"))
+         (churn (gc-churn 2000 0))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 65))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 322))
+         ((sb4 !strbuf) (strbuf-push-byte! sb3 -189))
+         ((sb5 !strbuf) (strbuf-push-str! sb4 "|ok|"))
+         ((sb6 !strbuf) (strbuf-push-slice! sb5 "xx1234567yy" 2 9))
+         ((sb7 !strbuf) (strbuf-push-byte! sb6 58))
+         ((sb8 !strbuf) (strbuf-push-i64! sb7 -987654321))
+         (snap (strbuf-to-str sb8))
+         ((sb9 !strbuf) (strbuf-clear! sb8))
+         ((sb10 !strbuf) (strbuf-push-str! sb9 "reused")))
+    (and (fx> churn 0)
+         (equal snap "seed:ABC|ok|1234567:-987654321")
+         (equal (strbuf-to-str sb10) "reused"))))
+
+;; Exercise every short-copy branch of FBIP push-str and push-slice (lengths 0..20).
+(def- check-push-spans ((src str) (k i64)) -> bool
+  (if (fx> k 20) t
+    (let* ((piece (sub src 0 k))
+           ((sb1 !strbuf) (strbuf-new 32))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 piece))
+           ((sb3 !strbuf) (strbuf-push-slice! sb2 src 1 (fx+ 1 k)))
+           (out (strbuf-to-str sb3))
+           (exp (cat piece (sub src 1 (fx+ 1 k)))))
+      (and (equal out exp) (check-push-spans src (fx+ k 1))))))
+
+;; Verify decimal formatting across all digit-count thresholds and signed BigInt limits.
+(def- check-push-i64 () -> bool
+  (let* (((sb !strbuf) (strbuf-new 256))
+         ((sb !strbuf) (strbuf-push-i64! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 9))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 10))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 999))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 1000000))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 999999999))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 1000000000))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb -1))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb -1000000000))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb 9223372036854775807))
+         ((sb !strbuf) (strbuf-push-byte! sb 44))
+         ((sb !strbuf) (strbuf-push-i64! sb -9223372036854775808)))
+    (equal (strbuf-to-str sb)
+           "0,9,10,999,1000000,999999999,1000000000,-1,-1000000000,9223372036854775807,-9223372036854775808")))
+
+;; Verify shared strbuf immutability across push-byte, push-str, push-slice, push-i64, and clear.
+(def- check-shared-immut () -> bool
+  (let* ((base (strbuf-push-str! (strbuf-new 8) "hi"))
+         (a (strbuf-push-byte! base 33))
+         (b (strbuf-push-str! base " there"))
+         (c (strbuf-push-slice! base "012345" 2 5))
+         (d (strbuf-push-i64! base 42))
+         (e (strbuf-clear! base)))
+    (and (equal (strbuf-to-str base) "hi")
+         (equal (strbuf-to-str a) "hi!")
+         (equal (strbuf-to-str b) "hi there")
+         (equal (strbuf-to-str c) "hi234")
+         (equal (strbuf-to-str d) "hi42")
+         (equal (strbuf-to-str e) ""))))
+
+;; Verify arena isolation: pushing inside with-arena does not corrupt an outer strbuf.
+(def- check-arena-safety () -> bool
+  (let* ((outer (strbuf-push-str! (strbuf-new 32) "outer"))
+         (inner-res
+           (with-arena
+             (let* ((s1 (strbuf-push-byte! outer 45))
+                    (s2 (strbuf-push-str! s1 "inner")))
+               (strbuf-to-str s2))))
+         (big-outer (strbuf-push-str! (strbuf-new 65536) "pre"))
+         (big-inner
+           (with-arena
+             (strbuf-to-str (strbuf-push-str! big-outer "-in"))))
+         (sib1 (with-arena (strbuf-push-str! (strbuf-new 65536) "sib1")))
+         (sib2 (with-arena (strbuf-to-str (strbuf-push-str! sib1 "-next"))))
+         (nest-ok
+           (with-arena
+             (let* ((a1 (strbuf-push-str! (strbuf-new 65536) "nest1"))
+                    (a2 (with-arena (strbuf-to-str (strbuf-push-str! a1 "-nest2")))))
+               (and (equal (strbuf-to-str a1) "nest1")
+                    (equal a2 "nest1-nest2")))))
+         (grown-ok
+           (with-arena
+             (let* (((sb0 !strbuf) (push-bytes-loop (strbuf-new 64) 0 4096))
+                    (churn (gc-churn 400 0))
+                    (_nested (with-arena (len (cat "helper-" (str churn)))))
+                    ((sb1 !strbuf) (push-bytes-loop sb0 0 65536))
+                    (s1 (strbuf-to-str sb1))
+                    ((sb2 !strbuf) (strbuf-clear! sb1))
+                    ((sb3 !strbuf) (strbuf-push-str! sb2 "after-clear")))
+               (and (fx> churn 0)
+                    (fx= (len s1) 69632)
+                    (bytes-span-eq s1 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                    (bytes-span-eq s1 4096 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                    (equal (strbuf-to-str sb3) "after-clear"))))))
+    (and (equal (strbuf-to-str outer) "outer")
+         (equal inner-res "outer-inner")
+         (equal (strbuf-to-str big-outer) "pre")
+         (equal big-inner "pre-in")
+         (equal (strbuf-to-str sib1) "sib1")
+         (equal sib2 "sib1-next")
+         nest-ok
+         grown-ok)))
+
+;; Verify bytes-span-eq at every length 0..20 for exact match, single-byte mismatch, and bounds.
+(def- check-span-eq-lens ((hay str) (k i64)) -> bool
+  (if (fx> k 20) t
+    (let* ((pat (sub hay 3 (fx+ 3 k)))
+           (bad-first (if (fx> k 0) (cat "!" (sub pat 1 k)) pat))
+           (bad-last (if (fx> k 0) (cat (sub pat 0 (fx- k 1)) "!") pat)))
+      (and (bytes-span-eq hay 3 pat)
+           (or (fx= k 0) (not (bytes-span-eq hay 3 bad-first)))
+           (or (fx= k 0) (not (bytes-span-eq hay 3 bad-last)))
+           (not (bytes-span-eq hay -1 pat))
+           (not (bytes-span-eq hay (fx+ (len hay) 1) pat))
+           (check-span-eq-lens hay (fx+ k 1))))))
+
+;; Verify bytes-find-byte-in and bytes-find-json-special across short (< 16), 16B, and > 32B spans.
+(def- check-bounded-scanners () -> bool
+  (let ((s "0123456789abcdef0123456789abcdef:end\"tail"))
+    (and (fx= (bytes-find-byte-in s 0 10 53) 5)
+         (fx= (bytes-find-byte-in s 0 10 58) -1)
+         (fx= (bytes-find-byte-in s 0 16 102) 15)
+         (fx= (bytes-find-byte-in s 10 35 58) 32)
+         (fx= (bytes-find-byte-in s 0 41 34) 36)
+         (fx= (bytes-find-byte-in s 5 5 53) -1)
+         (fx= (bytes-find-byte-in s -5 999 58) 32)
+         (fx= (bytes-find-json-special s 0 10) 10)
+         (fx= (bytes-find-json-special s 30 40) 36)
+         (fx= (bytes-find-json-special s 0 41) 36)
+         (fx= (bytes-find-json-special s 36 36) 36)
+         (fx= (bytes-find-json-special "ab\ncd" 0 5) 2)
+         (fx= (bytes-find-json-special "ab\\cd" 0 5) 2))))
+
+;; Verify caught error payloads on invalid dynamic inputs.
+(def- dynamic ((x any)) -> any x)
+
+;; Exercise dynamic type and bounds errors through xa-try.
+(def- check-errors () -> bool !try
+  (let ((e1 (xa-try (lambda () (strbuf-push-byte! (dynamic "bad") 65))))
+        (e2 (xa-try (lambda () (strbuf-push-byte! (strbuf-new 8) (dynamic "x")))))
+        (e3 (xa-try (lambda () (bytes-find-byte-in (dynamic 123) 0 1 65))))
+        (e4 (xa-try (lambda () (bytes-find-byte-in "abc" 0 1 (dynamic "x"))))))
+    (and (equal e1 (vec 'err "strbuf: expected builder, got string\n"))
+         (equal e2 (vec 'err "Expected integer\n"))
+         (equal e3 (vec 'err "Expected string\n"))
+         (equal e4 (vec 'err "Index out of bounds\n")))))
+
+;; Run all inline strbuf and short-span scanner parity tests.
+(def main () -> str !try
+  (if (and (check-to-str-lens 0)
+           (check-oldgen-fbip)
+           (check-push-spans "abcdefghijklmnopqrstuvwxyz0123456789" 0)
+           (check-push-i64)
+           (check-shared-immut)
+           (check-arena-safety)
+           (check-span-eq-lens "xyzthatch_agent_0123456789abcdef" 0)
+           (check-bounded-scanners)
+           (check-errors))
+    "ALL_TESTS_PASSED"
+    (error "strbuf_fast_test failed")))

@@ -1,0 +1,1030 @@
+;;; bench/dw/bench_tpch_sf1.aln -- Held-out TPC-H SF1 (6M lineitem / 1.5M orders / 150K customer)
+;;; and ClickBench-style Web-Analytics (2M hits) benchmark suite (T=1 & T=8, bit-exact parity vs
+;;; DuckDB 2.0.1, Polars 2.2.0, and Apache DataFusion 55.0.0).
+
+(import dw.schema)
+(import dw.column)
+(import dw.exec_agg)
+
+;; Exact 32-bit stateless mixer matching bench_tpch_rivals.py bit-for-bit.
+(def- mix32 ((idx i64) (seed i64)) -> i64
+  (let* ((a (fxand (fx+ (fx* (fx+ idx seed) 1664525) 1013904223) 4294967295))
+         (b (fxxor a (fxshr a 16)))
+         (c (fxand (fx+ (fx* b 2246822519) 1) 4294967295)))
+    (fxxor c (fxshr c 13))))
+
+(struct TpchCustomer
+  (nrows i64)
+  (custkey i64-vec)
+  (mktseg i32-vec)
+  (nation i32-vec))
+
+(struct TpchOrders
+  (nrows i64)
+  (orderkey i64-vec)
+  (custkey i64-vec)
+  (orderdate i32-vec)
+  (shipprio i32-vec)
+  (orderprio i32-vec)
+  (totalprice f64-vec))
+
+(struct TpchLineitem
+  (nrows i64)
+  (orderkey i64-vec)
+  (qty f64-vec)
+  (extprice f64-vec)
+  (disc f64-vec)
+  (tax f64-vec)
+  (returnflag i32-vec)
+  (linestatus i32-vec)
+  (shipdate i32-vec)
+  (commitdate i32-vec)
+  (receiptdate i32-vec)
+  (shipmode i32-vec))
+
+(struct CbHits
+  (nrows i64)
+  (uid i64-vec)
+  (region i32-vec)
+  (adv i32-vec)
+  (val f64-vec)
+  (url-offs i64-vec)
+  (url-bytes str))
+
+;; Generate customer table (150,000 rows).
+(def- gen-cust-loop ((i i64) (n i64) (ck !i64-vec) (ms !i32-vec) (nt !i32-vec)) -> TpchCustomer
+  (if (fx>= i n)
+    (make-tpchcustomer n ck ms nt)
+    (let* ((r (mix32 i 101))
+           ((ck1 !i64-vec) (i64-vec-set ck i i))
+           ((ms1 !i32-vec) (i32-vec-set ms i (fxmod r 5)))
+           ((nt1 !i32-vec) (i32-vec-set nt i (fxmod (fxshr r 8) 25))))
+      (gen-cust-loop (fx+ i 1) n ck1 ms1 nt1))))
+
+;; Generate orders table (1,500,000 rows).
+(def- gen-ord-loop ((i i64) (n i64) (ok !i64-vec) (ck !i64-vec) (od !i32-vec)
+                    (sp !i32-vec) (op !i32-vec) (tp !f64-vec)) -> TpchOrders
+  (if (fx>= i n)
+    (make-tpchorders n ok ck od sp op tp)
+    (let* ((r1 (mix32 i 202))
+           (r2 (mix32 i 303))
+           ((ok1 !i64-vec) (i64-vec-set ok i i))
+           ((ck1 !i64-vec) (i64-vec-set ck i (fxmod r1 150000)))
+           ((od1 !i32-vec) (i32-vec-set od i (fxmod r2 2406)))
+           ((sp1 !i32-vec) (i32-vec-set sp i (fxmod (fxshr r2 16) 5)))
+           ((op1 !i32-vec) (i32-vec-set op i (fxmod (fxshr r1 20) 5)))
+           ((tp1 !f64-vec) (f64-vec-set tp i (f64* (f64+ (f64 (fxmod r1 300000)) 1000.0) 0.5))))
+      (gen-ord-loop (fx+ i 1) n ok1 ck1 od1 sp1 op1 tp1))))
+
+;; Generate lineitem table (6,000,000 rows) in 2 halves.
+(def- gen-line-a ((i i64) (n i64) (ok !i64-vec) (qty !f64-vec) (ep !f64-vec)
+                  (dc !f64-vec) (tx !f64-vec)) -> (tuple i64-vec f64-vec f64-vec f64-vec f64-vec)
+  (if (fx>= i n)
+    (vec ok qty ep dc tx)
+    (let* ((r1 (mix32 i 404))
+           (r2 (mix32 i 505))
+           (qv (f64 (fx+ (fxmod r1 50) 1)))
+           (epv (f64* (f64* qv (f64 (fx+ (fxmod (fxshr r1 8) 1000) 901))) 0.25))
+           ((ok1 !i64-vec) (i64-vec-set ok i (fxshr i 2)))
+           ((qty1 !f64-vec) (f64-vec-set qty i qv))
+           ((ep1 !f64-vec) (f64-vec-set ep i epv))
+           ((dc1 !f64-vec) (f64-vec-set dc i (f64* (f64 (fxmod r2 11)) 0.01)))
+           ((tx1 !f64-vec) (f64-vec-set tx i (f64* (f64 (fxmod (fxshr r2 8) 9)) 0.01))))
+      (gen-line-a (fx+ i 1) n ok1 qty1 ep1 dc1 tx1))))
+
+(def- gen-line-b ((i i64) (n i64) (ord-dt i32-vec) (rf !i32-vec) (ls !i32-vec)
+                  (sd !i32-vec) (cd !i32-vec) (rd !i32-vec) (sm !i32-vec))
+                  -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+  (if (fx>= i n)
+    (vec rf ls sd cd rd sm)
+    (let* ((r2 (mix32 i 505))
+           (r3 (mix32 i 606))
+           (odt (i32-vec-ref ord-dt (fxshr i 2)))
+           (sdv (fx+ (fx+ odt 1) (fxmod r3 121)))
+           (cdv (fx+ (fx+ odt 30) (fxmod (fxshr r3 8) 61)))
+           (rdv (fx+ (fx+ sdv 1) (fxmod (fxshr r3 16) 30)))
+           (le (fx<= sdv 1260))
+           ((rf1 !i32-vec) (i32-vec-set rf i (if le (fxand (fxshr r2 16) 1) 2)))
+           ((ls1 !i32-vec) (i32-vec-set ls i (if le 0 1)))
+           ((sd1 !i32-vec) (i32-vec-set sd i sdv))
+           ((cd1 !i32-vec) (i32-vec-set cd i cdv))
+           ((rd1 !i32-vec) (i32-vec-set rd i rdv))
+           ((sm1 !i32-vec) (i32-vec-set sm i (fxmod (fxshr r2 20) 7))))
+      (gen-line-b (fx+ i 1) n ord-dt rf1 ls1 sd1 cd1 rd1 sm1))))
+
+;; Build 4,096 URL templates matching bench_tpch_rivals.py.
+(def- build-url-pool ((i i64) (acc (pvec str))) -> (pvec str)
+  (if (fx>= i 4096)
+    acc
+    (build-url-pool (fx+ i 1)
+                    (pvec-push acc (if (fx< i 614)
+                                     (cat "https://shop.example/checkout/item_" (str i))
+                                     (cat "https://news.example/article/post_" (str i)))))))
+
+;; Generate ClickBench hits numeric cols + raw DwStrView URL column (2,000,000 rows).
+(def- gen-hits-loop ((i i64) (n i64) (pool (pvec str)) (uid !i64-vec) (reg !i32-vec)
+                     (adv !i32-vec) (val !f64-vec) (offs !i64-vec) (cur-off i64) (sb !strbuf)) -> CbHits
+  (if (fx>= i n)
+    (let (((o1 !i64-vec) (i64-vec-set offs n cur-off)))
+      (make-cbhits n uid reg adv val o1 (strbuf-to-str sb)))
+    (let* ((r1 (mix32 i 707))
+           (r2 (mix32 i 808))
+           (u (fx+ (fx* (fxmod r1 200000) 1000003) 17))
+           (s (pvec-ref pool (fxmod (fxshr r2 16) 4096)))
+           (slen (len s))
+           ((uid1 !i64-vec) (i64-vec-set uid i u))
+           ((reg1 !i32-vec) (i32-vec-set reg i (fxmod r2 1000)))
+           ((adv1 !i32-vec) (i32-vec-set adv i (fxmod (fxshr r2 12) 16)))
+           ((val1 !f64-vec) (f64-vec-set val i (f64* (f64 (fxmod (fxshr r1 12) 10000)) 0.125)))
+           ((o1 !i64-vec) (i64-vec-set offs i cur-off))
+           ((sb1 !strbuf) (strbuf-push-str! sb s)))
+      (gen-hits-loop (fx+ i 1) n pool uid1 reg1 adv1 val1 o1 (fx+ cur-off slen) sb1))))
+
+;; Build list of nw shard ranges (lo . hi) covering [0..n).
+(def- shard-ranges ((n i64) (w i64) (nw i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= w nw)
+    (reverse acc)
+    (let ((lo (fx/ (fx* w n) nw))
+          (hi (fx/ (fx* (fx+ w 1) n) nw)))
+      (shard-ranges n (fx+ w 1) nw (cons (cons lo hi) acc)))))
+
+;; 65,536-row native columnar stripe slice (matches AlienDW DwStripe layout -> L2-resident vector ops!).
+(struct TpchLineStripe
+  (nrows i64)
+  (qty f64-vec)
+  (extprice f64-vec)
+  (disc f64-vec)
+  (tax f64-vec)
+  (returnflag i32-vec)
+  (linestatus i32-vec)
+  (shipdate i32-vec))
+
+;; Slice 6M lineitem columns into native 16,384-row L1/L2-hot stripes (zero nursery GC thrash!).
+(def- build-li-stripes ((li TpchLineitem) (i i64) (n i64) (acc (pvec TpchLineStripe))) -> (pvec TpchLineStripe)
+  (if (fx>= i n)
+    acc
+    (let* ((e (if (fx< (fx+ i 16384) n) (fx+ i 16384) n))
+           (k (fx- e i))
+           (st (make-tpchlinestripe k
+                 (bytes-to-f64-vec (bytes-from-tvec (tpchlineitem-qty li) i k) 0 k)
+                 (bytes-to-f64-vec (bytes-from-tvec (tpchlineitem-extprice li) i k) 0 k)
+                 (bytes-to-f64-vec (bytes-from-tvec (tpchlineitem-disc li) i k) 0 k)
+                 (bytes-to-f64-vec (bytes-from-tvec (tpchlineitem-tax li) i k) 0 k)
+                 (bytes-to-i32-vec (bytes-from-tvec (tpchlineitem-returnflag li) i k) 0 k)
+                 (bytes-to-i32-vec (bytes-from-tvec (tpchlineitem-linestatus li) i k) 0 k)
+                 (bytes-to-i32-vec (bytes-from-tvec (tpchlineitem-shipdate li) i k) 0 k))))
+      (build-li-stripes li e n (pvec-push acc st)))))
+
+;; ============================================================================
+;; 1. TPC-H Q1: Vectorized i32-vec-pack-cond + i32-vec-hist + AVX2 mul/axpy +
+;;    f64-vec-scatter-add directly over 16,384-row L2-resident stripes!
+;; ============================================================================
+
+(struct Q1State
+  (cnt i64-vec)
+  (sq f64-vec)
+  (se f64-vec)
+  (sd f64-vec)
+  (sc f64-vec))
+
+(def- q1-add-i64-7 ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64)) -> i64-vec
+  (if (fx>= i 7) dst (q1-add-i64-7 (i64-vec-set dst i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1))))
+
+(def- q1-add-f64-7 ((dst !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 7) dst (q1-add-f64-7 (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1))))
+
+;; Process stripes [si..hi) using i32-vec-pack-cond + AVX2 mul/axpy + i32-vec-hist + f64-vec-scatter-add!
+(def- tpch-q1-stripes ((sts (pvec TpchLineStripe)) (si i64) (hi i64)
+                       (cnt i64-vec) (sq f64-vec) (se f64-vec) (sd f64-vec) (sc f64-vec)) -> Q1State
+  (if (fx>= si hi)
+    (make-q1state cnt sq se sd sc)
+    (let* ((st (pvec-ref sts si))
+           (n (tpchlinestripe-nrows st))
+           (gv (i32-vec-pack-cond (tpchlinestripe-returnflag st) (tpchlinestripe-linestatus st)
+                                  1 (tpchlinestripe-shipdate st) -2147483648 2436 6))
+           (ep (tpchlinestripe-extprice st))
+           (c1 (i32-vec-hist gv 0 n 7))
+           (p1 (f64-vec-scatter-add2 gv (tpchlinestripe-qty st) ep 0 n 7))
+           (dp (f64-vec-mul-add1 ep (tpchlinestripe-disc st) -1.0))
+           (cg (f64-vec-mul-add1 dp (tpchlinestripe-tax st) 1.0))
+           (p2 (f64-vec-scatter-add2 gv dp cg 0 n 7)))
+      (tpch-q1-stripes sts (fx+ si 1) hi
+                       (q1-add-i64-7 (i64-vec-make 7 0) cnt c1 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sq (car p1) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) se (cdr p1) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sd (car p2) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sc (cdr p2) 0)))))
+
+(def- tpch-q1-slice ((sts (pvec TpchLineStripe)) (lo i64) (hi i64)) -> Q1State
+  (tpch-q1-stripes sts lo hi (i64-vec-make 7 0)
+                   (dw.schema/dw-make-f64-vec-mut 7 0.0) (dw.schema/dw-make-f64-vec-mut 7 0.0)
+                   (dw.schema/dw-make-f64-vec-mut 7 0.0) (dw.schema/dw-make-f64-vec-mut 7 0.0)))
+
+(def- merge-q1-list ((xs (list Q1State)) (acc Q1State)) -> Q1State
+  (if (null xs)
+    acc
+    (let ((b (car xs)))
+      (merge-q1-list (cdr xs)
+                     (make-q1state
+                       (q1-add-i64-7 (i64-vec-make 7 0) (q1state-cnt acc) (q1state-cnt b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sq acc) (q1state-sq b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-se acc) (q1state-se b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sd acc) (q1state-sd b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sc acc) (q1state-sc b) 0))))))
+
+(def- tpch-q1-t1 ((sts (pvec TpchLineStripe))) -> Q1State
+  (tpch-q1-slice sts 0 (pvec-len sts)))
+
+(def- tpch-q1-t8 ((sts (pvec TpchLineStripe))) -> Q1State (!actors)
+  (let ((ps (pmap (lambda ((rg (pair i64 i64))) (tpch-q1-slice sts (car rg) (cdr rg)))
+                  (shard-ranges (pvec-len sts) 0 8 nil))))
+    (merge-q1-list (cdr ps) (car ps))))
+
+(def- q1-chk ((st Q1State) (g i64) (ng i64) (cnt i64) (sd f64) (sc f64)) -> str
+  (if (fx>= g 6)
+    (cat (str ng) "," (str cnt) "," (str sd) "," (str sc))
+    (let ((c (i64-vec-ref (q1state-cnt st) g)))
+      (q1-chk st (fx+ g 1) (if (fx> c 0) (fx+ ng 1) ng) (fx+ cnt c)
+              (f64+ sd (f64-vec-ref (q1state-sd st) g))
+              (f64+ sc (f64-vec-ref (q1state-sc st) g))))))
+
+;; ============================================================================
+;; 2. TPC-H Q6: 3-stage branchless SelectionVector pipeline!
+;;    (i32-vec-filter-range -> f64-vec-filter-sel -> f64-vec-filter-sel -> branchless sum!)
+;; ============================================================================
+
+;; Tight branch-free sum of ep[sel[j]] * dc[sel[j]] over ONLY the ~1.9% final matching rows!
+(def- q6-sum-sel ((dc f64-vec) (ep f64-vec) (sel i32-vec) (j i64) (k i64) (acc f64)) -> f64
+  (if (fx>= j k)
+    acc
+    (let ((r (i32-vec-ref sel j)))
+      (q6-sum-sel dc ep sel (fx+ j 1) k (f64+ acc (f64* (f64-vec-ref ep r) (f64-vec-ref dc r)))))))
+
+;; L1-hot 65,536-row (8 KiB bitmask!) composable AVX2 bitmask Q6 pipeline (ZERO DRAM bitmask traffic!):
+(def- tpch-q6-range ((sd i32-vec) (qty f64-vec) (dc f64-vec) (ep f64-vec) (i i64) (hi i64) (acc f64)) -> f64
+  (if (fx>= i hi)
+    acc
+    (let* ((e (if (fx< (fx+ i 65536) hi) (fx+ i 65536) hi))
+           (m1 (i32-vec-mask-range sd i e 731 1095))
+           (m2 (f64-vec-mask-filter dc m1 i 0 0.049999 0.070001))
+           (m3 (f64-vec-mask-filter qty m2 i 1 0.0 24.0)))
+      (tpch-q6-range sd qty dc ep e hi (f64+ acc (f64-vec-mask-dot ep dc m3 i))))))
+
+(def- tpch-q6-t1 ((li TpchLineitem)) -> f64
+  (tpch-q6-range (tpchlineitem-shipdate li) (tpchlineitem-qty li)
+                 (tpchlineitem-disc li) (tpchlineitem-extprice li) 0 (tpchlineitem-nrows li) 0.0))
+
+(def- sum-f64-list ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64-list (cdr xs) (f64+ acc (car xs)))))
+
+(def- tpch-q6-t8 ((li TpchLineitem)) -> f64 (!actors)
+  (let ((sd (tpchlineitem-shipdate li))
+        (qty (tpchlineitem-qty li))
+        (dc (tpchlineitem-disc li))
+        (ep (tpchlineitem-extprice li)))
+    (sum-f64-list (pmap (lambda ((rg (pair i64 i64))) (tpch-q6-range sd qty dc ep (car rg) (cdr rg) 0.0))
+                        (shard-ranges (tpchlineitem-nrows li) 0 8 nil))
+                  0.0)))
+
+;; ============================================================================
+;; 3. TPC-H Q3: Native i32-vec-filter-range + L2-resident partitions!
+;; ============================================================================
+
+(def- q3-build-cust ((ms i32-vec) (i i64) (n i64) (mask !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    mask
+    (let (((m1 !u8-vec) (if (fx= (i32-vec-ref ms i) 0) (u8-vec-set mask i 1) mask)))
+      (q3-build-cust ms (fx+ i 1) n m1))))
+
+(def- q3-apply-ord-sel ((ck i64-vec) (od i32-vec) (cmask u8-vec) (sel i32-vec) (j i64) (k i64)
+                        (olo i64) (oslot !i32-vec) (okeys !i64-vec) (odts !i32-vec) (cnt i64))
+                        -> (tuple i32-vec i64-vec i32-vec i64)
+  (if (fx>= j k)
+    (vec oslot okeys odts cnt)
+    (let ((o (i32-vec-ref sel j)))
+      (if (fx= (u8-vec-ref cmask (i64-vec-ref ck o)) 1)
+        (let* (((os1 !i32-vec) (i32-vec-set oslot (fx- o olo) cnt))
+               ((ok1 !i64-vec) (i64-vec-set okeys cnt o))
+               ((od1 !i32-vec) (i32-vec-set odts cnt (i32-vec-ref od o))))
+          (q3-apply-ord-sel ck od cmask sel (fx+ j 1) k olo os1 ok1 od1 (fx+ cnt 1)))
+        (q3-apply-ord-sel ck od cmask sel (fx+ j 1) k olo oslot okeys odts cnt)))))
+
+(def- q3-probe-sel ((lok i64-vec) (ep f64-vec) (dc f64-vec) (sd i32-vec) (oslot i32-vec)
+                    (olo i64) (e i64) (hi i64) (sel i32-vec) (j i64) (k i64) (rev !f64-vec)) -> f64-vec
+  (if (fx>= j k)
+    (q3-probe-chunked lok ep dc sd oslot olo e hi rev)
+    (let* ((r (i32-vec-ref sel j))
+           (slot (i32-vec-ref oslot (fx- (i64-vec-ref lok r) olo))))
+      (if (fx>= slot 0)
+        (let* ((rv (f64* (f64-vec-ref ep r) (f64- 1.0 (f64-vec-ref dc r))))
+               ((rv1 !f64-vec) (f64-vec-set rev slot (f64+ (f64-vec-ref rev slot) rv))))
+          (q3-probe-sel lok ep dc sd oslot olo e hi sel (fx+ j 1) k rv1))
+        (q3-probe-sel lok ep dc sd oslot olo e hi sel (fx+ j 1) k rev)))))
+
+(def- q3-probe-chunked ((lok i64-vec) (ep f64-vec) (dc f64-vec) (sd i32-vec) (oslot i32-vec)
+                        (olo i64) (i i64) (hi i64) (rev !f64-vec)) -> f64-vec
+  (if (fx>= i hi)
+    rev
+    (let* ((e (if (fx< (fx+ i 4096) hi) (fx+ i 4096) hi))
+           (sel (i32-vec-filter-range sd i e 1170 2147483647))
+           (k (i32-vec-len sel)))
+      (if (fx> k 0)
+        (q3-probe-sel lok ep dc sd oslot olo e hi sel 0 k rev)
+        (q3-probe-chunked lok ep dc sd oslot olo e hi rev)))))
+
+(def- q3-better-p ((ra f64) (da i64) (ka i64) (rb f64) (db i64) (kb i64)) -> bool
+  (cond ((f64> ra rb) t) ((f64< ra rb) nil) ((fx< da db) t) ((fx> da db) nil) (t (fx< ka kb))))
+
+(def- q3-take-n ((xs (list (tuple f64 i64 i64))) (n i64)) -> (list (tuple f64 i64 i64))
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (q3-take-n (cdr xs) (fx- n 1)))))
+
+(def- q3-insert-top10 ((r f64) (d i64) (k i64) (xs (list (tuple f64 i64 i64))) (rem i64)) -> (list (tuple f64 i64 i64))
+  (cond
+    ((fx<= rem 0) nil)
+    ((null xs) (list (vec r d k)))
+    ((q3-better-p r d k (vec-ref (car xs) 0) (vec-ref (car xs) 1) (vec-ref (car xs) 2))
+     (cons (vec r d k) (q3-take-n xs (fx- rem 1))))
+    (t (cons (car xs) (q3-insert-top10 r d k (cdr xs) (fx- rem 1))))))
+
+(def- q3-scan-top10 ((rev f64-vec) (odts i32-vec) (okeys i64-vec) (i i64) (n i64)
+                     (top (list (tuple f64 i64 i64))) (n-top i64) (min-r f64)) -> (list (tuple f64 i64 i64))
+  (if (fx>= i n)
+    top
+    (let ((r (f64-vec-ref rev i)))
+      (if (and (f64> r 0.0) (or (fx< n-top 10) (not (f64< r min-r))))
+        (let* ((nt (q3-insert-top10 r (i32-vec-ref odts i) (i64-vec-ref okeys i) top 10))
+               (nc (if (fx< n-top 10) (fx+ n-top 1) 10))
+               (nm (if (fx= nc 10) (vec-ref (nth 9 nt) 0) 0.0)))
+          (q3-scan-top10 rev odts okeys (fx+ i 1) n nt nc nm))
+        (q3-scan-top10 rev odts okeys (fx+ i 1) n top n-top min-r)))))
+
+(def- bsearch-lok ((lok i64-vec) (lo i64) (hi i64) (target i64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (fx< (i64-vec-ref lok mid) target)
+        (bsearch-lok lok (fx+ mid 1) hi target)
+        (bsearch-lok lok lo mid target)))))
+
+(def- q3-shard-job ((ord TpchOrders) (li TpchLineitem) (cmask u8-vec) (olo i64) (ohi i64)) -> (list (tuple f64 i64 i64))
+  (let* ((ospan (fx- ohi olo))
+         (osel (i32-vec-filter-range (tpchorders-orderdate ord) olo ohi -2147483648 1168))
+         (ores (q3-apply-ord-sel (tpchorders-custkey ord) (tpchorders-orderdate ord)
+                                 cmask osel 0 (i32-vec-len osel) olo
+                                 (i32-vec-make ospan -1) (i64-vec-make 32768 0) (i32-vec-make 32768 0) 0))
+         (oslot (vec-ref ores 0))
+         (okeys (vec-ref ores 1))
+         (odts (vec-ref ores 2))
+         (cnt (vec-ref ores 3))
+         (lok (tpchlineitem-orderkey li))
+         (nli (tpchlineitem-nrows li))
+         (llo (bsearch-lok lok 0 nli olo))
+         (lhi (bsearch-lok lok llo nli ohi))
+         (rev (q3-probe-chunked lok (tpchlineitem-extprice li) (tpchlineitem-disc li)
+                                (tpchlineitem-shipdate li) oslot olo llo lhi
+                                (dw.schema/dw-make-f64-vec-mut cnt 0.0))))
+    (q3-scan-top10 rev odts okeys 0 cnt nil 0 0.0)))
+
+(def- merge-q3-one ((ys (list (tuple f64 i64 i64))) (acc (list (tuple f64 i64 i64)))) -> (list (tuple f64 i64 i64))
+  (if (null ys)
+    acc
+    (let ((e (car ys)))
+      (merge-q3-one (cdr ys) (q3-insert-top10 (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) acc 10)))))
+
+(def- merge-q3-tops ((xs (list (list (tuple f64 i64 i64)))) (acc (list (tuple f64 i64 i64)))) -> (list (tuple f64 i64 i64))
+  (if (null xs) acc (merge-q3-tops (cdr xs) (merge-q3-one (car xs) acc))))
+
+(def- q3-t1-shards ((ord TpchOrders) (li TpchLineitem) (cmask u8-vec) (rgs (list (pair i64 i64)))
+                    (acc (list (tuple f64 i64 i64)))) -> (list (tuple f64 i64 i64))
+  (if (null rgs)
+    acc
+    (let ((rg (car rgs)))
+      (q3-t1-shards ord li cmask (cdr rgs) (merge-q3-one (q3-shard-job ord li cmask (car rg) (cdr rg)) acc)))))
+
+(def- tpch-q3-t1 ((cu TpchCustomer) (ord TpchOrders) (li TpchLineitem)) -> (list (tuple f64 i64 i64))
+  (let ((cmask (q3-build-cust (tpchcustomer-mktseg cu) 0 (tpchcustomer-nrows cu) (u8-vec-make (tpchcustomer-nrows cu) 0))))
+    (q3-t1-shards ord li cmask (shard-ranges (tpchorders-nrows ord) 0 8 nil) nil)))
+
+(def- tpch-q3-t8 ((cu TpchCustomer) (ord TpchOrders) (li TpchLineitem)) -> (list (tuple f64 i64 i64)) (!actors)
+  (let* ((cmask (q3-build-cust (tpchcustomer-mktseg cu) 0 (tpchcustomer-nrows cu) (u8-vec-make (tpchcustomer-nrows cu) 0)))
+         (parts (pmap (lambda ((rg (pair i64 i64))) (q3-shard-job ord li cmask (car rg) (cdr rg)))
+                      (shard-ranges (tpchorders-nrows ord) 0 8 nil))))
+    (merge-q3-tops parts nil)))
+
+(def- q3-sum-top ((xs (list (tuple f64 i64 i64))) (acc f64)) -> f64
+  (if (null xs) acc (q3-sum-top (cdr xs) (f64+ acc (vec-ref (car xs) 0)))))
+
+(def- q3-chk ((top (list (tuple f64 i64 i64)))) -> str
+  (cat (str (length top)) "," (str (vec-ref (car top) 2)) "," (str (vec-ref (car top) 0)) "," (str (q3-sum-top top 0.0))))
+
+;; ============================================================================
+;; 4. TPC-H Q12: Native i32-vec-filter-range on receiptdate + direct col eval!
+;; ============================================================================
+
+(def- q12-eval-sel ((sm i32-vec) (cd i32-vec) (rd i32-vec) (sd i32-vec) (ok i64-vec) (op i32-vec)
+                    (sel i32-vec) (j i64) (k i64) (p0 i64) (p1 i64)) -> (pair i64 i64)
+  (if (fx>= j k)
+    (cons p0 p1)
+    (let* ((idx (i32-vec-ref sel j))
+           (c (i32-vec-ref cd idx)))
+      (if (and (fx< c (i32-vec-ref rd idx)) (fx< (i32-vec-ref sd idx) c))
+        (let ((inc (if (fx<= (i32-vec-ref op (i64-vec-ref ok idx)) 1) 1073741824 1)))
+          (if (fx= (i32-vec-ref sm idx) 0)
+            (q12-eval-sel sm cd rd sd ok op sel (fx+ j 1) k (fx+ p0 inc) p1)
+            (q12-eval-sel sm cd rd sd ok op sel (fx+ j 1) k p0 (fx+ p1 inc))))
+        (q12-eval-sel sm cd rd sd ok op sel (fx+ j 1) k p0 p1)))))
+
+;; AVX2 24,576-row L2-hot filter: receiptdate [731..1095] (~3,680 <= 4096 rows -> 1-pass stack shipmode filter) -> eval!
+(def- tpch-q12-range ((li TpchLineitem) (op i32-vec) (rd i32-vec) (i i64) (hi i64) (p0 i64) (p1 i64)) -> (pair i64 i64)
+  (if (fx>= i hi)
+    (cons p0 p1)
+    (let* ((e (if (fx< (fx+ i 24576) hi) (fx+ i 24576) hi))
+           (s1 (i32-vec-filter-range rd i e 731 1095))
+           (sm (tpchlineitem-shipmode li))
+           (s2 (if (fx> (i32-vec-len s1) 0) (i32-vec-filter-sel sm s1 0 1) s1))
+           (k (i32-vec-len s2)))
+      (if (fx> k 0)
+        (let ((np (q12-eval-sel sm (tpchlineitem-commitdate li)
+                                rd (tpchlineitem-shipdate li) (tpchlineitem-orderkey li)
+                                op s2 0 k p0 p1)))
+          (tpch-q12-range li op rd e hi (car np) (cdr np)))
+        (tpch-q12-range li op rd e hi p0 p1)))))
+
+(def- unpack-q12 ((pr (pair i64 i64))) -> (tuple i64 i64 i64 i64)
+  (let ((p0 (car pr)) (p1 (cdr pr)))
+    (vec (fxshr p0 30) (fxand p0 1073741823) (fxshr p1 30) (fxand p1 1073741823))))
+
+(def- tpch-q12-t1 ((ord TpchOrders) (li TpchLineitem)) -> (tuple i64 i64 i64 i64)
+  (unpack-q12 (tpch-q12-range li (tpchorders-orderprio ord)
+                              (tpchlineitem-receiptdate li) 0 (tpchlineitem-nrows li) 0 0)))
+
+(def- fold-q12p ((xs (list (pair i64 i64))) (p0 i64) (p1 i64)) -> (pair i64 i64)
+  (if (null xs) (cons p0 p1) (fold-q12p (cdr xs) (fx+ p0 (car (car xs))) (fx+ p1 (cdr (car xs))))))
+
+(def- tpch-q12-t8 ((ord TpchOrders) (li TpchLineitem)) -> (tuple i64 i64 i64 i64) (!actors)
+  (let ((op (tpchorders-orderprio ord))
+        (rd (tpchlineitem-receiptdate li)))
+    (unpack-q12 (fold-q12p (pmap (lambda ((rg (pair i64 i64)))
+                                   (tpch-q12-range li op rd (car rg) (cdr rg) 0 0))
+                                 (shard-ranges (tpchlineitem-nrows li) 0 8 nil))
+                           0 0))))
+
+;; ============================================================================
+;; 5. TPC-H Q18: SortedStreamAggregate HAVING SUM(qty) > 160 + Join + Top-100
+;; ============================================================================
+
+(def- q18-better-p ((pa f64) (da i64) (ka i64) (pb f64) (db i64) (kb i64)) -> bool
+  (cond ((f64> pa pb) t) ((f64< pa pb) nil) ((fx< da db) t) ((fx> da db) nil) (t (fx< ka kb))))
+
+(def- q18-take ((xs (list (tuple f64 i64 i64 f64))) (n i64)) -> (list (tuple f64 i64 i64 f64))
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (q18-take (cdr xs) (fx- n 1)))))
+
+(def- q18-insert-top100 ((tp f64) (od i64) (ok i64) (sq f64)
+                         (xs (list (tuple f64 i64 i64 f64))) (rem i64)) -> (list (tuple f64 i64 i64 f64))
+  (cond
+    ((fx<= rem 0) nil)
+    ((null xs) (list (vec tp od ok sq)))
+    ((q18-better-p tp od ok (vec-ref (car xs) 0) (vec-ref (car xs) 1) (vec-ref (car xs) 2))
+     (cons (vec tp od ok sq) (q18-take xs (fx- rem 1))))
+    (t (cons (car xs) (q18-insert-top100 tp od ok sq (cdr xs) (fx- rem 1))))))
+
+(def- q18-stream-loop ((lok i64-vec) (qty f64-vec) (i i64) (hi i64) (cur-k i64) (cur-s f64)
+                       (hits (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (fx>= i hi)
+    (if (f64> cur-s 160.0) (cons (cons cur-k cur-s) hits) hits)
+    (let ((k (i64-vec-ref lok i))
+          (q (f64-vec-ref qty i)))
+      (if (fx= k cur-k)
+        (q18-stream-loop lok qty (fx+ i 1) hi cur-k (f64+ cur-s q) hits)
+        (q18-stream-loop lok qty (fx+ i 1) hi k q (if (f64> cur-s 160.0) (cons (cons cur-k cur-s) hits) hits))))))
+
+(def- q18-hits-top100 ((hits (list (pair i64 f64))) (otp f64-vec) (ood i32-vec)
+                       (top (list (tuple f64 i64 i64 f64))) (nt i64) (mp f64)) -> (list (tuple f64 i64 i64 f64))
+  (if (null hits)
+    top
+    (let* ((h (car hits))
+           (ok (car h))
+           (sq (cdr h))
+           (tp (f64-vec-ref otp ok)))
+      (if (or (fx< nt 100) (not (f64< tp mp)))
+        (let* ((ntop (q18-insert-top100 tp (i32-vec-ref ood ok) ok sq top 100))
+               (nc (if (fx< nt 100) (fx+ nt 1) 100))
+               (nm (if (fx= nc 100) (vec-ref (nth 99 ntop) 0) 0.0)))
+          (q18-hits-top100 (cdr hits) otp ood ntop nc nm))
+        (q18-hits-top100 (cdr hits) otp ood top nt mp)))))
+
+(def- tpch-q18-t1 ((ord TpchOrders) (li TpchLineitem)) -> (list (tuple f64 i64 i64 f64))
+  (let* ((lok (tpchlineitem-orderkey li))
+         (qty (tpchlineitem-qty li))
+         (hits (q18-stream-loop lok qty 1 (tpchlineitem-nrows li) (i64-vec-ref lok 0) (f64-vec-ref qty 0) nil)))
+    (q18-hits-top100 hits (tpchorders-totalprice ord) (tpchorders-orderdate ord) nil 0 0.0)))
+
+(def- q18-par-ranges ((lok i64-vec) (n i64) (w i64) (nw i64) (prev i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= w nw)
+    (reverse acc)
+    (let* ((raw-hi (fx/ (fx* (fx+ w 1) n) nw))
+           (hi (if (fx>= (fx+ w 1) nw)
+                 n
+                 (bsearch-lok lok raw-hi n (fx+ (i64-vec-ref lok raw-hi) 1)))))
+      (q18-par-ranges lok n (fx+ w 1) nw hi (cons (cons prev hi) acc)))))
+
+(def- q18-concat-hits ((ps (list (list (pair i64 f64)))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (null ps) acc (q18-concat-hits (cdr ps) (append (car ps) acc))))
+
+(def- tpch-q18-t8 ((ord TpchOrders) (li TpchLineitem)) -> (list (tuple f64 i64 i64 f64)) (!actors)
+  (let* ((lok (tpchlineitem-orderkey li))
+         (qty (tpchlineitem-qty li))
+         (rgs (q18-par-ranges lok (tpchlineitem-nrows li) 0 8 0 nil))
+         (parts (pmap (lambda ((rg (pair i64 i64)))
+                        (let ((lo (car rg)) (hi (cdr rg)))
+                          (if (fx>= lo hi)
+                            nil
+                            (q18-stream-loop lok qty (fx+ lo 1) hi (i64-vec-ref lok lo) (f64-vec-ref qty lo) nil))))
+                      rgs)))
+    (q18-hits-top100 (q18-concat-hits parts nil) (tpchorders-totalprice ord) (tpchorders-orderdate ord) nil 0 0.0)))
+
+(def- q18-sum-qty ((xs (list (tuple f64 i64 i64 f64))) (acc f64)) -> f64
+  (if (null xs) acc (q18-sum-qty (cdr xs) (f64+ acc (vec-ref (car xs) 3)))))
+
+(def- q18-chk ((top (list (tuple f64 i64 i64 f64)))) -> str
+  (cat (str (length top)) "," (str (vec-ref (car top) 2)) "," (str (vec-ref (car top) 0)) "," (str (q18-sum-qty top 0.0))))
+
+;; ============================================================================
+;; 6. CB-Q1: ZERO-BOXING open-addr HT + true 2-phase 8-way radix parallel agg!
+;; ============================================================================
+
+;; Lazy f64-vec-ref inside hit/empty branches -> ZERO f64 heap allocations across all 2,000,000 rows!
+(def- cb1-ht-probe-tc ((uid i64-vec) (val f64-vec) (i i64) (hi i64) (mask i64)
+                       (ks !i64-vec) (ss !f64-vec) (s i64) (k i64)) -> (pair i64-vec f64-vec)
+  (let ((ck (i64-vec-ref ks s)))
+    (cond
+      ((fx= ck k)
+       (cb1-ht-run uid val (fx+ i 1) hi mask ks (f64-vec-set ss s (f64+ (f64-vec-ref ss s) (f64-vec-ref val i)))))
+      ((fx= ck -1)
+       (cb1-ht-run uid val (fx+ i 1) hi mask (i64-vec-set ks s k) (f64-vec-set ss s (f64-vec-ref val i))))
+      (t (cb1-ht-probe-tc uid val i hi mask ks ss (fxand (fx+ s 1) mask) k)))))
+
+(def- cb1-ht-run ((uid i64-vec) (val f64-vec) (i i64) (hi i64) (mask i64)
+                  (ks !i64-vec) (ss !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i hi)
+    (cons ks ss)
+    (let* ((k (i64-vec-ref uid i))
+           (h (dw.schema/dw-fast-hash-i64 k 0))
+           (s0 (fxand (fxshr h 16) mask))
+           (ck0 (i64-vec-ref ks s0)))
+      (cond
+        ((fx= ck0 k)
+         (cb1-ht-run uid val (fx+ i 1) hi mask ks (f64-vec-set ss s0 (f64+ (f64-vec-ref ss s0) (f64-vec-ref val i)))))
+        ((fx= ck0 -1)
+         (cb1-ht-run uid val (fx+ i 1) hi mask (i64-vec-set ks s0 k) (f64-vec-set ss s0 (f64-vec-ref val i))))
+        (t (cb1-ht-probe-tc uid val i hi mask ks ss (fxand (fx+ s0 1) mask) k))))))
+
+(def- cb1-take ((xs (list (pair i64 f64))) (n i64)) -> (list (pair i64 f64))
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (cb1-take (cdr xs) (fx- n 1)))))
+
+(def- cb1-ins ((k i64) (s f64) (xs (list (pair i64 f64))) (rem i64)) -> (list (pair i64 f64))
+  (cond
+    ((fx<= rem 0) nil)
+    ((null xs) (list (cons k s)))
+    ((or (f64> s (cdr (car xs))) (and (f64= s (cdr (car xs))) (fx< k (car (car xs)))))
+     (cons (cons k s) (cb1-take xs (fx- rem 1))))
+    (t (cons (car xs) (cb1-ins k s (cdr xs) (fx- rem 1))))))
+
+(def- cb1-top10 ((ks i64-vec) (ss f64-vec) (i i64) (n i64)
+                 (top (list (pair i64 f64))) (nt i64) (ms f64)) -> (list (pair i64 f64))
+  (if (fx>= i n)
+    top
+    (let ((k (i64-vec-ref ks i)))
+      (if (fx= k -1)
+        (cb1-top10 ks ss (fx+ i 1) n top nt ms)
+        (let ((s (f64-vec-ref ss i)))
+          (if (or (fx< nt 10) (not (f64< s ms)))
+            (let* ((ntop (cb1-ins k s top 10))
+                   (nc (if (fx< nt 10) (fx+ nt 1) 10))
+                   (nm (if (fx= nc 10) (cdr (nth 9 ntop)) 0.0)))
+              (cb1-top10 ks ss (fx+ i 1) n ntop nc nm))
+            (cb1-top10 ks ss (fx+ i 1) n top nt ms)))))))
+
+(struct Cb1Shard
+  (offs i64-vec)
+  (pks i64-vec)
+  (pvs f64-vec))
+
+(def- cb1-prefix-offs ((cnts i64-vec) (p i64) (acc i64) (offs !i64-vec)) -> i64-vec
+  (if (fx>= p 8)
+    (i64-vec-set offs 8 acc)
+    (cb1-prefix-offs cnts (fx+ p 1) (fx+ acc (i64-vec-ref cnts p)) (i64-vec-set offs p acc))))
+
+(def- merge-cb1-one ((ys (list (pair i64 f64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (null ys) acc (merge-cb1-one (cdr ys) (cb1-ins (car (car ys)) (cdr (car ys)) acc 10))))
+
+(def- merge-cb1-tops ((ps (list (list (pair i64 f64)))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (null ps) acc (merge-cb1-tops (cdr ps) (merge-cb1-one (car ps) acc))))
+
+;; Native i64-vec-radix-part8 Phase 1 + L2-resident 65,536-slot NURSERY HT Phase 2!
+(def- cb1-p1-native ((uid i64-vec) (val f64-vec) (lo i64) (hi i64)) -> Cb1Shard
+  (let ((r (i64-vec-radix-part8 uid val lo hi)))
+    (make-cb1shard (car r) (car (cdr r)) (cdr (cdr r)))))
+
+(def- cb1-p2-shards-n ((shards (list Cb1Shard)) (p i64) (ks !i64-vec) (ss !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (null shards)
+    (cons ks ss)
+    (let* ((sh (car shards))
+           (offs (cb1shard-offs sh))
+           (lo (i64-vec-ref offs p))
+           (hi (i64-vec-ref offs (fx+ p 1))))
+      (cb1-p2-run-n (cb1shard-pks sh) (cb1shard-pvs sh) lo hi (cdr shards) p ks ss))))
+
+(def- cb1-p2-probe-n ((pks i64-vec) (pvs f64-vec) (i i64) (hi i64) (rest (list Cb1Shard)) (p i64)
+                      (ks !i64-vec) (ss !f64-vec) (s i64) (k i64)) -> (pair i64-vec f64-vec)
+  (let ((ck (i64-vec-ref ks s)))
+    (cond
+      ((fx= ck k)
+       (cb1-p2-run-n pks pvs (fx+ i 1) hi rest p ks (f64-vec-set ss s (f64+ (f64-vec-ref ss s) (f64-vec-ref pvs i)))))
+      ((fx= ck -1)
+       (cb1-p2-run-n pks pvs (fx+ i 1) hi rest p (i64-vec-set ks s k) (f64-vec-set ss s (f64-vec-ref pvs i))))
+      (t (cb1-p2-probe-n pks pvs i hi rest p ks ss (fxand (fx+ s 1) 65535) k)))))
+
+(def- cb1-p2-run-n ((pks i64-vec) (pvs f64-vec) (i i64) (hi i64) (rest (list Cb1Shard)) (p i64)
+                    (ks !i64-vec) (ss !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i hi)
+    (cb1-p2-shards-n rest p ks ss)
+    (let* ((k (i64-vec-ref pks i))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 k 0) 16) 65535))
+           (ck0 (i64-vec-ref ks s0)))
+      (cond
+        ((fx= ck0 k)
+         (cb1-p2-run-n pks pvs (fx+ i 1) hi rest p ks (f64-vec-set ss s0 (f64+ (f64-vec-ref ss s0) (f64-vec-ref pvs i)))))
+        ((fx= ck0 -1)
+         (cb1-p2-run-n pks pvs (fx+ i 1) hi rest p (i64-vec-set ks s0 k) (f64-vec-set ss s0 (f64-vec-ref pvs i))))
+        (t (cb1-p2-probe-n pks pvs i hi rest p ks ss (fxand (fx+ s0 1) 65535) k))))))
+
+(def- cb1-t1-parts-n ((sh Cb1Shard) (p i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (fx>= p 8)
+    acc
+    (let* ((offs (cb1shard-offs sh))
+           (lo (i64-vec-ref offs p))
+           (hi (i64-vec-ref offs (fx+ p 1)))
+           (pr (cb1-ht-run (cb1shard-pks sh) (cb1shard-pvs sh) lo hi 65535
+                           (i64-vec-make 65536 -1) (dw.schema/dw-make-f64-vec-mut 65536 0.0)))
+           (tp (cb1-top10 (car pr) (cdr pr) 0 65536 nil 0 0.0)))
+      (cb1-t1-parts-n sh (fx+ p 1) (merge-cb1-one tp acc)))))
+
+;; O(N) Top-10 scan over compact (keys . sums) output from i64-vec-hash-sum!
+(def- cb1-top10-dense ((ks i64-vec) (ss f64-vec) (i i64) (n i64)
+                       (top (list (pair i64 f64))) (nt i64) (ms f64)) -> (list (pair i64 f64))
+  (if (fx>= i n)
+    top
+    (let ((s (f64-vec-ref ss i)))
+      (if (or (fx< nt 10) (not (f64< s ms)))
+        (let* ((ntop (cb1-ins (i64-vec-ref ks i) s top 10))
+               (nc (if (fx< nt 10) (fx+ nt 1) 10))
+               (nm (if (fx= nc 10) (cdr (nth 9 ntop)) 0.0)))
+          (cb1-top10-dense ks ss (fx+ i 1) n ntop nc nm))
+        (cb1-top10-dense ks ss (fx+ i 1) n top nt ms)))))
+
+;; T=1 CB_Q1: native dynamic open-addressing i64-vec-hash-sum -> O(N) Top-10 scan!
+(def- cb-q1-t1 ((h CbHits)) -> (list (pair i64 f64))
+  (let* ((pr (i64-vec-hash-sum (cbhits-uid h) (cbhits-val h) 0 (cbhits-nrows h)))
+         (ks (car pr))
+         (ss (cdr pr)))
+    (cb1-top10-dense ks ss 0 (i64-vec-len ks) nil 0 0.0)))
+
+;; Concatenate partition p slices across 8 Cb1Shards into a single contiguous (pks . pvs) for native i64-vec-hash-sum!
+(def- cb1-cat-part-len ((shards (list Cb1Shard)) (p i64) (acc i64)) -> i64
+  (if (null shards)
+    acc
+    (let ((offs (cb1shard-offs (car shards))))
+      (cb1-cat-part-len (cdr shards) p (fx+ acc (fx- (i64-vec-ref offs (fx+ p 1)) (i64-vec-ref offs p)))))))
+
+(def- cb1-cat-part-copy ((shards (list Cb1Shard)) (p i64) (dk (list str)) (dv (list str))) -> (pair str str)
+  (if (null shards)
+    (cons (bytes-concat (reverse dk)) (bytes-concat (reverse dv)))
+    (let* ((sh (car shards))
+           (offs (cb1shard-offs sh))
+           (lo (i64-vec-ref offs p))
+           (cnt (fx- (i64-vec-ref offs (fx+ p 1)) lo)))
+      (cb1-cat-part-copy (cdr shards) p
+                         (cons (bytes-from-tvec (cb1shard-pks sh) lo cnt) dk)
+                         (cons (bytes-from-tvec (cb1shard-pvs sh) lo cnt) dv)))))
+
+;; T=8 CB_Q1: 8-way parallel i64-vec-radix-part8 (~1.6 ms!) + 8 parallel zero-copy L2-resident nursery HTs!
+(def- cb-q1-t8 ((h CbHits)) -> (list (pair i64 f64)) (!actors)
+  (let* ((uid (cbhits-uid h))
+         (val (cbhits-val h))
+         (shards (pmap (lambda ((rg (pair i64 i64))) (cb1-p1-native uid val (car rg) (cdr rg)))
+                       (shard-ranges (cbhits-nrows h) 0 8 nil)))
+         (parts (pmap (lambda ((p i64))
+                        (let ((pr (cb1-p2-shards-n shards p (i64-vec-make 65536 -1)
+                                                   (dw.schema/dw-make-f64-vec-mut 65536 0.0))))
+                          (cb1-top10 (car pr) (cdr pr) 0 65536 nil 0 0.0)))
+                      (list 0 1 2 3 4 5 6 7))))
+    (merge-cb1-tops parts nil)))
+
+;; ============================================================================
+;; 7. CB-Q2: 2M raw DwStrView URLs prefix filter + GROUP BY h_region (1,000 groups)
+;; ============================================================================
+
+(def- cb2-loop ((offs i64-vec) (bs str) (pfx str) (plen i64) (reg i32-vec) (val f64-vec)
+                (i i64) (hi i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i hi)
+    (cons cnts sums)
+    (let* ((s0 (i64-vec-ref offs i))
+           (s1 (i64-vec-ref offs (fx+ i 1))))
+      (if (and (fx>= (fx- s1 s0) plen) (bytes-span-eq bs s0 pfx))
+        (let* ((g (i32-vec-ref reg i))
+               ((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
+               ((s1v !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref val i)))))
+          (cb2-loop offs bs pfx plen reg val (fx+ i 1) hi c1 s1v))
+        (cb2-loop offs bs pfx plen reg val (fx+ i 1) hi cnts sums)))))
+
+(def- cb-q2-t1 ((h CbHits)) -> (pair i64-vec f64-vec)
+  (let ((pfx "https://shop.example/checkout/"))
+    (cb2-loop (cbhits-url-offs h) (cbhits-url-bytes h) pfx (len pfx)
+              (cbhits-region h) (cbhits-val h) 0 (cbhits-nrows h)
+              (i64-vec-make 1000 0) (dw.schema/dw-make-f64-vec-mut 1000 0.0))))
+
+(def- add-i64v ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) dst (add-i64v (i64-vec-set dst i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n)))
+
+(def- add-f64v ((dst !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst (add-f64v (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))
+
+(def- fold-cb2 ((ps (list (pair i64-vec f64-vec))) (gc i64-vec) (gs f64-vec)) -> (pair i64-vec f64-vec)
+  (if (null ps)
+    (cons gc gs)
+    (fold-cb2 (cdr ps)
+              (add-i64v (i64-vec-make 1000 0) gc (car (car ps)) 0 1000)
+              (add-f64v (dw.schema/dw-make-f64-vec-mut 1000 0.0) gs (cdr (car ps)) 0 1000))))
+
+(def- cb-q2-t8 ((h CbHits)) -> (pair i64-vec f64-vec) (!actors)
+  (let* ((pfx "https://shop.example/checkout/")
+         (plen (len pfx))
+         (offs (cbhits-url-offs h))
+         (bs (cbhits-url-bytes h))
+         (reg (cbhits-region h))
+         (val (cbhits-val h))
+         (parts (pmap (lambda ((rg (pair i64 i64)))
+                        (cb2-loop offs bs pfx plen reg val (car rg) (cdr rg)
+                                  (i64-vec-make 1000 0) (dw.schema/dw-make-f64-vec-mut 1000 0.0)))
+                      (shard-ranges (cbhits-nrows h) 0 8 nil))))
+    (fold-cb2 (cdr parts) (car (car parts)) (cdr (car parts)))))
+
+(def- cb2-chk ((pr (pair i64-vec f64-vec)) (i i64) (ng i64) (tc i64) (ts f64)) -> str
+  (if (fx>= i 1000)
+    (cat (str ng) "," (str tc) "," (str ts))
+    (let ((c (i64-vec-ref (car pr) i)))
+      (cb2-chk pr (fx+ i 1) (if (fx> c 0) (fx+ ng 1) ng) (fx+ tc c) (f64+ ts (f64-vec-ref (cdr pr) i))))))
+
+;; ============================================================================
+;; 8. CB-Q3: Branchless SelVec filter + true 2-phase 8-way radix COUNT(DISTINCT)!
+;; ============================================================================
+
+;; Branchless filter for adv < 4 (`(adv - 4) < 0` -> bit 60 == 1!).
+(def- cb3-sel-adv ((adv i32-vec) (i i64) (hi i64) (sel !i32-vec) (k i64)) -> (pair i32-vec i64)
+  (if (fx>= i hi)
+    (cons sel k)
+    (let* ((ok (fxand (fxshr (fx- (i32-vec-ref adv i) 4) 60) 1))
+           ((s1 !i32-vec) (i32-vec-set sel k i)))
+      (cb3-sel-adv adv (fx+ i 1) hi s1 (fx+ k ok)))))
+
+(def- cb3-probe-sel ((uid i64-vec) (sel i32-vec) (j i64) (k i64) (mask i64)
+                     (ks !i64-vec) (dcnt i64) (s i64) (kv i64)) -> (pair i64-vec i64)
+  (let ((ck (i64-vec-ref ks s)))
+    (cond
+      ((fx= ck kv) (cb3-ins-sel uid sel (fx+ j 1) k mask ks dcnt))
+      ((fx= ck -1) (cb3-ins-sel uid sel (fx+ j 1) k mask (i64-vec-set ks s kv) (fx+ dcnt 1)))
+      (t (cb3-probe-sel uid sel j k mask ks dcnt (fxand (fx+ s 1) mask) kv)))))
+
+(def- cb3-ins-sel ((uid i64-vec) (sel i32-vec) (j i64) (k i64) (mask i64)
+                   (ks !i64-vec) (dcnt i64)) -> (pair i64-vec i64)
+  (if (fx>= j k)
+    (cons ks dcnt)
+    (let* ((kv (i64-vec-ref uid (i32-vec-ref sel j)))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) mask))
+           (ck0 (i64-vec-ref ks s0)))
+      (cond
+        ((fx= ck0 kv) (cb3-ins-sel uid sel (fx+ j 1) k mask ks dcnt))
+        ((fx= ck0 -1) (cb3-ins-sel uid sel (fx+ j 1) k mask (i64-vec-set ks s0 kv) (fx+ dcnt 1)))
+        (t (cb3-probe-sel uid sel j k mask ks dcnt (fxand (fx+ s0 1) mask) kv))))))
+
+(def- cb3-t1-chunks ((uid i64-vec) (adv i32-vec) (i i64) (hi i64) (ks !i64-vec) (dcnt i64)) -> i64
+  (if (fx>= i hi)
+    dcnt
+    (let* ((e (if (fx< (fx+ i 4096) hi) (fx+ i 4096) hi))
+           (sel (i32-vec-filter-range adv i e -2147483648 3))
+           (k (i32-vec-len sel)))
+      (if (fx> k 0)
+        (cb3-t1-apply uid adv e hi sel 0 k ks dcnt)
+        (cb3-t1-chunks uid adv e hi ks dcnt)))))
+
+;; Mutual tail call preserving uniqueness of ks across chunks!
+(def- cb3-t1-apply ((uid i64-vec) (adv i32-vec) (e i64) (hi i64) (sel i32-vec) (j i64) (k i64)
+                    (ks !i64-vec) (dcnt i64)) -> i64
+  (if (fx>= j k)
+    (cb3-t1-chunks uid adv e hi ks dcnt)
+    (let* ((kv (i64-vec-ref uid (i32-vec-ref sel j)))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) 524287))
+           (ck0 (i64-vec-ref ks s0)))
+      (cond
+        ((fx= ck0 kv) (cb3-t1-apply uid adv e hi sel (fx+ j 1) k ks dcnt))
+        ((fx= ck0 -1) (cb3-t1-apply uid adv e hi sel (fx+ j 1) k (i64-vec-set ks s0 kv) (fx+ dcnt 1)))
+        (t (cb3-t1-probe uid adv e hi sel j k ks dcnt (fxand (fx+ s0 1) 524287) kv))))))
+
+(def- cb3-t1-probe ((uid i64-vec) (adv i32-vec) (e i64) (hi i64) (sel i32-vec) (j i64) (k i64)
+                    (ks !i64-vec) (dcnt i64) (s i64) (kv i64)) -> i64
+  (let ((ck (i64-vec-ref ks s)))
+    (cond
+      ((fx= ck kv) (cb3-t1-apply uid adv e hi sel (fx+ j 1) k ks dcnt))
+      ((fx= ck -1) (cb3-t1-apply uid adv e hi sel (fx+ j 1) k (i64-vec-set ks s kv) (fx+ dcnt 1)))
+      (t (cb3-t1-probe uid adv e hi sel j k ks dcnt (fxand (fx+ s 1) 524287) kv)))))
+
+;; T=1 CB_Q3: Single-call AVX2 i32-vec-filter-range(adv <= 3) + native i64-vec-count-distinct-sel!
+(def- cb-q3-t1 ((h CbHits)) -> i64
+  (let ((sel (i32-vec-filter-range (cbhits-adv h) 0 (cbhits-nrows h) -2147483648 3)))
+    (i64-vec-count-distinct-sel (cbhits-uid h) sel)))
+
+;; True 2-phase 8-way radix parallel CB_Q3!
+;; Phase 1 (each worker filters ONLY 250K rows -> ~62.5K surviving keys -> scatters into 8 slices!):
+(def- cb3-p1-filter ((uid i64-vec) (adv i32-vec) (i i64) (hi i64)
+                     (tmp !i64-vec) (cnts !i64-vec) (k i64)) -> (tuple i64-vec i64-vec i64)
+  (cond
+    ((fx>= i hi) (vec tmp cnts k))
+    ((fx< (i32-vec-ref adv i) 4)
+     (let* ((kv (i64-vec-ref uid i))
+            (p (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
+            ((t1 !i64-vec) (i64-vec-set tmp k kv))
+            ((c1 !i64-vec) (i64-vec-set cnts p (fx+ (i64-vec-ref cnts p) 1))))
+       (cb3-p1-filter uid adv (fx+ i 1) hi t1 c1 (fx+ k 1))))
+    (t (cb3-p1-filter uid adv (fx+ i 1) hi tmp cnts k))))
+
+(def- cb3-p1-scatter ((tmp i64-vec) (i i64) (n i64) (cur !i64-vec) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n)
+    out
+    (let* ((kv (i64-vec-ref tmp i))
+           (p (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
+           (pos (i64-vec-ref cur p))
+           ((c1 !i64-vec) (i64-vec-set cur p (fx+ pos 1)))
+           ((o1 !i64-vec) (i64-vec-set out pos kv)))
+      (cb3-p1-scatter tmp (fx+ i 1) n c1 o1))))
+
+(def- cb3-copy-cur ((offs i64-vec) (p i64) (cur !i64-vec) (tmp i64-vec) (n i64)) -> (pair i64-vec i64-vec)
+  (if (fx>= p 8)
+    (cons offs (cb3-p1-scatter tmp 0 n cur (i64-vec-make n 0)))
+    (cb3-copy-cur offs (fx+ p 1) (i64-vec-set cur p (i64-vec-ref offs p)) tmp n)))
+
+(def- cb3-p1-worker ((uid i64-vec) (adv i32-vec) (lo i64) (hi i64)) -> (pair i64-vec i64-vec)
+  (let* ((fres (cb3-p1-filter uid adv lo hi (i64-vec-make (fx- hi lo) 0) (i64-vec-make 8 0) 0))
+         (tmp (vec-ref fres 0))
+         (cnts (vec-ref fres 1))
+         (n (vec-ref fres 2))
+         (offs (cb1-prefix-offs cnts 0 0 (i64-vec-make 9 0))))
+    (cb3-copy-cur offs 0 (i64-vec-make 8 0) tmp n)))
+
+;; Phase 2: worker p deduplicates partition p (~62.5K keys -> ~23K distinct) in L2-resident 65,536-slot set!
+(def- cb3-p2-shards ((shards (list (pair i64-vec i64-vec))) (p i64) (ks !i64-vec) (dcnt i64)) -> i64
+  (if (null shards)
+    dcnt
+    (let* ((sh (car shards))
+           (offs (car sh))
+           (lo (i64-vec-ref offs p))
+           (hi (i64-vec-ref offs (fx+ p 1))))
+      (cb3-p2-run (cdr sh) lo hi (cdr shards) p ks dcnt))))
+
+(def- cb3-p2-probe ((pks i64-vec) (i i64) (hi i64) (rest (list (pair i64-vec i64-vec))) (p i64)
+                    (ks !i64-vec) (dcnt i64) (s i64) (kv i64)) -> i64
+  (let ((ck (i64-vec-ref ks s)))
+    (cond
+      ((fx= ck kv) (cb3-p2-run pks (fx+ i 1) hi rest p ks dcnt))
+      ((fx= ck -1) (cb3-p2-run pks (fx+ i 1) hi rest p (i64-vec-set ks s kv) (fx+ dcnt 1)))
+      (t (cb3-p2-probe pks i hi rest p ks dcnt (fxand (fx+ s 1) 65535) kv)))))
+
+(def- cb3-p2-run ((pks i64-vec) (i i64) (hi i64) (rest (list (pair i64-vec i64-vec))) (p i64)
+                  (ks !i64-vec) (dcnt i64)) -> i64
+  (if (fx>= i hi)
+    (cb3-p2-shards rest p ks dcnt)
+    (let* ((kv (i64-vec-ref pks i))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) 65535))
+           (ck0 (i64-vec-ref ks s0)))
+      (cond
+        ((fx= ck0 kv) (cb3-p2-run pks (fx+ i 1) hi rest p ks dcnt))
+        ((fx= ck0 -1) (cb3-p2-run pks (fx+ i 1) hi rest p (i64-vec-set ks s0 kv) (fx+ dcnt 1)))
+        (t (cb3-p2-probe pks i hi rest p ks dcnt (fxand (fx+ s0 1) 65535) kv))))))
+
+(def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
+
+(def- cb-q3-t8 ((h CbHits)) -> i64 (!actors)
+  (let* ((uid (cbhits-uid h))
+         (adv (cbhits-adv h))
+         (shards (pmap (lambda ((rg (pair i64 i64))) (cb3-p1-worker uid adv (car rg) (cdr rg)))
+                       (shard-ranges (cbhits-nrows h) 0 8 nil))))
+    (sum-i64-list (pmap (lambda ((p i64)) (cb3-p2-shards shards p (i64-vec-make 65536 -1) 0))
+                        (list 0 1 2 3 4 5 6 7))
+                  0)))
+
+;; ============================================================================
+;; Timing harness
+;; ============================================================================
+
+(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins-i64 x (cdr xs))))))
+
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (ins-i64 (car xs) (sort-i64 (cdr xs)))))
+
+(def- run-one ((id i64) (cu TpchCustomer) (ord TpchOrders) (li TpchLineitem)
+               (sts (pvec TpchLineStripe)) (hits CbHits)) -> i64 (!actors)
+  (case id
+    (0 (let ((_ (tpch-q1-t1 sts))) 0))
+    (1 (let ((_ (tpch-q1-t8 sts))) 0))
+    (2 (let ((_ (tpch-q6-t1 li))) 0))
+    (3 (let ((_ (tpch-q6-t8 li))) 0))
+    (4 (let ((_ (tpch-q3-t1 cu ord li))) 0))
+    (5 (let ((_ (tpch-q3-t8 cu ord li))) 0))
+    (6 (let ((_ (tpch-q12-t1 ord li))) 0))
+    (7 (let ((_ (tpch-q12-t8 ord li))) 0))
+    (8 (let ((_ (tpch-q18-t1 ord li))) 0))
+    (9 (let ((_ (tpch-q18-t8 ord li))) 0))
+    (10 (let ((_ (cb-q1-t1 hits))) 0))
+    (11 (let ((_ (cb-q1-t8 hits))) 0))
+    (12 (let ((_ (cb-q2-t1 hits))) 0))
+    (13 (let ((_ (cb-q2-t8 hits))) 0))
+    (14 (let ((_ (cb-q3-t1 hits))) 0))
+    (t (let ((_ (cb-q3-t8 hits))) 0))))
+
+(def- time-fn ((k i64) (acc (list i64)) (id i64) (cu TpchCustomer) (ord TpchOrders)
+               (li TpchLineitem) (sts (pvec TpchLineStripe)) (hits CbHits)) -> (list i64) (!io !actors)
+  (if (fx<= k 0)
+    acc
+    (let* ((s0 (sys-time-ns))
+           (_ (run-one id cu ord li sts hits))
+           (dt (fx- (sys-time-ns) s0)))
+      (time-fn (fx- k 1) (cons dt acc) id cu ord li sts hits))))
+
+(def- report ((name str) (chk str) (id i64) (cu TpchCustomer) (ord TpchOrders)
+              (li TpchLineitem) (sts (pvec TpchLineStripe)) (hits CbHits)) -> i64 (!io !actors)
+  (let* ((_ (time-fn 2 nil id cu ord li sts hits))
+         (ts (sort-i64 (time-fn 9 nil id cu ord li sts hits)))
+         (p50 (f64/ (f64 (nth 4 ts)) 1000000.0))
+         (p90 (f64/ (f64 (nth 7 ts)) 1000000.0))
+         (_p (print "BENCH| " name " |p50_ms=" p50 "|p90_ms=" p90 "|chk=" chk)))
+    0))
+
+(def main () -> i64 (!io !actors)
+  (let* ((g0 (sys-time-ns))
+         (cu (gen-cust-loop 0 150000 (i64-vec-make 150000 0) (i32-vec-make 150000 0) (i32-vec-make 150000 0)))
+         (ord (gen-ord-loop 0 1500000 (i64-vec-make 1500000 0) (i64-vec-make 1500000 0)
+                            (i32-vec-make 1500000 0) (i32-vec-make 1500000 0) (i32-vec-make 1500000 0)
+                            (dw.schema/dw-make-f64-vec-mut 1500000 0.0)))
+         (la (gen-line-a 0 6000000 (i64-vec-make 6000000 0) (dw.schema/dw-make-f64-vec-mut 6000000 0.0)
+                         (dw.schema/dw-make-f64-vec-mut 6000000 0.0) (dw.schema/dw-make-f64-vec-mut 6000000 0.0)
+                         (dw.schema/dw-make-f64-vec-mut 6000000 0.0)))
+         (lb (gen-line-b 0 6000000 (tpchorders-orderdate ord)
+                         (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0)
+                         (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0)))
+         (li (make-tpchlineitem 6000000 (vec-ref la 0) (vec-ref la 1) (vec-ref la 2) (vec-ref la 3) (vec-ref la 4)
+                                (vec-ref lb 0) (vec-ref lb 1) (vec-ref lb 2) (vec-ref lb 3) (vec-ref lb 4) (vec-ref lb 5)))
+         (sts (build-li-stripes li 0 6000000 (pvec-empty)))
+         (hits (gen-hits-loop 0 2000000 (build-url-pool 0 (pvec-empty))
+                              (i64-vec-make 2000000 0) (i32-vec-make 2000000 0) (i32-vec-make 2000000 0)
+                              (dw.schema/dw-make-f64-vec-mut 2000000 0.0)
+                              (i64-vec-make 2000001 0) 0 (strbuf-new 80000000)))
+         (_g (print "GEN_TPCH_SF1_ALN_MS=" (f64/ (f64 (fx- (sys-time-ns) g0)) 1000000.0)))
+         (q1c1 (q1-chk (tpch-q1-t1 sts) 0 0 0 0.0 0.0))
+         (q1c8 (q1-chk (tpch-q1-t8 sts) 0 0 0 0.0 0.0))
+         (q6c1 (str (tpch-q6-t1 li)))
+         (q6c8 (str (tpch-q6-t8 li)))
+         (q3c1 (q3-chk (tpch-q3-t1 cu ord li)))
+         (q3c8 (q3-chk (tpch-q3-t8 cu ord li)))
+         (r12a (tpch-q12-t1 ord li))
+         (r12b (tpch-q12-t8 ord li))
+         (q12c1 (cat "0:" (str (vec-ref r12a 0)) ":" (str (vec-ref r12a 1)) ",1:" (str (vec-ref r12a 2)) ":" (str (vec-ref r12a 3))))
+         (q12c8 (cat "0:" (str (vec-ref r12b 0)) ":" (str (vec-ref r12b 1)) ",1:" (str (vec-ref r12b 2)) ":" (str (vec-ref r12b 3))))
+         (q18c1 (q18-chk (tpch-q18-t1 ord li)))
+         (q18c8 (q18-chk (tpch-q18-t8 ord li)))
+         (cb1a (cb-q1-t1 hits))
+         (cb1b (cb-q1-t8 hits))
+         (cb1c1 (cat (str (length cb1a)) "," (str (car (car cb1a))) "," (str (cdr (car cb1a)))))
+         (cb1c8 (cat (str (length cb1b)) "," (str (car (car cb1b))) "," (str (cdr (car cb1b)))))
+         (cb2c1 (cb2-chk (cb-q2-t1 hits) 0 0 0 0.0))
+         (cb2c8 (cb2-chk (cb-q2-t8 hits) 0 0 0 0.0))
+         (cb3c1 (str (cb-q3-t1 hits)))
+         (cb3c8 (str (cb-q3-t8 hits)))
+         (_ (report "TPCH_Q1_T1" q1c1 0 cu ord li sts hits))
+         (_ (report "TPCH_Q1_T8" q1c8 1 cu ord li sts hits))
+         (_ (report "TPCH_Q6_T1" q6c1 2 cu ord li sts hits))
+         (_ (report "TPCH_Q6_T8" q6c8 3 cu ord li sts hits))
+         (_ (report "TPCH_Q3_T1" q3c1 4 cu ord li sts hits))
+         (_ (report "TPCH_Q3_T8" q3c8 5 cu ord li sts hits))
+         (_ (report "TPCH_Q12_T1" q12c1 6 cu ord li sts hits))
+         (_ (report "TPCH_Q12_T8" q12c8 7 cu ord li sts hits))
+         (_ (report "TPCH_Q18_T1" q18c1 8 cu ord li sts hits))
+         (_ (report "TPCH_Q18_T8" q18c8 9 cu ord li sts hits))
+         (_ (report "CB_Q1_T1" cb1c1 10 cu ord li sts hits))
+         (_ (report "CB_Q1_T8" cb1c8 11 cu ord li sts hits))
+         (_ (report "CB_Q2_T1" cb2c1 12 cu ord li sts hits))
+         (_ (report "CB_Q2_T8" cb2c8 13 cu ord li sts hits))
+         (_ (report "CB_Q3_T1" cb3c1 14 cu ord li sts hits))
+         (_ (report "CB_Q3_T8" cb3c8 15 cu ord li sts hits)))
+    0))

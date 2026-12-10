@@ -1,0 +1,332 @@
+#!/usr/bin/env alien-run
+;;; Verifies AArch64 NEON + SDOT kernels, Apple Silicon Metal backend guards/MSL
+;;; shaders, and strict zero-warning x86-64 / AArch64 builds for Alien-ML.
+
+(import sh :as sh)
+
+;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
+(def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
+  (let ((res (sh/exec-cmd (cons timer (cons seconds args)) "")))
+    (if (fx= (at res 0) 0)
+      (at res 1)
+      (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
+
+;; Asserts that a required marker substring appears in the given source or output text.
+(def- expect-contains! ((label str) (haystack str) (needle str)) -> bool
+  (if (fx>= (string-find haystack needle 0) 0)
+    t
+    (error (cat "Missing expected marker in " label ": " needle))))
+
+;; Compiles ext/ml/rt_metal_ops.m (ARC, -Werror) into dir and returns the extra Darwin link arguments.
+(def- darwin-metal-link! ((dir str) (cc str) (tag str) (timer str)) -> (list str) (!io !exec)
+  (let ((obj (sh/path-join dir (cat "rt_metal_ops_" tag ".o"))))
+    (checked! timer "120"
+      (list cc "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj))
+    (list obj "-framework" "Metal" "-framework" "Foundation")))
+
+;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL structure driver.
+;; Darwin links the real Metal backend (rt_metal_ops.m), since rt_metal_ops.h has no inline stubs there.
+(def- run-native-driver! ((dir str) (cc str) (timer str) (darwin bool)) -> bool (!io !exec)
+  (let ((exe (sh/path-join dir "m13-neon-parity"))
+        (mtl (if darwin (darwin-metal-link! dir cc "driver" timer) nil)))
+    (checked! timer "60"
+      (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                "-Wall" "-Wextra" "-Werror" "-I."
+                "tests/ml/fixtures/m13_neon_parity_driver.c")
+              mtl (list "-o" exe "-lm")))
+    (let ((out (checked! timer "60" (list exe))))
+      (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
+      (print "[PASS] Native C11 NEON parity + guard-page + MSL source structure check")
+      t)))
+
+;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
+(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
+  (let* ((mtl (darwin-metal-link! dir cc "daemon" timer))
+         (tail (append (list "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
+    (checked! timer "300" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
+    (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
+    (checked! timer "300" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
+                                  (list "-o" (sh/path-join dir "alien_ml_rt_darwin_ubsan"))))
+    (print "[PASS] Darwin cc -std=c11 -fsanitize=undefined -fsanitize-trap=undefined -Werror ext/ml/alien_ml_rt.c")
+    t))
+
+;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
+(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !exec)
+  (let ((exe-nat (sh/path-join dir "alien_ml_rt_native"))
+        (exe-no512 (sh/path-join dir "alien_ml_rt_no512"))
+        (exe-clang (sh/path-join dir "alien_ml_rt_clang"))
+        (obj-mtl (sh/path-join dir "rt_metal_ops_stub.o")))
+    (if (null gcc-bin)
+      (print "[SKIP] x86-64 gcc daemon builds: gcc not found")
+      (let ((gcc (str gcc-bin)))
+        (checked! timer "120"
+          (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm"))
+        (print "[PASS] gcc -O3 -march=native -Werror ext/ml/alien_ml_rt.c")
+        (checked! timer "120"
+          (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm"))
+        (print "[PASS] gcc -O2 -mno-avx512f -Werror ext/ml/alien_ml_rt.c")
+        (checked! timer "60"
+          (list gcc "-x" "c" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+            "-c" "ext/ml/rt_metal_ops.m" "-o" obj-mtl))
+        (print "[PASS] gcc -x c -Werror ext/ml/rt_metal_ops.m (Linux stub guard)")))
+    (if (null clang-bin)
+      (print "[SKIP] x86-64 clang daemon build: clang not found")
+      (let ((clang (str clang-bin)))
+        (checked! timer "120"
+          (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm"))
+        (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
+    t))
+
+;; Validates standalone Apple Silicon Objective-C guards, SIMD/TG checks, and MSL structure.
+(def- verify-metal-sources! () -> bool (!io !fs-ro)
+  (let ((hdr (read-file "ext/ml/rt_metal_ops.h"))
+        (imp (read-file "ext/ml/rt_metal_ops.m")))
+    (expect-contains! "rt_metal_ops.h" hdr "#include <metal_stdlib>")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemv_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemv_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_q8_0_gemv(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_q4_g32_gemv(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rmsnorm_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rope_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_softmax_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "threadgroup float ssum[256];")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_causal_sdpa_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_swiglu_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_add_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_embed_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_cast_f32_to_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_cast_f16_to_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_copy_strided_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f32_sg(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16_sg(")
+    (expect-contains! "rt_metal_ops.h" hdr "#ifndef ALIEN_NO_SIMDGROUP_MATRIX")
+    (expect-contains! "rt_metal_ops.h" hdr "#define RT_METAL_KERNEL_COUNT 18")
+    (expect-contains! "rt_metal_ops.m" imp "#ifdef __APPLE__")
+    (expect-contains! "rt_metal_ops.m" imp "__has_feature(objc_arc)")
+    (expect-contains! "rt_metal_ops.m" imp "threadExecutionWidth != 32u")
+    (expect-contains! "rt_metal_ops.m" imp "maxTotalThreadsPerThreadgroup < need_tg")
+    (expect-contains! "rt_metal_ops.m" imp "ALIEN_NO_SIMDGROUP_MATRIX")
+    (expect-contains! "rt_metal_ops.m" imp "MTLGPUFamilyApple7")
+    (expect-contains! "rt_metal_ops.m" imp "active_handles")
+    (expect-contains! "rt_metal_ops.m" imp "rt_metal_pool_trim")
+    (print "[PASS] Metal header, ARC/MRC/SIMD guards, simdgroup_matrix fallback, and MSL source structure check (18 kernels)")
+    t))
+
+;; Returns true when uname -s reports a Darwin (macOS) host.
+(def- darwin-host? ((timer str)) -> bool (!fs-ro !exec)
+  (let* ((uname-bin (sh/which "uname"))
+         (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
+    (fx>= (string-find os "Darwin" 0) 0)))
+
+;; Statically audits the full Metal driver for all 18 kernel paths plus skip, bench, MSL-dump and handle markers.
+(def- audit-metal-full-driver! () -> bool (!io !fs-ro)
+  (let ((src (read-file "tests/ml/fixtures/m13_metal_full_driver.m"))
+        (lbl "m13_metal_full_driver.m"))
+    (expect-contains! lbl src "rt_metal_gemm_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemm_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemv_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemv_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_q8_0_gemv(g_ctx")
+    (expect-contains! lbl src "rt_metal_q4_g32_gemv(g_ctx")
+    (expect-contains! lbl src "rt_metal_rmsnorm_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_rope_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_softmax_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_causal_sdpa_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_swiglu_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_add_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_embed_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_cast_f32_to_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_cast_f16_to_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_copy_strided_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_rope_ex_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_sdpa_strided_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_set_simdgroup(g_ctx")
+    (expect-contains! lbl src "rt_metal_pool_trim(g_ctx)")
+    (expect-contains! lbl src "rt_metal_active_handles(g_ctx)")
+    (expect-contains! lbl src "METAL_SKIP_NO_DEVICE")
+    (expect-contains! lbl src "\"--bench\"")
+    (expect-contains! lbl src "\"--dump-msl\"")
+    (expect-contains! lbl src "M13_METAL_FULL_DRIVER_PASSED")
+    (print "[PASS] Static audit: m13_metal_full_driver.m covers all 18 Metal kernels (simdgroup on/off) + pool/handle/bench/MSL dump")
+    t))
+
+;; Dumps the embedded MSL through the driver and checks it names the scalar, decode and simdgroup kernels.
+(def- dump-and-check-msl! ((exe str) (path str) (timer str)) -> bool (!io !fs-ro !exec)
+  (expect-contains! "MSL dump" (checked! timer "30" (list exe "--dump-msl" path)) "MSL_DUMPED")
+  (let ((msl (read-file path)))
+    (expect-contains! "MSL dump" msl "kernel void alien_gemm_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_causal_sdpa_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_swiglu_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_embed_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_gemm_f16_sg(")
+    (expect-contains! "MSL dump" msl "threadgroup float ssum[256];")
+    t))
+
+;; Builds the full Metal driver as plain C11 on non-Apple hosts, runs its CPU/NEON checks and expects a clean skip.
+(def- run-metal-full-host! ((dir str) (cc str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join dir "m13-metal-full-c")))
+    (checked! timer "120"
+      (list cc "-x" "c" "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+        "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+        "tests/ml/fixtures/m13_metal_full_driver.m" "-o" exe "-lm"))
+    (let ((out (checked! timer "120" (list exe))))
+      (expect-contains! "full Metal driver (host)" out "failures=0")
+      (expect-contains! "full Metal driver (host)" out "METAL_SKIP_NO_DEVICE")
+      (dump-and-check-msl! exe (sh/path-join dir "alien_kernels.metal") timer)
+      (print "[PASS] m13_metal_full_driver.m: cc -x c -std=c11 -Werror build, CPU ref + NEON parity, METAL_SKIP_NO_DEVICE")
+      t)))
+
+;; Compiles one MSL variant with `xcrun -sdk macosx metal -Wall -Wextra -Werror -c`, requiring zero diagnostics.
+(def- xcrun-metal-compile! ((xcrun str) (msl str) (air str) (defs (list str)) (timer str)) -> bool (!io !exec)
+  (let* ((res (sh/exec-cmd (append (list timer "120" xcrun "-sdk" "macosx" "metal" "-Wall" "-Wextra" "-Werror")
+                                   defs (list "-c" msl "-o" air)) ""))
+         (diag (cat (at res 1) (at res 2))))
+    (cond
+      ((not (fx= (at res 0) 0))
+       (error (cat "xcrun metal -c " (format-sexp defs) " failed (rc=" (str (at res 0)) "): " diag)))
+      ((or (fx>= (string-find diag "warning" 0) 0) (fx>= (string-find diag "error" 0) 0))
+       (error (cat "xcrun metal -c emitted diagnostics: " diag)))
+      (t t))))
+
+;; Compiles the dumped MSL (with and without the simdgroup_matrix section) under xcrun metal -Werror.
+(def- verify-msl-xcrun! ((dir str) (exe str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((xcrun (sh/which "xcrun")))
+    (if (null xcrun)
+      (print "[SKIP] xcrun metal MSL compile: xcrun not found")
+      (let ((probe (sh/exec-cmd (list timer "30" (str xcrun) "-sdk" "macosx" "-f" "metal") "")))
+        (if (not (fx= (at probe 0) 0))
+          (print "[SKIP] xcrun metal MSL compile: metal toolchain not installed")
+          (let* ((msl (sh/path-join dir "alien_kernels.metal"))
+                 (_d (dump-and-check-msl! exe msl timer)))
+            (xcrun-metal-compile! (str xcrun) msl (sh/path-join dir "alien_kernels.air") nil timer)
+            (xcrun-metal-compile! (str xcrun) msl (sh/path-join dir "alien_kernels_nosg.air")
+                                  (list "-DALIEN_NO_SIMDGROUP_MATRIX=1") timer)
+            (print "[PASS] xcrun -sdk macosx metal -Wall -Wextra -Werror -c: 18 MSL kernels (+ no-simdgroup fallback), 0 diagnostics")))))
+    t))
+
+;; Builds and runs the full 18-kernel live Metal driver (ARC, -Werror) with --bench, then the xcrun MSL compile.
+(def- verify-metal-full-live! ((dir str) (clang str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join dir "m13-metal-full")))
+    (checked! timer "180"
+      (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
+        "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+        "tests/ml/fixtures/m13_metal_full_driver.m" "ext/ml/rt_metal_ops.m"
+        "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe))
+    (let ((out (checked! timer "600" (list exe "--bench"))))
+      (print out)
+      (expect-contains! "full Metal driver" out "failures=0")
+      (if (fx>= (string-find out "M13_METAL_FULL_DRIVER_PASSED" 0) 0)
+        (print "[PASS] Live Metal GPU: all 18 kernels vs FP64 reference + NEON, pool/handles, --bench")
+        (expect-contains! "full Metal driver" out "METAL_SKIP_NO_DEVICE")))
+    (verify-msl-xcrun! dir exe timer)))
+
+;; Compiles and executes the live Objective-C Metal GPU probe on macOS hosts, skipping on Linux.
+(def- verify-metal-live! ((dir str) (clang-bin any) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((darwin (darwin-host? timer)))
+    (cond
+      ((not darwin)
+       (print "[SKIP] Live Apple Metal GPU probe: non-Apple host"))
+      ((null clang-bin)
+       (print "[SKIP] Live Apple Metal GPU probe: clang not found"))
+      (t
+       (let ((clang (str clang-bin))
+             (exe (sh/path-join dir "m13-metal-live")))
+         (checked! timer "120"
+           (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
+             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+             "tests/ml/fixtures/m13_neon_parity_driver.c" "ext/ml/rt_metal_ops.m"
+             "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe))
+         (let ((out (checked! timer "60" (list exe))))
+           (expect-contains! "live Metal driver" out "M13_NEON_PARITY_DRIVER_PASSED")
+           (print "[PASS] Live Apple Metal GPU probe (ARC + MSL compile + softmax D=255/256/511)"))
+         (verify-metal-full-live! dir clang timer))))
+    t))
+
+;; Cross-compiles NEON kernels for ARMv8-A and ARMv8.2-A+dotprod and runs under QEMU if present.
+(def- verify-aarch64-cross! ((dir str) (arm-gcc any) (clang-bin any) (qemu any) (timer str)) -> bool (!io !fs !exec)
+  (cond
+    ((not (null arm-gcc))
+     (let ((agcc (str arm-gcc))
+           (exe-v8 (sh/path-join dir "m13-neon-arm8"))
+           (exe-dp (sh/path-join dir "m13-neon-arm82-dp")))
+       (checked! timer "60"
+         (list agcc "-std=c11" "-O3" "-march=armv8-a" "-ffp-contract=off" "-fno-fast-math"
+           "-Wall" "-Wextra" "-Werror" "-I." "-static"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-v8 "-lm"))
+       (print "[PASS] aarch64-linux-gnu-gcc -march=armv8-a -Werror")
+       (checked! timer "60"
+         (list agcc "-std=c11" "-O3" "-march=armv8.2-a+dotprod" "-ffp-contract=off" "-fno-fast-math"
+           "-Wall" "-Wextra" "-Werror" "-I." "-static"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-dp "-lm"))
+       (print "[PASS] aarch64-linux-gnu-gcc -march=armv8.2-a+dotprod -Werror")
+       (if (null qemu)
+         (print "[SKIP] AArch64 NEON parity execution: qemu-aarch64 not found")
+         (let ((q (str qemu)))
+           (expect-contains! "qemu armv8-a" (checked! timer "60" (list q exe-v8)) "M13_NEON_PARITY_DRIVER_PASSED")
+           (expect-contains! "qemu armv8.2-a+dotprod" (checked! timer "60" (list q exe-dp)) "M13_NEON_PARITY_DRIVER_PASSED")
+           (print "[PASS] qemu-aarch64 live execution (armv8-a and armv8.2-a+dotprod)")))))
+    ((not (null clang-bin))
+     (let* ((clang (str clang-bin))
+            (shim-dir (sh/path-join dir "aarch64_shim"))
+            (bits-dir (sh/path-join shim-dir "bits"))
+            (gnu-dir (sh/path-join shim-dir "gnu"))
+            (obj-v8 (sh/path-join dir "m13-neon-arm8.o"))
+            (asm-dp (sh/path-join dir "m13-neon-arm82-dp.s")))
+       (sh/mkdir-p bits-dir)
+       (sh/mkdir-p gnu-dir)
+       (write-file (sh/path-join bits-dir "wordsize.h")
+         "#define __WORDSIZE 64\n#define __WORDSIZE_TIME64_COMPAT32 1\n")
+       (write-file (sh/path-join gnu-dir "stubs-64.h") "/* cross-target header shim */\n")
+       (write-file (sh/path-join gnu-dir "stubs-32.h") "/* cross-target header shim */\n")
+       (checked! timer "60"
+         (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8-a"
+           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+           "-I." (cat "-I" shim-dir) "-c"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" obj-v8))
+       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8-a -Werror")
+       (checked! timer "60"
+         (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8.2-a+dotprod"
+           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+           "-I." (cat "-I" shim-dir) "-S"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" asm-dp))
+       (expect-contains! "aarch64 dotprod asm" (read-file asm-dp) "sdot")
+       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -Werror (sdot emitted)")
+       (print "[SKIP] AArch64 live execution: aarch64-linux-gnu-gcc / qemu-aarch64 not found")))
+    (t
+     (print "[SKIP] AArch64 cross-compile: aarch64-linux-gnu-gcc and clang not found")))
+  t)
+
+;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((cc (sh/which "cc"))
+        (gcc (sh/which "gcc"))
+        (clang (sh/which "clang"))
+        (arm-gcc (sh/which "aarch64-linux-gnu-gcc"))
+        (qemu (sh/which "qemu-aarch64"))
+        (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1))))
+    (verify-metal-sources!)
+    (audit-metal-full-driver!)
+    (cond
+      ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
+      ((null cc) (print "[SKIP] C build and parity checks: cc not found"))
+      (t
+       (sh/with-temp-dir "m13-neon-metal"
+         (lambda ((dir str))
+           (let ((darwin (darwin-host? timer)))
+             (run-native-driver! dir cc timer darwin)
+             (if darwin
+               (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
+               (run-metal-full-host! dir cc timer))
+             (if darwin
+               (verify-daemon-builds-darwin! dir cc timer)
+               (verify-daemon-builds! dir gcc clang timer)))
+           (verify-metal-live! dir clang timer)
+           (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
+       (print "M13_AARCH64_NEON_METAL_PASSED")))
+    0))

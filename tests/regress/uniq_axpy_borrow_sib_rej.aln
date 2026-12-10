@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; U3: `f64-vec-axpy` borrows its `x` argument, so a compound target that consumes (and would update in place)
+;; the same unique vector must be rejected instead of mutating `x` before the axpy reads it.
+(def bad ((x !f64-vec)) -> f64
+  (f64-vec-ref (f64-vec-axpy 2.0 x (f64-vec-set x 0 99.0)) 0))
+
+(def main ()
+  (bad (f64-vec-from-list '(1.0 2.0))))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Storing a str into a packed i64-vec traps identically in every backend; the static rejection of this
+;; program is a --strict-types diagnostic, which the regress harness cannot request.
+(def main () -> i64 !try
+  (let ((r (xa-try (lambda () (put (i64-vec-make 2 0) 0 "nope")))))
+    (if (and (vecp r) (eq (at r 0) (quote ok))) 0 1)))

@@ -1,0 +1,312 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_whisper_serve_test.aln -- Whisper-Large-v3 serving engine test & parity suite
+;;;
+;;; Tests:
+;;;   Section A: pure config JSON parsing & architecture invariants (CPU, no GPU required).
+;;;   Section B: synthetic Whisper end-to-end GPU test (Log-Mel WAV frontend, Conv1D+GELU,
+;;;              Encoder+Cross-KV, Decoder CUDA Graph vs eager parity across B=1, 4, 8).
+;;;   Section C: live real Whisper-Large-v3 checkpoint (--ckpt-dir <dir>) with real audio
+;;;              transcription, Encoder/Decoder parity vs PyTorch 2.17, and verbatim transcript match.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.whisper_serve :as wh)
+
+;; Asserts cond-ok, printing PASS or raising an error on failure.
+(def check! ((name str) (cond-ok bool)) -> bool !io
+  (if cond-ok
+    (let ((_p (print (cat "[PASS] " name)))) t)
+    (error (cat "[FAIL] " name))))
+
+;; Looks up a flag value "--key val" in args, returning defv when absent.
+(def arg-opt ((args (list str)) (flag str) (defv str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) defv)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (arg-opt (cdr args) flag defv))))
+
+;; True when args contains flag.
+(def arg-has ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (arg-has (cdr args) flag))))
+
+;; Encodes a 16-bit little-endian integer as 2 bytes.
+(def u16-le ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+;; Encodes a 32-bit little-endian integer as 4 bytes.
+(def u32-le ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+
+;; Generates ns deterministic PCM16 speech-band formant-modulated audio samples (no silent cliff).
+(def gen-pcm-samples ((i i64) (ns i64) (acc (list str))) -> str
+  (if (fx>= i ns)
+    (bytes-concat (reverse acc))
+    (let* ((p1 (fxmod i 107))
+           (p2 (fxmod i 37))
+           (p3 (fxmod i 19))
+           (t1 (if (fx< p1 53) (fx- p1 26) (fx- 80 p1)))
+           (t2 (if (fx< p2 18) (fx- p2 9) (fx- 27 p2)))
+           (t3 (if (fx< p3 9) (fx- p3 4) (fx- 14 p3)))
+           (env (fx+ 4 (fxmod (fx/ i 800) 8)))
+           (v (fx* env (fx+ (fx* t1 25) (fx+ (fx* t2 45) (fx* t3 30)))))
+           (u (if (fx< v 0) (fx+ v 65536) v)))
+      (gen-pcm-samples (fx+ i 1) ns (cons (u16-le u) acc)))))
+
+;; Writes a minimal 16kHz 16-bit mono PCM WAV file containing a 4-second speech-band signal.
+(def write-test-wav! ((path str)) -> bool (!io !fs)
+  (let* ((sr 16000) (ns 64000) (data-sz (fx* ns 2)) (riff-sz (fx+ 36 data-sz))
+         (hdr (bytes-concat (list
+                "RIFF" (u32-le riff-sz) "WAVE"
+                "fmt " (u32-le 16) (u16-le 1) (u16-le 1) (u32-le sr)
+                (u32-le (fx* sr 2)) (u16-le 2) (u16-le 16)
+                "data" (u32-le data-sz))))
+         (pcm (gen-pcm-samples 0 ns nil)))
+    (write-file path (bytes-concat (list hdr pcm)))
+    t))
+
+;; Section A: pure CPU config parsing and architecture checks.
+(def section-a! () -> bool !io
+  (let* ((c3 (wh/wh-config-large-v3))
+         (js "{\"encoder_layers\":32,\"decoder_layers\":32,\"d_model\":1280,\"encoder_attention_heads\":20,\"encoder_ffn_dim\":5120,\"num_mel_bins\":128,\"max_source_positions\":1500,\"max_target_positions\":448,\"vocab_size\":51866}")
+         (pr (wh/wh-parse-config-json js)))
+    (check! "A1: large-v3 dim=1280 heads=20 hd=64 vocab-pad=51872"
+            (and (fx= (wh/whconfig-dim c3) 1280) (fx= (wh/whconfig-n-heads c3) 20)
+                 (fx= (wh/whconfig-head-dim c3) 64) (fx= (wh/whconfig-vocab-pad c3) 51872)))
+    (check! "A2: parse config.json" (and (eq (car pr) 'ok) (fx= (wh/whconfig-vocab (cdr pr)) 51866)))
+    (check! "A3: reject malformed config.json" (eq (car (wh/wh-parse-config-json "[]")) 'err))
+    t))
+
+;; Compares two integer lists for exact equality.
+(def int-list-eq ((a (list i64)) (b (list i64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (fx= (car a) (car b))) nil)
+    (t (int-list-eq (cdr a) (cdr b)))))
+
+;; Compares two lists of token lists for exact equality.
+(def batch-toks-eq ((a (list (list i64))) (b (list (list i64)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (int-list-eq (car a) (car b))) nil)
+    (t (batch-toks-eq (cdr a) (cdr b)))))
+
+;; Checks that a single batch size matches between eager and CUDA-Graph-captured execution.
+(def check-syn-batch! ((sess rt/RtSession) (m wh/WhModel) (b i64) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((eg-r (wh/wh-engine-new! sess m b 24 nil))
+         (gr-r (wh/wh-engine-new! sess m b 24 t)))
+    (if (or (eq (car eg-r) 'err) (eq (car gr-r) 'err))
+      (error (cat "engine err: " (str eg-r) " / " (str gr-r)))
+      (let* ((eg (cdr eg-r)) (gr (cdr gr-r))
+             (_f1 (wh/wh-call! sess (cat "WHISPER_RANDN_F16 " (str (wh/whengine-mel eg)) " 777 0.0 0.3")))
+             (_f2 (wh/wh-call! sess (cat "COPY_INTO " (str (wh/whengine-mel eg)) " " (str (wh/whengine-mel gr)))))
+             (pfx (list 1 2 3 4))
+             (t-eg (wh/wh-transcribe! sess eg pfx 10 255))
+             (t-gr (wh/wh-transcribe! sess gr pfx 10 255))
+             (ok (and (fx> (wh/whengine-enc-gid gr) 0) (fx> (wh/whengine-dec-gid gr) 0)
+                      (batch-toks-eq t-eg t-gr))))
+        (wh/wh-engine-free! sess eg)
+        (wh/wh-engine-free! sess gr)
+        (check! label ok)))))
+
+;; Verifies all log-mel values are finite and within Whisper's normalized [-2.0, 2.0] range.
+(def check-mel-range ((v f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (at v i)))
+      (if (and (not (f64< x -2.0)) (not (f64> x 2.0)))
+        (check-mel-range v (fx+ i 1) n)
+        nil))))
+
+;; Section B: synthetic GPU tests (Log-Mel WAV frontend + B=1,4,8 eager vs graph parity).
+(def section-b! ((sess rt/RtSession) (tmp-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((wav-p (sh/path-join tmp-dir "tone_16k.wav"))
+         (_w (write-test-wav! wav-p))
+         (c-full (wh/wh-config-scaled 1 1 128 2 512 128 1500 32 256))
+         (mr0 (wh/wh-make-synthetic-model! sess c-full 11))
+         (m0 (if (eq (car mr0) 'ok) (cdr mr0) (error (str (cdr mr0)))))
+         (er0 (wh/wh-engine-new! sess m0 1 24 t))
+         (e0 (if (eq (car er0) 'ok) (cdr er0) (error (str (cdr er0)))))
+         (_wm (wh/wh-wav-to-mel! sess e0 (list wav-p)))
+         (mel-v (wh/wh-download-f32! sess (wh/whengine-mel e0) (fx* 128 3000) t))
+         (ok-mel (check-mel-range mel-v 0 (len mel-v))))
+    (check! "B1: GPU 128-bin Slaney Log-Mel frontend on 16kHz WAV finite & normalized" ok-mel)
+    (wh/wh-engine-free! sess e0)
+    (wh/wh-model-free! sess m0))
+  (let* ((c-sm (wh/wh-config-scaled 2 2 128 2 512 128 160 32 256))
+         (mr (wh/wh-make-synthetic-model! sess c-sm 42))
+         (m (if (eq (car mr) 'ok) (cdr mr) (error (str (cdr mr))))))
+    (check-syn-batch! sess m 1 "B2: synthetic B=1 (GEMV-M1 + Split-K) eager == CUDA Graph")
+    (check-syn-batch! sess m 4 "B3: synthetic B=4 (GEMV-M4 + Split-K) eager == CUDA Graph")
+    (check-syn-batch! sess m 8 "B4: synthetic B=8 (cuBLASLt + Split-K) eager == CUDA Graph")
+    (wh/wh-model-free! sess m))
+  t)
+
+;; Runs prefix tokens into the decoder leaving logits for step 0 in eng.dec-logits.
+(def feed-pfx-for-dump! ((sess rt/RtSession) (e wh/WhEngine) (pfx (list i64)) (pos i64)) -> bool (!io !fs !net !try)
+  (if (null pfx)
+    t
+    (let* ((b (wh/whengine-batch e))
+           (v (i32-vec-make b (car pfx)))
+           (src (cdr (rt/rt-upload-i32 sess v))))
+      (wh/wh-call! sess (cat "COPY_INTO " (str src) " " (str (wh/whengine-tok e))))
+      (wh/wh-call! sess (cat "FREE " (str src)))
+      (wh/wh-call! sess (cat "WHISPER_POS_SET " (str (wh/whengine-pos-gpu e)) " " (str pos)))
+      (wh/wh-decode-step! sess e t)
+      (feed-pfx-for-dump! sess e (cdr pfx) (fx+ pos 1)))))
+
+;; Saves eng.dec-logits as step s and advances one decode step.
+(def dump-steps-loop! ((sess rt/RtSession) (e wh/WhEngine) (s i64) (n i64) (b i64) (vp i64) (out-dir str))
+  -> bool (!io !fs !net !try)
+  (if (fx>= s n)
+    t
+    (let* ((f32-h (wh/wh-alloc! sess "f32" (fx* b vp)))
+           (_c (wh/wh-call! sess (cat "WHISPER_CAST_F16_TO_F32 " (str (wh/whengine-dec-logits e)) " " (str f32-h) " " (str (fx* b vp)))))
+           (p (sh/path-join out-dir (cat "alien_logits_step" (str s) ".safetensors")))
+           (_sv (st/st-save! sess p (list (list "logits" (list b vp) f32-h))))
+           (_fr (wh/wh-call! sess (cat "FREE " (str f32-h)))))
+      (if (fx< (fx+ s 1) n) (wh/wh-decode-step! sess e t) t)
+      (dump-steps-loop! sess e (fx+ s 1) n b vp out-dir))))
+
+;; Saves step-by-step decoder logits (steps 0..n-1) to safetensors for strict PyTorch parity check.
+(def save-decode-steps! ((sess rt/RtSession) (e wh/WhEngine) (pfx (list i64)) (n-steps i64) (out-dir str))
+  -> bool (!io !fs !net !try)
+  (let* ((c (wh/whmodel-cfg (wh/whengine-model e)))
+         (b (wh/whengine-batch e)) (vp (wh/whconfig-vocab-pad c)))
+    (feed-pfx-for-dump! sess e pfx 0)
+    (dump-steps-loop! sess e 0 n-steps b vp out-dir)))
+
+;; Finds a python interpreter with torch ($PYTHON3 or /tmp/torch_python).
+(def find-python () -> str (!fs-ro !exec)
+  (let ((envp (sh/getenv "PYTHON3")))
+    (cond
+      ((and (stringp envp) (fx> (len envp) 0) (sh/exists-p envp)) envp)
+      ((sh/exists-p "/tmp/torch_python") "/tmp/torch_python")
+      (t ""))))
+
+;; Decodes a batch of token ID lists using pure-Alien Whisper BPE tokenizer.
+(def decode-all ((tok wh/WhTokenizer) (gs (list (list i64)))) -> (list str)
+  (if (null gs) nil (cons (wh/wh-decode-tokens tok (car gs) t) (decode-all tok (cdr gs)))))
+
+;; Prints each clip's decoded transcript and token count.
+(def print-transcripts ((ws (list str)) (ts (list str)) (gs (list (list i64))) (i i64)) -> bool !io
+  (if (null ws)
+    t
+    (let ((_l (print (cat "[ALIEN TRANSCRIPT " (str i) "] " (car ws) ": \"" (car ts) "\" (tokens=" (str (length (car gs))) ")"))))
+      (print-transcripts (cdr ws) (cdr ts) (cdr gs) (fx+ i 1)))))
+
+;; Invokes PyTorch 2.17 reference and checks Mel, Encoder, Decoder Logit, and Verbatim Transcript parity.
+(def run-pt-parity-check! ((py str) (ckpt-dir str) (wavs (list str)) (tmp-dir str)) -> bool (!io !fs !exec)
+  (let* ((ref-dir (sh/path-join tmp-dir "pt_ref"))
+         (cmd (append (list py "bench/ml/bench_whisper_pt.py" "--ckpt-dir" ckpt-dir
+                            "--dtype" "fp16" "--gelu" "none" "--dump-ref" ref-dir "--wav") wavs))
+         (r1 (sh/exec-in-dir "." nil cmd "")))
+    (if (not (fx= (at r1 0) 0))
+      (error (cat "PT ref failed: " (at r1 2)))
+      (let* ((chk-code (cat
+               "import json, struct, numpy as np\n"
+               "from pathlib import Path\n"
+               "def load_st(p):\n"
+               "  with open(p,'rb') as f:\n"
+               "    n=struct.unpack('<Q',f.read(8))[0]; h=json.loads(f.read(n)); k=[x for x in h if x!='__metadata__'][0]\n"
+               "    o0,o1=h[k]['data_offsets']; f.seek(8+n+o0); return np.frombuffer(f.read(o1-o0),np.float32).reshape(h[k]['shape'])\n"
+               "td=Path('" tmp-dir "'); rd=td/'pt_ref'\n"
+               "meta=json.loads((rd/'meta.json').read_text())\n"
+               "am=load_st(td/'alien_mel.safetensors'); pm=np.fromfile(rd/'mel_f32.bin',np.float32).reshape(am.shape)\n"
+               "mel_err=float(np.max(np.abs(am-pm)))\n"
+               "ae=load_st(td/'alien_enc.safetensors'); pe=np.fromfile(rd/'enc_out_f32.bin',np.float32).reshape(ae.shape)\n"
+               "enc_rel=float(np.linalg.norm(ae-pe)/np.linalg.norm(pe))\n"
+               "enc_cos=float(np.dot(ae.ravel(),pe.ravel())/(np.linalg.norm(ae)*np.linalg.norm(pe)))\n"
+               "max_lg=0.0; top1_ok=0; top1_tot=0\n"
+               "for s in range(meta['n_logits_steps']):\n"
+               "  al=load_st(td/f'alien_logits_step{s}.safetensors')[:,:51866]\n"
+               "  pl=np.fromfile(rd/f'logits_step{s}_f32.bin',np.float32).reshape(al.shape)\n"
+               "  max_lg=max(max_lg,float(np.max(np.abs(al-pl))))\n"
+               "  top1_ok+=int(np.sum(al.argmax(-1)==pl.argmax(-1))); top1_tot+=al.shape[0]\n"
+               "atxt=(td/'alien_texts.txt').read_text().splitlines()\n"
+               "ptxt=meta['texts']\n"
+               "verb=(atxt==ptxt)\n"
+               "print(f'MEL_MAX={mel_err:.6e} ENC_REL={enc_rel:.6e} ENC_COS={enc_cos:.8f} LOGIT_MAX={max_lg:.6e} TOP1={top1_ok}/{top1_tot} VERBATIM={verb}')\n"
+               "assert mel_err<=1e-3 and enc_rel<=5e-3 and enc_cos>=0.9999 and max_lg<=2.5e-2 and top1_ok==top1_tot and verb\n"))
+             (r2 (sh/exec-in-dir "." nil (list py "-c" chk-code) "")))
+        (print (s/trim (at r2 1)))
+        (if (not (fx= (at r2 0) 0)) (print (at r2 2)) nil)
+        (check! "C2: Mel + Encoder (rel<=5e-3, cos>=0.9999) + Decoder Top-1 100% + Verbatim Transcript Match vs PyTorch 2.17"
+                (fx= (at r2 0) 0))))))
+
+;; Section C: real Whisper-Large-v3 checkpoint + real audio transcription + PyTorch 2.17 parity.
+(def section-c! ((sess rt/RtSession) (ckpt-dir str) (wavs (list str)) (tmp-dir str))
+  -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((mr (wh/wh-load-dir! sess ckpt-dir))
+         (m (if (eq (car mr) 'ok) (cdr mr) (error (cat "wh-load-dir! failed: " (str (cdr mr))))))
+         (tr (wh/wh-load-tokenizer ckpt-dir))
+         (tok (if (eq (car tr) 'ok) (cdr tr) (error (cat "wh-load-tokenizer failed: " (str (cdr tr))))))
+         (b (length wavs))
+         (er (wh/wh-engine-new! sess m b 64 t))
+         (e (if (eq (car er) 'ok) (cdr er) (error (cat "wh-engine-new! failed: " (str (cdr er))))))
+         (pfx (list 50258 50259 50360 50364)))
+    (print (cat "[INFO] Loaded real Whisper-Large-v3 in " (str (wh/whmodel-load-ms m)) " ms"))
+    (wh/wh-wav-to-mel! sess e wavs)
+    (let* ((gen (wh/wh-transcribe! sess e pfx 48 50257))
+           (texts (decode-all tok gen))
+           (_p (print-transcripts wavs texts gen 0))
+           (mel-f32 (wh/wh-alloc! sess "f32" (fx* b (fx* 128 3000))))
+           (enc-f32 (wh/wh-alloc! sess "f32" (fx* b (fx* 1500 1280))))
+           (_cm (wh/wh-call! sess (cat "WHISPER_CAST_F16_TO_F32 " (str (wh/whengine-mel e)) " " (str mel-f32) " " (str (fx* b (fx* 128 3000))))))
+           (_ce (wh/wh-call! sess (cat "WHISPER_CAST_F16_TO_F32 " (str (wh/whengine-enc-out e)) " " (str enc-f32) " " (str (fx* b (fx* 1500 1280))))))
+           (mel-st (sh/path-join tmp-dir "alien_mel.safetensors"))
+           (enc-st (sh/path-join tmp-dir "alien_enc.safetensors"))
+           (_sm (st/st-save! sess mel-st (list (list "mel" (list b 128 3000) mel-f32))))
+           (_se (st/st-save! sess enc-st (list (list "enc" (list b 1500 1280) enc-f32)))))
+      (wh/wh-call! sess (cat "FREE " (str mel-f32)))
+      (wh/wh-call! sess (cat "FREE " (str enc-f32)))
+      (save-decode-steps! sess e pfx 8 tmp-dir)
+      (write-file (sh/path-join tmp-dir "alien_texts.txt") (string-join texts "\n"))
+      (check! "C1: real Whisper-Large-v3 produced non-empty transcript" (fx> (len (car texts)) 0))
+      (wh/wh-engine-free! sess e)
+      (wh/wh-model-free! sess m)
+      (let ((py (find-python)))
+        (if (fx= (len py) 0)
+          (print "[SKIP] C2 PyTorch 2.17 parity: torch python not found")
+          (run-pt-parity-check! py ckpt-dir wavs tmp-dir)))))
+  t)
+
+;; Main entry point (--ckpt-dir <dir>, --wav <path>, --wav2 <path>, --require-gpu).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (ckpt-dir (arg-opt args "--ckpt-dir" ""))
+         (wav1 (arg-opt args "--wav" ""))
+         (wav2 (arg-opt args "--wav2" ""))
+         (req-gpu (or (arg-has args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (tmp-dir (sh/path-join "/tmp" (cat "wh_test_" (str (fxand (sys-time-ns) 1073741823)))))
+         (_md (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" tmp-dir) "")))
+    (section-a!)
+    (let ((sr (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
+      (if (eq (car sr) 'err)
+        (if req-gpu
+          (error (cat "CUDA daemon required but failed: " (str (cdr sr))))
+          (print (cat "[SKIP] GPU sections: " (str (cdr sr)))))
+        (let ((sess (cdr sr)))
+          (cg/cg-enable-fast-ipc! sess)
+          (section-b! sess tmp-dir)
+          (if (fx> (len ckpt-dir) 0)
+            (let* ((w1 (if (fx> (len wav1) 0) wav1 (sh/path-join tmp-dir "tone_16k.wav")))
+                   (ws (if (fx> (len wav2) 0) (list w1 wav2) (list w1))))
+              (section-c! sess ckpt-dir ws tmp-dir))
+            (print "[SKIP] Section C: pass --ckpt-dir <whisper_large_v3_dir> to run real checkpoint parity"))
+          (rt/rt-stop sess))))
+    (sh/exec-in-dir "/" nil (list "/bin/rm" "-rf" tmp-dir) "")
+    (print "M11_WHISPER_ALL_TESTS_PASSED")
+    0))
+
+;; Script runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

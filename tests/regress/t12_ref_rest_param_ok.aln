@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6 guard: a refined parameter in front of `&rest` keeps the variadic signature intact, so
+;; the desugaring never disturbs the `&rest` marker or the parameters after it.
+(type NonNeg (i64 n (>= n 0)))
+(def tally ((base NonNeg) &rest xs) -> i64 (+ base (len xs)))
+(def main () -> (list i64) (list (tally 1 'a 'b) (tally 0)))

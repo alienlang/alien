@@ -1,0 +1,288 @@
+;;; bench/textfmt/driver.aln -- Alien benchmark driver for yaml, toml, xml, and markdown
+;;; Build with: build/alien -O2 --lib-dir lib --file bench/textfmt/driver.aln --bin /tmp/driver
+;;; Run with:   /tmp/driver [--gc-stats] [--profile] --call bench-run -- WORKLOAD INPUT [VERIFY_OUT]
+
+(import result :as res)
+(import str :as s)
+(import yaml :as yaml)
+(import toml :as toml)
+(import xml :as xml)
+(import markdown :as md)
+
+;; Appends 64 evenly spaced bytes of text plus its decimal length as a fast timed signature.
+(def- text-sample ((text str)) -> str
+  (let* ((n (len text))
+         ((sb !strbuf) (strbuf-new 64))
+         ((sb !strbuf) (text-sample-loop sb text n 0)))
+    (cat (s/bytes-to-hex (strbuf-to-str sb)) ":" (str n))))
+
+;; Samples byte text[floor(k * n / 64)] for k in 0..63.
+(def- text-sample-loop ((sb !strbuf) (text str) (n i64) (k i64)) -> !strbuf
+  (if (or (fx>= k 64) (fx= n 0))
+    sb
+    (text-sample-loop (strbuf-push-byte! sb (byte text (/ (fx* k n) 64))) text n (fx+ k 1))))
+
+;; Escapes s as a canonical double-quoted string with minimal deterministic escapes (\, ", \n, \r, \t).
+(def- push-canon-str ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 92) (push-canon-str (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
+        ((fx= b 34) (push-canon-str (strbuf-push-str! sb "\\\"") s (fx+ i 1) n))
+        ((fx= b 10) (push-canon-str (strbuf-push-str! sb "\\n") s (fx+ i 1) n))
+        ((fx= b 13) (push-canon-str (strbuf-push-str! sb "\\r") s (fx+ i 1) n))
+        ((fx= b 9) (push-canon-str (strbuf-push-str! sb "\\t") s (fx+ i 1) n))
+        (t (push-canon-str (strbuf-push-byte! sb b) s (fx+ i 1) n))))))
+
+;; Appends a canonical quoted string token to sb.
+(def- push-qstr ((sb !strbuf) (s str)) -> !strbuf
+  (let* (((sb !strbuf) (strbuf-push-byte! sb 34))
+         ((sb !strbuf) (push-canon-str sb s 0 (len s))))
+    (strbuf-push-byte! sb 34)))
+
+;; Formats an f64 as exact milli-integer (round(x * 1000)) for cross-language deterministic verification.
+(def- push-f64-milli ((sb !strbuf) (x f64)) -> !strbuf
+  (let* ((scaled (f64* x 1000.0))
+         (adj (if (f64< scaled 0.0) (f64- scaled 0.5) (f64+ scaled 0.5))))
+    (strbuf-push-i64! sb (f64->int adj))))
+
+;; Writes canonical representation of a YAML value tree for full SHA-256 verification.
+(def- dump-yaml ((sb !strbuf) (v yaml/YVal)) -> !strbuf
+  (match v
+    ((yaml/YNull) (strbuf-push-str! sb "N"))
+    ((yaml/YBool b) (strbuf-push-str! sb (if b "T" "F")))
+    ((yaml/YInt n) (strbuf-push-i64! (strbuf-push-byte! sb 73) n))
+    ((yaml/YFloat x) (push-f64-milli (strbuf-push-byte! sb 68) x))
+    ((yaml/YStr st) (push-qstr (strbuf-push-byte! sb 83) st))
+    ((yaml/YSeq items) (strbuf-push-byte! (dump-yaml-seq (strbuf-push-byte! sb 91) items t) 93))
+    ((yaml/YMap kvs) (strbuf-push-byte! (dump-yaml-map (strbuf-push-byte! sb 123) kvs t) 125))))
+
+;; Dumps YAML sequence items separated by commas.
+(def- dump-yaml-seq ((sb !strbuf) (xs (list yaml/YVal)) (first? bool)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* (((sb !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((sb !strbuf) (dump-yaml sb (car xs))))
+      (dump-yaml-seq sb (cdr xs) nil))))
+
+;; Dumps YAML mapping entries in insertion order.
+(def- dump-yaml-map ((sb !strbuf) (kvs (list (pair str yaml/YVal))) (first? bool)) -> !strbuf
+  (if (null kvs)
+    sb
+    (let* ((kv (car kvs))
+           ((sb !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((sb !strbuf) (push-qstr sb (car kv)))
+           ((sb !strbuf) (strbuf-push-byte! sb 58))
+           ((sb !strbuf) (dump-yaml sb (cdr kv))))
+      (dump-yaml-map sb (cdr kvs) nil))))
+
+;; Computes a fast structural digest over a parsed YAML root mapping (count + sampled services).
+(def- yaml-sig ((v yaml/YVal)) -> str
+  (match (yaml/yaml-get-seq v "services")
+    ((res/None) (error "yaml: missing services sequence"))
+    ((res/Some items)
+     (let ((cnt (len items)))
+       (cat "yaml:" (str cnt) ":" (yaml-sample-items items 0 0))))))
+
+;; Summarizes every 32nd service entry's name length and replicas to verify full materialization cheaply.
+(def- yaml-sample-items ((xs (list yaml/YVal)) (idx i64) (acc i64)) -> str
+  (cond
+    ((null xs) (str acc))
+    ((fx= (fxand idx 31) 0)
+     (let* ((it (car xs))
+            (nm (match (yaml/yaml-get-str it "name") ((res/Some st) (len st)) ((res/None) 0)))
+            (rp (match (yaml/yaml-get-int it "replicas") ((res/Some r) r) ((res/None) 0)))
+            (ds (match (yaml/yaml-get-str it "deploy_script") ((res/Some st) (len st)) ((res/None) 0))))
+       (yaml-sample-items (cdr xs) (fx+ idx 1) (fx+ acc (fx+ nm (fx+ rp ds))))))
+    (t (yaml-sample-items (cdr xs) (fx+ idx 1) acc))))
+
+;; Writes canonical representation of a TOML value tree for full SHA-256 verification.
+(def- dump-toml ((sb !strbuf) (v toml/TomlVal)) -> !strbuf
+  (match v
+    ((toml/TStr st) (push-qstr (strbuf-push-byte! sb 83) st))
+    ((toml/TInt ti) (strbuf-push-str! (strbuf-push-byte! sb 73) (toml/toml-int-str ti)))
+    ((toml/TFloat x) (push-f64-milli (strbuf-push-byte! sb 68) x))
+    ((toml/TBool b) (strbuf-push-str! sb (if b "T" "F")))
+    ((toml/TDateTime dt) (push-qstr (strbuf-push-byte! sb 84) (toml/toml-datetime-format dt)))
+    ((toml/TArray xs) (strbuf-push-byte! (dump-toml-arr (strbuf-push-byte! sb 91) xs t) 93))
+    ((toml/TTable kvs) (strbuf-push-byte! (dump-toml-tab (strbuf-push-byte! sb 123) kvs t) 125))))
+
+;; Dumps TOML array items separated by commas.
+(def- dump-toml-arr ((sb !strbuf) (xs (list toml/TomlVal)) (first? bool)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* (((sb !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((sb !strbuf) (dump-toml sb (car xs))))
+      (dump-toml-arr sb (cdr xs) nil))))
+
+;; Dumps TOML table entries in insertion order.
+(def- dump-toml-tab ((sb !strbuf) (kvs (list (pair str toml/TomlVal))) (first? bool)) -> !strbuf
+  (if (null kvs)
+    sb
+    (let* ((kv (car kvs))
+           ((sb !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+           ((sb !strbuf) (push-qstr sb (car kv)))
+           ((sb !strbuf) (strbuf-push-byte! sb 58))
+           ((sb !strbuf) (dump-toml sb (cdr kv))))
+      (dump-toml-tab sb (cdr kvs) nil))))
+
+;; Computes a fast structural digest over a parsed TOML root table.
+(def- toml-sig ((v toml/TomlVal)) -> str
+  (match (toml/toml-get-array v "packages")
+    ((res/None) (error "toml: missing packages array"))
+    ((res/Some items)
+     (cat "toml:" (str (len items)) ":" (toml-sample-items items 0 0)))))
+
+;; Summarizes every 32nd package entry to confirm full materialization cheaply.
+(def- toml-sample-items ((xs (list toml/TomlVal)) (idx i64) (acc i64)) -> str
+  (cond
+    ((null xs) (str acc))
+    ((fx= (fxand idx 31) 0)
+     (let* ((it (car xs))
+            (nm (match (toml/toml-get-str it "name") ((res/Some st) (len st)) ((res/None) 0)))
+            (nt (match (toml/toml-get-str it "notes") ((res/Some st) (len st)) ((res/None) 0)))
+            (mi (match (toml/toml-get-int it "max_items") ((res/Some ti) (toml/tomlint-val ti)) ((res/None) 0))))
+       (toml-sample-items (cdr xs) (fx+ idx 1) (fx+ acc (fx+ nm (fx+ nt (fxmod mi 10000)))))))
+    (t (toml-sample-items (cdr xs) (fx+ idx 1) acc))))
+
+;; Appends expanded XML name {uri}local or local when uri is empty.
+(def- push-xml-name ((sb !strbuf) (nm xml/XmlName)) -> !strbuf
+  (let ((u (xml/xmlname-uri nm))
+        (l (xml/xmlname-local nm)))
+    (if (fx= (len u) 0)
+      (strbuf-push-str! sb l)
+      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 123) u) 125) l))))
+
+;; Dumps namespace-resolved XML attributes in document order.
+(def- dump-xml-attrs ((sb !strbuf) (attrs (list xml/XmlNsAttr))) -> !strbuf
+  (if (null attrs)
+    sb
+    (let* ((a (car attrs))
+           ((sb !strbuf) (strbuf-push-byte! sb 32))
+           ((sb !strbuf) (push-xml-name sb (xml/xmlnsattr-name a)))
+           ((sb !strbuf) (strbuf-push-byte! sb 61))
+           ((sb !strbuf) (push-qstr sb (xml/xmlnsattr-value a))))
+      (dump-xml-attrs sb (cdr attrs)))))
+
+;; Dumps mixed children of an XmlNsElem merging adjacent text/CDATA and ignoring comments/PIs.
+(def- dump-xml-mixed ((sb !strbuf) (raw (list xml/XmlNode)) (kids (list xml/XmlNsElem)) (tbuf !strbuf)) -> !strbuf
+  (if (null raw)
+    (if (fx> (strbuf-len tbuf) 0)
+      (let* (((sb !strbuf) (strbuf-push-str! sb "T:"))
+             ((sb !strbuf) (push-qstr sb (strbuf-to-str tbuf))))
+        (strbuf-push-byte! sb 10))
+      sb)
+    (let* ((nd (car raw))
+           (k (xml/xml-kind nd)))
+      (cond
+        ((or (eq k 'text) (eq k 'cdata))
+         (let ((txt (match (xml/xml-content nd) ((res/Some st) st) ((res/None) ""))))
+           (dump-xml-mixed sb (cdr raw) kids (strbuf-push-str! tbuf txt))))
+        ((eq k 'element)
+         (let* (((sb !strbuf)
+                 (if (fx> (strbuf-len tbuf) 0)
+                   (strbuf-push-byte! (push-qstr (strbuf-push-str! sb "T:") (strbuf-to-str tbuf)) 10)
+                   sb))
+                ((tbuf !strbuf) (strbuf-clear! tbuf))
+                ((sb !strbuf) (dump-xml-elem sb (car kids))))
+           (dump-xml-mixed sb (cdr raw) (cdr kids) tbuf)))
+        (t (dump-xml-mixed sb (cdr raw) kids tbuf))))))
+
+;; Dumps one namespace-resolved XML element tree canonically.
+(def- dump-xml-elem ((sb !strbuf) (el xml/XmlNsElem)) -> !strbuf
+  (let* (((sb !strbuf) (strbuf-push-str! sb "E:"))
+         ((sb !strbuf) (push-xml-name sb (xml/xmlnselem-name el)))
+         ((sb !strbuf) (dump-xml-attrs sb (xml/xmlnselem-attrs el)))
+         ((sb !strbuf) (strbuf-push-byte! sb 10))
+         ((sb !strbuf) (dump-xml-mixed sb (xml/xml-children (xml/xmlnselem-source el))
+                                       (xml/xmlnselem-children el) (strbuf-new 64))))
+    (strbuf-push-str! sb "/E\n")))
+
+;; Computes a fast structural digest over the resolved XML root element.
+(def- xml-sig ((root xml/XmlNsElem)) -> str
+  (let* ((kids (xml/xmlnselem-children root))
+         (cnt (len kids)))
+    (cat "xml:" (str cnt) ":" (xml-sample-kids kids 0 0))))
+
+;; Summarizes every 32nd child element's attribute count and child count cheaply.
+(def- xml-sample-kids ((xs (list xml/XmlNsElem)) (idx i64) (acc i64)) -> str
+  (cond
+    ((null xs) (str acc))
+    ((fx= (fxand idx 31) 0)
+     (let* ((el (car xs))
+            (ac (len (xml/xmlnselem-attrs el)))
+            (cc (len (xml/xmlnselem-children el)))
+            (tl (len (xml/xml-text (xml/xmlnselem-source el)))))
+       (xml-sample-kids (cdr xs) (fx+ idx 1) (fx+ acc (fx+ ac (fx+ cc tl))))))
+    (t (xml-sample-kids (cdr xs) (fx+ idx 1) acc))))
+
+;; Extracts positional CLI arguments after "--" when invoked via --call, else (cdr (sys-argv)).
+(def- cli-args ((xs (list str))) -> (list str)
+  (let ((after (drop-until-ddash xs)))
+    (if (null after) (cdr xs) after)))
+
+;; Returns elements strictly after the first "--" token, or nil if absent.
+(def- drop-until-ddash ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    (t (drop-until-ddash (cdr xs)))))
+
+;; Runs the selected text-format workload, prints "<signature> <op_us>", and optionally writes full canonical verification output.
+(def bench-run () -> i64 (!io !fs-ro !fs)
+  (let ((args (cli-args (sys-argv))))
+    (if (fx< (len args) 2)
+      (progn (print-err "usage: driver --call bench-run -- WORKLOAD INPUT [VERIFY_OUT]") 2)
+      (let* ((work (car args))
+             (input (cadr args))
+             (verify (if (fx>= (len args) 3) (nth 2 args) ""))
+             (src (read-file input))
+             (t0 (sys-time-ns)))
+        (cond
+          ((equal work "yaml")
+           (match (yaml/yaml-parse src)
+             ((res/Err e) (error (cat "yaml parse failed: " e)))
+             ((res/Ok doc)
+              (let* ((t1 (sys-time-ns))
+                     (sig (yaml-sig doc)))
+                (if (fx> (len verify) 0)
+                  (write-file verify (strbuf-to-str (dump-yaml (strbuf-new 2097152) doc)))
+                  nil)
+                (print (cat sig " " (str (/ (fx- t1 t0) 1000))))
+                0))))
+          ((equal work "toml")
+           (match (toml/toml-parse src)
+             ((res/Err e) (error (cat "toml parse failed: " e)))
+             ((res/Ok doc)
+              (let* ((t1 (sys-time-ns))
+                     (sig (toml-sig doc)))
+                (if (fx> (len verify) 0)
+                  (write-file verify (strbuf-to-str (dump-toml (strbuf-new 2097152) doc)))
+                  nil)
+                (print (cat sig " " (str (/ (fx- t1 t0) 1000))))
+                0))))
+          ((equal work "xml")
+           (match (xml/xml-parse src)
+             ((res/Err e) (error (cat "xml parse failed: " e)))
+             ((res/Ok doc)
+              (match (xml/xml-resolve-ns doc)
+                ((res/Err e) (error (cat "xml ns failed: " e)))
+                ((res/Ok root)
+                 (let* ((t1 (sys-time-ns))
+                        (sig (xml-sig root)))
+                   (if (fx> (len verify) 0)
+                     (write-file verify (strbuf-to-str (dump-xml-elem (strbuf-new 2097152) root)))
+                     nil)
+                   (print (cat sig " " (str (/ (fx- t1 t0) 1000))))
+                   0))))))
+          ((equal work "markdown")
+           (match (md/md-to-html src)
+             ((res/Err e) (error (cat "markdown render failed: " e)))
+             ((res/Ok html)
+              (let* ((t1 (sys-time-ns))
+                     (sig (text-sample html)))
+                (if (fx> (len verify) 0) (write-file verify html) nil)
+                (print (cat sig " " (str (/ (fx- t1 t0) 1000))))
+                0))))
+          (t (error (cat "unknown workload: " work))))))))

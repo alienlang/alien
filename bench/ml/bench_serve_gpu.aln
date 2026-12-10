@@ -1,0 +1,912 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_serve_gpu.aln -- Interleaved A100 benchmark of GPU RecSys Serving v3 (lib/ml/serve_gpu.aln)
+;;; against PyTorch CUDA eager and torch.compile (mode="reduce-overhead").
+;;;
+;;; Workloads (identical bundles and requests, written once by bench/ml/bench_serve_gpu_ref_pt.py):
+;;;   DLRM  : 26 tables x {4096, 100000} rows x 64, multi-hot bags (1..7 ids), 13 dense, MLP 512-256-64 /
+;;;           512-256-1, table engines FP32 / BF16 / INT8 at B = 1, 8, 32, 128, 256 and the unaligned
+;;;           B = 5, 19, 77 (served by the 8 / 32 / 128 CUDA Graph buckets with zero-padded rows).
+;;;   HSTU  : 2-layer jagged causal ranker (Dm 128, 2 x 64 heads, item vocab 100000) at (B, S) = (16, 32) and
+;;;           (64, 128), candidate scored as the last token of each sequence.
+;;;   HTTP  : the live ACR server (binary + JSON POST /v1/predict over localhost), p50 / p99 latency and QPS.
+;;; One Alien sample is one engine request: pack the wire body, 2 SHM uploads, one bucketed PLAN_RUN (CUDA Graph
+;;; replay), one SHM download. One PyTorch sample is H2D of pinned pre-parsed request tensors, the forward and the
+;;; D2H of the logits. Rounds alternate Alien / eager / compile in ABBA order; every configuration is first checked for
+;;; NaN-aware parity (max |a - b| / (1 + |b|) <= 1e-5, finite) against PyTorch eager and, when timed, torch.compile,
+;;; TF32 off on both sides. This is an engine-level comparison with different request staging, not end-to-end HTTP.
+;;;
+;;; Run from the repo root on a CUDA host. On a shared host lock the GPU and keep each invocation short (one table
+;;; size / engine / workload per run, reusing generated bundles via --data-dir), always under a hard timeout:
+;;;   flock -o <gpu.lock> timeout -k 10 180 build/alien-run bench/ml/bench_serve_gpu.aln --py <python-with-torch>
+;;;       [--workloads dlrm,hstu,http] [--rows 4096,100000] [--engines fp32,bf16,int8]
+;;;       [--batches 1,8,32,128,256,5,19,77] [--hstu-shapes 16x32,64x128] [--reps 3] [--iters 30]
+;;;       [--http-n 2000] [--data-dir DIR] [--max-seconds 170] [--out results.json] [--parity-only 1]
+;;; (ALIEN_BENCH_PY also selects the interpreter). Without a CUDA device it prints [SKIP] and exits 0.
+;;; The PyTorch worker and the HTTP server run under `timeout` wrappers that lead their own process groups (owned
+;;; from spawn via /proc, hard deadline --max-seconds) and are stopped with wall-clock deadlines (graceful, then group
+;;; SIGTERM / SIGKILL) and reaped on every exit path; load generators run under `timeout` too. The worker also exits
+;;; by itself when this process dies: a POSIX sh supervisor inside each owned group, started before the interpreter,
+;;; tears the group down once its spawning parent is gone (the worker's own watchdog is a second layer), and keeps
+;;; owning the group after the worker exits until no other member remains (a member whose leader thread exited still
+;;; counts while any of its threads lives; the bench side also asks kill -0 -- -pgid whether the group is empty).
+;;; `--cleanup-selftest` checks that teardown without a GPU (fake children that never write a pid file or listen,
+;;; parent death before and after interpreter startup, a worker that exits first on parent death while a
+;;; same-group grandchild lives on, and a same-group helper with an exited leader and a live thread, both with the
+;;; parent alive and after parent death). Timed rounds are ABBA counterbalanced and keep every round's times.
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_gpu :as sg)
+
+;; Unwraps (ok . v) or raises with a label.
+(def- must ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "bench_serve_gpu: " name ": " (format-sexp res)))))
+
+;; Value after key in argv, else dflt.
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond ((or (null argv) (null (cdr argv))) dflt) ((equal (car argv) key) (car (cdr argv))) (t (flag-or (cdr argv) key dflt))))
+
+;; Positive integer flag or raises.
+(def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let ((v (strx/parse-int-strict (flag-or argv key (str dflt)))))
+    (if (or (null v) (fx<= v 0)) (error (cat "bad " key)) v)))
+
+;; Comma list of positive integers (order kept).
+(def- int-list ((s str)) -> (list i64)
+  (int-list-loop (strx/split-char s ",")))
+
+;; Tail-free loop of int-list.
+(def- int-list-loop ((toks (list str))) -> (list i64)
+  (if (null toks)
+    nil
+    (let ((v (strx/parse-int-strict (strx/trim (car toks)))))
+      (if (or (null v) (fx<= v 0)) (error (cat "bad integer list item: " (car toks))) (cons v (int-list-loop (cdr toks)))))))
+
+;; Median of samples.
+(def- med ((xs (list f64))) -> f64
+  (let ((m (strx/median-f64 xs))) (if (null m) 0.0 m)))
+
+;; ---------------------------------------------------------------------------
+;; Owned children: process-group ownership from spawn, wall-clock deadlines
+;; ---------------------------------------------------------------------------
+
+;; Owned child: spawn handle and the pid of its `timeout` wrapper, which leads its own process group (0 if unknown).
+(struct Owned
+  (ph i64)
+  (pid i64))
+
+;; This process's pid (via /proc/self), or 0 when /proc is unavailable.
+(def- self-pid () -> i64 !fs-ro
+  (let* ((rl (sys-readlink "/proc/self"))
+         (v (if (stringp rl) (strx/parse-int-strict rl) nil)))
+    (if (null v) 0 v)))
+
+;; Sleeps ms milliseconds (coreutils sleep; the bench has no ACR scheduler).
+(def- nap! ((ms i64)) -> bool !exec
+  (sh/exec-cmd (list "sleep" (cat "0." (strx/pad-left (str (if (fx> ms 999) 999 ms)) 3 "0"))) "")
+  t)
+
+;; Fields after the command name of a /proc stat file (state ppid pgrp ...), or nil when it is gone.
+(def- stat-at ((path str)) -> (list str) (!fs-ro !try)
+  (let* ((st (sh/read-file-or path ""))
+         (i (strx/last-index-of st ")")))
+    (if (fx> i 0) (strx/split-ws (sub st (fx+ i 1) (len st))) nil)))
+
+;; Fields of /proc/<pid>/stat (the thread-group leader's), or nil when pid is gone.
+(def- stat-fields ((pid i64)) -> (list str) (!fs-ro !try)
+  (stat-at (cat "/proc/" (str pid) "/stat")))
+
+;; True for a dead task state (zombie or dead), including a missing one.
+(def- dead-state-p ((f (list str))) -> bool
+  (or (null f) (equal (car f) "Z") (equal (car f) "X")))
+
+;; True while process pid still runs: its leader is alive, or the leader called pthread_exit (stat Z) while another
+;; thread, which a /proc/<pid> scan does not list, still runs in the same process (and process group).
+(def- proc-live-p ((pid i64) (f (list str))) -> bool (!fs-ro !try)
+  (cond ((null f) nil)
+        ((not (dead-state-p f)) t)
+        (t (let ((dir (cat "/proc/" (str pid) "/task"))) (task-live-p dir (sys-readdir dir))))))
+
+;; True when some task stat under dir (one per thread of the process) has a live state.
+(def- task-live-p ((dir str) (names (list str))) -> bool (!fs-ro !try)
+  (cond ((null names) nil)
+        ((and (not (null (strx/parse-int-strict (car names))))
+              (not (dead-state-p (stat-at (cat dir "/" (car names) "/stat"))))) t)
+        (t (task-live-p dir (cdr names)))))
+
+;; Live pids (proc-live-p) of /proc entries whose stat field k (1 ppid, 2 pgrp) equals v.
+(def- pids-with ((names (list str)) (k i64) (v i64) (acc (list i64))) -> (list i64) (!fs-ro !try)
+  (if (null names)
+    acc
+    (let* ((p (strx/parse-int-strict (car names)))
+           (f (if (null p) nil (stat-fields p))))
+      (pids-with (cdr names) k v
+                 (if (and (fx> (len f) 2) (equal (nth k f) (str v)) (proc-live-p p f)) (cons p acc) acc)))))
+
+;; Live children of this process.
+(def- child-pids () -> (list i64) (!fs-ro !try)
+  (pids-with (sys-readdir "/proc") 1 (self-pid) nil))
+
+;; Live members of process group pgid, counting a process whose exited leader left a live thread (empty once every
+;; member, live threads included, is gone; unreaped zombies do not count).
+(def- group-pids ((pgid i64)) -> (list i64) (!fs-ro !try)
+  (if (fx<= pgid 1) nil (pids-with (sys-readdir "/proc") 2 pgid nil)))
+
+;; Elements of xs absent from ys.
+(def- pids-minus ((xs (list i64)) (ys (list i64))) -> (list i64)
+  (cond ((null xs) nil) ((member-i64 (car xs) ys) (pids-minus (cdr xs) ys)) (t (cons (car xs) (pids-minus (cdr xs) ys)))))
+
+;; True when x is in xs.
+(def- member-i64 ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i64 x (cdr xs)))))
+
+;; Spawns argv under `timeout -k 5 secs` and the parent-death supervisor (supervisor-script): the wrapper starts a
+;; fresh process group and signals all of it at the hard deadline; the supervisor runs inside that group before argv
+;; starts and tears the group down as soon as this process dies. The wrapper pid is read from /proc after the fork.
+(def- spawn-owned! ((argv (list str)) (secs i64)) -> Owned (!fs-ro !exec !try)
+  (let* ((before (child-pids))
+         (ph (proc-spawn (owned-argv (str (self-pid)) secs argv)))
+         (new (pids-minus (child-pids) before)))
+    (make-owned ph (if (fx= (len new) 1) (car new) 0))))
+
+;; Full owned argv: timeout wrapper (own process group, deadline secs), then the supervisor watching parent.
+(def- owned-argv ((parent str) (secs i64) (argv (list str))) -> (list str)
+  (append (list "timeout" "-k" "5" (str secs) "/bin/sh" "-c" (supervisor-script) "sg-supervise" parent) argv))
+
+;; POSIX sh supervisor `sh -c script sg-supervise <bench-pid> argv...`, the direct child of the timeout wrapper P.
+;; It exits 125 without running argv unless P's parent is still the bench, then runs argv in the background and
+;; polls every 200 ms, checking parent loss first: once P has been reparented (the bench died, even before any
+;; interpreter started, or after argv itself exited on parent loss) it signals the whole group G (SIGTERM, then
+;; SIGKILL after 2 s). Ownership never ends with argv: after reaping argv it stays until no live member of G other
+;; than itself and P remains (TERM to the leftovers after 5 polls, KILL after 10; a poll is 200 ms plus a fork-free
+;; /proc scan by left()), so P's deadline and the parent check keep covering grandchildren. A member whose leader is
+;; a zombie still counts while any thread in /proc/<pid>/task lives (th(); a pthread_exit-ed main thread leaves the
+;; process running in G). SIGTERM / SIGINT / SIGHUP from P or the bench's teardown are forwarded to argv while it
+;; runs; the exit status is argv's. `kill -0 -G` cannot replace left(): the supervisor and P are members of G.
+(def- supervisor-script () -> str
+  (cat "B=$1; shift; P=$PPID\n"
+       "st() { l=; read -r l 2>/dev/null < \"/proc/$1/stat\"; l=${l##*) }; echo \"$l\"; }\n"
+       "pp() { set -- $(st \"$1\"); echo \"${2:-0}\"; }\n"
+       "th() { for k in /proc/$1/task/[0-9]*/stat; do l=; read -r l 2>/dev/null < \"$k\"; set -- ${l##*) }\n"
+       "  case \"${1:-Z}\" in Z|X) ;; *) return 0;; esac; done; return 1; }\n"
+       "left() { L=; for f in /proc/[0-9]*/stat; do l=; read -r l 2>/dev/null < \"$f\"; set -- ${l##*) }\n"
+       "  [ \"${3:-}\" = \"$G\" ] || continue; p=${f#/proc/}; p=${p%/stat}\n"
+       "  case \"$p\" in \"$$\"|\"$P\") continue;; esac; case \"$1\" in Z|X) th \"$p\" || continue;; esac\n"
+       "  L=\"$L $p\"; done; }\n"
+       "kg() { trap '' TERM INT HUP; kill -TERM 0 2>/dev/null; sleep 2; kill -KILL 0; exit 137; }\n"
+       "[ \"$(pp $P)\" = \"$B\" ] || exit 125\n"
+       "G=$(set -- $(st $$); echo \"${3:-0}\")\n"
+       "\"$@\" & w=$!; rc=0; t=0\n"
+       "trap '[ -n \"$w\" ] && kill -TERM \"$w\" 2>/dev/null' TERM INT HUP\n"
+       "while :; do\n"
+       "  [ \"$(pp $P)\" = \"$B\" ] || kg\n"
+       "  if [ -n \"$w\" ]; then set -- $(st \"$w\"); case \"${1:-Z}\" in Z|X) wait \"$w\"; rc=$?; w=;; esac; fi\n"
+       "  if [ -z \"$w\" ]; then left; [ -z \"$L\" ] && exit \"$rc\"; t=$((t + 1))\n"
+       "    case $t in 5) kill -TERM $L 2>/dev/null;; 10) kill -KILL $L 2>/dev/null;; esac; fi\n"
+       "  sleep 0.2\n"
+       "done\n"))
+
+;; True when the process group pgid has no member at all, zombies included: kill -0 -- -pgid fails with ESRCH
+;; (any other failure, such as EPERM, is not proof and leaves the decision to the /proc scan).
+(def- group-empty-p ((pgid i64)) -> bool !exec
+  (or (fx<= pgid 1)
+      (let ((r (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "kill" "-0" "--" (cat "-" (str pgid))) "")))
+        (and (not (fx= 0 (at r 0))) (strx/contains (at r 2) "No such process")))))
+
+;; True once the wrapper and every member of its group are gone. The wrapper's own liveness is checked first: right
+;; after the spawn the live wrapper may not have called setpgid yet, so no group pgid exists (kill -0 ESRCH, empty
+;; scan) although nothing has exited. Only then does the group count: empty (kill -0), or its only members left are
+;; zombies with no live thread (such as the wrapper itself before proc-wait reaps it).
+(def- owned-gone-p ((o Owned)) -> bool (!fs-ro !exec !try)
+  (and (not (proc-live-p (owned-pid o) (stat-fields (owned-pid o))))
+       (or (group-empty-p (owned-pid o)) (null (group-pids (owned-pid o))))))
+
+;; Polls until o is gone or the wall-clock deadline (ns) passes; true when gone.
+(def- await-owned! ((o Owned) (deadline i64)) -> bool (!io !fs-ro !exec !try)
+  (cond ((owned-gone-p o) t) ((fx> (sys-time-ns) deadline) nil) (t (progn (nap! 100) (await-owned! o deadline)))))
+
+;; Signals the wrapper's whole process group and the wrapper itself.
+(def- signal-owned! ((o Owned) (sig str)) -> bool !exec
+  (if (fx> (owned-pid o) 1)
+    (progn (sh/exec-cmd (list "kill" sig "--" (cat "-" (str (owned-pid o)))) "")
+           (sh/exec-cmd (list "kill" sig (str (owned-pid o))) "") t)
+    nil))
+
+;; Always-run teardown with wall-clock deadlines: grace-ms for a clean exit, SIGTERM to the group (3 s), SIGKILL
+;; (2 s), then proc-wait, which the timeout wrapper bounds even when its pid was unknown. Returns how it ended.
+(def- terminate-owned! ((o Owned) (grace-ms i64)) -> str (!io !fs-ro !exec !try)
+  (let* ((g1 (await-owned! o (fx+ (sys-time-ns) (fx* grace-ms 1000000))))
+         (_t (if g1 nil (signal-owned! o "-TERM")))
+         (g2 (or g1 (await-owned! o (fx+ (sys-time-ns) 3000000000))))
+         (_k (if g2 nil (signal-owned! o "-KILL")))
+         (g3 (or g2 (await-owned! o (fx+ (sys-time-ns) 2000000000))))
+         (rc (xa-try (lambda () (proc-wait (owned-ph o))))))
+    (cat (cond (g1 "clean exit") (g2 "SIGTERM") (g3 "SIGKILL") (t "SIGKILL, group not confirmed gone"))
+         ", status " (str (at rc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; PyTorch worker client
+;; ---------------------------------------------------------------------------
+
+;; Reference worker connection: owned spawn, socket fd (-1 until connected) and socket path.
+(struct PtW
+  (own Owned)
+  (fd i64)
+  (sock str))
+
+;; Spawns the reference worker through `-c` + runpy (works for plain and wrapped interpreters) as an owned child
+;; with a hard deadline of max-s + 10 s. The worker sends stdout to stderr (an unread pipe can never block it), and
+;; also exits by itself when this process dies, on socket EOF / idle timeout, or after max-s seconds.
+(def- pt-spawn! ((py str) (tmp str) (max-s i64)) -> PtW (!io !fs !fs-ro !exec !try)
+  (let* ((sock (sh/path-join tmp "pt.sock"))
+         (code (cat "import os, runpy, sys; os.dup2(2, 1); "
+                    "sys.argv = ['bench_serve_gpu_ref_pt.py', '--worker', '" sock "', '--parent-pid', '"
+                    (str (self-pid)) "', '--max-seconds', '" (str max-s) "', '--idle-seconds', '120']; "
+                    "runpy.run_path('bench/ml/bench_serve_gpu_ref_pt.py', run_name='__main__')")))
+    (make-ptw (spawn-owned! (list py "-c" code) (fx+ max-s 10)) -1 sock)))
+
+;; Connects to the worker socket (polling every 250 ms until the wall-clock deadline while torch imports) and prints
+;; its HELLO line; fails fast once the owned worker group is gone.
+(def- pt-connect! ((w PtW) (deadline i64)) -> PtW (!io !fs-ro !net !exec !try)
+  (let ((c (xa-try (lambda () (unix-connect (ptw-sock w))))))
+    (cond
+      ((and (eq (at c 0) 'ok) (numberp (at c 1)) (fx>= (at c 1) 0))
+       (let ((w2 (make-ptw (ptw-own w) (at c 1) (ptw-sock w))))
+         (print (cat "  pytorch worker: " (pt-cmd! w2 "HELLO")))
+         w2))
+      ((owned-gone-p (ptw-own w)) (error "PyTorch worker exited before opening its socket"))
+      ((fx> (sys-time-ns) deadline) (error "PyTorch worker did not open its socket before the deadline"))
+      (t (progn (nap! 250) (pt-connect! w deadline))))))
+
+;; Reads one reply, retrying the bounded read a few times (a torch.compile warm-up takes tens of seconds).
+(def- pt-read! ((fd i64) (tries i64)) -> str (!net)
+  (let ((line (unix-read-line-bounded fd 1048576 30000)))
+    (cond ((stringp line) line) ((fx<= tries 0) (error "PyTorch worker reply timed out")) (t (pt-read! fd (fx- tries 1))))))
+
+;; Sends one command line and returns the payload after "OK".
+(def- pt-cmd! ((pt PtW) (cmd str)) -> str (!io !net !try)
+  (let* ((_w (unix-write-bounded (ptw-fd pt) (cat cmd "\n") 30000))
+         (resp (strx/rstrip-nl (pt-read! (ptw-fd pt) 3))))
+    (cond
+      ((equal resp "OK") "")
+      ((strx/starts-with resp "OK ") (sub resp 3 (len resp)))
+      (t (error (cat "PyTorch worker error on [" cmd "]: " resp))))))
+
+;; Microseconds per request of a PyTorch variant over iters requests.
+(def- pt-time! ((pt PtW) (variant str) (iters i64)) -> f64 (!io !net !try)
+  (f64 (strx/trim (pt-cmd! pt (cat "TIME " variant " " (str iters))))))
+
+;; Sends QUIT (best effort) and closes the socket; the worker exits on QUIT or EOF.
+(def- pt-quit! ((pt PtW)) -> bool (!io !net !try)
+  (if (fx>= (ptw-fd pt) 0)
+    (progn (xa-try (lambda () (pt-cmd! pt "QUIT"))) (xa-try (lambda () (unix-close (ptw-fd pt)))) t)
+    nil))
+
+;; Always-run worker teardown (2 s grace, then the owned group gets SIGTERM / SIGKILL and is reaped), so no error
+;; path, including one before the worker wrote anything, can leave it (or its CUDA context) behind.
+(def- pt-reap! ((w PtW)) -> bool (!io !fs-ro !exec !try)
+  (print (cat "  pytorch worker stopped (" (terminate-owned! (ptw-own w) 2000) ")"))
+  t)
+
+;; Last-resort sweep: SIGTERM then SIGKILL every process whose command line names the private temp dir.
+(def- sweep! ((needle str)) -> bool !exec
+  (if (fx= 0 (at (sh/exec-cmd (list "pgrep" "-f" needle) "") 0))
+    (progn (sh/exec-cmd (list "pkill" "-TERM" "-f" needle) "") (nap! 500)
+           (sh/exec-cmd (list "pkill" "-KILL" "-f" needle) "") t)
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Alien engine timing and parity
+;; ---------------------------------------------------------------------------
+
+;; Runs iters engine requests on body (a validated wire body or decoded request); returns (us . eng').
+(def- alien-time! ((eng sg/GpuEngine) (req any) (iters i64)) -> (pair f64 sg/GpuEngine) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (e2 (alien-loop! eng req iters))
+         (t1 (sys-time-ns)))
+    (cons (f64/ (f64/ (f64 (fx- t1 t0)) 1000.0) (f64 iters)) e2)))
+
+;; Tail loop of alien-time!.
+(def- alien-loop! ((eng sg/GpuEngine) (req any) (k i64)) -> sg/GpuEngine (!io !fs !fs-ro !net !try)
+  (if (fx<= k 0) eng (alien-loop! (nth 1 (must "engine run" (sg/sg-run-batch! eng (list req)))) req (fx- k 1))))
+
+;; Decodes raw little-endian f32 bytes.
+(def- f32s ((raw str)) -> (list f64)
+  (rs/unpack-f32-prefix raw (fx/ (len raw) 4)))
+
+;; Max |a - b| / (1 + |b|); 1e30 on a length mismatch, an empty pair or any NaN / infinite value on either side,
+;; so a non-finite output can never pass a parity gate.
+(def- max-rel ((a (list f64)) (b (list f64))) -> f64
+  (if (or (null a) (not (fx= (len a) (len b)))) 1.0e30 (max-rel-at a b 0.0)))
+
+;; Tail loop of max-rel.
+(def- max-rel-at ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (if (null a)
+    m
+    (let* ((d (f64-abs (f64- (car a) (car b)))) (r (f64/ d (f64+ 1.0 (f64-abs (car b))))))
+      (if (and (f64< (f64-abs (car a)) 1.0e300) (f64< (f64-abs (car b)) 1.0e300) (f64< r 1.0e300))
+        (max-rel-at (cdr a) (cdr b) (if (f64> r m) r m))
+        1.0e30))))
+
+;; Absolute value.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Checks the engine output on req (finite, NaN-aware) against the PyTorch eager dump and, when the run is timed
+;; (reps > 0), the torch.compile dump too, so every timed variant is validated; returns eng'.
+(def- parity! ((eng sg/GpuEngine) (pt PtW) (req any) (dir str) (label str) (tol f64) (reps i64)) -> sg/GpuEngine
+  (!io !fs !fs-ro !net !try)
+  (let* ((r (must "engine parity run" (sg/sg-run-batch! eng (list req))))
+         (e1 (variant-err pt (nth 0 r) dir "eager"))
+         (e2 (if (fx> reps 0) (variant-err pt (nth 0 r) dir "compile") 0.0))
+         (ok (and (f64< e1 tol) (f64< e2 tol))))
+    (print (cat "  [" (if ok "PASS" "FAIL") "] parity " label ": max-rel eager " (str e1)
+                (if (fx> reps 0) (cat ", compile " (str e2)) "") " (tol " (str tol) ")"))
+    (if ok (nth 1 r) (error (cat "parity failed: " label)))))
+
+;; NaN-aware max-rel of the Alien outputs against one PyTorch variant's dump.
+(def- variant-err ((pt PtW) (outs (list f64)) (dir str) (variant str)) -> f64 (!io !fs !fs-ro !net !try)
+  (let* ((path (sh/path-join dir (cat "pt_out_" variant ".f32")))
+         (_d (pt-cmd! pt (cat "DUMP " variant " " path))))
+    (max-rel outs (f32s (read-file path)))))
+
+;; Interleaves reps counterbalanced rounds after warm-ups; returns (eng' alien eager compile a-rounds e-rounds
+;; c-rounds) with the medians first and every per-round time kept.
+(def- interleave! ((eng sg/GpuEngine) (pt PtW) (req any) (iters i64) (reps i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((_w1 (pt-time! pt "eager" 5))
+         (_w2 (pt-time! pt "compile" 5))
+         (w (alien-time! eng req 5)))
+    (rounds! (cdr w) pt req iters reps nil nil nil)))
+
+;; Timed rounds of interleave!: ABBA counterbalanced, odd rounds run Alien / eager / compile and even rounds
+;; compile / eager / Alien, so no variant always runs first (or last) in a round.
+(def- rounds! ((eng sg/GpuEngine) (pt PtW) (req any) (iters i64) (k i64) (a (list f64)) (e (list f64))
+               (c (list f64))) -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= k 0)
+    (list eng (med a) (med e) (med c) (reverse a) (reverse e) (reverse c))
+    (let* ((fwd (fx= 1 (fxand k 1)))
+           (rc0 (if fwd 0.0 (pt-time! pt "compile" iters)))
+           (ra0 (if fwd (alien-time! eng req iters) (cons 0.0 eng)))
+           (re (pt-time! pt "eager" iters))
+           (rc (if fwd (pt-time! pt "compile" iters) rc0))
+           (ra (if fwd ra0 (alien-time! eng req iters))))
+      (rounds! (cdr ra) pt req iters (fx- k 1) (cons (car ra) a) (cons re e) (cons rc c)))))
+
+;; Prints one result row (medians of t = interleave! result) and returns it as JSON with every round's times.
+(def- report! ((name str) (bkt i64) (res (list any))) -> str !io
+  (let* ((a (nth 1 res)) (e (nth 2 res)) (c (nth 3 res))
+         (best (if (f64< c e) c e))
+         (sp (if (f64> a 0.0) (f64/ best a) 0.0)))
+    (print (cat "  " (strx/pad-right name 30 " ") " bucket " (strx/pad-left (str bkt) 3 " ") " | alien "
+                (strx/pad-left (strx/fmt-f64-1 a) 8 " ") " us | eager " (strx/pad-left (strx/fmt-f64-1 e) 8 " ")
+                " us | compile " (strx/pad-left (strx/fmt-f64-1 c) 8 " ") " us | best-pytorch/alien "
+                (strx/fmt-f64-2 sp) "x"))
+    (cat "{\"name\":\"" name "\",\"bucket\":" (str bkt) ",\"alien_us\":" (strx/fmt-f64-2 a) ",\"pytorch_eager_us\":"
+         (strx/fmt-f64-2 e) ",\"pytorch_compile_us\":" (strx/fmt-f64-2 c) ",\"speedup_vs_best_pytorch\":" (strx/fmt-f64-2 sp)
+         ",\"order\":\"abba\",\"rounds_us\":{\"alien\":" (fmt-rounds (nth 4 res)) ",\"eager\":" (fmt-rounds (nth 5 res))
+         ",\"compile\":" (fmt-rounds (nth 6 res)) "}}")))
+
+;; JSON array of per-round times.
+(def- fmt-rounds ((xs (list f64))) -> str
+  (cat "[" (string-join (fmt-each xs) ",") "]"))
+
+;; Two-decimal renderings of xs.
+(def- fmt-each ((xs (list f64))) -> (list str)
+  (if (null xs) nil (cons (strx/fmt-f64-2 (car xs)) (fmt-each (cdr xs)))))
+
+;; Smallest configured bucket >= b.
+(def- bucket-of ((bs (list i64)) (b i64)) -> i64
+  (cond ((null bs) -1) ((fx>= (car bs) b) (car bs)) (t (bucket-of (cdr bs) b))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM workload
+;; ---------------------------------------------------------------------------
+
+;; Writes the int8 / int4 packed table the engine serves (q codes, (scale, bias) rows) for the PyTorch side.
+(def- dump-quant! ((eng sg/GpuEngine) (dir str) (engine str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((hs (sg/gpumodel-tbe-hs (sg/gpuengine-model eng))))
+    (write-file (sh/path-join dir (cat "q_" engine ".u8")) (must "download q" (sg/sg-download! (sg/gpuengine-sess eng) (car hs))))
+    (write-file (sh/path-join dir (cat "qp_" engine ".f32")) (must "download qp" (sg/sg-download! (sg/gpuengine-sess eng) (car (cdr hs)))))
+    t))
+
+;; Loads and warms a bundle for engine on buckets; prints the load time; returns the engine.
+(def- load-engine! ((sess sg/SgSess) (dir str) (engine sym) (buckets (list i64)) (label str)) -> sg/GpuEngine
+  (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (m (must (cat "load " label) (sg/sg-load-bundle! sess dir engine buckets 8)))
+         (t1 (sys-time-ns))
+         (e (must (cat "warm " label) (sg/sg-warm! (sg/sg-engine-new sess m))))
+         (t2 (sys-time-ns)))
+    (print (cat "  " label ": load " (str (fx/ (fx- t1 t0) 1000000)) " ms, compile+capture " (str (len buckets))
+                " bucket graphs " (str (fx/ (fx- t2 t1) 1000000)) " ms"))
+    e))
+
+;; Frees an engine's model and last output.
+(def- drop-engine! ((eng sg/GpuEngine)) -> bool (!io !net !try)
+  (let ((s (sg/gpuengine-sess eng)))
+    (sg/sg-unload! s (sg/gpuengine-model eng))
+    (sg/sg-free! s (sg/gpuengine-last-out eng))))
+
+;; Prints the per-bucket CUDA Graph counters.
+(def- print-cgraph! ((eng sg/GpuEngine) (label str)) -> bool (!io !net !try)
+  (print (cat "    cgraph " label ": " (fmt-stats (sg/sg-plan-stats! eng))))
+  t)
+
+;; "B:captures/replays" cells.
+(def- fmt-stats ((st (list (list i64)))) -> str
+  (if (null st) "" (cat (str (nth 0 (car st))) ":" (str (nth 1 (car st))) "/" (str (nth 2 (car st))) " " (fmt-stats (cdr st)))))
+
+;; One DLRM engine over every batch size; returns JSON rows.
+(def- dlrm-engine! ((sess sg/SgSess) (pt PtW) (dir str) (rows i64) (engine str) (batches (list i64))
+                    (iters i64) (reps i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((bks (sg/default-buckets))
+         (label (cat "dlrm 26x" (str rows) " " engine))
+         (eng-sym (sg/engine-from-string engine))
+         (e0 (load-engine! sess dir (if (null eng-sym) (error (cat "unknown engine " engine)) eng-sym) bks label))
+         (_q (if (or (equal engine "int8") (equal engine "int4")) (dump-quant! e0 dir engine) t))
+         (_s (pt-cmd! pt (cat "SETUP_DLRM " dir " " engine)))
+         (r (dlrm-batches! e0 pt dir label batches iters reps nil)))
+    (print-cgraph! (car r) label)
+    (drop-engine! (car r))
+    (cdr r)))
+
+;; Parity (and timing when reps > 0) per batch size; returns (eng' . rows).
+(def- dlrm-batches! ((eng sg/GpuEngine) (pt PtW) (dir str) (label str) (bs (list i64)) (iters i64) (reps i64)
+                     (acc (list str))) -> (pair sg/GpuEngine (list str)) (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    (cons eng (reverse acc))
+    (let* ((b (car bs))
+           (_l (pt-cmd! pt (cat "LOAD dlrm " dir " " (str b))))
+           (body (read-file (sh/path-join dir (cat "req_" (str b) ".bin"))))
+           (_v (must "scan request" (rs/scan-predict-binary-schema body (sg/gpumodel-schema (sg/gpuengine-model eng)) 256)))
+           (name (cat label " B=" (str b)))
+           (e1 (parity! eng pt body dir name 1.0e-5 reps)))
+      (if (fx<= reps 0)
+        (dlrm-batches! e1 pt dir label (cdr bs) iters reps acc)
+        (let ((t (interleave! e1 pt body iters reps)))
+          (dlrm-batches! (nth 0 t) pt dir label (cdr bs) iters reps
+                         (cons (report! name (bucket-of (sg/default-buckets) b) t) acc)))))))
+
+;; Every engine for one table size; returns JSON rows.
+(def- dlrm-rows! ((sess sg/SgSess) (pt PtW) (tmp str) (rows i64) (engines (list str)) (batches (list i64))
+                  (iters i64) (reps i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((dir (sh/path-join tmp (cat "dlrm_" (str rows))))
+         (_g (pt-cmd! pt (cat "GEN_DLRM " dir " " (str rows) " 7")))
+         (_r (gen-reqs! pt dir batches)))
+    (dlrm-engines! sess pt dir rows engines batches iters reps nil)))
+
+;; Writes one request file per batch size.
+(def- gen-reqs! ((pt PtW) (dir str) (bs (list i64))) -> bool (!io !net !try)
+  (if (null bs) t (progn (pt-cmd! pt (cat "GEN_REQ " dir " " (str (car bs)) " 7")) (gen-reqs! pt dir (cdr bs)))))
+
+;; Runs dlrm-engine! for each engine.
+(def- dlrm-engines! ((sess sg/SgSess) (pt PtW) (dir str) (rows i64) (engines (list str)) (batches (list i64))
+                     (iters i64) (reps i64) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null engines)
+    acc
+    (dlrm-engines! sess pt dir rows (cdr engines) batches iters reps
+                   (append acc (dlrm-engine! sess pt dir rows (car engines) batches iters reps)))))
+
+;; ---------------------------------------------------------------------------
+;; HSTU workload
+;; ---------------------------------------------------------------------------
+
+;; Jagged HSTU at (b, s); returns JSON rows.
+(def- hstu-run! ((sess sg/SgSess) (pt PtW) (tmp str) (b i64) (s i64) (iters i64) (reps i64)) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (let* ((dir (sh/path-join tmp (cat "hstu_" (str b) "_" (str s))))
+         (_g (pt-cmd! pt (cat "GEN_HSTU " dir " 100000 128 2 64 " (str s) " 11")))
+         (_r (pt-cmd! pt (cat "GEN_HREQ " dir " " (str b) " " (str s) " 11")))
+         (label (cat "hstu B=" (str b) " S=" (str s)))
+         (eng (load-engine! sess dir 'fp32 (list b) label))
+         (_s (pt-cmd! pt (cat "SETUP_HSTU " dir " " (str s))))
+         (_l (pt-cmd! pt (cat "LOAD hstu " dir " " (str b))))
+         (body (read-file (sh/path-join dir (cat "hreq_" (str b) ".bin"))))
+         (req (must "decode hstu request" (rs/decode-predict-binary-schema body (sg/gpumodel-schema (sg/gpuengine-model eng)) b)))
+         (e1 (parity! eng pt req dir label 1.0e-5 reps)))
+    (if (fx<= reps 0)
+      (progn (drop-engine! e1) nil)
+      (let* ((t (interleave! e1 pt req iters reps))
+             (row (report! label b t)))
+        (print-cgraph! (nth 0 t) label)
+        (drop-engine! (nth 0 t))
+        (list row)))))
+
+;; ---------------------------------------------------------------------------
+;; Live HTTP/1.1 (binary + JSON)
+;; ---------------------------------------------------------------------------
+
+;; Builds the --acr server / load-generator binary.
+(def- build-server! ((tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "sg_main.aln"))
+         (bin (sh/path-join tmp "sg_srv"))
+         (_w (write-file src (cat "(import ml.serve_gpu :as sg)\n;; Server entry.\n"
+                                  "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try) (sg/sg-cli-main (sys-argv)))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--acr" "-O2" "--lib-dir" "lib" "--file" src "--bin" bin) "")))
+    (if (fx= 0 (at r 0)) bin (error (cat "server build failed: " (at r 1) (at r 2))))))
+
+;; Spawns the server argv as an owned child (hard deadline secs) with stdout / stderr in log, so readiness is polled
+;; from files with wall-clock deadlines and no pipe read can block the bench.
+(def- start-server! ((argv (list str)) (log str) (secs i64)) -> Owned (!fs-ro !exec !try)
+  (spawn-owned! (append (list "sh" "-c" (cat "exec \"$0\" \"$@\" > '" log "' 2>&1")) argv) secs))
+
+;; Polls the port file until a port appears (returns it), the server logs SG_ERROR or exits, or the deadline passes.
+(def- await-port! ((o Owned) (pf str) (log str) (deadline i64)) -> i64 (!io !fs-ro !exec !try)
+  (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or pf "")))))
+    (cond
+      ((and (not (null v)) (fx> v 0)) v)
+      ((strx/contains (sh/read-file-or log "") "SG_ERROR") (error (cat "server: " (strx/trunc (sh/read-file-or log "") 600 "..."))))
+      ((owned-gone-p o) (error "server exited before listening"))
+      ((fx> (sys-time-ns) deadline) (error "server did not listen before the deadline"))
+      (t (progn (nap! 100) (await-port! o pf log deadline))))))
+
+;; One load-generator run; returns the SG_LOAD map.
+(def- http-load! ((bin str) (tmp str) (port i64) (ctype str) (body str) (n i64) (conc i64)) -> (map str any)
+  (!io !fs !fs-ro !exec !try)
+  (let* ((bf (sh/path-join tmp "http_body.bin"))
+         (_w (write-file bf body))
+         (r (sh/exec-cmd (append (bounded 60) (list bin "load" "--port" (str port) "--ctype" ctype "--body-file" bf "--n" (str n) "--conc" (str conc))) ""))
+         (ln (find-prefix (strx/split-lines (at r 1)) "SG_LOAD ")))
+    (if (stringp ln) (must "SG_LOAD json" (sjson/decode (sub ln 8 (len ln)))) (error (cat "load generator: " (at r 1) (at r 2))))))
+
+;; First line with prefix, or nil.
+(def- find-prefix ((lines (list str)) (prefix str)) -> (? str)
+  (cond ((null lines) nil) ((strx/starts-with (car lines) prefix) (car lines)) (t (find-prefix (cdr lines) prefix))))
+
+;; JSON /v1/predict body of a decoded request.
+(def- req-json ((req rs/PredictRequest)) -> str
+  (cat "{\"items\":[" (string-join (items-json (rs/predictrequest-items req)) ",") "]}"))
+
+;; JSON objects of items.
+(def- items-json ((items (list rs/PredictItem))) -> (list str)
+  (if (null items)
+    nil
+    (cons (cat "{\"dense\":" (sjson/encode (apply vec (rs/predictitem-dense (car items)))) ",\"sparse\":"
+               (sjson/encode (apply vec (bag-vecs (rs/predictitem-sparse (car items))))) "}")
+          (items-json (cdr items)))))
+
+;; Bags as vectors.
+(def- bag-vecs ((bags (list (list i64)))) -> (list any)
+  (if (null bags) nil (cons (if (null (car bags)) (vec) (apply vec (car bags))) (bag-vecs (cdr bags)))))
+
+;; argv prefix bounding a child to secs seconds (SIGKILL 5 s after SIGTERM), so a wedged server cannot hang the bench.
+(def- bounded ((secs i64)) -> (list str)
+  (list "timeout" "-k" "5" (str secs)))
+
+;; Live server benchmark on the 26 x 4096 FP32 bundle; returns JSON rows. The server is an owned child (own process
+;; group, hard deadline) that is always stopped: token-gated POST /v1/shutdown, then group SIGTERM / SIGKILL, reap.
+(def- http-bench! ((pt PtW) (rt-bin str) (tmp str) (data str) (n i64) (max-s i64)) -> (list str)
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/path-join data "dlrm_4096"))
+         (_g (pt-cmd! pt (cat "GEN_DLRM " dir " 4096 7")))
+         (_r (gen-reqs! pt dir (list 1 32)))
+         (bin (build-server! tmp))
+         (pf (sh/path-join tmp "srv.port")) (tf (sh/path-join tmp "srv.token")) (log (sh/path-join tmp "srv.log"))
+         (o (start-server! (list bin "serve" "--bundle" dir "--rt" rt-bin "--backend" "cuda" "--engine" "fp32" "--port" "0"
+                                 "--port-file" pf "--shutdown-token-file" tf "--env" "ALIEN_ML_ALLOW_MOCK=0") log max-s))
+         (port (xa-try (lambda () (await-port! o pf log (fx+ (sys-time-ns) 120000000000)))))
+         (r (if (eq (at port 0) 'ok) (xa-try (lambda () (http-run! bin tmp dir (at port 1) n))) port)))
+    (http-teardown! o bin tf (if (eq (at port 0) 'ok) (at port 1) 0))
+    (if (eq (at r 0) 'ok) (cdr (at r 1)) (error (cat "http bench: " (str (at r 1)))))))
+
+;; Runs every HTTP case on a listening server; returns (port . rows).
+(def- http-run! ((bin str) (tmp str) (dir str) (port i64) (n i64)) -> (pair i64 (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((cases (list (list "binary" 1 1) (list "binary" 32 1) (list "binary" 1 8) (list "binary" 32 8)
+                      (list "json" 1 1) (list "json" 32 1) (list "json" 1 8) (list "json" 32 8)))
+         (rows (http-cases! bin tmp dir port cases n nil)))
+    (print (cat "  /metrics after the HTTP runs: " (strx/trunc (http-metrics! bin tmp port) 600 "...")))
+    (cons port rows)))
+
+;; Stops the server: token-gated POST /v1/shutdown (bounded) when it listens, then terminate-owned! (10 s grace
+;; for the orderly engine / daemon teardown, group SIGTERM / SIGKILL, reap).
+(def- http-teardown! ((o Owned) (bin str) (tf str) (port i64)) -> bool (!io !fs-ro !exec !try)
+  (if (and (fx> port 0) (sh/file-p tf))
+    (sh/exec-cmd (append (bounded 10) (list bin "load" "--port" (str port) "--method" "POST" "--path" "/v1/shutdown"
+                                            "--shutdown-token-file" tf "--n" "1")) "")
+    nil)
+  (print (cat "  server stopped (" (terminate-owned! o (if (fx> port 0) 10000 0)) ")"))
+  t)
+
+;; Fetches /metrics through the load generator.
+(def- http-metrics! ((bin str) (tmp str) (port i64)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (append (bounded 20) (list bin "load" "--port" (str port) "--method" "GET" "--path" "/metrics" "--n" "1")) ""))
+         (ln (find-prefix (strx/split-lines (at r 1)) "SG_LOAD ")))
+    (if (stringp ln)
+      (let ((m (must "metrics json" (sjson/decode (sub ln 8 (len ln)))))) (strx/hex-to-bytes (get m "last_body_hex")))
+      "{}")))
+
+;; Runs each (wire batch conc) case; returns JSON rows.
+(def- http-cases! ((bin str) (tmp str) (dir str) (port i64) (cases (list any)) (n i64) (acc (list str))) -> (list str)
+  (!io !fs !fs-ro !exec !try)
+  (if (null cases)
+    (reverse acc)
+    (let* ((c (car cases))
+           (wire (nth 0 c)) (b (nth 1 c)) (conc (nth 2 c))
+           (raw (read-file (sh/path-join dir (cat "req_" (str b) ".bin"))))
+           (body (if (equal wire "binary") raw (req-json (must "decode" (rs/decode-predict-binary raw 13 26 256 nil)))))
+           (ct (if (equal wire "binary") "application/x-alien-recsys" "application/json"))
+           (_w (http-load! bin tmp port ct body (fx* 20 conc) conc))
+           (m (http-load! bin tmp port ct body n conc))
+           (name (cat "http " wire " B=" (str b) " conc=" (str conc))))
+      (print (cat "  " (strx/pad-right name 30 " ") " ok " (str (get m "ok")) "/" (str (get m "n")) " | p50 "
+                  (str (get m "p50_us")) " us | p99 " (str (get m "p99_us")) " us | " (str (get m "qps")) " req/s"))
+      (http-cases! bin tmp dir port (cdr cases) n
+                   (cons (cat "{\"name\":\"" name "\",\"ok\":" (str (get m "ok")) ",\"p50_us\":" (str (get m "p50_us"))
+                              ",\"p99_us\":" (str (get m "p99_us")) ",\"qps\":" (str (get m "qps")) "}") acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Bench options parsed from argv.
+(struct Opts
+  (py str)
+  (parity-only bool)
+  (reps i64)
+  (iters i64)
+  (rows (list i64))
+  (engines (list str))
+  (batches (list i64))
+  (workloads (list str))
+  (hstu (list (list i64)))
+  (http-n i64)
+  (data str)
+  (max-s i64)
+  (out str))
+
+;; Parses the command line (see the header for the flags).
+(def- parse-opts ((argv (list str))) -> Opts (!io !exec !try)
+  (let* ((env-py (sh/getenv "ALIEN_BENCH_PY"))
+         (parity-only (equal (flag-or argv "--parity-only" "0") "1")))
+    (make-opts (flag-or argv "--py" (if (stringp env-py) env-py "python3")) parity-only
+               (if parity-only 0 (flag-int argv "--reps" 3)) (flag-int argv "--iters" 30)
+               (int-list (flag-or argv "--rows" "4096,100000"))
+               (strx/split-char (flag-or argv "--engines" "fp32,bf16,int8") ",")
+               (int-list (flag-or argv "--batches" "1,8,32,128,256,5,19,77"))
+               (strx/split-char (flag-or argv "--workloads" "dlrm,hstu,http") ",")
+               (shape-list (strx/split-char (flag-or argv "--hstu-shapes" "16x32,64x128") ","))
+               (flag-int argv "--http-n" 2000) (flag-or argv "--data-dir" "") (flag-int argv "--max-seconds" 170)
+               (flag-or argv "--out" ""))))
+
+;; "BxS" tokens as (B S) pairs.
+(def- shape-list ((toks (list str))) -> (list (list i64))
+  (if (null toks)
+    nil
+    (let ((bs (int-list (string-join (strx/split-char (car toks) "x") ","))))
+      (if (fx= 2 (len bs)) (cons bs (shape-list (cdr toks))) (error (cat "bad --hstu-shapes item: " (car toks)))))))
+
+;; True when the workload is selected.
+(def- want-p ((o Opts) (w str)) -> bool
+  (member-str w (opts-workloads o)))
+
+;; True when s is in xs.
+(def- member-str ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (member-str s (cdr xs)))))
+
+;; Entry: --cleanup-selftest runs the GPU-free teardown self-test, anything else the benchmark.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (if (member-str "--cleanup-selftest" (sys-argv)) (cleanup-selftest!) (bench-main!)))
+
+;; Cleanup self-test (no GPU, a few seconds): a fake worker that never opens its socket (nor writes anything) and a
+;; fake server that never listens, each with a background grandchild, must lose their whole process group to the
+;; deadline-bounded teardown, covering interruption before any pid file and before SG_LISTEN. Parent death is
+;; covered on both sides of interpreter startup: an owned child whose spawning parent dies loses its whole group
+;; whether it is still in a pre-interpreter stall (shell wrapper) or already inside a Python interpreter, and when
+;; the worker itself exits first on parent loss while a same-group grandchild lives on. A same-group helper whose
+;; leader thread exited (a live second thread) must keep the group owned after the worker exits (thread-cases!), and
+;; a live wrapper that has not called setpgid yet must not read as gone (pre-setpgid-case!).
+(def- cleanup-selftest! () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmp (sh/mktemp-dir "bench-serve-gpu-st"))
+         (fake (sh/path-join tmp "fake.sh"))
+         (_w (write-file fake "#!/bin/sh\nsleep 300 &\nexec sleep 301\n"))
+         (_c (sh/exec-cmd (list "chmod" "+x" fake) ""))
+         (t0 (sys-time-ns))
+         (w (pt-spawn! fake tmp 60))
+         (c (xa-try (lambda () (pt-connect! w (fx+ (sys-time-ns) 1500000000)))))
+         (g1 (group-pids (owned-pid (ptw-own w))))
+         (_r (pt-reap! w))
+         (ok1 (and (not (eq (at c 0) 'ok)) (fx>= (len g1) 2) (owned-gone-p (ptw-own w))))
+         (log (sh/path-join tmp "srv.log"))
+         (o (start-server! (list fake "serve") log 60))
+         (p (xa-try (lambda () (await-port! o (sh/path-join tmp "srv.port") log (fx+ (sys-time-ns) 1500000000)))))
+         (g2 (group-pids (owned-pid o)))
+         (_t (http-teardown! o fake (sh/path-join tmp "srv.token") 0))
+         (ok2 (and (not (eq (at p 0) 'ok)) (fx>= (len g2) 2) (owned-gone-p o)))
+         (oc1 (orphan-case! tmp (list fake) "pre-interpreter" "0.6"))
+         (py (sh/sys-which "python3"))
+         (oc2 (if (null py) nil (orphan-case! tmp (list py "-c" "import time; time.sleep(300)") "in-interpreter" "0.6")))
+         (ok3 (and (fx>= (car oc1) 3) (cdr oc1)))
+         (ok4 (or (null oc2) (and (fx>= (car oc2) 3) (cdr oc2))))
+         (oc3 (exit-first-case! tmp 3))
+         (ok5 (and (fx>= (car oc3) 4) (cdr oc3)))
+         (ok6 (thread-cases! tmp py))
+         (ps (pre-setpgid-case! tmp fake))
+         (left (sweep! tmp)))
+    (sh/rm-rf tmp)
+    (print (cat "  [" (if ok1 "PASS" "FAIL") "] worker stopped before pid file / socket: group of " (str (len g1)) " gone"))
+    (print (cat "  [" (if ok2 "PASS" "FAIL") "] server stopped before SG_LISTEN: group of " (str (len g2)) " gone"))
+    (print (cat "  [" (if ok3 "PASS" "FAIL") "] parent died during a pre-interpreter stall: group of " (str (car oc1)) " gone"))
+    (if (null oc2)
+      (print "  [SKIP] parent died inside the interpreter: python3 not found")
+      (print (cat "  [" (if ok4 "PASS" "FAIL") "] parent died inside the interpreter: group of " (str (car oc2)) " gone")))
+    (print (cat "  [" (if ok5 "PASS" "FAIL") "] worker exited first on parent death, same-group grandchild alive: group of "
+                (str (car oc3)) (if ok5 " gone" " not confirmed gone")))
+    (print (cat "  [" (if (cdr ps) "PASS" "FAIL") "] live wrapper before setpgid"
+                (if (car ps) " (no group yet): not reported gone, group owned once up" ": stall not observed")))
+    (print (cat "  [" (if left "FAIL" "PASS") "] no leftover processes; " (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 (cdr ps) (not left)) (progn (print "BENCH_SERVE_GPU_CLEANUP_OK") 0) 1)))
+
+;; Startup race: the owned argv of fake runs behind a 1 s stall before the wrapper can call setpgid (same live pid,
+;; still in the bench's group, so kill -0 on its pgid fails with ESRCH). The worker must not read as gone: pt-connect!
+;; may only fail on its deadline, the group must be up afterwards and the teardown must take all of it. Returns
+;; (stall observed . passed).
+(def- pre-setpgid-case! ((tmp str) (fake str)) -> (pair bool bool) (!io !fs-ro !net !exec !try)
+  (let* ((before (child-pids))
+         (ph (proc-spawn (append (list "/bin/sh" "-c" "sleep 1; exec \"$@\"" "sg-delay")
+                                 (owned-argv (str (self-pid)) 60 (list fake)))))
+         (new (pids-minus (child-pids) before))
+         (o (make-owned ph (if (fx= (len new) 1) (car new) 0)))
+         (stall (and (fx> (owned-pid o) 1) (group-empty-p (owned-pid o))
+                     (proc-live-p (owned-pid o) (stat-fields (owned-pid o)))))
+         (w (make-ptw o -1 (sh/path-join tmp "delay.sock")))
+         (c (xa-try (lambda () (pt-connect! w (fx+ (sys-time-ns) 2500000000)))))
+         (g (group-pids (owned-pid o)))
+         (_r (pt-reap! w)))
+    (cons stall (and stall (not (eq (at c 0) 'ok)) (strx/contains (str (at c 1)) "deadline") (fx>= (len g) 2)
+                     (owned-gone-p o)))))
+
+;; Parent-death probe: an intermediate shell (standing in for the bench) starts the owned-argv of argv (as spawn-owned!
+;; does, with its own pid as the parent), counts the owned group while it lives, then exits after secs seconds without
+;; any teardown. Returns (group size while the parent lived . whole group gone within 5 s of the parent's death).
+(def- orphan-case! ((tmp str) (argv (list str)) (tag str) (secs str)) -> (pair i64 bool) (!io !fs-ro !exec !try)
+  (let* ((pf (sh/path-join tmp (cat tag ".pgid")))
+         (cf (sh/path-join tmp (cat tag ".count")))
+         (script (cat "pf=$1; cf=$2; shift 2; n=$#; i=0; while [ $i -lt $n ]; do a=$1; shift; [ \"$a\" = @PARENT@ ] && a=$$; "
+                      "set -- \"$@\" \"$a\"; i=$((i + 1)); done; \"$@\" </dev/null >/dev/null 2>&1 & t=$!; echo $t > \"$pf\"; "
+                      "sleep \"$S\"; pgrep -g $t | wc -l > \"$cf\""))
+         (_r (sh/exec-cmd (append (list "/usr/bin/env" (cat "S=" secs) "/bin/sh" "-c" script "sg-parent" pf cf)
+                                  (owned-argv "@PARENT@" 60 argv)) ""))
+         (pgid (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or pf ""))))) (if (null v) 0 v)))
+         (n (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or cf ""))))) (if (null v) 0 v))))
+    (cons n (and (fx> pgid 1) (await-owned! (make-owned 0 pgid) (fx+ (sys-time-ns) 5000000000))))))
+
+;; Exit-first parent-death case: the owned worker polls its parent every 10 ms and, once it is gone, writes the
+;; marker (only while its background same-group `sleep` grandchild is still alive) and exits, normally before the
+;; supervisor's 200 ms check notices. The whole group (grandchild included) must still go. A try where the
+;; supervisor won the race (no marker) is retried; returns (group size while the parent lived . marker and group gone).
+(def- exit-first-case! ((tmp str) (tries i64)) -> (pair i64 bool) (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sh/path-join tmp (cat "exit-first-" (str tries) ".marker")))
+         (code (cat "sleep 300 & g=$!; while kill -0 \"$1\" 2>/dev/null; do sleep 0.01; done; "
+                    "kill -0 \"$g\" 2>/dev/null && : > \"$2\"; exit 0"))
+         (oc (orphan-case! tmp (list "/bin/sh" "-c" code "sg-exit-first" "@PARENT@" mk) (cat "exit-first-" (str tries)) "0.6"))
+         (marked (sh/exists-p mk)))
+    (if (or marked (fx<= tries 1)) (cons (car oc) (and marked (cdr oc))) (exit-first-case! tmp (fx- tries 1)))))
+
+;; Python fixture for a member whose leader thread exited: it ignores SIGTERM, starts a thread and pthread_exit()s its
+;; main thread, so /proc/<pid>/stat reads Z while the thread lives on in the group; the thread writes its pid to the
+;; marker argv[1] once the leader reads Z.
+(def- thread-leader-code () -> str
+  (cat "import ctypes, os, signal, sys, threading, time\n"
+       "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+       "pid = os.getpid()\n"
+       "def run():\n"
+       "    for _ in range(300):\n"
+       "        try:\n"
+       "            s = open('/proc/%d/stat' % pid).read()\n"
+       "        except OSError:\n"
+       "            s = ''\n"
+       "        if s.rsplit(')', 1)[-1].split()[:1] == ['Z']:\n"
+       "            open(sys.argv[1], 'w').write(str(pid))\n"
+       "            break\n"
+       "        time.sleep(0.01)\n"
+       "    time.sleep(300)\n"
+       "threading.Thread(target=run).start()\n"
+       "ctypes.CDLL(None).pthread_exit(None)\n"))
+
+;; Owned argv of a worker that starts the thread-leader fixture in the background (same group), waits up to ~3 s for
+;; its marker mk and exits 37 while the fixture's thread lives on.
+(def- thread-worker-argv ((py str) (mk str)) -> (list str)
+  (list "/bin/sh" "-c" (cat "\"$1\" -c \"$2\" \"$3\" </dev/null >/dev/null 2>&1 & i=0; "
+                            "while [ ! -s \"$3\" ] && [ $i -lt 300 ]; do sleep 0.01; i=$((i + 1)); done; exit 37")
+        "sg-thread-worker" py (thread-leader-code) mk))
+
+;; Pid written to marker mk, or 0.
+(def- marker-pid ((mk str)) -> i64 (!fs-ro !try)
+  (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or mk ""))))) (if (null v) 0 v)))
+
+;; Exited-leader cases (python3 needed, else [SKIP]): with the parent alive, the worker exits 37 while the fixture's
+;; live thread holds the group, which must stay owned until the supervisor kills it (status 37, nothing left); and
+;; the same worker under a parent that dies 1 s in (before the supervisor's own KILL escalation) loses its whole
+;; group. Each case also checks the fixture pid directly. Prints the results; true when every case passes or skips.
+(def- thread-cases! ((tmp str) (py (? str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null py)
+    (progn (print "  [SKIP] exited-leader helper with a live thread: python3 not found") t)
+    (let* ((mk1 (sh/path-join tmp "thread-exit.marker"))
+           (o (spawn-owned! (thread-worker-argv py mk1) 60))
+           (g1 (await-owned! o (fx+ (sys-time-ns) 10000000000)))
+           (rc (xa-try (lambda () (proc-wait (owned-ph o)))))
+           (h1 (marker-pid mk1))
+           (ok1 (and g1 (eq (at rc 0) 'ok) (equal (at rc 1) 37) (fx> h1 1)
+                     (not (proc-live-p h1 (stat-fields h1))) (await-group-empty! (owned-pid o) 20)))
+           (mk2 (sh/path-join tmp "thread-orphan.marker"))
+           (oc (orphan-case! tmp (thread-worker-argv py mk2) "thread-orphan" "1.0"))
+           (h2 (marker-pid mk2))
+           (ok2 (and (fx>= (car oc) 3) (cdr oc) (fx> h2 1) (not (proc-live-p h2 (stat-fields h2))))))
+      (thread-report! (fx> h1 1) ok1 (str (at rc 1)) "worker exited 37, parent alive")
+      (thread-report! (fx> h2 1) ok2 (str (car oc)) "parent died after the worker exited")
+      (and (or ok1 (fx<= h1 1)) (or ok2 (fx<= h2 1))))))
+
+;; Polls (100 ms) until kill -0 finds no member of pgid at all, at most n times; true when it got empty.
+(def- await-group-empty! ((pgid i64) (n i64)) -> bool (!exec)
+  (cond ((group-empty-p pgid) t) ((fx<= n 0) nil) (t (progn (nap! 100) (await-group-empty! pgid (fx- n 1))))))
+
+;; One exited-leader result line: [SKIP] when the fixture never produced a zombie leader with a live thread.
+(def- thread-report! ((made bool) (ok bool) (detail str) (what str)) -> bool !io
+  (print (cond ((not made) (cat "  [SKIP] exited-leader helper, " what ": fixture left no live thread behind a Z leader"))
+               (t (cat "  [" (if ok "PASS" "FAIL") "] exited-leader helper with a live same-group thread, " what
+                       " (" detail "): " (if ok "group owned to the end, nothing left" "survivor or early release")))))
+  t)
+
+;; Runs the selected workloads (after the CUDA preflight) and writes the JSON results. Every child (PyTorch
+;; worker, HTTP server, load generators, engine daemon) is stopped and reaped on every exit path.
+(def- bench-main! () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((o (parse-opts (sys-argv)))
+         (tmp (sh/mktemp-dir "bench-serve-gpu"))
+         (data (if (fx> (len (opts-data o)) 0) (progn (sh/mkdir-p (opts-data o)) (opts-data o)) tmp))
+         (rt-bin (must "build daemon" (rt/rt-build-daemon "." nil)))
+         (sr (sg/sg-start-daemon! tmp rt-bin "cuda" (list "ALIEN_ML_ALLOW_MOCK=0"))))
+    (if (or (eq (car sr) 'err) (not (equal (sg/sgsess-backend (cdr sr)) "cuda")))
+      (progn (if (eq (car sr) 'ok) (sg/sg-stop! (cdr sr)) nil) (sh/rm-rf tmp)
+             (print "[SKIP] bench_serve_gpu: no CUDA device / driver") 0)
+      (let* ((sess (cdr sr))
+             (wr (xa-try (lambda () (pt-spawn! (opts-py o) tmp (opts-max-s o)))))
+             (r (if (eq (at wr 0) 'ok) (xa-try (lambda () (run-all! o sess (at wr 1) rt-bin tmp data))) wr)))
+        (if (eq (at wr 0) 'ok) (pt-reap! (at wr 1)) nil)
+        (sweep! tmp)
+        (sg/sg-stop! sess)
+        (sh/rm-rf tmp)
+        (finish! o r)))))
+
+;; Connects the worker, runs every selected workload and quits the worker; returns the JSON rows.
+(def- run-all! ((o Opts) (sess sg/SgSess) (w PtW) (rt-bin str) (tmp str) (data str)) -> (list str)
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((pt (pt-connect! w (fx+ (sys-time-ns) 120000000000)))
+         (reps (opts-reps o))
+         (iters (opts-iters o))
+         (_h (print (cat "=== GPU RecSys Serving v3 benchmark (reps " (str reps) ", iters " (str iters) ") ===")))
+         (rr (xa-try (lambda ()
+                       (append (if (want-p o "dlrm") (bench-dlrm! sess pt data (opts-rows o) (opts-engines o) (opts-batches o) iters reps) nil)
+                               (append (if (want-p o "hstu") (bench-hstu! sess pt data (opts-hstu o) iters reps) nil)
+                                       (if (and (want-p o "http") (not (opts-parity-only o)))
+                                         (http-bench! pt rt-bin tmp data (opts-http-n o) (opts-max-s o)) nil)))))))
+    (pt-quit! pt)
+    (if (eq (at rr 0) 'ok) (at rr 1) (error (str (at rr 1))))))
+
+;; Every selected HSTU (B S) shape.
+(def- bench-hstu! ((sess sg/SgSess) (pt PtW) (data str) (shapes (list (list i64))) (iters i64) (reps i64)) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (if (null shapes)
+    nil
+    (append (hstu-run! sess pt data (nth 0 (car shapes)) (nth 1 (car shapes)) iters reps)
+            (bench-hstu! sess pt data (cdr shapes) iters reps))))
+
+;; Reports the outcome and writes the JSON results; raises on failure.
+(def- finish! ((o Opts) (r (vec any))) -> i64 (!io !fs)
+  (if (not (eq (at r 0) 'ok))
+    (error (cat "BENCH_SERVE_GPU FAILED: " (str (at r 1))))
+    (let ((json (cat "{\"benchmark\":\"gpu_serve_v3\",\"results\":[\n  " (string-join (at r 1) ",\n  ") "\n]}\n")))
+      (if (fx> (len (opts-out o)) 0) (write-file (opts-out o) json) nil)
+      (print (if (opts-parity-only o) "BENCH_SERVE_GPU_PARITY_PASSED" "BENCH_SERVE_GPU_DONE"))
+      0)))
+
+;; Every DLRM table size.
+(def- bench-dlrm! ((sess sg/SgSess) (pt PtW) (tmp str) (rows (list i64)) (engines (list str)) (batches (list i64))
+                   (iters i64) (reps i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null rows)
+    nil
+    (append (dlrm-rows! sess pt tmp (car rows) engines batches iters reps)
+            (bench-dlrm! sess pt tmp (cdr rows) engines batches iters reps))))

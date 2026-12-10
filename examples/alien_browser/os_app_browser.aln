@@ -1,0 +1,67 @@
+;;; examples/alien_browser/os_app_browser.aln -- AlienOS Tier-1 User-Space Browser App (`app-browser`)
+;;; Written strictly against the Tier-1 App API (`os`, pure `--caps none`) matching `examples/alien_os/os_apps.aln`.
+;;; Reads an `.aml` file via an attenuated read-only `DirCap`, parses + runs 4-gate security audit + encodes
+;;; canonical `.amlb` v1, proves RO write denial & `../` traversal denial, and logs verified metrics to console.
+
+(module os_app_browser
+  (export os-app-browser)
+
+  (import result :as res)
+  (import os :as os)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.aml_parse :as ap)
+  (import browser.aml_bin :as ab)
+  (import browser.sec_validate :as sv)
+
+  ;; True when an AlienOS syscall failed with the expected error code.
+  (def- denied-p ((r os/OsRes) (code str)) -> bool
+    (and (not (os/osres-ok r)) (equal (os/os-err-code (os/osres-err r)) code)))
+
+  ;; Built-in fallback .aml page when the requested path is absent.
+  (def- default-aml () -> str
+    "(aml 1 (head (title \"AlienOS Builtin\") (caps none)) (view (page (h1 \"AlienBrowser on AlienOS\"))))")
+
+  ;; Audit & encode AML text inside the pure user-space app domain.
+  (def- audit-and-encode ((src str)) -> str
+    (let ((orig (u/make-origin (vs/SCHEME-AML) "aml" "home" 0 nil))
+          (apol (sv/audit-default-policy)))
+      (match (ap/aml-parse-opts src (lim/browser-default-limits))
+        ((res/Err e) (cat "ERR_PARSE: " e))
+        ((res/Ok doc)
+         (let ((rep (sv/aml-sec-audit doc orig apol)))
+           (if (not (sv/secreport-ok rep))
+             (cat "BLOCKED: tier=" (str (sv/secreport-risk-tier rep)))
+             (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
+               ((res/Err e) (cat "ERR_BIN: " e))
+               ((res/Ok bin)
+                (cat "OK tier=" (str (sv/secreport-risk-tier rep))
+                     " no_auto_fetch=" (if (sv/secreport-no-auto-fetch rep) "true" "false")
+                     " aml=" (str (len src)) "B amlb=" (str (len bin)) "B")))))))))
+
+  ;; Entry point for `app-browser`: exercises attenuated RO DirCap + AML security audit inside AlienOS.
+  (def- browser-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((root (os/os-bag-dir ctx "root"))
+          (con (os/os-bag-console ctx "console"))
+          (path (os/os-arg-or ctx 0 "etc/motd")))
+      (cond
+        ((null root) (os/os-exit 1 "ERR_KIND: missing grant root"))
+        ((null con) (os/os-exit 1 "ERR_KIND: missing grant console"))
+        (t
+         (os/os-let ((ro (os/os-attenuate-ro root))
+                     (f (os/os-open-at ro path 3))
+                     (raw (os/os-read f)))
+           (let* ((src (if (and (> (len raw) 4) (equal (sub raw 0 4) "(aml")) raw (default-aml)))
+                  (summary (audit-and-encode src)))
+             (os/os-let ((_ (os/os-println con (cat "app-browser: " path " -> " summary))))
+               (os/os-try (w (os/os-write f "tamper"))
+                 (os/os-try (tr (os/os-open-at ro (cat "../" path) 1))
+                   (if (and (denied-p w "ERR_RIGHTS") (denied-p tr "ERR_PATH"))
+                     (os/os-exit 0 (cat "app-browser: " summary " (RO & traversal enforced)"))
+                     (os/os-exit 2 "app-browser: PROOF FAILED")))))))))))
+
+  ;; Exported AlienOS Tier-1 AppSpec ready for AlienOS shell/playground/KVM integration.
+  (def os-app-browser () -> os/AppSpec
+    (os/make-appspec "app-browser" "[path] audit & encode AML via attenuated RO DirCap on AlienOS"
+      (list "main") browser-main)))

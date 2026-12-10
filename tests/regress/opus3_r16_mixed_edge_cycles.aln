@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Backend parallel-copy stress: loop-carried i64/f64/val values permuted crosswise on every back edge under register
+;; pressure, with calls forcing spills (i64 and f64 share the raw spill-slot pool) and a diamond choosing between two
+;; permutations, so edge copies mix GPRs, FPRs and stack slots in cycles on x86-64 and AArch64 (-O1/-O2/GC64K). The
+;; AArch64 resolver must also lower GPR moves through its 16-byte FP cycle temps (`xa-be-a64-parcopy-mixed-selftest`).
+
+;; Allocating helper called mid-iteration, so values live across it are spilled or kept in callee-saved registers.
+(def- side ((n i64)) -> i64 (if (fx<= n 0) 1 (fx+ (fxand n 7) (len (list n (vec n n))))))
+
+;; Clamp an f64 so repeated products stay finite and exactly representable on both targets.
+(def- fcl ((x f64)) -> f64
+  (cond
+    ((f64> x 1000000.0) (f64* x 0.000001))
+    ((f64< x -1000000.0) (f64* x 0.000001))
+    (t x)))
+
+;; Summarize a small heap value as a fixnum (pairs and vectors of fixnums).
+(def- sv (v) -> i64
+  (cond ((pairp v) (fxand (fx+ 3 (fx+ (sv (car v)) (sv (cdr v)))) 65535)) ((vecp v) (fx+ (len v) (sv (vec-ref v 0))))
+        ((numberp v) (fxand v 4095)) (t 1)))
+
+;; Crosswise loop: `a`/`x` die early, `lw`/`lv` are defined late (after both calls), and the two back edges permute
+;; ten i64, six f64 and four val loop-carried values in different orders (including swaps across the diamond).
+(def- spin ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)
+            (x f64) (y f64) (z f64) (u f64) (v f64) (w f64) p q r s) -> any
+  (if (fx<= n 0)
+    (list a b c d e f g h i j (int (fcl x)) (int (fcl y)) (int (fcl z)) (int (fcl u)) (int (fcl v)) (int (fcl w))
+          (sv p) (sv q) (sv r) (sv s))
+    (let* ((ea (fxand (fx+ a 3) 65535))
+           (ex (fcl (f64+ x 1.5)))
+           (k1 (side (fxand b 15)))
+           (nb (fxand (fx+ c (fx* d 3)) 65535))
+           (ny (fcl (f64* y 0.75)))
+           (k2 (side (fxand ea 7)))
+           (lw (fxand (fx+ e (fx+ k1 nb)) 65535))
+           (lv (fcl (f64+ z (f64 (fx+ k2 nb)))))
+           (np (vec ea k1)))
+      (if (fx= (fxand n 1) 0)
+        (spin (fx- n 1) b c d e f g h i j lw y z u v w lv q r s np)
+        (spin (fx- n 1) lw j i h g f e d c ea lv w v u ny ex s np p q)))))
+
+;; Two mutually tail-calling workers whose parameter orders differ, so every tail call is a mixed parallel copy.
+(def- ping ((n i64) (a i64) (b i64) (x f64) (y f64) p) -> any
+  (if (fx<= n 0) (list a b (int (fcl x)) (int (fcl y)) (sv p))
+    (pong (fx- n 1) (fcl (f64+ y (f64 a))) b (fxand (fx+ a (side b)) 65535) p x)))
+
+;; Partner of `ping` taking its arguments in a rotated, class-interleaved order.
+(def- pong ((n i64) (y f64) (a i64) (b i64) p (x f64)) -> any
+  (if (fx<= n 0) (list a b (int (fcl x)) (int (fcl y)) (sv p))
+    (ping (fx- n 1) b (fxand (fx+ a 7) 65535) (fcl (f64* x 1.25)) y (cons a p))))
+
+;; Run both shapes for even and odd trip counts.
+(def main ()
+  (list (spin 40 1 2 3 4 5 6 7 8 9 10 1.5 2.5 3.5 4.5 5.5 6.5 'p 'q (list 1) (vec 2 3))
+        (spin 37 11 12 13 14 15 16 17 18 19 20 0.25 0.5 0.75 1.25 1.75 2.25 nil (list 4 5) 'r 'z)
+        (ping 30 3 4 1.5 2.5 nil)
+        (ping 29 5 6 0.5 0.25 (list 9))))

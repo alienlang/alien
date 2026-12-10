@@ -1,0 +1,289 @@
+#!/usr/bin/env alien-run
+;;; Wave 6: Qwen3-235B-A22B (or any Qwen3-MoE) W4A16 serving with TP attention + EP MoE on W CUDA ranks (default 8).
+;;;   --mode gen   --weights DIR --spec SPEC.json --out OUT.json
+;;;       Greedy generation of every prompt in SPEC (bench/ml/w6/w6_tok.py encode --family qwen3) on a B = 1 engine;
+;;;       the coordinator requires bit-exact rank consensus, rank 0 writes OUT.json (load time, weight / KV / device
+;;;       bytes, per-prompt prefill and decode speed, generated IDs).
+;;;   --mode bench --weights DIR --batches 1,4,8,16,32 --contexts 512,2048,8192 --steps 32 --warmup 4
+;;;   (both modes: --moe-tp N caps the expert-TP width, 0 = automatic, 1 = pure EP)
+;;;       Decode throughput: one engine per batch (capacity = the largest context whose KV fits --kv-gib per rank);
+;;;       each context starts every row at that position (synthetic KV history, real weights and routing).
+;;;   --mode prefill --weights DIR --batches 1,8 --contexts 512,2048 [--reps 2]
+;;;       Prefill throughput (Wave 7): bp synthetic prompts of S tokens per q8-prefill! call (best of --reps TTFTs).
+;;;   (all modes: --tcmoe 1 opts into the tensor-core grouped MoE; bench mode: --seed distinct (default) starts every row
+;;;    on a different token, --seed same on token 9 for every row, which routes all rows to the same experts)
+;;; Compile from the repository root, then run under every GPU lock:
+;;;   build/alien --lib-dir lib --file bench/ml/w6/bench_qwen3_235b_tp8.aln --out-elf /tmp/b235
+;;;   /tmp/b235 --call main -- --mode gen --weights /abs/ckpt --spec spec.json --out out.json
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.qwen3_tp8 :as q8)
+
+;; Unwraps an (ok . v) reply or raises with the phase name.
+(def- must ((what str) (answer (pair sym any))) -> any
+  (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
+
+;; Value after `flag`, or `default`.
+(def- option ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((equal (car args) flag)
+     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+    (t (option (cdr args) flag default))))
+
+;; Strict integer in [lo, hi].
+(def- number ((text str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict text)))
+    (if (or (null n) (fx< n lo) (fx> n hi)) (error (cat "invalid integer: " text)) n)))
+
+;; Parses strict integers of `xs` in [lo, hi] onto acc (reversed).
+(def- parse-ints ((xs (list str)) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-ints (cdr xs) lo hi (cons (number (car xs) lo hi) acc))))
+
+;; Parses a comma-separated integer list.
+(def- int-list ((text str) (lo i64) (hi i64)) -> (list i64)
+  (parse-ints (s/split-char text 44) lo hi nil))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Formats integers as a JSON array.
+(def- ints-json ((xs (list i64))) -> str
+  (cat "[" (string-join (int-strs xs nil) ",") "]"))
+
+;; The car (json record) or cdr (ids line) of every result pair.
+(def- res-part ((rs (list any)) (first bool) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (res-part (cdr rs) first (cons (if first (car (car rs)) (cdr (car rs))) acc))))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; True when tok is one of the stop IDs.
+(def- stop-p ((tok i64) (stops (list i64))) -> bool
+  (cond ((null stops) nil) ((fx= tok (car stops)) t) (t (stop-p tok (cdr stops)))))
+
+;; Milliseconds since t0 (ns).
+(def- ms-since ((t0 i64)) -> f64 !io
+  (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+
+;; One prompt on the B = 1 engine: (json-record . ids-line).
+(def- gen-prompt! ((sess rt/RtSession) (e q8/Q8Engine) (item any) (stops (list i64))) -> (pair str str)
+  (!io !fs !fs-ro !net !try)
+  (let* ((pid (sj/jget-str item "id" "p"))
+         (pv (sj/jget-vec item "prompt_ids" (vec)))
+         (ids (vec-ints pv 0 (len pv) nil))
+         (r (must "generate" (q8/q8-generate! sess e ids (sj/jget-int item "max_new" 32) stops)))
+         (gen (nth 0 r))
+         (pre-ms (f64/ (f64 (nth 1 r)) 1000000.0))
+         (dec-ms (f64/ (f64 (nth 2 r)) 1000000.0))
+         (ndec (fx- (length gen) 1)))
+    (cons (cat "{\"id\":\"" pid "\",\"prompt_len\":" (str (length ids)) ",\"prefill_ms\":" (s/fmt-f64-1 pre-ms)
+               ",\"prefill_tok_s\":" (s/fmt-f64-1 (f64/ (f64* 1000.0 (f64 (length ids))) pre-ms))
+               ",\"decode_ms\":" (s/fmt-f64-1 dec-ms)
+               ",\"decode_tok_s\":" (s/fmt-f64-1 (if (fx> ndec 0) (f64/ (f64* 1000.0 (f64 ndec)) dec-ms) 0.0))
+               ",\"gen_ids\":" (ints-json gen) "}")
+          (cat pid ":" (ints-json gen)))))
+
+;; Every prompt of the spec in order.
+(def- gen-all! ((sess rt/RtSession) (e q8/Q8Engine) (pv any) (i i64) (stops (list i64)) (acc (list any))) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= i (len pv))
+    (reverse acc)
+    (gen-all! sess e pv (fx+ i 1) stops (cons (gen-prompt! sess e (at pv i) stops) acc))))
+
+;; Longest prompt + max_new over the spec (the engine capacity).
+(def- spec-capacity ((pv any) (i i64) (best i64)) -> i64
+  (if (fx>= i (len pv))
+    best
+    (let* ((it (at pv i))
+           (need (fx+ 8 (fx+ (len (sj/jget-vec it "prompt_ids" (vec))) (sj/jget-int it "max_new" 32)))))
+      (spec-capacity pv (fx+ i 1) (if (fx> need best) need best)))))
+
+;; Device bytes in use now (total - free).
+(def- vram-used ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((info (must "info" (rt/rt-info sess))))
+    (fx- (number (get-or info "vram_total" "0") 0 1000000000000000) (number (get-or info "vram_free" "0") 0 1000000000000000))))
+
+;; Generation worker for one rank.
+(def- gen-rank! ((sess rt/RtSession) (md q8/Q8Model) (rank i64) (spec str) (out str) (dir str) (load-ms f64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((dec (must "spec" (sj/decode (read-file spec))))
+         (pv (sj/jget-vec dec "prompts" (vec)))
+         (sv (sj/jget-vec dec "stop_ids" (vec)))
+         (stops (vec-ints sv 0 (len sv) nil))
+         (e (must "engine" (q8/q8-engine-new-tc! sess md 1 (spec-capacity pv 0 64) t (tc-opt))))
+         (res (gen-all! sess e pv 0 stops nil))
+         (used (vram-used sess))
+         (info (must "info" (rt/rt-info sess))))
+    (sh/write-atomic (sh/path-join dir (cat "gen-rank-" (str rank) ".txt")) (string-join (res-part res nil nil) "\n") 384)
+    (if (fx= rank 0)
+      (sh/write-atomic out (cat "{\"load_ms\":" (s/fmt-f64-1 load-ms) ",\"weight_bytes\":" (str (q8/q8model-weight-bytes md))
+                                ",\"kv_bytes\":" (str (q8/q8engine-kv-bytes e)) ",\"vram_used_bytes\":" (str used)
+                                ",\"rt_peak_bytes\":" (get-or info "peak_bytes" "0")
+                                ",\"twoshot_colls\":" (get-or info "dist_oneshot_twoshot_colls" "0")
+                                ",\"results\":[" (string-join (res-part res t nil) ",") "]}") 420)
+      nil)
+    (print (cat "W6_Q235_GEN_RANK " (str rank) " load_ms=" (s/fmt-f64-1 load-ms) " vram_used=" (str used)))
+    (q8/q8-engine-free! sess e)
+    0))
+
+;; Largest context of ctxs whose KV fits kv-bytes at batch b.
+(def- fit-ctx ((ctxs (list i64)) (b i64) (per-tok i64) (kv-bytes i64) (best i64)) -> i64
+  (cond ((null ctxs) best)
+        ((and (fx<= (fx* b (fx* (car ctxs) per-tok)) kv-bytes) (fx> (car ctxs) best)) (fit-ctx (cdr ctxs) b per-tok kv-bytes (car ctxs)))
+        (t (fit-ctx (cdr ctxs) b per-tok kv-bytes best))))
+
+;; Contexts <= cap for one engine: prints Q235_ROW rank batch ctx steps decode_us tok_s.
+(def- ctx-points! ((sess rt/RtSession) (e q8/Q8Engine) (rank i64) (b i64) (ctxs (list i64)) (cap i64) (steps i64) (warmup i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (cond
+    ((null ctxs) t)
+    ((fx> (car ctxs) cap)
+     (progn (print (cat "Q235_SKIP " (str rank) " " (str b) " " (str (car ctxs)) " kv_budget"))
+            (ctx-points! sess e rank b (cdr ctxs) cap steps warmup)))
+    (t (let* ((r (must "bench" (q8/q8-bench-preseed-ex! sess e (car ctxs) warmup steps (seed-toks b))))
+              (ns (nth 0 r)))
+         (print (cat "Q235_ROW " (str rank) " " (str b) " " (str (car ctxs)) " " (str steps) " " (str (fx/ ns 1000)) " "
+                     (s/fmt-f64-1 (f64/ (f64* 1000000000.0 (f64 (fx* b steps))) (f64 ns)))))
+         (ctx-points! sess e rank b (cdr ctxs) cap steps warmup)))))
+
+;; The --tcmoe / --seed options (read from the rank's argv).
+(def- tc-opt () -> bool !io
+  (equal (option (cdr (sys-argv)) "--tcmoe" "0") "1"))
+
+;; Start token of each of b rows: distinct (default) or token 9 everywhere (--seed same).
+(def- seed-toks ((b i64)) -> (list i64) !io
+  (seed-loop (equal (option (cdr (sys-argv)) "--seed" "distinct") "same") b nil))
+
+;; Builds the seed list from row b - 1 down to 0.
+(def- seed-loop ((same bool) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (seed-loop same (fx- b 1) (cons (if same 9 (fx+ 1000 (fx* 1777 (fx- b 1)))) acc))))
+
+;; Prefill worker: one engine per batch, every context that fits it (prints Q235_PREFILL rank batch ctx ms tok_s).
+(def- prefill-rank! ((sess rt/RtSession) (md q8/Q8Model) (rank i64) (bs (list i64)) (ctxs (list i64)) (reps i64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    0
+    (let* ((b (car bs)) (top (fold-max ctxs 0))
+           (e (must "engine" (q8/q8-engine-new-tc! sess md b (fx+ top 16) t (tc-opt)))))
+      (prefill-points! sess e rank b ctxs reps)
+      (q8/q8-engine-free! sess e)
+      (prefill-rank! sess md rank (cdr bs) ctxs reps))))
+
+;; Largest element of xs (or best).
+(def- fold-max ((xs (list i64)) (best i64)) -> i64
+  (if (null xs) best (fold-max (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; One Q235_PREFILL line per context.
+(def- prefill-points! ((sess rt/RtSession) (e q8/Q8Engine) (rank i64) (b i64) (ctxs (list i64)) (reps i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null ctxs)
+    t
+    (let* ((ns (must "prefill" (q8/q8-bench-prefill! sess e b (car ctxs) reps))))
+      (print (cat "Q235_PREFILL " (str rank) " " (str b) " " (str (car ctxs)) " " (s/fmt-f64-1 (f64/ (f64 ns) 1000000.0)) " "
+                  (s/fmt-f64-1 (f64/ (f64* 1000000000.0 (f64 (fx* b (car ctxs)))) (f64 ns)))))
+      (prefill-points! sess e rank b (cdr ctxs) reps))))
+
+;; Throughput worker: one engine per batch.
+(def- bench-rank! ((sess rt/RtSession) (md q8/Q8Model) (rank i64) (bs (list i64)) (ctxs (list i64)) (steps i64)
+                   (warmup i64) (kv-gib i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    0
+    (let* ((b (car bs))
+           (top (fit-ctx ctxs b (fx* 94 512) (fx* kv-gib 1073741824) 0)))
+      (if (fx> top 0)
+        (let* ((t0 (sys-time-ns))
+               (e (must "engine" (q8/q8-engine-new-tc! sess md b (fx+ top (fx+ steps (fx+ warmup 2))) t (tc-opt)))))
+          (if (fx= rank 0) (print (cat "Q235_ENGINE " (str b) " cap=" (str top) " build_ms=" (s/fmt-f64-1 (ms-since t0))
+                                       " vram_used=" (str (vram-used sess)))) nil)
+          (ctx-points! sess e rank b ctxs top steps warmup)
+          (q8/q8-engine-free! sess e))
+        (print (cat "Q235_SKIP " (str rank) " " (str b) " all kv_budget")))
+      (bench-rank! sess md rank (cdr bs) ctxs steps warmup kv-gib))))
+
+;; One rank: daemon, NCCL group with the host channel, model load, then the requested mode.
+(def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "w6-q235-" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg (number (option args "--oneshot-bytes" "1048576") 0 1048576) "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
+         (t0 (sys-time-ns))
+         (md (must "load" (q8/q8-load-dir! sess (option args "--weights" "") rank world pg
+                                           (number (option args "--moe-tp" "0") 0 8))))
+         (load-ms (ms-since t0))
+         (_p (print (cat "W6_Q235_LOADED rank=" (str rank) " load_ms=" (s/fmt-f64-1 load-ms) " weight_bytes="
+                         (str (q8/q8model-weight-bytes md)) " vram_used=" (str (vram-used sess)))))
+         (mode (option args "--mode" "bench"))
+         (rc (cond
+               ((equal mode "gen")
+                (gen-rank! sess md rank (option args "--spec" "") (option args "--out" "/tmp/w6_q235_gen.json")
+                           (option args "--dir" "/tmp") load-ms))
+               ((equal mode "prefill")
+                (prefill-rank! sess md rank (int-list (option args "--batches" "1") 1 64)
+                               (int-list (option args "--contexts" "512,2048") 1 32700)
+                               (number (option args "--reps" "2") 1 20)))
+               (t (bench-rank! sess md rank (int-list (option args "--batches" "1,4,8,16,32") 1 64)
+                            (int-list (option args "--contexts" "512,2048,8192") 1 32700)
+                            (number (option args "--steps" "32") 1 1000) (number (option args "--warmup" "4") 1 100)
+                            (number (option args "--kv-gib" "40") 1 60))))))
+    (q8/q8-model-free! sess md)
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
+
+;; Spawns `world` rank processes.
+(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
+  (if (fx= rank world)
+    (reverse out)
+    (spawn! exe args world port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir) args))
+                  out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff gen-rank-R.txt equals rank 0's for every R.
+(def- consensus ((dir str) (r i64) (world i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r world) t)
+        ((sh/files-equal-p (sh/path-join dir "gen-rank-0.txt") (sh/path-join dir (cat "gen-rank-" (str r) ".txt")))
+         (consensus dir (fx+ r 1) world))
+        (t nil)))
+
+;; Coordinator: spawns the ranks, checks consensus in generation mode.
+(def- coordinator ((args (list str)) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "w6-q235"
+    (lambda (dir)
+      (print "Q235_COLUMNS rank batch context steps decode_us tok_s")
+      (if (not (collect! (spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
+      (if (equal (option args "--mode" "bench") "gen")
+        (if (consensus dir 1 world)
+          (print (cat "W6_Q235_CONSENSUS PASS ranks=" (str world) " (sampled IDs bit-identical)"))
+          (error "W6_Q235_CONSENSUS FAIL"))
+        nil)
+      (print "W6_Q235_TP8_PASS")
+      0)))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (world (number (option args "--world" "8") 2 8))
+         (rank (number (option args "--rank" "-1") -1 7))
+         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+    (if (fx>= rank 0) (rank-main args rank world port) (coordinator args world port))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

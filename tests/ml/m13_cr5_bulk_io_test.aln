@@ -1,0 +1,306 @@
+;;; CPU default; set ALIEN_ML_BULK_TEST_BACKEND=cuda for the CUDA suite.
+;;; Run again with ALIEN_ML_SHM=0 to exercise the AF_UNIX control path.
+;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/m13_cr5_bulk_io_test.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import ml.cuda_streams :as cs)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Raise inside the suite's cleanup boundary with a precise failing invariant.
+(def- check ((good bool) (msg str)) -> bool
+  (if good t (error msg)))
+
+;; Bridge the legacy runtime Result convention at the test boundary.
+(def- legacy ((value (pair sym any))) -> any
+  (if (eq (car value) 'ok) (cdr value) (error (str (cdr value)))))
+
+;; Obtain a typed success value or fail the current test.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Snapshot an INFO counter used to detect tensor, allocation or blob churn.
+(def- counter ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* (((info (map str str)) (legacy (rt/rt-info sess)))
+         (n (s/parse-int-strict (get-or info key ""))))
+    (if (null n) (error (cat "missing counter " key)) n)))
+
+;; Build a 26-table request with IDs, offsets and one dense feature tensor.
+(def- request53 ((i i64) (acc (list bulk/BulkTensor))) -> (list bulk/BulkTensor)
+  (if (fx= i 26)
+    (cons (bulk/make-bulktensor "f32" 1 (bytes-u32 1065353216)) acc)
+    (request53 (fx+ i 1)
+               (cons (bulk/make-bulktensor "i64" 1 (cat (bytes-u32 i) (bytes-u32 0)))
+                     (cons (bulk/make-bulktensor "i32" 2 (cat (bytes-u32 0) (bytes-u32 i))) acc)))))
+
+;; Compare typed payloads and bytes in wire order (not just output checksums).
+(def- matches? ((want (list bulk/BulkTensor)) (got (list bulk/BulkView))) -> bool
+  (cond
+    ((null want) (null got))
+    ((null got) nil)
+    (t (let ((a (car want)) (b (car got)))
+         (and (equal (bulk/bulktensor-dtype a) (bulk/bulkview-dtype b))
+              (fx= (bulk/bulktensor-numel a) (bulk/bulkview-numel b))
+              (equal (bulk/bulktensor-bytes a) (slice-to-string (bulk/bulkview-bytes b)))
+              (matches? (cdr want) (cdr got)))))))
+
+;; Verify packed download against the caller's exact input tensors.
+(def- parity ((sess rt/RtSession) (xs (list bulk/BulkTensor)) (hs (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (check (matches? xs (value (bulk/rt-download-multi-bytes sess hs))) "bulk payload/order mismatch"))
+
+;; Check the 53-slot request and TBE transfer sizes on both bulk and single paths.
+(def- roundtrips ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (request53 0 nil))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (ids (s/repeat (cat (bytes-u32 19088743) (bytes-u32 0)) 1048576))
+         (out (s/repeat (bytes-u32 1067450368) 3407872))
+         (large (list (bulk/make-bulktensor "i64" 1048576 ids) (bulk/make-bulktensor "f32" 3407872 out)))
+         (large-hs (value (bulk/rt-upload-multi-bytes sess large)))
+         ((ids-h i64) (legacy (rt/rt-upload-bytes sess "i64" 1048576 ids)))
+         ((out-h i64) (legacy (rt/rt-upload-bytes sess "f32" 3407872 out))))
+    (check (fx= (len hs) 53) "expected 53 handles")
+    (parity sess xs hs)
+    (parity sess large large-hs)
+    (parity sess large (list ids-h out-h))
+    (check (equal (legacy (rt/rt-download-bytes sess out-h)) out) "large single download mismatch")))
+
+;; Check that the snapshot API keeps bytes alive across later arena downloads.
+(def- owned-lifetime ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (bulk/make-bulktensor "u8" 3 "abc"))
+         (b (bulk/make-bulktensor "u8" 3 "def"))
+         (hs (value (bulk/rt-upload-multi-bytes sess (list a b))))
+         (saved (value (bulk/rt-download-multi-bytes sess (list (car hs))))))
+    (parity sess (list b) (cdr hs))
+    (check (matches? (list a) saved) "owned readback was overwritten by the next download")))
+
+;; Check directional arena bytes and make sure escaped views fail closed after the callback.
+(def- borrowed-lifetime ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((xs (list (bulk/make-bulktensor "u8" 3 "ABC")))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (leased (bulk/rt-with-download-multi-arena sess hs
+                   (lambda ((vs (list bulk/ArenaView)))
+                     (let ((v (car vs)))
+                       (check (and (fx= (bulk/arenaview-size v) 3) (fx= (bulk/arenaview-handle v) (car hs))
+                                   (fx= (at (bulk/arena-read-bytes v 1 2) 1) 67)) "bad arena readback")
+                       v)))))
+    (match leased
+      ((r/Err e) (if (equal e "bulk arena unavailable")
+                   (progn (print "[SKIP] scoped readback: sealed arena unavailable") t) (error e)))
+      ((r/Ok v) (check (eq (at (xa-try (lambda () (bulk/arena-read-bytes v 0 1))) 0) 'err)
+                       "an escaped arena view remained readable")))))
+
+;; Exercise a stale shared-frame publication without mutating any tensor on replay.
+(def- arena-ticket ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((reserve (rt/rt-rpc sess "UPLOAD_MULTI_RESERVE in"))
+         (path (cat (rt/rtsession-dir sess) "/bulk-arena-in.bin")))
+    (if (eq (car reserve) 'err)
+      (check (s/contains (cdr reserve) "ERR_UNSUPPORTED") "arena setup failed unexpectedly")
+      (let* ((fd (fd-open path 2 0))
+             (frame (value (bulk/rt-pack-multi (list (bulk/make-bulktensor "u8" 3 "abc")) nil)))
+             (ticket (sys-time-ns))
+             (stamp (cat (bytes-u32 ticket) (bytes-u32 (fxshr ticket 32))))
+             (cmd (cat "UPLOAD_MULTI_ARENA " (str (len frame)) " " (str ticket))))
+        (check (fx>= fd 0) "could not open sealed upload arena")
+        (let* ((resize (fd-ftruncate fd 0))
+               (written (fd-pwrite fd (cat stamp frame) 0))
+               (_ (fd-close fd)))
+          (check (and (fx< resize 0) (fx= written (fx+ 8 (len frame)))) "arena sealing or write failed"))
+        (legacy (rt/rt-rpc sess cmd))
+        (let ((before (counter sess "active_handles")) (again (rt/rt-rpc sess cmd)))
+          (check (and (eq (car again) 'err) (s/contains (cdr again) "stale bulk upload ticket")
+                      (fx= before (counter sess "active_handles"))) "arena accepted a replay"))))))
+
+;; Replace one bounded field of an otherwise valid frame for negative wire tests.
+(def- replace-word ((frame str) (off i64) (data str)) -> str
+  (cat (sub frame 0 off) data (sub frame (fx+ off (len data)) (len frame))))
+
+;; Check both pure and daemon framing validators against the same adversarial inputs.
+(def- reject-frames ((sess rt/RtSession) (frames (list str))) -> bool (!io !fs !net !try)
+  (if (null frames) t
+    (let ((b (car frames)))
+      (check (r/err-p (bulk/rt-unpack-multi b)) "pure unpack accepted malformed frame")
+      (check (r/err-p (bulk/rt-upload-multi-frame sess b nil)) "daemon accepted malformed frame")
+      (reject-frames sess (cdr frames)))))
+
+;; Check invalid second descriptors do not publish the first tensor or leak transport blobs.
+(def- malformed ((sess rt/RtSession) (xs (list bulk/BulkTensor))) -> bool (!io !fs !net !try)
+  (let* ((before (counter sess "active_handles"))
+         (frame (value (bulk/rt-pack-multi xs nil)))
+         (bad (list (sub frame 0 9) (sub frame 0 (fx- (len frame) 1)) (cat frame "x")
+                    (replace-word frame 4 (bytes-u32 4294967295))
+                    (replace-word frame 40 (bytes-u32 99))
+                    (replace-word frame 48 (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+                    (replace-word frame 56 (bytes-u32 1))
+                    (replace-word frame 56 (bytes-u32 72)) ; aligned, but overlaps the first tensor
+                    (replace-word frame 60 (bytes-u32 4294967295)))))
+    (reject-frames sess bad)
+    (let* ((path (cat (rt/rtsession-dir sess) "/bulk-in.bin"))
+           (_ (bytes-write-file frame path 384))
+           (reply (rt/rt-rpc sess (cat "UPLOAD_MULTI " (str (fx+ 1 (len frame)))))))
+      (check (and (eq (car reply) 'err) (s/contains (cdr reply) "ERR_IO")) "accepted truncated transport blob"))
+    (check (and (fx= before (counter sess "active_handles"))
+                (fx= 0 (counter sess "active_blobs"))) "malformed upload leaked handles or blobs")))
+
+;; Exercise mixed dtypes, alignment padding, empty tensors and all-or-nothing validation of INTO.
+(def- update-test ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (bulk/make-bulktensor "bf16" 1 (sub (bytes-u32 16256) 0 2)))
+         (b (bulk/make-bulktensor "i64" 1 (cat (bytes-u32 0) (bytes-u32 1))))
+         (c (bulk/make-bulktensor "i32" 0 ""))
+         (d (bulk/make-bulktensor "f32" 1 (bytes-u32 1065353216)))
+         (a2 (bulk/make-bulktensor "bf16" 1 (sub (bytes-u32 16384) 0 2)))
+         (xs (list a b c d))
+         (ys (list a2 b c d))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (h (car hs))
+         (stale (car (value (bulk/rt-upload-multi-bytes sess (list b)))))
+         (_free (legacy (rt/rt-free sess stale)))
+         (before (counter sess "active_handles"))
+         (key (if (equal (rt/rtsession-backend sess) "cuda") "cuda_allocs" "host_allocs"))
+         (allocs (counter sess key))
+         (reuses (counter sess "cuda_reuses")))
+    (malformed sess (list a b))
+    (check (r/err-p (bulk/rt-upload-multi-into sess (list h stale) (list a2 b))) "accepted stale target")
+    (check (r/err-p (bulk/rt-upload-multi-into sess (list h h) (list a2 a2))) "accepted duplicate target")
+    (check (r/err-p (bulk/rt-upload-multi-into sess (list h (car (cdr hs))) (list a2 d))) "accepted mismatched target")
+    (check (r/err-p (bulk/rt-download-multi-bytes sess (list h stale))) "download accepted stale handle")
+    (parity sess xs hs)
+    (check (equal hs (value (bulk/rt-upload-multi-into sess hs ys))) "INTO changed handles")
+    (check (and (fx= allocs (counter sess key)) (fx= reuses (counter sess "cuda_reuses"))
+                (fx= before (counter sess "active_handles"))) "INTO allocated or churned slots")
+    (parity sess ys hs)
+    (parity sess (list a2 a2) (list h h))))
+
+;; Force slot exhaustion after the first new allocation of a two-entry request.
+(def- exhaust ((sess rt/RtSession) (frame str) (left i64)) -> bool (!io !fs !net !try)
+  (if (fx= left 0) t
+    (let ((_ (value (bulk/rt-upload-multi-frame sess frame nil))))
+      (exhaust sess frame (fx- left 1)))))
+
+;; Repeat a zero-size tensor to fill the slot table without large host buffers.
+(def- repeat-tensor ((x bulk/BulkTensor) (n i64) (acc (list bulk/BulkTensor))) -> (list bulk/BulkTensor)
+  (if (fx= n 0) acc (repeat-tensor x (fx- n 1) (cons x acc))))
+
+;; Verify rollback after an actual partial allocation, not just a validation failure.
+(def- allocation-rollback ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((x (bulk/make-bulktensor "u8" 0 ""))
+         (batch (value (bulk/rt-pack-multi (repeat-tensor x 256 nil) nil)))
+         (tail (repeat-tensor x 254 nil)))
+    (legacy (rt/rt-epoch-push sess))
+    (exhaust sess batch 127)
+    (value (bulk/rt-upload-multi-bytes sess tail))
+    (check (fx= 32766 (counter sess "active_handles")) "slot exhaustion setup failed")
+    (check (r/err-p (bulk/rt-upload-multi-bytes sess (list x x))) "expected partial allocation failure")
+    (check (fx= 32766 (counter sess "active_handles")) "partial allocation leaked a slot")
+    (value (bulk/rt-upload-multi-bytes sess (list x)))
+    (legacy (rt/rt-epoch-pop sess nil))
+    (check (fx= 0 (counter sess "active_handles")) "epoch did not release all test slots")))
+
+;; Start a separate capture for each command because a rejected RPC aborts it.
+(def- reject-capture ((sess rt/RtSession) (cmds (list str))) -> bool (!io !net !try)
+  (if (null cmds) t
+    (progn
+      (legacy (rt/rt-rpc sess "CGRAPH_BEGIN"))
+      (let ((rr (rt/rt-rpc sess (car cmds))))
+        (check (and (eq (car rr) 'err) (s/contains (cdr rr) "ERR_CAPTURE")) "bulk RPC accepted capture"))
+      (reject-capture sess (cdr cmds)))))
+
+;; Each RPC must abort an open capture without mutating the existing slot.
+(def- capture-test ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((x (bulk/make-bulktensor "i32" 1 (bytes-u32 1)))
+         (hs (value (bulk/rt-upload-multi-bytes sess (list x))))
+         (h (car hs)))
+    (reject-capture sess (list "UPLOAD_MULTI 8" "UPLOAD_MULTI_INTO 8" "UPLOAD_MULTI_RING 8 1"
+                               "UPLOAD_MULTI_INTO_ARENA 8 1" "UPLOAD_MULTI_RESERVE in"
+                               (cat "DOWNLOAD_MULTI " (str h)) (cat "DOWNLOAD_MULTI_ARENA " (str h))))
+    (check (fx= 1 (counter sess "active_handles")) "capture changed slots")))
+
+;; Repeat parity with a non-default stream selected and confirm the daemon remains usable.
+(def- nondefault-stream-test ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* (((sid i64) (legacy (cs/stream-create! sess 0)))
+         (xs (request53 0 nil)))
+    (legacy (cs/stream-set! sess sid))
+    (let* ((hs (value (bulk/rt-upload-multi-bytes sess xs)))
+           (x (bulk/make-bulktensor "u8" 262145 (s/repeat "x" 262145)))
+           (y (bulk/make-bulktensor "u8" 262145 (s/repeat "y" 262145)))
+           (big (value (bulk/rt-upload-multi-bytes sess (list x y)))))
+      (parity sess xs hs)
+      (value (bulk/rt-upload-multi-into sess big (list y x)))
+      (parity sess (list y x) big))
+    (legacy (cs/stream-set! sess 0))
+    (legacy (cs/stream-free! sess sid))
+    t))
+
+;; Exercise both halves of the CUDA single-blob pipeline and a partial final chunk.
+(def- single-pipeline ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 67108873)
+         ((reply str) (legacy (rt/rt-rpc sess (cat "BLOB_ALLOC " (str n)))))
+         (parts (s/split-ws reply))
+         (fd (fd-open (nth 1 parts) 65 0)))
+    (check (fx>= fd 0) "pipeline input open failed")
+    (let* ((sized (fd-ftruncate fd n))
+           (a (fd-pwrite fd "A" 8388607))
+           (b (fd-pwrite fd "B" 8388608))
+           (c (fd-pwrite fd "C" (fx- n 1)))
+           (_ (fd-close fd)))
+      (check (and (fx= sized 0) (fx= a 1) (fx= b 1) (fx= c 1)) "pipeline input write failed"))
+    (let* (((h i64) (legacy (rt/rt-rpc-i64 sess (cat "UPLOAD " (car parts) " u8 " (str n)) "pipeline upload")))
+           ((out str) (legacy (rt/rt-rpc sess (cat "DOWNLOAD " (str h)))))
+           (tokens (s/split-ws out))
+           (rd (fd-open (nth 1 tokens) 64 0)))
+      (check (fx>= rd 0) "pipeline output open failed")
+      (let* ((ok (xa-try (lambda () (and (fx= n (fd-size rd)) (equal (fd-pread rd 2 8388607) "AB")
+                                        (equal (fd-pread rd 1 (fx- n 1)) "C")))))
+             (_ (fd-close rd)))
+        (legacy (rt/rt-rpc sess (cat "BLOB_ACK " (car tokens))))
+        (check (and (eq (at ok 0) 'ok) (at ok 1)) "pipeline output bytes mismatch")))))
+
+;; A packed weight must not feed old values to GEMM after the source is updated in place.
+(def- wpack-test ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((one (bytes-u32 1065353216)) (two (bytes-u32 1073741824))
+         (x (bulk/make-bulktensor "f32" 1 one))
+         (xs (list (bulk/make-bulktensor "f32" 2 (cat one one)) x))
+         (hs (value (bulk/rt-upload-multi-bytes sess xs)))
+         (a (car hs)) (w (car (cdr hs)))
+         (pack (rt/rt-rpc sess (cat "CPU_WPACK f32 " (str w) " 0 1 1"))))
+    (if (and (eq (car pack) 'err) (s/contains (cdr pack) "ERR_UNSUPPORTED"))
+      (progn (print "[SKIP] CPU_WPACK regression: packed f32 kernels unavailable") t)
+      (progn
+        (legacy pack)
+        (let (((out i64) (legacy (rt/rt-gemm sess a w 2 1 1 nil t))))
+          (check (equal (legacy (rt/rt-download-bytes sess out)) (cat one one)) "bad packed GEMM setup"))
+        (value (bulk/rt-upload-multi-into sess (list w) (list (bulk/make-bulktensor "f32" 1 two))))
+        (let (((out i64) (legacy (rt/rt-gemm sess a w 2 1 1 nil t))))
+          (check (equal (legacy (rt/rt-download-bytes sess out)) (cat two two)) "INTO left a stale CPU_WPACK"))))))
+
+;; Run all transfer cases, releasing their handles before the exhaustion check.
+(def- suite ((sess rt/RtSession) (backend str) (shm bool)) -> bool (!io !fs !fs-ro !net !try)
+  (check (equal (rt/rtsession-backend sess) backend) "wrong backend")
+  (check (eq (fx> (rt/rtsession-shm-handle sess) 0) shm) "unexpected SHM mode")
+  (legacy (rt/rt-epoch-push sess))
+  (roundtrips sess)
+  (owned-lifetime sess)
+  (borrowed-lifetime sess)
+  (arena-ticket sess)
+  (update-test sess)
+  (if (equal backend "cuda")
+    (progn (nondefault-stream-test sess) (single-pipeline sess))
+    (wpack-test sess))
+  (legacy (rt/rt-epoch-pop sess nil))
+  (check (fx= 0 (counter sess "active_handles")) "bulk test leaked handles")
+  (if (equal backend "cuda") (capture-test sess) (allocation-rollback sess)))
+
+;; Always request shutdown and reap the daemon, including after a test assertion throws.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
+         (backend (sh/getenv-or "ALIEN_ML_BULK_TEST_BACKEND" "cpu"))
+         (shm (not (equal (sh/getenv "ALIEN_ML_SHM") "0")))
+         ((sess rt/RtSession) (legacy (rt/rt-start bin backend)))
+         (run (xa-try (lambda () (suite sess backend shm))))
+         (stop (rt/rt-stop sess)))
+    (check (equal stop (cons 'ok 0)) (cat "daemon shutdown failed: " (str stop)))
+    (check (eq (at run 0) 'ok) (str (at run 1)))
+    (print (cat "CR5 bulk I/O passed: " backend (if shm " SHM" " AF_UNIX")))
+    0))

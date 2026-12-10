@@ -1,0 +1,83 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w3b_crossmod_adt_tailinline_test.aln -- W3B regression: cross-module
+;;; `(import <mod> :as alias)` nullary ADT constructors (e.g., `(core/Public)`) still
+;;; lower to a static `.rodata` `__xa_vec_lit` constant (NOT a heap allocation), and
+;;; `eq` / `equal` / `match` behave identically whether the constructor is produced in
+;;; the defining module or via the aliased import. This locks in that W3B's AIR-H
+;;; inliner changes did not regress the W2C cross-module ADT folding.
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/w3b_crossmod_adt_tailinline_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+(def- rc-check ((name str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " name)) t)
+         (error (cat "[FAIL] " name))))
+
+(def- rc-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Core module: declares the ADT and exports its 3 nullary variants + an eval fn.
+(def- rc-core-source () -> str
+  (cat
+    "(module rc_core\n"
+    "  (export Visibility Public Private Unknown eval-vis)\n"
+    "  (data Visibility (Public) (Private) (Unknown))\n"
+    "  (def eval-vis ((v Visibility)) -> i64\n"
+    "    (match v ((Public) 1) ((Private) 2) ((Unknown) 3))))\n"))
+
+;; Driver (compiled standalone as a --jit-aln program) using `(import rc_core :as rc)`.
+;; Exercises:
+;;   D1 `(rc/Public)` == `(rc/Public)` via `eq` (both load the same `.rodata` constant).
+;;   D2 `eval-vis` on each alias-qualified variant returns the right tag (match parity).
+;;   D3 A `cond` constructing one of 3 variants, then feeding into `eval-vis`, yields
+;;      the expected tag (end-to-end match through the alias).
+(def- rc-driver-source () -> str
+  (cat
+    "(import rc_core :as rc)\n"
+    "(def- pick ((k i64)) -> rc/Visibility\n"
+    "  (cond ((fx= k 0) (rc/Public))\n"
+    "        ((fx= k 1) (rc/Private))\n"
+    "        (t (rc/Unknown))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((a (rc/Public)) (b (rc/Public)))\n"
+    "    (print (str (if (eq a b) 1 0)))\n"
+    "    (print (str (rc/eval-vis a)))\n"
+    "    (print (str (rc/eval-vis (rc/Private))))\n"
+    "    (print (str (rc/eval-vis (rc/Unknown))))\n"
+    "    (print (str (rc/eval-vis (pick 0))))\n"
+    "    (print (str (rc/eval-vis (pick 1))))\n"
+    "    (print (str (rc/eval-vis (pick 2))))\n"
+    "    0))\n"))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-build (sh/getenv "BUILD"))
+         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (dir (sh/mktemp-dir "w3b-crossmod-adt"))
+         (core-src (cat dir "/rc_core.aln"))
+         (driver (cat dir "/rc_driver.aln")))
+    (rc-check "native alien binary present" (sh/file-p alien))
+    (write-file core-src (rc-core-source))
+    (write-file driver (rc-driver-source))
+    ;; Run under --jit-aln with --lib-dir pointing at the temp dir so imports resolve.
+    (let* ((r (sys-exec (list alien "--jit-aln" driver "--run" "xa-cli-main" "--lib-dir" dir) ""))
+           (out (at r 1))
+           (lines (s/split-lines (s/trim out))))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "driver crashed: " (at r 2) "\nstdout:\n" out))
+        (progn
+          (rc-check "D1 eq of two (rc/Public) constants is true (shared .rodata singleton)"
+            (and (pairp lines) (equal (car lines) "1")))
+          (rc-check "D2 match (rc/Public)  -> 1" (equal (nth 1 lines) "1"))
+          (rc-check "D2 match (rc/Private) -> 2" (equal (nth 2 lines) "2"))
+          (rc-check "D2 match (rc/Unknown) -> 3" (equal (nth 3 lines) "3"))
+          (rc-check "D3 pick 0 -> eval-vis -> 1" (equal (nth 4 lines) "1"))
+          (rc-check "D3 pick 1 -> eval-vis -> 2" (equal (nth 5 lines) "2"))
+          (rc-check "D3 pick 2 -> eval-vis -> 3" (equal (nth 6 lines) "3")))))
+    (sh/rm-rf dir)
+    (print "=== W3B cross-module ADT alias-qualified constructor + match parity OK ===")
+    0))

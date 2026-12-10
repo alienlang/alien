@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R73 (R72 HIGH-2) guard: the types after a module macro template's hole head `(,ty T ...)` are rewritten
+;; through the spec rewriter now (a multi-slot `values` return, a two-field `record` return, a parameter, a typed `let`
+;; and a record field), and valid values still run at every tier. The live gate `opus2_r73_ref_live` shows the
+;; qualified `m/pos-p` trapping a decoy under `--check-contracts`, which this harness does not pass.
+(module m
+  (export mk1 mk2 mk3 mk4 mk5 pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk1 (nm ty) `(def ,nm ((x i64)) -> (,ty (i64 p (pos-p p)) i64) (values x 1)))
+  (defmacro mk2 (nm ty) `(def ,nm ((x i64)) -> (,ty (:port (i64 p (pos-p p))) (:q i64)) (map ':port x ':q 1)))
+  (defmacro mk3 (nm ty) `(def ,nm ((x (,ty (i64 p (pos-p p))))) -> i64 (if (null x) 0 x)))
+  (defmacro mk4 (nm ty) `(def ,nm ((x i64)) -> i64 (let (((a (,ty (i64 p (pos-p p)))) x)) (if (null a) 0 a))))
+  (defmacro mk5 (nm ty)
+    `(def ,nm ((r (record (:port (,ty (i64 p (pos-p p))))))) -> i64 (let ((v (get r ':port))) (if (null v) 0 v)))))
+(import m :as ma)
+(ma/mk1 f1 values)
+(ma/mk2 f2 record)
+(ma/mk3 f3 ?)
+(ma/mk4 f4 ?)
+(ma/mk5 f5 ?)
+(def main () -> i64 (mv-let (a b) (f1 1) (+ a b (get (f2 2) ':port) (f3 3) (f4 4) (f5 (map ':port 5)))))

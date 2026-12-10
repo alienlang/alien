@@ -1,0 +1,23 @@
+;;; tests/multi_target/acr_lib_mobile/busy_lib.aln -- --acr --lib fixture behind busy_host.c: a green actor left
+;;; parked in recv keeps alien_lib_shutdown failing closed (-1, EBUSY) with the library still usable; once the host
+;;; stops it, a second shutdown joins every ACR thread and returns 0.
+
+;; Parked green actor: exits on its first message.
+(def- bz-park () !actors
+  (recv))
+
+;; Spawn one parked actor and leave its pid in the host thread's mailbox for bz-stop. Returns 1.
+(def bz-start () -> i64 !actors
+  (let ((p (spawn bz-park nil)))
+    (send (self) p)
+    1))
+
+;; Stop the parked actor whose pid bz-start left in the mailbox; 1 when it was found.
+(def bz-stop () -> i64 !actors
+  (let ((r (recv-timeout 1000)))
+    (if (pairp r)
+      (progn (send (cdr r) 'bye) 1)
+      0)))
+
+(export-c "bz_start" bz-start () -> i64)
+(export-c "bz_stop" bz-stop () -> i64)

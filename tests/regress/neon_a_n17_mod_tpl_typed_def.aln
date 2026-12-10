@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-17: module macro templates emitting (def ...) with `-> RetType`, a refinement, caps, or a generic header are
+;; hygienically qualified (module type aliases, structs, and helpers resolve at the use site).
+(module a
+  (export Secret make-fn gen helper mk Box make-box box-val)
+  (type Secret i64)
+  (struct (Box e) (val e))
+  (def helper ((x Secret)) -> Secret (+ x 100))
+  (defmacro make-fn (nm) `(def ,nm ((x Secret)) -> Secret (+ x 1)))
+  (defmacro gen (nm) `(def ,nm ((x Secret)) -> (Secret (> result 0)) !io (helper x)))
+  (defmacro mk (nm) `(def (,nm v) ((b (Box v))) -> v (box-val b))))
+(import a :as m)
+(m/make-fn foo)
+(m/gen bar)
+(m/mk unbox)
+(def main () !io (list (foo 41) (bar 1) (unbox (m/make-box 7))))

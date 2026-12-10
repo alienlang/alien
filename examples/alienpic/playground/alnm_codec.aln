@@ -1,0 +1,710 @@
+;;; examples/alienpic/playground/alnm_codec.aln -- ALNM1 Binary Model Pack Encoder & Fail-Closed Decoder
+;;; 100% pure (--caps none --strict-types). Implements Section 6.2 of docs/ALIENPIC-PLAYGROUND-DESIGN.md:
+;;;   - 44-byte LE header ("ALNM1\0\0\0", version=1, kind=1|2, flags=0, meta_len, dir_len, ntensors,
+;;;     payload_len, header_crc32c) + strict EOF + body_crc32c trailer
+;;;   - Pre-allocation metadata validation (RecSys arch/dims/priors, MiniGPT even head dim, max_seq 64..256,
+;;;     and complete zero-trap ml.bpe tokenizer pre-checks + strict 3-step eos_id validation order)
+;;;   - Tensor directory validation (unique names, f32_le finite + zero scale fields, q8_row rank-2 +
+;;;     scale in (0, 1e35], non-overlapping payload slices, <= 8 MiB FP32 decode budget, exact manifests)
+
+(module alnm_codec
+  (export
+    ALNM-KIND-RECSYS ALNM-KIND-MINIGPT ALNM-DTYPE-F32 ALNM-DTYPE-Q8-ROW
+    AlnmTensor make-alnmtensor alnmtensor-name alnmtensor-dtype alnmtensor-dims alnmtensor-data
+    AlnmPack make-alnmpack alnmpack-kind alnmpack-meta-json alnmpack-meta alnmpack-tensors
+    alnm-encode alnm-decode alnm-validate-bpe-meta
+    f32-finite-p q8-quantize-f32-mat q8-dequantize-to-f32-vec)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import ml.bin_codec :as bc)
+
+  ;; Pack kind constant for RecSys models (DCNv2 + Virality MLP).
+  (def ALNM-KIND-RECSYS () -> i64 1)
+
+  ;; Pack kind constant for quantized Mini-GPT agentic LLM.
+  (def ALNM-KIND-MINIGPT () -> i64 2)
+
+  ;; Tensor wire dtype constant for IEEE-754 little-endian f32.
+  (def ALNM-DTYPE-F32 () -> i64 0)
+
+  ;; Tensor wire dtype constant for per-row symmetric INT8 quantized weights.
+  (def ALNM-DTYPE-Q8-ROW () -> i64 1)
+
+  ;; Decoded tensor carrying flat f32 values (already dequantized if wire dtype was q8_row).
+  (struct AlnmTensor
+    (name str)
+    (dtype i64)
+    (dims (list i64))
+    (data f32-vec))
+
+  ;; Decoded and validated ALNM1 model pack.
+  (struct AlnmPack
+    (kind i64)
+    (meta-json str)
+    (meta (map str any))
+    (tensors (map str AlnmTensor)))
+
+  ;; True iff x is a finite floating-point number (neither NaN nor +/-Inf).
+  (def f32-finite-p ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d 0.0)))
+
+  ;; Encode an unsigned 16-bit integer as 2 LE bytes.
+  (def- enc-u16 ((n i64)) -> str
+    (cat (bytes-byte (fxand n 255)) (bytes-byte (fxand (fxshr n 8) 255))))
+
+  ;; Encode an unsigned 32-bit integer as 4 LE bytes.
+  (def- enc-u32 ((n i64)) -> str
+    (cat (bytes-byte (fxand n 255))
+         (cat (bytes-byte (fxand (fxshr n 8) 255))
+              (cat (bytes-byte (fxand (fxshr n 16) 255))
+                   (bytes-byte (fxand (fxshr n 24) 255))))))
+
+  ;; Encode a non-negative 56-bit integer as 8 LE bytes (top byte 0).
+  (def- enc-u64 ((n i64)) -> str
+    (cat (enc-u32 (fxand n 4294967295)) (enc-u32 (fxand (fxshr n 32) 16777215))))
+
+  ;; Decode an unsigned 16-bit LE integer from bs[off..off+2).
+  (def- dec-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Decode an unsigned 56-bit LE integer from bs[off..off+8), rejecting top byte != 0.
+  (def- dec-u64-checked ((bs str) (off i64)) -> (res/Result i64 str)
+    (if (not (fx= (byte bs (fx+ off 7)) 0))
+      (res/Err "alnm: u64 field exceeds safe 56-bit range")
+      (let ((lo (bytes-u32-at bs off))
+            (hi (bytes-u32-at bs (fx+ off 4))))
+        (res/Ok (fxor lo (fxshl hi 32))))))
+
+  ;; Compute checked product of positive tensor dimensions, failing closed past 4,194,304 elements.
+  (def- dims-numel ((dims (list i64)) (acc i64)) -> (res/Result i64 str)
+    (if (null dims)
+      (res/Ok acc)
+      (let ((d (car dims)))
+        (cond
+          ((fx<= d 0) (res/Err "alnm: tensor dimension must be > 0"))
+          ((fx> d 4194304) (res/Err "alnm: tensor dimension exceeds cap"))
+          (t
+           (let ((p (fx* acc d)))
+             (if (fx> p 4194304)
+               (res/Err "alnm: tensor numel exceeds 4,194,304 cap")
+               (dims-numel (cdr dims) p))))))))
+
+  ;; Quantize one row r of a [rows, cols] f32-vec matrix into signed i8 bytes + per-row f32 scale.
+  (def- q8-row-absmax ((v f32-vec) (base i64) (c i64) (cols i64) (hi f64)) -> f64
+    (if (fx>= c cols)
+      hi
+      (let* ((x (f32-vec-ref v (fx+ base c)))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (q8-row-absmax v base (fx+ c 1) cols (if (f64> ax hi) ax hi)))))
+
+  ;; Quantize row elements [0..cols) with scale sc into strbuf bytes.
+  (def- q8-row-pack ((v f32-vec) (base i64) (c i64) (cols i64) (inv-sc f64) (sb !strbuf)) -> !strbuf
+    (if (fx>= c cols)
+      sb
+      (let* ((x (f32-vec-ref v (fx+ base c)))
+             (q0 (f64->int (f64+ (f64* x inv-sc) (if (f64< x 0.0) -0.5 0.5))))
+             (q1
+               (cond
+                 ((fx< q0 -127) -127)
+                 ((fx> q0 127) 127)
+                 (t q0)))
+             (u8 (if (fx< q1 0) (fx+ q1 256) q1)))
+        (q8-row-pack v base (fx+ c 1) cols inv-sc (strbuf-push-byte! sb u8)))))
+
+  ;; Quantize a rank-2 [rows, cols] f32-vec into (q8-bytes . f32-scales-bytes).
+  (def- q8-mat-loop ((v f32-vec) (r i64) (rows i64) (cols i64) (qsb !strbuf) (ssb !strbuf))
+    -> (pair str str)
+    (if (fx>= r rows)
+      (cons (strbuf-to-str qsb) (strbuf-to-str ssb))
+      (let* ((base (fx* r cols))
+             (amax (q8-row-absmax v base 0 cols 0.0))
+             (sc (if (f64> amax 1e-12) (f64/ amax 127.0) 1e-7))
+             (inv (f64/ 1.0 sc))
+             ((q1 !strbuf) (q8-row-pack v base 0 cols inv qsb))
+             ((s1 !strbuf) (strbuf-push-str! ssb (enc-u32 (bc/f32-rounded-to-bits sc)))))
+        (q8-mat-loop v (fx+ r 1) rows cols q1 s1))))
+
+  ;; Quantize a rank-2 [rows, cols] f32-vec matrix using symmetric per-row q8_row.
+  (def q8-quantize-f32-mat ((v f32-vec) (rows i64) (cols i64)) -> (pair str str)
+    (q8-mat-loop v 0 rows cols (strbuf-new (fx* rows cols)) (strbuf-new (fx* rows 4))))
+
+  ;; Dequantize one q8_row matrix row [0..cols) into out f32-vec.
+  (def- q8-deq-row ((bs str) (doff i64) (sc f64) (base i64) (c i64) (cols i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= c cols)
+      out
+      (let* ((u (byte bs (fx+ doff c)))
+             (s (if (fx>= u 128) (fx- u 256) u)))
+        (q8-deq-row bs doff sc base (fx+ c 1) cols (f32-vec-set out (fx+ base c) (f64* (f64 s) sc))))))
+
+  ;; Dequantize full rank-2 [rows, cols] q8_row payload + per-row scales into f32-vec, checking scale bounds.
+  (def- q8-deq-loop ((bs str) (data-base i64) (scale-base i64) (r i64) (rows i64) (cols i64) (out !f32-vec))
+    -> (res/Result f32-vec str)
+    (if (fx>= r rows)
+      (res/Ok out)
+      (let* ((sbits (bytes-u32-at bs (fx+ scale-base (fx* r 4))))
+             (sc (bc/bits-to-f32 sbits)))
+        (if (or (not (f32-finite-p sc)) (not (f64> sc 0.0)) (f64> sc 1e35))
+          (res/Err "alnm: q8_row scale must be finite in (0, 1e35]")
+          (let (((o1 !f32-vec) (q8-deq-row bs (fx+ data-base (fx* r cols)) sc (fx* r cols) 0 cols out)))
+            (q8-deq-loop bs data-base scale-base (fx+ r 1) rows cols o1))))))
+
+  ;; Public helper dequantizing q8_row slices inside bs into a freshly allocated f32-vec.
+  (def q8-dequantize-to-f32-vec ((bs str) (data-off i64) (scale-off i64) (rows i64) (cols i64))
+    -> (res/Result f32-vec str)
+    (q8-deq-loop bs data-off scale-off 0 rows cols (f32-vec-make (fx* rows cols) 0.0)))
+
+  ;; Pack an f32-vec [0..n) into little-endian f32 bytes.
+  (def- pack-f32-loop ((v f32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-f32-loop v (fx+ i 1) n (strbuf-push-str! sb (enc-u32 (bc/f32-rounded-to-bits (f32-vec-ref v i)))))))
+
+  ;; Unpack n little-endian f32 values from bs[off..) into f32-vec, rejecting NaN/Inf.
+  (def- unpack-f32-loop ((bs str) (off i64) (i i64) (n i64) (out !f32-vec)) -> (res/Result f32-vec str)
+    (if (fx>= i n)
+      (res/Ok out)
+      (let ((x (bc/bits-to-f32 (bytes-u32-at bs (fx+ off (fx* i 4))))))
+        (if (not (f32-finite-p x))
+          (res/Err "alnm: non-finite f32 weight rejected")
+          (unpack-f32-loop bs off (fx+ i 1) n (f32-vec-set out i x))))))
+
+  ;; Encode tensor dims list into contiguous u32 LE bytes.
+  (def- enc-dims ((ds (list i64)) (acc str)) -> str
+    (if (null ds) acc (enc-dims (cdr ds) (cat acc (enc-u32 (car ds))))))
+
+  ;; Build directory + payload buffers for a list of AlnmTensor records.
+  (def- enc-tensors-loop ((ts (list AlnmTensor)) (poff i64) (dir-sb !strbuf) (pay-sb !strbuf))
+    -> (pair str str)
+    (if (null ts)
+      (cons (strbuf-to-str dir-sb) (strbuf-to-str pay-sb))
+      (let* ((t0 (car ts))
+             (nm (alnmtensor-name t0))
+             (dt (alnmtensor-dtype t0))
+             (ds (alnmtensor-dims t0))
+             (v (alnmtensor-data t0)))
+        (if (fx= dt (ALNM-DTYPE-Q8-ROW))
+          (let* ((rows (car ds))
+                 (cols (car (cdr ds)))
+                 (qp (q8-quantize-f32-mat v rows cols))
+                 (qb (car qp))
+                 (sb (cdr qp))
+                 (dlen (len qb))
+                 (slen (len sb))
+                 (doff poff)
+                 (soff (fx+ poff dlen))
+                 (rec (cat (enc-u16 (len nm)) nm (bytes-byte dt) (bytes-byte (len ds)) (enc-dims ds "")
+                           (enc-u64 doff) (enc-u64 dlen) (enc-u64 soff) (enc-u64 slen)))
+                 ((d1 !strbuf) (strbuf-push-str! dir-sb rec))
+                 ((p1 !strbuf) (strbuf-push-str! (strbuf-push-str! pay-sb qb) sb)))
+            (enc-tensors-loop (cdr ts) (fx+ soff slen) d1 p1))
+          (let* ((fb (pack-f32-loop v 0 (f32-vec-len v) (strbuf-new (fx* (f32-vec-len v) 4))))
+                 (dlen (len fb))
+                 (rec (cat (enc-u16 (len nm)) nm (bytes-byte dt) (bytes-byte (len ds)) (enc-dims ds "")
+                           (enc-u64 poff) (enc-u64 dlen) (enc-u64 0) (enc-u64 0)))
+                 ((d1 !strbuf) (strbuf-push-str! dir-sb rec))
+                 ((p1 !strbuf) (strbuf-push-str! pay-sb fb)))
+            (enc-tensors-loop (cdr ts) (fx+ poff dlen) d1 p1))))))
+
+  ;; Encode an ALNM1 binary weight pack with 44B header + header_crc32c + body_crc32c trailer.
+  (def alnm-encode ((kind i64) (meta-json str) (tensors (list AlnmTensor))) -> str
+    (let* ((dp (enc-tensors-loop tensors 0 (strbuf-new 512) (strbuf-new 4096)))
+           (dir-b (car dp))
+           (pay-b (cdr dp))
+           (hdr40 (cat "ALNM1\0\0\0"
+                       (enc-u32 1) (enc-u32 kind) (enc-u32 0)
+                       (enc-u32 (len meta-json)) (enc-u32 (len dir-b))
+                       (enc-u32 (len tensors)) (enc-u64 (len pay-b))))
+           (hcrc (dbt/crc32c hdr40))
+           (body (cat meta-json dir-b pay-b))
+           (bcrc (dbt/crc32c body)))
+      (cat hdr40 (enc-u32 hcrc) body (enc-u32 bcrc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Trap ml.bpe & Per-Kind Metadata Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Seed initial 256 single-byte token lengths and strings for BPE merge validation.
+  (def- init-byte-lens ((b i64) (lens (map i64 i64)) (strs (map i64 str)) (seen (map str bool)))
+    -> (vec any)
+    (if (fx>= b 256)
+      (vec lens strs seen)
+      (let ((s (bytes-byte b)))
+        (init-byte-lens (fx+ b 1) (put lens b 1) (put strs b s) (put seen s t)))))
+
+  ;; Validate ordered bpe_merges checking defined operands, uniqueness, <=64B/token, and unique merged strings.
+  (def- check-merges-loop ((merges any) (i i64) (n i64) (lens (map i64 i64)) (strs (map i64 str))
+                           (seen-str (map str bool)) (seen-pair (map i64 bool)) (tot-b i64))
+    -> (res/Result (vec any) str)
+    (if (fx>= i n)
+      (res/Ok (vec seen-str tot-b))
+      (let ((m (at merges i)))
+        (if (or (not (vecp m)) (not (fx= (len m) 2)) (not (fixnump (at m 0))) (not (fixnump (at m 1))))
+          (res/Err "alnm: bpe_merges entry must be [left_id, right_id]")
+          (let* ((l (at m 0))
+                 (r (at m 1))
+                 (nid (fx+ 256 i))
+                 (pkey (fx+ (fx* l 4096) r)))
+            (cond
+              ((or (fx< l 0) (fx>= l nid) (fx< r 0) (fx>= r nid))
+               (res/Err "alnm: bpe merge references undefined token id"))
+              ((has seen-pair pkey)
+               (res/Err "alnm: duplicate bpe merge pair"))
+              (t
+               (let ((mlen (fx+ (get lens l) (get lens r))))
+                 (if (fx> mlen 64)
+                   (res/Err "alnm: bpe merged token exceeds 64 B cap")
+                   (let ((ms (cat (get strs l) (get strs r))))
+                     (if (has seen-str ms)
+                       (res/Err "alnm: colliding bpe merged byte string")
+                       (let ((ntot (fx+ tot-b mlen)))
+                         (if (fx> ntot 65536)
+                           (res/Err "alnm: aggregate bpe table exceeds 65536 B cap")
+                           (check-merges-loop merges (fx+ i 1) n (put lens nid mlen) (put strs nid ms)
+                             (put seen-str ms t) (put seen-pair pkey t) ntot))))))))))))))
+
+  ;; Validate special_tokens (2..64 B, unique, disjoint from merges, total <=65536 B) and resolve expected EOS ID.
+  (def- check-specials-loop ((specs any) (i i64) (n i64) (first-id i64) (seen-str (map str bool))
+                             (tot-b i64) (eos-id i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok eos-id)
+      (let ((s (at specs i)))
+        (cond
+          ((not (stringp s)) (res/Err "alnm: special token must be string"))
+          ((fx= (len s) 0) (res/Err "alnm: empty special token rejected"))
+          ((fx= (len s) 1) (res/Err "alnm: 1-byte special token collides with raw bytes"))
+          ((fx> (len s) 64) (res/Err "alnm: special token exceeds 64 B cap"))
+          ((has seen-str s) (res/Err "alnm: duplicate or merge-colliding special token"))
+          (t
+           (let ((ntot (fx+ tot-b (len s)))
+                 (cur-id (fx+ first-id i)))
+             (if (fx> ntot 65536)
+               (res/Err "alnm: aggregate bpe table exceeds 65536 B cap")
+               (let ((ne (if (equal s "<|endoftext|>") cur-id eos-id)))
+                 (check-specials-loop specs (fx+ i 1) n first-id (put seen-str s t) ntot ne)))))))))
+
+  ;; Validate canonical MiniGPT BPE tokenizer metadata and strict 3-step eos_id ordering before bpe construction.
+  (def alnm-validate-bpe-meta ((meta (map str any)) (vocab-size i64)) -> (res/Result i64 str)
+    (let* ((merges (get-or meta "bpe_merges" nil))
+           (specs (get-or meta "special_tokens" nil))
+           (eos-id (json/json-get-int meta "eos_id" -999)))
+      (cond
+        ((or (not (vecp merges)) (not (vecp specs)))
+         (res/Err "alnm: missing bpe_merges or special_tokens array"))
+        ((fx< (len specs) 1)
+         (res/Err "alnm: special_tokens must contain at least 1 entry (EOS)"))
+        ((not (fx= (fx+ 256 (fx+ (len merges) (len specs))) vocab-size))
+         (res/Err "alnm: 256 + len(bpe_merges) + len(special_tokens) != vocab_size"))
+        ((or (fx< eos-id 0) (fx>= eos-id vocab-size))
+         (res/Err "alnm: eos_id out of range [0, vocab_size)"))
+        ((fx< eos-id (fx+ 256 (len merges)))
+         (res/Err "alnm: eos_id must refer to a special token"))
+        (t
+         (let* ((init (init-byte-lens 0 (map) (map) (map)))
+                (nm (len merges)))
+           (match (check-merges-loop merges 0 nm (at init 0) (at init 1) (at init 2) (map) 256)
+             ((res/Err e) (res/Err e))
+             ((res/Ok mres)
+              (let ((first-sp (fx+ 256 nm)))
+                (match (check-specials-loop specs 0 (len specs) first-sp (at mres 0) (at mres 1) first-sp)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok resolved-eos)
+                   (if (not (fx= eos-id resolved-eos))
+                     (res/Err "alnm: eos_id does not match BPE resolved EOS ID")
+                     (res/Ok resolved-eos))))))))))))
+
+  ;; Check integer list hidden_dims (1..4 layers, each 1..32).
+  (def- check-hidden-dims ((v any) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fixnump (at v i))) nil)
+      ((or (fx< (at v i) 1) (fx> (at v i) 32)) nil)
+      (t (check-hidden-dims v (fx+ i 1) n))))
+
+  ;; Extract integer list from JSON vec.
+  (def- json-vec-to-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (json-vec-to-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Validate optional world_priors JSON map values are finite probabilities in [0.0, 1.0].
+  (def- check-world-priors-loop ((ks (list str)) (mp (map str any))) -> bool
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (v (get mp k)))
+        (cond
+          ((f64p v)
+           (if (and (f32-finite-p v) (not (f64< v 0.0)) (not (f64> v 1.0)))
+             (check-world-priors-loop (cdr ks) mp)
+             nil))
+          ((fixnump v)
+           (if (and (fx>= v 0) (fx<= v 1))
+             (check-world-priors-loop (cdr ks) mp)
+             nil))
+          (t nil)))))
+
+  ;; Validate kind=1 (recsys_bundle) metadata.
+  (def- validate-recsys-meta ((meta (map str any))) -> (res/Result bool str)
+    (let* ((ecfg (get-or meta "eng_cfg" nil))
+           (vcfg (get-or meta "vir_cfg" nil))
+           (wp (get-or meta "world_priors" nil)))
+      (if (or (not (mapp ecfg)) (not (mapp vcfg)))
+        (res/Err "alnm: recsys_bundle requires eng_cfg and vir_cfg objects")
+        (let* ((arch (json/json-get-str ecfg "arch" ""))
+               (edims (get-or ecfg "hidden_dims" nil))
+               (vdims (get-or vcfg "hidden_dims" nil))
+               (xl (json/json-get-int ecfg "cross_layers" 0)))
+          (cond
+            ((not (or (equal arch "dcnv2") (equal arch "mlp") (equal arch "linear")))
+             (res/Err "alnm: invalid eng_cfg.arch"))
+            ((and (equal arch "dcnv2") (or (fx< xl 1) (fx> xl 2)))
+             (res/Err "alnm: dcnv2 cross_layers must be 1..2"))
+            ((and (or (equal arch "dcnv2") (equal arch "mlp"))
+                  (or (not (vecp edims)) (fx< (len edims) 1) (fx> (len edims) 4)
+                      (not (check-hidden-dims edims 0 (len edims)))))
+             (res/Err "alnm: hidden_dims must have 1..4 layers in 1..32 for dcnv2/mlp"))
+            ((and (equal arch "linear") (or (not (vecp edims)) (not (fx= (len edims) 0))))
+             (res/Err "alnm: linear arch requires empty hidden_dims"))
+            ((or (not (vecp vdims)) (fx< (len vdims) 1) (fx> (len vdims) 4)
+                 (not (check-hidden-dims vdims 0 (len vdims))))
+             (res/Err "alnm: vir_cfg.hidden_dims must have 1..4 layers in 1..32"))
+            ((and (not (null wp)) (or (not (mapp wp)) (not (check-world-priors-loop (map-keys wp) wp))))
+             (res/Err "alnm: world_priors must map world names to finite numbers in [0, 1]"))
+            (t (res/Ok t)))))))
+
+  ;; Extract f64 number from JSON map (accepting both f64 and i64 literals).
+  (def- json-get-num ((m (map str any)) (k str) (defv f64)) -> f64
+    (if (not (has m k))
+      defv
+      (let ((v (get m k)))
+        (cond
+          ((f64p v) v)
+          ((fixnump v) (f64 v))
+          (t defv)))))
+
+  ;; Validate kind=2 (minigpt_q8) metadata before any allocation.
+  (def- validate-minigpt-meta ((meta (map str any))) -> (res/Result bool str)
+    (let* ((v (json/json-get-int meta "vocab_size" 0))
+           (d (json/json-get-int meta "d_model" 0))
+           (nl (json/json-get-int meta "n_layers" 0))
+           (nh (json/json-get-int meta "n_heads" 0))
+           (dff (json/json-get-int meta "d_ff" 0))
+           (ms (json/json-get-int meta "max_seq" 0))
+           (rb (json-get-num meta "rope_base" 0.0))
+           (ep (json-get-num meta "eps" 0.0)))
+      (cond
+        ((or (fx< v 257) (fx> v 2048)) (res/Err "alnm: vocab_size must be in 257..2048"))
+        ((or (fx< d 2) (fx> d 256)) (res/Err "alnm: d_model must be in 2..256"))
+        ((or (fx< nl 1) (fx> nl 6)) (res/Err "alnm: n_layers must be in 1..6"))
+        ((or (fx<= nh 0) (fx> nh d)) (res/Err "alnm: n_heads must be in 1..d_model"))
+        ((not (fx= (fxmod d nh) 0)) (res/Err "alnm: d_model must be divisible by n_heads"))
+        ((not (fx= (fxmod (fx/ d nh) 2) 0)) (res/Err "alnm: head dimension must be even for NeoX RoPE"))
+        ((or (fx< dff 1) (fx> dff 1024)) (res/Err "alnm: d_ff must be in 1..1024"))
+        ((or (fx< ms 64) (fx> ms 256)) (res/Err "alnm: max_seq must be in 64..256"))
+        ((or (not (f32-finite-p rb)) (not (f64> rb 0.0))) (res/Err "alnm: rope_base must be finite > 0"))
+        ((or (not (f32-finite-p ep)) (not (f64> ep 0.0))) (res/Err "alnm: eps must be finite > 0"))
+        (t
+         (match (alnm-validate-bpe-meta meta v)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (res/Ok t)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor Directory Parsing, Non-Overlap, FP32 Decode Cap & Exact Manifests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read rank u32 dimensions starting at off.
+  (def- read-dims-loop ((bs str) (off i64) (rem i64) (acc (list i64))) -> (list i64)
+    (if (fx<= rem 0) (reverse acc)
+      (read-dims-loop bs (fx+ off 4) (fx- rem 1) (cons (bytes-u32-at bs off) acc))))
+
+  ;; Check whether range [a0, a1) overlaps any prior [b0, b1) range in spans.
+  (def- range-overlaps-p ((a0 i64) (a1 i64) (spans (list (pair i64 i64)))) -> bool
+    (cond
+      ((null spans) nil)
+      ((and (fx< a0 (cdr (car spans))) (fx< (car (car spans)) a1)) t)
+      (t (range-overlaps-p a0 a1 (cdr spans)))))
+
+  ;; Parse ntensors records from dir[pos..dir-end), validating bounds, non-overlap, <=8 MiB FP32 cap, and decoding.
+  (def- parse-dir-loop ((bs str) (pos i64) (dir-end i64) (pay-base i64) (pay-len i64) (rem i64)
+                        (fp32-bytes i64) (spans (list (pair i64 i64))) (acc (map str AlnmTensor))) -> (res/Result (map str AlnmTensor) str)
+    (cond
+      ((fx<= rem 0)
+       (if (fx= pos dir-end)
+         (res/Ok acc)
+         (res/Err "alnm: trailing garbage in tensor directory")))
+      ((fx> (fx+ pos 2) dir-end)
+       (res/Err "alnm: truncated tensor directory header"))
+      (t
+       (let ((nlen (dec-u16 bs pos)))
+         (if (or (fx< nlen 1) (fx> nlen 128) (fx> (fx+ pos (fx+ 4 nlen)) dir-end))
+           (res/Err "alnm: invalid tensor name length")
+           (let* ((nm (sub bs (fx+ pos 2) (fx+ pos (fx+ 2 nlen))))
+                  (p1 (fx+ pos (fx+ 2 nlen)))
+                  (dt (byte bs p1))
+                  (rk (byte bs (fx+ p1 1)))
+                  (p2 (fx+ p1 2))
+                  (need-end (fx+ p2 (fx+ (fx* rk 4) 32))))
+             (cond
+               ((has acc nm) (res/Err (cat "alnm: duplicate tensor name: " nm)))
+               ((or (fx< rk 1) (fx> rk 4) (fx> need-end dir-end))
+                (res/Err "alnm: invalid tensor rank or truncated record"))
+               ((not (or (fx= dt (ALNM-DTYPE-F32)) (fx= dt (ALNM-DTYPE-Q8-ROW))))
+                (res/Err "alnm: unsupported tensor dtype"))
+               (t
+                (let ((dims (read-dims-loop bs p2 rk nil))
+                      (p3 (fx+ p2 (fx* rk 4))))
+                  (match (dims-numel dims 1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok numel)
+                     (match (dec-u64-checked bs p3)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok doff)
+                        (match (dec-u64-checked bs (fx+ p3 8))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok dlen)
+                           (match (dec-u64-checked bs (fx+ p3 16))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok soff)
+                              (match (dec-u64-checked bs (fx+ p3 24))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok slen)
+                                 (let ((new-fp32 (fx+ fp32-bytes (fx* numel 4))))
+                                   (cond
+                                     ((fx> new-fp32 8388608)
+                                      (res/Err "alnm: aggregate decoded FP32 footprint exceeds 8 MiB"))
+                                     ((or (fx< doff 0) (fx> (fx+ doff dlen) pay-len))
+                                      (res/Err "alnm: tensor data slice out of payload bounds"))
+                                     ((range-overlaps-p doff (fx+ doff dlen) spans)
+                                      (res/Err "alnm: overlapping tensor data slice"))
+                                     ((fx= dt (ALNM-DTYPE-F32))
+                                      (cond
+                                        ((not (and (fx= soff 0) (fx= slen 0)))
+                                         (res/Err "alnm: f32_le tensor must have scale_off == 0 and scale_len == 0"))
+                                        ((not (fx= dlen (fx* numel 4)))
+                                         (res/Err "alnm: f32_le data_len mismatch"))
+                                        (t
+                                         (match (unpack-f32-loop bs (fx+ pay-base doff) 0 numel (f32-vec-make numel 0.0))
+                                           ((res/Err e) (res/Err e))
+                                           ((res/Ok fv)
+                                            (parse-dir-loop bs need-end dir-end pay-base pay-len (fx- rem 1)
+                                              new-fp32 (cons (cons doff (fx+ doff dlen)) spans)
+                                              (put acc nm (make-alnmtensor nm dt dims fv))))))))
+                                     (t
+                                      (let* ((rows (car dims))
+                                             (cols (if (fx= rk 2) (car (cdr dims)) 0))
+                                             (s1 (cons (cons doff (fx+ doff dlen)) spans)))
+                                        (cond
+                                          ((not (fx= rk 2)) (res/Err "alnm: q8_row allowed only on rank-2 matrices"))
+                                          ((not (fx= dlen (fx* rows cols))) (res/Err "alnm: q8_row data_len mismatch"))
+                                          ((not (fx= slen (fx* rows 4))) (res/Err "alnm: q8_row scale_len mismatch"))
+                                          ((or (fx< soff 0) (fx> (fx+ soff slen) pay-len))
+                                           (res/Err "alnm: q8_row scale slice out of payload bounds"))
+                                          ((range-overlaps-p soff (fx+ soff slen) s1)
+                                           (res/Err "alnm: overlapping q8_row scale slice"))
+                                          (t
+                                           (match (q8-dequantize-to-f32-vec bs (fx+ pay-base doff)
+                                                    (fx+ pay-base soff) rows cols)
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok fv)
+                                              (parse-dir-loop bs need-end dir-end pay-base pay-len (fx- rem 1)
+                                                new-fp32 (cons (cons soff (fx+ soff slen)) s1)
+                                                (put acc nm (make-alnmtensor nm dt dims fv))))))))))))))))))))))))))))))
+
+  ;; Verify one required tensor exists with exact dtype and shape.
+  (def- need-tensor ((ts (map str AlnmTensor)) (nm str) (dt i64) (dims (list i64))) -> (res/Result bool str)
+    (if (not (has ts nm))
+      (res/Err (cat "alnm: missing required tensor " nm))
+      (let ((t0 (get ts nm)))
+        (cond
+          ((not (fx= (alnmtensor-dtype t0) dt)) (res/Err (cat "alnm: wrong dtype for tensor " nm)))
+          ((not (equal (alnmtensor-dims t0) dims)) (res/Err (cat "alnm: wrong shape for tensor " nm)))
+          (t (res/Ok t))))))
+
+  ;; Verify MLP layers [0..len(hdims)) with exact [d_out, d_in] shapes under prefix.
+  (def- check-mlp-tensors ((ts (map str AlnmTensor)) (pfx str) (k i64) (in-d i64) (hs (list i64)))
+    -> (res/Result i64 str)
+    (if (null hs)
+      (res/Ok in-d)
+      (let ((out-d (car hs))
+            (wn (cat pfx "." (str k) ".w"))
+            (bn (cat pfx "." (str k) ".b")))
+        (match (need-tensor ts wn (ALNM-DTYPE-F32) (list out-d in-d))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (match (need-tensor ts bn (ALNM-DTYPE-F32) (list out-d))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (check-mlp-tensors ts pfx (fx+ k 1) out-d (cdr hs)))))))))
+
+  ;; Verify DCNv2 cross layers [0..ncross) under eng.cross.{l}.{w,b}.
+  (def- check-cross-tensors ((ts (map str AlnmTensor)) (l i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= l n)
+      (res/Ok t)
+      (match (need-tensor ts (cat "eng.cross." (str l) ".w") (ALNM-DTYPE-F32) (list 8 8))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (need-tensor ts (cat "eng.cross." (str l) ".b") (ALNM-DTYPE-F32) (list 8))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (check-cross-tensors ts (fx+ l 1) n)))))))
+
+  ;; Verify exact kind=1 (recsys_bundle) tensor manifest matching [out_dim, in_dim] library layout.
+  (def- check-recsys-manifest ((meta (map str any)) (ts (map str AlnmTensor))) -> (res/Result bool str)
+    (let* ((ecfg (get meta "eng_cfg"))
+           (vcfg (get meta "vir_cfg"))
+           (arch (json/json-get-str ecfg "arch" ""))
+           (edims (json-vec-to-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
+           (vdims (json-vec-to-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
+           (eng-ok
+             (cond
+               ((equal arch "dcnv2")
+                (let ((xl (json/json-get-int ecfg "cross_layers" 1)))
+                  (match (check-cross-tensors ts 0 xl)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (check-mlp-tensors ts "eng.deep" 0 8 edims)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok last-d)
+                        (match (need-tensor ts "eng.head.w" (ALNM-DTYPE-F32) (list 1 (fx+ 8 last-d)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _) (need-tensor ts "eng.head.b" (ALNM-DTYPE-F32) (list 1))))))))))
+               ((equal arch "mlp")
+                (match (check-mlp-tensors ts "eng.mlp" 0 8 edims)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok last-d)
+                   (match (need-tensor ts "eng.head.w" (ALNM-DTYPE-F32) (list 1 last-d))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok _) (need-tensor ts "eng.head.b" (ALNM-DTYPE-F32) (list 1)))))))
+               (t
+                (match (need-tensor ts "eng.head.w" (ALNM-DTYPE-F32) (list 1 8))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (need-tensor ts "eng.head.b" (ALNM-DTYPE-F32) (list 1))))))))
+      (match eng-ok
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (check-mlp-tensors ts "vir.mlp" 0 8 vdims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok last-v)
+            (match (need-tensor ts "vir.head.w" (ALNM-DTYPE-F32) (list 2 last-v))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (match (need-tensor ts "vir.head.b" (ALNM-DTYPE-F32) (list 2))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (let* ((xl (if (equal arch "dcnv2") (json/json-get-int ecfg "cross_layers" 1) 0))
+                         (eng-n (cond
+                                  ((equal arch "dcnv2") (fx+ (fx* xl 2) (fx+ (fx* (len edims) 2) 2)))
+                                  ((equal arch "mlp") (fx+ (fx* (len edims) 2) 2))
+                                  (t 2)))
+                         (exp-n (fx+ eng-n (fx+ (fx* (len vdims) 2) 2))))
+                    (if (fx= (len (map-keys ts)) exp-n)
+                      (res/Ok t)
+                      (res/Err "alnm: undeclared extra tensors in recsys_bundle")))))))))))))
+
+  ;; Verify per-layer kind=2 MiniGPT tensors matching exact ml.nn/init-minigpt keys.
+  (def- check-gpt-layers ((ts (map str AlnmTensor)) (i i64) (nl i64) (d i64) (dff i64)) -> (res/Result bool str)
+    (if (fx>= i nl)
+      (res/Ok t)
+      (let ((p (cat "blocks." (str i))))
+        (match (need-tensor ts (cat p ".norm1.w") (ALNM-DTYPE-F32) (list d))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (match (need-tensor ts (cat p ".attn.wq") (ALNM-DTYPE-Q8-ROW) (list d d))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (match (need-tensor ts (cat p ".attn.wk") (ALNM-DTYPE-Q8-ROW) (list d d))
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (need-tensor ts (cat p ".attn.wv") (ALNM-DTYPE-Q8-ROW) (list d d))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (match (need-tensor ts (cat p ".attn.wo") (ALNM-DTYPE-Q8-ROW) (list d d))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _)
+                       (match (need-tensor ts (cat p ".norm2.w") (ALNM-DTYPE-F32) (list d))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok _)
+                          (match (need-tensor ts (cat p ".mlp.w_gate") (ALNM-DTYPE-Q8-ROW) (list dff d))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok _)
+                             (match (need-tensor ts (cat p ".mlp.w_up") (ALNM-DTYPE-Q8-ROW) (list dff d))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _)
+                                (match (need-tensor ts (cat p ".mlp.w_down") (ALNM-DTYPE-Q8-ROW) (list d dff))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok _) (check-gpt-layers ts (fx+ i 1) nl d dff))))))))))))))))))))))
+
+  ;; Verify exact kind=2 (minigpt_q8) tensor manifest.
+  (def- check-minigpt-manifest ((meta (map str any)) (ts (map str AlnmTensor))) -> (res/Result bool str)
+    (let ((v (json/json-get-int meta "vocab_size" 0))
+          (d (json/json-get-int meta "d_model" 0))
+          (nl (json/json-get-int meta "n_layers" 0))
+          (dff (json/json-get-int meta "d_ff" 0)))
+      (match (need-tensor ts "tok_emb" (ALNM-DTYPE-Q8-ROW) (list v d))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (need-tensor ts "ln_f.w" (ALNM-DTYPE-F32) (list d))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (need-tensor ts "lm_head.w" (ALNM-DTYPE-Q8-ROW) (list v d))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (match (check-gpt-layers ts 0 nl d dff)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (if (fx= (len (map-keys ts)) (fx+ 3 (fx* nl 9)))
+                    (res/Ok t)
+                    (res/Err "alnm: undeclared extra tensors in minigpt_q8"))))))))))))
+
+  ;; Decode and strictly validate an ALNM1 binary pack (header CRC, body CRC, EOF, metadata, tensors).
+  (def alnm-decode ((bs str)) -> (res/Result AlnmPack str)
+    (let ((slen (len bs)))
+      (cond
+        ((fx< slen 48) (res/Err "alnm: pack truncated (< 48 B)"))
+        ((fx> slen 16777216) (res/Err "alnm: pack exceeds 16 MiB cap"))
+        ((not (string-eq-at bs 0 "ALNM1\0\0\0")) (res/Err "alnm: bad magic"))
+        ((not (fx= (bytes-u32-at bs 40) (dbt/crc32c (sub bs 0 40))))
+         (res/Err "alnm: header CRC32C mismatch"))
+        (t
+         (let ((ver (bytes-u32-at bs 8))
+               (kind (bytes-u32-at bs 12))
+               (flgs (bytes-u32-at bs 16))
+               (mlen (bytes-u32-at bs 20))
+               (dlen (bytes-u32-at bs 24))
+               (nt (bytes-u32-at bs 28)))
+           (match (dec-u64-checked bs 32)
+             ((res/Err e) (res/Err e))
+             ((res/Ok plen)
+              (cond
+                ((not (fx= ver 1)) (res/Err "alnm: unsupported version"))
+                ((not (or (fx= kind (ALNM-KIND-RECSYS)) (fx= kind (ALNM-KIND-MINIGPT))))
+                 (res/Err "alnm: unknown pack kind"))
+                ((not (fx= flgs 0)) (res/Err "alnm: nonzero flags rejected"))
+                ((fx> mlen 262144) (res/Err "alnm: meta_len exceeds 256 KiB"))
+                ((fx> dlen 65536) (res/Err "alnm: dir_len exceeds 64 KiB"))
+                ((fx> nt 256) (res/Err "alnm: ntensors exceeds 256"))
+                ((fx> plen 16777216) (res/Err "alnm: payload_len exceeds 16 MiB"))
+                ((not (fx= slen (fx+ 48 (fx+ mlen (fx+ dlen plen)))))
+                 (res/Err "alnm: strict EOF size mismatch"))
+                ((not (fx= (bytes-u32-at bs (fx- slen 4)) (dbt/crc32c (sub bs 44 (fx- slen 4)))))
+                 (res/Err "alnm: body CRC32C mismatch"))
+                (t
+                 (let* ((mjson (sub bs 44 (fx+ 44 mlen)))
+                        (mpr (json/parse-unique mjson)))
+                   (if (or (not (car mpr)) (not (mapp (cdr mpr))))
+                     (res/Err "alnm: invalid metadata JSON")
+                     (let ((meta (cdr mpr))
+                           (dir-start (fx+ 44 mlen))
+                           (pay-start (fx+ 44 (fx+ mlen dlen))))
+                       (match (if (fx= kind (ALNM-KIND-RECSYS))
+                                (validate-recsys-meta meta)
+                                (validate-minigpt-meta meta))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok _)
+                          (match (parse-dir-loop bs dir-start pay-start pay-start plen nt 0 nil (map))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok ts)
+                             (match (if (fx= kind (ALNM-KIND-RECSYS))
+                                      (check-recsys-manifest meta ts)
+                                      (check-minigpt-manifest meta ts))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _) (res/Ok (make-alnmpack kind mjson meta ts)))))))))))))))))))))

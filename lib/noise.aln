@@ -1,0 +1,568 @@
+;;; lib/noise.aln -- Pure Sans-IO Noise Protocol Framework (rev 34)
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; Implements Noise_XX_25519_ChaChaPoly_{SHA256,BLAKE2b},
+;;; Noise_IK_25519_ChaChaPoly_{SHA256,BLAKE2b}, and
+;;; Noise_NK_25519_ChaChaPoly_{SHA256,BLAKE2b} with full CipherState (64-bit nonce
+;;; and 2^64-1 exhaustion rejection, Rekey), SymmetricState (MixKey, MixHash,
+;;; EncryptAndHash, DecryptAndHash, Split), HandshakeState (deterministic ephemeral
+;;; injection, all-zero X25519 DH rejection, strict 65,535-byte message cap), and
+;;; bidirectional TransportState encryption/decryption.
+;;; State snapshots are immutable, not single-use handles. Keep only the latest
+;;; state per direction and use fresh ephemeral private keys for each handshake.
+
+(module noise
+  (import result :as res)
+  (import crypto :as c)
+  (import argon2 :as a2)
+  (export noise-max-message-len noise-max-transport-plaintext noise-max-prologue-len
+          noise-protocol-supported?
+          NoiseKeypair make-noisekeypair noisekeypair-priv noisekeypair-pub
+          noise-keypair-from-priv
+          CipherState make-cipherstate cipherstate-key cipherstate-n-hi cipherstate-n-lo
+          cipher-init cipher-has-key? cipher-set-nonce
+          cipher-encrypt-with-ad cipher-decrypt-with-ad cipher-rekey
+          SymmetricState make-symmetricstate symmetricstate-cs symmetricstate-ck
+          symmetricstate-h symmetricstate-hash-alg
+          sym-init sym-mix-key sym-mix-hash sym-encrypt-and-hash sym-decrypt-and-hash sym-split
+          TransportState make-transportstate transportstate-send-cs transportstate-recv-cs
+          transportstate-handshake-hash transportstate-remote-static transportstate-initiator
+          HandshakeState make-handshakestate handshakestate-ss handshakestate-pattern
+          handshakestate-initiator handshakestate-msg-idx handshakestate-s handshakestate-e
+          handshakestate-rs handshakestate-re handshakestate-done
+          HandshakeWriteResult make-handshakewriteresult handshakewriteresult-state
+          handshakewriteresult-message handshakewriteresult-transport
+          HandshakeReadResult make-handshakereadresult handshakereadresult-state
+          handshakereadresult-payload handshakereadresult-transport
+          TransportStepResult make-transportstepresult transportstepresult-state transportstepresult-data
+          noise-handshake-init noise-write-message noise-read-message
+          noise-encrypt-transport noise-decrypt-transport noise-rekey-send noise-rekey-recv)
+
+  ;; Noise Protocol rev 34 Section 3 maximum message length (65,535 bytes).
+  (def noise-max-message-len () -> i64 65535)
+
+  ;; Maximum transport plaintext length leaving room for the 16-byte Poly1305 tag (65,519 bytes).
+  (def noise-max-transport-plaintext () -> i64 65519)
+
+  ;; Maximum prologue length accepted during handshake initialization (65,536 bytes).
+  (def noise-max-prologue-len () -> i64 65536)
+
+  ;; Maximum unsigned 32-bit half value (2^32 - 1 = 0xFFFFFFFF).
+  (def- u32-max () -> i64 4294967295)
+
+  ;; Return an n-byte string of zero bytes.
+  (def- zeros ((n i64)) -> str
+    (if (fx<= n 0) "" (zeros-loop (strbuf-new n) n)))
+
+  ;; Append rem zero bytes into sb and freeze to a string.
+  (def- zeros-loop ((sb !strbuf) (rem i64)) -> str
+    (cond
+      ((fx<= rem 0) (strbuf-to-str sb))
+      ((fx>= rem 8) (zeros-loop (strbuf-push-u64! sb 0) (fx- rem 8)))
+      (t (zeros-loop (strbuf-push-byte! sb 0) (fx- rem 1)))))
+
+  ;; Static X25519 or ephemeral keypair holding raw 32-byte private scalar and 32-byte public coordinate.
+  (struct NoiseKeypair (priv str) (pub str))
+
+  ;; Derive a validated NoiseKeypair from a 32-byte X25519 private scalar (rejects low-order results).
+  (def noise-keypair-from-priv ((priv str)) -> (res/Result NoiseKeypair str)
+    (if (not (fx= (len priv) 32))
+      (res/Err "noise: private key must be 32 bytes")
+      (match (c/x25519-base priv)
+        ((res/Err e) (res/Err (cat "noise: " e)))
+        ((res/Ok pub) (res/Ok (make-noisekeypair priv pub))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Hash & HKDF dispatch (SHA256 / BLAKE2b)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return HASHLEN (32 for SHA256, 64 for BLAKE2b).
+  (def- hash-len ((alg sym)) -> i64
+    (if (eq alg 'blake2b) 64 32))
+
+  ;; Compute HASH(data) under the selected Noise hash algorithm.
+  (def- noise-hash ((alg sym) (data str)) -> str
+    (if (eq alg 'blake2b) (a2/blake2b-512 data) (c/sha256 data)))
+
+  ;; Compute HMAC-HASH(key, data) under the selected Noise hash algorithm.
+  (def- noise-hmac ((alg sym) (key str) (data str)) -> str
+    (if (eq alg 'blake2b) (a2/blake2b-hmac key data) (c/hmac-sha256 key data)))
+
+  ;; Compute Noise rev 34 Section 4.3 HKDF(chaining_key, input_key_material, 2) -> (output1 . output2).
+  (def- noise-hkdf2 ((alg sym) (ck str) (ikm str)) -> (pair str str)
+    (let* ((temp-key (noise-hmac alg ck ikm))
+           (out1 (noise-hmac alg temp-key (bytes-byte 1)))
+           (out2 (noise-hmac alg temp-key (cat out1 (bytes-byte 2)))))
+      (cons out1 out2)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. CipherState (Noise rev 34 Section 5.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; CipherState holding optional 32-byte AEAD key and exact unsigned 64-bit nonce (n-hi, n-lo).
+  (struct CipherState (key (? str)) (n-hi i64) (n-lo i64))
+
+  ;; Initialize a CipherState with nil (empty key) or a 32-byte key and nonce 0.
+  (def cipher-init ((key (? str))) -> (res/Result CipherState str)
+    (cond
+      ((null key) (res/Ok (make-cipherstate nil 0 0)))
+      ((not (fx= (len key) 32)) (res/Err "noise: cipher key must be 32 bytes"))
+      (t (res/Ok (make-cipherstate key 0 0)))))
+
+  ;; Return t iff the CipherState has a 32-byte key installed.
+  (def cipher-has-key? ((cs CipherState)) -> bool
+    (not (null (cipherstate-key cs))))
+
+  ;; Reject malformed nonce halves before encoding can truncate them to u32.
+  (def- nonce-halves-valid? ((hi i64) (lo i64)) -> bool
+    (and (fx>= hi 0) (fx<= hi (u32-max)) (fx>= lo 0) (fx<= lo (u32-max))))
+
+  ;; Explicitly set the 64-bit nonce (n-hi, n-lo); never rewind a live sending cipher.
+  (def cipher-set-nonce ((cs CipherState) (n-hi i64) (n-lo i64)) -> (res/Result CipherState str)
+    (if (not (nonce-halves-valid? n-hi n-lo))
+      (res/Err "noise: nonce half out of u32 range")
+      (res/Ok (make-cipherstate (cipherstate-key cs) n-hi n-lo))))
+
+  ;; True iff the 64-bit nonce has reached the forbidden sentinel 2^64 - 1.
+  (def- nonce-exhausted? ((n-hi i64) (n-lo i64)) -> bool
+    (and (fx= n-hi (u32-max)) (fx= n-lo (u32-max))))
+
+  ;; Encode Noise ChaChaPoly 12-byte nonce: 4 zero bytes followed by 64-bit little-endian counter.
+  (def- make-aead-nonce ((n-hi i64) (n-lo i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb n-lo)))
+      (strbuf-to-str (strbuf-push-u32! sb n-hi))))
+
+  ;; Increment an unexhausted 64-bit nonce (n-hi, n-lo) by 1.
+  (def- advance-nonce ((cs CipherState)) -> CipherState
+    (let ((hi (cipherstate-n-hi cs))
+          (lo (cipherstate-n-lo cs)))
+      (if (fx= lo (u32-max))
+        (make-cipherstate (cipherstate-key cs) (fx+ hi 1) 0)
+        (make-cipherstate (cipherstate-key cs) hi (fx+ lo 1)))))
+
+  ;; Encrypt plaintext with AD under CipherState, rejecting nonce exhaustion at 2^64 - 1.
+  (def cipher-encrypt-with-ad ((cs CipherState) (ad str) (plaintext str)) -> (res/Result (pair CipherState str) str)
+    (let ((k (cipherstate-key cs)))
+      (if (null k)
+        (res/Ok (cons cs plaintext))
+        (let ((hi (cipherstate-n-hi cs))
+              (lo (cipherstate-n-lo cs)))
+          (cond
+            ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+            ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+            (t
+             (match (c/chacha20-poly1305-seal k (make-aead-nonce hi lo) ad plaintext)
+               ((res/Err e) (res/Err (cat "noise: " e)))
+               ((res/Ok ct) (res/Ok (cons (advance-nonce cs) ct))))))))))
+
+  ;; Decrypt ciphertext with AD under CipherState, rejecting nonce exhaustion and authentication failure.
+  (def cipher-decrypt-with-ad ((cs CipherState) (ad str) (ciphertext str)) -> (res/Result (pair CipherState str) str)
+    (let ((k (cipherstate-key cs)))
+      (if (null k)
+        (res/Ok (cons cs ciphertext))
+        (let ((hi (cipherstate-n-hi cs))
+              (lo (cipherstate-n-lo cs)))
+          (cond
+            ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+            ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+            (t
+             (match (c/chacha20-poly1305-open k (make-aead-nonce hi lo) ad ciphertext)
+               ((res/Err e) (res/Err (cat "noise: " e)))
+               ((res/Ok pt) (res/Ok (cons (advance-nonce cs) pt))))))))))
+
+  ;; Noise rev 34 Section 4.2 REKEY(k): ENCRYPT(k, 2^64-1, "", zeros(32))[0..32), preserving nonce n.
+  (def cipher-rekey ((cs CipherState)) -> (res/Result CipherState str)
+    (let ((k (cipherstate-key cs)))
+      (if (null k)
+        (res/Err "noise: cannot rekey empty cipher state")
+        (match (c/chacha20-poly1305-seal k (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32))
+          ((res/Err e) (res/Err (cat "noise: " e)))
+          ((res/Ok ct) (res/Ok (make-cipherstate (sub ct 0 32) (cipherstate-n-hi cs) (cipherstate-n-lo cs))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. SymmetricState (Noise rev 34 Section 5.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; SymmetricState holding active CipherState, chaining key ck, handshake hash h, and hash algorithm.
+  (struct SymmetricState (cs CipherState) (ck str) (h str) (hash-alg sym))
+
+  ;; InitializeSymmetric(protocol_name) per Noise rev 34 Section 5.2.
+  (def sym-init ((protocol-name str) (hash-alg sym)) -> SymmetricState
+    (let* ((hl (hash-len hash-alg))
+           (pn-len (len protocol-name))
+           (h (if (fx<= pn-len hl)
+                (cat protocol-name (zeros (fx- hl pn-len)))
+                (noise-hash hash-alg protocol-name))))
+      (make-symmetricstate (make-cipherstate nil 0 0) h h hash-alg)))
+
+  ;; MixKey(input_key_material): derive new chaining key and 32-byte CipherState key via HKDF.
+  (def sym-mix-key ((ss SymmetricState) (ikm str)) -> SymmetricState
+    (let* ((alg (symmetricstate-hash-alg ss))
+           (pr (noise-hkdf2 alg (symmetricstate-ck ss) ikm))
+           (ck (car pr))
+           (tk (cdr pr))
+           (k32 (if (fx= (len tk) 32) tk (sub tk 0 32))))
+      (make-symmetricstate (make-cipherstate k32 0 0) ck (symmetricstate-h ss) alg)))
+
+  ;; MixHash(data): set h = HASH(h || data).
+  (def sym-mix-hash ((ss SymmetricState) (data str)) -> SymmetricState
+    (let ((alg (symmetricstate-hash-alg ss)))
+      (make-symmetricstate (symmetricstate-cs ss) (symmetricstate-ck ss)
+        (noise-hash alg (cat (symmetricstate-h ss) data)) alg)))
+
+  ;; EncryptAndHash(plaintext): encrypt with AD = h, then MixHash(ciphertext).
+  (def sym-encrypt-and-hash ((ss SymmetricState) (plaintext str)) -> (res/Result (pair SymmetricState str) str)
+    (match (cipher-encrypt-with-ad (symmetricstate-cs ss) (symmetricstate-h ss) plaintext)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let ((ss1 (make-symmetricstate (car pr) (symmetricstate-ck ss) (symmetricstate-h ss) (symmetricstate-hash-alg ss))))
+         (res/Ok (cons (sym-mix-hash ss1 (cdr pr)) (cdr pr)))))))
+
+  ;; DecryptAndHash(ciphertext): decrypt with AD = h, then MixHash(ciphertext).
+  (def sym-decrypt-and-hash ((ss SymmetricState) (ciphertext str)) -> (res/Result (pair SymmetricState str) str)
+    (match (cipher-decrypt-with-ad (symmetricstate-cs ss) (symmetricstate-h ss) ciphertext)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let ((ss1 (make-symmetricstate (car pr) (symmetricstate-ck ss) (symmetricstate-h ss) (symmetricstate-hash-alg ss))))
+         (res/Ok (cons (sym-mix-hash ss1 ciphertext) (cdr pr)))))))
+
+  ;; Split(): derive transport CipherState pair (c1 . c2) from chaining key ck.
+  (def sym-split ((ss SymmetricState)) -> (pair CipherState CipherState)
+    (let* ((alg (symmetricstate-hash-alg ss))
+           (pr (noise-hkdf2 alg (symmetricstate-ck ss) ""))
+           (k1 (car pr))
+           (k2 (cdr pr))
+           (k1-32 (if (fx= (len k1) 32) k1 (sub k1 0 32)))
+           (k2-32 (if (fx= (len k2) 32) k2 (sub k2 0 32))))
+      (cons (make-cipherstate k1-32 0 0) (make-cipherstate k2-32 0 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. HandshakeState & TransportState (XX, IK, NK)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bidirectional post-handshake transport cipher pair, handshake hash h, and optional peer static key.
+  (struct TransportState
+    (send-cs CipherState)
+    (recv-cs CipherState)
+    (handshake-hash str)
+    (remote-static (? str))
+    (initiator bool))
+
+  ;; Sans-IO handshake machine tracking SymmetricState, pattern, role, message index, and DH keys.
+  (struct HandshakeState
+    (ss SymmetricState)
+    (pattern sym)
+    (initiator bool)
+    (msg-idx i64)
+    (s (? NoiseKeypair))
+    (e (? NoiseKeypair))
+    (rs (? str))
+    (re (? str))
+    (done bool))
+
+  ;; Result of noise-write-message: updated HandshakeState, wire message, and TransportState once complete.
+  (struct HandshakeWriteResult (state HandshakeState) (message str) (transport (? TransportState)))
+
+  ;; Result of noise-read-message: updated HandshakeState, decrypted payload, and TransportState once complete.
+  (struct HandshakeReadResult (state HandshakeState) (payload str) (transport (? TransportState)))
+
+  ;; Result of transport encrypt/decrypt: updated TransportState and output bytes.
+  (struct TransportStepResult (state TransportState) (data str))
+
+  ;; Parse a supported Noise protocol name into (pattern . hash-alg), or Err if unsupported.
+  (def- parse-protocol ((name str)) -> (res/Result (pair sym sym) str)
+    (cond
+      ((equal name "Noise_XX_25519_ChaChaPoly_SHA256") (res/Ok (cons 'xx 'sha256)))
+      ((equal name "Noise_IK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'ik 'sha256)))
+      ((equal name "Noise_NK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'nk 'sha256)))
+      ((equal name "Noise_XX_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'xx 'blake2b)))
+      ((equal name "Noise_IK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'ik 'blake2b)))
+      ((equal name "Noise_NK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'nk 'blake2b)))
+      (t (res/Err "noise: unsupported protocol name"))))
+
+  ;; Return t iff protocol-name is one of the 6 supported Noise XX/IK/NK 25519 ChaChaPoly suites.
+  (def noise-protocol-supported? ((protocol-name str)) -> bool
+    (res/ok-p (parse-protocol protocol-name)))
+
+  ;; Return the total number of handshake messages for a pattern (3 for XX, 2 for IK/NK).
+  (def- pattern-msg-count ((pat sym)) -> i64
+    (if (eq pat 'xx) 3 2))
+
+  ;; Return the ordered token list for message idx of pattern pat.
+  (def- pattern-tokens ((pat sym) (idx i64)) -> (list sym)
+    (cond
+      ((eq pat 'xx)
+       (cond ((fx= idx 0) (list 'e))
+             ((fx= idx 1) (list 'e 'ee 's 'es))
+             (t (list 's 'se))))
+      ((eq pat 'ik)
+       (if (fx= idx 0) (list 'e 'es 's 'ss) (list 'e 'ee 'se)))
+      (t
+       (if (fx= idx 0) (list 'e 'es) (list 'e 'ee)))))
+
+  ;; Validate pattern-specific local/remote static key presence and mix any pre-message keys into ss.
+  (def- init-pattern-state ((ss SymmetricState) (pat sym) (initiator bool)
+                            (local-s (? NoiseKeypair)) (remote-s (? str))) -> (res/Result HandshakeState str)
+    (cond
+      ((eq pat 'xx)
+       (cond
+         ((null local-s) (res/Err "noise: XX requires 32-byte local static keypair"))
+         ((not (and (fx= (len (noisekeypair-priv local-s)) 32) (fx= (len (noisekeypair-pub local-s)) 32)))
+          (res/Err "noise: XX requires 32-byte local static keypair"))
+         ((not (null remote-s)) (res/Err "noise: XX does not take a pre-shared remote static key"))
+         (t (res/Ok (make-handshakestate ss pat initiator 0 local-s nil nil nil nil)))))
+      ((eq pat 'ik)
+       (cond
+         ((null local-s) (res/Err "noise: IK requires 32-byte local static keypair"))
+         ((not (and (fx= (len (noisekeypair-priv local-s)) 32) (fx= (len (noisekeypair-pub local-s)) 32)))
+          (res/Err "noise: IK requires 32-byte local static keypair"))
+         (initiator
+          (cond
+            ((null remote-s) (res/Err "noise: IK initiator requires 32-byte remote static key"))
+            ((not (fx= (len remote-s) 32)) (res/Err "noise: IK initiator requires 32-byte remote static key"))
+            (t (res/Ok (make-handshakestate (sym-mix-hash ss remote-s) pat t 0 local-s nil remote-s nil nil)))))
+         (t
+          (if (not (null remote-s))
+            (res/Err "noise: IK responder does not take a pre-shared remote static key")
+            (res/Ok (make-handshakestate (sym-mix-hash ss (noisekeypair-pub local-s)) pat nil 0 local-s nil nil nil nil))))))
+      (t
+       (cond
+         (initiator
+          (cond
+            ((not (null local-s)) (res/Err "noise: NK initiator does not take a local static key"))
+            ((null remote-s) (res/Err "noise: NK initiator requires 32-byte remote static key"))
+            ((not (fx= (len remote-s) 32)) (res/Err "noise: NK initiator requires 32-byte remote static key"))
+            (t (res/Ok (make-handshakestate (sym-mix-hash ss remote-s) pat t 0 nil nil remote-s nil nil)))))
+         ((null local-s) (res/Err "noise: NK responder requires 32-byte local static keypair"))
+         ((not (and (fx= (len (noisekeypair-priv local-s)) 32) (fx= (len (noisekeypair-pub local-s)) 32)))
+          (res/Err "noise: NK responder requires 32-byte local static keypair"))
+         ((not (null remote-s)) (res/Err "noise: NK responder does not take a pre-shared remote static key"))
+         (t (res/Ok (make-handshakestate (sym-mix-hash ss (noisekeypair-pub local-s)) pat nil 0 local-s nil nil nil nil)))))))
+
+  ;; Initialize a Noise HandshakeState for XX, IK, or NK with prologue and pattern-required static keys.
+  (def noise-handshake-init ((protocol-name str) (initiator bool) (prologue str)
+                             (local-static (? NoiseKeypair)) (remote-static (? str))) -> (res/Result HandshakeState str)
+    (if (fx> (len prologue) (noise-max-prologue-len))
+      (res/Err "noise: prologue exceeds limit")
+      (match (parse-protocol protocol-name)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((pat (car pr))
+                (alg (cdr pr))
+                (ss0 (sym-mix-hash (sym-init protocol-name alg) prologue)))
+           (init-pattern-state ss0 pat initiator local-static remote-static))))))
+
+  ;; Perform one X25519 DH operation, rejecting missing keys or all-zero low-order shared secrets.
+  (def- do-dh ((kp (? NoiseKeypair)) (pub (? str))) -> (res/Result str str)
+    (cond
+      ((null kp) (res/Err "noise: missing local DH keypair"))
+      ((null pub) (res/Err "noise: missing remote DH public key"))
+      (t
+       (match (c/x25519 (noisekeypair-priv kp) pub)
+         ((res/Err e) (res/Err (cat "noise: " e)))
+         ((res/Ok shared) (res/Ok shared))))))
+
+  ;; Apply one DH token ('ee, 'es, 'se, or 'ss) to HandshakeState hs.
+  (def- apply-dh-token ((hs HandshakeState) (tok sym)) -> (res/Result HandshakeState str)
+    (let* ((init (handshakestate-initiator hs))
+           (res-dh (cond
+                     ((eq tok 'ee) (do-dh (handshakestate-e hs) (handshakestate-re hs)))
+                     ((eq tok 'es) (if init (do-dh (handshakestate-e hs) (handshakestate-rs hs))
+                                            (do-dh (handshakestate-s hs) (handshakestate-re hs))))
+                     ((eq tok 'se) (if init (do-dh (handshakestate-s hs) (handshakestate-re hs))
+                                            (do-dh (handshakestate-e hs) (handshakestate-rs hs))))
+                     (t (do-dh (handshakestate-s hs) (handshakestate-rs hs))))))
+      (match res-dh
+        ((res/Err e) (res/Err e))
+        ((res/Ok shared)
+         (res/Ok (make-handshakestate (sym-mix-key (handshakestate-ss hs) shared)
+                   (handshakestate-pattern hs) init (handshakestate-msg-idx hs)
+                   (handshakestate-s hs) (handshakestate-e hs)
+                   (handshakestate-rs hs) (handshakestate-re hs) nil))))))
+
+  ;; Compute exact wire byte overhead of a handshake message (excluding payload bytes) to reject oversized payloads early.
+  (def- write-overhead ((toks (list sym)) (has-k bool) (acc i64)) -> i64
+    (if (null toks)
+      (fx+ acc (if has-k 16 0))
+      (let ((tk (car toks)))
+        (cond
+          ((eq tk 'e) (write-overhead (cdr toks) has-k (fx+ acc 32)))
+          ((eq tk 's) (write-overhead (cdr toks) has-k (fx+ acc (if has-k 48 32))))
+          (t (write-overhead (cdr toks) t acc))))))
+
+  ;; Build a TransportState from a completed SymmetricState (swapping send/recv for responder).
+  (def- build-transport ((hs HandshakeState)) -> TransportState
+    (let* ((ss (handshakestate-ss hs))
+           (pair-cs (sym-split ss))
+           (init (handshakestate-initiator hs))
+           (send-cs (if init (car pair-cs) (cdr pair-cs)))
+           (recv-cs (if init (cdr pair-cs) (car pair-cs))))
+      (make-transportstate send-cs recv-cs (symmetricstate-h ss) (handshakestate-rs hs) init)))
+
+  ;; Process outgoing handshake tokens in order, appending wire bytes into acc, then encrypt payload.
+  (def- write-tokens-loop ((hs HandshakeState) (toks (list sym)) (eph-priv (? str)) (payload str)
+                           (acc (list str))) -> (res/Result HandshakeWriteResult str)
+    (if (null toks)
+      (match (sym-encrypt-and-hash (handshakestate-ss hs) payload)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((wire (bytes-concat (reverse (cons (cdr pr) acc))))
+                (nidx (fx+ (handshakestate-msg-idx hs) 1))
+                (done (fx>= nidx (pattern-msg-count (handshakestate-pattern hs))))
+                (hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                       nidx (handshakestate-s hs) (handshakestate-e hs)
+                       (handshakestate-rs hs) (handshakestate-re hs) done))
+                (tr (if done (build-transport hs1) nil)))
+           (if (fx> (len wire) (noise-max-message-len))
+             (res/Err "noise: handshake message exceeds 65535 bytes")
+             (res/Ok (make-handshakewriteresult hs1 wire tr))))))
+      (let ((tk (car toks)))
+        (cond
+          ((eq tk 'e)
+           (if (null eph-priv)
+             (res/Err "noise: write-message requires 32-byte ephemeral private key for 'e' token")
+             (match (noise-keypair-from-priv eph-priv)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ekp)
+                (let* ((epub (noisekeypair-pub ekp))
+                       (hs1 (make-handshakestate (sym-mix-hash (handshakestate-ss hs) epub)
+                              (handshakestate-pattern hs) (handshakestate-initiator hs)
+                              (handshakestate-msg-idx hs) (handshakestate-s hs) ekp
+                              (handshakestate-rs hs) (handshakestate-re hs) nil)))
+                  (write-tokens-loop hs1 (cdr toks) eph-priv payload (cons epub acc)))))))
+          ((eq tk 's)
+           (let ((skp (handshakestate-s hs)))
+             (if (null skp)
+               (res/Err "noise: missing local static keypair for 's' token")
+               (match (sym-encrypt-and-hash (handshakestate-ss hs) (noisekeypair-pub skp))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (let ((hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                               (handshakestate-msg-idx hs) skp (handshakestate-e hs)
+                               (handshakestate-rs hs) (handshakestate-re hs) nil)))
+                    (write-tokens-loop hs1 (cdr toks) eph-priv payload (cons (cdr pr) acc))))))))
+          (t
+           (match (apply-dh-token hs tk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hs1) (write-tokens-loop hs1 (cdr toks) eph-priv payload acc))))))))
+
+  ;; Emit the next handshake message using caller-supplied ephemeral private key when the message contains 'e'.
+  (def noise-write-message ((hs HandshakeState) (payload str) (ephemeral-priv (? str)))
+    -> (res/Result HandshakeWriteResult str)
+    (let* ((idx (handshakestate-msg-idx hs))
+           (init (handshakestate-initiator hs))
+           (my-turn (if init (fx= (fxand idx 1) 0) (fx= (fxand idx 1) 1))))
+      (cond
+        ((handshakestate-done hs) (res/Err "noise: handshake already complete"))
+        ((not my-turn) (res/Err "noise: out-of-turn write-message"))
+        (t
+         (let* ((toks (pattern-tokens (handshakestate-pattern hs) idx))
+                (ov (write-overhead toks (cipher-has-key? (symmetricstate-cs (handshakestate-ss hs))) 0)))
+           (if (fx> (fx+ (len payload) ov) (noise-max-message-len))
+             (res/Err "noise: handshake message exceeds 65535 bytes")
+             (write-tokens-loop hs toks ephemeral-priv payload nil)))))))
+
+  ;; Process incoming handshake tokens from message[pos..end) and decrypt the trailing payload.
+  (def- read-tokens-loop ((hs HandshakeState) (toks (list sym)) (message str) (pos i64) (end i64))
+    -> (res/Result HandshakeReadResult str)
+    (if (null toks)
+      (match (sym-decrypt-and-hash (handshakestate-ss hs) (sub message pos end))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((nidx (fx+ (handshakestate-msg-idx hs) 1))
+                (done (fx>= nidx (pattern-msg-count (handshakestate-pattern hs))))
+                (hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                       nidx (handshakestate-s hs) (handshakestate-e hs)
+                       (handshakestate-rs hs) (handshakestate-re hs) done))
+                (tr (if done (build-transport hs1) nil)))
+           (res/Ok (make-handshakereadresult hs1 (cdr pr) tr)))))
+      (let ((tk (car toks))
+            (rem (fx- end pos)))
+        (cond
+          ((eq tk 'e)
+           (if (fx< rem 32)
+             (res/Err "noise: truncated handshake message (missing ephemeral key)")
+             (let* ((re (sub message pos (fx+ pos 32)))
+                    (hs1 (make-handshakestate (sym-mix-hash (handshakestate-ss hs) re)
+                           (handshakestate-pattern hs) (handshakestate-initiator hs)
+                           (handshakestate-msg-idx hs) (handshakestate-s hs) (handshakestate-e hs)
+                           (handshakestate-rs hs) re nil)))
+               (read-tokens-loop hs1 (cdr toks) message (fx+ pos 32) end))))
+          ((eq tk 's)
+           (let ((need (if (cipher-has-key? (symmetricstate-cs (handshakestate-ss hs))) 48 32)))
+             (if (fx< rem need)
+               (res/Err "noise: truncated handshake message (missing static key)")
+               (match (sym-decrypt-and-hash (handshakestate-ss hs) (sub message pos (fx+ pos need)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (let ((hs1 (make-handshakestate (car pr) (handshakestate-pattern hs) (handshakestate-initiator hs)
+                               (handshakestate-msg-idx hs) (handshakestate-s hs) (handshakestate-e hs)
+                               (cdr pr) (handshakestate-re hs) nil)))
+                    (read-tokens-loop hs1 (cdr toks) message (fx+ pos need) end)))))))
+          (t
+           (match (apply-dh-token hs tk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hs1) (read-tokens-loop hs1 (cdr toks) message pos end))))))))
+
+  ;; Consume one handshake message of at most 65,535 bytes. Pre-key payloads are unauthenticated.
+  (def noise-read-message ((hs HandshakeState) (message str)) -> (res/Result HandshakeReadResult str)
+    (let* ((idx (handshakestate-msg-idx hs))
+           (init (handshakestate-initiator hs))
+           (my-turn (if init (fx= (fxand idx 1) 1) (fx= (fxand idx 1) 0))))
+      (cond
+        ((handshakestate-done hs) (res/Err "noise: handshake already complete"))
+        ((not my-turn) (res/Err "noise: out-of-turn read-message"))
+        ((fx> (len message) (noise-max-message-len)) (res/Err "noise: handshake message exceeds 65535 bytes"))
+        (t (read-tokens-loop hs (pattern-tokens (handshakestate-pattern hs) idx) message 0 (len message))))))
+
+  ;; Encrypt one transport message (plaintext <= 65,519 bytes) with empty AD under send-cs.
+  (def noise-encrypt-transport ((ts TransportState) (plaintext str)) -> (res/Result TransportStepResult str)
+    (cond
+      ((fx> (len plaintext) (noise-max-transport-plaintext)) (res/Err "noise: transport plaintext exceeds 65519 bytes"))
+      ((not (cipher-has-key? (transportstate-send-cs ts))) (res/Err "noise: missing transport send key"))
+      (t
+       (match (cipher-encrypt-with-ad (transportstate-send-cs ts) "" plaintext)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (res/Ok (make-transportstepresult
+                   (make-transportstate (car pr) (transportstate-recv-cs ts)
+                     (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                     (transportstate-initiator ts))
+                   (cdr pr))))))))
+
+  ;; Decrypt and authenticate one transport message (16..65,535 bytes) with empty AD under recv-cs.
+  (def noise-decrypt-transport ((ts TransportState) (ciphertext str)) -> (res/Result TransportStepResult str)
+    (let ((n (len ciphertext)))
+      (cond
+        ((fx< n 16) (res/Err "noise: transport ciphertext shorter than 16-byte tag"))
+        ((fx> n (noise-max-message-len)) (res/Err "noise: transport ciphertext exceeds 65535 bytes"))
+        ((not (cipher-has-key? (transportstate-recv-cs ts))) (res/Err "noise: missing transport receive key"))
+        (t
+         (match (cipher-decrypt-with-ad (transportstate-recv-cs ts) "" ciphertext)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (res/Ok (make-transportstepresult
+                      (make-transportstate (transportstate-send-cs ts) (car pr)
+                        (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                        (transportstate-initiator ts))
+                      (cdr pr)))))))))
+
+  ;; Rekey the outgoing send CipherState in place per Noise rev 34 Section 4.2.
+  (def noise-rekey-send ((ts TransportState)) -> (res/Result TransportState str)
+    (match (cipher-rekey (transportstate-send-cs ts))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ncs)
+       (res/Ok (make-transportstate ncs (transportstate-recv-cs ts)
+                 (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                 (transportstate-initiator ts))))))
+
+  ;; Rekey the incoming recv CipherState in place per Noise rev 34 Section 4.2.
+  (def noise-rekey-recv ((ts TransportState)) -> (res/Result TransportState str)
+    (match (cipher-rekey (transportstate-recv-cs ts))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ncs)
+       (res/Ok (make-transportstate (transportstate-send-cs ts) ncs
+                 (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                 (transportstate-initiator ts)))))))

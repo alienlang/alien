@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-3 R1: runtime type-error wording parity between the legacy runtime (o1/o2/gc64k/air/air-o2), the portable
+;; runtime (m4b/a64) and alien-eval. Before the fix the portable runtime reported non-integer u8/i32 elements as
+;; "out of range", non-numeric f32 elements as "expected an f64 value, got <type>", <= 1030-argument cat type errors with
+;; the long-apply wording and non-function xa-try thunks with two different messages, while the legacy runtime
+;; reported non-fixnum i64-vec-make sizes as "Index out of bounds" and the legacy code generator reported unary + / *
+;; on a non-number as "Runtime type error".
+
+;; Hides a value's static type so the runtime checks run.
+(def hide ((x any)) -> any x)
+
+;; Returns the error message of a failed xa-try, or the value of a successful one.
+(def msg (r) (if (eq (at r 0) 'err) (at r 1) (list 'ok (at r 1))))
+
+;; Builds a list of n copies of the string "a".
+(def as (n acc) (if (= n 0) acc (as (- n 1) (cons "a" acc))))
+
+(def main () (!try !dyn)
+  (list
+    ;; u8 / i32 elements: non-integers are type errors, out-of-range integers (BigInts included) are range errors
+    (msg (xa-try (lambda () (u8-vec-make 3 (hide 2.5)))))
+    (msg (xa-try (lambda () (u8-vec-from-list (hide (list 1 "s"))))))
+    (msg (xa-try (lambda () (u8-vec-set (u8-vec-make 3 0) 0 (hide nil)))))
+    (msg (xa-try (lambda () (u8-vec-find (u8-vec-make 3 0) (hide 'x) 0))))
+    (msg (xa-try (lambda () (u8-vec-make 3 (hide 256)))))
+    (msg (xa-try (lambda () (u8-vec-make 3 (hide 18446744073709551616)))))
+    (msg (xa-try (lambda () (i32-vec-make 3 (hide 2.5)))))
+    (msg (xa-try (lambda () (i32-vec-from-list (hide (list 1 t))))))
+    (msg (xa-try (lambda () (put (i32-vec-make 3 0) 0 (hide "s")))))
+    (msg (xa-try (lambda () (i32-vec-make 3 (hide 18446744073709551616)))))
+    ;; f32 elements: non-numbers are type errors, BigInts and fixnums convert
+    (msg (xa-try (lambda () (f32-vec-make 3 (hide "s")))))
+    (msg (xa-try (lambda () (f32-vec-from-list (hide (list 1.5 nil))))))
+    (msg (xa-try (lambda () (f32-vec-set (f32-vec-make 3 1.0) 0 (hide 'x)))))
+    (msg (xa-try (lambda () (f32-vec-scale (f32-vec-make 3 1.0) (hide "s")))))
+    (msg (xa-try (lambda () (f32-vec-ref (f32-vec-make 2 (hide 7)) 1))))
+    ;; cat: short calls report "Expected string", only > 1030 arguments use the long-apply wording
+    (msg (xa-try (lambda () (cat "a" "b" (hide 5)))))
+    (msg (xa-try (lambda () (apply cat (list "a" (hide 'x))))))
+    (msg (xa-try (lambda () (apply cat (append (as 1029 nil) (list (hide 5)))))))
+    (msg (xa-try (lambda () (apply cat (append (as 1030 nil) (list (hide 5)))))))
+    ;; xa-try with a non-function thunk
+    (msg (xa-try (lambda () (xa-try (hide 5)))))
+    (msg (xa-try (lambda () (funcall (hide xa-try) (hide nil)))))
+    ;; i64-vec-make with non-fixnum sizes, unary + / * on non-numbers
+    (msg (xa-try (lambda () (slice-to-string (slice (hide "hello") 1 3)))))
+    (msg (xa-try (lambda () (i64-vec-make (hide 2.5) 0))))
+    (msg (xa-try (lambda () (i64-vec-make (hide 18446744073709551616) 0))))
+    (msg (xa-try (lambda () (i64-vec-make (hide "3") 0))))
+    (msg (xa-try (lambda () (i64-vec-len (i64-vec-make (hide 3) 0)))))
+    (msg (xa-try (lambda () (+ (hide "s")))))
+    (msg (xa-try (lambda () (* (hide (list 1))))))
+    (msg (xa-try (lambda () (+ (hide 18446744073709551616)))))))

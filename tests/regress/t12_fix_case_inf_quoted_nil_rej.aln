@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 fix (Opus-2 R55) boundary: the open dispatch under a catch-all still rejects a quoted non-symbol key such
+;; as `'nil`, the two-element list `(quote nil)` that can never match a symbol scrutinee.
+(def one ((m 'ok)) -> i64 (case m (('nil) 1) (t 0)))
+(def main () -> (list i64) (list (one 'ok)))

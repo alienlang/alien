@@ -1,0 +1,884 @@
+;;; lib/acr_h3_qpack.aln -- Pure-Alien RFC 9204 QPACK Static & Dynamic Table Codec for HTTP/3
+;;; Zero external dependencies, 100% pure (--strict-types --caps none). Implements RFC 9204 prefix
+;;; integers, Appendix B Huffman literals via lib/acr_huff.aln, zero-alloc 99-entry static table,
+;;; dynamic table FIFO with RFC 9204 Section 3.2.1 entry sizing & eviction, Required Insert Count
+;;; wire coding (Section 4.5.1.1), encoder stream (0x02) & decoder stream (0x03) instructions,
+;;; post-base & relative indexing, and strict decompression/blocked-stream error enforcement.
+
+(module acr_h3_qpack
+  (export
+    QpackEntry make-qpackentry qpackentry-abs-idx qpackentry-name qpackentry-value qpackentry-size
+    QpackSecRef make-qpacksecref qpacksecref-ric qpacksecref-min-ref
+    QpackTable make-qpacktable qpacktable-max-cap qpacktable-peer-max-cap qpacktable-cap qpacktable-size
+    qpacktable-insert-count qpacktable-dropped-count qpacktable-known-received qpacktable-max-blocked
+    qpacktable-entries qpacktable-unacked qpacktable-unacked-count qpacktable-huff
+    QpackStreamRes qpackstreamres-tbl qpackstreamres-rest qpackstreamres-err
+    QpackEncRes qpackencres-tbl qpackencres-enc-insts qpackencres-block qpackencres-ric
+    QpackDecRes qpackdecres-status qpackdecres-fields qpackdecres-ric qpackdecres-err
+    qpack-static-count qpack-static-name qpack-static-val qpack-static-entry qpack-static-find
+    qpack-encode-int qpack-decode-int qpack-encode-str qpack-decode-str
+    qpack-entry-size qpack-table-new qpack-table-new-encoder qpack-table-set-cap qpack-table-insert
+    qpack-table-get-abs qpack-table-find qpack-table-blocked-count
+    qpack-encode-ric qpack-decode-ric
+    qpack-enc-set-cap qpack-enc-insert-name-ref qpack-enc-insert-literal qpack-enc-duplicate
+    qpack-enc-section-ack qpack-enc-stream-cancel qpack-enc-ic-inc
+    qpack-enc-stream-need qpack-apply-encoder-stream qpack-apply-decoder-stream
+    qpack-encode-field-section-static qpack-decode-field-section-static
+    qpack-encode-section-dyn qpack-encode-section-stream qpack-decode-section-dyn)
+  (import acr_huff :as huff)
+  (import result :as res)
+
+  ;; ==========================================================================
+  ;; 1. Constants, Prefix Integers & Huffman-Capable String Literals
+  ;; ==========================================================================
+
+  ;; Largest prefix integer accepted (2^53 - 1) so arithmetic never overflows 61-bit fixnums.
+  (def- qint-max () -> i64 9007199254740991)
+
+  ;; Maximum uncompressed field section size (RFC 9114 Section 4.2.2) and field line count.
+  (def- max-field-section-size () -> i64 65536)
+  (def- max-field-lines () -> i64 1024)
+
+  ;; Hard ceiling on dynamic table capacity to prevent unbounded memory claims.
+  (def- hard-max-table-cap () -> i64 65536)
+
+  ;; Maximum tracked unacknowledged dynamic field sections per connection (RFC 9204 DoS bound).
+  (def- max-unacked-sections () -> i64 256)
+
+  ;; Emit the continuation bytes of a prefix integer, 7 bits at a time.
+  (def- qint-tail ((v i64) (acc (list str))) -> str
+    (if (fx< v 128) (bytes-concat (reverse (cons (bytes-byte v) acc)))
+      (qint-tail (fxshr v 7) (cons (bytes-byte (fxor 128 (fxand v 127))) acc))))
+
+  ;; Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
+  (def qpack-encode-int ((flags i64) (n i64) (v i64)) -> str
+    (let ((maxp (fx- (fxshl 1 n) 1)))
+      (if (fx< v maxp) (bytes-byte (fxor flags v))
+        (cat (bytes-byte (fxor flags maxp)) (qint-tail (fx- v maxp) nil)))))
+
+  ;; Fold continuation bytes, rejecting shifts beyond 49 bits and values above qint-max.
+  (def- qint-loop ((s str) (off i64) (acc i64) (shift i64)) -> (? (pair i64 i64))
+    (cond
+      ((or (fx>= off (len s)) (fx> shift 49)) nil)
+      ((fx< (byte s off) 128)
+       (let ((v (fx+ acc (fxshl (byte s off) shift))))
+         (if (or (fx< v 0) (fx> v (qint-max))) nil (cons v (fx+ off 1)))))
+      (t (qint-loop s (fx+ off 1) (fx+ acc (fxshl (fxand (byte s off) 127) shift)) (fx+ shift 7)))))
+
+  ;; Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
+  (def qpack-decode-int ((s str) (off i64) (n i64)) -> (? (pair i64 i64))
+    (if (or (fx< off 0) (fx>= off (len s)) (fx< n 1) (fx> n 8)) nil
+      (let* ((maxp (fx- (fxshl 1 n) 1))
+             (v (fxand (byte s off) maxp)))
+        (if (fx< v maxp) (cons v (fx+ off 1)) (qint-loop s (fx+ off 1) maxp 0)))))
+
+  ;; Encode a string literal with an n-bit length prefix under flags, optionally using Huffman coding
+  ;; when use-huff is set and the Huffman form is strictly shorter than raw bytes.
+  (def qpack-encode-str ((flags i64) (n i64) (s str) (use-huff bool) (ht (? huff/HuffTable))) -> str
+    (if (and use-huff (not (null ht)) (fx> (len s) 0))
+      (let ((hs (huff/acr-huff-encode-with ht s)))
+        (if (fx< (len hs) (len s))
+          (cat (qpack-encode-int (fxor flags (fxshl 1 n)) n (len hs)) hs)
+          (cat (qpack-encode-int flags n (len s)) s)))
+      (cat (qpack-encode-int flags n (len s)) s)))
+
+  ;; Decode a string literal whose H bit is bit n of the first byte, enforcing max-out decoded bytes.
+  ;; Rejects Huffman strings when allow-huff is nil, and rejects invalid RFC 7541 padding/EOS when t.
+  (def qpack-decode-str ((s str) (off i64) (n i64) (allow-huff bool) (ht (? huff/HuffTable)) (max-out i64))
+    -> (? (pair str i64))
+    (if (or (fx< off 0) (fx>= off (len s))) nil
+      (let ((hbit (not (fx= (fxand (byte s off) (fxshl 1 n)) 0))))
+        (if (and hbit (not allow-huff)) nil
+          (let ((r (qpack-decode-int s off n)))
+            (if (or (null r) (fx< (car r) 0) (fx> (car r) (fx- (len s) (cdr r)))) nil
+              (let* ((start (cdr r))
+                     (end (fx+ start (car r))))
+                (if (not hbit)
+                  (if (fx> (car r) max-out) nil (cons (sub s start end) end))
+                  (let ((tbl (if (null ht) (huff/acr-huff-build-table) ht)))
+                    (match (huff/acr-huff-decode-range-with tbl s start end max-out)
+                      ((res/Ok v) (cons v end))
+                      ((res/Err _) nil)))))))))))
+
+  ;; ==========================================================================
+  ;; 2. Zero-Allocation RFC 9204 Appendix A Static Table (99 Entries)
+  ;; ==========================================================================
+
+  ;; Number of RFC 9204 static table entries.
+  (def qpack-static-count () -> i64 99)
+
+  ;; Zero-allocation O(1) lookup of static table field name for indices 0..49.
+  (def- st-name-lo ((i i64)) -> str
+    (case i
+      (0 ":authority") (1 ":path") (2 "age") (3 "content-disposition") (4 "content-length")
+      (5 "cookie") (6 "date") (7 "etag") (8 "if-modified-since") (9 "if-none-match")
+      (10 "last-modified") (11 "link") (12 "location") (13 "referer") (14 "set-cookie")
+      (15 ":method") (16 ":method") (17 ":method") (18 ":method") (19 ":method")
+      (20 ":method") (21 ":method") (22 ":scheme") (23 ":scheme") (24 ":status")
+      (25 ":status") (26 ":status") (27 ":status") (28 ":status") (29 "accept")
+      (30 "accept") (31 "accept-encoding") (32 "accept-ranges") (33 "access-control-allow-headers")
+      (34 "access-control-allow-headers") (35 "access-control-allow-origin") (36 "cache-control")
+      (37 "cache-control") (38 "cache-control") (39 "cache-control") (40 "cache-control")
+      (41 "cache-control") (42 "content-encoding") (43 "content-encoding") (44 "content-type")
+      (45 "content-type") (46 "content-type") (47 "content-type") (48 "content-type")
+      (49 "content-type") (t "")))
+
+  ;; Zero-allocation O(1) lookup of static table field name for indices 50..98.
+  (def- st-name-hi ((i i64)) -> str
+    (case i
+      (50 "content-type") (51 "content-type") (52 "content-type") (53 "content-type") (54 "content-type")
+      (55 "range") (56 "strict-transport-security") (57 "strict-transport-security")
+      (58 "strict-transport-security") (59 "vary") (60 "vary") (61 "x-content-type-options")
+      (62 "x-xss-protection") (63 ":status") (64 ":status") (65 ":status") (66 ":status")
+      (67 ":status") (68 ":status") (69 ":status") (70 ":status") (71 ":status")
+      (72 "accept-language") (73 "access-control-allow-credentials") (74 "access-control-allow-credentials")
+      (75 "access-control-allow-headers") (76 "access-control-allow-methods")
+      (77 "access-control-allow-methods") (78 "access-control-allow-methods")
+      (79 "access-control-expose-headers") (80 "access-control-request-headers")
+      (81 "access-control-request-method") (82 "access-control-request-method") (83 "alt-svc")
+      (84 "authorization") (85 "content-security-policy") (86 "early-data") (87 "expect-ct")
+      (88 "forwarded") (89 "if-range") (90 "origin") (91 "purpose") (92 "server")
+      (93 "timing-allow-origin") (94 "upgrade-insecure-requests") (95 "user-agent")
+      (96 "x-forwarded-for") (97 "x-frame-options") (98 "x-frame-options") (t "")))
+
+  ;; Zero-allocation O(1) lookup of static table field value for indices 0..49.
+  (def- st-val-lo ((i i64)) -> str
+    (case i
+      (1 "/") (2 "0") (4 "0") (15 "CONNECT") (16 "DELETE") (17 "GET") (18 "HEAD")
+      (19 "OPTIONS") (20 "POST") (21 "PUT") (22 "http") (23 "https") (24 "103")
+      (25 "200") (26 "304") (27 "404") (28 "503") (29 "*/*") (30 "application/dns-message")
+      (31 "gzip, deflate, br") (32 "bytes") (33 "cache-control") (34 "content-type")
+      (35 "*") (36 "max-age=0") (37 "max-age=2592000") (38 "max-age=604800") (39 "no-cache")
+      (40 "no-store") (41 "public, max-age=31536000") (42 "br") (43 "gzip")
+      (44 "application/dns-message") (45 "application/javascript") (46 "application/json")
+      (47 "application/x-www-form-urlencoded") (48 "image/gif") (49 "image/jpeg") (t "")))
+
+  ;; Zero-allocation O(1) lookup of static table field value for indices 50..98.
+  (def- st-val-hi ((i i64)) -> str
+    (case i
+      (50 "image/png") (51 "text/css") (52 "text/html; charset=utf-8") (53 "text/plain")
+      (54 "text/plain;charset=utf-8") (55 "bytes=0-") (56 "max-age=31536000")
+      (57 "max-age=31536000; includesubdomains") (58 "max-age=31536000; includesubdomains; preload")
+      (59 "accept-encoding") (60 "origin") (61 "nosniff") (62 "1; mode=block") (63 "100")
+      (64 "204") (65 "206") (66 "302") (67 "400") (68 "403") (69 "421") (70 "425")
+      (71 "500") (73 "FALSE") (74 "TRUE") (75 "*") (76 "get") (77 "get, post, options")
+      (78 "options") (79 "content-length") (80 "content-type") (81 "get") (82 "post")
+      (83 "clear") (85 "script-src 'none'; object-src 'none'; base-uri 'none'") (86 "1")
+      (91 "prefetch") (93 "*") (94 "1") (97 "deny") (98 "sameorigin") (t "")))
+
+  ;; Static table field name for index i (0..98).
+  (def qpack-static-name ((i i64)) -> str (if (fx< i 50) (st-name-lo i) (st-name-hi i)))
+
+  ;; Static table field value for index i (0..98).
+  (def qpack-static-val ((i i64)) -> str (if (fx< i 50) (st-val-lo i) (st-val-hi i)))
+
+  ;; Static table entry i (0..98) as (name . value).
+  (def qpack-static-entry ((i i64)) -> (pair str str) (cons (qpack-static-name i) (qpack-static-val i)))
+
+  ;; Linear scan of static table entries from i..98; returns matching index or -1.
+  (def- st-find-loop ((name str) (value str) (want-value bool) (i i64)) -> i64
+    (cond
+      ((fx>= i 99) -1)
+      ((and (equal (qpack-static-name i) name) (or (not want-value) (equal (qpack-static-val i) value))) i)
+      (t (st-find-loop name value want-value (fx+ i 1)))))
+
+  ;; Find first static table entry matching name (and value when want-value), or -1.
+  (def qpack-static-find ((name str) (value str) (want-value bool)) -> i64
+    (st-find-loop name value want-value 0))
+
+  ;; ==========================================================================
+  ;; 3. RFC 9204 Section 3.2 Dynamic Table Ring / FIFO & Section 4.5.1.1 RIC
+  ;; ==========================================================================
+
+  ;; One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size.
+  (struct QpackEntry (abs-idx i64) (name str) (value str) (size i64))
+
+  ;; One unacknowledged field section sent on a stream: its Required Insert Count (> 0) and lowest
+  ;; referenced absolute dynamic entry index (>= 0, < ric).
+  (struct QpackSecRef (ric i64) (min-ref i64))
+
+  ;; QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
+  ;; SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
+  ;; section count, and Huffman table.
+  (struct QpackTable
+    (max-cap i64) (peer-max-cap i64) (cap i64) (size i64) (insert-count i64) (dropped-count i64)
+    (known-received i64) (max-blocked i64) (entries (map i64 QpackEntry))
+    (unacked (map i64 (list QpackSecRef))) (unacked-count i64) (huff huff/HuffTable))
+
+  ;; Result of applying an encoder or decoder unidirectional stream buffer.
+  (struct QpackStreamRes (tbl QpackTable) (rest str) (err i64))
+
+  ;; Result of dynamic QPACK field section encoding: updated table, encoder stream bytes, block, and RIC.
+  (struct QpackEncRes (tbl QpackTable) (enc-insts str) (block str) (ric i64))
+
+  ;; Result of dynamic QPACK field section decoding: status 0 ok, 1 blocked (needs ric), 2 error (512).
+  (struct QpackDecRes (status i64) (fields (list (pair str str))) (ric i64) (err i64))
+
+  ;; RFC 9204 Section 3.2.1 entry size: len(name) + len(value) + 32.
+  (def qpack-entry-size ((name str) (value str)) -> i64
+    (fx+ 32 (fx+ (len name) (len value))))
+
+  ;; Construct an empty QPACK dynamic table bounded by max-cap and max-blocked streams.
+  (def qpack-table-new ((max-cap i64) (max-blocked i64)) -> QpackTable
+    (let ((mc
+            (cond
+              ((fx< max-cap 0) 0)
+              ((fx> max-cap (hard-max-table-cap)) (hard-max-table-cap))
+              (t max-cap)))
+          (mb
+            (cond
+              ((fx< max-blocked 0) 0)
+              ((fx> max-blocked 1024) 1024)
+              (t max-blocked))))
+      (make-qpacktable mc mc 0 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table))))
+
+  ;; Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
+  ;; separately from the active capacity eff-cap (RFC 9204 Section 3.2.3 & Section 4.5.1.1).
+  (def qpack-table-new-encoder ((peer-max-cap i64) (eff-cap i64) (max-blocked i64)) -> (? QpackTable)
+    (if (or (fx< peer-max-cap 0) (fx< eff-cap 0)) nil
+      (let* ((pmc (if (fx> peer-max-cap (qint-max)) (qint-max) peer-max-cap))
+             (lim (if (fx< pmc (hard-max-table-cap)) pmc (hard-max-table-cap)))
+             (ec (if (fx> eff-cap lim) lim eff-cap))
+             (mb
+               (cond
+                 ((fx< max-blocked 0) 0)
+                 ((fx> max-blocked 1024) 1024)
+                 (t max-blocked))))
+        (make-qpacktable ec pmc ec 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table)))))
+
+  ;; Evict oldest entries (lowest absolute indices) until current size <= target-size.
+  (def- evict-loop ((entries (map i64 QpackEntry)) (size i64) (dropped i64) (ic i64) (target i64))
+    -> (pair (map i64 QpackEntry) (pair i64 i64))
+    (if (or (fx<= size target) (fx>= dropped ic))
+      (cons entries (cons size dropped))
+      (let* ((e (get entries dropped))
+             (ns (fx- size (qpackentry-size e))))
+        (evict-loop (del entries dropped) (if (fx< ns 0) 0 ns) (fx+ dropped 1) ic target))))
+
+  ;; Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
+  (def qpack-table-set-cap ((t QpackTable) (new-cap i64)) -> (? QpackTable)
+    (if (or (fx< new-cap 0) (fx> new-cap (qpacktable-max-cap t))) nil
+      (let ((ev (evict-loop (qpacktable-entries t) (qpacktable-size t)
+                  (qpacktable-dropped-count t) (qpacktable-insert-count t) new-cap)))
+        (make-qpacktable (qpacktable-max-cap t) (qpacktable-peer-max-cap t) new-cap (car (cdr ev))
+          (qpacktable-insert-count t) (cdr (cdr ev)) (qpacktable-known-received t)
+          (qpacktable-max-blocked t) (car ev) (qpacktable-unacked t) (qpacktable-unacked-count t)
+          (qpacktable-huff t)))))
+
+  ;; Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
+  (def qpack-table-insert ((t QpackTable) (name str) (value str)) -> (? QpackTable)
+    (let* ((esz (qpack-entry-size name value))
+           (cap (qpacktable-cap t)))
+      (if (fx> esz cap) nil
+        (let* ((ic (qpacktable-insert-count t))
+               (ev (evict-loop (qpacktable-entries t) (qpacktable-size t)
+                     (qpacktable-dropped-count t) ic (fx- cap esz)))
+               (ent (make-qpackentry ic name value esz)))
+          (make-qpacktable (qpacktable-max-cap t) (qpacktable-peer-max-cap t) cap (fx+ (car (cdr ev)) esz)
+            (fx+ ic 1) (cdr (cdr ev)) (qpacktable-known-received t) (qpacktable-max-blocked t)
+            (put (car ev) ic ent) (qpacktable-unacked t) (qpacktable-unacked-count t) (qpacktable-huff t))))))
+
+  ;; Look up a live dynamic table entry by absolute index, or nil if evicted or out of range.
+  (def qpack-table-get-abs ((t QpackTable) (abs i64)) -> (? QpackEntry)
+    (if (or (fx< abs (qpacktable-dropped-count t)) (fx>= abs (qpacktable-insert-count t))) nil
+      (if (has (qpacktable-entries t) abs) (get (qpacktable-entries t) abs) nil)))
+
+  ;; Scan dynamic entries from newest (abs) down to dropped for exact or name-only match; -1 on miss.
+  (def- dyn-find-loop ((entries (map i64 QpackEntry)) (abs i64) (dropped i64)
+                       (name str) (value str) (want-value bool)) -> i64
+    (if (fx< abs dropped) -1
+      (let ((e (get entries abs)))
+        (if (and (equal (qpackentry-name e) name) (or (not want-value) (equal (qpackentry-value e) value)))
+          abs
+          (dyn-find-loop entries (fx- abs 1) dropped name value want-value)))))
+
+  ;; Find the newest live dynamic table entry matching name (and value when want-value), or -1.
+  (def qpack-table-find ((t QpackTable) (name str) (value str) (want-value bool)) -> i64
+    (dyn-find-loop (qpacktable-entries t) (fx- (qpacktable-insert-count t) 1)
+      (qpacktable-dropped-count t) name value want-value))
+
+  ;; RFC 9204 Section 4.5.1.1 wire encoding of Required Insert Count.
+  (def qpack-encode-ric ((max-cap i64) (ric i64)) -> i64
+    (let ((me (fx/ max-cap 32)))
+      (if (or (fx<= ric 0) (fx<= me 0)) 0 (fx+ (fxmod ric (fx* 2 me)) 1))))
+
+  ;; RFC 9204 Section 4.5.1.1 wire decoding of Encoded Insert Count; returns decoded RIC >= 0, or -1 on error.
+  (def qpack-decode-ric ((max-cap i64) (total-inserts i64) (enc-ric i64)) -> i64
+    (if (fx= enc-ric 0) 0
+      (let ((me (fx/ max-cap 32)))
+        (if (fx<= me 0) -1
+          (let ((fr (fx* 2 me)))
+            (if (or (fx< enc-ric 0) (fx> enc-ric fr)) -1
+              (let* ((maxv (fx+ total-inserts me))
+                     (maxw (fx* (fx/ maxv fr) fr))
+                     (r0 (fx+ maxw (fx- enc-ric 1))))
+                (cond
+                  ((fx<= r0 maxv) (if (fx= r0 0) -1 r0))
+                  ((fx<= r0 fr) -1)
+                  (t (let ((r1 (fx- r0 fr))) (if (fx<= r1 0) -1 r1)))))))))))
+
+  ;; ==========================================================================
+  ;; 4. Encoder Stream (0x02) & Decoder Stream (0x03) Instructions
+  ;; ==========================================================================
+
+  ;; Encode Set Dynamic Table Capacity (001xxxxx, 5-bit prefix).
+  (def qpack-enc-set-cap ((cap i64)) -> str (qpack-encode-int 32 5 cap))
+
+  ;; Encode Insert With Name Reference (1Txxxxxx, 6-bit prefix + value string literal).
+  (def qpack-enc-insert-name-ref ((static bool) (idx i64) (val str) (use-huff bool) (ht huff/HuffTable)) -> str
+    (cat (qpack-encode-int (if static 192 128) 6 idx) (qpack-encode-str 0 7 val use-huff ht)))
+
+  ;; Encode Insert With Literal Name (01Hxxxxx, 5-bit prefix name + 7-bit prefix value).
+  (def qpack-enc-insert-literal ((name str) (val str) (use-huff bool) (ht huff/HuffTable)) -> str
+    (cat (qpack-encode-str 64 5 name use-huff ht) (qpack-encode-str 0 7 val use-huff ht)))
+
+  ;; Encode Duplicate (000xxxxx, 5-bit prefix relative dynamic index).
+  (def qpack-enc-duplicate ((rel-idx i64)) -> str (qpack-encode-int 0 5 rel-idx))
+
+  ;; Encode Section Acknowledgment (1xxxxxxx, 7-bit prefix stream id).
+  (def qpack-enc-section-ack ((sid i64)) -> str (qpack-encode-int 128 7 sid))
+
+  ;; Encode Stream Cancellation (01xxxxxx, 6-bit prefix stream id).
+  (def qpack-enc-stream-cancel ((sid i64)) -> str (qpack-encode-int 64 6 sid))
+
+  ;; Encode Insert Count Increment (00xxxxxx, 6-bit prefix increment > 0).
+  (def qpack-enc-ic-inc ((inc i64)) -> str (qpack-encode-int 0 6 inc))
+
+  ;; Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
+  (def- int-trunc-loop ((s str) (off i64) (acc i64) (shift i64) (max-val i64)) -> bool
+    (cond
+      ((or (fx> shift 49) (fx> acc max-val)) nil)
+      ((fx>= off (len s)) t)
+      ((fx< (byte s off) 128) nil)
+      (t
+       (let ((next-acc (fx+ acc (fxshl (fxand (byte s off) 127) shift))))
+         (if (or (fx< next-acc 0) (fx> next-acc max-val))
+           nil
+           (int-trunc-loop s (fx+ off 1) next-acc (fx+ shift 7) max-val))))))
+
+  ;; True when a prefix integer starting at off is truncated and can still decode <= max-val.
+  (def- int-truncated-bounded-p ((s str) (off i64) (n i64) (max-val i64)) -> bool
+    (let ((lim (len s)))
+      (cond
+        ((fx< max-val 0) nil)
+        ((fx>= off lim) t)
+        (t
+         (let ((maxp (fx- (fxshl 1 n) 1)))
+           (if (or (fx< (fxand (byte s off) maxp) maxp) (fx> maxp max-val))
+             nil
+             (int-trunc-loop s (fx+ off 1) maxp 0 max-val)))))))
+
+  ;; True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+  (def- int-truncated-p ((s str) (off i64) (n i64)) -> bool
+    (int-truncated-bounded-p s off n (qint-max)))
+
+  ;; True when a string literal starting at off is truncated and its declared length fits in max-len.
+  (def- str-truncated-p ((s str) (off i64) (n i64) (max-len i64)) -> bool
+    (cond
+      ((fx< max-len 0) nil)
+      ((fx>= off (len s)) t)
+      (t
+       (let ((r (qpack-decode-int s off n)))
+         (if (null r) (int-truncated-bounded-p s off n max-len)
+           (and (fx>= (car r) 0) (fx<= (car r) max-len) (fx> (car r) (fx- (len s) (cdr r)))))))))
+
+  ;; Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+  (def- enc-ref-name ((tbl QpackTable) (is-st bool) (idx i64)) -> (? str)
+    (if is-st
+      (if (or (fx< idx 0) (fx>= idx 99)) nil (qpack-static-name idx))
+      (let ((e (qpack-table-get-abs tbl (fx- (fx- (qpacktable-insert-count tbl) 1) idx))))
+        (if (null e) nil (qpackentry-name e)))))
+
+  ;; Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+  ;; 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+  (def- str-need-bytes ((s str) (off i64) (n i64) (max-len i64) (tail i64)) -> i64
+    (let ((slen (len s)))
+      (cond
+        ((fx< max-len 0) -1)
+        ((fx>= off slen) (fx+ off (fx+ 1 tail)))
+        (t
+         (let ((r (qpack-decode-int s off n)))
+           (if (null r)
+             (if (int-truncated-bounded-p s off n max-len) (fx+ slen 1) -1)
+             (let ((dlen (car r))
+                   (start (cdr r)))
+               (if (or (fx< dlen 0) (fx> dlen max-len))
+                 -1
+                 (let ((need (fx+ (fx+ start dlen) tail)))
+                   (if (fx> need slen) need 0))))))))))
+
+  ;; Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+  ;; can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+  (def qpack-enc-stream-need ((tbl QpackTable) (buf str)) -> i64
+    (let ((slen (len buf)))
+      (if (fx= slen 0)
+        0
+        (let ((b (byte buf 0))
+              (cap (qpacktable-cap tbl)))
+          (cond
+            ((fx= (fxand b 128) 128)
+             (if (fx< cap 32) -1
+               (let* ((is-st (fx= (fxand b 64) 64))
+                      (ri (qpack-decode-int buf 0 6)))
+                 (if (null ri)
+                   (if (int-truncated-bounded-p buf 0 6 (if is-st 98 (fx- (qpacktable-insert-count tbl) 1)))
+                     (fx+ slen 1) -1)
+                   (let ((nm (enc-ref-name tbl is-st (car ri))))
+                     (if (null nm) -1
+                       (str-need-bytes buf (cdr ri) 7 (fx- (fx- cap 32) (len nm)) 0)))))))
+            ((fx= (fxand b 192) 64)
+             (let* ((name-max (fx- cap 32))
+                    (nn (str-need-bytes buf 0 5 name-max 1)))
+               (if (not (fx= nn 0)) nn
+                 (let ((rn (qpack-decode-str buf 0 5 t (qpacktable-huff tbl) name-max)))
+                   (if (null rn) -1
+                     (str-need-bytes buf (cdr rn) 7 (fx- name-max (len (car rn))) 0))))))
+            ((fx= (fxand b 224) 32)
+             (let ((rc (qpack-decode-int buf 0 5)))
+               (cond
+                 ((null rc)
+                  (if (int-truncated-bounded-p buf 0 5 (qpacktable-max-cap tbl)) (fx+ slen 1) -1))
+                 ((or (fx< (car rc) 0) (fx> (car rc) (qpacktable-max-cap tbl)))
+                  -1)
+                 (t 0))))
+            (t
+             (let ((rd (qpack-decode-int buf 0 5)))
+               (if (null rd)
+                 (if (int-truncated-bounded-p buf 0 5 (fx- (qpacktable-insert-count tbl) 1)) (fx+ slen 1) -1)
+                 0))))))))
+
+  ;; Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+  (def- enc-inst-name-ref ((tbl QpackTable) (s str) (off i64) (is-st bool)) -> (pair i64 (pair QpackTable i64))
+    (let ((cap (qpacktable-cap tbl))
+          (ht (qpacktable-huff tbl)))
+      (if (fx< cap 32) (cons 2 (cons tbl off))
+        (let ((ri (qpack-decode-int s off 6)))
+          (if (null ri)
+            (cons (if (int-truncated-bounded-p s off 6 (if is-st 98 (fx- (qpacktable-insert-count tbl) 1))) 1 2)
+              (cons tbl off))
+            (let ((nm (enc-ref-name tbl is-st (car ri))))
+              (if (null nm) (cons 2 (cons tbl off))
+                (let ((val-max (fx- (fx- cap 32) (len nm))))
+                  (if (fx< val-max 0) (cons 2 (cons tbl off))
+                    (let ((rv (qpack-decode-str s (cdr ri) 7 t ht val-max)))
+                      (if (null rv)
+                        (cons (if (str-truncated-p s (cdr ri) 7 val-max) 1 2) (cons tbl off))
+                        (let ((t2 (qpack-table-insert tbl nm (car rv))))
+                          (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))))))))
+
+  ;; Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+  (def- enc-inst-lit-name ((tbl QpackTable) (s str) (off i64)) -> (pair i64 (pair QpackTable i64))
+    (let ((name-max (fx- (qpacktable-cap tbl) 32))
+          (ht (qpacktable-huff tbl)))
+      (if (fx< name-max 0) (cons 2 (cons tbl off))
+        (let ((rn (qpack-decode-str s off 5 t ht name-max)))
+          (if (null rn)
+            (cons (if (str-truncated-p s off 5 name-max) 1 2) (cons tbl off))
+            (let ((val-max (fx- name-max (len (car rn)))))
+              (if (fx< val-max 0) (cons 2 (cons tbl off))
+                (let ((rv (qpack-decode-str s (cdr rn) 7 t ht val-max)))
+                  (if (null rv)
+                    (cons (if (str-truncated-p s (cdr rn) 7 val-max) 1 2) (cons tbl off))
+                    (let ((t2 (qpack-table-insert tbl (car rn) (car rv))))
+                      (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))))))
+
+  ;; Apply one QPACK encoder stream instruction at off; returns (status . (tbl . next-off)) where
+  ;; status 0 = consumed, 1 = need more bytes, 2 = QPACK_ENCODER_STREAM_ERROR (513).
+  (def- enc-inst-step ((tbl QpackTable) (s str) (off i64)) -> (pair i64 (pair QpackTable i64))
+    (let ((b (byte s off)))
+      (cond
+        ((fx= (fxand b 128) 128) (enc-inst-name-ref tbl s off (fx= (fxand b 64) 64)))
+        ((fx= (fxand b 192) 64) (enc-inst-lit-name tbl s off))
+        ((fx= (fxand b 224) 32)
+         (let ((rc (qpack-decode-int s off 5)))
+           (if (null rc)
+             (cons (if (int-truncated-bounded-p s off 5 (qpacktable-max-cap tbl)) 1 2) (cons tbl off))
+             (let ((t2 (qpack-table-set-cap tbl (car rc))))
+               (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rc))))))))
+        (t
+         (let ((rd (qpack-decode-int s off 5)))
+           (if (null rd)
+             (cons (if (int-truncated-bounded-p s off 5 (fx- (qpacktable-insert-count tbl) 1)) 1 2) (cons tbl off))
+             (let ((e (qpack-table-get-abs tbl (fx- (fx- (qpacktable-insert-count tbl) 1) (car rd)))))
+               (if (null e) (cons 2 (cons tbl off))
+                 (let ((t2 (qpack-table-insert tbl (qpackentry-name e) (qpackentry-value e))))
+                   (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rd)))))))))))))
+
+  ;; Fold encoder stream instructions over buf[off..len(buf)).
+  (def- enc-stream-loop ((tbl QpackTable) (buf str) (off i64)) -> QpackStreamRes
+    (if (fx>= off (len buf)) (make-qpackstreamres tbl "" 0)
+      (let ((r (enc-inst-step tbl buf off)))
+        (cond
+          ((fx= (car r) 0) (enc-stream-loop (car (cdr r)) buf (cdr (cdr r))))
+          ((fx= (car r) 1) (make-qpackstreamres tbl (sub buf off (len buf)) 0))
+          (t (make-qpackstreamres tbl "" 513))))))
+
+  ;; Apply incoming bytes from the peer's QPACK encoder stream (0x02); err=513 on protocol violation.
+  (def qpack-apply-encoder-stream ((tbl QpackTable) (buf str)) -> QpackStreamRes
+    (enc-stream-loop tbl buf 0))
+
+  ;; Fold decoder stream (0x03) instructions over buf[off..len(buf)); err=514 on protocol violation.
+  (def- dec-stream-loop ((tbl QpackTable) (buf str) (off i64)) -> QpackStreamRes
+    (if (fx>= off (len buf)) (make-qpackstreamres tbl "" 0)
+      (let ((b (byte buf off)))
+        (cond
+          ((fx= (fxand b 128) 128)
+           (let ((r (qpack-decode-int buf off 7)))
+             (cond
+               ((null r) (if (int-truncated-p buf off 7) (make-qpackstreamres tbl (sub buf off (len buf)) 0) (make-qpackstreamres tbl "" 514)))
+               ((fx< (car r) 0) (make-qpackstreamres tbl "" 514))
+               (t
+                (let* ((sid (car r))
+                       (ua (qpacktable-unacked tbl)))
+                  (if (or (not (has ua sid)) (null (get ua sid)))
+                    (make-qpackstreamres tbl "" 514)
+                    (let* ((refs (get ua sid))
+                           (ref (car refs))
+                           (rest-refs (cdr refs))
+                           (ua2 (if (null rest-refs) (del ua sid) (put ua sid rest-refs)))
+                           (uc2 (let ((n (fx- (qpacktable-unacked-count tbl) 1))) (if (fx< n 0) 0 n)))
+                           (kr (qpacktable-known-received tbl))
+                           (kr2 (if (fx> (qpacksecref-ric ref) kr) (qpacksecref-ric ref) kr))
+                           (tbl2 (qpacktable-with-unacked-count
+                                   (qpacktable-with-known-received (qpacktable-with-unacked tbl ua2) kr2)
+                                   uc2)))
+                      (dec-stream-loop tbl2 buf (cdr r)))))))))
+          ((fx= (fxand b 192) 64)
+           (let ((r (qpack-decode-int buf off 6)))
+             (cond
+               ((null r) (if (int-truncated-p buf off 6) (make-qpackstreamres tbl (sub buf off (len buf)) 0) (make-qpackstreamres tbl "" 514)))
+               ((fx< (car r) 0) (make-qpackstreamres tbl "" 514))
+               (t
+                (let* ((sid (car r))
+                       (ua (qpacktable-unacked tbl))
+                       (tbl2 (if (has ua sid)
+                               (let* ((drop-n (len (get ua sid)))
+                                      (uc2 (fx- (qpacktable-unacked-count tbl) drop-n)))
+                                 (qpacktable-with-unacked-count
+                                   (qpacktable-with-unacked tbl (del ua sid))
+                                   (if (fx< uc2 0) 0 uc2)))
+                               tbl)))
+                  (dec-stream-loop tbl2 buf (cdr r)))))))
+          (t
+           (let ((r (qpack-decode-int buf off 6)))
+             (cond
+               ((null r) (if (int-truncated-p buf off 6) (make-qpackstreamres tbl (sub buf off (len buf)) 0) (make-qpackstreamres tbl "" 514)))
+               ((or (fx<= (car r) 0) (fx> (fx+ (qpacktable-known-received tbl) (car r)) (qpacktable-insert-count tbl)))
+                (make-qpackstreamres tbl "" 514))
+               (t (dec-stream-loop
+                    (qpacktable-with-known-received tbl (fx+ (qpacktable-known-received tbl) (car r)))
+                    buf (cdr r))))))))))
+
+  ;; Apply incoming bytes from the peer's QPACK decoder stream (0x03); err=514 on protocol violation.
+  (def qpack-apply-decoder-stream ((tbl QpackTable) (buf str)) -> QpackStreamRes
+    (dec-stream-loop tbl buf 0))
+
+  ;; ==========================================================================
+  ;; 5. Field Section Encoding & Decoding (Static Fast Path + Dynamic RFC 9204)
+  ;; ==========================================================================
+
+  ;; Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
+  (def- enc-field-fast ((name str) (value str)) -> str
+    (cond
+      ((and (equal name ":method") (equal value "GET")) (bytes-byte 209))
+      ((and (equal name ":method") (equal value "POST")) (bytes-byte 212))
+      ((and (equal name ":scheme") (equal value "https")) (bytes-byte 215))
+      ((and (equal name ":status") (equal value "200")) (bytes-byte 217))
+      ((and (equal name ":path") (equal value "/")) (bytes-byte 193))
+      ((equal name ":path") (cat (bytes-byte 81) (qpack-encode-str 0 7 value nil nil)))
+      ((and (equal name ":authority") (fx> (len value) 0)) (cat (bytes-byte 80) (qpack-encode-str 0 7 value nil nil)))
+      ((equal name "content-length")
+       (if (equal value "0") (bytes-byte 196) (cat (bytes-byte 84) (qpack-encode-str 0 7 value nil nil))))
+      ((and (equal name "x-content-type-options") (equal value "nosniff")) (bytes-byte 253))
+      ((equal name "content-type")
+       (cond
+         ((equal value "application/json") (bytes-byte 238))
+         ((equal value "text/html; charset=utf-8") (bytes-byte 244))
+         ((equal value "text/plain") (bytes-byte 245))
+         ((or (equal value "application/json; charset=utf-8") (equal value "text/plain; charset=utf-8"))
+          (cat (bytes-byte 95) (bytes-byte 29) (qpack-encode-str 0 7 value nil nil)))
+         (t "")))
+      (t "")))
+
+  ;; Encode one field line using only the static table and raw literals.
+  (def- enc-field-static ((name str) (value str)) -> str
+    (let ((fast (enc-field-fast name value)))
+      (if (fx> (len fast) 0) fast
+        (let ((exact (qpack-static-find name value t)))
+          (if (fx>= exact 0) (qpack-encode-int 192 6 exact)
+            (let ((ni (qpack-static-find name "" nil)))
+              (if (fx>= ni 0) (cat (qpack-encode-int 80 4 ni) (qpack-encode-str 0 7 value nil nil))
+                (cat (qpack-encode-str 32 3 name nil nil) (qpack-encode-str 0 7 value nil nil)))))))))
+
+  ;; Encode static-only field lines in order.
+  (def- enc-fields-static ((fs (list (pair str str))) (acc (list str))) -> str
+    (if (null fs) (bytes-concat (reverse acc))
+      (enc-fields-static (cdr fs) (cons (enc-field-static (car (car fs)) (cdr (car fs))) acc))))
+
+  ;; Encode a static-only field section (Required Insert Count = 0, Delta Base = 0).
+  (def qpack-encode-field-section-static ((fields (list (pair str str)))) -> str
+    (cat (bytes-byte 0) (bytes-byte 0) (enc-fields-static fields nil)))
+
+  ;; Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
+  (def- dec-field-static ((s str) (off i64)) -> (? (pair (pair str str) i64))
+    (let ((b (byte s off)))
+      (cond
+        ((fx= (fxand b 192) 192)
+         (let ((r (qpack-decode-int s off 6)))
+           (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
+             (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r)))))
+        ((fx= (fxand b 208) 80)
+         (let ((r (qpack-decode-int s off 4)))
+           (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
+             (let ((v (qpack-decode-str s (cdr r) 7 nil nil (max-field-section-size))))
+               (if (null v) nil (cons (cons (qpack-static-name (car r)) (car v)) (cdr v)))))))
+        ((fx= (fxand b 224) 32)
+         (let ((nm (qpack-decode-str s off 3 nil nil (max-field-section-size))))
+           (if (null nm) nil
+             (let ((v (qpack-decode-str s (cdr nm) 7 nil nil (max-field-section-size))))
+               (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
+        (t nil))))
+
+  ;; Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+  (def- dec-fields-static ((s str) (off i64) (size i64) (n i64) (acc (list (pair str str))))
+    -> (? (list (pair str str)))
+    (if (fx>= off (len s)) (reverse acc)
+      (let ((r (dec-field-static s off)))
+        (if (null r) nil
+          (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
+            (if (or (fx> sz (max-field-section-size)) (fx>= n (max-field-lines))) nil
+              (dec-fields-static s (cdr r) sz (fx+ n 1) (cons (car r) acc))))))))
+
+  ;; Decode a static-only field section (zero RIC, non-negative base, no dynamic refs or Huffman).
+  (def qpack-decode-field-section-static ((s str)) -> (? (list (pair str str)))
+    (let ((ric (qpack-decode-int s 0 8)))
+      (if (or (null ric) (not (fx= (car ric) 0)) (fx>= (cdr ric) (len s)) (fx= (fxand (byte s (cdr ric)) 128) 128)) nil
+        (let ((base (qpack-decode-int s (cdr ric) 7)))
+          (if (null base) nil (dec-fields-static s (cdr base) 0 0 nil))))))
+
+  ;; Minimum referenced absolute index across a stream's unacknowledged sections.
+  (def- refs-min-abs ((rs (list QpackSecRef)) (best i64)) -> i64
+    (if (null rs) best
+      (let ((m (qpacksecref-min-ref (car rs))))
+        (refs-min-abs (cdr rs) (if (fx< m best) m best)))))
+
+  ;; Minimum referenced absolute index across all streams in unacked, bounded above by best.
+  (def- unacked-min-abs ((ua (map i64 (list QpackSecRef))) (ks (list i64)) (best i64)) -> i64
+    (if (null ks) best (unacked-min-abs ua (cdr ks) (refs-min-abs (get ua (car ks)) best))))
+
+  ;; Exclusive upper bound on absolute indices safe to evict (never evict unacked or >= known-received).
+  (def- safe-evict-limit ((tbl QpackTable) (cur-min-abs i64)) -> i64
+    (let* ((kr (qpacktable-known-received tbl))
+           (u (if (fx<= (qpacktable-unacked-count tbl) 0) kr
+                (unacked-min-abs (qpacktable-unacked tbl) (map-keys (qpacktable-unacked tbl)) kr))))
+      (if (and (fx>= cur-min-abs 0) (fx< cur-min-abs u)) cur-min-abs u)))
+
+  ;; True when evicting only entries strictly below lim suffices to bring table size <= target.
+  (def- can-evict-to ((entries (map i64 QpackEntry)) (size i64) (dropped i64) (lim i64) (target i64)) -> bool
+    (cond
+      ((fx<= size target) t)
+      ((fx>= dropped lim) nil)
+      (t
+       (let ((ns (fx- size (qpackentry-size (get entries dropped)))))
+         (can-evict-to entries (if (fx< ns 0) 0 ns) (fx+ dropped 1) lim target)))))
+
+  ;; True when any unacknowledged section in rs has Required Insert Count > known-received.
+  (def- refs-blocking-p ((rs (list QpackSecRef)) (kr i64)) -> bool
+    (cond ((null rs) nil) ((fx> (qpacksecref-ric (car rs)) kr) t) (t (refs-blocking-p (cdr rs) kr))))
+
+  ;; Count streams with at least one potentially blocking unacknowledged section.
+  (def- count-blocked-loop ((ua (map i64 (list QpackSecRef))) (ks (list i64)) (kr i64) (acc i64)) -> i64
+    (if (null ks) acc
+      (count-blocked-loop ua (cdr ks) kr (if (refs-blocking-p (get ua (car ks)) kr) (fx+ acc 1) acc))))
+
+  ;; Number of currently potentially-blocking streams tracked by encoder table tbl (RFC 9204 Section 2.1.2).
+  (def qpack-table-blocked-count ((tbl QpackTable)) -> i64
+    (if (fx<= (qpacktable-unacked-count tbl) 0) 0
+      (count-blocked-loop (qpacktable-unacked tbl) (map-keys (qpacktable-unacked tbl)) (qpacktable-known-received tbl) 0)))
+
+  ;; True when stream sid is permitted to emit a blocking section (RIC > known-received) under max-blocked.
+  (def- can-block-stream ((tbl QpackTable) (sid i64)) -> bool
+    (let ((mb (qpacktable-max-blocked tbl)))
+      (cond
+        ((fx<= mb 0) nil)
+        ((and (fx>= sid 0) (has (qpacktable-unacked tbl) sid)
+              (refs-blocking-p (get (qpacktable-unacked tbl) sid) (qpacktable-known-received tbl))) t)
+        (t (fx< (qpack-table-blocked-count tbl) mb)))))
+
+  ;; Encode a literal field line with static name ref when available, else literal name.
+  (def- enc-lit-field ((sni i64) (name str) (value str) (use-huff bool) (ht huff/HuffTable)) -> str
+    (if (fx>= sni 0)
+      (cat (qpack-encode-int 80 4 sni) (qpack-encode-str 0 7 value use-huff ht))
+      (cat (qpack-encode-str 32 3 name use-huff ht) (qpack-encode-str 0 7 value use-huff ht))))
+
+  ;; Encode one field line with safe eviction and peer blocked-stream enforcement; tracks (max-abs . min-abs).
+  ;; Returns (tbl . (inst-str . (field-line-str . (max-abs . min-abs)))).
+  (def- enc-field-dyn ((tbl QpackTable) (base i64) (name str) (value str) (use-huff bool)
+                       (can-block bool) (max-abs i64) (min-abs i64))
+    -> (pair QpackTable (pair str (pair str (pair i64 i64))))
+    (let* ((ht (qpacktable-huff tbl))
+           (fast (enc-field-fast name value))
+           (mm (cons max-abs min-abs)))
+      (if (fx> (len fast) 0)
+        (cons tbl (cons "" (cons fast mm)))
+        (let ((sexact (qpack-static-find name value t)))
+          (if (fx>= sexact 0)
+            (cons tbl (cons "" (cons (qpack-encode-int 192 6 sexact) mm)))
+            (let* ((max-ref (if can-block (fx- (qpacktable-insert-count tbl) 1) (fx- (qpacktable-known-received tbl) 1)))
+                   (dexact (dyn-find-loop (qpacktable-entries tbl) max-ref (qpacktable-dropped-count tbl) name value t)))
+              (if (fx>= dexact 0)
+                (let* ((line (if (fx< dexact base)
+                               (qpack-encode-int 128 6 (fx- (fx- base 1) dexact))
+                               (qpack-encode-int 16 4 (fx- dexact base))))
+                       (nmax (if (fx> dexact max-abs) dexact max-abs))
+                       (nmin (if (or (fx< min-abs 0) (fx< dexact min-abs)) dexact min-abs)))
+                  (cons tbl (cons "" (cons line (cons nmax nmin)))))
+                (let* ((esz (qpack-entry-size name value))
+                       (cap (qpacktable-cap tbl))
+                       (sni (qpack-static-find name "" nil))
+                       (lit (enc-lit-field sni name value use-huff ht))
+                       (already (and (not can-block) (fx>= (qpack-table-find tbl name value t) 0)))
+                       (ev-lim (safe-evict-limit tbl min-abs))
+                       (safe-ins (and (not already) (fx> cap 0) (fx<= esz cap)
+                                      (can-evict-to (qpacktable-entries tbl) (qpacktable-size tbl)
+                                        (qpacktable-dropped-count tbl) ev-lim (fx- cap esz)))))
+                  (if (not safe-ins)
+                    (cons tbl (cons "" (cons lit mm)))
+                    (let* ((dni (if (fx>= sni 0) -1 (qpack-table-find tbl name "" nil)))
+                           (inst (cond
+                                   ((fx>= sni 0) (qpack-enc-insert-name-ref t sni value use-huff ht))
+                                   ((fx>= dni 0)
+                                    (qpack-enc-insert-name-ref nil (fx- (fx- (qpacktable-insert-count tbl) 1) dni)
+                                      value use-huff ht))
+                                   (t (qpack-enc-insert-literal name value use-huff ht))))
+                           (t2 (qpack-table-insert tbl name value)))
+                      (cond
+                        ((null t2) (cons tbl (cons "" (cons lit mm))))
+                        ((not can-block) (cons t2 (cons inst (cons lit mm))))
+                        (t
+                         (let* ((nabs (fx- (qpacktable-insert-count t2) 1))
+                                (line (qpack-encode-int 16 4 (fx- nabs base)))
+                                (nmax (if (fx> nabs max-abs) nabs max-abs))
+                                (nmin (if (or (fx< min-abs 0) (fx< nabs min-abs)) nabs min-abs)))
+                           (cons t2 (cons inst (cons line (cons nmax nmin)))))))))))))))))
+
+  ;; Fold dynamic field line encoding across fields with fixed Base = initial insert-count.
+  (def- enc-fields-dyn-loop ((tbl QpackTable) (sid i64) (base i64) (fs (list (pair str str))) (use-huff bool)
+                             (can-block bool) (insts (list str)) (lines (list str)) (max-abs i64) (min-abs i64)) -> QpackEncRes
+    (if (null fs)
+      (let* ((ric (if (fx< max-abs 0) 0 (fx+ max-abs 1)))
+             (eric (qpack-encode-ric (qpacktable-peer-max-cap tbl) ric))
+             (prefix (cond
+                       ((fx= ric 0) (cat (bytes-byte 0) (bytes-byte 0)))
+                       ((fx>= base ric) (cat (qpack-encode-int 0 8 eric) (qpack-encode-int 0 7 (fx- base ric))))
+                       (t (cat (qpack-encode-int 0 8 eric) (qpack-encode-int 128 7 (fx- (fx- ric base) 1))))))
+             (tbl2 (if (fx<= ric 0) tbl
+                     (let* ((ua (qpacktable-unacked tbl))
+                            (prev (if (has ua sid) (get ua sid) nil)))
+                       (qpacktable-with-unacked-count
+                         (qpacktable-with-unacked tbl (put ua sid (append prev (list (make-qpacksecref ric min-abs)))))
+                         (fx+ (qpacktable-unacked-count tbl) 1))))))
+        (make-qpackencres tbl2 (bytes-concat (reverse insts))
+          (cat prefix (bytes-concat (reverse lines))) ric))
+      (let* ((f (car fs))
+             (r (enc-field-dyn tbl base (car f) (cdr f) use-huff can-block max-abs min-abs))
+             (t2 (car r))
+             (inst (car (cdr r)))
+             (line (car (cdr (cdr r))))
+             (mm (cdr (cdr (cdr r)))))
+        (enc-fields-dyn-loop t2 sid base (cdr fs) use-huff can-block
+          (if (fx> (len inst) 0) (cons inst insts) insts) (cons line lines) (car mm) (cdr mm)))))
+
+  ;; Encode a field section for stream sid using QPACK dynamic table tbl (static-only when cap == 0
+  ;; or when tracked unacknowledged sections reach max-unacked-sections).
+  (def qpack-encode-section-stream ((tbl QpackTable) (sid i64) (fields (list (pair str str))) (use-huff bool)) -> QpackEncRes
+    (if (or (fx<= (qpacktable-cap tbl) 0) (fx>= (qpacktable-unacked-count tbl) (max-unacked-sections)))
+      (make-qpackencres tbl "" (qpack-encode-field-section-static fields) 0)
+      (enc-fields-dyn-loop tbl sid (qpacktable-insert-count tbl) fields use-huff (can-block-stream tbl sid) nil nil -1 -1)))
+
+  ;; Encode a field section using QPACK dynamic table tbl without an explicit stream id (sid = -1).
+  (def qpack-encode-section-dyn ((tbl QpackTable) (fields (list (pair str str))) (use-huff bool)) -> QpackEncRes
+    (qpack-encode-section-stream tbl -1 fields use-huff))
+
+  ;; Look up a dynamic entry at abs-idx, verifying it is strictly below ric and not evicted.
+  (def- dyn-checked ((tbl QpackTable) (abs i64) (ric i64)) -> (? QpackEntry)
+    (if (or (fx< abs 0) (fx>= abs ric)) nil (qpack-table-get-abs tbl abs)))
+
+  ;; Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
+  (def- dec-field-dyn ((tbl QpackTable) (base i64) (ric i64) (s str) (off i64)) -> (? (pair (pair str str) i64))
+    (let ((b (byte s off))
+          (ht (qpacktable-huff tbl))
+          (lim (max-field-section-size)))
+      (cond
+        ((fx= (fxand b 128) 128)
+         (let ((is-st (fx= (fxand b 64) 64))
+               (r (qpack-decode-int s off 6)))
+           (cond
+             ((null r) nil)
+             (is-st
+              (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
+                (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r))))
+             (t
+              (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
+                (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r))))))))
+        ((fx= (fxand b 240) 16)
+         (let ((r (qpack-decode-int s off 4)))
+           (if (null r) nil
+             (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
+               (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r)))))))
+        ((fx= (fxand b 192) 64)
+         (let ((is-st (fx= (fxand b 16) 16))
+               (r (qpack-decode-int s off 4)))
+           (if (null r)
+             nil
+             (let ((v (qpack-decode-str s (cdr r) 7 t ht lim)))
+               (cond
+                 ((null v) nil)
+                 (is-st
+                  (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
+                    (cons (cons (qpack-static-name (car r)) (car v)) (cdr v))))
+                 (t
+                  (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
+                    (if (null e) nil (cons (cons (qpackentry-name e) (car v)) (cdr v))))))))))
+        ((fx= (fxand b 224) 32)
+         (let ((nm (qpack-decode-str s off 3 t ht lim)))
+           (if (null nm) nil
+             (let ((v (qpack-decode-str s (cdr nm) 7 t ht lim)))
+               (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
+        ((fx= (fxand b 240) 0)
+         (let ((r (qpack-decode-int s off 3)))
+           (if (null r) nil
+             (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
+               (if (null e) nil
+                 (let ((v (qpack-decode-str s (cdr r) 7 t ht lim)))
+                   (if (null v) nil (cons (cons (qpackentry-name e) (car v)) (cdr v)))))))))
+        (t nil))))
+
+  ;; Decode dynamic field lines until end of section, enforcing size and line-count limits.
+  (def- dec-fields-dyn-loop ((tbl QpackTable) (base i64) (ric i64) (s str) (off i64) (size i64) (n i64)
+                             (acc (list (pair str str)))) -> QpackDecRes
+    (if (fx>= off (len s)) (make-qpackdecres 0 (reverse acc) ric 0)
+      (let ((r (dec-field-dyn tbl base ric s off)))
+        (if (null r) (make-qpackdecres 2 nil 0 512)
+          (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
+            (if (or (fx> sz (max-field-section-size)) (fx>= n (max-field-lines)))
+              (make-qpackdecres 2 nil 0 512)
+              (dec-fields-dyn-loop tbl base ric s (cdr r) sz (fx+ n 1) (cons (car r) acc))))))))
+
+  ;; Decode a QPACK field section against dynamic table tbl: returns status 0 (ok), 1 (blocked on ric),
+  ;; or 2 (QPACK_DECOMPRESSION_FAILED = 512).
+  (def qpack-decode-section-dyn ((tbl QpackTable) (s str)) -> QpackDecRes
+    (let ((eric (qpack-decode-int s 0 8)))
+      (if (or (null eric) (fx>= (cdr eric) (len s))) (make-qpackdecres 2 nil 0 512)
+        (let ((ric (qpack-decode-ric (qpacktable-max-cap tbl) (qpacktable-insert-count tbl) (car eric))))
+          (cond
+            ((fx< ric 0) (make-qpackdecres 2 nil 0 512))
+            ((fx> ric (qpacktable-insert-count tbl)) (make-qpackdecres 1 nil ric 0))
+            (t
+             (let* ((sb (byte s (cdr eric)))
+                    (neg (fx= (fxand sb 128) 128))
+                    (db (qpack-decode-int s (cdr eric) 7)))
+               (if (null db) (make-qpackdecres 2 nil 0 512)
+                 (let ((base (if neg (fx- (fx- ric (car db)) 1) (fx+ ric (car db)))))
+                   (if (fx< base 0) (make-qpackdecres 2 nil 0 512)
+                     (dec-fields-dyn-loop tbl base ric s (cdr db) 0 0 nil))))))))))))

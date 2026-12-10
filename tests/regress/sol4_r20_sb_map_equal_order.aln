@@ -1,0 +1,110 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Sol-4 R20 + Neon-2 R28: the Tier-1 sandbox map-equality walk (rt_w1d_hnode_subset_sb) decides entries in probe mode
+;; like the unsandboxed walk, so equal on maps holding one too-deep value and one unequal value returns nil whatever
+;; the trie order (it used to depend on the hash seed), keys match with the fresh get/has budget, leaves at level 512
+;; compare, and eq-identical raw-f64 structs (normal and NaN) at level 512 compare without hitting the depth cap.
+
+;; Raw-f64 and raw-i64 structs for level-512 identity checks inside the sandbox.
+(struct RF (a f64) (b f64))
+(struct RI (a i64) (b i64))
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Runs runtime entry nm (arity ar) on args inside a Tier-1 sandbox with 8 MiB of memory and the given fuel.
+(def run-sb (nm ar args fuel) !jit (xa-jit-sandbox (list nm ar) "run" args "none" 8388608 fuel))
+
+;; Reduces a sandboxed equal result to t, n (nil), depth (the nesting cap), fuel or the raw result.
+(def tag (r)
+  (cond
+    ((and (vecp r) (eq (at r 0) 'ok)) (if (null (at r 1)) 'n (at r 1)))
+    ((and (vecp r) (eq (at r 0) 'err) (= (string-find (at r 1) "Maximum recursion depth" 0) 0)) 'depth)
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox fuel limit exceeded")) 'fuel)
+    (t (list 'other r))))
+
+;; Builds an n-link car-nested chain around x.
+(def deepcar (n x) (if (<= n 0) x (deepcar (- n 1) (cons x nil))))
+
+;; Runs sandboxed equal on a and b with ample fuel.
+(def sb-equal (a b) !jit (tag (run-sb "rt_b_equal" 2 (list a b) 50000000)))
+
+;; Compares 16 map pairs sharing a too-deep value under one key and differing under another inside the sandbox.
+(def sb-order-cases (i acc) !jit
+  (if (>= i 16)
+    acc
+    (let ((ka (sym (cat "a" (str i))))
+          (kb (sym (cat "b" (str i)))))
+      (sb-order-cases (+ i 1)
+        (cons (sb-equal (put (put (map) ka (deepcar 600 1)) kb 1) (put (put (map) ka (deepcar 600 1)) kb 2)) acc)))))
+
+;; Counts the elements of xs equal to x.
+(def count-of (x xs n) (if (null xs) n (count-of x (cdr xs) (if (equal (car xs) x) (+ n 1) n))))
+
+;; Sandboxed outcomes match the unsandboxed walk, including eq-identical raw-f64 (normal and NaN) at level 512.
+(def main () !jit
+  (let ((rf (make-rf 1.0 2.0))
+        (rfn (make-rf (/ 0.0 0.0) 2.0))
+        (ri (make-ri 1 2)))
+    (list (count-of 'n (sb-order-cases 0 nil) 0)
+          (sb-equal (put (put (map) 'a (deepcar 600 1)) 'b 1) (put (put (map) 'a (deepcar 600 1)) 'b 1))
+          (sb-equal (deepcar 300 (put (map) (deepcar 300 7) 1)) (deepcar 300 (put (map) (deepcar 300 7) 1)))
+          (sb-equal (put (map) 'k (deepcar 511 (cat "a" "b"))) (put (map) 'k (deepcar 511 (cat "a" "b"))))
+          (sb-equal (put (map) 'k (deepcar 511 (cat "a" "b"))) (put (map) 'k (deepcar 511 (cat "a" "c"))))
+          (sb-equal (deepcar 512 rf) (deepcar 512 rf))
+          (sb-equal (deepcar 512 rfn) (deepcar 512 rfn))
+          (sb-equal (deepcar 512 ri) (deepcar 512 ri))
+          (sb-equal (deepcar 512 (make-rf 1.0 2.0)) (deepcar 512 (make-rf 1.0 2.0))))))

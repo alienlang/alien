@@ -1,0 +1,768 @@
+;;; lib/xlsx_write.aln -- Pure OOXML (.xlsx / ECMA-376) workbook builder and writer
+;;; Pure `--caps none --strict-types`, built on archive and xlsx_types.
+;;; Emits standards-compliant .xlsx archives with deduplicated sharedStrings.xml, styles.xml,
+;;; xml:space="preserve", formulas + cached values, dates, merged cells, and strict 64 MiB bounds.
+
+(module xlsx_write
+  (export XlsxWriteOpts make-xlsxwriteopts xlsxwriteopts-p
+          xlsxwriteopts-compression-level xlsxwriteopts-use-shared-strings
+          xlsx-default-write-opts
+          xlsx-style-default xlsx-style-bold xlsx-style-int xlsx-style-float
+          xlsx-style-currency xlsx-style-percent xlsx-style-date xlsx-style-datetime xlsx-style-bold-currency
+          xlsx-default-styles
+          xlsx-num-cell xlsx-str-cell xlsx-bool-cell xlsx-date-cell xlsx-err-cell
+          xlsx-formula-cell xlsx-styled-cell
+          xlsx-make-sheet xlsx-make-sheet-from-rows
+          xlsx-make-workbook xlsx-make-workbook-1904
+          xlsx-write xlsx-write-opts)
+
+  (import result :as r)
+  (import archive :as arc)
+  (import json_scan :as utf8)
+  (import xlsx_types :as t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Writer options and built-in style indices
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writer tuning options: DEFLATE compression level (0..9) and sharedStrings deduplication switch.
+  (struct XlsxWriteOpts (compression-level i64) (use-shared-strings bool))
+
+  ;; Default writer options: fast DEFLATE level 1 with deduplicated xl/sharedStrings.xml.
+  (def xlsx-default-write-opts () -> XlsxWriteOpts
+    (make-xlsxwriteopts 1 t))
+
+  ;; Style index 0: General (Calibri 11 regular).
+  (def xlsx-style-default () -> i64 0)
+
+  ;; Style index 1: General (Calibri 11 bold).
+  (def xlsx-style-bold () -> i64 1)
+
+  ;; Style index 2: Integer with thousands separator (#,##0).
+  (def xlsx-style-int () -> i64 2)
+
+  ;; Style index 3: Fixed 2-decimal float (0.00).
+  (def xlsx-style-float () -> i64 3)
+
+  ;; Style index 4: USD currency ("$"#,##0.00).
+  (def xlsx-style-currency () -> i64 4)
+
+  ;; Style index 5: Percentage with 2 decimals (0.00%).
+  (def xlsx-style-percent () -> i64 5)
+
+  ;; Style index 6: ISO date (yyyy-mm-dd, numFmtId 164).
+  (def xlsx-style-date () -> i64 6)
+
+  ;; Style index 7: ISO date and time (yyyy-mm-dd h:mm:ss, numFmtId 165).
+  (def xlsx-style-datetime () -> i64 7)
+
+  ;; Style index 8: Bold USD currency ("$"#,##0.00).
+  (def xlsx-style-bold-currency () -> i64 8)
+
+  ;; Default style table matching style indices 0..8 emitted in xl/styles.xml.
+  (def xlsx-default-styles () -> (vec t/XlsxStyle)
+    (vec (t/make-xlsxstyle 0 "General" nil nil)
+         (t/make-xlsxstyle 0 "General" nil t)
+         (t/make-xlsxstyle 3 "#,##0" nil nil)
+         (t/make-xlsxstyle 2 "0.00" nil nil)
+         (t/make-xlsxstyle 166 "\"$\"#,##0.00" nil nil)
+         (t/make-xlsxstyle 10 "0.00%" nil nil)
+         (t/make-xlsxstyle 164 "yyyy-mm-dd" t nil)
+         (t/make-xlsxstyle 165 "yyyy-mm-dd h:mm:ss" t nil)
+         (t/make-xlsxstyle 166 "\"$\"#,##0.00" nil t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cell, sheet, and workbook builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a numeric cell at 1-based (row, col) with default style.
+  (def xlsx-num-cell ((row i64) (col i64) (v f64)) -> t/XlsxCell
+    (t/make-xlsxcell row col (t/XNum v) nil 0))
+
+  ;; Construct a string cell at 1-based (row, col) with default style.
+  (def xlsx-str-cell ((row i64) (col i64) (s str)) -> t/XlsxCell
+    (t/make-xlsxcell row col (t/XStr s) nil 0))
+
+  ;; Construct a boolean cell at 1-based (row, col) with default style.
+  (def xlsx-bool-cell ((row i64) (col i64) (b bool)) -> t/XlsxCell
+    (t/make-xlsxcell row col (t/XBool b) nil 0))
+
+  ;; Construct an Excel serial date cell at 1-based (row, col), selecting date or datetime style automatically.
+  (def xlsx-date-cell ((row i64) (col i64) (serial f64)) -> t/XlsxCell
+    (let ((sty (if (and (t/xlsx-f64-finite? serial) (f64= serial (t/xlsx-f64-floor serial))) 6 7)))
+      (t/make-xlsxcell row col (t/XDate serial) nil sty)))
+
+  ;; Construct an error cell (e.g. "#DIV/0!", "#N/A") at 1-based (row, col).
+  (def xlsx-err-cell ((row i64) (col i64) (code str)) -> t/XlsxCell
+    (t/make-xlsxcell row col (t/XErr code) nil 0))
+
+  ;; Construct a formula cell with optional cached value (leading '=' is stripped automatically on write).
+  (def xlsx-formula-cell ((row i64) (col i64) (formula str) (cached t/XlsxCellVal)) -> t/XlsxCell
+    (t/make-xlsxcell row col cached formula 0))
+
+  ;; Construct a cell with explicit value, optional formula, and style index (0..8).
+  (def xlsx-styled-cell ((row i64) (col i64) (v t/XlsxCellVal) (formula (? str)) (style i64)) -> t/XlsxCell
+    (t/make-xlsxcell row col v formula style))
+
+  ;; Compute (cons max-row max-col) over cells vector.
+  (def- cells-bounds ((cells (vec t/XlsxCell)) (i i64) (n i64) (mr i64) (mc i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons mr mc)
+      (let* ((c (at cells i)) (r (t/xlsxcell-row c)) (cl (t/xlsxcell-col c)))
+        (cells-bounds cells (fx+ i 1) n (if (fx> r mr) r mr) (if (fx> cl mc) cl mc)))))
+
+  ;; Build a normalized XlsxSheet from cell vector and merged ranges (sorts/dedups cells automatically).
+  (def xlsx-make-sheet ((name str) (cells (vec t/XlsxCell)) (merges (list t/XlsxRange))) -> t/XlsxSheet
+    (let* ((sorted (t/xlsx-sort-dedup-cells cells))
+           (bnds (cells-bounds sorted 0 (len sorted) 0 0)))
+      (t/make-xlsxsheet name 1 (car bnds) (cdr bnds) sorted merges)))
+
+  ;; Append non-empty values from one dense row into reverse cell accumulator.
+  (def- row-vals-to-cells ((vals (list t/XlsxCellVal)) (rnum i64) (cnum i64) (acc (list t/XlsxCell))) -> (list t/XlsxCell)
+    (if (null vals) acc
+      (let ((v (car vals)))
+        (if (t/xempty-p v)
+          (row-vals-to-cells (cdr vals) rnum (fx+ cnum 1) acc)
+          (let ((sty (match v
+                       ((t/XDate ser) (if (and (t/xlsx-f64-finite? ser) (f64= ser (t/xlsx-f64-floor ser))) 6 7))
+                       (_ 0))))
+            (row-vals-to-cells (cdr vals) rnum (fx+ cnum 1)
+                               (cons (t/make-xlsxcell rnum cnum v nil sty) acc)))))))
+
+  ;; Flatten dense row lists into a sorted cell list starting at row 1.
+  (def- rows-to-cells ((rows (list (list t/XlsxCellVal))) (rnum i64) (acc (list t/XlsxCell))) -> (list t/XlsxCell)
+    (if (null rows) (reverse acc)
+      (rows-to-cells (cdr rows) (fx+ rnum 1) (row-vals-to-cells (car rows) rnum 1 acc))))
+
+  ;; Build an XlsxSheet directly from dense 1-based rows of XlsxCellVal (skipping XEmpty entries).
+  (def xlsx-make-sheet-from-rows ((name str) (rows (list (list t/XlsxCellVal)))) -> t/XlsxSheet
+    (xlsx-make-sheet name (apply vec (rows-to-cells rows 1 nil)) nil))
+
+  ;; True iff byte b is forbidden in an Excel worksheet name (\ / ? * [ ] : or control).
+  (def- bad-sheet-name-byte? ((b i64)) -> bool
+    (or (fx< b 32) (fx= b 92) (fx= b 47) (fx= b 63) (fx= b 42) (fx= b 91) (fx= b 93) (fx= b 58)))
+
+  ;; Count UTF-8 codepoints in a validated UTF-8 string s[i .. n) while rejecting forbidden sheet-name bytes.
+  (def- sheet-name-check-loop ((s str) (i i64) (n i64) (cp-cnt i64)) -> i64
+    (if (fx>= i n) cp-cnt
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128)
+           (if (bad-sheet-name-byte? b) -1 (sheet-name-check-loop s (fx+ i 1) n (fx+ cp-cnt 1))))
+          (t (let ((sz (utf8/utf8-len s i n)))
+               (if (or (fx= sz 0)
+                       (and (fx= sz 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
+                            (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191)))))
+                 -1
+                 (sheet-name-check-loop s (fx+ i sz) n (fx+ cp-cnt 1)))))))))
+
+  ;; Validate an Excel worksheet name (1..31 UTF-8 chars, valid XML 1.0 UTF-8, no forbidden chars or edge apostrophe).
+  (def- valid-sheet-name? ((name str)) -> bool
+    (let ((n (len name)))
+      (if (or (fx= n 0) (fx= (byte name 0) 39) (fx= (byte name (fx- n 1)) 39))
+        nil
+        (let ((cps (sheet-name-check-loop name 0 n 0)))
+          (and (fx>= cps 1) (fx<= cps 31))))))
+
+  ;; Assign sequential sheetIds and validate uniqueness and names of every sheet in a workbook.
+  (def- validate-sheets ((xs (list t/XlsxSheet)) (ord i64) (seen (map str bool)) (acc (list t/XlsxSheet)))
+    -> (r/Result (vec t/XlsxSheet) str)
+    (if (null xs)
+      (if (null acc) (r/Err "xlsx: workbook must contain at least one sheet")
+        (r/Ok (apply vec (reverse acc))))
+      (let* ((sh (car xs)) (nm (t/xlsxsheet-name sh)) (lo (t/xlsx-ascii-lower nm)))
+        (cond
+          ((not (valid-sheet-name? nm))
+           (r/Err (cat "xlsx: invalid worksheet name: " nm)))
+          ((has seen lo)
+           (r/Err (cat "xlsx: duplicate worksheet name: " nm)))
+          (t (let ((sh2 (t/make-xlsxsheet nm ord (t/xlsxsheet-max-row sh) (t/xlsxsheet-max-col sh)
+                                          (t/xlsxsheet-cells sh) (t/xlsxsheet-merges sh))))
+               (validate-sheets (cdr xs) (fx+ ord 1) (put seen lo t) (cons sh2 acc))))))))
+
+  ;; Build a validated XlsxWorkbook with explicit date1904 epoch flag and built-in style table.
+  (def xlsx-make-workbook-1904 ((sheets (list t/XlsxSheet)) (date1904 bool)) -> (r/Result t/XlsxWorkbook str)
+    (let (((seen0 (map str bool)) (map)))
+      (match (validate-sheets sheets 1 seen0 nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sh-vec) (r/Ok (t/make-xlsxworkbook sh-vec date1904 (xlsx-default-styles)))))))
+
+  ;; Build a validated XlsxWorkbook using the standard Windows 1900 date epoch.
+  (def xlsx-make-workbook ((sheets (list t/XlsxSheet))) -> (r/Result t/XlsxWorkbook str)
+    (xlsx-make-workbook-1904 sheets nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded XML string escaping and whitespace preservation helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Safe maximum XML part size before archive's 64 MiB - 24 KiB DEFLATE limit.
+  (def- max-part-bytes () -> i64 67000000)
+
+  ;; True iff string s starts or ends with whitespace or contains tab/LF/CR (needs xml:space="preserve").
+  (def- needs-space-preserve? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0) nil
+        (let ((b0 (byte s 0)) (bl (byte s (fx- n 1))))
+          (or (fx= b0 32) (fx= b0 9) (fx= b0 10) (fx= b0 13)
+              (fx= bl 32) (fx= bl 9) (fx= bl 10) (fx= bl 13)
+              (fx>= (bytes-find-byte s 0 10) 0)
+              (fx>= (bytes-find-byte s 0 13) 0)
+              (fx>= (bytes-find-byte s 0 9) 0))))))
+
+  ;; XML escape replacement for byte b (empty string when plain), plus control-char check (< 32 except tab/LF/CR).
+  (def- xml-esc-word ((b i64) (is-attr bool)) -> str
+    (cond
+      ((fx= b 38) "&amp;")
+      ((fx= b 60) "&lt;")
+      ((fx= b 62) "&gt;")
+      ((and is-attr (fx= b 34)) "&quot;")
+      ((and is-attr (fx= b 39)) "&apos;")
+      ((fx= b 13) "&#xD;")
+      ((and is-attr (fx= b 9)) "&#x9;")
+      ((and is-attr (fx= b 10)) "&#xA;")
+      (t "")))
+
+  ;; True iff s is valid UTF-8 containing only legal XML 1.0 Fifth Edition Char scalars (no C0, surrogates, U+FFFE/FFFF).
+  (def- xml-text-safe-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (if (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+            (xml-text-safe-loop s (fx+ i 1) n)
+            nil)
+          (let ((sz (utf8/utf8-len s i n)))
+            (if (or (fx= sz 0)
+                    (and (fx= sz 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
+                         (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191)))))
+              nil
+              (xml-text-safe-loop s (fx+ i sz) n)))))))
+
+  ;; Sum total byte lengths of a chunk list before calling bytes-concat (guarantees zero 64 MiB runtime raises).
+  (def- chunks-byte-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (chunks-byte-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Push XML-escaped bytes of s[i .. n) into out in bulk slices between escaped boundaries.
+  (def- push-xml-esc-loop ((s str) (i i64) (n i64) (run i64) (is-attr bool) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx> n run) (strbuf-push-slice! out s run n) out)
+      (let ((w (xml-esc-word (byte s i) is-attr)) (nxt (fx+ i 1)))
+        (if (fx= (len w) 0)
+          (push-xml-esc-loop s nxt n run is-attr out)
+          (let (((out1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
+            (push-xml-esc-loop s nxt n nxt is-attr (strbuf-push-str! out1 w)))))))
+
+  ;; Push XML-escaped string s into out.
+  (def- push-xml-escaped ((out !strbuf) (s str) (is-attr bool)) -> !strbuf
+    (push-xml-esc-loop s 0 (len s) 0 is-attr out))
+
+  ;; Compute exact escaped byte length of s for preflight 64 MiB checks.
+  (def- xml-escaped-len-loop ((s str) (i i64) (n i64) (is-attr bool) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((w (xml-esc-word (byte s i) is-attr)))
+        (xml-escaped-len-loop s (fx+ i 1) n is-attr (fx+ acc (if (fx= (len w) 0) 1 (len w)))))))
+
+  ;; Push a <t>...</t> element with automatic xml:space="preserve" when whitespace needs preservation.
+  (def- push-t-elem ((out !strbuf) (s str)) -> !strbuf
+    (let* (((o1 !strbuf) (if (needs-space-preserve? s)
+                           (strbuf-push-str! out "<t xml:space=\"preserve\">")
+                           (strbuf-push-str! out "<t>")))
+           ((o2 !strbuf) (push-xml-escaped o1 s nil)))
+      (strbuf-push-str! o2 "</t>")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deduplicated sharedStrings.xml collector and emitter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared string table builder state: string->index map, unique strings reversed, unique count, total count.
+  (struct SstState (idx-map (map str i64)) (strs-rev (list str)) (uniq i64) (total i64))
+
+  ;; Intern all plain XStr cell values from one sheet's cell vector into st.
+  (def- collect-sheet-sst ((cells (vec t/XlsxCell)) (i i64) (n i64) (st SstState)) -> (r/Result SstState str)
+    (if (fx>= i n) (r/Ok st)
+      (let ((c (at cells i)))
+        (if (not (null (t/xlsxcell-formula c)))
+          (collect-sheet-sst cells (fx+ i 1) n st)
+          (match (t/xlsxcell-val c)
+            ((t/XStr sv)
+             (if (not (xml-text-safe-loop sv 0 (len sv)))
+               (r/Err "xlsx: illegal XML 1.0 control byte in string cell")
+               (let ((m (sststate-idx-map st)) (tot (fx+ (sststate-total st) 1)))
+                 (if (has m sv)
+                   (collect-sheet-sst cells (fx+ i 1) n
+                                      (make-sststate m (sststate-strs-rev st) (sststate-uniq st) tot))
+                   (let ((u (sststate-uniq st)))
+                     (collect-sheet-sst cells (fx+ i 1) n
+                                        (make-sststate (put m sv u) (cons sv (sststate-strs-rev st)) (fx+ u 1) tot)))))))
+            (_ (collect-sheet-sst cells (fx+ i 1) n st)))))))
+
+  ;; Intern all shared strings across all worksheets in tab order.
+  (def- collect-wb-sst ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (st SstState)) -> (r/Result SstState str)
+    (if (fx>= i n) (r/Ok st)
+      (match (collect-sheet-sst (t/xlsxsheet-cells (at sheets i)) 0 (len (t/xlsxsheet-cells (at sheets i))) st)
+        ((r/Err e) (r/Err e))
+        ((r/Ok st2) (collect-wb-sst sheets (fx+ i 1) n st2)))))
+
+  ;; Emit all <si><t>...</t></si> entries in nursery-sized 64 KiB strbuf pages to avoid LOS copy amplification.
+  (def- emit-sst-items ((xs (list str)) (out !strbuf) (chunks (list str)) (tot i64)) -> (r/Result str str)
+    (if (null xs)
+      (let* (((of !strbuf) (strbuf-push-str! out "</sst>"))
+             (all (reverse (cons (strbuf-to-str of) chunks))))
+        (if (fx> (chunks-byte-len all 0) (max-part-bytes))
+          (r/Err "xlsx: sharedStrings.xml exceeds 64 MiB limit")
+          (r/Ok (bytes-concat all))))
+      (let* ((s (car xs))
+             (need (fx+ (xml-escaped-len-loop s 0 (len s) nil 0) 48))
+             (cur-len (fx+ tot (strbuf-len out))))
+        (cond
+          ((fx> (fx+ cur-len need) (max-part-bytes))
+           (r/Err "xlsx: sharedStrings.xml exceeds 64 MiB limit"))
+          ((fx>= (strbuf-len out) 60000)
+           (let ((chunk (strbuf-to-str out)))
+             (emit-sst-items xs (strbuf-new 65536) (cons chunk chunks) (fx+ tot (len chunk)))))
+          (t
+           (let* (((o1 !strbuf) (strbuf-push-str! out "<si>"))
+                  ((o2 !strbuf) (push-t-elem o1 s))
+                  ((o3 !strbuf) (strbuf-push-str! o2 "</si>")))
+             (emit-sst-items (cdr xs) o3 chunks tot)))))))
+
+  ;; Serialize xl/sharedStrings.xml from collected SstState using 64 KiB paged buffers.
+  (def- emit-sst-xml ((st SstState)) -> (r/Result str str)
+    (let* ((hdr (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                     "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\""
+                     (str (sststate-total st)) "\" uniqueCount=\"" (str (sststate-uniq st)) "\">"))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 65536) hdr)))
+      (emit-sst-items (reverse (sststate-strs-rev st)) sb nil 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Package metadata XML emitters ([Content_Types], _rels, workbook, styles)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit Override lines for each worksheet inside [Content_Types].xml.
+  (def- push-ct-sheets ((i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx> i n) out
+      (let* (((o1 !strbuf) (strbuf-push-str! out "<Override PartName=\"/xl/worksheets/sheet"))
+             ((o2 !strbuf) (strbuf-push-str! o1 (str i)))
+             ((o3 !strbuf) (strbuf-push-str! o2 ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")))
+        (push-ct-sheets (fx+ i 1) n o3))))
+
+  ;; Emit [Content_Types].xml declaring workbook, styles, optional sharedStrings, and all sheets.
+  (def- emit-content-types ((nsheets i64) (has-sst bool)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 1024))
+           ((sb1 !strbuf) (strbuf-push-str! sb0
+                            (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                 "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                                 "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                                 "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                                 "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                                 "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")))
+           ((sb2 !strbuf) (if has-sst
+                            (strbuf-push-str! sb1 "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+                            sb1))
+           ((sb3 !strbuf) (push-ct-sheets 1 nsheets sb2)))
+      (strbuf-to-str (strbuf-push-str! sb3 "</Types>"))))
+
+  ;; Emit package root _rels/.rels linking rId1 to xl/workbook.xml.
+  (def- emit-root-rels () -> str
+    (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+         "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+         "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+         "</Relationships>"))
+
+  ;; Emit <sheet> elements for xl/workbook.xml.
+  (def- push-wb-sheets ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) out
+      (let* ((sh (at sheets i))
+             (ord (fx+ i 1))
+             ((o1 !strbuf) (strbuf-push-str! out "<sheet name=\""))
+             ((o2 !strbuf) (push-xml-escaped o1 (t/xlsxsheet-name sh) t))
+             ((o3 !strbuf) (strbuf-push-str! o2 "\" sheetId=\""))
+             ((o4 !strbuf) (strbuf-push-str! o3 (str ord)))
+             ((o5 !strbuf) (strbuf-push-str! o4 "\" r:id=\"rId"))
+             ((o6 !strbuf) (strbuf-push-str! o5 (str ord)))
+             ((o7 !strbuf) (strbuf-push-str! o6 "\"/>")))
+        (push-wb-sheets sheets (fx+ i 1) n o7))))
+
+  ;; Emit xl/workbook.xml including workbookPr (date1904) and sheet declarations.
+  (def- emit-workbook-xml ((wb t/XlsxWorkbook)) -> str
+    (let* ((sheets (t/xlsxworkbook-sheets wb))
+           ((sb0 !strbuf) (strbuf-new 512))
+           ((sb1 !strbuf) (strbuf-push-str! sb0
+                            (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                 "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+                                 "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                                 (if (t/xlsxworkbook-date1904 wb) "<workbookPr date1904=\"1\"/>" "<workbookPr/>")
+                                 "<sheets>")))
+           ((sb2 !strbuf) (push-wb-sheets sheets 0 (len sheets) sb1)))
+      (strbuf-to-str (strbuf-push-str! sb2 "</sheets></workbook>"))))
+
+  ;; Emit worksheet Relationship entries in xl/_rels/workbook.xml.rels.
+  (def- push-wb-rel-sheets ((i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx> i n) out
+      (let* ((si (str i))
+             ((o1 !strbuf) (strbuf-push-str! out "<Relationship Id=\"rId"))
+             ((o2 !strbuf) (strbuf-push-str! o1 si))
+             ((o3 !strbuf) (strbuf-push-str! o2 "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet"))
+             ((o4 !strbuf) (strbuf-push-str! o3 si))
+             ((o5 !strbuf) (strbuf-push-str! o4 ".xml\"/>")))
+        (push-wb-rel-sheets (fx+ i 1) n o5))))
+
+  ;; Emit xl/_rels/workbook.xml.rels linking sheets, styles.xml, and optional sharedStrings.xml.
+  (def- emit-workbook-rels ((nsheets i64) (has-sst bool)) -> str
+    (let* ((sty-id (str (fx+ nsheets 1)))
+           (sst-id (str (fx+ nsheets 2)))
+           ((sb0 !strbuf) (strbuf-new 1024))
+           ((sb1 !strbuf) (strbuf-push-str! sb0
+                            (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                 "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")))
+           ((sb2 !strbuf) (push-wb-rel-sheets 1 nsheets sb1))
+           ((sb3 !strbuf) (strbuf-push-str! sb2
+                            (cat "<Relationship Id=\"rId" sty-id
+                                 "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")))
+           ((sb4 !strbuf) (if has-sst
+                            (strbuf-push-str! sb3
+                              (cat "<Relationship Id=\"rId" sst-id
+                                   "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>"))
+                            sb3)))
+      (strbuf-to-str (strbuf-push-str! sb4 "</Relationships>"))))
+
+  ;; Emit standards-compliant xl/styles.xml supporting default, bold, int, float, currency, percent, date, and datetime.
+  (def- emit-styles-xml () -> str
+    (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+         "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+         "<numFmts count=\"3\">"
+         "<numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/>"
+         "<numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd h:mm:ss\"/>"
+         "<numFmt numFmtId=\"166\" formatCode=\"&quot;$&quot;#,##0.00\"/>"
+         "</numFmts>"
+         "<fonts count=\"2\">"
+         "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+         "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+         "</fonts>"
+         "<fills count=\"2\">"
+         "<fill><patternFill patternType=\"none\"/></fill>"
+         "<fill><patternFill patternType=\"gray125\"/></fill>"
+         "</fills>"
+         "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+         "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+         "<cellXfs count=\"9\">"
+         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+         "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>"
+         "<xf numFmtId=\"3\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"2\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+         "<xf numFmtId=\"166\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\"/>"
+         "</cellXfs>"
+         "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
+         "</styleSheet>"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast worksheet XML emitter with column-name lookup table and 64 MiB guard
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a 1-based lookup table of Excel column names for columns 1..64 to avoid per-cell allocations.
+  (def- build-col-cache ((c i64) (acc (list str))) -> (vec str)
+    (if (fx<= c 0) (apply vec (cons "" acc))
+      (build-col-cache (fx- c 1) (cons (t/xlsx-col-to-name c) acc))))
+
+  ;; Resolve column name via the 1..64 lookup table, falling back to xlsx-col-to-name for wide columns.
+  (def- fast-col-name ((cache (vec str)) (col i64)) -> str
+    (if (and (fx>= col 1) (fx<= col 64)) (at cache col) (t/xlsx-col-to-name col)))
+
+  ;; Strip an optional leading '=' from formula text before writing <f>...</f>.
+  (def- clean-formula ((f str)) -> str
+    (if (and (fx> (len f) 0) (fx= (byte f 0) 61)) (sub f 1 (len f)) f))
+
+  ;; Resolve effective style index (0..8), automatically assigning a date style to unstyled XDate cells.
+  (def- resolve-cell-style ((c t/XlsxCell)) -> i64
+    (let ((s (t/xlsxcell-style c)))
+      (match (t/xlsxcell-val c)
+        ((t/XDate ser)
+          (cond
+            ((or (fx= s 6) (fx= s 7)) s)
+            ((and (t/xlsx-f64-finite? ser) (f64= ser (t/xlsx-f64-floor ser)))
+             6)
+            (t 7)))
+        (_ (if (and (fx>= s 0) (fx<= s 8)) s 0)))))
+
+  ;; Emit the cell reference and optional s/t attributes, then append the caller's combined tag suffix.
+  (def- push-cell-open ((out !strbuf) (col-str str) (row-str str) (sty i64) (t-attr str) (suffix str)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<c r=\"") col-str) row-str))
+           ((o2 !strbuf) (if (fx> sty 0) (strbuf-push-i64! (strbuf-push-str! o1 "\" s=\"") sty) o1))
+           ((o3 !strbuf) (if (fx> (len t-attr) 0) (strbuf-push-str! (strbuf-push-str! o2 "\" t=\"") t-attr) o2)))
+      (strbuf-push-str! o3 suffix)))
+
+  ;; Push a finite f64 into out using zero-alloc strbuf-push-i64! for exact integers and f64->str otherwise.
+  (def- push-f64-val ((out !strbuf) (x f64)) -> !strbuf
+    (cond
+      ((f64= x 0.0) (strbuf-push-byte! out 48))
+      ((and (t/xlsx-f64-ge? x -9007199254740992.0) (t/xlsx-f64-le? x 9007199254740992.0))
+       (let ((iv (f64->int x)))
+         (if (f64= (f64 iv) x) (strbuf-push-i64! out iv) (strbuf-push-str! out (f64->str x)))))
+      (t (strbuf-push-str! out (f64->str x)))))
+
+  ;; Check cell coordinates before sorting so out-of-range row/col never wrap in xlsx-cell-key.
+  (def- check-raw-cell-coords ((cells (vec t/XlsxCell)) (i i64) (n i64)) -> (r/Result bool str)
+    (if (fx>= i n) (r/Ok t)
+      (let* ((c (at cells i)) (rnum (t/xlsxcell-row c)) (cnum (t/xlsxcell-col c)))
+        (if (or (fx< rnum 1) (fx> rnum 1048576) (fx< cnum 1) (fx> cnum 16384))
+          (r/Err "xlsx: cell coordinates out of bounds on write")
+          (check-raw-cell-coords cells (fx+ i 1) n)))))
+
+  ;; Validate all cells and estimate exact XML size including <row r="N">...</row> wrapper overhead.
+  (def- validate-sheet-cells ((cells (vec t/XlsxCell)) (i i64) (n i64) (prev-row i64) (use-sst bool) (sst-map (map str i64)) (est i64))
+    -> (r/Result i64 str)
+    (if (fx>= i n)
+      (if (fx> est (max-part-bytes)) (r/Err "xlsx: worksheet XML exceeds 64 MiB limit") (r/Ok est))
+      (let* ((c (at cells i))
+             (rnum (t/xlsxcell-row c))
+             (cnum (t/xlsxcell-col c))
+             (form (t/xlsxcell-formula c))
+             (v (t/xlsxcell-val c))
+             (row-ovh (if (fx= rnum prev-row) 0 24))
+             (nest (fx+ est (fx+ row-ovh (cell-xml-bound c use-sst)))))
+        (cond
+          ((or (fx< rnum 1) (fx> rnum 1048576) (fx< cnum 1) (fx> cnum 16384))
+           (r/Err "xlsx: cell coordinates out of bounds on write"))
+          ((fx> nest (max-part-bytes))
+           (r/Err "xlsx: worksheet XML exceeds 64 MiB limit"))
+          ((and (not (null form)) (not (xml-text-safe-loop form 0 (len form))))
+           (r/Err "xlsx: invalid UTF-8 or XML 1.0 character in formula"))
+          (t (let ((verr (match v
+                           ((t/XNum x) (if (t/xlsx-f64-finite? x) nil "xlsx: non-finite float cannot be written to XML"))
+                           ((t/XDate x) (if (t/xlsx-f64-finite? x) nil "xlsx: non-finite date serial cannot be written to XML"))
+                           ((t/XStr sv)
+                            (cond
+                              ((not (xml-text-safe-loop sv 0 (len sv))) "xlsx: invalid UTF-8 or XML 1.0 character in string cell")
+                              ((and use-sst (null form) (not (has sst-map sv))) "xlsx: internal sharedStrings index missing")
+                              (t nil)))
+                           ((t/XErr ec) (if (xml-text-safe-loop ec 0 (len ec)) nil "xlsx: invalid UTF-8 or XML 1.0 character in error cell"))
+                           (_ nil))))
+               (if (not (null verr))
+                 (r/Err verr)
+                 (validate-sheet-cells cells (fx+ i 1) n rnum use-sst sst-map nest))))))))
+
+  ;; Validate all merge ranges before emission.
+  (def- validate-sheet-merges ((ms (list t/XlsxRange)) (est i64)) -> (r/Result i64 str)
+    (if (null ms)
+      (if (fx> est (max-part-bytes)) (r/Err "xlsx: worksheet XML exceeds 64 MiB limit") (r/Ok est))
+      (let* ((m (car ms))
+             (r1 (t/xlsxrange-r1 m)) (c1 (t/xlsxrange-c1 m))
+             (r2 (t/xlsxrange-r2 m)) (c2 (t/xlsxrange-c2 m)))
+        (if (or (fx< r1 1) (fx> r2 1048576) (fx< c1 1) (fx> c2 16384) (fx> r1 r2) (fx> c1 c2))
+          (r/Err "xlsx: invalid merge range on write")
+          (validate-sheet-merges (cdr ms) (fx+ est 48))))))
+
+  ;; Emit one validated formula cell (<c ...><f>...</f>[<v>...</v>]</c>) using 100% FBIP in-place strbuf writes.
+  (def- emit-formula-cell ((out !strbuf) (col-str str) (row-str str) (sty i64) (form str) (v t/XlsxCellVal)) -> !strbuf
+    (let* ((cf (clean-formula form))
+           (t-attr (match v ((t/XStr _) "str") ((t/XBool _) "b") ((t/XErr _) "e") (_ "")))
+           ((o1 !strbuf) (push-cell-open out col-str row-str sty t-attr "\"><f>"))
+           ((o1b !strbuf) (push-xml-escaped o1 cf nil))
+           ((o2 !strbuf) (strbuf-push-str! o1b "</f>")))
+      (match v
+        ((t/XEmpty) (strbuf-push-str! o2 "</c>"))
+        ((t/XNum x)
+         (let* (((o3 !strbuf) (strbuf-push-str! o2 "<v>"))
+                ((o4 !strbuf) (push-f64-val o3 x)))
+           (strbuf-push-str! o4 "</v></c>")))
+        ((t/XDate x)
+         (let* (((o3 !strbuf) (strbuf-push-str! o2 "<v>"))
+                ((o4 !strbuf) (push-f64-val o3 x)))
+           (strbuf-push-str! o4 "</v></c>")))
+        ((t/XBool b)
+         (strbuf-push-str! o2 (if b "<v>1</v></c>" "<v>0</v></c>")))
+        ((t/XStr sv)
+         (let* (((o3 !strbuf) (strbuf-push-str! o2 "<v>"))
+                ((o4 !strbuf) (push-xml-escaped o3 sv nil)))
+           (strbuf-push-str! o4 "</v></c>")))
+        ((t/XErr ec)
+         (let* (((o3 !strbuf) (strbuf-push-str! o2 "<v>"))
+                ((o4 !strbuf) (push-xml-escaped o3 ec nil)))
+           (strbuf-push-str! o4 "</v></c>"))))))
+
+  ;; Emit one validated non-formula cell into out using sharedStrings when use-sst is true (100% FBIP writes).
+  (def- emit-value-cell ((out !strbuf) (col-str str) (row-str str) (sty i64) (v t/XlsxCellVal)
+                         (use-sst bool) (sst-map (map str i64))) -> !strbuf
+    (match v
+      ((t/XEmpty) out)
+      ((t/XNum x)
+       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "" "\"><v>") x) "</v></c>"))
+      ((t/XDate x)
+       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "" "\"><v>") x) "</v></c>"))
+      ((t/XBool b)
+       (push-cell-open out col-str row-str sty "b" (if b "\"><v>1</v></c>" "\"><v>0</v></c>")))
+      ((t/XErr ec)
+       (let (((o1 !strbuf) (push-cell-open out col-str row-str sty "e" "\"><v>")))
+         (strbuf-push-str! (push-xml-escaped o1 ec nil) "</v></c>")))
+      ((t/XStr sv)
+       (if use-sst
+         (let ((idx (match (r/map-get-opt sst-map sv) ((r/Some k) k) ((r/None) 0)))
+               ((o1 !strbuf) (push-cell-open out col-str row-str sty "s" "\"><v>")))
+           (strbuf-push-str! (strbuf-push-i64! o1 idx) "</v></c>"))
+         (let* (((o2 !strbuf) (push-cell-open out col-str row-str sty "inlineStr" "\"><is>"))
+                ((o3 !strbuf) (push-t-elem o2 sv)))
+           (strbuf-push-str! o3 "</is></c>"))))))
+
+  ;; Compute tight safe upper bound for one cell's XML bytes (exact for formulas/inline strings, tight for scalars).
+  (def- cell-xml-bound ((c t/XlsxCell) (use-sst bool)) -> i64
+    (let* ((f (t/xlsxcell-formula c))
+           (flen (if (null f) 0 (fx+ (xml-escaped-len-loop f 0 (len f) nil 0) 12)))
+           (vlen (match (t/xlsxcell-val c)
+                   ((t/XEmpty) 8)
+                   ((t/XNum _) 32)
+                   ((t/XDate _) 32)
+                   ((t/XBool _) 16)
+                   ((t/XStr sv)
+                    (if (and use-sst (null f)) 20
+                      (fx+ (xml-escaped-len-loop sv 0 (len sv) nil 0) 48)))
+                   ((t/XErr ec) (fx+ (xml-escaped-len-loop ec 0 (len ec) nil 0) 16)))))
+      (fx+ 32 (fx+ flen vlen))))
+
+  ;; Stream validated sorted sheet cells in 64 KiB nursery-resident strbuf pages (zero LOS copy amplification).
+  (def- emit-sheet-cells ((cells (vec t/XlsxCell)) (i i64) (n i64) (cur-row i64) (row-str str)
+                          (col-cache (vec str)) (use-sst bool) (sst-map (map str i64))
+                          (out !strbuf) (chunks (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (let (((of !strbuf) (if (fx> cur-row 0) (strbuf-push-str! out "</row>") out)))
+         (cons (strbuf-to-str of) chunks)))
+      ((fx>= (strbuf-len out) 60000)
+       (emit-sheet-cells cells i n cur-row row-str col-cache use-sst sst-map
+                         (strbuf-new 65536) (cons (strbuf-to-str out) chunks)))
+      (t
+       (let* ((c (at cells i))
+              (rnum (t/xlsxcell-row c))
+              (cnum (t/xlsxcell-col c))
+              (new-row (not (fx= rnum cur-row)))
+              (rstr (if new-row (str rnum) row-str))
+              ((o1 !strbuf)
+               (if new-row
+                 (let (((oa !strbuf) (if (fx> cur-row 0) (strbuf-push-str! out "</row>") out)))
+                   (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! oa "<row r=\"") rstr) "\">"))
+                 out))
+              (cstr (fast-col-name col-cache cnum))
+              (sty (resolve-cell-style c))
+              (form (t/xlsxcell-formula c))
+              ((o2 !strbuf)
+               (if (null form)
+                 (emit-value-cell o1 cstr rstr sty (t/xlsxcell-val c) use-sst sst-map)
+                 (emit-formula-cell o1 cstr rstr sty form (t/xlsxcell-val c)))))
+         (emit-sheet-cells cells (fx+ i 1) n rnum rstr col-cache use-sst sst-map o2 chunks)))))
+
+  ;; Emit validated <mergeCell ref="A1:B2"/> entries in 64 KiB pages onto chunks.
+  (def- emit-merges-loop ((ms (list t/XlsxRange)) (out !strbuf) (chunks (list str))) -> (list str)
+    (cond
+      ((null ms)
+       (cons (strbuf-to-str (strbuf-push-str! out "</mergeCells></worksheet>")) chunks))
+      ((fx>= (strbuf-len out) 60000)
+       (emit-merges-loop ms (strbuf-new 65536) (cons (strbuf-to-str out) chunks)))
+      (t
+       (let* ((m (car ms))
+              (ref (cat (t/xlsx-format-ref (t/xlsxrange-r1 m) (t/xlsxrange-c1 m)) ":"
+                        (t/xlsx-format-ref (t/xlsxrange-r2 m) (t/xlsxrange-c2 m)))))
+         (emit-merges-loop (cdr ms)
+           (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<mergeCell ref=\"") ref) "\"/>") chunks)))))
+
+  ;; Serialize one worksheet into xl/worksheets/sheetN.xml after upfront validation, row-overhead preflight, and chunk-size check.
+  (def- emit-sheet-xml ((sh t/XlsxSheet) (col-cache (vec str)) (use-sst bool) (sst-map (map str i64))) -> (r/Result str str)
+    (let ((raw-cells (t/xlsxsheet-cells sh)))
+      (match (check-raw-cell-coords raw-cells 0 (len raw-cells))
+        ((r/Err e) (r/Err e))
+        ((r/Ok _)
+         (let* ((cells (t/xlsx-sort-dedup-cells raw-cells))
+                (n (len cells))
+                (merges (t/xlsxsheet-merges sh)))
+           (match (validate-sheet-cells cells 0 n 0 use-sst sst-map 256)
+             ((r/Err e) (r/Err e))
+             ((r/Ok est1)
+              (match (validate-sheet-merges merges est1)
+                ((r/Err e) (r/Err e))
+                ((r/Ok _)
+                 (let* ((bnds (cells-bounds cells 0 n 0 0))
+                        (mr (car bnds)) (mc (cdr bnds))
+                        (dim (if (and (fx> mr 0) (fx> mc 0))
+                               (cat "<dimension ref=\"A1:" (t/xlsx-format-ref mr mc) "\"/>")
+                               ""))
+                        (hdr (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                  "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                                  dim "<sheetData>"))
+                        ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 65536) hdr))
+                        (chunks1 (emit-sheet-cells cells 0 n 0 "" col-cache use-sst sst-map sb0 nil))
+                        (chunks2 (if (null merges)
+                                   (cons "</sheetData></worksheet>" chunks1)
+                                   (let (((mb !strbuf) (strbuf-push-str!
+                                                         (strbuf-push-str!
+                                                           (strbuf-push-str! (strbuf-new 1024) "</sheetData><mergeCells count=\"")
+                                                           (str (len merges))) "\">")))
+                                     (emit-merges-loop merges mb chunks1)))))
+                   (if (fx> (chunks-byte-len chunks2 0) (max-part-bytes))
+                     (r/Err "xlsx: worksheet XML exceeds 64 MiB limit")
+                     (r/Ok (bytes-concat (reverse chunks2))))))))))))))
+
+  ;; Validate every sheet name before writing (guards against workbooks constructed via raw make-xlsxworkbook).
+  (def- check-wb-sheet-names ((sheets (vec t/XlsxSheet)) (i i64) (n i64)) -> (r/Result bool str)
+    (if (fx>= i n) (r/Ok t)
+      (let ((nm (t/xlsxsheet-name (at sheets i))))
+        (if (valid-sheet-name? nm)
+          (check-wb-sheet-names sheets (fx+ i 1) n)
+          (r/Err (cat "xlsx: invalid worksheet name: " nm))))))
+
+  ;; Emit ArchiveEntry records for every worksheet in tab order.
+  (def- build-sheet-entries ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (col-cache (vec str))
+                             (use-sst bool) (sst-map (map str i64)) (acc (list arc/ArchiveEntry)))
+    -> (r/Result (list arc/ArchiveEntry) str)
+    (if (fx>= i n) (r/Ok (reverse acc))
+      (match (emit-sheet-xml (at sheets i) col-cache use-sst sst-map)
+        ((r/Err e) (r/Err e))
+        ((r/Ok xml)
+         (let ((path (cat "xl/worksheets/sheet" (str (fx+ i 1)) ".xml")))
+           (build-sheet-entries sheets (fx+ i 1) n col-cache use-sst sst-map
+                                (cons (arc/archive-file path xml) acc)))))))
+
+  ;; Serialize wb into a standards-compliant .xlsx ZIP byte string with explicit write options.
+  (def xlsx-write-opts ((wb t/XlsxWorkbook) (opts XlsxWriteOpts)) -> (r/Result str str)
+    (let* ((sheets (t/xlsxworkbook-sheets wb))
+           (nsheets (len sheets)))
+      (if (fx<= nsheets 0)
+        (r/Err "xlsx: workbook has no sheets to write")
+        (match (check-wb-sheet-names sheets 0 nsheets)
+          ((r/Err e) (r/Err e))
+          ((r/Ok _)
+           (let* ((use-sst (xlsxwriteopts-use-shared-strings opts))
+                  (lvl0 (xlsxwriteopts-compression-level opts))
+                  (lvl (cond ((fx< lvl0 0) 0) ((fx> lvl0 9) 9) (t lvl0)))
+                  (method (if (fx= lvl 0) 0 8))
+                  (empty-sst (let (((m (map str i64)) (map))) (make-sststate m nil 0 0)))
+                  (sst-res (if use-sst (collect-wb-sst sheets 0 nsheets empty-sst) (r/Ok empty-sst))))
+             (match sst-res
+               ((r/Err e) (r/Err e))
+               ((r/Ok st)
+                (let* ((has-sst (and use-sst (fx> (sststate-uniq st) 0)))
+                       (sst-xml-res (if has-sst (emit-sst-xml st) (r/Ok ""))))
+                  (match sst-xml-res
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok sst-xml)
+                     (let ((col-cache (build-col-cache 64 nil)))
+                       (match (build-sheet-entries sheets 0 nsheets col-cache has-sst (sststate-idx-map st) nil)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok sheet-entries)
+                          (let* ((base-entries
+                                   (list (arc/archive-file "[Content_Types].xml" (emit-content-types nsheets has-sst))
+                                         (arc/archive-file "_rels/.rels" (emit-root-rels))
+                                         (arc/archive-file "xl/workbook.xml" (emit-workbook-xml wb))
+                                         (arc/archive-file "xl/_rels/workbook.xml.rels" (emit-workbook-rels nsheets has-sst))
+                                         (arc/archive-file "xl/styles.xml" (emit-styles-xml))))
+                                 (meta-entries (if has-sst
+                                                 (append base-entries (list (arc/archive-file "xl/sharedStrings.xml" sst-xml)))
+                                                 base-entries))
+                                 (all-entries (append meta-entries sheet-entries))
+                                 (zopts (arc/make-zippackopts method lvl "")))
+                            (match (arc/zip-pack-opts all-entries zopts)
+                              ((r/Err e) (r/Err (cat "xlsx: ZIP pack failed: " e)))
+                              ((r/Ok zip-bytes) (r/Ok zip-bytes))))))))))))))))))
+
+  ;; Serialize wb into a standards-compliant .xlsx ZIP byte string using xlsx-default-write-opts.
+  (def xlsx-write ((wb t/XlsxWorkbook)) -> (r/Result str str)
+    (xlsx-write-opts wb (xlsx-default-write-opts))))

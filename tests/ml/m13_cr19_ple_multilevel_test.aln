@@ -1,0 +1,651 @@
+#!/usr/bin/env alien-run
+;;; M13 CR19-W21: Pure-.aln Multi-Level PLE (Progressive Layered Extraction, L=1..4)
+;;; Verification Suite (lib/ml/cuda_ple_multilevel.aln).
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_ple_multilevel_test.aln
+
+(import ml.cuda_ple_multilevel :as pm)
+(import ml.num :only (f64-abs))
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr19_ple_multilevel_test: FAIL: " label))))
+
+;; Unwraps (ok . v) or aborts with who.
+(def- ok ((who str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_ple_multilevel_test: " who ": " (format-sexp r)))))
+
+;; True when thunk raises an error (fail-closed guard check).
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Builds input ref map ("p:0", "p:1", ...).
+(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
+  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
+
+;; Builds placeholder kernel-id map for pure plan compilation tests.
+(def- dummy-kids ((ks (list pm/PleMlKSpec)) (idx i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc
+    (dummy-kids (cdr ks) (fx+ idx 1) (put acc (pm/plemlkspec-name (car ks)) idx))))
+
+;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
+(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/which name)))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
+      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
+      (t ""))))
+
+;; Finds a C compiler on PATH, or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp v) (equal v "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
+
+;; Counts non-comment lines containing needle.
+(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((tr (s/trim-left (car ls))))
+      (count-code-lines (cdr ls) needle
+                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: --caps none, 0 !dyn, contracts, 24x ptxas -v, CPU FD gradcheck
+;; ---------------------------------------------------------------------------
+
+;; Verifies lib/ml/cuda_ple_multilevel.aln passes --caps none with 0 !dyn.
+(def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/cuda_ple_multilevel.aln"))
+         (_nd (check "0 !dyn in cuda_ple_multilevel.aln"
+                     (fx= (count-code-lines (s/split-lines src) "!dyn" 0) 0)))
+         (probe (cat dir "/caps_probe.aln"))
+         (_w (write-file probe
+               (cat "(import ml.cuda_ple_multilevel :as pm)\n"
+                    "(def main () -> i64\n"
+                    "  (let ((a (pm/ple-sel-gate-fwd-ptx 'f32))\n"
+                    "        (b (pm/ple-sel-gate-bwd-ptx-for \"sm_100\" 'bf16)))\n"
+                    "    (if (and (fx> (len a) 100) (fx> (len b) 100)) 0 1)))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--caps" "none" "--lib-dir" "lib" "--file" probe "--run" "main") "")))
+    (check (cat "cuda_ple_multilevel passes --caps none: " (at r 2)) (fx= (at r 0) 0))
+    (print "[OK] cr19_w21_caps_none (0 !dyn, --caps none clean)")
+    t))
+
+;; Deterministic pseudo-random f64-vec in [-sc, sc] (avoids exact 0.0 for ReLU FD smoothness).
+(def- rand-f64v ((n i64) (seed i64) (sc f64)) -> f64-vec
+  (rand-f64v-loop (f64-vec-make n 0.0) 0 n seed sc))
+
+;; Tail loop for rand-f64v.
+(def- rand-f64v-loop ((v f64-vec) (i i64) (n i64) (s i64) (sc f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
+           (u (f64- (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0) 1.0))
+           (val (f64* (if (f64< (f64-abs u) 0.12) (if (f64< u 0.0) -0.25 0.25) u) sc)))
+      (rand-f64v-loop (put v i val) (fx+ i 1) n s1 sc))))
+
+;; Builds deterministic FP64 weight/input map for PleMlCfg c (canonical Tang et al. 2020 PLE).
+(def- build-cpu-weights ((c pm/PleMlCfg) (seed i64)) -> (map str f64-vec)
+  (let* ((bb (pm/plemlcfg-b c))
+         (di (pm/plemlcfg-in-dim c))
+         (dd (pm/plemlcfg-d-dim c))
+         (ll (pm/plemlcfg-n-levels c))
+         (tt (pm/plemlcfg-n-task c)))
+    (->> (put (map) "x" (rand-f64v (fx* bb di) seed 1.0))
+      (fill-lvl-ws c 0 ll (fx+ seed 17))
+      (fill-dout-ws bb dd 0 tt (fx+ seed 901)))))
+
+;; Populates canonical l > 0 task-specific expert weight matrices w_exp_t_l_0..T-1.
+(def- fill-texp-ws ((l i64) (t-idx i64) (tt i64) (et i64) (dd i64) (s i64) (ws (map str f64-vec))) -> (map str f64-vec)
+  (if (fx>= t-idx tt) ws
+    (fill-texp-ws l (fx+ t-idx 1) tt et dd (fx+ s 29)
+                  (put ws (cat "w_exp_t_" (str l) "_" (str t-idx)) (rand-f64v (fx* (fx* et dd) dd) s 1.15)))))
+
+;; Populates per-level expert and gate weight matrices (canonical Tang et al. 2020 PLE).
+(def- fill-lvl-ws ((c pm/PleMlCfg) (l i64) (ll i64) (s i64) (ws (map str f64-vec))) -> (map str f64-vec)
+  (if (fx>= l ll) ws
+    (let* ((dd (pm/plemlcfg-d-dim c)) (tt (pm/plemlcfg-n-task c))
+           (et (pm/plemlcfg-n-task-exp c)) (es (pm/plemlcfg-n-shared c))
+           (etot (pm/ple-ml-e-tot c)) (esel (pm/ple-ml-e-sel-task c))
+           (win (if (fx= l 0) (pm/plemlcfg-in-dim c) dd))
+           (ws1 (if (fx= l 0)
+                  (put ws "w_exp_0" (rand-f64v (fx* (fx* etot dd) win) s 1.15))
+                  (put (fill-texp-ws l 0 tt et dd s ws)
+                       (cat "w_exp_s_" (str l)) (rand-f64v (fx* (fx* es dd) dd) (fx+ s 53) 1.15))))
+           (ws2 (fill-tgate-ws l 0 tt esel win (fx+ s 31) ws1))
+           (ws3 (if (fx< l (fx- ll 1))
+                  (put ws2 (cat "w_sgate_" (str l)) (rand-f64v (fx* etot win) (fx+ s 73) 0.65))
+                  ws2)))
+      (fill-lvl-ws c (fx+ l 1) ll (fx+ s 131) ws3))))
+
+;; Populates task gate weight matrices for level l.
+(def- fill-tgate-ws ((l i64) (t-idx i64) (tt i64) (esel i64) (win i64) (s i64) (ws (map str f64-vec))) -> (map str f64-vec)
+  (if (fx>= t-idx tt) ws
+    (fill-tgate-ws l (fx+ t-idx 1) tt esel win (fx+ s 19)
+                   (put ws (cat "w_gate_" (str l) "_" (str t-idx)) (rand-f64v (fx* esel win) s 0.65)))))
+
+;; Populates upstream d_out_0..T-1 tensors.
+(def- fill-dout-ws ((bb i64) (dd i64) (t-idx i64) (tt i64) (s i64) (ws (map str f64-vec))) -> (map str f64-vec)
+  (if (fx>= t-idx tt) ws
+    (fill-dout-ws bb dd (fx+ t-idx 1) tt (fx+ s 23)
+                  (put ws (cat "d_out_" (str t-idx)) (rand-f64v (fx* bb dd) s 1.0)))))
+
+;; Returns max |v[i]| over an f64-vec.
+(def- max-abs-f64 ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((a (f64-abs (at v i)))) (max-abs-f64 v (fx+ i 1) n (if (f64> a mx) a mx)))))
+
+;; Asserts every gradient key has non-trivial magnitude (max|ref| >= floor) so deep grads cannot vanish.
+(def- check-grads-nontrivial! ((ll i64) (gs (map str f64-vec)) (ks (list str)) (fl f64)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (gk (if (equal k "x") "d_x" (cat "d_" k)))
+           (gv (get gs gk)) (ma (max-abs-f64 gv 0 (len gv) 0.0)))
+      (check (cat "L=" (str ll) " " gk " max|ref|=" (str ma) " >= " (str fl)) (not (f64< ma fl)))
+      (check-grads-nontrivial! ll gs (cdr ks) fl))))
+
+;; Verifies config guards, plan builds, and CPU relative central FD gradcheck for L=1..4.
+(def- gate-contracts-and-fd! () -> bool (!io !try)
+  (check "bad L=0 rejected" (not (pm/ple-ml-cfg-ok-p (pm/make-plemlcfg 'f32 2 4 4 0 2 1 1))))
+  (check "bad L=5 rejected" (not (pm/ple-ml-cfg-ok-p (pm/make-plemlcfg 'f32 2 4 4 5 2 1 1))))
+  (check "bad E_tot=65 rejected" (not (pm/ple-ml-cfg-ok-p (pm/make-plemlcfg 'f32 2 4 4 2 8 8 1))))
+  (check "bad arch raises" (raises-p (lambda () (pm/ple-sel-gate-fwd-ptx-for "sm_75" 'f32))))
+  (check "bad dt raises" (raises-p (lambda () (pm/ple-sel-gate-bwd-ptx 'i32))))
+  (check-fd-levels! 1 4)
+  (print "[OK] cr19_w21_contracts_and_fd (L=1..4 canonical PLE plans + relative FD gradcheck < 1e-5, max|ref| >= 1e-3)")
+  t)
+
+;; Runs pure plan-build + relative central FD gradcheck for L = l..max-l.
+(def- check-fd-levels! ((l i64) (max-l i64)) -> bool (!io !try)
+  (if (fx> l max-l) t
+    (let* ((c (pm/make-plemlcfg 'f32 2 4 4 l 2 1 2))
+           (ki (dummy-kids (pm/ple-ml-infer-kernels c) 1 (map)))
+           (kt (dummy-kids (pm/ple-ml-train-kernels c) 1 (map)))
+           (pi (pm/ple-multilevel-infer-plan-build c ki (p-refs (pm/ple-ml-infer-input-keys c) 0 (map))))
+           (pt (pm/ple-multilevel-train-plan-build c kt (p-refs (pm/ple-ml-train-input-keys c) 0 (map))))
+           (ws (build-cpu-weights c (fx+ 101 (fx* l 37))))
+           (st (pm/ple-ml-fwd-cpu c ws)) (gs (pm/ple-ml-bwd-cpu c ws st))
+           (err (pm/ple-ml-fd-gradcheck-cpu c ws 1.0e-5)))
+      (check (cat "L=" (str l) " infer plan non-empty") (fx> (length (pm/plemlplan-lines pi)) 0))
+      (check (cat "L=" (str l) " train plan non-empty") (fx> (length (pm/plemlplan-lines pt)) 0))
+      (check-grads-nontrivial! l gs (pm/ple-ml-infer-input-keys c) 1.0e-3)
+      (check (cat "L=" (str l) " CPU FD relative gradcheck err=" (str err)) (f64< err 1.0e-5))
+      (check-fd-levels! (fx+ l 1) max-l))))
+
+;; Runs ptxas -v over all 6 kernels for one arch, checking 0 stack / 0 spill / 0 warn / 0 bra.uni.
+(def- check-ptxas-arch! ((ptxas str) (dir str) (arch str) (ks (list pm/PleMlKSpec))) -> i64 (!io !fs !exec !try)
+  (if (null ks) 0
+    (let* ((k (car ks)) (nm (pm/plemlkspec-name k)) (ptx (pm/plemlkspec-ptx k))
+           (fp (cat dir "/" nm "_" arch ".ptx"))
+           (_w (write-file fp ptx))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) fp "-o" (cat fp ".cubin")) ""))
+           (err (at r 2)))
+      (check (cat "ptxas " nm " " arch ": " err) (fx= (at r 0) 0))
+      (check (cat "0 bra.uni " nm " " arch) (not (s/contains ptx "bra.uni")))
+      (check (cat "0 stack " nm " " arch ": " err)
+             (or (s/contains err "0 bytes stack frame") (not (s/contains err "stack frame"))))
+      (check (cat "0 spill " nm " " arch ": " err)
+             (or (s/contains err "0 bytes spill stores, 0 bytes spill loads") (not (s/contains err "spill"))))
+      (check (cat "0 warn " nm " " arch ": " err)
+             (and (not (s/contains err "warning")) (not (s/contains err "Warning"))))
+      (fx+ 1 (check-ptxas-arch! ptxas dir arch (cdr ks))))))
+
+;; Gate 1b: verifies 36/36 ptxas -v builds (9 kernels x sm_80/86/90/100).
+(def- gate-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-cuda-tool "ptxas")))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] cr19_w21_ptxas: ptxas not found") t)
+      (let ((n (fx+ (fx+ (check-ptxas-arch! ptxas dir "sm_80" (pm/ple-ml-all-kernels-for "sm_80"))
+                         (check-ptxas-arch! ptxas dir "sm_86" (pm/ple-ml-all-kernels-for "sm_86")))
+                    (fx+ (check-ptxas-arch! ptxas dir "sm_90" (pm/ple-ml-all-kernels-for "sm_90"))
+                         (check-ptxas-arch! ptxas dir "sm_100" (pm/ple-ml-all-kernels-for "sm_100"))))))
+        (check "36/36 ptxas builds" (fx= n 36))
+        (print "[OK] cr19_w21_ptxas (36/36 sm_80/86/90/100: 0 stack, 0 spill, 0 warn, 0 bra.uni)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a & Gate 3: Live GPU 2 C11 Driver (exact-size NaN prefill + guard bands
+;; + FP64 parity + +2B/+1B misaligned + fresh-process 719 traps + sanitizers)
+;; ---------------------------------------------------------------------------
+
+;; C11 driver part 1: CUDA Driver API loader, dtype converters, guard-band allocator.
+(def- c-drv-p1 () -> str
+  (string-join
+    '("#include <dlfcn.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/wait.h>"
+      "#include <unistd.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext;"
+      "typedef void *CUmodule; typedef void *CUfunction; typedef uint64_t CUdeviceptr;"
+      "static CUresult (*p_init)(unsigned);"
+      "static CUresult (*p_dcnt)(int*);"
+      "static CUresult (*p_dget)(CUdevice*,int);"
+      "static CUresult (*p_ctx)(CUcontext*,unsigned,CUdevice);"
+      "static CUresult (*p_mload)(CUmodule*,const void*);"
+      "static CUresult (*p_mfn)(CUfunction*,CUmodule,const char*);"
+      "static CUresult (*p_alloc)(CUdeviceptr*,size_t);"
+      "static CUresult (*p_free)(CUdeviceptr);"
+      "static CUresult (*p_h2d)(CUdeviceptr,const void*,size_t);"
+      "static CUresult (*p_d2h)(void*,CUdeviceptr,size_t);"
+      "static CUresult (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
+      "static CUresult (*p_sync)(void);"
+      "static int load_cu(void){"
+      "  void *h=dlopen(\"libcuda.so.1\",RTLD_LAZY); if(!h) h=dlopen(\"libcuda.so\",RTLD_LAZY); if(!h) return 0;"
+      "  p_init=dlsym(h,\"cuInit\"); p_dcnt=dlsym(h,\"cuDeviceGetCount\"); p_dget=dlsym(h,\"cuDeviceGet\");"
+      "  p_ctx=dlsym(h,\"cuCtxCreate_v2\"); p_mload=dlsym(h,\"cuModuleLoadData\"); p_mfn=dlsym(h,\"cuModuleGetFunction\");"
+      "  p_alloc=dlsym(h,\"cuMemAlloc_v2\"); p_free=dlsym(h,\"cuMemFree_v2\"); p_h2d=dlsym(h,\"cuMemcpyHtoD_v2\");"
+      "  p_d2h=dlsym(h,\"cuMemcpyDtoH_v2\"); p_launch=dlsym(h,\"cuLaunchKernel\"); p_sync=dlsym(h,\"cuCtxSynchronize\");"
+      "  return p_init && p_dcnt && p_ctx && p_mload && p_mfn && p_alloc && p_launch && p_sync;"
+      "}"
+      "static char *slurp(const char *p){"
+      "  FILE *f=fopen(p,\"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); rewind(f);"
+      "  char *b=malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}"
+      "  b[n]=0; fclose(f); return b;"
+      "}"
+      "static uint16_t f2bf16(float x){ uint32_t u; memcpy(&u,&x,4); uint32_t r=u+0x7FFFu+((u>>16)&1u); return (uint16_t)(r>>16); }"
+      "static float bf162f(uint16_t b){ uint32_t u=((uint32_t)b)<<16; float f; memcpy(&f,&u,4); return f; }"
+      "static uint16_t f2f16(float x){"
+      "  uint32_t u; memcpy(&u,&x,4); uint32_t s=(u>>16)&0x8000u; int e=(int)((u>>23)&0xFF)-127; uint32_t m=u&0x7FFFFFu;"
+      "  if(e==128) return (uint16_t)(s|0x7C00u|(m?0x200u:0u)); if(e>15) return (uint16_t)(s|0x7C00u);"
+      "  if(e>=-14){ uint32_t q=m>>13,rem=m&0x1FFFu; if(rem>0x1000u||(rem==0x1000u&&(q&1u))) q++;"
+      "    if(q==0x400u){e++;q=0;} return (uint16_t)(s|((uint32_t)(e+15)<<10)|q); } return (uint16_t)s;"
+      "}"
+      "static float f162f(uint16_t h){"
+      "  uint32_t s=(uint32_t)(h>>15)<<31, e=(h>>10)&31u, m=h&1023u, u;"
+      "  if(e==0) u=s; else if(e==31) u=s|0x7F800000u|(m?0x400000u:0u); else u=s|((e+112u)<<23)|(m<<13);"
+      "  float f; memcpy(&f,&u,4); return f;"
+      "}"
+      "static float qdt(float x,int dt){ return dt==0?x:(dt==1?bf162f(f2bf16(x)):f162f(f2f16(x))); }"
+      "static void pack_dt(void *dst,const float *src,size_t n,int dt){"
+      "  if(dt==0){memcpy(dst,src,n*4);return;} uint16_t *o=dst;"
+      "  for(size_t i=0;i<n;i++) o[i]=dt==1?f2bf16(src[i]):f2f16(src[i]);"
+      "}"
+      "static void unpack_dt(float *dst,const void *src,size_t n,int dt){"
+      "  if(dt==0){memcpy(dst,src,n*4);return;} const uint16_t *p=src;"
+      "  for(size_t i=0;i<n;i++) dst[i]=dt==1?bf162f(p[i]):f162f(p[i]);"
+      "}"
+      "typedef struct{ CUdeviceptr base, ptr; size_t bytes, guard; } GBuf;"
+      "static GBuf gbuf_alloc(size_t bytes,int nan_fill){"
+      "  GBuf g; g.guard=64; g.bytes=bytes; size_t tot=bytes+2*g.guard;"
+      "  if(p_alloc(&g.base,tot)!=0){fprintf(stderr,\"alloc fail\\n\");exit(2);}"
+      "  uint8_t *tmp=malloc(tot); memset(tmp,0xA5,g.guard); memset(tmp+g.guard+bytes,0xA5,g.guard);"
+      "  if(nan_fill){ uint32_t *q=(uint32_t*)(tmp+g.guard); for(size_t i=0;i<bytes/4;i++) q[i]=0x7FC00000u;"
+      "    for(size_t i=(bytes/4)*4;i<bytes;i++) tmp[g.guard+i]=0xFF; }"
+      "  else memset(tmp+g.guard,0,bytes);"
+      "  p_h2d(g.base,tmp,tot); free(tmp); g.ptr=g.base+g.guard; return g;"
+      "}"
+      "static void gbuf_check(const char *tag,GBuf g){"
+      "  uint8_t a[64],b[64]; p_d2h(a,g.base,64); p_d2h(b,g.ptr+g.bytes,64);"
+      "  for(int i=0;i<64;i++) if(a[i]!=0xA5||b[i]!=0xA5){fprintf(stderr,\"GUARD CORRUPT %s\\n\",tag);exit(3);}"
+      "}")
+    "\n"))
+
+;; C11 driver part 2: FP64 parity test for all 6 kernels across shapes & accum_modes.
+(def- c-drv-p2 () -> str
+  (string-join
+    '("static int test_parity(const char *dir,int dt,uint32_t B,uint32_t D,uint32_t Etot,"
+      "                       uint32_t s0s,uint32_t s0l,uint32_t s1s,uint32_t s1l,uint32_t am){"
+      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); size_t esz=dt==0?4:2;"
+      "  uint32_t Esel=s0l+s1l; char pf[256],pb[256],nf[64],nb[64];"
+      "  snprintf(pf,256,\"%s/alien_ple_sel_gate_fwd_%s.ptx\",dir,dn);"
+      "  snprintf(pb,256,\"%s/alien_ple_sel_gate_bwd_%s.ptx\",dir,dn);"
+      "  snprintf(nf,64,\"alien_ple_sel_gate_fwd_%s\",dn); snprintf(nb,64,\"alien_ple_sel_gate_bwd_%s\",dn);"
+      "  char *sf=slurp(pf),*sb=slurp(pb); CUmodule mf,mb; CUfunction ff,fb;"
+      "  if(p_mload(&mf,sf)!=0||p_mfn(&ff,mf,nf)!=0||p_mload(&mb,sb)!=0||p_mfn(&fb,mb,nb)!=0){"
+      "    fprintf(stderr,\"load fail %s\\n\",dn); return 1;}"
+      "  free(sf); free(sb);"
+      "  size_t n_exp=(size_t)B*Etot*D, n_gl=(size_t)B*Esel, n_out=(size_t)B*D;"
+      "  float *h_exp=malloc(n_exp*4),*h_gl=malloc(n_gl*4),*h_do=malloc(n_out*4),*h_dexp0=malloc(n_exp*4);"
+      "  uint32_t rng=12345u+dt*97u+B*13u+D*7u+am*31u;"
+      "  for(size_t i=0;i<n_exp;i++){rng=rng*1664525u+1013904223u; h_exp[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.5f,dt);"
+      "    rng=rng*1664525u+1013904223u; h_dexp0[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.25f,dt);}"
+      "  for(size_t i=0;i<n_gl;i++){rng=rng*1664525u+1013904223u; h_gl[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*1.5f,dt);}"
+      "  for(size_t i=0;i<n_out;i++){rng=rng*1664525u+1013904223u; h_do[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.4f,dt);}"
+      "  void *p_exp=malloc(n_exp*esz),*p_gl=malloc(n_gl*esz),*p_do=malloc(n_out*esz),*p_de0=malloc(n_exp*esz);"
+      "  pack_dt(p_exp,h_exp,n_exp,dt); pack_dt(p_gl,h_gl,n_gl,dt); pack_dt(p_do,h_do,n_out,dt); pack_dt(p_de0,h_dexp0,n_exp,dt);"
+      "  GBuf d_exp=gbuf_alloc(n_exp*esz,0), d_gl=gbuf_alloc(n_gl*esz,0), d_out=gbuf_alloc(n_out*esz,1),"
+      "       d_pr=gbuf_alloc(n_gl*4,1), d_do=gbuf_alloc(n_out*esz,0), d_dgl=gbuf_alloc(n_gl*esz,1),"
+      "       d_dexp=gbuf_alloc(n_exp*esz,am==0?1:0);"
+      "  p_h2d(d_exp.ptr,p_exp,n_exp*esz); p_h2d(d_gl.ptr,p_gl,n_gl*esz); p_h2d(d_do.ptr,p_do,n_out*esz);"
+      "  if(am!=0) p_h2d(d_dexp.ptr,p_de0,n_exp*esz);"
+      "  uint64_t l_exp=n_exp,l_gl=n_gl,l_out=n_out;"
+      "  void *af[]={&d_exp.ptr,&l_exp,&d_gl.ptr,&l_gl,&d_out.ptr,&l_out,&d_pr.ptr,&l_gl,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l};"
+      "  if(p_launch(ff,B,1,1,256,1,1,0,NULL,af,NULL)!=0||p_sync()!=0){fprintf(stderr,\"fwd launch fail\\n\");return 1;}"
+      "  void *ab[]={&d_do.ptr,&l_out,&d_exp.ptr,&l_exp,&d_pr.ptr,&l_gl,&d_dgl.ptr,&l_gl,&d_dexp.ptr,&l_exp,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l,&am};"
+      "  if(p_launch(fb,B,1,1,256,1,1,0,NULL,ab,NULL)!=0||p_sync()!=0){fprintf(stderr,\"bwd launch fail\\n\");return 1;}"
+      "  gbuf_check(\"out\",d_out); gbuf_check(\"pr\",d_pr); gbuf_check(\"dgl\",d_dgl); gbuf_check(\"dexp\",d_dexp);"
+      "  void *r_out=malloc(n_out*esz),*r_dgl=malloc(n_gl*esz),*r_dexp=malloc(n_exp*esz);"
+      "  float *g_out=malloc(n_out*4),*g_pr=malloc(n_gl*4),*g_dgl=malloc(n_gl*4),*g_dexp=malloc(n_exp*4);"
+      "  p_d2h(r_out,d_out.ptr,n_out*esz); p_d2h(g_pr,d_pr.ptr,n_gl*4); p_d2h(r_dgl,d_dgl.ptr,n_gl*esz); p_d2h(r_dexp,d_dexp.ptr,n_exp*esz);"
+      "  unpack_dt(g_out,r_out,n_out,dt); unpack_dt(g_dgl,r_dgl,n_gl,dt); unpack_dt(g_dexp,r_dexp,n_exp,dt);"
+      "  double rtol=dt==0?1e-5:(dt==1?5e-2:1e-2);"
+      "  double e_pr=0,m_pr=0,e_out=0,m_out=0,e_de=0,m_de=0,e_dg=0,m_dg=0;"
+      "  for(uint32_t b=0;b<B;b++){"
+      "    double mx=-1e308, sm=0.0, pr[64], dp[64];"
+      "    for(uint32_t e=0;e<Esel;e++){double v=h_gl[b*Esel+e]; if(v>mx) mx=v;}"
+      "    for(uint32_t e=0;e<Esel;e++){pr[e]=exp(h_gl[b*Esel+e]-mx); sm+=pr[e];}"
+      "    for(uint32_t e=0;e<Esel;e++){pr[e]/=sm; double d=fabs(g_pr[b*Esel+e]-pr[e]); if(d>e_pr) e_pr=d; if(fabs(pr[e])>m_pr) m_pr=fabs(pr[e]);}"
+      "    for(uint32_t d=0;d<D;d++){"
+      "      double acc=0.0; for(uint32_t e=0;e<Esel;e++){uint32_t ei=e<s0l?s0s+e:s1s+(e-s0l); acc+=pr[e]*h_exp[(size_t)(b*Etot+ei)*D+d];}"
+      "      double er=fabs(g_out[b*D+d]-acc); if(er>e_out) e_out=er; if(fabs(acc)>m_out) m_out=fabs(acc);"
+      "    }"
+      "    double pdot=0.0;"
+      "    for(uint32_t e=0;e<Esel;e++){"
+      "      uint32_t ei=e<s0l?s0s+e:s1s+(e-s0l); double s=0.0; int do_a=(am==1||(am==2&&e>=s0l));"
+      "      for(uint32_t d=0;d<D;d++){"
+      "        size_t idx=(size_t)(b*Etot+ei)*D+d; double dv=h_do[b*D+d]; s+=dv*h_exp[idx];"
+      "        double want=(do_a?h_dexp0[idx]:0.0)+pr[e]*dv; double er=fabs(g_dexp[idx]-want);"
+      "        if(er>e_de) e_de=er; if(fabs(want)>m_de) m_de=fabs(want);"
+      "      }"
+      "      dp[e]=s; pdot+=pr[e]*s;"
+      "    }"
+      "    for(uint32_t e=0;e<Esel;e++){double w=pr[e]*(dp[e]-pdot); double er=fabs(g_dgl[b*Esel+e]-w); if(er>e_dg) e_dg=er; if(fabs(w)>m_dg) m_dg=fabs(w);}"
+      "  }"
+      "  p_free(d_exp.base); p_free(d_gl.base); p_free(d_out.base); p_free(d_pr.base); p_free(d_do.base); p_free(d_dgl.base); p_free(d_dexp.base);"
+      "  free(h_exp); free(h_gl); free(h_do); free(h_dexp0); free(p_exp); free(p_gl); free(p_do); free(p_de0);"
+      "  free(r_out); free(r_dgl); free(r_dexp); free(g_out); free(g_pr); free(g_dgl); free(g_dexp);"
+      "  int bad = isnan(e_pr)||isnan(e_out)||isnan(e_de)||isnan(e_dg)"
+      "    || m_pr<1e-3 || m_out<1e-3 || m_de<1e-3 || m_dg<1e-3"
+      "    || e_pr>rtol*m_pr+1e-7 || e_out>rtol*m_out+1e-7 || e_de>rtol*m_de+1e-7 || e_dg>rtol*m_dg+1e-7;"
+      "  if(bad){fprintf(stderr,\"REL PARITY FAIL %s B=%u D=%u am=%u pr=%g/%g out=%g/%g de=%g/%g dg=%g/%g rtol=%g\\n\","
+      "    dn,B,D,am,e_pr,m_pr,e_out,m_out,e_de,m_de,e_dg,m_dg,rtol);return 1;}"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; C11 driver part 3: isolated single-guard 719 traps + explicit OK control children & main.
+(def- c-drv-p3 () -> str
+  (string-join
+    '("static int exec_trap_child(const char *dir,int is_bwd,int dt,int kind){"
+      "  if(!load_cu()||p_init(0)!=0) return 10;"
+      "  CUdevice dev; CUcontext ctx; if(p_dget(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 10;"
+      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); char fp[256],nm[64];"
+      "  snprintf(fp,256,\"%s/alien_ple_sel_gate_%s_%s.ptx\",dir,is_bwd?\"bwd\":\"fwd\",dn);"
+      "  snprintf(nm,64,\"alien_ple_sel_gate_%s_%s\",is_bwd?\"bwd\":\"fwd\",dn);"
+      "  char *s=slurp(fp); CUmodule m; CUfunction f; if(p_mload(&m,s)!=0||p_mfn(&f,m,nm)!=0) return 11;"
+      "  CUdeviceptr a,b,c,d,e; p_alloc(&a,4096); p_alloc(&b,4096); p_alloc(&c,4096); p_alloc(&d,4096); p_alloc(&e,4096);"
+      "  uint32_t B=2,D=8,Etot=4,s0s=0,s0l=2,s1s=2,s1l=2,am=0,gx=2,bx=256;"
+      "  uint64_t l_exp=64,l_gl=8,l_out=16; CUdeviceptr pa=a,pb=b,pc=c,pd=d,pe=e;"
+      "  if(kind==1) B=0;"
+      "  else if(kind==2){B=65536;gx=65536;l_exp=(uint64_t)B*Etot*D;l_gl=(uint64_t)B*(s0l+s1l);l_out=(uint64_t)B*D;}"
+      "  else if(kind==3){D=65537;l_exp=(uint64_t)B*Etot*D;l_out=(uint64_t)B*D;}"
+      "  else if(kind==4){Etot=65;l_exp=(uint64_t)B*Etot*D;}"
+      "  else if(kind==5){Etot=8;s0s=0;s0l=3;s1s=2;s1l=2;l_exp=(uint64_t)B*Etot*D;l_gl=(uint64_t)B*(s0l+s1l);}"
+      "  else if(kind==6) bx=128;"
+      "  else if(kind==7) gx=3;"
+      "  else if(kind==8) l_exp=63;"
+      "  else if(kind==9){if(is_bwd) pd=pb; else pc=pa;}"
+      "  else if(kind==10) pa+=(dt==0?2:1);"
+      "  else if(kind==11){if(is_bwd) pc+=2; else pd+=2;}"
+      "  else if(kind==12) am=3;"
+      "  void *af[]={&pa,&l_exp,&pb,&l_gl,&pc,&l_out,&pd,&l_gl,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l};"
+      "  void *ab[]={&pa,&l_out,&pb,&l_exp,&pc,&l_gl,&pd,&l_gl,&pe,&l_exp,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l,&am};"
+      "  CUresult rc=p_launch(f,gx,1,1,bx,1,1,0,NULL,is_bwd?ab:af,NULL);"
+      "  if(rc==0) rc=p_sync();"
+      "  return kind==0?(rc==0?0:21):(rc==719?0:20);"
+      "}"
+      "static int run_trap(const char *self,const char *dir,int is_bwd,int dt,int kind){"
+      "  pid_t pid=fork(); if(pid<0) return 1;"
+      "  if(pid==0){"
+      "    char b1[16],b2[16],b3[16]; snprintf(b1,16,\"%d\",is_bwd); snprintf(b2,16,\"%d\",dt); snprintf(b3,16,\"%d\",kind);"
+      "    execl(self,self,dir,\"--trap\",b1,b2,b3,(char*)NULL); _exit(99);"
+      "  }"
+      "  int st=0; waitpid(pid,&st,0); return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:1;"
+      "}"
+      "static int test_slice(const char *dir,int dt,uint32_t B,uint32_t D,uint32_t Etot,uint32_t eoff,uint32_t Eseg){"
+      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); size_t esz=dt==0?4:2;"
+      "  char fp[256],nm[64]; snprintf(fp,256,\"%s/alien_ple_exp_slice_%s.ptx\",dir,dn); snprintf(nm,64,\"alien_ple_exp_slice_%s\",dn);"
+      "  char *sf=slurp(fp); CUmodule ms; CUfunction fs; if(p_mload(&ms,sf)!=0||p_mfn(&fs,ms,nm)!=0){free(sf);return 1;} free(sf);"
+      "  size_t nf=(size_t)B*Etot*D, ns=(size_t)B*Eseg*D; uint8_t *hs=malloc(ns*esz),*hr=malloc(ns*esz);"
+      "  for(size_t i=0;i<ns*esz;i++) hs[i]=(uint8_t)((i*37u+11u)&255u);"
+      "  GBuf df=gbuf_alloc(nf*esz,1), ds=gbuf_alloc(ns*esz,0), do2=gbuf_alloc(ns*esz,1);"
+      "  p_h2d(ds.ptr,hs,ns*esz); uint64_t lf=nf,ls=ns; uint32_t d0=0,d1=1;"
+      "  void *a0[]={&df.ptr,&lf,&ds.ptr,&ls,&B,&D,&Etot,&eoff,&Eseg,&d0};"
+      "  void *a1[]={&df.ptr,&lf,&do2.ptr,&ls,&B,&D,&Etot,&eoff,&Eseg,&d1};"
+      "  if(p_launch(fs,B,1,1,256,1,1,0,NULL,a0,NULL)!=0||p_sync()!=0) return 1;"
+      "  if(p_launch(fs,B,1,1,256,1,1,0,NULL,a1,NULL)!=0||p_sync()!=0) return 1;"
+      "  gbuf_check(\"sl_full\",df); gbuf_check(\"sl_out\",do2); p_d2h(hr,do2.ptr,ns*esz);"
+      "  int ok=(memcmp(hs,hr,ns*esz)==0);"
+      "  p_free(df.base); p_free(ds.base); p_free(do2.base); free(hs); free(hr);"
+      "  if(!ok){fprintf(stderr,\"SLICE ROUNDTRIP FAIL %s\\n\",dn);return 1;} return 0;"
+      "}"
+      "int main(int argc,char **argv){"
+      "  const char *dir=argv[1];"
+      "  if(argc>=6 && strcmp(argv[2],\"--trap\")==0) return exec_trap_child(dir,atoi(argv[3]),atoi(argv[4]),atoi(argv[5]));"
+      "  int no_traps=(argc>2 && strcmp(argv[2],\"--no-traps\")==0);"
+      "  if(!load_cu()) return 77;"
+      "  if(p_init(0)!=0) return 77; int n=0; if(p_dcnt(&n)!=0||n<1) return 77;"
+      "  CUdevice dev; CUcontext ctx; if(p_dget(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 77;"
+      "  for(int dt=0;dt<3;dt++){"
+      "    if(test_parity(dir,dt,4,37,6,0,2,4,2,0)) return 1;"
+      "    if(test_parity(dir,dt,3,300,6,2,2,4,2,2)) return 1;"
+      "    if(test_parity(dir,dt,2,19,40,0,40,0,0,1)) return 1;"
+      "    if(test_slice(dir,dt,4,37,6,2,2)) return 1;"
+      "    if(test_slice(dir,dt,3,300,6,4,2)) return 1;"
+      "  }"
+      "  if(!no_traps){"
+      "    if(run_trap(argv[0],dir,0,0,0)||run_trap(argv[0],dir,1,0,0)){fprintf(stderr,\"OK CONTROL CHILD FAIL\\n\");return 1;}"
+      "    for(int k=1;k<=11;k++) if(run_trap(argv[0],dir,0,0,k)){fprintf(stderr,\"FWD TRAP %d FAIL\\n\",k);return 1;}"
+      "    for(int k=1;k<=12;k++) if(run_trap(argv[0],dir,1,0,k)){fprintf(stderr,\"BWD TRAP %d FAIL\\n\",k);return 1;}"
+      "    if(run_trap(argv[0],dir,0,1,10)||run_trap(argv[0],dir,0,1,11)||run_trap(argv[0],dir,1,2,10)||run_trap(argv[0],dir,1,2,11)){"
+      "      fprintf(stderr,\"BF16/F16 MISALIGN TRAP FAIL\\n\"); return 1;}"
+      "  }"
+      "  printf(\"[OK] cr19_w21_gpu_parity_traps (9 kernels x shapes rel-err + slice roundtrip + guard-bands + %s)\\n\",no_traps?\"sanitizer-mode\":\"2x OK controls + 27x isolated 719 traps\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Runs compute-sanitizer tools (memcheck, racecheck, initcheck, synccheck) with 0/0/0/0 gate.
+(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!io !exec !try)
+  (if (null tools) t
+    (let* ((tool (car tools))
+           (cmd (if (equal tool "racecheck")
+                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info"
+                        "--error-exitcode" "42" bpath dir "--no-traps")
+                  (list cs "--tool" tool "--error-exitcode" "42" bpath dir "--no-traps")))
+           (r (sh/exec-cmd cmd "")))
+      (check (cat "compute-sanitizer --tool " tool " failed (rc=" (str (at r 0)) "): "
+                  (at r 1) " " (at r 2))
+             (fx= (at r 0) 0))
+      (run-sanitizers! cs bpath dir (cdr tools)))))
+
+;; Writes all 6 portable sm_80 PTX files into dir.
+(def- write-all-ptx! ((dir str) (ks (list pm/PleMlKSpec))) -> bool (!fs)
+  (if (null ks) t
+    (let ((k (car ks)))
+      (write-file (cat dir "/" (pm/plemlkspec-name k) ".ptx") (pm/plemlkspec-ptx k))
+      (write-all-ptx! dir (cdr ks)))))
+
+;; Gate 2a + Gate 3: C11 parity, guard-bands, 719 traps, and optional 4-tool compute-sanitizer.
+(def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (find-cc)) (cs (find-cuda-tool "compute-sanitizer")))
+    (cond
+      ((equal cc "")
+       (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: cc not found")
+         (progn (print "[SKIP] cr19_w21_gpu_parity: cc not found") nil)))
+      (t
+       (write-all-ptx! dir (pm/ple-ml-all-kernels-for "sm_80"))
+       (let* ((cpath (cat dir "/cr19_ple_drv.c")) (bpath (cat dir "/cr19_ple_drv"))
+              (_wc (write-file cpath (cat (c-drv-p1) "\n" (c-drv-p2) "\n" (c-drv-p3) "\n")))
+              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
+         (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0))
+         (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
+           (print (s/trim-right (at rr 1)))
+           (cond
+             ((fx= code 77)
+              (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU")
+                (progn (print "[SKIP] cr19_w21_gpu_parity: no CUDA GPU available") nil)))
+             (t
+              (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
+              (cond
+                ((not (equal (sh/getenv-or "ALIEN_CR19_SANITIZE" "") "1"))
+                 (print "[SKIP] cr19_w21_sanitizer: set ALIEN_CR19_SANITIZE=1 to run 4-tool compute-sanitizer"))
+                ((equal cs "")
+                 (print "[SKIP] cr19_w21_sanitizer: compute-sanitizer not found"))
+                (t
+                 (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                 (print "[OK] cr19_w21_sanitizer (memcheck=0, racecheck=0, initcheck=0, synccheck=0)")))
+              t))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: Live Daemon Multi-Level L=1,2,3 GPU Parity + CUDA-Graph A/B/A Replay
+;; ---------------------------------------------------------------------------
+
+;; Loads PleMlKSpec kernels on an open CUDA daemon session.
+(def- load-ks! ((sess rt/RtSession) (ks (list pm/PleMlKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (pm/plemlkspec-name k))
+           (kid (ok nm (rt/rt-kernel-load-ptx sess nm (pm/plemlkspec-ptx k) (pm/plemlkspec-threads k)))))
+      (load-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Frees a list of device handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
+
+;; Converts f64-vec to f32-vec.
+(def- f64v->f32v ((v f64-vec) (i i64) (n i64) (out f32-vec)) -> f32-vec
+  (if (fx>= i n) out (f64v->f32v v (fx+ i 1) n (put out i (at v i)))))
+
+;; Uploads an f64-vec as dtype dt ('f32, 'bf16, 'f16).
+(def- up-dt! ((sess rt/RtSession) (dt sym) (v f64-vec)) -> i64 (!io !fs !net !try)
+  (let ((fv (f64v->f32v v 0 (len v) (f32-vec-make (len v) 0.0))))
+    (cond ((eq dt 'f32) (ok "up-f32" (rt/rt-upload-f32 sess fv)))
+          ((eq dt 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess fv)))
+          (t (ok "up-f16" (rt/rt-upload-f16 sess fv))))))
+
+;; Downloads handle h of dtype dt as f32-vec.
+(def- dl-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (cond ((eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h)))
+        ((eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h)))
+        (t (ok "dl-f16" (rt/rt-download-f16 sess h)))))
+
+;; Uploads ordered keys from ws map into a list of device handles.
+(def- up-keys! ((sess rt/RtSession) (dt sym) (ks (list str)) (ws (map str f64-vec))) -> (list i64) (!io !fs !net !try)
+  (if (null ks) nil (cons (up-dt! sess dt (get ws (car ks))) (up-keys! sess dt (cdr ks) ws))))
+
+;; Max abs error between GPU f32-vec and CPU FP64 f64-vec.
+(def- max-diff-f64 ((g f32-vec) (r f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((d (f64-abs (f64- (at g i) (at r i)))))
+      (max-diff-f64 g r (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; True when two f32-vecs are bit-for-bit identical across n elements.
+(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
+
+;; Parses integer field "<name>=<int>" from PLAN_INFO string (-1 if absent).
+(def- plan-info-int ((info str) (field str)) -> i64
+  (let* ((needle (cat field "=")) (i (string-find info needle 0)))
+    (if (fx< i 0) -1
+      (let* ((s0 (fx+ i (len needle))) (sp (string-find info " " s0))
+             (tok (sub info s0 (if (fx< sp 0) (len info) sp)))
+             (v (s/parse-int-strict tok)))
+        (if (null v) -1 v)))))
+
+;; Verifies every training output handle against CPU FP64 reference using relative-to-max|ref| tolerance.
+(def- check-train-outputs! ((sess rt/RtSession) (c pm/PleMlCfg) (oks (list str)) (hs (list i64))
+                            (st (map str f64-vec)) (gs (map str f64-vec)) (rtol f64)) -> bool (!io !fs-ro !net !try)
+  (if (null oks) t
+    (let* ((k (car oks)) (gv (dl-dt! sess (pm/plemlcfg-dt c) (car hs)))
+           (last-l (fx- (pm/plemlcfg-n-levels c) 1))
+           (ref (if (s/starts-with k "out_")
+                  (get st (cat "ht_" (str last-l) "_" (sub k 4 (len k))))
+                  (get gs k)))
+           (mxr (max-abs-f64 ref 0 (len ref) 0.0))
+           (err (max-diff-f64 gv ref 0 (len ref) 0.0))
+           (lim (f64+ (f64* rtol mxr) 1.0e-7)))
+      (check (cat "L=" (str (pm/plemlcfg-n-levels c)) " " (str (pm/plemlcfg-dt c)) " " k " max|ref|=" (str mxr) " >= 1e-3")
+             (not (f64< mxr 1.0e-3)))
+      (check (cat "L=" (str (pm/plemlcfg-n-levels c)) " " (str (pm/plemlcfg-dt c)) " " k
+                  " err=" (str err) " lim=" (str lim) " max|ref|=" (str mxr))
+             (not (f64> err lim)))
+      (check-train-outputs! sess c (cdr oks) (cdr hs) st gs rtol))))
+
+;; Runs live GPU multi-level L=n-levels train parity + CUDA-Graph A/B/A replay on sess.
+(def- verify-level-gpu! ((sess rt/RtSession) (dt sym) (ll i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (pm/make-plemlcfg dt 4 8 8 ll 2 2 2))
+         (ks (pm/ple-ml-train-kernels c))
+         (kids (load-ks! sess ks (map)))
+         (iks (pm/ple-ml-train-input-keys c))
+         (pl (pm/ple-multilevel-train-plan-build c kids (p-refs iks 0 (map))))
+         (pid (ok "pc" (rt/rt-plan-create sess (length iks) (pm/plemlplan-out-regs pl) (pm/plemlplan-lines pl))))
+         (wsa (build-cpu-weights c (fx+ 211 (fx* ll 43))))
+         (wsb (put wsa "x" (rand-f64v (fx* 4 8) (fx+ 777 ll) 0.6)))
+         (sta (pm/ple-ml-fwd-cpu c wsa)) (gsa (pm/ple-ml-bwd-cpu c wsa sta))
+         (ha (up-keys! sess dt iks wsa)) (hb (up-keys! sess dt iks wsb))
+         (oa1 (ok "ra1" (rt/rt-plan-run sess pid ha nil)))
+         (_p (check-train-outputs! sess c (pm/ple-ml-train-output-keys c) oa1 sta gsa tol))
+         (va1 (dl-dt! sess dt (car oa1)))
+         (ob (ok "rb" (rt/rt-plan-run sess pid hb nil)))
+         (vb (dl-dt! sess dt (car ob)))
+         (oa2 (ok "ra2" (rt/rt-plan-run sess pid ha nil)))
+         (va2 (dl-dt! sess dt (car oa2)))
+         (pinfo (str (ok "pinfo" (rt/rt-plan-info sess pid)))))
+    (check (cat "L=" (str ll) " A/B/A bit-exact") (f32-eq-p va1 va2 0 (len va1)))
+    (check (cat "L=" (str ll) " A != B") (not (f32-eq-p va1 vb 0 (len va1))))
+    (check (cat "L=" (str ll) " cgraph=1: " pinfo) (fx= (plan-info-int pinfo "cgraph") 1))
+    (check (cat "L=" (str ll) " captures>=1: " pinfo) (fx>= (plan-info-int pinfo "captures") 1))
+    (check (cat "L=" (str ll) " replays>=2: " pinfo) (fx>= (plan-info-int pinfo "replays") 2))
+    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (free-hs! sess ha) (free-hs! sess hb)
+    (rt/rt-plan-free sess pid)
+    t))
+
+;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
+          ((sh/exec-p bin) bin)
+          (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Gate 2b: Live daemon CUDA-Graph A/B/A replay across L=1,2,3,4 + active_handles == 0.
+(def- gate-gpu-cgraph! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bpath (resolve-daemon!))
+         (sess (ok "start" (rt/rt-start bpath "cuda")))
+         (res (xa-try
+                (lambda ()
+                  (ok "cgraph-on" (rt/rt-set-plan-cgraph sess t))
+                  (verify-level-gpu! sess 'f32 1 1.0e-5)
+                  (verify-level-gpu! sess 'f32 2 1.0e-5)
+                  (verify-level-gpu! sess 'f32 3 1.0e-5)
+                  (verify-level-gpu! sess 'f32 4 1.0e-5)
+                  (verify-level-gpu! sess 'bf16 2 5.0e-2)
+                  (verify-level-gpu! sess 'f16 2 1.0e-2)
+                  (let* ((info (ok "rt-info" (rt/rt-info sess)))
+                         (ah (map-get-or info "active_handles" "-1")))
+                    (check (cat "active_handles == 0 (got " ah ")") (equal ah "0")))
+                  (print "[OK] cr19_w21_aba_cgraph (L=1..4 f32/bf16/f16 rel-err FP64 parity + A/B/A cgraph=1, captures>=1, replays>=2, active_handles=0)")
+                  t))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
+
+;; Entry point: runs Gate 1 (CPU), Gate 2a/3 (GPU driver + sanitizers), Gate 2b (CUDA-Graph A/B/A).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "cr19_w21_ple_"
+    (lambda ((dir str))
+      (gate-caps! dir)
+      (gate-contracts-and-fd!)
+      (gate-ptxas! dir)
+      (if (not (cuda-enabled-p))
+        (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
+          (print "[SKIP] cr19_w21_gpu: CUDA_VISIBLE_DEVICES is empty"))
+        (if (gate-gpu-driver! dir)
+          (gate-gpu-cgraph!)
+          t))
+      (print "[PASS] m13_cr19_ple_multilevel_test")
+      (print "M13_CR19_PLE_MULTILEVEL_PASS")
+      0)))

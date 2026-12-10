@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-M12: every method of a trait is a member of the trait, so a `(trait ...)` body may only use
+;; the `def` and `defun` heads. Module flattening, the interface scanner, the CLI scanners, the self-test
+;; audit and Stage-0 all read a `def-` entry as a default method while Pass A refused it, so the five answers
+;; disagreed; now they are one, and the diagnostic names the real problem.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64)
+  (def- le ((x a) (y a)) -> bool (< (cmp x y) 1)))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def main () -> bool (le 1 2))

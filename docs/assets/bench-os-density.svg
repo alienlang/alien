@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="1243" viewBox="0 0 460 1243" role="img" aria-labelledby="title desc">
+<title id="title">AlienOS density, RPC and recovery</title>
+<desc id="desc">Pinned medians across distinct isolation tiers. Sweep labels show mode / max requests in flight. Linux PSS/RSS omit VmPTE and host kernel stacks. KVM PSS includes guest page tables. ACR verifies only the pure RPC payload MIR, not an end-to-end Verified-MIR SIP.</desc>
+<style>svg{--bg:#fff;--fg:#172431;--soft:#475569;--line:#cbd5e1;--band:#eef2f6;--brand:#0e6865}@media(prefers-color-scheme:dark){svg{--bg:#111820;--fg:#e8eef3;--soft:#b2c2d0;--line:#3b4a59;--band:#1c2935;--brand:#6ee7db}}text{font:16px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:23px}.soft{fill:var(--soft);font-size:15px}.marker{fill:var(--soft);font-size:14px}.heading{fill:var(--brand);font-weight:700;font-size:19px}.number{font:15px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}</style>
+<rect class="box" x="1" y="1" width="458" height="1241" rx="12"/>
+<text class="title" x="18" y="35">AlienOS benchmark results</text>
+<text class="soft" x="18" y="59">Linux x86-64 | CPUs 36-39 | 11 round medians</text>
+<text class="heading" x="18" y="95">1,000 endpoints: density controls</text>
+<text class="number" x="254" y="119">Launch ms</text>
+<text class="number" x="351" y="119">Sweep ms</text>
+<text class="number" x="438" y="119">PSS MiB</text>
+<rect class="band" x="9" y="127" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="147">ACR actors</text>
+<text class="number" x="254" y="147">1.11</text>
+<text class="number" x="351" y="147">0.82</text>
+<text class="number" x="438" y="147">2.26</text>
+<text class="marker" x="18" y="165">ACR capability scope | batched / 1000</text>
+<text class="name" x="18" y="191">KVM Ring 3</text>
+<text class="number" x="254" y="191">23.73</text>
+<text class="number" x="351" y="191">0.89</text>
+<text class="number" x="438" y="191">23.77</text>
+<text class="marker" x="18" y="209">Hardware MMU CR3 | serial / 1</text>
+<rect class="band" x="9" y="215" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="235">Linux processes</text>
+<text class="number" x="254" y="235">146.12</text>
+<text class="number" x="351" y="235">5.32</text>
+<text class="number" x="438" y="235">6.68</text>
+<text class="marker" x="18" y="253">Linux OS Process | batched / 1000</text>
+<text class="name" x="18" y="279">Go goroutines</text>
+<text class="number" x="254" y="279">1.55</text>
+<text class="number" x="351" y="279">0.45</text>
+<text class="number" x="438" y="279">5.10</text>
+<text class="marker" x="18" y="297">Shared-AS Goroutine | batched / 1000</text>
+<rect class="band" x="9" y="303" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="323">C pthreads</text>
+<text class="number" x="254" y="323">25.08</text>
+<text class="number" x="351" y="323">18.22</text>
+<text class="number" x="438" y="323">8.43</text>
+<text class="marker" x="18" y="341">Shared-AS Thread | batched / 1000</text>
+<text class="heading" x="18" y="374">50,000 four-stage RPCs</text>
+<text class="number" x="221" y="398">p50 µs</text>
+<text class="number" x="307" y="398">p99 µs</text>
+<text class="number" x="438" y="398">Requests/s</text>
+<rect class="band" x="9" y="406" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="426">ACR actors</text>
+<text class="number" x="221" y="426">0.33</text>
+<text class="number" x="307" y="426">0.42</text>
+<text class="number" x="438" y="426">2632754.82</text>
+<text class="marker" x="18" y="444">ACR capability scope</text>
+<text class="name" x="18" y="470">KVM Ring 3</text>
+<text class="number" x="221" y="470">3.71</text>
+<text class="number" x="307" y="470">4.22</text>
+<text class="number" x="438" y="470">260563.06</text>
+<text class="marker" x="18" y="488">Hardware MMU CR3</text>
+<rect class="band" x="9" y="494" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="514">Linux processes</text>
+<text class="number" x="221" y="514">32.75</text>
+<text class="number" x="307" y="514">43.31</text>
+<text class="number" x="438" y="514">29920.59</text>
+<text class="marker" x="18" y="532">Linux OS Process</text>
+<text class="name" x="18" y="558">Go goroutines</text>
+<text class="number" x="221" y="558">0.69</text>
+<text class="number" x="307" y="558">4.22</text>
+<text class="number" x="438" y="558">1222706.35</text>
+<text class="marker" x="18" y="576">Shared-AS Goroutine</text>
+<rect class="band" x="9" y="582" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="602">C pthreads</text>
+<text class="number" x="221" y="602">37.41</text>
+<text class="number" x="307" y="602">47.66</text>
+<text class="number" x="438" y="602">26321.24</text>
+<text class="marker" x="18" y="620">Shared-AS Thread</text>
+<text class="heading" x="18" y="653">100 faults with 900 healthy peers</text>
+<text class="number" x="438" y="677">Recovery ms</text>
+<rect class="band" x="9" y="685" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="705">ACR actors</text>
+<text class="number" x="438" y="705">1.16</text>
+<text class="marker" x="18" y="723">ACR capability scope</text>
+<text class="name" x="18" y="749">KVM Ring 3</text>
+<text class="number" x="438" y="749">1.92</text>
+<text class="marker" x="18" y="767">Hardware MMU CR3</text>
+<rect class="band" x="9" y="773" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="793">Linux processes</text>
+<text class="number" x="438" y="793">32.30</text>
+<text class="marker" x="18" y="811">Linux OS Process</text>
+<text class="heading" x="18" y="844">1,000 handoffs: 1 worker, 1 CPU</text>
+<text class="number" x="254" y="868">Launch ms</text>
+<text class="number" x="351" y="868">Sweep ms</text>
+<text class="number" x="438" y="868">PSS MiB</text>
+<rect class="band" x="9" y="876" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="896">ACR actors</text>
+<text class="number" x="254" y="896">5.27</text>
+<text class="number" x="351" y="896">0.27</text>
+<text class="number" x="438" y="896">20.77</text>
+<text class="marker" x="18" y="914">ACR capability scope | one per shard / 1</text>
+<text class="name" x="18" y="940">Go goroutines</text>
+<text class="number" x="254" y="940">1.38</text>
+<text class="number" x="351" y="940">0.43</text>
+<text class="number" x="438" y="940">4.97</text>
+<text class="marker" x="18" y="958">Shared-AS Goroutine | one per shard / 1</text>
+<text class="heading" x="18" y="991">1,000 handoffs: 4 workers, 4 CPUs</text>
+<text class="number" x="254" y="1015">Launch ms</text>
+<text class="number" x="351" y="1015">Sweep ms</text>
+<text class="number" x="438" y="1015">PSS MiB</text>
+<rect class="band" x="9" y="1023" width="442" height="41" rx="3"/>
+<text class="name" x="18" y="1043">ACR actors</text>
+<text class="number" x="254" y="1043">11.06</text>
+<text class="number" x="351" y="1043">0.23</text>
+<text class="number" x="438" y="1043">20.93</text>
+<text class="marker" x="18" y="1061">ACR capability scope | one per shard / 4</text>
+<text class="name" x="18" y="1087">Go goroutines</text>
+<text class="number" x="254" y="1087">1.27</text>
+<text class="number" x="351" y="1087">0.32</text>
+<text class="number" x="438" y="1087">5.25</text>
+<text class="marker" x="18" y="1105">Shared-AS Goroutine | one per shard / 4</text>
+<text class="soft" x="18" y="1138">Sweep labels show mode / max requests in flight.</text>
+<text class="soft" x="18" y="1159">Linux PSS/RSS omit VmPTE and host kernel stacks.</text>
+<text class="soft" x="18" y="1180">KVM PSS includes guest page tables.</text>
+<text class="soft" x="18" y="1201">ACR verifies only the pure RPC payload MIR,</text>
+<text class="soft" x="18" y="1222">not an end-to-end Verified-MIR SIP.</text>
+</svg>

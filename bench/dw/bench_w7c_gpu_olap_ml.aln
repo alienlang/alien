@@ -1,0 +1,122 @@
+;;; bench/dw/bench_w7c_gpu_olap_ml.aln -- Wave 7C Live NVIDIA A100 GPU OLAP + Zero-Copy VRAM OLAP->ML Benchmark
+;;; Benchmarks 3 real GPU workloads on NVIDIA A100-40GB (matched head-to-head against native nvcc -O3 CUDA C++
+;;; in bench/dw/bench_w7c_cuda_rival.cu):
+;;;   1. Real Host->PCIe->GPU E2E (10,000,000 rows = 240 MiB uploaded from host RAM -> Q6 in VRAM)
+;;;   2. 60,000,000-row (TPC-H SF10) VRAM OLAP: Q6, Q1, 100K-group GROUP BY, 60M x 50K Open-Addr Hash-Join
+;;;   3. Zero-Copy GPU VRAM AlienDW -> Alien-ML: 60M OLAP rows -> fused filter+normalize+[K,4] f32 VRAM pack
+;;;      -> 10 live SGD training epochs directly in HBM2e (ZERO GPU->CPU->GPU feature bounce!)
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_ml_bridge :as gml)
+
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+(def- med-f64 ((xs (list f64))) -> f64 (nth (fx/ (len xs) 2) xs))
+
+(def- fill-host-10m ((i i64) (n i64) (sd !i32-vec) (qty !i32-vec) (ep !f64-vec) (dc !f64-vec))
+                    -> (tuple i32-vec i32-vec f64-vec f64-vec)
+  (if (fx>= i n) (vec sd qty ep dc)
+    (let* ((d0 (fxmod i 2500))
+           (q0 (fx+ 1 (fxmod i 50)))
+           (e0 (f64* (f64 q0) (f64+ 10.0 (f64 (fxmod i 100)))))
+           (c0 (f64* (f64 (fxmod i 11)) 0.01)))
+      (fill-host-10m (fx+ i 1) n
+                     (i32-vec-set sd i d0) (i32-vec-set qty i q0)
+                     (f64-vec-set ep i e0) (f64-vec-set dc i c0)))))
+
+(def- build-dim-50k ((i i64) (n i64) (ks !i32-vec) (ms !f64-vec)) -> (pair i32-vec f64-vec)
+  (if (fx>= i n) (cons ks ms)
+    (build-dim-50k (fx+ i 1) n
+                   (i32-vec-set ks i (fx* i 40))
+                   (f64-vec-set ms i (f64+ 1.0 (f64* (f64 (fxmod i 5)) 0.25))))))
+
+(def- sum-f32v ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f32v v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
+
+(defmacro time-gpu5 (label expr)
+  `(let* ((_w ,expr)
+          (t0 (sys-time-ns)) (_ ,expr) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+          (t1 (sys-time-ns)) (_ ,expr) (d2 (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+          (t2 (sys-time-ns)) (_ ,expr) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0))
+          (t3 (sys-time-ns)) (_ ,expr) (d4 (f64/ (f64 (fx- (sys-time-ns) t3)) 1000000.0))
+          (t4 (sys-time-ns)) (chk ,expr) (d5 (f64/ (f64 (fx- (sys-time-ns) t4)) 1000000.0)))
+     (print "W7C_ALIEN_GPU|" ,label "|p50_ms=" (med-f64 (ins-f64 d5 (ins-f64 d4 (ins-f64 d3 (ins-f64 d2 (list d1)))))) "|chk=" chk)))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((daemon "/tmp/alien-dw-w7c/alien-ml-rt")
+         (dev-id 3)
+         (ctx (match (ge/dw-gpu-open daemon "cuda" dev-id 256)
+                ((res/Ok c0) c0) ((res/Err e) (error (cat "gpu-open: " (s/dw-err-msg e))))))
+         (mctx (match (gml/dw-gpu-ml-open ctx)
+                 ((res/Ok m0) m0) ((res/Err e) (error (cat "gpu-ml-open: " (s/dw-err-msg e)))))))
+    ;; --- 1. Real Host -> PCIe -> GPU Upload + Q6 E2E (5,000,000 rows = 120 MiB!) ---
+    (let* ((n5 5000000)
+           (h4 (fill-host-10m 0 n5 (i32-vec-make n5 0) (i32-vec-make n5 0) (f64-vec-make n5 0.0) (f64-vec-make n5 0.0)))
+           (tu0 (sys-time-ns))
+           (gsd (match (ge/dw-gpu-upload-i32 ctx (vec-ref h4 0)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (gqt (match (ge/dw-gpu-upload-i32 ctx (vec-ref h4 1)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (gep (match (ge/dw-gpu-upload-f64 ctx (vec-ref h4 2)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (gdc (match (ge/dw-gpu-upload-f64 ctx (vec-ref h4 3)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (q6-e2e (match (ge/dw-gpu-q6-exec ctx gsd gqt gep gdc n5 100 1000 24 0.05 0.07)
+                     ((res/Ok v) v) ((res/Err e) (error (s/dw-err-msg e)))))
+           (ms-e2e (f64/ (f64 (fx- (sys-time-ns) tu0)) 1000000.0)))
+      (print "W7C_ALIEN_GPU|PCIE_HOST_TO_GPU_Q6_5M|e2e_ms=" ms-e2e "|bytes=120000000|chk=" q6-e2e)
+      (time-gpu5 "VRAM_Q6_5M"
+        (str (match (ge/dw-gpu-q6-exec ctx gsd gqt gep gdc n5 100 1000 24 0.05 0.07) ((res/Ok v) v) ((res/Err _) -1.0))))
+      (ge/dw-gpu-free ctx gdc) (ge/dw-gpu-free ctx gep) (ge/dw-gpu-free ctx gqt) (ge/dw-gpu-free ctx gsd))
+
+    ;; --- 2. 60,000,000-row (TPC-H SF10) VRAM OLAP vs Native nvcc -O3 CUDA C++ ---
+    (let* ((n60 60000000)
+           (sd (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (qty (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (rf (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (ls (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (fk (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (gk (match (ge/dw-gpu-alloc-i32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (ep (match (ge/dw-gpu-alloc-f64 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (dc (match (ge/dw-gpu-alloc-f64 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (fv (match (ge/dw-gpu-alloc-f32 ctx n60) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (_syn (match (ge/dw-gpu-synth-shard-vram ctx sd qty rf ls fk gk ep dc fv n60 0)
+                   ((res/Ok _) t) ((res/Err e) (error (s/dw-err-msg e)))))
+           (dpr (build-dim-50k 0 50000 (i32-vec-make 50000 0) (f64-vec-make 50000 0.0)))
+           (ht-host (match (ge/dw-gpu-ht-build (car dpr) (cdr dpr) 131072) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (htk (match (ge/dw-gpu-upload-i32 ctx (car ht-host)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+           (htm (match (ge/dw-gpu-upload-f64 ctx (cdr ht-host)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e))))))
+      (time-gpu5 "SF10_Q6_60M"
+        (str (match (ge/dw-gpu-q6-exec ctx sd qty ep dc n60 100 1000 24 0.05 0.07) ((res/Ok v) v) ((res/Err _) -1.0))))
+      (time-gpu5 "SF10_Q1_60M"
+        (match (ge/dw-gpu-q1-exec ctx sd rf ls ep dc n60 2400)
+          ((res/Ok pr) (str (fx+ (i64-vec-ref (car pr) 0) (fx+ (i64-vec-ref (car pr) 1) (fx+ (i64-vec-ref (car pr) 2)
+                                 (fx+ (i64-vec-ref (car pr) 3) (fx+ (i64-vec-ref (car pr) 4) (i64-vec-ref (car pr) 5))))))))
+          ((res/Err _) "err")))
+      (time-gpu5 "SF10_GRP100K_60M"
+        (match (ge/dw-gpu-group-sum-f32-exec ctx gk fv n60 100000)
+          ((res/Ok out) (str (sum-f32v out 0 100000 0.0))) ((res/Err _) "err")))
+      (time-gpu5 "SF10_HASHJOIN_60M"
+        (str (match (ge/dw-gpu-hash-join-agg-exec ctx fk ep dc htk htm n60) ((res/Ok v) v) ((res/Err _) -1.0))))
+
+      ;; --- 3. Zero-Copy GPU VRAM AlienDW OLAP -> Alien-ML Live Training (60M -> [K, 4] f32 -> 10 SGD epochs!) ---
+      (let* ((tp0 (sys-time-ns))
+             (batch (match (gml/dw-gpu-olap-pack-vram mctx sd qty ep dc n60 100 1200 30 20000000)
+                      ((res/Ok b) b) ((res/Err e) (error (s/dw-err-msg e)))))
+             (ms-pack (f64/ (f64 (fx- (sys-time-ns) tp0)) 1000000.0))
+             (w0 (f32-vec-from-list (list 0.1 0.1 0.1 0.1)))
+             (ep1 (match (gml/dw-gpu-ml-sgd-step-vram mctx batch w0 0.005) ((res/Ok p) p) ((res/Err e) (error (s/dw-err-msg e)))))
+             (ts0 (sys-time-ns))
+             (ep10 (match (gml/dw-gpu-ml-sgd-train-vram mctx batch (car ep1) 0.005 10)
+                     ((res/Ok p) p) ((res/Err e) (error (s/dw-err-msg e)))))
+             (ms-sgd10 (f64/ (f64 (fx- (sys-time-ns) ts0)) 1000000.0)))
+        (print "W7C_ALIEN_GPU|ZEROCOPY_OLAP_PACK_60M|ms=" ms-pack "|packed_rows=" (gml/dwgpumlbatch-nrows batch) "|dim=4")
+        (print "W7C_ALIEN_GPU|ZEROCOPY_ML_SGD_10EP|ms=" ms-sgd10 "|mse_ep1=" (cdr ep1) "|mse_ep11=" (cdr ep10)
+               "|converged=" (f64< (cdr ep10) (cdr ep1)))
+        (gml/dw-gpu-free-ml-batch mctx batch))
+      (ge/dw-gpu-free ctx htm) (ge/dw-gpu-free ctx htk)
+      (ge/dw-gpu-free ctx fv) (ge/dw-gpu-free ctx dc) (ge/dw-gpu-free ctx ep)
+      (ge/dw-gpu-free ctx gk) (ge/dw-gpu-free ctx fk) (ge/dw-gpu-free ctx ls)
+      (ge/dw-gpu-free ctx rf) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx sd))
+    (gml/dw-gpu-ml-close mctx)
+    (ge/dw-gpu-close ctx)
+    0))

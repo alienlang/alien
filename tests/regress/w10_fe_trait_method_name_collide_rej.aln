@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 / Opus r15 audit C1: the same non-injective mangling collided two methods of one trait: `b-c` and
+;; `b_c` both lowered to `__xat_impl_ord_i64_b_c`. With z-encoded components they lower to `..._bz2dc` and
+;; `..._bz5fc`, so `(b-c 1)` and `(b_c 1)` each run their own impl under -O1, -O2 and alien-eval alike.
+(trait (Ord a)
+  (b-c ((x a)) -> i64)
+  (b_c ((x a)) -> i64))
+
+(impl (Ord i64)
+  (def b-c ((x i64)) -> i64 (+ 100 x))
+  (def b_c ((x i64)) -> i64 (+ 200 x)))
+
+(def main () -> (list i64) (list (b-c 1) (b_c 1)))

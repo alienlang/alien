@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 Feature B: an expected optional key may be absent only from a CLOSED actual; an open actual might hold
+;; it at another type.
+(def need ((r (record (:a i64) (:t :opt i64)))) -> i64 (get-or r ':t 0))
+(def (pass r) ((x (record (:a i64) &open r))) -> i64 (need x))
+(def main () 0)

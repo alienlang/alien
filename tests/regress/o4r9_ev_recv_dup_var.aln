@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; recv-match patterns get the compiler's binder checks too, even in an uncalled actor function.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def unused () !actors (recv-match ((cons dup dup) 1)))
+(def main () 0)

@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T14 soundness: the length facts never drop a bounds check that can fail. A loop bound one past a literal
+;; length, a negative index below `-len`, a loop helper whose other caller passes an unproven index or two vectors
+;; of different lengths, and a dynamic shared-length mismatch all still trap with the same error on every tier.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def hide (x) x)
+(def- lit-loop ((a f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx> i 4) acc (lit-loop a (fx+ i 1) (f64+ acc (f64-vec-ref a i)))))
+(def sum-past ((a (f64-vec 4))) -> f64 (lit-loop a 0 0.0))
+(def at4 ((a (f64-vec 4)) (k i64)) -> f64 (f64-vec-ref a k))
+(def- pair-loop ((a i64-vec) (b i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx< i (len a)) (pair-loop a b (fx+ i 1) (fx+ acc (fx+ (i64-vec-ref a i) (i64-vec-ref b i)))) acc))
+(def (pair-sum N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 (pair-loop a b 0 0))
+(def pair-any ((a i64-vec) (b i64-vec)) -> i64 (pair-loop a b 0 0))
+(def- neg-loop ((a f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (len a)) (neg-loop a (fx+ i 1) (f64+ acc (f64-vec-ref a i))) acc))
+(def (from-zero N) ((a (f64-vec N))) -> f64 (neg-loop a 0 0.0))
+(def from-any ((a f64-vec) (k i64)) -> f64 (neg-loop a k 0.0))
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+(def main () !try
+  (let ((v (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+        (p (i64-vec-from-list (list 1 2 3)))
+        (q (i64-vec-from-list (list 10 20))))
+    (list (rt-msg (xa-try (lambda () (sum-past v))))
+          (at4 v (hide 3))
+          (at4 v (hide -1))
+          (rt-msg (xa-try (lambda () (at4 v (hide 4)))))
+          (rt-msg (xa-try (lambda () (at4 v (hide -5)))))
+          (pair-sum p (i64-vec-from-list (list 4 5 6)))
+          (rt-msg (xa-try (lambda () (pair-any p q))))
+          (from-zero v)
+          (from-any v (hide -2))
+          (rt-msg (xa-try (lambda () (from-any v (hide -9)))))
+          (rt-msg (xa-try (lambda () (dot (hide v) (hide (f64-vec-from-list (list 1.0))))))))))

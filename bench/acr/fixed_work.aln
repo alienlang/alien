@@ -1,0 +1,103 @@
+;;; Fixed work for PMU comparison across ACR builds. Every mode checks its result.
+;;; Build at -O2, then run with -- <ping|poll|ring|burst|spawn>.
+
+;; Check the sum of an exact 1..n stream, detecting dropped or duplicate work.
+(def- expect-sum ((n i64) (sum i64))
+  (if (fx= sum (fx/ (fx* n (fx+ n 1)) 2)) nil (error "wrong sum")))
+
+;; Echo one immediate per round, including when the mailbox wait suspends.
+(def- echo ((parent pid) (n i64)) !actors
+  (if (fx> n 0)
+    (progn (send parent (recv)) (echo parent (fx- n 1)))
+    nil))
+
+;; Count exactly n request/reply pairs so the benchmark cannot exit early.
+(def- ping ((peer pid) (n i64) (sum i64)) -> i64 !actors
+  (if (fx> n 0)
+    (progn (send peer n) (ping peer (fx- n 1) (fx+ sum (recv))))
+    sum))
+
+;; Fill a peer mailbox independently of the consumer, exercising queued nodes.
+(def- burst ((peer pid) (n i64)) !actors
+  (if (fx> n 0)
+    (progn (send peer n) (burst peer (fx- n 1)))
+    nil))
+
+;; Consume a fixed number of immediates without allocating message containers.
+(def- collect ((n i64) (sum i64)) -> i64 !actors
+  (if (fx> n 0)
+    (let ((v (recv))) (collect (fx- n 1) (fx+ sum v)))
+    sum))
+
+;; Return a checksum only after receiving the whole burst.
+(def- drain ((parent pid) (n i64)) !actors
+  (send parent (collect n 0)))
+
+;; Send one useful result per started actor, without allocating a payload.
+(def- ack ((parent pid)) !actors
+  (send parent 1))
+
+;; Count successful startups in bounded batches rather than hitting live actor limits.
+(def- launch ((parent pid) (n i64)) !actors
+  (if (fx> n 0)
+    (progn (spawn ack (list parent)) (launch parent (fx- n 1)))
+    nil))
+
+;; Consume every wave before sending the next, keeping work identical across versions.
+(def- waves ((parent pid) (n i64)) !actors
+  (if (fx> n 0)
+    (progn
+      (launch parent 200)
+      (if (not (fx= (collect 200 0) 200)) (error "wrong spawn count") nil)
+      (waves parent (fx- n 1)))
+    nil))
+
+;; Run a deterministic CPU loop with a reduction checkpoint on each back edge.
+(def- work ((n i64) (sum i64)) -> i64
+  (if (fx> n 0) (work (fx- n 1) (fx+ sum n)) sum))
+
+;; Profile the reduction loop on a green actor rather than on native main.
+(def- compute ((parent pid) (n i64)) !actors
+  (send parent (work n 0)))
+
+;; Forward exactly one token per lap, then exit without generating extra traffic.
+(def- relay ((next pid) (laps i64)) !actors
+  (if (fx> laps 0)
+    (progn (send next (fx+ 1 (recv))) (relay next (fx- laps 1)))
+    nil))
+
+;; Chain the green actors in reverse order, with native main closing the ring.
+(def- ring-head ((next pid) (actors i64) (laps i64)) -> pid !actors
+  (if (fx> actors 0)
+    (ring-head (spawn relay (list next laps)) (fx- actors 1) laps)
+    next))
+
+;; Send each returned token again, checking the total number of hops.
+(def- ring-laps ((head pid) (laps i64) (token i64)) -> i64 !actors
+  (if (fx> laps 0)
+    (progn (send head token) (ring-laps head (fx- laps 1) (recv)))
+    token))
+
+;; Execute one fixed workload, checking its output before reporting success.
+(def xa-cli-main () (!io !actors)
+  (let* ((args (cli-args))
+         (mode (if (null args) "ping" (car args)))
+         (me (self)))
+    (cond
+      ((equal mode "ping")
+       (let ((n 12000)) (expect-sum n (ping (spawn echo (list me n)) n 0))))
+      ((equal mode "burst")
+       (let* ((n 80000) (peer (spawn drain (list me n))))
+         (burst peer n)
+         (expect-sum n (recv))))
+      ((equal mode "spawn") (waves me 30))
+      ((equal mode "poll")
+       (let ((n 8000000))
+         (spawn compute (list me n))
+         (expect-sum n (recv))))
+      ((equal mode "ring")
+       (let* ((actors 24) (laps 3000) (head (ring-head me actors laps)))
+         (if (not (fx= (ring-laps head laps 0) (fx* actors laps))) (error "wrong ring hops") nil)))
+      (t (error "expected ping, poll, ring, burst, or spawn")))
+    (print (cat "PASS " mode))
+    0))

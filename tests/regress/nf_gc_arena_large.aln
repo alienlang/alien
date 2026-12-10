@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k
+;; Finding #3 (Fix-Neon-CompGC): a long-running loop mixing direct old-space allocations (f32 vectors over half the
+;; nursery), small data that stays live, and with-arena scopes whose temporaries outgrow the nursery (arena region
+;; growth on the GC64K main thread) must keep old space bounded: before the fix every major GC doubled it, so peak
+;; RSS (VmHWM, KiB) grew with the bytes allocated. The main-thread loop is large-object traffic under GC64K, the
+;; actor loop (64 KiB legacy / 2 MiB portable nursery) in every mode.
+;; Decimal digits of s from i, accumulated into acc.
+(def hwm-num (s i acc)
+  (let ((c (char-code (sub s i (+ i 1)))))
+    (if (and (>= c 48) (<= c 57)) (hwm-num s (+ i 1) (+ (* acc 10) (- c 48))) acc)))
+;; Index of the first non-blank (space or tab) byte of s at or after i.
+(def hwm-skip (s i)
+  (let ((c (char-code (sub s i (+ i 1)))))
+    (if (or (= c 32) (= c 9)) (hwm-skip s (+ i 1)) i)))
+;; Process peak RSS in KiB from /proc/self/status (VmHWM), 0 when the field is missing.
+(def hwm-kb () !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmHWM:" 0)))
+    (if (< i 0) 0 (hwm-num s (hwm-skip s (+ i 6)) 0))))
+;; Touch the whole default nursery with short-lived vectors so the loops measure old-space growth only.
+(def warm (k acc)
+  (if (<= k 0) acc (warm (- k 1) (+ acc (len (f32-vec-make 4096 (f64 1.0)))))))
+;; n arena temporaries (a vector and a string each), more than a GC64K nursery holds.
+(def temps (n acc) (if (<= n 0) acc (temps (- n 1) (cons (vec n (cat "t" (str n))) acc))))
+;; One iteration: a with-arena scope that allocates a large vector, temporaries and a large copy, returning a summary.
+(def step (i big)
+  (with-arena
+    (let* ((v (f32-vec-make big (f64 i)))
+           (ts (temps 1500 nil))
+           (w (f32-vec-set v 5 (f64 2.5))))
+      (list i (+ (f32-vec-ref v 3) (f32-vec-ref w 5)) (length ts) (cat "k" (str i))))))
+;; t when r is the summary step returns for iteration i.
+(def okp (r i) (and (= (car r) i) (= (nth 1 r) (+ (f64 i) (f64 2.5))) (= (nth 2 r) 1500) (equal (nth 3 r) (cat "k" (str i)))))
+;; Count the kept summaries that no longer match after all the collections.
+(def recheck (ks bad) (if (null ks) bad (recheck (cdr ks) (if (okp (car ks) (car (car ks))) bad (+ bad 1)))))
+;; Run iterations i..n-1, keeping every 8th summary live; returns (kept bad-now bad-at-end).
+(def run (i n big keep bad)
+  (if (>= i n) (list (length keep) bad (recheck keep 0))
+    (let ((r (step i big)))
+      (run (+ i 1) n big (if (= (mod i 8) 0) (cons r keep) keep) (if (okp r i) bad (+ bad 1))))))
+;; n iterations with big-lane vectors.
+(def go (n big) (run 0 n big nil 0))
+;; Main-thread loop (128 KiB vectors), then the actor loop (1.1 MB vectors); both peak-RSS growths stay small.
+(def main () (!fs-ro !actors)
+  (let* ((w (warm 2600 0))
+         (h0 (hwm-kb))
+         (r1 (go 1200 32768))
+         (h1 (hwm-kb))
+         (me (self))
+         (_p (spawn (lambda () (send me (go 120 275000))) nil))
+         (r2 (recv))
+         (h2 (hwm-kb)))
+    (list w r1 r2 (< (- h1 h0) 16384) (< (- h2 h1) 24576))))

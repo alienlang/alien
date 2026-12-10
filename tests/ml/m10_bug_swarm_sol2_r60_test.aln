@@ -1,0 +1,339 @@
+;;; tests/ml/m10_bug_swarm_sol2_r60_test.aln -- BugSwarm Round 60 (sol-2): the #168 f32 RecSys
+;;; operand guards that 78be416's rewrite of ext/ml/rt_cuda_recsys.h dropped and that 8c418d1 and
+;;; ccd81ed (which restored the aliasing checks) still left out.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r60_test.aln --run main
+;;;
+;;; Every wire case runs on one ASan+UBSan daemon over mock CUDA + cuBLAS (the kernels do not run on
+;;; the mock, so the cases pin the host checks) and is followed by a PING; each rejection has a valid
+;;; control that must reach the launch. #168's parser rejected inf and nan; the current one accepts
+;;; both (and rounds 1e39 to inf), so each op checks finiteness itself.
+;;; R1 TBE_BWD_ADAGRAD needs a finite lr >= 0 and eps > 0 (ccd81ed only checked the signs).
+;;; R2 ADAM_STEP needs finite lr, eps and wd and grad/m/v with exactly param's numel (ccd81ed kept
+;;;    the distinct-slot check, also pinned here).
+;;; R3 BCE_FWD_BWD needs a finite pos_weight (HINGE_FWD_BWD still takes +inf for zero pairs).
+;;; R4 CGRAPH_RUN / CGRAPH_RUN_MANY take sync 0 or 1 only.
+;;; R5 COPY_2D_SLICE rejects overlapping destination rows unless an unscaled copy's row strides match
+;;;    (the ss == ds == 0 broadcast and the sharded flat offsets stay legal).
+;;; R6 TBE_FWD with two stale handles reports the stale operand, not "output aliases tables".
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERTION FAILED: " label))))
+
+;; Unwraps an (ok . v) pair, raising with the error payload otherwise.
+(def- expect-ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "ASSERTION FAILED (" label "): " (str (cdr r))))))
+
+;; ---------------------------------------------------------------------------
+;; Daemon + mock CUDA harness
+;; ---------------------------------------------------------------------------
+
+;; Compiles one ext/ml mock driver library with -Wall -Wextra -Werror.
+(def- build-mock-so! ((so str) (src str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-o" so src) "")))
+    (check (cat "build " so ": " (at r 2)) (fx= 0 (at r 0)))
+    so))
+
+;; C source of a launcher that points the daemon at the mock drivers, makes UBSan and ASan abort
+;; on the first report, sends stderr to log-path, and execs rt-bin.
+(def- launcher-src ((rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include <fcntl.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <unistd.h>\n"
+       "int main(int argc, char **argv) {\n"
+       "    (void)argc;\n"
+       "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+       "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+       "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
+       "    setenv(\"UBSAN_OPTIONS\", \"halt_on_error=1:print_stacktrace=1\", 1);\n"
+       "    setenv(\"ASAN_OPTIONS\", \"abort_on_error=1:detect_leaks=1\", 1);\n"
+       "    int fd = open(\"" log-path "\", O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+       "    if (fd >= 0) dup2(fd, 2);\n"
+       "    argv[0] = \"" rt-bin "\";\n"
+       "    execv(\"" rt-bin "\", argv);\n"
+       "    return 127;\n"
+       "}\n"))
+
+;; Builds the launcher binary for rt-bin under tmpdir.
+(def- build-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str
+  (!fs !exec !try)
+  (let* ((c-path (sh/path-join tmpdir "r60_launcher.c"))
+         (bin (sh/path-join tmpdir "r60_launcher"))
+         (_w (check "write launcher source" (sh/write-atomic c-path (launcher-src rt-bin cuda-so cublas-so log-path) 384)))
+         (r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path) "")))
+    (check (cat "build launcher: " (at r 2)) (fx= 0 (at r 0)))
+    bin))
+
+;; Sends one V1 request and returns the raw reply line, or "" when the daemon did not answer.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 7 " cmd))))
+    (if (and (eq (car r) 'ok) (stringp (cdr r))) (cdr r) "")))
+
+;; Allocates one slot per "dtype numel" spec, returning the handles as wire strings.
+(def- alloc-all! ((sess rt/RtSession) (specs (list str)) (acc (list str))) -> (list str) (!net !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((rep (rpc! sess (cat "ALLOC " (car specs))))
+           (toks (s/split-ws rep)))
+      (check (cat "ALLOC " (car specs) " -> " rep) (and (s/starts-with rep "OK 7 ") (fx= (len toks) 3)))
+      (alloc-all! sess (cdr specs) (cons (nth 2 toks) acc)))))
+
+;; Frees every handle allocated for a case.
+(def- free-all! ((sess rt/RtSession) (hs (list str))) -> bool (!net !try)
+  (if (null hs)
+    t
+    (let ((_f (rpc! sess (cat "FREE " (car hs))))) (free-all! sess (cdr hs)))))
+
+;; Checks one reply against expect ("OK" or an error code) and, for errors, the message needle.
+(def- reply-matches ((rep str) (expect str) (needle str)) -> bool
+  (if (equal expect "OK")
+    (or (equal rep "OK 7") (s/starts-with rep "OK 7 "))
+    (and (s/starts-with rep "ERR 7 ") (s/contains rep (cat " " expect))
+         (or (equal needle "") (s/contains rep needle)))))
+
+;; Runs one wire case on fresh handles: the reply must match, and the daemon must still answer PING
+;; (a sanitizer abort would kill it).
+(def- run-case! ((sess rt/RtSession) (label str) (specs (list str)) (mk (fn ((list str)) str))
+                 (expect str) (needle str)) -> bool
+  (!io !net !try)
+  (let* ((hs (alloc-all! sess specs nil))
+         (rep (rpc! sess (funcall mk hs)))
+         (_c (check (cat label ": expected " expect " '" needle "', got '" rep "'") (reply-matches rep expect needle)))
+         (ping (rpc! sess "PING")))
+    (check (cat label ": daemon must survive (PING -> '" ping "')") (s/starts-with ping "OK 7"))
+    (free-all! sess hs)
+    (print (cat "  [PASS] " label " -> " expect))
+    t))
+
+;; Space-joins handles for a command line.
+(def- hj ((hs (list str))) -> str
+  (s/join-nonempty hs " "))
+
+;; Returns handle i of a case as a wire string.
+(def- h ((hs (list str)) (i i64)) -> str
+  (nth i hs))
+
+;; ---------------------------------------------------------------------------
+;; R1: TBE_BWD_ADAGRAD coefficients and slot distinctness
+;; ---------------------------------------------------------------------------
+
+;; Valid B=2 T=2 D=4 out_F=2 layout (5 table rows, nnz 6, ht_cap 8, max_active 8) for the f32
+;; fused CUDA verb: tables row_acc row_offs indices offsets dout ht_keys ht_slots active_rows
+;; active_cnt nnz_slot active_grads.
+(def- tbe-bwd-specs () -> (list str)
+  (list "f32 20" "f32 5" "i64 2" "i32 6" "i32 5" "f32 16" "i32 8" "i32 8" "i32 8" "i32 1" "i32 6" "f32 32"))
+
+;; TBE_BWD_ADAGRAD line over 12 handles with the given lr and eps tokens.
+(def- tbe-bwd-cmd ((hs (list str)) (lr str) (eps str)) -> str
+  (cat "TBE_BWD_ADAGRAD " (hj hs) " 2 2 4 2 0 0 8 8 " lr " " eps))
+
+;; Runs one TBE_BWD_ADAGRAD coefficient case.
+(def- tbe-coef-case! ((sess rt/RtSession) (label str) (lr str) (eps str) (expect str)) -> bool (!io !net !try)
+  (run-case! sess label (tbe-bwd-specs)
+             (lambda ((hs (list str))) -> str (tbe-bwd-cmd hs lr eps))
+             expect (if (equal expect "OK") "" "finite lr >= 0 and eps > 0")))
+
+;; R1 cases: every non-finite, negative or zero coefficient #168 refused, plus the valid controls.
+(def- test-tbe-bwd! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD valid control" "0.05" "1e-8" "OK")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD lr = nan" "nan" "1e-8" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD lr < 0" "-0.05" "1e-8" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD lr = inf" "inf" "1e-8" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD lr overflows f32" "1e39" "1e-8" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD eps = 0" "0.05" "0" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD eps < 0" "0.05" "-1e-8" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD eps = nan" "0.05" "nan" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD eps = inf" "0.05" "inf" "ERR_INVALID_ARG")
+  (tbe-coef-case! sess "R1 TBE_BWD_ADAGRAD lr = 0 is a valid no-op step" "0" "1e-8" "OK")
+  ;; ht_keys and ht_slots are both i32 [8]: passing one slot twice must still be refused.
+  (run-case! sess "R1 TBE_BWD_ADAGRAD ht_keys == ht_slots" (tbe-bwd-specs)
+             (lambda ((hs (list str))) -> str
+               (cat "TBE_BWD_ADAGRAD " (h hs 0) " " (h hs 1) " " (h hs 2) " " (h hs 3) " " (h hs 4) " "
+                    (h hs 5) " " (h hs 6) " " (h hs 6) " " (h hs 8) " " (h hs 9) " " (h hs 10) " "
+                    (h hs 11) " 2 2 4 2 0 0 8 8 0.05 1e-8"))
+             "ERR_INVALID_ARG" "must be distinct"))
+
+;; ---------------------------------------------------------------------------
+;; R2: ADAM_STEP operand distinctness, shapes and coefficients
+;; ---------------------------------------------------------------------------
+
+;; ADAM_STEP line: param grad m v step_buf, then lr b1 b2 eps wd coupled.
+(def- adam-cmd ((p str) (g str) (m str) (v str) (sb str) (coef str)) -> str
+  (cat "ADAM_STEP " p " " g " " m " " v " " sb " " coef " 0"))
+
+;; Runs one ADAM_STEP case over param/grad/m/v of 8 elements (grad's numel overridable) and a step
+;; buffer, picking operands by index from (param grad m v step-buf).
+(def- adam-case! ((sess rt/RtSession) (label str) (grad-n i64) (pick (list i64)) (coef str)
+                  (expect str) (needle str)) -> bool (!io !net !try)
+  (run-case! sess label (list "f32 8" (cat "f32 " (str grad-n)) "f32 8" "f32 8" "f32 4")
+             (lambda ((hs (list str))) -> str
+               (adam-cmd (h hs (nth 0 pick)) (h hs (nth 1 pick)) (h hs (nth 2 pick))
+                         (h hs (nth 3 pick)) (h hs (nth 4 pick)) coef))
+             expect needle))
+
+;; R2 cases: non-finite coefficients and an oversized grad next to the valid controls, plus the
+;; distinct-slot rule ccd81ed restored (grad included).
+(def- test-adam! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let ((ok-coef "0.001 0.9 0.999 1e-8 0.01")
+        (distinct "must be distinct"))
+    (adam-case! sess "R2 ADAM_STEP valid control" 8 (list 0 1 2 3 4) ok-coef "OK" "")
+    (adam-case! sess "R2 ADAM_STEP grad == param" 8 (list 0 0 2 3 4) ok-coef "ERR_INVALID_ARG" distinct)
+    (adam-case! sess "R2 ADAM_STEP grad == m" 8 (list 0 1 1 3 4) ok-coef "ERR_INVALID_ARG" distinct)
+    (adam-case! sess "R2 ADAM_STEP grad == v" 8 (list 0 1 2 1 4) ok-coef "ERR_INVALID_ARG" distinct)
+    (adam-case! sess "R2 ADAM_STEP m == v" 8 (list 0 1 2 2 4) ok-coef "ERR_INVALID_ARG" distinct)
+    (adam-case! sess "R2 ADAM_STEP grad numel != param numel" 9 (list 0 1 2 3 4) ok-coef
+                "ERR_INVALID_ARG" "param's element count")
+    (adam-case! sess "R2 ADAM_STEP lr = inf" 8 (list 0 1 2 3 4) "inf 0.9 0.999 1e-8 0.01" "ERR_INVALID_ARG" "bad ADAM_STEP args")
+    (adam-case! sess "R2 ADAM_STEP eps = inf" 8 (list 0 1 2 3 4) "0.001 0.9 0.999 inf 0.01" "ERR_INVALID_ARG" "bad ADAM_STEP args")
+    (adam-case! sess "R2 ADAM_STEP wd = inf" 8 (list 0 1 2 3 4) "0.001 0.9 0.999 1e-8 inf" "ERR_INVALID_ARG" "bad ADAM_STEP args")
+    (adam-case! sess "R2 ADAM_STEP lr = nan" 8 (list 0 1 2 3 4) "nan 0.9 0.999 1e-8 0.01" "ERR_INVALID_ARG" "bad ADAM_STEP args")
+    (adam-case! sess "R2 ADAM_STEP huge finite lr stays valid" 8 (list 0 1 2 3 4) "3e38 0.9 0.999 1e-8 0" "OK" "")))
+
+;; ---------------------------------------------------------------------------
+;; R3: BCE_FWD_BWD pos_weight (and the HINGE_FWD_BWD +inf normalization it must not break)
+;; ---------------------------------------------------------------------------
+
+;; R3 cases over B=4 logits/labels/dlogits and a 1-element loss.
+(def- test-bce! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let ((specs (list "f32 4" "f32 4" "f32 4" "f32 1")))
+    (run-case! sess "R3 BCE_FWD_BWD valid control" specs
+               (lambda ((hs (list str))) -> str (cat "BCE_FWD_BWD " (hj hs) " 4 3.0")) "OK" "")
+    (run-case! sess "R3 BCE_FWD_BWD pos_weight = inf" specs
+               (lambda ((hs (list str))) -> str (cat "BCE_FWD_BWD " (hj hs) " 4 inf")) "ERR_INVALID_ARG" "bad BCE_FWD_BWD args")
+    (run-case! sess "R3 BCE_FWD_BWD pos_weight = nan" specs
+               (lambda ((hs (list str))) -> str (cat "BCE_FWD_BWD " (hj hs) " 4 nan")) "ERR_INVALID_ARG" "bad BCE_FWD_BWD args")
+    (run-case! sess "R3 HINGE_FWD_BWD +inf normalization stays valid"
+               (list "f32 4" "f32 4" "i32 4" "f32 4" "f32 1")
+               (lambda ((hs (list str))) -> str (cat "HINGE_FWD_BWD " (hj hs) " 4 inf")) "OK" "")))
+
+;; ---------------------------------------------------------------------------
+;; R4: CGRAPH_RUN sync flag
+;; ---------------------------------------------------------------------------
+
+;; R4 cases: a bad sync token is a parse error before any graph lookup; sync 0/1 reach the lookup
+;; (graph 2147483647 was never captured, so it is refused with ERR_INVALID_ARG instead).
+(def- test-cgraph-sync! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let ((no-handles nil))
+    (run-case! sess "R4 CGRAPH_RUN sync 2" no-handles
+               (lambda ((hs (list str))) -> str (cat "CGRAPH_RUN 2147483647 2" (hj hs))) "ERR_PARSE" "sync must be 0 or 1")
+    (run-case! sess "R4 CGRAPH_RUN sync -1" no-handles
+               (lambda ((hs (list str))) -> str (cat "CGRAPH_RUN 2147483647 -1 1" (hj hs))) "ERR_PARSE" "sync must be 0 or 1")
+    (run-case! sess "R4 CGRAPH_RUN_MANY sync 7" no-handles
+               (lambda ((hs (list str))) -> str (cat "CGRAPH_RUN_MANY 2147483647 7 3" (hj hs))) "ERR_PARSE" "sync must be 0 or 1")
+    (run-case! sess "R4 CGRAPH_RUN sync 1 reaches the graph lookup" no-handles
+               (lambda ((hs (list str))) -> str (cat "CGRAPH_RUN 2147483647 1 1" (hj hs))) "ERR_INVALID_ARG" "CUDA Graph id")
+    (run-case! sess "R4 CGRAPH_RUN_MANY sync 0 reaches the graph lookup" no-handles
+               (lambda ((hs (list str))) -> str (cat "CGRAPH_RUN_MANY 2147483647 0 2" (hj hs))) "ERR_INVALID_ARG" "CUDA Graph id")))
+
+;; ---------------------------------------------------------------------------
+;; R5: COPY_2D_SLICE same-buffer and overlapping-row copies
+;; ---------------------------------------------------------------------------
+
+;; Runs one COPY_2D_SLICE case on two 64-element f32 buffers; dst-idx 0 copies within src.
+(def- slice-case! ((sess rt/RtSession) (label str) (dst-idx i64) (args str) (expect str)) -> bool (!io !net !try)
+  (run-case! sess label (list "f32 64" "f32 64")
+             (lambda ((hs (list str))) -> str (cat "COPY_2D_SLICE " (h hs 0) " " (h hs dst-idx) " " args))
+             expect (if (equal expect "OK") "" "bad COPY_2D_SLICE args")))
+
+;; R5 cases (args: B ss so ds doff w [scale]).
+(def- test-slice! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (slice-case! sess "R5 COPY_2D_SLICE valid control" 1 "4 8 0 16 0 8" "OK")
+  (slice-case! sess "R5 COPY_2D_SLICE flat base offsets (sharded unpack)" 1 "2 4 32 16 4 4" "OK")
+  (slice-case! sess "R5 COPY_2D_SLICE src == dst, unscaled" 0 "2 8 0 8 32 8" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE src == dst, unscaled identity" 0 "2 8 0 8 0 8" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE src == dst, exact in-place scale" 0 "2 8 0 8 0 8 0.5" "OK")
+  (slice-case! sess "R5 COPY_2D_SLICE src == dst, shifted scale" 0 "2 8 0 8 4 4 0.5" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE overlapping dst rows, ss != ds" 1 "4 8 0 2 0 4" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE overlapping dst rows, ds == 0 < ss" 1 "4 8 0 0 0 4" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE ss == ds == 0 broadcast" 1 "1000 0 0 0 0 2" "OK")
+  (slice-case! sess "R5 COPY_2D_SLICE overlapping rows with matching strides" 1 "4 2 0 2 8 4" "OK")
+  (slice-case! sess "R5 COPY_2D_SLICE scaled overlapping rows" 1 "4 2 0 2 8 4 2.0" "ERR_INVALID_ARG")
+  (slice-case! sess "R5 COPY_2D_SLICE one row ignores strides" 1 "1 0 0 0 0 8" "OK"))
+
+;; ---------------------------------------------------------------------------
+;; R6: TBE_FWD alias diagnostic
+;; ---------------------------------------------------------------------------
+
+;; R6 cases on the TBE_FWD layout (tables row_offs indices offsets out).
+(def- test-tbe-fwd! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let ((specs (list "f32 20" "i64 2" "i32 6" "i32 5" "f32 16"))
+        (dims " 2 2 4 2 0 0"))
+    (run-case! sess "R6 TBE_FWD valid control" specs
+               (lambda ((hs (list str))) -> str (cat "TBE_FWD " (hj hs) dims)) "OK" "")
+    (run-case! sess "R6 TBE_FWD out == tables" specs
+               (lambda ((hs (list str))) -> str
+                 (cat "TBE_FWD " (h hs 0) " " (h hs 1) " " (h hs 2) " " (h hs 3) " " (h hs 0) dims))
+               "ERR_INVALID_ARG" "output aliases tables")
+    (run-case! sess "R6 TBE_FWD stale tables and out report the operand" specs
+               (lambda ((hs (list str))) -> str
+                 (cat "TBE_FWD 999999 " (h hs 1) " " (h hs 2) " " (h hs 3) " 999999" dims))
+               "ERR_INVALID_ARG" "operand tables")))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Builds the sanitizer daemon under tmpdir. Only a host where no compiler builds sanitized programs (rt-build-daemon's
+;; no-sanitizer result) falls back to the plain daemon, reported as [SKIP]; a sanitized build that fails to compile
+;; fails.
+(def- build-daemon! ((tmpdir str)) -> (pair str bool) (!io !fs !fs-ro !exec)
+  (let ((b (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt_asan") t)))
+    (cond
+      ((eq (car b) 'ok) (cons (cdr b) t))
+      ((not (eq (car b) 'no-sanitizer)) (cons (expect-ok "build ASan+UBSan daemon" b) t))
+      (t
+       (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
+              (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
+         (cons (expect-ok "build plain daemon" p) nil))))))
+
+;; Starts the mock-CUDA session, runs R1-R6, and checks the daemon exits cleanly with no reports.
+(def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((daemon (build-daemon! tmpdir))
+         (cuda-so (build-mock-so! (sh/path-join tmpdir "mock_libcuda.so") "ext/ml/mock_libcuda.c"))
+         (cublas-so (build-mock-so! (sh/path-join tmpdir "mock_libcublas.so") "ext/ml/mock_libcublas.c"))
+         (log-path (sh/path-join tmpdir "daemon_stderr.log"))
+         (launcher (build-launcher! tmpdir (car daemon) cuda-so cublas-so log-path))
+         (sess (expect-ok "start mock CUDA session" (rt/rt-start launcher "cuda"))))
+    (test-tbe-bwd! sess)
+    (test-adam! sess)
+    (test-bce! sess)
+    (test-cgraph-sync! sess)
+    (test-slice! sess)
+    (test-tbe-fwd! sess)
+    (let* ((rc (expect-ok "stop daemon" (rt/rt-stop sess)))
+           (log (sh/read-file-or log-path "")))
+      (check (cat "daemon exit code 0 (got " (str rc) "); stderr: " log) (equal rc 0))
+      (check (cat "no sanitizer report: " log)
+             (not (or (s/contains log "runtime error") (s/contains log "AddressSanitizer")
+                      (s/contains log "LeakSanitizer"))))
+      (print (cat "  [PASS] daemon survived every case and exited cleanly"
+                  (if (cdr daemon) " (ASan+UBSan)" " (plain build)")))
+      t)))
+
+;; Runs R1-R6 in a scratch directory and prints the pass marker; without cc nothing runs, so it declares a whole-suite
+;; skip (tk/skip-suite!) and prints no marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (null (sh/which "cc"))
+    (progn
+      (tk/skip-suite! "m10_bug_swarm_sol2_r60" "cc not found (needed for the daemon and mock CUDA drivers)")
+      0)
+    (let* ((dir (sh/mktemp-dir "m10-bug-swarm-sol2-r60"))
+           (_d (check "mktemp-dir" (stringp dir)))
+           (r (xa-try (lambda () (test-wire! dir)))))
+      (sh/rm-rf dir)
+      (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0)))
+      (print "M10_BUG_SWARM_SOL2_R60_PASSED")
+      0)))

@@ -1,0 +1,425 @@
+;;; Bounded rectilinear tensor interpolation with exact partial derivatives.
+(module interp_nd
+  (import result :as r)
+  (import interp_spline :as s)
+  (export InterpGrid interp-grid-nd interp-bicubic interp-grid-at interp-grid-batch
+          interp-bicubic-gradient interp-bicubic-gradient-batch)
+
+  ;; Mixed nodal derivative fields are indexed by the subset of differentiated axes. Axes and fields are stored in an
+  ;; exact power-of-two frame: axis i scaled by 2^-exps[i] and values by 2^-exps[d] (all zero at ordinary scales).
+  (struct InterpGrid (axes (vec f64-vec)) (fields (vec f64-vec)) (degree int) (policy sym) (limits s/InterpLimits)
+    (exps i64-vec))
+
+  ;; Reads a slot after a shape check without trusting a forged record's static field type.
+  (def- (slot shape field) ((v shape) (i i64)) -> field
+    (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
+
+  ;; Detects both infinities and NaNs before they can escape in a successful result.
+  (defmacro finite? (v) `(let ((x# ,v)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Exact v 2^e, inline and call-free in the common zero frame.
+  (defmacro framed (v e)
+    `(let ((v# ,v) (e# ,e)) (if (fx= e# 0) v# (s/interp-rescale v# e#))))
+
+  ;; A query coordinate in a nonzero axis frame, decided against the axis's physical end knots before scaling: a point
+  ;; outside them becomes NaN under 'error and the farthest finite point under 'clamp (clamped with a zero slope),
+  ;; so a nonzero outside point that rounds onto an end knot (-1e-200 onto 0.0, say) still counts as outside. Only an
+  ;; 'extrapolate point is scaled as given; one that overflows the frame stays infinite and fails closed.
+  (def- frame-coord-slow ((axis f64-vec) (q f64) (e i64) (p sym)) -> f64
+    (cond ((or (eq p 'extrapolate) (not (finite? q))) (s/interp-rescale q (fx- 0 e)))
+          ((f64< q (s/interp-rescale (f64-vec-ref axis 0) e)) (if (eq p 'clamp) -1.7976931348623157e308 (f64/ 0.0 0.0)))
+          ((f64> q (s/interp-rescale (f64-vec-ref axis (fx- (f64-vec-len axis) 1)) e))
+           (if (eq p 'clamp) 1.7976931348623157e308 (f64/ 0.0 0.0)))
+          (t (s/interp-rescale q (fx- 0 e)))))
+
+  ;; Query coordinates enter an axis frame only when its exponent is nonzero.
+  (defmacro frame-coord (axis q e p)
+    `(let ((q# ,q) (e# ,e)) (if (fx= e# 0) q# (frame-coord-slow ,axis q# e# ,p))))
+
+  ;; Falls back to a lane scan if the SIMD reduction overflowed on finite data.
+  (def- finite-tail? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (finite? (f64-vec-ref v i)) (finite-tail? v (fx+ i 1) n))))
+
+  ;; Certifies all lanes before accepting a builder or batch result.
+  (def- finite-vec? ((v f64-vec)) -> bool
+    (or (finite? (f64-vec-sum v)) (finite-tail? v 0 (f64-vec-len v))))
+
+  ;; The three exterior policies intentionally distinguish clipping from end-cell continuation.
+  (def- policy? ((p sym)) -> bool (or (eq p 'clamp) (eq p 'error) (eq p 'extrapolate)))
+
+  ;; Checks the Cartesian product without ever multiplying unbounded lengths.
+  (def- axes-size ((axes (vec f64-vec)) (i i64) (min-count i64) (cap i64) (n i64)) -> i64
+    (if (fx= i (len axes)) n
+      (let ((x (slot axes i)))
+        (if (and (f64-vecp x) (s/interp-axis-valid? x min-count (fx/ cap n)))
+          (axes-size axes (fx+ i 1) min-count cap (fx* n (f64-vec-len x))) 0))))
+
+  ;; Bounds both a single field and the aggregate tensor storage before allocation.
+  (def- extent ((axes (vec f64-vec)) (degree i64) (cap i64)) -> i64
+    (let ((d (len axes)))
+      (if (and (fx>= d 1) (fx<= d 6) (fx> cap 0))
+        (axes-size axes 0 (fx+ degree 1) (if (fx= degree 3) (fx/ cap (fxshl 1 d)) cap) 1) 0)))
+
+  ;; Copies a single strided line into a private contiguous solve buffer.
+  (def- gather ((src f64-vec) (base i64) (stride i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (gather src base stride (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src (fx+ base (fx* i stride)))))))
+
+  ;; Writes the solved line back at the original tensor stride.
+  (def- scatter ((src f64-vec) (base i64) (stride i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (scatter src base stride (fx+ i 1) n (f64-vec-set out (fx+ base (fx* i stride)) (f64-vec-ref src i)))))
+
+  ;; Differentiates each line parallel to one axis using the same 1D boundary system.
+  (def- derive-lines ((src f64-vec) (axis f64-vec) (stride i64) (i i64) (nlines i64) (bc sym)
+                      (limits s/InterpLimits) (out !f64-vec)) -> f64-vec
+    (if (fx= i nlines) out
+      (let* ((n (f64-vec-len axis)) (base (fx+ (fx* (fx/ i stride) (fx* n stride)) (fxmod i stride)))
+             (line (gather src base stride 0 n (f64-vec-make n 0.0))))
+        (match (s/interp-cubic-slopes axis line bc limits)
+          ((r/Err _) (f64-vec-make 0 0.0))
+          ((r/Ok d) (derive-lines src axis stride (fx+ i 1) nlines bc limits (scatter d base stride 0 n out)))))))
+
+  ;; Adds this axis to each already available subset, reusing its previously solved field.
+  (def- derive-subsets ((a f64-vec) (stride i64) (i i64) (count i64) (n i64) (bc sym)
+                        (limits s/InterpLimits) (fields (!vec f64-vec))) -> (!vec f64-vec)
+    (if (fx= i count) fields
+      (let ((d (derive-lines (at fields i) a stride 0 (fx/ n (f64-vec-len a)) bc limits (f64-vec-make n 0.0))))
+        (if (fx= (f64-vec-len d) 0) fields
+          (derive-subsets a stride (fx+ i 1) count n bc limits (put fields (fx+ i count) d))))))
+
+  ;; Traverses axes in storage order and materializes each required mixed derivative only once.
+  (def- derive-axes ((axes (vec f64-vec)) (i i64) (stride i64) (count i64) (n i64) (bc sym)
+                     (limits s/InterpLimits) (fields (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx= i (len axes)) fields
+      (let* ((a (at axes i)) (step (fx/ stride (f64-vec-len a))) (next (fx* count 2))
+             ((f (!vec f64-vec)) (derive-subsets a step 0 count n bc limits fields)))
+        (if (fx= (f64-vec-len (at f (fx- next 1))) 0) f
+          (derive-axes axes (fx+ i 1) step next n bc limits f)))))
+
+  ;; Checks field shapes and finiteness, including a complete check of foreign records.
+  (def- fields-valid? ((fields (vec f64-vec)) (i i64) (n i64)) -> bool
+    (or (fx= i (len fields))
+        (let ((f (slot fields i)))
+          (and (f64-vecp f) (fx= (f64-vec-len f) n) (finite-vec? f) (fields-valid? fields (fx+ i 1) n)))))
+
+  ;; Frame exponents are fixnum multiples of 64 within the binary64 range, one per axis plus one for values.
+  (def- exps-valid? ((e i64-vec) (i i64)) -> bool
+    (or (fx= i (i64-vec-len e))
+        (let ((k (i64-vec-ref e i)))
+          (and (fixnump k) (fx>= k -1152) (fx<= k 1152) (fx= (fxand k 63) 0) (exps-valid? e (fx+ i 1))))))
+
+  ;; Reconstructs shape invariants from public input rather than trusting cached dimensions.
+  (def- (grid-valid? a) ((g a)) -> bool
+    (and (vecp g) (fx= (len g) 7) (eq (slot g 0) '__struct_interp_nd/interpgrid)
+         (let* ((a (slot g 1)) (f (slot g 2)) (k (slot g 3)) (p (slot g 4)) (cap (s/interp-lane-cap (slot g 5))) (e (slot g 6)))
+           (and (vecp a) (vecp f) (fixnump k) (or (fx= k 1) (fx= k 3)) (symbolp p) (policy? p)
+                (i64-vecp e) (fx= (i64-vec-len e) (fx+ (len a) 1)) (exps-valid? e 0)
+                (let ((n (extent a (fx+ k 0) cap)))
+                  (and (fx> n 0) (fx= (len f) (if (fx= k 1) 1 (fxshl 1 (len a)))) (fields-valid? f 0 n)))))))
+
+  ;; Narrows the policy only after its raw representation and fixnum budget were validated.
+  (def- (as-limits a) ((l a)) -> s/InterpLimits (slot (vec l) 0))
+
+  ;; Records each axis's frame exponent; the value exponent goes in the last lane.
+  (def- axis-exps ((axes (vec f64-vec)) (i i64) (out !i64-vec)) -> !i64-vec
+    (if (fx= i (len axes)) out (axis-exps axes (fx+ i 1) (i64-vec-set out i (s/interp-axis-exp (at axes i))))))
+
+  ;; Copies the axes into their frames.
+  (def- framed-axes ((axes (vec f64-vec)) (e i64-vec) (i i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx= i (len axes)) out
+      (framed-axes axes e (fx+ i 1) (put out i (s/interp-scaled (at axes i) (i64-vec-ref e i))))))
+
+  ;; Validates shape and values before the first tensor allocation. Slope and mixed-derivative fields carry units
+  ;; such as y/(x1 x2) that overflow or underflow at extreme uniform scales, so the tensor is fitted in an exact
+  ;; power-of-two frame; ordinary data has a zero frame and is fitted exactly as before.
+  (def- (build-grid a) ((axes (vec f64-vec)) (values f64-vec) (k i64) (bc sym) (policy sym) (limits a)) -> (r/Result InterpGrid str)
+    (let ((n (extent axes k (s/interp-lane-cap limits))))
+      (if (or (fx= n 0) (not (policy? policy)) (not (fx= n (f64-vec-len values))) (not (finite-vec? values)))
+        (r/Err "interp: invalid grid, axis, boundary policy or packed extent")
+        (let* ((d (len axes)) ((e0 !i64-vec) (axis-exps axes 0 (i64-vec-make (fx+ d 1) 0)))
+               (ev (s/interp-frame-exp values)) (e (i64-vec-set e0 d ev))
+               (fa (framed-axes axes e 0 (vec-make d (f64-vec-make 0 0.0)))) (fv (s/interp-scaled values ev)))
+          (if (fx= k 1) (r/Ok (make-interpgrid fa (vec fv) 1 policy (as-limits limits) e))
+            (let* ((count (fxshl 1 d))
+                   ((f (!vec f64-vec)) (vec-make count (f64-vec-make 0 0.0)))
+                   (fields (derive-axes fa 0 n 1 n bc (as-limits limits) (put f 0 fv))))
+              (if (fx= (f64-vec-len (at fields (fx- count 1))) n)
+                (r/Ok (make-interpgrid fa fields 3 policy (as-limits limits) e))
+                (r/Err "interp: tensor spline solve overflow"))))))))
+
+  ;; Fits degree 1 (multilinear) or 3 (tensor not-a-knot cubic) on one to six increasing axes.
+  (def (interp-grid-nd a) ((axes (vec f64-vec)) (values f64-vec) (degree int) (policy sym) (limits a)) -> (r/Result InterpGrid str)
+    (if (and (fixnump degree) (or (fx= degree 1) (fx= degree 3)))
+      (build-grid axes values (fx+ degree 0) 'not-a-knot policy limits)
+      (r/Err "interp: grid degree must be 1 or 3")))
+
+  ;; Fits the separable bicubic analogue of a zero-smoothing RectBivariateSpline.
+  (def (interp-bicubic a) ((x f64-vec) (y f64-vec) (values f64-vec) (bc sym) (policy sym) (limits a)) -> (r/Result InterpGrid str)
+    (if (or (eq bc 'natural) (eq bc 'not-a-knot))
+      (build-grid (vec x y) values 3 bc policy limits)
+      (r/Err "interp: bicubic boundary must be natural or not-a-knot")))
+
+  ;; Binds the cubic Hermite value weights (left value, left slope, right value, right slope) at offset z of a
+  ;; cell of width h, then evaluates body.
+  (defmacro value-weights (z h w0 w1 w2 w3 body)
+    `(let* ((t# ,z) (h# ,h) (u# (f64- 1.0 t#)) (tt# (f64* t# t#)) (uu# (f64* u# u#))
+            (,w0 (f64* (f64+ 1.0 (f64* 2.0 t#)) uu#)) (,w1 (f64* h# (f64* t# uu#)))
+            (,w2 (f64* tt# (f64- 3.0 (f64* 2.0 t#)))) (,w3 (f64* h# (f64* tt# (f64- t# 1.0)))))
+       ,body))
+
+  ;; Binds the first-derivative Hermite weights in the same order, then evaluates body.
+  (defmacro slope-weights (z h w0 w1 w2 w3 body)
+    `(let* ((t# ,z) (h# ,h) (u# (f64- 1.0 t#)) (v# (f64/ (f64* 6.0 (f64* t# u#)) h#))
+            (,w0 (f64- 0.0 v#)) (,w1 (f64* u# (f64- 1.0 (f64* 3.0 t#)))) (,w2 v#)
+            (,w3 (f64* t# (f64- (f64* 3.0 t#) 2.0))))
+       ,body))
+
+  ;; Writes four lanes of a packed result row.
+  (defmacro put4 (out o a b c d)
+    `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,out ,o ,a) (fx+ ,o 1) ,b) (fx+ ,o 2) ,c) (fx+ ,o 3) ,d))
+
+  ;; Writes the Hermite weights of one partial order at lanes o..o+4, in left-value, left-slope, right-value,
+  ;; right-slope order.
+  (def- put-cubic ((wk !f64-vec) (o i64) (z f64) (h f64) (order i64)) -> !f64-vec
+    (case order
+      (0 (value-weights z h a b c d (put4 wk o a b c d)))
+      (1 (slope-weights z h a b c d (put4 wk o a b c d)))
+      (2 (let ((v (f64/ (f64/ (f64- 6.0 (f64* 12.0 z)) h) h)))
+           (put4 wk o (f64- 0.0 v) (f64/ (f64- (f64* 6.0 z) 4.0) h) v (f64/ (f64- (f64* 6.0 z) 2.0) h))))
+      (else (let ((q (f64/ (f64/ 6.0 h) h)))
+              (put4 wk o (f64/ (f64* 2.0 q) h) q (f64/ (f64* -2.0 q) h) q)))))
+
+  ;; Linear and cubic bases share the same lane convention for endpoint values; a clamped coordinate has zero
+  ;; partials.
+  (def- put-weights ((wk !f64-vec) (o i64) (z f64) (h f64) (degree i64) (order i64) (clipped bool)) -> !f64-vec
+    (cond ((and clipped (fx> order 0)) (put4 wk o 0.0 0.0 0.0 0.0))
+          ((fx= degree 3) (put-cubic wk o z h order))
+          ((fx= order 0) (put4 wk o (f64- 1.0 z) 0.0 z 0.0))
+          (t (put4 wk o (f64/ -1.0 h) 0.0 (f64/ 1.0 h) 0.0))))
+
+  ;; Binds a checked bracket i (-1 when the coordinate is NaN, infinite or rejected by the policy), the
+  ;; normalized offset z, the cell width h and whether clamping moved the coordinate, then evaluates body.
+  (defmacro with-cell (axis q p i z h clip body)
+    `(let* ((ax# ,axis) (q# ,q) (p# ,p) (lo# (f64-vec-ref ax# 0)) (hi# (f64-vec-ref ax# (fx- (f64-vec-len ax#) 1)))
+            (v# (if (eq p# 'clamp) (cond ((f64< q# lo#) lo#) ((f64> q# hi#) hi#) (t q#)) q#))
+            (,i (if (finite? q#) (s/spline-find ax# v# 0 (eq p# 'extrapolate)) -1))
+            (x# (if (fx< ,i 0) 0.0 (f64-vec-ref ax# ,i)))
+            (,h (if (fx< ,i 0) 1.0 (f64- (f64-vec-ref ax# (fx+ ,i 1)) x#)))
+            (,z (if (fx< ,i 0) 0.0 (f64/ (f64- v# x#) ,h)))
+            (,clip (and (fx>= ,i 0) (not (f64= v# q#)))))
+       ,body))
+
+  ;; Validates packed i64 lanes before applying any fixnum primitive to an order.
+  (def- orders-valid? ((order i64-vec) (i i64) (d i64) (degree i64)) -> bool
+    (or (fx= i d) (let ((k (i64-vec-ref order i)))
+                    (and (fixnump k) (fx>= k 0) (fx<= k degree) (orders-valid? order (fx+ i 1) d degree)))))
+
+  ;; Localizes each dimension once into the reusable workspace wk: lane 5i holds axis i's bracket (exact) and lanes
+  ;; 5i+1..5i+4 its four weights; lane 5d becomes 1.0 for a valid point or 0.0 when a coordinate is rejected.
+  (def- locate ((axes (vec f64-vec)) (points f64-vec) (start i64) (derivs i64-vec) (degree i64) (p sym) (i i64)
+                (wk !f64-vec)) -> !f64-vec
+    (let ((d (len axes)))
+      (if (fx= i d) (f64-vec-set wk (fx* 5 d) 1.0)
+        (let ((q (f64-vec-ref points (fx+ start i))) (k (i64-vec-ref derivs i)))
+          (if (not (and (finite? q) (fixnump k))) (f64-vec-set wk (fx* 5 d) 0.0)
+            (with-cell (at axes i) q p b z h clip
+              (if (fx< b 0) (f64-vec-set wk (fx* 5 d) 0.0)
+                (locate axes points start derivs degree p (fx+ i 1)
+                        (put-weights (f64-vec-set wk (fx* 5 i) (f64 b)) (fx+ (fx* 5 i) 1) z h degree (fx+ k 0) clip)))))))))
+
+  ;; Bracket index stored exactly in workspace lane o.
+  (def- bracket ((wk &f64-vec) (o i64)) -> i64
+    (let ((b (f64->int (f64-vec-ref wk o)))) (if (fixnump b) (fx+ b 0) 0)))
+
+  ;; Row-major index step of each axis (the stride after dividing out axes [0, i]), computed once per call.
+  (def- axis-steps ((axes (vec f64-vec)) (i i64) (stride i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i (len axes)) out
+      (let ((step (fx/ stride (f64-vec-len (at axes i)))))
+        (axis-steps axes (fx+ i 1) step (i64-vec-set out i step)))))
+
+  ;; Combines the two (linear) or four (cubic) terms of axis d at workspace lanes o..o+4: the value-weight pair
+  ;; on field mask, then for cubic grids the slope-weight pair on field mask + 2^d.
+  (defmacro axis-terms (wk o degree va vb ma mb)
+    `(let ((v# (f64+ (f64* (f64-vec-ref ,wk (fx+ ,o 1)) ,va) (f64* (f64-vec-ref ,wk (fx+ ,o 3)) ,vb))))
+       (if (fx= ,degree 1) v#
+         (f64+ v# (f64+ (f64* (f64-vec-ref ,wk (fx+ ,o 2)) ,ma) (f64* (f64-vec-ref ,wk (fx+ ,o 4)) ,mb))))))
+
+  ;; Contracts from the innermost axis outward; only 2^d or 4^d local terms contribute. The innermost axis reads
+  ;; its field values directly instead of recursing to one leaf call per term.
+  (def- contract ((fields (vec f64-vec)) (wk &f64-vec) (steps i64-vec) (degree i64) (d i64) (index i64) (mask i64))
+    -> f64
+    (let* ((step (i64-vec-ref steps d)) (o (fx* 5 d)) (d1 (fx+ d 1))
+           (a (fx+ index (fx* (bracket wk o) step))) (b (fx+ a step)) (m (fx+ mask (fxshl 1 d))))
+      (if (fx= d1 (i64-vec-len steps))
+        (axis-terms wk o degree (f64-vec-ref (at fields mask) a) (f64-vec-ref (at fields mask) b)
+                    (f64-vec-ref (at fields m) a) (f64-vec-ref (at fields m) b))
+        (axis-terms wk o degree (contract fields wk steps degree d1 a mask) (contract fields wk steps degree d1 b mask)
+                    (contract fields wk steps degree d1 a m) (contract fields wk steps degree d1 b m)))))
+
+  ;; The value exponent minus the order-weighted axis exponents of one partial derivative.
+  (def- result-exp ((e i64-vec) (derivs i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx= i (i64-vec-len derivs)) acc
+      (result-exp e derivs (fx+ i 1) (fx- acc (fx* (i64-vec-ref derivs i) (i64-vec-ref e i))))))
+
+  ;; Index steps of g's axes.
+  (def- grid-steps ((g InterpGrid)) -> i64-vec
+    (let ((a (interpgrid-axes g)))
+      (axis-steps a 0 (f64-vec-len (at (interpgrid-fields g) 0)) (i64-vec-make (len a) 0))))
+
+  ;; Value of the point localized in wk, or NaN when locate rejected it.
+  (def- local-value ((g InterpGrid) (wk &f64-vec) (steps i64-vec) (degree i64)) -> f64
+    (cond ((not (f64= (f64-vec-ref wk (fx* 5 (i64-vec-len steps))) 1.0)) (f64/ 0.0 0.0))
+          ((fx= (i64-vec-len steps) 0) (f64-vec-ref (at (interpgrid-fields g) 0) 0))
+          (t (contract (interpgrid-fields g) wk steps degree 0 0 0))))
+
+  ;; Private unchecked evaluation after all tensor and order validation is complete.
+  (def- query ((g InterpGrid) (points f64-vec) (start i64) (derivs i64-vec) (degree i64)) -> f64
+    (let* ((a (interpgrid-axes g))
+           ((w !f64-vec) (locate a points start derivs degree (interpgrid-policy g) 0 (f64-vec-make (fx+ (fx* 5 (len a)) 1) 0.0))))
+      (local-value g w (grid-steps g) degree)))
+
+  ;; True when every axis and the values carry the zero frame, checked once per call so ordinary grids take the
+  ;; unscaled query path unchanged.
+  (def- zero-frame? ((e i64-vec) (i i64)) -> bool
+    (or (fx= i (i64-vec-len e)) (and (fx= (i64-vec-ref e i) 0) (zero-frame? e (fx+ i 1)))))
+
+  ;; Copies row-major points into the frame of axes a (exponents e, policy p); lane i holds coordinate k of its point,
+  ;; decided against that axis's own end knots.
+  (def- framed-points ((a (vec f64-vec)) (e i64-vec) (p sym) (points f64-vec) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len points)) out
+      (framed-points a e p points (if (fx= (fx+ k 1) (len a)) 0 (fx+ k 1)) (fx+ i 1)
+        (f64-vec-set out i (frame-coord (at a k) (f64-vec-ref points i) (i64-vec-ref e k) p)))))
+
+  ;; Writes lanes [i, len) of v scaled by 2^e into out.
+  (def- scale-lanes ((v f64-vec) (e i64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (f64-vec-len v)) out (scale-lanes v e (f64-vec-set out i (s/interp-rescale (f64-vec-ref v i) e)) (fx+ i 1))))
+
+  ;; Scalar querying uses the same checked partial derivative API as batch querying.
+  (def (interp-grid-at a) ((g a) (point f64-vec) (derivs i64-vec)) -> (r/Result f64 str)
+    (if (grid-valid? g)
+      (let* ((d (len (slot g 1))) (k (slot g 3)))
+        (if (and (fixnump k) (fx= (f64-vec-len point) d) (fx= (i64-vec-len derivs) d) (orders-valid? derivs 0 d k))
+          (let* (((m InterpGrid) (slot (vec g) 0)) (e (interpgrid-exps m))
+                 (v (if (zero-frame? e 0) (query m point 0 derivs k)
+                      (framed (query m (framed-points (interpgrid-axes m) e (interpgrid-policy m) point 0 0 (f64-vec-make d 0.0))
+                                     0 derivs k)
+                              (result-exp e derivs 0 (i64-vec-ref e d))))))
+            (if (finite? v) (r/Ok v) (r/Err "interp: grid coordinate outside domain or overflow")))
+          (r/Err "interp: invalid query shape or partial order")))
+      (r/Err "interp: invalid grid record")))
+
+  ;; Fills a contiguous batch without repeating validation of the grid, reusing one localization workspace.
+  (def- query-batch ((g InterpGrid) (points f64-vec) (derivs i64-vec) (steps i64-vec) (degree i64) (i i64)
+                     (n i64) (wk !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* (((w !f64-vec) (locate (interpgrid-axes g) points (fx* i (i64-vec-len steps)) derivs degree (interpgrid-policy g)
+                                   0 wk))
+             (v (local-value g w steps degree)))
+        (query-batch g points derivs steps degree (fx+ i 1) n w (f64-vec-set out i v)))))
+
+  ;; Batch queries are row-major coordinates with one common partial derivative order vector.
+  (def (interp-grid-batch a) ((g a) (points f64-vec) (derivs i64-vec)) -> (r/Result f64-vec str)
+    (if (not (grid-valid? g)) (r/Err "interp: invalid grid record")
+      (let* ((d (len (slot g 1))) (k (slot g 3)) (lanes (f64-vec-len points)))
+        (if (and (fixnump k) (fx= (fxmod lanes d) 0) (fx<= lanes (s/interp-lane-cap (slot g 5)))
+                 (fx= (i64-vec-len derivs) d) (orders-valid? derivs 0 d k))
+          (let* ((n (fx/ lanes d)) ((m InterpGrid) (slot (vec g) 0)) (e (interpgrid-exps m))
+                 (wl (fx+ (fx* 5 d) 1))
+                 (st (grid-steps m))
+                 (out (if (zero-frame? e 0) (query-batch m points derivs st k 0 n (f64-vec-make wl 0.0) (f64-vec-make n 0.0))
+                        (scale-lanes (query-batch m (framed-points (interpgrid-axes m) e (interpgrid-policy m) points 0 0
+                                                      (f64-vec-make lanes 0.0))
+                                       derivs st k 0 n (f64-vec-make wl 0.0) (f64-vec-make n 0.0))
+                                     (result-exp e derivs 0 (i64-vec-ref e d)) (f64-vec-make n 0.0) 0))))
+            (if (finite-vec? out) (r/Ok out) (r/Err "interp: grid coordinate outside domain or overflow")))
+          (r/Err "interp: invalid query extent or partial order")))))
+
+  ;; Hermite contraction of one field pair along y at rows i and j = i + 1 (bicubic-y's operand order).
+  (defmacro hermite-y (base dy i j w0 w1 w2 w3)
+    `(f64+ (f64+ (f64* ,w0 (f64-vec-ref ,base ,i)) (f64* ,w2 (f64-vec-ref ,base ,j)))
+           (f64+ (f64* ,w1 (f64-vec-ref ,dy ,i)) (f64* ,w3 (f64-vec-ref ,dy ,j)))))
+
+  ;; The x contraction is shared by value and gradient components.
+  (defmacro hermite-x (w0 w1 w2 w3 a b c d)
+    `(f64+ (f64+ (f64* ,w0 ,a) (f64* ,w2 ,c)) (f64+ (f64* ,w1 ,b) (f64* ,w3 ,d))))
+
+  ;; Contracts [value, fx, fy, fxy] of the cell at brackets iu, iv into out[o..o+4). A clamped coordinate keeps its
+  ;; zero slope weights so every product is formed exactly as in the unclamped case.
+  (def- patch-cell ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (ny i64) (iu i64) (tu f64) (hu f64) (cu bool)
+                    (iv i64) (tv f64) (hv f64) (cv bool) (o i64) (out !f64-vec)) -> !f64-vec
+    (value-weights tu hu wx0 wx1 wx2 wx3
+      (value-weights tv hv wy0 wy1 wy2 wy3
+        (slope-weights tu hu su0 su1 su2 su3
+          (slope-weights tv hv sv0 sv1 sv2 sv3
+            (let* ((du0 (if cu 0.0 su0)) (du1 (if cu 0.0 su1)) (du2 (if cu 0.0 su2)) (du3 (if cu 0.0 su3))
+                   (dv0 (if cv 0.0 sv0)) (dv1 (if cv 0.0 sv1)) (dv2 (if cv 0.0 sv2)) (dv3 (if cv 0.0 sv3))
+                   (i (fx+ (fx* iu ny) iv)) (i1 (fx+ i 1)) (j (fx+ i ny)) (j1 (fx+ j 1))
+                   (a0 (hermite-y f0 f2 i i1 wy0 wy1 wy2 wy3)) (a1 (hermite-y f1 f3 i i1 wy0 wy1 wy2 wy3))
+                   (b0 (hermite-y f0 f2 j j1 wy0 wy1 wy2 wy3)) (b1 (hermite-y f1 f3 j j1 wy0 wy1 wy2 wy3))
+                   (c0 (hermite-y f0 f2 i i1 dv0 dv1 dv2 dv3)) (c1 (hermite-y f1 f3 i i1 dv0 dv1 dv2 dv3))
+                   (d0 (hermite-y f0 f2 j j1 dv0 dv1 dv2 dv3)) (d1 (hermite-y f1 f3 j j1 dv0 dv1 dv2 dv3)))
+              (put4 out o (hermite-x wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite-x du0 du1 du2 du3 a0 a1 b0 b1)
+                    (hermite-x wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite-x du0 du1 du2 du3 c0 c1 d0 d1))))))))
+
+  ;; Evaluates [value, fx, fy, fxy] at (x, y) into out[o..o+4), or four NaNs outside an 'error domain.
+  (def- patch-into ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                    (x f64) (y f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (with-cell ax x p iu tu hu cu
+      (with-cell ay y p iv tv hv cv
+        (if (or (fx< iu 0) (fx< iv 0))
+          (let ((nan (f64/ 0.0 0.0))) (put4 out o nan nan nan nan))
+          (patch-cell f0 f1 f2 f3 (f64-vec-len ay) iu tu hu cu iv tv hv cv o out)))))
+
+  ;; Evaluates [value, fx, fy, fxy] in the stored frame and returns them in physical units.
+  (def- bicubic-patch ((g InterpGrid) (x f64) (y f64)) -> (tuple f64 f64 f64 f64)
+    (let* ((e (interpgrid-exps g)) (ex (i64-vec-ref e 0)) (ey (i64-vec-ref e 1)) (ev (i64-vec-ref e 2)))
+      (if (and (fx= ex 0) (fx= ey 0) (fx= ev 0))
+        (let ((r (frame-patch g x y))) (vec (f64-vec-ref r 0) (f64-vec-ref r 1) (f64-vec-ref r 2) (f64-vec-ref r 3)))
+        (let* ((a (interpgrid-axes g)) (p (interpgrid-policy g))
+               (r (frame-patch g (frame-coord (at a 0) x ex p) (frame-coord (at a 1) y ey p))))
+          (vec (framed (f64-vec-ref r 0) ev) (framed (f64-vec-ref r 1) (fx- ev ex)) (framed (f64-vec-ref r 2) (fx- ev ey))
+               (framed (f64-vec-ref r 3) (fx- (fx- ev ex) ey)))))))
+
+  ;; Packs [value, fx, fy, fxy] at a point already in the stored frame, using shared value and derivative contractions.
+  (def- frame-patch ((g InterpGrid) (x f64) (y f64)) -> f64-vec
+    (let ((a (interpgrid-axes g)) (f (interpgrid-fields g)))
+      (patch-into (at a 0) (at a 1) (at f 0) (at f 1) (at f 2) (at f 3) (interpgrid-policy g) x y 0 (f64-vec-make 4 0.0))))
+
+  ;; Checks the record and requires exactly two cubic axes for the gradient shortcut.
+  (def- (bicubic-valid? a) ((g a)) -> bool
+    (and (grid-valid? g) (fx= (len (slot g 1)) 2) (equal (slot g 3) 3)))
+
+  ;; Returns value, x and y gradients, and the mixed partial, in that order.
+  (def (interp-bicubic-gradient a) ((g a) (x f64) (y f64)) -> (r/Result (tuple f64 f64 f64 f64) str)
+    (if (bicubic-valid? g)
+      (let ((v (bicubic-patch (slot (vec g) 0) x y)))
+        (if (and (finite? (at v 0)) (finite? (at v 1)) (finite? (at v 2)) (finite? (at v 3)))
+          (r/Ok v) (r/Err "interp: grid coordinate outside domain or overflow")))
+      (r/Err "interp: invalid bicubic grid")))
+
+  ;; Packs one value/gradient row per query point; the axes, fields and policy are unpacked once per batch.
+  (def- patch-batch ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                     (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((j (fx* i 2)))
+        (patch-batch ax ay f0 f1 f2 f3 p q (fx+ i 1) n
+                     (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
+
+  ;; Packs rows for a grid with a nonzero frame, scaling each point in and its row out.
+  (def- framed-patch-batch ((g InterpGrid) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((j (fx* i 2)) (v (bicubic-patch g (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)))))
+        (framed-patch-batch g q (fx+ i 1) n (put4 out (fx* i 4) (at v 0) (at v 1) (at v 2) (at v 3))))))
+
+  ;; Returns packed [value, fx, fy, fxy] rows after checking both input and output extents.
+  (def (interp-bicubic-gradient-batch a) ((g a) (points f64-vec)) -> (r/Result f64-vec str)
+    (let* ((lanes (f64-vec-len points)) (n (fx/ lanes 2)))
+      (if (and (bicubic-valid? g) (fx= (fxmod lanes 2) 0) (fx<= n (fx/ (s/interp-lane-cap (slot g 5)) 4)))
+        (let* (((m InterpGrid) (slot (vec g) 0)) (a (interpgrid-axes m)) (f (interpgrid-fields m))
+               (out (if (zero-frame? (interpgrid-exps m) 0)
+                      (patch-batch (at a 0) (at a 1) (at f 0) (at f 1) (at f 2) (at f 3) (interpgrid-policy m)
+                                   points 0 n (f64-vec-make (fx* n 4) 0.0))
+                      (framed-patch-batch m points 0 n (f64-vec-make (fx* n 4) 0.0)))))
+          (if (finite-vec? out) (r/Ok out) (r/Err "interp: grid coordinate outside domain or overflow")))
+        (r/Err "interp: invalid bicubic grid or batch extent")))))

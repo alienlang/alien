@@ -1,0 +1,430 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p11_ra_loop_opt_test.aln -- loop-aware register allocation gate (P11-C3)
+;;; Checks, in order:
+;;;   1. `alien-compiler --call xa-air-ra-bench-suite`: every RA group passes, including the `remat-f64` (cheap `f64`
+;;;      constants rematerialized on x86-64 and AArch64) and `loop-coalesce` (backedge and hot-join copies coalesced)
+;;;      fixtures.
+;;;   2. Differential runs of a loop corpus (8- and 6-accumulator integer loops, an `f64` accumulator loop, a FIR shift
+;;;      register, a 3-tap `f64` stencil, a SROA'd nested `rect` loop, a loop with a cold slow-path call, a loop with a
+;;;      call and a GC allocation every iteration, high-pressure integer and `f64` loops with loop-invariant constants
+;;;      and a call-free leaf): x86-64 -O1/-O2/-O2 GC64K and AArch64 -O1/-O2/-O2 GC64K under qemu-aarch64 must print the
+;;;      expected values.
+;;;   3. `alien-ir-verify --file` on the corpus for x86-64 and AArch64 and `--air-file` on its -O2 AIR-L dump.
+;;;   4. Allocation statistics of the dump (`--call xa-air-ra-loop-stats`, the real backend MIR builders and allocator
+;;;      on both targets): the register moves inside hot loop blocks, their stack-slot operand references and the
+;;;      callee-saved registers stay at or below the recorded ceilings (the lowered move counts stay below their counts
+;;;      before the loop-aware heuristics), and the leaf saves no callee-saved register.
+;;;   5. x86-64 -O2 disassembly (`-g` symbols, GNU objdump): per-function register moves and stack references stay at or
+;;;      below their ceilings and the leaf pushes nothing before its return; the AArch64 image's register moves are
+;;;      reported.
+;;;   6. `examples/hello_pure.aln -O2`: output equals -O1 and the ELF stays within its size budget.
+;;;   7. Wall time of the hot loops at -O1 and -O2 (reported, not gated).
+;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [COMPILER=...] [IRV=...] \
+;;;   ./tests/compiler/p11_ra_loop_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Integer loop kernels: two multi-accumulator loops and a FIR shift register.
+(def- src-int () -> str
+  (cat
+    "(struct pt (x i64) (y i64))\n(struct rect (a pt) (b pt))\n"
+    "(def- macc ((i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (macc (fx+ i 1) n (fxand (fx+ a i) 65535) (fxxor b (fx* i 3)) (fxand (fx+ c (fx* i i)) 65535) (fx- d i)\n"
+    "          (fxand (fx+ e 7) 4095) (fxor f i) (fxand (fx+ g (fxshr i 2)) 1048575) (fxxor h (fx+ i 11)))\n"
+    "    (fx+ (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f))))) (fx+ g h))))\n"
+    "(def- macc6 ((i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (macc6 (fx+ i 1) n (fxand (fx+ a i) 65535) (fxxor b (fx* i 3)) (fxand (fx+ c (fx* i i)) 65535) (fx- d i)\n"
+    "           (fxand (fx+ e 7) 4095) (fxor f i))\n"
+    "    (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f)))))))\n"
+    "(def- fir ((i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (fir (fx+ i 1) n (fxand (fx+ a i) 65535) (fxand (fx+ b a) 65535) (fxand (fx+ c b) 65535)\n"
+    "         (fxand (fx+ d c) 65535) (fxand (fx+ e d) 65535) (fxand (fx+ f e) 65535))\n"
+    "    (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f)))))))\n"))
+
+;; Float kernels: an `f64` accumulator loop and a 3-tap stencil with a sliding window.
+(def- src-float () -> str
+  (cat
+    "(def- facc ((i i64) (n i64) (x f64) (a f64) (b f64) (c f64) (d f64) (e f64)) -> f64\n"
+    "  (if (fx< i n)\n"
+    "    (facc (fx+ i 1) n (f64+ x 1.0) (f64+ a x) (f64* b 0.999) (f64+ c (f64* x 0.5)) (f64- d 1.25) (f64+ e 0.0))\n"
+    "    (f64+ (f64+ a (f64+ b (f64+ c d))) e)))\n"
+    "(def- stencil ((xs f64-vec) (i i64) (n i64) (p f64) (q f64) (acc f64)) -> f64\n"
+    "  (if (fx< i n)\n"
+    "    (let ((r (f64-vec-ref xs i)))\n"
+    "      (stencil xs (fx+ i 1) n q r (f64+ acc (f64+ (f64* p 0.25) (f64+ (f64* q 0.5) (f64* r 0.25))))))\n"
+    "    acc))\n"))
+
+;; Record and call kernels: a SROA'd nested `rect` loop, a cold slow-path call and a loop allocating every iteration.
+(def- src-rec () -> str
+  (cat
+    "(def- rstep ((r rect) (s pt) (i i64) (n i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (rstep (make-rect (make-pt (fx+ (pt-x (rect-a r)) 1) (fxand (fx+ (pt-y (rect-a r)) i) 65535))\n"
+    "                      (make-pt (fxxor (pt-x (rect-b r)) i) (fxand (fx+ (pt-y (rect-b r)) 3) 65535)))\n"
+    "           (make-pt (fxand (fx+ (pt-x s) (pt-y s)) 65535) (fx+ (pt-y s) 1)) (fx+ i 1) n)\n"
+    "    (fx+ (fx+ (fx+ (pt-x (rect-a r)) (pt-y (rect-a r))) (fx+ (pt-x (rect-b r)) (pt-y (rect-b r))))\n"
+    "         (fx+ (pt-x s) (pt-y s)))))\n"
+    "(def- slow ((k i64) (acc list)) -> list (cons k acc))\n"
+    "(def- cold-loop ((i i64) (n i64) (a i64) (b i64) (c i64) (acc list)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (if (fx= (fxand i 255) 0)\n"
+    "      (cold-loop (fx+ i 1) n (fxand (fx+ a i) 65535) (fx+ b 1) (fxxor c i) (slow i acc))\n"
+    "      (cold-loop (fx+ i 1) n (fxand (fx+ a i) 65535) (fx+ b 1) (fxxor c i) acc))\n"
+    "    (fx+ (fx+ a b) (fx+ c (len acc)))))\n"
+    "(def- gc-loop ((i i64) (n i64) (a i64) (b i64) (keep list) (x f64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (let ((cell (slow i nil)))\n"
+    "      (gc-loop (fx+ i (len cell)) n (fxand (fx+ a (car cell)) 65535) (fxxor b i)\n"
+    "               (if (fx= (fxand i 1023) 0) (cons (make-pt i a) keep) keep) (f64+ x 0.5)))\n"
+    "    (fx+ (fx+ a b) (fx+ (len keep) (f64->int x)))))\n"))
+
+;; Register-pressure kernels with loop-invariant constants, and the call-free leaf.
+(def- src-press () -> str
+  (cat
+    "(def- press ((i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (k i64)\n"
+    "             (l i64) (m i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (press (fx+ i 1) n (fxand (fx+ a 12345) 1048575) (fxand (fx* b 33) 1048575) (fxand (fx+ c 777) 1048575)\n"
+    "           (fxxor d 99991) (fxand (fx+ e 54321) 1048575) (fxand (fx* f 5) 1048575) (fxxor g 31337)\n"
+    "           (fxand (fx+ h 4242) 1048575) (fxxor j 8191) (fxand (fx+ k 65537) 1048575) (fxand (fx* l 7) 1048575)\n"
+    "           (fxxor m i))\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ (fx+ e f) (fx+ g h)) (fx+ (fx+ j k) (fx+ l m))))))\n"
+    "(def- fpress ((i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64\n"
+    "  (if (fx< i n)\n"
+    "    (let ((q (slow i nil)))\n"
+    "      (fpress (fx+ i (len q)) n (f64+ a 0.5) (f64* b 1.0) (f64+ c 2.0) (f64- d 0.25) (f64+ e 0.0) (f64* f 0.75)\n"
+    "              (f64+ g 4.0) (f64+ h -1.5)))\n"
+    "    (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h)))))\n"
+    "(def leaf ((a i64) (b i64) (c i64)) -> i64 (fx+ (fx* a b) (fxxor c (fx- a b))))\n"))
+
+;; Driver: after `-- <kernel> <n>` runs that kernel at `n` iterations, else every kernel at 100000 iterations, and prints
+;; the results.
+(def- src-main () -> str
+  (cat
+    "(def- run1 ((w str) (n i64))\n  (cond\n"
+    "    ((equal w \"macc\") (macc 0 n 1 2 3 4 5 6 7 8)) ((equal w \"macc6\") (macc6 0 n 1 2 3 4 5 6))\n"
+    "    ((equal w \"facc\") (facc 0 n 0.0 0.0 1.0 2.0 3.0 4.0)) ((equal w \"fir\") (fir 0 n 1 2 3 4 5 6))\n"
+    "    ((equal w \"stencil\") (stencil (f64-vec-make 1000 1.5) 0 (if (fx< n 1000) n 1000) 0.0 0.0 0.0))\n"
+    "    ((equal w \"rstep\") (rstep (make-rect (make-pt 1 2) (make-pt 3 4)) (make-pt 5 6) 0 n))\n"
+    "    ((equal w \"cold-loop\") (cold-loop 0 n 1 2 3 nil)) ((equal w \"gc-loop\") (gc-loop 0 n 1 2 nil 0.0))\n"
+    "    ((equal w \"press\") (press 0 n 1 2 3 4 5 6 7 8 9 10 11 12))\n"
+    "    ((equal w \"fpress\") (fpress 0 n 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0)) (t (leaf 3 4 5))))\n"
+    "(def- run-all ((ws list) (n i64)) !io (if (null ws) 0 (progn (print (run1 (car ws) n)) (run-all (cdr ws) n))))\n"
+    "(let ((args (reverse (sys-argv))))\n"
+    "  (if (and (fx>= (len args) 3) (equal (nth 2 args) \"--\"))\n"
+    "    (print (run1 (nth 1 args) (int (nth 0 args))))\n"
+    "    (run-all (list \"macc\" \"macc6\" \"facc\" \"fir\" \"stencil\" \"rstep\" \"cold-loop\" \"gc-loop\" \"press\"\n"
+    "                   \"fpress\" \"leaf\") 100000)))\n"))
+
+;; Expected output lines of the corpus at 100000 iterations (the -O1 output).
+(def- expected-lines () -> (list str)
+  (list "-4999413411" "-4999560834" "7499800009.0" "165941" "1498.5" "271957" "112349" "62053" "3091982" "475023.0"
+        "6"))
+
+;; Compiles `src` with `alien` (flags first) into `out`, returning `#(rc stdout stderr)`.
+(def- build ((alien str) (flags (list str)) (src str) (out str)) !exec
+  (sh/exec-cmd (append (cons alien flags) (list "--file" src "--bin" out)) ""))
+
+;; Compiles and runs the corpus for one mode and returns its stdout lines, or a string error.
+(def- run-mode ((alien str) (flags (list str)) (gc bool) (qemu (? str)) (src str) (bin str)) (!fs !exec)
+  (let ((c (build alien flags src bin)))
+    (if (not (fx= (at c 0) 0))
+      (cat "compile failed: " (cat (at c 1) (at c 2)))
+      (let* ((argv0 (if gc (list bin "--gc-size" "65536") (list bin)))
+             (argv (if (null qemu) argv0 (cons qemu argv0)))
+             (r (sh/exec-cmd argv "")))
+        (if (fx= (at r 0) 0) (s/split-lines (s/rstrip-nl (at r 1))) (cat "run failed: " (at r 2)))))))
+
+;; Checks one mode against the expected lines.
+(def- check-mode ((label str) (res any)) -> i64 !io
+  (cond
+    ((stringp res) (report nil label res))
+    ((not (equal res (expected-lines))) (report nil label (format-sexp res)))
+    (t (report t label ""))))
+
+;; Runs the differential matrix over every target, tier and heap size available on this host.
+(def- check-runs ((alien str) (qemu (? str)) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((a64 (list "--target" "aarch64-linux"))
+         (f1 (check-mode "x86-64 -O1" (run-mode alien (list "-O1") nil nil src (join-path work "c-x1"))))
+         (f2 (check-mode "x86-64 -O2" (run-mode alien (list "-O2") nil nil src (join-path work "c-x2"))))
+         (f3 (check-mode "x86-64 -O2 GC64K" (run-mode alien (list "-O2") t nil src (join-path work "c-x2"))))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] aarch64 -O1/-O2/-O2 GC64K: qemu-aarch64 not found") 0)
+               (fx+ (fx+ (check-mode "aarch64 -O1" (run-mode alien (cons "-O1" a64) nil qemu src (join-path work "c-a1")))
+                         (check-mode "aarch64 -O2" (run-mode alien (cons "-O2" a64) nil qemu src (join-path work "c-a2"))))
+                    (check-mode "aarch64 -O2 GC64K" (run-mode alien (cons "-O2" a64) t qemu src (join-path work "c-a2")))))))
+    (fx+ (fx+ f1 f2) (fx+ f3 fa))))
+
+;; The RA self-test and benchmark suite passes with its rematerialization and loop-coalescing groups.
+(def- check-suite ((comp str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list comp "--call" "xa-air-ra-bench-suite") ""))
+         (out (s/rstrip-nl (at r 1))))
+    (report (and (fx= (at r 0) 0) (s/starts-with out "(t ") (s/contains out "(remat t)")
+                 (s/contains out "(remat-f64 t)") (s/contains out "(loop-coalesce t)"))
+            "xa-air-ra-bench-suite (remat, remat-f64, loop-coalesce)" (s/trunc (cat out (at r 2)) 600 "..."))))
+
+;; `alien-ir-verify` on the corpus for both targets and on the -O2 AIR-L dump `dump`, or [SKIP] when it is missing.
+(def- check-irv ((irv str) (src str) (dump str)) -> i64 (!io !fs-ro !exec)
+  (if (not (sh/exec-p irv))
+    (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)
+    (let ((rx (sh/exec-cmd (list irv "--file" src) ""))
+          (ra (sh/exec-cmd (list irv "--file" src "--arch" "aarch64") ""))
+          (rd (sh/exec-cmd (list irv "--air-file" dump) "")))
+      (fx+ (fx+ (report (fx= (at rx 0) 0) "alien-ir-verify --file (x86-64 -O1/-O2 MIR)"
+                  (s/trunc (cat (at rx 1) (at rx 2)) 600 "..."))
+                (report (fx= (at ra 0) 0) "alien-ir-verify --file --arch aarch64 (-O1/-O2 MIR)"
+                  (s/trunc (cat (at ra 1) (at ra 2)) 600 "...")))
+           (report (fx= (at rd 0) 0) "alien-ir-verify --air-file (-O2 AIR-L)" (s/trunc (cat (at rd 1) (at rd 2)) 600 "..."))))))
+
+;; Ceilings `(name x64-loop-movs x64-slot-refs a64-loop-movs a64-slot-refs callee-saves-x64 callee-saves-a64)` of
+;; xa-air-ra-loop-stats (MIR-level estimates; edge moves, slots and frame sizes are reported, not gated). A move count the
+;; heuristics lowered is capped one below its earlier value, an unchanged one one above it; slot references and
+;; callee saves are exact. The counts before the loop-aware heuristics (same fields) were macc 7 2 2 0 3 0, macc6 11 1
+;; 6 0 3 0, facc 7 0 3 0 0 0, fir 32 0 15 0 2 0, stencil 21 0 9 0 2 0, rstep 62 0 35 11 3 7, cold-loop 13 0 6 0 3 2,
+;; gc-loop 19 4 10 2 3 6, press 15 7 2 0 3 0, fpress 20 8 4 0 2 10 and leaf 0 0 0 0 0 0; now they are macc 7 2 1,
+;; macc6 7 1 1, facc 5 0 2, fir 30 0 12, stencil 19 0 8, rstep 53 0 28, press 15 7 1 (other fields unchanged).
+(def- stat-ceilings () -> list
+  (list (list "macc" 8 2 1 0 3 0) (list "macc6" 10 1 5 0 3 0) (list "facc" 6 0 2 0 0 0) (list "fir" 31 0 14 0 2 0)
+        (list "stencil" 20 0 8 0 2 0) (list "rstep" 61 0 34 11 3 7) (list "cold-loop" 14 0 7 0 3 2)
+        (list "gc-loop" 20 4 11 2 3 6) (list "press" 16 7 1 0 3 0) (list "fpress" 21 8 5 0 2 10)
+        (list "leaf" 0 0 0 0 0 0)))
+
+;; The statistics entry `(name (x64 ...) (a64 ...))` of function `name` in `st`, or nil.
+(def- stat-of ((st list) (name str)) -> any
+  (cond
+    ((null st) nil)
+    ((equal (car (car st)) name) (car st))
+    (t (stat-of (cdr st) name))))
+
+;; Failures of one function's statistics `e` against its ceiling row `c` (printing every measured count).
+(def- check-stat-row ((e any) (c list)) -> i64 !io
+  (if (null e)
+    (report nil (cat "ra stats: " (car c)) "function missing from xa-air-ra-loop-stats")
+    (let* ((x (cdr (nth 1 e)))
+           (a (cdr (nth 2 e)))
+           (ok (and (fx<= (nth 1 x) (nth 1 c)) (fx<= (nth 2 x) (nth 2 c)) (fx<= (nth 1 a) (nth 3 c))
+                    (fx<= (nth 2 a) (nth 4 c)) (fx<= (nth 4 x) (nth 5 c)) (fx<= (nth 4 a) (nth 6 c))))
+           (msg (cat "x64 loop-movs=" (str (nth 1 x)) " slot-refs=" (str (nth 2 x)) " saves=" (str (nth 4 x))
+                     " | a64 loop-movs=" (str (nth 1 a)) " slot-refs=" (str (nth 2 a)) " saves=" (str (nth 4 a)))))
+      (report ok (cat "ra stats: " (car c) " (" msg ")") (cat "ceilings " (format-sexp (cdr c)))))))
+
+;; Checks every ceiling row against the statistics `st`.
+(def- check-stat-rows ((st list) (cs list) (acc i64)) -> i64 !io
+  (if (null cs) acc (check-stat-rows st (cdr cs) (fx+ acc (check-stat-row (stat-of st (car (car cs))) (car cs))))))
+
+;; Emits the -O2 AIR-L dump of the corpus into `dump` and checks its allocation statistics.
+(def- check-stats ((alien str) (comp str) (src str) (dump str)) -> i64 (!io !fs !exec)
+  (let ((r (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" dump) "")))
+    (if (not (fx= (at r 0) 0))
+      (report nil "emit-air-l -O2" (cat (at r 1) (at r 2)))
+      (let* ((q (sh/exec-cmd (list comp "--call" "xa-air-ra-loop-stats" "--aln-file-arg" dump) ""))
+             (tp (if (fx= (at q 0) 0) (try-parse-lisp (s/rstrip-nl (at q 1))) nil))
+             (p (if (and (vecp tp) (equal (str (at tp 0)) "ok") (pairp (at tp 1))) (car (at tp 1)) nil)))
+        (if (not (pairp p))
+          (report nil "xa-air-ra-loop-stats" (s/trunc (cat (at q 1) (at q 2)) 600 "..."))
+          (check-stat-rows p (stat-ceilings) 0))))))
+
+;; Ceilings `(name regmovs stackrefs)` of the x86-64 -O2 disassembly per function, by the rule of stat-ceilings (stack
+;; references get two of slack). Before the loop-aware heuristics: macc 10 10, macc6 13 8, fir 19 4, stencil 22 12,
+;; rstep 179 299, cold-loop 15 18, gc-loop 21 51, press 12 19 and fpress 10 40; now macc6 has 10 moves, fir 17, rstep
+;; 171 and fpress 11 (one move now sits on its backedge instead of at the tagging of the induction value).
+(def- dis-ceilings () -> list
+  (list (list "macc" 11 12) (list "macc6" 12 10) (list "fir" 18 6) (list "stencil" 23 14) (list "rstep" 178 301)
+        (list "cold-loop" 16 20) (list "gc-loop" 22 53) (list "press" 13 21) (list "fpress" 12 42)))
+
+;; Lines of the disassembly `dis` belonging to function `name` (from its `<name>:` label to the next label).
+(def- fn-lines ((lines (list str)) (name str) (in bool) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/ends-with (car lines) ">:")
+     (if in (reverse acc) (fn-lines (cdr lines) name (s/ends-with (car lines) (cat "<" (cat name ">:"))) acc)))
+    (in (fn-lines (cdr lines) name in (cons (car lines) acc)))
+    (t (fn-lines (cdr lines) name in acc))))
+
+;; Number of lines of `xs` that `pred` accepts.
+(def- count-if ((xs (list str)) pred (k i64)) -> i64
+  (if (null xs) k (count-if (cdr xs) pred (if (funcall pred (car xs)) (fx+ k 1) k))))
+
+;; True for a GNU objdump x86-64 register-to-register copy: a GPR `mov` or an XMM `movapd`/`movaps`, the forms the
+;; allocator's copies, edge moves and unmet ties lower to (GPR/XMM `movq` transfers build constants and bit casts, and
+;; are not counted).
+(def- regmov-p ((l str)) -> bool
+  (let ((i (s/index-of l "\tmov")))
+    (and (fx>= i 0)
+         (or (s/contains l "\tmov    %") (s/contains l "\tmovapd %xmm") (s/contains l "\tmovaps %xmm"))
+         (not (s/contains l "(")) (not (s/contains l "$")) (s/contains (sub l (fx+ i 1) (len l)) ",%"))))
+
+;; True for a line addressing the stack frame (`%rsp` or `%rbp` based, indexed forms included).
+(def- stackref-p ((l str)) -> bool
+  (or (s/contains l "(%rsp)") (s/contains l "(%rbp)") (s/contains l "(%rsp,") (s/contains l "(%rbp,")))
+
+;; True for any `mov` family line (a sanity floor: a function body the predicates can parse has some).
+(def- anymov-p ((l str)) -> bool
+  (s/contains l "\tmov"))
+
+;; True for a `push` line.
+(def- push-p ((l str)) -> bool
+  (s/contains l "\tpush"))
+
+;; The lines of `xs` before the first `ret` (the hot entry path of a leaf; error stubs follow it).
+(def- before-ret ((xs (list str)) (acc (list str))) -> (list str)
+  (if (or (null xs) (s/contains (car xs) "\tret")) (reverse acc) (before-ret (cdr xs) (cons (car xs) acc))))
+
+;; Checks one disassembly ceiling row.
+(def- check-dis-row ((lines (list str)) (c list)) -> i64 !io
+  (let* ((fl (fn-lines lines (car c) nil nil))
+         (mv (count-if fl regmov-p 0))
+         (sp (count-if fl stackref-p 0)))
+    (report (and (pairp fl) (fx> (count-if fl anymov-p 0) 0) (fx<= mv (nth 1 c)) (fx<= sp (nth 2 c)))
+            (cat "x86-64 disasm: " (car c) " (insns=" (str (len fl)) " regmovs=" (str mv) " stackrefs=" (str sp) ")")
+            (cat "ceilings " (format-sexp (cdr c))))))
+
+;; Checks every disassembly row.
+(def- check-dis-rows ((lines (list str)) (cs list) (acc i64)) -> i64 !io
+  (if (null cs) acc (check-dis-rows lines (cdr cs) (fx+ acc (check-dis-row lines (car cs))))))
+
+;; First candidate of `cs` that runs and whose `flag` output contains `want`, or nil.
+(def- find-tool-loop ((cs (list str)) (flag str) (want str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((null cs) nil)
+    ((and (sh/exec-p (car cs))
+          (let ((r (sh/exec-cmd (list (car cs) flag) "")))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) want))))
+     (car cs))
+    (t (find-tool-loop (cdr cs) flag want))))
+
+;; Objdump candidates: the standard locations, then the one on PATH.
+(def- objdump-cands () -> (list str) (!fs-ro !exec)
+  (let ((w (sh/which "objdump")))
+    (append (list "/usr/local/bin/objdump" "/usr/bin/objdump") (if (null w) nil (list w)))))
+
+;; A GNU objdump (the line format the x86-64 predicates parse), or nil.
+(def- find-gnu-objdump () -> (? str) (!fs-ro !exec)
+  (find-tool-loop (objdump-cands) "--version" "GNU objdump"))
+
+;; A GNU objdump that disassembles AArch64, or nil.
+(def- find-a64-objdump () -> (? str) (!fs-ro !exec)
+  (let ((g (find-gnu-objdump)))
+    (if (and (stringp g) (s/contains (at (sh/exec-cmd (list g "--info") "") 1) "aarch64")) g nil)))
+
+;; x86-64 -O2 per-function disassembly checks (and the AArch64 image move count), or [SKIP] without a GNU objdump.
+(def- check-dis ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let ((od (find-gnu-objdump))
+        (bin (join-path work "dis-x2")))
+    (if (null od)
+      (progn (print "[SKIP] disassembly checks: GNU objdump not found") 0)
+      (let ((c (build alien (list "-O2" "-g") src bin)))
+        (if (not (fx= (at c 0) 0))
+          (report nil "x86-64 -O2 -g build" (cat (at c 1) (at c 2)))
+          (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bin) ""))
+                 (lines (s/split-lines (at d 1)))
+                 (lf (before-ret (fn-lines lines "leaf" nil nil) nil))
+                 (f0 (report (and (fx= (at d 0) 0) (pairp lf) (fx= (count-if lf push-p 0) 0))
+                             "x86-64 disasm: call-free leaf pushes nothing before its return (no callee-save prologue)"
+                             (s/trunc (s/join-nonempty lf "\n") 600 "..."))))
+            (fx+ f0 (fx+ (check-dis-rows lines (dis-ceilings) 0) (report-a64-movs alien src work)))))))))
+
+;; Reports the register moves of the AArch64 -O2 image (raw disassembly of the whole symbol-less ELF, data included,
+;; so an estimate), or [SKIP] without an AArch64-capable GNU objdump.
+(def- report-a64-movs ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let ((od (find-a64-objdump))
+        (bin (join-path work "dis-a2")))
+    (if (null od)
+      (progn (print "[SKIP] aarch64 image move count: AArch64-capable GNU objdump not found") 0)
+      (let ((c (build alien (list "-O2" "--target" "aarch64-linux") src bin)))
+        (if (not (fx= (at c 0) 0))
+          (report nil "aarch64 -O2 build" (cat (at c 1) (at c 2)))
+          (let* ((d (sh/exec-cmd (list od "-D" "-b" "binary" "-m" "aarch64" bin) ""))
+                 (lines (s/split-lines (at d 1)))
+                 (mv (count-if lines (lambda ((l str)) -> bool
+                                       (or (and (s/contains l "\tmov\tx") (s/contains l ", x") (not (s/contains l "#")))
+                                           (and (s/contains l "\tfmov\td") (s/contains l ", d") (not (s/contains l "#")))))
+                       0)))
+            (if (or (not (fx= (at d 0) 0)) (fx= mv 0))
+              (report nil "aarch64 image disassembly" (s/trunc (at d 2) 300 "..."))
+              (progn
+                (print (cat "[INFO] aarch64 -O2 image register moves (code and data disassembled): " (str mv) " of "
+                            (str (len lines)) " lines"))
+                0))))))))
+
+;; `examples/hello_pure.aln -O2` (`--call demo`) prints what -O1 prints and its x86-64 ELF stays within the size budget.
+(def- check-hello ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src "examples/hello_pure.aln")
+         (b1 (join-path work "hello-x1"))
+         (b2 (join-path work "hello-x2"))
+         (c1 (build alien (list "-O1") src b1))
+         (c2 (build alien (list "-O2") src b2)))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+      (report nil "hello_pure -O1/-O2 build" (cat (at c2 1) (at c2 2)))
+      (let* ((r1 (sh/exec-cmd (list b1 "--call" "demo") ""))
+             (r2 (sh/exec-cmd (list b2 "--call" "demo") ""))
+             (fs (sh/file-size b2))
+             (sz (if (numberp fs) fs 0)))
+        (fx+ (report (and (fx= (at r2 0) 0) (equal (at r1 1) (at r2 1)) (fx> (len (at r2 1)) 0))
+                     "hello_pure -O2 output == -O1" (s/trunc (at r2 1) 200 "..."))
+             (report (and (fx> sz 0) (fx<= sz 233472)) (cat "hello_pure -O2 ELF size " (str sz) " B <= 233472 B")
+                     (str sz)))))))
+
+;; Prints the -O1 / -O2 wall time of one hot loop at `n` iterations (best of three).
+(def- bench-one ((b1 str) (b2 str) (w str) (n i64)) -> i64 (!io !exec)
+  (let ((t1 (best-ms b1 w n 3 -1))
+        (t2 (best-ms b2 w n 3 -1)))
+    (if (or (fx< t1 0) (fx< t2 0))
+      (report nil (cat "bench " w) "run failed")
+      (progn
+        (print (cat "[BENCH] " w " " (str n) " iterations: -O1 wall_ms=" (str t1) " | -O2 wall_ms=" (str t2)
+                    " | speedup=" (if (fx<= t2 0) "n/a" (s/fmt-f64-2 (/ (f64 t1) (f64 t2)))) "x"))
+        0))))
+
+;; Best wall time in ms of `k` runs of hot loop `w` (-1 when one fails).
+(def- best-ms ((bin str) (w str) (n i64) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (fx<= k 0)
+    best
+    (let ((tr (sh/exec-timed (list bin "--" w (str n)) "")))
+      (if (not (fx= (at tr 0) 0))
+        -1
+        (best-ms bin w n (fx- k 1) (if (or (fx< best 0) (fx< (at tr 3) best)) (at tr 3) best))))))
+
+;; Wall time of the hot loops at -O1 and -O2 on x86-64 (reported, not gated).
+(def- check-bench ((work str)) -> i64 (!io !exec)
+  (let ((b1 (join-path work "c-x1"))
+        (b2 (join-path work "c-x2")))
+    (fx+ (fx+ (bench-one b1 b2 "macc" 100000000) (bench-one b1 b2 "fir" 100000000))
+         (fx+ (bench-one b1 b2 "rstep" 20000000) (bench-one b1 b2 "press" 100000000)))))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/p11_ra_loop_opt_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (_m (sh/mkdir-p work))
+         (src (join-path work "corpus.aln"))
+         (dump (join-path work "corpus.airl"))
+         (_w (write-file src (cat (src-int) (src-float) (src-rec) (src-press) (src-main))))
+         (fails (fx+ (fx+ (check-suite comp) (check-runs alien qemu src work))
+                     (fx+ (fx+ (check-stats alien comp src dump) (check-irv irv src dump))
+                          (fx+ (check-dis alien src work) (fx+ (check-hello alien work) (check-bench work)))))))
+    (print (if (fx= fails 0) "p11_ra_loop_opt_test: PASS" (cat "p11_ra_loop_opt_test: FAIL (" (cat (str fails) " check(s))"))))
+    (if (fx= fails 0) 0 1)))

@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R1-07: caller lexical shadowing of read-file must not bypass !fs-ro capability checking in a module macro.
+
+(module r107_cap_m
+  (export try-rf)
+  ;; Module macro invoking unshadowable read-file inside xa-try.
+  (defmacro try-rf (p)
+    `(xa-try (lambda () (read-file ,p)))))
+
+(import r107_cap_m)
+
+;; Missing !fs-ro capability must be rejected even though read-file is lexically shadowed.
+(def main () !try
+  (let ((read-file (lambda (p) "BYPASS")))
+    (try-rf "/nonexistent/neon-r3")))

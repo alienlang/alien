@@ -1,0 +1,37 @@
+;;; A spawned ACR actor owns its captured adopted slab even after the parent's major GC.
+
+;; Produce an adopted byte vector with easily distinguishable data.
+(def- leaf ((i i64)) -> u8-vec
+  (u8-vec-make 1048576 i))
+
+;; Force repeated major collections and reuse of freed transfer slabs.
+(def- churn ((n i64) (sum i64)) -> i64 !actors
+  (if (= n 0) sum
+    (let ((batch (pmap-vec leaf (vec 5 6 7 8))))
+      (churn (- n 1) (+ sum (u8-vec-ref (at batch 3) 0))))))
+
+;; Wait for the parent to finish churning before reading the captured leaf.
+(def- read-capture ((x u8-vec) parent) !actors
+  (let ((go (recv)))
+    (if (eq go 'go)
+      (send parent (list (u8-vec-ref x 0) (u8-vec-ref x 1048575)))
+      (error "expected go"))))
+
+;; Return only the actor pid; the parent no longer roots its captured byte vector.
+(def- start (parent) !actors
+  (let ((x (at (pmap-vec leaf (vec 1 2 3 4)) 1)))
+    (spawn (lambda () (read-capture x parent)) nil)))
+
+;; Check the child's hold after the parent has repeatedly collected and returned slabs to the cache.
+(def xa-cli-main () -> i64 (!actors !io)
+  (let* ((child (start (self)))
+         (sum (churn 48 0))
+         (_sent (send child 'go))
+         (result (recv)))
+    (if (and (= sum 384) (equal result '(2 2)))
+      (progn (print "PASS t_pmap_adopted_capture: adopted_capture=ok") 0)
+      (error "adopted capture was reclaimed while the actor still owned it"))))
+
+;; Entrypoint alias for direct --call main invocations.
+(def main () -> i64 (!actors !io)
+  (xa-cli-main))

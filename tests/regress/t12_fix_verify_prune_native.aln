@@ -1,0 +1,146 @@
+;; regress: modes=o1,noa64
+;; Fix-T12-VerifyPrune (Rev-T13B-Exp + Port-T13B-ML Neon review): `alien --verify-native` pruned every contract-free
+;; def inside a `(module ...)` that nothing else referenced (export lists were not roots) before handing the file to
+;; alien-verify, so entry-file defs whose obligations come from Wave-T12 features (a refined alias, a refined struct
+;; field, a callee contract reached from an `(i64-vec N)` / `(vec T N)` length-indexed def) vanished and broken code
+;; reported `[VERIFIED-NATIVE] contracts=0, vcs=0`. Pruning is now limited to modules bundled from imported library
+;; files and, inside entry-file modules, to defs with no derived obligation (no contract, only builtin or plain
+;; alias signature types, no mention of a declared type, constructor, accessor or obligated def). Each negative
+;; must fail closed with its own verifier error (literal singleton symbols are rejected by the static type check,
+;; `any` values by alien-verify's symset check); the controls, including an importer that never touches a
+;; library's broken unused helper and an entry module whose obligation-free helpers are unmodellable (the V-10
+;; pruning it was built for), must still verify.
+
+;; Rejected programs paired with the token their error must contain: module and top-level variants of each feature.
+(def- vp-negs () -> (list (pair str str))
+  (list
+    (cons "(module m.w (export f) (type C (i64 n (>= n 0))) (def f ((x C)) -> C (- x 1)))" "could not prove ensures")
+    (cons "(type C (i64 n (>= n 0))) (def f ((x C)) -> C (- x 1))" "could not prove ensures")
+    (cons "(module m.x (export C bad) (type C (i64 n (>= n 0))) (struct S (a C)) (def bad ((x i64)) -> i64 (s-a (make-s (- 0 (if (> x 0) x 1))))))"
+          "field invariant")
+    (cons "(type C (i64 n (>= n 0))) (struct S (a C)) (def bad ((x i64)) -> i64 (s-a (make-s (- 0 (if (> x 0) x 1)))))"
+          "field invariant")
+    (cons "(module m.c (export C f g) (type C (i64 n (>= n 0))) (def f ((x C)) -> i64 x) (def g ((y i64)) -> i64 (f (- 0 1 y))))"
+          "could not prove requires")
+    (cons (cat "(module m.n (export fo) (def- lp ((v i64-vec) (i i64) (n i64)) -> i64 (requires (and (>= i 0) (<= i n) (= n (len v)))) i)"
+               " (def (fo N) ((v (i64-vec N))) -> i64 (lp v 0 (+ (len v) 1))))")
+          "could not prove requires")
+    (cons (cat "(def- lp ((v i64-vec) (i i64) (n i64)) -> i64 (requires (and (>= i 0) (<= i n) (= n (len v)))) i)"
+               " (def (fo N) ((v (i64-vec N))) -> i64 (lp v -1 (len v)))")
+          "could not prove requires")
+    (cons (cat "(module m.d (export fo) (def- lp ((a i64-vec) (b i64-vec)) -> i64 (requires (= (len a) (len b))) 0)"
+               " (def (fo M N) ((a (i64-vec M)) (b (i64-vec N))) -> i64 (lp a b)))")
+          "could not prove requires")
+    (cons (cat "(module m.v (export first) (def- at-req ((v (vec i64)) (i i64)) -> i64 (requires (and (>= i 0) (< i (len v)))) (vec-ref v i))"
+               " (def (first N) ((v (vec i64 N))) -> i64 (at-req v (len v))))")
+          "could not prove requires")
+    (cons (cat "(module m.a (export C f) (type C (i64 n (>= n 0))) (def f ((x C)) -> C (- x 1)))"
+               " (module m.b (import m.a) (export g) (def g ((x i64)) -> i64 x))")
+          "could not prove ensures")
+    (cons "(module m.s (export handle bad) (def handle ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)) (def bad ((x i64)) -> i64 (handle 'delete)))"
+          "expected (or 'get 'post)")
+    (cons "(def handle ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)) (def bad ((x i64)) -> i64 (handle 'delete))"
+          "expected (or 'get 'post)")
+    (cons "(module m.r (export R mk) (struct R (m (or 'get 'post))) (def mk ((x i64)) -> R (make-r 'delete)))"
+          "expected (or 'get 'post)")
+    (cons "(module m.t (export st) (def st ((x i64)) -> (or 'ok 'err) (if (> x 0) 'ok 'nope)))" "expected (or 'ok 'err)")
+    ;; Symset obligations only alien-verify sees: an `any` value reaching a singleton symbol union
+    (cons "(module m.c1 (export handle bad) (def handle ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)) (def bad ((s any)) -> i64 (handle s)))"
+          "expected (symset")
+    (cons "(module m.c3 (export M handle bad) (type M (or 'get 'post)) (def handle ((m M)) -> i64 (if (eq m 'get) 1 2)) (def bad ((s any)) -> i64 (handle s)))"
+          "expected (symset")
+    (cons "(module m.c5 (export st) (def st ((x any)) -> (or 'ok 'err) x))" "expected (symset")
+    ;; Rev-T12-VerifyPrune round 1: suffixed struct/ADT names, a refinement whose binder names a plain alias,
+    ;; length indexes named like a plain alias, and T12 annotations inside a lambda
+    (cons "(module m.sb (export Pos S! bad) (type Pos (i64 n (>= n 0))) (struct S! (a Pos)) (def bad ((x i64)) -> i64 (progn (make-s! (- 0 (if (> x 0) x 1))) 0)))"
+          "field invariant")
+    (cons "(module m.ab (export Pos Box Mk! bad) (type Pos (i64 n (>= n 0))) (data Box (Mk! (a Pos))) (def bad ((x i64)) -> i64 (progn (Mk! (- 0 (if (> x 0) x 1))) 0)))"
+          "field invariant")
+    (cons "(module m.sq (export Pos S? bad) (type Pos (i64 n (>= n 0))) (struct S? (a Pos)) (def bad ((x i64)) -> i64 (progn (make-s? (- 0 (if (> x 0) x 1))) 0)))"
+          "field invariant")
+    (cons "(module m.t (export n) (type n i64)) (module m.r (export Empty bad) (type Empty (i64 n (or))) (def bad ((x i64)) -> Empty x))"
+          "could not prove ensures")
+    (cons "(module m.len (export N bad-len) (type N i64) (def (bad-len N) ((v (i64-vec N))) -> i64 (i64-vec-ref v 0)))"
+          "index < len")
+    (cons "(module m.vt (export N) (type N i64)) (module m.vl (export bad-vec) (def (bad-vec N) ((v (vec i64 N))) -> i64 (vec-ref v 0)))"
+          "index < len")
+    (cons "(module m.lv (export bad) (def bad ((v any)) -> i64 (let ((f (lambda ((u (i64-vec 4))) -> i64 0))) (funcall f v))))"
+          "Unchecked vector length index")
+    (cons "(module m.ls (export bad) (def bad ((s any)) -> i64 (let ((f (lambda ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)))) (funcall f s))))"
+          "Purity violation")))
+
+;; Entry programs that must keep verifying.
+(def- vp-poss () -> (list str)
+  (list
+    "(module m.ok (export C f) (type C (i64 n (>= n 0))) (def f ((x C)) -> C (if (> x 0) (- x 1) 0)))"
+    "(module m.ok2 (export C S mk) (type C (i64 n (>= n 0))) (struct S (a C)) (def mk ((x i64)) -> i64 (s-a (make-s (if (> x 0) x 0)))))"
+    (cat "(module m.okn (export fo) (def- lp ((v i64-vec) (i i64) (n i64)) -> i64 (requires (and (>= i 0) (<= i n) (= n (len v)))) i)"
+         " (def (fo N) ((v (i64-vec N))) -> i64 (lp v 0 (len v))))")
+    "(module m.oks (export handle) (def handle ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)) (def ok ((x i64)) -> i64 (handle 'post)))"
+    ;; V-10 kept for obligation-free entry helpers: an unreferenced plain-typed def (union alias return) and the
+    ;; recursive helper without `decreases` it alone uses are still pruned (lib/ml/shape.aln relies on this)
+    (cat "(module m.v10 (export L R rev-all ok) (type L (list i64)) (type R (or L str))"
+         " (def- rev ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (rev (cdr xs) (cons (car xs) acc))))"
+         " (def rev-all ((xs L)) -> R (rev xs '()))"
+         " (def ok ((x i64 (>= x 0))) -> (i64 (>= result 0)) x))")))
+
+;; Library with a broken exported helper `fo` (bad call into a `requires` def); `tile` is sound.
+(def- vp-lib () -> str
+  (cat "(module t12vp.lib (export fo tile)"
+       " (def- lp ((v i64-vec) (i i64) (n i64)) -> i64 (requires (and (>= i 0) (<= i n) (= n (len v)))) i)"
+       " (def (fo N) ((v (i64-vec N))) -> i64 (lp v 0 (+ (len v) 1)))"
+       " (def tile ((k i64) (r i64)) -> i64 (requires (and (>= k 1) (>= r 0))) (ensures (<= result k)) (if (< k r) k r)))\n"))
+
+;; Verifies `src` written to `p` with `--lib-dir lib-dir`; returns `(rc . output)`.
+(def- vp-run ((p str) (src str) (lib-dir str)) -> (pair i64 str) (!fs !exec)
+  (let* ((_w (write-file p (cat src "\n")))
+         (r (sys-exec (list "./build/alien" "--lib-dir" lib-dir "--verify-native" "--file" p) "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True iff a run failed closed with `tok` in its error and no verified banner.
+(def- vp-rejected-p ((r (pair i64 str)) (tok str)) -> bool
+  (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) tok 0) 0)
+       (fx< (string-find (cdr r) "[VERIFIED" 0) 0)))
+
+;; True iff a run verified natively.
+(def- vp-verified-p ((r (pair i64 str))) -> bool
+  (and (fx= (car r) 0) (fx>= (string-find (cdr r) "[VERIFIED-NATIVE]" 0) 0)))
+
+;; Counts the negatives that fail closed with their expected token.
+(def- vp-count-neg ((p str) (xs (list (pair str str))) (n i64)) -> i64 (!fs !exec)
+  (if (null xs)
+    n
+    (vp-count-neg p (cdr xs)
+      (if (vp-rejected-p (vp-run p (car (car xs)) "lib") (cdr (car xs))) (fx+ n 1) n))))
+
+;; Counts the controls that verify.
+(def- vp-count-pos ((p str) (xs (list str)) (n i64)) -> i64 (!fs !exec)
+  (if (null xs)
+    n
+    (vp-count-pos p (cdr xs) (if (vp-verified-p (vp-run p (car xs) "lib")) (fx+ n 1) n))))
+
+;; Importer checks: using the broken library helper fails closed; using only the sound one still verifies.
+(def- vp-importer ((dir str)) -> (list bool) (!fs !exec)
+  (let* ((_m (sys-exec (list "mkdir" "-p" (cat dir "/lib/t12vp")) ""))
+         (_l (write-file (cat dir "/lib/t12vp/lib.aln") (vp-lib)))
+         (p (cat dir "/use.aln"))
+         (bad (vp-run p "(import t12vp.lib :as l) (def g ((v (i64-vec 2))) -> i64 (l/fo v))" (cat dir "/lib")))
+         (ok (vp-run p "(import t12vp.lib :as l) (def g ((k i64)) -> i64 (if (> k 0) (l/tile k 5) 1))" (cat dir "/lib"))))
+    (list (vp-rejected-p bad "could not prove requires") (vp-verified-p ok))))
+
+;; Anti-skip counter: a def whose only contract comes from a refined alias counts as one declared contract.
+(def- vp-alias-counted ((p str)) -> bool (!fs !exec)
+  (let ((r (vp-run p "(module m.cnt (export C f) (type C (i64 n (>= n 0))) (def f ((x C)) -> C (if (> x 0) (- x 1) 0)))" "lib")))
+    (and (vp-verified-p r) (fx>= (string-find (cdr r) "contracts=1, specs=1" 0) 0))))
+
+;; Prints (rejected total verified total importer-bad-rejected importer-ok-verified alias-contract-counted).
+(def main () (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_t12_vprune_" (str (sys-time-ns))))
+         (_m (sys-exec (list "mkdir" "-p" dir) ""))
+         (p (cat dir "/case.aln"))
+         (nn (vp-count-neg p (vp-negs) 0))
+         (np (vp-count-pos p (vp-poss) 0))
+         (imp (vp-importer dir))
+         (cnt (vp-alias-counted p))
+         (_r (sys-exec (list "rm" "-rf" dir) "")))
+    (list nn (len (vp-negs)) np (len (vp-poss)) (car imp) (cadr imp) cnt)))

@@ -1,0 +1,380 @@
+;;; tests/x509_test.aln -- Pure zero-capability unit & conformance suite for {pem,x509_crypto,x509_ext,x509_verify,x509}
+;;;
+;;; Compiles and runs with `--strict-types --caps none` across -O1, -O2, GC64K,
+;;; and aarch64-linux -O2 under qemu-aarch64.
+
+(import result :as r)
+(import crypto :as crypto)
+(import pem :as pem)
+(import x509_crypto :as xc)
+(import x509_ext :as xext)
+(import x509_verify :as xverify)
+(import x509 :as x509)
+
+;; Record a failed check message onto fails when ok is false.
+(def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; Decode trusted hex constant into bytes for pure test fixtures.
+(def- h2b ((hex str)) -> str
+  (match (crypto/hex-decode hex) ((r/Ok b) b) ((r/Err _) "")))
+
+;; Verify RFC 7468 multi-block PEM decoding, strict mode, legacy headers, and PemLimits.
+(def- test-pem ((fails (list str))) -> (list str)
+  (let* ((raw1 "hello world 1234567890")
+         (raw2 (h2b "deadbeef0102030405060708090a0b0c"))
+         (p1 (match (pem/pem-encode "CERTIFICATE" raw1) ((r/Ok s) s) ((r/Err _) "")))
+         (p2 (match (pem/pem-encode "PRIVATE KEY" raw2) ((r/Ok s) s) ((r/Err _) "")))
+         (bundle (cat "# Comment line 1\nSome prose\n" p1 "\r\n# Second block\r\n" p2 "\nTrailing note\n"))
+         (f1 (chk (and (pem/pem-valid-label? "CERTIFICATE")
+                       (pem/pem-valid-label? "OPENSSH PRIVATE KEY")
+                       (pem/pem-valid-label? "X509-CRL")
+                       (not (pem/pem-valid-label? ""))
+                       (not (pem/pem-valid-label? "-BAD"))
+                       (not (pem/pem-valid-label? "BAD-"))
+                       (not (pem/pem-valid-label? "BAD--LABEL"))
+                       (not (pem/pem-valid-label? "BAD  LABEL")))
+               "pem: label grammar" fails))
+         (f2 (match (pem/pem-decode-all bundle)
+               ((r/Err e) (cons (cat "pem: bundle decode failed: " e) f1))
+               ((r/Ok bs)
+                (->> f1
+                  (chk (fx= (len bs) 2) "pem: bundle count")
+                  (chk (equal (pem/pemblock-label (car bs)) "CERTIFICATE") "pem: blk0 label")
+                  (chk (equal (pem/pemblock-bytes (car bs)) raw1) "pem: blk0 bytes")
+                  (chk (equal (pem/pemblock-label (car (cdr bs))) "PRIVATE KEY") "pem: blk1 label")
+                  (chk (equal (pem/pemblock-bytes (car (cdr bs))) raw2) "pem: blk1 bytes")))))
+         (f3 (match (pem/pem-decode-strict p1 "CERTIFICATE")
+               ((r/Ok blk) (chk (equal (pem/pemblock-bytes blk) raw1) "pem: strict round-trip" f2))
+               ((r/Err e) (cons (cat "pem: strict decode failed: " e) f2))))
+         (f4 (match (pem/pem-decode-strict bundle "CERTIFICATE")
+               ((r/Ok _) (cons "pem: strict should reject prose" f3))
+               ((r/Err _) f3)))
+         (f5 (match (pem/pem-decode-one (cat "-----BEGIN FOO-----\n" (crypto/base64-encode "abc") "\n-----END BAR-----\n") "")
+               ((r/Ok _) (cons "pem: mismatched END accepted" f4))
+               ((r/Err _) f4)))
+         (f6 (let ((lim (pem/pemlimits-with-max-blocks (pem/pem-default-limits) 1)))
+               (match (pem/pem-decode-all-opts bundle lim)
+                 ((r/Ok _) (cons "pem: max-blocks limit bypassed" f5))
+                 ((r/Err _) f5))))
+         (f7 (let ((lim (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 8)))
+               (match (pem/pem-decode-one-opts p1 "CERTIFICATE" lim)
+                 ((r/Ok _) (cons "pem: max-block-bytes limit bypassed" f6))
+                 ((r/Err _) f6))))
+         (legacy (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233\n\n"
+                      (crypto/base64-encode "payload") "\n-----END RSA PRIVATE KEY-----\n")))
+    (match (pem/pem-decode-one legacy "RSA PRIVATE KEY")
+      ((r/Err e) (cons (cat "pem: legacy header parse failed: " e) f7))
+      ((r/Ok blk)
+       (->> f7
+         (chk (fx= (len (pem/pemblock-headers blk)) 2) "pem: legacy header count")
+         (chk (equal (pem/pemblock-bytes blk) "payload") "pem: legacy payload"))))))
+
+;; Build a deterministic 1024-bit RSA keypair (two verified 512-bit primes p, q) for pure PKCS#1 v1.5 and PSS tests.
+(def- test-rsa-params () -> (tuple int int int int)
+  (let* ((p 10055855947456947824680518748654384595609524365444295033292671082791323022555160232601405723625177570767523893639864538140315412108959927459825236754563833)
+         (q 10055855947456947824680518748654384595609524365444295033292671082791323022555160232601405723625177570767523893639864538140315412108959927459825236754564577)
+         (n (* p q))
+         (phi (* (- p 1) (- q 1)))
+         (e 65537)
+         (d (xc/mod-inv e phi)))
+    (vec n e d (xc/int-bit-len n))))
+
+;; Sign raw EM bytes with test RSA private exponent d mod n.
+(def- rsa-raw-sign ((em str) (d int) (n int) (k i64)) -> str
+  (let ((s (xc/mod-pow (xc/bytes->uint em) d n)))
+    (match (xc/uint->bytes-be s k) ((r/Ok b) b) ((r/Err _) ""))))
+
+;; Build an exact PKCS#1 v1.5 SHA-256 EM block of length k.
+(def- make-pkcs1-sha256-em ((msg str) (k i64)) -> str
+  (let* ((pfx (h2b "3031300d060960864801650304020105000420"))
+         (dg (crypto/sha256 msg))
+         (ps-len (fx- (fx- (fx- k 3) (len pfx)) 32)))
+    (cat (bytes-byte 0) (bytes-byte 1)
+         (strbuf-to-str
+           (let* (((sb !strbuf) (strbuf-new ps-len)))
+             (fill-byte sb 255 ps-len)))
+         (bytes-byte 0) pfx dg)))
+
+;; Append n copies of byte b into sb.
+(def- fill-byte ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (fill-byte (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Build a deterministic RSA-PSS SHA-256 EM block (salt = 32 fixed bytes) for 1024-bit modulus.
+(def- make-pss-sha256-em ((msg str) (salt str) (em-len i64)) -> str
+  (let* ((mhash (crypto/sha256 msg))
+         (m-prime (cat (bytes-u64 0) mhash salt))
+         (h (crypto/sha256 m-prime))
+         (db-len (fx- (fx- em-len 32) 1))
+         (ps-len (fx- (fx- db-len (len salt)) 1))
+         (db (cat (strbuf-to-str (fill-byte (strbuf-new ps-len) 0 ps-len)) (bytes-byte 1) salt))
+         (mask (pss-mgf1-sha256 h 0 db-len (strbuf-new db-len)))
+         (mdb (xor-str db mask 0 db-len (strbuf-new db-len)))
+         (mdb-clean (cat (bytes-byte (fxand (byte mdb 0) 127)) (sub mdb 1 db-len))))
+    (cat mdb-clean h (bytes-byte 188))))
+
+;; Local MGF1-SHA256 helper for pure RSA-PSS test vector construction.
+(def- pss-mgf1-sha256 ((seed str) (ctr i64) (need i64) (sb !strbuf)) -> str
+  (if (fx<= need 0)
+    (strbuf-to-str sb)
+    (let* ((c4 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte ctr)))
+           (blk (crypto/sha256 (cat seed c4)))
+           (take (if (fx< need 32) need 32)))
+      (pss-mgf1-sha256 seed (fx+ ctr 1) (fx- need take) (strbuf-push-slice! sb blk 0 take)))))
+
+;; XOR equal-length byte strings a and b for test vector construction.
+(def- xor-str ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (xor-str a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+;; Verify SHA-384, RFC 6979 P-256 sign/verify/compressed-point, RSA PKCS#1 v1.5, and RSA-PSS.
+(def- test-crypto ((fails (list str))) -> (list str)
+  (let* ((f1 (->> fails
+               (chk (equal (xc/sha384-hex "")
+                      "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+                 "sha384: empty vector")
+               (chk (equal (xc/sha384-hex "abc")
+                      "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+                 "sha384: abc vector")
+               (chk (equal (xc/sha384-hex
+                             "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+                      "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+                 "sha384: 112-byte 2-block vector")))
+         (priv (h2b "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (pub (match (xc/p256-public-key priv) ((r/Ok k) k) ((r/Err _) "")))
+         (comp-pfx (if (fx= (fxand (byte pub 64) 1) 1) 3 2))
+         (pub-comp (cat (bytes-byte comp-pfx) (sub pub 1 33)))
+         (sig (match (xc/p256-sign priv "sample") ((r/Ok p) p) ((r/Err _) (cons "" ""))))
+         (rv (xc/bytes->uint (car sig))) (sv (xc/bytes->uint (cdr sig)))
+         (f2 (->> f1
+               (chk (equal (crypto/hex-encode (car sig))
+                      "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+                 "p256: RFC 6979 r")
+               (chk (equal (crypto/hex-encode (cdr sig))
+                      "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+                 "p256: RFC 6979 s")
+               (chk (match (xc/p256-verify pub 'sha256 "sample" rv sv) ((r/Ok v) v) ((r/Err _) nil))
+                 "p256: uncompressed verify")
+               (chk (match (xc/p256-verify pub-comp 'sha256 "sample" rv sv) ((r/Ok v) v) ((r/Err _) nil))
+                 "p256: compressed verify")
+               (chk (match (xc/p256-verify pub 'sha256 "tampered" rv sv) ((r/Ok v) (not v)) ((r/Err _) nil))
+                 "p256: reject tampered msg")))
+         (der-sig (match (xc/ecdsa-sig-encode-der (car sig) (cdr sig)) ((r/Ok d) d) ((r/Err _) "")))
+         (f3 (match (xc/ecdsa-sig-decode-der der-sig)
+               ((r/Ok rs) (chk (and (= (car rs) rv) (= (cdr rs) sv)) "ecdsa: DER sig round-trip" f2))
+               ((r/Err e) (cons (cat "ecdsa: DER decode failed: " e) f2))))
+         (rp (test-rsa-params))
+         (rn (at rp 0)) (re (at rp 1)) (rd (at rp 2)) (rk 128)
+         (em15 (make-pkcs1-sha256-em "rsa pkcs1 test" rk))
+         (sig15 (rsa-raw-sign em15 rd rn rk))
+         (salt32 "0123456789abcdef0123456789abcdef")
+         (empss (make-pss-sha256-em "rsa pss test" salt32 rk))
+         (sigpss (rsa-raw-sign empss rd rn rk)))
+    (->> f3
+      (chk (match (xc/rsa-verify-pkcs1v15 rn re 'sha256 "rsa pkcs1 test" sig15 1024) ((r/Ok v) v) ((r/Err _) nil))
+        "rsa: PKCS#1 v1.5 valid")
+      (chk (match (xc/rsa-verify-pkcs1v15 rn re 'sha256 "rsa pkcs1 bad!" sig15 1024) ((r/Ok v) (not v)) ((r/Err _) nil))
+        "rsa: PKCS#1 v1.5 reject tampered")
+      (chk (match (xc/rsa-verify-pss rn re 'sha256 'sha256 32 "rsa pss test" sigpss 1024) ((r/Ok v) v) ((r/Err _) nil))
+        "rsa: PSS valid")
+      (chk (match (xc/rsa-verify-pss rn re 'sha256 'sha256 20 "rsa pss test" sigpss 1024) ((r/Ok v) (not v)) ((r/Err _) nil))
+        "rsa: PSS exact salt mismatch rejected")
+      (chk (match (xc/rsa-verify-pss-min rn re 'sha256 'sha256 20 "rsa pss test" sigpss 1024) ((r/Ok v) v) ((r/Err _) nil))
+        "rsa: PSS min-salt accepts >=20")
+      (chk (match (xc/rsa-verify-pss rn re 'sha256 'sha256 32 "rsa pss bad!" sigpss 1024) ((r/Ok v) (not v)) ((r/Err _) nil))
+        "rsa: PSS reject tampered"))))
+
+;; Verify RFC 6125 hostname/IP matching rules and wildcard boundary rejections.
+(def- test-rfc6125 ((fails (list str))) -> (list str)
+  (->> fails
+    (chk (xext/x509-match-hostname "example.com" "EXAMPLE.COM") "rfc6125: exact case-insensitive")
+    (chk (xext/x509-match-hostname "*.example.com" "www.example.com") "rfc6125: single-label wildcard")
+    (chk (xext/x509-match-hostname "*.example.com" "a.EXAMPLE.com") "rfc6125: wildcard case-insensitive")
+    (chk (not (xext/x509-match-hostname "*.example.com" "example.com")) "rfc6125: wildcard rejects apex")
+    (chk (not (xext/x509-match-hostname "*.example.com" "a.b.example.com")) "rfc6125: wildcard rejects multi-label")
+    (chk (not (xext/x509-match-hostname "*.com" "example.com")) "rfc6125: reject TLD wildcard")
+    (chk (not (xext/x509-match-hostname "*.*.example.com" "a.b.example.com")) "rfc6125: reject double wildcard")
+    (chk (not (xext/x509-match-hostname "f*o.example.com" "foo.example.com")) "rfc6125: reject partial wildcard")
+    (chk (not (xext/x509-match-hostname "a.*.example.com" "a.b.example.com")) "rfc6125: reject non-leftmost wildcard")
+    (chk (not (xext/x509-match-hostname (cat "a.example.com" (bytes-byte 0) ".evil.com") "a.example.com"))
+      "rfc6125: reject NUL in pattern")
+    (chk (not (xext/x509-match-hostname "a.example.com" (cat "a.example.com" (bytes-byte 0))))
+      "rfc6125: reject NUL in host")
+    (chk (not (xext/x509-match-hostname "*.1.1.1" "1.1.1.1")) "rfc6125: reject wildcard IP literal")))
+
+;; Helper to build an Ed25519 X509PrivateKey from a 32-byte seed.
+(def- mk-ed-key ((seed str)) -> x509/X509PrivateKey
+  (let ((pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) ""))))
+    (x509/PrivEd25519 seed pub)))
+
+;; Helper to build an ECDSA P-256 X509PrivateKey from a 32-byte hex scalar.
+(def- mk-p256-key ((hex str)) -> x509/X509PrivateKey
+  (let* ((d (h2b hex))
+         (pub (match (xc/p256-public-key d) ((r/Ok k) k) ((r/Err _) ""))))
+    (x509/PrivEcdsaP256 d pub)))
+
+;; Extract public key from X509PrivateKey for pure chain tests.
+(def- key-pub ((k x509/X509PrivateKey)) -> xext/X509PublicKey
+  (match k
+    ((x509/PrivEd25519 _s p) (xext/PkEd25519 p))
+    ((x509/PrivEcdsaP256 _d p) (xext/PkEcdsa "1.2.840.10045.3.1.7" 'p256 p))
+    ((x509/PrivRsa n e _d _p _q b) (xext/PkRsa n e b))
+    ((x509/PrivMldsa _k) (xext/PkUnknown "" ""))))
+
+;; Build and parse a certificate from spec, returning X509Cert or failing cleanly.
+(def- build-parse ((spec x509/CertBuildSpec) (pub xext/X509PublicKey) (signer x509/X509PrivateKey)) -> (r/Result xext/X509Cert str)
+  (match (x509/x509-build-cert spec pub signer)
+    ((r/Err e) (r/Err e))
+    ((r/Ok der) (x509/x509-parse-der der))))
+
+;; Verify 3-level mixed Ed25519/P-256 chains, negative security rules, NameConstraints, pathLen, and cycles.
+(def- test-chains ((fails (list str))) -> (list str)
+  (let* ((k-root (mk-ed-key "101112131415161718191a1b1c1d1e1f"))
+         (k-inter (mk-p256-key "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (k-inter2 (mk-ed-key "202122232425262728292a2b2c2d2e2f"))
+         (k-leaf (mk-p256-key "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"))
+         (dn-root (list (cons "C" "US") (cons "O" "Alien PKI") (cons "CN" "Alien Root CA")))
+         (dn-inter (list (cons "C" "US") (cons "O" "Alien PKI") (cons "CN" "Alien Inter CA")))
+         (dn-inter2 (list (cons "C" "US") (cons "O" "Alien PKI") (cons "CN" "Alien Sub CA")))
+         (dn-leaf (list (cons "CN" "api.example.com")))
+         (big-serial 123456789012345678901234567890123456789)
+         (root-r (build-parse
+                   (x509/make-certbuildspec 1 dn-root dn-root 1700000000 2600000000
+                     t t 1 (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                     nil nil nil nil nil nil nil (list "example.com") (list "bad.example.com"))
+                   (key-pub k-root) k-root))
+         (inter-r (build-parse
+                    (x509/make-certbuildspec 2 dn-inter dn-root 1700000000 1900000000
+                      t t 0 (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                      (list (xext/oid-eku-server-auth)) nil nil nil nil nil nil nil nil)
+                    (key-pub k-inter) k-root))
+         (leaf-r (build-parse
+                   (x509/make-certbuildspec big-serial dn-leaf dn-inter 1700000000 1850000000
+                     nil nil 0 (xext/ku-digital-signature)
+                     (list (xext/oid-eku-server-auth)) (list "api.example.com" "*.app.example.com")
+                     (list "192.0.2.10" "2001:db8::1") (list "ops@example.com") (list "https://api.example.com")
+                     nil nil nil nil)
+                   (key-pub k-leaf) k-inter))
+         (bad-nc-leaf-r (build-parse
+                          (x509/make-certbuildspec 99 (list (cons "CN" "bad.example.com")) dn-inter 1700000000 1850000000
+                            nil nil 0 (xext/ku-digital-signature)
+                            (list (xext/oid-eku-server-auth)) (list "bad.example.com") nil nil nil nil nil nil nil)
+                          (key-pub k-leaf) k-inter))
+         (outside-nc-leaf-r (build-parse
+                              (x509/make-certbuildspec 100 (list (cons "CN" "other.org")) dn-inter 1700000000 1850000000
+                                nil nil 0 (xext/ku-digital-signature)
+                                (list (xext/oid-eku-server-auth)) (list "other.org") nil nil nil nil nil nil nil)
+                              (key-pub k-leaf) k-inter))
+         (non-ca-inter-r (build-parse
+                           (x509/make-certbuildspec 3 dn-inter dn-root 1700000000 1900000000
+                             nil nil 0 (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil)
+                           (key-pub k-inter) k-root))
+         (sub-ca-r (build-parse
+                     (x509/make-certbuildspec 4 dn-inter2 dn-inter 1700000000 1900000000
+                       t nil 0 (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil)
+                     (key-pub k-inter2) k-inter))
+         (sub-leaf-r (build-parse
+                       (x509/make-certbuildspec 5 dn-leaf dn-inter2 1700000000 1850000000
+                         nil nil 0 (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                         (list "api.example.com") nil nil nil nil nil nil nil)
+                       (key-pub k-leaf) k-inter2))
+         (cyc-a-r (build-parse
+                    (x509/make-certbuildspec 6 dn-inter dn-inter2 1700000000 1900000000
+                      t nil 0 (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil)
+                    (key-pub k-inter) k-inter2))
+         (cyc-b-r (build-parse
+                    (x509/make-certbuildspec 7 dn-inter2 dn-inter 1700000000 1900000000
+                      t nil 0 (xext/ku-key-cert-sign) nil nil nil nil nil nil nil nil nil)
+                    (key-pub k-inter2) k-inter)))
+    (match root-r
+      ((r/Err e) (cons (cat "chain: root build failed: " e) fails))
+      ((r/Ok root)
+       (match inter-r
+         ((r/Err e) (cons (cat "chain: inter build failed: " e) fails))
+         ((r/Ok inter)
+          (match leaf-r
+            ((r/Err e) (cons (cat "chain: leaf build failed: " e) fails))
+            ((r/Ok leaf)
+             (let* ((opts (xverify/verifyopts-with-eku
+                            (xverify/verifyopts-with-hostname (x509/x509-verify-opts 1750000000) "api.example.com")
+                            (xext/oid-eku-server-auth)))
+                    (f1 (->> fails
+                          (chk (= (xext/x509cert-serial leaf) big-serial) "chain: BigInt serial preserved")
+                          (chk (fx= (xext/x509cert-version root) 3) "chain: v3 version")
+                          (chk (fx> (xext/x509cert-not-after-unix root) 2500000000) "chain: GeneralizedTime >=2050")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root) opts)
+                                 ((r/Ok vr) (fx= (len (xverify/verifyresult-chain vr)) 3)) ((r/Err _) nil))
+                            "chain: valid 3-level mixed Ed25519/P-256 chain")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (xverify/verifyopts-with-hostname opts "foo.app.example.com"))
+                                 ((r/Ok _) t) ((r/Err _) nil))
+                            "chain: wildcard SAN passes")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (xverify/verifyopts-with-hostname opts "192.0.2.10"))
+                                 ((r/Ok _) t) ((r/Err _) nil))
+                            "chain: IPv4 SAN passes")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (xverify/verifyopts-with-hostname opts "2001:db8::1"))
+                                 ((r/Ok _) t) ((r/Err _) nil))
+                            "chain: IPv6 SAN passes")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (xverify/verifyopts-with-hostname opts "evil.example.com"))
+                                 ((r/Ok _) nil) ((r/Err _) t))
+                            "chain: wrong hostname fails")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (xverify/verifyopts-with-eku opts (xext/oid-eku-client-auth)))
+                                 ((r/Ok _) nil) ((r/Err _) t))
+                            "chain: EKU mismatch fails")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (x509/x509-verify-opts 1860000000))
+                                 ((r/Ok _) nil) ((r/Err _) t))
+                            "chain: expired leaf fails")
+                          (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                                        (x509/x509-verify-opts 1600000000))
+                                 ((r/Ok _) nil) ((r/Err _) t))
+                            "chain: not-yet-valid leaf fails")))
+                    (f2 (match bad-nc-leaf-r
+                          ((r/Ok bad-nc)
+                           (chk (match (x509/x509-verify-chain bad-nc (list inter) (list root) (x509/x509-verify-opts 1750000000))
+                                  ((r/Ok _) nil) ((r/Err _) t))
+                             "chain: excluded NameConstraints rejected" f1))
+                          ((r/Err e) (cons e f1))))
+                    (f3 (match outside-nc-leaf-r
+                          ((r/Ok out-nc)
+                           (chk (match (x509/x509-verify-chain out-nc (list inter) (list root) (x509/x509-verify-opts 1750000000))
+                                  ((r/Ok _) nil) ((r/Err _) t))
+                             "chain: outside permitted NameConstraints rejected" f2))
+                          ((r/Err e) (cons e f2))))
+                    (f4 (match non-ca-inter-r
+                          ((r/Ok nca)
+                           (chk (match (x509/x509-verify-chain leaf (list nca) (list root) (x509/x509-verify-opts 1750000000))
+                                  ((r/Ok _) nil) ((r/Err _) t))
+                             "chain: forged cA=false intermediate rejected" f3))
+                          ((r/Err e) (cons e f3))))
+                    (f5 (match sub-ca-r
+                          ((r/Ok subca)
+                           (match sub-leaf-r
+                             ((r/Ok sleaf)
+                              (chk (match (x509/x509-verify-chain sleaf (list subca inter) (list root)
+                                            (x509/x509-verify-opts 1750000000))
+                                     ((r/Ok _) nil) ((r/Err _) t))
+                                "chain: pathLenConstraint=0 violation rejected" f4))
+                             ((r/Err e) (cons e f4))))
+                          ((r/Err e) (cons e f4)))))
+               (match cyc-a-r
+                 ((r/Ok ca)
+                  (match cyc-b-r
+                    ((r/Ok cb)
+                     (chk (match (x509/x509-verify-chain leaf (list ca cb) (list root) (x509/x509-verify-opts 1750000000))
+                            ((r/Ok _) nil) ((r/Err _) t))
+                       "chain: cyclic intermediates terminate cleanly" f5))
+                    ((r/Err e) (cons e f5))))
+                 ((r/Err e) (cons e f5))))))))))))
+
+;; Entry point returning ALL_TESTS_PASSED on zero failures or the list of failures.
+(def main () -> (or str (list str))
+  (let* ((fails (->> nil
+                  (test-pem)
+                  (test-crypto)
+                  (test-rfc6125)
+                  (test-chains))))
+    (if (null fails) "ALL_TESTS_PASSED" (reverse fails))))

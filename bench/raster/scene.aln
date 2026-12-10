@@ -1,0 +1,155 @@
+;;; bench/raster/scene.aln -- Deterministic 1024x1024 500-cubic-Bezier anti-aliased vector scene & SVG-to-PNG benchmark arm
+;;; Renders 500 closed cubic Bezier shapes (4 cubics each = 2,000 cubics) with linear/radial gradients,
+;;; anti-aliased strokes, and Porter-Duff alpha compositing onto a 1024x1024 RGBA canvas, verifying
+;;; deterministic RGBA SHA-256. Also provides svg-png to render docs/assets/bench-steady-state.svg to PNG.
+
+(import result :as res)
+(import raster_math :as m)
+(import raster_path :as rp)
+(import raster_stroke :as rs)
+(import raster_scan :as sc)
+(import raster :as r)
+(import svg :as svg)
+(import ttf :as ttf)
+
+;; Deterministic LCG step (matches C/Go/Node/Python arms identically).
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Uniform f64 in [0.0, 1.0) from 31-bit LCG state.
+(def- lcg-f64 ((st i64)) -> f64
+  (f64/ (f64 st) 2147483648.0))
+
+;; Builds one closed 4-cubic-Bezier star/blob shape centered at (cx, cy) with radius rad and rotation ang.
+(def- make-blob-path ((cx f64) (cy f64) (rad f64) (ang f64)) -> rp/Path
+  (let* ((a0 ang)
+         (a1 (f64+ ang 1.5707963267948966))
+         (a2 (f64+ ang 3.141592653589793))
+         (a3 (f64+ ang 4.71238898038469))
+         (r-in (f64* rad 0.55))
+         (r-ct (f64* rad 1.15))
+         (x0 (f64+ cx (f64* rad (m/f64-cos a0)))) (y0 (f64+ cy (f64* rad (m/f64-sin a0))))
+         (x1 (f64+ cx (f64* r-in (m/f64-cos a1)))) (y1 (f64+ cy (f64* r-in (m/f64-sin a1))))
+         (x2 (f64+ cx (f64* rad (m/f64-cos a2)))) (y2 (f64+ cy (f64* rad (m/f64-sin a2))))
+         (x3 (f64+ cx (f64* r-in (m/f64-cos a3)))) (y3 (f64+ cy (f64* r-in (m/f64-sin a3))))
+         (c0x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a0 0.5))))) (c0y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a0 0.5)))))
+         (c1x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a1 -0.5))))) (c1y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a1 -0.5)))))
+         (c2x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a1 0.5))))) (c2y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a1 0.5)))))
+         (c3x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a2 -0.5))))) (c3y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a2 -0.5)))))
+         (c4x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a2 0.5))))) (c4y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a2 0.5)))))
+         (c5x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a3 -0.5))))) (c5y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a3 -0.5)))))
+         (c6x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a3 0.5))))) (c6y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a3 0.5)))))
+         (c7x (f64+ cx (f64* r-ct (m/f64-cos (f64+ a0 -0.5))))) (c7y (f64+ cy (f64* r-ct (m/f64-sin (f64+ a0 -0.5)))))
+         (p (rp/path-move-to (rp/path-empty) x0 y0))
+         (p (rp/path-cubic-to p c0x c0y c1x c1y x1 y1))
+         (p (rp/path-cubic-to p c2x c2y c3x c3y x2 y2))
+         (p (rp/path-cubic-to p c4x c4y c5x c5y x3 y3))
+         (p (rp/path-cubic-to p c6x c6y c7x c7y x0 y0)))
+    (rp/path-close p)))
+
+;; Renders shape i of 500 directly onto affine packed RGBA !i32-vec px (alternating solid, linear gradient, radial gradient + strokes).
+(def- render-shapes-loop ((i i64) (n i64) (st i64) (px !i32-vec) (clip sc/ClipRect)
+                          (lim rp/RasterLimits)) -> !i32-vec
+  (if (fx>= i n)
+    px
+    (let* ((s1 (lcg-next st))
+           (s2 (lcg-next s1))
+           (s3 (lcg-next s2))
+           (s4 (lcg-next s3))
+           (s5 (lcg-next s4))
+           (s6 (lcg-next s5))
+           (s7 (lcg-next s6))
+           (cx (f64+ 64.0 (f64* (lcg-f64 s1) 896.0)))
+           (cy (f64+ 64.0 (f64* (lcg-f64 s2) 896.0)))
+           (rad (f64+ 24.0 (f64* (lcg-f64 s3) 76.0)))
+           (ang (f64* (lcg-f64 s4) 6.283185307179586))
+           (cr (fxmod s5 256))
+           (cg (fxmod s6 256))
+           (cb (fxmod s7 256))
+           (ca (fx+ 110 (fxmod (fxshr s7 8) 130)))
+           (p (make-blob-path cx cy rad ang))
+           (kind (fxmod i 3))
+           (paint (cond
+                    ((fx= kind 0) (sc/paint-solid (sc/rgba cr cg cb ca)))
+                    ((fx= kind 1)
+                     (sc/paint-linear (f64- cx rad) (f64- cy rad) (f64+ cx rad) (f64+ cy rad)
+                       (list (sc/grad-stop 0.0 (sc/rgba cr cg cb ca))
+                             (sc/grad-stop 1.0 (sc/rgba (fx- 255 cr) (fx- 255 cg) (fx- 255 cb) ca)))
+                       'pad))
+                    (t
+                     (sc/paint-radial cx cy rad cx cy
+                       (list (sc/grad-stop 0.0 (sc/rgba 255 255 255 ca))
+                             (sc/grad-stop 1.0 (sc/rgba cr cg cb ca)))
+                       'pad))))
+           ((px !i32-vec)
+            (match (rp/path-flatten-edges p 0.15 lim)
+              ((res/Err _) px)
+              ((res/Ok ed) (sc/px32-fill-edges px 1024 1024 clip ed 'nonzero paint))))
+           ((px !i32-vec)
+            (if (fx= (fxmod i 2) 0)
+              (let ((ss (rs/stroke-style 2.0 'round 'round 4.0 nil 0.0)))
+                (match (rs/stroke-path-edges p ss lim)
+                  ((res/Err _) px)
+                  ((res/Ok sed)
+                   (sc/px32-fill-edges px 1024 1024 clip sed 'nonzero
+                                       (sc/paint-solid (sc/rgba 15 23 42 180))))))
+              px)))
+      (render-shapes-loop (fx+ i 1) n s7 px clip lim))))
+
+;; Lowercase hex digit byte for nibble 0..15.
+(def- hex-ch ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Formats raw SHA-256 bytes as 64-char hex string.
+(def- digest-hex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4)))))
+      (digest-hex s (fx+ i 1) n (strbuf-push-byte! s1 (hex-ch (fxand b 15)))))))
+
+;; Copies u8-vec to str in 4-byte packed u32 writes for fast SHA-256 checksum computation.
+(def- u8vec-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((w (fxor (fxor (u8-vec-ref v i) (fxshl (u8-vec-ref v (fx+ i 1)) 8))
+                   (fxor (fxshl (u8-vec-ref v (fx+ i 2)) 16) (fxshl (u8-vec-ref v (fx+ i 3)) 24)))))
+      (u8vec-to-str v (fx+ i 4) n (strbuf-push-u32! sb w)))))
+
+;; Computes SHA-256 hex digest of an RGBA u8-vec.
+(def- sha256-u8vec ((v u8-vec)) -> str
+  (let* ((n (u8-vec-len v))
+         (raw (u8vec-to-str v 0 n (strbuf-new n)))
+         (dig (sha256 raw)))
+    (digest-hex dig 0 (len dig) (strbuf-new 64))))
+
+;; Renders the 1024x1024 500-shape cubic Bezier scene and prints inner kernel time + pixel SHA-256.
+(def main () -> i64 !io
+  (let* ((lim (rp/raster-default-limits))
+         (clip (sc/clip-full 1024 1024))
+         (t0 (sys-time-ns))
+         ((px !i32-vec) (sc/px32-make 1024 1024 (sc/rgb 248 250 252)))
+         ((px !i32-vec) (render-shapes-loop 0 500 42 px clip lim))
+         (raw (sc/px32-to-rgba-str px))
+         (t1 (sys-time-ns))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (dig (sha256 raw))
+         (h (digest-hex dig 0 (len dig) (strbuf-new 64))))
+    (print (cat "SCENE_OK ms=" (cat (f64->str ms) (cat " sha256=" h))))
+    0))
+
+;; Renders docs/assets/bench-steady-state.svg (with optional TTF font path) to PNG and reports time, size, and SHA-256.
+(def svg-png ((svg-path str) (ttf-path str)) -> i64 (!io !fs-ro)
+  (let* ((svg-bytes (read-file svg-path))
+         (font (if (fx> (len ttf-path) 0)
+                 (match (ttf/ttf-parse (read-file ttf-path)) ((res/Ok f) f) ((res/Err e) (error e)))
+                 nil))
+         (t0 (sys-time-ns))
+         (png-bytes (match (svg/svg-render-to-png-opts svg-bytes 0 0 (svg/svg-default-limits) font)
+                      ((res/Ok b) b)
+                      ((res/Err e) (error e))))
+         (t1 (sys-time-ns))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (dig (sha256 png-bytes))
+         (h (digest-hex dig 0 (len dig) (strbuf-new 64))))
+    (print (cat "SVGPNG_OK ms=" (cat (f64->str ms) (cat " bytes=" (cat (str (len png-bytes)) (cat " sha256=" h))))))
+    0))

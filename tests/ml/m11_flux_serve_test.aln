@@ -1,0 +1,382 @@
+;;; tests/ml/m11_flux_serve_test.aln -- Wave 5: FLUX.1 MMDiT + AutoencoderKL decoder (rt_cuda_flux.h, ml.flux_serve)
+;;;
+;;; Run on a CUDA host (PYTHON3 = a Python with PyTorch enables the parity sections):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_flux_serve_test.aln --run main -- [--require-gpu]
+;;;       [--ckpt-dir DIR --cond COND.safetensors [--ref PT_DUMP.safetensors] [--png OUT.png]]
+;;; Tests:
+;;;   1. Kernel checks: implicit-GEMM conv (3x3 delta + 1x1 identity, exact), FX_GEMM vs XFORM_GEMM (cuBLAS),
+;;;      LayerNorm-modulate statistics, Euler step, GroupNorm statistics, PNG writer
+;;;   2. Synthetic FLUX-architecture checkpoint (bench/ml/bench_flux_pt.py synth): per-step MMDiT velocity, latent,
+;;;      decoded image and RGB parity vs PyTorch (TF32 off), BF16
+;;;   3. CUDA Graph replay of the whole image == eager (bit-identical RGB and decoder output)
+;;;   4. W4A16 mode on the synthetic checkpoint: finite output close to BF16
+;;;   5. Optional live FLUX.1-schnell checkpoint (--ckpt-dir) smoke at 512x512 (+ parity vs a PyTorch dump with --ref)
+;;;   6. Zero leaked handles, graphs and safetensors mappings
+;;; Prints M11_FLUX_SERVE_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.flux_serve :as fx)
+
+;; Unwraps an (ok . v) pair or raises with a clear label.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints a PASS marker.
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Joins command tokens with spaces.
+(def jn (xs)
+  (string-join (jn-go xs nil) " "))
+
+;; Converts list elements to strings.
+(def jn-go (xs acc)
+  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Issues one runtime verb.
+(def call! (sess xs) (!io !net !try)
+  (l3/l3-call! sess (jn xs)))
+
+;; True when string list xs contains x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Returns the argument following flag in xs, or nil.
+(def flag-val (xs flag)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag))))
+
+;; Reads an integer INFO field from the daemon.
+(def info-int (sess key) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+    (if (null v) -1 (s/parse-int-strict v))))
+
+;; Integer-scaled metric (key_e9 / 1e9 or psnr255_e6 / 1e6) from an FX_COMPARE map.
+(def metric (m key)
+  (let* ((e6 (equal key "psnr255")) (v (s/parse-int-strict (map-get-or m (cat key (if e6 "_e6" "_e9")) "0"))))
+    (f64/ (f64 (if (null v) 0 v)) (if e6 1000000.0 1000000000.0))))
+
+;; One-line summary of a parity map.
+(def pline (m)
+  (cat "rel_l2=" (map-get-or m "rel_l2" "?") " cos=" (map-get-or m "cos" "?") " mean_abs=" (map-get-or m "mean_abs" "?")
+       " max_abs=" (map-get-or m "max_abs" "?")))
+
+;; Downloads a bf16 slot as an f32-vec.
+(def dl (sess h) (!io !fs-ro !net !try)
+  (must "download" (rt/rt-download-bf16 sess h)))
+
+;; Uploads a list of f64 values as bf16.
+(def up-bf16 (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload bf16" (rt/rt-upload-bf16 sess (fill-f32 xs v 0)))))
+
+;; Populates a mutable f32-vec from a list.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; n copies of v.
+(def rep-f (v n acc)
+  (if (fx<= n 0) acc (rep-f v (fx- n 1) (cons v acc))))
+
+;; New zero-filled u8 device slot of n elements.
+(def zeros-u8 (sess n) (!io !net !try)
+  (s/parse-int-strict (s/trim (call! sess (list "FILL" "u8" n 0)))))
+
+;; Absolute value.
+(def fabs (x) (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Sum and sum of squares of v[i0, i0+n).
+(def sums (v i n s q)
+  (if (fx>= i n) (list s q)
+      (let ((x (f32-vec-ref v i))) (sums v (fx+ i 1) n (f64+ s x) (f64+ q (f64* x x))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Kernel checks
+;; ---------------------------------------------------------------------------
+
+;; Host f64 reference of one 3x3 conv output (pixel y, x, channel o) from plain input xv [H*W, C] and
+;; reordered weights wv [Cout, 9, C]: (acc + bias . |acc| + |bias|) (the device rounds twice to bf16).
+(def conv-ref (xv wv bv H W C y x o)
+  (let ((acc (conv-acc xv wv H W C y x o 0 0.0)) (bias (f32-vec-ref bv o)))
+    (cons (f64+ acc bias) (f64+ (fabs acc) (fabs bias)))))
+
+;; Accumulates taps t..8.
+(def conv-acc (xv wv H W C y x o tap acc)
+  (if (fx>= tap 9)
+    acc
+    (let* ((yy (fx+ y (fx- (fx/ tap 3) 1))) (xx (fx+ x (fx- (fxmod tap 3) 1))))
+      (conv-acc xv wv H W C y x o (fx+ tap 1)
+                (if (or (fx< yy 0) (fx>= yy H) (fx< xx 0) (fx>= xx W))
+                  acc
+                  (dot-c xv (fx* (fx+ (fx* yy W) xx) C) wv (fx* (fx+ (fx* o 9) tap) C) C 0 acc))))))
+
+;; acc + sum_c xv[xo + c] * wv[wo + c].
+(def dot-c (xv xo wv wo nc ci acc)
+  (if (fx>= ci nc) acc (dot-c xv xo wv wo nc (fx+ ci 1) (f64+ acc (f64* (f32-vec-ref xv (fx+ xo ci)) (f32-vec-ref wv (fx+ wo ci)))))))
+
+;; Max |out - ref| / max(|acc| + |bias|, 1/64) over pixels p..P-1 and every channel.
+(def conv-err (yv xv wv bv H W C Co p best)
+  (if (fx>= p (fx* H W))
+    best
+    (conv-err yv xv wv bv H W C Co (fx+ p 1) (conv-err-o yv xv wv bv H W C Co (fx/ p W) (fxmod p W) 0 best))))
+
+;; Inner channel loop of conv-err.
+(def conv-err-o (yv xv wv bv H W C Co y x o best)
+  (if (fx>= o Co)
+    best
+    (let* ((rr (conv-ref xv wv bv H W C y x o))
+           (d (f64/ (fabs (f64- (f32-vec-ref yv (fx+ (fx* (fx+ (fx* y W) x) Co) o)) (car rr)))
+                    (if (f64> (cdr rr) 0.015625) (cdr rr) 0.015625))))
+      (conv-err-o yv xv wv bv H W C Co y x (fx+ o 1) (if (f64> d best) d best)))))
+
+;; Random 3x3 implicit-GEMM conv (Cin 32 -> Cout 64, 12x20) vs host f64 reference; 1x1 identity is exact.
+(def test-conv! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (H 12) (W 20) (C 32) (Co 64) (P (fx* H W)) (pad (fx* (fx+ (fx* (fx+ H 2) (fx+ W 2)) 8) C))
+         (x (l3/l3-alloc! sess "bf16" (fx* P C))) (xn (l3/l3-alloc! sess "bf16" (fx* P C)))
+         (xp (l3/l3-alloc! sess "bf16" pad))
+         (g (up-bf16 sess (rep-f 1.0 C nil))) (z (up-bf16 sess (rep-f 0.0 C nil)))
+         (wr (l3/l3-alloc! sess "bf16" (fx* (fx* Co 9) C))) (w9 (l3/l3-alloc! sess "bf16" (fx* (fx* Co 9) C)))
+         (b (l3/l3-alloc! sess "bf16" Co)) (y (l3/l3-alloc! sess "bf16" (fx* P Co))))
+    (call! sess (list "L3_RANDN" x 11 0 0.5 2.0))
+    (call! sess (list "L3_RANDN" wr 12 0 0.0 0.2))
+    (call! sess (list "L3_RANDN" b 13 0 0.0 0.5))
+    (call! sess (list "FX_GN" x xn g z P W C 0 0 0.000001))
+    (call! sess (list "XFORM_ZERO" xp pad))
+    (call! sess (list "FX_GN" x xp g z P W C 1 0 0.000001))
+    (call! sess (list "FX_WREORDER" wr w9 Co C 9 C))
+    (call! sess (list "FX_CONV" xp w9 b 0 y H W C Co 9))
+    (let* ((err (conv-err (dl sess y) (dl sess xn) (dl sess w9) (dl sess b) H W C Co 0 0.0))
+           (gs (sums (dl sess xn) 0 (fx* P C) 0.0 0.0))
+           (mean (f64/ (nth 0 gs) (f64 (fx* P C))))
+           (var (f64- (f64/ (nth 1 gs) (f64 (fx* P C))) (f64* mean mean))))
+      (must "pop" (rt/rt-epoch-pop sess nil))
+      (check! (cat "GroupNorm(32): normalized output mean=" (str mean) " var=" (str var))
+              (and (f64< (fabs mean) 0.01) (f64< (fabs (f64- var 1.0)) 0.02)))
+      (check! (cat "conv: random 3x3 implicit GEMM (padded input, 9 taps) vs host f64 reference (max rel err "
+                   (str err) " <= 2 bf16 roundings)")
+              (f64< err 0.0079)))))
+
+;; FX_GEMM (strided cuBLASLt plans, both B layouts) vs XFORM_GEMM (cuBLAS).
+(def test-gemm! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (M 200) (N 136) (K 96)
+         (a (l3/l3-alloc! sess "bf16" (fx* M K))) (w (l3/l3-alloc! sess "bf16" (fx* N K)))
+         (c1 (l3/l3-alloc! sess "bf16" (fx* M N))) (c2 (l3/l3-alloc! sess "bf16" (fx* M N)))
+         (c3 (l3/l3-alloc! sess "bf16" (fx* M (fx+ N 8)))))
+    (call! sess (list "L3_RANDN" a 21 0 0.0 1.0))
+    (call! sess (list "L3_RANDN" w 22 0 0.0 0.1))
+    (call! sess (list "FX_GEMM" "none" a K w K 0 c1 N M N K 1))
+    (call! sess (list "XFORM_GEMM" a w c2 1 M N K 0 1 K K N 0 0 0 1.0 0.0))
+    (call! sess (list "FX_GEMM" "none" a K w K 0 (cat (str c3) "+8") (fx+ N 8) M N K 1))
+    (let* ((m1 (fx/fx-compare! sess (str c1) (str c2) (fx* M N))))
+      (must "pop" (rt/rt-epoch-pop sess nil))
+      (check! (cat "FX_GEMM (cuBLASLt, strided C) vs XFORM_GEMM (cuBLAS): " (pline m1))
+              (f64< (metric m1 "rel_l2") 0.004)))))
+
+;; LayerNorm-modulate with zero shift/scale is bf16(LN(x)); gated residual and Euler step are exact on known values.
+(def test-ln-euler! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (nr 16) (dd 256)
+         (x (l3/l3-alloc! sess "bf16" (fx* nr dd))) (o (l3/l3-alloc! sess "bf16" (fx* nr dd)))
+         (zs (up-bf16 sess (rep-f 0.0 dd nil)))
+         (lat (up-bf16 sess (rep-f 1.0 64 nil))) (v (up-bf16 sess (rep-f 2.0 64 nil)))
+         (rgb (must "rgb" (rt/rt-fill sess 'u8 (fx* (fx* 4 6) 3) 0)))
+         (png (cat dir "/fx_test.png")))
+    (call! sess (list "L3_RANDN" x 31 0 3.0 2.0))
+    (call! sess (list "FX_LN_MOD" x dd 0 0 0 zs zs o dd nr dd 0.000001))
+    (call! sess (list "FX_EULER" lat v 64 1.0 0.75))
+    (call! sess (list "FX_SAVE_PNG" rgb 4 6 png))
+    (let* ((ov (dl sess o)) (r0 (sums ov 0 dd 0.0 0.0)) (lv (dl sess lat))
+           (bytes (read-file png)))
+      (must "pop" (rt/rt-epoch-pop sess nil))
+      (check! (cat "LN_MOD: row mean " (str (f64/ (nth 0 r0) (f64 dd))) ", mean square " (str (f64/ (nth 1 r0) (f64 dd))))
+              (and (f64< (fabs (f64/ (nth 0 r0) (f64 dd))) 0.01) (f64< (fabs (f64- (f64/ (nth 1 r0) (f64 dd)) 1.0)) 0.02)))
+      (check! "Euler: lat = 1 + (0.75 - 1) * 2 = 0.5 exactly" (f64= (f32-vec-ref lv 63) 0.5))
+      (check! (cat "PNG: 4x6 RGB written (" (str (len bytes)) " bytes, \\x89PNG signature)")
+              (and (fx= (byte bytes 1) 80) (fx= (byte bytes 2) 78) (fx= (len bytes) 144))))))
+;; ---------------------------------------------------------------------------
+;; 2-4. Synthetic FLUX-architecture checkpoint: PyTorch parity, CUDA Graph == eager, W4A16
+;; ---------------------------------------------------------------------------
+
+;; Loads a reference tensor as a new slot.
+(def ref! (sess fid name dt) (!io !net !try)
+  (must (cat "ref " name) (st/st-load! sess fid name dt)))
+
+;; Runs steps k..3 one at a time, checking the MMDiT velocity and latents against the PyTorch dump. teacher: every
+;; step starts from the reference latents of the previous step (isolates per-step error from trajectory drift).
+(def step-parity! (sess e fid k vthr teacher) (!io !fs-ro !net !try)
+  (if (fx>= k (fx/fx-steps))
+    t
+    (let* ((n (fx* (fx/fxengine-nimg e) 64))
+           (_t (if (and teacher (fx> k 0))
+                 (must "teacher latents" (st/st-load-into! sess fid (cat "lat" (str (fx- k 1))) (fx/fxengine-buf e "LAT") 0))
+                 nil))
+           (_s (fx/fx-run-step! sess e k))
+           (rv (ref! sess fid (cat "v" (str k)) "bf16"))
+           (rl (ref! sess fid (cat "lat" (str k)) "bf16"))
+           (mv (fx/fx-compare-buf! sess e "VEL" rv n))
+           (ml (fx/fx-compare-buf! sess e "LAT" rl n)))
+      (call! sess (list "FREE" rv))
+      (call! sess (list "FREE" rl))
+      (check! (cat "step " (str k) (if teacher " (teacher-forced)" "") " MMDiT velocity vs PyTorch: " (pline mv)
+                   " | latents rel_l2=" (map-get-or ml "rel_l2" "?"))
+              (and (f64< (metric mv "rel_l2") vthr) (f64> (metric mv "cos") (f64- 1.0 (f64* vthr vthr)))))
+      (step-parity! sess e fid (fx+ k 1) vthr teacher))))
+
+;; Per-step parity, then decoded image / RGB parity vs the PyTorch dump (teacher: the VAE decodes the reference
+;; final latents, isolating the decoder): (img-map . rgb-map).
+(def image-parity! (sess e ref-path label vthr pthr teacher) (!io !fs-ro !net !try)
+  (let* ((fid (car (must "open ref" (st/st-open! sess ref-path))))
+         (sz (fx/fxengine-size e)) (n (fx* (fx* sz sz) 3))
+         (_p (fx/fx-run-prep! sess e))
+         (_k (step-parity! sess e fid 0 vthr teacher))
+         (_l (if teacher (must "final latents" (st/st-load-into! sess fid "lat3" (fx/fxengine-buf e "LAT") 0)) nil))
+         (_v (fx/fx-run-vae! sess e))
+         (ri (ref! sess fid "image" "f32"))
+         (rr (ref! sess fid "rgb8" "raw"))
+         (mi (fx/fx-compare-buf! sess e "IMG" ri n))
+         (mr (fx/fx-compare-buf! sess e "RGB" rr n)))
+    (call! sess (list "FREE" ri))
+    (call! sess (list "FREE" rr))
+    (must "close ref" (st/st-close! sess fid))
+    (check! (cat label (if teacher " VAE decode of the reference latents" " decoded image") " vs PyTorch: " (pline mi)
+                 " | RGB PSNR=" (map-get-or mr "psnr255" "?") " dB mean_abs/255=" (str (f64/ (metric mr "mean_abs") 255.0)))
+            (and (f64> (metric mr "psnr255") pthr) (f64> (metric mi "cos") 0.999)))
+    (cons mi mr)))
+
+;; Free-running image (z0 -> 4 steps -> decode) vs the PyTorch image: RGB PSNR above pthr.
+(def free-parity! (sess e ref-path label pthr) (!io !fs-ro !net !try)
+  (let* ((fid (car (must "open ref" (st/st-open! sess ref-path))))
+         (sz (fx/fxengine-size e)) (n (fx* (fx* sz sz) 3))
+         (_r (fx/fx-run-eager! sess e))
+         (rr (ref! sess fid "rgb8" "raw"))
+         (mr (fx/fx-compare-buf! sess e "RGB" rr n)))
+    (call! sess (list "FREE" rr))
+    (must "close ref" (st/st-close! sess fid))
+    (check! (cat label " free-running image vs PyTorch: RGB PSNR=" (map-get-or mr "psnr255" "?") " dB mean_abs/255="
+                 (str (f64/ (metric mr "mean_abs") 255.0)) " (PyTorch flash vs efficient SDPA alone: ~20 dB)")
+            (f64> (metric mr "psnr255") pthr))))
+
+;; Captures the whole image as one CUDA Graph and checks a replay is bit-identical to the eager image.
+(def graph-vs-eager! (sess e label) (!io !net !try)
+  (let* ((sz (fx/fxengine-size e)) (n (fx* (fx* sz sz) 3))
+         (keep-rgb (l3/l3-alloc! sess "u8" n)) (keep-img (l3/l3-alloc! sess "f32" n))
+         (_c1 (call! sess (list "COPY_INTO" (fx/fxengine-buf e "RGB") keep-rgb)))
+         (_c2 (call! sess (list "COPY_INTO" (fx/fxengine-buf e "IMG") keep-img)))
+         (eg (must "capture" (fx/fx-capture! sess e)))
+         (_z (call! sess (list "XFORM_ZERO" (fx/fxengine-buf eg "IMG") n)))
+         (ns (fx/fx-replay! sess eg))
+         (mr (fx/fx-compare-buf! sess eg "RGB" keep-rgb n))
+         (mi (fx/fx-compare-buf! sess eg "IMG" keep-img n)))
+    (call! sess (list "FREE" keep-rgb))
+    (call! sess (list "FREE" keep-img))
+    (check! (cat label " CUDA Graph replay (" (str (f64/ (f64 ns) 1000000.0)) " ms) == eager: RGB max_abs="
+                 (map-get-or mr "max_abs" "?") " image max_abs=" (map-get-or mi "max_abs" "?"))
+            (and (f64= (metric mr "max_abs") 0.0) (f64= (metric mi "max_abs") 0.0)))
+    eg))
+
+;; Generates the synthetic checkpoint with PyTorch and runs the BF16 parity, graph and W4A16 checks.
+(def test-synthetic! (sess dir) (!io !fs !fs-ro !net !exec !try)
+  (let ((py (sh/getenv "PYTHON3")))
+    (if (or (not (stringp py)) (fx= (len py) 0))
+      (print "[SKIP] synthetic FLUX parity: PYTHON3 not set")
+      (let ((res (sh/exec-cmd (list py "-B" "bench/ml/bench_flux_pt.py" "synth" "--out" dir) "")))
+        (if (not (fx= (at res 0) 0))
+          (print (cat "[SKIP] synthetic FLUX parity: PyTorch reference failed: " (at res 2)))
+          (let* ((c (fx/fx-config-tiny))
+                 (tp (cat dir "/transformer.safetensors")) (vp (cat dir "/vae.safetensors")) (rp (cat dir "/ref.safetensors"))
+                 (md (must "load tiny" (fx/fx-load! sess c tp vp 'bf16)))
+                 (e (must "engine tiny" (fx/fx-engine-new! sess md 128))))
+            (fx/fx-set-cond! sess e rp)
+            (image-parity! sess e rp "tiny BF16" 0.02 30.0 nil)
+            (let ((eg (graph-vs-eager! sess e "tiny BF16")))
+              (fx/fx-engine-free! sess eg))
+            (fx/fx-model-free! sess md)
+            (test-synthetic-w4! sess c tp vp rp)))))))
+
+;; W4A16 tiny model: finite image close to the BF16 PyTorch reference.
+(def test-synthetic-w4! (sess c tp vp rp) (!io !fs !fs-ro !net !try)
+  (let* ((md (must "load tiny w4" (fx/fx-load! sess c tp vp 'w4)))
+         (e (must "engine tiny w4" (fx/fx-engine-new! sess md 128)))
+         (sz 128) (n (fx* (fx* sz sz) 3))
+         (_c (fx/fx-set-cond! sess e rp))
+         (_r (fx/fx-run-eager! sess e))
+         (fid (car (must "open ref" (st/st-open! sess rp))))
+         (ri (ref! sess fid "image" "f32"))
+         (mi (fx/fx-compare-buf! sess e "IMG" ri n)))
+    (call! sess (list "FREE" ri))
+    (must "close" (st/st-close! sess fid))
+    (fx/fx-engine-free! sess e)
+    (fx/fx-model-free! sess md)
+    (check! (cat "tiny W4A16 (group-128 INT4 weights) decoded image vs BF16 PyTorch: " (pline mi))
+            (and (f64> (metric mi "cos") 0.9) (f64< (metric mi "rel_l2") 0.5)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Live FLUX.1-schnell checkpoint smoke (--ckpt-dir)
+;; ---------------------------------------------------------------------------
+
+;; Loads the real checkpoint, renders one 512x512 image through the CUDA Graph (+ parity with --ref).
+(def test-live! (sess dir cond ref png) (!io !fs !fs-ro !net !try)
+  (let* ((md (must "live load" (fx/fx-load! sess (fx/fx-config-schnell) (cat dir "/transformer") (cat dir "/vae") 'bf16)))
+         (e (must "live engine" (fx/fx-engine-new! sess md 512)))
+         (_c (fx/fx-set-cond! sess e cond))
+         (pm (if (null ref) nil (image-parity! sess e ref "live 512x512 BF16" 0.12 35.0 t)))
+         (pf (if (null ref) nil (free-parity! sess e ref "live 512x512 BF16" 15.0)))
+         (eg (must "live capture" (fx/fx-capture! sess e)))
+         (ns (fx/fx-replay! sess eg))
+         (zero (zeros-u8 sess (fx* (fx* 512 512) 3)))
+         (mz (fx/fx-compare-buf! sess eg "RGB" zero (fx* (fx* 512 512) 3)))
+         (mean (metric mz "mean_abs")))
+    (if (null png) nil (fx/fx-save-png! sess eg png))
+    (print (cat "  [LIVE] load_ms=" (str (fx/fxmodel-load-ms md)) " weight_GiB="
+                (str (f64/ (f64 (fx/fxmodel-weight-bytes md)) 1073741824.0)) " image_ms=" (str (f64/ (f64 ns) 1000000.0))
+                " mean_rgb=" (str mean)))
+    (call! sess (list "FREE" zero))
+    (fx/fx-engine-free! sess eg)
+    (fx/fx-model-free! sess md)
+    (check! "live FLUX.1-schnell 512x512: 4-step denoise + VAE decode via one CUDA Graph, non-degenerate RGB"
+            (and (f64> mean 10.0) (f64< mean 245.0)))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs all FLUX serving tests and checks for zero leaked handles/graphs/files.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (ckpt-dir (flag-val args "--ckpt-dir"))
+         (dir (cat "/tmp/m11_flux_" (str (fxand (sys-time-ns) 1073741823))))
+         (_d (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" dir) "")))
+    (let ((g (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
+      (if (eq (car g) 'err)
+        (if require-gpu
+          (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr g))))
+          (print "[SKIP] m11_flux_serve CUDA sections: no CUDA device"))
+        (let ((sess (cdr g)))
+          (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+          (call! sess (list "FX_PREPARE"))
+          (test-conv! sess)
+          (test-gemm! sess)
+          (test-ln-euler! sess dir)
+          (test-synthetic! sess dir)
+          (if (null ckpt-dir) nil
+              (test-live! sess ckpt-dir (flag-val args "--cond") (flag-val args "--ref") (flag-val args "--png")))
+          (let ((st1 (must "stat" (st/st-stat! sess))))
+            (check! "leaks: zero open safetensors mappings and writers"
+                    (and (equal (map-get-or st1 "open_files" "?") "0")
+                         (equal (map-get-or st1 "open_writers" "?") "0")))
+            (check! "leaks: zero live runtime handles and CUDA graphs"
+                    (and (fx= (info-int sess "active_handles") 0)
+                         (fx= (info-int sess "live_graphs") 0))))
+          (rt/rt-stop sess))))
+    (sh/exec-in-dir "/" nil (list "/bin/rm" "-rf" dir) "")
+    (print "M11_FLUX_SERVE_PASSED")))

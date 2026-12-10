@@ -1,0 +1,454 @@
+;;; Route audit and pure compression decision, with encoding kept out of the decision path.
+(module web.compress_core
+  (export CompressPolicy CompressNever CompressPublic CompressExplicitOptInNoSecrets
+    CompressRoute make-compressroute CompressRouteSet compress-routes-validate compress-routes-revalidate
+    compress-route-policy compress-head-certified-p
+    EtagMode EtagWeaken EtagVariantHash CompressCfg make-compresscfg compress-cfg-default compress-cfg-validate
+    CompressPlan compressplan-etag-mode SkipReason SkipPolicy SkipFloor SkipPrivate SkipHtml SkipMethodOrRange
+    SkipEncoded SkipMime SkipSizeOrBody SkipIdentityChosen SkipNotSmaller CompressDecision CompressApply CompressSkip
+    COMPRESS-SECRET-MARKERS compress-floor-blocked-p compress-sensitive-p compress-secret-signal-p
+    compressible-mime-p html-repr-p route-inventory compress-decide compress-encode)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.mw :as mw)
+  (import web.router :as wr)
+  (import web.http_cond :as hc)
+  (import deflate :as df)
+  (import crypto :as crypto)
+
+  ;; Classify only audited responses; an explicit nonpublic opt-in cannot compress HTML.
+  (data CompressPolicy (CompressNever) (CompressPublic (reason str)) (CompressExplicitOptInNoSecrets (reason str)))
+  ;; Bind an entire prefix to a policy and an explicit method-qualified audit.
+  (struct CompressRoute (prefix str) (policy CompressPolicy) (audited (list hc/RouteKey)))
+  ;; Construct only after validating inventory coverage and HEAD certifications.
+  (struct CompressRouteSet (routes (list CompressRoute)) (certified (list hc/RouteKey)))
+  ;; Choose semantic equivalence or exact bytes for eligible validators.
+  (data EtagMode (EtagWeaken) (EtagVariantHash))
+  ;; Public configuration is checked before constructing the opaque plan.
+  (struct CompressCfg (level i64) (min-bytes i64) (max-input-bytes i64) (codings (list hc/Coding))
+    (etag-mode EtagMode) (extra-skip-mimes (list str)))
+  ;; The encoder and selector share only validated limits and supported codings.
+  (struct CompressPlan (level i64) (min-bytes i64) (max-input-bytes i64) (codings (list hc/Coding))
+    (etag-mode EtagMode) (skip-mimes (list str)))
+  ;; Diagnose the first skip without invoking the encoder.
+  (data SkipReason (SkipPolicy) (SkipFloor) (SkipPrivate) (SkipHtml) (SkipMethodOrRange) (SkipEncoded)
+    (SkipMime) (SkipSizeOrBody) (SkipIdentityChosen) (SkipNotSmaller))
+  ;; Only eligible responses vary by Accept-Encoding, even if sent as identity.
+  (data CompressDecision (CompressApply (coding hc/Coding)) (CompressSkip (reason SkipReason) (eligible bool)))
+
+  ;; Compare route identity by method and exact declaration, not by path alone.
+  (def- key-in-p ((key hc/RouteKey) (xs (list hc/RouteKey))) -> bool
+    (and (not (null xs))
+      (or (and (equal (hc/routekey-method key) (hc/routekey-method (car xs)))
+               (equal (hc/routekey-pattern key) (hc/routekey-pattern (car xs))))
+          (key-in-p key (cdr xs)))))
+
+  ;; Include the method in errors so a distinct HEAD handler is auditable.
+  (def- key-name ((key hc/RouteKey)) -> str
+    (cat (hc/routekey-method key) " " (hc/routekey-pattern key)))
+
+  ;; Identify duplicate method-qualified inventory entries.
+  (def- duplicate-key ((xs (list hc/RouteKey))) -> (? str)
+    (cond
+      ((null xs) nil)
+      ((key-in-p (car xs) (cdr xs)) (key-name (car xs)))
+      (t (duplicate-key (cdr xs)))))
+
+  ;; Split route patterns as the router does, ignoring empty segments.
+  (def- segments ((s str) (p i64) (acc (list str))) -> (list str)
+    (if (fx>= p (len s)) (reverse acc)
+      (let* ((slash (bytes-find-byte s p 47)) (end (if (fx< slash 0) (len s) slash)))
+        (segments s (fx+ end 1) (if (fx= p end) acc (cons (sub s p end) acc))))))
+
+  ;; Conservatively check whether the pattern can produce a path under the prefix.
+  (def- overlaps-p ((prefix (list str)) (pat (list str))) -> bool
+    (or (null prefix)
+        (and (not (null pat))
+          (or (string-eq-at (car pat) 0 "*")
+              (and (or (string-eq-at (car pat) 0 ":") (equal (car pat) (car prefix)))
+                   (overlaps-p (cdr prefix) (cdr pat)))))))
+
+  ;; Find one inventory key that can enter the prefix without affirmative review.
+  (def- unaudited ((prefix (list str)) (audit (list hc/RouteKey)) (keys (list hc/RouteKey))) -> (? str)
+    (if (null keys) nil
+      (let ((k (car keys)))
+        (if (and (not (key-in-p k audit)) (overlaps-p prefix (segments (hc/routekey-pattern k) 0 nil)))
+          (cat "unaudited route: " (key-name k)) (unaudited prefix audit (cdr keys))))))
+
+  ;; Extract required audit text, with nil reserved for a no-compression binding.
+  (def- policy-reason ((p CompressPolicy)) -> (? str)
+    (match p ((CompressNever) nil) ((CompressPublic why) why) ((CompressExplicitOptInNoSecrets why) why)))
+
+  ;; Validate each prefix and all methods that could produce a response beneath it.
+  (def- audit-routes ((xs (list CompressRoute)) (keys (list hc/RouteKey)) (seen (map str bool))) -> (? str)
+    (if (null xs) nil
+      (let* ((r (car xs)) (p (compressroute-prefix r)) (why (policy-reason (compressroute-policy r)))
+             (audit (compressroute-audited r)))
+        (cond ((not (hc/path-prefix-valid-p p)) (cat "invalid compression prefix: " p))
+              ((has seen p) (cat "duplicate compression prefix: " p))
+              ((null why) (audit-routes (cdr xs) keys (put seen p t)))
+              ((or (equal (wt/trim-ows why) "") (fx> (len why) 200) (null audit)) (cat "missing or invalid compression audit: " p))
+              (t (let ((miss (unaudited (segments p 0 nil) audit keys)))
+                   (if (null miss) (audit-routes (cdr xs) keys (put seen p t)) miss)))))))
+
+  ;; A longer Never prefix shadows a classified overlap only if every matching path takes it.
+  (def- covers-overlap-p ((never (list str)) (classified (list str)) (pat (list str))) -> bool
+    (or (null never)
+      (let* ((wild (and (not (null pat)) (string-eq-at (car pat) 0 "*")))
+             (rest (if (or (null pat) wild) pat (cdr pat))))
+        (cond ((not (null classified))
+               (and (equal (car never) (car classified)) (covers-overlap-p (cdr never) (cdr classified) rest)))
+              ((or (null pat) wild (string-eq-at (car pat) 0 ":")) nil)
+              (t (and (equal (car never) (car pat)) (covers-overlap-p (cdr never) nil rest)))))))
+
+  ;; Check a classified overlap for a longer Never rule that fully shadows it.
+  (def- shadowed-p ((r CompressRoute) (pat (list str)) (xs (list CompressRoute))) -> bool
+    (and (not (null xs))
+      (let* ((other (car xs)) (p (compressroute-prefix r)) (q (compressroute-prefix other)))
+        (or (and (null (policy-reason (compressroute-policy other))) (fx> (len q) (len p))
+                 (covers-overlap-p (segments q 0 nil) (segments p 0 nil) pat))
+            (shadowed-p r pat (cdr xs))))))
+
+  ;; Any unshadowed affirmative overlap may change the GET tag when HEAD is empty.
+  (def- policy-overlap-p ((pat (list str)) (xs (list CompressRoute)) (rules (list CompressRoute))) -> bool
+    (and (not (null xs))
+      (let ((r (car xs)))
+        (or (and (not (null (policy-reason (compressroute-policy r))))
+                 (overlaps-p (segments (compressroute-prefix r) 0 nil) pat) (not (shadowed-p r pat rules)))
+            (policy-overlap-p pat (cdr xs) rules)))))
+
+  ;; Refuse certification without a cookie-free GET fallback and an unmodified tag policy.
+  (def- cert-error ((xs (list hc/RouteKey)) (inv (list hc/RouteKey)) (sessions (list hc/RouteKey))
+                    (routes (list CompressRoute))) -> (? str)
+    (if (null xs) nil
+      (let ((k (car xs)))
+        (if (or (not (equal (hc/routekey-method k) "GET")) (not (key-in-p k inv)) (key-in-p k sessions)
+                (key-in-p (hc/make-routekey "HEAD" (hc/routekey-pattern k)) inv)
+                (policy-overlap-p (segments (hc/routekey-pattern k) 0 nil) routes routes))
+          (cat "invalid HEAD certification: " (key-name k)) (cert-error (cdr xs) inv sessions routes)))))
+
+  ;; Seal only route sets whose prefix bindings and HEAD claims passed startup audit.
+  (def compress-routes-validate ((routes (list CompressRoute)) (inventory (list hc/RouteKey))
+                                (head-certified (list hc/RouteKey)) (session-routes (list hc/RouteKey)))
+    -> (res/Result CompressRouteSet str)
+    (let* ((dup (duplicate-key inventory)) (audit (if (null dup) (audit-routes routes inventory (map)) (cat "duplicate route: " dup)))
+           (err (if (null audit) (cert-error head-certified inventory session-routes routes) audit)))
+      (if (null err) (res/Ok (make-compressrouteset routes head-certified)) (res/Err err))))
+
+  ;; Check a startup plan against the actual stack, not the caller's original inventory or session list.
+  (def compress-routes-revalidate ((r CompressRouteSet) (inventory (list hc/RouteKey))
+                                    (sessions (list hc/RouteKey)) (has-filter bool)) -> (res/Result bool str)
+    (let ((cert (compressrouteset-certified r)))
+      (if (and has-filter (not (null cert)))
+        (res/Err (cat "response filter invalidates HEAD certification: " (key-name (car cert))))
+        (match (compress-routes-validate (compressrouteset-routes r) inventory cert sessions)
+          ((res/Ok _) (res/Ok t)) ((res/Err msg) (res/Err msg))))))
+
+  ;; Keep the longest segment-boundary match, independent of registration order.
+  (def- longest ((xs (list CompressRoute)) (path str) (best (? CompressRoute)) (n i64)) -> (? CompressRoute)
+    (if (null xs) best
+      (let* ((r (car xs)) (p (compressroute-prefix r)))
+        (if (and (fx> (len p) n) (hc/path-prefix-match-p p path))
+          (longest (cdr xs) path r (len p)) (longest (cdr xs) path best n)))))
+
+  ;; An unidentified route relies on the startup inventory; a known key must be audited.
+  (def compress-route-policy ((rs CompressRouteSet) (path str) (route (? hc/RouteKey))) -> CompressPolicy
+    (let ((r (longest (compressrouteset-routes rs) path nil 0)))
+      (if (or (null r) (and (not (null route)) (not (key-in-p route (compressroute-audited r)))))
+        (CompressNever) (compressroute-policy r))))
+
+  ;; Test certification for the actual matched route, never infer it from response metadata.
+  (def compress-head-certified-p ((rs CompressRouteSet) (route (? hc/RouteKey))) -> bool
+    (and (not (null route)) (key-in-p route (compressrouteset-certified rs))))
+
+  ;; Preserve method-qualified RouteSpec keys in declaration order.
+  (def- inventory-loop ((rs (list wr/RouteSpec)) (acc (list hc/RouteKey))) -> (list hc/RouteKey)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (inventory-loop (cdr rs) (cons (hc/make-routekey (wr/routespec-method r) (wr/routespec-pattern r)) acc)))))
+
+  ;; Include the conventional static mount when the stack serves it.
+  (def route-inventory ((routes (list wr/RouteSpec)) (static-mounted bool)) -> (list hc/RouteKey)
+    (let ((keys (inventory-loop routes nil)))
+      (if static-mounted (append keys (list (hc/make-routekey "GET" "/static/*"))) keys)))
+
+  ;; Default to a small bounded gzip policy, with semantic equivalence across codings.
+  (def compress-cfg-default () -> CompressCfg
+    (make-compresscfg 1 1024 262144 (list (hc/CodingGzip)) (EtagWeaken) nil))
+
+  ;; Validate the dynamic encoder subset, including duplicate canonical codings.
+  (def- codings-ok-p ((xs (list hc/Coding)) (seen (list str))) -> bool
+    (or (null xs)
+        (let ((s (hc/coding-token (car xs))))
+          (and (or (equal s "gzip") (equal s "deflate")) (null (member s seen))
+               (codings-ok-p (cdr xs) (cons s seen))))))
+
+  ;; Ignore media-type parameters and ASCII case when classifying a representation.
+  (def- mime-essence ((s str)) -> str
+    (let ((p (bytes-find-byte s 0 59)))
+      (wt/ascii-lower (wt/trim-ows (if (fx< p 0) s (sub s 0 p))))))
+
+  ;; Normalize extra exclusions once at startup.
+  (def- normalize-mimes ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (normalize-mimes (cdr xs) (cons (mime-essence (car xs)) acc))))
+
+  ;; Seal a plan only when it can never hand an unsupported level or bound to the encoder.
+  (def compress-cfg-validate ((c CompressCfg)) -> (res/Result CompressPlan str)
+    (let ((level (compresscfg-level c)) (lo (compresscfg-min-bytes c))
+          (hi (compresscfg-max-input-bytes c)) (codings (compresscfg-codings c)))
+      (cond ((or (fx< level 1) (fx> level 6)) (res/Err "compression level must be 1..6"))
+            ((or (fx< lo 0) (fx< hi 1) (fx> hi 4194304) (fx> lo hi)) (res/Err "invalid compression size limits"))
+            ((or (null codings) (not (codings-ok-p codings nil))) (res/Err "invalid response codings"))
+            (t (res/Ok (make-compressplan level lo hi codings (compresscfg-etag-mode c)
+                         (normalize-mimes (compresscfg-extra-skip-mimes c) nil)))))))
+
+  ;; Keep the defense-in-depth wire markers shared with cache admission.
+  (def COMPRESS-SECRET-MARKERS () -> (list str)
+    (list "name=\"u-_csrf\"" "name=\"_csrf\"" "name=\"u-csrf_token\"" "name=\"csrf_token\""
+          "name=\"u-csrf-token\"" "name=\"csrf-token\"" "id=\"aw-csrf\""
+          "name='u-_csrf'" "name='_csrf'" "name='u-csrf_token'" "name='csrf_token'"
+          "name='u-csrf-token'" "name='csrf-token'" "id='aw-csrf'"))
+
+  ;; Search a lowercased byte slice for the audited literals.
+  (def- has-marker-p ((bytes str) (markers (list str))) -> bool
+    (and (not (null markers))
+      (or (fx>= (string-find bytes (car markers) 0) 0) (has-marker-p bytes (cdr markers)))))
+
+  ;; True iff b is HTML ASCII whitespace (space, tab, LF, FF, CR).
+  (def- html-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; True iff b terminates an HTML5 unquoted attribute value (whitespace, '>', '/', quotes, '<', '=', '`').
+  (def- unquoted-end-p ((b i64)) -> bool
+    (or (html-ws-p b) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39) (fx= b 60) (fx= b 61) (fx= b 96)))
+
+  ;; Skip HTML ASCII whitespace starting at i inside s of length n.
+  (def- skip-html-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (html-ws-p (byte s i))) (skip-html-ws s (fx+ i 1) n) i))
+
+  ;; Parse decimal or lowercase-hex HTML numeric character reference (arbitrary leading zeros, clamped > 126)
+  ;; into packed ((next-pos << 8) | code), or -1 if zero digits were seen.
+  (def- decode-num-ref ((s str) (i i64) (n i64) (hex bool) (acc i64) (saw bool)) -> i64
+    (if (fx>= i n)
+      (if saw (fxor (fxshl i 8) acc) -1)
+      (let* ((b (byte s i))
+             (d (cond
+                  ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                  ((and hex (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                  (t -1))))
+        (if (fx< d 0)
+          (if saw (fxor (fxshl (if (fx= b 59) (fx+ i 1) i) 8) acc) -1)
+          (let ((nacc (if (fx> acc 126) 127 (let ((v (fx+ (fx* acc (if hex 16 10)) d))) (if (fx> v 126) 127 v)))))
+            (decode-num-ref s (fx+ i 1) n hex nacc t))))))
+
+  ;; Decode one logical lowercase ASCII byte from lowercased s at i, resolving numeric and underscore named entities.
+  (def- decode-one-char ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((not (fx= b 38)) (fxor (fxshl (fx+ i 1) 8) b))
+        ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 35))
+         (let* ((hex (fx= (byte s (fx+ i 2)) 120))
+                (p (decode-num-ref s (fx+ i (if hex 3 2)) n hex 0 nil)))
+           (if (fx< p 0)
+             (fxor (fxshl (fx+ i 1) 8) 38)
+             (let ((c (fxand p 255)))
+               (if (and (fx>= c 32) (fx<= c 126))
+                 (let ((lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+                   (fxor (fxshl (fxshr p 8) 8) lc))
+                 (fxor (fxshl (fx+ i 1) 8) 38))))))
+        ((and (fx<= (fx+ i 8) n) (string-eq-at s i "&lowbar;"))
+         (fxor (fxshl (fx+ i 8) 8) 95))
+        ((and (fx<= (fx+ i 10) n) (string-eq-at s i "&underbar;"))
+         (fxor (fxshl (fx+ i 10) 8) 95))
+        (t (fxor (fxshl (fx+ i 1) 8) 38)))))
+
+  ;; True iff position i is at the end of a quoted (q > 0) or HTML5 unquoted (q = 0) attribute value.
+  (def- attr-val-end-p ((s str) (i i64) (n i64) (q i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (if (fx> q 0) (fx= b q) (unquoted-end-p b)))))
+
+  ;; Zero-allocation streaming comparison of decoded attribute tail against target[ti..tn) (bounded to <= 12 bytes).
+  (def- match-attr-tail-p ((s str) (i i64) (n i64) (q i64) (target str) (ti i64) (tn i64)) -> bool
+    (cond
+      ((attr-val-end-p s i n q) (fx= ti tn))
+      ((fx>= ti tn) nil)
+      (t
+       (let ((p (decode-one-char s i n)))
+         (if (fx= (fxand p 255) (byte target ti))
+           (match-attr-tail-p s (fxshr p 8) n q target (fx+ ti 1) tn)
+           nil)))))
+
+  ;; Fast-prefix zero-allocation match of a lowercased name= attribute value against the 6 wire CSRF name markers.
+  (def- match-name-val-p ((s str) (vstart i64) (n i64) (q i64)) -> bool
+    (if (fx>= vstart n)
+      nil
+      (let ((b0 (byte s vstart)))
+        (if (not (or (fx= b0 117) (fx= b0 95) (fx= b0 99) (fx= b0 38)))
+          nil
+          (let* ((p (decode-one-char s vstart n))
+                 (c0 (fxand p 255))
+                 (i1 (fxshr p 8)))
+            (cond
+              ((fx= c0 95) (match-attr-tail-p s i1 n q "_csrf" 1 5))
+              ((fx= c0 117)
+               (or (match-attr-tail-p s i1 n q "u-_csrf" 1 7)
+                   (match-attr-tail-p s i1 n q "u-csrf_token" 1 12)
+                   (match-attr-tail-p s i1 n q "u-csrf-token" 1 12)))
+              ((fx= c0 99)
+               (or (match-attr-tail-p s i1 n q "csrf_token" 1 10)
+                   (match-attr-tail-p s i1 n q "csrf-token" 1 10)))
+              (t nil)))))))
+
+  ;; Fast-prefix zero-allocation match of a lowercased id= attribute value against "aw-csrf".
+  (def- match-id-val-p ((s str) (vstart i64) (n i64) (q i64)) -> bool
+    (if (fx>= vstart n)
+      nil
+      (let ((b0 (byte s vstart)))
+        (if (not (or (fx= b0 97) (fx= b0 38)))
+          nil
+          (let ((p (decode-one-char s vstart n)))
+            (and (fx= (fxand p 255) 97)
+                 (match-attr-tail-p s (fxshr p 8) n q "aw-csrf" 1 7)))))))
+
+  ;; True iff byte preceding an attribute name is a valid HTML attribute boundary.
+  (def- attr-boundary-p ((s str) (pos i64)) -> bool
+    (if (fx<= pos 0)
+      t
+      (let ((b (byte s (fx- pos 1))))
+        (or (html-ws-p b) (fx= b 60) (fx= b 47) (fx= b 34) (fx= b 39)))))
+
+  ;; Scan lowercased bytes for obfuscated attr=value markers with zero per-hit heap allocation.
+  (def- has-attr-marker-p ((s str) (pos i64) (attr str) (is-id bool)) -> bool
+    (let ((hit (string-find s attr pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((n (len s))
+               (after (fx+ hit (len attr)))
+               (eqp (skip-html-ws s after n)))
+          (if (and (attr-boundary-p s hit) (fx< eqp n) (fx= (byte s eqp) 61))
+            (let* ((vp (skip-html-ws s (fx+ eqp 1) n))
+                   (q (if (and (fx< vp n) (or (fx= (byte s vp) 34) (fx= (byte s vp) 39))) (byte s vp) 0))
+                   (vstart (if (fx> q 0) (fx+ vp 1) vp)))
+              (if (if is-id (match-id-val-p s vstart n q) (match-name-val-p s vstart n q))
+                t
+                (has-attr-marker-p s after attr is-id)))
+            (has-attr-marker-p s after attr is-id))))))
+
+  ;; Detect literal or whitespace/unquoted/entity-obfuscated wire CSRF markers in lowercased bytes.
+  (def- has-any-marker-p ((s str) (markers (list str))) -> bool
+    (or (has-marker-p s markers)
+        (has-attr-marker-p s 0 "name" nil)
+        (has-attr-marker-p s 0 "id" t)))
+
+  ;; Retain enough trailing bytes for any literal or obfuscated marker that crosses a SafeHtml chunk boundary.
+  (def- marker-chunks-p ((xs (list str)) (tail str) (markers (list str))) -> bool
+    (and (not (null xs))
+      (let* ((s (wt/ascii-lower (car xs))) (n (len s)) (k (if (fx> n 96) 96 n))
+             (join (cat tail (sub s 0 k))) (end (if (fx>= n 96) s join)))
+        (or (has-any-marker-p s markers) (has-any-marker-p join markers)
+            (marker-chunks-p (cdr xs) (sub end (if (fx> (len end) 96) (fx- (len end) 96) 0) (len end)) markers)))))
+
+  ;; Look for secret-bearing fields anywhere that can appear on the wire.
+  (def- secret-fields-p ((hs (list (pair str str)))) -> bool
+    (and (not (null hs))
+      (or (member (wt/ascii-lower (car (car hs))) (list "x-csrf-token" "x-aw-grant" "www-authenticate" "proxy-authenticate"))
+          (secret-fields-p (cdr hs)))))
+
+  ;; Cache admission and the compression floor share header and body secret signals.
+  (def compress-secret-signal-p ((resp wt/WebResp)) -> bool
+    (or (secret-fields-p (wt/webresp-headers resp)) (secret-fields-p (wt/webresp-trailers resp))
+        (match (wt/webresp-body resp)
+          ((wt/RespBytes s) (has-any-marker-p (wt/ascii-lower s) (COMPRESS-SECRET-MARKERS)))
+          ((wt/RespHtml d) (marker-chunks-p (html/safehtml-chunks-list d) "" (COMPRESS-SECRET-MARKERS)))
+          (_ nil))))
+
+  ;; Match directive names, including qualified directives such as private="X-Field".
+  (def- has-directive-p ((xs (list str)) (keys (list str))) -> bool
+    (and (not (null xs))
+      (let* ((s (car xs)) (eq0 (bytes-find-byte s 0 61))
+             (name (wt/ascii-lower (wt/trim-ows (if (fx< eq0 0) s (sub s 0 eq0))))))
+        (or (member name keys) (has-directive-p (cdr xs) keys)))))
+
+  ;; Check repeated cache metadata and trailers conservatively before encoding.
+  (def- response-directive-p ((r wt/WebResp) (keys (list str))) -> bool
+    (has-directive-p (hc/comma-tokens (append (hc/header-values (wt/webresp-headers r) "cache-control")
+                                       (hc/header-values (wt/webresp-trailers r) "cache-control"))) keys))
+
+  ;; Tier 1 cannot be weakened by any route policy.
+  (def compress-floor-blocked-p ((req wt/WebReq) (env wt/ReqEnv) (resp wt/WebResp)) -> bool
+    (or (mw/response-sensitive-p req env resp)
+        (not (null (hc/header-values (wt/webresp-trailers resp) "set-cookie")))
+        (response-directive-p resp (list "no-transform"))
+        (match (wt/webresp-body resp) ((wt/RespHtml d) (fx> (html/safehtml-part-count d) 1)) (_ nil))
+        (compress-secret-signal-p resp)))
+
+  ;; Tier 2 marks cache-private responses; it does not override any Tier 1 refusal.
+  (def compress-sensitive-p ((resp wt/WebResp)) -> bool
+    (response-directive-p resp (list "private" "no-store")))
+
+  ;; Detect an HTML media type even if a handler supplied it independently of the body ADT.
+  (def- html-mime-p ((xs (list str))) -> bool
+    (and (not (null xs))
+      (let ((m (mime-essence (car xs))))
+        (or (equal m "text/html") (equal m "application/xhtml+xml") (html-mime-p (cdr xs))))))
+
+  ;; Recognize HTML by provenance, mime or the explicit raw-HTML flag.
+  (def html-repr-p ((resp wt/WebResp)) -> bool
+    (or (wt/webresp-raw-html-unsafe resp) (match (wt/webresp-body resp) ((wt/RespHtml _) t) (_ nil))
+        (html-mime-p (hc/header-values (wt/webresp-headers resp) "content-type"))))
+
+  ;; Check the exact media suffix, not a substring appearing in parameters.
+  (def- ends-p ((s str) (suffix str)) -> bool
+    (and (fx>= (len s) (len suffix)) (string-eq-at s (fx- (len s) (len suffix)) suffix)))
+
+  ;; Restrict encoding to MIME types expected to benefit from it.
+  (def compressible-mime-p ((mime str)) -> bool
+    (let ((m (mime-essence mime)))
+      (and (wt/valid-media-type-p m)
+           (or (string-eq-at m 0 "text/") (ends-p m "+json") (ends-p m "+xml")
+               (member m (list "application/json" "application/javascript" "application/xml" "application/wasm"
+                               "application/manifest+json" "image/svg+xml"))))))
+
+  ;; Reject partial or bodyless responses and methods without representation selection.
+  (def- method-range-skip-p ((req wt/WebReq) (resp wt/WebResp)) -> bool
+    (let ((m (wt/webreq-method req)) (s (wt/webresp-status resp)))
+      (or (not (or (equal m "GET") (equal m "HEAD"))) (wt/resp-status-bodyless-p s) (fx= s 206)
+          (wt/req-header-get req "range") (wt/req-header-get req "if-range")
+          (not (null (hc/header-values (wt/webresp-headers resp) "content-range"))))))
+
+  ;; Drop any source that cannot be measured without performing encoding or deferred rendering.
+  (def- eligible-length ((body wt/RespBody)) -> i64
+    (match body ((wt/RespBytes s) (len s))
+      ((wt/RespHtml d) (if (fx= (html/safehtml-part-count d) 1) (html/safehtml-byte-len d) -1)) (_ -1)))
+
+  ;; Allow a single declared compressible type, excluding the configured types.
+  (def- plan-mime-p ((plan CompressPlan) (resp wt/WebResp)) -> bool
+    (let ((ct (hc/header-values (wt/webresp-headers resp) "content-type")))
+      (and (not (null ct)) (null (cdr ct)) (compressible-mime-p (car ct))
+           (null (member (mime-essence (car ct)) (compressplan-skip-mimes plan))))))
+
+  ;; Execute decision steps 1..9 without calling the encoder.
+  (def compress-decide ((plan CompressPlan) (policy CompressPolicy) (req wt/WebReq) (env wt/ReqEnv) (resp wt/WebResp))
+    -> CompressDecision
+    (cond ((null (policy-reason policy)) (CompressSkip (SkipPolicy) nil))
+          ((compress-floor-blocked-p req env resp) (CompressSkip (SkipFloor) nil))
+          ((and (not (match policy ((CompressExplicitOptInNoSecrets _) t) (_ nil))) (compress-sensitive-p resp))
+           (CompressSkip (SkipPrivate) nil))
+          ((and (not (match policy ((CompressPublic _) t) (_ nil))) (html-repr-p resp)) (CompressSkip (SkipHtml) nil))
+          ((method-range-skip-p req resp) (CompressSkip (SkipMethodOrRange) nil))
+          ((not (null (hc/header-values (wt/webresp-headers resp) "content-encoding"))) (CompressSkip (SkipEncoded) nil))
+          ((not (plan-mime-p plan resp)) (CompressSkip (SkipMime) nil))
+          (t (let ((size (eligible-length (wt/webresp-body resp))))
+               (if (or (fx< size (compressplan-min-bytes plan)) (fx> size (compressplan-max-input-bytes plan)))
+                 (CompressSkip (SkipSizeOrBody) nil)
+                 (match (hc/ae-negotiate (hc/ae-parse (wt/req-headers-all req "accept-encoding")) (compressplan-codings plan))
+                   ((hc/CodingIdentity) (CompressSkip (SkipIdentityChosen) t)) (coding (CompressApply coding))))))))
+
+  ;; Step 10 only: encode supported representations if they shrink strictly.
+  (def compress-encode ((plan CompressPlan) (coding hc/Coding) (identity str)) -> (? str)
+    (let* ((level (compressplan-level plan))
+           (encoded (match coding ((hc/CodingGzip) (df/gzip-compress-level identity level))
+                      ((hc/CodingDeflate) (df/zlib-compress-level identity level)) (_ identity))))
+      (if (fx< (len encoded) (len identity)) encoded nil))))

@@ -1,0 +1,7 @@
+{
+  "suite": "alien-db-mobile-w7-vector-and-hybrid-rrf",
+  "format": "ADMH-v1",
+  "dim_128": {"n_vectors":10000,"dim":128,"metric":"cosine","m":16,"ef_construction":100,"ef_search":64,"n_queries":50,"hnsw_build_ms":484.758,"admv_serialize_ms":7.476,"admv_bytes":6331006,"admv_bytes_per_vec":633.10,"admv_decode_ms":13.648,"admv_file_reopen_ms":21.386,"admv_reopen_ms":21.386,"reopen_speedup_x":22.67,"reopen_bit_identical":true,"ann_p50_ms":0.056,"ann_p99_ms":0.069,"ann_qps":17163.62,"recall_at_10":0.9940,"brute_force_p50_ms":0.093,"brute_force_p99_ms":0.106,"brute_force_qps":10565.82,"ann_vs_bf_speedup_x":1.62,"filtered_20pct_p50_ms":0.304,"filtered_20pct_p99_ms":0.495,"hybrid_rrf_p50_ms":0.157,"hybrid_rrf_p99_ms":0.196,"incremental_insert_100_ms":0.488,"peak_vmhwm_kb":134320},
+  "dim_384": {"n_vectors":10000,"dim":384,"metric":"cosine","m":16,"ef_construction":100,"ef_search":64,"n_queries":50,"hnsw_build_ms":932.414,"admv_serialize_ms":16.401,"admv_bytes":16590438,"admv_bytes_per_vec":1659.04,"admv_decode_ms":37.206,"admv_file_reopen_ms":52.613,"admv_reopen_ms":52.613,"reopen_speedup_x":17.72,"reopen_bit_identical":true,"ann_p50_ms":0.119,"ann_p99_ms":0.153,"ann_qps":8267.24,"recall_at_10":0.9900,"brute_force_p50_ms":0.456,"brute_force_p99_ms":0.515,"brute_force_qps":2233.83,"ann_vs_bf_speedup_x":3.70,"filtered_20pct_p50_ms":0.388,"filtered_20pct_p99_ms":0.493,"hybrid_rrf_p50_ms":0.256,"hybrid_rrf_p99_ms":0.291,"incremental_insert_100_ms":1.324,"peak_vmhwm_kb":489516},
+  "sqlite_vec": null
+}

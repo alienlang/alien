@@ -1,0 +1,853 @@
+;;; tests/web/h3_server_test.aln -- AlienWeb HTTP/3 server (lib/web/h3_server.aln) regressions
+;;; Compile with: build/alien --acr --strict-types -O1|-O2 --lib-dir lib --file tests/web/h3_server_test.aln ...
+;;; Pure units: Alt-Svc formatting and bounds, RFC 8470 early-data gate (425), RFC 9114 field validation,
+;;; final-status fail-closed mapping, host allowlist, admission order and response finalization.
+;;; Live QUIC + HTTP/3 over UDP loopback: routed JSON, SafeHtml SSR with security headers and Alt-Svc,
+;;; 24 concurrent multiplexed streams on one connection with a crashing sibling, 413/404/405/421/425/500,
+;;; stats accounting, clean h3-server-stop and released UDP sockets, plus the in-flight admission bound (503).
+
+(import result :as res)
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
+(import web.html :as html)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.mw :as mw)
+(import web.h3_server :as h3s)
+
+;; Abort on the first failing check so a broken path can never print PASS.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "h3_server_test FAIL: " label))))
+
+;; Require a live resource before the next protocol step.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "h3_server_test FAIL: " label)) val))
+
+;; Unwrap an Ok string, or "ERR".
+(def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err _) "ERR")))
+
+;; True when r is Err.
+(def- is-err ((r (res/Result bool str))) -> bool (res/err-p r))
+
+;; ---------------------------------------------------------------------------
+;; Pure units
+;; ---------------------------------------------------------------------------
+
+;; Alt-Svc value formatting plus strict port and ma bounds.
+(def- test-alt-svc () -> i64
+  (progn
+    (check "alt-svc 443" (equal (ok-str (h3s/h3-alt-svc-header 443 86400)) "h3=\":443\"; ma=86400"))
+    (check "alt-svc ma 0" (equal (ok-str (h3s/h3-alt-svc-header 65535 0)) "h3=\":65535\"; ma=0"))
+    (check "alt-svc port 1" (equal (ok-str (h3s/h3-alt-svc-header 1 60)) "h3=\":1\"; ma=60"))
+    (check "alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+    (check "alt-svc port 65536 rejected" (equal (ok-str (h3s/h3-alt-svc-header 65536 60)) "ERR"))
+    (check "alt-svc negative port rejected" (equal (ok-str (h3s/h3-alt-svc-header -443 60)) "ERR"))
+    (check "alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+    (check "alt-svc huge ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 2147483648)) "ERR"))
+    8))
+
+;; RFC 8470: only GET/HEAD/OPTIONS may be served from early data; Early-Data fields count as early data.
+(def- test-early-data () -> i64
+  (let ((ed (list (cons "early-data" "1")))
+        (ed-up (list (cons "Early-Data" "1")))
+        (ed-odd (list (cons "early-data" "0"))))
+    (check "0rtt GET safe" (h3s/h3-0rtt-safe-p "GET"))
+    (check "0rtt HEAD safe" (h3s/h3-0rtt-safe-p "HEAD"))
+    (check "0rtt OPTIONS safe" (h3s/h3-0rtt-safe-p "OPTIONS"))
+    (check "0rtt POST unsafe" (not (h3s/h3-0rtt-safe-p "POST")))
+    (check "0rtt PUT unsafe" (not (h3s/h3-0rtt-safe-p "PUT")))
+    (check "0rtt PATCH unsafe" (not (h3s/h3-0rtt-safe-p "PATCH")))
+    (check "0rtt DELETE unsafe" (not (h3s/h3-0rtt-safe-p "DELETE")))
+    (check "0rtt lowercase get unsafe" (not (h3s/h3-0rtt-safe-p "get")))
+    (check "early GET served" (fx= (h3s/h3-check-early-data t "GET" nil t) 0))
+    (check "early POST 425" (fx= (h3s/h3-check-early-data t "POST" nil t) 425))
+    (check "early PUT 425" (fx= (h3s/h3-check-early-data t "PUT" nil t) 425))
+    (check "early DELETE 425" (fx= (h3s/h3-check-early-data t "DELETE" nil t) 425))
+    (check "early PATCH 425" (fx= (h3s/h3-check-early-data t "PATCH" nil t) 425))
+    (check "Early-Data header POST 425" (fx= (h3s/h3-check-early-data t "POST" ed nil) 425))
+    (check "Early-Data mixed case POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-up nil) 425))
+    (check "Early-Data odd value POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-odd nil) 425))
+    (check "Early-Data header GET served" (fx= (h3s/h3-check-early-data t "GET" ed nil) 0))
+    (check "early data disabled GET 425" (fx= (h3s/h3-check-early-data nil "GET" ed nil) 425))
+    (check "1-RTT POST served" (fx= (h3s/h3-check-early-data nil "POST" nil nil) 0))
+    26))
+
+;; RFC 9114 Section 4.2 connection-specific fields and full field-section validation.
+(def- test-fields () -> i64
+  (let ((req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "a.test") (cons ":path" "/")
+                      (cons "accept" "*/*") (cons "te" "trailers"))))
+    (check "forbid connection" (h3s/h3-forbidden-header-p "Connection" "close"))
+    (check "forbid keep-alive" (h3s/h3-forbidden-header-p "keep-alive" "5"))
+    (check "forbid proxy-connection" (h3s/h3-forbidden-header-p "proxy-connection" "x"))
+    (check "forbid transfer-encoding" (h3s/h3-forbidden-header-p "Transfer-Encoding" "chunked"))
+    (check "forbid upgrade" (h3s/h3-forbidden-header-p "Upgrade" "websocket"))
+    (check "forbid TE chunked" (h3s/h3-forbidden-header-p "TE" "chunked"))
+    (check "allow TE trailers" (not (h3s/h3-forbidden-header-p "te" "trailers")))
+    (check "allow content-type" (not (h3s/h3-forbidden-header-p "content-type" "text/plain")))
+    (check "valid request section" (not (is-err (h3s/h3-validate-fields req-ok t))))
+    (check "valid response section" (not (is-err (h3s/h3-validate-fields (list (cons ":status" "200") (cons "x" "1")) nil))))
+    (check "uppercase name rejected" (is-err (h3s/h3-validate-fields (list (cons "X-Bad" "1")) t)))
+    (check "empty name rejected" (is-err (h3s/h3-validate-fields (list (cons "" "1")) t)))
+    (check "space in name rejected" (is-err (h3s/h3-validate-fields (list (cons "x bad" "1")) t)))
+    (check "connection rejected" (is-err (h3s/h3-validate-fields (list (cons "connection" "close")) t)))
+    (check "transfer-encoding rejected" (is-err (h3s/h3-validate-fields (list (cons "transfer-encoding" "chunked")) t)))
+    (check "upgrade rejected" (is-err (h3s/h3-validate-fields (list (cons "upgrade" "h2c")) t)))
+    (check "te chunked rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "chunked")) t)))
+    (check "CRLF injection rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\r\nset-cookie: a=1")) t)))
+    (check "bare LF rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\nx")) t)))
+    (check "NUL rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" (cat "ok" (bytes-byte 0)))) t)))
+    (check "leading space rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" " ok")) t)))
+    (check "duplicate :path rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":path" "/") (cons ":path" "/x")) t)))
+    (check "pseudo after regular rejected" (is-err (h3s/h3-validate-fields (list (cons "x" "1") (cons ":path" "/")) t)))
+    (check "unknown pseudo rejected" (is-err (h3s/h3-validate-fields (list (cons ":protocol" "x")) t)))
+    (check ":status in request rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "200")) t)))
+    (check ":path in response rejected" (is-err (h3s/h3-validate-fields (list (cons ":path" "/")) nil)))
+    26))
+
+;; Final status mapping, host allowlist and configuration bounds.
+(def- test-status-host-cfg () -> i64
+  (let ((d (h3s/h3-default-cfg)))
+    (check "status 101 -> 500" (fx= (h3s/h3-final-status 101) 500))
+    (check "status 0 -> 500" (fx= (h3s/h3-final-status 0) 500))
+    (check "status 1000 -> 500" (fx= (h3s/h3-final-status 1000) 500))
+    (check "status 199 -> 500" (fx= (h3s/h3-final-status 199) 500))
+    (check "status 600 -> 500" (fx= (h3s/h3-final-status 600) 500))
+    (check "status 200 kept" (fx= (h3s/h3-final-status 200) 200))
+    (check "status 599 kept" (fx= (h3s/h3-final-status 599) 599))
+    (check "empty allowlist allows" (h3s/h3-host-allowed-p nil "any.test"))
+    (check "allowlist exact" (h3s/h3-host-allowed-p (list "a.test") "a.test"))
+    (check "allowlist host with port" (h3s/h3-host-allowed-p (list "A.test") "a.TEST:8443"))
+    (check "allowlist ipv6" (h3s/h3-host-allowed-p (list "::1") "[::1]:443"))
+    (check "allowlist rejects other" (not (h3s/h3-host-allowed-p (list "a.test") "evil.test")))
+    (check "allowlist rejects suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test.evil")))
+    (check "allowlist rejects ipv6 junk suffix" (not (h3s/h3-host-allowed-p (list "::1") "[::1]evil.test")))
+    (check "allowlist rejects ipv6 bad port" (not (h3s/h3-host-allowed-p (list "::1") "[::1]:abc")))
+    (check "allowlist ipv6 no port" (h3s/h3-host-allowed-p (list "::1") "[::1]"))
+    (check "allowlist rejects non-port suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:notaport")))
+    (check "allowlist rejects port 0" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:0")))
+    (check "allowlist rejects port 65536" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:65536")))
+    (check "allowlist port 65535" (h3s/h3-host-allowed-p (list "a.test") "a.test:65535"))
+    (check "default cfg valid" (not (is-err (h3s/h3-validate-cfg d))))
+    (check "cfg bad port" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-port d 70000))))
+    (check "cfg zero conns" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-conns d 0))))
+    (check "cfg zero streams" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-streams-per-conn d 0))))
+    (check "cfg negative body" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-body-bytes d -1))))
+    (check "cfg short seed" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-key-seed d "short"))))
+    19))
+
+;; Request with method, headers and body for admission checks.
+(def- mk-req ((m str) (auth str) (hs (list (pair str str))) (body str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH3) m "/" "" auth hs #() (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+;; Header value of an acr_h3 response, or "" (also when there is no response).
+(def- rh ((r (? h3/H3Response)) (n str)) -> str (if (null r) "" (h3/h3-header-get (h3/h3response-headers r) n)))
+
+;; Body of an acr_h3 response, or "<none>" when there is no response.
+(def- body-of ((r (? h3/H3Response))) -> str (if (null r) "<none>" (h3/h3response-body r)))
+
+;; Status of finalizing a 200 text response carrying one extra header n: v (no server Alt-Svc).
+(def- fin-status ((n str) (v str)) -> i64
+  (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") n v) "")))
+
+;; Admission order and response finalization (status, CRLF, asset, hop-by-hop stripping, Alt-Svc).
+(def- test-admit-finalize () -> i64
+  (let* ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 8)
+              (list "a.test")))
+         (ok-r (h3s/h3-finalize-resp
+                 (wt/make-webresp 200 (list (cons "Content-Type" "text/plain") (cons "Connection" "close")
+                                            (cons "Transfer-Encoding" "chunked") (cons "X-Content-Type-Options" "x"))
+                   nil (wt/RespBytes "hi") nil)
+                 "h3=\":443\"; ma=5")))
+    (check "admit GET" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" nil "") nil) 0))
+    (check "admit TRACE 405" (fx= (h3s/h3-admit-request c (mk-req "TRACE" "a.test" nil "") nil) 405))
+    (check "admit CONNECT 501" (fx= (h3s/h3-admit-request c (mk-req "CONNECT" "a.test" nil "") nil) 501))
+    (check "admit bad field 400" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "Upgrade" "x")) "") nil) 400))
+    (check "admit early POST 425" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "") t) 425))
+    (check "admit Early-Data POST 425"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "early-data" "1")) "") nil) 425))
+    (check "admit misdirected 421" (fx= (h3s/h3-admit-request c (mk-req "GET" "evil.test" nil "") nil) 421))
+    (check "admit body 8 ok" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "12345678") nil) 0))
+    (check "admit body 9 413" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "123456789") nil) 413))
+    (check "finalize keeps 200" (fx= (h3/h3response-status ok-r) 200))
+    (check "finalize strips connection" (equal (rh ok-r "connection") ""))
+    (check "finalize strips transfer-encoding" (equal (rh ok-r "transfer-encoding") ""))
+    (check "finalize canonical nosniff" (equal (rh ok-r "x-content-type-options") "nosniff"))
+    (check "finalize lowercases names" (equal (rh ok-r "content-type") "text/plain"))
+    (check "finalize alt-svc" (equal (rh ok-r "alt-svc") "h3=\":443\"; ma=5"))
+    (check "finalize 101 -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 101 "x") "")) 500))
+    (check "finalize 1000 -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 1000 "x") "")) 500))
+    (check "finalize CRLF header -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "x-a" "1\r\nx-b: 2") "")) 500))
+    (check "finalize asset -> 501" (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-asset-id 200 "a") "")) 501))
+    (check "finalize raw html bytes -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-bytes 200 "text/html" "<b>") "")) 500))
+    (check "finalize leading SP header -> 500" (fx= (fin-status "x-foo" " bar") 500))
+    (check "finalize trailing SP header -> 500" (fx= (fin-status "x-foo" "bar ") 500))
+    (check "finalize leading HTAB header -> 500" (fx= (fin-status "x-foo" "\tbar") 500))
+    (check "finalize trailing HTAB header -> 500" (fx= (fin-status "x-foo" "bar\t") 500))
+    (check "finalize inner SP header kept" (fx= (fin-status "x-foo" "b a r") 200))
+    (check "finalize handler alt-svc kept when server alt-svc off"
+      (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "") "alt-svc")
+        "h3=\":1\""))
+    (check "finalize handler alt-svc replaced when server alt-svc on"
+      (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "h3=\":2\"") "alt-svc")
+        "h3=\":2\""))
+    27))
+
+;; Wave-4: the pure admission gate rejects host/authority disagreement and content-length/body disagreement
+;; (RFC 9114 4.1.2, 4.3.1), keeping parity with what acr_h3 already enforces on the wire.
+(def- test-w4-framing () -> i64
+  (let ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3-default-cfg) (list "a.test"))))
+    (check "w4 host equal ok" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test")) "") nil) 0))
+    (check "w4 host case-insensitive ok"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "A.Test")) "") nil) 0))
+    (check "w4 host mismatch 400"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "evil.test")) "") nil) 400))
+    (check "w4 duplicate host 400"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test") (cons "host" "a.test")) "") nil) 400))
+    (check "w4 content-length match ok"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3")) "abc") nil) 0))
+    (check "w4 content-length zero empty ok"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "0")) "") nil) 0))
+    (check "w4 content-length short 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "2")) "abc") nil) 400))
+    (check "w4 content-length long 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "4")) "abc") nil) 400))
+    (check "w4 content-length non-numeric 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "+3")) "abc") nil) 400))
+    (check "w4 content-length overflow 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "99999999999999999999")) "abc") nil) 400))
+    (check "w4 duplicate content-length 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3") (cons "content-length" "3")) "abc") nil) 400))
+    (check "w4 alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+    (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+    13))
+
+;; Static QPACK HEADERS for a POST request or its 200 response.
+(def- message-head ((response bool)) -> str
+  (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section
+    (if response (list (cons ":status" "200"))
+      (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/")))))))
+
+;; Small nonempty DATA frames do not spend the ignorable-frame budget, even across buffer growth.
+(def- test-small-data () -> i64
+  (let* ((pair-wire (cat (h3/h3-encode-frame (h3/H3Data "abcd")) (h3/h3-encode-frame (h3/H3Data "WXYZ"))))
+         (data (bytes-concat (repeat-pieces pair-wire 4500 nil)))
+         (want (bytes-concat (repeat-pieces "abcdWXYZ" 4500 nil)))
+         (rq (h3/h3-parse-request (cat (message-head nil) data)))
+         (sh (message-head t)))
+    (check "H3 request assembles 9,000 small DATA frames in order" (and (not (null rq)) (equal (h3/h3request-body rq) want)))
+    (check "H3 response assembles 9,000 small DATA frames in order" (equal (body-of (h3/h3-parse-response (cat sh data) nil)) want))
+    (check "H3 incremental scan counts all 36,000 DATA bytes" (fx= (h3/h3-scan-data-bytes (list sh data)) 36000))
+    3))
+
+;; Empty DATA and extensions spend a single shared budget; exhausting it is not a connection error.
+(def- test-frame-budget () -> i64
+  (let* ((empty (h3/h3-encode-frame (h3/H3Data "")))
+         (ext (h3/h3-encode-frame (h3/H3Unknown 65 "x")))
+         (rh (message-head nil)) (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "payload")))
+         (ignored (bytes-concat (repeat-pieces (cat empty ext) 4096 nil)))
+         (big (cat ignored ext))
+         (rq (h3/h3-parse-request (cat rh ignored data)))
+         (rp (h3/h3-parse-response (cat sh ignored data) nil)))
+    (check "H3 request keeps DATA after 8,192 empty/ignorable frames" (and (not (null rq)) (equal (h3/h3request-body rq) "payload")))
+    (check "H3 response keeps DATA after 8,192 empty/ignorable frames" (equal (body-of rp) "payload"))
+    (check "H3 scanner keeps DATA after 8,192 empty/ignorable frames" (fx= (h3/h3-scan-data-bytes (list sh ignored data)) 7))
+    (check "H3 request refuses the 8,193rd ignorable frame" (null (h3/h3-parse-request (cat rh big))))
+    (check "H3 response refuses the 8,193rd ignorable frame" (null (h3/h3-parse-response (cat sh big data) nil)))
+    (check "H3 scanner reports frame-budget exhaustion even with a split frame header"
+      (fx= (h3/h3-scan-data-bytes (list sh ignored (sub ext 0 1) (sub ext 1 (len ext)))) -2))
+    (check "H3 frame-budget exhaustion does not close the connection" (fx= (h3/h3-request-frame-check (cat rh big) nil) 0))
+    (check "H3 DATA is still illegal before HEADERS, even if empty" (null (h3/h3-parse-request (cat empty rh))))
+    8))
+
+;; Unwrap an Ok H3Response body, or "".
+(def- probe-ok-body ((r (res/Result h3/H3Response sym))) -> str
+  (match r ((res/Ok resp) (h3/h3response-body resp)) ((res/Err _) "")))
+
+;; True when a probe result is Err with the exact expected error tag.
+(def- probe-err-eq ((r (res/Result h3/H3Response sym)) (want sym)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (eq e want))))
+
+;; Dynamic-QPACK field sections share the request deadline: a peer that answers one interim response's field
+;; section after another (as unblocking inserts would) cannot hold the client past it, sub-millisecond remaining
+;; windows round up to 1 ms and report 'timeout (not 'invalid-response), and malformed headers stay 'invalid-response.
+(def- test-qpack-interim-deadline () -> i64 (!io !actors)
+  (let* ((interim (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (trailers (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trailer" "v"))))))
+         (wire (cat (bytes-concat (repeat-pieces interim 8 nil)) (message-head t) (h3/h3-encode-frame (h3/H3Data "ok")) trailers))
+         (bad-wire (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "bad"))))))
+         (all (h3/h3-qpack-parse-probe wire 0 0))
+         (t0 (sys-time-ns))
+         (slow (h3/h3-qpack-parse-probe wire 100 400000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (subms (h3/h3-qpack-parse-probe wire 50 500))
+         (bad (h3/h3-qpack-parse-probe bad-wire 0 400000)))
+    (check "H3 dynamic-QPACK parse decodes 8 interim responses, the final one and trailers"
+      (and (equal (probe-ok-body (car all)) "ok") (fx= (cdr all) 10)))
+    (check "H3 dynamic-QPACK decodes stop at the request deadline with Err 'timeout"
+      (and (probe-err-eq (car slow) 'timeout) (fx> (cdr slow) 0) (fx< (cdr slow) 10) (fx< ms 2500)))
+    (check "H3 dynamic-QPACK sub-millisecond deadline rounds up to 1 ms and reports Err 'timeout"
+      (and (probe-err-eq (car subms) 'timeout) (fx= (cdr subms) 1)))
+    (check "H3 dynamic-QPACK malformed response within deadline still reports Err 'invalid-response"
+      (and (probe-err-eq (car bad) 'invalid-response) (fx= (cdr bad) 1)))
+    4))
+
+;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
+(def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
+
+;; Interim 1xx cap (8 ok, 9+ rejected in parser & scanner), linear control-stream walk, and dynamic QPACK trailers.
+(def- test-interim-ctl-dyn-trailers () -> i64
+  (let* ((i103 (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (eight (bytes-concat (repeat-pieces i103 8 nil)))
+         (nine (cat eight i103))
+         (eleven (cat nine i103 i103))
+         (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "ok")))
+         (trl (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trail" "yes"))))))
+         (settings (h3/h3-encode-frame (h3/H3Settings nil)))
+         (unk (h3/h3-encode-frame (h3/H3Unknown 33 "")))
+         (prio (h3/h3-encode-frame (h3/H3Unknown 984832 "u=3")))
+         (u2048 (bytes-concat (repeat-pieces unk 2048 nil)))
+         (p2048 (bytes-concat (repeat-pieces prio 2048 nil)))
+         (enc0 (need "qpack enc" (qp/qpack-table-new-encoder 4096 4096 16)))
+         (er1 (qp/qpack-encode-section-stream enc0 0 (list (cons ":status" "200")) t))
+         (er2 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er1) 0 (list (cons "x-dyn-trailer" "val-ric")) t))
+         (er3 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er2) 0 (list (cons ":status" "200") (cons "x-bad" "1")) t))
+         (enc-wire (cat (qp/qpack-enc-set-cap 4096) (qp/qpackencres-enc-insts er1)
+                        (qp/qpackencres-enc-insts er2) (qp/qpackencres-enc-insts er3)))
+         (dec-res (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 16) enc-wire))
+         (dec1 (qp/qpackstreamres-tbl dec-res))
+         (dyn-dec (lambda ((blk str)) -> (? (list (pair str str)))
+                    (let ((r (qp/qpack-decode-section-dyn dec1 blk)))
+                      (if (fx= (qp/qpackdecres-status r) 0) (qp/qpackdecres-fields r) nil))))
+         (dyn-ok-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                           (h3/h3-encode-frame (h3/H3Data "dyn"))
+                           (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er2)))))
+         (dyn-bad-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                            (h3/h3-encode-frame (h3/H3Data "dyn"))
+                            (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er3))))))
+    ;; C2-M1: interim 1xx cap = 8 in parser and scanner
+    (check "H3 parser accepts 8 interim 1xx + final + DATA" (equal (body-of (h3/h3-parse-response (cat eight sh data) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + DATA + trailers"
+      (equal (body-of (h3/h3-parse-response (cat eight sh data trl) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + trailers (no DATA)"
+      (let ((r (h3/h3-parse-response (cat eight sh trl) nil))) (and (not (null r)) (fx= (h3/h3response-status r) 200))))
+    (check "H3 parser rejects 9th interim 1xx + final + DATA" (null (h3/h3-parse-response (cat nine sh data) nil)))
+    (check "H3 parser rejects 9th interim 1xx + final (no DATA)" (null (h3/h3-parse-response (cat nine sh) nil)))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat eight sh data))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA + trailers"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh data trl))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + trailers (no DATA)"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh trl))) 0))
+    (check "H3 scanner rejects 9 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat nine sh data))) -2))
+    (check "H3 scanner rejects 11 interim 1xx flood before FIN" (fx= (h3/h3-scan-data-bytes (list eleven)) -2))
+    (check "H3 scanner rejects duplicate trailers after DATA" (fx= (h3/h3-scan-data-bytes (list (cat sh data trl trl))) -2))
+    ;; C2-L1 / C3-M1: control stream offset walk ignores > 1,025 unknown / RFC 9218 PRIORITY_UPDATE frames
+    (check "H3 control ignores 2,048 unknown frames in linear time"
+      (fx= (h3/h3-control-check (cat settings u2048)) 0))
+    (check "H3 control ignores 2,048 RFC 9218 PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings p2048)) 0))
+    (check "H3 control keeps GOAWAY after 4,096 unknown and PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings u2048 p2048 (h3/h3-encode-frame (h3/H3Goaway 4)))) 0))
+    (check "H3 control still rejects PRIORITY_UPDATE before SETTINGS with H3_MISSING_SETTINGS"
+      (fx= (h3/h3-control-check (cat prio settings)) 266))
+    ;; C2-L2: dynamic QPACK trailers (RIC > 0) decode via the active decoder
+    (check "QPACK dynamic trailer uses RIC > 0" (and (fx= (qp/qpackstreamres-err dec-res) 0) (fx> (qp/qpackencres-ric er2) 0)))
+    (check "Static-only parser rejects dynamic QPACK trailer" (null (h3/h3-parse-response dyn-ok-wire nil)))
+    (check "Dynamic QPACK parser accepts dynamic QPACK trailer"
+      (equal (body-of (h3/h3-parse-response-with dyn-ok-wire nil dyn-dec)) "dyn"))
+    (check "Dynamic QPACK parser still rejects pseudo-header in dynamic trailer"
+      (null (h3/h3-parse-response-with dyn-bad-wire nil dyn-dec)))
+    19))
+
+;; Split s[i..n) into single-byte string chunks for 1-byte trickle regressions.
+(def- split-1byte-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (split-1byte-loop s (fx- i 1) (cons (sub s i (fx+ i 1)) acc))))
+
+;; Split s into a list of 1-byte chunks.
+(def- split-1byte ((s str)) -> (list str)
+  (split-1byte-loop s (fx- (len s) 1) nil))
+
+;; Build a string of n ASCII 'a' bytes in O(n) time.
+(def- make-aaa ((n i64)) -> str (bytes-concat (repeat-pieces "a" n nil)))
+
+;; C3-M2 regression: verify active qpacktable-cap rejects oversized literals immediately on header bytes
+;; (including qpack-cap == 0) and 1-byte trickled encoder stream chunks accumulate linearly.
+(def- test-qpack-enc-cap-and-trickle () -> i64
+  (let* ((pfx64k (qp/qpack-encode-int 64 5 65536))
+         (cap0 (qp/qpack-table-new 0 0))
+         (r-cap0-4b (qp/qpack-apply-encoder-stream cap0 pfx64k))
+         (r-cap0-1b (qp/qpack-apply-encoder-stream cap0 (bytes-byte 95)))
+         (r-cap0-ref (qp/qpack-apply-encoder-stream cap0 (cat (bytes-byte 193) (qp/qpack-encode-int 0 7 65536))))
+         (chk-cap0 (h3/h3-qpack-enc-check 0 (split-1byte (cat pfx64k "abcdef"))))
+         ;; Active cap = 4096: Set Dynamic Table Capacity(4096) is 3 bytes.
+         (set4k (qp/qpack-enc-set-cap 4096))
+         (chk-over-lit (h3/h3-qpack-enc-check 4096 (split-1byte (cat set4k pfx64k "abcdef"))))
+         ;; Valid 100-byte name + oversized 4000-byte value declaration (100 + 4000 + 32 = 4132 > 4096).
+         (over-val-wire (cat set4k (qp/qpack-encode-str 64 5 (make-aaa 100) nil nil)
+                             (qp/qpack-encode-int 0 7 4000) "xyz"))
+         (chk-over-val (h3/h3-qpack-enc-check 4096 (split-1byte over-val-wire)))
+         ;; Insert With Name Reference: fixed table idx 1 = ":path" (len 5) + 4060B value (5 + 4060 + 32 = 4097 > 4096).
+         (over-ref-wire (cat set4k (qp/qpack-encode-int 192 6 1) (qp/qpack-encode-int 0 7 4060) "xyz"))
+         (chk-over-ref (h3/h3-qpack-enc-check 4096 (split-1byte over-ref-wire)))
+         ;; Valid max-size 4096-byte literal entry (5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-lit-4k (cat set4k (qp/qpack-enc-insert-literal "x-big" (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-lit (h3/h3-qpack-enc-check 4096 (split-1byte ok-lit-4k)))
+         ;; Valid max-size 4096-byte name-ref entry (":path" len 5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-ref-4k (cat set4k (qp/qpack-enc-insert-name-ref t 1 (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-ref (h3/h3-qpack-enc-check 4096 (split-1byte ok-ref-4k)))
+         ;; Valid 16 KiB entry trickled 1 byte at a time (16,390 single-byte chunks) completes linearly.
+         (ok-lit-16k (cat (qp/qpack-enc-set-cap 16384)
+                          (qp/qpack-enc-insert-literal "x-big" (make-aaa 16347) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-16k (h3/h3-qpack-enc-check 16384 (split-1byte ok-lit-16k))))
+    (check "c3-m2: cap=0 rejects 64 KiB literal prefix immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-4b) 513))
+    (check "c3-m2: cap=0 rejects single literal insert byte immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-1b) 513))
+    (check "c3-m2: cap=0 rejects name-ref insert immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-ref) 513))
+    (check "c3-m2: cap=0 1-byte trickle rejects on first byte with 513"
+      (and (fx= (car chk-cap0) 513) (fx= (cdr (cdr chk-cap0)) 1)))
+    (check "c3-m2: cap=4096 rejects 64 KiB literal on header bytes with 513"
+      (and (fx= (car chk-over-lit) 513) (fx<= (cdr (cdr chk-over-lit)) (fx+ (len set4k) (len pfx64k)))))
+    (check "c3-m2: cap=4096 rejects oversized literal value on header bytes with 513"
+      (and (fx= (car chk-over-val) 513) (fx< (cdr (cdr chk-over-val)) (len over-val-wire))))
+    (check "c3-m2: cap=4096 rejects oversized name-ref value on header bytes with 513"
+      (and (fx= (car chk-over-ref) 513) (fx< (cdr (cdr chk-over-ref)) (len over-ref-wire))))
+    (check "c3-m2: cap=4096 accepts 4096-byte literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-lit) 0) (fx= (car (cdr chk-ok-lit)) 1)))
+    (check "c3-m2: cap=4096 accepts 4096-byte name-ref trickled 1 byte at a time"
+      (and (fx= (car chk-ok-ref) 0) (fx= (car (cdr chk-ok-ref)) 1)))
+    (check "c3-m2: cap=16384 accepts 16 KiB literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-16k) 0) (fx= (car (cdr chk-ok-16k)) 1)))
+    10))
+
+;; ---------------------------------------------------------------------------
+;; Live HTTP/3 over UDP loopback
+;; ---------------------------------------------------------------------------
+
+;; Routes of the live server.
+(def- test-router () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1) (wr/make-routespec "GET" "/page/:name" 2)
+                 (wr/make-routespec "GET" "/boom" 3) (wr/make-routespec "POST" "/upload" 4)
+                 (wr/make-routespec "GET" "/status101" 5) (wr/make-routespec "GET" "/badhdr" 6)
+                 (wr/make-routespec "GET" "/owshdr" 7)))
+    ((res/Ok r) r)
+    ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Captured route parameter k, or "".
+(def- param ((req wt/WebReq) (k str)) -> str
+  (let ((v (wt/req-param-get req k))) (if (null v) "" v)))
+
+;; Route bodies: JSON item, escaped SSR page, crash, upload echo, invalid status, CRLF header, OWS header.
+(def- dispatch ((id i64) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (cond
+    ((fx= id 1)
+     (let ((n (wt/parse-nonneg-i64-strict (param req "id"))))
+       (if (null n) (wt/resp-text 404 "Not Found") (wt/resp-json 200 (cat "{\"id\":" (str n) ",\"ok\":true}")))))
+    ((fx= id 2)
+     (wt/resp-html-safe 200 nil
+       (html/html-render-safe (html/h-el 'p nil (list (html/h-text (cat "hi " (param req "name"))))))))
+    ((fx= id 3) (error "handler crash on purpose"))
+    ((fx= id 4) (wt/resp-text 200 (str (match (wt/webreq-body req) ((wt/ReqEmpty) 0) ((wt/ReqBytes b) (len b))))))
+    ((fx= id 5) (wt/resp-text 101 "switching"))
+    ((fx= id 7) (wt/resp-with-header (wt/resp-text 200 "x") "x-foo" " bar "))
+    (t (wt/resp-with-header (wt/resp-text 200 "x") "x-inject" "a\r\nset-cookie: evil=1"))))
+
+;; Result of one concurrent stream: index and whether its exact expectation held.
+(data TMsg (TRes (idx i64) (ok bool)))
+
+;; One concurrent stream: idx 7 hits the crashing route (expects 500), every other idx its own JSON item.
+(def- lane ((cl h3/H3Client) (idx i64) (me (pid TMsg))) -> bool (!io !actors)
+  (let* ((boom (fx= idx 7))
+         (r (h3s/h3-client-get cl (if boom "/boom" (cat "/api/items/" (str (fx+ 1000 idx)))) 20000))
+         (ok (and (not (null r))
+                  (if boom
+                    (fx= (h3/h3response-status r) 500)
+                    (and (fx= (h3/h3response-status r) 200)
+                         (equal (h3/h3response-body r) (cat "{\"id\":" (str (fx+ 1000 idx)) ",\"ok\":true}")))))))
+    (send me (TRes idx ok))))
+
+;; Collect n lane results, counting successes.
+(def- await-lanes ((n i64) (oks i64)) -> i64 !actors
+  (if (fx<= n 0) oks
+    (recv-match
+      ((TRes _ ok) (await-lanes (fx- n 1) (if ok (fx+ oks 1) oks)))
+      ((:after 60000) oks))))
+
+;; Spawn lanes i..n on cl.
+(def- spawn-lanes ((cl h3/H3Client) (i i64) (n i64) (me (pid TMsg))) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (spawn (lambda () (lane cl i me)) nil) (spawn-lanes cl (fx+ i 1) n me))))
+
+;; Status of a request, or -1 when no response arrived.
+(def- status-of ((r (? h3/H3Response))) -> i64 (if (null r) -1 (h3/h3response-status r)))
+
+;; Count socket descriptors among fd names (scheduler eventfd/epoll descriptors are created lazily and ignored).
+(def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null names) acc
+    (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+      (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
+
+;; Number of open socket descriptors of this process.
+(def- sock-count () -> i64 !fs-ro (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+;; Wait (up to tries x 100 ms) until the socket count drops to at most want; returns the last count.
+(def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
+  (let ((n (sock-count)))
+    (if (or (fx<= n want) (fx<= tries 0)) n
+      (progn (recv-match ((:after 100) t)) (await-socks want (fx- tries 1))))))
+
+;; Routed JSON and SafeHtml SSR checks (security headers, Alt-Svc, escaping).
+(def- live-basic ((cl h3/H3Client) (port i64)) -> bool (!io !actors)
+  (let ((j (h3s/h3-client-get cl "/api/items/42" 20000))
+        (p (h3s/h3-client-get cl "/page/a<b>&c" 20000)))
+    (check "live JSON 200" (fx= (status-of j) 200))
+    (check "live JSON body" (equal (body-of j) "{\"id\":42,\"ok\":true}"))
+    (check "live JSON content-type" (equal (rh j "content-type") "application/json; charset=utf-8"))
+    (check "live JSON nosniff" (equal (rh j "x-content-type-options") "nosniff"))
+    (check "live SSR 200" (fx= (status-of p) 200))
+    (check "live SSR escaped" (equal (body-of p) "<p>hi a&lt;b&gt;&amp;c</p>"))
+    (check "live SSR html type" (equal (rh p "content-type") "text/html; charset=utf-8"))
+    (check "live SSR CSP" (fx>= (string-find (rh p "content-security-policy") "default-src 'self'" 0) 0))
+    (check "live SSR frame deny" (equal (rh p "x-frame-options") "DENY"))
+    (check "live SSR HSTS" (fx>= (string-find (rh p "strict-transport-security") "max-age=" 0) 0))
+    (check "live SSR Alt-Svc" (equal (rh p "alt-svc") (cat "h3=\":" (str port) "\"; ma=3600")))))
+
+;; Error-path checks: 404, 405, 413, upload, 425 early data, 500 status/CRLF/OWS header, 421 misdirected.
+(def- live-errors ((cl h3/H3Client) (port i64) (pub str)) -> bool (!io !actors !fs-ro)
+  (progn
+    (check "live 404" (fx= (status-of (h3s/h3-client-get cl "/nope" 20000)) 404))
+    (check "live 405 method" (fx= (status-of (h3s/h3-client-req cl "DELETE" "/boom" nil "" 20000)) 405))
+    (check "live 405 TRACE" (fx= (status-of (h3s/h3-client-req cl "TRACE" "/boom" nil "" 20000)) 405))
+    (check "live upload 200" (equal (body-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4096) 20000)) "4096"))
+    (check "live 413" (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4097) 20000)) 413))
+    (check "live Early-Data POST 425"
+      (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" (list (cons "Early-Data" "1")) "x" 20000)) 425))
+    (check "live Early-Data GET 200"
+      (fx= (status-of (h3s/h3-client-req cl "GET" "/api/items/1" (list (cons "early-data" "1")) "" 20000)) 200))
+    (check "live 101 -> 500" (fx= (status-of (h3s/h3-client-get cl "/status101" 20000)) 500))
+    (check "live CRLF header -> 500" (fx= (status-of (h3s/h3-client-get cl "/badhdr" 20000)) 500))
+    (check "live OWS header -> 500" (fx= (status-of (h3s/h3-client-get cl "/owshdr" 20000)) 500))
+    (check "live crash -> 500" (fx= (status-of (h3s/h3-client-get cl "/boom" 20000)) 500))
+    (check "live same conn alive" (fx= (status-of (h3s/h3-client-get cl "/api/items/2" 20000)) 200))
+    (let ((cl2 (need "live localhost connect" (h3s/h3-client-connect "localhost" port pub 10000))))
+      (check "live 421 misdirected" (fx= (status-of (h3s/h3-client-get cl2 "/api/items/3" 20000)) 421))
+      (h3s/h3-client-close cl2))))
+
+;; n bytes of 'a'.
+(def- pad ((n i64)) -> str (bytes-concat (pad-loop n nil)))
+
+;; Chunk list for pad, 64 bytes at a time.
+(def- pad-loop ((n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx<= n 0) acc)
+    ((fx>= n 64) (pad-loop (fx- n 64) (cons "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" acc)))
+    (t (pad-loop (fx- n 1) (cons "a" acc)))))
+
+;; Server configuration of the live phase.
+(def- live-cfg () -> h3s/H3ServerCfg
+  (h3s/h3servercfg-with-strict-host-allowlist
+    (h3s/h3servercfg-with-alt-svc-max-age (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 4096) 3600)
+    (list "127.0.0.1")))
+
+;; Live phase: start, exercise every path, stop, then verify stats, shutdown and descriptor hygiene.
+(def- run-live () -> i64 (!io !actors !fs-ro !try)
+  (let* ((fd0 (sock-count))
+         (r (test-router))
+         (started (h3s/h3-server-start (live-cfg)
+                    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (h3s/h3-routed r dispatch req env)))))
+    (match started
+      ((res/Err e) (error (cat "h3_server_test FAIL: start: " e)))
+      ((res/Ok s)
+       (let* ((port (h3s/h3-server-port s))
+              (pub (h3s/h3-server-pub s))
+              (cl (need "live connect" (h3s/h3-client-connect "127.0.0.1" port pub 10000)))
+              (_b (live-basic cl port))
+              ((me (pid TMsg)) (self))
+              (_s (spawn-lanes cl 0 24 me))
+              (oks (await-lanes 24 0))
+              (_l (check "live 24 multiplexed streams with crash isolation" (fx= oks 24)))
+              (_e (live-errors cl port pub))
+              (st (need "stats present" (h3s/h3-server-stats s))))
+         (check "stats requests" (fx= (h3s/h3stats-requests st) 39))
+         (check "stats 2xx" (fx= (h3s/h3stats-s2xx st) 28))
+         (check "stats 4xx" (fx= (h3s/h3stats-s4xx st) 6))
+         (check "stats 5xx" (fx= (h3s/h3stats-s5xx st) 5))
+         (check "stats panics" (fx= (h3s/h3stats-panics st) 2))
+         (check "stats 413" (fx= (h3s/h3stats-too-large st) 1))
+         (check "stats 425" (fx= (h3s/h3stats-too-early st) 1))
+         (check "stats 421" (fx= (h3s/h3stats-misdirected st) 1))
+         (check "stats inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+         (check "stats peak bounded" (and (fx>= (h3s/h3stats-peak-inflight st) 1) (fx<= (h3s/h3stats-peak-inflight st) 24)))
+         (h3s/h3-client-close cl)
+         (check "server stop" (h3s/h3-server-stop s))
+         (check "stats gone after stop" (null (h3s/h3-server-stats s)))
+         (let ((n1 (await-socks fd0 50)))
+           (check (cat "sockets released after stop " (str fd0) " vs " (str n1)) (fx<= n1 fd0)))
+         (check "no connect after stop" (null (h3s/h3-client-connect "127.0.0.1" port pub 1500)))
+         (let ((n2 (await-socks fd0 100)))
+           (check (cat "failed connect socket released " (str fd0) " vs " (str n2)) (fx<= n2 fd0)))
+         (h3s/h3stats-requests st))))))
+
+;; Slow handler for the admission-bound phase: hold the slot for 600 ms, then answer 200.
+(def- slow-reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (progn (recv-match ((:after 600) t)) (wt/resp-text 200 "slow")))
+
+;; One slow request reporting its status (as idx) to me.
+(def- slow-lane ((cl h3/H3Client) (me (pid TMsg))) -> bool (!io !actors)
+  (send me (TRes (status-of (h3s/h3-client-get cl "/slow" 20000)) t)))
+
+;; Collect n statuses into (count-200 . count-503).
+(def- await-statuses ((n i64) (ok i64) (busy i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0) (cons ok busy)
+    (recv-match
+      ((TRes st _) (await-statuses (fx- n 1) (if (fx= st 200) (fx+ ok 1) ok) (if (fx= st 503) (fx+ busy 1) busy)))
+      ((:after 30000) (cons ok busy)))))
+
+;; Admission bound: max-conns 1 x 2 streams gives 2 in-flight slots; 4 overlapping slow requests on two
+;; connections must yield exactly two 200s and two 503s, with the gate drained afterwards.
+(def- run-bound () -> i64 (!io !actors !fs-ro !try)
+  (let ((cfg (h3s/h3servercfg-with-max-streams-per-conn (h3s/h3servercfg-with-max-conns (h3s/h3-default-cfg) 1) 2)))
+    (match (h3s/h3-server-start cfg (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (slow-reply req env)))
+      ((res/Err e) (error (cat "h3_server_test FAIL: bound start: " e)))
+      ((res/Ok s)
+       (let* ((port (h3s/h3-server-port s))
+              (a (need "bound connect a" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+              (b (need "bound connect b" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+              ((me (pid TMsg)) (self)))
+         (spawn (lambda () (slow-lane a me)) nil)
+         (spawn (lambda () (slow-lane a me)) nil)
+         (spawn (lambda () (slow-lane b me)) nil)
+         (spawn (lambda () (slow-lane b me)) nil)
+         (let* ((r (await-statuses 4 0 0))
+                (st (need "bound stats" (h3s/h3-server-stats s))))
+           (check (cat "bound 2x200 got " (str (car r))) (fx= (car r) 2))
+           (check (cat "bound 2x503 got " (str (cdr r))) (fx= (cdr r) 2))
+           (check "bound stats busy" (fx= (h3s/h3stats-busy st) 2))
+           (check "bound peak = cap" (fx= (h3s/h3stats-peak-inflight st) 2))
+           (check "bound inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+           (h3s/h3-client-close a)
+           (h3s/h3-client-close b)
+           (check "bound stop" (h3s/h3-server-stop s))
+           4))))))
+
+;; Protocol for mapping worker PIDs to sequential integer IDs during pool-hygiene checks.
+(data PidRegMsg
+  (PidRegId (who (pid sym)) (reply (pid PidRegReply)))
+  (PidRegStop))
+
+;; Reply carrying the integer ID assigned to a worker PID.
+(data PidRegReply
+  (PidRegVal (id i64)))
+
+;; Look up who in pairs (pid . id), returning 0 when absent.
+(def- pid-lookup ((ps (list (pair (pid sym) i64))) (who (pid sym))) -> i64
+  (cond
+    ((null ps) 0)
+    ((equal (car (car ps)) who) (cdr (car ps)))
+    (t (pid-lookup (cdr ps) who))))
+
+;; Actor assigning deterministic sequential integer IDs to each distinct worker PID.
+(def- pid-reg-loop ((ps (list (pair (pid sym) i64))) (nxt i64)) -> sym !actors
+  (recv-match
+    ((PidRegId who reply)
+     (let ((cur (pid-lookup ps who)))
+       (if (fx> cur 0)
+         (progn (send reply (PidRegVal cur)) (pid-reg-loop ps nxt))
+         (progn (send reply (PidRegVal nxt)) (pid-reg-loop (cons (cons who nxt) ps) (fx+ nxt 1))))))
+    ((PidRegStop) 'stopped)))
+
+;; Ask reg for the integer ID of the current worker actor.
+(def- worker-id ((reg (pid PidRegMsg))) -> i64 !actors
+  (let (((me (pid sym)) (self))
+        ((rep (pid PidRegReply)) (self)))
+    (send reg (PidRegId me rep))
+    (recv-match ((PidRegVal id) id) ((:after 5000) 0))))
+
+;; Handler for M1 pool hygiene: /poison leaves both a self-message and a DOWN notice in its mailbox,
+;; /check verifies a zero-wait recv sees an empty mailbox, and /retire503 returns 503 with a stray message.
+(def- hygiene-handler ((reg (pid PidRegMsg)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (let ((path (wt/webreq-path req))
+        (wid (worker-id reg))
+        ((me (pid sym)) (self)))
+    (cond
+      ((equal path "/poison")
+       (let ((child (spawn (lambda () 'bye) nil)))
+         (monitor child)
+         (send me 'stray-leftover)
+         (recv-match ((:after 20) t))
+         (wt/resp-text 200 (str wid))))
+      ((equal path "/check")
+       (let ((seen (recv-match (_ "leaked") ((:after 0) "clean"))))
+         (wt/resp-text 200 (cat (str wid) ":" seen))))
+      ((equal path "/retire503")
+       (progn
+         (send me 'stray-503)
+         (wt/resp-text 503 (str wid))))
+      (t (wt/resp-text 404 "nope")))))
+
+;; Repeatedly poison and check the same H3 connection to verify worker reuse without mailbox leakage.
+(def- hygiene-rounds ((cl h3/H3Client) (n i64) (last-wid str)) -> str (!io !actors)
+  (if (fx<= n 0) last-wid
+    (let* ((r1 (h3s/h3-client-get cl "/poison" 20000))
+           (wid (body-of r1))
+           (r2 (h3s/h3-client-get cl "/check" 20000))
+           (chk (body-of r2)))
+      (check "hygiene poison 200" (fx= (status-of r1) 200))
+      (check "hygiene check 200" (fx= (status-of r2) 200))
+      (check (cat "hygiene pooled worker reused and clean, got " chk " want " wid ":clean")
+        (equal chk (cat wid ":clean")))
+      (hygiene-rounds cl (fx- n 1) wid))))
+
+;; M1 regression: pooled H3 workers drain leftover handler messages and DOWN notices between requests,
+;; and retire cleanly on 5xx responses without leaking state to subsequent requests.
+(def- run-pool-hygiene () -> i64 (!io !actors !fs-ro !try)
+  (let ((reg (spawn (lambda () (pid-reg-loop nil 1)) nil)))
+    (match (h3s/h3-server-start (h3s/h3-default-cfg)
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (hygiene-handler reg req env)))
+      ((res/Err e) (error (cat "h3_server_test FAIL: hygiene start: " e)))
+      ((res/Ok s)
+       (let* ((cl (need "hygiene connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+              (wid (hygiene-rounds cl 4 ""))
+              (r503 (h3s/h3-client-get cl "/retire503" 20000))
+              (rpost (h3s/h3-client-get cl "/check" 20000))
+              (post-body (body-of rpost))
+              (st (need "hygiene stats" (h3s/h3-server-stats s))))
+         (check "hygiene 503 status" (fx= (status-of r503) 503))
+         (check "hygiene 503 ran on pooled worker" (equal (body-of r503) wid))
+         (check "hygiene post-503 status" (fx= (status-of rpost) 200))
+         (check (cat "hygiene post-503 retired worker, got " post-body) (not (equal post-body (cat wid ":clean"))))
+         (check (cat "hygiene post-503 clean mailbox, got " post-body) (not (fx< (string-find post-body ":clean" 0) 0)))
+         (check "hygiene inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+         (h3s/h3-client-close cl)
+         (check "hygiene stop" (h3s/h3-server-stop s))
+         (send reg (PidRegStop))
+         10)))))
+
+;; Synchronize with gate g by requesting a stats snapshot (optionally stopping g).
+(def- gate-snap ((g (pid h3s/H3wMsg)) (tag i64) (stop bool)) -> h3s/H3Stats !actors
+  (let (((me (pid h3s/H3wAck)) (self)))
+    (send g (if stop (h3s/H3wStop me tag) (h3s/H3wQuery me tag)))
+    (recv-match
+      ((h3s/H3wSnap tg st) :when (fx= tg tag) st)
+      ((:after 5000) (error "h3_server_test FAIL: gate-snap timeout")))))
+
+;; Run n acquire/done cycles on gate g for the calling actor, asserting every acquire succeeds.
+(def- gate-cycles ((g (pid h3s/H3wMsg)) (tag i64) (n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (let (((me (pid h3s/H3wAck)) (self)))
+      (send g (h3s/H3wAcquire me tag))
+      (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+        (check (cat "gate cycle acquire ok tag=" (str tag)) ok)
+        (send g (h3s/H3wDone me 200 nil t))
+        (gate-cycles g (fx+ tag 1) (fx- n 1))))))
+
+;; Wait for one actor spawned as a slot holder to acquire a slot, signal drv, then release on 'go.
+(def- gate-holder ((g (pid h3s/H3wMsg)) (tag i64) (drv (pid TMsg))) -> bool !actors
+  (let (((me (pid h3s/H3wAck)) (self)))
+    (send g (h3s/H3wAcquire me tag))
+    (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+      (send drv (TRes tag ok))
+      (recv-match ((:after 100) t))
+      (if ok (send g (h3s/H3wDone me 200 nil t)) nil)
+      ok)))
+
+;; Poll gate g until inflight == 0 and panics >= want-panics (or tries exhausted), avoiding monitor-order races.
+(def- await-gate-state ((g (pid h3s/H3wMsg)) (tag i64) (want-panics i64) (tries i64)) -> h3s/H3Stats !actors
+  (let ((st (gate-snap g tag nil)))
+    (if (or (fx<= tries 0) (and (fx= (h3s/h3stats-inflight st) 0) (fx>= (h3s/h3stats-panics st) want-panics)))
+      st
+      (progn (recv-match ((:after 10) t)) (await-gate-state g (fx+ tag 1) want-panics (fx- tries 1))))))
+
+;; M2 regression: an acquire timeout followed by H3wDone(..., held=nil) and/or worker DOWN must release
+;; the gate slot so subsequent requests never suffer permanent slot loss.
+(def- run-gate-timeout-leak () -> i64 !actors
+  (let* ((g1 (h3s/h3-gate-start 1))
+         ((me (pid h3s/H3wAck)) (self)))
+    ;; Simulate acquire timeout: send Acquire then Done(503, held=nil) without consuming the grant first.
+    (send g1 (h3s/H3wAcquire me 1))
+    (send g1 (h3s/H3wDone me 503 nil nil))
+    ;; Drain the late grant from our mailbox, then verify cap=1 still grants 3 subsequent requests.
+    (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 1) t) ((:after 5000) nil))
+    (gate-cycles g1 2 3)
+    (let ((st1 (gate-snap g1 99 t)))
+      (check "gate1 inflight 0" (fx= (h3s/h3stats-inflight st1) 0))
+      (check "gate1 requests 4" (fx= (h3s/h3stats-requests st1) 4))
+      (check "gate1 busy 1" (fx= (h3s/h3stats-busy st1) 1))
+      (check "gate1 s2xx 3" (fx= (h3s/h3stats-s2xx st1) 3))
+      (check "gate1 panics 0" (fx= (h3s/h3stats-panics st1) 0)))
+    ;; Case 2 (cap=2): one worker times out and exits after Done(held=nil), another exits without Done.
+    (let* ((g2 (h3s/h3-gate-start 2))
+           (w1 (spawn (lambda ()
+                        (let (((wme (pid h3s/H3wAck)) (self)))
+                          (send g2 (h3s/H3wAcquire wme 10))
+                          (send g2 (h3s/H3wDone wme 503 nil nil))
+                          'retired)) nil))
+           (w2 (spawn (lambda ()
+                        (let (((wme (pid h3s/H3wAck)) (self)))
+                          (send g2 (h3s/H3wAcquire wme 11))
+                          (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 11) t) ((:after 5000) nil))
+                          'crashed)) nil))
+           ((drv (pid TMsg)) (self)))
+      (monitor w1)
+      (monitor w2)
+      (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+      (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+      ;; Wait until g2 processes both DOWN notices before testing full cap=2 availability.
+      (let ((mid (await-gate-state g2 50 1 100)))
+        (check "gate2 drained after timeout+crash" (fx= (h3s/h3stats-inflight mid) 0))
+        (check "gate2 panic count 1" (fx= (h3s/h3stats-panics mid) 1)))
+      ;; Both slots of cap=2 must be simultaneously acquirable.
+      (spawn (lambda () (gate-holder g2 20 drv)) nil)
+      (spawn (lambda () (gate-holder g2 21 drv)) nil)
+      (let ((ok2 (await-lanes 2 0)))
+        (check "gate2 both cap=2 slots still available" (fx= ok2 2)))
+      (await-gate-state g2 200 1 100)
+      (let ((st2 (gate-snap g2 399 t)))
+        (check "gate2 final inflight 0" (fx= (h3s/h3stats-inflight st2) 0))
+        (check "gate2 peak 2" (fx= (h3s/h3stats-peak-inflight st2) 2))
+        (check "gate2 final panics 1" (fx= (h3s/h3stats-panics st2) 1))))
+    6))
+
+;; Poll QUIC connection stats until peer-code == want or tries run out.
+(def- await-peer-code ((qc q/QuicConn) (want i64) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats qc)))
+    (cond
+      ((and (not (null st)) (fx= (q/quicstats-peer-code st) want)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 25) t)) (await-peer-code qc want (fx- tries 1)))))))
+
+;; C3-M2 live regression: default H3 server (qpack-cap == 0) immediately closes with 513 when a peer sends
+;; a 64 KiB Insert With Literal Name header prefix on QPACK encoder stream 0x02 (without sending the 64 KiB body).
+(def- run-qpack-enc-cap0-live () -> i64 (!io !actors !fs-ro !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg)
+           (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+    ((res/Err e) (error (cat "h3_server_test FAIL: qpack-cap0 start: " e)))
+    ((res/Ok s)
+     (let* ((cl (need "qpack-cap0 connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+            (qc (h3/h3client-conn cl))
+            (us (q/quic-open-stream qc nil))
+            (pfx64k (qp/qpack-encode-int 64 5 65536)))
+       (check "c3-m2 live: opened uni stream 0x02" (fx>= us 0))
+       (check "c3-m2 live: sent 0x02 + 64 KiB prefix" (q/quic-stream-send qc us (cat (bytes-byte 2) pfx64k) nil))
+       (check "c3-m2 live: server immediately closes with QPACK_ENCODER_STREAM_ERROR (513)"
+         (await-peer-code qc 513 80))
+       (h3s/h3-client-close cl)
+       (check "c3-m2 live: server stop" (h3s/h3-server-stop s))
+       1))))
+
+;; Run every phase and print the PASS summary.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
+         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (fx+ (run-gate-timeout-leak) (run-qpack-enc-cap0-live)))))))
+    (print (cat "PASS h3_server_test: units="
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
+                                                                                     (fx+ (test-qpack-enc-cap-and-trickle)
+                                                                                          (test-qpack-interim-deadline)))))))
+                " live-requests=" (str reqs)))
+    0))

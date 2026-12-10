@@ -1,0 +1,548 @@
+;;; lib/age.aln -- Pure C2SP age-encryption.org/v1 file encryption format
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; Implements the X25519 recipient profile of C2SP age v1: Bech32 age1... recipients and
+;;; AGE-SECRET-KEY-1... identities, strict header grammar and HMAC-SHA256 header MAC,
+;;; single- and multi-recipient X25519 key wrapping (HKDF-SHA256 + ChaCha20-Poly1305
+;;; with all-zero DH rejection), and STREAM 64 KiB chunked ChaCha20-Poly1305 payloads
+;;; with strict pre-allocation limits and zero raises on untrusted inputs.
+
+(module age
+  (import result :as res)
+  (import crypto :as c)
+  (import bech32 :as b32)
+  (import argon2 :as a2)
+  (export AgeLimits make-agelimits age-default-limits age-limits
+          agelimits-max-header-bytes agelimits-max-stanzas agelimits-max-stanza-args
+          agelimits-max-stanza-body-bytes agelimits-max-payload-bytes
+          AgeIdentity make-ageidentity ageidentity-secret-key ageidentity-public-key
+          ageidentity-recipient ageidentity-identity-str
+          AgeStanza make-agestanza agestanza-kind agestanza-args agestanza-body
+          AgeHeader make-ageheader ageheader-stanzas ageheader-header-no-mac
+          ageheader-mac ageheader-payload-offset
+          age-identity-from-secret age-parse-identity age-parse-recipient
+          age-parse-header age-parse-header-limits
+          age-encrypt-x25519 age-encrypt-x25519-multi
+          age-decrypt-x25519 age-decrypt-x25519-limits age-decrypt-x25519-identities)
+
+  ;; Pre-allocation resource bounds enforced while parsing untrusted age headers and payloads.
+  (struct AgeLimits
+    (max-header-bytes i64)
+    (max-stanzas i64)
+    (max-stanza-args i64)
+    (max-stanza-body-bytes i64)
+    (max-payload-bytes i64))
+
+  ;; Parsed or derived X25519 age identity with raw keys and canonical Bech32 encodings.
+  (struct AgeIdentity
+    (secret-key str)
+    (public-key str)
+    (recipient str)
+    (identity-str str))
+
+  ;; One decoded recipient stanza from an age v1 header.
+  (struct AgeStanza
+    (kind str)
+    (args (list str))
+    (body str))
+
+  ;; Parsed age v1 header with stanzas, authenticated prefix (up to "---"), raw 32-byte MAC, and payload offset.
+  (struct AgeHeader
+    (stanzas (list AgeStanza))
+    (header-no-mac str)
+    (mac str)
+    (payload-offset i64))
+
+  ;; Safe default limits (64 KiB header, 1024 stanzas, 64 args/stanza, 16 KiB stanza body, 64 MiB payload).
+  (def age-default-limits () -> AgeLimits
+    (make-agelimits 65536 1024 64 16384 67108864))
+
+  ;; Clamp x into [lo, hi].
+  (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Clamp upper bounds into the implementation range, honoring zero to forbid a field or payload.
+  (def age-limits ((max-header-bytes i64) (max-stanzas i64) (max-stanza-args i64)
+                   (max-stanza-body-bytes i64) (max-payload-bytes i64)) -> AgeLimits
+    (make-agelimits
+      (clamp-i64 max-header-bytes 0 16777216)
+      (clamp-i64 max-stanzas 0 65536)
+      (clamp-i64 max-stanza-args 0 1024)
+      (clamp-i64 max-stanza-body-bytes 0 4194304)
+      (clamp-i64 max-payload-bytes 0 67108864)))
+
+  ;; Return 12 zero bytes for X25519 key-wrap ChaCha20-Poly1305 AEAD nonce.
+  (def- zero-nonce12 () -> str
+    (cat (bytes-u64 0) (bytes-u32 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Bech32 X25519 Recipients (age1...) and Identities (AGE-SECRET-KEY-1...)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derive a full AgeIdentity (public key, age1... recipient, AGE-SECRET-KEY-1... string) from a 32-byte scalar.
+  (def age-identity-from-secret ((secret32 str)) -> (res/Result AgeIdentity str)
+    (if (not (fx= (len secret32) 32))
+      (res/Err "age: X25519 secret key must be 32 bytes")
+      (match (c/x25519-base secret32)
+        ((res/Err e) (res/Err (cat "age: " e)))
+        ((res/Ok pub)
+         (match (b32/bech32-encode-bytes "age" pub)
+           ((res/Err e) (res/Err (cat "age: " e)))
+           ((res/Ok rec)
+            (match (b32/bech32-encode-bytes-upper "AGE-SECRET-KEY-" secret32)
+              ((res/Err e) (res/Err (cat "age: " e)))
+              ((res/Ok id-str) (res/Ok (make-ageidentity secret32 pub rec id-str))))))))))
+
+  ;; Parse a canonical uppercase AGE-SECRET-KEY-1... Bech32 identity string into an AgeIdentity.
+  (def age-parse-identity ((s str)) -> (res/Result AgeIdentity str)
+    (cond
+      ((or (fx< (len s) 17) (not (string-eq-at s 0 "AGE-SECRET-KEY-1")))
+       (res/Err "age: identity must be canonical uppercase AGE-SECRET-KEY-1..."))
+      (t
+       (match (b32/bech32-decode-bytes s)
+         ((res/Err e) (res/Err (cat "age: " e)))
+         ((res/Ok dec)
+          (cond
+            ((not (equal (b32/bech32decoded-hrp dec) "age-secret-key-"))
+             (res/Err "age: unexpected identity HRP"))
+            ((not (fx= (len (b32/bech32decoded-data dec)) 32))
+             (res/Err "age: identity key must decode to 32 bytes"))
+            (t (age-identity-from-secret (b32/bech32decoded-data dec)))))))))
+
+  ;; Parse a canonical lowercase age1... Bech32 recipient string into its raw 32-byte X25519 public key.
+  (def age-parse-recipient ((s str)) -> (res/Result str str)
+    (cond
+      ((or (fx< (len s) 5) (not (string-eq-at s 0 "age1")))
+       (res/Err "age: recipient must be canonical lowercase age1..."))
+      (t
+       (match (b32/bech32-decode-bytes s)
+         ((res/Err e) (res/Err (cat "age: " e)))
+         ((res/Ok dec)
+          (let ((pub (b32/bech32decoded-data dec)))
+            (cond
+              ((not (equal (b32/bech32decoded-hrp dec) "age"))
+               (res/Err "age: unexpected recipient HRP"))
+              ((not (fx= (len pub) 32))
+               (res/Err "age: recipient public key must decode to 32 bytes"))
+              (t (res/Ok pub)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Strict C2SP age v1 Header Parser & Serializer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Find the next LF (0x0A) byte in s[i..end), returning its index or -1 if absent.
+  (def- find-lf ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (byte s i) 10) i)
+      (t (find-lf s (fx+ i 1) end))))
+
+  ;; Validate printable non-space ASCII (0x21..0x7E) and split single-SP-separated stanza arguments.
+  (def- parse-args-loop ((s str) (i i64) (end i64) (arg-start i64) (max-args i64)
+                         (cnt i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i end)
+      (cond
+        ((fx= i arg-start)
+         (res/Err "age: empty or trailing-space stanza argument"))
+        ((fx>= cnt max-args)
+         (res/Err "age: stanza argument count exceeds limit"))
+        (t (res/Ok (reverse (cons (sub s arg-start end) acc)))))
+      (let ((ch (byte s i)))
+        (cond
+          ((fx= ch 32)
+           (cond
+             ((fx= i arg-start) (res/Err "age: empty stanza argument"))
+             ((fx>= (fx+ cnt 1) max-args)
+              (res/Err "age: stanza argument count exceeds limit"))
+             (t
+              (parse-args-loop s (fx+ i 1) end (fx+ i 1) max-args (fx+ cnt 1) (cons (sub s arg-start i) acc)))))
+          ((or (fx< ch 33) (fx> ch 126))
+           (res/Err "age: invalid byte in stanza header line"))
+          (t (parse-args-loop s (fx+ i 1) end arg-start max-args cnt acc))))))
+
+  ;; Decode stanza body lines (0+ full 64-char canonical Base64 lines followed by one <64-char final line).
+  (def- parse-body-loop ((data str) (pos i64) (hdr-lim i64) (max-body i64)
+                         (acc-bytes i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+    (let ((lf (find-lf data pos hdr-lim)))
+      (if (fx< lf 0)
+        (res/Err "age: unterminated stanza body or header exceeds limit")
+        (let ((llen (fx- lf pos)))
+          (cond
+            ((fx> llen 64) (res/Err "age: stanza body line exceeds 64 characters"))
+            (t
+             (let ((est (fx/ (fx* llen 3) 4)))
+               (if (fx> (fx+ acc-bytes est) max-body)
+                 (res/Err "age: stanza body exceeds max-stanza-body-bytes")
+                 (match (a2/b64-std-nopad-decode (sub data pos lf))
+                   ((res/Err _e) (res/Err "age: invalid base64 in stanza body"))
+                   ((res/Ok dec)
+                    (let* ((next-pos (fx+ lf 1))
+                           ((sb1 !strbuf) (strbuf-push-str! sb dec)))
+                      (if (fx< llen 64)
+                        (res/Ok (cons (strbuf-to-str sb1) next-pos))
+                        (parse-body-loop data next-pos hdr-lim max-body (fx+ acc-bytes (len dec)) sb1)))))))))))))
+
+  ;; Parse recipient stanzas until the "--- <mac>\n" footer line under strict AgeLimits.
+  (def- parse-stanzas-loop ((data str) (pos i64) (hdr-lim i64) (lim AgeLimits)
+                            (cnt i64) (acc (list AgeStanza))) -> (res/Result AgeHeader str)
+    (let ((lf (find-lf data pos hdr-lim)))
+      (if (fx< lf 0)
+        (res/Err "age: unterminated header or header exceeds max-header-bytes")
+        (let ((llen (fx- lf pos)))
+          (cond
+            ((and (fx>= llen 4) (string-eq-at data pos "--- "))
+             (cond
+               ((fx= cnt 0)
+                (res/Err "age: header must contain at least one recipient stanza"))
+               ((not (fx= llen 47))
+                (res/Err "age: invalid header MAC base64 length"))
+               (t
+                (match (a2/b64-std-nopad-decode (sub data (fx+ pos 4) lf))
+                    ((res/Err _e) (res/Err "age: invalid header MAC base64"))
+                    ((res/Ok mac)
+                     (if (not (fx= (len mac) 32))
+                       (res/Err "age: decoded header MAC must be 32 bytes")
+                       (res/Ok (make-ageheader (reverse acc) (sub data 0 (fx+ pos 3)) mac (fx+ lf 1)))))))))
+            ((and (fx>= llen 3) (string-eq-at data pos "-> "))
+             (if (fx>= cnt (agelimits-max-stanzas lim))
+               (res/Err "age: recipient stanza count exceeds limit")
+               (match (parse-args-loop data (fx+ pos 3) lf (fx+ pos 3) (fx+ 1 (agelimits-max-stanza-args lim)) 0 nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok arg-list)
+                  (match (parse-body-loop data (fx+ lf 1) hdr-lim (agelimits-max-stanza-body-bytes lim) 0 (strbuf-new 64))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let ((st (make-agestanza (car arg-list) (cdr arg-list) (car pr))))
+                       (parse-stanzas-loop data (cdr pr) hdr-lim lim (fx+ cnt 1) (cons st acc)))))))))
+            (t (res/Err "age: unexpected line in header")))))))
+
+  ;; Parse and strictly validate an age-encryption.org/v1 header under explicit limits.
+  (def age-parse-header-limits ((data str) (limits AgeLimits)) -> (res/Result AgeHeader str)
+    (let* ((n (len data))
+           (lim (age-limits (agelimits-max-header-bytes limits) (agelimits-max-stanzas limits)
+                  (agelimits-max-stanza-args limits) (agelimits-max-stanza-body-bytes limits)
+                  (agelimits-max-payload-bytes limits)))
+           (hdr-lim (let ((mh (agelimits-max-header-bytes lim))) (if (fx< n mh) n mh))))
+      (cond
+        ((or (fx< n 22) (not (string-eq-at data 0 "age-encryption.org/v1\n")))
+         (res/Err "age: missing or invalid version header"))
+        (t (parse-stanzas-loop data 22 hdr-lim lim 0 nil)))))
+
+  ;; Parse and strictly validate an age-encryption.org/v1 header under default safe limits.
+  (def age-parse-header ((data str)) -> (res/Result AgeHeader str)
+    (age-parse-header-limits data (age-default-limits)))
+
+  ;; Append space-prefixed stanza arguments into sb.
+  (def- push-stanza-args ((sb !strbuf) (args (list str))) -> !strbuf
+    (if (null args)
+      sb
+      (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (car args))))
+        (push-stanza-args sb2 (cdr args)))))
+
+  ;; Emit stanza body wrapped at 48 raw bytes (64 Base64 chars) per line, always ending with a <64-char line.
+  (def- push-stanza-body ((sb !strbuf) (body str) (pos i64) (n i64)) -> (res/Result str str)
+    (let ((rem (fx- n pos)))
+      (if (fx>= rem 48)
+        (match (a2/b64-std-nopad-encode (sub body pos (fx+ pos 48)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok line)
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb line))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+             (push-stanza-body sb2 body (fx+ pos 48) n))))
+        (match (a2/b64-std-nopad-encode (sub body pos n))
+          ((res/Err e) (res/Err e))
+          ((res/Ok tail)
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb tail))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+             (res/Ok (strbuf-to-str sb2))))))))
+
+  ;; Serialize one stanza ("-> kind args...\n" + wrapped Base64 body).
+  (def- format-stanza ((st AgeStanza)) -> (res/Result str str)
+    (let* (((sb !strbuf) (strbuf-new 128))
+           ((sb !strbuf) (strbuf-push-str! sb "-> "))
+           ((sb !strbuf) (strbuf-push-str! sb (agestanza-kind st)))
+           ((sb !strbuf) (push-stanza-args sb (agestanza-args st)))
+           ((sb !strbuf) (strbuf-push-byte! sb 10))
+           (body (agestanza-body st)))
+      (push-stanza-body sb body 0 (len body))))
+
+  ;; Serialize all stanzas and join with version header and "---" MAC footer.
+  (def- format-stanzas-loop ((stanzas (list AgeStanza)) (acc (list str))) -> (res/Result str str)
+    (if (null stanzas)
+      (res/Ok (bytes-concat (reverse (cons "---" acc))))
+      (match (format-stanza (car stanzas))
+        ((res/Err e) (res/Err e))
+        ((res/Ok piece) (format-stanzas-loop (cdr stanzas) (cons piece acc))))))
+
+  ;; Compute the 32-byte HMAC-SHA256 header MAC over header-no-mac using HKDF(file-key, "", "header").
+  (def- compute-header-mac ((file-key str) (header-no-mac str)) -> (res/Result str str)
+    (match (c/hkdf-sha256 "" file-key "header" 32)
+      ((res/Err e) (res/Err (cat "age: " e)))
+      ((res/Ok mac-key) (res/Ok (c/hmac-sha256 mac-key header-no-mac)))))
+
+  ;; Serialize a complete authenticated age v1 header ending with "--- <mac-b64>\n".
+  (def- build-header ((stanzas (list AgeStanza)) (file-key str)) -> (res/Result str str)
+    (match (format-stanzas-loop stanzas (list "age-encryption.org/v1\n"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok no-mac)
+       (match (compute-header-mac file-key no-mac)
+         ((res/Err e) (res/Err e))
+         ((res/Ok mac)
+          (match (a2/b64-std-nopad-encode mac)
+            ((res/Err e) (res/Err (cat "age: " e)))
+            ((res/Ok mac-b64) (res/Ok (cat no-mac " " mac-b64 "\n")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. X25519 Key Wrapping and Unwrapping (C2SP age v1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wrap a 16-byte file key into an X25519 recipient stanza using recipient-pub and ephemeral-secret.
+  (def- wrap-x25519 ((recipient-str str) (eph-secret str) (file-key str)) -> (res/Result AgeStanza str)
+    (if (not (fx= (len eph-secret) 32))
+      (res/Err "age: X25519 ephemeral secret must be 32 bytes")
+      (match (age-parse-recipient recipient-str)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r-pub)
+         (match (c/x25519-base eph-secret)
+           ((res/Err e) (res/Err (cat "age: " e)))
+           ((res/Ok eph-share)
+            (match (c/x25519 eph-secret r-pub)
+              ((res/Err e) (res/Err (cat "age: " e)))
+              ((res/Ok shared)
+               (match (c/hkdf-sha256 (cat eph-share r-pub) shared "age-encryption.org/v1/X25519" 32)
+                 ((res/Err e) (res/Err (cat "age: " e)))
+                 ((res/Ok wrap-key)
+                  (match (c/chacha20-poly1305-seal wrap-key (zero-nonce12) "" file-key)
+                    ((res/Err e) (res/Err (cat "age: " e)))
+                    ((res/Ok wrapped)
+                     (match (a2/b64-std-nopad-encode eph-share)
+                       ((res/Err e) (res/Err (cat "age: " e)))
+                       ((res/Ok eph-b64) (res/Ok (make-agestanza "X25519" (list eph-b64) wrapped))))))))))))))))
+
+  ;; Build X25519 recipient stanzas for parallel lists of recipients and ephemeral secrets.
+  (def- wrap-x25519-list ((recs (list str)) (ephs (list str)) (file-key str)
+                          (acc (list AgeStanza))) -> (res/Result (list AgeStanza) str)
+    (cond
+      ((and (null recs) (null ephs))
+       (if (null acc) (res/Err "age: at least one recipient is required") (res/Ok (reverse acc))))
+      ((or (null recs) (null ephs))
+       (res/Err "age: recipients and ephemeral-secrets lengths must match"))
+      (t
+       (match (wrap-x25519 (car recs) (car ephs) file-key)
+         ((res/Err e) (res/Err e))
+         ((res/Ok st) (wrap-x25519-list (cdr recs) (cdr ephs) file-key (cons st acc)))))))
+
+  ;; Strictly validate an X25519 stanza and try unwrapping with id; returns Ok(fk) on match, Ok(nil) on mismatch, Err on malformed/low-order.
+  (def- try-unwrap-x25519 ((id AgeIdentity) (st AgeStanza)) -> (res/Result (? str) str)
+    (if (not (equal (agestanza-kind st) "X25519"))
+      (res/Ok nil)
+      (let ((args (agestanza-args st))
+            (body (agestanza-body st)))
+        (cond
+          ((not (fx= (len args) 1)) (res/Err "age: malformed X25519 stanza argument count"))
+          ((not (fx= (len (car args)) 43)) (res/Err "age: malformed X25519 ephemeral share length"))
+          ((not (fx= (len body) 32)) (res/Err "age: malformed X25519 stanza body length"))
+          (t
+           (match (a2/b64-std-nopad-decode (car args))
+             ((res/Err _e) (res/Err "age: invalid base64 in X25519 ephemeral share"))
+             ((res/Ok eph-share)
+              (if (not (fx= (len eph-share) 32))
+                (res/Err "age: X25519 ephemeral share must decode to 32 bytes")
+                (match (c/x25519 (ageidentity-secret-key id) eph-share)
+                  ((res/Err _e) (res/Err "age: low-order X25519 ephemeral share"))
+                  ((res/Ok shared)
+                   (match (c/hkdf-sha256 (cat eph-share (ageidentity-public-key id)) shared "age-encryption.org/v1/X25519" 32)
+                     ((res/Err e) (res/Err (cat "age: " e)))
+                     ((res/Ok wrap-key)
+                      (match (c/chacha20-poly1305-open wrap-key (zero-nonce12) "" body)
+                        ((res/Err _e) (res/Ok nil))
+                        ((res/Ok fk)
+                         (if (fx= (len fk) 16) (res/Ok fk) (res/Err "age: unwrapped file key is not 16 bytes"))))))))))))))))
+
+  ;; Scan all stanzas with one identity, rejecting any structurally invalid X25519 stanza even after a match.
+  (def- unwrap-with-id ((id AgeIdentity) (stanzas (list AgeStanza)) (found (? str))) -> (res/Result (? str) str)
+    (if (null stanzas)
+      (res/Ok found)
+      (match (try-unwrap-x25519 id (car stanzas))
+        ((res/Err e) (res/Err e))
+        ((res/Ok fk)
+         (unwrap-with-id id (cdr stanzas) (if (null found) fk found))))))
+
+  ;; Try a list of parsed identities across header stanzas to recover the 16-byte file key.
+  (def- unwrap-with-ids ((ids (list AgeIdentity)) (stanzas (list AgeStanza))) -> (res/Result str str)
+    (if (null ids)
+      (res/Err "age: no identity matched any recipient stanza")
+      (match (unwrap-with-id (car ids) stanzas nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok fk)
+         (if (null fk)
+           (unwrap-with-ids (cdr ids) stanzas)
+           (res/Ok fk))))))
+
+  ;; Bound asymmetric work across both caller identities and attacker-supplied X25519 stanzas.
+  (def- x25519-work-fits? ((stanzas (list AgeStanza)) (identities i64) (fuel i64)) -> bool
+    (cond
+      ((fx< fuel 0) nil)
+      ((null stanzas) t)
+      (t (x25519-work-fits? (cdr stanzas) identities
+           (if (equal (agestanza-kind (car stanzas)) "X25519") (fx- fuel identities) fuel)))))
+
+  ;; Parse a list of identity strings into validated AgeIdentity records.
+  (def- parse-identities-loop ((strs (list str)) (acc (list AgeIdentity))) -> (res/Result (list AgeIdentity) str)
+    (if (null strs)
+      (if (null acc) (res/Err "age: at least one identity is required") (res/Ok (reverse acc)))
+      (match (age-parse-identity (car strs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok id) (parse-identities-loop (cdr strs) (cons id acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. STREAM 64 KiB Chunked ChaCha20-Poly1305 Payload
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a 12-byte STREAM chunk nonce: 11-byte big-endian chunk counter + 1-byte final flag (0x00 or 0x01).
+  (def- stream-nonce ((ctr i64) (final bool)) -> str
+    (let* ((hi (fxand (fxshr ctr 32) 4294967295))
+           (lo (fxand ctr 4294967295))
+           ((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr hi 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr hi 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr hi 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand hi 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr lo 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr lo 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr lo 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand lo 255))))
+      (strbuf-to-str (strbuf-push-byte! sb (if final 1 0)))))
+
+  ;; Encrypt plaintext chunks (64 KiB each) into sb via zero-copy AEAD spans and STREAM final-chunk flag.
+  (def- stream-encrypt-loop ((key str) (pt str) (pos i64) (n i64) (ctr i64) (sb !strbuf)) -> (res/Result str str)
+    (let* ((end-raw (fx+ pos 65536))
+           (end (if (fx< end-raw n) end-raw n))
+           (is-final (fx>= end n)))
+      (match (c/chacha20-poly1305-seal-span key (stream-nonce ctr is-final) "" pt pos end)
+        ((res/Err e) (res/Err (cat "age: " e)))
+        ((res/Ok ct)
+         (let (((sb1 !strbuf) (strbuf-push-str! sb ct)))
+           (if is-final
+             (res/Ok (strbuf-to-str sb1))
+             (stream-encrypt-loop key pt end n (fx+ ctr 1) sb1)))))))
+
+  ;; Decrypt STREAM chunks from data[pos..end) via zero-copy AEAD spans, enforcing non-empty non-first final chunk.
+  (def- stream-decrypt-loop ((key str) (data str) (pos i64) (end i64) (ctr i64) (sb !strbuf)) -> (res/Result str str)
+    (let ((rem (fx- end pos)))
+      (cond
+        ((fx> rem 65552)
+         (match (c/chacha20-poly1305-open-span key (stream-nonce ctr nil) "" data pos (fx+ pos 65552))
+           ((res/Err _e) (res/Err "age: payload chunk authentication failed"))
+           ((res/Ok pt)
+            (stream-decrypt-loop key data (fx+ pos 65552) end (fx+ ctr 1) (strbuf-push-str! sb pt)))))
+        ((fx< rem 16) (res/Err "age: truncated final payload chunk"))
+        ((and (fx> ctr 0) (fx= rem 16)) (res/Err "age: empty non-first final chunk"))
+        (t
+         (match (c/chacha20-poly1305-open-span key (stream-nonce ctr t) "" data pos end)
+           ((res/Err _e) (res/Err "age: final payload chunk authentication failed"))
+           ((res/Ok pt) (res/Ok (strbuf-to-str (strbuf-push-str! sb pt)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. High-Level Encrypt & Decrypt Entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Measure the fixed-width X25519 header before wrapping so the default reader can always parse it.
+  (def- x25519-header-fits? ((recipients (list str)) (fuel i64)) -> bool
+    (cond
+      ((fx< fuel 0) nil)
+      ((null recipients) t)
+      (t (x25519-header-fits? (cdr recipients) (fx- fuel 98)))))
+
+  ;; Encrypt to age1... recipients with fresh caller-supplied file key, ephemerals, and payload nonce.
+  (def age-encrypt-x25519-multi ((recipients (list str)) (plaintext str) (file-key str)
+                                 (ephemeral-secrets (list str)) (payload-nonce str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len file-key) 16)) (res/Err "age: file key must be 16 bytes"))
+      ((not (fx= (len payload-nonce) 16)) (res/Err "age: payload nonce must be 16 bytes"))
+      ;; The intro and MAC footer occupy 70 bytes; each X25519 stanza occupies 98 bytes.
+      ((not (x25519-header-fits? recipients (fx- (agelimits-max-header-bytes (age-default-limits)) 70)))
+       (res/Err "age: recipient header exceeds default header limit"))
+      (t
+       (match (wrap-x25519-list recipients ephemeral-secrets file-key nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok stanzas)
+          (match (build-header stanzas file-key)
+            ((res/Err e) (res/Err e))
+            ((res/Ok hdr)
+             (let* ((pt-len (len plaintext))
+                    (nchunks (if (fx= pt-len 0) 1 (fx/ (fx+ pt-len 65535) 65536)))
+                    (out-len (fx+ (len hdr) (fx+ 16 (fx+ pt-len (fx* nchunks 16))))))
+               (if (fx> out-len 67108864)
+                 (res/Err "age: encrypted output exceeds 64 MiB string limit")
+                 (match (c/hkdf-sha256 payload-nonce file-key "payload" 32)
+                   ((res/Err e) (res/Err (cat "age: " e)))
+                   ((res/Ok payload-key)
+                    (let* (((sb !strbuf) (strbuf-new out-len))
+                           ((sb !strbuf) (strbuf-push-str! sb hdr))
+                           ((sb !strbuf) (strbuf-push-str! sb payload-nonce)))
+                      (stream-encrypt-loop payload-key plaintext 0 pt-len 0 sb)))))))))))))
+
+  ;; Encrypt plaintext to a single age1... X25519 recipient with deterministic file-key, ephemeral secret, and payload nonce.
+  (def age-encrypt-x25519 ((recipient str) (plaintext str) (file-key str)
+                           (ephemeral-secret str) (payload-nonce str)) -> (res/Result str str)
+    (age-encrypt-x25519-multi (list recipient) plaintext file-key (list ephemeral-secret) payload-nonce))
+
+  ;; Open the payload only after authenticating the exact raw header, including the footer marker.
+  (def- open-payload ((ciphertext str) (hdr AgeHeader) (file-key str) (max-payload i64)) -> (res/Result str str)
+    (match (compute-header-mac file-key (ageheader-header-no-mac hdr))
+      ((res/Err e) (res/Err e))
+      ((res/Ok expected-mac)
+       (if (not (c/ct-eq expected-mac (ageheader-mac hdr)))
+         (res/Err "age: header MAC verification failed")
+         (let* ((poff (ageheader-payload-offset hdr))
+                (ct-start (fx+ poff 16))
+                (end (len ciphertext))
+                (ct-len (fx- end ct-start))
+                (tail (fxmod ct-len 65552))
+                (nchunks (fx/ (fx+ ct-len 65551) 65552))
+                (est-pt (fx- ct-len (fx* nchunks 16))))
+           (cond
+             ((fx< ct-len 16) (res/Err "age: truncated payload"))
+             ((and (fx> tail 0) (fx< tail 16)) (res/Err "age: truncated final payload chunk"))
+             ((fx> est-pt max-payload) (res/Err "age: payload exceeds max-payload-bytes limit"))
+             (t
+              (match (c/hkdf-sha256 (sub ciphertext poff ct-start) file-key "payload" 32)
+                ((res/Err e) (res/Err (cat "age: " e)))
+                ((res/Ok key)
+                 (stream-decrypt-loop key ciphertext ct-start end 0 (strbuf-new est-pt)))))))))))
+
+  ;; Decrypt with at most 64 identities and 1024 candidate X25519 unwraps in total.
+  (def age-decrypt-x25519-identities ((identities (list str)) (ciphertext str)
+                                      (limits AgeLimits)) -> (res/Result str str)
+    (let ((nids (len identities)))
+      (cond
+        ((fx= nids 0) (res/Err "age: at least one identity is required"))
+        ((fx> nids 64) (res/Err "age: identity count exceeds limit"))
+        (t
+         (match (age-parse-header-limits ciphertext limits)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hdr)
+            (let ((stanzas (ageheader-stanzas hdr)))
+              (if (not (x25519-work-fits? stanzas nids 1024))
+                (res/Err "age: X25519 unwrap work exceeds limit")
+                (match (parse-identities-loop identities nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ids)
+                   (match (unwrap-with-ids ids stanzas)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok file-key)
+                      (open-payload ciphertext hdr file-key
+                        (clamp-i64 (agelimits-max-payload-bytes limits) 0 67108864))))))))))))))
+
+  ;; Decrypt an age v1 ciphertext with one AGE-SECRET-KEY-1... identity under explicit limits.
+  (def age-decrypt-x25519-limits ((identity-str str) (ciphertext str) (limits AgeLimits)) -> (res/Result str str)
+    (age-decrypt-x25519-identities (list identity-str) ciphertext limits))
+
+  ;; Decrypt an age v1 ciphertext with one AGE-SECRET-KEY-1... identity under default safe limits.
+  (def age-decrypt-x25519 ((identity-str str) (ciphertext str)) -> (res/Result str str)
+    (age-decrypt-x25519-identities (list identity-str) ciphertext (age-default-limits))))

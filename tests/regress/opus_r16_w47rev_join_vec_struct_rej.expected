@@ -1,0 +1,1 @@
+COMPILE-ERROR: at cannot type an element of (or (vec i64) struct:box)

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: a projection bound to a concrete effectful function type (!io) keeps its effect through the
+;; projection, so the closure the generic returns charges its caller with !io.
+(trait (Runner c) (:type Act) (act-of ((x c)) -> Act (!io !dyn)))
+(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))
+(impl (Runner i64) (:type Act (fn (i64) i64 !io))
+  (def act-of ((x i64)) -> (fn (i64) i64 !io) (!io !dyn) (lambda ((n i64)) -> i64 (+ x (bump-io n)))))
+(def (run-it c :where (Runner c)) ((x c)) -> (Act c) (!io !dyn) (act-of x))
+(def main () -> i64 (!io !dyn) (funcall (run-it 40) 41))

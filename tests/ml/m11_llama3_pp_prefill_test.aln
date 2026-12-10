@@ -1,0 +1,211 @@
+#!/usr/bin/env alien-run
+;;; W7 R2 regression test for the Llama-3 pipeline-parallel prefill twin (INIT options "spec=8,pp", graph mode 0;
+;;; scaled8 fixture: 4 layers, 8 KV heads; 4 ranks = 4 stages of one layer). Invariants checked on every rank:
+;;;   1. reference: a TP = 4 B = 1 engine (bi) prefills a 37-token prompt token by token, then decodes 12 tokens.
+;;;   2. pp: the same B = 1 engine parked, the pp twin prefills the prompt through the 4-stage pipeline (R = 8 rows per
+;;;      chunk, 5 chunks, the last one partial), hands every layer's KV heads to the TP ranks (LLAMA3_PP_FILL), the TP
+;;;      engine resumes after the prompt and decodes: the first token, the 12 decoded tokens and the last step's full
+;;;      logits (which read the whole handed-off KV history) equal the reference bit for bit.
+;;;   3. a second fill on the same twins (another prompt) matches its own token-by-token reference too.
+;;;   4. pp is refused with graph mode 1 and without spec; PP_FILL without a parked TP engine fails on every rank and
+;;;      leaves the group usable; hostile PP_FILL requests (stale handle, n = 0, n past the capacity, non-numeric or
+;;;      missing fields) fail on every rank and a valid fill afterwards still matches the reference.
+;;;   5. no handles or graphs leak; all ranks agree on every token.
+;;; Compile from the repository root, then run under four GPU locks:
+;;;   build/alien --lib-dir lib --file tests/ml/m11_llama3_pp_prefill_test.aln --out-elf /path/to/pp
+;;;   /path/to/pp --call main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+
+;; Turns a failed operation into a test failure with its label and daemon response.
+(def- must ((label str) (result (pair sym any))) -> any
+  (if (eq (car result) 'ok) (cdr result) (error (cat label " failed. " (str (cdr result))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error label)))
+
+;; Value after key in args, or fallback.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; A prompt of n tokens with stride k (fixture vocabulary 1024).
+(def- prompt ((i i64) (n i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (prompt (fx+ i 1) n k (cons (fxmod (fx+ 11 (fx* i k)) 1024) acc))))
+
+;; n greedy decode steps after `first`: the token list including first.
+(def- decode ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc) (decode sess (fx- n 1) (cons (nth 4 (must "decode" (l3/l3-run! sess 1))) acc))))
+
+;; Values of v[i..n) scaled to exact integers (bf16 values times 2^24), reversed onto acc.
+(def- vec-bits ((v f32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (vec-bits v (fx+ i 1) n (cons (f64->int (f64* (f32-vec-ref v i) 16777216.0)) acc))))
+
+;; Bit patterns of the last run's logits.
+(def- logits-now ((sess rt/RtSession)) -> (list i64) (!io !fs-ro !net !try)
+  (let ((v (must "download logits" (rt/rt-download-bf16 sess (must "logits handle" (l3/l3-logits! sess))))))
+    (vec-bits v 0 (f32-vec-len v) nil)))
+
+;; Token-by-token reference on a fresh TP B = 1 bi engine: first token, 12 decoded, last logits.
+(def- reference ((sess rt/RtSession) (pg i64) (ids (list i64))) -> (list i64) (!io !fs-ro !net !try)
+  (must "open reference" (l3/l3-open-opts! sess pg "scaled8" 1 128 1 "fixture" "bi"))
+  (let* ((first (must "token prefill" (l3/l3-prefill-tokens! sess ids)))
+         (toks (append (decode sess 12 (list first)) (logits-now sess))))
+    (must "close reference" (l3/l3-close! sess))
+    toks))
+
+;; One pp fill of ids on the open twins (pp twin current, TP engine parked), resume, 12 decode steps: tokens + logits.
+;; Leaves the TP engine current.
+(def- pp-run ((sess rt/RtSession) (ids (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (let* ((r (must "pp fill" (l3/l3-pp-prefill! sess ids)))
+         (_s (must "unpark TP engine" (l3/l3-aux-swap! sess)))
+         (_r (must "resume" (l3/l3-resume! sess (length ids) (list (nth 1 r))))))
+    (append (decode sess 12 (list (nth 1 r))) (logits-now sess))))
+
+;; Opens the TP engine (parked) and the pp twin, fills two prompts, closes both; (first-run . second-run).
+(def- pp-both ((sess rt/RtSession) (pg i64) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+  (!io !fs !fs-ro !net !try)
+  (must "open TP engine" (l3/l3-open-opts! sess pg "scaled8" 1 128 1 "fixture" "bi"))
+  (must "park TP engine" (l3/l3-aux-swap! sess))
+  (must "open pp twin" (l3/l3-open-opts! sess pg "scaled8" 8 128 0 "fixture" "spec=8,pp"))
+  (check "pp twin plan marker" (s/contains (get-or (must "runtime info" (rt/rt-info sess)) "llama3_gemm" "") "pp"))
+  (let* ((ra (pp-run sess a))
+         (_p (must "swap to pp twin" (l3/l3-aux-swap! sess)))
+         (rb (pp-run sess b)))
+    (must "close TP engine" (l3/l3-close! sess))
+    (must "swap to pp twin" (l3/l3-aux-swap! sess))
+    (must "close pp twin" (l3/l3-close! sess))
+    (cons ra rb)))
+
+;; True when a raw request is rejected (transport error or a non-OK reply).
+(def- rejected ((sess rt/RtSession) (line str)) -> bool (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess line)))
+    (or (eq (car r) 'err) (not (s/starts-with (str (cdr r)) "OK")))))
+
+;; Hostile LLAMA3_PP_FILL requests on open twins (stale handle, n = 0, n past the capacity, non-numeric fields, too
+;; few fields): each fails on every rank without hanging, and a valid fill afterwards still matches the reference.
+(def- hostile ((sess rt/RtSession) (pg i64) (ids (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (must "open TP engine" (l3/l3-open-opts! sess pg "scaled8" 1 128 1 "fixture" "bi"))
+  (must "park TP engine" (l3/l3-aux-swap! sess))
+  (must "open pp twin" (l3/l3-open-opts! sess pg "scaled8" 8 128 0 "fixture" "spec=8,pp"))
+  (check "stale handle must fail" (rejected sess "V1 11 LLAMA3_PP_FILL 987654321 9"))
+  (check "n = 0 must fail" (rejected sess "V1 12 LLAMA3_PP_FILL 1 0"))
+  (check "n past the capacity must fail" (rejected sess "V1 13 LLAMA3_PP_FILL 1 100000"))
+  (check "non-numeric fields must fail" (rejected sess "V1 14 LLAMA3_PP_FILL x9 -3"))
+  (check "missing fields must fail" (rejected sess "V1 15 LLAMA3_PP_FILL"))
+  (let ((r (pp-run sess ids)))
+    (must "close TP engine" (l3/l3-close! sess))
+    (must "swap to pp twin" (l3/l3-aux-swap! sess))
+    (must "close pp twin" (l3/l3-close! sess))
+    r))
+
+;; pp refusals: graph mode 1, no spec, and a fill without a parked TP engine (every rank fails, the group survives).
+(def- refusals ((sess rt/RtSession) (pg i64)) -> bool (!io !fs !net !try)
+  (check "pp with graph mode 1 must be refused"
+         (eq (car (l3/l3-open-opts! sess pg "scaled8" 8 128 1 "fixture" "spec=8,pp")) 'err))
+  (check "pp without spec must be refused" (eq (car (l3/l3-open-opts! sess pg "scaled8" 8 128 0 "fixture" "pp")) 'err))
+  (must "open lone pp twin" (l3/l3-open-opts! sess pg "scaled8" 8 128 0 "fixture" "spec=8,pp"))
+  (check "a fill without a parked TP engine must fail" (eq (car (l3/l3-pp-prefill! sess (prompt 0 9 5 nil))) 'err))
+  (must "close lone pp twin" (l3/l3-close! sess))
+  t)
+
+;; First n elements of xs.
+(def- take ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Formats integers as one line.
+(def- line ((xs (list i64))) -> str
+  (string-join (map-strs xs) " "))
+
+;; Decimal strings of xs.
+(def- map-strs ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (map-strs (cdr xs)))))
+
+;; Same tokens and the same logits bit for bit.
+(def- same-run ((label str) (want (list i64)) (got (list i64))) -> bool
+  (check (cat label ": no logits") (fx> (length want) 1000))
+  (check (cat label " tokens differ: " (line (take want 13)) " vs " (line (take got 13)))
+         (equal (take want 13) (take got 13)))
+  (check (cat label " logits differ") (equal want got)))
+
+;; One rank: every check; prints "RANK r TOKENS ..." for the coordinator's consensus check.
+(def- rank-main ((rank i64) (port i64) (runtime str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device runtime "cuda" rank)))
+         (pg (must "init NCCL" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port (cat "l3pp_" (str port)) 20000)))
+         (_f (must "enable SHM" (rt/rt-enable-fast-ipc! sess)))
+         (a (prompt 0 37 97 nil))
+         (b (prompt 0 21 389 nil))
+         (ra (reference sess pg a))
+         (rb (reference sess pg b))
+         (pp (pp-both sess pg a b))
+         (_x (refusals sess pg))
+         (hs (hostile sess pg a))
+         (rc (reference sess pg a))
+         (info (must "runtime info" (rt/rt-info sess))))
+    (same-run "pp prefill (37 tokens)" ra (car pp))
+    (same-run "pp prefill (21 tokens, second fill)" rb (cdr pp))
+    (same-run "reference after the refusals" ra rc)
+    (same-run "pp prefill after hostile requests" ra hs)
+    (check "runtime leaked handles" (equal (get-or info "active_handles" "") "0"))
+    (check "runtime leaked graphs" (equal (get-or info "live_graphs" "") "0"))
+    (must "destroy NCCL group" (rt/rt-dist-destroy sess pg))
+    (check "daemon shutdown failed" (fx= (must "stop CUDA daemon" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " TOKENS " (line (take ra 13)) " | " (line (take rb 13))))
+    0))
+
+;; Spawns the four ranks.
+(def- spawn-ranks ((self str) (port i64) (runtime str) (rank i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx= rank 4)
+    (reverse acc)
+    (spawn-ranks self port runtime (fx+ rank 1)
+                 (cons (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--runtime"
+                                         runtime))
+                       acc))))
+
+;; Reaps every worker: (exit code . first output line) per rank.
+(def- wait-ranks ((ps (list i64)) (acc (list any))) -> (list any) !exec
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (msg (proc-read-line p)) (rc (proc-wait p)))
+      (wait-ranks (cdr ps) (cons (cons rc msg) acc)))))
+
+;; Token part of a rank's "RANK r TOKENS ..." line.
+(def- tokens-of ((msg any)) -> str
+  (if (and (stringp msg) (s/contains msg " TOKENS ")) (sub msg (fx+ (s/index-of msg " TOKENS ") 8) (len msg)) ""))
+
+;; Every rank succeeded and printed the same tokens as rank 0.
+(def- consensus ((rs (list any)) (want str)) -> bool !io
+  (if (null rs)
+    t
+    (let ((r (car rs)))
+      (check (cat "rank failed: " (str (cdr r))) (and (fx= (car r) 0) (stringp (cdr r))))
+      (print (cdr r))
+      (check "ranks disagreed on the tokens" (equal (tokens-of (cdr r)) want))
+      (consensus (cdr rs) want))))
+
+;; Coordinator: four ranks, then the consensus check.
+(def- coordinator ((self str) (port i64) (runtime str)) -> i64 (!io !fs-ro !exec !try)
+  (check (cat "Alien runtime missing " runtime) (sh/exec-p runtime))
+  (let ((rs (wait-ranks (spawn-ranks self port runtime 0 nil) nil)))
+    (consensus rs (tokens-of (cdr (car rs))))
+    (print "M11_LLAMA3_PP_PREFILL_PASS")
+    0))
+
+;; The same compiled program is the coordinator (no --rank) and each rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (runtime (let ((c (opt args "--runtime" ""))) (if (fx> (len c) 0) c (cdr (rt/rt-build-daemon "." nil)))))
+         (port (s/parse-int-strict (opt args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 20000)))))))
+    (if (equal rank "")
+      (coordinator (car (sys-argv)) port runtime)
+      (rank-main (s/parse-int-strict rank) port runtime))))
+
+;; Exposes the same test to the script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

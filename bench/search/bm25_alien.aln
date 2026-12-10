@@ -1,0 +1,116 @@
+;;; bench/search/bm25_alien.aln -- Alien -O2 BM25 benchmark arm (50k docs, 1k queries) & shared data generator.
+;;; Usage:
+;;;   <bin> --call main -- gen <dir>
+;;;   <bin> --call main -- run <dir>
+
+(import result :as res)
+(import bm25 :as bm25)
+
+;; Formats non-negative float with 1 decimal place.
+(def- fmt1 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 10.0) 0.5)))
+         (ip (fx/ sc 10))
+         (fp (fxmod sc 10)))
+    (cat (str ip) "." (str fp))))
+
+;; Formats non-negative float with 2 decimal places.
+(def- fmt2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 100.0) 0.5)))
+         (ip (fx/ sc 100))
+         (fp (fxmod sc 100)))
+    (cat (str ip) "." (if (fx< fp 10) "0" "") (str fp))))
+
+;; Deterministic 31-bit LCG shared across corpus generation.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Builds vocabulary vector "term0".."term{n-1}".
+(def- make-vocab ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc)) (make-vocab (fx+ i 1) n (cons (cat "term" (str i)) acc))))
+
+;; Generates one Zipfian document of rem words into sb.
+(def- gen-one-doc ((vocab (vec str)) (vl i64) (rem i64) (seed i64) (sb !strbuf)) -> (pair i64 str)
+  (if (fx<= rem 0)
+    (cons seed (strbuf-to-str sb))
+    (let* ((s1 (lcg seed))
+           (u (fxmod s1 1000))
+           (wi (cond
+                 ((fx< u 220) (fxmod (fxshr s1 10) 40))
+                 ((fx< u 550) (fxmod (fxshr s1 10) 400))
+                 (t (fxmod (fxshr s1 10) vl))))
+           ((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 32) sb)))
+      (gen-one-doc vocab vl (fx- rem 1) s1 (strbuf-push-str! sb1 (vec-ref vocab wi))))))
+
+;; Appends n newline-terminated Zipfian texts into sb.
+(def- gen-lines ((vocab (vec str)) (vl i64) (i i64) (n i64) (minw i64) (spanw i64)
+                 (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((s1 (lcg seed))
+           (pr (gen-one-doc vocab vl (fx+ minw (fxmod s1 spanw)) (lcg s1) (strbuf-new 256)))
+           ((sb1 !strbuf) (strbuf-push-str! sb (cdr pr)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+      (gen-lines vocab vl (fx+ i 1) n minw spanw (car pr) sb2))))
+
+;; Splits newline-terminated buffer into a (vec str) of non-empty lines.
+(def- split-lines-vec ((raw str) (i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let* ((nl (bytes-find-byte raw i 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub raw i end)))
+      (split-lines-vec raw (fx+ end 1) n (if (fx> (len line) 0) (cons line acc) acc)))))
+
+;; Mixes integer x into 60-bit FNV-1a checksum h.
+(def- mix ((h i64) (x i64)) -> i64
+  (fxand (fx* (fxxor h (fxand x 4294967295)) 1099511628211) 1152921504606846975))
+
+;; Hashes doc-ids of one Bm25Hit list into checksum h.
+(def- hash-hits ((hs (list bm25/Bm25Hit)) (h i64)) -> i64
+  (if (null hs) h (hash-hits (cdr hs) (mix h (bm25/bm25hit-id (car hs))))))
+
+;; Runs all queries[i..nq) through Block-Max WAND bm25-search, returning (total-hits . checksum).
+(def- run-queries ((idx bm25/Bm25Index) (qs (vec str)) (i i64) (nq i64) (hits i64) (h i64)) -> (pair i64 i64)
+  (if (fx>= i nq)
+    (cons hits h)
+    (match (bm25/bm25-search idx (vec-ref qs i) 10)
+      ((res/Ok hs) (run-queries idx qs (fx+ i 1) nq (fx+ hits (len hs)) (hash-hits hs h)))
+      ((res/Err _e) (run-queries idx qs (fx+ i 1) nq hits h)))))
+
+;; Generates deterministic 50,000-doc corpus and 1,000 2..5-term queries into dir.
+(def- do-gen ((dir str)) -> str (!io !fs)
+  (let* ((vocab (make-vocab 0 5000 nil))
+         (docs-txt (gen-lines vocab 5000 0 50000 20 40 42 (strbuf-new 16777216)))
+         (qs-txt (gen-lines vocab 5000 0 1000 2 4 999 (strbuf-new 65536))))
+    (write-file (cat dir "/bm25_docs.txt") docs-txt)
+    (write-file (cat dir "/bm25_queries.txt") qs-txt)
+    "BM25_GEN_OK"))
+
+;; Runs Alien BM25 build + 1,000 queries on datasets in dir and prints RESULT line.
+(def- do-run ((dir str)) -> str (!io !fs-ro)
+  (let* ((docs-raw (read-file (cat dir "/bm25_docs.txt")))
+         (qs-raw (read-file (cat dir "/bm25_queries.txt")))
+         (docs (split-lines-vec docs-raw 0 (len docs-raw) nil))
+         (qs (split-lines-vec qs-raw 0 (len qs-raw) nil))
+         (nq (vec-len qs))
+         (t0 (sys-time-ns))
+         (bidx (match (bm25/bm25-build docs) ((res/Ok x) x) ((res/Err e) (error e))))
+         (t1 (sys-time-ns))
+         (qr (run-queries bidx qs 0 nq 0 146959810393466560))
+         (t2 (sys-time-ns))
+         (bms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (qms (f64/ (f64 (fx- t2 t1)) 1000000.0))
+         (qps (if (f64> qms 0.0) (f64/ (f64* (f64 nq) 1000.0) qms) 0.0)))
+    (print (cat "RESULT arm=alien_bm25 build_ms=" (fmt2 bms)
+                " query_ms=" (fmt2 qms)
+                " qps=" (fmt1 qps)
+                " hits=" (str (car qr))
+                " checksum=" (str (cdr qr))))
+    "OK"))
+
+;; Entry point dispatching gen or run subcommand.
+(def main () -> str (!io !fs)
+  (let* ((args (cli-args))
+         (cmd (if (pairp args) (car args) "run"))
+         (dir (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "/tmp/alien_search_bench")))
+    (if (equal cmd "gen") (do-gen dir) (do-run dir))))

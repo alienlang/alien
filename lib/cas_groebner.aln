@@ -1,0 +1,532 @@
+;;; Sparse multivariate Q[x] with canonical term order, exact division and reduced bases.
+(module cas_groebner
+  (import cas_poly :as p)
+  (import rational :as q)
+  (import result :as r)
+  (export MPoly Term cas-mpoly-make cas-mpoly-terms cas-mpoly-add cas-mpoly-sub cas-mpoly-mul
+    cas-mpoly-divmod cas-mpoly-normal-form cas-groebner-basis cas-ideal-member?
+    cas-lex-eliminants cas-triangular-check)
+
+  (type Mono (vec i64))
+  (type Term (pair Mono p/Rat))
+  (type Terms (list Term))
+
+  ;; Holds normalized descending terms, all in one order and variable space.
+  (struct MPoly (variables int) (order sym) (terms Terms))
+
+  ;; The policy's integer ceilings (caps0, -caps0, caps2) in cas_poly's Bounds layout.
+  (type Caps (tuple int int int))
+
+  ;; Derived from a valid public policy and a bounded ring descriptor; caps caches the policy's integer ceilings.
+  (struct Ring (limits p/CasLimits) (vars i64) (lex bool) (deg i64) (cap i64) (steps i64) (caps Caps))
+
+  ;; Sugar remembers the homogenized degree of each basis or divisor row.
+  (struct Entry (terms Terms) (sugar i64))
+
+  ;; A critical pair is scheduled by sugar, independently of term order.
+  (struct Job (i i64) (j i64) (lcm Mono) (sugar i64))
+
+  ;; Carries the remainder, optional quotient rows, updated sugar and remaining fuel.
+  (struct Division (remainder Terms) (quotients (vec Terms)) (sugar i64) (fuel i64))
+
+  ;; Preserves the first error without allocating a continuation per arithmetic operation.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Narrows a reader value only after its full representation has been checked.
+  (def- (checked a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Reads a raw field only after the caller checked its vector and index.
+  (def- (slot a b) ((v a) (i i64)) -> b (let (((xs (vec b)) (checked v))) (at xs i)))
+
+  ;; Reads the head after a pair shape check.
+  (def- (raw-first a b) ((x a)) -> b (let (((v (pair b b)) (checked x))) (car v)))
+
+  ;; Reads the tail after a pair shape check.
+  (def- (raw-rest a b) ((x a)) -> b (let (((v (pair b b)) (checked x))) (cdr v)))
+
+  ;; Views the terms of a fully validated polynomial.
+  (def- (terms-of a) ((x a)) -> Terms (mpoly-terms (checked x)))
+
+  ;; Mirrors cas_poly's fits?: a fixnum always fits a ceiling of at least 2^122 (caps2 >= 2^60).
+  (def- cap-fits? ((v int) (c Caps)) -> bool
+    (cond ((and (fixnump v) (not (fixnump (at c 2)))) t) ((>= v 0) (<= v (at c 0))) (t (>= v (at c 1)))))
+
+  ;; Mirrors cas_poly's bounded-times: nil exactly when |a b| exceeds the ceiling, rejected before multiplying.
+  (def- cap-times ((a int) (b int) (c Caps)) -> (? int)
+    (cond ((and (fixnump a) (fixnump b) (not (fixnump (at c 2)))) (* a b))
+          ((or (= a 0) (= b 0)) 0)
+          ((= a 1) (if (cap-fits? b c) b nil)) ((= b 1) (if (cap-fits? a c) a nil))
+          (t (let ((aa (q/iabs-int a)) (bb (q/iabs-int b)))
+               (if (or (and (<= aa (at c 2)) (<= bb (at c 2))) (<= aa (/ (at c 0) bb))) (* a b) nil)))))
+
+  ;; Mirrors cas_poly's bounded-plus: opposite signs never grow, same signs must fit.
+  (def- cap-plus ((a int) (b int) (c Caps)) -> (? int)
+    (cond ((and (fixnump a) (fixnump b) (not (fixnump (at c 2)))) (+ a b))
+          ((or (and (>= a 0) (<= b 0)) (and (<= a 0) (>= b 0))
+               (and (<= (q/iabs-int a) (at c 2)) (<= (q/iabs-int b) (at c 2))))
+           (+ a b))
+          ((<= (q/iabs-int a) (- (at c 0) (q/iabs-int b))) (+ a b))
+          (t nil)))
+
+  ;; Lifts a checked integer step into a Result with cas_poly's bit-limit error.
+  (defmacro cap-let (name expr body)
+    (list 'let (list (list name expr))
+      (list 'if (list 'integerp name) body (list 'r/Err "cas: coefficient bit limit"))))
+
+  ;; Checked a + b on coefficients that every path here keeps canonical and in range (validated at the public
+  ;; boundary, preserved by these checked operations): the value and failure of p/rat-add without revalidating
+  ;; both operands. Integer operands skip the denominator gcds.
+  (def- rsum ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (let ((c (ring-caps g)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
+        (cap-let n (cap-plus (q/rat-num a) (q/rat-num b) c) (r/Ok (q/rat-from-int n)))
+        (let* ((g0 (q/igcd d1 d2)) (u (/ d1 g0)) (v (/ d2 g0)))
+          (cap-let x (cap-times (q/rat-num a) v c)
+            (cap-let y (cap-times (q/rat-num b) u c)
+              (cap-let n (cap-plus x y c)
+                (let ((h (q/igcd n g0)))
+                  (cap-let d (cap-times u (/ d2 h) c) (q/rat-make (/ n h) d))))))))))
+
+  ;; Checked a * b with cross-cancellation, the value and failure of p/rat-mul on canonical in-range operands.
+  (def- rtimes ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (let ((c (ring-caps g)) (n1 (q/rat-num a)) (n2 (q/rat-num b)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (cond ((or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero)))
+            ((and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1)) (cap-let n (cap-times n1 n2 c) (r/Ok (q/rat-from-int n))))
+            (t (let ((g1 (q/igcd n1 d2)) (h (q/igcd n2 d1)))
+                 (cap-let n (cap-times (/ n1 g1) (/ n2 h) c)
+                   (cap-let d (cap-times (/ d1 h) (/ d2 g1) c) (q/rat-make n d))))))))
+
+  ;; Checked a / b for a nonzero canonical divisor, the value and failure of p/rat-div.
+  (def- rquot ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (ok-let ((inv (q/rat-inv b))) (rtimes g a inv)))
+
+  ;; Validates the number of variables and the two supported well-orders.
+  (def- (ring a b c) ((lim a) (n b) (order c)) -> (r/Result Ring str)
+    (ok-let ((pol (p/cas-limits-view lim)))
+      (if (and (fixnump n) (fx>= (checked n) 1) (fx<= (checked n) (at pol 2)) (or (eq order 'lex) (eq order 'grevlex)))
+        (r/Ok (make-ring (checked lim) (checked n) (eq order 'lex) (at pol 0) (at pol 1) (at pol 3) (at pol 5)))
+        (r/Err "cas: invalid polynomial ring"))))
+
+  ;; Checks the tag independently of projections, including on parsed vectors.
+  (def- (mpoly-shape? a) ((x a)) -> bool
+    (and (vecp x) (fx= (len x) 4) (eq (at x 0) '__struct_cas_groebner/mpoly)))
+
+  ;; Extracts a ring only from a correctly shaped polynomial.
+  (def- (ring-of a b) ((lim a) (x b)) -> (r/Result Ring str)
+    (if (mpoly-shape? x) (ring lim (slot x 1) (slot x 2)) (r/Err "cas: invalid multivariate polynomial")))
+
+  ;; Validates each exponent and the sum before it can be used for an allocation.
+  (def- (mono-fields? a) ((x a) (i i64) (n i64) (left int)) -> bool
+    (or (fx= i n)
+      (let ((e (slot x i)))
+        (and (fixnump e) (let (((z i64) (checked e))) (and (fx>= z 0) (<= z left) (mono-fields? x (fx+ i 1) n (- left z))))))))
+
+  ;; Rejects malformed terms and oversized monomials before touching their coefficients.
+  (def- (term-valid? a) ((x a) (g Ring)) -> bool
+    (and (pairp x) (vecp (raw-first x)) (fx= (len (raw-first x)) (ring-vars g))
+         (mono-fields? (raw-first x) 0 (ring-vars g) (ring-deg g))
+         (p/rat-valid? (ring-limits g) (raw-rest x))))
+
+  ;; Sums exponents of a validated monomial.
+  (def- md ((x Mono) (i i64) (sum i64)) -> i64
+    (if (fx< i 0) sum (md x (fx- i 1) (fx+ sum (at x i)))))
+
+  ;; Computes signed order in the direction prescribed by the lexicographic tie break.
+  (def- mcmp-axes ((a Mono) (b Mono) (i i64) (stop i64) (delta i64)) -> i64
+    (if (fx= i stop) 0
+      (let ((d (fx- (at a i) (at b i))))
+        (if (fx= d 0) (mcmp-axes a b (fx+ i delta) stop delta) (fx* d delta)))))
+
+  ;; Compares by degree, then by the last differing exponent in reverse order for grevlex.
+  (def- mcmp ((a Mono) (b Mono) (g Ring)) -> i64
+    (if (ring-lex g) (mcmp-axes a b 0 (ring-vars g) 1)
+      (let* ((j (fx- (ring-vars g) 1)) (d (fx- (md a j 0) (md b j 0))))
+        (if (fx= d 0) (mcmp-axes a b j -1 -1) d))))
+
+  ;; A stored polynomial must be strictly descending, nonzero and bounded even if forged.
+  (def- (terms-valid? a) ((xs a) (g Ring) (prev (? Mono)) (left i64)) -> bool
+    (or (null xs)
+      (and (fx> left 0) (pairp xs) (term-valid? (raw-first xs) g)
+           (let (((x Term) (raw-first xs)))
+             (and (not (q/rat-zero-p (cdr x)))
+                  (or (null prev) (fx> (mcmp prev (car x) g) 0))
+                  (terms-valid? (raw-rest xs) g (car x) (fx- left 1)))))))
+
+  ;; Checks storage and ring agreement before projecting a stored term list.
+  (def- (valid? a) ((x a) (g Ring)) -> bool
+    (and (mpoly-shape? x) (fixnump (slot x 1)) (= (slot x 1) (ring-vars g))
+         (eq (slot x 2) (if (ring-lex g) 'lex 'grevlex))
+         (terms-valid? (slot x 3) g nil (ring-cap g))))
+
+  ;; Publishes canonical terms with a ring marker, not a mutable accumulator.
+  (def- publish ((g Ring) (xs Terms)) -> MPoly
+    (make-mpoly (ring-vars g) (if (ring-lex g) 'lex 'grevlex) xs))
+
+  ;; Copies a bounded remainder tail while preserving descending ordering.
+  (def- rev-terms ((xs Terms) (acc Terms)) -> Terms
+    (if (null xs) acc (rev-terms (cdr xs) (cons (car xs) acc))))
+
+  ;; Merges signed ordered terms, cancelling only equal monomials and charging each output slot.
+  (def- merge-terms ((xs Terms) (ys Terms) (g Ring) (left i64) (acc Terms)) -> (r/Result Terms str)
+    (cond ((and (null xs) (null ys)) (r/Ok (reverse acc)))
+          ((null xs) (if (fx<= (length ys) left) (r/Ok (rev-terms acc ys)) (r/Err "cas: term limit")))
+          ((null ys) (if (fx<= (length xs) left) (r/Ok (rev-terms acc xs)) (r/Err "cas: term limit")))
+          (t (let* ((x (car xs)) (y (car ys)) (d (mcmp (car x) (car y) g)))
+               (cond ((fx= d 0)
+                      (ok-let ((v (rsum g (cdr x) (cdr y))))
+                        (cond ((q/rat-zero-p v) (merge-terms (cdr xs) (cdr ys) g left acc))
+                              ((fx= left 0) (r/Err "cas: term limit"))
+                              (t (merge-terms (cdr xs) (cdr ys) g (fx- left 1) (cons (cons (car x) v) acc))))))
+                     ((fx= left 0) (r/Err "cas: term limit"))
+                     ((fx> d 0) (merge-terms (cdr xs) ys g (fx- left 1) (cons x acc)))
+                     (t (merge-terms xs (cdr ys) g (fx- left 1) (cons y acc))))))))
+
+  ;; Validates and inserts input terms, merging duplicates in source order.
+  (def- (from-vec a) ((xs (vec a)) (i i64) (g Ring) (acc Terms)) -> (r/Result MPoly str)
+    (if (fx= i (len xs)) (r/Ok (publish g acc))
+      (let ((x (at xs i)))
+        (cond ((not (term-valid? x g)) (r/Err "cas: invalid multivariate term"))
+              ((q/rat-zero-p (raw-rest x)) (from-vec xs (fx+ i 1) g acc))
+              (t (ok-let ((next (merge-terms acc (list (checked x)) g (ring-cap g) nil))) (from-vec xs (fx+ i 1) g next)))))))
+
+  ;; Constructs a polynomial from #( (exponents . coefficient) ... ), unsorted or with duplicates.
+  (def (cas-mpoly-make a b c) ((lim a) (vars int) (ord b) (terms c)) -> (r/Result MPoly str)
+    (ok-let ((g (ring lim vars ord)))
+      (if (and (vecp terms) (fx<= (len terms) (ring-cap g))) (from-vec (checked terms) 0 g nil)
+        (r/Err "cas: invalid term vector or term limit"))))
+
+  ;; Returns the checked canonical descending term list.
+  (def (cas-mpoly-terms a b) ((lim a) (x b)) -> (r/Result Terms str)
+    (ok-let ((g (ring-of lim x)))
+      (if (valid? x g) (r/Ok (terms-of x)) (r/Err "cas: invalid multivariate polynomial"))))
+
+  ;; Negates a term list without changing its ordering or magnitude.
+  (def- negate-terms ((xs Terms) (acc Terms)) -> Terms
+    (if (null xs) (reverse acc) (negate-terms (cdr xs) (cons (cons (car (car xs)) (q/rat-neg (cdr (car xs)))) acc))))
+
+  ;; Adds two checked polynomials in the same ring.
+  (def (cas-mpoly-add a b c) ((lim a) (x b) (y c)) -> (r/Result MPoly str)
+    (ok-let ((g (ring-of lim x)))
+      (if (and (valid? x g) (valid? y g))
+        (ok-let ((s (merge-terms (terms-of x) (terms-of y) g (ring-cap g) nil))) (r/Ok (publish g s)))
+        (r/Err "cas: mismatched ring or invalid polynomial"))))
+
+  ;; Subtracts two checked polynomials in the same ring.
+  (def (cas-mpoly-sub a b c) ((lim a) (x b) (y c)) -> (r/Result MPoly str)
+    (ok-let ((g (ring-of lim x)))
+      (if (and (valid? x g) (valid? y g))
+        (ok-let ((s (merge-terms (terms-of x) (negate-terms (terms-of y) nil) g (ring-cap g) nil)))
+          (r/Ok (publish g s)))
+        (r/Err "cas: mismatched ring or invalid polynomial"))))
+
+  ;; Combines monomial exponents: add for products, subtract for quotients or max for lcm.
+  (def- mono-op ((a Mono) (b Mono) (i i64) (op i64) (acc (list i64))) -> Mono
+    (if (fx< i 0) (apply vec acc)
+      (let* ((x (at a i)) (y (at b i))
+             (d (case op (0 (fx+ x y)) (1 (fx- x y)) (else (if (fx> x y) x y)))))
+        (mono-op a b (fx- i 1) op (cons d acc)))))
+
+  ;; Tests monomial divisibility without constructing an intermediate quotient.
+  (def- divides? ((a Mono) (b Mono) (i i64)) -> bool
+    (or (fx< i 0) (and (fx<= (at a i) (at b i)) (divides? a b (fx- i 1)))))
+
+  ;; Translates a polynomial by one monomial and scales its coefficients.
+  (def- translate ((xs Terms) (delta Mono) (degree i64) (c p/Rat) (g Ring) (acc Terms)) -> (r/Result Terms str)
+    (if (null xs) (r/Ok (reverse acc))
+      (let* ((x (car xs)) (j (fx- (ring-vars g) 1)))
+        (if (fx> (fx+ degree (md (car x) j 0)) (ring-deg g)) (r/Err "cas: monomial degree limit")
+          (ok-let ((v (rtimes g (cdr x) c)))
+            (translate (cdr xs) delta degree c g (cons (cons (mono-op (car x) delta j 0 nil) v) acc)))))))
+
+  ;; Multiplies one monomial at a time so no Cartesian intermediate is allocated.
+  (def- mul-terms ((xs Terms) (ys Terms) (g Ring) (acc Terms)) -> (r/Result Terms str)
+    (if (null xs) (r/Ok acc)
+      (let ((x (car xs)))
+        (ok-let ((row (translate ys (car x) (md (car x) (fx- (ring-vars g) 1) 0) (cdr x) g nil))
+                 (s (merge-terms acc row g (ring-cap g) nil)))
+          (mul-terms (cdr xs) ys g s)))))
+
+  ;; Computes the maximum total degree even when the term order is not graded.
+  (def- max-degree ((xs Terms) (j i64) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((d (md (car (car xs)) j 0))) (max-degree (cdr xs) j (if (fx> d acc) d acc)))))
+
+  ;; Multiplies with degree and pair-work checks before starting the sparse product.
+  (def (cas-mpoly-mul a b c) ((lim a) (x b) (y c)) -> (r/Result MPoly str)
+    (ok-let ((g (ring-of lim x)))
+      (if (not (and (valid? x g) (valid? y g))) (r/Err "cas: mismatched ring or invalid polynomial")
+        (let ((xs (terms-of x)) (ys (terms-of y)) (j (fx- (ring-vars g) 1)))
+          (cond ((or (null xs) (null ys)) (r/Ok (publish g nil)))
+                ((or (fx> (fx+ (max-degree xs j 0) (max-degree ys j 0)) (ring-deg g))
+                     (fx> (fx* (length xs) (length ys)) 16384)) (r/Err "cas: product degree or work limit"))
+                (t (ok-let ((z (mul-terms xs ys g nil))) (r/Ok (publish g z)))))))))
+
+  ;; Picks the first divisor in input order, excluding the current row during inter-reduction.
+  (def- divisor ((basis (vec Entry)) (mon Mono) (j i64) (i i64) (skip i64)) -> i64
+    (cond ((fx= i (len basis)) -1)
+          ((and (not (fx= skip i)) (divides? (car (car (entry-terms (at basis i)))) mon j)) i)
+          (t (divisor basis mon j (fx+ i 1) skip))))
+
+  ;; Stores each bounded quotient row in reverse; its terms are visited once, in descending order.
+  (def- add-quot ((qs (vec Terms)) (i i64) (term Term) (g Ring)) -> (r/Result (vec Terms) str)
+    (cond ((fx= (len qs) 0) (r/Ok qs))
+          ((fx>= (length (at qs i)) (ring-cap g)) (r/Err "cas: quotient term limit"))
+          (t (r/Ok (put qs i (cons term (at qs i)))))))
+
+  ;; Cancels one leading term without allocating the known-to-cancel coefficient twice.
+  (def- cancel-lead ((xs Terms) (row Entry) (g Ring) (j i64) (sug i64)) -> (r/Result (tuple Terms Term i64) str)
+    (let* ((head (car xs)) (ys (entry-terms row)) (lead (car ys))
+           (delta (mono-op (car head) (car lead) j 1 nil)) (dd (md delta j 0)) (s (fx+ dd (entry-sugar row))))
+      (ok-let ((c (rquot g (cdr head) (cdr lead)))
+               (product (translate (cdr ys) delta dd (q/rat-neg c) g nil))
+               (next (merge-terms (cdr xs) product g (ring-cap g) nil)))
+        (r/Ok (vec next (cons delta c) (if (fx> s sug) s sug))))))
+
+  ;; Performs exact ordered multivariate division with a shared, monotonically decreasing work counter.
+  (def- divide ((xs Terms) (basis (vec Entry)) (skip i64) (g Ring) (qs (vec Terms)) (rem Terms)
+                (room i64) (sug i64) (fuel i64)) -> (r/Result Division str)
+    (cond ((null xs) (r/Ok (make-division (reverse rem) qs sug fuel)))
+          ((fx= fuel 0) (r/Err "cas: multivariate reduction step limit"))
+          (t (let* ((j (fx- (ring-vars g) 1)) (i (divisor basis (car (car xs)) j 0 skip)))
+               (if (fx< i 0)
+                 (if (fx= room 0) (r/Err "cas: remainder term limit")
+                   (divide (cdr xs) basis skip g qs (cons (car xs) rem) (fx- room 1) sug (fx- fuel 1)))
+                 (ok-let ((step (cancel-lead xs (at basis i) g j sug)) (next (add-quot qs i (at step 1) g)))
+                   (divide (at step 0) basis skip g next rem room (at step 2) (fx- fuel 1))))))))
+
+  ;; Validates bounded input rows, optionally preserving a zero generator for ideal construction.
+  (def- (entries a) ((v (vec a)) (i i64) (g Ring) (acc (list Entry)) (accept-zero bool)) -> (r/Result (vec Entry) str)
+    (if (fx= i (len v)) (r/Ok (apply vec (reverse acc)))
+      (let ((x (at v i)))
+        (cond ((not (valid? x g)) (r/Err "cas: mismatched ring or invalid polynomial"))
+              ((null (terms-of x))
+               (if accept-zero (entries v (fx+ i 1) g acc accept-zero) (r/Err "cas: zero multivariate divisor")))
+              (t (let ((ts (terms-of x)))
+                   (entries v (fx+ i 1) g (cons (make-entry ts (max-degree ts (fx- (ring-vars g) 1) 0)) acc) accept-zero)))))))
+
+  ;; Accepts a bounded vector of validated divisors or generators, never a raw unbounded list.
+  (def- (divisors a) ((v a) (g Ring) (accept-zero bool)) -> (r/Result (vec Entry) str)
+    (if (and (vecp v) (fx<= (len v) (ring-cap g))) (entries (checked v) 0 g nil accept-zero)
+      (r/Err "cas: divisor or generator vector limit")))
+
+  ;; Publishes each quotient in the original divisor order.
+  (def- publish-quotients ((qs (vec Terms)) (i i64) (g Ring) (acc (list MPoly))) -> (vec MPoly)
+    (if (fx< i 0) (apply vec acc)
+      (publish-quotients qs (fx- i 1) g (cons (publish g (reverse (at qs i))) acc))))
+
+  ;; Returns (quotient vector . remainder) for the supplied ordered divisor vector.
+  (def (cas-mpoly-divmod a b c) ((lim a) (x b) (ys c)) -> (r/Result (pair (vec MPoly) MPoly) str)
+    (ok-let ((g (ring-of lim x)) (basis (divisors ys g nil)))
+      (if (not (valid? x g)) (r/Err "cas: invalid multivariate polynomial")
+        (ok-let ((d (divide (terms-of x) basis -1 g (vec-make (len basis) nil) nil (ring-cap g) 0 (ring-steps g))))
+          (r/Ok (cons (publish-quotients (division-quotients d) (fx- (len basis) 1) g nil) (publish g (division-remainder d))))))))
+
+  ;; Computes the remainder without accumulating unused quotient rows.
+  (def (cas-mpoly-normal-form a b c) ((lim a) (x b) (ys c)) -> (r/Result MPoly str)
+    (ok-let ((g (ring-of lim x)) (basis (divisors ys g nil)))
+      (if (not (valid? x g)) (r/Err "cas: invalid multivariate polynomial")
+        (ok-let ((d (divide (terms-of x) basis -1 g (vec) nil (ring-cap g) 0 (ring-steps g))))
+          (r/Ok (publish g (division-remainder d)))))))
+
+  ;; Computes a positive denominator clearing scale, bounded before each LCM product.
+  (def- lcm-den ((xs Terms) (acc int) (g Ring)) -> (r/Result int str)
+    (if (null xs) (r/Ok acc)
+      (let* ((d (q/rat-den (cdr (car xs)))) (s (/ d (q/igcd d acc))))
+        (ok-let ((z (rtimes g (q/rat-from-int acc) (q/rat-from-int s))))
+          (lcm-den (cdr xs) (q/rat-num z) g)))))
+
+  ;; Scales coefficients without building identity monomials.
+  (def- scale-terms ((xs Terms) (c p/Rat) (g Ring) (acc Terms)) -> (r/Result Terms str)
+    (if (null xs) (r/Ok (reverse acc))
+      (let ((head (car xs)))
+        (ok-let ((z (rtimes g (cdr head) c)))
+          (scale-terms (cdr xs) c g (cons (cons (car head) z) acc))))))
+
+  ;; Numerator content is meaningful after the positive common denominator has been applied.
+  (def- content ((xs Terms) (acc int)) -> int
+    (if (or (null xs) (= acc 1)) acc (content (cdr xs) (q/igcd acc (q/rat-num (cdr (car xs)))))))
+
+  ;; Stores the primitive integer associate so repeated S-polynomials never combine input denominators.
+  (def- primitive ((xs Terms) (g Ring)) -> (r/Result Terms str)
+    (if (null xs) (r/Ok nil)
+      (ok-let ((d (lcm-den xs 1 g)) (zs (if (= d 1) (r/Ok xs) (scale-terms xs (q/rat-from-int d) g nil))))
+        (let ((c (content zs 0)))
+          (if (= c 1) (r/Ok zs)
+            (ok-let ((inv (q/rat-make 1 c))) (scale-terms zs inv g nil)))))))
+
+  ;; Computes a primitive S-polynomial. The shared leading monomial is canceled before either shift.
+  (def- spoly ((xs Terms) (ys Terms) (lcm Mono) (g Ring) (k i64)) -> (r/Result Terms str)
+    (let* ((a (car xs)) (b (car ys)) (u (q/rat-num (cdr a))) (v (q/rat-num (cdr b)))
+           (d (q/igcd u v)) (alpha (mono-op lcm (car a) k 1 nil)) (beta (mono-op lcm (car b) k 1 nil)))
+      (ok-let ((x (translate (cdr xs) alpha (md alpha k 0) (q/rat-from-int (/ v d)) g nil))
+               (y (translate (cdr ys) beta (md beta k 0) (q/rat-from-int (/ (- 0 u) d)) g nil))
+               (z (merge-terms x y g (ring-cap g) nil)))
+        (primitive z g))))
+
+  ;; A stable insertion keeps the queue deterministic among equal sugar priorities.
+  (def- insert-job ((job Job) (qs (list Job)) (prefix (list Job))) -> (list Job)
+    (if (or (null qs) (fx< (job-sugar job) (job-sugar (car qs)))) (restore-jobs prefix (cons job qs))
+      (insert-job job (cdr qs) (cons (car qs) prefix))))
+
+  ;; Restores the prefix without recursion under a pending cons.
+  (def- restore-jobs ((xs (list Job)) (tail (list Job))) -> (list Job)
+    (if (null xs) tail (restore-jobs (cdr xs) (cons (car xs) tail))))
+
+  ;; Schedules only pairs incident to the newly appended row.
+  (def- schedule ((basis (vec Entry)) (i i64) (j i64) (q0 (list Job)) (k i64)) -> (list Job)
+    (if (fx= i j) q0
+      (let* ((x (at basis i)) (y (at basis j)) (a (car (car (entry-terms x)))) (b (car (car (entry-terms y))))
+             (m (mono-op a b k 2 nil)) (d (md m k 0))
+             (s (fx+ (fx- d (md a k 0)) (entry-sugar x))) (h (fx+ (fx- d (md b k 0)) (entry-sugar y))))
+        (schedule basis (fx+ i 1) j (insert-job (make-job i j m (if (fx> s h) s h)) q0 nil) k))))
+
+  ;; Encodes an unordered critical pair in the fixed 256-row space.
+  (def- key-pair ((i i64) (j i64)) -> i64
+    (if (fx< i j) (fx+ (fx* i 256) j) (fx+ (fx* j 256) i)))
+
+  ;; Buchberger chain criterion: both links must already have standard representations.
+  (def- chain-criterion? ((bs (vec Entry)) (done (map i64 bool)) (job Job) (k i64) (n i64)) -> bool
+    (if (fx= n (len bs)) nil
+      (or (and (not (fx= n (job-i job))) (not (fx= n (job-j job)))
+               (has done (key-pair n (job-i job))) (has done (key-pair n (job-j job)))
+               (divides? (car (car (entry-terms (at bs n)))) (job-lcm job) k))
+          (chain-criterion? bs done job k (fx+ n 1)))))
+
+  ;; Coprime leading terms need no reduction (the product criterion).
+  (def- product-criterion? ((a Mono) (b Mono) (lcm Mono) (k i64)) -> bool
+    (fx= (fx+ (md a k 0) (md b k 0)) (md lcm k 0)))
+
+  ;; Appends one bounded row without changing the indices of existing critical pairs.
+  (def- append-entry ((bs (vec Entry)) (i i64) (acc (list Entry))) -> (vec Entry)
+    (if (fx< i 0) (apply vec acc) (append-entry bs (fx- i 1) (cons (at bs i) acc))))
+
+  ;; Marks leading monomials subsumed by another row, keeping the first among ties.
+  (def- subsumed? ((bs (vec Entry)) (m Mono) (i i64) (j i64) (k i64)) -> bool
+    (if (fx= j (len bs)) nil
+      (let ((n (car (car (entry-terms (at bs j))))))
+        (or (and (not (fx= i j)) (divides? n m k) (or (fx< j i) (not (equal n m))))
+            (subsumed? bs m i (fx+ j 1) k)))))
+
+  ;; Keeps exactly the minimal set of generators of the leading monomial ideal.
+  (def- minimal ((bs (vec Entry)) (i i64) (k i64) (acc (list Entry))) -> (vec Entry)
+    (if (fx< i 0) (apply vec acc)
+      (let ((x (at bs i)))
+        (minimal bs (fx- i 1) k (if (subsumed? bs (car (car (entry-terms x))) i 0 k) acc (cons x acc))))))
+
+  ;; Orders published basis rows by descending leading term.
+  (def- insert-poly ((p0 MPoly) (xs (list MPoly)) (g Ring) (acc (list MPoly))) -> (list MPoly)
+    (if (or (null xs) (fx> (mcmp (car (car (mpoly-terms p0))) (car (car (mpoly-terms (car xs)))) g) 0))
+      (append (reverse acc) (cons p0 xs))
+      (insert-poly p0 (cdr xs) g (cons (car xs) acc))))
+
+  ;; Inter-reduces all tails against the minimal leading set, then makes each row monic.
+  (def- reduced ((bs (vec Entry)) (i i64) (g Ring) (fuel i64) (acc (list MPoly))) -> (r/Result (vec MPoly) str)
+    (if (fx= i (len bs)) (r/Ok (apply vec acc))
+      (let ((x (at bs i)))
+        (ok-let ((d (divide (entry-terms x) bs i g (vec) nil (ring-cap g) (entry-sugar x) fuel))
+                 (inv (q/rat-inv (cdr (car (division-remainder d)))))
+                 (row (scale-terms (division-remainder d) inv g nil)))
+          (reduced bs (fx+ i 1) g (division-fuel d) (insert-poly (publish g row) acc g nil))))))
+
+  ;; Finishes immediately on a nonzero constant; the unit ideal's reduced basis is [1].
+  (def- unit-basis ((g Ring) (lead Mono)) -> (r/Result (vec MPoly) str)
+    (r/Ok (vec (publish g (list (cons lead (q/rat-one)))))))
+
+  ;; Installs an irreducible remainder and reserves its entire batch of pair slots first.
+  (def- install ((g Ring) (bs (vec Entry)) (qs (list Job)) (done (map i64 bool)) (slots i64)
+                 (ts Terms) (sugar i64) (fuel i64)) -> (r/Result (vec MPoly) str)
+    (let* ((k (fx- (ring-vars g) 1)) (j (len bs)) (m (car (car ts))))
+      (cond ((fx= (md m k 0) 0) (unit-basis g m))
+            ((or (fx>= j (ring-cap g)) (fx> j slots)) (r/Err "cas: basis row or critical pair limit"))
+            (t (ok-let ((prim (primitive ts g)))
+                 (let ((next (append-entry bs (fx- j 1) (list (make-entry prim sugar)))))
+                   (buchberger next (schedule next 0 j qs k) done g (fx- slots j) fuel)))))))
+
+  ;; Consumes one sugar-prioritized pair. Product and chain skips are recorded as certified pairs.
+  (def- buchberger ((bs (vec Entry)) (qs (list Job)) (done (map i64 bool)) (g Ring) (slots i64) (fuel i64)) -> (r/Result (vec MPoly) str)
+    (cond ((null qs) (reduced (minimal bs (fx- (len bs) 1) (fx- (ring-vars g) 1) nil) 0 g fuel nil))
+          ((fx= fuel 0) (r/Err "cas: critical pair step limit"))
+          (t (let* ((j (car qs)) (k (fx- (ring-vars g) 1)) (x (entry-terms (at bs (job-i j)))) (y (entry-terms (at bs (job-j j))))
+                    (next (put done (key-pair (job-i j) (job-j j)) t)) (left (fx- fuel 1)))
+               (if (or (product-criterion? (car (car x)) (car (car y)) (job-lcm j) k) (chain-criterion? bs done j k 0))
+                 (buchberger bs (cdr qs) next g slots left)
+                 (ok-let ((s (spoly x y (job-lcm j) g k))
+                          (d (divide s bs -1 g (vec) nil (ring-cap g) (job-sugar j) left)))
+                   (let ((rem (division-remainder d)) (fuel2 (division-fuel d)))
+                     (if (null rem) (buchberger bs (cdr qs) next g slots fuel2)
+                       (install g bs (cdr qs) next slots rem (division-sugar d) fuel2)))))))))
+
+  ;; Prepares the initial primitive rows and schedules their pairs in insertion order.
+  (def- seed ((src (vec Entry)) (i i64) (bs (vec Entry)) (qs (list Job)) (g Ring) (slots i64)) -> (r/Result (vec MPoly) str)
+    (if (fx= i (len src)) (buchberger bs qs (map) g slots (ring-steps g))
+      (let* ((row (at src i)) (ts (entry-terms row)) (mon (car (car ts))) (k (fx- (ring-vars g) 1)))
+        (cond ((fx= (md mon k 0) 0) (unit-basis g mon))
+              ((fx> i slots) (r/Err "cas: critical pair limit"))
+              (t (ok-let ((p0 (primitive ts g)))
+                   (let ((next (append-entry bs (fx- i 1) (list (make-entry p0 (entry-sugar row))))))
+                     (seed src (fx+ i 1) next (schedule next 0 i qs k) g (fx- slots i)))))))))
+
+  ;; Builds a reduced basis in a ring already validated at the public boundary.
+  (def- (basis-in-ring a) ((g Ring) (gens a)) -> (r/Result (vec MPoly) str)
+    (ok-let ((gs (divisors gens g t))) (seed gs 0 (vec) nil g (ring-steps g))))
+
+  ;; Computes the unique reduced Gröbner basis in lex or grevlex order.
+  (def (cas-groebner-basis a b c) ((lim a) (vars int) (order b) (gens c)) -> (r/Result (vec MPoly) str)
+    (ok-let ((g (ring lim vars order))) (basis-in-ring g gens)))
+
+  ;; Checks ideal membership for arbitrary generators, not only caller-supplied bases.
+  (def (cas-ideal-member? a b c) ((lim a) (x b) (gens c)) -> (r/Result bool str)
+    (ok-let ((g (ring-of lim x)))
+      (if (not (valid? x g)) (r/Err "cas: invalid multivariate polynomial")
+        (ok-let ((basis (basis-in-ring g gens)) (rem (cas-mpoly-normal-form lim x basis)))
+          (r/Ok (null (mpoly-terms rem)))))))
+
+  ;; Checks that all nonzero exponents are confined to the last variable.
+  (def- pure-last? ((xs Terms) (k i64)) -> bool
+    (or (null xs) (and (fx= (md (car (car xs)) k 0) (at (car (car xs)) k)) (pure-last? (cdr xs) k))))
+
+  ;; Builds the dense univariate coefficient vector, filling any gaps in the descending terms.
+  (def- dense-last ((xs Terms) (k i64) (d i64) (acc (list p/Rat))) -> (vec p/Rat)
+    (cond
+      ((fx< d 0) (apply vec acc))
+      ((and (pairp xs) (fx= (at (car (car xs)) k) d))
+       (dense-last (cdr xs) k (fx- d 1) (cons (cdr (car xs)) acc)))
+      (t (dense-last xs k (fx- d 1) (cons (q/rat-zero) acc)))))
+
+  ;; Extracts generators for the last-variable elimination ideal from the lex basis.
+  (def- eliminants ((bs (vec MPoly)) (i i64) (g Ring) (acc (list p/Poly))) -> (r/Result (vec p/Poly) str)
+    (if (fx< i 0) (r/Ok (apply vec acc))
+      (let ((ts (mpoly-terms (at bs i))) (k (fx- (ring-vars g) 1)))
+        (if (not (pure-last? ts k)) (eliminants bs (fx- i 1) g acc)
+          (let ((d (at (car (car ts)) k)))
+            (if (fx>= d (ring-cap g)) (r/Err "cas: dense eliminant term limit")
+              (ok-let ((p0 (p/cas-poly-make (ring-limits g) (dense-last ts k d nil))))
+                (eliminants bs (fx- i 1) g (cons p0 acc)))))))))
+
+  ;; Returns the last-variable elimination polynomials of the supplied ideal, using lex order.
+  (def (cas-lex-eliminants a b) ((lim a) (vars int) (gens b)) -> (r/Result (vec p/Poly) str)
+    (ok-let ((g (ring lim vars 'lex)) (bs (basis-in-ring g gens))) (eliminants bs (fx- (len bs) 1) g nil)))
+
+  ;; Shape position requires every non-eliminant row to be xi minus a function of the last variable.
+  (def- shape-rows? ((bs (vec MPoly)) (i i64) (k i64)) -> bool
+    (or (fx= i k)
+      (let* ((ts (mpoly-terms (at bs i))) (m (car (car ts))))
+        (and (fx= (md m k 0) 1) (fx= (at m i) 1) (pure-last? (cdr ts) k) (shape-rows? bs (fx+ i 1) k)))))
+
+  ;; Certifies radicality in exact lexicographic shape position via square-freeness of the eliminant.
+  ;; The second component is false for a nonradical shape ideal; other lex shapes are rejected.
+  (def (cas-triangular-check a b) ((lim a) (vars int) (gens b)) -> (r/Result (pair p/Poly bool) str)
+    (ok-let ((g (ring lim vars 'lex)) (bs (basis-in-ring g gens)) (es (eliminants bs (fx- (len bs) 1) g nil)))
+      (if (not (fx= (len es) 1)) (r/Err "cas: ideal is not in triangular shape position")
+        (let ((u (at es 0)))
+          (cond ((fx= (p/poly-deg u) 0) (r/Ok (cons u t)))
+                ((not (and (fx= (len bs) (ring-vars g)) (shape-rows? bs 0 (fx- (ring-vars g) 1))))
+                 (r/Err "cas: ideal is not in triangular shape position"))
+                (t (ok-let ((d (p/cas-poly-deriv lim u)) (h (p/cas-poly-gcd lim u d)))
+                     (r/Ok (cons u (fx= (p/poly-deg h) 0)))))))))))

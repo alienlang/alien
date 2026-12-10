@@ -1,0 +1,16 @@
+;;; Native wrapper around the SDK reference workload.
+(import ref_workload :as ref)
+(import str :as s)
+(export xa-cli-main)
+
+;; Warm a fresh small batch, then measure the common workload in-process.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (cdr (sys-argv)))
+         (n (if (fx= (length args) 1) (s/parse-pos-int (car args)) nil)))
+    (if (or (null n) (> n 10000)) (error "usage: reference N"))
+    (let* ((_warm (if (not (fx= (ref/ref-recover 8) 8)) (error "warmup checksum mismatch")))
+           (start (sys-time-ns))
+           (digest (ref/ref-recover n))
+           (elapsed (fx- (sys-time-ns) start)))
+      (print (cat (str elapsed) " " (str digest))))
+    0))

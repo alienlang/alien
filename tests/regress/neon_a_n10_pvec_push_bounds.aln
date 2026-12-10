@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-10 review: pvec-push never wraps a full count or grows past shift 60 into an invalid pvec.
+(def any-id (x) x)
+(def mk32 (v) (vec v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v))
+(def tag (th) !try
+  (let ((r (xa-try th)))
+    (if (eq (vec-ref r 0) 'ok) (list 'ok (pvecp (vec-ref r 1))) 'err)))
+(def main () !try
+  (list (tag (lambda () (pvec-push (any-id (vec '__pvec 1152921504606846975 5 nil (mk32 nil))) 1)))
+        (tag (lambda () (pvec-push (any-id (vec '__pvec 64 60 nil (mk32 nil))) 1)))
+        (tag (lambda () (pvec-push (pvec-push (pvec-empty) 1) 2)))))

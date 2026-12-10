@@ -1,0 +1,111 @@
+;;; examples/alien_browser/h2_pool_demo.aln -- Live --acr Loopback HTTP/2 + Site-Partitioned Pool + Partitioned Cache E2E
+;;; Spawns a real acr_h2 server on 127.0.0.1 serving dual-negotiated .amlb/.aml payloads and verifies:
+;;;   1. Direct live HTTP/2 (h2c) fetch via net-live-fetch-h2 -> CRC-32 .amlb decode -> security audit -> layout -> 720p paint.
+;;;   2. Site-Partitioned Pool (net-live-fetch-pooled proto="h2c" over acr_http_pool):
+;;;      - Two fetches from site-A multiplex/reuse site-A's H2 pool (pool-count=1, second request reused=true!).
+;;;      - A fetch from site-B allocates a strictly disjoint HttpPool (pool-count=2, zero cross-site coalescing!).
+;;;      - Opaque origin ("null") is rejected fail-closed (ERR_POOL_PARTITION).
+;;;      - Scheme/proto mismatch ("h2c" on https:// or "h2" on http://) is rejected fail-closed (ERR_POOL_SCHEME).
+;;;   3. Origin-partitioned HTTP Cache hit on site-A vs guaranteed miss on site-B.
+;;; Build & run:
+;;;   build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin /tmp/ab_h2 && /tmp/ab_h2 --call main
+
+(import result :as res)
+(import acr_h2 :as h2)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.sec_validate :as sv)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
+
+(def- sample-h2-aml () -> str
+  "(aml 1 (head (title \"AlienBrowser H2 Pool E2E\") (caps none) (theme (style root (bg #0e1116) (fg #e6edf3) (pad 16px))))
+     (view (page :style root (h1 \"HTTP/2 Multiplexed AMLB\") (p \"Zero cross-site socket coalescing.\"))))")
+
+(def- make-h2-handler ((amlb str) (aml-src str)) -> (fn (h2/H2ReqMap) h2/H2RespMap)
+  (lambda (req)
+    (let* ((hdrs (h2/acr-h2-req-headers req))
+           (acc (if (has hdrs "accept") (get hdrs "accept") ""))
+           (want-bin (>= (bytes-find-byte acc 0 43) 0)))
+      (if want-bin
+        (h2/acr-h2-response 200
+          (map "content-type" "application/vnd.alien.aml+bin"
+               "vary" "Accept"
+               "etag" "\"h2-v4\""
+               "cache-control" "max-age=60")
+          amlb)
+        (h2/acr-h2-response 200
+          (map "content-type" "application/vnd.alien.aml"
+               "vary" "Accept"
+               "etag" "\"h2-v4\""
+               "cache-control" "max-age=60")
+          aml-src)))))
+
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((lims (lim/browser-default-limits))
+         (upol (u/url-dev-policy))
+         (aml-src (sample-h2-aml))
+         (doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (amlb (match (ab/aml-encode-bin doc 0) ((res/Ok b) b) ((res/Err e) (error e))))
+         (srv (h2/acr-h2-start 0 (make-h2-handler amlb aml-src))))
+    (if (null srv)
+      (progn (print "[FAIL] h2_pool_demo: acr-h2-start failed\n") 1)
+      (let* ((port (h2/acr-h2-port srv))
+             (url (cat "http://127.0.0.1:" (str port) "/app"))
+             (site-a (u/make-origin (vs/SCHEME-HTTP) "http" "site-a.local" 80 nil))
+             (site-b (u/make-origin (vs/SCHEME-HTTP) "http" "site-b.local" 80 nil))
+             (opaque (u/make-origin (vs/SCHEME-HTTP) "http" "opaque" 0 t))
+             ;; 1. Direct HTTP/2 fetch -> decode .amlb -> audit -> layout -> paint
+             (r-h2 (nl/net-live-fetch-h2 url upol lims 5000))
+             (ok1 (match r-h2
+                    ((res/Err e) (progn (print (cat "[FAIL] h2 direct: " e "\n")) nil))
+                    ((res/Ok resp)
+                     (match (ab/aml-decode-bin-opts (nl/livefetchresp-body resp) lims)
+                       ((res/Err e) (progn (print (cat "[FAIL] amlb decode: " e "\n")) nil))
+                       ((res/Ok d2)
+                        (let ((rep (sv/aml-sec-audit d2 (nl/livefetchresp-final-origin resp) (sv/audit-default-policy))))
+                          (and (= (nl/livefetchresp-status resp) 200)
+                               (sv/secreport-ok rep)
+                               (sv/secreport-no-auto-fetch rep))))))))
+             ;; 2. Site-partitioned pool (site-A x2 reuses H2 connection; site-B gets separate partition; opaque blocked)
+             (sp0 (nl/site-pool-new 16))
+             (p-a1 (nl/net-live-fetch-pooled sp0 site-a url "h2c" upol lims 5000))
+             (ok2 (match p-a1
+                    ((res/Err e) (progn (print (cat "[FAIL] pool site-a #1: " e "\n")) nil))
+                    ((res/Ok o1)
+                     (let* ((sp1 (nl/pooledfetchoutcome-pool o1))
+                            (p-a2 (nl/net-live-fetch-pooled sp1 site-a url "h2c" upol lims 5000)))
+                       (match p-a2
+                         ((res/Err e) (progn (print (cat "[FAIL] pool site-a #2: " e "\n")) nil))
+                         ((res/Ok o2)
+                          (let* ((sp2 (nl/pooledfetchoutcome-pool o2))
+                                 (p-b1 (nl/net-live-fetch-pooled sp2 site-b url "h2c" upol lims 5000)))
+                            (match p-b1
+                              ((res/Err e) (progn (print (cat "[FAIL] pool site-b: " e "\n")) nil))
+                              ((res/Ok o3)
+                               (let* ((sp3 (nl/pooledfetchoutcome-pool o3))
+                                      (p-op (nl/net-live-fetch-pooled sp3 opaque url "h2c" upol lims 5000))
+                                      (p-bad (nl/net-live-fetch-pooled sp3 site-a url "h2" upol lims 5000))
+                                      (op-denied (match p-op ((res/Err _) t) ((res/Ok _) nil)))
+                                      (bad-denied (match p-bad ((res/Err _) t) ((res/Ok _) nil)))
+                                      (reused-a2 (nl/pooledfetchoutcome-reused o2))
+                                      (reused-b1 (nl/pooledfetchoutcome-reused o3))
+                                      (cnt1 (nl/site-pool-count sp1))
+                                      (cnt2 (nl/site-pool-count sp2))
+                                      (cnt3 (nl/site-pool-count sp3))
+                                      (_ (nl/site-pool-close-all sp3)))
+                                 (and (= cnt1 1) (= cnt2 1) (= cnt3 2)
+                                      reused-a2 (not reused-b1)
+                                      op-denied bad-denied
+                                      (= (nl/livefetchresp-status (nl/pooledfetchoutcome-resp o3)) 200)
+                                      (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp o2)) amlb))))))))))))
+             (_ (h2/acr-h2-stop srv)))
+        (if (and ok1 ok2)
+          (progn
+            (print (cat "[PASS] h2_pool_demo: live HTTP/2 .amlb (" (str (len amlb))
+                        " B) + site-partitioned H2 pool (site-A reused, site-B isolated, opaque & TLS-downgrade denied)\n"))
+            0)
+          (progn (print "[FAIL] h2_pool_demo: one or more checks failed\n") 1))))))

@@ -1,0 +1,288 @@
+;;; audio_rt.layout -- slab and constant-area layout (docs/ALIEN-AUDIO-DSP-DESIGN.md section 5.2): the header
+;;; block, region offsets, the slab size and alignment, the constant area, the layout hash, and the check of a
+;;; whole layout. Pure.
+;;; Header: line 0 holds the magic (u32 at 0), the initialized flag (u32 at 4), the layout hash (u64 at 8), and
+;;; the slab size (u32 at 16); line 1 holds only the ring's producer index (u32 at 128); line 2 holds the
+;;; consumer index (u32 at 256) and the stream position `pos` (u32 at 260). Lines are 128 bytes, the cache-line
+;;; size of Apple Silicon, so the producer's word never shares a line with the consumer's words.
+;;; Slab regions follow the header in declaration order, each at an offset aligned to max(16, its alignment);
+;;; constant tables are placed the same way in their own area from offset 0. The slab alignment covers every slab
+;;; region's alignment, and the constant area records its own base alignment, so every proven offset alignment
+;;; is an address alignment. The layout hash is the first 60 bits of the SHA-256 digest of a description whose
+;;; fields are C identifiers and decimal numbers, so distinct layouts have distinct descriptions.
+(module audio_rt.layout
+  (export
+    HDR-MAGIC HDR-MAGIC-OFF HDR-INIT-OFF HDR-HASH-OFF HDR-SIZE-OFF HDR-PROD-OFF HDR-CONS-OFF HDR-POS-OFF HDR-BYTES
+    SLAB-MIN-ALIGN SLAB-MAX-BYTES CONST-MAX-BYTES REGION-MIN-ALIGN
+    Placed make-placed placed-region placed-offset placed-const-p
+    Layout make-layout layout-placed layout-slab-bytes layout-slab-align layout-const-bytes layout-const-align layout-hash
+    layout-description layout-rehash layout-of layout-find region-violations layout-violations kernel-layout)
+
+  (import audio_rt.ir :as ir)
+
+  ;; The header magic, "ADSP" read as a little-endian u32.
+  (def HDR-MAGIC () -> i64 1347634241)
+
+  ;; Byte offset of the magic word.
+  (def HDR-MAGIC-OFF () -> i64 0)
+
+  ;; Byte offset of the initialized flag.
+  (def HDR-INIT-OFF () -> i64 4)
+
+  ;; Byte offset of the layout hash (u64).
+  (def HDR-HASH-OFF () -> i64 8)
+
+  ;; Byte offset of the slab size word.
+  (def HDR-SIZE-OFF () -> i64 16)
+
+  ;; Byte offset of the ring's producer index, alone on its 128-byte line.
+  (def HDR-PROD-OFF () -> i64 128)
+
+  ;; Byte offset of the ring's consumer index.
+  (def HDR-CONS-OFF () -> i64 256)
+
+  ;; Byte offset of the stream position `pos`, on the consumer's line.
+  (def HDR-POS-OFF () -> i64 260)
+
+  ;; Bytes of the header block (three 128-byte lines).
+  (def HDR-BYTES () -> i64 384)
+
+  ;; The smallest slab alignment (section 5.6: `slab_align >= 128`).
+  (def SLAB-MIN-ALIGN () -> i64 128)
+
+  ;; The largest slab (64 MiB).
+  (def SLAB-MAX-BYTES () -> i64 67108864)
+
+  ;; The largest constant area (16 MiB).
+  (def CONST-MAX-BYTES () -> i64 16777216)
+
+  ;; Every region is aligned to at least 16 bytes.
+  (def REGION-MIN-ALIGN () -> i64 16)
+
+  ;; A placed region: the region, its byte offset in the slab or the constant area, and which of the two.
+  (struct Placed (region ir/Region) (offset i64) (const-p bool))
+
+  ;; A layout: the placed slab regions in declaration order followed by the placed constant tables in
+  ;; declaration order, the slab size and alignment, the constant-area size and base alignment, and the layout
+  ;; hash (the first 60 bits of the SHA-256 digest of the layout description).
+  (struct Layout (placed (list Placed)) (slab-bytes i64) (slab-align i64) (const-bytes i64) (const-align i64)
+    (hash i64))
+
+  ;; The larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; True when n is a power of two.
+  (def- pow2-p ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; n rounded up to a multiple of a (a power of two).
+  (def- round-up ((n i64) (a i64)) -> i64 (fx* (fx/ (fx+ n (fx- a 1)) a) a))
+
+  ;; The alignment a region is placed at: max(16, its declared alignment).
+  (def- eff-align ((r ir/Region)) -> i64 (imax (REGION-MIN-ALIGN) (ir/region-align r)))
+
+  ;; Place regions in order from offset off; returns the placed regions (most recent first) and the end offset.
+  (def- place ((rs (list ir/Region)) (off i64) (const-p bool) (acc (list Placed))) -> (pair (list Placed) i64)
+    (if (null rs)
+      (cons acc off)
+      (let ((o (round-up off (eff-align (car rs)))))
+        (place (cdr rs) (fx+ o (ir/region-bytes (car rs))) const-p (cons (make-placed (car rs) o const-p) acc)))))
+
+  ;; The largest effective alignment of the regions, at least base.
+  (def- max-align ((rs (list ir/Region)) (base i64)) -> i64
+    (if (null rs) base (max-align (cdr rs) (imax base (eff-align (car rs))))))
+
+  ;; One placed region's line of the layout description.
+  (def- describe-one ((p Placed)) -> str
+    (let ((r (placed-region p)))
+      (cat (ir/region-name r) ":" (ir/rkind-name (ir/region-kind r)) ":" (ir/elem-name (ir/region-elem r)) ":"
+           (str (ir/region-count r)) ":" (str (ir/region-align r)) ":" (ir/region-owner r) "@"
+           (if (placed-const-p p) "c" "s") (str (placed-offset p)) "\n")))
+
+  ;; The description lines of the placed regions.
+  (def- describe-all ((ps (list Placed)) (acc str)) -> str
+    (if (null ps) acc (describe-all (cdr ps) (cat acc (describe-one (car ps))))))
+
+  ;; The canonical text the layout hash covers: the format, every header offset, the sizes and alignments, and
+  ;; every region. Region names and owners are C identifiers (or an empty owner), so the separators are
+  ;; unambiguous.
+  (def layout-description ((ps (list Placed)) (slab-bytes i64) (slab-align i64) (const-bytes i64) (const-align i64))
+      -> str
+    (cat "adsp-layout-v1\nheader:" (str (HDR-MAGIC)) ":" (str (HDR-MAGIC-OFF)) ":" (str (HDR-INIT-OFF)) ":"
+         (str (HDR-HASH-OFF)) ":" (str (HDR-SIZE-OFF)) ":" (str (HDR-PROD-OFF)) ":" (str (HDR-CONS-OFF)) ":"
+         (str (HDR-POS-OFF)) ":" (str (HDR-BYTES)) "\nslab:" (str slab-bytes) ":" (str slab-align) "\nconst:"
+         (str const-bytes) ":" (str const-align) "\n" (describe-all ps "")))
+
+  ;; The first 60 bits of the SHA-256 digest of text, as a non-negative integer below 2^60.
+  (def- hash60 ((text str)) -> i64
+    (let ((d (sha256 text))) (fx+ (fx* (bytes-be d 0 7 0) 16) (fxshr (byte d 7) 4))))
+
+  ;; The layout with its hash recomputed from its own fields.
+  (def layout-rehash ((l Layout)) -> Layout
+    (layout-with-hash l (hash60 (layout-description (layout-placed l) (layout-slab-bytes l) (layout-slab-align l)
+                                                    (layout-const-bytes l) (layout-const-align l)))))
+
+  ;; Bytes i .. i + n - 1 of s read big-endian onto acc.
+  (def- bytes-be ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (bytes-be s (fx+ i 1) (fx- n 1) (fx+ (fx* acc 256) (byte s i)))))
+
+  ;; The layout of a list of regions: slab regions after the header in declaration order, constant tables in
+  ;; their own area. The result is not checked; see layout-violations.
+  (def layout-of ((rs (list ir/Region))) -> Layout
+    (let* ((slab-rs (slab-only rs nil t))
+           (const-rs (slab-only rs nil nil))
+           (sp (place slab-rs (HDR-BYTES) nil nil))
+           (cp (place const-rs 0 t nil))
+           (align (max-align slab-rs (SLAB-MIN-ALIGN)))
+           (calign (max-align const-rs (REGION-MIN-ALIGN)))
+           (slab-bytes (round-up (cdr sp) align))
+           (placed (append (reverse (car sp)) (reverse (car cp)))))
+      (make-layout placed slab-bytes align (cdr cp) calign (hash60 (layout-description placed slab-bytes align (cdr cp) calign)))))
+
+  ;; Keep the slab regions (want-slab true) or the constant tables (false), in order.
+  (def- slab-only ((rs (list ir/Region)) (acc (list ir/Region)) (want-slab bool)) -> (list ir/Region)
+    (cond ((null rs) (reverse acc))
+          ((equal (not (ir/rkind-const-p (ir/region-kind (car rs)))) want-slab) (slab-only (cdr rs) (cons (car rs) acc) want-slab))
+          (t (slab-only (cdr rs) acc want-slab))))
+
+  ;; The layout of a kernel's regions.
+  (def kernel-layout ((k ir/Kernel)) -> Layout (layout-of (ir/kernel-regions k)))
+
+  ;; The placed region with this name, or nil.
+  (def layout-find ((l Layout) (name str)) -> (? Placed) (find-placed (layout-placed l) name))
+
+  ;; The placed region with this name in ps, or nil.
+  (def- find-placed ((ps (list Placed)) (name str)) -> (? Placed)
+    (cond ((null ps) nil)
+          ((equal (ir/region-name (placed-region (car ps))) name) (car ps))
+          (t (find-placed (cdr ps) name))))
+
+  ;; True when a region name is a C identifier: a letter or `_`, then letters, digits, or `_`.
+  (def- c-ident-p ((s str)) -> bool (and (fx> (len s) 0) (c-ident-from s 0)))
+
+  ;; True when bytes i.. of s are identifier bytes (and byte 0 is not a digit).
+  (def- c-ident-from ((s str) (i i64)) -> bool
+    (if (fx>= i (len s))
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)
+                 (and (fx> i 0) (fx>= b 48) (fx<= b 57)))
+             (c-ident-from s (fx+ i 1))))))
+
+  ;; The violations of one region's declaration: a C-identifier name, a positive count whose bytes fit its area
+  ;; (checked before any multiplication), a power-of-two alignment of at most 4096 bytes, and an owner, a C
+  ;; identifier, exactly when its kind is node-owned (state and scratch).
+  (def region-violations ((r ir/Region)) -> (list str)
+    (let ((n (ir/region-name r))
+          (limit (if (ir/rkind-const-p (ir/region-kind r)) (CONST-MAX-BYTES) (SLAB-MAX-BYTES))))
+      (append
+        (if (and (c-ident-p n) (or (equal (ir/region-owner r) "") (c-ident-p (ir/region-owner r)))) nil
+          (list (cat "region '" n "': the name or owner is not a C identifier")))
+        (append
+          (if (and (fx> (ir/region-count r) 0) (fx<= (ir/region-count r) (fx/ limit (ir/elem-bytes (ir/region-elem r))))) nil
+            (list (cat "region '" n "': the element count must be positive and fit its area")))
+          (append
+            (if (and (pow2-p (ir/region-align r)) (fx<= (ir/region-align r) 4096)) nil
+              (list (cat "region '" n "': the alignment must be a power of two of at most 4096 bytes")))
+            (if (equal (ir/rkind-node-owned-p (ir/region-kind r)) (not (equal (ir/region-owner r) ""))) nil
+              (list (cat "region '" n "': state and scratch regions name their node, and no other kind does"))))))))
+
+  ;; The violations of every region's declaration, and duplicate names.
+  (def- decl-violations ((rs (list ir/Region)) (seen (list str)) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let ((n (ir/region-name (car rs))))
+        (decl-violations (cdr rs) (cons n seen)
+                         (append acc (append (region-violations (car rs))
+                                             (if (null (member n seen)) nil (list (cat "region '" n "': duplicate name")))))))))
+
+  ;; The violations of the placed regions of one area: aligned, after base, inside the area, and in increasing
+  ;; non-overlapping order. Region sizes are bounded by the declaration check, and an offset is compared with
+  ;; the limit before anything is added to it, so no sum overflows.
+  (def- placed-violations ((ps (list Placed)) (const-p bool) (prev-end i64) (limit i64) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) acc)
+      ((not (equal (placed-const-p (car ps)) const-p)) (placed-violations (cdr ps) const-p prev-end limit acc))
+      (t (let* ((p (car ps))
+                (r (placed-region p))
+                (o (placed-offset p))
+                (v (cond ((not (fx= (fxand o (fx- (eff-align r) 1)) 0)) "is misaligned")
+                         ((fx< o prev-end) "overlaps the region or header before it")
+                         ((or (fx> o limit) (fx> (ir/region-bytes r) (fx- limit o))) "ends outside its area")
+                         (t ""))))
+           (placed-violations (cdr ps) const-p (if (equal v "") (fx+ o (ir/region-bytes r)) prev-end) limit
+                              (if (equal v "") acc (append acc (list (cat "region '" (ir/region-name r) "' " v)))))))))
+
+  ;; The violations of the correspondence between declarations and placements: every declared region is placed
+  ;; exactly once, with its declaration unchanged, in the area its kind selects, and nothing else is placed.
+  (def- match-violations ((rs (list ir/Region)) (ps (list Placed))) -> (list str)
+    (append (declared-placed rs ps nil) (placed-declared ps rs nil)))
+
+  ;; Every declaration has exactly one equal placement in the right area.
+  (def- declared-placed ((rs (list ir/Region)) (ps (list Placed)) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (hits (placements-of ps (ir/region-name r) nil))
+             (v (cond ((not (fx= (len hits) 1)) "is not placed exactly once")
+                      ((not (equal (placed-region (car hits)) r)) "is placed with a different declaration")
+                      ((not (equal (placed-const-p (car hits)) (ir/rkind-const-p (ir/region-kind r)))) "is placed in the wrong area")
+                      (t ""))))
+        (declared-placed (cdr rs) ps (if (equal v "") acc (append acc (list (cat "region '" (ir/region-name r) "' " v))))))))
+
+  ;; Every placement names a declared region.
+  (def- placed-declared ((ps (list Placed)) (rs (list ir/Region)) (acc (list str))) -> (list str)
+    (cond ((null ps) acc)
+          ((null (find-decl rs (ir/region-name (placed-region (car ps)))))
+           (placed-declared (cdr ps) rs (append acc (list (cat "placement '" (ir/region-name (placed-region (car ps))) "' is not declared")))))
+          (t (placed-declared (cdr ps) rs acc))))
+
+  ;; The placements of the region named n, in order.
+  (def- placements-of ((ps (list Placed)) (n str) (acc (list Placed))) -> (list Placed)
+    (cond ((null ps) (reverse acc))
+          ((equal (ir/region-name (placed-region (car ps))) n) (placements-of (cdr ps) n (cons (car ps) acc)))
+          (t (placements-of (cdr ps) n acc))))
+
+  ;; The declaration named n, or nil.
+  (def- find-decl ((rs (list ir/Region)) (n str)) -> (? ir/Region)
+    (cond ((null rs) nil) ((equal (ir/region-name (car rs)) n) (car rs)) (t (find-decl (cdr rs) n))))
+
+  ;; The largest effective alignment of the placed regions of one area, at least base.
+  (def- placed-max-align ((ps (list Placed)) (const-p bool) (base i64)) -> i64
+    (cond ((null ps) base)
+          ((equal (placed-const-p (car ps)) const-p) (placed-max-align (cdr ps) const-p (imax base (eff-align (placed-region (car ps))))))
+          (t (placed-max-align (cdr ps) const-p base))))
+
+  ;; The violations of the layout's own fields: the slab holds the header, stays within 64 MiB, and is a multiple
+  ;; of its alignment (as `aligned_alloc` requires), the constant
+  ;; area within 16 MiB, both base alignments are powers of two covering every region of their area (the slab's
+  ;; at least 128), and the hash is the hash of the layout's description.
+  (def- field-violations ((l Layout)) -> (list str)
+    (let ((sa (layout-slab-align l)) (ca (layout-const-align l)) (ps (layout-placed l)))
+      (append
+        (if (and (fx>= (layout-slab-bytes l) (HDR-BYTES)) (fx<= (layout-slab-bytes l) (SLAB-MAX-BYTES))
+                 (pow2-p sa) (fx= (fxand (layout-slab-bytes l) (fx- sa 1)) 0))
+          nil (list "the slab must hold the header, stay within 64 MiB, and be a multiple of its alignment"))
+        (append
+          (if (and (fx>= (layout-const-bytes l) 0) (fx<= (layout-const-bytes l) (CONST-MAX-BYTES))) nil
+            (list "the constant tables must stay within 16 MiB"))
+          (append
+            (if (and (pow2-p sa) (fx<= sa 4096) (fx>= sa (placed-max-align ps nil (SLAB-MIN-ALIGN)))) nil
+              (list "the slab alignment must be a power of two in 128..4096 covering every slab region"))
+            (append
+              (if (and (pow2-p ca) (fx<= ca 4096) (fx>= ca (placed-max-align ps t (REGION-MIN-ALIGN)))) nil
+                (list "the constant-area alignment must be a power of two in 16..4096 covering every constant table"))
+              (if (fx= (layout-hash l)
+                       (hash60 (layout-description ps (layout-slab-bytes l) sa (layout-const-bytes l) ca)))
+                nil (list "the layout hash does not match the layout"))))))))
+
+  ;; Every violation of a layout and the regions it was made from: region declarations, the one-to-one match of
+  ;; declarations and placements, the layout's own fields, and placement (disjoint, aligned, inside the slab
+  ;; after the header, or inside the constant area). Empty when the layout is sound.
+  (def layout-violations ((rs (list ir/Region)) (l Layout)) -> (list str)
+    (let ((dv (decl-violations rs nil nil)))
+      (if (not (null dv))
+        dv
+        (append (match-violations rs (layout-placed l))
+                (append (field-violations l)
+                        (append (placed-violations (layout-placed l) nil (HDR-BYTES) (layout-slab-bytes l) nil)
+                                (placed-violations (layout-placed l) t 0 (layout-const-bytes l) nil))))))))

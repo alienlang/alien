@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: borrow annotation & is not supported in the signature of method sz of trait sz

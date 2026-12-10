@@ -1,0 +1,446 @@
+;;; tests/db_mobile/proto_test.aln -- ADMQ / ADMR v1 message codec tests for AlienDB Mobile (pure: passes --caps none)
+;;; Run with: build/alien --lib-dir lib --file tests/db_mobile/proto_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group. The golden vector
+;;; was checked independently (a bitwise Castagnoli CRC32C and a separate decoder of the value encoding).
+
+(import result :as res)
+(import db_mobile.proto :as p)
+
+;; Test assertion helper: the name documents the check; the result is the check itself (pure, no output).
+(def- chk ((name str) (ok bool)) -> bool
+  (if (fx>= (len name) 0) ok nil))
+
+;; Value of one hexadecimal digit byte.
+(def- hex-digit ((c i64)) -> i64
+  (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))
+
+;; Decode a lowercase hexadecimal string into bytes.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 ""))
+
+;; Decode two hex digits at a time from position i.
+(def- unhex-loop ((h str) (i i64) (acc str)) -> str
+  (if (fx>= i (len h))
+    acc
+    (unhex-loop h (fx+ i 2) (cat acc (bytes-byte (fx+ (fx* 16 (hex-digit (at h i))) (hex-digit (at h (fx+ i 1)))))))))
+
+;; A string of n bytes "x", built by doubling.
+;; Append n bytes of 'x' into sb in 64-byte chunks (single-buffer, zero doubling garbage).
+(def- push-xs! ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (let ((chunk "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+      (if (fx>= n 64)
+        (push-xs! (strbuf-push-str! sb chunk) (fx- n 64))
+        (push-xs! (strbuf-push-byte! sb 120) (fx- n 1))))))
+
+;; A string of n copies of "x" built in one buffer.
+(def- xs ((n i64)) -> str
+  (let (((sb !strbuf) (push-xs! (strbuf-new n) n))) (strbuf-to-str sb)))
+
+;; Replace the byte at position i of s by byte b.
+(def- poke ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; Damage the byte at position i of s (XOR with 255, so the byte always changes).
+(def- flip ((s str) (i i64)) -> str
+  (poke s i (fxxor (at s i) 255)))
+
+;; Seal raw header-and-body bytes (magic, version, a total-length field equal to the final size, code, body) with
+;; their CRC32C, so a test can build a message the encoder would refuse to produce.
+(def- seal ((magic str) (code i64) (body str)) -> str
+  (let ((unsealed (cat magic (bytes-u32 1) (bytes-u32 (fx+ (len body) 20)) (bytes-u32 code) body)))
+    (cat unsealed (bytes-u32 (bytes-crc32c unsealed 0 (len unsealed))))))
+
+;; Unwrap an encoded message, or the empty string on failure (tests check lengths, so a failure is visible).
+(def- ok-raw ((r (res/Result str p/ProtoErr))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; The error message of a rejected decode or encode, or "" when it succeeded.
+(def- err-of ((r (res/Result p/Msg p/ProtoErr))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) (p/proto-err-msg e))))
+
+;; The error message of a rejected encode, or "" when it succeeded.
+(def- enc-err ((r (res/Result str p/ProtoErr))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) (p/proto-err-msg e))))
+
+;; A heap budget large enough for every test message.
+(def- big () -> i64 1073741824)
+
+;; True iff a request decodes (with a heap budget of budget bytes) to operation op and body v.
+(def- dec-is ((raw str) (budget i64) (op i64) (v p/Mv)) -> bool
+  (match (p/admq-decode raw budget)
+    ((res/Ok m) (and (fx= (p/msg-code m) op) (equal (p/msg-body m) v)))
+    ((res/Err _) nil)))
+
+;; True iff the request raw decodes and re-encodes to exactly raw (bit-exact floats, including -0.0).
+(def- reencodes ((raw str)) -> bool
+  (match (p/admq-decode raw (big))
+    ((res/Ok m) (equal (ok-raw (p/admq-encode (p/msg-code m) (p/msg-body m))) raw))
+    ((res/Err _) nil)))
+
+;; Expected rejection messages.
+(def- m-length () -> str "admp: total length differs from the message size")
+;; Unknown operation or status.
+(def- m-code () -> str "admp: unknown operation or status")
+;; Non-finite float.
+(def- m-finite () -> str "admp: non-finite f64")
+;; A value that runs past the body.
+(def- m-past () -> str "admp: value runs past the body")
+;; Heap budget exceeded.
+(def- m-budget () -> str "admp: decoding would exceed the heap budget")
+;; Message size limit exceeded.
+(def- m-size () -> str "admp: message over the size limit")
+
+;; The sample body of the golden vector: a list of every scalar kind.
+(def- sample () -> p/Mv
+  (p/MvList (vec (p/MvInt 42) (p/MvStr "hi") (p/MvReal 1.5) (p/MvBool t) (p/MvNull) (p/MvBytes "ab") (p/MvInt -7))))
+
+;; The golden ADMQ encoding of a write request with the sample body.
+(def- golden () -> str
+  (unhex (cat "41444d510100000044000000100000000707000000032a000000000000000502000000686904000000000000f83f"
+              "02000602000000616203f9ffffffffffffff639b6bd8")))
+
+;; The encoding of an empty list nested in n single-element lists (hand-built, so the encoder's depth check does not
+;; stop it).
+(def- nested-empty ((n i64)) -> str
+  (if (fx= n 0) (cat (bytes-byte 7) (bytes-u32 0)) (cat (bytes-byte 7) (bytes-u32 1) (nested-empty (fx- n 1)))))
+
+;; v nested in n single-element lists.
+(def- nest ((n i64) (v p/Mv)) -> p/Mv
+  (if (fx= n 0) v (nest (fx- n 1) (p/MvList (vec v)))))
+
+;; Group 1: the golden vector, both directions.
+(def- g-golden () -> bool
+  (and (chk "encode" (equal (ok-raw (p/admq-encode (p/OP-WRITE) (sample))) (golden)))
+       (chk "decode" (dec-is (golden) (big) (p/OP-WRITE) (sample)))
+       (chk "heap charge" (fx= (p/mv-heap-charge (sample) (big)) 560))
+       (chk "decode at the charge" (dec-is (golden) 560 (p/OP-WRITE) (sample)))
+       (chk "decode below the charge" (equal (err-of (p/admq-decode (golden) 559)) (m-budget)))
+       (chk "size" (fx= (p/mv-encoded-size (sample)) 48))))
+
+;; Group 2: round trips of every kind, edge scalars, nesting and responses.
+(def- g-roundtrip () -> bool
+  (let* ((edge (p/MvList (vec (p/MvInt 1152921504606846975) (p/MvInt -1152921504606846976) (p/MvInt 0)
+                              (p/MvReal -0.0) (p/MvReal 1.7976931348623157e308) (p/MvReal 4.9e-324)
+                              (p/MvStr "") (p/MvStr (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+                              (p/MvBytes "") (p/MvBytes (cat (bytes-byte 0) (bytes-byte 255)))
+                              (p/MvBool nil) (p/MvList (vec)))))
+         (raw (ok-raw (p/admq-encode (p/OP-QUERY) edge)))
+         (resp (ok-raw (p/admr-encode 7 edge))))
+    (and (chk "edge scalars" (dec-is raw (big) (p/OP-QUERY) edge))
+         (chk "scalar body" (dec-is (ok-raw (p/admq-encode (p/OP-STATS) (p/MvNull))) 64 (p/OP-STATS) (p/MvNull)))
+         (chk "response" (match (p/admr-decode resp (big))
+                           ((res/Ok m) (and (fx= (p/msg-code m) 7) (equal (p/msg-body m) edge)))
+                           ((res/Err _) nil)))
+         (chk "status 0" (match (p/admr-decode (ok-raw (p/admr-encode 0 (p/MvNull))) 64)
+                           ((res/Ok m) (and (fx= (p/msg-code m) 0) (equal (p/msg-body m) (p/MvNull))))
+                           ((res/Err _) nil)))
+         (chk "status 65535" (match (p/admr-decode (ok-raw (p/admr-encode 65535 (p/MvNull))) 64)
+                               ((res/Ok m) (fx= (p/msg-code m) 65535))
+                               ((res/Err _) nil)))
+         (chk "nested 7" (dec-is (ok-raw (p/admq-encode (p/OP-GET) (nest 7 (p/MvInt 1)))) (big) (p/OP-GET)
+                                 (nest 7 (p/MvInt 1)))))))
+
+;; Group 3: envelope rejections (length, magic, version, CRC, code, trailing bytes, direction).
+(def- g-envelope () -> bool
+  (let ((g (golden)))
+    (and (chk "too short" (equal (err-of (p/admq-decode (sub g 0 20) (big))) (m-length)))
+         (chk "length field" (equal (err-of (p/admq-decode (cat g "x") (big))) (m-length)))
+         (chk "magic" (equal (err-of (p/admr-decode g (big))) "admp: bad magic"))
+         (chk "resealed golden body" (equal (err-of (p/admq-decode (seal "ADMQ" 16 (sub g 16 64)) (big))) ""))
+         (chk "version 2" (equal (err-of (p/admq-decode (let ((u (cat "ADMQ" (bytes-u32 2) (sub g 8 64))))
+                                                         (cat u (bytes-u32 (bytes-crc32c u 0 64))))
+                                                       (big)))
+                                 "admp: unsupported version"))
+         (chk "crc" (equal (err-of (p/admq-decode (flip g 67) (big))) "admp: CRC32C mismatch"))
+         (chk "unknown op" (equal (err-of (p/admq-decode (seal "ADMQ" 9 (bytes-byte 0)) (big))) (m-code)))
+         (chk "op 0" (equal (err-of (p/admq-decode (seal "ADMQ" 0 (bytes-byte 0)) (big))) (m-code)))
+         (chk "status range" (equal (err-of (p/admr-decode (seal "ADMR" 65536 (bytes-byte 0)) (big))) (m-code)))
+         (chk "trailing" (equal (err-of (p/admq-decode (seal "ADMQ" 16 (cat (bytes-byte 0) (bytes-byte 0))) (big)))
+                                "admp: trailing bytes after the body"))
+         (chk "encode unknown op" (equal (enc-err (p/admq-encode 9 (p/MvNull))) (m-code)))
+         (chk "encode status 65536" (equal (enc-err (p/admr-encode 65536 (p/MvNull))) (m-code)))
+         (chk "response read as a request"
+              (equal (err-of (p/admq-decode (ok-raw (p/admr-encode 0 (p/MvNull))) (big))) "admp: bad magic"))
+         (chk "version 0" (equal (err-of (p/admq-decode (let ((u (cat "ADMQ" (bytes-u32 0) (sub g 8 64))))
+                                                         (cat u (bytes-u32 (bytes-crc32c u 0 64))))
+                                                       (big)))
+                                 "admp: unsupported version"))
+         (chk "operation codes" (ops-ok 0))
+         (chk "operation code table" (op-table-ok (op-table)))
+         (chk "error code table" (err-table-ok (err-table)))
+         (chk "gap codes rejected" (gaps-rejected (list 9 15 22 31 35 47 53 63 71)))
+         (chk "encode bad status" (equal (enc-err (p/admr-encode -1 (p/MvNull))) (m-code))))))
+
+;; True iff admq-op-valid-p accepts exactly the v1 operation codes among 0..100, from op on.
+(def- ops-ok ((op i64)) -> bool
+  (or (fx> op 100)
+      (and (equal (p/admq-op-valid-p op)
+                  (or (and (fx>= op 1) (fx<= op 8)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
+                      (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 70))))
+           (ops-ok (fx+ op 1)))))
+
+;; Every exported operation constant with its literal v1 code (an independent fixture, not the implementation's ranges).
+(def- op-table () -> (list (pair i64 i64))
+  (list (cons (p/OP-CREATE) 1) (cons (p/OP-OPEN-SELECT) 2) (cons (p/OP-OPEN-BEGIN) 3) (cons (p/OP-INSPECT) 4)
+        (cons (p/OP-LOAD) 5) (cons (p/OP-OPEN-END) 6) (cons (p/OP-STATS) 7) (cons (p/OP-POLL) 8)
+        (cons (p/OP-WRITE) 16) (cons (p/OP-NEW-ID) 17) (cons (p/OP-GET) 18) (cons (p/OP-QUERY) 19)
+        (cons (p/OP-SEARCH) 20) (cons (p/OP-VECTOR-SEARCH) 21) (cons (p/OP-SUBSCRIBE) 32)
+        (cons (p/OP-UNSUBSCRIBE) 33) (cons (p/OP-SUBSCRIPTION-RESULT) 34) (cons (p/OP-SYNC-CREATE-GROUP) 48)
+        (cons (p/OP-SYNC-JOIN) 49) (cons (p/OP-SYNC-PASS) 50) (cons (p/OP-SYNC-STEP) 51) (cons (p/OP-SYNC-ABORT) 52)
+        (cons (p/OP-PERSISTED) 64) (cons (p/OP-FLUSHED) 65) (cons (p/OP-PERSIST-FAILED) 66) (cons (p/OP-WRITTEN) 67)
+        (cons (p/OP-MANIFEST-PUBLISHED) 68) (cons (p/OP-MANIFEST-FAILED) 69) (cons (p/OP-MAINTAIN) 70)))
+
+;; True iff each operation constant has its literal code and an encoded request carries that code in bytes 12..16.
+(def- op-table-ok ((rows (list (pair i64 i64)))) -> bool
+  (or (null rows)
+      (let ((raw (ok-raw (p/admq-encode (car (car rows)) (p/MvNull)))))
+        (and (fx= (car (car rows)) (cdr (car rows))) (fx= (len raw) 21) (fx= (bytes-u32-at raw 12) (cdr (car rows)))
+             (op-table-ok (cdr rows))))))
+
+;; Every rejection kind with its literal stable code.
+(def- err-table () -> (list (pair p/ProtoErr i64))
+  (list (cons (p/ProtoTooLarge) 1) (cons (p/ProtoBadLength) 2) (cons (p/ProtoBadMagic) 3) (cons (p/ProtoBadVersion) 4)
+        (cons (p/ProtoBadCrc) 5) (cons (p/ProtoBadCode) 6) (cons (p/ProtoTruncated) 7) (cons (p/ProtoBadTag) 8)
+        (cons (p/ProtoBadInt) 9) (cons (p/ProtoBadReal) 10) (cons (p/ProtoBadUtf8) 11) (cons (p/ProtoListTooLong) 12)
+        (cons (p/ProtoTooDeep) 13) (cons (p/ProtoOverBudget) 14) (cons (p/ProtoTrailing) 15)
+        (cons (p/ProtoUnencodable) 16)))
+
+;; True iff each rejection kind has its literal code.
+(def- err-table-ok ((rows (list (pair p/ProtoErr i64)))) -> bool
+  (or (null rows)
+      (and (fx= (p/proto-err-code (car (car rows))) (cdr (car rows))) (err-table-ok (cdr rows)))))
+
+;; True iff a sealed request with each of the given codes is rejected as an unknown operation.
+(def- gaps-rejected ((codes (list i64))) -> bool
+  (or (null codes)
+      (and (equal (err-of (p/admq-decode (seal "ADMQ" (car codes) (bytes-byte 0)) (big))) (m-code))
+           (gaps-rejected (cdr codes)))))
+
+;; Group 4: every single-byte change and every truncation of the golden vector is rejected.
+(def- g-damage () -> bool
+  (and (chk "every flip" (flips-rejected (golden) 0))
+       (chk "every truncation" (cuts-rejected (golden) 0))))
+
+;; True iff flipping each byte of raw from position i on makes the request undecodable.
+(def- flips-rejected ((raw str) (i i64)) -> bool
+  (or (fx>= i (len raw))
+      (and (not (equal (err-of (p/admq-decode (flip raw i) (big))) ""))
+           (flips-rejected raw (fx+ i 1)))))
+
+;; True iff every prefix of raw shorter than raw, from length n on, is rejected.
+(def- cuts-rejected ((raw str) (n i64)) -> bool
+  (or (fx>= n (len raw))
+      (and (not (equal (err-of (p/admq-decode (sub raw 0 n) (big))) ""))
+           (cuts-rejected raw (fx+ n 1)))))
+
+;; Group 5: value rejections, each in an otherwise valid, correctly sealed message.
+(def- g-values () -> bool
+  (let ((q (lambda ((body str)) -> str (err-of (p/admq-decode (seal "ADMQ" 16 body) (big))))))
+    (and (chk "unknown tag" (equal (q (bytes-byte 8)) "admp: unknown value tag"))
+         (chk "integer 2^60" (equal (q (cat (bytes-byte 3) (bytes-u32 0) (bytes-u32 268435456)))
+                                    "admp: integer outside the signed 61-bit range"))
+         (chk "integer near -2^63" (equal (q (cat (bytes-byte 3) (bytes-u32 0) (bytes-u32 2147483648)))
+                                          "admp: integer outside the signed 61-bit range"))
+         (chk "NaN" (equal (q (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 2146959360))) (m-finite)))
+         (chk "infinity" (equal (q (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 2146435072))) (m-finite)))
+         (chk "negative infinity" (equal (q (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 4293918720))) (m-finite)))
+         (chk "integer -2^60 - 1" (equal (q (cat (bytes-byte 3) (bytes-u32 4294967295) (bytes-u32 4026531839)))
+                                         "admp: integer outside the signed 61-bit range"))
+         (chk "invalid UTF-8" (equal (q (cat (bytes-byte 5) (bytes-u32 2) (bytes-byte 195) (bytes-byte 40)))
+                                     "admp: string is not valid UTF-8"))
+         (chk "string past the body" (equal (q (cat (bytes-byte 5) (bytes-u32 5) "abc")) (m-past)))
+         (chk "bytes past the body" (equal (q (cat (bytes-byte 6) (bytes-u32 4294967295))) (m-past)))
+         (chk "word past the body" (equal (q (cat (bytes-byte 3) "1234")) (m-past)))
+         (chk "count past the body"
+              (equal (q (cat (bytes-byte 7) (bytes-u32 3) (bytes-byte 0) (bytes-byte 0))) (m-past)))
+         (chk "list too long" (equal (q (cat (bytes-byte 7) (bytes-u32 65537)))
+                                     "admp: list longer than 65,536 values"))
+         (chk "encode NaN" (fx< (p/mv-encoded-size (p/MvReal (f64/ 0.0 0.0))) 0))
+         (chk "encode invalid UTF-8" (fx< (p/mv-encoded-size (p/MvStr (bytes-byte 255))) 0)))))
+
+;; Group 6: the nesting limit (8 levels, the body being level 1), the list limit and the heap budget.
+(def- g-limits () -> bool
+  (let* ((ok8 (ok-raw (p/admq-encode (p/OP-GET) (nest 7 (p/MvInt 1)))))
+         (empty8 (ok-raw (p/admq-encode (p/OP-GET) (nest 7 (p/MvList (vec))))))
+         (deep9 (seal "ADMQ" 16 (cat (bytes-byte 7) (bytes-u32 1) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7)
+                                     (bytes-u32 1) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7) (bytes-u32 1)
+                                     (bytes-byte 7) (bytes-u32 1) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7)
+                                     (bytes-u32 1) (bytes-byte 0))))
+         (three-v (p/MvList (vec (p/MvNull) (p/MvNull) (p/MvNull))))
+         (three (ok-raw (p/admq-encode (p/OP-WRITE) three-v)))
+         (nested-v (p/MvList (vec (p/MvList (vec (p/MvNull) (p/MvNull))) (p/MvNull))))
+         (nested (ok-raw (p/admq-encode (p/OP-WRITE) nested-v)))
+         (full-v (p/MvList (vec-make 65536 (p/MvBool t))))
+         (full (ok-raw (p/admq-encode (p/OP-WRITE) full-v))))
+    (and (chk "8 levels" (dec-is ok8 (big) (p/OP-GET) (nest 7 (p/MvInt 1))))
+         (chk "empty list at level 8" (dec-is empty8 (big) (p/OP-GET) (nest 7 (p/MvList (vec)))))
+         (chk "9 levels" (equal (err-of (p/admq-decode deep9 (big))) "admp: nesting deeper than 8 levels"))
+         (chk "encode 9 levels" (equal (enc-err (p/admq-encode (p/OP-GET) (nest 8 (p/MvInt 1))))
+                                       "admp: nesting deeper than 8 levels"))
+         (chk "empty list at level 9" (equal (err-of (p/admq-decode (seal "ADMQ" 16 (nested-empty 8)) (big)))
+                                             "admp: nesting deeper than 8 levels"))
+         (chk "list at the limit" (dec-is full (big) (p/OP-WRITE) full-v))
+         (chk "encode a list over the limit"
+              (equal (enc-err (p/admq-encode (p/OP-WRITE) (p/MvList (vec-make 65537 (p/MvNull)))))
+                     "admp: list longer than 65,536 values"))
+         (chk "error codes"
+              (and (fx= (p/proto-err-code (p/ProtoTooLarge)) 1) (fx= (p/proto-err-code (p/ProtoUnencodable)) 16)))
+         (chk "charge of a flat list" (fx= (p/mv-heap-charge three-v (big)) 288))
+         (chk "budget exact" (dec-is three 288 (p/OP-WRITE) three-v))
+         (chk "budget one short" (equal (err-of (p/admq-decode three 287)) (m-budget)))
+         (chk "no budget" (equal (err-of (p/admq-decode three 0)) (m-budget)))
+         (chk "charge of a nested list" (fx= (p/mv-heap-charge nested-v (big)) 384))
+         (chk "nested budget exact" (dec-is nested 384 (p/OP-WRITE) nested-v))
+         (chk "pending sibling reserved" (equal (err-of (p/admq-decode nested 383)) (m-budget)))
+         (chk "charge stops at the cap" (fx> (p/mv-heap-charge full-v 1000) 1000))
+         (chk "charge with cap below value charge" (fx> (p/mv-heap-charge (p/MvNull) 10) 10))
+         (chk "charge with negative cap" (fx> (p/mv-heap-charge (p/MvNull) -5) -5))
+         (chk "charge of overlong list stops"
+              (fx> (p/mv-heap-charge (p/MvList (vec-make 65537 (p/MvNull))) 100000000) 100000000))
+         (chk "charge with max i61 cap does not overflow"
+              (fx= (p/mv-heap-charge (nest 9 (p/MvNull)) 1152921504606846975) -1))
+         (chk "charge clamps to the codec heap ceiling on huge DAG trees"
+              (fx> (p/mv-heap-charge (p/MvList (vec-make 32 full-v)) 1073741824) 1073741824))
+         (chk "a large request is refused at the codec heap ceiling even under a huge budget"
+              (equal (err-of (p/admq-decode (ok-raw (p/admq-encode (p/OP-WRITE) (p/MvList (vec-make 32 full-v))))
+                                            1073741824))
+                     (m-budget)))
+         (chk "joint wire plus decoded ceiling is 34 MiB, heap ceiling 24 MiB, wasm total cap 12 MiB"
+              (and (fx= (p/ADMP-MAX-HEAP-BYTES) 25165824) (fx= (p/ADMP-MAX-TOTAL-BYTES) 35651584)
+                   (fx= (p/ADMP-WASM-TOTAL-CAP) 12582912)
+                   (fx= (p/admq-wasm-budget 4194304 1073741824) 8388608)
+                   (fx= (p/admq-wasm-budget 12582912 1073741824) 0)
+                   (fx= (p/admq-wasm-budget 16777216 1073741824) 0)
+                   (fx= (p/admq-wasm-budget -1000 1073741824) 0)
+                   (fx= (p/admq-wasm-budget 1000 -5) 0)
+                   (fx= (p/admq-wasm-budget 1000 500) 500)))
+         (chk "charge of a tree deeper than the limit" (fx> (p/mv-heap-charge (nest 9 (p/MvNull)) 100000) 100000))
+         (chk "charge of a very deep tree stops at the limit"
+              (and (fx> (p/mv-heap-charge (nest 100000 (p/MvNull)) 100) 100)
+                   (fx> (p/mv-heap-charge (nest 100000 (p/MvNull)) 1000000000) 1000000000)))
+         (chk "reservation two levels down"
+              (equal (cut-err (cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7)
+                                   (bytes-u32 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                     (m-past)))
+         (chk "blob honors sibling reservation"
+              (equal (cut-err (cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 6) (bytes-u32 4) "abcd")) (m-past)))
+         (let* ((two-v (p/MvList (vec (p/MvBytes (xs 100)) (p/MvStr (xs 100)))))
+                (two (ok-raw (p/admq-encode (p/OP-WRITE) two-v))))
+           (and (chk "blob charges" (fx= (p/mv-heap-charge two-v (big)) 432))
+                (chk "blob charges at the budget" (dec-is two 432 (p/OP-WRITE) two-v))
+                (chk "blob charges accumulate" (equal (err-of (p/admq-decode two 431)) (m-budget))))))))
+
+;; Group 7: a request at and over the 16 MiB limit (its fixtures are dropped before group 8 builds its own).
+(def- g-request-size () -> bool
+  (let* ((req-max (p/MvBytes (xs (fx- (p/ADMQ-MAX-BYTES) 25))))
+         (raw (ok-raw (p/admq-encode (p/OP-WRITE) req-max))))
+    (and (chk "request at the limit" (fx= (len raw) (p/ADMQ-MAX-BYTES)))
+         (chk "request at the limit decodes" (dec-is raw (big) (p/OP-WRITE) req-max))
+         (chk "decode over the limit" (equal (err-of (p/admq-decode (cat raw "x") (big))) (m-size)))
+         (chk "request over the limit"
+              (equal (enc-err (p/admq-encode (p/OP-WRITE) (p/MvBytes (xs (fx- (p/ADMQ-MAX-BYTES) 24))))) (m-size))))))
+
+;; Group 8: a response at and over the 4 MiB limit, both directions.
+(def- g-response-size () -> bool
+  (let* ((resp-max (p/MvBytes (xs (fx- (p/ADMR-MAX-BYTES) 25))))
+         (raw (ok-raw (p/admr-encode 0 resp-max))))
+    (and (chk "response at the limit" (fx= (len raw) (p/ADMR-MAX-BYTES)))
+         (chk "response at the limit decodes" (match (p/admr-decode raw (big))
+                                                ((res/Ok m) (equal (p/msg-body m) resp-max))
+                                                ((res/Err _) nil)))
+         (chk "response decode over the limit" (equal (err-of (p/admr-decode (cat raw "x") (big))) (m-size)))
+         (chk "response over the limit"
+              (equal (enc-err (p/admr-encode 0 (p/MvBytes (xs (fx- (p/ADMR-MAX-BYTES) 24))))) (m-size))))))
+
+;; Group 9: exact float bits survive (-0.0, the smallest subnormal, the largest finite), and resealed messages cut
+;; inside a string, bytes or list length field are rejected as truncated.
+(def- g-bits () -> bool
+  (let ((neg0 (seal "ADMQ" 16 (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 2147483648))))
+        (sub1 (seal "ADMQ" 16 (cat (bytes-byte 4) (bytes-u32 1) (bytes-u32 0))))
+        (maxf (seal "ADMQ" 16 (cat (bytes-byte 4) (bytes-u32 4294967295) (bytes-u32 2146435071)))))
+    (and (chk "negative zero" (reencodes neg0))
+         (chk "smallest subnormal" (reencodes sub1))
+         (chk "largest finite" (reencodes maxf))
+         (chk "positive zero encodes no sign bit"
+              (equal (ok-raw (p/admq-encode 16 (p/MvReal (f64- 0.0 0.0))))
+                     (seal "ADMQ" 16 (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 0)))))
+         (chk "string length cut" (equal (cut-err (cat (bytes-byte 5) "ab")) (m-past)))
+         (chk "bytes length cut" (equal (cut-err (cat (bytes-byte 6) "a")) (m-past)))
+         (chk "list count cut" (equal (cut-err (cat (bytes-byte 7) "abc")) (m-past))))))
+
+;; The rejection of a correctly sealed request whose body is the given (cut) bytes.
+(def- cut-err ((body str)) -> str
+  (err-of (p/admq-decode (seal "ADMQ" 16 body) (big))))
+
+;; Group 10: the encoder's size pass stops at the size limit, even on a tree that shares structure (65,536
+;; references to one 65,536-element list would be 2^32 values if walked).
+(def- g-shared () -> bool
+  (let* ((inner (p/MvList (vec-make 65536 (p/MvNull))))
+         (outer (p/MvList (vec-make 65536 inner))))
+    (and (chk "shared tree refused" (equal (enc-err (p/admq-encode (p/OP-WRITE) outer)) (m-size)))
+         (chk "shared tree size" (fx< (p/mv-encoded-size outer) 0)))))
+
+;; Helper testing ADMP-MAX-HEAP-BYTES (24 MiB) exact boundary with small wire (~0.38 MiB, wire+charge << 34 MiB);
+;; isolated in its own function so large fixtures are dropped between checks on wasm32-wasi.
+(def- check-heap-ceiling ((pad-len i64) (want-ok bool)) -> bool
+  (let* ((l (p/MvList (vec-make 65520 (p/MvNull))))
+         (raw (ok-raw (p/admq-encode (p/OP-WRITE) (p/MvList (vec l l l l l l (p/MvBytes (xs pad-len))))))))
+    (if want-ok
+      (match (p/admq-decode raw 1073741824) ((res/Ok _) t) ((res/Err _) nil))
+      (equal (err-of (p/admq-decode raw 1073741824)) (m-budget)))))
+
+;; Append n zero tag bytes (MvNull) into sb in 64-byte chunks.
+(def- push-nulls! ((sb !strbuf) (n i64)) -> !strbuf
+  (cond
+    ((fx<= n 0) sb)
+    ((fx>= n 64)
+     (push-nulls! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb 0) 0) 0) 0)
+                   0) 0) 0) 0)
+                  (fx- n 64)))
+    (t (push-nulls! (strbuf-push-byte! sb 0) (fx- n 1)))))
+
+;; Build and seal [list(3*list(65536 nulls), bytes(blob-len), null)] in one buffer (no encode copies) and test
+;; ADMP-MAX-TOTAL-BYTES (34 MiB) exact boundary (charge ~22.91 MiB < 24 MiB, wire ~11.09 MiB < 16 MiB).
+(def- check-joint-ceiling ((blob-len i64) (want-ok bool)) -> bool
+  (let* ((total (fx+ 196654 blob-len))
+         ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new total)
+                                                                                               "ADMQ")
+                                                                             1)
+                                                           total)
+                                         16))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s0 7) 5))
+         ((s2 !strbuf) (push-nulls! (strbuf-push-u32! (strbuf-push-byte! s1 7) 65536) 65536))
+         ((s3 !strbuf) (push-nulls! (strbuf-push-u32! (strbuf-push-byte! s2 7) 65536) 65536))
+         ((s4 !strbuf) (push-nulls! (strbuf-push-u32! (strbuf-push-byte! s3 7) 65536) 65536))
+         ((s5 !strbuf) (strbuf-push-byte! (push-xs! (strbuf-push-u32! (strbuf-push-byte! s4 6) blob-len) blob-len) 0))
+         (crc (let ((u (strbuf-to-str s5))) (bytes-crc32c u 0 (fx- total 4))))
+         (raw (strbuf-to-str (strbuf-push-u32! s5 crc))))
+    (if want-ok
+      (match (p/admq-decode raw 1073741824) ((res/Ok _) t) ((res/Err _) nil))
+      (equal (err-of (p/admq-decode raw 1073741824)) (m-budget)))))
+
+;; Group 11: exact behavioral boundary checks for both ADMP-MAX-HEAP-BYTES (24 MiB) and ADMP-MAX-TOTAL-BYTES (34 MiB).
+(def- g-ceilings () -> bool
+  (and (chk "exact 24 MiB heap ceiling accepted under huge budget" (check-heap-ceiling 5400 t))
+       (chk "24 MiB + 8 B heap ceiling rejected under huge budget" (check-heap-ceiling 5408 nil))
+       (chk "34 MiB - 3 B joint wire + charge accepted (charge < 24 MiB)" (check-joint-ceiling 11435751 t))
+       (chk "34 MiB + 6 B joint wire + charge rejected (charge < 24 MiB)" (check-joint-ceiling 11435752 nil))))
+
+;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
+(def main () -> i64
+  (cond
+    ((not (g-golden)) 1)
+    ((not (g-roundtrip)) 2)
+    ((not (g-envelope)) 3)
+    ((not (g-damage)) 4)
+    ((not (g-values)) 5)
+    ((not (g-limits)) 6)
+    ((not (g-request-size)) 7)
+    ((not (g-response-size)) 8)
+    ((not (g-bits)) 9)
+    ((not (g-shared)) 10)
+    ((not (g-ceilings)) 11)
+    (t 0)))

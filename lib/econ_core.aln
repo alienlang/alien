@@ -1,0 +1,351 @@
+;;; Shared resource policy and checked QR for the library econometrics suite.
+(module econ_core
+  (import result :as r)
+  (import linalg_core :as m)
+  (import linalg_decomp :as d)
+  (export EconLimits econ-limits econ-default-limits econ-fits? econ-qr econ-gemv
+          EconQR econqr-q econqr-r econ-qr-cols econ-qr-cols-peak econ-cols econ-cols-finite? econ-col-dots
+          econ-cols-t-mul econ-gemv-cols econ-max-abs)
+
+  ;; Cap individual packed allocations, model width, and iterative solver steps.
+  (struct EconLimits (cells int) (width int) (steps int))
+
+  ;; Check all three dimensions before doing any fixnum arithmetic.
+  (def- capacity? ((cells int) (width int) (steps int)) -> bool
+    (and (fixnump cells) (fixnump width) (fixnump steps)
+         (fx>= cells 1) (fx<= cells 33554432)
+         (fx>= width 1) (fx<= width 512)
+         (fx>= steps 1) (fx<= steps 10000)))
+
+  ;; Construct a checked allocation and iteration policy.
+  (def econ-limits ((cells int) (width int) (steps int)) -> (r/Result EconLimits str)
+    (if (capacity? cells width steps) (r/Ok (make-econlimits cells width steps))
+      (r/Err "econ: invalid resource limits")))
+
+  ;; Default policy supports medium-sized dense statistical designs.
+  (def econ-default-limits () -> EconLimits (make-econlimits 16777216 128 2000))
+
+  ;; Restore a static type only after a caller checks the underlying representation.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Validate untrusted shape, iteration count and policy together before allocating.
+  (def (econ-fits? a) ((rows int) (cols int) (steps int) (lim a)) -> bool
+    (and (fixnump rows) (fixnump cols) (fixnump steps)
+         (econlimits-p lim)
+         (let (((p (vec a)) (narrow lim)))
+           (and (fx= (len p) 4) (fixnump (at p 1)) (fixnump (at p 2)) (fixnump (at p 3))
+                (let ((cells (narrow (at p 1))) (width (narrow (at p 2))) (iters (narrow (at p 3))))
+                  (and (capacity? cells width iters) (fx>= cols 1) (fx<= cols width)
+                       (fx>= rows 1) (fx<= rows (fx/ cells cols)) (fx<= rows (fx/ 16777216 cols))
+                       (fx>= steps 0) (fx<= steps iters)))))))
+
+  ;; A column-relative rank test keeps units of measurement out of the decision.
+  (def- rank-ok? ((data f64-vec) (k i64) (j i64)) -> bool
+    (or (fx= j k)
+        (let ((diag (m/f64-abs (f64-vec-ref data (fx+ (fx* j k) j)))))
+          (and (f64> diag (f64* 2.0e-14 (rcol-max data k j 0 0.0)))
+               (rank-ok? data k (fx+ j 1))))))
+
+  ;; R is triangular, so only entries at or above the diagonal enter the scale.
+  (def- rcol-max ((data f64-vec) (k i64) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx> i j) acc
+      (let ((x (m/f64-abs (f64-vec-ref data (fx+ (fx* i k) j)))))
+        (rcol-max data k j (fx+ i 1) (if (f64> x acc) x acc)))))
+
+  ;; Reuse thin Householder QR, rejecting designs with a numerically singular R.
+  (def (econ-qr a) ((data f64-vec) (n int) (k int) (lim a)) -> (r/Result d/QrFactor str)
+    (if (and (fixnump n) (fixnump k))
+      (qr-checked data n k lim)
+      (r/Err "econ: wide QR shape")))
+
+  ;; The shape gate also bounds every workspace allocated by the dense backend.
+  (def- (qr-checked a) ((data f64-vec) (n i64) (k i64) (lim a)) -> (r/Result d/QrFactor str)
+    (if (not (and (econ-fits? n k 0 lim) (fx>= n k) (fx= (f64-vec-len data) (fx* n k))))
+      (r/Err "econ: invalid QR shape")
+      (match (d/qr (m/make-matrix n k data))
+        ((r/Err e) (r/Err e))
+        ((r/Ok q)
+         (if (rank-ok? (m/matrix-data (d/qrfactor-r q)) k 0) (r/Ok q)
+           (r/Err "econ: rank-deficient design"))))))
+
+  ;; Coefficients j..j+3 of the row sums of rows i..e-1 of the row-major n-by-k x: out[i] + x[i, j] b0, then
+  ;; + x[i, j+1] b1, + x[i, j+2] b2 and + x[i, j+3] b3, rounded after each operation, the next four steps of each
+  ;; row's ascending dot sum.
+  (def- rows-col4 ((x f64-vec) (k i64) (j i64) (i i64) (e i64) (b0 f64) (b1 f64) (b2 f64) (b3 f64) (out !f64-vec))
+    -> !f64-vec
+    (if (fx>= i e) out
+      (let ((p (fx+ (fx* i k) j)))
+        (rows-col4 x k j (fx+ i 1) e b0 b1 b2 b3
+          (f64-vec-set out i (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref x p) b0))
+                                                  (f64* (f64-vec-ref x (fx+ p 1)) b1))
+                                            (f64* (f64-vec-ref x (fx+ p 2)) b2))
+                                      (f64* (f64-vec-ref x (fx+ p 3)) b3)))))))
+
+  ;; Coefficients j and j+1 of the row sums of rows i..e-1: out[i] + x[i, j] b0, then + x[i, j+1] b1.
+  (def- rows-col2 ((x f64-vec) (k i64) (j i64) (i i64) (e i64) (b0 f64) (b1 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i e) out
+      (let ((p (fx+ (fx* i k) j)))
+        (rows-col2 x k j (fx+ i 1) e b0 b1
+          (f64-vec-set out i (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref x p) b0)) (f64* (f64-vec-ref x (fx+ p 1)) b1)))))))
+
+  ;; Coefficient j of the row sums of rows i..e-1: out[i] + x[i, j] b.
+  (def- rows-col1 ((x f64-vec) (k i64) (j i64) (i i64) (e i64) (b f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i e) out
+      (rows-col1 x k j (fx+ i 1) e b
+        (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref x (fx+ (fx* i k) j)) b))))))
+
+  ;; Coefficients j..k-1 of the rows r..e-1, four at a time while four remain, then two, then one.
+  (def- block-cols ((x f64-vec) (b f64-vec) (k i64) (r i64) (e i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (block-cols x b k r e (fx+ j 4)
+         (rows-col4 x k j r e (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) (f64-vec-ref b (fx+ j 2))
+           (f64-vec-ref b (fx+ j 3)) out)))
+      ((fx<= (fx+ j 2) k)
+       (block-cols x b k r e (fx+ j 2) (rows-col2 x k j r e (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) out)))
+      ((fx< j k) (block-cols x b k r e (fx+ j 1) (rows-col1 x k j r e (f64-vec-ref b j) out)))
+      (t out)))
+
+  ;; Row sums of x b starting from zero, in blocks of 256 rows whose lanes stay cache resident while every
+  ;; coefficient passes over them; each row still adds its products in ascending column order, so every sum is the
+  ;; row-major dot sequence 0 + x[i, 0] b[0] + ... + x[i, k-1] b[k-1] bit for bit.
+  (def- gemv-blocks ((x f64-vec) (b f64-vec) (n i64) (k i64) (r i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r n) out
+      (let ((e (if (fx< (fx+ r 256) n) (fx+ r 256) n)))
+        (gemv-blocks x b n k e (block-cols x b k r e 0 out)))))
+
+  ;; Checked tall-and-narrow matrix-vector multiply without row materialization. Every lane of x enters some row sum
+  ;; with a finite coefficient, and a NaN or infinite operand makes its product and every later sum non-finite, so a
+  ;; finite result proves x finite: x is scanned only to tell overflow from invalid data, as the checks before
+  ;; multiplying used to.
+  (def (econ-gemv a) ((x f64-vec) (b f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((k (len b)) (cells (len x)))
+      (if (and (fx> k 0) (fx= (fxmod cells k) 0) (econ-fits? (fx/ cells k) k 0 lim) (m/f64-vec-all-finite-p b))
+        (let* ((n (fx/ cells k)) (out (gemv-blocks x b n k 0 (f64-vec-make n 0.0))))
+          (cond ((m/f64-vec-all-finite-p out) (r/Ok out))
+                ((m/f64-vec-all-finite-p x) (r/Err "econ: predictor overflow"))
+                (t (r/Err "econ: invalid predictor data or shape"))))
+        (r/Err "econ: invalid predictor data or shape"))))
+
+  ;; Magnitude of one lane without a sign branch: max(x * 1.0, 0 - x), which is +0.0 for either zero and NaN for NaN.
+  (defmacro lane-mag (x) `(let* ((x# ,x) (p# (f64* x# 1.0)) (q# (f64- 0.0 x#))) (if (f64> p# q#) p# q#)))
+
+  ;; Largest magnitude in v with the values of linalg_core/vec-max-abs (either zero gives 0.0, a NaN lane is
+  ;; skipped). Every lane magnitude is NaN or at least +0.0 (never -0.0), so the strict-greater maximum has the same
+  ;; value and bits in any lane order: four interleaved running maxima keep the compare chains independent. Binding
+  ;; the loop result (rather than tail-calling it) keeps the loop in the raw f64 convention.
+  (def econ-max-abs ((v f64-vec)) -> f64 (let ((y (max-abs4 v 0 (len v) 0.0 0.0 0.0 0.0))) y))
+
+  ;; Four-lane body of econ-max-abs over whole groups of four lanes; the tail lanes finish in max-abs-loop.
+  (def- max-abs4 ((v f64-vec) (i i64) (n i64) (b0 f64) (b1 f64) (b2 f64) (b3 f64)) -> f64
+    (if (fx> (fx+ i 4) n)
+      (let* ((c0 (if (f64> b1 b0) b1 b0)) (c1 (if (f64> b3 b2) b3 b2))) (max-abs-loop v i n (if (f64> c1 c0) c1 c0)))
+      (let ((a0 (lane-mag (f64-vec-ref v i))) (a1 (lane-mag (f64-vec-ref v (fx+ i 1))))
+            (a2 (lane-mag (f64-vec-ref v (fx+ i 2)))) (a3 (lane-mag (f64-vec-ref v (fx+ i 3)))))
+        (max-abs4 v (fx+ i 4) n (if (f64> a0 b0) a0 b0) (if (f64> a1 b1) a1 b1)
+          (if (f64> a2 b2) a2 b2) (if (f64> a3 b3) a3 b3)))))
+
+  ;; Tail loop of econ-max-abs.
+  (def- max-abs-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((a (lane-mag (f64-vec-ref v i))))
+        (if (f64> a best) (max-abs-loop v (fx+ i 1) n a) (max-abs-loop v (fx+ i 1) n best)))))
+
+  ;; Gather column j of the row-major n-by-k data into a zeroed n-lane column.
+  (def- gather-col ((x f64-vec) (k i64) (p i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (gather-col x k (fx+ p k) (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x p)))))
+
+  ;; Gather columns j..j+3 in one pass over the rows (their lanes share each row's cache line), then continue with
+  ;; the next group of columns; p is the row-major index of lane (i, j).
+  (def- gather4 ((x f64-vec) (j i64) (k i64) (p i64) (i i64) (n i64)
+                 (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec) (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= i n)
+      (split-cols x (fx+ j 4) k n (cons c3 (cons c2 (cons c1 (cons c0 acc)))))
+      (gather4 x j k (fx+ p k) (fx+ i 1) n
+        (f64-vec-set c0 i (f64-vec-ref x p)) (f64-vec-set c1 i (f64-vec-ref x (fx+ p 1)))
+        (f64-vec-set c2 i (f64-vec-ref x (fx+ p 2))) (f64-vec-set c3 i (f64-vec-ref x (fx+ p 3))) acc)))
+
+  ;; Columns j..k-1 of the row-major data, in groups of four and then singly, prepended to acc in reverse order.
+  (def- split-cols ((x f64-vec) (j i64) (k i64) (n i64) (acc (list f64-vec))) -> (vec f64-vec)
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (gather4 x j k j 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) acc))
+      ((fx< j k) (split-cols x (fx+ j 1) k n (cons (gather-col x k j 0 n (f64-vec-make n 0.0)) acc)))
+      (t (apply vec (reverse acc)))))
+
+  ;; Split a row-major n-by-k design into its k contiguous columns (the lanes of linalg_core/mat-to-cols, gathered
+  ;; directly); a shape that does not match the data (including wide or negative dimensions) yields no columns.
+  (def econ-cols ((x f64-vec) (n int) (k int)) -> (vec f64-vec)
+    (if (and (fixnump n) (fixnump k) (fx>= n 1) (fx>= k 1) (fx<= n 33554432) (fx<= k 33554432) (fx= (len x) (fx* n k)))
+      (split-cols x 0 k n nil) (vec)))
+
+  ;; True when every column is finite.
+  (def econ-cols-finite? ((cols (vec f64-vec))) -> bool (cols-finite-from? cols 0))
+
+  ;; Tail loop of econ-cols-finite?.
+  (def- cols-finite-from? ((cols (vec f64-vec)) (j i64)) -> bool
+    (or (fx= j (len cols)) (and (m/f64-vec-all-finite-p (at cols j)) (cols-finite-from? cols (fx+ j 1)))))
+
+  ;; Dot products of every column with v: the entries of Q^T v exactly as linalg_core/mat-vec-mul forms them
+  ;; from the rows of the transpose (one SIMD dot per column). Columns whose length differs from v give no result.
+  (def econ-col-dots ((cols (vec f64-vec)) (v f64-vec)) -> f64-vec
+    (if (cols-len? cols (len v) 0) (col-dots cols v 0 (f64-vec-make (len cols) 0.0)) (f64-vec-make 0 0.0)))
+
+  ;; Tail loop of econ-col-dots.
+  (def- col-dots ((cols (vec f64-vec)) (v f64-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len cols)) out (col-dots cols v (fx+ j 1) (f64-vec-set out j (f64-vec-dot (at cols j) v)))))
+
+  ;; X^T v for a column-split X: the values and errors of linalg_core/mat-vec-mul on the row-major transpose.
+  ;; With at least one column every lane of the columns and of v enters a dot product, and a NaN or infinite lane
+  ;; makes that dot non-finite, so finite dots prove both inputs finite and the input scans run only on failure.
+  (def econ-cols-t-mul ((cols (vec f64-vec)) (v f64-vec)) -> (r/Result f64-vec str)
+    (if (and (fx> (len cols) 0) (cols-len? cols (len v) 0))
+      (let ((out (col-dots cols v 0 (f64-vec-make (len cols) 0.0))))
+        (if (m/f64-vec-all-finite-p out) (r/Ok out) (cols-t-mul-checked cols v)))
+      (cols-t-mul-checked cols v)))
+
+  ;; econ-cols-t-mul with every input check first, in the order that picks its error.
+  (def- cols-t-mul-checked ((cols (vec f64-vec)) (v f64-vec)) -> (r/Result f64-vec str)
+    (cond ((not (econ-cols-finite? cols)) (r/Err "linalg: matrix contains non-finite values"))
+          ((not (cols-len? cols (len v) 0)) (r/Err "linalg: mat-vec-mul dimension mismatch"))
+          ((not (m/f64-vec-all-finite-p v)) (r/Err "linalg: vector contains non-finite values"))
+          (t (let ((out (col-dots cols v 0 (f64-vec-make (len cols) 0.0))))
+               (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "linalg: overflow in mat-vec-mul"))))))
+
+  ;; out[i] += col[i] * b, the j-th step of every row's ascending row-dot sum.
+  (def- gemv-col ((col f64-vec) (b f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (gemv-col col b (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref col i) b))))))
+
+  ;; Steps j..j+3 of every row's sum in one pass: out[i] + c0[i] b0, then + c1[i] b1, + c2[i] b2 and + c3[i] b3,
+  ;; rounded after each operation exactly as four gemv-col passes, with a quarter of the loads and stores of out.
+  (def- gemv-col4 ((c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec) (b0 f64) (b1 f64) (b2 f64) (b3 f64)
+                   (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (gemv-col4 c0 c1 c2 c3 b0 b1 b2 b3 (fx+ i 1) n
+        (f64-vec-set out i (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0))
+                                                (f64* (f64-vec-ref c1 i) b1))
+                                          (f64* (f64-vec-ref c2 i) b2))
+                                    (f64* (f64-vec-ref c3 i) b3))))))
+
+  ;; Steps j and j+1 of every row's sum in one pass: out[i] + c0[i] b0, then + c1[i] b1.
+  (def- gemv-col2 ((c0 f64-vec) (c1 f64-vec) (b0 f64) (b1 f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (gemv-col2 c0 c1 b0 b1 (fx+ i 1) n
+        (f64-vec-set out i (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0)) (f64* (f64-vec-ref c1 i) b1))))))
+
+  ;; Accumulate the columns in ascending order, four at a time while four remain, then two, then one, reproducing
+  ;; the row-dot sums of econ-gemv lane for lane.
+  (def- gemv-cols ((cols (vec f64-vec)) (b f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx<= (fx+ j 4) (len cols))
+       (gemv-cols cols b (fx+ j 4) n
+         (gemv-col4 (at cols j) (at cols (fx+ j 1)) (at cols (fx+ j 2)) (at cols (fx+ j 3)) (f64-vec-ref b j)
+           (f64-vec-ref b (fx+ j 1)) (f64-vec-ref b (fx+ j 2)) (f64-vec-ref b (fx+ j 3)) 0 n out)))
+      ((fx<= (fx+ j 2) (len cols))
+       (gemv-cols cols b (fx+ j 2) n
+         (gemv-col2 (at cols j) (at cols (fx+ j 1)) (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) 0 n out)))
+      ((fx< j (len cols)) (gemv-cols cols b (fx+ j 1) n (gemv-col (at cols j) (f64-vec-ref b j) 0 n out)))
+      (t out)))
+
+  ;; econ-gemv on a column-split design (same values, checks and errors; as there, a finite result proves the columns
+  ;; finite, so they are scanned only on failure).
+  (def (econ-gemv-cols a) ((cols (vec f64-vec)) (b f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let* ((k (len b)) (n (if (fx> (len cols) 0) (len (at cols 0)) 0)))
+      (if (and (fx> k 0) (fx= (len cols) k) (cols-len? cols n 0) (econ-fits? n k 0 lim) (m/f64-vec-all-finite-p b))
+        (let ((out (gemv-cols cols b 0 n (f64-vec-make n 0.0))))
+          (cond ((m/f64-vec-all-finite-p out) (r/Ok out))
+                ((econ-cols-finite? cols) (r/Err "econ: predictor overflow"))
+                (t (r/Err "econ: invalid predictor data or shape"))))
+        (r/Err "econ: invalid predictor data or shape"))))
+
+  ;; True when every column has n lanes.
+  (def- cols-len? ((cols (vec f64-vec)) (n i64) (j i64)) -> bool
+    (or (fx= j (len cols)) (and (fx= (len (at cols j)) n) (cols-len? cols n (fx+ j 1)))))
+
+  ;; Thin QR as orthonormal columns of Q (n lanes each) and row-major upper-triangular R (k by k).
+  (struct EconQR (q (vec f64-vec)) (r f64-vec))
+
+  ;; Apply reflectors i..limit-1 to a working column (the qr-apply-band order of linalg_decomp).
+  (def- reflect-up ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
+    (if (fx>= i limit) col
+      (let ((tau (f64-vec-ref taus i)))
+        (if (f64= tau 0.0) (reflect-up col vs taus (fx+ i 1) limit)
+          (let* ((vi (at vs i)) (sc (f64* tau (f64-vec-dot vi col))))
+            (if (f64= sc 0.0) (reflect-up col vs taus (fx+ i 1) limit)
+              (reflect-up (f64-vec-axpy sc vi col) vs taus (fx+ i 1) limit)))))))
+
+  ;; Apply reflectors i down to 0 (the qr-q-band order), turning a unit vector into a column of Q.
+  (def- reflect-down ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64)) -> !f64-vec
+    (if (fx< i 0) col
+      (let ((tau (f64-vec-ref taus i)))
+        (if (f64= tau 0.0) (reflect-down col vs taus (fx- i 1))
+          (let* ((vi (at vs i)) (sc (f64* tau (f64-vec-dot vi col))))
+            (if (f64= sc 0.0) (reflect-down col vs taus (fx- i 1))
+              (reflect-down (f64-vec-axpy sc vi col) vs taus (fx- i 1))))))))
+
+  ;; Copy lanes i..n-1 of col into a zero vector: the reflector seed of column i.
+  (def- tail-into ((col f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out (tail-into col (fx+ i 1) n (f64-vec-set out i (f64-vec-ref col i)))))
+
+  ;; Store lanes 0..j-1 of col as column j of the row-major k-by-k R.
+  (def- r-column ((col f64-vec) (r !f64-vec) (i i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx= i j) r (r-column col (f64-vec-set r (fx+ (fx* i k) j) (f64-vec-ref col i)) (fx+ i 1) j k)))
+
+  ;; Q columns 0..k-1 from the stored reflectors.
+  (def- q-columns ((vs (vec f64-vec)) (taus f64-vec) (j i64) (n i64) (k i64) (out (list f64-vec))) -> (vec f64-vec)
+    (if (fx= j k) (apply vec (reverse out))
+      (q-columns vs taus (fx+ j 1) n k (cons (reflect-down (f64-vec-set (f64-vec-make n 0.0) j 1.0) vs taus j) out))))
+
+  ;; Left-looking Householder columns of linalg_decomp/qr (k <= 64 columns, so every reflector spans all n
+  ;; rows), replaying its SIMD dot and axpy calls on the same operands in the same order, so Q and R match it bit
+  ;; for bit. A reflector outside the ordinary squared-norm range or a nonfinite diagonal returns Err, and the
+  ;; caller then runs the library factorization itself.
+  (def- qr-loop ((cols (vec f64-vec)) (vs (vec f64-vec)) (r !f64-vec) (taus f64-vec) (j i64) (n i64) (k i64))
+      -> (r/Result EconQR str)
+    (if (fx= j k)
+      (let ((q (q-columns vs taus 0 n k nil)) (rr r))
+        (if (and (econ-cols-finite? q) (m/f64-vec-all-finite-p rr)) (r/Ok (make-econqr q rr)) (r/Err "replay")))
+      (let* (((c0 !f64-vec) (f64-vec-scale (at cols j) 1.0)) (c1 (reflect-up c0 vs taus 0 j))
+             ((r1 !f64-vec) (r-column c1 r 0 j k)) ((v0 !f64-vec) (tail-into c1 j n (f64-vec-make n 0.0)))
+             (ss (f64-vec-dot v0 v0)))
+        (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/Err "replay")
+          (let* ((norm (f64sqrt ss)) (x0 (f64-vec-ref v0 j)) (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
+                 ((v1 !f64-vec) (f64-vec-set v0 j (f64- x0 rjj))) (vss (f64-vec-dot v1 v1))
+                 (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
+            (if (not (f64= (f64- rjj rjj) 0.0)) (r/Err "replay")
+              (qr-loop cols (vec-set vs j v1) (f64-vec-set r1 (fx+ (fx* j k) j) rjj) (f64-vec-set taus j tau)
+                (fx+ j 1) n k)))))))
+
+  ;; The library QR of the row-major form, returned as columns (used outside the replayed range).
+  (def- (qr-library a) ((cols (vec f64-vec)) (n i64) (k i64) (lim a)) -> (r/Result EconQR str)
+    (match (qr-checked (m/matrix-data (m/cols-to-mat cols n k)) n k lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f) (r/Ok (make-econqr (m/mat-to-cols (d/qrfactor-q f)) (m/matrix-data (d/qrfactor-r f)))))))
+
+  ;; econ-qr of a column-split design without row-major round trips: the replayed factorization for finite
+  ;; columns whose peak needs no power-of-two prescaling and k <= 64, else the library path. Both give the
+  ;; same Q and R as econ-qr on the row-major data, and the same rank test.
+  (def (econ-qr-cols a) ((cols (vec f64-vec)) (n int) (k int) (lim a)) -> (r/Result EconQR str)
+    (econ-qr-cols-peak cols n k -1.0 lim))
+
+  ;; econ-qr-cols for a caller that already holds the largest column magnitude (a negative or nonfinite peak means
+  ;; unknown, so it is measured; a known peak must equal econ-max-abs over all columns). A NaN or infinite lane
+  ;; makes every dot with its column non-finite, which fails the replay's squared-norm range or its final finiteness
+  ;; checks, so such columns reach the library path without a separate scan.
+  (def (econ-qr-cols-peak a) ((cols (vec f64-vec)) (n int) (k int) (known f64) (lim a)) -> (r/Result EconQR str)
+    (if (not (and (fixnump n) (fixnump k) (econ-fits? n k 0 lim) (fx>= n k) (fx= (len cols) k) (cols-len? cols n 0)))
+      (r/Err "econ: invalid QR shape")
+      (let ((peak (if (and (not (f64< known 0.0)) (f64= (f64- known known) 0.0)) known (cols-peak cols 0 0.0))))
+        (if (and (fx<= k 64) (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))
+                 (f64= (f64- peak peak) 0.0))
+          (match (qr-loop cols (vec-make k (f64-vec-make 0 0.0)) (f64-vec-make (fx* k k) 0.0) (f64-vec-make k 0.0)
+                   0 n k)
+            ((r/Ok f) (if (rank-ok? (econqr-r f) k 0) (r/Ok f) (r/Err "econ: rank-deficient design")))
+            ((r/Err _) (qr-library cols n k lim)))
+          (qr-library cols n k lim)))))
+
+  ;; Peak magnitude over all columns (the prescaling decision of linalg_decomp/qr).
+  (def- cols-peak ((cols (vec f64-vec)) (j i64) (best f64)) -> f64
+    (if (fx= j (len cols)) best
+      (let ((v (econ-max-abs (at cols j)))) (cols-peak cols (fx+ j 1) (if (f64> v best) v best))))))

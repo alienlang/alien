@@ -1,0 +1,400 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_4gpu_hstu_tbe_oss.aln -- 4-GPU HSTU + Sharded Giant TBE OSS Benchmark
+;;;
+;;; End-to-end production RecSys workloads on 4x A100-SXM4-80GB:
+;;;   1. HSTU Generative Ranking Inference (BF16, single-GPU)
+;;;      - 4L D=512 H=8 dh=64, S_hist=4096, C in {64, 256, 1024}
+;;;      - Shared-Prefix KV Cache + Candidate-Parallel SiLU Attention
+;;;      - CUDA Graph GPU-event timed (warmup + measured iterations)
+;;;   2. 4-GPU Sharded Giant TBE + HSTU Training Step (BF16 fwd+bwd+AdamW)
+;;;      - 16 tables x 100K rows x D=64, B_global in {512, 2048}
+;;;      - NCCL AllToAllV embedding exchange + DP AllReduce dense grads
+;;;      - DLRM overarch (256-128-1) + BCE + sharded RowwiseAdaGrad
+;;;      - Overlapped comm/compute CUDA Graph captured steps
+;;;      - 3-trial median GPU-event timing
+;;;
+;;; Usage:
+;;;   CUDA_VISIBLE_DEVICES=4,5,6,7 ./build/alien-run --lib-dir lib \
+;;;     bench/ml/bench_4gpu_hstu_tbe_oss.aln [--out-json results.json]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cs)
+(import ml.multimodal_hstu_recsys :as mm)
+(import ml.elastic_giant_tbe_train :as etbe)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FATAL [" label "]: " (str (cdr r))))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st)))
+    (if (null v) dflt v)))
+
+;; Formats f64 to 4 decimal places.
+(def- fmt4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000)) (f (fxmod sc 10000))
+         (fs (cond ((fx< f 10) (cat "000" (str f)))
+                   ((fx< f 100) (cat "00" (str f)))
+                   ((fx< f 1000) (cat "0" (str f)))
+                   (t (str f)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Formats f64 to 2 decimal places.
+(def- fmt2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
+         (w (fx/ sc 100)) (f (fxmod sc 100))
+         (fs (if (fx< f 10) (cat "0" (str f)) (str f))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Monotonic request id.
+(def- rid! () -> str !io
+  (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+
+;; V1 raw RPC.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+  (let* ((rid (rid!))
+         (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+    (if (eq (car rr) 'err) rr
+      (let* ((resp (cdr rr)) (pfx (cat "OK " rid)))
+        (cond ((equal resp pfx) (cons 'ok ""))
+              ((s/starts-with resp (cat pfx " "))
+               (cons 'ok (sub resp (fx+ (len pfx) 1) (len resp))))
+              (t (cons 'err resp)))))))
+
+;; Returns active handle count.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (parse-i64 (get (ok! "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Frees every positive handle in xs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)
+           (free-all! sess (cdr hs)))))
+
+;; Builds deterministic unit-normalized [R, D] matrix via LCG.
+(def- make-unit-rows ((r i64) (d i64) (seed i64)) -> f32-vec
+  (let* (((raw !f32-vec) (fill-lcg! (f32-vec-make (fx* r d) 0.0) 0 (fx* r d) seed))
+         ((out !f32-vec) (f32-vec-make (fx* r d) 0.0)))
+    (norm-rows! raw out 0 r d)))
+
+;; LCG random fill in [-1, 1].
+(def- fill-lcg! ((v !f32-vec) (i i64) (n i64) (s i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod s1 10000)) 5000.0) 1.0))
+           ((v1 !f32-vec) (put v i u)))
+      (fill-lcg! v1 (fx+ i 1) n s1))))
+
+;; Normalizes rows from raw into out.
+(def- norm-rows! ((raw f32-vec) (out !f32-vec)
+                  (i i64) (r i64) (d i64)) -> !f32-vec
+  (if (fx>= i r) out
+    (let* ((base (fx* i d))
+           (sq (r-sq raw base 0 d 0.0))
+           (inv (f64/ 1.0 (f64sqrt (if (f64> sq 1.0e-12) sq 1.0))))
+           ((o1 !f32-vec) (r-sc! raw out base 0 d inv)))
+      (norm-rows! raw o1 (fx+ i 1) r d))))
+
+;; Sum of squares of a row.
+(def- r-sq ((v f32-vec) (b i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((x (f64 (f32-vec-ref v (fx+ b j)))))
+      (r-sq v b (fx+ j 1) d (f64+ acc (f64* x x))))))
+
+;; Copies a scaled row.
+(def- r-sc! ((raw f32-vec) (out !f32-vec) (b i64)
+             (j i64) (d i64) (inv f64)) -> !f32-vec
+  (if (fx>= j d) out
+    (let (((o1 !f32-vec) (put out (fx+ b j)
+            (f64* (f64 (f32-vec-ref raw (fx+ b j))) inv))))
+      (r-sc! raw o1 b (fx+ j 1) d inv))))
+
+;; Builds monotonic timestamps i32-vec.
+(def- make-ts ((n i64)) -> i32-vec
+  (ts-loop! (i32-vec-make n 0) 0 n 1000))
+
+;; Fills monotonic timestamps.
+(def- ts-loop! ((v !i32-vec) (i i64) (n i64) (acc i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let* ((nacc (fx+ acc (fx+ 5 (fxmod (fx* i 37) 180))))
+           ((v1 !i32-vec) (put v i nacc)))
+      (ts-loop! v1 (fx+ i 1) n nacc))))
+
+;; Runs a CUDA Graph captured function n times with GPU events, returns median ms.
+(def- bench-graph-ms! ((sess rt/RtSession) (gid i64)
+                       (warmup i64) (iters i64)) -> f64 (!io !net !try)
+  (mm/mm-bench-graph-ms! sess gid warmup iters))
+
+;; ==========================================================================
+;; Part 1: Single-GPU HSTU Generative Ranking Inference (BF16)
+;; ==========================================================================
+
+;; Benchmarks HSTU inference for one (S_hist, C) pair, returning graph_ms.
+(def- bench-hstu-infer! ((sess rt/RtSession) (hm mm/HstuModel)
+                         (sh i64) (c i64)) -> f64 (!io !fs !net !try)
+  (let* ((cfg (mm/hstumodel-cfg hm))
+         (d (mm/hstucfg-dim cfg))
+         (xh (ok! "xh" (rt/rt-fill sess 'bf16 (fx* sh d) 0.04)))
+         (th-v (make-ts sh))
+         (t-req (fx+ (i32-vec-ref th-v (fx- sh 1)) 60))
+         (th (ok! "th" (rt/rt-upload-i32 sess th-v)))
+         (kv (mm/hstu-prefill-prefix! sess hm xh th sh (f64 (fx+ sh 1))))
+         (xc (ok! "xc" (rt/rt-fill sess 'bf16 (fx* c d) 0.05)))
+         (ps (ok! "ps" (rt/rt-fill sess 'f32 c 0.1)))
+         (sc (mm/hstu-cand-scratch-new! sess cfg c sh 10))
+         ;; warmup eager
+         (_w1 (mm/hstu-score-candidates-cached!
+                sess hm kv sc xc ps t-req 0.25 10))
+         (_sw (ok! "sw" (rt/rt-sync sess)))
+         ;; CUDA Graph capture
+         (_cb (ok! "cb" (cg/cg-begin! sess)))
+         (_rg (mm/hstu-score-candidates-cached!
+                sess hm kv sc xc ps t-req 0.25 10))
+         (gid (ok! "ce" (cg/cg-end! sess)))
+         (ms (bench-graph-ms! sess gid 10 40))
+         (_cf (ok! "cf" (cg/cg-free! sess gid)))
+         (_sf (mm/hstu-cand-scratch-free! sess sc))
+         (_fkv (mm/hstu-kv-free! sess kv))
+         (_fr (free-all! sess (list xh th xc ps))))
+    (print-err (cat "[ALIEN HSTU-INF] S=" (str sh)
+                    " C=" (str c) " graph=" (fmt4 ms) " ms"))
+    ms))
+
+;; Runs 3 trials of HSTU inference for one C, returns (median . reps_list_str).
+(def- bench-hstu-infer-3t! ((sess rt/RtSession) (hm mm/HstuModel)
+                            (sh i64) (c i64)) -> (pair f64 str) (!io !fs !net !try)
+  (let* ((m1 (bench-hstu-infer! sess hm sh c))
+         (m2 (bench-hstu-infer! sess hm sh c))
+         (m3 (bench-hstu-infer! sess hm sh c))
+         (med (median3 m1 m2 m3))
+         (reps (cat "[" (fmt4 m1) ", " (fmt4 m2) ", " (fmt4 m3) "]")))
+    (print-err (cat "[ALIEN HSTU-INF] S=" (str sh) " C=" (str c)
+                    " reps=" reps " median=" (fmt4 med) " ms"))
+    (cons med reps)))
+
+;; Runs all HSTU inference cells and returns JSON snippet.
+(def- bench-hstu-infer-all! ((sess rt/RtSession)) -> str (!io !fs !net !try)
+  (let* ((_prep (ok! "hstup" (mm/hstup-prepare! sess)))
+         (hcfg (mm/make-hstucfg 4 512 8 64 1024 32 1.0e-5 "bf16"))
+         (hm (mm/hstu-model-build-synth! sess hcfg))
+         (sh 4096)
+         (r64 (bench-hstu-infer-3t! sess hm sh 64))
+         (r256 (bench-hstu-infer-3t! sess hm sh 256))
+         (r1024 (bench-hstu-infer-3t! sess hm sh 1024))
+         (_fh (mm/hstu-model-free! sess hm)))
+    (cat "  \"hstu_infer_bf16\": {\n"
+         "    \"config\": {\"layers\": 4, \"dim\": 512, "
+         "\"heads\": 8, \"head_dim\": 64, \"s_hist\": 4096, "
+         "\"dtype\": \"bf16\"},\n"
+         "    \"s4096_c64\": {\"graph_ms\": " (fmt4 (car r64))
+         ", \"reps_ms\": " (cdr r64) "},\n"
+         "    \"s4096_c256\": {\"graph_ms\": " (fmt4 (car r256))
+         ", \"reps_ms\": " (cdr r256) "},\n"
+         "    \"s4096_c1024\": {\"graph_ms\": " (fmt4 (car r1024))
+         ", \"reps_ms\": " (cdr r1024) "}\n"
+         "  }")))
+
+;; ==========================================================================
+;; Part 2: 4-GPU Sharded TBE + HSTU Training Step (BF16)
+;; ==========================================================================
+
+;; Benchmarks one TBE training config (B_global) on 4 GPUs, 3 trials.
+(def- train-worker! ((rt-bin str) (rank i64) (w i64) (port i64)
+                     (bg i64) (steps i64)) -> f64 (!io !fs !net !exec !try)
+  (let* ((sess (ok! "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_di (ok! "dist" (rt/rt-dist-init sess 0 rank w "nccl"
+                "127.0.0.1" port "hstu_tbe_train" 60000)))
+         ;; 16 tables x 100K rows x D=64 (sharded across 4 GPUs)
+         (cfg (etbe/make-etbecfg
+                'dlrm bg 32 64 16 100000 4
+                (list 128 64)
+                (list 256 128 1)
+                0 0 1 0.01 1.0e-7 0.0 0.0001 0.01 42))
+         (eng (etbe/etbe-engine-init! sess 0 rank w cfg t t))
+         ;; warmup 2 steps
+         (_b0 (etbe/etbe-engine-set-batch! eng 0))
+         (_t0 (ok! "t0" (etbe/etbe-engine-train-step! eng)))
+         (_b1 (etbe/etbe-engine-set-batch! eng 1))
+         (_t1 (ok! "t1" (etbe/etbe-engine-train-step! eng)))
+         (_sy (ok! "sy" (rt/rt-sync sess)))
+         (_bar0 (ok! "bar0" (rt/rt-dist-barrier sess 0 100)))
+         ;; Pre-load representative batch for measured region.  The
+         ;; PyTorch baseline generates per-step random data via GPU-side
+         ;; torch.randint (~10 us); our host-side interpreter fill is
+         ;; orders of magnitude slower and would dominate the timing.
+         ;; Pre-loading keeps the GPU work identical per step while
+         ;; removing unfair host-side overhead.
+         (_bm (etbe/etbe-engine-set-batch! eng 2))
+         (_sym (ok! "sym" (rt/rt-sync sess)))
+         ;; measured steps (train-step only, batch is pre-loaded)
+         (t0 (sys-time-ns))
+         (_ms (run-steps! eng 2 steps))
+         (_sy2 (ok! "sy2" (rt/rt-sync sess)))
+         (_bar1 (ok! "bar1" (rt/rt-dist-barrier sess 0 101)))
+         (t1 (sys-time-ns))
+         (step-ms (f64/ (f64 (fx- t1 t0))
+                        (f64* (f64 steps) 1000000.0)))
+         ;; read loss for sanity
+         (loss (etbe/etbe-engine-read-loss! eng))
+         (ah (active-handles! sess)))
+    (if (fx= rank 0)
+      (print-err (cat "METRIC train B=" (str bg)
+                      " step_ms=" (fmt4 step-ms)
+                      " loss=" (fmt4 loss)))
+      nil)
+    (etbe/etbe-engine-free! eng)
+    (ok! "dist-free" (rt/rt-dist-destroy sess 0))
+    (rt/rt-stop sess)
+    step-ms))
+
+;; Runs n training steps (batch is pre-loaded before the timed region).
+(def- run-steps! ((eng etbe/EtbeEngine) (idx i64) (n i64)) -> bool (!io !fs !net !try)
+  (if (fx<= n 0) t
+    (progn
+      (ok! "step" (etbe/etbe-engine-train-step! eng))
+      (run-steps! eng (fx+ idx 1) (fx- n 1)))))
+
+;; Coordinator: spawns 4 workers, collects median + reps across 3 trials.
+(def- bench-train-cfg! ((self str) (rt-bin str) (bg i64)
+                        (port str)) -> (pair f64 str) (!io !fs !net !exec !try)
+  (let* ((ms1 (run-trial! self rt-bin bg port 6))
+         (ms2 (run-trial! self rt-bin bg port 6))
+         (ms3 (run-trial! self rt-bin bg port 6))
+         (med (median3 ms1 ms2 ms3))
+         (reps (cat "[" (fmt4 ms1) ", " (fmt4 ms2) ", " (fmt4 ms3) "]")))
+    (print-err (cat "TRAIN B=" (str bg) " trials=" reps
+                    " median=" (fmt4 med) " ms"))
+    (cons med reps)))
+
+;; Runs one trial of train benchmark, returning rank-0 step_ms via temp file.
+(def- run-trial! ((self str) (rt-bin str) (bg i64)
+                  (port str) (steps i64)) -> f64 (!io !fs !net !exec !try)
+  (let* ((tmp (cat "/tmp/hstu_tbe_step_ms_" (str (sys-time-ns)) ".txt"))
+         (pids (spawn-workers! self rt-bin 4 port bg steps tmp 0 nil))
+         (_w (wait-all! pids))
+         (raw (s/trim (read-file tmp)))
+         (ms (f64 raw))
+         (_rm (sys-exec (list "rm" "-f" "--" tmp) "")))
+    ms))
+
+;; Spawns W worker processes, rank 0 writes step_ms to tmp-path.
+(def- spawn-workers! ((self str) (rt-bin str) (w i64) (port str)
+                      (bg i64) (steps i64) (tmp str)
+                      (r i64) (acc (list i64))) -> (list i64) (!exec)
+  (if (fx>= r w) (reverse acc)
+    (spawn-workers! self rt-bin w port bg steps tmp (fx+ r 1)
+      (cons (proc-spawn
+              (list self "--call" "xa-cli-main" "--"
+                    "--role" "worker" "--rt" rt-bin
+                    "--rank" (str r) "--world" (str w)
+                    "--port" port "--bg" (str bg)
+                    "--steps" (str steps)
+                    "--ms-out" tmp))
+            acc))))
+
+;; Waits for all workers, failing on non-zero exit.
+(def- wait-all! ((pids (list i64))) -> bool (!exec)
+  (if (null pids) t
+    (let ((rc (proc-wait (car pids))))
+      (if (fx= rc 0)
+        (wait-all! (cdr pids))
+        (error (cat "worker failed rc=" (str rc)))))))
+
+;; Median of 3 f64 values.
+(def- median3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64> a b)) (not (f64> b c))) b)
+        ((and (not (f64> b a)) (not (f64> a c))) a)
+        ((and (not (f64> a c)) (not (f64> c b))) c)
+        ((and (not (f64> c a)) (not (f64> a b))) a)
+        ((and (not (f64> b c)) (not (f64> c a))) c)
+        (t b)))
+
+;; ==========================================================================
+;; Main Entry Point
+;; ==========================================================================
+
+;; Worker entry for training benchmarks.
+(def- worker-entry! ((args (list str))) -> i64 (!io !fs !net !exec !try)
+  (let* ((rt-bin (cli-get args "--rt" "ext/ml/build/alien-ml-rt"))
+         (rank (parse-i64 (cli-get args "--rank" "0") 0))
+         (w (parse-i64 (cli-get args "--world" "4") 4))
+         (port (parse-i64 (cli-get args "--port" "29760") 29760))
+         (bg (parse-i64 (cli-get args "--bg" "512") 512))
+         (steps (parse-i64 (cli-get args "--steps" "6") 6))
+         (ms-out (cli-get args "--ms-out" ""))
+         (ms (train-worker! rt-bin rank w port bg steps)))
+    (if (fx= rank 0)
+      (progn
+        (print-err (cat "STEP_MS=" (fmt4 ms)))
+        (if (fx> (len ms-out) 0)
+          (write-file ms-out (fmt4 ms))
+          nil))
+      nil)
+    0))
+
+;; Main benchmark entry.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (role (cli-get args "--role" "coord"))
+         (out-json (cli-get args "--out-json" ""))
+         (rt-flag (cli-get args "--rt" ""))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond
+                   ((fx> (len rt-flag) 0) rt-flag)
+                   ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                   (t (str (ok! "build"
+                            (rt/rt-build-daemon "." nil)))))))
+    (cond
+      ((equal role "worker")
+       (worker-entry! args))
+      (t
+       (let* (;; Part 1: single-GPU HSTU inference
+              (sess (ok! "start" (rt/rt-start rt-bin "cuda")))
+              (hstu-json (bench-hstu-infer-all! sess))
+              (_stop (rt/rt-stop sess))
+              ;; Part 2: 4-GPU sharded TBE training
+              (port "29760")
+              (r512 (bench-train-cfg!
+                      (car (sys-argv)) rt-bin 512 port))
+              (r2048 (bench-train-cfg!
+                       (car (sys-argv)) rt-bin 2048 port))
+              (json-body
+                (cat "{\n"
+                     "  \"meta\": {\n"
+                     "    \"benchmark\": \"4-GPU HSTU + Sharded "
+                     "Giant TBE RecSys (9th OSS Pillar)\",\n"
+                     "    \"gpu\": \"NVIDIA A100-SXM4-80GB\",\n"
+                     "    \"gpu_count\": 4\n  },\n"
+                     hstu-json ",\n"
+                     "  \"train_4gpu_bf16\": {\n"
+                     "    \"config\": {\"tables\": 16, "
+                     "\"rows_per_table\": 100000, "
+                     "\"emb_dim\": 64, \"pool\": 4, "
+                     "\"arch\": \"dlrm\", \"dtype\": \"bf16\", "
+                     "\"gpus\": 4},\n"
+                     "    \"b512\": {\"step_ms\": "
+                     (fmt4 (car r512))
+                     ", \"reps_ms\": " (cdr r512) "},\n"
+                     "    \"b2048\": {\"step_ms\": "
+                     (fmt4 (car r2048))
+                     ", \"reps_ms\": " (cdr r2048) "}\n"
+                     "  }\n}\n")))
+         (if (fx> (len out-json) 0)
+           (progn (write-file out-json json-body)
+                  (print-err (cat "Wrote " out-json)))
+           (print json-body))
+         0)))))

@@ -1,0 +1,1599 @@
+;;; examples/mvc/alienmvc_saas.aln -- Flagship Wave 1-7 multi-tenant SaaS showcase
+;;; Compile: build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_saas.aln --out-elf /tmp/alienmvc-saas
+;;; Exercise all Wave 1-7 batteries live: /tmp/alienmvc-saas -- --self-test
+;;; Exercises defmodel (:etag-col, :pinned-update, :secret) / defroutes / defview, sessions+CSRF+Bearer JWT,
+;;; live SSE /mvc/stream, kernel WebReq.peer-addr, loopback /metrics, verified blob storage, transactional
+;;; outbox mail, signed webhooks, cooperative SIGTERM drain, BREACH-safe compression + ETag/304, bomb-capped
+;;; request body-decode, S3-FIFO/TTL HTTP response cache + durable cache_repo warm-start, bounded GCRA rate
+;;; gate, optimistic If-Match (200 vs 412 vs 428 vs 404), and loopback-gated /openapi.json.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import acr_tls :as tls)
+(import crypto :as crypto)
+(import db.store :as db)
+(import db.types :as dbt)
+(import deflate :as deflate)
+(import json :as json)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+(import mvc.cache_repo :as cr)
+(import mvc.changeset :as chg)
+(import mvc.controller :as ctl)
+(import mvc.core :as core)
+(import mvc.ext_core :as ext)
+(import mvc.form :as form)
+(import mvc.mail :as mail)
+(import mvc.mail_core :as mc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.model_pin :as mpin)
+(import mvc.openapi :as api)
+(import mvc.prod :as prod)
+(import mvc.ratelimit :as mrl)
+(import mvc.router :as rt)
+(import mvc.storage :as storage)
+(import mvc.storage_core :as sc)
+(import mvc.stream :as stream)
+(import mvc.telemetry :as tel)
+(import mvc.telemetry_core :as tc)
+(import mvc.test_acr :as http)
+(import mvc.transport_core :as trc)
+(import mvc.types :as mvc)
+(import mvc.view :as v)
+(import web.auth :as auth)
+(import web.cache :as wc)
+(import web.cache_core :as cc)
+(import web.cache_http :as ch)
+(import web.compress :as cmp)
+(import web.compress_core :as cmpc)
+(import web.compress_req :as cmpr)
+(import web.conditional :as cnd)
+(import web.html :as html)
+(import web.http_cond :as hc)
+(import web.mw :as mw)
+(import web.openapi :as oa)
+(import web.proxy :as proxy)
+(import web.ratelimit :as wrl)
+(import web.ratelimit_core :as rlc)
+(import web.server :as srv)
+(import web.types :as wt)
+(import web.unified :as unified)
+(import web.webhook :as wh)
+(import web.webhook_core :as whc)
+(import alienmvc_saas_spec :as spec)
+
+;; ---------------------------------------------------------------------------
+;; 1. Multi-Tenant SaaS Schemas, Durable Cache Table & Forward-Only Migration
+;; ---------------------------------------------------------------------------
+
+;; Tenant workspace record isolating documents, live SSE streams, blob attachments, and secret webhook keys.
+(mdl/defmodel Workspace
+  (:table-id 10)
+  (:pk id i64 :auto t :expose t)
+  (:col slug str :permit (create) :expose t :validate ((required) (length 2 64)))
+  (:col name str :permit (create update) :expose t :validate ((required) (length 1 120)))
+  (:col owner-id i64 :permit () :expose nil)
+  (:col webhook-secret str :permit () :expose nil :secret t))
+
+;; Workspace document authored via CSRF forms, updated optimistically with If-Match (:etag-col), and streamed via SSE.
+(mdl/defmodel Doc
+  (:table-id 11)
+  (:pk id i64 :expose t)
+  (:col workspace-id i64 :permit () :expose t)
+  (:col title str :permit (create update) :expose t :validate ((required) (length 1 120)))
+  (:col body str :permit (create update) :expose t :validate ((required) (length 1 2000)))
+  (:col created-at i64 :permit () :expose t)
+  (:col etag str :permit () :expose nil)
+  (:etag-col etag :etag-of (lambda ((d Doc)) -> str (cnd/etag-strong (doc->json d))))
+  (:pinned-update t))
+
+;; Verified blob attachment metadata linking a document to its content-addressed object key.
+(mdl/defmodel Attachment
+  (:table-id 12)
+  (:pk id i64 :auto t :expose t)
+  (:col workspace-id i64 :permit () :expose t)
+  (:col doc-id i64 :permit () :expose t)
+  (:col blob-ns str :permit () :expose nil)
+  (:col blob-sha str :permit () :expose t)
+  (:col blob-gen str :permit () :expose nil :secret t)
+  (:col filename str :permit () :expose t)
+  (:col mime str :permit () :expose t))
+
+;; Table ID reserved for the durable shard-scoped HTTP response cache persistence table.
+(def- SAAS-CACHE-TABLE-ID () -> i64 15)
+
+;; Binary-safe DbBytes TableMeta backing mvc.cache_repo durable persistence.
+(def- saas-cache-table-meta () -> mdl/TableMeta
+  (match (cr/cache-repo-table-meta (SAAS-CACHE-TABLE-ID))
+    ((res/Ok tm) tm)
+    ((res/Err e) (error e))))
+
+;; Install all SaaS domain tables plus the durable cache_repo table atomically before listeners open.
+(mig/defmigration m-saas-init (:version 1) (:schema-key "saas-v2")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (match (db/db-txn-create-table tx (workspace-schema))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx1)
+            (match (db/db-txn-create-table tx1 (doc-schema))
+              ((res/Err e) (res/Err e))
+              ((res/Ok tx2)
+               (match (db/db-txn-create-table tx2 (attachment-schema))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tx3)
+                  (db/db-txn-create-table tx3 (mdl/tablemeta-schema (saas-cache-table-meta))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Auto-Escaped SSR Views & Layout
+;; ---------------------------------------------------------------------------
+
+;; Viewer-neutral document item safe to fan out over live SSE patches.
+(v/defview doc-item-view ((d Doc))
+  (:li :id (cat "doc-" (str (doc-id d))) (:strong (doc-title d)) (:p (doc-body d))))
+
+;; List of workspace documents forming the live root target.
+(v/defview doc-list-view ((docs (list Doc)))
+  (:ul :id "docs" (:for (d Doc) docs (:embed (doc-item-view d)))))
+
+;; Render a CSRF-bound document creation form with inline validation errors.
+(def- doc-form-view ((csrf str) (cs (? (core/Changeset Doc)))) -> html/SafeHtml
+  (let* ((d (if (null cs) nil (chg/cs-data cs)))
+         (title (if (null d) "" (doc-title d)))
+         (body (if (null d) "" (doc-body d)))
+         (b0 (form/form-open (html/html-builder-new) "/docs" "POST" csrf))
+         (b1 (if (null cs) b0 (form/form-field-errors b0 cs "title")))
+         (b2 (form/form-text-input b1 "title" title))
+         (b3 (if (null cs) b2 (form/form-field-errors b2 cs "body")))
+         (b4 (form/form-textarea b3 "body" body)))
+    (html/html-sb-finish (form/form-close (form/form-submit b4 "Save Doc")))))
+
+;; Render a CSRF-bound workspace token sign-in form for unauthenticated browser sessions.
+(def- signin-form-view ((csrf str)) -> html/SafeHtml
+  (let* ((b0 (form/form-open (html/html-builder-new) "/session" "POST" csrf))
+         (b1 (form/form-text-input b0 "token" "")))
+    (html/html-sb-finish (form/form-close (form/form-submit b1 "Sign In")))))
+
+;; Public sign-in SSR page rendered for anonymous sessions (zero workspace documents or SSE stream).
+(v/defview saas-signin-page ((frm html/SafeHtml) (flash str) (csrf str))
+  (:doctype)
+  (:html :lang "en"
+    (:head (:meta :charset "utf-8") (:title "AlienMVC SaaS Sign In"))
+    (:body
+      (:h1 "AlienMVC SaaS Sign In")
+      (:when (not (equal flash "")) (:p :role "status" flash))
+      (:p "Sign in with your workspace token to view or create workspace documents.")
+      (:embed frm)
+      (:json-script "aw-csrf" (json/quote-str csrf)))))
+
+;; Full SSR page embedding per-session CSRF token and tenant-scoped SSE stream bootstrap.
+(v/deflayout saas-layout ((lead html/SafeHtml) (csrf str) (channel str) (seq i64)
+                          (scripts html/ScriptManifest) (nonce str))
+  (:doctype)
+  (:html :lang "en"
+    (:head (:meta :charset "utf-8") (:title "AlienMVC SaaS Workspace"))
+    (:body
+      (:h1 "AlienMVC SaaS Workspace")
+      (:embed lead)
+      (:live-root (:yield))
+      (:json-script "aw-csrf" (json/quote-str csrf))
+      (:json-script "aw-stream" (cat "{\"channel\":" (json/quote-str channel) ",\"seq\":" (str seq) "}"))
+      (:bootstrap mvc-stream scripts nonce))))
+
+;; Render header status flash plus the create form above the document list.
+(v/defview saas-lead-view ((frm html/SafeHtml) (flash str))
+  (:when (not (equal flash "")) (:p :role "status" flash))
+  (:embed frm))
+
+;; ---------------------------------------------------------------------------
+;; 3. Domain Helpers, Wave 7 Cache/Compression/Rate/OpenAPI Config & Streams
+;; ---------------------------------------------------------------------------
+
+;; Runtime service bundle carrying MVC services, blob storage, proxy config, JWT verifier, and response cache.
+(struct SaasDeps
+  (svc app/MvcServices)
+  (blob-store (? storage/StorageBackend))
+  (tproxy proxy/TrustedProxyCfg)
+  (jwt mw/JwtProfile)
+  (cache (? wc/CacheHandle))
+  (summary-plan (? ch/ResponseCachePlan))
+  (openapi-ops (list str)))
+
+;; Deterministic public SaaS plan catalog JSON (secret-free, compressible, shared-cache eligible).
+(def- saas-plans-json () -> str
+  (cat "[{\"id\":\"starter\",\"name\":\"Starter Workspace\",\"monthly_cents\":0,\"max_docs\":250,"
+       "\"max_storage_mb\":256,\"sse_streams\":true,\"audit_log\":false,"
+       "\"summary\":\"Multi-tenant workspace with SSR forms, live SSE updates, and REST API access.\"},"
+       "{\"id\":\"pro\",\"name\":\"Pro Workspace\",\"monthly_cents\":4900,\"max_docs\":25000,"
+       "\"max_storage_mb\":10240,\"sse_streams\":true,\"audit_log\":true,"
+       "\"summary\":\"Production workspace with verified blob storage, outbox mail, webhooks, and optimistic locking.\"},"
+       "{\"id\":\"enterprise\",\"name\":\"Enterprise Workspace\",\"monthly_cents\":24900,\"max_docs\":500000,"
+       "\"max_storage_mb\":262144,\"sse_streams\":true,\"audit_log\":true,"
+       "\"summary\":\"Dedicated multi-tenant isolation with durable cache persistence, OpenAPI SDKs, and SLA.\"}]"))
+
+;; Parse validated positive route parameter :id<i64>.
+(def- route-id ((ctx mvc/MvcCtx)) -> i64
+  (or (wt/parse-nonneg-i64-strict (or (mvc/ctx-path-param ctx "id") "0")) 0))
+
+;; Map a verified Bearer JWT subject ("tenant-<id>") to its positive workspace ID, failing closed otherwise.
+(def- tenant-workspace-id ((sub-s str)) -> (? i64)
+  (if (and (fx> (len sub-s) 7) (string-eq-at sub-s 0 "tenant-"))
+    (let ((id (wt/parse-nonneg-i64-strict (sub sub-s 7 (len sub-s)))))
+      (if (and (not (null id)) (fx> id 0)) id nil))
+    nil))
+
+;; Extract the caller's verified workspace ID from MvcCtx's authenticated Bearer principal, or nil.
+(def- ctx-tenant-id ((ctx mvc/MvcCtx)) -> (? i64)
+  (let ((env (mvc/mvcctx-env ctx)))
+    (if (wt/reqenv-authenticated env)
+      (tenant-workspace-id (wt/reqenv-principal env))
+      nil)))
+
+;; Extract the authenticated browser session's workspace ID (> 0), or nil for anonymous sessions.
+(def- ctx-session-ws ((ctx mvc/MvcCtx)) -> (? i64)
+  (let ((uid (mvc/ctx-user-id ctx)))
+    (if (and (not (null uid)) (fx> uid 0)) uid nil)))
+
+;; Build the tenant-scoped SSE channel name ("ws:<id>") for a positive workspace ID.
+(def- ws-channel ((ws-id i64)) -> str
+  (cat "ws:" (str ws-id)))
+
+;; Parse a tenant-scoped SSE channel name ("ws:<id>") into its positive workspace ID, failing closed otherwise.
+(def- parse-ws-channel ((ch str)) -> (? i64)
+  (if (and (fx> (len ch) 3) (string-eq-at ch 0 "ws:"))
+    (let ((id (wt/parse-nonneg-i64-strict (sub ch 3 (len ch)))))
+      (if (and (not (null id)) (fx> id 0)) id nil))
+    nil))
+
+;; Retain only Workspace records owned by tenant tid.
+(def- filter-workspaces ((ws (list Workspace)) (tid i64) (acc (list Workspace))) -> (list Workspace)
+  (cond
+    ((null ws) (reverse acc))
+    ((fx= (workspace-id (car ws)) tid) (filter-workspaces (cdr ws) tid (cons (car ws) acc)))
+    (t (filter-workspaces (cdr ws) tid acc))))
+
+;; Retain only Doc records belonging to workspace tid.
+(def- filter-docs ((ds (list Doc)) (tid i64) (acc (list Doc))) -> (list Doc)
+  (cond
+    ((null ds) (reverse acc))
+    ((fx= (doc-workspace-id (car ds)) tid) (filter-docs (cdr ds) tid (cons (car ds) acc)))
+    (t (filter-docs (cdr ds) tid acc))))
+
+;; Count Attachment records belonging to workspace tid.
+(def- count-ws-attachments ((atts (list Attachment)) (tid i64) (acc i64)) -> i64
+  (cond
+    ((null atts) acc)
+    ((fx= (attachment-workspace-id (car atts)) tid) (count-ws-attachments (cdr atts) tid (fx+ acc 1)))
+    (t (count-ws-attachments (cdr atts) tid acc))))
+
+;; Decode ordered Doc rows from a compound snapshot read.
+(def- decode-docs ((rows (list dbt/DbRow)) (acc (list Doc))) -> (res/Result (list Doc) core/RepoErr)
+  (if (null rows)
+    (res/Ok (reverse acc))
+    (match (dbrow->doc (car rows))
+      ((res/Ok d) (decode-docs (cdr rows) (cons d acc)))
+      ((res/Err m) (res/Err (core/RepoErrInternal m))))))
+
+;; Extract decoded Doc rows from ReadSubVal list.
+(def- subval->docs ((vs (list mdl/ReadSubVal))) -> (res/Result (list Doc) core/RepoErr)
+  (match (car vs)
+    ((mdl/ValRows rows) (decode-docs rows nil))
+    (_ (res/Err (core/RepoErrInternal "Missing doc rows")))))
+
+;; Authorize ONLY authenticated browser sessions whose verified uid matches the requested "ws:<id>" SSE channel.
+(def- saas-stream-authz ((_ app/MvcServices) (s mvc/SessionData) (ch str)) -> bool
+  (let ((uid (mvc/sessiondata-uid s))
+        (ch-ws (parse-ws-channel ch)))
+    (and (not (equal (mvc/sessiondata-sid s) ""))
+         (fx> uid 0)
+         (not (null ch-ws))
+         (fx= uid ch-ws))))
+
+;; Compound read operations backing a validated tenant-scoped live SSE snapshot cursor.
+(def- saas-stream-ops ((ch str)) -> (list mdl/ReadSubOp)
+  (if (null (parse-ws-channel ch))
+    nil
+    (list (mdl/SubPkScanAsc (doc-table-id) 0 100))))
+
+;; Render ONLY the requested workspace's documents for tenant-scoped SSE resync snapshots.
+(def- saas-stream-snapshot ((ch str) (vs (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment)
+  (let ((ws-id (parse-ws-channel ch)))
+    (if (null ws-id)
+      nil
+      (match (subval->docs vs)
+        ((res/Ok ds)
+         (match (html/safehtml-to-fragment (doc-list-view (filter-docs ds ws-id nil)))
+           ((res/Ok f) f)
+           (_ nil)))
+        (_ nil)))))
+
+;; Publish one live DOM patch strictly on the document's tenant-scoped "ws:<workspace-id>" SSE channel.
+(def- publish-doc ((s app/MvcServices) (seq i64) (d Doc)) -> bool !actors
+  (let ((b (app/mvcservices-broker s))
+        (ws-id (doc-workspace-id d)))
+    (and (not (null b))
+         (fx> ws-id 0)
+         (match (html/safehtml-to-fragment (doc-item-view d))
+           ((res/Ok frag)
+            (match (mvc/stream-op-make (ws-channel ws-id) seq (mvc/StreamAppend) "u-docs" frag)
+              ((res/Ok op) (stream/stream-publish b op))
+              (_ nil)))
+           (_ nil)))))
+
+;; Build an atomic transactional outbox mail operation for a newly created document.
+(def- build-doc-mail-op ((title str) (now-u i64) (idem-key str)) -> (res/Result mdl/RepoWriteOp str) !fs-ro
+  (let ((draft (mc/make-emaildraft "noreply@saas.example" (list "owner@saas.example") nil nil nil
+                 (cat "New doc: " title) nil)))
+    (match (mc/mail-build draft (cat "Document created: " title) nil)
+      ((res/Err _) (res/Err "invalid notification email"))
+      ((res/Ok valid)
+       (match (mail/mail-render-with-clock valid now-u "saas.example")
+         ((res/Err _) (res/Err "failed to render notification email"))
+         ((res/Ok parts)
+          (match (mc/mail-build-job-payload "mail" "doc-notify" valid (at parts 0) (at parts 1)
+                   idem-key 3 (fx* now-u 1000))
+            ((res/Err _) (res/Err "failed to build mail job payload"))
+            ((res/Ok jp)
+             (match (mail/mail-enqueue-outbox-op jp)
+               ((res/Err e) (res/Err (core/repo-err-msg e)))
+               ((res/Ok op) (res/Ok op)))))))))))
+
+;; Render either the public sign-in page (anonymous sessions) or the caller's isolated workspace page at one MVCC snapshot.
+(def- render-workspace-page ((svc app/MvcServices) (ctx mvc/MvcCtx) (status i64)
+                             (cs (? (core/Changeset Doc)))) -> mvc/MvcResp (!io !actors)
+  (let ((ws-id (ctx-session-ws ctx))
+        (csrf (mvc/ctx-csrf ctx))
+        (flash (mvc/flash-message (mvc/sessiondata-flash (mvc/mvcctx-session ctx)))))
+    (if (null ws-id)
+      (ctl/render-page-status status ctx (saas-signin-page (signin-form-view csrf) flash csrf))
+      (let ((ch (ws-channel ws-id)))
+        (match (mdl/repo-compound-read (app/mvcservices-repo svc)
+                 (cons (app/mvc-stream-watermark-op ch) (saas-stream-ops ch)))
+          ((res/Err e) (ctl/render-repo-err ctx e))
+          ((res/Ok vs)
+           (match (subval->docs (cdr vs))
+             ((res/Err e) (ctl/render-repo-err ctx e))
+             ((res/Ok ds)
+              (let ((lead (saas-lead-view (doc-form-view csrf cs) flash))
+                    (own-docs (filter-docs ds ws-id nil)))
+                (ctl/render-page-status status ctx
+                  (saas-layout lead csrf ch (app/mvc-stream-watermark (car vs))
+                    (app/mvcservices-scripts svc) (wt/reqenv-nonce (mvc/mvcctx-env ctx))
+                    (doc-list-view own-docs))))))))))))
+
+;; Build canonical OpenAPI 3.1 metadata via the shared alienmvc_saas_spec module (zero drift vs CLI spec).
+(def- saas-openapi-cfg ((origin str)) -> api/MvcApiCfg
+  (spec/saas-openapi-cfg origin (saas-routes-table)
+    (workspace-api-name) (workspace-api-fields) (workspace-api-secret-names)
+    (doc-api-name) (doc-api-fields) (doc-api-secret-names)
+    (attachment-api-name) (attachment-api-fields) (attachment-api-secret-names)))
+
+;; Build the validated Wave 7 BREACH-safe CompressEncoder classifying ONLY GET /api/v1/plans as CompressPublic.
+(def- build-saas-compressor ((docs (list core/RouteDoc))) -> cmp/CompressEncoder
+  (let* ((inv (ext/ext-route-inventory docs))
+         (sess-ks (ext/ext-session-route-keys docs))
+         (plan (match (cmpc/compress-cfg-validate
+                        (cmpc/make-compresscfg 1 128 262144 (list (hc/CodingGzip) (hc/CodingDeflate))
+                          (cmpc/EtagVariantHash) nil))
+                 ((res/Ok p) p)
+                 ((res/Err e) (error e))))
+         (rset (match (cmpc/compress-routes-validate
+                        (list (cmpc/make-compressroute "/api/v1/plans"
+                                (cmpc/CompressPublic "public non-secret SaaS tier catalog")
+                                (list (hc/make-routekey "GET" "/api/v1/plans"))))
+                        inv nil sess-ks)
+                 ((res/Ok r) r)
+                 ((res/Err e) (error e)))))
+    (cmp/compress-encoder-make plan rset (hc/EtagGenStrong 65536))))
+
+;; Build the validated Wave 7 bomb-capped request decoder plan (gzip, deflate, zstd).
+(def- build-saas-req-decode-plan () -> cmpr/ReqDecodePlan
+  (match (cmpr/req-decode-cfg-validate
+           (cmpr/make-reqdecodecfg 262144 16384 20 8
+             (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 1048576))
+    ((res/Ok p) p)
+    ((res/Err e) (error e))))
+
+;; Build the validated CacheShared response-cache plan for public GET /api/v1/plans (persistent when persist-p is t).
+(def- build-plans-cache-plan ((scheme str) (persist-p bool) (docs (list core/RouteDoc))) -> ch/ResponseCachePlan
+  (let ((inv (ext/ext-route-inventory docs)))
+    (match (ch/response-cache-validate
+             (ch/make-responsecachecfg (ch/CacheShared) "saas-plans" scheme 60000 nil nil 16384 persist-p
+               (list (ch/make-cacheroute "/api/v1/plans" t)) "" nil)
+             inv 16384)
+      ((res/Ok p) p)
+      ((res/Err e) (error e)))))
+
+;; Build the validated CachePerPrincipal response-cache plan for tenant-isolated GET /api/v1/workspaces/summary.
+(def- build-summary-cache-plan ((scheme str) (docs (list core/RouteDoc))) -> ch/ResponseCachePlan
+  (let ((inv (ext/ext-route-inventory docs)))
+    (match (ch/response-cache-validate
+             (ch/make-responsecachecfg (ch/CachePerPrincipal) "saas-ws-summary" scheme 60000 nil t 16384 nil
+               (list (ch/make-cacheroute "/api/v1/workspaces/summary" nil)) "saas|saas-api"
+               (lambda ((_r wt/WebReq) (e wt/ReqEnv)) -> (? str)
+                 (let ((tid (tenant-workspace-id (wt/reqenv-principal e))))
+                   (if (null tid) nil (ws-channel tid)))))
+             inv 16384)
+      ((res/Ok p) p)
+      ((res/Err e) (error e)))))
+
+;; Build bounded fixed-K GCRA rate-gate configuration covering all routes, /peer, /api/v1/plans, and /api/v1/attachments.
+(def- build-saas-rate-cfg ((salt str) (tight-burst bool)) -> mrl/MvcRateCfg
+  (let* ((p-def (rlc/make-ratepolicy "saas-default" 600 60000 120 1 1024))
+         (p-peer (if tight-burst
+                   (rlc/make-ratepolicy "saas-peer" 2 1000 2 1 256)
+                   (rlc/make-ratepolicy "saas-peer" 60 60000 30 1 256)))
+         (p-plans (if tight-burst
+                    (rlc/make-ratepolicy "saas-plans" 6 60000 5 1 256)
+                    (rlc/make-ratepolicy "saas-plans" 120 60000 60 1 256)))
+         (p-att (if tight-burst
+                  (rlc/make-ratepolicy "saas-attachments" 2 60000 2 1 256)
+                  (rlc/make-ratepolicy "saas-attachments" 30 60000 10 1 256)))
+         (tcfg (rlc/make-ratetablecfg 50 128 16 64 salt))
+         (kcfg (rlc/make-ratekeycfg (rlc/KeyPrincipalFirst) 32 64))
+         (routes (list (wrl/make-rateroute "/" "saas-default" "saas-default")
+                       (wrl/make-rateroute "/peer" "saas-peer" "saas-peer")
+                       (wrl/make-rateroute "/api/v1/plans" "saas-plans" "saas-plans")
+                       (wrl/make-rateroute "/api/v1/attachments" "saas-attachments" "saas-attachments"))))
+    (mrl/make-mvcratecfg (list p-def p-peer p-plans p-att) tcfg kcfg routes 2 4 50 salt)))
+
+;; Start a bounded S3-FIFO/TTL CacheHandle (persist=t in DurableTier2Sync mode, persist=nil in memory mode).
+(def- start-saas-cache ((persist-p bool) (salt str)) -> wc/CacheHandle (!io !actors !fs-ro !try)
+  (let ((cfg (cc/make-cachecfg 256 262144 16384 512 25 64 60000 300000 16))
+        (sh (wc/make-cacheshellcfg 4 100 16777216 persist-p 5000 16384)))
+    (match (wc/cache-start cfg sh 2 salt)
+      ((res/Ok h) h)
+      ((res/Err e) (error (cat "saas cache-start failed: " e))))))
+
+;; Sum total (hits . misses) across all shards of CacheHandle h for live cache observability.
+(def- cache-hit-miss-totals ((h wc/CacheHandle) (idx i64) (n i64) (hits i64) (misses i64))
+    -> (pair i64 i64) (!io !actors !try)
+  (if (fx>= idx n)
+    (cons hits misses)
+    (match (wc/cache-test-shard-stats h idx)
+      ((res/Ok pr)
+       (let ((st (car pr)))
+         (cache-hit-miss-totals h (fx+ idx 1) n
+           (fx+ hits (cc/cachestats-hits st)) (fx+ misses (cc/cachestats-misses st)))))
+      ((res/Err _) (cache-hit-miss-totals h (fx+ idx 1) n hits misses)))))
+
+;; Canonicalize /api/v1/plans request for shared cache keying: clear arbitrary query strings and pin authority/Host.
+(def- canonical-plans-req ((req wt/WebReq) (canon-host str)) -> wt/WebReq
+  (let ((hs (cons (cons "host" canon-host) (hc/headers-drop (wt/webreq-headers req) (list "host")))))
+    (wt/make-webreq (wt/webreq-proto req) (wt/webreq-method req) "/api/v1/plans" "" canon-host hs
+      (wt/webreq-params req) (wt/webreq-body req) (wt/webreq-peer-addr req) (wt/webreq-tls-peer-cert req)
+      (wt/webreq-deadline-ns req) (wt/webreq-req-id req))))
+
+;; Serve public GET/HEAD /api/v1/plans through shared GCRA rate gate, canonical CacheShared (durable cache_repo),
+;; and BREACH-safe CompressPublic so unknown query strings or Host headers cannot poison cache or bypass rate limits.
+(def- handle-public-plans ((cache wc/CacheHandle) (plans-plan ch/ResponseCachePlan) (enc cmp/CompressEncoder)
+                           (rg-pid (? (pid app/MvcRateMsg))) (tproxy proxy/TrustedProxyCfg) (canon-host str)
+                           (tls-p bool) (plans-body-fn (fn () str !pure))
+                           (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors !try)
+  (let ((rl-rej (if (null rg-pid) nil (mrl/mvc-rate-gate-check rg-pid tproxy req env "" 0))))
+    (if (not (null rl-rej))
+      (mw/apply-security-headers rl-rej env tls-p)
+      (let* ((cc-hdr (match (ch/cache-control-build (list (hc/CcPublic) (hc/CcMaxAge 60)))
+                       ((res/Ok s) s) ((res/Err _) "public, max-age=60")))
+             (creq (canonical-plans-req req canon-host))
+             (req-in (if (cmp/compress-owned-request-p creq) (cmp/compress-strip-validators creq) creq))
+             (inner (funcall
+                      (ch/mw-response-cache cache plans-plan
+                        (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp
+                          (wt/resp-with-header (wt/resp-json 200 (funcall plans-body-fn)) "Cache-Control" cc-hdr)))
+                      req-in env))
+             (rk (hc/make-routekey "GET" "/api/v1/plans"))
+             (encoded (cmp/compress-result-apply (cmp/compress-select enc rk nil creq env inner) inner)))
+        (mw/apply-security-headers encoded env tls-p)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Controllers & Routes
+;; ---------------------------------------------------------------------------
+
+;; Handle authenticated binary multipart upload before MVC form-field parsing, isolated to caller's JWT tenant.
+;; Refuses encoded request bodies fail-closed with 415 and enforces the shared bounded GCRA rate gate (429).
+(def- handle-upload-webreq ((repo mdl/MvcRepo) (bs storage/StorageBackend) (jwt mw/JwtProfile)
+                            (rg-pid (? (pid app/MvcRateMsg))) (tproxy proxy/TrustedProxyCfg) (tls-p bool)
+                            (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+  (if (not (cmpr/req-content-coding-identity-p req))
+    (mw/apply-security-headers (wt/resp-text 415 "Unsupported Content-Encoding on multipart upload") env tls-p)
+    (let* ((hdr (wt/req-header-get req "authorization"))
+           (sub-opt (if (and (not (null hdr)) (fx> (len hdr) 7)
+                             (equal (wt/ascii-lower (sub hdr 0 7)) "bearer "))
+                      (match (mw/jwt-profile-verify jwt (sub hdr 7 (len hdr)) (wt/reqenv-now-unix env))
+                        ((res/Ok s) s) ((res/Err _) nil))
+                      nil))
+           (rl-rej (if (null rg-pid) nil
+                     (mrl/mvc-rate-gate-check rg-pid tproxy req env (or sub-opt "") 0))))
+      (cond
+        ((not (null rl-rej)) (mw/apply-security-headers rl-rej env tls-p))
+        ((null sub-opt)
+         (mw/apply-security-headers
+           (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "www-authenticate" "Bearer") env tls-p))
+        (t
+         (let ((ws-id (tenant-workspace-id sub-opt)))
+           (if (null ws-id)
+             (mw/apply-security-headers (wt/resp-text 403 "Forbidden: invalid tenant claim") env tls-p)
+             (let ((pol (sc/make-storageuploadpolicy 262144 (list "image/png" "text/plain") t)))
+               (match (storage/storage-upload-webreq! repo bs ws-id pol req "file")
+                 ((res/Err se)
+                  (mw/apply-security-headers (wt/resp-text (sc/storageerr-status se) (sc/storageerr-message se)) env tls-p))
+                 ((res/Ok sb)
+                  (let* ((k (storage/storedblob-key sb))
+                         (att (make-attachment 0 ws-id 1 (sc/objectkey-namespace k) (sc/objectkey-sha256-hex k)
+                                (sc/objectkey-gen-id k) (storage/storedblob-filename sb) (storage/storedblob-mime sb) 1)))
+                    (match (mdl/repo-write-batch-sync repo nil
+                             (list (mdl/OpPutRow (attachment-table-id) (attachment->dbrow att) (attachment-table-id))))
+                      ((res/Err e) (mw/apply-security-headers (wt/resp-text 500 (core/repo-err-msg e)) env tls-p))
+                      ((res/Ok w)
+                       (let ((id (if (null (mdl/writebatchresult-allocated-ids w)) 0 (car (mdl/writebatchresult-allocated-ids w)))))
+                         (mw/apply-security-headers
+                           (wt/resp-json 201
+                             (cat "{\"id\":" (str id) ",\"workspace_id\":" (str ws-id)
+                                  ",\"mime\":" (json/quote-str (storage/storedblob-mime sb))
+                                  ",\"sha256\":" (json/quote-str (sc/objectkey-sha256-hex k)) "}"))
+                           env tls-p)))))))))))))))
+
+;; Handle verified multipart attachment upload fallback when routed through MVC controller.
+(def- handle-upload-attachment ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (let ((bs (saasdeps-blob-store deps)))
+    (if (null bs)
+      (ctl/render-json 503 "{\"error\":\"storage unavailable\"}")
+      (ctl/render-status 415 "Use multipart/form-data upload endpoint"))))
+
+;; Handle verified attachment download with strict tenant isolation, Content-Disposition, and nosniff headers.
+(def- handle-download-attachment ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (let ((bs (saasdeps-blob-store deps))
+        (repo (app/mvcservices-repo (saasdeps-svc deps)))
+        (caller-ws (ctx-tenant-id ctx)))
+    (cond
+      ((null bs) (ctl/render-status 503 "Storage unavailable"))
+      ((null caller-ws) (ctl/render-status 403 "Forbidden"))
+      (t
+       (match (attachment-find repo (route-id ctx))
+         ((res/Err e) (ctl/render-repo-err ctx e))
+         ((res/Ok att)
+          (cond
+            ((null att) (ctl/render-status 404 "Attachment not found"))
+            ((not (fx= (attachment-workspace-id att) caller-ws)) (ctl/render-status 403 "Forbidden"))
+            (t
+             (match (sc/storage-object-key (attachment-blob-ns att) (attachment-blob-sha att) (attachment-blob-gen att))
+               ((res/Err se) (ctl/render-status (sc/storageerr-status se) (sc/storageerr-message se)))
+               ((res/Ok key)
+                (match (storage/storage-download! repo bs caller-ws key)
+                  ((res/Err se) (ctl/render-status (sc/storageerr-status se) (sc/storageerr-message se)))
+                  ((res/Ok resp) (mvc/mvc-resp-of resp)))))))))))))
+
+;; Authenticate a browser session into its verified workspace using a signed tenant JWT, rotating the SID.
+(def- handle-sign-in ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (match (core/rawparams-get-scalar (mvc/mvcctx-body-params ctx) "token")
+    ((res/Err _) (ctl/render-status 400 "Invalid sign-in form"))
+    ((res/Ok tok)
+     (if (or (null tok) (equal tok ""))
+       (ctl/render-status 401 "Workspace token required")
+       (let ((now-u (wt/reqenv-now-unix (mvc/mvcctx-env ctx))))
+         (match (mw/jwt-profile-verify (saasdeps-jwt deps) tok now-u)
+           ((res/Err _) (ctl/render-status 401 "Invalid workspace token"))
+           ((res/Ok sub)
+            (let ((ws-id (tenant-workspace-id sub)))
+              (if (null ws-id)
+                (ctl/render-status 403 "Forbidden: invalid tenant claim")
+                (let ((repo (app/mvcservices-repo (saasdeps-svc deps))))
+                  (match (workspace-find repo ws-id)
+                    ((res/Err e) (ctl/render-repo-err ctx e))
+                    ((res/Ok ws)
+                     (if (null ws)
+                       (ctl/render-status 403 "Unknown workspace")
+                       (let ((s (mvc/mvcctx-session ctx)))
+                         (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/"))
+                           (mvc/make-sessiondata (mvc/sessiondata-sid s) ws-id 1
+                             (mvc/sessiondata-abs-exp s) (mvc/FlashNone) t)
+                           (mvc/FlashNotice "Signed in to workspace."))))))))))))))))
+
+;; Compute tenant-isolated workspace summary JSON from MVCC repository tables.
+(def- compute-workspace-summary ((repo mdl/MvcRepo) (caller-ws i64)) -> wt/WebResp (!io !actors)
+  (match (workspace-find repo caller-ws)
+    ((res/Err e) (wt/resp-text 500 (core/repo-err-msg e)))
+    ((res/Ok ws)
+     (if (null ws)
+       (wt/resp-text 404 "Workspace not found")
+       (match (doc-paginate-after repo 0 500)
+         ((res/Err e) (wt/resp-text 500 (core/repo-err-msg e)))
+         ((res/Ok ds)
+          (match (attachment-paginate-after repo 0 500)
+            ((res/Err e) (wt/resp-text 500 (core/repo-err-msg e)))
+            ((res/Ok atts)
+             (let* ((dc (len (filter-docs ds caller-ws nil)))
+                    (ac (count-ws-attachments atts caller-ws 0))
+                    (cc-hdr (match (ch/cache-control-build (list (hc/CcPrivate) (hc/CcMaxAge 60)))
+                              ((res/Ok s) s) ((res/Err _) "private, max-age=60")))
+                    (body (cat "{\"workspace_id\":" (str (workspace-id ws))
+                               ",\"slug\":" (json/quote-str (workspace-slug ws))
+                               ",\"name\":" (json/quote-str (workspace-name ws))
+                               ",\"doc_count\":" (str dc)
+                               ",\"attachment_count\":" (str ac) "}")))
+               (wt/resp-with-header (wt/resp-json 200 body) "Cache-Control" cc-hdr))))))))))
+
+;; Serve tenant-isolated GET /api/v1/workspaces/summary backed by CachePerPrincipal HTTP response cache.
+(def- handle-workspace-summary ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try)
+  (let ((caller-ws (ctx-tenant-id ctx))
+        (repo (app/mvcservices-repo (saasdeps-svc deps))))
+    (if (null caller-ws)
+      (ctl/render-status 403 "Forbidden")
+      (let ((ch-h (saasdeps-cache deps))
+            (splan (saasdeps-summary-plan deps)))
+        (if (or (null ch-h) (null splan))
+          (mvc/mvc-resp-of (compute-workspace-summary repo caller-ws))
+          (let* ((env0 (mvc/mvcctx-env ctx))
+                 (env1 (wt/make-reqenv (wt/reqenv-now-unix env0) (wt/reqenv-now-ms env0) (wt/reqenv-nonce env0)
+                         (wt/reqenv-authenticated env0) (wt/reqenv-principal env0) (ws-channel caller-ws))))
+            (mvc/mvc-resp-of
+              (funcall
+                (ch/mw-response-cache ch-h splan
+                  (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp
+                    (compute-workspace-summary repo caller-ws)))
+                (mvc/mvcctx-req ctx) env1))))))))
+
+;; Handle tenant-scoped optimistic PUT /api/v1/docs/:id requiring If-Match (428 absent, 412 stale, 200 match, 404 cross-tenant).
+(def- handle-update-doc ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try)
+  (let ((caller-ws (ctx-tenant-id ctx))
+        (repo (app/mvcservices-repo (saasdeps-svc deps)))
+        (id (route-id ctx)))
+    (if (null caller-ws)
+      (ctl/render-status 403 "Forbidden")
+      (match (doc-find repo id)
+        ((res/Err e) (ctl/render-repo-err ctx e))
+        ((res/Ok d)
+         (if (or (null d) (not (fx= (doc-workspace-id d) caller-ws)))
+           (ctl/render-status 404 "Document not found")
+           (let* ((req (mvc/mvcctx-req ctx))
+                  (im (hc/if-list-parse (wt/req-headers-all req "if-match")))
+                  (inm (hc/if-list-parse (wt/req-headers-all req "if-none-match"))))
+             (match im
+               ((hc/IfAbsent) (ctl/render-status 428 "Precondition Required"))
+               (_
+                (let ((ident (hc/TableCallerPk (doc-etag-col-idx)))
+                      (obs (hc/CondObsRow (doc-row-ver d) (hc/etag-parse (doc-etag d)))))
+                  (match (hc/cond-write-plan "PUT" ident im inm obs)
+                    ((hc/PlanReject st) (ctl/render-status st (wt/http-status-reason st)))
+                    ((hc/PlanWrite pin)
+                     (match (mpin/mvc-pin-preconds pin ident (doc-table-id) (doc-id d))
+                       ((res/Err e) (ctl/render-repo-err ctx e))
+                       ((res/Ok tag-pins)
+                        (match (doc-permit-update (mvc/mvcctx-body-params ctx))
+                          ((res/Err _) (ctl/render-status 400 "Invalid document fields"))
+                          ((res/Ok fields)
+                           (let ((cs (doc-changeset-update d fields)))
+                             (if (not (chg/cs-valid-p cs))
+                               (ctl/render-json 422 (chg/cs-errors->json-redacted cs (doc-api-secret-names)))
+                               (let ((pins (cons (mdl/make-rowprecondition (doc-table-id) (doc-id d) (doc-row-ver d) -1 (dbt/DbNull))
+                                             tag-pins)))
+                                 (match (doc-update-pinned! repo (doc-id d) cs pins)
+                                   ((res/Err e) (ctl/render-repo-err ctx e))
+                                   ((res/Ok d2)
+                                    (mvc/mvc-resp-of
+                                      (wt/resp-with-header (wt/resp-json 200 (doc->json d2)) "ETag" (doc-etag d2))))))))))))))))))))))))
+
+;; Create one Doc row with computed :etag-col, stream watermark bump, and transactional outbox mail notification.
+(def- handle-create-doc ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (let ((svc (saasdeps-svc deps))
+        (ws-id (ctx-session-ws ctx)))
+    (if (null ws-id)
+      (ctl/render-status 401 "Sign in to a workspace first")
+      (match (doc-permit-create (mvc/mvcctx-body-params ctx))
+        ((res/Err _) (ctl/render-status 400 "Invalid document fields"))
+        ((res/Ok fields)
+         (let* ((now-u (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
+                (cs (doc-changeset-create fields 0 ws-id now-u ""))
+                (repo (app/mvcservices-repo svc)))
+           (if (not (chg/cs-valid-p cs))
+             (render-workspace-page svc ctx 422 cs)
+             (match (mdl/repo-write-batch-sync repo nil (list (mdl/OpAllocSeq (doc-table-id))))
+               ((res/Err e) (ctl/render-repo-err ctx e))
+               ((res/Ok alloc-w)
+                (let* ((id (if (null (mdl/writebatchresult-allocated-ids alloc-w)) 0
+                             (car (mdl/writebatchresult-allocated-ids alloc-w))))
+                       (d0 (doc-with-id (doc-with-row-ver (chg/cs-data cs) 1) id))
+                       (d (doc-with-etag d0 (cnd/etag-strong (doc->json d0))))
+                       (ch (ws-channel ws-id))
+                       (idem (cat "doc-" (str (net/acr-monotonic-ns))))
+                       (pre (list (mdl/make-rowprecondition (doc-table-id) id 0 -1 (dbt/DbNull))))
+                       (ops (match (build-doc-mail-op (doc-title d) now-u idem)
+                              ((res/Ok mop)
+                               (list (mdl/OpPutRow (doc-table-id) (doc->dbrow d) 0)
+                                     (mdl/OpBumpStreamWatermark ch)
+                                     mop))
+                              ((res/Err _)
+                               (list (mdl/OpPutRow (doc-table-id) (doc->dbrow d) 0)
+                                     (mdl/OpBumpStreamWatermark ch))))))
+                  (match (mdl/repo-write-batch-sync repo pre ops)
+                    ((res/Err e) (ctl/render-repo-err ctx e))
+                    ((res/Ok w)
+                     (match (mdl/writebatchresult-allocated-ids w)
+                       ((cons seq _) (publish-doc svc seq d))
+                       (_ nil))
+                     (ctl/redirect-with-flash "/" (mvc/FlashNotice "Document saved."))))))))))))))
+
+;; Serve GET /openapi.json via ApiServeDevLoopback using post-bind deployment facts (fails closed on prod HTTPS).
+(def- handle-openapi-spec ((deps SaasDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (let* ((bi (app/mvc-services-bind-info (saasdeps-svc deps)))
+         (orig (app/mvcbindinfo-effective-origin bi))
+         (serve-cfg (api/make-mvcapiservecfg (api/ApiServeDevLoopback (saasdeps-openapi-ops deps))))
+         (deploy (api/make-apideploy (app/mvcbindinfo-dev bi) orig (app/mvcbindinfo-bind-host bi)
+                   (app/mvcbindinfo-trusted-proxies-empty bi) (app/mvcbindinfo-jwt-on bi)))
+         (caller (api/mvc-openapi-caller ctx)))
+    (mvc/mvc-resp-of (api/mvc-openapi-json-resp serve-cfg deploy caller (saas-openapi-cfg orig)))))
+
+;; SaaS controller actions spanning tenant-isolated SSR HTML, public catalog, cached summary, optimistic PUT, and blobs.
+(ctl/defcontroller SaasCtrl ((deps SaasDeps))
+  (:action index ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (render-workspace-page (saasdeps-svc deps) ctx 200 nil))
+  (:action sign-in ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-sign-in deps ctx))
+  (:action peer ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (let* ((req (mvc/mvcctx-req ctx))
+           (ci (proxy/proxy-extract-client req (saasdeps-tproxy deps))))
+      (ctl/render-json 200
+        (cat "{\"peer\":" (json/quote-str (wt/webreq-peer-addr req))
+             ",\"client_ip\":" (json/quote-str (proxy/clientinfo-client-ip ci))
+             ",\"trusted\":" (if (proxy/clientinfo-trusted-p ci) "true" "false") "}"))))
+  (:action create-doc ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-create-doc deps ctx))
+  (:action openapi-spec ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-openapi-spec deps ctx))
+  (:action list-plans ((_ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (ctl/render-json 200 (saas-plans-json)))
+  (:action list-workspaces ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (let ((caller-ws (ctx-tenant-id ctx)))
+      (if (null caller-ws)
+        (ctl/render-status 403 "Forbidden")
+        (match (workspace-paginate-after (app/mvcservices-repo (saasdeps-svc deps)) 0 50)
+          ((res/Err e) (ctl/render-repo-err ctx e))
+          ((res/Ok ws) (ctl/render-json 200 (workspaces->json (filter-workspaces ws caller-ws nil))))))))
+  (:action workspace-summary ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-workspace-summary deps ctx))
+  (:action list-docs ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (let ((caller-ws (ctx-tenant-id ctx)))
+      (if (null caller-ws)
+        (ctl/render-status 403 "Forbidden")
+        (match (doc-paginate-after (app/mvcservices-repo (saasdeps-svc deps)) 0 50)
+          ((res/Err e) (ctl/render-repo-err ctx e))
+          ((res/Ok ds) (ctl/render-json 200 (docs->json (filter-docs ds caller-ws nil))))))))
+  (:action show-doc ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (let ((caller-ws (ctx-tenant-id ctx)))
+      (if (null caller-ws)
+        (ctl/render-status 403 "Forbidden")
+        (match (doc-find (app/mvcservices-repo (saasdeps-svc deps)) (route-id ctx))
+          ((res/Err e) (ctl/render-repo-err ctx e))
+          ((res/Ok d)
+           (if (or (null d) (not (fx= (doc-workspace-id d) caller-ws)))
+             (ctl/render-status 404 "Document not found")
+             (mvc/mvc-resp-of (wt/resp-with-header (wt/resp-json 200 (doc->json d)) "ETag" (doc-etag d)))))))))
+  (:action update-doc ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-update-doc deps ctx))
+  (:action upload-attachment ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-upload-attachment deps ctx))
+  (:action download-attachment ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (handle-download-attachment deps ctx)))
+
+;; Compiled SaaS route table pairing browser session routes, public catalog, loopback OpenAPI, and Bearer REST scopes.
+(rt/defroutes saas-routes ((deps SaasDeps))
+  (:effects !io !actors !try !fs-ro !fs)
+  (:get "/" (SaasCtrl index) :as home)
+  (:post "/session" (SaasCtrl sign-in) :as sign-in)
+  (:get "/peer" (SaasCtrl peer) :as peer :format :json)
+  (:post "/docs" (SaasCtrl create-doc) :as create-doc)
+  (:get "/openapi.json" (SaasCtrl openapi-spec) :as openapi-spec)
+  (:get "/api/v1/plans" (SaasCtrl list-plans) :as api-plans :format :json)
+  (:scope "/api/v1/workspaces" :prefix "api-ws" :format :json :auth :bearer
+    (:get "/" (SaasCtrl list-workspaces) :as index)
+    (:get "/summary" (SaasCtrl workspace-summary) :as summary))
+  (:scope "/api/v1/docs" :prefix "api-docs" :format :json :auth :bearer
+    (:get "/" (SaasCtrl list-docs) :as index)
+    (:get "/:id<i64>" (SaasCtrl show-doc) :as show)
+    (:put "/:id<i64>" (SaasCtrl update-doc) :as update))
+  (:scope "/api/v1/attachments" :prefix "api-att" :format :json :auth :bearer
+    (:post "/" (SaasCtrl upload-attachment) :as upload :format :html)
+    (:get "/:id<i64>" (SaasCtrl download-attachment) :as download :format :html)))
+
+;; Declarative plain-H1 loopback dev app exercising SSE live streams, memory-only cache fallback, and /openapi.json.
+(app/defapp boot-saas-sse (:params ((key str) (tproxy proxy/TrustedProxyCfg)
+                                    (cache (? wc/CacheHandle)) (splan (? ch/ResponseCachePlan))))
+  (:routes saas-routes (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+                         (saas-routes-dispatch
+                           (make-saasdeps svc nil tproxy
+                             (mw/make-jwtprofile (mw/PinHs256) key "saas" "saas-api" 900)
+                             cache splan (list "uid:1"))
+                           id ctx)))
+  (:dev-ephemeral-secret t)
+  (:acceptors 1)
+  (:migrations (list (m-saas-init)))
+  (:tables (list (workspace-table-meta) (doc-table-meta) (attachment-table-meta) (saas-cache-table-meta)))
+  (:bearer-profile (mw/make-jwtprofile (mw/PinHs256) key "saas" "saas-api" 900))
+  (:streams (app/make-mvcstreamcfg 4 32 saas-stream-authz saas-stream-ops saas-stream-snapshot)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Self-Test Helpers (TLS Client, Header Extractors, Multipart PNG, Webhook & SIGTERM)
+;; ---------------------------------------------------------------------------
+
+;; Abort immediately with diagnostic label if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "alienmvc_saas FAIL: " label))))
+
+;; True iff needle occurs inside haystack.
+(def- has-sub ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Repeat unit string s n times.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Extract one HTTP response header value case-insensitively from raw HTTP/1.1 wire bytes, or "".
+(def- extract-hdr ((resp str) (name-lo str)) -> str
+  (let* ((sep (string-find resp "\r\n\r\n" 0))
+         (head (if (fx< sep 0) resp (sub resp 0 sep)))
+         (lo (wt/ascii-lower head))
+         (needle (cat "\r\n" name-lo ":"))
+         (p (string-find lo needle 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((vs (fx+ p (len needle)))
+             (ve (string-find head "\r\n" vs))
+             (end (if (fx< ve 0) (len head) ve)))
+        (wt/trim-ows (sub head vs end))))))
+
+;; Extract raw HTTP/1.1 response body after CRLFCRLF.
+(def- extract-body ((resp str)) -> str
+  (let ((sep (string-find resp "\r\n\r\n" 0)))
+    (if (fx< sep 0) "" (sub resp (fx+ sep 4) (len resp)))))
+
+;; Minimal valid 1x1 PNG header bytes accepted by storage_core magic-byte MIME verification.
+(def- sample-png () -> str
+  (cat (bytes-byte 137) "PNG\r\n" (bytes-byte 26) "\n"
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 13) "IHDR"
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+       (bytes-byte 8) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+
+;; Mint a short-lived HS256 Bearer token for the given tenant subject ("tenant-1", "tenant-2", ...).
+(def- mint-api-token ((key str) (sub-s str)) -> (res/Result str str) (!io !fs-ro)
+  (let ((now (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000))))
+    (auth/jwt-sign-hs256 key
+      (cat "{\"iss\":\"saas\",\"aud\":\"saas-api\",\"sub\":" (json/quote-str sub-s)
+           ",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 900)) "}"))))
+
+;; Read full TLS HTTP/1.1 response (Connection: close) and close the latest TLSConnection cleanly.
+(def- tls-read-all ((conn tls/TLSConnection) (acc (list str)) (dl-ns i64)) -> str !io
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (progn (tls/acr-tls-close conn) (if (null acc) "" (bytes-concat (reverse acc))))
+      (let ((rd (tls/acr-tls-read conn rem)))
+        (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (equal (cdr rd) ""))
+          (progn
+            (if (not (null rd)) (tls/acr-tls-close (car rd)) nil)
+            (if (null acc) "" (bytes-concat (reverse acc))))
+          (tls-read-all (car rd) (cons (cdr rd) acc) dl-ns))))))
+
+;; Send raw HTTP/1.1 request bytes over pinned TLS 1.3 and return full wire response.
+(def- tls-raw-req ((port i64) (pub str) (raw str)) -> str (!io !fs-ro)
+  (let ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "http/1.1"))))
+    (if (null c)
+      ""
+      (let ((c1 (tls/acr-tls-write c raw)))
+        (if (null c1)
+          (progn (tls/acr-tls-close c) "")
+          (tls-read-all c1 nil (fx+ (net/acr-monotonic-ns) 5000000000)))))))
+
+;; Extract cookie token "name=val" from a raw HTTP response Set-Cookie header.
+(def- extract-cookie ((resp str) (name str)) -> str
+  (let* ((pfx (cat name "="))
+         (p (string-find resp pfx 0)))
+    (if (fx< p 0)
+      ""
+      (let ((semi (string-find resp ";" p)))
+        (if (fx< semi 0) "" (sub resp p semi))))))
+
+;; Extract embedded JSON CSRF token from aw-csrf script tag in SSR HTML.
+(def- extract-csrf ((html-resp str)) -> str
+  (let ((m (string-find html-resp "id=\"aw-csrf\">\"" 0)))
+    (if (fx< m 0)
+      ""
+      (let* ((s (fx+ m 14))
+             (e (string-find html-resp "\"" s)))
+        (if (fx< e 0) "" (sub html-resp s e))))))
+
+;; Parse current Linux PID from /proc/self/stat for live self-SIGTERM verification.
+(def- self-pid-str () -> str !fs-ro
+  (let* ((st (read-file "/proc/self/stat"))
+         (sp (bytes-find-byte st 0 32)))
+    (if (fx> sp 0) (sub st 0 sp) "")))
+
+;; Wait up to tries x 50 ms until MemoryPreviewTransport receives an outbox email.
+(def- await-mail-preview ((mt mail/MailTransport) (needle str) (tries i64)) -> bool (!io !actors)
+  (let ((pg (mail/mail-preview-page mt)))
+    (cond
+      ((and (not (null pg)) (has-sub (html/safehtml-bytes pg) needle)) t)
+      ((fx<= tries 0) nil)
+      (t (recv-match ((:after 50) (await-mail-preview mt needle (fx- tries 1))))))))
+
+;; Verify outbound webhook HMAC signing and verification against the live clock.
+(def- verify-webhook-sign () -> bool (!io !fs-ro)
+  (let* ((now-u (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000)))
+         (keys (whc/make-webhookkeyset "saas-webhook-signing-key-32bytes!" nil 0))
+         (payload "{\"event\":\"doc.created\",\"workspace_id\":1}")
+         (wid "wh-saas-evt-1"))
+    (match (whc/webhook-sign keys wid now-u payload nil)
+      ((res/Err _) nil)
+      ((res/Ok sig)
+       (let ((req (wt/make-webreq (wt/ProtoH1) "POST" "/hooks" "" "127.0.0.1"
+                    (list (cons "x-alien-webhook-id" wid) (cons "x-alien-signature" sig))
+                    #() (wt/ReqBytes payload) "127.0.0.1:44321" "" 0 "")))
+         (res/ok-p (whc/webhook-verify-request keys (whc/webhook-default-verify-cfg) now-u req nil)))))))
+
+;; Read a required TLS credential file safely, returning nil when missing or empty.
+(def- read-req-file ((path str)) -> (? str) (!fs-ro !try)
+  (if (equal path "")
+    nil
+    (let ((r (xa-try (lambda () -> str (read-file path)))))
+      (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)) (fx> (len (at r 1)) 0)) (at r 1) nil))))
+
+;; Parse ALIEN_MVC_PORT (default 8443; must be 1..65535 in production serve mode).
+(def- parse-serve-port ((s str)) -> (? i64)
+  (if (equal s "")
+    8443
+    (let ((p (wt/parse-nonneg-i64-strict s)))
+      (if (and (not (null p)) (fx>= p 1) (fx<= p 65535)) p nil))))
+
+;; Build the Wave 6.5/7 declarative MvcProdCfg for the SaaS showcase (DurableTier2Sync for blobs and cache_repo).
+(def- build-saas-prod-cfg ((host str) (port i64) (origin str) (allow-eph bool) (db-dir str)
+                           (cert str) (priv str) (jwt-key str) (secret str)
+                           (tproxy proxy/TrustedProxyCfg) (bs storage/StorageBackend)
+                           (mt mail/MailTransport)) -> prod/MvcProdCfg
+  (let* ((jcfg (app/make-mvcjobscfg "mail" 1 5000 40))
+         (app-cfg (app/make-mvcappcfg port origin db-dir (mig/DurableTier2Sync) secret nil "saas-v2" t 1 1
+                    (list (m-saas-init))
+                    (list (workspace-table-meta) (doc-table-meta) (attachment-table-meta) (saas-cache-table-meta))
+                    (mw/make-jwtprofile (mw/PinHs256) jwt-key "saas" "saas-api" 900) nil nil
+                    tproxy nil jcfg nil))
+         (ucfg (unified/unified-mvc-tls-cfg host port cert priv))
+         (mopts (if allow-eph (unified/make-unifiedmvcopts nil t nil t) (unified/unified-mvc-default-opts)))
+         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))
+         (tel (tc/telemetry-default-cfg "alienmvc-saas" (tc/MetricsAuthLoopbackOnly)))
+         (p0 (prod/mvc-prod-default-cfg app-cfg tcfg tel (prod/mvc-prod-route-docs (saas-routes-table)) tproxy))
+         (p1 (prod/mvcprodcfg-with-storage p0 (prod/ProdStorageExisting bs)))
+         (p2 (prod/mvcprodcfg-with-mail p1 (prod/ProdMailTransport mt))))
+    (prod/mvcprodcfg-with-webhook-circuit p2 (wh/webhook-default-circuit-cfg))))
+
+;; Seed Workspace 1 (Acme) and Workspace 2 (Beta) with private webhook secrets plus matching _mvc_users records.
+(def- seed-tenants ((repo mdl/MvcRepo)) -> bool (!io !actors)
+  (let ((ws1 (make-workspace 0 "acme" "Acme Corp" 1 "whsec_acme_never_expose_001" 1))
+        (ws2 (make-workspace 0 "beta" "Beta LLC" 2 "whsec_beta_never_expose_002" 1)))
+    (mdl/repo-write-batch-sync repo nil
+      (list (mdl/OpPutRow (workspace-table-id) (workspace->dbrow ws1) (workspace-table-id))
+            (mdl/OpPutRow (workspace-table-id) (workspace->dbrow ws2) (workspace-table-id))))
+    (mdl/repo-set-user-role! repo 1 "member")
+    (mdl/repo-set-user-role! repo 2 "member")
+    t))
+
+;; Authenticate one TLS browser session via GET / -> POST /session -> rotated cookie -> GET / returning (cookie . csrf).
+(def- tls-sign-in ((port i64) (pub str) (host str) (orig str) (tok str)) -> (pair str str) (!io !fs-ro)
+  (let* ((r0 (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
+         (c0 (extract-cookie r0 "__Host-sid"))
+         (csrf0 (extract-csrf r0))
+         (body (cat "_csrf=" csrf0 "&token=" tok))
+         (r1 (tls-raw-req port pub
+               (cat "POST /session HTTP/1.1\r\nHost: " host "\r\nOrigin: " orig "\r\nCookie: " c0
+                    "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: "
+                    (str (len body)) "\r\nConnection: close\r\n\r\n" body)))
+         (c1 (extract-cookie r1 "__Host-sid"))
+         (r2 (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nCookie: " c1 "\r\nConnection: close\r\n\r\n"))))
+    (chk "tls-signin-303-rotated" (and (has-sub r1 "303") (not (equal c1 "")) (not (equal c1 c0))))
+    (cons c1 (extract-csrf r2))))
+
+;; Post one CSRF-protected document form over TLS using an authenticated browser session (cookie . csrf).
+(def- tls-post-doc ((port i64) (pub str) (host str) (orig str) (sess (pair str str)) (title str) (body-enc str))
+    -> str (!io !fs-ro)
+  (let ((fb (cat "_csrf=" (cdr sess) "&title=" title "&body=" body-enc)))
+    (tls-raw-req port pub
+      (cat "POST /docs HTTP/1.1\r\nHost: " host "\r\nOrigin: " orig "\r\nCookie: " (car sess)
+           "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: "
+           (str (len fb)) "\r\nConnection: close\r\n\r\n" fb))))
+
+;; Send 3 sequential HTTP/1.1 requests over ONE keep-alive TLS 1.3 connection and return the 3rd response.
+(def- tls-ka-third-resp ((port i64) (pub str) (host str) (path str)) -> str (!io !fs-ro)
+  (let ((c0 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "http/1.1"))))
+    (if (null c0)
+      ""
+      (let* ((req-ka (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nConnection: keep-alive\r\n\r\n"))
+             (req-cl (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n"))
+             (w1 (tls/acr-tls-write c0 req-ka))
+             (r1 (if (null w1) nil (tls/acr-tls-read w1 2000)))
+             (w2 (if (null r1) nil (tls/acr-tls-write (car r1) req-ka)))
+             (r2 (if (null w2) nil (tls/acr-tls-read w2 2000)))
+             (w3 (if (null r2) nil (tls/acr-tls-write (car r2) req-cl))))
+        (if (null w3)
+          (progn
+            (cond
+              ((not (null r2)) (tls/acr-tls-close (car r2)))
+              ((not (null r1)) (tls/acr-tls-close (car r1)))
+              (t (tls/acr-tls-close c0)))
+            "")
+          (tls-read-all w3 nil (fx+ (net/acr-monotonic-ns) 5000000000)))))))
+
+;; Send up to rem identical TLS requests and return the first 429 response (or the last response).
+(def- tls-burst-until-429 ((port i64) (pub str) (raw str) (rem i64)) -> str (!io !fs-ro)
+  (let ((r (tls-raw-req port pub raw)))
+    (if (or (has-sub r "429") (fx<= rem 1))
+      r
+      (tls-burst-until-429 port pub raw (fx- rem 1)))))
+
+;; Trim a single trailing ASCII newline from file contents for exact JSON parity comparisons.
+(def- trim-trailing-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+;; Exercise BREACH floor on /, CompressPublic + canonical CacheShared on /api/v1/plans (including ?x=1/?x=2 & 429 burst),
+;; and CachePerPrincipal tenant isolation on GET /api/v1/workspaces/summary.
+(def- verify-w7-plans-and-cache ((port i64) (pub str) (host str) (sess-a (pair str str))
+                                 (token str) (token-b str) (cache wc/CacheHandle)) -> bool (!io !actors !fs-ro !try)
+  (let* ((r-home-gz (tls-raw-req port pub
+                      (cat "GET / HTTP/1.1\r\nHost: " host "\r\nCookie: " (car sess-a)
+                           "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+         (st-p0 (cache-hit-miss-totals cache 0 2 0 0))
+         (r-plans1 (tls-raw-req port pub
+                     (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
+                          "\r\nAccept-Encoding: zstd, gzip\r\nConnection: close\r\n\r\n")))
+         (st-p1 (cache-hit-miss-totals cache 0 2 0 0))
+         (plans-etag (extract-hdr r-plans1 "etag"))
+         (plans-inf (deflate/gzip-decompress-single (extract-body r-plans1) 65536 8))
+         (r-plans2 (tls-raw-req port pub
+                     (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
+                          "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+         (r-plans-q1 (tls-raw-req port pub
+                       (cat "GET /api/v1/plans?x=1 HTTP/1.1\r\nHost: " host
+                            "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+         (r-plans-q2 (tls-raw-req port pub
+                       (cat "GET /api/v1/plans?x=2 HTTP/1.1\r\nHost: " host
+                            "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+         (st-p2 (cache-hit-miss-totals cache 0 2 0 0))
+         (r-plans-304 (tls-raw-req port pub
+                        (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
+                             "\r\nAccept-Encoding: gzip\r\nIf-None-Match: " plans-etag
+                             "\r\nConnection: close\r\n\r\n")))
+         (r-plans-429 (tls-burst-until-429 port pub
+                        (cat "GET /api/v1/plans?x=burst HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n") 4))
+         (st-before (cache-hit-miss-totals cache 0 2 0 0))
+         (r-sum-a1 (tls-raw-req port pub
+                     (cat "GET /api/v1/workspaces/summary HTTP/1.1\r\nHost: " host
+                          "\r\nAuthorization: Bearer " token "\r\nConnection: close\r\n\r\n")))
+         (r-sum-a2 (tls-raw-req port pub
+                     (cat "GET /api/v1/workspaces/summary HTTP/1.1\r\nHost: " host
+                          "\r\nAuthorization: Bearer " token "\r\nConnection: close\r\n\r\n")))
+         (r-sum-b1 (tls-raw-req port pub
+                     (cat "GET /api/v1/workspaces/summary HTTP/1.1\r\nHost: " host
+                          "\r\nAuthorization: Bearer " token-b "\r\nConnection: close\r\n\r\n")))
+         (r-sum-b2 (tls-raw-req port pub
+                     (cat "GET /api/v1/workspaces/summary HTTP/1.1\r\nHost: " host
+                          "\r\nAuthorization: Bearer " token-b "\r\nConnection: close\r\n\r\n")))
+         (st-after (cache-hit-miss-totals cache 0 2 0 0)))
+    (and (chk "w7-breach-home-never-compressed"
+           (and (has-sub r-home-gz "200 OK") (equal (extract-hdr r-home-gz "content-encoding") "")))
+         (chk "w7-plans-gzip-vary-strong-etag"
+           (and (has-sub r-plans1 "200 OK")
+                (equal (extract-hdr r-plans1 "content-encoding") "gzip")
+                (has-sub (wt/ascii-lower (extract-hdr r-plans1 "vary")) "accept-encoding")
+                (fx> (len plans-etag) 2) (not (string-eq-at plans-etag 0 "W/"))
+                (fx= (fx- (cdr st-p1) (cdr st-p0)) 1)
+                (match plans-inf ((res/Ok s) (equal s (saas-plans-json))) (_ nil))))
+         (chk "w7-plans-repeat-and-query-canonical-cache-hit"
+           (and (has-sub r-plans2 "200 OK") (equal (extract-hdr r-plans2 "etag") plans-etag)
+                (has-sub r-plans-q1 "200 OK") (equal (extract-hdr r-plans-q1 "etag") plans-etag)
+                (has-sub r-plans-q2 "200 OK") (equal (extract-hdr r-plans-q2 "etag") plans-etag)
+                (fx>= (fx- (car st-p2) (car st-p1)) 3)
+                (fx= (cdr st-p2) (cdr st-p1))))
+         (chk "w7-plans-inm-304" (and (has-sub r-plans-304 "304") (equal (extract-hdr r-plans-304 "etag") plans-etag)))
+         (chk "w7-plans-rate-gate-429"
+           (and (has-sub r-plans-429 "429") (not (equal (extract-hdr r-plans-429 "retry-after") ""))))
+         (chk "w7-summary-tenant-a-isolated"
+           (and (has-sub r-sum-a1 "200 OK") (has-sub r-sum-a1 "\"slug\":\"acme\"")
+                (not (has-sub r-sum-a1 "\"slug\":\"beta\"")) (has-sub r-sum-a2 "\"slug\":\"acme\"")))
+         (chk "w7-summary-tenant-b-isolated"
+           (and (has-sub r-sum-b1 "200 OK") (has-sub r-sum-b1 "\"slug\":\"beta\"")
+                (not (has-sub r-sum-b1 "\"slug\":\"acme\"")) (has-sub r-sum-b2 "\"slug\":\"beta\"")))
+         (chk "w7-summary-cache-hits-recorded" (fx>= (fx- (car st-after) (car st-before)) 2)))))
+
+;; Exercise optimistic If-Match (428 absent, 200 match, 412 stale, 404 cross-tenant), gzip body-decode + zip-bomb 413,
+;; GCRA 429 on /peer and POST /api/v1/attachments, and prod HTTPS /openapi.json 404.
+(def- verify-w7-optimistic-and-rate ((port i64) (pub str) (host str) (sess-a (pair str str))
+                                     (token str) (token-b str)) -> bool (!io !actors !fs-ro !try)
+  (let* ((r-doc-a (tls-raw-req port pub
+                    (cat "GET /api/v1/docs/1 HTTP/1.1\r\nHost: " host
+                         "\r\nAuthorization: Bearer " token "\r\nConnection: close\r\n\r\n")))
+         (etag1 (extract-hdr r-doc-a "etag"))
+         (put-body1 "{\"title\":\"Roadmap v2\",\"body\":\"Updated via pinned If-Match\"}")
+         (r-put-428 (tls-raw-req port pub
+                      (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                           "\r\nContent-Type: application/json\r\nContent-Length: "
+                           (str (len put-body1)) "\r\nConnection: close\r\n\r\n" put-body1)))
+         (r-put-ok (tls-raw-req port pub
+                     (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                          "\r\nIf-Match: " etag1 "\r\nContent-Type: application/json\r\nContent-Length: "
+                          (str (len put-body1)) "\r\nConnection: close\r\n\r\n" put-body1)))
+         (etag2 (extract-hdr r-put-ok "etag"))
+         (r-put-stale (tls-raw-req port pub
+                        (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                             "\r\nIf-Match: " etag1 "\r\nContent-Type: application/json\r\nContent-Length: "
+                             (str (len put-body1)) "\r\nConnection: close\r\n\r\n" put-body1)))
+         (r-put-b-404 (tls-raw-req port pub
+                        (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token-b
+                             "\r\nIf-Match: " etag2 "\r\nContent-Type: application/json\r\nContent-Length: "
+                             (str (len put-body1)) "\r\nConnection: close\r\n\r\n" put-body1)))
+         (put-gz (deflate/gzip-compress-level "{\"title\":\"Roadmap v3\",\"body\":\"Decoded from gzip PUT\"}" 1))
+         (r-put-gz (tls-raw-req port pub
+                     (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                          "\r\nIf-Match: " etag2 "\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: "
+                          (str (len put-gz)) "\r\nConnection: close\r\n\r\n" put-gz)))
+         (bomb-gz (deflate/gzip-compress-level (repeat-str "0000000000000000" 4096 nil) 1))
+         (r-bomb (tls-raw-req port pub
+                   (cat "PUT /api/v1/docs/1 HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                        "\r\nIf-Match: *\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: "
+                        (str (len bomb-gz)) "\r\nConnection: close\r\n\r\n" bomb-gz)))
+         (r-429 (tls-ka-third-resp port pub host "/peer"))
+         (_wait-rl (recv-match ((:after 560) t)))
+         (r-rl-ok (tls-raw-req port pub (cat "GET /peer HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
+         (png (sample-png))
+         (mp (cat "--saasb2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"burst.png\"\r\n"
+                  "Content-Type: image/png\r\n\r\n" png "\r\n--saasb2--\r\n"))
+         (r-att-429 (tls-burst-until-429 port pub
+                      (cat "POST /api/v1/attachments HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token-b
+                           "\r\nContent-Type: multipart/form-data; boundary=saasb2\r\nContent-Length: "
+                           (str (len mp)) "\r\nConnection: close\r\n\r\n" mp) 4))
+         (r-oa-prod (tls-raw-req port pub
+                      (cat "GET /openapi.json HTTP/1.1\r\nHost: " host "\r\nCookie: " (car sess-a)
+                           "\r\nConnection: close\r\n\r\n"))))
+    (and (chk "w7-doc-get-strong-etag"
+           (and (has-sub r-doc-a "200 OK") (fx> (len etag1) 2) (not (string-eq-at etag1 0 "W/"))))
+         (chk "w7-doc-put-missing-if-match-428" (has-sub r-put-428 "428"))
+         (chk "w7-doc-put-match-200-bumped-etag"
+           (and (has-sub r-put-ok "200 OK") (has-sub r-put-ok "Roadmap v2")
+                (fx> (len etag2) 2) (not (equal etag2 etag1))))
+         (chk "w7-doc-put-stale-412" (has-sub r-put-stale "412"))
+         (chk "w7-doc-put-cross-tenant-404" (and (has-sub r-put-b-404 "404") (equal (extract-hdr r-put-b-404 "etag") "")))
+         (chk "w7-body-decode-gzip-put-200" (and (has-sub r-put-gz "200 OK") (has-sub r-put-gz "Roadmap v3")))
+         (chk "w7-body-decode-zipbomb-413" (has-sub r-bomb "413"))
+         (chk "w7-rate-gate-429-retry-after"
+           (and (has-sub r-429 "429") (not (equal (extract-hdr r-429 "retry-after") ""))))
+         (chk "w7-rate-gate-recovers-200" (has-sub r-rl-ok "200 OK"))
+         (chk "w7-attachments-rate-gate-429"
+           (and (has-sub r-att-429 "429") (not (equal (extract-hdr r-att-429 "retry-after") ""))))
+         (chk "w7-openapi-prod-https-404" (has-sub r-oa-prod "404")))))
+
+;; Exercise durable cache_repo warm-start across a simulated server restart on the exact same db-dir and port.
+(def- verify-durable-cache-restart ((db-dir str) (port i64) (orig str) (cert str) (priv str) (pub str)
+                                    (jwt-key str) (secret str) (cache-salt str)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((bs (storage/storage-memory-init 1048576))
+         (mt (mail/mail-preview-start 8))
+         (tproxy (proxy/trusted-proxy-empty-cfg))
+         (jwt (mw/make-jwtprofile (mw/PinHs256) jwt-key "saas" "saas-api" 900))
+         (rts (match (saas-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (docs (saas-routes-table))
+         (comp-enc (build-saas-compressor docs))
+         (plans-plan (build-plans-cache-plan "https" t docs))
+         (sum-plan (build-summary-cache-plan "https" docs))
+         (cache-h (start-saas-cache t cache-salt))
+         (pcfg (prod/mvcprodcfg-with-enable-os-signals
+                 (build-saas-prod-cfg "127.0.0.1" port orig nil db-dir cert priv jwt-key secret tproxy bs mt)
+                 nil))
+         (ex (app/make-mvcextopts nil nil nil (ext/ext-encoder comp-enc))))
+    (match (prod/mvc-serve-prod-ext-ex pcfg ex rts
+             (lambda ((rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> (? wt/WebResp)
+               (if (and (or (equal (wt/webreq-method req) "GET") (equal (wt/webreq-method req) "HEAD"))
+                        (equal (wt/webreq-path req) "/api/v1/plans"))
+                 ;; Sentinel leaf: if warm-start failed, client would see this instead of the persisted plans JSON!
+                 (handle-public-plans cache-h plans-plan comp-enc nil tproxy "saas.example.com" t
+                   (lambda () -> str "[{\"id\":\"unexpected-restart-miss\"}]") req env)
+                 nil))
+             (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+               (saas-routes-dispatch (make-saasdeps svc bs tproxy jwt cache-h sum-plan (list "uid:1")) id ctx))
+             (lambda ((jc app/MvcJobsCfg) (repo mdl/MvcRepo)) -> (? (pid sup/SupCtl))
+               (prod/mvc-prod-start-mail-jobs jc repo "doc-notify" mt)))
+      ((res/Err e)
+       (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000))
+       (storage/storage-stop bs)
+       (mail/mail-preview-stop mt)
+       (error (cat "restart boot failed: " e)))
+      ((res/Ok h2)
+       (let* ((cr-h (match (cr/cache-repo-start (cr/make-cacherepocfg (SAAS-CACHE-TABLE-ID) t 100 20 3000 200)
+                             (prod/mvc-prod-repo h2) cache-h)
+                      ((res/Ok r) r)
+                      ((res/Err e) (error (cat "restart cache-repo-start failed: " e)))))
+              (host (cat "127.0.0.1:" (str port)))
+              (r-warm (tls-raw-req port pub
+                        (cat "GET /api/v1/plans HTTP/1.1\r\nHost: " host
+                             "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+              (warm-inf (deflate/gzip-decompress-single (extract-body r-warm) 65536 8))
+              (st-warm (cache-hit-miss-totals cache-h 0 2 0 0))
+              (_cs (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000)))
+              (cr-ok (cr/cache-repo-stop cr-h (fx+ (net/acr-monotonic-ns) 3000000000)))
+              (out (prod/mvc-prod-drain-stop h2 2500)))
+         (storage/storage-stop bs)
+         (mail/mail-preview-stop mt)
+         (and (chk "w7-restart-warm-hit-200-gzip"
+                (and (has-sub r-warm "200 OK") (equal (extract-hdr r-warm "content-encoding") "gzip")))
+              (chk "w7-restart-warm-exact-persisted-body"
+                (match warm-inf ((res/Ok s) (equal s (saas-plans-json))) (_ nil)))
+              (chk "w7-restart-warm-zero-misses" (and (fx>= (car st-warm) 1) (fx= (cdr st-warm) 0)))
+              (chk "w7-restart-cache-repo-stop" cr-ok)
+              (chk "w7-restart-graceful" (match out ((trc/ShutdownGraceful) t) (_ nil)))))))))
+
+;; Verify core multi-tenant browser sessions, CSRF forms, JWT workspaces/docs, and blob upload/download; returns sess-a.
+(def- verify-prod-core-flows ((port i64) (pub str) (host str) (orig str)
+                              (token str) (token-b str)) -> (pair str str) (!io !fs-ro)
+  (let* ((r-peer (tls-raw-req port pub (cat "GET /peer HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
+         (r-anon0 (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
+         (anon-sess (cons (extract-cookie r-anon0 "__Host-sid") (extract-csrf r-anon0)))
+         (r-anon-post (tls-post-doc port pub host orig anon-sess "Sneak" "nope"))
+         (sess-a (tls-sign-in port pub host orig token))
+         (r-post-a (tls-post-doc port pub host orig sess-a "Roadmap" "%3Cscript%3Ealert%281%29%3C%2Fscript%3E"))
+         (sess-b (tls-sign-in port pub host orig token-b))
+         (r-post-b (tls-post-doc port pub host orig sess-b "BetaPlan" "private-beta"))
+         (r-home-a (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nCookie: " (car sess-a) "\r\nConnection: close\r\n\r\n")))
+         (r-home-b (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nCookie: " (car sess-b) "\r\nConnection: close\r\n\r\n")))
+         (r-anon1 (tls-raw-req port pub (cat "GET / HTTP/1.1\r\nHost: " host "\r\nCookie: " (car anon-sess) "\r\nConnection: close\r\n\r\n")))
+         (r-ws (tls-raw-req port pub (cat "GET /api/v1/workspaces HTTP/1.1\r\nHost: " host
+                                          "\r\nAuthorization: Bearer " token "\r\nConnection: close\r\n\r\n")))
+         (png (sample-png))
+         (mp-body (cat "--saasbnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"logo.png\"\r\n"
+                       "Content-Type: image/png\r\n\r\n" png "\r\n--saasbnd--\r\n"))
+         (r-up (tls-raw-req port pub
+                 (cat "POST /api/v1/attachments HTTP/1.1\r\nHost: " host "\r\nAuthorization: Bearer " token
+                      "\r\nContent-Type: multipart/form-data; boundary=saasbnd\r\nContent-Length: "
+                      (str (len mp-body)) "\r\nConnection: close\r\n\r\n" mp-body)))
+         (r-dl (tls-raw-req port pub (cat "GET /api/v1/attachments/1 HTTP/1.1\r\nHost: " host
+                                          "\r\nAuthorization: Bearer " token "\r\nConnection: close\r\n\r\n")))
+         (r-b-doc (tls-raw-req port pub (cat "GET /api/v1/docs/1 HTTP/1.1\r\nHost: " host
+                                             "\r\nAuthorization: Bearer " token-b "\r\nConnection: close\r\n\r\n")))
+         (r-b-att (tls-raw-req port pub (cat "GET /api/v1/attachments/1 HTTP/1.1\r\nHost: " host
+                                             "\r\nAuthorization: Bearer " token-b "\r\nConnection: close\r\n\r\n")))
+         (r-b-docs (tls-raw-req port pub (cat "GET /api/v1/docs HTTP/1.1\r\nHost: " host
+                                              "\r\nAuthorization: Bearer " token-b "\r\nConnection: close\r\n\r\n"))))
+    (chk "peer-127" (has-sub r-peer "\"peer\":\"127.0.0.1:"))
+    (chk "anon-signin-200" (and (has-sub r-anon0 "200 OK") (has-sub r-anon0 "Sign In")))
+    (chk "anon-post-doc-401" (has-sub r-anon-post "401"))
+    (chk "doc-create-a-303" (has-sub r-post-a "303"))
+    (chk "doc-create-b-303" (has-sub r-post-b "303"))
+    (chk "tenant-a-browser-isolated" (and (has-sub r-home-a "Roadmap") (has-sub r-home-a "&lt;script&gt;")
+                                          (has-sub r-home-a "\"channel\":\"ws:1\"")
+                                          (not (has-sub r-home-a "BetaPlan"))))
+    (chk "tenant-b-browser-isolated" (and (has-sub r-home-b "BetaPlan")
+                                          (has-sub r-home-b "\"channel\":\"ws:2\"")
+                                          (not (has-sub r-home-b "Roadmap"))))
+    (chk "anon-browser-sees-zero-docs" (and (has-sub r-anon1 "Sign In")
+                                            (not (has-sub r-anon1 "Roadmap"))
+                                            (not (has-sub r-anon1 "BetaPlan"))))
+    (chk "api-workspaces-isolated-no-secret" (and (has-sub r-ws "200 OK") (has-sub r-ws "\"slug\":\"acme\"")
+                                                  (not (has-sub r-ws "\"slug\":\"beta\""))
+                                                  (not (has-sub r-ws "whsec_"))))
+    (chk "blob-upload-201" (and (has-sub r-up "201") (has-sub r-up "image/png")))
+    (chk "blob-download-safe" (and (has-sub r-dl "200 OK") (has-sub r-dl "attachment;") (has-sub r-dl png)))
+    (chk "tenant-b-doc-404-no-etag" (and (has-sub r-b-doc "404") (equal (extract-hdr r-b-doc "etag") "")))
+    (chk "tenant-b-att-403" (has-sub r-b-att "403"))
+    (chk "tenant-b-docs-isolated" (and (has-sub r-b-docs "200 OK") (has-sub r-b-docs "BetaPlan")
+                                       (not (has-sub r-b-docs "Roadmap"))))
+    sess-a))
+
+;; Exercise the full Wave 1-7 unified TLS production server, tenant isolation, all Wave 7 batteries, restart warm-start, and SIGTERM drain.
+(def- run-prod-self-test ((jwt-key str) (token str) (token-b str)) -> bool (!io !actors !try !fs-ro !fs !exec)
+  (let* ((tmp-root (cat "/tmp/alien_saas_st_" (str (net/acr-monotonic-ns))))
+         (_mk (sys-mkdir tmp-root))
+         (db-dir (cat tmp-root "/db"))
+         (secret (sys-random-bytes 32))
+         (cache-salt (crypto/sha256 (cat "saas-cache:" secret)))
+         (rate-salt (crypto/sha256 (cat "saas-rate:" secret)))
+         (kp (tls/acr-tls-self-signed-cert))
+         (cert (car kp)) (priv (cdr kp)) (pub (or (tls/acr-tls-cert-pubkey cert) ""))
+         (bs (storage/storage-memory-init 4194304))
+         (mt (mail/mail-preview-start 32))
+         (tproxy (proxy/trusted-proxy-empty-cfg))
+         (jwt (mw/make-jwtprofile (mw/PinHs256) jwt-key "saas" "saas-api" 900))
+         (rts (match (saas-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (docs (saas-routes-table))
+         (comp-enc (build-saas-compressor docs))
+         (dplan (build-saas-req-decode-plan))
+         (plans-plan (build-plans-cache-plan "https" t docs))
+         (sum-plan (build-summary-cache-plan "https" docs))
+         (cache-h (start-saas-cache t cache-salt))
+         (rg-h (match (mrl/mvc-rate-gate-start-handle (build-saas-rate-cfg rate-salt t))
+                 ((res/Ok h) h) ((res/Err e) (error (cat "rate-gate start failed: " e)))))
+         (rg-pid (mrl/mvc-rate-gate-pid rg-h))
+         (ex (app/make-mvcextopts rg-pid
+               (lambda ((rq wt/WebReq)) -> hc/BodyRewrite (cmpr/req-decode-body dplan rq))
+               nil (ext/ext-encoder comp-enc)))
+         (pcfg (build-saas-prod-cfg "127.0.0.1" 0 "" t db-dir cert priv jwt-key secret tproxy bs mt)))
+    (match (prod/mvc-serve-prod-ext-ex pcfg ex rts
+             (lambda ((rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> (? wt/WebResp)
+               (let ((m (wt/webreq-method req)) (p (wt/webreq-path req)))
+                 (cond
+                   ((and (equal m "POST") (equal p "/api/v1/attachments"))
+                    (handle-upload-webreq (app/mvc-runtime-repo rt) bs jwt rg-pid tproxy t req env))
+                   ((and (or (equal m "GET") (equal m "HEAD")) (equal p "/api/v1/plans"))
+                    (handle-public-plans cache-h plans-plan comp-enc rg-pid tproxy "saas.example.com" t
+                      saas-plans-json req env))
+                   (t nil))))
+             (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+               (saas-routes-dispatch (make-saasdeps svc bs tproxy jwt cache-h sum-plan (list "uid:1")) id ctx))
+             (lambda ((jc app/MvcJobsCfg) (repo mdl/MvcRepo)) -> (? (pid sup/SupCtl))
+               (prod/mvc-prod-start-mail-jobs jc repo "doc-notify" mt)))
+      ((res/Err e)
+       (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000))
+       (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 2000000000))
+       (storage/storage-stop bs)
+       (mail/mail-preview-stop mt)
+       (sys-exec (list "rm" "-rf" "--" tmp-root) "")
+       (error e))
+      ((res/Ok h)
+       (let* ((port (prod/mvc-prod-port h))
+              (orig (prod/mvc-prod-origin h))
+              (host (cat "127.0.0.1:" (str port)))
+              (cr-h (match (cr/cache-repo-start (cr/make-cacherepocfg (SAAS-CACHE-TABLE-ID) t 100 20 3000 200)
+                             (prod/mvc-prod-repo h) cache-h)
+                      ((res/Ok r) r) ((res/Err e) (error (cat "cache-repo-start failed: " e)))))
+              (_seed (seed-tenants (prod/mvc-prod-repo h)))
+              (sess-a (verify-prod-core-flows port pub host orig token token-b))
+              (w7-a (verify-w7-plans-and-cache port pub host sess-a token token-b cache-h))
+              (w7-b (verify-w7-optimistic-and-rate port pub host sess-a token token-b))
+              (_fl-c (recv-match ((:after 100) t)))
+              (mail-ok (await-mail-preview mt "New doc: Roadmap" 40))
+              (wh-ok (verify-webhook-sign))
+              (th (prod/mvc-prod-telemetry h))
+              (_fl (if (null th) nil (tel/telemetry-flush-barrier! th 2000)))
+              (r-met (tls-raw-req port pub (cat "GET /metrics HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n")))
+              (_cstop (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000)))
+              (cr-stop-ok (cr/cache-repo-stop cr-h (fx+ (net/acr-monotonic-ns) 3000000000)))
+              (pid-s (self-pid-str))
+              (_sig (spawn (lambda () -> bool
+                             (recv-match ((:after 60) nil))
+                             (sys-exec (list "kill" "-TERM" pid-s) "")
+                             t) nil))
+              (sig-out (prod/mvc-prod-await-stop h 5000))
+              (_rstop (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 2000000000)))
+              (_bs-stop (storage/storage-stop bs))
+              (_mt-stop (mail/mail-preview-stop mt))
+              (restart-ok (verify-durable-cache-restart db-dir port orig cert priv pub jwt-key secret cache-salt)))
+         (sys-exec (list "rm" "-rf" "--" tmp-root) "")
+         (and w7-a w7-b
+              (chk "outbox-mail-delivered" mail-ok)
+              (chk "webhook-signed-verified" wh-ok)
+              (chk "metrics-loopback-200" (and (has-sub r-met "200 OK") (has-sub r-met "http_requests_total")))
+              (chk "cache-repo-stopped" cr-stop-ok)
+              (chk "sigterm-graceful" (match sig-out ((trc/ShutdownGraceful) t) (_ nil)))
+              restart-ok))))))
+
+;; Authenticate an MvcHttpClient on plain-H1 defapp via GET / -> POST /session -> GET / (rotated cookie + CSRF).
+(def- h1-sign-in ((port i64) (tok str)) -> http/MvcHttpClient !io
+  (let* ((c0 (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+         (r1 (http/http-post-form c0 "/session" (list (cons "token" tok))))
+         (c1 (http/httpreply-client r1)))
+    (chk "h1-signin-303" (fx= (http/httpreply-status r1) 303))
+    (http/httpreply-client (http/http-request c1 "GET" "/" nil ""))))
+
+;; Request a single-use SSE grant for channel ch using client cl.
+(def- h1-stream-grant ((cl http/MvcHttpClient) (orig str) (ch str)) -> http/HttpReply !io
+  (http/http-request cl "POST" "/mvc/stream/grant"
+    (list (cons "Content-Type" "application/json")
+          (cons "X-CSRF-Token" (http/mvchttpclient-csrf cl))
+          (cons "Origin" orig))
+    (cat "{\"channel\":" (json/quote-str ch) ",\"after_seq\":0}")))
+
+;; Exercise tenant-isolated live /mvc/stream SSE fan-out, memory-only cache fallback, and ApiServeDevLoopback /openapi.json.
+(def- run-sse-self-test ((jwt-key str) (token-a str) (token-b str)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((mem-cache (start-saas-cache nil (crypto/sha256 "saas-sse-mem-cache")))
+         (splan (build-summary-cache-plan "http" (saas-routes-table))))
+    (match (boot-saas-sse jwt-key (proxy/trusted-proxy-empty-cfg) mem-cache splan)
+      ((res/Err e)
+       (wc/cache-stop mem-cache (fx+ (net/acr-monotonic-ns) 2000000000))
+       (error e))
+      ((res/Ok h)
+       (let* ((_seed (seed-tenants (app/mvc-app-repo h)))
+              (port (app/mvc-app-port h))
+              (orig (app/mvc-app-origin h))
+              ;; 1. Anonymous browser cannot obtain an SSE grant for ws:1 or read /openapi.json
+              (anon (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+              (anon-grant (h1-stream-grant anon orig "ws:1"))
+              (oa-anon (http/http-request anon "GET" "/openapi.json" nil ""))
+              ;; 2. Tenant 1 signs in and opens ws:1 SSE stream; Tenant 2 is denied ws:1 and opens ws:2
+              (viewer1 (h1-sign-in port token-a))
+              (g1-r (h1-stream-grant viewer1 orig "ws:1"))
+              (g1 (json/get-str (cdr (json/parse (http/httpreply-body g1-r))) "grant" ""))
+              (fd1 (if (equal g1 "") nil (http/http-open viewer1 "GET" (cat "/mvc/stream?channel=ws:1&grant=" g1) nil "")))
+              (head1 (if (null fd1) "" (http/http-read-until fd1 "\r\n\r\n" 2000)))
+              (viewer2 (h1-sign-in port token-b))
+              (v2-cross-grant (h1-stream-grant viewer2 orig "ws:1"))
+              (g2-r (h1-stream-grant viewer2 orig "ws:2"))
+              (g2 (json/get-str (cdr (json/parse (http/httpreply-body g2-r))) "grant" ""))
+              (fd2 (if (equal g2 "") nil (http/http-open viewer2 "GET" (cat "/mvc/stream?channel=ws:2&grant=" g2) nil "")))
+              (head2 (if (null fd2) "" (http/http-read-until fd2 "\r\n\r\n" 2000)))
+              ;; 3. Tenant 1 publishes doc -> arrives ONLY on ws:1, NEVER on ws:2
+              (author1 (h1-sign-in port token-a))
+              (posted1 (http/http-post-form author1 "/docs" (list (cons "title" "AlphaLive") (cons "body" "<b>sse</b>"))))
+              (patch1 (if (null fd1) "" (http/http-read-until fd1 "\n\n" 2000)))
+              (leak2 (if (null fd2) "" (http/http-read-until fd2 "\n\n" 250)))
+              ;; 4. Tenant 2 publishes own doc -> arrives on ws:2, isolated from Tenant 1 & anonymous GET /
+              (posted2 (http/http-post-form viewer2 "/docs" (list (cons "title" "BetaOnly") (cons "body" "only-ws2"))))
+              (patch2 (if (null fd2) "" (http/http-read-until fd2 "\n\n" 2000)))
+              (anon-home (http/http-request anon "GET" "/" nil ""))
+              (t1-home (http/http-request viewer1 "GET" "/" nil ""))
+              (t2-home (http/http-request viewer2 "GET" "/" nil ""))
+              ;; 5. Tenant-scoped SSE snapshot resync endpoint: anonymous & cross-tenant denied 403; own tenant isolated
+              (anon-snap (http/http-request anon "GET" "/mvc/stream/snapshot?channel=ws:1&min_seq=0" nil ""))
+              (t2-xsnap (http/http-request viewer2 "GET" "/mvc/stream/snapshot?channel=ws:1&min_seq=0" nil ""))
+              (t1-snap (http/http-request viewer1 "GET" "/mvc/stream/snapshot?channel=ws:1&min_seq=1" nil ""))
+              (t2-snap (http/http-request viewer2 "GET" "/mvc/stream/snapshot?channel=ws:2&min_seq=1" nil ""))
+              ;; 6. ApiServeDevLoopback /openapi.json: operator uid:1 gets 200 (zero secrets), non-operator uid:2 gets 404
+              (oa-op (http/http-request viewer1 "GET" "/openapi.json" nil ""))
+              (oa-nonop (http/http-request viewer2 "GET" "/openapi.json" nil ""))
+              (_c1 (if (null fd1) nil (net/acr-tcp-close fd1)))
+              (_c2 (if (null fd2) nil (net/acr-tcp-close fd2)))
+              (stopped (app/mvc-drain-stop h 3000))
+              (_cs (wc/cache-stop mem-cache (fx+ (net/acr-monotonic-ns) 2000000000))))
+         (and (chk "sse-anon-grant-403" (fx= (http/httpreply-status anon-grant) 403))
+              (chk "sse-t2-cross-grant-403" (fx= (http/httpreply-status v2-cross-grant) 403))
+              (chk "sse-head1-200" (has-sub head1 "HTTP/1.1 200"))
+              (chk "sse-head2-200" (has-sub head2 "HTTP/1.1 200"))
+              (chk "sse-post1-303" (fx= (http/httpreply-status posted1) 303))
+              (chk "sse-patch1-escaped" (and (has-sub patch1 "event: mvc-op") (has-sub patch1 "&lt;b&gt;sse&lt;/b&gt;")))
+              (chk "sse-t2-zero-leak-from-t1" (and (equal leak2 "") (not (has-sub leak2 "AlphaLive"))))
+              (chk "sse-post2-303" (fx= (http/httpreply-status posted2) 303))
+              (chk "sse-patch2-own" (and (has-sub patch2 "event: mvc-op") (has-sub patch2 "BetaOnly")))
+              (chk "sse-anon-home-no-docs" (and (not (has-sub (http/httpreply-body anon-home) "AlphaLive"))
+                                                (not (has-sub (http/httpreply-body anon-home) "BetaOnly"))))
+              (chk "sse-t1-home-isolated" (and (has-sub (http/httpreply-body t1-home) "AlphaLive")
+                                               (not (has-sub (http/httpreply-body t1-home) "BetaOnly"))))
+              (chk "sse-t2-home-isolated" (and (has-sub (http/httpreply-body t2-home) "BetaOnly")
+                                               (not (has-sub (http/httpreply-body t2-home) "AlphaLive"))))
+              (chk "sse-anon-snap-403" (fx= (http/httpreply-status anon-snap) 403))
+              (chk "sse-t2-xsnap-403" (fx= (http/httpreply-status t2-xsnap) 403))
+              (chk "sse-t1-snap-isolated" (and (fx= (http/httpreply-status t1-snap) 200)
+                                               (has-sub (http/httpreply-body t1-snap) "AlphaLive")
+                                               (not (has-sub (http/httpreply-body t1-snap) "BetaOnly"))))
+              (chk "sse-t2-snap-isolated" (and (fx= (http/httpreply-status t2-snap) 200)
+                                               (has-sub (http/httpreply-body t2-snap) "BetaOnly")
+                                               (not (has-sub (http/httpreply-body t2-snap) "AlphaLive"))))
+              (chk "openapi-dev-anon-404" (fx= (http/httpreply-status oa-anon) 404))
+              (chk "openapi-dev-nonop-404" (fx= (http/httpreply-status oa-nonop) 404))
+              (chk "openapi-dev-op-200-no-secrets"
+                (let ((checked-spec (read-req-file "examples/mvc/alienmvc_saas_openapi.json")))
+                  (and (fx= (http/httpreply-status oa-op) 200)
+                       (equal (http/http-header oa-op "Cache-Control") "private, no-store")
+                       (has-sub (http/httpreply-body oa-op) "\"openapi\":\"3.1.0\"")
+                       (has-sub (http/httpreply-body oa-op) "/api/v1/plans")
+                       (has-sub (http/httpreply-body oa-op) "\"428\":")
+                       (has-sub (http/httpreply-body oa-op) "\"412\":")
+                       (has-sub (http/httpreply-body oa-op) "\"if-match\"")
+                       (if (null checked-spec)
+                         (null (sys-stat "examples/mvc/alienmvc_saas.aln"))
+                         (equal (http/httpreply-body oa-op) (trim-trailing-nl checked-spec)))
+                       (not (has-sub (http/httpreply-body oa-op) "webhook-secret"))
+                       (not (has-sub (http/httpreply-body oa-op) "webhook_secret"))
+                       (not (has-sub (http/httpreply-body oa-op) "blob-gen"))
+                       (not (has-sub (http/httpreply-body oa-op) "blob_gen")))))
+              (chk "sse-stopped" stopped)))))))
+
+;; Wait cooperatively for SIGINT (2) or SIGTERM (15) in 200 ms slices.
+(def- await-os-signal () -> i64 (!io !actors)
+  (let ((sig (net/acr-signal-wait 200)))
+    (if (and (not (null sig)) (or (fx= sig 2) (fx= sig 15)))
+      sig
+      (await-os-signal))))
+
+;; Production serve entrypoint requiring ALIEN_MVC_SECRET (>= 32 bytes), ALIEN_MVC_TLS_CERT, and ALIEN_MVC_TLS_KEY.
+;; Checks cache-repo-start errors and stops cache + cache_repo cleanly BEFORE draining and stopping the repo writer.
+(def- run-saas-serve ((jwt-key str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((secret (app/mvc-app-secret-env "ALIEN_MVC_SECRET"))
+         (cert-p (app/mvc-app-secret-env "ALIEN_MVC_TLS_CERT"))
+         (key-p (app/mvc-app-secret-env "ALIEN_MVC_TLS_KEY"))
+         (port (parse-serve-port (app/mvc-app-secret-env "ALIEN_MVC_PORT")))
+         (host-e (app/mvc-app-secret-env "ALIEN_MVC_HOST"))
+         (host (if (equal host-e "") "127.0.0.1" host-e))
+         (orig-e (app/mvc-app-secret-env "ALIEN_MVC_ORIGIN")))
+    (cond
+      ((fx< (len secret) 32)
+       (print-err "error: ALIEN_MVC_SECRET must be set to at least 32 bytes in serve mode") 1)
+      ((or (equal cert-p "") (equal key-p ""))
+       (print-err "error: ALIEN_MVC_TLS_CERT and ALIEN_MVC_TLS_KEY must be set in serve mode") 1)
+      ((null port)
+       (print-err "error: ALIEN_MVC_PORT must be an integer in 1..65535") 1)
+      ((not (net/acr-signal-arm))
+       (print-err "error: failed to arm SIGINT/SIGTERM signal handler") 1)
+      (t
+       (let ((cert (read-req-file cert-p))
+             (priv (read-req-file key-p)))
+         (if (or (null cert) (null priv))
+           (progn (print-err "error: failed to read ALIEN_MVC_TLS_CERT or ALIEN_MVC_TLS_KEY") 1)
+           (match (saas-routes)
+             ((res/Err e) (print-err (wt/web-err-msg e)) 1)
+             ((res/Ok rts)
+              (let* ((origin (if (not (equal orig-e ""))
+                               orig-e
+                               (cat "https://" host (if (fx= port 443) "" (cat ":" (str port))))))
+                     (bs (storage/storage-memory-init 4194304))
+                     (mt (mail/mail-preview-start 32))
+                     (tproxy (proxy/trusted-proxy-empty-cfg))
+                     (jwt (mw/make-jwtprofile (mw/PinHs256) jwt-key "saas" "saas-api" 900))
+                     (docs (saas-routes-table))
+                     (comp-enc (build-saas-compressor docs))
+                     (dplan (build-saas-req-decode-plan))
+                     (plans-plan (build-plans-cache-plan "https" t docs))
+                     (sum-plan (build-summary-cache-plan "https" docs))
+                     (cache-h (start-saas-cache t (crypto/sha256 (cat "saas-cache:" secret))))
+                     (rg-h (match (mrl/mvc-rate-gate-start-handle
+                                    (build-saas-rate-cfg (crypto/sha256 (cat "saas-rate:" secret)) nil))
+                             ((res/Ok h) h) ((res/Err e) (error e))))
+                     (rg-pid (mrl/mvc-rate-gate-pid rg-h))
+                     (ex (app/make-mvcextopts rg-pid
+                           (lambda ((rq wt/WebReq)) -> hc/BodyRewrite (cmpr/req-decode-body dplan rq))
+                           nil (ext/ext-encoder comp-enc)))
+                     (pcfg (prod/mvcprodcfg-with-enable-os-signals
+                             (build-saas-prod-cfg host port origin nil "./data/saas" cert priv jwt-key secret tproxy bs mt)
+                             nil)))
+                (match (prod/mvc-serve-prod-ext-ex pcfg ex rts
+                         (lambda ((rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> (? wt/WebResp)
+                           (let ((m (wt/webreq-method req)) (p (wt/webreq-path req)))
+                             (cond
+                               ((and (equal m "POST") (equal p "/api/v1/attachments"))
+                                (handle-upload-webreq (app/mvc-runtime-repo rt) bs jwt rg-pid tproxy t req env))
+                               ((and (or (equal m "GET") (equal m "HEAD")) (equal p "/api/v1/plans"))
+                                (handle-public-plans cache-h plans-plan comp-enc rg-pid tproxy "saas.example.com" t
+                                  saas-plans-json req env))
+                               (t nil))))
+                         (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+                           (saas-routes-dispatch (make-saasdeps svc bs tproxy jwt cache-h sum-plan nil) id ctx))
+                         (lambda ((jc app/MvcJobsCfg) (repo mdl/MvcRepo)) -> (? (pid sup/SupCtl))
+                           (prod/mvc-prod-start-mail-jobs jc repo "doc-notify" mt)))
+                  ((res/Err e)
+                   (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000))
+                   (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 2000000000))
+                   (storage/storage-stop bs)
+                   (mail/mail-preview-stop mt)
+                   (print-err e) 1)
+                  ((res/Ok h)
+                   (match (cr/cache-repo-start (cr/make-cacherepocfg (SAAS-CACHE-TABLE-ID) t 100 50 5000 200)
+                            (prod/mvc-prod-repo h) cache-h)
+                     ((res/Err e)
+                      (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000))
+                      (prod/mvc-prod-drain-stop h 2500)
+                      (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 2000000000))
+                      (storage/storage-stop bs)
+                      (mail/mail-preview-stop mt)
+                      (print-err (cat "error: cache-repo-start failed: " e)) 1)
+                     ((res/Ok cr-h)
+                      (print (cat "AlienMVC SaaS listening on " (prod/mvc-prod-origin h)))
+                      (await-os-signal)
+                      (wc/cache-stop cache-h (fx+ (net/acr-monotonic-ns) 2000000000))
+                      (cr/cache-repo-stop cr-h (fx+ (net/acr-monotonic-ns) 3000000000))
+                      (let ((out (prod/mvc-prod-drain-stop h 3000)))
+                        (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 2000000000))
+                        (storage/storage-stop bs)
+                        (mail/mail-preview-stop mt)
+                        (match out ((trc/ShutdownGraceful) 0) (_ 1))))))))))))))))
+
+;; CLI entry point: --self-test runs the full live Wave 1-7 suite; default serves TLS fail-closed until SIGTERM/SIGINT.
+(def xa-cli-main () -> i64 (!io !actors !try !fs-ro !fs !exec)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
+         (self-test (equal args (list "--self-test")))
+         (jwt-key (sys-random-bytes 32)))
+    (cond
+      ((and (not self-test) (not (null args)))
+       (print "Usage: alienmvc_saas [--self-test]") 2)
+      (self-test
+       (match (mint-api-token jwt-key "tenant-1")
+         ((res/Err e) (print-err e) 1)
+         ((res/Ok token-a)
+          (match (mint-api-token jwt-key "tenant-2")
+            ((res/Err e) (print-err e) 1)
+            ((res/Ok token-b)
+             (if (and (run-prod-self-test jwt-key token-a token-b) (run-sse-self-test jwt-key token-a token-b))
+               (progn (print "alienmvc_saas self-test: PASS") 0)
+               (progn (print-err "alienmvc_saas self-test: FAIL") 1)))))))
+      (t (run-saas-serve jwt-key)))))

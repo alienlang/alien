@@ -1,0 +1,66 @@
+;;; tests/acr/t15_small_stack_deep_equal.aln -- Deep runtime recursion on minimum-size green stacks
+;;; Run: ALIEN_ACR_STACK_KB=64 /tmp/t15 (run-acr-tests.aln runs it with the 64 KiB minimum stack)
+
+;; Assert that ok is truthy, aborting with a descriptive message on failure.
+(def- assert-ok ((label str) ok)
+  (if ok
+    t
+    (error (cat "t15 FAIL: " label))))
+
+;; Build an n-deep nested list (list (list ... leaf)).
+(def- nest ((n i64) leaf)
+  (if (fx<= n 0) leaf (nest (fx- n 1) (list leaf))))
+
+;; Build an n-deep nested vector (vec (vec ... leaf) 1).
+(def- vnest ((n i64) leaf)
+  (if (fx<= n 0) leaf (vnest (fx- n 1) (vec leaf 1))))
+
+;; After the parent's go (so its monitor is in place), compare two separately built n-deep structures of the given
+;; kind; kind 2 puts two deep keys with equal hashes in a map.
+(def- deep-case ((parent pid) (kind i64) (n i64)) !actors
+  (let* ((_go (recv))
+         (v (cond
+              ((fx= kind 0) (if (equal (nest n 1) (nest n 1)) 1 0))
+              ((fx= kind 1) (if (equal (vnest n 1) (vnest n 1)) 1 0))
+              (t (len (put (put (map) (nest n 1) 1) (nest n 2) 2))))))
+    (send parent (list 'ok kind n v))))
+
+;; Healthy sibling: a long allocation loop that must finish after its neighbors overflow.
+(def- sibling ((parent pid) (i i64) (acc i64)) !actors
+  (if (fx>= i 20000)
+    (send parent (list 'sibling acc))
+    (sibling parent (fx+ i 1) (fx+ acc (len (list i i i))))))
+
+;; Run one deep case in its own actor, monitored before it starts; returns ok, error, or another outcome symbol.
+(def- run-case ((me pid) (kind i64) (n i64)) (!actors)
+  (let* ((p (spawn deep-case (list me kind n)))
+         (_m (monitor p))
+         (_g (send p 'go))
+         (r (recv-match
+              ((list 'ok k nn v) 'ok)
+              ((list 'down pp reason) :when (equal pp p) reason)
+              ((:after 30000) 'timeout))))
+    (if (eq r 'ok)
+      (recv-match ((list 'down pp reason) :when (equal pp p) 'ok) ((:after 30000) 'timeout))
+      r)))
+
+;; Entry point: deep structural equal and deep map keys must end their own actor, never the whole process.
+(def xa-cli-main () (!io !actors)
+  (let* ((me (self))
+         (_s (spawn sibling (list me 0 0)))
+         (shallow (run-case me 0 100))
+         (l400 (run-case me 0 400))
+         (l2k (run-case me 0 2000))
+         (l100k (run-case me 0 100000))
+         (v2k (run-case me 1 2000))
+         (m2k (run-case me 2 2000))
+         (sib (recv-match ((list 'sibling acc) acc) ((:after 30000) -1))))
+    (assert-ok "shallow-equal-ok" (eq shallow 'ok))
+    (assert-ok "400-deep-equal-isolated" (or (eq l400 'ok) (eq l400 'error)))
+    (assert-ok "2000-deep-list-equal-error" (eq l2k 'error))
+    (assert-ok "100000-deep-list-equal-error" (eq l100k 'error))
+    (assert-ok "2000-deep-vec-equal-error" (eq v2k 'error))
+    (assert-ok "2000-deep-map-key-error" (eq m2k 'error))
+    (assert-ok "sibling-survives" (fx= sib 60000))
+    (print "PASS t15_small_stack_deep_equal: shallow=ok deep_list=error deep_vec=error deep_key=error sibling=ok")
+    0))

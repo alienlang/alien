@@ -1,0 +1,316 @@
+;;; examples/mvc/alienmvc_live.aln -- AlienLive flagship: a server-driven live todo list over defview + SSE
+;;; A todo list per user with add, toggle and remove, persisted in an in-memory AlienDB through an atomic :commit,
+;;; with require-login as a :before filter, booted on the H1 socket host behind a BootCell (live-serve-routes) with the
+;;; default StreamBrokerOpts and LiveCfg. main drives it over real loopback sockets: a CSRF-protected event whose
+;;; live-patch frame is read from a real GET /mvc/stream connection, the CSRF, replay, stale-incarnation, schema, rate,
+;;; render-probe, second-tab, reload, generic-grant and revocation paths, and a drain that ends with zero sessions.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_live.aln --run main
+;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
+
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import json :as json)
+(import db.types :as dbt)
+(import db.store :as st)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.proxy :as proxy)
+(import mvc.core :as core)
+(import mvc.schema :as sc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.types :as mvc)
+(import mvc.router :as rt)
+(import mvc.controller :as ctl)
+(import mvc.app :as app)
+(import mvc.test_acr :as http)
+(import mvc.live_core :as lc)
+(import mvc.live_registry :as lr)
+(import mvc.live :as live)
+
+;; One persisted todo row: owner uid, title and done flag (0 or 1).
+(sc/defschema Todo
+  (:table-id 30)
+  (:pk id i64 :auto t :expose t)
+  (:col owner i64 :permit (create) :expose t :index :ordered)
+  (:col title str :permit (create update) :expose t :validate ((length 1 200)))
+  (:col done i64 :permit (create update) :expose t))
+
+;; One todo item of the live state (id 0 until :commit assigns the database id).
+(struct Item (id i64) (title str) (done bool))
+
+;; The live view's typed state: the owner and the items in display order.
+(struct TodoState (owner i64) (items (list Item)))
+
+;; The single controller dependency: the services and the live registry.
+(struct AppDeps (svc app/MvcServices) (live lr/LiveRegistry))
+
+;; ---------------------------------------------------------------------------
+;; The live view
+;; ---------------------------------------------------------------------------
+
+;; Logged-in users only (a :before filter sees only the MvcCtx).
+(def- require-login ((ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome
+  (if (null (mvc/mvcctx-user ctx)) (mvc/mvc-halt (ctl/render-status 403 "login required")) (mvc/mvc-continue ctx)))
+
+;; Approximate state bytes (titles plus a fixed per-item envelope).
+(def- todo-state-bytes ((s TodoState)) -> i64 (state-bytes (todostate-items s) 64))
+
+;; Loop of todo-state-bytes.
+(def- state-bytes ((xs (list Item)) (acc i64)) -> i64 (if (null xs) acc (state-bytes (cdr xs) (fx+ acc (fx+ 48 (len (item-title (car xs))))))))
+
+;; Items of decoded rows.
+(def- rows->items ((rows (list dbt/DbRow)) (acc (list Item))) -> (list Item)
+  (if (null rows) (reverse acc)
+    (rows->items (cdr rows) (match (dbrow->todo (car rows))
+                              ((res/Ok t0) (cons (make-item (todo-id t0) (todo-title t0) (fx= (todo-done t0) 1)) acc))
+                              ((res/Err _) acc)))))
+
+;; :init: the owner's todos read from the repository.
+(def- todo-init ((svc app/MvcServices) (ctx mvc/MvcCtx)) -> (res/Result TodoState str) (!io !actors)
+  (let ((uid (or (mvc/ctx-user-id ctx) 0)))
+    (match (mdl/repo-compound-read (app/mvcservices-repo svc) (list (mdl/SubIndexEq (todo-table-id) "todo_owner" (dbt/DbInt uid) 200)))
+      ((res/Err e) (res/Err (core/repo-err-msg e)))
+      ((res/Ok vs) (res/Ok (make-todostate uid (match (car vs) ((mdl/ValRows rows) (rows->items rows nil)) (_ nil))))))))
+
+;; Items with the item of id mapped through f (removed when f answers nil).
+(def- items-map ((xs (list Item)) (id i64) (f (fn (Item) (? Item))) (acc (list Item))) -> (list Item)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (item-id (car xs)) id)
+     (let ((r (funcall f (car xs)))) (items-map (cdr xs) id f (if (null r) acc (cons r acc)))))
+    (t (items-map (cdr xs) id f (cons (car xs) acc)))))
+
+;; :handle (pure): add appends an unsaved item; toggle flips done; remove drops the item.
+(def- todo-handle ((rc lc/LiveReqCtx) (s TodoState) (ev TodoLiveEv)) -> (res/Result TodoState str)
+  (match ev
+    ((TodoLiveAdd title) (if (equal title "") (res/Err "title required")
+                           (res/Ok (todostate-with-items s (append (todostate-items s) (list (make-item 0 title nil)))))))
+    ((TodoLiveToggle id) (res/Ok (todostate-with-items s (items-map (todostate-items s) id (lambda ((i Item)) -> (? Item) (item-with-done i (not (item-done i)))) nil))))
+    ((TodoLiveRemove id) (res/Ok (todostate-with-items s (items-map (todostate-items s) id (lambda ((_i Item)) -> (? Item) nil) nil))))))
+
+;; True iff an item with id is in xs.
+(def- has-id ((xs (list Item)) (id i64)) -> bool (and (not (null xs)) (or (fx= (item-id (car xs)) id) (has-id (cdr xs) id))))
+
+;; Write ops turning old items into new ones: inserts for unsaved items, updates for changed ones, deletes.
+(def- todo-ops ((owner i64) (old (list Item)) (new (list Item)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (null new) (append (reverse acc) (deletes old new nil))
+    (let* ((i (car new)) (row (todo->dbrow (make-todo (item-id i) owner (item-title i) (if (item-done i) 1 0) 1))))
+      (todo-ops owner old (cdr new)
+        (if (and (fx> (item-id i) 0) (not (null (member i old)))) acc
+          (cons (mdl/OpPutRow (todo-table-id) row (if (fx= (item-id i) 0) (todo-table-id) 0)) acc))))))
+
+;; Deletes of old items no longer present.
+(def- deletes ((old (list Item)) (new (list Item)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (null old) (reverse acc)
+    (deletes (cdr old) new (if (has-id new (item-id (car old))) acc (cons (mdl/OpDelRow (todo-table-id) (item-id (car old))) acc)))))
+
+;; Items with unsaved ids assigned from allocated ids in order.
+(def- assign-ids ((xs (list Item)) (ids (list i64)) (acc (list Item))) -> (list Item)
+  (cond ((null xs) (reverse acc))
+        ((and (fx= (item-id (car xs)) 0) (not (null ids))) (assign-ids (cdr xs) (cdr ids) (cons (item-with-id (car xs) (car ids)) acc)))
+        (t (assign-ids (cdr xs) ids (cons (car xs) acc)))))
+
+;; :commit (atomic): one repository write batch; a new item's database id comes back in the returned state.
+(def- todo-commit ((svc app/MvcServices) (ctx mvc/MvcCtx) (old TodoState) (new TodoState)) -> (res/Result TodoState str) (!io !actors)
+  (let ((ops (todo-ops (todostate-owner new) (todostate-items old) (todostate-items new) nil)))
+    (if (null ops) (res/Ok new)
+      (match (mdl/repo-write-batch-sync (app/mvcservices-repo svc) nil ops)
+        ((res/Err e) (res/Err (core/repo-err-msg e)))
+        ((res/Ok w) (res/Ok (todostate-with-items new (assign-ids (todostate-items new) (mdl/writebatchresult-allocated-ids w) nil))))))))
+
+;; Escaped text body.
+(def- text ((s str)) -> html/SafeHtml (html/html-sb-finish (html/html-sb-text (html/html-builder-new) s)))
+
+;; The add form: a u- named input submitted through data-lv-submit (live forms never navigate).
+(def- add-form () -> html/SafeHtml
+  (html/html-sb-finish (html/html-sb-close (html/html-sb-attr (html/html-sb-attr (html/html-sb-open (html/html-builder-new) 'input) 'type "text") 'name "title"))))
+
+;; One item slot: an li wrapper whose click toggles it.
+(def- item-slot ((i Item)) -> lc/LiveFragment
+  (lc/make-livefragment (cat "t" (str (item-id i))) 'li
+    (list (lc/LOn 'click "toggle") (lc/LField "id" (str (item-id i))) (lc/LAttr 'class (if (item-done i) "done" "open")))
+    (text (item-title i))))
+
+;; Slots of items.
+(def- item-slots ((xs (list Item)) (acc (list lc/LiveFragment))) -> (list lc/LiveFragment)
+  (if (null xs) (reverse acc) (item-slots (cdr xs) (cons (item-slot (car xs)) acc))))
+
+;; :render (pure): the add form region and the item list region.
+(def- todo-render ((s TodoState)) -> lc/LiveTree
+  (lc/make-livetree
+    (list (lc/make-liveregion "add" 'div (list (lc/LOn 'submit "add")) (list (lc/make-livefragment "addform" 'form nil (add-form))))
+          (lc/make-liveregion "items" 'ul (list (lc/LAttr 'class "todos")) (item-slots (todostate-items s) nil)))))
+
+;; The live todo view.
+(live/deflive TodoLive
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:registry appdeps-live)
+  (:before require-login)
+  (:state TodoState)
+  (:max-state-bytes 32768 todo-state-bytes)
+  (:max-render-bytes 65536)
+  (:init todo-init)
+  (:events (add ((title (str 200))))
+           (toggle ((id (i64 1 9007199254740991))))
+           (remove ((id (i64 1 9007199254740991)))))
+  (:handle todo-handle)
+  (:commit todo-commit)
+  (:render todo-render))
+
+;; ---------------------------------------------------------------------------
+;; Routes and boot
+;; ---------------------------------------------------------------------------
+
+;; Home: a page carrying the session's CSRF token.
+(def- home ((d AppDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (ctl/render-page ctx (html/html-sb-finish (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
+
+;; Demo login: the uid comes from the form (a real app verifies a credential first); its epoch row is initialized.
+(def- login ((d AppDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors)
+  (let* ((s (mvc/mvcctx-session ctx)) (uid (or (wt/parse-nonneg-i64-strict (or (car (core/rawparams-get-list (mvc/mvcctx-body-params ctx) "uid")) "")) 0))
+         (_r (mdl/repo-set-user-role! (app/mvcservices-repo (appdeps-svc d)) uid "member")))
+    (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/")) (mvc/make-sessiondata (mvc/sessiondata-sid s) uid 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
+      (mvc/FlashNone))))
+
+;; The app's routes: home, login and the scoped live mount (four rows under /app).
+(rt/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
+  (:get "/" home :as home)
+  (:post "/login" login :as login)
+  (:scope "/app"
+    (:live "/todo" TodoLive :as todo)))
+
+;; Pure stream policy for non-live channels: none in this app.
+(def- no-channels ((_svc app/MvcServices) (_s mvc/SessionData) (_ch str)) -> bool nil)
+
+;; The channel MAC key, derived from the app secret under the aw8/live-mac label.
+(def- live-key () -> str
+  (match (crypto/hkdf-sha256 "" "alienmvc-live example secret, replace in production" "aw8/live-mac" 32) ((res/Ok k) k) ((res/Err e) (error e))))
+
+;; App configuration: ephemeral port and key, in-memory AlienDB with the todo table, live streams and assets.
+(def- app-cfg () -> app/MvcAppCfg
+  (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "live" nil 1 1
+    (list (mig/make-migrationdef 1 "todos" (crypto/sha256-hex "live:todos:1")
+            (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (todo-schema)))))
+    (list (mdl/make-tablemeta (todo-schema) (todo-unique-cols) nil)) nil
+    (live/live-stream-cfg (live-key) 8 256 no-channels (lambda ((_c str)) -> (list mdl/ReadSubOp) nil)
+      (lambda ((_c str) (_v (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment) nil))
+    nil (proxy/trusted-proxy-empty-cfg) (live/live-assets) nil nil))
+
+;; ---------------------------------------------------------------------------
+;; Loopback self-test
+;; ---------------------------------------------------------------------------
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; The #aw-live JSON object of a mount page.
+(def- live-cfg-of ((page str)) -> (map str str)
+  (let* ((m "<script type=\"application/json\" id=\"aw-live\">") (i (string-find page m 0)) (j (string-find page "</script>" (fx+ i 1)))
+         (o (cdr (json/parse-unique (sub page (fx+ i (len m)) j)))))
+    (put (put (put (put (map) "base" (json/get-str o "base" "")) "inst" (json/get-str o "inst" "")) "ch" (json/get-str o "ch" "")) "ev" (str (json/get-int o "ev" -9)))))
+
+;; Same-origin JSON or form POST with the X-CSRF-Token header.
+(def- post ((c http/MvcHttpClient) (path str) (ct str) (body str) (token str)) -> http/HttpReply !io
+  (http/http-request c "POST" path (list (cons "Content-Type" ct)
+                                         (cons "Sec-Fetch-Site" "same-origin") (cons "X-CSRF-Token" token)) body))
+
+;; An event POST for action a at seq with action id aid.
+(def- event ((c http/MvcHttpClient) (base str) (inst str) (aid str) (seq i64) (a str) (fs (list (pair str str)))) -> http/HttpReply !io
+  (post c (cat base "/event") "application/x-www-form-urlencoded" (lc/live-wire-event-body inst aid seq a fs) (http/mvchttpclient-csrf c)))
+
+;; Bytes read from fd until they contain needle (at most n reads of up to 3 s).
+(def- read-until-has ((fd i64) (acc str) (needle str) (n i64)) -> str !io
+  (if (or (has-p acc needle) (fx<= n 0)) acc (read-until-has fd (cat acc (http/http-read-until fd "\n\n" 3000)) needle (fx- n 1))))
+
+;; Rows of uid's todos in the repository.
+(def- todo-count ((h app/MvcAppHandle) (uid i64)) -> i64 (!io !actors)
+  (match (mdl/repo-compound-read (app/mvc-app-repo h) (list (mdl/SubIndexEq (todo-table-id) "todo_owner" (dbt/DbInt uid) 200)))
+    ((res/Ok vs) (match (car vs) ((mdl/ValRows rows) (len rows)) (_ -1))) ((res/Err _) -1)))
+
+;; Logged-in client for uid with a mount page.
+(def- logged-in ((port i64) (uid i64)) -> http/HttpReply !io
+  (let* ((c0 (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+         (lr0 (http/http-post-form c0 "/login" (list (cons "uid" (str uid)))))
+         (c1 (http/httpreply-client lr0)))
+    (http/http-request (http/httpreply-client (http/http-request c1 "GET" "/" nil "")) "GET" "/app/todo" nil "")))
+
+;; Count of 429 answers in n rapid events (fresh action ids, stale sequence numbers).
+(def- burst ((c http/MvcHttpClient) (base str) (inst str) (n i64) (acc i64)) -> i64 !io
+  (if (fx<= n 0) acc
+    (let ((r (event c base inst (sub (crypto/sha256-hex (cat "b" (str n))) 0 16) 1 "toggle" (list (cons "id" "1")))))
+      (burst c base inst (fx- n 1) (if (fx= (http/httpreply-status r) 429) (fx+ acc 1) acc)))))
+
+;; The CSRF, replay, stale-incarnation, schema, render-probe and generic-grant checks of one mounted client.
+(def- check-paths ((h app/MvcAppHandle) (c http/MvcHttpClient) (base str) (inst str) (ch str)) -> bool (!io !actors)
+  (let* ((no-csrf (post c (cat base "/event") "application/x-www-form-urlencoded" (lc/live-wire-event-body inst "1111111111111111" 2 "add" (list (cons "title" "x"))) ""))
+         (replay (event c base inst "2222222222222222" 1 "add" (list (cons "title" "again"))))
+         (resend (event c base inst "aaaaaaaaaaaaaaaa" 1 "add" (list (cons "title" "milk"))))
+         (stale (event c base "ffffffffffffffff" "3333333333333333" 2 "add" (list (cons "title" "x"))))
+         (unknown (event c base inst "4444444444444444" 2 "archive" nil))
+         (rend (http/http-request c "GET" (cat base "/render?inst=" inst) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (probe (http/http-request c "GET" (cat base "/render?inst=" inst "&after=2") (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (generic (post c "/mvc/stream/grant" "application/json" (cat "{\"channel\":" (json/quote-str ch) ",\"after_seq\":0}") (http/mvchttpclient-csrf c))))
+    (chk "403 on a missing CSRF token" (fx= (http/httpreply-status no-csrf) 403))
+    (chk "409 with the current ev on a replayed _lv_seq" (and (fx= (http/httpreply-status replay) 409) (equal (http/httpreply-body replay) "{\"ev\":1}")))
+    (chk "a re-sent _lv_aid answers the original result" (and (fx= (http/httpreply-status resend) 200) (equal (http/httpreply-body resend) "{\"ev\":1,\"seq\":1}")))
+    (chk "exactly one commit" (fx= (todo-count h 77) 1))
+    (chk "404 and no execution for a stale _lv_inst" (and (fx= (http/httpreply-status stale) 404) (fx= (todo-count h 77) 1)))
+    (chk "422 on an unknown action" (fx= (http/httpreply-status unknown) 422))
+    (chk "render route" (and (fx= (http/httpreply-status rend) 200) (has-p (http/httpreply-body rend) "milk")
+                             (has-p (http/httpreply-body rend) (cat "\"inst\":\"" inst "\""))))
+    (chk "after=Q probe answers 204" (fx= (http/httpreply-status probe) 204))
+    (chk "generic grant refused for the session's own lv: channel" (not (fx= (http/httpreply-status generic) 200)))))
+
+;; Mount, grant, attach, one CSRF-protected event and its live-patch frame from the real SSE socket.
+(def- check-live ((la live/LiveApp)) -> bool (!io !actors !try)
+  (let* ((h (live/liveapp-handle la)) (port (app/mvc-app-port h)) (page (logged-in port 77)) (c (http/httpreply-client page))
+         (cfg (live-cfg-of (http/httpreply-body page))) (base (get-or cfg "base" "")) (inst (get-or cfg "inst" "")) (ch (get-or cfg "ch" ""))
+         (gr (post c (cat base "/grant") "application/json" (cat "{\"inst\":\"" inst "\",\"after_seq\":0}") (http/mvchttpclient-csrf c)))
+         (go (cdr (json/parse-unique (http/httpreply-body gr))))
+         (fd (http/http-open c "GET" (cat "/mvc/stream?grant=" (json/get-str go "grant" "") "&channel=" ch) (list (cons "Sec-Fetch-Site" "same-origin")) "")))
+    (chk "mount page" (and (fx= (http/httpreply-status page) 200) (equal base "/app/_live/todolive") (lc/live-hex16-p inst) (string-eq-at ch 0 "lv:todolive:")
+                           (has-p (http/httpreply-body page) "id=\"u-lv--top\"") (has-p (http/httpreply-body page) "/static/alien_live.js")))
+    (chk "grant" (fx= (http/httpreply-status gr) 200))
+    (if (null fd) (chk "open GET /mvc/stream" nil)
+      (let* ((head (http/http-read-until fd "\r\n\r\n" 3000)) (ev (event c base inst "aaaaaaaaaaaaaaaa" 1 "add" (list (cons "title" "milk"))))
+             (frames (read-until-has fd head "milk" 4)))
+        (net/acr-tcp-close fd)
+        (chk "SSE attach over loopback" (string-eq-at head 0 "HTTP/1.1 200 "))
+        (chk "CSRF-protected event accepted" (and (fx= (http/httpreply-status ev) 200) (has-p (http/httpreply-body ev) "\"ev\":1")))
+        (chk "live-patch frame read from the SSE socket" (and (has-p frames "event: live-patch\n") (has-p frames "milk") (has-p frames "u-lv-items")))))
+    (check-paths h c base inst ch)
+    (check-tabs la c base inst)))
+
+;; A second tab of the same session, a reload resuming at ev, a burst over the GCRA and revocation of the sid.
+(def- check-tabs ((la live/LiveApp) (c http/MvcHttpClient) (base str) (inst str)) -> bool (!io !actors !try)
+  (let* ((reload (http/http-request c "GET" "/app/todo" nil "")) (rcfg (live-cfg-of (http/httpreply-body reload)))
+         (tab2 (event (http/httpreply-client reload) base inst "5555555555555555" 2 "add" (list (cons "title" "bread"))))
+         (tab1 (event c base inst "6666666666666666" 3 "toggle" (list (cons "id" "1"))))
+         (other (logged-in (app/mvc-app-port (live/liveapp-handle la)) 78))
+         (hits (burst c base inst 60 0)))
+    (chk "a reload resumes at the current ev on the same incarnation" (and (equal (get-or rcfg "inst" "") inst) (equal (get-or rcfg "ev" "") "1")))
+    (chk "two tabs interleave events without lockout" (and (fx= (http/httpreply-status tab2) 200) (fx= (http/httpreply-status tab1) 200)))
+    (chk "a second user mounts independently" (and (fx= (http/httpreply-status other) 200) (not (equal (get-or (live-cfg-of (http/httpreply-body other)) "inst" "") inst))))
+    (chk "429 under a burst" (fx> hits 0))
+    t))
+
+;; Boot on the H1 host, run the loopback checks, revoke every session of uid 77, drain to zero sessions; 42.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (match (live/live-serve-routes (app-cfg) (app-routes) (lr/live-cfg-default (live-key))
+           (lambda ((reg lr/LiveRegistry) (svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (app-routes-dispatch (make-appdeps svc reg) id ctx)))
+    ((res/Err e) (error (cat "FAIL: boot: " e)))
+    ((res/Ok la)
+     (check-live la)
+     (chk "revocation retires uid 77's sessions" (lr/live-registry-revoke-uid! (live/liveapp-registry la) 77 -1))
+     (let ((s (lr/live-registry-stats (live/liveapp-registry la))))
+       (chk "one session left after the revocation" (and (not (null s)) (fx= (lr/livestats-sessions s) 1))))
+     (chk "drain ends with zero sessions" (live/live-app-stop la 5000))
+     (print "ALIENMVC LIVE EXAMPLE PASSED")
+     42)))

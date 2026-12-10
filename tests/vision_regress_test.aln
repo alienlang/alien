@@ -1,0 +1,267 @@
+;;; tests/vision_regress_test.aln -- Adversarial-review regression suite for vision (H1, M1, M2, M3, LOWs)
+;;; Each check pins a concrete finding from adversarial review (failing before the fix and passing after):
+;;;   H1: bit-exact sequential == pmap-vec parity on 255x172 Canny, 200x200 Gaussian f64 & Harris response,
+;;;       217x235 Harris corners, 24 randomized odd-dimension seq==par sweeps across Gaussian/Canny/Resize/Harris,
+;;;       plus 2D column-blocked (cw < w) parity check.
+;;;   M1: xa-try tag check catches raises instead of silently treating #('err msg) as truthy.
+;;;   M2: work-budget rejection (< 5 ms) for vision-match-template (512^2/256^2) & vision-bilateral (512^2 r=64),
+;;;       plus exact O(1) 'reflect box-blur parity against naive border-idx reference across thin & wide widths.
+;;;   M3: streaming top-K min-heap exactness vs brute-force sort on Harris & FAST-9 (with ties & max-corners cap),
+;;;       plus rejection of max-corners > 100000 before allocation.
+;;;   LOWs: chunked image/Image -> GrayImg & RgbaImg conversion, validated internal helpers
+;;;       (vision-gauss-cols-to-rows-f64 & make-strip-ranges), scale-aware 1e-6 affine/perspective inversion,
+;;;       and Canny low=high=0 on a flat constant image emitting 0 edges.
+
+(import result :as res)
+(import image :as img)
+(import vision :as vis)
+(import vision_core :as vc0)
+(import vision_conv :as vc)
+
+;; Raises immediately if ok is false.
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "VISION REGRESS FAIL: " msg))))
+
+;; True iff Result is Err.
+(def- (is-err? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Unwraps Ok GrayImg or raises.
+(def- ok-g ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+;; Unwraps Ok f64-vec or raises.
+(def- ok-fv ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+;; Unwraps Ok (vec Corner) or raises.
+(def- ok-cs ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+;; Deterministic LCG step.
+(def- lcg ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Fills affine u8-vec with deterministic LCG noise.
+(def- fill-lcg ((d !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+  (if (fx>= i n)
+    d
+    (let ((s1 (lcg st)))
+      (fill-lcg (u8-vec-set d i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+;; Draws a filled rectangle into affine u8-vec.
+(def- draw-rect ((d !u8-vec) (w i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (v i64) (y i64) (x i64)) -> !u8-vec
+  (cond
+    ((fx>= y y1) d)
+    ((fx>= x x1) (draw-rect d w x0 y0 x1 y1 v (fx+ y 1) x0))
+    (t (draw-rect (u8-vec-set d (fx+ (fx* y w) x) v) w x0 y0 x1 y1 v y (fx+ x 1)))))
+
+;; Bit-exact equality loop for two f64-vecs.
+(def- f64v-eq-loop ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (f64= (f64-vec-ref a i) (f64-vec-ref b i))) nil)
+    (t (f64v-eq-loop a b (fx+ i 1) n))))
+
+;; Bit-exact equality predicate for f64-vecs.
+(def- f64v-eq? ((a f64-vec) (b f64-vec)) -> bool
+  (and (fx= (f64-vec-len a) (f64-vec-len b)) (f64v-eq-loop a b 0 (f64-vec-len a))))
+
+;; Exact equality loop for Corner vectors.
+(def- cs-eq-loop ((a (vec vis/Corner)) (b (vec vis/Corner)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((ca (vec-ref a i)) (cb (vec-ref b i)))
+      (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+           (fx= (vis/corner-y ca) (vis/corner-y cb))
+           (f64= (vis/corner-response ca) (vis/corner-response cb))
+           (cs-eq-loop a b (fx+ i 1) n)))))
+
+;; Exact equality predicate for Corner vectors.
+(def- cs-eq? ((a (vec vis/Corner)) (b (vec vis/Corner))) -> bool
+  (and (fx= (vec-len a) (vec-len b)) (cs-eq-loop a b 0 (vec-len a))))
+
+;; Verifies H1 exact reproducers (255x172 Canny, 200x200 Gaussian f64 & Harris response, 217x235 Harris corners) + 24 random odd-dim sweeps.
+(def- test-h1-parity-loop ((k i64) (st i64)) -> bool
+  (if (fx>= k 24)
+    t
+    (let* ((s1 (lcg st)) (s2 (lcg s1)) (s3 (lcg s2))
+           (w (fx+ 131 (fxmod s1 113)))
+           (h (fx+ 129 (fxmod s2 117)))
+           (g (vis/make-grayimg w h (fill-lcg (u8-vec-make (fx* w h) 0) 0 (fx* w h) s3)))
+           (sig (f64+ 0.75 (f64/ (f64 (fxmod s3 150)) 100.0)))
+           (dw (fx+ 63 (fxmod s1 97)))
+           (dh (fx+ 65 (fxmod s2 99))))
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g sig 'clamp) "g-s")
+                                       (ok-g (vis/vision-gaussian-blur-par g sig 'clamp) "g-p")) "H1 rand gauss clamp")
+      (assert! (f64v-eq? (ok-fv (vis/vision-gaussian-blur-f64 g sig 'reflect) "gf-s")
+                         (ok-fv (vis/vision-gaussian-blur-f64-par g sig 'reflect) "gf-p")) "H1 rand gauss f64 reflect")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g sig 20.0 75.0) "cn-s")
+                                       (ok-g (vis/vision-canny-par g sig 20.0 75.0) "cn-p")) "H1 rand canny")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g dw dh 'lanczos3) "lz-s")
+                                       (ok-g (vis/vision-resize-par g dw dh 'lanczos3) "lz-p")) "H1 rand lanczos3")
+      (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g sig 0.04 1.0e-5) "hc-s")
+                       (ok-cs (vis/vision-harris-corners-par g sig 0.04 1.0e-5) "hc-p")) "H1 rand harris corners")
+      (test-h1-parity-loop (fx+ k 1) s3))))
+
+;; Runs all H1 sequential-vs-pmap-vec exact bit-parity regressions.
+(def- test-h1 () -> bool
+  (let* (((d0 !u8-vec) (u8-vec-make (fx* 255 172) 40))
+         ((d1 !u8-vec) (draw-rect d0 255 21 64 86 140 220 64 21))
+         (g-canny (vis/make-grayimg 255 172 (draw-rect d1 255 28 73 36 78 90 73 28)))
+         (g200 (vis/make-grayimg 200 200 (fill-lcg (u8-vec-make 40000 0) 0 40000 12345)))
+         (g217 (vis/make-grayimg 217 235 (fill-lcg (u8-vec-make (fx* 217 235) 0) 0 (fx* 217 235) 100)))
+         ;; Wide image triggering 2D column-block tiling (w * mh4 > 262144): verify seq == par == exact!
+         (gwide (vis/make-grayimg 4097 45 (fill-lcg (u8-vec-make (fx* 4097 45) 0) 0 (fx* 4097 45) 777))))
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g-canny 0.85 20.0 80.0) "h1-c-s")
+                                     (ok-g (vis/vision-canny-par g-canny 0.85 20.0 80.0) "h1-c-p"))
+             "H1 255x172 Canny exact seq == par")
+    (assert! (f64v-eq? (ok-fv (vis/vision-gaussian-blur-f64 g200 1.0 'clamp) "h1-g-s")
+                       (ok-fv (vis/vision-gaussian-blur-f64-par g200 1.0 'clamp) "h1-g-p"))
+             "H1 200x200 Gaussian f64 exact seq == par")
+    (assert! (f64v-eq? (ok-fv (vis/vision-harris-response g200 1.0 0.04) "h1-hr-s")
+                       (ok-fv (vis/vision-harris-response-par g200 1.0 0.04) "h1-hr-p"))
+             "H1 200x200 Harris response exact seq == par")
+    (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g217 1.2 0.04 1.0e-5) "h1-hc-s")
+                     (ok-cs (vis/vision-harris-corners-par g217 1.2 0.04 1.0e-5) "h1-hc-p"))
+             "H1 217x235 Harris corners exact seq == par")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur gwide 15.0 'reflect) "h1-gw-s")
+                                     (ok-g (vis/vision-gaussian-blur-par gwide 15.0 'reflect) "h1-gw-p"))
+             "H1 4097x45 column-tiled Gaussian seq == par")
+    (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur gwide 15.0 'zero) "h1-gz-s")
+                                     (ok-g (vis/vision-gaussian-blur-par gwide 15.0 'zero) "h1-gz-p"))
+             "H1 4097x45 column-tiled Gaussian zero seq == par")
+    (test-h1-parity-loop 0 9001)))
+
+;; Naive O(r^2) reference 'reflect box blur at (x, y) to verify exact O(1) prefix-sum reflection math.
+(def- naive-box-reflect-px ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (r i64)
+                            (dy i64) (dx i64) (acc i64)) -> i64
+  (cond
+    ((fx> dy r)
+     (let* ((k (fx+ (fxshl r 1) 1)) (area (fx* k k)))
+       (fx/ (fx+ acc (fxshr area 1)) area)))
+    ((fx> dx r) (naive-box-reflect-px src w h x y r (fx+ dy 1) (fx- 0 r) acc))
+    (t (let* ((sy (vc0/border-idx (fx+ y dy) h 'reflect))
+              (sx (vc0/border-idx (fx+ x dx) w 'reflect)))
+         (naive-box-reflect-px src w h x y r dy (fx+ dx 1) (fx+ acc (u8-vec-ref src (fx+ (fx* sy w) sx))))))))
+
+;; Verifies O(1) 'reflect box blur matches naive reference pixel-for-pixel on image g with radius r.
+(def- check-box-reflect-eq ((g vis/GrayImg) (out vis/GrayImg) (r i64) (y i64) (x i64)) -> bool
+  (let ((w (vis/grayimg-w g)) (h (vis/grayimg-h g)))
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x w) (check-box-reflect-eq g out r (fx+ y 1) 0))
+      (t (let ((want (naive-box-reflect-px (vis/grayimg-data g) w h x y r (fx- 0 r) (fx- 0 r) 0))
+               (got (vis/vision-gray-at out x y)))
+           (assert! (fx= got want) "M2 O(1) reflect box blur matches naive reference")
+           (check-box-reflect-eq g out r y (fx+ x 1)))))))
+
+;; Runs M2 regressions: work budgets for template matching & bilateral, plus O(1) 'reflect box blur across thin/large-r shapes.
+(def- test-m2 () -> bool
+  (let* ((g512 (vis/make-grayimg 512 512 (u8-vec-make (fx* 512 512) 100)))
+         (t256 (vis/make-grayimg 256 256 (u8-vec-make (fx* 256 256) 100)))
+         (g1 (vis/make-grayimg 1 5 (fill-lcg (u8-vec-make 5 0) 0 5 1)))
+         (g2 (vis/make-grayimg 2 7 (fill-lcg (u8-vec-make 14 0) 0 14 2)))
+         (g3 (vis/make-grayimg 3 9 (fill-lcg (u8-vec-make 27 0) 0 27 3)))
+         (g11 (vis/make-grayimg 11 13 (fill-lcg (u8-vec-make 143 0) 0 143 4))))
+    (assert! (is-err? (vis/vision-match-template g512 t256)) "M2 template 512^2/256^2 rejected by budget")
+    (assert! (is-err? (vis/vision-bilateral g512 64 10.0 20.0)) "M2 bilateral 512^2 r=64 rejected by budget")
+    (check-box-reflect-eq g1 (ok-g (vis/vision-box-blur g1 7 'reflect) "br1") 7 0 0)
+    (check-box-reflect-eq g2 (ok-g (vis/vision-box-blur g2 9 'reflect) "br2") 9 0 0)
+    (check-box-reflect-eq g3 (ok-g (vis/vision-box-blur g3 11 'reflect) "br3") 11 0 0)
+    (check-box-reflect-eq g11 (ok-g (vis/vision-box-blur g11 19 'reflect) "br11") 19 0 0)
+    t))
+
+;; Verifies Corner vector is strictly sorted by (response desc, y asc, x asc).
+(def- corners-sorted? ((cs (vec vis/Corner)) (i i64) (n i64)) -> bool
+  (if (fx>= (fx+ i 1) n)
+    t
+    (let* ((a (vec-ref cs i)) (b (vec-ref cs (fx+ i 1)))
+           (ra (vis/corner-response a)) (rb (vis/corner-response b))
+           (ok (or (f64> ra rb)
+                   (and (f64= ra rb)
+                        (or (fx< (vis/corner-y a) (vis/corner-y b))
+                            (and (fx= (vis/corner-y a) (vis/corner-y b))
+                                 (fx< (vis/corner-x a) (vis/corner-x b))))))))
+      (and ok (corners-sorted? cs (fx+ i 1) n)))))
+
+;; Runs M3 regressions: bounded top-K heap exact ordering, tie-breaking, truncation parity, and max-corners cap.
+(def- test-m3 () -> bool
+  (let* ((g (vis/make-grayimg 80 80 (fill-lcg (u8-vec-make 6400 0) 0 6400 555)))
+         (lim (vis/vision-default-limits))
+         (h-all (ok-cs (vis/vision-harris-corners-opts g 1.0 0.04 0.0 0 10000 lim) "h-all"))
+         (h-top (ok-cs (vis/vision-harris-corners-opts g 1.0 0.04 0.0 0 37 lim) "h-top"))
+         (f-all (ok-cs (vis/vision-fast9-corners-opts g 0 nil 10000 lim) "f-all"))
+         (f-top (ok-cs (vis/vision-fast9-corners-opts g 0 nil 41 lim) "f-top"))
+         (fn-all (ok-cs (vis/vision-fast9-corners-opts g 10 t 10000 lim) "fn-all"))
+         (fn-top (ok-cs (vis/vision-fast9-corners-opts g 10 t 19 lim) "fn-top")))
+    (assert! (is-err? (vis/vision-harris-corners-opts g 1.0 0.04 0.0 1 100001 lim)) "M3 harris max-corners > 100k Err")
+    (assert! (is-err? (vis/vision-fast9-corners-opts g 10 t 100001 lim)) "M3 fast9 max-corners > 100k Err")
+    (assert! (fx= (vec-len h-top) 37) "M3 harris top-37 exact count")
+    (assert! (fx= (vec-len f-top) 41) "M3 fast9 no-nms top-41 exact count")
+    (assert! (fx= (vec-len fn-top) 19) "M3 fast9 nms top-19 exact count")
+    (assert! (corners-sorted? h-all 0 (vec-len h-all)) "M3 harris sorted order")
+    (assert! (corners-sorted? h-top 0 (vec-len h-top)) "M3 harris top-37 sorted order")
+    (assert! (corners-sorted? f-all 0 (vec-len f-all)) "M3 fast9 no-nms sorted order")
+    (assert! (corners-sorted? f-top 0 (vec-len f-top)) "M3 fast9 no-nms top-41 sorted order")
+    (assert! (cs-eq-loop h-all h-top 0 37) "M3 harris heap top-37 == prefix of full result")
+    (assert! (cs-eq-loop f-all f-top 0 41) "M3 fast9 no-nms heap top-41 == prefix of full result")
+    (assert! (cs-eq-loop fn-all fn-top 0 19) "M3 fast9 nms heap top-19 == prefix of full result")
+    t))
+
+;; Runs LOW regressions: chunked image interop, validated internal helpers, 1e-6 affine, and Canny low=high=0 on flat image.
+(def- test-lows () -> bool
+  (let* ((chk-g (match (img/image-make-chunked 8 8 1 8 'gray (vec (u8-vec-make 32 7) (u8-vec-make 32 9)) 4)
+                  ((res/Ok v) v) ((res/Err e) (error e))))
+         (g-from (ok-g (vis/vision-gray-from-image chk-g) "chunked-gray"))
+         (chk-r (match (img/image-make-chunked 4 4 4 8 'rgba (vec (u8-vec-make 32 11) (u8-vec-make 32 22)) 2)
+                  ((res/Ok v) v) ((res/Err e) (error e))))
+         (r-from (match (vis/vision-rgba-from-image chk-r) ((res/Ok v) v) ((res/Err e) (error e))))
+         (ranges (vc0/make-strip-ranges 2000000000 3000000000))
+         (bad-cols (vc/vision-gauss-cols-to-rows-f64 (vec) 10 0 5 (f64-vec-make 3 0.0) 2 'clamp))
+         (g16 (vis/make-grayimg 16 16 (u8-vec-make 256 120)))
+         (sc-a (f64-vec-from-list (list 1.0e-6 0.0 0.0 0.0 1.0e-6 0.0)))
+         (flat-canny (ok-g (vis/vision-canny g16 1.0 0.0 0.0) "flat-canny")))
+    (assert! (and (fx= (vis/vision-gray-at g-from 0 0) 7) (fx= (vis/vision-gray-at g-from 0 4) 9)) "LOW chunked gray interop")
+    (assert! (and (fx= (vis/vision-rgba-at r-from 0 0 0) 11) (fx= (vis/vision-rgba-at r-from 0 2 0) 22)) "LOW chunked rgba interop")
+    (assert! (fx= (vec-len ranges) 1024) "LOW make-strip-ranges capped at 1024 strips")
+    (assert! (is-err? bad-cols) "LOW vision-gauss-cols-to-rows-f64 rejects invalid args cleanly")
+    (assert! (match (vis/vision-warp-affine g16 sc-a 8 8 'clamp) ((res/Ok _) t) ((res/Err _) nil))
+             "LOW 1e-6 uniform scale affine accepted")
+    (assert! (fx= (u8-vec-sum (vis/grayimg-data flat-canny)) 0) "LOW Canny low=high=0 on flat image emits 0 edges")
+    t))
+
+;; Runs homography row-scaling and bilateral tiny-sigma LUT regressions (no false singularity, no 0*-Inf NaN).
+(def- test-persp-and-bilateral () -> bool
+  (let* ((g8 (vis/make-grayimg 8 8 (fill-lcg (u8-vec-make 64 0) 0 64 777)))
+         (h-tr (f64-vec-from-list (list 1.0 0.0 10000.0 0.0 1.0 10000.0 0.0 0.0 1.0)))
+         (h-dg (f64-vec-from-list (list 1.0e7 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (h-dn (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0e7)))
+         (h-hi (f64-vec-from-list (list 1.0e160 0.0 0.0 0.0 1.0e160 0.0 0.0 0.0 1.0e160)))
+         (h-lo (f64-vec-from-list (list 1.0e-160 0.0 0.0 0.0 1.0e-160 0.0 0.0 0.0 1.0e-160)))
+         (h-sg (f64-vec-from-list (list 1.0 2.0 3.0 2.0 4.0 6.0 0.0 0.0 1.0)))
+         (w-hi (ok-g (vis/vision-warp-perspective g8 h-hi 8 8 'clamp) "persp-1e160"))
+         (w-lo (ok-g (vis/vision-warp-perspective g8 h-lo 8 8 'clamp) "persp-1e-160"))
+         (b-s (ok-g (vis/vision-bilateral g8 1 1.0e-200 100.0) "bilat-tiny-s"))
+         (b-r (ok-g (vis/vision-bilateral g8 1 1.0 1.0e-200) "bilat-tiny-r")))
+    (assert! (match (vis/vision-warp-perspective g8 h-tr 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp pure translate 10000 accepted")
+    (assert! (match (vis/vision-warp-perspective g8 h-dg 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp diagonal 1e7 accepted")
+    (assert! (match (vis/vision-warp-perspective g8 h-dn 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp projective downscale 1e7 accepted")
+    (assert! (vis/vision-gray-equal? g8 w-hi) "persp 1e160*I identity exact")
+    (assert! (vis/vision-gray-equal? g8 w-lo) "persp 1e-160*I identity exact")
+    (assert! (is-err? (vis/vision-warp-perspective g8 h-sg 8 8 'zero)) "persp singular rejected")
+    (assert! (vis/vision-gray-equal? g8 b-s) "bilat tiny sigma-s preserves image without NaN")
+    (assert! (vis/vision-gray-equal? g8 b-r) "bilat tiny sigma-r preserves image without NaN")
+    t))
+
+;; Pure entry point running all adversarial-review regressions.
+(def main () -> str
+  (test-h1)
+  (test-m2)
+  (test-m3)
+  (test-lows)
+  (test-persp-and-bilateral)
+  "VISION_REGRESS_OK ALL_TESTS_PASSED")

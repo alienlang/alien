@@ -1,0 +1,333 @@
+;;; Independent graph analytics oracles and bit-exact output digest. No I/O capability is required.
+(import result :as r)
+(import crypto :as crypto)
+(import graph_comm :as g)
+(import graph_cent :as c)
+(import graph_spectral :as s)
+
+;; Turns an unexpected library error into a failing test process.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Rejects NaNs as well as discrepancies above the absolute tolerance.
+(def- close ((name str) (a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (if (and (f64< (f64- 0.0 tol) d) (f64< d tol)) t
+      (error (cat name ": actual=" (str a) " expected=" (str b))))))
+
+;; Enforces a topology or bit-exact invariant.
+(def- check ((p bool) (desc str)) -> bool (if p t (error desc)))
+
+;; Constructs a named fixture from its explicit edge columns.
+(def- fixture ((n i64) (a (list i64)) (b (list i64)) (both bool)) -> g/AnalyticsGraph
+  (ok (g/graph-build n (i32-vec-from-list a) (i32-vec-from-list b) (f64-vec-make 0 0.0) both (g/graph-default-limits))))
+
+;; Computes the probability and raw equation errors for one known stationary distribution.
+(def- check-rank ((a f64-vec) (b f64-vec) (i i64) (mass f64) (e f64)) -> f64
+  (if (fx= i (len a)) (if (close "PageRank mass" mass 1.0 1e-13) e 0.0)
+    (let* ((x (f64-vec-ref a i)) (d (f64- x (f64-vec-ref b i))) (abs (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (close "PageRank lane" x (f64-vec-ref b i) 1e-12)
+        (check-rank a b (fx+ i 1) (f64+ mass x) (if (f64< e abs) abs e)) 0.0))))
+
+;; Compares logical score vectors without float-to-string rounding.
+(def- exact ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (and (fx= (len a) (len b))
+       (or (fx= i (len a))
+           (and (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (exact a b (fx+ i 1))))))
+
+;; Includes the raw IEEE bits of every lane in the deterministic transcript.
+(def- append-f64 ((a f64-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (len a)) out (append-f64 a (fx+ i 1) (strbuf-push-f64! out (f64-vec-ref a i)))))
+
+;; Packs partition and core IDs into the same transcript.
+(def- append-i32 ((a i32-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (len a)) out (append-i32 a (fx+ i 1) (strbuf-push-i64! out (i32-vec-ref a i)))))
+
+;; Validates every reported probability and includes its residual and error in the transcript.
+(def- rank-record ((r c/Ranking) (ref f64-vec) (out !strbuf)) -> !strbuf
+  (let* ((p (c/ranking-scores r)) (e (check-rank p ref 0 0.0 0.0)) (res (c/ranking-residual r)))
+    (if (close "PageRank residual" res 0.0 1e-12)
+      (append-f64 p 0 (strbuf-push-f64! (strbuf-push-f64! out e) res)) out)))
+
+;; Exercises teleportation and dangling-mass equations on four analytic graphs and a PPR case.
+(def- rankings ((out !strbuf)) -> !strbuf
+  (let* ((cycle (fixture 5 '(0 1 2 3 4) '(1 2 3 4 0) nil)) (star (fixture 5 '(0 0 0 0) '(1 2 3 4) nil))
+         (chain (fixture 3 '(0 1) '(1 2) nil)) (split (fixture 3 '(0 1) '(1 0) nil)) (empty (fixture 3 nil nil nil))
+         (d 0.85) (tol 1e-14) (a (f64/ 1.0 (f64+ 5.0 d))) (b (f64/ (f64- 1.0 a) 4.0))
+         (c0 (f64/ 1.0 (f64+ 3.0 (f64+ (f64* 2.0 d) (f64* d d))))) (c1 (f64* c0 (f64+ 1.0 d)))
+         (c2 (f64+ c0 (f64* d c1))) (p (f64/ (f64- 1.0 d) (f64- 3.0 d))) (q (f64* 0.5 (f64- 1.0 p)))
+         ((out !strbuf) (rank-record (ok (c/graph-pagerank cycle d tol 1000)) (f64-vec-make 5 0.2) out))
+         ((out !strbuf) (rank-record (ok (c/graph-pagerank star d tol 1000)) (f64-vec-from-list (list a b b b b)) out))
+         ((out !strbuf) (rank-record (ok (c/graph-pagerank chain d tol 1000)) (f64-vec-from-list (list c0 c1 c2)) out))
+         ((out !strbuf) (rank-record (ok (c/graph-pagerank split d tol 1000)) (f64-vec-from-list (list q q p)) out))
+         ((out !strbuf) (rank-record (ok (c/graph-ppr empty (f64-vec-from-list '(1.0 2.0 3.0)) d tol 1000))
+                           (f64-vec-from-list (list (f64/ 1.0 6.0) (f64/ 1.0 3.0) 0.5)) out))
+         (hits (ok (c/graph-hits star tol 1000))) (ha (c/hits-authorities hits)) (hh (c/hits-hubs hits)))
+    (if (and (exact hh (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0)) 0)
+             (exact ha (f64-vec-from-list '(0.0 0.5 0.5 0.5 0.5)) 0)
+             (close "HITS residual" (c/hits-residual hits) 0.0 1e-12))
+      (append-f64 ha 0 (append-f64 hh 0 out)) (error "HITS analytic star"))))
+
+;; Dense, bounded oracle adjacency independent of the library's row ordering.
+(def- dense-rows ((a g/AnalyticsGraph) (n i64) (u i64) (p i64) (out !i32-vec)) -> i32-vec
+  (let ((off (g/graph-offsets a)))
+    (cond
+      ((fx= u n) out)
+      ((fx= p (i32-vec-ref off (fx+ u 1))) (dense-rows a n (fx+ u 1) p out))
+      (t
+       (let* ((v (i32-vec-ref (g/graph-neighbors a) p))
+              (w (g/graph-weights a))
+              (x
+                (cond
+                  ((fx= (len w) 0) 1)
+                  ((f64= (f64-vec-ref w p) 1.0) 1)
+                  ((f64= (f64-vec-ref w p) 2.0) 2)
+                  (t 3))))
+         (dense-rows a n u (fx+ p 1) (put out (fx+ (fx* u n) v) x)))))))
+
+;; A new shorter path clears old counts for this target's row, then records its internal vertices.
+(def- record-path ((a !i32-vec) (n i64) (s i64) (v i64) (mask i64) (x i64) (reset bool)) -> !i32-vec
+  (if (fx= x n) a
+    (let* ((p (fx+ (fx* n (fx+ v 2)) x)) (before (if reset 0 (i32-vec-ref a p)))
+           (through (and (not (fx= x s)) (not (fx= x v)) (fx> (fxand mask (fxshl 1 x)) 0))))
+      (record-path (put a p (if through (fx+ before 1) before)) n s v mask (fx+ x 1) reset))))
+
+;; Recursively enumerates vertex-simple paths with no dependence on BFS, Dijkstra, or Brandes.
+(def- explore ((adj i32-vec) (n i64) (s i64) (u i64) (v i64) (d i64) (mask i64) (a !i32-vec)) -> !i32-vec
+  (if (fx= v n) a
+    (let* ((w (i32-vec-ref adj (fx+ (fx* u n) v))) (bit (fxshl 1 v)))
+      (if (or (fx= w 0) (fx> (fxand mask bit) 0)) (explore adj n s u (fx+ v 1) d mask a)
+        (explore adj n s u (fx+ v 1) d mask (visit adj n s v (fx+ d w) (fxor mask bit) a))))))
+
+;; Stores exact integer distances and explicit path multiplicities for each target.
+(def- visit ((adj i32-vec) (n i64) (s i64) (u i64) (d i64) (mask i64) (a !i32-vec)) -> !i32-vec
+  (let* ((cnt (i32-vec-ref a (fx+ n u))) (before (i32-vec-ref a u)) (take (or (fx= cnt 0) (fx< d before))))
+    (if (and (not take) (fx> d before)) a
+      (explore adj n s u 0 d mask
+        (record-path (put (put a u d) (fx+ n u) (if take 1 (fx+ cnt 1))) n s u mask 0 take)))))
+
+;; Reduces direct path fractions for one possible interior vertex and source.
+(def- oracle-lane ((a i32-vec) (n i64) (u i64) (v i64) (sum f64)) -> f64
+  (if (fx= v n) sum
+    (let* ((cnt (i32-vec-ref a (fx+ n v))) (through (i32-vec-ref a (fx+ (fx* n (fx+ v 2)) u)))
+           (x (if (fx= cnt 0) 0.0 (f64/ (f64 through) (f64 cnt)))))
+      (oracle-lane a n u (fx+ v 1) (f64+ sum x)))))
+
+;; Adds oracle contributions per source, normalizing undirected pairs at the end.
+(def- oracle-add ((a i32-vec) (n i64) (u i64) (out !f64-vec)) -> !f64-vec
+  (if (fx= u n) out
+    (oracle-add a n (fx+ u 1) (put out u (f64+ (f64-vec-ref out u) (oracle-lane a n u 0 0.0))))))
+
+;; Enumerates all source paths and reduces them in source order.
+(def- all-paths ((adj i32-vec) (n i64) (s i64) (out !f64-vec)) -> f64-vec
+  (if (fx= s n) out
+    (let ((a (visit adj n s s 0 (fxshl 1 s) (i32-vec-make (fx* n (fx+ n 2)) 0))))
+      (all-paths adj n (fx+ s 1) (oracle-add a n 0 out)))))
+
+;; Checks every centrality score against direct path enumeration.
+(def- lanes-close ((a f64-vec) (b f64-vec) (scale f64) (i i64)) -> bool
+  (or (fx= i (len a))
+      (and (close "Brandes brute force" (f64-vec-ref a i) (f64* scale (f64-vec-ref b i)) 1e-12)
+           (lanes-close a b scale (fx+ i 1)))))
+
+;; Tests BFS or Dijkstra and the exact deterministic source scheduling contract.
+(def- brandes-case ((graph g/AnalyticsGraph) (weighted bool) (out !strbuf)) -> !strbuf
+  (let* ((n (fx- (len (g/graph-offsets graph)) 1))
+         (adj (dense-rows graph n 0 0 (i32-vec-make (fx* n n) 0)))
+         (expected (all-paths adj n 0 (f64-vec-make n 0.0)))
+         (a (ok (c/graph-betweenness graph weighted 1))) (b (ok (c/graph-betweenness graph weighted 8)))
+         (x (ok (c/graph-closeness graph weighted 1))) (y (ok (c/graph-closeness graph weighted 8))))
+    (if (and (lanes-close a expected (if (g/graph-undirected? graph) 0.5 1.0) 0)
+             (check (and (exact a b 0) (exact (c/closeness-classic x) (c/closeness-classic y) 0)
+                         (exact (c/closeness-harmonic x) (c/closeness-harmonic y) 0)) "parallel centrality differs"))
+      (append-f64 a 0 (append-f64 (c/closeness-classic x) 0 (append-f64 (c/closeness-harmonic x) 0 out))) out)))
+
+;; A fixed generator varies density, reachability, ties and settlement order over reproducible graphs.
+(def- rng ((s i64)) -> i64 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; Enumerates a seeded random graph, optionally using weights in {1,2,3}.
+(def- random-edges ((n i64) (u i64) (v i64) (state i64) (both bool) (weighted bool)
+                    (src (list i64)) (dst (list i64)) (w (list f64))) -> g/AnalyticsGraph
+  (cond ((fx= u n) (ok (g/graph-build n (i32-vec-from-list (reverse src)) (i32-vec-from-list (reverse dst))
+                          (f64-vec-from-list (reverse w)) both (g/graph-default-limits))))
+        ((fx= v n) (random-edges n (fx+ u 1) (if both (fx+ u 2) 0) state both weighted src dst w))
+        (t (let* ((s1 (rng state)) (take (and (not (fx= u v)) (fx< (fxmod (fxshr s1 11) 10) 4))))
+             (random-edges n u (fx+ v 1) s1 both weighted (if take (cons u src) src) (if take (cons v dst) dst)
+               (if (and take weighted) (cons (f64 (fx+ 1 (fxmod (fxshr s1 21) 3))) w) w))))))
+
+;; Covers twenty seeds in each of the directed and undirected weighted and unweighted modes.
+(def- random-oracles ((i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i 80) out
+    (let* ((seed (fx+ 17 (fx/ i 4))) (n (fx+ 4 (fxmod seed 6))) (both (fx> (fxand i 1) 0))
+           (weighted (fx> (fxand i 2) 0)) (a (random-edges n 0 (if both 1 0) seed both weighted nil nil nil)))
+      (random-oracles (fx+ i 1) (brandes-case a weighted out)))))
+
+;; Traces the adjacency cube directly to count unweighted triangles.
+(def- cube ((a i32-vec) (n i64) (u i64) (v i64) (w i64) (s i64)) -> i64
+  (cond ((fx= u n) (fx/ s 6))
+        ((fx= v n) (cube a n (fx+ u 1) 0 0 s))
+        ((fx= w n) (cube a n u (fx+ v 1) 0 s))
+        (t (let ((hit (and (fx> (i32-vec-ref a (fx+ (fx* u n) v)) 0) (fx> (i32-vec-ref a (fx+ (fx* v n) w)) 0)
+                           (fx> (i32-vec-ref a (fx+ (fx* w n) u)) 0))))
+             (cube a n u v (fx+ w 1) (if hit (fx+ 1 s) s))))))
+
+;; Counts neighbors active at a threshold in the independent dense k-core peeling oracle.
+(def- active-degree ((a i32-vec) (n i64) (mask i64) (u i64) (v i64) (d i64)) -> i64
+  (if (fx= v n) d
+    (let ((hit (and (fx> (fxand mask (fxshl 1 v)) 0) (fx> (i32-vec-ref a (fx+ (fx* n u) v)) 0))))
+      (active-degree a n mask u (fx+ v 1) (if hit (fx+ d 1) d)))))
+
+;; Repeatedly removes under-degree nodes until a chosen k-core stabilizes.
+(def- dense-peel ((a i32-vec) (n i64) (k i64) (u i64) (mask i64) (start i64)) -> i64
+  (if (fx= u n) (if (fx= mask start) mask (dense-peel a n k 0 mask mask))
+    (let* ((bit (fxshl 1 u)) (drop (and (fx> (fxand mask bit) 0) (fx< (active-degree a n mask u 0 0) k))))
+      (dense-peel a n k (fx+ u 1) (if drop (fxxor mask bit) mask) start))))
+
+;; Each reported core is checked against membership at every possible threshold.
+(def- core-checks ((a i32-vec) (core i32-vec) (n i64) (k i64) (u i64) (mask i64)) -> bool
+  (cond ((fx= k n) t)
+        ((fx= u n) (let ((all (fx- (fxshl 1 n) 1))) (core-checks a core n (fx+ k 1) 0 (dense-peel a n (fx+ k 1) 0 all all))))
+        (t (and (check (eq (fx>= (i32-vec-ref core u) k) (fx> (fxand mask (fxshl 1 u)) 0))
+                  (cat "incorrect core number n=" (str n) " k=" (str k) " u=" (str u) " expected-mask=" (str mask)
+                    " reported=" (str (i32-vec-ref core u))))
+                (core-checks a core n k (fx+ u 1) mask)))))
+
+;; Checks exact triangle and k-core outputs against independent dense references.
+(def- structure ((a g/AnalyticsGraph) (out !strbuf)) -> !strbuf
+  (let* ((n (fx- (len (g/graph-offsets a)) 1)) (adj (dense-rows a n 0 0 (i32-vec-make (fx* n n) 0)))
+         (tri (ok (g/graph-triangles a))) (core (ok (g/graph-kcore a))) (cl (ok (g/graph-clustering a))))
+    (if (and (check (= (g/triangles-total tri) (cube adj n 0 0 0 0)) "incorrect triangle count")
+             (core-checks adj core n 0 0 (fx- (fxshl 1 n) 1)))
+      (append-i32 core 0 (strbuf-push-i64! (append-f64 (g/clustering-local cl) 0 out) (g/triangles-total tri))) out)))
+
+;; An additional modularity oracle uses the pairwise definition on the dense adjacency.
+(def- q-dense ((adj i32-vec) (p i32-vec) (n i64) (u i64) (v i64) (all i64) (acc f64)) -> f64
+  (cond ((fx= u n) (f64/ acc (f64 all)))
+        ((fx= v n) (q-dense adj p n (fx+ u 1) 0 all acc))
+        ((not (fx= (i32-vec-ref p u) (i32-vec-ref p v))) (q-dense adj p n u (fx+ v 1) all acc))
+        (t (let* ((mask (fx- (fxshl 1 n) 1)) (du (active-degree adj n mask u 0 0)) (dv (active-degree adj n mask v 0 0))
+                  (w (i32-vec-ref adj (fx+ (fx* u n) v))))
+             (q-dense adj p n u (fx+ v 1) all (f64+ acc (f64- (f64 w) (f64/ (f64 (fx* du dv)) (f64 all)))))))))
+
+;; Enumerates label pairs to compare partitions independently of label numbering.
+(def- same-partition ((a i32-vec) (b i32-vec) (u i64) (v i64)) -> bool
+  (cond ((fx= u (len a)) t)
+        ((fx= v (len a)) (same-partition a b (fx+ u 1) (fx+ u 1)))
+        (t (and (eq (fx= (i32-vec-ref a u) (i32-vec-ref a v)) (fx= (i32-vec-ref b u) (i32-vec-ref b v)))
+                (same-partition a b u (fx+ v 1))))))
+
+;; Two K4 cliques with a single bridge give exact modularity and a closed-form eigenvalue.
+(def- barbell () -> g/AnalyticsGraph
+  (fixture 8 '(0 0 0 1 1 2 3 4 4 4 5 5 6) '(1 2 3 2 3 3 4 5 6 7 6 7 7) t))
+
+;; Tests a nontrivial quotient, Cheeger cut, an exact zero eigenvalue and k-way embedding.
+(def- communities ((out !strbuf)) -> !strbuf
+  (let* ((a (barbell)) (adj (dense-rows a 8 0 0 (i32-vec-make 64 0)))
+         (expected (i32-vec-from-list '(0 0 0 0 1 1 1 1)))
+         (part (ok (g/graph-louvain a 32 100 t))) (p (g/community-labels part))
+         (eig (ok (s/graph-fiedler a 1e-13 2000))) (cut (ok (s/graph-sweep-cut a 1e-13 2000)))
+         (sc (ok (s/graph-spectral-cluster a 2 1e-13 2000 77)))
+         (h (s/cut-conductance cut)) (lam (s/fiedler-value eig)) (q (g/community-modularity part))
+         (dis (fixture 5 '(0 2 3) '(1 3 4) t)) (zero (ok (s/graph-fiedler dis 1e-13 2000)))
+         (k33 (fixture 6 '(0 0 0 1 1 1 2 2 2) '(3 4 5 3 4 5 3 4 5) t)) (bi (ok (s/graph-sweep-cut k33 1e-13 2000))))
+    (if (and (check (same-partition p expected 0 0) "Louvain barbell partition")
+             (check (same-partition (s/cut-labels cut) expected 0 0) "Cheeger barbell partition")
+             (check (same-partition (s/spectral-labels sc) expected 0 0) "spectral barbell partition")
+             (close "Newman-Girvan pairwise formula" q (q-dense adj p 8 0 0 26 0.0) 1e-13)
+             (close "barbell conductance" h (f64/ 1.0 13.0) 1e-15)
+             (close "barbell eigenvalue" lam (f64- 1.0 (f64/ (f64+ 5.0 (f64sqrt 265.0)) 24.0)) 1e-13)
+             (check (and (f64< (f64* 0.5 lam) h) (f64< h (f64sqrt (f64* 2.0 lam)))) "barbell Cheeger bounds")
+             (check (f64= (s/fiedler-value zero) 0.0) "exact disconnected zero mode")
+             (close "complete bipartite Fiedler eigenvalue" (s/cut-eigenvalue bi) 1.0 1e-13))
+      (append-f64 (s/fiedler-vector eig) 0
+        (append-i32 (s/spectral-labels sc) 0 (append-i32 p 0 (strbuf-push-f64! (strbuf-push-f64! out q) h)))) out)))
+
+;; Zachary's 34-vertex unweighted karate club topology and observed two-way split (1977).
+;; The vertex IDs and data are the public NetworkX karate_club_graph convention.
+(def- karate () -> g/AnalyticsGraph
+  (fixture 34
+    '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 3 3 3 4 4 5 5 5 6 8 8 8 9 13 14 14 15 15 18 18 19 20 20 22 22 23 23 23 23 23 24 24 24 25 26 26 27 28 28 29 29 30 30 31 31 32)
+    '(1 2 3 4 5 6 7 8 10 11 12 13 17 19 21 31 2 3 7 13 17 19 21 30 3 7 8 9 13 27 28 32 7 12 13 6 10 6 10 16 16 30 32 33 33 33 32 33 32 33 32 33 33 32 33 32 33 25 27 29 32 33 25 27 31 31 29 33 33 31 33 32 33 32 33 32 33 33) t))
+
+;; Enumerates six-edge caves or samples an assortative three-block graph with known labels.
+(def- planted-edges ((n i64) (block i64) (caves bool) (i i64) (j i64) (state i64)
+                     (a (list i64)) (b (list i64))) -> g/AnalyticsGraph
+  (cond ((fx= i n) (fixture n (reverse a) (reverse b) t))
+        ((fx= j n) (planted-edges n block caves (fx+ i 1) (fx+ i 2) state a b))
+        (t (let* ((same (fx= (fx/ i block) (fx/ j block))) (s (rng state)) (roll (fxmod (fxshr s 10) 1000))
+                  (use (if caves same (fx< roll (if same 790 7)))))
+             (planted-edges n block caves i (fx+ j 1) s (if use (cons i a) a) (if use (cons j b) b))))))
+
+;; Produces block membership without consulting the discovered partition.
+(def- planted-labels ((n i64) (block i64) (i i64) (a !i32-vec)) -> i32-vec
+  (if (fx= i n) a (planted-labels n block (fx+ i 1) (put a i (fx/ i block)))))
+
+;; Computes adjusted Rand from the exact counts of agreeing vertex pairs.
+(def- rand-pairs ((a i32-vec) (b i32-vec) (i i64) (j i64) (x i64) (y i64) (z i64)) -> f64
+  (cond ((fx= i (len a))
+         (let* ((expected (f64/ (f64 (fx* x y)) (f64 (fx/ (fx* (len a) (fx- (len a) 1)) 2))))
+                (den (f64- (f64* 0.5 (f64 (fx+ x y))) expected)))
+           (if (f64= den 0.0) 1.0 (f64/ (f64- (f64 z) expected) den))))
+        ((fx= j (len a)) (rand-pairs a b (fx+ i 1) (fx+ i 2) x y z))
+        (t (let ((p (fx= (i32-vec-ref a i) (i32-vec-ref a j))) (q (fx= (i32-vec-ref b i) (i32-vec-ref b j))))
+             (rand-pairs a b i (fx+ j 1) (if p (fx+ x 1) x) (if q (fx+ y 1) y) (if (and p q) (fx+ z 1) z))))))
+
+;; Recomputes the score of both methods and returns their ARIs against planted or observational labels.
+(def- quality ((graph g/AnalyticsGraph) (labels i32-vec) (k i64)) -> (values f64 f64 f64)
+  (let* ((p (ok (g/graph-louvain graph 32 100 t))) (lp (g/community-labels p))
+         (sc (ok (s/graph-spectral-cluster graph k 1e-10 12000 77))) (sp (s/spectral-labels sc))
+         (q (g/community-modularity p)))
+    (if (close "Louvain original graph modularity" q (ok (g/graph-modularity graph lp)) 1e-13)
+      (values (rand-pairs labels lp 0 1 0 0 0) (rand-pairs labels sp 0 1 0 0 0) q)
+      (values -1.0 -1.0 -1.0))))
+
+;; Checks the two centrality definitions and an equal-distance radix-queue tie by hand.
+(def- closeness-oracle () -> bool
+  (let* ((graph (ok (g/graph-build 3 (i32-vec-from-list '(0 1 0)) (i32-vec-from-list '(1 2 2))
+                     (f64-vec-from-list '(2.0 3.0 5.0)) nil (g/graph-default-limits))))
+         (cl (ok (c/graph-closeness graph t 8))) (plain (c/closeness-classic cl))
+         (harm (c/closeness-harmonic cl)) (bet (ok (c/graph-betweenness graph t 8)))
+         (split (ok (s/graph-sweep-cut (fixture 3 '(0) '(2) t) 1e-12 100))))
+    (and (close "weighted Brandes equal-distance tie" (f64-vec-ref bet 1) 0.5 1e-14)
+         (close "weighted classic score" (f64-vec-ref plain 0) (f64/ 2.0 7.0) 1e-14)
+         (close "weighted harmonic score" (f64-vec-ref harm 0) 0.7 1e-14)
+         (close "reachable-fraction scaling" (f64-vec-ref plain 1) (f64/ 1.0 6.0) 1e-14)
+         (close "isolated source" (f64-vec-ref harm 2) 0.0 1e-14)
+         (check (and (f64= (s/cut-conductance split) 0.0) (f64= (s/cut-eigenvalue split) 0.0)) "isolate cut"))))
+
+;; Verifies planted partitions, and reports rather than presumes Karate's observational ARI.
+(def main-quality () -> str
+  (bind ((cl f64) (cs f64) (cq f64))
+    (quality (planted-edges 12 4 t 0 1 912 nil nil) (planted-labels 12 4 0 (i32-vec-make 12 0)) 3)
+    (bind ((bl f64) (bs f64) (bq f64))
+      (quality (planted-edges 36 12 nil 0 1 912 nil nil) (planted-labels 36 12 0 (i32-vec-make 36 0)) 3)
+      (bind ((kl f64) (ks f64) (kq f64)) (quality (karate) (i32-vec-from-list '(0 0 0 0 0 0 0 0 0 1 0 0 0 0 1 1 0 0 1 0 1 0 1 1 1 1 1 1 1 1 1 1 1 1)) 2)
+        (if (and (closeness-oracle)
+                 (check (and (f64< 0.95 cl) (f64< 0.95 cs) (f64< 0.95 bl) (f64< 0.95 bs)) "planted ARI below 0.95")
+                 (close "caveman modularity" cq (f64/ 2.0 3.0) 1e-13)
+                 (check (and (f64< 0.4 kq) (f64< 0.4 bq) (f64< 0.5 ks)) "unexpected community quality"))
+          (cat "GRAPH_QUALITY_OK caveman-ARI=" (str cl) "/" (str cs) " SBM-ARI=" (str bl) "/" (str bs)
+               " Karate-ARI=" (str kl) "/" (str ks) " Karate-Q=" (str kq))
+          (error "graph quality oracle failed"))))))
+
+;; Formats a fixed-width SHA-256 digest without external commands or truncated floats.
+(def- hex ((digest str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len digest)) (strbuf-to-str out)
+    (let ((c (byte digest i)) (chars "0123456789abcdef"))
+      (hex digest (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte chars (fxshr c 4))) (byte chars (fxand c 15)))))))
+
+;; Runs analytical and exhaustive-small-graph checks, returning the exact native transcript hash.
+(def main () -> str
+  (let* ((path (fixture 5 '(0 1 2 3) '(1 2 3 4) t)) (cycle (fixture 5 '(0 1 2 3 4) '(1 2 3 4 0) t))
+         (star (fixture 5 '(0 0 0 0) '(1 2 3 4) t)) (grid (fixture 9 '(0 0 1 1 2 3 3 4 4 5 6 7) '(1 3 2 4 5 4 6 5 7 8 7 8) t))
+         (k5 (fixture 5 '(0 0 0 0 1 1 1 2 2 3) '(1 2 3 4 2 3 4 3 4 4) t))
+         (bip (fixture 6 '(0 0 0 1 1 1 2 2 2) '(3 4 5 3 4 5 3 4 5) t))
+         (shells (fixture 8 '(0 0 0 1 1 2 3 4 4 5 6) '(1 2 3 2 3 3 4 5 6 6 7) t))
+         ((out !strbuf) (rankings (strbuf-new 32768)))
+         ((out !strbuf) (brandes-case path nil out)) ((out !strbuf) (brandes-case cycle nil out))
+         ((out !strbuf) (brandes-case star nil out)) ((out !strbuf) (brandes-case grid nil out))
+         ((out !strbuf) (brandes-case (barbell) nil out)) ((out !strbuf) (random-oracles 0 out))
+         ((out !strbuf) (structure k5 out)) ((out !strbuf) (structure bip out)) ((out !strbuf) (structure shells out))
+         ((out !strbuf) (structure (barbell) out)) ((out !strbuf) (communities out))
+         (sha (hex (crypto/sha256 (strbuf-to-str out)) 0 (strbuf-new 64))))
+    (cat "GRAPH_ANALYTICS_OK sha256=" sha)))

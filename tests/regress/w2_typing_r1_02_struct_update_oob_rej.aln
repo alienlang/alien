@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,noa64
+(struct Row (n i64) (label str))
+(def (id a) ((x a)) -> a x)
+(def take-row ((r Row)) -> i64 (row-n r))
+(def main () (take-row (id (put (make-row 42 "a") 3 "b"))))

@@ -1,0 +1,904 @@
+;;; lib/ml/recsys_layers.aln -- Generic pure-Alien RecSys and deep-learning building blocks
+;;;
+;;; 100% pure (--caps none). Provides differentiable LayerNorm, RMSNorm, SwiGLU,
+;;; SwishLN, second-order FactorizationMachine, multi-layer LowRankCross (DCNv2),
+;;; LinearCompression, and a deterministic ReverseBackwardBucketPlanner for
+;;; gradient all-reduce communication bucketing.
+
+(module ml.recsys_layers
+  (import ml.num :as num)
+  (import ml.philox :as ph)
+  (import ml.shape :as sh)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.nn :as nn)
+  (export NormCfg make-normcfg normcfg-p
+          normcfg-dim normcfg-eps normcfg-affine-p normcfg-bias-p norm-cfg
+          init-layer-norm layer-norm-fwd init-rms-norm rms-norm-fwd
+          SwiGluCfg make-swiglucfg swiglucfg-p
+          swiglucfg-in-dim swiglucfg-hidden-dim swiglucfg-out-dim swiglucfg-bias-p swiglu-cfg
+          init-swiglu-block swiglu-block-fwd
+          SwishLnCfg make-swishlncfg swishlncfg-p
+          swishlncfg-in-dim swishlncfg-out-dim swishlncfg-eps swishlncfg-bias-p swish-ln-cfg
+          init-swish-ln swish-ln-fwd
+          FmCfg make-fmcfg fmcfg-p
+          fmcfg-num-fields fmcfg-emb-dim fmcfg-reduce-sum-p fm-cfg
+          fm-order2-vec-fwd fm-order2-fwd
+          LowRankCrossCfg make-lowrankcrosscfg lowrankcrosscfg-p
+          lowrankcrosscfg-in-dim lowrankcrosscfg-rank lowrankcrosscfg-num-layers
+          lowrankcrosscfg-use-layernorm-p lowrankcrosscfg-eps low-rank-cross-cfg
+          init-low-rank-cross validate-low-rank-cross-layer low-rank-cross-layer-fwd low-rank-cross-stack-fwd
+          LinearCompressionCfg make-linearcompressioncfg linearcompressioncfg-p
+          linearcompressioncfg-in-dim linearcompressioncfg-out-dim
+          linearcompressioncfg-num-heads linearcompressioncfg-use-layernorm-p
+          linearcompressioncfg-eps linearcompressioncfg-bias-p linear-compression-cfg
+          init-linear-compression linear-compression-fwd
+          GradParamSpec make-gradparamspec gradparamspec-p
+          gradparamspec-name gradparamspec-numel gradparamspec-elem-bytes gradparamspec-group
+          grad-param-spec
+          GradBucketEntry make-gradbucketentry gradbucketentry-p
+          gradbucketentry-name gradbucketentry-numel gradbucketentry-raw-bytes
+          gradbucketentry-aligned-bytes gradbucketentry-offset-bytes gradbucketentry-bwd-index
+          GradBucket make-gradbucket gradbucket-p
+          gradbucket-bucket-id gradbucket-group gradbucket-cap-bytes gradbucket-entries
+          gradbucket-total-numel gradbucket-total-bytes
+          gradbucket-first-bwd-index gradbucket-last-bwd-index
+          BucketPlan make-bucketplan bucketplan-p
+          bucketplan-buckets bucketplan-total-bytes bucketplan-total-params
+          bucketplan-first-bucket-cap-bytes bucketplan-bucket-cap-bytes bucketplan-align-bytes
+          plan-reverse-backward-buckets verify-bucket-plan bucket-plan-utilization)
+
+  ;; Configuration for LayerNorm or RMSNorm over the last tensor axis.
+  (struct NormCfg
+    (dim i64)
+    (eps f64)
+    (affine-p bool)
+    (bias-p bool))
+
+  ;; Configuration for a SwiGLU gated feed-forward block.
+  (struct SwiGluCfg
+    (in-dim i64)
+    (hidden-dim i64)
+    (out-dim i64)
+    (bias-p bool))
+
+  ;; Configuration for a Linear -> LayerNorm -> SiLU (SwishLN) dense block.
+  (struct SwishLnCfg
+    (in-dim i64)
+    (out-dim i64)
+    (eps f64)
+    (bias-p bool))
+
+  ;; Configuration for an O(F * D) second-order Factorization Machine interaction layer.
+  (struct FmCfg
+    (num-fields i64)
+    (emb-dim i64)
+    (reduce-sum-p bool))
+
+  ;; Configuration for a multi-layer Low-Rank Cross Network (DCNv2).
+  (struct LowRankCrossCfg
+    (in-dim i64)
+    (rank i64)
+    (num-layers i64)
+    (use-layernorm-p bool)
+    (eps f64))
+
+  ;; Configuration for a LinearCompression projection with optional LayerNorm and head reshape.
+  (struct LinearCompressionCfg
+    (in-dim i64)
+    (out-dim i64)
+    (num-heads i64)
+    (use-layernorm-p bool)
+    (eps f64)
+    (bias-p bool))
+
+  ;; Forward-order gradient parameter descriptor for reverse-backward communication bucketing.
+  (struct GradParamSpec
+    (name str)
+    (numel i64)
+    (elem-bytes i64)
+    (group str))
+
+  ;; One aligned parameter placement inside a communication gradient bucket.
+  (struct GradBucketEntry
+    (name str)
+    (numel i64)
+    (raw-bytes i64)
+    (aligned-bytes i64)
+    (offset-bytes i64)
+    (bwd-index i64))
+
+  ;; One contiguous all-reduce gradient bucket belonging to a single compatibility group.
+  (struct GradBucket
+    (bucket-id i64)
+    (group str)
+    (cap-bytes i64)
+    (entries (list GradBucketEntry))
+    (total-numel i64)
+    (total-bytes i64)
+    (first-bwd-index i64)
+    (last-bwd-index i64))
+
+  ;; Complete deterministic reverse-backward gradient bucketing schedule.
+  (struct BucketPlan
+    (buckets (list GradBucket))
+    (total-bytes i64)
+    (total-params i64)
+    (first-bucket-cap-bytes i64)
+    (bucket-cap-bytes i64)
+    (align-bytes i64))
+
+  ;; Internal mutable-style open bucket accumulator keyed by group during planning.
+  (struct OpenBucket
+    (group str)
+    (cap-bytes i64)
+    (entries-rev (list GradBucketEntry))
+    (total-numel i64)
+    (total-bytes i64)
+    (first-bwd-index i64)
+    (last-bwd-index i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal validation and tensor helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when eps is finite and strictly positive.
+  (def- valid-eps-p ((eps f64)) -> bool
+    (and (num/f64-finite-p eps) (f64> eps 0.0)))
+
+  ;; True when dt is a supported floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Returns the last element of a non-empty list of i64.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Returns element idx of xs.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Looks up a required parameter tensor by key or raises a descriptive error.
+  (def- param-get ((where str) (params (map str ten/Tensor)) (k str)) -> ten/Tensor
+    (let ((v (map-get-or params k nil)))
+      (if (null v) (error (cat where ": missing parameter " k)) v)))
+
+  ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
+  (def- fan-in-std ((in-dim i64)) -> f64
+    (if (fx<= in-dim 0)
+      (error "recsys_layers: fan-in-std requires positive in-dim")
+      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+
+  ;; Casts parameter p to match target dtype dt when dtypes differ.
+  (def- cast-like ((p ten/Tensor) (dt sym)) -> ten/Tensor
+    (if (eq (ten/tensor-dtype p) dt) p (ops/t-cast p dt)))
+
+  ;; Validates that parameter tensor p has exact shape want, then casts to dt if needed.
+  (def- check-param ((where str) (name str) (p ten/Tensor) (want (list i64)) (dt sym)) -> ten/Tensor
+    (if (not (equal (ten/tensor-shape p) want))
+      (error (cat where ": parameter " name " shape mismatch"))
+      (cast-like p dt)))
+
+  ;; Validates that x is a floating-point tensor with rank >= 1 and last axis == dim.
+  (def- check-last-dim ((where str) (x ten/Tensor) (dim i64)) -> bool
+    (let ((shx (ten/tensor-shape x)))
+      (cond
+        ((not (float-dtype-p (ten/tensor-dtype x)))
+         (error (cat where ": input must have a floating-point dtype")))
+        ((null shx)
+         (error (cat where ": input must have rank >= 1")))
+        ((not (fx= (last-i64 shx) dim))
+         (error (cat where ": input last dimension mismatch")))
+        (t t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Normalization layers (LayerNorm and RMSNorm)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs and validates a NormCfg.
+  (def norm-cfg ((dim i64) (eps f64) (affine-p bool) (bias-p bool)) -> NormCfg
+    (cond
+      ((fx<= dim 0) (error "norm-cfg: dim must be positive"))
+      ((not (valid-eps-p eps)) (error "norm-cfg: eps must be finite and positive"))
+      (t (make-normcfg dim eps affine-p bias-p))))
+
+  ;; Initializes a LayerNorm parameter map ("w" and optional "b" when affine-p is set).
+  (def init-layer-norm ((cfg NormCfg)) -> (map str ten/Tensor)
+    (let ((d (normcfg-dim cfg)))
+      (if (not (normcfg-affine-p cfg))
+        (map)
+        (let ((m (put (map) "w" (ten/tensor-ones (list d) 'f32))))
+          (if (normcfg-bias-p cfg) (put m "b" (ten/tensor-zeros (list d) 'f32)) m)))))
+
+  ;; Applies LayerNorm over the last axis, widening statistics to f64 for overflow and small-eps safety.
+  (def layer-norm-fwd ((cfg NormCfg) (params (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+    (let* ((d (normcfg-dim cfg))
+           (_ (check-last-dim "layer-norm-fwd" x d))
+           (dt (ten/tensor-dtype x))
+           (eps (normcfg-eps cfg))
+           (dsh (list d)))
+      (if (normcfg-affine-p cfg)
+        (let ((w (check-param "layer-norm-fwd" "w" (param-get "layer-norm-fwd" params "w") dsh dt))
+              (b (if (normcfg-bias-p cfg)
+                   (check-param "layer-norm-fwd" "b" (param-get "layer-norm-fwd" params "b") dsh dt)
+                   nil)))
+          (ops/t-layernorm x w b eps))
+        (let* ((a (cast-like x 'f64))
+               (mu (ops/t-mean a -1 t))
+               (xc (ops/t-sub a mu))
+               (var (ops/t-mean (ops/t-mul xc xc) -1 t))
+               (normed (ops/t-mul xc (ops/t-rsqrt (ops/t-add var (ten/tensor-full '() 'f64 eps))))))
+          (cast-like normed dt)))))
+
+  ;; Initializes an RMSNorm parameter map ("w" when affine-p is set).
+  (def init-rms-norm ((cfg NormCfg)) -> (map str ten/Tensor)
+    (if (normcfg-affine-p cfg)
+      (put (map) "w" (ten/tensor-ones (list (normcfg-dim cfg)) 'f32))
+      (map)))
+
+  ;; Applies RMSNorm over the last axis, widening statistics to f64 for overflow and small-eps safety.
+  (def rms-norm-fwd ((cfg NormCfg) (params (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+    (let* ((d (normcfg-dim cfg))
+           (_ (check-last-dim "rms-norm-fwd" x d))
+           (dt (ten/tensor-dtype x))
+           (eps (normcfg-eps cfg)))
+      (if (normcfg-affine-p cfg)
+        (ops/t-rmsnorm x (check-param "rms-norm-fwd" "w" (param-get "rms-norm-fwd" params "w") (list d) dt) eps)
+        (let* ((a (cast-like x 'f64))
+               (ms (ops/t-mean (ops/t-mul a a) -1 t))
+               (normed (ops/t-mul a (ops/t-rsqrt (ops/t-add ms (ten/tensor-full '() 'f64 eps))))))
+          (cast-like normed dt)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Gated feed-forward and SwishLN blocks (SwiGLU, SwishLN)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs and validates a SwiGluCfg.
+  (def swiglu-cfg ((in-dim i64) (hidden-dim i64) (out-dim i64) (bias-p bool)) -> SwiGluCfg
+    (cond
+      ((fx<= in-dim 0) (error "swiglu-cfg: in-dim must be positive"))
+      ((fx<= hidden-dim 0) (error "swiglu-cfg: hidden-dim must be positive"))
+      ((fx<= out-dim 0) (error "swiglu-cfg: out-dim must be positive"))
+      (t (make-swiglucfg in-dim hidden-dim out-dim bias-p))))
+
+  ;; Initializes a SwiGLU block parameter map (w_gate, w_up, w_down and optional biases).
+  (def init-swiglu-block ((cfg SwiGluCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
+    (let* ((din (swiglucfg-in-dim cfg))
+           (dh (swiglucfg-hidden-dim cfg))
+           (dout (swiglucfg-out-dim cfg))
+           (std-in (fan-in-std din))
+           (std-h (fan-in-std dh))
+           (wg (nn/init-normal-tensor (ph/rng-split key 0) (list dh din) std-in))
+           (wu (nn/init-normal-tensor (ph/rng-split key 1) (list dh din) std-in))
+           (wd (nn/init-normal-tensor (ph/rng-split key 2) (list dout dh) std-h))
+           (m0 (put (put (put (map) "w_gate" wg) "w_up" wu) "w_down" wd)))
+      (if (swiglucfg-bias-p cfg)
+        (put (put (put m0 "b_gate" (ten/tensor-zeros (list dh) 'f32))
+                  "b_up" (ten/tensor-zeros (list dh) 'f32))
+             "b_down" (ten/tensor-zeros (list dout) 'f32))
+        m0)))
+
+  ;; Computes W_down(SiLU(W_gate(x)) * W_up(x)) with strict config-shape validation.
+  (def swiglu-block-fwd ((cfg SwiGluCfg) (params (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+    (let* ((din (swiglucfg-in-dim cfg))
+           (dh (swiglucfg-hidden-dim cfg))
+           (dout (swiglucfg-out-dim cfg))
+           (_ (check-last-dim "swiglu-block-fwd" x din))
+           (dt (ten/tensor-dtype x))
+           (bp (swiglucfg-bias-p cfg))
+           (wg (check-param "swiglu-block-fwd" "w_gate" (param-get "swiglu-block-fwd" params "w_gate") (list dh din) dt))
+           (wu (check-param "swiglu-block-fwd" "w_up" (param-get "swiglu-block-fwd" params "w_up") (list dh din) dt))
+           (wd (check-param "swiglu-block-fwd" "w_down" (param-get "swiglu-block-fwd" params "w_down") (list dout dh) dt))
+           (bg (if bp (check-param "swiglu-block-fwd" "b_gate" (param-get "swiglu-block-fwd" params "b_gate") (list dh) dt) nil))
+           (bu (if bp (check-param "swiglu-block-fwd" "b_up" (param-get "swiglu-block-fwd" params "b_up") (list dh) dt) nil))
+           (bd (if bp (check-param "swiglu-block-fwd" "b_down" (param-get "swiglu-block-fwd" params "b_down") (list dout) dt) nil))
+           (gate (ops/t-silu (ops/t-linear x wg bg)))
+           (up (ops/t-linear x wu bu)))
+      (ops/t-linear (ops/t-mul gate up) wd bd)))
+
+  ;; Constructs and validates a SwishLnCfg.
+  (def swish-ln-cfg ((in-dim i64) (out-dim i64) (eps f64) (bias-p bool)) -> SwishLnCfg
+    (cond
+      ((fx<= in-dim 0) (error "swish-ln-cfg: in-dim must be positive"))
+      ((fx<= out-dim 0) (error "swish-ln-cfg: out-dim must be positive"))
+      ((not (valid-eps-p eps)) (error "swish-ln-cfg: eps must be finite and positive"))
+      (t (make-swishlncfg in-dim out-dim eps bias-p))))
+
+  ;; Initializes a SwishLN block parameter map (w, optional b, ln.w, ln.b).
+  (def init-swish-ln ((cfg SwishLnCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
+    (let* ((din (swishlncfg-in-dim cfg))
+           (dout (swishlncfg-out-dim cfg))
+           (lin (nn/init-linear key din dout (swishlncfg-bias-p cfg)))
+           (m0 (put (put (put (map) "w" (param-get "init-swish-ln" lin "w"))
+                         "ln.w" (ten/tensor-ones (list dout) 'f32))
+                    "ln.b" (ten/tensor-zeros (list dout) 'f32))))
+      (if (swishlncfg-bias-p cfg)
+        (put m0 "b" (param-get "init-swish-ln" lin "b"))
+        m0)))
+
+  ;; Computes SiLU(LayerNorm(Linear(x))) over the last axis with strict config-shape validation.
+  (def swish-ln-fwd ((cfg SwishLnCfg) (params (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+    (let* ((din (swishlncfg-in-dim cfg))
+           (dout (swishlncfg-out-dim cfg))
+           (_ (check-last-dim "swish-ln-fwd" x din))
+           (dt (ten/tensor-dtype x))
+           (w (check-param "swish-ln-fwd" "w" (param-get "swish-ln-fwd" params "w") (list dout din) dt))
+           (b (if (swishlncfg-bias-p cfg)
+                (check-param "swish-ln-fwd" "b" (param-get "swish-ln-fwd" params "b") (list dout) dt)
+                nil))
+           (lw (check-param "swish-ln-fwd" "ln.w" (param-get "swish-ln-fwd" params "ln.w") (list dout) dt))
+           (lb (check-param "swish-ln-fwd" "ln.b" (param-get "swish-ln-fwd" params "ln.b") (list dout) dt))
+           (h (ops/t-linear x w b)))
+      (ops/t-silu (ops/t-layernorm h lw lb (swishlncfg-eps cfg)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Feature interaction and compression (FM, LowRankCross, LinearCompression)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs and validates an FmCfg.
+  (def fm-cfg ((num-fields i64) (emb-dim i64) (reduce-sum-p bool)) -> FmCfg
+    (cond
+      ((fx< num-fields 2) (error "fm-cfg: num-fields must be >= 2"))
+      ((fx<= emb-dim 0) (error "fm-cfg: emb-dim must be positive"))
+      (t (make-fmcfg num-fields emb-dim reduce-sum-p))))
+
+  ;; True when dt is a low/single-precision float dtype (f32, bf16, f16) whose squares never overflow f64.
+  (def- fm-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Internal O(F * D) forward/backward FM interaction returning widened f64 [B, D] before optional reduction/cast.
+  ;; Requires f32, bf16, or f16 input so f64 accumulation cannot overflow on finite values. Uses direct x0 * x1
+  ;; for F == 2 and Rendle (2010) 0.5 * ((sum_f x_f)^2 - sum_f x_f^2) in f64 for F >= 3 (cancellation error
+  ;; O(eps_f64 * (sum_f |x_f|)^2)).
+  (def- fm-order2-vec-f64 ((x ten/Tensor)) -> ten/Tensor
+    (let ((shx (ten/tensor-shape x)))
+      (cond
+        ((not (fm-dtype-p (ten/tensor-dtype x)))
+         (error "fm-order2-vec-fwd: input dtype must be f32, bf16, or f16 (widened to f64 for overflow safety)"))
+        ((not (fx= (len shx) 3))
+         (error "fm-order2-vec-fwd: input must have rank 3 [B, F, D]"))
+        ((fx< (nth-i64 shx 1) 2)
+         (error "fm-order2-vec-fwd: num-fields F must be >= 2"))
+        (t
+         (let* ((bsz (nth-i64 shx 0))
+                (nf (nth-i64 shx 1))
+                (dim (nth-i64 shx 2))
+                (a (cast-like x 'f64)))
+           (if (fx= nf 2)
+             (let ((x0 (ten/t-reshape (ten/t-slice a 1 0 1) (list bsz dim)))
+                   (x1 (ten/t-reshape (ten/t-slice a 1 1 2) (list bsz dim))))
+               (ops/t-mul x0 x1))
+             (let* ((sum-a (ops/t-sum a 1 nil))
+                    (sum-sq (ops/t-mul sum-a sum-a))
+                    (sq-sum (ops/t-sum (ops/t-mul a a) 1 nil)))
+               (ops/t-mul (ten/tensor-full '() 'f64 0.5) (ops/t-sub sum-sq sq-sum)))))))))
+
+  ;; Computes O(F * D) forward and backward second-order FM interaction vector over [B, F, D] -> [B, D]
+  ;; for f32, bf16, or f16 inputs, accumulated in f64 (cancellation error O(eps_f64 * (sum_f |x_f|)^2)).
+  (def fm-order2-vec-fwd ((x ten/Tensor)) -> ten/Tensor
+    (cast-like (fm-order2-vec-f64 x) (ten/tensor-dtype x)))
+
+  ;; Applies a configured second-order Factorization Machine over f32/bf16/f16 [B, F, D], reducing in f64
+  ;; before casting back to the input dtype and returning [B, 1] when reduce-sum-p is true else [B, D].
+  (def fm-order2-fwd ((cfg FmCfg) (x ten/Tensor)) -> ten/Tensor
+    (let ((shx (ten/tensor-shape x)))
+      (cond
+        ((not (fx= (len shx) 3))
+         (error "fm-order2-fwd: input must have rank 3 [B, F, D]"))
+        ((not (fx= (nth-i64 shx 1) (fmcfg-num-fields cfg)))
+         (error "fm-order2-fwd: input field count does not match FmCfg"))
+        ((not (fx= (nth-i64 shx 2) (fmcfg-emb-dim cfg)))
+         (error "fm-order2-fwd: input embedding dim does not match FmCfg"))
+        (t
+         (let* ((dt (ten/tensor-dtype x))
+                (v64 (fm-order2-vec-f64 x))
+                (r64 (if (fmcfg-reduce-sum-p cfg) (ops/t-sum v64 -1 t) v64)))
+           (cast-like r64 dt))))))
+
+  ;; Constructs and validates a LowRankCrossCfg (multi-layer DCNv2 low-rank cross network).
+  (def low-rank-cross-cfg ((in-dim i64) (rank i64) (num-layers i64)
+                           (use-layernorm-p bool) (eps f64)) -> LowRankCrossCfg
+    (cond
+      ((fx<= in-dim 0) (error "low-rank-cross-cfg: in-dim must be positive"))
+      ((fx<= rank 0) (error "low-rank-cross-cfg: rank must be positive"))
+      ((fx<= num-layers 0) (error "low-rank-cross-cfg: num-layers must be positive"))
+      ((not (valid-eps-p eps)) (error "low-rank-cross-cfg: eps must be finite and positive"))
+      (t (make-lowrankcrosscfg in-dim rank num-layers use-layernorm-p eps))))
+
+  ;; Initializes one low-rank cross layer's parameters (u, v, b, optional ln.w, ln.b) into acc.
+  (def- init-cross-layers-loop ((cfg LowRankCrossCfg) (key (pair i64 i64)) (li i64)
+                                (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (fx>= li (lowrankcrosscfg-num-layers cfg))
+      acc
+      (let* ((d (lowrankcrosscfg-in-dim cfg))
+             (r (lowrankcrosscfg-rank cfg))
+             (pfx (cat "l" (str li)))
+             (lk (ph/rng-split key li))
+             (v (nn/init-normal-tensor (ph/rng-split lk 0) (list r d) (fan-in-std d)))
+             (u (nn/init-normal-tensor (ph/rng-split lk 1) (list d r) (fan-in-std r)))
+             (b (ten/tensor-zeros (list d) 'f32))
+             (m1 (put (put (put acc (cat pfx ".v") v) (cat pfx ".u") u) (cat pfx ".b") b))
+             (m2 (if (lowrankcrosscfg-use-layernorm-p cfg)
+                   (put (put m1 (cat pfx ".ln.w") (ten/tensor-ones (list d) 'f32))
+                        (cat pfx ".ln.b") (ten/tensor-zeros (list d) 'f32))
+                   m1)))
+        (init-cross-layers-loop cfg key (fx+ li 1) m2))))
+
+  ;; Initializes a flat canonical parameter map for a multi-layer LowRankCross stack.
+  (def init-low-rank-cross ((cfg LowRankCrossCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
+    (init-cross-layers-loop cfg key 0 (map)))
+
+  ;; Validates inputs, shapes, dtypes, LayerNorm pairing, and eps for low-rank-cross-layer-fwd.
+  (def validate-low-rank-cross-layer ((x0 ten/Tensor) (x ten/Tensor) (u ten/Tensor) (v ten/Tensor)
+                                      (b (? ten/Tensor)) (ln-w (? ten/Tensor)) (ln-b (? ten/Tensor))
+                                      (eps f64)) -> (pair sym any)
+    (let ((sh0 (ten/tensor-shape x0))
+          (shx (ten/tensor-shape x))
+          (shv (ten/tensor-shape v))
+          (shu (ten/tensor-shape u)))
+      (cond
+        ((not (and (float-dtype-p (ten/tensor-dtype x0)) (float-dtype-p (ten/tensor-dtype x))))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x must have floating-point dtypes"))
+        ((not (eq (ten/tensor-dtype x0) (ten/tensor-dtype x)))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x dtypes must match"))
+        ((or (null sh0) (null shx))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x must have rank >= 1"))
+        ((not (equal sh0 shx))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x shapes must match"))
+        ((or (not (fx= (len shv) 2)) (not (fx= (len shu) 2)))
+         (cons 'err "low-rank-cross-layer-fwd: u and v must be 2D matrices"))
+        (t
+         (let ((d (last-i64 shx))
+               (r (nth-i64 shv 0)))
+           (cond
+             ((or (fx<= r 0) (not (fx= (nth-i64 shv 1) d)))
+              (cons 'err "low-rank-cross-layer-fwd: v shape must be [rank, in-dim]"))
+             ((not (equal shu (list d r)))
+              (cons 'err "low-rank-cross-layer-fwd: u shape must be [in-dim, rank]"))
+             ((and (not (null b)) (not (equal (ten/tensor-shape b) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: b shape must be [in-dim]"))
+             ((and (null ln-w) (not (null ln-b)))
+              (cons 'err "low-rank-cross-layer-fwd: ln-b requires ln-w"))
+             ((and (not (null ln-w)) (not (valid-eps-p eps)))
+              (cons 'err "low-rank-cross-layer-fwd: eps must be finite and positive"))
+             ((and (not (null ln-w)) (not (equal (ten/tensor-shape ln-w) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: ln-w shape must be [in-dim]"))
+             ((and (not (null ln-b)) (not (equal (ten/tensor-shape ln-b) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: ln-b shape must be [in-dim]"))
+             (t (cons 'ok t))))))))
+
+  ;; Computes one low-rank cross layer x0 * (U(V(x)) + b) + x with optional post-residual LayerNorm.
+  (def low-rank-cross-layer-fwd ((x0 ten/Tensor) (x ten/Tensor) (u ten/Tensor) (v ten/Tensor)
+                                 (b (? ten/Tensor)) (ln-w (? ten/Tensor)) (ln-b (? ten/Tensor))
+                                 (eps f64)) -> ten/Tensor
+    (let* ((vr (validate-low-rank-cross-layer x0 x u v b ln-w ln-b eps))
+           (_ (if (eq (car vr) 'ok) t (error (str (cdr vr)))))
+           (dt (ten/tensor-dtype x))
+           (h (ops/t-linear x (cast-like v dt) nil))
+           (proj (ops/t-linear h (cast-like u dt) (if (null b) nil (cast-like b dt))))
+           (out (ops/t-add (ops/t-mul x0 proj) x)))
+      (if (null ln-w)
+        out
+        (ops/t-layernorm out (cast-like ln-w dt) (if (null ln-b) nil (cast-like ln-b dt)) eps))))
+
+  ;; Runs layers li..num-layers-1 of a LowRankCross stack sequentially with strict parameter shape checks.
+  (def- cross-stack-loop ((cfg LowRankCrossCfg) (params (map str ten/Tensor))
+                          (x0 ten/Tensor) (x ten/Tensor) (li i64)) -> ten/Tensor
+    (if (fx>= li (lowrankcrosscfg-num-layers cfg))
+      x
+      (let* ((d (lowrankcrosscfg-in-dim cfg))
+             (r (lowrankcrosscfg-rank cfg))
+             (dt (ten/tensor-dtype x))
+             (pfx (cat "l" (str li)))
+             (u (check-param "low-rank-cross-stack-fwd" (cat pfx ".u")
+                             (param-get "low-rank-cross-stack-fwd" params (cat pfx ".u")) (list d r) dt))
+             (v (check-param "low-rank-cross-stack-fwd" (cat pfx ".v")
+                             (param-get "low-rank-cross-stack-fwd" params (cat pfx ".v")) (list r d) dt))
+             (b (check-param "low-rank-cross-stack-fwd" (cat pfx ".b")
+                             (param-get "low-rank-cross-stack-fwd" params (cat pfx ".b")) (list d) dt))
+             (ln-p (lowrankcrosscfg-use-layernorm-p cfg))
+             (lw (if ln-p
+                   (check-param "low-rank-cross-stack-fwd" (cat pfx ".ln.w")
+                                (param-get "low-rank-cross-stack-fwd" params (cat pfx ".ln.w")) (list d) dt)
+                   nil))
+             (lb (if ln-p
+                   (check-param "low-rank-cross-stack-fwd" (cat pfx ".ln.b")
+                                (param-get "low-rank-cross-stack-fwd" params (cat pfx ".ln.b")) (list d) dt)
+                   nil))
+             (nxt (low-rank-cross-layer-fwd x0 x u v b lw lb (lowrankcrosscfg-eps cfg))))
+        (cross-stack-loop cfg params x0 nxt (fx+ li 1)))))
+
+  ;; Evaluates a full LowRankCross stack over x (shape [..., in-dim]).
+  (def low-rank-cross-stack-fwd ((cfg LowRankCrossCfg) (params (map str ten/Tensor))
+                                 (x ten/Tensor)) -> ten/Tensor
+    (let ((_ (check-last-dim "low-rank-cross-stack-fwd" x (lowrankcrosscfg-in-dim cfg))))
+      (cross-stack-loop cfg params x x 0)))
+
+  ;; Constructs and validates a LinearCompressionCfg.
+  (def linear-compression-cfg ((in-dim i64) (out-dim i64) (num-heads i64)
+                               (use-layernorm-p bool) (eps f64) (bias-p bool)) -> LinearCompressionCfg
+    (cond
+      ((fx<= in-dim 0) (error "linear-compression-cfg: in-dim must be positive"))
+      ((fx<= out-dim 0) (error "linear-compression-cfg: out-dim must be positive"))
+      ((fx<= num-heads 0) (error "linear-compression-cfg: num-heads must be positive"))
+      ((not (fx= (fxmod out-dim num-heads) 0))
+       (error "linear-compression-cfg: out-dim must be divisible by num-heads"))
+      ((not (valid-eps-p eps)) (error "linear-compression-cfg: eps must be finite and positive"))
+      (t (make-linearcompressioncfg in-dim out-dim num-heads use-layernorm-p eps bias-p))))
+
+  ;; Initializes a LinearCompression parameter map (w, optional b, optional ln.w and ln.b).
+  (def init-linear-compression ((cfg LinearCompressionCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
+    (let* ((din (linearcompressioncfg-in-dim cfg))
+           (dout (linearcompressioncfg-out-dim cfg))
+           (lin (nn/init-linear key din dout (linearcompressioncfg-bias-p cfg)))
+           (m0 (put (map) "w" (param-get "init-linear-compression" lin "w")))
+           (m1 (if (linearcompressioncfg-bias-p cfg)
+                 (put m0 "b" (param-get "init-linear-compression" lin "b"))
+                 m0)))
+      (if (linearcompressioncfg-use-layernorm-p cfg)
+        (put (put m1 "ln.w" (ten/tensor-ones (list dout) 'f32))
+             "ln.b" (ten/tensor-zeros (list dout) 'f32))
+        m1)))
+
+  ;; Normalizes [B, F, D] or [B, in-dim] input to [B, in-dim] for LinearCompression.
+  (def- flatten-compression-input ((x ten/Tensor) (in-dim i64)) -> (pair i64 ten/Tensor)
+    (let ((shx (ten/tensor-shape x)))
+      (cond
+        ((not (float-dtype-p (ten/tensor-dtype x)))
+         (error "linear-compression-fwd: input must have a floating-point dtype"))
+        ((and (fx= (len shx) 2) (fx= (nth-i64 shx 1) in-dim))
+         (cons (nth-i64 shx 0) x))
+        ((and (fx= (len shx) 3) (fx= (fx* (nth-i64 shx 1) (nth-i64 shx 2)) in-dim))
+         (let ((b (nth-i64 shx 0)))
+           (cons b (ten/t-reshape x (list b in-dim)))))
+        (t (error "linear-compression-fwd: input shape must be [B, in-dim] or [B, F, D] with F*D == in-dim")))))
+
+  ;; Compresses [B, in-dim] or [B, F, D] into [B, out-dim] (or [B, H, out-dim/H] when num-heads > 1).
+  (def linear-compression-fwd ((cfg LinearCompressionCfg) (params (map str ten/Tensor))
+                               (x ten/Tensor)) -> ten/Tensor
+    (let* ((din (linearcompressioncfg-in-dim cfg))
+           (dout (linearcompressioncfg-out-dim cfg))
+           (nh (linearcompressioncfg-num-heads cfg))
+           (flat-pair (flatten-compression-input x din))
+           (bsz (car flat-pair))
+           (xf (cdr flat-pair))
+           (dt (ten/tensor-dtype xf))
+           (w (check-param "linear-compression-fwd" "w"
+                           (param-get "linear-compression-fwd" params "w") (list dout din) dt))
+           (b (if (linearcompressioncfg-bias-p cfg)
+                (check-param "linear-compression-fwd" "b"
+                             (param-get "linear-compression-fwd" params "b") (list dout) dt)
+                nil))
+           (proj (ops/t-linear xf w b))
+           (normed (if (linearcompressioncfg-use-layernorm-p cfg)
+                     (ops/t-layernorm
+                       proj
+                       (check-param "linear-compression-fwd" "ln.w"
+                                    (param-get "linear-compression-fwd" params "ln.w") (list dout) dt)
+                       (check-param "linear-compression-fwd" "ln.b"
+                                    (param-get "linear-compression-fwd" params "ln.b") (list dout) dt)
+                       (linearcompressioncfg-eps cfg))
+                     proj)))
+      (if (fx> nh 1)
+        (ten/t-reshape normed (list bsz nh (fx/ dout nh)))
+        normed)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Reverse-Backward Gradient Bucket Planner
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum safe per-tensor byte count (1 TiB) to prevent fixnum overflow.
+  (def- max-plan-bytes () -> i64 1099511627776)
+
+  ;; Maximum safe aggregate byte count or bucket cap (1 PiB = 2^50 << 2^60 fixnum ceiling).
+  (def- max-total-bytes () -> i64 1125899906842624)
+
+  ;; Maximum power-of-two alignment supported by the bucket planner (64 MiB).
+  (def- max-align-bytes () -> i64 67108864)
+
+  ;; Overflow-checked non-negative byte addition bounded by max-total-bytes.
+  (def- checked-add-bytes ((where str) (a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (max-total-bytes) b)))
+      (error (cat where ": aggregate byte count exceeds planner limit"))
+      (fx+ a b)))
+
+  ;; Recursive helper checking whether positive integer n is a power of two.
+  (def- pow2-loop ((n i64)) -> bool
+    (cond
+      ((fx= n 1) t)
+      ((not (fx= (fxmod n 2) 0)) nil)
+      (t (pow2-loop (fx/ n 2)))))
+
+  ;; True when n is a positive power of two within [1, max-align-bytes].
+  (def- pow2-p ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n (max-align-bytes)) (pow2-loop n)))
+
+  ;; Rounds nbytes upward to the next multiple of power-of-two align.
+  (def- align-up ((nbytes i64) (align i64)) -> i64
+    (let ((rem (fxmod nbytes align)))
+      (if (fx= rem 0) nbytes (fx+ nbytes (fx- align rem)))))
+
+  ;; Constructs and validates a GradParamSpec.
+  (def grad-param-spec ((name str) (numel i64) (elem-bytes i64) (group str)) -> GradParamSpec
+    (cond
+      ((fx= (len name) 0) (error "grad-param-spec: name must be non-empty"))
+      ((fx<= numel 0) (error "grad-param-spec: numel must be positive"))
+      ((fx<= elem-bytes 0) (error "grad-param-spec: elem-bytes must be positive"))
+      ((fx> numel (fx/ (max-plan-bytes) elem-bytes))
+       (error "grad-param-spec: byte size exceeds planner limit"))
+      (t (make-gradparamspec name numel elem-bytes group))))
+
+  ;; Validates every parameter spec and rejects duplicate parameter names (returns (ok . t) or (err . msg)).
+  (def- validate-param-specs-res ((specs (list GradParamSpec)) (seen (map str bool))) -> (pair sym any)
+    (if (null specs)
+      (cons 'ok t)
+      (let* ((sp (car specs))
+             (nm (gradparamspec-name sp))
+             (ne (gradparamspec-numel sp))
+             (eb (gradparamspec-elem-bytes sp)))
+        (cond
+          ((fx= (len nm) 0) (cons 'err "empty parameter name"))
+          ((has seen nm) (cons 'err (cat "duplicate parameter " nm)))
+          ((or (fx<= ne 0) (fx<= eb 0) (fx> ne (fx/ (max-plan-bytes) eb)))
+           (cons 'err (cat "invalid size for parameter " nm)))
+          (t (validate-param-specs-res (cdr specs) (put seen nm t)))))))
+
+  ;; Finalizes an OpenBucket into a GradBucket with placeholder bucket-id 0 (assigned after readiness sort).
+  (def- close-open-bucket ((ob OpenBucket)) -> GradBucket
+    (make-gradbucket 0 (openbucket-group ob) (openbucket-cap-bytes ob)
+                     (reverse (openbucket-entries-rev ob))
+                     (openbucket-total-numel ob) (openbucket-total-bytes ob)
+                     (openbucket-first-bwd-index ob) (openbucket-last-bwd-index ob)))
+
+  ;; Splits a bucket list into two halves for O(K log K) merge sort.
+  (def- split-buckets ((xs (list GradBucket)) (left (list GradBucket))
+                       (right (list GradBucket))) -> (pair (list GradBucket) (list GradBucket))
+    (if (null xs)
+      (cons left right)
+      (split-buckets (cdr xs) right (cons (car xs) left))))
+
+  ;; Merges two bucket lists sorted by ascending last-bwd-index in linear time.
+  (def- merge-buckets ((xs (list GradBucket)) (ys (list GradBucket))
+                       (acc (list GradBucket))) -> (list GradBucket)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx<= (gradbucket-last-bwd-index (car xs)) (gradbucket-last-bwd-index (car ys)))
+       (merge-buckets (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-buckets xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Sorts finalized buckets in O(K log K) time by ascending last-bwd-index.
+  (def- sort-buckets-by-ready ((bs (list GradBucket))) -> (list GradBucket)
+    (if (or (null bs) (null (cdr bs)))
+      bs
+      (let ((halves (split-buckets bs '() '())))
+        (merge-buckets (sort-buckets-by-ready (car halves))
+                       (sort-buckets-by-ready (cdr halves))
+                       '()))))
+
+  ;; Collects remaining open buckets from group map and prepends them to closed-rev.
+  (def- collect-open-buckets ((ks (list str)) (m (map str OpenBucket))
+                              (acc (list GradBucket))) -> (list GradBucket)
+    (if (null ks)
+      acc
+      (collect-open-buckets (cdr ks) m (cons (close-open-bucket (get m (car ks))) acc))))
+
+  ;; Assigns sequential bucket IDs 0, 1, ... to a readiness-sorted bucket list.
+  (def- assign-bucket-ids ((bs (list GradBucket)) (next-id i64) (acc (list GradBucket))) -> (list GradBucket)
+    (if (null bs)
+      (reverse acc)
+      (let ((b (car bs)))
+        (assign-bucket-ids (cdr bs) (fx+ next-id 1)
+                           (cons (make-gradbucket next-id (gradbucket-group b) (gradbucket-cap-bytes b)
+                                                  (gradbucket-entries b) (gradbucket-total-numel b)
+                                                  (gradbucket-total-bytes b) (gradbucket-first-bwd-index b)
+                                                  (gradbucket-last-bwd-index b))
+                                 acc)))))
+
+  ;; Packs reverse-order parameters per group (each group's first bucket uses first-cap, subsequent use cap),
+  ;; then orders all finalized buckets by ascending last-bwd-index (exact backward readiness order).
+  (def- pack-buckets-loop ((rev-specs (list GradParamSpec)) (bwd-idx i64)
+                           (first-cap i64) (cap i64) (align i64)
+                           (seen-grp (map str bool)) (open-map (map str OpenBucket))
+                           (closed-rev (list GradBucket)) (tot-bytes i64)
+                           (tot-params i64)) -> BucketPlan
+    (if (null rev-specs)
+      (let* ((all-raw (collect-open-buckets (map-keys open-map) open-map closed-rev))
+             (sorted (sort-buckets-by-ready all-raw))
+             (numbered (assign-bucket-ids sorted 0 '())))
+        (make-bucketplan numbered tot-bytes tot-params first-cap cap align))
+      (let* ((sp (car rev-specs))
+             (nm (gradparamspec-name sp))
+             (ne (gradparamspec-numel sp))
+             (raw (fx* ne (gradparamspec-elem-bytes sp)))
+             (ab (align-up raw align))
+             (tot-b1 (checked-add-bytes "plan-reverse-backward-buckets" tot-bytes ab))
+             (grp (gradparamspec-group sp))
+             (cur (map-get-or open-map grp nil)))
+        (if (and (not (null cur))
+                 (fx<= ab (fx- (openbucket-cap-bytes cur) (openbucket-total-bytes cur))))
+          (let* ((off (openbucket-total-bytes cur))
+                 (ent (make-gradbucketentry nm ne raw ab off bwd-idx))
+                 (upd (make-openbucket grp (openbucket-cap-bytes cur)
+                                       (cons ent (openbucket-entries-rev cur))
+                                       (fx+ (openbucket-total-numel cur) ne)
+                                       (fx+ off ab)
+                                       (openbucket-first-bwd-index cur)
+                                       bwd-idx)))
+            (pack-buckets-loop (cdr rev-specs) (fx+ bwd-idx 1) first-cap cap align seen-grp
+                               (put open-map grp upd) closed-rev tot-b1 (fx+ tot-params 1)))
+          (let* ((closed1 (if (null cur) closed-rev (cons (close-open-bucket cur) closed-rev)))
+                 (bcap (if (has seen-grp grp) cap first-cap))
+                 (seen1 (put seen-grp grp t))
+                 (ent (make-gradbucketentry nm ne raw ab 0 bwd-idx))
+                 (fresh (make-openbucket grp bcap (list ent) ne ab bwd-idx bwd-idx)))
+            (if (fx>= ab bcap)
+              (pack-buckets-loop (cdr rev-specs) (fx+ bwd-idx 1) first-cap cap align seen1
+                                 (del open-map grp) (cons (close-open-bucket fresh) closed1)
+                                 tot-b1 (fx+ tot-params 1))
+              (pack-buckets-loop (cdr rev-specs) (fx+ bwd-idx 1) first-cap cap align seen1
+                                 (put open-map grp fresh) closed1 tot-b1 (fx+ tot-params 1))))))))
+
+  ;; Plans deterministic DDP/FSDP-style gradient buckets in reverse-backward readiness order.
+  (def plan-reverse-backward-buckets ((fwd-params (list GradParamSpec)) (first-cap-bytes i64)
+                                      (cap-bytes i64) (align-bytes i64)) -> BucketPlan
+    (cond
+      ((or (fx<= first-cap-bytes 0) (fx> first-cap-bytes (max-total-bytes)))
+       (error "plan-reverse-backward-buckets: first-cap-bytes out of valid range"))
+      ((or (fx<= cap-bytes 0) (fx> cap-bytes (max-total-bytes)))
+       (error "plan-reverse-backward-buckets: cap-bytes out of valid range"))
+      ((not (pow2-p align-bytes)) (error "plan-reverse-backward-buckets: align-bytes must be a valid power of two"))
+      (t
+       (let ((vr (validate-param-specs-res fwd-params (map))))
+         (if (eq (car vr) 'err)
+           (error (cat "plan-reverse-backward-buckets: " (str (cdr vr))))
+           (pack-buckets-loop (reverse fwd-params) 0 first-cap-bytes cap-bytes align-bytes
+                              (map) (map) '() 0 0))))))
+
+  ;; Builds a map from parameter name to (spec . expected-bwd-index) for plan verification.
+  (def- index-rev-specs ((rev-specs (list GradParamSpec)) (bwd-idx i64)
+                         (acc (map str (pair GradParamSpec i64)))) -> (map str (pair GradParamSpec i64))
+    (if (null rev-specs)
+      acc
+      (let ((sp (car rev-specs)))
+        (index-rev-specs (cdr rev-specs) (fx+ bwd-idx 1)
+                         (put acc (gradparamspec-name sp) (cons sp bwd-idx))))))
+
+  ;; Verifies contiguous aligned offsets, numel, group, overflow bounds, and reverse-backward indices in one bucket.
+  (def- verify-bucket-entries ((entries (list GradBucketEntry)) (grp str) (align i64) (off i64)
+                               (numel-acc i64) (prev-bwd i64)
+                               (spec-map (map str (pair GradParamSpec i64)))
+                               (seen (map str bool))) -> (pair sym any)
+    (if (null entries)
+      (cons 'ok (list off numel-acc prev-bwd seen))
+      (let* ((e (car entries))
+             (nm (gradbucketentry-name e))
+             (hit (map-get-or spec-map nm nil)))
+        (if (null hit)
+          (cons 'err (cat "unknown parameter in bucket: " nm))
+          (let* ((sp (car hit))
+                 (exp-bwd (cdr hit))
+                 (got-bwd (gradbucketentry-bwd-index e))
+                 (ab (gradbucketentry-aligned-bytes e)))
+            (cond
+              ((has seen nm) (cons 'err (cat "duplicate parameter in plan: " nm)))
+              ((not (equal (gradparamspec-group sp) grp)) (cons 'err (cat "group mismatch for " nm)))
+              ((not (fx= got-bwd exp-bwd)) (cons 'err (cat "bwd-index mismatch for " nm)))
+              ((fx<= got-bwd prev-bwd) (cons 'err (cat "non-monotonic bwd-index in bucket for " nm)))
+              ((not (fx= (gradbucketentry-numel e) (gradparamspec-numel sp)))
+               (cons 'err (cat "numel mismatch for " nm)))
+              ((not (fx= (gradbucketentry-raw-bytes e) (fx* (gradparamspec-numel sp) (gradparamspec-elem-bytes sp))))
+               (cons 'err (cat "raw-bytes mismatch for " nm)))
+              ((not (fx= ab (align-up (gradbucketentry-raw-bytes e) align)))
+               (cons 'err (cat "aligned-bytes mismatch for " nm)))
+              ((not (fx= (gradbucketentry-offset-bytes e) off))
+               (cons 'err (cat "non-contiguous offset for " nm)))
+              ((fx> ab (fx- (max-total-bytes) off))
+               (cons 'err (cat "bucket byte sum overflow at " nm)))
+              (t (verify-bucket-entries (cdr entries) grp align (fx+ off ab)
+                                        (fx+ numel-acc (gradbucketentry-numel e)) got-bwd spec-map
+                                        (put seen nm t)))))))))
+
+  ;; Verifies all buckets sequentially: IDs, per-group caps, per-group order, readiness monotonicity, and safe sums.
+  (def- verify-buckets-loop ((bs (list GradBucket)) (exp-id i64) (first-cap i64) (cap i64)
+                             (align i64) (prev-ready i64) (bytes-acc i64) (params-acc i64)
+                             (grp-last (map str i64))
+                             (spec-map (map str (pair GradParamSpec i64)))
+                             (seen (map str bool))) -> (pair sym any)
+    (if (null bs)
+      (cons 'ok (list bytes-acc params-acc seen))
+      (let* ((b (car bs))
+             (grp (gradbucket-group b))
+             (prev-grp-last (map-get-or grp-last grp -1))
+             (has-grp (fx>= prev-grp-last 0))
+             (exp-cap (if has-grp cap first-cap))
+             (es (gradbucket-entries b))
+             (ne (len es)))
+        (cond
+          ((not (fx= (gradbucket-bucket-id b) exp-id))
+           (cons 'err "non-sequential bucket-id"))
+          ((not (fx= (gradbucket-cap-bytes b) exp-cap))
+           (cons 'err "bucket cap-bytes does not match plan first-cap/cap policy"))
+          ((fx<= ne 0) (cons 'err "empty bucket in plan"))
+          ((not (fx= (gradbucket-first-bwd-index b) (gradbucketentry-bwd-index (car es))))
+           (cons 'err "bucket first-bwd-index does not match first entry"))
+          ((and has-grp (fx<= (gradbucket-first-bwd-index b) prev-grp-last))
+           (cons 'err "out-of-order entries across buckets of same group"))
+          ((fx> (gradbucket-first-bwd-index b) (gradbucket-last-bwd-index b))
+           (cons 'err "inverted bucket backward index span"))
+          ((fx<= (gradbucket-last-bwd-index b) prev-ready)
+           (cons 'err "buckets are not in strictly increasing backward readiness order"))
+          ((and (fx> ne 1) (fx> (gradbucket-total-bytes b) (gradbucket-cap-bytes b)))
+           (cons 'err "multi-entry bucket exceeds its capacity"))
+          (t
+           (let ((er (verify-bucket-entries es grp align 0 0 -1 spec-map seen)))
+             (if (eq (car er) 'err)
+               er
+               (let* ((info (cdr er))
+                      (tot-b (at info 0))
+                      (tot-n (at info 1))
+                      (last-bwd (at info 2))
+                      (seen1 (at info 3)))
+                 (cond
+                   ((not (fx= last-bwd (gradbucket-last-bwd-index b)))
+                    (cons 'err "bucket last-bwd-index does not match final entry"))
+                   ((not (fx= tot-b (gradbucket-total-bytes b)))
+                    (cons 'err "bucket total-bytes mismatch"))
+                   ((not (fx= tot-n (gradbucket-total-numel b)))
+                    (cons 'err "bucket total-numel mismatch"))
+                   ((fx> tot-b (fx- (max-total-bytes) bytes-acc))
+                    (cons 'err "plan aggregate byte count overflow"))
+                   (t (verify-buckets-loop (cdr bs) (fx+ exp-id 1) first-cap cap align last-bwd
+                                           (fx+ bytes-acc tot-b) (fx+ params-acc ne)
+                                           (put grp-last grp last-bwd) spec-map seen1)))))))))))
+
+  ;; Independently verifies plan metadata, bijection, alignment, per-group cap, and readiness invariants.
+  (def verify-bucket-plan ((fwd-params (list GradParamSpec)) (plan BucketPlan)) -> (pair sym any)
+    (let ((fc (bucketplan-first-bucket-cap-bytes plan))
+          (bc (bucketplan-bucket-cap-bytes plan))
+          (al (bucketplan-align-bytes plan)))
+      (cond
+        ((or (fx<= fc 0) (fx> fc (max-total-bytes)))
+         (cons 'err "invalid plan first-bucket-cap-bytes"))
+        ((or (fx<= bc 0) (fx> bc (max-total-bytes)))
+         (cons 'err "invalid plan bucket-cap-bytes"))
+        ((not (pow2-p al))
+         (cons 'err "invalid plan align-bytes"))
+        (t
+         (let ((vr (validate-param-specs-res fwd-params (map))))
+           (if (eq (car vr) 'err)
+             vr
+             (let* ((spec-map (index-rev-specs (reverse fwd-params) 0 (map)))
+                    (res (verify-buckets-loop (bucketplan-buckets plan) 0 fc bc al -1 0 0
+                                              (map) spec-map (map))))
+               (if (eq (car res) 'err)
+                 res
+                 (let* ((info (cdr res))
+                        (tot-b (at info 0))
+                        (tot-p (at info 1)))
+                   (cond
+                     ((not (fx= tot-b (bucketplan-total-bytes plan)))
+                      (cons 'err "plan total-bytes mismatch"))
+                     ((not (fx= tot-p (bucketplan-total-params plan)))
+                      (cons 'err "plan total-params mismatch"))
+                     ((not (fx= tot-p (len fwd-params)))
+                      (cons 'err "plan parameter count does not match input specs"))
+                     (t (cons 'ok t))))))))))))
+
+  ;; Sums effective allocated capacity across all buckets in f64 to avoid fixnum overflow on large caps.
+  (def- sum-bucket-caps-f64 ((bs (list GradBucket)) (acc f64)) -> f64
+    (if (null bs)
+      acc
+      (let* ((b (car bs))
+             (eff (if (fx> (gradbucket-total-bytes b) (gradbucket-cap-bytes b))
+                    (gradbucket-total-bytes b)
+                    (gradbucket-cap-bytes b))))
+        (sum-bucket-caps-f64 (cdr bs) (f64+ acc (f64 eff))))))
+
+  ;; Returns total-bytes / total-effective-bucket-capacity in (0.0, 1.0], or 1.0 for an empty plan.
+  (def bucket-plan-utilization ((plan BucketPlan)) -> f64
+    (let ((bs (bucketplan-buckets plan)))
+      (if (null bs)
+        1.0
+        (let ((denom (sum-bucket-caps-f64 bs 0.0)))
+          (if (num/f64-le denom 0.0) 1.0 (f64/ (f64 (bucketplan-total-bytes plan)) denom)))))))

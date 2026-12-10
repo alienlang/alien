@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 302" width="390" height="302" role="img" aria-label="AlienBrowser: Sandboxed Reactivity">
+  <title>AlienBrowser: Sandboxed Reactivity</title>
+  <desc>Transactional AMLV1 click vs Node V8, Bun JSC, and Alien Legacy JS JBC vs AST.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="298.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienBrowser: Sandboxed Reactivity</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear scale · Lower is better · AST text outlier</text>
+  <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien AML (AMLV1)</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">57 ns</text>
+  <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="79.0" width="42.0" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="110.0" font-size="14.5" font-weight="700" fill="#1f2328">Legacy JS (JBC)</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">70 ns</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="117.0" width="51.6" height="11.0" rx="4" fill="#14b8a6"/>
+  <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js (V8)</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">297 ns</text>
+  <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="155.0" width="219.0" height="11.0" rx="4" fill="#4f46e5"/>
+  <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#57606a">Bun (JSC)</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">480 ns</text>
+  <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
+  <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">Legacy JS (AST)</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">210 us</text>
+  <text x="16.0" y="242.0" font-size="13.0" font-style="italic" fill="#6e7781">3684x slower than AMLV1 (outlier)</text>
+  <rect x="16.0" y="256.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">#1 vs VMs (57 ns) · JBC 3000.0x over AST</text>
+</svg>

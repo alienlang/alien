@@ -1,0 +1,944 @@
+;;; lib/dw/gpu_kernels.aln -- Pure Alien-S-GPU OLAP Kernel Synthesizer & PTX Emitter
+;;; 100% pure (--caps none):
+;;;   Synthesizes, statically verifies (`ml.gpu_verify/verify-kernel`), and compiles to native
+;;;   NVIDIA PTX (`sm_80` / `sm_90`) five coalesced, grid-stride columnar OLAP kernels (all built with
+;;;   hardware bounds checking `:checked t`, enforcing slice length on every global load/store/atomic):
+;;;     1. dw-gpu-q6-kernel            : Fused filter + f64 revenue dot-product (shared-mem tree reduction)
+;;;     2. dw-gpu-q1-kernel            : Fused filter + 6-bucket GROUP BY COUNT(*) & f64 SUM(ep*(1-disc))
+;;;     3. dw-gpu-group-sum-f32-kernel : High-cardinality GROUP BY key SUM(val) via bounds-checked f32 atomics
+;;;     4. dw-gpu-join-agg-kernel      : Coalesced fact x filtered-dim semi-join probe + f64 revenue sum
+;;;     5. dw-gpu-synth-sf10-kernel    : Deterministic in-VRAM TPC-H SF10 columnar synthesizer
+
+(module dw.gpu_kernels
+  (export
+    DW-GPU-BLOCK-SIZE
+    dw-gpu-q6-kernel
+    dw-gpu-q1-kernel
+    dw-gpu-group-sum-f32-kernel
+    dw-gpu-join-agg-kernel
+    dw-gpu-synth-sf10-kernel
+    dw-gpu-synth-shard-kernel
+    dw-gpu-hash-join-agg-kernel
+    dw-gpu-radix-hist-i32-kernel
+    dw-gpu-topn-filter-i32-kernel
+    dw-gpu-feature-pack-f32-kernel
+    dw-gpu-linear-sgd-grad-f32-kernel
+    dw-gpu-hll-sketch-i64-kernel
+    dw-gpu-topk-extract-f64-kernel
+    dw-gpu-win-tile-prefix-f64-kernel
+    dw-gpu-dict-filter-hist-kernel
+    dw-gpu-mlp-fwd-bwd-f32-kernel
+    dw-gpu-bitunpack-i32-kernel
+    dw-gpu-gather-f64-kernel
+    dw-gpu-multiway-join-agg-kernel
+    dw-gpu-case-ratio-agg-kernel
+    dw-gpu-semi-anti-filter-kernel
+    dw-gpu-vram-feature-norm-f32-kernel
+    dw-gpu-plan-route
+    dw-gpu-emit-ptx)
+
+  (import result :as res)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml.ptx_emit :as ptx)
+  (import dw.schema :as s)
+  (import dw.plan :as p)
+
+  ;; Default 1D CUDA thread-block width (256 threads = 8 warps per CTA).
+  (def DW-GPU-BLOCK-SIZE () -> i64 256)
+
+  ;; Compile an Alien-S-GPU def-kernel AST and statically verify it via `ml.gpu_verify/verify-kernel`.
+  (def- compile-verify-gir ((ast any)) -> (res/Result ir/GirKernel s/DwErr)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (eq (car pr) 'err)
+        (res/Err (s/DwErrInvalidArg (cat "gpu_kernels parse error: " (str (cdr pr)))))
+        (let* ((k (cdr pr))
+               (vr (gv/verify-kernel k)))
+          (if (eq (car vr) 'err)
+            (res/Err (s/DwErrInvalidArg (cat "gpu_kernels verify error: " (str (cdr vr)))))
+            (res/Ok k))))))
+
+  ;; Build shared-memory power-of-two reduction tree statements over `smem` from `stride` down to 1.
+  (def- make-smem-fold ((smem sym) (stride i64)) -> (list any)
+    (if (fx<= stride 0)
+      nil
+      (cons (list 'if (list '< 'tid stride)
+                  (list 'shared-put! smem 'tid
+                        (list '+ (list 'shared-at smem 'tid)
+                              (list 'shared-at smem (list '+ 'tid stride)))))
+            (cons '(sync-threads) (make-smem-fold smem (fx/ stride 2))))))
+
+  ;; Emit verified NVIDIA PTX assembly for an OLAP GirKernel targeting `arch` (e.g. 'sm_80 or 'sm_90).
+  (def dw-gpu-emit-ptx ((k ir/GirKernel) (arch sym)) -> (res/Result str s/DwErr)
+    (let ((vr (gv/verify-kernel k)))
+      (cond
+        ((eq (car vr) 'err)
+         (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx verify failed: " (str (cdr vr))))))
+        ((not (ir/girkernel-checked k))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-emit-ptx requires a :checked t kernel")))
+        (t
+         (let ((er (ptx/emit-ptx k arch)))
+           (if (eq (car er) 'err)
+             (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx emit failed: " (str (cdr er)))))
+             (res/Ok (str (cdr er)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Fused TPC-H Q6 Filter + Exact f64 Revenue Dot-Product Kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify fused Q6 kernel:
+  ;;   SELECT SUM(ep * disc) WHERE sd >= sd_lo AND sd <= sd_hi AND qty < qty_hi AND disc >= d_lo AND disc <= d_hi
+  ;; Writes one exact f64 partial sum per CUDA block into `out[bid]` (zero atomic contention!).
+  (def dw-gpu-q6-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((tree (make-smem-fold 'sdata 128))
+           (finish (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                           (append tree (list '(if (= tid 0) (put! out bid (shared-at sdata 0)))))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (acc f64 0.0))
+                             (cons '(while (< i n)
+                                      (let ((s i32 (at sd i)))
+                                        (if (and (>= s sd_lo) (<= s sd_hi))
+                                          (if (< (at qty i) qty_hi)
+                                            (let ((d f64 (at disc i)))
+                                              (if (and (>= d d_lo) (<= d d_hi))
+                                                (set! acc (+ acc (* (at ep i) d))))))))
+                                      (set! i (+ i stride)))
+                                   finish)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_q6_f64
+              '((sd (slice i32 global))
+                (qty (slice i32 global))
+                (ep (slice f64 global))
+                (disc (slice f64 global))
+                (out (slice f64 global mut))
+                (n i64)
+                (sd_lo i32)
+                (sd_hi i32)
+                (qty_hi i32)
+                (d_lo f64)
+                (d_hi f64))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Fused TPC-H Q1 Filter + 6-Bucket Grouped Count & Exact f64 Revenue Kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build shared-memory block reduction statements for one Q1 bucket `b` (`rvar` f64, `cvar` i64).
+  (def- q1-reduce-bucket ((b i64) (rvar sym) (cvar sym)) -> (list any)
+    (append (list (list 'shared-put! 'srev 'tid rvar)
+                  (list 'shared-put! 'scnt 'tid cvar)
+                  '(sync-threads))
+            (append (make-smem-fold 'srev 128)
+                    (append (make-smem-fold 'scnt 128)
+                            (list (list 'if '(= tid 0)
+                                        (list 'progn
+                                              (list 'put! 'out_rev (list '+ '(* bid (cast i64 6)) (list 'cast 'i64 b))
+                                                    '(shared-at srev 0))
+                                              (list 'put! 'out_cnt (list '+ '(* bid (cast i64 6)) (list 'cast 'i64 b))
+                                                    '(shared-at scnt 0))))
+                                  '(sync-threads))))))
+
+  ;; Synthesize & verify fused Q1 6-bucket kernel:
+  ;;   SELECT rf, ls, COUNT(*), SUM(ep * (1.0 - disc)) WHERE sd <= sd_hi GROUP BY rf*2 + ls
+  ;; Accumulates 6 exact f64 + 6 exact i64 register buckets per thread, then reduces per block.
+  (def dw-gpu-q1-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((fin (append (q1-reduce-bucket 0 'r0 'c0)
+                        (append (q1-reduce-bucket 1 'r1 'c1)
+                                (append (q1-reduce-bucket 2 'r2 'c2)
+                                        (append (q1-reduce-bucket 3 'r3 'c3)
+                                                (append (q1-reduce-bucket 4 'r4 'c4)
+                                                        (q1-reduce-bucket 5 'r5 'c5)))))))
+           (loop-stmt
+             '(while (< i n)
+                (if (<= (at sd i) sd_hi)
+                  (let* ((b i32 (+ (* (at rf i) 2) (at ls i)))
+                         (rv f64 (* (at ep i) (- 1.0 (at disc i)))))
+                    (if (= b 0) (progn (set! r0 (+ r0 rv)) (set! c0 (+ c0 (cast i64 1)))))
+                    (if (= b 1) (progn (set! r1 (+ r1 rv)) (set! c1 (+ c1 (cast i64 1)))))
+                    (if (= b 2) (progn (set! r2 (+ r2 rv)) (set! c2 (+ c2 (cast i64 1)))))
+                    (if (= b 3) (progn (set! r3 (+ r3 rv)) (set! c3 (+ c3 (cast i64 1)))))
+                    (if (= b 4) (progn (set! r4 (+ r4 rv)) (set! c4 (+ c4 (cast i64 1)))))
+                    (if (= b 5) (progn (set! r5 (+ r5 rv)) (set! c5 (+ c5 (cast i64 1)))))))
+                (set! i (+ i stride))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (r0 f64 0.0) (r1 f64 0.0) (r2 f64 0.0)
+                               (r3 f64 0.0) (r4 f64 0.0) (r5 f64 0.0)
+                               (c0 i64 (cast i64 0)) (c1 i64 (cast i64 0)) (c2 i64 (cast i64 0))
+                               (c3 i64 (cast i64 0)) (c4 i64 (cast i64 0)) (c5 i64 (cast i64 0)))
+                             (cons loop-stmt fin)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_q1_6bkt
+              '((sd (slice i32 global))
+                (rf (slice i32 global))
+                (ls (slice i32 global))
+                (ep (slice f64 global))
+                (disc (slice f64 global))
+                (out_rev (slice f64 global mut))
+                (out_cnt (slice i64 global mut))
+                (n i64)
+                (sd_hi i32))
+              '(:block (256 1 1) :smem ((srev f64 256) (scnt i64 256)) :checked t)
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. High-Cardinality GROUP BY key SUM(val) Kernel (f32 Hardware Atomics)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify high-cardinality GROUP BY key SUM(val) kernel with strict [0..n_groups) bounds check.
+  (def dw-gpu-group-sum-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_group_sum_f32
+         ((keys (slice i32 global))
+          (vals (slice f32 global))
+          (out (slice f32 global mut))
+          (n i64)
+          (n_groups i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((k i64 (cast i64 (at keys i))))
+               (if (and (>= k (cast i64 0)) (< k n_groups))
+                 (atomic-add out k (at vals i))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Fused GPU Direct Semi-Join Probe + Filtered Revenue Aggregation Kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify fused fact x dim semi-join probe + exact f64 revenue aggregation kernel.
+  (def dw-gpu-join-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((tree (make-smem-fold 'sdata 128))
+           (finish (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                           (append tree (list '(if (= tid 0) (put! out bid (shared-at sdata 0)))))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (acc f64 0.0))
+                             (cons '(while (< i n)
+                                      (let ((fk i64 (cast i64 (at fact_fk i))))
+                                        (if (and (>= fk (cast i64 0)) (< fk dim_n))
+                                          (if (!= (at dim_mask fk) 0)
+                                            (set! acc (+ acc (* (at fact_ep i) (- 1.0 (at fact_disc i))))))))
+                                      (set! i (+ i stride)))
+                                   finish)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_join_agg_f64
+              '((fact_fk (slice i32 global))
+                (fact_ep (slice f64 global))
+                (fact_disc (slice f64 global))
+                (dim_mask (slice i32 global))
+                (out (slice f64 global mut))
+                (n i64)
+                (dim_n i64))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Deterministic In-VRAM Columnar TPC-H SF10 Synthesizer Kernel (60M-100M+ rows)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize deterministic TPC-H SF10 columnar tables directly in GPU VRAM (matches CPU/DuckDB bit-for-bit!).
+  (def dw-gpu-synth-sf10-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_synth_sf10
+         ((sd (slice i32 global mut))
+          (qty (slice i32 global mut))
+          (rf (slice i32 global mut))
+          (ls (slice i32 global mut))
+          (fk (slice i32 global mut))
+          (gkey (slice i32 global mut))
+          (ep (slice f64 global mut))
+          (disc (slice f64 global mut))
+          (fv (slice f32 global mut))
+          (n i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((ok i64 (/ i (cast i64 4)))
+                    (q i64 (+ (cast i64 1) (% i (cast i64 50))))
+                    (pk i64 (% (+ (* i (cast i64 31)) (cast i64 7)) (cast i64 1000))))
+               (put! sd i (cast i32 (+ (+ (% ok (cast i64 2500)) (cast i64 1)) (% i (cast i64 120)))))
+               (put! qty i (cast i32 q))
+               (put! rf i (cast i32 (% i (cast i64 3))))
+               (put! ls i (cast i32 (% i (cast i64 2))))
+               (put! fk i (cast i32 (% ok (cast i64 1500000))))
+               (put! gkey i (cast i32 (% (+ (* i (cast i64 31)) (cast i64 7)) (cast i64 100000))))
+               (put! ep i (* (cast f64 q) (+ 100.0 (* (cast f64 pk) 0.5))))
+               (put! disc i (* (cast f64 (% i (cast i64 11))) 0.01))
+               (put! fv i (cast f32 (+ 1.0 (* (cast f64 (% i (cast i64 10))) 0.5)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Wave 6B Multi-GPU Sharded Synthesizer Kernel (600M - 1B+ rows across 4-8 GPUs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize deterministic row shard [row_offset .. row_offset + n) directly in GPU VRAM.
+  (def dw-gpu-synth-shard-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_synth_shard
+         ((sd (slice i32 global mut))
+          (qty (slice i32 global mut))
+          (rf (slice i32 global mut))
+          (ls (slice i32 global mut))
+          (fk (slice i32 global mut))
+          (gkey (slice i32 global mut))
+          (ep (slice f64 global mut))
+          (disc (slice f64 global mut))
+          (fv (slice f32 global mut))
+          (n i64)
+          (row_offset i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((gi i64 (+ row_offset i))
+                    (ok i64 (/ gi (cast i64 4)))
+                    (q i64 (+ (cast i64 1) (% gi (cast i64 50))))
+                    (pk i64 (% (+ (* gi (cast i64 31)) (cast i64 7)) (cast i64 1000))))
+               (put! sd i (cast i32 (+ (+ (% ok (cast i64 2500)) (cast i64 1)) (% gi (cast i64 120)))))
+               (put! qty i (cast i32 q))
+               (put! rf i (cast i32 (% gi (cast i64 3))))
+               (put! ls i (cast i32 (% gi (cast i64 2))))
+               (put! fk i (cast i32 (% (+ (* ok (cast i64 13)) (cast i64 5)) (cast i64 2000000))))
+               (put! gkey i (cast i32 (% (+ (* gi (cast i64 31)) (cast i64 7)) (cast i64 100000))))
+               (put! ep i (* (cast f64 q) (+ 100.0 (* (cast f64 pk) 0.5))))
+               (put! disc i (* (cast f64 (% gi (cast i64 11))) 0.01))
+               (put! fv i (cast f32 (+ 1.0 (* (cast f64 (% gi (cast i64 10))) 0.5)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Wave 6B Open-Addressing GPU Hash-Join Probe + f64 Revenue Aggregation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify GPU open-addressing hash-join probe + f64 revenue aggregation kernel.
+  ;; Uses power-of-2 mask `ht_mask >= 0`, Murmur3 fmix32 avalanche, empty-key sentinel `-1`, and full-table linear probe.
+  (def dw-gpu-hash-join-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((tree (make-smem-fold 'sdata 128))
+           (finish (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                           (append tree (list '(if (= tid 0) (put! out bid (shared-at sdata 0)))))))
+           (probe-loop
+             '(if (>= ht_mask (cast i64 0))
+                (while (< i n)
+                  (let ((k i32 (at fact_fk i)))
+                    (if (!= k -1)
+                      (let* ((u0 u32 (cast u32 k))
+                             (u1 u32 (bit-xor u0 (shr u0 (cast u32 16))))
+                             (u2 u32 (* u1 (cast u32 -2048144789)))
+                             (u3 u32 (bit-xor u2 (shr u2 (cast u32 13))))
+                             (u4 u32 (* u3 (cast u32 -1028477387)))
+                             (u5 u32 (bit-xor u4 (shr u4 (cast u32 16))))
+                             (slot i64 (bit-and (cast i64 u5) ht_mask))
+                             (steps i64 (cast i64 0))
+                             (done i32 0))
+                        (while (and (= done 0) (<= steps ht_mask))
+                          (let ((hk i32 (at ht_keys slot)))
+                            (if (= hk k)
+                              (progn
+                                (set! acc (+ acc (* (* (at fact_ep i) (- 1.0 (at fact_disc i))) (at ht_mult slot))))
+                                (set! done 1))
+                              (if (= hk -1)
+                                (set! done 1)
+                                (progn
+                                  (set! slot (bit-and (+ slot (cast i64 1)) ht_mask))
+                                  (set! steps (+ steps (cast i64 1)))))))))))
+                  (set! i (+ i stride)))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (acc f64 0.0))
+                             (cons probe-loop finish)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_hash_join_agg_f64
+              '((fact_fk (slice i32 global))
+                (fact_ep (slice f64 global))
+                (fact_disc (slice f64 global))
+                (ht_keys (slice i32 global))
+                (ht_mult (slice f64 global))
+                (out (slice f64 global mut))
+                (n i64)
+                (ht_mask i64))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Wave 6B GPU Radix-Pass 256-Bin Histogram & Threshold Top-N Filter Kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify GPU 64-way bank-striped 256-bin radix histogram (16,384 i32 slots = 64 KiB L2-resident)
+  ;; on non-negative i32 keys `((k >> shift) & 255)` within `[lo_val..hi_val]`, eliminating single-bucket atomic contention.
+  (def dw-gpu-radix-hist-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_radix_hist_i32
+         ((keys (slice i32 global))
+          (out_hist (slice i32 global mut))
+          (n i64)
+          (shift i32)
+          (lo_val i32)
+          (hi_val i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stripe_off i64 (* (bit-and bid (cast i64 63)) (cast i64 256)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((v i32 (at keys i)))
+               (if (and (>= v lo_val) (<= v hi_val))
+                 (let ((b i64 (cast i64 (bit-and (shr v shift) 255))))
+                   (atomic-add out_hist (+ stripe_off b) 1))))
+             (set! i (+ i stride)))))))
+
+  ;; Synthesize & verify GPU bounded-range Top-N candidate compaction kernel (`lo_val <= v <= hi_val` -> atomic append).
+  ;; Writes total matching count to `out_cnt[0]` and stores bounded pairs `(out_val[slot], out_idx[slot])`.
+  (def dw-gpu-topn-filter-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_topn_filter_i32
+         ((keys (slice i32 global))
+          (out_val (slice i32 global mut))
+          (out_idx (slice i64 global mut))
+          (out_cnt (slice i32 global mut))
+          (n i64)
+          (row_offset i64)
+          (lo_val i32)
+          (hi_val i32)
+          (max_out i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((v i32 (at keys i)))
+               (if (and (>= v lo_val) (<= v hi_val))
+                 (let ((slot i32 (atomic-add out_cnt (cast i64 0) 1)))
+                   (if (and (>= slot 0) (< slot max_out))
+                     (progn
+                       (put! out_val (cast i64 slot) v)
+                       (put! out_idx (cast i64 slot) (+ row_offset i)))))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Wave 7C Zero-Copy GPU VRAM OLAP -> Alien-ML Verified PTX Kernels (11/11!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 10: Fused OLAP filter + dense [K, 4] f32 feature matrix & f32 label compaction DIRECTLY in GPU VRAM!
+  ;; Reads columnar (sd, qty, ep, disc) in HBM2e, filters (d_lo <= sd <= d_hi && qty < q_hi), atomically claims
+  ;; a row slot in [0..max_rows), and writes 4 normalized f32 features + 1 f32 target label with ZERO CPU copy!
+  (def dw-gpu-feature-pack-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_feature_pack_f32
+         ((sd (slice i32 global))
+          (qty (slice i32 global))
+          (ep (slice f64 global))
+          (disc (slice f64 global))
+          (out_x (slice f32 global mut))
+          (out_y (slice f32 global mut))
+          (out_cnt (slice i32 global mut))
+          (n i64)
+          (d_lo i32)
+          (d_hi i32)
+          (q_hi i32)
+          (max_rows i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((d i32 (at sd i))
+                   (q i32 (at qty i)))
+               (if (and (>= d d_lo) (<= d d_hi) (< q q_hi))
+                 (let ((slot i32 (atomic-add out_cnt (cast i64 0) 1)))
+                   (if (and (>= slot 0) (< slot max_rows))
+                     (let* ((e f64 (at ep i))
+                            (dc f64 (at disc i))
+                            (net f64 (* e (- 1.0 dc)))
+                            (base i64 (* (cast i64 slot) (cast i64 4))))
+                       (put! out_x base (cast f32 (* e 0.001)))
+                       (put! out_x (+ base (cast i64 1)) (cast f32 (* dc 10.0)))
+                       (put! out_x (+ base (cast i64 2)) (cast f32 (* (cast f64 q) 0.02)))
+                       (put! out_x (+ base (cast i64 3)) (cast f32 (* net 0.001)))
+                       (put! out_y (cast i64 slot) (cast f32 (+ (* net 0.0005) (* (cast f64 q) 0.01)))))))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 11: Direct in-VRAM ML Linear Model Forward + MSE Loss + 4-Feature Gradient Accumulation!
+  ;; Consumes `x_mat` [nrows, 4] and `y_vec` [nrows] directly from `dw_gpu_feature_pack_f32` in HBM2e
+  ;; (ZERO GPU->CPU->GPU bounce!), reducing partial [grad0, grad1, grad2, grad3, loss] into `out_grad[5]` via
+  ;; shared-memory tree reduction + single block-level atomic-add!
+  (def dw-gpu-linear-sgd-grad-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((t0 (make-smem-fold 'sg0 128)) (t1 (make-smem-fold 'sg1 128))
+           (t2 (make-smem-fold 'sg2 128)) (t3 (make-smem-fold 'sg3 128))
+           (tl (make-smem-fold 'sloss 128))
+           (finish (append
+                     (list '(shared-put! sg0 tid g0) '(shared-put! sg1 tid g1)
+                           '(shared-put! sg2 tid g2) '(shared-put! sg3 tid g3)
+                           '(shared-put! sloss tid ls) '(sync-threads))
+                     (append t0 (append t1 (append t2 (append t3 (append tl
+                       (list '(if (= tid 0)
+                                (progn
+                                  (atomic-add out_grad (cast i64 0) (shared-at sg0 0))
+                                  (atomic-add out_grad (cast i64 1) (shared-at sg1 0))
+                                  (atomic-add out_grad (cast i64 2) (shared-at sg2 0))
+                                  (atomic-add out_grad (cast i64 3) (shared-at sg3 0))
+                                  (atomic-add out_grad (cast i64 4) (shared-at sloss 0))))))))))))
+           (loop-f '(while (< i n)
+                      (let* ((base i64 (* i (cast i64 4)))
+                             (x0 f32 (at x_mat base))
+                             (x1 f32 (at x_mat (+ base (cast i64 1))))
+                             (x2 f32 (at x_mat (+ base (cast i64 2))))
+                             (x3 f32 (at x_mat (+ base (cast i64 3))))
+                             (yh f32 (+ (+ (* x0 w0) (* x1 w1)) (+ (* x2 w2) (* x3 w3))))
+                             (err f32 (- yh (at y_vec i))))
+                        (set! g0 (+ g0 (* err x0)))
+                        (set! g1 (+ g1 (* err x1)))
+                        (set! g2 (+ g2 (* err x2)))
+                        (set! g3 (+ g3 (* err x3)))
+                        (set! ls (+ ls (* err err))))
+                      (set! i (+ i stride))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (w0 f32 (at w_vec (cast i64 0)))
+                               (w1 f32 (at w_vec (cast i64 1)))
+                               (w2 f32 (at w_vec (cast i64 2)))
+                               (w3 f32 (at w_vec (cast i64 3)))
+                               (g0 f32 (cast f32 0.0))
+                               (g1 f32 (cast f32 0.0))
+                               (g2 f32 (cast f32 0.0))
+                               (g3 f32 (cast f32 0.0))
+                               (ls f32 (cast f32 0.0)))
+                             (cons loop-f finish)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_linear_sgd_grad_f32
+              '((x_mat (slice f32 global))
+                (y_vec (slice f32 global))
+                (w_vec (slice f32 global))
+                (out_grad (slice f32 global mut))
+                (n i64))
+              '(:block (256 1 1)
+                :smem ((sg0 f32 256) (sg1 f32 256) (sg2 f32 256) (sg3 f32 256) (sloss f32 256))
+                :checked t)
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Wave 8C Verified PTX Kernels (12..16 / 16!): HLL, Top-K, Window, Dict-LUT & ReLU MLP!
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 12: GPU HyperLogLog Distinct-Count Sketch (p=10 -> 1,024 registers x 32 ranks in L2, check-before-atomic!).
+  (def dw-gpu-hll-sketch-i64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_hll_sketch_i64
+         ((keys (slice i64 global))
+          (out_hist (slice i32 global mut))
+          (n i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((k0 i64 (at keys i))
+                    (m1 i64 (+ (shl (cast i64 668265261) (cast i64 31)) (cast i64 1013904223)))
+                    (m2 i64 (+ (shl (cast i64 374761393) (cast i64 31)) (cast i64 668265263)))
+                    (x0 i64 (bit-xor k0 (shr k0 (cast i64 30))))
+                    (x1 i64 (* x0 m1))
+                    (x2 i64 (bit-xor x1 (shr x1 (cast i64 27))))
+                    (h i64 (* x2 m2))
+                    (reg i64 (bit-and h (cast i64 1023)))
+                    (w i64 (shr h (cast i64 10)))
+                    (rho i64 (cast i64 0)))
+               (while (and (< rho (cast i64 31)) (= (bit-and w (cast i64 1)) (cast i64 0)))
+                 (set! w (shr w (cast i64 1)))
+                 (set! rho (+ rho (cast i64 1))))
+               (let ((slot i64 (+ (* reg (cast i64 32)) rho)))
+                 ;; Pure atomic check-before-increment avoids mixed atomic/non-atomic GPU data races!
+                 (if (= (atomic-add out_hist slot 0) 0)
+                   (atomic-add out_hist slot 1))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 13: GPU Single-Pass Threshold Top-K Compaction (extracts all (key, val) with val >= thresh!).
+  (def dw-gpu-topk-extract-f64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_topk_extract_f64
+         ((keys (slice i64 global))
+          (vals (slice f64 global))
+          (out_keys (slice i64 global mut))
+          (out_vals (slice f64 global mut))
+          (out_cnt (slice i32 global mut))
+          (n i64)
+          (thresh f64)
+          (max_out i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((v f64 (at vals i)))
+               (if (>= v thresh)
+                 (let ((slot i32 (atomic-add out_cnt (cast i64 0) 1)))
+                   (if (and (>= slot 0) (< slot max_out))
+                     (progn
+                       (put! out_keys (cast i64 slot) (at keys i))
+                       (put! out_vals (cast i64 slot) v))))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 14: GPU Window Tile Prefix-Sum (256-row Hillis-Steele double-buffered shared scan + block_sums!).
+  (def- make-hs-step ((src sym) (dst sym) (off i64)) -> (list any)
+    (list (list 'shared-put! dst 'tid
+                (list 'if (list '>= 'tid off)
+                      (list '+ (list 'shared-at src 'tid) (list 'shared-at src (list '- 'tid off)))
+                      (list 'shared-at src 'tid)))
+          '(sync-threads)))
+
+  (def dw-gpu-win-tile-prefix-f64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((steps (append (make-hs-step 'sa 'sb 1)
+                  (append (make-hs-step 'sb 'sa 2)
+                  (append (make-hs-step 'sa 'sb 4)
+                  (append (make-hs-step 'sb 'sa 8)
+                  (append (make-hs-step 'sa 'sb 16)
+                  (append (make-hs-step 'sb 'sa 32)
+                  (append (make-hs-step 'sa 'sb 64)
+                          (make-hs-step 'sb 'sa 128)))))))))
+           (tail (list '(if (< gi n) (put! out_scan gi (shared-at sa tid)))
+                       '(if (and (= tid 255) (< (* bid (cast i64 256)) n))
+                          (put! block_sums bid (shared-at sa 255)))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (gi i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (v0 f64 (if (< gi n) (at vals gi) 0.0)))
+                             (cons '(shared-put! sa tid v0)
+                                   (cons '(sync-threads) (append steps tail)))))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_win_tile_prefix_f64
+              '((vals (slice f64 global))
+                (out_scan (slice f64 global mut))
+                (block_sums (slice f64 global mut))
+                (n i64))
+              '(:block (256 1 1)
+                :smem ((sa f64 256) (sb f64 256))
+                :checked t)
+              body))))
+
+  ;; Kernel 15: GPU Branchless ChunkStrDict LUT Filter + Histogram (ClickBench Q20/Q21 on A100!).
+  ;; `lut[code] in {0, 1}` masks matching dictionary codes; accumulates matching group counts in `out_hist[code]`.
+  (def dw-gpu-dict-filter-hist-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_dict_filter_hist
+         ((codes (slice i32 global))
+          (lut (slice i32 global))
+          (out_hist (slice i32 global mut))
+          (n i64)
+          (dict_len i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((c i32 (at codes i)))
+               (if (and (>= c 0) (< c dict_len))
+                 (if (!= (at lut (cast i64 c)) 0)
+                   (atomic-add out_hist (cast i64 c) 1))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 16: Zero-Copy GPU VRAM OLAP -> Register-Resident 2-Layer ReLU MLP (4 -> 4 -> 1, 25 params) Fwd+Bwd!
+  ;; Consumes compacted VRAM `[nrows, 4]` `x_mat` & `[nrows]` `y_vec` from `dw_gpu_feature_pack_f32` (ZERO CPU copy!).
+  ;; Params layout (25 f32): W1[0..15] (4 units x 4 inputs), b1[16..19], W2[20..23], b2[24].
+  ;; ZERO inner-loop atomics: all 26 accumulators stay in thread registers across the entire grid-stride sweep!
+  (def dw-gpu-mlp-fwd-bwd-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_mlp_fwd_bwd_f32
+         ((x_mat (slice f32 global))
+          (y_vec (slice f32 global))
+          (p (slice f32 global))
+          (out_grad (slice f32 global mut))
+          (n i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                (w00 f32 (at p (cast i64 0)))  (w01 f32 (at p (cast i64 1)))  (w02 f32 (at p (cast i64 2)))  (w03 f32 (at p (cast i64 3)))
+                (w10 f32 (at p (cast i64 4)))  (w11 f32 (at p (cast i64 5)))  (w12 f32 (at p (cast i64 6)))  (w13 f32 (at p (cast i64 7)))
+                (w20 f32 (at p (cast i64 8)))  (w21 f32 (at p (cast i64 9)))  (w22 f32 (at p (cast i64 10))) (w23 f32 (at p (cast i64 11)))
+                (w30 f32 (at p (cast i64 12))) (w31 f32 (at p (cast i64 13))) (w32 f32 (at p (cast i64 14))) (w33 f32 (at p (cast i64 15)))
+                (b0 f32 (at p (cast i64 16))) (b1 f32 (at p (cast i64 17))) (b2 f32 (at p (cast i64 18))) (b3 f32 (at p (cast i64 19)))
+                (v0 f32 (at p (cast i64 20))) (v1 f32 (at p (cast i64 21))) (v2 f32 (at p (cast i64 22))) (v3 f32 (at p (cast i64 23)))
+                (bo f32 (at p (cast i64 24)))
+                (g00 f32 (cast f32 0.0)) (g01 f32 (cast f32 0.0)) (g02 f32 (cast f32 0.0)) (g03 f32 (cast f32 0.0))
+                (g10 f32 (cast f32 0.0)) (g11 f32 (cast f32 0.0)) (g12 f32 (cast f32 0.0)) (g13 f32 (cast f32 0.0))
+                (g20 f32 (cast f32 0.0)) (g21 f32 (cast f32 0.0)) (g22 f32 (cast f32 0.0)) (g23 f32 (cast f32 0.0))
+                (g30 f32 (cast f32 0.0)) (g31 f32 (cast f32 0.0)) (g32 f32 (cast f32 0.0)) (g33 f32 (cast f32 0.0))
+                (gb0 f32 (cast f32 0.0)) (gb1 f32 (cast f32 0.0)) (gb2 f32 (cast f32 0.0)) (gb3 f32 (cast f32 0.0))
+                (gv0 f32 (cast f32 0.0)) (gv1 f32 (cast f32 0.0)) (gv2 f32 (cast f32 0.0)) (gv3 f32 (cast f32 0.0))
+                (gbo f32 (cast f32 0.0)) (ls f32 (cast f32 0.0)))
+           (while (< i n)
+             (let* ((base i64 (* i (cast i64 4)))
+                    (x0 f32 (at x_mat base))
+                    (x1 f32 (at x_mat (+ base (cast i64 1))))
+                    (x2 f32 (at x_mat (+ base (cast i64 2))))
+                    (x3 f32 (at x_mat (+ base (cast i64 3))))
+                    (z0 f32 (+ (+ (+ (* x0 w00) (* x1 w01)) (+ (* x2 w02) (* x3 w03))) b0))
+                    (z1 f32 (+ (+ (+ (* x0 w10) (* x1 w11)) (+ (* x2 w12) (* x3 w13))) b1))
+                    (z2 f32 (+ (+ (+ (* x0 w20) (* x1 w21)) (+ (* x2 w22) (* x3 w23))) b2))
+                    (z3 f32 (+ (+ (+ (* x0 w30) (* x1 w31)) (+ (* x2 w32) (* x3 w33))) b3))
+                    (a0 f32 (if (> z0 (cast f32 0.0)) z0 (cast f32 0.0)))
+                    (a1 f32 (if (> z1 (cast f32 0.0)) z1 (cast f32 0.0)))
+                    (a2 f32 (if (> z2 (cast f32 0.0)) z2 (cast f32 0.0)))
+                    (a3 f32 (if (> z3 (cast f32 0.0)) z3 (cast f32 0.0)))
+                    (yh f32 (+ (+ (+ (* a0 v0) (* a1 v1)) (+ (* a2 v2) (* a3 v3))) bo))
+                    (err f32 (- yh (at y_vec i))))
+               (set! ls (+ ls (* err err)))
+               (set! gbo (+ gbo err))
+               (set! gv0 (+ gv0 (* err a0))) (set! gv1 (+ gv1 (* err a1)))
+               (set! gv2 (+ gv2 (* err a2))) (set! gv3 (+ gv3 (* err a3)))
+               (if (> z0 (cast f32 0.0))
+                 (let ((d0 f32 (* err v0)))
+                   (set! gb0 (+ gb0 d0)) (set! g00 (+ g00 (* d0 x0))) (set! g01 (+ g01 (* d0 x1)))
+                   (set! g02 (+ g02 (* d0 x2))) (set! g03 (+ g03 (* d0 x3)))))
+               (if (> z1 (cast f32 0.0))
+                 (let ((d1 f32 (* err v1)))
+                   (set! gb1 (+ gb1 d1)) (set! g10 (+ g10 (* d1 x0))) (set! g11 (+ g11 (* d1 x1)))
+                   (set! g12 (+ g12 (* d1 x2))) (set! g13 (+ g13 (* d1 x3)))))
+               (if (> z2 (cast f32 0.0))
+                 (let ((d2 f32 (* err v2)))
+                   (set! gb2 (+ gb2 d2)) (set! g20 (+ g20 (* d2 x0))) (set! g21 (+ g21 (* d2 x1)))
+                   (set! g22 (+ g22 (* d2 x2))) (set! g23 (+ g23 (* d2 x3)))))
+               (if (> z3 (cast f32 0.0))
+                 (let ((d3 f32 (* err v3)))
+                   (set! gb3 (+ gb3 d3)) (set! g30 (+ g30 (* d3 x0))) (set! g31 (+ g31 (* d3 x1)))
+                   (set! g32 (+ g32 (* d3 x2))) (set! g33 (+ g33 (* d3 x3))))))
+             (set! i (+ i stride)))
+           (atomic-add out_grad (cast i64 0) g00)  (atomic-add out_grad (cast i64 1) g01)
+           (atomic-add out_grad (cast i64 2) g02)  (atomic-add out_grad (cast i64 3) g03)
+           (atomic-add out_grad (cast i64 4) g10)  (atomic-add out_grad (cast i64 5) g11)
+           (atomic-add out_grad (cast i64 6) g12)  (atomic-add out_grad (cast i64 7) g13)
+           (atomic-add out_grad (cast i64 8) g20)  (atomic-add out_grad (cast i64 9) g21)
+           (atomic-add out_grad (cast i64 10) g22) (atomic-add out_grad (cast i64 11) g23)
+           (atomic-add out_grad (cast i64 12) g30) (atomic-add out_grad (cast i64 13) g31)
+           (atomic-add out_grad (cast i64 14) g32) (atomic-add out_grad (cast i64 15) g33)
+           (atomic-add out_grad (cast i64 16) gb0) (atomic-add out_grad (cast i64 17) gb1)
+           (atomic-add out_grad (cast i64 18) gb2) (atomic-add out_grad (cast i64 19) gb3)
+           (atomic-add out_grad (cast i64 20) gv0) (atomic-add out_grad (cast i64 21) gv1)
+           (atomic-add out_grad (cast i64 22) gv2) (atomic-add out_grad (cast i64 23) gv3)
+           (atomic-add out_grad (cast i64 24) gbo) (atomic-add out_grad (cast i64 25) ls)))))
+
+  ;; ===========================================================================
+  ;; Wave 9C Kernels 17..22 (22/22 Statically Verified PTX Kernels on sm_80+sm_90)
+  ;; ===========================================================================
+
+  ;; Kernel 17: GPU Bit-Packed i32 Decompressor (`ALNDW1`/Parquet bit-pack -> HBM2e i32 vector)
+  ;; Unpacks `bit_w`-bit integers (`1 <= bit_w <= 32`, handling 32-bit word straddling) + `base_val`.
+  (def dw-gpu-bitunpack-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_bitunpack_i32
+         ((packed (slice i32 global)) (out_vals (slice i32 global mut))
+          (n i64) (bit_w i32) (mask_w i32) (base_val i32))
+         (:block (256 1 1) :checked t)
+         (if (or (< bit_w 1) (> bit_w 32))
+           (return))
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (bw i64 (cast i64 bit_w))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((bpos i64 (* i bw))
+                    (widx i64 (shr bpos (cast i64 5)))
+                    (boff i32 (cast i32 (bit-and bpos (cast i64 31))))
+                    (w0 u32 (cast u32 (at packed widx)))
+                    (lo u32 (shr w0 (cast u32 boff)))
+                    (raw u32 (if (> (+ boff bit_w) 32)
+                               (bit-or lo (shl (cast u32 (at packed (+ widx (cast i64 1))))
+                                               (cast u32 (- 32 boff))))
+                               lo))
+                    (v0 i32 (bit-and (cast i32 raw) mask_w)))
+               (put! out_vals i (+ base_val v0)))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 18: GPU Bounds-Checked Late-Materialization f64 Gather (`out[i] = src[idx[i]]`)
+  (def dw-gpu-gather-f64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_gather_f64
+         ((src (slice f64 global)) (idxs (slice i32 global)) (out_vals (slice f64 global mut))
+          (n_idx i64) (s_lim i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n_idx)
+             (let ((r i64 (cast i64 (at idxs i))))
+               (if (and (>= r (cast i64 0)) (< r s_lim))
+                 (put! out_vals i (at src r))
+                 (put! out_vals i (cast f64 0.0))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 19: GPU Fused 3-Table Star-Join + Range Filter + Grouped SUM(price*(1-disc)) (TPC-H Q3/Q5/Q7/Q10!)
+  ;; Probes TWO build-side direct tables (`ht_a[ka] >= 0` AND `ht_b[kb] >= 0`) in registers -> atomic group f32 sum!
+  (def dw-gpu-multiway-join-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_multiway_join_agg
+         ((fk_a (slice i32 global)) (fk_b (slice i32 global)) (ship (slice i32 global))
+          (ep (slice f64 global)) (disc (slice f64 global))
+          (ht_a (slice i32 global)) (ht_b (slice i32 global))
+          (out_sum (slice f32 global mut)) (out_cnt (slice i32 global mut))
+          (n i64) (a_cap i64) (b_cap i64) (d_lo i32) (d_hi i32) (n_grps i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((sd i32 (at ship i)))
+               (if (and (>= sd d_lo) (< sd d_hi))
+                 (let ((ka i64 (cast i64 (at fk_a i))))
+                   (if (and (>= ka (cast i64 0)) (< ka a_cap))
+                     (let ((ga i32 (at ht_a ka)))
+                       (if (>= ga 0)
+                         (let ((kb i64 (cast i64 (at fk_b i))))
+                           (if (and (>= kb (cast i64 0)) (< kb b_cap))
+                             (let ((gb i32 (at ht_b kb)))
+                               (if (>= gb 0)
+                                 (let ((grp i64 (cast i64 gb)))
+                                   (if (and (>= grp (cast i64 0)) (< grp n_grps))
+                                     (let ((rev f32 (cast f32 (* (at ep i) (- (cast f64 1.0) (at disc i))))))
+                                       (atomic-add out_sum grp rev)
+                                       (atomic-add out_cnt grp 1))))))))))))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 20: GPU Fused Join + Conditional CASE Ratio Aggregator (TPC-H Q8 / Q14!)
+  ;; Computes (SUM(CASE WHEN dim_flag[fk] != 0 THEN ep*(1-disc) ELSE 0 END), SUM(ep*(1-disc))) via shared-mem tree!
+  (def dw-gpu-case-ratio-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((bs (DW-GPU-BLOCK-SIZE))
+           (fold-num (make-smem-fold 's_num (fx/ bs 2)))
+           (fold-den (make-smem-fold 's_den (fx/ bs 2))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_case_ratio_agg
+              '((fk (slice i32 global)) (ship (slice i32 global)) (ep (slice f64 global)) (disc (slice f64 global))
+                (dim_flag (slice i32 global)) (out_num (slice f64 global mut)) (out_den (slice f64 global mut))
+                (n i64) (dim_cap i64) (d_lo i32) (d_hi i32))
+              '(:block (256 1 1)
+                :smem ((s_num f64 256) (s_den f64 256))
+                :checked t)
+              (append
+                (list 'let*
+                      (list '(tid i32 (tid-x))
+                            '(bid i64 (cast i64 (bid-x)))
+                            '(stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                            '(acc_n f64 (cast f64 0.0))
+                            '(acc_d f64 (cast f64 0.0))
+                            '(i i64 (+ (* bid (cast i64 256)) (cast i64 tid))))
+                      '(while (< i n)
+                         (let ((sd i32 (at ship i)))
+                           (if (and (>= sd d_lo) (< sd d_hi))
+                             (let ((k i64 (cast i64 (at fk i))))
+                               (if (and (>= k (cast i64 0)) (< k dim_cap))
+                                 (let* ((fl i32 (at dim_flag k))
+                                        (rev f64 (* (at ep i) (- (cast f64 1.0) (at disc i)))))
+                                   (set! acc_d (+ acc_d rev))
+                                   (if (!= fl 0) (set! acc_n (+ acc_n rev))))))))
+                         (set! i (+ i stride)))
+                      '(shared-put! s_num tid acc_n)
+                      '(shared-put! s_den tid acc_d)
+                      '(sync-threads))
+                fold-num
+                fold-den
+                (list '(if (= tid 0)
+                         (progn
+                           (put! out_num bid (shared-at s_num 0))
+                           (put! out_den bid (shared-at s_den 0))))))))))
+
+  ;; Kernel 21: GPU Coalesced SEMI / ANTI Bitset Filter + Row-Index Compaction (TPC-H Q4/Q16/Q21/Q22!)
+  ;; `is_anti == 0` -> SEMI (keep present); `is_anti != 0` -> ANTI (keep absent).
+  (def dw-gpu-semi-anti-filter-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_semi_anti_filter
+         ((fk (slice i32 global)) (bs_words (slice i32 global))
+          (out_idx (slice i32 global mut)) (out_cnt (slice i32 global mut))
+          (n i64) (bs_cap i64) (max_out i64) (is_anti i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((k i64 (cast i64 (at fk i)))
+                    (in_r i32 (if (and (>= k (cast i64 0)) (< k bs_cap)) 1 0))
+                    (hit i32 (if (!= in_r 0)
+                               (let* ((wi i64 (shr k (cast i64 5)))
+                                      (bi i32 (cast i32 (bit-and k (cast i64 31))))
+                                      (w0 i32 (at bs_words wi)))
+                                 (if (!= (bit-and (shr w0 bi) 1) 0) 1 0))
+                               0))
+                    (keep i32 (if (= is_anti 0) hit (- 1 hit))))
+               (if (and (!= keep 0) (>= i (cast i64 0)) (<= i (cast i64 2147483647)))
+                 (let ((slot i64 (cast i64 (atomic-add out_cnt (cast i64 0) 1))))
+                   (if (and (>= slot (cast i64 0)) (< slot max_out))
+                     (put! out_idx slot (cast i32 i))))))
+             (set! i (+ i stride)))))))
+
+  ;; Kernel 22: GPU Zero-Copy OLAP -> ml Feature-Store Z-Score Normalization & Label Packing (DDP Ready!)
+  ;; Filters columnar HBM2e rows (`ship >= d_lo`), normalizes 4 features via `(x - mu) * inv_sd` straight into
+  ;; contiguous `[M, 4]` f32 VRAM matrix `x_out` + label `y_out` (zero CPU data-loader bounce!).
+  (def dw-gpu-vram-feature-norm-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_vram_feature_norm_f32
+         ((ship (slice i32 global)) (qty (slice i32 global)) (ep (slice f64 global)) (disc (slice f64 global)) (tax (slice f32 global))
+          (stats (slice f32 global)) (x_out (slice f32 global mut)) (y_out (slice f32 global mut)) (out_cnt (slice i32 global mut))
+          (n i64) (d_lo i32) (max_out i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (m0 f32 (at stats (cast i64 0))) (s0 f32 (at stats (cast i64 1)))
+                (m1 f32 (at stats (cast i64 2))) (s1 f32 (at stats (cast i64 3)))
+                (m2 f32 (at stats (cast i64 4))) (s2 f32 (at stats (cast i64 5)))
+                (m3 f32 (at stats (cast i64 6))) (s3 f32 (at stats (cast i64 7)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (if (>= (at ship i) d_lo)
+               (let ((slot i64 (cast i64 (atomic-add out_cnt (cast i64 0) 1))))
+                 (if (and (>= slot (cast i64 0)) (< slot max_out))
+                   (let* ((q f32 (cast f32 (at qty i)))
+                          (e f32 (cast f32 (at ep i)))
+                          (d f32 (cast f32 (at disc i)))
+                          (t0 f32 (at tax i))
+                          (base i64 (* slot (cast i64 4))))
+                     (put! x_out base (* (- q m0) s0))
+                     (put! x_out (+ base (cast i64 1)) (* (- e m1) s1))
+                     (put! x_out (+ base (cast i64 2)) (* (- d m2) s2))
+                     (put! x_out (+ base (cast i64 3)) (* (- t0 m3) s3))
+                     (put! y_out slot (* (* e (- (cast f32 1.0) d)) (cast f32 0.0001)))))))
+             (set! i (+ i stride)))))))
+
+  ;; Pure (--caps none) GPU AlienQL DwPlan route classifier (safe under --acr as well as stock CUDA!).
+  (def dw-gpu-plan-route ((pl p/DwPlan)) -> str
+    (match pl
+      ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
+       (cond
+         ((and (fx= (pvec-len gcs) 0) (fx= (pvec-len aggs) 1)
+               (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountDistinct t) (_ nil)))
+          "gpu_hll")
+         ((and (fx= (pvec-len gcs) 0) (fx= (pvec-len aggs) 1) (not (null pp))
+               (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggSum t) (_ nil)))
+          "gpu_q6")
+         ((and (fx= (pvec-len gcs) 2) (fx>= (pvec-len aggs) 2)) "gpu_q1")
+         ((fx= (pvec-len gcs) 1) "gpu_grp")
+         (t "cpu_fallback")))
+      ((p/PlanHashAgg (p/PlanHashJoin p/JoinInner _ _ _ _ nil _) _ _) "gpu_join")
+      ((p/PlanTopN _ _ _ _) "gpu_topn")
+      ((p/PlanWindow _ _) "gpu_win")
+      ((p/PlanSort (p/PlanHashAgg _ gcs _) _) (if (fx= (pvec-len gcs) 2) "gpu_q1" "gpu_grp"))
+      (_ "cpu_fallback"))))

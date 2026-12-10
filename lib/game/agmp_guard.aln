@@ -1,0 +1,73 @@
+;;; lib/game/agmp_guard.aln -- Verified AGMP v1 fuel/depth guards & 32-bit IEEE-754 bit canonicalizer.
+;;;
+;;; Float-free, crypto-free, zero imports, first-order single-return fixnum logic using
+;;; exact (hi32, lo32) unsigned 32-bit halves in [0, 4294967295] (zero BigInts).
+;;; Extracted into Lean 4 (`bench/verify/game/GameExtracted.lean`) and proved in
+;;; `bench/verify/game/GameProofs.lean` (obligation G-P3).
+
+(module game.agmp_guard
+  (export agmp-max-fuel agmp-max-depth agmp-w-wrap agmp-w-trap agmp-max-total-ops
+          agmp-err-fuel agmp-err-depth agmp-fuel-step agmp-depth-enter agmp-total-ops-bound
+          agmp-u32? agmp-f64-exp agmp-f64-finite? agmp-f64-neg-zero?
+          agmp-f64-canon-hi agmp-f64-canon-lo agmp-sanitize-f64-unchanged?)
+
+  (def agmp-max-fuel () -> i64 250000)
+  (def agmp-max-depth () -> i64 32)
+  (def agmp-w-wrap () -> i64 14)
+  (def agmp-w-trap () -> i64 24)
+  (def agmp-max-total-ops () -> i64 250038)
+  (def agmp-err-fuel () -> i64 -10)
+  (def agmp-err-depth () -> i64 -11)
+
+  ;; Canonical fuel deduction: rejects non-positive charge (-1) or exhausted fuel (-10).
+  (def agmp-fuel-step ((fuel i64) (w i64)) -> i64
+    (cond
+      ((or (fx<= w 0) (fx< fuel 0) (fx> fuel 250000)) -1)
+      ((fx<= (fx- fuel w) 0) -10)
+      (t (fx- fuel w))))
+
+  ;; Canonical call-depth check: depth >= 32 fails closed with AG_ERR_DEPTH (-11).
+  (def agmp-depth-enter ((depth i64)) -> i64
+    (if (or (fx< depth 0) (fx>= depth 32))
+      -11
+      (fx+ depth 1)))
+
+  ;; Conservative executed-opcode ceiling for a run spending fuel-spent <= 250000.
+  (def agmp-total-ops-bound ((fuel-spent i64)) -> i64
+    (if (or (fx< fuel-spent 0) (fx> fuel-spent 250000))
+      -1
+      (fx+ (fx+ fuel-spent 14) 24)))
+
+  ;; Unsigned 32-bit half range check.
+  (def agmp-u32? ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x 4294967295)))
+
+  ;; Extracts 11-bit IEEE-754 binary64 exponent from hi32.
+  (def agmp-f64-exp ((hi32 i64)) -> i64
+    (fxand (fxshr hi32 20) 2047))
+
+  ;; True iff hi32 represents a finite binary64 (exponent < 2047).
+  (def agmp-f64-finite? ((hi32 i64)) -> bool
+    (and (agmp-u32? hi32) (fx< (agmp-f64-exp hi32) 2047)))
+
+  ;; True iff (hi32, lo32) is IEEE-754 negative zero (0x80000000, 0x00000000).
+  (def agmp-f64-neg-zero? ((hi32 i64) (lo32 i64)) -> bool
+    (and (fx= hi32 2147483648) (fx= lo32 0)))
+
+  ;; Canonical high 32 bits: non-finite or -0.0 maps to +0.0 (0), otherwise preserved.
+  (def agmp-f64-canon-hi ((hi32 i64) (lo32 i64)) -> i64
+    (if (and (agmp-f64-finite? hi32) (agmp-u32? lo32) (not (agmp-f64-neg-zero? hi32 lo32)))
+      hi32
+      0))
+
+  ;; Canonical low 32 bits: non-finite or -0.0 maps to +0.0 (0), otherwise preserved.
+  (def agmp-f64-canon-lo ((hi32 i64) (lo32 i64)) -> i64
+    (if (and (agmp-f64-finite? hi32) (agmp-u32? lo32) (not (agmp-f64-neg-zero? hi32 lo32)))
+      lo32
+      0))
+
+  ;; Exact canonical-unchanged predicate used by ag_restore to reject -0.0 and NaN/Inf.
+  (def agmp-sanitize-f64-unchanged? ((hi32 i64) (lo32 i64)) -> bool
+    (and (agmp-f64-finite? hi32)
+         (agmp-u32? lo32)
+         (not (agmp-f64-neg-zero? hi32 lo32)))))

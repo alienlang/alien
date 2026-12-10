@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; forcing a future whose evaluation failed a second time (inside xa-try) reports the real error message again
+(def boom (x) (if (> x 0) (error "boom-in-future") x))
+(def main () (!try !actors)
+  (let* ((f (future (boom 1)))
+         (r1 (xa-try (lambda () (force f))))
+         (r2 (xa-try (lambda () (force f))))
+         (g (future (boom 2)))
+         (r3 (xa-try (lambda () (force g))))
+         (r4 (xa-try (lambda () (force g)))))
+    (list r1 r2 r3 r4)))

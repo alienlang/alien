@@ -1,0 +1,1990 @@
+;;; xa_self_test.aln -- 100% Pure Native Lisp Zero-Python Verification & Benchmark Suite
+;;; Disjoint xat-* namespace for all helpers + exported (defun xa-cli-main () ...).
+
+;;; ============================================================================
+;;; Section 1: Pure Tail-Recursive String, List, Path & Parsing Utilities
+;;; ============================================================================
+
+;; Discovered pure test-assertion macros (via alien-fmt --discover-macros)
+;; Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
+(defmacro xat-call-ok (bin fn exp msg)
+  `(xat-expect-ok-exact (list ,bin "--call" ,fn) ,exp ,msg))
+
+;; Invoke a command with two leading flags plus `--call` and assert exact trimmed stdout.
+(defmacro xat-cmd-call-ok (bin arg1 arg2 fn exp msg)
+  `(xat-expect-ok-exact (list ,bin ,arg1 ,arg2 "--call" ,fn) ,exp ,msg))
+
+;; Expand a table of subprocess assertions into one eager `xat-first-err` chain: `(:ok argv toks label)`, `(:fail ...)`,
+;; `(:fail-out ...)` and `(:exact argv exp label)` rows splice into `(list ...)`, `(:lean ref row)` skips row without
+;; lean (logged under the row label), and any other form passes through unchanged.
+(defmacro xat-checks (&rest rows)
+  (let* ((call (lambda (fn r toks) (list fn (cons 'list (nth 1 r)) toks (nth 3 r))))
+         (toks (lambda (r) (if (null (nth 2 r)) nil (cons 'list (nth 2 r)))))
+         (conv (lambda (r)
+                 (let ((k (if (pairp r) (car r) nil)))
+                   (cond
+                     ((eq k ':ok) (call 'xat-expect-ok-tokens r (toks r)))
+                     ((eq k ':fail) (call 'xat-expect-fail-tokens r (toks r)))
+                     ((eq k ':fail-out) (call 'xat-expect-fail-stdout-tokens r (toks r)))
+                     ((eq k ':exact) (call 'xat-expect-ok-exact r (nth 2 r)))
+                     (t r)))))
+         (lean (lambda (r)
+                 (if (and (pairp r) (eq (car r) ':lean))
+                   (list 'if (list 'xat-lean-skip (nth 3 (nth 2 r)) (nth 1 r)) nil (conv (nth 2 r)))
+                   (conv r))))
+         (go (lambda (self xs acc)
+               (if (null xs) (reverse acc) (self self (cdr xs) (cons (lean (car xs)) acc))))))
+    (list 'xat-first-err (cons 'list (go go rows nil)))))
+
+;; Bind a `(values ok out ...)` check result and short-circuit to the `out` diagnostic unless `ok`, else evaluate body.
+(defmacro xat-bind-ok (vars call body)
+  `(bind ,vars ,call (if (null ,(car vars)) ,(car (cdr vars)) ,body)))
+
+;; Bind a `(values err ...)` result and short-circuit to `err` when it is non-nil, else evaluate body.
+(defmacro xat-bind-err (vars call body)
+  `(bind ,vars ,call (if (not (null ,(car vars))) ,(car vars) ,body)))
+
+;; Print a phase `[PASS]` banner with the milliseconds elapsed since `t0` and return nil to end an error chain.
+(def xat-pass (t0 name msg) !io
+  (print (cat "  [PASS] " name " (" (str (xat-ms-since t0)) " ms): " msg))
+  nil)
+
+;; Write fixture text to a file under a scratch directory and return its path, so one binding names and populates it.
+(def xat-put-file (dir name text) !fs
+  (let ((p (xat-path-join dir name)))
+    (write-file p text)
+    p))
+
+;; Test whether a substring appears anywhere inside a target string.
+(def xat-contains (hay needle)
+  (fx>= (string-find hay needle 0) 0))
+
+;; Test whether a string begins with a given prefix.
+(def xat-startswith (s pfx)
+  (string-eq-at s 0 pfx))
+
+;; Test whether a string ends with a given suffix.
+(def xat-endswith (s sfx)
+  (let* ((ls (len s))
+         (lf (len sfx)))
+    (if (fx< ls lf)
+      nil
+      (string-eq-at s (fx- ls lf) sfx))))
+
+;; Classify ASCII whitespace byte codes (space, tab, LF, CR).
+(def xat-is-ws-cc (cc)
+  (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
+
+;; Scan backward past trailing LF/CR bytes to normalize subprocess output.
+(def xat-rstrip-nl-loop (s end)
+  (if (fx<= end 0)
+    ""
+    (let ((cc (at s (fx- end 1))))
+      (if (or (fx= cc 10) (fx= cc 13))
+        (xat-rstrip-nl-loop s (fx- end 1))
+        (sub s 0 end)))))
+
+;; Strip trailing newline and carriage-return characters from command output.
+(def xat-rstrip-nl (s)
+  (xat-rstrip-nl-loop s (len s)))
+
+;; Advance past leading ASCII whitespace to find the first non-blank byte offset.
+(def xat-trim-left (s idx n)
+  (cond
+    ((fx>= idx n) n)
+    ((xat-is-ws-cc (at s idx)) (xat-trim-left s (fx+ idx 1) n))
+    (t idx)))
+
+;; Retreat past trailing ASCII whitespace to find the end of trimmed text.
+(def xat-trim-right (s end lo)
+  (cond
+    ((fx<= end lo) lo)
+    ((xat-is-ws-cc (at s (fx- end 1))) (xat-trim-right s (fx- end 1) lo))
+    (t end)))
+
+;; Remove leading and trailing ASCII whitespace for exact output comparisons.
+(def xat-trim (s)
+  (let* ((n (len s))
+         (lo (xat-trim-left s 0 n))
+         (hi (xat-trim-right s n lo)))
+    (if (fx>= lo hi) "" (sub s lo hi))))
+
+;; Scan backward for the final `/` separator in a filesystem path.
+(def xat-last-slash-loop (s idx)
+  (cond
+    ((fx< idx 0) -1)
+    ((fx= (at s idx) 47) idx)
+    (t (xat-last-slash-loop s (fx- idx 1)))))
+
+;; Drop redundant trailing `/` characters from a non-root directory path.
+(def xat-strip-trailing-slash (s end)
+  (if (and (fx> end 1) (fx= (at s (fx- end 1)) 47))
+    (xat-strip-trailing-slash s (fx- end 1))
+    end))
+
+;; Compute a path's parent directory (returning `..` when relative without a slash).
+(def xat-dirname (path)
+  (let* ((end (xat-strip-trailing-slash path (len path)))
+         (idx (xat-last-slash-loop path (fx- end 1))))
+    (cond
+      ((fx< idx 0) "..")
+      ((fx= idx 0) "/")
+      (t (sub path 0 idx)))))
+
+;; Join a directory prefix and child name with a single `/` separator.
+(def xat-path-join (dir name)
+  (let ((n (len dir)))
+    (cond
+      ((fx= n 0) name)
+      ((fx= (at dir (fx- n 1)) 47) (cat dir name))
+      (t (cat dir "/" name)))))
+
+;; Advance past contiguous ASCII decimal digits when parsing telemetry counters.
+(def xat-scan-digits-end (s idx n)
+  (if (fx>= idx n)
+    idx
+    (let ((cc (at s idx)))
+      (if (and (fx>= cc 48) (fx<= cc 57))
+        (xat-scan-digits-end s (fx+ idx 1) n)
+        idx))))
+
+;; Extract the non-negative decimal integer immediately following a marker (e.g., `GC_COLLECTIONS=`), or -1.
+(def xat-extract-int-after (s marker)
+  (let ((pos (string-find s marker 0)))
+    (if (fx< pos 0)
+      -1
+      (let* ((st (fx+ pos (len marker)))
+             (en (xat-scan-digits-end s st (len s))))
+        (if (fx<= en st)
+          -1
+          (int (sub s st en)))))))
+
+;; Scan backward from the end of trimmed text to locate the start of its last line.
+(def xat-last-line-loop (s idx)
+  (cond
+    ((fx< idx 0) 0)
+    ((fx= (at s idx) 10) (fx+ idx 1))
+    (t (xat-last-line-loop s (fx- idx 1)))))
+
+;; Extract the final non-empty trimmed line of CLI stdout for result assertions.
+(def xat-last-nonempty-line (s)
+  (let* ((tr (xat-trim s))
+         (n (len tr)))
+    (if (fx= n 0)
+      ""
+      (let ((st (xat-last-line-loop tr (fx- n 1))))
+        (xat-trim (sub tr st n))))))
+
+;; Tail-recursive list length counter avoiding stack overflow and improper-list crashes on large form lists.
+(def xat-list-len-loop (xs acc)
+  (if (pairp xs) (xat-list-len-loop (cdr xs) (fx+ acc 1)) acc))
+
+;; Compute proper list length for arity and count checks.
+(def xat-list-len (xs)
+  (xat-list-len-loop xs 0))
+
+;; Prepend reversed elements onto a tail list in O(n) time.
+(def xat-rev-prepend (xs tail)
+  (if (null xs) tail (xat-rev-prepend (cdr xs) (cons (car xs) tail))))
+
+;; Concatenate two lists tail-recursively without deep call stacks.
+(def xat-append-list (a b)
+  (xat-rev-prepend (reverse a) b))
+
+;; Compute non-negative elapsed milliseconds since a `sys-time-ns` timestamp.
+(def xat-ms-since (t0) !io
+  (let ((dt (- (sys-time-ns) t0)))
+    (if (< dt 0) 0 (/ dt 1000000))))
+
+;; Truncate long diagnostic strings so failure messages stay concise.
+(def xat-trunc (s maxn)
+  (if (fx<= (len s) maxn) s (sub s 0 maxn)))
+
+;; Generate space-separated `pfx0 pfx1 ...` parameter names for stress tests (e.g., 130-arg calls).
+(def xat-gen-prefixed-loop (pfx cur lim acc)
+  (if (fx>= cur lim)
+    (string-join (reverse acc) " ")
+    (xat-gen-prefixed-loop pfx (fx+ cur 1) lim
+      (cons (cat pfx (str cur)) acc))))
+
+;; Generate space-separated integer literals `cur..lim` for generated call sites.
+(def xat-gen-range-loop (cur lim acc)
+  (if (fx> cur lim)
+    (string-join (reverse acc) " ")
+    (xat-gen-range-loop (fx+ cur 1) lim
+      (cons (str cur) acc))))
+
+;; Verify every required substring appears in output, returning a diagnostic for the first missing token.
+(def xat-check-all-tokens (s toks)
+  (cond
+    ((null toks) nil)
+    ((xat-contains s (car toks)) (xat-check-all-tokens s (cdr toks)))
+    (t (cat "missing token: " (car toks)))))
+
+;; Insert a list of string keys into a HAMT map as a membership set.
+(def xat-map-put-list (m xs)
+  (if (null xs)
+    m
+    (xat-map-put-list (put m (car xs) t) (cdr xs))))
+
+;; Check whether a filesystem path exists via `sys-stat`.
+(def xat-stat-exists (path) !fs-ro
+  (not (null (sys-stat path))))
+
+;;; ============================================================================
+;;; Section 2: Subprocess, Toolchain Verification & Oracle Helpers
+;;; ============================================================================
+
+;;; ---- Optional-tool preflight & [SKIP] accounting (Dependency Preflight Rule) ----
+;;; sys-exec resolves bare names only in /usr/bin:/bin:/usr/local/bin; probe those
+;;; directories plus $HOME/.local/bin (only when the dir and the file are owned by the current uid and not
+;;; other-writable / group-writable-except-own-primary-group; symlinks are followed one level via -L) and exec by absolute path.
+;;; Skips are appended to <td>/skips.log (td located via xa_self_test.* in any path).
+
+;; Probe standard system directories for an executable regular file matching a bare tool name.
+(def xat-which-loop (name dirs) !fs-ro
+  (if (null dirs)
+    ""
+    (let* ((p (cat (car dirs) "/" name))
+           (st (sys-stat p)))
+      (if (and (not (null st)) (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))
+        p
+        (xat-which-loop name (cdr dirs))))))
+
+;; Safely probe `$HOME/.local/bin` for an optional tool only when owned by uid and not group/world-writable.
+(def xat-which-local (name) !exec
+  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+    (if (fx= (car ex) 0) (cadr ex) "")))
+
+;; Resolve an optional host tool's absolute path in system dirs or safe `$HOME/.local/bin`, else `""`.
+(def xat-which (name) (!fs-ro !exec)
+  (let ((p (xat-which-loop name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+    (if (equal p "") (xat-which-local name) p)))
+
+;; Recover the active `xa_self_test.*` scratch root from any temporary file path for skip logging.
+(def xat-td-of (path)
+  (let ((pos (string-find path "xa_self_test." 0)))
+    (if (fx< pos 0)
+      ""
+      (let ((sl (string-find path "/" pos)))
+        (if (fx< sl 0)
+          path
+          (let ((nxt (fx+ sl 1)))
+            (if (string-eq-at path nxt "c_")
+              (let ((sl2 (string-find path "/" nxt)))
+                (if (fx< sl2 0) path (sub path 0 sl2)))
+              (sub path 0 sl))))))))
+
+;; Print a `[SKIP]` notice for a missing optional tool and record it in `skips.log` so it is never counted as PASS.
+(def xat-skip (tool label ref-path) (!io !fs)
+  (let ((td (xat-td-of ref-path)))
+    (print (cat "  [SKIP] " label (if (equal tool "=") "" (cat ": " tool " not found"))))
+    (if (equal td "")
+      nil
+      (let* ((lp (cat td "/skips.log"))
+             (old (if (xat-stat-exists lp) (read-file lp) "")))
+        (write-file lp (cat old tool "|" label "\n"))))
+    nil))
+
+;; Read the accumulated `skips.log` entries from a phase's temp directory.
+(def xat-read-skips (td) !fs
+  (let ((lp (cat td "/skips.log")))
+    (if (xat-stat-exists lp) (read-file lp) "")))
+
+;; Count newline-delimited entries in a string (used to tally logged skips).
+(def xat-count-lines-loop (s idx n acc)
+  (if (fx>= idx n)
+    acc
+    (xat-count-lines-loop s (fx+ idx 1) n (if (fx= (at s idx) 10) (fx+ acc 1) acc))))
+
+;; Locate an executable `lean` binary in safe user install directories or PATH for `--verify` checks.
+(def xat-lean-path () !exec
+  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) "")))
+    (xat-trim (cadr ex))))
+
+;; Returns t (after printing/logging a [SKIP]) when lean is missing, nil when present.
+(def xat-lean-skip (label ref-path) (!io !fs !exec)
+  (if (xat-has-lean-p)
+    nil
+    (progn (xat-skip "lean" label ref-path) t)))
+
+;; Print the resolved path or `MISSING` status for one optional host dependency.
+(def xat-preflight-line (name) (!io !fs-ro !exec)
+  (let ((p (xat-which name)))
+    (print (cat "  " name ": " (if (equal p "") "MISSING (dependent checks will [SKIP])" p)))))
+
+;; Iterate over the optional host toolchain list and print each preflight line.
+(def xat-preflight-loop (names) (!io !fs-ro !exec)
+  (if (null names)
+    nil
+    (progn (xat-preflight-line (car names)) (xat-preflight-loop (cdr names)))))
+
+;; Run the startup dependency preflight banner reporting which optional host tools are present.
+(def xat-preflight () (!io !fs-ro !exec)
+  (print "--- dependency preflight (kernel-only core; these tools are optional) ---")
+  (xat-preflight-loop (list "as" "ld" "objdump" "ldd" "python3" "node" "gcc"))
+  (let ((lp (xat-lean-path)))
+    (print (cat "  lean: " (if (equal lp "") "MISSING (dependent checks will [SKIP])" lp))))
+  (print "--- end preflight ---"))
+
+;; Execute a subprocess and return `(t stdout stderr)` on rc=0 or `(nil diagnostic stdout)` on failure.
+(def xat-exec-check (argv stdin-str label) !exec
+  (let* ((res (sys-exec argv stdin-str))
+         (rc (car res))
+         (out (cadr res))
+         (err (nth 2 res)))
+    (if (fx= rc 0)
+      (values t out err)
+      (values nil
+              (cat label " exited rc=" (str rc)
+                             " stdout=" (xat-trunc out 200)
+                             " stderr=" (xat-trunc err 200))
+              out))))
+
+;; Assert via `ldd` (or `[SKIP]` if absent) that an emitted ELF binary is fully static with zero libc links.
+(def xat-check-ldd-static (bin label) (!io !fs !exec)
+  (let ((ldd (xat-which "ldd")))
+    (if (equal ldd "")
+      (xat-skip "ldd" (cat label " ldd static check") bin)
+      (let* ((res (sys-exec (list ldd bin) ""))
+             (comb (string-downcase (cat (cadr res) (nth 2 res)))))
+        (if (xat-contains comb "not a dynamic executable")
+          nil
+          (cat label " ldd not static: " (xat-trunc comb 200)))))))
+
+;; objdump output sanity: a present-but-silent/garbage objdump is a FAILURE, never a pass.
+;; Instruction lines look like "  401000:\t48 89 e5 \tmov ..."; require >= xat-min-objdump-insns of them.
+;; Minimum disassembled instruction lines required to reject silent or broken `objdump` stubs.
+(def xat-min-objdump-insns () 4)
+
+;; Count `objdump` instruction lines (marked by `:\t`) to confirm real disassembly occurred.
+(def xat-count-insn-lines-loop (s pos acc)
+  (let ((i (string-find s ":\t" pos)))
+    (if (fx< i 0)
+      acc
+      (xat-count-insn-lines-loop s (fx+ i 2) (fx+ acc 1)))))
+
+;; "" when the disassembly looks sane, else the failure reason.
+(def xat-objdump-verdict (out label)
+  (cond
+    ((xat-contains out "(bad)") (cat label " objdump found (bad) opcode"))
+    ((fx< (xat-count-insn-lines-loop out 0 0) (xat-min-objdump-insns))
+     (cat label " objdump produced no usable disassembly (" (str (xat-count-insn-lines-loop out 0 0))
+          " instruction lines, expected >= " (str (xat-min-objdump-insns)) "); tool present but unusable"))
+    (t "")))
+
+;; Phase 0 self-check of the verdict logic (stands in for a silent/garbage stub objdump).
+(def xat-objdump-selfcheck ()
+  (let ((good (cat "x:\n  401000:\t48 89 e5\tmov %rsp,%rbp\n  401003:\t90\tnop\n  401004:\t90\tnop\n  401005:\tc3\tret\n")))
+    (cond
+      ((equal (xat-objdump-verdict "" "stub") "") "objdump verdict accepted EMPTY output")
+      ((equal (xat-objdump-verdict "Disassembly of section .text:\n" "stub") "") "objdump verdict accepted header-only output")
+      ((equal (xat-objdump-verdict (cat good "  401006:\t(bad)\n") "stub") "") "objdump verdict accepted (bad) opcode")
+      ((not (equal (xat-objdump-verdict good "stub") "")) "objdump verdict rejected plausible disassembly")
+      (t nil))))
+
+;; Honest PASS-line text: "objdump=0 bad" only when objdump actually ran.
+(def xat-objdump-note () (!fs-ro !exec)
+  (if (equal (xat-which "objdump") "") "objdump=SKIPPED" "objdump=0 bad"))
+
+;; Disassemble a GAS-built binary with `objdump -d` and verify zero `(bad)` opcodes (or `[SKIP]` if missing).
+(def xat-check-objdump-gas (bin label) (!io !fs !exec)
+  (let ((od (xat-which "objdump")))
+    (if (equal od "")
+      (xat-skip "objdump" (cat label " objdump -d") bin)
+      (bind (ok out err)
+        (xat-exec-check (list od "-d" bin) "" (cat label " objdump -d"))
+        (let ((v (xat-objdump-verdict out (cat label " -d"))))
+          (cond
+            ((null ok) out)
+            ((equal v "") nil)
+            (t v)))))))
+
+;; Disassemble a direct-emitted ELF binary via `objdump` if installed, else log `[SKIP]`.
+(def xat-check-objdump-elf (bin label) (!io !fs !exec)
+  (let ((od (xat-which "objdump")))
+    (if (equal od "")
+      (xat-skip "objdump" (cat label " objdump ELF disassembly") bin)
+      (xat-check-objdump-elf-run od bin label))))
+
+;; Read `p_filesz` from the ELF header and disassemble its `.text` slice as raw x86-64 Intel code.
+(def xat-check-objdump-elf-run (od bin label) (!fs-ro !exec)
+  (let* ((raw (read-file bin))
+         (n (len raw)))
+    (if (fx< n 176)
+      (cat label " ELF too small: " (str n))
+      (let* ((p-filesz (bytes-u64-at raw 96))
+             (stop-arg (cat "--stop-address=" (str p-filesz))))
+        (bind (ok out err)
+          (xat-exec-check
+            (list od "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel"
+                  "--start-address=176" stop-arg bin)
+            ""
+            (cat label " objdump binary"))
+          (let ((v (xat-objdump-verdict out label)))
+            (cond
+              ((null ok) out)
+              ((equal v "") nil)
+              (t v))))))))
+
+;; Invoke the native Alien compiler to compile a `.aln` source file into a standalone ELF64 binary.
+(def xat-compile-elf (comp entry src-path out-bin label) !exec
+  (bind (ok out err)
+    (xat-exec-check (list comp "--call" entry "--aln-file-arg" src-path "--out-elf" out-bin) "" label)
+    (if ok nil out)))
+
+;;; ---- Warm Compiler Daemon Pool Helpers ----
+;;; Handle layout: nil (cold fallback) or #(sock-path pid-str fp cwd pid-file).
+;;; Used only for exact -O1 and -O2 single-file builds (shaken, pure: the `xa-compile-air-m4b-elf-packed` /
+;;; `xa-compile-air-m4b-elf-o2` flags); any transport/protocol glitch transparently falls back to cold `comp`.
+
+;; Verify every byte of a daemon socket path is >= 0x20 so control characters cannot corrupt shell or RPC framing.
+(def xat-dm-path-safe-loop (s i n)
+  (cond
+    ((fx>= i n) t)
+    ((fx< (at s i) 32) nil)
+    (t (xat-dm-path-safe-loop s (fx+ i 1) n))))
+
+;; Check that a socket path is a non-empty string free of ASCII control bytes before launching a compiler daemon.
+(def xat-dm-path-safe-p (s)
+  (and (stringp s) (fx> (len s) 0) (xat-dm-path-safe-loop s 0 (len s))))
+
+;; Escape `"` and `\` bytes in a string in linear slices for S-expression daemon RPC requests.
+(def xat-dm-escape-loop (s i n seg acc)
+  (if (fx>= i n)
+    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (bytes-concat (reverse acc2)))
+    (let ((c (at s i)))
+      (if (or (fx= c 34) (fx= c 92))
+        (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+          (xat-dm-escape-loop s (fx+ i 1) n (fx+ i 1)
+            (cons (if (fx= c 34) "\\\"" "\\\\") acc2)))
+        (xat-dm-escape-loop s (fx+ i 1) n seg acc)))))
+
+;; Escape quotes and backslashes in a path or argument for transmission over the compiler daemon line protocol.
+(def xat-dm-escape (s)
+  (xat-dm-escape-loop s 0 (len s) 0 nil))
+
+;; Resolve a potentially relative path against the daemon's recorded working directory `cwd`.
+(def xat-dm-abs (p cwd)
+  (if (and (fx> (len p) 0) (fx= (at p 0) 47)) p (xat-path-join cwd p)))
+
+;; Send one bounded RPC request over a Unix domain socket and read back a single response line within `timeout-ms`.
+(def xat-dm-rpc (sock req timeout-ms) !net
+  (let ((fd (unix-connect sock)))
+    (if (null fd)
+      nil
+      (let* ((wok (unix-write-bounded fd req 5000))
+             (line (if wok (unix-read-line-bounded fd 65535 timeout-ms) nil))
+             (_cl (unix-close fd)))
+        line))))
+
+;; Gracefully terminate a compiler daemon process (`SIGTERM`, wait up to 500ms, then `SIGKILL`) and unlink its socket and PID files.
+(def xat-dm-kill-pid (pid sock pidf) (!fs !exec)
+  (if (and (stringp pid) (fx> (len pid) 0))
+    (sys-exec (list "/bin/sh" "-c"
+                    "kill -TERM \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 25 ]; do sleep 0.02; i=$((i+1)); done; kill -0 \"$1\" 2>/dev/null && kill -KILL \"$1\" 2>/dev/null || true"
+                    "_" pid) "")
+    nil)
+  (if (and (stringp sock) (fx> (len sock) 0) (xat-stat-exists sock)) (sys-unlink sock) nil)
+  (if (and (stringp pidf) (fx> (len pidf) 0) (xat-stat-exists pidf)) (sys-unlink pidf) nil)
+  nil)
+
+;; Spawn a persistent `xa-unix-daemon-serve-air` compiler daemon in `td`, wait for its Unix socket, verify `(ping)` -> `PONG`, and return its handle vector.
+(def xat-dm-start (comp td tag) (!fs !net !exec)
+  (let ((sock (xat-path-join td (cat "dm_" tag ".sock")))
+        (pidf (xat-path-join td (cat "dm_" tag ".pid"))))
+    (if (or (fx> (len sock) 100) (not (xat-dm-path-safe-p sock)))
+      nil
+      (let* ((sh-cmd "set -eu; c=$(readlink -f -- \"$1\" 2>/dev/null || printf '%s' \"$1\"); fp=$(stat -Lc '%d:%i:%s:%Y' -- \"$c\" 2>/dev/null); cwd=$(pwd -P); \"$c\" --call xa-unix-daemon-serve-air --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; printf '%s\\n' \"$pid\" > \"$3\"; i=0; while [ ! -S \"$2\" ] && [ \"$i\" -lt 200 ]; do kill -0 \"$pid\" 2>/dev/null || { rm -f -- \"$3\"; exit 1; }; sleep 0.01; i=$((i+1)); done; if [ ! -S \"$2\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.05; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$2\" \"$3\"; exit 1; fi; printf '%s\\n%s\\n%s\\n' \"$pid\" \"$fp\" \"$cwd\"")
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" comp sock pidf) "")))
+        (if (not (fx= (car ex) 0))
+          nil
+          (let* ((lines (xat-split-lines-loop (cadr ex) 0 (len (cadr ex)) nil))
+                 (pid (if (pairp lines) (xat-trim (nth 0 lines)) ""))
+                 (fp (if (and (pairp lines) (pairp (cdr lines))) (xat-trim (nth 1 lines)) ""))
+                 (cwd (if (and (pairp lines) (pairp (cdr lines)) (pairp (cddr lines))) (xat-trim (nth 2 lines)) "")))
+            (if (or (equal pid "") (equal fp "") (equal cwd ""))
+              (progn (xat-dm-kill-pid pid sock pidf) nil)
+              (let ((pong (xat-dm-rpc sock "(ping)\n" 5000)))
+                (if (and (stringp pong) (equal (xat-trim pong) "PONG"))
+                  (vec sock pid fp cwd pidf)
+                  (progn (xat-dm-kill-pid pid sock pidf) nil))))))))))
+
+;; Shut down a compiler daemon cleanly via `(quit)` and remove its socket/PID files, falling back to `xat-dm-kill-pid` on failure.
+(def xat-dm-stop (dm) (!fs !net !exec)
+  (if (null dm)
+    nil
+    (let* ((sock (at dm 0))
+           (pid (at dm 1))
+           (pidf (at dm 4))
+           (bye (xat-dm-rpc sock "(quit)\n" 2000)))
+      (if (and (stringp bye) (equal (xat-trim bye) "BYE"))
+        (progn
+          (if (xat-stat-exists sock) (sys-unlink sock) nil)
+          (if (xat-stat-exists pidf) (sys-unlink pidf) nil)
+          nil)
+        (xat-dm-kill-pid pid sock pidf)))))
+
+;; Sweep and kill any orphaned compiler daemon PIDs recorded in `dm_*.pid` files under `td` during suite teardown.
+(def xat-dm-kill-leftovers (td) !exec
+  (sys-exec (list "/bin/sh" "-c"
+                  "pids=''; for f in \"$1\"/dm_*.pid \"$1\"/c_*/dm_*.pid; do [ -f \"$f\" ] || continue; p=$(cat -- \"$f\" 2>/dev/null || true); case \"$p\" in ''|*[!0-9]*) ;; *) kill -TERM \"$p\" 2>/dev/null || true; pids=\"$pids $p\" ;; esac; rm -f -- \"$f\"; done; if [ -n \"$pids\" ]; then i=0; while [ \"$i\" -lt 25 ]; do alive=0; for p in $pids; do kill -0 \"$p\" 2>/dev/null && alive=1; done; [ \"$alive\" = 0 ] && break; sleep 0.02; i=$((i+1)); done; for p in $pids; do kill -0 \"$p\" 2>/dev/null && kill -KILL \"$p\" 2>/dev/null || true; done; fi"
+                  "_" td) "")
+  nil)
+
+;; Invoke a standalone cold compiler subprocess (`-O1` packed or `-O2`) to compile `lp` to ELF `bp`, returning `(values ok combined-output)`.
+(def xat-dm-cold-compile (comp lp bp o2) !exec
+  (let* ((entry (if o2 "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
+         (r (sys-exec (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp) "")))
+    (values (fx= (car r) 0) (cat (cadr r) (nth 2 r)))))
+
+;; Compile via warm daemon if live; returns (values ok msg dm-still-healthy).
+;; On transport failure / 60s timeout, immediately stops the wedged daemon and returns dm-healthy=nil
+;; so callers drop it and avoid cascading 60s stalls.
+(def xat-dm-compile-ex (dm comp lp bp o2) (!fs !net !exec)
+  (if (null dm)
+    (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+      (values ok msg nil))
+    (let* ((sock (at dm 0))
+           (fp (at dm 2))
+           (cwd (at dm 3))
+           (alp (xat-dm-abs lp cwd))
+           (abp (xat-dm-abs bp cwd)))
+      (if (not (and (xat-dm-path-safe-p alp) (xat-dm-path-safe-p abp) (xat-dm-path-safe-p cwd)))
+        (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+          (values ok msg t))
+        (let* ((req (cat "(compile-v2 \"" (xat-dm-escape alp) "\" \"" (xat-dm-escape abp)
+                         "\" nil t t " (if o2 "t" "nil")
+                         " nil nil nil nil \"" fp "\" \"" (xat-dm-escape cwd) "\")\n"))
+               (reply (xat-dm-rpc sock req 60000)))
+          (cond
+            ((and (stringp reply) (xat-startswith reply "OK "))
+             (values t (sub reply 3 (len reply)) t))
+            ((and (stringp reply) (xat-startswith reply "ERR "))
+             (values nil (sub reply 4 (len reply)) t))
+            (t
+             (xat-dm-stop dm)
+             (bind (ok msg) (xat-dm-cold-compile comp lp bp o2)
+               (values ok msg nil)))))))))
+
+;; Compile `lp` to ELF `bp` through the daemon when available (falling back to cold compile) and return `(values ok message)`.
+(def xat-dm-compile (dm comp lp bp o2) (!fs !net !exec)
+  (bind (ok msg _h) (xat-dm-compile-ex dm comp lp bp o2)
+    (values ok msg)))
+
+;; Compile `lp` to ELF `bp` and return `nil` on success or a labeled truncated error string on failure.
+(def xat-dm-compile-elf (dm comp lp bp o2 label) (!fs !net !exec)
+  (bind (ok out) (xat-dm-compile dm comp lp bp o2)
+    (if ok
+      nil
+      (cat label " failed: " (xat-trunc out 240)))))
+
+;; Assert that compiling `lp` fails with all expected error substrings, re-verifying against a cold compile if daemon error formatting stripped a prefix.
+(def xat-dm-expect-fail-tokens (dm comp lp bp o2 toks label) (!fs !net !exec)
+  (bind (ok comb _h) (xat-dm-compile-ex dm comp lp bp o2)
+    (if ok
+      (cat label " expected non-zero rc, got 0 (out=" (xat-trunc comb 180) ")")
+      (let ((miss (xat-check-all-tokens comb toks)))
+        (cond
+          ((null miss) nil)
+          ;; Daemon ERR messages strip LispError:/Macro expansion error: prefixes and flatten newlines;
+          ;; verify against cold compile before failing so cold error format is always matched exactly.
+          ((null dm) (cat label " " miss " in: " (xat-trunc comb 200)))
+          (t
+           (bind (ok2 comb2) (xat-dm-cold-compile comp lp bp o2)
+             (if ok2
+               (cat label " expected non-zero rc, got 0 (out=" (xat-trunc comb2 180) ")")
+               (let ((miss2 (xat-check-all-tokens comb2 toks)))
+                 (if (null miss2) nil (cat label " " miss2 " in: " (xat-trunc comb2 200))))))))))))
+
+;; Unlink a non-empty file path only if it currently exists on disk.
+(def xat-safe-unlink (path) !fs
+  (if (and (stringp path) (fx> (len path) 0) (xat-stat-exists path))
+    (sys-unlink path)
+    nil))
+
+;; Check whether both optional GNU `as` and `ld` tools are installed for GAS-backend parity checks.
+(def xat-gas-available () (!fs-ro !exec)
+  (and (not (equal (xat-which "as") "")) (not (equal (xat-which "ld") ""))))
+
+;; Cross-check compiled output against the reference `alien-eval` interpreter when present.
+(def xat-oracle-check (eval-bin src-path fn args-str got label) (!fs-ro !exec)
+  (if (or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
+    nil
+    (let* ((argv (if (equal args-str "")
+                   (list eval-bin "--eval-file" src-path "--call" fn)
+                   (list eval-bin "--eval-file" src-path "--call" fn "--args" args-str)))
+           (res (sys-exec argv ""))
+           (rc (car res))
+           (out (xat-rstrip-nl (cadr res)))
+           (err (nth 2 res)))
+      (cond
+        ((not (fx= rc 0))
+         (cat label " eval-oracle rc=" (str rc) " err=" (xat-trunc err 200)))
+        ((equal out got) nil)
+        (t
+         (cat label " eval-oracle mismatch got=" (xat-trunc got 160)
+                        " oracle=" (xat-trunc out 160)))))))
+
+;; Return the first non-nil error string from a list of check outcomes, or nil if all passed.
+(def xat-first-err (errs)
+  (cond
+    ((null errs) nil)
+    ((null (car errs)) (xat-first-err (cdr errs)))
+    (t (car errs))))
+
+;;; ============================================================================
+;;; Section 3: Phase 0 -- Modular Assembly, Static Audit, Tail-Rec, Namespace &
+;;;            tools/ vs src/ Name Collision Audit (100% Native Lisp + Persistent HAMT!)
+;;; ============================================================================
+
+;; Return the canonical compiler module concatenation order for assembling `src/xa_compiler_all.aln`.
+(def xat-compiler-modules ()
+  (list "xa_ir_asm" "xa_ir_asm_enc" "xa_obj_elf" "xa_obj_macho" "xa_obj_coff" "xa_obj_wasm" "xa_stdlib" "xa_stdlib_embed"
+        "xa_air" "xa_air_fmt" "xa_air_verify" "xa_air_selftest" "xa_air_lower" "xa_air_lower_plan" "xa_air_lower_expr" "xa_air_lower_mod" "xa_air_lower_dual" "xa_air_lower_h2l" "xa_air_lower_h2l_ops" "xa_air_lower_h2l_flow" "xa_air_lower_tvec" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_expand" "xa_air_rt_core" "xa_air_rt_core_str" "xa_air_rt_link" "xa_air_rt_pal" "xa_air_rt_pal_ffi" "xa_air_rt_pal_lib" "xa_air_rt_pal_win"
+        "xa_air_rt_w1_num" "xa_air_rt_w1_num_big" "xa_air_rt_w1_data" "xa_air_rt_w1_data_hamt_a" "xa_air_rt_w1_data_hamt_b" "xa_air_rt_w1_data_str" "xa_air_rt_w1_data_pvec" "xa_air_rt_w1_data_bytes" "xa_air_rt_w1_data_poly" "xa_air_rt_w1_data_aead" "xa_air_rt_w1_data_blake2b" "xa_air_rt_w1_data_sha1" "xa_air_rt_w1_data_hmac" "xa_air_rt_w1_data_modexp" "xa_air_rt_w1_data_siv" "xa_air_rt_w1_sys" "xa_air_rt_w1_sys_gc" "xa_air_rt_w1_sys_gc_b" "xa_air_rt_w1_sys_io" "xa_air_rt_w1_fd" "xa_air_rt_w1_uring"
+        "xa_air_rt_w2_sb" "xa_air_rt_w2_sb_iso" "xa_air_rt_w2_par" "xa_air_rt_w2_par_lock" "xa_air_rt_w2_par_pool" "xa_air_rt_w2_par_tcp" "xa_air_rt_x64_tmpl"
+        "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
+        "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_opt_airh" "xa_air_opt_sroa" "xa_air_opt_ipa" "xa_air_opt_ipa_ret" "xa_air_opt_airl_a" "xa_air_opt_licm" "xa_air_opt_loop" "xa_air_opt_loop_vec" "xa_air_opt_loop_slp" "xa_air_opt_loop_bw" "xa_air_opt_kb" "xa_air_opt_airl_b" "xa_air_opt_pwf" "xa_air_opt_selftest" "xa_air_ra" "xa_air_ra_live" "xa_air_ra_alloc" "xa_air_ra_emit"
+        "xa_be_x64" "xa_be_x64_isel_a" "xa_be_x64_isel_b" "xa_be_x64_term" "xa_be_x64_peep" "xa_be_x64_opts_a" "xa_be_x64_opts_b" "xa_be_x64_api" "xa_be_x64_selftest_a" "xa_be_x64_selftest_b" "xa_be_x64_leaf" "xa_be_x64_media_leaf" "xa_be_a64" "xa_be_a64_asm_a" "xa_be_a64_asm_b" "xa_be_a64_elf" "xa_be_a64_abi" "xa_be_a64_isel_a" "xa_be_a64_isel_b" "xa_be_a64_term" "xa_be_a64_api_a" "xa_be_a64_api_b" "xa_be_a64_peep" "xa_be_a64_prog_a" "xa_be_a64_prog_b" "xa_be_a64_media_leaf" "xa_be_a64_selftest_a" "xa_be_a64_selftest_b" "xa_be_wasm" "xa_be_wasm_isel" "xa_be_wasm_vec" "xa_be_wasm_diet" "xa_be_wasm_cfg"
+        "xa_comp_mac" "xa_comp_mac_struct" "xa_comp_newtype" "xa_comp_mac_match" "xa_comp_mpat" "xa_comp_mac_expand" "xa_comp_mac_hygiene" "xa_comp_mac_module" "xa_comp_traits" "xa_comp_traits_mono" "xa_comp_traits_prepass" "xa_comp_traits_mp" "xa_comp_traits_at" "xa_comp_traits_xu" "xa_comp_tref" "xa_comp_trdyn" "xa_comp_types" "xa_comp_types_unify" "xa_comp_types_join" "xa_comp_types_bipoly" "xa_comp_types_apply" "xa_comp_types_chk" "xa_comp_types_strict" "xa_comp_nt_erase" "xa_comp_o2" "xa_comp_o2_rewrite" "xa_comp_o2_fbip" "xa_comp_o2_noalloc" "xa_comp_caps" "xa_comp_caps_check" "xa_comp_borrow" "xa_comp_effclaim" "xa_comp_sym" "xa_comp_vecn" "xa_comp_vecn_lin" "xa_comp_vecn_unify" "xa_comp_refine" "xa_comp_refine_ctr" "xa_comp_rec" "xa_comp_rec_ty" "xa_comp_mty" "xa_comp_mod" "xa_comp_mod_xao" "xa_comp_mod_iface" "xa_comp_mod_macro" "xa_comp_mod_mprelude" "xa_comp_mod_mir" "xa_comp_mod_tramp" "xa_comp_mod_m4b" "xa_comp_mod_obj" "xa_comp_modscope" "xa_comp_word" "xa_comp_aead_x64" "xa_comp_aead_simd_x64" "xa_comp_aead_a64" "xa_dwarf_cfi" "xa_dwarf" "xa_dwarf_obj" "xa_dwarf_stmt" "xa_dwarf_a64" "xa_dwarf_loc"
+        "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
+        "xa_acr_runtime" "xa_acr_runtime_core" "xa_acr_runtime_sched" "xa_acr_dirty_io" "xa_acr_dirty_io_pool"
+        "xa_acr_reactor" "xa_acr_reactor_uring" "xa_acr_reactor_core" "xa_acr_reactor_net" "xa_acr_reactor_node"
+        "xa_acr_reactor_tcp" "xa_acr_uring_pbuf" "xa_acr_par" "xa_acr_pass" "xa_acr_compile" "xa_acr_compile_a64"))
+
+;; Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
+(def xat-read-mods-loop (dir mods acc) !fs-ro
+  (if (null mods)
+    (let* ((joined (string-join (reverse acc) "\n"))
+           (n (len joined)))
+      (if (and (fx> n 0) (fx= (at joined (fx- n 1)) 10))
+        joined
+        (cat joined "\n")))
+    (let ((p (xat-path-join dir (cat (car mods) ".aln"))))
+      (xat-read-mods-loop dir (cdr mods) (cons (read-file p) acc)))))
+
+;; Names the compiler source may call that tools/bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
+;; the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
+;; build/alien-runner (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
+(def xat-stage0-vm-names ()
+  (list "cons" "car" "cdr" "cadr" "cddr" "caar" "cdar" "list"
+        "null" "not" "pairp" "symbolp" "stringp" "numberp" "functionp"
+        "eq" "equal" "append" "reverse" "length" "nth" "elt" "assoc" "member"
+        "+" "-" "*" "/" "mod" "<" ">" "<=" ">=" "="
+        "string-length" "string-ref" "substring" "string-append" "string-downcase"
+        "char-code" "string-to-symbol" "symbol-to-string" "string-to-number" "number-to-string"
+        "funcall" "apply" "read-file" "write-file" "read-line" "cli-args"
+        "format-sexp" "format-program" "print" "print-err" "error"
+        "vec" "vec-ref" "vec-set" "vec-len" "vecp"
+        "make-map" "map-get" "map-put" "map-has" "map-del" "map-len" "map-keys" "map-merge" "map-fold" "mapp"
+        "fx+" "fx-" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
+        "fxand" "fxor" "fxxor" "fxshl" "fxshr"
+        "char-code-at" "string-eq-at" "string-find" "string-join"
+        "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat"
+        "len" "at" "put" "str" "sym" "int"
+        "cat" "sub" "byte" "get" "has" "del" "map"
+        "i64-vec-make" "i64-vec-from-list" "i64-vec-len" "i64-vec-ref"
+        "i64-vec-set" "i64-vec-sum" "i64-vecp"
+        "f64-vec-len" "f64-vec-ref" "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "f64-vec-sum" "f64-vec-axpy" "f64-vec-set"
+        "f64" "f64->int" "f64->str" "f64p" "f64+" "f64-" "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64="
+        "mmap-file" "xa-try" "xa-jit-sandbox" "xa-jit-sandbox-stats"
+        "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat"
+        "pmap" "pmap-vec" "pfold" "force" "futurep"))
+
+;; Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO7); must NOT be in the VM list.
+(def xat-stage0-native-only-names ()
+  (list "xa-jit-sandbox-isolated" "xa-write-elf-raw"
+        "unix-listen" "unix-accept" "unix-connect"
+        "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
+        "sys-argv" "sys-stat" "sys-lstat" "sys-readlink" "sys-getcwd" "sys-unlink" "sys-exec" "sys-random-bytes"
+        "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file" "write-stdout"))
+
+;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
+(def xat-stage0-builtins-map ()
+  (xat-map-put-list (xat-map-put-list (map) (xat-stage0-vm-names)) (xat-stage0-native-only-names)))
+
+;; Build the lookup set of special forms recognized by the Phase 0 static auditor.
+(def xat-specials-map ()
+  (xat-map-put-list (map)
+    (list "quote" "quasiquote" "unquote" "unquote-splicing"
+          "if" "let" "let*" "and" "or" "cond" "case" "lambda"
+          "progn" "catch-return" "return-val" "values" "mv-let" "bind" "par-let" "future" "->>")))
+
+;; Match top-level function definition heads (`defun`, `defun-local`, `def`, `def-`).
+(def xat-is-defun-head (hd)
+  (or (eq hd 'defun) (eq hd 'defun-local) (eq hd 'def) (eq hd 'def-)))
+
+;; Match the two definition heads a `(trait ...)` body may use for a default method. The private `def-` and
+;; `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in `src/xa_comp_traits.aln` is the
+;; compiler's own answer), so a trait entry written with one is never audited here as a default method.
+(def xat-is-trait-def-head (hd)
+  (or (eq hd 'defun) (eq hd 'def)))
+
+;; Match `struct` / `defstruct` definition heads during arity collection.
+(def xat-is-struct-head (hd)
+  (or (eq hd 'defstruct) (eq hd 'struct)))
+
+;; Match top-level `type` alias declaration heads.
+(def xat-is-type-head (hd)
+  (eq hd 'type))
+
+;; Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+(def xat-eff-param-valid-p (nm)
+  (if (or (fx<= (len nm) 1) (not (fx= (at nm 0) 33)))
+    nil
+    (let ((suf (sub nm 1 (len nm))))
+      (not (or (equal suf "io") (equal suf "fs") (equal suf "fs-ro") (equal suf "fs-rw")
+               (equal suf "net") (equal suf "exec") (equal suf "actors") (equal suf "jit")
+               (equal suf "try") (equal suf "dyn") (equal suf "pure")
+               (equal suf "vec") (equal suf "map") (equal suf "i64-vec") (equal suf "f64-vec")
+               (equal suf "f32-vec") (equal suf "i32-vec") (equal suf "u8-vec"))))))
+
+;; Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+;; Validate a generic header's type-parameter list: plain names, `!eff` variables when enabled, and Wave-T9C
+;; `(a Trait ...)` trait-constraint entries when `allow-con` is set (never on struct/data/type headers).
+(def xat-tparams-valid-p (tps seen allow-eff allow-con)
+  (cond
+    ((null tps) t)
+    ((and (pairp tps) (pairp (car tps)) allow-con)
+     (let ((ent (car tps)))
+       (if (or (null (xat-proper-list-p ent)) (null (pairp (cdr ent)))
+               (null (xat-syms-nonempty-p ent)))
+         nil
+         (let ((nm (string-downcase (str (car ent)))))
+           (if (or (equal nm "t") (has seen nm) (fx= (at nm 0) 33))
+             nil
+             (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con))))))
+    ((and (pairp tps) (not (null (car tps))) (symbolp (car tps)))
+     (let ((nm (string-downcase (str (car tps)))))
+       (cond
+         ((or (equal nm "t") (has seen nm)) nil)
+         ((and (fx> (len nm) 0) (fx= (at nm 0) 33))
+          (if (and allow-eff (xat-eff-param-valid-p nm))
+            (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con)
+            nil))
+         (t (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con)))))
+    (t nil)))
+
+;; Check that every element of a list is a non-nil symbol (a trait-constraint entry carries only names).
+(def xat-syms-nonempty-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (not (null (car xs))) (symbolp (car xs))) (xat-syms-nonempty-p (cdr xs)))
+    (t nil)))
+
+;; Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars and
+;; trait constraints when enabled.
+(def xat-hdr-sym (hdr allow-eff allow-con)
+  (cond
+    ((and (not (null hdr)) (symbolp hdr) (not (equal (string-downcase (str hdr)) "t"))) hdr)
+    ((and (pairp hdr) (not (null (car hdr))) (symbolp (car hdr))
+          (not (equal (string-downcase (str (car hdr))) "t"))
+          (pairp (cdr hdr)) (xat-tparams-valid-p (cdr hdr) (map) allow-eff allow-con))
+     (car hdr))
+    (t nil)))
+
+;; Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters and
+;; Wave-T9C `(a Trait ...)` constrained type parameters.
+(def xat-def-hdr-sym (hdr)
+  (xat-hdr-sym hdr t t))
+
+;; Extract the defined symbol from a `type`/`struct`/`data`/`trait` header, allowing Wave-T9B `!e` effect parameters
+;; (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p; constraints are def-only).
+(def xat-type-hdr-sym (hdr)
+  (xat-hdr-sym hdr t nil))
+
+;; Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
+(def xat-hdr-tparams-map-loop (tps acc)
+  (if (null (pairp tps))
+    acc
+    (xat-hdr-tparams-map-loop (cdr tps)
+      (cond
+        ((and (not (null (car tps))) (symbolp (car tps)))
+         (put acc (string-downcase (str (car tps))) t))
+        ((and (pairp (car tps)) (not (null (car (car tps)))) (symbolp (car (car tps))))
+         (put acc (string-downcase (str (car (car tps)))) t))
+        (t acc)))))
+
+;; Build a lookup map of generic type parameters declared on a struct header, or an empty map for plain headers.
+(def xat-hdr-tparams-map (hdr)
+  (if (pairp hdr) (xat-hdr-tparams-map-loop (cdr hdr) (map)) (map)))
+
+;; Recognize type annotations (builtins, generic params, declared aliases/structs, or compound forms) in struct field specs.
+(def xat-is-type-spec (t0 tpset tdecls)
+  (cond
+    ((pairp t0) t)
+    ((symbolp t0)
+     (let ((s (string-downcase (str t0))))
+       (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+           (equal s "num") (equal s "number") (equal s "f64") (equal s "float")
+           (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+           (equal s "bool") (equal s "boolean") (equal s "any") (equal s "list") (equal s "pair")
+           (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "!vec")
+           (equal s "map") (equal s "!map") (equal s "slice")
+           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")
+           (equal s "pid") (equal s "bytes") (equal s "fn") (equal s "function")
+           (equal s "?") (equal s "tuple") (equal s "future") (equal s "values")
+           (has tpset s) (has tdecls s))))
+    (t nil)))
+
+;; Normalize both parenthesized and flat `struct`/`defstruct` field declarations into a field list.
+(def xat-struct-fields (f tpset tdecls)
+  (let ((r2 (cddr f)))
+    (cond
+      ((null r2) nil)
+      ((null (cdr r2))
+       (let ((f0 (car r2)))
+         (cond
+           ((null f0) nil)
+           ((pairp f0)
+            (if (and (symbolp (car f0)) (pairp (cdr f0))
+                     (null (cddr f0)) (xat-is-type-spec (nth 1 f0) tpset tdecls))
+              r2
+              f0))
+           (t r2))))
+      (t r2))))
+
+;; Register generated `struct-field` (arity 1) and `struct-with-field` (arity 2) helpers in the arity table.
+(def xat-add-struct-field-arities (nstr fields arities names)
+  (if (null fields)
+    (values arities names)
+    (let* ((sp (car fields))
+           (fsym (if (pairp sp) (car sp) sp)))
+      (if (symbolp fsym)
+        (let* ((fnm (string-downcase (str fsym)))
+               (acc-nm (cat nstr "-" fnm))
+               (upd-nm (cat nstr "-with-" fnm))
+               (a1 (put (put arities acc-nm 1) upd-nm 2)))
+          (xat-add-struct-field-arities nstr (cdr fields) a1 (cons upd-nm (cons acc-nm names))))
+        (xat-add-struct-field-arities nstr (cdr fields) arities names)))))
+
+;; Recognize the `&rest` marker introducing a function's rest parameter (never a bound variable, never counted in arity).
+(def xat-rest-marker-p (p)
+  (and (not (null p)) (symbolp p) (equal (string-downcase (str p)) "&rest")))
+
+;; Count a parameter list's declared arity, skipping the `&rest` marker so `(a &rest (xs (list T)))` stays arity 2.
+(def xat-params-arity (ps acc)
+  (if (null (pairp ps))
+    acc
+    (xat-params-arity (cdr ps) (if (xat-rest-marker-p (car ps)) acc (fx+ acc 1)))))
+
+;; Count only the fixed leading parameters, stopping at `&rest`, and report whether the list declares
+;; a variadic tail, so `(a &rest (xs (list T)))` is 1 fixed parameter plus any number of rest arguments.
+(def xat-params-fixed-arity (ps acc)
+  (cond
+    ((null (pairp ps)) (values acc nil))
+    ((xat-rest-marker-p (car ps)) (values acc t))
+    (t (xat-params-fixed-arity (cdr ps) (fx+ acc 1)))))
+
+;; Symbol-table key marking a collected function as variadic, kept out of the function namespace by
+;; the embedded space (every auditable definition is a single `xa-` prefixed token).
+(def xat-varfn-key (nm) (cat "&rest " nm))
+
+;; Check a call's argument count against the collected arity table: a variadic `&rest` callee accepts
+;; its fixed leading parameters plus any number of rest arguments, a fixed callee an exact match.
+(def xat-arity-call-ok-p (nm got arities)
+  (let ((exp (get arities nm)))
+    (if (has arities (xat-varfn-key nm))
+      (fx>= got exp)
+      (fx= got exp))))
+
+;; Extract the parameter symbol from either a bare parameter or typed `(name Type [pred])` form, or nil if invalid.
+(def xat-param-sym (p)
+  (cond
+    ((and (not (null p)) (symbolp p)) p)
+    ((and (pairp p) (not (null (car p))) (symbolp (car p))
+          (pairp (cdr p))
+          (or (null (cddr p)) (and (pairp (cddr p)) (null (cdr (cddr p))))))
+     (car p))
+    (t nil)))
+
+;; Extract the bound variable symbol from a bare `x` or typed `(x Type)` let/let* binding LHS, or nil if invalid.
+(def xat-let-bind-sym (lhs)
+  (cond
+    ((and (not (null lhs)) (symbolp lhs)) lhs)
+    ((and (pairp lhs) (not (null (car lhs))) (symbolp (car lhs))
+          (pairp (cdr lhs)) (null (cddr lhs)))
+     (car lhs))
+    (t nil)))
+
+;; Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+(def xat-type-is-unique-p (typ)
+  (cond
+    ((symbolp typ) (let ((s (str typ))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+    ((stringp typ) (and (fx> (len typ) 0) (fx= (at typ 0) 33)))
+    ((pairp typ)
+     (let ((hd (car typ)))
+       (cond
+         ((symbolp hd) (let ((s (str hd))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+         ((stringp hd) (and (fx> (len hd) 0) (fx= (at hd 0) 33)))
+         (t nil))))
+    (t nil)))
+
+;; Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+(def xat-lam-bind-sym (spec)
+  (cond
+    ((and (not (null spec)) (symbolp spec)) spec)
+    ((and (pairp spec) (not (null (car spec))) (symbolp (car spec))
+          (pairp (cdr spec)) (null (cddr spec))
+          (not (xat-type-is-unique-p (cadr spec))))
+     (car spec))
+    (t nil)))
+
+;; Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
+(def xat-lambda-body (rest)
+  (if (and (pairp rest) (symbolp (car rest))
+           (equal (str (car rest)) "->")
+           (pairp (cdr rest)) (pairp (cddr rest)))
+    (cddr rest)
+    rest))
+
+;; Strip leading `requires`/`ensures`/`decreases` clauses before auditing a function body.
+(def xat-strip-contracts (rest)
+  (if (and (pairp rest) (pairp (cdr rest)))
+    (let ((f0 (car rest)))
+      (if (and (pairp f0) (symbolp (car f0))
+               (let ((hn (string-downcase (str (car f0)))))
+                 (or (equal hn "requires") (equal hn "ensures") (equal hn "decreases"))))
+        (xat-strip-contracts (cdr rest))
+        rest))
+    rest))
+
+;; Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+(def xat-eff-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (symbolp (car xs))
+          (let ((s (str (car xs)))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+     (xat-eff-list-p (cdr xs)))
+    (t nil)))
+
+;; Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
+(def xat-strip-cap (rest)
+  (if (and (pairp rest) (pairp (cdr rest)))
+    (let ((c0 (car rest)))
+      (cond
+        ((and (symbolp c0) (let ((s (str c0))) (and (fx> (len s) 0) (fx= (at s 0) 33))))
+         (cdr rest))
+        ((and (pairp c0) (xat-eff-list-p c0))
+         (cdr rest))
+        (t rest)))
+    rest))
+
+;; Extract the executable body forms of a `def`/`defun` after optional `-> Type`, capabilities, and contracts.
+(def xat-defun-body (f)
+  (let* ((rest (cdr (cddr f)))
+         (body0 (if (and (pairp rest) (symbolp (car rest))
+                         (equal (str (car rest)) "->")
+                         (pairp (cdr rest)) (pairp (cddr rest)))
+                  (cddr rest)
+                  rest)))
+    (xat-strip-contracts (xat-strip-cap body0))))
+
+;; Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+(def xat-super-kw-p (x)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":super")))
+
+;; Trait body entries with every `:super <spec>` pair dropped, so method collection and shape checks never read
+;; a supertrait specification as a method signature.
+(def xat-trait-members (ms acc)
+  (cond
+    ((null (pairp ms)) (reverse acc))
+    ((xat-super-kw-p (car ms))
+     (xat-trait-members (if (pairp (cdr ms)) (cddr ms) nil) acc))
+    (t (xat-trait-members (cdr ms) (cons (car ms) acc)))))
+
+;; The `(Trait Type)` header of an `(impl ...)` form, skipping a Wave-T11 leading constraint list
+;; `((a Ord))` whose first entry is itself a pair, or nil when the form carries no header.
+(def xat-impl-hdr (f)
+  (cond
+    ((null (and (pairp f) (pairp (cdr f)) (pairp (cadr f)))) nil)
+    ((pairp (car (cadr f))) (if (pairp (cddr f)) (nth 2 f) nil))
+    (t (cadr f))))
+
+;; The method clauses of an `(impl ...)` form, skipping its header and any Wave-T11 leading constraint list.
+(def xat-impl-clauses-of (f)
+  (cond
+    ((null (and (pairp f) (pairp (cdr f)) (pairp (cadr f)))) nil)
+    ((pairp (car (cadr f))) (if (pairp (cddr f)) (cdr (cddr f)) nil))
+    (t (cddr f))))
+
+;; Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
+;; calls that dispatch through the trait are neither unbound nor mis-arity in the static audit. A Wave-T11
+;; default method `(def lt ((x a) ...) -> T body)` registers under its own name, never under `def`.
+(def xat-add-trait-methods (sigs arities names)
+  (xat-add-trait-methods-loop (xat-trait-members sigs nil) arities names))
+
+;; Fold trait body entries (already `:super`-filtered) into the arity and name tables.
+(def xat-add-trait-methods-loop (sigs arities names)
+  (if (null (pairp sigs))
+    (values arities names)
+    (let* ((sg0 (car sigs))
+           (defp (and (pairp sg0) (symbolp (car sg0)) (not (null (car sg0)))
+                      (xat-is-defun-head (car sg0)) (pairp (cdr sg0))))
+           (nm
+             (cond
+               (defp (xat-def-hdr-sym (cadr sg0)))
+               ((pairp sg0) (car sg0))
+               (t nil)))
+           (ps
+             (cond
+               (defp (if (pairp (cddr sg0)) (nth 2 sg0) nil))
+               ((pairp (cdr sg0)) (cadr sg0))
+               (t nil))))
+      (if (and (not (null nm)) (symbolp nm) (not (null ps)))
+        (bind (ar _var) (xat-params-fixed-arity ps 0)
+          (xat-add-trait-methods-loop (cdr sigs) (put arities (str nm) ar)
+            (cons (str nm) names)))
+        (xat-add-trait-methods-loop (cdr sigs) arities names)))))
+
+;; Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
+(def xat-collect-arities-loop (forms arities names tdecls)
+  (if (null (pairp forms))
+    (values arities (reverse names))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (cond
+          ((and (xat-is-defun-head (car f)) (pairp (cdr f)) (pairp (cddr f)))
+           (let ((hsym (xat-def-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (bind (ar is-var) (xat-params-fixed-arity (nth 2 f) 0)
+                 (let* ((nm (str hsym))
+                        (a1 (put arities nm ar))
+                        (a2 (if is-var (put a1 (xat-varfn-key nm) t) a1)))
+                   (xat-collect-arities-loop (cdr forms) a2 (cons nm names) tdecls)))
+               (xat-collect-arities-loop (cdr forms) arities names tdecls))))
+          ((and (eq (car f) 'trait) (pairp (cdr f)) (pairp (cddr f))
+                (not (null (xat-type-hdr-sym (cadr f)))))
+           (bind (a1 n1) (xat-add-trait-methods (cddr f) arities names)
+             (xat-collect-arities-loop (cdr forms) a1 n1 tdecls)))
+          ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (let* ((nstr (string-downcase (str hsym)))
+                      (tpset (xat-hdr-tparams-map (cadr f)))
+                      (fields (xat-struct-fields f tpset tdecls))
+                      (mk-nm (cat "make-" nstr))
+                      (pr-nm (cat nstr "-p"))
+                      (a0 (put (put arities mk-nm (xat-list-len fields)) pr-nm 1))
+                      (n0 (cons pr-nm (cons mk-nm names))))
+                 (bind (a1 n1) (xat-add-struct-field-arities nstr fields a0 n0)
+                   (xat-collect-arities-loop (cdr forms) a1 n1 tdecls)))
+               (xat-collect-arities-loop (cdr forms) arities names tdecls))))
+          (t (xat-collect-arities-loop (cdr forms) arities names tdecls)))
+        (xat-collect-arities-loop (cdr forms) arities names tdecls)))))
+
+;; Collect top-level `type` and `struct`/`defstruct` declared type names for namespace, uniqueness, and field-type checks.
+(def xat-collect-type-names-loop (forms acc)
+  (if (null (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (cond
+          ((and (xat-is-type-head (car f)) (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
+               (xat-collect-type-names-loop (cdr forms) acc))))
+          ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
+               (xat-collect-type-names-loop (cdr forms) acc))))
+          ((and (eq (car f) 'trait) (pairp (cdr f)))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
+               (xat-collect-type-names-loop (cdr forms) acc))))
+          (t (xat-collect-type-names-loop (cdr forms) acc)))
+        (xat-collect-type-names-loop (cdr forms) acc)))))
+
+;; Collect duplicate names within a top-level definition list so Phase 0 catches accidental redefinitions.
+(def xat-find-dup-names-loop (names seen bad)
+  (if (null (pairp names))
+    (reverse bad)
+    (let ((nm (car names)))
+      (if (has seen nm)
+        (xat-find-dup-names-loop (cdr names) seen (cons nm bad))
+        (xat-find-dup-names-loop (cdr names) (put seen nm t) bad)))))
+
+;; Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map.
+(def xat-audit-params (params bmap fn issues)
+  (cond
+    ((null params) (values bmap issues))
+    ((null (pairp params)) (values bmap (cons (cat fn ":bad_params") issues)))
+    ((xat-rest-marker-p (car params))
+     (xat-audit-params (cdr params) bmap fn issues))
+    (t
+     (let ((ps (xat-param-sym (car params))))
+       (if (null ps)
+         (xat-audit-params (cdr params) bmap fn (cons (cat fn ":bad_param") issues))
+         (xat-audit-params (cdr params) (put bmap (str ps) t) fn issues))))))
+
+;; Push multiple sub-expressions paired with the same lexical bound map onto the static-audit work stack.
+(def xat-push-same-bound (exprs bmap stk)
+  (if (null (pairp exprs))
+    stk
+    (xat-push-same-bound (cdr exprs) bmap (cons (cons (car exprs) bmap) stk))))
+
+;; Validate parallel `let` binding pairs (bare or typed), scheduling RHSs under the outer scope while building the body scope.
+(def xat-audit-let-binds (bnds oldb newb fn stk issues)
+  (cond
+    ((null bnds) (values newb stk issues))
+    ((null (pairp bnds)) (values newb stk (cons (cat fn ":bad_let") issues)))
+    (t
+     (let* ((b (car bnds))
+            (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+                    (xat-let-bind-sym (car b))
+                    nil)))
+       (if (null vsym)
+         (xat-audit-let-binds (cdr bnds) oldb newb fn stk
+           (cons (cat fn ":bad_let") issues))
+         (let ((vnm (str vsym))
+               (rhs (cadr b)))
+           (xat-audit-let-binds (cdr bnds) oldb (put newb vnm t) fn
+             (cons (cons rhs oldb) stk) issues)))))))
+
+;; Validate sequential `let*` binding pairs (bare or typed), extending scope incrementally for each subsequent RHS.
+(def xat-audit-letstar-binds (bnds curb fn stk issues)
+  (cond
+    ((null bnds) (values curb stk issues))
+    ((null (pairp bnds)) (values curb stk (cons (cat fn ":bad_let*") issues)))
+    (t
+     (let* ((b (car bnds))
+            (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+                    (xat-let-bind-sym (car b))
+                    nil)))
+       (if (null vsym)
+         (xat-audit-letstar-binds (cdr bnds) curb fn stk
+           (cons (cat fn ":bad_let*") issues))
+         (let ((vnm (str vsym))
+               (rhs (cadr b)))
+           (xat-audit-letstar-binds (cdr bnds) (put curb vnm t) fn
+             (cons (cons rhs curb) stk) issues)))))))
+
+;; Push all test and body forms from `cond` clauses onto the static-audit stack.
+(def xat-audit-cond-push (cls bmap stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (xat-audit-cond-push (cdr cls) bmap (xat-push-same-bound cl bmap stk))
+        (xat-audit-cond-push (cdr cls) bmap stk)))))
+
+;; Push only the body expressions of `case` clauses (skipping literal keys) onto the static-audit stack.
+(def xat-audit-case-push (cls bmap stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (xat-audit-case-push (cdr cls) bmap (xat-push-same-bound (cdr cl) bmap stk))
+        (xat-audit-case-push (cdr cls) bmap stk)))))
+
+;; Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
+;; passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
+(def xat-audit-lam-params (params bmap seen fn issues)
+  (cond
+    ((null params) (values bmap issues))
+    ((null (pairp params)) (values bmap (cons (cat fn ":bad_lambda") issues)))
+    ((xat-rest-marker-p (car params))
+     (xat-audit-lam-params (cdr params) bmap seen fn issues))
+    (t
+     (let ((ps (xat-lam-bind-sym (car params))))
+       (if (null ps)
+         (xat-audit-lam-params (cdr params) bmap seen fn (cons (cat fn ":bad_lambda") issues))
+         (let ((pnm (str ps)))
+           (if (has seen pnm)
+             (xat-audit-lam-params (cdr params) bmap seen fn (cons (cat fn ":bad_lambda") issues))
+             (xat-audit-lam-params (cdr params) (put bmap pnm t) (put seen pnm t) fn issues))))))))
+
+;; Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+(def xat-audit-mv-vars (vars bmap seen fn issues)
+  (cond
+    ((null vars) (values bmap issues))
+    ((null (pairp vars)) (values bmap (cons (cat fn ":bad_mv_let") issues)))
+    (t
+     (let ((vs (xat-lam-bind-sym (car vars))))
+       (if (null vs)
+         (xat-audit-mv-vars (cdr vars) bmap seen fn
+           (cons (cat fn ":bad_mv_let") issues))
+         (let ((vnm (str vs)))
+           (if (has seen vnm)
+             (xat-audit-mv-vars (cdr vars) bmap seen fn
+               (cons (cat fn ":bad_mv_let") issues))
+             (xat-audit-mv-vars (cdr vars) (put bmap vnm t) (put seen vnm t) fn issues))))))))
+
+;; Reject special forms that cannot legally appear as `->>` thread steps during static auditing.
+(def xat-thread-bad-head-p (h)
+  (or (equal h "quote") (equal h "__xa_vec_lit") (equal h "if") (equal h "cond")
+      (equal h "case") (equal h "match") (equal h "recv-match") (equal h "let")
+      (equal h "let*") (equal h "par-let") (equal h "mv-let") (equal h "bind")
+      (equal h "lambda") (equal h "progn") (equal h "and") (equal h "or")
+      (equal h "def") (equal h "defun") (equal h "def-") (equal h "defun-local")
+      (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "module")
+      (equal h "import") (equal h "export") (equal h "setq") (equal h "defvar")
+      (equal h "while") (equal h "with-arena") (equal h "catch-return")
+      (equal h "return-val") (equal h "values") (equal h "future")
+      (equal h "map") (equal h "->>") (equal h "newtype")))
+
+;; Check that a list is nil-terminated rather than dotted.
+(def xat-proper-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs) (xat-proper-list-p (cdr xs)))
+    (t nil)))
+
+;; Audit each `->>` pipeline step for valid heads, no local shadowing, and exact arity (+1 threaded arg).
+(def xat-audit-thread-steps (fn steps bound arities builtins stk issues)
+  (cond
+    ((null steps) (values stk issues))
+    ((not (pairp steps))
+     (values stk (cons (cat fn ":bad_thread") issues)))
+    (t
+     (let ((st (car steps)))
+       (cond
+         ((symbolp st)
+          (let* ((sh (str st))
+                 (iss1 (cond
+                         ((or (null st) (xat-thread-bad-head-p sh))
+                          (cons (cat fn ":bad_thread:" sh) issues))
+                         ((has bound sh)
+                          (cons (cat fn ":call_local:" sh) issues))
+                         ((has arities sh)
+                          (if (xat-arity-call-ok-p sh 1 arities) issues (cons (cat fn ":arity:" sh) issues)))
+                         ((has builtins sh) issues)
+                         (t (cons (cat fn ":unknown:" sh) issues)))))
+            (xat-audit-thread-steps fn (cdr steps) bound arities builtins stk iss1)))
+         ((and (pairp st) (xat-proper-list-p st))
+          (let ((shd (car st))
+                (sargs (cdr st)))
+            (if (null (symbolp shd))
+              (xat-audit-thread-steps fn (cdr steps) bound arities builtins
+                (xat-push-same-bound sargs bound stk)
+                (cons (cat fn ":non_sym_head") issues))
+              (let* ((sh (str shd))
+                     (iss1 (cond
+                             ((or (null shd) (xat-thread-bad-head-p sh))
+                              (cons (cat fn ":bad_thread:" sh) issues))
+                             ((has bound sh)
+                              (cons (cat fn ":call_local:" sh) issues))
+                             ((has arities sh)
+                              (if (xat-arity-call-ok-p sh (fx+ (xat-list-len sargs) 1) arities)
+                                issues
+                                (cons (cat fn ":arity:" sh) issues)))
+                             ((has builtins sh) issues)
+                             (t (cons (cat fn ":unknown:" sh) issues)))))
+                (xat-audit-thread-steps fn (cdr steps) bound arities builtins
+                  (xat-push-same-bound sargs bound stk) iss1)))))
+         (t
+          (xat-audit-thread-steps fn (cdr steps) bound arities builtins stk
+            (cons (cat fn ":bad_thread") issues))))))))
+
+;; Walk a quasiquoted template and push only depth-0 `unquote`/`unquote-splicing` expressions for auditing.
+(def xat-push-qq-unq (qstk bound out)
+  (if (null qstk)
+    out
+    (let* ((it (car qstk))
+           (rem (cdr qstk))
+           (e (car it))
+           (d (cdr it)))
+      (if (null (pairp e))
+        (xat-push-qq-unq rem bound out)
+        (let ((hd (car e))
+              (tl (cdr e)))
+          (cond
+            ((and (symbolp hd)
+                  (or (equal (str hd) "unquote") (equal (str hd) "unquote-splicing"))
+                  (pairp tl) (null (cdr tl)))
+             (if (fx= d 0)
+               (xat-push-qq-unq rem bound (cons (cons (car tl) bound) out))
+               (xat-push-qq-unq (cons (cons (car tl) (fx- d 1)) rem) bound out)))
+            ((and (symbolp hd) (equal (str hd) "quasiquote") (pairp tl) (null (cdr tl)))
+             (xat-push-qq-unq (cons (cons (car tl) (fx+ d 1)) rem) bound out))
+            (t (xat-push-qq-unq (cons (cons hd d) (cons (cons tl d) rem)) bound out))))))))
+
+;; Explicit-stack static auditor checking unbound vars, unknown calls, arity mismatches, and form syntax.
+(def xat-audit-walk (fn stk arities builtins specials issues)
+  (if (null stk)
+    issues
+    (let* ((job (car stk))
+           (rem (cdr stk))
+           (expr (car job))
+           (bound (cdr job)))
+      (cond
+        ((or (null expr) (eq expr t) (numberp expr) (stringp expr))
+         (xat-audit-walk fn rem arities builtins specials issues))
+        ((symbolp expr)
+         (let ((nm (str expr)))
+           (if (or (has bound nm) (has arities nm) (has builtins nm)
+                   (equal nm "t") (equal nm "nil"))
+             (xat-audit-walk fn rem arities builtins specials issues)
+             (xat-audit-walk fn rem arities builtins specials
+               (cons (cat fn ":unbound:" nm) issues)))))
+        ((null (pairp expr))
+         (xat-audit-walk fn rem arities builtins specials issues))
+        (t
+         (let ((hd (car expr))
+               (args (cdr expr)))
+           (if (null (symbolp hd))
+             (xat-audit-walk fn rem arities builtins specials
+               (cons (cat fn ":non_sym_head") issues))
+             (let ((h (str hd)))
+               (cond
+                 ((equal h "quote")
+                  (xat-audit-walk fn rem arities builtins specials issues))
+                 ((equal h "quasiquote")
+                  (let ((s1 (if (pairp args) (xat-push-qq-unq (list (cons (car args) 0)) bound rem) rem)))
+                    (xat-audit-walk fn s1 arities builtins specials issues)))
+                 ((or (equal h "let") (equal h "par-let"))
+                  (if (or (null (pairp args)) (null (pairp (cdr args))) (not (xat-proper-list-p (cdr args))))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_" h) issues))
+                    (bind (nb stk1 iss1) (xat-audit-let-binds (car args) bound bound fn rem issues)
+                      (xat-audit-walk fn (xat-push-same-bound (cdr args) nb stk1)
+                                      arities builtins specials iss1))))
+                 ((equal h "let*")
+                  (if (or (null (pairp args)) (null (pairp (cdr args))) (not (xat-proper-list-p (cdr args))))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_let*") issues))
+                    (bind (nb stk1 iss1) (xat-audit-letstar-binds (car args) bound fn rem issues)
+                      (xat-audit-walk fn (xat-push-same-bound (cdr args) nb stk1)
+                                      arities builtins specials iss1))))
+                 ((or (equal h "mv-let") (equal h "bind"))
+                  (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cddr args)))
+                          (not (xat-proper-list-p (cddr args))))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_mv_let") issues))
+                    (bind (nb iss1) (xat-audit-mv-vars (car args) bound (map) fn issues)
+                      (xat-audit-walk fn (cons (cons (cadr args) bound)
+                                               (xat-push-same-bound (cddr args) nb rem))
+                                      arities builtins specials iss1))))
+                 ((equal h "lambda")
+                  (if (or (null (pairp args)) (null (pairp (cdr args))) (not (xat-proper-list-p (cdr args))))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_lambda") issues))
+                    (bind (nb iss1) (xat-audit-lam-params (car args) bound (map) fn issues)
+                      (let* ((rest (cdr args))
+                             (has-arrow (and (pairp rest) (symbolp (car rest))
+                                             (equal (str (car rest)) "->")
+                                             (pairp (cdr rest)))))
+                        (if (and has-arrow
+                                 (or (null (pairp (cddr rest)))
+                                     (xat-type-is-unique-p (cadr rest))))
+                          (xat-audit-walk fn rem arities builtins specials
+                            (cons (cat fn ":bad_lambda") iss1))
+                          (xat-audit-walk fn (xat-push-same-bound (xat-lambda-body rest) nb rem)
+                                          arities builtins specials iss1))))))
+                 ((equal h "cond")
+                  (xat-audit-walk fn (xat-audit-cond-push args bound rem)
+                                  arities builtins specials issues))
+                 ((equal h "case")
+                  (if (null (pairp args))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_case") issues))
+                    (xat-audit-walk fn (cons (cons (car args) bound)
+                                             (xat-audit-case-push (cdr args) bound rem))
+                                    arities builtins specials issues)))
+                 ((equal h "->>")
+                  (if (or (null (pairp args)) (not (xat-proper-list-p args)))
+                    (xat-audit-walk fn rem arities builtins specials
+                      (cons (cat fn ":bad_thread") issues))
+                    (bind (stk1 iss1)
+                      (xat-audit-thread-steps fn (cdr args) bound arities builtins
+                        (cons (cons (car args) bound) rem) issues)
+                      (xat-audit-walk fn stk1 arities builtins specials iss1))))
+                 ((has specials h)
+                  (xat-audit-walk fn (xat-push-same-bound args bound rem)
+                                  arities builtins specials issues))
+                 (t
+                  (let* ((arity (get arities h))
+                         (iss1 (cond
+                                 ((has bound h)
+                                  (cons (cat fn ":call_local:" h) issues))
+                                 ((not (null arity))
+                                  (if (xat-arity-call-ok-p h (xat-list-len args) arities)
+                                    issues
+                                    (cons (cat fn ":arity:" h) issues)))
+                                 ((has builtins h) issues)
+                                 (t (cons (cat fn ":unknown:" h) issues)))))
+                    (xat-audit-walk fn (xat-push-same-bound args bound rem)
+                                    arities builtins specials iss1))))))))))))
+
+;; Run `xat-audit-walk` across every top-level function body in the assembled compiler source and validate `type` declarations.
+(def xat-static-audit-loop (forms arities builtins specials issues)
+  (if (null forms)
+    (reverse issues)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)))
+        (cond
+          ((xat-is-defun-head (car f))
+           (let ((hsym (if (and (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f))))
+                         (xat-def-hdr-sym (cadr f))
+                         nil)))
+             (if (null hsym)
+               (xat-static-audit-loop (cdr forms) arities builtins specials (cons "def:bad_hdr" issues))
+               (let ((fn (str hsym)))
+                 (bind (b0 iss0) (xat-audit-params (nth 2 f) (map) fn issues)
+                   (let* ((body (xat-defun-body f))
+                          (iss0b (if (xat-proper-list-p body) iss0 (cons (cat fn ":bad_body") iss0)))
+                          (stk (xat-push-same-bound body b0 nil))
+                          (iss1 (xat-audit-walk fn stk arities builtins specials iss0b)))
+                     (xat-static-audit-loop (cdr forms) arities builtins specials iss1)))))))
+          ((xat-is-type-head (car f))
+           (if (and (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f)))
+                    (not (null (xat-type-hdr-sym (cadr f)))))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "type:bad_decl" issues))))
+          ((xat-is-struct-head (car f))
+           (if (and (pairp (cdr f)) (not (null (xat-type-hdr-sym (cadr f)))))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "struct:bad_hdr" issues))))
+          ((eq (car f) 'data)
+           (if (and (pairp (cdr f)) (not (null (xat-type-hdr-sym (cadr f)))))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "data:bad_hdr" issues))))
+          ((eq (car f) 'trait)
+           (if (and (pairp (cdr f)) (pairp (cadr f)) (not (null (xat-type-hdr-sym (cadr f))))
+                    (pairp (cddr f)) (xat-trait-sigs-ok-p (cddr f)))
+             (xat-static-audit-loop (cdr forms) arities builtins specials
+               (xat-audit-trait-defaults (xat-trait-members (cddr f) nil) arities builtins specials issues))
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "trait:bad_hdr" issues))))
+          ((eq (car f) 'impl)
+           (let ((ih (xat-impl-hdr f)))
+             (if (and (pairp ih) (fx= (xat-list-len ih) 2)
+                      (not (null (car ih))) (symbolp (car ih))
+                      (not (null (cadr ih)))
+                      (or (symbolp (cadr ih))
+                          (and (pairp (cadr ih)) (symbolp (car (cadr ih))) (not (null (car (cadr ih))))))
+                      (pairp (xat-impl-clauses-of f)))
+               (xat-static-audit-loop (cdr forms) arities builtins specials
+                 (xat-audit-impl-clauses (xat-impl-clauses-of f) arities builtins specials issues))
+               (xat-static-audit-loop (cdr forms) arities builtins specials (cons "impl:bad_hdr" issues)))))
+          (t
+           (xat-static-audit-loop (cdr forms) arities builtins specials issues)))
+        (xat-static-audit-loop (cdr forms) arities builtins specials issues)))))
+
+;; Audit the Wave-T11 default method bodies of a trait declaration exactly like impl methods, skipping the bare
+;; method signatures beside them (a signature declares no body to audit).
+(def xat-audit-trait-defaults (ms arities builtins specials issues)
+  (cond
+    ((null (pairp ms)) issues)
+    ((and (pairp (car ms)) (symbolp (car (car ms))) (xat-is-trait-def-head (car (car ms))))
+     (xat-audit-trait-defaults (cdr ms) arities builtins specials
+       (xat-audit-impl-clauses (list (car ms)) arities builtins specials issues)))
+    (t (xat-audit-trait-defaults (cdr ms) arities builtins specials issues))))
+
+;; Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
+;; body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
+(def xat-audit-impl-clauses (cls arities builtins specials issues)
+  (if (null (pairp cls))
+    issues
+    (let ((f (car cls)))
+      (if (and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f))
+               (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f)))
+               (not (null (xat-def-hdr-sym (cadr f)))))
+        (let ((fn (str (xat-def-hdr-sym (cadr f)))))
+          (bind (b0 iss0) (xat-audit-params (nth 2 f) (map) fn issues)
+            (let* ((body (xat-defun-body f))
+                   (iss0b (if (xat-proper-list-p body) iss0 (cons (cat fn ":bad_body") iss0)))
+                   (stk (xat-push-same-bound body b0 nil)))
+              (xat-audit-impl-clauses (cdr cls) arities builtins specials
+                (xat-audit-walk fn stk arities builtins specials iss0b)))))
+        (xat-audit-impl-clauses (cdr cls) arities builtins specials
+          (cons "impl:bad_method" issues))))))
+
+;; Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature, accepting the Wave-T11
+;; `:super <spec>` entries and default `(def m ((x a) ...) -> T body)` methods a trait body may carry.
+(def xat-trait-sigs-ok-p (sigs)
+  (xat-trait-sigs-ok-loop (xat-trait-members sigs nil)))
+
+;; Check the shape of every `:super`-filtered trait body entry.
+(def xat-trait-sigs-ok-loop (sigs)
+  (cond
+    ((null sigs) t)
+    ((not (pairp sigs)) nil)
+    (t
+     (let ((sg (car sigs)))
+       (and (pairp sg) (xat-proper-list-p sg)
+            (not (null (car sg))) (symbolp (car sg))
+            (pairp (cdr sg))
+            (if (xat-is-defun-head (car sg))
+              (and (not (null (xat-def-hdr-sym (cadr sg))))
+                   (pairp (cddr sg)) (xat-proper-list-p (nth 2 sg))
+                   (fx>= (xat-list-len sg) 4))
+              (and (xat-proper-list-p (cadr sg)) (pairp (cadr sg))
+                   (fx>= (xat-list-len sg) 4)))
+            (xat-trait-sigs-ok-loop (cdr sigs)))))))
+
+;; Entry point for the Phase 0 static-analysis audit over all parsed compiler forms.
+(def xat-static-audit (forms arities)
+  (xat-static-audit-loop forms arities (xat-stage0-builtins-map) (xat-specials-map) nil))
+
+;;; 100% Self-Tail-Recursion Audit (explicit-stack, tail-recursive)
+
+;; Push only compound expressions: the tail auditor cannot find a direct call in an atom.
+(def xat-tr-push-all (xs flag stk)
+  (if (null (pairp xs))
+    stk
+    (let ((expr (car xs)))
+      (xat-tr-push-all (cdr xs) flag (if (pairp expr) (cons (cons expr flag) stk) stk)))))
+
+;; Push a sequential body onto the tail-recursion stack with only the final form inheriting tail position.
+(def xat-tr-push-seq (xs tail-flag stk)
+  (cond
+    ((null (pairp xs)) stk)
+    ((null (pairp (cdr xs))) (cons (cons (car xs) tail-flag) stk))
+    (t (xat-tr-push-seq (cdr xs) tail-flag (cons (cons (car xs) nil) stk)))))
+
+;; Push `let`/`let*` binding RHSs onto the tail-recursion stack marked non-tail.
+(def xat-tr-push-let-rhss (bnds stk)
+  (if (null (pairp bnds))
+    stk
+    (let ((b (car bnds)))
+      (xat-tr-push-let-rhss (cdr bnds)
+        (if (and (pairp b) (pairp (cdr b)))
+          (cons (cons (cadr b) nil) stk)
+          stk)))))
+
+;; Push `cond` tests (non-tail) and clause bodies (inheriting tail status) onto the tail-recursion stack.
+(def xat-tr-push-cond (cls tail-flag stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (null (pairp cl))
+        (xat-tr-push-cond (cdr cls) tail-flag stk)
+        (->> stk
+          (cons (cons (car cl) nil))
+          (xat-tr-push-seq (cdr cl) tail-flag)
+          (xat-tr-push-cond (cdr cls) tail-flag))))))
+
+;; Push `case` clause bodies onto the tail-recursion stack preserving tail status.
+(def xat-tr-push-case (cls tail-flag stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (if (null (pairp cl))
+        (xat-tr-push-case (cdr cls) tail-flag stk)
+        (xat-tr-push-case (cdr cls) tail-flag (xat-tr-push-seq (cdr cl) tail-flag stk))))))
+
+;; Push `->>` steps onto the tail-recursion stack with only the final step inheriting tail position.
+(def xat-tr-push-thread-steps (steps tail-flag stk)
+  (if (null (pairp steps))
+    stk
+    (let* ((st (car steps))
+           (form (if (symbolp st) (list st) st))
+           (tf (if (null (pairp (cdr steps))) tail-flag nil)))
+      (xat-tr-push-thread-steps (cdr steps) tail-flag (cons (cons form tf) stk)))))
+
+;; Push the initial expression and steps of a `->>` pipeline onto the tail-recursion audit stack.
+(def xat-tr-push-thread (args tail-flag stk)
+  (cond
+    ((null (pairp args)) stk)
+    ((null (pairp (cdr args))) (cons (cons (car args) tail-flag) stk))
+    (t
+     (xat-tr-push-thread-steps (cdr args) tail-flag (cons (cons (car args) nil) stk)))))
+
+;; Explicit-stack check returning true if a function contains any direct self-call outside tail position.
+(def xat-tr-walk (fn stk)
+  (if (null stk)
+    nil
+    (let* ((job (car stk))
+           (rem (cdr stk))
+           (expr (car job))
+           (in-tail (cdr job)))
+      (if (null (pairp expr))
+        (xat-tr-walk fn rem)
+        (let ((hd (car expr))
+              (args (cdr expr)))
+          (if (null (symbolp hd))
+            (xat-tr-walk fn (xat-tr-push-all expr nil rem))
+            (let ((h (str hd)))
+              (cond
+                ((equal h "quote") (xat-tr-walk fn rem))
+                ((equal h "quasiquote")
+                 (let ((s1 (if (pairp args) (xat-push-qq-unq (list (cons (car args) 0)) nil rem) rem)))
+                   (xat-tr-walk fn s1)))
+                ((equal h "if")
+                 (let* ((s1 (cons (cons (car args) nil) rem))
+                        (s2 (if (pairp (cdr args)) (cons (cons (cadr args) in-tail) s1) s1))
+                        (s3 (if (pairp (cddr args)) (cons (cons (nth 2 args) in-tail) s2) s2)))
+                   (xat-tr-walk fn s3)))
+                ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+                 (->> rem
+                   (xat-tr-push-let-rhss (car args))
+                   (xat-tr-push-seq (cdr args) in-tail)
+                   (xat-tr-walk fn)))
+                ((or (equal h "mv-let") (equal h "bind"))
+                 (let* ((s1 (if (pairp (cdr args)) (cons (cons (cadr args) nil) rem) rem))
+                        (s2 (if (pairp (cdr args)) (xat-tr-push-seq (cddr args) in-tail s1) s1)))
+                   (xat-tr-walk fn s2)))
+                ((or (equal h "progn") (equal h "and") (equal h "or"))
+                 (xat-tr-walk fn (xat-tr-push-seq args in-tail rem)))
+                ((equal h "cond")
+                 (xat-tr-walk fn (xat-tr-push-cond args in-tail rem)))
+                ((equal h "case")
+                 (let* ((s1 (if (pairp args) (cons (cons (car args) nil) rem) rem))
+                        (s2 (if (pairp args) (xat-tr-push-case (cdr args) in-tail s1) s1)))
+                   (xat-tr-walk fn s2)))
+                ((equal h "lambda")
+                 (xat-tr-walk fn (xat-tr-push-all (xat-lambda-body (cdr args)) nil rem)))
+                ((equal h "->>")
+                 (xat-tr-walk fn (xat-tr-push-thread args in-tail rem)))
+                ((and (equal h fn) (null in-tail)) t)
+                (t (xat-tr-walk fn (xat-tr-push-all args nil rem)))))))))))
+
+;; Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant.
+;; Audit the method clauses of an impl declaration for direct non-tail self-recursion, like any top-level def.
+(def xat-tr-impl-clauses (cls bad)
+  (if (null (pairp cls))
+    bad
+    (let ((f (car cls)))
+      (if (and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f))
+               (not (null (xat-def-hdr-sym (cadr f)))))
+        (let* ((fn (str (xat-def-hdr-sym (cadr f))))
+               (body (xat-defun-body f)))
+          (xat-tr-impl-clauses (cdr cls)
+            (if (xat-tr-walk fn (xat-tr-push-seq body t nil)) (cons fn bad) bad)))
+        (xat-tr-impl-clauses (cdr cls) bad)))))
+
+;; Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant, impl methods included.
+(def xat-audit-tail-rec-loop (forms bad)
+  (if (null forms)
+    (reverse bad)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'impl) (pairp (cdr f)) (pairp (cddr f)))
+         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (xat-impl-clauses-of f) bad)))
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cddr f)))
+         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (xat-trait-members (cddr f) nil) bad)))
+        ((and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f)))
+         (let ((hsym (xat-def-hdr-sym (cadr f))))
+           (if (null hsym)
+             (xat-audit-tail-rec-loop (cdr forms) bad)
+             (let* ((fn (str hsym))
+                    (body (xat-defun-body f))
+                    (stk (xat-tr-push-seq body t nil)))
+               (if (xat-tr-walk fn stk)
+                 (xat-audit-tail-rec-loop (cdr forms) (cons fn bad))
+                 (xat-audit-tail-rec-loop (cdr forms) bad))))))
+        (t (xat-audit-tail-rec-loop (cdr forms) bad))))))
+
+;; Entry point verifying zero non-tail direct self-recursion across the compiler source.
+(def xat-audit-tail-rec (forms)
+  (xat-audit-tail-rec-loop forms nil))
+
+;;; Strict xa- / make-xa- Namespace Audit
+
+;; Collect any compiler definition violating the strict `xa-` / `make-xa-` namespace prefix invariant.
+(def xat-check-ns-loop (names bad)
+  (if (null (pairp names))
+    (reverse bad)
+    (let ((d (car names)))
+      (if (or (xat-startswith d "xa-") (xat-startswith d "make-xa-"))
+        (xat-check-ns-loop (cdr names) bad)
+        (xat-check-ns-loop (cdr names) (cons d bad))))))
+
+;; Collect any `type`/`struct` declaration name violating the strict `xa-` namespace prefix (disallowing `make-xa-`).
+(def xat-check-type-ns-loop (tnames bad)
+  (if (null (pairp tnames))
+    (reverse bad)
+    (let ((d (car tnames)))
+      (if (xat-startswith d "xa-")
+        (xat-check-type-ns-loop (cdr tnames) bad)
+        (xat-check-type-ns-loop (cdr tnames) (cons d bad))))))
+
+;;; Fast Tool Defun Scanner (tools/*.aln top-level defs -> HAMT Map, compared with src/)
+
+;; Advance past ASCII spaces and tabs when scanning sibling tool files for top-level definitions.
+(def xat-skip-sp (s idx n)
+  (if (fx>= idx n)
+    idx
+    (let ((cc (at s idx)))
+      (if (or (fx= cc 32) (fx= cc 9))
+        (xat-skip-sp s (fx+ idx 1) n)
+        idx))))
+
+;; Scan to the end of a symbol token in raw source text for fast tool-defun harvesting.
+(def xat-scan-sym-end (s idx n)
+  (if (fx>= idx n)
+    idx
+    (let ((cc (at s idx)))
+      (if (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13) (fx= cc 40) (fx= cc 41))
+        idx
+        (xat-scan-sym-end s (fx+ idx 1) n)))))
+
+;; Advance past whitespace and an optional `(` so generic `(def (name a) ...)` tool headers scan `name`.
+(def xat-scan-def-name-start (s idx n)
+  (let ((i0 (xat-skip-sp s idx n)))
+    (if (and (fx< i0 n) (fx= (at s i0) 40))
+      (xat-skip-sp s (fx+ i0 1) n)
+      i0)))
+
+;; Record a definition at `(`, recognizing the same four literal heads in one scan.
+(def xat-scan-def-at (txt pos n fname sib-map)
+  (let ((kw-len (cond
+                  ((string-eq-at txt pos "(def ") 5)
+                  ((string-eq-at txt pos "(defun ") 7)
+                  ((string-eq-at txt pos "(defun-local ") 13)
+                  ((string-eq-at txt pos "(def- ") 6)
+                  (t 0))))
+    (if (fx= kw-len 0)
+      sib-map
+      (let* ((st (xat-scan-def-name-start txt (fx+ pos kw-len) n))
+             (en (xat-scan-sym-end txt st n)))
+        (if (fx> en st)
+          (let ((nm (string-downcase (sub txt st en))))
+            (if (has sib-map nm) sib-map (put sib-map nm fname)))
+          sib-map)))))
+
+;; Walk all newline-anchored definition candidates, preserving the first file for each name.
+(def xat-scan-def-lines (txt pos n fname sib-map)
+  (let ((hit (string-find txt "\n(def" pos)))
+    (if (fx< hit 0)
+      sib-map
+      (let ((start (fx+ hit 1)))
+        (xat-scan-def-lines txt start n fname (xat-scan-def-at txt start n fname sib-map))))))
+
+;; Harvest definition names at byte zero and after newlines without rescanning for each head.
+(def xat-scan-file-defuns (txt fname sib-map)
+  (let ((n (len txt)))
+    (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
+
+;; Scan every `.aln` file of one tools directory into a map of tool defun names to detect collisions with `src/`.
+(def xat-scan-siblings-loop (parent-dir files sib-map fcnt) !fs-ro
+  (if (null files)
+    (values sib-map fcnt)
+    (let ((fn (car files)))
+      (if (xat-endswith fn ".aln")
+        (let* ((p (xat-path-join parent-dir fn))
+               (st (sys-stat p)))
+          (if (and (not (null st)) (null (nth 3 st)))
+            (let ((m2 (xat-scan-file-defuns (read-file p) fn sib-map)))
+              (xat-scan-siblings-loop parent-dir (cdr files) m2 (fx+ fcnt 1)))
+            (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))
+        (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))))
+
+;; Fold xat-scan-siblings-loop over every `tools/<subdir>` shard directory (tools/cli holds the macOS compiler
+;; entrypoint and tools/scripts holds standalone scripts, so both are skipped), so future tool shards are collision-checked.
+(def xat-scan-tool-subdirs-loop (tools-dir entries sib-map fcnt) !fs-ro
+  (if (null entries)
+    (values sib-map fcnt)
+    (let* ((e (car entries))
+           (p (xat-path-join tools-dir e))
+           (st (if (or (equal e "cli") (equal e "scripts") (xat-startswith e ".")) nil (sys-stat p))))
+      (if (and (not (null st)) (nth 3 st))
+        (bind (m2 c2) (xat-scan-siblings-loop p (sys-readdir p) sib-map fcnt)
+          (xat-scan-tool-subdirs-loop tools-dir (cdr entries) m2 c2))
+        (xat-scan-tool-subdirs-loop tools-dir (cdr entries) sib-map fcnt)))))
+
+;; Report any compiler `src/` definition name that collides with a `tools/*.aln` definition.
+(def xat-find-collisions-loop (names sib-map acc)
+  (if (null names)
+    (reverse acc)
+    (let ((d (car names)))
+      (if (has sib-map d)
+        (xat-find-collisions-loop (cdr names) sib-map
+          (cons (cat d "@" (get sib-map d)) acc))
+        (xat-find-collisions-loop (cdr names) sib-map acc)))))
+
+;;; Embedded-stdlib parity: the xa-std-* names defined by src/xa_stdlib.aln must equal
+;;; those of the backtick-encoded chunks in src/xa_stdlib_embed.aln (xa-prep-embed-std
+;;; rejects the compiler's own source otherwise).
+;; Recursively collect all string literals inside a parsed `xa-std-*-chunks` definition form.
+(def xat-collect-strs (f acc)
+  (cond
+    ((stringp f) (cons f acc))
+    ((pairp f) (xat-collect-strs (cdr f) (xat-collect-strs (car f) acc)))
+    (t acc)))
+
+;; Collect, in source order, every top-level def form whose name starts with the given prefix (e.g. `xa-std-embedded-chunks`).
+;; Lets `xa_stdlib_embed.aln` split its embedded chunks across multiple helper defs (`xa-std-embedded-chunks`,
+;; `xa-std-embedded-chunks-a`, `xa-std-embedded-chunks-b`, etc.) without losing byte-parity in Phase 0.
+(def xat-find-def-forms-by-prefix (forms prefix acc)
+  (if (null (pairp forms))
+    (reverse acc)
+    (let* ((f (car forms))
+           (hsym (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (xat-is-defun-head (car f)))
+                   (xat-def-hdr-sym (nth 1 f))
+                   nil))
+           (hit (and (not (null hsym)) (xat-startswith (str hsym) prefix))))
+      (xat-find-def-forms-by-prefix (cdr forms) prefix (if hit (cons f acc) acc)))))
+
+;; Fold `xat-collect-strs` over a list of def forms, preserving source order of the collected string literals.
+(def xat-collect-strs-forms (forms acc)
+  (if (null forms)
+    acc
+    (xat-collect-strs-forms (cdr forms) (xat-collect-strs (car forms) acc))))
+
+;; Decode escaped parens in runs, allocating one substring per run rather than one per byte.
+(def xat-decode-emb (s i n tick dollar acc)
+  (let ((hit (cond
+               ((fx< tick 0) dollar)
+               ((or (fx< dollar 0) (fx< tick dollar)) tick)
+               (t dollar))))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub s i n) acc)))
+      (let* ((next (fx+ hit 1))
+             (tick-p (fx= hit tick))
+             (acc2 (cons (if tick-p "(" ")") (cons (sub s i hit) acc))))
+        (xat-decode-emb s next n
+          (if tick-p (bytes-find-byte s next 96) tick)
+          (if tick-p dollar (bytes-find-byte s next 36)) acc2)))))
+
+;; Extract all `xa-std-*` definition names from parsed stdlib forms.
+(def xat-std-def-names (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (xat-is-defun-head (car f)))
+        (let ((hsym (xat-def-hdr-sym (nth 1 f))))
+          (if (and (not (null hsym)) (xat-startswith (str hsym) "xa-std-"))
+            (xat-std-def-names (cdr forms) (cons (str hsym) acc))
+            (xat-std-def-names (cdr forms) acc)))
+        (xat-std-def-names (cdr forms) acc)))))
+
+;; Find the first name absent from the indexed side of the embedded-stdlib parity check.
+(def- xat-first-missing ((xs (list str)) (ys (map str bool))) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((not (has ys (car xs))) (car xs))
+    (t (xat-first-missing (cdr xs) ys))))
+
+;; Verify `src/xa_stdlib.aln` and the decoded chunks in `src/xa_stdlib_embed.aln` define the exact same `xa-std-*` set.
+;; Accepts a single-def layout (`xa-std-embedded-chunks` / `xa-std-pvec-chunks`) or a multi-def split where
+;; the chunk strings are spread across any set of defs whose names start with those prefixes.
+(def xat-check-std-embed-parity (dir) !fs-ro
+  (let* ((src-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib.aln"))))
+         (emb-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib_embed.aln"))))
+         (c1s (xat-find-def-forms-by-prefix emb-forms "xa-std-embedded-chunks" nil))
+         (c2s (xat-find-def-forms-by-prefix emb-forms "xa-std-pvec-chunks" nil)))
+    (if (or (null c1s) (null c2s))
+      "Phase 0 embedded-stdlib parity: chunk defs not found"
+      (let* ((raw (string-join (reverse (xat-collect-strs-forms c2s (xat-collect-strs-forms c1s nil))) ""))
+             (dec (xat-decode-emb raw 0 (len raw)
+                    (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil))
+             (en (xat-std-def-names (xa-std-parse-lisp dec) nil))
+             (sn (xat-std-def-names src-forms nil))
+             (m1 (xat-first-missing en (xat-map-put-list (map) sn)))
+             (m2 (if (null m1) (xat-first-missing sn (xat-map-put-list (map) en)) nil)))
+        (cond
+          (m1
+           (cat "Phase 0 embedded-stdlib parity: " m1 " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln"))
+          (m2
+           (cat "Phase 0 embedded-stdlib parity: " m2 " is in xa_stdlib.aln but missing from xa_stdlib_embed.aln"))
+          (t nil))))))
+
+;; Check whether assembled compiler forms contain any `defmacro` requiring pre-expansion before auditing.
+(def xat-forms-has-defmacro (forms)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (symbolp (car (car forms)))
+          (equal (string-downcase (str (car (car forms)))) "defmacro"))
+     t)
+    (t (xat-forms-has-defmacro (cdr forms)))))
+
+;; Verify every `defmacro` in the compiler source obeys the `xa-` namespace prefix.
+(def xat-check-defmacro-ns (forms)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (symbolp (car (car forms)))
+          (equal (string-downcase (str (car (car forms)))) "defmacro")
+          (pairp (cdr (car forms))) (symbolp (cadr (car forms))))
+     (let ((nm (string-downcase (str (cadr (car forms))))))
+       (if (xat-startswith nm "xa-")
+         (xat-check-defmacro-ns (cdr forms))
+         nm)))
+    (t (xat-check-defmacro-ns (cdr forms)))))
+
+;; Report whether any expected audit finding is absent from an issue list, so a selfcheck can demand several at once.
+(def- xat-missing-any (xs names)
+  (cond
+    ((null names) nil)
+    ((null (member (car names) xs)) t)
+    (t (xat-missing-any xs (cdr names)))))
+
+;; Collect a selfcheck fixture's def names (arity table discarded) for namespace and duplicate-name audits.
+(def- xat-sc-names (forms)
+  (bind (_ar names) (xat-collect-arities-loop forms (map) nil (map))
+    names))
+
+;; Statically audit a selfcheck fixture against its own arity table and return the issue list.
+(def- xat-sc-audit (forms)
+  (bind (ar _names) (xat-collect-arities-loop forms (map) nil (map))
+    (xat-static-audit forms ar)))
+
+;; Parse a known-good auditor fixture and return `(values err arities names tnames)`, where err tags the first
+;; false static, non-tail, or namespace finding (nil when the fixture audits clean).
+(def- xat-sc-positive (tag src)
+  (let* ((forms (xa-std-parse-lisp src))
+         (tnames (xat-collect-type-names-loop forms nil))
+         (tdecls (xat-map-put-list (map) tnames)))
+    (bind (ar names) (xat-collect-arities-loop forms (map) nil tdecls)
+      (let ((iss (xat-static-audit forms ar))
+            (tr (xat-audit-tail-rec forms))
+            (ns (xat-append-list (xat-check-ns-loop names nil) (xat-check-type-ns-loop tnames nil))))
+        (values (cond
+                  ((not (null iss)) (cat tag " static issues: " (string-join iss ", ")))
+                  ((not (null tr)) (cat tag " false non-tail: " (car tr)))
+                  ((not (null ns)) (cat tag " false ns: " (car ns)))
+                  (t nil))
+                ar names tnames)))))
+
+;; Verify Phase 0 auditor handles Wave 1+2 syntax (generic defs, type aliases, generic structs, typed let/let*/lambda) while still catching real bugs.
+(def xat-phase0-wave12-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type xa-Score i64)\n"
+             "(type (xa-Tbl v) (map str v))\n"
+             "(struct (xa-box a) (val a))\n"
+             "(struct xa-sbox (val xa-Score))\n"
+             "(struct xa-ubox (v !vec))\n"
+             "(def (xa-w2-id a) ((x a)) -> a x)\n"
+             "(def- (xa-w2-swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n"
+             "(def (xa-w2-mk a) ((x a)) -> (xa-box a) (make-xa-box x))\n"
+             "(def xa-w2-use ((xs (vec i64)) (u !vec)) -> i64\n"
+             "  (let (((v (!vec i64)) xs)\n"
+             "        ((sb xa-sbox) (make-xa-sbox 1))\n"
+             "        ((ub xa-ubox) (make-xa-ubox u))\n"
+             "        ((f (fn (i64) i64)) (lambda ((k i64)) -> i64 (+ k 1))))\n"
+             "    (let* (((n i64) (vec-len v))\n"
+             "           ((m (!map str i64)) (put (map) \"n\" (funcall f n))))\n"
+             "      (xa-w2-id (+ (xa-sbox-val sb) (+ (vec-len (xa-ubox-v ub)) (get m \"n\")))))))\n"))
+         (bad-ns-forms (xa-std-parse-lisp "(type BadAlias i64)\n(type (BadGen v) (map str v))\n(type make-xa-bad i64)\n(def (bad-fn a) ((x a)) -> a x)\n"))
+         (bad-imp-forms (xa-std-parse-lisp "(def xa-imp-p (x . y) x)\n(def xa-imp-l (x) (let ((a 1) . b) a))\n(def xa-imp-b (x) 1 . 2)\n"))
+         (btr (xat-audit-tail-rec (xa-std-parse-lisp "(def (xa-bad-rec a) ((x a)) -> a (+ 1 (xa-bad-rec x)))\n")))
+         (bns (xat-append-list (xat-check-ns-loop (xat-sc-names bad-ns-forms) nil)
+                               (xat-check-type-ns-loop (xat-collect-type-names-loop bad-ns-forms nil) nil)))
+         (bvar (xat-sc-audit (xa-std-parse-lisp "(type xa-Env (map str i64))\n(def (xa-bad-var a) ((x a)) -> a (xa-Env y))\n")))
+         (blet (xat-sc-audit (xa-std-parse-lisp "(def xa-bad-let () (let (((123 i64) 1)) 1))\n(def xa-empty-let () (let))\n(def xa-nob-let () (let ((a 1))))\n")))
+         (btp (xat-static-audit (xa-std-parse-lisp "(type (xa-dup-tp a a) (pair a a))\n(def (xa-bad-tp t) ((x i64)) x)\n") (map)))
+         (bimp (xat-sc-audit bad-imp-forms))
+         (bimp-tr (xat-audit-tail-rec bad-imp-forms))
+         (bdup (xat-find-dup-names-loop (xat-sc-names (xa-std-parse-lisp "(def (xa-dup a) ((x a)) -> a x)\n(def xa-dup (x) x)\n")) (map) nil))
+         (bdupts (xat-find-dup-names-loop (xat-collect-type-names-loop (xa-std-parse-lisp "(type xa-ts i64)\n(struct xa-ts (a i64))\n") nil) (map) nil))
+         (tool-scan (xat-scan-file-defuns "(def (xa-coll a) ((x a)) -> a x)\n" "t.aln" (map))))
+    (bind (ok-err _ar ok-names ok-tnames) (xat-sc-positive "positive" ok-src)
+      (let ((ok-dup (xat-find-dup-names-loop ok-names (map) nil))
+            (ok-tdup (xat-find-dup-names-loop ok-tnames (map) nil)))
+        (cond
+          (ok-err ok-err)
+          ((not (null ok-dup)) (cat "positive false dup: " (car ok-dup)))
+          ((not (null ok-tdup)) (cat "positive false type dup: " (car ok-tdup)))
+          ((null (member "xa-bad-rec" btr)) "missed non-tail self-rec in generic def")
+          ((xat-missing-any bns (list "bad-fn" "badalias" "badgen" "make-xa-bad"))
+           "missed namespace violation on generic def or type alias")
+          ((xat-missing-any bvar (list "xa-bad-var:unknown:xa-env" "xa-bad-var:unbound:y"))
+           "missed unknown type-alias call or unbound runtime var")
+          ((xat-missing-any blet (list "xa-bad-let:bad_let" "xa-empty-let:bad_let" "xa-nob-let:bad_let"))
+           "missed malformed/empty let binding")
+          ((xat-missing-any btp (list "type:bad_decl" "def:bad_hdr")) "missed duplicate/reserved type parameter")
+          ((or (xat-missing-any bimp (list "xa-imp-p:bad_params" "xa-imp-l:bad_let" "xa-imp-b:bad_body"))
+               (not (null bimp-tr)))
+           "improper list audit mismatch")
+          ((null (member "xa-dup" bdup)) "missed duplicate def across generic/plain headers")
+          ((null (member "xa-ts" bdupts)) "missed type vs struct name collision")
+          ((null (has tool-scan "xa-coll")) "missed generic def in tools collision scanner")
+          (t nil))))))

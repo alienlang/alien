@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: refinement predicate in type evilctr references free variable secret; only the binder p and function names may appear

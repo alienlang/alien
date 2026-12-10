@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; M1: the front-end reader must reject dotted pairs in vector literals exactly like parse-lisp
+(def main () (quote #(1 . 2)))

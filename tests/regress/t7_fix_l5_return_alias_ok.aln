@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; L-5 (review) positive: (values ...) stays legal as a def return type (also through an alias), as a lambda return
+;; type, and in the return slot of a (fn ...) type, including inside a struct field.
+(type Ret (values i64 str))
+(struct p3 (a i64) (b (fn (i64) (values i64 str))))
+(def mk () -> Ret (values 1 "a"))
+(def g () -> (fn () (values i64 str)) (lambda () -> (values i64 str) (values 2 "b")))
+(def main ()
+  (let ((p (make-p3 9 (lambda ((x i64)) -> (values i64 str) (values x "s")))))
+    (bind ((a i64) (b str)) (mk) (bind (c d) ((g)) (list a b c d (p3-a p))))))

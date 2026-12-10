@@ -1,0 +1,298 @@
+;;; bench/media/gen_divergences.aln -- writes the divergence fixtures of the oracle job (design Section 7.4).
+;;; Each fixture edits one golden file (tests/data/media/) so that exactly one listed divergence class applies; the
+;;; expected per-arm outcomes live in bench/media/divergences.manifest, which the oracle job checks exactly.
+;;; zlib_error_after_rows.png carries every scanline in a stored block and then a fixed-Huffman block whose first match
+;;; reaches 32,768 bytes back (03 de ff 0f 00: length 3, distance code 29 with 13 extra bits, end of block): zlib needs
+;;; output space to check a match, so libpng meets "invalid distance too far back" only after the last row and
+;;; downgrades it to a warning, while Alien inflates the whole stream and rejects it. One checked-in fixture is a verbatim
+;;; presubmit mutant (a "verbatim" line of the manifest):
+;;; vp8l_reads_pad.webp is presubmit VP8L mutant 495 (seed 20261209): an odd-sized VP8L chunk whose bitstream needs
+;;; its RIFF pad byte, which libwebp reads and Alien does not. vp8l_reads_pad_vp8x.webp is that file rewrapped after a
+;;; VP8X chunk, so the pad probe and the class predicates must find the VP8L chunk by walking the RIFF chunks.
+;;; Run: build/alien --lib-dir lib --file bench/media/gen_divergences.aln --run main --args '("<out-dir>")'
+
+(import result :as res)
+(import deflate :as z)
+
+;; Reads a golden vector by file name.
+(def- golden ((name str)) -> str !fs-ro
+  (read-file (cat "tests/data/media/" name)))
+
+;; A one-byte string.
+(def- byte-str ((b i64)) -> str
+  (let (((sb !strbuf) (strbuf-new 1)))
+    (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+
+;; A 32-bit big-endian encoding of v.
+(def- be32 ((v i64)) -> str
+  (cat (byte-str (fxshr v 24)) (byte-str (fxshr v 16)) (byte-str (fxshr v 8)) (byte-str v)))
+
+;; A 32-bit little-endian encoding of v.
+(def- le32 ((v i64)) -> str
+  (cat (byte-str v) (byte-str (fxshr v 8)) (byte-str (fxshr v 16)) (byte-str (fxshr v 24))))
+
+;; Reads a 32-bit big-endian value at i.
+(def- rd32 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+;; A chunk with a correct CRC (or a deliberately wrong one when bad).
+(def- chunk ((ctype str) (payload str) (bad bool)) -> str
+  (let ((crc (z/crc32-update (z/crc32 ctype) payload)))
+    (cat (be32 (len payload)) ctype payload (be32 (if bad (fxxor crc 1) crc)))))
+
+;; Offset of the first chunk of type t (or -1).
+(def- find ((s str) (pos i64) (ty str)) -> i64
+  (cond
+    ((fx> (fx+ pos 8) (len s)) -1)
+    ((string-eq-at s (fx+ pos 4) ty) pos)
+    (t (find s (fx+ pos (fx+ 12 (rd32 s pos))) ty))))
+
+;; The offset just past the PNG chunk at p.
+(def- chunk-end ((s str) (p i64)) -> i64
+  (fx+ p (fx+ 12 (rd32 s p))))
+
+;; Inserts bytes before the chunk at offset p.
+(def- insert-at ((s str) (p i64) (bytes str)) -> str
+  (cat (sub s 0 p) bytes (sub s p (len s))))
+
+;; Replaces the chunk at p with bytes.
+(def- replace-chunk ((s str) (p i64) (bytes str)) -> str
+  (cat (sub s 0 p) bytes (sub s (chunk-end s p) (len s))))
+
+;; The concatenated IDAT payloads and the span from the first IDAT to the end of the last one.
+(def- idat-all ((s str) (pos i64) (acc str) (first i64) (last i64)) -> (list str)
+  (cond
+    ((fx> (fx+ pos 8) (len s)) (list acc (str first) (str last)))
+    ((string-eq-at s (fx+ pos 4) "IDAT")
+     (idat-all s (chunk-end s pos) (cat acc (sub s (fx+ pos 8) (fx- (chunk-end s pos) 4))) (if (fx< first 0) pos first)
+               (chunk-end s pos)))
+    (t (idat-all s (chunk-end s pos) acc first last))))
+
+;; Replaces every IDAT chunk with one IDAT carrying zdata.
+(def- with-idat ((s str) (zdata str)) -> str
+  (let* ((ia (idat-all s 8 "" -1 -1))
+         (first (s->i (nth 1 ia)))
+         (last (s->i (nth 2 ia))))
+    (cat (sub s 0 first) (chunk "IDAT" zdata nil) (sub s last (len s)))))
+
+;; Parses a decimal integer.
+(def- s->i ((x str)) -> i64
+  (s->i-loop x 0 0 (and (fx> (len x) 0) (fx= (byte x 0) 45))))
+
+;; Parses the decimal digits of x from index i.
+(def- s->i-loop ((x str) (i i64) (acc i64) (neg bool)) -> i64
+  (cond
+    ((fx>= i (len x)) (if neg (fx- 0 acc) acc))
+    ((fx= (byte x i) 45) (s->i-loop x (fx+ i 1) acc neg))
+    (t (s->i-loop x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48)) neg))))
+
+;; The inflated scanlines of a golden PNG.
+(def- scanlines ((s str)) -> str
+  (match (z/zlib-decompress-limit (nth 0 (idat-all s 8 "" -1 -1)) 16777216)
+    ((res/Ok raw) raw)
+    ((res/Err e) (error e))))
+
+;; (file-name bytes) for every PNG divergence fixture. The tRNS key fixtures use the key 256 + the first sample (row 0,
+;; column 0 is stored unfiltered by every filter type; for truecolor only the red key exceeds 255), which libpng masks to
+;; that sample and Alien does not. ihdr_rgb16_over_bytes.png declares 16384x12000 RGB16: within the pixel limit, its
+;; 1,179,648,000-byte raster is over the byte limit while an RGBA8 copy (786,432,000 bytes) would fit, so every arm must
+;; reject it on the limits. trns_truncated.png ends four bytes into a declared six-byte tRNS payload, which the oracle
+;; arms must reject without reading past the file.
+(def- png-fixtures () -> (list (list str)) !fs-ro
+  (let* ((rgb (golden "png_ct2_bd8_plain.png"))
+         (gray (golden "png_ct0_bd8_plain.png"))
+         (pal (golden "png_ct3_bd8_plain.png"))
+         (rgba (golden "png_ct6_bd8_plain.png"))
+         (rgb-idat (find rgb 8 "IDAT"))
+         (gray-idat (find gray 8 "IDAT"))
+         (pal-plte (find pal 8 "PLTE"))
+         (pal-idat (find pal 8 "IDAT"))
+         (rgba-idat (find rgba 8 "IDAT"))
+         (iend (find rgb 8 "IEND")))
+    (list
+      (list "ancillary_crc.png" (insert-at rgb rgb-idat (chunk "tEXt" "Comment\000ancillary CRC error" t)))
+      (list "after_iend.png" (cat rgb "junk"))
+      (list "iend_nonempty.png" (replace-chunk rgb iend (chunk "IEND" "x" nil)))
+      (list "iend_crc.png" (replace-chunk rgb iend (chunk "IEND" "" t)))
+      (list "ihdr_out_of_range.png" (replace-chunk rgb 8 (chunk "IHDR" (cat (be32 4294967295) (be32 2147483647) (sub rgb 24 29)) nil)))
+      (list "ihdr_over_limit.png" (replace-chunk rgb 8 (chunk "IHDR" (cat (be32 20000) (sub rgb 20 29)) nil)))
+      (list "ihdr_rgb16_over_bytes.png"
+            (replace-chunk rgb 8 (chunk "IHDR" (cat (be32 16384) (be32 12000) (byte-str 16) (byte-str 2) (byte-str 0) (byte-str 0) (byte-str 0)) nil)))
+      (list "trns_truncated.png" (cat (sub rgb 0 rgb-idat) (be32 6) "tRNS" (byte-str 0) (byte-str 1) (byte-str 0) (byte-str 2)))
+      (list "trns_key_rgb8.png"
+            (let ((sl (scanlines rgb)))
+              (insert-at rgb rgb-idat
+                         (chunk "tRNS" (cat (byte-str 1) (byte-str (byte sl 1)) (byte-str 0) (byte-str (byte sl 2)) (byte-str 0) (byte-str (byte sl 3)))
+                                nil))))
+      (list "palette_index.png" (replace-chunk pal pal-plte (chunk "PLTE" (sub pal (fx+ pal-plte 8) (fx+ pal-plte 38)) nil)))
+      (list "lowercase_reserved.png" (insert-at rgb rgb-idat (chunk "abcd" "reserved bit set" nil)))
+      (list "zlib_trailing.png" (with-idat rgb (cat (nth 0 (idat-all rgb 8 "" -1 -1)) "tail")))
+      (list "zlib_excess_output.png" (with-idat rgb (z/zlib-compress (cat (scanlines rgb) (byte-str 0)))))
+      (list "zlib_error_after_rows.png"
+            (let* ((sl (scanlines rgb)) (n (len sl)))
+              (with-idat rgb (cat (byte-str 120) (byte-str 1) (byte-str 0) (byte-str (fxand n 255)) (byte-str (fxshr n 8))
+                                  (byte-str (fxxor (fxand n 255) 255)) (byte-str (fxxor (fxshr n 8) 255)) sl
+                                  (byte-str 3) (byte-str 222) (byte-str 255) (byte-str 15) (byte-str 0) (be32 0)))))
+      (list "trns_key_masking.png"
+            (insert-at gray gray-idat (chunk "tRNS" (cat (byte-str 1) (byte-str (byte (scanlines gray) 1))) nil)))
+      (list "gama_after_plte.png" (insert-at pal pal-idat (chunk "gAMA" (be32 45455) nil)))
+      (list "gama_duplicate.png" (insert-at rgb rgb-idat (cat (chunk "gAMA" (be32 45455) nil) (chunk "gAMA" (be32 45455) nil))))
+      (list "gama_length.png" (insert-at rgb rgb-idat (chunk "gAMA" (cat (be32 45455) "x") nil)))
+      (list "srgb_intent4.png" (insert-at rgb rgb-idat (chunk "sRGB" (byte-str 4) nil)))
+      (list "trns_palette_long.png" (insert-at pal pal-idat (chunk "tRNS" (sub pal (fx+ pal-plte 8) (fx+ pal-plte 209)) nil)))
+      (list "trns_gray_3byte.png" (insert-at gray gray-idat (chunk "tRNS" "abc" nil)))
+      (list "trns_on_rgba.png" (insert-at rgba rgba-idat (chunk "tRNS" (cat (byte-str 0) (byte-str 1)) nil)))
+      (list "plte_in_gray.png" (insert-at gray gray-idat (chunk "PLTE" "abcdef" nil)))
+      (list "adler_only.png" (with-idat rgb (adler-flipped (nth 0 (idat-all rgb 8 "" -1 -1)))))
+      (list "warn_heavy_gama.png" (insert-at rgb rgb-idat (repeat-chunk "gAMA" 4096 "")))
+      (list "warn_heavy_phys.png" (insert-at rgb rgb-idat (repeat-chunk "pHYs" 4096 ""))))))
+
+;; A zlib stream identical except for its Adler-32 trailer (the last four bytes, low bit flipped), so only the
+;; checksum fails: a CRC-correct PNG with nothing else wrong.
+(def- adler-flipped ((zs str)) -> str
+  (cat (sub zs 0 (fx- (len zs) 1)) (byte-str (fxxor (byte zs (fx- (len zs) 1)) 1))))
+
+;; n zero-length chunks of type ty with correct CRCs (4,096 of them make a warning-heavy input).
+(def- repeat-chunk ((ty str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-chunk ty (fx- n 1) (cat acc (chunk ty "" nil)))))
+
+;; (file-name bytes) for the generated WebP divergence fixture: the VP8L chunk size shortened by 4 bytes, so whole
+;; bytes follow the padded chunk inside the container (vp8l-chunk-framing).
+;; The VP8L over-limit fixture declares 4000x4000 (16,000,000 pixels, above the 8,388,608-pixel codec limit) in an
+;; otherwise unchanged header (alpha hint and version 0 kept), so both sides reject it on the limits. The VP8X pad
+;; fixture rewraps the verbatim 64x48 pad-reading mutant with a matching canvas.
+;; Writes n low bits of val into affine !u8-vec dst at bit offset pos.
+(def- put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (let* ((o (fxshr pos 3))
+           (sh (fxand pos 7))
+           (cur (u8-vec-ref dst o))
+           (nv (if (fx= (fxand val 1) 1) (fxor cur (fxshl 1 sh)) cur)))
+      (put-bits (u8-vec-set dst o nv) (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+;; Writes a 11-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,10,10] (Kraft=1, exact 1024-entry LUT, 116 bits).
+(def- put-norm-1024 ((dst !u8-vec) (pos i64)) -> !u8-vec
+  ;; normal(0:1b), k=15(15:4b -> 19 cl entries), cl[0..15]=4 and cl[16..18]=0 in RFC order [17,18,0,1,2,3,4,5,16,6..15]
+  ;; Canonical 4-bit codes for 0..15 are bit-reversed 0..15.
+  ;; use_max_symbol=1(1b), selector=2(3b -> 6b cap), cap=9(6b -> 11 tokens): lengths 1..10,10 -> rev4(1)=8,2=4,3=12,4=2,5=10,6=6,7=14,8=1,9=9,10=5,10=5.
+  (let* (((d0 !u8-vec) (put-bits dst pos 30 5))
+         ;; 19 x 3b cl lengths at pos+5: slots 0,1,8 are 0; slots 2..7 and 9..18 are 4.
+         ;; Pack in two chunks: slots 0..9 (30 bits) and slots 10..18 (27 bits).
+         ;; slots 0..9: (4<<6)|(4<<9)|(4<<12)|(4<<15)|(4<<18)|(4<<21)|(4<<27) = 256+2048+16384+131072+1048576+8388608+536870912 = 546457856
+         ;; slots 10..18: 9 consecutive 4s: 4*(1+8+64+512+4096+32768+262144+2097152+16777216) = 4*19173961 = 76695844
+         ((d1 !u8-vec) (put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (put-bits d1 (fx+ pos 35) 76695844 27))
+         ;; use_max=1 (1b) + sel=2 (3b) + cap=9 (6b) = 1 | (2<<1) | (9<<4) = 149 in 10 bits at pos+62
+         ((d3 !u8-vec) (put-bits d2 (fx+ pos 62) 149 10))
+         ;; 11 x 4-bit reversed lengths at pos+72: [8,4,12,2,10,6,14,1,9,5,5]
+         ;; First 6 (24b): 8 | (4<<4) | (12<<8) | (2<<12) | (10<<16) | (6<<20) = 8+64+3072+8192+655360+6291456 = 6958152
+         ;; Next 5 (20b): 14 | (1<<4) | (9<<8) | (5<<12) | (5<<16) = 14+16+2304+20480+327680 = 350494
+         ((d4 !u8-vec) (put-bits d3 (fx+ pos 72) 6958152 24)))
+    (put-bits d4 (fx+ pos 96) 350494 20)))
+
+;; Writes a 256-symbol flat 8-bit normal tree (exact 256-entry LUT; 8 bits per symbol in stream).
+(def- put-norm-flat8 ((dst !u8-vec) (pos i64) (i i64)) -> !u8-vec
+  (cond
+    ((fx= i 0)
+     (let* (((d0 !u8-vec) (put-bits dst pos 30 5))
+            ((d1 !u8-vec) (put-bits d0 (fx+ pos 5) 546457856 30))
+            ((d2 !u8-vec) (put-bits d1 (fx+ pos 35) 76695844 27))
+            ;; use_max=0 (bit=0), then 256 x rev4(8)=1 (4b each)
+            ((d4 !u8-vec) (put-bits d2 (fx+ pos 62) 0 1)))
+       (put-norm-flat8 d4 (fx+ pos 63) 1)))
+    ((fx> i 256) dst)
+    (t (put-norm-flat8 (put-bits dst pos 1 4) (fx+ pos 4) (fx+ i 1)))))
+
+;; Writes n 4-bit zero code lengths into dst at pos.
+(def- put-zeros4 ((dst !u8-vec) (pos i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) dst (put-zeros4 (put-bits dst pos 0 4) (fx+ pos 4) (fx- n 1))))
+
+;; Reverses low 8 bits of v.
+(def- rev8 ((v i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (rev8 (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Writes 2070 entropy tiles (gi = min(k, ng-1)) using 8-bit G and 8-bit R codes.
+(def- put-meta-tiles ((dst !u8-vec) (pos i64) (k i64) (ntiles i64) (ng i64)) -> !u8-vec
+  (if (fx>= k ntiles)
+    dst
+    (let* ((gi (if (fx< k (fx- ng 1)) k (fx- ng 1)))
+           (g (rev8 (fxand gi 255) 8 0))
+           (r (rev8 (fxshr gi 8) 8 0))
+           ((d1 !u8-vec) (put-bits dst pos (fxor g (fxshl r 8)) 16)))
+      (put-meta-tiles d1 (fx+ pos 16) (fx+ k 1) ntiles ng))))
+
+;; Writes ng groups, each with 4 x 1024-entry trees (G, R, B, A) + 1 singleton D (4 bits) = 468 bits/group.
+(def- put-1024-groups ((dst !u8-vec) (pos i64) (k i64) (ng i64)) -> !u8-vec
+  (if (fx>= k ng)
+    dst
+    (let* (((d1 !u8-vec) (put-norm-1024 dst pos))
+           ((d2 !u8-vec) (put-norm-1024 d1 (fx+ pos 116)))
+           ((d3 !u8-vec) (put-norm-1024 d2 (fx+ pos 232)))
+           ((d4 !u8-vec) (put-norm-1024 d3 (fx+ pos 348)))
+           ((d5 !u8-vec) (put-bits d4 (fx+ pos 464) 1 4)))
+      (put-1024-groups d5 (fx+ pos 468) (fx+ k 1) ng))))
+
+;; Builds a valid 184x180 VP8L file with 2,049 groups (<= 4,096) whose cumulative decoding-LUT entries total
+;; 512 (entropy) + 2,049 * 4,096 = 8,393,216 > 8,388,608: libwebp decodes it cleanly, Alien refuses pre-allocation.
+(def- vp8l-huff-limit-fixture () -> str
+  (let* ((w 184) (h 180) (ntiles 2070) (ng 2049)
+         (pix-bits (fx* (fx* w h) 4))
+         (tot-bits (fx+ 47 (fx+ (fx+ 63 (fx* 280 4)) (fx+ (fx+ 63 (fx* 256 4)) (fx+ 12 (fx+ (fx* ntiles 16) (fx+ (fx* ng 468) pix-bits)))))))
+         (nbytes (fxshr (fx+ tot-bits 7) 3))
+         ((v0 !u8-vec) (u8-vec-make nbytes 0))
+         ;; VP8L header (40b): 0x2f, w-1=183, h-1=179, alpha=1, ver=0
+         ((v1 !u8-vec) (put-bits (put-bits v0 0 47 8) 8 (fxor 183 (fxor (fxshl 179 14) (fxshl 1 28))) 32))
+         ;; no transforms(0), no cache(0), has-meta(1), prefix-bits-2=0(3b), meta-no-cache(0) -> bit 42 = 1 in 7b at 40..46
+         ((v2 !u8-vec) (put-bits v1 40 4 7))
+         ;; Entropy image G tree (280 syms: 0..255 len 8, 256..279 len 0 -> 63 + 1120 = 1183b at 47..1229)
+         ((v3 !u8-vec) (put-norm-flat8 v2 47 0))
+         ((v4 !u8-vec) (put-zeros4 v3 (fx+ 47 (fx+ 63 (fx* 256 4))) 24))
+         (pr (fx+ 47 (fx+ 63 (fx* 280 4))))
+         ;; Entropy image R tree (256 syms: all len 8 -> 63 + 1024 = 1087b)
+         ((v5 !u8-vec) (put-norm-flat8 v4 pr 0))
+         (pba (fx+ pr (fx+ 63 (fx* 256 4))))
+         ;; Entropy image B=0, A=0, D=0 (3 x 4b = 12b)
+         ((v6 !u8-vec) (put-bits v5 pba (fxor 1 (fxor (fxshl 1 4) (fxshl 1 8))) 12))
+         (pm (fx+ pba 12))
+         ;; 2,070 entropy tiles (33,120b)
+         ((v7 !u8-vec) (put-meta-tiles v6 pm 0 ntiles ng))
+         (pg (fx+ pm (fx* ntiles 16)))
+         ;; 2,049 groups x 468 bits (958,932b); pixel data is all 0-bits (sym 0 = 1-bit code 0 for G,R,B,A!) -> already zeroed!
+         (v8 (put-1024-groups v7 pg 0 ng))
+         (pad (fxand nbytes 1))
+         (riff-sz (fx+ 12 (fx+ nbytes pad))))
+    (cat "RIFF" (le32 riff-sz) "WEBPVP8L" (le32 nbytes) (bytes-from-tvec v8 0 nbytes) (if (fx= pad 1) (byte-str 0) ""))))
+
+(def- webp-fixtures () -> (list (list str)) !fs-ro
+  (let ((w (golden "vp8l_photo_m4.webp")))
+    (list (list "vp8l_chunk_framing.webp" (cat (sub w 0 16) (le32 (fx- (fx- (len w) 20) 4)) (sub w 20 (len w))))
+          (list "vp8l_over_limit.webp" (over-limit w))
+          (list "vp8l_over_limit_vp8x.webp" (with-vp8x (over-limit w) 4000 4000))
+          (list "vp8l_reads_pad_vp8x.webp" (with-vp8x (read-file "bench/media/divergences/vp8l_reads_pad.webp") 64 48))
+          (list "vp8l_huff_table_limit.webp" (vp8l-huff-limit-fixture)))))
+
+;; The VP8L file with its header declaring 4000x4000 (alpha hint and version kept).
+(def- over-limit ((w str)) -> str
+  (cat (sub w 0 21) (le32 (fxor 3999 (fxor (fxshl 3999 14) (fxshl (fxand (byte w 24) 240) 24)))) (sub w 25 (len w))))
+
+;; A simple VP8L file rewrapped in the extended format: a VP8X chunk (no feature flags, the given canvas) before the
+;; VP8L chunk.
+(def- with-vp8x ((f str) (cw i64) (ch i64)) -> str
+  (let* ((vp8l (sub f 12 (len f)))
+         (vp8x (cat "VP8X" (le32 10) (byte-str 0) (byte-str 0) (byte-str 0) (byte-str 0) (le24 (fx- cw 1)) (le24 (fx- ch 1)))))
+    (cat "RIFF" (le32 (fx+ 4 (fx+ (len vp8x) (len vp8l)))) "WEBP" vp8x vp8l)))
+
+;; A 24-bit little-endian encoding of v.
+(def- le24 ((v i64)) -> str
+  (cat (byte-str (fxand v 255)) (byte-str (fxand (fxshr v 8) 255)) (byte-str (fxand (fxshr v 16) 255))))
+
+;; Writes each named fixture into dir.
+(def- write-all ((dir str) (xs (list (list str))) (n i64)) -> i64 !fs
+  (if (null xs)
+    n
+    (progn (write-file (cat dir "/" (nth 0 (car xs))) (nth 1 (car xs))) (write-all dir (cdr xs) (fx+ n 1)))))
+
+;; Regenerates the divergence fixtures into dir.
+(def main ((dir str)) -> str (!io !fs)
+  (cat "wrote " (str (write-all dir (append (png-fixtures) (webp-fixtures)) 0)) " divergence fixtures"))

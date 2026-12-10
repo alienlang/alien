@@ -1,0 +1,310 @@
+;;; tests/ml/m14_qdecode_hardening_test.aln -- hostile-input regressions for GGUF block-quantized decode
+;;;
+;;; 1. C harnesses under ASan + UBSan with FP traps ([SKIP] without a sanitizer-capable C compiler):
+;;;    tests/ml/m14_qdecode_hardening_test.c (fp16 scales that round to zero or overflow, quiet and
+;;;    signaling NaN rows, rt_qd_rne saturation, extents near INT64_MAX) and
+;;;    tests/ml/m14_qdecode_ffi_leak_test.c (the QGEMM scratch belongs to the session, not an exiting thread).
+;;; 2. Hostile GGUF headers: an array count, a string length and a tensor offset that would wrap a 61-bit
+;;;    fixnum sum, u64 fields at or above 2^60, an array byte count beyond the fixnums, and a 2^30 alignment
+;;;    all fail with "gguf:" errors; 50,000 seeded mutations of a valid file either parse with every tensor
+;;;    inside the file or fail with a "gguf:" error, never anything else.
+;;; 3. Loader: a 1-D token_embd.weight gives (err ...) from gguf-llama-config, a permuted tensor whose rows
+;;;    are not whole even-width heads gives (err ...) from gguf-load-llama!, and gguf-open-rt stops at its
+;;;    64 MiB header prefix cap.
+;;; 4. PLAN_DECODE_GREEDY: a plan without exactly [probe, logits] is refused before running (no leaked
+;;;    handle), a run whose last step fills the final context slot reports status 0, block sizes above
+;;;    INT32_MAX are rejected, and positions never wrap past INT32_MAX.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_hardening_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.gguf :as gg)
+(import ml.plan_opt_rt :as pr)
+
+;; Raises unless c holds.
+(def- check ((name str) (c bool)) -> bool
+  (if c t (error (cat "ASSERTION FAILED: " name))))
+
+;; Payload of (ok . v) or raise.
+(def- ok! ((name str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "ASSERTION FAILED in " name ": " (format-sexp r)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: C harnesses
+;; ---------------------------------------------------------------------------
+
+;; t when cc builds and runs a trivial ASan + UBSan program.
+(def- san-works-p ((cc str) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "san_probe.c"))
+         (out (sh/path-join dir "san_probe"))
+         (_w (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+
+;; The non-empty compiler paths among xs.
+(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
+        (t (present (cdr xs) acc))))
+
+;; First sanitizer-capable compiler of cands, or "".
+(def- first-san-cc ((cands (list str)) (dir str)) -> str (!fs !fs-ro !exec !try)
+  (cond ((null cands) "") ((san-works-p (car cands) dir) (car cands)) (t (first-san-cc (cdr cands) dir))))
+
+;; Compile job #(id argv env cwd timeout) building src into out with cc and the sanitizer list.
+(def- harness-job ((cc str) (sans str) (src str) (out str)) -> any
+  (vec src (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                 (cat "-fsanitize=" sans) "-fno-sanitize-recover=all" src "-o" out "-pthread" "-ldl" "-lm")
+       nil nil 1800))
+
+;; Asserts every parallel build succeeded, showing the compiler output of a failure.
+(def- builds-ok ((results (list any))) -> bool
+  (or (null results)
+      (and (check (cat "build " (str (at (car results) 0)) ": " (at (car results) 3)) (fx= (at (car results) 1) 0))
+           (builds-ok (cdr results)))))
+
+;; Runs a harness binary with leak detection and asserts its exit code and marker.
+(def- run-harness! ((bin str) (marker str)) -> bool (!exec)
+  (let ((r (sh/exec-in-dir "." (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "print_stacktrace=1"))
+                           (list bin) "")))
+    (check (cat bin " (exit " (str (at r 0)) "): " (at r 1) (at r 2))
+           (and (fx= (at r 0) 0) (strx/contains (at r 1) marker)))))
+
+;; Section 1 driver: builds both harnesses in parallel, then runs them.
+(def- c-harnesses! ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((cc (first-san-cc (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil) dir)))
+    (if (equal cc "")
+      (let ((_p (print "[SKIP] m14 qdecode C harnesses: no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)"))) t)
+      (let* ((hb (sh/path-join dir "qd_harden"))
+             (fb (sh/path-join dir "qd_ffi_leak")))
+        (builds-ok (sh/run-parallel 2 (list (harness-job cc "address,undefined,float-cast-overflow"
+                                                         "tests/ml/m14_qdecode_hardening_test.c" hb)
+                                            (harness-job cc "address,undefined" "tests/ml/m14_qdecode_ffi_leak_test.c" fb))))
+        (run-harness! hb "M14_QD_HARDEN_C_OK")
+        (run-harness! fb "M14_QD_FFI_LEAK_OK")
+        (print (cat "[PASS] C harnesses (" (sh/basename cc) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
+                    "NaN rows, rne saturation, INT64_MAX extents, session-owned QGEMM scratch (LeakSanitizer)"))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: hostile GGUF headers
+;; ---------------------------------------------------------------------------
+
+;; Little-endian u64 from its two 32-bit halves.
+(def- u64-of ((lo i64) (hi i64)) -> str
+  (cat (bytes-u32 lo) (bytes-u32 hi)))
+
+;; GGUF v3 prefix: magic, version, tensor count and key count.
+(def- head ((nt i64) (nkv i64)) -> str
+  (bytes-concat (list "GGUF" (bytes-u32 3) (bytes-u64 nt) (bytes-u64 nkv))))
+
+;; gguf-parse's result on buf: the GgufFile, or its error text.
+(def- parse-outcome ((buf str)) -> any !try
+  (let ((r (xa-try (lambda () (gg/gguf-parse "hostile.gguf" buf (len buf))))))
+    (if (eq (at r 0) 'ok) (at r 1) (cat "ERROR " (str (at r 1))))))
+
+;; Asserts buf fails to parse with a "gguf:" error.
+(def- expect-gguf-error ((name str) (buf str)) -> bool !try
+  (let ((o (parse-outcome buf)))
+    (check (cat name ": expected a gguf: error, got " (if (stringp o) o "a parsed file"))
+           (and (stringp o) (strx/contains o "gguf:")))))
+
+;; The hand-built hostile headers.
+(def- hostile-cases! () -> bool (!io !try)
+  (expect-gguf-error "E1 u8 array count 2^60-1"
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9) (bytes-u32 0) (u64-of 4294967295 268435455))))
+  (expect-gguf-error "E2 string length 2^60-1"
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8) (u64-of 4294967295 268435455))))
+  (expect-gguf-error "E3 tensor offset 2^60-32"
+                     (bytes-concat (list (head 1 0) (bytes-u64 1) "w" (bytes-u32 1) (bytes-u64 1) (bytes-u32 0)
+                                         (u64-of 4294967264 268435455))))
+  (expect-gguf-error "tensor count 2^60" (bytes-concat (list "GGUF" (bytes-u32 3) (u64-of 0 268435456) (bytes-u64 0))))
+  (expect-gguf-error "u64 array byte count beyond the fixnums"
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9) (bytes-u32 10) (u64-of 1 33554432))))
+  (expect-gguf-error "general.alignment 2^30"
+                     (bytes-concat (list (head 0 1) (bytes-u64 17) "general.alignment" (bytes-u32 4) (bytes-u32 1073741824))))
+  (print "[PASS] hostile GGUF headers (61-bit wraparound lengths / offsets, u64 >= 2^60, array bytes, alignment) fail with gguf: errors")
+  t)
+
+;; A valid small GGUF: three keys and F32 / F16 / Q8_0 tensors.
+(def- fuzz-base () -> str
+  (gg/gguf-encode (list (cons "general.architecture" "llama") (cons "general.alignment" 32) (cons "x.eps" 0.5))
+                  (list (list "a" 0 (list 4) (bytes-concat (list (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0))))
+                        (list "b" 1 (list 8 2) (s-zeros 32))
+                        (list "c" 8 (list 32 2) (s-zeros 68)))))
+
+;; n zero bytes.
+(def- s-zeros ((n i64)) -> str
+  (if (fx<= n 0) "" (cat (bytes-byte 0) (s-zeros (fx- n 1)))))
+
+;; Next Park-Miller state in [1, 2^31 - 2] (products stay far inside the 61-bit fixnums).
+(def- lcg ((s i64)) -> i64
+  (fxmod (fx* s 48271) 2147483647))
+
+;; buf with byte p replaced by v.
+(def- put-byte ((buf str) (p i64) (v i64)) -> str
+  (cat (sub buf 0 p) (bytes-byte (fxand v 255)) (sub buf (fx+ p 1) (len buf))))
+
+;; buf with the 8 bytes at p replaced by a u64 whose high half is one of the fixnum edge values or random
+;; (r1, r2 are independent draws).
+(def- put-u64 ((buf str) (p i64) (r1 i64) (r2 i64)) -> str
+  (let* ((his (list 0 268435455 268435456 4294967295 (fx+ (fx* 2 r2) (fxand r1 1))))
+         (hi (nth (fxmod r1 5) his))
+         (lo (fx+ (fx* 2 r2) (fxand (fxshr r1 3) 1))))
+    (if (fx> (fx+ p 8) (len buf)) buf (cat (sub buf 0 p) (u64-of lo hi) (sub buf (fx+ p 8) (len buf))))))
+
+;; One seeded mutation of base from four draws: two byte pokes, an edge u64, or a truncation.
+(def- mutate ((base str) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> str
+  (let* ((n (len base))
+         (p (fxmod s2 n)))
+    (cond ((fx= (fxmod s1 3) 0) (put-byte (put-byte base p s3) (fxmod s4 n) (fxshr s3 8)))
+          ((fx= (fxmod s1 3) 1) (put-u64 base p s3 s4))
+          (t (sub base 0 p)))))
+
+;; t iff every tensor of g lies inside a file of size bytes.
+(def- tensors-inside-p ((g gg/GgufFile) (size i64) (ks (list str))) -> bool
+  (if (null ks) t
+    (let ((ti (get (gg/gguffile-tensors g) (car ks))))
+      (and (fx>= (gg/gguftensor-offset ti) 0) (fx<= (gg/gguftensor-nbytes ti) (fx- size (gg/gguftensor-offset ti)))
+           (tensors-inside-p g size (cdr ks))))))
+
+;; Runs n mutations from seed s, returning (violations . first bad outcome).
+(def- fuzz-loop ((base str) (i i64) (n i64) (s i64) (bad i64) (first str)) -> (pair i64 str) !try
+  (if (fx>= i n)
+    (cons bad first)
+    (let* ((s2 (lcg s))
+           (s3 (lcg s2))
+           (s4 (lcg s3))
+           (buf (mutate base s s2 s3 s4))
+           (o (parse-outcome buf))
+           (fine (if (stringp o) (strx/contains o "gguf:")
+                   (tensors-inside-p o (len buf) (map-keys (gg/gguffile-tensors o))))))
+      (fuzz-loop base
+        (fx+ i 1)
+        n
+        (lcg s4)
+        (if fine bad (fx+ bad 1))
+        (cond
+          ((or fine (fx> (len first) 0)) first)
+          ((stringp o) o)
+          (t "parsed with a tensor outside the file"))))))
+
+;; Section 2 driver.
+(def- gguf-hostile! () -> bool (!io !try)
+  (hostile-cases!)
+  (let* ((base (fuzz-base))
+         (_v (check "fuzz base parses" (not (stringp (parse-outcome base)))))
+         (r (fuzz-loop base 0 50000 12345 0 "")))
+    (check (cat (str (car r)) " of 50000 mutated GGUF headers ended in a non-gguf failure: " (cdr r)) (fx= (car r) 0))
+    (print "[PASS] 50000 seeded GGUF header mutations: parsed with every tensor in bounds or failed with gguf: errors")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: loader, config, header cap
+;; ---------------------------------------------------------------------------
+
+;; Llama geometry keys of a d-wide, 4-head, 1-layer model.
+(def- llama-kvs () -> (list any)
+  (list (cons "general.architecture" "llama") (cons "llama.block_count" 1) (cons "llama.embedding_length" 64)
+        (cons "llama.feed_forward_length" 128) (cons "llama.attention.head_count" 4)
+        (cons "llama.attention.head_count_kv" 2) (cons "llama.rope.dimension_count" 16)))
+
+;; n f32 zeros as GGUF tensor bytes.
+(def- f32-zeros ((n i64)) -> str
+  (s-zeros (fx* 4 n)))
+
+;; Section 3 driver.
+(def- loader-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((one-d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 96) (f32-zeros 96)))))
+         (g1 (ok! "parse 1-D token_embd" (cons 'ok (gg/gguf-parse "one-d.gguf" one-d (len one-d)))))
+         (rc (xa-try (lambda () (gg/gguf-llama-config g1))))
+         (_c (check (cat "1-D token_embd.weight gives (err ...) from gguf-llama-config, got " (format-sexp rc))
+                    (and (eq (at rc 0) 'ok) (pairp (at rc 1)) (eq (car (at rc 1)) 'err))))
+         (path (sh/path-join dir "bad-heads.gguf"))
+         (_w (bytes-write-file (gg/gguf-encode (llama-kvs)
+                                               (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96)))
+                                                     (list "blk.0.attn_q.weight" 0 (list 64 2) (f32-zeros 128))))
+                               path 420))
+         (g2 (ok! "gguf-open-rt bad heads" (gg/gguf-open-rt sess path)))
+         (rl (xa-try (lambda () (gg/gguf-load-llama! sess g2))))
+         (_l (check (cat "attn_q with 2 rows for 4 heads gives (err ...) from gguf-load-llama!, got " (format-sexp rl))
+                    (and (eq (at rl 0) 'ok) (pairp (at rl 1)) (eq (car (at rl 1)) 'err)))))
+    (header-cap! sess dir)
+    (print "[PASS] loader: 1-D token_embd and non-head-multiple permuted rows give (err ...), header prefix capped at 64 MiB")
+    t))
+
+;; A sparse 100 MiB file whose header declares an 80 MB string: gguf-open-rt stops at its prefix cap.
+(def- header-cap! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((path (sh/path-join dir "huge-header.gguf"))
+         (_w (bytes-write-file (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8) (bytes-u64 80000000))) path 420))
+         (tr (sh/exec-cmd (list "truncate" "-s" "104857600" path) ""))
+         (_t (check (cat "truncate: " (at tr 2)) (fx= (at tr 0) 0)))
+         (r (gg/gguf-open-rt sess path)))
+    (check (cat "a header past 64 MiB stops at the prefix cap, got " (format-sexp r))
+           (and (eq (car r) 'err) (strx/contains (str (cdr r)) "prefix cap")))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: PLAN_DECODE_GREEDY
+;; ---------------------------------------------------------------------------
+
+;; A one-input plan whose outputs are [probe, logits] with the probe always choosing token 5.
+(def- probe-plan! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (ok! "probe plan" (rt/rt-plan-create sess 1 (list 2 3)
+                                       (list (cat "FILL f32 1 " (pr/f32-hex-wire -5.0)) (cat "FILL f32 1 " (pr/f32-hex-wire 1.0))
+                                             "CONCAT2 r:0 r:1 1 1 1" (cat "FILL f32 8 " (pr/f32-hex-wire 0.0))))))
+
+;; Live handle count of the session.
+(def- active ((sess rt/RtSession)) -> str (!io !net !try)
+  (map-get-or (ok! "info" (rt/rt-info sess)) "active_handles" "?"))
+
+;; Runs PLAN_DECODE_GREEDY over metadata ints and returns the raw RPC result.
+(def- greedy! ((sess rt/RtSession) (plan i64) (n i64) (bs str) (meta (list i64))) -> (pair sym any) (!io !fs !net !try)
+  (let* ((mh (ok! "meta" (rt/rt-upload-i32 sess (i32-vec-from-list meta))))
+         (r (rt/rt-rpc sess (cat "PLAN_DECODE_GREEDY " (str plan) " " (str n) " " bs " " (str mh) " 0 0")))
+         (_f (rt/rt-free sess mh)))
+    r))
+
+;; Section 4 driver.
+(def- greedy-cases! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((one (ok! "one-output plan" (rt/rt-plan-create sess 1 (list 0) (list (cat "FILL f32 2 " (pr/f32-hex-wire 0.0))))))
+         (before (active sess))
+         (r1 (greedy! sess one 1 "4" (list 0 0 0 0 0)))
+         (_1 (check (cat "a one-output plan is refused up front, got " (format-sexp r1))
+                    (and (eq (car r1) 'err) (strx/contains (str (cdr r1)) "ERR_INVALID_ARG"))))
+         (_1b (check "a refused plan leaks no handle" (equal (active sess) before)))
+         (p (probe-plan! sess))
+         (r2 (greedy! sess p 4 "4" (list 0 0 0 0 0)))
+         (_2 (check (cat "the last step may fill the final context slot (status 0), got " (format-sexp r2))
+                    (and (eq (car r2) 'ok) (equal (cdr r2) "0 4 5 5 5 5"))))
+         (r3 (greedy! sess p 2 "2147483648" (list 0 0 0 0 0)))
+         (_3 (check (cat "block size above INT32_MAX is rejected, got " (format-sexp r3))
+                    (and (eq (car r3) 'err) (strx/contains (str (cdr r3)) "ERR_PARSE"))))
+         (r4 (greedy! sess p 3 "2147483647" (list 0 2147483646 0 0 0 0 0)))
+         (_4 (check (cat "positions never wrap past INT32_MAX (context full after 2 steps), got " (format-sexp r4))
+                    (and (eq (car r4) 'ok) (equal (cdr r4) "3 2 5 5")))))
+    (ok! "free plan" (rt/rt-plan-free sess one))
+    (ok! "free plan" (rt/rt-plan-free sess p))
+    (print "[PASS] PLAN_DECODE_GREEDY: non-[probe, logits] plans refused without leaks, final-slot status 0, INT32 bounds")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs every section; prints M14_QDECODE_HARDENING_PASSED on success.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((dir (sh/mktemp-dir "m14-qd-harden."))
+         (_c (c-harnesses! dir))
+         (_g (gguf-hostile!))
+         (sess (ok! "rt-start" (rt/rt-start (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)) "cpu")))
+         (_l (loader-cases! sess dir))
+         (_d (greedy-cases! sess))
+         (left (active sess))
+         (_s (ok! "rt-stop" (rt/rt-stop sess))))
+    (check (cat "no leaked daemon handles (active_handles=" left ")") (equal left "0"))
+    (sh/rm-rf dir)
+    (print "M14_QDECODE_HARDENING_PASSED")
+    0))

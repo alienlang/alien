@@ -1,0 +1,402 @@
+;;; tests/ml/m14_recsys_layers_test.aln -- Pure (--caps none) unit and autograd tests
+;;; for lib/ml/recsys_layers.aln (LayerNorm, RMSNorm, SwiGLU, SwishLN,
+;;; FactorizationMachine, LowRankCross, LinearCompression, ReverseBackwardBucketPlanner).
+;;;
+;;; Run under --caps none:
+;;;   build/alien -O1 --caps none --lib-dir lib --file tests/ml/m14_recsys_layers_test.aln --run main
+
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys_layers :as rl)
+
+;; Converts a numeric list element (i64 or f64) to f64.
+(def- to-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Evaluates a lazy pure tensor graph and returns its flattened host list.
+(def- eval-list ((t ten/Tensor)) -> (list any)
+  (ten/tensor-to-list (ten/ml-eval-pure t)))
+
+;; Evaluates a scalar tensor to f64.
+(def- eval-scalar ((t ten/Tensor)) -> f64
+  (to-f64 (car (eval-list t))))
+
+;; Aborts with a descriptive error if ok is false.
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m14_recsys_layers_test FAIL: " label))))
+
+;; Verifies |got - want| <= atol.
+(def- chk-close! ((label str) (got f64) (want f64) (atol f64)) -> bool
+  (chk! (cat label " got=" (str got) " want=" (str want))
+        (and (num/f64-finite-p got) (num/f64-le (num/f64-abs (f64- got want)) atol))))
+
+;; Verifies two numeric lists are elementwise within atol.
+(def- chk-list-close! ((label str) (xs (list any)) (ys (list any)) (atol f64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) (chk! (cat label " length mismatch") nil))
+    (t
+     (chk-close! label (to-f64 (car xs)) (to-f64 (car ys)) atol)
+     (chk-list-close! label (cdr xs) (cdr ys) atol))))
+
+;; Returns element idx of a list of f64-convertible values.
+(def- nth-f64 ((xs (list any)) (idx i64)) -> f64
+  (if (fx= idx 0) (to-f64 (car xs)) (nth-f64 (cdr xs) (fx- idx 1))))
+
+;; Replaces element idx in a list of f64 values with val.
+(def- list-set-f64 ((xs (list any)) (idx i64) (val f64)) -> (list f64)
+  (if (null xs)
+    '()
+    (cons (if (fx= idx 0) val (to-f64 (car xs)))
+          (list-set-f64 (cdr xs) (fx- idx 1) val))))
+
+;; Computes central finite difference on one scalar entry of parameter key and compares with AD grad.
+(def- chk-fd-grad! ((label str) (loss-fn (fn ((map str ten/Tensor)) ten/Tensor))
+                    (params (map str ten/Tensor)) (key str) (idx i64)
+                    (h f64) (atol f64)) -> bool
+  (let* ((vg (ag/value-and-grad loss-fn params))
+         (grads (cdr vg))
+         (ad-val (nth-f64 (eval-list (get grads key)) idx))
+         (p0 (get params key))
+         (sh (ten/tensor-shape p0))
+         (vals (eval-list p0))
+         (orig (nth-f64 vals idx))
+         (p-plus (ten/tensor-from-f32-list sh (list-set-f64 vals idx (f64+ orig h))))
+         (p-minus (ten/tensor-from-f32-list sh (list-set-f64 vals idx (f64- orig h))))
+         (lp (eval-scalar (loss-fn (put params key p-plus))))
+         (lm (eval-scalar (loss-fn (put params key p-minus))))
+         (fd (f64/ (f64- lp lm) (f64* 2.0 h))))
+    (chk-close! (cat label " fd-vs-ad") ad-val fd atol)))
+
+;; Verifies LayerNorm (affine, affine-no-bias, affine-free) and RMSNorm (affine, affine-free) + AD + f64 widening.
+(def- test-norms! () -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 -2.0 0.0 2.0 4.0)))
+         ;; LayerNorm affine-free: row 0 = [1,2,3,4], mean=2.5, var=1.25 -> (x-2.5)/sqrt(1.25+1e-5).
+         (ln-nf (rl/norm-cfg 4 1e-5 nil nil))
+         (ln-nf-out (eval-list (rl/layer-norm-fwd ln-nf (rl/init-layer-norm ln-nf) x)))
+         (rstd0 (f64/ 1.0 (f64sqrt (f64+ 1.25 1e-5))))
+         (_ (chk-close! "ln-nf[0]" (nth-f64 ln-nf-out 0) (f64* -1.5 rstd0) 1e-5))
+         (_ (chk-close! "ln-nf[3]" (nth-f64 ln-nf-out 3) (f64* 1.5 rstd0) 1e-5))
+         ;; Overflow and tiny-eps regressions: affine-free paths widen to f64 just like affine paths.
+         (xbig (ten/tensor-from-f32-list '(1 2) '(1e20 -1e20)))
+         (xzero (ten/tensor-from-f32-list '(1 2) '(0.0 0.0)))
+         (ln-big (rl/norm-cfg 2 1e-5 nil nil))
+         (ln-tiny (rl/norm-cfg 2 1e-50 nil nil))
+         (_ (chk-list-close! "ln-nf [1e20,-1e20]" (eval-list (rl/layer-norm-fwd ln-big (map) xbig)) '(1.0 -1.0) 1e-5))
+         (_ (chk-list-close! "rms-nf [1e20,-1e20]" (eval-list (rl/rms-norm-fwd ln-big (map) xbig)) '(1.0 -1.0) 1e-5))
+         (_ (chk-list-close! "ln-nf eps=1e-50 zeros" (eval-list (rl/layer-norm-fwd ln-tiny (map) xzero)) '(0.0 0.0) 1e-6))
+         (_ (chk-list-close! "rms-nf eps=1e-50 zeros" (eval-list (rl/rms-norm-fwd ln-tiny (map) xzero)) '(0.0 0.0) 1e-6))
+         ;; LayerNorm affine with bias + AD finite difference check.
+         (ln-af (rl/norm-cfg 4 1e-5 t t))
+         (ln-p (rl/init-layer-norm ln-af))
+         (ln-af-out (eval-list (rl/layer-norm-fwd ln-af ln-p x)))
+         (_ (chk-list-close! "ln-af==ln-nf at init" ln-af-out ln-nf-out 1e-5))
+         (_ (chk-fd-grad! "ln w[1]"
+                          (lambda (p) (ops/t-sum (ops/t-mul (rl/layer-norm-fwd ln-af p x) x) nil nil))
+                          ln-p "w" 1 1e-3 2e-2))
+         ;; LayerNorm affine without bias.
+         (ln-nb (rl/norm-cfg 4 1e-5 t nil))
+         (ln-nb-p (rl/init-layer-norm ln-nb))
+         (_ (chk! "ln-nb has no b" (not (has ln-nb-p "b"))))
+         (_ (chk-list-close! "ln-nb==ln-nf" (eval-list (rl/layer-norm-fwd ln-nb ln-nb-p x)) ln-nf-out 1e-5))
+         ;; RMSNorm affine-free: row 0 = [1,2,3,4], mean(x^2)=7.5.
+         (rms-nf (rl/norm-cfg 4 1e-5 nil nil))
+         (rms-nf-out (eval-list (rl/rms-norm-fwd rms-nf (rl/init-rms-norm rms-nf) x)))
+         (rr0 (f64/ 1.0 (f64sqrt (f64+ 7.5 1e-5))))
+         (_ (chk-close! "rms-nf[0]" (nth-f64 rms-nf-out 0) (f64* 1.0 rr0) 1e-5))
+         (_ (chk-close! "rms-nf[3]" (nth-f64 rms-nf-out 3) (f64* 4.0 rr0) 1e-5))
+         ;; RMSNorm affine + AD finite difference check.
+         (rms-af (rl/norm-cfg 4 1e-5 t nil))
+         (rms-p (rl/init-rms-norm rms-af))
+         (_ (chk-list-close! "rms-af==rms-nf" (eval-list (rl/rms-norm-fwd rms-af rms-p x)) rms-nf-out 1e-5))
+         (_ (chk-fd-grad! "rms w[2]"
+                          (lambda (p) (ops/t-sum (ops/t-mul (rl/rms-norm-fwd rms-af p x) x) nil nil))
+                          rms-p "w" 2 1e-3 2e-2)))
+    t))
+
+;; Verifies SwiGLU (biased and unbiased) and SwishLN blocks + AD finite-difference checks.
+(def- test-swiglu-and-swish-ln! () -> bool
+  (let* ((key (ph/rng-key 42 0))
+         (x (ten/tensor-from-f32-list '(2 4) '(0.4 -0.7 1.1 0.2 -0.3 0.8 -0.5 0.6)))
+         ;; SwiGLU with bias.
+         (sg-cfg (rl/swiglu-cfg 4 6 3 t))
+         (sg-p (rl/init-swiglu-block sg-cfg (ph/rng-split key 0)))
+         (sg-out (rl/swiglu-block-fwd sg-cfg sg-p x))
+         (_ (chk! "swiglu shape" (equal (ten/tensor-shape sg-out) '(2 3))))
+         (sg-ref (ops/t-linear
+                   (ops/t-mul (ops/t-silu (ops/t-linear x (get sg-p "w_gate") (get sg-p "b_gate")))
+                              (ops/t-linear x (get sg-p "w_up") (get sg-p "b_up")))
+                   (get sg-p "w_down") (get sg-p "b_down")))
+         (_ (chk-list-close! "swiglu exact ref" (eval-list sg-out) (eval-list sg-ref) 1e-6))
+         (_ (chk-fd-grad! "swiglu w_gate[0]"
+                          (lambda (p) (ops/t-mean (ops/t-mul (rl/swiglu-block-fwd sg-cfg p x)
+                                                             (rl/swiglu-block-fwd sg-cfg p x))
+                                                  nil nil))
+                          sg-p "w_gate" 0 1e-3 2e-2))
+         ;; SwiGLU without bias.
+         (sg-nb (rl/swiglu-cfg 4 6 3 nil))
+         (sg-nb-p (rl/init-swiglu-block sg-nb (ph/rng-split key 1)))
+         (_ (chk! "swiglu-nb has no b_gate" (not (has sg-nb-p "b_gate"))))
+         (_ (chk! "swiglu-nb shape" (equal (ten/tensor-shape (rl/swiglu-block-fwd sg-nb sg-nb-p x)) '(2 3))))
+         ;; SwishLN with bias + AD check.
+         (sl-cfg (rl/swish-ln-cfg 4 5 1e-5 t))
+         (sl-p (rl/init-swish-ln sl-cfg (ph/rng-split key 2)))
+         (sl-out (rl/swish-ln-fwd sl-cfg sl-p x))
+         (_ (chk! "swish-ln shape" (equal (ten/tensor-shape sl-out) '(2 5))))
+         (sl-ref (ops/t-silu (ops/t-layernorm (ops/t-linear x (get sl-p "w") (get sl-p "b"))
+                                              (get sl-p "ln.w") (get sl-p "ln.b") 1e-5)))
+         (_ (chk-list-close! "swish-ln exact ref" (eval-list sl-out) (eval-list sl-ref) 1e-6))
+         (_ (chk-fd-grad! "swish-ln w[0]"
+                          (lambda (p) (ops/t-mean (rl/swish-ln-fwd sl-cfg p x) nil nil))
+                          sl-p "w" 0 1e-3 2e-2)))
+    t))
+
+;; Verifies O(F*D) FactorizationMachine exact equivalence to brute-force pairwise dot products + AD.
+(def- test-fm! () -> bool
+  (let* (;; Batch 2, 3 fields, emb_dim 2:
+         ;; Batch 0: v0=[1, 2], v1=[3, -1], v2=[-2, 4]
+         ;;   d=0 pairs: 1*3 + 1*(-2) + 3*(-2) = 3 - 2 - 6 = -5
+         ;;   d=1 pairs: 2*(-1) + 2*4 + (-1)*4 = -2 + 8 - 4 = 2  -> sum = -3
+         ;; Batch 1: v0=[0.5, 1.5], v1=[-1, 2], v2=[2, 0]
+         ;;   d=0 pairs: -0.5 + 1.0 - 2.0 = -1.5
+         ;;   d=1 pairs: 3.0 + 0.0 + 0.0 = 3.0                   -> sum = 1.5
+         (x (ten/tensor-from-f32-list '(2 3 2)
+              '(1.0 2.0 3.0 -1.0 -2.0 4.0
+                0.5 1.5 -1.0 2.0 2.0 0.0)))
+         (vout (rl/fm-order2-vec-fwd x))
+         (_ (chk! "fm vec shape" (equal (ten/tensor-shape vout) '(2 2))))
+         (_ (chk-list-close! "fm vec exact" (eval-list vout) '(-5.0 2.0 -1.5 3.0) 1e-5))
+         (cfg-sum (rl/fm-cfg 3 2 t))
+         (sout (rl/fm-order2-fwd cfg-sum x))
+         (_ (chk! "fm sum shape" (equal (ten/tensor-shape sout) '(2 1))))
+         (_ (chk-list-close! "fm sum exact" (eval-list sout) '(-3.0 1.5) 1e-5))
+         ;; AD check wrt input tensor x: d/d(v_{0,0}) of sum_d FM = v_{1,0} + v_{2,0} = 3 + (-2) = 1.0.
+         (vg (ag/value-and-grad (lambda (p) (ops/t-sum (rl/fm-order2-fwd cfg-sum (get p "x")) nil nil))
+                                (put (map) "x" x)))
+         (gx (eval-list (get (cdr vg) "x")))
+         (_ (chk-close! "fm grad x[0,0,0]" (nth-f64 gx 0) 1.0 1e-5))
+         (_ (chk-close! "fm grad x[0,0,1]" (nth-f64 gx 1) 3.0 1e-5))
+         ;; Cancellation regression: large + small field [33554432, 1] preserves both value and gradient.
+         (xcan (ten/tensor-from-f32-list '(1 2 1) '(33554432.0 1.0)))
+         (cfg-can (rl/fm-cfg 2 1 t))
+         (vg-can (ag/value-and-grad (lambda (p) (ops/t-sum (rl/fm-order2-fwd cfg-can (get p "x")) nil nil))
+                                    (put (map) "x" xcan)))
+         (_ (chk-close! "fm large+small value" (eval-scalar (car vg-can)) 33554432.0 1e-2))
+         (gx-can (eval-list (get (cdr vg-can) "x")))
+         (_ (chk-close! "fm large+small grad[0]" (nth-f64 gx-can 0) 1.0 1e-5))
+         (_ (chk-close! "fm large+small grad[1]" (nth-f64 gx-can 1) 33554432.0 1e-2))
+         ;; F16 reduction regression: [256, 256] and [256, -256] -> [65536, -65536] sums to 0 in f64 (never NaN).
+         (xf16 (ops/t-cast (ten/tensor-from-f32-list '(1 2 2) '(256.0 256.0 256.0 -256.0)) 'f16))
+         (cfg-f16 (rl/fm-cfg 2 2 t))
+         (_ (chk-close! "fm f16 widened reduce==0" (eval-scalar (rl/fm-order2-fwd cfg-f16 xf16)) 0.0 1e-6))
+         ;; F32 extreme-scale 2-field regression: [1e35, 1e-35] -> exact product 1.0 and exact gradients.
+         (xbig2 (ten/tensor-from-f32-list '(1 2 1) '(1e35 1e-35)))
+         (vg-big2 (ag/value-and-grad (lambda (p) (ops/t-sum (rl/fm-order2-fwd cfg-can (get p "x")) nil nil))
+                                     (put (map) "x" xbig2)))
+         (_ (chk-close! "fm f32 [1e35,1e-35] == 1.0" (eval-scalar (car vg-big2)) 1.0 1e-5))
+         (gbig2 (eval-list (get (cdr vg-big2) "x")))
+         (_ (chk-close! "fm f32 [1e35,1e-35] grad[0]" (nth-f64 gbig2 0) 1e-35 1e-40))
+         (_ (chk-close! "fm f32 [1e35,1e-35] grad[1]" (nth-f64 gbig2 1) 1e35 1e30))
+         ;; F32 high-scale 2-field reduced regression: [[1e35, 1e35], [1e35, -1e35]] -> 0.0 in f64 (never NaN).
+         (xbig2r (ten/tensor-from-f32-list '(1 2 2) '(1e35 1e35 1e35 -1e35)))
+         (_ (chk-close! "fm f32 high-scale reduced==0" (eval-scalar (rl/fm-order2-fwd cfg-f16 xbig2r)) 0.0 1e-6))
+         ;; F32 exact-power-of-two 3-field forward + backward regression: [2^120, 2^120, -2^119] -> 0.0 and exact grads.
+         (p119 (f64* 18446744073709551616.0 36028797018963968.0))
+         (p120 (f64* p119 2.0))
+         (p121 (f64* p120 2.0))
+         (xbig3 (ten/tensor-from-f32-list '(1 3 1) (list p120 p120 (f64- 0.0 p119))))
+         (cfg-big3 (rl/fm-cfg 3 1 t))
+         (vg-big3 (ag/value-and-grad (lambda (p) (ops/t-sum (rl/fm-order2-fwd cfg-big3 (get p "x")) nil nil))
+                                     (put (map) "x" xbig3)))
+         (_ (chk-close! "fm f32 3-field high-scale fwd==0" (eval-scalar (car vg-big3)) 0.0 0.0))
+         (gbig3 (eval-list (get (cdr vg-big3) "x")))
+         (_ (chk-close! "fm f32 3-field grad[0]" (nth-f64 gbig3 0) p119 0.0))
+         (_ (chk-close! "fm f32 3-field grad[1]" (nth-f64 gbig3 1) p119 0.0))
+         (_ (chk-close! "fm f32 3-field grad[2]" (nth-f64 gbig3 2) p121 0.0)))
+    t))
+
+;; Verifies LowRankCross stack (with and without LayerNorm) and LinearCompression (2D/3D, multi-head) + AD.
+(def- test-cross-and-compression! () -> bool
+  (let* ((key (ph/rng-key 99 0))
+         (x (ten/tensor-from-f32-list '(2 6)
+              '(0.5 -0.2 0.8 0.1 -0.6 0.3
+                -0.4 0.7 -0.1 0.9 0.2 -0.5)))
+         ;; LowRankCross stack with 2 layers + LayerNorm.
+         (ccfg (rl/low-rank-cross-cfg 6 3 2 t 1e-5))
+         (cp (rl/init-low-rank-cross ccfg (ph/rng-split key 0)))
+         (cout (rl/low-rank-cross-stack-fwd ccfg cp x))
+         (_ (chk! "cross shape" (equal (ten/tensor-shape cout) '(2 6))))
+         (_ (chk-fd-grad! "cross l0.v[0]"
+                          (lambda (p) (ops/t-mean (ops/t-mul (rl/low-rank-cross-stack-fwd ccfg p x) x) nil nil))
+                          cp "l0.v" 0 1e-3 2e-2))
+         ;; LowRankCross without LayerNorm: exact single-layer identity check when u=0, b=0 -> out == x.
+         (ccfg1 (rl/low-rank-cross-cfg 6 2 1 nil 1e-5))
+         (cpz (put (put (put (map) "l0.u" (ten/tensor-zeros '(6 2) 'f32))
+                        "l0.v" (ten/tensor-zeros '(2 6) 'f32))
+                   "l0.b" (ten/tensor-zeros '(6) 'f32)))
+         (_ (chk-list-close! "cross zero-init identity"
+                             (eval-list (rl/low-rank-cross-stack-fwd ccfg1 cpz x))
+                             (eval-list x) 1e-6))
+         ;; LinearCompression: 3D [2, 3, 2] -> flattened [2, 6] -> multi-head [2, 2, 2] with LayerNorm.
+         (x3 (ten/tensor-from-f32-list '(2 3 2)
+               '(0.5 -0.2 0.8 0.1 -0.6 0.3
+                 -0.4 0.7 -0.1 0.9 0.2 -0.5)))
+         (lcfg (rl/linear-compression-cfg 6 4 2 t 1e-5 t))
+         (lp (rl/init-linear-compression lcfg (ph/rng-split key 1)))
+         (lout3 (rl/linear-compression-fwd lcfg lp x3))
+         (lout2 (rl/linear-compression-fwd lcfg lp x))
+         (_ (chk! "compression 3D->multihead shape" (equal (ten/tensor-shape lout3) '(2 2 2))))
+         (_ (chk-list-close! "compression 3D==2D" (eval-list lout3) (eval-list lout2) 1e-6))
+         ;; Non-uniform output cotangent so LayerNorm's zero-mean projection does not zero the weight gradient.
+         (cot (ten/tensor-from-f32-list '(2 2 2) '(1.0 -2.0 0.5 3.0 -1.5 2.5 -0.5 1.5)))
+         (lc-loss (lambda (p) (ops/t-sum (ops/t-mul (rl/linear-compression-fwd lcfg p x3) cot) nil nil)))
+         (lc-vg (ag/value-and-grad lc-loss lp))
+         (lc-ad0 (nth-f64 (eval-list (get (cdr lc-vg) "w")) 0))
+         (_ (chk! "compression w[0] grad non-zero" (f64> (num/f64-abs lc-ad0) 1e-3)))
+         (_ (chk-fd-grad! "compression w[0]" lc-loss lp "w" 0 1e-3 2e-2)))
+    t))
+
+;; Verifies ReverseBackwardBucketPlanner ordering, alignment, first-bucket cap, oversized params, multi-group, and verifier.
+(def- test-bucket-planner! () -> bool
+  (let* (;; 1. Empty plan.
+         (p-empty (rl/plan-reverse-backward-buckets '() 256 1024 64))
+         (_ (chk! "empty buckets" (null (rl/bucketplan-buckets p-empty))))
+         (_ (chk! "empty verify" (eq (car (rl/verify-bucket-plan '() p-empty)) 'ok)))
+         (_ (chk-close! "empty util" (rl/bucket-plan-utilization p-empty) 1.0 1e-9))
+         ;; 2. Single-group reverse order with smaller first-bucket cap and 64B alignment.
+         ;; Forward order: p0 (500B->512B), p1 (500B->512B), p2 (100B->128B), p3 (100B->128B).
+         ;; Reverse order: p3 (128B, bwd=0), p2 (128B, bwd=1) -> bucket 0 (cap=256B, total=256B);
+         ;;                p1 (512B, bwd=2), p0 (512B, bwd=3) -> bucket 1 (cap=1024B, total=1024B).
+         (specs1 (list (rl/grad-param-spec "p0" 125 4 "f32")
+                       (rl/grad-param-spec "p1" 125 4 "f32")
+                       (rl/grad-param-spec "p2" 25 4 "f32")
+                       (rl/grad-param-spec "p3" 25 4 "f32")))
+         (plan1 (rl/plan-reverse-backward-buckets specs1 256 1024 64))
+         (bs1 (rl/bucketplan-buckets plan1))
+         (_ (chk! "plan1 verify" (eq (car (rl/verify-bucket-plan specs1 plan1)) 'ok)))
+         (_ (chk! "plan1 2 buckets" (fx= (len bs1) 2)))
+         (b0 (car bs1))
+         (b1 (car (cdr bs1)))
+         (_ (chk! "b0 total 256" (fx= (rl/gradbucket-total-bytes b0) 256)))
+         (_ (chk! "b0 first entry is p3" (equal (rl/gradbucketentry-name (car (rl/gradbucket-entries b0))) "p3")))
+         (_ (chk! "b0 second offset 128" (fx= (rl/gradbucketentry-offset-bytes (car (cdr (rl/gradbucket-entries b0)))) 128)))
+         (_ (chk! "b1 total 1024" (fx= (rl/gradbucket-total-bytes b1) 1024)))
+         (_ (chk-close! "plan1 util==1.0" (rl/bucket-plan-utilization plan1) 1.0 1e-9))
+         ;; 3. Oversized parameter gets its own dedicated bucket without breaking packing.
+         (specs2 (list (rl/grad-param-spec "small_a" 16 4 "f32")
+                       (rl/grad-param-spec "giant" 1024 4 "f32")
+                       (rl/grad-param-spec "small_b" 16 4 "f32")))
+         (plan2 (rl/plan-reverse-backward-buckets specs2 512 512 64))
+         (bs2 (rl/bucketplan-buckets plan2))
+         (_ (chk! "plan2 verify" (eq (car (rl/verify-bucket-plan specs2 plan2)) 'ok)))
+         (_ (chk! "plan2 3 buckets" (fx= (len bs2) 3)))
+         (_ (chk! "giant isolated" (fx= (rl/gradbucket-total-bytes (nth 1 bs2)) 4096)))
+         ;; 4. Interleaved multi-group parameters pack tightly per group with readiness ordering.
+         ;; Reverse order: b1 (bwd 0, f32), a1 (bwd 1, bf16), b0 (bwd 2, f32), a0 (bwd 3, bf16).
+         ;; Group f32 finishes at bwd 2 (bucket 0); group bf16 finishes at bwd 3 (bucket 1).
+         (specs3 (list (rl/grad-param-spec "a0" 64 2 "bf16")
+                       (rl/grad-param-spec "b0" 32 4 "f32")
+                       (rl/grad-param-spec "a1" 64 2 "bf16")
+                       (rl/grad-param-spec "b1" 32 4 "f32")))
+         (plan3 (rl/plan-reverse-backward-buckets specs3 256 256 64))
+         (bs3 (rl/bucketplan-buckets plan3))
+         (_ (chk! "plan3 verify" (eq (car (rl/verify-bucket-plan specs3 plan3)) 'ok)))
+         (_ (chk! "plan3 2 grouped buckets" (fx= (len bs3) 2)))
+         (_ (chk! "plan3 bucket 0 ready at bwd 2 (f32)"
+                  (and (equal (rl/gradbucket-group (car bs3)) "f32")
+                       (fx= (rl/gradbucket-last-bwd-index (car bs3)) 2))))
+         (_ (chk! "plan3 bucket 1 ready at bwd 3 (bf16)"
+                  (and (equal (rl/gradbucket-group (nth 1 bs3)) "bf16")
+                       (fx= (rl/gradbucket-last-bwd-index (nth 1 bs3)) 3))))
+         ;; 5. Verifier rejects tampered total-bytes, invalid metadata, and tampered caps.
+         (bad-plan (rl/make-bucketplan bs1 9999 (rl/bucketplan-total-params plan1) 256 1024 64))
+         (_ (chk! "tampered total-bytes rejected" (eq (car (rl/verify-bucket-plan specs1 bad-plan)) 'err)))
+         (bad-empty (rl/make-bucketplan '() 0 0 -1 -1 0))
+         (_ (chk! "invalid empty metadata rejected" (eq (car (rl/verify-bucket-plan '() bad-empty)) 'err)))
+         (bad-caps (rl/make-bucketplan bs1 (rl/bucketplan-total-bytes plan1)
+                                       (rl/bucketplan-total-params plan1) 1 1 64))
+         (_ (chk! "tampered plan caps rejected" (eq (car (rl/verify-bucket-plan specs1 bad-caps)) 'err))))
+    t))
+
+;; Verifies multi-group first-cap ordering, readiness monotonicity, and overflow-safe utilization.
+(def- test-bucket-planner-edge-cases! () -> bool
+  (let* (;; Case A: forward [B:256B, A:64B] -> reverse [A@0:64B, B@1:256B] with first-cap=128, cap=256.
+         (sp-a (list (rl/grad-param-spec "B" 64 4 "gB") (rl/grad-param-spec "A" 16 4 "gA")))
+         (pl-a (rl/plan-reverse-backward-buckets sp-a 128 256 64))
+         (bs-a (rl/bucketplan-buckets pl-a))
+         (_ (chk! "edge A verify" (eq (car (rl/verify-bucket-plan sp-a pl-a)) 'ok)))
+         (_ (chk! "edge A bucket 0 is A with first-cap 128"
+                  (and (equal (rl/gradbucket-group (car bs-a)) "gA")
+                       (fx= (rl/gradbucket-cap-bytes (car bs-a)) 128)
+                       (fx= (rl/gradbucket-last-bwd-index (car bs-a)) 0))))
+         (_ (chk! "edge A bucket 1 is B ready at 1"
+                  (and (equal (rl/gradbucket-group (nth 1 bs-a)) "gB")
+                       (fx= (rl/gradbucket-last-bwd-index (nth 1 bs-a)) 1))))
+         ;; Case B: reverse [A@0:64B, B@1:64B, A@2:64B] -> B finishes at 1 BEFORE A finishes at 2!
+         (sp-b (list (rl/grad-param-spec "a2" 16 4 "gA")
+                     (rl/grad-param-spec "b1" 16 4 "gB")
+                     (rl/grad-param-spec "a0" 16 4 "gA")))
+         (pl-b (rl/plan-reverse-backward-buckets sp-b 128 128 64))
+         (bs-b (rl/bucketplan-buckets pl-b))
+         (_ (chk! "edge B verify" (eq (car (rl/verify-bucket-plan sp-b pl-b)) 'ok)))
+         (_ (chk! "edge B readiness [1, 2]"
+                  (and (fx= (rl/gradbucket-last-bwd-index (car bs-b)) 1)
+                       (fx= (rl/gradbucket-last-bwd-index (nth 1 bs-b)) 2))))
+         ;; Case C: utilization on huge caps (2^59 each) uses f64 and never wraps fixnums to 1.0.
+         (big-cap 576460752303423488)
+         (hb0 (rl/make-gradbucket 0 "gA" big-cap '() 64 256 0 0))
+         (hb1 (rl/make-gradbucket 1 "gB" big-cap '() 16 64 1 1))
+         (hplan (rl/make-bucketplan (list hb0 hb1) 320 2 big-cap big-cap 64))
+         (hutil (rl/bucket-plan-utilization hplan))
+         (_ (chk! "huge cap utilization tiny (< 1e-12)" (and (f64> hutil 0.0) (f64< hutil 1e-12))))
+         ;; Case D: verifier rejects out-of-order entries across buckets of the same group.
+         (sp-d (list (rl/grad-param-spec "a2" 8 4 "A")
+                     (rl/grad-param-spec "a1" 8 4 "A")
+                     (rl/grad-param-spec "a0" 8 4 "A")))
+         (eb0 (rl/make-gradbucket 0 "A" 32 (list (rl/make-gradbucketentry "a1" 8 32 32 0 1)) 8 32 1 1))
+         (eb1 (rl/make-gradbucket 1 "A" 64
+                                  (list (rl/make-gradbucketentry "a0" 8 32 32 0 0)
+                                        (rl/make-gradbucketentry "a2" 8 32 32 32 2))
+                                  16 64 0 2))
+         (bad-order (rl/make-bucketplan (list eb0 eb1) 96 3 32 64 32))
+         (_ (chk! "same-group cross-bucket out-of-order rejected"
+                  (eq (car (rl/verify-bucket-plan sp-d bad-order)) 'err))))
+    t))
+
+;; Verifies low-rank-cross-layer validation rejects bad shapes, mismatched dtypes, orphan ln-b, and bad eps.
+(def- test-cross-layer-validation! () -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (x64 (ops/t-cast x 'f64))
+         (v (ten/tensor-ones '(2 4) 'f32))
+         (u (ten/tensor-ones '(4 2) 'f32))
+         (u-bcast (ten/tensor-ones '(1 2) 'f32))
+         (lnw (ten/tensor-ones '(4) 'f32))
+         (lnb (ten/tensor-ones '(4) 'f32))
+         (_ (chk! "valid cross layer ok" (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw lnb 1e-5)) 'ok)))
+         (_ (chk! "mismatched u=[1,2] rejected (no silent broadcast)"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u-bcast v nil nil nil 1e-5)) 'err)))
+         (_ (chk! "orphan ln-b without ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil nil lnb 1e-5)) 'err)))
+         (_ (chk! "negative eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil -1.0)) 'err)))
+         (_ (chk! "zero eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil 0.0)) 'err)))
+         (_ (chk! "NaN eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil (f64/ 0.0 0.0))) 'err)))
+         (_ (chk! "x0/x dtype mismatch rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x64 x u v nil nil nil 1e-5)) 'err))))
+    t))
+
+;; Pure --caps none entrypoint returning M14_RECSYS_LAYERS_OK when all checks pass.
+(def main () -> str
+  (test-norms!)
+  (test-swiglu-and-swish-ln!)
+  (test-fm!)
+  (test-cross-and-compression!)
+  (test-bucket-planner!)
+  (test-bucket-planner-edge-cases!)
+  (test-cross-layer-validation!)
+  "M14_RECSYS_LAYERS_OK")

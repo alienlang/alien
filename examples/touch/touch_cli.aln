@@ -1,0 +1,1120 @@
+#!/usr/bin/env alien-run
+(import touch.fe :as fe)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+(import touch.aot_arm64 :as arm64)
+(import touch.aot_wasm32 :as wasm32)
+(import touch.ambp_stream :as amb)
+(import touch.dev_server :as ds)
+(import sh :as sh)
+(import str :as s)
+
+(type TouchOpts (map str str))
+(struct TouchWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))
+(struct TouchEdit (ambc str) (detected i64) (compile-us i64) (mtime-lag i64))
+(struct LineMapData (entries (list amb/AotLineEntry)) (files (list str)))
+
+;; Keep each subcommand's option namespace closed and reject duplicate flags.
+(def- options ((args (list str)) (keys (list str)) (flags (list str)) (opts TouchOpts)) -> (? TouchOpts)
+  (if (null args) opts
+    (let ((name (car args)))
+      (cond
+        ((has opts name) nil)
+        ((member name flags) (options (cdr args) keys flags (put opts name "yes")))
+        ((and (member name keys) (not (null (cdr args)))
+              (not (equal (cadr args) "")) (not (s/starts-with (cadr args) "--")))
+         (options (cddr args) keys flags (put opts name (cadr args))))))))
+
+;; Report malformed invocations without starting compilers or touching the output.
+(def- usage ((rc i64)) -> i64 !io
+  (print "Usage (from repository root):")
+  (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
+  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk|wasm|all --out DIR [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
+  (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
+  (print "  touch_cli.aln doctor")
+  (print "  touch_cli.aln bench APP.aln")
+  (print "  touch_cli.aln replay APP.aln TAPE.tsv [--expect-sig HEX]")
+  (print "  touch_cli.aln symbolicate LINEMAP.tsv FN_ID PC_OFFSET")
+  (print "  touch_cli.aln test [--quick] [--out SCRATCH_DIR]")
+  rc)
+
+;; Give all failed stages a common nonzero exit without disguising a tool error.
+(def- fail ((message str)) -> i64 !io
+  (print-err (cat "mobile: " message))
+  1)
+
+;; Run build tools without interpolating paths or options into a shell command.
+(def- run ((argv (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (not (= (len (at r 1)) 0)) (print (at r 1)) nil)
+    (if (not (= (len (at r 2)) 0)) (print-err (at r 2)) nil)
+    (= (at r 0) 0)))
+
+;; Verify prerequisites before starting a toolchain or mutating its staging area.
+(def- require-tool ((path str)) -> bool (!fs-ro !io)
+  (if (sh/exec-p path) t
+    (progn (print-err (cat "[SKIP] mobile tool prerequisite: " path " not found")) nil)))
+
+;; Short-circuit after the first failed stage: no partial product is published.
+(def- stages ((commands (list (list str)))) -> bool (!io !exec)
+  (or (null commands) (and (run (car commands)) (stages (cdr commands)))))
+
+;; Share the exact freestanding runtime source list between the host and APK.
+(def- core () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"))
+
+;; Keep warning and release settings identical across native targets.
+(def- cflags ((release bool)) -> (list str)
+  (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
+          (if release (list "-DALIEN_TOUCH_RELEASE") nil)))
+
+;; Use installed NDK tools when configured; the ABI and API floor are fixed.
+(def- ndk-bin () -> str (!exec !fs-ro)
+  (let ((ndk (sh/getenv "ANDROID_NDK_HOME")))
+    (if (null ndk) "" (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/"))))
+
+;; Select the configured symbol reader or a local default for the artifact format.
+(def- nm-tool ((macho bool)) -> (? str) (!exec !fs-ro)
+  (let* ((given (sh/getenv "TOUCH_LLVM_NM"))
+         (ndk (ndk-bin)))
+    (cond
+      ((not (null given)) given)
+      ((and (not (equal ndk "")) (sh/exec-p (cat ndk "llvm-nm"))) (cat ndk "llvm-nm"))
+      (macho (sh/which "llvm-nm"))
+      (t (sh/sys-which "nm")))))
+
+;; Fail closed if nm cannot read the product or any reload (or VM under --aot-only) symbol is present.
+(def- audit-mode ((path str) (macho bool) (aot-only bool)) -> bool (!io !exec !fs-ro)
+  (let ((nm (nm-tool macho)))
+    (cond
+      ((null nm) (progn (print-err "[SKIP] release symbol audit: nm/llvm-nm not found") nil))
+      ((not (require-tool nm)) nil)
+      (t
+       (let* ((r (sh/exec-cmd (list nm path) ""))
+              (symbols (string-downcase (at r 1)))
+              (has-reload (s/contains symbols "reload"))
+              (has-vm (and aot-only
+                           (or (s/contains symbols "am_vm_invoke")
+                               (s/contains symbols "am_vm_load_slot")
+                               (s/contains symbols "am_dev_tape")))))
+         (if (and (= (at r 0) 0) (not has-reload) (not has-vm))
+           (progn
+             (print (if aot-only
+                      "[PASS] release AOT-only symbol audit: 0 VM/reload/tape symbols"
+                      "[PASS] release symbol audit: no reload symbols"))
+             t)
+           (progn (print-err (at r 2)) (print-err "release symbol audit failed") nil)))))))
+
+;; Fail closed if nm cannot read the product or any reload symbol is present.
+(def- audit ((path str) (macho bool)) -> bool (!io !exec !fs-ro)
+  (audit-mode path macho nil))
+
+;; Scan source lines and emit compact sorted AOT line-map TSV (fn_id\tpc_offset\tfile\tline\tcol)
+;; for every top-level `(def ...)` declaration so `touch_cli.aln symbolicate` resolves crash sites.
+(def- scan-linemap-lines ((lines (list str)) (file str) (ln i64) (fn-id i64) (acc (list str))) -> str
+  (if (null lines)
+    (s/join-nonempty (reverse acc) "\n")
+    (let ((trimmed (s/trim (car lines))))
+      (if (or (s/starts-with trimmed "(def ") (s/starts-with trimmed "(def- "))
+        (scan-linemap-lines (cdr lines) file (+ ln 1) (+ fn-id 1)
+                            (cons (cat (str fn-id) "\t0\t" file "\t" (str ln) "\t1") acc))
+        (scan-linemap-lines (cdr lines) file (+ ln 1) fn-id acc)))))
+
+(def- write-linemap ((source-path str) (src str) (out-dir str)) -> i64 (!fs !fs-ro !io !try)
+  (let* ((lines (s/split-lines src))
+         (body (scan-linemap-lines lines source-path 1 0 nil))
+         (dest (cat out-dir "/app.linemap.tsv")))
+    (if (sh/write-atomic dest (cat body "\n") 420)
+      (progn (print dest) 0)
+      (fail (cat "cannot write linemap " dest)))))
+
+;; Parse a TSV linemap into LineMapData for touch.ambp_stream/aot-lookup-line.
+(def- parse-linemap-rows ((rows (list str)) (entries (list amb/AotLineEntry)) (files (list str))) -> LineMapData
+  (if (null rows)
+    (make-LineMapData (reverse entries) (reverse files))
+    (let ((row (s/trim (car rows))))
+      (if (equal row "")
+        (parse-linemap-rows (cdr rows) entries files)
+        (let ((cols (s/split-str row "\t")))
+          (if (< (len cols) 5)
+            (parse-linemap-rows (cdr rows) entries files)
+            (let ((fid (s/parse-int-strict (nth 0 cols)))
+                  (pc (s/parse-int-strict (nth 1 cols)))
+                  (fnm (nth 2 cols))
+                  (ln (s/parse-int-strict (nth 3 cols)))
+                  (col (s/parse-int-strict (nth 4 cols))))
+              (if (and (numberp fid) (numberp pc) (numberp ln) (numberp col))
+                (let ((fidx (len files)))
+                  (parse-linemap-rows (cdr rows)
+                                      (cons (amb/make-aotlineentry fid pc fidx ln col) entries)
+                                      (cons fnm files)))
+                (parse-linemap-rows (cdr rows) entries files)))))))))
+
+;; Resolve (fn_id, pc_offset) via O(log N) touch.ambp_stream/aot-lookup-line.
+(def- symbolicate-command ((args (list str))) -> i64 (!io !fs-ro)
+  (if (not (= (len args) 3))
+    (usage 2)
+    (let* ((lmap-path (nth 0 args))
+           (fid (s/parse-int-strict (nth 1 args)))
+           (pc (s/parse-int-strict (nth 2 args))))
+      (cond
+        ((or (not (sh/file-p lmap-path)) (not (numberp fid)) (not (numberp pc)) (< fid 0) (< pc 0))
+         (fail "symbolicate expects readable LINEMAP.tsv and non-negative integer FN_ID PC_OFFSET"))
+        (t
+         (let* ((parsed (parse-linemap-rows (s/split-lines (read-file lmap-path)) nil nil))
+                (entries (LineMapData-entries parsed))
+                (files (LineMapData-files parsed))
+                (hit (amb/aot-lookup-line entries fid pc)))
+           (match hit
+             ((amb/LineHit e)
+              (let ((fname (nth (amb/aotlineentry-file-idx e) files)))
+                (print (cat fname ":" (str (amb/aotlineentry-line e)) ":" (str (amb/aotlineentry-col e))
+                            " (fn_id=" (str (amb/aotlineentry-fn-id e))
+                            " site_pc=" (str (amb/aotlineentry-pc-offset e)) ")"))
+                0))
+             ((amb/LineNone)
+              (fail (cat "no linemap entry for fn_id=" (str fid) " pc=" (str pc)))))))))))
+
+;; Publish a checked file by same-directory atomic rename, preserving old output on failure.
+(def- publish ((staged str) (path str)) -> i64 (!fs !fs-ro !exec !io)
+  (let ((tmp (sh/mktemp-file (sh/dirname path) ".mobile")))
+    (cond
+      ((null tmp) (fail "cannot create an output staging file"))
+      ((and (sh/cp-file staged tmp) (sys-rename tmp path))
+       (progn (print path) 0))
+      (t (progn (sys-unlink tmp) (fail (cat "cannot publish " path)))))))
+
+;; Compile through the checked frontend and preserve its diagnostic for editor iteration.
+(def- emit-bc ((source str)) -> (? str) !io
+  (match (bc/bc-compile-src source)
+    ((bc/BcOk data) data)
+    ((bc/BcErr code msg) (progn (fail (cat "AMBC (" (str code) "): " msg)) nil))))
+
+;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
+(def- build-direct-arm64 ((src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((macho (equal target "ios-arm64"))
+         (obj (cat dir "/direct-" target ".o"))
+         (tgt (if macho (arm64/TgtIosArm64) (arm64/TgtAndroidArm64)))
+         (r (arm64/aot-arm64-compile-src src "am_aot" tgt (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
+    (if (arm64/aot-arm64-err? r)
+      (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r)))
+      (progn
+        (write-file obj (arm64/aot-arm64-ok-bytes r))
+        (if (or (not release) (audit obj macho))
+          (publish obj (cat out "/" target ".o"))
+          1)))))
+
+;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
+(def- build-aot ((source-path str) (src str) (target str) (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
+    (let ((rc (build-direct-arm64 src target release dir out)))
+      (if (= rc 0) (write-linemap source-path src out) rc))
+    (let* ((cc (sh/which "clang"))
+           (macho (equal target "ios-arm64"))
+           (android (equal target "android-arm64"))
+           (c (cat dir "/app.c"))
+           (obj (cat dir "/app.o"))
+           (extra-flags (if aot-only (list "-DALIEN_TOUCH_AOT_ONLY" "-ffunction-sections" "-fdata-sections") nil)))
+      (if (null cc) (progn (print-err "[SKIP] AOT C11 object: clang not found") 1)
+        (match (aot/aot-compile-src src "am_aot")
+          ((aot/AotErr code msg) (fail (cat "AOT (" (str code) "): " msg)))
+          ((aot/AotOk data)
+           (write-file c data)
+           (if (and (run (append (list cc "-ffreestanding") (cflags (or release aot-only)) extra-flags
+                           (cond
+                             (macho (list "--target=arm64-apple-ios17.0"))
+                             (android (list "--target=aarch64-linux-android29" "-fPIC")))
+                           (list "-c" c "-o" obj)))
+                    (or (not (or release aot-only)) (audit-mode obj macho aot-only)))
+             (let ((pub (if (equal target "aot-c11") (publish c (cat out "/app.c"))
+                          (publish obj (cat out "/" target ".o")))))
+               (if (= pub 0) (write-linemap source-path src out) pub))
+             1)))))))
+
+;; Enumerate only Java translation units in the two existing adapter source directories.
+(def- java-files ((dir str) (entries (list str))) -> (list str)
+  (cond
+    ((null entries) nil)
+    ((s/ends-with (car entries) ".java")
+     (cons (cat dir "/" (car entries)) (java-files dir (cdr entries))))
+    (t (java-files dir (cdr entries)))))
+
+;; Package one arbitrary app with the existing generic viewport/VM adapter activity.
+(def- apk-manifest ((release bool)) -> str
+  (cat "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.alien.touch.sdk\">"
+       "<uses-sdk android:minSdkVersion=\"29\" android:targetSdkVersion=\"35\"/>"
+       "<application android:allowBackup=\"false\" android:label=\"AlienTouch\" android:debuggable=\""
+       (if release "false" "true") "\" android:extractNativeLibs=\"true\" android:theme=\"@android:style/Theme.DeviceDefault.Light.NoActionBar\">"
+       "<activity android:name=\"com.alien.touch.sdk.AlienPulseFeedActivity\" android:exported=\"true\">"
+       "<intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>"
+       "</activity></application></manifest>"))
+
+;; Build the Android JNI library from runtime sources; release embeds the checked AOT module.
+(def- apk-native ((cc str) (pack str) (dir str) (src str) (release bool)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((lib (cat pack "/lib/arm64-v8a/libalien_touch_jni.so"))
+         (c (cat dir "/apk-aot.c"))
+         (args (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
+                       (cflags release) (core) (list "ext/touch/android/am_jni_bridge.c" "-o" lib))))
+    (if (not release)
+      (run (append args (list "ext/touch/core/am_reload.c")))
+      (match (aot/aot-compile-src src "am_aot")
+        ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))
+        ((aot/AotOk text)
+         (write-file c text)
+         (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT"
+                                      "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"pulse_feed\"" c)))
+              (audit lib nil)))))))
+
+;; Install one debug signing identity per output directory, without clobbering a concurrent build.
+(def- create-debug-key ((keytool str) (ks str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+  (let ((generated (cat dir "/generated.p12")) (mv (sh/sys-which "mv")))
+    (if (or (null mv)
+            (not (run (list keytool "-genkeypair" "-keystore" generated "-storepass" "android"
+                            "-alias" "touch-debug" "-keyalg" "RSA" "-keysize" "2048"
+                            "-validity" "10000" "-dname" "CN=AlienTouch Debug")))) nil
+      (let ((staged (sh/mktemp-file (sh/dirname ks) ".touch-debug")))
+        (if (null staged) nil
+          (let ((ok (and (sh/cp-file generated staged) (sh/chmod "600" staged)
+                         (or (run (list mv "-n" "--" staged ks)) (sh/file-p ks))
+                         (sh/file-p ks))))
+            (sys-unlink staged)
+            ok))))))
+
+;; Sign and verify an installable APK. Release credentials are never accepted on argv.
+(def- sign-apk ((tools str) (jdk str) (dir str) (out str) (release bool)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((ks (if release (sh/getenv "TOUCH_KEYSTORE")
+               (sh/getenv-or "TOUCH_DEBUG_KEYSTORE" (cat out "/.touch-debug.p12"))))
+         (alias (if release (sh/getenv "TOUCH_KEY_ALIAS") "touch-debug"))
+         (signer (cat tools "apksigner"))
+         (pass (if release "env:TOUCH_STORE_PASS" "pass:android"))
+         (key-pass (if release (sh/getenv "TOUCH_KEY_PASS") nil))
+         (apk (cat dir "/app.apk")))
+    (cond
+      ((or (null ks) (null alias) (and release (null (sh/getenv "TOUCH_STORE_PASS"))))
+       (progn (fail "release APK requires TOUCH_KEYSTORE, TOUCH_KEY_ALIAS and TOUCH_STORE_PASS") nil))
+      (t
+       (and (or (sh/file-p ks)
+                (and (not release) (create-debug-key (cat jdk "keytool") ks dir))
+                (progn (fail (cat "signing keystore unavailable: " ks)) nil))
+            (run (append (list signer "sign" "--ks" ks "--ks-key-alias" alias "--ks-pass" pass)
+                         (if key-pass (list "--key-pass" "env:TOUCH_KEY_PASS") nil)
+                         (list "--out" apk (cat dir "/aligned.apk"))))
+            (run (list signer "verify" "--min-sdk-version" "29" apk)))))))
+
+;; Assemble against SDK 35 without Gradle, then validate alignment and signature.
+(def- assemble-apk ((tools str) (jdk str) (platform str) (dir str) (pack str) (out str) (release bool))
+  -> bool (!io !fs !fs-ro !exec)
+  (let* ((classes (cat dir "/classes"))
+         (jar (cat jdk "jar"))
+         (jars (cat dir "/input.jar"))
+         (raw (cat dir "/unsigned.apk"))
+         (manifest (cat dir "/AndroidManifest.xml"))
+         (j1 "ext/touch/android/src/main/java/com/alien/touch")
+         (j2 "ext/touch/android/sdk/java/com/alien/touch/sdk")
+         (align (cat tools "zipalign")))
+    (write-file manifest (apk-manifest release))
+    (and (sh/mkdir-p classes)
+         (stages (list
+           (append (list (cat jdk "javac") "--release" "8" "-Xlint:-options" "-classpath" platform "-d" classes)
+                   (java-files j1 (sys-readdir j1)) (java-files j2 (sys-readdir j2)))
+           (list jar "--create" "--file" jars "-C" classes ".")
+           (list (cat tools "d8") "--lib" platform "--min-api" "29" "--output" pack jars)
+           (list (cat tools "aapt2") "link" "-I" platform "--manifest" manifest "-o" raw)
+           (list jar "--update" "--file" raw "-C" pack "classes.dex" "-C" pack "lib" "-C" pack "assets")
+           (list align "-P" "16" "-f" "4" raw (cat dir "/aligned.apk"))))
+         (sign-apk tools jdk dir out release)
+         (run (list align "-c" "-P" "16" "4" (cat dir "/app.apk"))))))
+
+;; Require every SDK/JDK executable before the first build stage runs.
+(def- tools-ready ((tools (list str))) -> bool (!io !fs-ro)
+  (or (null tools) (and (require-tool (car tools)) (tools-ready (cdr tools)))))
+
+;; Build an actual arm64-v8a installable APK, never a cross-object labeled APK.
+(def- build-apk ((src str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sdk (sh/getenv "ANDROID_HOME"))
+         (java (sh/getenv "JAVA_HOME"))
+         (ndk (ndk-bin)))
+    (if (or (null sdk) (null java) (equal ndk ""))
+      (progn (print-err "[SKIP] Android APK: set ANDROID_HOME, ANDROID_NDK_HOME and JAVA_HOME") 1)
+      (let* ((tools (cat sdk "/build-tools/35.0.0/"))
+             (platform (cat sdk "/platforms/android-35/android.jar"))
+             (jdk (cat java "/bin/"))
+             (cc (cat ndk "aarch64-linux-android29-clang"))
+             (pack (cat dir "/payload")))
+        (cond
+          ((not (sh/file-p platform)) (fail (cat "SDK platform not found: " platform)))
+          ((not (tools-ready (append (list cc (cat tools "d8") (cat tools "aapt2") (cat tools "zipalign")
+                                          (cat tools "apksigner") (cat jdk "javac") (cat jdk "jar"))
+                                     (if release nil (list (cat jdk "keytool")))))) 1)
+          (t
+           (let ((data (emit-bc src)))
+             (if (or (null data) (not (sh/mkdir-p (cat pack "/assets")))
+                     (not (sh/mkdir-p (cat pack "/lib/arm64-v8a")))) 1
+               (progn
+                 (write-file (cat pack "/assets/pulse_feed.ambc") data)
+                 (if (and (apk-native cc pack dir src release) (assemble-apk tools jdk platform dir pack out release))
+                   (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
+
+;; Emit a Direct Wasm32 AOT module (`app.aot.wasm`), verify Wasm v1 magic & zero VM/reload/tape symbols.
+(def- build-wasm ((source-path str) (src str) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (wasm32/aot-wasm32-compile-src src)
+    ((wasm32/WasmAotErr code msg) (fail (cat "Wasm32 AOT (" (str code) "): " msg)))
+    ((wasm32/WasmAotOk bytes)
+     (let ((staged (cat dir "/app.aot.wasm")))
+       (if (or (< (len bytes) 8)
+               (not (= (byte bytes 0) 0))
+               (not (equal (sub bytes 1 4) "asm"))
+               (s/contains bytes "am_vm_invoke")
+               (s/contains bytes "am_dev_tape")
+               (s/contains bytes "hot_reload"))
+         (fail "Wasm32 AOT artifact failed magic or release symbol audit")
+         (progn
+           (write-file staged bytes)
+           (let ((pub (publish staged (cat out "/app.aot.wasm"))))
+             (if (= pub 0)
+               (progn
+                 (print (cat "[PASS] Wasm32 AOT release artifact: " (str (len bytes)) " B (0 VM/reload/tape symbols)"))
+                 (write-linemap source-path src out))
+               pub))))))))
+
+;; Route checked source through the requested builder in a private temporary workspace.
+(def- build-app ((source str) (target str) (out str) (release bool) (aot-only bool)
+                 (direct bool) (a11y-strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
+    ((and a11y-strict (not (= (a11y-lint-command (list "--strict" source)) 0))) 1)
+    ((not (sh/mkdir-p out)) (fail (cat "cannot create directory: " out)))
+    (t
+     (let ((src (read-file source)))
+       (sh/with-temp-dir "mobile-build" (lambda ((dir str))
+         (cond
+           ((equal target "ambc")
+            (let ((data (emit-bc src)) (staged (cat dir "/app.ambc")))
+              (if (null data) 1
+                (progn (write-file staged data) (publish staged (cat out "/app.ambc"))))))
+           ((equal target "android-apk") (build-apk src release dir out))
+           ((equal target "wasm") (build-wasm source src dir out))
+           ((equal target "all")
+            (let* ((r-ios (build-aot source src "ios-arm64" release aot-only direct dir out))
+                   (r-and (if (= r-ios 0) (build-aot source src "android-arm64" release aot-only direct dir out) r-ios))
+                   (r-wasm (if (= r-and 0) (build-wasm source src dir out) r-and)))
+              r-wasm))
+           (t (build-aot source src target release aot-only direct dir out)))))))))
+
+;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
+(def- nibble ((b i64)) -> i64
+  (cond ((and (>= b 48) (<= b 57)) (- b 48))
+        ((and (>= b 97) (<= b 102)) (- b 87)) (t -1)))
+
+;; Assemble exact wire bytes, failing on any malformed line.
+(def- hex-loop ((line str) (i i64) (acc (list str))) -> (? str)
+  (if (= i (len line)) (bytes-concat (reverse acc))
+    (let ((a (nibble (byte line i))) (b (nibble (byte line (+ i 1)))))
+      (if (or (< a 0) (< b 0)) nil
+        (hex-loop line (+ i 2) (cons (bytes-byte (+ (* 16 a) b)) acc))))))
+
+;; Decode one fixed-size record, refusing short, long or non-hex transport output.
+(def- decode-line ((line (? str)) (n i64)) -> (? str)
+  (if (and (stringp line) (= (len line) (* 2 n))) (hex-loop line 0 nil) nil))
+
+;; Accept only an authenticated final status. A lost reply is an uncertain outcome.
+(def- patch-status ((proc i64) (key str) (h str) (c str) (seq i64)) -> sym (!io !exec)
+  (let* ((line (proc-read-line proc)) (reply (decode-line line 36)))
+    (cond
+      ((equal line "not-sent") 'not-sent)
+      ((null reply) (progn (fail "reload reply unavailable") 'disconnected))
+      (t
+       (let* ((status (bytes-u32-at reply 0))
+              (signed (if (>= status 2147483648) (- status 4294967296) status)))
+         (cond
+           ((not (ds/reload-verify-host-reply key h c seq signed (sub reply 4 36)))
+            (progn (proc-write proc "x") (fail "reload reply authentication failed") 'disconnected))
+           ((not (= signed 0)) (progn (fail (cat "authenticated host rejected reload: " (str signed))) 'rejected))
+           (t 'applied)))))))
+
+;; Distinguish an unavailable peer before sending from a request that might have applied.
+(def- patch ((watch TouchWatch) (seq i64) (ambc str)) -> sym (!io !exec)
+  (let ((proc (touchwatch-pipe watch)) (key (touchwatch-key watch)))
+    (proc-write proc "o")
+    (let ((nonces (decode-line (proc-read-line proc) 32)))
+      (if (null nonces) 'not-sent
+        (let ((h (sub nonces 0 16)) (c (sub nonces 16 32)))
+          (match (ds/reload-build-request key h c seq ambc)
+            ((ds/ReloadErr _ msg) (progn (proc-write proc "x") (fail msg) 'disconnected))
+            ((ds/ReloadOk req)
+             (proc-write proc (cat "s" req))
+             (patch-status proc key h c seq))))))))
+
+;; Keep one verified compilation pending when no peer has received the request.
+(def- compile-edit ((source str) (detected i64) (stamp str)) -> (? TouchEdit) !io
+  (let* ((begin (sys-time-ns))
+         (data (emit-bc source))
+         (elapsed (/ (- (sys-time-ns) begin) 1000))
+         (lag (s/parse-int-strict stamp)))
+    (if (null data) nil (make-TouchEdit data detected elapsed (if (numberp lag) lag -1)))))
+
+;; Fan out a compiled AMBC payload simultaneously to optional WebSocket (--ws-port),
+;; Web/Wasm directory (--web-dir), and Android (--android-out adb|PATH) targets.
+(def- fanout-targets ((watch TouchWatch) (seq i64) (ambc str) (compile-us i64)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((wdir (touchwatch-web-dir watch))
+         (aout (touchwatch-android-out watch))
+         (wsdir (touchwatch-ws-dir watch))
+         (ws-ok (if (equal wsdir "")
+                  nil
+                  (and (sh/write-atomic (cat wsdir "/ws_pub.ambc") ambc 420)
+                       (sh/write-atomic (cat wsdir "/ws_pub.seq") (str seq) 420))))
+         (w-ok (if (equal wdir "")
+                 nil
+                 (and (sh/mkdir-p wdir)
+                      (sh/write-atomic (cat wdir "/hot.ambc") ambc 420)
+                      (sh/write-atomic (cat wdir "/hot.frame") (ds/reload-pack-web-frame seq ambc) 420)
+                      (sh/write-atomic (cat wdir "/rev.json") (ds/reload-web-rev-json seq (len ambc) compile-us) 420))))
+         (a-ok (cond
+                 ((equal aout "") nil)
+                 ((equal aout "adb")
+                  (let* ((adb (sh/which "adb"))
+                         (tmp (cat "/tmp/alien_touch_hot_" (str seq) ".ambc")))
+                    (if (or (null adb) (not (sh/write-atomic tmp ambc 420)))
+                      nil
+                      (and (= (at (sh/exec-cmd (list adb "push" tmp "/data/local/tmp/alien_hot.ambc") "") 0) 0)
+                           (= (at (sh/exec-cmd (list adb "shell" "am" "broadcast" "-a" "com.alien.touch.HOT_RELOAD") "") 0) 0)))))
+                 (t (sh/write-atomic aout ambc 420)))))
+    (cat "native" (cat (if ws-ok "+ws" "") (cat (if w-ok "+web" "") (if a-ok "+android" ""))))))
+
+;; Report end-to-end latency only after the authenticated host acknowledgment.
+(def- report-patch ((seq i64) (edit TouchEdit) (targets str)) -> i64 !io
+  (let ((delta (/ (- (sys-time-ns) (touchedit-detected edit)) 1000))
+        (lag (touchedit-mtime-lag edit)))
+    (print (cat "patched seq=" (str seq) " compile_us=" (str (touchedit-compile-us edit))
+                " detect_to_patch_us=" (str delta) " mtime_to_patch_us="
+                (if (>= lag 0) (str (+ lag delta)) "unknown")
+                " targets=" targets))
+    0))
+
+;; Watch for newer edits while retrying only payloads never sent to the external peer.
+(def- watch-loop ((watch TouchWatch) (last str) (seq i64) (pending (? TouchEdit))) -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((proc (touchwatch-pipe watch)))
+    (proc-write proc (if pending "p" "w"))
+    (let* ((stamp (proc-read-line proc))
+           (start (sys-time-ns)))
+      (cond
+        ((null stamp) (fail "watcher stopped"))
+        ((equal stamp "disconnected") (fail "managed reload host disconnected"))
+        (t
+         (let* ((source (if (equal stamp "retry") last (sh/read-file-or (touchwatch-path watch) last)))
+                (edit (if (equal source last) pending (compile-edit source start stamp))))
+           (if (null edit) (watch-loop watch source seq nil)
+             (let ((status (patch watch seq (touchedit-ambc edit))))
+               (cond
+                 ((eq status 'applied)
+                  (let ((tgts (fanout-targets watch seq (touchedit-ambc edit) (touchedit-compile-us edit))))
+                    (report-patch seq edit tgts)
+                    (if (touchwatch-once watch) 0 (watch-loop watch source (+ seq 1) nil))))
+                 ((and (touchwatch-managed watch) (or (eq status 'not-sent) (eq status 'disconnected)))
+                  (fail "managed reload host disconnected"))
+                 ((eq status 'not-sent)
+                  (if (null pending) (print "waiting for reload peer") nil)
+                  (watch-loop watch source seq edit))
+                 (t (watch-loop watch source (+ seq 1) nil)))))))))))
+
+;; Start a reload host with its stdout on this CLI's stderr. Nothing reads the stdout pipe proc-spawn gives a child,
+;; so a host that logged more than a pipe buffer blocked before it could connect. A relative path runs the file
+;; require-tool checked (proc-spawn searches system directories for a bare name); "./" keeps "-x" from being an option.
+(def- spawn-host ((exe str) (args (list str))) -> i64 !exec
+  (proc-spawn (append (list "/bin/sh" "-c" "exec \"$0\" \"$@\" >&2" (if (s/starts-with exe "/") exe (cat "./" exe)))
+                      args)))
+
+;; A caller-supplied host uses PORT INITIAL_AMBC KEY_FILE; default uses the same binary's mock host.
+(def- dev-session ((tool str) (path str) (opts TouchOpts) (dir str) (proc i64)) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((port (proc-read-line proc))
+         (fresh (decode-line (proc-read-line proc) 32))
+         (file (get-or opts "--key" ""))
+         (key (if (equal file "") fresh (sh/read-file-or file "")))
+         (src (read-file path))
+         (ambc (emit-bc src))
+         (initial (cat dir "/initial.ambc")))
+    (cond
+      ((or (null port) (null key) (not (= (len key) 32))) (fail "bridge failed or --key is not 32 raw bytes"))
+      ((null ambc) 1)
+      (t
+       (write-file initial ambc)
+       (let* ((host (get-or opts "--host-bin" ""))
+              (key-path (cat dir "/reload.key"))
+              (peer (if (equal file "")
+                      (progn (write-file key-path key)
+                             (spawn-host (if (equal host "") tool host)
+                                         (append (if (equal host "") (list "host") nil) (list port initial key-path))))
+                      nil))
+              (managed (numberp peer))
+              (wdir (get-or opts "--web-dir" ""))
+              (aout (get-or opts "--android-out" ""))
+              (ws-port-str (get-or opts "--ws-port" ""))
+              (ws-bin (cat dir "/ws_bridge"))
+              (ws-ready (cat dir "/ws_ready.txt"))
+              (ws-peer
+                (cond
+                  ((equal ws-port-str "") nil)
+                  ((and (sh/exec-p "./build/alien")
+                        (sh/write-atomic (cat dir "/ws_pub.ambc") ambc 420)
+                        (sh/write-atomic (cat dir "/ws_pub.seq") "0" 420)
+                        (run (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                   "--file" "examples/touch/dev_ws_bridge.aln" "--out-elf" ws-bin)))
+                   (let* ((p (proc-spawn (list ws-bin "--call" "main" "--" ws-port-str (cat dir "/ws_pub.ambc")
+                                               (cat dir "/ws_pub.seq") ws-ready)))
+                          (info (proc-read-line p)))
+                     (if (and (stringp info) (> (len info) 0))
+                       (progn (print (cat "ws://127.0.0.1:" info "/__alien_dev/ws (alien-dev-v1)")) p)
+                       p)))
+                  (t nil)))
+              (wsdir (if (numberp ws-peer) dir ""))
+              (watch (make-TouchWatch proc path key managed (has opts "--once") wdir aout wsdir))
+              (_init-fanout (fanout-targets watch 0 ambc 0))
+              (result (xa-try (lambda ()
+                        (if (and managed (progn (proc-write proc "r") (not (equal (proc-read-line proc) "ready"))))
+                          (fail "managed host did not mount and connect")
+                          (progn (print (cat "watching " path " on 127.0.0.1:" port))
+                                 (watch-loop watch src 1 nil)))))))
+         (proc-write proc nil)
+         (if (numberp ws-peer)
+           (progn (sh/write-atomic (cat dir "/ws_pub.seq") "QUIT" 420) (proc-wait ws-peer))
+           nil)
+         (if (and managed (equal host "")) (proc-wait peer) nil)
+         (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))
+
+;; Build a dev-only POSIX transport once, outside the incremental edit path.
+(def- dev ((path str) (opts TouchOpts) (port i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/sys-which "cc")) (host (get-or opts "--host-bin" "")))
+    (cond
+      ((not (sh/file-p path)) (fail (cat "not a regular file: " path)))
+      ((and (not (equal host "")) (not (require-tool host))) 1)
+      ((null cc) (progn (print-err "[SKIP] dev transport: cc not found") 1))
+      (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
+           (let ((tool (cat dir "/transport")))
+             (if (not (run (append (list cc "-Iext/touch/ios") (cflags nil) (core)
+                                  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_layout_v2.c"
+                                        "ext/touch/core/am_primitives.c" "ext/touch/core/am_reload.c"
+                                        "ext/touch/ios/am_ios_reconciler.c"
+                                        "ext/touch/ios/AMUIKitMockRuntime.c" "examples/touch/touch_dev_posix.c" "-o" tool)))) 1
+               (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
+                      (result (xa-try (lambda () (dev-session tool path opts dir bridge)))))
+                 (proc-wait bridge)
+                 (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))))))
+
+;; Delegate to the existing suites and retain their exact exit codes.
+(def- test-suite ((dir str) (quick bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((runner "./build/alien-run")
+        (script (if quick "tests/touch/run_touch_smoke.aln" "tests/touch/run_touch_tests.aln")))
+    (if (and (require-tool runner) (sh/mkdir-p dir))
+      (let ((r (sh/exec-cmd (list runner "--no-cache" "--lib-dir" "lib" script dir) "")))
+        (print (at r 1))
+        (print-err (at r 2))
+        (at r 0))
+      1)))
+
+;; Parse test flags independently so quick checks never recurse into CLI integration.
+(def- test-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--out") (list "--quick") (map))))
+    (if (null opts) (usage 2)
+      (let ((out (get-or opts "--out" "")) (quick (has opts "--quick")))
+        (if (equal out "") (sh/with-temp-dir "mobile-test" (lambda ((dir str)) (test-suite dir quick)))
+          (test-suite out quick))))))
+
+;; Validate target and output before reading the input program.
+(def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--target" "--out")
+                       (list "--release" "--aot-only" "--direct-arm64" "--a11y-strict") (map))))
+    (if (null opts) (usage 2)
+      (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
+        (if (and (not (equal out ""))
+                 (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk" "wasm" "all")))
+          (if (and (has opts "--aot-only") (member target (list "ambc" "android-apk")))
+            (fail (cat "build: --aot-only is not supported for --target " target))
+            (build-app path target out (has opts "--release") (has opts "--aot-only")
+                       (has opts "--direct-arm64") (has opts "--a11y-strict")))
+          (usage 2))))))
+
+;; Listen on an explicit local port, or let the kernel reserve one without a race.
+(def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--port" "--ws-port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
+    (if (null opts) (usage 2)
+      (let ((p (s/parse-int-strict (get-or opts "--port" "0")))
+            (wp (s/parse-int-strict (get-or opts "--ws-port" "0"))))
+        (if (and (numberp p) (>= p 0) (<= p 65535)
+                 (numberp wp) (>= wp 0) (<= wp 65535)
+                 (not (and (has opts "--host-bin") (has opts "--key"))))
+          (dev path opts p) (usage 2))))))
+
+;; Resolve a lexical variable binding in env with a depth cap to avoid cycles.
+(def- resolve-env ((env (map str fe/MirExpr)) (e fe/MirExpr) (depth i64)) -> fe/MirExpr
+  (if (<= depth 0)
+    e
+    (match e
+      ((fe/MEVar nm)
+       (if (has env nm) (resolve-env env (get env nm) (- depth 1)) e))
+      (_ e))))
+
+;; True iff prop value expression is a nonblank string (or a dynamic non-constant expression).
+(def- label-val-nonempty? ((env (map str fe/MirExpr)) (v fe/MirExpr)) -> bool
+  (match (resolve-env env v 8)
+    ((fe/MEStr sv) (> (len (s/trim sv)) 0))
+    ((fe/MENil) nil)
+    (_ t)))
+
+;; True iff props expression (vec or cons-list of make-prop pairs) contains a nonblank label
+;; matching AM_PROP_A11Y_LABEL (103), or AM_PROP_TEXT (100) when allow-text is true.
+(def- prop-has-nonempty-label? ((env (map str fe/MirExpr)) (e fe/MirExpr) (allow-text bool)) -> bool
+  (match (resolve-env env e 8)
+    ((fe/MEPrim op args)
+     (cond
+       ((and (equal op "cons") (= (len args) 2))
+        (match (resolve-env env (car args) 8)
+          ((fe/MEInt pid)
+           (if (or (= pid 103) (and allow-text (= pid 100)))
+             (label-val-nonempty? env (cadr args))
+             nil))
+          (_ (or (prop-has-nonempty-label? env (car args) allow-text)
+                 (prop-has-nonempty-label? env (cadr args) allow-text)))))
+       ((equal op "vec") (props-have-label-list? env args allow-text))
+       (t nil)))
+    (_ nil)))
+
+;; Walk a list of prop expressions for a nonblank accessible label.
+(def- props-have-label-list? ((env (map str fe/MirExpr)) (xs (list fe/MirExpr)) (allow-text bool)) -> bool
+  (cond
+    ((null xs) nil)
+    ((prop-has-nonempty-label? env (car xs) allow-text) t)
+    (t (props-have-label-list? env (cdr xs) allow-text))))
+
+;; True iff binds expression (vec or cons-list of make-bind pairs) registers AM_EV_TAP (2).
+(def- binds-have-tap? ((env (map str fe/MirExpr)) (e fe/MirExpr)) -> bool
+  (match (resolve-env env e 8)
+    ((fe/MEPrim op args)
+     (cond
+       ((and (equal op "cons") (= (len args) 2))
+        (match (resolve-env env (car args) 8)
+          ((fe/MEInt ek) (= ek 2))
+          (_ (or (binds-have-tap? env (car args)) (binds-have-tap? env (cadr args))))))
+       ((equal op "vec") (binds-have-tap-list? env args))
+       (t nil)))
+    (_ nil)))
+
+;; Walk a list of bind expressions for AM_EV_TAP (2).
+(def- binds-have-tap-list? ((env (map str fe/MirExpr)) (xs (list fe/MirExpr))) -> bool
+  (cond
+    ((null xs) nil)
+    ((binds-have-tap? env (car xs)) t)
+    (t (binds-have-tap-list? env (cdr xs)))))
+
+;; Return static explicit height in q4 if make-style (direct or let-bound) supplies an integer constant, else -1.
+(def- style-static-height-q4 ((env (map str fe/MirExpr)) (e fe/MirExpr)) -> i64
+  (match (resolve-env env e 8)
+    ((fe/MEPrim op args)
+     (if (and (equal op "vec") (>= (len args) 2))
+       (match (resolve-env env (cadr args) 8) ((fe/MEInt h) h) (_ -1))
+       -1))
+    (_ -1)))
+
+;; Check one MEMkVNode for missing accessible labels and undersized (< 44 pt / 704 q4) tap targets.
+(def- lint-vnode ((fn-nm str) (env (map str fe/MirExpr)) (kind i64) (props fe/MirExpr) (binds fe/MirExpr)
+                  (style fe/MirExpr) (acc (list str))) -> (list str)
+  (let* ((interactive (or (= kind 5) (= kind 6) (= kind 10)))
+         (tap-img (and (= kind 7) (binds-have-tap? env binds)))
+         (h-q4 (style-static-height-q4 env style))
+         (a1 (cond
+               ((and interactive (not (prop-has-nonempty-label? env props t)))
+                (cons (cat fn-nm ": interactive VNode kind=" (str kind) " missing non-empty text or a11y label") acc))
+               ((and tap-img (not (prop-has-nonempty-label? env props nil)))
+                (cons (cat fn-nm ": tappable image VNode kind=7 missing non-empty a11y label") acc))
+               (t acc)))
+         (a2 (if (and (or interactive tap-img) (> h-q4 0) (< h-q4 704))
+               (cons (cat fn-nm ": tap target height " (str h-q4) " q4 (< 704 q4 / 44 pt minimum)") a1)
+               a1)))
+    a2))
+
+;; Lint each expression in es under env.
+(def- lint-expr-list ((fn-nm str) (env (map str fe/MirExpr)) (es (list fe/MirExpr)) (acc (list str))) -> (list str)
+  (if (null es) acc (lint-expr-list fn-nm env (cdr es) (lint-expr fn-nm env (car es) acc))))
+
+;; Recursively snapshot lexical bindings inside composite expressions (vec/cons/vnode/struct)
+;; at bind time so later shadowed bindings never hijack captured props/styles/binds.
+(def- subst-env-list ((env (map str fe/MirExpr)) (es (list fe/MirExpr)) (depth i64)) -> (list fe/MirExpr)
+  (if (null es) nil
+    (cons (subst-env-expr env (car es) depth) (subst-env-list env (cdr es) depth))))
+
+;; Substitute lexical env bindings into e with a bounded depth cap; literals stay intact,
+;; composite prims/structs recurse, and any unanalyzed form becomes opaque so no MEVar escapes.
+(def- subst-env-expr ((env (map str fe/MirExpr)) (e fe/MirExpr) (depth i64)) -> fe/MirExpr
+  (if (<= depth 0)
+    (fe/MEPrim "dyn" nil)
+    (match e
+      ((fe/MENil) e)
+      ((fe/MEBool _) e)
+      ((fe/MEInt _) e)
+      ((fe/MEStr _) e)
+      ((fe/MEVar nm)
+       (if (has env nm) (get env nm) (fe/MEPrim "dyn" nil)))
+      ((fe/MEPrim op args)
+       (fe/MEPrim op (subst-env-list env args (- depth 1))))
+      ((fe/MEMkStruct ti ci args)
+       (fe/MEMkStruct ti ci (subst-env-list env args (- depth 1))))
+      (_ (fe/MEPrim "dyn" nil)))))
+
+;; Lint let bindings sequentially, extending env so downstream VNodes resolve let-bound styles, props, and binds.
+(def- lint-binds ((fn-nm str) (env (map str fe/MirExpr)) (bs (list fe/MirBind)) (acc (list str)))
+    -> (pair (map str fe/MirExpr) (list str))
+  (if (null bs)
+    (cons env acc)
+    (let* ((b (car bs))
+           (v (fe/mirbind-val b))
+           (acc1 (lint-expr fn-nm env v acc))
+           (rv (subst-env-expr env v 8)))
+      ;; Bind the lexically snapshotted value from the binding-site env so later shadowing cannot leak in.
+      (lint-binds fn-nm (put env (fe/mirbind-name b) rv)
+                  (cdr bs) acc1))))
+
+;; Lint case arm bodies under env.
+(def- lint-case-arms ((fn-nm str) (env (map str fe/MirExpr)) (arms (list fe/MirCaseArm)) (acc (list str))) -> (list str)
+  (if (null arms) acc (lint-case-arms fn-nm env (cdr arms) (lint-expr fn-nm env (fe/mircasearm-body (car arms)) acc))))
+
+;; Lint match arm bodies under env.
+(def- lint-match-arms ((fn-nm str) (env (map str fe/MirExpr)) (arms (list fe/MirMatchArm)) (acc (list str))) -> (list str)
+  (if (null arms)
+    acc
+    (let ((a (car arms)))
+      (lint-match-arms fn-nm env (cdr arms)
+                       (lint-expr fn-nm (unbind-vars env (fe/mirmatcharm-bind-vars a)) (fe/mirmatcharm-body a) acc)))))
+
+;; Drop pattern binders from env: a match arm's binder shadows any outer let binding of the same name.
+(def- unbind-vars ((env (map str fe/MirExpr)) (vs (list str))) -> (map str fe/MirExpr)
+  (if (null vs) env (unbind-vars (del env (car vs)) (cdr vs))))
+
+;; Recursively inspect MIR expressions for A11y findings while tracking lexical let bindings.
+(def- lint-expr ((fn-nm str) (env (map str fe/MirExpr)) (e fe/MirExpr) (acc (list str))) -> (list str)
+  (match e
+    ((fe/MEMkVNode kind key props binds children style extra)
+     (let ((a0 (lint-vnode fn-nm env kind props binds style acc)))
+       (lint-expr-list fn-nm env (list key props binds children style extra) a0)))
+    ((fe/MELet bs body)
+     (let ((pr (lint-binds fn-nm env bs acc)))
+       (lint-expr fn-nm (car pr) body (cdr pr))))
+    ((fe/MEIf c t1 e1) (lint-expr-list fn-nm env (list c t1 e1) acc))
+    ((fe/MECase sc arms def-e)
+     (lint-expr fn-nm env def-e (lint-case-arms fn-nm env arms (lint-expr fn-nm env sc acc))))
+    ((fe/MEMatch sc arms) (lint-match-arms fn-nm env arms (lint-expr fn-nm env sc acc)))
+    ((fe/MEAnd es) (lint-expr-list fn-nm env es acc))
+    ((fe/MEOr es) (lint-expr-list fn-nm env es acc))
+    ((fe/MENot a) (lint-expr fn-nm env a acc))
+    ((fe/MEProgn es) (lint-expr-list fn-nm env es acc))
+    ((fe/MEBinOp _ l r) (lint-expr-list fn-nm env (list l r) acc))
+    ((fe/MEStrOp _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEPrim _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEMkStruct _ _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEStructGet obj _ _) (lint-expr fn-nm env obj acc))
+    ((fe/MEStructPred obj _ _) (lint-expr fn-nm env obj acc))
+    ((fe/MECall _ _ args _ _) (lint-expr-list fn-nm env args acc))
+    (_ acc)))
+
+;; Lint all functions in a compiled MirMod.
+(def- lint-fns ((fns (list fe/MirFn)) (acc (list str))) -> (list str)
+  (if (null fns)
+    (reverse acc)
+    (let ((f (car fns)))
+      (lint-fns (cdr fns) (lint-expr (fe/mirfn-name f) (map) (fe/mirfn-body f) acc)))))
+
+;; Print each A11y finding line.
+(def- print-findings ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat "  [A11Y] " (car xs))) (print-findings (cdr xs)))))
+
+;; Parse a11y-lint arguments accepting `--strict` in either position and rejecting duplicate/unknown flags.
+(def- parse-a11y-args ((args (list str)) (strict bool) (path str)) -> (? (pair bool str))
+  (if (null args)
+    (if (equal path "") nil (cons strict path))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--strict")
+         (if strict nil (parse-a11y-args (cdr args) t path)))
+        ((s/starts-with a "--") nil)
+        ((equal path "") (parse-a11y-args (cdr args) strict a))
+        (t nil)))))
+
+;; Run the static A11y linter on APP.aln (validating file readability before compiling).
+(def- a11y-lint-command ((args (list str))) -> i64 (!io !fs-ro !try)
+  (let ((parsed (parse-a11y-args args nil "")))
+    (if (null parsed)
+      (usage 2)
+      (let ((strict (car parsed))
+            (path (cdr parsed)))
+        (if (not (sh/file-p path))
+          (fail (cat "a11y-lint: not a regular file: " path))
+          (let ((rd (xa-try (lambda () (read-file path)))))
+            (if (not (eq (at rd 0) 'ok))
+              (fail (cat "a11y-lint: cannot read file: " path))
+              (let ((r (fe/fe-compile (at rd 1))))
+                (if (fe/fe-err? r)
+                  (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r)))
+                  (let ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r)) nil)))
+                    (if (null findings)
+                      (progn (print (cat "[PASS] a11y-lint " path ": 0 accessibility issues")) 0)
+                      (progn
+                        (print (cat "[A11Y-LINT] " path ": " (str (len findings)) " finding(s):"))
+                        (print-findings findings)
+                        (if strict 1 0)))))))))))))
+
+;; Wave 17C: Probe local AlienTouch toolchain & repository health in one command.
+(def- doctor-probe ((label str) (found (? str)) (required bool)) -> i64 !io
+  (cond
+    ((not (null found)) (progn (print (cat "  [OK]   " label ": " found)) 0))
+    (required
+     (progn (print (cat "  [FAIL] " label ": missing (required)")) 1))
+    (t (progn (print (cat "  [WARN] " label ": not on PATH (optional)")) 0))))
+
+(def- doctor-file ((label str) (path str)) -> i64 (!io !fs-ro)
+  (if (sh/file-p path)
+    (progn (print (cat "  [OK]   " label ": " path)) 0)
+    (progn (print (cat "  [FAIL] " label ": missing " path)) 1)))
+
+(def- doctor-command () -> i64 (!io !fs-ro !exec)
+  (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+         (wclang (let ((e (sh/getenv "ALIEN_WASM_CLANG"))) (if (null e) (sh/which "clang") e)))
+         (nm (nm-tool t))
+         (javac (sh/which "javac"))
+         (node (sh/which "node"))
+         (lean (sh/which "lean"))
+         (_ (print "AlienTouch Doctor:"))
+         (e1 (doctor-probe "host C compiler" cc t))
+         (e2 (doctor-probe "wasm32 clang" wclang nil))
+         (e3 (doctor-probe "llvm-nm / nm" nm nil))
+         (e4 (doctor-probe "javac (Android JVM)" javac nil))
+         (e5 (doctor-probe "node (Web E2E)" node nil))
+         (e6 (doctor-probe "lean (Lean 4 proofs)" lean nil))
+         (e7 (doctor-file "core runtime" "ext/touch/core/am_runtime.c"))
+         (e8 (doctor-file "Lean 4 theorems" "lib/touch/verify_touch_theorems.lean"))
+         (e9 (doctor-file "Wasm32 builder" "ext/touch/web/build_wasm.aln"))
+         (errs (+ e1 e7 e8 e9)))
+    (if (= errs 0)
+      (progn (print "[PASS] doctor: AlienTouch workspace and required toolchain healthy") 0)
+      (fail (cat "doctor: " (str errs) " required check(s) failed")))))
+
+;; Wave 17C: Multi-backend compile-time, binary-size & a11y scorecard for any Touch app.
+(def- bench-command ((args (list str))) -> i64 (!io !fs-ro !try)
+  (if (not (= (len args) 1))
+    (usage 2)
+    (let* ((path (car args))
+           (src (read-file path))
+           (t0 (sys-time-ns))
+           (r-fe (fe/fe-compile src))
+           (t1 (sys-time-ns)))
+      (if (fe/fe-err? r-fe)
+        (fail (cat "bench: frontend failed: " (fe/fe-err-msg r-fe)))
+        (let* ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r-fe)) nil))
+               (t2 (sys-time-ns))
+               (r-bc (bc/bc-compile-src src))
+               (t3 (sys-time-ns))
+               (r-c11 (aot/aot-compile-src src "am_bench"))
+               (t4 (sys-time-ns))
+               (r-ios (arm64/aot-arm64-compile-src src "am_bench" (arm64/TgtIosArm64) (arm64/AM-ARM64-PROFILE-WAVE3-V1)))
+               (t5 (sys-time-ns))
+               (r-and (arm64/aot-arm64-compile-src src "am_bench" (arm64/TgtAndroidArm64) (arm64/AM-ARM64-PROFILE-WAVE3-V1)))
+               (t6 (sys-time-ns))
+               (r-wasm (wasm32/aot-wasm32-compile-src src))
+               (t7 (sys-time-ns)))
+          (match r-bc
+            ((bc/BcErr c m) (fail (cat "bench: AMBC (" (str c) "): " m)))
+            ((bc/BcOk bc-b)
+             (match r-c11
+               ((aot/AotErr c m) (fail (cat "bench: C11 (" (str c) "): " m)))
+               ((aot/AotOk c11-s)
+                (if (or (arm64/aot-arm64-err? r-ios) (arm64/aot-arm64-err? r-and))
+                  (fail "bench: Direct ARM64 AOT compile failed")
+                  (match r-wasm
+                    ((wasm32/WasmAotErr c m) (fail (cat "bench: Wasm32 (" (str c) "): " m)))
+                    ((wasm32/WasmAotOk wasm-b)
+                     (progn
+                       (print (cat "[BENCH] app=" path " a11y_issues=" (str (len findings))))
+                       (print (cat "  frontend : " (str (/ (- t1 t0) 1000)) " us"))
+                       (print (cat "  ambc     : " (str (len bc-b)) " B (" (str (/ (- t3 t2) 1000)) " us)"))
+                       (print (cat "  aot-c11  : " (str (len c11-s)) " B (" (str (/ (- t4 t3) 1000)) " us)"))
+                       (print (cat "  ios-a64  : " (str (len (arm64/aot-arm64-ok-bytes r-ios))) " B (" (str (/ (- t5 t4) 1000)) " us)"))
+                       (print (cat "  and-a64  : " (str (len (arm64/aot-arm64-ok-bytes r-and))) " B (" (str (/ (- t6 t5) 1000)) " us)"))
+                       (print (cat "  wasm32   : " (str (len wasm-b)) " B (" (str (/ (- t7 t6) 1000)) " us)"))
+                       (print (cat "[PASS] bench " path ": 4/4 backends compiled"))
+                       0)))))))))))))
+
+;; Wave 17C: Deterministic TSV gesture-tape replay driver (closes DevTools -> CI regression loop).
+(def- replay-harness-c () -> str
+  (cat "#include <errno.h>\n#include <limits.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
+       "#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
+       "static uint64_t fnv1a(const uint8_t *p, size_t n){\n"
+       "  uint64_t h=14695981039346656037ULL;\n"
+       "  for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ULL;} return h;\n}\n"
+       "static void skip_ws(const char **pp){while(**pp==' '||**pp=='\\t')(*pp)++;}\n"
+       "static int at_eol(const char *p){return *p=='\\0'||*p=='\\n'||*p=='\\r';}\n"
+       "static int sep_or_eol(char c){return c==' '||c=='\\t'||c=='\\0'||c=='\\n'||c=='\\r';}\n"
+       "static int parse_u32(const char **pp,uint32_t *out){\n"
+       "  skip_ws(pp); const char *p=*pp; if(*p<'0'||*p>'9') return 0;\n"
+       "  errno=0; char *e=NULL; unsigned long long v=strtoull(p,&e,10);\n"
+       "  if(errno!=0||e==p||v>UINT32_MAX||!sep_or_eol(*e)) return 0;\n"
+       "  *out=(uint32_t)v; *pp=e; return 1;\n}\n"
+       "static int parse_i64(const char **pp,int64_t *out){\n"
+       "  skip_ws(pp); const char *p=*pp; const char *d=p; if(*d=='-'||*d=='+') d++;\n"
+       "  if(*d<'0'||*d>'9') return 0;\n"
+       "  errno=0; char *e=NULL; long long v=strtoll(p,&e,10);\n"
+       "  if(errno!=0||e==p||!sep_or_eol(*e)) return 0;\n"
+       "  *out=(int64_t)v; *pp=e; return 1;\n}\n"
+       "static int parse_i32(const char **pp,int32_t *out){\n"
+       "  int64_t v=0; if(!parse_i64(pp,&v)||v<INT32_MIN||v>INT32_MAX) return 0;\n"
+       "  *out=(int32_t)v; return 1;\n}\n"
+       "static int kind_id(const char *s){\n"
+       "  if(!strcmp(s,\"TAP\")) return AM_EV_TAP;\n"
+       "  if(!strcmp(s,\"SCROLL\")) return AM_EV_SCROLL;\n"
+       "  if(!strcmp(s,\"PINCH\")) return AM_EV_PINCH;\n"
+       "  if(!strcmp(s,\"PAN\")) return AM_EV_PAN;\n"
+       "  if(!strcmp(s,\"SWIPE\")) return AM_EV_SWIPE;\n"
+       "  if(!strcmp(s,\"DOUBLE_TAP\")) return AM_EV_DOUBLE_TAP;\n"
+       "  if(!strcmp(s,\"REFRESH\")) return AM_EV_REFRESH;\n"
+       "  if(!strcmp(s,\"TOGGLE\")) return AM_EV_TOGGLE;\n"
+       "  if(!strcmp(s,\"TEXT_CHANGE\")) return AM_EV_TEXT_CHANGE;\n"
+       "  if(!strcmp(s,\"NAV_POP\")) return AM_EV_NAV_POP;\n"
+       "  return -1;\n}\n"
+       "static int step_ev(AmApp *app,const AmEvRec *r,AmPatchEnvelope *pe,AmMeasureEnvelope *me){\n"
+       "  uint8_t eb[1024]; int hl=am_amev_write_header(eb,sizeof(eb),0,am_app_committed_view_epoch(app),am_app_committed_frame_seq(app),1);\n"
+       "  if(hl<0||(size_t)hl>sizeof(eb)) return -1;\n"
+       "  int rl=am_amev_write_record(eb+hl,sizeof(eb)-(size_t)hl,r);\n"
+       "  if(rl<0) return -1;\n"
+       "  int rc=am_app_step(app,eb,(size_t)(hl+rl),pe,me);\n"
+       "  while(rc==AM_STATUS_MEASURE_PENDING){\n"
+       "    uint8_t mb[16384]; const uint8_t *q=me->ammq_bytes;\n"
+       "    if(!q||me->ammq_len<24U) return -1;\n"
+       "    uint32_t n=(uint32_t)q[20]|((uint32_t)q[21]<<8)|((uint32_t)q[22]<<16)|((uint32_t)q[23]<<24);\n"
+       "    int ml=am_ammr_write_header(mb,sizeof(mb),me->round,me->pending_token,me->measure_env_gen,n);\n"
+       "    if(ml<0) return -1;\n"
+       "    uint32_t off=(uint32_t)ml; q+=24;\n"
+       "    for(uint32_t i=0;i<n;++i){\n"
+       "      if((size_t)(q-me->ammq_bytes)+20U>me->ammq_len||off+12U>sizeof(mb)) return -1;\n"
+       "      uint32_t id=(uint32_t)q[0]|((uint32_t)q[1]<<8)|((uint32_t)q[2]<<16)|((uint32_t)q[3]<<24);\n"
+       "      uint16_t sl=(uint16_t)q[18]|((uint16_t)q[19]<<8);\n"
+       "      if((size_t)(q-me->ammq_bytes)+20U+(size_t)sl>me->ammq_len) return -1;\n"
+       "      q+=20U+(size_t)sl;\n"
+       "      uint32_t w=(uint32_t)sl*112U+64U, h=288U;\n"
+       "      memcpy(mb+off,&id,4); off+=4; memcpy(mb+off,&w,4); off+=4; memcpy(mb+off,&h,4); off+=4;\n"
+       "    }\n"
+       "    rc=am_app_provide_measures(app,me->pending_token,mb,off,pe,me);\n"
+       "  }\n  return rc;\n}\n"
+       "int main(int argc,char **argv){\n"
+       "  if(argc<3) return 2;\n"
+       "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
+       "  fseek(f,0,SEEK_END); long bl=ftell(f); fseek(f,0,SEEK_SET);\n"
+       "  if(bl<=0||bl>(4<<20)){fclose(f);return 3;}\n"
+       "  uint8_t *bc=(uint8_t*)malloc((size_t)bl); if(!bc||fread(bc,1,(size_t)bl,f)!=(size_t)bl){fclose(f);free(bc);return 3;}\n"
+       "  fclose(f);\n"
+       "  AmSlabConfig cfg=AM_SLAB_FEED; size_t sz=am_app_required_bytes_for(&cfg);\n"
+       "  void *mem=calloc(1,sz+16); uintptr_t al=((uintptr_t)mem+15U)&~(uintptr_t)15U;\n"
+       "  AmApp *app=am_app_init_with_config_profile(AM_PROFILE_UI_V1,0xFFFFU,(void*)al,sz,&cfg);\n"
+       "  if(!app||am_app_load_bytecode(app,bc,(size_t)bl)!=AM_OK){free(bc);free(mem);return 4;}\n"
+       "  AmEvRec vp; memset(&vp,0,sizeof(vp)); vp.kind=AM_EV_VIEWPORT; vp.arg0=48; vp.arg1=390*16; vp.arg2=844*16; vp.aux_seq=1;\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me;\n"
+       "  int rc=step_ev(app,&vp,&pe,&me);\n"
+       "  if(rc!=AM_STATUS_PATCH_PENDING){fprintf(stderr,\"boot err %d\\n\",rc);free(bc);free(mem);return 5;}\n"
+       "  uint64_t sig=fnv1a(pe.patch_bytes,pe.patch_len); uint32_t plen=pe.patch_len;\n"
+       "  am_app_commit(app,pe.pending_token);\n"
+       "  FILE *tf=fopen(argv[2],\"r\"); if(!tf){free(bc);free(mem);return 6;}\n"
+       "  char line[512]; int turns=0, lineno=0;\n"
+       "  while(fgets(line,sizeof(line),tf)){\n"
+       "    lineno++;\n"
+       "    if(!strchr(line,'\\n')&&!feof(tf)){fprintf(stderr,\"line %d too long\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    const char *p=line; skip_ws(&p);\n"
+       "    if(*p=='#'||at_eol(p)) continue;\n"
+       "    char ks[32]={0}, tx[512]={0}; size_t kl=0;\n"
+       "    while(!sep_or_eol(*p)&&kl+1<sizeof(ks)) ks[kl++]=*p++;\n"
+       "    if(kl==0||!sep_or_eol(*p)){fprintf(stderr,\"malformed kind at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    uint32_t tid=1,hid=0; int64_t a0=0; int32_t a1=0,a2=0; int has_tx=0;\n"
+       "    if(!parse_u32(&p,&tid)||!parse_u32(&p,&hid)){fprintf(stderr,\"malformed tape line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    skip_ws(&p);\n"
+       "    if(!at_eol(p)){\n"
+       "      if(!parse_i64(&p,&a0)){fprintf(stderr,\"malformed a0 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "      skip_ws(&p);\n"
+       "      if(!at_eol(p)){\n"
+       "        if(!parse_i32(&p,&a1)){fprintf(stderr,\"malformed a1 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "        skip_ws(&p);\n"
+       "        if(!at_eol(p)){\n"
+       "          if(!parse_i32(&p,&a2)){fprintf(stderr,\"malformed a2 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "          skip_ws(&p);\n"
+       "          if(!at_eol(p)){size_t tl=0; while(!at_eol(p)&&tl+1<sizeof(tx)) tx[tl++]=*p++; has_tx=tl>0;}\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "    int k=kind_id(ks); if(k<0){fprintf(stderr,\"bad kind %s at line %d\\n\",ks,lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
+       "    AmEvRec ev; memset(&ev,0,sizeof(ev)); ev.kind=(uint8_t)k; ev.target_node_id=tid; ev.handler_id=hid;\n"
+       "    ev.arg0=a0; ev.arg1=a1; ev.arg2=a2; ev.arg3_u=am_app_committed_view_epoch(app); ev.arg3=(int32_t)ev.arg3_u;\n"
+       "    if(has_tx){ev.str=(const uint8_t*)tx; ev.str_len=(uint16_t)strlen(tx);}\n"
+       "    rc=step_ev(app,&ev,&pe,&me);\n"
+       "    if(rc<0){fprintf(stderr,\"turn %d err %d\\n\",turns,rc);fclose(tf);free(bc);free(mem);return 8;}\n"
+       "    if(rc==AM_STATUS_PATCH_PENDING){sig=fnv1a(pe.patch_bytes,pe.patch_len);plen=pe.patch_len;am_app_commit(app,pe.pending_token);}\n"
+       "    turns++;\n  }\n"
+       "  if(ferror(tf)){fprintf(stderr,\"tape read error\\n\");fclose(tf);free(bc);free(mem);return 6;}\n"
+       "  fclose(tf);\n"
+       "  char hex[32]; snprintf(hex,sizeof(hex),\"%016llx\",(unsigned long long)sig);\n"
+       "  if(argc>=4&&argv[3][0]&&strcmp(hex,argv[3])!=0){\n"
+       "    fprintf(stderr,\"[FAIL] replay digest mismatch: got=%s want=%s\\n\",hex,argv[3]);\n"
+       "    free(bc);free(mem);return 9;\n  }\n"
+       "  printf(\"[PASS] replay %d turn(s), final_patch=%u B, sig=%s\\n\",turns,plen,hex);\n"
+       "  free(bc);free(mem);return 0;\n}\n"))
+
+(def- replay-core-srcs () -> (list str)
+  (append (core) (list "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_anim.c"
+                       "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_primitives.c")))
+
+(def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((not (sh/file-p app-path)) (fail (cat "replay: app not found: " app-path)))
+    ((not (sh/file-p tape-path)) (fail (cat "replay: tape not found: " tape-path)))
+    (t
+     (let* ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+            (ambc (emit-bc (read-file app-path))))
+       (cond
+         ((null cc) (fail "replay: no host C compiler found"))
+         ((null ambc) 1)
+         (t
+          (let ((bc-file (cat dir "/replay.ambc"))
+                (c-file (cat dir "/replay_main.c"))
+                (bin-file (cat dir "/replay_bin")))
+            (write-file bc-file ambc)
+            (write-file c-file (replay-harness-c))
+            (cond
+              ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
+                                 (replay-core-srcs) (list "-o" bin-file))))
+               (fail "replay: harness build failed"))
+              ((run (if (equal expect "") (list bin-file bc-file tape-path)
+                      (list bin-file bc-file tape-path expect)))
+               0)
+              (t (fail (cat "replay: failed for " app-path)))))))))))
+
+(def- replay-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (< (len args) 2)
+    (usage 2)
+    (let* ((app-path (car args))
+           (tape-path (cadr args))
+           (opts (options (cddr args) (list "--expect-sig") nil (map))))
+      (if (null opts)
+        (usage 2)
+        (let ((exp (let ((v (get opts "--expect-sig"))) (if (null v) "" v))))
+          (sh/with-temp-dir "touch-replay"
+            (lambda ((dir str)) (replay-run app-path tape-path exp dir))))))))
+
+;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal args (list "--help"))) (usage 0))
+      ((equal (car args) "doctor") (doctor-command))
+      ((equal (car args) "test") (test-command (cdr args)))
+      ((null (cdr args)) (usage 2))
+      ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
+      ((equal (car args) "build") (build-command (cadr args) (cddr args)))
+      ((equal (car args) "bench") (bench-command (cdr args)))
+      ((equal (car args) "replay") (replay-command (cdr args)))
+      ((equal (car args) "symbolicate") (symbolicate-command (cdr args)))
+      ((equal (car args) "a11y-lint") (a11y-lint-command (cdr args)))
+      (t (usage 2)))))

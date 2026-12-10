@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R59 (Neon R58 HIGH-2): a generic type parameter that shares a refined alias's spelling names the parameter,
+;; never the alias. The hygiene check expanded `E`'s `even-p` predicate onto every `E`-typed binder of `(id E)`,
+;; `(Box E)` and `(Opt E)` (rejecting a parameter or field named `even-p` in all 7 tiers), the lambda pass guarded
+;; `(lambda ((y E)) ...)` inside `(id2 E)` with `even-p` (a type error in every build), a trait's own parameter `a`
+;; got alias `A`'s predicate (breaking the trait), and the generic aliases `(type (W E) E)` and `(type (G a) Pos)`
+;; read `(W i64)` as `E` and `-> (G i64)` as an `(Alias pred)` return.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type E (i64 p (even-p p)))
+(def (id E) ((x E) (even-p i64)) -> E x)
+(def (id2 E) ((x E)) -> E (funcall (lambda ((y E)) -> E y) x))
+(def (id3 E) ((x E)) -> (E (not (null result))) x)
+(struct (Box E) (even-p i64) (val E))
+(data (Opt E) (Som (even-p i64) (val E)) Non)
+(type (W E) E)
+(def wf ((x (W i64)) (even-p i64)) -> i64 x)
+(type Pos (i64 q (> q 0)))
+(type (G a) Pos)
+(def gf ((x i64)) -> (G i64) x)
+(type A (i64 r (> r 100)))
+(trait (C a)
+  (mk ((x a)) -> i64)
+  (def twice ((x a)) -> i64 (funcall (lambda ((y a)) -> i64 (* 2 (mk y))) x)))
+(impl (C i64) (def mk ((x i64)) -> i64 x))
+(def main () -> (list i64)
+  (list (id 3 99) (id2 3) (id3 5) (len (box-val (make-box 1 "hello"))) (match (Som 1 "abcd") ((Som a v) (len v)) (Non 0))
+    (wf 3 99) (gf 5) (twice 5)))

@@ -1,0 +1,545 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_tls_host_test.aln -- Hosted TLS 1.3 & TCP adapter test suite (Track anet-3).
+;;;
+;;; Verifies lib/os_net_tls_host.aln and lib/os_net_entropy_host.aln:
+;;;   1. Appendix A.3.4 golden AOSN1-PK-V1 Ed25519 key pin and Appendix A.3.5 empty AOSCA1 digest.
+;;;   2. Non-empty AOSCA1 canonical order-independence, inline PEM preparation, and tampered/malformed rejection.
+;;;   3. K15 key consistency and TlsSessionFacts across all 3 authenticated modes (1, 2, 3):
+;;;      all 6 key kinds, "none"/unknown rejection, CN-only cert rejected (san-ok=0), SAN DNS & IP match/mismatch,
+;;;      unparseable DER and tampered fast-key mismatch forcing key-ok=chain-ok=pin-ok=san-ok=0.
+;;;   4. Option map builder, SNI selection (mode-3 IP literal -> ""), K4 IPv4-only enforcement, and entropy draws.
+;;;   5. Live loopback TLS 1.3 handshake when running under ACR reactor (or explicit [SKIP] in stock script mode).
+
+(import result :as res)
+(import acr_tls :as tls)
+(import acr_tls_asn1 :as asn1)
+(import acr_net :as net)
+(import crypto_hash :as ch)
+(import os_net_entropy_host :as ent)
+(import os_net_tls_host :as th)
+
+;; Print [FAIL] on assertion failure and propagate boolean status.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_tls_host: " msg)) nil)))
+
+;; Convert one ASCII hex digit byte to 0..15, or -1 if invalid.
+(def- hex-nibble ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Decode an even-length hex string into raw bytes.
+(def- hex-decode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((hi (hex-nibble (byte s i)))
+           (lo (hex-nibble (byte s (fx+ i 1))))
+           ((sb1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl hi 4) lo))))
+      (hex-decode-loop s (fx+ i 2) n sb1))))
+
+;; Decode a lowercase/uppercase hex literal into raw binary bytes.
+(def- from-hex ((s str)) -> str
+  (hex-decode-loop s 0 (len s) (strbuf-new (fx/ (len s) 2))))
+
+;; Encode raw bytes into lowercase hex for golden-vector comparisons.
+(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+           ((sb1 !strbuf) (strbuf-push-byte! sb c1))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 c2)))
+      (to-hex-loop s (fx+ i 1) n sb2))))
+
+;; Encode raw bytes as lowercase hexadecimal.
+(def- to-hex ((s str)) -> str
+  (to-hex-loop s 0 (len s) (strbuf-new (fx* 2 (len s)))))
+
+;; Build a DER TLV with definite length (< 65536 B) for test certificate construction.
+(def- der-tlv ((tag i64) (body str)) -> str
+  (let ((n (len body)))
+    (cond
+      ((fx< n 128) (cat (bytes-byte tag) (bytes-byte n) body))
+      ((fx< n 256) (cat (bytes-byte tag) (bytes-byte 129) (bytes-byte n) body))
+      (t (cat (bytes-byte tag) (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) body)))))
+
+;; Wrap DER bytes in a BIT STRING with 0 unused bits.
+(def- der-bitstring ((body str)) -> str
+  (der-tlv 3 (cat (bytes-byte 0) body)))
+
+;; Build a self-signed Ed25519 X.509v3 certificate with explicit dNSName and IPv4 SAN entries.
+(def- make-san-ed25519-cert ((dns-name str) (ipv4-raw str)) -> (pair str str) (!fs-ro !try)
+  (let* ((seed (match (ent/os-net-entropy-host-tls-seed) ((res/Ok s) s) ((res/Err _) (from-hex "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))))
+         (base-cert (tls/acr-tls-self-signed-cert))
+         (pub-opt (asn1/x509-cert-pubkey (car base-cert)))
+         (priv (cdr base-cert))
+         (pub (if (null pub-opt) (from-hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") pub-opt))
+         (ed-oid (der-tlv 6 (from-hex "2b6570")))
+         (version (der-tlv 160 (der-tlv 2 (bytes-byte 2))))
+         (serial (der-tlv 2 (bytes-byte 7)))
+         (sig-alg (der-tlv 48 ed-oid))
+         (cn-oid (der-tlv 6 (from-hex "550403")))
+         (issuer (der-tlv 48 (der-tlv 49 (der-tlv 48 (cat cn-oid (der-tlv 12 "wrong-cn.invalid"))))))
+         (validity (der-tlv 48 (cat (der-tlv 23 "240101000000Z") (der-tlv 23 "340101000000Z"))))
+         (spki (der-tlv 48 (cat sig-alg (der-bitstring pub))))
+         (san-oid (der-tlv 6 (from-hex "551d11")))
+         (san-val (der-tlv 48 (cat (der-tlv 130 dns-name) (der-tlv 135 ipv4-raw))))
+         (san-ext (der-tlv 48 (cat san-oid (der-tlv 4 san-val))))
+         (exts (der-tlv 163 (der-tlv 48 san-ext)))
+         (tbs (der-tlv 48 (cat version serial sig-alg issuer validity issuer spki exts)))
+         (sig (tls/ed25519-sign priv tbs))
+         (cert (der-tlv 48 (cat tbs sig-alg (der-bitstring sig)))))
+    (cons cert priv)))
+
+;; Build a synthetic X.509v3 DER certificate with an arbitrary SPKI and explicit dNSName/IPv4 SAN.
+(def- make-san-cert-with-spki ((spki str) (dns-name str) (ipv4-raw str)) -> str
+  (let* ((ed-oid (der-tlv 6 (from-hex "2b6570")))
+         (version (der-tlv 160 (der-tlv 2 (bytes-byte 2))))
+         (serial (der-tlv 2 (bytes-byte 9)))
+         (sig-alg (der-tlv 48 ed-oid))
+         (cn-oid (der-tlv 6 (from-hex "550403")))
+         (issuer (der-tlv 48 (der-tlv 49 (der-tlv 48 (cat cn-oid (der-tlv 12 "k15-test"))))))
+         (validity (der-tlv 48 (cat (der-tlv 23 "240101000000Z") (der-tlv 23 "340101000000Z"))))
+         (san-oid (der-tlv 6 (from-hex "551d11")))
+         (san-val (der-tlv 48 (cat (der-tlv 130 dns-name) (der-tlv 135 ipv4-raw))))
+         (san-ext (der-tlv 48 (cat san-oid (der-tlv 4 san-val))))
+         (exts (der-tlv 163 (der-tlv 48 san-ext)))
+         (tbs (der-tlv 48 (cat version serial sig-alg issuer validity issuer spki exts)))
+         (sig (from-hex "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
+    (der-tlv 48 (cat tbs sig-alg (der-bitstring sig)))))
+
+;; Append byte b n times into a strbuf for deterministic synthetic SPKI key fixtures.
+(def- repeat-byte-loop ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+;; Repeat byte b n times into a raw string for deterministic synthetic SPKI key fixtures.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-loop b 0 n (strbuf-new n)))
+
+;; Verify one non-Ed25519 key-kind certificate through verify-peer-der (modes 1, 2, 3) and K15 mismatch.
+(def- check-k15-kind-cert ((label str) (want-kind sym) (cert-der str) (passed bool)) -> bool !io
+  (let* ((ok passed)
+         (parsed (asn1/x509-parse-list (list cert-der) nil))
+         (leaf (if (not (null parsed)) (car parsed) nil))
+         (pk (if (null leaf) nil (asn1/x509certificate-public-key leaf)))
+         (ok (chk (and (not (null leaf)) (not (null pk)) (eq (asn1/x509publickey-kind pk) want-kind))
+                  (cat label " cert parses with expected kind") ok))
+         (pin (if (null pk) ""
+                (match (th/os-net-tls-x509-pubkey-pin pk) ((res/Ok p) p) ((res/Err _) ""))))
+         (ok (chk (fx= (len pin) 32) (cat label " pin computed") ok))
+         (f1 (th/os-net-tls-verify-peer-der cert-der "api.alienos.example" 1 0 (list pin) "http/1.1" nil))
+         (f2 (th/os-net-tls-verify-peer-der cert-der "api.alienos.example" 2 0 (list pin) "http/1.1" nil))
+         (f3 (th/os-net-tls-verify-peer-der cert-der "127.0.0.1" 3 0 (list pin) "http/1.1" nil))
+         (ok (chk (and (fx= (th/tlssessionfacts-key-ok f1) 1) (th/os-net-tls-facts-accept-p f1 1 0)
+                       (fx= (th/tlssessionfacts-key-ok f2) 1) (fx= (th/tlssessionfacts-pin-ok f2) 1)
+                       (th/os-net-tls-facts-accept-p f2 2 0)
+                       (fx= (th/tlssessionfacts-key-ok f3) 1) (fx= (th/tlssessionfacts-pin-ok f3) 1)
+                       (th/os-net-tls-facts-accept-p f3 3 0))
+                  (cat label " accepted across modes 1, 2, 3") ok))
+         ;; Passing a non-nil Ed25519 fast-key for a non-Ed25519 cert MUST fail K15 in all 3 modes.
+         (bogus-ed (repeat-byte 65 32))
+         (ok (if (null leaf) ok
+               (let* ((ok (check-key-fail-mode
+                            (th/os-net-tls-verify-peer-parsed leaf bogus-ed "api.alienos.example" 1 0 (list pin) "http/1.1" nil)
+                            1 (cat label "-fast-mismatch") ok))
+                      (ok (check-key-fail-mode
+                            (th/os-net-tls-verify-peer-parsed leaf bogus-ed "api.alienos.example" 2 0 (list pin) "http/1.1" nil)
+                            2 (cat label "-fast-mismatch") ok))
+                      (ok (check-key-fail-mode
+                            (th/os-net-tls-verify-peer-parsed leaf bogus-ed "127.0.0.1" 3 0 (list pin) "http/1.1" nil)
+                            3 (cat label "-fast-mismatch") ok)))
+                 ok))))
+    ok))
+
+;; 4b. K15 differential tests across P-256, RSA-2048, ML-DSA-44/65/87, malformed DER, and duplicate SPKI.
+(def- test-k15-all-key-kinds () -> bool !io
+  (let* ((ok t)
+         (ip4 (from-hex "7f000001"))
+         ;; P-256 SPKI using the NIST P-256 generator point G
+         (p256-pt (from-hex "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"))
+         (p256-alg (der-tlv 48 (cat (der-tlv 6 (from-hex "2a8648ce3d0201"))
+                                    (der-tlv 6 (from-hex "2a8648ce3d030107")))))
+         (p256-spki (der-tlv 48 (cat p256-alg (der-bitstring p256-pt))))
+         (p256-cert (make-san-cert-with-spki p256-spki "api.alienos.example" ip4))
+         (ok (check-k15-kind-cert "p256" 'p256 p256-cert ok))
+         ;; RSA-2048 SPKI (256-byte modulus with high bit set, e=65537)
+         (rsa-mod (cat (bytes-byte 0) (bytes-byte 193) (repeat-byte 171 254) (bytes-byte 1)))
+         (rsa-key-seq (der-tlv 48 (cat (der-tlv 2 rsa-mod) (der-tlv 2 (from-hex "010001")))))
+         (rsa-alg (der-tlv 48 (cat (der-tlv 6 (from-hex "2a864886f70d010101")) (der-tlv 5 ""))))
+         (rsa-spki (der-tlv 48 (cat rsa-alg (der-bitstring rsa-key-seq))))
+         (rsa-cert (make-san-cert-with-spki rsa-spki "api.alienos.example" ip4))
+         (ok (check-k15-kind-cert "rsa" 'rsa rsa-cert ok))
+         ;; ML-DSA-44 / 65 / 87 SPKIs (FIPS 204 OIDs 2.16.840.1.101.3.4.3.17/18/19, absent params)
+         (m44-spki (der-tlv 48 (cat (der-tlv 48 (der-tlv 6 (from-hex "608648016503040311")))
+                                    (der-bitstring (repeat-byte 77 1312)))))
+         (m65-spki (der-tlv 48 (cat (der-tlv 48 (der-tlv 6 (from-hex "608648016503040312")))
+                                    (der-bitstring (repeat-byte 78 1952)))))
+         (m87-spki (der-tlv 48 (cat (der-tlv 48 (der-tlv 6 (from-hex "608648016503040313")))
+                                    (der-bitstring (repeat-byte 79 2592)))))
+         (ok (check-k15-kind-cert "mldsa44" 'mldsa44 (make-san-cert-with-spki m44-spki "api.alienos.example" ip4) ok))
+         (ok (check-k15-kind-cert "mldsa65" 'mldsa65 (make-san-cert-with-spki m65-spki "api.alienos.example" ip4) ok))
+         (ok (check-k15-kind-cert "mldsa87" 'mldsa87 (make-san-cert-with-spki m87-spki "api.alienos.example" ip4) ok))
+         ;; Malformed SPKI (truncated P-256 point), unknown OID, and duplicate SPKI in TBS all fail closed
+         (bad-p256-spki (der-tlv 48 (cat p256-alg (der-bitstring (from-hex "04112233")))))
+         (bad-p256-cert (make-san-cert-with-spki bad-p256-spki "api.alienos.example" ip4))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der bad-p256-cert "api.alienos.example" 1 0 nil "http/1.1" nil)
+                                  1 "truncated-p256-spki" ok))
+         (unk-oid-spki (der-tlv 48 (cat (der-tlv 48 (der-tlv 6 (from-hex "2b0601040101")))
+                                        (der-bitstring (repeat-byte 1 32)))))
+         (unk-cert (make-san-cert-with-spki unk-oid-spki "api.alienos.example" ip4))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der unk-cert "api.alienos.example" 2 0 nil "http/1.1" nil)
+                                  2 "unknown-oid-spki" ok))
+         (dup-spki-cert (make-san-cert-with-spki (cat p256-spki p256-spki) "api.alienos.example" ip4))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der dup-spki-cert "api.alienos.example" 3 0 nil "http/1.1" nil)
+                                  3 "duplicate-spki" ok))
+         ;; Truncated DER certificate
+         (trunc-cert (sub p256-cert 0 (fx/ (len p256-cert) 2)))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der trunc-cert "api.alienos.example" 1 0 nil "http/1.1" nil)
+                                  1 "truncated-der" ok)))
+    ok))
+
+;; 1. Verify Appendix A.3.4 golden key pin and Appendix A.3.5 empty AOSCA1 digest.
+(def- test-golden-vectors () -> bool !io
+  (let* ((ok t)
+         (rfc8032-pub (from-hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (want-pin "6b501b54c82345340c5b01e2178a05cf1e3b798c78b296cbf974b2b20d7fcf57")
+         (want-empty-ca "ddc372d5cc0465c7a7a5dcb2ad4fb99ad27eb7a13f88be4d93b9d497b3620960")
+         (ok (match (th/os-net-tls-pubkey-pin "ed25519" rfc8032-pub 0)
+               ((res/Ok p) (chk (equal (to-hex p) want-pin) "Appendix A.3.4 Ed25519 golden pin" ok))
+               ((res/Err e) (chk nil (cat "Appendix A.3.4 pin failed: " e) ok))))
+         (ok (match (th/os-net-tls-ca-bundle-digest nil)
+               ((res/Ok d) (chk (equal (to-hex d) want-empty-ca) "Appendix A.3.5 empty AOSCA1 digest" ok))
+               ((res/Err e) (chk nil (cat "Appendix A.3.5 digest failed: " e) ok)))))
+    ok))
+
+;; 2. Verify non-empty AOSCA1 canonical ordering, inline PEM preparation, and fail-closed rejections.
+(def- test-ca-bundle-and-pem () -> bool (!io !fs-ro)
+  (let* ((ok t)
+         (c1 (car (tls/acr-tls-self-signed-cert)))
+         (c2 (car (tls/acr-tls-self-signed-cert)))
+         (d12 (th/os-net-tls-ca-bundle-digest (list c1 c2)))
+         (d21 (th/os-net-tls-ca-bundle-digest (list c2 c1)))
+         (dig (match d12 ((res/Ok d) d) ((res/Err _) "")))
+         (ok (chk (and (res/ok-p d12) (res/ok-p d21) (equal d12 d21))
+                  "AOSCA1 order-independent across (c1,c2) and (c2,c1)" ok))
+         (ok (chk (fx= (len dig) 32) "AOSCA1 digest is 32 bytes" ok))
+         (ok (match (th/os-net-tls-prepare-ca-pem (list c1 c2) dig)
+               ((res/Ok pem-txt)
+                (let ((p1 (string-find pem-txt "-----BEGIN CERTIFICATE-----" 0)))
+                  (chk (and (fx>= p1 0)
+                            (fx>= (string-find pem-txt "-----BEGIN CERTIFICATE-----" (fx+ p1 20)) 0))
+                       "prepare-ca-pem encodes both certs as inline PEM" ok)))
+               ((res/Err e) (chk nil (cat "prepare-ca-pem failed: " e) ok))))
+         (tampered (cat (bytes-byte (fxxor (byte dig 0) 255)) (sub dig 1 32)))
+         (ok (chk (res/err-p (th/os-net-tls-prepare-ca-pem (list c1 c2) tampered))
+                  "prepare-ca-pem rejects tampered digest" ok))
+         (ok (chk (res/err-p (th/os-net-tls-prepare-ca-pem nil dig))
+                  "prepare-ca-pem rejects empty cert list" ok))
+         (bad-der "not-a-valid-der-certificate")
+         (bad-dig (match (th/os-net-tls-ca-bundle-digest (list bad-der)) ((res/Ok d) d) ((res/Err _) dig)))
+         (ok (chk (res/err-p (th/os-net-tls-prepare-ca-pem (list bad-der) bad-dig))
+                  "prepare-ca-pem rejects unparseable DER" ok)))
+    ok))
+
+;; 3. Verify AOSN1-PK-V1 key pins for all 6 allowed kinds and fail-closed rejection of invalid kinds/exponents.
+(def- test-key-pins-all-kinds () -> bool !io
+  (let* ((ok t)
+         (k32 (from-hex "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+         (p-ed (th/os-net-tls-pubkey-pin "ed25519" k32 0))
+         (p-p256 (th/os-net-tls-pubkey-pin "p256" k32 0))
+         (p-rsa (th/os-net-tls-pubkey-pin "rsa" k32 65537))
+         (p-m44 (th/os-net-tls-pubkey-pin "mldsa44" k32 0))
+         (p-m65 (th/os-net-tls-pubkey-pin "mldsa65" k32 0))
+         (p-m87 (th/os-net-tls-pubkey-pin "mldsa87" k32 0))
+         (ok (chk (and (res/ok-p p-ed) (res/ok-p p-p256) (res/ok-p p-rsa)
+                       (res/ok-p p-m44) (res/ok-p p-m65) (res/ok-p p-m87))
+                  "all 6 allowed key kinds produce valid pins" ok))
+         (ok (chk (and (not (equal p-ed p-p256)) (not (equal p-ed p-rsa))
+                       (not (equal p-m44 p-m65)) (not (equal p-m65 p-m87)))
+                  "distinct key kinds produce distinct domain-separated pins" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "none" k32 0)) "rejects kind none" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "x25519" k32 0)) "rejects unknown kind" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "ed25519" "" 0)) "rejects empty key bytes" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "ed25519" k32 65537)) "rejects nonzero exponent for ed25519" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "rsa" k32 0)) "rejects exponent 0 for rsa" ok))
+         (ok (chk (res/err-p (th/os-net-tls-pubkey-pin "rsa" k32 2)) "rejects exponent 2 for rsa" ok))
+         (ok (chk (equal (th/os-net-tls-x509-pubkey-pin (asn1/make-x509publickey 'ed25519 k32 0)) p-ed)
+                  "x509-pubkey-pin matches pubkey-pin for ed25519" ok))
+         (ok (chk (equal (th/os-net-tls-x509-pubkey-pin (asn1/make-x509publickey 'rsa k32 65537)) p-rsa)
+                  "x509-pubkey-pin matches pubkey-pin for rsa" ok))
+         (ok (chk (res/err-p (th/os-net-tls-x509-pubkey-pin (asn1/make-x509publickey 'none k32 0)))
+                  "x509-pubkey-pin rejects 'none" ok)))
+    ok))
+
+;; Helper: assert that key-ok=0 forces chain-ok=0, san-ok=0, and pin-ok=0 in a given TLS mode.
+(def- check-key-fail-mode ((f th/TlsSessionFacts) (mode i64) (label str) (ok bool)) -> bool !io
+  (let* ((ok (chk (fx= (th/tlssessionfacts-key-ok f) 0) (cat label " mode " (str mode) " key-ok=0") ok))
+         (ok (chk (fx= (th/tlssessionfacts-chain-ok f) 0) (cat label " mode " (str mode) " chain-ok=0") ok))
+         (ok (chk (fx= (th/tlssessionfacts-san-ok f) 0) (cat label " mode " (str mode) " san-ok=0") ok))
+         (ok (chk (fx= (th/tlssessionfacts-pin-ok f) 0) (cat label " mode " (str mode) " pin-ok=0") ok))
+         (ok (chk (not (th/os-net-tls-facts-accept-p f mode 0)) (cat label " mode " (str mode) " rejected") ok)))
+    ok))
+
+;; 4. K15 differential tests in all 3 authenticated modes (1, 2, 3), SAN-only enforcement, and fast-key mismatch.
+(def- test-k15-and-session-facts () -> bool (!io !fs-ro !try)
+  (let* ((ok t)
+         (cn-cert (car (tls/acr-tls-self-signed-cert)))
+         (cn-parsed (asn1/x509-parse-list (list cn-cert) nil))
+         (cn-leaf (if (not (null cn-parsed)) (car cn-parsed) nil))
+         (cn-pin (if (null cn-leaf) ""
+                   (match (th/os-net-tls-x509-pubkey-pin (asn1/x509certificate-public-key cn-leaf))
+                     ((res/Ok p) p) ((res/Err _) ""))))
+         (san-cert (car (make-san-ed25519-cert "api.alienos.example" (from-hex "7f000001"))))
+         (san-parsed (asn1/x509-parse-list (list san-cert) nil))
+         (san-leaf (if (not (null san-parsed)) (car san-parsed) nil))
+         (san-pin (if (null san-leaf) ""
+                    (match (th/os-net-tls-x509-pubkey-pin (asn1/x509certificate-public-key san-leaf))
+                      ((res/Ok p) p) ((res/Err _) ""))))
+         (ok (chk (and (not (null cn-leaf)) (fx= (len cn-pin) 32)) "CN-only self-signed cert parses" ok))
+         (ok (chk (and (not (null san-leaf)) (fx= (len san-pin) 32)) "SAN Ed25519 cert parses" ok))
+         ;; CN-only cert must ALWAYS yield san-ok=0 even when host matches CN="alien"
+         (f-cn (th/os-net-tls-verify-peer-der cn-cert "alien" 1 0 (list cn-pin) "http/1.1" nil))
+         (ok (chk (and (fx= (th/tlssessionfacts-key-ok f-cn) 1)
+                       (fx= (th/tlssessionfacts-chain-ok f-cn) 1)
+                       (fx= (th/tlssessionfacts-san-ok f-cn) 0)
+                       (fx= (th/tlssessionfacts-pin-ok f-cn) 1)
+                       (not (th/os-net-tls-facts-accept-p f-cn 1 0))
+                       (not (th/os-net-tls-facts-accept-p f-cn 2 0)))
+                  "CN-only cert rejected in modes 1 and 2 (san-ok=0)" ok))
+         ;; Mode 3 accepts CN-only cert when pin matches and K15 holds
+         (f-cn-m3 (th/os-net-tls-verify-peer-der cn-cert "127.0.0.1" 3 1 (list cn-pin) "http/1.1" nil))
+         (ok (chk (and (fx= (th/tlssessionfacts-key-ok f-cn-m3) 1)
+                       (fx= (th/tlssessionfacts-chain-ok f-cn-m3) 0)
+                       (fx= (th/tlssessionfacts-pin-ok f-cn-m3) 1)
+                       (fx= (th/tlssessionfacts-kex-hybrid f-cn-m3) 1)
+                       (th/os-net-tls-facts-accept-p f-cn-m3 3 1))
+                  "mode 3 PIN-only accepts matching pin with chain-ok=0 and kex-hybrid=1" ok))
+         ;; SAN DNS match & mismatch across modes 1, 2, 3
+         (f-san-m1 (th/os-net-tls-verify-peer-der san-cert "api.alienos.example" 1 0 nil "http/1.1" nil))
+         (f-san-m2 (th/os-net-tls-verify-peer-der san-cert "api.alienos.example" 2 1 (list san-pin) "" nil))
+         (f-san-bad (th/os-net-tls-verify-peer-der san-cert "other.alienos.example" 1 0 (list san-pin) "http/1.1" nil))
+         (f-san-ip (th/os-net-tls-verify-peer-der san-cert "127.0.0.1" 3 0 (list san-pin) "http/1.1" nil))
+         (ok (chk (and (fx= (th/tlssessionfacts-san-ok f-san-m1) 1) (th/os-net-tls-facts-accept-p f-san-m1 1 0))
+                  "SAN DNS match accepted in mode 1" ok))
+         (ok (chk (and (fx= (th/tlssessionfacts-san-ok f-san-m2) 1) (fx= (th/tlssessionfacts-pin-ok f-san-m2) 1)
+                       (fx= (th/tlssessionfacts-alpn-ok f-san-m2) 1) (th/os-net-tls-facts-accept-p f-san-m2 2 1))
+                  "SAN DNS + pin + hybrid + empty ALPN accepted in mode 2" ok))
+         (ok (chk (and (fx= (th/tlssessionfacts-san-ok f-san-bad) 0) (not (th/os-net-tls-facts-accept-p f-san-bad 1 0)))
+                  "SAN DNS mismatch rejected" ok))
+         (ok (chk (and (fx= (th/tlssessionfacts-san-ok f-san-ip) 1) (th/os-net-tls-facts-accept-p f-san-ip 3 0))
+                  "SAN IP match verified in mode 3" ok))
+         ;; Resumed session and disallowed ALPN rejected
+         (f-res (th/os-net-tls-verify-peer-der san-cert "api.alienos.example" 1 0 (list san-pin) "http/1.1" t))
+         (f-h2 (th/os-net-tls-verify-peer-der san-cert "api.alienos.example" 1 0 (list san-pin) "h2" nil))
+         (ok (chk (and (fx= (th/tlssessionfacts-resumed f-res) 1) (not (th/os-net-tls-facts-accept-p f-res 1 0)))
+                  "resumed session rejected" ok))
+         (ok (chk (and (fx= (th/tlssessionfacts-alpn-ok f-h2) 0) (not (th/os-net-tls-facts-accept-p f-h2 1 0)))
+                  "non-http/1.1 ALPN rejected" ok))
+         ;; Unparseable DER forces key-ok=chain-ok=pin-ok=san-ok=0 in ALL 3 modes
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der "bad-der" "api.alienos.example" 1 0 (list san-pin) "http/1.1" nil) 1 "bad-der" ok))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der "bad-der" "api.alienos.example" 2 0 (list san-pin) "http/1.1" nil) 2 "bad-der" ok))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-der "" "api.alienos.example" 3 0 (list san-pin) "http/1.1" nil) 3 "empty-der" ok))
+         ;; Tampered fast-key mismatch (K15) forces key-ok=chain-ok=pin-ok=san-ok=0 in ALL 3 modes
+         (fast-real (asn1/x509-cert-pubkey san-cert))
+         (fast-bad (if (null fast-real) (from-hex "0000000000000000000000000000000000000000000000000000000000000000")
+                     (cat (bytes-byte (fxxor (byte fast-real 0) 1)) (sub fast-real 1 (len fast-real)))))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-parsed san-leaf fast-bad "api.alienos.example" 1 0 (list san-pin) "http/1.1" nil) 1 "k15-mismatch" ok))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-parsed san-leaf fast-bad "api.alienos.example" 2 0 (list san-pin) "http/1.1" nil) 2 "k15-mismatch" ok))
+         (ok (check-key-fail-mode (th/os-net-tls-verify-peer-parsed san-leaf fast-bad "api.alienos.example" 3 0 (list san-pin) "http/1.1" nil) 3 "k15-mismatch" ok)))
+    ok))
+
+;; 5. Verify IPv4 literal check (K4), SNI selector, option builder, and OS CSPRNG entropy draws.
+(def- test-opts-sni-k4-and-entropy () -> bool (!io !fs-ro !try)
+  (let* ((ok t)
+         (seed1 (match (ent/os-net-entropy-host-tls-seed) ((res/Ok s) s) ((res/Err _) "")))
+         (seed2 (match (ent/os-net-entropy-host-tls-seed) ((res/Ok s) s) ((res/Err _) "")))
+         (n1 (match (ent/os-net-entropy-host-nonce) ((res/Ok s) s) ((res/Err _) "")))
+         (n2 (match (ent/os-net-entropy-host-nonce) ((res/Ok s) s) ((res/Err _) "")))
+         (ok (chk (and (fx= (len seed1) 32) (fx= (len seed2) 32) (not (equal seed1 seed2)))
+                  "entropy_host draws distinct 32 B TLS seeds" ok))
+         (ok (chk (and (fx= (len n1) 16) (fx= (len n2) 16) (not (equal n1 n2)))
+                  "entropy_host draws distinct 16 B nonces" ok))
+         (ok (chk (and (res/err-p (ent/os-net-entropy-host-bytes 0))
+                       (res/err-p (ent/os-net-entropy-host-bytes -5))
+                       (res/err-p (ent/os-net-entropy-host-bytes 1025)))
+                  "entropy_host rejects invalid lengths" ok))
+         ;; K4 IPv4 literal validation
+         (ok (chk (and (th/os-net-tls-ipv4-literal-p "127.0.0.1")
+                       (th/os-net-tls-ipv4-literal-p "0.0.0.0")
+                       (th/os-net-tls-ipv4-literal-p "255.255.255.255")
+                       (not (th/os-net-tls-ipv4-literal-p "api.alienos.example"))
+                       (not (th/os-net-tls-ipv4-literal-p "127.0.0.01"))
+                       (not (th/os-net-tls-ipv4-literal-p "256.0.0.1"))
+                       (not (th/os-net-tls-ipv4-literal-p "[::1]")))
+                  "K4 IPv4 literal check accepts canonical IPv4 and rejects hostnames/bad literals" ok))
+         ;; SNI selection
+         (ok (chk (equal (th/os-net-tls-select-sni 1 "api.alienos.example") (res/Ok "api.alienos.example"))
+                  "mode 1 SNI uses DNS host" ok))
+         (ok (chk (res/err-p (th/os-net-tls-select-sni 1 "127.0.0.1"))
+                  "mode 1 rejects IP literal" ok))
+         (ok (chk (equal (th/os-net-tls-select-sni 3 "127.0.0.1") (res/Ok ""))
+                  "mode 3 IP literal passes empty SNI" ok))
+         (ok (chk (equal (th/os-net-tls-select-sni 3 "api.alienos.example") (res/Ok "api.alienos.example"))
+                  "mode 3 DNS host passes DNS SNI" ok))
+         ;; Option builder
+         (fake-pem "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+         (ok (chk (res/err-p (th/os-net-tls-build-opts 1 0 "/etc/ssl/certs/ca-certificates.crt" "http/1.1" 5000 seed1))
+                  "build-opts rejects CA file path (inline PEM only)" ok))
+         (ok (chk (res/err-p (th/os-net-tls-build-opts 1 0 fake-pem "http/1.1" 5000 "short"))
+                  "build-opts rejects non-32-byte seed" ok))
+         (ok (match (th/os-net-tls-build-opts 2 1 fake-pem "http/1.1" 5000 seed1)
+               ((res/Ok m)
+                (chk (and (equal (get-or m 'ca-pem "") fake-pem)
+                          (equal (get-or m 'alpn "") "http/1.1")
+                          (equal (get-or m 'groups "") "x25519mlkem768")
+                          (equal (get-or m 'timeout-ms "") "5000")
+                          (equal (get-or m 'ephemeral-seed "") seed1)
+                          (not (has m 'insecure-skip-verify)))
+                     "mode 2 hybrid option map exact" ok))
+               ((res/Err e) (chk nil (cat "mode 2 build-opts failed: " e) ok))))
+         (ok (match (th/os-net-tls-build-opts 3 0 "" "http/1.1" 3000 seed2)
+               ((res/Ok m)
+                (chk (and (not (has m 'ca-pem))
+                          (equal (get-or m 'insecure-skip-verify "") "true")
+                          (not (has m 'groups))
+                          (equal (get-or m 'timeout-ms "") "3000"))
+                     "mode 3 classic option map exact" ok))
+               ((res/Err e) (chk nil (cat "mode 3 build-opts failed: " e) ok))))
+         ;; K4 connect rejects hostname directly
+         (ok (chk (res/err-p (th/os-net-tls-connect "api.alienos.example" 443 "api.alienos.example" 3 0 "" nil "http/1.1" 1000 seed1))
+                  "os-net-tls-connect rejects hostname (K4 IPv4 literal only)" ok))
+         (ok (chk (res/err-p (th/os-net-tcp-connect "api.alienos.example" 80 1000))
+                  "os-net-tcp-connect rejects hostname (K4 IPv4 literal only)" ok)))
+    ok))
+
+;; Read exactly target bytes from a TLSConnection on the server actor side, returning total bytes read.
+(def- srv-tls-read-n ((conn tls/TLSConnection) (got i64) (target i64)) -> (pair tls/TLSConnection i64) !io
+  (if (fx>= got target)
+    (cons conn got)
+    (let ((rr (tls/acr-tls-read conn 5000)))
+      (cond
+        ((null rr) (cons conn got))
+        ((not (stringp (cdr rr))) (cons (car rr) got))
+        ((fx= (len (cdr rr)) 0) (cons (car rr) got))
+        (t (srv-tls-read-n (car rr) (fx+ got (len (cdr rr))) target))))))
+
+;; Spawned ACR server actor accepting one hybrid TLS 1.3 loopback connection, reading 50,000 B, and replying.
+(def- tls-loopback-server ((lfd i64) (cert-der str) (priv-key str) (want-n i64) (parent (pid i64))) -> i64 (!io !fs-ro !actors)
+  (let ((c0 (tls/acr-tls-accept-opts lfd cert-der priv-key
+                                     (map 'alpn "http/1.1" 'groups "x25519mlkem768" 'timeout-ms "5000"))))
+    (if (null c0)
+      (progn (send parent -1) 0)
+      (let* ((rd (srv-tls-read-n c0 0 want-n))
+             (c1 (car rd))
+             (got (cdr rd))
+             (wr (tls/acr-tls-write c1 "PONG-TLS13"))
+             (c2 (if (null wr) c1 wr))
+             (_sc (tls/acr-tls-close-scrub c2)))
+        (send parent got)
+        0))))
+
+;; Run live TLS 1.3 loopback test (mode-3 PIN + hybrid x25519mlkem768 + 50,000 B 2-call split + read + close-scrub).
+(def- test-live-tls13-loopback () -> bool (!io !fs-ro !try !actors)
+  (let ((lst (net/acr-tcp-listen-opt 0)))
+    (if (or (null lst) (fx<= (cdr lst) 0))
+      nil
+      (let* ((lfd (car lst))
+             (port (cdr lst))
+             (ok t)
+             (cert-pair (tls/acr-tls-self-signed-cert))
+             (cert-der (car cert-pair))
+             (priv-key (cdr cert-pair))
+             (leaf (car (asn1/x509-parse-list (list cert-der) nil)))
+             (pin (res/ok-val (th/os-net-tls-x509-pubkey-pin (asn1/x509certificate-public-key leaf))))
+             (seed (res/ok-val (ent/os-net-entropy-host-tls-seed)))
+             (payload50k (repeat-byte 88 50000))
+             ((me (pid i64)) (self))
+             (_srv (spawn (lambda () -> i64 (tls-loopback-server lfd cert-der priv-key 50000 me)) nil))
+             (c-res (th/os-net-tls-connect "127.0.0.1" port "127.0.0.1" 3 1 "" (list pin) "http/1.1" 5000 seed))
+             (ok (chk (res/ok-p c-res) "live TLS 1.3 mode-3 PIN + hybrid x25519mlkem768 connect succeeds" ok))
+             (ok (match c-res
+                   ((res/Err _) nil)
+                   ((res/Ok h0)
+                    (let* ((f (th/tlsconnhandle-facts h0))
+                           (ok (chk (and (fx= (th/tlssessionfacts-key-ok f) 1)
+                                         (fx= (th/tlssessionfacts-pin-ok f) 1)
+                                         (fx= (th/tlssessionfacts-kex-hybrid f) 1)
+                                         (fx= (th/tlssessionfacts-alpn-ok f) 1))
+                                    "live TLS 1.3 facts verify key-ok=1, pin-ok=1, kex-hybrid=1, alpn-ok=1" ok))
+                           (w-res (th/os-net-tls-write-unit h0 payload50k))
+                           (ok (match w-res
+                                 ((th/TlsWriteOk h1 wn)
+                                  (let* ((ok (chk (fx= wn 50000) "live TLS 1.3 50,000 B 2-call split write ok" ok))
+                                         (r-res (th/os-net-tls-read-once h1 5000))
+                                         (ok (match r-res
+                                               ((th/TlsReadData h2 d)
+                                                (let ((h3 (th/os-net-tls-close h2)))
+                                                  (chk (and (equal d "PONG-TLS13") (th/tlsconnhandle-closed h3))
+                                                       "live TLS 1.3 read-once + close-scrub ok" ok)))
+                                               (_ (let ((_cl (th/os-net-tls-close h1)))
+                                                    (chk nil "live TLS 1.3 read-once failed" ok))))))
+                                    ok))
+                                 ((th/TlsWriteErr h1 e)
+                                  (let ((_cl (th/os-net-tls-close h1)))
+                                    (chk nil (cat "live TLS 1.3 50k write failed: " e) ok))))))
+                      ok))))
+             (srv-got (let ((sg (recv-timeout 5000))) (if (null sg) -2 (cdr sg))))
+             (ok (chk (fx= srv-got 50000) "live TLS 1.3 server received exact 50,000 B" ok))
+             (_ (net/acr-tcp-close lfd)))
+        ok))))
+
+;; 6. Probe ACR reactor availability: run live loopback TCP + TLS 1.3 tests if ACR is active, else print [SKIP].
+(def- test-live-loopback-or-skip () -> bool (!io !fs-ro !try !actors)
+  (let ((lst (net/acr-tcp-listen-opt 0)))
+    (if (or (null lst) (fx<= (cdr lst) 0))
+      (progn
+        (print "[SKIP] os_net_tls_host live loopback: ACR reactor not active in stock script mode")
+        t)
+      (let* ((lfd (car lst))
+             (port (cdr lst))
+             (ok t)
+             (c-res (th/os-net-tcp-connect "127.0.0.1" port 2000))
+             (ok (chk (res/ok-p c-res) "live loopback TCP connect succeeds" ok))
+             (ok (match c-res
+                   ((res/Err _) nil)
+                   ((res/Ok h)
+                    (let* ((sfd (net/acr-tcp-accept-opt lfd 2000))
+                           (ok (chk (not (null sfd)) "live loopback TCP accept succeeds" ok))
+                           (w-res (th/os-net-tcp-write h "PING" 2000))
+                           (ok (match w-res ((th/TcpWriteOk _ n) (chk (fx= n 4) "TCP write 4 B" ok)) ((th/TcpWriteErr _ _) (chk nil "TCP write failed" ok))))
+                           (srv-got (if (null sfd) nil (net/acr-tcp-read-opt sfd 16 2000)))
+                           (ok (chk (equal srv-got "PING") "server received PING" ok))
+                           (_ (if (null sfd) nil (net/acr-tcp-write-opt sfd "PONG" 2000)))
+                           (r-res (th/os-net-tcp-read h 16 2000))
+                           (ok (match r-res
+                                 ((th/TcpReadData _ d) (chk (equal d "PONG") "client received PONG" ok))
+                                 (_ (chk nil "client TCP read failed" ok))))
+                           (_ (th/os-net-tcp-close h))
+                           (_ (if (null sfd) nil (net/acr-tcp-close sfd))))
+                      ok))))
+             (_ (net/acr-tcp-close lfd))
+             (ok (and (test-live-tls13-loopback) ok)))
+        ok))))
+
+;; Script entrypoint running all hosted TLS & entropy adapter tests.
+(def xa-cli-main () -> i64 (!io !fs-ro !try !actors)
+  (let* ((ok t)
+         (ok (and (test-golden-vectors) ok))
+         (ok (and (test-ca-bundle-and-pem) ok))
+         (ok (and (test-key-pins-all-kinds) ok))
+         (ok (and (test-k15-and-session-facts) ok))
+         (ok (and (test-k15-all-key-kinds) ok))
+         (ok (and (test-opts-sni-k4-and-entropy) ok))
+         (ok (and (test-live-loopback-or-skip) ok)))
+    (if ok
+      (progn (print "[PASS] os_net_tls_host: all golden vectors, AOSCA1, K15, option/K4 & entropy tests passed") 0)
+      (progn (print-err "[FAIL] os_net_tls_host: one or more tests failed") 1))))

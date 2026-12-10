@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: car, cadr, cdr, nth, elt, reverse and list-head-or of a typed (list R) keep the element
+;; record type R, and at/vec-ref of a typed (vec R) do too, so each flows into a row-polymorphic parameter.
+(def (get-k r) ((v (record (:k i64) &open r))) -> i64 (get v (quote :k)))
+(def sum-list ((xs (list (record (:k i64) (:n str))))) -> i64
+  (+ (get-k (car xs)) (get-k (cadr xs)) (get-k (car (cdr (cdr xs)))) (get-k (nth 1 xs)) (get-k (elt xs 2))
+     (get-k (car (reverse xs))) (get-k (list-head-or xs (map (quote :k) 0 (quote :n) "")))))
+(def sum-vec ((xs (vec (record (:k i64))))) -> i64 (+ (get-k (at xs 0)) (get-k (vec-ref xs 1))))
+(def main () -> (list i64)
+  (list (sum-list (list (map (quote :k) 1 (quote :n) "a") (map (quote :k) 2 (quote :n) "b")
+                        (map (quote :k) 3 (quote :n) "c")))
+        (sum-vec (vec (map (quote :k) 10) (map (quote :k) 20)))))

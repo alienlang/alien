@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A scalar declared as an integer still uses the packed float conversion.
+(def- scale-int ((v f32-vec) (x i64)) -> f64
+  (f32-vec-ref (f32-vec-scale v x) 0))
+
+;; Compare scalar conversion in every f32-vector write path at a midpoint plus one.
+(def main ()
+  (let* ((x 9007199791611905)
+         (v (f32-vec-make 2 1))
+         (from (f32-vec-from-list (list x (- 0 x))))
+         (updated (f32-vec-set v -1 x)))
+    (list (f32-vec-ref (f32-vec-make 1 x) 0)
+          (scale-int v x)
+          (f32-vec-ref from 0)
+          (f32-vec-ref from 1)
+          (f32-vec-ref updated 1)
+          (f32-vec-ref v 1)
+          (f64= (f32-vec-ref (f32-vec-make 1 9223372586610589697) 0)
+                9223373136366403584.0)
+          (f64= (f32-vec-ref (f32-vec-scale v -18446745173221179393) 1)
+                -18446746272732807168.0))))

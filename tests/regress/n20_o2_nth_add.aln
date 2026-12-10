@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for N-20: -O2 inlined (nth K xs) + integer add copy-elided fixnum guard.
+
+;; Accumulate 8*i across recursive iterations adding inlined (nth 1 xs) to i.
+(def comb ((i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let ((xs (list 0 i)))
+      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))
+
+;; Add an inlined (nth 1 xs) element to x, then add (length xs) across a call.
+(def add-nth ((xs (list i64)) (x i64)) -> i64
+  (let ((s (+ (nth 1 xs) x)))
+    (+ s (length xs))))
+
+;; Add two inlined nth elements from the same list.
+(def add-two-nth ((xs (list i64))) -> i64
+  (+ (nth 1 xs) (nth 2 xs)))
+
+;; Exercise all N-20 inlined-nth arithmetic patterns.
+(def main ()
+  (list
+    (comb 0 5 0)
+    (add-nth (list 10 20) 5)
+    (add-two-nth (list 3 7 11))))

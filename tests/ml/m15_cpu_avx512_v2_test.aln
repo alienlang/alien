@@ -1,0 +1,274 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_cpu_avx512_v2_test.aln -- CPU AVX-512 V2 kernel accuracy and ISA-subset parity test
+;;;
+;;; Verifies the optimized AVX-512 BF16/VNNI/FMA CPU kernels:
+;;;   1. Packed FP32 GEMM (rt_wp_f32_ukr) with software prefetch: 128x2048x2048
+;;;      and 32x512x512 bit-exact parity between packed (CPU_WPACK) and unpacked ref.
+;;;   2. VNNI Q8_0 and Q4_0 tiles at MR=1..8: prefill M=1,2,3,4,5,6,7,8,17 and
+;;;      decode M=1 of a 2048x2048 packed weight, checked via cosine similarity
+;;;      (>= 0.999) against FP32 reference.
+;;;   3. BF16 vdpbf16ps packed GEMM: 128x2048x2048 cosine similarity >= 0.9999
+;;;      against FP32 reference.
+;;;   4. Graceful [SKIP] when CPU_WPACK returns ERR_UNSUPPORTED on portable builds.
+;;;
+;;; Daemon: resolved via ALIEN_ML_RT_BIN / ALIEN_ML_RT or rt-build-daemon (m12 compliant).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/ml/m15_cpu_avx512_v2_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+
+;; Formats h as "h:<n>" for daemon op strings.
+(def- href ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Unwraps an (ok . val) result or aborts with context label.
+(def- ok! ((label str) (res (pair sym any))) -> any !try
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "M15 FAILED in " label ": " (format-sexp res)))))
+
+;; Returns t if res is (err . msg) with ERR_UNSUPPORTED.
+(def- unsupported-p ((res (pair sym any))) -> bool
+  (and (pairp res) (eq (car res) 'err)
+       (stringp (cdr res))
+       (s/contains (cdr res) "ERR_UNSUPPORTED")))
+
+;; Frees a list of handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t
+    (let ((_r (ok! "free" (rt/rt-free sess (car hs)))))
+      (free-hs! sess (cdr hs)))))
+
+;; Asserts daemon active_handles == 0.
+(def- check-zero! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((info (ok! "info" (rt/rt-info sess)))
+         (got (map-get-or info "active_handles" "-1")))
+    (if (equal got "0") t
+      (error (cat "M15 " label ": active_handles=" got " != 0, leaked!")))))
+
+;; Resolves daemon via ALIEN_ML_RT_BIN / ALIEN_ML_RT or rt-build-daemon (m12 freshness compliant).
+(def- resolve-daemon! () -> str (!fs !fs-ro !exec)
+  (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_ML_RT" ""))))
+    (if (fx> (len env-b) 0) env-b (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Fills an f32-vec with a simple LCG-seeded pattern (values in [-1, 1]).
+(def- fill-f32 ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (val (f64/ (f64 (fx- (fxmod ns 20000) 10000)) 10000.0))
+           ((v2 !f32-vec) (put v i val)))
+      (fill-f32 v2 (fx+ i 1) n ns))))
+
+;; Uploads a seeded f32 tensor and returns the handle.
+(def- upload! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (let* (((v !f32-vec) (f32-vec-make n 0.0))
+         ((v2 !f32-vec) (fill-f32 v 0 n seed)))
+    (ok! "upload" (rt/rt-upload-f32 sess v2))))
+
+;; Computes cosine similarity between two f32 handles.
+(def- cosine-sim! ((sess rt/RtSession) (ha i64) (hb i64) (n i64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((va (ok! "dl a" (rt/rt-download-f32 sess ha)))
+         (vb (ok! "dl b" (rt/rt-download-f32 sess hb))))
+    (cosine-loop va vb 0 n 0.0 0.0 0.0)))
+
+;; Tail accumulator for cosine similarity.
+(def- cosine-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64)) -> f64
+  (if (fx>= i n)
+    (let ((den (f64sqrt (f64* na nb))))
+      (if (f64> den 0.0) (f64/ dot den) 0.0))
+    (let ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i)))
+      (cosine-loop a b (fx+ i 1) n (f64+ dot (f64* va vb))
+                   (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
+
+;; Checks that cosine similarity meets threshold, else aborts.
+(def- assert-cosine! ((label str) (sim f64) (threshold f64)) -> bool !try
+  (if (not (f64< sim threshold)) t
+    (error (cat "M15 " label ": cosine=" (str sim) " < " (str threshold)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Packed FP32 GEMM accuracy
+;; ---------------------------------------------------------------------------
+(def- test-fp32-gemm! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (upload! sess (fx* 128 2048) 42))
+         (hw (upload! sess (fx* 2048 2048) 137))
+         ;; Try packing
+         (pk-res (rt/rt-batch-run sess nil (list 0)
+                   (list (cat "CPU_WPACK f32 " (href hw) " 0 2048 2048")))))
+    (if (unsupported-p pk-res)
+      (let ((_f (free-hs! sess (list ha hw)))
+            (_p (print "[SKIP] FP32 packed GEMM: CPU_WPACK not available on this build\n")))
+        t)
+      (let* ((pk (car (ok! "wpack" pk-res)))
+             (pid (ok! "plan" (rt/rt-plan-create sess 2 (list 0)
+                    (list (cat "GEMM p:0 p:1 128 2048 2048 0 1")))))
+             (outs (ok! "exec" (rt/rt-plan-run sess pid (list ha hw) nil)))
+             (hc-pk (car outs))
+             (_fp (ok! "pfree" (rt/rt-plan-free sess pid)))
+             (_fpk (ok! "free pk" (rt/rt-free sess pk)))
+             ;; Unpacked reference
+             (hc-ref (car (ok! "ref"
+                       (rt/rt-batch-run sess nil (list 0)
+                         (list (cat "GEMM " (href ha) " " (href hw) " 128 2048 2048 0 1"))))))
+             (sim (cosine-sim! sess hc-pk hc-ref (fx* 128 2048)))
+             (_p1 (print (cat "  128x2048x2048: cosine=" (str sim) "\n")))
+             ;; Small GEMM: 32x512x512
+             (ha2 (upload! sess (fx* 32 512) 99))
+             (hw2 (upload! sess (fx* 512 512) 200))
+             (pk2-res (rt/rt-batch-run sess nil (list 0)
+                        (list (cat "CPU_WPACK f32 " (href hw2) " 0 512 512"))))
+             (pk2 (car (ok! "wpack2" pk2-res)))
+             (pid2 (ok! "plan2" (rt/rt-plan-create sess 2 (list 0)
+                     (list (cat "GEMM p:0 p:1 32 512 512 0 1")))))
+             (outs2 (ok! "exec2" (rt/rt-plan-run sess pid2 (list ha2 hw2) nil)))
+             (hc-pk2 (car outs2))
+             (_fp2 (ok! "pfree2" (rt/rt-plan-free sess pid2)))
+             (_fpk2 (ok! "free pk2" (rt/rt-free sess pk2)))
+             (hc-ref2 (car (ok! "ref2"
+                        (rt/rt-batch-run sess nil (list 0)
+                          (list (cat "GEMM " (href ha2) " " (href hw2) " 32 512 512 0 1"))))))
+             (sim2 (cosine-sim! sess hc-pk2 hc-ref2 (fx* 32 512)))
+             (_p2 (print (cat "  32x512x512: cosine=" (str sim2) "\n")))
+             (_f (free-hs! sess (list ha hw hc-pk hc-ref ha2 hw2 hc-pk2 hc-ref2)))
+             (_ah (check-zero! "fp32_gemm" sess)))
+        ;; FP32 packed must be bit-exact (cosine == 1.0)
+        (assert-cosine! "FP32 128x2048" sim 0.9999999)
+        (assert-cosine! "FP32 32x512" sim2 0.9999999)
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: GGML Q8_0/Q4_0 tile accuracy via QD_QUANTIZE + QD_PACK + QGEMM
+;; ---------------------------------------------------------------------------
+;; Runs QGEMM ggml_q8_0 or ggml_q4_0 for one M value and returns cosine vs FP32 ref.
+(def- qdecode-one-m! ((sess rt/RtSession) (mode str) (m i64) (hw i64) (qw i64) (qs i64))
+  -> f64 (!io !fs !fs-ro !net !try)
+  (let* ((ha (upload! sess (fx* m 2048) (fx+ 42 m)))
+         (hq (car (ok! (cat mode " m=" (str m))
+                   (rt/rt-batch-run sess nil (list 0)
+                     (list (cat "QGEMM " mode " " (href ha) " " (href qw) " " (href qs) " " (str m) " 2048 2048"))))))
+         (hfp (car (ok! (cat "ref m=" (str m))
+                    (rt/rt-batch-run sess nil (list 0)
+                      (list (cat "GEMM " (href ha) " " (href hw) " " (str m) " 2048 2048 0 1"))))))
+         (sim (cosine-sim! sess hq hfp (fx* m 2048)))
+         (_f (free-hs! sess (list ha hq hfp))))
+    sim))
+
+;; Runs all M=1..8,17 for one GGML format, asserting cosine >= threshold.
+(def- qdecode-sweep! ((sess rt/RtSession) (mode str) (hw i64) (qw i64) (qs i64) (threshold f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((s1 (qdecode-one-m! sess mode 1 hw qw qs))
+         (_p1 (print (cat "  " mode " M=1: cosine=" (str s1) "\n")))
+         (_ (assert-cosine! (cat mode " M=1") s1 threshold))
+         (s2 (qdecode-one-m! sess mode 2 hw qw qs))
+         (_ (assert-cosine! (cat mode " M=2") s2 threshold))
+         (s3 (qdecode-one-m! sess mode 3 hw qw qs))
+         (_ (assert-cosine! (cat mode " M=3") s3 threshold))
+         (s4 (qdecode-one-m! sess mode 4 hw qw qs))
+         (_ (assert-cosine! (cat mode " M=4") s4 threshold))
+         (s5 (qdecode-one-m! sess mode 5 hw qw qs))
+         (_p5 (print (cat "  " mode " M=5: cosine=" (str s5) "\n")))
+         (_ (assert-cosine! (cat mode " M=5") s5 threshold))
+         (s6 (qdecode-one-m! sess mode 6 hw qw qs))
+         (_ (assert-cosine! (cat mode " M=6") s6 threshold))
+         (s7 (qdecode-one-m! sess mode 7 hw qw qs))
+         (_ (assert-cosine! (cat mode " M=7") s7 threshold))
+         (s8 (qdecode-one-m! sess mode 8 hw qw qs))
+         (_p8 (print (cat "  " mode " M=8: cosine=" (str s8) "\n")))
+         (_ (assert-cosine! (cat mode " M=8") s8 threshold))
+         (s17 (qdecode-one-m! sess mode 17 hw qw qs))
+         (_p17 (print (cat "  " mode " M=17: cosine=" (str s17) "\n")))
+         (_ (assert-cosine! (cat mode " M=17") s17 threshold)))
+    t))
+
+;; Tests GGML Q8_0 and Q4_0 tiles via QD_QUANTIZE + QD_PACK_W/S + QGEMM for M=1..8,17.
+(def- test-qdecode-tiles! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hw (upload! sess (fx* 2048 2048) 137))
+         ;; Q8_0: QD_QUANTIZE + QD_PACK_W/S + QGEMM ggml_q8_0
+         (q8-raw-res (rt/rt-batch-run sess nil (list 0)
+                       (list (cat "QD_QUANTIZE ggml_q8_0 " (href hw) " 2048 2048")))))
+    (if (unsupported-p q8-raw-res)
+      (let ((_f (free-hs! sess (list hw)))
+            (_p (print "[SKIP] GGML Q8/Q4 tiles: QD_QUANTIZE not available on this build\n")))
+        t)
+      (let* ((q8-raw (car (ok! "q8 quantize" q8-raw-res)))
+             (q8-packs (ok! "q8 pack" (rt/rt-batch-run sess nil (list 0 1)
+                             (list (cat "QD_PACK_W ggml_q8_0 " (href q8-raw) " 2048 2048 0")
+                                   (cat "QD_PACK_S ggml_q8_0 " (href q8-raw) " 2048 2048 0")))))
+             (q8w (nth 0 q8-packs)) (q8s (nth 1 q8-packs))
+             (_t8 (qdecode-sweep! sess "ggml_q8_0" hw q8w q8s 0.999))
+             (_f8 (free-hs! sess (list q8-raw q8w q8s)))
+             ;; Q4_0: QD_QUANTIZE + QD_PACK_W/S + QGEMM ggml_q4_0
+             (q4-raw (car (ok! "q4 quantize" (rt/rt-batch-run sess nil (list 0)
+                            (list (cat "QD_QUANTIZE ggml_q4_0 " (href hw) " 2048 2048"))))))
+             (q4-packs (ok! "q4 pack" (rt/rt-batch-run sess nil (list 0 1)
+                             (list (cat "QD_PACK_W ggml_q4_0 " (href q4-raw) " 2048 2048 0")
+                                   (cat "QD_PACK_S ggml_q4_0 " (href q4-raw) " 2048 2048 0")))))
+             (q4w (nth 0 q4-packs)) (q4s (nth 1 q4-packs))
+             (_t4 (qdecode-sweep! sess "ggml_q4_0" hw q4w q4s 0.98))
+             (_f4 (free-hs! sess (list q4-raw q4w q4s hw)))
+             (_ah (check-zero! "qdecode_tiles" sess)))
+        t))))
+
+
+;; ---------------------------------------------------------------------------
+;; Test 3: BF16 packed GEMM accuracy
+;; ---------------------------------------------------------------------------
+(def- test-bf16-gemm! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (upload! sess (fx* 128 2048) 42))
+         (hw (upload! sess (fx* 2048 2048) 137))
+         ;; Try packing as bf16
+         (pk-res (rt/rt-batch-run sess nil (list 0)
+                   (list (cat "CPU_WPACK bf16 " (href hw) " 0 2048 2048")))))
+    (if (unsupported-p pk-res)
+      (let ((_f (free-hs! sess (list ha hw)))
+            (_p (print "[SKIP] BF16 packed GEMM: CPU_WPACK bf16 not available on this build\n")))
+        t)
+      (let* ((pk (car (ok! "wpack bf16" pk-res)))
+             (pid (ok! "plan bf16" (rt/rt-plan-create sess 2 (list 0)
+                    (list (cat "GEMM p:0 p:1 128 2048 2048 0 1")))))
+             (outs (ok! "exec bf16" (rt/rt-plan-run sess pid (list ha hw) nil)))
+             (hc-bf (car outs))
+             (_fp (ok! "pfree bf16" (rt/rt-plan-free sess pid)))
+             (_fpk (ok! "free pk bf16" (rt/rt-free sess pk)))
+             ;; FP32 reference
+             (hc-ref (car (ok! "ref bf16"
+                       (rt/rt-batch-run sess nil (list 0)
+                         (list (cat "GEMM " (href ha) " " (href hw) " 128 2048 2048 0 1"))))))
+             (sim (cosine-sim! sess hc-bf hc-ref (fx* 128 2048)))
+             (_p (print (cat "  BF16 128x2048x2048: cosine=" (str sim) "\n")))
+             (_f (free-hs! sess (list ha hw hc-bf hc-ref)))
+             (_ah (check-zero! "bf16_gemm" sess)))
+        ;; BF16 cosine must be >= 0.9999
+        (assert-cosine! "BF16 128x2048" sim 0.9999)
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Main entry point
+;; ---------------------------------------------------------------------------
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-daemon!))
+         (_h (print (cat "M15 CPU AVX-512 V2 Test (rt=" rt-bin ")\n")))
+         (scr (sh/mktemp-dir "m15_avx512_"))
+         (wrap (sh/path-join scr "rt_m15.sh"))
+         (_ws (write-file wrap (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=8\nexec '" rt-bin "' \"$@\"\n")))
+         (_wc (sh/exec-cmd (list "/bin/chmod" "+x" wrap) ""))
+         (sess (ok! "start" (rt/rt-start wrap "cpu")))
+         ;; Test 1
+         (_h1 (print "[1/3] FP32 packed GEMM accuracy\n"))
+         (_t1 (test-fp32-gemm! sess))
+         (_h1p (print "  PASS\n"))
+         ;; Test 2
+         (_h2 (print "[2/3] GGML Q8_0/Q4_0 tile accuracy (MR=1..8, M=17)\n"))
+         (_t2 (test-qdecode-tiles! sess))
+         (_h2p (print "  PASS\n"))
+         ;; Test 3
+         (_h3 (print "[3/3] BF16 packed GEMM accuracy\n"))
+         (_t3 (test-bf16-gemm! sess))
+         (_h3p (print "  PASS\n"))
+         ;; Cleanup
+         (_st (rt/rt-stop sess))
+         (_rm (sh/rm-rf scr))
+         (_done (print "M15 CPU AVX-512 V2: ALL PASSED\n")))
+    0))

@@ -1,0 +1,1239 @@
+;;; VP8L entropy images, spatial prefix groups, color cache, and division-free LZ77 pixel expansion.
+
+(module webp_pixels
+  (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
+          decode-pixels-owned-budget
+          code-err-msg ceil-shift pack-argb red green blue alpha
+          add-components subtract-components signed32-pixel)
+  (import result :as res)
+  (import webp_huffman :as h)
+  (import image_codec :as c)
+
+  ;; Decoded ARGB as signed packed dwords and cursor to the next bit.
+  (struct Pixels (data i32-vec) (next i64))
+
+  ;; Pre-unboxed five-tree group for fast tile dispatch:
+  ;; kind: 0 = rgb(all mask=1023)+const-a=0, 1 = rgb+const-a, 2 = g-only+const-rba, 3 = general.
+  (struct FlatGroup
+    (kind i64)
+    (masks-rgb i64)
+    (const-px i64)
+    (g-one i64) (g-mask i64) (g-tab i32-vec)
+    (r-one i64) (r-mask i64) (r-tab i32-vec)
+    (b-one i64) (b-mask i64) (b-tab i32-vec)
+    (a-one i64) (a-mask i64) (a-tab i32-vec)
+    (d-one i64) (d-mask i64) (d-tab i32-vec))
+
+  ;; Result of reading all declared groups under cumulative decoding-LUT entry budget.
+  (struct GroupsRes (groups (vec FlatGroup)) (next i64) (rem i64))
+
+  ;; Decode context after all prefix groups and meta image have been validated.
+  ;; The affine output buffer layout is: [0..count-1] pixels | [count..tbase-1] color cache | [tbase..tbase+2] trailer.
+  (struct Model (in h/BitInput) (s str) (safe-end i64) (width i64) (count i64) (tbase i64)
+                (shift i64) (stride i64) (meta i32-vec) (groups (vec FlatGroup))
+                (cache-bits i64) (dmap str) (rem-huff i64))
+
+  ;; The RFC uses ceil(width / 2^shift) for a packed or subsampled image.
+  (def ceil-shift ((n i64) (shift i64)) -> i64
+    (fxshr (fx+ n (fx- (fxshl 1 shift) 1)) shift))
+
+  ;; Packs four bytes in wire-model ARGB word order (not in-memory RGBA order).
+  (def pack-argb ((a i64) (r i64) (g i64) (b i64)) -> i64
+    (fxor (fxor (fxshl a 24) (fxshl r 16)) (fxor (fxshl g 8) b)))
+
+  ;; Extracts the red channel from either signed or unsigned packed ARGB.
+  (def red ((px i64)) -> i64 (fxand (fxshr px 16) 255))
+
+  ;; Extracts the green channel from either signed or unsigned packed ARGB.
+  (def green ((px i64)) -> i64 (fxand (fxshr px 8) 255))
+
+  ;; Extracts the blue channel from either signed or unsigned packed ARGB.
+  (def blue ((px i64)) -> i64 (fxand px 255))
+
+  ;; Extracts the alpha channel from either signed or unsigned packed ARGB.
+  (def alpha ((px i64)) -> i64 (fxand (fxshr px 24) 255))
+
+  ;; Narrows a packed word to the signed range expected by i32-vec-set.
+  (def signed32-pixel ((px i64)) -> i64 (c/signed32 (fxand px 4294967295)))
+
+  ;; Adds component bytes independently with modular overflow.
+  (def add-components ((x i64) (y i64)) -> i64
+    (let ((lo 16711935) (hi 4278255360))
+      (fxor (fxand (fx+ (fxand x lo) (fxand y lo)) lo) (fxand (fx+ (fxand x hi) (fxand y hi)) hi))))
+
+  ;; Subtracts component bytes independently without cross-lane borrows.
+  (def subtract-components ((x i64) (y i64)) -> i64
+    (add-components x (add-components (fxxor y 4294967295) 16843009)))
+
+  ;; Maps negative trailer status code back to exact VP8L error string.
+  (def code-err-msg ((code i64)) -> str
+    (case code
+      (-1 "webp: invalid image stream")
+      (-2 "webp: invalid color cache size")
+      (-3 "webp: truncated prefix group header")
+      (-4 "webp: truncated entropy image size")
+      (-5 "webp: prefix groups exceed limits")
+      (-6 "webp: Huffman tables exceed memory limit")
+      (-7 "webp: truncated pixel code")
+      (-8 "webp: truncated literal")
+      (-9 "webp: truncated backward reference")
+      (-10 "webp: invalid backward reference")
+      (-11 "webp: invalid Huffman alphabet size")
+      (-12 "webp: truncated Huffman tree")
+      (-13 "webp: truncated Huffman length alphabet")
+      (-14 "webp: truncated Huffman length cap")
+      (-15 "webp: invalid Huffman length cap")
+      (-16 "webp: truncated Huffman lengths")
+      (-17 "webp: invalid Huffman repeat")
+      (-18 "webp: invalid simple Huffman tree")
+      (-19 "webp: empty Huffman tree")
+      (-20 "webp: oversubscribed Huffman tree")
+      (-21 "webp: incomplete Huffman tree")
+      (-22 "webp: animation work limit exceeded")
+      (else "webp: invalid image stream")))
+
+  ;; Maps a webp_huffman error message to its stable negative trailer code.
+  (def- err-msg-code ((e str)) -> i64
+    (cond
+      ((equal e "webp: Huffman tables exceed memory limit") -6)
+      ((equal e "webp: animation work limit exceeded") -22)
+      ((equal e "webp: invalid Huffman alphabet size") -11)
+      ((equal e "webp: truncated Huffman tree") -12)
+      ((equal e "webp: truncated Huffman length alphabet") -13)
+      ((equal e "webp: truncated Huffman length cap") -14)
+      ((equal e "webp: invalid Huffman length cap") -15)
+      ((equal e "webp: truncated Huffman lengths") -16)
+      ((equal e "webp: invalid Huffman repeat") -17)
+      ((equal e "webp: invalid simple Huffman tree") -18)
+      ((equal e "webp: empty Huffman tree") -19)
+      ((equal e "webp: oversubscribed Huffman tree") -20)
+      ((equal e "webp: incomplete Huffman tree") -21)
+      (else -1)))
+
+  ;; Builds a 3-slot 12-byte Phase-1 error trailer [err-code, 0, clamped-rem-huff] without allocating a pixel raster.
+  (def- err-trailer ((code i64) (rem-huff i64)) -> !i32-vec
+    (let* ((sr (cond ((fx< rem-huff 0) 0) ((fx> rem-huff 8388608) 8388608) (t rem-huff)))
+           ((v0 !i32-vec) (i32-vec-make 3 0))
+           ((v1 !i32-vec) (i32-vec-set v0 0 code)))
+      (i32-vec-set v1 2 sr)))
+
+  ;; Writes trailing status [status, next-bit, rem-huff] into out[tbase..tbase+2] (the final 3 slots) and returns out.
+  (def- finish-owned ((out !i32-vec) (tbase i64) (status i64) (next-bit i64) (rem-huff i64)) -> !i32-vec
+    (let* (((o1 !i32-vec) (i32-vec-set out tbase status))
+           ((o2 !i32-vec) (i32-vec-set o1 (fx+ tbase 1) next-bit)))
+      (i32-vec-set o2 (fx+ tbase 2) rem-huff)))
+
+  ;; Pre-unboxes five Huff trees into a FlatGroup with specialized fast-path tag (kind 0/1/2/3).
+  (def- pack-flat-group ((g h/Huff) (r h/Huff) (b h/Huff) (a h/Huff) (d h/Huff)) -> FlatGroup
+    (let* ((go (h/huff-single g)) (gm (h/huff-mask g)) (gt (h/huff-table g))
+           (ro (h/huff-single r)) (rm (h/huff-mask r)) (rt (h/huff-table r))
+           (bo (h/huff-single b)) (bm (h/huff-mask b)) (bt (h/huff-table b))
+           (ao (h/huff-single a)) (am (h/huff-mask a)) (at0 (h/huff-table a))
+           (do0 (h/huff-single d)) (dm (h/huff-mask d)) (dt (h/huff-table d))
+           (sa (if (fx>= ao 0) (fxshl (if (fx< ao 128) ao (fx- ao 256)) 24) 0))
+           (kind (cond
+                   ((and (fx< go 0) (fx< ro 0) (fx< bo 0) (fx= ao 0) (fx= gm 1023) (fx= rm 1023) (fx= bm 1023)) 0)
+                   ((and (fx< go 0) (fx< ro 0) (fx< bo 0) (fx>= ao 0)) 1)
+                   ((and (fx< go 0) (fx>= ro 0) (fx>= bo 0) (fx>= ao 0)) 2)
+                   (t 3)))
+           (cpx (if (fx= kind 2) (fxor sa (fxor (fxshl ro 16) bo)) sa))
+           (masks (fxor gm (fxor (fxshl rm 11) (fxshl bm 22)))))
+      (make-flatgroup kind masks cpx go gm gt ro rm rt bo bm bt ao am at0 do0 dm dt)))
+
+  ;; Reads the five prefix trees for one group under pre-allocation entry budget rem.
+  (def- read-group ((in h/BitInput) (p i64) (greens i64) (rem i64)) -> (res/Result (pair (pair FlatGroup i64) i64) str)
+    (match (h/read-tree-budget in p greens rem)
+      ((res/Err e) (res/Err e))
+      ((res/Ok g)
+       (match (h/read-tree-budget in (h/treebudgetres-next g) 256 (h/treebudgetres-rem g))
+         ((res/Err e) (res/Err e))
+         ((res/Ok r)
+          (match (h/read-tree-budget in (h/treebudgetres-next r) 256 (h/treebudgetres-rem r))
+            ((res/Err e) (res/Err e))
+            ((res/Ok b)
+             (match (h/read-tree-budget in (h/treebudgetres-next b) 256 (h/treebudgetres-rem b))
+               ((res/Err e) (res/Err e))
+               ((res/Ok a)
+                (match (h/read-tree-budget in (h/treebudgetres-next a) 40 (h/treebudgetres-rem a))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok d)
+                   (let ((fg (pack-flat-group (h/treebudgetres-huff g) (h/treebudgetres-huff r)
+                                              (h/treebudgetres-huff b) (h/treebudgetres-huff a)
+                                              (h/treebudgetres-huff d))))
+                     (res/Ok (cons (cons fg (h/treebudgetres-next d)) (h/treebudgetres-rem d)))))))))))))))
+
+  ;; Reads each declared group once in ascending group-id order, enforcing cumulative LUT entry budget.
+  (def- read-groups ((in h/BitInput) (p i64) (n i64) (greens i64) (rem i64) (acc (list FlatGroup)))
+                      -> (res/Result GroupsRes str)
+    (if (fx= n 0)
+      (res/Ok (make-groupsres (apply vec (reverse acc)) p rem))
+      (match (read-group in p greens rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok gr)
+         (read-groups in (cdr (car gr)) (fx- n 1) greens (cdr gr) (cons (car (car gr)) acc))))))
+
+  ;; Gets the largest group id from the red and green channels of the entropy image meta[0..n).
+  (def- max-id ((meta i32-vec) (p i64) (n i64) (m i64)) -> i64
+    (if (fx= p n)
+      m
+      (let ((v (fxand (fxshr (i32-vec-ref meta p) 8) 65535)))
+        (max-id meta (fx+ p 1) n (if (fx> v m) v m)))))
+
+  ;; RFC 9649 Figure 20, as bytes encoding (row * 16) + (8 - x).
+  (def- distance-map () -> str
+    (cat (bytes-u64 2965345648936159000) (bytes-u64 4122769722664426006) (bytes-u64 308544013365287701)
+         (bytes-u64 5352030306466810183) (bytes-u64 233118778607021092) (bytes-u64 3252542681793124695)
+         (bytes-u64 173455876438707268) (bytes-u64 3324336461776578919) (bytes-u64 4481762662019193940)
+         (bytes-u64 2238673102881358200) (bytes-u64 3396130242551770212) (bytes-u64 6796615060684897141)
+         (bytes-u64 7070669347558814720) (bytes-u64 8232684922434957422) (bytes-u64 8097612254669660542)))
+
+  ;; Converts a VP8L distance code into a raster distance, including narrow-image clamping.
+  (def- distance ((dmap str) (code i64) (w i64)) -> i64
+    (if (fx> code 120)
+      (fx- code 120)
+      (let* ((v (byte dmap (fx- code 1)))
+             (d (fx+ (fx* (fxshr v 4) w) (fx- 8 (fxand v 15)))))
+        (if (fx< d 1) 1 d))))
+
+  ;; Converts one length/distance prefix plus its additional bits on checked tail path.
+  (def- prefix ((in h/BitInput) (p i64) (sym0 i64)) -> i64
+    (if (fx< sym0 4)
+      (fxor (fxshl p 21) (fx+ sym0 1))
+      (let* ((bits (fxshr (fx- sym0 2) 1)) (extra (h/read-bits in p bits)))
+        (if (fx< extra 0) -1
+          (fxor (fxshl (fx+ p bits) 21) (fx+ (fxshl (fx+ 2 (fxand sym0 1)) bits) (fx+ extra 1)))))))
+
+  ;; Inline overflow-free modulo-32-bit VP8L color-cache hash (RFC 9649 Section 3.6.2.3).
+  (defmacro hash-inl (argb bits)
+    `(let ((a# ,argb) (b# ,bits))
+       (let* ((lo# (fx* (fxand a# 65535) 506832829))
+              (hi# (fxshl (fxand (fx* (fxand (fxshr a# 16) 65535) 506832829) 65535) 16)))
+         (fxshr (fxand (fx+ lo# hi#) 4294967295) (fx- 32 b#)))))
+
+  ;; Inline two-level Huffman symbol decode from shifted bit-word w# (returns (sym << 5) | nbits).
+  (defmacro fast-sym-inl (w one mask tab)
+    `(let ((w# ,w) (o# ,one) (m# ,mask) (t# ,tab))
+       (if (fx>= o# 0)
+         (fxshl o# 5)
+         (let* ((e# (i32-vec-ref t# (fxand w# m#)))
+                (nb# (fxand e# 15)))
+           (if (fx> nb# 0)
+             (fxor (fxshl (fxshr e# 4) 5) nb#)
+             (let* ((sb# (fxand (fxshr e# 4) 15))
+                    (soff# (fxshr e# 8))
+                    (e2# (i32-vec-ref t# (fx+ soff# (fxand (fxshr w# 10) (fx- (fxshl 1 sb#) 1))))))
+               (fxor (fxshl (fxshr e2# 4) 5) (fx+ 10 (fxand e2# 15)))))))))
+
+  ;; Inline signed-32-bit ARGB packing from unsigned channels (a, r, g, b in 0..255).
+  (defmacro pack-s32-argb (a r g b)
+    `(let ((a# ,a) (r# ,r) (g# ,g) (b# ,b))
+       (let ((sa# (if (fx< a# 128) a# (fx- a# 256))))
+         (fxor (fxshl sa# 24) (fxor (fxshl r# 16) (fxor (fxshl g# 8) b#))))))
+
+  ;; Looks up the applicable FlatGroup at valid coordinates (x, y) (0 <= x < w, 0 <= y < height).
+  (def- group-at-xy ((m Model) (x i64) (y i64)) -> FlatGroup
+    (let ((shift (model-shift m)))
+      (if (fx= shift 0)
+        (at (model-groups m) 0)
+        (let* ((o (fx+ (fx* (fxshr y shift) (model-stride m)) (fxshr x shift)))
+               (id (fxand (fxshr (i32-vec-ref (model-meta m) o) 8) 65535)))
+          (at (model-groups m) id)))))
+
+  ;; Fills affine out[i..end) with constant pixel v (dist == 1 RLE fast path; 4x unrolled + scalar tail).
+  (def- fill-match-i32 ((out !i32-vec) (i i64) (end i64) (v i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* (((o1 !i32-vec) (i32-vec-set out i v))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) v))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) v)))
+         (fill-match-i32 (i32-vec-set o3 (fx+ i 3) v) (fx+ i 4) end v)))
+      ((fx< i end) (fill-match-i32 (i32-vec-set out i v) (fx+ i 1) end v))
+      (t out)))
+
+  ;; Copies dist == 2 repeating 2-pixel pair (v0, v1) 4 pixels per step + scalar tail.
+  (def- copy-match-nc-d2 ((out !i32-vec) (i i64) (end i64) (v0 i64) (v1 i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* (((o1 !i32-vec) (i32-vec-set out i v0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) v1))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) v0)))
+         (copy-match-nc-d2 (i32-vec-set o3 (fx+ i 3) v1) (fx+ i 4) end v0 v1)))
+      ((fx< i end)
+       (let ((v (i32-vec-ref out (fx- i 2))))
+         (copy-match-nc-d2 (i32-vec-set out i v) (fx+ i 1) end v0 v1)))
+      (t out)))
+
+  ;; Copies non-overlapping dist >= 4 runs 4 pixels per step + scalar tail.
+  (def- copy-match-nc-d4 ((out !i32-vec) (i i64) (end i64) (dist i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((s (fx- i dist))
+              (v0 (i32-vec-ref out s))
+              (v1 (i32-vec-ref out (fx+ s 1)))
+              (v2 (i32-vec-ref out (fx+ s 2)))
+              (v3 (i32-vec-ref out (fx+ s 3)))
+              ((o1 !i32-vec) (i32-vec-set out i v0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) v1))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) v2)))
+         (copy-match-nc-d4 (i32-vec-set o3 (fx+ i 3) v3) (fx+ i 4) end dist)))
+      ((fx< i end)
+       (let ((v (i32-vec-ref out (fx- i dist))))
+         (copy-match-nc-d4 (i32-vec-set out i v) (fx+ i 1) end dist)))
+      (t out)))
+
+  ;; Copies pixels in scan order for dist == 3 without color-cache updates.
+  (def- copy-match-nc-d3 ((out !i32-vec) (i i64) (end i64) (dist i64)) -> !i32-vec
+    (if (fx>= i end)
+      out
+      (let ((v (i32-vec-ref out (fx- i dist))))
+        (copy-match-nc-d3 (i32-vec-set out i v) (fx+ i 1) end dist))))
+
+  ;; Copies pixels in scan order for dist >= 2 without color-cache updates (dispatches 4x unrolled d==2 / d>=4).
+  (def- copy-match-nc ((out !i32-vec) (i i64) (end i64) (dist i64)) -> !i32-vec
+    (cond
+      ((fx>= dist 4) (copy-match-nc-d4 out i end dist))
+      ((fx= dist 2)
+       (let ((v0 (i32-vec-ref out (fx- i 2)))
+             (v1 (i32-vec-ref out (fx- i 1))))
+         (copy-match-nc-d2 out i end v0 v1)))
+      (t (copy-match-nc-d3 out i end dist))))
+
+  ;; Copies non-overlapping dist >= 4 runs with embedded color-cache at out[cbase..]: 4x unrolled + tail.
+  (def- copy-match-cc-d4 ((out !i32-vec) (i i64) (end i64) (dist i64) (cbase i64) (cb i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((s (fx- i dist))
+              (v0 (i32-vec-ref out s))
+              (v1 (i32-vec-ref out (fx+ s 1)))
+              (v2 (i32-vec-ref out (fx+ s 2)))
+              (v3 (i32-vec-ref out (fx+ s 3)))
+              ((o1 !i32-vec) (i32-vec-set out i v0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v0 cb)) v0))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 1) v1))
+              ((o4 !i32-vec) (i32-vec-set o3 (fx+ cbase (hash-inl v1 cb)) v1))
+              ((o5 !i32-vec) (i32-vec-set o4 (fx+ i 2) v2))
+              ((o6 !i32-vec) (i32-vec-set o5 (fx+ cbase (hash-inl v2 cb)) v2))
+              ((o7 !i32-vec) (i32-vec-set o6 (fx+ i 3) v3)))
+         (copy-match-cc-d4 (i32-vec-set o7 (fx+ cbase (hash-inl v3 cb)) v3) (fx+ i 4) end dist cbase cb)))
+      ((fx< i end)
+       (let* ((v (i32-vec-ref out (fx- i dist)))
+              ((o1 !i32-vec) (i32-vec-set out i v)))
+         (copy-match-cc-d4 (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))
+      (t out)))
+
+  ;; Copies pixels in scan order for dist >= 2 with embedded color-cache at out[cbase..] (dispatches 4x unrolled d>=4).
+  (def- copy-match-cc ((out !i32-vec) (i i64) (end i64) (dist i64) (cbase i64) (cb i64)) -> !i32-vec
+    (cond
+      ((fx>= dist 4) (copy-match-cc-d4 out i end dist cbase cb))
+      ((fx>= i end) out)
+      (t (let* ((v (i32-vec-ref out (fx- i dist)))
+                ((o1 !i32-vec) (i32-vec-set out i v)))
+           (copy-match-cc (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))))
+
+  ;; Continues directly inside the SAME FlatGroup when match ended intra-tile (i < i-end), else refreshes tile.
+  (def- resume-same-or-next ((m Model) (fg FlatGroup) (p i64) (i i64) (x i64) (y i64) (i-end i64)
+                              (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
+        ((fx< i i-end) (enter-flat-group m fg p i x y i-end out))
+        (t (let ((w (model-width m)))
+             (if (fx< x w)
+               (dispatch-tile m p i x y out)
+               (let* ((dy (fx/ x w))
+                      (nx (fx- x (fx* dy w)))
+                      (ny (fx+ y dy)))
+                 (dispatch-tile m p i nx ny out))))))))
+
+  ;; Fast inline LZ77 match decode for safe window (p1 <= safe-end + 15); stays in same FlatGroup if i1 < i-end!
+  (def- fast-match ((m Model) (fg FlatGroup) (s str) (w1 i64) (p1 i64) (u1 i64) (sym0 i64)
+                    (i i64) (x i64) (y i64) (i-end i64) (out !i32-vec)) -> !i32-vec
+    (let* ((li (fx- sym0 256))
+           (leb (if (fx< li 4) 0 (fxshr (fx- li 2) 1)))
+           (mlen (if (fx< li 4) (fx+ li 1)
+                   (fx+ (fxshl (fx+ 2 (fxand li 1)) leb) (fx+ (fxand w1 (fx- (fxshl 1 leb) 1)) 1))))
+           (p2 (fx+ p1 leb))
+           (u2 (fx+ u1 leb))
+           (w2 (fxshr w1 leb))
+           (dr (fast-sym-inl w2 (flatgroup-d-one fg) (flatgroup-d-mask fg) (flatgroup-d-tab fg)))
+           (dsym (fxshr dr 5))
+           (dn (fxand dr 31))
+           (p3 (fx+ p2 dn))
+           (u3 (fx+ u2 dn))
+           (deb (if (fx< dsym 4) 0 (fxshr (fx- dsym 2) 1)))
+           (w3
+             (cond
+               ((fx= deb 0) 0)
+               ((fx> (fx+ u3 deb) 49)
+                (fxshr (bytes-u56-at s (fxshr p3 3)) (fxand p3 7)))
+               (t (fxshr w2 dn))))
+           (dcode (if (fx< dsym 4) (fx+ dsym 1)
+                    (fx+ (fxshl (fx+ 2 (fxand dsym 1)) deb) (fx+ (fxand w3 (fx- (fxshl 1 deb) 1)) 1))))
+           (p4 (fx+ p3 deb))
+           (dist (distance (model-dmap m) dcode (model-width m)))
+           (n (model-count m)))
+      (if (or (fx> dist i) (fx> mlen (fx- n i)))
+        (finish-owned out (model-tbase m) -10 0 (model-rem-huff m))
+        (let ((i1 (fx+ i mlen))
+              (x1 (fx+ x mlen))
+              (cb (model-cache-bits m)))
+          (cond
+            ((fx= dist 1)
+             (let* ((v (i32-vec-ref out (fx- i 1)))
+                    ((o1 !i32-vec) (fill-match-i32 out i i1 v))
+                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+               (resume-same-or-next m fg p4 i1 x1 y i-end o2)))
+            ((fx= cb 0)
+             (let (((o1 !i32-vec) (copy-match-nc out i i1 dist)))
+               (resume-same-or-next m fg p4 i1 x1 y i-end o1)))
+            (t
+             (let (((o1 !i32-vec) (copy-match-cc out i i1 dist n cb)))
+               (resume-same-or-next m fg p4 i1 x1 y i-end o1))))))))
+
+  ;; Cold secondary-table fallback for one literal pixel in kind 0/1 (rgb+const-a) loops.
+  (def- lit-sec-ca ((w0 i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
+                    (masks i64) (a-hi i64)) -> (values i64 i64 i64)
+    (let* ((gr (fast-sym-inl w0 -1 (fxand masks 2047) g-tab))
+           (sym0 (fxshr gr 5))
+           (gn (fxand gr 31)))
+      (if (fx>= sym0 256)
+        (values sym0 gn 0)
+        (let* ((w1 (fxshr w0 gn))
+               (rr (fast-sym-inl w1 -1 (fxand (fxshr masks 11) 2047) r-tab))
+               (rv (fxshr rr 5)) (rn (fxand rr 31))
+               (w2 (fxshr w1 rn))
+               (br (fast-sym-inl w2 -1 (fxand (fxshr masks 22) 2047) b-tab))
+               (bv (fxshr br 5)) (bn (fxand br 31)))
+          (values sym0 (fx+ gn (fx+ rn bn)) (fxor a-hi (fxor (fxshl rv 16) (fxor (fxshl sym0 8) bv))))))))
+
+  ;; Writes non-match leaf exit state (p, i, tag=0) into trailer out[tb..tb+2].
+  (def- leaf-exit-plain ((out !i32-vec) (tb i64) (p i64) (i i64)) -> !i32-vec
+    (let* (((o1 !i32-vec) (i32-vec-set out tb p))
+           ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 1) i)))
+      (i32-vec-set o2 (fx+ tb 2) 0)))
+
+  ;; Writes match leaf exit state (p, i, bit30|(sym0<<5)|gn) into trailer out[tb..tb+2] to skip g-tab re-lookup.
+  (def- leaf-exit-match ((out !i32-vec) (tb i64) (p i64) (i i64) (sym0 i64) (gn i64)) -> !i32-vec
+    (let* (((o1 !i32-vec) (i32-vec-set out tb p))
+           ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 1) i)))
+      (i32-vec-set o2 (fx+ tb 2) (fxor 1073741824 (fxor (fxshl sym0 5) gn)))))
+
+  ;; Ultra-tight 10-param literal loop for cache-bits == 0, kind == 0 (all masks=1023, alpha residual=0 -> photo1080_ll!).
+  ;; Decodes 2 pixels from ONE bytes-u56-at load whenever pixel 1 <= 19 bits (19 + 10 + 10 + 10 = 49 valid bits!).
+  ;; Stores (p, i, match-tag) in out[tbase..tbase+2] on exit (tile end, match, or safe-end).
+  (def- fast-lit-nc-1023 ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
+                          (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
+    (if (or (fx>= i i-end) (fx> p safe-end))
+      (leaf-exit-plain out tbase p i)
+      (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+             (ge (i32-vec-ref g-tab (fxand w0 1023)))
+             (gn (fxand ge 15)))
+        (if (fx> gn 0)
+          (let ((sym0 (fxshr ge 4)))
+            (if (fx>= sym0 256)
+              (leaf-exit-match out tbase p i sym0 gn)
+              (let* ((w1 (fxshr w0 gn))
+                     (re (i32-vec-ref r-tab (fxand w1 1023)))
+                     (rn (fxand re 15)))
+                (if (fx> rn 0)
+                  (let* ((w2 (fxshr w1 rn))
+                         (be (i32-vec-ref b-tab (fxand w2 1023)))
+                         (bn (fxand be 15)))
+                    (if (fx> bn 0)
+                      (let* ((b1 (fx+ gn (fx+ rn bn)))
+                             (v1 (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4))))
+                             ((o1 !i32-vec) (i32-vec-set out i v1))
+                             (i1 (fx+ i 1))
+                             (p1 (fx+ p b1)))
+                        ;; 2nd pixel directly from same 56-bit word whenever remaining bits cover each 10-bit lookup (<= 49b).
+                        (if (and (fx< i1 i-end) (fx<= b1 29))
+                          (let* ((wa (fxshr w2 bn))
+                                 (ge2 (i32-vec-ref g-tab (fxand wa 1023)))
+                                 (gn2 (fxand ge2 15))
+                                 (sym2 (fxshr ge2 4))
+                                 (u1 (fx+ b1 gn2)))
+                            (if (and (fx> gn2 0) (fx< sym2 256) (fx<= u1 29))
+                              (let* ((wb (fxshr wa gn2))
+                                     (re2 (i32-vec-ref r-tab (fxand wb 1023)))
+                                     (rn2 (fxand re2 15))
+                                     (u2 (fx+ u1 rn2)))
+                                (if (and (fx> rn2 0) (fx<= u2 39))
+                                  (let* ((wc (fxshr wb rn2))
+                                         (be2 (i32-vec-ref b-tab (fxand wc 1023)))
+                                         (bn2 (fxand be2 15)))
+                                    (if (fx> bn2 0)
+                                      (let ((v2 (fxor (fxshl (fxshr re2 4) 16) (fxor (fxshl sym2 8) (fxshr be2 4)))))
+                                        (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab
+                                                          (fx+ p (fx+ u2 bn2)) (fx+ i1 1) i-end tbase
+                                                          (i32-vec-set o1 i1 v2)))
+                                      (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
+                                  (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
+                              (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
+                          (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
+                      (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab 4292869119 0)
+                        (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab (fx+ p nb) (fx+ i 1) i-end tbase
+                                          (i32-vec-set out i v)))))
+                  (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab 4292869119 0)
+                    (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab (fx+ p nb) (fx+ i 1) i-end tbase
+                                      (i32-vec-set out i v)))))))
+          (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab 4292869119 0)
+            (if (fx>= s0 256)
+              (leaf-exit-match out tbase p i s0 nb)
+              (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab (fx+ p nb) (fx+ i 1) i-end tbase
+                                (i32-vec-set out i v))))))))
+
+  ;; Tight 12-param literal loop for cache-bits == 0, kind == 1 (general masks, const alpha, 2px chain on b1 <= 19).
+  (def- fast-lit-nc-ca ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
+                        (masks i64) (a-hi i64) (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
+    (if (or (fx>= i i-end) (fx> p safe-end))
+      (leaf-exit-plain out tbase p i)
+      (let* ((gm (fxand masks 2047))
+             (rm (fxand (fxshr masks 11) 2047))
+             (bm (fxshr masks 22))
+             (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+             (ge (i32-vec-ref g-tab (fxand w0 gm)))
+             (gn (fxand ge 15)))
+        (if (fx> gn 0)
+          (let ((sym0 (fxshr ge 4)))
+            (if (fx>= sym0 256)
+              (leaf-exit-match out tbase p i sym0 gn)
+              (let* ((w1 (fxshr w0 gn))
+                     (re (i32-vec-ref r-tab (fxand w1 rm)))
+                     (rn (fxand re 15)))
+                (if (fx> rn 0)
+                  (let* ((w2 (fxshr w1 rn))
+                         (be (i32-vec-ref b-tab (fxand w2 bm)))
+                         (bn (fxand be 15)))
+                    (if (fx> bn 0)
+                      (let* ((b1 (fx+ gn (fx+ rn bn)))
+                             (v1 (fxor a-hi (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4)))))
+                             ((o1 !i32-vec) (i32-vec-set out i v1))
+                             (i1 (fx+ i 1))
+                             (p1 (fx+ p b1)))
+                        (if (and (fx< i1 i-end) (fx<= b1 19))
+                          (let* ((wa (fxshr w2 bn))
+                                 (ge2 (i32-vec-ref g-tab (fxand wa gm)))
+                                 (gn2 (fxand ge2 15))
+                                 (sym2 (fxshr ge2 4)))
+                            (if (and (fx> gn2 0) (fx< sym2 256))
+                              (let* ((wb (fxshr wa gn2))
+                                     (re2 (i32-vec-ref r-tab (fxand wb rm)))
+                                     (rn2 (fxand re2 15)))
+                                (if (fx> rn2 0)
+                                  (let* ((wc (fxshr wb rn2))
+                                         (be2 (i32-vec-ref b-tab (fxand wc bm)))
+                                         (bn2 (fxand be2 15)))
+                                    (if (fx> bn2 0)
+                                      (let ((v2 (fxor a-hi (fxor (fxshl (fxshr re2 4) 16) (fxor (fxshl sym2 8) (fxshr be2 4))))))
+                                        (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi
+                                                        (fx+ p1 (fx+ gn2 (fx+ rn2 bn2))) (fx+ i1 1) i-end tbase
+                                                        (i32-vec-set o1 i1 v2)))
+                                      (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi p1 i1 i-end tbase o1)))
+                                  (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi p1 i1 i-end tbase o1)))
+                              (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi p1 i1 i-end tbase o1)))
+                          (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi p1 i1 i-end tbase o1)))
+                      (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab masks a-hi)
+                        (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi
+                                        (fx+ p nb) (fx+ i 1) i-end tbase (i32-vec-set out i v)))))
+                  (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab masks a-hi)
+                    (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi
+                                    (fx+ p nb) (fx+ i 1) i-end tbase (i32-vec-set out i v)))))))
+          (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab masks a-hi)
+            (if (fx>= s0 256)
+              (leaf-exit-match out tbase p i s0 nb)
+              (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi
+                              (fx+ p nb) (fx+ i 1) i-end tbase (i32-vec-set out i v))))))))
+
+  ;; Tight 10-param literal+cache loop for cache-bits > 0, kind == 0 (all masks=1023, alpha=0 -> sticker1024_ll!).
+  ;; Chains 2nd primary token on both literals (b1 <= 19) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
+  (def- fast-lit-cc-1023 ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
+                          (cb i64) (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
+    (if (or (fx>= i i-end) (fx> p safe-end))
+      (leaf-exit-plain out (fx+ cbase (fxshl 1 cb)) p i)
+      (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+             (ge (i32-vec-ref g-tab (fxand w0 1023)))
+             (gn0 (fxand ge 15))
+             (gr (if (fx> gn0 0)
+                   (fxor (fxshl (fxshr ge 4) 5) gn0)
+                   (let* ((sb (fxand (fxshr ge 4) 15))
+                          (ge2 (i32-vec-ref g-tab (fx+ (fxshr ge 8) (fxand (fxshr w0 10) (fx- (fxshl 1 sb) 1))))))
+                     (fxor (fxshl (fxshr ge2 4) 5) (fx+ 10 (fxand ge2 15))))))
+             (sym0 (fxshr gr 5))
+             (gn (fxand gr 31)))
+        (cond
+          ((fx< sym0 256)
+           (let* ((w1 (fxshr w0 gn))
+                  (re (i32-vec-ref r-tab (fxand w1 1023)))
+                  (rn (fxand re 15)))
+             (if (fx> rn 0)
+               (let* ((w2 (fxshr w1 rn))
+                      (be (i32-vec-ref b-tab (fxand w2 1023)))
+                      (bn (fxand be 15)))
+                 (if (fx> bn 0)
+                   (let* ((b1 (fx+ gn (fx+ rn bn)))
+                          (v1 (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4))))
+                          ((o1 !i32-vec) (i32-vec-set out i v1))
+                          ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                          (i1 (fx+ i 1))
+                          (p1 (fx+ p b1)))
+                     (if (and (fx< i1 i-end) (fx<= b1 19))
+                       (let* ((wa (fxshr w2 bn))
+                              (ge2 (i32-vec-ref g-tab (fxand wa 1023)))
+                              (gn2 (fxand ge2 15))
+                              (sym2 (fxshr ge2 4)))
+                         (if (and (fx> gn2 0) (fx< sym2 256))
+                           (let* ((wb (fxshr wa gn2))
+                                  (re2 (i32-vec-ref r-tab (fxand wb 1023)))
+                                  (rn2 (fxand re2 15)))
+                             (if (fx> rn2 0)
+                               (let* ((wc (fxshr wb rn2))
+                                      (be2 (i32-vec-ref b-tab (fxand wc 1023)))
+                                      (bn2 (fxand be2 15)))
+                                 (if (fx> bn2 0)
+                                   (let* ((v2 (fxor (fxshl (fxshr re2 4) 16) (fxor (fxshl sym2 8) (fxshr be2 4))))
+                                          ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                                     (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb
+                                                       (fx+ p1 (fx+ gn2 (fx+ rn2 bn2))) (fx+ i1 1) i-end cbase
+                                                       (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                                   (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2)))
+                               (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2)))
+                           (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2)))
+                       (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2)))
+                   (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab 4292869119 0)
+                     (let (((o1 !i32-vec) (i32-vec-set out i v)))
+                       (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb
+                                         (fx+ p nb) (fx+ i 1) i-end cbase
+                                         (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v))))))
+               (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab 4292869119 0)
+                 (let (((o1 !i32-vec) (i32-vec-set out i v)))
+                   (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb
+                                     (fx+ p nb) (fx+ i 1) i-end cbase
+                                     (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v)))))))
+          ((fx< sym0 280)
+           (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i sym0 gn))
+          (t
+           ;; Cache hit: emit v1 + reinsert, then chain 2nd primary cache hit when (fx< i1 i-end) and gn <= 10.
+           (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- sym0 280))))
+                  ((o1 !i32-vec) (i32-vec-set out i v1))
+                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                  (i1 (fx+ i 1))
+                  (p1 (fx+ p gn)))
+             (if (and (fx< i1 i-end) (fx<= gn 10))
+               (let* ((wa (fxshr w0 gn))
+                      (ge2 (i32-vec-ref g-tab (fxand wa 1023)))
+                      (gn2 (fxand ge2 15))
+                      (sym2 (fxshr ge2 4)))
+                 (if (and (fx> gn2 0) (fx>= sym2 280))
+                   (let* ((v2 (i32-vec-ref o2 (fx+ cbase (fx- sym2 280))))
+                          ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                     (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb (fx+ p1 gn2) (fx+ i1 1) i-end cbase
+                                       (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                   (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2)))
+               (fast-lit-cc-1023 s safe-end g-tab r-tab b-tab cb p1 i1 i-end cbase o2))))))))
+
+  ;; Tight 12-param literal+cache loop for cache-bits > 0, kind == 1 (embedded cache at out[cbase..]).
+  ;; masks-cb packs: bits 0..10 = g-mask, 11..21 = r-mask, 22..32 = b-mask, 33..37 = cache-bits.
+  ;; Chains 2nd primary token on both literals (b1 <= 19) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
+  (def- fast-lit-cc-ca ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
+                        (masks-cb i64) (a-hi i64) (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
+    (let ((cb (fxshr masks-cb 33)))
+      (if (or (fx>= i i-end) (fx> p safe-end))
+        (leaf-exit-plain out (fx+ cbase (fxshl 1 cb)) p i)
+        (let* ((gm (fxand masks-cb 2047))
+               (rm (fxand (fxshr masks-cb 11) 2047))
+               (bm (fxand (fxshr masks-cb 22) 2047))
+               (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+               (ge (i32-vec-ref g-tab (fxand w0 gm)))
+               (gn0 (fxand ge 15))
+               (gr (if (fx> gn0 0)
+                     (fxor (fxshl (fxshr ge 4) 5) gn0)
+                     (let* ((sb (fxand (fxshr ge 4) 15))
+                            (ge2 (i32-vec-ref g-tab (fx+ (fxshr ge 8) (fxand (fxshr w0 10) (fx- (fxshl 1 sb) 1))))))
+                       (fxor (fxshl (fxshr ge2 4) 5) (fx+ 10 (fxand ge2 15))))))
+               (sym0 (fxshr gr 5))
+               (gn (fxand gr 31)))
+          (cond
+            ((fx< sym0 256)
+             (let* ((w1 (fxshr w0 gn))
+                    (re (i32-vec-ref r-tab (fxand w1 rm)))
+                    (rn (fxand re 15)))
+               (if (fx> rn 0)
+                 (let* ((w2 (fxshr w1 rn))
+                        (be (i32-vec-ref b-tab (fxand w2 bm)))
+                        (bn (fxand be 15)))
+                   (if (fx> bn 0)
+                     (let* ((b1 (fx+ gn (fx+ rn bn)))
+                            (v1 (fxor a-hi (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4)))))
+                            ((o1 !i32-vec) (i32-vec-set out i v1))
+                            ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                            (i1 (fx+ i 1))
+                            (p1 (fx+ p b1)))
+                       (if (and (fx< i1 i-end) (fx<= b1 19))
+                         (let* ((wa (fxshr w2 bn))
+                                (ge2 (i32-vec-ref g-tab (fxand wa gm)))
+                                (gn2 (fxand ge2 15))
+                                (sym2 (fxshr ge2 4)))
+                           (if (and (fx> gn2 0) (fx< sym2 256))
+                             (let* ((wb (fxshr wa gn2))
+                                    (re2 (i32-vec-ref r-tab (fxand wb rm)))
+                                    (rn2 (fxand re2 15)))
+                               (if (fx> rn2 0)
+                                 (let* ((wc (fxshr wb rn2))
+                                        (be2 (i32-vec-ref b-tab (fxand wc bm)))
+                                        (bn2 (fxand be2 15)))
+                                   (if (fx> bn2 0)
+                                     (let* ((v2 (fxor a-hi (fxor (fxshl (fxshr re2 4) 16) (fxor (fxshl sym2 8) (fxshr be2 4)))))
+                                            ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                                       (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi
+                                                       (fx+ p1 (fx+ gn2 (fx+ rn2 bn2))) (fx+ i1 1) i-end cbase
+                                                       (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                                     (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
+                                 (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
+                             (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
+                         (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
+                     (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab (fxand masks-cb 8589934591) a-hi)
+                       (let (((o1 !i32-vec) (i32-vec-set out i v)))
+                         (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi
+                                         (fx+ p nb) (fx+ i 1) i-end cbase
+                                         (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v))))))
+                 (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab (fxand masks-cb 8589934591) a-hi)
+                   (let (((o1 !i32-vec) (i32-vec-set out i v)))
+                     (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi
+                                     (fx+ p nb) (fx+ i 1) i-end cbase
+                                     (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v)))))))
+            ((fx< sym0 280)
+             (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i sym0 gn))
+            (t
+             ;; Cache hit: emit v1 + reinsert, then chain 2nd primary cache hit when (fx< i1 i-end) and gn <= 10.
+             (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- sym0 280))))
+                    ((o1 !i32-vec) (i32-vec-set out i v1))
+                    ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                    (i1 (fx+ i 1))
+                    (p1 (fx+ p gn)))
+               (if (and (fx< i1 i-end) (fx<= gn 10))
+                 (let* ((wa (fxshr w0 gn))
+                        (ge2 (i32-vec-ref g-tab (fxand wa gm)))
+                        (gn2 (fxand ge2 15))
+                        (sym2 (fxshr ge2 4)))
+                   (if (and (fx> gn2 0) (fx>= sym2 280))
+                     (let* ((v2 (i32-vec-ref o2 (fx+ cbase (fx- sym2 280))))
+                            ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                       (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi (fx+ p1 gn2) (fx+ i1 1) i-end cbase
+                                       (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                     (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
+                 (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))))))))
+
+  ;; Tight 10-param palette/G-only loop for kind == 2 (R/B/A all singletons, e.g. ui840_ll; 2 tokens per u56 load!).
+  ;; gm-cb packs: bits 0..10 = g-mask, bits 11..15 = cache-bits.
+  (def- fast-lit-gonly ((s str) (safe-end i64) (g-tab i32-vec) (gm-cb i64) (const-px i64)
+                        (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
+    (let ((cb (fxshr gm-cb 11)))
+      (if (or (fx>= i i-end) (fx> p safe-end))
+        (leaf-exit-plain out (if (fx= cb 0) cbase (fx+ cbase (fxshl 1 cb))) p i)
+        (let* ((gm (fxand gm-cb 2047))
+               (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+               (ge (i32-vec-ref g-tab (fxand w0 gm)))
+               (gn0 (fxand ge 15))
+               (gr (if (fx> gn0 0)
+                     (fxor (fxshl (fxshr ge 4) 5) gn0)
+                     (let* ((sb (fxand (fxshr ge 4) 15))
+                            (ge2 (i32-vec-ref g-tab (fx+ (fxshr ge 8) (fxand (fxshr w0 10) (fx- (fxshl 1 sb) 1))))))
+                       (fxor (fxshl (fxshr ge2 4) 5) (fx+ 10 (fxand ge2 15))))))
+               (sym0 (fxshr gr 5))
+               (gn (fxand gr 31)))
+          (cond
+            ((fx< sym0 256)
+             (let* ((v (fxor const-px (fxshl sym0 8)))
+                    ((o1 !i32-vec) (i32-vec-set out i v))
+                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) o1))
+                    (i1 (fx+ i 1))
+                    (p1 (fx+ p gn)))
+               ;; 2nd token from same 56-bit word when gn <= 34 (at least 15 valid bits remain!)
+               (if (and (fx< i1 i-end) (fx<= gn 34))
+                 (let* ((wa (fxshr w0 gn))
+                        (ge2 (i32-vec-ref g-tab (fxand wa gm)))
+                        (gn2 (fxand ge2 15))
+                        (sym2 (fxshr ge2 4)))
+                   (cond
+                     ((and (fx> gn2 0) (fx< sym2 256))
+                      (let* ((v2 (fxor const-px (fxshl sym2 8)))
+                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2))
+                             ((o4 !i32-vec) (if (fx> cb 0) (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2) o3)))
+                        (fast-lit-gonly s safe-end g-tab gm-cb const-px (fx+ p1 gn2) (fx+ i1 1) i-end cbase o4)))
+                     ((and (fx> gn2 0) (fx>= sym2 280))
+                      (let* ((v2 (i32-vec-ref o2 (fx+ cbase (fx- sym2 280))))
+                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                        (fast-lit-gonly s safe-end g-tab gm-cb const-px (fx+ p1 gn2) (fx+ i1 1) i-end cbase
+                                        (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2))))
+                     (t (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2))))
+                 (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2))))
+            ((fx< sym0 280)
+             (leaf-exit-match out (if (fx= cb 0) cbase (fx+ cbase (fxshl 1 cb))) p i sym0 gn))
+            (t
+             ;; Cache hit: emit v1 + reinsert, then chain 2nd primary token when (fx< i1 i-end) and gn <= 10.
+             (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- sym0 280))))
+                    ((o1 !i32-vec) (i32-vec-set out i v1))
+                    ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                    (i1 (fx+ i 1))
+                    (p1 (fx+ p gn)))
+               (if (and (fx< i1 i-end) (fx<= gn 10))
+                 (let* ((wa (fxshr w0 gn))
+                        (ge2 (i32-vec-ref g-tab (fxand wa gm)))
+                        (gn2 (fxand ge2 15))
+                        (sym2 (fxshr ge2 4)))
+                   (cond
+                     ((and (fx> gn2 0) (fx>= sym2 280))
+                      (let* ((v2 (i32-vec-ref o2 (fx+ cbase (fx- sym2 280))))
+                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                        (fast-lit-gonly s safe-end g-tab gm-cb const-px (fx+ p1 gn2) (fx+ i1 1) i-end cbase
+                                        (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2))))
+                     ((and (fx> gn2 0) (fx< sym2 256))
+                      (let* ((v2 (fxor const-px (fxshl sym2 8)))
+                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                        (fast-lit-gonly s safe-end g-tab gm-cb const-px (fx+ p1 gn2) (fx+ i1 1) i-end cbase
+                                        (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2))))
+                     (t (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2))))
+                 (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2)))))))))
+
+  ;; Primary-hit decode for a single Huffman channel with fallback to fast-sym-inl.
+  (def- fast-chan-prim ((w i64) (one i64) (mask i64) (tab i32-vec)) -> i64
+    (if (fx>= one 0)
+      (fxshl one 5)
+      (let* ((e (i32-vec-ref tab (fxand w mask)))
+             (nb (fxand e 15)))
+        (if (fx> nb 0)
+          (fxor (fxshl (fxshr e 4) 5) nb)
+          (fast-sym-inl w -1 mask tab)))))
+
+  ;; General safe-window tile loop for kind == 3 (variable alpha or arbitrary singleton combinations).
+  ;; Uses primary-hit branch elision on all 4 channels before falling back to secondary table lookups.
+  (def- fast-tile-gen ((m Model) (fg FlatGroup) (s str) (safe-end i64) (cb i64)
+                       (p i64) (i i64) (i-end i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx>= i i-end)
+         (cond
+           ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
+           ((fx= x (model-width m)) (dispatch-tile m p i 0 (fx+ y 1) out))
+           (t (dispatch-tile m p i x y out))))
+        ((fx> p safe-end) (tail-loop m p i x y out))
+        (t
+         (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (gr (fast-chan-prim w0 (flatgroup-g-one fg) (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+                (sym0 (fxshr gr 5))
+                (gn (fxand gr 31))
+                (p1 (fx+ p gn))
+                (w1 (fxshr w0 gn)))
+           (cond
+             ((fx< sym0 256)
+              (let* ((rr (fast-chan-prim w1 (flatgroup-r-one fg) (flatgroup-r-mask fg) (flatgroup-r-tab fg)))
+                     (rv (fxshr rr 5))
+                     (rn (fxand rr 31))
+                     (p2 (fx+ p1 rn))
+                     (w2 (fxshr w1 rn))
+                     (br (fast-chan-prim w2 (flatgroup-b-one fg) (flatgroup-b-mask fg) (flatgroup-b-tab fg)))
+                     (bv (fxshr br 5))
+                     (bn (fxand br 31))
+                     (p3 (fx+ p2 bn))
+                     (u3 (fx+ gn (fx+ rn bn)))
+                     (ao (flatgroup-a-one fg))
+                     (wa
+                       (cond
+                         ((fx>= ao 0) 0)
+                         ((fx> u3 34)
+                          (fxshr (bytes-u56-at s (fxshr p3 3)) (fxand p3 7)))
+                         (t (fxshr w2 bn))))
+                     (ar (fast-chan-prim wa ao (flatgroup-a-mask fg) (flatgroup-a-tab fg)))
+                     (av (fxshr ar 5))
+                     (an (fxand ar 31))
+                     (v (pack-s32-argb av rv sym0 bv))
+                     ((o1 !i32-vec) (i32-vec-set out i v))
+                     ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                (fast-tile-gen m fg s safe-end cb (fx+ p3 an) (fx+ i 1) i-end (fx+ x 1) y o2)))
+             ((fx< sym0 280)
+              (fast-match m fg s w1 p1 gn sym0 i x y i-end out))
+             (t
+              (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
+                     ((o1 !i32-vec) (i32-vec-set out i v)))
+                (fast-tile-gen m fg s safe-end cb p1 (fx+ i 1) i-end (fx+ x 1) y
+                               (i32-vec-set o1 (fx+ n (hash-inl v cb)) v))))))))))
+
+  ;; Handles exit from specialized leaf literal loops (tile end, match token, or safe-end tail handoff).
+  ;; Consumes and immediately clears bit-30 match handoff tag in out[tb + 2] to skip redundant g-tab lookup.
+  (def- resume-after-leaf ((m Model) (fg FlatGroup) (x0 i64) (i0 i64) (y i64) (i-end i64)
+                           (out !i32-vec)) -> !i32-vec
+    (let* ((n (model-count m))
+           (tb (model-tbase m))
+           (p (i32-vec-ref out tb))
+           (i (i32-vec-ref out (fx+ tb 1)))
+           (tag (i32-vec-ref out (fx+ tb 2)))
+           (x (fx+ x0 (fx- i i0))))
+      (cond
+        ((fx>= tag 1073741824)
+         (let* (((o0 !i32-vec) (i32-vec-set out (fx+ tb 2) 0))
+                (s (model-s m))
+                (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (sym0 (fxand (fxshr tag 5) 511))
+                (gn (fxand tag 31)))
+           (fast-match m fg s (fxshr w0 gn) (fx+ p gn) gn sym0 i x y i-end o0)))
+        ((fx= i n) (finish-owned out tb 0 p (model-rem-huff m)))
+        ((fx>= i i-end)
+         (if (fx= x (model-width m)) (dispatch-tile m p i 0 (fx+ y 1) out) (dispatch-tile m p i x y out)))
+        ((fx> p (model-safe-end m)) (tail-loop m p i x y out))
+        (t
+         (let* ((s (model-s m))
+                (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (gr (fast-sym-inl w0 -1 (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+                (sym0 (fxshr gr 5))
+                (gn (fxand gr 31)))
+           (fast-match m fg s (fxshr w0 gn) (fx+ p gn) gn sym0 i x y i-end out))))))
+
+  ;; Dispatches into the specialized leaf inner loop for already-selected FlatGroup fg over [i, i-end).
+  (def- enter-flat-group ((m Model) (fg FlatGroup) (p i64) (i i64) (x i64) (y i64) (i-end i64)
+                          (out !i32-vec)) -> !i32-vec
+    (let ((safe-end (model-safe-end m)))
+      (if (fx> p safe-end)
+        (tail-loop m p i x y out)
+        (let ((kind (flatgroup-kind fg))
+              (cb (model-cache-bits m))
+              (s (model-s m))
+              (n (model-count m))
+              (tb (model-tbase m)))
+          (cond
+            ((and (fx= kind 0) (fx= cb 0))
+             (let (((o1 !i32-vec) (fast-lit-nc-1023 s safe-end (flatgroup-g-tab fg)
+                                                    (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                                    p i i-end tb out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((and (fx= kind 1) (fx= cb 0))
+             (let (((o1 !i32-vec) (fast-lit-nc-ca s safe-end (flatgroup-g-tab fg)
+                                                  (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                                  (flatgroup-masks-rgb fg) (flatgroup-const-px fg)
+                                                  p i i-end tb out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((fx= kind 0)
+             (let (((o1 !i32-vec) (fast-lit-cc-1023 s safe-end (flatgroup-g-tab fg)
+                                                    (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                                    cb p i i-end n out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((fx= kind 1)
+             (let* ((mcb (fxor (flatgroup-masks-rgb fg) (fxshl cb 33)))
+                    ((o1 !i32-vec) (fast-lit-cc-ca s safe-end (flatgroup-g-tab fg)
+                                                   (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                                   mcb (flatgroup-const-px fg) p i i-end n out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((fx= kind 2)
+             (let* ((gmcb (fxor (flatgroup-g-mask fg) (fxshl cb 11)))
+                    ((o1 !i32-vec) (fast-lit-gonly s safe-end (flatgroup-g-tab fg) gmcb
+                                                   (flatgroup-const-px fg) p i i-end n out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            (t (fast-tile-gen m fg s safe-end cb p i i-end x y out)))))))
+
+  ;; Selects active tile FlatGroup once per horizontal tile span (checks i == n FIRST!) and enters specialized loop.
+  (def- dispatch-tile ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
+        ((fx> p (model-safe-end m)) (tail-loop m p i x y out))
+        (t
+         (let* ((w (model-width m))
+                (shift (model-shift m))
+                (tex (if (fx= shift 0) w
+                       (let ((te (fxshl (fx+ (fxshr x shift) 1) shift))) (if (fx< te w) te w))))
+                (i-end (fx+ i (fx- tex x)))
+                (fg (group-at-xy m x y)))
+           (enter-flat-group m fg p i x y i-end out))))))
+
+  ;; Checked symbol read for tail-loop using FlatGroup fields (exact truncation down to the final bit).
+  (def- tail-read-sym ((in h/BitInput) (p i64) (one i64) (mask i64) (tab i32-vec)) -> i64
+    (let ((end (h/bitinput-end in)))
+      (cond
+        ((or (fx< p 0) (fx> p end)) -1)
+        ((fx>= one 0) (fxor (fxshl p 12) one))
+        ((fx<= (fx- end p) 0) -1)
+        (t
+         (let* ((avail (fx- end p))
+                (w (h/read-bits in p (if (fx< avail 15) avail 15)))
+                (e (i32-vec-ref tab (fxand w mask)))
+                (nb (fxand e 15)))
+           (cond
+             ((fx> nb 0)
+              (if (fx<= nb avail) (fxor (fxshl (fx+ p nb) 12) (fxshr e 4)) -1))
+             ((fx<= avail 10) -1)
+             (t
+              (let* ((sb (fxand (fxshr e 4) 15))
+                     (e2 (i32-vec-ref tab (fx+ (fxshr e 8) (fxand (fxshr w 10) (fx- (fxshl 1 sb) 1)))))
+                     (tot (fx+ 10 (fxand e2 15))))
+                (if (fx<= tot avail) (fxor (fxshl (fx+ p tot) 12) (fxshr e2 4)) -1)))))))))
+
+  ;; Checked tail decoder used once p > end - 128 (exact truncation down to the final bit).
+  (def- tail-loop ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m))
+          (tb (model-tbase m)))
+      (if (fx= i n)
+        (finish-owned out tb 0 p (model-rem-huff m))
+        (let* ((w (model-width m))
+               (cx (if (fx= x w) 0 x))
+               (cy (if (fx= x w) (fx+ y 1) y))
+               (fg (group-at-xy m cx cy))
+               (in (model-in m))
+               (s (tail-read-sym in p (flatgroup-g-one fg) (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+               (sym0 (fxand s 4095))
+               (q (fxshr s 12))
+               (cb (model-cache-bits m)))
+          (cond
+            ((fx< s 0) (finish-owned out tb -7 0 (model-rem-huff m)))
+            ((fx< sym0 256)
+             (let* ((r (tail-read-sym in q (flatgroup-r-one fg) (flatgroup-r-mask fg) (flatgroup-r-tab fg)))
+                    (b (if (fx< r 0) -1 (tail-read-sym in (fxshr r 12) (flatgroup-b-one fg) (flatgroup-b-mask fg) (flatgroup-b-tab fg))))
+                    (a (if (fx< b 0) -1 (tail-read-sym in (fxshr b 12) (flatgroup-a-one fg) (flatgroup-a-mask fg) (flatgroup-a-tab fg)))))
+               (if (fx< a 0)
+                 (finish-owned out tb -8 0 (model-rem-huff m))
+                 (let* ((v (pack-s32-argb (fxand a 255) (fxand r 255) sym0 (fxand b 255)))
+                        ((o1 !i32-vec) (i32-vec-set out i v))
+                        ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                   (tail-loop m (fxshr a 12) (fx+ i 1) (fx+ cx 1) cy o2)))))
+            ((fx< sym0 280)
+             (let* ((length0 (prefix in q (fx- sym0 256)))
+                    (ds (if (fx< length0 0) -1
+                          (tail-read-sym in (fxshr length0 21) (flatgroup-d-one fg) (flatgroup-d-mask fg) (flatgroup-d-tab fg))))
+                    (val (if (fx< ds 0) -1 (prefix in (fxshr ds 12) (fxand ds 4095)))))
+               (if (fx< val 0)
+                 (finish-owned out tb -9 0 (model-rem-huff m))
+                 (let* ((mlen (fxand length0 2097151))
+                        (dist (distance (model-dmap m) (fxand val 2097151) w)))
+                   (if (or (fx> dist i) (fx> mlen (fx- n i)))
+                     (finish-owned out tb -10 0 (model-rem-huff m))
+                     (let ((i1 (fx+ i mlen)) (x1 (fx+ cx mlen)))
+                       (cond
+                         ((fx= dist 1)
+                          (let* ((v (i32-vec-ref out (fx- i 1)))
+                                 ((o1 !i32-vec) (fill-match-i32 out i i1 v))
+                                 ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                            (resume-same-or-next m fg (fxshr val 21) i1 x1 cy 0 o2)))
+                         ((fx= cb 0)
+                          (let (((o1 !i32-vec) (copy-match-nc out i i1 dist)))
+                            (resume-same-or-next m fg (fxshr val 21) i1 x1 cy 0 o1)))
+                         (t
+                          (let (((o1 !i32-vec) (copy-match-cc out i i1 dist n cb)))
+                            (resume-same-or-next m fg (fxshr val 21) i1 x1 cy 0 o1))))))))))
+            (t
+             (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
+                    ((o1 !i32-vec) (i32-vec-set out i v)))
+               (tail-loop m q (fx+ i 1) (fx+ cx 1) cy
+                          (i32-vec-set o1 (fx+ n (hash-inl v cb)) v)))))))))
+
+  ;; Phase 1 validation & group parsing; allocates (n + cache-size + 3) ONLY after all Huffman tables succeed.
+  (def- with-meta-owned ((in h/BitInput) (p i64) (w i64) (height i64) (shift i64) (meta i32-vec)
+                         (count i64) (cache i64) (limit i64) (rem-huff i64)) -> !i32-vec
+    (let ((cache-size (if (fx= cache 0) 0 (fxshl 1 cache))))
+      (if (or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in p)))
+        (err-trailer -5 rem-huff)
+        (match (read-groups in p count (fx+ 280 cache-size) rem-huff nil)
+          ((res/Err e) (err-trailer (err-msg-code e) rem-huff))
+          ((res/Ok gr)
+           (let* ((n (fx* w height))
+                  (tbase (fx+ n cache-size))
+                  (safe-end (fx- (h/bitinput-end in) 128))
+                  (m (make-model in (h/bitinput-data in) safe-end w n tbase shift (ceil-shift w shift)
+                                 meta (groupsres-groups gr) cache (distance-map) (groupsres-rem gr))))
+             (dispatch-tile m (groupsres-next gr) 0 0 0 (i32-vec-make (fx+ tbase 3) 0))))))))
+
+  ;; Decodes optional entropy sub-image via decode-pixels-owned (threading rem-huff) before reading groups.
+  (def- decode-model-owned ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (cache i64)
+                            (limit i64) (max-pixels i64) (rem-huff i64)) -> !i32-vec
+    (let* ((flag (if main (h/read-bits in p 1) 0)) (q (if main (fx+ p 1) p)))
+      (cond
+        ((fx< flag 0) (err-trailer -3 rem-huff))
+        ((fx= flag 0) (with-meta-owned in q w height 0 (i32-vec-make 0 0) 1 cache limit rem-huff))
+        (t (let ((shift (h/read-bits in q 3)))
+             (if (fx< shift 0)
+               (err-trailer -4 rem-huff)
+               (let* ((bits (fx+ shift 2))
+                      (ew (ceil-shift w bits))
+                      (eh (ceil-shift height bits))
+                      (epix (decode-pixels-owned in (fx+ q 3) ew eh nil limit max-pixels rem-huff))
+                      (elen (i32-vec-len epix))
+                      (est (i32-vec-ref epix (fx- elen 3)))
+                      (enext (i32-vec-ref epix (fx- elen 2)))
+                      (erem (i32-vec-ref epix (fx- elen 1))))
+                 (if (fx< est 0)
+                   (err-trailer est erem)
+                   (let ((count (fx+ 1 (max-id epix 0 (fx* ew eh) 0))))
+                     (with-meta-owned in enext w height bits epix count cache limit erem))))))))))
+
+  ;; Single-owner deferred pixel decoder returning affine !i32-vec.
+  ;; Layout on Phase 1 error: 3 slots [err-code, 0, clamped-rem-huff].
+  ;; Layout on Phase 2 exit: [0..w*h-1] pixels | [w*h..tbase-1] embedded color cache (0 or 1<<cb) | [tbase..tbase+2] trailer.
+  ;; Enforces all Phase 1 bounds before allocating any pixel raster (Phase 1 failures allocate only a 3-slot trailer).
+  (def decode-pixels-owned ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                            (limit i64) (max-pixels i64) (rem-huff i64)) -> !i32-vec
+    (let ((end (h/bitinput-end in)))
+      (cond
+        ((fx< rem-huff 0) (err-trailer -6 0))
+        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 16777216)
+             (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
+             (fx> rem-huff 8388608))
+         (err-trailer -1 rem-huff))
+        (t (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
+             (cond
+               ((fx< flag 0) (err-trailer -1 rem-huff))
+               ((fx= flag 0) (decode-model-owned in q w height main 0 limit max-pixels rem-huff))
+               (t (let ((cache (h/read-bits in q 4)))
+                    (if (or (fx< cache 1) (fx> cache 11))
+                      (err-trailer -2 rem-huff)
+                      (decode-model-owned in (fx+ q 4) w height main cache limit max-pixels rem-huff))))))))))
+
+  ;; Copies the first n entries of src into a fresh exact-length i32-vec for public Pixels callers.
+  (def- trim-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= i n) dst (trim-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Reads an image without transforms under explicit max-pixels (<= 16,777,216), returning exact-length Pixels.
+  (def decode-pixels-lim ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                          (limit i64) (max-pixels i64)) -> (res/Result Pixels str)
+    (let* ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels)))
+           (out (decode-pixels-owned in p w height main limit cap 8388608))
+           (blen (i32-vec-len out))
+           (st (i32-vec-ref out (fx- blen 3)))
+           (next (i32-vec-ref out (fx- blen 2))))
+      (if (fx< st 0)
+        (res/Err (code-err-msg st))
+        (let ((n (fx* w height)))
+          (res/Ok (make-pixels (trim-i32 out 0 n (i32-vec-make n 0)) next))))))
+
+  ;; Reads one Huffman tree under both LUT-entry budget rem-lut and work budget rem-work (3x entries).
+  (def- read-tree-two-budget ((in h/BitInput) (p i64) (alpha-sz i64) (rem-lut i64) (rem-work i64))
+                              -> (res/Result (pair (pair h/Huff i64) (pair i64 i64)) str)
+    (let* ((wcap (fx/ rem-work 3))
+           (ecap (if (fx< rem-lut wcap) rem-lut wcap)))
+      (match (h/read-tree-budget in p alpha-sz ecap)
+        ((res/Err e)
+         (if (and (equal e "webp: Huffman tables exceed memory limit") (fx< wcap rem-lut))
+           (res/Err "webp: animation work limit exceeded")
+           (res/Err e)))
+        ((res/Ok r)
+         (let* ((used (fx- ecap (h/treebudgetres-rem r)))
+                (nlut (fx- rem-lut used))
+                (nwork (fx- rem-work (fx* 3 used))))
+           (res/Ok (cons (cons (h/treebudgetres-huff r) (h/treebudgetres-next r)) (cons nlut nwork))))))))
+
+  ;; Reads five prefix trees for one group under dual (rem-lut, rem-work) budgets.
+  (def- read-group-budget ((in h/BitInput) (p i64) (greens i64) (rem-lut i64) (rem-work i64))
+                           -> (res/Result (pair (pair FlatGroup i64) (pair i64 i64)) str)
+    (match (read-tree-two-budget in p greens rem-lut rem-work)
+      ((res/Err e) (res/Err e))
+      ((res/Ok g)
+       (match (read-tree-two-budget in (cdr (car g)) 256 (car (cdr g)) (cdr (cdr g)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok r)
+          (match (read-tree-two-budget in (cdr (car r)) 256 (car (cdr r)) (cdr (cdr r)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok b)
+             (match (read-tree-two-budget in (cdr (car b)) 256 (car (cdr b)) (cdr (cdr b)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok a)
+                (match (read-tree-two-budget in (cdr (car a)) 40 (car (cdr a)) (cdr (cdr a)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok d)
+                   (let ((fg (pack-flat-group (car (car g)) (car (car r)) (car (car b))
+                                              (car (car a)) (car (car d)))))
+                     (res/Ok (cons (cons fg (cdr (car d))) (cdr d)))))))))))))))
+
+  ;; Reads n declared groups under dual (rem-lut, rem-work) budgets, returning (groups-res . rem-work).
+  (def- read-groups-budget ((in h/BitInput) (p i64) (n i64) (greens i64) (rem-lut i64) (rem-work i64)
+                            (acc (list FlatGroup))) -> (res/Result (pair GroupsRes i64) str)
+    (if (fx= n 0)
+      (res/Ok (cons (make-groupsres (apply vec (reverse acc)) p rem-lut) rem-work))
+      (match (read-group-budget in p greens rem-lut rem-work)
+        ((res/Err e) (res/Err e))
+        ((res/Ok gr)
+         (read-groups-budget in (cdr (car gr)) (fx- n 1) greens (car (cdr gr)) (cdr (cdr gr))
+                             (cons (car (car gr)) acc))))))
+
+  ;; Builds a 5-slot 20-byte Phase-1 error trailer [err-code, 0, clamped-rem-lut, rw-lo, rw-hi].
+  (def- err-trailer-budget ((code i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((sr (cond ((fx< rem-lut 0) 0) ((fx> rem-lut 8388608) 8388608) (t rem-lut)))
+           (rw (if (fx< rem-work 0) 0 rem-work))
+           ((v0 !i32-vec) (i32-vec-make 5 0))
+           ((v1 !i32-vec) (i32-vec-set v0 0 code))
+           ((v2 !i32-vec) (i32-vec-set v1 2 sr))
+           ((v3 !i32-vec) (i32-vec-set v2 3 (fxand rw 2147483647))))
+      (i32-vec-set v3 4 (fxshr rw 31))))
+
+  ;; Phase 1 validation & group parsing under dual (rem-lut, rem-work) budgets (Stage 1 + Stage 2).
+  ;; Trailer layout: [status, next-bit, rem-lut, rw-lo, rw-hi] in the final 5 slots.
+  (def- with-meta-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (shift i64) (meta i32-vec)
+                                (count i64) (cache i64) (limit i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+           (atot (fx+ 1088 cache-size))
+           (group-build (fx+ (fx* 40 atot) 4096))
+           (stage1 (fx* count group-build)))
+      (cond
+        ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in p)))
+         (err-trailer-budget -5 rem-lut rem-work))
+        ((fx> stage1 rem-work)
+         (err-trailer-budget -22 rem-lut 0))
+        (t
+         (let ((rw1 (fx- rem-work stage1)))
+           (match (read-groups-budget in p count (fx+ 280 cache-size) rem-lut rw1 nil)
+             ((res/Err e) (err-trailer-budget (err-msg-code e) rem-lut 0))
+             ((res/Ok grw)
+              (let* ((gr (car grw))
+                     (rw2 (cdr grw))
+                     (n (fx* w height))
+                     (tbase (fx+ n cache-size))
+                     (safe-end (fx- (h/bitinput-end in) 128))
+                     (m (make-model in (h/bitinput-data in) safe-end w n tbase shift (ceil-shift w shift)
+                                    meta (groupsres-groups gr) cache (distance-map) (groupsres-rem gr)))
+                     ((o0 !i32-vec) (dispatch-tile m (groupsres-next gr) 0 0 0 (i32-vec-make (fx+ tbase 5) 0)))
+                     ((o1 !i32-vec) (i32-vec-set o0 (fx+ tbase 3) (fxand rw2 2147483647))))
+                (i32-vec-set o1 (fx+ tbase 4) (fxshr rw2 31))))))))))
+
+  ;; Decodes optional entropy sub-image threading both rem-lut and rem-work before reading groups.
+  (def- decode-model-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (cache i64)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((flag (if main (h/read-bits in p 1) 0)) (q (if main (fx+ p 1) p)))
+      (cond
+        ((fx< flag 0) (err-trailer-budget -3 rem-lut rem-work))
+        ((fx= flag 0) (with-meta-owned-budget in q w height 0 (i32-vec-make 0 0) 1 cache limit rem-lut rem-work))
+        (t (let ((shift (h/read-bits in q 3)))
+             (if (fx< shift 0)
+               (err-trailer-budget -4 rem-lut rem-work)
+               (let* ((bits (fx+ shift 2))
+                      (ew (ceil-shift w bits))
+                      (eh (ceil-shift height bits))
+                      (epix (decode-pixels-owned-budget in (fx+ q 3) ew eh nil limit max-pixels rem-lut rem-work))
+                      (elen (i32-vec-len epix))
+                      (est (i32-vec-ref epix (fx- elen 5)))
+                      (enext (i32-vec-ref epix (fx- elen 4)))
+                      (erem (i32-vec-ref epix (fx- elen 3)))
+                      (erw (fxor (i32-vec-ref epix (fx- elen 2)) (fxshl (i32-vec-ref epix (fx- elen 1)) 31))))
+                 (if (fx< est 0)
+                   (err-trailer-budget est erem erw)
+                   (let ((count (fx+ 1 (max-id epix 0 (fx* ew eh) 0))))
+                     (with-meta-owned-budget in enext w height bits epix count cache limit erem erw))))))))))
+
+  ;; Dual-budget pixel decoder threading Wave 7's rem-lut (<= 8,388,608) and animation rem-work (<= 1<<36).
+  ;; Final 5 slots hold [status, next-bit, rem-lut, rem-work-lo31, rem-work-hi].
+  (def decode-pixels-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let ((end (h/bitinput-end in)))
+      (cond
+        ((fx< rem-lut 0) (err-trailer-budget -6 0 rem-work))
+        ((fx< rem-work 0) (err-trailer-budget -22 rem-lut 0))
+        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 16777216)
+             (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
+             (fx> rem-lut 8388608))
+         (err-trailer-budget -1 rem-lut rem-work))
+        (t (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
+             (cond
+               ((fx< flag 0) (err-trailer-budget -1 rem-lut rem-work))
+               ((fx= flag 0) (decode-model-owned-budget in q w height main 0 limit max-pixels rem-lut rem-work))
+               (t (let ((cache (h/read-bits in q 4)))
+                    (if (or (fx< cache 1) (fx> cache 11))
+                      (err-trailer-budget -2 rem-lut rem-work)
+                      (decode-model-owned-budget in (fx+ q 4) w height main cache limit max-pixels rem-lut rem-work))))))))))
+
+  ;; Reads an image without transforms under legacy 8,388,608-pixel default limit.
+  (def decode-pixels ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64)) -> (res/Result Pixels str)
+    (decode-pixels-lim in p w height main limit 8388608)))

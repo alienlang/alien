@@ -1,0 +1,363 @@
+;;; tests/acr/t24_acr_kill_handles_http_regress.aln -- Permanent regressions for the 59c4e09 ACR audit:
+;;;   1. Handle generations: 524287 later publishes of one table slot no longer wrap a closed TCP/UDP handle
+;;;      onto the newer socket in that slot (the stale handle used to receive that socket's datagrams).
+;;;   2. Forced exit: (exit-actor pid 'kill) ends an actor parked in an infinite reactor wait (TCP read,
+;;;      accept, UDP recv-from, unix-read-line) at once instead of never, and leaks no fd.
+;;;   3. HTTP Set-Cookie: repeated response fields stay separate (a list in wire order), a handler's cookie
+;;;      list becomes one field line per cookie, and an empty list emits none.
+;;;   4. HTTP 1xx: the client skips 100/103 interim responses and takes 101 as final; a handler's 1xx status
+;;;      closes the connection, so a pipelined request is never answered behind it.
+;;;   5. HTTP framing: handler or caller Transfer-Encoding / Content-Length never reaches the wire beside the
+;;;      framing actually used (no TE + CL pair, no Content-Length that disagrees with the body).
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_supervisor :as sup)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t24 FAIL: " label))))
+
+;; Return t if needle occurs in s.
+(def- has-sub ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Count the occurrences of needle in s from pos.
+(def- count-sub ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (fx< i 0) acc (count-sub s needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Number of open fds in this process.
+(def- fd-count () (!io !fs)
+  (let ((fds (sys-readdir "/proc/self/fd")))
+    (if (pairp fds) (length fds) -1)))
+
+;; Wait ms milliseconds without consuming any mailbox message.
+(def- pause-ms ((ms i64)) !actors
+  (recv-match ('t24-never-sent 'unexpected) ((:after ms) 'ok)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: a closed handle stays stale across 524287 publishes of its slot
+;; ---------------------------------------------------------------------------
+
+;; Bind and close a port-0 UDP socket n times (each publish reuses the lowest free slot and bumps its generation).
+(def- udp-churn ((n i64)) !io
+  (if (fx<= n 0)
+    t
+    (let ((bp (net/acr-udp-bind "127.0.0.1" 0)))
+      (assert-ok "genwrap: churn bind" (pairp bp))
+      (net/acr-udp-close (car bp))
+      (udp-churn (fx- n 1)))))
+
+;; Phase 1: with a 19-bit generation the 524288th publish of a slot recreated the closed handle exactly.
+(def- phase-genwrap () !io
+  (let* ((b0 (net/acr-udp-bind "127.0.0.1" 0))
+         (_b (assert-ok "genwrap: bind" (pairp b0)))
+         (h0 (car b0)))
+    (net/acr-udp-close h0)
+    (udp-churn 524286)
+    (let* ((b1 (net/acr-udp-bind "127.0.0.1" 0))
+           (h1 (car b1))
+           (peer (net/acr-udp-bind "127.0.0.1" 0)))
+      (assert-ok "genwrap: same slot reused" (fx= (fxand h0 4095) (fxand h1 4095)))
+      (assert-ok "genwrap: new handle differs from the closed one" (not (fx= h0 h1)))
+      (assert-ok "genwrap: datagram sent" (equal (net/acr-udp-send-to (car peer) "127.0.0.1" (cdr b1) "for-h1" 1000) 6))
+      (assert-ok "genwrap: stale handle receives nothing" (null (net/acr-udp-recv-from h0 64 200)))
+      (let ((got (net/acr-udp-recv-from h1 64 2000)))
+        (assert-ok "genwrap: live handle gets its datagram" (and (pairp got) (equal (car got) "for-h1"))))
+      (net/acr-udp-close h1)
+      (net/acr-udp-close (car peer))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: killing actors parked in infinite reactor waits
+;; ---------------------------------------------------------------------------
+
+;; Victim parked in a TCP read with no timeout on an idle connection.
+(def- tcp-read-victim ((parent pid) (fd i64)) (!io !actors)
+  (send parent (list 'ready (self)))
+  (net/acr-tcp-read fd 64 -1))
+
+;; Victim parked in a TCP accept with no timeout.
+(def- accept-victim ((parent pid) (lfd i64)) (!io !actors)
+  (send parent (list 'ready (self)))
+  (net/acr-tcp-accept lfd -1))
+
+;; Victim parked in a UDP recv-from with no timeout.
+(def- udp-victim ((parent pid) (h i64)) (!io !actors)
+  (send parent (list 'ready (self)))
+  (net/acr-udp-recv-from h 512 -1))
+
+;; Victim parked in an unbounded unix-read-line.
+(def- unix-victim ((parent pid) (ch i64)) (!net !actors)
+  (send parent (list 'ready (self)))
+  (unix-read-line ch))
+
+;; Kill the next victim to report ready once it has parked; its (down pid error) must arrive within 2 s.
+(def- kill-parked ((label str)) (!io !actors)
+  (let ((vic (recv-match ((list 'ready p) p) ((:after 5000) nil))))
+    (assert-ok (cat label ": victim ready") (not (null vic)))
+    (monitor vic)
+    (pause-ms 60)
+    (sup/exit-actor vic 'kill)
+    (let ((d (recv-match ((list 'down p r) :when (equal p vic) r) ((:after 2000) 'no-down))))
+      (assert-ok (cat label ": killed while parked (got " (format-sexp d) ")") (eq d 'error))
+      t)))
+
+;; Phase 2: each kill used to wait for readiness forever (ST_WAITING_IO ignored forced exits).
+(def- phase-kill-parked ((tag str)) (!io !net !fs !actors)
+  (let* ((me (self))
+         (w (net/acr-udp-bind "127.0.0.1" 0))
+         ;; A timed-out wait brings the reactor (its epoll fd and eventfd) up before fds are counted.
+         (_w (assert-ok "kill: warm-up wait times out" (null (net/acr-udp-recv-from (car w) 16 1))))
+         (_wc (net/acr-udp-close (car w)))
+         (before (fd-count))
+         (lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (c (net/acr-tcp-connect "127.0.0.1" (cdr lp) 3000))
+         (s (net/acr-tcp-accept lfd 3000))
+         (_c (assert-ok "kill: tcp pair" (and (not (null c)) (not (null s)))))
+         (_v1 (spawn tcp-read-victim (list me c)))
+         (_k1 (kill-parked "kill: tcp-read -1"))
+         (_v2 (spawn accept-victim (list me lfd)))
+         (_k2 (kill-parked "kill: tcp-accept -1"))
+         (u (net/acr-udp-bind "127.0.0.1" 0))
+         (_v3 (spawn udp-victim (list me (car u))))
+         (_k3 (kill-parked "kill: udp-recv-from -1"))
+         (path (cat "/tmp/acr-t24-" tag "-" (str (sys-time-ns)) ".sock"))
+         (lh (unix-listen path))
+         (_l (assert-ok "kill: unix-listen" (not (null lh))))
+         (cl (unix-connect path))
+         (ch (unix-accept lh))
+         (_u (assert-ok "kill: unix pair" (and (not (null cl)) (not (null ch)))))
+         (_v4 (spawn unix-victim (list me ch)))
+         (_k4 (kill-parked "kill: unix-read-line")))
+    ;; The killed operations returned their borrowed fds, so closing the handles frees every fd.
+    (assert-ok "kill: close tcp client" (net/acr-tcp-close c))
+    (assert-ok "kill: close tcp server" (net/acr-tcp-close s))
+    (assert-ok "kill: close listener" (net/acr-tcp-close lfd))
+    (assert-ok "kill: close udp" (net/acr-udp-close (car u)))
+    (unix-close ch)
+    (unix-close cl)
+    (unix-close lh)
+    (sys-unlink path)
+    (let ((after (fd-count)))
+      (assert-ok (cat "kill: no fd leak (" (str before) " -> " (str after) ")") (fx<= after before)))
+    ;; The reactor keeps serving other actors after the cancellations.
+    (let* ((lp2 (net/acr-tcp-listen 0))
+           (c2 (net/acr-tcp-connect "127.0.0.1" (cdr lp2) 3000))
+           (s2 (net/acr-tcp-accept (car lp2) 3000)))
+      (assert-ok "kill: reactor still serves" (equal (net/acr-tcp-write c2 "ok" 2000) 2))
+      (assert-ok "kill: reactor still reads" (equal (net/acr-tcp-read s2 16 2000) "ok"))
+      (net/acr-tcp-close c2)
+      (net/acr-tcp-close s2)
+      (net/acr-tcp-close (car lp2)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Raw-socket helpers for the HTTP phases
+;; ---------------------------------------------------------------------------
+
+;; Read from fd until EOF (or a read timeout), returning the bytes read.
+(def- read-all ((fd i64) (acc str) (tmo i64)) !io
+  (let ((chunk (net/acr-tcp-read fd 4096 tmo)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      acc
+      (read-all fd (cat acc chunk) tmo))))
+
+;; Send raw wire bytes on a fresh connection and return everything the server sends until it closes.
+(def- raw-exchange ((port i64) (wire str)) !io
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (assert-ok "raw-connect" (not (null fd)))
+    (net/acr-tcp-write fd wire 3000)
+    (let ((r (read-all fd "" 2000)))
+      (net/acr-tcp-close fd)
+      r)))
+
+;; Return the header block (before the first blank line) of raw response r.
+(def- head-of ((r str)) -> str
+  (let ((i (string-find r "\r\n\r\n" 0)))
+    (if (fx< i 0) r (sub r 0 i))))
+
+;; Return the bytes after the first header block of raw response r.
+(def- body-of ((r str)) -> str
+  (let ((i (string-find r "\r\n\r\n" 0)))
+    (if (fx< i 0) "" (sub r (fx+ i 4) (len r)))))
+
+;; Mock upstream: accept one client, read its request, reply with wire, close, and report the request.
+(def- mock-upstream ((lfd i64) (wire str) (parent pid)) (!io !actors)
+  (let* ((fd (net/acr-tcp-accept lfd 5000))
+         (req (net/acr-tcp-read fd 65536 2000)))
+    (net/acr-tcp-write fd wire 2000)
+    (net/acr-tcp-close fd)
+    (send parent (list 'upstream-req req))))
+
+;; Issue one client request (method, headers, body) against a mock upstream replying with wire.
+;; Returns (cons response request-bytes-seen-by-the-upstream).
+(def- via-upstream ((method str) (hdrs map) (body str) (wire str)) (!io !actors !dyn)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (_s (spawn mock-upstream (list (car lp) wire (self))))
+         (resp (http/acr-http-request "127.0.0.1" (cdr lp) method "/up" hdrs body 3000))
+         (req (recv-match ((list 'upstream-req r) r) ((:after 3000) ""))))
+    (net/acr-tcp-close (car lp))
+    (cons resp req)))
+
+;; ---------------------------------------------------------------------------
+;; Phases 3-5: HTTP server & client
+;; ---------------------------------------------------------------------------
+
+;; Build the test router.
+(def- make-handler () (!io !actors !dyn)
+  (http/acr-http-router
+    (list
+      (list "GET" "/ping" (lambda (req) (http/acr-http-text 200 "pong")))
+      (list "GET" "/cookies"
+            (lambda (req)
+              (http/acr-http-response 200
+                (map "Set-Cookie" '("a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT" "b=2; Path=/")) "c")))
+      (list "GET" "/no-cookies" (lambda (req) (http/acr-http-response 200 (map "Set-Cookie" '() "X-A" "1") "n")))
+      (list "GET" "/hint" (lambda (req) (http/acr-http-response 103 (map "Link" "</a.css>; rel=preload") "")))
+      (list "GET" "/stream-hint"
+            (lambda (req) (http/acr-http-stream-end (http/acr-http-stream-start req 103 (map "Link" "</b.css>")))))
+      (list "GET" "/te"
+            (lambda (req)
+              (http/acr-http-response 200 (map "Transfer-Encoding" "chunked" "X-A" "1")
+                "0\r\n\r\nHTTP/1.1 200 OK\r\nX-Smuggled: 1\r\n\r\n")))
+      (list "GET" "/cl"
+            (lambda (req)
+              (http/acr-http-response 200 (map "Content-Length " "0" "X-A" "1")
+                "HTTP/1.1 200 OK\r\nX-Smuggled: 2\r\n\r\n")))
+      (list "HEAD" "/len" (lambda (req) (http/acr-http-response 200 (map " Content-Length " "1234") "")))
+      (list "HEAD" "/empty" (lambda (req) (http/acr-http-response 204 (map "Content-Length" "1234") "")))
+      (list "HEAD" "/hint" (lambda (req) (http/acr-http-response 103 (map "Content-Length" "1234") "")))
+      (list "HEAD" "/stream-head" (lambda (req) (stream-representation req 200)))
+      (list "GET" "/stream-empty" (lambda (req) (stream-representation req 204)))
+      (list "GET" "/stream-cached" (lambda (req) (stream-representation req 304)))
+      (list "GET" "/stream"
+            (lambda (req)
+              (let ((st (http/acr-http-stream-start req 200
+                          (map "content-length" "3" "Transfer-Encoding" "identity" "x-a" "1"))))
+                (http/acr-http-stream-chunk st "abc")
+                (http/acr-http-stream-end st)))))))
+
+;; Reuse the streaming API for a representation whose method or status can suppress its body.
+(def- stream-representation ((req map) (status i64)) -> map (!io !actors)
+  (let ((st (http/acr-http-stream-start req status (map "content-type" "text/plain"))))
+    (http/acr-http-stream-chunk st "representation")
+    (http/acr-http-stream-end st)))
+
+;; Phase 3: Set-Cookie fields round-trip separately in both directions.
+(def- phase-cookies ((port i64)) (!io !actors !dyn)
+  (let ((r (raw-exchange port "GET /cookies HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))
+    (assert-ok "cookies: one line per cookie"
+      (and (has-sub r "\r\nSet-Cookie: a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT\r\n")
+           (has-sub r "\r\nSet-Cookie: b=2; Path=/\r\n")
+           (not (has-sub r "(\"")))))
+  (let ((r (raw-exchange port "GET /no-cookies HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))
+    (assert-ok "cookies: empty list emits no field" (and (has-sub r "\r\nX-A: 1\r\n") (not (has-sub (head-of r) "Set-Cookie")))))
+  (let ((resp (http/acr-http-get "127.0.0.1" port "/cookies")))
+    (assert-ok "cookies: client keeps handler cookies apart"
+      (and (mapp resp)
+           (equal (get (get resp ':headers) "set-cookie")
+                  '("a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT" "b=2; Path=/")))))
+  (let* ((pr (via-upstream "GET" (map) ""
+               (cat "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: s=1; Expires=Thu, 10 Jun 2027 10:18:14 GMT\r\n"
+                    "sEt-CoOkIe: t=2\r\nset-cookie: u=3\r\nConnection: close\r\n\r\n")))
+         (r1 (car pr)))
+    (assert-ok "cookies: three upstream fields stay a list in wire order"
+      (and (mapp r1)
+           (equal (get (get r1 ':headers) "set-cookie")
+                  '("s=1; Expires=Thu, 10 Jun 2027 10:18:14 GMT" "t=2" "u=3")))))
+  (let* ((pr (via-upstream "GET" (map) "" "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: only=1\r\n\r\n"))
+         (r2 (car pr)))
+    (assert-ok "cookies: a single field stays a string"
+      (and (mapp r2) (equal (get (get r2 ':headers) "set-cookie") "only=1"))))
+  t)
+
+;; Phase 4: interim responses are skipped by the client and never precede a pipelined answer.
+(def- phase-informational ((port i64)) (!io !actors !dyn)
+  (let* ((pr (via-upstream "GET" (map) ""
+               (cat "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+                    "HTTP/1.1 100 Continue\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")))
+         (resp (car pr)))
+    (assert-ok "1xx: client returns the final response"
+      (and (mapp resp) (fx= (get resp ':status) 200) (equal (get resp ':body) "hello")))
+    (assert-ok "1xx: interim headers not returned" (and (mapp resp) (not (has (get resp ':headers) "link")))))
+  (let ((resp (car (via-upstream "GET" (map) "" "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"))))
+    (assert-ok "1xx: 101 is final with no body" (and (mapp resp) (fx= (get resp ':status) 101) (equal (get resp ':body) ""))))
+  (let ((r (raw-exchange port
+             "GET /hint HTTP/1.1\r\nHost: a\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))
+    (assert-ok "1xx: handler interim status sent" (has-sub r "HTTP/1.1 103 "))
+    (assert-ok "1xx: connection closed after it" (has-sub (head-of r) "connection: close"))
+    (assert-ok "1xx: pipelined request not answered behind it"
+      (and (fx= (count-sub r "HTTP/1.1 " 0 0) 1) (not (has-sub r "pong")))))
+  (let ((r (raw-exchange port
+             "GET /stream-hint HTTP/1.1\r\nHost: a\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))
+    (assert-ok "1xx: streamed interim status closes too"
+      (and (has-sub r "HTTP/1.1 103 ") (has-sub (head-of r) "connection: close") (not (has-sub r "pong")))))
+  t)
+
+;; Header-only responses must report their status without wire framing headers or a body.
+(def- check-header-only ((port i64) (method str) (path str) (status i64)) -> bool !io
+  (let* ((r (raw-exchange port (cat method " " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+         (h (head-of r)))
+    (assert-ok (cat "header-only response " method " " path)
+      (and (string-eq-at h 0 (cat "HTTP/1.1 " (str status) " "))
+           (not (has-sub h "ontent-Length"))
+           (not (has-sub h "ontent-length"))
+           (not (has-sub h "ransfer-"))
+           (equal (body-of r) "")))))
+
+;; Phase 5: the wire framing always matches the bytes actually sent.
+(def- phase-framing ((port i64)) (!io !actors !dyn)
+  (check-header-only port "HEAD" "/empty" 204)
+  (check-header-only port "HEAD" "/hint" 103)
+  (check-header-only port "HEAD" "/stream-head" 200)
+  (check-header-only port "GET" "/stream-empty" 204)
+  (check-header-only port "GET" "/stream-cached" 304)
+  (let* ((r (raw-exchange port "GET /te HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+         (h (head-of r)))
+    (assert-ok "framing: handler TE dropped" (not (has-sub h "ransfer-")))
+    (assert-ok "framing: TE body framed by its length" (has-sub h "content-length: 39"))
+    (assert-ok "framing: TE body intact" (equal (body-of r) "0\r\n\r\nHTTP/1.1 200 OK\r\nX-Smuggled: 1\r\n\r\n")))
+  (let* ((r (raw-exchange port "GET /cl HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+         (h (head-of r)))
+    (assert-ok "framing: handler CL dropped" (fx= (count-sub h "ontent-" 0 0) 1))
+    (assert-ok "framing: CL matches body" (has-sub h (cat "content-length: " (str (len (body-of r)))))))
+  (let* ((r (raw-exchange port "HEAD /len HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+         (h (head-of r)))
+    (assert-ok "framing: HEAD keeps handler CL" (and (has-sub h "Content-Length: 1234") (fx= (count-sub h "ontent-" 0 0) 1)))
+    (assert-ok "framing: HEAD sends no body" (equal (body-of r) "")))
+  (let* ((r (raw-exchange port "GET /stream HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+         (h (head-of r)))
+    (assert-ok "framing: stream drops handler CL" (not (has-sub h "ontent-")))
+    (assert-ok "framing: stream uses chunked once"
+      (and (fx= (count-sub h "ransfer-" 0 0) 1) (has-sub h "transfer-encoding: chunked")))
+    (assert-ok "framing: stream frames" (equal (body-of r) "3\r\nabc\r\n0\r\n\r\n")))
+  (let ((req (cdr (via-upstream "POST" (map "Transfer-Encoding" "chunked" "Content-Length" "99")
+                    "5\r\nhello\r\n0\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))))
+    (assert-ok "framing: client keeps caller TE" (has-sub req "Transfer-Encoding: chunked\r\n"))
+    (assert-ok "framing: client suppresses CL alongside TE (no TE+CL smuggling)" (not (has-sub req "ontent-"))))
+  (let ((req (cdr (via-upstream "POST" (map "content-length" "0") "GET /admin HTTP/1.1\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))))
+    (assert-ok "framing: client drops caller CL"
+      (and (fx= (count-sub req "ontent-" 0 0) 1) (has-sub req "Content-Length: 23\r\n"))))
+  t)
+
+;; Run every phase and print the PASS line.
+(def xa-cli-main () (!io !net !fs !actors !dyn)
+  (phase-genwrap)
+  (phase-kill-parked (str (sys-time-ns)))
+  (let* ((srv (http/acr-http-start 0 (make-handler) (map ':read-timeout-ms 2000)))
+         (_s (assert-ok "server started" (mapp srv)))
+         (port (http/acr-http-port srv)))
+    (phase-cookies port)
+    (phase-informational port)
+    (phase-framing port)
+    (http/acr-http-stop srv)
+    (print "PASS t24_acr_kill_handles_http_regress: genwrap=ok kill_parked=4 cookies=ok informational=ok framing=ok")
+    0))

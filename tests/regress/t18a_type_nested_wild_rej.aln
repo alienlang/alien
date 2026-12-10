@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A wildcard type pattern inside an or pattern is still checked for admissibility.
+(struct Pt (x i64) (y i64))
+(def f ((v (or Pt (vec i64)))) -> i64
+  (match v
+    ((or (: _ (vec i64)) (: _ str)) 1)
+    (_ 2)))
+(def main () -> i64 (f (make-Pt 1 2)))

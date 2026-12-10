@@ -1,0 +1,791 @@
+;;; tests/acr/t_w11d_quic_gso_qpack_ku.aln -- Wave 11D: UDP GSO/GRO, RFC 9204 QPACK Dynamic Table, RFC 9001 §6 Key Update
+;;; Verifies:
+;;;   1. Linux UDP_SEGMENT (GSO) & UDP_GRO coalesced loopback transmit/receive + graceful sendmmsg/recvmmsg fallback
+;;;      + live QUIC GSO telemetry on 8 KiB bursts.
+;;;   2. RFC 9204 QPACK dynamic table FIFO, eviction, RIC wrap-around, encoder/decoder stream (0x02/0x03)
+;;;      instructions, Huffman literals, blocked-stream cap (0x0200), hostile rejections (0x0201/0x0202/0x0103),
+;;;      and live HTTP/3 dynamic-table + capacity=0 compatibility.
+;;;   3. RFC 9001 §6 QUIC 1-RTT Key Update: self- & peer-initiated multi-phase rotation, out-of-order delayed
+;;;      prev-phase delivery, forged key-phase flip rejection, §6.2 initiation guard, §6.6 AEAD limits,
+;;;      AES-128-GCM, ChaCha20-Poly1305 & AES-256-GCM-SHA384 loopback, and live OpenSSL 3.5.9 -quic Key Update interop.
+
+(import acr_net :as net)
+(import acr_quic :as q)
+(import acr_quic_wire :as qw)
+(import acr_quic_crypto :as qc)
+(import acr_quic_tx :as qtx)
+(import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
+(import acr_huff :as huff)
+
+;; Fail loudly on any failed assertion.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_w11d FAIL: " label))))
+
+;; Decode trusted hex string.
+(def- hx ((s str)) -> str
+  (let ((r (q/quic-unhex s)))
+    (if (null r) (error (cat "t_w11d bad hex: " s)) r)))
+
+;; Build a repeated string of length n from 1-byte seed ch.
+(def- rep-byte ((ch str) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (let ((h (rep-byte ch (fxshr n 1))))
+      (if (fx= (fxand n 1) 1) (cat ch h h) (cat h h)))))
+
+;; Flip one byte in s at idx (tamper helper).
+(def- flip-byte ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (qw/b1 (fxxor (byte s idx) 255)) (sub s (fx+ idx 1) (len s))))
+
+;; ============================================================================
+;; 1. UDP GSO (UDP_SEGMENT) & UDP_GRO Coalesced Loopback + Fallback
+;; ============================================================================
+
+;; Drain expected count of UDP payloads from fd via GRO or recvmmsg fallback.
+(def- drain-udp ((fd i64) (use-gro bool) (want i64) (tries i64) (acc (list str))) -> (list str) !io
+  (if (or (fx>= (len acc) want) (fx<= tries 0)) acc
+    (let ((b (if use-gro (net/acr-udp-recv-gro fd 65535 200) (net/udp-recv-batch fd 2048 16 200))))
+      (if (null b) (drain-udp fd use-gro want (fx- tries 1) acc)
+        (drain-udp fd use-gro want (fx- tries 1) (append acc (extract-payloads b nil)))))))
+
+;; Extract payload strings from a UdpDatagram list.
+(def- extract-payloads ((ds (list (pair str (pair str (list i64))))) (acc (list str))) -> (list str)
+  (if (null ds) (reverse acc) (extract-payloads (cdr ds) (cons (car (car ds)) acc))))
+
+;; Drain all ready GRO datagrams up to tries calls with explicit max-b buffer size.
+(def- drain-gro-all ((fd i64) (max-b i64) (tries i64) (acc (list str))) -> (list str) !io
+  (if (fx<= tries 0) acc
+    (let ((b (net/acr-udp-recv-gro fd max-b 200)))
+      (if (null b) acc (drain-gro-all fd max-b (fx- tries 1) (append acc (extract-payloads b nil)))))))
+
+;; Sum lengths of byte strings.
+(def- sum-lens ((xs (list str)) (a i64)) -> i64
+  (if (null xs) a (sum-lens (cdr xs) (fx+ a (len (car xs))))))
+
+;; Verify M2: full 65535 B GRO capacity (54x1200 & 59x1110) and MSG_TRUNC partial-segment drop.
+(def- test-gro-full-and-trunc ((gso-used i64)) -> i64 !io
+  (let* ((sb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null sb) (null cb)) (error "t_w11d gro-trunc bind failed")
+      (let* ((sfd (car sb)) (sport (cdr sb)) (cfd (car cb))
+             (gro-on (net/acr-udp-set-gro sfd t)))
+        ;; Non-GRO MSG_TRUNC: single 2000 B datagram read into 1000 B buffer MUST be dropped (nil).
+        (net/acr-udp-send-to-opt cfd "127.0.0.1" sport (rep-byte "T" 2000) 1000)
+        (check "M2 non-GRO MSG_TRUNC returns nil (no corrupt partial datagram)"
+          (null (net/acr-udp-recv-gro sfd 1000 300)))
+        (if (and (fx= gso-used 1) gro-on)
+          (progn
+            ;; 54 x 1200 = 64800 B at max-b=65535 -> all 54 intact segments
+            (check "M2 54x1200 GSO send ok"
+              (fx= (net/acr-udp-send-gso cfd "127.0.0.1" sport (rep-byte "X" 64800) 1200 1000) 64800))
+            (let ((g54 (drain-gro-all sfd 65535 4 nil)))
+              (check "M2 54x1200 GRO delivers all 54 segments (64800 B)"
+                (and (fx= (len g54) 54) (fx= (sum-lens g54 0) 64800) (fx= (len (nth 53 g54)) 1200))))
+            ;; 54 x 1200 = 64800 B at max-b=64512 -> MSG_TRUNC drops trailing 912 B partial segment!
+            (check "M2 54x1200 GSO trunc send ok"
+              (fx= (net/acr-udp-send-gso cfd "127.0.0.1" sport (rep-byte "Y" 64800) 1200 1000) 64800))
+            (let ((gt (drain-gro-all sfd 64512 4 nil)))
+              (check "M2 54x1200 MSG_TRUNC drops partial 912 B tail (53 x 1200 = 63600 B)"
+                (and (fx= (len gt) 53) (fx= (sum-lens gt 0) 63600) (fx= (len (nth 52 gt)) 1200))))
+            ;; 59 x 1110 = 65490 B at max-b=65535 -> all 59 intact segments!
+            (check "M2 59x1110 GSO send ok"
+              (fx= (net/acr-udp-send-gso cfd "127.0.0.1" sport (rep-byte "Z" 65490) 1110 1000) 65490))
+            (let ((g59 (drain-gro-all sfd 65535 4 nil)))
+              (check "M2 59x1110 GRO delivers all 59 segments (65490 B)"
+                (and (fx= (len g59) 59) (fx= (sum-lens g59 0) 65490) (fx= (len (nth 58 g59)) 1110)))))
+          nil)
+        (net/acr-udp-close sfd)
+        (net/acr-udp-close cfd)
+        3))))
+
+;; Verify direct UDP_SEGMENT + UDP_GRO loopback (with graceful sendmmsg/recvmmsg fallback under QEMU).
+(def- test-udp-gso-gro () -> (pair i64 i64) (!io !actors !fs-ro)
+  (let* ((sb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null sb) (null cb)) (error "t_w11d udp bind failed")
+      (let* ((sfd (car sb)) (sport (cdr sb)) (cfd (car cb))
+             (gro-on (net/acr-udp-set-gro sfd t))
+             (p0 (rep-byte "A" 1200)) (p1 (rep-byte "B" 1200)) (p2 (rep-byte "C" 1200))
+             (p3 (rep-byte "D" 1200)) (p4 (rep-byte "E" 377))
+             (all (cat p0 p1 p2 p3 p4))
+             (rc (net/acr-udp-send-gso cfd "127.0.0.1" sport all 1200 1000))
+             (gso-used (if (fx= rc (len all)) 1 0))
+             (_fb (if (fx= gso-used 1) 5 (net/udp-send-batch cfd "127.0.0.1" sport (list p0 p1 p2 p3 p4) 1000)))
+             (got (drain-udp sfd gro-on 5 10 nil)))
+        (check "UDP GSO/GRO or fallback delivered all 5 segments in order"
+          (equal got (list p0 p1 p2 p3 p4)))
+        (check "UDP GSO bad seg_size returns negative errno"
+          (fx< (net/acr-udp-send-gso cfd "127.0.0.1" sport "hi" 0 0) 0))
+        (net/acr-udp-close sfd)
+        (net/acr-udp-close cfd)
+        (test-gro-full-and-trunc gso-used)
+        ;; Live QUIC 8 KiB burst telemetry
+        (let* ((id (q/quic-new-identity))
+               (srv (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3")
+                      (lambda ((r h3/H3Request)) -> h3/H3Response (h3/make-h3response 200 nil (h3/h3request-body r))))))
+          (if (null srv) (error "t_w11d gso h3 start failed")
+            (let ((cl (h3/acr-h3-connect "127.0.0.1" (h3/acr-h3-port srv)
+                        (q/quic-client-config (q/quicidentity-pub id) "h3") 5000)))
+              (if (null cl) (error "t_w11d gso h3 connect failed")
+                (let* ((pay (rep-byte "Q" 8192))
+                       (r1 (h3/acr-h3-request cl "POST" "/echo" nil pay 5000))
+                       (r2 (h3/acr-h3-request cl "POST" "/echo" nil pay 5000))
+                       (gs (q/quic-gso-stats (h3/h3client-conn cl))))
+                  (check "live 8 KiB echo #1 exact" (and (not (null r1)) (equal (h3/h3response-body r1) pay)))
+                  (check "live 8 KiB echo #2 exact" (and (not (null r2)) (equal (h3/h3response-body r2) pay)))
+                  (if (fx= gso-used 1)
+                    (check "live QUIC used UDP_SEGMENT GSO bursts" (and (fx>= (car gs) 2) (fx>= (cdr gs) 12)))
+                    t)
+                  (h3/acr-h3-close cl)
+                  (h3/acr-h3-stop srv)
+                  (cons gso-used (cdr gs)))))))))))
+
+;; ============================================================================
+;; 2. RFC 9204 QPACK Dynamic Table Unit, Security & Live HTTP/3 Tests
+;; ============================================================================
+
+;; Test QPACK dynamic table FIFO, eviction, RIC coding, encoder/decoder streams, Huffman & rejections.
+(def- test-qpack-units () -> i64
+  (let* ((t0 (qp/qpack-table-new 256 4))
+         (t1 (qp/qpack-table-set-cap t0 128))
+         (_c0 (check "QPACK set-cap <= max-cap ok" (not (null t1))))
+         (_c1 (check "QPACK set-cap > max-cap rejected" (null (qp/qpack-table-set-cap t0 257))))
+         (tb (if (null t1) t0 t1))
+         (ht (qp/qpacktable-huff tb))
+         ;; Entry sizes: "x-a":"1111" = 3+4+32 = 39; 3 entries = 117 <= 128; 4th evicts entry 0!
+         (insts (cat (qp/qpack-enc-set-cap 128)
+                     (qp/qpack-enc-insert-literal "x-a" "1111" t ht)
+                     (qp/qpack-enc-insert-name-ref t 0 "example.org" t ht)
+                     (qp/qpack-enc-insert-name-ref nil 1 "2222" nil ht)
+                     (qp/qpack-enc-duplicate 0)))
+         ;; Split encoder stream across 2 chunks to test incremental partial-instruction buffering
+         (cut (fx/ (len insts) 2))
+         (d0 (qp/qpack-table-new 256 4))
+         (r1 (qp/qpack-apply-encoder-stream d0 (sub insts 0 cut)))
+         (r2 (qp/qpack-apply-encoder-stream (qp/qpackstreamres-tbl r1)
+               (cat (qp/qpackstreamres-rest r1) (sub insts cut (len insts)))))
+         (dt (qp/qpackstreamres-tbl r2))
+         (_c2 (check "QPACK incremental encoder stream err=0" (and (fx= (qp/qpackstreamres-err r1) 0) (fx= (qp/qpackstreamres-err r2) 0))))
+         (_c3 (check "QPACK insert-count=4 & FIFO eviction dropped abs=0"
+                (and (fx= (qp/qpacktable-insert-count dt) 4)
+                     (fx>= (qp/qpacktable-dropped-count dt) 1)
+                     (null (qp/qpack-table-get-abs dt 0))
+                     (not (null (qp/qpack-table-get-abs dt 3))))))
+         ;; RIC wrap-around encode/decode (RFC 9204 Section 4.5.1.1): max_cap=256 -> MaxEntries=8, FullRange=16
+         (eric1 (qp/qpack-encode-ric 256 1))
+         (eric19 (qp/qpack-encode-ric 256 19))
+         (_c4 (check "QPACK RIC round-trip & wrap-around"
+                (and (fx= (qp/qpack-decode-ric 256 1 eric1) 1)
+                     (fx= (qp/qpack-decode-ric 256 19 eric19) 19)
+                     (fx= (qp/qpack-decode-ric 256 19 17) -1)
+                     (fx= (qp/qpack-decode-ric 0 0 1) -1))))
+         ;; Dynamic encode/decode round-trip across 2 requests (2nd request reuses dynamic entries!)
+         (hdrs1 (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "qpack.test")
+                      (cons ":path" "/v1/items") (cons "x-custom-token" "alpha-bravo-charlie-99")
+                      (cons "x-tenant-id" "tenant-42")))
+         (enc0 (qp/qpack-table-set-cap (qp/qpack-table-new 4096 8) 4096))
+         (et0 (if (null enc0) t0 enc0))
+         (er1 (qp/qpack-encode-section-stream et0 0 hdrs1 t))
+         (et1 (qp/qpackencres-tbl er1))
+         (er2 (qp/qpack-encode-section-stream et1 4 hdrs1 t))
+         (dec0 (qp/qpack-table-new 4096 8))
+         ;; Before applying encoder stream, decoding er1 MUST report status=1 (BLOCKED on RIC!)
+         (blk-check (qp/qpack-decode-section-dyn dec0 (qp/qpackencres-block er1)))
+         (_c5 (check "QPACK section with RIC > insert-count returns blocked (status=1)"
+                (and (fx= (qp/qpackdecres-status blk-check) 1) (fx> (qp/qpackdecres-ric blk-check) 0))))
+         ;; Apply encoder stream instructions to decoder table, then decode both sections
+         (dr0 (qp/qpack-apply-encoder-stream dec0 (cat (qp/qpack-enc-set-cap 4096) (qp/qpackencres-enc-insts er1) (qp/qpackencres-enc-insts er2))))
+         (dec1 (qp/qpackstreamres-tbl dr0))
+         (dd1 (qp/qpack-decode-section-dyn dec1 (qp/qpackencres-block er1)))
+         (dd2 (qp/qpack-decode-section-dyn dec1 (qp/qpackencres-block er2)))
+         (_c6 (check "QPACK dynamic round-trip #1 & #2 exact + 2nd emits zero inserts"
+                (and (fx= (qp/qpackdecres-status dd1) 0) (equal (qp/qpackdecres-fields dd1) hdrs1)
+                     (fx= (qp/qpackdecres-status dd2) 0) (equal (qp/qpackdecres-fields dd2) hdrs1)
+                     (fx= (len (qp/qpackencres-enc-insts er2)) 0)
+                     (fx< (len (qp/qpackencres-block er2)) (len (qp/qpack-encode-field-section-static hdrs1))))))
+         ;; Decoder stream instructions: Section Ack advances known-received, unknown/dup Section Ack -> 514 (L2)
+         (ds-ack (qp/qpack-apply-decoder-stream et1 (qp/qpack-enc-section-ack 0)))
+         (ds-dup (qp/qpack-apply-decoder-stream (qp/qpackstreamres-tbl ds-ack) (qp/qpack-enc-section-ack 0)))
+         (ds-unk (qp/qpack-apply-decoder-stream et0 (qp/qpack-enc-section-ack 12345)))
+         (ds-can (qp/qpack-apply-decoder-stream (qp/qpackencres-tbl er2) (qp/qpack-enc-stream-cancel 4)))
+         (ds-ici (qp/qpack-apply-decoder-stream et1 (qp/qpack-enc-ic-inc 1)))
+         (ds-zero (qp/qpack-apply-decoder-stream et1 (qp/qpack-enc-ic-inc 0)))
+         (ds-over (qp/qpack-apply-decoder-stream et1 (qp/qpack-enc-ic-inc 999)))
+         (_c7 (check "QPACK decoder stream valid & strict 514 (L2) checks"
+                (and (fx= (qp/qpackstreamres-err ds-ack) 0)
+                     (fx= (qp/qpacktable-known-received (qp/qpackstreamres-tbl ds-ack)) (qp/qpackencres-ric er1))
+                     (fx= (qp/qpackstreamres-err ds-dup) 514)
+                     (fx= (qp/qpackstreamres-err ds-unk) 514)
+                     (fx= (qp/qpackstreamres-err ds-can) 0)
+                     (fx= (qp/qpackstreamres-err ds-ici) 0)
+                     (fx= (qp/qpacktable-known-received (qp/qpackstreamres-tbl ds-ici)) 1)
+                     (fx= (qp/qpackstreamres-err ds-zero) 514)
+                     (fx= (qp/qpackstreamres-err ds-over) 514))))
+         ;; Hostile encoder stream & Huffman padding errors
+         (bad-cap (qp/qpack-apply-encoder-stream dec0 (qp/qpack-enc-set-cap 99999)))
+         (bad-idx (qp/qpack-apply-encoder-stream dec1 (qp/qpack-enc-duplicate 99)))
+         (bad-huff (qp/qpack-apply-encoder-stream dec1 (cat (bytes-byte 192) (bytes-byte 132) (hx "ffffffff"))))
+         (bad-pad (qp/qpack-apply-encoder-stream dec1 (cat (bytes-byte 192) (bytes-byte 130) (hx "f1fe"))))
+         (_c8 (check "QPACK hostile cap overflow, OOB dup, EOS & bad Huffman padding -> 513"
+                (and (fx= (qp/qpackstreamres-err bad-cap) 513)
+                     (fx= (qp/qpackstreamres-err bad-idx) 513)
+                     (fx= (qp/qpackstreamres-err bad-huff) 513)
+                     (fx= (qp/qpackstreamres-err bad-pad) 513))))
+         ;; Duplicate QPACK encoder/decoder uni streams rejected with H3_STREAM_CREATION_ERROR (259)
+         (_c9 (check "QPACK duplicate uni stream 0x02/0x03 -> 259"
+                (and (fx= (h3/h3-uni-check (list 0 2) 2) 259)
+                     (fx= (h3/h3-uni-check (list 0 3) 3) 259)))))
+    (fx+ 10 (test-qpack-r2-units))))
+
+;; Pump n acknowledged dynamic inserts across encoder/decoder tables for H1 asymmetric MaxEntries test.
+(def- qpack-pump-acked ((et qp/QpackTable) (dt qp/QpackTable) (i i64) (n i64)) -> (pair qp/QpackTable qp/QpackTable)
+  (if (fx>= i n) (cons et dt)
+    (let* ((sid (fx* i 4))
+           (fs (list (cons "x-k" (cat "v" (str i)))))
+           (er (qp/qpack-encode-section-stream et sid fs nil))
+           (dr (qp/qpack-apply-encoder-stream dt (qp/qpackencres-enc-insts er)))
+           (dec (qp/qpack-decode-section-dyn (qp/qpackstreamres-tbl dr) (qp/qpackencres-block er)))
+           (_ok (check "H1 pump decode ok" (and (fx= (qp/qpackdecres-status dec) 0) (equal (qp/qpackdecres-fields dec) fs))))
+           (et2 (if (fx> (qp/qpackencres-ric er) 0)
+                  (qp/qpackstreamres-tbl (qp/qpack-apply-decoder-stream (qp/qpackencres-tbl er) (qp/qpack-enc-section-ack sid)))
+                  (qp/qpackencres-tbl er))))
+      (qpack-pump-acked et2 (qp/qpackstreamres-tbl dr) (fx+ i 1) n))))
+
+;; Pump n unacked sections on fresh stream IDs against an ICI-only peer; returns (tbl . dyn-ref-count).
+(def- qpack-ici-only-loop ((et qp/QpackTable) (dt qp/QpackTable) (i i64) (n i64) (dyn i64)) -> (pair qp/QpackTable i64)
+  (if (fx>= i n) (cons et dyn)
+    (let* ((sid (fx* (fx+ i 1) 4))
+           (fs (list (cons "x-tenant" "acme-corp") (cons ":path" "/api")))
+           (er (qp/qpack-encode-section-stream et sid fs t))
+           (dec (qp/qpack-decode-section-dyn dt (qp/qpackencres-block er)))
+           (_ok (check "N1 ICI-only decode ok" (and (fx= (qp/qpackdecres-status dec) 0) (equal (qp/qpackdecres-fields dec) fs)))))
+      (qpack-ici-only-loop (qp/qpackencres-tbl er) dt (fx+ i 1) n (if (fx> (qp/qpackencres-ric er) 0) (fx+ dyn 1) dyn)))))
+
+;; Pure R2/R3 QPACK regression tests: H1 asymmetric MaxEntries (>2*MaxEntries), H2 unacked eviction guard,
+;; H3 blocked=0, and N1 bounded unacked tracking under an ICI-only never-Section-Ack peer.
+(def- test-qpack-r2-units () -> i64
+  (let* (;; H1: encoder eff=1024 with peer-max-cap=4096 (MaxEntries=128, FullRange=256), 300 acked inserts (>256!)
+         (et0 (qp/qpack-table-new-encoder 4096 1024 16))
+         (et1 (if (null et0) (error "H1 nil encoder table") et0))
+         (dt0 (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 16) (qp/qpack-enc-set-cap 1024))))
+         (pr (qpack-pump-acked et1 dt0 0 300))
+         (_h1 (check "H1 asymmetric 1024->4096 wrapped >2*MaxEntries with 300 inserts"
+                (and (fx= (qp/qpacktable-insert-count (car pr)) 300)
+                     (fx= (qp/qpacktable-insert-count (cdr pr)) 300))))
+         ;; H2: cap=100, unacked section A refs entry 0; section B MUST NOT evict entry 0!
+         (ea0 (qp/qpack-table-set-cap (qp/qpack-table-new 100 16) 100))
+         (ea (if (null ea0) (error "H2 nil") ea0))
+         (da (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream (qp/qpack-table-new 100 16) (qp/qpack-enc-set-cap 100))))
+         (sa (qp/qpack-encode-section-stream ea 0 (list (cons "x-aaaa" "1111111111")) nil))
+         (sb (qp/qpack-encode-section-stream (qp/qpackencres-tbl sa) 4 (list (cons "x-bbbb" "2222222222222222222")) nil))
+         (dab (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream da (cat (qp/qpackencres-enc-insts sa) (qp/qpackencres-enc-insts sb)))))
+         (dec-a (qp/qpack-decode-section-dyn dab (qp/qpackencres-block sa)))
+         (_h2 (check "H2 unacked section A protected from eviction by section B"
+                (and (fx= (qp/qpacktable-dropped-count (qp/qpackencres-tbl sb)) 0)
+                     (fx= (qp/qpackdecres-status dec-a) 0)
+                     (equal (qp/qpackdecres-fields dec-a) (list (cons "x-aaaa" "1111111111"))))))
+         ;; H3: peer max-blocked=0 -> MUST emit non-blocking section (RIC=0) decodable before encoder insts!
+         (eb0 (qp/qpack-table-new-encoder 4096 4096 0))
+         (eb (if (null eb0) (error "H3 nil") eb0))
+         (db (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 0) (qp/qpack-enc-set-cap 4096))))
+         (r3 (qp/qpack-encode-section-stream eb 0 (list (cons "x-brand-new" "value")) nil))
+         (dec3 (qp/qpack-decode-section-dyn db (qp/qpackencres-block r3)))
+         (_h3 (check "H3 peer max-blocked=0 emits non-blocking section (RIC=0)"
+                (and (fx= (qp/qpackencres-ric r3) 0)
+                     (fx= (qp/qpackdecres-status dec3) 0)
+                     (equal (qp/qpackdecres-fields dec3) (list (cons "x-brand-new" "value"))))))
+         ;; N1: ICI-only never-Section-Ack peer MUST cap unacked <= 256 and fall back to RIC=0!
+         (en0 (qp/qpack-table-new-encoder 4096 4096 16))
+         (en1 (if (null en0) (error "N1 nil") en0))
+         (rn0 (qp/qpack-encode-section-stream en1 0 (list (cons "x-tenant" "acme-corp")) t))
+         (dn0 (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 16)
+                                       (cat (qp/qpack-enc-set-cap 4096) (qp/qpackencres-enc-insts rn0)))))
+         (en2 (qp/qpackstreamres-tbl (qp/qpack-apply-decoder-stream (qp/qpackencres-tbl rn0)
+                                       (qp/qpack-enc-ic-inc (qp/qpacktable-insert-count (qp/qpackencres-tbl rn0))))))
+         (ir (qpack-ici-only-loop en2 dn0 0 1000 0))
+         (et-cap (car ir))
+         (_n1a (check "N1 ICI-only caps unacked-count & map keys at 256 with static fallback"
+                 (and (fx= (cdr ir) 255)
+                      (fx= (qp/qpacktable-unacked-count et-cap) 256)
+                      (fx= (len (map-keys (qp/qpacktable-unacked et-cap))) 256))))
+         ;; Stream Cancellation frees slot so dynamic encoding resumes immediately
+         (et-freed (qp/qpackstreamres-tbl (qp/qpack-apply-decoder-stream et-cap (qp/qpack-enc-stream-cancel 0))))
+         (rn1 (qp/qpack-encode-section-stream et-freed 9996 (list (cons "x-tenant" "acme-corp")) t))
+         (_n1b (check "N1 Stream Cancellation decrements unacked-count and resumes dynamic refs"
+                 (and (fx= (qp/qpacktable-unacked-count et-freed) 255)
+                      (fx> (qp/qpackencres-ric rn1) 0)
+                      (fx= (qp/qpacktable-unacked-count (qp/qpackencres-tbl rn1)) 256)))))
+    5))
+
+;; Run n sequential unique-header H3 requests and verify exact echoed values.
+(def- qpack-seq-check ((cl h3/H3Client) (i i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i n) ok
+    (let* ((v (cat "uval-" (str i)))
+           (r (h3/acr-h3-request cl "GET" (cat "/s" (str i)) (list (cons "x-client-dyn" v)) "" 3000))
+           (good (and (not (null r)) (equal (h3/h3-header-get (h3/h3response-headers r) "x-echo-hdr") v))))
+      (qpack-seq-check cl (fx+ i 1) n (if good (fx+ ok 1) ok)))))
+
+;; Collect n concurrent boolean results from spawned H3 request actors.
+(def- qpack-conc-collect ((n i64) (ok i64)) -> i64 !actors
+  (if (fx<= n 0) ok
+    (recv-match
+      (g :when (or (eq g t) (eq g nil)) (qpack-conc-collect (fx- n 1) (if g (fx+ ok 1) ok)))
+      ((:after 15000) ok))))
+
+;; Spawn n concurrent unique-header H3 requests on cl.
+(def- qpack-conc-spawn ((cl h3/H3Client) (me (pid bool)) (i i64) (n i64) (rnd i64)) -> bool (!io !actors)
+  (if (fx>= i n) t
+    (progn
+      (spawn (lambda ()
+               (let* ((v (cat "c-" (str rnd) "-" (str i) "-xxxxxxxxxxxxxxxx"))
+                      (r (h3/acr-h3-request cl "GET" "/c" (list (cons "x-client-dyn" v)) "" 5000)))
+                 (send me (and (not (null r)) (equal (h3/h3-header-get (h3/h3response-headers r) "x-echo-hdr") v)))))
+             nil)
+      (qpack-conc-spawn cl me (fx+ i 1) n rnd))))
+
+;; Run rounds of 8 concurrent unique-header H3 requests on cl.
+(def- qpack-conc-rounds ((cl h3/H3Client) (r i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= r n) ok
+    (progn
+      (qpack-conc-spawn cl (self) 0 8 r)
+      (qpack-conc-rounds cl (fx+ r 1) n (fx+ ok (qpack-conc-collect 8 0))))))
+
+;; Send one raw blocked HEADERS frame (Encoded RIC=2) padded with pad static-index bytes.
+(def- send-raw-blocked ((c q/QuicConn) (pad i64)) -> i64 (!io !actors)
+  (let* ((sid (q/quic-open-stream c t))
+         (blk (cat (bytes-byte 2) (bytes-byte 0) (rep-byte (bytes-byte 192) pad))))
+    (q/quic-stream-send c sid (h3/h3-encode-frame (h3/H3Headers blk)) t)
+    sid))
+
+;; Slow-path handler for N1 live cancellation regression.
+(def- n1-handler ((r h3/H3Request)) -> h3/H3Response !actors
+  (progn
+    (if (equal (h3/h3request-path r) "/slow") (recv-match ((:after 250) t)) nil)
+    (h3/make-h3response 200
+      (list (cons "x-echo-hdr" (h3/h3-header-get (h3/h3request-headers r) "x-client-dyn")))
+      "ok")))
+
+;; Live N1 regression: non-blocked budget-refused request stream & client-abandoned response stream
+;; MUST emit RFC 9204 Section 4.4.2 Stream Cancellation so peer encoders release QpackSecRef pins.
+(def- test-qpack-n1-live ((id q/QuicIdentity)) -> i64 (!io !actors !fs-ro)
+  (let* (;; Tight 128 B QPACK table (fits one 84 B header entry) + 64 KiB body budget
+         (srv (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") n1-handler 65536 128 16))
+         (cl (if (null srv) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv)
+                                  (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 128 16))))
+    (if (or (null srv) (null cl)) (error "t_w11d N1 live setup failed")
+      (let* ((_w0 (recv-match ((:after 60) t)))
+             (v1 (rep-byte "a" 40))
+             (v2 (rep-byte "b" 40))
+             ;; Req #1: 200 KiB body exceeds 64 KiB + 64 KiB budget -> server refuses BEFORE decoding HEADERS
+             ;; (stream is NOT blocked, yet server MUST emit Stream Cancellation to unpin entry 0!)
+             (r1 (h3/acr-h3-request cl "POST" "/refuse" (list (cons "x-client-dyn" v1)) (rep-byte "B" 200000) 3000))
+             (_w1 (recv-match ((:after 100) t)))
+             ;; Req #2: fresh 84 B header requires evicting entry 0 -> enc-ic reaches >= 2 iff canceled!
+             (r2 (h3/acr-h3-request cl "GET" "/ok" (list (cons "x-client-dyn" v2)) "" 3000))
+             (qs (h3/acr-h3-qpack-stats cl))
+             ;; Req #3: client abandons slow response (read-to-fin timeout -> client emits Stream Cancellation)
+             (r3 (h3/acr-h3-request cl "GET" "/slow" (list (cons "x-client-dyn" (rep-byte "c" 40))) "" 60))
+             (_w2 (recv-match ((:after 320) t)))
+             (r4 (h3/acr-h3-request cl "GET" "/fast" (list (cons "x-client-dyn" (rep-byte "d" 40))) "" 3000))
+             (st (q/quic-stats (h3/h3client-conn cl))))
+        (check "N1 budget-refused non-blocked stream returns nil" (null r1))
+        (check "N1 non-blocked stream cancel unpinned entry 0 (req #2 ok & enc-ic >= 2)"
+          (and (not (null r2))
+               (equal (h3/h3-header-get (h3/h3response-headers r2) "x-echo-hdr") v2)
+               (fx>= (car qs) 2)))
+        (check "N1 client-abandoned response stream times out & subsequent request succeeds cleanly"
+          (and (null r3) (not (null r4))
+               (equal (h3/h3-header-get (h3/h3response-headers r4) "x-echo-hdr") (rep-byte "d" 40))
+               (not (null st)) (fx= (q/quicstats-peer-code st) -1)))
+        (h3/acr-h3-close cl)
+        (h3/acr-h3-stop srv)
+        2))))
+
+;; Live R2/R3 QPACK regression tests: H1 asymmetric caps, H2 small-cap concurrent, H3 blocked=0, M1 cap & cleanup, N1 cancel.
+(def- test-qpack-r2-live () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (handler (lambda ((r h3/H3Request)) -> h3/H3Response
+                    (h3/make-h3response 200
+                      (list (cons "x-echo-hdr" (h3/h3-header-get (h3/h3request-headers r) "x-client-dyn")))
+                      "ok")))
+         ;; H1 live: server 4096/16, client 1024/16, 265 sequential unique requests (>2*MaxEntries=256!)
+         (srv1 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 16))
+         (cl1 (if (null srv1) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv1)
+                                    (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 1024 16))))
+    (if (or (null srv1) (null cl1)) (error "t_w11d H1 live setup failed")
+      (progn
+        (recv-match ((:after 60) t))
+        (check "H1 live asym 1024->4096 265/265 exact" (fx= (qpack-seq-check cl1 0 265 0) 265))
+        (check "H1 live asym enc-ic >= 256" (fx>= (car (h3/acr-h3-qpack-stats cl1)) 256))
+        (h3/acr-h3-close cl1) (h3/acr-h3-stop srv1)))
+    ;; H2 live: small cap=256, 8 concurrent requesters x 10 rounds = 80/80
+    (let* ((srv2 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 256 16))
+           (cl2 (if (null srv2) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv2)
+                                      (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 256 16))))
+      (if (or (null srv2) (null cl2)) (error "t_w11d H2 live setup failed")
+        (progn
+          (recv-match ((:after 60) t))
+          (check "H2 live cap=256 8-way x10 80/80 exact" (fx= (qpack-conc-rounds cl2 0 10 0) 80))
+          (h3/acr-h3-close cl2) (h3/acr-h3-stop srv2))))
+    ;; H3 live: blocked=0 on both sides, 80 sequential unique requests
+    (let* ((srv3 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 0))
+           (cl3 (if (null srv3) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv3)
+                                      (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 4096 0))))
+      (if (or (null srv3) (null cl3)) (error "t_w11d H3 live setup failed")
+        (progn
+          (recv-match ((:after 60) t))
+          (check "H3 live blocked=0 80/80 exact" (fx= (qpack-seq-check cl3 0 80 0) 80))
+          (h3/acr-h3-close cl3) (h3/acr-h3-stop srv3))))
+    ;; M1 live: >64 KiB blocked HEADERS -> 512, AND small blocked streams cleaned up on timeout/reset
+    (let ((srv4 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 2)))
+      (if (null srv4) (error "t_w11d M1 live setup failed")
+        (let* ((port4 (h3/acr-h3-port srv4))
+               (c-big (q/quic-connect "127.0.0.1" port4 (q/quic-client-config (q/quicidentity-pub id) "h3") 5000))
+               (c-ok (q/quic-connect "127.0.0.1" port4 (q/quic-client-config (q/quicidentity-pub id) "h3") 5000)))
+          (if (or (null c-big) (null c-ok)) (error "t_w11d M1 connect failed")
+            (progn
+              (send-raw-blocked c-big 70000)
+              (recv-match ((:after 200) t))
+              (let ((stb (q/quic-stats c-big)))
+                (check "M1 oversized (>64 KiB) blocked HEADERS rejected with 512"
+                  (and (not (null stb)) (fx= (q/quicstats-peer-code stb) 512))))
+              (q/quic-close c-big 0 "done")
+              (let* ((s1 (send-raw-blocked c-ok 64))
+                     (s2 (send-raw-blocked c-ok 64))
+                     (_r1 (q/quic-stream-recv c-ok s1 8000))
+                     (_r2 (q/quic-stream-recv c-ok s2 3000))
+                     (_s3 (send-raw-blocked c-ok 10))
+                     (_w (recv-match ((:after 300) t)))
+                     (sto (q/quic-stats c-ok)))
+                (check "M1 3rd blocked stream succeeds after first two cleaned up (no 512)"
+                  (and (not (null sto)) (fx= (q/quicstats-state sto) 1) (fx= (q/quicstats-peer-code sto) -1))))
+              (q/quic-close c-ok 0 "done")))
+          (h3/acr-h3-stop srv4))))
+    (fx+ 4 (test-qpack-n1-live id))))
+
+;; Test live HTTP/3 QPACK dynamic table, capacity=0 peer interop, blocked-stream cap & dup uni stream rejection.
+(def- test-qpack-live () -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (handler (lambda ((r h3/H3Request)) -> h3/H3Response
+                    (h3/make-h3response 200
+                      (list (cons "x-srv-dyn" "dynamic-response-header-val")
+                            (cons "x-echo-hdr" (h3/h3-header-get (h3/h3request-headers r) "x-client-dyn")))
+                      (cat "ok:" (h3/h3request-path r)))))
+         (srv (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 16)))
+    (if (null srv) (error "t_w11d qpack live server failed")
+      (let* ((port (h3/acr-h3-port srv))
+             (cl (h3/acr-h3-connect-qpack "127.0.0.1" port (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 4096 16)))
+        (if (null cl) (error "t_w11d qpack live client failed")
+          (let* ((_wait (recv-match ((:after 60) t)))
+                 (hdrs (list (cons "x-client-dyn" "dynamic-client-header-val-123")))
+                 (r1 (h3/acr-h3-request cl "GET" "/q1" hdrs "" 5000))
+                 (r2 (h3/acr-h3-request cl "GET" "/q2" hdrs "" 5000))
+                 (r3 (h3/acr-h3-request cl "GET" "/q3" hdrs "" 5000))
+                 (qs (h3/acr-h3-qpack-stats cl)))
+            (check "live QPACK req #1 ok & custom headers preserved"
+              (and (not (null r1)) (fx= (h3/h3response-status r1) 200)
+                   (equal (h3/h3response-body r1) "ok:/q1")
+                   (equal (h3/h3-header-get (h3/h3response-headers r1) "x-srv-dyn") "dynamic-response-header-val")
+                   (equal (h3/h3-header-get (h3/h3response-headers r1) "x-echo-hdr") "dynamic-client-header-val-123")))
+            (check "live QPACK req #2 & #3 ok"
+              (and (not (null r2)) (equal (h3/h3response-body r2) "ok:/q2")
+                   (not (null r3)) (equal (h3/h3response-body r3) "ok:/q3")))
+            (check "live QPACK encoder & decoder dynamic tables both populated"
+              (and (fx> (car qs) 0) (fx> (cdr qs) 0)))
+            (h3/acr-h3-close cl)
+            ;; Verify capacity=0 static client works seamlessly against QPACK-enabled server
+            (let ((cl0 (h3/acr-h3-connect "127.0.0.1" port (q/quic-client-config (q/quicidentity-pub id) "h3") 5000)))
+              (if (null cl0) (error "t_w11d static client against qpack server failed")
+                (let ((rs (h3/acr-h3-request cl0 "GET" "/static-peer" hdrs "" 5000)))
+                  (check "capacity=0 client interop with QPACK server"
+                    (and (not (null rs)) (equal (h3/h3response-body rs) "ok:/static-peer")))
+                  (h3/acr-h3-close cl0))))
+            ;; Hostile live test 1: duplicate QPACK encoder uni stream (0x02) -> H3_STREAM_CREATION_ERROR (259)
+            (let ((raw1 (q/quic-connect "127.0.0.1" port (q/quic-client-config (q/quicidentity-pub id) "h3") 5000)))
+              (if (null raw1) (error "t_w11d raw dup-uni connect failed")
+                (let ((u1 (q/quic-open-stream raw1 nil))
+                      (u2 (q/quic-open-stream raw1 nil)))
+                  (q/quic-stream-send raw1 u1 (bytes-byte 2) nil)
+                  (q/quic-stream-send raw1 u2 (bytes-byte 2) nil)
+                  (recv-match ((:after 150) t))
+                  (let ((st (q/quic-stats raw1)))
+                    (check "duplicate QPACK encoder stream closes with 259"
+                      (and (not (null st)) (fx= (q/quicstats-peer-code st) 259))))
+                  (q/quic-close raw1 0 "done"))))
+            ;; Hostile live test 2: blocked stream cap = 0 exceeded -> H3_QPACK_DECOMPRESSION_FAILED (512)
+            (h3/acr-h3-stop srv)
+            (let ((srv0 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 0)))
+              (if (null srv0) (error "t_w11d blocked-cap server failed")
+                (let ((raw2 (q/quic-connect "127.0.0.1" (h3/acr-h3-port srv0)
+                              (q/quic-client-config (q/quicidentity-pub id) "h3") 5000)))
+                  (if (null raw2) (error "t_w11d blocked-cap connect failed")
+                    (let* ((bid (q/quic-open-stream raw2 t))
+                           ;; Section with Encoded RIC=2 (requires insert-count >= 1), zero encoder stream inserts!
+                           (bad-blk (hx "020080"))
+                           (wire (h3/h3-encode-frame (h3/H3Headers bad-blk))))
+                      (q/quic-stream-send raw2 bid wire t)
+                      (recv-match ((:after 150) t))
+                      (let ((st (q/quic-stats raw2)))
+                        (check "blocked stream cap=0 exceeded closes with H3_QPACK_DECOMPRESSION_FAILED (512)"
+                          (and (not (null st)) (fx= (q/quicstats-peer-code st) 512))))
+                      (q/quic-close raw2 0 "done")))
+                  (h3/acr-h3-stop srv0))))
+            (fx+ 6 (test-qpack-r2-live))))))))
+
+;; ============================================================================
+;; 3. RFC 9001 Section 6 QUIC 1-RTT Key Update (Unit, Loopback & OpenSSL 3.5.9)
+;; ============================================================================
+
+;; Pure unit tests for RFC 9001 §6 Key Update for a given cipher suite (AES-128-GCM or ChaCha20-Poly1305).
+(def- test-ku-unit-suite ((cipher i64) (label str)) -> i64
+  (let* ((s0 (sha256 (cat "ku-s0-" label)))
+         (r0 (sha256 (cat "ku-r0-" label)))
+         (dcid (hx "0102030405060708"))
+         (tk0 (qc/quic-packet-keys cipher s0))
+         (rk0 (qc/quic-packet-keys cipher r0))
+         (ku0 (qtx/ku-init cipher s0 r0))
+         ;; §6.2 initiation guard: forbidden before any phase-0 packet is acknowledged
+         (_c1 (check (cat label " §6.2 refused before ACK") (not (qtx/ku-can-initiate ku0 -1))))
+         (_c2 (check (cat label " §6.2 allowed once PN 0 acked") (qtx/ku-can-initiate ku0 0)))
+         ;; Peer sends phase-0 packet PN=5
+         (p0-5 (qc/protect-short-cipher cipher 0 dcid 5 0 "phase0-pkt5" (nth 0 rk0) (nth 1 rk0) (nth 2 rk0)))
+         (u5 (qtx/ku-unprotect-1rtt ku0 cipher p0-5 9 (len p0-5) (nth 0 rk0) (nth 1 rk0) (nth 2 rk0) 4))
+         (_c3 (check (cat label " phase-0 open ok")
+                (and (fx= (qtx/kuopenres-status u5) 1) (equal (qtx/kuopenres-payload u5) "phase0-pkt5"))))
+         ;; Forged Key Phase flip DoS: take valid phase-1 packet, tamper ciphertext -> MUST NOT commit!
+         (r1 (qc/quic-next-app-secret r0))
+         (rk1 (qtx/ku-derive-key-iv cipher r1))
+         (p1-10 (qc/protect-short-cipher cipher 1 dcid 10 5 "phase1-pkt10" (car rk1) (cdr rk1) (nth 2 rk0)))
+         (forged (flip-byte p1-10 (fx- (len p1-10) 1)))
+         (uf (qtx/ku-unprotect-1rtt ku0 cipher forged 9 (len forged) (nth 0 rk0) (nth 1 rk0) (nth 2 rk0) 5))
+         (_c4 (check (cat label " forged KP flip rejected without mutating phase/keys")
+                (and (fx= (qtx/kuopenres-status uf) 0)
+                     (fx= (qtx/qkeyup-rx-phase (qtx/kuopenres-ku uf)) 0)
+                     (fx= (qtx/qkeyup-updates (qtx/kuopenres-ku uf)) 0)
+                     (fx= (qtx/qkeyup-rx-fails (qtx/kuopenres-ku uf)) 1))))
+         ;; Genuine peer-initiated Key Update (PN=10, phase=1) -> AEAD verified, commits rotation!
+         (u10 (qtx/ku-unprotect-1rtt (qtx/kuopenres-ku uf) cipher p1-10 9 (len p1-10)
+                (nth 0 rk0) (nth 1 rk0) (nth 2 rk0) 5))
+         (ku1 (qtx/kuopenres-ku u10))
+         (_c5 (check (cat label " genuine peer Key Update committed + rotate-tx=t")
+                (and (fx= (qtx/kuopenres-status u10) 2)
+                     (qtx/kuopenres-rotate-tx u10)
+                     (equal (qtx/kuopenres-payload u10) "phase1-pkt10")
+                     (fx= (qtx/qkeyup-rx-phase ku1) 1)
+                     (fx= (qtx/qkeyup-updates ku1) 1))))
+         ;; §6.4 delayed out-of-order phase-0 packet (PN=7 < first-rx-pn=10) decrypted via prev-rx!
+         (p0-7 (qc/protect-short-cipher cipher 0 dcid 7 0 "delayed-phase0" (nth 0 rk0) (nth 1 rk0) (nth 2 rk0)))
+         (u7 (qtx/ku-unprotect-1rtt ku1 cipher p0-7 9 (len p0-7) (car rk1) (cdr rk1) (nth 2 rk0) 10))
+         (_c6 (check (cat label " §6.4 delayed prev-phase PN=7 accepted via prev-rx without rotation")
+                (and (fx= (qtx/kuopenres-status u7) 1)
+                     (equal (qtx/kuopenres-payload u7) "delayed-phase0")
+                     (fx= (qtx/qkeyup-rx-phase (qtx/kuopenres-ku u7)) 1)
+                     (fx= (qtx/qkeyup-updates (qtx/kuopenres-ku u7)) 1))))
+         ;; §6.6 integrity limit check
+         (ku-lim (qtx/qkeyup-with-integ-limit ku1 2))
+         (u-fail (qtx/ku-unprotect-1rtt ku-lim cipher forged 9 (len forged) (car rk1) (cdr rk1) (nth 2 rk0) 10))
+         (_c7 (check (cat label " §6.6 AEAD integrity failure counter reaches limit")
+                (and (fx= (qtx/kuopenres-status u-fail) 0)
+                     (fx>= (qtx/qkeyup-rx-fails (qtx/kuopenres-ku u-fail)) 2))))
+         ;; C1: kp != rxp, pn < first-rx-pn, empty prev-rx-key MUST fail closed (never forward KU!)
+         (ku-empty-prev (qtx/make-qkeyup s0 r0 0 0 0 0 10 "" "" 0 0 100 100))
+         (p1-5 (qc/protect-short-cipher cipher 1 dcid 5 0 "old-pn-flip" (car rk1) (cdr rk1) (nth 2 rk0)))
+         (u-old (qtx/ku-unprotect-1rtt ku-empty-prev cipher p1-5 9 (len p1-5) (nth 0 rk0) (nth 1 rk0) (nth 2 rk0) 10))
+         (_c8 (check (cat label " C1 older PN < first-rx-pn with empty prev-rx fails closed")
+                (and (fx= (qtx/kuopenres-status u-old) 0)
+                     (fx= (qtx/qkeyup-rx-fails (qtx/kuopenres-ku u-old)) 1)
+                     (fx= (qtx/qkeyup-rx-phase (qtx/kuopenres-ku u-old)) 0)
+                     (fx= (qtx/qkeyup-updates (qtx/kuopenres-ku u-old)) 0)))))
+    8))
+
+;; Craft a valid authenticated 1-RTT packet with reserved header bits 0x18 set (for C1/C2 guard tests).
+(def- protect-short-rsvd ((cipher i64) (phase i64) (dcid str) (pn i64) (payload str)
+                          (key str) (iv str) (hp str)) -> str
+  (let* ((b0 (fxor 64 (fxor 24 (fxshl (fxand phase 1) 2))))
+         (pnb (qw/b1 (fxand pn 255)))
+         (hdr (cat (qw/b1 b0) dcid pnb))
+         (ct (qc/quic-aead-seal cipher key (qw/pn-nonce iv pn) hdr payload))
+         (mask (qc/quic-hp-mask-for cipher hp (sub ct 3 19))))
+    (cat (qw/b1 (fxxor b0 (fxand (byte mask 0) 31))) dcid
+         (qw/b1 (fxxor (byte pnb 0) (byte mask 1))) ct)))
+
+;; Deterministic C1, C2, C3 & M3 regression tests exercising on-1rtt-packet, on-mig-dgram, build-packet & next-packet.
+(def- test-ku-c1-c3-m3 () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 100))
+         (cfg1452 (q/quic-config-with-max-datagram cfg 1452))
+         (cipher (qc/cipher-aes-128-gcm))
+         (t0 (sha256 "c1c3-tx0"))
+         (r0 (sha256 "c1c3-rx0"))
+         (r1 (qc/quic-next-app-secret r0))
+         (rk0 (qc/quic-packet-keys cipher r0))
+         (rk1 (qtx/ku-derive-key-iv cipher r1))
+         (dcid "ourscid1")
+         (ping (q/quic-encode-frames (list (q/FPing) (q/FPadding 4))))
+         (p0-10 (qc/protect-short-cipher cipher 0 dcid 10 0 ping (nth 0 rk0) (nth 1 rk0) (nth 2 rk0)))
+         (p1-10 (qc/protect-short-cipher cipher 1 dcid 10 0 ping (car rk1) (cdr rk1) (nth 2 rk0)))
+         (p1-11 (qc/protect-short-cipher cipher 1 dcid 11 0 ping (car rk1) (cdr rk1) (nth 2 rk0)))
+         (p1-rsvd (protect-short-rsvd cipher 1 dcid 12 ping (car rk1) (cdr rk1) (nth 2 rk0)))
+         (forged (flip-byte p1-11 (fx- (len p1-11) 1)))
+         (peer (cons "10.0.0.1" 4433))
+         (mig (cons "10.0.0.2" 5000))
+         ;; C1a: peer KU before handshake established (state=0) -> KEY_UPDATE_ERROR (14), no commit
+         (rc1a (q/quic-debug-ku cfg cipher t0 r0 0 100 100 0 (list (cons p1-11 peer))))
+         (_1a (check "C1 pre-established peer KU rejected with KEY_UPDATE_ERROR (14)"
+                (and (fx= (nth 0 rc1a) 14) (fx= (nth 1 rc1a) 0) (fx= (nth 2 rc1a) 0) (fx= (nth 3 rc1a) 0))))
+         ;; C1b: peer KU with reserved bits set -> PROTOCOL_VIOLATION (10) BEFORE committing keys
+         (rc1b (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (list (cons p1-rsvd peer))))
+         (_1b (check "C1 reserved bits on peer KU fails (10) before committing keys"
+                (and (fx= (nth 0 rc1b) 10) (fx= (nth 1 rc1b) 0) (fx= (nth 2 rc1b) 0) (fx= (nth 3 rc1b) 0))))
+         ;; C1c: peer KU with duplicate PN -> dropped BEFORE committing keys
+         (rc1c (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (list (cons p0-10 peer) (cons p1-10 peer))))
+         (_1c (check "C1 duplicate PN on peer KU dropped before committing keys"
+                (and (fx= (nth 0 rc1c) -1) (fx= (nth 1 rc1c) 0) (fx= (nth 2 rc1c) 0) (fx= (nth 3 rc1c) 0))))
+         ;; C2a: migration path auth failures persist rx-fails & enforce AEAD_LIMIT_REACHED (15)
+         (rc2a (q/quic-debug-ku cfg cipher t0 r0 1 2 100 0 (list (cons forged mig) (cons forged mig))))
+         (_2a (check "C2 migration auth failures persist rx-fails -> AEAD_LIMIT_REACHED (15)"
+                (and (fx= (nth 0 rc2a) 15) (fx= (nth 4 rc2a) 2))))
+         ;; C2b: migration path authenticated KU commits rx-phase + rotate-tx
+         (rc2b (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (list (cons p1-11 mig))))
+         (_2b (check "C2 migration authenticated KU commits phase=1 updates=1"
+                (and (fx= (nth 0 rc2b) -1) (fx= (nth 1 rc2b) 1) (fx= (nth 2 rc2b) 1) (fx= (nth 3 rc2b) 1))))
+         ;; C2c: migration path KU with reserved bits rejected (10) before commit
+         (rc2c (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (list (cons p1-rsvd mig))))
+         (_2c (check "C2 migration KU with reserved bits fails (10) before commit"
+                (and (fx= (nth 0 rc2c) 10) (fx= (nth 1 rc2c) 0) (fx= (nth 2 rc2c) 0) (fx= (nth 3 rc2c) 0))))
+         ;; C3: build-packet short-circuits on AEAD_LIMIT_REACHED with zero extra packet sealed
+         (rc3 (q/quic-debug-ku cfg cipher t0 r0 1 100 5 1 nil))
+         (_3 (check "C3 build-packet short-circuits on AEAD_LIMIT_REACHED (0 wire bytes, no PN/tx bump)"
+               (and (fx= (nth 0 rc3) 15) (fx= (nth 5 rc3) 5) (fx= (nth 6 rc3) 0) (fx= (nth 7 rc3) 0))))
+         ;; M3 & N2: default 1-RTT datagram <= 1200 B, opt-in 1452 works, and huge max-streams never collides
+         (rm3a (q/quic-debug-ku cfg cipher t0 r0 1 100 100 2 nil))
+         (rm3b (q/quic-debug-ku cfg1452 cipher t0 r0 1 100 100 2 nil))
+         (cfg-huge (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 (fxshl 1453 30)))
+         (_m3 (check "M3 default 1-RTT datagram <= 1200 B & opt-in 1452 works"
+                (and (fx> (nth 7 rm3a) 1100) (fx<= (nth 7 rm3a) 1200)
+                     (fx> (nth 7 rm3b) 1200) (fx<= (nth 7 rm3b) 1452))))
+         (_n2 (check "N2 huge max-streams never collides with packed max-dgram bits"
+                (and (fx= (q/quicconfig-max-dgram cfg-huge) 1200)
+                     (fx= (q/quicconfig-max-dgram (q/quic-config-with-max-datagram cfg-huge 1452)) 1452)
+                     (fx= (q/quicconfig-max-dgram (q/quic-config-with-max-datagram cfg-huge 9999)) 1452)
+                     (fx= (q/quicconfig-max-dgram (q/quic-config-with-max-datagram cfg-huge 500)) 1200)))))
+    9))
+
+;; Echo one stream on (c, sc) and verify exact payload.
+(def- ku-echo ((c q/QuicConn) (sc q/QuicConn) (msg str) (label str)) -> bool (!io !actors)
+  (let* ((sid (q/quic-open-stream c t))
+         (_s (check (cat label " send") (and (fx>= sid 0) (q/quic-stream-send c sid msg t))))
+         (asid (q/quic-accept-stream sc 5000))
+         (r1 (if (fx< asid 0) nil (q/quic-stream-recv sc asid 5000)))
+         (_r1 (check (cat label " srv recv") (and (not (null r1)) (equal (car r1) msg))))
+         (_s2 (check (cat label " srv send") (q/quic-stream-send sc asid (cat "R:" msg) t)))
+         (r2 (q/quic-stream-recv c sid 5000)))
+    (check (cat label " cli recv") (and (not (null r2)) (equal (car r2) (cat "R:" msg))))))
+
+;; Wait up to tries*20 ms until connection c reaches expected (phase, updates).
+(def- wait-ku-phase ((c q/QuicConn) (want-phase i64) (want-upd i64) (tries i64)) -> bool (!io !actors)
+  (let ((kp (q/quic-key-phase c)))
+    (cond
+      ((and (fx= (car kp) want-phase) (fx= (cdr kp) want-upd)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 20) t)) (wait-ku-phase c want-phase want-upd (fx- tries 1)))))))
+
+;; Live multi-round Key Update loopback test (client-initiated, server-initiated, 3 phases) for one suite.
+(def- test-ku-live-suite ((cipher i64) (label str)) -> i64 (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen-cipher "127.0.0.1" 0 (q/quic-server-config id "h3") cipher)))
+    (if (null l) (error (cat "t_w11d ku listen failed: " label))
+      (let* ((port (q/quic-listener-port l))
+             (c (q/quic-connect-cipher "127.0.0.1" port (q/quic-client-config (q/quicidentity-pub id) "h3") 10000 cipher))
+             (sc (q/quic-accept l 10000)))
+        (if (or (null c) (null sc)) (error (cat "t_w11d ku connect failed: " label))
+          (let* ((_e0 (ku-echo c sc "phase-0" (cat label "-p0")))
+                 (_w0 (recv-match ((:after 40) t)))
+                 ;; Round 1: Client initiates Key Update (phase 0 -> 1)
+                 (_ku1 (check (cat label " client self-KU #1") (q/quic-key-update c)))
+                 (_ck1 (check (cat label " both sides at phase=1 updates=1")
+                         (and (wait-ku-phase sc 1 1 100) (wait-ku-phase c 1 1 100))))
+                 (_e1 (ku-echo c sc "phase-1" (cat label "-p1")))
+                 (_w1 (recv-match ((:after 40) t)))
+                 ;; Round 2: Server initiates Key Update (phase 1 -> 0)
+                 (_ku2 (check (cat label " server self-KU #2") (q/quic-key-update sc)))
+                 (_ck2 (check (cat label " both sides at phase=0 updates=2")
+                         (and (wait-ku-phase c 0 2 100) (wait-ku-phase sc 0 2 100))))
+                 (_e2 (ku-echo c sc "phase-2" (cat label "-p2")))
+                 (_w2 (recv-match ((:after 40) t)))
+                 ;; Round 3: Client initiates Key Update again (phase 0 -> 1)
+                 (_ku3 (check (cat label " client self-KU #3") (q/quic-key-update c)))
+                 (_ck3 (check (cat label " both sides at phase=1 updates=3")
+                         (and (wait-ku-phase sc 1 3 100) (wait-ku-phase c 1 3 100))))
+                 (_e3 (ku-echo c sc "phase-3" (cat label "-p3"))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            3))))))
+
+;; Serve one OpenSSL 3.5.9 s_client -quic connection, trigger Alien-initiated RFC 9001 §6 Key Update,
+;; and send a post-Key-Update reply that OpenSSL MUST decrypt under Phase-1 keys.
+(def- serve-ossl-ku ((l q/QuicListener)) -> bool (!io !actors)
+  (let ((c (q/quic-accept l 5000)))
+    (if (null c) nil
+      (let ((sid (q/quic-accept-stream c 5000)))
+        (if (fx< sid 0) nil
+          (let ((r (q/quic-stream-recv c sid 5000)))
+            (if (null r) nil
+              (progn
+                ;; Send pre-KU chunk so OpenSSL acknowledges a phase-0 1-RTT packet
+                (q/quic-stream-send c sid "PRE-KU:" nil)
+                (recv-match ((:after 150) t))
+                ;; Initiate RFC 9001 §6 Key Update -> Phase 1!
+                (let ((ok (q/quic-key-update c)))
+                  (q/quic-stream-send c sid (cat (if ok "KU1-OK:" "KU1-NO:") (car r)) t)
+                  (recv-match ((:after 400) t))
+                  (q/quic-close c 0 "done")
+                  ok)))))))))
+
+;; Run one live OpenSSL 3.5.9 -quic Key Update interop check.
+(def- run-ossl-ku-case ((suite str) (payload str)) -> bool (!io !actors !fs-ro !exec)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "h3"))))
+    (if (null l) nil
+      (let* ((port (q/quic-listener-port l))
+             (_srv (spawn (lambda () (serve-ossl-ku l)) nil))
+             (cmd (cat "(printf '" payload "'; sleep 0.8) | timeout 5 openssl s_client -quic -alpn h3 -ciphersuites "
+                       suite " -connect 127.0.0.1:" (str port) " -quiet 2>/dev/null"))
+             (res (sys-exec (list "/bin/sh" "-c" cmd) ""))
+             (out (if (and (pairp res) (pairp (cdr res))) (car (cdr res)) ""))
+             (want (cat "PRE-KU:KU1-OK:" payload))
+             (matched (and (fx>= (len out) (len want)) (equal (sub out 0 (len want)) want))))
+        (q/quic-listener-close l)
+        matched))))
+
+;; Probe OpenSSL 3.5.9 -quic and certify Alien-initiated Key Update interop for all three AEAD suites.
+(def- test-openssl-ku-interop () -> i64 (!io !actors !fs-ro !exec)
+  (let* ((res (sys-exec (list "/bin/sh" "-c" "openssl s_client -help 2>&1 | grep -q -- -quic && echo OK || echo NO") ""))
+         (probe (if (and (pairp res) (pairp (cdr res))) (car (cdr res)) "")))
+    (if (not (equal probe "OK\n"))
+      (progn (print "[SKIP] t_w11d_openssl_ku: openssl -quic not available on this target") 0)
+      (progn
+        (check "OpenSSL 3.5.9 QUIC AES-128-GCM live Key Update interop"
+          (run-ossl-ku-case "TLS_AES_128_GCM_SHA256" "OSSL-KU-AES"))
+        (check "OpenSSL 3.5.9 QUIC ChaCha20-Poly1305 live Key Update interop"
+          (run-ossl-ku-case "TLS_CHACHA20_POLY1305_SHA256" "OSSL-KU-CC"))
+        (check "OpenSSL 3.5.9 QUIC AES-256-GCM-SHA384 live Key Update interop (48-byte SHA-384 secrets)"
+          (run-ossl-ku-case "TLS_AES_256_GCM_SHA384" "OSSL-KU-A256"))
+        3))))
+
+;; Entrypoint executing all Wave 11D verification phases.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !exec)
+  (let* ((gso (test-udp-gso-gro))
+         (qu (test-qpack-units))
+         (ql (test-qpack-live))
+         (ku1 (test-ku-unit-suite (qc/cipher-aes-128-gcm) "aes128"))
+         (ku2 (test-ku-unit-suite (qc/cipher-chacha20-poly1305) "chacha20"))
+         (ku3 (test-ku-c1-c3-m3))
+         (kl1 (test-ku-live-suite (qc/cipher-aes-128-gcm) "aes128"))
+         (kl2 (fx+ (test-ku-live-suite (qc/cipher-chacha20-poly1305) "chacha20")
+                (test-ku-live-suite (qc/cipher-aes-256-gcm) "aes256-sha384")))
+         (ossl (test-openssl-ku-interop)))
+    (print (cat "PASS t_w11d_quic_gso_qpack_ku gso=" (str (car gso)) " gso_pkts=" (str (cdr gso))
+                " qpack_units=" (str qu) " qpack_live=" (str ql)
+                " ku_units=" (str (fx+ (fx+ ku1 ku2) ku3)) " ku_live=" (str (fx+ kl1 kl2))
+                " openssl_ku=" (str ossl)))
+    0))

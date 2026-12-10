@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; sys-mkdir / sys-stat / sys-readdir / sys-rename / sys-unlink / sys-time-ns / sys-argv (cold syscall wrappers ported to
+;; Alien-S): a private temp directory under /tmp, removed again with /bin/rmdir at the end.
+(def fs-has (xs s) (cond ((null xs) nil) ((equal (car xs) s) t) (t (fs-has (cdr xs) s))))
+
+(def fs-loop (n dir acc) !fs-rw
+  (if (= n 0)
+    acc
+    (let* ((p (cat dir "/f" (str n))))
+      (write-file p (cat "data" (str n)))
+      (fs-loop (- n 1) dir (cons p acc)))))
+
+(def fs-unlink-all (ps) !fs-rw (if (null ps) 0 (progn (sys-unlink (car ps)) (fs-unlink-all (cdr ps)))))
+
+(def fs-main (dir) (!io !fs-ro !fs-rw !exec)
+  (let* ((mk1 (sys-mkdir dir))
+         (mk2 (sys-mkdir dir))                       ; already exists: still t
+         (st-dir (sys-stat dir))
+         (st-none (sys-stat (cat dir "/nope")))
+         (empty (sys-readdir dir))
+         (paths (fs-loop 40 dir nil))
+         (names (sys-readdir dir))
+         (st-file (sys-stat (cat dir "/f7")))
+         (rn (sys-rename (cat dir "/f7") (cat dir "/renamed")))
+         (rn-bad (sys-rename (cat dir "/f7") (cat dir "/other")))
+         (names2 (sys-readdir dir))
+         (un (sys-unlink (cat dir "/renamed")))
+         (un-bad (sys-unlink (cat dir "/renamed")))
+         (nodir (sys-readdir (cat dir "/nodir")))
+         (t1 (sys-time-ns))
+         (t2 (sys-time-ns))
+         (av (sys-argv)))
+    (fs-unlink-all paths)
+    (let* ((left (sys-readdir dir))
+           (rm (sys-exec (list "/bin/rmdir" dir) "")))
+      (list mk1 mk2
+            (if (null st-dir) "no-stat" (list (len st-dir) (fxand (nth 2 st-dir) 61440)))   ; (size file-type-bits): mtime and permission bits vary with the host and umask
+            st-none empty (len names) (fs-has names "f1") (fs-has names "f40") (fs-has names ".")
+            (if (null st-file) "no-stat" (list (car st-file) (fxand (nth 2 st-file) 61440)))
+            rn rn-bad (len names2) (fs-has names2 "renamed") (fs-has names2 "f7")
+            un un-bad nodir (<= t1 t2) (> t1 0) (pairp av) (len left) (car rm)))))
+
+(def main () (!io !fs-ro !fs-rw !exec)
+  (fs-main (cat "/tmp/alien_cold_fs_" (str (sys-time-ns)))))

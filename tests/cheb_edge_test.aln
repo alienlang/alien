@@ -1,0 +1,70 @@
+;;; Every trial calls a pure API and requires Err. Any raise aborts the process.
+(import result :as res)
+(import cheb :as ch)
+(import cheb_ops :as o)
+(import poly_roots :as p)
+
+;; Treat unexpected success as an assertion failure rather than counting it as a rejection.
+(def- (reject a) ((r (res/Result a str)) (i i64)) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) (error (cat "accepted invalid spectral input: " (str i))))))
+
+;; Zero differential coefficient or forcing.
+(def- zero ((x f64)) -> f64 0.0)
+
+;; Regular constant second derivative coefficient.
+(def- one ((x f64)) -> f64 1.0)
+
+;; Resonance on the unit interval with homogeneous Dirichlet conditions.
+(def- pi2 ((x f64)) -> f64 9.869604401089358)
+
+;; NaN callback (an IEEE arithmetic result, not an Alien raise).
+(def- bad ((x f64)) -> f64 (f64/ 0.0 0.0))
+
+;; Infinite callback.
+(def- inf ((x f64)) -> f64 (f64/ 1.0 0.0))
+
+;; Unresolvable discontinuity; the offset avoids alignment with the dyadic grids.
+(def- step ((x f64)) -> f64 (if (f64< x 0.1297863) -1.0 1.0))
+
+;; Cycles through fixnums, three wide signed 64-bit values, and a larger BigInt.
+(def- hostile-int ((i i64)) -> int
+  (case (fxmod i 7)
+    (0 1152921504606846976) (1 4611686018427387904) (2 -9223372036854775808)
+    (3 184467440737095516160) (4 -1) (5 33554433) (else 1152921504606846975)))
+
+;; Chooses a hostile field independently of the operation under test.
+(def- invalid ((i i64)) -> bool
+  (let* ((k (fxmod i 21)) (v (hostile-int (fx/ i 21))) (l (ch/cheb-default-limits)) (r (p/poly-default-limits))
+         (b (o/Dirichlet 0.0)) (tol 1.0e-13) (poly (f64-vec-from-list (list -1.0 1.0))))
+    (case k
+      (0 (reject (ch/cheb-from-fn one 0.0 1.0 tol (ch/make-cheblimits v 32)) i))
+      (1 (reject (ch/cheb-from-values poly -1.0 1.0 (ch/make-cheblimits 32 v)) i))
+      (2 (reject (o/cheb-bvp-solve 0.0 1.0 v one zero zero zero b b l) i))
+      (3 (reject (p/poly-roots-real poly tol (p/make-polylimits 256 v)) i))
+      (4 (reject (p/poly-roots-real poly tol (p/make-polylimits v 50)) i))
+      (5 (reject (ch/cheb-from-fn one 1.0 1.0 tol l) i))
+      (6 (reject (ch/cheb-from-fn one 1.0 -1.0 tol l) i))
+      (7 (reject (ch/cheb-from-fn bad -1.0 1.0 tol l) i))
+      (8 (reject (ch/cheb-from-fn inf -1.0 1.0 tol l) i))
+      (9 (reject (ch/cheb-from-fn step -1.0 1.0 tol (ch/make-cheblimits 16 32)) i))
+      (10 (reject (ch/cheb-new (f64-vec-make 1 (bad 0.0)) -1.0 1.0) i))
+      (11 (reject (ch/cheb-new poly -1.0 (inf 0.0)) i))
+      (12 (reject (p/poly-roots-real (f64-vec-make 3 0.0) tol r) i))
+      (13 (reject (p/poly-roots-real (f64-vec-make 2 (inf 0.0)) tol r) i))
+      (14 (reject (p/poly-roots-real (f64-vec-make 34 1.0) tol (p/make-polylimits 32 50)) i))
+      (15 (reject (o/cheb-bvp-solve 0.0 1.0 2 zero zero zero zero b b l) i))
+      (16 (reject (o/cheb-bvp-solve 0.0 1.0 32 one zero pi2 zero b b l) i))
+      (17 (reject (o/cheb-bvp-solve 0.0 1.0 2 one zero zero zero b (o/Robin 0.0 0.0 0.0) l) i))
+      (18 (reject (o/cheb-bvp-solve 0.0 1.0 2 one zero bad zero b b l) i))
+      (19 (reject (o/cheb-diff-matrices 0.0 1.0 v l) i))
+      (else (reject (p/poly-roots-complex poly (f64-vec-make 1 0.0) tol r) i)))))
+
+;; Enforces exactly 50,000 successful rejection trials without catching raised errors.
+(def- campaign ((i i64)) -> str
+  (cond
+    ((fx= i 50000) "CHEB_EDGE_OK trials=50000 raises=0")
+    ((invalid i) (campaign (fx+ i 1)))
+    (t (error "bad rejection count"))))
+
+;; Returning a marker lets the test runner check this pure suite without I/O capability.
+(def main () -> str (campaign 0))

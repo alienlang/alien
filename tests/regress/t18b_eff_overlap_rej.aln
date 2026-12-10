@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1 rule 11: effect arguments never take part in coherence, so these two impls overlap.
+(trait (Show a !e) (shw ((v a)) -> str !e))
+(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+(impl (Show i64 !io) (def shw ((v i64)) -> str !io (number-to-string v)))
+(def main () -> i64 0)

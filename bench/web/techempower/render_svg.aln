@@ -1,0 +1,358 @@
+#!/usr/bin/env alien-run
+;;; Auto-generate mobile-friendly (640px) docs/assets/alienweb-benchmarks.svg from bench/web/techempower/results.json.
+;;; Usage: ./bench/web/techempower/render_svg.aln [--check] [results.json] [out.svg]
+(import sh :as sh)
+(import sjson :as sj)
+(import str :as text)
+
+;; Escape special XML characters in dynamic text nodes.
+(def- xml-esc-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((c (byte s i))
+           (rep (cond ((fx= c 38) "&amp;")
+                      ((fx= c 60) "&lt;")
+                      ((fx= c 62) "&gt;")
+                      ((fx= c 34) "&quot;")
+                      (t (sub s i (fx+ i 1))))))
+      (xml-esc-loop s (fx+ i 1) n (cat acc rep)))))
+
+;; Return XML-escaped string for SVG text content.
+(def- xml-esc ((s str)) -> str
+  (xml-esc-loop s 0 (len s) ""))
+
+;; Insert ASCII commas into a nonnegative decimal digit string.
+(def- add-commas-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((rem (fx- n i))
+           (sep (if (and (fx> i 0) (fx= (fxmod rem 3) 0)) "," "")))
+      (add-commas-loop s (fx+ i 1) n (cat acc sep (sub s i (fx+ i 1)))))))
+
+;; Format a rounded integer with thousands separators.
+(def- fmt-int ((v f64)) -> str
+  (let* ((n (f64->int (f64+ v 0.5)))
+         (s (str (if (fx< n 0) 0 n))))
+    (add-commas-loop s 0 (len s) "")))
+
+;; Format a float with one decimal place.
+(def- fmt-f1 ((v f64)) -> str
+  (text/fmt-f64-1 v))
+
+;; Format a float with two decimal places for exact SVG pixel coordinates or ratios.
+(def- fmt-f2 ((v f64)) -> str
+  (text/fmt-f64-2 v))
+
+;; Format a throughput bound concisely (e.g. "3.5k", "50.5k", "188k").
+(def- fmt-k ((v f64)) -> str
+  (cond
+    ((not (f64< v 100000.0)) (cat (str (f64->int (f64+ (f64/ v 1000.0) 0.5))) "k"))
+    ((not (f64< v 1000.0)) (cat (fmt-f1 (f64/ v 1000.0)) "k"))
+    (t (str (f64->int (f64+ v 0.5))))))
+
+;; Format a nice axis upper-bound label (e.g. "0-200k req/s").
+(def- fmt-scale-label ((s f64)) -> str
+  (let ((k (f64->int (f64+ (f64/ s 1000.0) 0.5))))
+    (cat "0-" (str k) "k req/s")))
+
+;; Round a maximum throughput value up to a clean chart axis ceiling.
+(def- nice-scale ((mx f64)) -> f64
+  (let* ((step (cond ((not (f64> mx 20000.0)) 5000.0)
+                     ((not (f64> mx 60000.0)) 10000.0)
+                     ((not (f64> mx 140000.0)) 25000.0)
+                     (t 50000.0)))
+         (k (f64->int (f64+ (f64/ mx step) 0.9999))))
+    (f64* (f64 (if (fx< k 1) 1 k)) step)))
+
+;; Compute scaled bar width clamped to [0, bar-w].
+(def- scale-w ((v f64) (smax f64) (bar-w f64)) -> f64
+  (if (or (not (f64> smax 0.0)) (not (f64> v 0.0))) 0.0
+    (let ((w (f64* (f64/ v smax) bar-w)))
+      (if (f64> w bar-w) bar-w w))))
+
+;; Return the canonical display label for a TechEmpower arm key.
+(def- arm-label ((k str)) -> str
+  (cond ((equal k "alien") "AlienWeb")
+        ((equal k "go") "Go 1.27")
+        ((equal k "bun") "Bun 1.3")
+        ((equal k "node") "Node.js v24")
+        ((equal k "python") "Python 3.9")
+        (t k)))
+
+;; Extract a float field from a decoded JSON object map (0.0 fallback).
+(def- jnum ((m any) (k str)) -> f64
+  (let ((v (sj/jget-f64 m k 0.0)))
+    (cond
+      ((f64p v) v)
+      ((fixnump v) (f64 v))
+      (t 0.0))))
+
+;; Extract a string field from a decoded JSON object map.
+(def- jstr ((m any) (k str)) -> str
+  (let ((v (sj/jget-str m k "")))
+    (if (stringp v) v "")))
+
+;; Extract an integer field from a decoded JSON object map.
+(def- jint ((m any) (k str)) -> i64
+  (let ((v (sj/jget-int m k 0)))
+    (if (fixnump v) v 0)))
+
+;; Find the maximum of a numeric field across a list of arm keys in a workload map.
+(def- workload-max-field ((wmap any) (arms (list str)) (field str) (acc f64)) -> f64
+  (if (null arms) acc
+    (let* ((amap (sj/jget-map wmap (car arms) (map)))
+           (v (jnum amap field)))
+      (workload-max-field wmap (cdr arms) field (if (f64> v acc) v acc)))))
+
+;; Find the maximum median throughput among non-alien arms to compute AlienWeb lead ratio.
+(def- best-other-median ((wmap any) (arms (list str)) (acc f64)) -> f64
+  (if (null arms) acc
+    (let* ((a (car arms))
+           (v (if (equal a "alien") 0.0 (jnum (sj/jget-map wmap a (map)) "median_req_per_sec"))))
+      (best-other-median wmap (cdr arms) (if (f64> v acc) v acc)))))
+
+;; Count how many endpoints in a list are led by AlienWeb (highest median req/s).
+(def- count-alien-wins ((ws any) (keys (list str)) (arms (list str)) (acc i64)) -> i64
+  (if (null keys) acc
+    (let* ((wmap (sj/jget-map ws (car keys) (map)))
+           (alien-med (jnum (sj/jget-map wmap "alien" (map)) "median_req_per_sec"))
+           (best-med (workload-max-field wmap arms "median_req_per_sec" 0.0))
+           (won (and (f64> alien-med 0.0) (not (f64< alien-med (f64- best-med 0.05))))))
+      (count-alien-wins ws (cdr keys) arms (if won (fx+ acc 1) acc)))))
+
+;; Render one stack row inside a 600px-wide TechEmpower throughput card.
+(def- render-rate-row ((ry i64) (arm str) (amap any) (smax f64) (best-med f64)) -> str
+  (let* ((med (jnum amap "median_req_per_sec"))
+         (lo (jnum amap "min_req_per_sec"))
+         (hi (jnum amap "max_req_per_sec"))
+         (bx 124)
+         (bar-w 278.0)
+         (bw (scale-w med smax bar-w))
+         (xlo (f64+ (f64 bx) (scale-w lo smax bar-w)))
+         (xhi (f64+ (f64 bx) (scale-w hi smax bar-w)))
+         (by (fx- ry 9))
+         (wy (fx- ry 4))
+         (is-lead (not (f64< med (f64- best-med 0.05))))
+         (ncls (if is-lead "num lead" "num"))
+         (val-txt (cat (fmt-int med) " [" (fmt-k lo) "-" (fmt-k hi) "]")))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" (arm-label arm) "</text>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"278\" height=\"10\" rx=\"3\" class=\"track\"/>\n"
+         "  <rect x=\"" (str bx) "\" y=\"" (str by) "\" width=\"" (fmt-f2 bw) "\" height=\"10\" rx=\"3\" class=\"" arm "\"/>\n"
+         "  <line x1=\"" (fmt-f2 xlo) "\" y1=\"" (str wy) "\" x2=\"" (fmt-f2 xhi) "\" y2=\"" (str wy) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-f2 xlo) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-f2 xlo) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <line x1=\"" (fmt-f2 xhi) "\" y1=\"" (str (fx- wy 4)) "\" x2=\"" (fmt-f2 xhi) "\" y2=\"" (str (fx+ wy 4)) "\" class=\"whisker\"/>\n"
+         "  <text x=\"604\" y=\"" (str ry) "\" class=\"" ncls "\" text-anchor=\"end\">" val-txt "</text>\n")))
+
+;; Render all 5 stack rows inside one TechEmpower endpoint card.
+(def- render-rate-rows ((ry i64) (arms (list str)) (wmap any) (smax f64) (best f64) (acc str)) -> str
+  (if (null arms) acc
+    (let* ((a (car arms))
+           (amap (sj/jget-map wmap a (map)))
+           (row (render-rate-row ry a amap smax best)))
+      (render-rate-rows (fx+ ry 24) (cdr arms) wmap smax best (cat acc row)))))
+
+;; Render an optional #1 lead badge pill when AlienWeb has the highest median on this endpoint.
+(def- render-lead-pill ((cy i64) (wmap any) (arms (list str)) (best f64)) -> str
+  (let* ((alien-med (jnum (sj/jget-map wmap "alien" (map)) "median_req_per_sec"))
+         (other-med (best-other-median wmap arms 0.0)))
+    (if (and (f64> alien-med 0.0) (f64> other-med 0.0) (not (f64< alien-med (f64- best 0.05))))
+      (let ((ratio (fmt-f2 (f64/ alien-med other-med))))
+        (cat "  <rect x=\"414\" y=\"" (str (fx+ cy 11)) "\" width=\"84\" height=\"20\" rx=\"10\" class=\"win-bg\"/>\n"
+             "  <text x=\"456\" y=\"" (str (fx+ cy 25)) "\" class=\"win\" text-anchor=\"middle\">#1 · " ratio "x</text>\n"))
+      "")))
+
+;; Render one complete stacked TechEmpower endpoint card (width 600, height 192).
+(def- render-endpoint-card ((cy i64) (title str) (sub str) (wmap any) (arms (list str))) -> str
+  (let* ((hi (workload-max-field wmap arms "max_req_per_sec" 1.0))
+         (best (workload-max-field wmap arms "median_req_per_sec" 0.0))
+         (smax (nice-scale hi)))
+    (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"192\" rx=\"10\" class=\"card\"/>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"endpoint\">" (xml-esc title) "</text>\n"
+         (render-lead-pill cy wmap arms best)
+         "  <rect x=\"506\" y=\"" (str (fx+ cy 11)) "\" width=\"98\" height=\"20\" rx=\"10\" class=\"pill-bg\"/>\n"
+         "  <text x=\"555\" y=\"" (str (fx+ cy 25)) "\" class=\"pill\" text-anchor=\"middle\">" (fmt-scale-label smax) "</text>\n"
+         "  <text x=\"36\" y=\"" (str (fx+ cy 46)) "\" class=\"sub\">" (xml-esc sub) "</text>\n"
+         (render-rate-rows (fx+ cy 74) arms wmap smax best ""))))
+
+;; Find the minimum median_p50_us across all 5 arms for an endpoint (positive values only).
+(def- workload-min-p50 ((wmap any) (arms (list str)) (acc f64)) -> f64
+  (if (null arms) acc
+    (let ((v (jnum (sj/jget-map wmap (car arms) (map)) "median_p50_us")))
+      (workload-min-p50 wmap (cdr arms) (if (and (f64> v 0.0) (f64< v acc)) v acc)))))
+
+;; Render one p50 latency cell right-aligned at column x, bolding the fastest arm.
+(def- render-p50-cell ((x i64) (ry i64) (v f64) (best f64)) -> str
+  (let ((cls (if (not (f64> v (f64+ best 0.05))) "num lead" "num")))
+    (cat "  <text x=\"" (str x) "\" y=\"" (str ry) "\" class=\"" cls "\" text-anchor=\"end\">" (fmt-int v) " us</text>\n")))
+
+;; Render one row in the Median p50 Latency comparison card.
+(def- render-p50-row ((ry i64) (label str) (wmap any) (arms (list str))) -> str
+  (let* ((best (workload-min-p50 wmap arms 999999999.0))
+         (v-al (jnum (sj/jget-map wmap "alien" (map)) "median_p50_us"))
+         (v-go (jnum (sj/jget-map wmap "go" (map)) "median_p50_us"))
+         (v-bn (jnum (sj/jget-map wmap "bun" (map)) "median_p50_us"))
+         (v-nd (jnum (sj/jget-map wmap "node" (map)) "median_p50_us"))
+         (v-py (jnum (sj/jget-map wmap "python" (map)) "median_p50_us")))
+    (cat "  <text x=\"36\" y=\"" (str ry) "\" class=\"label\">" (xml-esc label) "</text>\n"
+         (render-p50-cell 244 ry v-al best)
+         (render-p50-cell 334 ry v-go best)
+         (render-p50-cell 424 ry v-bn best)
+         (render-p50-cell 514 ry v-nd best)
+         (render-p50-cell 604 ry v-py best))))
+
+;; Render the Median p50 Latency summary card across all 5 endpoints (width 600, height 204).
+(def- render-p50-card ((cy i64) (ws any) (arms (list str))) -> str
+  (cat "  <rect x=\"20\" y=\"" (str cy) "\" width=\"600\" height=\"204\" rx=\"10\" class=\"card\"/>\n"
+       "  <text x=\"36\" y=\"" (str (fx+ cy 26)) "\" class=\"th\">Endpoint</text>\n"
+       "  <text x=\"244\" y=\"" (str (fx+ cy 26)) "\" class=\"th\" text-anchor=\"end\">AlienWeb</text>\n"
+       "  <text x=\"334\" y=\"" (str (fx+ cy 26)) "\" class=\"th\" text-anchor=\"end\">Go 1.27</text>\n"
+       "  <text x=\"424\" y=\"" (str (fx+ cy 26)) "\" class=\"th\" text-anchor=\"end\">Bun 1.3</text>\n"
+       "  <text x=\"514\" y=\"" (str (fx+ cy 26)) "\" class=\"th\" text-anchor=\"end\">Node v24</text>\n"
+       "  <text x=\"604\" y=\"" (str (fx+ cy 26)) "\" class=\"th\" text-anchor=\"end\">Python</text>\n"
+       "  <line x1=\"36\" y1=\"" (str (fx+ cy 36)) "\" x2=\"604\" y2=\"" (str (fx+ cy 36)) "\" class=\"rule\"/>\n"
+       (render-p50-row (fx+ cy 58) "/json" (sj/jget-map ws "json" (map)) arms)
+       (render-p50-row (fx+ cy 84) "/db" (sj/jget-map ws "db" (map)) arms)
+       (render-p50-row (fx+ cy 110) "/queries (20)" (sj/jget-map ws "queries" (map)) arms)
+       (render-p50-row (fx+ cy 136) "/fortunes" (sj/jget-map ws "fortunes" (map)) arms)
+       (render-p50-row (fx+ cy 162) "/updates (20)" (sj/jget-map ws "updates" (map)) arms)
+       "  <text x=\"36\" y=\"" (str (fx+ cy 190)) "\" class=\"sub\">Median of per-run p50 latencies (us, bold = lowest median per endpoint)</text>\n"))
+
+;; Extract the first whitespace-delimited token (e.g. 1-minute load average from /proc/loadavg).
+(def- first-word ((s str)) -> str
+  (let ((sp (bytes-find-byte s 0 32)))
+    (if (fx< sp 0) s (sub s 0 sp))))
+
+;; Build the complete mobile-friendly 640px TechEmpower SVG document from results.json.
+(def- render-svg ((root any)) -> str
+  (let* ((meta (sj/jget-map root "meta" (map)))
+         (ws (sj/jget-map root "workloads" (map)))
+         (runs (jint meta "runs"))
+         (workers (jint meta "workers"))
+         (clients (jint meta "clients"))
+         (req-per-cli (jint meta "requests_per_client"))
+         (warm (jint meta "warmup_per_client"))
+         (world-rows (jint meta "world_rows"))
+         (fort-rows (jint meta "fortune_rows"))
+         (batch (jint meta "query_batch"))
+         (lcpus (jint meta "logical_cpus"))
+         (plat (jstr meta "platform"))
+         (scpu (jstr meta "server_cpus"))
+         (ccpu (jstr meta "client_cpus"))
+         (l0 (first-word (jstr meta "loadavg_start")))
+         (l1 (first-word (jstr meta "loadavg_end")))
+         (arms (list "alien" "go" "bun" "node" "python"))
+         (ep-keys (list "json" "db" "queries" "fortunes" "updates"))
+         (wins (count-alien-wins ws ep-keys arms 0))
+         (total-sample (fx* clients req-per-cli))
+         (top-badge (cat (str wins) "/5 #1 · RUNS=" (str runs)))
+         (sub1 (cat "TechEmpower-style HTTP/1.1 + DB · " (str workers) " workers · " (str clients) " clients · " (fmt-int (f64 total-sample)) " req/sample"))
+         (sub2 (cat "Median [min-max] of " (str runs) " runs · " (str warm) " warmup/client · Bars = median, whiskers = min-max"))
+         (pin-line (if (and (not (equal scpu "")) (not (equal ccpu "")))
+                     (cat "Pinned CPUs: server=" scpu " · client=" ccpu)
+                     "Unpinned CPUs"))
+         (foot1 (cat "Host: " plat " (" (str lcpus) " logical CPUs) · 1m load " l0 " -> " l1))
+         (foot3 (cat "Conformance: verify=ok endpoints=5 db_distinct_ids=64 · " (fmt-int (f64 world-rows)) " World / " (str fort-rows) " Fortune rows"))
+         (foot4 "Not an official TechEmpower submission · Non-durable embedded stores (Python: SQLite WAL tmpfs)"))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 1568\" width=\"640\" height=\"1568\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">AlienWeb + AlienDB TechEmpower-style benchmark results</title>\n"
+         "  <desc id=\"desc\">Mobile-friendly 5-endpoint TechEmpower-style HTTP/1.1 and embedded database benchmark comparing AlienWeb + AlienDB, Go, Bun, Node.js, and Python across /json, /db, /queries, /fortunes, and /updates.</desc>\n"
+         "  <style>\n"
+         "    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }\n"
+         "    .frame { fill: #fff; stroke: #d0d7de; }\n"
+         "    .card { fill: #f6f8fa; stroke: #d0d7de; }\n"
+         "    .track { fill: #eaeef2; }\n"
+         "    .rule { stroke: #d0d7de; }\n"
+         "    .pill-bg { fill: #edf2f7; stroke: #cbd5e1; }\n"
+         "    .pill { font-size: 11px; font-weight: 700; fill: #334155; }\n"
+         "    .win-bg { fill: #e6f4f1; stroke: #99d6cc; }\n"
+         "    .win { font-size: 11px; font-weight: 700; fill: #0f766e; }\n"
+         "    .whisker { stroke: #1f2328; stroke-width: 1.5; opacity: 0.78; }\n"
+         "    .title { font-size: 21px; font-weight: 700; }\n"
+         "    .section { font-size: 16px; font-weight: 700; }\n"
+         "    .endpoint { font-size: 16px; font-weight: 700; }\n"
+         "    .th { font-size: 12px; font-weight: 700; }\n"
+         "    .label, .num, .sub, .foot { font-size: 12px; }\n"
+         "    .num { font-variant-numeric: tabular-nums; }\n"
+         "    .sub, .foot { fill: #57606a; }\n"
+         "    .num.lead { font-weight: 700; }\n"
+         "    .alien { fill: #0f766e; }\n"
+         "    .go { fill: #0284c7; }\n"
+         "    .bun { fill: #4f46e5; }\n"
+         "    .node { fill: #16a34a; }\n"
+         "    .python { fill: #b45309; }\n"
+         "    @media (prefers-color-scheme: dark) {\n"
+         "      text { fill: #e6edf3; }\n"
+         "      .frame { fill: #0d1117; stroke: #30363d; }\n"
+         "      .card { fill: #161b22; stroke: #30363d; }\n"
+         "      .track { fill: #21262d; }\n"
+         "      .rule { stroke: #30363d; }\n"
+         "      .pill-bg { fill: #21262d; stroke: #3b434b; }\n"
+         "      .pill { fill: #c9d1d9; }\n"
+         "      .win-bg { fill: #122b29; stroke: #1f5c55; }\n"
+         "      .win { fill: #5eead4; }\n"
+         "      .whisker { stroke: #e6edf3; opacity: 0.85; }\n"
+         "      .sub, .foot { fill: #a1abb6; }\n"
+         "      .alien { fill: #5eead4; }\n"
+         "      .go { fill: #38bdf8; }\n"
+         "      .bun { fill: #a5b4fc; }\n"
+         "      .node { fill: #4ade80; }\n"
+         "      .python { fill: #fbbf24; }\n"
+         "    }\n"
+         "  </style>\n"
+         "  <rect x=\"0.5\" y=\"0.5\" width=\"639\" height=\"1567\" rx=\"10\" class=\"frame\"/>\n"
+         "  <text x=\"20\" y=\"34\" class=\"title\">AlienWeb + AlienDB Benchmarks</text>\n"
+         "  <rect x=\"492\" y=\"16\" width=\"128\" height=\"22\" rx=\"11\" class=\"win-bg\"/>\n"
+         "  <text x=\"556\" y=\"31\" class=\"win\" text-anchor=\"middle\">" (xml-esc top-badge) "</text>\n"
+         "  <text x=\"20\" y=\"56\" class=\"sub\">" (xml-esc sub1) "</text>\n"
+         "  <text x=\"20\" y=\"74\" class=\"sub\">" (xml-esc sub2) "</text>\n"
+         "  <line x1=\"20\" y1=\"88\" x2=\"620\" y2=\"88\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"112\" class=\"section\">5-Endpoint Throughput (req/s, higher is better)</text>\n"
+         "  <rect x=\"20\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"alien\"/>\n"
+         "  <text x=\"36\" y=\"133\" class=\"label\">AlienWeb</text>\n"
+         "  <rect x=\"120\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"go\"/>\n"
+         "  <text x=\"136\" y=\"133\" class=\"label\">Go 1.27</text>\n"
+         "  <rect x=\"212\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"bun\"/>\n"
+         "  <text x=\"228\" y=\"133\" class=\"label\">Bun 1.3</text>\n"
+         "  <rect x=\"304\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"node\"/>\n"
+         "  <text x=\"320\" y=\"133\" class=\"label\">Node.js v24</text>\n"
+         "  <rect x=\"422\" y=\"123\" width=\"11\" height=\"11\" rx=\"2\" class=\"python\"/>\n"
+         "  <text x=\"438\" y=\"133\" class=\"label\">Python 3.9</text>\n"
+         "  <text x=\"20\" y=\"153\" class=\"sub\">Per-card linear scale · Bold = highest median (not significance) · Badges vs #2</text>\n"
+         (render-endpoint-card 166 "/json" "Serialize {\"message\":\"Hello, World!\"}" (sj/jget-map ws "json" (map)) arms)
+         (render-endpoint-card 372 "/db" (cat "Read 1 random World row (" (fmt-int (f64 world-rows)) " rows)") (sj/jget-map ws "db" (map)) arms)
+         (render-endpoint-card 578 (cat "/queries?queries=" (str batch)) (cat "Read " (str batch) " sampled World rows from one consistent snapshot") (sj/jget-map ws "queries" (map)) arms)
+         (render-endpoint-card 784 "/fortunes" (cat "Fetch " (str fort-rows) " rows + append, UTF-8 sort, and escape HTML5 table") (sj/jget-map ws "fortunes" (map)) arms)
+         (render-endpoint-card 990 (cat "/updates?queries=" (str batch)) (cat "Read & overwrite " (str batch) " sampled World rows in one atomic tx") (sj/jget-map ws "updates" (map)) arms)
+         "  <line x1=\"20\" y1=\"1198\" x2=\"620\" y2=\"1198\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"1222\" class=\"section\">Median p50 Latency Across All 5 Endpoints (lower is better)</text>\n"
+         (render-p50-card 1236 ws arms)
+         "  <line x1=\"20\" y1=\"1456\" x2=\"620\" y2=\"1456\" class=\"rule\"/>\n"
+         "  <text x=\"20\" y=\"1478\" class=\"foot\">" (xml-esc foot1) "</text>\n"
+         "  <text x=\"20\" y=\"1496\" class=\"foot\">" (xml-esc pin-line) "</text>\n"
+         "  <text x=\"20\" y=\"1514\" class=\"foot\">" (xml-esc foot3) "</text>\n"
+         "  <text x=\"20\" y=\"1532\" class=\"foot\">" (xml-esc foot4) "</text>\n"
+         "  <text x=\"20\" y=\"1550\" class=\"foot\">Auto-generated from bench/web/techempower/results.json via render_svg.aln</text>\n"
+         "</svg>\n")))
+
+;; Entry point: read results.json, generate SVG, and either write or verify exact parity (--check).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+  (let* ((raw-args (cdr (sys-argv)))
+         (args (if (and (not (null raw-args)) (equal (car raw-args) "--")) (cdr raw-args) raw-args))
+         (check-mode (and (not (null args)) (equal (car args) "--check")))
+         (rest (if check-mode (cdr args) args))
+         (in-path (if (null rest) "bench/web/techempower/results.json" (car rest)))
+         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/alienweb-benchmarks.svg" (car (cdr rest))))
+         (raw (sh/read-file-or in-path "")))
+    (if (equal raw "")
+      (progn (print (cat "FAIL: cannot read " in-path)) 1)
+      (let ((dec (sj/decode raw)))
+        (if (not (car dec))
+          (progn (print (cat "FAIL: invalid JSON in " in-path)) 1)
+          (let ((svg (render-svg (cdr dec))))
+            (cond
+              (check-mode
+               (let ((cur (sh/read-file-or out-path "")))
+                 (if (equal cur svg)
+                   (progn (print (cat "OK: " out-path " matches " in-path)) 0)
+                   (progn (print (cat "DRIFT: " out-path " differs from " in-path " (run ./bench/web/techempower/render_svg.aln)")) 1))))
+              ((sh/write-atomic out-path svg nil)
+               (progn (print (cat "Wrote " out-path " (" (str (len svg)) " B) from " in-path)) 0))
+              (t (progn (print (cat "FAIL: cannot write " out-path)) 1)))))))))

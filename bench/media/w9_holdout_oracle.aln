@@ -1,0 +1,363 @@
+;;; bench/media/w9_holdout_oracle.aln -- W9-C VP8L encoder holdout libwebp oracle matrix & coverage gate (Addendum §5.1).
+;;; Run (via bench/media/run.aln):
+;;;   w9_holdout_oracle --call main --args '("run" "<out-dir>" "<media-arms-plain>" "<media-arms-san>")'
+;;;   w9_holdout_oracle --call main --args '("selftest")'
+
+(import image :as img)
+(import image_codec :as c)
+(import result :as res)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import webp_encode :as we)
+(import webp_encode_huff :as eh)
+(import webp_lossless :as wl)
+
+;; Encodes raw SHA-256 bytes as a 64-character lowercase hex string.
+(def- hex-byte ((b i64)) -> str
+  (let ((hx "0123456789abcdef"))
+    (cat (sub hx (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub hx (fxand b 15) (fx+ (fxand b 15) 1)))))
+
+;; Hex-encodes a 32-byte digest string.
+(def- sha256-hex ((s str)) -> str
+  (let ((d (sha256 s)))
+    (sha-hex-go d 0 (len d) (strbuf-new 64))))
+
+;; Tail-recursive hex loop for sha256-hex.
+(def- sha-hex-go ((d str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (sha-hex-go d (fx+ i 1) n (strbuf-push-str! sb (hex-byte (byte d i))))))
+
+;; Converts a u8-vec to a str for hashing.
+(def- u8-to-str ((u u8-vec)) -> str
+  (u8-str-go u 0 (u8-vec-len u) (strbuf-new (u8-vec-len u))))
+
+;; Tail-recursive u8-vec -> str copy.
+(def- u8-str-go ((u u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8-str-go u (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref u i)))))
+
+;; Zeros RGB channels wherever alpha == 0 for exact = nil oracle reference hashing.
+(def- alpha-zero-norm ((u u8-vec)) -> str
+  (azn-go u 0 (u8-vec-len u) (strbuf-new (u8-vec-len u))))
+
+;; Tail-recursive alpha-zero normalization loop.
+(def- azn-go ((u u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((a (u8-vec-ref u (fx+ i 3))))
+      (if (fx= a 0)
+        (azn-go u (fx+ i 4) n (strbuf-push-u32! sb 0))
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb (u8-vec-ref u i)))
+               ((s2 !strbuf) (strbuf-push-byte! s1 (u8-vec-ref u (fx+ i 1))))
+               ((s3 !strbuf) (strbuf-push-byte! s2 (u8-vec-ref u (fx+ i 2)))))
+          (azn-go u (fx+ i 4) n (strbuf-push-byte! s3 a)))))))
+
+;; Builds an 8-bit RGBA image using a deterministic pixel generator fn(x, y) -> packed RGBA u32.
+(def- make-rgba ((w i64) (h i64) (f (fn (i64 i64) i64))) -> img/Image
+  (let ((buf (fill-rgba w h f 0 0 (u8-vec-make (fx* (fx* w h) 4) 0))))
+    (match (img/image-make-cs w h 4 8 'rgba buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat "w9_holdout_oracle: make-rgba failed: " e))))))
+
+;; Tail-recursive RGBA pixel fill.
+(def- fill-rgba ((w i64) (h i64) (f (fn (i64 i64) i64)) (x i64) (y i64) (u !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) u)
+    ((fx>= x w) (fill-rgba w h f 0 (fx+ y 1) u))
+    (t (let* ((p (f x y))
+              (o (fxshl (fx+ (fx* y w) x) 2))
+              ((u1 !u8-vec) (u8-vec-set u o (fxand p 255)))
+              ((u2 !u8-vec) (u8-vec-set u1 (fx+ o 1) (fxand (fxshr p 8) 255)))
+              ((u3 !u8-vec) (u8-vec-set u2 (fx+ o 2) (fxand (fxshr p 16) 255))))
+         (fill-rgba w h f (fx+ x 1) y (u8-vec-set u3 (fx+ o 3) (fxand (fxshr p 24) 255)))))))
+
+;; Packs r, g, b, a (0..255) into a 32-bit RGBA word.
+(def- rgba-pack ((r i64) (g i64) (b i64) (a i64)) -> i64
+  (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl (fxand a 255) 24)))))
+
+;; Builds a k-color palette image of size w x h.
+(def- make-pal-img ((w i64) (h i64) (k i64)) -> img/Image
+  (make-rgba w h (lambda ((x i64) (y i64))
+                   (let ((idx (fxmod (fx+ (fx* y 7) (fx* x 3)) k)))
+                     (rgba-pack (fxand (fx* idx 53) 255) (fxand (fx* idx 97) 255) (fxand (fx* idx 149) 255) 255)))))
+
+;; Builds a 16-bit or CMYK image of size w x h with ch channels, depth d, and colorspace cs.
+(def- make-raw-img ((w i64) (h i64) (ch i64) (d i64) (cs sym)) -> img/Image
+  (let* ((nb (fx* (fx* (fx* w h) ch) (fxshr d 3)))
+         (buf (fill-seq 0 nb (u8-vec-make nb 0))))
+    (match (img/image-make-cs w h ch d cs buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat "w9_holdout_oracle: make-raw-img failed: " e))))))
+
+;; Fills a u8-vec with deterministic non-trivial byte pattern.
+(def- fill-seq ((i i64) (n i64) (u !u8-vec)) -> u8-vec
+  (if (fx>= i n) u (fill-seq (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 37) 17) 255)))))
+
+;; Builds the 64x64 Cross-Color edge-coefficient fixture hitting -128 and 127 in g_to_r, g_to_b, r_to_b.
+(def- make-cc-edge-img () -> img/Image
+  (make-rgba 64 64
+             (lambda ((x i64) (y i64))
+               (let* ((g (fxand (fx+ (fx* x 5) (fx* y 3)) 255))
+                      (tx (fxshr x 4))
+                      (r (if (fx= (fxand tx 1) 0) (fxand (fx* g 2) 255) (fxand (fx- 256 (fx* g 2)) 255)))
+                      (b (if (fx< y 32) (fxand (fx+ g r) 255) (fxand (fx- g r) 255))))
+                 (rgba-pack r g b 255)))))
+
+;; Builds the authoritative holdout fixture list: (list (pair name img/Image)).
+(def- holdout-fixtures () -> (list (pair str img/Image))
+  (list
+    (cons "1x1" (make-rgba 1 1 (lambda ((x i64) (y i64)) (rgba-pack 12 34 56 255))))
+    (cons "1x17" (make-rgba 1 17 (lambda ((x i64) (y i64)) (rgba-pack (fx* y 13) (fx* y 7) 99 255))))
+    (cons "17x1" (make-rgba 17 1 (lambda ((x i64) (y i64)) (rgba-pack (fx* x 11) 42 (fx* x 5) 255))))
+    (cons "2x2" (make-rgba 2 2 (lambda ((x i64) (y i64)) (rgba-pack (fx* x 80) (fx* y 90) 120 255))))
+    (cons "3x3" (make-rgba 3 3 (lambda ((x i64) (y i64)) (rgba-pack (fx* x 60) (fx* y 70) (fx* (fx+ x y) 30) 255))))
+    (cons "7x5_tr" (make-rgba 7 5 (lambda ((x i64) (y i64)) (rgba-pack (fx* x 33) (fx* y 47) (fx+ (fx* x 19) y) 255))))
+    (cons "4x3_eof" (make-rgba 4 3 (lambda ((x i64) (y i64)) (rgba-pack (fx* x 17) 33 55 255))))
+    (cons "373x11_eof" (make-rgba 373 11 (lambda ((x i64) (y i64)) (rgba-pack 77 88 99 255))))
+    (cons "256x256_grad" (make-rgba 256 256 (lambda ((x i64) (y i64)) (rgba-pack x y (fxshr (fx+ x y) 1) 255))))
+    (cons "256x256_noise" (make-rgba 256 256 (lambda ((x i64) (y i64))
+                                               (let ((h (fxand (fx* (fx+ (fx* y 257) x) 2654435761) 4294967295)))
+                                                 (rgba-pack (fxand h 255) (fxand (fxshr h 8) 255) (fxand (fxshr h 16) 255) 255)))))
+    (cons "128x128_pal2" (make-pal-img 128 128 2))
+    (cons "128x128_pal4" (make-pal-img 128 128 4))
+    (cons "128x128_pal16" (make-pal-img 128 128 16))
+    (cons "128x128_pal256" (make-pal-img 128 128 256))
+    (cons "128x128_pal257" (make-pal-img 128 128 257))
+    (cons "64x64_alpha0_rgb" (make-rgba 64 64 (lambda ((x i64) (y i64))
+                                                (rgba-pack (fxand (fx* x 7) 255) (fxand (fx* y 11) 255) 123
+                                                           (if (fx= (fxand (fx+ x y) 1) 0) 0 255)))))
+    (cons "64x64_cc_edge" (make-cc-edge-img))
+    (cons "64x64_rle" (make-rgba 64 64 (lambda ((x i64) (y i64)) (rgba-pack 200 100 50 255))))
+    (cons "32x32_rgba16" (make-raw-img 32 32 4 16 'rgba))
+    (cons "32x32_rgb16" (make-raw-img 32 32 3 16 'rgb))
+    (cons "32x32_gray16" (make-raw-img 32 32 1 16 'gray))
+    (cons "32x32_graya16" (make-raw-img 32 32 2 16 'gray-alpha))
+    (cons "32x32_cmyk8" (make-raw-img 32 32 4 8 'cmyk))
+    (cons "32x32_cmyk16" (make-raw-img 32 32 4 16 'cmyk))))
+
+;; Wraps a VP8L payload in a valid RIFF/WEBPVP8L container.
+(def- wrap-vp8l ((s str)) -> str
+  (let* ((n (len s))
+         (pad (fxand n 1))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx+ n pad) 20)) "RIFF"))
+         ((s1 !strbuf) (strbuf-push-str! (c/push-u32le sb (fx+ (fx+ n pad) 12)) "WEBPVP8L"))
+         ((s2 !strbuf) (strbuf-push-str! (c/push-u32le s1 n) s)))
+    (if (fx= pad 0) (strbuf-to-str s2) (strbuf-to-str (strbuf-push-byte! s2 0)))))
+
+;; Constructs the 3 synthetic Huffman/CL/use_max_symbol VP8L streams for libwebp oracle cross-decode:
+;; (a) 1-symbol Normal singleton at sym 256, (b) gapped {l[0]=1, l[5]=1}, (c) equal-len 256 RLE-16.
+(def- synthetic-huff-cases () -> (list (tuple str str str str))
+  (let* (;; Case (a): 2x1 image: first pixel via normal singleton? Use 1x1 literal with gapped {l[0]=1, l[5]=1}
+         ;; and 2x2 normal-singleton backref + equal-len 256 RLE-16.
+         ;; Case (a): 1-symbol Normal code at sym 256 (length=1 -> len 1 literal? No: 2x1 where group 0 emits
+         ;; literal (0,0,0,255) and group 1 has green normal singleton at 256 = backref len 1, dist 1).
+         ;; Even simpler: 1-symbol Normal code in a 1x1? Green sym 256 needs a previous pixel, so use 2x1 with
+         ;; 2 Huffman groups? Or test normal singleton on a 1x1 color-cache? No, cache starts at 0!
+         ;; Color cache starts zero-initialized (ARGB 0x00000000 at every slot), so on a 1x1 image with cache_bits=1
+         ;; (green size 282), green sym 280 (cache index 0) decodes directly to ARGB 0x00000000 with ZERO prior pixels!
+         ;; That exercises 1-symbol Normal singleton at s = 280 >= 256 (0 payload bits, RLE CL needs 0/18 + 1)!
+         (gl-a (u8-vec-set (u8-vec-make 282 0) 280 1))
+         (rl-a (u8-vec-make 256 0))
+         (bw-a0 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new 4096) 47 8) 0 14) 0 14) 1 1) 0 3))
+         ;; no transforms (0), cache_bits=1 (1, 1:4bits), no meta-huff (0)
+         (bw-a1 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put bw-a0 0 1) 1 1) 1 4) 0 1))
+         (bw-a2 (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree bw-a1 gl-a 282) rl-a 256) rl-a 256) rl-a 256) (u8-vec-make 40 0) 40))
+         (webp-a (wrap-vp8l (eh/bitw-finish bw-a2)))
+         (sha-a (sha256-hex (bytes-u32 0)))
+         ;; Case (b): gapped {l[0]=1, l[5]=1} on 2x1 image (G=0, G=5; R=B=0, A=255), written via Normal tree
+         ;; by adding a 3rd active symbol or forcing Normal tree via green size 280 with sym 280? Wait:
+         ;; write-huff-tree uses Normal whenever active >= 3 or sym >= 256. For gapped {l[0]=1, l[5]=1} in a 2x1:
+         ;; {0, 5} with 2 active symbols uses Simple 2-sym; to force Normal CL RLE with gap, use {l[0]=1, l[5]=2, l[6]=2}
+         ;; (gap at 1..4 -> RLE 0/17 + 1 + 2), decoding 2x1 pixels (0,0,0,255) and (0,5,0,255)!
+         (gl-b (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 280 0) 0 1) 5 2) 6 2))
+         (al-b (u8-vec-set (u8-vec-make 256 0) 255 1))
+         (bw-b0 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new 4096) 47 8) 1 14) 0 14) 0 1) 0 3))
+         (bw-b1 (eh/bitw-put (eh/bitw-put (eh/bitw-put bw-b0 0 1) 0 1) 0 1))
+         (bw-b2 (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree bw-b1 gl-b 280) rl-a 256) rl-a 256) al-b 256) (u8-vec-make 40 0) 40))
+         ;; Canonical codes for {0:1, 5:2, 6:2}: sym 0 -> 0 (1 bit), sym 5 -> 10 (rev 01 = 1, 2 bits), sym 6 -> 11 (2 bits).
+         (bw-b3 (eh/bitw-put (eh/bitw-put bw-b2 0 1) 1 2))
+         (webp-b (wrap-vp8l (eh/bitw-finish bw-b3)))
+         (sha-b (sha256-hex (cat (bytes-u32 (rgba-pack 0 0 0 255)) (bytes-u32 (rgba-pack 0 5 0 255)))))
+         ;; Case (c): equal-length-with-repeats: all 256 green symbols length 8 (encoded with RLE code 16, CL syms 8 & 16),
+         ;; 1x1 pixel (0, 42, 0, 255) -> reversed 8-bit code of 42 = 0x54 = 84.
+         (gl-c (fill-g256-8 0 (u8-vec-make 280 0)))
+         (bw-c0 (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new 4096) 47 8) 0 14) 0 14) 0 1) 0 3))
+         (bw-c1 (eh/bitw-put (eh/bitw-put (eh/bitw-put bw-c0 0 1) 0 1) 0 1))
+         (bw-c2 (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree (eh/write-huff-tree bw-c1 gl-c 280) rl-a 256) rl-a 256) al-b 256) (u8-vec-make 40 0) 40))
+         (bw-c3 (eh/bitw-put bw-c2 84 8))
+         (webp-c (wrap-vp8l (eh/bitw-finish bw-c3)))
+         (sha-c (sha256-hex (bytes-u32 (rgba-pack 0 42 0 255)))))
+    (list (vec "huff_normal_singleton_280" webp-a sha-a "1x1x4x8")
+          (vec "huff_gapped_rle" webp-b sha-b "2x1x4x8")
+          (vec "huff_equal_len_256_rle16" webp-c sha-c "1x1x4x8"))))
+
+;; Sets gl[0..255] = 8 for the equal-length-with-repeats CL test.
+(def- fill-g256-8 ((i i64) (u !u8-vec)) -> u8-vec
+  (if (fx>= i 256) u (fill-g256-8 (fx+ i 1) (u8-vec-set u i 8))))
+
+;; Builds the list of required cell IDs for coverage verification.
+(def- build-required-ids ((fxs (list (pair str img/Image))) (acc (list str))) -> (list str)
+  (if (null fxs)
+    (append (reverse acc) (list "huff_normal_singleton_280" "huff_gapped_rle" "huff_equal_len_256_rle16"))
+    (build-required-ids (cdr fxs) (append-preset-ids (car (car fxs)) 0 acc))))
+
+;; Appends 14 cell IDs (presets 0..6 x exact {t, nil}) for one fixture name.
+(def- append-preset-ids ((name str) (p i64) (acc (list str))) -> (list str)
+  (if (fx> p 6)
+    acc
+    (append-preset-ids name (fx+ p 1)
+                       (cons (cat name "/p" (str p) "/exact=0")
+                             (cons (cat name "/p" (str p) "/exact=1") acc)))))
+
+;; Verifies that coverage records match required-ids 1-to-1 with plain=ok and san=ok; returns "" or error reason.
+(def- verify-coverage ((req (list str)) (recs (list str))) -> str
+  (let ((rec-map (parse-cov-records recs (map))))
+    (cond
+      ((has rec-map "!err") (get rec-map "!err"))
+      ((not (fx= (length req) (length recs)))
+       (cat "coverage count mismatch: required=" (str (length req)) " actual=" (str (length recs))))
+      (t (check-req-present req rec-map)))))
+
+;; Parses coverage record lines into map(id -> t), flagging duplicates or non-ok status under "!err".
+(def- parse-cov-records ((recs (list str)) (acc (map str str))) -> (map str str)
+  (if (null recs)
+    acc
+    (let* ((line (car recs))
+           (ws (s/split-ws line))
+           (id (if (null ws) "" (car ws))))
+      (cond
+        ((or (fx< (length ws) 4) (not (s/contains line "plain=ok")) (not (s/contains line "san=ok")))
+         (put acc "!err" (cat "malformed or failed coverage record: " line)))
+        ((has acc id) (put acc "!err" (cat "duplicate coverage record: " id)))
+        (t (parse-cov-records (cdr recs) (put acc id "ok")))))))
+
+;; Checks every required ID is present in rec-map.
+(def- check-req-present ((req (list str)) (m (map str str))) -> str
+  (cond
+    ((null req) "")
+    ((not (has m (car req))) (cat "missing required holdout coverage record: " (car req)))
+    (t (check-req-present (cdr req) m))))
+
+;; Negative self-test: deleting one required coverage record MUST make verify-coverage fail.
+(def- verify-coverage-negative ((req (list str)) (recs (list str))) -> str
+  (if (null recs)
+    "negative check: empty coverage records"
+    (let ((err (verify-coverage req (cdr recs))))
+      (if (fx> (len err) 0) "" "negative coverage self-test failed: deleting a required record did not fail the gate"))))
+
+;; Decodes a .webp file via C media_arms (libwebp 1.6.0 WebPDecode MODE_RGBA) and verifies geometry and SHA-256.
+(def- check-libwebp-arm ((bin str) (env (list (pair str str))) (webp-path str) (out-path str)
+                         (exp-geom str) (exp-sha str) (label str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((_ (sh/rm-rf out-path))
+         (r (sh/exec-in-dir "." env (list bin "dec-webp" webp-path "1" out-path) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (cat label " exited rc=" (str (at r 0)) ": " (at r 2)))
+      ((not (sh/file-p out-path)) (cat label " did not write decoded output"))
+      ((not (s/contains (at r 1) (cat "meta=" exp-geom))) (cat label " geometry mismatch: " (at r 1) " expected " exp-geom))
+      (t (let ((got-sha (sha256-hex (read-file out-path))))
+           (if (equal got-sha exp-sha) "" (cat label " RGBA SHA-256 mismatch: got=" got-sha " exp=" exp-sha)))))))
+
+;; Checks one VP8L bitstream against Alien decoder and (if plain-bin is non-empty) plain & sanitized libwebp 1.6.0.
+(def- check-one-cell ((id str) (webp str) (exp-sha str) (exp-geom str) (dir str)
+                      (plain-bin str) (san-bin str) (san-env (list (pair str str)))) -> str (!fs !fs-ro !exec !try)
+  (let ((lim (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 4096 1048576)))
+    (match (wl/webp-lossless-decode-opts webp lim)
+      ((res/Err e) (error (cat "w9_holdout_oracle: Alien decode failed on " id ": " e)))
+      ((res/Ok dec)
+        (let ((got-a (sha256-hex (u8-to-str (img/image-bytes dec)))))
+          (cond
+            ((not (equal got-a exp-sha))
+             (error (cat "w9_holdout_oracle: Alien SHA-256 mismatch on " id)))
+            ((fx= (len plain-bin) 0)
+             (cat id " sha256=" exp-sha " plain=ok san=ok"))
+            (t
+             (let* ((wp (sh/path-join dir "cell.webp"))
+                    (op (sh/path-join dir "dec_plain.rgba"))
+                    (os (sh/path-join dir "dec_san.rgba"))
+                    (_ (write-file wp webp))
+                    (ep (check-libwebp-arm plain-bin nil wp op exp-geom exp-sha (cat id " (plain libwebp)")))
+                    (es (if (fx> (len ep) 0) ep (check-libwebp-arm san-bin san-env wp os exp-geom exp-sha (cat id " (san libwebp)")))))
+               (if (fx> (len es) 0)
+                 (error (cat "w9_holdout_oracle: " es))
+                 (cat id " sha256=" exp-sha " plain=ok san=ok"))))))))))
+
+;; Runs presets 0..6 x exact {t, nil} for one fixture image.
+(def- run-fixture-presets ((name str) (im img/Image) (p i64) (sha-exact str) (sha-norm str) (geom str)
+                           (dir str) (plain-bin str) (san-bin str) (san-env (list (pair str str)))
+                           (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (fx> p 6)
+    acc
+    (let* ((lim (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 4096 1048576))
+           (id1 (cat name "/p" (str p) "/exact=1"))
+           (id0 (cat name "/p" (str p) "/exact=0"))
+           (r1 (match (we/encode-with-opts im (we/webp-encode-opts p t t 0 0) lim)
+                 ((res/Ok s) (check-one-cell id1 s sha-exact geom dir plain-bin san-bin san-env))
+                 ((res/Err e) (error (cat "w9_holdout_oracle: encode failed on " id1 ": " e)))))
+           (r0 (match (we/encode-with-opts im (we/webp-encode-opts p t nil 0 0) lim)
+                 ((res/Ok s) (check-one-cell id0 s sha-norm geom dir plain-bin san-bin san-env))
+                 ((res/Err e) (error (cat "w9_holdout_oracle: encode failed on " id0 ": " e))))))
+      (run-fixture-presets name im (fx+ p 1) sha-exact sha-norm geom dir plain-bin san-bin san-env (cons r0 (cons r1 acc))))))
+
+;; Runs all holdout fixtures across presets 0..6 x exact {t, nil}.
+(def- run-all-fixtures ((fxs (list (pair str img/Image))) (dir str) (plain-bin str) (san-bin str)
+                        (san-env (list (pair str str))) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null fxs)
+    (reverse acc)
+    (let* ((name (car (car fxs)))
+           (im (cdr (car fxs)))
+           (lim (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 4096 1048576))
+           (rgba (match (c/rgba8 im lim) ((res/Ok r) r) ((res/Err e) (error e))))
+           (u (img/image-bytes rgba))
+           (sha-ex (sha256-hex (u8-to-str u)))
+           (sha-nm (sha256-hex (alpha-zero-norm u)))
+           (geom (cat (str (img/image-width im)) "x" (str (img/image-height im)) "x4x8")))
+      (run-all-fixtures (cdr fxs) dir plain-bin san-bin san-env
+                        (run-fixture-presets name im 0 sha-ex sha-nm geom dir plain-bin san-bin san-env acc)))))
+
+;; Runs the 3 synthetic Huffman/CL/use_max_symbol cases.
+(def- run-synth-cases ((cs (list (tuple str str str str))) (dir str) (plain-bin str) (san-bin str)
+                       (san-env (list (pair str str))) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null cs)
+    (reverse acc)
+    (let* ((c0 (car cs))
+           (rec (check-one-cell (vec-ref c0 0) (vec-ref c0 1) (vec-ref c0 2) (vec-ref c0 3) dir plain-bin san-bin san-env)))
+      (run-synth-cases (cdr cs) dir plain-bin san-bin san-env (cons rec acc)))))
+
+;; Runs the full W9 holdout oracle matrix (or selftest when plain-bin is ""), verifies coverage & negative test.
+(def- run-matrix ((dir str) (plain-bin str) (san-bin str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((_ (if (fx> (len dir) 0) (sh/mkdir-p dir) 0))
+         (san-env (list (cons "ASAN_OPTIONS" "detect_leaks=0:allocator_may_return_null=0:max_allocation_size_mb=1400:hard_rss_limit_mb=4096")
+                        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+         (fxs (holdout-fixtures))
+         (req (build-required-ids fxs nil))
+         (r-fxs (run-all-fixtures fxs dir plain-bin san-bin san-env nil))
+         (r-syn (run-synth-cases (synthetic-huff-cases) dir plain-bin san-bin san-env nil))
+         (recs (append r-fxs r-syn))
+         (cov-err (verify-coverage req recs))
+         (neg-err (verify-coverage-negative req recs)))
+    (cond
+      ((fx> (len cov-err) 0) (error (cat "w9_holdout_oracle: " cov-err)))
+      ((fx> (len neg-err) 0) (error (cat "w9_holdout_oracle: " neg-err)))
+      (t
+       (let* ((doc (put (put (put (put (map) "required_count" (length req))
+                                  "verified_count" (length recs))
+                             "negative_check" "passed")
+                        "records" (apply vec recs)))
+              (_ (if (fx> (len dir) 0)
+                   (write-file (sh/path-join dir "w9_holdout_coverage.json") (cat (j/encode doc) "\n"))
+                   0))
+              (mode (if (fx> (len plain-bin) 0) "plain & sanitized libwebp 1.6.0" "Alien self-test")))
+         (print (cat "[PASS] w9 VP8L encoder holdout oracle: " (str (length recs))
+                     " cells (presets 0..6 x exact {t, nil} + Huffman CL + 16-bit/CMYK) verified via " mode
+                     " (negative coverage check passed)"))
+         "W9_HOLDOUT_ORACLE_OK")))))
+
+;; Entrypoint: ("selftest" "" "" "") or ("run" out-dir plain-media-arms san-media-arms).
+(def main ((mode str) (dir str) (plain-bin str) (san-bin str)) -> str (!io !fs !fs-ro !exec !try)
+  (cond
+    ((equal mode "selftest") (run-matrix "" "" ""))
+    ((equal mode "run") (run-matrix dir plain-bin san-bin))
+    (t (error "usage: w9_holdout_oracle selftest | run <dir> <media_arms_plain> <media_arms_san>"))))

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: inline refinement types (T v pred) on a multi-parameter impl method's return and parameter
+;; are contracts, not part of the signature the impl check compares (the program declares a refined alias, so the
+;; compiler desugars them); alien-eval used to reject them as a return or parameter type mismatch.
+(type Pos (i64 p (> p 0)))
+(trait (Conv a b) (conv ((x a)) -> b))
+(impl (Conv i64 i64)
+  (def conv ((x i64)) -> (i64 p (> p 0)) (+ x 1)))
+(trait (Bump a b) (bump ((x a) (y b)) -> i64))
+(impl (Bump i64 str)
+  (def bump ((x (i64 q (>= q 0))) (y str)) -> i64 (+ x (len y))))
+(def main () -> (list i64) (list (let (((r i64) (conv 41))) r) (bump 3 "abc")))

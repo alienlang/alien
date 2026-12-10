@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to f expected (vec (record (:a i64)) 2), got any

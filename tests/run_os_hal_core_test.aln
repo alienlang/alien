@@ -1,0 +1,1255 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_hal_core_test.aln -- HW-HAL core API unit and adversarial suite (track ahal-2a)
+;;;
+;;; Checks lib/os_hal_types.aln and lib/os_hal_core.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.3, 4.2,
+;;; 4.3, 5.4, 6.5, 7.3, 7.7, 7.8, 13.1):
+;;;   1. Types: every BusOp and DevEvent field at and past its frozen width, DevOutcome parts, the transducer
+;;;      step helpers and the LinkBackend qualification ("unqualified means down").
+;;;   2. Outcomes: payload validity (os-dev-outcome-valid-p of lib/os_dev.aln) of every DevOutcome the core
+;;;      builds, exact parity of the Root 23 projection with os-dev-project-root23, the flush composition and the
+;;;      broker veto.
+;;;   3. Every group-state transition from every state, single-owner quarantine races (detector order, planned
+;;;      fence versus fault, randomized detector interleavings), installer claims and the self-mask, and the
+;;;      withheld-EOI word.
+;;;   4. Installed authority: Root 2/3/4/5 refusals, stale slot and device epochs, principal and duplicate
+;;;      refusals, IOVA overlap, sweeps on revocation of an ancestor and on epoch bumps, retired vectors, the
+;;;      kernel NIC CPU alias with both retirement orders, unqualified barriers, respawn and the power latch.
+;;;   5. Interface-record wiring and the checked transducer driver.
+;;;   6. A randomized operation fuzz with registry invariants after every step.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_dev :as od)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+
+;; ---------------------------------------------------------------------------
+;; Check helpers
+;; ---------------------------------------------------------------------------
+
+;; One named check.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures of checks cs, printing each failing name.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null cs) fails)
+        ((cdr (car cs)) (tally sect (cdr cs) fails))
+        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its line and return (checks fails).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Linear congruential step modulo 2^31.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; True iff res r is ok.
+(def- okp ((r hc/HalRes)) -> bool (hc/halres-ok r))
+
+;; True iff r refused with code c and left registry g unchanged.
+(def- refused ((r hc/HalRes) (c str) (g hc/HalReg)) -> bool
+  (and (not (hc/halres-ok r)) (equal (hc/halres-code r) c) (equal (hc/halres-reg r) g)))
+
+;; Registry of r.
+(def- rg ((r hc/HalRes)) -> hc/HalReg (hc/halres-reg r))
+
+;; Action kinds of r.
+(def- kinds ((r hc/HalRes)) -> (list i64)
+  (kinds-loop (hc/halres-acts r) nil))
+
+;; Loop of kinds.
+(def- kinds-loop ((as (list hc/HalAct)) (acc (list i64))) -> (list i64)
+  (if (null as) (reverse acc) (kinds-loop (cdr as) (cons (hc/halact-kind (car as)) acc))))
+
+;; State of group grp.
+(def- gst ((g hc/HalReg) (grp i64)) -> i64
+  (hc/halgroup-state (hc/hal-group g grp)))
+
+;; ---------------------------------------------------------------------------
+;; Fixture
+;; ---------------------------------------------------------------------------
+
+;; One slot record with the common fields of the fixture.
+(def- slot ((sid i64) (kind i64) (parent i64) (pep i64) (depth i64) (owner i64) (gen i64) (dev i64) (class i64)
+            (ops i64) (flags i64) (wlen i64) (irqs i64) (ilo i64) (ihi i64)) -> hc/DevCapRecord
+  (hc/make-devcaprecord sid kind parent pep depth 7 owner gen dev 1 1 class ops flags 0 0 wlen irqs ilo ihi 0 t))
+
+;; Apply a list of result-producing steps; a refusal is a fixture bug and raises.
+(def- chain ((g hc/HalReg) (fs (list (fn (hc/HalReg) hc/HalRes)))) -> hc/HalReg
+  (cond ((null fs) g)
+        (t (let ((r (funcall (car fs) g)))
+             (if (hc/halres-ok r) (chain (rg r) (cdr fs)) (error (cat "fixture step refused: " (hc/halres-code r))))))))
+
+;; Registry of r; a refusal is a fixture bug and raises.
+(def- must ((r hc/HalRes)) -> hc/HalReg
+  (if (hc/halres-ok r) (rg r) (error (cat "fixture step refused: " (hc/halres-code r)))))
+
+;; Fixture registry: boot 7, now 1000, remapping and IOMMU on. Group 100 (NVMe dev 10 and its sibling 11,
+;; driver dom 40 gen 3) with slots 1 (MMIO), 2 (MMIO child of 1), 3 (IRQ, 2 vectors), 4 (DMA); group 200 (NIC
+;; dev 20, nic_drv dom 46 gen 5) with the kernel NIC mapping-authority slot 9; groups 300..304 for the
+;; interface records (flash, clock, watchdog, power, sensor), kernel-resident (dom 1).
+(def- fixture () -> hc/HalReg
+  (let ((g0 (hc/hal-reg-empty 7 1000 1 1 1)))
+    (chain g0
+           (list (lambda (g) (hc/hal-add-device g 10 1 100)) (lambda (g) (hc/hal-add-device g 11 1 100))
+                 (lambda (g) (hc/hal-add-device g 20 14 200)) (lambda (g) (hc/hal-add-device g 30 2 300))
+                 (lambda (g) (hc/hal-add-device g 31 5 301)) (lambda (g) (hc/hal-add-device g 32 7 302))
+                 (lambda (g) (hc/hal-add-device g 33 8 303)) (lambda (g) (hc/hal-add-device g 34 20 304))
+                 (lambda (g) (hc/hal-attach g 100 40 3)) (lambda (g) (hc/hal-attach g 200 46 5))
+                 (lambda (g) (hc/hal-attach g 300 1 1)) (lambda (g) (hc/hal-attach g 301 1 1))
+                 (lambda (g) (hc/hal-attach g 302 1 1)) (lambda (g) (hc/hal-attach g 303 1 1))
+                 (lambda (g) (hc/hal-attach g 304 1 1))
+                 (lambda (g) (hc/hal-add-slot g (slot 1 0 0 0 0 40 3 10 1 3 14 8192 0 0 0)))
+                 (lambda (g) (hc/hal-add-slot g (slot 2 0 1 1 1 40 3 10 1 3 14 4096 0 0 0)))
+                 (lambda (g) (hc/hal-add-slot g (slot 3 2 0 0 0 40 3 10 1 8 30 0 2 0 0)))
+                 (lambda (g) (hc/hal-add-slot g (slot 4 3 0 0 0 40 3 10 1 7 14 0 0 268435456 335544320)))
+                 (lambda (g) (hc/hal-add-slot g (slot 9 3 0 0 0 1 1 20 14 7 12 0 0 1073741824 1074012160)))))))
+
+;; MMIO request on slot sid at epoch ep for (dom, gen): map [off, off + len) with perm 3, MSI-X hull 8192..12288.
+(def- mreq ((sid i64) (ep i64) (dom i64) (gen i64) (off i64) (len i64)) -> hc/InstallReq
+  (hc/make-installreq 0 sid ep dom gen dom gen off len 3 0 8192 12288 0 0 0 0 0 0 0))
+
+;; Vector request (index v, MSI) by dom 40 gen 3.
+(def- vreq ((sid i64) (ep i64) (v i64)) -> hc/InstallReq
+  (vreq-at sid ep v 3))
+
+;; Vector request (index v, MSI) by dom 40 at generation gen.
+(def- vreq-at ((sid i64) (ep i64) (v i64) (gen i64)) -> hc/InstallReq
+  (hc/make-installreq 1 sid ep 40 gen 40 gen v 1 0 1 0 0 0 0 0 0 0 0 0))
+
+;; IOVA request of a caller-private frame of dom 40 (frame kind fk).
+(def- dreq ((sid i64) (ep i64) (iova i64) (len i64) (fk i64)) -> hc/InstallReq
+  (hc/make-installreq 2 sid ep 40 3 40 3 iova len 3 0 0 0 fk 40 40 0 63 0 0))
+
+;; Kernel NIC ring IOVA mapping on slot 9 (caller, owner and holder 1).
+(def- nreq ((iova i64) (len i64)) -> hc/InstallReq
+  (hc/make-installreq 2 9 1 1 1 1 1 iova len 3 0 0 0 0 1 1 0 63 0 0))
+
+;; Kernel NIC ring CPU alias of slot 9 into target (dom, gen) at base, showing the 8 KiB ring at 1073741824.
+(def- areq ((dom i64) (gen i64) (base i64)) -> hc/InstallReq
+  (hc/make-installreq 3 9 1 1 1 dom gen base 8192 3 0 0 0 0 0 0 0 0 0 1073741824))
+
+;; Install then finish (drop the claim) in group grp; a refusal raises.
+(def- inst ((g hc/HalReg) (q hc/InstallReq) (grp i64)) -> hc/HalReg
+  (chain g (list (lambda (x) (hc/hal-install x q))
+                 (lambda (x) (hc/hal-install-finish x grp (fx= (hc/installreq-kind q) 1) (hc/installreq-slot-id q) (hc/installreq-base q))))))
+
+;; True iff installing q and finishing succeeds.
+(def- inst-ok ((g hc/HalReg) (q hc/InstallReq) (grp i64)) -> bool
+  (let ((r (hc/hal-install g q)))
+    (and (hc/halres-ok r) (hc/halres-ok (hc/hal-install-finish (rg r) grp (fx= (hc/installreq-kind q) 1) (hc/installreq-slot-id q) (hc/installreq-base q))))))
+
+;; Argument a of the first action of kind k in r (0 when none): the ticket of ACT-RESERVED or
+;; ACT-IOTLB-INVALIDATE.
+(def- act-a ((r hc/HalRes) (k i64)) -> i64
+  (act-field (hc/halres-acts r) k 0))
+
+;; Argument c of the first action of kind k in r (0 when none): the physical vector of ACT-BIND-VECTOR.
+(def- act-c ((r hc/HalRes) (k i64)) -> i64
+  (act-field (hc/halres-acts r) k 2))
+
+;; Field i (0 a, 1 b, 2 c) of the first action of kind k.
+(def- act-field ((as (list hc/HalAct)) (k i64) (i i64)) -> i64
+  (cond ((null as) 0)
+        ((fx= (hc/halact-kind (car as)) k)
+         (cond ((fx= i 0) (hc/halact-a (car as))) ((fx= i 1) (hc/halact-b (car as))) (t (hc/halact-c (car as)))))
+        (t (act-field (cdr as) k i))))
+
+;; Fault teardown of group grp by owner w up to PH-SWEPT: fence, then the acknowledged interrupt clear.
+(def- fence-all ((g hc/HalReg) (grp i64) (w i64)) -> hc/HalReg
+  (must (hc/hal-teardown-irq-cleared (must (hc/hal-teardown-fence g grp w)) grp w)))
+
+;; Quarantine group grp (owner 5, device fatal), fence it, complete with a qualified barrier, respawn the driver
+;; at dom-gen and acknowledge the fresh context: the group is RUNNING again.
+(def- cycle ((g hc/HalReg) (grp i64) (dom-gen i64)) -> hc/HalReg
+  (let* ((q (must (hc/hal-enter-quarantine g grp 5 (hc/CAUSE-DEVICE-FATAL))))
+         (c (must (hc/hal-teardown-complete (fence-all q grp 5) grp 5 t t)))
+         (r (must (hc/hal-respawn c grp dom-gen))))
+    (must (hc/hal-respawn-done r grp (hc/halgroup-gen (hc/hal-group r grp)) t))))
+
+;; g with power request req latched (unchanged when one is latched already).
+(def- latched ((g hc/HalReg) (req i64)) -> hc/HalReg
+  (if (fx= (hc/halreg-power-latch g) 0) (must (hc/hal-power-latch g req)) g))
+
+;; ---------------------------------------------------------------------------
+;; 1. Types
+;; ---------------------------------------------------------------------------
+
+;; BusOp width boundaries.
+(def- test-busops () -> (list (pair str bool))
+  (list (ck "rd ok" (ht/bus-op-valid-p (ht/MmioRd 0 4096 4 7)))
+        (ck "rd win 6" (not (ht/bus-op-valid-p (ht/MmioRd 6 0 4 0))))
+        (ck "rd width 3" (not (ht/bus-op-valid-p (ht/MmioRd 0 0 3 0))))
+        (ck "rd misaligned" (not (ht/bus-op-valid-p (ht/MmioRd 0 2 4 0))))
+        (ck "rd tag 65536" (not (ht/bus-op-valid-p (ht/MmioRd 0 0 4 65536))))
+        (ck "rd off end" (ht/bus-op-valid-p (ht/MmioRd 0 4503599627370488 8 0)))
+        (ck "rd off past end" (not (ht/bus-op-valid-p (ht/MmioRd 0 4503599627370496 8 0))))
+        (ck "rd neg off" (not (ht/bus-op-valid-p (ht/MmioRd 0 -8 8 0))))
+        (ck "wr8 full" (ht/bus-op-valid-p (ht/MmioWr 1 8 8 4294967295 4294967295)))
+        (ck "wr4 hi" (not (ht/bus-op-valid-p (ht/MmioWr 1 8 4 1 1))))
+        (ck "wr1 256" (not (ht/bus-op-valid-p (ht/MmioWr 1 8 1 256 0))))
+        (ck "wr1 255" (ht/bus-op-valid-p (ht/MmioWr 1 8 1 255 0)))
+        (ck "wr2 65536" (not (ht/bus-op-valid-p (ht/MmioWr 1 8 2 65536 0))))
+        (ck "wr lo 2^32" (not (ht/bus-op-valid-p (ht/MmioWr 1 8 8 4294967296 0))))
+        (ck "fence 0" (not (ht/bus-op-valid-p (ht/Fence 0))))
+        (ck "fence 3" (ht/bus-op-valid-p (ht/Fence (ht/FENCE-FULL))))
+        (ck "fence 4" (not (ht/bus-op-valid-p (ht/Fence 4))))
+        (ck "wait 0us" (not (ht/bus-op-valid-p (ht/WaitEvent 1 0))))
+        (ck "wait max" (ht/bus-op-valid-p (ht/WaitEvent (ht/WAIT-POLL) (ht/WAIT-US-MAX))))
+        (ck "wait past max" (not (ht/bus-op-valid-p (ht/WaitEvent 1 (fx+ (ht/WAIT-US-MAX) 1)))))
+        (ck "wait kind 4" (not (ht/bus-op-valid-p (ht/WaitEvent 4 10))))
+        (ck "delay max" (ht/bus-op-valid-p (ht/DelayUs (ht/DELAY-US-MAX))))
+        (ck "delay 0" (not (ht/bus-op-valid-p (ht/DelayUs 0))))
+        (ck "delay past" (not (ht/bus-op-valid-p (ht/DelayUs 1000001))))
+        (ck "dma end" (ht/bus-op-valid-p (ht/DmaSync 4503599627370494 1 1)))
+        (ck "dma past end" (not (ht/bus-op-valid-p (ht/DmaSync 4503599627370494 2 1))))
+        (ck "dma len 0" (not (ht/bus-op-valid-p (ht/DmaSync 0 0 1))))
+        (ck "dma dir 4" (not (ht/bus-op-valid-p (ht/DmaSync 0 64 4))))
+        (ck "ops list" (ht/bus-ops-valid-p (list (ht/Fence 1) (ht/DelayUs 5))))
+        (ck "ops list bad" (not (ht/bus-ops-valid-p (list (ht/Fence 1) (ht/DelayUs 0)))))
+        (ck "psci cpu_on" (ht/bus-op-valid-p (ht/FwCall (ht/FW-SMC) 3288334339 1 2147483648 0 7)))
+        (ck "fw conduit 0" (not (ht/bus-op-valid-p (ht/FwCall 0 2214592521 0 0 0 0))))
+        (ck "fw conduit 3" (not (ht/bus-op-valid-p (ht/FwCall 3 2214592521 0 0 0 0))))
+        (ck "fw fid 2^32" (not (ht/bus-op-valid-p (ht/FwCall (ht/FW-HVC) 4294967296 0 0 0 0))))
+        (ck "fw arg 2^52" (not (ht/bus-op-valid-p (ht/FwCall (ht/FW-HVC) 2214592520 4503599627370496 0 0 0))))
+        (ck "fw arg negative" (not (ht/bus-op-valid-p (ht/FwCall (ht/FW-HVC) 2214592520 0 0 -1 0))))
+        (ck "fw tag 65536" (not (ht/bus-op-valid-p (ht/FwCall (ht/FW-HVC) 2214592520 0 0 0 65536))))
+        (ck "op kinds" (equal (map-kinds (list (ht/MmioRd 0 0 1 0) (ht/MmioWr 0 0 1 0 0) (ht/Fence 1) (ht/WaitEvent 1 1)
+                                               (ht/DelayUs 1) (ht/DmaSync 0 1 1) (ht/FwCall 1 2214592520 0 0 0 0)))
+                              (list 0 1 2 3 4 5 6)))))
+
+;; Variant indices of ops.
+(def- map-kinds ((ops (list ht/BusOp))) -> (list i64)
+  (if (null ops) nil (cons (ht/bus-op-kind (car ops)) (map-kinds (cdr ops)))))
+
+;; DevEvent, DevOutcome parts, steps and LinkBackend qualification.
+(def- test-types-misc () -> (list (pair str bool))
+  (list (ck "ev start" (ht/dev-event-valid-p (ht/EvStart)))
+        (ck "ev read" (ht/dev-event-valid-p (ht/EvRead 65535 4294967295 0)))
+        (ck "ev read hi" (not (ht/dev-event-valid-p (ht/EvRead 0 0 4294967296))))
+        (ck "ev irq 2048" (not (ht/dev-event-valid-p (ht/EvIrq 2048))))
+        (ck "ev timeout 0" (not (ht/dev-event-valid-p (ht/EvTimeout 0))))
+        (ck "ev complete" (ht/dev-event-valid-p (ht/EvComplete 4503599627370495 0)))
+        (ck "ev complete status" (not (ht/dev-event-valid-p (ht/EvComplete 1 -1))))
+        (ck "ev fault 0" (not (ht/dev-event-valid-p (ht/EvFault 0))))
+        (ck "parts ok" (res/some-p (ht/dev-outcome-from-parts 0 "" (ht/DvInt 4096) 0)))
+        (ck "parts ok token" (res/none-p (ht/dev-outcome-from-parts 0 "ERR_ARG" (ht/DvNone) 0)))
+        (ck "parts err" (res/some-p (ht/dev-outcome-from-parts 3 "ERR_DEV_FAULT" (ht/DvNone) 2)))
+        (ck "parts err value" (res/none-p (ht/dev-outcome-from-parts 1 "ERR_ARG" (ht/DvInt 1) 0)))
+        (ck "parts err empty" (res/none-p (ht/dev-outcome-from-parts 2 "" (ht/DvNone) 0)))
+        (ck "parts tag 4" (res/none-p (ht/dev-outcome-from-parts 4 "ERR_ARG" (ht/DvNone) 0)))
+        (ck "parts lower" (res/none-p (ht/dev-outcome-from-parts 1 "ERR_arg" (ht/DvNone) 0)))
+        (ck "parts bad interval" (res/none-p (ht/dev-outcome-from-parts 0 "" (ht/DvInterval 5 4) 0)))
+        (ck "parts neg int" (res/none-p (ht/dev-outcome-from-parts 0 "" (ht/DvInt -1) 0)))
+        (ck "tag/token/diag" (let ((o (ht/DevErrReset "ERR_ONESHOT" 9)))
+                               (and (fx= (ht/dev-outcome-tag o) 2) (equal (ht/dev-outcome-token o) "ERR_ONESHOT")
+                                    (fx= (ht/dev-outcome-diag o) 9))))
+        (ck "continue" (let ((s (ht/drv-continue (ht/drv-idle-state) (list (ht/Fence 1)))))
+                         (and (not (ht/drvstep-done s)) (fx= (length (ht/drvstep-ops s)) 1))))
+        (ck "finish" (let ((s (ht/drv-finish (ht/drv-idle-state) (ht/DevErrClean "ERR_ARG" 0))))
+                       (and (ht/drvstep-done s) (null (ht/drvstep-ops s)))))
+        (ck "link members" (equal (ht/link-members)
+                                  (list "post-credit-acquire" "post-credit-release" "tx-frame" "rx-frame" "link-state" "mac")))
+        (ck "link const" (and (fx= (ht/LINK-RX-PREFIX) 0) (fx= (ht/LINK-RX-SPAN) 1514)))
+        (ck "link emit" (ht/link-qualified-p (ht/make-linkqual 0 1514 3 0)))
+        (ck "link drain" (ht/link-qualified-p (ht/make-linkqual 0 1514 5 500)))
+        (ck "link drain 0" (not (ht/link-qualified-p (ht/make-linkqual 0 1514 5 0))))
+        (ck "link no oversize" (not (ht/link-qualified-p (ht/make-linkqual 0 1514 2 0))))
+        (ck "link backing span" (not (ht/link-qualified-p (ht/make-linkqual 0 1536 3 0))))
+        (ck "link prefix" (not (ht/link-qualified-p (ht/make-linkqual 2 1514 3 0))))
+        (ck "link no completion" (not (ht/link-qualified-p (ht/make-linkqual 0 1514 1 0))))
+        (ck "link unknown bit" (not (ht/link-qualified-p (ht/make-linkqual 0 1514 11 0))))
+        (ck "unqualified down" (not (ht/link-may-come-up-p (res/None))))
+        (ck "qualified up" (ht/link-may-come-up-p (res/Some (ht/make-linkqual 0 1514 3 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Outcomes
+;; ---------------------------------------------------------------------------
+
+;; True iff o is valid both in the core and under the os_dev payload ABI.
+(def- both-valid ((o ht/DevOutcome)) -> bool
+  (and (hc/hal-outcome-valid-p o) (od/os-dev-outcome-valid-p (hc/hal-outcome-payload o))))
+
+;; Root 23 projection parity over r, read, burned and refusal; every result payload-valid.
+(def- projection-cases ((rs (list i64)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null rs) acc
+    (projection-cases (cdr rs) (append acc (projection-r (car rs) (list nil t) (list nil t) (list "" "ERR_RIGHTS" "bogus") nil)))))
+
+;; Cases of one r.
+(def- projection-r ((r i64) (reads (list bool)) (burns (list bool)) (refs (list str)) (acc (list (pair str bool))))
+    -> (list (pair str bool))
+  (projection-loop r reads burns refs acc))
+
+;; Cartesian loop of projection-r.
+(def- projection-loop ((r i64) (reads (list bool)) (burns (list bool)) (refs (list str)) (acc (list (pair str bool))))
+    -> (list (pair str bool))
+  (if (null reads) acc
+    (projection-loop r (cdr reads) burns refs (append acc (projection-burns r (car reads) burns refs nil)))))
+
+;; Loop over burned and refusal.
+(def- projection-burns ((r i64) (rd bool) (burns (list bool)) (refs (list str)) (acc (list (pair str bool))))
+    -> (list (pair str bool))
+  (if (null burns) acc
+    (projection-burns r rd (cdr burns) refs (append acc (projection-refs r rd (car burns) refs nil)))))
+
+;; Loop over refusal tokens.
+(def- projection-refs ((r i64) (rd bool) (b bool) (refs (list str)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null refs) acc
+    (let* ((o (hc/hal-project-root23 r rd b (car refs) (ht/DvInt 4096) 5))
+           (p (od/os-dev-project-root23 r rd b (car refs) 4096 5))
+           (nm (cat "r=" (str r) " read=" (if rd "1" "0") " burned=" (if b "1" "0") " ref=" (car refs))))
+      (projection-refs r rd b (cdr refs)
+                       (append acc (list (ck (cat nm " parity") (equal (hc/hal-outcome-payload o) p))
+                                         (ck (cat nm " valid") (both-valid o))))))))
+
+;; Flush composition, veto, hal-err fallbacks and invalid outcomes.
+(def- test-outcomes-misc () -> (list (pair str bool))
+  (let* ((okw (ht/DevOk (ht/DvNone) 0)) (cln (ht/DevErrClean "ERR_DEV_TIMEOUT" 0))
+         (ind (ht/DevErrIndeterminate "ERR_DEV_FAULT" 0))
+         (f1 (hc/hal-flush-compose (list okw cln) nil t 0))
+         (f2 (hc/hal-flush-compose (list okw ind) nil t 0))
+         (f3 (hc/hal-flush-compose (list okw) nil nil 2))
+         (f4 (hc/hal-flush-compose (list okw) t nil 0))
+         (f5 (hc/hal-flush-compose (list cln) nil nil 1))
+         (f6 (hc/hal-flush-compose (list ind) nil nil 0)))
+    (list (ck "flush cmd-free ok" (and (fx= (hc/flushreport-covered f1) 0) (fx= (ht/dev-outcome-tag (hc/flushreport-final f1)) 0)))
+          (ck "flush covered indet" (and (fx= (hc/flushreport-covered f2) 2) (fx= (ht/dev-outcome-tag (hc/flushreport-final f2)) 3)
+                                         (fx= (ht/dev-outcome-tag (hc/flushreport-own f2)) 0)))
+          (ck "flush own indet" (and (fx= (ht/dev-outcome-tag (hc/flushreport-final f3)) 3)
+                                     (equal (ht/dev-outcome-token (hc/flushreport-own f3)) "ERR_DEV_FAULT")))
+          (ck "flush gen ended" (equal (ht/dev-outcome-token (hc/flushreport-final f4)) "ERR_STALE"))
+          (ck "flush clean covered ignored" (fx= (ht/dev-outcome-tag (hc/flushreport-final f5)) 1))
+          (ck "flush own ok covered indet" (and (fx= (ht/dev-outcome-tag (hc/flushreport-own f6)) 0)
+                                                (fx= (ht/dev-outcome-tag (hc/flushreport-final f6)) 3)))
+          (ck "flush outcomes valid" (and (both-valid (hc/flushreport-final f1)) (both-valid (hc/flushreport-final f2))
+                                          (both-valid (hc/flushreport-final f3)) (both-valid (hc/flushreport-final f4))
+                                          (both-valid (hc/flushreport-own f3)) (both-valid (hc/flushreport-final f6))))
+          (ck "veto burned" (fx= (ht/dev-outcome-tag (hc/hal-veto-outcome t "ERR_STATE")) 2))
+          (ck "veto clean" (fx= (ht/dev-outcome-tag (hc/hal-veto-outcome nil "ERR_QUOTA")) 1))
+          (ck "veto valid" (and (both-valid (hc/hal-veto-outcome t "ERR_STATE")) (both-valid (hc/hal-veto-outcome nil "x"))))
+          (ck "err unknown token" (equal (ht/dev-outcome-token (hc/hal-err 1 "ERR_BOGUS" 0)) "ERR_STATE"))
+          (ck "err tag 9" (fx= (ht/dev-outcome-tag (hc/hal-err 9 "ERR_ARG" 0)) 3))
+          (ck "err suffix" (equal (ht/dev-outcome-token (hc/hal-err 1 "ERR_ARG: x" 0)) "ERR_STATE"))
+          (ck "invalid token parity" (let ((o (ht/DevErrClean "ERR_BOGUS" 0)))
+                                       (and (not (hc/hal-outcome-valid-p o)) (not (od/os-dev-outcome-valid-p (hc/hal-outcome-payload o))))))
+          (ck "interval payload" (equal (hc/hal-outcome-payload (ht/DevOk (ht/DvInterval 3 9) 0)) (vec 0 "" (vec 3 9) 0)))
+          (ck "bytes payload" (both-valid (ht/DevOk (ht/DvBytes "h1") 0)))
+          (ck "every registry token valid" (all-tokens-valid (list "ERR_ARG" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL"
+                                                                   "ERR_STATE" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_LIMIT" "ERR_NOSYS"
+                                                                   "ERR_KIND" "ERR_CORRUPT" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"))))))
+
+;; True iff each token builds valid outcomes of tags 1..3.
+(def- all-tokens-valid ((ts (list str))) -> bool
+  (cond ((null ts) t)
+        ((and (both-valid (hc/hal-err 1 (car ts) 0)) (both-valid (hc/hal-err 2 (car ts) 0)) (both-valid (hc/hal-err 3 (car ts) 0))
+              (equal (ht/dev-outcome-token (hc/hal-err 1 (car ts) 0)) (car ts)))
+         (all-tokens-valid (cdr ts)))
+        (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; 3. State machine, quarantine, staged teardown, claims and the withheld-EOI word
+;; ---------------------------------------------------------------------------
+
+;; Group 100 of the fixture driven into state s: 0 DETACHED (a fresh group 500), 1 RUNNING, 2 DRAINING (power
+;; request 1 latched), 3 QUARANTINING (owner 77), 4 FENCED, 5 DEAD.
+(def- in-state ((s i64)) -> hc/HalReg
+  (let ((g (fixture)))
+    (cond ((fx= s 0) (rg (hc/hal-add-device g 50 1 500)))
+          ((fx= s 1) g)
+          ((fx= s 2) (must (hc/hal-begin-drain (latched g 1) 100 1)))
+          ((fx= s 3) (rg (hc/hal-enter-quarantine g 100 77 (hc/CAUSE-IOMMU-FAULT))))
+          (t (let ((q (rg (hc/hal-enter-quarantine g 100 77 (hc/CAUSE-DEVICE-FATAL)))))
+               (rg (hc/hal-teardown-complete (fence-all q 100 77) 100 77 t (fx= s 4))))))))
+
+;; Group under test in state s.
+(def- grp-of ((s i64)) -> i64 (if (fx= s 0) 500 100))
+
+;; The expected (ok, resulting state) of each operation from each state, checked exhaustively.
+(def- test-transitions () -> (list (pair str bool))
+  (transitions-loop 0 nil))
+
+;; Loop over the six states.
+(def- transitions-loop ((s i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx> s 5) acc (transitions-loop (fx+ s 1) (append acc (transitions-from s)))))
+
+;; Every operation from state s (drain and the planned fence under power request 1).
+(def- transitions-from ((s i64)) -> (list (pair str bool))
+  (let* ((g (in-state s)) (gl (latched g 1)) (grp (grp-of s)) (nm (lambda (o) (cat "state " (str s) " " o)))
+         (at (hc/hal-attach g grp 42 1)) (dr (hc/hal-begin-drain gl grp 1))
+         (qu (hc/hal-enter-quarantine g grp 88 (hc/CAUSE-IRQ-STORM))) (pf (hc/hal-planned-fence gl grp 66 1 t))
+         (rv (hc/hal-reserve g grp)) (tf (hc/hal-teardown-fence g grp 77))
+         (tc (hc/hal-teardown-complete g grp 77 t t)) (rs (hc/hal-respawn g grp 9)))
+    (list (ck (funcall nm "attach") (if (fx= s 0) (and (okp at) (fx= (gst (rg at) grp) 1)) (refused at "ERR_STATE" g)))
+          (ck (funcall nm "drain") (cond ((fx= s 1) (and (okp dr) (fx= (gst (rg dr) grp) 2)))
+                                         ((fx= s 3) (and (okp dr) (equal (rg dr) gl)))
+                                         (t (refused dr "ERR_STATE" gl))))
+          (ck (funcall nm "quarantine") (cond ((or (fx= s 1) (fx= s 2))
+                                               (and (okp qu) (fx= (gst (rg qu) grp) 3) (fx= (hc/halgroup-owner (hc/hal-group (rg qu) grp)) 88)
+                                                    (equal (kinds qu) (list (hc/ACT-MASK-VECTORS) (hc/ACT-QUEUE-TEARDOWN)))))
+                                              ((fx= s 3) (and (not (okp qu)) (equal (hc/halres-code qu) "ERR_STATE")
+                                                              (fx= (hc/halgroup-owner (hc/hal-group (rg qu) grp)) 77)))
+                                              (t (refused qu "ERR_STATE" g))))
+          (ck (funcall nm "planned") (cond ((fx= s 2) (and (okp pf) (fx= (gst (rg pf) grp) 3)
+                                                           (fx= (hc/halgroup-cause (hc/hal-group (rg pf) grp)) (hc/CAUSE-PLANNED))))
+                                           ((fx= s 3) (and (not (okp pf)) (fx= (hc/halgroup-owner (hc/hal-group (rg pf) grp)) 77)))
+                                           (t (refused pf "ERR_STATE" gl))))
+          (ck (funcall nm "reserve") (cond ((fx= s 1) (and (okp rv) (fx> (act-a rv (hc/ACT-RESERVED)) 0)))
+                                           ((fx>= s 3) (refused rv "ERR_DEV_FAULT" g))
+                                           (t (refused rv "ERR_STATE" g))))
+          (ck (funcall nm "fence") (if (fx= s 3) (and (okp tf) (fx= (hc/halgroup-phase (hc/hal-group (rg tf) grp)) (hc/PH-IRQ)))
+                                     (refused tf "ERR_STATE" g)))
+          (ck (funcall nm "complete before fence") (refused tc "ERR_STATE" g))
+          (ck (funcall nm "respawn") (if (fx= s 4)
+                                       (let ((gr (hc/hal-group (rg rs) grp)))
+                                         (and (okp rs) (fx= (hc/halgroup-state gr) 4) (fx= (hc/halgroup-phase gr) (hc/PH-ENABLING))
+                                              (fx= (hc/halgroup-gen gr) 2) (equal (kinds rs) (list (hc/ACT-ENABLE-CONTEXT)))))
+                                       (refused rs "ERR_STATE" g))))))
+
+;; Detector races, planned versus fault, causes, non-owner teardown and the power latch.
+(def- test-quarantine () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (a (rg (hc/hal-enter-quarantine g 100 5 (hc/CAUSE-IOMMU-FAULT))))
+         (b (hc/hal-enter-quarantine a 100 6 (hc/CAUSE-WATCHDOG-MISS)))
+         (gb (hc/hal-group (rg b) 100))
+         (d (must (hc/hal-begin-drain (latched g 1) 100 1)))
+         (fault-first (rg (hc/hal-enter-quarantine d 100 5 (hc/CAUSE-DEVICE-FATAL))))
+         (pl-late (hc/hal-planned-fence fault-first 100 9 1 t))
+         (pl-first (rg (hc/hal-planned-fence d 100 9 1 nil)))
+         (fl-late (hc/hal-enter-quarantine pl-first 100 5 (hc/CAUSE-DEVICE-FATAL)))
+         (d2 (rg (hc/hal-reserve g 100))) (dr2 (must (hc/hal-begin-drain (latched d2 1) 100 1)))
+         (lat (rg (hc/hal-power-latch (in-state 4) 1))))
+    (list (ck "first detector owns" (fx= (hc/halgroup-owner (hc/hal-group a 100)) 5))
+          (ck "second detector refused" (and (not (hc/halres-ok b)) (equal (hc/halres-code b) "ERR_STATE")))
+          (ck "second keeps owner" (fx= (hc/halgroup-owner gb) 5))
+          (ck "second cause recorded" (fx= (hc/halgroup-causes gb) (fxor 2 8)))
+          (ck "fault first owns" (fx= (hc/halgroup-owner (hc/hal-group fault-first 100)) 5))
+          (ck "planned late refused" (not (hc/halres-ok pl-late)))
+          (ck "planned late recorded" (fx= (fxand (hc/halgroup-causes (hc/hal-group (rg pl-late) 100)) 64) 64))
+          (ck "planned first owns" (and (fx= (hc/halgroup-owner (hc/hal-group pl-first 100)) 9)
+                                        (fx= (hc/halgroup-cause (hc/hal-group pl-first 100)) 6)))
+          (ck "fault after planned records" (and (not (hc/halres-ok fl-late))
+                                                 (fx= (hc/halgroup-owner (hc/hal-group (rg fl-late) 100)) 9)
+                                                 (fx= (fxand (hc/halgroup-causes (hc/hal-group (rg fl-late) 100)) 4) 4)))
+          (ck "planned waits reservations" (refused (hc/hal-planned-fence dr2 100 9 1 nil) "ERR_STATE" dr2))
+          (ck "planned deadline" (hc/halres-ok (hc/hal-planned-fence dr2 100 9 1 t)))
+          (ck "planned cause reserved" (refused (hc/hal-enter-quarantine g 100 5 (hc/CAUSE-PLANNED)) "ERR_ARG" g))
+          (ck "detector id 0" (refused (hc/hal-enter-quarantine g 100 0 1) "ERR_ARG" g))
+          (ck "cause 9" (refused (hc/hal-enter-quarantine g 100 5 9) "ERR_ARG" g))
+          (ck "unknown group" (refused (hc/hal-enter-quarantine g 999 5 1) "ERR_ARG" g))
+          (ck "non-owner fence" (refused (hc/hal-teardown-fence a 100 6) "ERR_STATE" a))
+          (ck "double fence" (let ((f (rg (hc/hal-teardown-fence a 100 5)))) (refused (hc/hal-teardown-fence f 100 5) "ERR_STATE" f)))
+          (ck "non-owner irq clear" (let ((f (rg (hc/hal-teardown-fence a 100 5)))) (refused (hc/hal-teardown-irq-cleared f 100 6) "ERR_STATE" f)))
+          (ck "non-owner complete" (let ((f (fence-all a 100 5))) (refused (hc/hal-teardown-complete f 100 6 t t) "ERR_STATE" f)))
+          (ck "dead no respawn" (refused (hc/hal-respawn (in-state 5) 100 9) "ERR_STATE" (in-state 5)))
+          (ck "latched no respawn" (refused (hc/hal-respawn lat 100 9) "ERR_STATE" lat))
+          (ck "latch twice" (refused (hc/hal-power-latch lat 2) "ERR_STATE" lat))
+          (ck "stale respawn gen" (refused (hc/hal-respawn (in-state 4) 100 3) "ERR_STALE" (in-state 4)))
+          (ck "one group per driver" (let ((x (rg (hc/hal-add-device g 61 1 610)))) (refused (hc/hal-attach x 610 40 3) "ERR_STATE" x)))
+          (ck "kernel gen fixed at attach" (let ((x (rg (hc/hal-add-device g 61 1 610)))) (refused (hc/hal-attach x 610 1 2) "ERR_STALE" x)))
+          (ck "kernel-resident respawn keeps kernel gen"
+              (let* ((q (rg (hc/hal-enter-quarantine g 300 2 (hc/CAUSE-DEVICE-FATAL))))
+                     (c (rg (hc/hal-teardown-complete (fence-all q 300 2) 300 2 t t))) (r (hc/hal-respawn c 300 1)))
+                (and (hc/halres-ok r) (fx= (hc/hal-dom-gen (rg r) 1) 1) (refused (hc/hal-respawn c 300 2) "ERR_STALE" c))))
+          (ck "kernel-resident fence omits ACT-STOP-DRIVER"
+              (let* ((q (rg (hc/hal-enter-quarantine g 300 2 (hc/CAUSE-DEVICE-FATAL))))
+                     (ff (hc/hal-teardown-fence q 300 2))
+                     (dr (must (hc/hal-begin-drain (latched g 7) 300 7)))
+                     (pf (must (hc/hal-planned-fence dr 300 2 7 t)))
+                     (pff (hc/hal-teardown-fence pf 300 2)))
+                (and (hc/halres-ok ff) (not (member (hc/ACT-STOP-DRIVER) (kinds ff)))
+                     (hc/halres-ok pff) (not (member (hc/ACT-STOP-DRIVER) (kinds pff))))))
+          (ck "latched no attach" (let ((l (rg (hc/hal-power-latch (in-state 0) 1)))) (refused (hc/hal-attach l 500 42 1) "ERR_STATE" l)))
+          (ck "random interleavings one owner" (fx= (race-trials 200 11 0) 0)))))
+
+;; Randomized detector orders: of k detectors latching in random order exactly one wins and owns the group.
+(def- race-trials ((n i64) (seed i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((k (fx+ 2 (fxmod seed 6))) (r (race-one (fixture) k (lcg seed) 0 0 0)))
+      (race-trials (fx- n 1) (lcg (lcg seed)) (if r bad (fx+ bad 1))))))
+
+;; k detectors with random ids and causes; true iff exactly the first one won.
+(def- race-one ((g hc/HalReg) (k i64) (seed i64) (i i64) (wins i64) (first i64)) -> bool
+  (if (fx>= i k)
+    (and (fx= wins 1) (fx= (hc/halgroup-owner (hc/hal-group g 100)) first))
+    (let* ((det (fx+ 1 (fxmod seed 1000))) (cause (let ((c (fx+ 1 (fxmod (lcg seed) 8)))) (if (fx= c 6) 7 c)))
+           (r (hc/hal-enter-quarantine g 100 det cause)))
+      (race-one (rg r) k (lcg (lcg seed)) (fx+ i 1) (if (hc/halres-ok r) (fx+ wins 1) wins) (if (fx= i 0) det first)))))
+
+;; Installer claims against the lock-free latch, the self-mask and the withheld EOI around the acknowledged
+;; interrupt clear (codex H4: no EOI and no cleared word before the clear and the handler drain are acknowledged).
+(def- test-claims-eoi () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (paused (rg (hc/hal-install g (vreq 3 1 0))))
+         (latched (rg (hc/hal-enter-quarantine paused 100 5 (hc/CAUSE-IRQ-STORM))))
+         (h1 (hc/hal-irq-handler latched 100))
+         (h2 (hc/hal-irq-handler (rg h1) 100))
+         (blocked (hc/hal-teardown-fence (rg h2) 100 5))
+         (fin (hc/hal-install-finish (rg h2) 100 t 3 0))
+         (fence (hc/hal-teardown-fence (rg fin) 100 5))
+         (mid (hc/hal-irq-handler (rg fence) 100))
+         (clr (hc/hal-teardown-irq-cleared (rg mid) 100 5))
+         (h3 (hc/hal-irq-handler (rg clr) 100))
+         (q2 (rg (hc/hal-enter-quarantine (fixture) 100 5 (hc/CAUSE-IRQ-STORM))))
+         (f2 (rg (hc/hal-teardown-fence q2 100 5)))
+         (m2 (hc/hal-irq-handler f2 100))
+         (c2 (hc/hal-teardown-irq-cleared (rg m2) 100 5))
+         (nq (rg (hc/hal-enter-quarantine (fixture) 100 5 (hc/CAUSE-WATCHDOG-MISS))))
+         (nf (hc/hal-teardown-irq-cleared (rg (hc/hal-teardown-fence nq 100 5)) 100 5)))
+    (list (ck "claim held" (fx= (hc/halgroup-claims (hc/hal-group paused 100)) 1))
+          (ck "bind reports fresh vector" (fx= (act-c (hc/hal-install g (vreq 3 1 0)) (hc/ACT-BIND-VECTOR)) 1))
+          (ck "running handler eoi" (equal (kinds (hc/hal-irq-handler g 100)) (list (hc/ACT-EOI))))
+          (ck "first handler withholds" (and (hc/halres-ok h1) (null (hc/halres-acts h1)) (hc/halgroup-withheld (hc/hal-group (rg h1) 100))))
+          (ck "second handler no eoi" (null (hc/halres-acts h2)))
+          (ck "fence waits claims" (refused blocked "ERR_STATE" (rg h2)))
+          (ck "late installer self-masks" (equal (kinds fin) (list (hc/ACT-SELF-MASK))))
+          (ck "running installer no mask" (null (hc/halres-acts (hc/hal-install-finish paused 100 t 3 0))))
+          (ck "finish without claim" (refused (hc/hal-install-finish g 100 t 3 0) "ERR_STATE" g))
+          (ck "fence starts the clear only" (equal (kinds fence) (list (hc/ACT-STOP-DRIVER) (hc/ACT-CLEAR-IRTE) (hc/ACT-WAIT-HANDLERS))))
+          (ck "fence not yet cleared" (not (hc/halgroup-cleared (hc/hal-group (rg fence) 100))))
+          (ck "handler before clear ack no eoi" (null (hc/halres-acts mid)))
+          (ck "cleared ack order" (equal (kinds clr) (list (hc/ACT-DEFERRED-EOI) (hc/ACT-UNBIND-VECTOR) (hc/ACT-WAIT-HANDLERS)
+                                                           (hc/ACT-CLEAR-BME) (hc/ACT-ABORT-CONTEXT) (hc/ACT-CLASS-RESET))))
+          (ck "cleared ack swept entries" (fx= (hc/hal-installed-count (rg clr)) 0))
+          (ck "cleared handler eoi" (equal (kinds h3) (list (hc/ACT-EOI))))
+          (ck "handler during clear withholds" (and (null (hc/halres-acts m2)) (hc/halgroup-withheld (hc/hal-group (rg m2) 100))))
+          (ck "its single deferred eoi at the ack" (equal (car (kinds c2)) (hc/ACT-DEFERRED-EOI)))
+          (ck "clear ack twice refused" (refused (hc/hal-teardown-irq-cleared (rg clr) 100 5) "ERR_STATE" (rg clr)))
+          (ck "non-interrupt quarantine no blind eoi" (not (member (hc/ACT-DEFERRED-EOI) (kinds nf)))))))
+
+;; Planned fence stages (codex H6): MMIO shootdown and driver stop, the acknowledged readback and normal
+;; shutdown, the forced path on a failed readback, and power operations bound to the live request ticket.
+(def- test-planned () -> (list (pair str bool))
+  (let* ((g (inst (fixture) (mreq 1 1 40 3 0 4096) 100))
+         (d (must (hc/hal-begin-drain (latched g 31) 100 31)))
+         (p (must (hc/hal-planned-fence d 100 9 31 t)))
+         (f (hc/hal-teardown-fence p 100 9))
+         (rb (hc/hal-teardown-readback-done (rg f) 100 9 t))
+         (sd (hc/hal-teardown-shutdown-done (rg rb) 100 9 t))
+         (cl (hc/hal-teardown-irq-cleared (rg sd) 100 9))
+         (bad (hc/hal-teardown-readback-done (rg f) 100 9 nil))
+         (bcl (hc/hal-teardown-irq-cleared (rg bad) 100 9))
+         (fail-sd (hc/hal-teardown-irq-cleared (rg (hc/hal-teardown-shutdown-done (rg rb) 100 9 nil)) 100 9))
+         (l31 (latched (fixture) 31)))
+    (list (ck "planned fence unmaps then stops then reads back"
+              (equal (kinds f) (list (hc/ACT-UNMAP-MMIO) (hc/ACT-STOP-DRIVER) (hc/ACT-CONFIG-READBACK))))
+          (ck "planned fence phase" (fx= (hc/halgroup-phase (hc/hal-group (rg f) 100)) (hc/PH-READBACK)))
+          (ck "planned mmio gone first" (fx= (hc/hal-installed-count (rg f)) 0))
+          (ck "fault path differs" (not (equal (kinds f) (kinds (hc/hal-teardown-fence (rg (hc/hal-enter-quarantine g 100 9 2)) 100 9)))))
+          (ck "readback ok shuts down" (equal (kinds rb) (list (hc/ACT-CLASS-SHUTDOWN))))
+          (ck "shutdown before readback refused" (refused (hc/hal-teardown-shutdown-done (rg f) 100 9 t) "ERR_STATE" (rg f)))
+          (ck "clear before shutdown refused" (refused (hc/hal-teardown-irq-cleared (rg rb) 100 9) "ERR_STATE" (rg rb)))
+          (ck "shutdown done clears interrupts" (equal (kinds sd) (list (hc/ACT-CLEAR-IRTE) (hc/ACT-WAIT-HANDLERS))))
+          (ck "clean shutdown skips class reset" (and (member (hc/ACT-ABORT-CONTEXT) (kinds cl)) (not (member (hc/ACT-CLASS-RESET) (kinds cl)))))
+          (ck "failed readback is forced" (and (equal (kinds bad) (list (hc/ACT-CLEAR-IRTE) (hc/ACT-WAIT-HANDLERS)))
+                                               (member (hc/ACT-CLASS-RESET) (kinds bcl))))
+          (ck "failed shutdown resets" (member (hc/ACT-CLASS-RESET) (kinds fail-sd)))
+          (ck "non-owner readback" (refused (hc/hal-teardown-readback-done (rg f) 100 8 t) "ERR_STATE" (rg f)))
+          (ck "drain stale request" (refused (hc/hal-begin-drain (rg (hc/hal-power-latch (fixture) 32)) 100 31) "ERR_STALE"
+                                             (rg (hc/hal-power-latch (fixture) 32))))
+          (ck "drain without latch" (refused (hc/hal-begin-drain (fixture) 100 1) "ERR_STATE" (fixture)))
+          (ck "planned stale request" (refused (hc/hal-planned-fence d 100 9 32 t) "ERR_STALE" d))
+          (ck "latch holds for the boot" (and (refused (hc/hal-power-latch l31 32) "ERR_STATE" l31) (fx= (hc/halreg-power-latch l31) 31)))
+          (ck "fenced group stays fenced under the latch"
+              (let ((x (rg (hc/hal-teardown-complete (rg cl) 100 9 t t)))) (refused (hc/hal-respawn x 100 4) "ERR_STATE" x))))))
+
+;; Respawn acknowledgment and reservation tickets (codex H7).
+(def- test-respawn-tickets () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (r1 (hc/hal-reserve g 100)) (tk1 (act-a r1 (hc/ACT-RESERVED))) (g1 (rg r1))
+         (dr (must (hc/hal-begin-drain (latched g1 1) 100 1)))
+         (st (ht/drv-idle-state))
+         (cont (lambda (s e) (ht/drv-continue s (list (ht/Fence 1)))))
+         (new-work (hc/hal-drive dr 10 99 cont st (ht/EvStart)))
+         (old-work (hc/hal-drive dr 10 tk1 cont st (ht/EvStart)))
+         (q (must (hc/hal-enter-quarantine g1 100 5 (hc/CAUSE-DEVICE-FATAL))))
+         (c (must (hc/hal-teardown-complete (fence-all q 100 5) 100 5 t t)))
+         (rs (must (hc/hal-respawn c 100 4)))
+         (up (must (hc/hal-respawn-done rs 100 2 t)))
+         (r2 (hc/hal-reserve up 100)) (tk2 (act-a r2 (hc/ACT-RESERVED))))
+    (list (ck "reserve ticket" (and (fx> tk1 0) (has-tk g1 100 tk1)))
+          (ck "drain refuses unreserved work" (and (ht/drvstep-done new-work) (null (ht/drvstep-ops new-work))
+                                                   (equal (hc/hal-outcome-payload (ht/drvstep-out new-work)) (vec 1 "ERR_STALE" nil 0))))
+          (ck "drain runs admitted work" (and (not (ht/drvstep-done old-work)) (fx= (length (ht/drvstep-ops old-work)) 1)))
+          (ck "respawn not admitting" (and (fx= (gst rs 100) 4) (refused (hc/hal-reserve rs 100) "ERR_DEV_FAULT" rs)
+                                           (refused (hc/hal-install rs (mreq 1 1 40 4 0 4096)) "ERR_DEV_FAULT" rs)))
+          (ck "respawn done stale gen" (refused (hc/hal-respawn-done rs 100 1 t) "ERR_STALE" rs))
+          (ck "respawn done twice" (refused (hc/hal-respawn-done up 100 2 t) "ERR_STATE" up))
+          (ck "respawn done under latch drains and fences"
+              (let* ((l (rg (hc/hal-power-latch rs 7)))
+                     (rd (hc/hal-respawn-done l 100 2 t))
+                     (pf (hc/hal-planned-fence (rg rd) 100 9 7 nil))
+                     (f1 (must (hc/hal-teardown-fence (rg pf) 100 9)))
+                     (f2 (must (hc/hal-teardown-readback-done f1 100 9 nil)))
+                     (f3 (must (hc/hal-teardown-irq-cleared f2 100 9)))
+                     (fc (hc/hal-teardown-complete f3 100 9 t t)))
+                (and (hc/halres-ok rd) (fx= (gst (rg rd) 100) (hc/GS-DRAINING))
+                     (refused (hc/hal-reserve (rg rd) 100) "ERR_STATE" (rg rd))
+                     (hc/halres-ok pf) (fx= (gst (rg pf) 100) (hc/GS-QUARANTINING))
+                     (hc/halres-ok fc) (fx= (gst (rg fc) 100) (hc/GS-FENCED))
+                     (fx= (gst (rg (hc/hal-respawn-done l 100 2 nil)) 100) (hc/GS-DEAD)))))
+          (ck "fault during PH-ENABLING latches quarantine and blocks respawn-done"
+              (let* ((fq (hc/hal-enter-quarantine rs 100 6 (hc/CAUSE-IOMMU-FAULT)))
+                     (fgr (hc/hal-group (rg fq) 100))
+                     (fc (hc/hal-teardown-complete (fence-all (rg fq) 100 6) 100 6 t t)))
+                (and (hc/halres-ok fq) (fx= (hc/halgroup-state fgr) (hc/GS-QUARANTINING))
+                     (fx= (hc/halgroup-phase fgr) (hc/PH-LATCHED)) (fx= (hc/halgroup-owner fgr) 6)
+                     (fx= (hc/halgroup-cause fgr) (hc/CAUSE-IOMMU-FAULT))
+                     (fx= (fxand (hc/halgroup-causes fgr) 2) 2)
+                     (equal (kinds fq) (list (hc/ACT-MASK-VECTORS) (hc/ACT-QUEUE-TEARDOWN)))
+                     (refused (hc/hal-respawn-done (rg fq) 100 2 t) "ERR_STATE" (rg fq))
+                     (hc/halres-ok fc) (fx= (gst (rg fc) 100) (hc/GS-FENCED)))))
+          (ck "respawn context failure dead" (fx= (gst (rg (hc/hal-respawn-done rs 100 2 nil)) 100) 5))
+          (ck "running after ack" (and (fx= (gst up 100) 1) (fx= (hc/halgroup-gen (hc/hal-group up 100)) 2)))
+          (ck "fresh tickets" (and (fx> tk2 tk1) (not (has-tk up 100 tk1))))
+          (ck "old completion refused" (refused (hc/hal-reserve-done (rg r2) 100 tk1) "ERR_STALE" (rg r2)))
+          (ck "old ticket drive refused" (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive (rg r2) 10 tk1 cont st (ht/EvRead 1 0 0)))) 3))
+          (ck "new completion" (let ((x (hc/hal-reserve-done (rg r2) 100 tk2)))
+                                 (and (hc/halres-ok x) (null (hc/halgroup-reservations (hc/hal-group (rg x) 100)))
+                                      (refused (hc/hal-reserve-done (rg x) 100 tk2) "ERR_STALE" (rg x))))))))
+
+;; True iff group grp of g holds reservation ticket tk.
+(def- has-tk ((g hc/HalReg) (grp i64) (tk i64)) -> bool
+  (not (null (member tk (hc/halgroup-reservations (hc/hal-group g grp))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Installed authority
+;; ---------------------------------------------------------------------------
+
+;; Root refusals, stale epochs, principals, duplicates and IOVA overlap.
+(def- test-install () -> (list (pair str bool))
+  (let* ((g (fixture)) (gq (rg (hc/hal-enter-quarantine g 100 5 1)))
+         (m (inst g (mreq 1 1 40 3 0 4096) 100)) (dm (inst g (dreq 4 1 268435456 8192 0) 100))
+         (gno-ir (hc/halreg-with-ir-enabled g 0)) (gno-mmu (hc/halreg-with-iommu-ok g 0))
+         (old-gen (rg (hc/hal-attach (rg (hc/hal-add-device g 60 1 600)) 600 41 2))))
+    (list (ck "mmio ok" (fx= (hc/hal-installed-count m) 1))
+          (ck "mmio entry key" (let ((e (car (hc/halreg-installed m))))
+                                 (and (fx= (hc/devinstalled-slot-id e) 1) (fx= (hc/devinstalled-slot-epoch e) 1) (fx= (hc/devinstalled-kind e) 0)
+                                      (fx= (hc/devinstalled-target-dom e) 40) (fx= (hc/devinstalled-target-gen e) 3))))
+          (ck "mmio duplicate" (refused (hc/hal-install m (mreq 1 1 40 3 0 4096)) "ERR_STATE" m))
+          (ck "mmio msix overlap" (refused (hc/hal-install g (mreq 1 1 40 3 4096 8192)) "ERR_RIGHTS" g))
+          (ck "mmio outside window" (refused (hc/hal-install g (mreq 1 1 40 3 8192 4096)) "ERR_RIGHTS" g))
+          (ck "mmio unaligned" (refused (hc/hal-install g (mreq 1 1 40 3 100 4096)) "ERR_RIGHTS" g))
+          (ck "mmio stale slot epoch" (refused (hc/hal-install g (mreq 1 2 40 3 0 4096)) "ERR_STALE" g))
+          (ck "mmio wrong gen" (refused (hc/hal-install g (mreq 1 1 40 4 0 4096)) "ERR_PRINCIPAL" g))
+          (ck "mmio wrong dom" (refused (hc/hal-install g (mreq 1 1 41 3 0 4096)) "ERR_PRINCIPAL" g))
+          (ck "mmio quarantined" (refused (hc/hal-install gq (mreq 1 1 40 3 0 4096)) "ERR_DEV_FAULT" gq))
+          (ck "mmio unknown slot" (refused (hc/hal-install g (mreq 77 1 40 3 0 4096)) "ERR_ARG" g))
+          (ck "mmio child ok" (inst-ok g (mreq 2 1 40 3 0 4096) 100))
+          (ck "kind 4" (refused (hc/hal-install g (hc/installreq-with-kind (mreq 1 1 40 3 0 4096) 4)) "ERR_ARG" g))
+          (ck "irq ok" (inst-ok g (vreq 3 1 1) 100))
+          (ck "irq index range" (refused (hc/hal-install g (vreq 3 1 2)) "ERR_RIGHTS" g))
+          (ck "irq no remap" (refused (hc/hal-install gno-ir (vreq 3 1 0)) "ERR_RIGHTS" gno-ir))
+          (ck "irq on mmio slot" (refused (hc/hal-install g (vreq 1 1 0)) "ERR_RIGHTS" g))
+          (ck "dma ok" (fx= (hc/hal-installed-count dm) 1))
+          (ck "dma overlap" (refused (hc/hal-install dm (dreq 4 1 268439552 8192 0)) "ERR_ARG" dm))
+          (ck "dma adjacent" (inst-ok dm (dreq 4 1 268443648 4096 0) 100))
+          (ck "dma app frame" (refused (hc/hal-install g (dreq 4 1 268435456 4096 1)) "ERR_RIGHTS" g))
+          (ck "dma outside window" (refused (hc/hal-install g (dreq 4 1 335544320 4096 0)) "ERR_RIGHTS" g))
+          (ck "dma no iommu" (refused (hc/hal-install gno-mmu (dreq 4 1 268435456 4096 0)) "ERR_RIGHTS" gno-mmu))
+          (ck "dma lease" (let ((gl (rg (hc/hal-add-slot g (hc/devcaprecord-with-lease-exp (slot 5 3 0 0 0 40 3 10 1 7 14 0 0 268435456 335544320) 5000)))))
+                            (refused (hc/hal-install gl (dreq 5 1 268435456 4096 0)) "ERR_RIGHTS" gl)))
+          (ck "slot boot mismatch" (refused (hc/hal-add-slot g (hc/devcaprecord-with-boot-id (slot 6 0 0 0 0 40 3 10 1 3 14 8192 0 0 0) 8))
+                                            "ERR_STALE" g))
+          (ck "mint oneshot refused" (refused (hc/hal-add-slot g (slot 7 0 0 0 0 40 3 10 1 3 15 8192 0 0 0)) "ERR_ARG" g))
+          (ck "mint duplicate" (refused (hc/hal-add-slot g (slot 1 0 0 0 0 40 3 10 1 3 14 8192 0 0 0)) "ERR_STATE" g))
+          (ck "mint cross-device child" (refused (hc/hal-add-slot g (slot 8 0 1 1 1 40 3 11 1 1 14 4096 0 0 0)) "ERR_ARG" g))
+          (ck "derive widen window" (refused (hc/hal-add-slot g (slot 8 0 1 1 1 40 3 10 1 3 14 16384 0 0 0)) "ERR_RIGHTS" g))
+          (ck "derive widen ops" (refused (hc/hal-add-slot g (slot 8 0 1 1 1 40 3 10 1 7 14 4096 0 0 0)) "ERR_RIGHTS" g))
+          (ck "derive drop sticky" (refused (hc/hal-add-slot g (slot 8 0 1 1 1 40 3 10 1 3 12 4096 0 0 0)) "ERR_RIGHTS" g))
+          (ck "derive stale parent epoch" (refused (hc/hal-add-slot g (slot 8 0 1 2 1 40 3 10 1 3 14 4096 0 0 0)) "ERR_RIGHTS" g))
+          (ck "derive kind change" (refused (hc/hal-add-slot g (slot 8 2 1 1 1 40 3 10 1 8 30 0 1 0 0)) "ERR_RIGHTS" g))
+          (ck "derive irq prefix" (and (hc/halres-ok (hc/hal-add-slot g (slot 8 2 3 1 1 40 3 10 1 8 30 0 1 0 0)))
+                                       (refused (hc/hal-add-slot g (slot 8 2 3 1 1 40 3 10 1 8 30 0 3 0 0)) "ERR_RIGHTS" g)))
+          (ck "derive dma narrow" (hc/halres-ok (hc/hal-add-slot g (slot 8 3 4 1 1 40 3 10 1 3 14 0 0 268435456 272629760))))
+          (ck "derive dma widen" (refused (hc/hal-add-slot g (slot 8 3 4 1 1 40 3 10 1 3 14 0 0 268435456 335548416)) "ERR_RIGHTS" g))
+          (ck "mint stale device epoch" (refused (hc/hal-add-slot g (hc/devcaprecord-with-dev-epoch (slot 8 0 0 0 0 40 3 10 1 3 14 8192 0 0 0) 2)) "ERR_STALE" g))
+          (ck "dma freeze refuses private frames" (let ((f (rg (hc/hal-dma-freeze g 40 3))))
+                                                   (and (refused (hc/hal-install f (dreq 4 1 268435456 4096 0)) "ERR_RIGHTS" f)
+                                                        (hc/halres-ok (hc/hal-install (rg (hc/hal-dma-freeze g 40 2)) (dreq 4 1 268435456 4096 0))))))
+          (ck "mint bad depth" (refused (hc/hal-add-slot g (slot 8 0 1 1 2 40 3 10 1 1 14 4096 0 0 0)) "ERR_ARG" g))
+          (ck "mint class mismatch" (refused (hc/hal-add-slot g (slot 8 0 0 0 0 40 3 10 2 1 14 4096 0 0 0)) "ERR_ARG" g))
+          (ck "mint inverted iova range refused" (refused (hc/hal-add-slot g (slot 8 3 0 0 0 40 3 10 1 7 14 0 0 8192 4096)) "ERR_ARG" g))
+          (ck "mint overflow mmio window refused" (refused (hc/hal-add-slot g (hc/make-devcaprecord 8 0 0 0 0 7 40 3 10 1 1 1 3 14 0 4503599627366400 8192 0 0 0 0 t)) "ERR_ARG" g))
+          (ck "mint root nonzero parent epoch refused" (refused (hc/hal-add-slot g (slot 8 0 0 1 0 40 3 10 1 3 14 8192 0 0 0)) "ERR_ARG" g))
+          (ck "mint for an old domain gen" (refused (hc/hal-add-slot old-gen (slot 8 0 0 0 0 41 1 60 1 3 14 8192 0 0 0)) "ERR_STALE" old-gen))
+          (ck "opus L5: HalDev msix hull rejects empty/narrow caller hint and allows disjoint match"
+              (let ((gm (rg (hc/hal-set-dev-msix g 10 0 8192 12288))))
+                (and (refused (hc/hal-install gm (hc/make-installreq 0 1 1 40 3 40 3 0 4096 3 0 0 0 0 0 0 0 0 0 0)) "ERR_RIGHTS" gm)
+                     (refused (hc/hal-install gm (hc/make-installreq 0 1 1 40 3 40 3 0 4096 3 0 12288 16384 0 0 0 0 0 0 0)) "ERR_RIGHTS" gm)
+                     (refused (hc/hal-install gm (mreq 1 1 40 3 4096 8192)) "ERR_RIGHTS" gm)
+                     (inst-ok gm (mreq 1 1 40 3 0 4096) 100))))
+          (ck "r242: hal-set-dev-msix/revoke/bump-epoch refuse unregistered id 0 without inserting phantom records"
+              (let ((r0 (hc/hal-set-dev-msix g 0 0 0 4096))
+                    (rs (hc/hal-revoke-slot g 0))
+                    (rse (hc/hal-bump-slot-epoch g 0))
+                    (rde (hc/hal-bump-dev-epoch g 0)))
+                (and (refused r0 "ERR_ARG" g) (fx= (hc/haldev-msix-win (hc/hal-dev (hc/halres-reg r0) 0)) -1)
+                     (refused rs "ERR_ARG" g)
+                     (refused rse "ERR_ARG" g) (fx= (hc/devcaprecord-slot-epoch (hc/hal-slot (hc/halres-reg rse) 0)) 0)
+                     (refused rde "ERR_ARG" g) (fx= (hc/haldev-dev-epoch (hc/hal-dev (hc/halres-reg rde) 0)) 0))))
+          (ck "opus M2: ACT-BIND-VECTOR records delivery mode d (1=MSI, 0=INTx)"
+              (let* ((bm (hc/hal-install g (vreq 3 1 0)))
+                     (am (car (hc/halres-acts bm)))
+                     (gt (rg (hc/hal-add-slot g (slot 18 2 0 0 0 40 3 10 1 8 0 0 2 0 0))))
+                     (bi (hc/hal-install gt (hc/make-installreq 1 18 1 40 3 40 3 0 1 0 0 0 0 0 0 0 0 0 0 0)))
+                     (ai (car (hc/halres-acts bi))))
+                (and (hc/halres-ok bm) (fx= (hc/halact-kind am) (hc/ACT-BIND-VECTOR)) (fx= (hc/halact-d am) 1)
+                     (hc/halres-ok bi) (fx= (hc/halact-kind ai) (hc/ACT-BIND-VECTOR)) (fx= (hc/halact-d ai) 0)))))))
+
+;; V4c (neon H1, codex H3): every non-kernel slot lies in the group its holder drives, kernel NIC DMA authority
+;; is never delegated, and fencing a driver's group leaves none of its authority installed.
+(def- test-v4c () -> (list (pair str bool))
+  (let* ((g (fixture)) (det (rg (hc/hal-add-device g 70 1 700)))
+         (n (inst (inst g (nreq 1073741824 8192) 200) (areq 46 5 65536) 200))
+         (m (inst n (mreq 1 1 40 3 0 4096) 100))
+         (re (cycle m 200 6)))
+    (list (ck "cross-group derive refused" (refused (hc/hal-add-slot g (slot 13 0 1 1 1 46 5 10 1 1 14 4096 0 0 0)) "ERR_PRINCIPAL" g))
+          (ck "cross-group mint refused" (refused (hc/hal-add-slot g (slot 12 0 0 0 0 46 5 10 1 3 14 8192 0 0 0)) "ERR_PRINCIPAL" g))
+          (ck "detached group mint refused" (refused (hc/hal-add-slot det (slot 12 0 0 0 0 40 3 70 1 3 14 8192 0 0 0)) "ERR_PRINCIPAL" det))
+          (ck "stale holder gen refused" (refused (hc/hal-add-slot g (slot 12 0 0 0 0 40 2 10 1 3 14 8192 0 0 0)) "ERR_STALE" g))
+          (ck "kernel holder gen fixed" (refused (hc/hal-add-slot g (slot 12 3 0 0 0 1 2 20 14 7 12 0 0 1073741824 1074012160)) "ERR_STALE" g))
+          (ck "kernel NIC authority not derivable to the driver"
+              (refused (hc/hal-add-slot g (slot 99 3 9 1 1 46 5 20 14 7 12 0 0 1073741824 1074012160)) "ERR_RIGHTS" g))
+          (ck "kernel NIC authority not derivable to the kernel"
+              (refused (hc/hal-add-slot g (slot 99 3 9 1 1 1 1 20 14 3 12 0 0 1073741824 1074008064)) "ERR_RIGHTS" g))
+          (ck "own-group mint ok" (hc/halres-ok (hc/hal-add-slot g (slot 12 0 0 0 0 40 3 11 1 3 14 8192 0 0 0))))
+          (ck "fence of the NIC group sweeps all of dom 46" (and (fx= (hc/hal-installed-count m) 3) (fx= (hc/hal-installed-count re) 1)
+                                                                 (fx= (hc/devinstalled-target-dom (car (hc/halreg-installed re))) 40)))
+          (ck "respawned driver generation" (fx= (hc/hal-dom-gen re 46) 6)))))
+
+;; Sweeps on revocation and epoch bumps, retirement tickets and the descendant rule.
+(def- test-sweeps () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (full (chain g (list (lambda (x) (hc/hal-install x (mreq 1 1 40 3 0 4096))) (lambda (x) (hc/hal-install-finish x 100 nil 1 0))
+                              (lambda (x) (hc/hal-install x (mreq 2 1 40 3 0 4096))) (lambda (x) (hc/hal-install-finish x 100 nil 2 0))
+                              (lambda (x) (hc/hal-install x (vreq 3 1 0))) (lambda (x) (hc/hal-install-finish x 100 t 3 0))
+                              (lambda (x) (hc/hal-install x (dreq 4 1 268435456 4096 0))) (lambda (x) (hc/hal-install-finish x 100 nil 4 0)))))
+         (rv (hc/hal-revoke-slot full 1))
+         (bump (hc/hal-bump-slot-epoch full 1))
+         (dev (hc/hal-bump-dev-epoch full 10)) (dtk (act-a dev (hc/ACT-IOTLB-INVALIDATE))))
+    (list (ck "fixture installs" (fx= (hc/hal-installed-count full) 4))
+          (ck "revoke ancestor sweeps child" (and (hc/halres-ok rv) (fx= (hc/hal-installed-count (rg rv)) 2)
+                                                  (equal (kinds rv) (list (hc/ACT-UNMAP-MMIO) (hc/ACT-UNMAP-MMIO)))))
+          (ck "revoked child inactive" (not (hc/devcaprecord-active (hc/hal-slot (rg rv) 2))))
+          (ck "revoked install" (refused (hc/hal-install (rg rv) (mreq 1 1 40 3 0 4096)) "ERR_REVOKED" (rg rv)))
+          (ck "revoked child install" (refused (hc/hal-install (rg rv) (mreq 2 1 40 3 0 4096)) "ERR_REVOKED" (rg rv)))
+          (ck "bump sweeps subtree" (fx= (hc/hal-installed-count (rg bump)) 2))
+          (ck "bump old epoch stale" (refused (hc/hal-install (rg bump) (mreq 1 1 40 3 0 4096)) "ERR_STALE" (rg bump)))
+          (ck "bump new epoch ok" (hc/halres-ok (hc/hal-install (rg bump) (mreq 1 2 40 3 0 4096))))
+          (ck "bump child chain dead" (refused (hc/hal-install (rg bump) (mreq 2 1 40 3 0 4096)) "ERR_RIGHTS" (rg bump)))
+          (ck "dev bump sweeps all" (and (fx= (hc/hal-installed-count (rg dev)) 0)
+                                         (equal (kinds dev) (list (hc/ACT-UNMAP-MMIO) (hc/ACT-UNMAP-MMIO) (hc/ACT-UNBIND-VECTOR)
+                                                                  (hc/ACT-UNMAP-IOVA) (hc/ACT-WAIT-HANDLERS) (hc/ACT-IOTLB-INVALIDATE)))))
+          (ck "unbind names the physical vector" (fx= (act-c dev (hc/ACT-UNBIND-VECTOR)) 1))
+          (ck "dev bump stale" (refused (hc/hal-install (rg dev) (mreq 1 1 40 3 0 4096)) "ERR_STALE" (rg dev)))
+          (ck "dev bump iova retiring" (and (fx= (length (hc/halreg-retiring (rg dev))) 1)
+                                            (fx= (hc/halretire-ticket (car (hc/halreg-retiring (rg dev)))) dtk) (fx> dtk 0)))
+          (ck "revoke unknown" (refused (hc/hal-revoke-slot g 99) "ERR_ARG" g))
+          (ck "iova release after barrier" (let ((b (hc/hal-iommu-barrier-done (rg dev) 100 dtk t)))
+                                             (and (equal (kinds b) (list (hc/ACT-RELEASE-FRAMES))) (null (hc/halreg-retiring (rg b))))))
+          (ck "iova lost without barrier" (let ((b (hc/hal-iommu-barrier-done (rg dev) 100 dtk nil)))
+                                            (and (equal (kinds b) (list (hc/ACT-LOST))) (null (hc/halreg-retiring (rg b)))
+                                                 (fx= (length (hc/halreg-lost (rg b))) 1))))
+          (ck "barrier other group" (refused (hc/hal-iommu-barrier-done (rg dev) 200 dtk t) "ERR_ARG" (rg dev)))
+          (ck "barrier unknown ticket" (refused (hc/hal-iommu-barrier-done (rg dev) 100 (fx+ dtk 9) t) "ERR_ARG" (rg dev)))
+          (ck "dev epoch bump unknown" (refused (hc/hal-bump-dev-epoch g 99) "ERR_ARG" g)))))
+
+;; Retirement bound to invalidation tickets (codex H1): a completion releases only what its ticket covers,
+;; retiring IOVA ranges stay reserved until their barrier, and teardown-held frames wait for the teardown.
+(def- test-tickets () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (a (inst g (dreq 4 1 268435456 4096 0) 100))
+         (b1 (hc/hal-bump-slot-epoch a 4)) (t1 (act-a b1 (hc/ACT-IOTLB-INVALIDATE)))
+         (b (inst (rg b1) (hc/make-installreq 2 4 2 40 3 40 3 268439552 4096 3 0 0 0 0 40 40 0 63 0 0) 100))
+         (rv (hc/hal-revoke-slot b 4)) (t2 (act-a rv (hc/ACT-IOTLB-INVALIDATE)))
+         (c1 (hc/hal-iommu-barrier-done (rg rv) 100 t1 t))
+         (c2 (hc/hal-iommu-barrier-done (rg rv) 100 t2 t))
+         (reuse (hc/make-installreq 2 4 2 40 3 40 3 268435456 4096 3 0 0 0 0 40 40 0 63 0 0))
+         (q (rg (hc/hal-enter-quarantine a 100 5 (hc/CAUSE-DEVICE-FATAL))))
+         (sw (fence-all q 100 5)) (t3 (act-a (hc/hal-teardown-irq-cleared (rg (hc/hal-teardown-fence q 100 5)) 100 5) (hc/ACT-IOTLB-INVALIDATE)))
+         (early (hc/hal-iommu-barrier-done sw 100 t3 t)))
+    (list (ck "two tickets" (and (fx> t1 0) (fx> t2 t1)))
+          (ck "first completion releases only the first" (and (equal (kinds c1) (list (hc/ACT-RELEASE-FRAMES)))
+                                                              (fx= (hc/halact-b (car (hc/halres-acts c1))) 1)
+                                                              (fx= (length (hc/halreg-retiring (rg c1))) 1)))
+          (ck "later completion covers both" (fx= (length (hc/halres-acts c2)) 2))
+          (ck "ticket done twice refused" (refused (hc/hal-iommu-barrier-done (rg c1) 100 t1 t) "ERR_ARG" (rg c1)))
+          (ck "retiring IOVA reserved" (refused (hc/hal-install (rg b1) reuse) "ERR_ARG" (rg b1)))
+          (ck "IOVA free after its barrier" (hc/halres-ok (hc/hal-install (rg (hc/hal-iommu-barrier-done (rg b1) 100 t1 t)) reuse)))
+          (ck "lost IOVA stays reserved" (let ((l (rg (hc/hal-iommu-barrier-done (rg b1) 100 t1 nil))))
+                                           (refused (hc/hal-install l reuse) "ERR_ARG" l)))
+          (ck "teardown records held" (hc/halretire-held (car (hc/halreg-retiring sw))))
+          (ck "barrier during teardown releases nothing" (and (hc/halres-ok early) (null (hc/halres-acts early))))
+          (ck "then failed reset loses them" (let ((d (hc/hal-teardown-complete (rg early) 100 5 nil t)))
+                                               (and (fx= (gst (rg d) 100) 5) (equal (kinds d) (list (hc/ACT-LOST))))))
+          (ck "then good completion releases" (equal (kinds (hc/hal-teardown-complete (rg early) 100 5 t t))
+                                                     (list (hc/ACT-RELEASE-FRAMES) (hc/ACT-FENCED-ACK))))
+          (ck "revoke during QUARANTINING held until teardown and lost on DEAD"
+              (let* ((qr (hc/hal-revoke-slot q 4)) (tkq (act-a qr (hc/ACT-IOTLB-INVALIDATE)))
+                     (qb (hc/hal-iommu-barrier-done (rg qr) 100 tkq t))
+                     (qf (fence-all (rg qb) 100 5))
+                     (qd (hc/hal-teardown-complete qf 100 5 nil nil))
+                     (qg (hc/hal-teardown-complete qf 100 5 t t)))
+                (and (hc/halres-ok qb) (null (hc/halres-acts qb))
+                     (fx= (gst (rg qd) 100) (hc/GS-DEAD)) (equal (kinds qd) (list (hc/ACT-LOST)))
+                     (fx= (gst (rg qg) 100) (hc/GS-FENCED))
+                     (equal (kinds qg) (list (hc/ACT-RELEASE-FRAMES) (hc/ACT-FENCED-ACK))))))
+          (ck "dev epoch bump during QUARANTINING held until teardown"
+              (let* ((qb (hc/hal-bump-dev-epoch q 10)) (tkq (act-a qb (hc/ACT-IOTLB-INVALIDATE)))
+                     (bb (hc/hal-iommu-barrier-done (rg qb) 100 tkq t))
+                     (qd (hc/hal-teardown-complete (fence-all (rg bb) 100 5) 100 5 nil nil)))
+                (and (hc/halres-ok bb) (null (hc/halres-acts bb)) (equal (kinds qd) (list (hc/ACT-LOST))))))
+          (ck "pre-latch unbarriered record held at latch"
+              (let* ((pre-q (rg (hc/hal-enter-quarantine (rg b1) 100 5 (hc/CAUSE-DEVICE-FATAL))))
+                     (bb (hc/hal-iommu-barrier-done pre-q 100 t1 t))
+                     (qd (hc/hal-teardown-complete (fence-all (rg bb) 100 5) 100 5 nil nil)))
+                (and (hc/halres-ok bb) (null (hc/halres-acts bb)) (equal (kinds qd) (list (hc/ACT-LOST)))))))))
+
+;; Physical vectors (neon H2, codex H5): one live binding per device vector across parent and child slots, a
+;; fresh physical vector for every bind, retirement until reset, and a finite budget across respawns.
+(def- test-vectors () -> (list (pair str bool))
+  (let* ((g (rg (hc/hal-add-slot (fixture) (slot 8 2 3 1 1 40 3 10 1 8 30 0 1 0 0))))
+         (b0 (hc/hal-install g (vreq 3 1 0))) (p0 (act-c b0 (hc/ACT-BIND-VECTOR)))
+         (v0 (inst g (vreq 3 1 0) 100))
+         (r8 (rg (hc/hal-revoke-slot (inst (rg (hc/hal-bump-slot-epoch v0 3)) (vreq 3 2 1) 100) 3)))
+         (re (cycle v0 100 4))
+         (s12 (rg (hc/hal-add-slot re (hc/make-devcaprecord 12 2 0 0 0 7 40 4 10 2 1 1 8 30 0 0 0 2 0 0 0 t))))
+         (b12 (hc/hal-install s12 (vreq-at 12 1 0 4))) (p12 (act-c b12 (hc/ACT-BIND-VECTOR))))
+    (list (ck "parent and child cannot bind one vector" (refused (hc/hal-install v0 (vreq 8 1 0)) "ERR_STATE" v0))
+          (ck "child first blocks parent" (let ((c (inst g (vreq 8 1 0) 100))) (refused (hc/hal-install c (vreq 3 1 0)) "ERR_STATE" c)))
+          (ck "first physical vector" (fx= p0 1))
+          (ck "retired after revocation" (fx= (length (hc/halreg-retired-vectors r8)) 2))
+          (ck "respawn rebinds with a fresh vector" (and (hc/halres-ok b12) (fx> p12 0) (not (fx= p12 p0))))
+          (ck "retired vector never reassigned" (not (member p0 (phys-of (hc/halreg-vbinds (rg b12)) nil))))
+          (ck "budget exhausts" (equal (hc/halres-code (exhaust g 3 1 0)) "ERR_LIMIT"))
+          (ck "budget size" (fx= (exhaust-count g 3 1 0) (hc/VEC-POOL)))
+          (ck "respawn refused once vector budget is spent"
+              (let* ((ex (rg (exhaust g 3 1 0)))
+                     (q (rg (hc/hal-enter-quarantine ex 100 5 (hc/CAUSE-DEVICE-FATAL))))
+                     (f (rg (hc/hal-teardown-complete (fence-all q 100 5) 100 5 t t)))
+                     (q3 (rg (hc/hal-enter-quarantine ex 300 2 (hc/CAUSE-DEVICE-FATAL))))
+                     (f3 (rg (hc/hal-teardown-complete (fence-all q3 300 2) 300 2 t t))))
+                (and (refused (hc/hal-respawn f 100 4) "ERR_LIMIT" f)
+                     (fx= (gst f 100) (hc/GS-FENCED))
+                     (hc/halres-ok (hc/hal-respawn f3 300 1))))))))
+
+;; Physical vectors of bindings vs.
+(def- phys-of ((vs (list (vec i64))) (acc (list i64))) -> (list i64)
+  (if (null vs) acc (phys-of (cdr vs) (cons (at (car vs) 2) acc))))
+
+;; Bind vector 0 of slot sid at epoch ep, then bump the slot epoch (retiring it), until a bind refuses: the refusal.
+(def- exhaust ((g hc/HalReg) (sid i64) (ep i64) (n i64)) -> hc/HalRes
+  (let ((r (hc/hal-install g (vreq sid ep 0))))
+    (if (or (not (hc/halres-ok r)) (fx> n 64)) r
+      (exhaust (rg (hc/hal-bump-slot-epoch (must (hc/hal-install-finish (rg r) 100 t sid 0)) sid)) sid (fx+ ep 1) (fx+ n 1)))))
+
+;; Number of successful binds before exhaust refuses.
+(def- exhaust-count ((g hc/HalReg) (sid i64) (ep i64) (n i64)) -> i64
+  (let ((r (hc/hal-install g (vreq sid ep 0))))
+    (if (or (not (hc/halres-ok r)) (fx> n 64)) n
+      (exhaust-count (rg (hc/hal-bump-slot-epoch (must (hc/hal-install-finish (rg r) 100 t sid 0)) sid)) sid (fx+ ep 1) (fx+ n 1)))))
+
+;; Kernel NIC ring: IOVA mapping and CPU alias under slot 9, the alias rules (neon M1, codex H2), both
+;; retirement orders, stale acks and the teardown.
+(def- test-nic-alias () -> (list (pair str bool))
+  (let* ((g (fixture))
+         (ring (inst g (nreq 1073741824 8192) 200))
+         (n (inst ring (areq 46 5 65536) 200))
+         (rv (hc/hal-revoke-slot n 9)) (tk (act-a rv (hc/ACT-IOTLB-INVALIDATE)))
+         (a1 (hc/hal-alias-shootdown-done (rg rv) 9 1 46 5 65536))
+         (a1b (hc/hal-iommu-barrier-done (rg a1) 200 tk t))
+         (b2 (hc/hal-iommu-barrier-done (rg rv) 200 tk t))
+         (b2a (hc/hal-alias-shootdown-done (rg b2) 9 1 46 5 65536))
+         (lost (hc/hal-iommu-barrier-done (rg rv) 200 tk nil))
+         (q (rg (hc/hal-enter-quarantine n 200 3 (hc/CAUSE-RING-INVARIANT))))
+         (tf (hc/hal-teardown-irq-cleared (rg (hc/hal-teardown-fence q 200 3)) 200 3))
+         (tc (hc/hal-teardown-complete (rg tf) 200 3 t t))
+         (k (lambda (s) (rg (hc/hal-add-slot g s)))))
+    (list (ck "ring and alias installed" (fx= (hc/hal-installed-count n) 2))
+          (ck "alias without its ring refused" (refused (hc/hal-install g (areq 46 5 65536)) "ERR_STATE" g))
+          (ck "alias of lent packet buffer refused"
+              (let ((pkt (inst g (hc/make-installreq 2 9 1 1 1 1 1 1073741824 4096 3 0 0 0 2 1 1 0 63 0 0) 200)))
+                (refused (hc/hal-install pkt (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073741824))
+                         "ERR_STATE" pkt)))
+          (ck "alias of lent packet buffer alongside ring refused"
+              (let ((pkt (inst ring (hc/make-installreq 2 9 1 1 1 1 1 1073750016 4096 3 0 0 0 2 1 1 0 63 0 0) 200)))
+                (refused (hc/hal-install pkt (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073750016))
+                         "ERR_STATE" pkt)))
+          (ck "alias of another length refused" (refused (hc/hal-install ring (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073741824))
+                                                         "ERR_STATE" ring))
+          (ck "alias on an NVMe kernel slot refused"
+              (let ((x (funcall k (hc/make-devcaprecord 15 3 0 0 0 7 1 1 10 1 1 1 7 14 0 0 0 0 268435456 335544320 0 t))))
+                (refused (hc/hal-install x (hc/make-installreq 3 15 1 1 1 40 3 65536 8192 3 0 0 0 0 0 0 0 0 0 268435456)) "ERR_RIGHTS" x)))
+          (ck "alias on a leased NIC kernel slot refused"
+              (let ((x (funcall k (hc/make-devcaprecord 15 3 0 0 0 7 1 1 20 1 1 14 7 12 0 0 0 0 1073741824 1074012160 5000 t))))
+                (refused (hc/hal-install x (hc/make-installreq 3 15 1 1 1 46 5 65536 8192 3 0 0 0 0 0 0 0 0 0 1073741824)) "ERR_RIGHTS" x)))
+          (ck "alias on a MAP-less NIC kernel slot refused"
+              (let ((x (funcall k (hc/make-devcaprecord 15 3 0 0 0 7 1 1 20 1 1 14 3 12 0 0 0 0 1073741824 1074012160 0 t))))
+                (refused (hc/hal-install x (hc/make-installreq 3 15 1 1 1 46 5 65536 8192 3 0 0 0 0 0 0 0 0 0 1073741824)) "ERR_RIGHTS" x)))
+          (ck "alias overlap refused" (refused (hc/hal-install n (areq 46 5 69632)) "ERR_ARG" n))
+          (ck "alias duplicate refused" (refused (hc/hal-install n (areq 46 5 65536)) "ERR_ARG" n))
+          (ck "alias adjacent ok" (hc/halres-ok (hc/hal-install n (areq 46 5 73728))))
+          (ck "alias target" (let ((e (car (cdr (hc/halreg-installed n)))))
+                               (and (fx= (hc/devinstalled-kind e) 3) (fx= (hc/devinstalled-target-dom e) 46) (fx= (hc/devinstalled-target-gen e) 5))))
+          (ck "alias stale target gen" (refused (hc/hal-install ring (areq 46 4 65536)) "ERR_STALE" ring))
+          (ck "alias wrong target" (refused (hc/hal-install ring (areq 40 3 65536)) "ERR_PRINCIPAL" ring))
+          (ck "alias from driver" (refused (hc/hal-install ring (hc/installreq-with-caller-dom (areq 46 5 65536) 46)) "ERR_PRINCIPAL" ring))
+          (ck "alias unaligned" (refused (hc/hal-install ring (areq 46 5 100)) "ERR_RIGHTS" ring))
+          (ck "alias on driver slot" (refused (hc/hal-install g (hc/make-installreq 3 4 1 40 3 40 3 65536 8192 3 0 0 0 0 0 0 0 0 0 0))
+                                              "ERR_RIGHTS" g))
+          (ck "revoke acts" (equal (kinds rv) (list (hc/ACT-UNMAP-IOVA) (hc/ACT-UNMAP-ALIAS) (hc/ACT-IOTLB-INVALIDATE))))
+          (ck "revoke retiring" (let ((r (car (hc/halreg-retiring (rg rv)))))
+                                  (and (fx= (length (hc/halretire-iovas r)) 1) (fx= (length (hc/halretire-aliases r)) 1))))
+          (ck "alias first no release" (and (hc/halres-ok a1) (null (hc/halres-acts a1))))
+          (ck "then barrier releases" (and (equal (kinds a1b) (list (hc/ACT-RELEASE-FRAMES))) (null (hc/halreg-retiring (rg a1b)))))
+          (ck "barrier first no release" (and (hc/halres-ok b2) (null (hc/halres-acts b2))))
+          (ck "then alias releases" (and (equal (kinds b2a) (list (hc/ACT-RELEASE-FRAMES))) (null (hc/halreg-retiring (rg b2a)))))
+          (ck "stale alias ack" (refused (hc/hal-alias-shootdown-done (rg rv) 9 1 46 4 65536) "ERR_STALE" (rg rv)))
+          (ck "unknown alias ack" (refused (hc/hal-alias-shootdown-done (rg rv) 9 1 46 5 0) "ERR_ARG" (rg rv)))
+          (ck "wrong epoch ack" (refused (hc/hal-alias-shootdown-done (rg rv) 9 2 46 5 65536) "ERR_ARG" (rg rv)))
+          (ck "double ack" (refused (hc/hal-alias-shootdown-done (rg a1) 9 1 46 5 65536) "ERR_ARG" (rg a1)))
+          (ck "unqualified barrier lost" (and (equal (kinds lost) (list (hc/ACT-LOST))) (null (hc/halreg-retiring (rg lost)))))
+          (ck "lost then ack refused" (refused (hc/hal-alias-shootdown-done (rg lost) 9 1 46 5 65536) "ERR_ARG" (rg lost)))
+          (ck "teardown sweeps nic" (and (hc/halres-ok tf) (member (hc/ACT-UNMAP-ALIAS) (kinds tf)) (fx= (hc/hal-installed-count (rg tf)) 0)))
+          (ck "fenced waits alias" (and (fx= (gst (rg tc) 200) 4) (not (member (hc/ACT-RELEASE-FRAMES) (kinds tc)))
+                                        (fx= (length (hc/halreg-retiring (rg tc))) 1)))
+          (ck "fenced then alias releases" (equal (kinds (hc/hal-alias-shootdown-done (rg tc) 9 1 46 5 65536)) (list (hc/ACT-RELEASE-FRAMES))))
+          (ck "dead keeps pinned" (let ((d (hc/hal-teardown-complete (rg tf) 200 3 nil t)))
+                                    (and (fx= (gst (rg d) 200) 5) (equal (kinds d) (list (hc/ACT-LOST))))))
+          (ck "respawn fresh epochs" (let* ((r (rg (hc/hal-respawn (rg tc) 200 6))) (u (must (hc/hal-respawn-done r 200 2 t))))
+                                       (and (fx= (hc/haldev-dev-epoch (hc/hal-dev u 20)) 2)
+                                            (refused (hc/hal-install u (nreq 1073741824 8192)) "ERR_REVOKED" u))))
+          (ck "retiring CPU alias VA reserved until shootdown"
+              (let* ((b (rg (hc/hal-bump-slot-epoch n 9)))
+                     (r2 (inst b (hc/make-installreq 2 9 2 1 1 1 1 1073750016 8192 3 0 0 0 0 1 1 0 63 0 0) 200))
+                     (a2 (hc/make-installreq 3 9 2 1 1 46 5 65536 8192 3 0 0 0 0 0 0 0 0 0 1073750016))
+                     (sd (rg (hc/hal-alias-shootdown-done r2 9 1 46 5 65536))))
+                (and (refused (hc/hal-install r2 a2) "ERR_ARG" r2)
+                     (hc/halres-ok (hc/hal-install sd a2)))))
+          (ck "lost CPU alias VA stays reserved after an unqualified barrier"
+              (let* ((br (hc/hal-bump-slot-epoch n 9))
+                     (l (rg (hc/hal-iommu-barrier-done (rg br) 200 (act-a br (hc/ACT-IOTLB-INVALIDATE)) nil)))
+                     (r2 (inst l (hc/make-installreq 2 9 2 1 1 1 1 1073750016 8192 3 0 0 0 0 1 1 0 63 0 0) 200)))
+                (and (refused (hc/hal-install r2 (hc/make-installreq 3 9 2 1 1 46 5 65536 8192 3 0 0 0 0 0 0 0 0 0 1073750016)) "ERR_ARG" r2)
+                     (hc/halres-ok (hc/hal-install r2 (hc/make-installreq 3 9 2 1 1 46 5 73728 8192 3 0 0 0 0 0 0 0 0 0 1073750016)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Interface records and the transducer driver
+;; ---------------------------------------------------------------------------
+
+;; Start state of a read of len bytes at off.
+(def- rd-begin ((off i64) (n i64)) -> ht/DrvState (ht/make-drvstate 1 (vec off n) ""))
+
+;; Start state with no arguments.
+(def- nil-begin () -> ht/DrvState (ht/drv-idle-state))
+
+;; Start state with one argument.
+(def- one-begin ((x i64)) -> ht/DrvState (ht/make-drvstate 1 (vec x) ""))
+
+;; Start state with two arguments.
+(def- two-begin ((x i64) (y i64)) -> ht/DrvState (ht/make-drvstate 1 (vec x y) ""))
+
+;; Start state with three arguments.
+(def- three-begin ((x i64) (y i64) (z i64)) -> ht/DrvState (ht/make-drvstate 1 (vec x y z) ""))
+
+;; A tiny register-read transducer: on start read status at win 0 offset 0x10, on its result finish DevOk with
+;; the value, on a fault finish DevErrClean ERR_DEV_FAULT (nothing was issued).
+(def- demo-step ((s ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (match ev
+    ((ht/EvStart) (ht/drv-continue (ht/drvstate-with-phase s 2) (list (ht/MmioRd 0 16 4 1) (ht/WaitEvent (ht/WAIT-POLL) 1000))))
+    ((ht/EvRead _ lo _) (ht/drv-finish s (ht/DevOk (ht/DvInt lo) 0)))
+    ((ht/EvFault c) (ht/drv-finish s (ht/DevErrClean "ERR_DEV_FAULT" c)))
+    (_ (ht/drv-continue s nil))))
+
+;; A buggy transducer issuing an unaligned read.
+(def- bad-op-step ((s ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (ht/drv-continue s (list (ht/MmioRd 0 3 4 1))))
+
+;; A buggy transducer finishing with a non-registry token.
+(def- bad-out-step ((s ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (ht/drv-finish s (ht/DevErrClean "ERR_NOT_A_CODE" 0)))
+
+;; The demo NOR chip.
+(def- nor () -> ht/FlashChip
+  (ht/make-flashchip 1 15681559 8388608 4096 1 256 3 nil 7 0 5000 "0123456789abcdef" t nil-begin rd-begin demo-step))
+
+;; Wiring checks for every record type and the checked driver.
+(def- test-wiring () -> (list (pair str bool))
+  (let* ((rr (hc/hal-reserve (fixture) 300)) (tk (act-a rr (hc/ACT-RESERVED))) (g (rg rr)) (c (nor))
+         (clk (ht/make-clocksource 2 62500000 64 2 t nil 0 50 nil-begin demo-step))
+         (rtc (ht/make-clocksource 6 32768 32 1000 nil t 1 100 nil-begin demo-step))
+         (wdt (ht/make-watchdogops 1 1000 600000 t one-begin nil-begin nil-begin demo-step))
+         (plat (ht/make-platformops 2 1 1 1 65536 -1 -1 t 4 one-begin one-begin two-begin demo-step))
+         (plat-b (ht/make-platformopsbound plat three-begin))
+         (x86 (ht/make-platformops 1 14 4 0 0 5 5 t 8 one-begin one-begin two-begin demo-step))
+         (sen (ht/make-sensorops 9 1 1 3 two-begin one-begin one-begin one-begin nil-begin demo-step))
+         (wf (hc/hal-wire-flash g 30 c)) (st (rd-begin 0 4096))
+         (s1 (hc/hal-drive g 30 tk demo-step st (ht/EvStart)))
+         (s2 (hc/hal-drive g 30 tk demo-step (ht/drvstep-state s1) (ht/EvRead 1 165 0)))
+         (gq (rg (hc/hal-enter-quarantine g 300 2 (hc/CAUSE-DEVICE-FATAL))))
+         (s3 (hc/hal-drive gq 30 tk demo-step st (ht/EvStart))))
+    (list (ck "flash ok" (and (hc/hal-flash-ok-p c) (hc/halres-ok wf) (res/some-p (hc/hal-flash-of (rg wf) 30))))
+          (ck "flash twice" (refused (hc/hal-wire-flash (rg wf) 30 c) "ERR_STATE" (rg wf)))
+          (ck "flash wrong class" (refused (hc/hal-wire-flash g 31 c) "ERR_KIND" g))
+          (ck "flash unknown dev" (refused (hc/hal-wire-flash g 99 c) "ERR_ARG" g))
+          (ck "r242b: flash dev 0 is ERR_ARG" (refused (hc/hal-wire-flash g 0 c) "ERR_ARG" g))
+          (ck "r242b: clock dev 0 is ERR_ARG" (refused (hc/hal-wire-clock g 0 clk) "ERR_ARG" g))
+          (ck "r242b: wdt dev 0 is ERR_ARG" (refused (hc/hal-wire-watchdog g 0 wdt) "ERR_ARG" g))
+          (ck "r242b: plat dev 0 is ERR_ARG" (refused (hc/hal-wire-platform g 0 plat) "ERR_ARG" g))
+          (ck "r242b: sensor dev 0 is ERR_ARG" (refused (hc/hal-wire-sensor g 0 sen) "ERR_ARG" g))
+          (ck "r242b: drive dev 99 ends tag 3"
+              (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive g 99 tk demo-step st (ht/EvStart)))) 3))
+          (ck "r242b: drive dev 0 ends tag 3"
+              (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive g 0 tk demo-step st (ht/EvStart)))) 3))
+          (ck "flash writable" (refused (hc/hal-wire-flash g 30 (ht/flashchip-with-read-only c nil)) "ERR_RO" g))
+          (ck "flash 32MiB 3-byte" (not (hc/hal-flash-ok-p (ht/flashchip-with-density c 33554432))))
+          (ck "flash 32MiB 4-byte ops" (hc/hal-flash-ok-p (ht/flashchip-with-has-4b-ops (ht/flashchip-with-addr-bytes (ht/flashchip-with-density c 33554432) 4) t)))
+          (ck "flash 4-byte no ops" (not (hc/hal-flash-ok-p (ht/flashchip-with-addr-bytes (ht/flashchip-with-density c 33554432) 4))))
+          (ck "flash short uid" (not (hc/hal-flash-ok-p (ht/flashchip-with-unique-id c "abc"))))
+          (ck "flash nor ecc" (not (hc/hal-flash-ok-p (ht/flashchip-with-ecc c 1))))
+          (ck "flash nand" (hc/hal-flash-ok-p (ht/make-flashchip 2 15729 134217728 131072 2048 2048 3 nil 0 1 5000 "0123456789abcdef" t nil-begin rd-begin demo-step)))
+          (ck "flash nand unit" (not (hc/hal-flash-ok-p (ht/make-flashchip 2 15729 134217728 131072 1 2048 3 nil 0 1 5000 "0123456789abcdef" t nil-begin rd-begin demo-step))))
+          (ck "clock ok" (and (hc/hal-clock-ok-p clk) (hc/halres-ok (hc/hal-wire-clock g 31 clk))))
+          (ck "rtc ok" (hc/hal-clock-ok-p rtc))
+          (ck "rtc trusted refused" (not (hc/hal-clock-ok-p (ht/clocksource-with-quality-cap rtc 2))))
+          (ck "mono with quality" (not (hc/hal-clock-ok-p (ht/clocksource-with-quality-cap clk 1))))
+          (ck "clock drift 1000" (not (hc/hal-clock-ok-p (ht/clocksource-with-max-drift-ppm clk 1000))))
+          (ck "clock wrong class" (refused (hc/hal-wire-clock g 30 clk) "ERR_KIND" g))
+          (ck "wdt ok" (and (hc/hal-watchdog-ok-p wdt) (hc/halres-ok (hc/hal-wire-watchdog g 32 wdt))))
+          (ck "wdt range" (not (hc/hal-watchdog-ok-p (ht/watchdogops-with-max-timeout-ms wdt 700000))))
+          (ck "wdt inverted" (not (hc/hal-watchdog-ok-p (ht/watchdogops-with-min-timeout-ms wdt 600001))))
+          (ck "plat arm ok" (and (hc/hal-platform-ok-p plat) (hc/halres-ok (hc/hal-wire-platform g 33 plat))))
+          (ck "plat x86 ok" (hc/hal-platform-ok-p x86))
+          (ck "plat x86 psci" (not (hc/hal-platform-ok-p (ht/platformops-with-reset-methods x86 1))))
+          (ck "plat arm cf9" (not (hc/hal-platform-ok-p (ht/platformops-with-reset-methods plat 4))))
+          (ck "plat psci 0.1" (not (hc/hal-platform-ok-p (ht/platformops-with-psci-version plat 1))))
+          (ck "plat no conduit" (not (hc/hal-platform-ok-p (ht/platformops-with-psci-conduit plat 0))))
+          (ck "plat pm1 no slp" (not (hc/hal-platform-ok-p (ht/platformops-with-slp-typa x86 -1))))
+          (ck "plat wasm reset" (not (hc/hal-platform-ok-p (ht/make-platformops 3 16 0 0 0 -1 -1 nil 1 one-begin one-begin two-begin demo-step))))
+          (ck "plat 13-arg cpu-on-begin and PlatformOpsBound 3-arg"
+              (and (ht/platformopsbound-p plat-b)
+                   (hc/hal-platform-ok-p (ht/platformopsbound-base plat-b))
+                   (fx= (len (ht/drvstate-words (funcall (ht/platformops-cpu-on-begin plat) 1 4096))) 2)
+                   (fx= (len (ht/drvstate-words (funcall (ht/platformopsbound-cpu-on-begin-bound plat-b) 1 4096 7))) 3)))
+          (ck "sensor ok" (and (hc/hal-sensor-ok-p sen) (hc/halres-ok (hc/hal-wire-sensor g 34 sen))))
+          (ck "sensor confined only speaker" (not (hc/hal-sensor-ok-p (ht/sensorops-with-flags sen 4))))
+          (ck "speaker confined" (hc/hal-sensor-ok-p (ht/sensorops-with-kind (ht/sensorops-with-flags sen 7) 2)))
+          (ck "sensor led 3" (not (hc/hal-sensor-ok-p (ht/sensorops-with-led-class sen 3))))
+          (ck "unwired none" (res/none-p (hc/hal-clock-of g 31)))
+          (ck "drive start" (and (not (ht/drvstep-done s1)) (fx= (length (ht/drvstep-ops s1)) 2)))
+          (ck "drive read" (and (ht/drvstep-done s2) (equal (hc/hal-outcome-payload (ht/drvstep-out s2)) (vec 0 "" 165 0))))
+          (ck "drive quarantined fault" (and (ht/drvstep-done s3) (equal (ht/dev-outcome-token (ht/drvstep-out s3)) "ERR_DEV_FAULT")
+                                             (fx= (ht/dev-outcome-diag (ht/drvstep-out s3)) 1)))
+          (ck "drive bad op" (let ((r (hc/hal-drive g 30 tk bad-op-step st (ht/EvStart))))
+                               (and (ht/drvstep-done r) (null (ht/drvstep-ops r)) (equal (ht/dev-outcome-token (ht/drvstep-out r)) "ERR_STATE"))))
+          (ck "drive bad outcome" (equal (ht/dev-outcome-token (ht/drvstep-out (hc/hal-drive g 30 tk bad-out-step st (ht/EvStart)))) "ERR_STATE"))
+          (ck "drive bad event" (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive g 30 tk demo-step st (ht/EvIrq 5000)))) 3))
+          (ck "drive unknown dev" (ht/drvstep-done (hc/hal-drive g 99 tk demo-step st (ht/EvStart))))
+          (ck "drive unreserved" (equal (hc/hal-outcome-payload (ht/drvstep-out (hc/hal-drive g 30 (fx+ tk 1) demo-step st (ht/EvStart))))
+                                        (vec 1 "ERR_STALE" nil 0)))
+          (ck "sentinel id 0 rejected across dev and slot ops"
+              (let ((d0 (hc/hal-drive g 0 tk demo-step st (ht/EvStart))))
+                (and (refused (hc/hal-set-dev-msix g 0 0 0 4096) "ERR_ARG" g)
+                     (refused (hc/hal-bump-dev-epoch g 0) "ERR_ARG" g)
+                     (refused (hc/hal-bump-slot-epoch g 0) "ERR_ARG" g)
+                     (refused (hc/hal-revoke-slot g 0) "ERR_ARG" g)
+                     (refused (hc/hal-wire-clock g 0 clk) "ERR_ARG" g)
+                     (ht/drvstep-done d0) (fx= (ht/dev-outcome-tag (ht/drvstep-out d0)) 3)
+                     (equal (ht/dev-outcome-token (ht/drvstep-out d0)) "ERR_STATE"))))
+          (ck "sensor led-set member" (fx= (ht/drvstate-phase (funcall (ht/sensorops-led-set-begin sen) 1)) 1))
+          (ck "drive outcomes valid" (and (both-valid (ht/drvstep-out s2)) (both-valid (ht/drvstep-out s3)))))))
+
+
+;; ---------------------------------------------------------------------------
+;; 6. Trap ABI through OsDriver (Section 4.2, codex M2)
+;; ---------------------------------------------------------------------------
+
+;; Trap of the fixture driver over a HalReg kernel state: dev_reset burns slot 1 (revocation) and latches
+;; quarantine on group 100 (a losing detector when it is already latched), then replies through hal-trap-reply
+;; with DevErrIndeterminate ERR_DEV_FAULT; dev_mmio_map replies with a malformed payload after the same burn.
+(def- hal-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (let* ((g (rg (hc/hal-revoke-slot kst 1))) (q (hc/hal-enter-quarantine g 100 9 (hc/CAUSE-DEVICE-FATAL))))
+    (cond ((equal op "dev_reset") (hc/hal-trap-reply q (ht/DevErrIndeterminate "ERR_DEV_FAULT" 0)))
+          ((equal op "dev_mmio_map") (vec (rg q) t (vec 9 "ERR_NOT_A_CODE")))
+          (t (sys/os-fail kst "ERR_NOSYS" op)))))
+
+;; A buggy trap that reports the same effects as a failed trap (ok = nil).
+(def- bad-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (let ((g (rg (hc/hal-enter-quarantine (rg (hc/hal-revoke-slot kst 1)) 100 9 (hc/CAUSE-DEVICE-FATAL)))))
+    (vec g nil (sys/os-err "ERR_DEV_FAULT" "lost"))))
+
+;; Effect drain of the fixture drivers.
+(def- no-drain ((kst any)) -> (vec any) (vec kst (vec)))
+
+;; True iff kernel state k has slot 1 burned and group 100 latched.
+(def- burned-latched ((k any)) -> bool
+  (and (not (hc/devcaprecord-active (hc/hal-slot k 1))) (fx= (gst k 100) (hc/GS-QUARANTINING))))
+
+;; The end-to-end fixture: burns and latches survive os-trap on a DevErrIndeterminate, a losing detector's
+;; cause survives too, a malformed payload keeps the state, and a failed trap would have lost them.
+(def- test-trap-abi () -> (list (pair str bool))
+  (let* ((g (fixture)) (p (sys/make-principal 7 "drv" 3))
+         (d (sys/make-osdriver "hal" 1 hal-trap no-drain)) (bad (sys/make-osdriver "bad" 1 bad-trap no-drain))
+         (r1 (od/os-dev-reset d g p 1))
+         (pre (rg (hc/hal-enter-quarantine g 100 5 (hc/CAUSE-IOMMU-FAULT))))
+         (r2 (od/os-dev-reset d pre p 1))
+         (r3 (od/os-dev-mmio-map d g p 1 0 4096 3))
+         (r4 (od/os-dev-reset bad g p 1)))
+    (list (ck "indeterminate keeps burn and latch" (burned-latched (at r1 0)))
+          (ck "indeterminate payload" (equal (at r1 1) (vec 3 "ERR_DEV_FAULT" nil 0)))
+          (ck "losing detector keeps its cause" (and (burned-latched (at r2 0))
+                                                     (fx= (hc/halgroup-owner (hc/hal-group (at r2 0) 100)) 5)
+                                                     (fx= (fxand (hc/halgroup-causes (hc/hal-group (at r2 0) 100)) 4) 4)))
+          (ck "malformed payload keeps state" (and (burned-latched (at r3 0)) (equal (at r3 1) (vec 3 "ERR_STATE" nil 0))))
+          (ck "failed trap loses the effects" (and (equal (at r4 0) g)
+                                                   (equal (at r4 1) (vec 1 "ERR_DEV_FAULT" nil 0))))
+          (ck "reply of an invalid outcome" (let ((x (hc/hal-trap-reply (hc/hal-revoke-slot g 1) (ht/DevErrClean "ERR_BOGUS" 0))))
+                                              (and (eq (at x 1) t) (equal (at x 2) (vec 3 "ERR_STATE" nil 0))
+                                                   (not (hc/devcaprecord-active (hc/hal-slot (at x 0) 1))))))
+          (ck "reply of a refusal keeps its registry" (let ((x (hc/hal-trap-reply (hc/hal-enter-quarantine pre 100 6 3) (ht/DevOk (ht/DvNone) 0))))
+                                                        (fx= (fxand (hc/halgroup-causes (hc/hal-group (at x 0) 100)) 8) 8))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Randomized operation fuzz
+;; ---------------------------------------------------------------------------
+
+;; Some reservation ticket of group grp (or a stale one) chosen by seed.
+(def- fuzz-ticket ((g hc/HalReg) (grp i64) (seed i64)) -> i64
+  (let ((ts (hc/halgroup-reservations (hc/hal-group g grp))))
+    (if (or (null ts) (fx= (fxmod seed 5) 0)) (fx+ 1 (fxmod seed 40)) (car ts))))
+
+;; Some IOTLB ticket of a retirement of group grp (or a random one) chosen by seed.
+(def- fuzz-iotlb ((g hc/HalReg) (seed i64)) -> i64
+  (let ((rs (hc/halreg-retiring g)))
+    (if (or (null rs) (fx= (fxmod seed 4) 0)) (fx+ 1 (fxmod seed 40)) (hc/halretire-ticket (car rs)))))
+
+;; One random teardown, respawn or power operation on registry g selected by k.
+(def- fuzz-stage ((g hc/HalReg) (k i64) (grp i64) (w i64) (seed i64)) -> hc/HalRes
+  (cond ((fx= k 0) (hc/hal-enter-quarantine g grp w (fx+ 1 (fxmod seed 5))))
+        ((fx= k 1) (hc/hal-begin-drain g grp (fx+ 1 (fxmod seed 2))))
+        ((fx= k 2) (hc/hal-planned-fence g grp w (fx+ 1 (fxmod seed 2)) (fx= (fxmod seed 3) 0)))
+        ((fx= k 3) (hc/hal-teardown-fence g grp w))
+        ((fx= k 4) (hc/hal-teardown-readback-done g grp w (fx> (fxmod seed 3) 0)))
+        ((fx= k 5) (hc/hal-teardown-shutdown-done g grp w (fx> (fxmod seed 3) 0)))
+        ((fx= k 6) (hc/hal-teardown-irq-cleared g grp w))
+        ((fx= k 7) (hc/hal-teardown-complete g grp w (fx> (fxmod seed 4) 0) (fx> (fxmod seed 5) 0)))
+        ((fx= k 8) (hc/hal-respawn g grp (fx+ 6 (fxmod seed 100))))
+        ((fx= k 9) (hc/hal-respawn-done g grp (hc/halgroup-gen (hc/hal-group g grp)) (fx> (fxmod seed 4) 0)))
+        (t (hc/hal-power-latch g (fx+ 1 (fxmod seed 2))))))
+
+;; One random operation on registry g selected by seed.
+(def- fuzz-op ((g hc/HalReg) (seed i64)) -> hc/HalRes
+  (let* ((k (fxmod seed 22)) (grp (if (fx= (fxmod (lcg seed) 2) 0) 100 200)) (w (fx+ 1 (fxmod (lcg (lcg seed)) 3)))
+         (sid (at (vec 1 2 3 4 9) (fxmod (lcg seed) 5))))
+    (cond ((fx<= k 10) (fuzz-stage g (if (and (fx= k 10) (fx> (fxmod seed 7) 0)) 0 k) grp w seed))
+          ((fx= k 11) (hc/hal-install g (mreq 1 1 40 3 0 4096)))
+          ((fx= k 12) (hc/hal-install g (vreq-at 3 (hc/devcaprecord-slot-epoch (hc/hal-slot g 3)) (fxmod seed 2) (hc/hal-dom-gen g 40))))
+          ((fx= k 13) (hc/hal-install-finish g grp (fx= (fxmod seed 2) 0) 3 0))
+          ((fx= k 14) (hc/hal-revoke-slot g sid))
+          ((fx= k 15) (hc/hal-bump-slot-epoch g sid))
+          ((fx= k 16) (hc/hal-irq-handler g grp))
+          ((fx= k 17) (hc/hal-reserve g grp))
+          ((fx= k 18) (hc/hal-reserve-done g grp (fuzz-ticket g grp seed)))
+          ((fx= k 19) (hc/hal-install g (dreq 4 (hc/devcaprecord-slot-epoch (hc/hal-slot g 4)) (fx* 4096 (fx+ 65536 (fxmod seed 3))) 4096 0)))
+          ((fx= k 20) (hc/hal-iommu-barrier-done g grp (fuzz-iotlb g seed) (fx= (fxmod seed 2) 0)))
+          (t (hc/hal-bump-dev-epoch g 10)))))
+
+;; Registry invariants: owners exactly for QUARANTINING/FENCED/DEAD groups, non-negative claims, no installed
+;; entry on an inactive slot or in a FENCED or DEAD group, and every bound physical vector unique, from the pool
+;; and never retired.
+(def- invariant-ok ((g hc/HalReg)) -> bool
+  (and (group-inv g (hc/hal-group g 100)) (group-inv g (hc/hal-group g 200)) (entries-inv g (hc/halreg-installed g))
+       (vbinds-inv g (hc/halreg-vbinds g) nil)))
+
+;; Invariant of one group.
+(def- group-inv ((g hc/HalReg) (gr hc/HalGroup)) -> bool
+  (let ((s (hc/halgroup-state gr)))
+    (and (fx>= (hc/halgroup-claims gr) 0)
+         (if (fx>= s 3) (fx> (hc/halgroup-owner gr) 0) (fx= (hc/halgroup-owner gr) 0))
+         (or (fx< s 3) (fx> (hc/halgroup-cause gr) 0)))))
+
+;; Invariant of installed entries.
+(def- entries-inv ((g hc/HalReg) (es (list hc/DevInstalled))) -> bool
+  (if (null es) t
+    (let* ((c (hc/hal-slot g (hc/devinstalled-slot-id (car es))))
+           (s (gst g (hc/haldev-group (hc/hal-dev g (hc/devcaprecord-dev-id c))))))
+      (and (hc/devcaprecord-active c) (fx< s 4) (entries-inv g (cdr es))))))
+
+;; Invariant of vector bindings.
+(def- vbinds-inv ((g hc/HalReg) (vs (list (vec i64))) (seen (list i64))) -> bool
+  (if (null vs) t
+    (let ((ph (at (car vs) 2)))
+      (and (fx>= ph 1) (fx<= ph (hc/VEC-POOL)) (not (member ph seen))
+           (not (member ph (retired-phys (hc/halreg-retired-vectors g) nil)))
+           (vbinds-inv g (cdr vs) (cons ph seen))))))
+
+;; Physical vectors of retired-vectors.
+(def- retired-phys ((vs (list (vec i64))) (acc (list i64))) -> (list i64)
+  (if (null vs) acc (retired-phys (cdr vs) (cons (at (car vs) 0) acc))))
+
+;; True iff no ACT-RELEASE-FRAMES in acts names a group in QUARANTINING.
+(def- release-acts-ok ((g hc/HalReg) (acts (list hc/HalAct))) -> bool
+  (cond ((null acts) t)
+        ((and (fx= (hc/halact-kind (car acts)) (hc/ACT-RELEASE-FRAMES))
+              (fx= (gst g (hc/halact-group (car acts))) (hc/GS-QUARANTINING)))
+         nil)
+        (t (release-acts-ok g (cdr acts)))))
+
+;; Run n random operations from the fixture; count invariant violations, early releases during QUARANTINING and
+;; refusals that changed state (only a losing quarantine detector may), and the successful steps.
+(def- fuzz ((g hc/HalReg) (n i64) (seed i64) (bad i64) (oks i64)) -> (vec i64)
+  (if (fx<= n 0) (vec bad oks)
+    (let* ((r (fuzz-op g seed)) (g2 (rg r))
+           (k (fxmod seed 22))
+           (lose-ok (and (not (hc/halres-ok r)) (equal (hc/halres-code r) "ERR_STATE") (or (fx= k 0) (fx= k 2) (fx= k 10))))
+           (changed-bad (and (not (hc/halres-ok r)) (not (equal g2 g)) (not lose-ok)))
+           (v (or changed-bad (not (invariant-ok g2)) (not (release-acts-ok g2 (hc/halres-acts r)))
+                  (not (sys/os-err-known-p (if (hc/halres-ok r) "ERR_ARG" (hc/halres-code r)))))))
+      (fuzz g2 (fx- n 1) (lcg seed) (if v (fx+ bad 1) bad) (if (hc/halres-ok r) (fx+ oks 1) oks)))))
+
+;; Fuzz section: 40 runs of 200 operations, each with more than 10 successful steps.
+(def- test-fuzz () -> (list (pair str bool))
+  (fuzz-runs 40 99 nil))
+
+;; Loop of test-fuzz.
+(def- fuzz-runs ((n i64) (seed i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx<= n 0) acc
+    (let ((r (fuzz (fixture) 200 seed 0 0)))
+      (fuzz-runs (fx- n 1) (lcg (lcg seed))
+                 (cons (ck (cat "fuzz seed " (str seed) " violations=" (str (at r 0)) " ok-steps=" (str (at r 1)))
+                           (and (fx= (at r 0) 0) (fx> (at r 1) 10)))
+                       acc)))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 !io
+  (let* ((rs (list (section "types: BusOp widths" (test-busops))
+                   (section "types: events, outcomes, steps, LinkBackend" (test-types-misc))
+                   (section "outcomes: Root 23 parity and payload validity" (projection-cases (list -2 -1 0 1 2 3 4) nil))
+                   (section "outcomes: flush, veto, tokens" (test-outcomes-misc))
+                   (section "state machine: every transition" (test-transitions))
+                   (section "quarantine: single owner" (test-quarantine))
+                   (section "claims and withheld EOI" (test-claims-eoi))
+                   (section "planned fence stages and power tickets" (test-planned))
+                   (section "respawn acknowledgment and reservation tickets" (test-respawn-tickets))
+                   (section "installed authority: install" (test-install))
+                   (section "installed authority: V4c" (test-v4c))
+                   (section "installed authority: sweeps" (test-sweeps))
+                   (section "installed authority: invalidation tickets" (test-tickets))
+                   (section "installed authority: physical vectors" (test-vectors))
+                   (section "installed authority: NIC alias retirement" (test-nic-alias))
+                   (section "interface records and driver" (test-wiring))
+                   (section "trap ABI through OsDriver" (test-trap-abi))
+                   (section "fuzz: 40 x 200 operations" (test-fuzz))))
+         (n (sum-at rs 0 0)) (f (sum-at rs 1 0)))
+    (print (cat "OS_HAL_CORE_CHECKS=" (str n) " FAILURES=" (str f)))
+    (if (fx= f 0)
+      (progn (print (cat "[PASS] run_os_hal_core_test: " (str n) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_os_hal_core_test: " (str f) " of " (str n) " checks failed")) 1))))
+
+;; Sum element i of every vector of rs.
+(def- sum-at ((rs (list (vec i64))) (i i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) i (fx+ acc (at (car rs) i)))))

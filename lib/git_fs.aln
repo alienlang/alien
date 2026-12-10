@@ -1,0 +1,660 @@
+;;; lib/git_fs.aln -- Thin !fs-ro !try Git repository loader adapter over pure git* parsers
+;;;
+;;; Capabilities: !fs-ro !try only (--caps fs-ro,try --strict-types, zero !fs-rw / !exec / !io).
+;;; Every filesystem probe and read is wrapped in xa-try so unreadable files, ELOOP symlink loops,
+;;; and concurrent gc races return (res/Err "git: ...") cleanly instead of raising.
+;;; Resolves standard .git directories, bare repositories, and linked worktree/submodule gitdir +
+;;; commondir layouts; lazily loads packfiles via mmap-file and shares pure git_rev walkers.
+
+(module git_fs
+  (import result :as res)
+  (import path :as ep)
+  (import git_obj :as obj)
+  (import git_pack :as pk)
+  (import git_index :as ix)
+  (import git_rev :as rev)
+  (import git :as g)
+  (export FsPackSlot make-fspackslot fspackslot-pack-id fspackslot-idx fspackslot-pack-path fspackslot-pack-raw
+          GitFsRepo make-gitfsrepo gitfsrepo-root gitfsrepo-gitdir gitfsrepo-commondir
+          gitfsrepo-packs gitfsrepo-packed-refs gitfsrepo-limits gitfsrepo-cache
+          git-open-repo git-open-repo-with git-fs-preload-packs
+          git-fs-resolve-ref git-fs-resolve-head git-fs-resolve-rev git-fs-list-refs
+          git-fs-read-object-cached git-fs-read-object git-fs-cat-file-batch
+          git-fs-read-index git-fs-rev-list git-fs-rev-list-topo
+          git-fs-is-ancestor? git-fs-merge-base
+          git-fs-ls-tree git-fs-ls-tree-recursive
+          git-fs-diff-trees git-fs-diff-trees-unified)
+
+  ;; Typed stat summary (file byte size and POSIX st_mode) extracted from sys-stat / sys-lstat.
+  (struct StatInfo (size i64) (mode i64))
+
+  ;; One discovered packfile pair (.idx eagerly parsed, .pack lazily mmap'd on first hit).
+  (struct FsPackSlot (pack-id i64) (idx pk/GitIdx) (pack-path str) (pack-raw (? str)))
+
+  ;; Opened read-only Git repository handle carrying lazy pack slots, packed-refs, limits, and base cache.
+  (struct GitFsRepo
+    (root str)
+    (gitdir str)
+    (commondir str)
+    (packs (vec FsPackSlot))
+    (packed-refs (map str str))
+    (limits obj/GitLimits)
+    (cache pk/GitPackCache))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Safe !fs-ro !try File and Directory Primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; Join two POSIX path components with a single slash, preserving absolute child paths.
+  (def- path-join ((base str) (rel str)) -> str
+    (let ((nb (len base))
+          (nr (len rel)))
+      (cond
+        ((fx= nr 0) base)
+        ((fx= (byte rel 0) 47) rel)
+        ((fx= nb 0) rel)
+        ((fx= (byte base (fx- nb 1)) 47) (cat base rel))
+        (t (cat base "/" rel)))))
+
+  ;; Resolve a possibly relative path rel against base directory lexically without filesystem syscalls.
+  (def- resolve-rel ((base str) (rel str)) -> str
+    (if (and (fx> (len rel) 0) (fx= (byte rel 0) 47))
+      (ep/normalize-lexical rel)
+      (ep/normalize-lexical (path-join base rel))))
+
+  ;; Run sys-stat under xa-try so ELOOP, EACCES, and other OS errors return Err instead of raising.
+  (def- try-stat ((path str)) -> (res/Result (? StatInfo) str) (!fs-ro !try)
+    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+      (res/Err "git: invalid path")
+      (match (res/from-try (xa-try (lambda () -> (? StatInfo)
+                                     (let ((st (sys-stat path)))
+                                       (if (null st) nil (make-statinfo (nth 0 st) (nth 2 st)))))))
+        ((res/Ok st) (res/Ok st))
+        ((res/Err m) (res/Err (cat "git: stat failed: " m))))))
+
+  ;; Run sys-lstat under xa-try without following symlinks.
+  (def- try-lstat ((path str)) -> (res/Result (? StatInfo) str) (!fs-ro !try)
+    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+      (res/Err "git: invalid path")
+      (match (res/from-try (xa-try (lambda () -> (? StatInfo)
+                                     (let ((st (sys-lstat path)))
+                                       (if (null st) nil (make-statinfo (nth 0 st) (nth 2 st)))))))
+        ((res/Ok st) (res/Ok st))
+        ((res/Err m) (res/Err (cat "git: lstat failed: " m))))))
+
+  ;; Run sys-readdir under xa-try so permission or race errors return Err instead of raising.
+  (def- try-readdir ((path str)) -> (res/Result (list str) str) (!fs-ro !try)
+    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+      (res/Err "git: invalid directory path")
+      (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir path))))
+        ((res/Ok ents) (res/Ok ents))
+        ((res/Err m) (res/Err (cat "git: readdir failed: " m))))))
+
+  ;; Extract file size from a StatInfo if it is a regular file (S_IFREG), else -1.
+  (def- stat-reg-file-size ((st StatInfo)) -> i64
+    (if (fx= (fxand (statinfo-mode st) 61440) 32768) (statinfo-size st) -1))
+
+  ;; Return true iff StatInfo describes a directory (S_IFDIR).
+  (def- stat-is-dir? ((st StatInfo)) -> bool
+    (fx= (fxand (statinfo-mode st) 61440) 16384))
+
+  ;; Return true iff StatInfo describes a symbolic link (S_IFLNK).
+  (def- stat-is-symlink? ((st StatInfo)) -> bool
+    (fx= (fxand (statinfo-mode st) 61440) 40960))
+
+  ;; Check whether path resolves to an existing directory (false on missing, ELOOP, or EACCES).
+  (def- dir-exists-p ((path str)) -> bool (!fs-ro !try)
+    (match (try-stat path)
+      ((res/Ok st) (and (not (null st)) (stat-is-dir? st)))
+      ((res/Err _) nil)))
+
+  ;; Check whether path resolves to an existing regular file (false on missing, ELOOP, or EACCES).
+  (def- reg-exists-p ((path str)) -> bool (!fs-ro !try)
+    (match (try-stat path)
+      ((res/Ok st) (and (not (null st)) (fx>= (stat-reg-file-size st) 0)))
+      ((res/Err _) nil)))
+
+  ;; Read a regular file up to max-bytes via xa-try wrapped read-file after checking stat type and size.
+  (def- safe-read-file ((path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+    (match (try-stat path)
+      ((res/Err m) (res/Err m))
+      ((res/Ok st)
+       (if (null st)
+         (res/Err (cat "git: file not found: " path))
+         (let ((sz (stat-reg-file-size st)))
+           (cond
+             ((fx< sz 0) (res/Err (cat "git: not a regular file: " path)))
+             ((or (fx> sz max-bytes) (fx> sz 268435456)) (res/Err "git: file exceeds size limit"))
+             (t
+              (match (res/from-try (xa-try (lambda () -> str (read-file path))))
+                ((res/Ok raw) (if (fx> (len raw) max-bytes) (res/Err "git: file exceeds size limit") (res/Ok raw)))
+                ((res/Err m) (res/Err (cat "git: read failed: " m)))))))))))
+
+  ;; Snapshot a regular file up to max-bytes (at most 512 MiB) via xa-try wrapped mmap-file.
+  (def- safe-mmap-file ((path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+    (match (try-stat path)
+      ((res/Err m) (res/Err m))
+      ((res/Ok st)
+       (if (null st)
+         (res/Err (cat "git: file not found: " path))
+         (let ((sz (stat-reg-file-size st)))
+           (cond
+             ((fx< sz 0) (res/Err (cat "git: not a regular file: " path)))
+             ((or (fx> sz max-bytes) (fx> sz 536870888)) (res/Err "git: file exceeds mmap limit"))
+             (t
+              (match (res/from-try (xa-try (lambda () -> str (mmap-file path))))
+                ((res/Ok raw) (if (fx> (len raw) max-bytes) (res/Err "git: file exceeds mmap limit") (res/Ok raw)))
+                ((res/Err m) (res/Err (cat "git: mmap failed: " m)))))))))))
+
+  ;; Check whether string s ends with suffix suf.
+  (def- ends-with? ((s str) (suf str)) -> bool
+    (let ((ns (len s))
+          (nf (len suf)))
+      (and (fx>= ns nf) (bytes-span-eq s (fx- ns nf) suf))))
+
+  ;; Trim trailing CR, LF, spaces, and tabs from s.
+  (def- trim-right-nl ((s str)) -> str
+    (trim-right-loop s (len s)))
+
+  ;; Recursive helper stripping trailing CR/LF/space/tab bytes.
+  (def- trim-right-loop ((s str) (end i64)) -> str
+    (if (fx<= end 0)
+      ""
+      (let ((c (byte s (fx- end 1))))
+        (cond
+          ((or (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 9))
+           (trim-right-loop s (fx- end 1)))
+          ((fx= end (len s)) s)
+          (t (sub s 0 end))))))
+
+  ;; Lexicographically compare two strings by unsigned byte order for deterministic directory sorting.
+  (def- str-lt-loop ((a str) (la i64) (b str) (lb i64) (i i64)) -> bool
+    (cond
+      ((and (fx< i la) (fx< i lb))
+       (let ((ca (byte a i))
+             (cb (byte b i)))
+         (cond
+           ((fx< ca cb) t)
+           ((fx> ca cb) nil)
+           (t (str-lt-loop a la b lb (fx+ i 1))))))
+      (t (fx< la lb))))
+
+  ;; Insert string x into ascending sorted list xs.
+  (def- insert-sorted ((x str) (xs (list str))) -> (list str)
+    (cond
+      ((null xs) (list x))
+      ((str-lt-loop x (len x) (car xs) (len (car xs)) 0) (cons x xs))
+      (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+  ;; Sort a list of filenames in ascending byte order.
+  (def- sort-names ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-names (cdr xs) (insert-sorted (car xs) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Repository Discovery and Pack Index Loading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify that candidate gitdir contains HEAD and either an objects directory or a commondir file.
+  (def- valid-gitdir-p ((gd str)) -> bool (!fs-ro !try)
+    (and (dir-exists-p gd)
+         (reg-exists-p (path-join gd "HEAD"))
+         (or (dir-exists-p (path-join gd "objects"))
+             (reg-exists-p (path-join gd "commondir")))))
+
+  ;; Locate gitdir from a working tree root, worktree .git file, or bare repository directory.
+  (def- discover-gitdir ((root str)) -> (res/Result str str) (!fs-ro !try)
+    (let* ((norm (ep/strip-trailing-slash root))
+           (dot-git (path-join norm ".git")))
+      (match (try-stat dot-git)
+        ((res/Err m) (res/Err m))
+        ((res/Ok dg-st)
+         (cond
+           ((and (not (null dg-st)) (stat-is-dir? dg-st))
+            (if (valid-gitdir-p dot-git)
+              (res/Ok dot-git)
+              (res/Err "git: not a git repository")))
+           ((and (not (null dg-st)) (fx>= (stat-reg-file-size dg-st) 0))
+            (match (safe-read-file dot-git 65536)
+              ((res/Err m) (res/Err m))
+              ((res/Ok txt)
+               (match (g/parse-gitdir-file txt)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok target)
+                  (let ((gd (resolve-rel norm target)))
+                    (if (valid-gitdir-p gd)
+                      (res/Ok gd)
+                      (res/Err "git: resolved gitdir is not a valid git directory"))))))))
+           ((valid-gitdir-p norm) (res/Ok norm))
+           (t (res/Err "git: not a git repository")))))))
+
+  ;; Resolve commondir from <gitdir>/commondir when present (linked worktrees), defaulting to gitdir.
+  (def- discover-commondir ((gitdir str)) -> (res/Result str str) (!fs-ro !try)
+    (let ((cfile (path-join gitdir "commondir")))
+      (match (try-stat cfile)
+        ((res/Err m) (res/Err m))
+        ((res/Ok cst)
+         (if (null cst)
+           (if (dir-exists-p (path-join gitdir "objects"))
+             (res/Ok gitdir)
+             (res/Err "git: missing objects directory"))
+           (match (safe-read-file cfile 65536)
+             ((res/Err m) (res/Err m))
+             ((res/Ok txt)
+              (let ((rel (trim-right-nl txt)))
+                (if (or (fx= (len rel) 0) (ep/has-nul-p rel))
+                  (res/Err "git: invalid commondir file")
+                  (let ((cd (resolve-rel gitdir rel)))
+                    (if (and (dir-exists-p cd) (dir-exists-p (path-join cd "objects")))
+                      (res/Ok cd)
+                      (res/Err "git: resolved commondir is not a valid git directory"))))))))))))
+
+  ;; Filter sorted directory names to *.idx files that have a companion regular *.pack file.
+  (def- collect-pack-slots ((pack-dir str) (names (list str)) (pid i64) (lim obj/GitLimits)
+                            (acc (list FsPackSlot))) -> (res/Result (list FsPackSlot) str) (!fs-ro !try)
+    (if (null names)
+      (res/Ok (reverse acc))
+      (let ((nm (car names)))
+        (if (not (ends-with? nm ".idx"))
+          (collect-pack-slots pack-dir (cdr names) pid lim acc)
+          (let* ((stem (sub nm 0 (fx- (len nm) 4)))
+                 (idx-p (path-join pack-dir nm))
+                 (pk-p (path-join pack-dir (cat stem ".pack"))))
+            (if (not (reg-exists-p pk-p))
+              (collect-pack-slots pack-dir (cdr names) pid lim acc)
+              (match (safe-read-file idx-p 268435456)
+                ((res/Err m) (res/Err m))
+                ((res/Ok idx-raw)
+                 (match (pk/idx-parse-with idx-raw lim)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok parsed-idx)
+                    (let ((slot (make-fspackslot pid parsed-idx pk-p nil)))
+                      (collect-pack-slots pack-dir (cdr names) (fx+ pid 1) lim (cons slot acc)))))))))))))
+
+  ;; Discover and parse all *.idx files in <commondir>/objects/pack without eagerly reading *.pack bodies.
+  (def- load-pack-indices ((commondir str) (lim obj/GitLimits)) -> (res/Result (vec FsPackSlot) str) (!fs-ro !try)
+    (let ((pack-dir (path-join (path-join commondir "objects") "pack")))
+      (match (try-stat pack-dir)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pst)
+         (if (or (null pst) (not (stat-is-dir? pst)))
+           (res/Ok (vec))
+           (match (try-readdir pack-dir)
+             ((res/Err m) (res/Err m))
+             ((res/Ok ents)
+              (match (collect-pack-slots pack-dir (sort-names ents nil) 0 lim nil)
+                ((res/Err m) (res/Err m))
+                ((res/Ok slots) (res/Ok (apply vec slots)))))))))))
+
+  ;; Load and parse <commondir>/packed-refs when present, returning an empty map if absent and Err if unreadable.
+  (def- load-packed-refs ((commondir str)) -> (res/Result (map str str) str) (!fs-ro !try)
+    (let ((pf (path-join commondir "packed-refs")))
+      (match (try-stat pf)
+        ((res/Err m) (res/Err m))
+        ((res/Ok st)
+         (if (null st)
+           (res/Ok (map))
+           (match (safe-read-file pf 67108864)
+             ((res/Err m) (res/Err m))
+             ((res/Ok txt) (g/parse-packed-refs txt))))))))
+
+  ;; Open a Git repository (working tree, linked worktree, or bare repo) under lim with lazy pack loading.
+  (def git-open-repo-with ((path str) (lim obj/GitLimits)) -> (res/Result GitFsRepo str) (!fs-ro !try)
+    (let ((cl (obj/clamp-limits lim)))
+      (match (discover-gitdir path)
+        ((res/Err m) (res/Err m))
+        ((res/Ok gd)
+         (match (discover-commondir gd)
+           ((res/Err m) (res/Err m))
+           ((res/Ok cd)
+            (match (load-pack-indices cd cl)
+              ((res/Err m) (res/Err m))
+              ((res/Ok pvec)
+               (match (load-packed-refs cd)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok prefs)
+                  (res/Ok (make-gitfsrepo path gd cd pvec prefs cl
+                                          (pk/pack-cache-new 2048 67108864)))))))))))))
+
+  ;; Open a Git repository using default-limits (SHA-1 checksum verification enabled).
+  (def git-open-repo ((path str)) -> (res/Result GitFsRepo str) (!fs-ro !try)
+    (git-open-repo-with path (obj/default-limits)))
+
+  ;; Ensure pack slot k has its .pack file mmap'd and header/checksum validated against its .idx.
+  (def- ensure-pack-loaded ((repo GitFsRepo) (k i64)) -> (res/Result (pair str GitFsRepo) str) (!fs-ro !try)
+    (let* ((pvec (gitfsrepo-packs repo))
+           (slot (vec-ref pvec k))
+           (cur (fspackslot-pack-raw slot)))
+      (if (stringp cur)
+        (res/Ok (cons cur repo))
+        (let ((lim (gitfsrepo-limits repo))
+              (idx (fspackslot-idx slot)))
+          (match (safe-mmap-file (fspackslot-pack-path slot) 536870888)
+            ((res/Err m) (res/Err m))
+            ((res/Ok raw)
+             (match (pk/pack-parse-header-with raw lim)
+               ((res/Err m) (res/Err m))
+               ((res/Ok hdr)
+                (cond
+                  ((not (equal (pk/gitidx-pack-checksum idx) (pk/gitpackheader-checksum hdr)))
+                   (res/Err "git: pack checksum does not match idx"))
+                  ((not (fx= (pk/gitidx-count idx) (pk/gitpackheader-num-objects hdr)))
+                   (res/Err "git: pack object count does not match idx"))
+                  (t
+                   (let* ((slot1 (fspackslot-with-pack-raw slot raw))
+                          (repo1 (gitfsrepo-with-packs repo (vec-set pvec k slot1))))
+                     (res/Ok (cons raw repo1)))))))))))))
+
+  ;; Preload pack slots [i..n) eagerly into repo.
+  (def- preload-loop ((repo GitFsRepo) (i i64) (n i64)) -> (res/Result GitFsRepo str) (!fs-ro !try)
+    (if (fx>= i n)
+      (res/Ok repo)
+      (match (ensure-pack-loaded repo i)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pr) (preload-loop (cdr pr) (fx+ i 1) n)))))
+
+  ;; Eagerly mmap and validate all discovered .pack files in repo.
+  (def git-fs-preload-packs ((repo GitFsRepo)) -> (res/Result GitFsRepo str) (!fs-ro !try)
+    (preload-loop repo 0 (vec-len (gitfsrepo-packs repo))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reference Resolution and Enumeration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read a loose ref file at path: returns Ok None if absent or a directory, Err on permission/ELOOP/parse error.
+  (def- read-loose-ref-file ((path str)) -> (res/Result (res/Option g/GitRefTarget) str) (!fs-ro !try)
+    (match (try-stat path)
+      ((res/Err m) (res/Err m))
+      ((res/Ok st)
+       (cond
+         ((null st) (res/Ok (res/None)))
+         ((stat-is-dir? st) (res/Ok (res/None)))
+         (t
+          (match (safe-read-file path 4096)
+            ((res/Err m) (res/Err m))
+            ((res/Ok txt)
+             (match (g/parse-ref-text txt)
+               ((res/Err m) (res/Err m))
+               ((res/Ok tgt) (res/Ok (res/Some tgt)))))))))))
+
+  ;; Check whether name is a per-worktree root ref (HEAD, ORIG_HEAD, FETCH_HEAD, MERGE_HEAD).
+  (def- worktree-root-ref? ((name str)) -> bool
+    (or (equal name "HEAD") (equal name "ORIG_HEAD") (equal name "FETCH_HEAD") (equal name "MERGE_HEAD")))
+
+  ;; Resolve a loose or packed ref name, chasing symbolic refs up to hops times with cycle detection.
+  (def- resolve-ref-fs-loop ((repo GitFsRepo) (name str) (hops i64) (seen (map str bool)))
+    -> (res/Result str str) (!fs-ro !try)
+    (cond
+      ((fx<= hops 0) (res/Err "git: symbolic ref depth exceeded"))
+      ((has seen name) (res/Err "git: symbolic ref cycle detected"))
+      ((and (not (worktree-root-ref? name)) (not (g/valid-ref-name? name)))
+       (res/Err "git: invalid ref name"))
+      (t
+       (let* ((gd (gitfsrepo-gitdir repo))
+              (cd (gitfsrepo-commondir repo))
+              (p1 (path-join gd name)))
+         (match (read-loose-ref-file p1)
+           ((res/Err m) (res/Err m))
+           ((res/Ok opt1)
+            (match opt1
+              ((res/Some tgt)
+               (match tgt
+                 ((g/DirectRef oid) (res/Ok oid))
+                 ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (put seen name t)))))
+              ((res/None)
+               (let ((p2 (path-join cd name)))
+                 (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2))
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok opt2)
+                    (match opt2
+                      ((res/Some tgt)
+                       (match tgt
+                         ((g/DirectRef oid) (res/Ok oid))
+                         ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (put seen name t)))))
+                      ((res/None)
+                       (let ((pr (get (gitfsrepo-packed-refs repo) name)))
+                         (if (not (null pr))
+                           (res/Ok pr)
+                           (res/Err (cat "git: unresolved ref " name)))))))))))))))))
+
+  ;; Resolve a full Git ref name (such as "HEAD" or "refs/heads/main") to its 20-byte raw OID.
+  (def git-fs-resolve-ref ((repo GitFsRepo) (name str)) -> (res/Result str str) (!fs-ro !try)
+    (resolve-ref-fs-loop repo name 16 (map)))
+
+  ;; Resolve the repository HEAD (symbolic or detached) to its 20-byte raw OID.
+  (def git-fs-resolve-head ((repo GitFsRepo)) -> (res/Result str str) (!fs-ro !try)
+    (git-fs-resolve-ref repo "HEAD"))
+
+  ;; Return true iff err-msg is a plain missing-ref diagnostic (allowing DWIM fallback to later namespaces).
+  (def- unresolved-ref-err? ((m str)) -> bool
+    (and (fx>= (len m) 20) (bytes-span-eq m 0 "git: unresolved ref ")))
+
+  ;; Try candidate ref names in gitrevisions(7) order, propagating non-missing errors (cycles, EACCES, ELOOP).
+  (def- resolve-rev-candidates ((repo GitFsRepo) (cands (list str)) (orig str)) -> (res/Result str str) (!fs-ro !try)
+    (if (null cands)
+      (res/Err (cat "git: unresolved ref " orig))
+      (match (git-fs-resolve-ref repo (car cands))
+        ((res/Ok oid) (res/Ok oid))
+        ((res/Err m)
+         (if (unresolved-ref-err? m)
+           (resolve-rev-candidates repo (cdr cands) orig)
+           (res/Err m))))))
+
+  ;; Resolve a revision string following gitrevisions(7): hex OID, exact ref, refs/<r>, tags, heads, remotes, remotes/<r>/HEAD.
+  (def git-fs-resolve-rev ((repo GitFsRepo) (rev-str str)) -> (res/Result str str) (!fs-ro !try)
+    (cond
+      ((obj/oid-hex-valid? rev-str) (obj/oid-from-hex rev-str))
+      ((and (not (worktree-root-ref? rev-str)) (not (g/valid-ref-name? rev-str)))
+       (res/Err "git: invalid ref name"))
+      (t
+       (resolve-rev-candidates repo
+                               (list rev-str
+                                     (cat "refs/" rev-str)
+                                     (cat "refs/tags/" rev-str)
+                                     (cat "refs/heads/" rev-str)
+                                     (cat "refs/remotes/" rev-str)
+                                     (cat "refs/remotes/" rev-str "/HEAD"))
+                               rev-str))))
+
+  ;; Recursively collect loose ref files under base-dir without following directory symlinks (bounded by depth and count).
+  (def- scan-refs-dir ((repo GitFsRepo) (base-dir str) (pfx str) (depth i64) (cnt i64)
+                       (acc (map str str))) -> (res/Result (pair (map str str) i64) str) (!fs-ro !try)
+    (if (or (fx>= depth 32) (fx>= cnt 200000) (not (dir-exists-p base-dir)))
+      (res/Ok (cons acc cnt))
+      (match (try-readdir base-dir)
+        ((res/Err _) (res/Ok (cons acc cnt)))
+        ((res/Ok ents)
+         (scan-refs-entries repo base-dir pfx depth cnt (sort-names ents nil) acc)))))
+
+  ;; Walk sorted entries of one refs subdirectory using try-lstat so symlink loops never cause ELOOP or recursion blowup.
+  (def- scan-refs-entries ((repo GitFsRepo) (base-dir str) (pfx str) (depth i64) (cnt i64) (names (list str))
+                           (acc (map str str))) -> (res/Result (pair (map str str) i64) str) (!fs-ro !try)
+    (if (or (null names) (fx>= cnt 200000))
+      (res/Ok (cons acc cnt))
+      (let* ((nm (car names))
+             (full (path-join base-dir nm))
+             (rname (cat pfx "/" nm)))
+        (match (try-lstat full)
+          ((res/Err _) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc))
+          ((res/Ok lst)
+           (cond
+             ((null lst) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc))
+             ((stat-is-symlink? lst)
+              ;; Never recurse into directory symlinks (blocks loop -> . bombs); allow symlinks to regular ref files.
+              (if (reg-exists-p full)
+                (match (git-fs-resolve-ref repo rname)
+                  ((res/Ok oid) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) (put acc rname oid)))
+                  ((res/Err _) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc)))
+                (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc)))
+             ((stat-is-dir? lst)
+              (match (scan-refs-dir repo full rname (fx+ depth 1) (fx+ cnt 1) acc)
+                ((res/Err m) (res/Err m))
+                ((res/Ok pr) (scan-refs-entries repo base-dir pfx depth (cdr pr) (cdr names) (car pr)))))
+             ((fx>= (stat-reg-file-size lst) 0)
+              (match (git-fs-resolve-ref repo rname)
+                ((res/Ok oid) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) (put acc rname oid)))
+                ((res/Err _) (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc))))
+             (t (scan-refs-entries repo base-dir pfx depth (fx+ cnt 1) (cdr names) acc))))))))
+
+  ;; List all refs in repo (packed-refs overlaid by loose refs) as a map from ref name to 20-byte OID.
+  (def git-fs-list-refs ((repo GitFsRepo)) -> (res/Result (map str str) str) (!fs-ro !try)
+    (let* ((m0 (gitfsrepo-packed-refs repo))
+           (cd-refs (path-join (gitfsrepo-commondir repo) "refs"))
+           (gd-refs (path-join (gitfsrepo-gitdir repo) "refs")))
+      (match (scan-refs-dir repo cd-refs "refs" 0 0 m0)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pr1)
+         (if (equal cd-refs gd-refs)
+           (res/Ok (car pr1))
+           (match (scan-refs-dir repo gd-refs "refs" 0 (cdr pr1) (car pr1))
+             ((res/Err m) (res/Err m))
+             ((res/Ok pr2) (res/Ok (car pr2)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cached Pack + Loose Object Reading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Search pack indices [i..n) for raw 20-byte oid20, returning (slot-index . pack-offset) or nil.
+  (def- search-pack-indices ((packs (vec FsPackSlot)) (i i64) (n i64) (oid20 str))
+    -> (res/Result (? (pair i64 i64)) str)
+    (if (fx>= i n)
+      (res/Ok nil)
+      (match (pk/idx-find-offset (fspackslot-idx (vec-ref packs i)) oid20)
+        ((res/Err m) (res/Err m))
+        ((res/Ok opt)
+         (match opt
+           ((res/None) (search-pack-indices packs (fx+ i 1) n oid20))
+           ((res/Some off) (res/Ok (cons i off))))))))
+
+  ;; Read a loose object from <commondir>/objects/<hh>/<38-hex> under lim if present.
+  (def- read-loose-obj-with ((repo GitFsRepo) (oid20 str) (lim obj/GitLimits)) -> (res/Result obj/GitObject str) (!fs-ro !try)
+    (let* ((hex (obj/oid-to-hex oid20))
+           (p (path-join (path-join (path-join (gitfsrepo-commondir repo) "objects") (sub hex 0 2))
+                         (sub hex 2 40)))
+           (cl (obj/clamp-limits lim))
+           (max-obj (obj/gitlimits-max-object-bytes cl))
+           (cap (fx+ max-obj (fx+ (fxshr max-obj 8) 4096))))
+      (match (try-stat p)
+        ((res/Err m) (res/Err m))
+        ((res/Ok st)
+         (if (null st)
+           (res/Err (cat "git: object not found: " hex))
+           (match (safe-read-file p cap)
+             ((res/Err m) (res/Err m))
+             ((res/Ok raw) (obj/parse-loose-object-with raw oid20 cl))))))))
+
+  ;; Recursive object resolver checking .idx tables first (zero stat syscalls on packed repos) then loose objects.
+  (def- fs-resolve-rec ((repo GitFsRepo) (oid20 str) (depth i64) (active-ofs (map i64 bool))
+                        (active-oids (map str bool)) (cache pk/GitPackCache))
+    -> (res/Result (tuple obj/GitObject GitFsRepo pk/GitPackCache) str) (!fs-ro !try)
+    (if (not (fx= (len oid20) 20))
+      (res/Err "git: oid must be 20 raw bytes")
+      (let ((packs (gitfsrepo-packs repo)))
+        (match (search-pack-indices packs 0 (vec-len packs) oid20)
+          ((res/Err m) (res/Err m))
+          ((res/Ok hit)
+           (if (not (null hit))
+             (let ((k (car hit))
+                   (off (cdr hit)))
+               (match (ensure-pack-loaded repo k)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok pr)
+                  (let ((raw (car pr))
+                        (repo1 (cdr pr)))
+                    (pk/pack-read-at-rec raw k off oid20 (gitfsrepo-limits repo1) depth
+                                         active-ofs active-oids cache repo1 fs-resolve-rec)))))
+             (let* ((cl (obj/clamp-limits (gitfsrepo-limits repo)))
+                    (max-dec (obj/gitlimits-max-decompressed-bytes cl))
+                    (spent (if (fx> depth 0) (pk/pack-cache-chain-bytes cache) 0)))
+               (if (fx> spent max-dec)
+                 (res/Err "git: delta chain exceeds max-decompressed-bytes")
+                 (let* ((rem (fx- max-dec spent))
+                        (loose-lim (if (fx> depth 0)
+                                     (obj/limits-with-max-decompressed-bytes cl (fx+ rem 64))
+                                     cl)))
+                   (match (read-loose-obj-with repo oid20 loose-lim)
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok o)
+                      (if (and (fx> depth 0) (fx> (obj/gitobject-size o) rem))
+                        (res/Err "git: delta chain exceeds max-decompressed-bytes")
+                        (let ((c1 (if (fx> depth 0)
+                                    (pk/pack-cache-mark-base-bytes cache (obj/gitobject-size o))
+                                    (pk/pack-cache-mark-base cache))))
+                          (res/Ok (vec o repo c1)))))))))))))))
+
+  ;; Read raw 20-byte oid20 from repo, returning (object . updated-repo) with cached pack bytes and delta bases.
+  (def git-fs-read-object-cached ((repo GitFsRepo) (oid20 str)) -> (res/Result (pair obj/GitObject GitFsRepo) str) (!fs-ro !try)
+    (match (fs-resolve-rec repo oid20 0 (map) (map) (gitfsrepo-cache repo))
+      ((res/Err m) (res/Err m))
+      ((res/Ok r3)
+       (res/Ok (cons (at r3 0) (gitfsrepo-with-cache (at r3 1) (at r3 2)))))))
+
+  ;; Read raw 20-byte oid20 from repo without requiring the caller to thread updated cache state.
+  (def git-fs-read-object ((repo GitFsRepo) (oid20 str)) -> (res/Result obj/GitObject str) (!fs-ro !try)
+    (match (git-fs-read-object-cached repo oid20)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Read and parse <gitdir>/index (DIRC v2/v3) under repo's limits.
+  (def git-fs-read-index ((repo GitFsRepo)) -> (res/Result ix/GitIndex str) (!fs-ro !try)
+    (let ((p (path-join (gitfsrepo-gitdir repo) "index")))
+      (match (safe-mmap-file p 268435456)
+        ((res/Err m) (res/Err m))
+        ((res/Ok raw) (ix/index-parse-with raw (gitfsrepo-limits repo))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-Level Repository Walkers (Delegating to Pure git_rev)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read a batch of raw 20-byte OIDs, reusing lazily loaded packs and delta base cache across lookups.
+  (def git-fs-cat-file-batch ((repo GitFsRepo) (oids (list str))) -> (res/Result (list obj/GitObject) str) (!fs-ro !try)
+    (match (rev/cat-file-batch-with repo oids git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Walk commits reachable from tips in reverse committer-date order matching `git rev-list`.
+  (def git-fs-rev-list ((repo GitFsRepo) (tips (list str))) -> (res/Result (list str) str) (!fs-ro !try)
+    (match (rev/revwalk-date-with repo tips (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Walk commits reachable from tips in topological order (children before parents).
+  (def git-fs-rev-list-topo ((repo GitFsRepo) (tips (list str))) -> (res/Result (list str) str) (!fs-ro !try)
+    (match (rev/revwalk-topo-with repo tips (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Return true iff anc-oid is an ancestor of (or equal to) desc-oid.
+  (def git-fs-is-ancestor? ((repo GitFsRepo) (anc-oid str) (desc-oid str)) -> (res/Result bool str) (!fs-ro !try)
+    (match (rev/is-ancestor-with repo anc-oid desc-oid (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Compute lowest common ancestors (merge-bases) of oid-a and oid-b.
+  (def git-fs-merge-base ((repo GitFsRepo) (oid-a str) (oid-b str)) -> (res/Result (list str) str) (!fs-ro !try)
+    (match (rev/merge-base-with repo oid-a oid-b (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; List immediate entries of a tree-ish OID.
+  (def git-fs-ls-tree ((repo GitFsRepo) (tree-ish str)) -> (res/Result (list obj/GitTreeEntry) str) (!fs-ro !try)
+    (match (rev/ls-tree-with repo tree-ish (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Recursively list all leaves under tree-ish matching `git ls-tree -r`.
+  (def git-fs-ls-tree-recursive ((repo GitFsRepo) (tree-ish str)) -> (res/Result (list rev/GitTreePathEntry) str) (!fs-ro !try)
+    (match (rev/ls-tree-recursive-with repo tree-ish (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Compute structural tree-to-tree diff between two tree-ish OIDs.
+  (def git-fs-diff-trees ((repo GitFsRepo) (tree-a str) (tree-b str)) -> (res/Result (list rev/GitTreeDiffEntry) str) (!fs-ro !try)
+    (match (rev/diff-trees-with repo tree-a tree-b (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Compute unified tree-to-tree diff between two tree-ish OIDs using diff.
+  (def git-fs-diff-trees-unified ((repo GitFsRepo) (tree-a str) (tree-b str)) -> (res/Result str str) (!fs-ro !try)
+    (match (rev/diff-trees-unified-with repo tree-a tree-b (gitfsrepo-limits repo) git-fs-read-object-cached)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr))))))

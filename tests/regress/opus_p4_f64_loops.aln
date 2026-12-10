@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Unboxed f64 loop-carried parameters: accumulators, swapped pairs, compare-driven exits and non-f64 uses keep values.
+(def- fsum ((i i64) (n i64) (acc f64)) -> f64
+  (if (>= i n) acc (fsum (fx+ i 1) n (f64+ acc (f64* (f64 i) 0.5)))))
+(def- fib-f ((a f64) (b f64) (n i64)) -> f64
+  (if (<= n 0) a (fib-f b (f64+ a b) (fx- n 1))))
+(def- grow ((x f64) (lim f64) (k i64)) -> i64
+  (if (f64< lim x) k (grow (f64* x 1.5) lim (fx+ k 1))))
+(def- trail ((x f64) (n i64) (acc list)) -> list
+  (if (<= n 0) acc (trail (f64+ x 0.25) (fx- n 1) (cons x acc))))
+(def- halve ((x f64) (n i64))
+  (if (<= n 0) (values x n) (halve (f64/ x 2.0) (fx- n 1))))
+(def- negz ((x f64) (n i64)) -> f64
+  (if (<= n 0) x (negz (f64* x -1.0) (fx- n 1))))
+(def main ()
+  (bind (h k) (halve 10.0 3)
+    (list (fsum 0 100 0.0) (fsum 0 0 2.5) (fib-f 0.0 1.0 30) (grow 1.0 1000.0 0)
+          (trail 1.0 3 nil) h k (negz -0.0 3) (negz 0.0 2) (negz 0.0 1))))

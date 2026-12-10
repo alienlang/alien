@@ -1,0 +1,938 @@
+;;; tests/ml/m13_cr13_dcn_bgrad_wire_test.aln -- CR13-W1 DCN-V2 fusion, LT_GEMM_ACC and bgradb plan wiring.
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m13_cr13_dcn_bgrad_wire_test.aln --run main
+;;;
+;;; Gate 1 (CPU only):
+;;;   * ml.plan_dcn_fuse compiles and runs under --caps none (0 !dyn);
+;;;   * fuse-acc-bgrad-lines rewrites (GEMM / LT_GEMM [+ CAST f32] + add -> LT_GEMM_ACC, GEMM + K-axis
+;;;     REDUCE_AXIS sum -> ALLOC + LT_GEMM bgradb) and refusals (barriers, multi-consumer and output intermediates,
+;;;     size / dtype mismatches, an operand defined after the fused position); the bias gradient is never a p: input;
+;;;   * dcn-collect / acc-collect / bg-collect Tensor-DAG matchers and the dcn-fused-plan builder structure;
+;;;   * CPU daemon parity of every rewrite against the original lines;
+;;;   * plan-fuse-gates switch gating (ALIEN_ML_PLAN_DCN_FUSE / _ACC_FUSE / _BGRAD_FUSE independent, LT_FUSE=0 and
+;;;     ALIEN_ML_FUSE=0 disable every LT_GEMM pass, LT_GEMM_NO_LT=1 disables bgradb) and the overflow-safe f32 bound.
+;;; Gate 2 (live CUDA; [SKIP] on CPU-only CI unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * dcn-fused-plan-compile! infer + train (f32, bf16, f16; [out, in] and prepacked [in, out] weights) against a
+;;;     float64 host reference, CUDA Graph capture with bit-identical replays;
+;;;   * automatic ml-plan-compile! DCN cross, LT_GEMM_ACC and bgradb fusion (fewer plan ops) against float64, with
+;;;     the expected op counts following this process's switches (rerun under ALIEN_ML_PLAN_BGRAD_FUSE=0,
+;;;     ALIEN_ML_PLAN_ACC_FUSE=0, ALIEN_ML_PLAN_LT_FUSE=0 or ALIEN_ML_PLAN_LT_GEMM_NO_LT=1), and lt = nil plans with no
+;;;     LT_GEMM fusion;
+;;;   * zero leaked handles, compute-sanitizer memcheck 0 errors;
+;;;   * ALIEN_ML_CR13_BENCH=1: DCN-16L [2048, 4096] x 16 infer / train head-to-head numbers (bf16, f16, strict f32)
+;;;     against the recorded PyTorch baselines.
+
+(import ml.plan_dcn_fuse :as pdf)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.bf16_lower :as bl)
+(import ml.exec_rt :as xr)
+(import ml.cuda_dcn_fused :as dcn)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a diagnostic message.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr13_dcn_bgrad_wire_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr13_dcn_bgrad_wire_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 13)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; n labels in {0, 1}.
+(def- labels ((seed i64) (n i64)) -> f32-vec
+  (labels-fill! (f32-vec-make n 0.0) 0 n (lcg seed)))
+
+;; Tail loop of labels.
+(def- labels-fill! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
+  (if (fx>= i n) v (labels-fill! (put v i (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0)) (fx+ i 1) n (lcg x))))
+
+;; Count of non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) acc (count-sub hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; Number of lines starting with prefix.
+(def- count-prefix ((ls (list str)) (pre str) (acc i64)) -> i64
+  (if (null ls) acc (count-prefix (cdr ls) pre (if (s/starts-with (car ls) pre) (fx+ acc 1) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: purity, plan-line rewrites, DAG matchers, builder structure
+;; ---------------------------------------------------------------------------
+
+;; Source of the --caps none purity probe.
+(def- caps-probe-src () -> str
+  (cat "(import ml.plan_dcn_fuse :as pdf)\n"
+       "(import ml.cuda_dcn_fused :as dcn)\n"
+       "(def main () -> str\n"
+       "  (let* ((f (pdf/fuse-acc-bgrad-lines (list \"GEMM p:0 p:1 4 8 16 0 0\" \"EW_BINARY add r:0 p:2\") (list 1)\n"
+       "              (list (cons \"p:0\" \"f32\") (cons \"p:1\" \"f32\") (cons \"p:2\" \"f32\")) (list (cons \"p:2\" 32)) t t nil nil))\n"
+       "         (c (pdf/make-dcncfg 'bf16 'f32 'bf16 64 128 2 t 'bf16 nil))\n"
+       "         (p (pdf/dcn-fused-plan c (list 1 2 3 4)))\n"
+       "         (k (dcn/dcn-kernel-verified (pdf/dcn-dy-kernel-ast 'bf16 128))))\n"
+       "    (if (and (fx= (pdf/pdfused-n-acc f) 1) (fx> (length (pdf/dcnplan-lines p)) 10) (eq (car k) 'ok))\n"
+       "      \"CR13_CAPS_NONE_OK\" (error \"probe\"))))\n"))
+
+;; Compiles and runs the --caps none purity probe and checks the module carries no !dyn.
+(def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((src-text (read-file "lib/ml/plan_dcn_fuse.aln")))
+    (check "plan_dcn_fuse carries 0 !dyn" (fx= (count-sub src-text "!dyn" 0 0) 0))
+    (if (not (sh/exec-p "build/alien"))
+      (progn (print "[SKIP] --caps none probe: build/alien not found") t)
+      (let* ((src (sh/path-join dir "caps_probe.aln"))
+             (_w (check "write caps probe" (sh/write-atomic src (caps-probe-src) 384)))
+             (r (sh/exec-cmd (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
+        (check (cat "--caps none probe: " (at r 1) (at r 2)) (and (fx= 0 (at r 0)) (s/contains (at r 1) "CR13_CAPS_NONE_OK")))
+        (print "[PASS] Gate 1a: ml.plan_dcn_fuse passes --caps none (0 !dyn)")
+        t))))
+
+;; Plan input dtypes used by the rewrite cases.
+(def- case-dts () -> (list any)
+  (list (cons "p:0" "f32") (cons "p:1" "f32") (cons "p:2" "f32") (cons "p:3" "bf16") (cons "p:4" "bf16")
+        (cons "p:5" "bf16") (cons "p:6" "f32")))
+
+;; Plan input element counts used by the rewrite cases.
+(def- case-nels () -> (list any)
+  (list (cons "p:2" 32) (cons "p:5" 32) (cons "p:6" 31)))
+
+;; Runs one rewrite case and checks lines, outputs and fusion counts.
+(def- rw-case ((label str) (lines (list str)) (outs (list i64)) (want (list str)) (want-outs (list i64))
+               (n-acc i64) (n-bg i64)) -> bool (!io)
+  (let ((r (pdf/fuse-acc-bgrad-lines lines outs (case-dts) (case-nels) t t nil (s/starts-with label "acc16"))))
+    (check (cat label ": lines " (format-sexp (pdf/pdfused-lines r))) (equal (pdf/pdfused-lines r) want))
+    (check (cat label ": outs " (format-sexp (pdf/pdfused-out-regs r))) (equal (pdf/pdfused-out-regs r) want-outs))
+    (check (cat label ": counts") (and (fx= (pdf/pdfused-n-acc r) n-acc) (fx= (pdf/pdfused-n-bgrad r) n-bg)))
+    t))
+
+;; Positive LT_GEMM_ACC / bgradb rewrites.
+(def- rewrite-cases! () -> bool !io
+  (rw-case "acc f32" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:2") '(1)
+           (list "LT_GEMM_ACC none p:0 p:1 none p:2 4 8 16 0 0") '(0) 1 0)
+  (rw-case "acc swapped + consumer" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add p:2 r:0" "EW_UNARY relu r:1") '(2)
+           (list "LT_GEMM_ACC none p:0 p:1 none p:2 4 8 16 0 0" "EW_UNARY relu r:0") '(1) 1 0)
+  (rw-case "acc16 widen bf16" (list "GEMM p:3 p:4 4 8 16 0 1" "CAST f32 r:0" "EW_BINARY add r:1 p:2") '(2)
+           (list "LT_GEMM_ACC none p:3 p:4 none p:2 4 8 16 0 1 f32") '(0) 1 0)
+  (rw-case "acc LT_GEMM bias" (list "LT_GEMM bias p:0 p:1 p:6 4 8 16 0 0" "EW_BINARY add r:0 p:2") '(1)
+           (list "LT_GEMM_ACC bias p:0 p:1 p:6 p:2 4 8 16 0 0") '(0) 1 0)
+  (rw-case "bgradb reduce after" (list "GEMM p:0 p:1 4 8 16 1 0" "REDUCE_AXIS sum p:1 1 16 8" "EW_UNARY relu r:0") '(1 2)
+           (list "ALLOC f32 8" "LT_GEMM bgradb p:0 p:1 r:0 4 8 16 1 0" "EW_UNARY relu r:1") '(0 2) 0 1)
+  (rw-case "bgradb reduce before" (list "REDUCE_AXIS sum p:1 1 16 8" "GEMM p:0 p:1 4 8 16 0 0" "EW_UNARY exp r:0") '(1 2)
+           (list "ALLOC f32 8" "LT_GEMM bgradb p:0 p:1 r:0 4 8 16 0 0" "EW_UNARY exp r:0") '(1 2) 0 1)
+  (rw-case "bgradb tb=1" (list "GEMM p:0 p:1 4 8 16 0 1" "REDUCE_AXIS sum p:1 8 16 1") '(0 1)
+           (list "ALLOC f32 8" "LT_GEMM bgradb p:0 p:1 r:0 4 8 16 0 1") '(1 0) 0 1)
+  (print "[PASS] Gate 1b: LT_GEMM_ACC (f32, widened bf16, LT_GEMM bias) and bgradb (reduce before / after, tb=0/1) rewrites")
+  t)
+
+;; Rewrites that must be refused (the plan stays byte-identical).
+(def- refusal-cases! () -> bool !io
+  (let ((same (lambda ((label str) (ls (list str)) (outs (list i64))) -> bool
+                (rw-case label ls outs ls outs 0 0))))
+    (funcall same "acc: GEMM output is a plan output" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:2") '(0 1))
+    (funcall same "acc: two consumers" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:2" "EW_UNARY exp r:0") '(1 2))
+    (funcall same "acc: residual size mismatch" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:6") '(1))
+    (funcall same "acc16: residual dtype mismatch" (list "GEMM p:3 p:4 4 8 16 0 0" "EW_BINARY add r:0 p:2") '(1))
+    (funcall same "acc: 16-bit result without half (double rounding kept)"
+             (list "GEMM p:3 p:4 4 8 16 0 1" "CAST f32 r:0" "EW_BINARY add r:1 p:2") '(2))
+    (funcall same "acc: unknown residual size" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:0") '(1))
+    (funcall same "acc: self add" (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 r:0") '(1))
+    (funcall same "acc: activation epilogue" (list "LT_GEMM relu p:0 p:1 none 4 8 16 0 0" "EW_BINARY add r:0 p:2") '(1))
+    (funcall same "acc: in-place barrier between"
+             (list "GEMM p:0 p:1 4 8 16 0 0" "ROWWISE_ADAGRAD_STEP p:2 p:1 p:0 1 1 0.1 1e-8" "EW_BINARY add r:0 p:2") '(1 2))
+    (funcall same "acc: KERNEL_LAUNCH write barrier"
+             (list "GEMM p:0 p:1 4 8 16 0 0" "ALLOC f32 32" "KERNEL_LAUNCH 1 1 1 1 32 1 1 0 2 r:f32:p:2 w:f32:p:2"
+                   "EW_BINARY add r:0 p:2") '(3))
+    (funcall same "bgradb: wrong axis" (list "GEMM p:0 p:1 4 8 16 0 0" "REDUCE_AXIS sum p:1 16 8 1") '(0 1))
+    (funcall same "bgradb: max reduce" (list "GEMM p:0 p:1 4 8 16 0 0" "REDUCE_AXIS max p:1 1 16 8") '(0 1))
+    (funcall same "bgradb: A defined after the reduce"
+             (list "REDUCE_AXIS sum p:1 1 16 8" "EW_UNARY exp p:0" "GEMM r:1 p:1 4 8 16 0 0") '(0 2))
+    (funcall same "bgradb: TOPK barrier"
+             (list "GEMM p:0 p:1 4 8 16 0 0" "TOPK_F32 p:0 1 2 1 r:0" "REDUCE_AXIS sum p:1 1 16 8") '(0 2))
+    (funcall same "opaque CPU_FUSED" (list "GEMM p:0 p:1 4 8 16 0 0" "CPU_FUSED x" "EW_BINARY add r:0 p:2") '(2))
+    (print "[PASS] Gate 1c: rewrites refused across outputs, multi-consumers, size / dtype mismatch, barriers, order")
+    t))
+
+;; Checks one plan-fuse-gates result (dcn acc acc-half bgrad) against want.
+(def- gate-case ((label str) (fuse-p bool) (lt-p bool) (dcn (? str)) (acc (? str)) (bg (? str)) (no-lt (? str))
+                 (want (list bool))) -> bool !io
+  (let ((got (pdf/plan-fuse-gates fuse-p lt-p dcn acc bg no-lt)))
+    (check (cat "gates " label ": " (format-sexp got)) (equal got want))))
+
+;; fuse-acc-bgrad-lines counts on a plan holding one residual add and one bias-gradient pair.
+(def- pass-counts ((acc bool) (bg bool)) -> (list any)
+  (let* ((ls (list "GEMM p:0 p:1 4 8 16 0 0" "EW_BINARY add r:0 p:2" "GEMM p:0 p:1 4 8 16 1 0" "REDUCE_AXIS sum p:1 1 16 8"))
+         (r (pdf/fuse-acc-bgrad-lines ls '(1 2 3) (case-dts) (case-nels) acc bg nil nil)))
+    (list (pdf/pdfused-n-acc r) (pdf/pdfused-n-bgrad r) (equal (pdf/pdfused-lines r) ls))))
+
+;; Switch gating: ALIEN_ML_PLAN_{DCN,ACC,BGRAD}_FUSE are independent, ALIEN_ML_PLAN_LT_FUSE=0 (lt-p nil) and
+;; ALIEN_ML_FUSE=0 (fuse-p nil) disable every LT_GEMM-emitting pass, ALIEN_ML_PLAN_LT_GEMM_NO_LT=1 disables bgradb;
+;; the acc / bgrad line passes run independently and the f32 2^27 FMA bound never overflows.
+(def- gate-cases! () -> bool !io
+  (gate-case "defaults" t t nil nil nil nil (list t t nil t))
+  (gate-case "ACC_FUSE=all" t t nil "all" nil nil (list t t t t))
+  (gate-case "BGRAD_FUSE=0 keeps acc" t t nil nil "0" nil (list t t nil nil))
+  (gate-case "ACC_FUSE=0 keeps bgradb" t t nil "0" nil nil (list t nil nil t))
+  (gate-case "DCN_FUSE=off keeps acc + bgradb" t t "off" nil nil nil (list nil t nil t))
+  (gate-case "LT_FUSE=0" t nil nil "all" nil nil (list nil nil nil nil))
+  (gate-case "ALIEN_ML_FUSE=0" nil t nil nil nil nil (list nil nil nil nil))
+  (gate-case "LT_GEMM_NO_LT=1" t t nil "all" nil "1" (list t t t nil))
+  (gate-case "LT_GEMM_NO_LT=0" t t nil nil nil "0" (list t t nil t))
+  (gate-case "LT_GEMM_NO_LT empty" t t nil nil nil "" (list t t nil t))
+  (check "acc + bgrad passes" (equal (pass-counts t t) (list 1 1 nil)))
+  (check "acc pass only" (equal (pass-counts t nil) (list 1 0 nil)))
+  (check "bgrad pass only" (equal (pass-counts nil t) (list 0 1 nil)))
+  (check "no pass" (equal (pass-counts nil nil) (list 0 0 t)))
+  (let* ((big "1048576")
+         (ls (list (cat "GEMM p:0 p:1 " big " " big " " big " 0 0") "EW_BINARY add r:0 p:7"))
+         (dts (list (cons "p:0" "f32") (cons "p:1" "f32") (cons "p:7" "f32")))
+         (nels (list (cons "p:7" 1099511627776))))
+    (check "2^60-FMA f32 GEMM keeps the GEMM verb (no fixnum wrap)"
+           (fx= (pdf/pdfused-n-acc (pdf/fuse-acc-bgrad-lines ls '(1) dts nels t t nil nil)) 0))
+    (check "2^60-FMA f32 GEMM fuses with big-f32"
+           (fx= (pdf/pdfused-n-acc (pdf/fuse-acc-bgrad-lines ls '(1) dts nels t t t nil)) 1)))
+  (print "[PASS] Gate 1g: DCN / ACC / BGRAD / LT_FUSE / NO_LT switch gating, independent passes, overflow-safe f32 bound")
+  t)
+
+;; One 16-bit-pure (or f32) DCN cross layer, as the full-model harnesses build it.
+(def- cross ((dt sym) (x0 ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+  (if (eq dt 'f32)
+    (ops/t-add (ops/t-mul x0 (ops/t-linear x w b)) x)
+    (let ((y0 (ops/t-matmul x (ten/t-transpose w -2 -1))))
+      (bl/t-to (ops/t-add (ops/t-mul (bl/t-to-f32 x0) (ops/t-add (bl/t-to-f32 y0) (bl/t-to-f32 b))) (bl/t-to-f32 x)) dt))))
+
+;; Stack of layers cross layers.
+(def- stack ((dt sym) (x0 ten/Tensor) (x ten/Tensor) (ws (list ten/Tensor)) (bs (list ten/Tensor))) -> ten/Tensor
+  (if (null ws) x (stack dt x0 (cross dt x0 x (car ws) (car bs)) (cdr ws) (cdr bs))))
+
+;; DCN forward: stacked cross layers and the f32 logit head.
+(def- dcn-forward ((dt sym) (x ten/Tensor) (ws (list ten/Tensor)) (bs (list ten/Tensor)) (hw ten/Tensor) (hb ten/Tensor))
+  -> ten/Tensor
+  (let* ((x0 (bl/t-to x dt)) (xl (stack dt x0 x0 ws bs)))
+    (bl/t-to-f32 (bl/prec-linear dt xl hw hb))))
+
+;; n fresh placeholder-shaped pure tensors of dtype dt.
+(def- pure-ts ((n i64) (sh (list i64)) (dt sym) (seed i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (fx<= n 0)
+    acc
+    (pure-ts (fx- n 1) sh dt (fx+ seed 1)
+             (cons (bl/t-to (ten/tensor-from-f32-list sh (f32-vec->list (rnd seed (fx* (car sh) (if (null (cdr sh)) 1 (cadr sh))) 0.1))) dt) acc))))
+
+;; f32-vec as an f64 list.
+(def- f32-vec->list ((v f32-vec)) -> (list f64)
+  (vec-list-loop v (fx- (len v) 1) nil))
+
+;; Tail loop of f32-vec->list.
+(def- vec-list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (vec-list-loop v (fx- i 1) (cons (f64 (at v i)) acc))))
+
+;; DAG matchers on 3-layer DCN graphs, matmul + residual and matmul + sum(B, 0) graphs.
+(def- dag-cases! () -> bool !io
+  (let* ((check-dcn (lambda ((dt sym)) -> bool
+                      (let* ((x (ten/tensor-from-f32-list (list 8 16) (f32-vec->list (rnd 3 128 1.0))))
+                             (ws (pure-ts 3 (list 16 16) dt 10 nil))
+                             (bs (pure-ts 3 (list 16) 'f32 20 nil))
+                             (hw (car (pure-ts 1 (list 1 16) dt 30 nil)))
+                             (out (dcn-forward dt x ws bs hw (car (pure-ts 1 (list 1) 'f32 40 nil))))
+                             (ms (pdf/dcn-collect (list out) (fz/fz-use-counts (list out)) (map))))
+                        (check (cat "dcn-collect " (str dt) " finds 3 layers, got " (str (length ms))) (fx= (length ms) 3))
+                        (check (cat "dcn-collect " (str dt) " dims") (and (fx= (pdf/dcnmatch-m (car ms)) 8) (fx= (pdf/dcnmatch-n (car ms)) 16)))
+                        t))))
+    (funcall check-dcn 'bf16)
+    (funcall check-dcn 'f16)
+    (funcall check-dcn 'f32)
+    (let* ((a (ten/tensor-from-f32-list (list 8 16) (f32-vec->list (rnd 5 128 1.0))))
+           (b (ten/tensor-from-f32-list (list 16 8) (f32-vec->list (rnd 6 128 1.0))))
+           (c (ten/tensor-from-f32-list (list 8 8) (f32-vec->list (rnd 7 64 1.0))))
+           (bias (ten/tensor-from-f32-list (list 8) (f32-vec->list (rnd 8 8 1.0))))
+           (mm (ops/t-matmul a b))
+           (r1 (ops/t-add mm c))
+           (r2 (ops/t-add (ops/t-matmul a b) bias))
+           (dy (ten/tensor-from-f32-list (list 8 8) (f32-vec->list (rnd 9 64 1.0))))
+           (dw (ops/t-matmul (ten/t-transpose a -2 -1) (ops/t-relu dy)))
+           (db (ops/t-sum (ops/t-relu dy) 0 nil)))
+      (check "acc-collect matmul + residual" (fx= (length (pdf/acc-collect (list r1) (fz/fz-use-counts (list r1)) (map) nil nil)) 1))
+      (check "acc-collect refuses a broadcast bias" (fx= (length (pdf/acc-collect (list r2) (fz/fz-use-counts (list r2)) (map) nil nil)) 0))
+      (check "acc-collect refuses an output matmul"
+             (fx= (length (pdf/acc-collect (list r1 mm) (fz/fz-use-counts (list r1 mm)) (map) nil nil)) 0))
+      (check "bg-collect pairs matmul(x^T, dZ) with sum(dZ, 0)" (fx= (length (pdf/bg-collect (list dw db) (map))) 1))
+      (check "bg-collect needs the matching B" (fx= (length (pdf/bg-collect (list dw (ops/t-sum dy 0 nil)) (map))) 0))
+      (print "[PASS] Gate 1d: dcn-collect (bf16, f16, f32), acc-collect and bg-collect DAG matchers")
+      t)))
+
+;; dcn-fused-plan structure and configuration errors.
+(def- builder-cases! () -> bool !io
+  (let* ((ci (pdf/make-dcncfg 'bf16 'f32 'f32 64 128 4 nil 'bf16 nil))
+         (ct (pdf/make-dcncfg 'f16 'f16 'f16 64 128 4 t 'f32 nil))
+         (pi (pdf/dcn-fused-plan ci (list 7)))
+         (pt (pdf/dcn-fused-plan ct (list 1 2 3 4)))
+         (lt (pdf/dcnplan-lines pt)))
+    (check "infer lines" (fx= (length (pdf/dcnplan-lines pi)) (fx+ 2 (fx* 3 4))))
+    (check "infer outputs" (equal (pdf/dcnplan-out-dtypes pi) '(f32)))
+    (check "train outputs" (fx= (length (pdf/dcnplan-out-regs pt)) (fx+ 3 (fx* 2 4))))
+    (check "train LT_GEMM_ACC per non-first layer" (fx= (count-prefix lt "LT_GEMM_ACC none" 0) 3))
+    (check "train no weight casts" (fx= (count-prefix lt "CAST" 0) 1))
+    (check "train out dtypes" (equal (pdf/dcnplan-out-dtypes pt) (cons 'f32 (rep-sym 'f32 10 nil))))
+    (check "cfg error: odd 16-bit cols" (not (equal (pdf/dcn-cfg-error (pdf/make-dcncfg 'bf16 'bf16 'bf16 8 6 1 nil 'bf16 nil)) "")))
+    (check "cfg error: f64" (not (equal (pdf/dcn-cfg-error (pdf/make-dcncfg 'f64 'f32 'f32 8 8 1 nil 'f32 nil)) "")))
+    (check "cfg error: layers" (not (equal (pdf/dcn-cfg-error (pdf/make-dcncfg 'f32 'f32 'f32 8 8 0 nil 'f32 nil)) "")))
+    (check "cfg ok" (equal (pdf/dcn-cfg-error ct) ""))
+    (print "[PASS] Gate 1e: dcn-fused-plan infer / train structure (LT_GEMM_ACC dX, no weight casts) and config errors")
+    t))
+
+;; n copies of x.
+(def- rep-sym ((x sym) (n i64) (acc (list sym))) -> (list sym)
+  (if (fx<= n 0) acc (rep-sym x (fx- n 1) (cons x acc))))
+
+;; Uploads f32-vec as dt.
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v)) (t (rt/rt-upload-f32 sess v)))))
+
+;; Downloads a dt handle widened to f32.
+(def- dn! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok (cat "download " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h)) (t (rt/rt-download-f32 sess h)))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Runs single-output plan lines once on handles and returns the output handle.
+(def- run-lines! ((sess rt/RtSession) (nin i64) (outs (list i64)) (lines (list str)) (ins (list i64))) -> (list i64)
+  (!io !fs !net !try)
+  (let* ((p (ok (cat "PLAN_CREATE " (car lines)) (rt/rt-plan-create sess nin outs lines)))
+         (r (ok "PLAN_RUN" (rt/rt-plan-run sess p ins nil))))
+    (ok "PLAN_FREE" (rt/rt-plan-free sess p))
+    r))
+
+;; Largest |a - b| / max(1, |b|).
+(def- max-rel ((a f32-vec) (b f32-vec)) -> f64
+  (if (not (fx= (len a) (len b))) 1.0e30 (max-rel-loop a b 0 0.0)))
+
+;; Tail loop of max-rel.
+(def- max-rel-loop ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (len b))
+    m
+    (let* ((d (abs64 (f64- (f64 (at a i)) (f64 (at b i))))) (r (f64/ d (max64 1.0 (abs64 (f64 (at b i)))))))
+      (max-rel-loop a b (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
+
+;; CPU daemon parity of rewritten lines against the original lines (f32 ACC bit-exact, bf16 / bgradb tolerance).
+(def- cpu-parity! ((cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 24) (n 40) (k 32)
+         (a (up! cpu 'f32 (rnd 1 (fx* m k) 0.5))) (b (up! cpu 'f32 (rnd 2 (fx* k n) 0.5))) (c (up! cpu 'f32 (rnd 3 (fx* m n) 0.5)))
+         (dts (list (cons "p:0" "f32") (cons "p:1" "f32") (cons "p:2" "f32")))
+         (nels (list (cons "p:2" (fx* m n))))
+         (orig (list (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 0 0") "EW_BINARY add r:0 p:2"))
+         (f (pdf/fuse-acc-bgrad-lines orig '(1) dts nels t t nil nil))
+         (y0 (car (run-lines! cpu 3 '(1) orig (list a b c))))
+         (y1 (car (run-lines! cpu 3 (pdf/pdfused-out-regs f) (pdf/pdfused-lines f) (list a b c))))
+         (borig (list (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 1 0") (cat "REDUCE_AXIS sum p:1 1 " (str k) " " (str n))))
+         (bdts (list (cons "p:0" "f32") (cons "p:1" "f32")))
+         (bf (pdf/fuse-acc-bgrad-lines borig '(0 1) bdts nil t t nil nil))
+         (a2 (up! cpu 'f32 (rnd 4 (fx* m k) 0.5)))
+         (r0 (run-lines! cpu 2 '(0 1) borig (list a2 b)))
+         (r1 (run-lines! cpu 2 (pdf/pdfused-out-regs bf) (pdf/pdfused-lines bf) (list a2 b))))
+    (check "cpu ACC rewrite formed" (fx= (pdf/pdfused-n-acc f) 1))
+    (check "cpu ACC f32 bit-exact" (equal (dn! cpu 'f32 y0) (dn! cpu 'f32 y1)))
+    (check "cpu bgradb rewrite formed" (fx= (pdf/pdfused-n-bgrad bf) 1))
+    (check "cpu bgradb D exact" (equal (dn! cpu 'f32 (car r0)) (dn! cpu 'f32 (car r1))))
+    (check "cpu bgradb dbias" (f64< (max-rel (dn! cpu 'f32 (cadr r1)) (dn! cpu 'f32 (cadr r0))) 1.0e-5))
+    (free-all! cpu (append (list a b c y0 y1 a2) (append r0 r1)))
+    (print "[PASS] Gate 1f: CPU daemon parity: LT_GEMM_ACC f32 bit-exact, bgradb D exact + dbias <= 1e-5")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; float64 host reference of the DCN-V2 stack (forward, loss and every gradient)
+;; ---------------------------------------------------------------------------
+
+;; out[i, j] = sum_q a[i * sai + q * saq] * b[q * sbq + j * sbj] over q < k, for i < m, j < n.
+(def- mm64 ((a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (sai i64) (saq i64) (sbq i64) (sbj i64)) -> f64-vec
+  (mm64-loop a b (f64-vec-make (fx* m n) 0.0) 0 m n k sai saq sbq sbj))
+
+;; Row-major element loop of mm64.
+(def- mm64-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (e i64) (m i64) (n i64) (k i64) (sai i64) (saq i64) (sbq i64) (sbj i64))
+  -> !f64-vec
+  (if (fx>= e (fx* m n))
+    out
+    (let* ((i (fx/ e n)) (j (fxmod e n)))
+      (mm64-loop a b (put out e (dot64 a b (fx* i sai) saq (fx* j sbj) sbq k 0.0)) (fx+ e 1) m n k sai saq sbq sbj))))
+
+;; Strided dot product.
+(def- dot64 ((a f64-vec) (b f64-vec) (ia i64) (sa i64) (ib i64) (sb i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (dot64 a b (fx+ ia sa) sa (fx+ ib sb) sb (fx- k 1) (f64+ acc (f64* (at a ia) (at b ib))))))
+
+;; f32-vec widened to f64.
+(def- w64 ((v f32-vec)) -> f64-vec
+  (w64-loop v (f64-vec-make (len v) 0.0) 0))
+
+;; Tail loop of w64.
+(def- w64-loop ((v f32-vec) (o !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i (len v)) o (w64-loop v (put o i (f64 (at v i))) (fx+ i 1))))
+
+;; x' = x0 * (y + b[col]) + x (or the elementwise product g * x0 when mode is 'mul).
+(def- ew64 ((x0 f64-vec) (y f64-vec) (b f64-vec) (x f64-vec) (n i64) (mode sym)) -> f64-vec
+  (ew64-loop x0 y b x (f64-vec-make (len x0) 0.0) 0 n mode))
+
+;; Tail loop of ew64.
+(def- ew64-loop ((x0 f64-vec) (y f64-vec) (b f64-vec) (x f64-vec) (o !f64-vec) (i i64) (n i64) (mode sym)) -> !f64-vec
+  (if (fx>= i (len x0))
+    o
+    (ew64-loop x0 y b x (put o i (if (eq mode 'mul) (f64* (at y i) (at x0 i))
+                                    (f64+ (f64* (at x0 i) (f64+ (at y i) (at b (fxmod i n)))) (at x i))))
+               (fx+ i 1) n mode)))
+
+;; a + b elementwise.
+(def- add64 ((a f64-vec) (b f64-vec)) -> f64-vec
+  (add64-loop a b (f64-vec-make (len a) 0.0) 0))
+
+;; Tail loop of add64.
+(def- add64-loop ((a f64-vec) (b f64-vec) (o !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i (len a)) o (add64-loop a b (put o i (f64+ (at a i) (at b i))) (fx+ i 1))))
+
+;; Column sums of an [m, n] matrix.
+(def- colsum64 ((a f64-vec) (m i64) (n i64)) -> f64-vec
+  (mm64 (f64-vec-make m 1.0) a 1 n m 0 1 n 1))
+
+;; Forward x_0 .. x_L (list, x_L first).
+(def- fwd64 ((x0 f64-vec) (x f64-vec) (ws (list f64-vec)) (bs (list f64-vec)) (m i64) (n i64) (acc (list f64-vec)))
+  -> (list f64-vec)
+  (if (null ws)
+    (cons x acc)
+    (let ((y (mm64 x (car ws) m n n n 1 1 n)))
+      (fwd64 x0 (ew64 x0 y (car bs) x n 'dcn) (cdr ws) (cdr bs) m n (cons x acc)))))
+
+;; Logits z = x_L hw^T + hb.
+(def- logits64 ((xl f64-vec) (hw f64-vec) (hb f64-vec) (m i64) (n i64)) -> f64-vec
+  (let ((z (mm64 xl hw m 1 n n 1 1 n))) (add64 z (f64-vec-make m (at hb 0)))))
+
+;; (loss . dz) of mean BCE-with-logits.
+(def- bce64 ((z f64-vec) (y f64-vec)) -> (pair f64 f64-vec)
+  (bce64-loop z y (f64-vec-make (len z) 0.0) 0 0.0))
+
+;; Tail loop of bce64.
+(def- bce64-loop ((z f64-vec) (y f64-vec) (dz !f64-vec) (i i64) (acc f64)) -> (pair f64 f64-vec)
+  (let ((n (f64 (len z))))
+    (if (fx>= i (len z))
+      (cons (f64/ acc n) dz)
+      (let* ((zv (at z i)) (yv (at y i)) (sg (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zv)))))
+             (l (f64+ (f64- (max64 zv 0.0) (f64* zv yv)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 (abs64 zv))))))))
+        (bce64-loop z y (put dz i (f64/ (f64- sg yv) n)) (fx+ i 1) (f64+ acc l))))))
+
+;; Backward over layers (xs = x_{L-1} .. x_0, wsr = W_{L-1} .. W_0); returns (dW_0 db_0 .. dW_{L-1} db_{L-1}).
+(def- bwd64 ((x0 f64-vec) (xs (list f64-vec)) (wsr (list f64-vec)) (g f64-vec) (m i64) (n i64) (acc (list f64-vec)))
+  -> (list f64-vec)
+  (if (null xs)
+    acc
+    (let* ((dy (ew64 x0 g x0 x0 n 'mul))
+           (dw (mm64 dy (car xs) n n m 1 n n 1))
+           (db (colsum64 dy m n))
+           (gn (add64 g (mm64 dy (car wsr) m n n n 1 n 1))))
+      (bwd64 x0 (cdr xs) (cdr wsr) gn m n (cons dw (cons db acc))))))
+
+;; float64 reference: infer (z) or train (loss dW_0 db_0 .. dhw dhb), from the exact f32 values the device sees.
+(def- ref64 ((x0 f64-vec) (ws (list f64-vec)) (bs (list f64-vec)) (hw f64-vec) (hb f64-vec) (y f64-vec) (m i64) (n i64)
+             (train bool)) -> (list f64-vec)
+  (let* ((xs (fwd64 x0 x0 ws bs m n nil)) (z (logits64 (car xs) hw hb m n)))
+    (if (not train)
+      (list z)
+      (let* ((lz (bce64 z y)) (dz (cdr lz))
+             (dhw (mm64 dz (car xs) 1 n m 1 1 n 1))
+             (g (mm64 dz hw m n 1 1 1 n 1))
+             (grads (bwd64 x0 (cdr xs) (reverse ws) g m n nil)))
+        (cons (f64-vec-make 1 (car lz)) (append grads (list dhw (f64-vec-make 1 (colsum1 dz)))))))))
+
+;; Sum of a vector.
+(def- colsum1 ((v f64-vec)) -> f64
+  (at (colsum64 v (len v) 1) 0))
+
+;; Relative L2 error of a device f32-vec against an f64 reference.
+(def- rel-l2 ((a f32-vec) (b f64-vec)) -> f64
+  (if (not (fx= (len a) (len b))) 1.0e30 (rel-l2-loop a b 0 0.0 0.0)))
+
+;; Tail loop of rel-l2.
+(def- rel-l2-loop ((a f32-vec) (b f64-vec) (i i64) (num f64) (den f64)) -> f64
+  (if (fx>= i (len b))
+    (let ((r (f64sqrt (f64/ num (max64 den 1.0e-30))))) (if (f64= r r) r 1.0e30))
+    (let ((d (f64- (f64 (at a i)) (at b i)))) (rel-l2-loop a b (fx+ i 1) (f64+ num (f64* d d)) (f64+ den (f64* (at b i) (at b i)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: live CUDA
+;; ---------------------------------------------------------------------------
+
+;; Small DCN problem: host values (x, W_l, b_l, head.w, head.b, y) for rows m, cols n, layers L.
+(struct Prob (m i64) (n i64) (l i64) (x f32-vec) (ws (list f32-vec)) (bs (list f32-vec)) (hw f32-vec) (hb f32-vec) (y f32-vec))
+
+;; Deterministic DCN problem (uniform weights with the DCN-V2 harness standard deviation 0.25 / sqrt(n)).
+(def- new-prob ((m i64) (n i64) (l i64)) -> Prob
+  (make-prob m n l (rnd 101 (fx* m n) 1.0) (rnd-list 200 (fx* n n) (f64/ 0.43 (f64sqrt (f64 n))) l nil)
+             (rnd-list 300 n 0.05 l nil) (rnd 401 n (f64/ 1.7 (f64sqrt (f64 n)))) (rnd 402 1 0.1) (labels 403 m)))
+
+;; l random vectors.
+(def- rnd-list ((seed i64) (n i64) (scale f64) (l i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (fx<= l 0) (reverse acc) (rnd-list (fx+ seed 7) n scale (fx- l 1) (cons (rnd seed n scale) acc))))
+
+;; Host transpose of a row-major [r, c] matrix.
+(def- transpose-host ((v f32-vec) (r i64) (c i64)) -> f32-vec
+  (tr-loop v (f32-vec-make (len v) 0.0) 0 r c))
+
+;; Tail loop of transpose-host.
+(def- tr-loop ((v f32-vec) (o !f32-vec) (e i64) (r i64) (c i64)) -> !f32-vec
+  (if (fx>= e (len v)) o (tr-loop v (put o (fx+ (fx* (fxmod e c) r) (fx/ e c)) (at v e)) (fx+ e 1) r c)))
+
+;; Uploads a list of vectors as dt tensors of shape sh.
+(def- up-ts! ((sess rt/RtSession) (dt sym) (vs (list f32-vec)) (sh (list i64)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (!io !fs !net !try)
+  (if (null vs) (reverse acc) (up-ts! sess dt (cdr vs) sh (cons (ten/tensor-from-rt-handle (up! sess dt (car vs)) dt sh) acc))))
+
+;; Device-rounded copies (dt round trip) of vectors, widened to f64 for the reference.
+(def- q64-all! ((sess rt/RtSession) (dt sym) (vs (list f32-vec)) (acc (list f64-vec))) -> (list f64-vec) (!io !fs !fs-ro !net !try)
+  (if (null vs) (reverse acc) (q64-all! sess dt (cdr vs) (cons (q64! sess dt (car vs)) acc))))
+
+;; dt round trip of one vector, widened to f64.
+(def- q64! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> f64-vec (!io !fs !fs-ro !net !try)
+  (let* ((h (up! sess dt v)) (r (dn! sess dt h))) (rt/rt-free sess h) (w64 r)))
+
+;; Handles of tensors.
+(def- hs-of ((ts (list ten/Tensor))) -> (list i64)
+  (if (null ts) nil (cons (ten/tensor-rt-handle (car ts)) (hs-of (cdr ts)))))
+
+;; Downloads output tensors widened to f32.
+(def- dn-ts! ((sess rt/RtSession) (ts (list ten/Tensor)) (acc (list f32-vec))) -> (list f32-vec) (!io !fs-ro !net !try)
+  (if (null ts) (reverse acc) (dn-ts! sess (cdr ts) (cons (dn! sess (ten/tensor-dtype (car ts)) (ten/tensor-rt-handle (car ts))) acc))))
+
+;; Integer field of PLAN_INFO.
+(def- plan-field ((sess rt/RtSession) (plan i64) (field str)) -> i64 (!io !net !try)
+  (let* ((info (ok "PLAN_INFO" (rt/rt-plan-info sess plan))) (i (string-find info (cat field "=") 0)))
+    (if (fx< i 0) -1
+      (let ((v (s/parse-int-strict (car (s/split-ws (sub info (fx+ i (fx+ (len field) 1)) (len info)))))))
+        (if (null v) -1 v)))))
+
+;; Active handle count of the daemon.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
+
+;; Checks each output against its reference within tol; reports the worst error.
+(def- cmp-all ((label str) (got (list f32-vec)) (want (list f64-vec)) (tol-first f64) (tol f64) (i i64) (worst f64)) -> f64
+  (if (null want)
+    worst
+    (let ((e (rel-l2 (car got) (car want))))
+      (check (cat label " output " (str i) " rel_l2=" (str e)) (f64< e (if (fx= i 0) tol-first tol)))
+      (cmp-all label (cdr got) (cdr want) tol-first tol (fx+ i 1) (max64 worst e)))))
+
+;; Plan inputs for problem pb: x f32, W (layout kn = [in, out]), b, head.w, head.b, [y].
+(def- prob-inputs! ((sess rt/RtSession) (pb Prob) (dt sym) (bdt sym) (kn bool) (train bool)) -> (list ten/Tensor)
+  (!io !fs !net !try)
+  (let ((n (prob-n pb)))
+    (append (list (ten/tensor-from-rt-handle (up! sess 'f32 (prob-x pb)) 'f32 (list (prob-m pb) n)))
+            (append (up-ts! sess dt (if kn (tr-list (prob-ws pb) n nil) (prob-ws pb)) (list n n) nil)
+                    (append (up-ts! sess bdt (prob-bs pb) (list n) nil)
+                            (append (list (ten/tensor-from-rt-handle (up! sess dt (prob-hw pb)) dt (list 1 n))
+                                          (ten/tensor-from-rt-handle (up! sess bdt (prob-hb pb)) bdt (list 1)))
+                                    (if train (list (ten/tensor-from-rt-handle (up! sess 'f32 (prob-y pb)) 'f32 (list (prob-m pb) 1)))
+                                      nil)))))))
+
+;; Host transposes of square weights.
+(def- tr-list ((ws (list f32-vec)) (n i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (null ws) (reverse acc) (tr-list (cdr ws) n (cons (transpose-host (car ws) n n) acc))))
+
+;; f64 reference of pb at the device-rounded parameter values (gradients of W transposed when kn).
+(def- prob-ref! ((sess rt/RtSession) (pb Prob) (dt sym) (bdt sym) (kn bool) (train bool)) -> (list f64-vec)
+  (!io !fs !fs-ro !net !try)
+  (let* ((n (prob-n pb)) (m (prob-m pb))
+         (r (ref64 (q64! sess dt (prob-x pb)) (q64-all! sess dt (prob-ws pb) nil) (q64-all! sess bdt (prob-bs pb) nil)
+                   (q64! sess dt (prob-hw pb)) (q64! sess bdt (prob-hb pb)) (w64 (prob-y pb)) m n train)))
+    (if (and train kn) (tr-grads r n 0 nil) r)))
+
+;; Transposes the dW entries (odd positions 1, 3, ..) of a train reference list.
+(def- tr-grads ((r (list f64-vec)) (n i64) (i i64) (acc (list f64-vec))) -> (list f64-vec)
+  (cond
+    ((null r) (reverse acc))
+    ((and (fx= (fxmod i 2) 1) (fx= (len (car r)) (fx* n n))) (tr-grads (cdr r) n (fx+ i 1) (cons (tr64 (car r) n) acc)))
+    (t (tr-grads (cdr r) n (fx+ i 1) (cons (car r) acc)))))
+
+;; Transpose of a square f64 matrix.
+(def- tr64 ((v f64-vec) (n i64)) -> f64-vec
+  (tr64-loop v (f64-vec-make (len v) 0.0) 0 n))
+
+;; Tail loop of tr64.
+(def- tr64-loop ((v f64-vec) (o !f64-vec) (e i64) (n i64)) -> !f64-vec
+  (if (fx>= e (len v)) o (tr64-loop v (put o (fx+ (fx* (fxmod e n) n) (fx/ e n)) (at v e)) (fx+ e 1) n)))
+
+;; One explicit dcn-fused-plan-compile! case: f64 parity, CUDA Graph capture, bit-identical replays, 0 leaks.
+(def- explicit-case! ((cg rt/RtSession) (pb Prob) (dt sym) (train bool) (kn bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live cg))
+         (bdt (if train dt 'f32))
+         (ins0 (prob-inputs! cg pb dt bdt (and kn train) train))
+         (pk (and kn (not train)))
+         (wsp (if pk (ok "prepack" (xr/dcn-prepack-weights! cg (sub-list ins0 1 (prob-l pb)))) nil))
+         (ins (if pk (append (list (car ins0)) (append wsp (drop-n ins0 (fx+ 1 (prob-l pb))))) ins0))
+         (cfg (pdf/make-dcncfg dt 'f32 bdt (prob-m pb) (prob-n pb) (prob-l pb) train dt kn))
+         (pl (ok "dcn-fused-plan-compile!" (xr/dcn-fused-plan-compile! cg cfg)))
+         (o1 (ok "run1" (xr/ml-plan-run! cg pl ins nil)))
+         (o2 (ok "run2" (xr/ml-plan-run! cg pl ins nil)))
+         (o3 (ok "run3" (xr/ml-plan-run! cg pl ins nil)))
+         (v1 (dn-ts! cg o1 nil)) (v2 (dn-ts! cg o2 nil)) (v3 (dn-ts! cg o3 nil))
+         (ref (prob-ref! cg pb dt bdt kn train))
+         (lbl (cat "explicit " (str dt) (if train " train" " infer") (if kn " w-kn" "")))
+         (worst (cmp-all lbl v1 ref (if (eq dt 'f32) 1.0e-5 3.0e-2) (if (eq dt 'f32) 1.0e-5 5.0e-2) 0 0.0))
+         (caps (plan-field cg (xr/rtplan-plan-id pl) "captures")))
+    (check (cat lbl " CUDA Graph captured (" (str caps) ")") (fx= caps 1))
+    (check (cat lbl " replays bit-identical") (and (equal v1 v2) (equal v1 v3)))
+    (check (cat lbl " fused DCN cross launches") (fx= (at (xr/rtplan-fused-ops pl) 2) (prob-l pb)))
+    (check (cat lbl " LT_GEMM_ACC dX") (fx= (at (xr/rtplan-fused-ops pl) 0) (if train (fx- (prob-l pb) 1) 0)))
+    (ok "free plan" (xr/ml-plan-free! cg pl))
+    (free-all! cg (append (hs-of ins) (append (hs-of o1) (append (hs-of o2) (append (hs-of o3) (if pk (hs-of (sub-list ins0 1 (prob-l pb))) nil))))))
+    (check (cat lbl " handle leak " (str h0) " -> " (str (live cg))) (fx= h0 (live cg)))
+    (print (cat "[PASS] " lbl ": worst rel_l2 vs float64 = " (str worst) " (CUDA Graph, 3 bit-identical replays, 0 leaks)"))
+    t))
+
+;; Elements [i, i + n) of xs.
+(def- sub-list ((xs (list ten/Tensor)) (i i64) (n i64)) -> (list ten/Tensor)
+  (take-n (drop-n xs i) n nil))
+
+;; xs without its first n elements.
+(def- drop-n ((xs (list ten/Tensor)) (n i64)) -> (list ten/Tensor)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; First n elements of xs.
+(def- take-n ((xs (list ten/Tensor)) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; plan-fuse-gates (dcn acc acc-half bgrad) for this process environment, as ml-plan-compile! reads it.
+(def- env-gates () -> (list bool) (!fs-ro !try)
+  (let ((env (fz/fz-env-read)))
+    (pdf/plan-fuse-gates (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (fz/fz-env-flag-on-p env "ALIEN_ML_PLAN_LT_FUSE")
+                         (fz/fz-env-lookup env "ALIEN_ML_PLAN_DCN_FUSE") (fz/fz-env-lookup env "ALIEN_ML_PLAN_ACC_FUSE")
+                         (fz/fz-env-lookup env "ALIEN_ML_PLAN_BGRAD_FUSE") (fz/fz-env-lookup env "ALIEN_ML_PLAN_LT_GEMM_NO_LT"))))
+
+;; ml-plan-compile-opts! fuse = t, lt = nil (the ALIEN_ML_PLAN_LT_FUSE=0 mode) forms no DCN / LT_GEMM_ACC / bgradb op
+;; and still matches float64; returns the worst relative L2 error.
+(def- no-lt-check! ((cg rt/RtSession) (label str) (ins (list ten/Tensor)) (outs (list ten/Tensor)) (ref (list f64-vec))
+                    (tol f64)) -> f64 (!io !fs !fs-ro !net !try)
+  (let* ((pn (ok "lt=nil compile" (xr/ml-plan-compile-opts! cg ins outs t nil)))
+         (on (ok "lt=nil run" (xr/ml-plan-run! cg pn ins nil)))
+         (e (cmp-all (cat label " lt=nil") (dn-ts! cg on nil) ref tol tol 0 0.0)))
+    (check (cat label " lt=nil fused ops " (format-sexp (xr/rtplan-fused-ops pn))) (equal (xr/rtplan-fused-ops pn) (list 0 0 0)))
+    (ok "free" (xr/ml-plan-free! cg pn))
+    (free-all! cg (hs-of on))
+    e))
+
+;; Automatic ml-plan-compile! DCN cross fusion on a small DCN graph against the unfused lowering and float64;
+;; dcn-on is the expected ALIEN_ML_PLAN_DCN_FUSE gate.
+(def- auto-dcn-case! ((cg rt/RtSession) (pb Prob) (dt sym) (dcn-on bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live cg))
+         (ins (prob-inputs! cg pb dt 'f32 nil nil))
+         (l (prob-l pb))
+         (out (dcn-forward dt (car ins) (sub-list ins 1 l) (sub-list ins (fx+ 1 l) l) (at ins (fx+ 1 (fx* 2 l)))
+                           (at ins (fx+ 2 (fx* 2 l)))))
+         (pf (ok "fused compile" (xr/ml-plan-compile! cg ins (list out))))
+         (pu (ok "unfused compile" (xr/ml-plan-compile-opts! cg ins (list out) nil nil)))
+         (of (ok "fused run" (xr/ml-plan-run! cg pf ins nil)))
+         (ou (ok "unfused run" (xr/ml-plan-run! cg pu ins nil)))
+         (ref (prob-ref! cg pb dt 'f32 nil nil))
+         (tol (if (eq dt 'f32) 1.0e-5 3.0e-2))
+         (ef (cmp-all (cat "auto DCN " (str dt) " fused") (dn-ts! cg of nil) ref tol tol 0 0.0))
+         (eu (cmp-all (cat "auto DCN " (str dt) " unfused") (dn-ts! cg ou nil) ref tol tol 0 0.0))
+         (en (no-lt-check! cg (cat "auto DCN " (str dt)) ins (list out) ref tol)))
+    (check (cat "auto DCN " (str dt) " fused cross layers " (format-sexp (xr/rtplan-fused-ops pf)))
+           (fx= (at (xr/rtplan-fused-ops pf) 2) (if dcn-on l 0)))
+    (check (cat "auto DCN " (str dt) " unfused has no fused cross") (fx= (at (xr/rtplan-fused-ops pu) 2) 0))
+    (ok "free" (xr/ml-plan-free! cg pf))
+    (ok "free" (xr/ml-plan-free! cg pu))
+    (free-all! cg (append (hs-of ins) (append (hs-of of) (hs-of ou))))
+    (check (cat "auto DCN " (str dt) " handle leak") (fx= h0 (live cg)))
+    (print (cat "[PASS] auto ml-plan-compile! DCN " (str dt) ": " (str (at (xr/rtplan-fused-ops pf) 2)) " of " (str l)
+                " cross layers fused, rel_l2 fused=" (str ef) " unfused=" (str eu) " lt=nil=" (str en)))
+    t))
+
+;; Compiles outs fused, unfused and with lt = nil, checks the fused-op counts and float64 parity, frees everything.
+(def- auto-pair! ((cg rt/RtSession) (label str) (ins (list ten/Tensor)) (outs (list ten/Tensor)) (ref (list f64-vec))
+                  (tol f64) (idx i64) (want i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live cg))
+         (pf (ok "fused compile" (xr/ml-plan-compile! cg ins outs)))
+         (pu (ok "unfused compile" (xr/ml-plan-compile-opts! cg ins outs nil nil)))
+         (of (ok "fused run" (xr/ml-plan-run! cg pf ins nil)))
+         (of2 (ok "fused run2" (xr/ml-plan-run! cg pf ins nil)))
+         (ou (ok "unfused run" (xr/ml-plan-run! cg pu ins nil)))
+         (vf (dn-ts! cg of nil))
+         (ef (cmp-all (cat label " fused") vf ref tol tol 0 0.0))
+         (eu (cmp-all (cat label " unfused") (dn-ts! cg ou nil) ref tol tol 0 0.0))
+         (en (no-lt-check! cg label ins outs ref tol)))
+    (check (cat label " fused ops " (format-sexp (xr/rtplan-fused-ops pf))) (fx= (at (xr/rtplan-fused-ops pf) idx) want))
+    (check (cat label " unfused ops") (fx= (at (xr/rtplan-fused-ops pu) idx) 0))
+    (check (cat label " replay identical") (equal vf (dn-ts! cg of2 nil)))
+    (ok "free" (xr/ml-plan-free! cg pf))
+    (ok "free" (xr/ml-plan-free! cg pu))
+    (free-all! cg (append (hs-of of) (append (hs-of of2) (hs-of ou))))
+    (check (cat label " handle leak") (fx= h0 (live cg)))
+    (print (cat "[PASS] auto " label ": rel_l2 fused=" (str ef) " unfused=" (str eu) " lt=nil=" (str en)))
+    t))
+
+;; Device-rounded f64 copy of a dt tensor's host values.
+(def- q! ((cg rt/RtSession) (dt sym) (v f32-vec)) -> f64-vec (!io !fs !fs-ro !net !try)
+  (q64! cg dt v))
+
+;; Automatic LT_GEMM_ACC (matmul + residual) and bgradb (matmul(x^T, dZ) + sum(dZ, 0)) fusion for dtype dt under
+;; the env-gates switches gs; a 16-bit residual sum fuses only under ALIEN_ML_PLAN_ACC_FUSE=all (rounds once, not twice).
+(def- auto-acc-bg-case! ((cg rt/RtSession) (dt sym) (gs (list bool))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 64) (k 96) (n 128)
+         (av (rnd 11 (fx* m k) 0.5)) (bv (rnd 12 (fx* k n) 0.5)) (cv (rnd 13 (fx* m n) 0.5)) (dv (rnd 14 (fx* m n) 0.5))
+         (a (ten/tensor-from-rt-handle (up! cg dt av) dt (list m k)))
+         (b (ten/tensor-from-rt-handle (up! cg dt bv) dt (list k n)))
+         (c (ten/tensor-from-rt-handle (up! cg dt cv) dt (list m n)))
+         (dz (ten/tensor-from-rt-handle (up! cg dt dv) dt (list m n)))
+         (tol (if (eq dt 'f32) 1.0e-5 1.0e-2))
+         (aq (q! cg dt av)) (bq (q! cg dt bv)) (cq (q! cg dt cv)) (dq (q! cg dt dv))
+         (acc-ref (add64 (mm64 aq bq m n k k 1 n 1) cq))
+         (dw-ref (mm64 aq dq k n m 1 k n 1)))
+    (auto-pair! cg (cat "LT_GEMM_ACC " (str dt)) (list a b c) (list (ops/t-add (ops/t-matmul a b) c)) (list acc-ref) tol 0
+                (if (and (at gs 1) (or (at gs 2) (eq dt 'f32))) 1 0))
+    (auto-pair! cg (cat "LT_GEMM bgradb " (str dt)) (list a dz)
+                (list (ops/t-matmul (ten/t-transpose a -2 -1) dz) (ops/t-sum dz 0 nil)) (list dw-ref (colsum64 dq m n)) tol 1
+                (if (at gs 3) 1 0))
+    (free-all! cg (hs-of (list a b c dz)))
+    t))
+
+;; Writes a launcher wrapper exporting env (or wrapping a tool) before execing the daemon binary.
+(def- launcher! ((dir str) (name str) (body str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check (cat "write " name) (sh/write-atomic path (cat "#!/bin/sh\n" body "\n") 448))
+    path))
+
+;; Single-quoted shell word.
+(def- shq ((x str)) -> str
+  (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
+
+;; Locates compute-sanitizer on PATH or the standard CUDA toolkit paths, or "".
+(def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "compute-sanitizer")))
+    (cond
+      ((and (not (null p)) (not (equal p ""))) p)
+      ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+      ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+      (t ""))))
+
+;; Runs small explicit and automatic plans in a daemon under compute-sanitizer memcheck; requires 0 errors.
+(def- memcheck! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((cs (find-compute-sanitizer)))
+    (if (equal cs "")
+      (progn (print "[SKIP] compute-sanitizer memcheck: compute-sanitizer not found") t)
+      (let* ((log (sh/path-join dir "memcheck.log"))
+             (wrap (launcher! dir "cuda-memcheck" (cat "exec " (shq cs) " --tool memcheck --log-file " (shq log) " " (shq bin) " \"$@\"")))
+             (sess (ok "memcheck daemon" (rt/rt-start wrap "cuda")))
+             (pb (new-prob 32 64 2))
+             (_a (mc-case! sess pb 'bf16 t))
+             (_b (mc-case! sess pb 'f32 nil))
+             (_c (auto-acc-bg-case! sess 'bf16 (env-gates)))
+             (_s (rt/rt-stop sess))
+             (txt (wait-log log 100)))
+        (check (cat "memcheck: " txt) (s/contains txt "ERROR SUMMARY: 0 errors"))
+        (print "[PASS] compute-sanitizer --tool memcheck: ERROR SUMMARY: 0 errors (explicit DCN train / infer, auto ACC / bgradb)")
+        t))))
+
+;; One explicit plan run without CUDA Graph checks (memcheck daemon).
+(def- mc-case! ((sess rt/RtSession) (pb Prob) (dt sym) (train bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bdt (if train dt 'f32))
+         (ins (prob-inputs! sess pb dt bdt nil train))
+         (pl (ok "compile" (xr/dcn-fused-plan-compile! sess (pdf/make-dcncfg dt 'f32 bdt (prob-m pb) (prob-n pb) (prob-l pb) train dt nil))))
+         (o (ok "run" (xr/ml-plan-run! sess pl ins nil)))
+         (e (cmp-all "memcheck" (dn-ts! sess o nil) (prob-ref! sess pb dt bdt nil train) 3.0e-2 5.0e-2 0 0.0)))
+    (ok "free" (xr/ml-plan-free! sess pl))
+    (free-all! sess (append (hs-of ins) (hs-of o)))
+    t))
+
+;; Reads the memcheck log once its ERROR SUMMARY line is written (polls up to tries x 100 ms).
+(def- wait-log ((path str) (tries i64)) -> str (!fs-ro !exec !try)
+  (let ((txt (if (sh/exists-p path) (read-file path) "")))
+    (if (or (s/contains txt "ERROR SUMMARY") (fx<= tries 0))
+      txt
+      (progn (sh/exec-cmd (list "sleep" "0.1") "") (wait-log path (fx- tries 1))))))
+
+;; ---------------------------------------------------------------------------
+;; DCN-16L head-to-head benchmark (ALIEN_ML_CR13_BENCH=1)
+;; ---------------------------------------------------------------------------
+
+;; Median of a non-empty i64 list.
+(def- median ((xs (list i64))) -> i64
+  (at (isort xs nil) (fx/ (length xs) 2)))
+
+;; Insertion sort.
+(def- isort ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (isort (cdr xs) (ins1 (car xs) acc))))
+
+;; Inserts x into sorted xs.
+(def- ins1 ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins1 x (cdr xs)))))
+
+;; n synchronous PLAN_RUN wall times in microseconds (outputs freed after each call).
+(def- time-runs! ((sess rt/RtSession) (pl xr/RtPlan) (ins (list ten/Tensor)) (n i64) (acc (list i64))) -> (list i64)
+  (!io !fs !net !try)
+  (if (fx<= n 0)
+    acc
+    (let* ((t0 (sys-time-ns)) (o (ok "bench run" (xr/ml-plan-run! sess pl ins nil))) (t1 (sys-time-ns)))
+      (free-all! sess (hs-of o))
+      (time-runs! sess pl ins (fx- n 1) (cons (fx/ (fx- t1 t0) 1000) acc)))))
+
+;; Runs the plan until t-end (steady-state heat).
+(def- heat! ((sess rt/RtSession) (pl xr/RtPlan) (ins (list ten/Tensor)) (t-end i64)) -> bool (!io !fs !net !try)
+  (if (fx>= (sys-time-ns) t-end) t (let ((_r (time-runs! sess pl ins 2 nil))) (heat! sess pl ins t-end))))
+
+;; Device copy of f32 handle h cast to dt (a fresh buffer even when dt is f32).
+(def- dev-cast! ((sess rt/RtSession) (h i64) (dt sym) (sh (list i64))) -> ten/Tensor (!io !fs !net !try)
+  (let* ((n (if (null (cdr sh)) (car sh) (fx* (car sh) (cadr sh))))
+         (line (if (eq dt 'f32) (cat "COPY_STRIDED p:0 1 0 " (str n) " 1 " (str n) " 0 1") (cat "CAST " (str dt) " p:0"))))
+    (ten/tensor-from-rt-handle (car (run-lines! sess 1 '(0) (list line) (list h))) dt sh)))
+
+;; n device casts of one f32 handle.
+(def- dev-casts! ((sess rt/RtSession) (h i64) (dt sym) (sh (list i64)) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (!io !fs !net !try)
+  (if (fx<= n 0) acc (dev-casts! sess h dt sh (fx- n 1) (cons (dev-cast! sess h dt sh) acc))))
+
+;; DCN-16L inputs from the f32 host handles hs = (x W b hw hb y) for dt (each layer gets its own device copy).
+(def- bench-inputs! ((sess rt/RtSession) (hs (list i64)) (dt sym) (bdt sym) (train bool)) -> (list ten/Tensor) (!io !fs !net !try)
+  (append (list (dev-cast! sess (at hs 0) 'f32 (list 2048 4096)))
+          (append (dev-casts! sess (at hs 1) dt (list 4096 4096) 16 nil)
+                  (append (dev-casts! sess (at hs 2) bdt (list 4096) 16 nil)
+                          (append (list (dev-cast! sess (at hs 3) dt (list 1 4096)) (dev-cast! sess (at hs 4) bdt (list 1)))
+                                  (if train (list (dev-cast! sess (at hs 5) 'f32 (list 2048 1))) nil))))))
+
+;; One DCN-16L [2048, 4096] x 16 cell: median wall microseconds of dcn-fused-plan-compile! plans.
+(def- bench-cell! ((cg rt/RtSession) (hs (list i64)) (dt sym) (train bool) (iters i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live cg))
+         (bdt (if train dt 'f32))
+         (kn (and (eq dt 'f32) (not train)))
+         (ins0 (bench-inputs! cg hs dt bdt train))
+         (wsp (if kn (ok "prepack" (xr/dcn-prepack-weights! cg (sub-list ins0 1 16))) nil))
+         (ins (if kn (append (list (car ins0)) (append wsp (drop-n ins0 17))) ins0))
+         (pl (ok "compile" (xr/dcn-fused-plan-compile! cg (pdf/make-dcncfg dt 'f32 bdt 2048 4096 16 train dt kn))))
+         (_w (time-runs! cg pl ins 3 nil))
+         (_h (heat! cg pl ins (fx+ (sys-time-ns) 1000000000)))
+         (us (median (time-runs! cg pl ins iters nil))))
+    (ok "free" (xr/ml-plan-free! cg pl))
+    (free-all! cg (append (hs-of ins) (if kn (hs-of (sub-list ins0 1 16)) nil)))
+    (check "bench handle leak" (fx= h0 (live cg)))
+    us))
+
+;; Prints one head-to-head line against the recorded PyTorch baseline.
+(def- report ((label str) (us i64) (pt i64) (target i64)) -> bool !io
+  (print (cat "[BENCH] DCN-16L " label ": Alien " (str us) " us vs PyTorch " (str pt) " us -> "
+              (str (f64/ (f64->int (f64* 100.0 (f64/ (f64 pt) (f64 us)))) 100.0)) "x ("
+              (if (fx< us pt) "WIN" "LOSS") ", target < " (str target) " us: " (if (fx< us target) "MET" "MISSED") ")"))
+  t)
+
+;; DCN-16L infer / train across bf16, f16 and strict f32 (every layer a device copy of one random weight).
+(def- bench! ((cg rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hs (list (up! cg 'f32 (rnd 101 (fx* 2048 4096) 1.0)) (up! cg 'f32 (rnd 200 (fx* 4096 4096) (f64/ 0.43 64.0)))
+                   (up! cg 'f32 (rnd 300 4096 0.05)) (up! cg 'f32 (rnd 401 4096 (f64/ 1.7 64.0))) (up! cg 'f32 (rnd 402 1 0.1))
+                   (up! cg 'f32 (labels 403 2048))))
+         (bi (bench-cell! cg hs 'bf16 nil 30)) (fi (bench-cell! cg hs 'f16 nil 30))
+         (bt (bench-cell! cg hs 'bf16 t 20)) (ft (bench-cell! cg hs 'f16 t 20))
+         (si (bench-cell! cg hs 'f32 nil 5)) (st (bench-cell! cg hs 'f32 t 3)))
+    (free-all! cg hs)
+    (report "infer bf16" bi 5171 5000)
+    (report "infer f16" fi 5171 5000)
+    (report "train bf16" bt 16451 15800)
+    (report "train f16" ft 16451 15800)
+    (report "infer strict f32" si 63587 61000)
+    (report "train strict f32" st 182813 178000)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Gate 2 on a CUDA Graph daemon: explicit and automatic plans, memcheck, optional benchmark.
+(def- gate-gpu! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((wrap (launcher! dir "cuda-cgraph" (cat "export ALIEN_ML_PLAN_CGRAPH=1\nexec " (shq bin) " \"$@\"")))
+         (cg (ok "cgraph daemon" (rt/rt-start wrap "cuda")))
+         (h0 (live cg))
+         (pb (new-prob 64 128 3)))
+    (explicit-case! cg pb 'f32 nil nil)
+    (explicit-case! cg pb 'f32 nil t)
+    (explicit-case! cg pb 'bf16 nil nil)
+    (explicit-case! cg pb 'f16 nil nil)
+    (explicit-case! cg pb 'f32 t nil)
+    (explicit-case! cg pb 'f32 t t)
+    (explicit-case! cg pb 'bf16 t nil)
+    (explicit-case! cg pb 'f16 t nil)
+    (explicit-case! cg pb 'bf16 t t)
+    (let ((gs (env-gates)))
+      (print (cat "[INFO] plan fusion gates (dcn acc acc-half bgrad): " (format-sexp gs)))
+      (auto-dcn-case! cg pb 'bf16 (car gs))
+      (auto-dcn-case! cg pb 'f16 (car gs))
+      (auto-dcn-case! cg pb 'f32 (car gs))
+      (auto-acc-bg-case! cg 'f32 gs)
+      (auto-acc-bg-case! cg 'bf16 gs)
+      (auto-acc-bg-case! cg 'f16 gs))
+    (check (cat "Gate 2 handle leak " (str h0) " -> " (str (live cg))) (fx= h0 (live cg)))
+    (print "[PASS] Gate 2: explicit + automatic DCN / LT_GEMM_ACC / bgradb plans match float64, 0 leaked handles")
+    (if (equal (sh/getenv-or "ALIEN_ML_CR13_BENCH" "") "1")
+      (bench! cg)
+      (print "[SKIP] DCN-16L head-to-head benchmark (set ALIEN_ML_CR13_BENCH=1)"))
+    (rt/rt-stop cg)
+    (if (equal (sh/getenv-or "ALIEN_ML_CR13_MEMCHECK" "1") "0")
+      (print "[SKIP] compute-sanitizer memcheck (ALIEN_ML_CR13_MEMCHECK=0)")
+      (memcheck! dir bin))
+    t))
+
+;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr13-dcn"))
+         (_1 (caps-none! dir))
+         (_2 (rewrite-cases!))
+         (_3 (refusal-cases!))
+         (_3g (gate-cases!))
+         (_4 (dag-cases!))
+         (_5 (builder-cases!))
+         (bin (resolve-daemon!))
+         (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (_6 (cpu-parity! cpu))
+         (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
+         (probe (rt/rt-start bin "cuda")))
+    (cond
+      ((and (pairp probe) (eq (car probe) 'ok))
+       (rt/rt-stop (cdr probe))
+       (gate-gpu! dir bin))
+      (req-cuda
+       (rt/rt-stop cpu)
+       (sh/rm-rf dir)
+       (error (cat "m13_cr13_dcn_bgrad_wire_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA unavailable: " (format-sexp probe))))
+      (t (print (cat "[SKIP] live CUDA gate: CUDA unavailable (" (format-sexp probe) ")"))))
+    (rt/rt-stop cpu)
+    (sh/rm-rf dir)
+    (print "M13_CR13_DCN_BGRAD_WIRE_PASS")
+    0))
+
+;; |x|.
+(def- abs64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; max(a, b).
+(def- max64 ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))

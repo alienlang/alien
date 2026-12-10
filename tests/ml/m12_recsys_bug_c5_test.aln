@@ -1,0 +1,574 @@
+;;; tests/ml/m12_recsys_bug_c5_test.aln -- RecSys bug-hunt cycle 5 (real-GPU audit) deterministic regressions
+;;;
+;;; Each gate reproduces a bug confirmed by the cycle-5 hunt and fails on the pre-fix tree:
+;;;   C5-1 exec_rt CUDA lowering rejected every RecSys op ("ml-run!: unsupported op: embedding-bag", tbe-fwd,
+;;;        dot-interact-fwd/bwd, jagged-to-padded, padded-to-jagged, argsort, bucketize, rowwise-adagrad-*,
+;;;        embedding-bag-bwd, hstu-attn-bwd) and jagged hstu-attn-fwd, although the CUDA daemon runs their verbs.
+;;;        ml-run! and ml-plan-compile! on mock CUDA (and a physical GPU when present) must now match the CPU
+;;;        session, and an unsupported dtype must fail at lowering with a clear message (f64 embedding-bag,
+;;;        non-innermost argsort, i64 jagged-to-padded, f64 bucketize) without leaking handles. A plan whose
+;;;        hstu-attn-fwd offsets are a plan input must honour jagged run-time offsets (never a decomposition
+;;;        baked from uniform sample offsets).
+;;;   C5-2 Direct out-of-place TBE_BWD_ADAGRAD on CUDA called the optional cuMemcpyDtoDAsync_v2 export through a
+;;;        NULL pointer (daemon SEGV) on drivers without it; it must match the CPU daemon and keep the session alive.
+;;;        It also copied a non-f32 acc into an f32 slot (8-byte acc: overflow); f64 / i32 / bf16 acc and i32
+;;;        weights must fail with ERR_INVALID_ARG and leak no handles.
+;;;   C5-3 recsys_sharded_4gpu accepted a bottom MLP whose last width differs from emb-dim or a top MLP with more
+;;;        than one logit, failing late (or reading misshapen buffers); init must reject both up front.
+;;;   C5-4 A plan's persistent TBE_BWD_ADAGRAD scratch was zeroed only when first allocated, but its layout moves
+;;;        with numel(indices): a run with fewer indices than an earlier one accumulated gradients on top of the
+;;;        stale hash keys (-1 = NaN bits) and turned the updated rows into NaN. Varying-nnz plan runs (eager and
+;;;        with ALIEN_ML_PLAN_CGRAPH=1 recapture) must track the CPU plan on mock CUDA and a physical GPU, across
+;;;        16 -> 8 -> 16 and 0 -> 16 indices. A CUDA Graph launch aborted between the gradient accumulate and
+;;;        the update (mock ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH, first launch and replay) must leave the
+;;;        scratch dirty so the eager rerun re-zeroes it.
+;;; Every child daemon is stopped even when a gate fails.
+;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as ex)
+(import ml.recsys_sharded_4gpu :as rs4)
+
+;; Raises a tagged error unless ok holds.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "C5: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- expect-ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "C5 " label ": " (format-sexp r)))))
+
+;; Absolute value of an f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Max |a - b| / (1 + |b|) over two equal-length numeric lists (1e30 on a length mismatch or NaN).
+(def- max-rel ((a (list any)) (b (list any)) (best f64)) -> f64
+  (cond
+    ((and (null a) (null b)) best)
+    ((or (null a) (null b)) 1.0e30)
+    (t
+     (let* ((x (f64 (car a)))
+            (y (f64 (car b)))
+            (d (f64/ (fabs (f64- x y)) (f64+ 1.0 (fabs y))))
+            (d2 (if (f64= d d) d 1.0e30)))
+       (max-rel (cdr a) (cdr b) (if (f64> d2 best) d2 best))))))
+
+;; Deterministic f32 list of n values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> (list f64)
+  (rnd-at (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647) n scale nil))
+
+;; Tail loop of rnd.
+(def- rnd-at ((x i64) (n i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (rnd-at (fxand (fx+ (fx* x 1103515245) 12345) 2147483647) (fx- n 1) scale
+            (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
+
+;; Positive f32 tensor values in [0.05, 1.05).
+(def- rnd-pos ((seed i64) (n i64)) -> (list f64)
+  (pos-at (rnd seed n 0.5) nil))
+
+;; Tail loop of rnd-pos.
+(def- pos-at ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (pos-at (cdr xs) (cons (f64+ 0.55 (car xs)) acc))))
+
+;; f32 tensor from a shape and seed.
+(def- ft ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
+  (ten/tensor-from-f32-list shape (rnd seed (product shape 1) scale)))
+
+;; Product of a shape.
+(def- product ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (product (cdr xs) (fx* acc (car xs)))))
+
+;; i64 tensor from a list.
+(def- it ((xs (list i64))) -> ten/Tensor
+  (ten/tensor-from-i64-list (list (length xs)) xs))
+
+;; ml-run! of t on one session, returning its host values (raises on any error).
+(def- run-on ((label str) (sess rt/RtSession) (t ten/Tensor)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((r (expect-ok (cat label " ml-run!") (ex/ml-run! sess (list t) nil)))
+         (out (car r))
+         (v (expect-ok (cat label " to-host") (ex/ml-to-host-list! sess out)))
+         (_f (if (ten/tensor-is-rt-p out) (rt/rt-free sess (ten/tensor-rt-handle out)) nil)))
+    v))
+
+;; Asserts the CUDA session's ml-run! of t matches the CPU session within tol.
+(def- par! ((tag str) (label str) (cpu rt/RtSession) (dev rt/RtSession) (t ten/Tensor) (tol f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (run-on (cat label " cpu") cpu t))
+         (b (run-on (cat tag " " label) dev t))
+         (e (max-rel b a 0.0)))
+    (check (cat tag " " label ": max rel err " (str e) " (cuda " (format-sexp b) " vs cpu " (format-sexp a) ")")
+           (not (f64> e tol)))))
+
+;; C5-1: every RecSys op lowers on CUDA, runs on the device verbs and matches the CPU session.
+(def- lowering-gate! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live dev))
+         (tbl (ft (list 6 5) 11 1.0))
+         (vals (it (list 0 5 3 2 2 4 1)))
+         (offs (it (list 0 2 2 5 7)))
+         (vals32 (ten/tensor-from-i32-list (list 7) (list 0 5 3 2 2 4 1)))
+         (wts (ten/tensor-from-f32-list (list 7) (rnd-pos 12 7)))
+         (_1 (par! tag "embedding-bag sum" cpu dev (ops/t-embedding-bag tbl vals offs nil 'sum) 1.0e-6))
+         (_2 (par! tag "embedding-bag mean i32" cpu dev (ops/t-embedding-bag tbl vals32 offs nil 'mean) 1.0e-6))
+         (_3 (par! tag "embedding-bag weighted" cpu dev (ops/t-embedding-bag tbl vals offs wts 'sum) 1.0e-6))
+         (gout (ft (list 4 5) 13 1.0))
+         (_4 (par! tag "embedding-bag-bwd" cpu dev (ops/t-embedding-bag-bwd gout vals offs nil 6 'sum) 1.0e-6))
+         (grad (ft (list 6 5) 14 1.0))
+         (ss (ten/tensor-from-f32-list (list 6 1) (rnd-pos 15 6)))
+         (_5 (par! tag "rowwise-adagrad-state" cpu dev (ops/t-rowwise-adagrad-state tbl grad ss 0.01) 1.0e-6))
+         (_6 (par! tag "rowwise-adagrad-param" cpu dev (ops/t-rowwise-adagrad-param tbl grad ss 0.1 0.0 1.0e-8) 1.0e-6))
+         (jv (ft (list 7 3) 16 1.0))
+         (_7 (par! tag "jagged-to-padded" cpu dev (ops/t-jagged-to-padded jv offs 3 -1.5) 0.0))
+         (pd (ft (list 4 3 3) 17 1.0))
+         (_8 (par! tag "padded-to-jagged" cpu dev (ops/t-padded-to-jagged pd offs 7) 0.0))
+         (keys (ten/tensor-from-i64-list (list 2 5) (list 4 1 4 0 2 9 9 3 7 3)))
+         (_9 (par! tag "argsort desc" cpu dev (ops/t-argsort keys 1 t) 0.0))
+         (xs (ten/tensor-from-f32-list (list 5) (list -1.0 0.5 1.0 2.5 9.0)))
+         (bnd (ten/tensor-from-f32-list (list 3) (list 0.5 1.0 2.0)))
+         (_10 (par! tag "bucketize right" cpu dev (ops/t-bucketize xs bnd t) 0.0))
+         (ro (it (list 0 3 6)))
+         (tidx (it (list 0 2 1 2 0 1 2)))
+         (bo (it (list 0 2 2 3 5 7)))
+         (_11 (par! tag "tbe-fwd sum" cpu dev (ops/t-tbe-fwd tbl ro tidx bo nil 2 2 5 'sum) 1.0e-6))
+         (_12 (par! tag "tbe-fwd mean psw" cpu dev (ops/t-tbe-fwd tbl ro tidx bo wts 2 2 5 'mean) 1.0e-6))
+         (dense (ft (list 3 4) 18 1.0))
+         (sparse (ft (list 3 3 4) 19 1.0))
+         (_13 (par! tag "dot-interact-fwd" cpu dev (ops/t-dot-interact dense sparse) 1.0e-6))
+         (dio (ft (list 3 10) 20 1.0))
+         (_14 (par! tag "dot-interact-bwd" cpu dev (ops/t-dot-interact-bwd dio dense sparse) 1.0e-6))
+         (hoffs (it (list 0 3 3 7)))
+         (q (ft (list 7 2 8) 21 0.7))
+         (k (ft (list 7 2 8) 22 0.7))
+         (v (ft (list 7 2 8) 23 1.0))
+         (rb (ft (list 2 7) 24 0.3))
+         (_15 (par! tag "hstu jagged fwd" cpu dev (ops/t-hstu-attn q k v hoffs rb 0.3 1 t 4) 1.0e-5))
+         (hdo (ft (list 7 2 8) 25 1.0))
+         (_16 (par! tag "hstu jagged bwd" cpu dev (ops/t-hstu-attn-bwd hdo q k v hoffs rb 0.3 1 t 4) 1.0e-4))
+         (uoffs (it (list 0 3 6)))
+         (uq (ft (list 6 1 8) 26 0.7))
+         ;; The uniform-offset decomposition runs JIT PTX kernels, which only a physical GPU executes.
+         (_17 (if real (par! tag "hstu uniform fwd (decomposed)" cpu dev (ops/t-hstu-attn uq uq uq uoffs nil 0.5 0 t 3) 1.0e-4) t))
+         (tbl64 (ten/tensor-from-f64-list (list 6 5) (rnd 11 30 1.0)))
+         (_n1 (reject! tag "f64 embedding-bag" dev (ops/t-embedding-bag tbl64 vals offs nil 'sum) "requires f32"))
+         (_n2 (reject! tag "argsort along a non-innermost axis" dev (ops/t-argsort keys 0 t) "innermost axis"))
+         (jv64 (ten/tensor-from-i64-list (list 7 3) (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)))
+         (_n3 (reject! tag "i64 jagged-to-padded" dev (ops/t-jagged-to-padded jv64 offs 3 0.0) "requires f32"))
+         (xs64 (ten/tensor-from-f64-list (list 5) (list -1.0 0.5 1.0 2.5 9.0)))
+         (bnd64 (ten/tensor-from-f64-list (list 3) (list 0.5 1.0 2.0)))
+         (_n4 (reject! tag "f64 bucketize" dev (ops/t-bucketize xs64 bnd64 t) "requires f32")))
+    (check (cat tag " lowering (and its rejected lowerings) leaks no handles") (fx= n0 (live dev)))
+    (print (cat "[C5-1] " tag ": CUDA ml-run! lowers embedding-bag(+bwd), rowwise-adagrad, jagged<->padded, argsort, "
+                "bucketize, tbe-fwd, dot-interact fwd/bwd, jagged HSTU fwd/bwd and matches CPU PASS"))
+    t))
+
+;; Asserts ml-run! of t on dev fails at lowering with an error mentioning why.
+(def- reject! ((tag str) (label str) (dev rt/RtSession) (t ten/Tensor) (why str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((r (ex/ml-run! dev (list t) nil)))
+    (check (cat tag " " label " must fail at lowering with a clear message: " (format-sexp r))
+           (and (eq (car r) 'err) (s/contains (str (cdr r)) why)))))
+
+;; Compiles hstu-attn-fwd with sample offsets as a plan input on sess, runs it on run-offs and returns the output.
+(def- hstu-plan-out ((label str) (sess rt/RtSession) (comp-offs (list i64)) (run-offs (list i64))) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((q (ft (list 6 1 8) 71 0.7))
+         (k (ft (list 6 1 8) 72 0.7))
+         (v (ft (list 6 1 8) 73 1.0))
+         (offs (it comp-offs))
+         (out (ops/t-hstu-attn q k v offs nil 0.5 0 t 3))
+         (pl (expect-ok (cat label " hstu plan compile") (ex/ml-plan-compile! sess (list q k v offs) (list out))))
+         (ups (map-upload! label sess (list q k v (it run-offs)) nil))
+         (o (car (expect-ok (cat label " hstu plan run") (ex/ml-plan-run! sess pl ups nil))))
+         (vals (expect-ok (cat label " hstu plan out") (ex/ml-to-host-list! sess o))))
+    (map-free! sess (cons (ten/tensor-rt-handle o) (map-handles ups nil)))
+    (expect-ok (cat label " free hstu plan") (ex/ml-plan-free! sess pl))
+    vals))
+
+;; Uploads every tensor in ts, returning the device tensors in order.
+(def- map-upload! ((label str) (sess rt/RtSession) (ts (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (!io !fs !net !try)
+  (if (null ts)
+    (reverse acc)
+    (map-upload! label sess (cdr ts) (cons (expect-ok (cat label " upload") (ex/ml-upload-tensor! sess (car ts))) acc))))
+
+;; Runtime handles of device tensors.
+(def- map-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (list i64)
+  (if (null ts) (reverse acc) (map-handles (cdr ts) (cons (ten/tensor-rt-handle (car ts)) acc))))
+
+;; C5-1 (MEDIUM-1): a plan compiled with uniform sample offsets must honour jagged run-time offsets on CUDA,
+;; so plan-input offsets never take the uniform decomposition baked from the sample values.
+(def- hstu-plan-offsets-gate! ((tag str) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live dev))
+         (a (hstu-plan-out "cpu" cpu (list 0 3 6) (list 0 2 6)))
+         (b (hstu-plan-out tag dev (list 0 3 6) (list 0 2 6)))
+         (e (max-rel b a 0.0)))
+    (check (cat tag " hstu plan with jagged run-time offsets: max rel err " (str e)) (f64< e 1.0e-5))
+    (check (cat tag " hstu offsets plan leaks no handles") (fx= n0 (live dev)))
+    (print (cat "[C5-1] " tag ": ml-plan-compile! HSTU with plan-input offsets honours jagged run-time offsets PASS"))
+    t))
+
+;; C5-1 plan path: ml-plan-compile! of a TBE + interaction graph runs on CUDA and matches the CPU plan.
+(def- plan-gate! ((tag str) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (ft (list 8 4) 31 1.0))
+         (ro (it (list 0 4 8)))
+         (idx (it (list 0 3 1 2 2 1 0 3 1)))
+         (bo (it (list 0 2 3 5 7 9)))
+         (dense (ft (list 2 4) 32 1.0))
+         (pooled (ops/t-tbe-fwd w ro idx bo nil 2 2 4 'sum))
+         (out (ops/t-dot-interact dense pooled))
+         (pc (expect-ok "cpu plan compile" (ex/ml-plan-compile! cpu (list dense) (list out))))
+         (pd (expect-ok (cat tag " plan compile") (ex/ml-plan-compile! dev (list dense) (list out))))
+         (uc (expect-ok "cpu upload dense" (ex/ml-upload-tensor! cpu dense)))
+         (ud (expect-ok (cat tag " upload dense") (ex/ml-upload-tensor! dev dense)))
+         (oc (car (expect-ok "cpu plan run" (ex/ml-plan-run! cpu pc (list uc) nil))))
+         (od (car (expect-ok (cat tag " plan run") (ex/ml-plan-run! dev pd (list ud) nil))))
+         (vc (expect-ok "cpu plan out" (ex/ml-to-host-list! cpu oc)))
+         (vd (expect-ok (cat tag " plan out") (ex/ml-to-host-list! dev od)))
+         (e (max-rel vd vc 0.0)))
+    (check (cat tag " plan TBE + interaction: max rel err " (str e)) (f64< e 1.0e-6))
+    (map-free! cpu (list (ten/tensor-rt-handle oc) (ten/tensor-rt-handle uc)))
+    (map-free! dev (list (ten/tensor-rt-handle od) (ten/tensor-rt-handle ud)))
+    (expect-ok "free cpu plan" (ex/ml-plan-free! cpu pc))
+    (expect-ok (cat tag " free plan") (ex/ml-plan-free! dev pd))
+    (print (cat "[C5-1] " tag ": ml-plan-compile! TBE + dot-interaction on CUDA matches CPU PASS"))
+    t))
+
+;; Uploads f32 values and returns the handle.
+(def- up-f32 ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (expect-ok "upload f32" (rt/rt-upload-f32 sess (fill-f32! v 0 xs)))))
+
+;; Fills v from xs.
+(def- fill-f32! ((v !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32! v1 (fx+ i 1) (cdr xs)))))
+
+;; Uploads i64 values and returns the handle.
+(def- up-i64 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+    (expect-ok "upload i64" (rt/rt-upload-i64 sess (fill-i64! v 0 xs)))))
+
+;; Fills v from xs.
+(def- fill-i64! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64! v1 (fx+ i 1) (cdr xs)))))
+
+;; Runs one out-of-place TBE_BWD_ADAGRAD and returns (new weights . new accumulators); frees every handle.
+(def- tbe-oop ((sess rt/RtSession)) -> (pair (list any) (list any)) (!io !fs !fs-ro !net !try)
+  (let* ((hw (up-f32 sess (rnd 41 (fx* 6 4) 1.0)))
+         (ha (up-f32 sess (rnd-pos 42 6)))
+         (hd (up-f32 sess (rnd 43 (fx* (fx* 2 2) 4) 1.0)))
+         (hro (up-i64 sess (list 0 3 6)))
+         (hi (up-i64 sess (list 0 2 2 1 0 1 2)))
+         (hbo (up-i64 sess (list 0 2 3 5 7)))
+         (r (expect-ok "TBE_BWD_ADAGRAD rpc"
+                       (rt/rt-raw-rpc sess (cat "V1 51 TBE_BWD_ADAGRAD " (str hw) " " (str ha) " " (str hd) " "
+                                                (str hro) " " (str hi) " " (str hbo) " none 2 2 4 0.05 1e-8 0.01 0 0"))))
+         (parts (s/split-ws (s/trim r)))
+         (_ok (check (cat "out-of-place TBE_BWD_ADAGRAD must succeed, got: " r) (equal (car parts) "OK")))
+         (nw (s/parse-int-strict (nth 2 parts)))
+         (na (s/parse-int-strict (nth 3 parts)))
+         (wv (expect-ok "download w" (rt/rt-download-f32 sess nw)))
+         (av (expect-ok "download acc" (rt/rt-download-f32 sess na)))
+         (w0 (expect-ok "download w0" (rt/rt-download-f32 sess hw))))
+    (check "out-of-place update leaves the input weights untouched" (equal (f32-list w0) (rnd-f32-list 41 24)))
+    (map-free! sess (list hw ha hd hro hi hbo nw na))
+    (cons (f32-list wv) (f32-list av))))
+
+;; Frees every handle in hs.
+(def- map-free! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (map-free! sess (cdr hs)))))
+
+;; f32-vec to list.
+(def- f32-list ((v f32-vec)) -> (list f64)
+  (f32-list-at v (fx- (f32-vec-len v) 1) nil))
+
+;; Tail loop of f32-list.
+(def- f32-list-at ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32-list-at v (fx- i 1) (cons (f64 (f32-vec-ref v i)) acc))))
+
+;; The f32-rounded values rnd uploads.
+(def- rnd-f32-list ((seed i64) (n i64)) -> (list f64)
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (f32-list (fill-f32! v 0 (rnd seed n 1.0)))))
+
+;; Live handle count from INFO.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((m (expect-ok "INFO" (rt/rt-info sess))))
+    (s/parse-int-strict (map-get-or m "active_handles" "-1"))))
+
+;; C5-2: out-of-place TBE_BWD_ADAGRAD on a driver without cuMemcpyDtoDAsync_v2 matches the CPU daemon.
+(def- tbe-no-dtod-gate! ((cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live dev))
+         (rc (tbe-oop cpu))
+         (rd (tbe-oop dev))
+         (ew (max-rel (car rd) (car rc) 0.0))
+         (ea (max-rel (cdr rd) (cdr rc) 0.0)))
+    (check (cat "no-DtoDAsync TBE weights err " (str ew) ", acc err " (str ea)) (and (f64< ew 1.0e-5) (f64< ea 1.0e-5)))
+    (check "no-DtoDAsync session alive with zero leaked handles" (fx= n0 (live dev)))
+    (print "[C5-2] out-of-place TBE_BWD_ADAGRAD without cuMemcpyDtoDAsync_v2 matches CPU, session alive PASS")
+    t))
+
+;; Uploads a host tensor and returns its runtime handle.
+(def- up-t ((sess rt/RtSession) (tn ten/Tensor)) -> i64 (!io !fs !net !try)
+  (ten/tensor-rt-handle (expect-ok "upload tensor" (ex/ml-upload-tensor! sess tn))))
+
+;; Runs one out-of-place TBE_BWD_ADAGRAD with weights hw / accumulators ha and returns the reply line.
+(def- tbe-oop-reply ((sess rt/RtSession) (hw i64) (ha i64)) -> str (!io !fs !net !try)
+  (let* ((hs (list (up-f32 sess (rnd 43 16 1.0)) (up-i64 sess (list 0 3 6)) (up-i64 sess (list 0 2 2 1 0 1 2))
+                   (up-i64 sess (list 0 2 3 5 7))))
+         (r (expect-ok "TBE_BWD_ADAGRAD rpc"
+                       (rt/rt-raw-rpc sess (cat "V1 52 TBE_BWD_ADAGRAD " (str hw) " " (str ha) " " (str (car hs)) " "
+                                                (str (at hs 1)) " " (str (at hs 2)) " " (str (at hs 3))
+                                                " none 2 2 4 0.05 1e-8 0.01 0 0")))))
+    (map-free! sess hs)
+    r))
+
+;; Asserts out-of-place TBE_BWD_ADAGRAD rejects weights w / accumulators a with ERR_INVALID_ARG.
+(def- tbe-bad-dtype! ((tag str) (label str) (dev rt/RtSession) (w ten/Tensor) (a ten/Tensor)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((hw (up-t dev w))
+         (ha (up-t dev a))
+         (r (tbe-oop-reply dev hw ha)))
+    (map-free! dev (list hw ha))
+    (check (cat tag " out-of-place TBE_BWD_ADAGRAD with " label " must fail with ERR_INVALID_ARG, got: " r)
+           (s/contains r "ERR_INVALID_ARG"))))
+
+;; C5-2 (HIGH-1): out-of-place TBE_BWD_ADAGRAD validates dtypes before copying the state into f32 slots
+;; (an 8-byte acc overflowed the copy, a 2- or 4-byte non-f32 one was reinterpreted as f32).
+(def- tbe-dtype-gate! ((tag str) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live dev))
+         (w (ten/tensor-from-f32-list (list 24) (rnd 41 24 1.0)))
+         (_1 (tbe-bad-dtype! tag "f64 acc" dev w (ten/tensor-from-f64-list (list 6) (rnd-pos 42 6))))
+         (_2 (tbe-bad-dtype! tag "i32 acc" dev w (ten/tensor-from-i32-list (list 6) (list 1 2 3 4 5 6))))
+         (hb (expect-ok "upload bf16 acc" (rt/rt-upload-bf16 dev (rnd-pos 42 6))))
+         (hw (up-t dev w))
+         (rb (tbe-oop-reply dev hw hb))
+         (_f (map-free! dev (list hw hb)))
+         (_3 (check (cat tag " out-of-place TBE_BWD_ADAGRAD with bf16 acc must fail with ERR_INVALID_ARG, got: " rb)
+                    (s/contains rb "ERR_INVALID_ARG")))
+         (_4 (tbe-bad-dtype! tag "i32 weights" dev (ten/tensor-from-i32-list (list 24) (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24))
+                             (ten/tensor-from-f32-list (list 6) (rnd-pos 42 6)))))
+    (check (cat tag " rejected TBE_BWD_ADAGRAD dtypes leak no handles") (fx= n0 (live dev)))
+    (print (cat "[C5-2] " tag ": out-of-place TBE_BWD_ADAGRAD rejects f64 / i32 / bf16 acc and i32 weights up front PASS"))
+    t))
+
+;; C5-3: sharded DLRM init rejects a bottom MLP not ending at emb-dim and a top MLP with != 1 output.
+(def- sharded-cfg-gate! ((cpu rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bad-dense (rs4/make-shardeddlrmcfg 8 4 16 (list 32 32) 2 (list 8 32) (list 8 1) 0.05 0.001 0.002 0.0 t))
+         (bad-over (rs4/make-shardeddlrmcfg 8 4 16 (list 32 32) 2 (list 8 16) (list 8 2) 0.05 0.001 0.002 0.0 t))
+         (r1 (xa-try (lambda () (rs4/sharded-dlrm-init! cpu 0 0 1 bad-dense))))
+         (r2 (xa-try (lambda () (rs4/sharded-dlrm-init! cpu 0 0 1 bad-over)))))
+    (check (cat "dense-dims last != emb-dim must be rejected up front: " (format-sexp r1))
+           (and (eq (at r1 0) 'err) (s/contains (str (at r1 1)) "last dense-dims width must equal emb-dim")))
+    (check (cat "over-dims last != 1 must be rejected up front: " (format-sexp r2))
+           (and (eq (at r2 0) 'err) (s/contains (str (at r2 1)) "last over-dims width must be 1")))
+    (print "[C5-3] sharded DLRM init rejects misshapen bottom / top MLP widths up front PASS")
+    t))
+
+;; Runs the varying-nnz TBE plan (indices / bag offsets are plan inputs, tables are handles) on one session:
+;; bags of 4..6 indices, then 16 -> 16 -> 8 -> 16 indices (8 and 16 share one gradient offset, so the grow
+;; re-zeroes the rows above the smaller run's counters), then 0 -> 16 indices. Returns the final table.
+(def- tbe-plan-scenario ((sess rt/RtSession)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((hw (up-f32 sess (rnd 61 (fx* 100 16) 1.0)))
+         (ha (up-f32 sess (rnd-pos 62 100)))
+         (hro (up-i64 sess (list 0 50 100)))
+         (op (cat "TBE_BWD_ADAGRAD h:" (str hw) " h:" (str ha) " p:0 h:" (str hro) " p:1 p:2 none 8 2 16 0.1 1e-8 0.0 0 1"))
+         (pid (expect-ok "TBE plan create" (rt/rt-plan-create sess 3 (list 0) (list op))))
+         (dout (rnd 63 (fx* 16 16) 1.0))
+         (_1 (tbe-plan-run! sess pid dout (bags 64 16 4 6)))
+         (_2 (tbe-plan-run! sess pid dout (bags 65 16 1 1)))
+         (_3 (tbe-plan-run! sess pid dout (bags 66 16 1 1)))
+         (_4 (tbe-plan-run! sess pid dout (bags-with 67 (alt-lens 16 nil))))
+         (_5 (tbe-plan-run! sess pid dout (bags 68 16 1 1)))
+         (_6 (tbe-plan-run! sess pid dout (bags-with 69 (rep-lens 16 0 nil))))
+         (_7 (tbe-plan-run! sess pid dout (bags 70 16 1 1)))
+         (w (f32-list (expect-ok "download plan table" (rt/rt-download-f32 sess hw)))))
+    (expect-ok "TBE plan free" (rt/rt-plan-free sess pid))
+    (map-free! sess (list hw ha hro))
+    w))
+
+;; (offsets . indices) for n bags of lo..hi indices each into 50-row tables.
+(def- bags ((seed i64) (n i64) (lo i64) (hi i64)) -> (pair (list i64) (list i64))
+  (bags-with seed (bag-lens (rnd seed n 1.0) lo hi nil)))
+
+;; (offsets . indices) for bags of the given lengths into 50-row tables.
+(def- bags-with ((seed i64) (lens (list i64))) -> (pair (list i64) (list i64))
+  (let* ((offs (prefix-sums lens 0 (list 0)))
+         (l (nth (length lens) offs)))
+    (cons offs (bag-idx (rnd (fx+ seed 1) l 1.0) nil))))
+
+;; n bag lengths alternating 1, 0 (n / 2 indices in all).
+(def- alt-lens ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (alt-lens (fx- n 1) (cons (if (fx= (fxand n 1) 0) 1 0) acc))))
+
+;; n bag lengths of v each.
+(def- rep-lens ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-lens (fx- n 1) v (cons v acc))))
+
+;; Bag lengths in [lo, hi] from values in (-1, 1).
+(def- bag-lens ((xs (list f64)) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    (reverse acc)
+    (bag-lens (cdr xs) lo hi (cons (fx+ lo (fxmod (int (f64* (f64+ (car xs) 1.0) 1000.0)) (fx+ 1 (fx- hi lo)))) acc))))
+
+;; Exclusive prefix sums with the total appended.
+(def- prefix-sums ((xs (list i64)) (s i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (let ((ns (fx+ s (car xs)))) (prefix-sums (cdr xs) ns (cons ns acc)))))
+
+;; Row indices in [0, 50) from values in (-1, 1).
+(def- bag-idx ((xs (list f64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (bag-idx (cdr xs) (cons (fxmod (int (f64* (f64+ (car xs) 1.0) 1000.0)) 50) acc))))
+
+;; One PLAN_RUN of the TBE plan with fresh dout / indices / offsets inputs.
+(def- tbe-plan-run! ((sess rt/RtSession) (pid i64) (dout (list f64)) (bo (pair (list i64) (list i64)))) -> bool
+  (!io !fs !net !try)
+  (let* ((hs (list (up-f32 sess dout) (up-i64 sess (cdr bo)) (up-i64 sess (car bo))))
+         (o (expect-ok "TBE PLAN_RUN" (rt/rt-plan-run sess pid hs nil))))
+    (map-free! sess (append hs o))))
+
+;; One PLAN_RUN of the TBE plan that must fail (an injected CUDA Graph abort); frees its uploads.
+(def- tbe-plan-fail! ((sess rt/RtSession) (pid i64) (dout (list f64)) (bo (pair (list i64) (list i64)))) -> bool
+  (!io !fs !net !try)
+  (let* ((hs (list (up-f32 sess dout) (up-i64 sess (cdr bo)) (up-i64 sess (car bo))))
+         (o (rt/rt-plan-run sess pid hs nil)))
+    (map-free! sess (if (eq (car o) 'ok) (append hs (cdr o)) hs))
+    (check (cat "aborted TBE PLAN_RUN must fail, got: " (format-sexp o)) (eq (car o) 'err))))
+
+;; Two equal-shape TBE plan runs (a capture, then a replay) where first is 'run, 'fail (the run must
+;; fail) or 'skip (not run, the CPU reference of a failed first run). Returns the final table.
+(def- tbe-abort-gate! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_u cpu)
+         (hw (up-f32 dev (rnd 81 (fx* 100 16) 1.0)))
+         (ha (up-f32 dev (rnd-pos 82 100)))
+         (hro (up-i64 dev (list 0 50 100)))
+         (op (cat "TBE_BWD_ADAGRAD h:" (str hw) " h:" (str ha) " p:0 h:" (str hro) " p:1 p:2 none 8 2 16 0.1 1e-8 0.0 0 1"))
+         (pid (expect-ok "TBE plan create" (rt/rt-plan-create dev 3 (list 0) (list op))))
+         (dout (rnd 83 (fx* 16 16) 1.0))
+         (b1 (bags-with 84 (rep-lens 16 2 nil)))
+         (_1 (if (fx= k 1) (tbe-plan-fail! dev pid dout b1) (tbe-plan-run! dev pid dout b1)))
+         (_2 (if (fx= k 1) t (tbe-plan-fail! dev pid dout (bags-with 85 (rep-lens 16 2 nil)))))
+         (probe (rt/rt-upload-f32 dev (f32-vec-make 1 0.0))))
+    (check (cat tag " poisons session after in-place graph launch abort: " (format-sexp probe))
+           (and (eq (car probe) 'err) (s/contains (str (cdr probe)) "ERR_SESSION_POISONED")))
+    (print (cat "[C5-4] " tag ": aborted in-place TBE CUDA Graph launch poisons session (no double-apply) PASS"))
+    t))
+
+;; C5-4: varying-nnz TBE plan runs on dev track the CPU plan.
+(def- tbe-plan-gate! ((tag str) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live dev))
+         (a (tbe-plan-scenario cpu))
+         (b (tbe-plan-scenario dev))
+         (e (max-rel b a 0.0)))
+    (check (cat tag " varying-nnz TBE plan table err " (str e)) (f64< e 1.0e-5))
+    (check (cat tag " varying-nnz TBE plan leaks no handles") (fx= n0 (live dev)))
+    (print (cat "[C5-4] " tag ": plan TBE_BWD_ADAGRAD with shrinking numel(indices) tracks CPU PASS"))
+    t))
+
+;; Daemon under test: ALIEN_M12_RT_BIN or a build of this tree.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((e (sh/getenv "ALIEN_M12_RT_BIN")))
+    (if (and (stringp e) (fx> (len e) 0)) e (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; C compiler for the mocks.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Builds a mock shared object from ext/ml with extra -D flags.
+(def- build-mock! ((dir str) (src str) (name str) (defs (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((so (sh/path-join dir name))
+         (r (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
+                                 (append defs (list "-o" so src "-lm"))) "")))
+    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
+    so))
+
+;; Writes a launcher script that exports env-prefix before exec'ing rt-bin.
+(def- launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((p (sh/path-join dir name))
+         (_w (write-file p (cat "#!/bin/sh\n" env-prefix " exec " rt-bin " \"$@\"\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
+    p))
+
+;; Runs one named gate group on dev (mock / physical GPU, eager / cgraph / no-DtoDAsync daemons).
+(def- run-gates! ((which sym) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (cond
+    ((eq which 'mock)
+     (check "mock backend is cuda" (equal (rt/rtsession-backend dev) "cuda"))
+     (lowering-gate! "mock CUDA" cpu dev nil)
+     (plan-gate! "mock CUDA" cpu dev)
+     (hstu-plan-offsets-gate! "mock CUDA" cpu dev)
+     (tbe-dtype-gate! "mock CUDA" dev)
+     (tbe-plan-gate! "mock CUDA" cpu dev))
+    ((eq which 'mock-cg) (tbe-plan-gate! "mock CUDA cgraph" cpu dev))
+    ((eq which 'mock-abort1) (tbe-abort-gate! "mock CUDA first-launch abort" cpu dev 1))
+    ((eq which 'mock-abort2) (tbe-abort-gate! "mock CUDA replay abort" cpu dev 2))
+    ((eq which 'mock-nodtod)
+     (tbe-no-dtod-gate! cpu dev)
+     (tbe-dtype-gate! "no-DtoDAsync mock" dev))
+    ((eq which 'gpu)
+     (lowering-gate! "physical GPU" cpu dev t)
+     (plan-gate! "physical GPU" cpu dev)
+     (hstu-plan-offsets-gate! "physical GPU" cpu dev)
+     (tbe-dtype-gate! "physical GPU" dev)
+     (tbe-plan-gate! "physical GPU" cpu dev))
+    (t (tbe-plan-gate! "physical GPU cgraph" cpu dev))))
+
+;; Starts a cuda daemon from bin and runs gate group which on it (see guarded!).
+(def- with-dev! ((which sym) (bin str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (guarded! which (expect-ok (cat (str which) " cuda daemon") (rt/rt-start bin "cuda")) cpu))
+
+;; Runs gate group which on dev under xa-try and stops dev on success and failure alike, so a failing
+;; assertion never leaves a child daemon running; a gate failure is re-raised after the stop.
+(def- guarded! ((which sym) (dev rt/RtSession) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((r (xa-try (lambda () (run-gates! which cpu dev))))
+         (s (xa-try (lambda () (rt/rt-stop dev)))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (error (str (at r 1))))
+      ((not (eq (at s 0) 'ok)) (error (cat "C5 stop " (str which) ": " (str (at s 1)))))
+      (t (let ((_s (expect-ok (cat "stop " (str which)) (at s 1)))) t)))))
+
+;; Mock CUDA gates (always run when cc exists).
+(def- mock-gates! ((rt-bin str) (dir str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so" nil))
+         (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so" nil))
+         (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb))
+         (_m (with-dev! 'mock (launcher! dir "mock.sh" rt-bin env) cpu))
+         (_c (with-dev! 'mock-cg (launcher! dir "mock_cg.sh" rt-bin (cat "ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))
+         (_a1 (with-dev! 'mock-abort1 (launcher! dir "mock_ab1.sh" rt-bin
+                                                  (cat "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=1 ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))
+         (_a2 (with-dev! 'mock-abort2 (launcher! dir "mock_ab2.sh" rt-bin
+                                                  (cat "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=2 ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))
+         (mn (build-mock! dir "ext/ml/mock_libcuda.c" "mock_no_dtod_async.so" (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC"))))
+    (with-dev! 'mock-nodtod (launcher! dir "mock_nodtod.sh" rt-bin (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mn)) cpu)))
+
+;; Physical GPU gate ([SKIP] without a CUDA device / driver).
+(def- gpu-gate! ((rt-bin str) (dir str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((r (xa-try (lambda () (rt/rt-start rt-bin "cuda")))))
+    (if (or (not (eq (at r 0) 'ok)) (not (eq (car (at r 1)) 'ok)) (not (equal (rt/rtsession-backend (cdr (at r 1))) "cuda")))
+      (let* ((_x (if (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'ok)) (rt/rt-stop (cdr (at r 1))) nil))
+             (_m (print "[SKIP] C5 physical GPU gate: no CUDA device / driver")))
+        t)
+      (let ((_g (guarded! 'gpu (cdr (at r 1)) cpu)))
+        (with-dev! 'gpu-cg (launcher! dir "gpu_cg.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1") cpu)))))
+
+;; Runs every cycle-5 regression and prints the suite marker on success.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m12-recsys-bug-c5"))
+         (r (xa-try
+              (lambda ()
+                (let* ((rt-bin (daemon-bin))
+                       (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
+                       (tr (xa-try
+                             (lambda ()
+                               (sharded-cfg-gate! cpu)
+                               (if (null (sh/which "cc"))
+                                 (print "[SKIP] C5 mock CUDA gates: cc not found")
+                                 (mock-gates! rt-bin dir cpu))
+                               (gpu-gate! rt-bin dir cpu))))
+                       (_s (rt/rt-stop cpu)))
+                  (if (eq (at tr 0) 'ok) t (error (str (at tr 1)))))))))
+    (sh/rm-rf dir)
+    (check (cat "all gates: " (format-sexp r)) (eq 'ok (at r 0)))
+    (print "M12_RECSYS_BUG_C5_ALL_PASSED")
+    0))

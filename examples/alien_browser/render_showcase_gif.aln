@@ -1,0 +1,531 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_browser/render_showcase_gif.aln -- Rule 14 pure-Alien showcase GIF renderer & --check gate.
+;;;
+;;; Renders live AlienBrowser frames directly through lib/browser/web_engine (including real JS-DOM
+;;; script & click execution via web-load-page/web-click-page and real monotonic render timings via
+;;; sys-time-ns) with bundled TrueType fonts across Obsidian Bioluminescence (Dark) and Glacial
+;;; Porcelain (Light) scenes, encodes docs/assets/alien-browser-showcase.gif via lib/gif_encode,
+;;; and enforces fail-closed GIF89a/NETSCAPE2.0-infinite-loop/EOF-trailer/dims/frames/size via --check.
+
+(import result :as res)
+(import sh :as sh)
+(import image :as img)
+(import image_codec :as codec)
+(import png :as png)
+(import gif_encode :as gif)
+(import ttf :as ttf)
+(import browser.limits :as lim)
+(import browser.bitmap_types :as pt)
+(import browser.glyph_atlas :as ga)
+(import browser.web_engine_core :as we)
+(import browser.web_engine :as weng)
+
+;; Default output path for the committed AlienBrowser showcase GIF.
+(def- default-gif-path () -> str
+  "docs/assets/alien-browser-showcase.gif")
+
+;; Read little-endian unsigned 16-bit integer at byte offset off of b.
+(def- u16le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Abort with a clear diagnostic message when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "render_showcase_gif: " msg))))
+
+;; Skip a chain of GIF sub-blocks starting at pos, returning the byte index after the 0x00 terminator.
+(def- skip-sub-blocks ((b str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let ((sz (byte b pos)))
+      (cond
+        ((fx= sz 0) (fx+ pos 1))
+        ((fx> (fx+ (fx+ pos 1) sz) n) -1)
+        (t (skip-sub-blocks b (fx+ (fx+ pos 1) sz) n))))))
+
+;; True when b[pos..] holds an exact 19-byte NETSCAPE2.0 infinite-loop (count=0) Application Extension block.
+(def- netscape-infinite-loop-at? ((b str) (pos i64) (n i64)) -> bool
+  (and (fx<= (fx+ pos 19) n)
+       (fx= (byte b pos) 33)
+       (fx= (byte b (fx+ pos 1)) 255)
+       (fx= (byte b (fx+ pos 2)) 11)
+       (string-eq-at b (fx+ pos 3) "NETSCAPE2.0")
+       (fx= (byte b (fx+ pos 14)) 3)
+       (fx= (byte b (fx+ pos 15)) 1)
+       (fx= (byte b (fx+ pos 16)) 0)
+       (fx= (byte b (fx+ pos 17)) 0)
+       (fx= (byte b (fx+ pos 18)) 0)))
+
+;; Walk GIF89a block stream from pos; returns (pair frames has-infinite-loop?) or (-1 . nil) on corrupt/trailing data.
+(def- scan-gif-blocks ((b str) (pos i64) (n i64) (acc i64) (inf-loop bool)) -> (pair i64 bool)
+  (if (fx>= pos n)
+    (cons -1 nil)
+    (let ((tag (byte b pos)))
+      (cond
+        ((fx= tag 59)
+         (if (fx= pos (fx- n 1)) (cons acc inf-loop) (cons -1 nil)))
+        ((fx= tag 33)
+         (if (fx>= (fx+ pos 2) n)
+           (cons -1 nil)
+           (let ((nxt (skip-sub-blocks b (fx+ pos 2) n))
+                 (loop-ok (or inf-loop (netscape-infinite-loop-at? b pos n))))
+             (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n acc loop-ok)))))
+        ((fx= tag 44)
+         (if (fx> (fx+ pos 10) n)
+           (cons -1 nil)
+           (let* ((pf (byte b (fx+ pos 9)))
+                  (lct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+                  (lzw-start (fx+ (fx+ pos 10) lct)))
+             (if (fx>= (fx+ lzw-start 1) n)
+               (cons -1 nil)
+               (let ((nxt (skip-sub-blocks b (fx+ lzw-start 1) n)))
+                 (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n (fx+ acc 1) inf-loop)))))))
+        (t (cons -1 nil))))))
+
+;; Validate GIF89a header, exact NETSCAPE2.0 infinite loop, exact EOF 0x3B trailer, 640x400 dims, >= 20 frames, <= 1.5 MiB.
+(def- check-gif-file ((path str)) -> i64 (!io !fs-ro)
+  (let* ((_ex (need (sh/file-p path) (cat "missing GIF: " path)))
+         (raw (read-file path))
+         (n (len raw)))
+    (need (fx>= n 32) (cat "file too small: " path))
+    (need (equal (sub raw 0 6) "GIF89a") "missing GIF89a header")
+    (need (fx= (byte raw (fx- n 1)) 59) "missing 0x3B GIF trailer")
+    (let* ((w (u16le raw 6))
+           (h (u16le raw 8))
+           (pf (byte raw 10))
+           (gct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+           (scan (scan-gif-blocks raw (fx+ 13 gct) n 0 nil))
+           (frames (car scan))
+           (inf-loop (cdr scan)))
+      (need (fx>= frames 0) "corrupt GIF block stream or trailing bytes after 0x3B trailer")
+      (need inf-loop "missing NETSCAPE2.0 infinite-loop (count=0) Application Extension block")
+      (need (and (fx= w 640) (fx= h 400)) (cat "expected 640x400, got " (str w) "x" (str h)))
+      (need (fx>= frames 20) (cat "too few frames: " (str frames)))
+      (need (fx<= n 1572864) (cat "GIF exceeds 1.5 MiB ceiling: " (str n)))
+      (print (cat "[PASS] render_showcase_gif --check: " path " (" (str w) "x" (str h) ", "
+                  (str frames) " frames, " (str n) " B)"))
+      0)))
+
+;; Bundled font + pre-warmed layout/paint atlas triple for sans, bold, and mono TrueType faces.
+(struct FontPack
+  (f0 ttf/TtfFont) (m0 ga/GlyphAtlas) (a0 ga/GlyphAtlas)
+  (f1 ttf/TtfFont) (m1 ga/GlyphAtlas) (a1 ga/GlyphAtlas)
+  (f2 ttf/TtfFont) (m2 ga/GlyphAtlas) (a2 ga/GlyphAtlas))
+
+;; Parse one bundled TTF file from examples/alien_browser/web/fonts/, failing closed on error.
+(def- load-ttf ((path str)) -> ttf/TtfFont (!fs-ro)
+  (match (ttf/ttf-parse (read-file path))
+    ((res/Err e) (error (cat "failed to parse font " path ": " e)))
+    ((res/Ok f) f)))
+
+;; Load sans, bold, and mono TrueType fonts with layout metrics warmed across UI font sizes.
+(def- load-fonts () -> FontPack (!fs-ro)
+  (let* ((lims (lim/browser-default-limits))
+         (sizes (list 11 12 13 14 15 16 18 20 22 24 28 32 34))
+         (f0 (load-ttf "examples/alien_browser/web/fonts/sans.ttf"))
+         (f1 (load-ttf "examples/alien_browser/web/fonts/bold.ttf"))
+         (f2 (load-ttf "examples/alien_browser/web/fonts/mono.ttf"))
+         (m0 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f0 sizes "" lims))
+         (m1 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f1 sizes "" lims))
+         (m2 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f2 sizes "" lims)))
+    (make-fontpack f0 m0 (ga/glyph-atlas-new) f1 m1 (ga/glyph-atlas-new) f2 m2 (ga/glyph-atlas-new))))
+
+;; Clamp i64 v into [lo, hi].
+(def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Format an actual measured elapsed duration in nanoseconds as "<us> us" or "<ms>.<tenths> ms".
+(def- fmt-elapsed ((ns i64)) -> str
+  (let ((us (if (fx< ns 1000) 1 (fx/ ns 1000))))
+    (if (fx< us 1000)
+      (cat (str us) " us")
+      (let ((tenths (fx/ (fx+ us 50) 100)))
+        (cat (str (fx/ tenths 10)) "." (str (fxmod tenths 10)) " ms")))))
+
+;; Warm paint atlases for every text box in bs[i..n) at its CSS pixel size.
+(def- warm-boxes ((fp FontPack) (bs (vec we/WebBox)) (i i64) (n i64) (lims lim/BrowserLimits)
+                  (a0 ga/GlyphAtlas) (a1 ga/GlyphAtlas) (a2 ga/GlyphAtlas)) -> FontPack
+  (if (fx>= i n)
+    (make-fontpack (fontpack-f0 fp) (fontpack-m0 fp) a0
+                   (fontpack-f1 fp) (fontpack-m1 fp) a1
+                   (fontpack-f2 fp) (fontpack-m2 fp) a2)
+    (let* ((b (at bs i))
+           (txt (we/webbox-text b))
+           (slot (we/webbox-font-slot b))
+           (px (clampi (we/webbox-font-px b) 10 72)))
+      (cond
+        ((fx= (len txt) 0) (warm-boxes fp bs (fx+ i 1) n lims a0 a1 a2))
+        ((fx= slot 1) (warm-boxes fp bs (fx+ i 1) n lims a0 (ga/glyph-atlas-ensure-text a1 (fontpack-f1 fp) px txt lims) a2))
+        ((fx= slot 2) (warm-boxes fp bs (fx+ i 1) n lims a0 a1 (ga/glyph-atlas-ensure-text a2 (fontpack-f2 fp) px txt lims)))
+        (t (warm-boxes fp bs (fx+ i 1) n lims (ga/glyph-atlas-ensure-text a0 (fontpack-f0 fp) px txt lims) a1 a2))))))
+
+;; Result of one timed viewport paint (RGBA pixels, warmed FontPack, measured monotonic elapsed ns).
+(struct PaintRes (rgba u8-vec) (fp FontPack) (ns i64))
+
+;; Paint a laid-out WebPage at (vw, vh, scroll-y) and measure real paint elapsed ns -> PaintRes.
+(def- paint-page-timed ((fp FontPack) (pg we/WebPage) (vw i64) (vh i64) (sy i64)) -> PaintRes (!io)
+  (let* ((lims (lim/browser-default-limits))
+         (fp1 (warm-boxes fp (we/webpage-boxes pg) 0 (len (we/webpage-boxes pg)) lims
+                          (fontpack-a0 fp) (fontpack-a1 fp) (fontpack-a2 fp)))
+         (t0 (sys-time-ns))
+         ((b0 !u8-vec) (pt/buf-make vw vh))
+         ((b1 !u8-vec) (we/web-paint-page! b0 vw vh 16 sy pg
+                         (fontpack-f0 fp1) (fontpack-a0 fp1)
+                         (fontpack-f1 fp1) (fontpack-a1 fp1)
+                         (fontpack-f2 fp1) (fontpack-a2 fp1)))
+         (t1 (sys-time-ns)))
+    (make-paintres b1 fp1 (fx- t1 t0))))
+
+;; Lay out an HTML document without JS via web-render-page-nojs.
+(def- layout-nojs ((fp FontPack) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
+  (we/web-render-page-nojs url html "" (map) (map) "" vw vh dark
+    (fontpack-f0 fp) (fontpack-m0 fp) (fontpack-f1 fp) (fontpack-m1 fp)
+    (fontpack-f2 fp) (fontpack-m2 fp) (lim/browser-default-limits) nil (map) nil 0 nil 1))
+
+;; Lay out and paint an HTML document without JS -> (pair u8-vec FontPack).
+(def- render-html-rgba ((fp FontPack) (url str) (html str) (vw i64) (vh i64) (sy i64) (dark bool))
+    -> (pair u8-vec FontPack) (!io)
+  (let* ((pg (layout-nojs fp url html vw vh dark))
+         (pr (paint-page-timed fp pg vw vh sy)))
+    (cons (paintres-rgba pr) (paintres-fp pr))))
+
+;; Copy a single row of RGBA pixels from src (width sw) into dst (width dw) at (dx, dy).
+(def- blit-row! ((dst !u8-vec) (dw i64) (src u8-vec) (sw i64) (sy i64) (dx i64) (dy i64) (x i64)) -> !u8-vec
+  (if (fx>= x sw)
+    dst
+    (let* ((so (fx* (fx+ (fx* sy sw) x) 4))
+           (do (fx* (fx+ (fx* dy dw) (fx+ dx x)) 4))
+           ((d1 !u8-vec) (u8-vec-set dst do (u8-vec-ref src so)))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ do 1) (u8-vec-ref src (fx+ so 1))))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ do 2) (u8-vec-ref src (fx+ so 2))))
+           ((d4 !u8-vec) (u8-vec-set d3 (fx+ do 3) 255)))
+      (blit-row! d4 dw src sw sy dx dy (fx+ x 1)))))
+
+;; Recursively blit rows y..sh of RGBA rectangle src into dst after upfront bounds validation.
+(def- blit-rect-loop! ((dst !u8-vec) (dw i64) (src u8-vec) (sw i64) (sh i64) (dx i64) (dy i64) (y i64)) -> !u8-vec
+  (if (fx>= y sh)
+    dst
+    (let (((d1 !u8-vec) (blit-row! dst dw src sw y dx (fx+ dy y) 0)))
+      (blit-rect-loop! d1 dw src sw sh dx dy (fx+ y 1)))))
+
+;; Bounds-checked blit of RGBA rectangle src (sw x sh) into dst (dw x dh) at top-left (dx, dy).
+(def- blit-rect! ((dst !u8-vec) (dw i64) (dh i64) (src u8-vec) (sw i64) (sh i64) (dx i64) (dy i64)) -> !u8-vec
+  (let* ((_b1 (need (and (fx>= dx 0) (fx>= dy 0) (fx> sw 0) (fx> sh 0)) "blit-rect!: negative origin or empty src"))
+         (_b2 (need (and (fx<= (fx+ dx sw) dw) (fx<= (fx+ dy sh) dh)) "blit-rect!: rect exceeds dst bounds"))
+         (_b3 (need (and (fx>= (u8-vec-len src) (fx* (fx* sw sh) 4))
+                         (fx>= (u8-vec-len dst) (fx* (fx* dw dh) 4)))
+                    "blit-rect!: pixel buffer shorter than dimensions")))
+    (blit-rect-loop! dst dw src sw sh dx dy 0)))
+
+;; Convert an 800x500 RGBA8 buffer into an area-downscaled 640x400 RGB8 Image for crisp GIF encoding.
+(def- finalize-frame ((rgba u8-vec) (w i64) (h i64)) -> img/Image
+  (match (img/image-make w h 4 8 rgba)
+    ((res/Err e) (error (cat "image-make failed: " e)))
+    ((res/Ok im)
+     (match (img/image-to-rgb im)
+       ((res/Err e) (error (cat "image-to-rgb failed: " e)))
+       ((res/Ok rgb)
+        (match (img/image-resize-area rgb 640 400)
+          ((res/Err e) (error (cat "image-resize-area failed: " e)))
+          ((res/Ok out) out)))))))
+
+;; Build the Obsidian Bioluminescence (dark) or Glacial Porcelain (light) 800x84 top browser chrome HTML.
+(def- chrome-html ((dark bool) (tab-title str) (tab2-title str) (url str) (speed str) (shield-on bool)) -> str
+  (let* ((tab-bg (if dark "#050c11" "#e2f1ef"))
+         (chr-bg (if dark "#0a1720" "#f8fdfc"))
+         (omni-bg (if dark "#0d1e28" "#ffffff"))
+         (bdr (if dark "#193644" "#c5dfd9"))
+         (fg (if dark "#e8faf6" "#0c2026"))
+         (mut (if dark "#86b4ae" "#3f6368"))
+         (acc (if dark "#2dd4bf" "#0f766e"))
+         (ok (if dark "#34d399" "#047857"))
+         (pill (if dark "#10242f" "#e4f2f0"))
+         (sh-bg (if shield-on (if dark "#0f4c45" "#ccfbf1") pill))
+         (th-lbl (if dark "Light" "Dark")))
+    (cat "<!doctype html><html><head><style>"
+         "body{margin:0;background:" tab-bg ";color:" fg ";font-family:sans-serif;}"
+         ".tb{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;background:" tab-bg ";padding:6px 10px 0;border-bottom:1px solid " bdr ";}"
+         ".brand{padding:5px 8px;text-align:center;border-radius:8px;background:" pill ";border:1px solid " acc ";color:" acc ";font-family:monospace;font-size:12px;font-weight:bold;margin-bottom:4px;}"
+         ".t1{padding:6px 12px;border-radius:9px 9px 0 0;background:" chr-bg ";border:1px solid " bdr ";border-top:2px solid " acc ";color:" fg ";font-size:12px;font-weight:bold;}"
+         ".t2{padding:6px 12px;border-radius:9px 9px 0 0;background:" tab-bg ";color:" mut ";font-size:12px;}"
+         ".tplus{padding:5px 10px;text-align:center;color:" mut ";font-size:12px;font-family:monospace;font-weight:bold;}"
+         ".bar{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;background:" chr-bg ";padding:7px 10px 8px;border-bottom:1px solid " bdr ";}"
+         ".nav{padding:6px 0;text-align:center;border-radius:999px;background:" pill ";border:1px solid " bdr ";color:" mut ";font-family:monospace;font-size:12px;font-weight:bold;}"
+         ".omni{padding:6px 9px;border-radius:999px;background:" omni-bg ";border:1px solid " acc ";color:" fg ";font-family:monospace;font-size:11px;}"
+         ".sh{padding:6px 6px;text-align:center;border-radius:999px;background:" sh-bg ";border:1px solid " ok ";color:" ok ";font-family:monospace;font-size:11px;font-weight:bold;}"
+         ".sp{padding:6px 6px;text-align:center;border-radius:999px;background:" pill ";border:1px solid " bdr ";color:" acc ";font-family:monospace;font-size:11px;font-weight:bold;}"
+         ".th{padding:6px 6px;text-align:center;border-radius:999px;background:" pill ";border:1px solid " acc ";color:" fg ";font-family:monospace;font-size:11px;font-weight:bold;}"
+         "</style></head><body>"
+         "<div class=\"tb\"><div class=\"brand\">(( )) AlienBrowser</div><div class=\"t1\">" tab-title "</div>"
+         "<div class=\"t2\">" tab2-title "</div><div class=\"tplus\">+ New Tab</div></div>"
+         "<div class=\"bar\"><div class=\"nav\">&lt; &gt; R</div><div class=\"omni\">" url "</div>"
+         "<div class=\"sh\">Shield &middot; 683 Proofs</div><div class=\"sp\">" speed "</div>"
+         "<div class=\"th\">" th-lbl "</div></div>"
+         "</body></html>")))
+
+;; Build the Obsidian Bioluminescence (dark) or Glacial Porcelain (light) start page matching browser_demo.mjs homeHtml().
+(def- home-page-html ((dark bool)) -> str
+  (let* ((bg (if dark "#071117" "#f4fbfa"))
+         (fg (if dark "#e8faf6" "#0c2026"))
+         (mut (if dark "#86b4ae" "#3f6368"))
+         (card (if dark "#0d1e27" "#ffffff"))
+         (bdr (if dark "#193644" "#c5dfd9"))
+         (acc (if dark "#2dd4bf" "#0f766e"))
+         (hgrad (if dark "linear-gradient(135deg, #0a2a35, #0e4d50, #0c3547)" "linear-gradient(135deg, #0f766e, #0e7490, #115e59)"))
+         (hbdr (if dark "#14b8a6" "#0d9488"))
+         (hsub (if dark "#99f6e4" "#ccfbf1"))
+         (ibg (if dark "#050d12" "#ffffff"))
+         (ifg (if dark "#f0fdfa" "#0c2026"))
+         (ct (if dark "#2dd4bf" "#0f766e"))
+         (cg (if dark "#34d399" "#047857"))
+         (cc (if dark "#22d3ee" "#0e7490"))
+         (ca (if dark "#fbbf24" "#9a3412")))
+    (cat "<!doctype html><html><head><style>"
+         "body{margin:0;background:" bg ";color:" fg ";font-family:sans-serif;font-size:15px;line-height:1.45;}"
+         "main{max-width:760px;margin:0 auto;padding:18px 20px 36px;}"
+         ".hero{background:" hgrad ";border:1px solid " hbdr ";border-radius:14px;padding:18px 20px;margin-bottom:14px;}"
+         ".kick{display:inline-block;font-family:monospace;font-size:11px;font-weight:bold;color:#ccfbf1;background:#072630;border:1px solid #2dd4bf;border-radius:999px;padding:3px 9px;margin-bottom:8px;}"
+         "h1{font-size:30px;line-height:1.15;margin:0 0 6px;font-weight:bold;color:#ffffff;}"
+         "p.lead{color:" hsub ";font-size:14px;margin:0 0 14px;}"
+         ".search{margin:0;}"
+         ".search input,.search select{padding:8px 10px;border:1px solid #2dd4bf;border-radius:9px;background:" ibg ";color:" ifg ";font-size:14px;margin-right:8px;}"
+         ".search input{width:280px;}.search select{width:136px;}"
+         ".search button{background:#0f766e;color:#ffffff;border:1px solid #5eead4;border-radius:9px;padding:8px 18px;font-size:14px;font-weight:bold;}"
+         ".stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 18px;}"
+         ".stat{padding:10px 12px;background:" card ";border:1px solid " bdr ";border-radius:10px;}"
+         ".stat b{display:block;font-family:monospace;font-size:16px;color:" fg ";margin-bottom:2px;}"
+         ".stat span{display:block;font-size:11px;color:" mut ";}"
+         "h2{font-size:13px;text-transform:uppercase;color:" mut ";margin:18px 0 8px;font-family:monospace;}"
+         ".grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;}"
+         ".grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;}"
+         ".grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;}"
+         ".tile{display:block;padding:12px 14px;background:" card ";border:1px solid " bdr ";border-radius:10px;color:" fg ";}"
+         ".tile b{display:block;color:" acc ";font-size:14px;margin-bottom:2px;}"
+         ".tile span{display:block;color:" mut ";font-size:12px;}"
+         ".cell{padding:12px 8px;border-radius:10px;color:#ffffff;text-align:center;font-weight:bold;font-family:monospace;font-size:13px;}"
+         "</style></head><body><main>"
+         "<div class=\"hero\"><div class=\"kick\">(( )) ALIEN BROWSER</div>"
+         "<h1>Native speed, verified by math.</h1>"
+         "<p class=\"lead\">Memory-safe HTML5, CSS4, and JS engine compiled to sub-512 KiB zero-import WebAssembly.</p>"
+         "<form class=\"search\"><input value=\"Search the web or enter any URL\"><select><option>Web Search</option></select><button>Search</button></form></div>"
+         "<div class=\"stats\">"
+         "<div class=\"stat\" style=\"border-left:3px solid " ct "\"><b>507 KiB</b><span>Cold Wasm32</span></div>"
+         "<div class=\"stat\" style=\"border-left:3px solid " cg "\"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>"
+         "<div class=\"stat\" style=\"border-left:3px solid " cc "\"><b>683 Proofs</b><span>Lean 4 Verified</span></div>"
+         "<div class=\"stat\" style=\"border-left:3px solid " ca "\"><b>3.3x Faster</b><span>Cold TTFR</span></div></div>"
+         "<h2>Interactive Demos</h2><div class=\"grid2\">"
+         "<div class=\"tile\" style=\"border-left:3px solid " ct "\"><b>Interactive JS-DOM</b><span>Lazy JS engine, Promise, RegExp, live DOM updates</span></div>"
+         "<div class=\"tile\" style=\"border-left:3px solid " cg "\"><b>Native AML Reactive</b><span>Pure S-expression UI with zero ambient authority</span></div>"
+         "<div class=\"tile\" style=\"border-left:3px solid " cc "\"><b>Zero-Trust Audio</b><span>Pure-Alien WAV PCM decoding inside Wasm32</span></div>"
+         "<div class=\"tile\" style=\"border-left:3px solid " ca "\"><b>Zero-Cap PDF Viewer</b><span>Lazy media codec parsing untrusted PDFs safely</span></div></div>"
+         "<h2>Explore the Web</h2><div class=\"grid3\">"
+         "<div class=\"tile\"><b>example.com</b><span>Classic minimal web standard</span></div>"
+         "<div class=\"tile\"><b>info.cern.ch</b><span>The first website (1991)</span></div>"
+         "<div class=\"tile\"><b>Wikipedia: WebAssembly</b><span>Direct REST HTML5 article</span></div>"
+         "<div class=\"tile\"><b>Hacker News</b><span>Fast classic table layout</span></div>"
+         "<div class=\"tile\"><b>text.npr.org</b><span>Clean text-first news edition</span></div>"
+         "<div class=\"tile\"><b>httpbin.org/html</b><span>Direct CORS HTML5 page</span></div></div>"
+         "<h2>Rendering Pipeline</h2><div class=\"grid4\">"
+         "<div class=\"cell\" style=\"background:#0f766e\">Parse</div>"
+         "<div class=\"cell\" style=\"background:#0e7490\">Style</div>"
+         "<div class=\"cell\" style=\"background:#1d4ed8\">Layout</div>"
+         "<div class=\"cell\" style=\"background:#6d28d9\">Paint</div></div>"
+         "</main></body></html>")))
+
+;; Build the real executable JS-DOM HTML+script page driven live by lib/browser/web_engine (web-load-page + web-click-page).
+(def- js-demo-live-html () -> str
+  (cat "<!doctype html><html><head><title>Interactive JS-DOM Demo</title><style>"
+       "body{margin:0;padding:24px 28px;background:#071117;color:#e8faf6;font-family:sans-serif;font-size:15px;line-height:1.5;}"
+       "main{max-width:720px;margin:0 auto;}"
+       ".kick{display:inline-block;font-family:monospace;font-size:11px;font-weight:bold;color:#2dd4bf;background:#0d1e27;border:1px solid #193644;border-radius:999px;padding:3px 10px;margin-bottom:10px;}"
+       "h1{font-size:28px;margin:0 0 8px;color:#ffffff;}"
+       "p{color:#86b4ae;margin:0 0 16px;}"
+       ".row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0;}"
+       "button{padding:10px 14px;text-align:center;background:#0f766e;color:#ffffff;border:1px solid #5eead4;border-radius:10px;font-size:14px;font-weight:bold;}"
+       "button.sec{background:#0d1e27;color:#e8faf6;border:1px solid #193644;}"
+       "#out{padding:16px 18px;border:1px solid #2dd4bf;border-left:4px solid #2dd4bf;border-radius:10px;background:#0d1e27;color:#e8faf6;font-family:monospace;font-size:14px;margin:16px 0;}"
+       ".active{background:#0f766e;color:#ffffff;border-color:#5eead4;}"
+       ".chips{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0 0;}"
+       ".chip{padding:7px 10px;text-align:center;border-radius:999px;border:1px solid #193644;background:#0d1e27;font-family:monospace;font-size:12px;color:#2dd4bf;}"
+       "</style></head><body><main>"
+       "<div class=\"kick\">LIVE JS-DOM &middot; 0 IMPORTS</div>"
+       "<h1>Interactive JS-DOM Demo</h1>"
+       "<p>Executes sandboxed JS directly inside AlienBrowser's engine for classList, dataset, querySelectorAll, and live DOM updates.</p>"
+       "<div class=\"row\"><button id=\"a\">Toggle classList + dataset</button><button id=\"b\" class=\"sec\">Count .chip elements</button><button id=\"c\" class=\"sec\">Reset</button></div>"
+       "<div id=\"out\" data-clicks=\"0\">Booting JS-DOM engine...</div>"
+       "<div class=\"chips\"><div class=\"chip\">classList</div><div class=\"chip\">dataset</div><div class=\"chip\">Promise</div><div class=\"chip\">CAP_CANVAS 2D</div></div>"
+       "</main><script>"
+       "var n = 0;"
+       "var out = document.getElementById(\"out\");"
+       "out.textContent = \"Ready: sandboxed JS-DOM active (0 imports)\";"
+       "document.getElementById(\"a\").addEventListener(\"click\", function() {"
+       "  n = n + 1;"
+       "  out.classList.toggle(\"active\");"
+       "  out.dataset.clicks = String(n);"
+       "  out.textContent = \"clicks=\" + out.dataset.clicks + \" active=\" + out.classList.contains(\"active\");"
+       "});"
+       "document.getElementById(\"b\").addEventListener(\"click\", function() {"
+       "  var chips = document.querySelectorAll(\".chip\");"
+       "  out.textContent = \"querySelectorAll(.chip) matched \" + chips.length + \" elements\";"
+       "});"
+       "</script></body></html>"))
+
+;; Find center (x . y) of the first box whose text contains needle, failing closed if absent.
+(def- find-box-center ((bs (vec we/WebBox)) (i i64) (n i64) (needle str)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (error (cat "render_showcase_gif: button box not found: " needle))
+    (let* ((b (at bs i))
+           (txt (we/webbox-text b)))
+      (if (fx>= (string-find txt needle 0) 0)
+        (cons (fx+ (we/webbox-x b) (fx/ (we/webbox-w b) 2))
+              (fx+ (we/webbox-y b) (fx/ (we/webbox-h b) 2)))
+        (find-box-center bs (fx+ i 1) n needle)))))
+
+;; Build the docked 260x416 Obsidian Bioluminescence Shield & Telemetry Inspector drawer HTML with live measured paint time.
+(def- inspector-html ((paint-lbl str)) -> str
+  (cat "<!doctype html><html><head><style>"
+       "body{margin:0;background:#09151d;color:#e8faf6;font-family:sans-serif;font-size:12px;border-left:1px solid #193644;}"
+       ".hd{padding:10px 12px;border-bottom:1px solid #193644;font-weight:bold;font-size:13px;color:#e8faf6;background:#0a1720;}"
+       ".hd span{color:#2dd4bf;font-family:monospace;font-size:11px;margin-left:8px;}"
+       ".sh{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;padding:10px 12px;border-bottom:1px solid #193644;background:#0b1d24;}"
+       ".ch{padding:4px 6px;text-align:center;border-radius:999px;background:#10242f;border:1px solid #34d399;color:#34d399;font-family:monospace;font-size:10px;font-weight:bold;}"
+       ".cards{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;padding:10px 12px;}"
+       ".card{padding:8px 10px;background:#0d1e27;border:1px solid #193644;border-radius:8px;}"
+       ".card b{display:block;font-family:monospace;font-size:14px;color:#2dd4bf;margin-bottom:2px;}"
+       ".card span{font-size:10px;color:#86b4ae;}"
+       ".sec{padding:6px 12px;border-top:1px solid #193644;border-bottom:1px solid #193644;font-family:monospace;font-size:10px;color:#86b4ae;text-transform:uppercase;}"
+       ".log{padding:10px 12px;background:#050d12;color:#99f6e4;font-family:monospace;font-size:11px;line-height:1.5;}"
+       "</style></head><body>"
+       "<div class=\"hd\">Inspector &middot; <span>Tier 1</span></div>"
+       "<div class=\"sh\"><div class=\"ch\">683 Lean Proofs</div><div class=\"ch\">0 Imports</div>"
+       "<div class=\"ch\">1,185 Checks</div><div class=\"ch\">12M Fuzz</div></div>"
+       "<div class=\"cards\">"
+       "<div class=\"card\"><b>507 KiB</b><span>Cold Wasm32</span></div>"
+       "<div class=\"card\"><b>" paint-lbl "</b><span>Live Paint</span></div>"
+       "<div class=\"card\"><b>98 us</b><span>720p Native</span></div>"
+       "<div class=\"card\"><b>3.3x</b><span>vs WebKit</span></div></div>"
+       "<div class=\"sec\">Security &amp; Isolation</div>"
+       "<div class=\"log\">origin: aml://home<br>caps: none (0 imports)<br>js_wasm: deferred (0 B)<br>media_wasm: deferred (0 B)<br>opfs: AOSOPFS1 A/B CRC32C<br>audit: PASS (0 traps)</div>"
+       "</body></html>"))
+
+;; Compose one 800x500 browser frame from a laid-out WebPage, stamping its real measured native paint time in the chrome.
+(def- compose-page-frame ((fp FontPack) (pg we/WebPage) (dark bool) (tab1 str) (tab2 str) (url str)
+                          (scroll-y i64) (show-insp bool)) -> (pair img/Image FontPack) (!io)
+  (let* ((vw (if show-insp 540 800))
+         (pr (paint-page-timed fp pg vw 416 scroll-y))
+         (pg-rgba (paintres-rgba pr))
+         (fp1 (paintres-fp pr))
+         (paint-lbl (fmt-elapsed (paintres-ns pr)))
+         (speed-str (cat paint-lbl " &middot; Native"))
+         (chr-r (render-html-rgba fp1 "aml://chrome" (chrome-html dark tab1 tab2 url speed-str show-insp) 800 84 0 dark))
+         (fp2 (cdr chr-r))
+         ((fb0 !u8-vec) (pt/buf-make 800 500))
+         ((fb1 !u8-vec) (blit-rect! fb0 800 500 (car chr-r) 800 84 0 0))
+         ((fb2 !u8-vec) (blit-rect! fb1 800 500 pg-rgba vw 416 0 84)))
+    (if show-insp
+      (let* ((in-r (render-html-rgba fp2 "aml://inspector" (inspector-html paint-lbl) 260 416 0 t))
+             ((fb3 !u8-vec) (blit-rect! fb2 800 500 (car in-r) 260 416 540 84)))
+        (cons (finalize-frame fb3 800 500) (cdr in-r)))
+      (cons (finalize-frame fb2 800 500) fp2))))
+
+;; Execute one real web-click-page on the laid-out button containing needle, asserting the JS handler mutated state.
+(def- click-js-button ((fp FontPack) (pg we/WebPage) (needle str)) -> we/WebPage
+  (let* ((pt-xy (find-box-center (we/webpage-boxes pg) 0 (len (we/webpage-boxes pg)) needle))
+         (res (weng/web-click-page pg (car pt-xy) (cdr pt-xy) 0
+                (fontpack-f0 fp) (fontpack-m0 fp) (fontpack-f1 fp) (fontpack-m1 fp)
+                (fontpack-f2 fp) (fontpack-m2 fp) (lim/browser-default-limits))))
+    (need (at res 3) (cat "JS-DOM click produced no mutation on button: " needle))
+    (at res 0)))
+
+;; Build all 24 showcase frames & centisecond delays across all 5 Obsidian/Glacial scenes with real JS-DOM & live timings.
+(def- build-scenes ((fp FontPack)) -> (pair (list img/Image) (list i64)) (!io)
+  (let* ((lims (lim/browser-default-limits))
+         (pg-hd (layout-nojs fp "aml://home" (home-page-html t) 800 416 t))
+         (pg-hd-n (layout-nojs fp "aml://home" (home-page-html t) 540 416 t))
+         (pg-hl (layout-nojs fp "aml://home" (home-page-html nil) 800 416 nil))
+         (pg-js0 (weng/web-load-page "aml://html-js-demo" (js-demo-live-html) 800 416 t
+                   (fontpack-f0 fp) (fontpack-m0 fp) (fontpack-f1 fp) (fontpack-m1 fp)
+                   (fontpack-f2 fp) (fontpack-m2 fp) lims))
+         (pg-js1 (click-js-button fp pg-js0 "Toggle classList"))
+         (pg-js2 (click-js-button fp pg-js1 "Count .chip"))
+         (f01 (compose-page-frame fp pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 0 nil))
+         (f02 (compose-page-frame (cdr f01) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 48 nil))
+         (f03 (compose-page-frame (cdr f02) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 112 nil))
+         (f04 (compose-page-frame (cdr f03) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 184 nil))
+         (f05 (compose-page-frame (cdr f04) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 260 nil))
+         (f06 (compose-page-frame (cdr f05) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 332 nil))
+         (f07 (compose-page-frame (cdr f06) pg-hd t "AlienBrowser" "Interactive JS-DOM" "aml://home" 388 nil))
+         (f08 (compose-page-frame (cdr f07) pg-js0 t "Interactive JS-DOM" "AlienBrowser" "aml://html-js-demo" 0 nil))
+         (f09 (compose-page-frame (cdr f08) pg-js1 t "Interactive JS-DOM" "AlienBrowser" "aml://html-js-demo" 0 nil))
+         (f10 (compose-page-frame (cdr f09) pg-js2 t "Interactive JS-DOM" "AlienBrowser" "aml://html-js-demo" 0 nil))
+         (f11 (compose-page-frame (cdr f10) pg-hl nil "AlienBrowser" "Interactive JS-DOM" "aml://home" 0 nil))
+         (f12 (compose-page-frame (cdr f11) pg-hl nil "AlienBrowser" "Interactive JS-DOM" "aml://home" 96 nil))
+         (f13 (compose-page-frame (cdr f12) pg-hl nil "AlienBrowser" "Interactive JS-DOM" "aml://home" 200 nil))
+         (f14 (compose-page-frame (cdr f13) pg-hd-n t "AlienBrowser" "Interactive JS-DOM" "aml://home" 0 t))
+         (f15 (compose-page-frame (cdr f14) pg-hd-n t "AlienBrowser" "Interactive JS-DOM" "aml://home" 120 t))
+         (i1 (car f01)) (i2 (car f02)) (i3 (car f03)) (i4 (car f04)) (i5 (car f05))
+         (i6 (car f06)) (i7 (car f07)) (i8 (car f08)) (i9 (car f09)) (i10 (car f10))
+         (i11 (car f11)) (i12 (car f12)) (i13 (car f13)) (i14 (car f14)) (i15 (car f15)))
+    (cons
+      (list i1 i1 i2 i3 i4 i5 i6 i7 i7 i8 i8 i9 i9 i10 i10 i11 i11 i12 i13 i13 i14 i14 i15 i15)
+      (list 90 90 14 14 14 14 14 55 55 50 50 55 55 50 50 75 75 18 55 55 70 70 70 70))))
+
+;; Optionally save 6 scene keyframes to kf-dir as PNGs for visual inspection.
+(def- dump-keyframes ((kf-dir str) (imgs (list img/Image))) -> i64 (!io !fs !fs-ro)
+  (if (fx= (len kf-dir) 0)
+    0
+    (let* ((_ (sh/mkdir-p kf-dir))
+           (picks (list (cons "kf1_dark_home.png" 0)
+                        (cons "kf2_dark_scroll.png" 7)
+                        (cons "kf3_js_ready.png" 9)
+                        (cons "kf4_js_active.png" 11)
+                        (cons "kf5_js_count.png" 13)
+                        (cons "kf6_light_home.png" 15)
+                        (cons "kf7_dark_inspector.png" 20))))
+      (dump-kf-loop kf-dir imgs picks))))
+
+;; Write each selected (filename . index) keyframe PNG into kf-dir.
+(def- dump-kf-loop ((kf-dir str) (imgs (list img/Image)) (picks (list (pair str i64)))) -> i64 (!io !fs)
+  (if (null picks)
+    0
+    (let* ((p (car picks))
+           (im (nth (cdr p) imgs))
+           (out (sh/path-join kf-dir (car p))))
+      (match (png/png-encode im)
+        ((res/Err e) (error (cat "png encode failed: " e)))
+        ((res/Ok bs) (write-file out bs)))
+      (dump-kf-loop kf-dir imgs (cdr picks)))))
+
+;; Parse CLI arguments into a config map (mode, out, gif, kf-dir).
+(def- parse-args ((args (list str)) (cfg (map str any))) -> (map str any)
+  (if (null args)
+    cfg
+    (let ((a (car args)) (tl (cdr args)))
+      (cond
+        ((equal a "--check") (parse-args tl (put cfg "mode" "check")))
+        ((and (equal a "--out") (not (null tl))) (parse-args (cdr tl) (put cfg "out" (car tl))))
+        ((and (equal a "--gif") (not (null tl))) (parse-args (cdr tl) (put cfg "gif" (car tl))))
+        ((and (equal a "--dump-keyframes") (not (null tl))) (parse-args (cdr tl) (put cfg "kf_dir" (car tl))))
+        (t (error (cat "render_showcase_gif: unknown argument " a)))))))
+
+;; CLI entry point: generates docs/assets/alien-browser-showcase.gif or runs --check gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((cfg (parse-args (cdr (sys-argv))
+                          (map "mode" "build" "out" (default-gif-path)
+                               "gif" (default-gif-path) "kf_dir" "")))
+         (mode (get cfg "mode")))
+    (if (equal mode "check")
+      (check-gif-file (get cfg "gif"))
+      (let* ((fp (load-fonts))
+             (sc (build-scenes fp))
+             (imgs (car sc))
+             (dlys (cdr sc))
+             (_ (dump-keyframes (get cfg "kf_dir") imgs))
+             (lim (codec/codec-limits 1280 800 1024000 4194304 16777216 256 65536))
+             (out-path (get cfg "out")))
+        (match (gif/encode imgs dlys 0 nil lim)
+          ((res/Err e) (error (cat "GIF encode failed: " e)))
+          ((res/Ok bytes)
+           (write-file out-path bytes)
+           (print (cat "[OK] Wrote " out-path " (640x400, " (str (length imgs))
+                       " frames, " (str (len bytes)) " B)"))
+           (check-gif-file out-path)))))))

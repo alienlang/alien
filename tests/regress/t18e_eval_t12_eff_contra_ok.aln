@@ -1,0 +1,10 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E review: an effect parameter used only in a contravariant position (the parameter of a callback the
+;; holder supplies) makes no positive effect claim, so a gradual `any` value flows into `(Consumer !pure)`, as the
+;; compiler's variance rule allows.
+(struct (Consumer !e) (run (fn ((fn (i64) i64 !e)) i64)))
+(def take-c ((c (Consumer !pure))) -> i64
+  (funcall (Consumer-run c) (lambda ((x i64)) -> i64 (+ x 1))))
+(def pass ((x any)) -> i64 (take-c x))
+(def main () -> i64 !dyn
+  (pass (make-Consumer (lambda ((f (fn (i64) i64 !dyn))) -> i64 (funcall f 41)))))

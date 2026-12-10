@@ -1,0 +1,604 @@
+;;; tests/ml/m12_opt8_fused_autograd_test.aln -- Fused CPU backward hints in ml.autograd (ML-OPT8)
+;;; Checks that reverse-mode AD annotates the cotangents of every CpuFusion-annotated f32 composite
+;;; (rmsnorm, layernorm, softmax, swiglu, rope, causal and decode SDPA, cross-entropy) with its
+;;; CPU_*_BWD verb, and that the flattened rank-2-weight matmul VJP is exact. For each case it compares
+;;; the annotated gradients against the same function with its forward hints stripped (the previous
+;;; primitive VJP) under the pure evaluator, against the fused and the portable (CUDA-equivalent,
+;;; hint-ignoring) daemon lowerings, and against f64 central finite differences; it also checks 2nd-order
+;;; VJPs, aliased hint inputs, the f64 fallback, the lowered-op drop, MiniGPT gradient and 5-step loss
+;;; parity, and active_handles == 0.
+;;; Run from repo root:
+;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m12_opt8_fused_autograd_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions, data generation and pure helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless c holds.
+(def- check ((name str) (c bool)) -> bool
+  (if c t (error (cat "ASSERTION FAILED: " name))))
+
+;; Returns the payload of an (ok . val) result, raising otherwise.
+(def- ok! ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": " (format-sexp res)))))
+
+;; Matches NaN with NaN and finite values within tol * max(1, |b|).
+(def- close-p ((a f64) (b f64) (tol f64)) -> bool
+  (cond
+    ((num/f64-nan-p b) (num/f64-nan-p a))
+    ((not (num/f64-finite-p a)) nil)
+    (t (num/f64-le (num/f64-abs (f64- a b)) (f64* tol (if (f64> (num/f64-abs b) 1.0) (num/f64-abs b) 1.0))))))
+
+;; Walks two value lists asserting elementwise closeness and returns the max abs difference.
+(def- close-loop ((name str) (xs (list any)) (ys (list any)) (tol f64) (i i64) (mx f64)) -> f64
+  (cond
+    ((and (null xs) (null ys)) mx)
+    ((or (null xs) (null ys)) (error (cat "ASSERTION FAILED in " name ": length mismatch at " (str i))))
+    (t
+     (let ((a (f64 (car xs)))
+           (b (f64 (car ys))))
+       (if (close-p a b tol)
+         (close-loop name (cdr xs) (cdr ys) tol (fx+ i 1)
+                     (let ((d (num/f64-abs (f64- a b)))) (if (f64> d mx) d mx)))
+         (error (cat "ASSERTION FAILED in " name " at " (str i) ": got " (str a) " expected " (str b))))))))
+
+;; Asserts two value lists match within tol.
+(def- assert-close ((name str) (xs (list any)) (ys (list any)) (tol f64)) -> f64
+  (close-loop name xs ys tol 0 0.0))
+
+;; Asserts pairwise closeness of two lists of value lists.
+(def- assert-close-all ((name str) (xss (list any)) (yss (list any)) (tol f64) (i i64)) -> bool
+  (cond
+    ((and (null xss) (null yss)) t)
+    ((or (null xss) (null yss)) (error (cat "ASSERTION FAILED in " name ": arity mismatch")))
+    (t
+     (let ((_c (assert-close (cat name " #" (str i)) (car xss) (car yss) tol)))
+       (assert-close-all name (cdr xss) (cdr yss) tol (fx+ i 1))))))
+
+;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
+(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((sd (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr sd 4) 1000003)) 1000003.0)))
+      (gen-loop (fx+ i 1) n sd scale (cons (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0))) acc)))))
+
+;; Deterministic pseudo-random values for test tensors.
+(def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+
+;; Number of elements of a shape.
+(def- numel ((shape (list i64))) -> i64
+  (if (null shape) 1 (fx* (car shape) (numel (cdr shape)))))
+
+;; Builds a pure tensor of dtype dt.
+(def- mk ((dt sym) (shape (list i64)) (vals (list f64))) -> ten/Tensor
+  (if (eq dt 'f32) (ten/tensor-from-f32-list shape vals) (ten/tensor-from-f64-list shape vals)))
+
+;; Evaluates a tensor with the pure (hint-ignoring) reference evaluator.
+(def- tl ((x ten/Tensor)) -> (list any)
+  (ten/tensor-to-list x))
+
+;; Maps tl over a list of tensors.
+(def- tls ((xs (list ten/Tensor))) -> (list any)
+  (if (null xs) nil (cons (tl (car xs)) (tls (cdr xs)))))
+
+;; Replaces element j of xs with v.
+(def- set-nth ((xs (list f64)) (j i64) (v f64)) -> (list f64)
+  (if (fx= j 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- j 1) v))))
+
+;; Returns the element at index j of xs.
+(def- nth-any ((xs (list any)) (j i64)) -> any
+  (if (fx= j 0) (car xs) (nth-any (cdr xs) (fx- j 1))))
+
+;; Returns a copy of x without its CpuFusion hint: the exact graph the composite had before hints.
+(def- unhint ((x ten/Tensor)) -> ten/Tensor
+  (if (null (ops/tensor-cpu-fusion x))
+    x
+    (let ((n (ten/tensor-node x)))
+      (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x) (ten/tensor-shape x)
+                       (ten/tensor-strides x) (ten/tensor-offset x) (ten/tensor-storage x)
+                       (list 'op (cadr n) (at n 2) (at n 3))))))
+
+;; Strips the hint from x when strip is set.
+(def- uh ((strip bool) (x ten/Tensor)) -> ten/Tensor
+  (if strip (unhint x) x))
+
+;; Returns the CPU fusion verb annotated on x, or nil.
+(def- hint-verb ((x ten/Tensor)) -> (? sym)
+  (let ((h (ops/tensor-cpu-fusion x)))
+    (if (null h) nil (ops/cpufusion-verb h))))
+
+;; Returns t iff verb is one of the fused backward verbs.
+(def- bwd-verb-p ((v any)) -> bool
+  (or (eq v 'rmsnorm-bwd-dx) (eq v 'rmsnorm-bwd-dw) (eq v 'layernorm-bwd-dx) (eq v 'softmax-bwd)
+      (eq v 'swiglu-bwd-gate) (eq v 'swiglu-bwd-up) (eq v 'rope-neox-bwd) (eq v 'sdpa-bwd-q)
+      (eq v 'sdpa-bwd-kv) (eq v 'ce-bwd)))
+
+;; ---------------------------------------------------------------------------
+;; Lowered-op proxy: counts the op nodes eager CPU lowering emits (hinted nodes lower their hint
+;; inputs only; honor-bwd nil ignores backward hints, approximating the pre-OPT8 lowering).
+;; ---------------------------------------------------------------------------
+
+;; Returns the children eager lowering visits for x.
+(def- lower-kids ((x ten/Tensor) (honor-bwd bool)) -> (list any)
+  (let ((n (ten/tensor-node x))
+        (h (ops/tensor-cpu-fusion x)))
+    (cond
+      ((not (null (ten/tensor-storage x))) nil)
+      ((not (pairp n)) nil)
+      ((eq (car n) 'tag-leaf) (list (cadr n)))
+      ((and (not (null h)) (or honor-bwd (not (bwd-verb-p (ops/cpufusion-verb h)))))
+       (ops/cpufusion-inputs h))
+      ((eq (car n) 'op) (at n 2))
+      (t nil))))
+
+;; Worklist DFS counting distinct unrealized op nodes reachable under the lowering rule.
+(def- count-lowered-loop ((stack (list any)) (honor-bwd bool) (seen (map str bool)) (n i64)) -> i64
+  (if (null stack)
+    n
+    (let ((x (car stack)))
+      (if (null x)
+        (count-lowered-loop (cdr stack) honor-bwd seen n)
+        (let ((k (cat (str (ten/tensor-id-lo x)) ":" (str (ten/tensor-id-hi x)))))
+          (if (has seen k)
+            (count-lowered-loop (cdr stack) honor-bwd seen n)
+            (let* ((nd (ten/tensor-node x))
+                   (is-op (and (null (ten/tensor-storage x)) (pairp nd) (eq (car nd) 'op))))
+              (count-lowered-loop (append (lower-kids x honor-bwd) (cdr stack)) honor-bwd
+                                  (put seen k t) (if is-op (fx+ n 1) n)))))))))
+
+;; Counts lowered op nodes for a list of output tensors.
+(def- count-lowered ((xs (list ten/Tensor)) (honor-bwd bool)) -> i64
+  (count-lowered-loop xs honor-bwd (make-map) 0))
+
+;; ---------------------------------------------------------------------------
+;; Daemon helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns the active daemon handle count.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (map-get-or (ok! "rt-info" (rt/rt-info sess)) "active_handles" ""))))
+    (if (null v) -1 v)))
+
+;; Downloads and frees realized tensors.
+(def- download-free! ((sess rt/RtSession) (ts (list ten/Tensor))) -> (list any) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let* ((vals (ok! "download" (xrt/ml-to-host-list! sess (car ts))))
+           (_f (ok! "rt-free" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))))
+      (cons vals (download-free! sess (cdr ts))))))
+
+;; Runs tensors on the daemon with eager CPU fusion (fused t) or the portable lowering CUDA also uses.
+(def- run-lists! ((sess rt/RtSession) (ts (list ten/Tensor)) (fused bool)) -> (list any) (!io !fs !fs-ro !net !try)
+  (download-free! sess (ok! "ml-run" (if fused (xrt/ml-run! sess ts nil) (xrt/ml-run-fused! sess ts nil nil)))))
+
+;; Frees realized tensors in ts.
+(def- free-all! ((sess rt/RtSession) (ts (list any))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((x (car ts)))
+      (if (and (ten/tensor-p x) (ten/tensor-is-rt-p x))
+        (ok! "rt-free" (rt/rt-free sess (ten/tensor-rt-handle x)))
+        t)
+      (free-all! sess (cdr ts)))))
+
+;; ---------------------------------------------------------------------------
+;; Composite cases
+;; ---------------------------------------------------------------------------
+
+;; Strips the "-sum" suffix: such variants reduce the output with a plain sum, so the composite's
+;; cotangent arrives as a broadcast (expand) view instead of a dense tensor.
+(def- base-name ((name str)) -> str
+  (if (s/ends-with name "-sum") (sub name 0 (fx- (len name) 4)) name))
+
+;; Parameter shapes of each case.
+(def- case-shapes ((full str)) -> (list any)
+  (let ((name (base-name full)))
+    (cond
+      ((equal name "rmsnorm") '((3 8) (8)))
+      ((equal name "layernorm") '((3 8) (8) (8)))
+      ((equal name "softmax") '((4 6)))
+      ((equal name "swiglu") '((2 5) (2 5)))
+      ((equal name "swiglu-alias") '((2 5)))
+      ((equal name "rope") '((1 2 4 8)))
+      ((equal name "sdpa") '((1 2 4 8) (1 2 4 8) (1 2 4 8)))
+      ((equal name "decode") '((1 2 1 8) (1 2 5 8) (1 2 5 8)))
+      ((equal name "ce") '((5 7)))
+      ((equal name "linear") '((2 3 4) (5 4) (5)))
+      ((equal name "matmul") '((2 3 4) (4 5)))
+      ((equal name "layernorm-nb") '((3 8) (8)))
+      ((equal name "matmul-nc") '((2 4 3) (4 5)))
+      ((equal name "linear-r4") '((2 2 3 4) (5 4)))
+      ((equal name "swiglu-silu") '((2 5)))
+      ((or (equal name "sdpa-qkt") (equal name "sdpa-vkt")) '((1 2 8 8) (1 2 8 8)))
+      ((equal name "decode-qkt") '((1 2 4 4) (1 2 4 4)))
+      (t (error (cat "unknown case " name))))))
+
+;; Expected backward hint verb per parameter (nil when the cotangent stays primitive).
+(def- case-verbs ((full str)) -> (list any)
+  (let ((name (base-name full)))
+    (cond
+      ((equal name "rmsnorm") '(rmsnorm-bwd-dx rmsnorm-bwd-dw))
+      ((equal name "layernorm") '(layernorm-bwd-dx nil nil))
+      ((equal name "softmax") '(softmax-bwd))
+      ((equal name "swiglu") '(swiglu-bwd-gate swiglu-bwd-up))
+      ((equal name "rope") '(rope-neox-bwd))
+      ((or (equal name "sdpa") (equal name "decode")) '(sdpa-bwd-q sdpa-bwd-kv sdpa-bwd-kv))
+      ((equal name "ce") '(ce-bwd))
+      ((equal name "layernorm-nb") '(layernorm-bwd-dx nil))
+      (t '(nil nil nil)))))
+
+;; Composite output of a case; strip removes the forward hint (the pre-OPT8 primitive VJP path).
+(def- case-out ((full str) (p (list any)) (strip bool)) -> ten/Tensor
+  (let ((name (base-name full))
+        (a (car p))
+        (b (if (pairp (cdr p)) (cadr p) nil))
+        (c (if (and (pairp (cdr p)) (pairp (cddr p))) (car (cddr p)) nil)))
+    (cond
+      ((equal name "rmsnorm") (uh strip (ops/t-rmsnorm a b 1.0e-5)))
+      ((equal name "layernorm") (uh strip (ops/t-layernorm a b c 1.0e-5)))
+      ((equal name "softmax") (uh strip (ops/t-softmax a -1)))
+      ((equal name "swiglu") (uh strip (ops/t-swiglu a b)))
+      ((equal name "swiglu-alias") (uh strip (ops/t-swiglu a a)))
+      ((equal name "rope") (uh strip (ops/t-rope-offset a 10000.0 3)))
+      ((equal name "sdpa") (uh strip (ops/t-causal-sdpa a b c)))
+      ((equal name "decode") (uh strip (ops/t-decode-attention a b c 0.35355339059327373)))
+      ((equal name "ce")
+       (uh strip (ops/t-cross-entropy a (ten/tensor-from-i64-list '(5) '(3 -100 0 6 2)) -100)))
+      ((equal name "linear") (ops/t-linear a b c))
+      ((equal name "matmul") (ops/t-matmul a b))
+      ((equal name "layernorm-nb") (uh strip (ops/t-layernorm a b nil 1.0e-5)))
+      ((equal name "matmul-nc") (ops/t-matmul (ten/t-transpose a 1 2) b))
+      ((equal name "linear-r4") (ops/t-linear a b nil))
+      ;; Interior/hint-input content-ID collisions: the fused path must fall back unannotated.
+      ((equal name "swiglu-silu") (uh strip (ops/t-swiglu a (ops/t-silu a))))
+      ((equal name "sdpa-qkt") (uh strip (ops/t-causal-sdpa (ten/t-transpose a -2 -1) a b)))
+      ((equal name "sdpa-vkt") (uh strip (ops/t-causal-sdpa a b (ten/t-transpose b -2 -1))))
+      ((equal name "decode-qkt") (uh strip (ops/t-decode-attention (ten/t-transpose a -2 -1) a b 0.5)))
+      (t (error (cat "unknown case " name))))))
+
+;; Scalar loss sum(out * cot) with a fixed cotangent, so every composite sees a nontrivial dout.
+(def- case-loss ((name str) (p (list any)) (strip bool)) -> ten/Tensor
+  (let* ((out (case-out name p strip))
+         (dt (ten/tensor-dtype out))
+         (sh (ten/tensor-shape out))
+         (cot (mk dt sh (gen (numel sh) 901 1.0))))
+    (if (s/ends-with name "-sum")
+      (ops/t-sum out nil nil)
+      (ops/t-sum (ops/t-mul out cot) nil nil))))
+
+;; Builds the case parameters in dtype dt.
+(def- case-params-loop ((shapes (list any)) (dt sym) (seed i64)) -> (list any)
+  (if (null shapes)
+    nil
+    (cons (mk dt (car shapes) (gen (numel (car shapes)) seed 1.5))
+          (case-params-loop (cdr shapes) dt (fx+ seed 1)))))
+
+;; Builds the case parameters in dtype dt.
+(def- case-params ((name str) (dt sym)) -> (list any)
+  (case-params-loop (case-shapes name) dt 11))
+
+;; Second-order objective sum_i sum(grad_i * v_i) whose gradient is the Hessian-vector product.
+(def- hvp-objective ((name str) (p (list any)) (strip bool)) -> ten/Tensor
+  (let ((g (ag/grad-tagged (lambda (q) (case-loss name q strip)) p "opt8-inner")))
+    (hvp-sum g 0 (ten/tensor-full '() 'f32 0.0))))
+
+;; Accumulates sum(g_i * v_i) for fixed pseudo-random v_i.
+(def- hvp-sum ((g (list any)) (i i64) (acc ten/Tensor)) -> ten/Tensor
+  (if (null g)
+    acc
+    (let* ((gi (car g))
+           (sh (ten/tensor-shape gi))
+           (v (mk 'f32 sh (gen (numel sh) (fx+ 500 i) 1.0))))
+      (hvp-sum (cdr g) (fx+ i 1) (ops/t-add acc (ops/t-sum (ops/t-mul gi v) nil nil))))))
+
+;; Central finite differences of the f64 case loss at up to 4 coordinates of parameter pi.
+(def- fd-check ((name str) (vals64 (list any)) (pi i64) (fused-grad (list any)) (j i64) (stride i64)) -> bool
+  (let* ((shapes (case-shapes name))
+         (shp (nth-any shapes pi))
+         (n (numel shp)))
+    (if (or (fx>= j n) (fx>= (fx/ j stride) 4))
+      t
+      (let* ((base (nth-any vals64 pi))
+             (x0 (f64 (nth-any base j)))
+             (h 1.0e-5)
+             (lp (fd-loss name vals64 pi (set-nth base j (f64+ x0 h))))
+             (lm (fd-loss name vals64 pi (set-nth base j (f64- x0 h))))
+             (fd (f64/ (f64- lp lm) (f64* 2.0 h)))
+             (got (f64 (nth-any fused-grad j))))
+        (if (close-p got fd 2.0e-4)
+          (fd-check name vals64 pi fused-grad (fx+ j stride) stride)
+          (error (cat "ASSERTION FAILED: FD " name " param " (str pi) " idx " (str j)
+                      ": fused " (str got) " fd " (str fd))))))))
+
+;; Evaluates the f64 case loss with parameter pi replaced by vals.
+(def- fd-loss ((name str) (vals64 (list any)) (pi i64) (vals (list f64))) -> f64
+  (let ((p (fd-params (case-shapes name) vals64 pi vals 0)))
+    (f64 (car (tl (case-loss name p nil))))))
+
+;; Builds f64 parameters from value lists, substituting vals at index pi.
+(def- fd-params ((shapes (list any)) (vals64 (list any)) (pi i64) (vals (list f64)) (i i64)) -> (list any)
+  (if (null shapes)
+    nil
+    (cons (mk 'f64 (car shapes) (if (fx= i pi) vals (car vals64)))
+          (fd-params (cdr shapes) (cdr vals64) pi vals (fx+ i 1)))))
+
+;; Runs FD checks for every parameter of a case.
+(def- fd-all ((name str) (vals64 (list any)) (fused (list any)) (pi i64)) -> bool
+  (if (null fused)
+    t
+    (let* ((n (numel (nth-any (case-shapes name) pi)))
+           (stride (if (fx> n 4) (fx/ n 4) 1))
+           (_c (fd-check name vals64 pi (car fused) 0 stride)))
+      (fd-all name vals64 (cdr fused) (fx+ pi 1)))))
+
+;; Asserts each parameter cotangent carries its expected backward verb (hinted) or none (stripped).
+(def- check-verbs ((name str) (gs (list any)) (want (list any)) (hinted bool) (i i64)) -> bool
+  (if (null gs)
+    t
+    (let* ((v (hint-verb (car gs)))
+           (w (if (pairp want) (car want) nil))
+           (ok (if hinted (eq v w) (not (bwd-verb-p v)))))
+      (check (cat name " param " (str i) (if hinted " carries " " lacks ") (str w) " (got " (str v) ")") ok)
+      (check-verbs name (cdr gs) (if (pairp want) (cdr want) nil) hinted (fx+ i 1)))))
+
+;; Full parity suite for one composite case.
+(def- run-case! ((sess rt/RtSession) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params name 'f32))
+         (gh (ag/grad (lambda (q) (case-loss name q nil)) p))
+         (gs (ag/grad (lambda (q) (case-loss name q t)) p))
+         (_v1 (check-verbs name gh (case-verbs name) t 0))
+         (_v2 (check-verbs name gs nil nil 0))
+         (pure-h (tls gh))
+         (pure-s (tls gs))
+         (_p1 (assert-close-all (cat name " pure hinted vs stripped") pure-h pure-s 1.0e-5 0))
+         (fused (run-lists! sess gh t))
+         (portable (run-lists! sess gh nil))
+         (_p2 (assert-close-all (cat name " daemon fused vs pure") fused pure-s 5.0e-5 0))
+         (_p3 (assert-close-all (cat name " daemon portable vs pure") portable pure-s 5.0e-5 0))
+         (_fd (fd-all name (tls (case-params name 'f64)) fused 0))
+         (nh (count-lowered gh t))
+         (ns (count-lowered gs t))
+         (want-drop (not (null (car (case-verbs name)))))
+         (_cnt (check (cat name " lowered ops drop (" (str ns) " -> " (str nh) ")")
+                      (if want-drop (fx< nh ns) (fx<= nh ns)))))
+    (print (cat "    " name ": lowered grad ops " (str ns) " -> " (str nh)))
+    t))
+
+;; Builds f64 parameters p + sgn * h * v_i with the hvp-sum directions v_i.
+(def- shifted-params ((shapes (list any)) (vals64 (list any)) (sgn f64) (h f64) (i i64)) -> (list any)
+  (if (null shapes)
+    nil
+    (let* ((n (numel (car shapes)))
+           (vs (gen n (fx+ 500 i) 1.0)))
+      (cons (mk 'f64 (car shapes) (axpy (car vals64) vs (f64* sgn h)))
+            (shifted-params (cdr shapes) (cdr vals64) sgn h (fx+ i 1))))))
+
+;; Elementwise xs + a * ys.
+(def- axpy ((xs (list any)) (ys (list f64)) (a f64)) -> (list f64)
+  (if (null xs) nil (cons (f64+ (f64 (car xs)) (f64* a (car ys))) (axpy (cdr xs) (cdr ys) a))))
+
+;; Elementwise (xs - ys) / d for parallel lists of value lists.
+(def- diff-quot ((xss (list any)) (yss (list any)) (d f64)) -> (list any)
+  (if (null xss)
+    nil
+    (cons (diff-quot-1 (car xss) (car yss) d) (diff-quot (cdr xss) (cdr yss) d))))
+
+;; Elementwise (xs - ys) / d.
+(def- diff-quot-1 ((xs (list any)) (ys (list any)) (d f64)) -> (list f64)
+  (if (null xs) nil (cons (f64/ (f64- (f64 (car xs)) (f64 (car ys))) d) (diff-quot-1 (cdr xs) (cdr ys) d))))
+
+;; Second-order parity: HVPs through hinted composites match the stripped graph (pure and fused) and
+;; central finite differences of the f64 gradient along the same directions.
+(def- run-2nd-order! ((sess rt/RtSession) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params name 'f32))
+         (hh (ag/grad-tagged (lambda (q) (hvp-objective name q nil)) p "opt8-outer"))
+         (hs (ag/grad-tagged (lambda (q) (hvp-objective name q t)) p "opt8-outer"))
+         (pure-s (tls hs))
+         (_p1 (assert-close-all (cat name " 2nd-order pure hinted vs stripped") (tls hh) pure-s 1.0e-4 0))
+         (fused (run-lists! sess hh t))
+         (_p2 (assert-close-all (cat name " 2nd-order fused daemon vs pure") fused pure-s 2.0e-4 0))
+         (shapes (case-shapes name))
+         (v64 (tls (case-params name 'f64)))
+         (h 1.0e-5)
+         (gp (tls (ag/grad (lambda (q) (case-loss name q nil)) (shifted-params shapes v64 1.0 h 0))))
+         (gm (tls (ag/grad (lambda (q) (case-loss name q nil)) (shifted-params shapes v64 -1.0 h 0)))))
+    (assert-close-all (cat name " 2nd-order fused HVP vs f64 FD of gradient") fused (diff-quot gp gm (f64* 2.0 h)) 1.0e-3 0)))
+
+;; ---------------------------------------------------------------------------
+;; Large shapes: the parallel, heap-scratch and phase64 paths of the *_BWD kernels that AD now reaches
+;; ---------------------------------------------------------------------------
+
+;; Parameter shapes of the large cases (RMSNorm dW > 2048 partials, row/elementwise parallel thresholds,
+;; SDPA Sk > 512 and > 512 query rows, CE N > 1024, RoPE positions past 8192).
+(def- big-shapes ((name str)) -> (list any)
+  (cond
+    ((equal name "rmsnorm") '((2048 64) (64)))
+    ((equal name "layernorm") '((2048 64) (64) (64)))
+    ((equal name "softmax") '((2048 64)))
+    ((equal name "swiglu") '((512 256) (512 256)))
+    ((equal name "rope") '((1 4 64 64)))
+    ((equal name "sdpa") '((1 1 520 8) (1 1 520 8) (1 1 520 8)))
+    ((equal name "ce") '((1100 16)))
+    (t (error (cat "unknown big case " name)))))
+
+;; Builds deterministic i64 targets in [0, v) with every 7th row ignored.
+(def- big-targets ((i i64) (n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (big-targets (fx+ i 1) n v (cons (if (fx= (fxmod i 7) 3) -100 (fxmod (fx* i 5) v)) acc))))
+
+;; Composite output of a large case.
+(def- big-out ((name str) (p (list any))) -> ten/Tensor
+  (let ((a (car p))
+        (b (if (pairp (cdr p)) (cadr p) nil))
+        (c (if (and (pairp (cdr p)) (pairp (cddr p))) (car (cddr p)) nil)))
+    (cond
+      ((equal name "rmsnorm") (ops/t-rmsnorm a b 1.0e-5))
+      ((equal name "layernorm") (ops/t-layernorm a b c 1.0e-5))
+      ((equal name "softmax") (ops/t-softmax a -1))
+      ((equal name "swiglu") (ops/t-swiglu a b))
+      ((equal name "rope") (ops/t-rope-offset a 10000.0 8200))
+      ((equal name "sdpa") (ops/t-causal-sdpa a b c))
+      ((equal name "ce") (ops/t-cross-entropy a (ten/tensor-from-i64-list '(1100) (big-targets 0 1100 16 nil)) -100))
+      (t (error (cat "unknown big case " name))))))
+
+;; Fused kernels match the portable lowering on large shapes, and every cotangent carries its verb.
+(def- run-big! ((sess rt/RtSession) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params-loop (big-shapes name) 'f32 31))
+         (loss (lambda (q) (let* ((out (big-out name q))
+                                  (sh (ten/tensor-shape out)))
+                             (ops/t-sum (ops/t-mul out (mk 'f32 sh (gen (numel sh) 77 1.0))) nil nil))))
+         (g (ag/grad loss p))
+         (_v (check-verbs (cat "big " name) g (case-verbs name) t 0)))
+    (assert-close-all (cat "big " name " fused vs portable") (run-lists! sess g t) (run-lists! sess g nil) 1.0e-4 0)))
+
+;; Runs the large-shape check for each case.
+(def- run-bigs ((sess rt/RtSession) (names (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null names)
+    fails
+    (let ((nm (car names)))
+      (run-bigs sess (cdr names)
+                (fx+ fails (run-check (cat "large-shape fused VJP " nm ": fused == portable, hints present")
+                                      (lambda () -> bool (run-big! sess nm))))))))
+
+;; ---------------------------------------------------------------------------
+;; MiniGPT end-to-end
+;; ---------------------------------------------------------------------------
+
+;; Returns the values of m for keys ks.
+(def- vals-by-keys ((m any) (ks (list any))) -> (list any)
+  (if (null ks) nil (cons (get m (car ks)) (vals-by-keys m (cdr ks)))))
+
+;; Builds a map from parallel key and value lists.
+(def- map-from-kv ((ks (list any)) (vs (list any)) (acc (map any any))) -> (map any any)
+  (if (null ks) acc (map-from-kv (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Builds SGD update graphs p - lr * g.
+(def- sgd ((ps (list any)) (gs (list any))) -> (list any)
+  (if (null ps)
+    nil
+    (cons (ops/t-sub (car ps) (ops/t-mul (car gs) (ten/tensor-full '() 'f32 0.05)))
+          (sgd (cdr ps) (cdr gs)))))
+
+;; Runs n SGD steps on the daemon (fused or portable) and returns the reversed loss list.
+(def- mg-train! ((sess rt/RtSession) (cfg any) (ks (list any)) (params any) (x any) (y any) (n i64) (fused bool)
+                 (acc (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0)
+    (let ((_f (free-all! sess (vals-by-keys params ks)))) acc)
+    (let* ((vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x y -100)) params))
+           (outs (cons (car vg) (sgd (vals-by-keys params ks) (vals-by-keys (cdr vg) ks))))
+           (res (ok! "mg step" (if fused (xrt/ml-run! sess outs nil) (xrt/ml-run-fused! sess outs nil nil))))
+           (loss (f64 (car (car (download-free! sess (list (car res)))))))
+           (_f (free-all! sess (vals-by-keys params ks))))
+      (mg-train! sess cfg ks (map-from-kv ks (cdr res) (make-map)) x y (fx- n 1) fused (cons loss acc)))))
+
+;; MiniGPT: fused gradients match the portable lowering, lowered ops drop, and 5-step losses agree.
+(def- run-minigpt! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1.0e-5))
+         (params (nn/init-minigpt cfg (ph/rng-key 42 7)))
+         (ks (map-keys params))
+         (x (ten/tensor-from-i64-list '(2 8) '(1 5 9 3 7 2 11 4 6 8 10 12 14 16 18 20)))
+         (y (ten/tensor-from-i64-list '(2 8) '(5 9 3 7 2 11 4 -100 8 10 12 14 16 18 20 22)))
+         (vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x y -100)) params))
+         (gs (vals-by-keys (cdr vg) ks))
+         (n-fused (count-lowered (cons (car vg) gs) t))
+         (n-base (count-lowered (cons (car vg) gs) nil))
+         (_p0 (print (cat "    minigpt lowered fwd+bwd ops: " (str n-base) " -> " (str n-fused))))
+         (_c0 (check "minigpt lowered ops drop >= 35%" (fx< (fx* n-fused 100) (fx* n-base 65))))
+         (fused (run-lists! sess gs t))
+         (portable (run-lists! sess gs nil))
+         (_c1 (assert-close-all "minigpt grads fused vs portable" fused portable 2.0e-4 0))
+         (l-fused (reverse (mg-train! sess cfg ks params x y 5 t nil)))
+         (l-port (reverse (mg-train! sess cfg ks params x y 5 nil nil)))
+         (mx (assert-close "minigpt 5-step loss fused vs portable" l-fused l-port 1.0e-4)))
+    (print (cat "    minigpt 5-step losses " (format-sexp l-fused) " max |diff| " (str mx)))
+    (check "minigpt loss decreases" (f64< (nth-any l-fused 4) (car l-fused)))))
+
+;; f64 composites carry no CPU hints, so their cotangents stay primitive and match finite differences.
+(def- run-f64-fallback! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params "rmsnorm" 'f64))
+         (g (ag/grad (lambda (q) (case-loss "rmsnorm" q nil)) p))
+         (_v (check-verbs "rmsnorm f64" g nil nil 0))
+         (vals (run-lists! sess g t)))
+    (assert-close-all "rmsnorm f64 daemon vs pure" vals (tls g) 1.0e-10 0)
+    (fd-all "rmsnorm" (tls p) vals 0)))
+
+;; Aliased hint inputs (swiglu(x, x)) merge cotangents, so the fused path must fall back unannotated.
+(def- run-alias! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params "swiglu-alias" 'f32))
+         (gh (ag/grad (lambda (q) (case-loss "swiglu-alias" q nil)) p))
+         (gs (ag/grad (lambda (q) (case-loss "swiglu-alias" q t)) p))
+         (_v (check-verbs "swiglu-alias" gh nil nil 0))
+         (fused (run-lists! sess gh t)))
+    (assert-close-all "swiglu-alias fused vs stripped" fused (tls gs) 5.0e-5 0)
+    (fd-all "swiglu-alias" (tls (case-params "swiglu-alias" 'f64)) fused 0)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs one named check, printing PASS/FAIL and returning the failure count.
+(def- run-check ((name str) (thunk (fn () bool (!io !fs !fs-ro !net !try)))) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'ok) (at r 1))
+      (progn (print (cat "  [PASS] " name)) 0)
+      (progn (print (cat "  [FAIL] " name " " (if (vecp r) (str (at r 1)) ""))) 1))))
+
+;; Runs each composite case.
+(def- run-cases ((sess rt/RtSession) (names (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null names)
+    fails
+    (let ((nm (car names)))
+      (run-cases sess (cdr names)
+                 (fx+ fails (run-check (cat "fused VJP " nm ": hints, pure/fused/portable parity, FD, op drop")
+                                       (lambda () -> bool (run-case! sess nm))))))))
+
+;; Runs the 2nd-order check for each case.
+(def- run-2nd ((sess rt/RtSession) (names (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null names)
+    fails
+    (let ((nm (car names)))
+      (run-2nd sess (cdr names)
+               (fx+ fails (run-check (cat "2nd-order VJP " nm ": hinted == stripped (pure, fused) == f64 FD HVP")
+                                     (lambda () -> bool (run-2nd-order! sess nm))))))))
+
+;; Builds the daemon, runs every check, and requires zero failures and zero leaked handles (else a nonzero exit via
+;; tk/finish!, since --run main never maps a returned 1 to the exit status).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0))
+                   env-rt
+                   (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+         (sess (ok! "rt-start" (rt/rt-start rt-bin "cpu")))
+         (_h (print "=== M12 OPT8 fused autograd backward suite ==="))
+         (_cap (check "daemon negotiated CPU fusion" (rt/rtsession-has-cpu-fused sess)))
+         (cases '("rmsnorm" "layernorm" "softmax" "swiglu" "rope" "sdpa" "decode" "ce" "linear" "matmul"
+                  "rmsnorm-sum" "sdpa-sum" "rope-sum" "layernorm-nb" "matmul-nc" "linear-r4"
+                  "swiglu-silu" "sdpa-qkt" "sdpa-vkt" "decode-qkt"))
+         (f1 (run-cases sess cases 0))
+         (f2 (run-2nd sess cases f1))
+         (f3 (fx+ f2 (run-check "f64 composites stay primitive and match FD" (lambda () -> bool (run-f64-fallback! sess)))))
+         (f4 (fx+ f3 (run-check "aliased hint inputs fall back unannotated" (lambda () -> bool (run-alias! sess)))))
+         (f5 (fx+ f4 (run-check "MiniGPT fused grads, op drop and 5-step loss parity" (lambda () -> bool (run-minigpt! sess)))))
+         (f6 (run-bigs sess '("rmsnorm" "layernorm" "softmax" "swiglu" "rope" "sdpa" "ce") f5))
+         (leaked (active-handles! sess))
+         (_st (rt/rt-stop sess)))
+    (print (cat "active_handles=" (str leaked) " fails=" (str f6)))
+    (tk/finish! (and (fx= f6 0) (fx= leaked 0)) "M12_OPT8_ALL_TESTS_PASSED"
+                (cat "M12_OPT8_FAILED: " (str f6) " failed checks, " (str leaked) " leaked handles"))))

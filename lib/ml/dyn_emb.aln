@@ -1,0 +1,530 @@
+;;; lib/ml/dyn_emb.aln -- Pure collisionless dynamic hash-table embedding config & reference
+;;;
+;;; 100% pure (--caps none, zero !dyn). Provides validated configuration, telemetry structs,
+;;; deterministic Philox-4x32-10 row initialization matching ext/ml/rt_dyn_emb.h bit-for-bit,
+;;; and a pure functional reference supporting LRU/LFU eviction and sparse RowWiseAdagrad.
+
+(module ml.dyn_emb
+  (import ml.num :as num)
+  (import ml.philox :as ph)
+  (import ml.bin_codec :as bc)
+  (export DynEmbConfig DynEmbStats DynEmbRef
+          dyn-emb-config dyn-emb-config-validate
+          dyn-emb-init-row
+          dyn-emb-ref-create dyn-emb-ref-lookup dyn-emb-ref-bwd-adagrad
+          dyn-emb-ref-stats dyn-emb-ref-export dyn-emb-ref-import
+          dynembconfig-max-rows dynembconfig-dim dynembconfig-dtype
+          dynembconfig-evict-policy dynembconfig-init-scale dynembconfig-seed
+          dynembstats-size dynembstats-cap dynembstats-hits
+          dynembstats-misses dynembstats-inserts dynembstats-evictions
+          make-dynembstats)
+
+  ;; Configuration for a fixed-capacity collisionless dynamic embedding table.
+  (struct DynEmbConfig
+    (max-rows i64)
+    (dim i64)
+    (dtype sym)
+    (evict-policy sym)
+    (init-scale f64)
+    (seed i64))
+
+  ;; Lifetime cache and capacity telemetry for a dynamic embedding table.
+  (struct DynEmbStats
+    (size i64)
+    (cap i64)
+    (hits i64)
+    (misses i64)
+    (inserts i64)
+    (evictions i64))
+
+  ;; Pure functional reference model mirroring ext/ml/rt_dyn_emb.h semantics.
+  (struct DynEmbRef
+    (cfg DynEmbConfig)
+    (weights (map i64 f32-vec))
+    (acc (map i64 f64))
+    (freq (map i64 i64))
+    (tick (map i64 i64))
+    (keys (list i64))
+    (clock i64)
+    (stats DynEmbStats))
+
+  ;; Constructs a DynEmbConfig with the given capacity, dimension, dtype, policy, scale, and seed.
+  (def dyn-emb-config ((max-rows i64)
+                       (dim i64)
+                       (dtype sym)
+                       (evict-policy sym)
+                       (init-scale f64)
+                       (seed i64)) -> DynEmbConfig
+    (make-dynembconfig max-rows dim dtype evict-policy init-scale seed))
+
+  ;; Validates a DynEmbConfig, returning (ok . cfg) or (err . reason).
+  (def dyn-emb-config-validate ((cfg DynEmbConfig)) -> (pair sym any)
+    (let ((mr (dynembconfig-max-rows cfg))
+          (d (dynembconfig-dim cfg))
+          (dt (dynembconfig-dtype cfg))
+          (pol (dynembconfig-evict-policy cfg))
+          (sc (dynembconfig-init-scale cfg))
+          (sd (dynembconfig-seed cfg)))
+      (cond
+        ((or (fx<= mr 0) (fx> mr 536870912))
+         (cons 'err "dyn-emb-config: max-rows must be in [1, 2^29]"))
+        ((or (fx<= d 0) (fx> d 65536))
+         (cons 'err "dyn-emb-config: dim must be in [1, 65536]"))
+        ((not (or (eq dt 'f32) (eq dt 'bf16)))
+         (cons 'err "dyn-emb-config: dtype must be 'f32 or 'bf16"))
+        ((not (or (eq pol 'lru) (eq pol 'lfu)))
+         (cons 'err "dyn-emb-config: evict-policy must be 'lru or 'lfu"))
+        ((or (not (num/f64-finite-p sc)) (f64< sc 0.0) (f64> sc 3.4028234663852886e38))
+         (cons 'err "dyn-emb-config: init-scale must be finite and in [0, FLT_MAX]"))
+        ((fx< sd 0)
+         (cons 'err "dyn-emb-config: seed must be non-negative"))
+        (t (cons 'ok cfg)))))
+
+  ;; Rounds an f64 value to exact IEEE-754 f32 or bf16 representation.
+  (def- quant-weight-scalar ((v f64) (dt sym)) -> f64
+    (let ((fv (num/f32-round v)))
+      (if (eq dt 'bf16)
+        (bc/bits-to-bf16 (bc/bf16-to-bits fv))
+        fv)))
+
+  ;; Computes one Philox-initialized lane value matching rt_dyn_emb_init_row bit-for-bit.
+  (def- init-lane-val ((rnd i64) (scale-f32 f64) (dt sym)) -> f64
+    (let* ((u (ph/u32-to-uniform-f32 rnd))
+           (two-u (num/f32-round (f64* 2.0 u)))
+           (centered (num/f32-round (f64- two-u 1.0)))
+           (scaled (num/f32-round (f64* centered scale-f32))))
+      (quant-weight-scalar scaled dt)))
+
+  ;; Stores val into affine f32-vec v when idx < dim.
+  (def- set-f32-if-lt ((v !f32-vec) (idx i64) (dim i64) (val f64)) -> !f32-vec
+    (if (fx< idx dim) (put v idx val) v))
+
+  ;; Fills an affine f32-vec with deterministic Philox-4x32-10 blocks using tag 0x44594E45.
+  (def- init-row-loop ((v !f32-vec) (id-lo i64) (id-hi i64)
+                       (key-pair (pair i64 i64)) (scale-f32 f64) (dt sym)
+                       (col i64) (dim i64)) -> !f32-vec
+    (if (fx>= col dim)
+      v
+      (let* ((blk (fxshr col 2))
+             (rnds (ph/philox-4x32-10 (list blk id-lo id-hi 1146703429) key-pair))
+             (r0 (car rnds))
+             (t1 (cdr rnds))
+             (r1 (car t1))
+             (t2 (cdr t1))
+             (r2 (car t2))
+             (r3 (car (cdr t2)))
+             ((v1 !f32-vec) (set-f32-if-lt v col dim (init-lane-val r0 scale-f32 dt)))
+             ((v2 !f32-vec) (set-f32-if-lt v1 (fx+ col 1) dim (init-lane-val r1 scale-f32 dt)))
+             ((v3 !f32-vec) (set-f32-if-lt v2 (fx+ col 2) dim (init-lane-val r2 scale-f32 dt)))
+             ((v4 !f32-vec) (set-f32-if-lt v3 (fx+ col 3) dim (init-lane-val r3 scale-f32 dt))))
+        (init-row-loop v4 id-lo id-hi key-pair scale-f32 dt (fx+ col 4) dim))))
+
+  ;; Deterministically initializes a row vector for signed key matching ext/ml/rt_dyn_emb.h.
+  (def dyn-emb-init-row ((cfg DynEmbConfig) (key i64)) -> f32-vec
+    (let* ((dim (dynembconfig-dim cfg))
+           (dt (dynembconfig-dtype cfg))
+           (scale-f32 (num/f32-round (dynembconfig-init-scale cfg)))
+           (seed-u (num/u64-from-fixnum (dynembconfig-seed cfg)))
+           (key-pair (ph/rng-key (num/u64-lo seed-u) (num/u64-hi seed-u)))
+           (id-u (num/u64-from-fixnum key))
+           ((v !f32-vec) (f32-vec-make dim 0.0)))
+      (init-row-loop v (num/u64-lo id-u) (num/u64-hi id-u) key-pair scale-f32 dt 0 dim)))
+
+  ;; Creates an empty pure DynEmbRef table for cfg.
+  (def dyn-emb-ref-create ((cfg DynEmbConfig)) -> DynEmbRef
+    (make-dynembref cfg
+                    (map)
+                    (map)
+                    (map)
+                    (map)
+                    '()
+                    0
+                    (make-dynembstats 0 (dynembconfig-max-rows cfg) 0 0 0 0)))
+
+  ;; Returns the current DynEmbStats snapshot of ref.
+  (def dyn-emb-ref-stats ((ref DynEmbRef)) -> DynEmbStats
+    (dynembref-stats ref))
+
+  ;; Returns t when key a is a better eviction candidate than key b under pol.
+  (def- evict-better-p ((pol sym) (ka i64) (kb i64)
+                        (freq (map i64 i64)) (tick (map i64 i64))) -> bool
+    (let ((ta (map-get-or tick ka 0))
+          (tb (map-get-or tick kb 0)))
+      (if (eq pol 'lru)
+        (fx< ta tb)
+        (let ((fa (map-get-or freq ka 0))
+              (fb (map-get-or freq kb 0)))
+          (or (fx< fa fb) (and (fx= fa fb) (fx< ta tb)))))))
+
+  ;; Finds the exact LRU or LFU (LRU tie-broken) victim key among live keys.
+  (def- find-victim-loop ((pol sym) (ks (list i64)) (best i64)
+                          (freq (map i64 i64)) (tick (map i64 i64))) -> i64
+    (if (null ks)
+      best
+      (let ((k (car ks)))
+        (find-victim-loop pol (cdr ks)
+                          (if (evict-better-p pol k best freq tick) k best)
+                          freq tick))))
+
+  ;; Replaces victim with new-key in the canonical slot key list.
+  (def- replace-key-loop ((ks (list i64)) (victim i64) (new-key i64)
+                          (acc (list i64))) -> (list i64)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (replace-key-loop (cdr ks) victim new-key
+                          (cons (if (fx= k victim) new-key k) acc)))))
+
+  ;; Inserts key with initial row vector row-v, evicting one victim if at capacity.
+  (def- insert-or-evict-row ((ref DynEmbRef) (key i64) (row-v f32-vec)
+                             (count-miss bool)) -> DynEmbRef
+    (let* ((cfg (dynembref-cfg ref))
+           (cap (dynembconfig-max-rows cfg))
+           (pol (dynembconfig-evict-policy cfg))
+           (ws (dynembref-weights ref))
+           (as (dynembref-acc ref))
+           (fs (dynembref-freq ref))
+           (ts (dynembref-tick ref))
+           (ks (dynembref-keys ref))
+           (clk (fx+ (dynembref-clock ref) 1))
+           (st (dynembref-stats ref))
+           (cur-sz (dynembstats-size st))
+           (new-misses (if count-miss (fx+ (dynembstats-misses st) 1) (dynembstats-misses st))))
+      (if (fx< cur-sz cap)
+        (make-dynembref cfg
+                        (put ws key row-v)
+                        (put as key 0.0)
+                        (put fs key 1)
+                        (put ts key clk)
+                        (append ks (list key))
+                        clk
+                        (make-dynembstats (fx+ cur-sz 1) cap
+                                          (dynembstats-hits st) new-misses
+                                          (fx+ (dynembstats-inserts st) 1)
+                                          (dynembstats-evictions st)))
+        (let ((victim (find-victim-loop pol (cdr ks) (car ks) fs ts)))
+          (make-dynembref cfg
+                          (put (del ws victim) key row-v)
+                          (put (del as victim) key 0.0)
+                          (put (del fs victim) key 1)
+                          (put (del ts victim) key clk)
+                          (replace-key-loop ks victim key '())
+                          clk
+                          (make-dynembstats cur-sz cap
+                                            (dynembstats-hits st) new-misses
+                                            (fx+ (dynembstats-inserts st) 1)
+                                            (fx+ (dynembstats-evictions st) 1)))))))
+
+  ;; Records a cache hit on key by bumping its frequency and recency tick.
+  (def- touch-hit ((ref DynEmbRef) (key i64) (count-hit bool)) -> DynEmbRef
+    (let* ((clk (fx+ (dynembref-clock ref) 1))
+           (fs (dynembref-freq ref))
+           (ts (dynembref-tick ref))
+           (st (dynembref-stats ref))
+           (old-f (map-get-or fs key 0)))
+      (make-dynembref (dynembref-cfg ref)
+                      (dynembref-weights ref)
+                      (dynembref-acc ref)
+                      (put fs key (fx+ old-f 1))
+                      (put ts key clk)
+                      (dynembref-keys ref)
+                      clk
+                      (make-dynembstats (dynembstats-size st) (dynembstats-cap st)
+                                        (if count-hit (fx+ (dynembstats-hits st) 1) (dynembstats-hits st))
+                                        (dynembstats-misses st)
+                                        (dynembstats-inserts st)
+                                        (dynembstats-evictions st)))))
+
+  ;; Records a read-only cache miss without inserting.
+  (def- record-miss-only ((ref DynEmbRef)) -> DynEmbRef
+    (let ((st (dynembref-stats ref)))
+      (make-dynembref (dynembref-cfg ref)
+                      (dynembref-weights ref)
+                      (dynembref-acc ref)
+                      (dynembref-freq ref)
+                      (dynembref-tick ref)
+                      (dynembref-keys ref)
+                      (dynembref-clock ref)
+                      (make-dynembstats (dynembstats-size st) (dynembstats-cap st)
+                                        (dynembstats-hits st) (fx+ (dynembstats-misses st) 1)
+                                        (dynembstats-inserts st) (dynembstats-evictions st)))))
+
+  ;; Adds row src[0..dim-1] into out[base..base+dim-1] using exact f32 addition.
+  (def- accum-bag-loop ((out f32-vec) (base i64) (src f32-vec)
+                        (d i64) (dim i64)) -> f32-vec
+    (if (fx>= d dim)
+      out
+      (let* ((idx (fx+ base d))
+             (sum (num/f32-round (f64+ (f32-vec-ref out idx) (f32-vec-ref src d)))))
+        (accum-bag-loop (f32-vec-set out idx sum) base src (fx+ d 1) dim))))
+
+  ;; Scales out[base..base+dim-1] by inv using exact f32 multiplication.
+  (def- scale-bag-loop ((out f32-vec) (base i64) (inv f64)
+                        (d i64) (dim i64)) -> f32-vec
+    (if (fx>= d dim)
+      out
+      (let* ((idx (fx+ base d))
+             (val (num/f32-round (f64* (f32-vec-ref out idx) inv))))
+        (scale-bag-loop (f32-vec-set out idx val) base inv (fx+ d 1) dim))))
+
+  ;; Processes keys ids[k..s1-1] for one bag, updating ref and accumulating into out.
+  (def- lookup-bag-keys-loop ((ref DynEmbRef) (ids i64-vec) (k i64) (s1 i64)
+                              (insert-missing bool) (base i64) (dim i64)
+                              (out f32-vec)) -> (pair DynEmbRef f32-vec)
+    (if (fx>= k s1)
+      (cons ref out)
+      (let* ((key (i64-vec-ref ids k))
+             (ws (dynembref-weights ref)))
+        (cond
+          ((has ws key)
+           (let* ((row-v (get ws key))
+                  (ref1 (touch-hit ref key t))
+                  (out1 (accum-bag-loop out base row-v 0 dim)))
+             (lookup-bag-keys-loop ref1 ids (fx+ k 1) s1 insert-missing base dim out1)))
+          (insert-missing
+           (let* ((row-v (dyn-emb-init-row (dynembref-cfg ref) key))
+                  (ref1 (insert-or-evict-row ref key row-v t))
+                  (out1 (accum-bag-loop out base row-v 0 dim)))
+             (lookup-bag-keys-loop ref1 ids (fx+ k 1) s1 insert-missing base dim out1)))
+          (t
+           (lookup-bag-keys-loop (record-miss-only ref) ids (fx+ k 1) s1
+                                 insert-missing base dim out))))))
+
+  ;; Evaluates all B bags in ascending bag order, returning (cons new-ref pooled-f32-vec).
+  (def- lookup-bags-loop ((ref DynEmbRef) (ids i64-vec) (offsets i64-vec)
+                          (b i64) (batch i64) (dim i64) (mode sym) (insert-missing bool)
+                          (out f32-vec)) -> (pair DynEmbRef f32-vec)
+    (if (fx>= b batch)
+      (cons ref out)
+      (let* ((s0 (i64-vec-ref offsets b))
+             (s1 (i64-vec-ref offsets (fx+ b 1)))
+             (base (fx* b dim))
+             (br (lookup-bag-keys-loop ref ids s0 s1 insert-missing base dim out))
+             (ref1 (car br))
+             (out1 (cdr br))
+             (bag-len (fx- s1 s0))
+             (out2 (if (and (eq mode 'mean) (fx> bag-len 1))
+                     (scale-bag-loop out1 base (num/f32-round (f64/ 1.0 (f64 bag-len))) 0 dim)
+                     out1)))
+        (lookup-bags-loop ref1 ids offsets (fx+ b 1) batch dim mode insert-missing out2))))
+
+  ;; Pure reference for DYN_EMB_LOOKUP returning (cons updated-ref pooled-[B*D]-f32-vec).
+  (def dyn-emb-ref-lookup ((ref DynEmbRef)
+                           (ids i64-vec)
+                           (offsets i64-vec)
+                           (mode sym)
+                           (insert-missing bool)) -> (pair DynEmbRef f32-vec)
+    (let* ((batch (fx- (i64-vec-len offsets) 1))
+           (dim (dynembconfig-dim (dynembref-cfg ref)))
+           (out (f32-vec-make (fx* batch dim) 0.0)))
+      (lookup-bags-loop ref ids offsets 0 batch dim mode insert-missing out)))
+
+  ;; Accumulates scaled upstream gradient dout[base..base+dim-1] into gvec.
+  (def- accum-grad-vec-loop ((g !f32-vec) (dout f32-vec) (base i64)
+                             (scale f64) (d i64) (dim i64)) -> !f32-vec
+    (if (fx>= d dim)
+      g
+      (let* ((gs (num/f32-round (f64* (f32-vec-ref dout (fx+ base d)) scale)))
+             (ng (num/f32-round (f64+ (f32-vec-ref g d) gs))))
+        (accum-grad-vec-loop (put g d ng) dout base scale (fx+ d 1) dim))))
+
+  ;; Copies an immutable f32-vec into a fresh affine !f32-vec for gradient accumulation.
+  (def- copy-f32-vec-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (copy-f32-vec-loop src (put dst i (f32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Accumulates gradients for keys ids[k..s1-1] into the active gradient map.
+  (def- bwd-bag-keys-loop ((ws (map i64 f32-vec)) (ids i64-vec) (dout f32-vec)
+                           (k i64) (s1 i64) (base i64) (dim i64) (scale f64)
+                           (gmap (map i64 f32-vec)) (order (list i64))) -> (pair (map i64 f32-vec) (list i64))
+    (if (fx>= k s1)
+      (cons gmap order)
+      (let ((key (i64-vec-ref ids k)))
+        (if (not (has ws key))
+          (bwd-bag-keys-loop ws ids dout (fx+ k 1) s1 base dim scale gmap order)
+          (let* ((seen (has gmap key))
+                 ((base-g !f32-vec) (if seen
+                                      (copy-f32-vec-loop (get gmap key) (f32-vec-make dim 0.0) 0 dim)
+                                      (f32-vec-make dim 0.0)))
+                 (ng (accum-grad-vec-loop base-g dout base scale 0 dim))
+                 (next-order (if seen order (cons key order))))
+            (bwd-bag-keys-loop ws ids dout (fx+ k 1) s1 base dim scale
+                               (put gmap key ng) next-order))))))
+
+  ;; Accumulates sparse active-row gradients across all B bags.
+  (def- bwd-bags-loop ((ws (map i64 f32-vec)) (ids i64-vec) (offsets i64-vec) (dout f32-vec)
+                       (b i64) (batch i64) (dim i64) (mode sym)
+                       (gmap (map i64 f32-vec)) (order (list i64))) -> (pair (map i64 f32-vec) (list i64))
+    (if (fx>= b batch)
+      (cons gmap (reverse order))
+      (let* ((s0 (i64-vec-ref offsets b))
+             (s1 (i64-vec-ref offsets (fx+ b 1)))
+             (bag-len (fx- s1 s0)))
+        (if (fx<= bag-len 0)
+          (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode gmap order)
+          (let* ((scale (if (eq mode 'mean) (num/f32-round (f64/ 1.0 (f64 bag-len))) 1.0))
+                 (r (bwd-bag-keys-loop ws ids dout s0 s1 (fx* b dim) dim scale gmap order)))
+            (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode (car r) (cdr r)))))))
+
+  ;; Computes sum of squared effective gradients for one active row.
+  (def- row-sum-sq-loop ((w f32-vec) (g f32-vec) (wdf f64) (d i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= d dim)
+      acc
+      (let* ((gd (f32-vec-ref g d))
+             (ge (if (f64= wdf 0.0)
+                   gd
+                   (num/f32-round (f64+ gd (num/f32-round (f64* wdf (f32-vec-ref w d)))))))
+             (sq (num/f32-round (f64* ge ge))))
+        (row-sum-sq-loop w g wdf (fx+ d 1) dim (num/f32-round (f64+ acc sq))))))
+
+  ;; Returns t iff any element of g[d..dim-1] is non-zero.
+  (def- any-nonzero-f32-p ((g f32-vec) (d i64) (dim i64)) -> bool
+    (cond
+      ((fx>= d dim) nil)
+      ((not (f64= (f32-vec-ref g d) 0.0)) t)
+      (t (any-nonzero-f32-p g (fx+ d 1) dim))))
+
+  ;; Updates one active row's weights in f32 or bf16 using exact RowWiseAdagrad.
+  (def- update-row-weights-loop ((w f32-vec) (g f32-vec) (dst !f32-vec) (lrf f64) (denom f64)
+                                 (step f64) (safe-div-p bool)
+                                 (wdf f64) (dt sym) (d i64) (dim i64)) -> !f32-vec
+    (if (fx>= d dim)
+      dst
+      (let* ((wd (f32-vec-ref w d))
+             (gd (f32-vec-ref g d))
+             (ge (if (f64= wdf 0.0)
+                   gd
+                   (num/f32-round (f64+ gd (num/f32-round (f64* wdf wd))))))
+             (delta (if safe-div-p
+                      (num/f32-round (f64* lrf (num/f32-round (f64/ ge denom))))
+                      (num/f32-round (f64* ge step))))
+             (nw (num/f32-round (f64- wd delta)))
+             (qw (quant-weight-scalar nw dt)))
+        (update-row-weights-loop w g (put dst d qw) lrf denom step safe-div-p wdf dt (fx+ d 1) dim))))
+
+  ;; Applies RowWiseAdagrad updates to every active key in order.
+  (def- apply-adagrad-loop ((keys (list i64)) (gmap (map i64 f32-vec))
+                            (ws (map i64 f32-vec)) (as (map i64 f64))
+                            (dim i64) (dt sym) (lrf f64) (epsf f64) (wdf f64)
+                            (inv-d f64)) -> (pair (map i64 f32-vec) (map i64 f64))
+    (if (null keys)
+      (cons ws as)
+      (let* ((k (car keys))
+             (w (get ws k))
+             (g (get gmap k))
+             (old-a (map-get-or as k 0.0))
+             (ssq (row-sum-sq-loop w g wdf 0 dim 0.0))
+             (new-a (if (f64= ssq 0.0)
+                      old-a
+                      (num/f32-round (f64+ old-a (num/f32-round (f64* ssq inv-d))))))
+             (do-upd (or (not (f64= ssq 0.0)) (not (f64= wdf 0.0)) (any-nonzero-f32-p g 0 dim)))
+             (nw (if (not do-upd)
+                   w
+                   (let* ((denom (num/f32-round (f64+ (num/f32-round (f64sqrt new-a)) epsf)))
+                          (step (num/f32-round (f64/ lrf denom)))
+                          (safe-div-p (or (not (num/f64-finite-p step))
+                                          (and (f64= step 0.0) (not (f64= lrf 0.0))))))
+                     (update-row-weights-loop w g (f32-vec-make dim 0.0) lrf denom step safe-div-p
+                                              wdf dt 0 dim)))))
+        (apply-adagrad-loop (cdr keys) gmap (put ws k nw) (put as k new-a)
+                            dim dt lrf epsf wdf inv-d))))
+
+  ;; Pure reference for DYN_EMB_BWD_ADAGRAD returning (cons updated-ref active-row-count).
+  (def dyn-emb-ref-bwd-adagrad ((ref DynEmbRef)
+                                (dout f32-vec)
+                                (ids i64-vec)
+                                (offsets i64-vec)
+                                (lr f64)
+                                (eps f64)
+                                (wd f64)
+                                (mode sym)) -> (pair DynEmbRef i64)
+    (let* ((cfg (dynembref-cfg ref))
+           (dim (dynembconfig-dim cfg))
+           (dt (dynembconfig-dtype cfg))
+           (batch (fx- (i64-vec-len offsets) 1))
+           (acc-r (bwd-bags-loop (dynembref-weights ref) ids offsets dout 0 batch dim mode (map) '()))
+           (gmap (car acc-r))
+           (active-keys (cdr acc-r))
+           (n-act (length active-keys))
+           (lrf (num/f32-round lr))
+           (epsf (num/f32-round eps))
+           (wdf (num/f32-round wd))
+           (inv-d (num/f32-round (f64/ 1.0 (f64 dim))))
+           (upd (apply-adagrad-loop active-keys gmap (dynembref-weights ref) (dynembref-acc ref)
+                                    dim dt lrf epsf wdf inv-d))
+           (ref1 (make-dynembref cfg
+                                 (car upd)
+                                 (cdr upd)
+                                 (dynembref-freq ref)
+                                 (dynembref-tick ref)
+                                 (dynembref-keys ref)
+                                 (dynembref-clock ref)
+                                 (dynembref-stats ref))))
+      (cons ref1 n-act)))
+
+  ;; Copies row-v[0..dim-1] into flat[base..base+dim-1].
+  (def- write-flat-row-loop ((flat !f32-vec) (base i64) (row-v f32-vec)
+                             (d i64) (dim i64)) -> !f32-vec
+    (if (fx>= d dim)
+      flat
+      (write-flat-row-loop (put flat (fx+ base d) (f32-vec-ref row-v d))
+                           base row-v (fx+ d 1) dim)))
+
+  ;; Packs live keys and flat weights in canonical slot order.
+  (def- export-rows-loop ((ks (list i64)) (ws (map i64 f32-vec)) (idx i64) (dim i64)
+                          (kvec !i64-vec) (wvec !f32-vec)) -> (pair i64-vec f32-vec)
+    (if (null ks)
+      (cons kvec wvec)
+      (let* ((k (car ks))
+             (row-v (get ws k))
+             ((kvec1 !i64-vec) (i64-vec-set kvec idx k))
+             ((wvec1 !f32-vec) (write-flat-row-loop wvec (fx* idx dim) row-v 0 dim)))
+        (export-rows-loop (cdr ks) ws (fx+ idx 1) dim kvec1 wvec1))))
+
+  ;; Exports all live entries of ref as (cons keys-i64-vec flat-weights-f32-vec).
+  (def dyn-emb-ref-export ((ref DynEmbRef)) -> (pair i64-vec f32-vec)
+    (let* ((ks (dynembref-keys ref))
+           (n (length ks))
+           (dim (dynembconfig-dim (dynembref-cfg ref)))
+           ((kvec !i64-vec) (i64-vec-make n 0))
+           ((wvec !f32-vec) (f32-vec-make (fx* n dim) 0.0)))
+      (export-rows-loop ks (dynembref-weights ref) 0 dim kvec wvec)))
+
+  ;; Extracts one row weights[base..base+dim-1] quantized to table dtype dt.
+  (def- slice-row-loop ((flat f32-vec) (base i64) (dt sym)
+                        (d i64) (dim i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= d dim)
+      dst
+      (slice-row-loop flat base dt (fx+ d 1) dim
+                      (put dst d (quant-weight-scalar (f32-vec-ref flat (fx+ base d)) dt)))))
+
+  ;; Imports rows i..n-1 from keys and flat weights into ref.
+  (def- import-rows-loop ((ref DynEmbRef) (keys i64-vec) (flat f32-vec)
+                          (i i64) (n i64) (dim i64) (dt sym)) -> DynEmbRef
+    (if (fx>= i n)
+      ref
+      (let* ((k (i64-vec-ref keys i))
+             (row-v (slice-row-loop flat (fx* i dim) dt 0 dim (f32-vec-make dim 0.0)))
+             (ws (dynembref-weights ref)))
+        (if (has ws k)
+          (let* ((ref1 (touch-hit ref k nil))
+                 (ref2 (make-dynembref (dynembref-cfg ref1)
+                                       (put (dynembref-weights ref1) k row-v)
+                                       (put (dynembref-acc ref1) k 0.0)
+                                       (dynembref-freq ref1)
+                                       (dynembref-tick ref1)
+                                       (dynembref-keys ref1)
+                                       (dynembref-clock ref1)
+                                       (dynembref-stats ref1))))
+            (import-rows-loop ref2 keys flat (fx+ i 1) n dim dt))
+          (import-rows-loop (insert-or-evict-row ref k row-v nil)
+                            keys flat (fx+ i 1) n dim dt)))))
+
+  ;; Imports key/weight pairs into ref (overwriting existing keys, evicting when full).
+  (def dyn-emb-ref-import ((ref DynEmbRef) (keys i64-vec) (weights f32-vec)) -> DynEmbRef
+    (let* ((cfg (dynembref-cfg ref))
+           (dim (dynembconfig-dim cfg))
+           (dt (dynembconfig-dtype cfg))
+           (n (i64-vec-len keys)))
+      (import-rows-loop ref keys weights 0 n dim dt))))

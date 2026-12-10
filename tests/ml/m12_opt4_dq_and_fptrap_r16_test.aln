@@ -1,0 +1,461 @@
+;;; tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln -- ML-OPT4 R16: AVX-512DQ-free builds and FP-trap-clean kernels
+;;;
+;;; Covers the AVX-512-only defects Neon a999ce78 found in the ML-OPT4 CPU kernels:
+;;;   Gate 1 (HIGH-1)  ext/ml/rt_ann_ops.h used 11 AVX-512DQ intrinsics (`_mm512_xor_ps`,
+;;;                    `_mm512_extractf32x8_ps`) under a plain `__AVX512F__` guard, so every AVX-512F or
+;;;                    AVX-512F+BW+VNNI build of ext/ml/alien_ml_rt.c failed to compile. The same gate caught
+;;;                    the recurrence in ext/ml/rt_ops.h, whose VNNI store helpers
+;;;                    (`rt_qgemm_vnni_store16_full` / `_mask`, `rt_qgemm_vnni_panel_smallk_avx512`) used
+;;;                    `_mm512_extracti32x8_epi32`, `_mm512_insertf32x8` and `_mm512_extractf32x8_ps` inside a
+;;;                    block guarded by VNNI + BW + F only; they now go through the AVX-512F
+;;;                    `rt_qgemm_hi256_epi32` / `rt_qgemm_hi256_ps` / `rt_qgemm_set256x2_ps` helpers, which
+;;;                    move the same bits (64,000-value sweep identical under GCC and Clang at -O2 and -O3).
+;;;   Gate 2 (HIGH-2, MEDIUM-4, MEDIUM-6)  the AVX-512 TBE forward, quantized forward, RowWiseAdagrad and ANN
+;;;                    centroid kernels computed on lanes that hold no data (a D % 16 != 0 tail, a zero-padded
+;;;                    T16 block, a row that does not update), so a daemon trapping FE_INVALID | FE_OVERFLOW
+;;;                    died with SIGFPE on inputs the scalar and AVX2 builds answered normally. Each probe runs
+;;;                    in its own trapping daemon (a trap kills the process) and must return the normal
+;;;                    daemon's exact bytes; a sqrt(-1) control proves the traps are live.
+;;;   Gate 3           bit-exact parity of one ANN + TBE workload across GCC and Clang, AVX-512 native, AVX-512
+;;;                    VNNI without DQ, AVX-512F-only, AVX2 and scalar, at 1, 8 and 16 threads.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln --run main
+
+(import sh :as sh)
+(import testkit :as tk)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and small helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or aborts with a descriptive label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "R16 FAIL [" label "]: " (format-sexp res)))))
+
+;; Raises unless cond-val holds.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "R16 FAIL [" label "]"))))
+
+;; Raises unless want and got are equal.
+(def- assert-eq ((label str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "R16 FAIL [" label "]: want=" (format-sexp want) " got=" (format-sexp got)))))
+
+;; +inf as an f32-representable f64.
+(def- inf-val () -> f64 (f64/ 1.0 0.0))
+
+;; Builds a list of n copies of v.
+(def- rep-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-list (fx- n 1) v (cons v acc))))
+
+;; Builds a list of n copies of v as an f32-vec.
+(def- rep-f32 ((n i64) (v f64)) -> f32-vec
+  (f32-vec-from-list (rep-list n v nil)))
+
+;; Flattened [n x 2] list of n copies of the vector (big, 0.0).
+(def- big-rows ((i i64) (n i64) (big f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (big-rows (fx+ i 1) n big (cons 0.0 (cons big acc)))))
+
+;; A byte string of n copies of byte value v.
+(def- rep-bytes ((n i64) (v i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (rep-bytes (fx- n 1) v (cons (bytes-byte v) acc))))
+
+;; Decimal rendering of an f32-vec, so a digest covers every lane including -0.0, inf and NaN.
+(def- f32v-str ((v f32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) ",")
+    (f32v-str v (fx+ i 1) n (cons (str (f32-vec-ref v i)) acc))))
+
+;; Decimal rendering of an i64-vec.
+(def- i64v-str ((v i64-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) ",")
+    (i64v-str v (fx+ i 1) n (cons (str (i64-vec-ref v i)) acc))))
+
+;; Row-major [rows x d] list whose row r holds `hole` at column r and 0.0 elsewhere.
+(def- diag-hole-list ((r i64) (c i64) (rows i64) (d i64) (hole f64) (acc (list f64))) -> (list f64)
+  (cond
+    ((fx>= r rows) (reverse acc))
+    ((fx>= c d) (diag-hole-list (fx+ r 1) 0 rows d hole acc))
+    (t (diag-hole-list r (fx+ c 1) rows d hole (cons (if (fx= r c) hole 0.0) acc)))))
+
+;; Hex digest of a byte string, the unit of cross-build parity comparison.
+(def- digest ((b str)) -> str (s/bytes-to-hex (sha256 b)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: AVX-512DQ-free C11 builds (0 warnings under -Wall -Wextra -Werror)
+;; ---------------------------------------------------------------------------
+
+;; Compiles ext/ml/alien_ml_rt.c with cc + extra-flags into out-path, requiring exit 0 and no diagnostics.
+(def- build-rt! ((label str) (cc str) (extra (list str)) (out-path str)) -> str (!fs-ro !exec)
+  (let* ((argv (append (list cc "-std=c11")
+                       (append extra
+                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                     "ext/ml/alien_ml_rt.c" "-o" out-path "-pthread" "-ldl" "-lm"))))
+         (res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0)
+      out-path
+      (error (cat "R16 FAIL [build " label "]: " (at res 2))))))
+
+;; Gate 1: the four AVX-512 tiers that have no AVX-512DQ, under both compilers.
+(def- gate1-dq-free-builds! ((gcc str) (clang-opt (? str)) (tmpdir str)) -> (list str) (!io !fs-ro !exec)
+  (print "[Gate 1] AVX-512DQ-free builds of ext/ml/alien_ml_rt.c (-Wall -Wextra -Werror)...")
+  (let* ((vnni (build-rt! "gcc AVX-512 VNNI without DQ" gcc
+                 (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq")
+                 (sh/path-join tmpdir "rt_gcc_vnni_no_dq")))
+         (f-only (build-rt! "gcc AVX-512F-only" gcc
+                   (list "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl" "-mno-avx512vnni")
+                   (sh/path-join tmpdir "rt_gcc_avx512f_only")))
+         (cl-f-only (if (null clang-opt)
+                      nil
+                      (build-rt! "clang AVX-512F-only" clang-opt
+                        (list "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl")
+                        (sh/path-join tmpdir "rt_clang_avx512f_only"))))
+         (cl-vnni (if (null clang-opt)
+                    nil
+                    (build-rt! "clang AVX-512 VNNI without DQ" clang-opt
+                      (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq")
+                      (sh/path-join tmpdir "rt_clang_vnni_no_dq")))))
+    (if (null clang-opt)
+      (print "  [SKIP] clang AVX-512F-only / VNNI-without-DQ builds: clang not found")
+      nil)
+    (print (cat "  [OK] Gate 1 passed: " (if (null clang-opt) "2" "4")
+                " AVX-512DQ-free builds compiled with 0 warnings"))
+    (append (list vnni f-only) (if (null clang-opt) nil (list cl-f-only cl-vnni)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: FE_INVALID | FE_OVERFLOW trapping daemon
+;; ---------------------------------------------------------------------------
+
+;; Source of a daemon that traps FE_INVALID and FE_OVERFLOW before its own main runs.
+(def- trap-wrapper-src () -> str
+  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
+       "    feenableexcept(FE_INVALID | FE_OVERFLOW);\n"
+       "    return rt_daemon_main(argc, argv);\n}\n"))
+
+;; Builds the trapping daemon with cc into dir and returns its path.
+(def- build-trap-daemon! ((cc str) (dir str) (tag str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join dir (cat "rt_fptrap_" tag ".c")))
+         (out (sh/path-join dir (cat "alien-ml-rt-fptrap-" tag)))
+         (_w (write-file src (trap-wrapper-src)))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out
+                                "-pthread" "-ldl" "-lm")
+                          "")))
+    (assert-true (cat "trapping daemon build (" cc "): " (at rc 2)) (fx= (at rc 0) 0))
+    out))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (rt/rt-free sess (car hs))))
+      (free-all! sess (cdr hs)))))
+
+;; Reads active_handles from INFO, which also proves the daemon is still alive.
+(def- active-handles! ((sess rt/RtSession)) -> str (!io !net !try)
+  (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))
+
+;; MEDIUM-6 probe: one k = 1 centroid of d = 2 whose T16 block has 15 zero-padding lanes. With the huge finite
+;; coordinate 2e20, `(2e20 - 0) * (2e20 - 0)` overflowed on every padding lane of the AVX-512 kernels, which the
+;; caller then masks off. Returns the search result bytes.
+(def- probe-ann-centroid-pad! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 2)
+         (n 4)
+         (big 2.0e20)
+         (xs (f32-vec-from-list (big-rows 0 n big nil)))
+         (idx (assert-ok "ann create" (art/ann-rt-create sess (ann/ann-ivf-flat-spec 'l2 d 1 42 3))))
+         (_tr (assert-ok "ann train" (art/ann-rt-train-vecs sess idx xs n)))
+         (_ad (assert-ok "ann add" (art/ann-rt-add-vecs sess idx xs n nil)))
+         (res (assert-ok "ann search" (art/ann-rt-search-vecs sess idx xs n
+                                        (ann/ann-search-params 2 1 16 0) nil nil)))
+         (_fi (assert-ok "ann free" (art/ann-rt-free sess idx))))
+    (digest (cat (f32v-str (car res) 0 (f32-vec-len (car res)) nil) ";"
+                 (i64v-str (cdr res) 0 (i64-vec-len (cdr res)) nil)))))
+
+;; HIGH-2 probe: TBE_FWD over D = 17 (a 1-lane tail) with an infinite per-sample weight. The 15 padding lanes of
+;; the tail vector hold 0, and `0 * inf` raised FE_INVALID on them. `dt` selects the weight dtype.
+(def- probe-tbe-fwd-psw-inf! ((sess rt/RtSession) (dt sym)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 17)
+         (rows 2)
+         (wf32 (assert-ok "fwd w" (rt/rt-upload-f32 sess (rep-f32 (fx* rows d) 1.5))))
+         (w (if (eq dt 'f32) wf32 (assert-ok "fwd cast" (rt/rt-cast sess dt wf32))))
+         (ro (assert-ok "fwd ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 rows)))))
+         (ix (assert-ok "fwd ix" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 1)))))
+         (bo (assert-ok "fwd bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 2)))))
+         (psw (assert-ok "fwd psw" (rt/rt-upload-f32 sess (rep-f32 2 (inf-val)))))
+         (out (assert-ok "fwd run" (rt/rt-tbe-fwd sess w ro ix bo psw 1 1 d 0)))
+         (b (assert-ok "fwd dl" (rt/rt-download-bytes sess out)))
+         (_f (free-all! sess (list out psw bo ix ro w wf32))))
+    (digest b)))
+
+;; HIGH-2 probe: TBE_QUANT_FWD INT8 over D = 17 with two rows whose row-wise bias is -3e38 and whose live
+;; columns dequantize to about 0. The padding lanes accumulated the bias of BOTH rows, overflowing to -6e38,
+;; while no live lane does.
+(def- probe-tbe-q8-bias! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 17)
+         (rows 2)
+         (w (assert-ok "q8 w" (rt/rt-upload-f32 sess
+                                (f32-vec-from-list (diag-hole-list 0 0 rows d -3.0e38 nil)))))
+         (q (assert-ok "q8 pack" (rt/rt-tbe-quant-pack sess w rows d 8)))
+         (ro (assert-ok "q8 ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 rows)))))
+         (ix (assert-ok "q8 ix" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 1)))))
+         (bo (assert-ok "q8 bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 2)))))
+         (out (assert-ok "q8 fwd" (rt/rt-tbe-quant-fwd sess (car q) (cdr q) ro ix bo nil 1 1 d 8 0)))
+         (b (assert-ok "q8 dl" (rt/rt-download-bytes sess out)))
+         (_f (free-all! sess (list out bo ix ro (car q) (cdr q) w))))
+    (digest b)))
+
+;; HIGH-2 probe: TBE_QUANT_FWD INT8 over D = 17 with an infinite per-sample weight: a padding lane dequantizes
+;; to 0 and `0 * inf` raised FE_INVALID, while every live lane is a finite nonzero times inf.
+(def- probe-tbe-q8-psw-inf! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 17)
+         (rows 1)
+         (q-data (assert-ok "q8i data" (rt/rt-upload-bytes sess "u8" d (rep-bytes d 1 nil))))
+         (q-par (assert-ok "q8i par" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 0.0)))))
+         (ro (assert-ok "q8i ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 rows)))))
+         (ix (assert-ok "q8i ix" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0)))))
+         (bo (assert-ok "q8i bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 1)))))
+         (psw (assert-ok "q8i psw" (rt/rt-upload-f32 sess (rep-f32 1 (inf-val)))))
+         (out (assert-ok "q8i fwd" (rt/rt-tbe-quant-fwd sess q-data q-par ro ix bo psw 1 1 d 8 0)))
+         (b (assert-ok "q8i dl" (rt/rt-download-bytes sess out)))
+         (_f (free-all! sess (list out psw bo ix ro q-par q-data))))
+    (digest b)))
+
+;; HIGH-2 probe: TBE_QUANT_FWD INT4 over an ODD D = 17. The high nibble of the row's last byte is column 17,
+;; which does not exist; a packed table from outside may hold dirt there (0xF here), and scaled by the 1e38
+;; per-sample weight that padding lane overflowed while every live nibble (1) stays finite.
+(def- probe-tbe-q4-dirty-nibble! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 17)
+         (rows 1)
+         (q-stride 9)
+         (raw (cat (rep-bytes (fx- q-stride 1) 17 nil) (rep-bytes 1 241 nil)))
+         (q-data (assert-ok "q4 data" (rt/rt-upload-bytes sess "u8" q-stride raw)))
+         (q-par (assert-ok "q4 par" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 0.0)))))
+         (ro (assert-ok "q4 ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 rows)))))
+         (ix (assert-ok "q4 ix" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0)))))
+         (bo (assert-ok "q4 bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 1)))))
+         (psw (assert-ok "q4 psw" (rt/rt-upload-f32 sess (rep-f32 1 1.0e38))))
+         (out (assert-ok "q4 fwd" (rt/rt-tbe-quant-fwd sess q-data q-par ro ix bo psw 1 1 d 4 0)))
+         (b (assert-ok "q4 dl" (rt/rt-download-bytes sess out)))
+         (_f (free-all! sess (list out psw bo ix ro q-par q-data))))
+    (digest b)))
+
+;; MEDIUM-4 probe: a D = 64 RowWiseAdagrad row whose gradient is all zeros does not update, but the kernel
+;; computed sqrtf(acc) and lr / denom first, so a negative stored accumulator raised FE_INVALID on a row it
+;; then leaves untouched.
+(def- probe-tbe-adagrad-no-update! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((d 64)
+         (rows 2)
+         (w (assert-ok "ag w" (rt/rt-upload-f32 sess (rep-f32 (fx* rows d) 0.25))))
+         (acc (assert-ok "ag acc" (rt/rt-upload-f32 sess (rep-f32 rows -1.0))))
+         (dout (assert-ok "ag dout" (rt/rt-upload-f32 sess (rep-f32 d 0.0))))
+         (ro (assert-ok "ag ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 rows)))))
+         (ix (assert-ok "ag ix" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0)))))
+         (bo (assert-ok "ag bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 1)))))
+         (r (assert-ok "ag run" (rt/rt-tbe-bwd-adagrad sess w acc dout ro ix bo nil 1 1 d
+                                  0.05 1.0e-4 0.0 0 nil)))
+         (bw (assert-ok "ag dl w" (rt/rt-download-bytes sess (car r))))
+         (ba (assert-ok "ag dl acc" (rt/rt-download-bytes sess (cdr r))))
+         (_f (free-all! sess (list (car r) (cdr r) bo ix ro dout acc w))))
+    (cat (digest bw) ":" (digest ba))))
+
+;; Runs one named probe on a session.
+(def- run-probe! ((sess rt/RtSession) (name str)) -> str (!io !fs !fs-ro !net !try)
+  (cond
+    ((equal name "ann_centroid_pad_overflow") (probe-ann-centroid-pad! sess))
+    ((equal name "tbe_fwd_tail_psw_inf_f32") (probe-tbe-fwd-psw-inf! sess 'f32))
+    ((equal name "tbe_fwd_tail_psw_inf_bf16") (probe-tbe-fwd-psw-inf! sess 'bf16))
+    ((equal name "tbe_fwd_tail_psw_inf_f16") (probe-tbe-fwd-psw-inf! sess 'f16))
+    ((equal name "tbe_q8_fwd_tail_bias_overflow") (probe-tbe-q8-bias! sess))
+    ((equal name "tbe_q8_fwd_tail_psw_inf") (probe-tbe-q8-psw-inf! sess))
+    ((equal name "tbe_q4_fwd_tail_dirty_nibble_overflow") (probe-tbe-q4-dirty-nibble! sess))
+    ((equal name "tbe_adagrad_d64_no_update_neg_acc") (probe-tbe-adagrad-no-update! sess))
+    (t (error (cat "R16 FAIL: unknown probe " name)))))
+
+;; Runs one probe in a FRESH trapping daemon (a trap kills the process, so probes may not share one) and
+;; requires both that it answers and that its bytes equal the normal daemon's.
+(def- check-probe! ((ns rt/RtSession) (rt-bin str) (tag str) (name str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((want (run-probe! ns name))
+         (ts (assert-ok (cat "start " tag " trapping daemon for " name) (rt/rt-start rt-bin "cpu")))
+         (got (run-probe! ts name))
+         (_h (assert-eq (cat tag " " name " zero leaked handles") "0" (active-handles! ts)))
+         (_s (xa-try (lambda () (rt/rt-stop ts)))))
+    (assert-eq (cat tag " " name ": trapping daemon bytes == normal daemon bytes") want got)
+    (print (cat "  [PASS] " tag " " name ": no FE_INVALID / FE_OVERFLOW, bit-identical output"))
+    t))
+
+;; Builds tests/ml/fixtures/m12_opus_r16_fptrap_driver.c with `cc` and `extra` flags and runs it: the two
+;; kernel paths no daemon verb can pin precisely (the IVF-PQ ADC padding lanes and TBE_QUANT_FWD's own
+;; `255.0f * scale` overflow guard) must raise no FE_INVALID / FE_OVERFLOW of their own.
+(def- check-fptrap-driver! ((cc str) (tag str) (extra (list str)) (tmpdir str)) -> bool (!io !fs-ro !exec)
+  (let* ((out (sh/path-join tmpdir (cat "fptrap_driver_" tag)))
+         (argv (append (list cc "-std=c11")
+                       (append extra
+                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                     "-I" (sh/abs-path "ext/ml")
+                                     "tests/ml/fixtures/m12_opus_r16_fptrap_driver.c"
+                                     "-o" out "-pthread" "-ldl" "-lm"))))
+         (br (sh/exec-cmd argv ""))
+         (_b (assert-true (cat "fptrap driver build (" tag "): " (at br 2)) (fx= (at br 0) 0)))
+         (rr (sh/exec-cmd (list out) "")))
+    (assert-true (cat "fptrap driver " tag " exits 0 (rc=" (str (at rr 0)) ")") (fx= (at rr 0) 0))
+    (assert-true (cat "fptrap driver " tag " prints its marker")
+                 (not (null (string-find (at rr 1) "M12_OPUS_R16_FPTRAP_DRIVER_OK" 0))))
+    (print (cat "  [PASS] " tag " fptrap driver: ADC padding lanes and the INT8 max_prod guard raise nothing"))
+    t))
+
+;; Every probe of one trapping build, then a control proving its traps are live.
+(def- gate2-probes! ((ns rt/RtSession) (rt-bin str) (tag str)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((names (list "ann_centroid_pad_overflow"
+                      "tbe_fwd_tail_psw_inf_f32" "tbe_fwd_tail_psw_inf_bf16" "tbe_fwd_tail_psw_inf_f16"
+                      "tbe_q8_fwd_tail_bias_overflow" "tbe_q8_fwd_tail_psw_inf"
+                      "tbe_q4_fwd_tail_dirty_nibble_overflow" "tbe_adagrad_d64_no_update_neg_acc"))
+         (n (check-probe-loop! ns rt-bin tag names 0))
+         (ts (assert-ok (cat "start " tag " control daemon") (rt/rt-start rt-bin "cpu")))
+         (h (assert-ok "control upload" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
+         (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+         (_st (xa-try (lambda () (rt/rt-stop ts)))))
+    (assert-true (cat "control: sqrt(-1) kills the " tag " trapping daemon (traps are live)")
+                 (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok))))
+    (print (cat "  [PASS] control: sqrt(-1) kills the " tag " trapping daemon (traps are live)"))
+    n))
+
+;; Walks the probe list, returning how many ran.
+(def- check-probe-loop! ((ns rt/RtSession) (rt-bin str) (tag str) (names (list str)) (n i64)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (if (null names)
+    n
+    (let ((_c (check-probe! ns rt-bin tag (car names))))
+      (check-probe-loop! ns rt-bin tag (cdr names) (fx+ n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: cross-ISA, cross-compiler, cross-thread bit-exact parity
+;; ---------------------------------------------------------------------------
+
+;; Starts a daemon through a wrapper script that sets ALIEN_ML_THREADS.
+(def- start-threads! ((rt-bin str) (tmpdir str) (tag str) (threads i64)) -> rt/RtSession
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((wpath (sh/path-join tmpdir (cat "wrap_" tag ".sh")))
+         (body (cat "#!/bin/sh\nexec env ALIEN_ML_THREADS=" (str threads) " \"" rt-bin "\" \"$@\"\n"))
+         (_wr (write-file wpath body))
+         (_ch (sh/exec-cmd (list "chmod" "700" wpath) "")))
+    (assert-ok (cat "rt-start " tag) (rt/rt-start wpath "cpu"))))
+
+;; One workload digest covering the ANN centroid kernels, the TBE tails and the Adagrad fast path.
+(def- parity-digest! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (cat (probe-ann-centroid-pad! sess) "|"
+       (probe-tbe-fwd-psw-inf! sess 'f32) "|"
+       (probe-tbe-fwd-psw-inf! sess 'bf16) "|"
+       (probe-tbe-fwd-psw-inf! sess 'f16) "|"
+       (probe-tbe-q8-bias! sess) "|"
+       (probe-tbe-q8-psw-inf! sess) "|"
+       (probe-tbe-q4-dirty-nibble! sess) "|"
+       (probe-tbe-adagrad-no-update! sess)))
+
+;; Runs the parity workload on one binary at one thread count and stops the daemon.
+(def- parity-of! ((rt-bin str) (tmpdir str) (tag str) (threads i64)) -> str
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (start-threads! rt-bin tmpdir tag threads))
+         (dg (parity-digest! sess))
+         (_h (assert-eq (cat tag " zero leaked handles") "0" (active-handles! sess)))
+         (_s (xa-try (lambda () (rt/rt-stop sess)))))
+    dg))
+
+;; Compares every (tag . binary) build at one thread count against the reference digest.
+(def- parity-loop! ((want str) (builds (list any)) (tmpdir str) (threads i64) (n i64)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (if (null builds)
+    n
+    (let* ((b (car builds))
+           (tag (cat (car b) "-" (str threads) "T"))
+           (got (parity-of! (cdr b) tmpdir tag threads)))
+      (assert-eq (cat "parity " tag) want got)
+      (parity-loop! want (cdr builds) tmpdir threads (fx+ n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Builds every tier, runs the three gates and cleans up; without gcc nothing runs, so it declares a whole-suite skip and
+;; prints no pass marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M12 ML-OPT4 R16: AVX-512DQ-free builds + FE_INVALID/FE_OVERFLOW-clean kernels ===")
+  (let* ((gcc-opt (sh/which "gcc"))
+         (clang-opt (sh/which "clang")))
+    (if (null gcc-opt)
+      (progn
+        (tk/skip-suite! "m12_opt4_dq_and_fptrap_r16_test" "gcc not found")
+        0)
+      (let* ((tmpdir (sh/mktemp-dir "m12-opt4-r16"))
+             (res (xa-try
+                    (lambda ()
+                      (let* ((gcc gcc-opt)
+                             (dq-free (gate1-dq-free-builds! gcc clang-opt tmpdir))
+                             (native (build-rt! "gcc -O3 -march=native" gcc (list "-O3" "-march=native")
+                                       (sh/path-join tmpdir "rt_gcc_native")))
+                             (avx2 (build-rt! "gcc -O2 -mavx2" gcc (list "-O2" "-mavx2")
+                                     (sh/path-join tmpdir "rt_gcc_avx2")))
+                             (scalar (build-rt! "gcc -O2 scalar" gcc (list "-O2" "-mno-avx512f" "-mno-avx2")
+                                       (sh/path-join tmpdir "rt_gcc_scalar")))
+                             (cl-native (if (null clang-opt)
+                                          nil
+                                          (build-rt! "clang -O3 -march=native" clang-opt
+                                            (list "-O3" "-march=native")
+                                            (sh/path-join tmpdir "rt_clang_native"))))
+                             (ns (assert-ok "rt-start reference" (rt/rt-start native "cpu")))
+                             (_g2 (print "[Gate 2] FE_INVALID | FE_OVERFLOW trapping daemons (SIGFPE on any dead-lane flag)..."))
+                             (tgcc (build-trap-daemon! gcc tmpdir "gcc"))
+                             (ngcc (gate2-probes! ns tgcc "gcc"))
+                             (nclang (if (null clang-opt)
+                                       0
+                                       (gate2-probes! ns (build-trap-daemon! clang-opt tmpdir "clang") "clang")))
+                             (_d1 (check-fptrap-driver! gcc "gcc-native" (list "-O3" "-march=native") tmpdir))
+                             (_d2 (check-fptrap-driver! gcc "gcc-vnni-no-dq"
+                                    (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq") tmpdir))
+                             (_d3 (check-fptrap-driver! gcc "gcc-scalar" (list "-O2" "-mno-avx512f" "-mno-avx2") tmpdir))
+                             (_d4 (if (null clang-opt)
+                                    nil
+                                    (check-fptrap-driver! clang-opt "clang-native" (list "-O3" "-march=native") tmpdir)))
+                             (_p2 (print (cat "  [OK] Gate 2 passed: " (str (fx+ ngcc nclang))
+                                              " FP-trap probes + 3-4 driver tiers clean under "
+                                              (if (null clang-opt) "GCC" "GCC and Clang") " AVX-512")))
+                             (_g3 (print "[Gate 3] Bit-exact parity across compilers, ISA tiers and thread counts..."))
+                             (want (parity-of! native tmpdir "gcc-native" 1))
+                             (builds (append (list (cons "gcc-vnni-no-dq" (nth 0 dq-free))
+                                                   (cons "gcc-avx512f-only" (nth 1 dq-free))
+                                                   (cons "gcc-avx2" avx2)
+                                                   (cons "gcc-scalar" scalar))
+                                             (if (null clang-opt)
+                                               nil
+                                               (list (cons "clang-native" cl-native)
+                                                     (cons "clang-avx512f-only" (nth 2 dq-free))
+                                                     (cons "clang-vnni-no-dq" (nth 3 dq-free))))))
+                             (n1 (parity-loop! want builds tmpdir 1 0))
+                             (n8 (parity-of! native tmpdir "gcc-native" 8))
+                             (n16 (parity-of! native tmpdir "gcc-native" 16)))
+                        (assert-eq "parity gcc-native-8T" want n8)
+                        (assert-eq "parity gcc-native-16T" want n16)
+                        (print (cat "  [OK] Gate 3 passed: " (str (fx+ n1 3))
+                                    " builds/thread counts agree bit-for-bit (digest "
+                                    (sub want 0 16) "...)"))
+                        (assert-eq "reference daemon zero leaked handles" "0" (active-handles! ns))
+                        (assert-ok "rt-stop reference" (rt/rt-stop ns))
+                        t)))))
+        (sh/rm-rf tmpdir)
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          (progn
+            (print "M12_OPT4_DQ_FPTRAP_R16_PASSED")
+            0)
+          (error (cat "M12_OPT4_DQ_FPTRAP_R16 FAILED: " (format-sexp res))))))))

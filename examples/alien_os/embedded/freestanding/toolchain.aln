@@ -1,0 +1,80 @@
+;;; Resolve and fingerprint opt-in build tools before using them.
+
+(module freestanding.toolchain
+  (import sh :as sh)
+  (import str :as s)
+  (export tools-for exec-ok sha256-file tool-manifest)
+
+  ;; A present tool failing a command is a hard failure, not a prerequisite skip.
+  (def exec-ok ((argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat (car argv) " exited " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+  ;; Take the first safe absolute executable in the requested search order.
+  (def- tool-in ((name str) (dirs (list str))) -> (? str) (!fs-ro !exec)
+    (if (null dirs) nil
+      (let* ((dir (car dirs)) (candidate (sh/path-join dir name)))
+        (if (and (s/starts-with dir "/") (not (s/contains dir "\n"))
+                 (not (s/contains (cat dir "/") "/../")) (not (s/contains (cat dir "/") "/./"))
+                 (sh/safe-exe-p candidate))
+          candidate
+          (tool-in name (cdr dirs))))))
+
+  ;; Read one safe home-local install level without recursing into user directories.
+  (def- local-bins ((home str)) -> (list str) !fs-ro
+    (let ((local (sh/path-join home ".local")))
+      (if (and (s/starts-with home "/") (not (equal home "/")) (sh/dir-p local))
+        (cons (sh/path-join local "bin")
+              (local-bin-paths local (s/sort-strings (sys-readdir local))))
+        nil)))
+
+  ;; Derive candidate subdirectories; selected executables still need ownership checks.
+  (def- local-bin-paths ((local str) (names (list str))) -> (list str)
+    (if (null names) nil
+      (let ((n (car names)))
+        (if (or (equal n ".") (equal n "..") (s/contains n "/"))
+          (local-bin-paths local (cdr names))
+          (cons (sh/path-join (sh/path-join local n) "bin") (local-bin-paths local (cdr names)))))))
+
+  ;; Resolve a named executable using safe PATH entries before eligible user-local installations.
+  (def- discover ((name str)) -> (? str) (!fs-ro !exec)
+    (or (tool-in name (s/split-char (sh/getenv-or "PATH" "") 58))
+        (tool-in name (local-bins (sh/getenv-or "HOME" "")))
+        (tool-in name (list "/usr/bin" "/bin" "/usr/local/bin"))))
+
+  ;; An explicitly set override must be a safe absolute path; never fall back from it.
+  (def- override ((var str)) -> (? str) (!fs-ro !exec)
+    (let ((p (sh/getenv var)))
+      (cond
+        ((null p) nil)
+        ((sh/safe-exe-p p) p)
+        (t (error (cat var " must name a safe absolute executable"))))))
+
+  ;; Select the ELF assembler, linker and optional system emulator for this architecture.
+  (def tools-for ((target str)) -> (map str any) (!fs-ro !exec)
+    (let* ((x64 (equal target "x86_64-none"))
+           (asm (if x64 (discover "as") (or (override "AARCH64_CLANG") (discover "clang"))))
+           (lld (if x64 nil (override "LLD")))
+           (cross (if (or x64 (not (null lld))) nil (discover "aarch64-linux-gnu-ld")))
+           (link (if x64 (discover "ld") (or lld cross (discover "ld.lld"))))
+           (emulation (cond (x64 "elf_x86_64") ((not (null cross)) "aarch64linux") (t "aarch64elf")))
+           (qemu-name (if x64 "qemu-system-x86_64" "qemu-system-aarch64"))
+           (qemu (discover qemu-name))
+           (reason (cond ((null asm) (if x64 "as not found" "clang not found"))
+                         ((null link) (if x64 "ld not found" "aarch64-linux-gnu-ld and ld.lld not found"))
+                         (t ""))))
+      (map "assembler" asm "linker" link "emulation" emulation "qemu" qemu "qemu_name" qemu-name "reason" reason)))
+
+  ;; Hash a retained file without copying it into the Alien heap.
+  (def sha256-file ((path str)) -> str (!fs-ro !exec)
+    (let* ((bin (sh/sys-which "sha256sum"))
+           (out (if (null bin) (error "sha256sum not found") (exec-ok (list bin "--" path)))))
+      (if (and (fx> (len out) 64) (fx= (byte out 64) 32)) (sub out 0 64)
+        (error "unexpected sha256sum result"))))
+
+  ;; Keep invocation and resolved paths distinct for tools that dispatch on argv[0].
+  (def tool-manifest ((bin str) (get-version bool)) -> (map str any) (!fs-ro !exec)
+    (let ((resolved (sh/realpath-existing bin)))
+      (map "invoked" bin "resolved" resolved "sha256" (sha256-file resolved)
+           "version" (if get-version (s/trim (exec-ok (list bin "--version"))) "identified by digest")))))

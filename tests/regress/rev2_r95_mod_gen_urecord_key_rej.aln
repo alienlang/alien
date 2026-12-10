@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R94 H1, unique records: the keyword keys of a `(!record ...)` parameter type were unpinned as well, so two expansions
+;; whose keys differ only in their gensym ids passed as one shared definition (alien-eval printed (nil t)). Rejected now.
+(module mk
+  (export defchk defchk-only)
+  (defmacro defchk ()
+    (let* ((gs (str `k#))
+           (kw (sym (cat ":" gs))))
+      `(progn
+         (def- chk ((r (!record (,kw i64)))) -> bool (mapp r))
+         (def- mk-rec () -> any (put (map) (sym ,(cat ":" gs)) 42)))))
+  (defmacro defchk-only ()
+    (let* ((gs (str `k#))
+           (kw (sym (cat ":" gs))))
+      `(progn
+         (def- chk ((r (!record (,kw i64)))) -> bool (mapp r))
+         (def- mk-rec-b () -> any (put (map) (sym ,(cat ":" gs)) 99))))))
+
+(module ma (export a-get) (import mk) (defchk)
+  (def a-get () !try (equal (at (xa-try (lambda () (chk (mk-rec)))) 0) 'ok)))
+(module mb (export b-get) (import mk) (defchk-only)
+  (def b-get () !try (equal (at (xa-try (lambda () (chk (mk-rec-b)))) 0) 'ok)))
+
+(import ma)
+(import mb)
+(def main () !try (list (a-get) (b-get)))

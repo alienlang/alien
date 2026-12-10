@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Under 30 open with-arena scopes each task body may still open the full 64 of its own, on the pool and inline paths
+;; alike (pmap of 1 and 3 elements, pmap-vec of 2 and 5, pfold, par-let and a forced future).
+(def- deep ((n i64) x) (if (= n 0) x (with-arena (deep (- n 1) x))))
+(def- tasks () !actors
+  (list (pmap (lambda (x) (deep 64 x)) '(1)) (pmap (lambda (x) (deep 64 x)) '(1 2 3))
+        (pmap-vec (lambda (x) (deep 64 x)) #(1 2)) (pmap-vec (lambda (x) (deep 64 x)) #(1 2 3 4 5))
+        (pfold (lambda (x) (deep 64 x)) (lambda (a b) (deep 64 (+ a b))) 0 '(1 2 3 4))
+        (par-let ((a (deep 64 5)) (b (deep 64 6))) (list a b))
+        (force (future (deep 64 7)))))
+(def- nest ((n i64)) !actors (if (= n 0) (tasks) (with-arena (nest (- n 1)))))
+(def main () !actors (nest 30))

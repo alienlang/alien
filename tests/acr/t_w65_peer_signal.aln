@@ -1,0 +1,181 @@
+;;; Wave 6.5: live peer endpoints and opt-in cooperative shutdown signals.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Fail at the first incorrect observable result.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "w65: " label))))
+
+;; Narrow an optional socket handle before making a second network call.
+(def- socket ((fd (? i64)) (label str)) -> i64
+  (if (null fd) (error (cat "w65: " label)) fd))
+
+;; Validate the accepted peer's address prefix and canonical decimal ephemeral port.
+(def- peer-port ((peer (? str)) (prefix str)) -> int
+  (if (and (stringp peer) (> (len peer) (len prefix)) (equal (sub peer 0 (len prefix)) prefix))
+    (let* ((text (sub peer (len prefix) (len peer)))
+           (port (string-to-number text)))
+      (if (and (integerp port) (> port 0) (<= port 65535) (equal (str port) text)) port
+        (error (cat "w65: invalid ephemeral peer port: " text))))
+    (error (cat "w65: unexpected peer address: " (str peer)))))
+
+;; Verify both ends of two simultaneous connections. Their source endpoints must have distinct
+;; ephemeral ports, and both clients must report the exact listener port returned by bind.
+(def- check-peers ((lp (pair i64 i64)) (v6 bool) (accepted-prefix str)) -> bool !io
+  (let* ((lfd (car lp))
+         (port (cdr lp))
+         (prefix (if v6 "[::1]:" "127.0.0.1:"))
+         (c1 (socket (if v6 (net/acr-tcp6-connect-opt "::1" port 2000)
+                       (net/acr-tcp-connect-opt "127.0.0.1" port 2000)) "connect 1"))
+         (s1 (socket (net/acr-tcp-accept-opt lfd 2000) "accept 1"))
+         (c2 (socket (if v6 (net/acr-tcp6-connect-opt "::1" port 2000)
+                       (net/acr-tcp-connect-opt "127.0.0.1" port 2000)) "connect 2"))
+         (s2 (socket (net/acr-tcp-accept-opt lfd 2000) "accept 2"))
+         (expected (cat prefix (str port))))
+    (check "client peer addresses match the listening endpoint"
+      (and (equal (net/acr-tcp-peer-addr c1) expected) (equal (net/acr-tcp-peer-addr c2) expected)))
+    (check "accepted sockets report distinct client ephemeral ports"
+      (not (= (peer-port (net/acr-tcp-peer-addr s1) accepted-prefix)
+              (peer-port (net/acr-tcp-peer-addr s2) accepted-prefix))))
+    (check "listener has no peer" (null (net/acr-tcp-peer-addr lfd)))
+    (check "close first accepted socket" (net/acr-tcp-close s1))
+    (check "closed handle has no peer" (null (net/acr-tcp-peer-addr s1)))
+    (check "close other sockets"
+      (and (net/acr-tcp-close s2) (net/acr-tcp-close c1) (net/acr-tcp-close c2) (net/acr-tcp-close lfd)))))
+
+;; Get a kernel-chosen port for the wildcard bind, retrying if another process takes it.
+(def- dual-stack-listener ((tries i64)) -> (? (pair i64 i64)) !io
+  (if (<= tries 0) nil
+    (let ((probe (net/acr-tcp6-listen-opt 0)))
+      (if (null probe) nil
+        (progn
+          (check "release candidate port" (net/acr-tcp-close (car probe)))
+          (let ((lp (net/acr-tcp6-listen-opt (- 0 (cdr probe)))))
+            (if (null lp) (dual-stack-listener (- tries 1)) lp)))))))
+
+;; Exercise IPv4, IPv6 (including mapped peers), and a bound UDP socket that is not a TCP peer.
+(def- test-peers () -> bool !io
+  (check "negative handle" (null (net/acr-tcp-peer-addr -1)))
+  (check "unknown handle" (null (net/acr-tcp-peer-addr 99999)))
+  (check "maximal i64 is not a live handle" (null (net/acr-tcp-peer-addr 1152921504606846975)))
+  (check "raw stdin is not an ACR handle" (null (net/acr-tcp-peer-addr 0)))
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "w65: cannot bind IPv4") (check-peers lp nil "127.0.0.1:")))
+  (let ((lp (net/acr-tcp6-listen-opt 0)))
+    (if (null lp) (print "[SKIP] IPv6 and mapped peer lookup: IPv6 loopback not available")
+      (progn
+        (check-peers lp t "[::1]:")
+        (let ((dual (dual-stack-listener 8)))
+          (if (null dual) (error "w65: cannot bind dual-stack listener")
+            (check-peers dual nil "[::ffff:127.0.0.1]:"))))))
+  (let ((up (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null up) (error "w65: cannot bind UDP")
+      (let ((fd (car up)))
+        (check "UDP handle is not a TCP peer" (null (net/acr-tcp-peer-addr fd)))
+        (check "close UDP handle" (net/acr-udp-close fd))))))
+
+;; Return the next actor reply, failing boundedly if the scheduler cannot deliver it.
+(def- reply () -> (list i64) !actors
+  (let ((r (recv-timeout 2000)))
+    (if (null r) (error "w65: actor reply timed out") (cdr r))))
+
+;; Demonstrate that another actor runs while the signal waiter is parked, even with one worker.
+(def- heartbeat ((parent (pid (list i64)))) -> bool !actors
+  (recv-timeout 5)
+  (send parent (list 1))
+  t)
+
+;; Report the timing and result without consuming a user-mailbox message inside the signal wait.
+(def- waiter ((parent (pid (list i64))) (ms i64)) -> bool (!io !actors)
+  (let ((start (net/acr-monotonic-ns)))
+    (spawn heartbeat (list parent))
+    (send (self) (list 3))
+    (let* ((result (net/acr-signal-wait ms))
+           (elapsed (fx- (net/acr-monotonic-ns) start)))
+      (let ((message (recv-timeout 0)))
+        (check "signal wait leaves the mailbox untouched" (and (pairp message) (equal (cdr message) (list 3)))))
+      (send parent (list (if (null result) 0 result) elapsed))
+      t)))
+
+;; Use a shell child whose PPID is this test process, without platform-specific getpid or kill FFI.
+;; The first line is supplied only after a concurrent actor has run during the parent's wait.
+(def- signal-child () -> i64 !exec
+  (proc-spawn (list "/bin/sh" "-c" "read -r sig && kill -\"$sig\" \"$PPID\"")))
+
+;; Check opt-in, bounded timeout, delivery to a parked actor and one-shot consumption.
+(def- test-signals () -> bool (!io !actors !exec)
+  (check "arm after an ACR worker has already started" (net/acr-signal-arm))
+  (check "arm is idempotent" (net/acr-signal-arm))
+  (check "empty zero-time poll" (null (net/acr-signal-wait 0)))
+  (let ((me (self)))
+    (spawn waiter (list me 50))
+    (check "actor remains responsive during the timeout" (equal (reply) (list 1)))
+    (let ((r (reply)))
+      (check "50 ms timeout is nil and prompt"
+        (and (pairp r) (= (car r) 0) (>= (nth 1 r) 50000000) (< (nth 1 r) 500000000))))
+    (let ((child (signal-child)))
+      (spawn waiter (list me -7))
+      (check "actor remains responsive while waiting indefinitely" (equal (reply) (list 1)))
+      (proc-write child "TERM\n")
+      (check "SIGTERM helper succeeded" (equal (proc-wait child) 0))
+      (let ((r (reply)))
+        (check "SIGTERM woke the waiter" (and (pairp r) (equal (car r) 15))))
+      (check "SIGTERM is consumed once" (null (net/acr-signal-wait 20))))
+    (let ((child (signal-child)))
+      (proc-write child "INT\n")
+      (check "SIGINT helper succeeded" (equal (proc-wait child) 0))
+      (check "SIGINT is reported as Linux signal 2" (equal (net/acr-signal-wait 500) 2))
+      (check "SIGINT is consumed once" (null (net/acr-signal-wait 0))))))
+
+;; Park on the reactor without a descriptor, then report only if the wait completed normally.
+(def- signal-victim ((parent (pid (list i64)))) -> bool (!actors !io)
+  (send parent (list 4))
+  (net/acr-signal-wait -1)
+  (send parent (list 5))
+  t)
+
+;; Keep a real socket wait on the reactor while the signal-only waiter is canceled.
+(def- read-one ((parent (pid (list i64))) (fd i64)) -> bool (!actors !io)
+  (send parent (list 6))
+  (check "TCP read still wakes after cancellation" (equal (net/acr-tcp-read-opt fd 1 2000) "x"))
+  (send parent (list 7))
+  t)
+
+;; Kill a parked signal waiter without disturbing the reactor's ability to dispatch socket readiness.
+(def- test-signal-cancel () -> bool (!actors !io)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "w65: cancellation listener failed")
+      (let* ((lfd (car lp))
+             (client (socket (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 2000) "cancellation connect"))
+             (server (socket (net/acr-tcp-accept-opt lfd 2000) "cancellation accept"))
+             (me (self))
+             (victim (spawn signal-victim (list me))))
+        (monitor victim)
+        (check "signal victim started" (equal (reply) (list 4)))
+        (spawn read-one (list me server))
+        (check "socket reader started" (equal (reply) (list 6)))
+        (check "both actors stay parked without input" (null (recv-timeout 30)))
+        (check "force-exit signal waiter" (sup/exit-actor victim 'kill))
+        (let ((r (recv-timeout 2000)))
+          (check "signal waiter is canceled"
+            (and (pairp r) (pairp (cdr r)) (eq (car (cdr r)) 'down) (eq (nth 2 (cdr r)) 'error))))
+        (check "send data after timer cancellation" (equal (net/acr-tcp-write-opt client "x" 2000) 1))
+        (check "readiness delivered after cancellation" (equal (reply) (list 7)))
+        (check "close cancellation test sockets"
+          (and (net/acr-tcp-close server) (net/acr-tcp-close client) (net/acr-tcp-close lfd)))))))
+
+;; Start the scheduler before arming to catch changes that assume worker signal masks were set at boot.
+(def- ready ((parent (pid (list i64)))) -> bool !actors
+  (send parent (list 2))
+  t)
+
+;; Run both regressions on one process, opting into signal handling only after the peer checks.
+(def xa-cli-main () -> i64 (!io !actors !exec)
+  (test-peers)
+  (spawn ready (list (self)))
+  (check "worker started" (equal (reply) (list 2)))
+  (test-signals)
+  (test-signal-cancel)
+  (print "PASS t_w65_peer_signal: loopback peers and cooperative signal wait")
+  0)

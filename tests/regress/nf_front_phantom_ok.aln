@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Polymorphic wrappers still type-check: constrained parameters, phantom results used at several types,
+;; recursion and higher-order callers.
+(data (Option a) (None) (Some (val a)))
+(data (Either a b) (Lft (l a)) (Rgt (r b)))
+
+;; Phantom result: `a` is unconstrained, so each call may be used at any instantiation.
+(def mk-none () -> (Option a) (None))
+
+;; `a` is constrained by the argument.
+(def wrap ((x a)) -> (Option a) (Some x))
+
+;; Recursive phantom builder.
+(def none-after ((n i64)) -> (Option a) (if (<= n 0) (mk-none) (none-after (- n 1))))
+
+;; Higher-order: the result instantiation comes from the callback, not from a parameter type.
+(def opt-map ((f fn) (o (Option a))) -> (Option b)
+  (match o (None (None)) ((Some v) (Some (funcall f v)))))
+
+;; Requires a string payload.
+(def needs-string ((opt (Option str))) -> i64
+  (match opt ((Some s) (string-length s)) (None 0)))
+
+;; Requires an integer payload.
+(def needs-int ((opt (Option i64))) -> i64
+  (match opt ((Some n) n) (None 0)))
+
+;; Mixes the wrappers with joins at matching instantiations.
+(def main ()
+  (list
+    (needs-string (if (> 1 2) (mk-none) (Some "abc")))
+    (needs-int (if (> 1 2) (mk-none) (Some 17)))
+    (needs-string (mk-none))
+    (needs-int (mk-none))
+    (needs-string (wrap "hello"))
+    (needs-int (if (> 2 1) (wrap 5) (mk-none)))
+    (needs-int (none-after 3))
+    (needs-string (opt-map (lambda (n) (str n)) (Some 12)))
+    (needs-int (opt-map (lambda (n) (+ n 1)) (wrap 41)))))

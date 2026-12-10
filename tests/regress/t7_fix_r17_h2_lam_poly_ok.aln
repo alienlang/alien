@@ -1,0 +1,43 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 H-2 positive: pure lambdas calling effect-poly helpers or funcall with pure args, direct pmap/xa-try/spawn on
+;; effect-typed callback params, and nullable (? (fn ... !e)) effect-poly parameters work cleanly.
+
+;; Effect-polymorphic single-argument application helper.
+(def (apply1 a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))
+
+;; Invokes a pure integer callback on a single argument.
+(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
+
+;; Pure increment helper.
+(def pinc ((x i64)) -> i64 (+ x 1))
+
+;; Pure zero-argument thunk returning 42.
+(def p0 () -> i64 42)
+
+;; Effectful !io increment helper used to exercise nested effect propagation.
+(def io-inc ((x i64)) -> i64 !io (progn (if nil (print x) nil) (+ x 1)))
+
+;; Escapes an !io function to ensure module-level escaping effect checks stay active.
+(def dyn-esc () -> fn (!io !dyn) io-inc)
+
+;; Returns a pure lambda delegating through an effect-polymorphic helper.
+(def mk-pure () -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (apply1 pinc x)))
+
+;; Maps a pure callback parameter across a list with pmap.
+(def map-pure ((f (fn (i64) i64 ())) (xs (list i64))) -> (list i64) !actors (pmap f xs))
+
+;; Wraps an effect-polymorphic thunk call in xa-try.
+(def (try-e !e) ((f (fn () i64 !e))) -> any (!e !try) (xa-try f))
+
+;; Invokes an optional effect-polymorphic callback if non-nil.
+(def (run-opt !e) ((mf (? (fn (i64) i64 !e))) (x i64)) -> i64 (!e !dyn) (if (null mf) x (mf x)))
+
+;; Exercises all positive effect-polymorphic higher-order cases.
+(def main () (!io !dyn !actors !try)
+  (let ((_e (dyn-esc)))
+    (list (run-pure (lambda ((x i64)) -> i64 (apply1 pinc x)) 41)
+          (run-pure (lambda ((x i64)) -> i64 (funcall pinc x)) 41)
+          ((mk-pure) 41)
+          (map-pure pinc (list 1 2))
+          (try-e p0)
+          (run-opt io-inc 41))))

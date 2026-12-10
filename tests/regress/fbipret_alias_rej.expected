@@ -1,0 +1,1 @@
+COMPILE-ERROR: return must be unique !i32-vec

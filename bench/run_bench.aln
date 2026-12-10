@@ -1,0 +1,1862 @@
+#!/usr/bin/env alien-run
+;;; bench/run_bench.aln -- Alien 7-Language Head-to-Head Benchmark Harness
+;;; Replaces bench/run_bench.sh with a pure Alien executable script (zero Python required for harness).
+;;; Optional comparison arms: python3, node, gcc, rustc, go, erl/erlc.
+
+(import str :as s)
+(import cli :as cli)
+(import sjson :as j)
+(import sh :as sh)
+(import bench :as bench)
+
+;; ---------------------------------------------------------------------------
+;; Pure Character & Rounding Helpers
+;; ---------------------------------------------------------------------------
+
+;; Check whether byte c is an ASCII alphabetic character ([A-Za-z]).
+(def alpha-p (c)
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))))
+
+;; Tail-recursively uppercase ASCII letters in s[i..n).
+(def ascii-upcase-loop (src i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((c (byte src i))
+           (u (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
+      (ascii-upcase-loop src (fx+ i 1) n (cons (bytes-byte u) acc)))))
+
+;; Convert ASCII lowercase letters in src to uppercase.
+(def ascii-upcase (src)
+  (ascii-upcase-loop src 0 (len src) nil))
+
+;; Check whether byte c is an ASCII decimal digit ([0-9]).
+(def digit-p (c)
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; Check whether byte c is an ASCII hex digit ([0-9A-Fa-f]).
+(def hex-digit-p (c)
+  (or (digit-p c)
+      (and (fx>= c 65) (fx<= c 70))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Check whether byte c is an ASCII octal digit ([0-7]).
+(def oct-digit-p (c)
+  (and (fx>= c 48) (fx<= c 55)))
+
+;; Check whether byte c is an ASCII identifier start character ([A-Za-z_]).
+(def ident-start-p (c)
+  (or (alpha-p c) (fx= c 95)))
+
+;; Check whether byte c is an ASCII identifier body character ([A-Za-z0-9_]).
+(def ident-body-p (c)
+  (or (ident-start-p c) (digit-p c)))
+
+;; Check whether byte c is an Erlang identifier body character ([A-Za-z0-9_@]).
+(def erl-ident-body-p (c)
+  (or (ident-body-p c) (fx= c 64)))
+
+;; Check whether byte c is ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def ws-p (c)
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Check whether byte c is horizontal whitespace (space or tab).
+(def hws-p (c)
+  (or (fx= c 32) (fx= c 9)))
+
+;; Check whether byte c is an Alien symbol delimiter (whitespace, parens, quotes, semicolon).
+(def alien-delim-p (c)
+  (or (ws-p c) (fx= c 40) (fx= c 41) (fx= c 39) (fx= c 34) (fx= c 59)))
+
+;; Banker's rounding (round half to even) of n / 4, matching Python round(n / 4.0).
+(def round-div4-even (n)
+  (let ((q (/ n 4))
+        (r (mod n 4)))
+    (cond
+      ((< r 2) q)
+      ((> r 2) (+ q 1))
+      ((= (mod q 2) 1) (+ q 1))
+      (t q))))
+
+;; Round a finite f64 value to 2 decimal places using exact Ryu decimal formatting.
+(def round-f64-2 (x)
+  (f64 (bench/fmt-f64-2 x)))
+
+;; Advance index i past all bytes until newline (10) or end n.
+(def skip-to-nl (src i n)
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 10) i)
+    (t (skip-to-nl src (fx+ i 1) n))))
+
+;; Advance past a delimited literal starting after its opening delimiter byte q, honoring backslash escapes.
+(def scan-escaped-lit (src i n q)
+  (if (fx>= i n)
+    n
+    (let ((c (byte src i)))
+      (cond
+        ((fx= c 92) (scan-escaped-lit src (if (fx< (fx+ i 1) n) (fx+ i 2) n) n q))
+        ((fx= c q) (fx+ i 1))
+        (t (scan-escaped-lit src (fx+ i 1) n q))))))
+
+;; Advance past a raw literal starting after its opening delimiter byte q (no backslash escapes).
+(def scan-raw-lit (src i n q)
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) q) (fx+ i 1))
+    (t (scan-raw-lit src (fx+ i 1) n q))))
+
+;; Advance past a triple-quoted Python string starting after the opening triple quote q, honoring escapes.
+(def scan-triple-str (src i n q)
+  (if (fx>= i n)
+    n
+    (let ((c (byte src i)))
+      (cond
+        ((fx= c 92) (scan-triple-str src (if (fx< (fx+ i 1) n) (fx+ i 2) n) n q))
+        ((and (fx= c q)
+              (fx< (fx+ i 2) n)
+              (fx= (byte src (fx+ i 1)) q)
+              (fx= (byte src (fx+ i 2)) q))
+         (fx+ i 3))
+        (t (scan-triple-str src (fx+ i 1) n q))))))
+
+;; Advance past a C/Go block comment starting after '/*', returning (end-idx . newline-count).
+(def scan-block-comment (src i n nl)
+  (cond
+    ((fx>= i n) (cons n nl))
+    ((and (fx= (byte src i) 42) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+     (cons (fx+ i 2) nl))
+    ((fx= (byte src i) 10)
+     (scan-block-comment src (fx+ i 1) n (fx+ nl 1)))
+    (t (scan-block-comment src (fx+ i 1) n nl))))
+
+;; Advance past a nested Rust block comment starting after '/*', returning (end-idx . newline-count).
+(def scan-rust-block-comment (src i n depth nl)
+  (cond
+    ((or (fx>= i n) (fx<= depth 0)) (cons i nl))
+    ((and (fx= (byte src i) 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
+     (scan-rust-block-comment src (fx+ i 2) n (fx+ depth 1) nl))
+    ((and (fx= (byte src i) 42) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+     (scan-rust-block-comment src (fx+ i 2) n (fx- depth 1) nl))
+    ((fx= (byte src i) 10)
+     (scan-rust-block-comment src (fx+ i 1) n depth (fx+ nl 1)))
+    (t (scan-rust-block-comment src (fx+ i 1) n depth nl))))
+
+;; Count consecutive '#' bytes starting at i.
+(def count-hashes (src i n cnt)
+  (if (and (fx< i n) (fx= (byte src i) 35))
+    (count-hashes src (fx+ i 1) n (fx+ cnt 1))
+    cnt))
+
+;; Check whether a Rust raw string starting at i (r###" or br###") closes cleanly, returning end index or -1.
+(def scan-rust-raw-str (src i n)
+  (let* ((c (byte src i))
+         (j0 (cond
+               ((fx= c 114) (fx+ i 1))
+               ((and (fx= c 98) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 114)) (fx+ i 2))
+               (t -1))))
+    (if (fx< j0 0)
+      -1
+      (let* ((hashes (count-hashes src j0 n 0))
+             (qpos (fx+ j0 hashes)))
+        (if (and (fx< qpos n) (fx= (byte src qpos) 34))
+          (let* ((end-seq (cat "\"" (s/repeat "#" hashes)))
+                 (hit (string-find src end-seq (fx+ qpos 1))))
+            (if (fx< hit 0) -1 (fx+ hit (len end-seq))))
+          -1)))))
+
+;; Match a Rust/C character literal starting at '\'' at index i, returning end index or -1 if not a char literal.
+(def scan-char-lit (src i n)
+  (if (or (fx>= (fx+ i 1) n) (not (fx= (byte src i) 39)))
+    -1
+    (let ((c1 (byte src (fx+ i 1))))
+      (cond
+        ((fx= c1 39) -1)
+        ((fx= c1 92)
+         (let ((p (scan-escaped-lit src (fx+ i 1) n 39)))
+           (if (and (fx<= p n) (fx> p (fx+ i 2)) (fx<= (fx- p i) 16)) p -1)))
+        ((and (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 39))
+         (fx+ i 3))
+        (t -1)))))
+
+;; Scan hex digits in src[i..n), returning the first non-hex index.
+(def scan-hex-digits (src i n)
+  (if (and (fx< i n) (hex-digit-p (byte src i)))
+    (scan-hex-digits src (fx+ i 1) n)
+    i))
+
+;; Scan up to max-n octal digits in src[i..n), returning the stopping index.
+(def scan-oct-digits (src i n rem)
+  (if (and (fx> rem 0) (fx< i n) (oct-digit-p (byte src i)))
+    (scan-oct-digits src (fx+ i 1) n (fx- rem 1))
+    i))
+
+;; Scan an Erlang character literal starting at '$' at index i, returning the index immediately after it.
+(def scan-erl-char-lit (src i n)
+  (if (fx>= (fx+ i 1) n)
+    (fx+ i 1)
+    (let ((c1 (byte src (fx+ i 1))))
+      (cond
+        ((not (fx= c1 92)) (fx+ i 2))
+        ((fx>= (fx+ i 2) n) n)
+        (t
+         (let ((c2 (byte src (fx+ i 2))))
+           (cond
+             ((oct-digit-p c2) (scan-oct-digits src (fx+ i 2) n 3))
+             ((fx= c2 120)
+              (cond
+                ((and (fx< (fx+ i 3) n) (fx= (byte src (fx+ i 3)) 123))
+                 (let ((end (scan-hex-digits src (fx+ i 4) n)))
+                   (if (and (fx< end n) (fx= (byte src end) 125)) (fx+ end 1) end)))
+                ((and (fx< (fx+ i 4) n) (hex-digit-p (byte src (fx+ i 3))) (hex-digit-p (byte src (fx+ i 4))))
+                 (fx+ i 5))
+                (t (fx+ i 3))))
+             ((fx= c2 94) (if (fx< (fx+ i 3) n) (fx+ i 4) n))
+             (t (fx+ i 3)))))))))
+
+;; Count LF newline bytes in src[i..end).
+(def count-nls-range (src i end cnt)
+  (if (fx>= i end)
+    cnt
+    (count-nls-range src (fx+ i 1) end (if (fx= (byte src i) 10) (fx+ cnt 1) cnt))))
+
+;; ---------------------------------------------------------------------------
+;; Pure Comment Strippers for All 7 Languages
+;; ---------------------------------------------------------------------------
+
+;; Strip Alien ';' line comments while preserving double-quoted strings and |...| symbols.
+(def strip-alien-loop (src i n seg acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+    (let ((c (byte src i)))
+      (cond
+        ((fx= c 59)
+         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+               (nxt (skip-to-nl src (fx+ i 1) n)))
+           (strip-alien-loop src nxt n nxt acc2)))
+        ((fx= c 34)
+         (strip-alien-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc))
+        ((fx= c 124)
+         (strip-alien-loop src (scan-escaped-lit src (fx+ i 1) n 124) n seg acc))
+        (t (strip-alien-loop src (fx+ i 1) n seg acc))))))
+
+;; Strip Erlang '%' line comments while preserving $char literals, strings, and quoted atoms.
+(def strip-erlang-loop (src i n seg acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+    (let ((c (byte src i)))
+      (cond
+        ((fx= c 37)
+         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+               (nxt (skip-to-nl src (fx+ i 1) n)))
+           (strip-erlang-loop src nxt n nxt acc2)))
+        ((fx= c 36)
+         (strip-erlang-loop src (scan-erl-char-lit src i n) n seg acc))
+        ((fx= c 34)
+         (strip-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc))
+        ((fx= c 39)
+         (strip-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc))
+        (t (strip-erlang-loop src (fx+ i 1) n seg acc))))))
+
+;; Strip C, Go, or JS '//' and '/* ... */' comments while preserving strings, chars, and backtick literals (bt-mode: 0=none, 1=raw, 2=escaped).
+(def strip-c-go-loop (src i n seg acc bt-mode)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+    (let ((c (byte src i)))
+      (cond
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+               (nxt (skip-to-nl src (fx+ i 2) n)))
+           (strip-c-go-loop src nxt n nxt acc2 bt-mode)))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
+         (let* ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+                (bc (scan-block-comment src (fx+ i 2) n 0))
+                (nxt (car bc))
+                (nl (cdr bc))
+                (rep (if (fx> nl 0) (s/repeat "\n" nl) " ")))
+           (strip-c-go-loop src nxt n nxt (cons rep acc2) bt-mode)))
+        ((and (fx= bt-mode 1) (fx= c 96))
+         (strip-c-go-loop src (scan-raw-lit src (fx+ i 1) n 96) n seg acc bt-mode))
+        ((and (fx= bt-mode 2) (fx= c 96))
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 96) n seg acc bt-mode))
+        ((fx= c 34)
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc bt-mode))
+        ((fx= c 39)
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc bt-mode))
+        (t (strip-c-go-loop src (fx+ i 1) n seg acc bt-mode))))))
+
+;; Strip Rust '//' and nested '/* ... */' comments while preserving raw/normal strings and char literals.
+(def strip-rust-loop (src i n seg acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+    (let ((c (byte src i)))
+      (cond
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+               (nxt (skip-to-nl src (fx+ i 2) n)))
+           (strip-rust-loop src nxt n nxt acc2)))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
+         (let* ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+                (bc (scan-rust-block-comment src (fx+ i 2) n 1 0))
+                (nxt (car bc))
+                (nl (cdr bc))
+                (rep (if (fx> nl 0) (s/repeat "\n" nl) " ")))
+           (strip-rust-loop src nxt n nxt (cons rep acc2))))
+        ((and (or (fx= c 114) (fx= c 98))
+              (or (fx= i 0) (not (ident-body-p (byte src (fx- i 1))))))
+         (let ((rend (scan-rust-raw-str src i n)))
+           (if (fx> rend 0)
+             (strip-rust-loop src rend n seg acc)
+             (strip-rust-loop src (fx+ i 1) n seg acc))))
+        ((fx= c 34)
+         (strip-rust-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc))
+        ((fx= c 39)
+         (let ((cend (scan-char-lit src i n)))
+           (if (fx> cend 0)
+             (strip-rust-loop src cend n seg acc)
+             (strip-rust-loop src (fx+ i 1) n seg acc))))
+        (t (strip-rust-loop src (fx+ i 1) n seg acc))))))
+
+;; Check whether byte c can appear in a Python string literal prefix (r/b/f/u, upper or lower).
+(def py-str-prefix-byte-p (c)
+  (or (fx= c 114) (fx= c 82) (fx= c 98) (fx= c 66)
+      (fx= c 102) (fx= c 70) (fx= c 117) (fx= c 85)))
+
+;; Check whether a Python string literal starting at i is eligible to be a str docstring (not b"..." or f"...").
+(def py-doc-eligible-p (src i n)
+  (if (fx>= i n)
+    nil
+    (let ((c0 (byte src i)))
+      (cond
+        ((or (fx= c0 34) (fx= c0 39)) t)
+        ((and (fx< (fx+ i 1) n)
+              (or (fx= c0 114) (fx= c0 82) (fx= c0 117) (fx= c0 85))
+              (or (fx= (byte src (fx+ i 1)) 34) (fx= (byte src (fx+ i 1)) 39)))
+         t)
+        (t nil)))))
+
+;; Match a Python string literal (optional 1-2 char prefix + single or triple quote) at i, returning end index or -1.
+(def scan-py-str-lit (src i n)
+  (let* ((qpos (cond
+                 ((and (fx< i n) (or (fx= (byte src i) 34) (fx= (byte src i) 39))) i)
+                 ((and (fx< (fx+ i 1) n)
+                       (py-str-prefix-byte-p (byte src i))
+                       (or (fx= (byte src (fx+ i 1)) 34) (fx= (byte src (fx+ i 1)) 39)))
+                  (fx+ i 1))
+                 ((and (fx< (fx+ i 2) n)
+                       (py-str-prefix-byte-p (byte src i))
+                       (py-str-prefix-byte-p (byte src (fx+ i 1)))
+                       (or (fx= (byte src (fx+ i 2)) 34) (fx= (byte src (fx+ i 2)) 39)))
+                  (fx+ i 2))
+                 (t -1))))
+    (if (fx< qpos 0)
+      -1
+      (let ((q (byte src qpos)))
+        (if (and (fx< (fx+ qpos 2) n)
+                 (fx= (byte src (fx+ qpos 1)) q)
+                 (fx= (byte src (fx+ qpos 2)) q))
+          (scan-triple-str src (fx+ qpos 3) n q)
+          (scan-escaped-lit src (fx+ qpos 1) n q))))))
+
+;; Check whether the remainder of the line from i contains only horizontal spaces/CR before optional '#' or LF/EOF.
+(def py-rest-of-line-blank-p (src i n)
+  (if (fx>= i n)
+    t
+    (let ((c (byte src i)))
+      (cond
+        ((or (fx= c 10) (fx= c 35)) t)
+        ((or (hws-p c) (fx= c 13)) (py-rest-of-line-blank-p src (fx+ i 1) n))
+        (t nil)))))
+
+;; Check whether src at index i starts keyword kw followed by a non-identifier boundary.
+(def kw-at-p (src i n kw)
+  (let ((kl (len kw)))
+    (and (fx<= (fx+ i kl) n)
+         (string-eq-at src i kw)
+         (or (fx= (fx+ i kl) n) (not (ident-body-p (byte src (fx+ i kl))))))))
+
+;; Strip Python '#' comments and module/def/class leading str docstrings while preserving regular/bytes/f-strings.
+(def strip-python-loop (src i n seg acc line-start in-hdr pdepth expect-doc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+    (let ((c (byte src i)))
+      (cond
+        ((fx= c 35)
+         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+               (nxt (skip-to-nl src (fx+ i 1) n)))
+           (strip-python-loop src nxt n nxt acc2 line-start in-hdr pdepth expect-doc)))
+        ((fx= c 10)
+         (strip-python-loop src (fx+ i 1) n seg acc t (and in-hdr (fx> pdepth 0)) pdepth expect-doc))
+        ((or (hws-p c) (fx= c 13))
+         (strip-python-loop src (fx+ i 1) n seg acc line-start in-hdr pdepth expect-doc))
+        ((and line-start
+              (or (kw-at-p src i n "def") (kw-at-p src i n "class")))
+         (let ((kl (if (fx= c 100) 3 5)))
+           (strip-python-loop src (fx+ i kl) n seg acc nil t 0 nil)))
+        ((and line-start (kw-at-p src i n "async"))
+         (strip-python-loop src (fx+ i 5) n seg acc t in-hdr pdepth nil))
+        ((or (fx= c 34) (fx= c 39)
+             (and (py-str-prefix-byte-p c)
+                  (or (fx= i 0) (not (ident-body-p (byte src (fx- i 1)))))
+                  (fx> (scan-py-str-lit src i n) 0)))
+         (let ((send (scan-py-str-lit src i n)))
+           (if (and expect-doc line-start (not in-hdr) (fx> send 0)
+                    (py-doc-eligible-p src i n)
+                    (py-rest-of-line-blank-p src send n))
+             (let* ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+                    (nl (count-nls-range src i send 0))
+                    (acc3 (if (fx> nl 0) (cons (s/repeat "\n" nl) acc2) acc2)))
+               (strip-python-loop src send n send acc3 nil nil 0 nil))
+             (strip-python-loop src send n seg acc nil in-hdr pdepth nil))))
+        (in-hdr
+         (cond
+           ((or (fx= c 40) (fx= c 91) (fx= c 123))
+            (strip-python-loop src (fx+ i 1) n seg acc nil t (fx+ pdepth 1) nil))
+           ((or (fx= c 41) (fx= c 93) (fx= c 125))
+            (strip-python-loop src (fx+ i 1) n seg acc nil t (if (fx> pdepth 0) (fx- pdepth 1) 0) nil))
+           ((and (fx= c 58) (fx= pdepth 0))
+            (strip-python-loop src (fx+ i 1) n seg acc nil nil 0 (py-rest-of-line-blank-p src (fx+ i 1) n)))
+           (t (strip-python-loop src (fx+ i 1) n seg acc nil t pdepth nil))))
+        (t
+         (strip-python-loop src (fx+ i 1) n seg acc nil nil 0 nil))))))
+
+;; Strip comments (and Python docstrings) from source text according to language name.
+(def strip-comments (src lang)
+  (let ((n (len src)))
+    (cond
+      ((equal lang "alien") (strip-alien-loop src 0 n 0 nil))
+      ((equal lang "python") (strip-python-loop src 0 n 0 nil t nil 0 t))
+      ((equal lang "erlang") (strip-erlang-loop src 0 n 0 nil))
+      ((equal lang "rust") (strip-rust-loop src 0 n 0 nil))
+      ((equal lang "go") (strip-c-go-loop src 0 n 0 nil 1))
+      ((equal lang "node") (strip-c-go-loop src 0 n 0 nil 2))
+      (t (strip-c-go-loop src 0 n 0 nil 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure Lexical Token Counters for All 7 Languages
+;; ---------------------------------------------------------------------------
+
+;; Scan past an identifier matching ident-body-p starting at i.
+(def scan-ident (src i n)
+  (if (and (fx< i n) (ident-body-p (byte src i)))
+    (scan-ident src (fx+ i 1) n)
+    i))
+
+;; Scan past an Erlang identifier matching erl-ident-body-p starting at i.
+(def scan-erl-ident (src i n)
+  (if (and (fx< i n) (erl-ident-body-p (byte src i)))
+    (scan-erl-ident src (fx+ i 1) n)
+    i))
+
+;; Scan past decimal digits (optionally allowing '_' separators when allow-us is true).
+(def scan-dec-digits (src i n allow-us)
+  (if (and (fx< i n)
+           (or (digit-p (byte src i))
+               (and allow-us (fx= (byte src i) 95))))
+    (scan-dec-digits src (fx+ i 1) n allow-us)
+    i))
+
+;; Scan past alphanumeric radix digits (optionally allowing '_') starting at i.
+(def scan-radix-digits (src i n allow-us)
+  (if (and (fx< i n)
+           (or (hex-digit-p (byte src i))
+               (and allow-us (fx= (byte src i) 95))))
+    (scan-radix-digits src (fx+ i 1) n allow-us)
+    i))
+
+;; Scan optional float exponent [eE][+-]?DIGITS starting at i.
+(def scan-num-exp (src i n)
+  (if (and (fx< i n) (or (fx= (byte src i) 101) (fx= (byte src i) 69)))
+    (let* ((p1 (fx+ i 1))
+           (p2 (if (and (fx< p1 n) (or (fx= (byte src p1) 43) (fx= (byte src p1) 45))) (fx+ p1 1) p1)))
+      (if (and (fx< p2 n) (digit-p (byte src p2)))
+        (scan-dec-digits src (fx+ p2 1) n nil)
+        i))
+    i))
+
+;; Scan optional Rust numeric type suffix (i8..i128/isize, u8..u128/usize, f32, f64).
+(def scan-rust-num-suffix (src i n)
+  (cond
+    ((or (kw-at-p src i n "usize") (kw-at-p src i n "isize")) (fx+ i 5))
+    ((or (kw-at-p src i n "u128") (kw-at-p src i n "i128")) (fx+ i 4))
+    ((or (kw-at-p src i n "u16") (kw-at-p src i n "u32") (kw-at-p src i n "u64")
+         (kw-at-p src i n "i16") (kw-at-p src i n "i32") (kw-at-p src i n "i64")
+         (kw-at-p src i n "f32") (kw-at-p src i n "f64"))
+     (fx+ i 3))
+    ((or (kw-at-p src i n "u8") (kw-at-p src i n "i8")) (fx+ i 2))
+    (t i)))
+
+;; Scan optional C numeric type suffix [uUlLfF]*.
+(def scan-c-num-suffix (src i n)
+  (if (fx>= i n)
+    i
+    (let ((c (byte src i)))
+      (if (or (fx= c 117) (fx= c 85) (fx= c 108) (fx= c 76) (fx= c 102) (fx= c 70))
+        (scan-c-num-suffix src (fx+ i 1) n)
+        i))))
+
+;; Scan a numeric literal for C, Rust, Go, Python, or Node.js starting at digit src[i].
+(def scan-std-number (src i n lang)
+  (let ((allow-rad-us (or (equal lang "rust") (equal lang "go") (equal lang "python") (equal lang "node")))
+        (allow-dec-us (or (equal lang "rust") (equal lang "python") (equal lang "node"))))
+    (if (and (fx= (byte src i) 48)
+             (fx< (fx+ i 1) n)
+             (let ((c1 (byte src (fx+ i 1))))
+               (or (fx= c1 120) (fx= c1 88) (fx= c1 98) (fx= c1 66)
+                   (and (not (equal lang "c")) (or (fx= c1 111) (fx= c1 79))))))
+      (let ((p1 (scan-radix-digits src (fx+ i 2) n allow-rad-us)))
+        (cond
+          ((equal lang "c") (scan-c-num-suffix src p1 n))
+          ((and (equal lang "node") (fx< p1 n) (fx= (byte src p1) 110)) (fx+ p1 1))
+          (t p1)))
+      (let* ((p1 (scan-dec-digits src (fx+ i 1) n allow-dec-us))
+             (p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)
+                          (fx< (fx+ p1 1) n) (digit-p (byte src (fx+ p1 1))))
+                   (scan-dec-digits src (fx+ p1 2) n allow-dec-us)
+                   p1))
+             (p3 (scan-num-exp src p2 n)))
+        (cond
+          ((equal lang "rust") (scan-rust-num-suffix src p3 n))
+          ((equal lang "c") (scan-c-num-suffix src p3 n))
+          ((and (equal lang "node") (fx< p3 n) (fx= (byte src p3) 110)) (fx+ p3 1))
+          (t p3))))))
+
+;; Match the first multi-character operator in ops at src[i], returning its byte length or 0.
+(def match-op-list (src i n ops)
+  (if (null ops)
+    0
+    (let* ((op (car ops))
+           (ol (len op)))
+      (if (and (fx<= (fx+ i ol) n) (string-eq-at src i op))
+        ol
+        (match-op-list src i n (cdr ops))))))
+
+;; Scan past an Alien atom (non-delimiter bytes) starting at i.
+(def scan-alien-atom (src i n)
+  (if (and (fx< i n) (not (alien-delim-p (byte src i))))
+    (scan-alien-atom src (fx+ i 1) n)
+    i))
+
+;; Count Alien lexical tokens matching _LEX_PATTERNS["alien"].
+(def lex-alien-loop (src i n cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-alien-loop src (fx+ i 1) n cnt))
+        ((fx= c 34) (lex-alien-loop src (scan-escaped-lit src (fx+ i 1) n 34) n (fx+ cnt 1)))
+        ((fx= c 124) (lex-alien-loop src (scan-escaped-lit src (fx+ i 1) n 124) n (fx+ cnt 1)))
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 40))
+         (lex-alien-loop src (fx+ i 2) n (fx+ cnt 1)))
+        ((or (fx= c 40) (fx= c 41) (fx= c 39))
+         (lex-alien-loop src (fx+ i 1) n (fx+ cnt 1)))
+        ((fx= c 59)
+         (lex-alien-loop src (skip-to-nl src (fx+ i 1) n) n cnt))
+        (t (lex-alien-loop src (scan-alien-atom src (fx+ i 1) n) n (fx+ cnt 1)))))))
+
+;; Scan an Erlang numeric literal (including base#digits) starting at digit src[i].
+(def scan-erl-number (src i n)
+  (let ((p1 (scan-dec-digits src (fx+ i 1) n nil)))
+    (if (and (fx< p1 n) (fx= (byte src p1) 35) (fx< (fx+ p1 1) n) (ident-body-p (byte src (fx+ p1 1))))
+      (scan-ident src (fx+ p1 2) n)
+      (let ((p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)
+                         (fx< (fx+ p1 1) n) (digit-p (byte src (fx+ p1 1))))
+                  (scan-dec-digits src (fx+ p1 2) n nil)
+                  p1)))
+        (scan-num-exp src p2 n)))))
+
+;; Count Erlang lexical tokens matching _LEX_PATTERNS["erlang"].
+(def lex-erlang-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-erlang-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 36) (lex-erlang-loop src (scan-erl-char-lit src i n) n ops (fx+ cnt 1)))
+        ((fx= c 34) (lex-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39) (lex-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
+        ((digit-p c) (lex-erlang-loop src (scan-erl-number src i n) n ops (fx+ cnt 1)))
+        ((ident-start-p c) (lex-erlang-loop src (scan-erl-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-erlang-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Count Go lexical tokens matching _LEX_PATTERNS["go"].
+(def lex-go-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-go-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 96) (lex-go-loop src (scan-raw-lit src (fx+ i 1) n 96) n ops (fx+ cnt 1)))
+        ((fx= c 34) (lex-go-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39) (lex-go-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
+        ((digit-p c) (lex-go-loop src (scan-std-number src i n "go") n ops (fx+ cnt 1)))
+        ((ident-start-p c) (lex-go-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-go-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Count Rust lexical tokens matching _LEX_PATTERNS["rust"].
+(def lex-rust-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-rust-loop src (fx+ i 1) n ops cnt))
+        ((and (or (fx= c 114) (fx= c 98)) (fx> (scan-rust-raw-str src i n) 0))
+         (lex-rust-loop src (scan-rust-raw-str src i n) n ops (fx+ cnt 1)))
+        ((and (fx= c 98) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 34))
+         (lex-rust-loop src (scan-escaped-lit src (fx+ i 2) n 34) n ops (fx+ cnt 1)))
+        ((and (fx= c 98) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 39)
+              (fx> (scan-char-lit src (fx+ i 1) n) 0))
+         (lex-rust-loop src (scan-char-lit src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        ((fx= c 34) (lex-rust-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39)
+         (let ((cend (scan-char-lit src i n)))
+           (cond
+             ((fx> cend 0) (lex-rust-loop src cend n ops (fx+ cnt 1)))
+             ((and (fx< (fx+ i 1) n) (ident-start-p (byte src (fx+ i 1))))
+              (lex-rust-loop src (scan-ident src (fx+ i 2) n) n ops (fx+ cnt 1)))
+             (t (lex-rust-loop src (fx+ i 1) n ops (fx+ cnt 1))))))
+        ((digit-p c) (lex-rust-loop src (scan-std-number src i n "rust") n ops (fx+ cnt 1)))
+        ((ident-start-p c) (lex-rust-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-rust-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Count C lexical tokens matching _LEX_PATTERNS["c"].
+(def lex-c-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-c-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 34) (lex-c-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39) (lex-c-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
+        ((digit-p c) (lex-c-loop src (scan-std-number src i n "c") n ops (fx+ cnt 1)))
+        ((ident-start-p c) (lex-c-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-c-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Detect a Python f-string opener at i, returning #(body-start quote-byte is-triple) or nil.
+(def py-fstr-open-info (src i n)
+  (let* ((c0 (byte src i))
+         (c1 (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) 0))
+         (c2 (if (fx< (fx+ i 2) n) (byte src (fx+ i 2)) 0))
+         (is-f0 (or (fx= c0 102) (fx= c0 70)))
+         (is-f1 (or (fx= c1 102) (fx= c1 70)))
+         (qpos (cond
+                 ((and is-f0 (or (fx= c1 34) (fx= c1 39))) (fx+ i 1))
+                 ((and (or (and is-f0 (or (fx= c1 114) (fx= c1 82)))
+                           (and is-f1 (or (fx= c0 114) (fx= c0 82))))
+                       (or (fx= c2 34) (fx= c2 39)))
+                  (fx+ i 2))
+                 (t -1))))
+    (if (fx< qpos 0)
+      nil
+      (let* ((q (byte src qpos))
+             (is-tri (and (fx< (fx+ qpos 2) n)
+                          (fx= (byte src (fx+ qpos 1)) q)
+                          (fx= (byte src (fx+ qpos 2)) q))))
+        (vec (if is-tri (fx+ qpos 3) (fx+ qpos 1)) q is-tri)))))
+
+;; Scan a Python f-string format spec after ':' until matching '}' at depth 0, returning (end-idx . tok-cnt).
+(def lex-py-fstr-spec (src i n ops depth has-mid cnt)
+  (if (fx>= i n)
+    (cons i (if has-mid (fx+ cnt 1) cnt))
+    (let ((c (byte src i)))
+      (cond
+        ((and (fx= c 125) (fx= depth 0))
+         (cons (fx+ i 1) (fx+ (if has-mid (fx+ cnt 1) cnt) 1)))
+        ((fx= c 123)
+         (let* ((c1 (fx+ (if has-mid (fx+ cnt 1) cnt) 1))
+                (er (lex-py-fstr-expr src (fx+ i 1) n ops 0 c1)))
+           (lex-py-fstr-spec src (car er) n ops depth nil (cdr er))))
+        (t (lex-py-fstr-spec src (fx+ i 1) n ops depth t cnt))))))
+
+;; Lex tokens inside an f-string '{...}' expression until its closing '}', returning (end-idx . tok-cnt).
+(def lex-py-fstr-expr (src i n ops depth cnt)
+  (if (fx>= i n)
+    (cons i cnt)
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-py-fstr-expr src (fx+ i 1) n ops depth cnt))
+        ((and (fx= c 125) (fx= depth 0))
+         (cons (fx+ i 1) (fx+ cnt 1)))
+        ((and (fx= c 58) (fx= depth 0))
+         (lex-py-fstr-spec src (fx+ i 1) n ops 0 nil (fx+ cnt 1)))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (lex-py-fstr-expr src (fx+ i 1) n ops (fx+ depth 1) (fx+ cnt 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (lex-py-fstr-expr src (fx+ i 1) n ops (if (fx> depth 0) (fx- depth 1) 0) (fx+ cnt 1)))
+        ((or (fx= c 34) (fx= c 39)
+             (and (py-str-prefix-byte-p c) (fx> (scan-py-str-lit src i n) 0)))
+         (let ((fi (py-fstr-open-info src i n)))
+           (if (not (null fi))
+             (let ((fr (lex-py-fstr-body src (at fi 0) n (at fi 1) (at fi 2) ops nil (fx+ cnt 1))))
+               (lex-py-fstr-expr src (car fr) n ops depth (cdr fr)))
+             (lex-py-fstr-expr src (scan-py-str-lit src i n) n ops depth (fx+ cnt 1)))))
+        ((digit-p c) (lex-py-fstr-expr src (scan-std-number src i n "python") n ops depth (fx+ cnt 1)))
+        ((ident-start-p c) (lex-py-fstr-expr src (scan-ident src (fx+ i 1) n) n ops depth (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-py-fstr-expr src (fx+ i (if (fx> ol 0) ol 1)) n ops depth (fx+ cnt 1))))))))
+
+;; Scan a Python 3.12 PEP-701 f-string body counting FSTRING_MIDDLE, '{', inner expr tokens, '}', and FSTRING_END.
+(def lex-py-fstr-body (src i n q is-tri ops has-mid cnt)
+  (if (fx>= i n)
+    (cons i (fx+ (if has-mid (fx+ cnt 1) cnt) 1))
+    (let ((c (byte src i)))
+      (cond
+        ((and (fx= c q)
+              (or (not is-tri)
+                  (and (fx< (fx+ i 2) n)
+                       (fx= (byte src (fx+ i 1)) q)
+                       (fx= (byte src (fx+ i 2)) q))))
+         (cons (if is-tri (fx+ i 3) (fx+ i 1))
+               (fx+ (if has-mid (fx+ cnt 1) cnt) 1)))
+        ((fx= c 92)
+         (lex-py-fstr-body src (if (fx< (fx+ i 1) n) (fx+ i 2) n) n q is-tri ops t cnt))
+        ((and (or (fx= c 123) (fx= c 125))
+              (fx< (fx+ i 1) n)
+              (fx= (byte src (fx+ i 1)) c))
+         (lex-py-fstr-body src (fx+ i 2) n q is-tri ops t cnt))
+        ((fx= c 123)
+         (let* ((c1 (fx+ (if has-mid (fx+ cnt 1) cnt) 1))
+                (er (lex-py-fstr-expr src (fx+ i 1) n ops 0 c1)))
+           (lex-py-fstr-body src (car er) n q is-tri ops nil (cdr er))))
+        (t (lex-py-fstr-body src (fx+ i 1) n q is-tri ops t cnt))))))
+
+;; Count Python lexical tokens (including PEP-701 f-string tokenization) without invoking python3.
+(def lex-python-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-python-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 35) (lex-python-loop src (skip-to-nl src (fx+ i 1) n) n ops cnt))
+        ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10))
+         (lex-python-loop src (fx+ i 2) n ops cnt))
+        ((or (fx= c 34) (fx= c 39)
+             (and (py-str-prefix-byte-p c) (fx> (scan-py-str-lit src i n) 0)))
+         (let ((fi (py-fstr-open-info src i n)))
+           (if (not (null fi))
+             (let ((fr (lex-py-fstr-body src (at fi 0) n (at fi 1) (at fi 2) ops nil (fx+ cnt 1))))
+               (lex-python-loop src (car fr) n ops (cdr fr)))
+             (lex-python-loop src (scan-py-str-lit src i n) n ops (fx+ cnt 1)))))
+        ((digit-p c) (lex-python-loop src (scan-std-number src i n "python") n ops (fx+ cnt 1)))
+        ((ident-start-p c) (lex-python-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-python-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Count JavaScript/Node.js lexical tokens across comment-stripped source text.
+(def lex-js-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-js-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 96) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 96) n ops (fx+ cnt 1)))
+        ((fx= c 34) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
+        ((digit-p c) (lex-js-loop src (scan-std-number src i n "node") n ops (fx+ cnt 1)))
+        ((or (ident-start-p c) (fx= c 36)) (lex-js-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-js-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Dispatch pure-Alien lexical token counting for any of the 7 benchmark languages.
+(def count-lex-tokens (code-text lang)
+  (let ((n (len code-text)))
+    (cond
+      ((equal lang "alien") (lex-alien-loop code-text 0 n 0))
+      ((equal lang "erlang")
+       (lex-erlang-loop code-text 0 n
+         (list "=:=" "=/=" "==" "/=" "=<" ">=" "->" "<-" "<=" "=>" ":=" "<<" ">>" "++" "--" "||" "::" ".." "#{")
+         0))
+      ((equal lang "go")
+       (lex-go-loop code-text 0 n
+         (list "&^=" "<<=" ">>=" "..." ":=" "<-" "&^" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
+         0))
+      ((equal lang "node")
+       (lex-js-loop code-text 0 n
+         (list ">>>=" "===" "!==" "**=" "<<=" ">>=" ">>>" "..." "=>" "??=" "&&=" "||="
+               "??" "**" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "?.")
+         0))
+      ((equal lang "rust")
+       (lex-rust-loop code-text 0 n
+         (list "<<=" ">>=" "..=" ".." "::" "->" "=>" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>"
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
+         0))
+      ((equal lang "python")
+       (lex-python-loop code-text 0 n
+         (list "**=" "//=" "<<=" ">>=" "..." "**" "//" "<<" ">>" "<=" ">=" "==" "!=" "->" ":="
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "@=")
+         0))
+      (t
+       (lex-c-loop code-text 0 n
+         (list "<<=" ">>=" "->" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
+         0)))))
+
+;; ---------------------------------------------------------------------------
+;; Code Stats & Gzip Compression Size
+;; ---------------------------------------------------------------------------
+
+;; Count non-blank lines in a list of lines.
+(def count-nonblank (lines acc)
+  (if (null lines)
+    acc
+    (count-nonblank (cdr lines) (if (s/blank-p (car lines)) acc (fx+ acc 1)))))
+
+;; Filter stripped lines to non-blank right-trimmed lines matching Python's [ln.rstrip() for ln in ... if ln.strip()].
+(def filter-code-lines (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/blank-p ln)
+        (filter-code-lines (cdr lines) acc)
+        (filter-code-lines (cdr lines) (cons (s/trim-right ln) acc))))))
+
+;; Compute gzip -9 compressed byte size of text using system gzip via scratch files inside tmp-dir.
+(def gzip-size-bytes (gzip-bin tmp-dir text) (!fs !exec !try)
+  (if (null gzip-bin)
+    0
+    (let* ((in-p (sh/path-join tmp-dir "gz_in.tmp"))
+           (out-p (sh/path-join tmp-dir "gz_out.tmp"))
+           (wok (sh/write-atomic in-p text 384)))
+      (if (not wok)
+        0
+        (let* ((ex (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" -9 -n -c -- \"$2\" > \"$3\"" "_" gzip-bin in-p out-p) ""))
+               (sz (if (fx= (at ex 0) 0) (sh/file-size out-p) nil)))
+          (if (null sz) 0 sz))))))
+
+;; Compute full code_stats map for a benchmark source file matching bench/results.json schema, or nil on read error.
+(def compute-code-stats (path lang gzip-bin tmp-dir) (!fs !exec !try)
+  (let ((txt (sh/read-file-or path nil)))
+    (if (null txt)
+      nil
+      (let* ((lines (s/split-lines txt))
+             (loc (length lines))
+             (nonblank (count-nonblank lines 0))
+             (raw-bytes (len txt))
+             (stripped (strip-comments txt lang))
+             (code-lines (filter-code-lines (s/split-lines stripped) nil))
+             (code-loc (length code-lines))
+             (code-text (if (null code-lines) "" (cat (string-join code-lines "\n") "\n")))
+             (code-bytes (len code-text))
+             (code-lex (count-lex-tokens code-text lang))
+             (code-gzip (gzip-size-bytes gzip-bin tmp-dir code-text)))
+        (put (put (put (put (put (put (put (put (put (put (map)
+                                                          "loc" loc)
+                                                     "nonblank" nonblank)
+                                                "bytes" raw-bytes)
+                                           "lex_tokens" code-lex)
+                                      "est_llm_tokens" (round-div4-even raw-bytes))
+                                 "code_loc" code-loc)
+                            "code_bytes" code-bytes)
+                       "code_est_llm_tokens" (round-div4-even code-bytes))
+                  "code_lex_tokens" code-lex)
+             "code_gzip_bytes" code-gzip)))))
+
+;; Populate code_stats for every present language source file in specs into acc map.
+(def collect-all-code-stats (specs gzip-bin tmp-dir acc) (!fs !exec !try)
+  (if (null specs)
+    acc
+    (let* ((sp (car specs))
+           (lang (car sp))
+           (path (cdr sp)))
+      (if (sh/file-p path)
+        (let ((st (compute-code-stats path lang gzip-bin tmp-dir)))
+          (collect-all-code-stats (cdr specs) gzip-bin tmp-dir (if (null st) acc (put acc lang st))))
+        (collect-all-code-stats (cdr specs) gzip-bin tmp-dir acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Repo Root, Tool Discovery & Process Timing Helpers
+;; ---------------------------------------------------------------------------
+
+;; Walk upward from dir up to depth levels looking for Alien repo markers.
+(def find-root-up (dir depth) !fs-ro
+  (cond
+    ((or (null dir) (fx<= depth 0)) nil)
+    ((and (sh/file-p (sh/path-join dir "src/xa_compiler_all.aln"))
+          (sh/dir-p (sh/path-join dir "bench")))
+     dir)
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir)
+         nil
+         (find-root-up parent (fx- depth 1)))))))
+
+;; Locate the Alien repository root from ALIEN_REPO_ROOT/ALIEN_SCRIPT_PATH, cwd, or argv0 executable path.
+(def locate-repo-root (argv0) (!fs-ro !exec)
+  (let* ((env (sh/getenv-many (list "ALIEN_REPO_ROOT" "ALIEN_SCRIPT_PATH")))
+         (rr (if (has env "ALIEN_REPO_ROOT") (get env "ALIEN_REPO_ROOT") ""))
+         (sp (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") ""))
+         (from-rr (if (fx> (len rr) 0) (find-root-up rr 4) nil))
+         (from-sp (if (fx> (len sp) 0)
+                    (let ((rp (sh/realpath sp)))
+                      (find-root-up (sh/dirname (if (null rp) sp rp)) 8))
+                    nil)))
+    (cond
+      ((not (null from-rr)) from-rr)
+      ((not (null from-sp)) from-sp)
+      (t
+       (let ((from-cwd (find-root-up (sh/cwd) 16)))
+         (if (not (null from-cwd))
+           from-cwd
+           (let* ((rp (if (and (stringp argv0) (fx> (len argv0) 0)) (sh/realpath argv0) nil))
+                  (start (if (null rp) nil (sh/dirname rp))))
+             (find-root-up start 16))))))))
+
+;; Count lines containing "=>" in ldd output to report dynamic library count.
+(def count-ldd-libs (lines acc)
+  (if (null lines)
+    acc
+    (count-ldd-libs (cdr lines) (if (s/contains (car lines) "=>") (fx+ acc 1) acc))))
+
+;; Inspect a compiled binary with ldd, returning "static (0 libc)" or "dynamic (N libs)".
+(def ldd-kind (ldd-bin path) !exec
+  (if (null ldd-bin)
+    "unknown (ldd not found)"
+    (let* ((r (sh/exec-cmd (list ldd-bin path) ""))
+           (out (at r 1))
+           (err-s (at r 2))
+           (txt (string-downcase (cat out err-s))))
+      (if (s/contains txt "not a dynamic executable")
+        "static (0 libc)"
+        (cat "dynamic (" (str (count-ldd-libs (s/split-lines out) 0)) " libs)")))))
+
+;; Check whether byte c is an ASCII alphanumeric character ([A-Za-z0-9]).
+(def- alnum-p (c)
+  (or (alpha-p c) (digit-p c)))
+
+;; Check whether byte c terminates a '+' build metadata suffix (whitespace, ')', ',', or ';').
+(def- build-meta-stop-p (c)
+  (or (ws-p c) (fx= c 41) (fx= c 44) (fx= c 59)))
+
+;; Advance past non-delimiter bytes of a '+' build metadata suffix starting at i.
+(def- scan-build-meta-end (src i n)
+  (if (and (fx< i n) (not (build-meta-stop-p (byte src i))))
+    (scan-build-meta-end src (fx+ i 1) n)
+    i))
+
+;; Tail-recursively strip '+<suffix>' vendor build metadata tokens without mangling '++' tokens (g++, C++20).
+(def- strip-build-meta-loop (src i n seg acc)
+  (cond
+    ((fx>= i n)
+     (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc))))
+    ((and (fx= (byte src i) 43)
+          (fx> i 0)
+          (alnum-p (byte src (fx- i 1)))
+          (fx< (fx+ i 1) n)
+          (not (fx= (byte src (fx+ i 1)) 43))
+          (not (build-meta-stop-p (byte src (fx+ i 1)))))
+     (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+           (nxt (scan-build-meta-end src (fx+ i 1) n)))
+       (strip-build-meta-loop src nxt n nxt acc2)))
+    (t (strip-build-meta-loop src (fx+ i 1) n seg acc))))
+
+;; Remove vendor +build metadata suffixes from tool version strings.
+(def- strip-build-meta (ver)
+  (s/trim (strip-build-meta-loop ver 0 (len ver) 0 nil)))
+
+;; Query Python version label ("CPython X.Y.Z") from python3 --version, stripping vendor build suffixes.
+(def query-py-label (py-bin) !exec
+  (if (null py-bin)
+    ""
+    (let* ((r (sh/exec-cmd (list py-bin "--version") ""))
+           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
+      (cond
+        ((not (fx= (at r 0) 0)) "CPython")
+        ((s/starts-with raw "Python ") (cat "CPython " (sub raw 7 (len raw))))
+        ((fx> (len raw) 0) raw)
+        (t "CPython")))))
+
+;; Query raw Node.js version string (e.g. "v24.19.0") from `node --version`, stripping vendor build suffixes.
+(def query-node-version (node-bin) !exec
+  (if (null node-bin)
+    ""
+    (let* ((r (sh/exec-cmd (list node-bin "--version") ""))
+           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
+      (if (and (fx= (at r 0) 0) (fx> (len raw) 0)) raw ""))))
+
+;; Resolve Node.js process.execPath when node-bin is a wrapper script, validating ownership and permissions.
+(def resolve-real-node (node-bin) (!fs-ro !exec)
+  (if (null node-bin)
+    nil
+    (let* ((r (sh/exec-cmd (list node-bin "-p" "process.execPath") ""))
+           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep node-bin)))
+        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
+               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
+               (vout (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout node-bin))
+        node-bin))))
+
+;; Resolve Python sys.executable when py-bin is a launcher or telemetry wrapper, validating ownership and permissions.
+(def resolve-real-python (py-bin) (!fs-ro !exec)
+  (if (null py-bin)
+    nil
+    (let* ((r (sh/exec-cmd (list py-bin "-c" "import sys; print(sys.executable)") ""))
+           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep py-bin)))
+        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
+               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
+               (vout (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout py-bin))
+        py-bin))))
+
+;; Query Go version string via `go version`, stripping vendor build suffixes.
+(def query-go-version (go-bin) !exec
+  (if (null go-bin)
+    ""
+    (let ((r (sh/exec-cmd (list go-bin "version") "")))
+      (if (fx= (at r 0) 0) (strip-build-meta (s/trim (at r 1))) "go (unknown)"))))
+
+;; Query Erlang/OTP release label ("BEAM OTP NN") using +S 4:4, stripping vendor build suffixes.
+(def query-erl-label (erl-bin) !exec
+  (if (null erl-bin)
+    "BEAM OTP"
+    (let* ((r (sh/exec-cmd (list erl-bin "+S" "4:4" "-noshell" "-eval" "io:format(\"~s\", [erlang:system_info(otp_release)]), halt().") ""))
+           (rel (if (fx= (at r 0) 0) (strip-build-meta (s/trim (at r 1))) "")))
+      (if (fx> (len rel) 0) (cat "BEAM OTP " rel) "BEAM OTP"))))
+
+;; Run argv (optionally with env-pairs) rem times via sys-time-ns, returning #(ok med-ms min-ms trimmed-stdout err-msg).
+(def time-cmd-env-loop (argv env-pairs rem times last-out) (!io !exec)
+  (if (<= rem 0)
+    (vec t (bench/median-f64 times) (bench/min-f64 times) last-out "")
+    (let* ((t0 (sys-time-ns))
+           (res (if (null env-pairs) (sh/exec-cmd argv "") (sh/exec-env env-pairs argv "")))
+           (t1 (sys-time-ns))
+           (rc (at res 0))
+           (out (s/trim (at res 1)))
+           (err-s (at res 2)))
+      (if (not (fx= rc 0))
+        (vec nil 0.0 0.0 out (cat "command failed (rc=" (str rc) "): " (s/trim err-s)))
+        (let ((dt-ms (if (> t1 t0) (f64/ (f64 (- t1 t0)) 1000000.0) 0.0)))
+          (time-cmd-env-loop argv env-pairs (- rem 1) (cons dt-ms times) out))))))
+
+;; Time a command for reps repetitions with optional env-pairs, returning #(ok med-ms min-ms trimmed-stdout err-msg).
+(def time-cmd (argv env-pairs reps) (!io !exec)
+  (time-cmd-env-loop argv env-pairs reps nil ""))
+
+;; Shared POSIX shell helpers validating HOME, non-world-writable lexical/canonical paths, and user ownership under HOME.
+(def safe-path-chk-sh ()
+  (cat "no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; "
+       "chk_home_obj() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(PATH=/usr/bin:/bin id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; "
+       "valid_home() { nl='\n'; case \"$HOME\" in /*) ;; *) return 1;; esac; case \"$HOME\" in *:*|*/..|*/../*|*\"$nl\"*) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; return 0; }; "
+       "under_home() { valid_home || return 1; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; "
+       "chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rp\" ]; then rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" || return 1; fi; if under_home \"$1\"; then chk_home_obj \"$hd\" && chk_home_obj \"$1\" || return 1; fi; return 0; }"))
+
+;; Build an augmented child PATH prepending validated $HOME/.local/bin and $HOME/.cargo/bin when safe and present.
+(def build-bench-path () !exec
+  (let* ((script (cat (safe-path-chk-sh) "; "
+                      "p=\"$PATH\"; "
+                      "if valid_home; then "
+                      "for d in \"$HOME/.cargo/bin\" \"$HOME/.local/bin\"; do "
+                      "if [ -d \"$d\" ] && chk_home_obj \"$d\"; then "
+                      "rd=$(PATH=/usr/bin:/bin readlink -f -- \"$d\" 2>/dev/null || true); "
+                      "if [ -n \"$rd\" ] && no_ww \"$rd\"; then "
+                      "if [ -n \"$p\" ]; then p=\"$d:$p\"; else p=\"$d\"; fi; "
+                      "fi; fi; done; fi; printf '%s' \"$p\""))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" script) "")))
+    (if (fx= (at r 0) 0) (at r 1) (sh/getenv-or "PATH" ""))))
+
+;; Resolve an optional benchmark tool on aug-path enforcing canonical no-world-writable and HOME ownership rules.
+(def which-bench-tool (name aug-path) (!fs-ro !exec)
+  (let* ((script (cat (safe-path-chk-sh) "; "
+                      "PATH=\"$2\"; "
+                      "p=$(command -v -- \"$1\" 2>/dev/null || true); "
+                      "case \"$p\" in /*) if chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi;; esac; exit 1"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" script "_" name aug-path) ""))
+         (out (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len out) 0) (s/starts-with out "/"))
+      out
+      nil)))
+
+;; Print each preflight tool path or MISSING status and return a map of tool-name -> path-or-nil.
+(def preflight-tools-loop (names aug-path acc) (!io !fs-ro !exec)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (hit (which-bench-tool name aug-path)))
+      (progn
+        (print (cat "  " name ": " (if (null hit) "MISSING" hit)))
+        (preflight-tools-loop (cdr names) aug-path (put acc name hit))))))
+
+;; ---------------------------------------------------------------------------
+;; Benchmark Phase 1 (Compile) & Phase 2 (Workloads)
+;; ---------------------------------------------------------------------------
+
+;; Run all enabled compile specs with base-env (augmented PATH), printing formatted lines and populating compile map.
+(def run-compile-specs (specs base-env ldd-bin erl-label go-ver acc) (!io !fs-ro !exec)
+  (if (null specs)
+    (cons t acc)
+    (let* ((sp (car specs))
+           (name (at sp 0))
+           (cmd (at sp 1))
+           (bpath (at sp 2))
+           (extra-env (at sp 3))
+           (env-pairs (append base-env extra-env))
+           (tr (time-cmd cmd env-pairs 3)))
+      (if (not (at tr 0))
+        (cons nil (cat "compile " name " failed: " (at tr 4)))
+        (let* ((med (at tr 1))
+               (mn (at tr 2))
+               (sz-raw (sh/file-size bpath))
+               (sz (if (null sz-raw) 0 sz-raw))
+               (ld (if (equal name "erlang") erl-label (ldd-kind ldd-bin bpath)))
+               (entry0 (put (put (put (put (map)
+                                           "med_ms" (round-f64-2 med))
+                                      "min_ms" (round-f64-2 mn))
+                                 "bin_bytes" sz)
+                            "ldd" ld))
+               (entry (if (equal name "go") (put entry0 "go_version" go-ver) entry0))
+               (extra (if (and (equal name "go") (fx> (len go-ver) 0)) (cat " | " go-ver) "")))
+          (progn
+            (print (cat "  "
+                        (s/pad-right name 12 " ")
+                        ": compile med=" (s/pad-left (bench/fmt-f64-1 med) 7 " ")
+                        " ms (min=" (s/pad-left (bench/fmt-f64-1 mn) 7 " ")
+                        " ms) | bin=" (s/pad-left (s/fmt-commas sz) 9 " ")
+                        " B | " ld extra))
+            (run-compile-specs (cdr specs) base-env ldd-bin erl-label go-ver (put acc name entry))))))))
+
+;; Build the list of enabled compile specs #(name argv bin-path env-pairs) from discovered host tools.
+(def build-compile-specs (tools paths)
+  (let* ((comp (get paths "comp"))
+         (s-aln (get paths "src_alien"))
+         (s-c (get paths "src_c"))
+         (s-rs (get paths "src_rs"))
+         (s-go (get paths "src_go"))
+         (s-erl (get paths "src_erl"))
+         (b-aln (get paths "bin_alien"))
+         (b-o2 (get paths "bin_alien_o2"))
+         (b-c0 (get paths "bin_c_o0"))
+         (b-c2 (get paths "bin_c_o2"))
+         (b-r0 (get paths "bin_rs_o0"))
+         (b-ro (get paths "bin_rs_o"))
+         (b-go (get paths "bin_go"))
+         (erl-ebin (get paths "erl_ebin"))
+         (b-erl (get paths "bin_erl"))
+         (gcc (get tools "gcc"))
+         (rustc (get tools "rustc"))
+         (go-bin (get tools "go"))
+         (erl (get tools "erl"))
+         (erlc (get tools "erlc"))
+         (sp0 (list
+                (vec "alien_pure" (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" s-aln "--out-elf" b-aln) b-aln nil)
+                (vec "alien_o2" (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" s-aln "--out-elf" b-o2) b-o2 nil)))
+         (sp1 (if (not (null gcc))
+                (append sp0 (list
+                              (vec "c_o0" (list gcc "-O0" "-std=c11" "-Wall" "-Wextra" "-pthread" s-c "-ldl" "-o" b-c0) b-c0 nil)
+                              (vec "c_o2" (list gcc "-O2" "-std=c11" "-Wall" "-Wextra" "-pthread" s-c "-ldl" "-o" b-c2) b-c2 nil)))
+                sp0))
+         (sp2 (if (not (null rustc))
+                (append sp1 (list
+                              (vec "rust_o0" (list rustc "-C" "opt-level=0" s-rs "-o" b-r0) b-r0 nil)
+                              (vec "rust_o" (list rustc "-O" s-rs "-o" b-ro) b-ro nil)))
+                sp1))
+         (sp3 (if (not (null go-bin))
+                (append sp2 (list (vec "go" (list go-bin "build" "-o" b-go s-go) b-go nil)))
+                sp2))
+         (sp4 (if (and (not (null erl)) (not (null erlc)))
+                (append sp3 (list (vec "erlang" (list erlc "-o" erl-ebin s-erl) b-erl (list (cons "ERL_AFLAGS" "+S 4:4")))))
+                sp3)))
+    sp4))
+
+;; Build the ordered list of enabled arms #(arm-name argv reps) for one workload.
+(def build-workload-arms (wname wargs default-reps tools paths)
+  (let* ((is-lc (equal wname "live_codegen"))
+         (comp (get paths "comp"))
+         (s-aln (get paths "src_alien"))
+         (s-py (get paths "src_py"))
+         (s-node (get paths "src_node"))
+         (b-aln (get paths "bin_alien"))
+         (b-o2 (get paths "bin_alien_o2"))
+         (b-jit (get paths "bin_alien_jit"))
+         (b-c0 (get paths "bin_c_o0"))
+         (b-c2 (get paths "bin_c_o2"))
+         (b-r0 (get paths "bin_rs_o0"))
+         (b-ro (get paths "bin_rs_o"))
+         (b-go (get paths "bin_go"))
+         (erl-ebin (get paths "erl_ebin"))
+         (gcc (get tools "gcc"))
+         (rustc (get tools "rustc"))
+         (go-bin (get tools "go"))
+         (erl (get tools "erl"))
+         (erlc (get tools "erlc"))
+         (node-bin (get tools "node"))
+         (py (get tools "python3"))
+         (a0 (list (vec "alien_pure" (cons (if is-lc b-jit b-aln) wargs) default-reps)))
+         (a1 (if (not is-lc)
+               (append a0 (list (vec "alien_o2" (cons b-o2 wargs) default-reps)))
+               a0))
+         (a2 (if is-lc
+               (append a1 (list (vec "alien_jit_1shot"
+                                     (list comp "--jit-aln" s-aln "--call" "bm-live-codegen" "--args" "(20 50000)" "--raw")
+                                     default-reps)))
+               a1))
+         (a3 (if (not (null gcc))
+               (append a2 (list
+                            (vec "c_o2" (cons b-c2 wargs) (if is-lc 2 default-reps))
+                            (vec "c_o0" (cons b-c0 wargs) (if is-lc 2 3))))
+               a2))
+         (a4 (if (not (null rustc))
+               (append a3 (list
+                            (vec "rust_o" (cons b-ro wargs) (if is-lc 2 default-reps))
+                            (vec "rust_o0" (cons b-r0 wargs) (if is-lc 1 3))))
+               a3))
+         (a5 (if (not (null go-bin))
+               (append a4 (list (vec "go" (cons b-go wargs) (if is-lc 1 default-reps))))
+               a4))
+         (a6 (if (and (not (null erl)) (not (null erlc)))
+               (append a5 (list (vec "erlang"
+                                     (append (list erl "+S" "4:4" "-noshell" "-pa" erl-ebin "-run" "mini_alien" "main") wargs)
+                                     (if is-lc 3 default-reps))))
+               a5))
+         (a7 (if (not (null node-bin))
+               (append a6 (list (vec "node" (cons node-bin (cons s-node wargs)) default-reps)))
+               a6))
+         (a8 (if (not (null py))
+               (append a7 (list (vec "python" (cons py (cons s-py wargs)) 3)))
+               a7)))
+    a8))
+
+;; Execute all arms of one workload with base-env, enforcing strict bit-for-bit output parity against the first arm.
+(def run-workload-arms-loop (wname arms base-env exp-out acc) (!io !exec)
+  (if (null arms)
+    (cons t acc)
+    (let* ((a (car arms))
+           (arm (at a 0))
+           (cmd (at a 1))
+           (reps (at a 2))
+           (tr (time-cmd cmd base-env reps)))
+      (if (not (at tr 0))
+        (cons nil (cat wname "/" arm " failed: " (at tr 4)))
+        (let ((med (at tr 1))
+              (mn (at tr 2))
+              (out (at tr 3)))
+          (if (and (not (null exp-out)) (not (equal out exp-out)))
+            (cons nil (cat "PARITY MISMATCH in " wname "/" arm "!\nEXP: " exp-out "\nGOT: " out))
+            (let ((exp2 (if (null exp-out) out exp-out))
+                  (entry (put (put (put (map)
+                                        "med_ms" (round-f64-2 med))
+                                   "min_ms" (round-f64-2 mn))
+                              "out" out)))
+              (progn
+                (print (cat "    "
+                            (s/pad-right arm 16 " ")
+                            ": med=" (s/pad-left (bench/fmt-f64-2 med) 8 " ")
+                            " ms (min=" (s/pad-left (bench/fmt-f64-2 mn) 8 " ")
+                            " ms) | " out))
+                (run-workload-arms-loop wname (cdr arms) base-env exp2 (put acc arm entry))))))))))
+
+;; Run all 4 workloads sequentially, collecting their per-arm timing and output maps.
+(def run-workloads-loop (wspecs tools paths base-env acc) (!io !exec)
+  (if (null wspecs)
+    (cons t acc)
+    (let* ((ws (car wspecs))
+           (wname (at ws 0))
+           (wargs (at ws 1))
+           (reps (at ws 2))
+           (arms (build-workload-arms wname wargs reps tools paths)))
+      (progn
+        (print "")
+        (print (cat "  [Workload: " wname "]"))
+        (let ((wr (run-workload-arms-loop wname arms base-env nil (map))))
+          (if (not (car wr))
+            wr
+            (run-workloads-loop (cdr wspecs) tools paths base-env (put acc wname (cdr wr)))))))))
+
+;; Print each skipped optional arm banner line.
+(def print-skipped-lines (skipped) !io
+  (if (null skipped)
+    nil
+    (progn
+      (print (cat "[SKIP] " (car skipped)))
+      (print-skipped-lines (cdr skipped)))))
+
+;; Relay non-empty child stdout/stderr cleanly without duplicating trailing newlines.
+(def forward-child-io (out err-s) !io
+  (progn
+    (if (fx> (len out) 0)
+      (print (s/rstrip-nl out))
+      nil)
+    (if (fx> (len err-s) 0)
+      (print-err (s/rstrip-nl err-s))
+      nil)))
+
+;; Auto-invoke tools/scripts/update-bench-docs.aln on full runs when UPDATE_BENCH_DOCS=1.
+(def maybe-update-bench-docs (root tools base-env full) (!io !fs-ro !exec)
+  (let* ((env-upd (sh/getenv-or "UPDATE_BENCH_DOCS" "1"))
+         (upd-flag (if (fx= (len env-upd) 0) "1" env-upd))
+         (aln-script (sh/path-join root "tools/scripts/update-bench-docs.aln")))
+    (cond
+      ((not (and full (equal upd-flag "1"))) 0)
+      ((sh/file-p aln-script)
+       (let* ((runner-build (sh/path-join root "build/alien-run"))
+              (runner (if (and (sh/file-p runner-build) (sh/exec-p runner-build))
+                        runner-build
+                        (sh/which "alien-run")))
+              (cmd (if (not (null runner))
+                     (list runner aln-script "--root" root)
+                     (list aln-script "--root" root))))
+         (progn
+           (print "")
+           (print "--- 3. Updating Benchmark Charts & Docs ---")
+           (let ((r (sh/exec-env base-env cmd "")))
+             (forward-child-io (at r 1) (at r 2))
+             (at r 0)))))
+      (t
+       (progn
+         (print "")
+         (print "[SKIP] Update Benchmark Charts & Docs: tools/scripts/update-bench-docs.aln not found")
+         0)))))
+
+;; Construct the map of all source and scratch binary paths under root and tmp-dir.
+(def make-bench-paths (root tmp-dir)
+  (let* ((erl-ebin (sh/path-join tmp-dir "erl_ebin"))
+         (m0 (map))
+         (m1 (put (put (put (put (put (put (put (put m0
+                                                     "comp" (sh/path-join root "build/alien-compiler"))
+                                                "src_alien" (sh/path-join root "bench/mini_alien.aln"))
+                                           "src_py" (sh/path-join root "bench/mini_alien.py"))
+                                      "src_node" (sh/path-join root "bench/mini_alien.js"))
+                                 "src_c" (sh/path-join root "bench/mini_alien.c"))
+                            "src_rs" (sh/path-join root "bench/mini_alien.rs"))
+                       "src_go" (sh/path-join root "bench/mini_alien.go"))
+                  "src_erl" (sh/path-join root "bench/mini_alien.erl")))
+         (m2 (put (put (put (put (put (put (put (put (put (put (put m1
+                                                                    "bin_alien" (sh/path-join tmp-dir "bench_alien"))
+                                                               "bin_alien_o2" (sh/path-join tmp-dir "bench_alien_o2"))
+                                                          "bin_alien_jit" (sh/path-join tmp-dir "bench_alien_jit"))
+                                                     "bin_c_o0" (sh/path-join tmp-dir "bench_c_o0"))
+                                                "bin_c_o2" (sh/path-join tmp-dir "bench_c_o2"))
+                                           "bin_rs_o0" (sh/path-join tmp-dir "bench_rs_o0"))
+                                      "bin_rs_o" (sh/path-join tmp-dir "bench_rs_o"))
+                                 "bin_go" (sh/path-join tmp-dir "bench_go"))
+                            "erl_ebin" erl-ebin)
+                       "bin_erl" (sh/path-join erl-ebin "mini_alien.beam"))
+                  "jit_man" (sh/path-join tmp-dir "alien_jit.manifest"))))
+    m2))
+
+;; Collect the list of skipped optional comparison arms and required metric tools (including gzip).
+(def collect-skipped (tools gzip-bin)
+  (let* ((s0 nil)
+         (s1 (if (null (get tools "gcc")) (cons "C arms (gcc not found)" s0) s0))
+         (s2 (if (null (get tools "rustc")) (cons "Rust arms (rustc not found)" s1) s1))
+         (s3 (if (null (get tools "go")) (cons "Go arm (go not found)" s2) s2))
+         (s4 (if (or (null (get tools "erl")) (null (get tools "erlc")))
+               (cons "Erlang arm (erl/erlc not found)" s3)
+               s3))
+         (s5 (if (null (get tools "node")) (cons "Node.js arm (node not found)" s4) s4))
+         (s6 (if (null (get tools "python3")) (cons "Python arm (python3 not found)" s5) s5))
+         (s7 (if (null gzip-bin) (cons "code_gzip_bytes measurement (gzip not found)" s6) s6)))
+    (reverse s7)))
+
+;; ---------------------------------------------------------------------------
+;; Frozen Parallel-Batch Corpus Verification & Extraction (build/bench_corpus)
+;; ---------------------------------------------------------------------------
+
+;; Check whether byte c is a lowercase ASCII hex digit ([0-9a-f]).
+(def corpus-lhex-p (c)
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Check whether str s is an exact 64-character lowercase SHA-256 hex digest.
+(def corpus-hex64-loop (s i)
+  (cond
+    ((fx>= i 64) t)
+    ((corpus-lhex-p (byte s i)) (corpus-hex64-loop s (fx+ i 1)))
+    (t nil)))
+
+;; Return t iff s is a 64-character lowercase hex SHA-256 digest.
+(def corpus-hex64-p (s)
+  (and (stringp s) (fx= (len s) 64) (corpus-hex64-loop s 0)))
+
+;; Verify that every slash-separated segment of a relative path is non-empty and not '.' or '..'.
+(def corpus-safe-segs-p (segs)
+  (if (null segs)
+    t
+    (let ((seg (car segs)))
+      (if (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
+        nil
+        (corpus-safe-segs-p (cdr segs))))))
+
+;; Check whether str p contains any control byte (NUL, LF, CR) or backslash.
+(def corpus-bad-path-byte-p (p i n)
+  (if (fx>= i n)
+    nil
+    (let ((c (byte p i)))
+      (if (or (fx= c 0) (fx= c 10) (fx= c 13) (fx= c 92))
+        t
+        (corpus-bad-path-byte-p p (fx+ i 1) n)))))
+
+;; Validate that rel is a safe relative POSIX path with no leading/trailing slash, '..' traversal, or control bytes.
+(def corpus-safe-relpath-p (rel)
+  (and (stringp rel)
+       (fx> (len rel) 0)
+       (not (fx= (byte rel 0) 47))
+       (not (fx= (byte rel (fx- (len rel) 1)) 47))
+       (not (corpus-bad-path-byte-p rel 0 (len rel)))
+       (corpus-safe-segs-p (s/split-char rel 47))))
+
+;; Parse sha256sum manifest lines into an ordered list of (relpath . hex64) pairs, failing closed on any bad line.
+(def corpus-parse-sha256-lines (lines seen acc)
+  (if (null lines)
+    (if (null acc)
+      (cons nil "bench/corpus.sha256 contains no file entries")
+      (cons t (reverse acc)))
+    (let ((line (car lines)))
+      (cond
+        ((fx= (len line) 0) (corpus-parse-sha256-lines (cdr lines) seen acc))
+        ((or (fx<= (len line) 66) (not (equal (sub line 64 66) "  ")))
+         (cons nil (cat "malformed sha256sum line: " line)))
+        (t
+         (let ((hex (sub line 0 64))
+               (rel (sub line 66 (len line))))
+           (cond
+             ((not (corpus-hex64-p hex))
+              (cons nil (cat "invalid SHA-256 digest for " rel)))
+             ((not (corpus-safe-relpath-p rel))
+              (cons nil (cat "unsafe relative path in manifest: " rel)))
+             ((has seen rel)
+              (cons nil (cat "duplicate path in manifest: " rel)))
+             (t (corpus-parse-sha256-lines (cdr lines) (put seen rel t) (cons (cons rel hex) acc))))))))))
+
+;; Verify that no intermediate component or leaf of rel under corpus-dir is a symlink, and that the leaf is a regular file.
+(def corpus-check-path-segs (base segs) !fs-ro
+  (if (null segs)
+    (cons t nil)
+    (let ((cur (sh/path-join base (car segs)))
+          (rest (cdr segs)))
+      (cond
+        ((sh/symlink-p cur) (cons nil (cat "refusing symlink in bench corpus: " cur)))
+        ((null rest)
+         (if (sh/file-p cur)
+           (cons t nil)
+           (cons nil (cat "missing or non-regular corpus file: " cur))))
+        ((not (sh/dir-p cur)) (cons nil (cat "missing corpus directory: " cur)))
+        (t (corpus-check-path-segs cur rest))))))
+
+;; Verify that corpus-dir is a real directory and every manifest entry is a non-symlink regular file.
+(def corpus-check-files-loop (corpus-dir entries) !fs-ro
+  (if (null entries)
+    (cons t nil)
+    (let* ((rel (car (car entries)))
+           (r (corpus-check-path-segs corpus-dir (s/split-char rel 47))))
+      (if (not (car r))
+        r
+        (corpus-check-files-loop corpus-dir (cdr entries))))))
+
+;; Extract the ordered list of relative paths from parsed manifest entries.
+(def corpus-entry-rels (entries acc)
+  (if (null entries)
+    (reverse acc)
+    (corpus-entry-rels (cdr entries) (cons (car (car entries)) acc))))
+
+;; Compare sha256sum output lines pairwise against expected (rel . hex) entries, failing closed on any mismatch.
+(def corpus-match-hashes-loop (entries out-lines)
+  (cond
+    ((and (null entries) (null out-lines)) (cons t nil))
+    ((null entries)
+     (if (fx= (len (car out-lines)) 0)
+       (corpus-match-hashes-loop entries (cdr out-lines))
+       (cons nil (cat "unexpected extra sha256sum output line: " (car out-lines)))))
+    ((null out-lines)
+     (cons nil (cat "missing sha256sum output for: " (car (car entries)))))
+    ((fx= (len (car out-lines)) 0)
+     (corpus-match-hashes-loop entries (cdr out-lines)))
+    (t
+     (let* ((ent (car entries))
+            (rel (car ent))
+            (exp (cdr ent))
+            (line (car out-lines)))
+       (if (or (fx<= (len line) 66) (not (equal (sub line 64 66) "  ")))
+         (cons nil (cat "malformed sha256sum output line: " line))
+         (let ((got-hex (sub line 0 64))
+               (got-rel (sub line 66 (len line))))
+           (cond
+             ((not (equal got-rel rel))
+              (cons nil (cat "sha256sum path mismatch: expected " rel ", got " got-rel)))
+             ((not (equal got-hex exp))
+              (cons nil (cat "SHA-256 mismatch for " rel " (expected " exp ", got " got-hex ")")))
+             (t (corpus-match-hashes-loop (cdr entries) (cdr out-lines))))))))))
+
+;; Verify every manifest file in corpus-dir exists without symlinks and matches its exact SHA-256 digest.
+(def corpus-verify-dir (corpus-dir sha-bin entries) (!fs-ro !exec)
+  (cond
+    ((sh/symlink-p corpus-dir)
+     (cons nil (cat "refusing symlink at bench corpus dir: " corpus-dir)))
+    ((not (sh/dir-p corpus-dir))
+     (cons nil (cat "bench corpus dir is missing: " corpus-dir)))
+    (t
+     (let ((fc (corpus-check-files-loop corpus-dir entries)))
+       (if (not (car fc))
+         fc
+         (let* ((rels (corpus-entry-rels entries nil))
+                (r (sh/exec-in-dir corpus-dir nil (cons sha-bin (cons "--" rels)) "")))
+           (if (not (fx= (at r 0) 0))
+             (cons nil (cat "sha256sum failed: " (s/trim (at r 2))))
+             (corpus-match-hashes-loop entries (s/split-lines (at r 1))))))))))
+
+;; Validate tar -tvzf output lines so only regular files ('-') and directories ('d') are permitted.
+(def corpus-check-tar-types (lines)
+  (if (null lines)
+    (cons t nil)
+    (let ((line (car lines)))
+      (if (fx= (len line) 0)
+        (corpus-check-tar-types (cdr lines))
+        (let ((tc (byte line 0)))
+          (if (or (fx= tc 45) (fx= tc 100))
+            (corpus-check-tar-types (cdr lines))
+            (cons nil (cat "refusing non-regular tar member (symlink/special): " line))))))))
+
+;; Validate tar -tzf member paths so no absolute path or '..' traversal can escape the staging directory.
+(def corpus-check-tar-names (lines)
+  (if (null lines)
+    (cons t nil)
+    (let ((line (car lines)))
+      (if (fx= (len line) 0)
+        (corpus-check-tar-names (cdr lines))
+        (let* ((n (len line))
+               (trimmed (if (and (fx> n 1) (fx= (byte line (fx- n 1)) 47)) (sub line 0 (fx- n 1)) line)))
+          (if (corpus-safe-relpath-p trimmed)
+            (corpus-check-tar-names (cdr lines))
+            (cons nil (cat "refusing unsafe tar member path: " line))))))))
+
+;; Inspect archive-path with tar before extraction, rejecting symlinks, special files, and path traversal.
+(def corpus-inspect-archive (tar-bin archive-path) !exec
+  (let ((rv (sh/exec-cmd (list tar-bin "-tvzf" archive-path) "")))
+    (if (not (fx= (at rv 0) 0))
+      (cons nil (cat "tar -tvzf failed on " archive-path ": " (s/trim (at rv 2))))
+      (let ((tc (corpus-check-tar-types (s/split-lines (at rv 1)))))
+        (if (not (car tc))
+          tc
+          (let ((rn (sh/exec-cmd (list tar-bin "-tzf" archive-path) "")))
+            (if (not (fx= (at rn 0) 0))
+              (cons nil (cat "tar -tzf failed on " archive-path ": " (s/trim (at rn 2))))
+              (corpus-check-tar-names (s/split-lines (at rn 1))))))))))
+
+;; Extract archive-path into a fresh staging directory, verify all SHA-256 digests, stamp it, and swap into corpus-dir.
+(def corpus-extract-stage (root tar-bin sha-bin archive-path manifest-txt entries corpus-dir) (!fs !exec !try)
+  (let* ((build-dir (sh/path-join root "build"))
+         (stage-dir (sh/path-join build-dir (cat ".bench_corpus_stage_" (sh/rand-hex 8))))
+         (insp (corpus-inspect-archive tar-bin archive-path)))
+    (cond
+      ((not (car insp)) insp)
+      ((not (sh/mkdir-p stage-dir))
+       (cons nil (cat "failed to create staging directory: " stage-dir)))
+      (t
+       (let ((xr (sh/exec-cmd (list tar-bin "-xzf" archive-path "-C" stage-dir "--no-same-owner" "--no-same-permissions") "")))
+         (if (not (fx= (at xr 0) 0))
+           (progn
+             (sh/rm-rf stage-dir)
+             (cons nil (cat "tar extraction failed: " (s/trim (at xr 2)))))
+           (let ((vr (corpus-verify-dir stage-dir sha-bin entries)))
+             (if (not (car vr))
+               (progn
+                 (sh/rm-rf stage-dir)
+                 vr)
+               (let ((stamp-ok (sh/write-atomic (sh/path-join stage-dir ".stamp") manifest-txt 420)))
+                 (if (not stamp-ok)
+                   (progn
+                     (sh/rm-rf stage-dir)
+                     (cons nil (cat "failed to write corpus .stamp in " stage-dir)))
+                   (progn
+                     (if (sh/exists-p corpus-dir) (sh/rm-rf corpus-dir) nil)
+                     (if (sys-rename stage-dir corpus-dir)
+                       (cons t corpus-dir)
+                       (progn
+                         (sh/rm-rf stage-dir)
+                         (cons nil (cat "failed to move staged corpus to " corpus-dir)))))))))))))))
+
+;; Ensure build/bench_corpus is extracted (cached on .stamp) and fail-closed SHA-256 verified, returning #(status dir msg).
+(def ensure-bench-corpus (root) (!io !fs !exec !try)
+  (let* ((manifest-path (sh/path-join root "bench/corpus.sha256"))
+         (archive-path (sh/path-join root "bench/corpus.tar.gz"))
+         (corpus-dir (sh/path-join root "build/bench_corpus"))
+         (stamp-path (sh/path-join corpus-dir ".stamp"))
+         (manifest-txt (if (and (sh/file-p manifest-path) (not (sh/symlink-p manifest-path)))
+                         (sh/read-file-or manifest-path nil)
+                         nil)))
+    (cond
+      ((null manifest-txt)
+       (vec "err" "" (cat "missing or unreadable frozen corpus manifest: " manifest-path)))
+      ((sh/symlink-p corpus-dir)
+       (vec "err" "" (cat "refusing symlink at bench corpus dir: " corpus-dir)))
+      (t
+       (let ((parsed (corpus-parse-sha256-lines (s/split-lines manifest-txt) (map) nil)))
+         (if (not (car parsed))
+           (vec "err" "" (cdr parsed))
+           (let ((entries (cdr parsed))
+                 (sha-bin (sh/which "sha256sum")))
+             (if (null sha-bin)
+               (vec "err" "" "sha256sum not found; cannot verify frozen bench corpus")
+               (let ((stamp-txt (if (and (sh/dir-p corpus-dir)
+                                         (sh/file-p stamp-path)
+                                         (not (sh/symlink-p stamp-path)))
+                                  (sh/read-file-or stamp-path nil)
+                                  nil)))
+                 (if (and (not (null stamp-txt)) (equal stamp-txt manifest-txt))
+                   (let ((vr (corpus-verify-dir corpus-dir sha-bin entries)))
+                     (if (car vr)
+                       (vec "ok" corpus-dir "")
+                       (vec "err" "" (cat "bench corpus verification failed in " corpus-dir ": " (cdr vr)))))
+                   (let ((tar-bin (sh/which "tar"))
+                         (gzip-bin (sh/which "gzip")))
+                     (cond
+                       ((null tar-bin)
+                        (progn
+                          (print "[SKIP] bench corpus extraction: tar not found")
+                          (vec "skip" "" "parallel_batch workload (tar not found for bench corpus extraction)")))
+                       ((null gzip-bin)
+                        (progn
+                          (print "[SKIP] bench corpus extraction: gzip not found")
+                          (vec "skip" "" "parallel_batch workload (gzip not found for bench corpus extraction)")))
+                       ((or (not (sh/file-p archive-path)) (sh/symlink-p archive-path))
+                        (vec "err" "" (cat "missing or invalid frozen corpus archive: " archive-path)))
+                       (t
+                        (let ((er (corpus-extract-stage root tar-bin sha-bin archive-path manifest-txt entries corpus-dir)))
+                          (if (car er)
+                            (vec "ok" corpus-dir "")
+                            (vec "err" "" (cdr er)))))))))))))))))
+
+;; Build the ordered workload specification list, omitting parallel_batch when corpus extraction was skipped.
+(def build-workload-specs (root corpus-dir)
+  (let ((w0 (list
+              (vec "parse_audit" (list "parse-audit" (sh/path-join root "src/xa_compiler_all.aln")) 5)
+              (vec "eval_symbolic" (list "eval-symbolic" (sh/path-join root "bench/workload_eval.aln")) 5)))
+        (w-par (if (and (stringp corpus-dir) (fx> (len corpus-dir) 0))
+                 (list (vec "parallel_batch" (list "parallel-batch" corpus-dir "4") 5))
+                 nil))
+        (w-end (list (vec "live_codegen" (list "live-codegen" "20" "50000") 3))))
+    (append w0 (append w-par w-end))))
+
+;; Execute the complete 7-language benchmark inside tmp-dir, write results JSON, and optionally update docs.
+(def run-benchmark-body (root tools base-env tmp-dir) (!io !fs !exec !try)
+  (let* ((paths (make-bench-paths root tmp-dir))
+         (erl-ebin (get paths "erl_ebin"))
+         (mk-ok (sh/mkdir-p erl-ebin))
+         (jit-man (get paths "jit_man"))
+         (wman-ok (if mk-ok
+                    (sh/write-atomic jit-man (cat (sh/path-join root "src/xa_compiler_all.aln") "\n" (get paths "src_alien") "\n") 384)
+                    nil)))
+    (if (not wman-ok)
+      (progn
+        (print-err (cat "ERROR: failed to initialize benchmark scratch directory: " tmp-dir))
+        1)
+      (let* ((ldd-bin (sh/which "ldd"))
+             (gzip-bin (sh/which "gzip"))
+             (_gz-skip (if (null gzip-bin) (print "[SKIP] code_gzip_bytes measurement: gzip not found") nil))
+             (py-label (query-py-label (get tools "python3")))
+             (node-ver (query-node-version (get tools "node")))
+             (node-label (if (fx> (len node-ver) 0) (cat "Node.js " node-ver) "Node.js"))
+             (go-ver (query-go-version (get tools "go")))
+             (erl-label (query-erl-label (get tools "erl")))
+             (skipped (collect-skipped tools gzip-bin))
+             (code-specs (list
+                           (cons "alien" (get paths "src_alien"))
+                           (cons "python" (get paths "src_py"))
+                           (cons "node" (get paths "src_node"))
+                           (cons "erlang" (get paths "src_erl"))
+                           (cons "go" (get paths "src_go"))
+                           (cons "rust" (get paths "src_rs"))
+                           (cons "c" (get paths "src_c"))))
+             (code-map (collect-all-code-stats code-specs gzip-bin tmp-dir (map)))
+             (comp-init0 (if (not (null (get tools "python3")))
+                           (put (map) "python"
+                                (put (put (put (put (map) "med_ms" 0.0) "min_ms" 0.0) "bin_bytes" 0) "ldd" py-label))
+                           (map)))
+             (comp-init (if (not (null (get tools "node")))
+                          (put comp-init0 "node"
+                               (put (put (put (put (put (map) "med_ms" 0.0) "min_ms" 0.0) "bin_bytes" 0) "version" node-ver) "ldd" node-label))
+                          comp-init0)))
+        (progn
+          (print "")
+          (print "--- 1. Cold Compile Times (median of 3) & Binary Sizes ---")
+          (let ((cr (run-compile-specs (build-compile-specs tools paths) base-env ldd-bin erl-label go-ver comp-init)))
+            (if (not (car cr))
+              (progn
+                (print-err (cat "ERROR: " (cdr cr)))
+                1)
+              (let* ((comp-map1 (cdr cr))
+                     (b-jit (get paths "bin_alien_jit"))
+                     (jr (time-cmd (list (get paths "comp") "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" jit-man "--out-elf" b-jit) base-env 1)))
+                (if (not (at jr 0))
+                  (progn
+                    (print-err (cat "ERROR: compile alien_jit_linked failed: " (at jr 4)))
+                    1)
+                  (let* ((med-j (at jr 1))
+                         (mn-j (at jr 2))
+                         (sz-j-raw (sh/file-size b-jit))
+                         (sz-j (if (null sz-j-raw) 0 sz-j-raw))
+                         (jit-entry (put (put (put (put (map)
+                                                        "med_ms" (round-f64-2 med-j))
+                                                   "min_ms" (round-f64-2 mn-j))
+                                              "bin_bytes" sz-j)
+                                         "ldd" (ldd-kind ldd-bin b-jit)))
+                         (comp-map (put comp-map1 "alien_jit_linked" jit-entry)))
+                    (progn
+                      (print (cat "  "
+                                  (s/pad-right "alien_jit" 12 " ")
+                                  ": compile=" (s/pad-left (bench/fmt-f64-1 med-j) 7 " ")
+                                  " ms (compiler+app linked) | bin=" (s/pad-left (s/fmt-commas sz-j) 9 " ")
+                                  " B"))
+                      (print "")
+                      (print "--- 2. Steady-State Workloads (Parity Verified Bit-for-Bit!) ---")
+                      (let* ((crp (ensure-bench-corpus root))
+                             (crp-status (at crp 0))
+                             (corpus-dir (at crp 1))
+                             (crp-msg (at crp 2)))
+                        (if (equal crp-status "err")
+                          (progn
+                            (print-err (cat "ERROR: " crp-msg))
+                            1)
+                          (let* ((skipped2 (if (equal crp-status "skip") (append skipped (list crp-msg)) skipped))
+                                 (wspecs (build-workload-specs root corpus-dir))
+                                 (wr (run-workloads-loop wspecs tools paths base-env (map))))
+                            (if (not (car wr))
+                              (progn
+                                (print-err (cat "ERROR: " (cdr wr)))
+                                1)
+                              (let* ((full (null skipped2))
+                                     (results (put (put (put (map) "compile" comp-map) "code" code-map) "workloads" (cdr wr)))
+                                     (out-json (sh/path-join root (if full "bench/results.json" "bench/results.partial.json")))
+                                     (json-txt (cat (j/encode-pretty results) "\n")))
+                                (if (not (sh/write-atomic out-json json-txt 420))
+                                  (progn
+                                    (print-err (cat "ERROR: failed to write " out-json))
+                                    1)
+                                  (progn
+                                    (if full
+                                      (print (cat "\n[PASS] ALL 4 WORKLOADS BIT-FOR-BIT IDENTICAL ACROSS Alien (-O1/-O2), C (-O0/-O2), RUST (-O0/-O), GO, ERLANG ("
+                                                  erl-label "), " (ascii-upcase node-label) ", AND " (ascii-upcase py-label) "!"))
+                                      (progn
+                                        (print-skipped-lines skipped2)
+                                        (print "[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 7-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched")))
+                                    (print (cat "Saved results -> " out-json))
+                                    (maybe-update-bench-docs root tools base-env full)))))))))))))))))))
+
+;; Print usage text for the 7-language benchmark runner.
+(def print-usage (to-err) !io
+  (let ((txt (cat "Usage: bench/run_bench.aln [-h|--help] [--prepare-corpus]\n"
+                  "\n"
+                  "Run the Alien 7-language head-to-head benchmark (Alien -O1/-O2/JIT, C, Rust, Go, Erlang, Node.js, Python).\n"
+                  "Writes bench/results.json on full runs (or bench/results.partial.json if optional arms are skipped).\n"
+                  "\n"
+                  "Environment variables:\n"
+                  "  UPDATE_BENCH_DOCS  Set to 0 to skip auto-updating charts/docs (default: 1)\n"
+                  "\n"
+                  "Options:\n"
+                  "  --prepare-corpus   Extract and SHA-256 verify build/bench_corpus/ only, then exit\n"
+                  "  -h, --help         Show this help message")))
+    (if to-err (print-err txt) (print txt))))
+
+;; Run dependency preflight, allocate a private temp dir, execute the benchmark, and always clean up.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((argv (sys-argv))
+         (argv0 (if (pairp argv) (car argv) ""))
+         (args (if (pairp argv) (cdr argv) nil))
+         (pr (cli/parse-args args (list (list "prepare-corpus" 'flag nil nil)))))
+    (cond
+      ((not (cli/ok-p pr))
+       (progn
+         (print-err (cat "ERROR: " (cdr pr)))
+         (print-usage t)
+         2))
+      ((get (cdr pr) "help")
+       (progn
+         (print-usage nil)
+         0))
+      ((pairp (get (cdr pr) "_pos"))
+       (progn
+         (print-err (cat "ERROR: unexpected argument: " (car (get (cdr pr) "_pos"))))
+         (print-usage t)
+         2))
+      ((get (cdr pr) "prepare-corpus")
+       (let ((root (locate-repo-root argv0)))
+         (if (null root)
+           (progn
+             (print-err "ERROR: could not locate Alien repository root (missing src/xa_compiler_all.aln)")
+             1)
+           (let ((crp (ensure-bench-corpus root)))
+             (cond
+               ((equal (at crp 0) "ok")
+                (progn
+                  (print (cat "[OK] verified frozen bench corpus: " (at crp 1)))
+                  0))
+               ((equal (at crp 0) "skip") 0)
+               (t
+                (progn
+                  (print-err (cat "ERROR: " (at crp 2)))
+                  1)))))))
+      (t
+       (let ((root (locate-repo-root argv0)))
+         (if (null root)
+           (progn
+             (print-err "ERROR: could not locate Alien repository root (missing src/xa_compiler_all.aln)")
+             1)
+           (let* ((comp (sh/path-join root "build/alien-compiler"))
+                  (aug-path (build-bench-path))
+                  (base-env (if (fx> (len aug-path) 0) (list (cons "PATH" aug-path)) nil)))
+             (progn
+               (print "=== Alien 7-Language Head-to-Head Benchmark ===")
+               (print "--- dependency preflight ---")
+               (let* ((tools0 (preflight-tools-loop (list "python3" "node" "gcc" "rustc" "cargo" "go" "erl" "erlc") aug-path (map)))
+                      (raw-py (get tools0 "python3"))
+                      (real-py (resolve-real-python raw-py))
+                      (tools1 (if (not (null real-py)) (put tools0 "python3" real-py) tools0))
+                      (raw-node (get tools1 "node"))
+                      (real-node (resolve-real-node raw-node))
+                      (tools (if (not (null real-node)) (put tools1 "node" real-node) tools1)))
+                 (progn
+                   (if (and (not (null raw-py)) (not (equal raw-py real-py)))
+                     (print (cat "  python3 (sys.executable): " real-py))
+                     nil)
+                   (if (and (not (null raw-node)) (not (equal raw-node real-node)))
+                     (print (cat "  node (execPath): " real-node))
+                     nil)
+                   (print "--- end preflight ---")
+                   (if (not (and (sh/file-p comp) (sh/exec-p comp)))
+                     (progn
+                       (print-err (cat "ERROR: " comp " is missing. Run make all (or make bootstrap) first."))
+                       1)
+                     (progn
+                       (if (null (get tools "python3"))
+                         (print "[SKIP] Python arm (python): python3 not found")
+                         nil)
+                       (if (null (get tools "node"))
+                         (print "[SKIP] Node.js arm (node): node not found")
+                         nil)
+                       (if (null (get tools "gcc"))
+                         (print "[SKIP] C arms (c_o0, c_o2): gcc not found")
+                         nil)
+                       (if (null (get tools "rustc"))
+                         (print "[SKIP] Rust arms (rust_o0, rust_o): rustc not found")
+                         nil)
+                       (if (null (get tools "go"))
+                         (print "[SKIP] Go arm (go): go not found")
+                         nil)
+                       (if (or (null (get tools "erl")) (null (get tools "erlc")))
+                         (print "[SKIP] Erlang arm (erlang): erl/erlc not found")
+                         nil)
+                       (if (null (get tools "cargo"))
+                         (print "[SKIP] cargo-based checks: cargo not found (not required by this benchmark)")
+                         nil)
+                       (print (cat "Host: " (str (sh/nproc)) " vCPUs"))
+                       (let ((tmp-dir (sh/mktemp-dir "alien_bench_run")))
+                         (if (null tmp-dir)
+                           (progn
+                             (print-err "ERROR: failed to create temporary scratch directory")
+                             1)
+                           (let* ((rc (run-benchmark-body root tools base-env tmp-dir))
+                                  (_clean (sh/rm-rf tmp-dir)))
+                             rc)))))))))))))))

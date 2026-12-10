@@ -1,0 +1,66 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-1 R27 MED-1 reproducer (stock runtime): the listener's first node-listen asks for node id 4294967295 and an
+;; anonymous peer (a process that never called node-listen) connects and sends its (self). That pid decodes as the
+;; unroutable #<pid:4294967295.1>, so a listener allowed to be node 4294967295 delivered the reply to its own actor 1.
+;; The id must be refused with (self) untouched, the node listens as 1 instead, replying to the anonymous pid raises,
+;; nothing reaches the local mailbox, and node-connect 4294967295 is refused too. The anonymous peer is this binary
+;; re-run as `--call r27-anon-peer` (under qemu-aarch64 for an AArch64 build).
+;; Needs ALIEN_NODE_COOKIE (alien-test / build/alien-runner set it; the peer inherits it).
+
+;; Classify an xa-try result as ok, reserved (the reserved node-id error) or err (any other error).
+(def classify (r)
+  (cond
+    ((eq (at r 0) 'ok) 'ok)
+    ((and (stringp (at r 1)) (>= (string-find (at r 1) "are reserved" 0) 0)) 'reserved)
+    (t 'err)))
+
+;; Bind a candidate port as node 1 (the range other network regress cases use), trying the next candidate on failure.
+(def listen-port ((start i64) (attempt i64)) (!net !actors !try)
+  (let* ((port (+ 28910 (mod (+ start attempt) 590)))
+         (res (xa-try (lambda () (node-listen 1 port)))))
+    (cond
+      ((eq (at res 0) 'ok) port)
+      ((< attempt 31) (listen-port start (+ attempt 1)))
+      (t (error (at res 1))))))
+
+;; Anonymous peer entry: connect to the listener without ever calling node-listen and send it this process's pid.
+(def r27-anon-peer ((nid i64) (port i64)) (!io !net !actors)
+  (node-connect nid "127.0.0.1" port)
+  (send (make-pid nid 1) (list 'anon-pid (self)))
+  (recv-timeout 300)
+  0)
+
+;; First existing qemu-aarch64 among the system dirs alien-test probes, else nil (left to PATH via /usr/bin/env).
+(def qemu-path (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (qemu-path (cdr dirs)))))
+
+;; argv prefix re-running this binary: under qemu-aarch64 when it is an AArch64 ELF (e_machine 183), else directly.
+(def self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (qemu-path (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) (list exe))
+      ((null q) (list "/usr/bin/env" "qemu-aarch64" exe))
+      (t (list q exe)))))
+
+;; Ask for node id 4294967295 first (listening as 1 once refused), let an anonymous peer send its pid, reply to it.
+(def main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((s0 (self))
+         (base (mod (sys-time-ns) 590))
+         (lmax (xa-try (lambda () (node-listen 4294967295 (+ 28910 base)))))
+         (s1 (self))
+         (nid (if (eq (at lmax 0) 'ok) 4294967295 1))
+         (port (if (eq (at lmax 0) 'ok) (+ 28910 base) (listen-port base 0)))
+         (argv (append (self-exec-prefix (car (sys-argv)))
+                 (list "--call" "r27-anon-peer" "--args" (cat "(" (str nid) " " (str port) ")"))))
+         (h (proc-spawn argv))
+         (ap (recv-match ((list 'anon-pid q) q) ((:after 20000) nil)))
+         (sr (xa-try (lambda () (send ap 'misrouted-secret))))
+         (mis (recv-match ('misrouted-secret 'misdelivered-to-self) ((:after 500) 'clean)))
+         (rc (proc-wait h))
+         (cmax (classify (xa-try (lambda () (node-connect 4294967295 "127.0.0.1" port))))))
+    (list (classify lmax) (equal s0 s1) (format-sexp ap) (at sr 0) (at sr 1) mis rc cmax)))

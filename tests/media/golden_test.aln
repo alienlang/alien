@@ -1,0 +1,509 @@
+;;; tests/media/golden_test.aln -- Offline golden vectors (design Section 9.5): Alien's PNG and VP8L decoders must
+;;; reproduce the pinned libpng and libwebp decodes recorded in tests/data/media/golden.manifest (dimensions,
+;;; channels, depth, and the SHA-256 of the decoded bytes), and the manifest must cover every PNG color type, bit
+;;; depth, filter, and interlace mode and every VP8L transform with and without a color cache.
+;;; PNG coverage is derived from the files themselves (IHDR fields, and the filter-type byte of every inflated row of
+;;; the non-interlaced files), not from the manifest labels, which must agree with the files; the VP8L transform,
+;;; color-cache, and longest-code labels are re-derived from libwebp's own header decode by the bench oracle job. The
+;;; Huffman-limit vectors (15-bit DEFLATE and VP8L codes, HLIT 286 and HDIST 30) must be present.
+;;; Regenerate the files with bench/media/c/golden_gen.c (never by hand).
+;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/golden_test.aln --run main
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import png :as png)
+(import webp_lossless :as webp)
+(import deflate :as z)
+
+;; The golden vector directory.
+(def- golden-dir () -> str "tests/data/media/")
+
+;; Splits s on byte b into its fields, dropping empty fields (so runs of separators act as one).
+(def- split-on ((s str) (b i64) (pos i64) (acc (list str))) -> (list str)
+  (let ((hit (bytes-find-byte s pos b)))
+    (if (fx< hit 0)
+      (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+      (split-on s b (fx+ hit 1) (if (fx> hit pos) (cons (sub s pos hit) acc) acc)))))
+
+;; True when s starts with prefix p.
+(def- prefix? ((s str) (p str)) -> bool
+  (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
+
+;; Drops the first k elements of xs.
+(def- drop-n ((xs (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+;; Parses an unsigned decimal field, returning -1 for anything else.
+(def- parse-dec ((x str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx= (len x) 0) -1)
+    ((fx>= i (len x)) acc)
+    ((fx> i 12) -1)
+    ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (parse-dec x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))
+    (t -1)))
+
+;; Lowercase hex of the bytes s[i..], prepended by acc (digests are 32 bytes, so plain concatenation is fine).
+(def- hex-loop ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s))
+    acc
+    (hex-loop s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte s i) 4) (fx+ (fxshr (byte s i) 4) 1))
+                               (sub "0123456789abcdef" (fxand (byte s i) 15) (fx+ (fxand (byte s i) 15) 1))))))
+
+;; Lowercase hex of the bytes of s.
+(def- hex-of ((s str)) -> str
+  (hex-loop s 0 ""))
+
+;; Expected oracle facts for one golden file.
+(struct Golden
+  (kind str)
+  (file str)
+  (width i64)
+  (height i64)
+  (channels i64)
+  (depth i64)
+  (digest str)
+  (details (list str)))
+
+;; Parses a decimal manifest field, mapping anything else to -1 so a malformed row fails its comparison.
+(def- field-int ((x str)) -> i64
+  (parse-dec x 0 0))
+
+;; Returns the value of key=value in a details list, or "" when the key is absent.
+(def- detail ((ds (list str)) (key str)) -> str
+  (cond
+    ((null ds) "")
+    ((prefix? (car ds) (cat key "=")) (sub (car ds) (fx+ (len key) 1) (len (car ds))))
+    (t (detail (cdr ds) key))))
+
+;; Collects every non-comment manifest row; a short row becomes a Golden that cannot match.
+(def- parse-rows ((lines (list str)) (acc (list Golden))) -> (list Golden)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (or (fx= (len ln) 0) (prefix? ln "#"))
+        (parse-rows (cdr lines) acc)
+        (let ((f (split-on ln 32 0 nil)))
+          (if (fx< (length f) 7)
+            (parse-rows (cdr lines) (cons (make-golden "bad" ln -1 -1 -1 -1 "" nil) acc))
+            (parse-rows (cdr lines)
+                        (cons (make-golden (nth 0 f) (nth 1 f) (field-int (nth 2 f)) (field-int (nth 3 f))
+                                      (field-int (nth 4 f)) (field-int (nth 5 f)) (nth 6 f)
+                                      (drop-n f 7))
+                              acc))))))))
+
+;; Decodes one golden file with the decoder its kind names.
+(def- decode-golden ((g Golden) (raw str)) -> (res/Result img/Image str)
+  (cond
+    ((equal (golden-kind g) "png") (png/png-decode-image raw))
+    ((equal (golden-kind g) "webp") (webp/webp-lossless-decode raw))
+    (t (res/Err (cat "unknown golden kind " (golden-kind g))))))
+
+;; Returns "" when Alien reproduces the oracle decode, else a one-line reason.
+(def- check-golden ((g Golden)) -> str (!io !fs-ro)
+  (let ((raw (read-file (cat (golden-dir) (golden-file g)))))
+    (match (decode-golden g raw)
+      ((res/Err e) (cat (golden-file g) ": Alien rejected an oracle-accepted file: " e))
+      ((res/Ok im)
+       (let ((digest (hex-of (sha256 (c/u8-string (img/image-bytes im))))))
+         (cond
+           ((not (and (fx= (img/image-width im) (golden-width g)) (fx= (img/image-height im) (golden-height g))))
+            (cat (golden-file g) ": dimensions " (str (img/image-width im)) "x" (str (img/image-height im))))
+           ((not (fx= (img/image-channels im) (golden-channels g)))
+            (cat (golden-file g) ": channels " (str (img/image-channels im))))
+           ((not (fx= (img/image-depth im) (golden-depth g))) (cat (golden-file g) ": depth " (str (img/image-depth im))))
+           ((not (equal (symbol-to-string (img/image-colorspace im)) (expected-cs (golden-channels g))))
+            (cat (golden-file g) ": colorspace " (symbol-to-string (img/image-colorspace im))))
+           ((and (equal (golden-kind g) "png") (fx> (len (header-mismatch g raw)) 0)) (header-mismatch g raw))
+           ((not (equal digest (golden-digest g))) (cat (golden-file g) ": decoded bytes differ, sha256 " digest))
+           (t "")))))))
+
+;; The colorspace Alien reports for an oracle layout with ch channels.
+(def- expected-cs ((ch i64)) -> str
+  (cond ((fx= ch 1) "gray") ((fx= ch 2) "gray-alpha") ((fx= ch 3) "rgb") (t "rgba")))
+
+;; "" when the manifest's ct, bd, and il labels equal the file's IHDR fields, else a reason.
+(def- header-mismatch ((g Golden) (raw str)) -> str
+  (if (fx< (len raw) 29)
+    (cat (golden-file g) ": too short for an IHDR")
+    (let ((ds (golden-details g)))
+      (if (and (equal (detail ds "ct") (str (byte raw 25))) (equal (detail ds "bd") (str (byte raw 24)))
+               (equal (detail ds "il") (str (byte raw 28))))
+        ""
+        (cat (golden-file g) ": manifest labels disagree with the IHDR")))))
+
+;; Big-endian u32 at i.
+(def- be32 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+;; Concatenated IDAT payloads from chunk offset pos.
+(def- idat-bytes ((s str) (pos i64) (acc str)) -> str
+  (if (fx> (fx+ pos 12) (len s))
+    acc
+    (let ((n (be32 s pos)))
+      (idat-bytes s (fx+ pos (fx+ 12 n)) (if (string-eq-at s (fx+ pos 4) "IDAT") (cat acc (sub s (fx+ pos 8) (fx+ pos (fx+ 8 n)))) acc)))))
+
+;; Raw samples per pixel for a PNG color type.
+(def- raw-ch ((ct i64)) -> i64
+  (cond ((or (fx= ct 0) (fx= ct 3)) 1) ((fx= ct 2) 3) ((fx= ct 4) 2) (t 4)))
+
+;; Bitmask of the filter-type bytes of every row of a non-interlaced PNG (bit f set when some row uses filter f), or
+;; -1 when the file is interlaced or does not inflate to whole rows.
+(def- filter-mask ((raw str)) -> i64
+  (if (or (fx< (len raw) 33) (not (fx= (byte raw 28) 0)))
+    -1
+    (let* ((w (be32 raw 16)) (h (be32 raw 20)) (bd (byte raw 24)) (ct (byte raw 25))
+           (row (fx+ 1 (fxshr (fx+ (fx* (fx* w (raw-ch ct)) bd) 7) 3))))
+      (match (z/zlib-decompress-limit (idat-bytes raw 8 "") 16777216)
+        ((res/Ok sc) (if (fx= (len sc) (fx* h row)) (mask-loop sc row 0 0) -1))
+        ((res/Err _) -1)))))
+
+;; Accumulates the filter types of each scanline into a bit mask.
+(def- mask-loop ((sc str) (row i64) (pos i64) (acc i64)) -> i64
+  (if (fx>= pos (len sc))
+    acc
+    (mask-loop sc row (fx+ pos row) (if (fx< (byte sc pos) 5) (fxor acc (fxshl 1 (byte sc pos))) (fxor acc 64)))))
+
+;; ORs the filter masks of every plain PNG; a forced-filter file must use only its labeled filter. Returns the mask,
+;; or -1 with the first offending file name in the second element.
+(def- filters-of ((gs (list Golden)) (acc i64)) -> (pair i64 str) (!fs-ro)
+  (if (null gs)
+    (cons acc "")
+    (let* ((g (car gs)))
+      (if (not (equal (golden-kind g) "png"))
+        (filters-of (cdr gs) acc)
+        (let* ((m (filter-mask (read-file (cat (golden-dir) (golden-file g)))))
+               (forced (field-int (detail (golden-details g) "filter"))))
+          (cond
+            ((and (fx< m 0) (fx>= forced 0)) (cons -1 (golden-file g)))
+            ((fx< m 0) (filters-of (cdr gs) acc))
+            ((and (fx>= forced 0) (not (fx= m (fxshl 1 forced)))) (cons -1 (golden-file g)))
+            (t (filters-of (cdr gs) (fxor acc m)))))))))
+
+;; Checks every row, returning the first failure reason or "".
+(def- check-all ((gs (list Golden))) -> str (!io !fs-ro)
+  (if (null gs)
+    ""
+    (let ((r (check-golden (car gs))))
+      (if (fx> (len r) 0) r (check-all (cdr gs))))))
+
+;; The 15 valid PNG color type and bit depth pairs, each required plain and Adam7.
+(def- png-combos () -> (list str)
+  (list "0/1" "0/2" "0/4" "0/8" "0/16" "2/8" "2/16" "3/1" "3/2" "3/4" "3/8" "4/8" "4/16" "6/8" "6/16"))
+
+;; True when some PNG row has the given color type/bit depth key and interlace flag.
+(def- has-png-combo ((gs (list Golden)) (key str) (il str)) -> bool
+  (cond
+    ((null gs) nil)
+    ((and (equal (golden-kind (car gs)) "png")
+          (equal (cat (detail (golden-details (car gs)) "ct") "/" (detail (golden-details (car gs)) "bd")) key)
+          (equal (detail (golden-details (car gs)) "il") il))
+     t)
+    (t (has-png-combo (cdr gs) key il))))
+
+;; Returns the first missing color type/bit depth/interlace combination, or "".
+(def- missing-combo ((gs (list Golden)) (keys (list str))) -> str
+  (cond
+    ((null keys) "")
+    ((not (has-png-combo gs (car keys) "0")) (cat (car keys) " plain"))
+    ((not (has-png-combo gs (car keys) "1")) (cat (car keys) " adam7"))
+    (t (missing-combo gs (cdr keys)))))
+
+;; True when some PNG row forces the given filter type (0 none .. 4 Paeth).
+(def- has-filter ((gs (list Golden)) (f str)) -> bool
+  (cond
+    ((null gs) nil)
+    ((and (equal (golden-kind (car gs)) "png") (equal (detail (golden-details (car gs)) "filter") f)) t)
+    (t (has-filter (cdr gs) f))))
+
+;; ORs the recorded VP8L transform bitsets separately for files with and without a color cache.
+(def- webp-coverage ((gs (list Golden)) (on i64) (off i64)) -> (list i64)
+  (cond
+    ((null gs) (list on off))
+    ((equal (golden-kind (car gs)) "webp")
+     (let ((cache (field-int (detail (golden-details (car gs)) "cache"))) (tr (field-int (detail (golden-details (car gs)) "transforms"))))
+       (webp-coverage (cdr gs) (if (fx> cache 0) (fxor on tr) on) (if (fx= cache 0) (fxor off tr) off))))
+    (t (webp-coverage (cdr gs) on off))))
+
+;; Counts rows of one kind.
+(def- count-kind ((gs (list Golden)) (kind str) (n i64)) -> i64
+  (cond
+    ((null gs) n)
+    ((equal (golden-kind (car gs)) kind) (count-kind (cdr gs) kind (fx+ n 1)))
+    (t (count-kind (cdr gs) kind n))))
+
+;; Returns a coverage failure reason, or "".
+(def- check-coverage ((gs (list Golden))) -> str (!fs-ro)
+  (let ((combo (missing-combo gs (png-combos)))
+        (wc (webp-coverage gs 0 0))
+        (fm (filters-of gs 0)))
+    (cond
+      ((fx> (len combo) 0) (cat "coverage: no PNG golden for " combo))
+      ((not (and (has-filter gs "0") (has-filter gs "1") (has-filter gs "2") (has-filter gs "3") (has-filter gs "4")))
+       "coverage: a forced PNG filter type is missing")
+      ((fx< (car fm) 0) (cat "coverage: " (cdr fm) " does not use only its forced filter type"))
+      ((not (fx= (car fm) 31)) (cat "coverage: the inflated rows use filter mask " (str (car fm)) ", need all five types"))
+      ((not (and (fx= (nth 0 wc) 15) (fx= (nth 1 wc) 15)))
+       (cat "coverage: VP8L transforms seen with a color cache " (str (nth 0 wc)) " and without " (str (nth 1 wc)) ", need 15 in both"))
+      ((fx> (golden-bytes gs) 1048576) (cat "coverage: the golden set is " (str (golden-bytes gs)) " bytes, over the 1 MiB budget"))
+      (t (huffman-limits gs)))))
+
+;; Bit i (least significant first, RFC 1951 3.1.1) of s from byte offset b.
+(def- bit-at ((s str) (b i64) (i i64)) -> i64
+  (let ((k (fx+ b (fxshr i 3)))) (if (fx>= k (len s)) -1 (fxand (fxshr (byte s k) (fxand i 7)) 1))))
+
+;; k bits from bit i as a number (least significant first); -1 past the end.
+(def- bits ((s str) (b i64) (i i64) (k i64) (j i64) (acc i64)) -> i64
+  (if (fx>= j k) acc (let ((x (bit-at s b (fx+ i j)))) (if (fx< x 0) -1 (bits s b i k (fx+ j 1) (fxor acc (fxshl x j)))))))
+
+;; The code-length code lengths in RFC 1951 order: (symbol length) for the first hclen positions.
+(def- cl-lengths ((s str) (b i64) (i i64) (ord (list i64)) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (or (null ord) (fx<= n 0)) acc (cl-lengths s b (fx+ i 3) (cdr ord) (fx- n 1) (cons (list (car ord) (bits s b i 3 0 0)) acc))))
+
+;; The canonical code of (symbol length) pairs as ((length code symbol) ...), RFC 1951 3.2.2.
+(def- canon ((ls (list (list i64)))) -> (list (list i64))
+  (canon-len ls 1 0 nil))
+
+;; Assigns codes for lengths len..7 (code-length codes are at most 7 bits).
+(def- canon-len ((ls (list (list i64))) (ln i64) (code i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx> ln 7) acc
+    (let ((r (canon-sym ls ln code 0 acc)))
+      (canon-len ls (fx+ ln 1) (fxshl (car r) 1) (cdr r)))))
+
+;; Assigns consecutive codes to the symbols of length ln in symbol order; returns (next-code . acc).
+(def- canon-sym ((ls (list (list i64))) (ln i64) (code i64) (sym i64) (acc (list (list i64)))) -> (pair i64 (list (list i64)))
+  (cond
+    ((fx> sym 18) (cons code acc))
+    ((fx= (sym-len ls sym) ln)
+     (canon-sym ls ln (fx+ code 1) (fx+ sym 1) (cons (list ln code sym) acc)))
+    (t (canon-sym ls ln code (fx+ sym 1) acc))))
+
+;; The length of symbol sym in (symbol length) pairs, 0 when absent.
+(def- sym-len ((ls (list (list i64))) (sym i64)) -> i64
+  (cond ((null ls) 0) ((fx= (nth 0 (car ls)) sym) (nth 1 (car ls))) (t (sym-len (cdr ls) sym))))
+
+;; Decodes one code-length symbol from bit i: (symbol next-bit), or (-1 i) when no code matches.
+(def- read-cl ((s str) (b i64) (i i64) (codes (list (list i64))) (ln i64) (acc i64)) -> (list i64)
+  (if (fx> ln 7) (list -1 i)
+    (let* ((x (bit-at s b (fx+ i (fx- ln 1)))) (c (fxor (fxshl acc 1) x)) (hit (find-code codes ln c)))
+      (cond ((fx< x 0) (list -1 i)) ((fx>= hit 0) (list hit (fx+ i ln))) (t (read-cl s b i codes (fx+ ln 1) c))))))
+
+;; The symbol with code c of length ln, or -1.
+(def- find-code ((codes (list (list i64))) (ln i64) (c i64)) -> i64
+  (cond ((null codes) -1) ((and (fx= (nth 0 (car codes)) ln) (fx= (nth 1 (car codes)) c)) (nth 2 (car codes))) (t (find-code (cdr codes) ln c))))
+
+;; Reads n literal/length and distance code lengths from bit i; returns their maximum, or -1 when malformed.
+(def- max-code-len ((s str) (b i64) (i i64) (codes (list (list i64))) (n i64) (prev i64) (mx i64)) -> i64
+  (if (fx<= n 0)
+    (if (fx= n 0) mx -1)
+    (let* ((r (read-cl s b i codes 1 0)) (sym (nth 0 r)) (j (nth 1 r)))
+      (cond ((fx< sym 0) -1)
+            ((fx< sym 16) (max-code-len s b j codes (fx- n 1) sym (if (fx> sym mx) sym mx)))
+            ((fx= sym 16) (if (fx< prev 0) -1 (max-code-len s b (fx+ j 2) codes (fx- n (fx+ 3 (bits s b j 2 0 0))) prev mx)))
+            ((fx= sym 17) (max-code-len s b (fx+ j 3) codes (fx- n (fx+ 3 (bits s b j 3 0 0))) 0 mx))
+            (t (max-code-len s b (fx+ j 7) codes (fx- n (fx+ 11 (bits s b j 7 0 0))) 0 mx))))))
+
+;; The deflate= label of a PNG re-derived from its first DEFLATE block: "btype<t>,hlit<n>,hdist<n>,maxlen<n>".
+(def- deflate-label ((raw str)) -> str
+  (let* ((z (idat-bytes raw 8 "")) (bt (bits z 2 1 2 0 0)))
+    (if (not (fx= bt 2))
+      (cat "btype" (str bt))
+      (let* ((hlit (fx+ 257 (bits z 2 3 5 0 0))) (hdist (fx+ 1 (bits z 2 8 5 0 0))) (hclen (fx+ 4 (bits z 2 13 4 0 0)))
+             (codes (canon (cl-lengths z 2 17 (list 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15) hclen nil))))
+        (cat "btype2,hlit" (str hlit) ",hdist" (str hdist) ",maxlen" (str (max-code-len z 2 (fx+ 17 (fx* 3 hclen)) codes (fx+ hlit hdist) -1 0)))))))
+
+;; "" when every PNG row's deflate= label equals the label re-derived from its file, else the first mismatch.
+(def- deflate-labels ((gs (list Golden))) -> str (!fs-ro)
+  (cond ((null gs) "")
+        ((and (equal (golden-kind (car gs)) "png") (fx> (len (detail (golden-details (car gs)) "deflate")) 0)
+              (not (equal (deflate-label (read-file (cat (golden-dir) (golden-file (car gs))))) (detail (golden-details (car gs)) "deflate"))))
+         (cat (golden-file (car gs)) ": deflate label " (detail (golden-details (car gs)) "deflate") " differs from the file ("
+              (deflate-label (read-file (cat (golden-dir) (golden-file (car gs))))) ")"))
+        (t (deflate-labels (cdr gs)))))
+
+;; True when some golden row's key label equals x exactly.
+(def- has-label ((gs (list Golden)) (key str) (x str)) -> bool
+  (cond ((null gs) nil) ((equal (detail (golden-details (car gs)) key) x) t) (t (has-label (cdr gs) key x))))
+
+;; True when some PNG row's deflate label has the given HLIT, HDIST, or longest code (field "hlit286" and so on).
+(def- deflate-has ((gs (list Golden)) (field str)) -> bool
+  (cond ((null gs) nil) ((member field (split-commas (detail (golden-details (car gs)) "deflate") 0 0 nil)) t) (t (deflate-has (cdr gs) field))))
+
+;; The comma-separated fields of s.
+(def- split-commas ((s str) (start i64) (i i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+        ((fx= (byte s i) 44) (split-commas s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+        (t (split-commas s start (fx+ i 1) acc))))
+
+;; The size of the whole golden set: every manifest row's file, the manifests, and the libyuv C-path data.
+(def- golden-bytes ((gs (list Golden))) -> i64 (!fs-ro)
+  (fx+ (corpus-bytes gs 0)
+       (fx+ (len (read-file (cat (golden-dir) "golden.manifest")))
+            (fx+ (len (read-file (cat (golden-dir) "yuv_golden.manifest"))) (len (read-file (cat (golden-dir) "nv21_64x48.yuv")))))))
+
+;; The total size of every golden file.
+(def- corpus-bytes ((gs (list Golden)) (n i64)) -> i64 (!fs-ro)
+  (if (null gs) n (corpus-bytes (cdr gs) (fx+ n (len (read-file (cat (golden-dir) (golden-file (car gs)))))))))
+
+;; The coverage-critical files: (file sha256 transforms cache maxlen). Every VP8L vector is bound to the SHA-256 of its
+;; bytes and to the transform, color-cache, and longest-code labels the bench oracle job derived from libwebp's own
+;; header decode of exactly those bytes; the DEFLATE Huffman-limit vectors are bound by bytes ("-" labels: the test
+;; re-derives their deflate= labels). A manifest label edit therefore cannot claim coverage the online check never saw;
+;; regenerating the set updates this table in the same reviewed change.
+(def- bound-files () -> (list (list str))
+  (list (list "vp8l_photo_m0.webp" "9d30055785e0ab2b074574d57c92847e52602be83119ea568cf61225693d3576" "5" "0" "9")
+        (list "vp8l_photo_m4.webp" "cea9f290c2865295bd65e2b4cd205d21009bf83c19046bd8dd99f55069b775c4" "3" "32" "10")
+        (list "vp8l_photo_m6.webp" "d634647dce9e5be89999006943f5070ebc070bc92ddd1a6f6cf4bfc76eeeac71" "7" "128" "10")
+        (list "vp8l_colors2.webp" "75ea144fccc1c3ed881879f6cea70f8803f59f7c2a18cfcd6ed6b4ed09012c3b" "8" "0" "8")
+        (list "vp8l_colors4.webp" "f56a9a11b1e79857e7c891017a014b2a1dec4f54657d74f47db7989bc2da749e" "8" "0" "8")
+        (list "vp8l_colors16.webp" "eb95765983b47224c6d121cda23666e4f7d5653af397ee72678e86153bcff55d" "8" "0" "10")
+        (list "vp8l_colors200.webp" "84bd289d25e113cbd77bbaaaab33919f842d5097d7c3b263636a5bcb8736b7cb" "8" "2" "9")
+        (list "vp8l_alpha_m2.webp" "9b25b4c33838a58b4a3efec0cce3c8a20f790be33b353bf9e8261d9368ec5f01" "3" "512" "11")
+        (list "vp8l_alpha_m6.webp" "790e763deed9815ac62b03623459f5207ff288777fa693f346ec4dce4816e86d" "3" "0" "11")
+        (list "vp8l_tiles_m4.webp" "de6654cf287db2a5be5e6a90fd765bfab7bf97cc4e55f2d50074377a1d02558a" "8" "2" "6")
+        (list "vp8l_tiles_m6.webp" "38c270ff8ba8083ed2ff92678a9a8f97033fd3662b877d2f6ddc69347954fd26" "0" "2" "7")
+        (list "vp8l_1x1.webp" "dc380c784e1e598b052ae5035567e57cac39700254dc2ab80cce60599c759048" "8" "0" "0")
+        (list "vp8l_1x29.webp" "6ea1884a2a87d613f3bdcec598a1c8ac7ecbcb59994affe752687f05cea37979" "3" "0" "6")
+        (list "vp8l_29x1.webp" "fb28ca047fb7af0500ac6da230b180a539659a17531719d48e723fee4c7db27c" "8" "0" "4")
+        (list "vp8l_huff_len15.webp" "f83a1a3ff23a111254867fe528cdbcbd0f19e1cb7da7efbd4a767688e252cdcf" "8" "0" "15")
+        (list "vp8l_cache11_len15.webp" "227eb24a7c1199201011d54b4a1af596c1d91c283c60f816252101c71c4d3078" "0" "2048" "15")
+        (list "png_huff_len15_ct2_bd8.png" "9c9bd2d4cb75144e21940972adb20de0071ffdfed086fb4fbeadee6c878ef3f2" "-" "-" "-")
+        (list "png_huff_alphabets_ct2_bd8.png" "cebd42736fe02cd0e612d782f3b9df64d69a5d5a08535a0aa9645a0641493ef8" "-" "-" "-")))
+
+;; "" when every bound file is listed in the manifest with its bound labels and has its bound digest, and every VP8L
+;; row is bound, else the first problem.
+(def- bound-ok ((gs (list Golden)) (bs (list (list str)))) -> str (!fs-ro)
+  (cond ((null bs) (unbound-webp gs (bound-files)))
+        ((not (listed gs (nth 0 (car bs)))) (cat "coverage: " (nth 0 (car bs)) " is missing from the manifest"))
+        ((not (labels-match gs (car bs))) (cat "coverage: " (nth 0 (car bs)) "'s labels differ from those verified on its bytes"))
+        ((not (equal (hex-of (sha256 (read-file (cat (golden-dir) (nth 0 (car bs)))))) (nth 1 (car bs))))
+         (cat "coverage: " (nth 0 (car bs)) " differs from the bytes its labels were verified on"))
+        (t (bound-ok gs (cdr bs)))))
+
+;; True when the file's manifest labels equal the bound transforms, cache, and maxlen ("-" binds none).
+(def- labels-match ((gs (list Golden)) (b (list str))) -> bool
+  (cond ((null gs) nil)
+        ((equal (golden-file (car gs)) (nth 0 b))
+         (or (equal (nth 2 b) "-")
+             (let ((ds (golden-details (car gs))))
+               (and (equal (detail ds "transforms") (nth 2 b)) (equal (detail ds "cache") (nth 3 b)) (equal (detail ds "maxlen") (nth 4 b))))))
+        (t (labels-match (cdr gs) b))))
+
+;; "" when every webp row is a bound file, else the first unbound one (an unbound vector could carry unverified labels).
+(def- unbound-webp ((gs (list Golden)) (bs (list (list str)))) -> str
+  (cond ((null gs) "")
+        ((and (equal (golden-kind (car gs)) "webp") (not (bound-name bs (golden-file (car gs))))) (cat "coverage: " (golden-file (car gs)) " is not bound"))
+        (t (unbound-webp (cdr gs) bs))))
+
+;; True when some bound entry names file.
+(def- bound-name ((bs (list (list str))) (file str)) -> bool
+  (cond ((null bs) nil) ((equal (nth 0 (car bs)) file) t) (t (bound-name (cdr bs) file))))
+
+;; True when the manifest lists file.
+(def- listed ((gs (list Golden)) (file str)) -> bool
+  (cond ((null gs) nil) ((equal (golden-file (car gs)) file) t) (t (listed (cdr gs) file))))
+
+;; "" when the Huffman tables at their size limits are covered, else a reason.
+(def- huffman-limits ((gs (list Golden))) -> str (!fs-ro)
+  (cond ((fx> (len (bound-ok gs (bound-files))) 0) (bound-ok gs (bound-files)))
+        ((fx> (len (deflate-labels gs)) 0) (cat "coverage: " (deflate-labels gs)))
+        ((not (deflate-has gs "maxlen15")) "coverage: no PNG golden with a 15-bit DEFLATE code")
+        ((not (and (deflate-has gs "hlit286") (deflate-has gs "hdist30"))) "coverage: no PNG golden with HLIT 286 and HDIST 30")
+        ((not (has-label gs "maxlen" "15")) "coverage: no VP8L golden with a 15-bit code")
+        (t "")))
+
+;; The first file the manifest lists more than once, or "".
+(def- repeated ((gs (list Golden))) -> str
+  (cond ((null gs) "") ((listed (cdr gs) (golden-file (car gs))) (golden-file (car gs))) (t (repeated (cdr gs)))))
+
+;; Appends a big-endian 32-bit unsigned integer to sb.
+(def- push-be32! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (fxand (fxshr v 24) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 8) 255))
+    (fxand v 255)))
+
+;; Builds one PNG chunk (len, type, data, crc32).
+(def- mk-chunk ((ctype str) (data str)) -> str
+  (let* ((body (cat ctype data))
+         (crc (crc32-ieee-str 0 body 0 (len body)))
+         ((sb !strbuf) (strbuf-new (fx+ 12 (len data))))
+         ((s1 !strbuf) (push-be32! sb (len data)))
+         ((s2 !strbuf) (strbuf-push-str! s1 body)))
+    (strbuf-to-str (push-be32! s2 crc))))
+
+;; Builds a minimal non-interlaced 8-bit RGBA PNG from raw filtered scanlines.
+(def- mk-rgba-png ((w i64) (h i64) (raw-scans str)) -> str
+  (let* (((ih !strbuf) (strbuf-new 13))
+         ((i1 !strbuf) (push-be32! ih w))
+         ((i2 !strbuf) (push-be32! i1 h))
+         ((i3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! i2 8) 6) 0) 0) 0))
+         (ihdr (mk-chunk "IHDR" (strbuf-to-str i3)))
+         (idat (mk-chunk "IDAT" (z/zlib-compress raw-scans)))
+         (iend (mk-chunk "IEND" ""))
+         (sig (strbuf-to-str
+                (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                    (strbuf-new 8) 137) 80) 78) 71) 13) 10) 26) 10))))
+    (cat sig ihdr idat iend)))
+
+;; Appends 4 bytes (one RGBA pixel) to sb.
+(def- push-px4! ((sb !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb a) b) c) d))
+
+;; Verifies W6-D PNG Filter 2 (Up) direct-path y==0 and Filter 2 -> Filter 1/3/4 prev-row resync.
+(def- check-png-up-resync () -> str
+  ;; 2x5 RGBA (rb=8, bpp=4):
+  ;; Row 0 (ft=2, y==0): raw=[10,20,30,255, 40,50,60,255] -> decoded=[10,20,30,255, 40,50,60,255]
+  ;; Row 1 (ft=2, Up):   raw=[5,5,5,0, 1,2,3,0]           -> decoded=[15,25,35,255, 41,52,63,255]
+  ;; Row 2 (ft=1, Sub):  raw=[100,10,20,255, 10,20,30,0]  -> decoded=[100,10,20,255, 110,30,50,255]
+  ;; Row 3 (ft=2, Up):   raw=[20,30,40,0, 5,6,7,0]        -> decoded=[120,40,60,255, 115,36,57,255]
+  ;; Row 4 (ft=3, Avg):  raw=[10,20,30,128, 10,20,30,0]
+  ;;   x=0..3: a=0, b=[120,40,60,255] -> floor(b/2)=[60,20,30,127] -> [70,40,60,255]
+  ;;   x=4..7: a=[70,40,60,255], b=[115,36,57,255] -> floor((a+b)/2)=[92,38,58,255] -> [102,58,88,255]
+  ;; Row 5 (ft=2, Up):   raw=[1,1,1,0, 2,2,2,0]           -> decoded=[71,41,61,255, 104,60,90,255]
+  ;; Row 6 (ft=4, Paeth):raw=[0,0,0,0, 0,0,0,0]
+  ;;   x=0..3: a=0, b=[71,41,61,255], c=0 -> paeth=b -> [71,41,61,255]
+  ;;   x=4..7: a=[71,41,61,255], b=[104,60,90,255], c=[71,41,61,255] -> p=b -> [104,60,90,255]
+  (let* (((s0 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! (strbuf-new 63) 2) 10 20 30 255) 40 50 60 255))
+         ((s1 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s0 2) 5 5 5 0) 1 2 3 0))
+         ((s2 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s1 1) 100 10 20 255) 10 20 30 0))
+         ((s3 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s2 2) 20 30 40 0) 5 6 7 0))
+         ((s4 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s3 3) 10 20 30 128) 10 20 30 0))
+         ((s5 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s4 2) 1 1 1 0) 2 2 2 0))
+         ((s6 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s5 4) 0 0 0 0) 0 0 0 0))
+         (png-bytes (mk-rgba-png 2 7 (strbuf-to-str s6))))
+    (match (png/png-decode png-bytes)
+      ((res/Err e) (cat "png-up-resync decode err: " e))
+      ((res/Ok dec)
+       (let* ((im (png/pngdecoded-image dec))
+              (p (img/image-bytes im)))
+         (if (and (fx= (img/image-width im) 2) (fx= (img/image-height im) 7)
+                  (fx= (u8-vec-ref p 0) 10) (fx= (u8-vec-ref p 4) 40)
+                  (fx= (u8-vec-ref p 8) 15) (fx= (u8-vec-ref p 12) 41)
+                  (fx= (u8-vec-ref p 16) 100) (fx= (u8-vec-ref p 20) 110)
+                  (fx= (u8-vec-ref p 24) 120) (fx= (u8-vec-ref p 28) 115)
+                  (fx= (u8-vec-ref p 32) 70) (fx= (u8-vec-ref p 33) 40) (fx= (u8-vec-ref p 34) 60) (fx= (u8-vec-ref p 35) 255)
+                  (fx= (u8-vec-ref p 36) 102) (fx= (u8-vec-ref p 37) 58) (fx= (u8-vec-ref p 38) 88) (fx= (u8-vec-ref p 39) 255)
+                  (fx= (u8-vec-ref p 40) 71) (fx= (u8-vec-ref p 44) 104)
+                  (fx= (u8-vec-ref p 48) 71) (fx= (u8-vec-ref p 49) 41) (fx= (u8-vec-ref p 50) 61)
+                  (fx= (u8-vec-ref p 52) 104) (fx= (u8-vec-ref p 53) 60) (fx= (u8-vec-ref p 54) 90))
+           ""
+           "png-up-resync pixel mismatch"))))))
+
+;; Checks every golden vector against its manifest row.
+(def main () -> str (!io !fs-ro)
+  (let* ((gs (parse-rows (split-on (read-file (cat (golden-dir) "golden.manifest")) 10 0 nil) nil))
+         (cov (check-coverage gs))
+         (bad (check-all gs))
+         (up-err (check-png-up-resync)))
+    (cond
+      ((fx< (length gs) 60) (cat "FAIL: golden manifest has only " (str (length gs)) " rows"))
+      ((fx> (len (repeated gs)) 0) (cat "FAIL: golden manifest lists " (repeated gs) " twice"))
+      ((fx> (len cov) 0) (cat "FAIL: " cov))
+      ((fx> (len bad) 0) (cat "FAIL: " bad))
+      ((fx> (len up-err) 0) (cat "FAIL: " up-err))
+      (t (cat "MEDIA_GOLDEN_OK png=" (str (count-kind gs "png" 0)) " webp=" (str (count-kind gs "webp" 0)))))))

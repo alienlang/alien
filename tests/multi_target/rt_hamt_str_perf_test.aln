@@ -1,0 +1,311 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/rt_hamt_str_perf_test.aln
+;;; Multi-target soundness and parity torture suite for the HAMT map, FBIP !map, string/SIMD
+;;; scanner, !strbuf, packed vector, and persistent pvec runtime paths:
+;;; - HAMT persistent & FBIP !map across string lengths 0..128 (NULs, single-bit diffs), symbols,
+;;;   fixnums, nil/t, floats (-0.0/+0.0), BigInts, compound keys, 600+ keys (depth-0/1/2+, full
+;;;   32-way nodes, deletes, map-merge, deterministic map-keys/equal/hash, shared alias safety).
+;;; - GC64K old->young write-barrier stress on promoted maps, !maps, !strbufs, and packed vectors.
+;;; - Sandbox mode 2 immutability check via xa-jit-sandbox on !map, !strbuf, and packed vectors.
+;;; - String equal, string-eq-at (0..64 KiB, unaligned offsets, NUL bytes, boundary diffs),
+;;;   bytes-scan-atom across all 256 byte values and offsets 0..64, and !strbuf freeze paths.
+;;; - Packed vectors (i64/f64/f32/i32/u8 persistent + FBIP, negative indices, i32/u8 bounds) and
+;;;   persistent pvec across 0..100,000 elements.
+;;; - Exact parity: x86-64 (-O1 == -O2 --verify-ir == GC64K) == AArch64 (qemu-aarch64, default &
+;;;   GC64K) == Wasm32 (wasm32-wasi via node) == alien-eval, plus Darwin/Win64 object compiles.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Extracts the first trimmed output line from command stdout.
+(def- first-line ((out str)) -> str
+  (let* ((t0 (s/trim out))
+         (nl (string-find t0 "\n" 0)))
+    (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Core portable test program Part 1: string/SIMD equality, bytes-scan-atom 0..255, and !strbuf.
+(def- src-core-part1 () -> str
+  (cat "(def- fill-bytes-str ((s0 !strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+       "  (if (fx>= i n)\n"
+       "    (strbuf-to-str s0)\n"
+       "    (let ((c (fx+ 65 (fxmod (fx+ i seed) 23))))\n"
+       "      (fill-bytes-str (strbuf-push-byte! s0 (if (fx= (fxmod i 17) 7) 0 c)) (fx+ i 1) n seed))))\n"
+       "(def- mk-bytes-str ((n i64) (seed i64)) -> str\n"
+       "  (fill-bytes-str (strbuf-new (if (fx> n 16) n 16)) 0 n seed))\n"
+       "(def- check-str-len ((n i64)) -> i64\n"
+       "  (let* ((a (mk-bytes-str n 3))\n"
+       "         (b (mk-bytes-str n 3))\n"
+       "         (ok0 (if (and (equal a b) (string-eq-at a 0 b) (fx= (get (put (map) a 1) b) 1)) 1 0)))\n"
+       "    (if (fx= n 0)\n"
+       "      ok0\n"
+       "      (let* ((p0 (cat \"X\" (sub a 1 n)))\n"
+       "             (pm (cat (sub a 0 (fx/ n 2)) \"Z\" (sub a (fx+ (fx/ n 2) 1) n)))\n"
+       "             (pe (cat (sub a 0 (fx- n 1)) \"Y\"))\n"
+       "             (pad (cat \"0123456789abc\" a \"xyz\"))\n"
+       "             (ok1 (if (and (not (equal a p0)) (not (equal a pm)) (not (equal a pe))) 1 0))\n"
+       "             (ok2 (if (and (string-eq-at pad 13 b) (not (string-eq-at pad 13 pe))) 1 0)))\n"
+       "        (fx+ ok0 (fx+ ok1 ok2))))))\n"
+       "(def- check-lens-loop ((xs (list i64)) (tot i64)) -> i64\n"
+       "  (if (null xs) tot (check-lens-loop (cdr xs) (fx+ tot (check-str-len (car xs))))))\n"
+       "(def- test-strings () -> i64\n"
+       "  (let* ((lens '(0 1 2 3 4 5 7 8 9 15 16 17 24 31 32 33 47 48 63 64 65 127 128 1024))\n"
+       "         (s0 (check-lens-loop lens 0))\n"
+       "         (sb1 (strbuf-push-str! (strbuf-push-str! (strbuf-new 64) \"hello\") \"-world\"))\n"
+       "         (live (cons 1 2))\n"
+       "         (frz1 (strbuf-to-str sb1))\n"
+       "         (sb2 (strbuf-push-str! (strbuf-new 8) \"\"))\n"
+       "         (frz2 (strbuf-to-str sb2))\n"
+       "         (ok-sb (if (and (equal frz1 \"hello-world\") (equal frz2 \"\") (fx= (car live) 1)) 1 0)))\n"
+       "    (fx+ s0 ok-sb)))\n"
+       "(def- is-atom-delim ((b i64)) -> bool\n"
+       "  (or (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 34) (fx= b 39)\n"
+       "      (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))\n"
+       "(def- scan-atom-loop ((base str) (b i64) (ok i64)) -> i64\n"
+       "  (if (fx>= b 256)\n"
+       "    ok\n"
+       "    (let* ((pos (fx+ 40 (fxmod (fx* b 7) 69)))\n"
+       "           (s0 (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 128) (sub base 0 pos)) b) (sub base pos 111))))\n"
+       "           (got (bytes-scan-atom s0 0))\n"
+       "           (want (if (is-atom-delim b) pos 112)))\n"
+       "      (scan-atom-loop base (fx+ b 1) (if (fx= got want) (fx+ ok 1) ok)))))\n"
+       "(def- check-cand-before-delim ((base str) (pos i64) (delim i64)) -> i64\n"
+       "  (let* ((sb (strbuf-push-str! (strbuf-new 128) (sub base 0 (fx- pos 2))))\n"
+       "         (sb1 (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 5) 200) delim))\n"
+       "         (s0 (strbuf-to-str (strbuf-push-str! sb1 (sub base (fx+ pos 1) 112)))))\n"
+       "    (if (fx= (bytes-scan-atom s0 0) pos) 1 0)))\n"
+       "(def- test-scan-atom () -> i64\n"
+       "  (let* ((base (cat \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+       "                    \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"))\n"
+       "         (n256 (scan-atom-loop base 0 0))\n"
+       "         (c1 (check-cand-before-delim base 46 40))\n"
+       "         (c2 (check-cand-before-delim base 90 59))\n"
+       "         (c3 (check-cand-before-delim base 107 96)))\n"
+       "    (fx+ n256 (fx+ c1 (fx+ c2 c3)))))\n"))
+
+;; Core portable test program Part 2: HAMT persistent + FBIP !map, alias safety, merge, del, GC64K.
+(def- src-core-part2 () -> str
+  (cat "(def- churn-alloc ((n i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= n 0) acc (churn-alloc (fx- n 1) (cons (cons n (cat \"k\" (str n))) acc))))\n"
+       "(def- key-for ((i i64)) -> str\n"
+       "  (let ((m (fxmod i 6)))\n"
+       "    (cond\n"
+       "      ((fx= m 0) (str i))\n"
+       "      ((fx= m 1) (cat \"s\" (str i)))\n"
+       "      ((fx= m 2) (cat \"key_med_\" (str i)))\n"
+       "      ((fx= m 3) (cat \"sixteen_byte_k_\" (str i)))\n"
+       "      ((fx= m 4) (cat \"twenty_five_byte_str_key_\" (str i)))\n"
+       "      (t (cat \"long_hamt_key_beyond_thirty_two_bytes_0123456789_\" (str i))))))\n"
+       "(def- build-pers ((n i64) (m (map any any))) -> (map any any)\n"
+       "  (if (fx<= n 0) m (build-pers (fx- n 1) (put m (key-for n) (fx* n 3)))))\n"
+       "(def- build-fbip ((n i64) (m !map)) -> !map\n"
+       "  (if (fx<= n 0) m (build-fbip (fx- n 1) (put m (key-for n) (fx* n 3)))))\n"
+       "(def- update-fbip ((n i64) (m !map)) -> !map\n"
+       "  (if (fx<= n 0) m (update-fbip (fx- n 1) (put m (key-for n) (fx* n 3)))))\n"
+       "(def- build-sym-fbip ((n i64) (m !map)) -> !map\n"
+       "  (if (fx<= n 0) m (build-sym-fbip (fx- n 1) (put m (sym (cat \"sy\" (str n))) n))))\n"
+       "(def- check-keys ((n i64) (m (map any any)) (ok i64)) -> i64\n"
+       "  (if (fx<= n 0)\n"
+       "    ok\n"
+       "    (let* ((k (key-for n))\n"
+       "           (v (get m k))\n"
+       "           (h (has m k)))\n"
+       "      (check-keys (fx- n 1) m (if (and h (fx= v (fx* n 3))) (fx+ ok 1) ok)))))\n"
+       "(def- test-hamt () -> i64\n"
+       "  (let* ((mp (build-pers 620 (map)))\n"
+       "         ((mf0 !map) (build-fbip 620 (map)))\n"
+       "         ((mf1 !map) (update-fbip 100 mf0))\n"
+       "         (mf mf1)\n"
+       "         (eq-pf (if (and (equal mp mf) (fx= (get (put (map) mp 1) mf) 1) (equal (map-keys mp) (map-keys mf))) 1 0))\n"
+       "         ((ms0 !map) (build-sym-fbip 200 (map)))\n"
+       "         (ms1 ms0)\n"
+       "         (ms2 (put ms1 'sy50 9999))\n"
+       "         (ok-alias (if (and (fx= (get ms1 'sy50) 50) (fx= (get ms2 'sy50) 9999)) 1 0))\n"
+       "         ((mu0 !map) (put (put (map) (mk-bytes-str 12 5) 11) (mk-bytes-str 12 9) 22))\n"
+       "         ((mu1 !map) (put mu0 (mk-bytes-str 12 5) 33))\n"
+       "         (ok-d0s (if (and (fx= (get mu1 (mk-bytes-str 12 5)) 33) (fx= (map-len mu1) 2)) 1 0))\n"
+       "         (c0 (churn-alloc 4000 nil))\n"
+       "         ((m-old-fb !map) (build-fbip 60 (map)))\n"
+       "         (c0b (churn-alloc 4000 nil))\n"
+       "         ((m-old-fb2 !map) (put (put m-old-fb \"after_gc_fb\" 999) (key-for 10) 30))\n"
+       "         (m-old-u (put mf \"k_fresh_after_gc\" (cat \"val_\" (str (len c0)))))\n"
+       "         (m-old-upd (put m-old-u (key-for 77) 77777))\n"
+       "         (c1 (churn-alloc 4000 nil))\n"
+       "         (ok-gc (if (and (equal (get m-old-upd \"k_fresh_after_gc\") \"val_4000\")\n"
+       "                         (fx= (get m-old-upd (key-for 77)) 77777)\n"
+       "                         (fx= (get mf (key-for 77)) 231)\n"
+       "                         (fx= (get m-old-fb2 \"after_gc_fb\") 999)\n"
+       "                         (fx= (get m-old-fb2 (key-for 10)) 30)\n"
+       "                         (fx= (len c0b) 4000)\n"
+       "                         (fx= (len c1) 4000)) 1 0))\n"
+       "         (m-del (del (del m-old-upd (key-for 1)) (key-for 620)))\n"
+       "         (ok-del (if (and (not (has m-del (key-for 1))) (not (has m-del (key-for 620)))\n"
+       "                          (fx= (map-len m-del) 619)) 1 0))\n"
+       "         (mm1 (put (put (put (map) \"a\" 1) \"b\" 2) 42 'x))\n"
+       "         (mm2 (put (put (put (map) \"b\" 20) \"c\" 3) nil 'z))\n"
+       "         (mm (map-merge mm1 mm2))\n"
+       "         (mf-mrg (map-merge mf (put (put (map) (key-for 1) 99999) \"extra_mrg\" 88)))\n"
+       "         (ok-mrg (if (and (fx= (get mm1 \"b\") 2) (fx= (get mm \"a\") 1) (fx= (get mm \"b\") 20)\n"
+       "                          (fx= (get mm \"c\") 3) (equal (get mm 42) 'x) (equal (get mm nil) 'z)\n"
+       "                          (fx= (map-len mm) 5)\n"
+       "                          (fx= (get mf (key-for 1)) 3) (fx= (get mf-mrg (key-for 1)) 99999)\n"
+       "                          (fx= (get mf-mrg \"extra_mrg\") 88) (fx= (map-len mf-mrg) 621)) 1 0))\n"
+       "         (bi-p (+ 1000000000000000000000000000000 0))\n"
+       "         (bi-n (- 0 bi-p))\n"
+       "         (me (put (put (put (put (put (put (map) -0.0 'negz) 0.0 'posz) '(1 2) 'pair) #(3 4) 'vec) bi-p 'bigp) bi-n 'bign))\n"
+       "         (ok-edge (if (and (equal (get me 0.0) 'posz) (equal (get me '(1 2)) 'pair)\n"
+       "                           (equal (get me #(3 4)) 'vec)\n"
+       "                           (equal (get me (+ 999999999999999999999999999999 1)) 'bigp)\n"
+       "                           (equal (get me (- 0 (+ 999999999999999999999999999999 1))) 'bign)) 1 0))\n"
+       "         (ok-k (check-keys 620 mf 0)))\n"
+       "    (fx+ ok-k (fx+ eq-pf (fx+ ok-alias (fx+ ok-d0s (fx+ ok-gc (fx+ ok-del (fx+ ok-mrg ok-edge)))))))))\n"))
+
+;; Core portable test program Part 3: packed vectors (i64/f64/f32/i32/u8) + persistent pvec + main.
+(def- src-core-part3 () -> str
+  (cat "(def- fill-pvec ((n i64) (i i64) (pv (pvec i64))) -> (pvec i64)\n"
+       "  (if (fx>= i n) pv (fill-pvec n (fx+ i 1) (pvec-push pv i))))\n"
+       "(def- sum-pvec ((pv (pvec i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (sum-pvec pv (fx+ i 1) n (fx+ acc (pvec-ref pv i)))))\n"
+       "(def- test-vecs () -> i64\n"
+       "  (let* ((vi0 (i64-vec-make 16 1))\n"
+       "         (vi1 (i64-vec-set (i64-vec-set vi0 0 10) -1 20))\n"
+       "         (vf0 (f64-vec-make 16 1.5))\n"
+       "         (vf1 (f64-vec-set (f64-vec-set vf0 0 2.5) -1 3.5))\n"
+       "         (v32f0 (f32-vec-make 16 1.0))\n"
+       "         (v32f1 (f32-vec-set (f32-vec-set v32f0 0 4.5) -1 5.5))\n"
+       "         (vi32 (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 0 -2147483648) -1 2147483647))\n"
+       "         (vu8 (u8-vec-set (u8-vec-set (u8-vec-make 16 7) 0 0) -1 255))\n"
+       "         ((vu8f !u8-vec) (u8-vec-make 32 9))\n"
+       "         ((vi64f !i64-vec) (i64-vec-make 32 5))\n"
+       "         (gc-v (churn-alloc 4000 nil))\n"
+       "         ((vu8f2 !u8-vec) (u8-vec-set (u8-vec-set vu8f 0 42) -1 99))\n"
+       "         ((vi64f2 !i64-vec) (i64-vec-set (i64-vec-set vi64f 0 777) -1 -888))\n"
+       "         (ok-p (if (and (fx= (i64-vec-ref vi0 0) 1) (fx= (i64-vec-ref vi1 0) 10) (fx= (i64-vec-ref vi1 15) 20)\n"
+       "                        (f64= (f64-vec-ref vf1 0) 2.5) (f64= (f64-vec-ref vf1 15) 3.5)\n"
+       "                        (f64= (f32-vec-ref v32f1 0) 4.5) (f64= (f32-vec-ref v32f1 15) 5.5)\n"
+       "                        (fx= (i32-vec-ref vi32 0) -2147483648) (fx= (i32-vec-ref vi32 15) 2147483647)\n"
+       "                        (fx= (u8-vec-ref vu8 0) 0) (fx= (u8-vec-ref vu8 15) 255)\n"
+       "                        (fx= (u8-vec-ref vu8f2 0) 42) (fx= (u8-vec-ref vu8f2 31) 99)\n"
+       "                        (fx= (i64-vec-ref vi64f2 0) 777) (fx= (i64-vec-ref vi64f2 31) -888)\n"
+       "                        (fx= (len gc-v) 4000)) 1 0))\n"
+       "         (pv (fill-pvec 5000 0 (pvec-empty)))\n"
+       "         (pv2 (pvec-set (pvec-set pv 0 99) 4999 101))\n"
+       "         (s1 (sum-pvec pv 0 5000 0))\n"
+       "         (s2 (fx+ (pvec-ref pv2 0) (pvec-ref pv2 4999)))\n"
+       "         (ok-pv (if (and (fx= (pvec-len pv) 5000) (fx= s1 12497500) (fx= s2 200)\n"
+       "                         (fx= (pvec-ref pv 0) 0)) 1 0)))\n"
+       "    (fx+ ok-p ok-pv)))\n"
+       "(def main () -> i64 !io\n"
+       "  (print (list (test-strings) (test-scan-atom) (test-hamt) (test-vecs)))\n"
+       "  0)\n"))
+
+;; Host-only stress program: 64 KiB string equal/strbuf, 100k pvec, i32/u8 overflow traps, and
+;; sandbox mode 2 immutability on !map, !strbuf, and packed vectors.
+(def- src-host-stress () -> str
+  (cat "(def- fill-64k ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-64k (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- fill-pvec ((n i64) (i i64) (pv (pvec i64))) -> (pvec i64)\n"
+       "  (if (fx>= i n) pv (fill-pvec n (fx+ i 1) (pvec-push pv i))))\n"
+       "(def- check-traps () -> i64 !try\n"
+       "  (let* ((vi32 (i32-vec-make 4 0))\n"
+       "         (vu8 (u8-vec-make 4 0))\n"
+       "         (t1 (xa-try (lambda () (i32-vec-set vi32 0 2147483648))))\n"
+       "         (t2 (xa-try (lambda () (i32-vec-set vi32 0 -2147483649))))\n"
+       "         (t3 (xa-try (lambda () (u8-vec-set vu8 0 256))))\n"
+       "         (t4 (xa-try (lambda () (i64-vec-set (i64-vec-make 4 0) -5 1)))))\n"
+       "    (if (and (equal (at t1 0) 'err) (equal (at t2 0) 'err)\n"
+       "             (equal (at t3 0) 'err) (equal (at t4 0) 'err)) 1 0)))\n"
+       "(def main () -> any (!try !jit)\n"
+       "  (let* ((blk \"0123456789abcdefABCDEF0123456789_0123456789abcdefABCDEF012345678\")\n"
+       "         (s1 (fill-64k (strbuf-new 65536) blk 1024))\n"
+       "         (s2 (fill-64k (strbuf-new 65536) blk 1024))\n"
+       "         (s3 (cat (sub s1 0 65535) \"!\"))\n"
+       "         (ok64k (if (and (fx= (len s1) 65536) (equal s1 s2) (not (equal s1 s3))\n"
+       "                         (string-eq-at s1 0 s2) (not (string-eq-at s1 0 s3))) 1 0))\n"
+       "         (pv (fill-pvec 100000 0 (pvec-empty)))\n"
+       "         (ok100k (if (and (fx= (pvec-len pv) 100000) (fx= (pvec-ref pv 0) 0)\n"
+       "                          (fx= (pvec-ref pv 54321) 54321) (fx= (pvec-ref pv 99999) 99999)) 1 0))\n"
+       "         (sb-src '((def- fb ((m !map)) -> !map (put (put m \"a\" 99) \"d\" 4))\n"
+       "                   (def main ()\n"
+       "                     (let* ((m0 (put (put (map) \"a\" 1) \"b\" 2))\n"
+       "                            (m1 (put m0 \"a\" 99))\n"
+       "                            (m2 (map-merge m0 (put (map) \"c\" 3)))\n"
+       "                            ((mf !map) (fb (put (map) \"k\" 7)))\n"
+       "                            (sb (strbuf-push-str! (strbuf-new 32) \"ok\"))\n"
+       "                            (v0 (i32-vec-make 4 1))\n"
+       "                            (v1 (i32-vec-set v0 0 9)))\n"
+       "                       (list (get m0 \"a\") (get m1 \"a\") (get m2 \"c\") (get mf \"d\") (strbuf-to-str sb) (i32-vec-ref v0 0) (i32-vec-ref v1 0))))))\n"
+       "         (sbr (xa-jit-sandbox sb-src \"main\" nil \"none\" 16777216 5000000))\n"
+       "         (ok-sb (if (and (equal (at sbr 0) 'ok) (equal (at sbr 1) '(1 99 3 4 \"ok\" 1 9))) 1 0)))\n"
+       "    (list ok64k ok100k (check-traps) ok-sb)))\n"))
+
+;; Minimal Node WASI runner for wasm32-wasi parity check.
+(def- js-wasi-runner () -> str
+  (cat "const fs=require('fs'),{WASI}=require('wasi');\n"
+       "(async()=>{\n"
+       "  const wasi=new WASI({version:'preview1',args:['t','--call','main'],env:{}});\n"
+       "  const m=await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+       "  const inst=await WebAssembly.instantiate(m,wasi.getImportObject());\n"
+       "  wasi.start(inst);\n"
+       "})().catch(e=>{console.error(e);process.exit(1);});\n"))
+
+;; Entry point verifying x86-64 (-O1/-O2/GC64K/--verify-ir), alien-eval, AArch64, Wasm32, and .o targets.
+(def xa-cli-main () (!io !fs !exec !try)
+  (sh/with-temp-dir "rt-hamt-str-perf"
+    (lambda ((td str)) -> i64
+      (let* ((core-aln (sh/path-join td "core.aln"))
+             (stress-aln (sh/path-join td "stress.aln"))
+             (b-o1 (sh/path-join td "core_o1"))
+             (b-o2 (sh/path-join td "core_o2"))
+             (b-a64 (sh/path-join td "core_a64"))
+             (b-wasi (sh/path-join td "core.wasm"))
+             (b-mac (sh/path-join td "core_darwin.o"))
+             (b-win (sh/path-join td "core_win64.obj"))
+             (js (sh/path-join td "run_wasi.js"))
+             (want "(71 259 627 2)")
+             (qemu (or (sh/find-qemu-aarch64)
+                       (let ((h (sh/getenv "HOME")))
+                         (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                           (cat h "/bin/qemu-aarch64") nil))))
+             (node-bin (sh/which "node")))
+        (write-file core-aln (cat (src-core-part1) (src-core-part2) (src-core-part3)))
+        (write-file stress-aln (src-host-stress))
+        (run-ok (list "./build/alien" "-O1" "--file" core-aln "--out-elf" b-o1) "compile x64 -O1")
+        (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" core-aln "--out-elf" b-o2) "compile x64 -O2 --verify-ir")
+        (let ((r1 (first-line (run-ok (list b-o1 "--call" "main") "run x64 -O1")))
+              (r2 (first-line (run-ok (list b-o2 "--call" "main") "run x64 -O2")))
+              (r3 (first-line (run-ok (list b-o2 "--gc-size" "65536" "--call" "main") "run x64 GC64K")))
+              (re (first-line (run-ok (list "./build/alien-eval" "--eval-file" core-aln "--call" "main") "run alien-eval")))
+              (rs (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" stress-aln "--call" "main") "run stress+sandbox"))))
+          (if (not (and (equal r1 want) (equal r2 want) (equal r3 want) (equal re want)))
+            (error (cat "core parity mismatch: want=" want " O1=" r1 " O2=" r2 " GC64K=" r3 " eval=" re)) t)
+          (if (not (equal rs "(1 1 1 1)"))
+            (error (cat "host stress+sandbox failed: got=" rs)) t)
+          (print (cat "PASS x86-64 (-O1 == -O2 --verify-ir == GC64K == alien-eval = " want ") + 64KB/100k-pvec/traps/sandbox2")))
+        (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" b-a64) "compile a64")
+        (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" b-wasi) "compile wasi")
+        (run-ok (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" core-aln "--out-obj" b-mac) "compile darwin .o")
+        (run-ok (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O2" "--file" core-aln "--out-obj" b-win) "compile win64 .obj")
+        (if (null qemu)
+          (print "[SKIP] rt_hamt_str_perf_test aarch64 run: qemu-aarch64 not found")
+          (let ((ra1 (first-line (run-ok (list qemu b-a64 "--call" "main") "run a64")))
+                (ra2 (first-line (run-ok (list qemu b-a64 "--gc-size" "65536" "--call" "main") "run a64 GC64K"))))
+            (if (not (and (equal ra1 want) (equal ra2 want)))
+              (error (cat "aarch64 parity mismatch: def=" ra1 " GC64K=" ra2)) t)
+            (print "PASS aarch64 (qemu-aarch64): default == GC64K == x86-64")))
+        (write-file js (js-wasi-runner))
+        (if (null node-bin)
+          (print "[SKIP] rt_hamt_str_perf_test wasm32 run: node not found")
+          (let ((rw (first-line (run-ok (list node-bin js b-wasi) "run wasi"))))
+            (if (not (equal rw want))
+              (error (cat "wasm32 parity mismatch: got=" rw " want=" want)) t)
+            (print "PASS wasm32 (Node wasi): wasm32 == x86-64")))
+        (print "PASS cross-target object compiles: aarch64-apple-darwin Mach-O .o + x86-64-pc-windows-msvc COFF .obj")
+        (print "PASS rt_hamt_str_perf_test")
+        0))))

@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Expose a pure operation that can exhaust the structural comparison depth.
+(def- compare (a b) (equal a b))
+;; Provide a distinct trap to check error ordering.
+(def- divide ((k i64)) (fx/ 1 k))
+;; Build separate deeply nested values to force structural comparison.
+(def- deep ((n i64) v)
+  (if (fx= n 0) v (deep (fx- n 1) (cons v nil))))
+;; Preserve the comparison error ahead of a later division error.
+(def- ordered ((n i64) a b (k i64))
+  (let* ((same (equal a b))
+         (div (divide k)))
+    (if (fx= n 0)
+      (list same div)
+      (ordered (fx- n 1) a b k))))
+;; Leave the comparison untouched when the loop exits or the branch is skipped.
+(def- branch ((n i64) a b flag)
+  (cond
+    ((fx= n 0) 7)
+    (flag (compare a b))
+    (t (branch (fx- n 1) a b flag))))
+;; Exercise the regression through the normal executable entry point.
+(def main () !try
+  (let ((a (deep 520 1)) (b (deep 520 1)))
+    (list (branch 0 a b t) (branch 5 a b nil)
+      (fx>= (string-find (at (xa-try (lambda () (ordered 1 a b 0))) 1) "Maximum recursion depth exceeded" 0) 0))))

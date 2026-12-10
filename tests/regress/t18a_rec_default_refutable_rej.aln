@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 Pillar A: A defaulted field takes a binder or _ only.
+(def f (v) (match v ((record (:a :opt (cons x _) nil)) x) (_ 0)))
+(def main () (f (map ':a 1)))

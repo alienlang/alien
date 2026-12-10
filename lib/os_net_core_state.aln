@@ -1,0 +1,1918 @@
+;;; lib/os_net_core_state.aln -- NetBroker core constants, Appendix A.1 structs, validators & boot mint.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_net_url,
+;;; os_net_profiles, and result. Companion helper module to lib/os_net_core.aln.
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.5, 3.2, 4.1, 4.2, 4.6, 4.7, 6.4, 9.2, Appendix A.1.
+
+(module os_net_core_state
+  (export
+    ;; Bounds & limits (Sections 3.1, 4.6, 6.4, 9.2 V14, Appendix A.6)
+    NET-MAX-ID NET-MAX-DERIVE-DEPTH NET-MAX-SLOTS-TOTAL NET-MAX-DOM-SLOTS
+    NET-MAX-DOM-SLOTS-NON-INIT NET-MAX-BOOT-SLOTS-PER-DOM NET-MAX-OPS-PER-DOM
+    NET-MAX-OPS-TOTAL NET-MAX-HANDLES-PER-DOM NET-MAX-CONNS-TOTAL
+    NET-MAX-RESOLVES-PER-DOM NET-MAX-RESOLVES-TOTAL NET-MAX-STAGING-PER-DOM
+    NET-MAX-HEAD-POOL-PER-DOM NET-HEAD-CREDIT-SIZE NET-MAX-BUF-POOL-PER-DOM
+    NET-MAX-BUF-UNITS-PER-HANDLE NET-BUF-UNIT-SIZE NET-MAX-TX-FRAMING-BYTES
+    NET-MAX-RX-FRAMING-BYTES NET-MAX-IDEM-KEYS-PER-DOM NET-MAX-T1-SLOTS NET-MAX-T1-CONNS
+    NET-MAX-CALLER-HDR-BYTES NET-MAX-RESP-HEAD-FIELDS
+    ;; State & enum constants (Sections 3.1, 4.1, 4.2, 4.7, Appendix A.1)
+    NET-QUAR-NORMAL NET-QUAR-PENDING NET-QUAR-LATCHED
+    CONN-STATE-CONNECTING CONN-STATE-READY CONN-STATE-CLOSING
+    RES-STATE-ACTIVE RES-STATE-CLOSING
+    OP-KIND-REQUEST OP-KIND-STREAM OP-KIND-FLOW OP-KIND-ADMIN
+    DEP-NONE DEP-RESOLVER DEP-PEER DEP-OBJECT
+    PUB-CLASS-LOCAL PUB-CLASS-RESOLVER PUB-CLASS-PEER PUB-CLASS-RETAINED-3XX
+    PUB-CLASS-OBJECT PUB-CLASS-OPAQUE-FLOW PUB-CLASS-BROKER-AFTER-CONTACT PUB-CLASS-MERGE-FAIL
+    NET-CAP-KIND-ENDPOINT NET-CAP-KIND-LISTEN NET-CAP-KIND-ADMIN
+    NET-OP-REQUEST NET-OP-FLOW NET-OP-LISTEN NET-OP-ACCEPT NET-OP-ADMIN
+    NET-META-GRANT NET-META-REVOKE NET-FLAG-ONESHOT NET-FLAG-UNTRUSTED
+    ;; Boot Prerequisites Struct (Section 2.5)
+    NetBootPrereqs make-netbootprereqs netbootprereqs-p
+    netbootprereqs-ipc-egress-gate netbootprereqs-ipc-ingress-merge
+    netbootprereqs-ramfs-freeze netbootprereqs-no-cross-dom-aliases
+    netbootprereqs-fs-network-handoffs-disabled netbootprereqs-fs-quarantine-latch-hook
+    netbootprereqs-k18-kernel-interlock netbootprereqs-unqualified-bus-masters
+    net-boot-prereqs-ok net-boot-prereqs-post-interlock
+    ;; Appendix A.1 Core Structs
+    NetCapRecord make-netcaprecord netcaprecord-p
+    netcaprecord-slot-id netcaprecord-cap-kind netcaprecord-parent-slot-id
+    netcaprecord-parent-slot-epoch netcaprecord-depth netcaprecord-boot-id
+    netcaprecord-owner-dom netcaprecord-owner-gen netcaprecord-grantor-dom
+    netcaprecord-net-epoch netcaprecord-slot-epoch netcaprecord-op-mask
+    netcaprecord-sink-mask netcaprecord-zone-mask netcaprecord-scheme-mask
+    netcaprecord-tls-mode netcaprecord-kex-policy netcaprecord-pin-set-id
+    netcaprecord-resolver-id netcaprecord-meta-mask netcaprecord-flags
+    netcaprecord-host-pattern netcaprecord-port-min netcaprecord-port-max
+    netcaprecord-max-conns netcaprecord-max-redirects netcaprecord-max-req-bytes
+    netcaprecord-max-resp-bytes netcaprecord-ingress-cls netcaprecord-ingress-sinks
+    netcaprecord-flow-method netcaprecord-flow-path netcaprecord-lease-exp
+    netcaprecord-active netcaprecord-active-conns netcaprecord-bound
+    netcaprecord-burned-by-conn netcaprecord-burned-by-gen netcaprecord-refs
+    ConnRecord make-connrecord connrecord-p
+    connrecord-conn-id connrecord-conn-gen connrecord-op-id connrecord-mode connrecord-state
+    connrecord-slot-id connrecord-slot-epoch connrecord-oneshot connrecord-boot-id
+    connrecord-owner-dom connrecord-owner-gen connrecord-net-epoch connrecord-ifc-id
+    connrecord-ifc-epoch connrecord-next-hop connrecord-src-addr connrecord-transport-id
+    connrecord-peer-literal connrecord-peer-port connrecord-peer-zone connrecord-sink
+    connrecord-sni connrecord-scheme connrecord-payload-sent connrecord-payload-recv
+    connrecord-framing-sent connrecord-framing-recv connrecord-max-req-bytes
+    connrecord-max-resp-bytes connrecord-ingress-cls connrecord-ingress-sinks
+    connrecord-lease-exp connrecord-anc-slots connrecord-flow-stream-id
+    connrecord-flow-snapshot connrecord-flow-hwm connrecord-flow-fhwm connrecord-flow-sinks
+    connrecord-idem-key connrecord-read-token connrecord-write-token
+    connrecord-refunded connrecord-milestone
+    OpRecord make-oprecord oprecord-p
+    oprecord-op-id oprecord-op-gen oprecord-boot-id oprecord-owner-dom oprecord-owner-gen
+    oprecord-kind oprecord-slot-id oprecord-slot-epoch oprecord-conn-id oprecord-conn-gen
+    oprecord-ifc-id oprecord-ifc-epoch oprecord-cancelled
+    oprecord-head-credit oprecord-buffer-credit oprecord-staged-bytes oprecord-deps
+    oprecord-milestone oprecord-payload-claimed oprecord-payload-delivered
+    oprecord-tls-seed oprecord-nonce oprecord-ing-hwm oprecord-ing-fhwm oprecord-ing-sinks
+    oprecord-obj-hwm oprecord-obj-fhwm oprecord-obj-sinks oprecord-open-result
+    oprecord-terminal-result oprecord-read-ended oprecord-eof-reported oprecord-cleanup-claimed
+    ResolveRecord make-resolverecord resolverecord-p
+    resolverecord-res-id resolverecord-res-gen resolverecord-op-id resolverecord-boot-id
+    resolverecord-owner-dom resolverecord-owner-gen resolverecord-slot-id resolverecord-slot-epoch
+    resolverecord-resolver-id resolverecord-question resolverecord-resolver-literal
+    resolverecord-ifc-id resolverecord-ifc-epoch resolverecord-next-hop
+    resolverecord-doh-transport-id resolverecord-admission-deadline-ms resolverecord-phase
+    resolverecord-phase-deadline-ms resolverecord-attempt resolverecord-attempt-gen
+    resolverecord-attempt-transport-id resolverecord-attempt-query-id
+    resolverecord-attempt-src-port resolverecord-attempt-token resolverecord-attempt-permit
+    resolverecord-doh-seed resolverecord-state resolverecord-released
+    ;; Broker State & Service Structs
+    NetPrincipal make-netprincipal netprincipal-p
+    netprincipal-boot-id netprincipal-dom-id netprincipal-domain-gen netprincipal-live
+    netprincipal-untrusted netprincipal-net-recv-ok netprincipal-has-dma
+    netprincipal-has-shared-alias netprincipal-hwm-cls netprincipal-foreign-hwm
+    netprincipal-sinks-ceil netprincipal-ramfs-frozen netprincipal-freeze-gates-set
+    NetHandleEntry make-nethandleentry nethandleentry-p
+    nethandleentry-handle nethandleentry-handle-gen nethandleentry-op-id
+    nethandleentry-op-gen nethandleentry-boot-id nethandleentry-owner-dom
+    nethandleentry-owner-gen nethandleentry-kind nethandleentry-open-published
+    nethandleentry-terminal-published nethandleentry-head-published nethandleentry-head
+    nethandleentry-rx-chunks nethandleentry-rx-buf-credits nethandleentry-clean-end
+    nethandleentry-is-udp nethandleentry-pub-milestone nethandleentry-pub-status
+    nethandleentry-pub-claimed nethandleentry-pub-delivered nethandleentry-pub-idem-key
+    nethandleentry-pub-quarantined
+    NetInterfaceState make-netinterfacestate make-netinterfacestate-v4 netinterfacestate-p
+    net-ifc-with-epoch-up netinterfacestate-ifc-id netinterfacestate-ifc-epoch netinterfacestate-ifc-up
+    netinterfacestate-addr netinterfacestate-prefix-len netinterfacestate-mtu netinterfacestate-has-v6
+    netinterfacestate-ipv6 netinterfacestate-v6-prefix-len netinterfacestate-link-local-ipv6
+    netinterfacestate-gateway-ipv6
+    ;; v2 broker retirement, receipt, and transport extension constants & structs
+    NET-MAX-RETIRE-RECEIPTS T1-TLS-MAX-REQ-HEAD-BYTES T1-TLS-MAX-REQ-BODY-BYTES
+    RECEIPT-RESERVED RECEIPT-CLOSING RECEIPT-RETIRED RECEIPT-TIMED-OUT
+    CloseRetireReceipt make-closeretirereceipt closeretirereceipt-p
+    closeretirereceipt-boot-id closeretirereceipt-owner-dom closeretirereceipt-owner-gen
+    closeretirereceipt-handle closeretirereceipt-handle-gen closeretirereceipt-status
+    ClosingRetireEntry make-closingretireentry closingretireentry-p
+    closingretireentry-handle closingretireentry-handle-gen closingretireentry-op-id
+    closingretireentry-conn-id closingretireentry-owner-dom closingretireentry-owner-gen
+    closingretireentry-deadline-ms closingretireentry-timed-out closingretireentry-receipt-key
+    TerminalRecord make-terminalrecord terminalrecord-p
+    terminalrecord-op-id terminalrecord-conn-id terminalrecord-tcp-gen terminalrecord-outcome
+    NetBrokerV2Ext make-netbrokerv2ext netbrokerv2ext-p
+    netbrokerv2ext-retire-receipts netbrokerv2ext-dom-receipt-counts netbrokerv2ext-handle-receipts
+    netbrokerv2ext-closing-retire netbrokerv2ext-handle-dispatch-ids netbrokerv2ext-dom-last-dispatch
+    netbrokerv2ext-dispatch-inflight netbrokerv2ext-dispatch-resv netbrokerv2ext-drain-redirect-handles
+    netbrokerv2ext-tcp-slot-bindings netbrokerv2ext-terminal-records netbrokerv2ext-duplex-closing
+    netbrokerv2ext-route-epochs net-broker-v2-ext-empty net-broker-with-v2-ext
+    net-v2-release-handle-receipt net-v2-reclaim-dead-dom
+    net-broker-is-t1-tls-p net-policy-allow-duplex-p net-t1-tls-canonical-head-len
+    NetDeriveSpec make-netderivespec netderivespec-p netderivespec-op-mask netderivespec-sink-mask
+    netderivespec-zone-mask netderivespec-scheme-mask netderivespec-meta-mask netderivespec-flags
+    netderivespec-host-pattern netderivespec-port-min netderivespec-port-max netderivespec-max-conns
+    netderivespec-max-redirects netderivespec-max-req-bytes netderivespec-max-resp-bytes
+    netderivespec-lease-exp
+    NetStagedReq make-netstagedreq netstagedreq-p netstagedreq-boot-id netstagedreq-owner-dom
+    netstagedreq-owner-gen netstagedreq-slot-id netstagedreq-slot-epoch netstagedreq-kind
+    netstagedreq-url netstagedreq-method netstagedreq-headers netstagedreq-body netstagedreq-serialized
+    netstagedreq-redirect-limit netstagedreq-max-req-bytes netstagedreq-max-resp-bytes
+    netstagedreq-max-redirects netstagedreq-scheme-mask netstagedreq-op-mask
+    netstagedreq-staging-bytes netstagedreq-head-credit
+    NetDomCounters make-netdomcounters netdomcounters-p netdomcounters-occupied-slots
+    netdomcounters-live-ops netdomcounters-live-handles netdomcounters-live-resolves
+    netdomcounters-staging-bytes netdomcounters-head-credit-bytes netdomcounters-buf-credit-bytes
+    NetBrokerState make-netbrokerstate make-netbrokerstate-v2 netbrokerstate-p
+    netbrokerstate-boot-id netbrokerstate-net-epoch netbrokerstate-now-ms netbrokerstate-policy
+    netbrokerstate-quar-state netbrokerstate-quar-reason netbrokerstate-fs-quar-latched
+    netbrokerstate-next-slot-id netbrokerstate-next-rec-id netbrokerstate-next-handle-id
+    netbrokerstate-next-gen netbrokerstate-principals netbrokerstate-slots netbrokerstate-ops
+    netbrokerstate-handles netbrokerstate-conns netbrokerstate-resolves netbrokerstate-staged
+    netbrokerstate-ifcs netbrokerstate-dom-counters netbrokerstate-total-slots netbrokerstate-total-ops
+    netbrokerstate-total-conns netbrokerstate-total-resolves netbrokerstate-allow-loopback
+    netbrokerstate-t1-mode netbrokerstate-k18-interlock netbrokerstate-quar-token netbrokerstate-v2-ext
+    NetCaller make-netcaller netcaller-p netcaller-boot-id netcaller-dom-id netcaller-domain-gen
+    NetCallResult make-netcallresult netcallresult-p netcallresult-state netcallresult-outcome
+    netcallresult-head netcallresult-bytes netcallresult-child-slot
+    NetQuarLatchResult make-netquarlatchresult netquarlatchresult-p netquarlatchresult-won
+    netquarlatchresult-already-latched netquarlatchresult-token netquarlatchresult-state
+    NetStageResult make-netstageresult netstageresult-p netstageresult-ok netstageresult-staged
+    netstageresult-outcome
+    NetSnapshotAuth make-netsnapshotauth netsnapshotauth-p netsnapshotauth-slot-id
+    netsnapshotauth-slot-epoch netsnapshotauth-ifc-id netsnapshotauth-ifc-epoch netsnapshotauth-head
+    ;; Outcome & State Helpers
+    net-empty-outcome net-outcome-clean net-outcome-ok net-outcome-pending
+    net-outcome-call-err net-outcome-fixed-merge-fail
+    net-call-res net-call-res-head net-call-res-bytes net-call-res-slot
+    net-dom-gen-key net-dom-counters-zero net-get-dom-counters net-put-dom-counters net-prune-dead-dom-counters
+    net-principal-live-p net-broker-with-now net-broker-with-quar net-broker-with-quar-token
+    net-broker-with-slots net-broker-with-ops-handles
+    net-broker-with-conns-resolves-tot net-broker-with-conns-resolves net-broker-with-principals
+    net-close-all-conns net-close-all-resolves net-close-op-records
+    net-resolver-has-lan-p net-slot-descends-from-p net-slot-has-owner-anc-p
+    net-close-conns-for-slot net-close-resolves-for-slot
+    net-cancel-ops-for-dom net-drop-handles-for-dom net-close-conns-for-dom net-close-resolves-for-dom
+    net-op-has-conn-p net-op-has-resolve-p net-op-has-handle-p
+    net-slot-with-active-epoch net-slot-with-revoked net-slot-with-burn
+    net-slot-with-conns net-slot-with-refs
+    net-conn-with-state net-conn-with-refunded net-conn-with-payload-recv
+    net-conn-with-anc-slots net-resolve-with-state
+    net-op-with-cancelled net-op-with-progress net-op-with-deps-ing net-op-with-deps-obj
+    net-op-with-open-res net-op-with-term-res net-op-with-read-end net-op-with-eof
+    net-op-with-conn net-op-with-ifc
+    net-handle-with-open net-handle-with-term net-handle-with-head net-handle-with-rx
+    net-handle-with-pub net-principal-with-prov net-principal-with-live
+    ;; HTTP / Packed Head Validators (Sections 4.6, 6.4, 8.2)
+    net-http-method-allowed-p net-http-caller-headers-check
+    net-build-staged-head net-resp-head-budget-ok-p
+    net-bump-slot-epoch net-slot-owned-by-p net-slot-usable-for-s0-p net-slot-live-or-burned-p net-lookup-owned-handle net-owner-gen-live-p net-pad8-loop net-conn-room-loop net-ledger-admit-loop net-collect-anc-slots-loop net-ledger-charge-loop net-ledger-refund-chain net-url-err-code net-sanitized-result-for-milestone net-imax net-outcome-ok-p net-append-chunk
+    ;; Boot minting (Sections 2.5, 4.6, 9.2)
+    net-broker-boot)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_url :as url)
+  (import os_net_profiles :as prof)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (Sections 3.1, 4.1, 4.2, 4.6, 4.7, 6.4, 9.2 V14, Appendix A.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest valid ID, epoch, generation, or timestamp (2^52 - 1).
+  (def NET-MAX-ID () -> i64 4503599627370495)
+  ;; Maximum derivation depth (Section 4.6).
+  (def NET-MAX-DERIVE-DEPTH () -> i64 8)
+  ;; Maximum NetCap slots across the entire broker (Section 4.6).
+  (def NET-MAX-SLOTS-TOTAL () -> i64 1024)
+  ;; Maximum occupied NetCap slots per domain generation (Section 4.6).
+  (def NET-MAX-DOM-SLOTS () -> i64 128)
+  ;; Non-init deriver slot ceiling (32 of 128 reserved for init, Section 4.6).
+  (def NET-MAX-DOM-SLOTS-NON-INIT () -> i64 96)
+  ;; Maximum boot NetCap slots per domain including admin caps (V14).
+  (def NET-MAX-BOOT-SLOTS-PER-DOM () -> i64 96)
+  ;; Maximum OpRecords per domain generation (Section 4.6).
+  (def NET-MAX-OPS-PER-DOM () -> i64 256)
+  ;; Maximum OpRecords across the broker (Section 4.6).
+  (def NET-MAX-OPS-TOTAL () -> i64 4096)
+  ;; Maximum visible handles per domain generation (Section 4.6).
+  (def NET-MAX-HANDLES-PER-DOM () -> i64 128)
+  ;; Maximum ConnRecords across the broker (Section 4.6).
+  (def NET-MAX-CONNS-TOTAL () -> i64 4096)
+  ;; Maximum ResolveRecords per domain generation (Section 4.6).
+  (def NET-MAX-RESOLVES-PER-DOM () -> i64 2)
+  ;; Maximum ResolveRecords across the broker (Section 4.6).
+  (def NET-MAX-RESOLVES-TOTAL () -> i64 256)
+  ;; Maximum staged request bytes per domain generation (10 MiB, Section 4.6).
+  (def NET-MAX-STAGING-PER-DOM () -> i64 10485760)
+  ;; Per-domain-generation retained head pool (1 MiB, Section 4.6).
+  (def NET-MAX-HEAD-POOL-PER-DOM () -> i64 1048576)
+  ;; Head credit reserved per open request handle (64 KiB, Section 4.6).
+  (def NET-HEAD-CREDIT-SIZE () -> i64 65536)
+  ;; Per-domain-generation RX/read buffer pool (2 MiB, Section 4.6).
+  (def NET-MAX-BUF-POOL-PER-DOM () -> i64 2097152)
+  ;; Maximum published/in-flight read buffer units per handle (4 units = 256 KiB, Section 4.6).
+  (def NET-MAX-BUF-UNITS-PER-HANDLE () -> i64 4)
+  ;; Unit size for RX buffer credit accounting (64 KiB, Section 4.6).
+  (def NET-BUF-UNIT-SIZE () -> i64 65536)
+  ;; TX framing budget for a request head (32 KiB, Section 4.3 S0).
+  (def NET-MAX-TX-FRAMING-BYTES () -> i64 32768)
+  ;; RX framing budget per HTTP exchange (256 KiB, Section 4.3 S9).
+  (def NET-MAX-RX-FRAMING-BYTES () -> i64 262144)
+  ;; Maximum issued FLOW idempotency keys per domain generation (Section 4.4, 4.6).
+  (def NET-MAX-IDEM-KEYS-PER-DOM () -> i64 64)
+  ;; T1 static slot cap (6 grants + 2 admin caps = 8, V11).
+  (def NET-MAX-T1-SLOTS () -> i64 8)
+  ;; T1 sum of max_conns cap (4, V11).
+  (def NET-MAX-T1-CONNS () -> i64 4)
+  ;; Maximum total caller-supplied header bytes before serialization (8 KiB, Section 6.4).
+  (def NET-MAX-CALLER-HDR-BYTES () -> i64 8192)
+  ;; Maximum header fields in a published NetResponseHead (Sections 6.4, 8.2).
+  (def NET-MAX-RESP-HEAD-FIELDS () -> i64 128)
+
+  ;; Network quarantine state: NORMAL (Section 4.7).
+  (def NET-QUAR-NORMAL () -> i64 0)
+  ;; Network quarantine state: PENDING (CAS won, finalizer pending, Section 4.7).
+  (def NET-QUAR-PENDING () -> i64 1)
+  ;; Network quarantine state: LATCHED (finalized, reboot-only exit, Section 4.7).
+  (def NET-QUAR-LATCHED () -> i64 2)
+
+  ;; ConnRecord state: CONNECTING (Section 4.2).
+  (def CONN-STATE-CONNECTING () -> i64 0)
+  ;; ConnRecord state: READY (Section 4.2).
+  (def CONN-STATE-READY () -> i64 1)
+  ;; ConnRecord state: CLOSING (terminal, Section 4.2).
+  (def CONN-STATE-CLOSING () -> i64 2)
+
+  ;; ResolveRecord state: ACTIVE (Appendix A.1).
+  (def RES-STATE-ACTIVE () -> i64 0)
+  ;; ResolveRecord state: CLOSING (Appendix A.1).
+  (def RES-STATE-CLOSING () -> i64 1)
+
+  ;; OpRecord / handle kind: HTTP/HTTPS request.
+  (def OP-KIND-REQUEST () -> i64 1)
+  ;; OpRecord / handle kind: TCP/UDP stream.
+  (def OP-KIND-STREAM () -> i64 2)
+  ;; OpRecord / handle kind: FLOW export.
+  (def OP-KIND-FLOW () -> i64 3)
+  ;; OpRecord / handle kind: supervisor admin operation.
+  (def OP-KIND-ADMIN () -> i64 4)
+
+  ;; Dependency set bit: empty (LOCAL).
+  (def DEP-NONE () -> i64 0)
+  ;; Dependency set bit: RESOLVER (Section 4.1, Appendix A.1).
+  (def DEP-RESOLVER () -> i64 1)
+  ;; Dependency set bit: PEER (Section 4.1, Appendix A.1).
+  (def DEP-PEER () -> i64 2)
+  ;; Dependency set bit: OBJECT (FLOW, Section 4.1, Appendix A.1).
+  (def DEP-OBJECT () -> i64 4)
+
+  ;; Publication result classes (Section 4.1 class table).
+  (def PUB-CLASS-LOCAL () -> i64 0)
+  ;; Resolver-derived outcome class.
+  (def PUB-CLASS-RESOLVER () -> i64 1)
+  ;; Peer-derived outcome or payload class.
+  (def PUB-CLASS-PEER () -> i64 2)
+  ;; Retained 3xx head snapshot fallback class.
+  (def PUB-CLASS-RETAINED-3XX () -> i64 3)
+  ;; Object-derived FLOW outcome class.
+  (def PUB-CLASS-OBJECT () -> i64 4)
+  ;; Opaque FLOW object refusal class.
+  (def PUB-CLASS-OPAQUE-FLOW () -> i64 5)
+  ;; Broker-generated outcome after contact class.
+  (def PUB-CLASS-BROKER-AFTER-CONTACT () -> i64 6)
+  ;; Merge failure (fixed preallocated result) class.
+  (def PUB-CLASS-MERGE-FAIL () -> i64 7)
+
+  ;; Capability kind: ENDPOINT (Section 3.1).
+  (def NET-CAP-KIND-ENDPOINT () -> i64 0)
+  ;; Capability kind: LISTEN (deferred, Section 3.1).
+  (def NET-CAP-KIND-LISTEN () -> i64 1)
+  ;; Capability kind: ADMIN (Section 3.1).
+  (def NET-CAP-KIND-ADMIN () -> i64 2)
+
+  ;; Operation bit: REQUEST (Section 3.1).
+  (def NET-OP-REQUEST () -> i64 1)
+  ;; Operation bit: FLOW (Section 3.1).
+  (def NET-OP-FLOW () -> i64 2)
+  ;; Operation bit: LISTEN (Section 3.1).
+  (def NET-OP-LISTEN () -> i64 4)
+  ;; Operation bit: ACCEPT (Section 3.1).
+  (def NET-OP-ACCEPT () -> i64 8)
+  ;; Operation bit: ADMIN (Section 3.1).
+  (def NET-OP-ADMIN () -> i64 16)
+
+  ;; Meta right: GRANT (Section 3.1).
+  (def NET-META-GRANT () -> i64 1)
+  ;; Meta right: REVOKE (Section 3.1).
+  (def NET-META-REVOKE () -> i64 2)
+  ;; Capability flag: ONESHOT (Section 3.1).
+  (def NET-FLAG-ONESHOT () -> i64 1)
+  ;; Capability flag: UNTRUSTED (Section 3.1).
+  (def NET-FLAG-UNTRUSTED () -> i64 4)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Appendix A.1 Core Structs, Boot Prerequisites & Broker State
+  ;; ---------------------------------------------------------------------------
+
+  ;; Explicit Section 2.5 companion boot prerequisites; missing any mints zero endpoint grants.
+  (struct NetBootPrereqs
+    (ipc-egress-gate bool)
+    (ipc-ingress-merge bool)
+    (ramfs-freeze bool)
+    (no-cross-dom-aliases bool)
+    (fs-network-handoffs-disabled bool)
+    (fs-quarantine-latch-hook bool)
+    (k18-kernel-interlock bool)
+    (unqualified-bus-masters bool))
+
+  ;; Construct satisfied interim pre-interlock boot prerequisites for normal test boots (Section 2.5).
+  (def net-boot-prereqs-ok () -> NetBootPrereqs
+    (make-netbootprereqs t t t t t t nil nil))
+
+  ;; Construct satisfied post-interlock boot prerequisites where K18 kernel interlock is active (Section 2.5).
+  (def net-boot-prereqs-post-interlock () -> NetBootPrereqs
+    (make-netbootprereqs t t t t t t t nil))
+
+  ;; Kernel-held network capability slot; slot-id is never reused within a boot (Appendix A.1).
+  (struct NetCapRecord
+    (slot-id i64) (cap-kind i64) (parent-slot-id i64) (parent-slot-epoch i64) (depth i64)
+    (boot-id i64) (owner-dom i64) (owner-gen i64) (grantor-dom i64)
+    (net-epoch i64) (slot-epoch i64)
+    (op-mask i64) (sink-mask i64) (zone-mask i64) (scheme-mask i64)
+    (tls-mode i64) (kex-policy i64) (pin-set-id i64) (resolver-id i64)
+    (meta-mask i64) (flags i64) (host-pattern str) (port-min i64) (port-max i64)
+    (max-conns i64) (max-redirects i64) (max-req-bytes i64) (max-resp-bytes i64)
+    (ingress-cls i64) (ingress-sinks i64) (flow-method i64) (flow-path str)
+    (lease-exp i64) (active bool) (active-conns i64) (bound i64)
+    (burned-by-conn i64) (burned-by-gen i64) (refs i64))
+
+  ;; Live connection record bound to its OpRecord and K6 authority tuple (Appendix A.1).
+  (struct ConnRecord
+    (conn-id i64) (conn-gen i64) (op-id i64) (mode i64) (state i64)
+    (slot-id i64) (slot-epoch i64) (oneshot i64)
+    (boot-id i64) (owner-dom i64) (owner-gen i64) (net-epoch i64) (ifc-id i64) (ifc-epoch i64)
+    (next-hop str) (src-addr str) (transport-id i64)
+    (peer-literal str) (peer-port i64) (peer-zone i64) (sink i64) (sni str) (scheme i64)
+    (payload-sent i64) (payload-recv i64) (framing-sent i64) (framing-recv i64)
+    (max-req-bytes i64) (max-resp-bytes i64)
+    (ingress-cls i64) (ingress-sinks i64) (lease-exp i64)
+    (anc-slots (list (pair i64 i64)))
+    (flow-stream-id i64) (flow-snapshot abi/FlowSnapshot) (flow-hwm i64) (flow-fhwm i64) (flow-sinks i64)
+    (idem-key str)
+    (read-token i64) (write-token i64) (refunded bool) (milestone i64))
+
+  ;; Per-handle operation record with bound authority tuple; its barrier is the Section 4.1 fence (Appendix A.1).
+  (struct OpRecord
+    (op-id i64) (op-gen i64) (boot-id i64) (owner-dom i64) (owner-gen i64) (kind i64)
+    (slot-id i64) (slot-epoch i64) (conn-id i64) (conn-gen i64) (ifc-id i64) (ifc-epoch i64)
+    (cancelled bool)
+    (head-credit i64) (buffer-credit i64) (staged-bytes i64) (deps i64)
+    (milestone i64) (payload-claimed i64) (payload-delivered i64)
+    (tls-seed str) (nonce str)
+    (ing-hwm i64) (ing-fhwm i64) (ing-sinks i64) (obj-hwm i64) (obj-fhwm i64) (obj-sinks i64)
+    (open-result abi/NetOutcome) (terminal-result abi/NetOutcome) (read-ended bool) (eof-reported bool)
+    (cleanup-claimed bool))
+
+  ;; In-flight DNS resolution record bound to its OpRecord (Appendix A.1).
+  (struct ResolveRecord
+    (res-id i64) (res-gen i64) (op-id i64) (boot-id i64) (owner-dom i64) (owner-gen i64)
+    (slot-id i64) (slot-epoch i64)
+    (resolver-id i64) (question str) (resolver-literal str) (ifc-id i64) (ifc-epoch i64) (next-hop str)
+    (doh-transport-id i64) (admission-deadline-ms i64) (phase i64) (phase-deadline-ms i64)
+    (attempt i64) (attempt-gen i64) (attempt-transport-id i64) (attempt-query-id i64) (attempt-src-port i64)
+    (attempt-token i64) (attempt-permit bool) (doh-seed str)
+    (state i64) (released bool))
+
+  ;; Live or dead principal entry in the broker principal table (Sections 3.2, 4.1, 4.5, K18).
+  (struct NetPrincipal
+    (boot-id i64) (dom-id i64) (domain-gen i64) (live bool) (untrusted bool) (net-recv-ok bool)
+    (has-dma bool) (has-shared-alias bool) (hwm-cls i64) (foreign-hwm i64) (sinks-ceil i64)
+    (ramfs-frozen bool) (freeze-gates-set bool))
+
+  ;; Visible handle entry bound to (boot_id, owner_dom, owner_gen) with publication-time public snapshot (Section 4.2).
+  (struct NetHandleEntry
+    (handle i64) (handle-gen i64) (op-id i64) (op-gen i64) (boot-id i64) (owner-dom i64) (owner-gen i64)
+    (kind i64) (open-published bool) (terminal-published bool) (head-published bool)
+    (head (? abi/NetResponseHead)) (rx-chunks (list str)) (rx-buf-credits i64)
+    (clean-end bool) (is-udp bool)
+    (pub-milestone i64) (pub-status i64) (pub-claimed i64) (pub-delivered i64)
+    (pub-idem-key str) (pub-quarantined bool))
+
+  ;; Maximum CloseRetireReceipt slots (reserved + active) per domain generation (v2 Section 1.2).
+  (def NET-MAX-RETIRE-RECEIPTS () -> i64 64)
+  ;; T1-TLS maximum canonical wire request head size in bytes before staging (v2 Section 7.2).
+  (def T1-TLS-MAX-REQ-HEAD-BYTES () -> i64 2048)
+  ;; T1-TLS maximum request body size in bytes before staging (v2 Section 7.2).
+  (def T1-TLS-MAX-REQ-BODY-BYTES () -> i64 4096)
+  ;; CloseRetireReceipt status: reserved at V2 admission (unused until NetReqCloseRetire).
+  (def RECEIPT-RESERVED () -> i64 0)
+  ;; CloseRetireReceipt status: active CLOSING-RETIRE awaiting physical retirement sweep.
+  (def RECEIPT-CLOSING () -> i64 1)
+  ;; CloseRetireReceipt status: physical retirement completed; awaits single consumption by net-poll.
+  (def RECEIPT-RETIRED () -> i64 2)
+  ;; CloseRetireReceipt status: caller deadline expired before physical retirement finished.
+  (def RECEIPT-TIMED-OUT () -> i64 3)
+
+  ;; Interface liveness, epoch, and optional IPv6 configuration entry (v1 Section 7.2 + v2 Section 1.2).
+  (struct NetInterfaceStateRec
+    (ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str) (prefix-len i64) (mtu i64)
+    (has-v6 bool) (ipv6 str) (v6-prefix-len i64) (link-local-ipv6 str) (gateway-ipv6 str))
+  ;; Public NetInterfaceState type alias preserving all v1 6-arg callers and accessors.
+  (type NetInterfaceState NetInterfaceStateRec)
+
+  ;; Construct an IPv4-only NetInterfaceState (backwards-compatible v1 6-arg constructor).
+  (def make-netinterfacestate ((ifc-id i64) (ifc-epoch i64) (ifc-up bool)
+                               (addr str) (prefix-len i64) (mtu i64)) -> NetInterfaceState
+    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu nil "" 0 "" ""))
+
+  ;; Construct a dual-stack v4/v6 NetInterfaceState (v2 Section 1.2).
+  (def make-netinterfacestate-v4 ((ifc-id i64) (ifc-epoch i64) (ifc-up bool) (addr str)
+                                  (prefix-len i64) (mtu i64) (has-v6 bool) (ipv6 str)
+                                  (v6-prefix-len i64) (link-local-ipv6 str)
+                                  (gateway-ipv6 str)) -> NetInterfaceState
+    (make-netinterfacestaterec ifc-id ifc-epoch ifc-up addr prefix-len mtu
+                               has-v6 ipv6 v6-prefix-len link-local-ipv6 gateway-ipv6))
+
+  ;; Copy NetInterfaceState updating ifc-epoch and ifc-up while preserving all IPv4/IPv6 fields.
+  (def net-ifc-with-epoch-up ((is NetInterfaceState) (new-ep i64) (up bool)) -> NetInterfaceState
+    (make-netinterfacestaterec
+      (netinterfacestaterec-ifc-id is) new-ep up
+      (netinterfacestaterec-addr is) (netinterfacestaterec-prefix-len is)
+      (netinterfacestaterec-mtu is) (netinterfacestaterec-has-v6 is)
+      (netinterfacestaterec-ipv6 is) (netinterfacestaterec-v6-prefix-len is)
+      (netinterfacestaterec-link-local-ipv6 is) (netinterfacestaterec-gateway-ipv6 is)))
+
+  ;; True iff x is a NetInterfaceState record.
+  (def (netinterfacestate-p a) ((x a)) -> bool (netinterfacestaterec-p x))
+  ;; Return ifc-id of NetInterfaceState.
+  (def netinterfacestate-ifc-id ((x NetInterfaceState)) -> i64 (netinterfacestaterec-ifc-id x))
+  ;; Return ifc-epoch of NetInterfaceState.
+  (def netinterfacestate-ifc-epoch ((x NetInterfaceState)) -> i64 (netinterfacestaterec-ifc-epoch x))
+  ;; Return ifc-up flag of NetInterfaceState.
+  (def netinterfacestate-ifc-up ((x NetInterfaceState)) -> bool (netinterfacestaterec-ifc-up x))
+  ;; Return 4-byte raw IPv4 address of NetInterfaceState.
+  (def netinterfacestate-addr ((x NetInterfaceState)) -> str (netinterfacestaterec-addr x))
+  ;; Return IPv4 prefix length of NetInterfaceState.
+  (def netinterfacestate-prefix-len ((x NetInterfaceState)) -> i64 (netinterfacestaterec-prefix-len x))
+  ;; Return MTU of NetInterfaceState.
+  (def netinterfacestate-mtu ((x NetInterfaceState)) -> i64 (netinterfacestaterec-mtu x))
+  ;; Return has-v6 flag of NetInterfaceState.
+  (def netinterfacestate-has-v6 ((x NetInterfaceState)) -> bool (netinterfacestaterec-has-v6 x))
+  ;; Return 16-byte raw IPv6 address of NetInterfaceState (or "" when has-v6 is nil).
+  (def netinterfacestate-ipv6 ((x NetInterfaceState)) -> str (netinterfacestaterec-ipv6 x))
+  ;; Return IPv6 prefix length of NetInterfaceState (or 0 when has-v6 is nil).
+  (def netinterfacestate-v6-prefix-len ((x NetInterfaceState)) -> i64 (netinterfacestaterec-v6-prefix-len x))
+  ;; Return 16-byte raw link-local IPv6 address of NetInterfaceState.
+  (def netinterfacestate-link-local-ipv6 ((x NetInterfaceState)) -> str (netinterfacestaterec-link-local-ipv6 x))
+  ;; Return 16-byte raw IPv6 gateway address of NetInterfaceState.
+  (def netinterfacestate-gateway-ipv6 ((x NetInterfaceState)) -> str (netinterfacestaterec-gateway-ipv6 x))
+
+  ;; Per-domain bounded retirement receipt retained until consumed once by net-poll (v2 Section 1.2).
+  (struct CloseRetireReceipt
+    (boot-id i64) (owner-dom i64) (owner-gen i64) (handle i64) (handle-gen i64) (status i64))
+
+  ;; Broker-owned CLOSING-RETIRE record reaped by non-blocking net-retire-sweep (v2 Section 1.2).
+  (struct ClosingRetireEntry
+    (handle i64) (handle-gen i64) (op-id i64) (conn-id i64) (owner-dom i64) (owner-gen i64)
+    (deadline-ms i64) (timed-out bool) (receipt-key str))
+
+  ;; Pre-reclamation terminal record bound to (op-id, conn-id, tcp-gen) before slot reuse (v2 Section 1.2).
+  (struct TerminalRecord (op-id i64) (conn-id i64) (tcp-gen i64) (outcome abi/NetOutcome))
+
+  ;; Companion v2 broker state for CloseRetireReceipt, dispatch tracking, TCP bindings, duplex, and route epochs.
+  (struct NetBrokerV2Ext
+    (retire-receipts (map str CloseRetireReceipt))
+    (dom-receipt-counts (map str (pair i64 i64)))
+    (handle-receipts (map i64 str))
+    (closing-retire (map i64 ClosingRetireEntry))
+    (handle-dispatch-ids (map i64 i64))
+    (dom-last-dispatch (map str i64))
+    (dispatch-inflight (map str bool))
+    (dispatch-resv (map str str))
+    (drain-redirect-handles (map i64 bool))
+    (tcp-slot-bindings (map i64 i64))
+    (terminal-records (map i64 TerminalRecord))
+    (duplex-closing (map i64 i64))
+    (route-epochs (map i64 i64)))
+
+  ;; Construct an empty NetBrokerV2Ext companion record.
+  (def net-broker-v2-ext-empty () -> NetBrokerV2Ext
+    (make-netbrokerv2ext (map) (map) (map) (map) (map) (map) (map) (map) (map) (map) (map) (map) (map)))
+
+  ;; Narrowing specification for net-derive (Section 4.6).
+  (struct NetDeriveSpec
+    (op-mask i64) (sink-mask i64) (zone-mask i64) (scheme-mask i64)
+    (meta-mask i64) (flags i64) (host-pattern str) (port-min i64) (port-max i64)
+    (max-conns i64) (max-redirects i64) (max-req-bytes i64) (max-resp-bytes i64)
+    (lease-exp i64))
+
+  ;; Speculatively staged request or open parameters bound to caller principal at S0 (Section 4.3, 4.6).
+  (struct NetStagedReq
+    (boot-id i64) (owner-dom i64) (owner-gen i64)
+    (slot-id i64) (slot-epoch i64) (kind i64) (url url/ParsedUrl) (method str)
+    (headers (list (pair str str))) (body str) (serialized str) (redirect-limit i64)
+    (max-req-bytes i64) (max-resp-bytes i64) (max-redirects i64) (scheme-mask i64)
+    (op-mask i64) (staging-bytes i64) (head-credit i64))
+
+  ;; Per-domain-generation resource counters enforcing Section 4.6 bounds.
+  (struct NetDomCounters
+    (occupied-slots i64) (live-ops i64) (live-handles i64) (live-resolves i64)
+    (staging-bytes i64) (head-credit-bytes i64) (buf-credit-bytes i64))
+
+  ;; Internal immutable NetBroker state carrying v1 fields plus NetBrokerV2Ext.
+  (struct NetBrokerStateRec
+    (boot-id i64) (net-epoch i64) (now-ms i64) (policy prof/NetPolicy)
+    (quar-state i64) (quar-reason str) (fs-quar-latched bool)
+    (next-slot-id i64) (next-rec-id i64) (next-handle-id i64) (next-gen i64)
+    (principals (map i64 NetPrincipal)) (slots (map i64 NetCapRecord))
+    (ops (map i64 OpRecord)) (handles (map i64 NetHandleEntry))
+    (conns (map i64 ConnRecord)) (resolves (map i64 ResolveRecord))
+    (staged (map i64 NetStagedReq)) (ifcs (map i64 NetInterfaceState))
+    (dom-counters (map str NetDomCounters))
+    (total-slots i64) (total-ops i64) (total-conns i64) (total-resolves i64)
+    (allow-loopback i64) (t1-mode bool) (k18-interlock bool) (quar-token i64)
+    (v2-ext NetBrokerV2Ext))
+  ;; Public NetBrokerState type alias preserving all v1 28-arg callers and accessors.
+  (type NetBrokerState NetBrokerStateRec)
+
+  ;; Construct NetBrokerState with empty NetBrokerV2Ext (backwards-compatible v1 28-arg constructor).
+  (def make-netbrokerstate
+      ((boot-id i64) (net-epoch i64) (now-ms i64) (policy prof/NetPolicy)
+       (quar-state i64) (quar-reason str) (fs-quar-latched bool)
+       (next-slot-id i64) (next-rec-id i64) (next-handle-id i64) (next-gen i64)
+       (principals (map i64 NetPrincipal)) (slots (map i64 NetCapRecord))
+       (ops (map i64 OpRecord)) (handles (map i64 NetHandleEntry))
+       (conns (map i64 ConnRecord)) (resolves (map i64 ResolveRecord))
+       (staged (map i64 NetStagedReq)) (ifcs (map i64 NetInterfaceState))
+       (dom-counters (map str NetDomCounters))
+       (total-slots i64) (total-ops i64) (total-conns i64) (total-resolves i64)
+       (allow-loopback i64) (t1-mode bool) (k18-interlock bool) (quar-token i64)) -> NetBrokerState
+    (make-netbrokerstaterec
+      boot-id net-epoch now-ms policy quar-state quar-reason fs-quar-latched
+      next-slot-id next-rec-id next-handle-id next-gen principals slots ops handles
+      conns resolves staged ifcs dom-counters total-slots total-ops total-conns total-resolves
+      allow-loopback t1-mode k18-interlock quar-token (net-broker-v2-ext-empty)))
+
+  ;; Construct NetBrokerState with explicit NetBrokerV2Ext (v2 29-arg constructor).
+  (def make-netbrokerstate-v2
+      ((boot-id i64) (net-epoch i64) (now-ms i64) (policy prof/NetPolicy)
+       (quar-state i64) (quar-reason str) (fs-quar-latched bool)
+       (next-slot-id i64) (next-rec-id i64) (next-handle-id i64) (next-gen i64)
+       (principals (map i64 NetPrincipal)) (slots (map i64 NetCapRecord))
+       (ops (map i64 OpRecord)) (handles (map i64 NetHandleEntry))
+       (conns (map i64 ConnRecord)) (resolves (map i64 ResolveRecord))
+       (staged (map i64 NetStagedReq)) (ifcs (map i64 NetInterfaceState))
+       (dom-counters (map str NetDomCounters))
+       (total-slots i64) (total-ops i64) (total-conns i64) (total-resolves i64)
+       (allow-loopback i64) (t1-mode bool) (k18-interlock bool) (quar-token i64)
+       (v2-ext NetBrokerV2Ext)) -> NetBrokerState
+    (make-netbrokerstaterec
+      boot-id net-epoch now-ms policy quar-state quar-reason fs-quar-latched
+      next-slot-id next-rec-id next-handle-id next-gen principals slots ops handles
+      conns resolves staged ifcs dom-counters total-slots total-ops total-conns total-resolves
+      allow-loopback t1-mode k18-interlock quar-token v2-ext))
+
+  ;; True iff x is a NetBrokerState record.
+  (def (netbrokerstate-p a) ((x a)) -> bool (netbrokerstaterec-p x))
+  ;; Return boot-id of NetBrokerState.
+  (def netbrokerstate-boot-id ((x NetBrokerState)) -> i64 (netbrokerstaterec-boot-id x))
+  ;; Return net-epoch of NetBrokerState.
+  (def netbrokerstate-net-epoch ((x NetBrokerState)) -> i64 (netbrokerstaterec-net-epoch x))
+  ;; Return now-ms of NetBrokerState.
+  (def netbrokerstate-now-ms ((x NetBrokerState)) -> i64 (netbrokerstaterec-now-ms x))
+  ;; Return policy of NetBrokerState.
+  (def netbrokerstate-policy ((x NetBrokerState)) -> prof/NetPolicy (netbrokerstaterec-policy x))
+  ;; Return quar-state of NetBrokerState.
+  (def netbrokerstate-quar-state ((x NetBrokerState)) -> i64 (netbrokerstaterec-quar-state x))
+  ;; Return quar-reason of NetBrokerState.
+  (def netbrokerstate-quar-reason ((x NetBrokerState)) -> str (netbrokerstaterec-quar-reason x))
+  ;; Return fs-quar-latched of NetBrokerState.
+  (def netbrokerstate-fs-quar-latched ((x NetBrokerState)) -> bool (netbrokerstaterec-fs-quar-latched x))
+  ;; Return next-slot-id of NetBrokerState.
+  (def netbrokerstate-next-slot-id ((x NetBrokerState)) -> i64 (netbrokerstaterec-next-slot-id x))
+  ;; Return next-rec-id of NetBrokerState.
+  (def netbrokerstate-next-rec-id ((x NetBrokerState)) -> i64 (netbrokerstaterec-next-rec-id x))
+  ;; Return next-handle-id of NetBrokerState.
+  (def netbrokerstate-next-handle-id ((x NetBrokerState)) -> i64 (netbrokerstaterec-next-handle-id x))
+  ;; Return next-gen of NetBrokerState.
+  (def netbrokerstate-next-gen ((x NetBrokerState)) -> i64 (netbrokerstaterec-next-gen x))
+  ;; Return principals map of NetBrokerState.
+  (def netbrokerstate-principals ((x NetBrokerState)) -> (map i64 NetPrincipal) (netbrokerstaterec-principals x))
+  ;; Return slots map of NetBrokerState.
+  (def netbrokerstate-slots ((x NetBrokerState)) -> (map i64 NetCapRecord) (netbrokerstaterec-slots x))
+  ;; Return ops map of NetBrokerState.
+  (def netbrokerstate-ops ((x NetBrokerState)) -> (map i64 OpRecord) (netbrokerstaterec-ops x))
+  ;; Return handles map of NetBrokerState.
+  (def netbrokerstate-handles ((x NetBrokerState)) -> (map i64 NetHandleEntry) (netbrokerstaterec-handles x))
+  ;; Return conns map of NetBrokerState.
+  (def netbrokerstate-conns ((x NetBrokerState)) -> (map i64 ConnRecord) (netbrokerstaterec-conns x))
+  ;; Return resolves map of NetBrokerState.
+  (def netbrokerstate-resolves ((x NetBrokerState)) -> (map i64 ResolveRecord) (netbrokerstaterec-resolves x))
+  ;; Return staged map of NetBrokerState.
+  (def netbrokerstate-staged ((x NetBrokerState)) -> (map i64 NetStagedReq) (netbrokerstaterec-staged x))
+  ;; Return ifcs map of NetBrokerState.
+  (def netbrokerstate-ifcs ((x NetBrokerState)) -> (map i64 NetInterfaceState) (netbrokerstaterec-ifcs x))
+  ;; Return dom-counters map of NetBrokerState.
+  (def netbrokerstate-dom-counters ((x NetBrokerState)) -> (map str NetDomCounters) (netbrokerstaterec-dom-counters x))
+  ;; Return total-slots of NetBrokerState.
+  (def netbrokerstate-total-slots ((x NetBrokerState)) -> i64 (netbrokerstaterec-total-slots x))
+  ;; Return total-ops of NetBrokerState.
+  (def netbrokerstate-total-ops ((x NetBrokerState)) -> i64 (netbrokerstaterec-total-ops x))
+  ;; Return total-conns of NetBrokerState.
+  (def netbrokerstate-total-conns ((x NetBrokerState)) -> i64 (netbrokerstaterec-total-conns x))
+  ;; Return total-resolves of NetBrokerState.
+  (def netbrokerstate-total-resolves ((x NetBrokerState)) -> i64 (netbrokerstaterec-total-resolves x))
+  ;; Return allow-loopback of NetBrokerState.
+  (def netbrokerstate-allow-loopback ((x NetBrokerState)) -> i64 (netbrokerstaterec-allow-loopback x))
+  ;; Return t1-mode of NetBrokerState.
+  (def netbrokerstate-t1-mode ((x NetBrokerState)) -> bool (netbrokerstaterec-t1-mode x))
+  ;; Return k18-interlock of NetBrokerState.
+  (def netbrokerstate-k18-interlock ((x NetBrokerState)) -> bool (netbrokerstaterec-k18-interlock x))
+  ;; Return quar-token of NetBrokerState.
+  (def netbrokerstate-quar-token ((x NetBrokerState)) -> i64 (netbrokerstaterec-quar-token x))
+  ;; Return NetBrokerV2Ext companion state of NetBrokerState.
+  (def netbrokerstate-v2-ext ((x NetBrokerState)) -> NetBrokerV2Ext (netbrokerstaterec-v2-ext x))
+
+  ;; Return broker state with updated NetBrokerV2Ext companion state.
+  (def net-broker-with-v2-ext ((st NetBrokerState) (ext NetBrokerV2Ext)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+      (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
+      (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
+      (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
+      (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
+      (netbrokerstate-quar-token st) ext))
+
+  ;; Kernel-established caller principal identity (Section 4.9).
+  (struct NetCaller (boot-id i64) (dom-id i64) (domain-gen i64))
+
+  ;; Unified pure transition return tuple for NetBroker service calls.
+  (struct NetCallResult
+    (state NetBrokerState) (outcome abi/NetOutcome) (head (? abi/NetResponseHead))
+    (bytes str) (child-slot i64))
+
+  ;; Result of the single-winner quarantine compare-and-swap (Section 4.7).
+  (struct NetQuarLatchResult (won bool) (already-latched bool) (token i64) (state NetBrokerState))
+
+  ;; Result of speculative S0 staging prior to guarded admission (Section 4.3).
+  (struct NetStageResult (ok bool) (staged (? NetStagedReq)) (outcome abi/NetOutcome))
+
+  ;; Retained authority tuple for 3xx snapshot fallback publication (Section 4.1).
+  (struct NetSnapshotAuth
+    (slot-id i64) (slot-epoch i64) (ifc-id i64) (ifc-epoch i64) (head abi/NetResponseHead))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Outcome Builders & Immutable Record Updaters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Empty placeholder NetOutcome for uninitialized OpRecord result slots.
+  (def net-empty-outcome () -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetPending) "" 0 0 0 0 "" 0 0 nil))
+  ;; Construct a NetErrClean outcome with the given code and quarantine flag (Section 4.2).
+  (def net-outcome-clean ((code str) (quar bool)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetErrClean) code 0 0 0 0 "" 0 0 quar))
+  ;; Construct a NetOk outcome (Section 4.2).
+  (def net-outcome-ok ((code str) (ms i64) (st i64) (claimed i64) (deliv i64)
+                       (idem str) (h i64) (hg i64) (quar bool)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetOk) code ms st claimed deliv idem h hg quar))
+  ;; Construct a NetPending outcome with milestone 0 and zero progress fields (Section 4.1, 4.2).
+  (def net-outcome-pending ((code str) (h i64) (hg i64) (quar bool)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetPending) code 0 0 0 0 "" h hg quar))
+  ;; Construct a NetErrCall outcome (Section 4.2).
+  (def net-outcome-call-err ((code str) (h i64) (hg i64) (quar bool)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetErrCall) code 0 0 0 0 "" h hg quar))
+  ;; The FIXED preallocated merge-failure result of Section 4.1 (milestone 0, zero counters, quarantined).
+  (def net-outcome-fixed-merge-fail ((h i64) (hg i64)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetErrIndeterminate) "quarantined" 0 0 0 0 "" h hg t))
+  ;; Build a NetCallResult carrying only state and outcome.
+  (def net-call-res ((st NetBrokerState) (out abi/NetOutcome)) -> NetCallResult
+    (make-netcallresult st out nil "" 0))
+  ;; Build a NetCallResult carrying state, outcome, and optional response head.
+  (def net-call-res-head ((st NetBrokerState) (out abi/NetOutcome)
+                          (hd (? abi/NetResponseHead))) -> NetCallResult
+    (make-netcallresult st out hd "" 0))
+  ;; Build a NetCallResult carrying state, outcome, and received bytes.
+  (def net-call-res-bytes ((st NetBrokerState) (out abi/NetOutcome) (bs str)) -> NetCallResult
+    (make-netcallresult st out nil bs 0))
+  ;; Build a NetCallResult carrying state, outcome, and derived child slot ID.
+  (def net-call-res-slot ((st NetBrokerState) (out abi/NetOutcome) (cid i64)) -> NetCallResult
+    (make-netcallresult st out nil "" cid))
+  ;; Build generation-scoped counter key "<dom-id>:<domain-gen>" (Section 4.6).
+  (def net-dom-gen-key ((dom-id i64) (domain-gen i64)) -> str
+    (cat (str dom-id) ":" (str domain-gen)))
+  ;; Zero-initialized per-domain-generation resource counters.
+  (def net-dom-counters-zero () -> NetDomCounters
+    (make-netdomcounters 0 0 0 0 0 0 0))
+  ;; Fetch per-domain-generation resource counters (or zero if absent).
+  (def net-get-dom-counters ((st NetBrokerState) (dom-id i64) (domain-gen i64)) -> NetDomCounters
+    (get-or (netbrokerstate-dom-counters st) (net-dom-gen-key dom-id domain-gen) (net-dom-counters-zero)))
+  ;; Return broker state with updated dom-counters map.
+  (def- broker-with-dom-counters ((st NetBrokerState) (dm (map str NetDomCounters))) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+      (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
+      (netbrokerstate-ifcs st) dm (netbrokerstate-total-slots st) (netbrokerstate-total-ops st)
+      (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st)
+      (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st)
+      (netbrokerstate-v2-ext st)))
+
+  ;; Store updated per-domain-generation resource counters in broker state.
+  (def net-put-dom-counters ((st NetBrokerState) (dom-id i64) (domain-gen i64)
+                             (c NetDomCounters)) -> NetBrokerState
+    (broker-with-dom-counters st (put (netbrokerstate-dom-counters st) (net-dom-gen-key dom-id domain-gen) c)))
+
+  ;; Delete an all-zero counter row for a dead generation so dom-counters never grows unboundedly.
+  (def net-prune-dead-dom-counters ((st NetBrokerState) (dom-id i64)
+                                    (domain-gen i64)) -> NetBrokerState
+    (let* ((key (net-dom-gen-key dom-id domain-gen))
+           (pmap (netbrokerstate-principals st))
+           (is-live (and (has pmap dom-id)
+                         (let ((p (get pmap dom-id)))
+                           (and (netprincipal-live p) (fx= (netprincipal-domain-gen p) domain-gen))))))
+      (if (or is-live (not (has (netbrokerstate-dom-counters st) key)))
+        st
+        (let ((dc (get (netbrokerstate-dom-counters st) key)))
+          (if (and (fx= (netdomcounters-occupied-slots dc) 0) (fx= (netdomcounters-live-ops dc) 0)
+                   (fx= (netdomcounters-live-handles dc) 0) (fx= (netdomcounters-live-resolves dc) 0)
+                   (fx= (netdomcounters-staging-bytes dc) 0) (fx= (netdomcounters-head-credit-bytes dc) 0)
+                   (fx= (netdomcounters-buf-credit-bytes dc) 0))
+            (broker-with-dom-counters st (del (netbrokerstate-dom-counters st) key))
+            st)))))
+
+  ;; True iff caller matches a live principal entry in the broker principal table (Section 4.9).
+  (def net-principal-live-p ((st NetBrokerState) (caller NetCaller)) -> bool
+    (let ((dom-id (netcaller-dom-id caller)))
+      (if (not (has (netbrokerstate-principals st) dom-id))
+        nil
+        (let ((p (get (netbrokerstate-principals st) dom-id)))
+          (and (netprincipal-live p) (fx= (netprincipal-boot-id p) (netbrokerstate-boot-id st))
+               (fx= (netprincipal-boot-id p) (netcaller-boot-id caller))
+               (fx= (netprincipal-domain-gen p) (netcaller-domain-gen caller)))))))
+
+  ;; Return broker state with updated monotonic clock sample now-ms.
+  (def net-broker-with-now ((st NetBrokerState) (now-ms i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) now-ms (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+      (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
+      (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
+      (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
+      (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
+      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+
+  ;; Return broker state with updated quarantine state, reason, and cross-subsystem FS latch flag.
+  (def net-broker-with-quar ((st NetBrokerState) (qs i64) (reason str) (fs-q bool)) -> NetBrokerState
+    (net-broker-with-quar-token st qs reason fs-q (netbrokerstate-quar-token st)))
+
+  ;; Return broker state with updated quarantine state, reason, FS latch flag, and election token.
+  (def net-broker-with-quar-token ((st NetBrokerState) (qs i64) (reason str)
+                                   (fs-q bool) (tok i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      qs reason fs-q (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+      (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
+      (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
+      (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
+      (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
+      tok (netbrokerstate-v2-ext st)))
+
+  ;; Return broker state with updated slots map, next-slot-id, and total-slots count.
+  (def net-broker-with-slots ((st NetBrokerState) (smap (map i64 NetCapRecord))
+                              (nsid i64) (tot i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      nsid (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st) (netbrokerstate-next-gen st)
+      (netbrokerstate-principals st) smap (netbrokerstate-ops st) (netbrokerstate-handles st)
+      (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st) (netbrokerstate-ifcs st)
+      (netbrokerstate-dom-counters st) tot (netbrokerstate-total-ops st) (netbrokerstate-total-conns st)
+      (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+
+  ;; Return broker state with updated ops, handles, staged maps, and ID/op counters.
+  (def net-broker-with-ops-handles ((st NetBrokerState) (ops (map i64 OpRecord))
+                                    (handles (map i64 NetHandleEntry)) (staged (map i64 NetStagedReq))
+                                    (nrid i64) (nhid i64) (ngen i64) (tops i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) nrid nhid ngen (netbrokerstate-principals st) (netbrokerstate-slots st)
+      ops handles (netbrokerstate-conns st) (netbrokerstate-resolves st) staged (netbrokerstate-ifcs st)
+      (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st) tops (netbrokerstate-total-conns st)
+      (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+
+  ;; Return broker state with updated conns, resolves, and global conn/resolve counts.
+  (def net-broker-with-conns-resolves-tot ((st NetBrokerState) (conns (map i64 ConnRecord))
+                                           (resolves (map i64 ResolveRecord))
+                                           (tconns i64) (tres i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+      (netbrokerstate-handles st) conns resolves (netbrokerstate-staged st) (netbrokerstate-ifcs st)
+      (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st) (netbrokerstate-total-ops st)
+      tconns tres (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
+      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+
+  ;; Return broker state with updated conns and resolves maps preserving global counts.
+  (def net-broker-with-conns-resolves ((st NetBrokerState) (conns (map i64 ConnRecord))
+                                       (resolves (map i64 ResolveRecord))) -> NetBrokerState
+    (net-broker-with-conns-resolves-tot st conns resolves (netbrokerstate-total-conns st)
+                                        (netbrokerstate-total-resolves st)))
+
+  ;; Return broker state with updated principals map and next-gen counter.
+  (def net-broker-with-principals ((st NetBrokerState) (pmap (map i64 NetPrincipal))
+                                   (ngen i64)) -> NetBrokerState
+    (make-netbrokerstate-v2
+      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
+      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st) ngen
+      pmap (netbrokerstate-slots st) (netbrokerstate-ops st) (netbrokerstate-handles st) (netbrokerstate-conns st)
+      (netbrokerstate-resolves st) (netbrokerstate-staged st) (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st)
+      (netbrokerstate-total-slots st) (netbrokerstate-total-ops st) (netbrokerstate-total-conns st)
+      (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+
+  ;; Read big-endian 16-bit unsigned hextet from IPv6 bytes at offset off.
+  (def- u16be-at ((bs str) (off i64)) -> i64
+    (fxor (fxshl (byte bs off) 8) (byte bs (fx+ off 1))))
+
+  ;; True iff any IPv4 or IPv6 address in addrs classifies as ZONE-LAN (2) (derived V12 check).
+  (def- addrs-has-lan-p ((addrs (list prof/NetAddr))) -> bool
+    (if (null addrs)
+      nil
+      (let* ((a (car addrs))
+             (fam (prof/netaddr-family a))
+             (bs (prof/netaddr-bytes a))
+             (is-lan
+               (cond
+                 ((and (fx= fam 4) (fx= (len bs) 4))
+                  (fx= (acc/os-net-zone-v4 (byte bs 0) (byte bs 1) (byte bs 2) (byte bs 3)) 2))
+                 ((and (fx= fam 6) (fx= (len bs) 16))
+                  (fx= (acc/os-net-zone-v6
+                         (u16be-at bs 0) (u16be-at bs 2) (u16be-at bs 4) (u16be-at bs 6)
+                         (u16be-at bs 8) (u16be-at bs 10) (u16be-at bs 12) (u16be-at bs 14))
+                       2))
+                 (t nil))))
+        (if is-lan t (addrs-has-lan-p (cdr addrs))))))
+
+  ;; True iff resolver res-id in rs has any ZONE-LAN bootstrap address (Section 4.6, V12).
+  (def net-resolver-has-lan-p ((res-id i64) (rs (list prof/NetResolverSpec))) -> bool
+    (cond
+      ((or (fx<= res-id 0) (null rs)) nil)
+      ((fx= (prof/netresolverspec-resolver-id (car rs)) res-id)
+       (addrs-has-lan-p (prof/netresolverspec-addrs (car rs))))
+      (t (net-resolver-has-lan-p res-id (cdr rs)))))
+
+  ;; True iff slot sid equals target or descends from target within rem hops.
+  (def net-slot-descends-from-p ((slots (map i64 NetCapRecord)) (sid i64)
+                                 (target i64) (rem i64)) -> bool
+    (cond
+      ((fx= sid target) t)
+      ((or (fx<= rem 0) (fx<= sid 0) (not (has slots sid))) nil)
+      (t (net-slot-descends-from-p slots (netcaprecord-parent-slot-id (get slots sid)) target (fx- rem 1)))))
+
+  ;; True iff slot sid or any ancestor within rem hops is owned by (dom-id, gen).
+  (def net-slot-has-owner-anc-p ((slots (map i64 NetCapRecord)) (sid i64)
+                                 (dom-id i64) (gen i64) (rem i64)) -> bool
+    (if (or (fx<= rem 0) (fx<= sid 0) (not (has slots sid)))
+      nil
+      (let ((s (get slots sid)))
+        (if (and (fx= (netcaprecord-owner-dom s) dom-id) (fx= (netcaprecord-owner-gen s) gen))
+          t
+          (net-slot-has-owner-anc-p slots (netcaprecord-parent-slot-id s) dom-id gen (fx- rem 1))))))
+
+  ;; Mark every ConnRecord in cmap CLOSING.
+  (def net-close-all-conns ((ks (list i64)) (cmap (map i64 ConnRecord))) -> (map i64 ConnRecord)
+    (if (null ks)
+      cmap
+      (let* ((k (car ks)) (c (get cmap k)))
+        (net-close-all-conns (cdr ks) (put cmap k (net-conn-with-state c (CONN-STATE-CLOSING)))))))
+
+  ;; Mark every ResolveRecord in rmap CLOSING.
+  (def net-close-all-resolves ((ks (list i64)) (rmap (map i64 ResolveRecord))) -> (map i64 ResolveRecord)
+    (if (null ks)
+      rmap
+      (let* ((k (car ks)) (r (get rmap k)))
+        (net-close-all-resolves (cdr ks) (put rmap k (net-resolve-with-state r (RES-STATE-CLOSING)))))))
+
+  ;; Mark all ConnRecords belonging to op-id CLOSING.
+  (def- close-conns-for-op ((ks (list i64)) (oid i64) (cmap (map i64 ConnRecord))) -> (map i64 ConnRecord)
+    (if (null ks)
+      cmap
+      (let* ((k (car ks)) (c (get cmap k)))
+        (close-conns-for-op
+          (cdr ks) oid
+          (if (fx= (connrecord-op-id c) oid) (put cmap k (net-conn-with-state c (CONN-STATE-CLOSING))) cmap)))))
+
+  ;; Mark all ResolveRecords belonging to op-id CLOSING.
+  (def- close-resolves-for-op ((ks (list i64)) (oid i64)
+                               (rmap (map i64 ResolveRecord))) -> (map i64 ResolveRecord)
+    (if (null ks)
+      rmap
+      (let* ((k (car ks)) (r (get rmap k)))
+        (close-resolves-for-op
+          (cdr ks) oid
+          (if (fx= (resolverecord-op-id r) oid)
+            (put rmap k (net-resolve-with-state r (RES-STATE-CLOSING)))
+            rmap)))))
+
+  ;; Mark all ConnRecords and ResolveRecords bound to op-id CLOSING (Section 4.1, 4.6).
+  (def net-close-op-records ((st NetBrokerState) (oid i64)) -> NetBrokerState
+    (let* ((cmap2 (close-conns-for-op (map-keys (netbrokerstate-conns st)) oid (netbrokerstate-conns st)))
+           (rmap2 (close-resolves-for-op (map-keys (netbrokerstate-resolves st)) oid
+                                         (netbrokerstate-resolves st))))
+      (net-broker-with-conns-resolves st cmap2 rmap2)))
+
+  ;; Mark all ConnRecords referencing target slot (or descendants) CLOSING.
+  (def net-close-conns-for-slot ((ks (list i64)) (slots (map i64 NetCapRecord)) (target i64)
+                                 (cmap (map i64 ConnRecord))) -> (map i64 ConnRecord)
+    (if (null ks)
+      cmap
+      (let* ((k (car ks)) (c (get cmap k)))
+        (net-close-conns-for-slot
+          (cdr ks) slots target
+          (if (net-slot-descends-from-p slots (connrecord-slot-id c) target 9)
+            (put cmap k (net-conn-with-state c (CONN-STATE-CLOSING)))
+            cmap)))))
+
+  ;; Mark all ResolveRecords referencing target slot (or descendants) CLOSING.
+  (def net-close-resolves-for-slot ((ks (list i64)) (slots (map i64 NetCapRecord)) (target i64)
+                                    (rmap (map i64 ResolveRecord))) -> (map i64 ResolveRecord)
+    (if (null ks)
+      rmap
+      (let* ((k (car ks)) (r (get rmap k)))
+        (net-close-resolves-for-slot
+          (cdr ks) slots target
+          (if (net-slot-descends-from-p slots (resolverecord-slot-id r) target 9)
+            (put rmap k (net-resolve-with-state r (RES-STATE-CLOSING)))
+            rmap)))))
+
+  ;; Cancel all OpRecords owned by (dom-id, gen).
+  (def net-cancel-ops-for-dom ((ks (list i64)) (dom-id i64) (gen i64)
+                               (omap (map i64 OpRecord))) -> (map i64 OpRecord)
+    (if (null ks)
+      omap
+      (let* ((k (car ks)) (o (get omap k)))
+        (net-cancel-ops-for-dom
+          (cdr ks) dom-id gen
+          (if (and (fx= (oprecord-owner-dom o) dom-id) (fx= (oprecord-owner-gen o) gen))
+            (put omap k (net-op-with-cancelled o t))
+            omap)))))
+
+  ;; Drop all handles owned by (dom-id, gen).
+  (def net-drop-handles-for-dom ((ks (list i64)) (dom-id i64) (gen i64)
+                                 (hmap (map i64 NetHandleEntry))) -> (map i64 NetHandleEntry)
+    (if (null ks)
+      hmap
+      (let* ((k (car ks)) (h (get hmap k)))
+        (net-drop-handles-for-dom
+          (cdr ks) dom-id gen
+          (if (and (fx= (nethandleentry-owner-dom h) dom-id) (fx= (nethandleentry-owner-gen h) gen))
+            (del hmap k)
+            hmap)))))
+
+  ;; Mark all ConnRecords owned by or descending from (dom-id, gen) CLOSING.
+  (def net-close-conns-for-dom ((ks (list i64)) (slots (map i64 NetCapRecord))
+                                (dom-id i64) (gen i64) (cmap (map i64 ConnRecord))) -> (map i64 ConnRecord)
+    (if (null ks)
+      cmap
+      (let* ((k (car ks)) (c (get cmap k)))
+        (net-close-conns-for-dom
+          (cdr ks) slots dom-id gen
+          (if (or (and (fx= (connrecord-owner-dom c) dom-id) (fx= (connrecord-owner-gen c) gen))
+                  (net-slot-has-owner-anc-p slots (connrecord-slot-id c) dom-id gen 9))
+            (put cmap k (net-conn-with-state c (CONN-STATE-CLOSING)))
+            cmap)))))
+
+  ;; Mark all ResolveRecords owned by or descending from (dom-id, gen) CLOSING.
+  (def net-close-resolves-for-dom ((ks (list i64)) (slots (map i64 NetCapRecord))
+                                   (dom-id i64) (gen i64)
+                                   (rmap (map i64 ResolveRecord))) -> (map i64 ResolveRecord)
+    (if (null ks)
+      rmap
+      (let* ((k (car ks)) (r (get rmap k)))
+        (net-close-resolves-for-dom
+          (cdr ks) slots dom-id gen
+          (if (or (and (fx= (resolverecord-owner-dom r) dom-id) (fx= (resolverecord-owner-gen r) gen))
+                  (net-slot-has-owner-anc-p slots (resolverecord-slot-id r) dom-id gen 9))
+            (put rmap k (net-resolve-with-state r (RES-STATE-CLOSING)))
+            rmap)))))
+
+  ;; True iff any active ConnRecord in cmap is bound to op-id.
+  (def net-op-has-conn-p ((ks (list i64)) (cmap (map i64 ConnRecord)) (op-id i64)) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx= (connrecord-op-id (get cmap (car ks))) op-id) t)
+      (t (net-op-has-conn-p (cdr ks) cmap op-id))))
+
+  ;; True iff any active ResolveRecord in rmap is bound to op-id.
+  (def net-op-has-resolve-p ((ks (list i64)) (rmap (map i64 ResolveRecord)) (op-id i64)) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx= (resolverecord-op-id (get rmap (car ks))) op-id) t)
+      (t (net-op-has-resolve-p (cdr ks) rmap op-id))))
+
+  ;; True iff any live handle in hmap points to op-id.
+  (def net-op-has-handle-p ((ks (list i64)) (hmap (map i64 NetHandleEntry)) (op-id i64)) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx= (nethandleentry-op-id (get hmap (car ks))) op-id) t)
+      (t (net-op-has-handle-p (cdr ks) hmap op-id))))
+
+  ;; True iff s starts with prefix pfx.
+  (def- str-has-prefix-p ((s str) (pfx str)) -> bool
+    (let ((pl (len pfx)))
+      (and (fx>= (len s) pl) (equal (sub s 0 pl) pfx))))
+
+  ;; Release any unused V2 admission-reserved CloseRetireReceipt and handle metadata bound to hid (Exit 3).
+  (def net-v2-release-handle-receipt ((st NetBrokerState) (dom-id i64) (gen i64)
+                                      (hid i64)) -> NetBrokerState
+    (let* ((ext (netbrokerstate-v2-ext st))
+           (hrmap (netbrokerv2ext-handle-receipts ext))
+           (drh (netbrokerv2ext-drain-redirect-handles ext))
+           (hdid (netbrokerv2ext-handle-dispatch-ids ext)))
+      (if (and (not (has hrmap hid)) (not (has drh hid)) (not (has hdid hid)))
+        st
+        (let* ((rkey (get-or hrmap hid ""))
+               (rrmap0 (netbrokerv2ext-retire-receipts ext))
+               (drc0 (netbrokerv2ext-dom-receipt-counts ext))
+               (dkey (net-dom-gen-key dom-id gen))
+               (is-resv (and (has rrmap0 rkey)
+                             (fx= (closeretirereceipt-status (get rrmap0 rkey)) (RECEIPT-RESERVED))))
+               (rrmap1 (if is-resv (del rrmap0 rkey) rrmap0))
+               (drc1 (if (and is-resv (has drc0 dkey))
+                       (let ((cp (get drc0 dkey)))
+                         (put drc0 dkey (cons (if (fx> (car cp) 0) (fx- (car cp) 1) 0) (cdr cp))))
+                       drc0))
+               (ext1 (make-netbrokerv2ext
+                       rrmap1 drc1 (if (has hrmap hid) (del hrmap hid) hrmap)
+                       (netbrokerv2ext-closing-retire ext)
+                       (if (has hdid hid) (del hdid hid) hdid)
+                       (netbrokerv2ext-dom-last-dispatch ext)
+                       (netbrokerv2ext-dispatch-inflight ext) (netbrokerv2ext-dispatch-resv ext)
+                       (if (has drh hid) (del drh hid) drh) (netbrokerv2ext-tcp-slot-bindings ext)
+                       (netbrokerv2ext-terminal-records ext) (netbrokerv2ext-duplex-closing ext)
+                       (netbrokerv2ext-route-epochs ext))))
+          (net-broker-with-v2-ext st ext1)))))
+
+  ;; Delete all CloseRetireReceipts owned by (dom-id, gen) from rrmap.
+  (def- prune-rr-for-dom ((ks (list str)) (rrmap (map str CloseRetireReceipt))
+                          (dom-id i64) (gen i64)) -> (map str CloseRetireReceipt)
+    (if (null ks)
+      rrmap
+      (let* ((k (car ks)) (r (get rrmap k)))
+        (prune-rr-for-dom
+          (cdr ks)
+          (if (and (fx= (closeretirereceipt-owner-dom r) dom-id)
+                   (fx= (closeretirereceipt-owner-gen r) gen))
+            (del rrmap k)
+            rrmap)
+          dom-id gen))))
+
+  ;; Delete all ClosingRetireEntries owned by (dom-id, gen) from crmap.
+  (def- prune-cr-for-dom ((ks (list i64)) (crmap (map i64 ClosingRetireEntry))
+                          (dom-id i64) (gen i64)) -> (map i64 ClosingRetireEntry)
+    (if (null ks)
+      crmap
+      (let* ((k (car ks)) (ce (get crmap k)))
+        (prune-cr-for-dom
+          (cdr ks)
+          (if (and (fx= (closingretireentry-owner-dom ce) dom-id)
+                   (fx= (closingretireentry-owner-gen ce) gen))
+            (del crmap k)
+            crmap)
+          dom-id gen))))
+
+  ;; Delete all string keys starting with pfx from m.
+  (def- (prune-map-by-pfx v) ((ks (list str)) (m (map str v)) (pfx str)) -> (map str v)
+    (if (null ks)
+      m
+      (let ((k (car ks)))
+        (prune-map-by-pfx (cdr ks) (if (str-has-prefix-p k pfx) (del m k) m) pfx))))
+
+  ;; True iff handle hid belongs to (dom-id, gen) via live handles, closing-retire, or receipt prefix.
+  (def- v2-handle-belongs-dom-p ((hid i64) (dom-id i64) (gen i64) (pfx str)
+                                 (hmap (map i64 NetHandleEntry))
+                                 (crmap (map i64 ClosingRetireEntry))
+                                 (hrmap (map i64 str))) -> bool
+    (or (and (has hmap hid)
+             (let ((h (get hmap hid)))
+               (and (fx= (nethandleentry-owner-dom h) dom-id)
+                    (fx= (nethandleentry-owner-gen h) gen))))
+        (and (has crmap hid)
+             (let ((ce (get crmap hid)))
+               (and (fx= (closingretireentry-owner-dom ce) dom-id)
+                    (fx= (closingretireentry-owner-gen ce) gen))))
+        (and (has hrmap hid) (str-has-prefix-p (get hrmap hid) pfx))))
+
+  ;; Delete all handle-keyed entries belonging to (dom-id, gen) from m.
+  (def- (prune-hmap-for-dom v) ((ks (list i64)) (m (map i64 v)) (dom-id i64) (gen i64) (pfx str)
+                                (hmap (map i64 NetHandleEntry)) (crmap (map i64 ClosingRetireEntry))
+                                (hrmap (map i64 str))) -> (map i64 v)
+    (if (null ks)
+      m
+      (let ((hid (car ks)))
+        (prune-hmap-for-dom
+          (cdr ks)
+          (if (v2-handle-belongs-dom-p hid dom-id gen pfx hmap crmap hrmap) (del m hid) m)
+          dom-id gen pfx hmap crmap hrmap))))
+
+  ;; Reclaim ALL v2 companion-state entries belonging to a dead (dom-id, domain-gen) across
+  ;; retire-receipts, dom-receipt-counts, closing-retire, handle-receipts, handle-dispatch-ids,
+  ;; drain-redirect-handles, dispatch-inflight, dispatch-resv, and dom-last-dispatch (v2 Section 1.2).
+  (def net-v2-reclaim-dead-dom ((st NetBrokerState) (dom-id i64)
+                                (domain-gen i64)) -> NetBrokerState
+    (let* ((ext (netbrokerstate-v2-ext st))
+           (dkey (net-dom-gen-key dom-id domain-gen))
+           (pfx (cat dkey ":"))
+           (hmap (netbrokerstate-handles st))
+           (rr0 (netbrokerv2ext-retire-receipts ext))
+           (drc0 (netbrokerv2ext-dom-receipt-counts ext))
+           (hr0 (netbrokerv2ext-handle-receipts ext))
+           (cr0 (netbrokerv2ext-closing-retire ext))
+           (hdid0 (netbrokerv2ext-handle-dispatch-ids ext))
+           (dld0 (netbrokerv2ext-dom-last-dispatch ext))
+           (dinf0 (netbrokerv2ext-dispatch-inflight ext))
+           (dres0 (netbrokerv2ext-dispatch-resv ext))
+           (drh0 (netbrokerv2ext-drain-redirect-handles ext))
+           (rr1 (prune-rr-for-dom (map-keys rr0) rr0 dom-id domain-gen))
+           (drc1 (if (has drc0 dkey) (del drc0 dkey) drc0))
+           (hr1 (prune-hmap-for-dom (map-keys hr0) hr0 dom-id domain-gen pfx hmap cr0 hr0))
+           (cr1 (prune-cr-for-dom (map-keys cr0) cr0 dom-id domain-gen))
+           (hdid1 (prune-hmap-for-dom (map-keys hdid0) hdid0 dom-id domain-gen pfx hmap cr0 hr0))
+           (dld1 (if (has dld0 dkey) (del dld0 dkey) dld0))
+           (dinf1 (prune-map-by-pfx (map-keys dinf0) dinf0 pfx))
+           (dres1 (prune-map-by-pfx (map-keys dres0) dres0 pfx))
+           (drh1 (prune-hmap-for-dom (map-keys drh0) drh0 dom-id domain-gen pfx hmap cr0 hr0))
+           (ext1 (make-netbrokerv2ext
+                   rr1 drc1 hr1 cr1 hdid1 dld1 dinf1 dres1 drh1
+                   (netbrokerv2ext-tcp-slot-bindings ext)
+                   (netbrokerv2ext-terminal-records ext)
+                   (netbrokerv2ext-duplex-closing ext)
+                   (netbrokerv2ext-route-epochs ext))))
+      (net-broker-with-v2-ext st ext1)))
+
+  ;; Internal NetCapRecord copy helper backing all net-slot-with-* updaters.
+  (def- slot-copy ((s NetCapRecord) (sep i64) (act bool) (ac i64)
+                   (cid i64) (cgen i64) (refs i64)) -> NetCapRecord
+    (make-netcaprecord
+      (netcaprecord-slot-id s) (netcaprecord-cap-kind s) (netcaprecord-parent-slot-id s)
+      (netcaprecord-parent-slot-epoch s) (netcaprecord-depth s) (netcaprecord-boot-id s)
+      (netcaprecord-owner-dom s) (netcaprecord-owner-gen s) (netcaprecord-grantor-dom s)
+      (netcaprecord-net-epoch s) sep (netcaprecord-op-mask s) (netcaprecord-sink-mask s)
+      (netcaprecord-zone-mask s) (netcaprecord-scheme-mask s) (netcaprecord-tls-mode s)
+      (netcaprecord-kex-policy s) (netcaprecord-pin-set-id s) (netcaprecord-resolver-id s)
+      (netcaprecord-meta-mask s) (netcaprecord-flags s) (netcaprecord-host-pattern s)
+      (netcaprecord-port-min s) (netcaprecord-port-max s) (netcaprecord-max-conns s)
+      (netcaprecord-max-redirects s) (netcaprecord-max-req-bytes s) (netcaprecord-max-resp-bytes s)
+      (netcaprecord-ingress-cls s) (netcaprecord-ingress-sinks s) (netcaprecord-flow-method s)
+      (netcaprecord-flow-path s) (netcaprecord-lease-exp s) act ac (netcaprecord-bound s)
+      cid cgen refs))
+
+  ;; Copy NetCapRecord with updated active flag and slot-epoch.
+  (def net-slot-with-active-epoch ((s NetCapRecord) (act bool) (sep i64)) -> NetCapRecord
+    (slot-copy s sep act (netcaprecord-active-conns s) (netcaprecord-burned-by-conn s)
+               (netcaprecord-burned-by-gen s) (netcaprecord-refs s)))
+  ;; Copy NetCapRecord as revoked/dropped: active = nil, bumped slot-epoch, and burned-by cleared (Section 4.1).
+  (def net-slot-with-revoked ((s NetCapRecord) (sep i64)) -> NetCapRecord
+    (slot-copy s sep nil (netcaprecord-active-conns s) 0 0 (netcaprecord-refs s)))
+  ;; Copy NetCapRecord with ONESHOT burn recorded (active = nil, burned-by set, slot-epoch unchanged, K3).
+  (def net-slot-with-burn ((s NetCapRecord) (cid i64) (cgen i64)) -> NetCapRecord
+    (slot-copy s (netcaprecord-slot-epoch s) nil (netcaprecord-active-conns s) cid cgen (netcaprecord-refs s)))
+  ;; Copy NetCapRecord with updated active-conns ledger counter (K7).
+  (def net-slot-with-conns ((s NetCapRecord) (ac i64)) -> NetCapRecord
+    (slot-copy s (netcaprecord-slot-epoch s) (netcaprecord-active s) ac
+               (netcaprecord-burned-by-conn s) (netcaprecord-burned-by-gen s) (netcaprecord-refs s)))
+  ;; Copy NetCapRecord with updated reference count.
+  (def net-slot-with-refs ((s NetCapRecord) (refs i64)) -> NetCapRecord
+    (slot-copy s (netcaprecord-slot-epoch s) (netcaprecord-active s) (netcaprecord-active-conns s)
+               (netcaprecord-burned-by-conn s) (netcaprecord-burned-by-gen s) refs))
+
+  ;; Internal ConnRecord copy helper backing all net-conn-with-* updaters.
+  (def- conn-copy ((c ConnRecord) (st i64) (pr i64) (anc (list (pair i64 i64)))
+                   (ref bool)) -> ConnRecord
+    (make-connrecord
+      (connrecord-conn-id c) (connrecord-conn-gen c) (connrecord-op-id c) (connrecord-mode c) st
+      (connrecord-slot-id c) (connrecord-slot-epoch c) (connrecord-oneshot c)
+      (connrecord-boot-id c) (connrecord-owner-dom c) (connrecord-owner-gen c)
+      (connrecord-net-epoch c) (connrecord-ifc-id c) (connrecord-ifc-epoch c)
+      (connrecord-next-hop c) (connrecord-src-addr c) (connrecord-transport-id c)
+      (connrecord-peer-literal c) (connrecord-peer-port c) (connrecord-peer-zone c)
+      (connrecord-sink c) (connrecord-sni c) (connrecord-scheme c)
+      (connrecord-payload-sent c) pr (connrecord-framing-sent c)
+      (connrecord-framing-recv c) (connrecord-max-req-bytes c) (connrecord-max-resp-bytes c)
+      (connrecord-ingress-cls c) (connrecord-ingress-sinks c) (connrecord-lease-exp c)
+      anc (connrecord-flow-stream-id c) (connrecord-flow-snapshot c)
+      (connrecord-flow-hwm c) (connrecord-flow-fhwm c) (connrecord-flow-sinks c)
+      (connrecord-idem-key c) (connrecord-read-token c) (connrecord-write-token c)
+      ref (connrecord-milestone c)))
+
+  ;; Copy ConnRecord with updated state (CONNECTING, READY, CLOSING).
+  (def net-conn-with-state ((c ConnRecord) (st i64)) -> ConnRecord
+    (conn-copy c st (connrecord-payload-recv c) (connrecord-anc-slots c) (connrecord-refunded c)))
+  ;; Copy ConnRecord with updated idempotent refunded flag (K7).
+  (def net-conn-with-refunded ((c ConnRecord) (ref bool)) -> ConnRecord
+    (conn-copy c (connrecord-state c) (connrecord-payload-recv c) (connrecord-anc-slots c) ref))
+  ;; Copy ConnRecord with updated payload-recv byte count (RX ledger, Section 4.1).
+  (def net-conn-with-payload-recv ((c ConnRecord) (pr i64)) -> ConnRecord
+    (conn-copy c (connrecord-state c) pr (connrecord-anc-slots c) (connrecord-refunded c)))
+  ;; Copy ConnRecord with recorded ancestor slot chain for K7 ledger refund.
+  (def net-conn-with-anc-slots ((c ConnRecord) (anc (list (pair i64 i64)))) -> ConnRecord
+    (conn-copy c (connrecord-state c) (connrecord-payload-recv c) anc (connrecord-refunded c)))
+
+  ;; Copy ResolveRecord with updated state (ACTIVE or CLOSING).
+  (def net-resolve-with-state ((r ResolveRecord) (st i64)) -> ResolveRecord
+    (make-resolverecord
+      (resolverecord-res-id r) (resolverecord-res-gen r) (resolverecord-op-id r)
+      (resolverecord-boot-id r) (resolverecord-owner-dom r) (resolverecord-owner-gen r)
+      (resolverecord-slot-id r) (resolverecord-slot-epoch r) (resolverecord-resolver-id r)
+      (resolverecord-question r) (resolverecord-resolver-literal r) (resolverecord-ifc-id r)
+      (resolverecord-ifc-epoch r) (resolverecord-next-hop r) (resolverecord-doh-transport-id r)
+      (resolverecord-admission-deadline-ms r) (resolverecord-phase r)
+      (resolverecord-phase-deadline-ms r) (resolverecord-attempt r)
+      (resolverecord-attempt-gen r) (resolverecord-attempt-transport-id r)
+      (resolverecord-attempt-query-id r) (resolverecord-attempt-src-port r)
+      (resolverecord-attempt-token r) (resolverecord-attempt-permit r)
+      (resolverecord-doh-seed r) st (resolverecord-released r)))
+
+  ;; Internal OpRecord copy helper backing all net-op-with-* updaters.
+  (def- op-copy ((o OpRecord) (cid i64) (cgen i64) (ifc i64) (iep i64) (canc bool)
+                 (deps i64) (ms i64) (cl i64) (dl i64) (ih i64) (ifh i64) (is i64)
+                 (oh i64) (ofh i64) (os i64) (ores abi/NetOutcome) (tres abi/NetOutcome)
+                 (re bool) (er bool)) -> OpRecord
+    (make-oprecord
+      (oprecord-op-id o) (oprecord-op-gen o) (oprecord-boot-id o) (oprecord-owner-dom o)
+      (oprecord-owner-gen o) (oprecord-kind o) (oprecord-slot-id o) (oprecord-slot-epoch o)
+      cid cgen ifc iep canc (oprecord-head-credit o) (oprecord-buffer-credit o)
+      (oprecord-staged-bytes o) deps ms cl dl (oprecord-tls-seed o) (oprecord-nonce o)
+      ih ifh is oh ofh os ores tres re er (oprecord-cleanup-claimed o)))
+
+  ;; Copy OpRecord with updated cancelled flag.
+  (def net-op-with-cancelled ((o OpRecord) (canc bool)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             canc (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with updated highest milestone and cumulative payload counters (Section 4.1).
+  (def net-op-with-progress ((o OpRecord) (ms i64) (claimed i64) (deliv i64)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) (oprecord-deps o)
+             (if (fx> ms (oprecord-milestone o)) ms (oprecord-milestone o)) claimed deliv
+             (oprecord-ing-hwm o) (oprecord-ing-fhwm o) (oprecord-ing-sinks o)
+             (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with updated deps bitmask and ingress label element (Section 4.1).
+  (def net-op-with-deps-ing ((o OpRecord) (deps i64) (ih i64) (ifh i64) (is i64)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) deps (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) ih ifh is (oprecord-obj-hwm o) (oprecord-obj-fhwm o)
+             (oprecord-obj-sinks o) (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with updated deps bitmask and FLOW object label element (Section 4.1, 4.5).
+  (def net-op-with-deps-obj ((o OpRecord) (deps i64) (oh i64) (ofh i64) (os i64)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) deps (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) oh ofh os (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with published open result (for streams, Section 4.2).
+  (def net-op-with-open-res ((o OpRecord) (out abi/NetOutcome)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             out (oprecord-terminal-result o) (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with published terminal result (single winner, Section 4.1, 4.2).
+  (def net-op-with-term-res ((o OpRecord) (out abi/NetOutcome)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) out (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with updated read-ended flag (Section 4.2).
+  (def net-op-with-read-end ((o OpRecord) (re bool)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) (oprecord-terminal-result o) re (oprecord-eof-reported o)))
+  ;; Copy OpRecord with updated eof-reported flag (set only by net-recv, Section 4.2).
+  (def net-op-with-eof ((o OpRecord) (er bool)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) (oprecord-ifc-id o) (oprecord-ifc-epoch o)
+             (oprecord-cancelled o) (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) (oprecord-terminal-result o) (oprecord-read-ended o) er))
+  ;; Copy OpRecord with bound ConnRecord and interface authority tuple (K6, Section 4.1).
+  (def net-op-with-conn ((o OpRecord) (cid i64) (cgen i64) (ifc i64) (iep i64)) -> OpRecord
+    (op-copy o cid cgen ifc iep (oprecord-cancelled o) (oprecord-deps o) (oprecord-milestone o)
+             (oprecord-payload-claimed o) (oprecord-payload-delivered o) (oprecord-ing-hwm o)
+             (oprecord-ing-fhwm o) (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o)
+             (oprecord-obj-sinks o) (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Copy OpRecord with bound interface authority tuple (K6, Section 4.1).
+  (def net-op-with-ifc ((o OpRecord) (ifc i64) (iep i64)) -> OpRecord
+    (op-copy o (oprecord-conn-id o) (oprecord-conn-gen o) ifc iep (oprecord-cancelled o)
+             (oprecord-deps o) (oprecord-milestone o) (oprecord-payload-claimed o)
+             (oprecord-payload-delivered o) (oprecord-ing-hwm o) (oprecord-ing-fhwm o)
+             (oprecord-ing-sinks o) (oprecord-obj-hwm o) (oprecord-obj-fhwm o) (oprecord-obj-sinks o)
+             (oprecord-open-result o) (oprecord-terminal-result o)
+             (oprecord-read-ended o) (oprecord-eof-reported o)))
+  ;; Internal NetHandleEntry copy helper backing all net-handle-with-* updaters.
+  (def- handle-copy ((h NetHandleEntry) (opub bool) (tpub bool) (hpub bool)
+                     (hd (? abi/NetResponseHead)) (chunks (list str)) (credits i64)
+                     (clean bool) (ms i64) (status i64) (cl i64) (dl i64)
+                     (idem str) (quar bool)) -> NetHandleEntry
+    (make-nethandleentry
+      (nethandleentry-handle h) (nethandleentry-handle-gen h) (nethandleentry-op-id h)
+      (nethandleentry-op-gen h) (nethandleentry-boot-id h) (nethandleentry-owner-dom h)
+      (nethandleentry-owner-gen h) (nethandleentry-kind h) opub tpub hpub hd chunks credits
+      clean (nethandleentry-is-udp h) ms status cl dl idem quar))
+  ;; Copy NetHandleEntry with open-published set.
+  (def net-handle-with-open ((h NetHandleEntry)) -> NetHandleEntry
+    (handle-copy h t (nethandleentry-terminal-published h) (nethandleentry-head-published h)
+                 (nethandleentry-head h) (nethandleentry-rx-chunks h) (nethandleentry-rx-buf-credits h)
+                 (nethandleentry-clean-end h) (nethandleentry-pub-milestone h) (nethandleentry-pub-status h)
+                 (nethandleentry-pub-claimed h) (nethandleentry-pub-delivered h)
+                 (nethandleentry-pub-idem-key h) (nethandleentry-pub-quarantined h)))
+  ;; Copy NetHandleEntry with terminal-published and clean-end flags updated.
+  (def net-handle-with-term ((h NetHandleEntry) (clean bool)) -> NetHandleEntry
+    (handle-copy h (nethandleentry-open-published h) t (nethandleentry-head-published h)
+                 (nethandleentry-head h) (nethandleentry-rx-chunks h) (nethandleentry-rx-buf-credits h)
+                 clean (nethandleentry-pub-milestone h) (nethandleentry-pub-status h)
+                 (nethandleentry-pub-claimed h) (nethandleentry-pub-delivered h)
+                 (nethandleentry-pub-idem-key h) (nethandleentry-pub-quarantined h)))
+  ;; Copy NetHandleEntry with published response head.
+  (def net-handle-with-head ((h NetHandleEntry) (hd abi/NetResponseHead)) -> NetHandleEntry
+    (handle-copy h (nethandleentry-open-published h) (nethandleentry-terminal-published h) t hd
+                 (nethandleentry-rx-chunks h) (nethandleentry-rx-buf-credits h)
+                 (nethandleentry-clean-end h) (nethandleentry-pub-milestone h) (nethandleentry-pub-status h)
+                 (nethandleentry-pub-claimed h) (nethandleentry-pub-delivered h)
+                 (nethandleentry-pub-idem-key h) (nethandleentry-pub-quarantined h)))
+  ;; Copy NetHandleEntry with updated published RX chunks and buffer credit count.
+  (def net-handle-with-rx ((h NetHandleEntry) (chunks (list str)) (credits i64)) -> NetHandleEntry
+    (handle-copy h (nethandleentry-open-published h) (nethandleentry-terminal-published h)
+                 (nethandleentry-head-published h) (nethandleentry-head h) chunks credits
+                 (nethandleentry-clean-end h) (nethandleentry-pub-milestone h) (nethandleentry-pub-status h)
+                 (nethandleentry-pub-claimed h) (nethandleentry-pub-delivered h)
+                 (nethandleentry-pub-idem-key h) (nethandleentry-pub-quarantined h)))
+  ;; Copy NetHandleEntry with updated publication-time public projection fields (Section 4.1, 4.2).
+  (def net-handle-with-pub ((h NetHandleEntry) (ms i64) (status i64) (claimed i64)
+                            (deliv i64) (idem str) (quar bool)) -> NetHandleEntry
+    (handle-copy h (nethandleentry-open-published h) (nethandleentry-terminal-published h)
+                 (nethandleentry-head-published h) (nethandleentry-head h)
+                 (nethandleentry-rx-chunks h) (nethandleentry-rx-buf-credits h)
+                 (nethandleentry-clean-end h) ms status claimed deliv idem quar))
+
+  ;; Copy NetPrincipal with updated provenance tuple and non-DMA freeze gate flags (Section 4.5).
+  (def net-principal-with-prov ((p NetPrincipal) (hwm i64) (fhwm i64) (sinks i64)
+                                (frozen bool)) -> NetPrincipal
+    (make-netprincipal
+      (netprincipal-boot-id p) (netprincipal-dom-id p) (netprincipal-domain-gen p)
+      (netprincipal-live p) (netprincipal-untrusted p) (netprincipal-net-recv-ok p)
+      (netprincipal-has-dma p) (netprincipal-has-shared-alias p) hwm fhwm sinks
+      (or (netprincipal-ramfs-frozen p) frozen)
+      (or (netprincipal-freeze-gates-set p) frozen)))
+
+  ;; Copy NetPrincipal with updated live flag (domain death, Section 4.1).
+  (def net-principal-with-live ((p NetPrincipal) (live bool)) -> NetPrincipal
+    (make-netprincipal
+      (netprincipal-boot-id p) (netprincipal-dom-id p) (netprincipal-domain-gen p)
+      live (netprincipal-untrusted p) (netprincipal-net-recv-ok p)
+      (netprincipal-has-dma p) (netprincipal-has-shared-alias p)
+      (netprincipal-hwm-cls p) (netprincipal-foreign-hwm p) (netprincipal-sinks-ceil p)
+      (netprincipal-ramfs-frozen p) (netprincipal-freeze-gates-set p)))
+
+
+  ;; Saturating slot_epoch bump up to NET-MAX-ID (Section 4.1).
+  (def net-bump-slot-epoch ((ep i64)) -> i64
+    (if (fx>= ep (NET-MAX-ID)) (NET-MAX-ID) (fx+ ep 1)))
+  ;; True iff slot belongs to caller's live (boot_id, dom_id, domain_gen) (Section 4.3 S0).
+  (def net-slot-owned-by-p ((st NetBrokerState) (caller NetCaller) (s NetCapRecord)) -> bool
+    (and (fx= (netcaprecord-boot-id s) (netbrokerstate-boot-id st))
+         (fx= (netcaprecord-boot-id s) (netcaller-boot-id caller))
+         (fx= (netcaprecord-owner-dom s) (netcaller-dom-id caller))
+         (fx= (netcaprecord-owner-gen s) (netcaller-domain-gen caller))))
+  ;; True iff slot is non-saturated and active (usable for S0 admission / derive without leaking stale pins).
+  (def net-slot-usable-for-s0-p ((st NetBrokerState) (caller NetCaller) (s NetCapRecord)) -> bool
+    (and (net-slot-owned-by-p st caller s)
+         (netcaprecord-active s)
+         (fx< (netcaprecord-slot-epoch s) (NET-MAX-ID))))
+  ;; True iff slot is still live or an active burned ONESHOT continuation (eligible for first revoke/drop).
+  (def net-slot-live-or-burned-p ((s NetCapRecord)) -> bool
+    (and (fx< (netcaprecord-slot-epoch s) (NET-MAX-ID))
+         (or (netcaprecord-active s) (fx> (netcaprecord-burned-by-conn s) 0))))
+  ;; Look up a handle owned by caller matching (handle, handle-gen, boot, dom, gen) (Section 4.9).
+  (def net-lookup-owned-handle ((st NetBrokerState) (caller NetCaller)
+                             (hid i64) (hgen i64)) -> (? NetHandleEntry)
+    (if (not (has (netbrokerstate-handles st) hid))
+      nil
+      (let ((h (get (netbrokerstate-handles st) hid)))
+        (if (and (fx= (nethandleentry-handle-gen h) hgen)
+                 (fx= (nethandleentry-boot-id h) (netbrokerstate-boot-id st))
+                 (fx= (nethandleentry-boot-id h) (netcaller-boot-id caller))
+                 (fx= (nethandleentry-owner-dom h) (netcaller-dom-id caller))
+                 (fx= (nethandleentry-owner-gen h) (netcaller-domain-gen caller)))
+          h
+          nil))))
+  ;; True iff principal (dom-id, owner-gen) is currently live in this boot.
+  (def net-owner-gen-live-p ((st NetBrokerState) (dom-id i64) (gen i64)) -> bool
+    (if (not (has (netbrokerstate-principals st) dom-id))
+      nil
+      (let ((p (get (netbrokerstate-principals st) dom-id)))
+        (and (netprincipal-live p)
+             (fx= (netprincipal-boot-id p) (netbrokerstate-boot-id st))
+             (fx= (netprincipal-domain-gen p) gen)))))
+  ;; Pad hop-word list with zeros to length 8 (K9).
+  (def net-pad8-loop ((xs (list i64)) (n i64) (acc-rev (list i64))) -> (list i64)
+    (cond
+      ((fx<= n 0) (reverse acc-rev))
+      ((null xs) (net-pad8-loop nil (fx- n 1) (cons 0 acc-rev)))
+      (t (net-pad8-loop (cdr xs) (fx- n 1) (cons (car xs) acc-rev)))))
+  ;; Compute minimum ledger headroom (max_conns - active_conns) over slot and ancestors (K7, Section 4.6).
+  (def net-conn-room-loop ((slots (map i64 NetCapRecord)) (sid i64) (rem i64) (best i64)) -> i64
+    (if (or (fx<= rem 0) (fx<= sid 0) (not (has slots sid)))
+      best
+      (let* ((s (get slots sid))
+             (headroom (fx- (netcaprecord-max-conns s) (netcaprecord-active-conns s)))
+             (nb (if (fx< headroom best) headroom best)))
+        (net-conn-room-loop slots (netcaprecord-parent-slot-id s) (fx- rem 1) nb))))
+  ;; Check os-net-quota-admit(+1) on slot and every ancestor before mutating any ledger (K7).
+  (def net-ledger-admit-loop ((slots (map i64 NetCapRecord)) (sid i64) (rem i64)) -> bool
+    (cond
+      ((or (fx<= rem 0) (fx<= sid 0)) t)
+      ((not (has slots sid)) nil)
+      (t
+       (let ((s (get slots sid)))
+         (and (acc/os-net-quota-admit (netcaprecord-active-conns s) 1 (netcaprecord-max-conns s))
+              (net-ledger-admit-loop slots (netcaprecord-parent-slot-id s) (fx- rem 1)))))))
+  ;; Collect (slot-id . slot-epoch) chain for slot and its ancestors (up to 9 entries, K7).
+  (def net-collect-anc-slots-loop ((slots (map i64 NetCapRecord)) (sid i64) (rem i64)
+                                (acc-rev (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx<= rem 0) (fx<= sid 0) (not (has slots sid)))
+      (reverse acc-rev)
+      (let ((s (get slots sid)))
+        (net-collect-anc-slots-loop slots (netcaprecord-parent-slot-id s) (fx- rem 1)
+                                (cons (cons sid (netcaprecord-slot-epoch s)) acc-rev)))))
+  ;; Apply +1 delta along slot and ancestors after ledger-admit-loop verified room (K7).
+  (def net-ledger-charge-loop ((slots (map i64 NetCapRecord)) (sid i64)
+                            (rem i64)) -> (map i64 NetCapRecord)
+    (if (or (fx<= rem 0) (fx<= sid 0) (not (has slots sid)))
+      slots
+      (let* ((s (get slots sid))
+             (s2 (net-slot-with-conns s (fx+ (netcaprecord-active-conns s) 1))))
+        (net-ledger-charge-loop (put slots sid s2) (netcaprecord-parent-slot-id s) (fx- rem 1)))))
+  ;; Refund -1 along an explicit anc-slots list; returns (pair smap invariant-violation?) (Section 4.7(i)).
+  (def net-ledger-refund-chain ((slots (map i64 NetCapRecord))
+                             (anc (list (pair i64 i64)))) -> (pair (map i64 NetCapRecord) bool)
+    (if (null anc)
+      (cons slots nil)
+      (let ((sid (car (car anc))))
+        (if (not (has slots sid))
+          (cons slots t)
+          (let* ((s (get slots sid))
+                 (nc (fx- (netcaprecord-active-conns s) 1)))
+            (if (fx< nc 0)
+              (cons slots t)
+              (let ((sub (net-ledger-refund-chain (put slots sid (net-slot-with-conns s nc)) (cdr anc))))
+                (cons (car sub) (cdr sub)))))))))
+  ;; Extract canonical error code prefix ("ERR_RIGHTS", "ERR_NOSYS", or "ERR_ARG") from os-net-url-parse Err.
+  (def net-url-err-code ((e str)) -> str
+    (cond
+      ((and (fx>= (len e) 10) (equal (sub e 0 10) "ERR_RIGHTS")) "ERR_RIGHTS")
+      ((and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_NOSYS")) "ERR_NOSYS")
+      (t "ERR_ARG")))
+  ;; Choose milestone-based sanitized NetResult when source authority was lost before publication.
+  (def net-sanitized-result-for-milestone ((ms i64)) -> abi/NetResult
+    (cond
+      ((fx<= ms 0) (abi/NetErrClean))
+      ((fx= ms 1) (abi/NetErrReset))
+      (t (abi/NetErrIndeterminate))))
+  ;; Return maximum of two i64 values.
+  (def net-imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; True iff outcome carries NetOk result.
+  (def net-outcome-ok-p ((out abi/NetOutcome)) -> bool
+    (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
+  ;; Append chunk to the end of a list of published RX chunks (FIFO order).
+  (def net-append-chunk ((xs (list str)) (c str)) -> (list str)
+    (if (null xs) (list c) (cons (car xs) (net-append-chunk (cdr xs) c))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. HTTP/1.1 Method, Caller Header, Staging & Packed Head Validators (Sections 4.6, 6.4, 8.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff method is in the exact Section 6.4 allowlist (GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS).
+  (def net-http-method-allowed-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")
+        (equal method "PUT") (equal method "DELETE") (equal method "PATCH")
+        (equal method "OPTIONS")))
+
+  ;; Convert ASCII uppercase letters A..Z in s to lowercase a..z for case-insensitive header checks.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
+
+  ;; Return lowercase ASCII copy of s.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; True iff lowercase header name is reserved or forbidden for caller supply (exact Section 6.4 set).
+  (def- reserved-header-name-p ((lc str)) -> bool
+    (or (equal lc "host") (equal lc "content-length") (equal lc "transfer-encoding")
+        (equal lc "connection") (equal lc "keep-alive") (equal lc "te")
+        (equal lc "trailer") (equal lc "upgrade") (equal lc "expect") (equal lc "accept-encoding")
+        (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-"))))
+
+  ;; Validate caller headers for RFC 9110 syntax, reserved names, and the 8 KiB ceiling (Section 6.4).
+  (def- caller-headers-loop ((hs (list (pair str str))) (tot i64)) -> str
+    (if (null hs)
+      ""
+      (let* ((p (car hs))
+             (nm (car p))
+             (vl (cdr p))
+             (lc (ascii-lower nm))
+             (ntot (fx+ tot (fx+ (fx+ (len nm) (len vl)) 4))))
+        (cond
+          ((or (not (url/os-net-http-token-p nm))
+               (not (url/os-net-http-field-value-p vl))
+               (reserved-header-name-p lc))
+           "ERR_ARG")
+          ((fx> ntot (NET-MAX-CALLER-HDR-BYTES)) "ERR_SIZE")
+          (t (caller-headers-loop (cdr hs) ntot))))))
+
+  ;; Validate caller headers: returns "" if valid, "ERR_ARG" if invalid/reserved, "ERR_SIZE" if > 8 KiB.
+  (def net-http-caller-headers-check ((hs (list (pair str str)))) -> str
+    (caller-headers-loop hs 0))
+
+  ;; Serialize caller headers into "Name: Value\r\n" lines for S0 TX framing budget accounting.
+  (def- serialize-headers-loop ((hs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null hs)
+      (strbuf-to-str sb)
+      (let* ((p (car hs))
+             ((sb1 !strbuf) (strbuf-push-str! sb (car p)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (cdr p)))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+        (serialize-headers-loop (cdr hs) sb4))))
+
+  ;; True iff string s contains ASCII byte target.
+  (def- str-has-byte-loop ((s str) (i i64) (n i64) (target i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) target) t)
+      (t (str-has-byte-loop s (fx+ i 1) n target))))
+
+  ;; Format canonical RFC 9110 Host authority (bracketing IPv6 literals, appending :port if non-default).
+  (def- format-host-authority ((pu url/ParsedUrl)) -> str
+    (let* ((h (url/parsedurl-host pu))
+           (h-fmt (if (and (url/parsedurl-host-ip pu) (str-has-byte-loop h 0 (len h) 58))
+                    (cat "[" h "]")
+                    h)))
+      (if (fx= (url/parsedurl-port pu) (url/os-net-scheme-default-port (url/parsedurl-scheme pu)))
+        h-fmt
+        (cat h-fmt ":" (str (url/parsedurl-port pu))))))
+
+  ;; Count decimal digits of a non-negative integer without allocating a string.
+  (def- dec-digits-loop ((v i64) (acc i64)) -> i64
+    (if (fx< v 10) (fx+ acc 1) (dec-digits-loop (fx/ v 10) (fx+ acc 1))))
+
+  ;; Sum serialized byte length of caller headers ("Name: Value\r\n") without allocating a string.
+  (def- sum-caller-hdr-len ((hs (list (pair str str))) (acc i64)) -> i64
+    (if (null hs)
+      acc
+      (let ((p (car hs)))
+        (sum-caller-hdr-len (cdr hs) (fx+ acc (fx+ (fx+ (len (car p)) (len (cdr p))) 4))))))
+
+  ;; Return exact byte length of canonical RFC 9110 Host authority without serializing the head.
+  (def- host-authority-len ((pu url/ParsedUrl)) -> i64
+    (let* ((h (url/parsedurl-host pu))
+           (is-v6 (and (url/parsedurl-host-ip pu) (str-has-byte-loop h 0 (len h) 58)))
+           (hlen (if is-v6 (fx+ (len h) 2) (len h)))
+           (port (url/parsedurl-port pu))
+           (def-p (url/os-net-scheme-default-port (url/parsedurl-scheme pu))))
+      (if (fx= port def-p) hlen (fx+ hlen (fx+ 1 (dec-digits-loop port 0))))))
+
+  ;; True iff broker policy profile is PROFILE-T1-TLS (2).
+  (def net-broker-is-t1-tls-p ((st NetBrokerState)) -> bool
+    (fx= (prof/netpolicy-profile (netbrokerstate-policy st)) (prof/PROFILE-T1-TLS)))
+
+  ;; True iff broker policy sets allow_duplex_tls (global_flags bit 4).
+  (def net-policy-allow-duplex-p ((st NetBrokerState)) -> bool
+    (fx= (fxand (prof/netpolicy-global-flags (netbrokerstate-policy st)) (prof/GFLAG-ALLOW-DUPLEX-TLS))
+         (prof/GFLAG-ALLOW-DUPLEX-TLS)))
+
+  ;; Compute exact non-materializing canonical wire-head byte length matching net-build-staged-head
+  ;; without allocating a serialized request head string (v2 Section 7.2, 8.2).
+  (def net-t1-tls-canonical-head-len ((method str) (raw-url str) (hs (list (pair str str)))
+                                      (blen i64)) -> (res/Result i64 str)
+    (match (url/os-net-url-parse raw-url)
+      ((res/Err e) (res/Err (net-url-err-code e)))
+      ((res/Ok pu)
+       (let* ((needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
+              (cl-len (if needs-cl (fx+ 18 (dec-digits-loop blen 0)) 0))
+              (base (fx+ (len method) (fx+ (len (url/parsedurl-target pu)) (fx+ (host-authority-len pu) 68))))
+              (hlen (fx+ base (fx+ cl-len (sum-caller-hdr-len hs 0)))))
+         (res/Ok hlen)))))
+
+  ;; Build canonical serialized request head with mandatory broker-owned framing headers (Section 6.4).
+  (def net-build-staged-head ((method str) (pu url/ParsedUrl) (hs (list (pair str str)))
+                              (blen i64)) -> str
+    (let* ((host-hdr (format-host-authority pu))
+           (needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
+           (cl-hdr (if needs-cl (cat "Content-Length: " (str blen) "\r\n") ""))
+           (hdr-bytes (serialize-headers-loop hs (strbuf-new 128))))
+      (cat method " " (url/parsedurl-target pu) " HTTP/1.1\r\n"
+           "Host: " host-hdr "\r\n"
+           "Connection: close\r\n"
+           "Accept-Encoding: identity\r\n"
+           cl-hdr hdr-bytes "\r\n")))
+
+  ;; Accumulate packed NetResponseHead size (4 B offset + name + value per field) and field count.
+  (def- resp-head-budget-loop ((hs (list (pair str str))) (cnt i64) (packed i64)) -> bool
+    (cond
+      ((fx> cnt (NET-MAX-RESP-HEAD-FIELDS)) nil)
+      ((fx> packed (NET-HEAD-CREDIT-SIZE)) nil)
+      ((null hs) t)
+      (t
+       (let* ((p (car hs))
+              (np (fx+ packed (fx+ (fx+ (len (car p)) (len (cdr p))) 4))))
+         (resp-head-budget-loop (cdr hs) (fx+ cnt 1) np)))))
+
+  ;; True iff hd fits within the 64 KiB packed head buffer (8 B status + 4 B/field) and 128-field cap.
+  (def net-resp-head-budget-ok-p ((hd abi/NetResponseHead)) -> bool
+    (resp-head-budget-loop (abi/netresponsehead-headers hd) 0 8))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Boot Minting from a Validated AOSN1 NetPolicy (Sections 2.5, 4.6, 9.2, K16, K18)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff dom-id appears in integer list xs.
+  (def- int-member-p ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (int-member-p x (cdr xs)))))
+
+  ;; True iff dma-doms contains any domain ID other than DOM-KERNEL (interim K18 rule, Section 2.5).
+  (def- has-non-kernel-dma-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((not (fx= (car xs) (prof/DOM-KERNEL))) t)
+      (t (has-non-kernel-dma-p (cdr xs)))))
+
+  ;; True iff all core Section 2.5 companion prerequisites hold and no unqualified bus master is active.
+  (def- core-prereqs-ok-p ((pr NetBootPrereqs)) -> bool
+    (and (netbootprereqs-ipc-egress-gate pr)
+         (netbootprereqs-ipc-ingress-merge pr)
+         (netbootprereqs-ramfs-freeze pr)
+         (netbootprereqs-no-cross-dom-aliases pr)
+         (netbootprereqs-fs-network-handoffs-disabled pr)
+         (netbootprereqs-fs-quarantine-latch-hook pr)
+         (not (netbootprereqs-unqualified-bus-masters pr))))
+
+  ;; Build an initial live NetPrincipal with clean provenance (0, 0, 63).
+  (def- mk-boot-principal ((boot-id i64) (dom-id i64) (untrusted bool) (net-ok bool)
+                           (has-dma bool) (has-alias bool)) -> NetPrincipal
+    (make-netprincipal boot-id dom-id 1 t untrusted net-ok has-dma has-alias 0 0 63 nil nil))
+
+  ;; Populate the principal map from policy.domains plus implicit kernel (1) and init (2) (V6).
+  (def- boot-register-domains ((boot-id i64) (doms (list prof/NetDomainSpec))
+                               (dma-doms (list i64)) (alias-doms (list i64))
+                               (pmap (map i64 NetPrincipal))) -> (res/Result (map i64 NetPrincipal) str)
+    (if (null doms)
+      (res/Ok pmap)
+      (let* ((d (car doms))
+             (did (prof/netdomainspec-dom-id d))
+             (untr (prof/netdomainspec-untrusted d))
+             (nok (prof/netdomainspec-net-recv-ok d))
+             (hdma (int-member-p did dma-doms))
+             (halias (int-member-p did alias-doms))
+             (deliv-elig (and nok (not (fx= did (prof/DOM-KERNEL))))))
+        (cond
+          ((and deliv-elig hdma)
+           (res/Err "ERR_RIGHTS: K18 delivery-eligible domain holds dma authority"))
+          ((and deliv-elig halias)
+           (res/Err "ERR_RIGHTS: Section 4.5 delivery-eligible domain holds shared backing alias"))
+          (t
+           (let ((p (mk-boot-principal boot-id did untr nok hdma halias)))
+             (boot-register-domains boot-id (cdr doms) dma-doms alias-doms (put pmap did p))))))))
+
+  ;; Populate native interface map from non-empty policy.interfaces, carrying optional v4 IPv6 fields.
+  (def- boot-build-ifcs-loop ((ifcs (list prof/NetInterfaceSpec))
+                              (acc-map (map i64 NetInterfaceState))) -> (map i64 NetInterfaceState)
+    (if (null ifcs)
+      acc-map
+      (let* ((ifc (car ifcs))
+             (ext (prof/netinterfacespec-v6-ext ifc))
+             (st-ifc
+               (if (or (null ext) (not (prof/netinterfacev6ext-has-v6 ext)))
+                 (make-netinterfacestate
+                   (prof/netinterfacespec-ifc-id ifc) 1 t (prof/netinterfacespec-addr ifc)
+                   (prof/netinterfacespec-prefix-len ifc) (prof/netinterfacespec-mtu ifc))
+                 (make-netinterfacestate-v4
+                   (prof/netinterfacespec-ifc-id ifc) 1 t (prof/netinterfacespec-addr ifc)
+                   (prof/netinterfacespec-prefix-len ifc) (prof/netinterfacespec-mtu ifc)
+                   t (prof/netinterfacev6ext-ipv6 ext)
+                   (prof/netinterfacev6ext-v6-prefix-len ext)
+                   (prof/netinterfacev6ext-link-local-ipv6 ext)
+                   (prof/netinterfacev6ext-gateway-ipv6 ext)))))
+        (boot-build-ifcs-loop (cdr ifcs) (put acc-map (prof/netinterfacespec-ifc-id ifc) st-ifc)))))
+
+  ;; Build interface table: pseudo-interface 0 ONLY when policy.interfaces is empty (Section 1.3).
+  (def- boot-build-ifcs ((ifcs (list prof/NetInterfaceSpec))) -> (map i64 NetInterfaceState)
+    (if (null ifcs)
+      (put (map) 0 (make-netinterfacestate 0 1 t "" 0 1500))
+      (boot-build-ifcs-loop ifcs (map))))
+
+  ;; Repeat the V7 / Section 4.6 init update envelope check at NetCap mint time.
+  (def- init-update-grant-ok-p ((pol prof/NetPolicy) (g prof/NetGrantSpec)) -> bool
+    (and (fx= (prof/netpolicy-profile pol) (prof/PROFILE-T2))
+         (fx= (prof/netpolicy-backend pol) (prof/BACKEND-HOST))
+         (fx= (prof/netgrantspec-cap-kind g) 0) (fx= (prof/netgrantspec-op-mask g) 1)
+         (fx= (prof/netgrantspec-meta-mask g) 0) (fx= (prof/netgrantspec-flags g) 0)
+         (fx= (prof/netgrantspec-scheme-mask g) 1) (fx= (prof/netgrantspec-port-min g) 443)
+         (fx= (prof/netgrantspec-port-max g) 443)
+         (or (fx= (prof/netgrantspec-tls-mode g) 2) (fx= (prof/netgrantspec-tls-mode g) 3))
+         (fx= (prof/netgrantspec-zone-mask g) 4) (fx= (prof/netgrantspec-sink-mask g) 16)
+         (url/os-net-host-pattern-exact-p (prof/netgrantspec-host-pattern g))
+         (fx= (prof/netgrantspec-max-redirects g) 0)
+         (fx>= (prof/netgrantspec-max-resp-bytes g) 1)
+         (fx<= (prof/netgrantspec-max-resp-bytes g) (prof/AOSN1-MAX-HTTP-RESP-BYTES))
+         (fx= (prof/netgrantspec-ingress-cls g) 0) (fx= (prof/netgrantspec-ingress-sinks g) 63)))
+
+  ;; Mint one admin NetCapRecord for kernel (1) or init (2) (Sections 3.1, 4.6, V6).
+  (def- mk-admin-slot ((slot-id i64) (boot-id i64) (dom-id i64)) -> NetCapRecord
+    (make-netcaprecord
+      slot-id (NET-CAP-KIND-ADMIN) 0 0 0 boot-id dom-id 1 (prof/DOM-KERNEL) 1 1
+      (NET-OP-ADMIN) 16 4 1 1 0 0 0 0 0 "" 1 65535 1 0 0 0 0 63 0 "" 0 t 0 0 0 0 0))
+
+  ;; Mint one endpoint NetCapRecord from a validated NetGrantSpec row (Sections 4.6, 9.1).
+  (def- mk-grant-slot ((slot-id i64) (boot-id i64) (g prof/NetGrantSpec)) -> NetCapRecord
+    (make-netcaprecord
+      slot-id (prof/netgrantspec-cap-kind g) 0 0 0 boot-id (prof/netgrantspec-dom-id g) 1
+      (prof/DOM-KERNEL) 1 1
+      (prof/netgrantspec-op-mask g) (prof/netgrantspec-sink-mask g) (prof/netgrantspec-zone-mask g)
+      (prof/netgrantspec-scheme-mask g) (prof/netgrantspec-tls-mode g) (prof/netgrantspec-kex-policy g)
+      (prof/netgrantspec-pin-set-id g) (prof/netgrantspec-resolver-id g) (prof/netgrantspec-meta-mask g)
+      (prof/netgrantspec-flags g) (prof/netgrantspec-host-pattern g)
+      (prof/netgrantspec-port-min g) (prof/netgrantspec-port-max g) (prof/netgrantspec-max-conns g)
+      (prof/netgrantspec-max-redirects g) (prof/netgrantspec-max-req-bytes g)
+      (prof/netgrantspec-max-resp-bytes g) (prof/netgrantspec-ingress-cls g)
+      (prof/netgrantspec-ingress-sinks g) (prof/netgrantspec-flow-method g)
+      (prof/netgrantspec-flow-path g) 0 t 0 0 0 0 0))
+
+  ;; Mint all certified grant rows enforcing V7, V11, V14, K16, and K18.
+  (def- boot-mint-grants ((pol prof/NetPolicy) (gs (list prof/NetGrantSpec)) (init-cnt i64)
+                          (t1-conns i64) (st NetBrokerState)) -> (res/Result NetBrokerState str)
+    (if (null gs)
+      (res/Ok st)
+      (let* ((g (car gs))
+             (did (prof/netgrantspec-dom-id g))
+             (t1 (netbrokerstate-t1-mode st))
+             (pmap (netbrokerstate-principals st))
+             (dc (net-get-dom-counters st did 1))
+             (occ (netdomcounters-occupied-slots dc))
+             (tot (netbrokerstate-total-slots st))
+             (sid (netbrokerstate-next-slot-id st))
+             (new-t1-conns (fx+ t1-conns (prof/netgrantspec-max-conns g))))
+        (cond
+          ((fx= did (prof/DOM-KERNEL))
+           (res/Err "ERR_RIGHTS: V7 kernel holds admin cap only"))
+          ((not (has pmap did))
+           (res/Err "ERR_RIGHTS: V5 grant targets unregistered domain"))
+          ((and (not (fx= did (prof/DOM-INIT))) (not (netprincipal-net-recv-ok (get pmap did))))
+           (res/Err "ERR_RIGHTS: V5 grant targets domain with net_recv_ok=0"))
+          ((netprincipal-has-dma (get pmap did))
+           (res/Err "ERR_RIGHTS: K18 grant targets domain holding dma"))
+          ((netprincipal-has-shared-alias (get pmap did))
+           (res/Err "ERR_RIGHTS: Section 4.5 grant targets domain with shared alias"))
+          ((and (fx= did (prof/DOM-INIT)) (or (fx>= init-cnt 1) (not (init-update-grant-ok-p pol g))))
+           (res/Err "ERR_RIGHTS: V7 init grant violates certified update envelope"))
+          ((fx>= occ (NET-MAX-BOOT-SLOTS-PER-DOM))
+           (res/Err "ERR_LIMIT: V14 per-domain boot slot ceiling (96) exceeded"))
+          ((or (fx> sid (NET-MAX-ID)) (fx>= tot (if t1 (NET-MAX-T1-SLOTS) (NET-MAX-SLOTS-TOTAL))))
+           (res/Err "ERR_LIMIT: total boot slot ceiling exceeded"))
+          ((and t1 (fx> new-t1-conns (NET-MAX-T1-CONNS)))
+           (res/Err "ERR_LIMIT: V11 T1 sum of max_conns exceeds 4"))
+          (t
+           (let* ((slot (mk-grant-slot sid (netbrokerstate-boot-id st) g))
+                  (dc2 (make-netdomcounters
+                         (fx+ occ 1) (netdomcounters-live-ops dc) (netdomcounters-live-handles dc)
+                         (netdomcounters-live-resolves dc) (netdomcounters-staging-bytes dc)
+                         (netdomcounters-head-credit-bytes dc) (netdomcounters-buf-credit-bytes dc)))
+                  (pmap2 (if (fx= did (prof/DOM-INIT))
+                           (let ((ip (get pmap did)))
+                             (put pmap did
+                                  (make-netprincipal
+                                    (netprincipal-boot-id ip) did (netprincipal-domain-gen ip)
+                                    (netprincipal-live ip) (netprincipal-untrusted ip) t
+                                    (netprincipal-has-dma ip) (netprincipal-has-shared-alias ip)
+                                    (netprincipal-hwm-cls ip) (netprincipal-foreign-hwm ip)
+                                    (netprincipal-sinks-ceil ip) (netprincipal-ramfs-frozen ip)
+                                    (netprincipal-freeze-gates-set ip))))
+                           pmap))
+                  (st2 (make-netbrokerstate
+                         (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st)
+                         (netbrokerstate-policy st) (netbrokerstate-quar-state st)
+                         (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+                         (fx+ sid 1) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+                         (netbrokerstate-next-gen st) pmap2
+                         (put (netbrokerstate-slots st) sid slot)
+                         (netbrokerstate-ops st) (netbrokerstate-handles st)
+                         (netbrokerstate-conns st) (netbrokerstate-resolves st)
+                         (netbrokerstate-staged st) (netbrokerstate-ifcs st)
+                         (put (netbrokerstate-dom-counters st) (net-dom-gen-key did 1) dc2)
+                         (fx+ tot 1) (netbrokerstate-total-ops st) (netbrokerstate-total-conns st)
+                         (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) t1 (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st))))
+             (boot-mint-grants pol (cdr gs)
+                               (if (fx= did (prof/DOM-INIT)) (fx+ init-cnt 1) init-cnt)
+                               new-t1-conns st2)))))))
+
+  ;; Boot-mint the pure NetBrokerState from a validated AOSN1 NetPolicy (Sections 2.5, 4.6, 9.2, K16, K18).
+  ;; Enforces all Section 2.5 prerequisites and interim/post-interlock K18 DMA rules before minting grants.
+  (def net-broker-boot ((boot-id i64) (now-ms i64) (pol prof/NetPolicy)
+                        (dma-doms (list i64)) (alias-doms (list i64))
+                        (prereqs NetBootPrereqs)) -> (res/Result NetBrokerState str)
+    (cond
+      ((not (acc/os-net-valid-id-p boot-id))
+       (res/Err "ERR_ARG: invalid boot_id"))
+      ((not (acc/os-net-valid-ts-p now-ms))
+       (res/Err "ERR_ARG: invalid boot now_ms"))
+      (t
+       (match (prof/os-net-policy-validate pol)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+           (let ((prof-id (prof/netpolicy-profile pol))
+                 (t1 (fx= (prof/netpolicy-profile pol) (prof/PROFILE-T1)))
+                 (lo-dev (fxand (prof/netpolicy-global-flags pol) 1))
+                 (ifcs (boot-build-ifcs (prof/netpolicy-interfaces pol))))
+             (cond
+               ((fx= prof-id (prof/PROFILE-T0))
+                ;; T0: empty broker, zero NetCaps, zero admin caps (Section 2.1, V6).
+                (res/Ok (make-netbrokerstate
+                          boot-id 1 now-ms pol (NET-QUAR-NORMAL) "" nil 1 1 1 1
+                          (map) (map) (map) (map) (map) (map) (map) ifcs (map) 0 0 0 0 lo-dev nil (netbootprereqs-k18-kernel-interlock prereqs) 0)))
+               ;; Section 2.5: missing any prerequisite or active unqualified bus master mints zero grants.
+               ((not (core-prereqs-ok-p prereqs))
+                (res/Err "ERR_RIGHTS: Section 2.5 boot prerequisite missing or unqualified bus master"))
+               ;; Section 2.5 interim K18: before kernel interlock, ANY non-kernel DMA mints zero grants.
+               ((and (not (netbootprereqs-k18-kernel-interlock prereqs))
+                     (has-non-kernel-dma-p dma-doms))
+                (res/Err "ERR_RIGHTS: K18 interim mode forbids non-kernel dma authority"))
+               ;; K18: init cannot hold dma or shared alias on any networking boot.
+               ((or (int-member-p (prof/DOM-INIT) dma-doms)
+                    (int-member-p (prof/DOM-INIT) alias-doms))
+                (res/Err "ERR_RIGHTS: K18 init cannot hold dma or shared alias"))
+               (t
+                ;; Implicit kernel(1) and init(2) default net-recv-ok = nil (overridden if certified in policy).
+                (let* ((p0 (put (put (map)
+                                     (prof/DOM-KERNEL)
+                                     (mk-boot-principal boot-id (prof/DOM-KERNEL) nil nil
+                                                        (int-member-p (prof/DOM-KERNEL) dma-doms) nil))
+                                (prof/DOM-INIT)
+                                (mk-boot-principal boot-id (prof/DOM-INIT) nil nil nil nil))))
+                  (match (boot-register-domains boot-id (prof/netpolicy-domains pol) dma-doms alias-doms p0)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pmap)
+                     (let* ((k-slot (mk-admin-slot 1 boot-id (prof/DOM-KERNEL)))
+                            (i-slot (mk-admin-slot 2 boot-id (prof/DOM-INIT)))
+                            (smap (put (put (map) 1 k-slot) 2 i-slot))
+                            (c1 (make-netdomcounters 1 0 0 0 0 0 0))
+                            (dc0 (put (put (map) (net-dom-gen-key (prof/DOM-KERNEL) 1) c1)
+                                      (net-dom-gen-key (prof/DOM-INIT) 1) c1))
+                            (st0 (make-netbrokerstate
+                                   boot-id 1 now-ms pol (NET-QUAR-NORMAL) "" nil 3 1 1 1
+                                   pmap smap (map) (map) (map) (map) (map) ifcs dc0
+                                   2 0 0 0 lo-dev t1 (netbootprereqs-k18-kernel-interlock prereqs) 0)))
+                       (boot-mint-grants pol (prof/netpolicy-grants pol) 0 0 st0))))))))))))))

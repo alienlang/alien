@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R76 (R75 HIGH-3): both halves of a two-element `(T pred)` `lambda` return are walked, so the refined `let` in
+;; the inline spec heading `-> ((i64 q ...) (> result 0))` cannot call the enclosing parameter `even-p`.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool))) -> i64
+  (funcall (lambda ((x i64)) -> ((i64 q (let (((z Even) q)) t)) (> result 0)) x) 1))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))

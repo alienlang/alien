@@ -1,0 +1,769 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/aliennet_bench.aln -- AlienNet Section 12 native -O2 benchmark & SVG generator.
+;;;
+;;; Measures native -O2 p50/p99 latency for AlienNet scalar roots, URL parser, policy validator,
+;;; Appendix A.3.3 L2/L3 Ethernet build + zero-padding, and T0/T1 static footprint, then writes
+;;; bench/alien_os/aliennet_results.json and responsive Light/Dark SVGs under docs/assets/.
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 12 & 13.2.
+
+(import result :as res)
+(import sjson :as json)
+(import str :as s)
+(import sh :as sh)
+(import bench :as b)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_l2l3 :as l2)
+(import os_net_http1 :as h1)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_pipe :as pipe)
+
+;; Output JSON path relative to repository root.
+(def- JSON-PATH () -> str "bench/alien_os/aliennet_results.json")
+
+;; Output light-theme SVG path relative to repository root.
+(def- SVG-LIGHT-PATH () -> str "docs/assets/bench-aliennet-light.svg")
+
+;; Output dark-theme SVG path relative to repository root.
+(def- SVG-DARK-PATH () -> str "docs/assets/bench-aliennet-dark.svg")
+
+;; T1 embedded demo source path used to measure ELF64 object footprint.
+(def- T1-DEMO-SRC () -> str "examples/alien_os/embedded/embedded_net_udp.aln")
+
+;; Exact native -O2 reproduction command recorded in JSON metadata.
+(def- REPRO-CMD () -> str
+  "./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write")
+
+;; ---------------------------------------------------------------------------
+;; 1. Sorting, Percentiles & Formatting Helpers
+;; ---------------------------------------------------------------------------
+
+;; Insert an f64 value into an ascending sorted list.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Insertion-sort a list of f64 samples in ascending order.
+(def- sort-f64-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64-loop (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Return a sorted copy of a list of f64 samples.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (sort-f64-loop xs nil))
+
+;; Return the element at 0-based index idx in a non-empty f64 list.
+(def- nth-f64 ((xs (list f64)) (idx i64)) -> f64
+  (if (or (fx<= idx 0) (null (cdr xs))) (car xs) (nth-f64 (cdr xs) (fx- idx 1))))
+
+;; Compute nearest-rank percentile pct (0..100) from a sorted non-empty f64 list.
+(def- percentile-f64 ((sorted (list f64)) (pct i64)) -> f64
+  (let* ((n (length sorted))
+         (raw (fx/ (fx* n pct) 100))
+         (idx (cond ((fx< raw 0) 0) ((fx>= raw n) (fx- n 1)) (t raw))))
+    (nth-f64 sorted idx)))
+
+;; Round an f64 to 2 decimal places for stable JSON serialization.
+(def- round2 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 100.0) 0.5))) 100.0))
+
+;; Build a benchmark result map from sorted per-op ns samples and metadata.
+(def- make-bench-entry ((id str) (label str) (group str) (batches i64) (iters i64)
+                        (samples (list f64)) (target-p50 f64) (target-p99 f64)
+                        (checksum i64)) -> map
+  (let* ((sorted (sort-f64 samples))
+         (p50 (round2 (percentile-f64 sorted 50)))
+         (p99 (round2 (percentile-f64 sorted 99)))
+         (mn (round2 (car sorted)))
+         (mx (round2 (nth-f64 sorted (fx- (length sorted) 1))))
+         (p50-ok (or (not (f64> target-p50 0.0)) (f64< p50 target-p50)))
+         (p99-ok (or (not (f64> target-p99 0.0)) (f64< p99 target-p99))))
+    (map "id" id
+         "label" label
+         "group" group
+         "batches" batches
+         "iters_per_batch" iters
+         "total_iters" (fx* batches iters)
+         "p50_ns" p50
+         "p99_ns" p99
+         "min_ns" mn
+         "max_ns" mx
+         "target_p50_ns" target-p50
+         "target_p99_ns" target-p99
+         "meets_target" (and p50-ok p99-ok)
+         "checksum" checksum)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Scalar Root Microbenchmarks (Section 12)
+;; ---------------------------------------------------------------------------
+
+;; Run n iterations of os-net-zone-v4 over varying IPv4 octets and return checksum.
+(def- loop-zone-v4 ((i i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((k (fxand i 3))
+           (d (fxand i 255))
+           (z (cond
+                ((fx= k 0) (acc/os-net-zone-v4 93 184 216 d))
+                ((fx= k 1) (acc/os-net-zone-v4 10 0 2 d))
+                ((fx= k 2) (acc/os-net-zone-v4 127 0 0 d))
+                (t (acc/os-net-zone-v4 169 254 1 d)))))
+      (loop-zone-v4 (fx- i 1) (fx+ acc z)))))
+
+;; Collect batch timings for os-net-zone-v4 (target p50 < 10 ns).
+(def- collect-zone-v4 ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-zone-v4 iters 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-zone-v4 (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-zone-v4 with warmup and 201 batches x 2,000 iters (402,000 total).
+(def- bench-zone-v4 () -> map !io
+  (let* ((warm (loop-zone-v4 20000 0))
+         (res (collect-zone-v4 201 2000 nil 0)))
+    (if (fx= warm 0) (error "unexpected zero checksum in zone-v4 warmup"))
+    (make-bench-entry "os_net_zone_v4" "os-net-zone-v4" "scalar"
+                      201 2000 (car res) 10.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-zone-v6 over varying IPv6 hextets and return checksum.
+(def- loop-zone-v6 ((i i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((k (fxand i 3))
+           (h7 (fxand i 255))
+           (z (cond
+                ((fx= k 0) (acc/os-net-zone-v6 8193 3512 0 0 0 0 0 h7))
+                ((fx= k 1) (acc/os-net-zone-v6 64512 0 0 0 0 0 0 h7))
+                ((fx= k 2) (acc/os-net-zone-v6 0 0 0 0 0 0 0 1))
+                (t (acc/os-net-zone-v6 65152 0 0 0 0 0 0 h7)))))
+      (loop-zone-v6 (fx- i 1) (fx+ acc z)))))
+
+;; Collect batch timings for os-net-zone-v6 (target p50 < 20 ns).
+(def- collect-zone-v6 ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-zone-v6 iters 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-zone-v6 (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-zone-v6 with warmup and 201 batches x 2,000 iters (402,000 total).
+(def- bench-zone-v6 () -> map !io
+  (let* ((warm (loop-zone-v6 20000 0))
+         (res (collect-zone-v6 201 2000 nil 0)))
+    (if (fx= warm 0) (error "unexpected zero checksum in zone-v6 warmup"))
+    (make-bench-entry "os_net_zone_v6" "os-net-zone-v6" "scalar"
+                      201 2000 (car res) 20.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-tx-chunk-ok on valid stream & chunk inputs.
+(def- loop-tx-chunk-ok ((i i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((sent (fx* (fxand i 63) 1024))
+           (ok (acc/os-net-tx-chunk-ok
+                 1 0 1 7 7 1 1 5 5 1 1 1 1 2 2 1 1
+                 (fx+ 1000 (fxand i 255)) 60000 0
+                 1 0 63 16 sent 4096 4194304)))
+      (loop-tx-chunk-ok (fx- i 1) (fx+ acc (if ok 1 0))))))
+
+;; Collect batch timings for os-net-tx-chunk-ok (target p50 < 30 ns).
+(def- collect-tx-chunk-ok ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-tx-chunk-ok iters 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-tx-chunk-ok (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-tx-chunk-ok with warmup and 201 batches x 1,000 iters (201,000 total).
+(def- bench-tx-chunk-ok () -> map !io
+  (let* ((warm (loop-tx-chunk-ok 10000 0))
+         (res (collect-tx-chunk-ok 201 1000 nil 0)))
+    (if (not (fx= warm 10000)) (error "unexpected checksum in tx-chunk-ok warmup"))
+    (make-bench-entry "os_net_tx_chunk_ok" "os-net-tx-chunk-ok" "scalar"
+                      201 1000 (car res) 30.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-dial-allowed-core on valid HTTPS public-zone inputs.
+(def- loop-dial-allowed ((i i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((ok (acc/os-net-dial-allowed-core
+                1 1 1 1 5 5 1 1 1 1 7 7
+                (fx+ 1000 (fxand i 255)) 60000 0
+                0 1 0 63 0 1 0 16 4 1 1 443 443
+                1 1 443 3 1 0 0 8)))
+      (loop-dial-allowed (fx- i 1) (fx+ acc (if ok 1 0))))))
+
+;; Collect batch timings for os-net-dial-allowed-core (target p50 < 60 ns, p99 < 150 ns).
+(def- collect-dial-allowed ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-dial-allowed iters 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-dial-allowed (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-dial-allowed-core with warmup and 201 batches x 1,000 iters (201,000 total).
+(def- bench-dial-allowed () -> map !io
+  (let* ((warm (loop-dial-allowed 10000 0))
+         (res (collect-dial-allowed 201 1000 nil 0)))
+    (if (not (fx= warm 10000)) (error "unexpected checksum in dial-allowed warmup"))
+    (make-bench-entry "os_net_dial_allowed_core" "os-net-dial-allowed-core" "scalar"
+                      201 1000 (car res) 60.0 150.0 (cdr res))))
+
+;; ---------------------------------------------------------------------------
+;; 3. URL Parser, Policy Validator, L2/L3 A.3.3 Codec & T0/T1 Footprint
+;; ---------------------------------------------------------------------------
+
+;; Run n iterations of os-net-url-parse alternating two realistic HTTPS URLs.
+(def- loop-url-parse ((i i64) (u0 str) (u1 str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((u (if (fx= (fxand i 1) 0) u0 u1))
+           (ok (match (url/os-net-url-parse u)
+                 ((res/Ok _) 1)
+                 ((res/Err _) 0))))
+      (loop-url-parse (fx- i 1) u0 u1 (fx+ acc ok)))))
+
+;; Collect batch timings for os-net-url-parse.
+(def- collect-url-parse ((rem i64) (iters i64) (u0 str) (u1 str)
+                         (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-url-parse iters u0 u1 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-url-parse (fx- rem 1) iters u0 u1 (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-url-parse with warmup and 101 batches x 500 iters (50,500 total).
+(def- bench-url-parse () -> map !io
+  (let* ((u0 "https://upload.alienos.example:443/v1/photos?album=summer#top")
+         (u1 "https://dns.alienos.example/dns-query?name=example.com")
+         (warm (loop-url-parse 2000 u0 u1 0))
+         (res (collect-url-parse 101 500 u0 u1 nil 0)))
+    (if (not (fx= warm 2000)) (error "unexpected checksum in url-parse warmup"))
+    (make-bench-entry "os_net_url_parse" "os-net-url-parse" "codec"
+                      101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-policy-validate on canonical aosn1_demo_t2h.
+(def- loop-policy-validate ((i i64) (pol prof/NetPolicy) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((ok (match (prof/os-net-policy-validate pol)
+                ((res/Ok v) (if v 1 0))
+                ((res/Err _) 0))))
+      (loop-policy-validate (fx- i 1) pol (fx+ acc ok)))))
+
+;; Collect batch timings for os-net-policy-validate on aosn1_demo_t2h.
+(def- collect-policy-validate ((rem i64) (iters i64) (pol prof/NetPolicy)
+                               (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-policy-validate iters pol 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-policy-validate (fx- rem 1) iters pol (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-policy-validate on aosn1_demo_t2h (101 batches x 500 iters = 50,500).
+(def- bench-policy-validate () -> map !io
+  (let* ((pol (prof/os-net-demo-policy-t2h))
+         (warm (loop-policy-validate 1000 pol 0))
+         (res (collect-policy-validate 101 500 pol nil 0)))
+    (if (not (fx= warm 1000)) (error "unexpected checksum in policy-validate warmup"))
+    (make-bench-entry "os_net_policy_validate" "os-net-policy-validate (t2h)" "codec"
+                      101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Run n iterations of l2l3-eth-build-padded on the A.3.3 50->60 B frame.
+(def- loop-l2l3-a33 ((i i64) (dst str) (src str) (et i64) (payload str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((n (match (l2/l2l3-eth-build-padded dst src et payload)
+               ((res/Err _) 0)
+               ((res/Ok padded) (len padded)))))
+      (loop-l2l3-a33 (fx- i 1) dst src et payload (fx+ acc n)))))
+
+;; Collect batch timings for A.3.3 Ethernet II build + zero-pad (50->60 B).
+(def- collect-l2l3-a33 ((rem i64) (iters i64) (dst str) (src str) (et i64) (payload str)
+                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-l2l3-a33 iters dst src et payload 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-l2l3-a33 (fx- rem 1) iters dst src et payload (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark l2l3-eth-build-padded on A.3.3 50->60 B frame (50,500 iters).
+(def- bench-l2l3-a33 () -> map !io
+  (let* ((dst (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (src (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (sip (l2/l2l3-ipv4-bytes 10 0 2 15))
+         (dip (l2/l2l3-ipv4-bytes 10 0 2 2))
+         (et (l2/ETH-TYPE-IPV4))
+         (logical (match (l2/l2l3-udp-build-eth-frame-unpadded dst src sip dip 40001 7 4660 "ALIENNET" 1500)
+                    ((res/Ok f) f)
+                    ((res/Err e) (error (cat "A.3.3 setup failed: " e)))))
+         (payload (sub logical 14 (len logical)))
+         (warm (loop-l2l3-a33 2000 dst src et payload 0))
+         (res (collect-l2l3-a33 101 500 dst src et payload nil 0)))
+    (if (not (and (fx= (len logical) 50) (fx= warm 120000)))
+      (error "unexpected A.3.3 frame length or checksum"))
+    (make-bench-entry "l2l3_eth_build_pad_a33" "l2l3-eth-build+pad (50->60 B)" "codec"
+                      101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Run n iterations of os-net-http1-resp-feed on a 200 OK response head + body.
+(def- loop-http1-resp ((i i64) (raw str) (rctx h1/Http1RedirectCtx) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((p0 (h1/os-net-http1-resp-new nil nil t 65536 rctx))
+           (n (match (h1/os-net-http1-resp-feed p0 raw)
+                ((h1/Http1Complete _hd body _rxf _cand _dr _tr) (len body))
+                ((h1/Http1NeedMore _) 0)
+                ((h1/Http1HeadOnlyRedirect _ _ _) 0)
+                ((h1/Http1Error _ _) 0))))
+      (loop-http1-resp (fx- i 1) raw rctx (fx+ acc n)))))
+
+;; Collect batch timings for os-net-http1-resp-feed.
+(def- collect-http1-resp ((rem i64) (iters i64) (raw str) (rctx h1/Http1RedirectCtx)
+                          (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-http1-resp iters raw rctx 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-http1-resp (fx- rem 1) iters raw rctx (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark os-net-http1-resp-feed on 200 OK head + body framing (101 x 500 = 50,500 iters).
+(def- bench-http1-resp-feed () -> map !io
+  (let* ((raw (cat "HTTP/1.1 200 OK\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Content-Length: 27\r\n"
+                   "Connection: close\r\n\r\n"
+                   "{\"status\":\"ok\",\"items\":42}\n"))
+         (rctx (h1/os-net-http1-redirect-ctx-none))
+         (warm (loop-http1-resp 2000 raw rctx 0))
+         (res (collect-http1-resp 101 500 raw rctx nil 0)))
+    (if (not (fx= warm 54000))
+      (error "unexpected checksum in http1-resp-feed warmup"))
+    (make-bench-entry "os_net_http1_resp_feed" "os-net-http1-resp-feed (200 OK)" "codec"
+                      101 500 (car res) 0.0 0.0 (cdr res))))
+
+;; Find first slot ID owned by dom with cap-kind in broker state.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Run n iterations of NetBroker S0..S1 request admission (core/net-request + pipe/net-s1-name-gate).
+(def- loop-broker-admit ((i i64) (p0 pipe/NetPipeState) (caller cs/NetCaller) (sid i64)
+                         (req-url str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((cr (core/net-request (pipe/netpipestate-broker p0) caller sid req-url "GET" nil "" 0))
+           (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+           (st1 (cs/netcallresult-state cr))
+           (op (if (fx> h 0) (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)) 0))
+           (p1 (pipe/net-pipe-with-broker p0 st1))
+           (s1 (if (fx> op 0) (pipe/net-s1-name-gate p1 op req-url) nil))
+           (ok (if (and (not (null s1)) (pipe/piperesult-ok s1)) 1 0)))
+      (loop-broker-admit (fx- i 1) p0 caller sid req-url (fx+ acc ok)))))
+
+;; Collect batch timings for NetBroker S0..S1 request and name-gate admission.
+(def- collect-broker-admit ((rem i64) (iters i64) (p0 pipe/NetPipeState) (caller cs/NetCaller)
+                            (sid i64) (req-url str) (samples (list f64)) (chk i64))
+  -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           (c (loop-broker-admit iters p0 caller sid req-url 0))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-broker-admit (fx- rem 1) iters p0 caller sid req-url (cons ns-op samples) (fx+ chk c)))))
+
+;; Benchmark NetBroker + NetPipe S0..S1 request and name-gate admission (101 x 100 = 10,100 iters).
+(def- bench-broker-admit () -> map !io
+  (let* ((st (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil (cs/net-boot-prereqs-ok))
+               ((res/Ok s) s)
+               ((res/Err e) (error (cat "broker boot failed: " e)))))
+         (p0 (pipe/net-pipe-new st nil))
+         (caller (cs/make-netcaller 1 (prof/DOM-ALIEN-BROWSER) 1))
+         (sid (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st)
+                              (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (req-url "https://api.alienos.example/v1/status")
+         (warm (loop-broker-admit 500 p0 caller sid req-url 0))
+         (res (collect-broker-admit 101 100 p0 caller sid req-url nil 0)))
+    (if (not (fx= warm 500))
+      (error "unexpected checksum in broker-admit warmup"))
+    (make-bench-entry "net_broker_admit_s0_s1" "net-broker-admit (S0..S1)" "broker"
+                      101 100 (car res) 0.0 0.0 (cdr res))))
+
+;; Split a string on ASCII spaces/tabs, dropping empty tokens.
+(def- split-ws-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((or (fx= (at s i) 32) (fx= (at s i) 9))
+     (split-ws-loop s (fx+ i 1) n (fx+ i 1)
+                    (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (split-ws-loop s (fx+ i 1) n start acc))))
+
+;; Parse the second line of GNU size output (text data bss dec hex filename).
+(def- parse-size-stdout ((out str)) -> (? (list i64))
+  (let ((lines (s/split-lines out)))
+    (if (fx< (length lines) 2)
+      nil
+      (let* ((toks (split-ws-loop (nth 1 lines) 0 (len (nth 1 lines)) 0 nil))
+             (t-sz (if (fx>= (length toks) 4) (s/parse-pos-int (nth 0 toks)) nil))
+             (d-sz (if (fx>= (length toks) 4) (s/parse-pos-int (nth 1 toks)) nil))
+             (b-sz (if (fx>= (length toks) 4) (s/parse-pos-int (nth 2 toks)) nil))
+             (tot (if (fx>= (length toks) 4) (s/parse-pos-int (nth 3 toks)) nil)))
+        (if (and t-sz d-sz b-sz tot) (list t-sz d-sz b-sz tot) nil)))))
+
+;; Measure T1 static footprint from embedded_net_udp.aln compiled with --out-obj and GNU size.
+(def- measure-t1-footprint () -> map (!fs-ro !fs !exec !io)
+  (let* ((base (map "t0_network_code_bytes" 0
+                    "t0_network_data_bytes" 0
+                    "t1_design_static_data_budget_bytes" 16384
+                    "t1_design_text_budget_bytes" 24576
+                    "t1_crypto_bytes" 0
+                    "t1_source" (T1-DEMO-SRC)
+                    "t1_size_tool_available" nil
+                    "t1_demo_obj_text_bytes" 0
+                    "t1_demo_obj_data_bytes" 0
+                    "t1_demo_obj_bss_bytes" 0
+                    "t1_demo_obj_total_bytes" 0
+                    "note" "Full standalone ELF64 .o includes Alien runtime, broker, FS store, and demo; 16 KiB A.6 static data design budget (16,384 B, 4 x 4 KiB pages) with 0 B crypto."))
+         (has-alien (sh/exec-p "./build/alien"))
+         (ex-sz (sys-exec (list "sh" "-c" "command -v size") ""))
+         (size-bin (if (fx= (car ex-sz) 0) (s/trim (nth 1 ex-sz)) ""))
+         (has-size (and (fx> (len size-bin) 0) (sh/exec-p size-bin))))
+    (if (not (and has-alien has-size))
+      (progn
+        (if (not has-alien) (print "[SKIP] T1 footprint: ./build/alien not found"))
+        (if (not has-size) (print "[SKIP] T1 footprint: size not found"))
+        base)
+      (let* ((tdir (sh/mktemp-dir "aliennet-t1"))
+             (obj (cat tdir "/embedded_net_udp.o"))
+             (ex-b (sys-exec (list "./build/alien" "-O2" "--lib-dir" "lib"
+                                   "--file" (T1-DEMO-SRC) "--out-obj" obj) ""))
+             (rc-b (car ex-b)))
+        (if (not (fx= rc-b 0))
+          (progn (sh/rm-rf tdir) base)
+          (let* ((ex-s (sys-exec (list size-bin obj) ""))
+                 (rc-s (car ex-s))
+                 (parsed (if (fx= rc-s 0) (parse-size-stdout (nth 1 ex-s)) nil)))
+            (sh/rm-rf tdir)
+            (if (null parsed)
+              base
+              (put (put (put (put (put base "t1_size_tool_available" t)
+                                  "t1_demo_obj_text_bytes" (nth 0 parsed))
+                             "t1_demo_obj_data_bytes" (nth 1 parsed))
+                        "t1_demo_obj_bss_bytes" (nth 2 parsed))
+                   "t1_demo_obj_total_bytes" (nth 3 parsed)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Responsive Mobile-Friendly SVG Generator (Light & Dark, iPhone 13 Safe)
+;; ---------------------------------------------------------------------------
+
+;; Escape XML special characters for safe SVG text nodes.
+(def- xml-esc ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+;; Format a nanosecond latency concisely (ns below 10,000 ns; us at or above).
+(def- fmt-ns ((v f64)) -> str
+  (if (not (f64< v 10000.0))
+    (cat (b/fmt-f64-2 (f64/ v 1000.0)) " us")
+    (cat (b/fmt-f64-2 v) " ns")))
+
+;; Format a p50 / p99 pair in consistent units for compact right-aligned values.
+(def- fmt-p50-p99 ((p50 f64) (p99 f64)) -> str
+  (if (or (not (f64< p50 2000.0)) (not (f64< p99 2000.0)))
+    (cat (b/fmt-f64-2 (f64/ p50 1000.0)) " / " (b/fmt-f64-2 (f64/ p99 1000.0)) " us")
+    (cat (b/fmt-f64-2 p50) " / " (b/fmt-f64-2 p99) " ns")))
+
+;; Format byte counts cleanly in KiB with 1 decimal place.
+(def- fmt-kib ((bytes i64)) -> str
+  (cat (b/fmt-f64-1 (f64/ (f64 bytes) 1024.0)) " KiB"))
+
+;; Return the color palette map for either dark or light GitHub theme.
+(def- theme-palette ((dark bool)) -> map
+  (if dark
+    (map "bg" "#0d1117" "card" "#161b22" "border" "#30363d"
+         "ink" "#f0f6fc" "muted" "#94a3b8" "track" "#21262d"
+         "pass" "#2dd4bf" "warn" "#f59e0b" "info" "#38bdf8"
+         "badge_bg" "#0f3d3b" "badge_border" "#14b8a6")
+    (map "bg" "#ffffff" "card" "#f6f8fa" "border" "#d0d7de"
+         "ink" "#1f2328" "muted" "#57606a" "track" "#eaeef2"
+         "pass" "#0f766e" "warn" "#b45309" "info" "#0284c7"
+         "badge_bg" "#ccfbf1" "badge_border" "#5eead4")))
+
+;; Emit one SVG rect element with explicit styling attributes.
+(def- svg-rect ((x i64) (y i64) (w i64) (h i64) (rx i64) (fill str) (stroke str)) -> str
+  (cat "  <rect x=\"" (str x) "\" y=\"" (str y) "\" width=\"" (str w)
+       "\" height=\"" (str h) "\" rx=\"" (str rx) "\" fill=\"" fill "\""
+       (if (fx> (len stroke) 0) (cat " stroke=\"" stroke "\" stroke-width=\"1\"") "")
+       "/>\n"))
+
+;; Emit one SVG text element with explicit font-size and fill (no CSS dependency).
+(def- svg-text ((x i64) (y i64) (sz str) (weight str) (fill str) (anchor str) (body str)) -> str
+  (cat "  <text x=\"" (str x) "\" y=\"" (str y) "\""
+       (if (fx> (len anchor) 0) (cat " text-anchor=\"" anchor "\"") "")
+       " font-size=\"" sz "\""
+       (if (fx> (len weight) 0) (cat " font-weight=\"" weight "\"") "")
+       " fill=\"" fill "\">" (xml-esc body) "</text>\n"))
+
+;; Compute a clamped bar width in [4..354] pixels for ratio val / denom.
+(def- calc-bar-w ((val f64) (denom f64) (use-sqrt bool)) -> i64
+  (if (or (not (f64> denom 0.0)) (not (f64> val 0.0)))
+    4
+    (let* ((raw-r (f64/ val denom))
+           (r (if (f64> raw-r 1.0) 1.0 raw-r))
+           (scaled (if use-sqrt (f64sqrt r) r))
+           (w (int (f64* 354.0 scaled))))
+      (cond ((fx< w 4) 4) ((fx> w 354) 354) (t w)))))
+
+;; Find a benchmark entry map by stable id inside the benchmarks vector.
+(def- find-bench ((xs (vec map)) (id str) (i i64)) -> map
+  (if (fx>= i (len xs))
+    (error (cat "missing benchmark entry: " id))
+    (let ((e (at xs i)))
+      (if (equal (get e "id") id) e (find-bench xs id (fx+ i 1))))))
+
+;; Coerce a decoded JSON number (fixnum or f64) to f64.
+(def- as-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Render one scalar root row (label, p50/p99 value, and bar vs Section 12 target).
+(def- draw-scalar-row ((y i64) (label str) (entry map) (pal map)) -> str
+  (let* ((p50 (as-f64 (get entry "p50_ns")))
+         (p99 (as-f64 (get entry "p99_ns")))
+         (tgt (as-f64 (get entry "target_p50_ns")))
+         (ok (get entry "meets_target"))
+         (bar-col (if ok (get pal "pass") (get pal "warn")))
+         (bw (calc-bar-w p50 tgt nil)))
+    (cat (svg-text 16 y "14.5" "700" (get pal "ink") "" label)
+         (svg-text 370 y "14.5" "700" bar-col "end" (fmt-p50-p99 p50 p99))
+         (svg-rect 16 (fx+ y 7) 354 10 4 (get pal "track") "")
+         (svg-rect 16 (fx+ y 7) bw 10 4 bar-col ""))))
+
+;; Render one codec/parser row (label, p50/p99 value, and sqrt-scaled bar).
+(def- draw-codec-row ((y i64) (label str) (entry map) (max-p50 f64) (pal map)) -> str
+  (let* ((p50 (as-f64 (get entry "p50_ns")))
+         (p99 (as-f64 (get entry "p99_ns")))
+         (bw (calc-bar-w p50 max-p50 t)))
+    (cat (svg-text 16 y "14.5" "700" (get pal "ink") "" label)
+         (svg-text 370 y "14.5" "700" (get pal "info") "end" (fmt-p50-p99 p50 p99))
+         (svg-rect 16 (fx+ y 7) 354 10 4 (get pal "track") "")
+         (svg-rect 16 (fx+ y 7) bw 10 4 (get pal "info") ""))))
+
+;; Count how many of the 4 Section 12 scalar roots meet their p50/p99 targets.
+(def- count-scalar-pass ((z4 map) (z6 map) (tx map) (dl map)) -> i64
+  (fx+ (fx+ (if (get z4 "meets_target") 1 0) (if (get z6 "meets_target") 1 0))
+       (fx+ (if (get tx "meets_target") 1 0) (if (get dl "meets_target") 1 0))))
+
+;; Return the larger of two f64 values.
+(def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Render the complete responsive Light or Dark SVG chart from decoded benchmark JSON.
+(def- render-svg ((data map) (dark bool)) -> str
+  (let* ((pal (theme-palette dark))
+         (bs (get data "benchmarks"))
+         (fp (get data "footprint"))
+         (z4 (find-bench bs "os_net_zone_v4" 0))
+         (z6 (find-bench bs "os_net_zone_v6" 0))
+         (tx (find-bench bs "os_net_tx_chunk_ok" 0))
+         (dl (find-bench bs "os_net_dial_allowed_core" 0))
+         (up (find-bench bs "os_net_url_parse" 0))
+         (pv (find-bench bs "os_net_policy_validate" 0))
+         (l2b (find-bench bs "l2l3_eth_build_pad_a33" 0))
+         (h1b (find-bench bs "os_net_http1_resp_feed" 0))
+         (brk (find-bench bs "net_broker_admit_s0_s1" 0))
+         (cmax (max-f64 (max-f64 (as-f64 (get up "p50_ns")) (as-f64 (get pv "p50_ns")))
+                        (max-f64 (as-f64 (get l2b "p50_ns"))
+                                 (max-f64 (as-f64 (get h1b "p50_ns")) (as-f64 (get brk "p50_ns"))))))
+         (passed (count-scalar-pass z4 z6 tx dl))
+         (t1-ok (get fp "t1_size_tool_available"))
+         (t1-txt (if t1-ok (fmt-kib (get fp "t1_demo_obj_text_bytes")) "n/a"))
+         (t1-rw (if t1-ok (fmt-kib (fx+ (get fp "t1_demo_obj_data_bytes")
+                                        (get fp "t1_demo_obj_bss_bytes"))) "n/a"))
+         (h 742))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
+         "\" width=\"390\" height=\"" (str h)
+         "\" role=\"img\" aria-label=\"AlienNet Native -O2 Benchmarks\">\n"
+         "  <title>AlienNet Native -O2 Benchmarks</title>\n"
+         "  <desc>Measured native -O2 p50 and p99 latency for AlienNet scalar roots, URL parser, policy validator, L2/L3 A.3.3 Ethernet codec, HTTP/1.1 framing, NetBroker S0..S1 request and name-gate admission, and T0/T1 footprint.</desc>\n"
+         "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+         (svg-rect 2 2 382 (fx- h 4) 10 (get pal "card") (get pal "border"))
+         (svg-text 16 30 "18.0" "700" (get pal "ink") "" "AlienNet Native -O2 Benchmarks")
+         (svg-text 16 50 "13.5" "" (get pal "muted") "" "x86-64 p50 / p99 | >= 10k-400k iters")
+         ;; Section 1: Scalar roots
+         (svg-text 16 80 "16.5" "700" (get pal "ink") "" "Scalar Roots (Sec. 12 Targets)")
+         (svg-text 16 99 "13.5" "" (get pal "muted") "" "Bars show p50 vs target | lower is better")
+         (draw-scalar-row 124 "zone-v4 (<10 ns)" z4 pal)
+         (draw-scalar-row 164 "zone-v6 (<20 ns)" z6 pal)
+         (draw-scalar-row 204 "tx-chunk-ok (<30 ns)" tx pal)
+         (draw-scalar-row 244 "dial-allowed (<60 ns)" dl pal)
+         ;; Section 2: Parser, policy, HTTP/1.1, L2/L3 & NetBroker
+         (svg-text 16 292 "16.5" "700" (get pal "ink") "" "Parser, Codec, HTTP/1.1 & Broker")
+         (svg-text 16 311 "13.5" "" (get pal "muted") "" "p50 / p99 latency | sqrt-scaled bars")
+         (draw-codec-row 336 "l2l3-eth-build+pad" l2b cmax pal)
+         (draw-codec-row 376 "url-parse" up cmax pal)
+         (draw-codec-row 416 "policy-validate (t2h)" pv cmax pal)
+         (draw-codec-row 456 "http1-resp-feed (200)" h1b cmax pal)
+         (draw-codec-row 496 "broker-admit (S0..S1)" brk cmax pal)
+         ;; Section 3: T0 & T1 static footprint
+         (svg-text 16 544 "16.5" "700" (get pal "ink") "" "Static Footprint (T0 & T1)")
+         (svg-text 16 563 "13.5" "" (get pal "muted") "" "16 KiB A.6 static data design budget vs .o")
+         (svg-text 16 588 "14.5" "600" (get pal "muted") "" "T0 net code / data")
+         (svg-text 370 588 "14.5" "700" (get pal "pass") "end" "0 B / 0 B")
+         (svg-text 16 612 "14.5" "600" (get pal "muted") "" "T1 A.6 design budget")
+         (svg-text 370 612 "14.5" "700" (get pal "ink") "end" "16,384 B | 0 B crypto")
+         (svg-text 16 636 "14.5" "600" (get pal "muted") "" "T1 demo .o (.text)")
+         (svg-text 370 636 "14.5" "700" (get pal "ink") "end" t1-txt)
+         (svg-text 16 660 "14.5" "600" (get pal "muted") "" "T1 demo .o (.data+.bss)")
+         (svg-text 370 660 "14.5" "700" (get pal "ink") "end" t1-rw)
+         ;; Footer summary badge
+         (svg-rect 16 678 354 48 6 (get pal "badge_bg") (get pal "badge_border"))
+         (svg-text 193 698 "13.5" "700" (get pal "pass") "middle"
+                   (cat "Sec. 12 scalar roots: " (str passed) "/4 under target"))
+         (svg-text 193 716 "13.5" "700" (get pal "pass") "middle"
+                   "Data: bench/alien_os/aliennet_results.json")
+         "</svg>\n")))
+
+;; ---------------------------------------------------------------------------
+;; 5. --write & --check Modes and CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; True iff every byte in s is 7-bit printable ASCII, LF, or TAB.
+(def- ascii-only-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (at s i)))
+      (if (or (and (fx>= b 32) (fx<= b 126)) (fx= b 10) (fx= b 9))
+        (ascii-only-loop s (fx+ i 1) n)
+        nil))))
+
+;; Check that a string contains only 7-bit ASCII bytes.
+(def- ascii-only-p ((s str)) -> bool
+  (ascii-only-loop s 0 (len s)))
+
+;; Run all 9 microbenchmarks + T1 footprint and write JSON and Light/Dark SVGs.
+(def- run-write () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((b-z4 (bench-zone-v4))
+         (b-z6 (bench-zone-v6))
+         (b-tx (bench-tx-chunk-ok))
+         (b-dl (bench-dial-allowed))
+         (b-up (bench-url-parse))
+         (b-pv (bench-policy-validate))
+         (b-l2 (bench-l2l3-a33))
+         (b-h1 (bench-http1-resp-feed))
+         (b-br (bench-broker-admit))
+         (fp (measure-t1-footprint))
+         (report (map "schema" "aliennet_bench_v1"
+                      "spec" "docs/ALIEN-OS-NETWORKING-DESIGN.md#12"
+                      "optimization" "-O2"
+                      "command" (REPRO-CMD)
+                      "arch" "x86-64"
+                      "benchmarks" (vec b-z4 b-z6 b-tx b-dl b-up b-pv b-l2 b-h1 b-br)
+                      "footprint" fp))
+         (json-out (cat (json/encode-pretty report) "\n"))
+         (svg-light (render-svg report nil))
+         (svg-dark (render-svg report t)))
+    (if (not (and (ascii-only-p json-out) (ascii-only-p svg-light) (ascii-only-p svg-dark)))
+      (error "generated output contains non-ASCII bytes"))
+    (write-file (JSON-PATH) json-out)
+    (write-file (SVG-LIGHT-PATH) svg-light)
+    (write-file (SVG-DARK-PATH) svg-dark)
+    (print (cat "[WRITE] " (JSON-PATH)))
+    (print (cat "[WRITE] " (SVG-LIGHT-PATH)))
+    (print (cat "[WRITE] " (SVG-DARK-PATH)))
+    0))
+
+;; Return the exact expected deterministic checksum for each of the 9 benchmark roots (0 if unknown).
+(def- expected-checksum ((id str)) -> i64
+  (cond
+    ((equal id "os_net_zone_v4") 603000)
+    ((equal id "os_net_zone_v6") 301500)
+    ((equal id "os_net_tx_chunk_ok") 201000)
+    ((equal id "os_net_dial_allowed_core") 201000)
+    ((equal id "os_net_url_parse") 50500)
+    ((equal id "os_net_policy_validate") 50500)
+    ((equal id "l2l3_eth_build_pad_a33") 3030000)
+    ((equal id "os_net_http1_resp_feed") 1363500)
+    ((equal id "net_broker_admit_s0_s1") 10100)
+    (t 0)))
+
+;; Verify a benchmark entry has positive p50/p99, exact non-zero checksum, and sufficient total
+;; iterations (>= 10,000 for broker group, >= 50,000 for scalar/codec groups).
+(def- check-entry ((e map)) -> nil
+  (let* ((id (get e "id"))
+         (grp (get e "group"))
+         (min-it (if (equal grp "broker") 10000 50000))
+         (tot (get e "total_iters"))
+         (chk (get e "checksum"))
+         (want-chk (expected-checksum id))
+         (p50 (as-f64 (get e "p50_ns")))
+         (p99 (as-f64 (get e "p99_ns"))))
+    (if (fx< tot min-it) (error (cat "insufficient iterations for " id)))
+    (if (not (and (fx> want-chk 0) (fx= chk want-chk)))
+      (error (cat "unexpected checksum for " id)))
+    (if (not (and (f64> p50 0.0) (f64> p99 0.0)))
+      (error (cat "non-positive latency for " id)))
+    nil))
+
+;; Validate all entries in the benchmarks vector.
+(def- check-entries-loop ((bs (vec map)) (i i64)) -> nil
+  (if (fx>= i (len bs))
+    nil
+    (progn (check-entry (at bs i)) (check-entries-loop bs (fx+ i 1)))))
+
+;; Verify JSON schema, ASCII cleanliness, and exact Light/Dark SVG freshness.
+(def- run-check () -> i64 (!fs-ro !io)
+  (let* ((raw-json (read-file (JSON-PATH)))
+         (raw-light (read-file (SVG-LIGHT-PATH)))
+         (raw-dark (read-file (SVG-DARK-PATH)))
+         (decoded (json/decode raw-json))
+         (data (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
+         (bs (get data "benchmarks"))
+         (want-light (render-svg data nil))
+         (want-dark (render-svg data t)))
+    (if (not (equal (get data "schema") "aliennet_bench_v1"))
+      (error "unexpected schema in aliennet_results.json"))
+    (if (not (fx= (len bs) 9))
+      (error "expected 9 benchmark entries in aliennet_results.json"))
+    (check-entries-loop bs 0)
+    (if (not (and (ascii-only-p raw-json) (ascii-only-p raw-light) (ascii-only-p raw-dark)))
+      (error "non-ASCII bytes found in AlienNet benchmark artifacts"))
+    (if (not (equal raw-light want-light))
+      (error "docs/assets/bench-aliennet-light.svg is stale vs aliennet_results.json"))
+    (if (not (equal raw-dark want-dark))
+      (error "docs/assets/bench-aliennet-dark.svg is stale vs aliennet_results.json"))
+    (print "[PASS] aliennet_bench --check: JSON valid (9 roots, >= 10k-400k iters), Light & Dark SVGs fresh and ASCII-clean")
+    0))
+
+;; CLI entrypoint supporting --write and --check.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv)))
+         (cmd (if (null args) "" (car args))))
+    (cond
+      ((equal cmd "--write") (run-write))
+      ((equal cmd "--check") (run-check))
+      (t
+        (print-err "usage: aliennet_bench [--write | --check]")
+        2))))
