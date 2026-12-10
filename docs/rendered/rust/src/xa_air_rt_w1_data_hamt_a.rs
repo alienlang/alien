@@ -352,7 +352,18 @@ fn xa_air_rt_w1d_hamt_part_01() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("el"), sym("val"), vec![sym("loadx"), sym("val"), sym("op"), sym("i"), 8, 16]],
+                            vec![
+                                sym("el"),
+                                sym("val"),
+                                vec![
+                                    sym("loadx"),
+                                    sym("val"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("hn")], 5]],
+                                    sym("i"),
+                                    8,
+                                    16
+                                ]
+                            ],
                             vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]]
                         ],
                         vec![
@@ -362,16 +373,10 @@ fn xa_air_rt_w1d_hamt_part_01() -> Val {
                                 sym("let*"),
                                 vec![
                                     vec![sym("ep"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("ew"), 1]]],
-                                    vec![
-                                        sym("hk"),
-                                        sym("i64"),
-                                        vec![sym("call"), "rt_w1d_hash_d", vec![sym("load"), sym("val"), sym("ep"), 8], sym("d")]
-                                    ],
-                                    vec![
-                                        sym("hv"),
-                                        sym("i64"),
-                                        vec![sym("call"), "rt_w1d_hash_d", vec![sym("load"), sym("val"), sym("ep"), 16], sym("d")]
-                                    ],
+                                    vec![sym("ek"), sym("val"), vec![sym("load"), sym("val"), sym("ep"), 8]],
+                                    vec![sym("ev"), sym("val"), vec![sym("load"), sym("val"), sym("ep"), 16]],
+                                    vec![sym("hk"), sym("i64"), vec![sym("call"), "rt_w1d_hash_d", sym("ek"), sym("d")]],
+                                    vec![sym("hv"), sym("i64"), vec![sym("call"), "rt_w1d_hash_d", sym("ev"), sym("d")]],
                                     vec![
                                         sym("p"),
                                         sym("i64"),
@@ -870,25 +875,17 @@ fn xa_air_rt_w1d_hash_d_piece_1() -> Val {
                     sym("let*"),
                     vec![
                         vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 1]]],
+                        vec![sym("a"), sym("val"), vec![sym("load"), sym("val"), sym("pp"), 8]],
+                        vec![sym("b"), sym("val"), vec![sym("load"), sym("val"), sym("pp"), 16]],
                         vec![
                             sym("h1"),
                             sym("i64"),
-                            vec![
-                                sym("call"),
-                                "rt_w1d_hash_d",
-                                vec![sym("load"), sym("val"), sym("pp"), 8],
-                                vec![sym("-"), sym("d"), 1]
-                            ]
+                            vec![sym("call"), "rt_w1d_hash_d", sym("a"), vec![sym("-"), sym("d"), 1]]
                         ],
                         vec![
                             sym("h2"),
                             sym("i64"),
-                            vec![
-                                sym("call"),
-                                "rt_w1d_hash_d",
-                                vec![sym("load"), sym("val"), sym("pp"), 16],
-                                vec![sym("-"), sym("d"), 1]
-                            ]
+                            vec![sym("call"), "rt_w1d_hash_d", sym("b"), vec![sym("-"), sym("d"), 1]]
                         ],
                         vec![
                             sym("m"),
@@ -1051,7 +1048,14 @@ fn xa_air_rt_w1d_hash_d_piece_2() -> Val {
                                             vec![
                                                 sym("call"),
                                                 "rt_w1d_hash_d",
-                                                vec![sym("loadx"), sym("val"), sym("op"), sym("i"), 8, 16],
+                                                vec![
+                                                    sym("loadx"),
+                                                    sym("val"),
+                                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("x")], 5]],
+                                                    sym("i"),
+                                                    8,
+                                                    16
+                                                ],
                                                 vec![sym("-"), sym("d"), 1]
                                             ]
                                         ]

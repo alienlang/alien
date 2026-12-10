@@ -113,8 +113,12 @@
 
 ;; Expected sorted exported C symbols for p11-lib-source.
 (def- p11-expected-exports () -> (list str)
-  (list "alien_abi_version" "alien_last_error" "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach"
-        "p11_add_i32" "p11_dot3_i32" "p11_scale_f64"))
+  (list "alien_abi_version" "alien_ext_bytes_bind_registry" "alien_ext_bytes_disable_host_reg"
+        "alien_ext_bytes_force_revoke_tag" "alien_ext_bytes_force_revoke_thread" "alien_ext_bytes_pin"
+        "alien_ext_bytes_register" "alien_ext_bytes_registry_init" "alien_ext_bytes_revoke"
+        "alien_ext_bytes_set_va_cap" "alien_ext_bytes_unpin" "alien_ext_bytes_va_quarantine_raw"
+        "alien_ext_bytes_va_release" "alien_ext_bytes_va_reserve" "alien_last_error" "alien_lib_init"
+        "alien_lib_shutdown" "alien_lib_thread_detach" "p11_add_i32" "p11_dot3_i32" "p11_scale_f64"))
 
 ;; Accumulate ELF64 section header tuples (name type flags offset size link entsize).
 (def- p11-elf-sec-loop ((b str) (shoff i64) (n i64) (stroff i64) (i i64) (acc any)) -> any

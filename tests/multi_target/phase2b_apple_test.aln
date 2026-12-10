@@ -636,9 +636,11 @@
 
 ;; TC offset held by register reg ("x0" / "x1") after one instruction writing it: 0 for `mov reg, xN` (the TC
 ;; base), the scaled immediate for `add reg, xN, #imm[, lsl #12]`, else -1 (a value this check cannot read).
-(def p2b-off-val ((mn str) (ops str) (reg str)) -> i64
+(def p2b-off-val ((mn str) (ops str) (reg str) (cur i64)) -> i64
   (cond
     ((and (equal mn "mov") (s/starts-with ops (cat reg ", x")) (fx< (string-find ops "#" 0) 0)) 0)
+    ((and (equal mn "add") (s/starts-with ops (cat reg ", " reg ", #")) (fx>= cur 0))
+     (let ((d (p2b-imm12 ops))) (if (fx< d 0) -1 (fx+ cur d))))
     ((and (equal mn "add") (s/starts-with ops (cat reg ", x"))) (p2b-imm12 ops))
     (t -1)))
 
@@ -658,9 +660,9 @@
         ((and (equal mn "bl") (p2b-has-p (car ls) (cat "<" label ">")))
          (p2b-page-calls (cdr ls) label -1 -1 -1 (cons (list x0 x1 x2) acc)))
         ((or (s/starts-with ops "x0, ") (s/starts-with ops "w0, "))
-         (p2b-page-calls (cdr ls) label (p2b-off-val mn ops "x0") x1 x2 acc))
+         (p2b-page-calls (cdr ls) label (p2b-off-val mn ops "x0" x0) x1 x2 acc))
         ((or (s/starts-with ops "x1, ") (s/starts-with ops "w1, "))
-         (p2b-page-calls (cdr ls) label x0 (p2b-off-val mn ops "x1") x2 acc))
+         (p2b-page-calls (cdr ls) label x0 (p2b-off-val mn ops "x1" x1) x2 acc))
         ((or (s/starts-with ops "x2, ") (s/starts-with ops "w2, "))
          (p2b-page-calls (cdr ls) label x0 x1 (p2b-x2-val mn ops) acc))
         (t (p2b-page-calls (cdr ls) label x0 x1 x2 acc))))))
@@ -895,7 +897,7 @@
                          (fx= (len dcalls) 3) (p2b-tc-pages-ok-p dcalls (list 1048576 1052672 1056768 1060864))
                          (not (null (member (list 0 122880 16384) dcalls)))
                          (not (null (member (list 0 69632 16384) dcalls)))
-                         (not (null (member (list 73728 122880 16384) dcalls))))))
+                         (not (null (member (list 73760 122880 16384) dcalls))))))
       (if drop-ok nil (print-err (cat "  [HIGH-1] page helpers " (str pages) "; tc drop (lo hi pg) calls: " (str dcalls))))
       (let* ((s18 (p2b-check s17 (cat "audit R28 HIGH-1: Apple pooled-TC cold-page drop madvises only whole 16 KiB pages inside "
                                       "[TC..TC+0x1e000) at every 132 KiB-stride base alignment")
