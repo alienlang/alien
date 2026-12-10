@@ -305,8 +305,11 @@ static void test_profile_full(void) {
         amm_buffer_free(enc);
 
         AmmLimits lsmall = amm_limits_default();
-        lsmall.max_output_bytes = 512u;
+        lsmall.max_output_bytes = 64u;
         CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 95u, &lsmall,
+                         &enc, &enc_len) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(enc == NULL && enc_len == 0u);
+        CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_WEBP_VP8, 75u, &lsmall,
                          &enc, &enc_len) == AMM_ERR_LIMIT_EXCEEDED);
         CHECK(enc == NULL && enc_len == 0u);
     }
