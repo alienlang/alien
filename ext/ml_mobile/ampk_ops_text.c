@@ -203,12 +203,7 @@ int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *
         float var = 0.0f;
         if (op == AMPK_OP_LAYERNORM) {
             mean = ampk_sum_f32(x, dim) * inv_d;
-            float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint32_t j = 0; j < dim; j++) {
-                float d = x[j] - mean;
-                p[j & 7u] += d * d;
-            }
-            var = (((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))) * inv_d;
+            var = ampk_sum_sq_diff_f32(x, mean, dim) * inv_d;
         } else {
             var = ampk_sum_sq_f32(x, dim) * inv_d;
         }
@@ -628,11 +623,115 @@ typedef struct {
     float scale;
 } attn_ctx;
 
+/* Vectorized 0-ULP P*V accumulation for F16 KV row: ot[d] += ej * f32(vp[d]) (zero FMA). */
+static inline void attn_acc_v_f16(float *ot, const uint8_t *vp, float ej, uint32_t hd) {
+#if defined(__aarch64__)
+    uint32_t d = 0u;
+    for (; d + 8u <= hd; d += 8u) {
+        uint16_t tmp[8];
+        AMPK_MEMCPY(tmp, vp + 2u * d, 16);
+        uint16x8_t h8 = vld1q_u16(tmp);
+        float32x4_t v0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h8)));
+        float32x4_t v1 = vcvt_high_f32_f16(vreinterpretq_f16_u16(h8));
+        vst1q_f32(ot + d, vaddq_f32(vld1q_f32(ot + d), vmulq_n_f32(v0, ej)));
+        vst1q_f32(ot + d + 4u, vaddq_f32(vld1q_f32(ot + d + 4u), vmulq_n_f32(v1, ej)));
+    }
+    for (; d < hd; d++) {
+        float vd = ampk_neon_f16_to_f32(ampk_load_u16(vp + 2u * d));
+        ot[d] = ot[d] + ej * vd;
+    }
+#elif defined(__wasm_simd128__)
+    v128_t vej = wasm_f32x4_splat(ej);
+    uint32_t d = 0u;
+    for (; d + 8u <= hd; d += 8u) {
+        v128_t v0, v1;
+        ampk_wasm_f16x8_to_f32x4x2(vp + 2u * d, &v0, &v1);
+        wasm_v128_store(ot + d, wasm_f32x4_add(wasm_v128_load(ot + d), wasm_f32x4_mul(vej, v0)));
+        wasm_v128_store(ot + d + 4u, wasm_f32x4_add(wasm_v128_load(ot + d + 4u), wasm_f32x4_mul(vej, v1)));
+    }
+    for (; d < hd; d++) {
+        float vd = ampk_f16_to_f32(ampk_load_u16(vp + 2u * d));
+        ot[d] = ot[d] + ej * vd;
+    }
+#else
+    for (uint32_t d = 0u; d < hd; d++) {
+        float vd = ampk_f16_to_f32(ampk_load_u16(vp + 2u * d));
+        ot[d] = ot[d] + ej * vd;
+    }
+#endif
+}
+
+#if defined(__aarch64__)
+/* Accumulate 16 signed int8 values scaled by dv then ej into oh[0..15] (0-ULP, zero FMA). */
+static inline void attn_acc_v_q8_16_neon(float *oh, const uint8_t *qp, float dv, float ej) {
+    int8x16_t q16 = vld1q_s8((const int8_t *)qp);
+    int16x8_t lo16 = vmovl_s8(vget_low_s8(q16));
+    int16x8_t hi16 = vmovl_s8(vget_high_s8(q16));
+    float32x4_t q0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+    float32x4_t q1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+    float32x4_t q2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+    float32x4_t q3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+    vst1q_f32(oh + 0u,  vaddq_f32(vld1q_f32(oh + 0u),  vmulq_n_f32(vmulq_n_f32(q0, dv), ej)));
+    vst1q_f32(oh + 4u,  vaddq_f32(vld1q_f32(oh + 4u),  vmulq_n_f32(vmulq_n_f32(q1, dv), ej)));
+    vst1q_f32(oh + 8u,  vaddq_f32(vld1q_f32(oh + 8u),  vmulq_n_f32(vmulq_n_f32(q2, dv), ej)));
+    vst1q_f32(oh + 12u, vaddq_f32(vld1q_f32(oh + 12u), vmulq_n_f32(vmulq_n_f32(q3, dv), ej)));
+}
+#elif defined(__wasm_simd128__)
+/* Accumulate 16 signed int8 values scaled by vdv then vej into oh[0..15] (0-ULP, zero FMA). */
+static inline void attn_acc_v_q8_16_wasm(float *oh, const uint8_t *qp, v128_t vdv, v128_t vej) {
+    v128_t q16 = wasm_v128_load(qp);
+    v128_t lo16 = wasm_i16x8_extend_low_i8x16(q16);
+    v128_t hi16 = wasm_i16x8_extend_high_i8x16(q16);
+    v128_t q0 = wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(lo16));
+    v128_t q1 = wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(lo16));
+    v128_t q2 = wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(hi16));
+    v128_t q3 = wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(hi16));
+    wasm_v128_store(oh + 0u,  wasm_f32x4_add(wasm_v128_load(oh + 0u),  wasm_f32x4_mul(vej, wasm_f32x4_mul(vdv, q0))));
+    wasm_v128_store(oh + 4u,  wasm_f32x4_add(wasm_v128_load(oh + 4u),  wasm_f32x4_mul(vej, wasm_f32x4_mul(vdv, q1))));
+    wasm_v128_store(oh + 8u,  wasm_f32x4_add(wasm_v128_load(oh + 8u),  wasm_f32x4_mul(vej, wasm_f32x4_mul(vdv, q2))));
+    wasm_v128_store(oh + 12u, wasm_f32x4_add(wasm_v128_load(oh + 12u), wasm_f32x4_mul(vej, wasm_f32x4_mul(vdv, q3))));
+}
+#endif
+
+/* Vectorized 0-ULP P*V accumulation for Q8_0 KV row: vd = dv * (float)q, then ot += ej * vd (zero FMA,
+ * zero reassociation of ej * dv so subnormal/overflow rounding matches scalar bit-for-bit). */
+static inline void attn_acc_v_q8_0(float *ot, const uint8_t *vp, float ej, uint32_t nb) {
+#if defined(__aarch64__)
+    for (uint32_t b = 0u; b < nb; b++) {
+        const uint8_t *vb = vp + (uint64_t)b * AMPK_Q8_0_BYTES;
+        float dv = ampk_neon_f16_to_f32(ampk_load_u16(vb));
+        float *ob = ot + 32u * b;
+        attn_acc_v_q8_16_neon(ob, vb + 2u, dv, ej);
+        attn_acc_v_q8_16_neon(ob + 16u, vb + 18u, dv, ej);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t vej = wasm_f32x4_splat(ej);
+    for (uint32_t b = 0u; b < nb; b++) {
+        const uint8_t *vb = vp + (uint64_t)b * AMPK_Q8_0_BYTES;
+        v128_t vdv = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(vb)));
+        float *ob = ot + 32u * b;
+        attn_acc_v_q8_16_wasm(ob, vb + 2u, vdv, vej);
+        attn_acc_v_q8_16_wasm(ob + 16u, vb + 18u, vdv, vej);
+    }
+#else
+    for (uint32_t b = 0u; b < nb; b++) {
+        const uint8_t *vb = vp + (uint64_t)b * AMPK_Q8_0_BYTES;
+        float dv = ampk_f16_to_f32(ampk_load_u16(vb));
+        for (uint32_t k = 0u; k < 32u; k++) {
+            float vd = dv * (float)(int8_t)vb[2u + k];
+            ot[32u * b + k] = ot[32u * b + k] + ej * vd;
+        }
+    }
+#endif
+}
+
 /* Causal or cross-attention work items over packed F16/Q8_0 KV storage (Section 5.6):
- * item = row * kv_heads + kvh. */
+ * item = row * kv_heads + kvh. Processes up to 4 GQA query heads per 64-pos KV tile so each KV tile
+ * stays L1-resident across shared query heads while preserving exact per-head FP operation order. */
 static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const attn_ctx *c = (const attn_ctx *)p;
     const ampk_model *m = c->m;
+    const ampk_tier *tier = m->tier;
     uint32_t heads = ampk_meta32(&m->pi, AMPK_M_HEADS);
     uint32_t kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
     uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
@@ -655,74 +754,73 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
         float *out_row = (float *)(void *)view_buf_row(m, c->v_out, row);
         const uint8_t *k_head = k_layer + (uint64_t)kh * c->head_stride;
         const uint8_t *v_head = v_layer + (uint64_t)kh * c->head_stride;
-        uint8_t q_a8[8u * AMPK_A8_32_BYTES]; /* per query head when kv_fmt == Q8_0 */
 
-        for (uint32_t qi = 0; qi < qpk; qi++) {
-            uint32_t qh = kh * qpk + qi;
-            const float *qp = q_row + (uint64_t)qh * hd;
-            if (kv_fmt == AMPK_DT_Q8_0) {
-                int rc = m->tier->quant_a8_32(qp, hd, q_a8);
-                if (rc != AMPK_OK) return rc;
+        for (uint32_t qi0 = 0u; qi0 < qpk; qi0 += 4u) {
+            uint32_t qc = (qpk - qi0 < 4u) ? (qpk - qi0) : 4u;
+            uint8_t q_a8[4u][8u * AMPK_A8_32_BYTES]; /* 1,152 B bounded stack for up to 4 GQA heads */
+            for (uint32_t ci = 0u; ci < qc; ci++) {
+                uint32_t qi = qi0 + ci;
+                if (kv_fmt == AMPK_DT_Q8_0) {
+                    int rc = tier->quant_a8_32(q_row + (uint64_t)(kh * qpk + qi) * hd, hd, q_a8[ci]);
+                    if (rc != AMPK_OK) return rc;
+                }
+                M_arr[qi] = 0.0f;
+                L_arr[qi] = 0.0f;
             }
-            float *sc = scores + (uint64_t)qi * 64u;
-            float *O = O_arr + (uint64_t)qi * hd;
-            float M = 0.0f, L = 0.0f;
-            for (uint32_t t0 = 0; t0 < vis; t0 += 64u) {
+            for (uint32_t t0 = 0u; t0 < vis; t0 += 64u) {
                 uint32_t tlen = (vis - t0 < 64u) ? (vis - t0) : 64u;
-                float m_t = 0.0f;
-                for (uint32_t j = 0; j < tlen; j++) {
-                    const uint8_t *kp = k_head + (uint64_t)(t0 + j) * c->row_bytes;
-                    float dot = (kv_fmt == AMPK_DT_F16) ? ampk_dot_f16_f32(kp, qp, hd)
-                                                        : m->tier->dot_q8_0(kp, q_a8, nb);
-                    float sj = dot * c->scale;
-                    if (!ampk_is_finite(sj)) return AMPK_ERR_NONFINITE;
-                    sc[j] = sj;
-                    m_t = (j == 0u) ? sj : ampk_fmax(m_t, sj);
-                }
-                float ep[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                float ot[256];
-                if (m->record_sp && m->pool && tid > 0u && item == begin && qi == 0u && t0 == 0u) {
-                    m->record_sp(m->pool, tid, (uintptr_t)&ot[0]);
-                }
-                for (uint32_t d = 0; d < hd; d++) ot[d] = 0.0f;
-                for (uint32_t j = 0; j < tlen; j++) {
-                    float ej = ampk_expdiff_f32(sc[j], m_t);
-                    ep[j & 7u] += ej;
-                    const uint8_t *vp = v_head + (uint64_t)(t0 + j) * c->row_bytes;
-                    if (kv_fmt == AMPK_DT_F16) {
-                        for (uint32_t d = 0; d < hd; d++) {
-                            float vd = ampk_f16_to_f32(ampk_load_u16(vp + 2u * d));
-                            ot[d] = ot[d] + ej * vd;
-                        }
+                for (uint32_t ci = 0u; ci < qc; ci++) {
+                    uint32_t qi = qi0 + ci;
+                    uint32_t qh = kh * qpk + qi;
+                    const float *qp = q_row + (uint64_t)qh * hd;
+                    float *sc = scores + (uint64_t)qi * 64u;
+                    float *O = O_arr + (uint64_t)qi * hd;
+                    float m_t = 0.0f;
+                    for (uint32_t j = 0u; j < tlen; j++) {
+                        const uint8_t *kp = k_head + (uint64_t)(t0 + j) * c->row_bytes;
+                        float dot = (kv_fmt == AMPK_DT_F16) ? ampk_dot_f16_f32(kp, qp, hd)
+                                                            : tier->dot_q8_0(kp, q_a8[ci], nb);
+                        float sj = dot * c->scale;
+                        if (!ampk_is_finite(sj)) return AMPK_ERR_NONFINITE;
+                        sc[j] = sj;
+                        m_t = (j == 0u) ? sj : ampk_fmax(m_t, sj);
+                    }
+                    float ep[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    float ot[256];
+                    if (m->record_sp && m->pool && tid > 0u && item == begin && qi == 0u && t0 == 0u) {
+                        m->record_sp(m->pool, tid, (uintptr_t)&ot[0]);
+                    }
+                    for (uint32_t d = 0u; d < hd; d++) ot[d] = 0.0f;
+                    for (uint32_t j = 0u; j < tlen; j++) {
+                        float ej = ampk_expdiff_f32(sc[j], m_t);
+                        ep[j & 7u] += ej;
+                        const uint8_t *vp = v_head + (uint64_t)(t0 + j) * c->row_bytes;
+                        if (kv_fmt == AMPK_DT_F16) attn_acc_v_f16(ot, vp, ej, hd);
+                        else attn_acc_v_q8_0(ot, vp, ej, nb);
+                    }
+                    float l_t = ((ep[0] + ep[1]) + (ep[2] + ep[3])) + ((ep[4] + ep[5]) + (ep[6] + ep[7]));
+                    if (t0 == 0u) {
+                        M_arr[qi] = m_t;
+                        L_arr[qi] = l_t;
+                        for (uint32_t d = 0u; d < hd; d++) O[d] = ot[d];
                     } else {
-                        for (uint32_t b = 0; b < nb; b++) {
-                            const uint8_t *vb = vp + (uint64_t)b * AMPK_Q8_0_BYTES;
-                            float dv = ampk_f16_to_f32(ampk_load_u16(vb));
-                            for (uint32_t k = 0; k < 32u; k++) {
-                                float vd = dv * (float)(int8_t)vb[2u + k];
-                                ot[32u * b + k] = ot[32u * b + k] + ej * vd;
-                            }
-                        }
+                        float m_new = ampk_fmax(M_arr[qi], m_t);
+                        float a = ampk_expdiff_f32(M_arr[qi], m_new);
+                        float b = ampk_expdiff_f32(m_t, m_new);
+                        L_arr[qi] = L_arr[qi] * a + l_t * b;
+                        ampk_attn_rescale_f32(O, ot, a, b, hd);
+                        M_arr[qi] = m_new;
                     }
                 }
-                float l_t = ((ep[0] + ep[1]) + (ep[2] + ep[3])) + ((ep[4] + ep[5]) + (ep[6] + ep[7]));
-                if (t0 == 0u) {
-                    M = m_t;
-                    L = l_t;
-                    for (uint32_t d = 0; d < hd; d++) O[d] = ot[d];
-                } else {
-                    float m_new = ampk_fmax(M, m_t);
-                    float a = ampk_expdiff_f32(M, m_new);
-                    float b = ampk_expdiff_f32(m_t, m_new);
-                    L = L * a + l_t * b;
-                    for (uint32_t d = 0; d < hd; d++) O[d] = O[d] * a + ot[d] * b;
-                    M = m_new;
-                }
             }
-            M_arr[qi] = M;
-            L_arr[qi] = L;
-            float *dst = out_row + (uint64_t)qh * hd;
-            for (uint32_t d = 0; d < hd; d++) dst[d] = O[d] / L;
+            for (uint32_t ci = 0u; ci < qc; ci++) {
+                uint32_t qi = qi0 + ci;
+                uint32_t qh = kh * qpk + qi;
+                const float *O = O_arr + (uint64_t)qi * hd;
+                float L = L_arr[qi];
+                float *dst = out_row + (uint64_t)qh * hd;
+                for (uint32_t d = 0u; d < hd; d++) dst[d] = O[d] / L;
+            }
         }
     }
     return AMPK_OK;

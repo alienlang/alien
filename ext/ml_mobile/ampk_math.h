@@ -9,6 +9,13 @@
 
 #include "ampk_numerics.h"
 #include "ampk_speech_abi.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#include "ampk_neon_f16.h"
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#include "ampk_wasm_f16.h"
+#endif
 
 static inline uint64_t ampk_f64_bits(double d) {
     uint64_t u;
@@ -330,32 +337,199 @@ static inline void ampk_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uin
 }
 
 /* Eight-partial dot product of binary16 weights widened exactly to binary32 with binary32 activations
- * (Section 5.5). */
+ * (Section 5.5). Precondition on AArch64: caller runs inside ampk_fenv_call (FPCR == 0) for fcvtl. */
 static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
+#if defined(__aarch64__)
+    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        uint16_t tmp[8];
+        AMPK_MEMCPY(tmp, w_f16 + 2u * e, 16);
+        uint16x8_t h8 = vld1q_u16(tmp);
+        float32x4_t w0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h8)));
+        float32x4_t w1 = vcvt_high_f32_f16(vreinterpretq_f16_u16(h8));
+        p03 = vaddq_f32(p03, vmulq_f32(w0, vld1q_f32(x + e)));
+        p47 = vaddq_f32(p47, vmulq_f32(w1, vld1q_f32(x + e + 4u)));
+    }
+    float p[8];
+    vst1q_f32(p, p03);
+    vst1q_f32(p + 4, p47);
+    for (; e < n; e++) {
+        float wv = ampk_neon_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
+        p[e & 7u] += wv * x[e];
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#elif defined(__wasm_simd128__)
+    v128_t p03 = wasm_f32x4_splat(0.0f), p47 = wasm_f32x4_splat(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        v128_t w0, w1;
+        ampk_wasm_f16x8_to_f32x4x2(w_f16 + 2u * e, &w0, &w1);
+        p03 = wasm_f32x4_add(p03, wasm_f32x4_mul(w0, wasm_v128_load(x + e)));
+        p47 = wasm_f32x4_add(p47, wasm_f32x4_mul(w1, wasm_v128_load(x + e + 4u)));
+    }
+    float p[8];
+    wasm_v128_store(p, p03);
+    wasm_v128_store(p + 4, p47);
+    for (; e < n; e++) {
+        float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
+        p[e & 7u] += wv * x[e];
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#else
     float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (size_t e = 0; e < n; e++) {
         float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
         p[e & 7u] += wv * x[e];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#endif
 }
 
 /* Eight-partial sum of squares of binary32 elements (Section 5.5). */
 static inline float ampk_sum_sq_f32(const float *x, size_t n) {
+#if defined(__aarch64__)
+    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        float32x4_t v0 = vld1q_f32(x + e);
+        float32x4_t v1 = vld1q_f32(x + e + 4u);
+        p03 = vaddq_f32(p03, vmulq_f32(v0, v0));
+        p47 = vaddq_f32(p47, vmulq_f32(v1, v1));
+    }
+    float p[8];
+    vst1q_f32(p, p03);
+    vst1q_f32(p + 4, p47);
+    for (; e < n; e++) p[e & 7u] += x[e] * x[e];
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#elif defined(__wasm_simd128__)
+    v128_t p03 = wasm_f32x4_splat(0.0f), p47 = wasm_f32x4_splat(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        v128_t v0 = wasm_v128_load(x + e);
+        v128_t v1 = wasm_v128_load(x + e + 4u);
+        p03 = wasm_f32x4_add(p03, wasm_f32x4_mul(v0, v0));
+        p47 = wasm_f32x4_add(p47, wasm_f32x4_mul(v1, v1));
+    }
+    float p[8];
+    wasm_v128_store(p, p03);
+    wasm_v128_store(p + 4, p47);
+    for (; e < n; e++) p[e & 7u] += x[e] * x[e];
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#else
     float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (size_t e = 0; e < n; e++) {
         p[e & 7u] += x[e] * x[e];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#endif
 }
 
 /* Eight-partial sum of binary32 elements (Section 5.5). */
 static inline float ampk_sum_f32(const float *x, size_t n) {
+#if defined(__aarch64__)
+    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        p03 = vaddq_f32(p03, vld1q_f32(x + e));
+        p47 = vaddq_f32(p47, vld1q_f32(x + e + 4u));
+    }
+    float p[8];
+    vst1q_f32(p, p03);
+    vst1q_f32(p + 4, p47);
+    for (; e < n; e++) p[e & 7u] += x[e];
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#elif defined(__wasm_simd128__)
+    v128_t p03 = wasm_f32x4_splat(0.0f), p47 = wasm_f32x4_splat(0.0f);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        p03 = wasm_f32x4_add(p03, wasm_v128_load(x + e));
+        p47 = wasm_f32x4_add(p47, wasm_v128_load(x + e + 4u));
+    }
+    float p[8];
+    wasm_v128_store(p, p03);
+    wasm_v128_store(p + 4, p47);
+    for (; e < n; e++) p[e & 7u] += x[e];
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#else
     float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (size_t e = 0; e < n; e++) {
         p[e & 7u] += x[e];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#endif
+}
+
+/* Eight-partial sum of squared differences sum((x[e] - mean)^2) (Section 5.5, LayerNorm). */
+static inline float ampk_sum_sq_diff_f32(const float *x, float mean, size_t n) {
+#if defined(__aarch64__)
+    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
+    float32x4_t vm = vdupq_n_f32(mean);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        float32x4_t d0 = vsubq_f32(vld1q_f32(x + e), vm);
+        float32x4_t d1 = vsubq_f32(vld1q_f32(x + e + 4u), vm);
+        p03 = vaddq_f32(p03, vmulq_f32(d0, d0));
+        p47 = vaddq_f32(p47, vmulq_f32(d1, d1));
+    }
+    float p[8];
+    vst1q_f32(p, p03);
+    vst1q_f32(p + 4, p47);
+    for (; e < n; e++) {
+        float d = x[e] - mean;
+        p[e & 7u] += d * d;
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#elif defined(__wasm_simd128__)
+    v128_t p03 = wasm_f32x4_splat(0.0f), p47 = wasm_f32x4_splat(0.0f);
+    v128_t vm = wasm_f32x4_splat(mean);
+    size_t e = 0;
+    for (; e + 8u <= n; e += 8u) {
+        v128_t d0 = wasm_f32x4_sub(wasm_v128_load(x + e), vm);
+        v128_t d1 = wasm_f32x4_sub(wasm_v128_load(x + e + 4u), vm);
+        p03 = wasm_f32x4_add(p03, wasm_f32x4_mul(d0, d0));
+        p47 = wasm_f32x4_add(p47, wasm_f32x4_mul(d1, d1));
+    }
+    float p[8];
+    wasm_v128_store(p, p03);
+    wasm_v128_store(p + 4, p47);
+    for (; e < n; e++) {
+        float d = x[e] - mean;
+        p[e & 7u] += d * d;
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#else
+    float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t e = 0; e < n; e++) {
+        float d = x[e] - mean;
+        p[e & 7u] += d * d;
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+#endif
+}
+
+/* Online-softmax tile rescale O[d] = O[d] * a + ot[d] * b (separate multiplies + add, zero FMA). */
+static inline void ampk_attn_rescale_f32(float *o, const float *ot, float a, float b, uint32_t hd) {
+#if defined(__aarch64__)
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) {
+        float32x4_t t0 = vmulq_n_f32(vld1q_f32(o + d), a);
+        float32x4_t t1 = vmulq_n_f32(vld1q_f32(ot + d), b);
+        vst1q_f32(o + d, vaddq_f32(t0, t1));
+    }
+    for (; d < hd; d++) o[d] = o[d] * a + ot[d] * b;
+#elif defined(__wasm_simd128__)
+    v128_t va = wasm_f32x4_splat(a), vb = wasm_f32x4_splat(b);
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) {
+        v128_t t0 = wasm_f32x4_mul(wasm_v128_load(o + d), va);
+        v128_t t1 = wasm_f32x4_mul(wasm_v128_load(ot + d), vb);
+        wasm_v128_store(o + d, wasm_f32x4_add(t0, t1));
+    }
+    for (; d < hd; d++) o[d] = o[d] * a + ot[d] * b;
+#else
+    for (uint32_t d = 0u; d < hd; d++) o[d] = o[d] * a + ot[d] * b;
+#endif
 }
 
 #endif /* AMPK_MATH_H */
