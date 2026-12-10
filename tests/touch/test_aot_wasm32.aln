@@ -1,9 +1,11 @@
 ;;; tests/touch/test_aot_wasm32.aln -- Unit tests for Direct Wasm32 AOT emitter, encoder, and inline stubs
 ;;; Pure (--caps io --strict-types). Covers touch.aot_wasm32, touch.aot_wasm32_enc, and touch.aot_wasm32_stubs.
 
+(import touch.fe :as fe)
 (import touch.aot_wasm32 :as wa)
 (import touch.aot_wasm32_enc :as we)
 (import touch.aot_wasm32_link :as wl)
+(import touch.aot_wasm32_opt :as wo)
 (import touch.aot_wasm32_stubs :as ws)
 
 ;; Assert predicate holds or raise descriptive failure.
@@ -48,7 +50,11 @@
          (f-frz (ws/build-local-freeze-fn 12))
          (f-lt (ws/build-local-arith-fn 0 10))
          (f-bor (ws/build-local-arith-fn 0 15))
-         (f-max (ws/build-local-arith-fn 0 18)))
+         (f-max (ws/build-local-arith-fn 0 18))
+         (f-v5 (ws/build-local-mk-vec-n-fn 28 5 nil))
+         (f-v6 (ws/build-local-mk-vec-n-fn 28 6 nil))
+         (f-s1 (ws/build-local-mk-struct-n-fn 36 1))
+         (f-s4 (ws/build-local-mk-struct-n-fn 36 4)))
     (and (assert-true (fx> (len f-trap) 2) "local trap stub non-empty")
          (assert-true (fx> (len f-ptr) 10) "local obj-ptr stub non-empty")
          (assert-true (fx> (len f-pair) 10) "local mk-pair stub non-empty")
@@ -65,7 +71,23 @@
          (assert-true (fx> (len f-frz) 10) "local freeze stub non-empty")
          (assert-true (fx> (len f-lt) 10) "local cmp stub non-empty")
          (assert-true (fx> (len f-bor) 10) "local bitwise stub non-empty")
-         (assert-true (fx> (len f-max) 10) "local minmax stub non-empty"))))
+         (assert-true (fx> (len f-max) 10) "local minmax stub non-empty")
+         (assert-true (fx> (len f-v5) 10) "local mk-vec5 stub non-empty")
+         (assert-true (fx> (len f-v6) (len f-v5)) "local mk-vec6 larger than mk-vec5")
+         (assert-true (fx> (len f-s1) 10) "local mk-struct1 stub non-empty")
+         (assert-true (fx> (len f-s4) (len f-s1)) "local mk-struct4 larger than mk-struct1"))))
+
+;; Verify aot_wasm32_opt preserves metered case dispatch even for constant scrutinees.
+(def- test-opt-case-metering () -> bool
+  (let ((src (cat "(def init () -> i64 (let ((x 2)) (case x (1 10) (2 20) (else 30))))\n"
+                  "(def update ((s i64) (ev Event)) (cons s nil))\n"
+                  "(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n")))
+    (match (fe/fe-compile src)
+      ((fe/FeErr _ m) (assert-true nil (cat "fe-compile case metering fixture: " m)))
+      ((fe/FeOk m)
+       (let ((folded (wo/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))))
+         (assert-true (match folded ((fe/MECase _ _ _) t) (_ nil))
+                      "MECase with constant scrutinee must stay metered at runtime"))))))
 
 ;; Minimal valid AlienTouch counter app source for end-to-end Wasm32 AOT emission.
 (def- sample-touch-app () -> str
@@ -170,6 +192,7 @@
   (progn
     (test-encoder)
     (test-stubs)
+    (test-opt-case-metering)
     (test-aot-emit)
     (test-w24b-peephole-and-stubs)
     (print "AOT_WASM32_TESTS_OK")
