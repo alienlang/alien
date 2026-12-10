@@ -1,0 +1,373 @@
+;;; audio_rt.x64_regalloc -- structured liveness analysis and bitmask linear-scan register/spill pool
+;;; for `audio_rt.emit_x64_expr` (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md section 2.2).
+;;; Pure (--caps none --strict-types).
+;;; Allocates up to 10 float/vector `SLet` locals in XMM `xmm4..xmm13` (reserving `xmm0..xmm3` for temps,
+;;; `xmm14 = 0x7FFFFFFF`, `xmm15 = 0xF2000000`) and up to 4 integer/mask/loop-counter locals in GPR
+;;; `r8..r11` (reserving `rax/rcx/rdx/rsi/rdi` for temps/idiv/shifts and `rbx/r12..r15` for ABI roles),
+;;; recycling dead registers at exact last-use statement indices and reusing 16-byte stack spill slots.
+(module audio_rt.x64_regalloc
+  (export
+    LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
+    LocPool lp-new lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
+    lp-free-vregs lp-free-gregs
+    compute-last-use compute-last-use-ext
+    stmts-peak-regs collect-v4-consts)
+
+  (import audio_rt.ir :as ir)
+
+  ;; Allocated storage for one IR `SLet` local or loop counter.
+  ;; `is-reg`: `t` -> register number in `idx` (`8..11` for int/mask, `4..13` for float/vec);
+  ;; `is-reg`: `nil` -> 16-byte stack spill slot index (`rsp + loc-base + idx * 16`).
+  (struct LocSlot
+    (is-reg bool)
+    (idx i64)
+    (ty ir/Ty))
+
+  ;; Bitmask-backed register and spill-slot pool tracked across a function.
+  ;; `used-g`: 4-bit mask of live GPR locals (`bit k` -> `r[8 + k]`, `k in 0..3`).
+  ;; `used-v`: 10-bit mask of live XMM locals (`bit k` -> `xmm[4 + k]`, `k in 0..9`).
+  ;; `used-s`: currently live 16-byte spill slot indices (`>= 0`).
+  ;; `max-s` / `max-v`: monotonic high-water counts across the entire function.
+  (struct LocPool
+    (used-g i64)
+    (used-v i64)
+    (used-s (list i64))
+    (max-s i64)
+    (max-v i64))
+
+  ;; Fresh empty `LocPool`.
+  (def lp-new () -> LocPool (make-LocPool 0 0 nil 0 0))
+
+  ;; Maximum stack spill slots used (16 bytes each).
+  (def lp-max-spills ((lp LocPool)) -> i64 (LocPool-max-s lp))
+
+  ;; Maximum XMM local register index + 1 touched.
+  (def lp-used-vregs ((lp LocPool)) -> i64 (LocPool-max-v lp))
+
+  ;; Restore live-set masks back to `base` while preserving `cur`'s high-water `max-s` and `max-v`.
+  (def lp-reset-to ((base LocPool) (cur LocPool)) -> LocPool
+    (let ((ms (if (fx> (LocPool-max-s cur) (LocPool-max-s base)) (LocPool-max-s cur) (LocPool-max-s base)))
+          (mv (if (fx> (LocPool-max-v cur) (LocPool-max-v base)) (LocPool-max-v cur) (LocPool-max-v base))))
+      (make-LocPool (LocPool-used-g base) (LocPool-used-v base) (LocPool-used-s base) ms mv)))
+
+  ;; Count clear bits in `mask` across `0..limit-1`.
+  (def- count-free-bits ((mask i64) (i i64) (limit i64) (acc i64)) -> i64
+    (if (fx>= i limit) acc
+      (count-free-bits mask (fx+ i 1) limit (if (fx= (fxand mask (fxshl 1 i)) 0) (fx+ acc 1) acc))))
+
+  ;; Number of currently free XMM registers in `lp` (out of 10: `xmm4..xmm13`).
+  (def lp-free-vregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-v lp) 0 10 0))
+
+  ;; Number of currently free GPR registers in `lp` (out of 4: `r8..r11`).
+  (def lp-free-gregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-g lp) 0 4 0))
+
+  ;; Find lowest clear bit in `mask` within `[0, limit)`, or `-1` if full.
+  (def- first-free-bit ((mask i64) (i i64) (limit i64)) -> i64
+    (cond
+      ((fx>= i limit) -1)
+      ((fx= (fxand mask (fxshl 1 i)) 0) i)
+      (t (first-free-bit mask (fx+ i 1) limit))))
+
+  ;; Find smallest non-negative integer not present in `used`.
+  (def- first-free-slot ((used (list i64)) (cand i64)) -> i64
+    (if (null (member cand used)) cand (first-free-slot used (fx+ cand 1))))
+
+  ;; Remove `v` from integer list `xs`.
+  (def- remove-int ((xs (list i64)) (v i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) v) (remove-int (cdr xs) v acc))
+      (t (remove-int (cdr xs) v (cons (car xs) acc)))))
+
+  ;; Allocate a register up to XMM cap `max-v` (clamped to `0..10`), else allocate a 16-byte stack spill slot.
+  (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
+    (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+          (cap-v (cond ((fx> max-v 10) 10) ((fx< max-v 0) 0) (t max-v)))
+          (ug (LocPool-used-g lp))
+          (uv (LocPool-used-v lp))
+          (us (LocPool-used-s lp))
+          (ms (LocPool-max-s lp))
+          (mv (LocPool-max-v lp)))
+      (if is-fp
+        (let ((bit (first-free-bit uv 0 cap-v)))
+          (if (fx>= bit 0)
+            (let* ((uv1 (fxor uv (fxshl 1 bit)))
+                   (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))
+              (cons (make-LocSlot t (fx+ 4 bit) ty) (make-LocPool ug uv1 us ms mv1)))
+            (let* ((si (first-free-slot us 0))
+                   (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
+              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv)))))
+        (let ((bit (first-free-bit ug 0 4)))
+          (if (fx>= bit 0)
+            (cons (make-LocSlot t (fx+ 8 bit) ty)
+                  (make-LocPool (fxor ug (fxshl 1 bit)) uv us ms mv))
+            (let* ((si (first-free-slot us 0))
+                   (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
+              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv))))))))
+
+  ;; Allocate a register (`xmm4..xmm13` / `r8..r11`), or spill slot when full.
+  (def lp-alloc ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool) (lp-alloc-cap lp ty 10))
+
+  ;; Release `sl` back to `lp` (never reduces high-water `max-s` or `max-v`; ignores remat slots `idx < 0`).
+  (def lp-free ((lp LocPool) (sl LocSlot)) -> LocPool
+    (let ((ty (LocSlot-ty sl))
+          (idx (LocSlot-idx sl))
+          (ug (LocPool-used-g lp))
+          (uv (LocPool-used-v lp))
+          (us (LocPool-used-s lp))
+          (ms (LocPool-max-s lp))
+          (mv (LocPool-max-v lp)))
+      (cond
+        ((LocSlot-is-reg sl)
+         (if (or (ir/ty-float-p ty) (ir/ty-vector-p ty))
+           (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (fx- idx 4)))) us ms mv)
+           (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (fx- idx 8)))) uv us ms mv)))
+        ((fx< idx 0) lp)
+        (t (make-LocPool ug uv (remove-int us idx nil) ms mv)))))
+
+  ;; Release every `LocSlot` in `sls`.
+  (def lp-free-list ((lp LocPool) (sls (list LocSlot))) -> LocPool
+    (if (null sls) lp (lp-free-list (lp-free lp (car sls)) (cdr sls))))
+
+  ;; ---- Structured Liveness (Last-Use Analysis) ----
+
+  ;; Record a use of `nm` at statement index `idx`, keeping the rightmost index.
+  (def- record-use ((acc (map str i64)) (nm str) (idx i64)) -> (map str i64)
+    (if-some (prev (map-get acc nm))
+      (if (fx> idx prev) (map-put acc nm idx) acc)
+      (map-put acc nm idx)))
+
+  ;; Record all variable names referenced by `IExpr` at `idx`.
+  (def- iexpr-uses ((ix ir/IExpr) (idx i64) (acc (map str i64))) -> (map str i64)
+    (match ix
+      ((ir/IVar nm) (record-use acc nm idx))
+      ((ir/IAdd a b) (iexpr-uses b idx (iexpr-uses a idx acc)))
+      ((ir/IMulc _ a) (iexpr-uses a idx acc))
+      ((ir/IMask _ a) (iexpr-uses a idx acc))
+      ((ir/IClamp _ _ a) (iexpr-uses a idx acc))
+      (_ acc)))
+
+  ;; Record all variable names referenced by `Expr` at `idx`.
+  (def- expr-uses ((e ir/Expr) (idx i64) (acc (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (record-use acc nm idx))
+      ((ir/XIdx ix) (iexpr-uses ix idx acc))
+      ((ir/XLoad _ _ ix) (iexpr-uses ix idx acc))
+      ((ir/XBlockIn _ ix) (iexpr-uses ix idx acc))
+      ((ir/XDelayRead _ d) (expr-uses d idx acc))
+      ((ir/XFBin _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XFUn _ _ a) (expr-uses a idx acc))
+      ((ir/XFma _ a b c) (expr-uses c idx (expr-uses b idx (expr-uses a idx acc))))
+      ((ir/XFCmp _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XIBin _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XIUn _ _ a) (expr-uses a idx acc))
+      ((ir/XICmp _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XSelect _ m a b) (expr-uses b idx (expr-uses a idx (expr-uses m idx acc))))
+      ((ir/XGuard _ a r) (expr-uses r idx (expr-uses a idx acc)))
+      ((ir/XCvt _ _ _ a) (expr-uses a idx acc))
+      ((ir/XSplat _ a) (expr-uses a idx acc))
+      ((ir/XExtract _ _ a) (expr-uses a idx acc))
+      ((ir/XInsert _ _ a v) (expr-uses v idx (expr-uses a idx acc)))
+      ((ir/XHadd _ a) (expr-uses a idx acc))
+      (_ acc)))
+
+  ;; Filtered `iexpr-uses` skipping lexically shadowed names.
+  (def- iexpr-uses-filt ((ix ir/IExpr) (idx i64) (shadow (list str)) (acc (map str i64))) -> (map str i64)
+    (match ix
+      ((ir/IVar nm) (if (null (member nm shadow)) (record-use acc nm idx) acc))
+      ((ir/IAdd a b) (iexpr-uses-filt b idx shadow (iexpr-uses-filt a idx shadow acc)))
+      ((ir/IMulc _ a) (iexpr-uses-filt a idx shadow acc))
+      ((ir/IMask _ a) (iexpr-uses-filt a idx shadow acc))
+      ((ir/IClamp _ _ a) (iexpr-uses-filt a idx shadow acc))
+      (_ acc)))
+
+  ;; Filtered `expr-uses` skipping lexically shadowed names.
+  (def- expr-uses-filt ((e ir/Expr) (idx i64) (shadow (list str)) (acc (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (if (null (member nm shadow)) (record-use acc nm idx) acc))
+      ((ir/XIdx ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XLoad _ _ ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XBlockIn _ ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XDelayRead _ d) (expr-uses-filt d idx shadow acc))
+      ((ir/XFBin _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XFUn _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XFma _ a b c) (expr-uses-filt c idx shadow (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc))))
+      ((ir/XFCmp _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XIBin _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XIUn _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XICmp _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XSelect _ m a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow (expr-uses-filt m idx shadow acc))))
+      ((ir/XGuard _ a r) (expr-uses-filt r idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XCvt _ _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XSplat _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XExtract _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XInsert _ _ a v) (expr-uses-filt v idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XHadd _ a) (expr-uses-filt a idx shadow acc))
+      (_ acc)))
+
+  ;; Record all variable references inside nested statement list `ss` attributed to outer statement index `idx`.
+  (def- nested-uses ((ss (list ir/Stmt)) (idx i64) (shadow (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null ss) acc
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (nested-uses (cdr ss) idx (cons nm shadow) (expr-uses-filt e idx shadow acc)))
+        ((ir/SSet nm e)
+         (let* ((a1 (expr-uses-filt e idx shadow acc))
+                (a2 (if (null (member nm shadow)) (record-use a1 nm idx) a1)))
+           (nested-uses (cdr ss) idx shadow a2)))
+        ((ir/SStore _ _ ix v)
+         (nested-uses (cdr ss) idx shadow (expr-uses-filt v idx shadow (iexpr-uses-filt ix idx shadow acc))))
+        ((ir/SIf c th el)
+         (nested-uses (cdr ss) idx shadow
+                      (nested-uses el idx shadow (nested-uses th idx shadow (expr-uses-filt c idx shadow acc)))))
+        ((ir/SFor vn _ body)
+         (nested-uses (cdr ss) idx shadow (nested-uses body idx (cons vn shadow) acc)))
+        ((ir/SLoopExit vn _ test body)
+         (let ((sh1 (cons vn shadow)))
+           (nested-uses (cdr ss) idx shadow (nested-uses body idx sh1 (expr-uses-filt test idx sh1 acc)))))
+        ((ir/SOut _ e) (nested-uses (cdr ss) idx shadow (expr-uses-filt e idx shadow acc)))
+        ((ir/SDelayWrite _ v) (nested-uses (cdr ss) idx shadow (expr-uses-filt v idx shadow acc))))))
+
+  ;; Backward pass computing `def-idx -> last-use-idx` for every `SLet` in `ss`.
+  (def- scan-back ((rev-ss (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (map i64 i64))) -> (map i64 i64)
+    (if (null rev-ss) defs
+      (let* ((st (car rev-ss))
+             (defs1 (match st
+                      ((ir/SLet nm _ _)
+                       (let ((lu (or (map-get live nm) idx)))
+                         (map-put defs idx (if (fx> lu idx) lu idx))))
+                      (_ defs)))
+             (live1 (match st
+                      ((ir/SLet nm _ e) (expr-uses e idx (map-del live nm)))
+                      ((ir/SSet nm e) (record-use (expr-uses e idx live) nm idx))
+                      ((ir/SStore _ _ ix v) (expr-uses v idx (iexpr-uses ix idx live)))
+                      ((ir/SIf c th el)
+                       (nested-uses el idx nil (nested-uses th idx nil (expr-uses c idx live))))
+                      ((ir/SFor vn _ body) (nested-uses body idx (list vn) live))
+                      ((ir/SLoopExit vn _ test body)
+                       (nested-uses body idx (list vn) (expr-uses-filt test idx (list vn) live)))
+                      ((ir/SOut _ e) (expr-uses e idx live))
+                      ((ir/SDelayWrite _ v) (expr-uses v idx live)))))
+        (scan-back (cdr rev-ss) (fx- idx 1) live1 defs1))))
+
+  ;; Compute `stmt-index -> last-use-stmt-index` for every `SLet` in `ss`.
+  (def compute-last-use ((ss (list ir/Stmt))) -> (map i64 i64)
+    (scan-back (reverse ss) (fx- (len ss) 1) (map) (map)))
+
+  ;; Compute last-use map for hoisted statement list `hs` consumed by `body-ss`.
+  (def compute-last-use-ext ((hs (list ir/Stmt)) (body-ss (list ir/Stmt))) -> (map i64 i64)
+    (let* ((n (len hs))
+           (live-out (nested-uses body-ss n nil (map))))
+      (scan-back (reverse hs) (fx- n 1) live-out (map))))
+
+  ;; ---- Peak Register Usage & Hot `TF32x4` Splat Constant Scanner ----
+
+  ;; Maximum of two fixnums.
+  (def- rmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Increment map counter `m[k]` by `delta`.
+  (def- map-inc ((m (map i64 i64)) (k i64) (delta i64)) -> (map i64 i64)
+    (map-put m k (fx+ (or (map-get m k) 0) delta)))
+
+  ;; Simulate live XMM/GPR counts over `ss` with `lu-map`, returning `(peak-v . peak-g)`.
+  (def- peak-loop ((ss (list ir/Stmt)) (idx i64) (lu (map i64 i64))
+                   (cur-v i64) (cur-g i64) (pv i64) (pg i64)
+                   (fv (map i64 i64)) (fg (map i64 i64))) -> (pair i64 i64)
+    (if (null ss) (cons pv pg)
+      (let* ((st (car ss))
+             (r
+               (match st
+                 ((ir/SLet _ ty _)
+                  (let* ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+                         (end-i (or (map-get lu idx) idx))
+                         (cv1 (if is-fp (fx+ cur-v 1) cur-v))
+                         (cg1 (if is-fp cur-g (fx+ cur-g 1)))
+                         (fv1 (if is-fp (map-inc fv end-i 1) fv))
+                         (fg1 (if is-fp fg (map-inc fg end-i 1))))
+                    (cons (cons cv1 cg1) (cons (cons (rmax pv cv1) (rmax pg cg1)) (cons fv1 fg1)))))
+                 ((ir/SIf _ th el)
+                  (let* ((pt (stmts-peak-regs th)) (pe (stmts-peak-regs el))
+                         (pv1 (rmax pv (fx+ cur-v (rmax (car pt) (car pe)))))
+                         (pg1 (rmax pg (fx+ cur-g (rmax (cdr pt) (cdr pe))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 ((ir/SFor _ _ body)
+                  (let* ((pb (stmts-peak-regs body))
+                         (pv1 (rmax pv (fx+ cur-v (car pb))))
+                         (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 ((ir/SLoopExit _ _ _ body)
+                  (let* ((pb (stmts-peak-regs body))
+                         (pv1 (rmax pv (fx+ cur-v (car pb))))
+                         (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 (_ (cons (cons cur-v cur-g) (cons (cons pv pg) (cons fv fg))))))
+             (cv2 (fx- (car (car r)) (or (map-get (car (cdr (cdr r))) idx) 0)))
+             (cg2 (fx- (cdr (car r)) (or (map-get (cdr (cdr (cdr r))) idx) 0))))
+        (peak-loop (cdr ss) (fx+ idx 1) lu cv2 cg2 (car (car (cdr r))) (cdr (car (cdr r)))
+                   (car (cdr (cdr r))) (cdr (cdr (cdr r)))))))
+
+  ;; Return exact `(peak-vregs . peak-gregs)` needed by `ss` under last-use recycling.
+  (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
+    (peak-loop ss 0 (compute-last-use ss) 0 0 0 0 (map) (map)))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies from `e` (`bits -> score`).
+  (def- scan-v4-expr ((e ir/Expr) (acc (map i64 i64))) -> (map i64 i64)
+    (match e
+      ((ir/XSplat ty a)
+       (if (equal ty (ir/TF32x4))
+         (match a
+           ((ir/XF32 bits) (let ((u (fxand bits 4294967295))) (map-inc acc u (if (fx= u 0) 1 4))))
+           (_ (scan-v4-expr a acc)))
+         (scan-v4-expr a acc)))
+      ((ir/XFBin _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XFUn _ _ a) (scan-v4-expr a acc))
+      ((ir/XFma _ a b c) (scan-v4-expr c (scan-v4-expr b (scan-v4-expr a acc))))
+      ((ir/XFCmp _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XIBin _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XIUn _ _ a) (scan-v4-expr a acc))
+      ((ir/XICmp _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XSelect _ m a b) (scan-v4-expr b (scan-v4-expr a (scan-v4-expr m acc))))
+      ((ir/XGuard _ a r) (scan-v4-expr r (scan-v4-expr a acc)))
+      ((ir/XCvt _ _ _ a) (scan-v4-expr a acc))
+      ((ir/XExtract _ _ a) (scan-v4-expr a acc))
+      ((ir/XInsert _ _ a v) (scan-v4-expr v (scan-v4-expr a acc)))
+      ((ir/XHadd _ a) (scan-v4-expr a acc))
+      ((ir/XDelayRead _ d) (scan-v4-expr d acc))
+      (_ acc)))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies across `ss`.
+  (def- scan-v4-stmts ((ss (list ir/Stmt)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet _ _ e) (scan-v4-expr e acc))
+                  ((ir/SSet _ e) (scan-v4-expr e acc))
+                  ((ir/SStore _ _ _ v) (scan-v4-expr v acc))
+                  ((ir/SIf c th el) (scan-v4-stmts el (scan-v4-stmts th (scan-v4-expr c acc))))
+                  ((ir/SFor _ _ body) (scan-v4-stmts body acc))
+                  ((ir/SLoopExit _ _ test body) (scan-v4-stmts body (scan-v4-expr test acc)))
+                  ((ir/SOut _ e) (scan-v4-expr e acc))
+                  ((ir/SDelayWrite _ v) (scan-v4-expr v acc)))))
+        (scan-v4-stmts (cdr ss) a1))))
+
+  ;; Pick highest-scoring `(key . score)` not in `picked` with `score >= min-s`.
+  (def- pick-best-i64 ((ks (list i64)) (m (map i64 i64)) (picked (list i64)) (min-s i64)
+                       (best-k i64) (best-s i64)) -> (pair i64 i64)
+    (if (null ks) (cons best-k best-s)
+      (let* ((k (car ks)) (sc (or (map-get m k) 0)))
+        (if (and (null (member k picked)) (fx>= sc min-s) (fx> sc best-s))
+          (pick-best-i64 (cdr ks) m picked min-s k sc)
+          (pick-best-i64 (cdr ks) m picked min-s best-k best-s)))))
+
+  ;; Take top `cap` highest-scoring keys from `m`.
+  (def- top-k-i64 ((ks (list i64)) (m (map i64 i64)) (cap i64) (min-s i64)
+                   (skip (list i64)) (acc (list i64))) -> (list i64)
+    (if (fx<= cap 0) (reverse acc)
+      (let ((b (pick-best-i64 ks m (append skip acc) min-s -1 0)))
+        (if (fx<= (cdr b) 0) (reverse acc)
+          (top-k-i64 ks m (fx- cap 1) min-s skip (cons (car b) acc))))))
+
+  ;; Collect top `cap` hottest `TF32x4` splat bit patterns in `ss` (excluding `skip-m`, score `>= min-s`).
+  (def collect-v4-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
+    (if (fx<= cap 0) nil
+      (let ((m (scan-v4-stmts ss (map))))
+        (top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil)))))
