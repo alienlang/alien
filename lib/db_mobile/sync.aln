@@ -1101,7 +1101,6 @@
              (peek-children-batch (cdr fr) rep depth (fx- cap 1) (cons (ReqChildren tid pref) items))
              (reverse items))))))
 
-  ;; Decide next request from active SyncPass state WITHOUT mutating frontier/push cursor before ack (tail-rec).
   ;; Update SyncPass state fields while preserving peer-id, pass-id, req-seq, and clearing paused/outstanding.
   (def- pass-set-rt ((p SyncPass) (rt i64) (rem i64) (ph PassPhase) (ptbls (list FrontierItem))
                       (fr (list FrontierItem)) (xf PassXfer)) -> SyncPass
@@ -1117,6 +1116,7 @@
     (and (fx= (ft/prefix-depth a) (ft/prefix-depth b))
          (fx= (rg/mixedkey-cmp (ft/prefix-key a) (ft/prefix-key b)) 0)))
 
+  ;; Decide next request from active SyncPass state WITHOUT mutating frontier/push cursor before ack (tail-rec).
   (def- advance-pass ((p SyncPass) (rep SyncReplica) (gid i64) (skew bool)) -> PassStep
     (match (syncpass-phase p)
       ((PhaseDone) (PassDone p rep skew))

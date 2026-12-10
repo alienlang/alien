@@ -2,14 +2,14 @@
   "opt_level": "-O1",
   "profiles": {
     "core": {
-      "aarch64_text_data_gzip9_bytes": 377301,
+      "aarch64_text_data_gzip9_bytes": 377609,
       "wasm32_code_by_module": {
         "<other>": 2147,
         "<runtime>": 130781,
         "db.types": 4021,
         "db_mobile.admit": 23333,
-        "db_mobile.codec": 38633,
-        "db_mobile.engine": 108536,
+        "db_mobile.codec": 38632,
+        "db_mobile.engine": 108552,
         "db_mobile.ffi_lib": 1206,
         "db_mobile.ffi_slot": 6020,
         "db_mobile.live": 14754,
@@ -17,26 +17,26 @@
         "db_mobile.proto": 14848,
         "db_mobile.query": 72172,
         "db_mobile.recover": 32747,
-        "db_mobile.registers": 44865,
+        "db_mobile.registers": 44863,
         "db_mobile.scalar": 1253,
         "db_mobile.segment": 29984,
         "db_mobile.step_codec": 41792,
-        "db_mobile.step_core": 45518,
-        "db_mobile.step_local": 31918,
-        "db_mobile.step_open": 34969,
+        "db_mobile.step_core": 45516,
+        "db_mobile.step_local": 31920,
+        "db_mobile.step_open": 35788,
         "db_mobile.step_state": 15379,
-        "db_mobile.sync": 114251,
+        "db_mobile.sync": 114249,
         "db_mobile.sync_codec": 70090,
-        "db_mobile.sync_persist": 33427,
+        "db_mobile.sync_persist": 33425,
         "db_mobile.sync_tree": 17499,
-        "db_mobile.validate": 28858
+        "db_mobile.validate": 28850
       },
-      "wasm32_gzip9_bytes": 370637,
-      "wasm32_raw_bytes": 1015273,
+      "wasm32_gzip9_bytes": 370927,
+      "wasm32_raw_bytes": 1016315,
       "wasm32_runtime_code_bytes": 130781
     },
     "full": {
-      "aarch64_text_data_gzip9_bytes": 512569,
+      "aarch64_text_data_gzip9_bytes": 512859,
       "wasm32_code_by_module": {
         "<other>": 2206,
         "<runtime>": 163652,
@@ -63,7 +63,7 @@
         "db_mobile.step_core": 46454,
         "db_mobile.step_full": 21562,
         "db_mobile.step_local": 31927,
-        "db_mobile.step_open": 34987,
+        "db_mobile.step_open": 35807,
         "db_mobile.step_search": 22664,
         "db_mobile.step_state": 17485,
         "db_mobile.sync": 114262,
@@ -73,12 +73,12 @@
         "db_mobile.validate": 28865,
         "db_mobile.vector": 54234
       },
-      "wasm32_gzip9_bytes": 510825,
-      "wasm32_raw_bytes": 1392146,
+      "wasm32_gzip9_bytes": 511130,
+      "wasm32_raw_bytes": 1393188,
       "wasm32_runtime_code_bytes": 163652
     },
     "local": {
-      "aarch64_text_data_gzip9_bytes": 277158,
+      "aarch64_text_data_gzip9_bytes": 277586,
       "wasm32_code_by_module": {
         "<other>": 2147,
         "<runtime>": 128539,
@@ -96,17 +96,17 @@
         "db_mobile.scalar": 1253,
         "db_mobile.segment": 30004,
         "db_mobile.step_codec": 41792,
-        "db_mobile.step_local": 48670,
-        "db_mobile.step_open": 34956,
+        "db_mobile.step_local": 48869,
+        "db_mobile.step_open": 35776,
         "db_mobile.step_state": 14812,
         "db_mobile.validate": 28867
       },
-      "wasm32_gzip9_bytes": 259849,
-      "wasm32_raw_bytes": 697336,
+      "wasm32_gzip9_bytes": 260130,
+      "wasm32_raw_bytes": 698577,
       "wasm32_runtime_code_bytes": 128539
     },
     "search": {
-      "aarch64_text_data_gzip9_bytes": 458007,
+      "aarch64_text_data_gzip9_bytes": 458247,
       "wasm32_code_by_module": {
         "<other>": 2146,
         "<runtime>": 131858,
@@ -131,7 +131,7 @@
         "db_mobile.step_codec": 42155,
         "db_mobile.step_core": 46319,
         "db_mobile.step_local": 31924,
-        "db_mobile.step_open": 34977,
+        "db_mobile.step_open": 35797,
         "db_mobile.step_search": 23184,
         "db_mobile.step_state": 17479,
         "db_mobile.sync": 114252,
@@ -140,8 +140,8 @@
         "db_mobile.sync_tree": 17499,
         "db_mobile.validate": 28865
       },
-      "wasm32_gzip9_bytes": 451878,
-      "wasm32_raw_bytes": 1245928,
+      "wasm32_gzip9_bytes": 452202,
+      "wasm32_raw_bytes": 1246970,
       "wasm32_runtime_code_bytes": 131858
     }
   }
