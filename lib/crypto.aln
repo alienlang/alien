@@ -745,15 +745,12 @@
   (def hkdf-extract ((salt str) (ikm str)) -> str
     (hmac-sha256 (if (fx= (len salt) 0) (zero-bytes 32) salt) ikm))
 
-  ;; Generate RFC 5869 HKDF-Expand blocks T(1)..T(n) reusing precomputed HMAC midstates and context.
-  (def- hkdf-expand-loop ((in-st Sha256State) (out-st Sha256State) (info str) (n i64) (i i64)
-                          (prev str) (acc (list str)) (k i64-vec) (ctx !i64-vec)) -> str
+  ;; Generate RFC 5869 HKDF-Expand blocks T(1)..T(n) reusing the native precomputed HMAC-SHA256 midstate.
+  (def- hkdf-expand-loop ((mid str) (info str) (n i64) (i i64) (prev str) (acc (list str))) -> str
     (if (fx> i n)
       (bytes-concat (reverse acc))
-      (let* (((ctx !i64-vec) (hmac-sha256-into in-st out-st (cat prev info (bytes-byte i)) k ctx))
-             (blk (sha256-words-to-bytes (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3)
-                                         (at ctx 4) (at ctx 5) (at ctx 6) (at ctx 7))))
-        (hkdf-expand-loop in-st out-st info n (fx+ i 1) blk (cons blk acc) k ctx))))
+      (let ((blk (bytes-hmac-sha256-mac mid (cat prev info (bytes-byte i)))))
+        (hkdf-expand-loop mid info n (fx+ i 1) blk (cons blk acc)))))
 
   ;; Perform RFC 5869 HKDF-Expand with SHA-256, rejecting negative lengths or L > 255 * 32.
   (def hkdf-expand ((prk str) (info str) (length i64)) -> (res/Result str str)
@@ -761,11 +758,13 @@
       ((fx< length 0) (res/Err "crypto: hkdf length must be non-negative"))
       ((fx> length 8160) (res/Err "crypto: hkdf length exceeds 255 * 32"))
       ((fx= length 0) (res/Ok ""))
+      ((fx<= length 32)
+       (let ((t1 (hmac-sha256 prk (cat info (bytes-byte 1)))))
+         (res/Ok (if (fx= length 32) t1 (sub t1 0 length)))))
       (t
        (let* ((n (fx/ (fx+ length 31) 32))
-              (k (sha256-k))
-              (mid (hmac-sha256-prep prk k)))
-         (res/Ok (sub (hkdf-expand-loop (car mid) (cdr mid) info n 1 "" nil k (i64-vec-make 72 0)) 0 length))))))
+              (mid (bytes-hmac-sha256-init prk)))
+         (res/Ok (sub (hkdf-expand-loop mid info n 1 "" nil) 0 length))))))
 
   ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-256.
   (def hkdf-sha256 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
