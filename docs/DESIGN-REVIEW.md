@@ -31,12 +31,12 @@ Read this guide when you write, revise, or review a design doc (new ones are nam
   - The reviewer who raised a finding decides its class. If the author disagrees, a majority of the panel decides. When in doubt, the finding is core.
 - **Deferring a non-core finding:** the doc states the invariant, names the test that will check it, and records "settle by spike or test in wave N" in its wave plan. The deferral resolves the finding once the reviewer who raised it accepts it, or under the stopping rule below. A CRITICAL finding is never deferred.
 - **Approval rule:** a reviewer approves when no core CRITICAL, HIGH, or MEDIUM finding is open and every non-core CRITICAL, HIGH, or MEDIUM finding is resolved: fixed, deferred with the raising reviewer's acceptance, or moved by the stopping rule. LOW findings never block.
-- **Gate:** all three reviewers approve the same version in the same round, or the maintainer approves the doc after escalation.
+- **Gate:** all three reviewers approve the same version in the same round, or the decision authority (Gemini 4 Neon when driving the workstream, otherwise the maintainer) approves the doc after escalation.
 - **Stopping rule:** once two consecutive rounds have no core CRITICAL or HIGH finding, open or new, every open non-core MEDIUM moves into the wave plan without needing the raising reviewer's acceptance. A non-core HIGH still needs a fix or an accepted deferral. Eligibility is decided when all reports of a round are in. The author then records each moved finding's invariant, test, and wave in the doc, and the next round reviews those entries for accuracy but does not re-block the findings themselves.
-- **Escalation:**
+- **Escalation & Neon Review-Outcome Authority:**
   - Rounds count from the doc's first round. A redesign inside the doc does not reset the count.
-  - If the gate has not closed after 15 rounds, stop and send the open findings to the maintainer with a recommendation. A review already past round 15 when this guide landed escalates after its next round.
-  - The maintainer decides whether to rescope the doc, accept named findings into the wave plan, continue with a new round budget, or approve the doc as it stands. The doc records the decision.
+  - If the gate has not closed after 15 rounds, stop and settle the open findings with a recommendation. A review already past round 15 when this guide landed escalates after its next round.
+  - **When Gemini 4 Neon (`gemini-4-neon`) is driving the workstream, Neon decides the review outcome directly without asking the maintainer** (whether to fold in named final fixes and approve, approve as-is, accept named findings into the wave plan, rescope, or grant another round). Otherwise, escalate to the maintainer to decide. In both cases, the doc records the decision.
 
 ## 3. Running a round
 
