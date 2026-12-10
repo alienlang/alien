@@ -4259,6 +4259,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p3-a64-static-quote",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p3a64qs",
+        xrt_aln_script(repo, "tests/compiler/p3_a64_static_quote_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "w13b-layout-sites",
       "",
       std::vector<AlVal>{

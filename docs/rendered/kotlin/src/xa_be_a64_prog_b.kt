@@ -520,11 +520,11 @@ fun xaBeA64InitQuotesLoop(quos: Any?, maxSlot: Any?, cmod: Any?, acc: Any?): Any
     }
 }
 
-// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
-// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
-// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
-fun xaBeA64InitProgramIrAs(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?): Any? {
-    val qr = xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0L, cmod, null)
+// Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
+// symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
+// all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
+fun xaBeA64InitProgramCore(initlbl: Any?, allowskip: Any?, cmod: Any?, rquos: Any?, topFn: Any?, fnLblMap: Any?): Any? {
+    val qr = xaBeA64InitQuotesLoop(rquos, 0L, cmod, null)
     val nq0 = nth(0L, qr)
     val cmod1 = nth(1L, qr)
     val quocodeRev = nth(2L, qr)
@@ -637,9 +637,9 @@ fun xaBeA64InitProgramIrAs(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: An
     return Pair(nth(2L, st4), reverse(nth(0L, st4)))
 }
 
-// Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
+// Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 fun xaBeA64InitProgramIr(cmod: Any?, topFn: Any?, fnLblMap: Any?): Any? {
-    return xaBeA64InitProgramIrAs("xa_init_program", true, cmod, topFn, fnLblMap)
+    return xaBeA64InitProgramQsDispatch(cmod, topFn, fnLblMap)
 }
 
 // Demand-driven runtime call-graph shaker: keeps only rt-mod functions reachable from

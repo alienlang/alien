@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2371,6 +2371,8 @@ pub fn xa_be_a64_form_size(form: Val, pos: Val) -> Val {
         }
     } else if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("adrp-lbl") || __xar_case_k == sym("adrp-add-lbl") || __xar_case_k == sym("adrp-ldr-lbl") || __xar_case_k == sym("adrp-str-lbl") || __xar_case_k == sym("adr-ldr-w") || __xar_case_k == sym("adr-ldr-h") || __xar_case_k == sym("adr-ldr-b") || __xar_case_k == sym("adr-str-w") || __xar_case_k == sym("adr-str-h") || __xar_case_k == sym("adr-str-b") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
         8
+    } else if __xar_case_k == sym("qs-chk") {
+        12
     } else {
         4
     }
@@ -2943,14 +2945,312 @@ pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls
     }
 }
 
+/// Build a map of static quote IDs from `(qid . datum)` list `sq` for O(1) filtering.
+// local
+fn xa_be_a64_qs_qid_set(sq: Val, m: Val) -> Val {
+    if sq.is_none() {
+        m
+    } else {
+        xa_be_a64_qs_qid_set(tail(sq), map_put(m, head(head(sq)), true))
+    }
+}
+
+/// Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
+/// decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
+/// and store the 64-bit value at `[x2+dst-off]`.
+// local
+fn xa_be_a64_qs_fix_field_ir(src_off: Val, dst_off: Val, sfx: Val, acc: Val) -> Val {
+    let la = concat(".Lxa_qs_fa", sfx);
+    let lb = concat(".Lxa_qs_fb", sfx);
+    let lc = concat(".Lxa_qs_fc", sfx);
+    let le = concat(".Lxa_qs_fe", sfx);
+    xa_rev_prepend(
+        vec![
+            vec![sym("ldr-w"), 0, 7, src_off],
+            vec![sym("and-bm"), 9, 0, 0, 2],
+            vec![sym("cmp-i"), 9, 1],
+            vec![sym("bcond"), "ne", la],
+            vec![sym("ubfm"), 0, 0, 3, 63],
+            vec![sym("add-r-lsl"), 0, 0, 0, 1],
+            vec![sym("add-r-lsl"), 0, 6, 0, 3],
+            vec![sym("add-i"), 0, 0, 1],
+            vec![sym("b"), le],
+            vec![sym("lbl"), la],
+            vec![sym("cmp-i"), 9, 2],
+            vec![sym("bcond"), "ne", lb],
+            vec![sym("ubfm"), 0, 0, 3, 63],
+            vec![sym("ldr-rx"), 0, 8, 0, 1],
+            vec![sym("ldr-x"), 0, 0, 0],
+            vec![sym("b"), le],
+            vec![sym("lbl"), lb],
+            vec![sym("cmp-i"), 9, 4],
+            vec![sym("bcond"), "ne", lc],
+            vec![sym("ubfm"), 0, 0, 3, 63],
+            vec![sym("ldr-rx"), 0, 8, 0, 1],
+            vec![sym("add-i"), 0, 0, 2],
+            vec![sym("b"), le],
+            vec![sym("lbl"), lc],
+            vec![sym("sbfm"), 0, 0, 0, 31],
+            vec![sym("lbl"), le],
+            vec![sym("str-x"), 0, 2, dst_off]
+        ],
+        acc
+    )
+}
+
+/// Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
+/// `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
+/// ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
+/// root slot, and publishes `[xa_qs_state] = 1` with release `stlr`.
+pub fn xa_be_a64_qs_routines_ir() -> Val {
+    let __th_1 = None;
+    let __th_2 = xa_rev_prepend(
+        vec![
+            vec![sym("lbl"), "xa_qs_chk"],
+            vec![sym("stp-pre"), 16, 17, 31, -2],
+            vec![sym("adr-lbl"), 16, "xa_qs_state"],
+            vec![sym("ldar-x"), 17, 16],
+            vec![sym("cbz"), 17, ".Lxa_qs_slow"],
+            vec![sym("ldp-post"), 16, 17, 31, 2],
+            vec![sym("ret")],
+            vec![sym("lbl"), ".Lxa_qs_slow"],
+            vec![sym("sub-i"), 31, 31, 112],
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("stp-off"), 6, 7, 31, 6],
+            vec![sym("stp-off"), 8, 9, 31, 8],
+            vec![sym("mrs-sysreg"), 17, 23056],
+            vec![sym("stp-off"), 10, 17, 31, 10],
+            vec![sym("stp-off"), 29, 30, 31, 12],
+            vec![sym("mov-rr"), 3, 16],
+            vec![sym("add-i"), 4, 3, 8],
+            vec![sym("movz"), 5, 1, 0],
+            vec![sym("lbl"), ".Lxa_qs_retry"],
+            vec![sym("ldar-x"), 0, 3],
+            vec![sym("cbnz"), 0, ".Lxa_qs_out"],
+            vec![sym("ldaxr-x"), 0, 4],
+            vec![sym("cbnz"), 0, ".Lxa_qs_spin"],
+            vec![sym("stlxr-x"), 1, 5, 4],
+            vec![sym("cbnz"), 1, ".Lxa_qs_spin"],
+            vec![sym("ldar-x"), 0, 3],
+            vec![sym("cbnz"), 0, ".Lxa_qs_unlock"],
+            vec![sym("bl"), "xa_qs_fix"],
+            vec![sym("stlr-x"), 5, 3],
+            vec![sym("lbl"), ".Lxa_qs_unlock"],
+            vec![sym("movz"), 0, 0, 0],
+            vec![sym("stlr-x"), 0, 4],
+            vec![sym("b"), ".Lxa_qs_out"],
+            vec![sym("lbl"), ".Lxa_qs_spin"],
+            vec![sym("clrex")],
+            vec![sym("yield")],
+            vec![sym("b"), ".Lxa_qs_retry"],
+            vec![sym("lbl"), ".Lxa_qs_out"],
+            vec![sym("ldp-off"), 29, 30, 31, 12],
+            vec![sym("ldp-off"), 10, 17, 31, 10],
+            vec![sym("msr-sysreg"), 17, 23056],
+            vec![sym("ldp-off"), 8, 9, 31, 8],
+            vec![sym("ldp-off"), 6, 7, 31, 6],
+            vec![sym("ldp-off"), 4, 5, 31, 4],
+            vec![sym("ldp-off"), 2, 3, 31, 2],
+            vec![sym("ldp-off"), 0, 1, 31, 0],
+            vec![sym("add-i"), 31, 31, 112],
+            vec![sym("ldp-post"), 16, 17, 31, 2],
+            vec![sym("ret")],
+            vec![sym("lbl"), "xa_qs_fix"],
+            vec![sym("adr-lbl"), 6, "xa_qs_cells"],
+            vec![sym("mov-rr"), 2, 6],
+            vec![sym("adr-lbl"), 7, "xqp_all"],
+            vec![sym("ldr-x"), 1, 3, 24],
+            vec![sym("adr-lbl"), 8, "xa_qs_src"],
+            vec![sym("movz"), 10, 6152, 0],
+            vec![sym("lbl"), ".Lxa_qs_cell"],
+            vec![sym("cbz"), 1, ".Lxa_qs_roots"],
+            vec![sym("str-x"), 10, 2, 0]
+        ],
+        __th_1
+    );
+    let __th_3 = xa_be_a64_qs_fix_field_ir(0, 8, "a", __th_2);
+    let __th_4 = xa_be_a64_qs_fix_field_ir(4, 16, "d", __th_3);
+    let __th_5 = xa_rev_prepend(
+        vec![
+            vec![sym("add-i"), 7, 7, 8],
+            vec![sym("add-i"), 2, 2, 24],
+            vec![sym("sub-i"), 1, 1, 1],
+            vec![sym("b"), ".Lxa_qs_cell"],
+            vec![sym("lbl"), ".Lxa_qs_roots"],
+            vec![sym("adr-lbl"), 7, "xa_qs_roots"],
+            vec![sym("ldr-x"), 1, 3, 32],
+            vec![sym("lbl"), ".Lxa_qs_rloop"],
+            vec![sym("cbz"), 1, ".Lxa_qs_done"],
+            vec![sym("ldr-x"), 0, 7, 0],
+            vec![sym("add-r"), 0, 0, 6],
+            vec![sym("ldr-x"), 9, 7, 8],
+            vec![sym("str-x"), 0, 9, 0],
+            vec![sym("add-i"), 7, 7, 16],
+            vec![sym("sub-i"), 1, 1, 1],
+            vec![sym("b"), ".Lxa_qs_rloop"],
+            vec![sym("lbl"), ".Lxa_qs_done"],
+            vec![sym("ret")]
+        ],
+        __th_4
+    );
+    reverse(__th_5)
+}
+
+/// Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`.
+pub fn xa_be_a64_qs_roots_set(data_forms: Val, in_roots: Val, m: Val) -> Val {
+    if data_forms.is_none() {
+        m
+    } else {
+        let f = head(data_forms);
+        let op = (if pairp(f) { head(f) } else { None });
+        if al_eq(op, sym("lbl")) {
+            let nm = nth(1, f);
+            if (nm == "xa_qs_roots") {
+                xa_be_a64_qs_roots_set(tail(data_forms), true, m)
+            } else if al_truthy(&(in_roots)) {
+                m
+            } else {
+                xa_be_a64_qs_roots_set(tail(data_forms), None, m)
+            }
+        } else if (al_truthy(&(in_roots)) &&
+            (al_eq(op, sym("addr")) || al_eq(op, sym("u64-lbl"))) &&
+            stringp(nth(1, f))) {
+            xa_be_a64_qs_roots_set(tail(data_forms), true, map_put(m, nth(1, f), true))
+        } else {
+            xa_be_a64_qs_roots_set(tail(data_forms), in_roots, m)
+        }
+    }
+}
+
+/// Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`.
+pub fn xa_be_a64_qs_shift_bss_pairs(pairs: Val, base: Val, acc: Val) -> Val {
+    if pairs.is_none() {
+        acc
+    } else {
+        let p = head(pairs);
+        xa_be_a64_qs_shift_bss_pairs(tail(pairs), base, cons(cons(head(p), al_wrap((base + tail(p)))), acc))
+    }
+}
+
+/// True when any string operand in `ops` is a static quote slot in `qs-set`.
+// local
+fn xa_be_a64_qs_ops_in_set_p(ops: Val, qs_set: Val) -> Val {
+    if (!pairp(ops)) {
+        None
+    } else if (stringp(head(ops)) && qs_set.contains_key(head(ops))) {
+        true
+    } else {
+        xa_be_a64_qs_ops_in_set_p(tail(ops), qs_set)
+    }
+}
+
+/// Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
+/// `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
+// local
+fn xa_be_a64_qs_rewrite_obj_code(forms: Val, qs_set: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if (pairp(f) && al_eq(head(f), sym("adr-ldr-x")) && qs_set.contains_key(nth(2, f))) {
+            xa_be_a64_qs_rewrite_obj_code(tail(forms), qs_set, cons(
+                f,
+                cons(
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    cons(vec![sym("bl"), "xa_qs_chk"], cons(vec![sym("stp-pre"), 29, 30, 31, -2], acc))
+                )
+            ))
+        } else if (pairp(f) &&
+            (!(al_eq(head(f), sym("lbl")))) &&
+            al_truthy(&(xa_be_a64_qs_ops_in_set_p(tail(f), qs_set)))) {
+            panic!("{}", concat("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: ", head(f).to_string()));
+        } else {
+            xa_be_a64_qs_rewrite_obj_code(tail(forms), qs_set, cons(f, acc))
+        }
+    }
+}
+
+/// Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
+pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+    xa_be_a64_init_program_core(
+        initlbl,
+        allowskip,
+        cmod,
+        reverse(xa_cmod_xcmquos(cmod)),
+        top_fn,
+        fn_lbl_map
+    )
+}
+
+/// Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
+pub fn xa_be_a64_init_program_qs_dispatch(cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+    let sq = if al_truthy(&(xa_cmod_sandbox_p(cmod))) {
+        None
+    } else {
+        xa_qs_static_quos(reverse(xa_cmod_xcmquos(cmod)), None)
+    };
+    if sq.is_none() {
+        xa_be_a64_init_program_ir_as("xa_init_program", true, cmod, top_fn, fn_lbl_map)
+    } else {
+        xa_be_a64_init_program_qs(cmod, sq, top_fn, fn_lbl_map)
+    }
+}
+
+/// Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
+/// unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
+pub fn xa_be_a64_init_program_qs(cmod: Val, sq: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+    let st0 = vec![
+        cmod,
+        HashMap::new(),
+        None,
+        0,
+        HashMap::new(),
+        None,
+        0,
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        0
+    ];
+    let ir = xa_qs_images_loop(sq, None, st0);
+    let st1 = al_at(ir, 1);
+    let qmod1 = al_at(st1, 0);
+    let ncells = al_at(st1, 10);
+    let packed = bytes_concat(reverse(al_at(st1, 9)));
+    let eager = xa_qs_eager_quos(reverse(xa_cmod_xcmquos(qmod1)), xa_be_a64_qs_qid_set(sq, HashMap::new()), None);
+    let ipr = xa_be_a64_init_program_core("xa_init_program", true, qmod1, eager, top_fn, fn_lbl_map);
+    let mod1 = head(ipr);
+    let qs_data = xa_qs_data(al_at(ir, 0), al_at(st1, 5), reverse(al_at(st1, 2)), packed, ncells, mod1);
+    let mod2 = xa_be_a64_cmod_set_data(mod1, xa_rev_prepend(qs_data, xa_cmod_xcmdata(mod1)));
+    cons(mod2, xa_append_fast(tail(ipr), xa_be_a64_qs_routines_ir()))
+}
+
 /// Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
-pub fn xa_be_a64_emit_obj_bundle(code_forms: Val, data_forms: Val, bss_size: Val, global_defs: Val, ext_syms: Val, tgt_desc: Val, opts: Val) -> Val {
+pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: Val, global_defs: Val, ext_syms: Val, tgt_desc: Val, opts: Val) -> Val {
+    let dsplit = xa_rt_bss_split(data_forms0, sym("lbl"), sym("zeros"));
+    let data_forms = head(dsplit);
+    let ubss_sz = head(tail(dsplit));
+    let ubss_base = (if (ubss_sz > 0) { xa_be_a64_align_up(bss_size0, 16) } else { bss_size0 });
+    let bss_size = al_wrap((ubss_base + ubss_sz));
+    let qs_set = xa_be_a64_qs_roots_set(data_forms, None, HashMap::new());
+    let code_forms = if (qs_set.len() > 0) {
+        xa_be_a64_qs_rewrite_obj_code(code_forms0, qs_set, None)
+    } else {
+        code_forms0
+    };
     let cinfo = xa_be_a64_layout_code_fixpoint(code_forms, 0, 0);
     let text_lbls = nth(1, cinfo);
     let wcode = nth(2, cinfo);
     let dlay = xa_be_a64_layout_loop(data_forms, 0, 0, None, HashMap::new());
     let data_lbls = tail(dlay);
-    let extra_bss = xa_be_a64_obj_opt(opts, sym("bss-lbls"), None);
+    let extra_bss0 = xa_be_a64_obj_opt(opts, sym("bss-lbls"), None);
+    let extra_bss = if (ubss_sz > 0) {
+        xa_be_a64_qs_shift_bss_pairs(tail(tail(dsplit)), ubss_base, extra_bss0)
+    } else {
+        extra_bss0
+    };
     let bss_pairs = cons(cons("xa_bss_base", 0), extra_bss);
     let bss_lbls = xa_be_a64_obj_bss_map(bss_pairs, HashMap::new());
     let ext_set0 = xa_be_a64_obj_ext_set(ext_syms, HashMap::new());

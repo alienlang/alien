@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget_ex/4, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv_ex/6, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/4, xa_be_a64_push_resolved_chunks/3, xa_be_a64_par_merge_packed_parts/6, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_link_runtime_packed/4, xa_be_a64_link_runtime_parts/4, xa_be_a64_link_acr_packed/3, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1]).
+-export([xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget_ex/4, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv_ex/6, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_qs_guard_fn_ir/3, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/6, xa_be_a64_push_resolved_chunks/4, xa_be_a64_par_merge_packed_parts/6, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_link_runtime_packed/4, xa_be_a64_link_runtime_parts/4, xa_be_a64_link_acr_packed/3, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1]).
 
 %% Read a block's 29-bit live-in mask from either a dense `i64-vec` or sparse map (`0` when unset/oob).
 % local
@@ -3620,6 +3620,7 @@ xa_be_a64_fn_layout_loop_ext(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs, Fn
                             false ->
                                 Sz_1 = case Op of
                                     AlCase_1 when AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-str-x'; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= 'tbnz-far' -> 8;
+                                    'qs-chk' -> 12;
                                     AlCase_2 when AlCase_2 =:= bcond; AlCase_2 =:= cbz; AlCase_2 =:= cbnz -> Lbl = al_nth(2, Form),
                                     case (is_list(Lbl) andalso (not maps:is_key(Lbl, FnStrLbls))) of
                                         true -> 8;
@@ -3710,6 +3711,7 @@ xa_be_a64_fn_layout_loop(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs) ->
                             false ->
                                 Sz_1 = case Op of
                                     AlCase_1 when AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-str-x'; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= 'tbnz-far' -> 8;
+                                    'qs-chk' -> 12;
                                     _ -> 4
                                 end,
                                 case (Pending =:= nil orelse Pending =:= []) of
@@ -3892,6 +3894,37 @@ xa_be_a64_fn_enc_rel_br(Base, Lbl, PcVaddr, Ltbl, Gtbl, Widx, Acc, Rels) ->
         false -> [al_cons(xa_pk_u32(0), Acc) | al_cons([b26, Widx, Lbl, Base], Rels)]
     end.
 
+%% Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+% local
+xa_be_a64_fn_enc_bcond_far(Cc, Lbl, Pos, Fenv, Widx, Acc, Rels) ->
+    case (xa_be_a64_cc_code(Cc) >= 14) of
+        true ->
+            Pr = xa_be_a64_fn_enc_rel_br(
+                335544320,
+                Lbl,
+                al_wrap((al_at(Fenv, 0) + Pos)),
+                al_at(Fenv, 1),
+                al_at(Fenv, 2),
+                Widx,
+                Acc,
+                Rels
+            ),
+            al_cons(al_cons(xa_pk_u32(3573751839), al_car(Pr)), al_cdr(Pr));
+        false ->
+            Inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(Cc)),
+            W0 = xa_be_a64_u32((1409286144 bor (al_wrap((2 bsl 5)) bor Inv))),
+            xa_be_a64_fn_enc_rel_br(
+                335544320,
+                Lbl,
+                al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                al_at(Fenv, 1),
+                al_at(Fenv, 2),
+                al_wrap((Widx + 1)),
+                al_cons(xa_pk_u32(W0), Acc),
+                Rels
+            )
+    end.
+
 %% Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 % local
 xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
@@ -4006,58 +4039,61 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                     al_cons(Arel_3, Rels),
                     al_wrap((Widx + 2))
                 );
-                'bcond-far' -> Cc = al_car(al_cdr(Form)),
-                Lbl = al_nth(2, Form),
-                C = xa_be_a64_cc_code(Cc),
-                case (C >= 14) of
-                    true -> Pr = xa_be_a64_fn_enc_rel_br(
-                        335544320,
-                        Lbl,
-                        al_wrap((al_at(Fenv, 0) + Pos)),
-                        al_at(Fenv, 1),
-                        al_at(Fenv, 2),
-                        Widx,
-                        Acc,
-                        Rels
-                    ),
-                    xa_be_a64_fn_encode_loop_env(
-                        al_cdr(Forms),
-                        al_wrap((Pos + 8)),
-                        Fenv,
-                        al_cons(xa_pk_u32(3573751839), al_car(Pr)),
-                        al_cdr(Pr),
-                        al_wrap((Widx + 2))
-                    );
-                    false -> Inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(Cc)),
-                    W0 = xa_be_a64_u32((1409286144 bor (al_wrap((2 bsl 5)) bor Inv))),
-                    Pr_1 = xa_be_a64_fn_enc_rel_br(
-                        335544320,
-                        Lbl,
-                        al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
-                        al_at(Fenv, 1),
-                        al_at(Fenv, 2),
-                        al_wrap((Widx + 1)),
-                        al_cons(xa_pk_u32(W0), Acc),
-                        Rels
-                    ),
-                    xa_be_a64_fn_encode_loop_env(
-                        al_cdr(Forms),
-                        al_wrap((Pos + 8)),
-                        Fenv,
-                        al_car(Pr_1),
-                        al_cdr(Pr_1),
-                        al_wrap((Widx + 2))
-                    )
-                end;
+                'qs-chk' -> WStp = xa_pk_u32(xa_be_a64_inst_word(['stp-pre', 29, 30, 31, -2], 0, nil)),
+                WLdp = xa_pk_u32(xa_be_a64_inst_word(['ldp-post', 29, 30, 31, 2], 0, nil)),
+                xa_be_a64_fn_encode_loop_env(
+                    al_cdr(Forms),
+                    al_wrap((Pos + 12)),
+                    Fenv,
+                    [WLdp | [xa_pk_u32(0) | al_cons(WStp, Acc)]],
+                    al_cons(['qs-chk', Widx, al_car(al_cdr(Form)), nil], Rels),
+                    al_wrap((Widx + 3))
+                );
+                'bcond-far' -> Pr = xa_be_a64_fn_enc_bcond_far(al_car(al_cdr(Form)), al_nth(2, Form), Pos, Fenv, Widx, Acc, Rels),
+                xa_be_a64_fn_encode_loop_env(
+                    al_cdr(Forms),
+                    al_wrap((Pos + 8)),
+                    Fenv,
+                    al_car(Pr),
+                    al_cdr(Pr),
+                    al_wrap((Widx + 2))
+                );
                 AlCase_2 when AlCase_2 =:= 'cbz-far'; AlCase_2 =:= 'cbnz-far' -> InvBase = case (Op =:= 'cbnz-far') of
                     true -> 3019898880;
                     false -> 3036676096
                 end,
                 R = xa_be_a64_chk_reg31(al_car(al_cdr(Form)), "cbz rt"),
-                W0_1 = xa_be_a64_u32((InvBase bor (al_wrap((2 bsl 5)) bor R))),
-                Pr_2 = xa_be_a64_fn_enc_rel_br(
+                W0 = xa_be_a64_u32((InvBase bor (al_wrap((2 bsl 5)) bor R))),
+                Pr_1 = xa_be_a64_fn_enc_rel_br(
                     335544320,
                     al_nth(2, Form),
+                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                    al_at(Fenv, 1),
+                    al_at(Fenv, 2),
+                    al_wrap((Widx + 1)),
+                    al_cons(xa_pk_u32(W0), Acc),
+                    Rels
+                ),
+                xa_be_a64_fn_encode_loop_env(
+                    al_cdr(Forms),
+                    al_wrap((Pos + 8)),
+                    Fenv,
+                    al_car(Pr_1),
+                    al_cdr(Pr_1),
+                    al_wrap((Widx + 2))
+                );
+                AlCase_3 when AlCase_3 =:= 'tbz-far'; AlCase_3 =:= 'tbnz-far' -> InvBase_1 = case (Op =:= 'tbnz-far') of
+                    true -> 905969664;
+                    false -> 922746880
+                end,
+                B = xa_be_a64_chk_u(al_nth(2, Form), 63, "tbz bit"),
+                B5 = (B bsr 5),
+                B40 = (B band 31),
+                R_1 = xa_be_a64_chk_reg31(al_car(al_cdr(Form)), "tbz rt"),
+                W0_1 = xa_be_a64_u32((InvBase_1 bor (al_wrap((B5 bsl 31)) bor (al_wrap((B40 bsl 19)) bor (al_wrap((2 bsl 5)) bor R_1))))),
+                Pr_2 = xa_be_a64_fn_enc_rel_br(
+                    335544320,
+                    al_nth(3, Form),
                     al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
                     al_at(Fenv, 1),
                     al_at(Fenv, 2),
@@ -4073,38 +4109,11 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                     al_cdr(Pr_2),
                     al_wrap((Widx + 2))
                 );
-                AlCase_3 when AlCase_3 =:= 'tbz-far'; AlCase_3 =:= 'tbnz-far' -> InvBase_1 = case (Op =:= 'tbnz-far') of
-                    true -> 905969664;
-                    false -> 922746880
-                end,
-                B = xa_be_a64_chk_u(al_nth(2, Form), 63, "tbz bit"),
-                B5 = (B bsr 5),
-                B40 = (B band 31),
-                R_1 = xa_be_a64_chk_reg31(al_car(al_cdr(Form)), "tbz rt"),
-                W0_2 = xa_be_a64_u32((InvBase_1 bor (al_wrap((B5 bsl 31)) bor (al_wrap((B40 bsl 19)) bor (al_wrap((2 bsl 5)) bor R_1))))),
-                Pr_3 = xa_be_a64_fn_enc_rel_br(
-                    335544320,
-                    al_nth(3, Form),
-                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
-                    al_at(Fenv, 1),
-                    al_at(Fenv, 2),
-                    al_wrap((Widx + 1)),
-                    al_cons(xa_pk_u32(W0_2), Acc),
-                    Rels
-                ),
-                xa_be_a64_fn_encode_loop_env(
-                    al_cdr(Forms),
-                    al_wrap((Pos + 8)),
-                    Fenv,
-                    al_car(Pr_3),
-                    al_cdr(Pr_3),
-                    al_wrap((Widx + 2))
-                );
                 AlCase_4 when AlCase_4 =:= b; AlCase_4 =:= bl -> Base = case (Op =:= b) of
                     true -> 335544320;
                     false -> 2483027968
                 end,
-                Pr_4 = xa_be_a64_fn_enc_rel_br(
+                Pr_3 = xa_be_a64_fn_enc_rel_br(
                     Base,
                     al_car(al_cdr(Form)),
                     al_wrap((al_at(Fenv, 0) + Pos)),
@@ -4118,61 +4127,26 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                     al_cdr(Forms),
                     al_wrap((Pos + 4)),
                     Fenv,
-                    al_car(Pr_4),
-                    al_cdr(Pr_4),
+                    al_car(Pr_3),
+                    al_cdr(Pr_3),
                     al_wrap((Widx + 1))
                 );
-                bcond -> Lbl_1 = al_nth(2, Form),
+                bcond -> Lbl = al_nth(2, Form),
                 case ((not al_null(al_at(Fenv, 3))) andalso
-                    is_list(Lbl_1) andalso
-                    (not maps:is_key(Lbl_1, al_at(Fenv, 3)))) of
+                    is_list(Lbl) andalso
+                    (not maps:is_key(Lbl, al_at(Fenv, 3)))) of
                     true ->
-                        Cc_1 = al_car(al_cdr(Form)),
-                        C_1 = xa_be_a64_cc_code(Cc_1),
-                        case (C_1 >= 14) of
-                            true ->
-                                Pr_5 = xa_be_a64_fn_enc_rel_br(
-                                    335544320,
-                                    Lbl_1,
-                                    al_wrap((al_at(Fenv, 0) + Pos)),
-                                    al_at(Fenv, 1),
-                                    al_at(Fenv, 2),
-                                    Widx,
-                                    Acc,
-                                    Rels
-                                ),
-                                xa_be_a64_fn_encode_loop_env(
-                                    al_cdr(Forms),
-                                    al_wrap((Pos + 8)),
-                                    Fenv,
-                                    al_cons(xa_pk_u32(3573751839), al_car(Pr_5)),
-                                    al_cdr(Pr_5),
-                                    al_wrap((Widx + 2))
-                                );
-                            false ->
-                                Inv_1 = xa_be_a64_cc_code(xa_be_a64_invert_cc(Cc_1)),
-                                W0_3 = xa_be_a64_u32((1409286144 bor (al_wrap((2 bsl 5)) bor Inv_1))),
-                                Pr_6 = xa_be_a64_fn_enc_rel_br(
-                                    335544320,
-                                    Lbl_1,
-                                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
-                                    al_at(Fenv, 1),
-                                    al_at(Fenv, 2),
-                                    al_wrap((Widx + 1)),
-                                    al_cons(xa_pk_u32(W0_3), Acc),
-                                    Rels
-                                ),
-                                xa_be_a64_fn_encode_loop_env(
-                                    al_cdr(Forms),
-                                    al_wrap((Pos + 8)),
-                                    Fenv,
-                                    al_car(Pr_6),
-                                    al_cdr(Pr_6),
-                                    al_wrap((Widx + 2))
-                                )
-                        end;
+                        Pr_4 = xa_be_a64_fn_enc_bcond_far(al_car(al_cdr(Form)), Lbl, Pos, Fenv, Widx, Acc, Rels),
+                        xa_be_a64_fn_encode_loop_env(
+                            al_cdr(Forms),
+                            al_wrap((Pos + 8)),
+                            Fenv,
+                            al_car(Pr_4),
+                            al_cdr(Pr_4),
+                            al_wrap((Widx + 2))
+                        );
                     false ->
-                        Tbl = case is_number(Lbl_1) of
+                        Tbl = case is_number(Lbl) of
                             true -> al_at(Fenv, 1);
                             false -> al_at(Fenv, 2)
                         end,
@@ -4186,37 +4160,37 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                             al_wrap((Widx + 1))
                         )
                 end;
-                AlCase_5 when AlCase_5 =:= cbz; AlCase_5 =:= cbnz -> Lbl_2 = al_nth(2, Form),
+                AlCase_5 when AlCase_5 =:= cbz; AlCase_5 =:= cbnz -> Lbl_1 = al_nth(2, Form),
                 case ((not al_null(al_at(Fenv, 3))) andalso
-                    is_list(Lbl_2) andalso
-                    (not maps:is_key(Lbl_2, al_at(Fenv, 3)))) of
+                    is_list(Lbl_1) andalso
+                    (not maps:is_key(Lbl_1, al_at(Fenv, 3)))) of
                     true ->
                         InvBase_2 = case (Op =:= cbnz) of
                             true -> 3019898880;
                             false -> 3036676096
                         end,
                         R_2 = xa_be_a64_chk_reg31(al_car(al_cdr(Form)), "cbz rt"),
-                        W0_4 = xa_be_a64_u32((InvBase_2 bor (al_wrap((2 bsl 5)) bor R_2))),
-                        Pr_7 = xa_be_a64_fn_enc_rel_br(
+                        W0_2 = xa_be_a64_u32((InvBase_2 bor (al_wrap((2 bsl 5)) bor R_2))),
+                        Pr_5 = xa_be_a64_fn_enc_rel_br(
                             335544320,
-                            Lbl_2,
+                            Lbl_1,
                             al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
                             al_at(Fenv, 1),
                             al_at(Fenv, 2),
                             al_wrap((Widx + 1)),
-                            al_cons(xa_pk_u32(W0_4), Acc),
+                            al_cons(xa_pk_u32(W0_2), Acc),
                             Rels
                         ),
                         xa_be_a64_fn_encode_loop_env(
                             al_cdr(Forms),
                             al_wrap((Pos + 8)),
                             Fenv,
-                            al_car(Pr_7),
-                            al_cdr(Pr_7),
+                            al_car(Pr_5),
+                            al_cdr(Pr_5),
                             al_wrap((Widx + 2))
                         );
                     false ->
-                        Tbl_1 = case is_number(Lbl_2) of
+                        Tbl_1 = case is_number(Lbl_1) of
                             true -> al_at(Fenv, 1);
                             false -> al_at(Fenv, 2)
                         end,
@@ -4230,10 +4204,10 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                             al_wrap((Widx + 1))
                         )
                 end;
-                AlCase_6 when AlCase_6 =:= tbz; AlCase_6 =:= tbnz -> Lbl_3 = al_nth(3, Form),
+                AlCase_6 when AlCase_6 =:= tbz; AlCase_6 =:= tbnz -> Lbl_2 = al_nth(3, Form),
                 case ((not al_null(al_at(Fenv, 3))) andalso
-                    is_list(Lbl_3) andalso
-                    (not maps:is_key(Lbl_3, al_at(Fenv, 3)))) of
+                    is_list(Lbl_2) andalso
+                    (not maps:is_key(Lbl_2, al_at(Fenv, 3)))) of
                     true ->
                         InvBase_3 = case (Op =:= tbnz) of
                             true -> 905969664;
@@ -4243,27 +4217,27 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         B5_1 = (B_1 bsr 5),
                         B40_1 = (B_1 band 31),
                         R_3 = xa_be_a64_chk_reg31(al_car(al_cdr(Form)), "tbz rt"),
-                        W0_5 = xa_be_a64_u32((InvBase_3 bor (al_wrap((B5_1 bsl 31)) bor (al_wrap((B40_1 bsl 19)) bor (al_wrap((2 bsl 5)) bor R_3))))),
-                        Pr_8 = xa_be_a64_fn_enc_rel_br(
+                        W0_3 = xa_be_a64_u32((InvBase_3 bor (al_wrap((B5_1 bsl 31)) bor (al_wrap((B40_1 bsl 19)) bor (al_wrap((2 bsl 5)) bor R_3))))),
+                        Pr_6 = xa_be_a64_fn_enc_rel_br(
                             335544320,
-                            Lbl_3,
+                            Lbl_2,
                             al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
                             al_at(Fenv, 1),
                             al_at(Fenv, 2),
                             al_wrap((Widx + 1)),
-                            al_cons(xa_pk_u32(W0_5), Acc),
+                            al_cons(xa_pk_u32(W0_3), Acc),
                             Rels
                         ),
                         xa_be_a64_fn_encode_loop_env(
                             al_cdr(Forms),
                             al_wrap((Pos + 8)),
                             Fenv,
-                            al_car(Pr_8),
-                            al_cdr(Pr_8),
+                            al_car(Pr_6),
+                            al_cdr(Pr_6),
                             al_wrap((Widx + 2))
                         );
                     false ->
-                        Tbl_2 = case is_number(Lbl_3) of
+                        Tbl_2 = case is_number(Lbl_2) of
                             true -> al_at(Fenv, 1);
                             false -> al_at(Fenv, 2)
                         end,
@@ -4298,6 +4272,40 @@ xa_be_a64_fn_encode_loop_ext(Forms, Pos, Vbase, Ltbl, Gtbl, FnStrLbls, Acc, Rels
 %% Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations.
 xa_be_a64_fn_encode_loop(Forms, Pos, Vbase, Ltbl, Gtbl, Acc, Rels, Widx) ->
     xa_be_a64_fn_encode_loop_ext(Forms, Pos, Vbase, Ltbl, Gtbl, nil, Acc, Rels, Widx).
+
+%% Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+%% fail closed if any other non-label instruction references a label in `qsl`.
+% local
+xa_be_a64_qs_guard_lbls_loop(Forms, Qsl, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                (al_car(F) =:= 'adr-ldr-x') andalso
+                al_truthy(xa_qs_lbl_in_p(al_nth(2, F), Qsl))) of
+                true -> xa_be_a64_qs_guard_lbls_loop(al_cdr(Forms), Qsl, [F | al_cons(['qs-chk', al_nth(2, F)], Acc)]);
+                false -> case ((is_list(F) andalso F =/= []) andalso
+                    (not (al_car(F) =:= lbl)) andalso
+                    al_truthy(xa_qs_ins_has_p(al_cdr(F), Qsl))) of
+                    true -> error(("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: " ++ al_str(al_car(F))));
+                    false -> xa_be_a64_qs_guard_lbls_loop(al_cdr(Forms), Qsl, al_cons(F, Acc))
+                end
+            end
+    end.
+
+%% Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+%% `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+xa_be_a64_qs_guard_fn_ir(Forms, NewMod, OldMod) ->
+    case al_truthy(xa_cmod_sandbox_p(NewMod)) of
+        true -> Forms;
+        false ->
+            Qsl = xa_qs_new_lbls(xa_cmod_xcmquos(NewMod), xa_cmod_xcmquos(OldMod), NewMod, nil),
+            case (Qsl =:= nil orelse Qsl =:= []) of
+                true -> Forms;
+                false -> xa_be_a64_qs_guard_lbls_loop(Forms, Qsl, nil)
+            end
+    end.
 
 %% Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
 xa_be_a64_stream_add_fn_ir(Forms, Vbase, Sst) ->
@@ -4384,10 +4392,21 @@ xa_be_a64_shift_chunks_loop(Chunks, Pos, Vbase, Gtbl, RevPlaced) ->
             )
     end.
 
-%% Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, Racc) ->
+%% Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+% local
+xa_be_a64_qs_chk_unpaired(PrevQs) ->
+    case (not (PrevQs =:= nil orelse PrevQs =:= [])) of
+        true -> error(("xa-be-a64-resolve-rels: unpaired qs-chk guard for: " ++ al_str(al_cdr(PrevQs))));
+        false -> nil
+    end.
+
+%% Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+%% Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, QsSet, PrevQs, Racc) ->
     case (Rels =:= nil orelse Rels =:= []) of
-        true -> al_vec(lists:reverse(Racc));
+        true ->
+            _U = xa_be_a64_qs_chk_unpaired(PrevQs),
+            al_vec(lists:reverse(Racc));
         false ->
             Rel = al_car(Rels),
             Kind = al_nth(0, Rel),
@@ -4395,73 +4414,136 @@ xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, Racc) ->
             Lbl = al_nth(2, Rel),
             Extra = al_nth(3, Rel),
             Pc = (Cvbase + al_wrap((Widx * 4))),
-            case (Kind =:= b26) of
-                true -> Tgt = xa_be_a64_lookup_lbl(Lbl, Tbl3, true),
-                W = xa_be_a64_branch_delta_word(Extra, (Tgt - Pc), Lbl),
-                xa_be_a64_resolve_rels_loop(al_cdr(Rels), Cvbase, Tbl3, [xa_pk_u32(W) | al_cons(Widx, Racc)]);
-                false -> case (Kind =:= 'adrp2-off') of
-                    true -> Ws = xa_be_a64_adrp_words_addr(Extra, (Cvbase + Lbl), Pc),
+            case (Kind =:= 'qs-chk') of
+                true -> _U_1 = xa_be_a64_qs_chk_unpaired(PrevQs),
+                _Q = case maps:is_key(Lbl, QsSet) of
+                    true -> nil;
+                    false -> error(("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: " ++ al_str(Lbl)))
+                end,
+                Tgt = xa_be_a64_lookup_lbl("xa_qs_chk", Tbl3, true),
+                W = xa_be_a64_branch_delta_word(2483027968, (Tgt - (Pc + 4)), "xa_qs_chk"),
+                xa_be_a64_resolve_rels_loop(
+                    al_cdr(Rels),
+                    Cvbase,
+                    Tbl3,
+                    QsSet,
+                    al_cons(Widx, Lbl),
+                    [xa_pk_u32(W) | al_cons(al_wrap((Widx + 1)), Racc)]
+                );
+                false -> case (Kind =:= 'adrp2-ldr') of
+                    true -> _G = case maps:is_key(Lbl, QsSet) of
+                        true ->
+                            case ((not (PrevQs =:= nil orelse PrevQs =:= [])) andalso
+                                (al_wrap((al_car(PrevQs) + 3)) =:= Widx) andalso
+                                (al_cdr(PrevQs) =:= Lbl)) of
+                                true -> nil;
+                                false -> error(("xa-be-a64-resolve-rels: unguarded static quote load: " ++ al_str(Lbl)))
+                            end;
+                        false -> xa_be_a64_qs_chk_unpaired(PrevQs)
+                    end,
+                    Ws = xa_be_a64_adrp_ldr_words(Extra, Lbl, Pc, Tbl3),
                     xa_be_a64_resolve_rels_loop(
                         al_cdr(Rels),
                         Cvbase,
                         Tbl3,
+                        QsSet,
+                        nil,
                         [xa_pk_u32(al_cdr(Ws)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws)) | al_cons(Widx, Racc)]]]
                     );
-                    false -> case (Kind =:= 'adrp2-add') of
-                        true -> Ws_1 = xa_be_a64_adrp_add_words(al_car(Extra), Lbl, al_cdr(Extra), Pc, Tbl3),
+                    false -> _U_2 = xa_be_a64_qs_chk_unpaired(PrevQs),
+                    case (Kind =:= b26) of
+                        true -> Tgt_1 = xa_be_a64_lookup_lbl(Lbl, Tbl3, true),
+                        W_1 = xa_be_a64_branch_delta_word(Extra, (Tgt_1 - Pc), Lbl),
                         xa_be_a64_resolve_rels_loop(
                             al_cdr(Rels),
                             Cvbase,
                             Tbl3,
-                            [xa_pk_u32(al_cdr(Ws_1)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_1)) | al_cons(Widx, Racc)]]]
+                            QsSet,
+                            nil,
+                            [xa_pk_u32(W_1) | al_cons(Widx, Racc)]
                         );
-                        false -> case (Kind =:= 'adrp2-add-off') of
-                            true -> Ws_2 = xa_be_a64_adrp_add_words_addr(al_car(Extra), (Cvbase + Lbl), al_cdr(Extra), Pc),
+                        false -> case (Kind =:= 'adrp2-off') of
+                            true -> Ws_1 = xa_be_a64_adrp_words_addr(Extra, (Cvbase + Lbl), Pc),
                             xa_be_a64_resolve_rels_loop(
                                 al_cdr(Rels),
                                 Cvbase,
                                 Tbl3,
-                                [xa_pk_u32(al_cdr(Ws_2)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_2)) | al_cons(Widx, Racc)]]]
+                                QsSet,
+                                nil,
+                                [xa_pk_u32(al_cdr(Ws_1)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_1)) | al_cons(Widx, Racc)]]]
                             );
-                            false -> case (Kind =:= 'adrp2-ldr') of
-                                true -> Ws_3 = xa_be_a64_adrp_ldr_words(Extra, Lbl, Pc, Tbl3),
+                            false -> case (Kind =:= 'adrp2-add') of
+                                true -> _Q_1 = case maps:is_key(Lbl, QsSet) of
+                                    true -> error(("xa-be-a64-resolve-rels: unguarded static quote ref: " ++ al_str(Lbl)));
+                                    false -> nil
+                                end,
+                                Ws_2 = xa_be_a64_adrp_add_words(al_car(Extra), Lbl, al_cdr(Extra), Pc, Tbl3),
                                 xa_be_a64_resolve_rels_loop(
                                     al_cdr(Rels),
                                     Cvbase,
                                     Tbl3,
-                                    [xa_pk_u32(al_cdr(Ws_3)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_3)) | al_cons(Widx, Racc)]]]
+                                    QsSet,
+                                    nil,
+                                    [xa_pk_u32(al_cdr(Ws_2)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_2)) | al_cons(Widx, Racc)]]]
                                 );
-                                false -> case (Kind =:= 'adrp2-ldr-off') of
-                                    true -> Ws_4 = xa_be_a64_adrp_ldr_words_addr(Extra, (Cvbase + Lbl), Pc),
+                                false -> case (Kind =:= 'adrp2-add-off') of
+                                    true -> Ws_3 = xa_be_a64_adrp_add_words_addr(al_car(Extra), (Cvbase + Lbl), al_cdr(Extra), Pc),
                                     xa_be_a64_resolve_rels_loop(
                                         al_cdr(Rels),
                                         Cvbase,
                                         Tbl3,
-                                        [xa_pk_u32(al_cdr(Ws_4)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_4)) | al_cons(Widx, Racc)]]]
+                                        QsSet,
+                                        nil,
+                                        [xa_pk_u32(al_cdr(Ws_3)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_3)) | al_cons(Widx, Racc)]]]
                                     );
-                                    false -> case (Kind =:= 'adrp2-str') of
-                                        true -> Ws_5 = xa_be_a64_adrp_str_words(al_car(Extra), al_cdr(Extra), Lbl, Pc, Tbl3),
+                                    false -> case (Kind =:= 'adrp2-ldr-off') of
+                                        true -> Ws_4 = xa_be_a64_adrp_ldr_words_addr(Extra, (Cvbase + Lbl), Pc),
                                         xa_be_a64_resolve_rels_loop(
                                             al_cdr(Rels),
                                             Cvbase,
                                             Tbl3,
-                                            [xa_pk_u32(al_cdr(Ws_5)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_5)) | al_cons(Widx, Racc)]]]
+                                            QsSet,
+                                            nil,
+                                            [xa_pk_u32(al_cdr(Ws_4)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_4)) | al_cons(Widx, Racc)]]]
                                         );
-                                        false -> case (Kind =:= 'adrp2-str-off') of
-                                            true -> Ws_6 = xa_be_a64_adrp_str_words_addr(al_car(Extra), al_cdr(Extra), (Cvbase + Lbl), Pc),
+                                        false -> case (Kind =:= 'adrp2-str') of
+                                            true -> _Q_2 = case maps:is_key(Lbl, QsSet) of
+                                                true -> error(("xa-be-a64-resolve-rels: unguarded static quote ref: " ++ al_str(Lbl)));
+                                                false -> nil
+                                            end,
+                                            Ws_5 = xa_be_a64_adrp_str_words(al_car(Extra), al_cdr(Extra), Lbl, Pc, Tbl3),
                                             xa_be_a64_resolve_rels_loop(
                                                 al_cdr(Rels),
                                                 Cvbase,
                                                 Tbl3,
-                                                [xa_pk_u32(al_cdr(Ws_6)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_6)) | al_cons(Widx, Racc)]]]
+                                                QsSet,
+                                                nil,
+                                                [xa_pk_u32(al_cdr(Ws_5)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_5)) | al_cons(Widx, Racc)]]]
                                             );
-                                            false -> Ws_7 = xa_be_a64_adrp_words(Extra, Lbl, Pc, Tbl3),
-                                            xa_be_a64_resolve_rels_loop(
-                                                al_cdr(Rels),
-                                                Cvbase,
-                                                Tbl3,
-                                                [xa_pk_u32(al_cdr(Ws_7)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_7)) | al_cons(Widx, Racc)]]]
-                                            )
+                                            false -> case (Kind =:= 'adrp2-str-off') of
+                                                true -> Ws_6 = xa_be_a64_adrp_str_words_addr(al_car(Extra), al_cdr(Extra), (Cvbase + Lbl), Pc),
+                                                xa_be_a64_resolve_rels_loop(
+                                                    al_cdr(Rels),
+                                                    Cvbase,
+                                                    Tbl3,
+                                                    QsSet,
+                                                    nil,
+                                                    [xa_pk_u32(al_cdr(Ws_6)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_6)) | al_cons(Widx, Racc)]]]
+                                                );
+                                                false -> _Q_3 = case maps:is_key(Lbl, QsSet) of
+                                                    true -> error(("xa-be-a64-resolve-rels: unguarded static quote ref: " ++ al_str(Lbl)));
+                                                    false -> nil
+                                                end,
+                                                Ws_7 = xa_be_a64_adrp_words(Extra, Lbl, Pc, Tbl3),
+                                                xa_be_a64_resolve_rels_loop(
+                                                    al_cdr(Rels),
+                                                    Cvbase,
+                                                    Tbl3,
+                                                    QsSet,
+                                                    nil,
+                                                    [xa_pk_u32(al_cdr(Ws_7)) | [al_wrap((Widx + 1)) | [xa_pk_u32(al_car(Ws_7)) | al_cons(Widx, Racc)]]]
+                                                )
+                                            end
                                         end
                                     end
                                 end
@@ -4473,7 +4555,7 @@ xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, Racc) ->
     end.
 
 %% Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-xa_be_a64_push_resolved_chunks(Placed, Tbl3, Acc) ->
+xa_be_a64_push_resolved_chunks(Placed, Tbl3, QsSet, Acc) ->
     case (Placed =:= nil orelse Placed =:= []) of
         true -> Acc;
         false ->
@@ -4483,9 +4565,9 @@ xa_be_a64_push_resolved_chunks(Placed, Tbl3, Acc) ->
             Cvbase = al_nth(2, Pl),
             Acc1 = case (al_len(Pvec) =:= 0) of
                 true -> Acc;
-                false -> al_cons(al_vec([Pvec, xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, nil)]), Acc)
+                false -> al_cons(al_vec([Pvec, xa_be_a64_resolve_rels_loop(Rels, Cvbase, Tbl3, QsSet, nil, nil)]), Acc)
             end,
-            xa_be_a64_push_resolved_chunks(al_cdr(Placed), Tbl3, Acc1)
+            xa_be_a64_push_resolved_chunks(al_cdr(Placed), Tbl3, QsSet, Acc1)
     end.
 
 %% Bind zero-fill runtime buffer labels before resolving packed code and data relocations.
@@ -4559,7 +4641,8 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
             false -> R2
         end
     ),
-    R3 = xa_be_a64_push_resolved_chunks(Placed, Tbl3, R2b),
+    QsSet = xa_be_a64_qs_roots_set(DataForms, nil, #{}),
+    R3 = xa_be_a64_push_resolved_chunks(Placed, Tbl3, QsSet, R2b),
     Gap = (DataOff - CodeEnd),
     R4 = xa_push_zeros_raw(Gap, R3),
     R5 = xa_be_a64_encode_loop_ex(DataForms, 0, DataVaddr, Tbl3, nil, R4),
@@ -4579,28 +4662,38 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
 xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, JitNoteP) ->
     xa_be_a64_par_merge_packed_bss(CodeChunks, DataForms, BssSize, JitNoteP, 0, nil).
 
+%% Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+% local
+xa_be_a64_link_split_data(RtData, UserData) ->
+    Rs = xa_rt_bss_split(RtData, lbl, zeros),
+    Us = xa_rt_bss_split(UserData, lbl, zeros),
+    RSz = al_car(al_cdr(Rs)),
+    USz = al_car(al_cdr(Us)),
+    UBase = case (USz > 0) of
+        true -> xa_be_a64_align_up(RSz, 16);
+        false -> RSz
+    end,
+    BssLbls = case (USz > 0) of
+        true -> xa_be_a64_qs_shift_bss_pairs(al_cdr(al_cdr(Us)), UBase, al_cdr(al_cdr(Rs)));
+        false -> al_cdr(al_cdr(Rs))
+    end,
+    [xa_append_fast(al_car(Rs), al_car(Us)), al_wrap((UBase + USz)), BssLbls].
+
 %% Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 xa_be_a64_link_runtime_packed(CodeChunks, RtData, UserData, JitNoteP) ->
-    Split = xa_rt_bss_split(RtData, lbl, zeros),
-    xa_be_a64_par_merge_packed_bss(
-        CodeChunks,
-        xa_append_fast(al_car(Split), UserData),
-        0,
-        JitNoteP,
-        al_car(al_cdr(Split)),
-        al_cdr(al_cdr(Split))
-    ).
+    Sp = xa_be_a64_link_split_data(RtData, UserData),
+    xa_be_a64_par_merge_packed_bss(CodeChunks, al_nth(0, Sp), 0, JitNoteP, al_nth(1, Sp), al_nth(2, Sp)).
 
 %% `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 xa_be_a64_link_runtime_parts(CodeChunks, RtData, UserData, JitNoteP) ->
-    Split = xa_rt_bss_split(RtData, lbl, zeros),
+    Sp = xa_be_a64_link_split_data(RtData, UserData),
     xa_be_a64_par_merge_packed_parts(
         CodeChunks,
-        xa_append_fast(al_car(Split), UserData),
+        al_nth(0, Sp),
         0,
         JitNoteP,
-        al_car(al_cdr(Split)),
-        al_cdr(al_cdr(Split))
+        al_nth(1, Sp),
+        al_nth(2, Sp)
     ).
 
 %% Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.

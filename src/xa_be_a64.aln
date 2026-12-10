@@ -1538,6 +1538,7 @@
         adrp-lbl adrp-add-lbl adrp-ldr-lbl adrp-str-lbl
         adr-ldr-w adr-ldr-h adr-ldr-b adr-str-w adr-str-h adr-str-b
         bcond-far cbz-far cbnz-far tbz-far tbnz-far) 8)
+      (qs-chk 12)
       (else 4))))
 
 ;; Pass-1 layout walk assigning virtual addresses to all labels and checking 4-byte instruction alignment.
@@ -2041,14 +2042,237 @@
              (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc))))
         (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported .data form: " (str op))))))))
 
+;; Build a map of static quote IDs from `(qid . datum)` list `sq` for O(1) filtering.
+(def- xa-be-a64-qs-qid-set (sq m)
+  (if (null sq) m (xa-be-a64-qs-qid-set (cdr sq) (put m (car (car sq)) t))))
+
+;; Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
+;; decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
+;; and store the 64-bit value at `[x2+dst-off]`.
+(def- xa-be-a64-qs-fix-field-ir (src-off dst-off sfx acc)
+  (let ((la (cat ".Lxa_qs_fa" sfx))
+        (lb (cat ".Lxa_qs_fb" sfx))
+        (lc (cat ".Lxa_qs_fc" sfx))
+        (le (cat ".Lxa_qs_fe" sfx)))
+    (xa-rev-prepend
+      (list
+        (list 'ldr-w 0 7 src-off)
+        (list 'and-bm 9 0 0 2)
+        (list 'cmp-i 9 1)
+        (list 'bcond "ne" la)
+        (list 'ubfm 0 0 3 63)
+        (list 'add-r-lsl 0 0 0 1)
+        (list 'add-r-lsl 0 6 0 3)
+        (list 'add-i 0 0 1)
+        (list 'b le)
+        (list 'lbl la)
+        (list 'cmp-i 9 2)
+        (list 'bcond "ne" lb)
+        (list 'ubfm 0 0 3 63)
+        (list 'ldr-rx 0 8 0 1)
+        (list 'ldr-x 0 0 0)
+        (list 'b le)
+        (list 'lbl lb)
+        (list 'cmp-i 9 4)
+        (list 'bcond "ne" lc)
+        (list 'ubfm 0 0 3 63)
+        (list 'ldr-rx 0 8 0 1)
+        (list 'add-i 0 0 2)
+        (list 'b le)
+        (list 'lbl lc)
+        (list 'sbfm 0 0 0 31)
+        (list 'lbl le)
+        (list 'str-x 0 2 dst-off))
+      acc)))
+
+;; Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
+;; `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
+;; ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
+;; root slot, and publishes `[xa_qs_state] = 1` with release `stlr`.
+(def xa-be-a64-qs-routines-ir ()
+  (->> nil
+    (xa-rev-prepend
+      (list
+        (list 'lbl "xa_qs_chk")
+        (list 'stp-pre 16 17 31 -2)
+        (list 'adr-lbl 16 "xa_qs_state")
+        (list 'ldar-x 17 16)
+        (list 'cbz 17 ".Lxa_qs_slow")
+        (list 'ldp-post 16 17 31 2)
+        (list 'ret)
+        (list 'lbl ".Lxa_qs_slow")
+        (list 'sub-i 31 31 112)
+        (list 'stp-off 0 1 31 0)
+        (list 'stp-off 2 3 31 2)
+        (list 'stp-off 4 5 31 4)
+        (list 'stp-off 6 7 31 6)
+        (list 'stp-off 8 9 31 8)
+        (list 'mrs-sysreg 17 23056)
+        (list 'stp-off 10 17 31 10)
+        (list 'stp-off 29 30 31 12)
+        (list 'mov-rr 3 16)
+        (list 'add-i 4 3 8)
+        (list 'movz 5 1 0)
+        (list 'lbl ".Lxa_qs_retry")
+        (list 'ldar-x 0 3)
+        (list 'cbnz 0 ".Lxa_qs_out")
+        (list 'ldaxr-x 0 4)
+        (list 'cbnz 0 ".Lxa_qs_spin")
+        (list 'stlxr-x 1 5 4)
+        (list 'cbnz 1 ".Lxa_qs_spin")
+        (list 'ldar-x 0 3)
+        (list 'cbnz 0 ".Lxa_qs_unlock")
+        (list 'bl "xa_qs_fix")
+        (list 'stlr-x 5 3)
+        (list 'lbl ".Lxa_qs_unlock")
+        (list 'movz 0 0 0)
+        (list 'stlr-x 0 4)
+        (list 'b ".Lxa_qs_out")
+        (list 'lbl ".Lxa_qs_spin")
+        (list 'clrex)
+        (list 'yield)
+        (list 'b ".Lxa_qs_retry")
+        (list 'lbl ".Lxa_qs_out")
+        (list 'ldp-off 29 30 31 12)
+        (list 'ldp-off 10 17 31 10)
+        (list 'msr-sysreg 17 23056)
+        (list 'ldp-off 8 9 31 8)
+        (list 'ldp-off 6 7 31 6)
+        (list 'ldp-off 4 5 31 4)
+        (list 'ldp-off 2 3 31 2)
+        (list 'ldp-off 0 1 31 0)
+        (list 'add-i 31 31 112)
+        (list 'ldp-post 16 17 31 2)
+        (list 'ret)
+        (list 'lbl "xa_qs_fix")
+        (list 'adr-lbl 6 "xa_qs_cells")
+        (list 'mov-rr 2 6)
+        (list 'adr-lbl 7 "xqp_all")
+        (list 'ldr-x 1 3 24)
+        (list 'adr-lbl 8 "xa_qs_src")
+        (list 'movz 10 6152 0)
+        (list 'lbl ".Lxa_qs_cell")
+        (list 'cbz 1 ".Lxa_qs_roots")
+        (list 'str-x 10 2 0)))
+    (xa-be-a64-qs-fix-field-ir 0 8 "a")
+    (xa-be-a64-qs-fix-field-ir 4 16 "d")
+    (xa-rev-prepend
+      (list
+        (list 'add-i 7 7 8)
+        (list 'add-i 2 2 24)
+        (list 'sub-i 1 1 1)
+        (list 'b ".Lxa_qs_cell")
+        (list 'lbl ".Lxa_qs_roots")
+        (list 'adr-lbl 7 "xa_qs_roots")
+        (list 'ldr-x 1 3 32)
+        (list 'lbl ".Lxa_qs_rloop")
+        (list 'cbz 1 ".Lxa_qs_done")
+        (list 'ldr-x 0 7 0)
+        (list 'add-r 0 0 6)
+        (list 'ldr-x 9 7 8)
+        (list 'str-x 0 9 0)
+        (list 'add-i 7 7 16)
+        (list 'sub-i 1 1 1)
+        (list 'b ".Lxa_qs_rloop")
+        (list 'lbl ".Lxa_qs_done")
+        (list 'ret)))
+    reverse))
+
+;; Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`.
+(def xa-be-a64-qs-roots-set (data-forms in-roots m)
+  (if (null data-forms)
+    m
+    (let* ((f (car data-forms))
+           (op (if (pairp f) (car f) nil)))
+      (cond
+        ((eq op 'lbl)
+         (let ((nm (nth 1 f)))
+           (cond
+             ((equal nm "xa_qs_roots") (xa-be-a64-qs-roots-set (cdr data-forms) t m))
+             (in-roots m)
+             (t (xa-be-a64-qs-roots-set (cdr data-forms) nil m)))))
+        ((and in-roots (or (eq op 'addr) (eq op 'u64-lbl)) (stringp (nth 1 f)))
+         (xa-be-a64-qs-roots-set (cdr data-forms) t (put m (nth 1 f) t)))
+        (t (xa-be-a64-qs-roots-set (cdr data-forms) in-roots m))))))
+
+;; Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`.
+(def xa-be-a64-qs-shift-bss-pairs (pairs base acc)
+  (if (null pairs)
+    acc
+    (let ((p (car pairs)))
+      (xa-be-a64-qs-shift-bss-pairs (cdr pairs) base (cons (cons (car p) (fx+ base (cdr p))) acc)))))
+
+;; True when any string operand in `ops` is a static quote slot in `qs-set`.
+(def- xa-be-a64-qs-ops-in-set-p (ops qs-set)
+  (cond
+    ((not (pairp ops)) nil)
+    ((and (stringp (car ops)) (has qs-set (car ops))) t)
+    (t (xa-be-a64-qs-ops-in-set-p (cdr ops) qs-set))))
+
+;; Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
+;; `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
+(def- xa-be-a64-qs-rewrite-obj-code (forms qs-set acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'adr-ldr-x) (has qs-set (nth 2 f)))
+         (xa-be-a64-qs-rewrite-obj-code (cdr forms) qs-set
+           (cons f
+             (cons (list 'ldp-post 29 30 31 2)
+               (cons (list 'bl "xa_qs_chk")
+                 (cons (list 'stp-pre 29 30 31 -2) acc))))))
+        ((and (pairp f) (not (eq (car f) 'lbl)) (xa-be-a64-qs-ops-in-set-p (cdr f) qs-set))
+         (error (cat "xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " (str (car f)))))
+        (t (xa-be-a64-qs-rewrite-obj-code (cdr forms) qs-set (cons f acc)))))))
+
+;; Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
+(def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
+  (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map))
+
+;; Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
+(def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map)
+  (let ((sq (if (xa-cmod-sandbox-p cmod) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos cmod)) nil))))
+    (if (null sq)
+      (xa-be-a64-init-program-ir-as "xa_init_program" t cmod top-fn fn-lbl-map)
+      (xa-be-a64-init-program-qs cmod sq top-fn fn-lbl-map))))
+
+;; Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
+;; unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
+(def xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map)
+  (let* ((st0 (vec cmod (map) nil 0 (map) nil 0 (map) (map) nil 0))
+         (ir (xa-qs-images-loop sq nil st0))
+         (st1 (at ir 1))
+         (qmod1 (at st1 0))
+         (ncells (at st1 10))
+         (packed (bytes-concat (reverse (at st1 9))))
+         (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-be-a64-qs-qid-set sq (map)) nil))
+         (ipr (xa-be-a64-init-program-core "xa_init_program" t qmod1 eager top-fn fn-lbl-map))
+         (mod1 (car ipr))
+         (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
+         (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
+    (cons mod2 (xa-append-fast (cdr ipr) (xa-be-a64-qs-routines-ir)))))
+
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
-(def xa-be-a64-emit-obj-bundle (code-forms data-forms bss-size global-defs ext-syms tgt-desc opts)
-  (let* ((cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
+(def xa-be-a64-emit-obj-bundle (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)
+  (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
+         (data-forms (car dsplit))
+         (ubss-sz (cadr dsplit))
+         (ubss-base (if (fx> ubss-sz 0) (xa-be-a64-align-up bss-size0 16) bss-size0))
+         (bss-size (fx+ ubss-base ubss-sz))
+         (qs-set (xa-be-a64-qs-roots-set data-forms nil (map)))
+         (code-forms (if (fx> (map-len qs-set) 0)
+                       (xa-be-a64-qs-rewrite-obj-code code-forms0 qs-set nil)
+                       code-forms0))
+         (cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
          (text-lbls (nth 1 cinfo))
          (wcode (nth 2 cinfo))
          (dlay (xa-be-a64-layout-loop data-forms 0 0 nil (map)))
          (data-lbls (cdr dlay))
-         (extra-bss (xa-be-a64-obj-opt opts 'bss-lbls nil))
+         (extra-bss0 (xa-be-a64-obj-opt opts 'bss-lbls nil))
+         (extra-bss (if (fx> ubss-sz 0)
+                      (xa-be-a64-qs-shift-bss-pairs (cddr dsplit) ubss-base extra-bss0)
+                      extra-bss0))
          (bss-pairs (cons (cons "xa_bss_base" 0) extra-bss))
          (bss-lbls (xa-be-a64-obj-bss-map bss-pairs (map)))
          (ext-set0 (xa-be-a64-obj-ext-set ext-syms (map)))

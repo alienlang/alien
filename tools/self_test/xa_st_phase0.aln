@@ -1398,11 +1398,17 @@
 ;; quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
 (def xat-phase0-init-prefix-budget () 1572864)
 
+;; True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+;; and whose compiler emits global static-quote DAG images.
+(def xat-phase0-init-prefix-host-p (sm)
+  (or (equal sm "Linux x86_64\n")
+      (equal sm "Linux aarch64\n")))
+
 ;; Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
 ;; ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
-;; other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+;; outside Linux x86_64 / Linux aarch64), or a failure string.
 (def xat-phase0-init-prefix (comp) (!fs-ro !exec)
-  (if (or (not (xat-stat-exists comp)) (not (equal (cadr (sys-exec (list "uname" "-sm") "")) "Linux x86_64\n")))
+  (if (or (not (xat-stat-exists comp)) (not (xat-phase0-init-prefix-host-p (cadr (sys-exec (list "uname" "-sm") "")))))
     -1
     (let* ((res (sys-exec (list comp "--gc-stats" "--call" "xa-qs-min-cells") ""))
            (ab (xat-extract-int-after (nth 2 res) "ALLOC_BYTES=")))
@@ -1548,7 +1554,7 @@
                                                 "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
                                                 (str fcnt) " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, "
-                                                (if (fx< ip 0) "init prefix skipped (Linux x86-64 compiler only), "
+                                                (if (fx< ip 0) "init prefix skipped (unsupported host), "
                                                   (cat "init prefix " (str ip) " B <= " (str (xat-phase0-init-prefix-budget)) " B, "))
                                                 (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
                                                   "module lists in sync + size ratchet OK ("
