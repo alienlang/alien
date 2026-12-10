@@ -145,6 +145,35 @@ static void test_abi_and_validation(void) {
     CHECK(img.width == 3u && img.height == 3u && img.channels == 4u);
     amm_image_free(&img);
 
+    /* Overlapping out_orientation inside in -> INVALID_ARG without clobbering in! */
+    {
+        uint8_t png_copy[sizeof(k_tiny_png)];
+        memcpy(png_copy, k_tiny_png, sizeof(k_tiny_png));
+        CHECK(amm_exif_orientation(png_copy, sizeof(png_copy), &png_copy[0]) == AMM_ERR_INVALID_ARG);
+        CHECK(memcmp(png_copy, k_tiny_png, sizeof(k_tiny_png)) == 0);
+    }
+
+    /* Overlapping out and in / limits in amm_decode -> INVALID_ARG without clobbering! */
+    {
+        union {
+            AmmImage img_u;
+            uint8_t  raw[sizeof(AmmImage)];
+        } aliased_in;
+        amm_image_init(&aliased_in.img_u);
+        uint8_t snap[sizeof(AmmImage)];
+        memcpy(snap, aliased_in.raw, sizeof(snap));
+        CHECK(amm_decode(aliased_in.raw, sizeof(aliased_in.raw), NULL, &aliased_in.img_u) == AMM_ERR_INVALID_ARG);
+        CHECK(memcmp(aliased_in.raw, snap, sizeof(snap)) == 0);
+
+        union {
+            AmmImage  img_u;
+            AmmLimits lim_u;
+        } aliased_lim;
+        amm_image_init(&aliased_lim.img_u);
+        CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &aliased_lim.lim_u, &aliased_lim.img_u) == AMM_ERR_INVALID_ARG);
+        CHECK(aliased_lim.img_u.struct_size == sizeof(AmmImage));
+    }
+
     /* Unknown format -> UNSUPPORTED_FORMAT */
     static const uint8_t garbage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     CHECK(amm_decode(garbage, sizeof(garbage), NULL, &img) == AMM_ERR_UNSUPPORTED_FORMAT);
@@ -312,6 +341,23 @@ static void test_profile_full(void) {
         CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_WEBP_VP8, 75u, &lsmall,
                          &enc, &enc_len) == AMM_ERR_LIMIT_EXCEEDED);
         CHECK(enc == NULL && enc_len == 0u);
+
+        /* WebP-LL small exact cap (80 B accepts 1x1 44 B output; 20 B rejects; 128 MiB accepts) */
+        uint8_t px1[4] = {10u, 20u, 30u, 255u};
+        AmmLimits l80 = amm_limits_default();
+        l80.max_output_bytes = 80u;
+        CHECK(amm_encode(px1, sizeof(px1), 1u, 1u, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75u, &l80,
+                         &enc, &enc_len) == AMM_OK);
+        CHECK(enc != NULL && enc_len > 0u && enc_len <= 80u);
+        amm_buffer_free(enc);
+        l80.max_output_bytes = 20u;
+        CHECK(amm_encode(px1, sizeof(px1), 1u, 1u, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75u, &l80,
+                         &enc, &enc_len) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(enc == NULL && enc_len == 0u);
+        CHECK(amm_encode(px1, sizeof(px1), 1u, 1u, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75u, &lbig,
+                         &enc, &enc_len) == AMM_OK);
+        CHECK(enc != NULL && enc_len > 0u);
+        amm_buffer_free(enc);
     }
 
     /* Encode JPEG, inject EXIF orientation 6, verify auto_orient=1 vs auto_orient=0 parity */
