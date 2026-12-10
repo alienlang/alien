@@ -2669,7 +2669,10 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                             (al_equal(lbl, "rt_dead_thr_head") or al_equal(lbl, "rt_dead_thr_lock"))
                         )
                     elif al_equal(__xar_case_k_2, 102):
-                        return (al_bool(al_num_eq(n, 17)) and al_equal(lbl, "rt_ffi_state_root"))
+                        return (
+                            (al_bool(al_num_eq(n, 17)) and al_equal(lbl, "rt_ffi_state_root")) or
+                            (al_bool(al_num_eq(n, 22)) and al_equal(lbl, "rt_ffi_handle_next_gen"))
+                        )
                     elif al_equal(__xar_case_k_2, 104):
                         __xar_case_k_3 = n
                         if al_equal(__xar_case_k_3, 10):
