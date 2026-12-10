@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,7 +37,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
+# Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 def xa_be_x64_peep_al_get(k, al):
     if (al is None):
         return None
@@ -61,10 +61,7 @@ def xa_be_x64_peep_al_del_copy_loop(r, al, acc):
         return acc
     else:
         p = head(al)
-        if (al_num_eq(head(p), r) or al_num_eq(tail(p), r)):
-            return xa_be_x64_peep_al_del_copy_loop(r, tail(al), acc)
-        else:
-            return xa_be_x64_peep_al_del_copy_loop(r, tail(al), cons(p, acc))
+        return xa_be_x64_peep_al_del_copy_loop(r, tail(al), (acc if (al_num_eq(head(p), r) or al_num_eq(tail(p), r)) else cons(p, acc)))
 
 # Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent).
 def xa_be_x64_peep_al_del_copy(r, al, acc):
@@ -88,10 +85,7 @@ def xa_be_x64_peep_al_del_and_loop(r, al, acc):
         return acc
     else:
         p = head(al)
-        if (al_num_eq(head(p), r) or al_num_eq(head(tail(p)), r)):
-            return xa_be_x64_peep_al_del_and_loop(r, tail(al), acc)
-        else:
-            return xa_be_x64_peep_al_del_and_loop(r, tail(al), cons(p, acc))
+        return xa_be_x64_peep_al_del_and_loop(r, tail(al), (acc if (al_num_eq(head(p), r) or al_num_eq(head(tail(p)), r)) else cons(p, acc)))
 
 # Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 def xa_be_x64_peep_al_del_and(r, al, acc):
@@ -115,10 +109,7 @@ def xa_be_x64_peep_al_del_slot_reg_loop(r, al, acc):
         return acc
     else:
         p = head(al)
-        if al_num_eq(tail(p), r):
-            return xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), acc)
-        else:
-            return xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), cons(p, acc))
+        return xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), (acc if al_num_eq(tail(p), r) else cons(p, acc)))
 
 # Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
 def xa_be_x64_peep_al_del_slot_reg(r, al, acc):
@@ -142,10 +133,7 @@ def xa_be_x64_peep_al_del_slot_off_loop(off, al, acc):
         return acc
     else:
         p = head(al)
-        if al_num_eq(head(p), off):
-            return xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), acc)
-        else:
-            return xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), cons(p, acc))
+        return xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), (acc if al_num_eq(head(p), off) else cons(p, acc)))
 
 # Invalidate the stack-slot cache entry for frame offset `off` (zero-alloc when absent).
 def xa_be_x64_peep_al_del_slot_off(off, al, acc):
@@ -508,13 +496,13 @@ def xa_be_x64_peep_base_flags_on_def(lf, d):
     if ((lf is None) or al_eq(head(lf), sym("logic"))):
         return None
     else:
-        tag = head(lf)
-        if (al_eq(tag, sym("cmp-ri")) or al_eq(tag, sym("test-ri"))):
+        __xar_case_k = head(lf)
+        if al_equal(__xar_case_k, sym("cmp-ri")) or al_equal(__xar_case_k, sym("test-ri")):
             if al_num_eq(nth(1, lf), d):
                 return None
             else:
                 return lf
-        elif (al_eq(tag, sym("cmp-rr")) or al_eq(tag, sym("test-rr"))):
+        elif al_equal(__xar_case_k, sym("cmp-rr")) or al_equal(__xar_case_k, sym("test-rr")):
             if (al_num_eq(nth(1, lf), d) or al_num_eq(nth(2, lf), d)):
                 return None
             else:
@@ -545,83 +533,82 @@ def xa_be_x64_peep_const_set(r, v, const_m):
 
 # Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil.
 def xa_be_x64_peep_static_jcc(cc, last_flags, const_m):
-    if ((last_flags is None) or (const_m is None)):
+    lf = (None if ((last_flags is None) or (const_m is None)) else (nth(1, last_flags) if al_eq(head(last_flags), sym("setcc")) else last_flags))
+    if (lf is None):
         return None
     else:
-        lf = (nth(1, last_flags) if al_eq(head(last_flags), sym("setcc")) else last_flags)
-        if (lf is None):
-            return None
-        else:
-            tag = head(lf)
-            if ((al_eq(tag, sym("test-rr")) and al_num_eq(nth(1, lf), nth(2, lf))) or al_eq(tag, sym("logic"))):
-                r = (tail(lf) if al_eq(tag, sym("logic")) else nth(1, lf))
-                k = xa_be_x64_peep_al_get(r, const_m)
-                if (k is None):
-                    return None
-                elif al_equal(k, 0):
-                    if al_equal(cc, "e"):
+        tag = head(lf)
+        if ((al_eq(tag, sym("test-rr")) and al_num_eq(nth(1, lf), nth(2, lf))) or al_eq(tag, sym("logic"))):
+            k = xa_be_x64_peep_al_get((tail(lf) if al_eq(tag, sym("logic")) else nth(1, lf)), const_m)
+            if (k is None):
+                return None
+            elif al_equal(k, 0):
+                match cc:
+                    case "e":
                         return sym("taken")
-                    elif al_equal(cc, "ne"):
+                    case "ne":
                         return sym("not-taken")
-                    else:
+                    case _:
                         return None
-                elif (al_eq(k, sym("nz")) or (numberp(k) and (not al_equal(k, 0)))):
-                    if al_equal(cc, "e"):
+            elif (al_eq(k, sym("nz")) or (numberp(k) and (not al_equal(k, 0)))):
+                match cc:
+                    case "e":
                         return sym("not-taken")
-                    elif al_equal(cc, "ne"):
+                    case "ne":
                         return sym("taken")
-                    else:
+                    case _:
                         return None
-                else:
-                    return None
-            elif al_eq(tag, sym("cmp-ri")):
-                r = nth(1, lf)
-                imm = nth(2, lf)
-                k = xa_be_x64_peep_al_get(r, const_m)
-                if (al_eq(k, sym("nz")) and al_equal(imm, 0)):
-                    if al_equal(cc, "e"):
+            else:
+                return None
+        elif al_eq(tag, sym("cmp-ri")):
+            imm = nth(2, lf)
+            k = xa_be_x64_peep_al_get(nth(1, lf), const_m)
+            if (al_eq(k, sym("nz")) and al_equal(imm, 0)):
+                match cc:
+                    case "e":
                         return sym("not-taken")
-                    elif al_equal(cc, "ne"):
+                    case "ne":
                         return sym("taken")
-                    else:
+                    case _:
                         return None
-                elif (numberp(k) and al_truthy(xa_be_x64_i32_fits(k)) and al_truthy(xa_be_x64_i32_fits(imm))):
-                    if al_equal(cc, "e"):
+            elif (numberp(k) and al_truthy(xa_be_x64_i32_fits(k)) and al_truthy(xa_be_x64_i32_fits(imm))):
+                match cc:
+                    case "e":
                         if al_equal(k, imm):
                             return sym("taken")
                         else:
                             return sym("not-taken")
-                    elif al_equal(cc, "ne"):
+                    case "ne":
                         if al_equal(k, imm):
                             return sym("not-taken")
                         else:
                             return sym("taken")
-                    elif al_equal(cc, "l"):
+                    case "l":
                         if (k < imm):
                             return sym("taken")
                         else:
                             return sym("not-taken")
-                    elif al_equal(cc, "le"):
+                    case "le":
                         if (k <= imm):
                             return sym("taken")
                         else:
                             return sym("not-taken")
-                    elif al_equal(cc, "g"):
+                    case "g":
                         if (k > imm):
                             return sym("taken")
                         else:
                             return sym("not-taken")
-                    elif al_equal(cc, "ge"):
+                    case "ge":
                         if (k >= imm):
                             return sym("taken")
                         else:
                             return sym("not-taken")
-                    else:
+                    case _:
                         return None
-                else:
-                    return None
             else:
                 return None
+        else:
+            return None
 
 # Refine `const-m` along the taken and fallthrough edges of `(5 cc tgt)` using `last-flags` (`cmp-ri`, `test-rr`,
 # `logic`, and `setcc+movzx` boolean flags); returns `(cons taken-const-m fall-const-m)`.
@@ -958,10 +945,7 @@ def xa_be_x64_peep_al_del_const_loop(r, al, acc):
         return acc
     else:
         p = head(al)
-        if al_num_eq(head(p), r):
-            return xa_be_x64_peep_al_del_const_loop(r, tail(al), acc)
-        else:
-            return xa_be_x64_peep_al_del_const_loop(r, tail(al), cons(p, acc))
+        return xa_be_x64_peep_al_del_const_loop(r, tail(al), (acc if al_num_eq(head(p), r) else cons(p, acc)))
 
 # Remove any constant-reg binding for `r` from `const-m` (zero-alloc when absent).
 def xa_be_x64_peep_al_del_const(r, al, acc):
@@ -1039,14 +1023,13 @@ def xa_be_x64_peep_fold_leasib_load(ins, ins1):
     base = nth(2, ins)
     idx = nth(3, ins)
     sc = nth(4, ins)
-    disp = nth(5, ins)
     op1 = head(ins1)
     sop = (44 if (al_num_eq(op1, 2) and al_num_eq(sc, 3)) else (187 if (al_num_eq(op1, 2) and al_num_eq(sc, 0)) else (42 if (al_num_eq(op1, 135) and al_num_eq(sc, 2)) else (40 if (al_num_eq(op1, 38) and al_num_eq(sc, 0)) else 0))))
     if ((not al_num_eq(sop, 0)) and
         al_num_eq(nth(1, ins1), r) and
         al_num_eq(nth(2, ins1), r) and
         al_truthy(xa_be_x64_sib_regs_ok_p(base, idx))):
-        sum_2 = (disp + nth(3, ins1))
+        sum_2 = (nth(5, ins) + nth(3, ins1))
         if (al_truthy(xa_be_x64_i32_fits(sum_2)) and
             (not ((al_num_eq(base, 5) or al_num_eq(idx, 5)) and (sum_2 < 0)))):
             if al_num_eq(sum_2, 0):
@@ -4875,4 +4858,220 @@ def xa_be_x64_framed_raw_opt(ir, allow_p):
         ix = xa_be_x64_sp_index_ir(ir4, 0, {}, None)
         lt4 = xa_be_x64_pp_lbl_tails(ir4, {})
         return xa_be_x64_sp_post_polish(head(ix), 0, al_len(head(ix)), tail(ix), lt4, bad4, None)
+
+# Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die.
+def xa_be_x64_lv_fold_add_sib(d, s, o0, l0):
+    if (al_num_eq(d, 4) or
+        al_num_eq(d, 5) or
+        al_num_eq(s, 4) or
+        al_num_eq(s, 5) or
+        (not al_num_eq((l0 & 65536), 0))):
+        return None
+    else:
+        op0 = head(o0)
+        d_dead = al_bool(al_num_eq((l0 & al_wrap((1 << (d & 63)))), 0))
+        if ((al_num_eq(op0, 11) or al_num_eq(op0, 12)) and
+            al_num_eq(nth(1, o0), d) and
+            al_truthy((
+                lambda dp:
+                    xa_be_x64_i32_fits(dp)
+            )((nth(2, o0) if al_num_eq(op0, 11) else al_wrap((0 - nth(2, o0))))))):
+            return [148, d, d, s, 0, (nth(2, o0) if al_num_eq(op0, 11) else al_wrap((0 - nth(2, o0))))]
+        elif (al_num_eq(op0, 14) and
+            al_num_eq(nth(2, o0), d) and
+            (al_num_eq(nth(1, o0), d) or al_truthy(d_dead)) and
+            (not al_num_eq(nth(1, o0), 4)) and
+            (not al_num_eq(nth(1, o0), 5)) and
+            al_truthy(xa_be_x64_i32_fits(nth(3, o0)))):
+            return [148, nth(1, o0), d, s, 0, nth(3, o0)]
+        elif ((al_num_eq(op0, 2) or al_num_eq(op0, 38)) and
+            al_num_eq(nth(2, o0), d) and
+            (al_num_eq(nth(1, o0), d) or al_truthy(d_dead)) and
+            al_truthy(xa_be_x64_i32_fits(nth(3, o0)))):
+            nop = (187 if al_num_eq(op0, 2) else 40)
+            dp = nth(3, o0)
+            if al_num_eq(dp, 0):
+                return [nop, nth(1, o0), d, s]
+            else:
+                return [nop, nth(1, o0), d, s, dp]
+        elif ((al_num_eq(op0, 3) or al_num_eq(op0, 39)) and
+            al_num_eq(nth(1, o0), d) and
+            al_truthy(d_dead) and
+            (not al_num_eq(nth(3, o0), d)) and
+            al_truthy(xa_be_x64_i32_fits(nth(2, o0)))):
+            nop = (188 if al_num_eq(op0, 3) else 41)
+            dp = nth(2, o0)
+            if al_num_eq(dp, 0):
+                return [nop, d, s, nth(3, o0)]
+            else:
+                return [nop, d, s, nth(3, o0), dp]
+        else:
+            return None
+
+# Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
+def xa_be_x64_lv_fold_shl_add(a, k, o0, l0):
+    if ((not numberp(k)) or
+        (k < 1) or
+        (k > 3) or
+        al_num_eq(a, 4) or
+        al_num_eq(a, 5) or
+        (not al_num_eq((l0 & 65536), 0))):
+        return None
+    else:
+        op0 = head(o0)
+        ad = al_bool(al_num_eq((l0 & al_wrap((1 << (a & 63)))), 0))
+        if al_num_eq(op0, 23):
+            d = nth(1, o0)
+            b = nth(2, o0)
+            if (al_num_eq(d, 4) or al_num_eq(d, 5) or al_num_eq(b, 4) or al_num_eq(b, 5) or al_num_eq(d, b)):
+                return None
+            elif al_num_eq(d, a):
+                return [148, a, b, a, k, 0]
+            elif (al_num_eq(b, a) and al_truthy(ad)):
+                return [148, d, d, a, k, 0]
+            else:
+                return None
+        elif (al_num_eq(op0, 148) and
+            al_num_eq(nth(4, o0), 0) and
+            (al_num_eq(nth(1, o0), a) or al_truthy(ad))):
+            b = nth(2, o0)
+            ix = nth(3, o0)
+            other = (b if (al_num_eq(ix, a) and (not al_num_eq(b, a))) else (ix if (al_num_eq(b, a) and (not al_num_eq(ix, a))) else -1))
+            if ((other < 0) or al_num_eq(other, 5)):
+                return None
+            else:
+                return [148, nth(1, o0), other, a, k, nth(5, o0)]
+        elif (al_num_eq(k, 3) and al_num_eq(op0, 187) and (al_num_eq(nth(1, o0), a) or al_truthy(ad))):
+            b = nth(2, o0)
+            ix = nth(3, o0)
+            dp = xa_idx_disp(o0)
+            other = (b if (al_num_eq(ix, a) and (not al_num_eq(b, a))) else (ix if (al_num_eq(b, a) and (not al_num_eq(ix, a))) else -1))
+            if ((other < 0) or al_num_eq(other, 5)):
+                return None
+            elif al_num_eq(dp, 0):
+                return [44, nth(1, o0), other, a]
+            else:
+                return [44, nth(1, o0), other, a, dp]
+        elif (al_num_eq(k, 3) and al_num_eq(op0, 188) and al_truthy(ad) and (not al_num_eq(nth(3, o0), a))):
+            b = nth(1, o0)
+            ix = nth(2, o0)
+            dp = xa_idx_disp(o0)
+            other = (b if (al_num_eq(ix, a) and (not al_num_eq(b, a))) else (ix if (al_num_eq(b, a) and (not al_num_eq(ix, a))) else -1))
+            if ((other < 0) or al_num_eq(other, 5)):
+                return None
+            elif al_num_eq(dp, 0):
+                return [45, other, a, nth(3, o0)]
+            else:
+                return [45, other, a, nth(3, o0), dp]
+        else:
+            return None
+
+# Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store.
+def xa_be_x64_lv_fold_leasib(ins, o0, l0):
+    d = nth(1, ins)
+    b = nth(2, ins)
+    ix = nth(3, ins)
+    sc = nth(4, ins)
+    dp1 = nth(5, ins)
+    op0 = head(o0)
+    d_dead = al_bool(al_num_eq((l0 & al_wrap((1 << (d & 63)))), 0))
+    if (al_num_eq(b, 5) or al_num_eq(ix, 4) or al_num_eq(ix, 5)):
+        return None
+    elif ((al_num_eq(op0, 11) or al_num_eq(op0, 12)) and
+        al_num_eq(nth(1, o0), d) and
+        al_num_eq((l0 & 65536), 0)):
+        sum_2 = (dp1 + (nth(2, o0) if al_num_eq(op0, 11) else al_wrap((0 - nth(2, o0)))))
+        if al_truthy(xa_be_x64_i32_fits(sum_2)):
+            return [148, d, b, ix, sc, sum_2]
+        else:
+            return None
+    elif (al_num_eq(op0, 14) and
+        al_num_eq(nth(2, o0), d) and
+        (al_num_eq(nth(1, o0), d) or al_truthy(d_dead)) and
+        (not al_num_eq(nth(1, o0), 4)) and
+        (not al_num_eq(nth(1, o0), 5)) and
+        al_truthy(xa_be_x64_i32_fits((dp1 + nth(3, o0))))):
+        return [148, nth(1, o0), b, ix, sc, (dp1 + nth(3, o0))]
+    elif ((al_num_eq(op0, 2) or al_num_eq(op0, 38) or al_num_eq(op0, 135)) and
+        al_num_eq(nth(2, o0), d) and
+        (al_num_eq(nth(1, o0), d) or al_truthy(d_dead)) and
+        al_truthy(xa_be_x64_i32_fits((dp1 + nth(3, o0))))):
+        sum_2 = (dp1 + nth(3, o0))
+        nop = (44 if (al_num_eq(op0, 2) and al_num_eq(sc, 3)) else (187 if (al_num_eq(op0, 2) and al_num_eq(sc, 0)) else (40 if (al_num_eq(op0, 38) and al_num_eq(sc, 0)) else (42 if (al_num_eq(op0, 135) and al_num_eq(sc, 2)) else 0))))
+        if al_num_eq(nop, 0):
+            return None
+        elif al_num_eq(sum_2, 0):
+            return [nop, nth(1, o0), b, ix]
+        else:
+            return [nop, nth(1, o0), b, ix, sum_2]
+    elif ((al_num_eq(op0, 3) or al_num_eq(op0, 39) or al_num_eq(op0, 136)) and
+        al_num_eq(nth(1, o0), d) and
+        al_truthy(d_dead) and
+        (not al_num_eq(nth(3, o0), d)) and
+        al_truthy(xa_be_x64_i32_fits((dp1 + nth(2, o0))))):
+        sum_2 = (dp1 + nth(2, o0))
+        nop = (45 if (al_num_eq(op0, 3) and al_num_eq(sc, 3)) else (188 if (al_num_eq(op0, 3) and al_num_eq(sc, 0)) else (41 if (al_num_eq(op0, 39) and al_num_eq(sc, 0)) else (43 if (al_num_eq(op0, 136) and al_num_eq(sc, 2)) else 0))))
+        if al_num_eq(nop, 0):
+            return None
+        elif al_num_eq(sum_2, 0):
+            return [nop, b, ix, nth(3, o0)]
+        else:
+            return [nop, b, ix, nth(3, o0), sum_2]
+    else:
+        return None
+
+# Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision.
+# local
+def xa_be_x64_lv_shl_cmp_jccs(r, xs, ls, lbl_to_bid, live_in_m, jn, acc):
+    if ((jn > 0) and
+        pairp(xs) and
+        al_truthy((
+            lambda x:
+                (
+                    (
+                        (
+                            lambda tin:
+                                (al_bool((tin >= 0)) and al_bool(al_num_eq((tin & al_wrap((1 << (r & 63)))), 0)))
+                        )(xa_be_x64_lv_tgt_in(nth(2, x), lbl_to_bid, live_in_m))
+                        if al_truthy(xa_be_x64_invertible_cc_p(nth(1, x)))
+                        else None
+                    )
+                    if (al_num_eq(head(x), 5) or al_num_eq(head(x), 6))
+                    else None
+                )
+        )(head(xs)))):
+        return xa_be_x64_lv_shl_cmp_jccs(r, tail(xs), tail(ls), lbl_to_bid, live_in_m, al_wrap((jn - 1)), cons(head(xs), acc))
+    else:
+        return [acc, xs, ls]
+
+# Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+# every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+def xa_be_x64_lv_shl_cmp_chain(r, k, mask, xs, ls, lbl_to_bid, live_in_m, n, acc):
+    if ((n <= 0) or (xs is None)):
+        return None
+    else:
+        x = head(xs)
+        lx = head(ls)
+        if (al_num_eq(head(x), 10) and
+            al_num_eq(nth(1, x), r) and
+            al_truthy((
+                lambda imm:
+                    (numberp(imm) and (al_bool((imm >= 0)) and al_bool(al_num_eq((imm & mask), 0))))
+            )(nth(2, x)))):
+            ncmp = [10, r, (nth(2, x) >> (k & 63))]
+            if al_num_eq((lx & al_wrap((1 << (r & 63)))), 0):
+                if ((tail(xs) is None) or
+                    (not (al_num_eq(head(head(tail(xs))), 5) or al_num_eq(head(head(tail(xs))), 6))) or
+                    al_truthy(xa_be_x64_invertible_cc_p(nth(1, head(tail(xs)))))):
+                    return [cons(ncmp, acc), lx, tail(xs), tail(ls)]
+                else:
+                    return None
+            else:
+                jr = xa_be_x64_lv_shl_cmp_jccs(r, tail(xs), tail(ls), lbl_to_bid, live_in_m, 2, cons(ncmp, acc))
+                if al_eq(nth(1, jr), tail(xs)):
+                    return None
+                else:
+                    return xa_be_x64_lv_shl_cmp_chain(r, k, mask, nth(1, jr), nth(2, jr), lbl_to_bid, live_in_m, al_wrap((n - 1)), nth(0, jr))
+        else:
+            return None
 

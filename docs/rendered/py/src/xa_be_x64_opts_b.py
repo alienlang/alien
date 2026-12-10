@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -45,9 +45,8 @@ def xa_be_x64_mv_prescan(xs, cnt):
     else:
         ins = head(xs)
         op = head(ins)
-        if (al_num_eq(op, 71) and al_num_eq(nth(1, ins), 208)):
-            return None
-        elif (al_num_eq(op, 70) and al_num_eq(nth(2, ins), 0)):
+        if ((al_num_eq(op, 71) and al_num_eq(nth(1, ins), 208)) or
+            (al_num_eq(op, 70) and al_num_eq(nth(2, ins), 0))):
             return None
         elif (al_num_eq(op, 150) and al_num_eq(nth(1, ins), 224) and al_equal(nth(2, ins), 0)):
             return xa_be_x64_mv_prescan(tail(xs), al_wrap((cnt + 1)))
@@ -82,8 +81,7 @@ def xa_be_x64_mv_call_effect(tgt, sv_m):
 # Backward 1-bit `gs:[224]` MV-marker liveness transfer across one instruction (using `sv-m` so known single-value
 # calls that unconditionally clear `gs:[224]` before returning also kill earlier redundant clears).
 def xa_be_x64_mv_step(ins, live, lbl_to_bid, live_in_m, sv_m):
-    op = head(ins)
-    __xar_case_k = op
+    __xar_case_k = head(ins)
     if al_equal(__xar_case_k, 150):
         if (al_num_eq(nth(1, ins), 224) and al_equal(nth(2, ins), 0)):
             return None
@@ -133,12 +131,11 @@ def xa_be_x64_mv_blk_deps(rev_insts, deps, lbl_to_bid, sv_m):
         return deps
     else:
         ins = head(rev_insts)
-        op = head(ins)
         deps1 = (lambda __xar_k: ((None if (al_num_eq(head(tail(ins)), 224) and al_equal(nth(2, ins), 0)) else deps) if al_equal(__xar_k, 150) else ((None if al_num_eq(head(tail(ins)), 224) else deps) if al_equal(__xar_k, 71) else ((True if al_num_eq(nth(2, ins), 224) else deps) if al_equal(__xar_k, 70) else (True if al_equal(__xar_k, 21) or al_equal(__xar_k, 59) or al_equal(__xar_k, 60) else ((lambda __xar_k_2: (True if al_equal(__xar_k_2, sym("live")) else (None if al_equal(__xar_k_2, sym("dead")) else deps)))(xa_be_x64_mv_call_effect(head(tail(ins)), sv_m)) if al_equal(__xar_k, 9) else ((lambda bid: (True if (bid is None) else [bid]))(lbl_to_bid.get(head(tail(ins)))) if al_equal(__xar_k, 7) or al_equal(__xar_k, 8) else ((
             True
             if al_eq(deps, True)
             else (lambda bid: (True if (bid is None) else cons(bid, deps)))(lbl_to_bid.get(nth(2, ins)))
-        ) if al_equal(__xar_k, 5) or al_equal(__xar_k, 6) else deps))))))))(op)
+        ) if al_equal(__xar_k, 5) or al_equal(__xar_k, 6) else deps))))))))(head(ins))
         return xa_be_x64_mv_blk_deps(tail(rev_insts), deps1, lbl_to_bid, sv_m)
 
 # Decode MV block dependencies once rather than interpreting the whole IR on every sweep.
@@ -382,7 +379,8 @@ def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmo
             (None if al_truthy(has_fp_get_p) else safe_slot_min),
             mv_ret_p
         )
-        p3 = xa_be_x64_post_lv_br_clean(p2, ref0, cold_first, xa_be_x64_fr_counted_p(fr))
+        p2o = xa_be_x64_ovf_undo(p2, call_arity_m, mv_ret_p)
+        p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr))
         p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out)
         p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m)
         p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min)
@@ -1423,6 +1421,12 @@ def xa_be_x64_sw_prefix_cands(xs, cs_copy_m, forbid_wm, written, cand_m):
             (not (nth(1, ins) in cs_copy_m)) and
             al_num_eq((written & al_wrap((1 << (nth(2, ins) & 63)))), 0)):
             return xa_be_x64_sw_prefix_cands(tail(xs), map_put(cs_copy_m, nth(1, ins), nth(2, ins)), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), written, cand_m)
+        elif (al_num_eq(op, 3) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) < -8) and
+            al_truthy(xa_be_x64_sw_caller_src_p(nth(3, ins))) and
+            al_num_eq((written & al_wrap((1 << (nth(3, ins) & 63)))), 0)):
+            return xa_be_x64_sw_prefix_cands(tail(xs), cs_copy_m, (forbid_wm | al_wrap((1 << (nth(3, ins) & 63)))), written, cand_m)
         else:
             pi = xa_be_x64_sw_pure_info(ins, None)
             if ((not (pi is None)) and
@@ -1526,6 +1530,12 @@ def xa_be_x64_sw_scan_prefix(xs, clean_exits, cs_copy_m, sunk_movs, forbid_wm, w
             (not (nth(1, ins) in cs_copy_m)) and
             al_num_eq((written & al_wrap((1 << (nth(2, ins) & 63)))), 0)):
             return xa_be_x64_sw_scan_prefix(r1, clean_exits, map_put(cs_copy_m, nth(1, ins), nth(2, ins)), cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), written, allow_et, pfx_acc, best)
+        elif (al_num_eq(op, 3) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) < -8) and
+            al_truthy(xa_be_x64_sw_caller_src_p(nth(3, ins))) and
+            al_num_eq((written & al_wrap((1 << (nth(3, ins) & 63)))), 0)):
+            return xa_be_x64_sw_scan_prefix(r1, clean_exits, cs_copy_m, cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(3, ins) & 63)))), written, allow_et, pfx_acc, best)
         else:
             pi = xa_be_x64_sw_pure_info(ins, None)
             if ((not (pi is None)) and
@@ -1748,6 +1758,15 @@ def xa_be_x64_sw_push_args(args, acc):
     else:
         return xa_be_x64_sw_push_args(tail(args), cons([18, head(args)], acc))
 
+# Collect caller-reg bitmask spilled by sunk `(3 5 off caller)` entries in `xs` for mini-frame safety.
+# local
+def xa_be_x64_sw_sunk_spill_m(xs, m):
+    if (xs is None):
+        return m
+    else:
+        x = head(xs)
+        return xa_be_x64_sw_sunk_spill_m(tail(xs), ((m | al_wrap((1 << (nth(3, x) & 63)))) if al_num_eq(head(x), 3) else m))
+
 # Reload each saved argument register in `args` from mini-frame slots `[rbp-16], [rbp-24], ...` on the slow path.
 def xa_be_x64_sw_reload_args(args, idx, acc):
     if (args is None):
@@ -1784,6 +1803,16 @@ def xa_be_x64_sw_mini_save_args(cs_copy_m, air_l_fn, fr, pro, spill_m):
     else:
         return None
 
+# Drop redundant `(150 224 0)` clears from a mini-frame fast return whose SV callee already zeroed `gs:[224]`.
+# local
+def xa_be_x64_sw_drop_mvclr(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), [150, 224, 0]):
+        return xa_be_x64_sw_drop_mvclr(tail(xs), acc)
+    else:
+        return xa_be_x64_sw_drop_mvclr(tail(xs), cons(head(xs), acc))
+
 # Materialize hoisted prefix `sw-br` entries into fresh frameless local `.Lsw_` direct or split exit stubs
 # (outlining eligible single-value 1-call fast-return split continuations into zero-callee-save `.Lswm_` mini-frames).
 def xa_be_x64_sw_rewrite_pfx(xs, pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, stub_lbl_m, inj_m, cmod, pfx_acc, stubs_acc):
@@ -1808,7 +1837,7 @@ def xa_be_x64_sw_rewrite_pfx(xs, pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_
                     return xa_be_x64_sw_rewrite_pfx(tail(xs), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, map_put(stub_lbl_m, lex, cons(slbl, built)), inj_m, cmod1, cons([5, cc, slbl], pfx_acc), st1)
                 else:
                     cs_copy_m = nth(7, built)
-                    save_args = xa_be_x64_sw_mini_save_args(cs_copy_m, air_l_fn, fr, pro, spill_m)
+                    save_args = xa_be_x64_sw_mini_save_args(cs_copy_m, air_l_fn, fr, pro, xa_be_x64_sw_sunk_spill_m(nth(6, built), spill_m))
                     no_mv_rx_p = (
                         (
                             (
@@ -1858,7 +1887,12 @@ def xa_be_x64_sw_rewrite_pfx(xs, pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_
                         a2 = (cons([12, 4, 8], a1) if al_num_eq((k_args & 1), 0) else a1)
                         a3 = cons([9, nth(1, fc)], xa_rev_prepend(nth(0, fc), a2))
                         a4 = cons([5, xa_be_x64_invert_cc(nth(3, fc)), plbl], xa_rev_prepend(nth(2, fc), a3))
-                        a5 = cons([21], cons([19, 5], cons([1, 4, 5], xa_rev_prepend(nth(4, fc), a4))))
+                        fc_sv_p = al_or(
+                            xa_be_x64_peep_rt_sv_p(nth(1, fc)),
+                            lambda: (al_bool((not (sv_m is None))) and al_bool((nth(1, fc) in sv_m)))
+                        )
+                        ret_body = (xa_be_x64_sw_drop_mvclr(nth(4, fc), None) if al_truthy(fc_sv_p) else nth(4, fc))
+                        a5 = cons([21], cons([19, 5], cons([1, 4, 5], xa_rev_prepend(ret_body, a4))))
                         a6 = xa_be_x64_sw_reload_args(save_args, 0, cons([0, plbl], a5))
                         a7 = cons(
                             [7, slbl2],
@@ -3857,45 +3891,82 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
         if al_truthy(single_ret_p)
         else ir
     )
-    if ((ir1 is None) or
-        (not al_truthy(noguard_p)) or
-        al_truthy(has_fp_get_p) or
-        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
-        al_truthy(xa_be_x64_tier2_in_p(air_fn)) or
-        al_truthy(xa_be_x64_fr_counted_p(fr)) or
-        al_truthy(xa_be_x64_fr_frameless_p(fr)) or
-        (not al_truthy(no_tc_p))):
-        return ir1
-    else:
-        sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, {}), None, None, None, None, 0)
-        if (sc is None):
-            return xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), al_bool((not al_truthy(is_rt_fn))))
-        else:
-            saves = nth(0, sc)
-            has_ret_call = nth(1, sc)
-            has_trap_call = nth(2, sc)
-            has_trap_jmp = nth(3, sc)
-            used_cs = nth(4, sc)
-            kept0 = xa_be_x64_crf_filter_saves(saves, used_cs, None)
-            dem = xa_be_x64_crf_demote_loop(ir1, kept0, xa_be_x64_pp_lbl_tails(ir1, {}), None)
-            ir2 = head(dem)
-            kept = tail(dem)
-            k = xa_list_len(kept)
-            even_k = al_bool(al_num_eq((k & 1), 0))
-            tail_opt = (
-                (xa_be_x64_crf_all_tail_p(ir2, saves) if al_truthy(has_ret_call) else None)
-                if al_num_eq(k, 0)
-                else None
-            )
-            eff_ret_call = (al_bool((not al_truthy(tail_opt))) if al_truthy(has_ret_call) else None)
-            pad8 = (even_k if al_truthy(eff_ret_call) else None)
-            pad_traps = ((even_k if al_truthy(has_trap_call) else None) if (not al_truthy(eff_ret_call)) else None)
-            if (al_truthy(has_trap_jmp) and ((not al_truthy(even_k)) or al_truthy(pad8))):
-                return xa_be_x64_trim_framed_cs(ir1)
-            else:
-                pro_rev = xa_be_x64_crf_push_rev(kept, pad8, None)
-                epi_rev = xa_be_x64_crf_pop_rev(kept, pad8)
-                return xa_be_x64_crf_rewrite(ir2, saves, pro_rev, epi_rev, pad_traps, tail_opt, None, None)
+    res = (
+        ir1
+        if ((ir1 is None) or
+            (not al_truthy(noguard_p)) or
+            al_truthy(has_fp_get_p) or
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
+            al_truthy(xa_be_x64_tier2_in_p(air_fn)) or
+            al_truthy(xa_be_x64_fr_counted_p(fr)) or
+            al_truthy(xa_be_x64_fr_frameless_p(fr)) or
+            (not al_truthy(no_tc_p)))
+        else (
+            lambda sc:
+                (
+                    xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), al_bool((not al_truthy(is_rt_fn))))
+                    if (sc is None)
+                    else (
+                        lambda saves:
+                            (
+                                lambda has_ret_call:
+                                    (
+                                        lambda has_trap_call:
+                                            (
+                                                lambda has_trap_jmp:
+                                                    (
+                                                        lambda used_cs:
+                                                            (
+                                                                lambda kept0:
+                                                                    (
+                                                                        lambda dem:
+                                                                            (
+                                                                                lambda ir2:
+                                                                                    (
+                                                                                        lambda kept:
+                                                                                            (
+                                                                                                lambda k:
+                                                                                                    (
+                                                                                                        lambda even_k:
+                                                                                                            (
+                                                                                                                lambda tail_opt:
+                                                                                                                    (
+                                                                                                                        lambda eff_ret_call:
+                                                                                                                            (
+                                                                                                                                lambda pad8:
+                                                                                                                                    (
+                                                                                                                                        lambda pad_traps:
+                                                                                                                                            (
+                                                                                                                                                xa_be_x64_trim_framed_cs(ir1)
+                                                                                                                                                if (al_truthy(has_trap_jmp) and ((not al_truthy(even_k)) or al_truthy(pad8)))
+                                                                                                                                                else (
+                                                                                                                                                    lambda pro_rev, epi_rev:
+                                                                                                                                                        xa_be_x64_crf_rewrite(ir2, saves, pro_rev, epi_rev, pad_traps, tail_opt, None, None)
+                                                                                                                                                )(xa_be_x64_crf_push_rev(kept, pad8, None), xa_be_x64_crf_pop_rev(kept, pad8))
+                                                                                                                                            )
+                                                                                                                                    )(((even_k if al_truthy(has_trap_call) else None) if (not al_truthy(eff_ret_call)) else None))
+                                                                                                                            )((even_k if al_truthy(eff_ret_call) else None))
+                                                                                                                    )((al_bool((not al_truthy(tail_opt))) if al_truthy(has_ret_call) else None))
+                                                                                                            )((
+                                                                                                                    (xa_be_x64_crf_all_tail_p(ir2, saves) if al_truthy(has_ret_call) else None)
+                                                                                                                    if al_num_eq(k, 0)
+                                                                                                                    else None
+                                                                                                                ))
+                                                                                                    )(al_bool(al_num_eq((k & 1), 0)))
+                                                                                            )(xa_list_len(kept))
+                                                                                    )(tail(dem))
+                                                                            )(head(dem))
+                                                                    )(xa_be_x64_crf_demote_loop(ir1, kept0, xa_be_x64_pp_lbl_tails(ir1, {}), None))
+                                                            )(xa_be_x64_crf_filter_saves(saves, used_cs, None))
+                                                    )(nth(4, sc))
+                                            )(nth(3, sc))
+                                    )(nth(2, sc))
+                            )(nth(1, sc))
+                    )(nth(0, sc))
+                )
+        )(xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, {}), None, None, None, None, 0))
+    )
+    return xa_be_x64_uarch_post(res, fr, has_fp_get_p)
 
 # Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
 # op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64
@@ -4113,6 +4184,175 @@ def xa_be_x64_xs_eq_p(m, a, b):
         return True
     else:
         return xa_be_x64_xs_eq_p(tail(m), a, b)
+
+# True when `(3 5 off r)` precedes `ins` within `fuel` flag/branch-only ops (proving `r` still caches `[rbp+off]`).
+# local
+def xa_be_x64_lv_has_prior_spill_p(r, off, rem, fuel: int):
+    if ((rem is None) or (fuel <= 0)):
+        return None
+    else:
+        x = head(rem)
+        op = head(x)
+        if (al_num_eq(op, 3) and
+            al_num_eq(nth(1, x), 5) and
+            al_num_eq(nth(2, x), off) and
+            al_num_eq(nth(3, x), r)):
+            return True
+        elif (al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 10) or
+            al_num_eq(op, 13) or
+            al_num_eq(op, 22) or
+            al_num_eq(op, 28)):
+            return xa_be_x64_lv_has_prior_spill_p(r, off, tail(rem), al_wrap((fuel - 1)))
+        else:
+            return None
+
+# Handle `(14 r base disp)` folds in `lv-rewrite-blk`: preserve cached spill reg across `lea; test; jcc; reload`,
+# or fold `lea` directly into a following memory/SIB op (at distance 0 or across 1..2 independent pure/load ops).
+def xa_be_x64_lv_rw_lea(ins, rem, o0, o0_op, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+    r = nth(1, ins)
+    base = nth(2, ins)
+    disp = nth(3, ins)
+    f0 = (
+        xa_be_x64_lv_fold_lea_mem(r, base, disp, o0)
+        if al_truthy(xa_be_x64_lv_lea_dies_p(r, o0, l0))
+        else None
+    )
+    if (not (f0 is None)):
+        return [
+            rem,
+            xa_be_x64_lv_step(f0, l0, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+            cons(f0, tail(out)),
+            cons(l0, tail(out_lives))
+        ]
+    elif (al_num_eq(r, base) and
+        (not al_num_eq(r, 4)) and
+        (not al_num_eq(r, 5)) and
+        al_num_eq(o0_op, 13) and
+        al_num_eq(nth(1, o0), r) and
+        al_num_eq((l0 & al_wrap((1 << (r & 63)))), 0) and
+        pairp(tail(out)) and
+        pairp(tail(tail(out))) and
+        al_truthy((
+            lambda o1, o2:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        xa_be_x64_lv_has_prior_spill_p(r, nth(3, o2), rem, 4)
+                                        if (not al_num_eq(nth(1, o2), 5))
+                                        else None
+                                    )
+                                    if (not al_num_eq(nth(1, o2), 4))
+                                    else None
+                                )
+                                if (nth(3, o2) < -8)
+                                else None
+                            )
+                            if al_num_eq(nth(2, o2), 5)
+                            else None
+                        )
+                        if al_num_eq(head(o2), 2)
+                        else None
+                    )
+                    if (al_num_eq(head(o1), 5) or al_num_eq(head(o1), 6))
+                    else None
+                )
+        )(nth(1, out), nth(2, out)))):
+        o1 = nth(1, out)
+        o2 = nth(2, out)
+        l2 = nth(2, out_lives)
+        dst = nth(1, o2)
+        tin = xa_be_x64_lv_tgt_in(nth(2, o1), lbl_to_bid, live_in_m)
+        tf = (
+            -1
+            if (tin < 0)
+            else xa_be_x64_lv_pick_free_sc(
+                -1,
+                (l2 | (tin | (al_wrap((1 << (r & 63))) | al_wrap((1 << (dst & 63)))))),
+                (
+                    [10, 0, 1, 2, 6, 7, 8, 9]
+                    if (numberp(nth(2, o0)) and (nth(2, o0) >= 0) and (nth(2, o0) <= 127))
+                    else [10, 1, 2, 6, 7, 8, 9]
+                )
+            )
+        )
+        if (tf < 0):
+            return None
+        else:
+            bseq = [o1, [13, tf, nth(2, o0)], [14, tf, r, disp]]
+            rev = (bseq if al_num_eq(dst, r) else cons([1, dst, r], bseq))
+            res = xa_be_x64_lv_prepend_rewritten(
+                rev,
+                l2,
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            )
+            return [rem, nth(0, res), nth(1, res), nth(2, res)]
+    elif (pairp(tail(out)) and
+        al_truthy(xa_be_x64_lv_lea_dies_p(r, nth(1, out), nth(1, out_lives))) and
+        al_truthy((
+            lambda mw:
+                (
+                    al_bool((mw >= 0)) and
+                    (
+                        al_bool(al_num_eq((mw & (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))))), 0)) and
+                        (
+                            al_bool((not al_num_eq(o0_op, 3))) and
+                            (
+                                al_bool((not al_num_eq(o0_op, 39))) and
+                                (
+                                    al_bool((not al_num_eq(o0_op, 136))) and
+                                    (al_bool((not al_num_eq(o0_op, 144))) and al_bool((not al_num_eq(o0_op, 142))))
+                                )
+                            )
+                        )
+                    )
+                )
+        )(xa_be_x64_lv_straight_rw_mask(o0)))):
+        f1 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(1, out))
+        if (f1 is None):
+            return None
+        else:
+            l1 = nth(1, out_lives)
+            l_mid = xa_be_x64_lv_step(f1, l1, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            return [
+                rem,
+                xa_be_x64_lv_step(o0, l_mid, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+                cons(o0, cons(f1, tail(tail(out)))),
+                cons(l_mid, cons(l1, tail(tail(out_lives))))
+            ]
+    elif (pairp(tail(out)) and
+        pairp(tail(tail(out))) and
+        al_truthy(xa_be_x64_lv_lea_dies_p(r, nth(2, out), nth(2, out_lives))) and
+        al_truthy((
+            lambda m0, m1, rb:
+                (al_bool((m0 >= 0)) and (al_bool((m1 >= 0)) and al_bool(al_num_eq(((m0 | m1) & rb), 0))))
+        )(xa_be_x64_lv_straight_rw_mask(o0), xa_be_x64_lv_straight_rw_mask(nth(1, out)), (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))))))):
+        f2 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(2, out))
+        if (f2 is None):
+            return None
+        else:
+            res = xa_be_x64_lv_prepend_rewritten(
+                [f2, nth(1, out), o0],
+                nth(2, out_lives),
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            )
+            return [rem, nth(0, res), nth(1, res), nth(2, res)]
+    else:
+        return None
 
 # The frame bytes `(off . width)` that `ins` stores at `[rbp + off]`, `'all` when it may write any frame slot
 # (rbp-based indexed stores and atomics, string moves, writing rbp or letting the frame address escape), else nil.

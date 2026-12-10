@@ -3626,6 +3626,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
                 envS
             )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "x64-uarch-codegen",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "x64uarch",
+                xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
+                envS
+            )
         )
     )
 }
