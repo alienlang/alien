@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1387,9 +1387,22 @@ test-os-whole-access: build/alien-compiler build/alien build/alien-run
 # tests/run_os_keystore_tpm_test.aln and tests/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
 # MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os_keystore.aln KeystoreCap broker,
 # opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis), then
-# tests/run_os_init_test.aln (lib/os_boot_policy.aln companion decoders, lib/os_init.aln supervisor core,
-# lib/os_init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/strict-runtime CLI).
+# tests/run_os_init_test.aln (lib/os_boot_policy.aln + lib/os_boot_policy_wire.aln companion decoders, lib/os_init.aln
+# supervisor core, lib/os_init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/
+# strict-runtime CLI), then tests/run_os_bpk_modularity_test.aln (Section 2.1/2.2/2.3 module LOC caps, One-Reader AST
+# closure rules across all 9 profiles & 17 negative probes, recursive dotted shadow scan, 10 ELF64 -g .symtab extent
+# probes incl. real stage1.aln & T2-native-noTPM, Stage 1 binary tree-shaken trap/module audit, byte-exact Wasm32
+# Table/name/Element/trampoline/strip-parity audit, live Node.js run, and env -i isolated bpk-scoped CRYPTO_HITS=0
+# check + 10 git fixtures; pass BPK_MODULARITY_BASE_REF=<ref> to override base ref).
 # FAILS, exit 1, if lean is missing.
+BPK_MODULARITY_BASE_REF ?=
+ifdef BPK_MODULARITY_BASE_REF
+BPK_MODULARITY_BASE_REF_RAW = $(value BPK_MODULARITY_BASE_REF)
+export BPK_MODULARITY_BASE_REF_RAW
+BPK_MODULARITY_BASE_ARGS := --base-ref "$$BPK_MODULARITY_BASE_REF_RAW"
+else
+BPK_MODULARITY_BASE_ARGS :=
+endif
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -1400,7 +1413,13 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_init_test.aln
+	build/alien-run --lib-dir lib tests/run_os_init_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
+
+# Run AlienOS Boot, Packages & Keystore native x86-64 -O2 & Wasm32 benchmarks and regenerate bpk_results.json + SVGs.
+bench-alienboot: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
