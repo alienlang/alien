@@ -871,7 +871,71 @@
                            711
                            0)))))))))))))))
 
-;; Run all 7 verification groups; return 0 on full pass or non-zero group failure code.
+;; Group 8: `search-seg-open-view` fast zero-copy open parity + fail-closed header/CRC guards +
+;; byte-for-byte `ADMF` encoding parity between `CompactSeg` (`search-bulk-load`) and `SegMat` (`search-flush-delta`).
+(def- g8-open-view-and-compact-encode-parity () -> i64
+  (let* ((sd (mk-def 8 1 t t))
+         (rows (list (cons 10 (mk-row "alpha alpine common" "delta zebra" t 100))
+                     (cons 20 (mk-row "alpha beta common" "gamma" nil 0))
+                     (cons 30 (mk-row "alpacas common" "alpha beta delta" t 250))))
+         (idx-bulk (match (srch/search-bulk-load sd rows) ((res/Ok x) x) ((res/Err _) (error 8))))
+         (idx0 (match (srch/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error 8))))
+         (idx-inc (srch/search-flush-delta
+                    (put-ok (put-ok (put-ok idx0 10 (mk-row "alpha alpine common" "delta zebra" t 100))
+                                    20 (mk-row "alpha beta common" "gamma" nil 0))
+                            30 (mk-row "alpacas common" "alpha beta delta" t 250))))
+         (sg-bulk (car (srch/search-index-segs idx-bulk)))
+         (sg-inc (car (srch/search-index-segs idx-inc))))
+    (cond
+      ((null (srch/searchseg-compact sg-bulk)) 801)
+      (t
+       (match (sseg/search-seg-encode sd sg-bulk)
+         ((res/Err _) 802)
+         ((res/Ok raw-bulk)
+          (match (sseg/search-seg-encode sd sg-inc)
+            ((res/Err _) 803)
+            ((res/Ok raw-inc)
+             (cond
+               ;; Exact byte-for-byte ADMF encoding parity between CompactSeg and SegMat!
+               ((not (equal raw-bulk raw-inc)) 804)
+               ;; Fail-closed length, magic, version, CRC, and header checks on `search-seg-open-view`:
+               ((match (sseg/search-seg-open-view (sub raw-bulk 0 91))
+                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 2))) (_ t)) 805)
+               ((match (sseg/search-seg-open-view (patch-byte raw-bulk 0 88))
+                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 3))) (_ t)) 806)
+               ((match (sseg/search-seg-open-view (re-crc (patch-u32 raw-bulk 4 2)))
+                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 4))) (_ t)) 807)
+               ((match (sseg/search-seg-open-view (patch-byte raw-bulk (fx- (len raw-bulk) 1)
+                                                              (fxxor (char-code-at raw-bulk (fx- (len raw-bulk) 1)) 1)))
+                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 5))) (_ t)) 808)
+               ((match (sseg/search-seg-open-view (re-crc (patch-u32 raw-bulk 8 0)))
+                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 6))) (_ t)) 809)
+               (t
+                (match (sseg/search-seg-open-view raw-bulk)
+                  ((res/Err _) 810)
+                  ((res/Ok vv)
+                   (match (sseg/search-seg-open raw-bulk)
+                     ((res/Err _) 811)
+                     ((res/Ok vs)
+                      (let ((ti-v (sseg/search-seg-view-find-term vv "alpha"))
+                            (ti-s (sseg/search-seg-view-find-term vs "alpha")))
+                        (cond
+                          ((or (null ti-v) (null ti-s)) 812)
+                          ((not (equal (sseg/search-seg-view-doc-at vv 1) (sseg/search-seg-view-doc-at vs 1))) 813)
+                          ((not (fx= (sseg/search-seg-view-find-pk vv 30) (sseg/search-seg-view-find-pk vs 30))) 814)
+                          ((not (equal (sseg/search-seg-view-prefix-range vv "alp")
+                                       (sseg/search-seg-view-prefix-range vs "alp"))) 815)
+                          ((not (equal (sseg/search-seg-view-posting-ords vv ti-v)
+                                       (sseg/search-seg-view-posting-ords vs ti-s))) 816)
+                          ((not (equal (sseg/search-seg-view-posting-tfs vv ti-v 0)
+                                       (sseg/search-seg-view-posting-tfs vs ti-s 0))) 817)
+                          ((not (equal (sseg/search-seg-view-pref12-postings vv "al")
+                                       (sseg/search-seg-view-pref12-postings vs "al"))) 818)
+                          ((not (equal (sseg/search-seg-view-pref12-top200 vv "al")
+                                       (sseg/search-seg-view-pref12-top200 vs "al"))) 819)
+                          (t 0)))))))))))))))))
+
+;; Run all 8 verification groups; return 0 on full pass or non-zero group failure code.
 (def main () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
     (if (not (fx= r1 0))
@@ -892,4 +956,7 @@
                         (if (not (fx= r5b 0))
                           r5b
                           (let ((r6 (g6-wasm32-scale-stress)))
-                            (if (not (fx= r6 0)) r6 (g7-round2-regressions))))))))))))))))
+                            (if (not (fx= r6 0))
+                              r6
+                              (let ((r7 (g7-round2-regressions)))
+                                (if (not (fx= r7 0)) r7 (g8-open-view-and-compact-encode-parity))))))))))))))))))
