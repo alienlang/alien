@@ -259,8 +259,8 @@ private theorem paint_allowed_of_bounds (rx ry rw rh sw sh sth : Int)
     (screen_valid_iff sw sh sth (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)).mpr hv
   unfold os_ui_comp_sm_os_ui_comp_surface_paint_allowed_p_typed
   rw [hsv, w0, w1,
-      aFxAddInt_of_inFix61 (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega),
-      aFxAddInt_of_inFix61 (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega),
+      aFxSubInt_of_inFix61 (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega),
+      aFxSubInt_of_inFix61 (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (n := rx) (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (n := ry) (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (n := rw) (by unfold inFix61; omega),
@@ -268,8 +268,8 @@ private theorem paint_allowed_of_bounds (rx ry rw rh sw sh sth : Int)
       aFxWrap_of_inFix61 (n := sw) (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (n := sh) (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (n := sth) (by unfold inFix61; omega),
-      aFxWrap_of_inFix61 (n := rx + rw) (by unfold inFix61; omega),
-      aFxWrap_of_inFix61 (n := ry + rh) (by unfold inFix61; omega),
+      aFxWrap_of_inFix61 (n := sw - rw) (by unfold inFix61; omega),
+      aFxWrap_of_inFix61 (n := sh - rh) (by unfold inFix61; omega),
       dite_10_eq_1]
   simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc]
   exact ⟨True.intro, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, Or.inr (by omega)⟩
@@ -418,9 +418,42 @@ theorem clip_x0_in_screen_bounds (rx sx sw : Int)
   . rw [dite_eq_left hgt]; exact clamp_bounds rx 0 sw h1 (by unfold inFix61; omega) h3 (by omega)
   . rw [dite_eq_right hgt]; exact clamp_bounds sx 0 sw h2 (by unfold inFix61; omega) h3 (by omega)
 
+private theorem clip_end_spec (x w hi : Int)
+    (hx : inFix61 x) (hw : inFix61 w) (hhi : inFix61 hi)
+    (hwpos : w > 0) (hhi_rng : 0 <= hi /\ hi <= 65536) :
+    os_ui_comp_sm_clip_end_typed x w hi = (if x + w > hi then hi else x + w) /\
+    inFix61 (os_ui_comp_sm_clip_end_typed x w hi) := by
+  unfold os_ui_comp_sm_clip_end_typed
+  rw [aFxWrap_of_inFix61 hx, aFxWrap_of_inFix61 hhi, w0]
+  by_cases hge : x >= hi
+  . rw [dite_eq_left hge]
+    have hgt : x + w > hi := by omega
+    rw [ite_eq_left hgt]
+    exact ⟨rfl, hhi⟩
+  . rw [dite_eq_right hge]
+    by_cases hneg : x < 0
+    . rw [dite_eq_left hneg]
+      have hsum : inFix61 (x + w) := by unfold inFix61 at hx hw ⊢; omega
+      dsimp only
+      rw [aFxAddInt_of_inFix61 hx hw hsum, aFxWrap_of_inFix61 hsum]
+      by_cases hgt : x + w > hi
+      . rw [dite_eq_left hgt, ite_eq_left hgt]; exact ⟨rfl, hhi⟩
+      . rw [dite_eq_right hgt, ite_eq_right hgt]; exact ⟨rfl, hsum⟩
+    . rw [dite_eq_right hneg]
+      have hsub : inFix61 (hi - x) := by unfold inFix61 at hx hhi ⊢; omega
+      rw [aFxWrap_of_inFix61 hw, aFxSubInt_of_inFix61 hhi hx hsub, aFxWrap_of_inFix61 hsub]
+      by_cases hwge : w >= hi - x
+      . rw [dite_eq_left hwge]
+        by_cases hgt : x + w > hi
+        . rw [ite_eq_left hgt]; exact ⟨rfl, hhi⟩
+        . rw [ite_eq_right hgt]; exact ⟨by omega, hhi⟩
+      . rw [dite_eq_right hwge]
+        have hsum : inFix61 (x + w) := by unfold inFix61 at hx hw hhi ⊢; omega
+        rw [aFxAddInt_of_inFix61 hx hw hsum, ite_eq_right (by omega)]
+        exact ⟨rfl, hsum⟩
+
 theorem clip_x1_in_screen_bounds (rx rw sx sw0 scr_w : Int)
     (h1 : inFix61 rx) (h2 : inFix61 rw) (h3 : inFix61 sx) (h4 : inFix61 sw0) (h5 : inFix61 scr_w)
-    (hre : inFix61 (rx + rw)) (hse : inFix61 (sx + sw0))
     (hsw : 320 <= scr_w /\ scr_w <= 65536) :
     0 <= os_ui_comp_sm_os_ui_comp_clip_rect_x1_typed rx rw sx sw0 scr_w /\
     os_ui_comp_sm_os_ui_comp_clip_rect_x1_typed rx rw sx sw0 scr_w <= scr_w := by
@@ -428,12 +461,15 @@ theorem clip_x1_in_screen_bounds (rx rw sx sw0 scr_w : Int)
   rw [aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w0, w320, w65536]
   by_cases hc : (((decide (scr_w >= 320) && decide (scr_w <= 65536)) && decide (rw > 0)) && decide (sw0 > 0)) = true
   . rw [dite_eq_left hc]
+    have hpos : rw > 0 /\ sw0 > 0 := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+    have hre := clip_end_spec rx rw scr_w h1 h2 h5 hpos.1 (by omega)
+    have hse := clip_end_spec sx sw0 scr_w h3 h4 h5 hpos.2 (by omega)
     dsimp only
-    rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-        aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-    by_cases hlt : rx + rw < sx + sw0
-    . rw [dite_eq_left hlt]; exact clamp_bounds (rx + rw) 0 scr_w hre (by unfold inFix61; omega) h5 (by omega)
-    . rw [dite_eq_right hlt]; exact clamp_bounds (sx + sw0) 0 scr_w hse (by unfold inFix61; omega) h5 (by omega)
+    rw [aFxWrap_of_inFix61 hre.2, aFxWrap_of_inFix61 hse.2]
+    by_cases hlt : os_ui_comp_sm_clip_end_typed rx rw scr_w < os_ui_comp_sm_clip_end_typed sx sw0 scr_w
+    . rw [dite_eq_left hlt]; exact clamp_bounds _ 0 scr_w hre.2 (by unfold inFix61; omega) h5 (by omega)
+    . rw [dite_eq_right hlt]; exact clamp_bounds _ 0 scr_w hse.2 (by unfold inFix61; omega) h5 (by omega)
   . rw [dite_eq_right hc]; omega
 
 theorem clip_y0_strip_immunity (ry sy sh sth : Int)
@@ -455,7 +491,6 @@ theorem clip_y0_strip_immunity (ry sy sh sth : Int)
 theorem clip_y1_in_workspace_bounds (ry rh sy sh0 scr_h sth : Int)
     (h1 : inFix61 ry) (h2 : inFix61 rh) (h3 : inFix61 sy) (h4 : inFix61 sh0)
     (h5 : inFix61 scr_h) (h6 : inFix61 sth)
-    (hre : inFix61 (ry + rh)) (hse : inFix61 (sy + sh0))
     (hsh : 240 <= scr_h /\ scr_h <= 65536 /\ 40 <= sth /\ sth < scr_h) :
     sth <= os_ui_comp_sm_os_ui_comp_clip_rect_y1_typed ry rh sy sh0 scr_h sth /\
     os_ui_comp_sm_os_ui_comp_clip_rect_y1_typed ry rh sy sh0 scr_h sth <= scr_h := by
@@ -465,20 +500,21 @@ theorem clip_y1_in_workspace_bounds (ry rh sy sh0 scr_h sth : Int)
   by_cases hc : (((((decide (scr_h >= 240) && decide (scr_h <= 65536)) && decide (sth >= 40)) &&
                    decide (sth < scr_h)) && decide (rh > 0)) && decide (sh0 > 0)) = true
   . rw [dite_eq_left hc]
+    have hpos : rh > 0 /\ sh0 > 0 := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+    have hre := clip_end_spec ry rh scr_h h1 h2 h5 hpos.1 (by omega)
+    have hse := clip_end_spec sy sh0 scr_h h3 h4 h5 hpos.2 (by omega)
     dsimp only
-    rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-        aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-    by_cases hlt : ry + rh < sy + sh0
-    . rw [dite_eq_left hlt]; exact clamp_bounds (ry + rh) sth scr_h hre h6 h5 (by omega)
-    . rw [dite_eq_right hlt]; exact clamp_bounds (sy + sh0) sth scr_h hse h6 h5 (by omega)
+    rw [aFxWrap_of_inFix61 hre.2, aFxWrap_of_inFix61 hse.2]
+    by_cases hlt : os_ui_comp_sm_clip_end_typed ry rh scr_h < os_ui_comp_sm_clip_end_typed sy sh0 scr_h
+    . rw [dite_eq_left hlt]; exact clamp_bounds _ sth scr_h hre.2 h6 h5 (by omega)
+    . rw [dite_eq_right hlt]; exact clamp_bounds _ sth scr_h hse.2 h6 h5 (by omega)
   . rw [dite_eq_right hc]; omega
 
 theorem clip_rect_universally_disjoint_strip
     (rx rw ry rh sx sw0 sy sh0 scr_w scr_h sth : Int)
     (h1 : inFix61 rx) (h2 : inFix61 rw) (h3 : inFix61 ry) (h4 : inFix61 rh)
     (h5 : inFix61 sx) (h6 : inFix61 sw0) (h7 : inFix61 sy) (h8 : inFix61 sh0)
-    (hre_x : inFix61 (rx + rw)) (hse_x : inFix61 (sx + sw0))
-    (hre_y : inFix61 (ry + rh)) (hse_y : inFix61 (sy + sh0))
     (hv : validScreen scr_w scr_h sth) :
     os_ui_comp_sm_os_ui_comp_rect_disjoint_strip_p_typed
       (os_ui_comp_sm_os_ui_comp_clip_rect_x0_typed rx sx scr_w)
@@ -488,11 +524,11 @@ theorem clip_rect_universally_disjoint_strip
       sth = 1 := by
   unfold validScreen at hv
   have hx0 := clip_x0_in_screen_bounds rx sx scr_w h1 h5 (by unfold inFix61; omega) ⟨hv.1, hv.2.1⟩
-  have hx1 := clip_x1_in_screen_bounds rx rw sx sw0 scr_w h1 h2 h5 h6 (by unfold inFix61; omega) hre_x hse_x ⟨hv.1, hv.2.1⟩
+  have hx1 := clip_x1_in_screen_bounds rx rw sx sw0 scr_w h1 h2 h5 h6 (by unfold inFix61; omega) ⟨hv.1, hv.2.1⟩
   have hy0 := clip_y0_strip_immunity ry sy scr_h sth h3 h7 (by unfold inFix61; omega) (by unfold inFix61; omega)
                 ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
   have hy1 := clip_y1_in_workspace_bounds ry rh sy sh0 scr_h sth h3 h4 h7 h8 (by unfold inFix61; omega) (by unfold inFix61; omega)
-                hre_y hse_y ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
+                ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
   unfold os_ui_comp_sm_os_ui_comp_rect_disjoint_strip_p_typed
   rw [aFxWrap_of_inFix61 (by unfold inFix61; omega),
       aFxWrap_of_inFix61 (by unfold inFix61; omega),
@@ -504,7 +540,6 @@ theorem clip_rect_universally_disjoint_strip
 
 theorem clip_x_within_parent_surface (rx rw sx sw0 scr_w : Int)
     (h1 : inFix61 rx) (h2 : inFix61 rw) (h3 : inFix61 sx) (h4 : inFix61 sw0) (h5 : inFix61 scr_w)
-    (hre : inFix61 (rx + rw)) (hse : inFix61 (sx + sw0))
     (hsw : 320 <= scr_w /\ scr_w <= 65536)
     (hpar : 0 <= sx /\ sw0 > 0 /\ sx + sw0 <= scr_w) :
     sx <= os_ui_comp_sm_os_ui_comp_clip_rect_x0_typed rx sx scr_w /\
@@ -528,23 +563,28 @@ theorem clip_x_within_parent_surface (rx rw sx sw0 scr_w : Int)
     rw [aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w0, w320, w65536]
     by_cases hc : (((decide (scr_w >= 320) && decide (scr_w <= 65536)) && decide (rw > 0)) && decide (sw0 > 0)) = true
     . rw [dite_eq_left hc]
+      have hpos : rw > 0 /\ sw0 > 0 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+      have hre := clip_end_spec rx rw scr_w h1 h2 h5 hpos.1 (by omega)
+      have hse := clip_end_spec sx sw0 scr_w h3 h4 h5 hpos.2 (by omega)
+      have hse_eq : os_ui_comp_sm_clip_end_typed sx sw0 scr_w = sx + sw0 := by
+        rw [hse.1, ite_eq_right (by omega)]
+      have hse_in : inFix61 (sx + sw0) := by unfold inFix61; omega
       dsimp only
-      rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-          aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-      by_cases hlt : rx + rw < sx + sw0
+      rw [aFxWrap_of_inFix61 hre.2, hse_eq, aFxWrap_of_inFix61 hse_in]
+      by_cases hlt : os_ui_comp_sm_clip_end_typed rx rw scr_w < sx + sw0
       . rw [dite_eq_left hlt]
-        have hmo := clamp_monotone (rx + rw) (sx + sw0) 0 scr_w hre hse (by unfold inFix61; omega) h5 (by omega) (by omega)
-        rw [clamp_idempotent_in_range (sx + sw0) 0 scr_w hse (by unfold inFix61; omega) h5 (by omega) (by omega)] at hmo
+        have hmo := clamp_monotone _ (sx + sw0) 0 scr_w hre.2 hse_in (by unfold inFix61; omega) h5 (by omega) (by omega)
+        rw [clamp_idempotent_in_range (sx + sw0) 0 scr_w hse_in (by unfold inFix61; omega) h5 (by omega) (by omega)] at hmo
         exact hmo
       . rw [dite_eq_right hlt]
-        rw [clamp_idempotent_in_range (sx + sw0) 0 scr_w hse (by unfold inFix61; omega) h5 (by omega) (by omega)]
+        rw [clamp_idempotent_in_range (sx + sw0) 0 scr_w hse_in (by unfold inFix61; omega) h5 (by omega) (by omega)]
         omega
     . rw [dite_eq_right hc]; omega
 
 theorem clip_y_within_parent_surface (ry rh sy sh0 scr_h sth : Int)
     (h1 : inFix61 ry) (h2 : inFix61 rh) (h3 : inFix61 sy) (h4 : inFix61 sh0)
     (h5 : inFix61 scr_h) (h6 : inFix61 sth)
-    (hre : inFix61 (ry + rh)) (hse : inFix61 (sy + sh0))
     (hsh : 240 <= scr_h /\ scr_h <= 65536 /\ 40 <= sth /\ sth < scr_h)
     (hpar : sth <= sy /\ sh0 > 0 /\ sy + sh0 <= scr_h) :
     sy <= os_ui_comp_sm_os_ui_comp_clip_rect_y0_typed ry sy scr_h sth /\
@@ -571,22 +611,27 @@ theorem clip_y_within_parent_surface (ry rh sy sh0 scr_h sth : Int)
     by_cases hc : (((((decide (scr_h >= 240) && decide (scr_h <= 65536)) && decide (sth >= 40)) &&
                      decide (sth < scr_h)) && decide (rh > 0)) && decide (sh0 > 0)) = true
     . rw [dite_eq_left hc]
+      have hpos : rh > 0 /\ sh0 > 0 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+      have hre := clip_end_spec ry rh scr_h h1 h2 h5 hpos.1 (by omega)
+      have hse := clip_end_spec sy sh0 scr_h h3 h4 h5 hpos.2 (by omega)
+      have hse_eq : os_ui_comp_sm_clip_end_typed sy sh0 scr_h = sy + sh0 := by
+        rw [hse.1, ite_eq_right (by omega)]
+      have hse_in : inFix61 (sy + sh0) := by unfold inFix61; omega
       dsimp only
-      rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-          aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-      by_cases hlt : ry + rh < sy + sh0
+      rw [aFxWrap_of_inFix61 hre.2, hse_eq, aFxWrap_of_inFix61 hse_in]
+      by_cases hlt : os_ui_comp_sm_clip_end_typed ry rh scr_h < sy + sh0
       . rw [dite_eq_left hlt]
-        have hmo := clamp_monotone (ry + rh) (sy + sh0) sth scr_h hre hse h6 h5 (by omega) (by omega)
-        rw [clamp_idempotent_in_range (sy + sh0) sth scr_h hse h6 h5 (by omega) (by omega)] at hmo
+        have hmo := clamp_monotone _ (sy + sh0) sth scr_h hre.2 hse_in h6 h5 (by omega) (by omega)
+        rw [clamp_idempotent_in_range (sy + sh0) sth scr_h hse_in h6 h5 (by omega) (by omega)] at hmo
         exact hmo
       . rw [dite_eq_right hlt]
-        rw [clamp_idempotent_in_range (sy + sh0) sth scr_h hse h6 h5 (by omega) (by omega)]
+        rw [clamp_idempotent_in_range (sy + sh0) sth scr_h hse_in h6 h5 (by omega) (by omega)]
         omega
     . rw [dite_eq_right hc]; omega
 
 theorem clip_x_within_dirty_rect (rx rw sx sw0 scr_w : Int)
     (h1 : inFix61 rx) (h2 : inFix61 rw) (h3 : inFix61 sx) (h4 : inFix61 sw0) (h5 : inFix61 scr_w)
-    (hre : inFix61 (rx + rw)) (hse : inFix61 (sx + sw0))
     (hsw : 320 <= scr_w /\ scr_w <= 65536)
     (hr : 0 <= rx /\ rw > 0 /\ rx + rw <= scr_w) :
     rx <= os_ui_comp_sm_os_ui_comp_clip_rect_x0_typed rx sx scr_w /\
@@ -610,23 +655,28 @@ theorem clip_x_within_dirty_rect (rx rw sx sw0 scr_w : Int)
     rw [aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w0, w320, w65536]
     by_cases hc : (((decide (scr_w >= 320) && decide (scr_w <= 65536)) && decide (rw > 0)) && decide (sw0 > 0)) = true
     . rw [dite_eq_left hc]
+      have hpos : rw > 0 /\ sw0 > 0 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+      have hre := clip_end_spec rx rw scr_w h1 h2 h5 hpos.1 (by omega)
+      have hse := clip_end_spec sx sw0 scr_w h3 h4 h5 hpos.2 (by omega)
+      have hre_eq : os_ui_comp_sm_clip_end_typed rx rw scr_w = rx + rw := by
+        rw [hre.1, ite_eq_right (by omega)]
+      have hre_in : inFix61 (rx + rw) := by unfold inFix61; omega
       dsimp only
-      rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-          aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-      by_cases hlt : rx + rw < sx + sw0
+      rw [hre_eq, aFxWrap_of_inFix61 hre_in, aFxWrap_of_inFix61 hse.2]
+      by_cases hlt : rx + rw < os_ui_comp_sm_clip_end_typed sx sw0 scr_w
       . rw [dite_eq_left hlt]
-        rw [clamp_idempotent_in_range (rx + rw) 0 scr_w hre (by unfold inFix61; omega) h5 (by omega) (by omega)]
+        rw [clamp_idempotent_in_range (rx + rw) 0 scr_w hre_in (by unfold inFix61; omega) h5 (by omega) (by omega)]
         omega
       . rw [dite_eq_right hlt]
-        have hmo := clamp_monotone (sx + sw0) (rx + rw) 0 scr_w hse hre (by unfold inFix61; omega) h5 (by omega) (by omega)
-        rw [clamp_idempotent_in_range (rx + rw) 0 scr_w hre (by unfold inFix61; omega) h5 (by omega) (by omega)] at hmo
+        have hmo := clamp_monotone _ (rx + rw) 0 scr_w hse.2 hre_in (by unfold inFix61; omega) h5 (by omega) (by omega)
+        rw [clamp_idempotent_in_range (rx + rw) 0 scr_w hre_in (by unfold inFix61; omega) h5 (by omega) (by omega)] at hmo
         exact hmo
     . rw [dite_eq_right hc]; omega
 
 theorem clip_y_within_dirty_rect (ry rh sy sh0 scr_h sth : Int)
     (h1 : inFix61 ry) (h2 : inFix61 rh) (h3 : inFix61 sy) (h4 : inFix61 sh0)
     (h5 : inFix61 scr_h) (h6 : inFix61 sth)
-    (hre : inFix61 (ry + rh)) (hse : inFix61 (sy + sh0))
     (hsh : 240 <= scr_h /\ scr_h <= 65536 /\ 40 <= sth /\ sth < scr_h)
     (hr : sth <= ry /\ rh > 0 /\ ry + rh <= scr_h) :
     ry <= os_ui_comp_sm_os_ui_comp_clip_rect_y0_typed ry sy scr_h sth /\
@@ -653,16 +703,22 @@ theorem clip_y_within_dirty_rect (ry rh sy sh0 scr_h sth : Int)
     by_cases hc : (((((decide (scr_h >= 240) && decide (scr_h <= 65536)) && decide (sth >= 40)) &&
                      decide (sth < scr_h)) && decide (rh > 0)) && decide (sh0 > 0)) = true
     . rw [dite_eq_left hc]
+      have hpos : rh > 0 /\ sh0 > 0 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+      have hre := clip_end_spec ry rh scr_h h1 h2 h5 hpos.1 (by omega)
+      have hse := clip_end_spec sy sh0 scr_h h3 h4 h5 hpos.2 (by omega)
+      have hre_eq : os_ui_comp_sm_clip_end_typed ry rh scr_h = ry + rh := by
+        rw [hre.1, ite_eq_right (by omega)]
+      have hre_in : inFix61 (ry + rh) := by unfold inFix61; omega
       dsimp only
-      rw [aFxAddInt_of_inFix61 h1 h2 hre, aFxAddInt_of_inFix61 h3 h4 hse,
-          aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hse]
-      by_cases hlt : ry + rh < sy + sh0
+      rw [hre_eq, aFxWrap_of_inFix61 hre_in, aFxWrap_of_inFix61 hse.2]
+      by_cases hlt : ry + rh < os_ui_comp_sm_clip_end_typed sy sh0 scr_h
       . rw [dite_eq_left hlt]
-        rw [clamp_idempotent_in_range (ry + rh) sth scr_h hre h6 h5 (by omega) (by omega)]
+        rw [clamp_idempotent_in_range (ry + rh) sth scr_h hre_in h6 h5 (by omega) (by omega)]
         omega
       . rw [dite_eq_right hlt]
-        have hmo := clamp_monotone (sy + sh0) (ry + rh) sth scr_h hse hre h6 h5 (by omega) (by omega)
-        rw [clamp_idempotent_in_range (ry + rh) sth scr_h hre h6 h5 (by omega) (by omega)] at hmo
+        have hmo := clamp_monotone _ (ry + rh) sth scr_h hse.2 hre_in h6 h5 (by omega) (by omega)
+        rw [clamp_idempotent_in_range (ry + rh) sth scr_h hre_in h6 h5 (by omega) (by omega)] at hmo
         exact hmo
     . rw [dite_eq_right hc]; omega
 
@@ -670,8 +726,6 @@ theorem clip_nonempty_paint_allowed_untrusted
     (rx rw ry rh sx sw0 sy sh0 scr_w scr_h sth : Int)
     (h1 : inFix61 rx) (h2 : inFix61 rw) (h3 : inFix61 ry) (h4 : inFix61 rh)
     (h5 : inFix61 sx) (h6 : inFix61 sw0) (h7 : inFix61 sy) (h8 : inFix61 sh0)
-    (hre_x : inFix61 (rx + rw)) (hse_x : inFix61 (sx + sw0))
-    (hre_y : inFix61 (ry + rh)) (hse_y : inFix61 (sy + sh0))
     (hv : validScreen scr_w scr_h sth)
     (hne_x : os_ui_comp_sm_os_ui_comp_clip_rect_x0_typed rx sx scr_w <
              os_ui_comp_sm_os_ui_comp_clip_rect_x1_typed rx rw sx sw0 scr_w)
@@ -690,11 +744,11 @@ theorem clip_nonempty_paint_allowed_untrusted
   have hsv : os_ui_comp_sm_os_ui_comp_screen_valid_p_typed scr_w scr_h sth = 1 :=
     (screen_valid_iff scr_w scr_h sth (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)).mpr hv
   have hx0 := clip_x0_in_screen_bounds rx sx scr_w h1 h5 (by unfold inFix61; omega) ⟨hv.1, hv.2.1⟩
-  have hx1 := clip_x1_in_screen_bounds rx rw sx sw0 scr_w h1 h2 h5 h6 (by unfold inFix61; omega) hre_x hse_x ⟨hv.1, hv.2.1⟩
+  have hx1 := clip_x1_in_screen_bounds rx rw sx sw0 scr_w h1 h2 h5 h6 (by unfold inFix61; omega) ⟨hv.1, hv.2.1⟩
   have hy0 := clip_y0_strip_immunity ry sy scr_h sth h3 h7 (by unfold inFix61; omega) (by unfold inFix61; omega)
                 ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
   have hy1 := clip_y1_in_workspace_bounds ry rh sy sh0 scr_h sth h3 h4 h7 h8 (by unfold inFix61; omega) (by unfold inFix61; omega)
-                hre_y hse_y ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
+                ⟨hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2.1, hv.2.2.2.2.2⟩
   exact paint_allowed_of_bounds
     (os_ui_comp_sm_os_ui_comp_clip_rect_x0_typed rx sx scr_w)
     (os_ui_comp_sm_os_ui_comp_clip_rect_y0_typed ry sy scr_h sth)
@@ -776,30 +830,41 @@ theorem rect_disjoint_strip_iff (x0 y0 x1 y1 sth : Int)
 
 theorem surface_paint_allowed_iff (is_tcb rx ry rw rh sw sh sth : Int)
     (h0 : inFix61 is_tcb) (h1 : inFix61 rx) (h2 : inFix61 ry) (h3 : inFix61 rw) (h4 : inFix61 rh)
-    (h5 : inFix61 sw) (h6 : inFix61 sh) (h7 : inFix61 sth)
-    (hsumx : inFix61 (rx + rw)) (hsumy : inFix61 (ry + rh)) :
+    (h5 : inFix61 sw) (h6 : inFix61 sh) (h7 : inFix61 sth) :
     os_ui_comp_sm_os_ui_comp_surface_paint_allowed_p_typed is_tcb rx ry rw rh sw sh sth = 1 <->
     (validScreen sw sh sth /\ 1 <= rw /\ rw <= sw /\ 1 <= rh /\ rh <= sh /\
      0 <= rx /\ rx + rw <= sw /\ 0 <= ry /\ ry + rh <= sh /\ (is_tcb = 1 \/ ry >= sth)) := by
   unfold os_ui_comp_sm_os_ui_comp_surface_paint_allowed_p_typed
-  rw [aFxAddInt_of_inFix61 h1 h3 hsumx, aFxAddInt_of_inFix61 h2 h4 hsumy,
-      aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+  rw [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
       aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5,
-      aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
-      aFxWrap_of_inFix61 hsumx, aFxWrap_of_inFix61 hsumy, w0, w1, dite_10_eq_1]
+      aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, w0, w1, dite_10_eq_1]
   simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc]
   rw [wrap_01_eq_1 (sv_01 sw sh sth), screen_valid_iff sw sh sth h5 h6 h7]
+  constructor
+  . intro ⟨hv, hrw1, hrw2, hrh1, hrh2, hrx0, hrxb, hry0, hryb, htcb⟩
+    unfold validScreen at hv
+    have hsubx : inFix61 (sw - rw) := by unfold inFix61; omega
+    have hsuby : inFix61 (sh - rh) := by unfold inFix61; omega
+    rw [aFxSubInt_of_inFix61 h5 h3 hsubx, aFxWrap_of_inFix61 hsubx] at hrxb
+    rw [aFxSubInt_of_inFix61 h6 h4 hsuby, aFxWrap_of_inFix61 hsuby] at hryb
+    exact ⟨hv, hrw1, hrw2, hrh1, hrh2, hrx0, by omega, hry0, by omega, htcb⟩
+  . intro ⟨hv, hrw1, hrw2, hrh1, hrh2, hrx0, hrxb, hry0, hryb, htcb⟩
+    unfold validScreen at hv
+    have hsubx : inFix61 (sw - rw) := by unfold inFix61; omega
+    have hsuby : inFix61 (sh - rh) := by unfold inFix61; omega
+    rw [aFxSubInt_of_inFix61 h5 h3 hsubx, aFxWrap_of_inFix61 hsubx,
+        aFxSubInt_of_inFix61 h6 h4 hsuby, aFxWrap_of_inFix61 hsuby]
+    exact ⟨hv, hrw1, hrw2, hrh1, hrh2, hrx0, by omega, hry0, by omega, htcb⟩
 
 theorem untrusted_paint_never_enters_strip (rx ry rw rh sw sh sth : Int)
     (h1 : inFix61 rx) (h2 : inFix61 ry) (h3 : inFix61 rw) (h4 : inFix61 rh)
     (h5 : inFix61 sw) (h6 : inFix61 sh) (h7 : inFix61 sth)
-    (hsumx : inFix61 (rx + rw)) (hsumy : inFix61 (ry + rh))
     (hstrip : ry < sth) :
     os_ui_comp_sm_os_ui_comp_surface_paint_allowed_p_typed 0 rx ry rw rh sw sh sth = 0 := by
   rcases paint_01 0 rx ry rw rh sw sh sth with h0 | h1v
   . exact h0
   . have hc := (surface_paint_allowed_iff 0 rx ry rw rh sw sh sth
-                  (by unfold inFix61; omega) h1 h2 h3 h4 h5 h6 h7 hsumx hsumy).mp h1v
+                  (by unfold inFix61; omega) h1 h2 h3 h4 h5 h6 h7).mp h1v
     omega
 
 theorem tcb_paint_allowed_in_strip (sw sh sth : Int) (hv : validScreen sw sh sth) :
@@ -808,21 +873,62 @@ theorem tcb_paint_allowed_in_strip (sw sh sth : Int) (hv : validScreen sw sh sth
   rw [surface_paint_allowed_iff 1 0 0 sw sth sw sh sth
         (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
         (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
-        (by unfold inFix61; omega) (by unfold inFix61; omega)
         (by unfold inFix61; omega) (by unfold inFix61; omega)]
   exact ⟨hv, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, Or.inl rfl⟩
 
+private theorem in_span_01 (p a w : Int) :
+    os_ui_comp_sm_in_span_p_typed p a w = 0 \/
+    os_ui_comp_sm_in_span_p_typed p a w = 1 :=
+  pred_01 _
+
+private theorem in_span_p_iff (p a w : Int)
+    (hp : inFix61 p) (ha : inFix61 a) (hw : inFix61 w) :
+    os_ui_comp_sm_in_span_p_typed p a w = 1 <-> (w > 0 /\ a <= p /\ p < a + w) := by
+  unfold os_ui_comp_sm_in_span_p_typed
+  rw [aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hw, w0, dite_10_eq_1]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  . intro ⟨⟨hwpos, hge⟩, hlt⟩
+    by_cases hneg : a < 0 /\ p >= 0
+    . rw [dite_eq_left hneg] at hlt
+      have hsum : inFix61 (a + w) := by unfold inFix61 at ha hw ⊢; omega
+      rw [aFxAddInt_of_inFix61 ha hw hsum, aFxWrap_of_inFix61 hsum, decide_eq_true_eq] at hlt
+      exact ⟨hwpos, hge, hlt⟩
+    . rw [dite_eq_right hneg] at hlt
+      have hsub : inFix61 (p - a) := by unfold inFix61 at hp ha ⊢; omega
+      rw [aFxSubInt_of_inFix61 hp ha hsub, aFxWrap_of_inFix61 hsub, decide_eq_true_eq] at hlt
+      exact ⟨hwpos, hge, by omega⟩
+  . intro ⟨hwpos, hge, hlt⟩
+    refine ⟨⟨hwpos, hge⟩, ?_⟩
+    by_cases hneg : a < 0 /\ p >= 0
+    . rw [dite_eq_left hneg]
+      have hsum : inFix61 (a + w) := by unfold inFix61 at ha hw ⊢; omega
+      rw [aFxAddInt_of_inFix61 ha hw hsum, aFxWrap_of_inFix61 hsum, decide_eq_true_eq]
+      exact hlt
+    . rw [dite_eq_right hneg]
+      have hsub : inFix61 (p - a) := by unfold inFix61 at hp ha ⊢; omega
+      rw [aFxSubInt_of_inFix61 hp ha hsub, aFxWrap_of_inFix61 hsub, decide_eq_true_eq]
+      omega
+
 theorem point_in_rect_iff (px py x y w h : Int)
     (h1 : inFix61 px) (h2 : inFix61 py) (h3 : inFix61 x) (h4 : inFix61 y)
-    (h5 : inFix61 w) (h6 : inFix61 h) (hsx : inFix61 (x + w)) (hsy : inFix61 (y + h)) :
+    (h5 : inFix61 w) (h6 : inFix61 h) :
     os_ui_comp_sm_os_ui_comp_point_in_rect_p_typed px py x y w h = 1 <->
     (w > 0 /\ h > 0 /\ x <= px /\ px < x + w /\ y <= py /\ py < y + h) := by
   unfold os_ui_comp_sm_os_ui_comp_point_in_rect_p_typed
-  rw [aFxAddInt_of_inFix61 h3 h5 hsx, aFxAddInt_of_inFix61 h4 h6 hsy,
-      aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
-      aFxWrap_of_inFix61 hsx, aFxWrap_of_inFix61 hsy, w0, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+  rw [w1, dite_10_eq_1]
+  by_cases hx : aFxWrap (os_ui_comp_sm_in_span_p_typed px x w) = 1
+  . rw [dite_eq_left hx, decide_eq_true_eq,
+        wrap_01_eq_1 (in_span_01 py y h), in_span_p_iff py y h h2 h4 h6]
+    rw [wrap_01_eq_1 (in_span_01 px x w), in_span_p_iff px x w h1 h3 h5] at hx
+    constructor
+    . intro hy; exact ⟨hx.1, hy.1, hx.2.1, hx.2.2, hy.2.1, hy.2.2⟩
+    . intro hall; exact ⟨hall.2.1, hall.2.2.2.2.1, hall.2.2.2.2.2⟩
+  . rw [dite_eq_right hx]
+    rw [wrap_01_eq_1 (in_span_01 px x w), in_span_p_iff px x w h1 h3 h5] at hx
+    constructor
+    . intro hf; exact Bool.noConfusion hf
+    . intro hall; exact absurd ⟨hall.1, hall.2.2.1, hall.2.2.2.1⟩ hx
 
 -- ===========================================================================
 -- Section E: Hit-Test / Paint-Order 100% Agreement & Strip Override (8)
