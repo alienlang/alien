@@ -66,11 +66,11 @@
                          "0000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
              "unexpected globals or result record")
     (require (and (fx= (get layout "rodata_bytes") 0) (fx= (get layout "bss_bytes") 0)
-                  (not (has (get layout "sections") ".rodata")) (not (has (get layout "sections") ".bss")))
+                  (not (elf/has-section-p layout ".rodata")) (not (elf/has-section-p layout ".bss")))
              "unexpected rodata or bss content")
     (require (and (fx>= budget 0) (fx<= static budget) (fx<= static (get layout "stack_bytes")))
              "static stack exceeds budget or reservation")
-    (put (del (del (del layout "symbols") "sections") "entry") "static_stack_bytes" static)))
+    (put (del (del (del (del layout "symbols") "sections") "section_names") "entry") "static_stack_bytes" static)))
 
 ;; Create a new private evidence directory and refuse to overwrite any existing path.
 (def- new-directory ((path str)) -> str (!fs-ro !exec)
