@@ -23,7 +23,8 @@
     PSM-LOCK-HAL-GUARD PSM-LOCK-DISPLAY-COORD PSM-LOCK-SENSOR PSM-LOCK-CONSENT-LEDGER
     PSM-LOCK-MEDIA-SESSION PSM-LOCK-DOMAIN-PROV PSM-LOCK-FOCUS-REC PSM-LOCK-PERMIT
     PSM-VER-EV-BEGIN-UPDATE PSM-VER-EV-PUBLISH PSM-VER-EV-CRASH-STALL PSM-VER-EV-RECOVER-PUBLISH
-    PSM-SESSION-UNLOCKED PSM-QSTATE-RUNNING
+    PSM-SESSION-UNLOCKED PSM-QSTATE-RUNNING PSM-QSTATE-PENDING
+    PSM-QSTATE-QUARANTINED PSM-QSTATE-RECOVERING
     ;; Family 1: Section 3.3 UI Transfer, Custody & Seqlock State Machine
     os-ui-psm-xfer-resv-cap
     os-ui-psm-xfer-reserve-ok
@@ -134,8 +135,14 @@
 
   ;; Session unlocked predicate value (1 = UNLOCKED; all other states deny).
   (def PSM-SESSION-UNLOCKED () -> i64 1)
-  ;; Pipeline running state for P8 receipt-burn predicate (1 = RUNNING).
-  (def PSM-QSTATE-RUNNING () -> i64 1)
+  ;; Display pipeline quarantine state: 0 = RUNNING (matches QSTATE-RUNNING / SM-QSTATE-RUNNING / HW-QSTATE-RUNNING).
+  (def PSM-QSTATE-RUNNING () -> i64 0)
+  ;; Display pipeline quarantine state: 1 = PENDING (blocks burn; matches QSTATE-PENDING).
+  (def PSM-QSTATE-PENDING () -> i64 1)
+  ;; Display pipeline quarantine state: 2 = QUARANTINED (blocks burn; matches QSTATE-QUARANTINED).
+  (def PSM-QSTATE-QUARANTINED () -> i64 2)
+  ;; Display pipeline quarantine state: 3 = RECOVERING (blocks burn; matches QSTATE-RECOVERING).
+  (def PSM-QSTATE-RECOVERING () -> i64 3)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Family 1: Section 3.3 UI Transfer, Custody & Seqlock State Machine
@@ -184,12 +191,15 @@
       0))
 
   ;; Send-token state transition: READY(1) moves to RETIRED(3) when retire-unsent == 1, or to
-  ;; DETACHED(2) when detach-ok == 1; DETACHED(2) and RETIRED(3) are permanently terminal.
+  ;; DETACHED(2) ONLY when retire-unsent == 0 and detach-ok == 1; invalid retire-unsent fails
+  ;; closed without detaching; DETACHED(2) and RETIRED(3) are permanently terminal.
   (def os-ui-psm-xfer-next-token ((token-state i64) (expected-len i64) (actual-len i64)
                                   (retire-unsent i64)) -> i64
     (cond
       ((and (fx= token-state 1) (fx= retire-unsent 1)) 3)
-      ((fx= (os-ui-psm-xfer-detach-ok token-state expected-len actual-len) 1) 2)
+      ((and (fx= retire-unsent 0)
+            (fx= (os-ui-psm-xfer-detach-ok token-state expected-len actual-len) 1))
+       2)
       (t token-state)))
 
   ;; Transfer custody transition over states {0 IDLE, 1 RESERVED, 2 DETACHED, 3 IN_CUSTODY,
@@ -297,11 +307,14 @@
       ((fx= lock-id 7) 7)
       (t 0)))
 
-  ;; Strict ascending desktop lock acquisition: returns 1 iff held-max-rank is in 0..7,
-  ;; next-lock is a valid desktop lock (rank > 0), and held-max-rank < rank(next-lock).
-  (def os-ui-psm-dag-acquire-ok ((held-max-rank i64) (next-lock i64)) -> i64
+  ;; Strict ascending desktop lock acquisition: returns 1 iff hal-held == 0 (no HAL guard held),
+  ;; held-max-rank is in 0..7, next-lock is a valid desktop lock (rank > 0), and
+  ;; held-max-rank < rank(next-lock). While hal-held != 0, NO desktop lock 1..7 may be acquired
+  ;; via normal acquisition (only PermitLock (7) via os-ui-psm-dag-hal-exception-ok as a leaf).
+  (def os-ui-psm-dag-acquire-ok ((held-max-rank i64) (hal-held i64) (next-lock i64)) -> i64
     (let ((nr (os-ui-psm-dag-rank next-lock)))
-      (if (and (fx>= held-max-rank 0) (fx<= held-max-rank 7)
+      (if (and (fx= hal-held 0)
+               (fx>= held-max-rank 0) (fx<= held-max-rank 7)
                (fx> nr 0)
                (fx< held-max-rank nr))
         1
@@ -348,7 +361,7 @@
   ;; P8 kernel-serialized receipt-burn gate (Sections 4.2, 7.7): requires unused receipt (1),
   ;; target match (1), live consumer_gen and disp_epoch match (valid positive 52-bit),
   ;; valid 52-bit timestamps with now_ms <= deadline_ms, lock_ok == 1 (UNLOCKED), framed_ro == 0,
-  ;; qstate == 1 (RUNNING), and STABLE matched version-word snapshot.
+  ;; qstate == 0 (RUNNING; rejects PENDING=1, QUARANTINED=2, RECOVERING=3), and STABLE matched version.
   (def os-ui-psm-burn-allowed ((receipt-unused i64) (target-match i64) (consumer-gen i64)
                                (live-consumer-gen i64) (disp-epoch i64) (live-disp-epoch i64)
                                (now-ms i64) (deadline-ms i64) (lock-ok i64) (framed-ro i64)
@@ -364,7 +377,7 @@
              (fx<= now-ms deadline-ms)
              (fx= lock-ok 1)
              (fx= framed-ro 0)
-             (fx= qstate 1)
+             (fx= qstate 0)
              (fx= (os-ui-psm-ver-snapshot-ok ver-before ver-after) 1))
       1
       0))
