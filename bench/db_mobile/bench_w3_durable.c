@@ -183,7 +183,6 @@ static void buf_i64(Buf *b, int64_t v) {
     buf_put(b, t, 8u);
 }
 
-static void mv_null(Buf *b) { buf_u8(b, 0u); }
 static void mv_bool(Buf *b, bool v) { buf_u8(b, v ? 2u : 1u); }
 static void mv_int(Buf *b, int64_t v) { buf_u8(b, 3u); buf_i64(b, v); }
 static void mv_str(Buf *b, const char *s) {
@@ -329,7 +328,7 @@ static void run_alien(const char *wdir) {
     cfg.container_dir = wdir;
     cfg.process_budget_bytes = UINT64_C(128) * 1024u * 1024u;
     AdmShell *sh = NULL;
-    if (adm_shell_create(&cfg, &sh) != ADM_OK) die("adm_shell_create");
+    if (adm_shell_create_direct(&cfg, &sh) != ADM_OK) die("adm_shell_create_direct");
     uint8_t det_cls = adm_store_detect_class(adm_shell_store(sh));
     uint8_t run_cls = (det_cls >= ADM_DUR_CLASS_TERM) ? det_cls : ADM_DUR_CLASS_TERM;
     adm_shell_store(sh)->faults.override_class = (int)run_cls;
@@ -383,20 +382,19 @@ static void run_alien(const char *wdir) {
     }
     double seed_ms = (double)(now_ns() - t_seed0) / 1e6;
 
-    /* 1. Point PK reads (2,000 deterministic lookups; timer covers exec + response decode). */
+    /* 1. Point PK reads (2,000 deterministic lookups; timer covers direct R1 lookup + full row decode). */
     uint64_t *pt_lat = (uint64_t *)xmalloc(N_POINT_READS * sizeof(uint64_t));
     uint32_t rng = 0xCAFEBABEu;
     uint64_t pt_hash = UINT64_C(14695981039346656037);
     uint64_t t_pt0 = now_ns();
     for (int i = 0; i < N_POINT_READS; i++) {
         int64_t pk = (int64_t)(xorshift32(&rng) % SEED_ROWS) + 1;
-        body.len = 0u;
-        mv_list(&body, 2u);
-        mv_int(&body, 1);
-        mv_int(&body, pk);
         uint64_t t0 = now_ns();
-        MvCur cur;
-        alien_exec(db, 18u, &body, &msg, resp, rcap, &cur);
+        size_t blen = 0u;
+        if (adm_db_get_pk(db, 1, pk, resp, rcap, &blen) != ADM_OK) {
+            die("adm_db_get_pk");
+        }
+        MvCur cur = { resp, blen, 0u };
 
         uint32_t cnt = 0u, rpair = 0u, rcnt = 0u;
         bool found = false;
@@ -418,7 +416,7 @@ static void run_alien(const char *wdir) {
     double pt_p99 = pct_us(pt_lat, N_POINT_READS, 0.99);
     double pt_ops = (double)N_POINT_READS / pt_total_s;
 
-    /* 2. 50-row PK range scans (500 scans; timer covers exec + full row decode + order check). */
+    /* 2. 50-row PK range scans (500 scans; timer covers direct R1 range scan + full row decode + order check). */
     uint64_t *rg_lat = (uint64_t *)xmalloc(N_RANGE_SCANS * sizeof(uint64_t));
     rng = 0xDEADBEEFu;
     uint64_t rg_hash = UINT64_C(14695981039346656037);
@@ -426,25 +424,16 @@ static void run_alien(const char *wdir) {
     for (int i = 0; i < N_RANGE_SCANS; i++) {
         int64_t lo = (int64_t)(xorshift32(&rng) % (SEED_ROWS - RANGE_WIDTH)) + 1;
         int64_t hi = lo + RANGE_WIDTH - 1;
-        body.len = 0u;
-        mv_list(&body, 8u);
-        mv_int(&body, 1); /* tid */
-        mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, lo); mv_int(&body, hi); /* AccPkRange */
-        mv_list(&body, 1u); mv_int(&body, 0); /* QPredTrue */
-        mv_list(&body, 0u); /* sort_keys */
-        mv_list(&body, 2u); mv_int(&body, 0); mv_int(&body, RANGE_WIDTH); /* PageAll 50 */
-        mv_null(&body); /* proj */
-        mv_list(&body, 3u); mv_int(&body, 10000000); mv_int(&body, 16777216); mv_int(&body, 100000); /* budget */
-        mv_int(&body, 0); /* amode=rows */
 
         uint64_t t0 = now_ns();
-        MvCur cur;
-        alien_exec(db, 19u, &body, &msg, resp, rcap, &cur);
+        size_t blen = 0u;
+        if (adm_db_range_pk(db, 1, lo, hi, RANGE_WIDTH, resp, rcap, &blen) != ADM_OK) {
+            die("adm_db_range_pk");
+        }
+        MvCur cur = { resp, blen, 0u };
 
-        uint32_t cnt = 0u, rows_c = 0u;
-        int64_t hid = 0, slsn = 0;
-        if (!mv_rd_list(&cur, &cnt) || cnt != 7u || !mv_rd_int(&cur, &hid) || !mv_rd_int(&cur, &slsn) ||
-            !mv_rd_list(&cur, &rows_c) || rows_c != RANGE_WIDTH) {
+        uint32_t rows_c = 0u;
+        if (!mv_rd_list(&cur, &rows_c) || rows_c != RANGE_WIDTH) {
             die("decode OP-QUERY header");
         }
         int64_t prev_pk = lo - 1;
