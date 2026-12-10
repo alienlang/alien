@@ -722,7 +722,9 @@
          (forb-noval '("os_ui_decode" "browser.decode" "os_keystore_fixture" "png" "jpeg" "gif" "webp_lossless" "bmp" "ttf" "svg"))
          (tcb-clean (and (none-in-map forb-all tcb-full) (none-in-map forb-noval tcb-noval)))
          (insp-cl (closure-bfs '("os_inspector") (map) nil))
-         (insp-clean (none-in-map '("os_ui_svc" "os_ui_service" "os_consent" "os_media" "os_display") insp-cl))
+         (insp-clean (none-in-map '("os_ui_svc" "os_ui_service" "os_consent" "os_consent_state"
+                                    "os_consent_admit" "os_consent_ops" "os_media" "os_media_state"
+                                    "os_media_session" "os_media_ops" "os_display") insp-cl))
          (ok t)
          (ok (chk (and tcb-clean insp-clean)
                   "MOD: transitive TCB closure decoder/keystore-free; os_inspector TCB-free" ok)))
