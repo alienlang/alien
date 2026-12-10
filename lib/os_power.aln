@@ -556,12 +556,15 @@
                       (if (client-effective-alive-p pb c now-ms) (fx+ alive 1) alive))
           (count-crit pb cs (cdr ks) now-ms tot alive)))))
 
-  ;; Check whether every group in ks is DETACHED or an acknowledged completed fence (GS-FENCED + PH-SWEPT + cleared).
+  ;; Check whether every group in ks is DETACHED or an acknowledged completed fence (GS-FENCED + PH-SWEPT + cleared)
+  ;; with zero active_ops on stable GateCell[group_id] (blocking completion on in-flight enable claims).
   (def- groups-fenced-loop ((reg hc/HalReg) (ks (list i64))) -> bool
     (if (null ks) t
-      (let* ((gr (hc/hal-group reg (car ks))) (s (hc/halgroup-state gr)))
-        (if (or (fx= s (hc/GS-DETACHED))
-                (and (fx= s (hc/GS-FENCED)) (fx= (hc/halgroup-phase gr) (hc/PH-SWEPT)) (hc/halgroup-cleared gr)))
+      (let* ((gid (car ks)) (gr (hc/hal-group reg gid)) (s (hc/halgroup-state gr))
+             (ops (hc/hal-gate-active-ops (hc/hal-gate-load reg gid))))
+        (if (and (fx= ops 0)
+                 (or (fx= s (hc/GS-DETACHED))
+                     (and (fx= s (hc/GS-FENCED)) (fx= (hc/halgroup-phase gr) (hc/PH-SWEPT)) (hc/halgroup-cleared gr))))
           (groups-fenced-loop reg (cdr ks))
           nil))))
   ;; True iff no installed authority remains AND every non-detached group in HalReg completed a qualified fence (never DEAD or PH-ENABLING).
