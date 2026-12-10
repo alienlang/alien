@@ -32,6 +32,8 @@
   (and (> p 0) (>= n 0) (<= p 4294967295) (<= n 268435456) (<= n (- 4294967295 p))))
 
 ;; Verifies a range-checked Wasm32 linear-memory span [p, p + n) against live memory.size.
+;; Note: wasm32-web forbids !try and has no user-level memory.size builtin, so out-of-live-memory
+;; spans fail closed via export-c's 0 trap sentinel BEFORE any read or write occurs.
 (def- check-span-live! ((p int) (n i64)) -> i64 !ffi
   (ffi-ptr-add p n)
   0)
@@ -212,7 +214,7 @@
 (def amm-wasm-last-error-len () -> i64 !ffi
   (len (get-err)))
 
-;; Copies last diagnostic string into dst_ptr[0..dst_cap); returns bytes copied or -1 on invalid span.
+;; Copies last diagnostic string into dst_ptr[0..dst_cap); returns bytes copied, -1 on static invalid span, or 0 on live OOB trap.
 (def amm-wasm-last-error-copy ((dst-ptr int) (dst-cap int)) -> i64 !ffi
   (if (not (span-range-ok? dst-ptr dst-cap))
     -1
