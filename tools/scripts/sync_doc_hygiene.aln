@@ -2773,11 +2773,13 @@
       (sdh-smc-skip-hws-star s (fx+ i 1) n)
       i))
 
-  ;; Tests whether s[pos..) starts with optional `.aln` marker then the word "modules".
+  ;; Tests whether s[pos..) starts with optional `.aln`/pure/`--caps none` qualifiers then "modules".
   (def- sdh-smc-after-modules-p ((s str) (pos i64)) -> bool
     (let* ((n (len s))
            (i0 (sdh-smc-skip-hws-star s pos n))
            (i1 (cond
+                 ((sdh-smc-match-at s i0 "pure `--caps none` ") (sdh-cmc-skip-hws s (fx+ i0 19) n))
+                 ((sdh-smc-match-at s i0 "pure ") (sdh-cmc-skip-hws s (fx+ i0 5) n))
                  ((sdh-smc-match-at s i0 "`.aln`") (sdh-cmc-skip-hws s (fx+ i0 6) n))
                  ((sdh-smc-match-at s i0 ".aln") (sdh-cmc-skip-hws s (fx+ i0 4) n))
                  (t i0))))
@@ -2800,20 +2802,25 @@
       (sdh-smc-trim-star-before s (fx- pos 1))
       pos))
 
-  ;; Checks for an explicit module count immediately before `lib/<key>` (e.g. `16 modules in `).
-  (def- sdh-smc-before-count ((s str) (start-bt i64)) -> i64
-    (let ((p-in (fx- start-bt 12)))
-      (if (and (fx>= p-in 0) (sdh-smc-match-at s p-in " modules in "))
-        (let* ((e0 (if (and (fx>= p-in 7) (sdh-smc-match-at s (fx- p-in 7) " `.aln`"))
-                     (fx- p-in 7)
-                     p-in))
-               (end-num (sdh-smc-trim-star-before s e0))
+  ;; Checks for an explicit module count immediately before `lib/<key>` (`N modules in ` or `N `lib/<key>` modules`).
+  (def- sdh-smc-before-count ((s str) (start-bt i64) (end-bt i64)) -> i64
+    (let* ((p-in (fx- start-bt 12))
+           (e0 (cond
+                 ((and (fx>= p-in 0) (sdh-smc-match-at s p-in " modules in "))
+                  (if (and (fx>= p-in 7) (sdh-smc-match-at s (fx- p-in 7) " `.aln`")) (fx- p-in 7) p-in))
+                 ((and (fx> start-bt 1) (fx= (byte s (fx- start-bt 1)) 32) (sdh-smc-after-modules-p s end-bt))
+                  (fx- start-bt 1))
+                 (t -1))))
+      (if (fx< e0 0)
+        -1
+        (let* ((end-num (sdh-smc-trim-star-before s e0))
                (st (sdh-cmc-digits-before s end-num)))
-          (if (fx< st 0)
+          (if (or (fx< st 0)
+                  (and (fx> st 0)
+                       (let ((pc (byte s (fx- st 1)))) (or (fx= pc 46) (fx= pc 45) (sdh-smc-alpha-p pc)))))
             -1
             (let ((pr (sdh-smc-parse-int-loop s st end-num 0 nil)))
-              (if (null pr) -1 (car pr)))))
-        -1)))
+              (if (null pr) -1 (car pr))))))))
 
   ;; Counts regular .aln files recursively under abs-dir, returning (cons count errs-rev).
   (def- sdh-smc-count-dir-loop ((root str) (rel-dir str) (abs-dir str) (ents (list str))
@@ -2889,7 +2896,7 @@
                    (actual (get-or cmap key -1))
                    (e1 (if (fx>= actual 0)
                          (let* ((c-after (sdh-smc-after-count vis (fx+ close 1)))
-                                (c-before (sdh-smc-before-count vis hit))
+                                (c-before (sdh-smc-before-count vis hit (fx+ close 1)))
                                 (ea (if (and (fx>= c-after 0) (not (fx= c-after actual)))
                                       (cons (cat "[SUBSYS-MOD-COUNT] " doc-rel ":" (str ln)
                                                  ": stale `lib/" key "` module count '" (str c-after)
@@ -2975,10 +2982,10 @@
                 (cmap (car scanned))
                 (scan-errs (reverse (cdr scanned)))
                 (doc-errs (sdh-smc-check-docs-loop root
-                            (list "README.md" "docs/README.md" "docs/ML-GUIDE.md"
-                                  "docs/ALIEN-DB-GUIDE.md" "docs/ALIEN-DW-GUIDE.md"
-                                  "docs/ALIEN-WEB-GUIDE.md" "docs/ALIEN-MVC-GUIDE.md"
-                                  "docs/ALIEN-BROWSER-GUIDE.md" "docs/TOUCH.md")
+                            (list "README.md" "docs/README.md" "docs/ML-GUIDE.md" "docs/ALIEN-DB-GUIDE.md"
+                                  "docs/ALIEN-DB-MOBILE-GUIDE.md" "docs/ALIEN-DW-GUIDE.md" "docs/ALIEN-WEB-GUIDE.md"
+                                  "docs/ALIEN-MVC-GUIDE.md" "docs/ALIEN-BROWSER-GUIDE.md" "docs/TOUCH.md"
+                                  "docs/ALIEN-GAMES-GUIDE.md" "docs/AUDIO-DSP.md" "docs/ALIEN-OS-API.md")
                             cmap nil)))
                (append scan-errs doc-errs))))))))))
 
