@@ -36,6 +36,8 @@ import {
   DecoderPoolController,
   InputNormalizer,
   qualifyView,
+  verifyPngBytes,
+  validateBrowserUrl,
 } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
 import {
   validateWorkerWasmSchema,
@@ -1691,6 +1693,64 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   });
   assert.equal(hasRedCamPill, true, `${label}: allowing Camera MUST paint red CAM indicator pill in top 40 px TCB strip`);
 
+  // 6b. Wave 3 Live Browser UX: Telemetry HUD toggle, AlienPic Snap+Export, AlienBrowser TabPolicy+Back/Fwd, Alt+Up Maximize/Restore!
+  await page.click('#btn-stats-hud');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getTelemetry().visible === true, { timeout: 5000 });
+  const hudCheck = await page.evaluate(() => ({
+    hudText: document.getElementById('telemetry-hud').textContent,
+    hudHidden: document.getElementById('telemetry-hud').hidden,
+    qualified: window.__ALIEN_DESKTOP_HOST__.getViewQualified(),
+    tel: window.__ALIEN_DESKTOP_HOST__.getTelemetry(),
+  }));
+  assert.equal(hudCheck.hudHidden, false, `${label}: Telemetry HUD must be visible after clicking Stats`);
+  assert.match(hudCheck.hudText, /FPS:\d+ \| Wasm:\d+\.\d+MiB \| Win:\d+ \| AOSD1:[0-9a-f]{12}/);
+  assert.equal(hudCheck.qualified, true, `${label}: toggling Telemetry HUD must preserve 1:1 DPR qualification`);
+  await page.click('#btn-stats-hud');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getTelemetry().visible === false, { timeout: 5000 });
+
+  // Snap Camera + Export PNG in live AlienPic while camera is live:
+  const picLive = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 6));
+  if (picLive) {
+    const galBefore = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getPicGallery().length);
+    const snapPt = devToCss(picLive.x + Math.floor((picLive.w * 3) / 8), picLive.y + picLive.h - 24);
+    await page.mouse.click(snapPt.x, snapPt.y);
+    await page.waitForFunction((n) => window.__ALIEN_DESKTOP_HOST__.getPicGallery().length > n, galBefore, { timeout: 5000 });
+    const expPt = devToCss(picLive.x + Math.floor((picLive.w * 5) / 8), picLive.y + picLive.h - 24);
+    await page.mouse.click(expPt.x, expPt.y);
+    await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__.getLastExportedPng()?.validPng), { timeout: 5000 });
+  }
+
+  // AlienBrowser quick-nav (alien://os/caps), Back/Forward history, TabPolicy rejection, and Alt+Up maximize/restore:
+  const brLive = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 5));
+  if (brLive) {
+    const capsChip = devToCss(brLive.x + Math.floor((brLive.w * 3) / 8), brLive.y + brLive.h - 14);
+    await page.mouse.click(capsChip.x, capsChip.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/caps', { timeout: 5000 });
+    const backBtn = devToCss(brLive.x + 22, brLive.y + 24);
+    await page.mouse.click(backBtn.x, backBtn.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/shell', { timeout: 5000 });
+    const fwdBtn = devToCss(brLive.x + 48, brLive.y + 24);
+    await page.mouse.click(fwdBtn.x, fwdBtn.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/caps', { timeout: 5000 });
+    const urlPt = devToCss(brLive.x + 90, brLive.y + 24);
+    await page.mouse.click(urlPt.x, urlPt.y);
+    await page.keyboard.type('javascript:alert(1)');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserState().error.includes('TabPolicy'), { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl()), 'alien://os/caps', `${label}: TabPolicy must refuse javascript: URL`);
+    // Alt+ArrowUp maximizes AlienBrowser strictly below 40 px TCB strip, then Alt+ArrowUp restores it:
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.waitForFunction(() => {
+      const w = window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((x) => x.dom === 5);
+      return w && w.x === 0 && w.y === 68 && w.title_y === 40;
+    }, { timeout: 5000 });
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.waitForFunction((origW) => {
+      const w = window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((x) => x.dom === 5);
+      return w && w.w === origW;
+    }, brLive.w, { timeout: 5000 });
+  }
+
   // 7. Close AlienBrowser window via its titlebar [X] close box on canvas!
   const brwBefore = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 5));
   assert.ok(brwBefore);
@@ -2510,6 +2570,191 @@ async function testWave2AuditRegressions() {
   console.log('[PASS] Group 10: Wave 2 audit regressions (hostile frameBuf/stale cfgSeq/TCB isolation, captureCameraSnapshot SAK race, openOverlay/ime_owned/replay/resize bounds, render_showcase_gif confinement)');
 }
 
+// Group 11: Wave 3 modular ES split + LOC caps + desktop_manifest.json SHA-256 pins, AlienFiles OPFS CRUD +
+// Open-in-Pic, AlienPic camera snap/gallery/PHOTO-PICK/PNG export, AlienBrowser pages/history/TabPolicy,
+// WM Maximize/Restore & Snap-Left/Right + atomic SUB sync, Telemetry HUD, and publish_pages.aln + tamper detection.
+async function testWave3ModularAppsUxAndPages() {
+  // 11a. Split host ES modules exist, stay under LOC caps, zero HTML sinks, and match desktop_manifest.json pins.
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  assert.equal(manifest.aosd1_sha256, EXPECTED_AOSD1);
+  assert.ok(manifest.kernel && manifest.workers && manifest.worker_sha256 && manifest.worklet_sha256);
+  const caps = {
+    'desktop_host.mjs': 900,
+    'desktop_wm_input.mjs': 500,
+    'desktop_media_bridge.mjs': 450,
+    'desktop_worker.mjs': 1500,
+    'desktop_worklet.mjs': 1500,
+  };
+  for (const [fname, maxLoc] of Object.entries(caps)) {
+    const fpath = path.join(DIST_DIR, fname);
+    assert.ok(fs.existsSync(fpath), `missing ${fname} in ${DIST_DIR}`);
+    const src = fs.readFileSync(fpath, 'utf8');
+    const loc = src.split('\n').length;
+    assert.ok(loc <= maxLoc, `${fname} exceeded ${maxLoc} LOC cap (${loc})`);
+    assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `forbidden HTML sink in ${fname}`);
+    assert.equal(sha256Hex(Buffer.from(src, 'utf8')), manifest.assets_sha256[fname], `assets_sha256 mismatch for ${fname}`);
+  }
+  const idxHtml = fs.readFileSync(path.join(DIST_DIR, 'index.html'), 'utf8');
+  assert.match(idxHtml, /Content-Security-Policy/);
+  assert.match(idxHtml, /img-src 'self' blob: data:/);
+  assert.ok(!/https?:\/\//i.test(idxHtml), 'index.html must contain zero external http/https URLs');
+
+  const k = await loadKernel();
+  const shim = new DesktopHostShim(k, { framedRo: false });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+  // 11b. AlienFiles OPFS create -> edit -> save -> Open-in-Pic -> delete round-trip.
+  assert.equal(shim.launchApp('alien-files').ok, true);
+  const created = await shim.createFilesEntry('wave3_note.txt', 'initial');
+  assert.equal(created.ok, true);
+  assert.equal(created.item.name, 'wave3_note.txt');
+  assert.equal(shim.startEditSelectedFile().ok, true);
+  const edited = await shim.saveSelectedFileEdit('updated wave3 note');
+  assert.equal(edited.ok, true);
+  assert.equal(shim.opfs.getItem(created.item.id).content, 'updated wave3 note');
+  assert.equal(shim.openFileInPic('wave3_note.txt').ok, false, 'Open in Pic must reject non-.png');
+  const openPic = shim.openFileInPic('sunrise.png');
+  assert.equal(openPic.ok, true);
+  assert.equal(openPic.item.name, 'sunrise.png');
+  const deleted = await shim.deleteFilesEntry(created.item.id);
+  assert.equal(deleted.ok, true);
+  assert.equal(shim.opfs.getItem(created.item.id), null);
+
+  // 11c. AlienPic camera snapshot (requires consent) -> gallery persistence -> PHOTO-PICK -> verified PNG export.
+  assert.equal((await shim.captureCameraSnapshot()).ok, false, 'snapshot without camera consent must fail');
+  const camOv = shim.openOverlay('consent_cam', 0);
+  assert.equal(shim.actOnOverlay('allow', '', camOv.overlay_presented_ms + 450).cam_live, true);
+  const galBefore = shim.getPicGallery().length;
+  const snap = await shim.captureCameraSnapshot();
+  assert.equal(snap.ok, true);
+  assert.equal(shim.getPicGallery().length, galBefore + 1, 'camera snapshot must persist into OPFS gallery');
+  const phOv = shim.openOverlay('consent_photo', 0);
+  const phAllow = shim.actOnOverlay('allow', 'sunrise.png', phOv.overlay_presented_ms + 450);
+  assert.equal(phAllow.ok, true);
+  assert.equal(phAllow.photo_granted, 'sunrise.png');
+  const exp = shim.exportCurrentPng();
+  assert.equal(exp.ok, true);
+  assert.equal(exp.validPng, true);
+  assert.ok(exp.blob instanceof Blob && exp.blob.type === 'image/png');
+  assert.equal(verifyPngBytes(exp.bytes).ok, true);
+  assert.equal(exp.bytes[0], 0x89); assert.equal(exp.bytes[1], 0x50); assert.equal(exp.bytes[2], 0x4e); assert.equal(exp.bytes[3], 0x47);
+  assert.equal(shim.stopCamera().ok, true);
+
+  // 11d. AlienBrowser alien://os/{shell,caps,proofs,bench}, Back/Forward history & fail-closed TabPolicy.
+  const br = shim.launchApp('alien-browser');
+  assert.equal(br.ok, true);
+  assert.equal(shim.browserUrl, 'alien://os/shell');
+  for (const u of ['alien://os/caps', 'alien://os/proofs', 'alien://os/bench']) {
+    const r = shim.navigateBrowser(u);
+    assert.equal(r.ok, true, `navigation to ${u} must succeed`);
+    assert.equal(shim.browserUrl, u);
+  }
+  assert.equal(shim.browserBack().url, 'alien://os/proofs');
+  assert.equal(shim.browserBack().url, 'alien://os/caps');
+  assert.equal(shim.browserForward().url, 'alien://os/proofs');
+  for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'http://evil.example/', 'https://evil.example/x', 'alien://os/unknown']) {
+    assert.equal(validateBrowserUrl(bad).ok, false, `TabPolicy must reject ${bad}`);
+    const nr = shim.navigateBrowser(bad);
+    assert.equal(nr.ok, false);
+    assert.equal(nr.code, 'ERR_POLICY');
+    assert.equal(shim.browserUrl, 'alien://os/proofs', `rejected ${bad} must leave active URL intact`);
+    assert.match(shim.browserError, /TabPolicy/);
+  }
+
+  // 11e. Window Maximize/Restore & Snap-Left/Snap-Right clamping strictly below y=40 + atomic dom=100 SUB sync!
+  const brBefore = shim.getWindows().windows.find((w) => w.sid === br.sid);
+  const mx = shim.maximizeWindow(br.sid);
+  assert.equal(mx.ok, true);
+  assert.equal(mx.x, 0); assert.equal(mx.y, 68); assert.equal(mx.title_y, 40);
+  assert.equal(mx.w, 1280); assert.equal(mx.h, 732);
+  assert.ok(mx.sub_sid > 0 && mx.sub_w === 1260 && mx.sub_h === 656, 'Maximize must atomically sync dom=100 SUB');
+  const sl = shim.snapWindow(br.sid, 'left');
+  assert.equal(sl.ok, true);
+  assert.equal(sl.x, 0); assert.equal(sl.y, 68); assert.equal(sl.title_y, 40);
+  assert.equal(sl.w, 640); assert.equal(sl.h, 732);
+  assert.ok(sl.sub_sid > 0 && sl.sub_w === 620 && sl.sub_h === 656, 'Snap-Left must atomically sync dom=100 SUB');
+  const sr = shim.snapWindow(br.sid, 'right');
+  assert.equal(sr.ok, true);
+  assert.equal(sr.x, 640); assert.equal(sr.y, 68); assert.equal(sr.title_y, 40);
+  assert.equal(sr.w, 640); assert.equal(sr.h, 732);
+  assert.ok(sr.sub_sid > 0 && sr.sub_w === 620 && sr.sub_h === 656, 'Snap-Right must atomically sync dom=100 SUB');
+  const rs = shim.restoreWindow(br.sid);
+  assert.equal(rs.ok, true);
+  assert.equal(rs.restored, true);
+  assert.equal(rs.x, brBefore.x); assert.equal(rs.y, brBefore.y); assert.equal(rs.w, brBefore.w); assert.equal(rs.h, brBefore.h);
+  // Keyboard shortcut Alt+ArrowLeft / Alt+ArrowUp and titlebar [+] toggle:
+  shim.focusWindow(br.sid);
+  assert.equal(shim.handleRoutedKey({ kind: 'KEY-DOWN', key: 'ArrowUp', code: 'ArrowUp', altKey: true, ctrlKey: false, repeat: false, ime: 'ordinary' }, null), true);
+  assert.equal(shim.getWindows().windows.find((w) => w.sid === br.sid).w, 1280);
+  const maxWin = shim.getWindows().windows.find((w) => w.sid === br.sid);
+  shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: maxWin.x + maxWin.w - 40, y: maxWin.title_y + 14, viewEpoch: 1 });
+  assert.equal(shim.getWindows().windows.find((w) => w.sid === br.sid).w, brBefore.w, 'titlebar [+] click must restore maximized window');
+
+  // 11f. Telemetry HUD toggle + publish_pages.aln --out-dir / --check-dir + negative tamper/symlink/URL detection!
+  const tOn = shim.toggleTelemetryHud();
+  assert.equal(tOn.visible, true);
+  assert.ok(tOn.fps > 0 && tOn.wasmMemMiB > 0 && tOn.activeWindows >= 1 && tOn.aosd1Short === EXPECTED_AOSD1.slice(0, 12));
+  assert.equal(shim.toggleTelemetryHud().visible, false);
+
+  const runner = path.join(REPO_ROOT, 'build', 'alien-run');
+  const pubScript = path.join(REPO_ROOT, 'examples', 'alien_os', 'desktop', 'publish_pages.aln');
+  const tmpPages = fs.mkdtempSync(path.join(os.tmpdir(), 'alien_pages_e2e_'));
+  try {
+    const rOut = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--out-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000,
+    });
+    assert.equal(rOut.status, 0, `publish_pages --out-dir failed: ${rOut.stdout}\n${rOut.stderr}`);
+    const rChk = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    assert.equal(rChk.status, 0, `publish_pages --check-dir failed: ${rChk.stdout}\n${rChk.stderr}`);
+    const pagesJson = JSON.parse(fs.readFileSync(path.join(tmpPages, 'pages_sha256.json'), 'utf8'));
+    assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
+    assert.ok(Object.keys(pagesJson.files).length >= 15);
+
+    // Negative 1: Tamper 1 byte in desktop_host.mjs -> MUST fail!
+    const hostPath = path.join(tmpPages, 'desktop_host.mjs');
+    const hostOrig = fs.readFileSync(hostPath);
+    fs.writeFileSync(hostPath, Buffer.concat([hostOrig, Buffer.from('\n')]));
+    const rTamper = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    assert.notEqual(rTamper.status, 0, 'publish_pages --check-dir MUST reject tampered file');
+    fs.writeFileSync(hostPath, hostOrig);
+
+    // Negative 2: Replace desktop.css with a symlink -> MUST fail!
+    const cssPath = path.join(tmpPages, 'desktop.css');
+    const cssOrig = fs.readFileSync(cssPath);
+    const extTarget = path.join(os.tmpdir(), `css_sym_${Date.now()}.css`);
+    fs.writeFileSync(extTarget, cssOrig);
+    fs.unlinkSync(cssPath);
+    fs.symlinkSync(extTarget, cssPath);
+    const rSym = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    assert.notEqual(rSym.status, 0, 'publish_pages --check-dir MUST reject symlinks');
+    fs.unlinkSync(cssPath);
+    fs.unlinkSync(extTarget);
+    fs.writeFileSync(cssPath, cssOrig);
+
+    // Negative 3: Inject external https:// URL into index.html (even with updated sha256) -> MUST fail!
+    const idxPath = path.join(tmpPages, 'index.html');
+    const idxTampered = fs.readFileSync(idxPath, 'utf8') + '\n<!-- https://evil.example/cdn.js -->\n';
+    fs.writeFileSync(idxPath, idxTampered, 'utf8');
+    pagesJson.files['index.html'] = { sha256: sha256Hex(Buffer.from(idxTampered, 'utf8')), bytes: Buffer.byteLength(idxTampered, 'utf8') };
+    fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), JSON.stringify(pagesJson), 'utf8');
+    const rExtUrl = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    assert.notEqual(rExtUrl.status, 0, 'publish_pages --check-dir MUST reject external URLs even when hash-pinned');
+  } finally {
+    fs.rmSync(tmpPages, { recursive: true, force: true });
+  }
+
+  console.log('[PASS] Group 11: Wave 3 modular ES split/pins, AlienFiles CRUD+OpenPic, AlienPic gallery/snap/export, AlienBrowser pages/history/TabPolicy, WM Maximize/Snap+SUB sync, Telemetry HUD & publish_pages.aln (+ tamper/symlink/URL detection) OK');
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -2521,10 +2766,11 @@ async function main() {
   await testAdversarialAuditRegressions();
   await testResizeKeyboardAndPngSnapshot();
   await testWave2AuditRegressions();
+  await testWave3ModularAppsUxAndPages();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 10 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit & Wave 2 Regressions) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 10 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 11 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2 & Wave 3) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 11 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {
