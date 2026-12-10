@@ -886,7 +886,26 @@
          ;; NT-L8: cross-origin RES-IMG with FETCH-MODE-SAME-ORIGIN denied ERR_RIGHTS
          (l8-img-same (err-eq? (svc/net-svc-fetch-begin st1 "tab-0" tok0 (nt/RES-IMG)
                                  "https://cdn.example.org/i.png" "GET" nil ""
-                                 (nt/FETCH-MODE-SAME-ORIGIN) (nt/tab-cred-omit) t 1) "ERR_RIGHTS")))
+                                 (nt/FETCH-MODE-SAME-ORIGIN) (nt/tab-cred-omit) t 1) "ERR_RIGHTS"))
+         ;; Merge-review MR-H1: terminal ticket CANNOT be resurrected by redirect-hop (ERR_STATE),
+         ;; while delivering a redirect head (is-redirect-hop = t) preserves ACTIVE + credit-held.
+         (mr-h1-term-denied (match (cdr (svc/net-svc-redirect-hop st-del (car (cdr bx)) "redirect_candidate_drained"
+                                          302 (list (cons "Location" "https://app.example.org/next")) t))
+                              ((nt/TabRedirectDenied _ c _) (equal c "ERR_STATE")) (_ nil)))
+         (st-rh0 (svc/net-svc-on-close-retired
+                   (car (svc/net-svc-bind-handle (car bx) (car (cdr bx)) 1
+                          (cli/make-nethandle 77 1 (cli/NET-HANDLE-REQUEST)) 5000))
+                   (car (cdr bx)) 1 77))
+         (st-rh (match (svc/net-svc-deliver-fetch-response st-rh0 (car (cdr bx)) 302
+                         (list (cons "Access-Control-Allow-Origin" "*")
+                               (cons "Location" "https://app.example.org/next")) "" t 9000)
+                  ((res/Ok p) (car p)) ((res/Err e) (error e))))
+         (tkt-rh (must-ticket (nt/tab-table-get-ticket (svc/browsernetsvcstate-tab-table st-rh) (car (cdr bx)))))
+         (mr-h1-rh-ok (and (fx= (nt/tabfetchticket-terminal-status tkt-rh) (nt/TERM-ACTIVE))
+                           (nt/tabfetchticket-credit-held tkt-rh)
+                           (match (cdr (svc/net-svc-redirect-hop st-rh (car (cdr bx)) "redirect_candidate_drained"
+                                         302 (list (cons "Location" "https://app.example.org/next")) t))
+                             ((nt/TabRedirectContinue _ _ _) t) (_ nil)))))
     (section "8. Adversarial review regressions (NT-M4..M7, NT-L1..L9)"
       (list
         (ck "NT-M4: val-begin-job rejects RES-FETCH-XHR with ERR_RIGHTS" m4-bad-kind)
@@ -902,7 +921,9 @@
         (ck "NT-L4: unknown ticket poll & ack return uniform ERR_RIGHTS" (and l4-unk-poll l4-unk-ack))
         (ck "NT-L5: same-origin non-redirected XHR strips Location unless named in ACEH" l5-same-loc)
         (ck "NT-L6: decode rejects negative tab_gen & chunk-ipc-frames propagates Err" (and l6-neg-gen l6-chunk-err))
-        (ck "NT-L8: cross-origin RES-IMG with FETCH-MODE-SAME-ORIGIN denied ERR_RIGHTS" l8-img-same)))))
+        (ck "NT-L8: cross-origin RES-IMG with FETCH-MODE-SAME-ORIGIN denied ERR_RIGHTS" l8-img-same)
+        (ck "MR-H1: redirect-hop refuses terminal ticket ERR_STATE & redirect-head keeps ACTIVE+credit"
+            (and mr-h1-term-denied mr-h1-rh-ok))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint

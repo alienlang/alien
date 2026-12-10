@@ -921,12 +921,14 @@
                                             ((res/Err e) (res/Err e))
                                             ((res/Ok svc3)
                                              (let ((svc4 (append-staged-deliveries svc3 slot all-fs)))
-                                               (res/Ok (cons (with-table svc4
-                                                               (nt/tab-ticket-record-terminal
-                                                                 (browsernetsvcstate-tab-table svc4)
-                                                                 ticket-id (nt/TERM-OK-DONE) "ok"
-                                                                 (nt/CAUSE-POST-DISPATCH-PEER)))
-                                                             nil)))))))))))))))))))))))))))))
+                                               (if is-redirect-hop
+                                                 (res/Ok (cons svc4 nil))
+                                                 (res/Ok (cons (with-table svc4
+                                                                 (nt/tab-ticket-record-terminal
+                                                                   (browsernetsvcstate-tab-table svc4)
+                                                                   ticket-id (nt/TERM-OK-DONE) "ok"
+                                                                   (nt/CAUSE-POST-DISPATCH-PEER)))
+                                                               nil))))))))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. K13 Redirect Continuation Inside net_svc
