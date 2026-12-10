@@ -683,7 +683,31 @@ async function runAdversarial() {
     assert.equal(toVm.p2.status, AM_ERR_INVALID, "w23b_tail_oob: VM tail vec-get OOB must trap AM_ERR_INVALID");
     assert.deepEqual(toAot.p2, toVm.p2, "w23b_tail_oob: AOT tail-elided vec-get OOB must match VM");
 
-    return count + 15;
+    // Wave 24B live parity: compact 2B u16 cstr offset table (empty string "", adjacent strings,
+    // strings placed after kvec constant vectors), MK-PAIR-{II,I,ICSTR,CSTR}, and shared tail-fuel/chk-fx2.
+    const w24bPfx = path.join(dir, "w24b_cstr_pair_tail");
+    fs.writeFileSync(`${w24bPfx}.aln`, [
+      "(struct State (n i64) (a str) (b str))",
+      "(def- sum-tail ((i i64) (acc i64)) -> i64 (if (<= i 0) acc (sum-tail (- i 1) (+ acc i))))",
+      "(def- pair-cstr ((n i64)) -> str (cdr (cons n \"adj2\")))",
+      "(def init () -> State (make-State (vec-get (vec 10 20 30) 1) \"\" \"adj1\"))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (cons (make-State (sum-tail 4 (State-n s)) (State-b s) (pair-cstr (State-n s))) nil))",
+      "(def view ((s State)) -> VNode",
+      "  (v-node 4 1 (vec (make-prop 2 255) (make-prop 3 (+ 200 (State-n s)))",
+      "                   (make-prop 100 (str-cat (State-a s) (str-cat \":\" (State-b s)))))",
+      "          nil nil (default-style) nil))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${w24bPfx}.aln`, `${w24bPfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w24b_cstr_pair_tail failed: ${r.stderr}`);
+    }
+    const w24Vm = await runVm(w24bPfx, AM_PROFILE_UI_V1);
+    const w24Aot = await runAot(w24bPfx, AM_PROFILE_UI_V1);
+    assert.deepEqual(w24Aot.p1, w24Vm.p1, "w24b_cstr_pair_tail p1 (empty+adj strings after kvec) byte-exact vs VM");
+    assert.deepEqual(w24Aot.p2, w24Vm.p2, "w24b_cstr_pair_tail p2 (pair-cstr + tail loop) byte-exact vs VM");
+
+    return count + 16;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

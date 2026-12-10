@@ -113,36 +113,49 @@
   (def- FN-LOCAL-LEAVE () -> i64 (+ (FN-LOCAL-ERR) 1))
   (def- FN-LOCAL-STORE4 () -> i64 (+ (FN-LOCAL-LEAVE) 1))
   (def- FN-LOCAL-STORE1 () -> i64 (+ (FN-LOCAL-STORE4) 1))
-  (def- USER-FN-BASE () -> i64 (+ (FN-LOCAL-STORE1) 1))
+  (def- FN-LOCAL-MK-PAIR-II () -> i64 (+ (FN-LOCAL-STORE1) 1))
+  (def- FN-LOCAL-MK-PAIR-I () -> i64 (+ (FN-LOCAL-MK-PAIR-II) 1))
+  (def- FN-LOCAL-MK-PAIR-ICSTR () -> i64 (+ (FN-LOCAL-MK-PAIR-I) 1))
+  (def- FN-LOCAL-MK-PAIR-CSTR () -> i64 (+ (FN-LOCAL-MK-PAIR-ICSTR) 1))
+  (def- FN-LOCAL-TAIL-FUEL () -> i64 (+ (FN-LOCAL-MK-PAIR-CSTR) 1))
+  (def- FN-LOCAL-CHK-FX2 () -> i64 (+ (FN-LOCAL-TAIL-FUEL) 1))
+  (def- USER-FN-BASE () -> i64 (+ (FN-LOCAL-CHK-FX2) 1))
 
-  ;; Pool distinct string and aggregate data across the whole module. Literals
-  ;; keep their core interning indices; a compact directory follows the payloads.
+  ;; Pool distinct string and aggregate data across the whole module.
+  ;; Schema + 8B-aligned kvecs occupy [0 .. ro-off); contiguous cstr payloads follow at
+  ;; [ro-off .. ro-off + cstr-bytes-len); a compact 2B-per-entry u16 offset table
+  ;; (cstr-n + 1 entries, len = off[i+1] - off[i]) immediately follows the cstr payloads.
   (struct WPool
     (ro-chunks-rev (list str))
     (ro-off i64)
-    (cstr-map (map str (pair i64 i64))) ; str -> (cidx . ro-off)
+    (cstr-map (map str (pair i64 i64))) ; str -> (cidx . cstr-rel-off)
     (cstr-n i64)
-    (cstr-desc-rev (list str))
+    (cstr-chunks-rev (list str))
+    (cstr-lens-rev (list i64))
+    (cstr-bytes-len i64)
     (cstr-arena-bytes i64)
     (kvec-map (map str i64))) ; raw AmVal bytes -> 8B-aligned ro-off
 
   (def- wpool-new ((schema-desc str)) -> WPool
-    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil 0 (map)))
+    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map)))
 
   (def- wpool-intern-cstr ((wp WPool) (s str)) -> (pair WPool (pair i64 i64))
     (let ((hit (get (wpool-cstr-map wp) s)))
       (if (not (null hit))
         (cons wp hit)
         (let* ((idx (wpool-cstr-n wp))
-               (off (wpool-ro-off wp))
+               (rel (wpool-cstr-bytes-len wp))
                (n (len s))
-               (desc (cat (we/u16-bytes off) (we/u16-bytes n)))
                (ab (+ (wpool-cstr-arena-bytes wp) 8 (* 8 (/ (+ n 7) 8))))
-               (info (cons idx off)))
-          (cons (make-wpool (cons s (wpool-ro-chunks-rev wp))
-                            (+ off n)
+               (info (cons idx rel)))
+          (cons (make-wpool (wpool-ro-chunks-rev wp)
+                            (wpool-ro-off wp)
                             (put (wpool-cstr-map wp) s info)
-                            (+ idx 1) (cons desc (wpool-cstr-desc-rev wp)) ab
+                            (+ idx 1)
+                            (cons s (wpool-cstr-chunks-rev wp))
+                            (cons n (wpool-cstr-lens-rev wp))
+                            (+ rel n)
+                            ab
                             (wpool-kvec-map wp))
                 info)))))
 
@@ -160,9 +173,23 @@
                (chunk (if (= pad 0) bs (cat (zero-bytes pad "") bs))))
           (cons (make-wpool (cons chunk (wpool-ro-chunks-rev wp))
                             (+ off (len bs))
-                            (wpool-cstr-map wp) (wpool-cstr-n wp) (wpool-cstr-desc-rev wp) (wpool-cstr-arena-bytes wp)
+                            (wpool-cstr-map wp) (wpool-cstr-n wp)
+                            (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp)
+                            (wpool-cstr-bytes-len wp) (wpool-cstr-arena-bytes wp)
                             (put (wpool-kvec-map wp) bs off))
                 off)))))
+
+  ;; Build the compact 2-byte-per-entry u16 offset table off[0..N] for contiguous cstr bytes.
+  (def- build-cstr-offs ((lens (list i64)) (cur i64) (sb !strbuf)) -> str
+    (let (((s1 !strbuf) (strbuf-push-str! sb (we/u16-bytes cur))))
+      (if (null lens)
+        (strbuf-to-str s1)
+        (build-cstr-offs (cdr lens) (+ cur (car lens)) s1))))
+
+  ;; Total bytes occupied by rodata (schema + kvecs + contiguous cstrs + u16 offset table).
+  (def- wpool-total-rodata ((wp WPool)) -> i64
+    (let ((n (wpool-cstr-n wp)))
+      (+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp) (if (= n 0) 0 (* 2 (+ n 1))))))
 
   ;; Per-function bytecode emitter state.
   ;; Current ctx/err pointers live in module-internal mutable globals 3 (cur_ctx) & 4 (cur_err),
@@ -343,15 +370,17 @@
   (def- lower-into-slots ((es (list fe/MirExpr)) (env (list (pair str i64))) (st WFnSt)) -> WLowRes
     (let ((n (len es)))
       ;; The core has 4096 i64 slots; the wrapper reserves one for *err.
-      (if (> n 4095)
-        (WLowErr (p/AM-ERR-VERIFY) "aot_wasm32: aggregate exceeds scratch capacity (4095 slots)")
-        (if (<= n 64)
-          (match (lower-args-stack es env (note-slots st n))
-            ((WLowErr c m) (WLowErr c m))
-            ((WLowOk s1) (WLowOk (drain-stack-slots s1 n))))
-          (match (lower-slot-pairs es env (note-slots st n))
-            ((WLowErr c m) (WLowErr c m))
-            ((WLowOk s1) (WLowOk (store-slots s1 (- n 1)))))))))
+      (cond
+        ((> n 4095)
+         (WLowErr (p/AM-ERR-VERIFY) "aot_wasm32: aggregate exceeds scratch capacity (4095 slots)"))
+        ((<= n 64)
+         (match (lower-args-stack es env (note-slots st n))
+           ((WLowErr c m) (WLowErr c m))
+           ((WLowOk s1) (WLowOk (drain-stack-slots s1 n)))))
+        (t
+         (match (lower-slot-pairs es env (note-slots st n))
+           ((WLowErr c m) (WLowErr c m))
+           ((WLowOk s1) (WLowOk (store-slots s1 (- n 1)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Control Flow: let, if, case, match, and, or, not, progn
@@ -645,6 +674,47 @@
              (s1 (emit-b1 (emit-i64 st 7) (we/OP-I64-AND))))
         (emit-bool-box (emit-b1 (emit-i64 s1 tag) (we/OP-I64-EQ))))))
 
+  ;; True when integer k fits in signed 32-bit Wasm i32.const.
+  (def- fits-i32? ((k i64)) -> bool
+    (and (>= k -2147483648) (<= k 2147483647)))
+
+  ;; Lower (cons a b) using compact s32/cstr specialized pair helpers where profitable.
+  (def- lower-cons ((a fe/MirExpr) (b fe/MirExpr) (env (list (pair str i64)))
+                    (st WFnSt) (in-tail bool)) -> WLowRes
+    (match a
+      ((fe/MEInt k)
+       (if (fits-i32? k)
+         (match b
+           ((fe/MEInt v)
+            (if (fits-i32? v)
+              (let* ((s1 (emit-op-s st (we/OP-I32-CONST) k))
+                     (s2 (emit-op-s s1 (we/OP-I32-CONST) v)))
+                (WLowOk (emit-err-maybe (emit-op-u s2 (we/OP-CALL) (FN-LOCAL-MK-PAIR-II)) in-tail)))
+              (lower-checked-g-tail (list a b) env st (FN-LOCAL-MK-PAIR) in-tail)))
+           ((fe/MEStr s)
+            (let* ((ir (wpool-intern-cstr (wfnst-pool st) s))
+                   (s1 (with-pool st (car ir)))
+                   (s2 (emit-op-s s1 (we/OP-I32-CONST) k))
+                   (s3 (emit-op-s s2 (we/OP-I32-CONST) (car (cdr ir)))))
+              (WLowOk (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-MK-PAIR-ICSTR)) in-tail))))
+           (_
+            (match (lower-expr b env (emit-op-s st (we/OP-I32-CONST) k) nil)
+              ((WLowErr c m) (WLowErr c m))
+              ((WLowOk s1)
+               (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) (FN-LOCAL-MK-PAIR-I)) in-tail))))))
+         (lower-checked-g-tail (list a b) env st (FN-LOCAL-MK-PAIR) in-tail)))
+      (_
+       (match b
+         ((fe/MEStr s)
+          (match (lower-expr a env st nil)
+            ((WLowErr c m) (WLowErr c m))
+            ((WLowOk s1)
+             (let* ((ir (wpool-intern-cstr (wfnst-pool s1) s))
+                    (s2 (with-pool s1 (car ir)))
+                    (s3 (emit-op-s s2 (we/OP-I32-CONST) (car (cdr ir)))))
+               (WLowOk (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-MK-PAIR-CSTR)) in-tail))))))
+         (_ (lower-checked-g-tail (list a b) env st (FN-LOCAL-MK-PAIR) in-tail))))))
+
   (def- lower-prim ((op str) (args (list fe/MirExpr))
                     (env (list (pair str i64))) (st WFnSt) (in-tail bool)) -> WLowRes
     (cond
@@ -662,6 +732,8 @@
             (if (equal op "vec-len")
               (WLowOk (emit-b1 (emit-i64 (emit-err-check (emit-op-u s1 (we/OP-CALL) fn)) 3) (we/OP-I64-SHL)))
               (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) fn) in-tail)))))))
+      ((and (equal op "cons") (= (len args) 2))
+       (lower-cons (car args) (car (cdr args)) env st in-tail))
       ((equal op "cons") (lower-checked-g-tail args env st (FN-LOCAL-MK-PAIR) in-tail))
       ((equal op "vec-push") (lower-checked-g-tail args env st (FN-LOCAL-VEC-PUSH) in-tail))
       ((equal op "vec-get")
@@ -722,19 +794,11 @@
       st
       (pop-params-rev (emit-op-u st (we/OP-LOCAL-SET) i) (- i 1))))
 
-  ;; Charge backedge fuel on self-tail loop jump; traps AM_ERR_FUEL to $exit on exhaustion.
-  ;; Matches am_aot_charge_fuel(ctx, 1) and build-local-enter-fn (traps when fuel <= 1).
+  ;; Charge backedge fuel on self-tail loop jump via shared __w_tail_fuel(); traps AM_ERR_FUEL to $exit.
   (def- emit-tail-fuel ((st WFnSt)) -> WFnSt
-    (let* ((s1 (emit-mem (emit-op-u st (we/OP-GLOBAL-GET) 3) (we/OP-I64-LOAD) 3 48))
-           (s2 (emit-b1 (emit-i64 s1 1) (we/OP-I64-LE-S)))
-           (s3 (emit-op-u s2 (we/OP-IF) 64))
-           (s4 (emit-mem (emit-i64 (emit-op-u s3 (we/OP-GLOBAL-GET) 3) 0) (we/OP-I64-STORE) 3 48))
-           (s5 (emit s4 (emit-trap-bytes (p/AM-ERR-FUEL) (+ (wfnst-bdepth s4) 1))))
-           (s6 (emit-b1 s5 (we/OP-END)))
-           (s7 (emit-op-u s6 (we/OP-GLOBAL-GET) 3))
-           (s8 (emit-mem (emit-op-u s7 (we/OP-GLOBAL-GET) 3) (we/OP-I64-LOAD) 3 48))
-           (s9 (emit-b1 (emit-i64 s8 1) (we/OP-I64-SUB))))
-      (emit-mem s9 (we/OP-I64-STORE) 3 48)))
+    (let* ((s1 (emit-op-u (emit-op-u st (we/OP-CALL) (FN-LOCAL-TAIL-FUEL)) (we/OP-IF) 64))
+           (s2 (emit-op-u (emit-i64 s1 1) (we/OP-BR) (+ (wfnst-bdepth s1) 1))))
+      (emit-b1 s2 (we/OP-END))))
 
   ;; Zero-spill Wasm operand-stack calls (no linear-memory aot_sp roundtrip, zero ctx/err args!).
   (def- lower-call ((fn-idx i64) (args (list fe/MirExpr))
@@ -792,23 +856,25 @@
       ((fe/MEStrOp op args) (lower-strop op args env st in-tail))
       ((fe/MEPrim op args) (lower-prim op args env st in-tail))
       ((fe/MEMkStruct tidx cid args)
-       (if (= tidx 32000)
-         (WLowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
-         (let ((n (len args))
-               ;; Plain structs (cid==0) pass compact (tidx+1) < 65536 (2B LEB vs 4B); __w_mk_struct shifts <<16.
-               (tag (if (= cid 0) (+ tidx 1) (opt/runtime-struct-tag tidx cid))))
-           (if (and (> n 0) (opt/all-const-amvals? args))
-             (let* ((ir (wpool-intern-kvec (wfnst-pool st) (opt/encode-kvec-bytes args)))
-                    (s1 (with-pool st (car ir)))
-                    (s3 (emit-op-s s1 (we/OP-I32-CONST) tag))
-                    (s4 (emit-ro-addr s3 (cdr ir)))
-                    (s5 (emit-op-s s4 (we/OP-I32-CONST) n)))
-               (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail)))
-             (if (and (>= n 1) (<= n 6))
+        (if (= tidx 32000)
+          (WLowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
+          (let ((n (len args))
+                ;; Plain structs (cid==0) pass compact (tidx+1) < 65536 (2B LEB vs 4B); __w_mk_struct shifts <<16.
+                (tag (if (= cid 0) (+ tidx 1) (opt/runtime-struct-tag tidx cid))))
+            (cond
+              ((and (> n 0) (opt/all-const-amvals? args))
+               (let* ((ir (wpool-intern-kvec (wfnst-pool st) (opt/encode-kvec-bytes args)))
+                      (s1 (with-pool st (car ir)))
+                      (s3 (emit-op-s s1 (we/OP-I32-CONST) tag))
+                      (s4 (emit-ro-addr s3 (cdr ir)))
+                      (s5 (emit-op-s s4 (we/OP-I32-CONST) n)))
+                 (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail))))
+              ((and (>= n 1) (<= n 6))
                (match (lower-args-stack args env (emit-op-s st (we/OP-I32-CONST) tag))
                  ((WLowErr c m) (WLowErr c m))
                  ((WLowOk s1)
-                  (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) (+ (FN-LOCAL-MK-STRUCT1) (- n 1))) in-tail))))
+                  (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) (+ (FN-LOCAL-MK-STRUCT1) (- n 1))) in-tail)))))
+              (t
                (let ((base 0))
                  (match (lower-into-slots args env st)
                    ((WLowErr c m) (WLowErr c m))
@@ -982,15 +1048,15 @@
                     (cat (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 1) (bytes-byte (we/OP-END)))))
 
   (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live (map i64 bool))
-                         (wp WPool) (acc (list str)))
-      -> (res/Result (pair (list str) WPool) (pair i64 str))
-    (if (null fns)
-      (res/Ok (cons (reverse acc) wp))
-      (if (not (has live idx))
-        (compile-all-fns (cdr fns) (+ idx 1) live wp (cons (dead-stub-body) acc))
-        (match (compile-one-fn (car fns) wp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr) (compile-all-fns (cdr fns) (+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
+                         (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
+    (cond
+      ((null fns) (res/Ok (cons (reverse acc) wp)))
+      ((not (has live idx))
+       (compile-all-fns (cdr fns) (+ idx 1) live wp (cons (dead-stub-body) acc)))
+      (t
+       (match (compile-one-fn (car fns) wp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr) (compile-all-fns (cdr fns) (+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
 
   ;; Exported vtable wrappers:
   ;;   kind 0: init(ctx:i32, out:i32) -> i32
@@ -1200,8 +1266,8 @@
               (cons bin-j (ws/build-local-str-cat-fn obj (FN-STR-CAT)))
               (cons un-j (ws/build-local-str-from-int-fn (FN-STR-FROM-INT) trap))
               (cons (enc-sig (list I) (list J)) (ws/build-local-const-str-fn (FN-CONST-STR) desc-off cache-off))
-              (cons enter-g (ws/build-local-enter-fn trap nil))
-              (cons enter-g (ws/build-local-enter-fn trap t))
+              (cons enter-g (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) nil))
+              (cons enter-g (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) t))
               (cons (enc-sig (list J J I) (list J)) (eqw/build-eq trap obj (FN-LOCAL-STR-EQ) (FN-LOCAL-EQ)))
               (cons bin-j (ws/build-local-mk-effect-fn obj (FN-MK-EFFECT) trap))
               (cons un-j (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 1 nil))
@@ -1230,7 +1296,15 @@
                       (cons enter-g (ws/build-local-err-fn))
                       (cons (enc-sig nil nil) (ws/build-local-leave-fn))
                       (cons (enc-sig (list J J J J I) nil) (ws/build-local-store4-fn))
-                      (cons (enc-sig (list J I) nil) (ws/build-local-store1-fn)))))))
+                      (cons (enc-sig (list J I) nil) (ws/build-local-store1-fn))
+                      (cons (enc-sig (list I I) (list J)) (ws/build-local-mk-pair-ii-fn (FN-LOCAL-MK-PAIR)))
+                      (cons (enc-sig (list I J) (list J)) (ws/build-local-mk-pair-i-fn (FN-LOCAL-MK-PAIR)))
+                      (cons (enc-sig (list I I) (list J))
+                            (ws/build-local-mk-pair-icstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)))
+                      (cons (enc-sig (list J I) (list J))
+                            (ws/build-local-mk-pair-cstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)))
+                      (cons enter-g (ws/build-local-tail-fuel-fn trap))
+                      (cons (enc-sig (list J J) (list I)) (ws/build-local-chk-fx2-fn trap)))))))
 
   ;; Generate the checked arithmetic family in arith-kind order.
   (def- arith-specs ((ks (list i64)) (bin str) (acc (list (pair str str)))) -> (list (pair str str))
@@ -1238,7 +1312,7 @@
       (let* ((kind (car ks)) (J (we/VAL-I64))
              (sig (cond ((= kind 8) (enc-sig (list J) (list J)))
                         ((= kind 9) (enc-sig (list J J J) (list J))) (t bin)))
-             (body (ws/build-local-arith-fn (FN-LOCAL-TRAP) kind)))
+             (body (ws/build-local-arith-fn2 (FN-LOCAL-TRAP) (FN-LOCAL-CHK-FX2) kind)))
         (arith-specs (cdr ks) bin (cons (cons sig body) acc)))))
 
   ;; Intern defined helper/wrapper signatures in section order.
@@ -1280,7 +1354,7 @@
   ;; region only if all slots fit. No zero bytes need to ship in the data section.
   (def- literal-cache-off ((wp WPool)) -> i64
     (let* ((n (wpool-cstr-n wp))
-           (off (fxand (+ (wpool-ro-off wp) (* 4 n) 7) -8)))
+           (off (fxand (+ (wpool-total-rodata wp) 7) -8)))
       (if (and (> n 0) (<= (+ off (* 8 n)) 65536)) off -1)))
 
   ;; Module-internal mutable i32 globals:
@@ -1294,19 +1368,25 @@
   ;; Link before serializing sections so dead helpers and user functions cost no bytes.
   (def- assemble-wasm ((m fe/MirMod) (bodies (list str)) (wp WPool)) -> str
     (let* ((fns (fe/mirmod-fns m))
+           (desc-off (+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp)))
            (cache-off (literal-cache-off wp))
-           (lspec (local-specs (wpool-ro-off wp) cache-off))
+           (lspec (local-specs desc-off cache-off))
            (wspec (wrapper-specs m wp cache-off))
            (r0 (build-rt-imports (rt-import-specs) (make-tpool (map) nil 0) nil))
            (r1 (intern-local-types lspec (car r0) nil))
            (r2 (intern-user-types fns (car r1) nil))
            (r3 (intern-local-types wspec (car r2) nil))
            (wb (+ (USER-FN-BASE) (len fns)))
+           (opt-bodies (wl/peephole-bodies bodies (FN-LOCAL-ERR)))
            (linked (wl/link-fns (cdr r0) (append (cdr r1) (append (cdr r2) (cdr r3)))
-                                (append (spec-bodies lspec nil) (append bodies (spec-bodies wspec nil)))
+                                (append (spec-bodies lspec nil) (append opt-bodies (spec-bodies wspec nil)))
                                 (list wb (+ wb 1) (+ wb 2) (+ wb 3) (+ wb 4))))
            (ex (export-entries (list "init" "update" "view" "render_row" "meta") (wl/wasmlink-exports linked) nil))
-           (rodata (concat-list (append (reverse (wpool-ro-chunks-rev wp)) (reverse (wpool-cstr-desc-rev wp)))))
+           (desc-tbl (if (= (wpool-cstr-n wp) 0) ""
+                       (build-cstr-offs (reverse (wpool-cstr-lens-rev wp)) (wpool-ro-off wp)
+                                        (strbuf-new (* 2 (+ (wpool-cstr-n wp) 1))))))
+           (rodata (concat-list (append (reverse (wpool-ro-chunks-rev wp))
+                                        (append (reverse (wpool-cstr-chunks-rev wp)) (list desc-tbl)))))
            (data-seg (cat (bytes-byte 0) (bytes-byte (we/OP-GLOBAL-GET)) (we/u32-leb 0)
                           (bytes-byte (we/OP-END)) (we/u32-leb (len rodata)) rodata)))
       (cat (we/wasm-header)
@@ -1326,7 +1406,7 @@
         ((res/Err ep) (WasmAotErr (car ep) (cdr ep)))
         ((res/Ok pr)
          (let ((wp-end (cdr pr)))
-           (if (> (+ (wpool-ro-off wp-end) (* 4 (wpool-cstr-n wp-end))) 65536)
+           (if (> (wpool-total-rodata wp-end) 65536)
              (WasmAotErr (p/AM-ERR-OOM) "aot_wasm32: rodata exceeds 64 KiB budget")
              (WasmAotOk (assemble-wasm m (car pr) wp-end))))))))
 

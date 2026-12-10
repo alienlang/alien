@@ -150,6 +150,20 @@ static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
 /* Explicit little-endian wire readers/writers (zero unaligned struct casts) */
 /* ========================================================================= */
 
+#if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__)
+/* Wasm32 linear memory is little-endian with native unaligned 16/32/64-bit loads/stores;
+ * __builtin_memcpy emits single i32/i64 load/store instructions with zero UB or aliasing issues. */
+static inline uint16_t am_rd_u16(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
+static inline uint32_t am_rd_u32(const uint8_t *p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
+static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
+static inline int32_t  am_rd_i32(const uint8_t *p) { int32_t  v; __builtin_memcpy(&v, p, 4); return v; }
+static inline int64_t  am_rd_i64(const uint8_t *p) { int64_t  v; __builtin_memcpy(&v, p, 8); return v; }
+static inline void am_wr_u16(uint8_t *p, uint16_t v) { __builtin_memcpy(p, &v, 2); }
+static inline void am_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
+static inline void am_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
+static inline void am_wr_i32(uint8_t *p, int32_t  v) { __builtin_memcpy(p, &v, 4); }
+static inline void am_wr_i64(uint8_t *p, int64_t  v) { __builtin_memcpy(p, &v, 8); }
+#else
 static inline uint16_t am_rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -207,6 +221,7 @@ static inline void am_wr_i64(uint8_t *p, int64_t v) {
     uint64_t u = (v >= 0) ? (uint64_t)v : (0xFFFFFFFFFFFFFFFFULL - (uint64_t)(-(v + 1)));
     am_wr_u64(p, u);
 }
+#endif
 
 /* ========================================================================= */
 /* Strict length-delimited RFC 3629 UTF-8 validation (allows embedded U+0000)*/
