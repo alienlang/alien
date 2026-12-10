@@ -947,7 +947,8 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(
         } else {
             out = make_jbyte_array(env, resp_buf, resp_len);
             if (out == NULL) {
-                rc = ADM_ERR_CAPACITY_EXCEEDED;
+                /* Write already committed in the engine; do not invite duplicate retry. */
+                rc = ADM_ERR_UNKNOWN_OUTCOME;
             }
         }
     }
@@ -1090,7 +1091,8 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable(
         } else {
             out = make_jbyte_array(env, resp_buf, resp_len);
             if (out == NULL) {
-                rc = ADM_ERR_CAPACITY_EXCEEDED;
+                /* Sync step already committed in the engine; do not invite duplicate retry. */
+                rc = ADM_ERR_UNKNOWN_OUTCOME;
             }
         }
     }

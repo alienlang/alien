@@ -793,6 +793,8 @@ export class AlienDBWorkerHost {
         trapped: false,
         draining: false,
         drainPromise: null,
+        closing: false,
+        closePromise: null,
         closed: false,
       };
       session.onLogFlushed = (flushedLogName) => {
@@ -1019,10 +1021,10 @@ export class AlienDBWorkerHost {
   }
 
   /** Enqueue one serialized operation on dbId. */
-  _enqueue(dbId, taskFn) {
+  _enqueue(dbId, taskFn, { allowClosing = false } = {}) {
     const db = this._getDb(dbId);
-    if (db.trapped || db.draining || db.closed) {
-      return Promise.reject(new AlienDBError('handle-poisoned', 'database handle is poisoned or closed'));
+    if (db.trapped || db.draining || db.closed || (!allowClosing && db.closing)) {
+      return Promise.reject(new AlienDBError('handle-poisoned', 'database handle is closing, poisoned, or closed'));
     }
     return new Promise((resolve, reject) => {
       db.pendingQueue.push({ taskFn, resolve, reject });
@@ -1703,76 +1705,99 @@ export class AlienDBWorkerHost {
       await db.drainPromise;
       return;
     }
+    if (db.closePromise) {
+      return await db.closePromise;
+    }
     if (db.closed) return;
 
-    // Wait for currently running op before closing cleanly.
-    let closeDurabilityLostErr = null;
-    try {
-      await this._enqueue(dbId, async (d) => {
-        // Flush any unflushed frames in normal/full mode on clean close.
-        if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
-          for (const [logName, ledger] of d.logLedger.entries()) {
-            if (ledger.appendedLsn > ledger.flushedLsn) {
-              const fromLsn = ledger.flushedLsn + 1n;
-              const toLsn = ledger.appendedLsn;
-              try {
-                await d.session.flushFile(logName);
-                ledger.flushedLsn = ledger.appendedLsn;
-              } catch (err) {
-                // On close flush failure, emit durability-lost to observers AND reject close().
-                this._emitDurabilityLost(d, logName, fromLsn, toLsn);
-                if (!closeDurabilityLostErr) {
-                  closeDurabilityLostErr = new AlienDBError(
-                    'durability-lost',
-                    `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`,
-                    { details: { logName, fromLsn, toLsn } },
-                  );
+    // Synchronously fence all subsequent admissions before enqueueing close teardown.
+    db.closing = true;
+    db.closePromise = (async () => {
+      let closeDurabilityLostErr = null;
+      let toreDown = false;
+      const finishTeardown = async (d) => {
+        if (toreDown) return;
+        toreDown = true;
+        if (d.inFlightStorageOps.size > 0) {
+          await Promise.allSettled(Array.from(d.inFlightStorageOps));
+        }
+        d.closed = true;
+        for (const sub of d.subscriptions.values()) {
+          try { sub.end('closed'); } catch { /* ignore */ }
+        }
+        d.subscriptions.clear();
+        if (d.bridge) {
+          d.bridge.dispose();
+          d.bridge = null;
+        }
+        if (d.session) {
+          await d.session.close();
+        }
+        this._openDbs.delete(dbId);
+        d.reservation.release();
+      };
+
+      try {
+        await this._enqueue(dbId, async (d) => {
+          // Await any already-dispatched storage ops before flushing & tearing down.
+          if (d.inFlightStorageOps.size > 0) {
+            await Promise.allSettled(Array.from(d.inFlightStorageOps));
+          }
+          // Flush any unflushed frames in normal/full mode on clean close.
+          if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
+            for (const [logName, ledger] of d.logLedger.entries()) {
+              if (ledger.appendedLsn > ledger.flushedLsn) {
+                const fromLsn = ledger.flushedLsn + 1n;
+                const toLsn = ledger.appendedLsn;
+                try {
+                  await d.session.flushFile(logName);
+                  ledger.flushedLsn = ledger.appendedLsn;
+                } catch (err) {
+                  // On close flush failure, emit durability-lost to observers AND reject close().
+                  this._emitDurabilityLost(d, logName, fromLsn, toLsn);
+                  if (!closeDurabilityLostErr) {
+                    closeDurabilityLostErr = new AlienDBError(
+                      'durability-lost',
+                      `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`,
+                      { details: { logName, fromLsn, toLsn } },
+                    );
+                  }
                 }
               }
             }
           }
-        }
-        try {
-          this._execEngine(d, OP.MAINTAIN, [6n]);
-          this._execEngine(d, OP.MAINTAIN, [7n]);
-        } catch (err) {
-          if (this._isTrapError(d, err)) {
-            throw err;
+          try {
+            this._execEngine(d, OP.MAINTAIN, [6n]);
+            this._execEngine(d, OP.MAINTAIN, [7n]);
+          } catch (err) {
+            if (this._isTrapError(d, err)) {
+              throw err;
+            }
+            // Ignore non-trap close-live failures on already-poisoned handles.
           }
-          // Ignore non-trap close-live failures on already-poisoned handles.
-        }
-      });
-    } catch {
-      // Proceed with teardown even if queued op failed.
-    }
+          await finishTeardown(d);
+        }, { allowClosing: true });
+      } catch {
+        // Proceed with trap drain or teardown if queued close task was aborted by trap.
+      }
 
-    if (db.drainPromise) {
-      await db.drainPromise;
-      return;
-    }
-    if (db.bridge?.trapped) {
-      await this._startTrapDrain(db);
-      return;
-    }
+      if (db.drainPromise) {
+        await db.drainPromise;
+        return;
+      }
+      if (db.bridge?.trapped) {
+        await this._startTrapDrain(db);
+        return;
+      }
+      if (!toreDown && !db.closed) {
+        await finishTeardown(db);
+      }
+      if (closeDurabilityLostErr) {
+        throw closeDurabilityLostErr;
+      }
+    })();
 
-    db.closed = true;
-    for (const sub of db.subscriptions.values()) {
-      try { sub.end('closed'); } catch { /* ignore */ }
-    }
-    db.subscriptions.clear();
-    if (db.bridge) {
-      db.bridge.dispose();
-      db.bridge = null;
-    }
-    if (db.session) {
-      await db.session.close();
-    }
-    this._openDbs.delete(dbId);
-    db.reservation.release();
-
-    if (closeDurabilityLostErr) {
-      throw closeDurabilityLostErr;
-    }
+    return await db.closePromise;
   }
 
   // -------------------------------------------------------------------------

@@ -26,12 +26,14 @@
 
 #include "adm_core.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_checks = 0;
@@ -239,86 +241,73 @@ static void build_create_3col_table(Buf *msg, const char *tbl_name, const uint8_
     buf_free(&body);
 }
 
-static bool append_flush_and_confirm(AdmDbHandle *db, uint64_t lseq, int64_t lsn, const uint8_t *frame_p,
-                                     size_t frame_n, uint8_t *resp, size_t rcap) {
-    AdmStoreHandle *dh = adm_db_store_handle(db);
-    uint64_t fl_lsn = 0u;
-    if (adm_store_handle_append_log(dh, lseq, (uint64_t)lsn, frame_p, frame_n) != ADM_OK) return false;
-    if (adm_store_handle_flush_log(dh, lseq, &fl_lsn) != ADM_OK || fl_lsn != (uint64_t)lsn) return false;
-
-    Buf body;
-    buf_init(&body, 64u);
+static bool do_checkpoint(AdmDbHandle *db, int64_t ckpt_id, uint8_t *resp, size_t rcap) {
+    (void)ckpt_id;
     size_t rlen = 0u;
-    MvCur cur;
-    mv_list(&body, 1u);
-    mv_int(&body, lsn);
-    bool ok = exec_ok(db, 64u, &body, resp, rcap, &rlen, &cur) &&
-              exec_ok(db, 65u, &body, resp, rcap, &rlen, &cur);
-    buf_free(&body);
-    return ok;
+    return adm_db_maintain_checkpoint(db, resp, rcap, &rlen) == ADM_OK;
 }
 
-static bool do_checkpoint(AdmDbHandle *db, int64_t ckpt_id, uint8_t *resp, size_t rcap) {
-    Buf body;
-    buf_init(&body, 128u);
-    size_t rlen = 0u;
-    MvCur cur;
-    mv_list(&body, 3u);
-    mv_int(&body, 1); /* action 1 = ckpt-start */
-    mv_int(&body, ckpt_id);
-    mv_int(&body, INT64_C(100) * 1024 * 1024);
-    if (!exec_ok(db, 70u, &body, resp, rcap, &rlen, &cur)) {
-        buf_free(&body);
-        return false;
-    }
+typedef struct DurFenceCtx {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+    uint64_t *heap_magic;
+    uint64_t observed_after_sleep;
+    AdmDbHandle *db;
+    bool unreg_returned_early;
+} DurFenceCtx;
 
-    uint32_t cnt = 0u;
-    const uint8_t *seg_name_p = NULL, *seg_bytes_p = NULL, *man_bytes_p = NULL;
-    size_t seg_name_n = 0u, seg_bytes_n = 0u, man_bytes_n = 0u;
-    int64_t tslot = -1, mgen = 0;
-    bool ok = mv_rd_list(&cur, &cnt) && cnt == 7u &&
-              mv_rd_bytes_or_str(&cur, 5u, &seg_name_p, &seg_name_n) &&
-              mv_rd_bytes_or_str(&cur, 6u, &seg_bytes_p, &seg_bytes_n) &&
-              mv_rd_int(&cur, &tslot) && mv_rd_int(&cur, &mgen) &&
-              mv_rd_bytes_or_str(&cur, 6u, &man_bytes_p, &man_bytes_n) &&
-              seg_name_n > 0u && seg_name_n < 64u && (tslot == 0 || tslot == 1);
-    if (!ok) {
-        buf_free(&body);
-        return false;
+static void dur_fence_cb(void *u, uint64_t from_lsn, uint64_t to_lsn) {
+    (void)from_lsn;
+    (void)to_lsn;
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    c->entered = true;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->release) {
+        pthread_cond_wait(&c->cv, &c->mu);
     }
+    pthread_mutex_unlock(&c->mu);
+    /* Read heap-allocated context AFTER unreg thread started waiting; must still be intact! */
+    c->observed_after_sleep = *(c->heap_magic);
+}
 
-    char seg_name[64];
-    memcpy(seg_name, seg_name_p, seg_name_n);
-    seg_name[seg_name_n] = '\0';
+static void *dur_unreg_thread(void *u) {
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    while (!c->entered) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+    /* Unregister MUST block until dur_fence_cb exits; then freeing heap_magic is 100% UAF-free. */
+    (void)adm_db_set_durability_lost_cb(c->db, NULL, NULL);
+    pthread_mutex_lock(&c->mu);
+    if (!c->release) {
+        c->unreg_returned_early = true;
+    }
+    pthread_mutex_unlock(&c->mu);
+    *(c->heap_magic) = UINT64_C(0xDEADDEADDEADDEAD);
+    free(c->heap_magic);
+    c->heap_magic = NULL;
+    return NULL;
+}
 
-    /* Copy manifest bytes before resp buffer is overwritten by OP-WRITTEN. */
-    uint8_t *man_copy = (uint8_t *)malloc(man_bytes_n);
-    if (man_copy == NULL) {
-        buf_free(&body);
-        return false;
+static void *dur_release_thread(void *u) {
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    while (!c->entered) {
+        pthread_cond_wait(&c->cv, &c->mu);
     }
-    memcpy(man_copy, man_bytes_p, man_bytes_n);
-
-    AdmStoreHandle *dh = adm_db_store_handle(db);
-    ok = (adm_store_handle_write_file(dh, seg_name, 0u, seg_bytes_p, seg_bytes_n, true) == ADM_OK) &&
-         (adm_store_handle_flush_file(dh, seg_name) == ADM_OK);
-    if (ok) {
-        body.len = 0u;
-        mv_null(&body);
-        ok = exec_ok(db, 67u, &body, resp, rcap, &rlen, &cur); /* OP-WRITTEN */
-    }
-    if (ok) {
-        ok = (adm_store_handle_write_manifest_slot(dh, (int)tslot, man_copy, man_bytes_n) == ADM_OK);
-    }
-    free(man_copy);
-    if (ok) {
-        body.len = 0u;
-        mv_list(&body, 1u);
-        mv_int(&body, mgen);
-        ok = exec_ok(db, 68u, &body, resp, rcap, &rlen, &cur); /* OP-MANIFEST-PUBLISHED */
-    }
-    buf_free(&body);
-    return ok;
+    pthread_mutex_unlock(&c->mu);
+    /* Give unreg_thread time to enter adm_db_set_durability_lost_cb and block on the fence. */
+    struct timespec ts = { 0, 25000000L }; /* 25 ms */
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&c->mu);
+    c->release = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
 }
 
 static void rm_rf_dir(const char *path) {
@@ -395,17 +384,35 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
 
     MvCur cur;
     uint32_t cnt = 0u;
-    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "real engine OP-WRITE immediately after adm_db_open");
+    finish_admq(&msg, 16u, &body);
+    /* Regression (Opus M1): adm_db_exec_raw MUST reject raw OP-WRITE, OP-PERSISTED, OP-FLUSHED, and OP-MAINTAIN 1/2! */
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+          "adm_db_exec_raw rejects raw OP-WRITE (16) fail-closed");
+    {
+        Buf b2, m2;
+        buf_init(&b2, 64u); buf_init(&m2, 96u);
+        mv_list(&b2, 1u); mv_int(&b2, 1);
+        finish_admq(&m2, 64u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-PERSISTED (64)");
+        finish_admq(&m2, 65u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-FLUSHED (65)");
+        b2.len = 0u; mv_list(&b2, 3u); mv_int(&b2, 1); mv_int(&b2, 9); mv_int(&b2, INT64_C(64) * 1024 * 1024);
+        finish_admq(&m2, 70u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-MAINTAIN action 1 (ckpt-start)");
+        b2.len = 0u; mv_list(&b2, 3u); mv_int(&b2, 2); mv_int(&b2, 9); mv_bytes(&b2, salt1, 8u);
+        finish_admq(&m2, 70u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-MAINTAIN action 2 (rotate-start)");
+        buf_free(&m2); buf_free(&b2);
+    }
 
-    int64_t lsn = 0;
-    const uint8_t *frame_p = NULL;
-    size_t frame_n = 0u;
-    CHECK(mv_rd_list(&cur, &cnt) && cnt == 4u && mv_rd_int(&cur, &lsn) &&
-              mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n) && lsn >= 1 && frame_n > 0u,
-          "decode OP-WRITE lsn & frame");
-
-    CHECK(append_flush_and_confirm(db, 2u, lsn, frame_p, frame_n, resp, 262144u),
-          "append, flush, OP-PERSISTED, OP-FLUSHED");
+    uint32_t wst0 = 999u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &wst0, &cur) && wst0 == 0u,
+          "real engine adm_db_write_raw immediately after adm_db_open");
 
     /* Test undersized response buffer on OP-GET -> CAPACITY_EXCEEDED -> adm_db_read_response drains cleanly! */
     body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
@@ -582,6 +589,55 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
         bool f101 = false;
         CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &f101) && f101,
               "pump: pk=101 survived checkpoint+reopen");
+
+        /* Regression (Sol HIGH-3): adm_db_set_durability_lost_cb(db, NULL, NULL) MUST fence in-flight callback! */
+        {
+            DurFenceCtx fc;
+            memset(&fc, 0, sizeof(fc));
+            pthread_mutex_init(&fc.mu, NULL);
+            pthread_cond_init(&fc.cv, NULL);
+            fc.heap_magic = (uint64_t *)malloc(sizeof(uint64_t));
+            *(fc.heap_magic) = UINT64_C(0xCAFEBABE12345678);
+            fc.db = pdb;
+            CHECK(adm_db_set_durability_lost_cb(pdb, dur_fence_cb, &fc) == ADM_OK,
+                  "fence: register pausing durability-lost cb");
+
+            body.len = 0u;
+            mv_list(&body, 2u);
+            mv_list(&body, 1u);
+              mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+              mv_list(&body, 2u); mv_int(&body, 102);
+                mv_list(&body, 2u); mv_int(&body, 102); mv_str(&body, "fence-row");
+            mv_int(&body, INT64_C(100) * 1024 * 1024);
+            finish_admq(&msg, 16u, &body);
+            CHECK(adm_db_write_raw(pdb, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK,
+                  "fence: stage unflushed row 102");
+
+            pthread_t th_unreg, th_rel;
+            CHECK(pthread_create(&th_unreg, NULL, dur_unreg_thread, &fc) == 0, "fence: spawn unreg thread");
+            CHECK(pthread_create(&th_rel, NULL, dur_release_thread, &fc) == 0, "fence: spawn release thread");
+
+            AdmStore *fstore = adm_shell_store(sh);
+            fstore->faults.fail_op = ADM_FAULT_FILE_FLUSH;
+            fstore->faults.fail_errno = EIO;
+            fstore->faults.fail_countdown = 0;
+            fstore->faults.fail_once = true;
+            uint64_t fl_fail = 0u;
+            CHECK(adm_db_flush(pdb, &fl_fail) == ADM_ERR_DURABILITY_LOST,
+                  "fence: injected flush failure returns ADM_ERR_DURABILITY_LOST");
+            fstore->faults.fail_op = ADM_FAULT_NONE;
+            fstore->faults.fail_once = false;
+
+            pthread_join(th_rel, NULL);
+            pthread_join(th_unreg, NULL);
+            CHECK(fc.entered && !fc.unreg_returned_early &&
+                      fc.observed_after_sleep == UINT64_C(0xCAFEBABE12345678) &&
+                      fc.heap_magic == NULL,
+                  "fence: unreg blocked until callback exited (0 UAF)");
+            pthread_cond_destroy(&fc.cv);
+            pthread_mutex_destroy(&fc.mu);
+        }
+
         CHECK(adm_db_close(pdb) == ADM_OK, "pump: final close");
         CHECK(adm_db_destroy(sh, "pump_normal_db") == ADM_OK, "pump: destroy normal db");
     }
@@ -852,15 +908,11 @@ static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
 
     MvCur cur;
     uint32_t cnt = 0u;
-    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "search: OP-WRITE 3 docs");
-    int64_t lsn = 0;
-    const uint8_t *frame_p = NULL;
-    size_t frame_n = 0u;
-    CHECK(mv_rd_list(&cur, &cnt) && cnt == 4u && mv_rd_int(&cur, &lsn) &&
-              mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n) && lsn >= 1 && frame_n > 0u,
-          "search: decode OP-WRITE");
-    CHECK(append_flush_and_confirm(db, 2u, lsn, frame_p, frame_n, resp, 262144u),
-          "search: append+flush+confirm docs");
+    uint32_t swst = 999u;
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &swst, &cur) && swst == 0u,
+          "search: adm_db_write_raw 3 docs");
 
     /* Register search index via OP-MAINTAIN action 10: [10, tid=1, def_ver=1, [[1, 2.0]], true, 2, true]. */
     body.len = 0u;
