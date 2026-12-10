@@ -154,19 +154,31 @@
       linkAB.lossPct = p; linkBA.lossPct = p;
       lossVal.textContent = `${p}%`;
     });
+    const ALLOWED_GAMES = new Set(['plasma_rift', 'hyperion_3d']);
     document.getElementById('btn-spike').addEventListener('click', () => { burstTicks = 24; });
     document.getElementById('btn-p2p-toggle').addEventListener('click', () => { p2pCard.hidden = !p2pCard.hidden; });
-    document.getElementById('btn-offer').addEventListener('click', async () => { p2pToken.value = await webrtc.createOfferToken(); p2pState.textContent = 'Offer ready (copy to peer)'; });
-    document.getElementById('btn-answer').addEventListener('click', async () => { p2pToken.value = await webrtc.acceptOfferAndCreateAnswer(p2pToken.value); p2pState.textContent = 'Answer ready (copy back)'; });
-    document.getElementById('btn-accept').addEventListener('click', async () => { await webrtc.acceptAnswer(p2pToken.value); });
+    document.getElementById('btn-offer').addEventListener('click', async () => {
+      try { p2pToken.value = await webrtc.createOfferToken(); p2pState.textContent = 'Offer ready (copy to peer)'; }
+      catch (err) { p2pState.textContent = `Offer error: ${err && err.message ? err.message : err}`; }
+    });
+    document.getElementById('btn-answer').addEventListener('click', async () => {
+      try { p2pToken.value = await webrtc.acceptOfferAndCreateAnswer(p2pToken.value); p2pState.textContent = 'Answer ready (copy back)'; }
+      catch (err) { p2pState.textContent = `Answer error: ${err && err.message ? err.message : err}`; }
+    });
+    document.getElementById('btn-accept').addEventListener('click', async () => {
+      try { await webrtc.acceptAnswer(p2pToken.value); p2pState.textContent = 'Answer accepted'; }
+      catch (err) { p2pState.textContent = `Accept error: ${err && err.message ? err.message : err}`; }
+    });
 
     async function bootGame(id) {
+      if (!ALLOWED_GAMES.has(id)) return;
       const ep = ++epoch;
       const resp = await fetch(`../${id}/${id}.wasm`);
       const bytes = new Uint8Array(await resp.arrayBuffer());
       if (ep !== epoch) return;
       await hostA.boot(bytes, `${id}-a-${ep}`);
       await hostB.boot(bytes, `${id}-b-${ep}`);
+      if (ep !== epoch) return;
       sessA = new AlienRollbackSession(hostA, 0);
       sessB = new AlienRollbackSession(hostB, 1);
       sessA.captureBootSnapshot();
@@ -179,10 +191,22 @@
     document.getElementById('btn-reset').addEventListener('click', () => { bootGame(gameSelect.value).catch(() => {}); });
 
     async function tickLoop() {
+      try {
+        await tickOnce();
+      } finally {
+        requestAnimationFrame(tickLoop);
+      }
+    }
+
+    // One lab tick; returns early (without stopping the loop) when a Reset or game switch superseded it.
+    async function tickOnce() {
       if (!stepBusy && sessA && sessB) {
         stepBusy = true;
+        const ep = epoch;
+        const curA = sessA;
+        const curB = sessB;
         try {
-          const t = sessA.currentTick;
+          const t = curA.currentTick;
           const inA = ptrADown
             ? { keysDown: 0, keysPressed: 0, ptrX: ptrAX, ptrY: ptrAY, ptrFlags: 1 }
             : { keysDown: (t % 90) < 45 ? 8 : 4, keysPressed: (t % 30) === 0 ? 16 : 0, ptrX: 180 + Math.sin(t * 0.06) * 95, ptrY: 480, ptrFlags: 0 };
@@ -190,25 +214,27 @@
             ? (burstTicks--, { keysDown: 4 | 16, keysPressed: 16, ptrX: 80 + (t % 20) * 10, ptrY: 440, ptrFlags: 1 })
             : { keysDown: (t % 70) < 35 ? 4 : 8, keysPressed: (t % 40) === 0 ? 16 : 0, ptrX: 180 + Math.cos(t * 0.08) * 105, ptrY: 470, ptrFlags: 0 };
 
-          const aRes = await sessA.stepLocal(inA);
-          const bRes = await sessB.stepLocal(inB);
+          const aRes = await curA.stepLocal(inA);
+          const bRes = await curB.stepLocal(inB);
+          if (ep !== epoch) return;
           linkAB.send(aRes.tick, aRes.input, t);
           linkBA.send(bRes.tick, bRes.input, t);
           webrtc.sendBundle([{ tick: aRes.tick, input: aRes.input }]);
 
-          for (const b of linkAB.deliver(t)) await sessB.receiveRemoteBundle(b);
-          for (const b of linkBA.deliver(t)) await sessA.receiveRemoteBundle(b);
+          for (const b of linkAB.deliver(t)) await curB.receiveRemoteBundle(b);
+          for (const b of linkBA.deliver(t)) await curA.receiveRemoteBundle(b);
+          if (ep !== epoch) return;
 
-          if (sessA.lastFrame) hostA.render(sessA.lastFrame);
-          if (sessB.lastFrame) hostB.render(sessB.lastFrame);
+          if (curA.lastFrame) hostA.render(curA.lastFrame);
+          if (curB.lastFrame) hostB.render(curB.lastFrame);
 
-          const ha = sessA.lastStateHash >>> 0;
-          const hb = sessB.lastStateHash >>> 0;
+          const ha = curA.lastStateHash >>> 0;
+          const hb = curB.lastStateHash >>> 0;
           hashA.textContent = '0x' + ha.toString(16).padStart(8, '0');
           hashB.textContent = '0x' + hb.toString(16).padStart(8, '0');
-          mRb.textContent = String(sessA.rollbackCount + sessB.rollbackCount);
-          mMax.textContent = String(Math.max(sessA.maxResimSteps, sessB.maxResimSteps));
-          mConf.textContent = String(Math.min(sessA.confirmedTick, sessB.confirmedTick));
+          mRb.textContent = String(curA.rollbackCount + curB.rollbackCount);
+          mMax.textContent = String(Math.max(curA.maxResimSteps, curB.maxResimSteps));
+          mConf.textContent = String(Math.min(curA.confirmedTick, curB.confirmedTick));
           mDrop.textContent = String(linkAB.packetsDropped + linkBA.packetsDropped);
           const match = ha === hb && ha !== 0;
           syncPill.textContent = match ? 'BIT-EXACT' : 'CONVERGING';
@@ -217,7 +243,6 @@
           stepBusy = false;
         }
       }
-      requestAnimationFrame(tickLoop);
     }
 
     bootGame('plasma_rift').then(() => requestAnimationFrame(tickLoop));
