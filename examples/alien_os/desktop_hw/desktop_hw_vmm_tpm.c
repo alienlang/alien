@@ -278,6 +278,19 @@ uint64_t tpm_nv_get_wctr(const TpmNvImage *img) {
     return 0ull;
 }
 
+int tpm_nv_get_digest(const TpmNvImage *img, uint8_t out[32]) {
+    for (int i = 0; i < DHW_TPM_MAX_NV; ++i) {
+        if (img->slots[i].used && img->slots[i].handle == DHW_TPM_NV_DIGEST_INDEX &&
+            (img->slots[i].attrs & DHW_TPMA_NV_WRITTEN) != 0u &&
+            img->slots[i].data_size == 32u) {
+            memcpy(out, img->slots[i].data, 32u);
+            return 1;
+        }
+    }
+    memset(out, 0, 32u);
+    return 0;
+}
+
 static uint32_t tpm_anchor_compute_crc(const TpmAnchorImage *anc) {
     return crc32c_bytes((const uint8_t *)anc, offsetof(TpmAnchorImage, crc32c));
 }
@@ -302,14 +315,15 @@ int load_tpm_anchor_file(const char *path, TpmAnchorImage *out) {
     return 0;
 }
 
-static int save_tpm_anchor_file(const char *path, uint64_t nv_gen, uint64_t wctr) {
+static int save_tpm_anchor_file(const char *path, const TpmNvImage *nv) {
     if (!path || !path[0]) return 0;
     TpmAnchorImage anc;
     memset(&anc, 0, sizeof anc);
     memcpy(anc.magic, DHW_TPM_ANCHOR_MAGIC, 8);
     anc.version = 1u;
-    anc.anchor_nv_gen = nv_gen;
-    anc.anchor_wctr = wctr;
+    anc.anchor_nv_gen = nv->nv_gen;
+    anc.anchor_wctr = tpm_nv_get_wctr(nv);
+    anc.digest_written = (uint32_t)tpm_nv_get_digest(nv, anc.anchor_digest);
     anc.crc32c = tpm_anchor_compute_crc(&anc);
     return atomic_write_file(path, (const uint8_t *)&anc, sizeof anc);
 }
@@ -527,7 +541,7 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
     if (mutated) {
         work.nv_gen++;
         if (save_tpm_nv_file(t->nv_path, &work) != 0) return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
-        if (t->anchor_path && save_tpm_anchor_file(t->anchor_path, work.nv_gen, tpm_nv_get_wctr(&work)) != 0)
+        if (t->anchor_path && save_tpm_anchor_file(t->anchor_path, &work) != 0)
             return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
         t->nv = work;
     }

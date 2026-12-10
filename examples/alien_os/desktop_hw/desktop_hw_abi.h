@@ -89,9 +89,10 @@
 #define DHW_TPM_RH_OWNER          0x40000001u
 #define DHW_TPM_RS_PW             0x40000009u
 
-/* Normative NV index handles matching unified_x64/ktpm.h. */
+/* Normative NV index handles matching unified_x64/ktpm.h + VirtIO-Blk manifest digest binding. */
 #define DHW_TPM_NV_WCTR_HANDLE    0x01A1B00Eu
 #define DHW_TPM_NV_STATE_HANDLE   0x01A1B013u
+#define DHW_TPM_NV_DIGEST_INDEX   0x01400002u
 
 /* TPM 2.0 Command Codes. */
 #define DHW_TPM_CC_NV_DEFINE_SPACE 0x0000012Au
