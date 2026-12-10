@@ -486,6 +486,110 @@
                     " eq2=" (str (equal (file-sha a-r2) sha-clean))))))
     (fx+ f0 f1)))
 
+;; Verify Darwin `alien-link` refuses `.darwin-link.json` sidecar input aliasing and symlink targets.
+(def- check-darwin-sidecar-safety ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alink (cat repo "/build/alien-link"))
+         (acomp (cat repo "/build/alien-compiler"))
+         (sd (cat wd "/darwin_sidecar_sec"))
+         (_mk (sys-mkdir sd))
+         (cdir (cat wd "/darwin_sidecar_cache"))
+         (src-orig "(def main () -> i64 42)\n")
+         ;; Case 1: `<out>.darwin-link.json` aliases a manifest source input.
+         (out-alias (cat sd "/alias.a"))
+         (plan-alias (cat out-alias ".darwin-link.json"))
+         (_wa (write-file plan-alias src-orig))
+         (man-alias (cat sd "/alias.manifest"))
+         (_wma (write-file man-alias (cat plan-alias "\n")))
+         (ra (run-timed (list alink "--manifest" man-alias "--compiler" acomp
+                              "--target" "aarch64-apple-darwin" "--cache-dir" cdir "--out" out-alias)))
+         (f0 (report (and (not (fx= (at ra 0) 0))
+                          (equal (read-file plan-alias) src-orig)
+                          (fx>= (string-find (cat (at ra 1) (at ra 2)) "aliases a build input" 0) 0))
+               "alien-link Darwin rejects .darwin-link.json aliasing a manifest input"
+               (cat "rc=" (str (at ra 0)) " out=" (at ra 1) " err=" (at ra 2))))
+         ;; Case 2: `<out>.darwin-link.json` is a symlink to another file.
+         (src2 (cat sd "/app.aln"))
+         (_ws2 (write-file src2 src-orig))
+         (man2 (cat sd "/sym.manifest"))
+         (_wm2 (write-file man2 (cat src2 "\n")))
+         (victim (cat sd "/victim.txt"))
+         (_wv (write-file victim "KEEP_ME\n"))
+         (out-sym (cat sd "/sym.a"))
+         (plan-sym (cat out-sym ".darwin-link.json"))
+         (_ln (sys-exec (list "/bin/ln" "-s" victim plan-sym) ""))
+         (rs (run-timed (list alink "--manifest" man2 "--compiler" acomp
+                              "--target" "aarch64-apple-darwin" "--cache-dir" cdir "--out" out-sym)))
+         (f1 (report (and (not (fx= (at rs 0) 0))
+                          (equal (read-file victim) "KEEP_ME\n")
+                          (fx>= (string-find (cat (at rs 1) (at rs 2)) "symlinked Darwin link plan" 0) 0))
+               "alien-link Darwin rejects symlinked .darwin-link.json sidecar"
+               (cat "rc=" (str (at rs 0)) " out=" (at rs 1) " err=" (at rs 2)))))
+    (fx+ f0 f1)))
+
+;; Run one `alien-link --target aarch64-apple-darwin` build of manifest `m` with compiler `c` into `o`.
+(def- darwin-link-run ((alink str) (m str) (c str) (cdir str) (o str)) -> vec (!io !exec)
+  (run-timed (list alink "--manifest" m "--compiler" c "--target" "aarch64-apple-darwin" "--cache-dir" cdir "--out" o)))
+
+;; True when the combined stdout/stderr of run result `r` contains `needle`.
+(def- out-has ((r vec) (needle str)) -> bool
+  (fx>= (string-find (cat (at r 1) (at r 2)) needle 0) 0))
+
+;; Verify Darwin `alien-link` refuses a directory, the manifest, the compiler or the XAO key file at the sidecar path
+;; before publishing anything, and leaves no `.alien-xao.*` staging directory beside a successful archive.
+(def- check-darwin-sidecar-safety-2 ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alink (cat repo "/build/alien-link"))
+         (acomp (cat repo "/build/alien-compiler"))
+         (sd (cat wd "/darwin_sidecar_sec2"))
+         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -m 0700 -- \"$1\"" "_" sd) ""))
+         (cdir (cat wd "/darwin_sidecar_cache2"))
+         (src (cat sd "/app.aln"))
+         (_ws (write-file src "(def main () -> i64 42)\n"))
+         (man (cat sd "/app.manifest"))
+         (_wm (write-file man (cat src "\n")))
+         ;; Case 3: a directory at `<out>.darwin-link.json` is refused before the archive is published.
+         (out-d (cat sd "/dir.a"))
+         (_md (sys-mkdir (cat out-d ".darwin-link.json")))
+         (rd (darwin-link-run alink man acomp cdir out-d))
+         (f0 (report (and (not (fx= (at rd 0) 0)) (equal (file-sha out-d) "") (out-has rd "is a directory"))
+               "alien-link Darwin rejects a directory .darwin-link.json before publishing the archive"
+               (cat "rc=" (str (at rd 0)) " archive=" (file-sha out-d) " err=" (at rd 2))))
+         ;; Case 4: the manifest itself sits at the sidecar path.
+         (out-m (cat sd "/man.a"))
+         (man-m (cat out-m ".darwin-link.json"))
+         (_wmm (write-file man-m (cat src "\n")))
+         (rm (darwin-link-run alink man-m acomp cdir out-m))
+         (f1 (report (and (not (fx= (at rm 0) 0)) (equal (read-file man-m) (cat src "\n")) (out-has rm "aliases a build input"))
+               "alien-link Darwin rejects .darwin-link.json aliasing the manifest"
+               (cat "rc=" (str (at rm 0)) " err=" (at rm 2))))
+         ;; Case 5: the compiler binary sits at the sidecar path.
+         (out-c (cat sd "/comp.a"))
+         (comp-c (cat out-c ".darwin-link.json"))
+         (_cc (sys-exec (list "/bin/cp" acomp comp-c) ""))
+         (sha-c (file-sha acomp))
+         (rc (darwin-link-run alink man comp-c cdir out-c))
+         (f2 (report (and (not (fx= (at rc 0) 0)) (equal (file-sha comp-c) sha-c) (out-has rc "aliases a build input"))
+               "alien-link Darwin rejects .darwin-link.json aliasing the compiler"
+               (cat "rc=" (str (at rc 0)) " err=" (at rc 2))))
+         ;; Case 6: the XAO cache key file (ALIEN_XAO_KEY_FILE) sits at the sidecar path.
+         (out-k (cat sd "/key.a"))
+         (key-k (cat out-k ".darwin-link.json"))
+         (_wk (sys-exec (list "/bin/sh" "-c" "umask 077; printf '%s' 0123456789abcdef0123456789abcdef0123456789abcdef > \"$1\"" "_" key-k) ""))
+         (sha-k (file-sha key-k))
+         (rk (run-timed (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" key-k) alink "--manifest" man "--compiler" acomp
+                              "--target" "aarch64-apple-darwin" "--cache-dir" (cat wd "/darwin_sidecar_cache3") "--out" out-k)))
+         (f3 (report (and (not (fx= (at rk 0) 0)) (equal (file-sha key-k) sha-k) (out-has rk "XAO cache key file"))
+               "alien-link Darwin rejects .darwin-link.json aliasing the XAO cache key file"
+               (cat "rc=" (str (at rk 0)) " err=" (at rk 2))))
+         ;; Case 7: a successful build in a private output directory leaves no staging directory behind.
+         (out-ok (cat sd "/ok.a"))
+         (rok (darwin-link-run alink man acomp cdir out-ok))
+         (left (sys-exec (list "/bin/sh" "-c" "ls -A -- \"$1\" | grep -c '^\\.alien-xao\\.' || true" "_" sd) ""))
+         (f4 (report (and (fx= (at rok 0) 0) (fx> (len (file-sha out-ok)) 0) (fx> (len (file-sha (cat out-ok ".darwin-link.json"))) 0)
+                          (equal (trim-nl (cadr left)) "0"))
+               "alien-link Darwin publishes archive + sidecar and leaves no staging directory"
+               (cat "rc=" (str (at rok 0)) " leftover=" (trim-nl (cadr left)) " err=" (at rok 2)))))
+    (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) f4))))
+
 ;; Script entrypoint running all Track 3 verification checks inside an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((repo (sys-getcwd)))
@@ -496,7 +600,9 @@
                (f3 (check-macho-deadstrip-audit wd))
                (f4 (check-alien-link-darwin repo wd))
                (f5 (check-toctou-resistance repo wd))
-               (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+               (f6 (check-darwin-sidecar-safety repo wd))
+               (f7 (check-darwin-sidecar-safety-2 repo wd))
+               (tot (fx+ (fx+ (fx+ f1 f2) f7) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
           (if (fx= tot 0)
             (progn (print "[PASS] p4_modcache_macho_test: all checks passed") 0)
             (progn (print (cat "[FAIL] p4_modcache_macho_test: " (str tot) " failure(s)")) 1)))))))
