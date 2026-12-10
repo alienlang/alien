@@ -25,6 +25,7 @@
 #define G_DMA_BLKQ (G_DMA + 0x000000ull)     /* 4 KiB virtqueue region */
 #define G_DMA_STAGE (G_DMA + 0x001000ull)    /* 256 KiB kernel ELF/boot staging buffer */
 #define G_DMA_STAGE_LEN 0x40000ull
+#define G_DMA_R3_BOUNCE (G_DMA + 0x041000ull) /* 4 KiB kernel-owned Region-3 DMA write bounce page */
 #define G_DMA_USER (G_DMA + 0x044000ull)     /* 3 MiB pinned frames handed to domains (ends +0x344000) */
 #define G_DMA_USER_FRAMES 768u
 /* 2. VirtIO-Net: [+0x344000, +0x385000) */

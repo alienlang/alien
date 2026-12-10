@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
+(import crypto :as crypto)
 (import crypto_safe :as cs)
 (import os_keystore_tpm_wire :as tpmw)
 
@@ -45,7 +46,7 @@
 
 ;; Run kvm_unified with the given arguments and timeout.
 (def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
-  (sh/exec-timeout 30 nil (cons (cat work "/kvm_unified") args) ""))
+  (sh/exec-timeout 90 nil (cons (cat work "/kvm_unified") args) ""))
 
 ;; Run CLI validation checks expecting exit code 2.
 (def- check-cli ((work str)) -> (list sym) (!fs-ro !io !exec)
@@ -172,23 +173,85 @@
           (report (not (fx= (at r-bad 0) 0))
                   "pack_verify_fs_region_aosk_tamper_reject" (why r-bad)))))))
 
+;; Encode a 64-bit big-endian unsigned integer as 8 raw bytes.
+(def- be64-bytes ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 56) 255))
+       (bytes-byte (fxand (fxshr v 48) 255))
+       (bytes-byte (fxand (fxshr v 40) 255))
+       (bytes-byte (fxand (fxshr v 32) 255))
+       (bytes-byte (fxand (fxshr v 24) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Convert raw bytes to lowercase hexadecimal string.
+(def- hex-encode-loop ((b str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let* ((v (byte b i))
+           (hi (fxshr v 4))
+           (lo (fxand v 15))
+           (c1 (bytes-byte (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi))))
+           (c2 (bytes-byte (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))))
+      (hex-encode-loop b (fx+ i 1) n (cons (cat c1 c2) acc)))))
+
+;; Derive deterministic 32-byte AOSK Region-3 key (hex64) independently from --tpm-seed bytes.
+;; With live_rng_ctr decoupled from NV persistence: 1=StartAuthSession, 2=CreatePrimary, 3=EvictControl, 4=GetRandom(d_seed).
+(def- derive-v21-aosk-key-hex ((seed-raw str)) -> str
+  (let* ((raw-seed (crypto/sha256 (cat seed-raw (be64-bytes 4))))
+         (salt "alien.crypto_safe.v1")
+         (prk1 (crypto/hmac-sha256 salt raw-seed))
+         (kek (crypto/hmac-sha256 prk1 (cat "gcm-siv256" (bytes-byte 0) "bpk-kdf-dom-kek-root" (bytes-byte 1))))
+         (prk2 (crypto/hmac-sha256 salt kek))
+         (r3k (crypto/hmac-sha256 prk2 (cat "gcm-siv256" (bytes-byte 0) "AOSK-R3-DATA-V1" (bytes-byte 1)))))
+    (hex-encode-loop r3k 0 32 nil)))
+
+;; Build the fixed 32-byte fixture --tpm-seed matching 0123456789abcdef... hex string.
+(def- fixture-seed-bytes () -> str
+  (let ((blk (cat (bytes-byte 1) (bytes-byte 35) (bytes-byte 69) (bytes-byte 103)
+                  (bytes-byte 137) (bytes-byte 171) (bytes-byte 205) (bytes-byte 239))))
+    (cat blk blk blk blk)))
+
+;; Write a valid 12-byte V1 FloorPort file ("AOSF" || u32_le(svn) || crc32c).
+(def- write-v1-floor ((path str) (svn i64)) -> bool !fs
+  (let* ((hdr (cat "AOSF" (le32-bytes svn)))
+         (crc (bytes-crc32c hdr 0 8)))
+    (progn (write-file path (cat hdr (le32-bytes crc))) t)))
+
+;; Copy a packed disk image and zero Region 3 (sectors 8208..16383) for clean V2.1 genesis.
+(def- make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
+  (let* ((raw (read-file src-img))
+         (r3-off (fx* 1026 4096))
+         (r3-len (fx- (len raw) r3-off)))
+    (progn
+      (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len)))
+      t)))
+
+;; Return the first leaked fixture needle found in Region-3 raw bytes, or "" when clean.
+(def- scan-r3-plaintext ((r3 str) (needles (list str))) -> str
+  (cond
+    ((null needles) "")
+    ((has-sub r3 (car needles)) (car needles))
+    (t (scan-r3-plaintext r3 (cdr needles)))))
+
 ;; Run live KVM positive, spike, and NEG-10a tests.
-(def- check-kvm-v21 ((work str)) -> (list sym) (!fs !io !exec)
+(def- check-kvm-v21 ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
   (let* ((img (cat work "/cap.img"))
+         (img-v21 (cat work "/cap_v21_w1.img"))
+         (_ (make-blank-r3-disk img img-v21))
          (k-rel (cat work "/unified.elf"))
          (k-tst (cat work "/unified_test.elf"))
          (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
          (tf1 (cat work "/tpm_boot.state"))
          (_ (rm-tpm tf1))
-         ;; 1. Clean first boot (S0 -> S6)
-         (r-boot1 (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
-                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
-                                      "--script-text" "")))
+         ;; 1. Clean first boot (S0 -> S6 + live Ring-3 init/files encrypted boot.log)
+         (r-boot1 (run-vmm work (list "--kernel" k-rel "--disk" img-v21 "--capstone"
+                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "45"
+                                      "--script-text" "x")))
          (o-boot1 (at r-boot1 1))
-         ;; 2. Cold reboot (S6 operational)
-         (r-boot2 (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
-                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
-                                      "--script-text" "")))
+         ;; 2. Cold reboot (S6 operational + encrypted boot.log replay)
+         (r-boot2 (run-vmm work (list "--kernel" k-rel "--disk" img-v21 "--capstone"
+                                      "--tpm-file" tf1 "--tpm-seed" seed "--cpus" "2" "--timeout" "45"
+                                      "--script-text" "x")))
          (o-boot2 (at r-boot2 1))
          ;; 3. W1 CRB Transport Spike with 80ms worker stall
          (tf-sp (cat work "/tpm_spike.state"))
@@ -196,54 +259,80 @@
          (r-spike (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
                                       "--capstone-test" "neg10a_spike"
                                       "--tpm-file" tf-sp "--tpm-seed" seed
-                                      "--inject-tpm-stall-ms" "80" "--cpus" "2" "--timeout" "10"
-                                      "--script-text" "")))
+                                      "--inject-tpm-stall-ms" "80" "--cpus" "2" "--timeout" "15"
+                                      "--script-text" "x")))
          (o-spike (at r-spike 1))
          ;; 4. NEG-10a CRB framing, alignment, 8-bit, no-locality checks
          (tf-crb (cat work "/tpm_crb.state"))
          (_ (rm-tpm tf-crb))
          (r-crb (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
                                     "--capstone-test" "neg10a_crb"
-                                    "--tpm-file" tf-crb "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
-                                    "--script-text" "")))
+                                    "--tpm-file" tf-crb "--tpm-seed" seed "--cpus" "2" "--timeout" "15"
+                                    "--script-text" "x")))
          (o-crb (at r-crb 1))
          ;; 5. NEG-10a 26-command live CRB smoke
          (tf-w26 (cat work "/tpm_w26.state"))
          (_ (rm-tpm tf-w26))
          (r-w26 (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
                                     "--capstone-test" "neg10a_wire26"
-                                    "--tpm-file" tf-w26 "--tpm-seed" seed "--cpus" "2" "--timeout" "10"
-                                    "--script-text" "")))
+                                    "--tpm-file" tf-w26 "--tpm-seed" seed "--cpus" "2" "--timeout" "30"
+                                    "--script-text" "x")))
          (o-w26 (at r-w26 1))
          ;; 6. NEG-10a --inject-tpm-timeout halts before init
          (tf-to (cat work "/tpm_to.state"))
          (_ (rm-tpm tf-to))
          (r-to (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
                                    "--tpm-file" tf-to "--tpm-seed" seed "--inject-tpm-timeout"
-                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
+                                   "--cpus" "2" "--timeout" "15" "--script-text" "x")))
          (o-to (at r-to 1))
          ;; 7. NEG-10a --inject-tpm-tamper halts before init
          (tf-tm (cat work "/tpm_tm.state"))
          (_ (rm-tpm tf-tm))
          (r-tm (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
                                    "--tpm-file" tf-tm "--tpm-seed" seed "--inject-tpm-tamper"
-                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
+                                   "--cpus" "2" "--timeout" "15" "--script-text" "x")))
          (o-tm (at r-tm 1))
          ;; 8. NEG-10a --inject-tpm-dirsync-fail halts before init
          (tf-ds (cat work "/tpm_ds.state"))
          (_ (rm-tpm tf-ds))
          (r-ds (run-vmm work (list "--kernel" k-rel "--disk" img "--capstone"
                                    "--tpm-file" tf-ds "--tpm-seed" seed "--inject-tpm-dirsync-fail"
-                                   "--cpus" "2" "--timeout" "10" "--script-text" "")))
-         (o-ds (at r-ds 1)))
+                                   "--cpus" "2" "--timeout" "15" "--script-text" "x")))
+         (o-ds (at r-ds 1))
+         ;; 9. NEG-10a original PCR 12 closure, PCR 13 measurement, and S6 lattice enforcement
+         (tf-p12 (cat work "/tpm_pcr12.state"))
+         (_ (rm-tpm tf-p12))
+         (r-p12 (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                    "--capstone-test" "neg10a_pcr12"
+                                    "--tpm-file" tf-p12 "--tpm-seed" seed "--cpus" "2" "--timeout" "30"
+                                    "--script-text" "x")))
+         (o-p12 (at r-p12 1))
+         (tf-p13 (cat work "/tpm_pcr13.state"))
+         (_ (rm-tpm tf-p13))
+         (r-p13 (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                    "--capstone-test" "neg10a_pcr13"
+                                    "--tpm-file" tf-p13 "--tpm-seed" seed "--cpus" "2" "--timeout" "30"
+                                    "--script-text" "x")))
+         (o-p13 (at r-p13 1))
+         (tf-lat (cat work "/tpm_lattice.state"))
+         (_ (rm-tpm tf-lat))
+         (r-lat (run-vmm work (list "--kernel" k-tst "--disk" img "--capstone"
+                                    "--capstone-test" "neg10a_lattice"
+                                    "--tpm-file" tf-lat "--tpm-seed" seed "--cpus" "2" "--timeout" "30"
+                                    "--script-text" "x")))
+         (o-lat (at r-lat 1)))
     (list
-      (report (and (has-sub o-boot1 "CAPSTONE_V21_TPM_OK")
+      (report (and (fx= (at r-boot1 0) 0)
+                   (has-sub o-boot1 "CAPSTONE_V21_TPM_OK")
                    (has-sub o-boot1 "provisioned=1")
-                   (has-sub o-boot1 "CAPSTONE_STAGE1_OK"))
+                   (has-sub o-boot1 "CAPSTONE_STAGE1_OK")
+                   (has-sub o-boot1 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0"))
               "v21_first_boot_s0_to_s6" o-boot1)
-      (report (and (has-sub o-boot2 "CAPSTONE_V21_TPM_OK")
+      (report (and (fx= (at r-boot2 0) 0)
+                   (has-sub o-boot2 "CAPSTONE_V21_TPM_OK")
                    (has-sub o-boot2 "provisioned=0")
-                   (has-sub o-boot2 "CAPSTONE_STAGE1_OK"))
+                   (has-sub o-boot2 "CAPSTONE_STAGE1_OK")
+                   (has-sub o-boot2 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=1"))
               "v21_cold_reboot_s6_operational" o-boot2)
       (report (and (has-sub o-spike "V21_W1_TEST_PASS neg10a_spike")
                    (has-sub o-spike "V21_SPIKE spins="))
@@ -260,7 +349,13 @@
               "v21_neg10a_inject_tamper" o-tm)
       (report (and (has-sub o-ds "ERR_TPM_FAULT")
                    (not (has-sub o-ds "CAPSTONE_STAGE1_OK")))
-              "v21_neg10a_inject_dirsync_fail" o-ds))))
+              "v21_neg10a_inject_dirsync_fail" o-ds)
+      (report (has-sub o-p12 "V21_W1_TEST_PASS neg10a_pcr12")
+              "v21_neg10a_pcr12_live" o-p12)
+      (report (has-sub o-p13 "V21_W1_TEST_PASS neg10a_pcr13")
+              "v21_neg10a_pcr13_live" o-p13)
+      (report (has-sub o-lat "V21_W1_TEST_PASS neg10a_lattice")
+              "v21_neg10a_lattice_live" o-lat))))
 
 ;; True when a host tool is available on PATH.
 (def- tool-exists-p ((name str)) -> bool (!fs-ro !exec)
@@ -298,7 +393,7 @@
            (r-boot (if (fx= (at ld-r 0) 0)
                      (run-vmm work (list "--kernel" (cat work "/unified_reqtpm.elf")
                                          "--disk" (cat work "/cap.img") "--capstone"
-                                         "--cpus" "1" "--timeout" "10" "--script-text" ""))
+                                         "--cpus" "1" "--timeout" "15" "--script-text" "x"))
                      ld-r))
            (out (at r-boot 1)))
       (report (and (fx= (at ld-r 0) 0)
@@ -315,7 +410,7 @@
          (r (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                 "--disk" (cat work "/cap.img")
                                 "--tpm-file" tpm "--tpm-seed" seed
-                                "--capstone-test" mode "--cpus" "1" "--timeout" "15" "--script-text" "")))
+                                "--capstone-test" mode "--cpus" "1" "--timeout" "45" "--script-text" "x")))
          (out (at r 1)))
     (report (and (has-sub out "CAPSTONE_V21_TEST PASS") (has-sub out tag)) (cat "v21_" tag) out)))
 
@@ -332,7 +427,7 @@
          (r-pq (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                    "--disk" (cat work "/cap.img")
                                    "--tpm-file" tpm-pq "--tpm-seed" seed
-                                   "--inject-pq-reject" "--cpus" "1" "--timeout" "10" "--script-text" "")))
+                                   "--inject-pq-reject" "--cpus" "1" "--timeout" "15" "--script-text" "x")))
          (out-pq (at r-pq 1))
          (s6 (report (and (has-sub out-pq "ERR_PQ_SIG")
                           (not (has-sub out-pq "CAPSTONE_STAGE1_OK")))
@@ -342,12 +437,200 @@
          (r-b4 (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                    "--disk" (cat work "/cap.img")
                                    "--tpm-file" tpm-b4 "--tpm-seed" seed
-                                   "--capstone-test" "v21_w2_105" "--cpus" "1" "--timeout" "15" "--script-text" "")))
+                                   "--capstone-test" "v21_w2_105" "--cpus" "1" "--timeout" "45" "--script-text" "x")))
          (out-b4 (at r-b4 1))
          (s7 (report (and (has-sub out-b4 "CAP_B4_CYCLES")
                           (has-sub out-b4 "CAPSTONE_V21_TEST PASS cap_b4_bench"))
                      "v21_cap_b4_bench" out-b4)))
     (list s1 s2 s3 s4 s5 s6 s7)))
+
+;; Run live release-kernel (unified.elf) Ring-3 Wave-3 V2.1 vertical slice, cold reboot #2,
+;; offline --verify-fs-region --aosk-key, zero-plaintext scan, and both downgrade directions.
+(def- check-kvm-v21-r3-e2e ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((k-rel (cat work "/unified.elf"))
+         (w3-plain (cat work "/w3_v21_plain.img"))
+         (w3-v21 (cat work "/w3_v21_enc.img"))
+         (tpm (cat work "/tpm_w3_e2e.state"))
+         (tpm-dg (cat work "/tpm_w3_dg.state"))
+         (fl-dg (cat work "/floor_w3_dg.bin"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (pk (sh/exec-timeout 60 nil
+               (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                     "--pack-disk" w3-plain "--kernel" k-rel
+                     "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+                     "--files" (cat work "/cap_files.elf") "--display" (cat work "/cap_display.elf")
+                     "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
+                     "--svn" "2" "--variant" "normal")
+               "")))
+    (if (not (fx= (at pk 0) 0))
+      (list (report nil "v21_e2e_pack_w3_disk" (why pk)))
+      (let* ((_ (make-blank-r3-disk w3-plain w3-v21))
+             (_ (rm-tpm tpm))
+             (w3-args (list "--kernel" k-rel "--disk" w3-v21 "--cpus" "4" "--timeout" "45"
+                            "--capstone" "--tpm-file" tpm "--tpm-seed" seed
+                            "--net-udp-peer" "10.42.0.1:4242"
+                            "--input-event" "1:18:1" "--input-event" "1:18:0"
+                            "--input-event" "1:15:1" "--input-event" "1:15:0"
+                            "--input-event" "1:28:1" "--input-event" "1:28:0"
+                            "--input-delay-ms" "450" "--script-text" "x"))
+             ;; 1. Boot #1: full Ring-3 vertical slice on release unified.elf --tpm-file
+             (r1 (run-vmm work w3-args))
+             (o1 (at r1 1))
+             (e1 (at r1 2))
+             (ok1 (and (fx= (at r1 0) 0)
+                       (has-sub o1 "CAPSTONE_V21_TPM_OK") (has-sub o1 "provisioned=1")
+                       (has-sub o1 "CAPSTONE_STAGE1_OK svn=2")
+                       (has-sub o1 "CAPSTONE_W3_OK handle=") (has-sub o1 "receipt_len=48")
+                       (has-sub o1 "space3_oid=1")
+                       (has-sub o1 "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
+                       (has-sub e1 "net_tx=1") (has-sub e1 "udp_rx=1") (has-sub e1 "vnet_gpa_ok=1")))
+             ;; 2. Cold reboot #2: verify export.log persists & unseals cleanly and export2.log writes
+             (r2 (run-vmm work w3-args))
+             (o2 (at r2 1))
+             (e2 (at r2 2))
+             (ok2 (and (fx= (at r2 0) 0)
+                       (has-sub o2 "CAPSTONE_V21_TPM_OK") (has-sub o2 "eff_svn=2") (has-sub o2 "provisioned=0")
+                       (has-sub o2 "CAPSTONE_STAGE1_OK svn=2 floor=2")
+                       (has-sub o2 "CAPSTONE_W3_OK handle=") (has-sub o2 "receipt_len=48")
+                       (has-sub o2 "space3_oid=2")
+                       (has-sub o2 "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
+                       (has-sub e2 "net_tx=1") (has-sub e2 "udp_rx=1")))
+             ;; 3. Offline --verify-fs-region --aosk-key <hex32> with key independently derived from --tpm-seed
+             (aosk-hex (derive-v21-aosk-key-hex (fixture-seed-bytes)))
+             (rv (sh/exec-timeout 30 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--verify-fs-region" w3-v21 "--aosk-key" aosk-hex)
+                   ""))
+             (ok-v (and (fx= (at rv 0) 0) (has-sub (at rv 1) "Region 3 AOSKBLK1 verified")
+                        (has-sub (at rv 1) "sectors)")))
+             ;; 4. Raw 4 MiB Region-3 plaintext scan: zero fixture plaintext bytes allowed on disk
+             (r3-raw (sub (read-file w3-v21) (fx* 1026 4096) (fx* 2048 4096)))
+             (leak (scan-r3-plaintext r3-raw
+                     (list "export.log" "export2.log" "AOSRCPT1" "sunset.ppm"
+                           "capstone-w3-export-ok" "AlienOS Capstone" "etc/os-release" "AOSB" "AOSL")))
+             ;; 5. Downgrade (a): V1 files refuses AOSKBLK1 Region 3 (CAP_ERR_CORRUPT = 21)
+             (_ (write-v1-floor fl-dg 1))
+             (r-dga (run-vmm work (list "--kernel" k-rel "--disk" w3-v21 "--cpus" "2" "--timeout" "20"
+                                        "--capstone" "--floor-file" fl-dg "--script-text" "x")))
+             (o-dga (at r-dga 1))
+             (ok-dga (and (not (fx= (at r-dga 0) 0))
+                          (has-sub o-dga "CAPSTONE_DOM_END dom_id=3 why=1 code=21")
+                          (not (has-sub o-dga "CAPSTONE_W3_OK"))))
+             ;; 6. Downgrade (b): V2.1 files refuses plaintext AOSB/AOSLOG1 Region 3 (CAP_ERR_CORRUPT = 21)
+             (_ (rm-tpm tpm-dg))
+             (r-dgb (run-vmm work (list "--kernel" k-rel "--disk" w3-plain "--cpus" "2" "--timeout" "20"
+                                        "--capstone" "--tpm-file" tpm-dg "--tpm-seed" seed "--script-text" "x")))
+             (o-dgb (at r-dgb 1))
+             (ok-dgb (and (not (fx= (at r-dgb 0) 0))
+                          (has-sub o-dgb "CAPSTONE_DOM_END dom_id=3 why=1 code=21")
+                          (not (has-sub o-dgb "CAPSTONE_W3_OK")))))
+        (list
+          (report ok1 "v21_e2e_w3_vertical_slice_boot1" (if ok1 "" (cat o1 " " e1)))
+          (report ok2 "v21_e2e_w3_cold_reboot2_persist" (if ok2 "" (cat o2 " " e2)))
+          (report ok-v "v21_e2e_offline_verify_aosk_key" (if ok-v (s/trim (at rv 1)) (why rv)))
+          (report (equal leak "") "v21_e2e_zero_plaintext_in_region3"
+                  (if (equal leak "") "" (cat "leaked: " leak)))
+          (report ok-dga "v21_e2e_downgrade_v1_refuses_aosk" (if ok-dga "" o-dga))
+          (report ok-dgb "v21_e2e_downgrade_v21_refuses_plaintext" (if ok-dgb "" o-dgb)))))))
+
+;; Verify release unified.elf contains zero test-only hook symbols (failing closed on nm error).
+(def- check-release-zero-test-syms ((work str)) -> sym (!fs-ro !io !exec)
+  (let* ((nm-r (sh/exec-timeout 30 nil (list "nm" (cat work "/unified.elf")) ""))
+         (rc (at nm-r 0))
+         (syms (at nm-r 1))
+         (bad (or (has-sub syms "ktpm_run_w1_test")
+                  (has-sub syms "kkeystore_run_v21_test")
+                  (has-sub syms "kkeystore_run_v21_genesis_crash_setup")
+                  (has-sub syms "kkeystore_run_v21_gen1_sb_crash_setup")
+                  (has-sub syms "kkeystore_test_")
+                  (has-sub syms "capstone_read_reg_tag")
+                  (has-sub syms "capstone_run_w1_test")
+                  (has-sub syms "capstone_run_w2_test")
+                  (has-sub syms "capstone_run_w3_test")
+                  (has-sub syms "netbroker_run_w3_test"))))
+    (report (and (fx= rc 0) (not bad)) "release_elf_zero_test_syms"
+            (if (not (fx= rc 0)) (why nm-r) (if bad "found test symbol in release unified.elf" "")))))
+
+;; Run a gen-1 crash-setup + two release-kernel cold-reboot recovery checks.
+(def- run-gen1-crash-reg ((work str) (tag str) (pass-tag str) (name str)) -> sym (!fs !fs-ro !io !exec)
+  (let* ((img (cat work "/cap.img"))
+         (img-r (cat work "/cap_" name ".img"))
+         (tf (cat work "/tpm_" name ".state"))
+         (k-rel (cat work "/unified.elf"))
+         (k-tst (cat work "/unified_test.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (make-blank-r3-disk img img-r))
+         (_ (rm-tpm tf))
+         (r1 (run-vmm work (list "--capstone" "--kernel" k-tst "--disk" img-r
+                                 "--tpm-file" tf "--tpm-seed" seed
+                                 "--cpus" "1" "--timeout" "45" "--script-text" (cat tag "\nx"))))
+         (o1 (at r1 1))
+         (r2 (run-vmm work (list "--capstone" "--kernel" k-rel "--disk" img-r
+                                 "--tpm-file" tf "--tpm-seed" seed
+                                 "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+         (o2 (at r2 1))
+         (r3 (run-vmm work (list "--capstone" "--kernel" k-rel "--disk" img-r
+                                 "--tpm-file" tf "--tpm-seed" seed
+                                 "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+         (o3 (at r3 1))
+         (ok (and (has-sub o1 (cat "CAPSTONE_V21_TEST PASS " pass-tag))
+                  (fx= (at r2 0) 0)
+                  (has-sub o2 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0")
+                  (fx= (at r3 0) 0)
+                  (has-sub o3 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=1"))))
+    (report ok name (if ok "" (cat o1 " | " o2 " | " o3)))))
+
+;; Run one live Ring-3 audit regression on a blank Region-3 disk packed with unified_test.elf.
+(def- run-live-r3-reg ((work str) (src-disk str) (tag str) (pass-tag str) (delay-ms str) (name str))
+  -> sym (!fs !fs-ro !io !exec)
+  (let* ((img-r (cat work "/cap_" name ".img"))
+         (tf (cat work "/tpm_" name ".state"))
+         (k-tst (cat work "/unified_test.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (make-blank-r3-disk src-disk img-r))
+         (_ (rm-tpm tf))
+         (base-args (list "--capstone" "--kernel" k-tst "--disk" img-r
+                          "--tpm-file" tf "--tpm-seed" seed "--cpus" "2" "--timeout" "45"
+                          "--script-text" (cat tag "\nx")))
+         (args (if (fx> (len delay-ms) 0) (append (list "--blk-delay-ms" delay-ms) base-args) base-args))
+         (r (run-vmm work args))
+         (o (at r 1))
+         (ok (and (fx= (at r 0) 0)
+                  (has-sub o "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0")
+                  (has-sub o (cat "CAPSTONE_V21_TEST PASS " pass-tag)))))
+    (report ok name (if ok "" o))))
+
+;; Run targeted live KVM audit regression tests (H1/L9, H2/H4/L1/L6, M1 live IRQ drain, M2 BLK_OP_INIT/inval + L2).
+(def- check-kvm-v21-audit-regressions ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((img (cat work "/cap.img"))
+         (k-tst (cat work "/unified_test.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (s-gen1 (run-gen1-crash-reg work "v21_reg_gen1" "genesis_crash_setup" "v21_reg_gen1_crash_recovery"))
+         (s-h1sb (run-gen1-crash-reg work "v21_reg_gen1_sb" "gen1_sb_crash_setup" "v21_reg_h1_gen1_sb_crash_recovery"))
+         (img-h2 (cat work "/cap_v21_reg_h2h4.img"))
+         (_ (make-blank-r3-disk img img-h2))
+         (tf-h2 (cat work "/tpm_reg_h2h4.state"))
+         (_ (rm-tpm tf-h2))
+         (r-h2 (run-vmm work (list "--capstone" "--kernel" k-tst "--disk" img-h2
+                                   "--tpm-file" tf-h2 "--tpm-seed" seed
+                                   "--cpus" "1" "--timeout" "45" "--script-text" "v21_reg_h2h4\nx")))
+         (o-h2 (at r-h2 1))
+         (s-h2 (report (has-sub o-h2 "CAPSTONE_V21_TEST PASS h2_h4_regressions")
+                       "v21_reg_h2_h4_unseal_and_case3" (if (has-sub o-h2 "CAPSTONE_V21_TEST PASS h2_h4_regressions") "" o-h2)))
+         (img-tst-plain (cat work "/cap_tst_plain.img"))
+         (pk-tst (sh/exec-timeout 60 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--pack-disk" img-tst-plain "--kernel" k-tst
+                         "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+                         "--files" (cat work "/cap_files.elf")
+                         "--svn" "1" "--variant" "normal")
+                   "")))
+    (if (not (fx= (at pk-tst 0) 0))
+      (list s-gen1 s-h1sb s-h2 (report nil "v21_reg_pack_tst_disk" (why pk-tst)))
+      (list s-gen1 s-h1sb s-h2
+            (run-live-r3-reg work img-tst-plain "v21_reg_m1m2" "m1_m2_files_blk_respawn" "10" "v21_reg_m1_m2_files_blk_respawn")
+            (run-live-r3-reg work img-tst-plain "v21_reg_m1_drain" "m1_live_irq_drain" "120" "v21_reg_m1_live_irq_drain")
+            (run-live-r3-reg work img-tst-plain "v21_reg_m2_blk" "m2_blk_init_inval_and_l2" "120" "v21_reg_m2_blk_init_inval_and_l2")))))
 
 ;; Return the first non-flag argument as WORKDIR, or the default temp directory.
 (def- find-work ((args (list str))) -> str
@@ -370,10 +653,7 @@
                           "examples/alien_os/unified_x64/build_unified.aln" work)
                     ""))
              (st0 (report (fx= (at b-r 0) 0) "build_unified_v21" (why b-r)))
-             (nm-r (sh/exec-timeout 30 nil
-                     (list "sh" "-c" (cat "nm " work "/unified.elf | grep -c ktpm_run_w1_test || true"))
-                     ""))
-             (st1 (report (equal (s/trim (at nm-r 1)) "0") "release_elf_zero_test_syms" (at nm-r 1)))
+             (st1 (check-release-zero-test-syms work))
              (pk-r (sh/exec-timeout 60 nil
                      (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                            "--pack-disk" (cat work "/cap.img")
@@ -393,10 +673,16 @@
              (sts-w23 (if has-kvm
                         (check-kvm-v21-w2-w3 work)
                         (progn (print "[SKIP] v21_kvm_w2_w3_suite: /dev/kvm not found") (list 'skip))))
+             (sts-e2e (if has-kvm
+                        (check-kvm-v21-r3-e2e work)
+                        (progn (print "[SKIP] v21_kvm_r3_e2e_suite: /dev/kvm not found") (list 'skip))))
+             (sts-reg (if has-kvm
+                        (check-kvm-v21-audit-regressions work)
+                        (progn (print "[SKIP] v21_kvm_audit_regressions: /dev/kvm not found") (list 'skip))))
              (st-req (if has-kvm
                        (check-require-tpm-downgrade work)
                        (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
-             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 (list st-req)))
+             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 sts-e2e sts-reg (list st-req)))
              (npass (tally all 'pass))
              (nfail (tally all 'fail))
              (nskip (tally all 'skip)))
