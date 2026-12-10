@@ -2675,8 +2675,8 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		),
 		("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
 		("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
-		"l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
-		"l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
+		"l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, ii, fx, mc, acc)),
+		"l.storex"(xaBeWasmEmitStorexOpt(ins, bi, ii, fx, mc, acc)),
 		"l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
 		"l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
 		"l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -4270,7 +4270,9 @@ func xaBeWasmEmitInsts(insts any, i any, n any, bi any, fx any, mc any, acc any)
 			r := xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, alWrap((i + 1))), fx, mc, acc)
 			return xaBeWasmEmitInsts(insts, alWrap((i + 2)), n, bi, fx, alTail(r), alHead(r))
 		} else {
-			r := xaBeWasmLowerInst(ins, bi, i, fx, mc, acc)
+			src := xaAirInstSrc(ins)
+			acc0 := func() any { if (numberp(src) && (!(xaBeWasmO(mc, "dbg") == nil))) { return alCons([]any{alSym("dbg"), src}, acc) }; return acc }()
+			r := xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0)
 			a1 := func() any { if (alTruthy(alGet(fx, "use-tlim8")) && alTruthy(xaBeWasmMayGrowP(ins, alGet(alTail(r), "nogc")))) { return xaObjWasmLocalSet(alGet(fx, "tlim8"), xaObjWasmGlobalGet(xaBeWasmGLim(8), alHead(r))) }; return alHead(r) }()
 			return xaBeWasmEmitInsts(insts, alWrap((i + 1)), n, bi, fx, alTail(r), a1)
 		}

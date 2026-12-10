@@ -3416,8 +3416,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     }()),
     ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc)),
     ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc)),
-    "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, fx, mc, acc)),
-    "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, fx, mc, acc)),
+    "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc)),
+    "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, ii, fx, mc, acc)),
     "l.store.wb"(xa_be_wasm_emit_store_wb(ins, fx, mc, acc)),
     "l.alloc"(xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc)),
     "l.alloc.fill"(xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc)),
@@ -5223,7 +5223,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         al_head(r)
       );
     } else {
-      const auto r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc);
+      const auto src = xa_air_inst_src(ins);
+      const auto acc0 = al_if((al_is_int(src) && (!(al_is_null(xa_be_wasm_o(mc, "dbg"))))), [&]() { return al_cons(al_list(al_sym("dbg"), src), acc); }, [&]() { return acc; });
+      const auto r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0);
       const auto a1 = [&]() -> AlVal {
         if (al_truthy(al_get(fx, "use-tlim8")) &&
           al_truthy(xa_be_wasm_may_grow_p(ins, al_get(al_tail(r), "nogc")))) {

@@ -2484,8 +2484,8 @@ export function xaBeWasmLowerInst(ins: unknown, bi: unknown, ii: unknown, fx: un
     ),
     ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
     ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
-    "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
-    "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
+    "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, ii, fx, mc, acc)),
+    "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, ii, fx, mc, acc)),
     "l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
     "l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
     "l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -3928,7 +3928,9 @@ export function xaBeWasmEmitInsts(insts: unknown, i: unknown, n: unknown, bi: un
       const r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), fx, mc, acc);
       return xaBeWasmEmitInsts(insts, al_wrap((i + 2n)), n, bi, fx, tail(r), head(r));
     } else {
-      const r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc);
+      const src = xaAirInstSrc(ins);
+      const acc0 = ((numberp(src) && (!(xaBeWasmO(mc, "dbg") === null))) ? cons([sym("dbg"), src], acc) : acc);
+      const r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0);
       const a1 = (
         (al_truthy((fx.get("use-tlim8") ?? null)) &&
           al_truthy(xaBeWasmMayGrowP(ins, (tail(r).get("nogc") ?? null))))

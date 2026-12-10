@@ -2538,7 +2538,7 @@ fun xaCompileAirObjOpts(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?
 
 // Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 // `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 fun xaObjPrepLmod(forms: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, allowStash: Any?): Any? {
     return xaObjPrepLmodFpc(
         forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode,
@@ -2627,13 +2627,15 @@ private fun xaObjLowerCmodPar(cmod: Any?, topFn: Any?): Any? {
 }
 
 // `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 fun xaObjPrepLmodFpc(forms: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, allowStash: Any?, fpContract: Any?): Any? {
     val mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
-    val cmod0 = xaXaoCmodFpContractMode(
+    val cmod0a = xaXaoCmodFpContractMode(
         xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
         fpContract
     )
+    val wdbg = if (xaTgtWasmP(td) != null && (nth(8L, td)) != null) (nth(8L, td))["dbg"] else null
+    val cmod0 = if (wdbg == null) cmod0a else xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1L, wdbg)))
     val ffi = xaCmodFfi(cmod0)
     val exts = if (pairp(ffi)) ffi.first else null
     val exps = if (pairp(ffi)) ffi.second else null
@@ -3277,10 +3279,12 @@ fun xaCompileAirObjCli(): Any? {
         }
     }
     val adbg = if ((xaTgtAppleP(td0) != null || xaTgtCoffP(td0) != null) && opts["debug-comp-dir"] != null) xaDwarfObjCliDbg(opts) else null
+    val wdbg = if (xaTgtWasmP(td0) != null && opts["debug-comp-dir"] != null) xaDwarfObjCliDbg(opts) else null
+    val wo1 = if (wdbg == null) wo else ((if (wo == null) emptyMap() else wo) + ("dbg" to wdbg))
     val td = run {
         when {
-            wo != null -> {
-                xaAppendFast(td0, listOf(wo))
+            wo1 != null -> {
+                xaAppendFast(td0, listOf(wo1))
             }
             adbg != null -> {
                 xaAppendFast(td0, listOf(adbg))
@@ -3323,7 +3327,7 @@ fun xaCompileAirObjCli(): Any? {
         opts["verify-ir"],
         opts["fp-contract"]
     )
-    if (xaTgtCoffP(td0) != null) {
+    if (xaTgtCoffP(td0) != null || xaTgtWasmP(td0) != null) {
         return 0L
     } else {
         return xaDwarfObjCliPost(opts, outObj)

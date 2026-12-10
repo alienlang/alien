@@ -1,0 +1,370 @@
+#!/usr/bin/env alien-run
+;;; Wasm32 8B/cell static-quote DAG, dynamic startup shadow slots, native `-g` DWARF v4 custom
+;;; sections, and structured-loop `i32` bounds-check tightening regression test.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p4_wasm_quotes_dwarf_test.aln
+
+;; Trim trailing CR/LF characters from stdout.
+(def- p4w-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p4w-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return stdout or raise an error with stderr.
+(def- p4w-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p4_wasm_quotes_dwarf_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
+(def- p4w-find-bin ((name str)) -> str !exec
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
+                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
+                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (p (sys-exec (list "sh" "-c" cmd) "")))
+    (p4w-trim (at p 1))))
+
+;; Build a comma/space-separated quoted integer sequence `i..n-1`.
+(def- p4w-iota-str ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (apply cat (reverse acc))
+    (p4w-iota-str (+ i 1) n (cons (if (= i 0) (str i) (cat " " (str i))) acc))))
+
+;; Build an `n`-deep nested quoted list `(((... 42 ...)))`.
+(def- p4w-deep-open ((n i64) (acc (list str))) -> str
+  (if (<= n 0) (apply cat acc) (p4w-deep-open (- n 1) (cons "(" acc))))
+
+;; Build `n` closing parens.
+(def- p4w-deep-close ((n i64) (acc (list str))) -> str
+  (if (<= n 0) (apply cat acc) (p4w-deep-close (- n 1) (cons ")" acc))))
+
+;; Generate source exercising 256-elem quoted vector and 200-deep nested quoted list.
+(def- p4w-big-quotes-src () -> str
+  (cat "(def- sum-vec ((v any) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc (sum-vec v (+ i 1) n (+ acc (at v i)))))\n"
+       "(def- depth-car ((x any) (d i64)) -> i64\n"
+       "  (if (pairp x) (depth-car (car x) (+ d 1)) (+ (* d 1000) x)))\n"
+       "(def main () !io\n"
+       "  (let* ((v '#(" (p4w-iota-str 0 256 nil) "))\n"
+       "         (dl '" (p4w-deep-open 200 nil) "42" (p4w-deep-close 200 nil) "))\n"
+       "    (print (list (len v) (sum-vec v 0 (len v) 0) (depth-car dl 0)))))\n"))
+
+;; Generate source with a 20,000-element quoted vector (O(1) shadow slots under --wasm-compact).
+(def- p4w-huge-vec-src () -> str
+  (cat "(def- sum-v ((v any) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc (sum-v v (+ i 1) n (+ acc (at v i)))))\n"
+       "(def main () !io\n"
+       "  (let ((v '#(" (p4w-iota-str 0 20000 nil) ")))\n"
+       "    (print (list (len v) (sum-v v 0 (len v) 0)))))\n"))
+
+;; Generate multi-function source for Wasm32 `-g` DWARF verification.
+(def- p4w-dwarf-src () -> str
+  (cat ";; Recursive helper so neither -O1 nor -O2 inlines it away.\n"
+       "(def step-val ((x i64)) -> i64\n"
+       "  (if (fx<= x 1)\n"
+       "    1\n"
+       "    (fx+ x (step-val (fx- x 2)))))\n"
+       "\n"
+       ";; Recursive accumulator calling step-val.\n"
+       "(def sum-down ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0)\n"
+       "    acc\n"
+       "    (sum-down (fx- n 1) (fx+ acc (step-val n)))))\n"
+       "\n"
+       ";; Entrypoint printing the computed sum.\n"
+       "(def main () !io\n"
+       "  (let ((r (sum-down 10 0)))\n"
+       "    (print r)))\n"))
+
+;; Generate source exercising structured-loop RMW `l.loadx`->`l.storex`, check-skipping, and mixed-width OOB trap.
+(def- p4w-loop-src () -> str
+  (cat "(def- fill-v ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) v (fill-v (f64-vec-set v i (f64 (+ i 1))) (fx+ i 1) n)))\n"
+       "(def- rmw-v ((v !f64-vec) (i i64) (j i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let ((x (f64-vec-ref v i)))\n"
+       "      (rmw-v (f64-vec-set v i (f64+ (f64* x 2.0) 1.0)) (fx+ i 1) (fx+ j 1) n))))\n"
+       "(def- rmw-two ((v !f64-vec) (i i64) (j i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let ((x (f64-vec-ref v i)))\n"
+       "      (rmw-two (f64-vec-set v j (f64+ (f64* x 2.0) 1.0)) (fx+ i 1) (fx+ j 1) n))))\n"
+       "(def- run-rmw ((n i64)) -> f64\n"
+       "  (f64-vec-sum (rmw-v (fill-v (f64-vec-make n 0.0) 0 n) 0 0 n)))\n"
+       "(def- run-rmw2 ((n i64)) -> f64\n"
+       "  (f64-vec-sum (rmw-two (fill-v (f64-vec-make n 0.0) 0 n) 0 0 n)))\n"
+       "(def- oob-read ((idx i64)) -> f64\n"
+       "  (f64-vec-ref (f64-vec-make 4 1.5) idx))\n"
+       "(def- mixed-w-oob ((off i64)) -> i64\n"
+       "  (let* ((u (u8-vec-make 5 7))\n"
+       "         (b (u8-vec-ref u off))\n"
+       "         (u2 (u8-vec-set-u32 u off (fx+ b 100))))\n"
+       "    (u8-vec-u32-at u2 0)))\n"
+       "(export-c \"run_rmw\" run-rmw ((n i64)) -> f64)\n"
+       "(export-c \"run_rmw2\" run-rmw2 ((n i64)) -> f64)\n"
+       "(export-c \"oob_read\" oob-read ((idx i64)) -> f64)\n"
+       "(export-c \"mixed_w_oob\" mixed-w-oob ((off i64)) -> i64)\n"))
+
+;; JS Wasm instruction-boundary decoder verifying 100% of `.debug_line` PCs land on exact Wasm opcode boundaries.
+(def- p4w-js-dwarf-checker () -> str
+  (cat "const fs = require('fs');\n"
+       "function uleb(b, i) {\n"
+       "  let v = 0, sh = 0;\n"
+       "  while (true) { const c = b[i++]; v += (c & 127) * (2 ** sh); if ((c & 128) === 0) return [v, i]; sh += 7; }\n"
+       "}\n"
+       "function sleb(b, i) { while ((b[i++] & 128) !== 0) {} return i; }\n"
+       "function skipImm(op, b, i) {\n"
+       "  if (op <= 1 || op === 5 || op === 11 || op === 15 || op === 25 || op === 26 || op === 27 || op === 209) return i;\n"
+       "  if ((op >= 2 && op <= 4) || op === 6) return sleb(b, i);\n"
+       "  if ((op >= 7 && op <= 9) || op === 12 || op === 13 || op === 16 || op === 18 || (op >= 32 && op <= 38) || op === 210) return uleb(b, i)[1];\n"
+       "  if (op === 14) { let [n, j] = uleb(b, i); for (let k = 0; k <= n; k++) j = uleb(b, j)[1]; return j; }\n"
+       "  if (op === 17 || op === 19 || (op >= 40 && op <= 62)) { i = uleb(b, i)[1]; return uleb(b, i)[1]; }\n"
+       "  if (op === 63 || op === 64 || op === 208) return i + 1;\n"
+       "  if (op === 65 || op === 66) return sleb(b, i);\n"
+       "  if (op === 67) return i + 4;\n"
+       "  if (op === 68) return i + 8;\n"
+       "  if (op >= 69 && op <= 196) return i;\n"
+       "  if (op === 252) {\n"
+       "    let [sub, j] = uleb(b, i);\n"
+       "    if (sub <= 7) return j;\n"
+       "    if (sub === 8) return uleb(b, j)[1] + 1;\n"
+       "    if (sub === 9) return uleb(b, j)[1];\n"
+       "    if (sub === 10) return j + 2;\n"
+       "    if (sub === 11) return j + 1;\n"
+       "  }\n"
+       "  if (op === 253) {\n"
+       "    let [sub, j] = uleb(b, i);\n"
+       "    if (sub <= 11 || sub === 92 || sub === 93) { j = uleb(b, j)[1]; return uleb(b, j)[1]; }\n"
+       "    if (sub === 12 || sub === 13) return j + 16;\n"
+       "    if (sub >= 21 && sub <= 34) return j + 1;\n"
+       "    if (sub >= 84 && sub <= 91) { j = uleb(b, j)[1]; j = uleb(b, j)[1]; return j + 1; }\n"
+       "    return j;\n"
+       "  }\n"
+       "  throw new Error('unknown wasm opcode 0x' + op.toString(16) + ' at ' + i);\n"
+       "}\n"
+       "function codeBoundaries(wasmPath) {\n"
+       "  const b = fs.readFileSync(wasmPath);\n"
+       "  let i = 8, code = null;\n"
+       "  while (i < b.length) {\n"
+       "    const id = b[i++];\n"
+       "    let sz; [sz, i] = uleb(b, i);\n"
+       "    if (id === 10) { code = b.subarray(i, i + sz); break; }\n"
+       "    i += sz;\n"
+       "  }\n"
+       "  if (!code) throw new Error('missing Code section in ' + wasmPath);\n"
+       "  const bounds = new Set(), ends = new Set();\n"
+       "  let [nf, p] = uleb(code, 0);\n"
+       "  for (let f = 0; f < nf; f++) {\n"
+       "    let bsz; [bsz, p] = uleb(code, p);\n"
+       "    const bend = p + bsz;\n"
+       "    let nloc; [nloc, p] = uleb(code, p);\n"
+       "    for (let l = 0; l < nloc; l++) { p = uleb(code, p)[1] + 1; }\n"
+       "    while (p < bend) { bounds.add(p); const op = code[p++]; p = skipImm(op, code, p); }\n"
+       "    if (p !== bend) throw new Error('body decode overrun in ' + wasmPath);\n"
+       "    ends.add(bend);\n"
+       "  }\n"
+       "  return { bounds, ends, code };\n"
+       "}\n"
+       "const [wasmPath, dumpPath] = process.argv.slice(2);\n"
+       "const { bounds, ends } = codeBoundaries(wasmPath);\n"
+       "const txt = fs.readFileSync(dumpPath, 'utf8');\n"
+       "let checked = 0;\n"
+       "for (const ln of txt.split('\\n')) {\n"
+       "  const m = ln.match(/^0x([0-9a-fA-F]+)\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+(.*)$/);\n"
+       "  if (!m) continue;\n"
+       "  const pc = parseInt(m[1], 16);\n"
+       "  const isEnd = m[2].includes('end_sequence');\n"
+       "  if (isEnd) { if (!ends.has(pc)) throw new Error('end_sequence 0x' + pc.toString(16) + ' not at body end'); }\n"
+       "  else { if (!bounds.has(pc)) throw new Error('line PC 0x' + pc.toString(16) + ' mid-instruction in ' + wasmPath); }\n"
+       "  checked++;\n"
+       "}\n"
+       "if (checked < 6) throw new Error('too few line rows checked (' + checked + ') in ' + wasmPath);\n"
+       "console.log('BOUNDS_OK ' + checked);\n"))
+
+;; Node/Bun verification runner script for static quotes, DWARF binaries, huge compact vectors, and loop RMW/OOB traps.
+(def- p4w-js-runner () -> str
+  (cat "const fs = require('fs');\n"
+       "const [dir] = process.argv.slice(2);\n"
+       "function getSec(p, wantId) {\n"
+       "  const b = fs.readFileSync(p);\n"
+       "  let i = 8;\n"
+       "  while (i < b.length) {\n"
+       "    const id = b[i++];\n"
+       "    let sz = 0, sh = 0;\n"
+       "    while (true) { const c = b[i++]; sz |= (c & 127) << sh; if ((c & 128) === 0) break; sh += 7; }\n"
+       "    if (id === wantId) return b.subarray(i, i + sz);\n"
+       "    i += sz;\n"
+       "  }\n"
+       "  return null;\n"
+       "}\n"
+       "async function runWeb(p, stress) {\n"
+       "  const mod = await WebAssembly.compile(fs.readFileSync(p));\n"
+       "  const inst = await WebAssembly.instantiate(mod, {});\n"
+       "  if (stress && inst.exports.alien_wasm_gc_stress) inst.exports.alien_wasm_gc_stress(1);\n"
+       "  inst.exports.main();\n"
+       "  const mem = new Uint8Array(inst.exports.memory.buffer);\n"
+       "  return Buffer.from(mem.subarray(inst.exports.alien_out_ptr(), inst.exports.alien_out_ptr() + inst.exports.alien_out_len())).toString().trim();\n"
+       "}\n"
+       "(async () => {\n"
+       "  const wantR16 = '(t 880 440 30 1320 t t t t 8128 8001 14 182 2415)';\n"
+       "  for (const [f, st] of [['opus_r16.wasm', false], ['opus_r16_gc64k.wasm', false], ['opus_r16_gc64k.wasm', true], ['opus_r16_compact.wasm', false]]) {\n"
+       "    const got = await runWeb(dir + '/' + f, st);\n"
+       "    if (got !== wantR16) throw new Error(f + ' mismatch: ' + got);\n"
+       "  }\n"
+       "  const wantBig = '(256 32640 200042)';\n"
+       "  for (const [f, st] of [['bigq.wasm', false], ['bigq_gc64k.wasm', false], ['bigq_gc64k.wasm', true]]) {\n"
+       "    const got = await runWeb(dir + '/' + f, st);\n"
+       "    if (got !== wantBig) throw new Error(f + ' mismatch: ' + got);\n"
+       "  }\n"
+       "  const hugeGot = await runWeb(dir + '/huge_vec_compact.wasm', false);\n"
+       "  if (hugeGot !== '(20000 199990000)') throw new Error('huge_vec_compact mismatch: ' + hugeGot);\n"
+       "  for (const [a, b] of [['dwarf_g.wasm', 'dwarf_nog.wasm'], ['dwarf_o2_g.wasm', 'dwarf_o2_nog.wasm'], ['dwarf_compact_g.wasm', 'dwarf_compact_nog.wasm']]) {\n"
+       "    const c1 = getSec(dir + '/' + a, 10), c2 = getSec(dir + '/' + b, 10);\n"
+       "    if (!c1 || !c2 || Buffer.compare(c1, c2) !== 0) throw new Error('DWARF -g altered Code section bytes: ' + a);\n"
+       "  }\n"
+       "  const d1 = await runWeb(dir + '/dwarf_g.wasm', false);\n"
+       "  const d2 = await runWeb(dir + '/dwarf_nog.wasm', false);\n"
+       "  if (d1 !== '130' || d2 !== '130') throw new Error('dwarf run mismatch: ' + d1 + ' / ' + d2);\n"
+       "  const lmod = await WebAssembly.compile(fs.readFileSync(dir + '/loop_rmw.wasm'));\n"
+       "  const linst = await WebAssembly.instantiate(lmod, {});\n"
+       "  const s = linst.exports.run_rmw(100n);\n"
+       "  if (s !== 10200) throw new Error('run_rmw(100) expected 10200, got ' + s);\n"
+       "  const s_two = linst.exports.run_rmw2(100n);\n"
+       "  if (s_two !== 10200) throw new Error('run_rmw2(100) expected 10200, got ' + s_two);\n"
+       "  linst.exports.oob_read(99n);\n"
+       "  if ((linst.exports.alien_last_error() >>> 0) === 0) throw new Error('oob_read(99) did not record alien_last_error');\n"
+       "  const okMix = linst.exports.mixed_w_oob(0n);\n"
+       "  if (okMix !== 107n) throw new Error('mixed_w_oob(0) expected 107, got ' + okMix);\n"
+       "  linst.exports.mixed_w_oob(4n);\n"
+       "  if ((linst.exports.alien_last_error() >>> 0) === 0) throw new Error('mixed_w_oob(4) wider store failed to trap OOB');\n"
+       "  const s2 = linst.exports.run_rmw(10n);\n"
+       "  if (s2 !== 120) throw new Error('post-trap run_rmw(10) expected 120, got ' + s2);\n"
+       "  console.log('JS_OK');\n"
+       "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Verify byte length of `path` is at most `cap`.
+(def- p4w-check-cap ((label str) (path str) (cap i64)) -> i64 !fs-ro
+  (let ((n (len (read-file path))))
+    (if (> n cap)
+      (error (cat "p4_wasm_quotes_dwarf_test: " label " size " (str n) " exceeds cap " (str cap)))
+      n)))
+
+;; Verify `needle` appears in `haystack`.
+(def- p4w-must-contain ((label str) (haystack str) (needle str)) -> i64
+  (if (>= (string-find haystack needle 0) 0)
+    0
+    (error (cat "p4_wasm_quotes_dwarf_test: " label " missing '" needle "'"))))
+
+;; Count non-overlapping occurrences of `needle` in `haystack`.
+(def- p4w-count-occ ((haystack str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find haystack needle pos)))
+    (if (< i 0) acc (p4w-count-occ haystack needle (+ i (len needle)) (+ acc 1)))))
+
+;; Verify `needle` does NOT appear in `haystack`.
+(def- p4w-must-not-contain ((label str) (haystack str) (needle str)) -> i64
+  (if (< (string-find haystack needle 0) 0)
+    0
+    (error (cat "p4_wasm_quotes_dwarf_test: " label " unexpectedly contains '" needle "'"))))
+
+;; Verify DWARF `--verify`, exact user-only subprograms (M2), and 100% instruction-boundary `.debug_line` PCs (M1).
+(def- p4w-verify-dwarf ((dir str) (node-bin str) (dwarfdump str) (chk-js str)) -> i64 (!io !fs !exec)
+  (let* ((v1 (p4w-exec-ok "dwarfdump verify web" (list dwarfdump "--verify" (cat dir "/dwarf_g.wasm"))))
+         (v2 (p4w-exec-ok "dwarfdump verify o2" (list dwarfdump "--verify" (cat dir "/dwarf_o2_g.wasm"))))
+         (v3 (p4w-exec-ok "dwarfdump verify compact" (list dwarfdump "--verify" (cat dir "/dwarf_compact_g.wasm"))))
+         (di (p4w-exec-ok "dwarfdump debug-info" (list dwarfdump "--debug-info" (cat dir "/dwarf_g.wasm"))))
+         (dl1 (p4w-exec-ok "dwarfdump debug-line web" (list dwarfdump "--debug-line" (cat dir "/dwarf_g.wasm"))))
+         (dl2 (p4w-exec-ok "dwarfdump debug-line o2" (list dwarfdump "--debug-line" (cat dir "/dwarf_o2_g.wasm"))))
+         (dl3 (p4w-exec-ok "dwarfdump debug-line compact" (list dwarfdump "--debug-line" (cat dir "/dwarf_compact_g.wasm")))))
+    (p4w-must-contain "verify web" v1 "No errors.")
+    (p4w-must-contain "verify o2" v2 "No errors.")
+    (p4w-must-contain "verify compact" v3 "No errors.")
+    ;; M2: strictly user functions only (3 subprograms: step-val, sum-down, main; 0 runtime/stub/wrapper duplicates)
+    (let ((nsub (p4w-count-occ di "DW_TAG_subprogram" 0 0)))
+      (if (= nsub 3) 0 (error (cat "p4_wasm_quotes_dwarf_test: expected 3 user subprograms, got " (str nsub)))))
+    (p4w-must-contain "debug-info step-val" di "\"step-val\"")
+    (p4w-must-contain "debug-info sum-down" di "\"sum-down\"")
+    (p4w-must-contain "debug-info main" di "\"main\"")
+    (p4w-must-not-contain "debug-info no rt_" di "\"rt_")
+    (p4w-must-not-contain "debug-info no __wasm_" di "\"__wasm_")
+    (p4w-must-contain "debug-line file" dl1 "dwarf.aln")
+    ;; M1: 100% exact instruction-boundary check across default, -O2, and --wasm-compact
+    (write-file (cat dir "/dl1.txt") dl1)
+    (write-file (cat dir "/dl2.txt") dl2)
+    (write-file (cat dir "/dl3.txt") dl3)
+    (p4w-must-contain "bounds web" (p4w-exec-ok "bounds web" (list node-bin chk-js (cat dir "/dwarf_g.wasm") (cat dir "/dl1.txt"))) "BOUNDS_OK")
+    (p4w-must-contain "bounds o2" (p4w-exec-ok "bounds o2" (list node-bin chk-js (cat dir "/dwarf_o2_g.wasm") (cat dir "/dl2.txt"))) "BOUNDS_OK")
+    (p4w-must-contain "bounds compact" (p4w-exec-ok "bounds compact" (list node-bin chk-js (cat dir "/dwarf_compact_g.wasm") (cat dir "/dl3.txt"))) "BOUNDS_OK")
+    0))
+
+;; Compile fixtures and verify sizes, DWARF, huge compact quoted vector, and runtime execution on Node and Bun.
+(def- p4w-run ((dir str) (node-bin str) (bun-bin str) (dwarfdump str)) -> i64 (!io !fs !exec)
+  (let* ((r16-src (read-file "tests/regress/opus_r16_static_quote_split_parts.aln"))
+         (r16-idx (string-find r16-src "(def main ()" 0))
+         (r16-wrap (cat (sub r16-src 0 r16-idx) "(def r16q-run ()"
+                        (sub r16-src (+ r16-idx 12) (len r16-src))
+                        "\n(def main () !io (print (r16q-run)))\n"))
+         (r16-aln (cat dir "/opus_r16.aln"))
+         (hello-aln (cat dir "/hello.aln"))
+         (bigq-aln (cat dir "/bigq.aln"))
+         (huge-aln (cat dir "/huge_vec.aln"))
+         (dw-aln (cat dir "/dwarf.aln"))
+         (loop-aln (cat dir "/loop_rmw.aln"))
+         (js-path (cat dir "/run.js"))
+         (chk-js (cat dir "/chk_bounds.js")))
+    (write-file r16-aln r16-wrap)
+    (write-file hello-aln "(def main () 42)\n")
+    (write-file bigq-aln (p4w-big-quotes-src))
+    (write-file huge-aln (p4w-huge-vec-src))
+    (write-file dw-aln (p4w-dwarf-src))
+    (write-file loop-aln (p4w-loop-src))
+    (write-file js-path (p4w-js-runner))
+    (write-file chk-js (p4w-js-dwarf-checker))
+    ;; 1. Static-quote DAG & size gates
+    (p4w-exec-ok "compile opus_r16" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--out-obj" (cat dir "/opus_r16.wasm")))
+    (p4w-exec-ok "compile opus_r16 gc64k" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--gc-size" "65536" "--out-obj" (cat dir "/opus_r16_gc64k.wasm")))
+    (p4w-exec-ok "compile opus_r16 compact" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "--out-obj" (cat dir "/opus_r16_compact.wasm")))
+    (p4w-exec-ok "compile hello" (list "./build/alien" "--file" hello-aln "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--out-obj" (cat dir "/hello.wasm")))
+    (p4w-check-cap "opus_r16 full" (cat dir "/opus_r16.wasm") 120000)
+    (p4w-check-cap "opus_r16 compact" (cat dir "/opus_r16_compact.wasm") 105000)
+    (p4w-check-cap "hello.wasm" (cat dir "/hello.wasm") 3600)
+    ;; 2. O(1)-slot quoted vectors (256-elem + 20,000-elem under --wasm-compact!) and 200-deep list
+    (p4w-exec-ok "compile bigq" (list "./build/alien" "--file" bigq-aln "--target" "wasm32-web" "--out-obj" (cat dir "/bigq.wasm")))
+    (p4w-exec-ok "compile bigq gc64k" (list "./build/alien" "--file" bigq-aln "--target" "wasm32-web" "--gc-size" "65536" "--out-obj" (cat dir "/bigq_gc64k.wasm")))
+    (p4w-exec-ok "compile bigq wasi" (list "./build/alien" "--file" bigq-aln "--target" "wasm32-wasi" "--out-obj" (cat dir "/bigq_wasi.wasm")))
+    (p4w-exec-ok "compile huge_vec compact" (list "./build/alien" "--file" huge-aln "--target" "wasm32-web" "--wasm-compact" "--out-obj" (cat dir "/huge_vec_compact.wasm")))
+    ;; 3. Native Wasm32 -g DWARF custom sections (default, -O2, --wasm-compact)
+    (p4w-exec-ok "compile dwarf -g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-web" "-g" "--out-obj" (cat dir "/dwarf_g.wasm")))
+    (p4w-exec-ok "compile dwarf no-g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-web" "--out-obj" (cat dir "/dwarf_nog.wasm")))
+    (p4w-exec-ok "compile dwarf -O2 -g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-web" "-O2" "-g" "--out-obj" (cat dir "/dwarf_o2_g.wasm")))
+    (p4w-exec-ok "compile dwarf -O2 no-g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-web" "-O2" "--out-obj" (cat dir "/dwarf_o2_nog.wasm")))
+    (p4w-exec-ok "compile dwarf compact -g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-wasi" "-g" "--wasm-compact" "--out-obj" (cat dir "/dwarf_compact_g.wasm")))
+    (p4w-exec-ok "compile dwarf compact no-g" (list "./build/alien" "--file" dw-aln "--target" "wasm32-wasi" "--wasm-compact" "--out-obj" (cat dir "/dwarf_compact_nog.wasm")))
+    ;; 4. Structured-loop i32 RMW, indexed check skipping, mixed-width guard, & shadow-cap selftest
+    (p4w-must-contain "p4 selftest" (p4w-exec-ok "p4 selftest" (list "./build/alien-compiler" "--call" "xa-be-wasm-p4-selftest-cli")) "[PASS]")
+    (p4w-exec-ok "compile loop_rmw" (list "./build/alien" "--file" loop-aln "--target" "wasm32-web" "--lib" "-O2" "--out-obj" (cat dir "/loop_rmw.wasm")))
+    ;; 5. llvm-dwarfdump verification (M1 + M2)
+    (if (= (len dwarfdump) 0)
+      (print "[SKIP] p4_wasm_quotes_dwarf_test: llvm-dwarfdump not found")
+      (p4w-verify-dwarf dir node-bin dwarfdump chk-js))
+    ;; 6. Node and Bun execution
+    (p4w-must-contain "node run" (p4w-exec-ok "node" (list node-bin js-path dir)) "JS_OK")
+    (if (= (len bun-bin) 0)
+      (print "[SKIP] p4_wasm_quotes_dwarf_test: bun not found")
+      (p4w-must-contain "bun run" (p4w-exec-ok "bun" (list bun-bin js-path dir)) "JS_OK"))
+    0))
+
+;; CLI entrypoint.
+(def xa-cli-main () (!io !fs !exec)
+  (let ((node-bin (p4w-find-bin "node"))
+        (bun-bin (p4w-find-bin "bun"))
+        (dwarfdump (p4w-find-bin "llvm-dwarfdump")))
+    (if (= (len node-bin) 0)
+      (progn (print "[SKIP] p4_wasm_quotes_dwarf_test: node not found") 0)
+      (let ((dir (p4w-trim (p4w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/p4_wasm_qd.XXXXXX")))))
+        (p4w-run dir node-bin bun-bin dwarfdump)
+        (sys-exec (list "rm" "-rf" dir) "")
+        (print "p4_wasm_quotes_dwarf_test: ALL PASS")
+        0))))

@@ -2858,6 +2858,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             120L
         ),
         xrtCmdJob(
+            "p4-wasm-quotes-dwarf",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p4_wasm_quotes_dwarf_test.aln", null),
+            env,
+            wd,
+            120L
+        ),
+        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null),

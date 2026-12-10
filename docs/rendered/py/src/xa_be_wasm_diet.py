@@ -5696,7 +5696,13 @@ def xa_be_wasm_root_ops(ops, dm, const_p, acc):
                             "rt_b_cons",
                             cons(
                                 "rt_b_vec",
-                                cons("rt_b_map_from_pairs", cons("rt_init_syms_wasm", cons("rt_intern_buf_ptr", acc)))
+                                cons(
+                                    "rt_w2p_alloc_vec_nil",
+                                    cons(
+                                        "rt_rem_slot",
+                                        cons("rt_b_map_from_pairs", cons("rt_init_syms_wasm", cons("rt_intern_buf_ptr", acc)))
+                                    )
+                                )
                             )
                         ) if (al_equal(kd, "pair") or al_equal(kd, "vec") or al_equal(kd, "map")) else acc)))
                 )(("" if (e is None) else nth(0, e)))

@@ -1536,7 +1536,7 @@
 
 ;; Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 ;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-(def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
+(def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !fs-ro !try !jit)
   (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash nil))
 
 ;; Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
@@ -1584,11 +1584,13 @@
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
 
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !try !jit)
+(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
   (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
-         (cmod0 (xa-xao-cmod-fp-contract-mode
-                  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)
-                  fp-contract))
+         (cmod0a (xa-xao-cmod-fp-contract-mode
+                   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)
+                   fp-contract))
+         (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
+         (cmod0 (if (null wdbg) cmod0a (xa-cmod-upd cmod0a :dbg (xa-dws-ctx (nth 1 wdbg)))))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -1922,9 +1924,11 @@
                     (if (fx> mn mx)
                       (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
                   t))
-         ;; Descriptor slot 8 carries the --wasm-* map (wasm32) or `-g` source description (Apple Mach-O / Win64 COFF); unset keeps 8 slots.
+         ;; Descriptor slot 8 carries the --wasm-* map (wasm32, with optional "dbg") or `-g` source description (Apple Mach-O / Win64 COFF); unset keeps 8 slots.
          (adbg (if (and (or (xa-tgt-apple-p td0) (xa-tgt-coff-p td0)) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
-         (td (cond ((not (null wo)) (xa-append-fast td0 (list wo)))
+         (wdbg (if (and (xa-tgt-wasm-p td0) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
+         (wo1 (if (null wdbg) wo (put (if (null wo) (map) wo) "dbg" wdbg)))
+         (td (cond ((not (null wo1)) (xa-append-fast td0 (list wo1)))
                    ((not (null adbg)) (xa-append-fast td0 (list adbg)))
                    (t td0)))
          (lib-p (not (null (get opts "lib"))))
@@ -1943,7 +1947,7 @@
          (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
     (xa-compile-air-obj-opts-ir-fpc (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
       caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") (get opts "fp-contract"))
-    (if (xa-tgt-coff-p td0) 0 (xa-dwarf-obj-cli-post opts out-obj))))
+    (if (or (xa-tgt-coff-p td0) (xa-tgt-wasm-p td0)) 0 (xa-dwarf-obj-cli-post opts out-obj))))
 
 ;;; ============================================================================
 ;;; Defmacro Scratch-Sandbox Demand Shake

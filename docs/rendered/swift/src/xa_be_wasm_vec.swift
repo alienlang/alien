@@ -205,7 +205,7 @@ func xaBeWasmSdotFixtureBytes(_ src: Any?) -> Any? {
 }
 
 /// Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 private func xaBeWasmFpxFixtureBytes(_ src: Any?) -> Any? {
     let parsed = xaAirParseStr(src)
     let raw = (xaAirErrP(parsed) != nil ? fatalError(parsed.1) : parsed.1)
@@ -674,24 +674,32 @@ private func xaBeWasmEmitPackedBlob(_ ents: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
-private func xaBeWasmBuildD7(_ mod: Any?, _ lbigs: Any?, _ lquos: Any?, _ lsyms: Any?) -> Any? {
-    let d0 = ({
+/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
+private func xaBeWasmBuildD7(_ mod: Any?, _ lbigs: Any?, _ lquos: Any?, _ lsyms: Any?, _ qbss: Any?, _ qdata: Any?) -> Any? {
+    let d0a = ({
         let __th_1 = xaAsm(nil, label("xa_user_globals_start"), label("xa_const_globals_start"))
         let __th_2 = xaAsmLbl("xa_wasm_big_slots_start", __th_1)
         let __th_3 = xaBeWasmEmitZeroSlots(lbigs, "xbig_", mod, __th_2)
         let __th_4 = xaBeWasmEmitZeroSlots(lquos, "xq_", mod, __th_3)
         let __th_5 = xaAsmLbl("xa_wasm_sym_slots_start", __th_4)
-        let __th_6 = xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
-        let __th_7 = xaAsmLbl("xa_const_globals_end", __th_6)
-        let __th_8 = xaAsmLbl("xa_mut_globals_start", __th_7)
-        let __th_9 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_8)
-        let __th_10 = xaAsmLbl("xa_mut_globals_end", __th_9)
-        return xaAsmLbl("xa_user_globals_end", __th_10)
+        return xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
+    }())
+    let d0b = (qbss == nil ? d0a : xaAppendFast(qbss, d0a))
+    let d0 = ({
+        let __th_1 = d0b
+        let __th_2 = xaAsmLbl("xa_const_globals_end", __th_1)
+        let __th_3 = xaAsmLbl("xa_mut_globals_start", __th_2)
+        let __th_4 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_3)
+        let __th_5 = xaAsmLbl("xa_mut_globals_end", __th_4)
+        return xaAsmLbl("xa_user_globals_end", __th_5)
     }())
     let d1 = (lsyms == nil ? d0 : ([50], xaBeWasmEmitPackedBlob(lsyms, xaAsm(d0, label("xa_wasm_sym_blob")))))
     let d2 = (lbigs == nil ? d1 : ([50], xaBeWasmEmitPackedBlob(lbigs, xaAsm(d1, label("xa_wasm_big_blob")))))
-    return d2
+    if qdata == nil {
+        return d2
+    } else {
+        return xaAppendFast(qdata, d2)
+    }
 }
 
 /// Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
@@ -724,7 +732,14 @@ func xaBeWasmLayoutDataShaken(_ preRecs: Any?, _ nimp: Any?, _ exportFidxs: Any?
     let sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, [:], [:], [:])
     let rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), nil, nil, nil, nil, nil)
     let owndata = xaBeWasmOwnData()
-    let d7 = xaBeWasmBuildD7(mod, mc3["live-bigs"], mc3["live-quos"], mc3["live-syms"])
+    let d7 = xaBeWasmBuildD7(
+        mod,
+        mc3["live-bigs"],
+        mc3["live-quos"],
+        mc3["live-syms"],
+        mc3["qs-bss"],
+        mc3["qs-data"]
+    )
     let rawBlks = xaBeWasmSplitDataBlocks(
         xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))),
         nil,
@@ -1521,9 +1536,18 @@ func xaBeWasmGenInitProgramDiet(_ topFn: Any?, _ recs: Any?, _ mc0: Any?) -> Any
             return xaBeWasmMput("has-init", nil, __th_4)
         }()))
     } else {
-        let needQ = pairp(lquos)
-        let fx = (needQ != nil ? xaBeWasmGenFx(0, 256) : nil)
-        let a0 = (needQ != nil ? xaBeWasmPro(fx, mc, nil) : nil)
+        let qsr = xaBeWasmQsBuild(lquos, mc)
+        let equos = nth(0, qsr)
+        let qbss = nth(1, qsr)
+        let qdata = nth(2, qsr)
+        let qnc = nth(3, qsr)
+        let qnr = nth(4, qsr)
+        let mc1 = nth(5, qsr)
+        let needQ = pairp(equos)
+        let nslots = (needQ != nil ? xaBeWasmQNeedSlots(equos) : 0)
+        let _chk = (needQ != nil ? xaBeWasmQCheckCap(nslots, mc1) : true)
+        let fx = (needQ != nil ? xaBeWasmGenFx(0, nslots) : nil)
+        let a0 = (needQ != nil ? xaBeWasmPro(fx, mc1, nil) : nil)
         let a1 = ({
             if nsyms == 0 {
                 return a0
@@ -1532,7 +1556,7 @@ func xaBeWasmGenInitProgramDiet(_ topFn: Any?, _ recs: Any?, _ mc0: Any?) -> Any
                 let __th_2 = xaBeWasmAddr64("xa_wasm_sym_slots_start", 0, __th_1)
                 let __th_3 = xaObjWasmI64Const(nsyms, __th_2)
                 let __th_4 = xaBeWasmAddr64("xa_wasm_sym_blob", 0, __th_3)
-                return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc), __th_4)
+                return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4)
             }
         }())
         let a2 = ({
@@ -1543,10 +1567,24 @@ func xaBeWasmGenInitProgramDiet(_ topFn: Any?, _ recs: Any?, _ mc0: Any?) -> Any
                 let __th_2 = xaBeWasmAddr64("xa_wasm_big_slots_start", 0, __th_1)
                 let __th_3 = xaObjWasmI64Const(nbigs, __th_2)
                 let __th_4 = xaBeWasmAddr64("xa_wasm_big_blob", 0, __th_3)
-                return xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc), __th_4)
+                return xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc1), __th_4)
             }
         }())
-        let r3 = (needQ != nil ? xaBeWasmInitQuotes(lquos, fx, mc, a2) : (a2, mc))
+        let a2q = ({
+            if qnc == 0 {
+                return a2
+            } else {
+                let __th_1 = a2
+                let __th_2 = xaBeWasmAddr32("xa_qs_cells", 0, __th_1)
+                let __th_3 = xaBeWasmAddr32("xqp_all", 0, __th_2)
+                let __th_4 = xaObjWasmI32Const(qnc, __th_3)
+                let __th_5 = xaBeWasmAddr32("xa_qs_src", 0, __th_4)
+                let __th_6 = xaBeWasmAddr32("xa_qs_roots", 0, __th_5)
+                let __th_7 = xaObjWasmI32Const(qnr, __th_6)
+                return xaObjWasmCall(xaBeWasmFidx("rt_wasm_qs_unpack", mc1), __th_7)
+            }
+        }())
+        let r3 = (needQ != nil ? xaBeWasmInitQuotes(equos, fx, mc1, a2q) : (a2q, mc1))
         let mc3 = r3.1
         let a4 = ({
             if hasTop != nil {
@@ -1567,7 +1605,9 @@ func xaBeWasmGenInitProgramDiet(_ topFn: Any?, _ recs: Any?, _ mc0: Any?) -> Any
             let __th_2 = xaBeWasmMput("live-syms", lsyms, __th_1)
             let __th_3 = xaBeWasmMput("live-bigs", lbigs, __th_2)
             let __th_4 = xaBeWasmMput("live-quos", lquos, __th_3)
-            return xaBeWasmMput("has-init", true, __th_4)
+            let __th_5 = xaBeWasmMput("qs-bss", qbss, __th_4)
+            let __th_6 = xaBeWasmMput("qs-data", qdata, __th_5)
+            return xaBeWasmMput("has-init", true, __th_6)
         }()))
     }
 }
@@ -2705,16 +2745,18 @@ private func xaBeWasmPeepRw(_ xs: Any?, _ np: Any?, _ gc: Any?, _ sc: Any?, _ tc
         let r1 = xaObjWasmPpUleb(xs.1, 0, 1)
         let idx = r1.0
         let rest = r1.1
+        let sk = xaObjWasmPpSkipDbg(rest, acc)
+        let rest2 = sk.0
         if (idx >= np &&
             sc[idx] == 1 &&
             gc[idx] == 1 &&
             tc[idx] == nil &&
-            pairp(rest) &&
-            !pairp(rest.0) &&
-            rest.0 == 32) {
-            let r2 = xaObjWasmPpUleb(rest.1, 0, 1)
+            pairp(rest2) &&
+            !pairp(rest2.0) &&
+            rest2.0 == 32) {
+            let r2 = xaObjWasmPpUleb(rest2.1, 0, 1)
             if r2.0 == idx {
-                return xaBeWasmPeepRw(r2.1, np, gc, sc, tc, acc)
+                return xaBeWasmPeepRw(r2.1, np, gc, sc, tc, sk.1)
             } else {
                 let cp = xaObjWasmPpCopyImm(33, xs.1, (33, acc))
                 return xaBeWasmPeepRw(cp.0, np, gc, sc, tc, cp.1)
@@ -2756,7 +2798,14 @@ func xaBeWasmDietStubSpecs() -> Any? {
         ["__wasm_memcpy", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
         ["__wasm_memset", ["i64", "i32", "i64"], nil, [126, 127, 126], nil],
         ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]]
+        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
+        [
+            "rt_wasm_qs_unpack",
+            ["i32", "i32", "i32", "i32", "i32", "i32"],
+            nil,
+            [127, 127, 127, 127, 127, 127],
+            nil
+        ]
     ]
 }
 
@@ -2801,6 +2850,7 @@ private func xaBeWasmProNatBody(_ ng: Any?, _ mc: Any?) -> Any? {
 func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
     return xaBeWasmStrCase(
         nm,
+        "rt_wasm_qs_unpack"(xaBeWasmQsUnpackBody()),
         "__wasm_pro_nat"(xaBeWasmProNatBody(nil, mc)),
         "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
         "__wasm_ld32"([nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk4", mc), mem(52, 2, 0))]),

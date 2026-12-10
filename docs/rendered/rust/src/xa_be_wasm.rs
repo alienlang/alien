@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 263 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 260 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3161,11 +3161,33 @@ pub fn xa_be_wasm_q_work(tasks: Val, fx: Val, mc: Val, acc: Val) -> Val {
                 xa_obj_wasm_call(xa_be_wasm_fidx("rt_b_vec", mc), __th_6)
             };
             xa_be_wasm_q_work(rest, fx, mc, xa_be_wasm_slot_put(d, call, fx, acc))
+        } else if al_eq(op, sym("vset")) {
+            let a1 = {
+                let __th_1 = acc;
+                let __th_2 = xa_be_wasm_slot_get(d, fx, __th_1);
+                let __th_3 = xa_obj_wasm_i64_const(al_wrap((11 + al_wrap((8 * qv)))), __th_2);
+                let __th_4 = xa_obj_wasm_op(124, __th_3);
+                let __th_5 = xa_be_wasm_slot_get(al_wrap((d + 1)), fx, __th_4);
+                xa_obj_wasm_call(xa_be_wasm_fidx("rt_rem_slot", mc), __th_5)
+            };
+            xa_be_wasm_q_work(rest, fx, mc, a1)
         } else if (d >= fx.get("N")) {
             panic!("{}", "unsupported on wasm32: quoted literal exceeds startup shadow slots");
         } else if (pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit"))) {
             let n = xa_list_len(tail(qv));
-            if (al_wrap((d + n)) >= fx.get("N")) {
+            if (n >= 32) {
+                if (al_wrap((d + 1)) >= fx.get("N")) {
+                    panic!("{}", "unsupported on wasm32: quoted vector exceeds startup shadow slots");
+                } else {
+                    let alloc = {
+                        let __th_1 = None;
+                        let __th_2 = xa_obj_wasm_i64_const(n, __th_1);
+                        xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+                    };
+                    let a1 = xa_be_wasm_slot_put(d, alloc, fx, acc);
+                    xa_be_wasm_q_work(xa_be_wasm_q_vec_fill(reverse(tail(qv)), d, al_wrap((n - 1)), rest), fx, mc, a1)
+                }
+            } else if (al_wrap((d + n)) >= fx.get("N")) {
                 panic!("{}", "unsupported on wasm32: quoted vector exceeds startup shadow slots");
             } else {
                 xa_be_wasm_q_work(xa_be_wasm_q_vector(reverse(tail(qv)), al_wrap((d + n)), cons(vec![sym("vec"), d, n], rest)), fx, mc, acc)
@@ -3187,46 +3209,6 @@ pub fn xa_be_wasm_qbuild(qv: Val, d: Val, fx: Val, mc: Val, acc: Val) -> Val {
     xa_be_wasm_q_work(vec![vec![sym("visit"), d, qv]], fx, mc, acc)
 }
 
-/// Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)).
-pub fn xa_be_wasm_init_syms(symord: Val, mc: Val, acc: Val) -> Val {
-    if symord.is_none() {
-        acc
-    } else {
-        let ent = head(symord);
-        let cm = mc.get("cmod");
-        let slbl = xa_obj_sym("xsym_", head(ent), cm);
-        let nlbl = xa_obj_sym("xsymn_", head(ent), cm);
-        xa_be_wasm_init_syms(tail(symord), mc, {
-            let __th_1 = acc;
-            let __th_2 = xa_be_wasm_addr32(slbl, 0, __th_1);
-            let __th_3 = xa_be_wasm_addr64(nlbl, 0, __th_2);
-            let __th_4 = xa_obj_wasm_i64_const(tail(ent).len(), __th_3);
-            let __th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_intern_buf", mc), __th_4);
-            xa_obj_wasm_mem(55, 3, 0, __th_5)
-        })
-    }
-}
-
-/// Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)).
-pub fn xa_be_wasm_init_bigs(bigord: Val, mc: Val, acc: Val) -> Val {
-    if bigord.is_none() {
-        acc
-    } else {
-        let ent = head(bigord);
-        let cm = mc.get("cmod");
-        let blbl = xa_obj_sym("xbig_", head(ent), cm);
-        let nlbl = xa_obj_sym("xbign_", head(ent), cm);
-        xa_be_wasm_init_bigs(tail(bigord), mc, {
-            let __th_1 = acc;
-            let __th_2 = xa_be_wasm_addr32(blbl, 0, __th_1);
-            let __th_3 = xa_be_wasm_addr64(nlbl, 0, __th_2);
-            let __th_4 = xa_obj_wasm_i64_const(tail(ent).len(), __th_3);
-            let __th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_cstr_to_num", mc), __th_4);
-            xa_obj_wasm_mem(55, 3, 0, __th_5)
-        })
-    }
-}
-
 /// Emit construction of every quoted aggregate into its xq_N slot.
 pub fn xa_be_wasm_init_quotes(quos: Val, fx: Val, mc: Val, acc: Val) -> Val {
     if quos.is_none() {
@@ -3243,37 +3225,6 @@ pub fn xa_be_wasm_init_quotes(quos: Val, fx: Val, mc: Val, acc: Val) -> Val {
         };
         xa_be_wasm_init_quotes(tail(quos), fx, tail(r), a1)
     }
-}
-
-/// Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc).
-pub fn xa_be_wasm_gen_init_program(top_fn: Val, mc0: Val) -> Val {
-    let mc = xa_be_wasm_q_intern_all(xa_cmod_xcmquos(mc0.get("cmod")), mc0);
-    let cm = mc.get("cmod");
-    let fx = xa_be_wasm_gen_fx(0, 256);
-    let a0 = xa_be_wasm_pro(fx, mc, None);
-    let a1 = xa_be_wasm_init_syms(reverse(xa_cmod_xcmsymord(cm)), mc, a0);
-    let a2 = xa_be_wasm_init_bigs(reverse(xa_cmod_xcmbigord(cm)), mc, a1);
-    let r3 = xa_be_wasm_init_quotes(reverse(xa_cmod_xcmquos(cm)), fx, mc, a2);
-    let mc3 = tail(r3);
-    let has_top = (
-        (!xa_cmod_xcmtops(mc3.get("cmod")).is_none()) &&
-        (!(xa_be_wasm_fn_info(top_fn, mc3)).is_none())
-    );
-    let a4 = if al_truthy(&(has_top)) {
-        {
-            let a = xa_obj_wasm_call(xa_be_wasm_fidx(top_fn, mc3), head(r3));
-            let info = xa_be_wasm_fn_info(top_fn, mc3);
-            if xa_be_wasm_info_rvt(info).is_none() {
-                a
-            } else {
-                xa_obj_wasm_drop(xa_be_wasm_call_legacy(info, a))
-            }
-        }
-    } else {
-        head(r3)
-    };
-    let a5 = xa_be_wasm_epi(fx, mc, a4);
-    cons(vec!["xa_init_program", None, None, xa_be_wasm_gen_locals(), a5], mc3)
 }
 
 /// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
@@ -4156,6 +4107,7 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
 
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
+// !caps: (!fs-ro !try)
 pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val) -> Val {
     let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
     let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
@@ -4316,10 +4268,19 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     let imp_mem = nth(2, mplan);
     let nthunk = mc6.get("nthunk");
     let tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None);
-    let shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, root_fidxs));
-    let remap = tail(shk);
+    let dbg = xa_be_wasm_o(mc6, "dbg");
+    let shk_roots = xa_append_fast(tslots, root_fidxs);
+    let shk = if dbg.is_none() {
+        xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots)
+    } else {
+        xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots)
+    };
+    let shk_fns = head(shk);
+    let remap = (if dbg.is_none() { tail(shk) } else { nth(1, shk) });
+    let dbg_rows = (if dbg.is_none() { None } else { nth(2, shk) });
     let exports = xa_be_wasm_remap_exports(exports0, remap, None);
-    let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk));
+    let all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin));
+    let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), shk_fns);
     let spec = vec![
         cons(sym("types"), nth(0, types)),
         cons(sym("imports"), nth(1, types)),
@@ -4351,14 +4312,19 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
             if al_truthy(&(xa_be_wasm_o(mc6, "strip"))) {
                 None
             } else {
-                xa_be_wasm_keep_names(xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)), 0, remap, None)
+                xa_be_wasm_keep_names(all_nms, 0, remap, None)
             }
+        ),
+        cons(
+            sym("customs"),
+            xa_be_wasm_dwarf_customs(nth(2, types), all_nms, dbg_rows, nimp, tail(r0), tail(r1), remap, dbg)
         )
     ];
     xa_obj_wasm_emit(spec)
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+// !caps: (!fs-ro !try)
 pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, true)
 }

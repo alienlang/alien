@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 158 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 171 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,7 +189,6 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
-template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -442,7 +441,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_obj_wasm_idx_loop(auto xs, auto acc);
 [[nodiscard]] AlVal xa_obj_wasm_enc_customs(auto cs, auto acc);
 [[nodiscard]] AlVal xa_obj_wasm_enc_tags(auto ts, auto acc);
+[[nodiscard]] AlVal xa_obj_wasm_pp_inv_top_loop(auto acc, auto ds);
+[[nodiscard]] AlVal xa_obj_wasm_pp_drop_top_loop(auto acc, auto ds);
 [[nodiscard]] AlVal xa_obj_wasm_pp_lop(auto op, auto v, auto acc);
+[[nodiscard]] AlVal xa_obj_wasm_pp_inv_cmp(auto op);
 [[nodiscard]] AlVal xa_obj_wasm_pp_inv_cmp_lo(auto op);
 [[nodiscard]] AlVal xa_obj_wasm_pp_inv_cmp_hi(auto op);
 [[nodiscard]] AlVal xa_obj_wasm_pp_rw_set(auto op, auto r, auto lp, auto d, auto w, auto pend, auto lc, auto cs, auto acc);
@@ -1079,6 +1081,37 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`.
+[[nodiscard]] AlVal xa_obj_wasm_code_spans_loop(auto fs, auto off, auto acc) {
+  if (al_is_null(fs)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fs);
+    const auto runs = al_reverse(xa_obj_wasm_local_runs(al_nth(int64_t{1}, f), int64_t{0}, int64_t{0}, nullptr));
+    const auto hdr = xa_obj_wasm_enc_local_runs(runs, xa_obj_wasm_uleb(xa_obj_wasm_len(runs), nullptr));
+    const auto hlen = xa_obj_wasm_len(hdr);
+    const auto blen = xa_obj_wasm_len(al_nth(int64_t{2}, f));
+    const auto sz = al_fx_add(al_fx_add(hlen, blen), int64_t{1});
+    const auto suleb = xa_obj_wasm_len(xa_obj_wasm_uleb(sz, nullptr));
+    const auto cstart = al_fx_add(al_fx_add(off, suleb), hlen);
+    const auto clen = al_fx_add(blen, int64_t{1});
+    return xa_obj_wasm_code_spans_loop(
+      al_tail(fs),
+      al_fx_add(al_fx_add(off, suleb), sz),
+      al_cons(al_cons(cstart, clen), acc)
+    );
+  }
+}
+
+/// Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs).
+[[nodiscard]] AlVal xa_obj_wasm_code_spans(auto fs) {
+  return xa_obj_wasm_code_spans_loop(
+    fs,
+    xa_obj_wasm_len(xa_obj_wasm_uleb(xa_obj_wasm_len(fs), nullptr)),
+    nullptr
+  );
+}
+
 /// Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 [[nodiscard]] AlVal xa_obj_wasm_enc_fnames(auto ns, auto i, auto acc) {
   if (al_is_null(ns)) {
@@ -1483,6 +1516,48 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_put(m, k, al_if(al_is_null(c), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(c, int64_t{1}); }));
 }
 
+/// True when body stream item `x` is a zero-width `(dbg src)` marker.
+[[nodiscard]] AlVal xa_obj_wasm_pp_dbg_p(auto x) {
+  return (al_is_pair(x) && al_eq(al_head(x), al_sym("dbg")));
+}
+
+/// Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`.
+[[nodiscard]] AlVal xa_obj_wasm_pp_skip_dbg(auto xs, auto acc) {
+  if (al_is_pair(xs) && al_truthy(xa_obj_wasm_pp_dbg_p(al_head(xs)))) {
+    return xa_obj_wasm_pp_skip_dbg(al_tail(xs), al_cons(al_head(xs), acc));
+  } else {
+    return al_cons(xs, acc);
+  }
+}
+
+/// Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+[[nodiscard]] AlVal xa_obj_wasm_pp_inv_top(auto acc) {
+  return xa_obj_wasm_pp_inv_top_loop(acc, nullptr);
+}
+
+/// Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`.
+[[nodiscard]] AlVal xa_obj_wasm_pp_inv_top_loop(auto acc, auto ds) {
+  if (al_is_pair(acc) && al_truthy(xa_obj_wasm_pp_dbg_p(al_head(acc)))) {
+    return xa_obj_wasm_pp_inv_top_loop(al_tail(acc), al_cons(al_head(acc), ds));
+  } else {
+    return xa_obj_wasm_pp_revcat(ds, al_cons(xa_obj_wasm_pp_inv_cmp(al_head(acc)), al_tail(acc)));
+  }
+}
+
+/// Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+[[nodiscard]] AlVal xa_obj_wasm_pp_drop_top(auto acc) {
+  return xa_obj_wasm_pp_drop_top_loop(acc, nullptr);
+}
+
+/// Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`.
+[[nodiscard]] AlVal xa_obj_wasm_pp_drop_top_loop(auto acc, auto ds) {
+  if (al_is_pair(acc) && al_truthy(xa_obj_wasm_pp_dbg_p(al_head(acc)))) {
+    return xa_obj_wasm_pp_drop_top_loop(al_tail(acc), al_cons(al_head(acc), ds));
+  } else {
+    return xa_obj_wasm_pp_revcat(ds, al_tail(acc));
+  }
+}
+
 /// Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
 [[nodiscard]] AlVal xa_obj_wasm_pp_scan(auto xs, auto gets, auto writes, auto ntbr, auto last) {
   if (al_is_null(xs)) {
@@ -1490,6 +1565,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else if (al_is_pair(al_head(xs))) {
     if (al_eq(al_head(al_head(xs)), al_sym("tbr"))) {
       return xa_obj_wasm_pp_scan(al_tail(xs), gets, writes, al_fx_add(ntbr, int64_t{1}), int64_t{-1});
+    } else if (al_eq(al_head(al_head(xs)), al_sym("dbg"))) {
+      return xa_obj_wasm_pp_scan(al_tail(xs), gets, writes, ntbr, last);
     } else {
       throw std::runtime_error(al_str(al_cat("xa-obj-wasm: unexpected body placeholder ", al_str(al_head(xs)))));
     }
@@ -1532,10 +1609,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (op == int64_t{25}));
 }
 
-/// Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+/// Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream.
 [[nodiscard]] AlVal xa_obj_wasm_pp_copy_dst(auto xs) {
-  if (al_is_pair(xs) && (!al_is_pair(al_head(xs))) && (al_head(xs) == int64_t{33})) {
-    return xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
+  const auto s = al_head(xa_obj_wasm_pp_skip_dbg(xs, nullptr));
+  if (al_is_pair(s) && (!al_is_pair(al_head(s))) && (al_head(s) == int64_t{33})) {
+    return xa_obj_wasm_pp_uleb(al_tail(s), int64_t{0}, int64_t{1});
   } else {
     return nullptr;
   }
@@ -1781,14 +1859,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     if (al_is_null(p)) {
       return nullptr;
     } else {
-      const auto r1 = al_head(p);
+      const auto sk1 = xa_obj_wasm_pp_skip_dbg(al_head(p), nullptr);
+      const auto r1 = al_head(sk1);
       if (al_is_pair(r1) && (!al_is_pair(al_head(r1))) && (al_head(r1) == int64_t{32})) {
         const auto g = xa_obj_wasm_pp_uleb(al_tail(r1), int64_t{0}, int64_t{1});
-        const auto r2 = al_tail(g);
+        const auto sk2 = xa_obj_wasm_pp_skip_dbg(al_tail(g), al_tail(sk1));
+        const auto r2 = al_head(sk2);
         if ((al_head(g) == pend) && al_is_pair(r2) && (!al_is_pair(al_head(r2)))) {
           const auto sw = xa_obj_wasm_pp_swap_binop(al_head(r2));
           if (sw >= int64_t{0}) {
-            return al_list(al_tail(r2), sw, al_tail(p));
+            return al_list(al_tail(r2), sw, xa_obj_wasm_pp_revcat(al_reverse(al_tail(sk2)), al_tail(p)));
           } else {
             return nullptr;
           }
@@ -1802,24 +1882,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+/// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+/// `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
 [[nodiscard]] AlVal xa_obj_wasm_pp_rw(auto xs, auto lp, auto d, auto w, auto pend, auto lc, auto cs, auto acc) {
   if (al_is_null(xs)) {
     return al_cons(xa_obj_wasm_pp_flush(pend, acc), cs);
   } else if (al_is_pair(al_head(xs))) {
-    return xa_obj_wasm_pp_rw(
-      al_tail(xs),
-      lp,
-      d,
-      w,
-      int64_t{-1},
-      nullptr,
-      cs,
-      xa_obj_wasm_br_if(
-        al_fx_add(d, al_fx_sub(w, int64_t{1})),
-        xa_obj_wasm_pp_flush(pend, acc)
-      )
-    );
+    if (al_eq(al_head(al_head(xs)), al_sym("dbg"))) {
+      return xa_obj_wasm_pp_rw(al_tail(xs), lp, d, w, pend, lc, cs, al_cons(al_head(xs), acc));
+    } else {
+      return xa_obj_wasm_pp_rw(
+        al_tail(xs),
+        lp,
+        d,
+        w,
+        int64_t{-1},
+        int64_t{0},
+        cs,
+        xa_obj_wasm_br_if(
+          al_fx_add(d, al_fx_sub(w, int64_t{1})),
+          xa_obj_wasm_pp_flush(pend, acc)
+        )
+      );
+    }
   } else {
     const auto spg = xa_obj_wasm_pp_match_spg(xs, pend, lp);
     if (!al_is_null(spg)) {
@@ -1830,7 +1915,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         d,
         w,
         int64_t{-1},
-        (xa_obj_wasm_pp_inv_cmp(sw) >= int64_t{0}),
+        ((xa_obj_wasm_pp_inv_cmp(sw) >= int64_t{0}) ? int64_t{1} : int64_t{0}),
         cs,
         al_cons(sw, xa_obj_wasm_pp_revcat(al_reverse(al_nth(int64_t{2}, spg)), acc))
       );
@@ -1841,7 +1926,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         const auto dst = xa_obj_wasm_pp_copy_dst(al_tail(r));
         const auto src = al_get(al_nth(int64_t{1}, lp), al_head(r));
         if ((!al_is_null(dst)) && al_eq(al_get(al_nth(int64_t{1}, lp), al_head(dst)), al_head(r))) {
-          return xa_obj_wasm_pp_rw(al_tail(dst), lp, d, w, pend, lc, cs, acc);
+          return xa_obj_wasm_pp_rw(
+            al_tail(dst),
+            lp,
+            d,
+            w,
+            pend,
+            lc,
+            cs,
+            al_tail(xa_obj_wasm_pp_skip_dbg(al_tail(r), acc))
+          );
         } else {
           return xa_obj_wasm_pp_rw_get(
             al_tail(r),
@@ -1867,16 +1961,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           cs,
           acc
         );
-      } else if ((op == int64_t{69}) && al_truthy(lc) && (pend < int64_t{0})) {
+      } else if ((op == int64_t{69}) && (lc == int64_t{1}) && (pend < int64_t{0})) {
         return xa_obj_wasm_pp_rw(
           al_tail(xs),
           lp,
           d,
           w,
           int64_t{-1},
-          nullptr,
+          int64_t{0},
           cs,
-          al_cons(xa_obj_wasm_pp_inv_cmp(al_head(acc)), al_tail(acc))
+          xa_obj_wasm_pp_inv_top(acc)
+        );
+      } else if ((op == int64_t{167}) && (lc == int64_t{2}) && (pend < int64_t{0})) {
+        return xa_obj_wasm_pp_rw(
+          al_tail(xs),
+          lp,
+          d,
+          w,
+          int64_t{-1},
+          int64_t{0},
+          cs,
+          xa_obj_wasm_pp_drop_top(acc)
         );
       } else {
         return xa_obj_wasm_pp_rw_op(op, al_tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc));
@@ -1897,7 +2002,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       cs,
       al_if((op == int64_t{33}), [&]() { return xa_obj_wasm_drop(a); }, [&]() { return a; })
     );
@@ -1908,7 +2013,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       v,
-      al_and(lc, [&]() -> AlVal { return (pend < int64_t{0}); }),
+      al_if((pend < int64_t{0}), [&]() { return lc; }, [&]() { return int64_t{0}; }),
       cs,
       a
     );
@@ -1919,7 +2024,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       cs,
       xa_obj_wasm_pp_lop(int64_t{34}, v, a)
     );
@@ -1935,7 +2040,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       cs,
       xa_obj_wasm_pp_lop(int64_t{32}, v, xa_obj_wasm_pp_flush(pend, acc))
     );
@@ -1949,7 +2054,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       cs,
       xa_obj_wasm_pp_lop(int64_t{34}, v, acc)
     );
@@ -1966,7 +2071,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       cs,
       xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(al_head(r), d, w), al_cons(op, acc))
     );
@@ -1979,7 +2084,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       w,
       xa_obj_wasm_uleb(al_head(r), al_cons(op, acc))
     );
-    return xa_obj_wasm_pp_rw(al_head(b), lp, d, w, int64_t{-1}, nullptr, cs, al_tail(b));
+    return xa_obj_wasm_pp_rw(al_head(b), lp, d, w, int64_t{-1}, int64_t{0}, cs, al_tail(b));
   } else if ((op == int64_t{16}) || (op == int64_t{18}) || (op == int64_t{210})) {
     const auto r = xa_obj_wasm_pp_uleb(xs, int64_t{0}, int64_t{1});
     return xa_obj_wasm_pp_rw(
@@ -1988,7 +2093,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       d,
       w,
       int64_t{-1},
-      nullptr,
+      int64_t{0},
       al_cons(al_head(r), cs),
       al_cons(al_list(al_sym("call"), op, al_head(r)), acc)
     );
@@ -2003,16 +2108,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return d;
       }
     }();
-    return xa_obj_wasm_pp_rw(
-      al_head(r),
-      lp,
-      d2,
-      w,
-      int64_t{-1},
-      (xa_obj_wasm_pp_inv_cmp(op) >= int64_t{0}),
-      cs,
-      al_tail(r)
-    );
+    const auto lc2 = [&]() -> AlVal {
+      if (xa_obj_wasm_pp_inv_cmp(op) >= int64_t{0}) {
+        return int64_t{1};
+      } else if ((op == int64_t{172}) || (op == int64_t{173})) {
+        return int64_t{2};
+      } else {
+        return int64_t{0};
+      }
+    }();
+    return xa_obj_wasm_pp_rw(al_head(r), lp, d2, w, int64_t{-1}, lc2, cs, al_tail(r));
   }
 }
 
@@ -2092,7 +2197,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     int64_t{0},
     w,
     int64_t{-1},
-    nullptr,
+    int64_t{0},
     nullptr,
     pre
   );
@@ -2193,27 +2298,95 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return out;
   } else if (al_is_pair(al_head(rev))) {
     const auto x = al_head(rev);
-    const auto v = al_nth(int64_t{2}, x);
-    const auto n = [&]() -> AlVal {
-      if (al_eq(al_head(x), al_sym("loc"))) {
-        const auto l = al_get(lmap, v);
-        if (al_is_null(l)) {
-          return v;
+    if (al_eq(al_head(x), al_sym("dbg"))) {
+      return xa_obj_wasm_pp_fix(al_tail(rev), remap, lmap, out);
+    } else {
+      const auto v = al_nth(int64_t{2}, x);
+      const auto n = [&]() -> AlVal {
+        if (al_eq(al_head(x), al_sym("loc"))) {
+          const auto l = al_get(lmap, v);
+          if (al_is_null(l)) {
+            return v;
+          } else {
+            return l;
+          }
         } else {
-          return l;
+          return al_get(remap, v);
         }
-      } else {
-        return al_get(remap, v);
-      }
-    }();
-    return xa_obj_wasm_pp_fix(
+      }();
+      return xa_obj_wasm_pp_fix(
+        al_tail(rev),
+        remap,
+        lmap,
+        al_cons(al_nth(int64_t{1}, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, nullptr), out))
+      );
+    }
+  } else {
+    return xa_obj_wasm_pp_fix(al_tail(rev), remap, lmap, al_cons(al_head(rev), out));
+  }
+}
+
+/// Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets.
+[[nodiscard]] AlVal xa_obj_wasm_pp_dbg_offs(auto ds, auto total, auto acc) {
+  if (al_is_null(ds)) {
+    return al_reverse(acc);
+  } else {
+    return xa_obj_wasm_pp_dbg_offs(
+      al_tail(ds),
+      total,
+      al_cons(al_cons(al_fx_sub(total, al_head(al_head(ds))), al_tail(al_head(ds))), acc)
+    );
+  }
+}
+
+/// Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
+[[nodiscard]] AlVal xa_obj_wasm_pp_fix_dbg(auto rev, auto remap, auto lmap, auto out, auto tlen, auto ds) {
+  if (al_is_null(rev)) {
+    return al_cons(out, xa_obj_wasm_pp_dbg_offs(ds, tlen, nullptr));
+  } else if (al_is_pair(al_head(rev))) {
+    const auto x = al_head(rev);
+    if (al_eq(al_head(x), al_sym("dbg"))) {
+      return xa_obj_wasm_pp_fix_dbg(
+        al_tail(rev),
+        remap,
+        lmap,
+        out,
+        tlen,
+        al_cons(al_cons(tlen, al_nth(int64_t{1}, x)), ds)
+      );
+    } else {
+      const auto v = al_nth(int64_t{2}, x);
+      const auto n = [&]() -> AlVal {
+        if (al_eq(al_head(x), al_sym("loc"))) {
+          const auto l = al_get(lmap, v);
+          if (al_is_null(l)) {
+            return v;
+          } else {
+            return l;
+          }
+        } else {
+          return al_get(remap, v);
+        }
+      }();
+      const auto ub = xa_obj_wasm_uleb(n, nullptr);
+      return xa_obj_wasm_pp_fix_dbg(
+        al_tail(rev),
+        remap,
+        lmap,
+        al_cons(al_nth(int64_t{1}, x), xa_obj_wasm_pp_revcat(ub, out)),
+        al_fx_add(tlen, al_fx_add(int64_t{1}, xa_obj_wasm_len(ub))),
+        ds
+      );
+    }
+  } else {
+    return xa_obj_wasm_pp_fix_dbg(
       al_tail(rev),
       remap,
       lmap,
-      al_cons(al_nth(int64_t{1}, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, nullptr), out))
+      al_cons(al_head(rev), out),
+      al_fx_add(tlen, int64_t{1}),
+      ds
     );
-  } else {
-    return xa_obj_wasm_pp_fix(al_tail(rev), remap, lmap, al_cons(al_head(rev), out));
   }
 }
 
@@ -2456,6 +2629,73 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
     const auto remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
     return al_cons(xa_obj_wasm_pp_hot_keep(sorted, remap, nullptr), remap);
+  }
+}
+
+/// Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+[[nodiscard]] AlVal xa_obj_wasm_pp_keep_dbg(auto fs, auto i, auto seen, auto remap, auto acc, auto dacc) {
+  if (al_is_null(fs)) {
+    return al_cons(al_reverse(acc), al_reverse(dacc));
+  } else if (al_is_null(al_get(seen, i))) {
+    return xa_obj_wasm_pp_keep_dbg(al_tail(fs), al_fx_add(i, int64_t{1}), seen, remap, acc, dacc);
+  } else {
+    const auto f = al_head(fs);
+    const auto fxr = xa_obj_wasm_pp_fix_dbg(
+      al_nth(int64_t{2}, f),
+      remap,
+      al_nth(int64_t{4}, f),
+      nullptr,
+      int64_t{0},
+      nullptr
+    );
+    return xa_obj_wasm_pp_keep_dbg(
+      al_tail(fs),
+      al_fx_add(i, int64_t{1}),
+      seen,
+      remap,
+      al_cons(al_list(al_nth(int64_t{0}, f), al_nth(int64_t{1}, f), al_head(fxr)), acc),
+      al_cons(al_tail(fxr), dacc)
+    );
+  }
+}
+
+/// Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+[[nodiscard]] AlVal xa_obj_wasm_pp_hot_keep_dbg(auto es, auto remap, auto acc, auto dacc) {
+  if (al_is_null(es)) {
+    return al_cons(al_reverse(acc), al_reverse(dacc));
+  } else {
+    const auto f = al_tail(al_tail(al_head(es)));
+    const auto fxr = xa_obj_wasm_pp_fix_dbg(
+      al_nth(int64_t{2}, f),
+      remap,
+      al_nth(int64_t{4}, f),
+      nullptr,
+      int64_t{0},
+      nullptr
+    );
+    return xa_obj_wasm_pp_hot_keep_dbg(
+      al_tail(es),
+      remap,
+      al_cons(al_list(al_nth(int64_t{0}, f), al_nth(int64_t{1}, f), al_head(fxr)), acc),
+      al_cons(al_tail(fxr), dacc)
+    );
+  }
+}
+
+/// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+[[nodiscard]] AlVal xa_obj_wasm_pp_shake_dbg(auto fs, auto nimp, auto roots) {
+  const auto seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, AlMap{}), AlMap{});
+  const auto imp_m = xa_obj_wasm_pp_imp_map(int64_t{0}, nimp, AlMap{});
+  if (al_fx_add(nimp, al_len(seen)) <= int64_t{128}) {
+    const auto remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
+    const auto kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, nullptr, nullptr);
+    return al_list(al_head(kr), remap, al_tail(kr));
+  } else {
+    const auto cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, AlMap{});
+    const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
+    const auto remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
+    const auto kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, nullptr, nullptr);
+    return al_list(al_head(kr), remap, al_tail(kr));
   }
 }
 

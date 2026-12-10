@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 263 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 260 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2767,11 +2767,42 @@ def xa_be_wasm_q_work(tasks, fx, mc, acc):
                     )(xa_obj_wasm_i64_const(qv, __th_1))
             )(None)
             return xa_be_wasm_q_work(rest, fx, mc, xa_be_wasm_slot_put(d, call, fx, acc))
+        elif al_eq(op, sym("vset")):
+            a1 = (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_rem_slot", mc), __th_5)
+                                            )(xa_be_wasm_slot_get(al_wrap((d + 1)), fx, __th_4))
+                                    )(xa_obj_wasm_op(124, __th_3))
+                            )(xa_obj_wasm_i64_const(al_wrap((11 + al_wrap((8 * qv)))), __th_2))
+                    )(xa_be_wasm_slot_get(d, fx, __th_1))
+            )(acc)
+            return xa_be_wasm_q_work(rest, fx, mc, a1)
         elif (d >= fx.get("N")):
             raise RuntimeError("unsupported on wasm32: quoted literal exceeds startup shadow slots")
         elif (pairp(qv) and al_eq(head(qv), sym("__xa_vec_lit"))):
             n = xa_list_len(tail(qv))
-            if (al_wrap((d + n)) >= fx.get("N")):
+            if (n >= 32):
+                if (al_wrap((d + 1)) >= fx.get("N")):
+                    raise RuntimeError("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                else:
+                    alloc = (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+                            )(xa_obj_wasm_i64_const(n, __th_1))
+                    )(None)
+                    a1 = xa_be_wasm_slot_put(d, alloc, fx, acc)
+                    return xa_be_wasm_q_work(xa_be_wasm_q_vec_fill(reverse(tail(qv)), d, al_wrap((n - 1)), rest), fx, mc, a1)
+            elif (al_wrap((d + n)) >= fx.get("N")):
                 raise RuntimeError("unsupported on wasm32: quoted vector exceeds startup shadow slots")
             else:
                 return xa_be_wasm_q_work(xa_be_wasm_q_vector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx, mc, acc)
@@ -2787,58 +2818,6 @@ def xa_be_wasm_q_work(tasks, fx, mc, acc):
 # Build a quoted value into one slot, using higher slots as rooted scratch.
 def xa_be_wasm_qbuild(qv, d, fx, mc, acc):
     return xa_be_wasm_q_work([[sym("visit"), d, qv]], fx, mc, acc)
-
-# Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)).
-def xa_be_wasm_init_syms(symord, mc, acc):
-    if (symord is None):
-        return acc
-    else:
-        ent = head(symord)
-        cm = mc.get("cmod")
-        slbl = xa_obj_sym("xsym_", head(ent), cm)
-        nlbl = xa_obj_sym("xsymn_", head(ent), cm)
-        return xa_be_wasm_init_syms(tail(symord), mc, (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                xa_obj_wasm_mem(55, 3, 0, __th_5)
-                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_intern_buf", mc), __th_4))
-                                )(xa_obj_wasm_i64_const(al_len(tail(ent)), __th_3))
-                        )(xa_be_wasm_addr64(nlbl, 0, __th_2))
-                )(xa_be_wasm_addr32(slbl, 0, __th_1))
-        )(acc))
-
-# Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)).
-def xa_be_wasm_init_bigs(bigord, mc, acc):
-    if (bigord is None):
-        return acc
-    else:
-        ent = head(bigord)
-        cm = mc.get("cmod")
-        blbl = xa_obj_sym("xbig_", head(ent), cm)
-        nlbl = xa_obj_sym("xbign_", head(ent), cm)
-        return xa_be_wasm_init_bigs(tail(bigord), mc, (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                xa_obj_wasm_mem(55, 3, 0, __th_5)
-                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_cstr_to_num", mc), __th_4))
-                                )(xa_obj_wasm_i64_const(al_len(tail(ent)), __th_3))
-                        )(xa_be_wasm_addr64(nlbl, 0, __th_2))
-                )(xa_be_wasm_addr32(blbl, 0, __th_1))
-        )(acc))
 
 # Emit construction of every quoted aggregate into its xq_N slot.
 def xa_be_wasm_init_quotes(quos, fx, mc, acc):
@@ -2856,38 +2835,6 @@ def xa_be_wasm_init_quotes(quos, fx, mc, acc):
                 )(xa_be_wasm_addr32(lbl, 0, __th_1))
         )(head(r))
         return xa_be_wasm_init_quotes(tail(quos), fx, tail(r), a1)
-
-# Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc).
-def xa_be_wasm_gen_init_program(top_fn, mc0):
-    mc = xa_be_wasm_q_intern_all(xa_cmod_xcmquos(mc0.get("cmod")), mc0)
-    cm = mc.get("cmod")
-    fx = xa_be_wasm_gen_fx(0, 256)
-    a0 = xa_be_wasm_pro(fx, mc, None)
-    a1 = xa_be_wasm_init_syms(reverse(xa_cmod_xcmsymord(cm)), mc, a0)
-    a2 = xa_be_wasm_init_bigs(reverse(xa_cmod_xcmbigord(cm)), mc, a1)
-    r3 = xa_be_wasm_init_quotes(reverse(xa_cmod_xcmquos(cm)), fx, mc, a2)
-    mc3 = tail(r3)
-    has_top = (
-        al_bool((not (xa_cmod_xcmtops(mc3.get("cmod")) is None))) and
-        al_bool((not (xa_be_wasm_fn_info(top_fn, mc3) is None)))
-    )
-    a4 = (
-        (
-            lambda a:
-                (
-                    lambda info:
-                        (
-                            a
-                            if (xa_be_wasm_info_rvt(info) is None)
-                            else xa_obj_wasm_drop(xa_be_wasm_call_legacy(info, a))
-                        )
-                )(xa_be_wasm_fn_info(top_fn, mc3))
-        )(xa_obj_wasm_call(xa_be_wasm_fidx(top_fn, mc3), head(r3)))
-        if al_truthy(has_top)
-        else head(r3)
-    )
-    a5 = xa_be_wasm_epi(fx, mc, a4)
-    return cons(["xa_init_program", None, None, xa_be_wasm_gen_locals(), a5], mc3)
 
 # Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
 # recorded in mc, program init).
@@ -3647,6 +3594,7 @@ def xa_be_wasm_wasi_imports(wasi):
 
 # Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 # Lowering marks modules with validated extern-c imports privileged for FFI.
+# !caps: (!fs-ro !try)
 def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p):
     ffi_priv_p = (xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") if pairp(exts) else None)
     check = xa_air_verify_mod_opts(lmod, ffi_priv_p)
@@ -3840,10 +3788,19 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
     imp_mem = nth(2, mplan)
     nthunk = mc6.get("nthunk")
     tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None)
-    shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, root_fidxs))
-    remap = tail(shk)
+    dbg = xa_be_wasm_o(mc6, "dbg")
+    shk_roots = xa_append_fast(tslots, root_fidxs)
+    shk = (
+        xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots)
+        if (dbg is None)
+        else xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots)
+    )
+    shk_fns = head(shk)
+    remap = (tail(shk) if (dbg is None) else nth(1, shk))
+    dbg_rows = (None if (dbg is None) else nth(2, shk))
     exports = xa_be_wasm_remap_exports(exports0, remap, None)
-    types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk))
+    all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin))
+    types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), shk_fns)
     spec = [
         cons(sym("types"), nth(0, types)),
         cons(sym("imports"), nth(1, types)),
@@ -3872,13 +3829,18 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
             (
                 None
                 if al_truthy(xa_be_wasm_o(mc6, "strip"))
-                else xa_be_wasm_keep_names(xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)), 0, remap, None)
+                else xa_be_wasm_keep_names(all_nms, 0, remap, None)
             )
+        ),
+        cons(
+            sym("customs"),
+            xa_be_wasm_dwarf_customs(nth(2, types), all_nms, dbg_rows, nimp, tail(r0), tail(r1), remap, dbg)
         )
     ]
     return xa_obj_wasm_emit(spec)
 
 # Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+# !caps: (!fs-ro !try)
 def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
     return xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, True)
 
