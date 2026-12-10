@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -980,6 +980,14 @@ bench-media: build/alien-compiler build/alien build/alien-run
 test-browser: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
+# Run AlienGames SDK v0.1, Saucer Breaker, schema-hash drift, static site build, and Wasm32 E2E tests.
+test-game: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/game/run_game_tests.aln
+
+# Build the zero-server AlienGames Wasm32 showcase static site into build/games-site/.
+games-site: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/build-games-site.aln
+
 # Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4; pass ML_TEST_ARGS=--full for m2a+m8).
 ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
@@ -1206,6 +1214,19 @@ verify-browser: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f lib/browser/verify_sec_theorems.lean ] || { echo "ERROR: missing lib/browser/verify_sec_theorems.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean
+
+# AlienGames Lean 4 files (generated extraction + proofs; referenced by verify-game and check-test-hygiene).
+GAME_LEAN_FILES := bench/verify/game/GameExtracted.lean bench/verify/game/GameProofs.lean
+
+# Verify AlienGames Lean 4 formal proofs (bench/verify/game/GameExtracted.lean + GameProofs.lean, G-P1..G-P4).
+# Fails closed if lean is missing, extraction is stale, or any theorem uses non-standard axioms.
+verify-game: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(GAME_LEAN_FILES); do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/game/check-game-extraction.aln
 
 # Fail unless bench/verify/contracts_demo.lean equals a fresh `alien-lean` extraction of contracts_demo.aln (shared by
 # verify-contracts and verify-domains).
@@ -1712,7 +1733,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-ml-mobile
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

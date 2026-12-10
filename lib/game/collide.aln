@@ -1,0 +1,68 @@
+;;; lib/game/collide.aln -- Lean deterministic arcade 2D collision helpers.
+;;;
+;;; Pure (--caps none --strict-types), zero physics2d/gjk bloat, zero lib/os_* imports.
+;;; Uses game.core safe-div / safe-sqrt / tiny-floor for cross-target determinism.
+
+(module game.collide
+  (import game.core :as gcore)
+  (export CircleAabbHit make-circleaabbhit circleaabbhit-hit circleaabbhit-nx circleaabbhit-ny circleaabbhit-pen
+          circle-aabb-test circle-circle-hit? aabb-aabb-hit? reflect-axis-vx reflect-axis-vy)
+
+  (struct CircleAabbHit (hit bool) (nx f64) (ny f64) (pen f64))
+
+  ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
+  ;; Returns unit contact normal (nx, ny) pointing out of the box toward the circle center.
+  (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
+    (let* ((qx (gcore/ag-f64-clamp cx rx (f64+ rx rw)))
+           (qy (gcore/ag-f64-clamp cy ry (f64+ ry rh)))
+           (dx (f64- cx qx))
+           (dy (f64- cy qy))
+           (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+           (r2 (f64* r r)))
+      (if (f64> d2 r2)
+        (make-circleaabbhit nil 0.0 0.0 0.0)
+        (let ((d (gcore/ag-safe-sqrt d2)))
+          (if (f64> d 1.0e-6)
+            (make-circleaabbhit t
+              (gcore/ag-clean-f64 (gcore/ag-safe-div dx d))
+              (gcore/ag-clean-f64 (gcore/ag-safe-div dy d))
+              (gcore/ag-clean-f64 (f64- r d)))
+            ;; Center inside box: resolve along shallowest penetration axis.
+            (let* ((dl (f64- cx rx))
+                   (dr (f64- (f64+ rx rw) cx))
+                   (dt (f64- cy ry))
+                   (db (f64- (f64+ ry rh) cy))
+                   (mx (if (f64< dl dr) dl dr))
+                   (my (if (f64< dt db) dt db)))
+              (if (f64< mx my)
+                (if (f64< dl dr)
+                  (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
+                  (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr))))
+                (if (f64< dt db)
+                  (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt)))
+                  (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))))
+
+  (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
+    (let* ((dx (f64- x1 x0))
+           (dy (f64- y1 y0))
+           (rs (f64+ r0 r1)))
+      (not (f64> (f64+ (f64* dx dx) (f64* dy dy)) (f64* rs rs)))))
+
+  (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
+                       (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
+    (and (not (f64> x0 (f64+ x1 w1)))
+         (not (f64> x1 (f64+ x0 w0)))
+         (not (f64> y0 (f64+ y1 h1)))
+         (not (f64> y1 (f64+ y0 h0)))))
+
+  (def reflect-axis-vx ((vx f64) (vy f64) (nx f64) (ny f64)) -> f64
+    (let ((dot (f64+ (f64* vx nx) (f64* vy ny))))
+      (if (f64< dot 0.0)
+        (gcore/ag-clean-f64 (f64- vx (f64* 2.0 (f64* dot nx))))
+        (gcore/ag-clean-f64 vx))))
+
+  (def reflect-axis-vy ((vx f64) (vy f64) (nx f64) (ny f64)) -> f64
+    (let ((dot (f64+ (f64* vx nx) (f64* vy ny))))
+      (if (f64< dot 0.0)
+        (gcore/ag-clean-f64 (f64- vy (f64* 2.0 (f64* dot ny))))
+        (gcore/ag-clean-f64 vy)))))
