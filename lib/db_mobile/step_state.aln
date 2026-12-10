@@ -6,7 +6,7 @@
     PHASE-UNINIT PHASE-OPEN-SELECTED PHASE-OPEN-INSPECTING PHASE-OPEN-LOADING
     PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING DEFAULT-MAX-SKEW-MS
     StagedWriteInfo make-stagedwriteinfo stagedwriteinfo-tids stagedwriteinfo-ops
-    stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep stagedwriteinfo-group-id stagedwriteinfo-is-group
+    stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
@@ -19,7 +19,7 @@
     corestate-decode-budget corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
-    core-state-with-structs core-state-invalidate-struct core-state-poison core-state-clear-step-meta
+    core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
     patch-manifest-structs patch-manifest-ckpt core-fail-out core-ok-out)
@@ -30,7 +30,6 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.live :as lv)
-  (import db_mobile.sync :as sy)
   (import db_mobile.step_codec :as sc)
 
   ;; Handle lifecycle phases.
@@ -53,24 +52,24 @@
 
   ;; One staged transaction record retained per LSN until publication for live/sync/search/vector updates.
   ;; drop-pks lists (tid . pk) pairs whose row incarnation ended (delete, upsert, sync-merge — NOT column update!).
-  (struct StagedWriteInfo
+  (struct (StagedWriteInfo r)
     (tids (list i64))
     (ops (list cd/WriteOp))
     (drop-pks (list (pair i64 i64)))
-    (sync-rep (? sy/SyncReplica))
+    (sync-rep r)
     (group-id i64)
     (is-group bool))
 
-  ;; Complete pure state held behind one database handle in the core profile.
-  (struct CoreState
+  ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
+  (struct (CoreState r m)
     (profile i64)
     (handle-id i64)
     (phase i64)
     (eng (? en/Engine))
     (live lv/LiveRegistry)
-    (sync-rep (? sy/SyncReplica))
-    (staged-sync-rep (? sy/SyncReplica))
-    (sync-mgr sy/SyncManager)
+    (sync-rep r)
+    (staged-sync-rep r)
+    (sync-mgr m)
     (pending-group-lsn i64)
     (pending-flush-lsn i64)
     (sel-slot i64)
@@ -94,28 +93,28 @@
     (active-structs (list sg/StructEntry))
     (active-reg-seg (? sg/SegEntry))
     (pending-reg-seg (? sg/SegEntry))
-    (staged-tids (map i64 StagedWriteInfo))
+    (staged-tids (map i64 (StagedWriteInfo r)))
     (sub-specs (map i64 pr/Mv))
     (decode-budget i64)
     (last-staged-lsn i64)
     (last-published-ops (list cd/WriteOp))
     (last-dropped-pks (list (pair i64 i64))))
 
-  ;; Output of executing one ADMQ step: updated CoreState, encoded ADMR bytes, and poison flag.
-  (struct StepOut
-    (state CoreState)
+  ;; Output of executing one ADMQ step: updated state, encoded ADMR bytes, and poison flag.
+  (struct (StepOut s)
+    (state s)
     (resp str)
     (poisoned bool))
 
-  ;; Construct an uninitialized CoreState for the given profile level and ADMQ decode budget.
-  (def core-state-new ((profile i64) (decode-budget i64)) -> CoreState
-    (let* ((lv0 (match (lv/live-empty (lv/LIVE-DEFAULT-SUBS)) ((res/Ok r) r) ((res/Err _) (error "live-empty"))))
+  ;; Construct an uninitialized CoreState for the given profile level, ADMQ decode budget, and sync placeholders.
+  (def (core-state-new r m) ((profile i64) (decode-budget i64) (init-rep r) (init-mgr m)) -> (CoreState r m)
+    (let* ((lv0 (match (lv/live-empty (lv/LIVE-DEFAULT-SUBS)) ((res/Ok r0) r0) ((res/Err _) (error "live-empty"))))
            (bud (if (fx< decode-budget (pr/ADMP-VALUE-CHARGE)) (pr/ADMP-MAX-HEAP-BYTES) decode-budget)))
-      (make-corestate profile 0 (PHASE-UNINIT) nil lv0 nil nil (sy/sync-mgr-empty) 0 0 -1 nil nil nil nil 0 0 0 0
+      (make-corestate profile 0 (PHASE-UNINIT) nil lv0 init-rep init-rep init-mgr 0 0 -1 nil nil nil nil 0 0 0 0
                       nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil)))
 
   ;; Return a copy of st with updated Engine.
-  (def core-state-with-eng ((st CoreState) (eng (? en/Engine))) -> CoreState
+  (def (core-state-with-eng r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng
                     (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
                     (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
@@ -131,7 +130,7 @@
                     (corestate-last-dropped-pks st)))
 
   ;; Return a copy of st with updated LiveRegistry and sub-specs map.
-  (def core-state-with-live ((st CoreState) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> CoreState
+  (def (core-state-with-live r m) ((st (CoreState r m)) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
                     reg (corestate-sync-rep st) (corestate-staged-sync-rep st) (corestate-sync-mgr st)
                     (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st) (corestate-sel-slot st)
@@ -145,9 +144,8 @@
                     (corestate-staged-tids st) specs (corestate-decode-budget st) (corestate-last-staged-lsn st)
                     (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
 
-  ;; Return a copy of st with updated SyncReplica, staged SyncReplica, and SyncManager.
-  (def core-state-with-sync ((st CoreState) (rep (? sy/SyncReplica)) (srep (? sy/SyncReplica))
-                             (mgr sy/SyncManager)) -> CoreState
+  ;; Return a copy of st with updated sync-rep, staged-sync-rep, and sync-mgr.
+  (def (core-state-with-sync r m) ((st (CoreState r m)) (rep r) (srep r) (mgr m)) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
                     (corestate-live st) rep srep mgr (corestate-pending-group-lsn st)
                     (corestate-pending-flush-lsn st) (corestate-sel-slot st) (corestate-sel-manifest st)
@@ -162,8 +160,8 @@
                     (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
 
   ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg (tracks ADRG across checkpoints/rotations).
-  (def core-state-with-reg-segs ((st CoreState) (eng (? en/Engine)) (act (? sg/SegEntry)) (pend (? sg/SegEntry)))
-      -> CoreState
+  (def (core-state-with-reg-segs r m) ((st (CoreState r m)) (eng (? en/Engine)) (act (? sg/SegEntry))
+                                       (pend (? sg/SegEntry))) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng
                     (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
                     (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
@@ -178,7 +176,7 @@
                     (corestate-last-dropped-pks st)))
 
   ;; Return a copy of st with updated active-structs list.
-  (def core-state-with-structs ((st CoreState) (structs (list sg/StructEntry))) -> CoreState
+  (def- (core-state-with-structs r m) ((st (CoreState r m)) (structs (list sg/StructEntry))) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
                     (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
                     (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
@@ -193,8 +191,8 @@
                     (corestate-last-staged-lsn st) (corestate-last-published-ops st)
                     (corestate-last-dropped-pks st)))
 
-  ;; Clear ephemeral per-step publication metadata (called at the start of every core, search, and full step!).
-  (def core-state-clear-step-meta ((st CoreState)) -> CoreState
+  ;; Clear ephemeral per-step publication metadata (called at the start of every local, core, search, and full step!).
+  (def (core-state-clear-step-meta r m) ((st (CoreState r m))) -> (CoreState r m)
     (if (and (fx= (corestate-last-staged-lsn st) 0)
              (null (corestate-last-published-ops st))
              (null (corestate-last-dropped-pks st)))
@@ -213,14 +211,14 @@
                       (corestate-decode-budget st) 0 nil nil)))
 
   ;; Return a copy of st with live subscriptions referencing struct-id invalidated at pub-lsn.
-  (def core-state-invalidate-struct ((st CoreState) (struct-id i64)) -> CoreState
+  (def (core-state-invalidate-struct r m) ((st (CoreState r m)) (struct-id i64)) -> (CoreState r m)
     (let* ((eng (corestate-eng st))
            (pub (if (null eng) 0 (en/engine-published-lsn eng))))
       (core-state-with-live st (lv/live-invalidate-struct (corestate-live st) pub struct-id)
                             (corestate-sub-specs st))))
 
   ;; Return a copy of st transitioned into PHASE-POISONED.
-  (def core-state-poison ((st CoreState) (eng (? en/Engine))) -> CoreState
+  (def (core-state-poison r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
     (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-POISONED) eng
                     (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
                     (corestate-sync-mgr st) 0 0 (corestate-sel-slot st) (corestate-sel-manifest st)
@@ -231,7 +229,7 @@
                     (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil))
 
   ;; True iff handle is READY, writable, has no staged transactions, and durable frontier equals published LSN.
-  (def core-state-quiescent-p ((st CoreState)) -> bool
+  (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
     (let ((eng (corestate-eng st)))
       (and (fx= (corestate-phase st) (PHASE-READY))
            (not (null eng))
@@ -258,7 +256,8 @@
       (t (remove-struct-kind-id (cdr xs) kind id (cons (car xs) acc)))))
 
   ;; Upsert one StructEntry into CoreState.active-structs (rejects cross-kind ID collision & enforces max 64).
-  (def core-state-register-struct ((st CoreState) (se sg/StructEntry)) -> (res/Result CoreState i64)
+  (def (core-state-register-struct r m) ((st (CoreState r m)) (se sg/StructEntry))
+      -> (res/Result (CoreState r m) i64)
     (let ((cur (corestate-active-structs st))
           (id (sg/structentry-id se))
           (k (sg/structentry-kind se)))
@@ -270,7 +269,7 @@
             (res/Ok (core-state-with-structs st (cons se rest))))))))
 
   ;; Remove a StructEntry matching exact (kind, id) from CoreState.active-structs.
-  (def core-state-drop-struct ((st CoreState) (kind i64) (id i64)) -> CoreState
+  (def (core-state-drop-struct r m) ((st (CoreState r m)) (kind i64) (id i64)) -> (CoreState r m)
     (core-state-with-structs st (remove-struct-kind-id (corestate-active-structs st) kind id nil)))
 
   ;; ---------------------------------------------------------------------------
@@ -285,10 +284,11 @@
       ((fx= kind (sg/STRUCT-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
       (t nil)))
 
-  ;; True iff profile supports ADMS segment kind (1..6).
+  ;; True iff profile supports ADMS segment kind (1..6). SEG-KIND-REGISTERS requires PROFILE-CORE+.
   (def core-profile-allows-seg-p ((profile i64) (kind i64)) -> bool
     (cond
-      ((or (fx= kind (sg/SEG-KIND-GENESIS)) (fx= kind (sg/SEG-KIND-ROWS)) (fx= kind (sg/SEG-KIND-REGISTERS))) t)
+      ((or (fx= kind (sg/SEG-KIND-GENESIS)) (fx= kind (sg/SEG-KIND-ROWS))) t)
+      ((fx= kind (sg/SEG-KIND-REGISTERS)) (fx>= profile (sc/PROFILE-CORE)))
       ((or (fx= kind (sg/SEG-KIND-SEARCH)) (fx= kind (sg/SEG-KIND-SEARCH-DEL))) (fx>= profile (sc/PROFILE-SEARCH)))
       ((fx= kind (sg/SEG-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
       (t nil)))
@@ -339,9 +339,9 @@
     (patch-manifest-ckpt mb structs nil))
 
   ;; Build an error StepOut preserving poisoned flag.
-  (def core-fail-out ((st CoreState) (code i64) (msg str)) -> StepOut
+  (def (core-fail-out r m) ((st (CoreState r m)) (code i64) (msg str)) -> (StepOut (CoreState r m))
     (make-stepout st (sc/mv-err-resp code msg) (fx= (corestate-phase st) (PHASE-POISONED))))
 
   ;; Build a success StepOut carrying body.
-  (def core-ok-out ((st CoreState) (body pr/Mv)) -> StepOut
+  (def (core-ok-out r m) ((st (CoreState r m)) (body pr/Mv)) -> (StepOut (CoreState r m))
     (make-stepout st (sc/mv-ok-resp body) (fx= (corestate-phase st) (PHASE-POISONED)))))
