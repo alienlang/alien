@@ -58,6 +58,8 @@ export const OP = Object.freeze({
   OPEN_END: 6,
   STATS: 7,
   POLL: 8,
+  LOAD_CHUNK: 9,
+  OPEN_DEFS: 10,
   WRITE: 16,
   NEW_ID: 17,
   GET: 18,
@@ -79,6 +81,8 @@ export const OP = Object.freeze({
   MANIFEST_PUBLISHED: 68,
   MANIFEST_FAILED: 69,
   MAINTAIN: 70,
+  CHECKPOINT_READ_CHUNK: 71,
+  CHECKPOINT_ATTACH_EXT: 72,
 });
 
 export const STATUS = Object.freeze({

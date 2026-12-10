@@ -231,6 +231,8 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name);
 AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h);
 AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                      uint8_t *buf, size_t len, size_t *out_read);
+AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
+                                        int seg_kind, void **out_base, size_t *out_len);
 AdmStatus adm_store_handle_file_size(AdmStoreHandle *h, const char *fname, uint64_t *out_size);
 AdmStatus adm_store_handle_write_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                       const uint8_t *buf, size_t len, bool create_if_missing);

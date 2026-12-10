@@ -160,6 +160,15 @@ export interface OpenOptions {
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
+  /** Optional pre-replay SearchDef definitions delivered via OP-OPEN-DEFS before replay (Design §6.2). */
+  searchDefs?: Array<{
+    tableId: bigint | number;
+    defVersion: bigint | number;
+    fields: Array<[bigint | number, number]>;
+    hasRank?: boolean;
+    rankCol?: bigint | number;
+    rankDesc?: boolean;
+  }>;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -402,7 +411,7 @@ export class AlienDBMobile {
   search(req: SearchRequest): Promise<SearchResult>;
   vectorSearch(req: VectorSearchRequest): Promise<VectorHit[]>;
   maintain(args: MvValue[]): Promise<MvValue>;
-  maintainCheckpoint(): Promise<CheckpointResult>;
+  maintainCheckpoint(options?: { signal?: AbortSignal }): Promise<CheckpointResult>;
   syncCreateGroup(groupId: bigint): Promise<SyncBindResult>;
   syncJoin(groupId: bigint): Promise<SyncBindResult>;
   syncPass(peerId: string, passId: bigint, budgetRoundTrips?: bigint): Promise<SyncPassResult>;
