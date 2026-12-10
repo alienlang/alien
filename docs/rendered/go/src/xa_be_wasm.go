@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 262 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -623,7 +623,8 @@ func xaBeWasmIntrinsicSigs(m any) any {
 	__th_5 := xaSbPut("rt_wasm_host_read", []any{"i64"}, __th_4)
 	__th_6 := xaSbPut("rt_wasm_host_exit", nil, __th_5)
 	__th_7 := xaSbPut("rt_wasm_clock_ns", []any{"i64"}, __th_6)
-	return xaSbPut("rt_wasm_wall_ns", []any{"i64"}, __th_7)
+	__th_8 := xaSbPut("rt_wasm_wall_ns", []any{"i64"}, __th_7)
+	return xaSbPut("rt_wasm_stack_trap", nil, __th_8)
 }
 
 // Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -1323,6 +1324,16 @@ func xaBeWasmRtOverrideRoutines() any {
 				266240,
 			},
 			[]any{alSym("tc-store"), alSym("stack-limit"), 266240},
+			[]any{alSym("ret")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_sb_stack_err",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_wasm_stack_trap"},
 			[]any{alSym("ret")},
 		},
 	}
@@ -2283,7 +2294,7 @@ func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any) any 
 	}
 }
 
-// Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
+// Arithmetic, memory, and non-allocating string-print helpers the lowering calls.
 func xaBeWasmRtHelperRoutines() any {
 	return []any{
 		[]any{
@@ -2488,44 +2499,125 @@ func xaBeWasmRtHelperRoutines() any {
 				[]any{alSym("ret")},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_wasm_write_all",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("buf"), alSym("i64")},
+				[]any{alSym("n"), alSym("i64")},
+			},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("off"), alSym("i64"), 0}},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("off"), alSym("n")},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("rc"),
+								alSym("i64"),
+								[]any{
+									alSym("call"),
+									"rt_wasm_host_write",
+									alSym("fd"),
+									[]any{alSym("+"), alSym("buf"), alSym("off")},
+									[]any{alSym("-"), alSym("n"), alSym("off")},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("rc"), -4},
+							[]any{alSym("continue")},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<="), alSym("rc"), 0},
+								[]any{alSym("break")},
+								[]any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), alSym("rc")}},
+							},
+						},
+					},
+				},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_wasm_print_str_sp",
+			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("s"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}},
+				[]any{
+					alSym("call-void"),
+					"rt_wasm_write_all",
+					alSym("fd"),
+					[]any{alSym("+"), alSym("obj"), 16},
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+				},
+				[]any{
+					alSym("call-void"),
+					"rt_wasm_write_all",
+					alSym("fd"),
+					[]any{alSym("sym-addr"), "rt_wasm_sp_nl"},
+					1,
+				},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_wasm_print_str_fd",
+			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("s"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}}},
+				[]any{
+					alSym("call-void"),
+					"rt_wasm_write_all",
+					alSym("fd"),
+					[]any{alSym("+"), alSym("obj"), 16},
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+				},
+				[]any{
+					alSym("call-void"),
+					"rt_wasm_write_all",
+					alSym("fd"),
+					[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_sp_nl"}, 1},
+					1,
+				},
+				[]any{alSym("ret"), alSym("s")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_wasm_print_nl_fd",
+			[]any{[]any{alSym("fd"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("call-void"),
+				"rt_wasm_write_all",
+				alSym("fd"),
+				[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_sp_nl"}, 1},
+				1,
+			},
+			[]any{alSym("ret"), []any{nil}},
+		},
 	}
-}
-
-// Names of every Alien-S override routine for `caps` and `rt-set` (they replace same-named portable runtime routines).
-func xaBeWasmOverrideNamesFor(caps any, rtSet any) any {
-	return xaBeWasmRoutineNames(
-		xaAppendFast(
-			xaBeWasmFilterPresentForms(xaBeWasmRtOverrideRoutines(), rtSet, nil),
-			xaBeWasmRtDietOverrides(caps, rtSet),
-		),
-		map[any]any{},
-	)
-}
-
-// Collect routine names of a form list into a set.
-func xaBeWasmRoutineNames(forms any, m any) any {
-	if (forms == nil) {
-		return m
-	} else {
-		return xaBeWasmRoutineNames(alTail(forms), alPut(m, xaAirRtRoutineName(alHead(forms)), true))
-	}
-}
-
-// Lower all wasm-specific Alien-S routines (including closed-world diet overrides) with runtime-wide signatures.
-func xaBeWasmLowerOwnFor(td any, caps any, rtSet any) any {
-	own := xaAppendFast(
-		xaBeWasmRtSysRoutines(),
-		xaAppendFast(
-			xaBeWasmFilterPresentForms(xaBeWasmRtOverrideRoutines(), rtSet, nil),
-			xaAppendFast(
-				xaBeWasmRtDietOverrides(caps, rtSet),
-				xaAppendFast(xaBeWasmRtHelperRoutines(), xaBeWasmRtFfiRoutines()),
-			),
-		),
-	)
-	all := xaAppendFast(xaAirRtFullMergedFormsFor(td), own)
-	sigs := xaBeWasmIntrinsicSigs(xaAirRtScanModSigs(all, xaAirRtDefaultSigs()))
-	return xaAirRtLowerRoutines(own, td, sigs)
 }
 
 // Index of a callable by name (error when missing).
@@ -3120,7 +3212,7 @@ func xaBeWasmSt64KBody(off any, mc any) any {
 // Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
 func xaBeWasmProBody(ng any, mc any) any {
 	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
-	err := func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
+	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
 		[]any{126, 127, 127},
 		xaBeWasmAsm(
@@ -3175,7 +3267,7 @@ func xaBeWasmProBody(ng any, mc any) any {
 // Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
 func xaBeWasmPro0Body(ng any, mc any) any {
 	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
-	err := func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
+	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
 		[]any{126, 127},
 		xaBeWasmAsm(
@@ -4317,11 +4409,22 @@ func xaBeWasmGenRtInit(mc any) any {
 		i64(xaBeWasmMg(mc, "nursery")),
 		callFn("rt_init_main_tc", mc),
 		xaBeWasmInitCallProg(mc),
+		xaBeWasmInitGcStress(mc),
 		i32(2),
 		gset(xaBeWasmGInited()),
 		xaBeWasmInitCatch(mc),
 	)
 	return []any{"__wasm_rt_init", nil, nil, nil, a}
+}
+
+// Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init.
+// local
+func xaBeWasmInitGcStress(mc any, acc any) any {
+	if (alTruthy(alGet(alGet(mc, "caps"), "uses-heap")) && (!(xaBeWasmFnInfo("rt_gc_run", mc) == nil))) {
+		return xaBeWasmAsm(acc, gget(xaBeWasmGGcStress()), if_(64), callFn("rt_gc_run", mc), end())
+	} else {
+		return acc
+	}
 }
 
 // Emit `call xa_init_program` only when the program actually has startup symbols, BigInts, quotes, or top-level forms.
@@ -4953,6 +5056,8 @@ func xaBeWasmOwnData() any {
 		[]any{48, xaBeWasmMsgOob()},
 		[]any{0, "rt_wasm_msg_stk"},
 		[]any{48, xaBeWasmMsgStk()},
+		[]any{0, "rt_wasm_sp_nl"},
+		[]any{48, " \n"},
 		[]any{50},
 		[]any{0, "rt_wasm_image_end"},
 	}
@@ -5034,17 +5139,6 @@ func xaBeWasmRegNamed(specs any, idx any, mc any) any {
 			alWrap((idx + 1)),
 			alPut(mc, "fns", alPut(alGet(mc, "fns"), nth(0, s), []any{idx, nth(1, s), nth(2, s), nil})),
 		)
-	}
-}
-
-// Drop runtime functions that a wasm override replaces.
-func xaBeWasmDropOverridden(fns any, names any, acc any) any {
-	if (fns == nil) {
-		return reverse(acc)
-	} else if (!(alGet(names, xaAirFnName(alHead(fns))) == nil)) {
-		return xaBeWasmDropOverridden(alTail(fns), names, acc)
-	} else {
-		return xaBeWasmDropOverridden(alTail(fns), names, alCons(alHead(fns), acc))
 	}
 }
 
@@ -5214,17 +5308,18 @@ func xaBeWasmThunkRecs(ord any, mc any, acc any) any {
 	}
 }
 
-// Stub records from stub specs.
+// Stub records from stub specs (dead stubs with unrooted deps use a placeholder; `xa-be-wasm-verify-live-stubs` fails closed if reachable).
 func xaBeWasmStubRecs(specs any, mc any, acc any) any {
 	if (specs == nil) {
 		return reverse(acc)
 	} else {
 		s := alHead(specs)
-		b := xaBeWasmStubBody(nth(0, s), mc)
+		nm := nth(0, s)
+		b := func() any { if (xaBeWasmStubMissingDep(nm, mc) == nil) { return xaBeWasmStubBody(nm, mc) }; return []any{nil, xaObjWasmUnreachable(nil)} }()
 		return xaBeWasmStubRecs(
 			alTail(specs),
 			mc,
-			alCons([]any{nth(0, s), nth(3, s), nth(4, s), nth(0, b), nth(1, b)}, acc),
+			alCons([]any{nm, nth(3, s), nth(4, s), nth(0, b), nth(1, b)}, acc),
 		)
 	}
 }
@@ -5432,24 +5527,21 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	wasi := xaTgtWasiP(td)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
 	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
+	lmod2 := xaBeWasmSpecPrintMod(lmod1, dataMap)
 	bcloTbl := xaAirRtBcloTable()
-	bcloRefs0 := xaAirRtCollectBcloRefs(lmod1, cmod)
+	bcloRefs0 := xaAirRtCollectBcloRefs(lmod2, cmod)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-	caps0 := xaBeWasmAnalyzeCaps(lmod1, dataMap, exps, exts, bcloFlbls)
-	extraRoots := xaBeWasmExtraRoots(hasFfi, bcloFlbls, caps0, cmod)
-	rtPr := xaAirRtShakenModAndLblMapOpts(td, lmod1, extraRoots, nil)
-	rtMod := alHead(rtPr)
-	rtLblMap := alTail(rtPr)
-	bcloRefs1 := xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod))
-	rtModData := xaAirModData(rtMod)
-	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
-	cmod1 := xaAirPreinternDataLoop(rtModData, cmod)
-	rtSet := xaBeWasmFnNameSet(xaAirModFuncs(rtMod), map[any]any{})
-	caps := xaBeWasmRefineCapsFromRt(caps0, rtMod, rtSet)
-	ownFns := xaBeWasmLowerOwnFor(td, caps, rtSet)
-	ovr := xaBeWasmOverrideNamesFor(caps, rtSet)
-	ufns := xaAirModFuncs(lmod1)
-	rfns := xaBeWasmDropOverridden(xaAirModFuncs(rtMod), ovr, nil)
+	caps0 := xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls)
+	rtBuilt := xaBeWasmBuildRt(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0)
+	rfns := nth(0, rtBuilt)
+	ownFns := nth(1, rtBuilt)
+	rtDm := nth(2, rtBuilt)
+	rtLblMap := nth(3, rtBuilt)
+	rtModData := nth(4, rtBuilt)
+	caps := nth(5, rtBuilt)
+	bcloRefs1 := nth(6, rtBuilt)
+	cmod1 := func() any { if (rtModData == nil) { return cmod }; return xaAirPreinternDataLoop(rtModData, cmod) }()
+	ufns := xaAirModFuncs(lmod2)
 	wasiImps := xaBeWasmWasiImports(wasi)
 	nwi := xaListLen(wasiImps)
 	ei := xaBeWasmExtImports(exts, nwi, nil, map[any]any{})
@@ -5581,6 +5673,7 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	mmapBase := nth(4, dl)
 	mc4 := nth(5, dl)
 	liveSeen := nth(6, dl)
+	_vstubs := xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4)
 	thunks := xaBeWasmThunkRecs(alGet(mc4, "thunk-ord"), mc4, nil)
 	allRecs := xaAppendFast(preRecs, thunks)
 	fin := xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, nil, nil)

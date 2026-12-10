@@ -2316,6 +2316,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
     "src/xa_be_wasm_vec.aln",
+    "src/xa_be_wasm_diet.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_newtype.aln",
@@ -3603,6 +3604,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       "p12-wasm32-opt-w2",
       "",
       xrt_aln_script(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{120}
+    ),
+    xrt_cmd_job(
+      "p2b-wasm-diet-speed",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", nullptr),
       env,
       wd,
       int64_t{120}
