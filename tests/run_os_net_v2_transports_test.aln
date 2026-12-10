@@ -976,6 +976,152 @@
                  (err-eq-p (ws/os-net-ws-verify-101-upgrade r-proto ws-key) "ERR_NET_PROTO")
                  (res/ok-p (ws/os-net-ws-verify-101-upgrade r-toklist ws-key))))))))
 
+;; Feed n consecutive interim 103 HEADERS frames on stream sid to test the interim cap.
+(def- feed-interims ((st h3/H3ConnState) (sid i64) (blk str) (n i64)) -> (res/Result h3/H3ConnState str)
+  (if (fx<= n 0)
+    (res/Ok st)
+    (match (h3/os-net-h3-on-req-frame st sid (h3/H3FrmHeaders blk))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (feed-interims st1 sid blk (fx- n 1))))))
+
+;; Section 5c: Protocol hardening regressions for NDP spoofing/T1 clock jump and H3/DNS bounds.
+(def- test-hardening-ndp-h3-dns () -> i64 !io
+  (let* ((own-mac (l2/l2l3-mac-bytes 2 0 0 0 0 1))
+         (peer-mac (l2/l2l3-mac-bytes 2 0 0 0 0 2))
+         (own6 (ip6-raw "2606:4700:4700::10"))
+         (ll6 (ip6-raw "fe80::10"))
+         (gw6 (ip6-raw "fe80::1"))
+         (peer6 (ip6-raw "2606:4700:4700::20"))
+         (offlink-src (ip6-raw "2607:f8b0:4005:80b::200e"))
+         (lf (ip6/make-linkfactsv6 1 1 t nil own-mac own6 64 gw6 ll6 1500))
+         (c0 (ip6/os-net-ndp-cache-new nil 1 1000))
+         (c-pend (cdr (ip6/os-net-ndp-try-solicit lf c0 gw6 1000)))
+         ;; (1) Off-link NA source must be dropped even when target is pending
+         (offlink-na (mk-na-ip6 offlink-src ll6 255 (ip6/NDP-FLAG-SOLICITED) gw6
+                                (cat (bs (list 2 1)) peer-mac)))
+         (offlink-na-drop (match (ip6/os-net-ipv6-handle-eth-frame lf c-pend peer-mac offlink-na 1010)
+                            ((ip6/Ipv6RxDrop _ c-after)
+                             (null (ip6/os-net-ndp-cache-lookup lf c-after gw6 1010)))
+                            (_ nil)))
+         ;; (2) Self-MAC reflection on NS and ICMPv6 Echo Request must be dropped
+         (ns-self-body (cat (bs (list 0 0 0 0)) own6 (bs (list 1 1)) own-mac))
+         (ns-self-pkt (mk-raw-ip6 peer6 (ip6/os-net-ipv6-solicited-node-mcast own6) 58 255
+                                  (ip6/os-net-icmpv6-build peer6 (ip6/os-net-ipv6-solicited-node-mcast own6)
+                                                           135 0 ns-self-body)))
+         (echo-self-pkt (mk-raw-ip6 peer6 own6 58 255
+                                    (ip6/os-net-icmpv6-build peer6 own6 128 0 "abcd")))
+         (self-mac-drops (and (match (ip6/os-net-ipv6-handle-eth-frame lf c0 own-mac ns-self-pkt 1000)
+                                ((ip6/Ipv6RxDrop _ _) t) (_ nil))
+                              (match (ip6/os-net-ipv6-handle-eth-frame lf c0 own-mac echo-self-pkt 1000)
+                                ((ip6/Ipv6RxDrop _ _) t) (_ nil))))
+         ;; (3) T1 clock-discontinuity flush on os-net-ndp-try-solicit + martian target rejection
+         (t1-c0 (ip6/os-net-ndp-cache-new t 1 1000))
+         (t1-pend (cdr (ip6/os-net-ndp-try-solicit lf t1-c0 gw6 1000)))
+         (t1-na (mk-na-ip6 gw6 ll6 255 (ip6/NDP-FLAG-SOLICITED) gw6 (cat (bs (list 2 1)) peer-mac)))
+         (t1-res (match (ip6/os-net-ipv6-handle-eth-frame lf t1-pend peer-mac t1-na 1010)
+                   ((ip6/Ipv6RxNdpNaResolved _ _ cr) cr) (_ t1-pend)))
+         (t1-jump (ip6/os-net-ndp-try-solicit lf t1-res peer6 500))
+         (t1-flushed-ok (and (not (null (car t1-jump)))
+                             (null (ip6/os-net-ndp-cache-lookup lf (cdr t1-jump) gw6 500))))
+         (mcast-sol (ip6/os-net-ndp-try-solicit lf c0 (ip6-raw "ff02::1") 1000))
+         (own-sol (ip6/os-net-ndp-try-solicit lf c0 own6 1000))
+         (martian-ns-ok (and (null (car mcast-sol))
+                             (null (car own-sol))
+                             (res/err-p (ip6/os-net-ndp-build-ns-frame own-mac ll6 (ip6-raw "ff02::1")))
+                             (res/err-p (ip6/os-net-ndp-build-ns-frame own-mac ll6 (ip6-raw "::")))))
+         ;; (4) H3 QPACK negative Base (S=1, DeltaBase=0) rejected ERR_NET_PROTO
+         (qpack-neg-base (h3/os-net-h3-qpack-decode-static (bs (list 0 128))))
+         ;; (5) H3 uni-stream ID validation & sentinel collision
+         (h0 (h3/os-net-h3-conn-new 4))
+         (h-ctrl (match (h3/os-net-h3-on-peer-uni-open h0 3 0) ((res/Ok c) c) ((res/Err _) h0)))
+         (h-qenc (match (h3/os-net-h3-on-peer-uni-open h-ctrl 7 2) ((res/Ok c) c) ((res/Err _) h-ctrl)))
+         (h-all (match (h3/os-net-h3-on-peer-uni-open h-qenc 11 3) ((res/Ok c) c) ((res/Err _) h-qenc)))
+         (uni-id-ok (and (err-eq-p (h3/os-net-h3-on-peer-uni-open h0 -1 0) "ERR_NET_PROTO")
+                         (err-eq-p (h3/os-net-h3-on-peer-uni-open h0 4 0) "ERR_NET_PROTO")
+                         (err-eq-p (h3/os-net-h3-on-peer-uni-open h-ctrl 3 2) "ERR_NET_PROTO")
+                         (err-eq-p (h3/os-net-h3-on-peer-uni-close h0 -1) "ERR_ARG")
+                         (err-eq-p (h3/os-net-h3-on-peer-uni-close h-all -1) "ERR_ARG")))
+         ;; (6) H3 SETTINGS known key with 62-bit value >= 2^60 saturates positive (not -2);
+         ;;     retired stream rejects unknown frame; interim 1xx capped at 8; negative storage rejected
+         (set-62b-pl (bs (list 6 255 255 255 255 255 255 255 255)))
+         (set-62b-frm (match (h3/os-net-h3-encode-frame 4 set-62b-pl) ((res/Ok b) b) ((res/Err _) "")))
+         (set-62b-ok (match (h3/os-net-h3-skipper-feed (h3/os-net-h3-skipper-new) set-62b-frm)
+                       ((res/Ok p)
+                        (match (car (cdr p))
+                          ((h3/H3FrmSettings ps)
+                           (and (fx= (length ps) 1)
+                                (fx= (car (car ps)) 6)
+                                (fx= (cdr (car ps)) 1152921504606846975)))
+                          (_ nil)))
+                       ((res/Err _) nil)))
+         (h-s1 (match (h3/os-net-h3-admit-stream h-all 1024) ((res/Ok p) (car p)) ((res/Err _) h-all)))
+         (h-ret-w (h3/os-net-h3-retire-worker h-s1 0))
+         (hdr-103 (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "103"))) ((res/Ok b) b) ((res/Err _) "")))
+         (int-8 (feed-interims h-s1 0 hdr-103 8))
+         (int-9 (match int-8 ((res/Ok s) (h3/os-net-h3-on-req-frame s 0 (h3/H3FrmHeaders hdr-103))) ((res/Err e) (res/Err e))))
+         ;; (7) DNS validate-outcome rejects unsupported qtypes (e.g., TXT=16)
+         (txt-wire (mk-dns-wire 42 "example.com" 16 0 nil))
+         (dns-qtype-err (ndns/os-net-dns-validate-outcome txt-wire "example.com" 16 t 42 1232)))
+    (run-section "5c. Protocol Hardening Regressions (NDP, H3 & DNS)"
+      (list
+        (ck "NDP-NA-OFFLINK: off-link NA source dropped without resolving pending entry" offlink-na-drop)
+        (ck "NDP-SELF-MAC: NS and ICMPv6 Echo with eth_src_mac == own_mac dropped" self-mac-drops)
+        (ck "NDP-T1-DISCONT: os-net-ndp-try-solicit flushes T1 cache on clock discontinuity" t1-flushed-ok)
+        (ck "NDP-MARTIAN-TARGET: solicit/build-ns reject multicast/unspecified/own target" martian-ns-ok)
+        (ck "H3-QPACK-NEG-BASE: QPACK S=1 DeltaBase=0 (negative Base) rejected ERR_NET_PROTO"
+            (err-eq-p qpack-neg-base "ERR_NET_PROTO"))
+        (ck "H3-UNI-STREAM-ID: negative/non-server-uni/duplicate uni stream-id rejected" uni-id-ok)
+        (ck "H3-SET-62B-VAL: known SETTINGS key with 62-bit value >= 2^60 saturates positive" set-62b-ok)
+        (ck "H3-RETIRED-FRAME: retired H3-PHASE-DONE stream rejects unknown frames ERR_STATE"
+            (err-eq-p (h3/os-net-h3-on-req-frame h-ret-w 0 (h3/H3FrmUnknownSkipped 33 0)) "ERR_STATE"))
+        (ck "H3-INTERIM-CAP: 8 interim 1xx accepted, 9th rejected ERR_NET_PROTO"
+            (and (res/ok-p int-8) (err-eq-p int-9 "ERR_NET_PROTO")))
+        (ck "H3-NEG-STORAGE: negative storage-bytes rejected ERR_ARG"
+            (err-eq-p (h3/os-net-h3-admit-stream h-all -100) "ERR_ARG"))
+        (ck "DNS-QTYPE-GUARD: validate-outcome rejects non-A/AAAA qtype ERR_ARG"
+            (err-eq-p dns-qtype-err "ERR_ARG"))))))
+
+;; Section 5d: Protocol hardening regressions for WS 101 smuggling, KeyUpdate on Pong & outbound codec.
+(def- test-hardening-ws () -> i64 !io
+  (let* ((ws-key "dGhlIHNhbXBsZSBub25jZQ==")
+         (want-acc (ws/os-net-ws-compute-accept ws-key))
+         (r-dup-acc (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         "Sec-WebSocket-Accept: " want-acc "\r\nSec-WebSocket-Accept: bogus\r\n\r\n"))
+         (r-dup-upg (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n"
+                         "Connection: Upgrade\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-multi-conn (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\n"
+                            "Connection: keep-alive\r\nConnection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-lf-status (cat "HTTP/1.1 101 \nInjected: 1\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-huge-head (cat "HTTP/1.1 101 Switching\r\nX-Pad: " (repeat-byte 65 17000) "\r\n\r\n"))
+         (sess0 (match (ws/os-net-ws-session-new 1024 "") ((res/Ok p) (car p))
+                  ((res/Err _) (ws/make-wsduplexsession (wsc/os-net-ws-decoder-new 1024) 1 nil nil nil nil nil 0 nil nil 0 0 nil 0 (wsc/os-net-ws-utf8-init) -1000 0))))
+         (sess-ku-owed (ws/os-net-ws-session-notify-key-update sess0))
+         (pong-ku-ok (match (ws/os-net-ws-session-try-pong sess-ku-owed 1000 "1234" "p")
+                       ((res/Ok p)
+                        (let ((s1 (car p)))
+                          (and (fx= (ws/wsduplexsession-tx-key-updates s1) 1)
+                               (fx= (ws/wsduplexsession-tx-gen s1) 2)
+                               (not (ws/wsduplexsession-tx-update-owed s1)))))
+                       ((res/Err _) nil))))
+    (run-section "5d. Protocol Hardening Regressions (WS 101, Pong KeyUpdate & Outbound Codec)"
+      (list
+        (ck "WS-101-DUP-HDR: duplicate Sec-WebSocket-Accept & duplicate Upgrade rejected ERR_NET_PROTO"
+            (and (err-eq-p (ws/os-net-ws-verify-101-upgrade r-dup-acc ws-key) "ERR_NET_PROTO")
+                 (err-eq-p (ws/os-net-ws-verify-101-upgrade r-dup-upg ws-key) "ERR_NET_PROTO")))
+        (ck "WS-101-MULTI-CONN: multi-line Connection headers accepted per RFC 9110"
+            (res/ok-p (ws/os-net-ws-verify-101-upgrade r-multi-conn ws-key)))
+        (ck "WS-101-STATUS-CTL: bare LF in 101 status reason phrase rejected ERR_NET_PROTO"
+            (err-eq-p (wsc/os-net-ws-parse-101-response r-lf-status) "ERR_NET_PROTO"))
+        (ck "WS-101-HEAD-CAP: oversized > 16 KiB 101 response head rejected ERR_SIZE"
+            (err-eq-p (wsc/os-net-ws-parse-101-response r-huge-head) "ERR_SIZE"))
+        (ck "WS-PONG-KEYUPDATE: try-pong runs owed TLS KeyUpdate before TX" pong-ku-ok)
+        (ck "WS-ENCODE-VALID: reserved/out-of-range opcode & bad UTF-8 Close reason rejected ERR_ARG"
+            (and (err-eq-p (wsc/os-net-ws-encode-client-frame t 3 "1234" "x") "ERR_ARG")
+                 (err-eq-p (wsc/os-net-ws-encode-client-frame t 17 "1234" "x") "ERR_ARG")
+                 (err-eq-p (wsc/os-net-ws-encode-close-frame "1234" 1000 (bs (list 255 254))) "ERR_ARG")))))))
+
 ;; Entrypoint running all Wave 2 adversarial test sections.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((f1 (test-ipv6-dns-and-zones))
@@ -984,7 +1130,9 @@
          (f4 (test-h3-and-quic))
          (f5a (test-review-regressions-h3-net))
          (f5b (test-review-regressions-ws))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5a f5b))))
+         (f5c (test-hardening-ndp-h3-dns))
+         (f5d (test-hardening-ws))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5a f5b) (fx+ f5c f5d)))))
     (if (fx= tot 0)
       (progn
         (print "[PASS] run_os_net_v2_transports_test: all Wave 2 IPv6/NDP, AAAA, Duplex WS/ALNR, H3 & QUIC checks OK")
