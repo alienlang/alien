@@ -54,7 +54,7 @@ def desktop_world_safe (w : DesktopWorld) : Prop :=
   OsUiCompositorSafety.validScreen w.sw w.sh w.sth /\
   (w.sess.framedRo = 0 \/ w.sess.framedRo = 1) /\
   (w.sess.quarantined = 0 \/ w.sess.quarantined = 1) /\
-  (w.sess.lockState = 1 \/ w.sess.lockState = 2 \/ w.sess.lockState = 3 \/ w.sess.lockState = 4) /\
+  (w.sess.lockState = 0 \/ w.sess.lockState = 1 \/ w.sess.lockState = 2 \/ w.sess.lockState = 3 \/ w.sess.lockState = 4) /\
   (w.secureMode = 0 \/ w.secureMode = 1) /\
   (0 <= w.presentedEpoch /\ w.presentedEpoch <= OsUiMediaSmSafety.MSM_MAX_ID) /\
   (OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_fenced_p_typed
@@ -65,9 +65,9 @@ def desktop_world_safe (w : DesktopWorld) : Prop :=
     w.stripIndicatorLatched = 1 /\ 1 <= w.armEpoch /\ w.armEpoch <= w.presentedEpoch /\
     w.presentedEpoch <= OsUiMediaSmSafety.MSM_MAX_ID)
 
--- Canonical booted DesktopWorld (initial LOCKING(3) state awaiting lock-frame presentation handoff).
+-- Canonical cold-booted DesktopWorld (initial NEVER-UNLOCKED(0) state matching runtime cold boot).
 def desktopWorldInit : DesktopWorld :=
-  { sess := { bootId := 1, nowMs := 1000, framedRo := 0, lockState := 3,
+  { sess := { bootId := 1, nowMs := 1000, framedRo := 0, lockState := 0,
               quarantined := 0, pendingHandoff := 1, camLatched := 0, micLatched := 0 },
     sw := 1280, sh := 800, sth := 40,
     secureMode := 1, focusedDom := 0,
@@ -159,13 +159,14 @@ def stepDesktopWorld (w : DesktopWorld) : DesktopEvent -> DesktopWorld
       else
         w
   | DesktopEvent.framedLatch =>
+      -- V1 G7: framed_ro latches sticky framedRo and revokes all capture permits (mediaRevoked),
+      -- while preserving existing camera/mic indicator latches (camLatched, micLatched, stripIndicatorLatched).
       let nf := OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_next_framed_ro_typed 1 w.sess.framedRo 1
       { w with
-        sess := { w.sess with framedRo := nf, pendingHandoff := 0, camLatched := 0, micLatched := 0 },
+        sess := { w.sess with framedRo := nf, pendingHandoff := 0 },
         secureMode := 1,
         focusedDom := 0,
         media := mediaRevoked w.media,
-        stripIndicatorLatched := 0,
         consentGrantActive := 0 }
   | DesktopEvent.watchdogFence =>
       { w with
@@ -201,9 +202,9 @@ def runDesktopTrace (w : DesktopWorld) : List DesktopEvent -> DesktopWorld
 private theorem inFix61_of_01 {x : Int} (h : x = 0 \/ x = 1) : OsUiSessionSmSafety.inFix61 x := by
   unfold OsUiSessionSmSafety.inFix61; rcases h with rfl | rfl <;> omega
 
-private theorem inFix61_of_lock {x : Int} (h : x = 1 \/ x = 2 \/ x = 3 \/ x = 4) :
+private theorem inFix61_of_lock {x : Int} (h : x = 0 \/ x = 1 \/ x = 2 \/ x = 3 \/ x = 4) :
     OsUiSessionSmSafety.inFix61 x := by
-  unfold OsUiSessionSmSafety.inFix61; rcases h with rfl | rfl | rfl | rfl <;> omega
+  unfold OsUiSessionSmSafety.inFix61; rcases h with rfl | rfl | rfl | rfl | rfl <;> omega
 
 private theorem next_framed_01 (a b c : Int) :
     OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_next_framed_ro_typed a b c = 0 \/
@@ -214,16 +215,17 @@ private theorem next_framed_01 (a b c : Int) :
   . left; rfl
 
 private theorem handoff_next_lock_valid {lk kind : Int}
-    (hlk : lk = 1 \/ lk = 2 \/ lk = 3 \/ lk = 4) :
+    (hlk : lk = 0 \/ lk = 1 \/ lk = 2 \/ lk = 3 \/ lk = 4) :
+    OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed lk kind = 0 \/
     OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed lk kind = 1 \/
     OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed lk kind = 2 \/
     OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed lk kind = 3 \/
     OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed lk kind = 4 := by
   unfold OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed
   split
-  . right; left; rfl
+  . right; right; left; rfl
   . split
-    . left; rfl
+    . right; left; rfl
     . exact hlk
 
 private theorem unlocked_live_implies_fenced_zero (f lk q p : Int) :
@@ -260,7 +262,7 @@ theorem desktop_world_init_safe : desktop_world_safe desktopWorldInit := by
   dsimp only
   refine ⟨by unfold OsUiSessionSmSafety.inFix61; omega,
           by unfold OsUiCompositorSafety.validScreen; omega,
-          Or.inl rfl, Or.inl rfl, Or.inr (Or.inr (Or.inl rfl)), Or.inr rfl,
+          Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl,
           ⟨by omega, by unfold OsUiMediaSmSafety.MSM_MAX_ID; omega⟩,
           fun _ => ⟨rfl, rfl⟩,
           fun hp => absurd hp (by omega)⟩
@@ -272,7 +274,7 @@ theorem desktop_world_step_preserves_safe (w : DesktopWorld) (ev : DesktopEvent)
   cases ev with
   | reboot nb nn rf hnn hrf =>
     dsimp only [stepDesktopWorld, OsUiSessionSmSafety.applySessionStep, desktop_world_safe, mediaRevoked]
-    refine ⟨?_, hvscr, next_framed_01 1 w.sess.framedRo rf, hq, Or.inr (Or.inl rfl), Or.inr rfl,
+    refine ⟨?_, hvscr, next_framed_01 1 w.sess.framedRo rf, hq, Or.inr (Or.inr (Or.inl rfl)), Or.inr rfl,
             ⟨hp0, hpmax⟩, fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
     unfold OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_clock_next_now_typed
     split
@@ -288,7 +290,7 @@ theorem desktop_world_step_preserves_safe (w : DesktopWorld) (ev : DesktopEvent)
   | unlockBegin lr =>
     dsimp only [stepDesktopWorld, OsUiSessionSmSafety.applySessionStep, desktop_world_safe, mediaRevoked]
     split
-    . refine ⟨hnow, hvscr, hfr, hq, Or.inr (Or.inr (Or.inr rfl)), hsm, ⟨hp0, hpmax⟩,
+    . refine ⟨hnow, hvscr, hfr, hq, Or.inr (Or.inr (Or.inr (Or.inr rfl))), hsm, ⟨hp0, hpmax⟩,
               fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
     . refine ⟨hnow, hvscr, hfr, hq, hlk, hsm, ⟨hp0, hpmax⟩, fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
   | presentHandoff ver sub hsub ag hag fcls =>
@@ -359,7 +361,7 @@ theorem desktop_world_step_preserves_safe (w : DesktopWorld) (ev : DesktopEvent)
             fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
   | watchdogFence =>
     dsimp only [stepDesktopWorld, desktop_world_safe, mediaRevoked]
-    refine ⟨hnow, hvscr, hfr, hq, Or.inr (Or.inr (Or.inl rfl)), Or.inr rfl, ⟨hp0, hpmax⟩,
+    refine ⟨hnow, hvscr, hfr, hq, Or.inr (Or.inr (Or.inr (Or.inl rfl))), Or.inr rfl, ⟨hp0, hpmax⟩,
             fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
   | quarantine =>
     dsimp only [stepDesktopWorld, desktop_world_safe, mediaRevoked]
@@ -368,13 +370,14 @@ theorem desktop_world_step_preserves_safe (w : DesktopWorld) (ev : DesktopEvent)
   | sakTeardown =>
     dsimp only [stepDesktopWorld, OsUiSessionSmSafety.applySessionStep, desktop_world_safe, mediaRevoked]
     have hsak := (OsUiSessionSmSafety.sak_next_lock_always_fenced w.sess.lockState w.sess.framedRo w.sess.quarantined).1
-    have hlk' : OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 1 \/
+    have hlk' : OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 0 \/
+                OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 1 \/
                 OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 2 \/
                 OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 3 \/
                 OsUiSessionSmExtracted.os_ui_session_sm_os_ui_ssm_sak_next_lock_typed w.sess.lockState w.sess.framedRo = 4 := by
       rcases hsak with h2 | h3
-      . exact Or.inr (Or.inl h2)
-      . exact Or.inr (Or.inr (Or.inl h3))
+      . exact Or.inr (Or.inr (Or.inl h2))
+      . exact Or.inr (Or.inr (Or.inr (Or.inl h3)))
     refine ⟨hnow, hvscr, hfr, hq, hlk', Or.inr rfl, ⟨hp0, hpmax⟩,
             fun _ => ⟨rfl, rfl⟩, fun hp => absurd hp (by omega)⟩
 
@@ -558,7 +561,7 @@ theorem desktop_world_cert_and_protocol_composition
   have hcert2 := AlienOsDesktopCert.manifest_permanent_confinement
   have hlk_in : OsUiHwSmSafety.inFix61 w.sess.lockState := by
     unfold OsUiHwSmSafety.inFix61
-    rcases hsafe.2.2.2.2.1 with h | h | h | h <;> omega
+    rcases hsafe.2.2.2.2.1 with h | h | h | h | h <;> omega
   have hhw := OsUiHwSmSafety.p3_fault_blocks_lock_completion_until_fresh_latch
     w.sess.lockState 0 1 0 fence_gen ks_gen
     hlk_in (by unfold OsUiHwSmSafety.inFix61; omega) hf hks (Or.inl rfl) hpos
@@ -635,7 +638,7 @@ theorem alien_os_desktop_end_to_end_security
         (by unfold OsUiSessionSmSafety.inFix61; omega) (by omega)
     rw [hclk]; rfl
   have h_w1 : w1.sess.nowMs = 1000 := by rw [h_w1_eq]; rfl
-  have h_w2_eq : w2 = { w0 with sess := { w0.sess with lockState := 2, pendingHandoff := 0 }, secureMode := 1, focusedDom := 0, media := mediaRevoked w0.media } := by
+  have h_w2_eq : w2 = { w0 with sess := { w0.sess with lockState := 0, pendingHandoff := 0 }, secureMode := 1, focusedDom := 0, media := mediaRevoked w0.media } := by
     change stepDesktopWorld w1 (DesktopEvent.presentHandoff 1 1 1 1 1 1) = _
     rw [h_w1_eq]; rfl
   have h_w3_eq : w3 = { w0 with sess := { w0.sess with lockState := 4, pendingHandoff := 2 }, secureMode := 1, focusedDom := 0, media := mediaRevoked (mediaRevoked w0.media) } := by
