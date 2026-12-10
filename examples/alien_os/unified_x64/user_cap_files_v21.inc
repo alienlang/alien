@@ -131,7 +131,7 @@ static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap) {
     const u8 *pt = kb + 32;
     if (ob_plen >= 69u && u_memeq(pt, "AOSL", 4)) {
         u32 fl = v21_check_sector_frames(pt, ob_plen);
-        if (fl < 69u || pt[5] != 1u || u_g16(pt, 6) != 0u) return 0;
+        if (fl < 69u || pt[5] != 1u || u_g16(pt, 6) != 0u || u_g64(pt, 16) != 0ull) return 0;
         i64 bl = afs_blob_check(pt + 28, (i64)(fl - 32u));
         if (bl != (i64)want_len || !u_memeq(pt + 28, cid, 32)) return 0;
         u_memcpy(out, pt + 28 + 37, (size_t)want_len);
@@ -659,10 +659,11 @@ static int v21_replay_manifest_blocks(u32 n_live, const u32 dir_bseq[V21_MAX_LIV
             u8 rt = pt[5];
             u16 fl_bits = u_g16(pt, 6);
             u64 fseq = u_g64(pt, 8);
+            u64 fsid = u_g64(pt, 16);
             u32 fplen = u_g32(pt, 24);
             const u8 *pl = pt + 28;
             if (rt == 1u) {
-                if (fl_bits != 0u) return 0;
+                if (fl_bits != 0u || fsid != 0ull || fseq == 0ull || fseq > g_durable_seq) return 0;
                 i64 bl = afs_blob_check(pl, (i64)fplen);
                 u8 got[32];
                 if (bl < 0) return 0;
@@ -677,7 +678,9 @@ static int v21_replay_manifest_blocks(u32 n_live, const u32 dir_bseq[V21_MAX_LIV
                 g_v21_blob_blk[bidx].bgen = dir_bgen[i];
                 u_memcpy(g_v21_blob_blk[bidx].tag, dir_tag[i], 16u);
             } else if (rt == 4u) {
-                if (fplen < 16u || g_v21_ckpt_n >= V21_MAX_CKPT_PARTS) return 0;
+                if (fplen < 16u || g_v21_ckpt_n >= V21_MAX_CKPT_PARTS || fsid != 0ull || (fl_bits & ~2u) != 0u ||
+                    fseq == 0ull || fseq > g_durable_seq)
+                    return 0;
                 u64 id = u_g64(pl, 0);
                 u32 pi = u_g32(pl, 8), pt_cnt = u_g32(pl, 12);
                 u32 slen = fplen - 16u;
@@ -807,15 +810,19 @@ static int v21_mount_region3(int recovering) {
     u_memcpy(kb, sb_raw, 4096);
     if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
     u64 fgen = u_g64(kb, 0);
+    u64 ob_bgen = u_g64(kb, 8);
     u32 bseq = u_g32(kb, 16), plen = u_g32(kb, 24);
+    u16 ob_fl = u_g16(kb, 28);
     const u8 *sb = kb + 32;
-    if (fgen != cur_gen || bseq != 0u || plen < 1192u || !u_memeq(sb, "AOSKSB01", 8) || u_g64(sb, 8) != cur_gen)
+    if (fgen != cur_gen || ob_bgen != cur_gen || bseq != 0u || ob_fl != 1u || plen != 1192u ||
+        !u_memeq(sb, "AOSKSB01", 8) || u_g64(sb, 8) != cur_gen)
         return 0;
     g_aosk_cur_gen = cur_gen;
     g_sb_seq = u_g64(sb, 16);
     g_durable_seq = u_g64(sb, 24);
+    u32 mlba = u_g32(sb, 32);
     u32 n_live = u_g32(sb, 36);
-    if (n_live > V21_MAX_LIVE_BLKS) return 0;
+    if (mlba < 3u || mlba >= 256u || n_live > V21_MAX_LIVE_BLKS) return 0;
     u64 sb_sp_gen[4], sb_sp_next[4];
     u8 sb_sp_root[4][32];
     for (u32 s = 0; s < 4u; ++s) {
@@ -826,6 +833,9 @@ static int v21_mount_region3(int recovering) {
     u32 dir_bseq[V21_MAX_LIVE_BLKS], dir_lba[V21_MAX_LIVE_BLKS], dir_wctr[V21_MAX_LIVE_BLKS];
     u64 dir_bgen[V21_MAX_LIVE_BLKS];
     u8 dir_tag[V21_MAX_LIVE_BLKS][16];
+    u64 seen_bseq[4] = {0, 0, 0, 0};
+    u64 seen_lba[4] = {0x7ull, 0, 0, 0};
+    seen_lba[mlba >> 6] |= 1ull << (mlba & 63u);
     u32 max_bseq = 0u;
     for (u32 i = 0; i < n_live; ++i) {
         u32 off = 232u + i * 40u;
@@ -835,7 +845,14 @@ static int v21_mount_region3(int recovering) {
         dir_wctr[i] = u_g32(sb, off + 16u);
         u32 rsv = u_g32(sb, off + 20u);
         u_memcpy(dir_tag[i], sb + off + 24u, 16u);
-        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 256u || dir_lba[i] < 3u || dir_lba[i] >= 256u) return 0;
+        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 256u || dir_lba[i] < 3u || dir_lba[i] >= 256u ||
+            dir_bgen[i] < 1ull || dir_bgen[i] > cur_gen)
+            return 0;
+        u64 bbit = 1ull << (dir_bseq[i] & 63u);
+        u64 lbit = 1ull << (dir_lba[i] & 63u);
+        if ((seen_bseq[dir_bseq[i] >> 6] & bbit) != 0ull || (seen_lba[dir_lba[i] >> 6] & lbit) != 0ull) return 0;
+        seen_bseq[dir_bseq[i] >> 6] |= bbit;
+        seen_lba[dir_lba[i] >> 6] |= lbit;
         if (dir_bseq[i] > max_bseq) max_bseq = dir_bseq[i];
     }
     g_aosk_next_bseq = (max_bseq >= 254u) ? 1u : (max_bseq + 1u);

@@ -103,6 +103,13 @@
       ((fx> delta (fx- hi x)) hi)
       (t (fx+ x delta))))
 
+  ;; Exact 61-bit signed saturating addition so extreme off-screen coordinates never wrap onto the viewport.
+  (def- sat-add ((a i64) (b i64)) -> i64
+    (cond
+      ((and (fx> b 0) (fx> a (fx- 1152921504606846975 b))) 1152921504606846975)
+      ((and (fx< b 0) (fx< a (fx- -1152921504606846976 b))) -1152921504606846976)
+      (t (fx+ a b))))
+
   ;; Pack opaque RGBA8 (r, g, b in 0..255; alpha is always forced to 255 per Section 5.2).
   (def os-paint-rgba ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxshl (fxand r 255) 24)
@@ -113,17 +120,18 @@
   (def- opaque-rgba ((rgba i64)) -> i64
     (fxor (fxand rgba 4294967040) 255))
 
-  ;; Read packed RGBA at pixel (x, y) of fb (0 when out of bounds).
+  ;; Read packed RGBA at pixel (x, y) of fb (0 when out of bounds or forged dimensions exceed certified limits).
   (def os-paint-pixel-rgba ((fb UiFramebuffer) (x i64) (y i64)) -> i64
-    (if (or (fx< x 0) (fx< y 0) (fx>= x (uiframebuffer-w fb)) (fx>= y (uiframebuffer-h fb)))
-      0
-      (let ((px (uiframebuffer-pixels fb)) (off (fxshl (fx+ (fx* y (uiframebuffer-w fb)) x) 2)))
-        (if (fx> (fx+ off 4) (u8-vec-len px))
-          0
-          (fxor (fxshl (u8-vec-ref px off) 24)
-                (fxor (fxshl (u8-vec-ref px (fx+ off 1)) 16)
-                      (fxor (fxshl (u8-vec-ref px (fx+ off 2)) 8)
-                            (u8-vec-ref px (fx+ off 3)))))))))
+    (let ((w (uiframebuffer-w fb)) (h (uiframebuffer-h fb)))
+      (if (or (fx< (fxor x y) 0) (fx>= x w) (fx>= y h) (fx> (fxor w h) 4095))
+        0
+        (let ((px (uiframebuffer-pixels fb)) (off (fxshl (fx+ (fx* y w) x) 2)))
+          (if (fx> (fx+ off 4) (u8-vec-len px))
+            0
+            (fxor (fxshl (u8-vec-ref px off) 24)
+                  (fxor (fxshl (u8-vec-ref px (fx+ off 1)) 16)
+                        (fxor (fxshl (u8-vec-ref px (fx+ off 2)) 8)
+                              (u8-vec-ref px (fx+ off 3))))))))))
 
   ;; Pack opaque RGBA channels (r, g, b, 255) into little-endian u32 word matching memory byte order [r, g, b, 255].
   (def- rgba-le-u32 ((r i64) (g i64) (b i64)) -> i64
@@ -223,38 +231,54 @@
       ((fx> tx tx1) (mark-tiles-loop nx tx0 tx1 tx0 (fx+ ty 1) ty1 bits))
       (t (mark-tiles-loop nx tx0 tx1 (fx+ tx 1) ty ty1 (mark-tile-bit bits (fx+ (fx* ty nx) tx))))))
 
+  ;; True when dirty-tile grid dimensions fit the certified 64 * 52 = 3328 tile budget without overflow.
+  (def- dirty-dims-ok-p ((nx i64) (ny i64)) -> bool
+    (and (fx>= nx 1) (fx>= ny 1) (fx<= (fxor nx ny) 4095) (fx<= (fx* nx ny) 3328)))
+
   ;; Mark all 256 x 256 tiles intersecting [x, x + w) x [y, y + h) dirty (empty or off-screen rects are no-ops).
   (def os-paint-dirty-mark-rect ((dt UiDirtyTiles) (x i64) (y i64) (w i64) (h i64)) -> UiDirtyTiles
     (if (or (fx<= w 0) (fx<= h 0))
       dt
-      (let* ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt))
-             (max-x (fx* nx 256)) (max-y (fx* ny 256))
-             (x0 (max-i 0 x)) (y0 (max-i 0 y))
-             (x1 (add-clamp-hi x w max-x)) (y1 (add-clamp-hi y h max-y)))
-        (if (or (fx<= x1 x0) (fx<= y1 y0))
+      (let ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt)))
+        (if (not (dirty-dims-ok-p nx ny))
           dt
-          (let ((tx0 (fx/ x0 256)) (ty0 (fx/ y0 256))
-                (tx1 (fx/ (fx- x1 1) 256)) (ty1 (fx/ (fx- y1 1) 256)))
-            (make-uidirtytiles nx ny (mark-tiles-loop nx tx0 tx1 tx0 ty0 ty1 (uidirtytiles-bits dt))))))))
+          (let* ((max-x (fxshl nx 8)) (max-y (fxshl ny 8))
+                 (x0 (max-i 0 x)) (y0 (max-i 0 y))
+                 (x1 (add-clamp-hi x w max-x)) (y1 (add-clamp-hi y h max-y)))
+            (if (or (fx<= x1 x0) (fx<= y1 y0))
+              dt
+              (let ((tx0 (fxshr x0 8)) (ty0 (fxshr y0 8))
+                    (tx1 (fxshr (fx- x1 1) 8)) (ty1 (fxshr (fx- y1 1) 8)))
+                (make-uidirtytiles nx ny (mark-tiles-loop nx tx0 tx1 tx0 ty0 ty1 (uidirtytiles-bits dt))))))))))
 
-  ;; True when tile (tx, ty) is marked dirty.
+  ;; True when tile (tx, ty) is marked dirty (forged grids beyond the certified tile budget read as clean).
   (def os-paint-dirty-tile-p ((dt UiDirtyTiles) (tx i64) (ty i64)) -> bool
-    (let* ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt))
-           (k (fx+ (fx* ty nx) tx)) (wi (fx/ k 52)) (bi (fxmod k 52)))
-      (and (fx>= tx 0) (fx< tx nx) (fx>= ty 0) (fx< ty ny)
-           (fx>= wi 0) (fx< wi (vec-len (uidirtytiles-bits dt)))
-           (not (fx= (fxand (vec-ref (uidirtytiles-bits dt) wi) (fxshl 1 bi)) 0)))))
+    (let ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt)))
+      (if (or (fx< (fxor tx ty) 0) (fx>= tx nx) (fx>= ty ny) (fx> (fxor nx ny) 4095) (fx> (fx* nx ny) 3328))
+        nil
+        (let* ((k (fx+ (fx* ty nx) tx)) (wi (fx/ k 52)) (bits (uidirtytiles-bits dt)))
+          (and (fx< wi (vec-len bits))
+               (not (fx= (fxand (vec-ref bits wi) (fxshl 1 (fx- k (fx* wi 52)))) 0)))))))
 
-  ;; Count dirty tiles across grid dt.
+  ;; Count set bits in a non-negative 52-bit word via Brian Kernighan bit clearing.
+  (def- popcount-52 ((m i64) (acc i64)) -> i64
+    (if (fx= m 0) acc (popcount-52 (fxand m (fx- m 1)) (fx+ acc 1))))
+
+  ;; Word loop behind os-paint-dirty-count over a validated grid's total tile budget rem.
+  (def- dirty-count-words ((bits (vec i64)) (wi i64) (nw i64) (rem i64) (acc i64)) -> i64
+    (if (or (fx>= wi nw) (fx<= rem 0))
+      acc
+      (let* ((mask (if (fx< rem 52) (fx- (fxshl 1 rem) 1) 4503599627370495))
+             (m (fxand (vec-ref bits wi) mask)))
+        (dirty-count-words bits (fx+ wi 1) nw (fx- rem 52) (popcount-52 m acc)))))
+
+  ;; Count dirty tiles across grid dt (forged grids beyond the certified tile budget return 0).
   (def os-paint-dirty-count ((dt UiDirtyTiles)) -> i64
-    (dirty-count-loop dt 0 0 0))
-
-  ;; Loop behind os-paint-dirty-count.
-  (def- dirty-count-loop ((dt UiDirtyTiles) (tx i64) (ty i64) (acc i64)) -> i64
-    (cond
-      ((fx>= ty (uidirtytiles-ny dt)) acc)
-      ((fx>= tx (uidirtytiles-nx dt)) (dirty-count-loop dt 0 (fx+ ty 1) acc))
-      (t (dirty-count-loop dt (fx+ tx 1) ty (if (os-paint-dirty-tile-p dt tx ty) (fx+ acc 1) acc)))))
+    (let ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt)))
+      (if (not (dirty-dims-ok-p nx ny))
+        0
+        (let ((bits (uidirtytiles-bits dt)))
+          (dirty-count-words bits 0 (vec-len bits) (fx* nx ny) 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Low-level clipped opaque drawing primitives
@@ -419,7 +443,7 @@
                  ((b1 !u8-vec)
                   (cond
                     ((or (fx= ch 32) (fx<= (add-clamp-hi gx 8 cx1) cx0)) buf)
-                    ((and (fx>= gx cx0) (fx<= (fx+ gx 8) cx1) (fx>= y cy0) (fx<= (fx+ y 16) cy1))
+                    ((and (fx>= gx cx0) (fx<= (fx+ gx 8) cx1) (fx>= y cy0) (fx>= cy1 16) (fx<= y (fx- cy1 16)))
                      (glyph-rows-unclipped! buf (fxshl (fx+ (fx* y bw) gx) 2) (fxshl bw 2) ch 0 le-px))
                     (t (glyph-rows! buf bw gx y ch 0 le-px cx0 cy0 cx1 cy1)))))
             (draw-text-loop! b1 bw x y s (fx+ i 1) n le-px cx0 cy0 cx1 cy1))))))
@@ -498,21 +522,21 @@
       (let* ((c (car cs)) (k (disp/uidrawcmd-kind c)) (cur (car cstack)))
         (cond
           ((fx= k (disp/CMD-FILL-RECT))
-           (exec-cmds! (fill-rect! buf bw bh (fx+ sx (disp/uidrawcmd-x c)) (fx+ sy (disp/uidrawcmd-y c))
+           (exec-cmds! (fill-rect! buf bw bh (sat-add sx (disp/uidrawcmd-x c)) (sat-add sy (disp/uidrawcmd-y c))
                                    (disp/uidrawcmd-w c) (disp/uidrawcmd-h c) (disp/uidrawcmd-rgba c) cur)
                        bw bh sx sy (cdr cs) cstack))
           ((fx= k (disp/CMD-STROKE-RECT))
-           (exec-cmds! (stroke-rect! buf bw bh (fx+ sx (disp/uidrawcmd-x c)) (fx+ sy (disp/uidrawcmd-y c))
+           (exec-cmds! (stroke-rect! buf bw bh (sat-add sx (disp/uidrawcmd-x c)) (sat-add sy (disp/uidrawcmd-y c))
                                      (disp/uidrawcmd-w c) (disp/uidrawcmd-h c) (disp/uidrawcmd-arg c)
                                      (disp/uidrawcmd-rgba c) cur)
                        bw bh sx sy (cdr cs) cstack))
           ((fx= k (disp/CMD-DRAW-TEXT))
-           (exec-cmds! (draw-text! buf bw bh (fx+ sx (disp/uidrawcmd-x c)) (fx+ sy (disp/uidrawcmd-y c))
+           (exec-cmds! (draw-text! buf bw bh (sat-add sx (disp/uidrawcmd-x c)) (sat-add sy (disp/uidrawcmd-y c))
                                    (disp/uidrawcmd-text c) (disp/uidrawcmd-rgba c) cur)
                        bw bh sx sy (cdr cs) cstack))
           ((fx= k (disp/CMD-PUSH-CLIP))
-           (let* ((px (fx+ sx (disp/uidrawcmd-x c)))
-                  (py (fx+ sy (disp/uidrawcmd-y c)))
+           (let* ((px (sat-add sx (disp/uidrawcmd-x c)))
+                  (py (sat-add sy (disp/uidrawcmd-y c)))
                   (pw (max-i 0 (disp/uidrawcmd-w c)))
                   (ph (max-i 0 (disp/uidrawcmd-h c)))
                   (nc (clip-isect cur (vec px py (add-clamp-hi px pw bw) (add-clamp-hi py ph bh)))))
@@ -561,23 +585,26 @@
   ;; disp/os-display-decor-control-at (minimize at w-84, maximize at w-56, close at w-28).
   (def- draw-decor! ((buf !u8-vec) (bw i64) (bh i64) (wx i64) (wy i64) (ww i64) (name str) (mark str)
                      (focused bool) (clip (vec i64))) -> !u8-vec
-    (let* ((ty (fx- wy (disp/UI-TITLE-H)))
-           (bg (if focused 224156159 304361215))
-           (fg (if focused 4043176703 2327360255))
-           (btn-bg (if focused 323898111 439434751))
-           (cls-bg (if focused 2668771839 1276978431))
-           (cy (fx+ ty 2))
-           ((b1 !u8-vec) (fill-rect! buf bw bh wx ty ww (disp/UI-TITLE-H) bg clip))
-           ((b1a !u8-vec) (if focused
-                            (fill-rect! b1 bw bh wx (fx+ ty 26) ww 2 768917503 clip)
-                            (fill-rect! b1 bw bh wx (fx+ ty 27) ww 1 473845247 clip)))
-           ((b2 !u8-vec) (draw-text! b1a bw bh (fx+ wx 8) (fx+ ty 6) (cat mark " " name) fg clip))
-           ((b3 !u8-vec) (fill-rect! b2 bw bh (fx- (fx+ wx ww) 84) cy 24 24 btn-bg clip))
-           ((b4 !u8-vec) (draw-text! b3 bw bh (fx- (fx+ wx ww) 76) (fx+ cy 4) "_" fg clip))
-           ((b5 !u8-vec) (fill-rect! b4 bw bh (fx- (fx+ wx ww) 56) cy 24 24 btn-bg clip))
-           ((b6 !u8-vec) (draw-text! b5 bw bh (fx- (fx+ wx ww) 48) (fx+ cy 4) "#" fg clip))
-           ((b7 !u8-vec) (fill-rect! b6 bw bh (fx- (fx+ wx ww) 28) cy 24 24 cls-bg clip)))
-      (draw-text! b7 bw bh (fx- (fx+ wx ww) 20) (fx+ cy 4) "X" fg clip)))
+    (if (fx<= ww 0)
+      buf
+      (let* ((ty (sat-add wy (fx- 0 (disp/UI-TITLE-H))))
+             (wx-end (sat-add wx ww))
+             (bg (if focused 224156159 304361215))
+             (fg (if focused 4043176703 2327360255))
+             (btn-bg (if focused 323898111 439434751))
+             (cls-bg (if focused 2668771839 1276978431))
+             (cy (sat-add ty 2))
+             ((b1 !u8-vec) (fill-rect! buf bw bh wx ty ww (disp/UI-TITLE-H) bg clip))
+             ((b1a !u8-vec) (if focused
+                              (fill-rect! b1 bw bh wx (sat-add ty 26) ww 2 768917503 clip)
+                              (fill-rect! b1 bw bh wx (sat-add ty 27) ww 1 473845247 clip)))
+             ((b2 !u8-vec) (draw-text! b1a bw bh (sat-add wx 8) (sat-add ty 6) (cat mark " " name) fg clip))
+             ((b3 !u8-vec) (fill-rect! b2 bw bh (sat-add wx-end -84) cy 24 24 btn-bg clip))
+             ((b4 !u8-vec) (draw-text! b3 bw bh (sat-add wx-end -76) (sat-add cy 4) "_" fg clip))
+             ((b5 !u8-vec) (fill-rect! b4 bw bh (sat-add wx-end -56) cy 24 24 btn-bg clip))
+             ((b6 !u8-vec) (draw-text! b5 bw bh (sat-add wx-end -48) (sat-add cy 4) "#" fg clip))
+             ((b7 !u8-vec) (fill-rect! b6 bw bh (sat-add wx-end -28) cy 24 24 cls-bg clip)))
+        (draw-text! b7 bw bh (sat-add wx-end -20) (sat-add cy 4) "X" fg clip))))
 
   ;; Draw the 2 px border and top-left owner corner tag for a KIND-SUB owned by a different domain than its root
   ;; window (Section 5.2).
@@ -603,33 +630,35 @@
 
   ;; Draw TCB secure overlay card on layer 3 at full luminance after dimming layers 0..2.
   (def- draw-overlay! ((buf !u8-vec) (bw i64) (bh i64) (strip-h i64) (ov UiOverlayPaint)) -> !u8-vec
-    (if (not (uioverlaypaint-active ov))
-      buf
-      (let* ((clip (vec 0 strip-h bw bh))
-             (ox (uioverlaypaint-x ov)) (oy (uioverlaypaint-y ov))
-             (ow (uioverlaypaint-w ov)) (oh (uioverlaypaint-h ov))
-             (btn-y (fx- (fx+ oy oh) 40))
-             (title (uioverlaypaint-title ov))
-             (ok-lbl (uioverlaypaint-ok-label ov))
-             (warn-hdr (or (fx>= (string-find title "SAK" 0) 0)
-                           (fx>= (string-find title "Quarantine" 0) 0)
-                           (fx>= (string-find title "Revoke" 0) 0)))
-             (warn-ok (or (equal ok-lbl "Lock Now") (equal ok-lbl "Revoke") (equal ok-lbl "Emergency")))
-             (hdr-bg (if warn-hdr 2132614655 256658687))
-             (ok-bg (if warn-ok 2668771839 259419903))
-             ((b1 !u8-vec) (fill-rect! buf bw bh ox oy ow oh 135667455 clip))
-             ((b2 !u8-vec) (stroke-rect! b1 bw bh ox oy ow oh 2 768917503 clip))
-             ((b3 !u8-vec) (fill-rect! b2 bw bh ox oy ow 30 hdr-bg clip))
-             ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ ox 12) (fx+ oy 7) title
-                                      4043176703 clip))
-             ((b5 !u8-vec) (draw-text! b4 bw bh (fx+ ox 12) (fx+ oy 44) (uioverlaypaint-body ov)
-                                      3639865087 clip))
-             ((b6 !u8-vec) (fill-rect! b5 bw bh (fx+ ox 16) btn-y 120 28 ok-bg clip))
-             ((b7 !u8-vec) (draw-text! b6 bw bh (fx+ ox 28) (fx+ btn-y 6) ok-lbl
-                                      4043176703 clip))
-             ((b8 !u8-vec) (fill-rect! b7 bw bh (fx- (fx+ ox ow) 136) btn-y 120 28 456277759 clip)))
-        (draw-text! b8 bw bh (fx- (fx+ ox ow) 124) (fx+ btn-y 6) (uioverlaypaint-cancel-label ov)
-                    4043176703 clip))))
+    (let ((ow (uioverlaypaint-w ov)) (oh (uioverlaypaint-h ov)))
+      (if (or (not (uioverlaypaint-active ov)) (fx<= ow 0) (fx<= oh 0))
+        buf
+        (let* ((ox (uioverlaypaint-x ov)) (oy (uioverlaypaint-y ov))
+               (ox-end (sat-add ox ow)) (oy-end (sat-add oy oh))
+               (clip (clip-isect (vec 0 strip-h bw bh)
+                                 (vec ox oy (add-clamp-hi ox ow bw) (add-clamp-hi oy oh bh))))
+               (btn-y (sat-add oy-end -40))
+               (title (uioverlaypaint-title ov))
+               (ok-lbl (uioverlaypaint-ok-label ov))
+               (warn-hdr (or (fx>= (string-find title "SAK" 0) 0)
+                             (fx>= (string-find title "Quarantine" 0) 0)
+                             (fx>= (string-find title "Revoke" 0) 0)))
+               (warn-ok (or (equal ok-lbl "Lock Now") (equal ok-lbl "Revoke") (equal ok-lbl "Emergency")))
+               (hdr-bg (if warn-hdr 2132614655 256658687))
+               (ok-bg (if warn-ok 2668771839 259419903))
+               ((b1 !u8-vec) (fill-rect! buf bw bh ox oy ow oh 135667455 clip))
+               ((b2 !u8-vec) (stroke-rect! b1 bw bh ox oy ow oh 2 768917503 clip))
+               ((b3 !u8-vec) (fill-rect! b2 bw bh ox oy ow 30 hdr-bg clip))
+               ((b4 !u8-vec) (draw-text! b3 bw bh (sat-add ox 12) (sat-add oy 7) title
+                                        4043176703 clip))
+               ((b5 !u8-vec) (draw-text! b4 bw bh (sat-add ox 12) (sat-add oy 44) (uioverlaypaint-body ov)
+                                        3639865087 clip))
+               ((b6 !u8-vec) (fill-rect! b5 bw bh (sat-add ox 16) btn-y 120 28 ok-bg clip))
+               ((b7 !u8-vec) (draw-text! b6 bw bh (sat-add ox 28) (sat-add btn-y 6) ok-lbl
+                                        4043176703 clip))
+               ((b8 !u8-vec) (fill-rect! b7 bw bh (sat-add ox-end -136) btn-y 120 28 456277759 clip)))
+          (draw-text! b8 bw bh (sat-add ox-end -124) (sat-add btn-y 6) (uioverlaypaint-cancel-label ov)
+                      4043176703 clip)))))
 
   ;; Empty inactive overlay descriptor.
   (def os-paint-overlay-none () -> UiOverlayPaint
@@ -1064,7 +1093,7 @@
            (py (disp/uipaint-y p))
            (pw (disp/uipaint-w p))
            (ph (disp/uipaint-h p))
-           (clip (vec px py (fx+ px pw) (fx+ py ph)))
+           (clip (vec px py (add-clamp-hi px (max-i 0 pw) bw) (add-clamp-hi py (max-i 0 ph) bh)))
            (info (if (has (disp/uiscene-surfaces sc) sid)
                    (get (disp/uiscene-surfaces sc) sid)
                    (vec 0 0 px py pw ph (ui/KIND-WINDOW) 0 (ui/LAYER-APP))))
