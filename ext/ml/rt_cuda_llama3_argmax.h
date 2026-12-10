@@ -479,16 +479,26 @@ static int rt_l3am_try_dispatch(RtState *st, const char *verb, char **toks, int 
             return -1;
         }
         RtSlot *ls = rt_lookup_handle(st, lh), *rs = rt_lookup_handle(st, rh);
-        if (!ls || !rs || !ls->is_cuda || !rs->is_cuda || ls->dtype != DT_BF16 || rs->dtype != DT_F32) {
+        if (!ls || !rs || !ls->is_cuda || !rs->is_cuda || !ls->dev_ptr || !rs->dev_ptr ||
+            ls->dtype != DT_BF16 || rs->dtype != DT_F32 ||
+            (((uint64_t)ls->dev_ptr & 1ULL) != 0ULL) || (((uint64_t)rs->dev_ptr & 3ULL) != 0ULL)) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "L3_ARGMAX_SHARD requires CUDA bf16 logits and f32 rec slots");
+            snprintf(errbuf, errsz, "L3_ARGMAX_SHARD requires aligned CUDA bf16 logits and f32 rec slots");
             return -1;
         }
-        uint64_t need_l = (uint64_t)(uint32_t)B * (uint64_t)(uint32_t)V;
-        uint64_t need_r = ((uint64_t)(uint32_t)rank + 1u) * (uint64_t)(uint32_t)B * 4u;
-        if ((uint64_t)ls->numel < need_l || (uint64_t)rs->numel < need_r) {
+        uint64_t need_l = 0, rb_rows = 0, need_r = 0;
+        if (__builtin_mul_overflow((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)V, &need_l) ||
+            __builtin_mul_overflow((uint64_t)(uint32_t)rank + 1u, (uint64_t)(uint32_t)B, &rb_rows) ||
+            __builtin_mul_overflow(rb_rows, 4ULL, &need_r) ||
+            (uint64_t)ls->numel < need_l || (uint64_t)rs->numel < need_r) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "L3_ARGMAX_SHARD slot size too small");
+            return -1;
+        }
+        if ((ls->dev_ptr <= rs->dev_ptr) ? ((uint64_t)(rs->dev_ptr - ls->dev_ptr) < ls->nbytes)
+                                         : ((uint64_t)(ls->dev_ptr - rs->dev_ptr) < rs->nbytes)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "L3_ARGMAX_SHARD logits and rec slots must not overlap");
             return -1;
         }
         if (!rt_l3am_ensure(st)) {
@@ -517,15 +527,25 @@ static int rt_l3am_try_dispatch(RtState *st, const char *verb, char **toks, int 
             return -1;
         }
         RtSlot *rs = rt_lookup_handle(st, rh), *ts = rt_lookup_handle(st, th);
-        if (!rs || !ts || !rs->is_cuda || !ts->is_cuda || rs->dtype != DT_F32 || ts->dtype != DT_I32) {
+        if (!rs || !ts || !rs->is_cuda || !ts->is_cuda || !rs->dev_ptr || !ts->dev_ptr ||
+            rs->dtype != DT_F32 || ts->dtype != DT_I32 ||
+            (((uint64_t)rs->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)ts->dev_ptr & 3ULL) != 0ULL)) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "L3_ARGMAX_MERGE requires CUDA f32 rec and i32 tokens slots");
+            snprintf(errbuf, errsz, "L3_ARGMAX_MERGE requires aligned CUDA f32 rec and i32 tokens slots");
             return -1;
         }
-        uint64_t need_r = (uint64_t)(uint32_t)W * (uint64_t)(uint32_t)B * 4u;
-        if ((uint64_t)rs->numel < need_r || (uint64_t)ts->numel < (uint64_t)(uint32_t)B) {
+        uint64_t wb_rows = 0, need_r = 0;
+        if (__builtin_mul_overflow((uint64_t)(uint32_t)W, (uint64_t)(uint32_t)B, &wb_rows) ||
+            __builtin_mul_overflow(wb_rows, 4ULL, &need_r) ||
+            (uint64_t)rs->numel < need_r || (uint64_t)ts->numel < (uint64_t)(uint32_t)B) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "L3_ARGMAX_MERGE slot size too small");
+            return -1;
+        }
+        if ((rs->dev_ptr <= ts->dev_ptr) ? ((uint64_t)(ts->dev_ptr - rs->dev_ptr) < rs->nbytes)
+                                         : ((uint64_t)(rs->dev_ptr - ts->dev_ptr) < ts->nbytes)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "L3_ARGMAX_MERGE rec and tokens slots must not overlap");
             return -1;
         }
         if (!rt_l3am_ensure(st)) {

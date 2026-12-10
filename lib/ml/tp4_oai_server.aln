@@ -14,7 +14,7 @@
   (import ml.llama3_scheduler :as sv)
   (import ml.llama3_tokenizer :as l3t)
   (import ml.tp4_awq_engine :as tp4)
-  (export tp4-validate-comp-req tp4-build-comp-sse tp4-build-comp-json
+  (export tp4-validate-comp-req tp4-validate-chat-req tp4-build-comp-sse tp4-build-comp-json
           tp4-sched-new tp4-sched-submit tp4-sched-abort tp4-sched-plan
           tp4-sched-apply-outs tp4-sched-leak-check tp4-sched-idle-p tp4-sched-stats
           tp4-oai-run-main!)
@@ -73,13 +73,14 @@
           ((equal (car xs) x) (remove-item (cdr xs) x acc))
           (t (remove-item (cdr xs) x (cons (car xs) acc)))))
 
-  ;; Returns t iff v is an exact integer.
-  (def- exact-int-p ((v any)) -> bool (and (numberp v) (not (f64p v))))
+  ;; Returns t iff v is an exact integer in the fixnum range [lo, hi]; a BigInt is always outside it.
+  (def- int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
+    (and (fixnump v) (fx>= v lo) (fx<= v hi)))
 
-  ;; Converts JSON number to f64 or -999999.0 on invalid/NaN.
+  ;; Converts JSON number to finite f64, or -999999.0 on non-number/NaN/Inf.
   (def- json-num->f64 ((v any)) -> f64
-    (cond ((f64p v) (if (f64= v v) v -999999.0))
-          ((numberp v) (f64 v))
+    (cond ((f64p v) (if (f64= (f64- v v) 0.0) v -999999.0))
+          ((numberp v) (let ((x (f64 v))) (if (f64= (f64- x x) 0.0) x -999999.0)))
           (t -999999.0)))
 
   ;; Formats f64 with 4 decimal places.
@@ -97,13 +98,29 @@
   (def- oai-err ((status i64) (etype str) (code str) (msg str)) -> (map sym any)
     (http/acr-http-json status (j/encode (map "error" (map "message" msg "type" etype "code" code)))))
 
-  ;; Extracts integer token list from a JSON vector, or returns nil on invalid entry.
+  ;; Extracts non-negative 32-bit integer token list from a JSON vector, or nil on invalid entry.
   (def- vec->int-list ((v any) (i i64) (n i64) (acc (list i64))) -> any
     (if (fx>= i n) (reverse acc)
       (let ((x (at v i)))
-        (if (and (exact-int-p x) (fx>= x 0))
+        (if (int-in-range-p x 0 2147483647)
           (vec->int-list v (fx+ i 1) n (cons x acc))
           nil))))
+
+  ;; Returns the error message for invalid shared OpenAI fields (model, max_tokens, temperature, top_p,
+  ;; top_k when present, stream, ignore_eos), or nil when all are valid.
+  (def- common-params-err ((model any) (mt any) (max-ctx i64) (temp f64) (topp f64) (topk-v any)
+                           (stream-v any) (igeos-v any)) -> any
+    (cond
+      ((not (stringp model)) "field 'model' must be a string")
+      ((or (fx< max-ctx 2) (not (int-in-range-p mt 1 (fx- max-ctx 1))))
+       (cat "field 'max_tokens' must be in [1, " (str (imax 1 (fx- max-ctx 1))) "]"))
+      ((or (f64< temp 0.0) (f64> temp 2.0)) "field 'temperature' must be a finite number in [0.0, 2.0]")
+      ((or (f64< topp 0.0) (f64= topp 0.0) (f64> topp 1.0)) "field 'top_p' must be a finite number in (0.0, 1.0]")
+      ((and (not (null topk-v)) (not (int-in-range-p topk-v 1 2147483647)))
+       "field 'top_k' must be an integer in [1, 2147483647]")
+      ((not (j/json-bool-p stream-v)) "field 'stream' must be a boolean")
+      ((not (j/json-bool-p igeos-v)) "field 'ignore_eos' must be a boolean")
+      (t nil)))
 
   ;; Validates POST /v1/completions JSON body: (ok . spec) | (err . msg).
   (def tp4-validate-comp-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
@@ -116,25 +133,20 @@
                (mt (map-get-or obj "max_tokens" 128))
                (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
-               (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false))))
+               (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
+               (e (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
+                                     (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v)))
           (cond
-            ((not (stringp model)) (cons 'err "field 'model' must be a string"))
-            ((or (not (exact-int-p mt)) (fx< mt 1) (fx>= mt max-ctx))
-             (cons 'err (cat "field 'max_tokens' must be in [1, " (str (fx- max-ctx 1)) "]")))
-            ((or (f64< temp 0.0) (f64> temp 2.0)) (cons 'err "field 'temperature' must be in [0.0, 2.0]"))
-            ((not (j/json-bool-p stream-v)) (cons 'err "field 'stream' must be a boolean"))
-            ((not (j/json-bool-p igeos-v)) (cons 'err "field 'ignore_eos' must be a boolean"))
+            ((not (null e)) (cons 'err e))
             ((stringp pr)
-             (cons 'ok (map 'kind 'comp 'model model 'prompt-str pr 'prompt-ids nil
-                            'max-tokens mt 'temp temp 'stream (j/json-true-p stream-v)
-                            'ignore-eos (j/json-true-p igeos-v))))
+             (cons 'ok (map 'kind 'comp 'model model 'prompt-str pr 'prompt-ids nil 'max-tokens mt 'temp temp
+                            'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))
             ((vecp pr)
              (let ((ids (vec->int-list pr 0 (len pr) nil)))
                (if (null ids)
-                 (cons 'err "field 'prompt' token array must be non-empty non-negative integers")
-                 (cons 'ok (map 'kind 'comp 'model model 'prompt-str "" 'prompt-ids ids
-                                'max-tokens mt 'temp temp 'stream (j/json-true-p stream-v)
-                                'ignore-eos (j/json-true-p igeos-v))))))
+                 (cons 'err "field 'prompt' token array must be non-empty non-negative 32-bit integers")
+                 (cons 'ok (map 'kind 'comp 'model model 'prompt-str "" 'prompt-ids ids 'max-tokens mt 'temp temp
+                                'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))))
             (t (cons 'err "field 'prompt' must be a string or token id array")))))))
 
   ;; Builds one OpenAI SSE frame for /v1/completions (object: text_completion).
@@ -170,27 +182,53 @@
                                 "total_tokens" (fx+ ptoks ctoks) "cached_tokens" cached
                                 "prompt_tokens_details" (map "cached_tokens" cached)))))
 
-  ;; Validates POST /v1/chat/completions body (lightweight message list check).
-  (def- validate-chat-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
+  ;; True when r is a supported OpenAI chat role.
+  (def- valid-chat-role-p ((r str)) -> bool
+    (or (equal r "system") (equal r "user") (equal r "assistant") (equal r "tool")))
+
+  ;; Validates JSON chat messages array against schema and total-byte bounds.
+  (def- validate-chat-msgs ((v any) (i i64) (n i64) (tbytes i64) (acc (list any))) -> (pair sym any)
+    (cond
+      ((or (fx< n 1) (fx> n 256)) (cons 'err "field 'messages' must contain 1..256 items"))
+      ((fx>= i n) (cons 'ok (reverse acc)))
+      (t
+       (let ((m (at v i)))
+         (if (not (mapp m))
+           (cons 'err "each message must be a JSON object")
+           (let ((role (map-get-or m "role" nil))
+                 (content (map-get-or m "content" nil)))
+             (cond
+               ((or (not (stringp role)) (not (valid-chat-role-p role)))
+                (cons 'err "message.role must be one of system, user, assistant, tool"))
+               ((not (stringp content)) (cons 'err "message.content must be a string"))
+               ((fx> (fx+ tbytes (len content)) 262144)
+                (cons 'err "messages exceed 256 KiB total text limit"))
+               (t (validate-chat-msgs v (fx+ i 1) n (fx+ tbytes (len content))
+                                      (cons (map "role" role "content" content) acc))))))))))
+
+  ;; Validates POST /v1/chat/completions JSON body: (ok . spec) | (err . msg).
+  (def tp4-validate-chat-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
     (let ((dr (j/decode body)))
       (if (or (eq (car dr) 'err) (not (mapp (cdr dr))))
         (cons 'err "request body must be a valid JSON object")
-        (let* ((obj (cdr dr)) (mv (map-get-or obj "messages" nil))
-               (model (map-get-or obj "model" default-model))
-               (mt (map-get-or obj "max_tokens" 128))
-               (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
-               (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false))))
-          (cond
-            ((or (not (vecp mv)) (fx< (len mv) 1)) (cons 'err "field 'messages' must be a non-empty array"))
-            ((or (not (exact-int-p mt)) (fx< mt 1) (fx>= mt max-ctx)) (cons 'err "invalid max_tokens"))
-            ((not (j/json-bool-p stream-v)) (cons 'err "field 'stream' must be a boolean"))
-            (t (cons 'ok (map 'kind 'chat 'model model 'messages (vec->msg-list mv 0 (len mv) nil)
-                              'max-tokens mt 'stream (j/json-true-p stream-v)
-                              'ignore-eos (j/json-true-p igeos-v)))))))))
-
-  ;; Converts JSON message vector to list of message maps.
-  (def- vec->msg-list ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= i n) (reverse acc) (vec->msg-list v (fx+ i 1) n (cons (at v i) acc))))
+        (let* ((obj (cdr dr))
+               (mv (map-get-or obj "messages" nil)))
+          (if (not (vecp mv))
+            (cons 'err "field 'messages' must be a non-empty array")
+            (let ((mr (validate-chat-msgs mv 0 (len mv) 0 nil)))
+              (if (eq (car mr) 'err)
+                mr
+                (let* ((model (map-get-or obj "model" default-model))
+                       (mt (map-get-or obj "max_tokens" 128))
+                       (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
+                       (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
+                       (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
+                       (e (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
+                                             (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v)))
+                  (if (not (null e))
+                    (cons 'err e)
+                    (cons 'ok (map 'kind 'chat 'model model 'messages (cdr mr) 'max-tokens mt 'temp temp
+                                   'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Continuous-Batching Scheduler with Refcounted Radix KV Prefix Cache
@@ -209,16 +247,23 @@
 
   ;; Submits a tokenized request (rid prompt-ids max-new ignore-eos) into the waiting queue.
   (def tp4-sched-submit ((sc any) (rid i64) (prompt (list i64)) (max-new i64) (ignore-eos bool)) -> any
-    (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'ncomp 0 'gen 0 'out nil
-                   'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
-                   'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason "")))
-      (put (put sc 'seqs (put (get sc 'seqs) rid sq))
-           'waiting (append (get sc 'waiting) (list rid)))))
+    (cond
+      ((or (null prompt) (fx< max-new 1))
+       (error "tp4-sched-submit: prompt must be non-empty and max-new >= 1"))
+      ((not (null (map-get-or (get sc 'seqs) rid nil)))
+       (error (cat "tp4-sched-submit: request id " (str rid) " is already live")))
+      (t
+      (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'ncomp 0 'gen 0 'out nil
+                     'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
+                     'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason "")))
+         (put (put sc 'seqs (put (get sc 'seqs) rid sq))
+              'waiting (append (get sc 'waiting) (list rid)))))))
 
   ;; Releases all KV blocks, radix nodes, and row slot owned by sequence sq.
   (def- release-seq ((sc any) (sq any)) -> any
     (let* ((c0 (get sc 'cache))
-           (c1 (drop-pend-nodes c0 (get sq 'pend-nodes)))
+           ;; Drop pending nodes in reverse (leaf-to-root) order so parent nchild stays valid.
+           (c1 (drop-pend-nodes c0 (reverse (get sq 'pend-nodes))))
            (c2 (sv/rx-release c1 (get sq 'nodes)))
            (n-radix (length (get sq 'nodes)))
            (n-pend (length (get sq 'pend-nodes)))
@@ -255,18 +300,21 @@
     (if (null nids) (reverse acc)
       (node-blocks c (cdr nids) (cons (get (get (get c 'nodes) (car nids)) 'block) acc))))
 
-  ;; Inserts pending full 16-token blocks of prompt[start_b..end_b) into radix cache: (cache nodes blocks).
+  ;; Inserts pending full 16-token blocks of prompt[start_b..end_b) into radix cache:
+  ;; returns (cache pend-nodes used-blocks dup-acquired-nodes) so duplicates never double-free or UAF.
   (def- insert-pend-blocks ((c any) (toks any) (b i64) (end-b i64) (parent i64) (bs (list i64))
-                            (owner i64) (nacc (list i64)) (bacc (list i64))) -> (list any)
+                            (owner i64) (nacc (list i64)) (bacc (list i64)) (dacc (list i64))) -> (list any)
     (if (or (fx>= b end-b) (null bs))
-      (list c (reverse nacc) (reverse bacc))
+      (list c (reverse nacc) (reverse bacc) (reverse dacc))
       (let* ((btoks (pv-slice toks (fx* b 16) (fx* (fx+ b 1) 16)))
              (ir (sv/rx-insert c parent btoks (car bs) owner nil))
              (nid (nth 0 ir)) (dup (nth 1 ir)) (c1 (nth 2 ir)))
         (if dup
-          (let ((c2 (sv/rx-free-blocks c1 (list (car bs)))))
-            (insert-pend-blocks c2 toks (fx+ b 1) end-b nid (cdr bs) owner nacc bacc))
-          (insert-pend-blocks c1 toks (fx+ b 1) end-b nid (cdr bs) owner (cons nid nacc) (cons (car bs) bacc))))))
+          (let* ((c2 (sv/rx-free-blocks c1 (list (car bs))))
+                 (c3 (sv/rx-acquire c2 (list nid)))
+                 (eb (get (get (get c3 'nodes) nid) 'block)))
+            (insert-pend-blocks c3 toks (fx+ b 1) end-b nid (cdr bs) owner nacc (cons eb bacc) (cons nid dacc)))
+          (insert-pend-blocks c1 toks (fx+ b 1) end-b nid (cdr bs) owner (cons nid nacc) (cons (car bs) bacc) dacc)))))
 
   ;; Tries to admit one waiting sequence rid with radix prefix matching and in-flight dedup.
   ;; Returns (admitted-p . sc1).
@@ -299,13 +347,15 @@
                        (parent0 (if (null mids) 0 (car (reverse mids))))
                        (ins (if (fx> pend-cnt 0)
                               (insert-pend-blocks c2 (get sq 'toks) hit-b full-p-b parent0
-                                                  (take-n new-bs pend-cnt nil) rid nil nil)
-                              (list c2 nil nil)))
+                                                  (take-n new-bs pend-cnt nil) rid nil nil nil)
+                              (list c2 nil nil nil)))
                        (c3 (nth 0 ins)) (pnodes (nth 1 ins))
-                       (all-bs (append hit-bs new-bs))
+                       (ins-bs (nth 2 ins)) (dup-nodes (nth 3 ins))
+                       (priv-bs (drop-n new-bs pend-cnt))
+                       (all-bs (append hit-bs (append ins-bs priv-bs)))
                        (r (car rows))
                        (sq1 (put (put (put (put (put (put (put sq 'row r) 'blocks (pv-of all-bs))
-                                                     'nodes mids) 'pend-nodes pnodes)
+                                                     'nodes (append mids dup-nodes)) 'pend-nodes pnodes)
                                            'ncomp hit-toks) 'hit hit-toks) 'dirty t))
                        (sc1 (put (put (put (put (put sc 'cache c3) 'rows (cdr rows))
                                            'seqs (put (get sc 'seqs) rid sq1))
@@ -396,10 +446,6 @@
       (if (fx<= n 1) pfs
         (let ((off (fxmod step n)))
           (append (append (drop-n head off) (take-n head off nil)) tail)))))
-
-  ;; Drops first n elements of xs.
-  (def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
 
   ;; Plans one unified mixed step (decode-first so active streams never starve, filling the
   ;; remaining token budget with fair windowed round-robin chunked prefill in the same CUDA Graph):
@@ -512,6 +558,16 @@
       (progn (tp4/tp4-set-row! ss e (car (car dirty)) (cdr (car dirty)))
              (sync-dirty-bt! ss e (cdr dirty)))))
 
+  ;; Removes cpid from pid-to-req only if it still maps to rid (preserves keep-alive reuse).
+  (def- del-pid-req ((p2r any) (cpid pid) (rid i64)) -> any
+    (if (fx= (map-get-or p2r cpid -1) rid) (map-del p2r cpid) p2r))
+
+  ;; Checks every token id in xs lies in [0, vocab-size).
+  (def- toks-in-vocab-p ((xs (list i64)) (v i64)) -> bool
+    (cond ((null xs) t)
+          ((or (fx< (car xs) 0) (fx>= (car xs) v)) nil)
+          (t (toks-in-vocab-p (cdr xs) v))))
+
   ;; Dispatches step emissions to waiting HTTP client green actors via lock-free mailboxes.
   (def- dispatch-emits! ((st any) (emits (list any))) -> any (!io !actors)
     (if (null emits) st
@@ -533,7 +589,7 @@
                 (send cpid (list 'done rid reason plen hit gen))
                 (dispatch-emits!
                   (put (put st 'clients (map-del (get st 'clients) rid))
-                       'pid-to-req (map-del (get st 'pid-to-req) cpid))
+                       'pid-to-req (del-pid-req (get st 'pid-to-req) cpid rid))
                   (cdr emits)))
               (dispatch-emits!
                 (put st 'clients (put (get st 'clients) rid (put cl 'utf8 pend1)))
@@ -542,25 +598,37 @@
   ;; Handles one 'submit message from an HTTP green actor.
   (def- handle-submit! ((st any) (cpid pid) (spec any) (tag i64)) -> any (!io !actors)
     (let* ((tok (get st 'tok)) (max-ctx (get st 'max-ctx))
+           (vsz (l3t/l3tok-vocab-size tok))
+           (bos (l3t/l3tok-get tok 'bos))
+           (nblocks (get (get st 'sched) 'nblocks))
            (prompt (cond
                      ((eq (get spec 'kind) 'chat) (l3t/l3tok-encode-chat tok (get spec 'messages)))
                      ((not (null (get spec 'prompt-ids))) (get spec 'prompt-ids))
                      (t (let ((p0 (get spec 'prompt-str)))
                           (if (s/starts-with p0 "<|begin_of_text|>")
                             (l3t/l3tok-encode tok p0)
-                            (cons 128000 (l3t/l3tok-encode tok p0)))))))
+                            (cons bos (l3t/l3tok-encode tok p0)))))))
            (plen (length prompt)))
-      (if (or (fx< plen 1) (fx>= plen max-ctx))
-        (progn (send cpid (list 'submit-err tag (cat "prompt length " (str plen) " out of bounds"))) st)
-        (let* ((rid (get st 'next-id))
-               (max-new (imin (get spec 'max-tokens) (fx- max-ctx plen)))
-               (sc1 (tp4-sched-submit (get st 'sched) rid prompt max-new (get spec 'ignore-eos)))
-               (cl (map 'pid cpid 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new))))
-          (monitor cpid)
-          (send cpid (list 'submit-ok tag rid))
-          (put (put (put (put st 'sched sc1) 'next-id (fx+ rid 1))
-                    'clients (put (get st 'clients) rid cl))
-               'pid-to-req (put (get st 'pid-to-req) cpid rid))))))
+      (cond
+        ((or (fx< plen 1) (fx>= plen max-ctx))
+         (send cpid (list 'submit-err tag (cat "prompt length " (str plen) " out of bounds")))
+         st)
+        ((fx> (cdiv plen 16) nblocks)
+         (send cpid (list 'submit-err tag (cat "prompt requires more KV blocks than capacity " (str nblocks))))
+         st)
+        ((not (toks-in-vocab-p prompt vsz))
+         (send cpid (list 'submit-err tag (cat "prompt token id out of vocab range [0, " (str vsz) ")")))
+         st)
+        (t
+         (let* ((rid (get st 'next-id))
+                (max-new (imin (get spec 'max-tokens) (fx- max-ctx plen)))
+                (sc1 (tp4-sched-submit (get st 'sched) rid prompt max-new (get spec 'ignore-eos)))
+                (cl (map 'pid cpid 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new))))
+           (monitor cpid)
+           (send cpid (list 'submit-ok tag rid))
+           (put (put (put (put st 'sched sc1) 'next-id (fx+ rid 1))
+                     'clients (put (get st 'clients) rid cl))
+                'pid-to-req (put (get st 'pid-to-req) cpid rid)))))))
 
   ;; Aborts client rid cleanly if active.
   (def- handle-abort ((st any) (rid i64)) -> any
@@ -568,7 +636,7 @@
       (if (null cl) st
         (put (put (put st 'sched (tp4-sched-abort (get st 'sched) rid))
                   'clients (map-del (get st 'clients) rid))
-             'pid-to-req (map-del (get st 'pid-to-req) (get cl 'pid))))))
+             'pid-to-req (del-pid-req (get st 'pid-to-req) (get cl 'pid) rid)))))
 
   ;; Handles one engine actor control/data message: (stop-p . st1).
   (def- handle-msg! ((st any) (msg any)) -> (pair bool any) (!io !actors)
@@ -613,7 +681,11 @@
                    (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lrids (nth 2 pl))
                    (pinfo (nth 3 pl)) (dirty (nth 4 pl)))
               (if (null segs)
-                (engine-loop! (put st1 'sched sc1))
+                (let ((w (recv-timeout 10)))
+                  (if (null w)
+                    (engine-loop! (put st1 'sched sc1))
+                    (let ((r (handle-msg! (put st1 'sched sc1) (cdr w))))
+                      (if (car r) (shutdown-engine! (cdr r)) (engine-loop! (cdr r))))))
                 (progn
                   (sync-dirty-bt! (get st1 'ss) (get st1 'eng) dirty)
                   (let* ((outs (tp4/tp4-step! (get st1 'ss) (get st1 'eng) segs))
@@ -690,7 +762,7 @@
   (def- handle-gen ((req http/HttpReq) (eng pid) (max-ctx i64) (model-id str) (chat-p bool))
     -> (map sym any) (!io !actors)
     (let ((vr (if chat-p
-                (validate-chat-req (get req ':body) max-ctx model-id)
+                (tp4-validate-chat-req (get req ':body) max-ctx model-id)
                 (tp4-validate-comp-req (get req ':body) max-ctx model-id))))
       (if (eq (car vr) 'err)
         (oai-err 400 "invalid_request_error" "invalid_request" (str (cdr vr)))

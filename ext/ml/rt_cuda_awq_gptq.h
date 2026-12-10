@@ -11436,7 +11436,9 @@ static bool rt_awq_slot_off(RtState *st, const char *tok, bool optional, RtSlot 
 }
 
 static bool rt_awq_range_overlap(CUdeviceptr a0, uint64_t an, CUdeviceptr b0, uint64_t bn) {
-    return a0 < b0 + bn && b0 < a0 + an;
+    if (an == 0u || bn == 0u) return false;
+    if (a0 <= b0) return (uint64_t)(b0 - a0) < an;
+    return (uint64_t)(a0 - b0) < bn;
 }
 
 static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
@@ -11489,27 +11491,40 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         splits = 1u;
     }
     size_t x_es = in_f32 ? 4u : 2u, out_es = out_f32 ? 4u : 2u;
+    uint64_t x_bytes = 0, out_bytes = 0, res_bytes = 0;
+    if (__builtin_mul_overflow(mk, (uint64_t)x_es, &x_bytes) ||
+        __builtin_mul_overflow(mn, (uint64_t)out_es, &out_bytes) ||
+        __builtin_mul_overflow(mn, 2ULL, &res_bytes) ||
+        x_off > UINT64_MAX / x_es || out_off > UINT64_MAX / out_es ||
+        (res && res_off > UINT64_MAX / 2u)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: byte extent overflow");
+        return -1;
+    }
     CUdeviceptr px_raw = x->dev_ptr + (CUdeviceptr)(x_off * x_es);
     CUdeviceptr pr_raw = res ? (res->dev_ptr + (CUdeviceptr)(res_off * 2u)) : 0;
     CUdeviceptr po_raw = out->dev_ptr + (CUdeviceptr)(out_off * out_es);
+    uint64_t x_align_mask = in_f32 ? 3ULL : (perm ? 1ULL : (m > 1u ? 15ULL : 7ULL));
+    uint64_t out_align_mask = (out_f32 || (!in_f32 && m > 1u)) ? 3ULL : 1ULL;
+    uint64_t res_align_mask = (!in_f32 && m > 1u) ? 3ULL : 1ULL;
     if ((uint64_t)x->numel - x_off < mk || pk->dtype != DT_U32 || (uint64_t)pk->numel != words ||
         sc->dtype != DT_F32 || (uint64_t)sc->numel != ng ||
         zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
-        (perm && !rt_l3_fits(perm, DT_I32, k)) ||
-        (res && (res->dtype != DT_BF16 || (uint64_t)res->numel - res_off < mn)) ||
+        (perm && (!rt_l3_fits(perm, DT_I32, k) || (((uint64_t)perm->dev_ptr & 3ULL) != 0ULL))) ||
+        (res && (res->dtype != DT_BF16 || (uint64_t)res->numel - res_off < mn ||
+                 (((uint64_t)pr_raw & res_align_mask) != 0ULL))) ||
         (uint64_t)out->numel - out_off < mn ||
         (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) ||
-        (!in_f32 && !perm && (((uint64_t)px_raw & (m > 1u ? 15ULL : 7ULL)) != 0ULL)) ||
-        (!in_f32 && m > 1u && !out_f32 && (((uint64_t)po_raw & 3ULL) != 0ULL)) ||
-        (!in_f32 && m > 1u && res && (((uint64_t)pr_raw & 3ULL) != 0ULL)) ||
-        (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg))) ||
+        (((uint64_t)sc->dev_ptr & 3ULL) != 0ULL) ||
+        (((uint64_t)px_raw & x_align_mask) != 0ULL) ||
+        (((uint64_t)po_raw & out_align_mask) != 0ULL) ||
+        (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg) || (((uint64_t)xgsum->dev_ptr & 3ULL) != 0ULL))) ||
         (splits > 1u && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
-                         !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need))))) {
+                         !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need)) ||
+                         (((uint64_t)ws->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)sem->dev_ptr & 3ULL) != 0ULL)))) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size/alignment mismatch");
         return -1;
     }
-    uint64_t out_bytes = mn * (uint64_t)out_es;
-    if (rt_awq_range_overlap(po_raw, out_bytes, px_raw, mk * (uint64_t)x_es)) {
+    if (rt_awq_range_overlap(po_raw, out_bytes, px_raw, x_bytes)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: out overlaps x");
         return -1;
     }
@@ -11520,7 +11535,7 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
             return -1;
         }
     }
-    if (res && pr_raw != po_raw && rt_awq_range_overlap(po_raw, out_bytes, pr_raw, mn * 2u)) {
+    if (res && (out_f32 || pr_raw != po_raw) && rt_awq_range_overlap(po_raw, out_bytes, pr_raw, res_bytes)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: partial residual overlap");
         return -1;
     }
@@ -12196,7 +12211,7 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
         return -1;
     }
     if (rt_l3_overlap(pk, so) || rt_l3_overlap(pk, zo) || rt_l3_overlap(so, zo) ||
-        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)so->dev_ptr & 3ULL) != 0ULL)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: overlapping/misaligned outputs");
         return -1;
     }
@@ -12265,8 +12280,9 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
         if ((size_t)sb > max_sc_b) max_sc_b = (size_t)sb;
     }
     uint64_t G = K >> 7, out_sc_need = 0;
-    if (K > (uint64_t)UINT32_MAX || tot_n > (uint64_t)UINT32_MAX ||
-        !rt_awq_u64_mul(tot_n, G, &out_sc_need)) {
+    if (K > (uint64_t)UINT32_MAX || G > 65535u || tot_n > (uint64_t)UINT32_MAX - 15u ||
+        !rt_awq_u64_mul(tot_n, G, &out_sc_need) ||
+        out_sc_need > (uint64_t)INT32_MAX * 256ULL) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: output geometry overflow");
         return -1;
     }
@@ -12288,12 +12304,27 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
         const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
         const RtStShard *shw = &f->shards[tw->shard], *shz = &f->shards[tz->shard], *shs = &f->shards[ts->shard];
         uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
-        uint64_t qw_row_b = tw->shape[1] * 4u, qw_copy_b = (nr[i] >> 3) * 4u, qw_col_b = (r0[i] >> 3) * 4u;
-        uint64_t qz_row_b = tz->shape[1] * 4u, qz_copy_b = (nr[i] >> 3) * 4u, qz_col_b = (r0[i] >> 3) * 4u;
-        uint64_t sc_row_b = ts->shape[1] * es, sc_copy_b = nr[i] * es, sc_col_b = r0[i] * es;
-        uint64_t qw_off = shw->data_off + tw->begin + c0[i] * qw_row_b;
-        uint64_t qz_off = shz->data_off + tz->begin + (c0[i] >> 7) * qz_row_b;
-        uint64_t sc_off = shs->data_off + ts->begin + (c0[i] >> 7) * sc_row_b;
+        uint64_t qw_row_b = 0, qw_copy_b = 0, qw_col_b = 0;
+        uint64_t qz_row_b = 0, qz_copy_b = 0, qz_col_b = 0;
+        uint64_t sc_row_b = 0, sc_copy_b = 0, sc_col_b = 0;
+        uint64_t qw_base = 0, qw_c0 = 0, qw_off = 0;
+        uint64_t qz_base = 0, qz_c0 = 0, qz_off = 0;
+        uint64_t sc_base = 0, sc_c0 = 0, sc_off = 0;
+        if (!rt_awq_u64_mul(tw->shape[1], 4u, &qw_row_b) || !rt_awq_u64_mul(nr[i] >> 3, 4u, &qw_copy_b) ||
+            !rt_awq_u64_mul(r0[i] >> 3, 4u, &qw_col_b) ||
+            !rt_awq_u64_mul(tz->shape[1], 4u, &qz_row_b) || !rt_awq_u64_mul(nr[i] >> 3, 4u, &qz_copy_b) ||
+            !rt_awq_u64_mul(r0[i] >> 3, 4u, &qz_col_b) ||
+            !rt_awq_u64_mul(ts->shape[1], es, &sc_row_b) || !rt_awq_u64_mul(nr[i], es, &sc_copy_b) ||
+            !rt_awq_u64_mul(r0[i], es, &sc_col_b) ||
+            !rt_awq_u64_add(shw->data_off, tw->begin, &qw_base) || !rt_awq_u64_mul(c0[i], qw_row_b, &qw_c0) ||
+            !rt_awq_u64_add(qw_base, qw_c0, &qw_off) ||
+            !rt_awq_u64_add(shz->data_off, tz->begin, &qz_base) || !rt_awq_u64_mul(c0[i] >> 7, qz_row_b, &qz_c0) ||
+            !rt_awq_u64_add(qz_base, qz_c0, &qz_off) ||
+            !rt_awq_u64_add(shs->data_off, ts->begin, &sc_base) || !rt_awq_u64_mul(c0[i] >> 7, sc_row_b, &sc_c0) ||
+            !rt_awq_u64_add(sc_base, sc_c0, &sc_off)) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: shard offset overflow");
+            return -1;
+        }
         if (!rt_st_upload_strided_rows(st, s, shw, qw_off, nc[i], qw_row_b, qw_col_b, qw_copy_b, qw_copy_b,
                                        g_awq_scratch.qw_buf, errcode, errbuf, errsz) ||
             !rt_st_upload_strided_rows(st, s, shz, qz_off, nc[i] >> 7, qz_row_b, qz_col_b, qz_copy_b, qz_copy_b,

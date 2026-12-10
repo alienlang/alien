@@ -5613,7 +5613,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         char errcode[64] = {0}, errbuf[256] = {0};
         RtSlot *in = rt_lookup_handle(st, in_h), *out = rt_lookup_handle(st, into_h);
-        if (!in || !out || !in->is_cuda || !out->is_cuda || in->dtype != out->dtype ||
+        if (!in || !out || !in->is_cuda || !out->is_cuda || !in->dev_ptr || !out->dev_ptr ||
+            in->dtype != out->dtype ||
             elem_off > in->numel || numel > in->numel - elem_off ||
             elem_off > out->numel || numel > out->numel - elem_off) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "invalid DIST_ALLREDUCE_SLICE slots or range");
@@ -5625,8 +5626,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         size_t es = rt_dtype_size(in->dtype);
-        CUdeviceptr ip = in->dev_ptr + (CUdeviceptr)((uint64_t)elem_off * es);
-        CUdeviceptr op = out->dev_ptr + (CUdeviceptr)((uint64_t)elem_off * es);
+        uint64_t off_bytes = 0, slice_bytes = 0;
+        if (es == 0 || __builtin_mul_overflow((uint64_t)elem_off, (uint64_t)es, &off_bytes) ||
+            __builtin_mul_overflow((uint64_t)numel, (uint64_t)es, &slice_bytes) ||
+            (uint64_t)in->dev_ptr > UINT64_MAX - off_bytes ||
+            (uint64_t)out->dev_ptr > UINT64_MAX - off_bytes) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALLREDUCE_SLICE byte range overflow");
+            return true;
+        }
+        CUdeviceptr ip = in->dev_ptr + (CUdeviceptr)off_bytes;
+        CUdeviceptr op = out->dev_ptr + (CUdeviceptr)off_bytes;
+        if (slice_bytes > 0 && ip != op &&
+            ((ip <= op) ? ((uint64_t)(op - ip) < slice_bytes) : ((uint64_t)(ip - op) < slice_bytes))) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALLREDUCE_SLICE: partially overlapping slices");
+            return true;
+        }
         if (st->cu.is_capturing) {
             if (!rt_dist_graph_capture_allreduce_ptr(st, pg_id, seq_num, red_op, ip, op, numel, in->dtype,
                                                      errcode, errbuf, sizeof(errbuf))) {
