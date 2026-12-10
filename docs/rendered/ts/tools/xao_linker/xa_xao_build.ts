@@ -2271,11 +2271,14 @@ export function xalOutputInputAlias(output: unknown, inputs: unknown): unknown {
   }
 }
 
-/** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets. */
+/** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets. */
 export function xalNormTarget(tgt: string): unknown {
   if ((al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux"))) {
     return "x86_64-linux";
-  } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
+  } else if ((al_equal(tgt, "aarch64-linux") ||
+    al_equal(tgt, "arm64-linux") ||
+    al_equal(tgt, "aarch64") ||
+    al_equal(tgt, "arm64"))) {
     return "aarch64-linux";
   } else {
     return null;
@@ -2785,13 +2788,14 @@ function xalPipeFail(err: unknown): readonly unknown[] {
   return [null, null, 0n, 0n, err, null];
 }
 
-/** Probe the exact compiler snapshot used for the cache key before enabling verified jobs. */
+/**
+ * Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+ * and probe the exact compiler snapshot before enabling verified jobs.
+ */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compBytes: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown, tcMode: unknown): unknown {
   if ((al_truthy(isA64) && (!(al_equal(xalAcrModeOf(tcMode), ""))))) {
     return xalFailStaged(stageInfo, "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only");
-  } else if ((al_truthy(isA64) && al_truthy(xalO2ModeP(tcMode)))) {
-    return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only");
   } else if ((al_truthy(xalVerifyIrModeP(tcMode)) && (!al_truthy(xalCompilerVerifyIrP(compilerBin))))) {
     return xalFailStaged(stageInfo, "Compiler does not support --verify-ir");
   } else {

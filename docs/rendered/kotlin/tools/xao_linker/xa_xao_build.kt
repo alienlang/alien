@@ -2506,13 +2506,13 @@ fun xalOutputInputAlias(output: Any?, inputs: Any?): Any? {
     }
 }
 
-// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 fun xalNormTarget(tgt: String): Any? {
     when {
         (tgt == "x86_64-linux" || tgt == "x86-64-linux") -> {
             return "x86_64-linux"
         }
-        (tgt == "aarch64-linux" || tgt == "arm64-linux") -> {
+        (tgt == "aarch64-linux" || tgt == "arm64-linux" || tgt == "aarch64" || tgt == "arm64") -> {
             return "aarch64-linux"
         }
         else -> {
@@ -3072,7 +3072,8 @@ private fun xalPipeFail(err: Any?): List<Any?> {
     return listOf(null, null, 0L, 0L, err, null)
 }
 
-// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+// Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+// and probe the exact compiler snapshot before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
 fun xalRunMissBuild(userPaths: Any?, fstats: Any?, srcMap: Any?, mkey: Any?, planPath: Any?, manifestPath: Any?, outElf: Any?, compilerBin: Any?, compBytes: Any?, compKey: Any?, compilerLabel: Any?, secret: Any?, target: Any?, isA64: Any?, cacheDir: Any?, nw: Any?, bssSize: Any?, tTot0: Any?, tScan0: Any?, stageInfo: Any?, tcMode: Any?): Any? {
     when {
@@ -3081,9 +3082,6 @@ fun xalRunMissBuild(userPaths: Any?, fstats: Any?, srcMap: Any?, mkey: Any?, pla
                 stageInfo,
                 "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"
             )
-        }
-        (isA64 != null && xalO2ModeP(tcMode)) -> {
-            return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only")
         }
         (xalVerifyIrModeP(tcMode) != null && !xalCompilerVerifyIrP(compilerBin)) -> {
             return xalFailStaged(stageInfo, "Compiler does not support --verify-ir")

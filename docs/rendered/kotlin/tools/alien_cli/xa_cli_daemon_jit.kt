@@ -927,16 +927,13 @@ fun xacUnsupportedSecFlagsErr(opts: XacOpts, mode: String): Any? {
     }
 }
 
-// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
 // XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
     val secErr = xacUnsupportedSecFlagsErr(opts, mode)
     when {
         secErr != null -> {
             return secErr
-        }
-        (opts["o2"] != null && xacA64TargetP(opts) != null) -> {
-            return mode + " does not support -O2 for aarch64-linux yet"
         }
         (opts["acr"] != null && xacA64TargetP(opts) != null) -> {
             return mode + " does not support --acr for aarch64-linux yet"

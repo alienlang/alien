@@ -3845,7 +3845,7 @@ function xaAirSroaCloFnsLoop(fs, orig, fm, dk, acc, chg) {
  * become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
  */
 function xaAirSroaCloFns(fns, dk) {
-  return xaAirSroaCloFnsLoop(fns, fns, xaAirSroaFnMap(fns, new Map()), ((dk === null) ? new Map() : dk), null, null);
+  return xaAirOptParSroaCloFns(fns, dk);
 }
 
 /**

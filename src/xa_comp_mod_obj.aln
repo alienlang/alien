@@ -1513,6 +1513,50 @@
 (def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
   (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash nil))
 
+;; Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+(def- xa-obj-collect-lower-res (res-vec (i i64) (n i64) facc-rev dacc-rev)
+  (if (fx>= i n)
+    (xa-air-ok (cons (reverse facc-rev) (reverse dacc-rev)))
+    (let ((cr (vec-ref res-vec i)))
+      (if (xa-air-err-p cr)
+        cr
+        (let ((pl (cdr cr)))
+          (xa-obj-collect-lower-res res-vec (fx+ i 1) n
+            (xa-rev-prepend (car pl) facc-rev)
+            (xa-rev-prepend (cdr pl) dacc-rev)))))))
+
+;; Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+(def- xa-obj-lower-cmod-par (cmod top-fn)
+  (if (fx< (xa-list-len (xa-cmod-xcmfunord cmod)) 64)
+    (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))
+    (let* ((cb-map (xa-ffi-collect-callback-map cmod))
+           (has-cb (and (not (null cb-map)) (fx> (map-len cb-map) 0))))
+      (if has-cb
+        (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))
+        (let* ((tfn (cond
+                      ((null top-fn) "xa_main")
+                      ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
+                      (t (let ((ts (xa-air-ident-str top-fn))) (if (stringp ts) ts "xa_main")))))
+               (sr (xa-air-l-scan-cmod cmod tfn nil)))
+          (if (xa-air-err-p sr)
+            sr
+            (let* ((sigs (nth 0 (cdr sr)))
+                   (defs (nth 1 (cdr sr)))
+                   (n (xa-list-len defs))
+                   (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
+                   (has-ext (xa-air-l-has-extern-c-sigs-p sigs))
+                   (mr (if (fx< n 64)
+                         (xa-air-par-lower-chunk (list 0 defs sigs tfn pure-clo))
+                         (let* ((chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) (xa-air-choose-nchunks n nil)))
+                                (tasks (xa-air-mk-lower-tasks chunks 0 sigs tfn pure-clo nil)))
+                           (xa-obj-collect-lower-res (pmap-vec xa-air-par-lower-chunk tasks) 0 (vec-len tasks) nil nil)))))
+              (if (xa-air-err-p mr)
+                mr
+                (let* ((fns0 (car (cdr mr)))
+                       (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 has-ext) cmod tfn cb-map))
+                       (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                  (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
+
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !try !jit)
   (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
@@ -1524,12 +1568,12 @@
          (exps (if (pairp ffi) (cdr ffi) nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+         (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod0 (xa-air-opt-compile-hmod-opts nil hmod nil))
+         (lmod0 (xa-air-opt-compile-hmod nil hmod))
          (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))

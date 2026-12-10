@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 205 fns, 0 structs | 37 effectful]
+// [Alien pure view (ts) | 207 fns, 0 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -50,20 +50,6 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
-function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
-  if (typeof a === "bigint" && typeof b === "bigint") {
-    if (b === 0n) throw new Error("division by zero");
-    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
-  }
-  if (typeof a === "number" && typeof b === "number") return a / b;
-  throw new TypeError("Cannot mix integer and float operands");
-}
-function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
-  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
-  if (b === 0n) throw new Error("division by zero");
-  const m = a % b;
-  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -2905,10 +2891,22 @@ export function xaAirOptHlFnsLoop(fns: unknown, dataKinds: unknown, kdCtx: unkno
   }
 }
 
-/** Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice. */
+/** Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket. */
+// local
+function xaAirOptHlParLoop(items: unknown, dk: unknown, kdCtx: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const it = head(items);
+    const nfn = xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(tail(it), dk), dk), kdCtx));
+    return xaAirOptHlParLoop(tail(items), dk, kdCtx, cons(cons(head(it), nfn), acc));
+  }
+}
+
+/** Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket. */
 export function xaAirOptHlParChunk(task: unknown): unknown {
   const sh = tail(task);
-  return xaAirOptHlFnsLoop(head(task), head(sh), tail(sh), null);
+  return xaAirOptHlParLoop(head(task), head(sh), tail(sh), null);
 }
 
 /** Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`. */
@@ -2931,24 +2929,31 @@ export function xaAirOptHlMergeLoop(resVec: unknown, idx: unknown, n: unknown, a
   }
 }
 
-/**
- * Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
- * module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
- */
-export function xaAirOptHlFns(fns0: unknown, dataKinds0: unknown, modData: unknown): unknown {
+/** Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds. */
+export function xaAirOptHlFnsOpts(fns0: unknown, dataKinds0: unknown, modData: unknown, minN: bigint, minW: bigint): unknown {
   const wcr = xaAirWproofCertifyFnsOpt(fns0, dataKinds0);
   const fns = head(wcr);
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(fns, modData);
-  const n = xaListLen(fns);
-  if ((n >= 24n)) {
-    const nw = 8n;
-    const tasks = xaAirOptHlSplitLoop(fns, 0n, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), cons(dataKinds, kdCtx), null);
-    const resVec = pmapVec(xaAirOptHlParChunk, tasks);
-    return xaAirOptHlMergeLoop(resVec, 0n, al_len(resVec), null);
-  } else {
+  const tg = xaAirOptParTagAll(fns, 0n, null, 0n);
+  const n = nth(1n, tg);
+  const tw = nth(2n, tg);
+  if (((n < minN) || (tw < minW))) {
     return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, null);
+  } else {
+    const buckets = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(n, null));
+    const tasks = xaAirOptParMkTasks(buckets, cons(dataKinds, kdCtx), null);
+    const m = xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks));
+    return xaAirOptParStripIdx(tail(m), null);
   }
+}
+
+/**
+ * Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+ * the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+ */
+export function xaAirOptHlFns(fns0: unknown, dataKinds0: unknown, modData: unknown): unknown {
+  return xaAirOptHlFnsOpts(fns0, dataKinds0, modData, 24n, 200n);
 }
 
 /**

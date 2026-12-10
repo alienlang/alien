@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 189 fns, 0 structs | 18 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 18 effectful]
 -module(alien_mod).
 -export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_shaken/8, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/12, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_wasm_nosimd_check_cli/0, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_parse_get/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
@@ -2926,6 +2926,81 @@ xa_obj_prep_lmod(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contracts, 
         nil
     ).
 
+%% Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+% local
+% -spec xa_obj_collect_lower_res(any(), integer(), integer(), any(), any()) -> any().
+xa_obj_collect_lower_res(ResVec, I, N, FaccRev, DaccRev) ->
+    case (I >= N) of
+        true -> xa_air_ok(al_cons(lists:reverse(FaccRev), lists:reverse(DaccRev)));
+        false ->
+            Cr = al_at(ResVec, I),
+            case al_truthy(xa_air_err_p(Cr)) of
+                true -> Cr;
+                false ->
+                    Pl = al_cdr(Cr),
+                    xa_obj_collect_lower_res(
+                        ResVec,
+                        al_wrap((I + 1)),
+                        N,
+                        xa_rev_prepend(al_car(Pl), FaccRev),
+                        xa_rev_prepend(al_cdr(Pl), DaccRev)
+                    )
+            end
+    end.
+
+%% Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+% local
+xa_obj_lower_cmod_par(Cmod, TopFn) ->
+    case (xa_list_len(xa_cmod_xcmfunord(Cmod)) < 64) of
+        true -> xa_air_l_lower_mod_cmod_opts(Cmod, TopFn, ["module", true, nil]);
+        false ->
+            CbMap = xa_ffi_collect_callback_map(Cmod),
+            HasCb = ((not (CbMap =:= nil orelse CbMap =:= [])) andalso (al_len(CbMap) > 0)),
+            case al_truthy(HasCb) of
+                true -> xa_air_l_lower_mod_cmod_opts(Cmod, TopFn, ["module", true, nil]);
+                false ->
+                    Tfn = case (TopFn =:= nil orelse TopFn =:= []) of
+                        true -> "xa_main";
+                        false -> case (is_list(TopFn) andalso (al_len(TopFn) > 0)) of
+                            true -> TopFn;
+                            false -> Ts = xa_air_ident_str(TopFn),
+                            case is_list(Ts) of
+                                true -> Ts;
+                                false -> "xa_main"
+                            end
+                        end
+                    end,
+                    Sr = xa_air_l_scan_cmod(Cmod, Tfn, nil),
+                    case al_truthy(xa_air_err_p(Sr)) of
+                        true -> Sr;
+                        false ->
+                            Sigs = al_nth(0, al_cdr(Sr)),
+                            Defs = al_nth(1, al_cdr(Sr)),
+                            N = xa_list_len(Defs),
+                            PureClo = xa_air_l_cmod_pure_clo_p(Cmod, true),
+                            HasExt = xa_air_l_has_extern_c_sigs_p(Sigs),
+                            Mr = case (N < 64) of
+                                true -> xa_air_par_lower_chunk([0, Defs, Sigs, Tfn, PureClo]);
+                                false ->
+                                    Chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(Defs, nil), xa_air_choose_nchunks(N, nil)),
+                                    Tasks = xa_air_mk_lower_tasks(Chunks, 0, Sigs, Tfn, PureClo, nil),
+                                    xa_obj_collect_lower_res(pmap_vec('xa-air-par-lower-chunk', Tasks), 0, al_len(Tasks), nil, nil)
+                            end,
+                            case al_truthy(xa_air_err_p(Mr)) of
+                                true -> Mr;
+                                false ->
+                                    Fns0 = al_car(al_cdr(Mr)),
+                                    Fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(Fns0, HasExt), Cmod, Tfn, CbMap),
+                                    Mattrs = case al_truthy(HasExt) of
+                                        true -> ["target-independent", "privileged"];
+                                        false -> ["target-independent"]
+                                    end,
+                                    xa_air_ok(xa_air_mk_mod("module", al_cdr(al_cdr(Mr)), Fns, Mattrs))
+                            end
+                    end
+            end
+    end.
+
 %% `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 % !caps: (!io !try !jit)
 xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, AllowStash, FpContract) ->
@@ -2945,7 +3020,7 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
     end,
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
-    Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
+    Lr = xa_obj_lower_cmod_par(Cmod0, TopFn),
     Hmod0 = case al_truthy(xa_air_err_p(Lr)) of
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
@@ -2956,7 +3031,7 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
     end,
     ModData = xa_air_mod_data(Hmod),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
-    Lmod0 = xa_air_opt_compile_hmod_opts(nil, Hmod, nil),
+    Lmod0 = xa_air_opt_compile_hmod(nil, Hmod),
     Lmod = case al_truthy(xa_tgt_wasm_p(Td)) of
         true -> xa_obj_wasm_unspec_print_mod(Lmod0);
         false -> Lmod0

@@ -4050,7 +4050,7 @@ function xaAirOptHInlineLocalFns(funcs, dataKinds) {
   if ((al_len(candMap) === 0n)) {
     return funcs;
   } else {
-    const devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null);
+    const devirtFns = xaAirOptParTcDevirtFns(funcs, funcs, candMap);
     const candMap2 = (
       al_eq(devirtFns, funcs)
         ? candMap
@@ -4066,7 +4066,7 @@ function xaAirOptHInlineLocalFns(funcs, dataKinds) {
       return pass1;
     } else {
       const candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2);
-      const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null));
+      const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptParTcDevirtFns(pass1, pass1, candP1));
       const candMap3 = (
         al_eq(devirt2, pass1)
           ? candP1
@@ -4326,7 +4326,7 @@ function xaAirOptHKnownCloLocal(funcs) {
   if ((al_len(targets) === 0n)) {
     return funcs;
   } else {
-    return xaAirOptHKnownCloFns(funcs, targets, null);
+    return xaAirOptParKnownCloFns(funcs, targets);
   }
 }
 
@@ -4567,18 +4567,15 @@ function xaAirOptHModOpts(hmod, noInlineP) {
   } else {
     const kinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
     const literals = (kinds.get(sym("literal-vecs")) ?? null);
+    const dk = xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map());
     const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
-    const fns1 = xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map()), null);
+    const fns1 = xaAirOptParHFns(xaAirModFuncs(hmod1), literals, dk);
     const hmod2 = (
       al_truthy(noInlineP)
         ? hmod1
         : xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1)))
     );
-    const fns2 = (
-      al_truthy(noInlineP)
-        ? fns1
-        : xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod2), new Map()), null)
-    );
+    const fns2 = (al_truthy(noInlineP) ? fns1 : xaAirOptParHFns(xaAirModFuncs(hmod2), literals, dk));
     const privP = xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged");
     const fns = xaAirLFixEffectsOpts(fns2, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)));

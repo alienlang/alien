@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2868,6 +2868,84 @@ func xaObjPrepLmod(forms any, td any, libP any, pfx any, minos any, sdk any, cap
 	)
 }
 
+// Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+// local
+func xaObjCollectLowerRes(resVec any, i int64, n int64, faccRev any, daccRev any) any {
+	if (i >= n) {
+		return xaAirOk(alCons(reverse(faccRev), reverse(daccRev)))
+	} else {
+		cr := alVecRef(resVec, i)
+		if alTruthy(xaAirErrP(cr)) {
+			return cr
+		} else {
+			pl := alTail(cr)
+			return xaObjCollectLowerRes(
+				resVec,
+				alWrap((i + 1)),
+				n,
+				xaRevPrepend(alHead(pl), faccRev),
+				xaRevPrepend(alTail(pl), daccRev),
+			)
+		}
+	}
+}
+
+// Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+// local
+func xaObjLowerCmodPar(cmod any, topFn any) any {
+	if (xaListLen(xaCmodXcmfunord(cmod)) < 64) {
+		return xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+	} else {
+		cbMap := xaFfiCollectCallbackMap(cmod)
+		hasCb := ((!(cbMap == nil)) && (alLen(cbMap) > 0))
+		if alTruthy(hasCb) {
+			return xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+		} else {
+			tfn := func() any {
+				if (topFn == nil) {
+					return "xa_main"
+				} else if (stringp(topFn) && (alLen(topFn) > 0)) {
+					return topFn
+				} else {
+					ts := xaAirIdentStr(topFn)
+					if stringp(ts) {
+						return ts
+					} else {
+						return "xa_main"
+					}
+				}
+			}()
+			sr := xaAirLScanCmod(cmod, tfn, nil)
+			if alTruthy(xaAirErrP(sr)) {
+				return sr
+			} else {
+				sigs := nth(0, alTail(sr))
+				defs := nth(1, alTail(sr))
+				n := xaListLen(defs)
+				pureClo := xaAirLCmodPureCloP(cmod, true)
+				hasExt := xaAirLHasExternCSigsP(sigs)
+				mr := func() any {
+					if (n < 64) {
+						return xaAirParLowerChunk([]any{0, defs, sigs, tfn, pureClo})
+					} else {
+						chunks := xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), xaAirChooseNchunks(n, nil))
+						tasks := xaAirMkLowerTasks(chunks, 0, sigs, tfn, pureClo, nil)
+						return xaObjCollectLowerRes(pmapVec(xaAirParLowerChunk, tasks), 0, alLen(tasks), nil, nil)
+					}
+				}()
+				if alTruthy(xaAirErrP(mr)) {
+					return mr
+				} else {
+					fns0 := alHead(alTail(mr))
+					fns := xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
+					mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
+					return xaAirOk(xaAirMkMod("module", alTail(alTail(mr)), fns, mattrs))
+				}
+			}
+		}
+	}
+}
+
 // `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 // !caps: (!io !try !jit)
 func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any, fpContract any) any {
@@ -2881,12 +2959,12 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
-	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+	lr := xaObjLowerCmodPar(cmod0, topFn)
 	hmod0 := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
 	hmod := func() any { if alTruthy(xaObjWasmNoSimdP(td)) { return xaObjNoLoopVecMod(hmod0) }; return hmod0 }()
 	modData := xaAirModData(hmod)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
-	lmod0 := xaAirOptCompileHmodOpts(nil, hmod, nil)
+	lmod0 := xaAirOptCompileHmod(nil, hmod)
 	lmod := func() any { if alTruthy(xaTgtWasmP(td)) { return xaObjWasmUnspecPrintMod(lmod0) }; return lmod0 }()
 	lfuncs := xaAirModFuncs(lmod)
 	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
