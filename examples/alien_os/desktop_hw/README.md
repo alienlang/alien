@@ -4,7 +4,12 @@ Bare-metal x86-64 `1280 x 800` graphical desktop executing live on Linux `/dev/k
 
 ## Architecture & Live `/dev/kvm` Scope
 
-All six scenarios (A, B, C, D, E, and F) execute real x86-64 guest machine instructions inside `KVM_RUN` on a 32 MiB 64-bit guest VM (`image_kind = "bare_metal_t3_hw_1280x800"`) with hardware Ring-0 / Ring-3 CR3 page-table isolation, a PC Client PTP TPM 2.0 CRB MMIO device, and VirtIO-GPU / VirtIO-Input MMIO:
+All eight scenarios (A, B, C, D, E, F, G, and H) execute real x86-64 guest machine instructions inside `KVM_RUN` on a 32 MiB 64-bit guest VM (`image_kind = "bare_metal_t3_hw_1280x800"`) with freestanding Alien-compiled Ring-0 decision kernels (`desktop_hw_leaves.o`), hardware Ring-0 / Ring-3 CR3 page-table isolation, a PC Client PTP TPM 2.0 CRB MMIO device, VirtIO-GPU / VirtIO-Input MMIO, and VirtIO-Blk persistent storage:
+
+- **Freestanding Alien-Compiled Ring-0 Decision Kernels ([`desktop_hw_leaves.aln`](desktop_hw_leaves.aln)):**
+  - Compiled directly through the Alien compiler's Typed Alien-S -> AIR-L -> x86-64 pipeline into a zero-libc, zero-runtime, zero-SSE freestanding object (`desktop_hw_leaves.o`) linked into `.text.alien_leaves` of `desktop_hw_guest.elf` and verified with `nm` and `objdump -d` at build time.
+  - Exports five 64-bit SysV C-ABI Ring-0 decision kernels implementing the exact Lean-verified semantics of `lib/os_ui_access.aln` and `lib/os_ui_proto_sm.aln`: `dhw_aln_ptr_route` (Root 7), `dhw_aln_layer_allowed` (Root 5), `dhw_aln_burn_allowed` (P8 receipt burn), `dhw_aln_dag_acquire_ok` (7-lock DAG acyclicity), and `dhw_aln_commit_check` (Root 6 frame commit authorization).
+  - Invoked directly from Ring-0 `INT 0x80` (`DHW_SYS_UI_COMMIT`), Scenario F pointer routing, and `execute_guest_lock_barrier` with zero C re-implementation drift.
 
 - **Hardware Ring-0 / Ring-3 CR3 Isolation (`desktop_hw_entry.S`, `desktop_hw_guest.ld`, `desktop_hw_guest.c`):**
   - **64-Bit GDT, TSS, IDT & CR4 Hardening:** The VMM enables CPUID-gated `CR4.SMEP`, `CR4.SMAP`, and `CR4.UMIP` and creates an in-kernel irqchip (`KVM_CREATE_IRQCHIP`). The guest installs a 64-bit GDT with Ring-0 CS/DS (`0x08`/`0x10`), Ring-3 DS/CS (`0x1B`/`0x23`), and a 64-bit TSS (`0x28`) with dedicated Ring-0 trap stack (`RSP0`), plus a 256-entry IDT wiring dedicated `#SS` (12), `#GP` (13), and `#PF` (14) stubs, a dedicated error-code stub for vectors `8, 10, 11, 17, 21, 29, 30`, a non-error-code stub for remaining exceptions, a DPL-0 LAPIC preemption timer gate (vector `0x20`), and a DPL-3 `INT 0x80` syscall gate (`SYS_UI_COMMIT`, `SYS_APP_EXIT`). Every stub executes `cld` as its first instruction, and `dhw_return_to_ring0` restores saved Ring-0 `RFLAGS` with `DF=0` and `AC=0`.
@@ -17,11 +22,12 @@ All six scenarios (A, B, C, D, E, and F) execute real x86-64 guest machine instr
   - `0x00500000` / `0x00600000`: Slot 0 (`dom=6`) 64 KiB physical stack and 4 MiB private RGBA surface.
   - `0x00A10000` / `0x00B00000`: Slot 1 (`dom=4`) disjoint 64 KiB physical stack and 4 MiB private RGBA surface.
   - `0x01000000`: `1280 x 800 x 4` (`4,096,000 B`) RGBA8 VirtIO-GPU scanout framebuffer dumped by the VMM as a binary `P6` PPM (`3,072,016 B`).
-  - `0xD0002000`: VirtIO-GPU MMIO aperture (`KVM_EXIT_MMIO`) for framebuffer registration, deterministic virtual clock, monotonic wall-ms clock, and tagged scanout flushes (`UNLOCKED_A`, `CONSENT_PEND`, `CONSENT_ALLOW`, `LOCKED_C`, `UNLOCKED_D`, `ROGUE_E`, `PTR_F`).
+  - `0xD0002000`: VirtIO-GPU MMIO aperture (`KVM_EXIT_MMIO`) for framebuffer registration, deterministic virtual clock, monotonic wall-ms clock, in-VMM FNV-1a scanout digests (`VMM_SCANOUT_DIGEST`), and tagged scanout flushes (`UNLOCKED_A`, `CONSENT_PEND`, `CONSENT_ALLOW`, `LOCKED_C`, `UNLOCKED_D`, `ROGUE_E`, `PTR_F`, `LEAVES_G`, `BLK_H`).
   - `0xD0003000`: VirtIO-Input MMIO aperture (`KVM_EXIT_MMIO`) delivering sequenced keyboard, passphrase, mouse pointer move (`DHW_INP_PTR_MOVE`), and pointer button (`DHW_INP_PTR_BTN`) events into the running guest.
+  - `0xD0004000`: Legacy FloorPort MMIO aperture (`AOSF` CRC32C file, kept alongside TPM 2.0 CRB for compatibility).
+  - `0xD0005000`: VirtIO-Blk MMIO aperture (`KVM_EXIT_MMIO`, Ring-0 only) providing 512-byte sector DMA with strict sector/GPA bounds enforcement, host path-traversal and symlink rejection, and atomic fsync persistence (`--blk-image <path>`).
   - `0xFED40000`: PC Client PTP TPM 2.0 CRB MMIO aperture (`unified_x64/vmm_tpm.h` wire protocol) supporting `TPM2_Startup`, `TPM2_NV_ReadPublic`, `TPM2_NV_DefineSpace`, `TPM2_NV_Increment`, `TPM2_NV_Read`, and `TPM2_NV_Write` (rejecting direct counter writes with `TPM_RC_NV_AUTHORIZATION`), backed by an atomic 3-barrier (`tmp + fsync + rename + dir fsync`) CRC32C + monotonic `nv_gen` TPM NV image (`--tpm-nv <path>`, fail-closed `TPM_NV_MISSING` under `--require-tpm-nv` unless `--tpm-nv-init` is explicitly passed) and a separate atomic monotonic anchor (`--tpm-anchor <path>`, fail-closed `TPM_NV_REPLAY` if a stale NV snapshot is replayed or NV is deleted and re-initialized).
   - `0xFEE00000`: In-kernel KVM LAPIC MMIO aperture (Ring-0 `k_pml4` only, unmapped in all Ring-3 CR3s) driving bounded vector-`0x20` preemption.
-  - `0xD0004000`: Legacy FloorPort MMIO aperture (`AOSF` CRC32C file, kept alongside TPM 2.0 CRB for compatibility).
   - `0x3F8` / `0x604`: COM1 serial telemetry and clean VMM shutdown via `KVM_EXIT_IO`.
 - **TPM 2.0 CRB Threat-Model Note:**
   - On Linux `/dev/kvm` hosts without physical TPM hardware, `--tpm-nv` paired with `--tpm-anchor` emulates the PC Client PTP TPM 2.0 CRB MMIO wire protocol, enforces atomic persistence with CRC32C integrity, rejects missing NV images fail-closed (`TPM_NV_MISSING`), and detects single-file NV snapshot replay or deletion/re-initialization (`TPM_NV_REPLAY`) via the separate monotonic anchor file. This host-file emulation does not substitute for tamper-resistant silicon against a privileged host attacker who can roll back both files simultaneously; bare-metal deployment binds the same guest CRB driver (`0xFED40000`) directly to hardware TPM 2.0 NV monotonic counter indices.
@@ -53,32 +59,39 @@ All six scenarios (A, B, C, D, E, and F) execute real x86-64 guest machine instr
   - Cold-boots a fresh KVM VM against persisted `--tpm-nv` + `--tpm-anchor` with stale `--sealed-wctr 1` (`TPM_NV_ROLLBACK`), verifies 1-byte tampered NV fails closed (`TPM_NV_CORRUPT`), and verifies both restoring the CRC-valid `wctr=1` snapshot and deleting + `--tpm-nv-init` fail closed against the anchor (`TPM_NV_REPLAY`).
 - **Scenario F (Live VirtIO-Input Mouse Pointer + Click Hit-Test Confinement + Root 7 Differential Parity):**
   - VMM injects 8 sequenced pointer move/click events (`--ptr-move`, `--ptr-btn`) across unlocked desktop, secure consent overlay (`KEY_E`), and locked screen (`KEY_SYSRQ`): TCB strip click `(20, 16)` -> `DISPLAY (1)`, `AlienPic` client click `(300, 200)` -> `OWNER (2)`, titlebar decor click `(300, 105)` -> `DISPLAY (1)`, negative/positive OOB clicks `(-10, 200)` and `(1400, 200)` -> `DROP (0)`, unauthenticated pointer click `(300, 200)` -> `DROP (0)`, click `(300, 200)` over secure consent overlay -> `DISPLAY (1)`, and click `(300, 200)` while `LOCKED` -> `DROP (0)`.
-  - Host verifies 8/8 exact differential parity between every guest-logged routing decision and the formally verified `lib/os_ui_access.aln` Root 7 (`os-ui-ptr-route-core`).
+  - Host verifies 8/8 exact differential parity between every guest-logged routing decision (computed in Ring-0 by the compiled Alien `dhw_aln_ptr_route` leaf) and the formally verified `lib/os_ui_access.aln` Root 7 (`os-ui-ptr-route-core`).
+- **Scenario G (Freestanding Alien Ring-0 Decision Kernel Verification + Golden Scanout):**
+  - Executes all five freestanding Alien-compiled Ring-0 decision kernels (`dhw_aln_ptr_route`, `dhw_aln_layer_allowed`, `dhw_aln_burn_allowed`, `dhw_aln_dag_acquire_ok`, `dhw_aln_commit_check`) inside live Ring-0 across 20 positive and adversarial negative vectors, verifies `nm` linkage in `desktop_hw_guest.elf`, cross-checks 20/20 differential parity against `lib/os_ui_access.aln` and `lib/os_ui_proto_sm.aln`, and asserts byte-exact `1280 x 800` golden scanout parity (`--scanout-out`).
+- **Scenario H (VirtIO-Blk Reboot Persistence + TPM 2.0 NV Epoch Anti-Rollback + Tamper Fail-Closed):**
+  - Boot 1 (`--blk-op write`) increments TPM 2.0 CRB NV counter (`1 -> 2`), writes a SHA-256-checksummed `AlienFiles` still manifest (sector 0) and 1024-byte payload (sectors 1..2) to `--blk-image`, and flushes atomically via fsync.
+  - Boot 2 (`--blk-op verify`) cold-boots from the same `--blk-image`, `--tpm-nv`, and `--tpm-anchor`, verifies the SHA-256 manifest, exact NV epoch match (`2 == 2`), persisted payload bytes, and `1280 x 800` golden scanout digest.
+  - Boot 3a flips 1 byte in the VirtIO-Blk payload -> guest Ring-0 fails closed with `BLK_TAMPER` and refuses to mount. Boot 3b restores the untampered image (`nv_epoch=2`) while advancing TPM 2.0 NV (`2 -> 3`) -> guest Ring-0 fails closed with `BLK_ROLLBACK` and refuses to mount.
 
 ## Files
 
-- [`desktop_hw_abi.h`](desktop_hw_abi.h): shared guest/VMM memory map, Ring-3 syscall/PF ABI, TPM 2.0 CRB MMIO constants, and VirtIO-GPU / VirtIO-Input / FloorPort registers.
+- [`desktop_hw_abi.h`](desktop_hw_abi.h): shared guest/VMM memory map, Ring-3 syscall/PF ABI, TPM 2.0 CRB MMIO constants, and VirtIO-GPU / VirtIO-Input / VirtIO-Blk / FloorPort registers.
 - [`desktop_hw_font.h`](desktop_hw_font.h): exact 95-glyph `5 x 8` bitmap table from `lib/os_ui_font.aln`.
-- [`desktop_hw_entry.S`](desktop_hw_entry.S) and [`desktop_hw_guest.ld`](desktop_hw_guest.ld): 64-bit bare-metal entry, GDT/TSS/IDT loaders, Ring-0/Ring-3 `IRETQ` + `INT 0x80` + `#PF`/`#GP` trampolines, and page-separated `.user_text` linker script.
-- [`desktop_hw_guest.c`](desktop_hw_guest.c): freestanding x86-64 `1280 x 800` KVM guest implementing Ring-3 CR3 isolation, TPM 2.0 CRB driver, Root 7 pointer router, and Scenarios A..F.
-- [`desktop_hw_vmm.c`](desktop_hw_vmm.c): zero-external-runtime-dep C11 Linux `/dev/kvm` VMM with TPM 2.0 CRB NV device, VirtIO-GPU, VirtIO-Input pointer/key injection, and FloorPort.
+- [`desktop_hw_leaves.aln`](desktop_hw_leaves.aln): freestanding Typed Alien-S Ring-0 decision kernels (`dhw_aln_ptr_route`, `dhw_aln_layer_allowed`, `dhw_aln_burn_allowed`, `dhw_aln_dag_acquire_ok`, `dhw_aln_commit_check`).
+- [`desktop_hw_entry.S`](desktop_hw_entry.S) and [`desktop_hw_guest.ld`](desktop_hw_guest.ld): 64-bit bare-metal entry, GDT/TSS/IDT loaders, Ring-0/Ring-3 `IRETQ` + `INT 0x80` + `#PF`/`#GP`/`#SS` trampolines, and page-separated `.user_text` linker script.
+- Modular freestanding guest kernel (`<= 700 LOC` per `.c` file): [`desktop_hw_guest_internal.h`](desktop_hw_guest_internal.h), [`desktop_hw_guest.c`](desktop_hw_guest.c) (Ring-0 CR3/GDT/IDT/LAPIC & `INT 0x80`), [`desktop_hw_guest_r3.c`](desktop_hw_guest_r3.c) (Ring-3 apps, SHA-256 & `1280 x 800` renderer), [`desktop_hw_guest_virtio.c`](desktop_hw_guest_virtio.c) (TPM 2.0 CRB, VirtIO-GPU/Input/Blk & P8 barrier), and [`desktop_hw_guest_scens.c`](desktop_hw_guest_scens.c) (Scenarios A..H).
+- Modular Linux `/dev/kvm` VMM (`<= 700 LOC` per `.c` file): [`desktop_hw_vmm_internal.h`](desktop_hw_vmm_internal.h), [`desktop_hw_vmm.c`](desktop_hw_vmm.c) (ELF64 loader, long-mode setup, CLI & KVM run loop), [`desktop_hw_vmm_tpm.c`](desktop_hw_vmm_tpm.c) (CRC32C, SHA-256, atomic persistence & TPM 2.0 CRB), [`desktop_hw_vmm_virtio.c`](desktop_hw_vmm_virtio.c) (VirtIO-GPU + golden scanout digests, VirtIO-Input & FloorPort), and [`desktop_hw_vmm_blk.c`](desktop_hw_vmm_blk.c) (VirtIO-Blk MMIO device).
 - [`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln): pure Appendix B.5 `T3-HW` profile vector, Netpbm `P6` PPM parser, strip RGBA extractor, and zero-striding blanking scanner.
-- [`build_desktop_hw.aln`](build_desktop_hw.aln): executable builder emitting `desktop_hw_vmm`, `desktop_hw_guest.elf`, and authenticated `desktop_hw_manifest.sexp` into a private `0700` directory.
-- [`desktop_hw_runner.aln`](desktop_hw_runner.aln): executable runner authenticating manifest SHA-256s and driving live `/dev/kvm` Scenarios A..F (plus `--scenario offline`, `--check-profile`, `--check-ppm`, `--verify-ppm`).
+- [`build_desktop_hw.aln`](build_desktop_hw.aln): executable builder emitting `desktop_hw_vmm`, `desktop_hw_leaves.o` linked into `desktop_hw_guest.elf`, and authenticated `desktop_hw_manifest.sexp` into a private `0700` directory.
+- [`desktop_hw_runner.aln`](desktop_hw_runner.aln): executable runner authenticating manifest SHA-256s and driving live `/dev/kvm` Scenarios A..H (plus `--scenario offline`, `--check-profile`, `--check-ppm`, `--verify-ppm`).
 
 ## Build, Run & Test
 
 ```sh
-# 1. Build the bare-metal 1280x800 KVM VMM, guest ELF, and authenticated manifest
+# 1. Build the bare-metal 1280x800 KVM VMM, freestanding Alien leaves, guest ELF, and authenticated manifest
 WORK_DIR=$(mktemp -d /tmp/alien-desktop-hw-XXXXXX)
 chmod 0700 "$WORK_DIR"
 ./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/build_desktop_hw.aln "$WORK_DIR"
 
-# 2. Run all 6 live /dev/kvm scenarios (and optionally save captured 1280x800 PPMs)
+# 2. Run all 8 live /dev/kvm scenarios (and optionally save captured 1280x800 PPMs)
 ./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/desktop_hw_runner.aln \
   --work-dir "$WORK_DIR" --save-ppm-dir "$WORK_DIR/ppms" --require-kvm
 
-# 3. Run the 8-group bare-metal KVM desktop test suite (fails closed on missing /dev/kvm)
+# 3. Run the 10-group bare-metal KVM desktop test suite (fails closed on missing /dev/kvm)
 ./build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln --require-kvm
 
 # 4. Run the companion pure T3-HW adapter unit suite

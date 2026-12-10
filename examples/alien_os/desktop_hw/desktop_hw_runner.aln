@@ -16,6 +16,7 @@
 (import str :as s)
 (import result :as res)
 (import os_ui_access :as ui)
+(import os_ui_proto_sm :as psm)
 (import os_ui_profiles :as prof)
 (import os_display :as disp)
 (import os_display_paint :as paint)
@@ -981,8 +982,11 @@
                (vec 1 "" "init failed" 0)))
          (out1 (at r1 1))
          (g-fnv (parse-kv-uint out1 "strip_fnv"))
+         (g-full-fnv (parse-kv-uint out1 "full_fnv"))
+         (vmm-dig-ok (has-sub out1 (cat "VMM_SCANOUT_DIGEST flush=1 tag=6 vmm_sdig="
+                                        (str g-fnv) " vmm_fdig=" (str g-full-fnv))))
          (pms (parse-kv-uint out1 "preempt_ms"))
-         (r1-ok (and init-ok (fx= (at r1 0) 0) (scen-e-guest-hardening-ok-p out1)))
+         (r1-ok (and init-ok (fx= (at r1 0) 0) (scen-e-guest-hardening-ok-p out1) vmm-dig-ok))
          (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
                          (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
          (raw (if (and r1-ok ppm-fresh) (read-file ppm) ""))
@@ -991,6 +995,9 @@
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
                     (res/Err (res/err-err parsed))))
          (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
+         ;; Cross-check full 1280x800 scanout golden digest against Scenario A init run (0 px altered anywhere!).
+         (init-full-fnv (parse-kv-uint (at r-init 1) "full_fnv"))
+         (golden-full-ok (and (fx> g-full-fnv 0) (fx= g-full-fnv init-full-fnv)))
          ;; Run 2: cold restart presenting stale sealed_wctr=1 against persisted TPM NV wctr=2.
          (r2 (if r1-ok
                (run-kvm-vmm work
@@ -1004,7 +1011,7 @@
                      (has-sub out2 "DESKTOP_HW_OK")))
          (corrupt-ok (if r1-ok (verify-tpm-nv-corrupt-fails work tpm-p run-dir) nil))
          (replay-ok (if r1-ok (verify-tpm-nv-replay-fails work snap1-p anc-p run-dir) nil)))
-    (if (and miss-ok init-ok r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep r2-ok corrupt-ok replay-ok)
+    (if (and miss-ok init-ok r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep golden-full-ok r2-ok corrupt-ok replay-ok)
       (progn
         (if (fx> (len save-ppm-dir) 0)
           (progn
@@ -1013,13 +1020,14 @@
           nil)
         (print (cat "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800] Ring-3 #PF/#SS/preempt quarantine"
                     " cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(" (str pms) "ms)"
-                    " strip_fnv=" (str g-fnv) " (0 B altered)"
+                    " strip_fnv=" (str g-fnv) " full_fnv=" (str g-full-fnv) " (0 B altered)"
                     " TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK"
                     " missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK"))
         'pass)
       (progn
         (print-err (cat "[FAIL] Scenario E: miss=" (str miss-ok) " init=" (str init-ok)
-                        " r1_ok=" (str r1-ok) " ppm_fresh=" (str ppm-fresh)
+                        " r1_ok=" (str r1-ok) " vmm_dig=" (str vmm-dig-ok) " golden_full=" (str golden-full-ok)
+                        " ppm_fresh=" (str ppm-fresh)
                         " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
                         " lockstep=" (str fnv-lockstep) " r2_ok=" (str r2-ok)
                         " corrupt_ok=" (str corrupt-ok) " replay_ok=" (str replay-ok)
@@ -1120,6 +1128,157 @@
                         " lockstep=" (str fnv-lockstep) " out=" (s/trim out)))
         'fail))))
 
+;; Differential parity check of the 20 Scenario G vectors against live lib/os_ui_access & lib/os_ui_proto_sm.
+(def- verify-scen-g-lean-ref-parity () -> bool
+  (and (fx= (ui/os-ui-ptr-route-core 1 0 0 0 0 0 1 1 1 0) 2)
+       (fx= (ui/os-ui-ptr-route-core 1 1 0 0 0 0 1 1 1 0) 1)
+       (fx= (ui/os-ui-ptr-route-core 0 0 0 0 0 0 1 1 1 0) 0)
+       (fx= (ui/os-ui-ptr-route-core 1 0 0 0 1 0 1 1 1 0) 0)
+       (ui/os-ui-layer-allowed-core 0 1 3 0)
+       (not (ui/os-ui-layer-allowed-core 0 4 3 0))
+       (not (ui/os-ui-layer-allowed-core 0 1 3 1))
+       (ui/os-ui-layer-allowed-core 4 3 0 1)
+       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 1000 5000 1 0 0 4 4) 1)
+       (fx= (psm/os-ui-psm-burn-allowed 0 1 5 5 2 2 1000 5000 1 0 0 4 4) 0)
+       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 1000 5000 1 0 0 5 5) 0)
+       (fx= (psm/os-ui-psm-burn-allowed 1 1 5 5 2 2 1000 5000 1 0 2 4 4) 0)
+       (fx= (psm/os-ui-psm-dag-acquire-ok 1 0 7) 1)
+       (fx= (psm/os-ui-psm-dag-acquire-ok 3 0 3) 0)
+       (fx= (psm/os-ui-psm-dag-acquire-ok 7 0 1) 0)
+       (fx= (psm/os-ui-psm-dag-acquire-ok 0 1 1) 0)
+       (ui/os-ui-commit-allowed-core 1 0 1 1 1 6 6 1 1 1 1 1 1 1 1 0 1 3 2 1 304000 4194304 2 0 0 2 0 100 0)
+       (not (ui/os-ui-commit-allowed-core 1 0 1 1 1 6 6 1 1 1 1 1 1 1 1 0 1 3 2 1 304000 4194304 2 0 0 2 1 100 0))
+       (not (ui/os-ui-commit-allowed-core 1 0 1 1 1 6 6 1 1 1 1 1 1 1 1 0 1 3 1 1 304000 4194304 2 0 0 2 0 100 0))
+       (not (ui/os-ui-commit-allowed-core 1 0 1 1 1 6 6 1 1 1 1 1 1 1 1 0 1 3 2 1 304000 4194304 0 0 0 2 0 100 0))))
+
+;; Scenario G: Live Ring-0 execution of all 5 freestanding Alien-compiled decision leaves + Lean parity.
+(def- run-scenario-g ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((ppm (cat run-dir "/scen_g_leaves_1280x800.ppm"))
+         (r (run-kvm-vmm work (list "--scenario" "g" "--scanout-out" ppm)))
+         (out (at r 1))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (g-full (parse-kv-uint out "full_fnv"))
+         (kvm-ok (and (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_SCEN_G ok=1 ptr_ok=1 layer_ok=1 burn_ok=1 dag_ok=1 commit_ok=1 r3_commits=1")
+                      (has-sub out (cat "VMM_SCANOUT_DIGEST flush=1 tag=8 vmm_sdig=" (str g-fnv) " vmm_fdig=" (str g-full)))
+                      (has-sub out "DESKTOP_HW_OK")))
+         (ref-ok (verify-scen-g-lean-ref-parity))
+         (ppm-ok (and (sh/file-p ppm) (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and kvm-ok ppm-ok) (read-file ppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario G PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
+                    (res/Err (res/err-err parsed))))
+         (fnv-ok (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv))))
+    (if (and kvm-ok ref-ok ppm-ok fnv-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn (sh/mkdir-p save-ppm-dir)
+                 (write-file (cat save-ppm-dir "/scenario_g_leaves_1280x800.ppm") raw))
+          nil)
+        (print (cat "[PASS] Scenario G [KVM-GUEST: bare_metal_t3_hw_1280x800] Freestanding Alien Ring-0 leaves"
+                    " (ptr/layer/burn/dag/commit=5/5, 20/20 Lean parity) strip_fnv=" (str g-fnv)
+                    " full_fnv=" (str g-full)))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario G: kvm_ok=" (str kvm-ok) " ref_ok=" (str ref-ok)
+                        " ppm_ok=" (str ppm-ok) " fnv_ok=" (str fnv-ok) " out=" (s/trim out)))
+        'fail))))
+
+;; Scenario H: VirtIO-Blk reboot persistence (Boot 1 write -> Boot 2 cold verify -> Boot 3a tamper -> Boot 3b rollback).
+(def- run-scenario-h ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((blk-p (cat run-dir "/alienfiles_still.img"))
+         (blk-bak (cat run-dir "/alienfiles_still.bak"))
+         (tpm-p (cat run-dir "/tpm_scen_h.nv"))
+         (anc-p (cat run-dir "/tpm_scen_h.anc"))
+         (ppm1 (cat run-dir "/scen_h_boot1_1280x800.ppm"))
+         (ppm2 (cat run-dir "/scen_h_boot2_1280x800.ppm"))
+         ;; Boot 1: increment TPM 2.0 CRB NV counter (1->2), write SHA-256 manifest + 1024 B still to VirtIO-Blk + fsync.
+         (r1 (run-kvm-vmm work
+               (list "--scenario" "h" "--blk-op" "write" "--blk-image" blk-p
+                     "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv" "--tpm-nv-init"
+                     "--scanout-out" ppm1)))
+         (out1 (at r1 1))
+         (fnv1 (parse-kv-uint out1 "strip_fnv"))
+         (full1 (parse-kv-uint out1 "full_fnv"))
+         (b1-ok (and (fx= (at r1 0) 0) (sh/file-p blk-p) (sh/file-p tpm-p) (sh/file-p anc-p)
+                     (has-sub out1 "DESKTOP_HW_SCEN_H_WRITE ok=1 nv_epoch=2 payload_len=1024 writes=3 flushes=1")
+                     (has-sub out1 "DESKTOP_HW_OK")))
+         (_bak (if b1-ok (write-file blk-bak (read-file blk-p)) nil))
+         ;; Boot 2: cold VM reboot with same --blk-image + --tpm-nv + --tpm-anchor -> verify SHA-256 + epoch + golden scanout.
+         (r2 (if b1-ok
+               (run-kvm-vmm work
+                 (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                       "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"
+                       "--scanout-out" ppm2))
+               (vec 1 "" "skipped" 0)))
+         (out2 (at r2 1))
+         (fnv2 (parse-kv-uint out2 "strip_fnv"))
+         (full2 (parse-kv-uint out2 "full_fnv"))
+         (raw2 (if (and (fx= (at r2 0) 0) (sh/file-p ppm2) (fx= (sh/file-size ppm2) (profv/T3-HW-KVM-PPM-BYTES)))
+                 (read-file ppm2) ""))
+         (p2 (if (fx> (len raw2) 0) (profv/parse-ppm-p6 raw2) (res/Err "Boot 2 PPM missing")))
+         (v2 (if (res/ok-p p2) (verify-1280x800-ppm (res/ok-val p2) (strip-unlocked) "12:00" nil) (res/Err "bad")))
+         (b2-ok (and (fx= (at r2 0) 0)
+                     (has-sub out2 "DESKTOP_HW_SCEN_H_VERIFY ok=1 mounted=1 err=NONE nv_epoch=2 tpm_epoch=2 payload_len=1024 r3_commits=1")
+                     (has-sub out2 (cat "VMM_SCANOUT_DIGEST flush=1 tag=9 vmm_sdig=" (str fnv2) " vmm_fdig=" (str full2)))
+                     (has-sub out2 "DESKTOP_HW_OK")
+                     (res/ok-p v2) (fx= (res/ok-val v2) fnv2)
+                     (fx= fnv1 fnv2) (fx= full1 full2)))
+         ;; Boot 3a: flip 1 byte in sector 1 payload (offset 512) -> guest Ring-0 MUST fail closed with BLK_TAMPER!
+         (img-raw (if b2-ok (read-file blk-bak) ""))
+         (_tamper (if (fx> (len img-raw) 600)
+                    (write-file blk-p
+                      (cat (sub img-raw 0 512)
+                           (bytes-byte (fxxor (byte img-raw 512) 1))
+                           (sub img-raw 513 (len img-raw))))
+                    nil))
+         (r3a (if b2-ok
+                (run-kvm-vmm work
+                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                (vec 1 "" "skipped" 0)))
+         (out3a (at r3a 1))
+         (b3a-ok (and (fx= (at r3a 0) 0)
+                      (has-sub out3a "DESKTOP_HW_BLK_ERR code=BLK_TAMPER")
+                      (has-sub out3a "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_TAMPER")
+                      (has-sub out3a "DESKTOP_HW_OK")))
+         ;; Boot 3b: restore untampered image (nv_epoch=2), advance TPM NV counter (2->3), cold boot -> BLK_ROLLBACK!
+         (_restore (if b3a-ok (write-file blk-p img-raw) nil))
+         (rbump (if b3a-ok
+                  (run-kvm-vmm work
+                    (list "--scenario" "h" "--blk-op" "rollback-bump" "--blk-image" blk-p
+                          "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                  (vec 1 "" "skipped" 0)))
+         (bump-ok (and (fx= (at rbump 0) 0)
+                       (has-sub (at rbump 1) "DESKTOP_HW_SCEN_H_BUMP ok=1 tpm_wctr_before=2 tpm_wctr_after=3")))
+         (r3b (if bump-ok
+                (run-kvm-vmm work
+                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                (vec 1 "" "skipped" 0)))
+         (out3b (at r3b 1))
+         (b3b-ok (and (fx= (at r3b 0) 0)
+                      (has-sub out3b "DESKTOP_HW_BLK_ERR code=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
+                      (has-sub out3b "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
+                      (has-sub out3b "DESKTOP_HW_OK"))))
+    (if (and b1-ok b2-ok b3a-ok bump-ok b3b-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn (sh/mkdir-p save-ppm-dir)
+                 (write-file (cat save-ppm-dir "/scenario_h_blk_verified_1280x800.ppm") raw2))
+          nil)
+        (print (cat "[PASS] Scenario H [KVM-GUEST: bare_metal_t3_hw_1280x800] VirtIO-Blk reboot persistence"
+                    " write(epoch=2,1024B,fsync)->reboot-verify=OK tamper=BLK_TAMPER rollback(2<3)=BLK_ROLLBACK"
+                    " strip_fnv=" (str fnv2) " full_fnv=" (str full2)))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario H: b1=" (str b1-ok) " b2=" (str b2-ok)
+                        " b3a=" (str b3a-ok) " bump=" (str bump-ok) " b3b=" (str b3b-ok)
+                        " out1=" (s/trim out1) " out2=" (s/trim out2)
+                        " out3a=" (s/trim out3a) " out3b=" (s/trim out3b)))
+        'fail))))
+
 ;; Offline software-bridge verification (no /dev/kvm required): P3/P7 lock fence, P3 gap custody & P6 LED.
 (def- run-offline-bridges () -> (list sym) !io
   (let ((ok-c (verify-p3-p7-lock-fence 2))
@@ -1137,16 +1296,18 @@
 ;; 6. Strict CLI Parsing & Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; True when scen is one of the 8 legal --scenario values.
+;; True when scen is one of the 10 legal --scenario values.
 (def- valid-scenario-p ((scen str)) -> bool
   (or (equal scen "all") (equal scen "a") (equal scen "b")
       (equal scen "c") (equal scen "d") (equal scen "e")
-      (equal scen "f") (equal scen "offline")))
+      (equal scen "f") (equal scen "g") (equal scen "h")
+      (equal scen "offline")))
 
-;; True when scen executes live /dev/kvm scenarios (all, a, b, c, d, e, or f).
+;; True when scen executes live /dev/kvm scenarios (all, a, b, c, d, e, f, g, or h).
 (def- scenario-uses-kvm-p ((scen str)) -> bool
   (or (equal scen "all") (equal scen "a") (equal scen "b")
-      (equal scen "c") (equal scen "d") (equal scen "e") (equal scen "f")))
+      (equal scen "c") (equal scen "d") (equal scen "e")
+      (equal scen "f") (equal scen "g") (equal scen "h")))
 
 ;; True when s is a 64-character lowercase hexadecimal SHA-256 digest.
 (def- valid-sha256-hex-loop ((h str) (i i64)) -> bool
@@ -1188,7 +1349,7 @@
     (cond
       ((fx> (len perr) 0) perr)
       ((not (valid-scenario-p scen))
-       (cat "invalid --scenario value '" scen "' (expected one of all|a|b|c|d|e|f|offline)"))
+       (cat "invalid --scenario value '" scen "' (expected one of all|a|b|c|d|e|f|g|h|offline)"))
       ((not (valid-opt-sha256-p pvmm))
        "invalid --pin-vmm-sha256 (expected 64 lowercase hex chars)")
       ((not (valid-opt-sha256-p pgst))
@@ -1222,15 +1383,20 @@
                  (need-d (or (equal scen "all") (equal scen "d")))
                  (need-e (or (equal scen "all") (equal scen "e")))
                  (need-f (or (equal scen "all") (equal scen "f")))
+                 (need-g (or (equal scen "all") (equal scen "g")))
+                 (need-h (or (equal scen "all") (equal scen "h")))
                  (res-a (if need-a (list (run-scenario-a work run-dir save-ppm)) nil))
                  (res-b (if need-b (list (run-scenario-b work run-dir save-ppm)) nil))
                  (res-c (if need-c (list (run-scenario-c work run-dir save-ppm)) nil))
                  (res-d (if need-d (list (run-scenario-d work run-dir save-ppm)) nil))
                  (res-e (if need-e (list (run-scenario-e work run-dir save-ppm)) nil))
-                 (res-f (if need-f (list (run-scenario-f work run-dir save-ppm)) nil)))
+                 (res-f (if need-f (list (run-scenario-f work run-dir save-ppm)) nil))
+                 (res-g (if need-g (list (run-scenario-g work run-dir save-ppm)) nil))
+                 (res-h (if need-h (list (run-scenario-h work run-dir save-ppm)) nil)))
             (progn
               (sh/exec-timeout 20 nil (list "rm" "-rf" "--" run-dir) "")
-              (append res-a (append res-b (append res-c (append res-d (append res-e res-f))))))))))))
+              (append res-a (append res-b (append res-c (append res-d
+                (append res-e (append res-f (append res-g res-h))))))))))))))
 
 ;; Execute selected KVM scenarios, validating/creating a private work dir and failing closed on --require-kvm.
 (def- run-kvm-part ((scen str) (opts (map str any)) (save-ppm str) (req-kvm bool)) -> (pair i64 (list sym)) (!fs-ro !fs !io !exec)
