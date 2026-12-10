@@ -181,6 +181,7 @@
                (med any) (mn any) (mx any) (vk i64) (vtot i64)) -> (map str any)
     (fb/m-of (list (cons "headline_cohort_id" cid) (cons "metric" met) (cons "cohort_status" st)
                    (cons "repair_invalidated" (if ri (fb/jt) (fb/jf)))
+                   (cons "stale_pins" (fb/jf))
                    (cons "active_headline" (if act (fb/jt) (fb/jf)))
                    (cons "registration_seq" rseq) (cons "j_at_reg" jreg)
                    (cons "median_win_ratio" med) (cons "min_win_ratio" mn) (cons "max_win_ratio" mx)
