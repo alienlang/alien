@@ -332,17 +332,23 @@ fun xaBeA64EmitRet(bid: Any?, args: Any?, airFn: Any?, ctx: Any?, st: Any?): Any
             val st3 = xaBeA64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2)
             val framelessP = xaBeA64FrFramelessP(fr)
             val st4 = run {
-                if (noTcP != null || rawMvP != null) {
-                    st3
-                } else {
-                    val __th_1 = st3
-                    val __th_2 = xaBeA64EmitImm64(16L, ng, __th_1)
-                    val __th_3 = xaBeA64Emit(listOf("str-x", 16L, 28L, 216L), __th_2)
-                    val __th_4 = xaBeA64Emit(
-                        if (framelessP != null) listOf("mov-rr", 16L, 29L) else listOf("ldr-x", 16L, 29L, 0L),
-                        __th_3
-                    )
-                    xaBeA64Emit(listOf("str-x", 16L, 28L, 224L), __th_4)
+                when {
+                    (noTcP != null || rawMvP != null) -> {
+                        st3
+                    }
+                    framelessP != null -> {
+                        val __th_1 = st3
+                        val __th_2 = xaBeA64EmitImm64(16L, ng, __th_1)
+                        val __th_3 = xaBeA64Emit(listOf("str-x", 16L, 28L, 216L), __th_2)
+                        xaBeA64Emit(listOf("str-x", 29L, 28L, 224L), __th_3)
+                    }
+                    else -> {
+                        val __th_1 = st3
+                        val __th_2 = xaBeA64EmitImm64(16L, ng, __th_1)
+                        val __th_3 = xaBeA64Emit(listOf("str-x", 16L, 28L, 216L), __th_2)
+                        val __th_4 = xaBeA64Emit(listOf("ldr-x", 16L, 29L, 0L), __th_3)
+                        xaBeA64Emit(listOf("str-x", 16L, 28L, 224L), __th_4)
+                    }
                 }
             }
             val __th_1 = st4
@@ -2191,17 +2197,14 @@ private fun xaBeA64LowerTermG2(st: Any?, opstr: Any?, args: Any?, dataMap: Any?,
                     val __th_18 = xaBeA64Emit(listOf("ldp-post", 2L, 3L, 31L, 2L), __th_17)
                     val __th_19 = xaBeA64Emit(listOf("ldp-post", 0L, 1L, 31L, 2L), __th_18)
                     val __th_20 = xaBeA64Emit(listOf("lbl", lnoa), __th_19)
-                    val __th_21 = xaBeA64EmitImm64(16L, m, __th_20)
-                    val __th_22 = xaBeA64Emit(listOf("str-x", 16L, 28L, 216L), __th_21)
-                    val __th_23 = xaBeA64Emit(listOf("ldr-x", 16L, 9L, 8L), __th_22)
-                    val __th_24 = xaBeA64Emit(listOf("str-x", 16L, 28L, 224L), __th_23)
-                    val __th_25 = xaBeA64Emit(listOf("ldr-x", 16L, 9L, 0L), __th_24)
-                    val __th_26 = xaBeA64Emit(listOf("str-x", 16L, 28L, 208L), __th_25)
-                    val __th_27 = xaBeA64Emit(listOf("ldr-x", 29L, 9L, 8L), __th_26)
-                    val __th_28 = xaBeA64Emit(listOf("ldr-x", 16L, 9L, 16L), __th_27)
-                    val __th_29 = xaBeA64Emit(listOf("mov-rr", 31L, 16L), __th_28)
-                    val __th_30 = xaBeA64Emit(listOf("ldr-x", 16L, 9L, 24L), __th_29)
-                    return xaBeA64Emit(listOf("br", 16L), __th_30)
+                    val __th_21 = xaBeA64Emit(listOf("ldp-off", 17L, 29L, 9L, 0L), __th_20)
+                    val __th_22 = xaBeA64Emit(listOf("str-x", 17L, 28L, 208L), __th_21)
+                    val __th_23 = xaBeA64EmitImm64(16L, m, __th_22)
+                    val __th_24 = xaBeA64Emit(listOf("str-x", 16L, 28L, 216L), __th_23)
+                    val __th_25 = xaBeA64Emit(listOf("str-x", 29L, 28L, 224L), __th_24)
+                    val __th_26 = xaBeA64Emit(listOf("ldp-off", 16L, 17L, 9L, 2L), __th_25)
+                    val __th_27 = xaBeA64Emit(listOf("mov-rr", 31L, 16L), __th_26)
+                    return xaBeA64Emit(listOf("br", 17L), __th_27)
                 }
             }
         }
@@ -2654,21 +2657,23 @@ fun xaBeA64MatchCmpSelect(ins0: Any?, ins1: Any?, useCntM: Any?, locMap: Any?, v
             val d1Ty = xaAirVDstType(d1)
             val d1Xloc = xaBeA64VregLoc(xaAirVDstName(d1), locMap, vmap, fr)
             val dg = xaBeA64OpGprId(d1Xloc)
+            val dx = xaBeA64OpFprId(d1Xloc)
+            val f64P = (dx >= 0L && d1Ty.toString() == "f64")
+            val gprP = (dg >= 0L && !(xaAirVFloatTypeP(d1Ty) != null))
             if (!(xaBeA64UseCntGet(useCntM, cname) == 1L &&
                 xaAirVOpTag(opC) == "var" &&
                 xaAirVOpArg1(opC) == cname &&
-                dg >= 0L &&
-                !(xaAirVFloatTypeP(d1Ty) != null))) {
+                (gprP != null || f64P != null))) {
                 return null
             } else {
-                val kt = xaBeA64SelArmKind(opT, locMap, vmap, fr)
-                val kf = xaBeA64SelArmKind(opF, locMap, vmap, fr)
+                val kt = if (gprP != null) xaBeA64SelArmKind(opT, locMap, vmap, fr) else "f64"
+                val kf = if (gprP != null) xaBeA64SelArmKind(opF, locMap, vmap, fr) else "f64"
                 when {
-                    (kt.first == "mem" && kf.first == "mem") -> {
+                    (gprP != null && kt.first == "mem" && kf.first == "mem") -> {
                         return null
                     }
                     isIcmp != null -> {
-                        return listOf("icmp", op0, dg, kt, kf, opT, opF)
+                        return listOf("icmp", op0, if (gprP != null) dg else dx, kt, kf, opT, opF)
                     }
                     else -> {
                         val fargs = xaAirInstArgs(ins0)
@@ -2703,7 +2708,7 @@ fun xaBeA64MatchCmpSelect(ins0: Any?, ins1: Any?, useCntM: Any?, locMap: Any?, v
                         if (cc1 == null) {
                             return null
                         } else {
-                            return listOf("fcmp", cc1, dg, kt, kf, opT, opF)
+                            return listOf("fcmp", cc1, if (gprP != null) dg else dx, kt, kf, opT, opF)
                         }
                     }
                 }
@@ -2712,7 +2717,7 @@ fun xaBeA64MatchCmpSelect(ins0: Any?, ins1: Any?, useCntM: Any?, locMap: Any?, v
     }
 }
 
-// Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`.
+// Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`/`fcsel-d`.
 fun xaBeA64EmitFusedCmpSelect(m: Any?, ins0: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
     val kind = nth(0L, m)
     val dg = nth(2L, m)
@@ -2746,7 +2751,11 @@ fun xaBeA64EmitFusedCmpSelect(m: Any?, ins0: Any?, airFn: Any?, ctx: Any?, st: A
     }
     val effCc = cres.first
     val st1 = cres.second
-    return xaBeA64EmitSelectCsel(dg, effCc, kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+    if (kt == "f64") {
+        return xaBeA64EmitSelectFcsel(dg, effCc, opT, opF, locMap, vmap, fr, dataMap, st1)
+    } else {
+        return xaBeA64EmitSelectCsel(dg, effCc, kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+    }
 }
 
 // Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
@@ -3122,7 +3131,7 @@ fun xaBeA64MatchMulAddsub(ins0: Any?, ins1: Any?, useCntM: Any?, locMap: Any?, v
     }
 }
 
-// Lower a fused `l.mul` + `l.add`/`l.sub` pair into one `madd` or `msub` instruction.
+// Lower a fused `l.mul` + `l.add`/`l.sub` pair into 1-insn `add-r-lsl`/`sub-r-lsl` (power-of-two factor) or `madd`/`msub`.
 fun xaBeA64EmitFusedMulAddsub(m: Any?, ctx: Any?, st: Any?): Any? {
     val mop = nth(0L, m)
     val dstXloc = nth(1L, m)
@@ -3138,28 +3147,44 @@ fun xaBeA64EmitFusedMulAddsub(m: Any?, ctx: Any?, st: Any?): Any? {
     val fr = ctx[4]
     val dg = xaBeA64OpGprId(dstXloc)
     val rd = if (dg >= 0L) dg else 16L
-    val ra = if (ag >= 0L) ag else 16L
-    val rb = if (bg >= 0L) bg else 16L
-    val rc = if (cg >= 0L) cg else 16L
-    val st1 = run {
-        when {
-            ag < 0L -> {
-                xaBeA64LoadOpGpr(opA, 16L, locMap, vmap, fr, null, dataMap, st)
+    val kb = if (ag >= 0L && cg >= 0L && xaAirVOpTag(opB) == "imm-i") xaBeA64ImmPow2K(xaAirVOpArg1(opB)) else -1L
+    val ka = if (kb < 0L && bg >= 0L && cg >= 0L && xaAirVOpTag(opA) == "imm-i") xaBeA64ImmPow2K(xaAirVOpArg1(opA)) else -1L
+    when {
+        kb > 0L -> {
+            val __th_1 = st
+            val __th_2 = xaBeA64Emit(listOf(if (mop == "madd") "add-r-lsl" else "sub-r-lsl", rd, cg, ag, kb), __th_1)
+            return xaBeA64StoreGpr(dstXloc, rd, __th_2)
+        }
+        ka > 0L -> {
+            val __th_1 = st
+            val __th_2 = xaBeA64Emit(listOf(if (mop == "madd") "add-r-lsl" else "sub-r-lsl", rd, cg, bg, ka), __th_1)
+            return xaBeA64StoreGpr(dstXloc, rd, __th_2)
+        }
+        else -> {
+            val ra = if (ag >= 0L) ag else 16L
+            val rb = if (bg >= 0L) bg else 16L
+            val rc = if (cg >= 0L) cg else 16L
+            val st1 = run {
+                when {
+                    ag < 0L -> {
+                        xaBeA64LoadOpGpr(opA, 16L, locMap, vmap, fr, null, dataMap, st)
+                    }
+                    bg < 0L -> {
+                        xaBeA64LoadOpGpr(opB, 16L, locMap, vmap, fr, null, dataMap, st)
+                    }
+                    cg < 0L -> {
+                        xaBeA64LoadOpGpr(opC, 16L, locMap, vmap, fr, null, dataMap, st)
+                    }
+                    else -> {
+                        st
+                    }
+                }
             }
-            bg < 0L -> {
-                xaBeA64LoadOpGpr(opB, 16L, locMap, vmap, fr, null, dataMap, st)
-            }
-            cg < 0L -> {
-                xaBeA64LoadOpGpr(opC, 16L, locMap, vmap, fr, null, dataMap, st)
-            }
-            else -> {
-                st
-            }
+            val __th_1 = st1
+            val __th_2 = xaBeA64Emit(listOf(mop, rd, ra, rb, rc), __th_1)
+            return xaBeA64StoreGpr(dstXloc, rd, __th_2)
         }
     }
-    val __th_1 = st1
-    val __th_2 = xaBeA64Emit(listOf(mop, rd, ra, rb, rc), __th_1)
-    return xaBeA64StoreGpr(dstXloc, rd, __th_2)
 }
 
 // Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
