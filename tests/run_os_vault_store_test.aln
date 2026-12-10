@@ -38,9 +38,9 @@
 (def- flip-byte ((s str) (idx i64)) -> str
   (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 1)) (sub s (fx+ idx 1) (len s))))
 
-;; Build a fast test-KDF policy (AOSVP1 testbed profile with test_kdf enabled for rapid negative loops).
+;; Build a fast test-KDF policy (AOSVP1 T2-Testbed profile 11 with test_kdf enabled for rapid negative loops).
 (def- make-fast-test-policy () -> abi/VaultPolicy
-  (abi/make-vaultpolicy 4 (fxor (abi/AOSVP1-FLAG-TEST-KDF) (abi/AOSVP1-FLAG-DEV-LOOPBACK))
+  (abi/make-vaultpolicy 11 (fxor (abi/AOSVP1-FLAG-TEST-KDF) (abi/AOSVP1-FLAG-DEV-LOOPBACK))
                         64 32768 1 8 1 3 900000 (list 13) nil 0))
 
 ;; ---------------------------------------------------------------------------
@@ -417,7 +417,7 @@
        "  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl \"alienkey-drbg-v1\" n)))\n"
        "(def parity-digest () -> i64\n"
        "  (let* ((rng (mk-rng \"wasm-parity-v1\"))\n"
-       "         (pol (abi/make-vaultpolicy 4 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))\n"
+       "         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))\n"
        "         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol \"WasmPass!1\" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))\n"
        "         (be0 (car ir)) (s0 (cdr ir))\n"
        "         (et (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 5000\n"

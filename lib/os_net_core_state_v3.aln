@@ -1,0 +1,405 @@
+;;; lib/os_net_core_state_v3.aln -- Pure v3 NetBroker state extension (ListenCap, ZeroTtlClaims, loopback/ALPN).
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_net_profiles_v6, result.
+;;; Sits strictly below os_net_core_state, os_net_core, and os_net_core_v2 (strict DAG, zero crypto).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 1.2, 2.1, 3.2.
+
+(module os_net_core_state_v3
+  (export
+    ;; Structs
+    ListenCap make-listencap listencap-p
+    listencap-listen-id listencap-listen-gen listencap-slot-id listencap-slot-epoch
+    listencap-boot-id listencap-owner-dom listencap-owner-gen listencap-net-epoch
+    listencap-active listencap-lease-exp listencap-row listencap-active-conns
+    LiveListenerEntry make-livelistenerentry livelistenerentry-p
+    livelistenerentry-handle livelistenerentry-handle-gen livelistenerentry-listen-id
+    livelistenerentry-listen-gen livelistenerentry-slot-id livelistenerentry-owner-dom
+    livelistenerentry-owner-gen livelistenerentry-family livelistenerentry-bind-ip
+    livelistenerentry-bind-port livelistenerentry-bind-zone livelistenerentry-scheme
+    livelistenerentry-open livelistenerentry-accept-queue
+    ZeroTtlClaim make-zerottlclaim zerottlclaim-p
+    zerottlclaim-op-id zerottlclaim-hop-seq zerottlclaim-s3-res-id
+    zerottlclaim-route-key zerottlclaim-expires-ms
+    NetBrokerV3Ext make-netbrokerv3ext netbrokerv3ext-p
+    netbrokerv3ext-next-listen-gen netbrokerv3ext-listen-caps netbrokerv3ext-live-listeners
+    netbrokerv3ext-listener-bind-keys netbrokerv3ext-row-listener-counts
+    netbrokerv3ext-zero-ttl-claims netbrokerv3ext-loopback-binds netbrokerv3ext-listen-grants
+    netbrokerv3ext-allow-h2-alpn netbrokerv3ext-allow-quic-h3 netbrokerv3ext-allow-hal-admin-resume
+    ;; Constructors & keys
+    net-broker-v3-ext-empty net-broker-v3-ext-from-policy
+    v3-listen-cap-sinks v3-listen-bind-key v3-listen-row-key v3-zero-ttl-key
+    ;; ListenCap & live-listener lifecycle + unmodified os_net_access projections
+    v3-mint-listen-cap v3-revoke-listen-cap v3-lookup-listen-cap
+    v3-register-live-listener v3-close-live-listener v3-lookup-live-listener
+    v3-enqueue-accept-handle v3-dequeue-accept-handle
+    v3-listen-allowed-p v3-accept-allowed-p v3-exec-listen v3-exec-accept
+    ;; Bounded hop-charged ZeroTtlClaims
+    v3-zero-ttl-insert v3-zero-ttl-consume v3-zero-ttl-reclaim-for-hop v3-zero-ttl-reclaim-for-op
+    ;; Loopback bind lookup
+    v3-find-loopback-bind)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_profiles_v6 :as v6)
+  (import result :as res)
+
+  ;; Certified ListenCap minted from a policy ListenGrantSpec row and bound to a capability slot.
+  (struct ListenCap
+    (listen-id i64) (listen-gen i64) (slot-id i64) (slot-epoch i64)
+    (boot-id i64) (owner-dom i64) (owner-gen i64) (net-epoch i64)
+    (active bool) (lease-exp i64) (row v6/ListenGrantSpec) (active-conns i64))
+
+  ;; Active live listener bound to a handle, ListenCap, and unique (dom, family, bind_ip, port) key.
+  (struct LiveListenerEntry
+    (handle i64) (handle-gen i64) (listen-id i64) (listen-gen i64) (slot-id i64)
+    (owner-dom i64) (owner-gen i64) (family i64) (bind-ip str) (bind-port i64)
+    (bind-zone i64) (scheme i64) (open bool) (accept-queue (list i64)))
+
+  ;; Hop-charged one-use zero-TTL DNS claim bound to (op_id, hop_seq, s3_res_id, route_key).
+  (struct ZeroTtlClaim
+    (op-id i64) (hop-seq i64) (s3-res-id i64) (route-key str) (expires-ms i64))
+
+  ;; Dedicated v3 NetBroker companion state extension.
+  (struct NetBrokerV3Ext
+    (next-listen-gen i64)
+    (listen-caps (map i64 ListenCap))
+    (live-listeners (map i64 LiveListenerEntry))
+    (listener-bind-keys (map str i64))
+    (row-listener-counts (map str i64))
+    (zero-ttl-claims (map str ZeroTtlClaim))
+    (loopback-binds (list v6/LoopbackBindSpec))
+    (listen-grants (list v6/ListenGrantSpec))
+    (allow-h2-alpn bool)
+    (allow-quic-h3 bool)
+    (allow-hal-admin-resume bool))
+
+  ;; Construct an empty NetBrokerV3Ext with zero active listeners, claims, or flags.
+  (def net-broker-v3-ext-empty () -> NetBrokerV3Ext
+    (make-netbrokerv3ext 1 (map) (map) (map) (map) (map) nil nil nil nil nil))
+
+  ;; Construct a NetBrokerV3Ext populated with policy loopback binds, listen grants, and v6/global flags.
+  (def net-broker-v3-ext-from-policy ((ext (? v6/NetPolicyV6Ext)) (global-flags i64)) -> NetBrokerV3Ext
+    (let* ((vf (if (null ext) 0 (v6/netpolicyv6ext-v6-ext-flags ext)))
+           (lbs (if (null ext) nil (v6/netpolicyv6ext-loopback-binds ext)))
+           (lgs (if (null ext) nil (v6/netpolicyv6ext-listen-grants ext)))
+           (h2 (fx= (fxand vf (v6/V6FLAG-ALLOW-H2-ALPN)) (v6/V6FLAG-ALLOW-H2-ALPN)))
+           (qh3 (fx= (fxand global-flags 32) 32))
+           (halr (fx= (fxand vf (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME)) (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME))))
+      (make-netbrokerv3ext 1 (map) (map) (map) (map) (map) lbs lgs h2 qh3 halr)))
+
+  ;; True iff two ListenGrantSpec rows match field-for-field.
+  (def- listen-row-eq-p ((a v6/ListenGrantSpec) (b v6/ListenGrantSpec)) -> bool
+    (and (fx= (v6/listengrantspec-dom-id a) (v6/listengrantspec-dom-id b))
+         (fx= (v6/listengrantspec-listen-id a) (v6/listengrantspec-listen-id b))
+         (fx= (v6/listengrantspec-family-mask a) (v6/listengrantspec-family-mask b))
+         (fx= (v6/listengrantspec-zone-mask a) (v6/listengrantspec-zone-mask b))
+         (fx= (v6/listengrantspec-scheme-mask a) (v6/listengrantspec-scheme-mask b))
+         (fx= (v6/listengrantspec-flags a) (v6/listengrantspec-flags b))
+         (fx= (v6/listengrantspec-port-min a) (v6/listengrantspec-port-min b))
+         (fx= (v6/listengrantspec-port-max a) (v6/listengrantspec-port-max b))
+         (fx= (v6/listengrantspec-max-conns a) (v6/listengrantspec-max-conns b))
+         (fx= (v6/listengrantspec-max-syn-backlog a) (v6/listengrantspec-max-syn-backlog b))
+         (fx= (v6/listengrantspec-max-accept-queue a) (v6/listengrantspec-max-accept-queue b))
+         (fx= (v6/listengrantspec-max-req-bytes a) (v6/listengrantspec-max-req-bytes b))
+         (fx= (v6/listengrantspec-max-resp-bytes a) (v6/listengrantspec-max-resp-bytes b))))
+
+  ;; True iff row is an exact certified member of policy listen-grants.
+  (def- listen-row-certified-p ((rows (list v6/ListenGrantSpec)) (row v6/ListenGrantSpec)) -> bool
+    (cond ((null rows) nil)
+          ((listen-row-eq-p (car rows) row) t)
+          (t (listen-row-certified-p (cdr rows) row))))
+
+  ;; Derive exact zone-bounded cap_sinks for a ListenCap (ZONE-LOOPBACK -> 8, ZONE-LAN -> 16, both -> 24).
+  (def v3-listen-cap-sinks ((zone-mask i64)) -> i64
+    (fxor (if (fx= (fxand zone-mask 1) 1) 8 0)
+          (if (fx= (fxand zone-mask 2) 2) 16 0)))
+
+  ;; Build canonical atomic live-listener uniqueness key "(dom, family, bind_ip, port)".
+  (def v3-listen-bind-key ((dom i64) (family i64) (bind-ip str) (port i64)) -> str
+    (cat (str dom) ":" (str family) ":" bind-ip ":" (str port)))
+
+  ;; Build canonical row-level listener quota key "(dom, listen_id)".
+  (def v3-listen-row-key ((dom i64) (listen-id i64)) -> str
+    (cat (str dom) ":" (str listen-id)))
+
+  ;; Build canonical ZeroTtlClaims key "(op_id, hop_seq)" enforcing <= 1 active entry per hop.
+  (def v3-zero-ttl-key ((op-id i64) (hop-seq i64)) -> str
+    (cat (str op-id) ":" (str hop-seq)))
+
+  ;; Mint a certified ListenCap into ext bound to slot-id and an exact certified policy ListenGrantSpec row.
+  (def v3-mint-listen-cap ((ext NetBrokerV3Ext) (slot-id i64) (slot-ep i64) (boot-id i64)
+                           (dom-id i64) (dom-gen i64) (net-ep i64) (lease-exp i64)
+                           (row v6/ListenGrantSpec)) -> (res/Result (pair NetBrokerV3Ext ListenCap) str)
+    (cond
+      ((not (fx= (v6/listengrantspec-dom-id row) dom-id))
+       (res/Err "ERR_PERM: ListenCap cross-domain mint refused"))
+      ((not (listen-row-certified-p (netbrokerv3ext-listen-grants ext) row))
+       (res/Err "ERR_PERM: ListenGrantSpec row not certified in policy"))
+      ((has (netbrokerv3ext-listen-caps ext) slot-id)
+       (res/Err "ERR_STATE: ListenCap slot already occupied"))
+      (t
+       (let* ((lgen (netbrokerv3ext-next-listen-gen ext))
+              (cap (make-listencap (v6/listengrantspec-listen-id row) lgen slot-id slot-ep
+                                   boot-id dom-id dom-gen net-ep t lease-exp row 0))
+              (ext2 (netbrokerv3ext-with-listen-caps
+                      (netbrokerv3ext-with-next-listen-gen ext (fx+ lgen 1))
+                      (put (netbrokerv3ext-listen-caps ext) slot-id cap))))
+         (res/Ok (cons ext2 cap))))))
+
+  ;; Revoke a ListenCap by slot-id, setting active = nil while preserving its generation.
+  (def v3-revoke-listen-cap ((ext NetBrokerV3Ext) (slot-id i64)) -> NetBrokerV3Ext
+    (if (not (has (netbrokerv3ext-listen-caps ext) slot-id))
+      ext
+      (let* ((c (get (netbrokerv3ext-listen-caps ext) slot-id))
+             (c2 (listencap-with-active c nil)))
+        (netbrokerv3ext-with-listen-caps ext (put (netbrokerv3ext-listen-caps ext) slot-id c2)))))
+
+  ;; Lookup ListenCap by slot-id, or nil if absent.
+  (def v3-lookup-listen-cap ((ext NetBrokerV3Ext) (slot-id i64)) -> (? ListenCap)
+    (get-or (netbrokerv3ext-listen-caps ext) slot-id nil))
+
+  ;; Lookup LiveListenerEntry by (handle, handle-gen), or nil if absent or stale generation.
+  (def v3-lookup-live-listener ((ext NetBrokerV3Ext) (handle i64) (handle-gen i64)) -> (? LiveListenerEntry)
+    (let ((e (get-or (netbrokerv3ext-live-listeners ext) handle nil)))
+      (if (and (not (null e)) (fx= (livelistenerentry-handle-gen e) handle-gen)) e nil)))
+
+  ;; Project ListenCap into unmodified os-net-listen-allowed-core and check certified row family_mask.
+  (def v3-listen-allowed-p ((cap ListenCap) (anc-alive i64) (live-boot i64) (caller-dom i64)
+                            (caller-gen i64) (live-net-ep i64) (live-slot-ep i64) (now-ms i64)
+                            (quarantined i64) (dom-untrusted i64) (req-scheme i64) (req-port i64)
+                            (bind-zone i64) (family-bit i64) (lo-dev i64) (listen-room i64)) -> bool
+    (let* ((row (listencap-row cap))
+           (zm (v6/listengrantspec-zone-mask row))
+           (fm (v6/listengrantspec-family-mask row))
+           (sm (v6/listengrantspec-scheme-mask row))
+           (sinks (v3-listen-cap-sinks zm)))
+      (and (not (fx= (fxand fm family-bit) 0))
+           (acc/os-net-listen-allowed-core
+             (if (listencap-active cap) 1 0) anc-alive
+             (listencap-boot-id cap) live-boot
+             (listencap-owner-dom cap) caller-dom
+             (listencap-owner-gen cap) caller-gen
+             (listencap-net-epoch cap) live-net-ep
+             (listencap-slot-epoch cap) live-slot-ep
+             now-ms (listencap-lease-exp cap) quarantined
+             dom-untrusted 1 12 0 sinks zm sm 0
+             (v6/listengrantspec-port-min row) (v6/listengrantspec-port-max row)
+             4 req-scheme req-port bind-zone lo-dev listen-room))))
+
+  ;; Project ListenCap and LiveListenerEntry into unmodified os-net-accept-allowed-core + family_mask.
+  (def v3-accept-allowed-p ((cap ListenCap) (lsn LiveListenerEntry) (anc-alive i64)
+                            (live-boot i64) (caller-dom i64) (caller-gen i64)
+                            (live-net-ep i64) (live-slot-ep i64) (now-ms i64) (quarantined i64)
+                            (dom-untrusted i64) (peer-zone i64) (family-bit i64)
+                            (lo-dev i64) (conn-room i64)) -> bool
+    (let* ((row (listencap-row cap))
+           (zm (v6/listengrantspec-zone-mask row))
+           (fm (v6/listengrantspec-family-mask row))
+           (sinks (v3-listen-cap-sinks zm)))
+      (and (not (fx= (fxand fm family-bit) 0))
+           (acc/os-net-accept-allowed-core
+             (if (listencap-active cap) 1 0) anc-alive
+             (listencap-boot-id cap) live-boot
+             (listencap-owner-dom cap) caller-dom
+             (listencap-owner-gen cap) caller-gen
+             (listencap-net-epoch cap) live-net-ep
+             (listencap-slot-epoch cap) live-slot-ep
+             now-ms (listencap-lease-exp cap) quarantined
+             dom-untrusted 1 12 0 sinks zm
+             (if (livelistenerentry-open lsn) 1 0)
+             peer-zone lo-dev conn-room))))
+
+  ;; Register a live listener enforcing atomic uniqueness key (dom, family, bind_ip, port) and row quota,
+  ;; rejecting any wildcard/specific overlap on the same (dom, family, port).
+  (def v3-register-live-listener ((ext NetBrokerV3Ext) (handle i64) (handle-gen i64) (cap ListenCap)
+                                  (family i64) (bind-ip str) (bind-port i64) (bind-zone i64)
+                                  (scheme i64)) -> (res/Result NetBrokerV3Ext str)
+    (let* ((dom (listencap-owner-dom cap))
+           (lid (listencap-listen-id cap))
+           (row (listencap-row cap))
+           (bkey (v3-listen-bind-key dom family bind-ip bind-port))
+           (wkey (v3-listen-bind-key dom family (if (fx= family 6) "::" "0.0.0.0") bind-port))
+           (rkey (v3-listen-row-key dom lid))
+           (rcnt (get-or (netbrokerv3ext-row-listener-counts ext) rkey 0))
+           (rmax (fx+ 1 (fx- (v6/listengrantspec-port-max row) (v6/listengrantspec-port-min row)))))
+      (cond
+        ((or (has (netbrokerv3ext-listener-bind-keys ext) bkey)
+             (has (netbrokerv3ext-listener-bind-keys ext) wkey))
+         (res/Err "ERR_STATE: live listener bind key already active"))
+        ((fx>= rcnt rmax)
+         (res/Err "ERR_QUOTA: listener row quota exhausted"))
+        (t
+         (let ((entry (make-livelistenerentry
+                        handle handle-gen lid (listencap-listen-gen cap) (listencap-slot-id cap)
+                        dom (listencap-owner-gen cap) family bind-ip bind-port bind-zone scheme t nil)))
+           (res/Ok (netbrokerv3ext-with-row-listener-counts
+                     (netbrokerv3ext-with-listener-bind-keys
+                       (netbrokerv3ext-with-live-listeners ext
+                         (put (netbrokerv3ext-live-listeners ext) handle entry))
+                       (put (netbrokerv3ext-listener-bind-keys ext) bkey handle))
+                     (put (netbrokerv3ext-row-listener-counts ext) rkey (fx+ rcnt 1)))))))))
+
+  ;; Close a live listener by handle, releasing its atomic uniqueness key and row quota.
+  (def v3-close-live-listener ((ext NetBrokerV3Ext) (handle i64)) -> NetBrokerV3Ext
+    (if (not (has (netbrokerv3ext-live-listeners ext) handle))
+      ext
+      (let* ((e (get (netbrokerv3ext-live-listeners ext) handle))
+             (bkey (v3-listen-bind-key (livelistenerentry-owner-dom e) (livelistenerentry-family e)
+                                       (livelistenerentry-bind-ip e) (livelistenerentry-bind-port e)))
+             (rkey (v3-listen-row-key (livelistenerentry-owner-dom e) (livelistenerentry-listen-id e)))
+             (rcnt (get-or (netbrokerv3ext-row-listener-counts ext) rkey 0))
+             (rc2 (if (fx<= rcnt 1)
+                    (del (netbrokerv3ext-row-listener-counts ext) rkey)
+                    (put (netbrokerv3ext-row-listener-counts ext) rkey (fx- rcnt 1)))))
+        (netbrokerv3ext-with-row-listener-counts
+          (netbrokerv3ext-with-listener-bind-keys
+            (netbrokerv3ext-with-live-listeners ext (del (netbrokerv3ext-live-listeners ext) handle))
+            (del (netbrokerv3ext-listener-bind-keys ext) bkey))
+          rc2))))
+
+  ;; Enqueue an accepted child handle onto a live listener's bounded accept queue.
+  (def v3-enqueue-accept-handle ((ext NetBrokerV3Ext) (handle i64) (child-handle i64)
+                                 (max-q i64)) -> (res/Result NetBrokerV3Ext str)
+    (if (not (has (netbrokerv3ext-live-listeners ext) handle))
+      (res/Err "ERR_ENOENT: live listener missing")
+      (let* ((e (get (netbrokerv3ext-live-listeners ext) handle))
+             (q (livelistenerentry-accept-queue e)))
+        (if (or (not (livelistenerentry-open e)) (fx>= (len q) max-q))
+          (res/Err "ERR_QUOTA: listener accept queue full or closed")
+          (let ((e2 (livelistenerentry-with-accept-queue e (append q (list child-handle)))))
+            (res/Ok (netbrokerv3ext-with-live-listeners ext
+                      (put (netbrokerv3ext-live-listeners ext) handle e2))))))))
+
+  ;; Dequeue the head accepted child handle from a live listener, or return 0 if empty.
+  (def v3-dequeue-accept-handle ((ext NetBrokerV3Ext) (handle i64)) -> (pair NetBrokerV3Ext i64)
+    (if (not (has (netbrokerv3ext-live-listeners ext) handle))
+      (cons ext 0)
+      (let* ((e (get (netbrokerv3ext-live-listeners ext) handle))
+             (q (livelistenerentry-accept-queue e)))
+        (if (null q)
+          (cons ext 0)
+          (let ((e2 (livelistenerentry-with-accept-queue e (cdr q))))
+            (cons (netbrokerv3ext-with-live-listeners ext
+                    (put (netbrokerv3ext-live-listeners ext) handle e2))
+                  (car q)))))))
+
+  ;; Insert a hop-charged ZeroTtlClaim enforcing <= 1 active entry per (op_id, hop_seq) and global bound.
+  (def v3-zero-ttl-insert ((ext NetBrokerV3Ext) (op-id i64) (hop-seq i64) (s3-res-id i64)
+                           (route-key str) (expires-ms i64)
+                           (max-live-ops i64)) -> (res/Result NetBrokerV3Ext str)
+    (let* ((claims (netbrokerv3ext-zero-ttl-claims ext))
+           (k (v3-zero-ttl-key op-id hop-seq)))
+      (cond
+        ((or (fx<= op-id 0) (fx< hop-seq 0) (fx<= s3-res-id 0))
+         (res/Err "ERR_ARG: invalid ZeroTtlClaim key"))
+        ((has claims k)
+         (res/Err "ERR_STATE: ZeroTtlClaim already active for (op_id, hop_seq)"))
+        ((fx>= (len (map-keys claims)) max-live-ops)
+         (res/Err "ERR_QUOTA: ZeroTtlClaims global MAX-LIVE-OPS bound exceeded"))
+        (t
+         (res/Ok (netbrokerv3ext-with-zero-ttl-claims ext
+                   (put claims k (make-zerottlclaim op-id hop-seq s3-res-id route-key expires-ms))))))))
+
+  ;; Consume one-use ZeroTtlClaim at S4: verifies exact (op_id, hop_seq, s3_res_id, route_key) and
+  ;; positive sibling expiry (now_ms < expires_ms when expires_ms > 0); preserves live claim on mismatch.
+  (def v3-zero-ttl-consume ((ext NetBrokerV3Ext) (op-id i64) (hop-seq i64) (s3-res-id i64)
+                            (route-key str) (now-ms i64)) -> (pair NetBrokerV3Ext (res/Result bool str))
+    (let* ((claims (netbrokerv3ext-zero-ttl-claims ext))
+           (k (v3-zero-ttl-key op-id hop-seq)))
+      (if (not (has claims k))
+        (cons ext (res/Err "ERR_STALE: ZeroTtlClaim missing or already consumed"))
+        (let* ((c (get claims k))
+               (ext2 (netbrokerv3ext-with-zero-ttl-claims ext (del claims k)))
+               (exp (zerottlclaim-expires-ms c)))
+          (cond
+            ((or (not (fx= (zerottlclaim-s3-res-id c) s3-res-id))
+                 (not (equal (zerottlclaim-route-key c) route-key)))
+             (cons ext (res/Err "ERR_STALE: ZeroTtlClaim s3_res_id or route_key mismatch")))
+            ((and (fx> exp 0) (fx>= now-ms exp))
+             (cons ext2 (res/Err "ERR_STALE: ZeroTtlClaim positive-TTL sibling expired")))
+            (t (cons ext2 (res/Ok t))))))))
+
+  ;; Reclaim any ZeroTtlClaim for a specific (op_id, hop_seq) on hop advance or refusal.
+  (def v3-zero-ttl-reclaim-for-hop ((ext NetBrokerV3Ext) (op-id i64) (hop-seq i64)) -> NetBrokerV3Ext
+    (let ((k (v3-zero-ttl-key op-id hop-seq)))
+      (if (not (has (netbrokerv3ext-zero-ttl-claims ext) k))
+        ext
+        (netbrokerv3ext-with-zero-ttl-claims ext (del (netbrokerv3ext-zero-ttl-claims ext) k)))))
+
+  ;; Delete all ZeroTtlClaim map entries belonging to op-id.
+  (def- del-op-claims-loop ((ks (list str)) (m (map str ZeroTtlClaim))
+                            (op-id i64)) -> (map str ZeroTtlClaim)
+    (if (null ks)
+      m
+      (let* ((k (car ks))
+             (c (get m k)))
+        (del-op-claims-loop (cdr ks) (if (fx= (zerottlclaim-op-id c) op-id) (del m k) m) op-id))))
+
+  ;; Reclaim all ZeroTtlClaims belonging to op-id (called by net-op-retire).
+  (def v3-zero-ttl-reclaim-for-op ((ext NetBrokerV3Ext) (op-id i64)) -> NetBrokerV3Ext
+    (let* ((claims (netbrokerv3ext-zero-ttl-claims ext))
+           (ks (map-keys claims)))
+      (if (null ks)
+        ext
+        (netbrokerv3ext-with-zero-ttl-claims ext (del-op-claims-loop ks claims op-id)))))
+
+  ;; Recursive lookup of matching LoopbackBindSpec in binds list.
+  (def- find-lb-loop ((bs (list v6/LoopbackBindSpec)) (cdom i64) (sdom i64)
+                      (fbit i64) (port i64)) -> (? v6/LoopbackBindSpec)
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (if (and (fx= (v6/loopbackbindspec-client-dom b) cdom)
+                 (fx= (v6/loopbackbindspec-server-dom b) sdom)
+                 (not (fx= (fxand (v6/loopbackbindspec-family-mask b) fbit) 0))
+                 (fx>= port (v6/loopbackbindspec-port-min b))
+                 (fx<= port (v6/loopbackbindspec-port-max b)))
+          b
+          (find-lb-loop (cdr bs) cdom sdom fbit port)))))
+
+  ;; Execute full listen admission + live-listener registration over real live slot/zone/room scalars.
+  (def v3-exec-listen ((ext NetBrokerV3Ext) (slot-id i64) (anc-alive i64) (live-slot-ep i64)
+                       (boot-id i64) (dom i64) (dom-gen i64) (net-ep i64) (sample-ms i64)
+                       (quar i64) (untr i64) (scheme i64) (port i64) (host str) (hk i64)
+                       (host-ip bool) (bz i64) (lo-dev i64)
+                       (hid i64) (hgen i64)) -> (res/Result NetBrokerV3Ext str)
+    (let ((cap (v3-lookup-listen-cap ext slot-id)))
+      (if (null cap)
+        (res/Err "ERR_NOSYS")
+        (let* ((fam (if (fx= hk 3) 6 4))
+               (fbit (if (fx= fam 6) 2 1))
+               (row (listencap-row cap))
+               (rkey (v3-listen-row-key dom (listencap-listen-id cap)))
+               (rcnt (get-or (netbrokerv3ext-row-listener-counts ext) rkey 0))
+               (rmax (fx+ 1 (fx- (v6/listengrantspec-port-max row) (v6/listengrantspec-port-min row))))
+               (lroom (if (fx< rcnt rmax) 1 0)))
+          (if (or (not host-ip) (not (or (fx= bz 1) (fx= bz 2)))
+                  (not (v3-listen-allowed-p cap anc-alive boot-id dom dom-gen net-ep live-slot-ep
+                                            sample-ms quar untr scheme port bz fbit lo-dev lroom)))
+            (res/Err "ERR_PERM")
+            (v3-register-live-listener ext hid hgen cap fam host port bz scheme))))))
+
+  ;; Execute full accept admission + queue dequeue over real live slot/room scalars (returns (ext . child-handle)).
+  (def v3-exec-accept ((ext NetBrokerV3Ext) (handle i64) (handle-gen i64) (anc-alive i64) (live-slot-ep i64)
+                       (boot-id i64) (dom i64) (dom-gen i64) (net-ep i64) (sample-ms i64)
+                       (quar i64) (untr i64) (lo-dev i64)
+                       (broker-conn-room i64)) -> (res/Result (pair NetBrokerV3Ext i64) str)
+    (let ((lsn (v3-lookup-live-listener ext handle handle-gen)))
+      (if (null lsn)
+        (res/Err "ERR_NOSYS")
+        (let* ((cap (v3-lookup-listen-cap ext (livelistenerentry-slot-id lsn)))
+               (fbit (if (fx= (livelistenerentry-family lsn) 6) 2 1))
+               (croom (if (and (not (null cap)) (fx= broker-conn-room 1)
+                               (fx< (listencap-active-conns cap)
+                                    (v6/listengrantspec-max-conns (listencap-row cap)))) 1 0)))
+          (if (or (null cap)
+                  (not (v3-accept-allowed-p cap lsn anc-alive boot-id dom dom-gen net-ep
+                                            live-slot-ep sample-ms quar untr
+                                            (livelistenerentry-bind-zone lsn) fbit lo-dev croom)))
+            (res/Err "ERR_PERM")
+            (res/Ok (v3-dequeue-accept-handle ext handle)))))))
+
+  ;; Find the certified LoopbackBindSpec matching (client_dom, server_dom, family_bit, port), or nil.
+  (def v3-find-loopback-bind ((ext NetBrokerV3Ext) (client-dom i64) (server-dom i64)
+                              (family-bit i64) (port i64)) -> (? v6/LoopbackBindSpec)
+    (find-lb-loop (netbrokerv3ext-loopback-binds ext) client-dom server-dom family-bit port)))

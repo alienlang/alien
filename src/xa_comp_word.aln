@@ -184,6 +184,7 @@
     ((and (equal argc 5) (equal hn "secret-slot-aead-seal")) "str")
     ((and (equal argc 7) (equal hn "secret-slot-aead-seal-into")) "u8-vec")
     ((and (equal argc 7) (equal hn "secret-slot-aead-open-into")) "opt:u8-vec")
+    ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block")) "i32-vec")
     ((and (equal argc 3) (equal hn "secret-slot-hmac-into")) 1)
     ((and (equal argc 4) (equal hn "secret-slot-hkdf-expand")) 1)
     ((and (equal argc 3) (equal hn "secret-slot-hkdf-iv12")) "str")
@@ -220,6 +221,8 @@
     ((and (equal argc 5) (xa-str-in hn "secret-slot-aead-seal" "secret-slot-aead-open")) (if (fx< idx 2) 1 "str"))
     ((and (equal argc 7) (xa-str-in hn "secret-slot-aead-seal-into" "secret-slot-aead-open-into"))
      (cond ((or (equal idx 0) (equal idx 5)) "u8-vec") ((or (equal idx 3) (equal idx 4)) "str") (t 1)))
+    ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block"))
+     (cond ((equal idx 0) "i32-vec") ((or (equal idx 2) (equal idx 4)) 0) (t 1)))
     ((and (equal argc 3) (xa-str-in hn "secret-slot-hmac-into" "secret-slot-hkdf-iv12")) (if (fx< idx 2) 1 "str"))
     ((and (equal argc 4) (equal hn "secret-slot-hkdf-expand")) (if (equal idx 2) "str" 1))
     ((and (equal argc 2) (equal hn "secret-slot-aes128-ecb")) (if (equal idx 0) 1 "str"))
@@ -299,7 +302,8 @@
                     "rt_b_u8_vec_interleave" "rt_fbip_u8_vec_interleave"
                     "rt_b_u8_vec_macc_u8" "rt_fbip_u8_vec_macc_u8"
                     "rt_b_u8_vec_resample_v16" "rt_fbip_u8_vec_resample_v16") "u8-vec")
-    ((xa-str-in rtn "rt_b_u8_vec_resample_h" "rt_fbip_u8_vec_resample_h") "i32-vec")
+    ((xa-str-in rtn "rt_b_u8_vec_resample_h" "rt_fbip_u8_vec_resample_h"
+                    "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block") "i32-vec")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -333,6 +337,7 @@
       (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                      "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
                      "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+                     "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
                      "rt_media_hw_probe" "rt_crc32_ieee_hw" "rt_adler32_hw"
                      "rt_r4_byte_op_hw" "rt_r4_swizzle4_hw" "rt_r4_deinterleave_hw"
                      "rt_r4_interleave_hw" "rt_r4_macc_u8_hw" "rt_r4_resample_h_hw" "rt_r4_resample_v16_hw"
@@ -399,7 +404,8 @@
 ;; Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
 (def xa-word-rt-arity7-p (rtn)
   (xa-str-in rtn "rt_b_u8_vec_deinterleave" "rt_fbip_u8_vec_deinterleave"
-             "rt_b_u8_vec_interleave" "rt_fbip_u8_vec_interleave"))
+             "rt_b_u8_vec_interleave" "rt_fbip_u8_vec_interleave"
+             "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block"))
 
 ;; Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
 (def xa-word-rt-arity8-p (rtn)
@@ -421,6 +427,7 @@
              "rt_ext_bytes_crc32c" "rt_ext_bytes_cmp_str_range"
              "rt_b_secret_slot_hkdf_expand" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
+             "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
              "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
              "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
              "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_adler32_hw"

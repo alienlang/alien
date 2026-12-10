@@ -22,7 +22,7 @@
     ;; S0 admission & speculative staging (Sections 4.3, 4.6, 4.8, 4.9)
     net-s0-stage-request net-s0-admit-request net-request
     net-s0-stage-open net-s0-admit-open net-open
-    net-listen net-accept
+    net-listen net-accept net-policy-reload
     ;; Handle operations & progress tracking (Sections 4.1, 4.2, 4.9)
     net-poll net-recv net-close net-op-record-progress
     ;; Publication transactions & accumulated dependency merge (Sections 4.1, 4.5, K2, K17)
@@ -36,19 +36,18 @@
   (import os_net_url :as url)
   (import os_net_profiles :as prof)
   (import os_net_core_state :as cs)
+  (import os_net_core_state_v3 :as v3)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Internal State Helpers
   ;; ---------------------------------------------------------------------------
-
   ;; Convert boolean to 0/1 scalar for os_net_access roots.
   (def- b01 ((b bool)) -> i64 (if b 1 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Ancestor Chain (K9), K14 Continuation, K3 Burn, K7 Ledgers & source-live
   ;; ---------------------------------------------------------------------------
-
   ;; Build up to 8 ancestor hop words nearest-first, zero-filled past depth (K9, Section 3.1).
   (def- anc-hops-loop ((st cs/NetBrokerState) (pid i64) (pep i64) (rem i64)
                        (acc-words (list i64))) -> (list i64)
@@ -68,7 +67,6 @@
                                         (cs/netcaprecord-lease-exp par)))))
          (anc-hops-loop st (cs/netcaprecord-parent-slot-id par)
                         (cs/netcaprecord-parent-slot-epoch par) (fx- rem 1) (cons w acc-words))))))
-
   ;; Return the 8 canonical ancestor hop words for slot (K9, Section 3.1).
   (def net-slot-anc-hops ((st cs/NetBrokerState) (slot cs/NetCapRecord)) -> (list i64)
     (let* ((d (cs/netcaprecord-depth slot))
@@ -76,7 +74,6 @@
                                (cs/netcaprecord-parent-slot-epoch slot)
                                (if (fx> d 8) 8 d) nil)))
       (cs/net-pad8-loop raw 8 nil)))
-
   ;; Evaluate os-net-chain-alive over the 8 canonical hop words of slot (K9).
   (def net-slot-anc-alive ((st cs/NetBrokerState) (slot cs/NetCapRecord)) -> i64
     (let ((d (cs/netcaprecord-depth slot)))
@@ -93,7 +90,6 @@
                 (h5 (car r5)) (r6 (cdr r5))
                 (h6 (car r6)) (h7 (car (cdr r6))))
            (b01 (acc/os-net-chain-alive d h0 h1 h2 h3 h4 h5 h6 h7)))))))
-
   ;; K14 continuation projection for AlienFS cap-active: 1 iff slot is non-saturated and active or
   ;; burned by (conn-id, conn-gen) with slot_epoch unchanged (Section 1.3 K14, Section 4.1).
   (def net-k14-cap-active ((slot cs/NetCapRecord) (conn-id i64) (conn-gen i64)
@@ -104,7 +100,6 @@
                   (and (fx> conn-id 0) (fx> conn-gen 0)
                        (fx= (cs/netcaprecord-burned-by-conn slot) conn-id)
                        (fx= (cs/netcaprecord-burned-by-gen slot) conn-gen))))))
-
   ;; K14 s-oneshot bit passed to os-net-tx-chunk-ok / os-net-rx-chunk-ok (Section 1.3 K14).
   (def net-k14-s-oneshot ((slot cs/NetCapRecord) (conn-id i64) (conn-gen i64)
                           (expected-slot-ep i64)) -> i64
@@ -114,11 +109,9 @@
               (fx> conn-id 0) (fx> conn-gen 0)
               (fx= (cs/netcaprecord-burned-by-conn slot) conn-id)
               (fx= (cs/netcaprecord-burned-by-gen slot) conn-gen))))
-
   ;; True iff network quarantine is PENDING or LATCHED (Section 4.7).
   (def net-quarantined-p ((st cs/NetBrokerState)) -> bool
     (not (fx= (cs/netbrokerstate-quar-state st) (cs/NET-QUAR-NORMAL))))
-
   ;; Check whether ConnRecord satisfies the full K6 authority tuple, conn lease, and required state.
   (def- conn-k6-ok-p ((st cs/NetBrokerState) (c cs/ConnRecord) (op-id i64) (slot-id i64)
                       (expected-slot-ep i64) (conn-gen i64) (odom i64) (ogen i64)
@@ -140,7 +133,6 @@
          (or (fx< ifc-id 0)
              (and (fx= (cs/connrecord-ifc-id c) ifc-id)
                   (fx= (cs/connrecord-ifc-epoch c) expected-ifc-ep)))))
-
   ;; Transport-independent source-live predicate (Section 4.1, K6, K14): binds op, slot, conn, and
   ;; interface together; verifies op binding, K6 tuple, conn state & lease, slot_epoch, and root liveness.
   (def net-source-live-p ((st cs/NetBrokerState) (op-id i64) (slot-id i64) (expected-slot-ep i64)
@@ -197,7 +189,6 @@
                            expected-slot-ep (cs/netcaprecord-slot-epoch slot)
                            (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot)
                            0)))))))))))
-
   ;; Classify the specific invalidation cause when source-live fails (Section 4.1, 11).
   (def net-source-invalidation-reason ((st cs/NetBrokerState) (op-id i64) (slot-id i64)
                                        (ifc-id i64) (expected-ifc-ep i64)) -> str
@@ -224,7 +215,6 @@
                         (cs/CONN-STATE-CONNECTING)))))
        "not_ready")
       (t "revoked")))
-
   ;; K3 burn at commit: burn a ONESHOT NetCap recording burned_by = (conn-id, conn-gen); refuses if
   ;; inactive or already burned, and leaves slot_epoch unchanged for K14 continuation (Section 1.3 K3).
   (def net-burn-oneshot ((st cs/NetBrokerState) (slot-id i64) (conn-id i64)
@@ -246,14 +236,12 @@
               (res/Ok (cs/net-broker-with-slots st (put (cs/netbrokerstate-slots st) slot-id s2)
                                   (cs/netbrokerstate-next-slot-id st)
                                   (cs/netbrokerstate-total-slots st))))))))))
-
   ;; Return the K7 hierarchical connection headroom across slot and its ancestors.
   (def net-ledger-conn-room ((st cs/NetBrokerState) (slot-id i64)) -> i64
     (if (not (has (cs/netbrokerstate-slots st) slot-id))
       0
       (let* ((r (cs/net-conn-room-loop (cs/netbrokerstate-slots st) slot-id 9 (cs/NET-MAX-ID))))
         (if (fx< r 0) 0 r))))
-
   ;; Atomically charge +1 connection across slot and every ancestor if all admit it (K7, Section 4.6).
   (def net-ledger-charge ((st cs/NetBrokerState) (slot-id i64)) -> (res/Result cs/NetBrokerState str)
     (let ((slots (cs/netbrokerstate-slots st)))
@@ -265,12 +253,10 @@
          (res/Ok (cs/net-broker-with-slots st (cs/net-ledger-charge-loop slots slot-id 9)
                              (cs/netbrokerstate-next-slot-id st)
                              (cs/netbrokerstate-total-slots st)))))))
-
   ;; Trigger invariant violation (i) quarantine on counter/ledger underflow or missing pinned slot.
   (def- latch-invariant-violation ((st cs/NetBrokerState) (reason str)) -> cs/NetBrokerState
     (let ((lr (net-quarantine-latch st reason)))
       (net-quarantine-finalize (cs/netquarlatchresult-state lr) lr)))
-
   ;; Idempotently refund a CLOSING ConnRecord's K7 ledger charge exactly once (Section 4.6, 4.7(i)).
   ;; Refuses to refund a still-live connection; missing slot or negative underflow latches quarantine.
   (def net-ledger-refund ((st cs/NetBrokerState) (conn-id i64)) -> cs/NetBrokerState
@@ -295,7 +281,6 @@
             (if viol
               (latch-invariant-violation st2 "ledger_invariant_violation")
               st2))))))
-
   ;; Validate ConnRecord's copied authority & quota fields against its source slot and optional op (K6/K7).
   (def- conn-matches-slot-op-p ((st cs/NetBrokerState) (c cs/ConnRecord)
                                 (s cs/NetCapRecord)) -> bool
@@ -319,7 +304,6 @@
                            (fx= (cs/oprecord-slot-epoch op) (cs/connrecord-slot-epoch c))
                            (fx= (cs/oprecord-owner-dom op) (cs/connrecord-owner-dom c))
                            (fx= (cs/oprecord-owner-gen op) (cs/connrecord-owner-gen c)))))))))
-
   ;; Atomically validate K6/slot quotas, enforce non-reuse of conn_id, charge the K7 hierarchical ledger,
   ;; increment slot.refs, and attach ConnRecord to its OpRecord (Sections 4.1, 4.6, K6, K7).
   (def net-attach-conn ((st cs/NetBrokerState) (c cs/ConnRecord)) -> (res/Result cs/NetBrokerState str)
@@ -365,7 +349,6 @@
                           (fx+ (cs/netbrokerstate-total-conns st2) 1)
                           (cs/netbrokerstate-total-resolves st2))))
               (res/Ok st3))))))))
-
   ;; Attach a ResolveRecord to its OpRecord and source slot (increments slot.refs & resolve counts, K7).
   (def net-attach-resolve ((st cs/NetBrokerState) (r cs/ResolveRecord)) -> (res/Result cs/NetBrokerState str)
     (let* ((rid (cs/resolverecord-res-id r))
@@ -400,7 +383,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 3. Network Quarantine & Admin (Sections 4.7, 4.9, K8)
   ;; ---------------------------------------------------------------------------
-
   ;; Single-winner quarantine compare-and-swap: NORMAL -> PENDING, binding an election token (Section 4.7, K8).
   (def net-quarantine-latch ((st cs/NetBrokerState) (reason str)) -> cs/NetQuarLatchResult
     (let ((qs (cs/netbrokerstate-quar-state st)))
@@ -410,7 +392,6 @@
                                                    (cs/netbrokerstate-fs-quar-latched st) tok)))
           (cs/make-netquarlatchresult t nil tok st1))
         (cs/make-netquarlatchresult nil (fx= qs (cs/NET-QUAR-LATCHED)) 0 st))))
-
   ;; Finalize network quarantine (PENDING -> LATCHED) iff lr carries the winning election token (Section 4.7, K8).
   (def net-quarantine-finalize ((st cs/NetBrokerState) (lr cs/NetQuarLatchResult)) -> cs/NetBrokerState
     (if (or (not (cs/netquarlatchresult-won lr))
@@ -427,7 +408,6 @@
              (rmap2 (cs/net-close-all-resolves (map-keys (cs/netbrokerstate-resolves st1))
                                                (cs/netbrokerstate-resolves st1))))
         (cs/net-broker-with-conns-resolves st1 cmap2 rmap2))))
-
   ;; Trigger (vi) cross-subsystem quarantine latch (unqualified DMA): latches both network and AlienFS (K8, K18).
   (def net-quarantine-latch-cross ((st cs/NetBrokerState) (reason str)) -> cs/NetQuarLatchResult
     (let* ((r (net-quarantine-latch st reason))
@@ -438,7 +418,6 @@
       (cs/make-netquarlatchresult (cs/netquarlatchresult-won r)
                                   (cs/netquarlatchresult-already-latched r)
                                   (cs/netquarlatchresult-token r) st2)))
-
   ;; Supervisor kill switch net-admin(kill): validates admin cap via os-net-admin-allowed-core and
   ;; latches + finalizes global network quarantine (Sections 4.7, 4.9).
   (def net-admin-kill ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)) -> cs/NetCallResult
@@ -470,7 +449,6 @@
                (let* ((lr (net-quarantine-latch st "admin_kill"))
                       (st2 (net-quarantine-finalize (cs/netquarlatchresult-state lr) lr)))
                  (cs/net-call-res st2 (cs/net-outcome-ok "quarantined" 0 0 0 0 "" 0 0 t))))))))))
-
   ;; Quarantine reset is reboot-only in v1; net-admin(reset) always returns ERR_NOSYS (Sections 4.7, 4.9).
   (def net-admin-reset ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)) -> cs/NetCallResult
     (if (not (cs/net-principal-live-p st caller))
@@ -480,7 +458,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 4. Capability Lifecycle: net-derive, net-revoke, net-drop & Domain Death
   ;; ---------------------------------------------------------------------------
-
   ;; Reclaim a dead slot's storage if refs == 0, decrementing parent.refs and per-gen occupied-slots.
   ;; next-slot-id is never decremented (slot IDs never reused); negative underflow latches quarantine.
   (def- maybe-reclaim-slot ((st cs/NetBrokerState) (sid i64)) -> cs/NetBrokerState
@@ -516,7 +493,6 @@
             (if (and (fx> pid 0) (has smap2 pid))
               (maybe-reclaim-slot st3 pid)
               st3))))))
-
   ;; Idempotently retire an OpRecord once its handle is gone and it has zero active records (Section 4.6).
   (def net-op-retire ((st cs/NetBrokerState) (op-id i64)) -> cs/NetBrokerState
     (if (not (has (cs/netbrokerstate-ops st) op-id))
@@ -549,9 +525,12 @@
                         (del (cs/netbrokerstate-staged st) op-id) (cs/netbrokerstate-next-rec-id st)
                         (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
                         (if (fx< ntops 0) 0 ntops)))
-                 (st2 (cs/net-prune-dead-dom-counters (cs/net-put-dom-counters st1 odom ogen dc2) odom ogen)))
-            (if underflow (latch-invariant-violation st2 "op_counter_underflow") st2))))))
-
+                 (st2 (cs/net-prune-dead-dom-counters (cs/net-put-dom-counters st1 odom ogen dc2) odom ogen))
+                 (st3 (if (null (cs/netbrokerstate-v3-ext st2))
+                        st2
+                        (cs/net-broker-with-v3-ext
+                          st2 (v3/v3-zero-ttl-reclaim-for-op (cs/net-broker-v3-ext-or-empty st2) op-id)))))
+            (if underflow (latch-invariant-violation st3 "op_counter_underflow") st3))))))
   ;; Idempotently retire a ConnRecord: mark CLOSING, refund K7 ledger, decrement slot.refs, reclaim slot,
   ;; and retire its parent OpRecord if no longer pinned (Sections 4.1, 4.6, K7).
   (def net-conn-retire ((st cs/NetBrokerState) (conn-id i64)) -> cs/NetBrokerState
@@ -581,7 +560,6 @@
              (st5 (if ref-underflow (latch-invariant-violation st4 "conn_slot_ref_underflow") st4))
              (st6 (maybe-reclaim-slot st5 sid)))
         (if (fx> oid 0) (net-op-retire st6 oid) st6))))
-
   ;; Idempotently retire a ResolveRecord: decrement slot.refs & resolve counters, reclaim slot, and
   ;; retire its parent OpRecord if no longer pinned (Sections 4.6, 5.3).
   (def net-resolve-retire ((st cs/NetBrokerState) (res-id i64)) -> cs/NetBrokerState
@@ -617,7 +595,6 @@
              (st4 (if underflow (latch-invariant-violation st3 "resolve_ref_underflow") st3))
              (st5 (maybe-reclaim-slot st4 sid)))
         (if (fx> oid 0) (net-op-retire st5 oid) st5))))
-
   ;; Check whether any live ancestor of slot is owned by caller with META-REVOKE (Section 4.6).
   (def- anc-revoker-loop ((st cs/NetBrokerState) (caller cs/NetCaller)
                           (pid i64) (pep i64) (rem i64)) -> bool
@@ -641,7 +618,6 @@
            (anc-revoker-loop st caller (cs/netcaprecord-parent-slot-id par)
                              (cs/netcaprecord-parent-slot-epoch par) (fx- rem 1)))
           (t nil)))))
-
   ;; Derive a narrowed child NetCap slot (v1: self-derivation only; cross-principal returns ERR_NOSYS
   ;; before any state change; evaluated by os-net-derive-allowed-core, Sections 4.6, 4.9, K16, K18).
   (def net-derive ((st cs/NetBrokerState) (caller cs/NetCaller) (parent-slot-id i64)
@@ -755,7 +731,6 @@
                            (st1 (cs/net-broker-with-slots st smap2 (fx+ cid 1) (fx+ tot 1)))
                            (st2 (cs/net-put-dom-counters st1 target-dom tgen dc2)))
                       (cs/net-call-res-slot st2 (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 nil) cid))))))))))))
-
   ;; Revoke a NetCap slot via guarded lookup and os-net-revoke-allowed-core; uniform ERR_RIGHTS
   ;; for unrelated callers, unknown, or already-revoked/stale slot IDs (Sections 4.1, 4.6, 4.9).
   (def net-revoke ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)) -> cs/NetCallResult
@@ -792,7 +767,6 @@
                   (st2 (cs/net-broker-with-conns-resolves st1 cmap2 rmap2))
                   (st3 (maybe-reclaim-slot st2 slot-id)))
              (cs/net-call-res st3 (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 (net-quarantined-p st3)))))))))
-
   ;; Owner's own release of a slot (S0 ownership lookup, uniform ERR_RIGHTS, clears burned-by and
   ;; bumps slot_epoch so burned ONESHOT K14 continuation also ends, Sections 4.1, 4.6, 4.9).
   (def net-drop ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)) -> cs/NetCallResult
@@ -816,7 +790,6 @@
                   (st2 (cs/net-broker-with-conns-resolves st1 cmap2 rmap2))
                   (st3 (maybe-reclaim-slot st2 slot-id)))
              (cs/net-call-res st3 (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 (net-quarantined-p st3)))))))))
-
   ;; Attempt to retire every cancelled OpRecord owned by (dom-id, domain-gen) with zero active records.
   (def- retire-dead-dom-ops ((ks (list i64)) (dom-id i64) (gen i64)
                              (st cs/NetBrokerState)) -> cs/NetBrokerState
@@ -830,7 +803,6 @@
                      (fx= (cs/oprecord-owner-gen op) gen))
               (retire-dead-dom-ops (cdr ks) dom-id gen (net-op-retire st oid))
               (retire-dead-dom-ops (cdr ks) dom-id gen st)))))))
-
   ;; Reclaim unreferenced dead slots owned by (dom-id, domain-gen) on domain death.
   (def- reclaim-dead-dom-slots ((ks (list i64)) (dom-id i64) (gen i64)
                                 (st cs/NetBrokerState)) -> cs/NetBrokerState
@@ -849,7 +821,6 @@
                      (st2 (maybe-reclaim-slot st1 sid)))
                 (reclaim-dead-dom-slots (cdr ks) dom-id gen st2))
               (reclaim-dead-dom-slots (cdr ks) dom-id gen st)))))))
-
   ;; Domain death sweep: marks (dom-id, domain-gen) dead in the principal table so its slots and all
   ;; descendants (via hop word bit 3) fail liveness, cancels its OpRecords, releases its handles and
   ;; handle/head/buf credits, closes affected records, retires unpinned ops, and reclaims unreferenced slots.
@@ -887,7 +858,6 @@
                  (st5 (retire-dead-dom-ops (map-keys (cs/netbrokerstate-ops st4)) dom-id domain-gen st4))
                  (st6 (reclaim-dead-dom-slots (map-keys (cs/netbrokerstate-slots st5)) dom-id domain-gen st5)))
             (cs/net-prune-dead-dom-counters st6 dom-id domain-gen))))))
-
   ;; Spawn a fresh live generation for dom-id with clean provenance (0, 0, 63); refuses to overwrite
   ;; an already-live principal, enforces interim/post-interlock K18 DMA, and checks ID exhaustion.
   (def net-principal-spawn ((st cs/NetBrokerState) (dom-id i64) (untrusted bool) (net-recv-ok bool)
@@ -915,7 +885,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 5. S0 Admission & Speculative Staging (Sections 4.3, 4.6, 4.8, 4.9)
   ;; ---------------------------------------------------------------------------
-
   ;; Step 1 of S0 for net-request: ownership-first slot lookup, URL/special-use/method/header/body
   ;; validation, and speculative staging bound to caller principal (confers no authority, Section 4.3).
   (def net-s0-stage-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
@@ -984,7 +953,6 @@
                               redirect-limit max-req max-resp max-redir sch-mask op-mask
                               charge (cs/NET-HEAD-CREDIT-SIZE))
                             (cs/net-empty-outcome))))))))))))))))
-
   ;; Authorize and synchronously commit a T1 UDP endpoint open (Section 4.2 T1 exception, Section 6.6).
   (def- commit-t1-udp-open ((st cs/NetBrokerState) (caller cs/NetCaller) (staged cs/NetStagedReq)
                             (oid i64) (hid i64) (gen i64)) -> cs/NetCallResult
@@ -1058,7 +1026,6 @@
                (match (net-attach-conn st2 conn)
                  ((res/Err _) (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" nil)))
                  ((res/Ok st3) (cs/net-call-res st3 out))))))))))
-
   ;; Step 2 of S0 (guarded ADMISSION): re-checks live caller generation, exact principal binding of
   ;; staged reservation, quarantine, allocator ID bounds, and per-gen limits (Sections 4.3, 4.6).
   (def net-s0-admit-request ((st cs/NetBrokerState) (caller cs/NetCaller)
@@ -1116,7 +1083,6 @@
                            (fx+ oid 1) (fx+ hid 1) gen (fx+ (cs/netbrokerstate-total-ops st) 1)))
                     (st2 (cs/net-put-dom-counters st1 dom-id cgen dc2)))
                (cs/net-call-res st2 (cs/net-outcome-pending "" hid gen nil)))))))))
-
   ;; S0 entry point for net-request: speculative staging followed by guarded admission (Sections 4.3, 4.9).
   ;; Rejects PROFILE-T1-TLS with ERR_NOSYS so T1-TLS enters strictly via net-request-v2 (v2 Section 1.1).
   (def net-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
@@ -1133,7 +1099,6 @@
          (if (or (not (cs/netstageresult-ok sr)) (null stg))
            (cs/net-call-res st (cs/netstageresult-outcome sr))
            (net-s0-admit-request st caller stg))))))
-
   ;; Step 1 of S0 for net-open (tcp or udp stream, no head credit, Sections 4.3, 4.9).
   (def net-s0-stage-open ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                           (raw-url str)) -> cs/NetStageResult
@@ -1169,12 +1134,10 @@
                        (cs/netcaprecord-max-req-bytes slot) (cs/netcaprecord-max-resp-bytes slot) 0
                        (cs/netcaprecord-scheme-mask slot) (cs/netcaprecord-op-mask slot) 0 0)
                      (cs/net-empty-outcome))))))))))))
-
   ;; Step 2 of S0 for net-open: guarded admission installing stream OpRecord + handle (Section 4.3).
   (def net-s0-admit-open ((st cs/NetBrokerState) (caller cs/NetCaller)
                           (staged cs/NetStagedReq)) -> cs/NetCallResult
     (net-s0-admit-request st caller staged))
-
   ;; S0 entry point for net-open (Sections 4.3, 4.9).
   (def net-open ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                  (raw-url str)) -> cs/NetCallResult
@@ -1183,37 +1146,112 @@
       (if (or (not (cs/netstageresult-ok sr)) (null stg))
         (cs/net-call-res st (cs/netstageresult-outcome sr))
         (net-s0-admit-open st caller stg))))
+  ;; Bump authoritative NetBrokerState.net-epoch on policy reload/replacement (v3 Section 1.2).
+  (def net-policy-reload ((st cs/NetBrokerState) (new-pol prof/NetPolicy)) -> cs/NetBrokerState
+    (cs/net-broker-bump-net-epoch st new-pol))
+  ;; Classify parsed IPv4/IPv6 literal host into bind zone via unmodified acc/os-net-zone-v4 / acc/os-net-zone-v6.
+  (def- classify-bind-zone ((host str) (hk i64)) -> i64
+    (cond
+      ((fx= hk 2)
+       (match (url/os-net-parse-ipv4 host)
+         ((res/Err _) 0)
+         ((res/Ok bs)
+          (acc/os-net-zone-v4 (car bs) (car (cdr bs)) (car (cdr (cdr bs))) (car (cdr (cdr (cdr bs))))))))
+      ((fx= hk 3)
+       (match (url/os-net-parse-ipv6-canonical host)
+         ((res/Err _) 0)
+         ((res/Ok hs)
+          (let* ((r1 (cdr hs)) (r2 (cdr r1)) (r3 (cdr r2)) (r4 (cdr r3)) (r5 (cdr r4)) (r6 (cdr r5)))
+            (acc/os-net-zone-v6 (car hs) (car r1) (car r2) (car r3) (car r4) (car r5) (car r6) (car (cdr r6)))))))
+      (t 0)))
+  ;; Compute real (anc-alive . live-slot-ep) from backing NetCapRecord slot in st.slots (missing -> (0 . 0)).
+  (def- listen-slot-auth ((st cs/NetBrokerState) (slot-id i64)) -> (pair i64 i64)
+    (let ((slot (get-or (cs/netbrokerstate-slots st) slot-id nil)))
+      (if (null slot) (cons 0 0)
+        (cons (if (and (cs/netcaprecord-active slot) (fx= (net-slot-anc-alive st slot) 1)) 1 0)
+              (cs/netcaprecord-slot-epoch slot)))))
 
-  ;; Listeners are deferred in v1: net-listen always fails with ERR_NOSYS (Sections 4.8, 4.9).
+  ;; Bind a live listener using certified ListenCap, real slot/ancestor liveness, and classified bind zone.
   (def net-listen ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                    (raw-url str)) -> cs/NetCallResult
     (if (not (cs/net-principal-live-p st caller))
       (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st)))
-      (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" (net-quarantined-p st)))))
+      (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st)))
+        (if (null (v3/v3-lookup-listen-cap ext slot-id))
+          (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
+          (let* ((dom (cs/netcaller-dom-id caller)) (sa (listen-slot-auth st slot-id))
+                 (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+                 (hid (cs/netbrokerstate-next-handle-id st)) (hgen (cs/netbrokerstate-next-gen st)))
+            (match (url/os-net-url-parse raw-url)
+              ((res/Err _) (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" q)))
+              ((res/Ok pu)
+               (let ((bz (classify-bind-zone (url/parsedurl-host pu) (url/parsedurl-host-kind pu))))
+                 (match (v3/v3-exec-listen ext slot-id (car sa) (cdr sa) (cs/netbrokerstate-boot-id st) dom
+                          (cs/netcaller-domain-gen caller) (cs/netbrokerstate-net-epoch st)
+                          (cs/netbrokerstate-now-ms st) (b01 q) untr (url/parsedurl-scheme-bit pu)
+                          (url/parsedurl-port pu) (url/parsedurl-host pu) (url/parsedurl-host-kind pu)
+                          (url/parsedurl-host-ip pu) bz (cs/netbrokerstate-allow-loopback st) hid hgen)
+                   ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
+                   ((res/Ok ext2)
+                    (let ((st2 (cs/net-broker-with-v3-ext
+                                 (cs/net-broker-with-ops-handles st (cs/netbrokerstate-ops st)
+                                   (cs/netbrokerstate-handles st) (cs/netbrokerstate-staged st)
+                                   (cs/netbrokerstate-next-rec-id st) (fx+ hid 1) (fx+ hgen 1)
+                                   (cs/netbrokerstate-total-ops st)) ext2)))
+                      (cs/net-call-res st2 (cs/net-outcome-ok "" 0 0 0 0 "" hid hgen q)))))))))))))
 
-  ;; Listeners are deferred in v1: net-accept always fails with ERR_NOSYS (Sections 4.8, 4.9).
+  ;; Accept a queued child handle from a live listener with real slot/ancestor liveness and conn-room check.
   (def net-accept ((st cs/NetBrokerState) (caller cs/NetCaller)
                    (handle i64) (handle-gen i64)) -> cs/NetCallResult
     (if (not (cs/net-principal-live-p st caller))
       (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st)))
-      (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" (net-quarantined-p st)))))
+      (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st))
+             (lsn (v3/v3-lookup-live-listener ext handle handle-gen)))
+        (if (null lsn)
+          (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
+          (let* ((dom (cs/netcaller-dom-id caller))
+                 (sa (listen-slot-auth st (v3/livelistenerentry-slot-id lsn)))
+                 (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+                 (croom (b01 (fx< (cs/netbrokerstate-total-conns st) (cs/NET-MAX-CONNS-TOTAL)))))
+            (match (v3/v3-exec-accept ext handle handle-gen (car sa) (cdr sa)
+                     (cs/netbrokerstate-boot-id st) dom (cs/netcaller-domain-gen caller)
+                     (cs/netbrokerstate-net-epoch st) (cs/netbrokerstate-now-ms st) (b01 q) untr
+                     (cs/netbrokerstate-allow-loopback st) croom)
+              ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
+              ((res/Ok dq)
+               (if (fx<= (cdr dq) 0)
+                 (cs/net-call-res st (cs/net-outcome-pending "pending" handle handle-gen nil))
+                 (cs/net-call-res (cs/net-broker-with-v3-ext st (car dq))
+                                  (cs/net-outcome-ok "" 0 0 0 0 "" (cdr dq) 1 q))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Accumulated Dependency Merge & Publication Transactions (Sections 4.1, 4.5, K17)
   ;; ---------------------------------------------------------------------------
+
+  ;; Update one OpRecord and one NetHandleEntry in broker state preserving all other maps and counters.
+  (def- put-op-h ((st cs/NetBrokerState) (op-id i64) (op cs/OpRecord)
+                  (hid i64) (h cs/NetHandleEntry)) -> cs/NetBrokerState
+    (cs/net-broker-with-ops-handles
+      st (put (cs/netbrokerstate-ops st) op-id op) (put (cs/netbrokerstate-handles st) hid h)
+      (cs/netbrokerstate-staged st) (cs/netbrokerstate-next-rec-id st)
+      (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
+      (cs/netbrokerstate-total-ops st)))
+
+  ;; Update one OpRecord in broker state preserving all other maps and counters.
+  (def- put-op ((st cs/NetBrokerState) (op-id i64) (op cs/OpRecord)) -> cs/NetBrokerState
+    (cs/net-broker-with-ops-handles
+      st (put (cs/netbrokerstate-ops st) op-id op) (cs/netbrokerstate-handles st)
+      (cs/netbrokerstate-staged st) (cs/netbrokerstate-next-rec-id st)
+      (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
+      (cs/netbrokerstate-total-ops st)))
 
   ;; Record highest milestone and cumulative payload counters on OpRecord (Section 4.1).
   (def net-op-record-progress ((st cs/NetBrokerState) (op-id i64) (milestone i64)
                                (payload-claimed i64) (payload-delivered i64)) -> cs/NetBrokerState
     (if (not (has (cs/netbrokerstate-ops st) op-id))
       st
-      (let* ((op (get (cs/netbrokerstate-ops st) op-id))
-             (op2 (cs/net-op-with-progress op milestone payload-claimed payload-delivered)))
-        (cs/net-broker-with-ops-handles
-          st (put (cs/netbrokerstate-ops st) op-id op2) (cs/netbrokerstate-handles st)
-          (cs/netbrokerstate-staged st) (cs/netbrokerstate-next-rec-id st)
-          (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
-          (cs/netbrokerstate-total-ops st)))))
+      (put-op st op-id (cs/net-op-with-progress (get (cs/netbrokerstate-ops st) op-id)
+                                                milestone payload-claimed payload-delivered))))
 
   ;; Apply one stored label element (h, f, k) using exactly two calls of AlienFS os-acc-hwm-next
   ;; (Section 4.1): returns packed (hwm | fhwm<<4 | sinks<<8) or -1 on invalid input.
@@ -1247,11 +1285,7 @@
                  (ifh (if first-ing (if (fx>= icls 2) icls 0) (cs/oprecord-ing-fhwm op)))
                  (is (if first-ing isinks (cs/oprecord-ing-sinks op)))
                  (op2 (cs/net-op-with-deps-ing op new-deps ih ifh is)))
-            (cs/net-broker-with-ops-handles
-              st (put (cs/netbrokerstate-ops st) op-id op2) (cs/netbrokerstate-handles st)
-              (cs/netbrokerstate-staged st) (cs/netbrokerstate-next-rec-id st)
-              (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
-              (cs/netbrokerstate-total-ops st)))))))
+            (put-op st op-id op2))))))
 
   ;; Add OBJECT (4) dependency to OpRecord and install/recompose the FLOW object label element
   ;; via AlienFS os-acc-hwm-next (Sections 4.1, 4.5).
@@ -1271,11 +1305,7 @@
              (ofh (if (fx< pk 0) 99 (fxand (fxshr pk 4) 15)))
              (os (if (fx< pk 0) 0 (fxand (fxshr pk 8) 63)))
              (op2 (cs/net-op-with-deps-obj op new-deps oh ofh os)))
-        (cs/net-broker-with-ops-handles
-          st (put (cs/netbrokerstate-ops st) op-id op2) (cs/netbrokerstate-handles st)
-          (cs/netbrokerstate-staged st) (cs/netbrokerstate-next-rec-id st)
-          (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
-          (cs/netbrokerstate-total-ops st)))))
+        (put-op st op-id op2))))
 
   ;; Merge OpRecord's accumulated dependency set into recipient's provenance tuple and apply AlienFS
   ;; non-DMA freeze gates (Section 4.1, 4.5). Returns (res/Err "merge_failed") on -1.
@@ -1328,12 +1358,7 @@
                (op2 (cs/net-op-with-term-res op fixed))
                (h1 (cs/net-handle-with-term h nil))
                (h2 (cs/net-handle-with-pub h1 0 0 0 0 "" t))
-               (st2 (cs/net-broker-with-ops-handles
-                      st1 (put (cs/netbrokerstate-ops st1) oid op2)
-                      (put (cs/netbrokerstate-handles st1) hid h2)
-                      (cs/netbrokerstate-staged st1) (cs/netbrokerstate-next-rec-id st1)
-                      (cs/netbrokerstate-next-handle-id st1) (cs/netbrokerstate-next-gen st1)
-                      (cs/netbrokerstate-total-ops st1)))
+               (st2 (put-op-h st1 oid op2 hid h2))
                (st3 (cs/net-close-op-records st2 oid)))
           (cs/net-call-res st3 fixed)))))
 
@@ -1373,12 +1398,7 @@
                        (op2 (cs/net-op-with-term-res op out))
                        (h1 (cs/net-handle-with-term h nil))
                        (h2 (cs/net-handle-with-pub h1 ms pub-status cl dl idem-key qf))
-                       (st2 (cs/net-broker-with-ops-handles
-                              st1 (put (cs/netbrokerstate-ops st1) oid op2)
-                              (put (cs/netbrokerstate-handles st1) handle h2)
-                              (cs/netbrokerstate-staged st1) (cs/netbrokerstate-next-rec-id st1)
-                              (cs/netbrokerstate-next-handle-id st1) (cs/netbrokerstate-next-gen st1)
-                              (cs/netbrokerstate-total-ops st1)))
+                       (st2 (put-op-h st1 oid op2 handle h2))
                        (st3 (cs/net-close-op-records st2 oid)))
                   (cs/net-call-res st3 out))))))))))
 
@@ -1488,12 +1508,7 @@
                                   (or (cs/nethandleentry-pub-quarantined h2)
                                       (abi/netoutcome-quarantined outcome))))
                             (op2 (if is-terminal (cs/net-op-with-term-res op outcome) op))
-                            (st2 (cs/net-broker-with-ops-handles
-                                   st1 (put (cs/netbrokerstate-ops st1) oid op2)
-                                   (put (cs/netbrokerstate-handles st1) handle h3)
-                                   (cs/netbrokerstate-staged st1) (cs/netbrokerstate-next-rec-id st1)
-                                   (cs/netbrokerstate-next-handle-id st1) (cs/netbrokerstate-next-gen st1)
-                                   (cs/netbrokerstate-total-ops st1)))
+                            (st2 (put-op-h st1 oid op2 handle h3))
                             (st3 (if is-terminal (cs/net-close-op-records st2 oid) st2)))
                        (cs/net-call-res-head st3 outcome (cs/nethandleentry-head h3))))))))))))))
 
@@ -1891,11 +1906,7 @@
                ((or (cs/oprecord-read-ended op)
                     (and (cs/nethandleentry-terminal-published h) (cs/nethandleentry-clean-end h)))
                 (let* ((op2 (cs/net-op-with-eof op t))
-                       (st1 (cs/net-broker-with-ops-handles
-                              st (put (cs/netbrokerstate-ops st) oid op2)
-                              (cs/netbrokerstate-handles st) (cs/netbrokerstate-staged st)
-                              (cs/netbrokerstate-next-rec-id st) (cs/netbrokerstate-next-handle-id st)
-                              (cs/netbrokerstate-next-gen st) (cs/netbrokerstate-total-ops st))))
+                       (st1 (put-op st oid op2)))
                   (cs/net-call-res-bytes
                     st1 (cs/net-outcome-ok "eof" pms pst pcl pdl pidem handle handle-gen pq) "")))
                ((cs/nethandleentry-terminal-published h)
@@ -1944,12 +1955,8 @@
                  (ogen (cs/netcaller-domain-gen caller))
                  ;; Set cancelled = t under OpRecord barrier and mark bound records CLOSING.
                  (op-c (cs/net-op-with-cancelled op t))
-                 (st0 (cs/net-broker-with-ops-handles
-                        st (put (cs/netbrokerstate-ops st) oid op-c)
-                        (cs/netbrokerstate-handles st) (cs/netbrokerstate-staged st)
-                        (cs/netbrokerstate-next-rec-id st) (cs/netbrokerstate-next-handle-id st)
-                        (cs/netbrokerstate-next-gen st) (cs/netbrokerstate-total-ops st)))
-                 (st1 (cs/net-close-op-records st0 oid)))
+                 (st0 (put-op st oid op-c))
+                 (st1 (cs/net-zero-ttl-reclaim-for-op (cs/net-close-op-records st0 oid) oid)))
             (if (cs/nethandleentry-terminal-published h)
               (let* ((term (cs/oprecord-terminal-result op-c))
                      (st2 (release-handle-and-retire st1 odom ogen h op-c)))

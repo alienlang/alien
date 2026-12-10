@@ -75,7 +75,7 @@ Every cross-subsystem prerequisite is explicit, owned by its respective workstre
 - **Policy & Permit Magics (verified zero repo collisions):** `AOSWL1` (`"AOSWL1\0"`, 7 B) and `AOSWLP1` (`"AOWP"`, `u32_le(1)`, 88 B).
 - **Canonical `AOSN1` v5 Wire Contract (Owned by Wave `awl-1`, Backwards-Compatible With v3/v4):**
   - v1 (`version = 3`) and v2 (`version = 4`) keep `global_flags` bit `7 == 0` and remain **100% bit-for-bit identical**. Native builds keep `V11`'s `interface_count <= 1` (at most 1 native IP interface per boot).
-  - `global_flags` bit `7 (128)` (`allow_wireless`) is admitted ONLY in `AOSN1` `version = 5`; canonical discriminator is **`allow_wireless == 1 && (>= 1 row has link_kind in {2, 3} || (wl_ifc_flags & 1) == 1)`** (address-independent!).
+  - `global_flags` bit `7 (128)` (`allow_wireless`) is admitted ONLY in `AOSN1` `version in {5, 6}` per `ver(policy)` (`version = 5` for wireless-only policies, `version = 6` when combined with v6 extensions per `docs/ALIEN-OS-NETWORKING-V3-DESIGN.md`); canonical v5 discriminator is **`allow_wireless == 1 && (>= 1 row has link_kind in {2, 3} || (wl_ifc_flags & 1) == 1)`** (address-independent!).
   - **`NetInterfaceSpec_v5` Wire Row:**
     ```text
     NetInterfaceSpec_v5 =
