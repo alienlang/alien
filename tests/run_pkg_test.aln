@@ -2506,7 +2506,8 @@
             "a64_enc_test.aln"
             "a64_test.aln"
             "a64_audit_test.aln"
-            "spectral_test.aln")
+            "spectral_test.aln"
+            "vad_test.aln")
       tally)))
 
 ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,
