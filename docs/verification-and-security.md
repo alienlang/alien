@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **157** Lean 4 proof files prove **9,157 public / 11,240 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **159** Lean 4 proof files prove **9,174 public / 11,265 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -672,16 +672,16 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 57
   - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard}.aln` + 50 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, and 3D projection near-plane & budget safety G-P6; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
-  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`)
-  - **Files:** 7
-  - **Public Theorems:** 122
-  - **Total Theorems:** 137
-  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln` plus stateful `lib/os_vault_sm.aln`, universal `V1..V20` blind-auth and zero-reveal safety theorems, multi-step inductive stateful `S1..S6` proofs, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
+  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`)
+  - **Files:** 9
+  - **Public Theorems:** 139
+  - **Total Theorems:** 162
+  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, and 11 v2 roots of `lib/os_vault_v2_access.aln`, universal `V1..V20` blind-auth and zero-reveal safety theorems, multi-step inductive stateful `S1..S6` proofs, v2 `V2_1..V2_17` import/export, COSE hardware unlock/`UV=1` Passkey, join-semilattice sync & quorum-intersection proofs, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md) and [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **157**
-  - **Public Theorems:** **9,157**
-  - **Total Theorems:** **11,240**
+  - **Files:** **159**
+  - **Public Theorems:** **9,174**
+  - **Total Theorems:** **11,265**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

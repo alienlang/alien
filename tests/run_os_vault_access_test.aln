@@ -422,7 +422,8 @@
                               (lean-clean-source-p (read-file "bench/verify/vault/AlienOsVaultCert.lean"))
                               (lean-clean-source-p (read-file "bench/verify/vault/OsVaultSafety.lean"))
                               (lean-clean-source-p (read-file "bench/verify/vault/OsVaultObligations.lean"))
-                              (lean-clean-source-p (read-file "bench/verify/vault/OsVaultStateSafety.lean"))))
+                              (lean-clean-source-p (read-file "bench/verify/vault/OsVaultStateSafety.lean"))
+                              (lean-clean-source-p (read-file "bench/verify/vault/OsVaultV2Safety.lean"))))
                  (b1 (chk b src-ok "Lean sources free of sorry/axiom/native_decide"))
                  (cmd (cat "set -eu; export LEAN_PATH=\"" td "\"; "
                            "\"" lean "\" -DwarningAsError=true -o \"" td "/AlienPrelude.olean\" bench/verify/AlienPrelude.lean; "
@@ -432,20 +433,23 @@
                            "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultSafety.olean\" bench/verify/vault/OsVaultSafety.lean; "
                            "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultObligations.olean\" bench/verify/vault/OsVaultObligations.lean; "
                            "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultSmExtracted.olean\" bench/verify/vault/OsVaultSmExtracted.lean; "
-                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultStateSafety.olean\" bench/verify/vault/OsVaultStateSafety.lean"))
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultStateSafety.olean\" bench/verify/vault/OsVaultStateSafety.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultV2Extracted.olean\" bench/verify/vault/OsVaultV2Extracted.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultV2Safety.olean\" bench/verify/vault/OsVaultV2Safety.lean"))
                  (rb (sh/exec-cmd (list "sh" "-c" cmd) ""))
-                 (b2 (chk b1 (fx= (at rb 0) 0) (cat "Lean 4.36.0 compile 7/7 files: " (at rb 2))))
+                 (b2 (chk b1 (fx= (at rb 0) 0) (cat "Lean 4.36.0 compile 9/9 files: " (at rb 2))))
                  (thms (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultLockDag.lean")) "OsVaultLockDag" nil)
                          (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/AlienOsVaultCert.lean")) "AlienOsVaultCert" nil)
                            (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultSafety.lean")) "OsVaultSafety" nil)
                              (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultObligations.lean")) "OsVaultObligations" nil)
-                                     (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultStateSafety.lean")) "OsVaultStateSafety" nil))))))
+                               (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultStateSafety.lean")) "OsVaultStateSafety" nil)
+                                       (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultV2Safety.lean")) "OsVaultV2Safety" nil)))))))
                  (ax-file (sh/path-join td "audit_axioms.lean"))
-                 (ax-src (cat "import OsVaultLockDag\nimport AlienOsVaultCert\nimport OsVaultSafety\nimport OsVaultObligations\nimport OsVaultStateSafety\n"
+                 (ax-src (cat "import OsVaultLockDag\nimport AlienOsVaultCert\nimport OsVaultSafety\nimport OsVaultObligations\nimport OsVaultStateSafety\nimport OsVaultV2Safety\n"
                               (build-axiom-cmds thms (strbuf-new 2048))))
                  (_wa (write-file ax-file ax-src))
                  (ra (sh/exec-cmd (list "sh" "-c" (cat "LEAN_PATH=\"" td "\" \"" lean "\" \"" ax-file "\"")) ""))
-                 (b3 (chk b2 (and (fx= (at ra 0) 0) (fx= (len thms) 122)
+                 (b3 (chk b2 (and (fx= (at ra 0) 0) (fx= (len thms) 139)
                                              (axioms-output-ok-loop (s/split-lines (at ra 1))))
                                      (cat "#print axioms audit (" (str (len thms)) " public theorems)"))))
             b3))))))
