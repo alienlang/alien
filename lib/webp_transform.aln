@@ -124,17 +124,32 @@
       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) 4278190080))))
         (pred-m0! (i32-vec-set buf i px) (fx+ i 1) end))))
 
-  ;; Mode 1 (L) over tile span [i, end), carrying left pixel l in register.
+  ;; Mode 1 (L) over tile span [i, end), carrying left pixel l in register (2x unrolled + tail).
   (def- pred-m1! ((buf !i32-vec) (i i64) (end i64) (l i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let ((px (s32-argb (add-argb (i32-vec-ref buf i) l))))
-        (pred-m1! (i32-vec-set buf i px) (fx+ i 1) end px))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((p0 (s32-argb (add-argb (i32-vec-ref buf i) l)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) p0)))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m1! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end p1)))
+      ((fx< i end)
+       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) l))))
+         (pred-m1! (i32-vec-set buf i px) (fx+ i 1) end px)))
+      (t buf)))
 
-  ;; Mode 2 (T) over tile span [i, end).
+  ;; Mode 2 (T) over tile span [i, end): 2x unrolled + scalar tail.
   (def- pred-m2! ((buf !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx- i w))))))
-        (pred-m2! (i32-vec-set buf i px) (fx+ i 1) end w))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx- i w))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf ti))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (i32-vec-ref buf (fx+ ti 1)))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m2! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w)))
+      ((fx< i end)
+       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx- i w))))))
+         (pred-m2! (i32-vec-set buf i px) (fx+ i 1) end w)))
+      (t buf)))
 
   ;; Mode 3 (TR) over tile span [i, end) (for x = w - 1, i - w + 1 == row_base = already-decoded x = 0!).
   (def- pred-m3! ((buf !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
@@ -315,16 +330,30 @@
       (let (((b1 !i32-vec) (color-row-tiles! buf tab (fx* (fxshr y shift) tw) (fx* y w) w shift 0 tw)))
         (undo-color! b1 tab w height shift tw (fx+ y 1)))))
 
-  ;; Adds green back to red and blue in place over buf[0..n).
+  ;; Adds green back to red and blue in place over buf[0..n): 2x unrolled + scalar tail.
   (def- undo-green! ((buf !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n)
-      buf
-      (let* ((v (i32-vec-ref buf i))
-             (g (fxand (fxshr v 8) 255))
-             (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
-             (a (fxor rb (fxand v 4278255360)))
-             (s (if (fx>= a 2147483648) (fx- a 4294967296) a)))
-        (undo-green! (i32-vec-set buf i s) (fx+ i 1) n))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((v0 (i32-vec-ref buf i))
+              (g0 (fxand (fxshr v0 8) 255))
+              (rb0 (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935))
+              (a0 (fxor rb0 (fxand v0 4278255360)))
+              (s0 (if (fx>= a0 2147483648) (fx- a0 4294967296) a0))
+              (v1 (i32-vec-ref buf (fx+ i 1)))
+              (g1 (fxand (fxshr v1 8) 255))
+              (rb1 (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935))
+              (a1 (fxor rb1 (fxand v1 4278255360)))
+              (s1 (if (fx>= a1 2147483648) (fx- a1 4294967296) a1))
+              ((b1 !i32-vec) (i32-vec-set buf i s0)))
+         (undo-green! (i32-vec-set b1 (fx+ i 1) s1) (fx+ i 2) n)))
+      ((fx< i n)
+       (let* ((v (i32-vec-ref buf i))
+              (g (fxand (fxshr v 8) 255))
+              (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
+              (a (fxor rb (fxand v 4278255360)))
+              (s (if (fx>= a 2147483648) (fx- a 4294967296) a)))
+         (undo-green! (i32-vec-set buf i s) (fx+ i 1) n)))
+      (t buf)))
 
   ;; Applies one inverse transform in place (allocating only when bundle-bits > 0 expands width).
   (def- undo! ((buf !i32-vec) (tr Transform) (height i64)) -> !i32-vec

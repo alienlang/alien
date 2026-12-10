@@ -260,7 +260,7 @@
       "tests/prop_test.aln" "tests/prop_cli_test.aln"
       "tests/regex_test.aln" "tests/regex_redos_test.aln" "tests/regex_diff_test.aln"
       "tests/regex_perf_time.aln"
-      "tests/deflate_test.aln" "tests/deflate_bomb_time.aln"
+      "tests/deflate_test.aln" "tests/deflate_stream_test.aln" "tests/deflate_bomb_time.aln"
       "tests/zstd_test.aln" "tests/lz4_test.aln" "tests/compression_scale_test.aln"
       "tests/compression_mutations_test.aln"
       "tests/crypto_test.aln" "tests/crypto_mem_test.aln" "tests/crypto_proto_test.aln"

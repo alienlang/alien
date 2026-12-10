@@ -490,7 +490,7 @@
          (r (sh/exec-cmd argv ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
-    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=20 cells=4 neg=4"))
+    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 neg=4"))
       (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
       (progn (print "[FAIL] tests/media/wasm_parity_test.aln") (list 1 0)))))
 
