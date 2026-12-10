@@ -49,7 +49,8 @@
 ;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
 ;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
 (def- aliennet-lean-modules () -> (list str)
-  (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"))
+  (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
+        "OsNetTcpExtracted" "OsNetTcpSafety"))
 
 ;; AlienOS Capstone compositional bridge Lean 4 module audited separately by `make verify-os-capstone`
 ;; (tests/run_os_capstone_verify_test.aln, docs/ALIEN-OS-CAPSTONE-DESIGN.md Section 5.2).
