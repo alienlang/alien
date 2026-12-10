@@ -1279,7 +1279,7 @@
     ((equal key "rt_b_xa_try")
      (cons "rt_intern_buf" (cons "rt_b_vec" (cons "rt_arena_unwind_to"
        (cons "rt_err_catch_depth" (cons "rt_fatal_str" (cons "rt_call_clo" rest)))))))
-    ((equal key "rt_unwind_return") (cons "rt_err_catch_depth" (cons "rt_arena_unwind_to" (cons "rt_fatal_str" rest))))
+    ((or (equal key "rt_unwind_return") (equal key "rt_bad_ret")) (cons "rt_err_catch_depth" (cons "rt_arena_unwind_to" (cons "rt_fatal_str" rest))))
     ((equal key "rt_catch_barrier") (cons "rt_err_catch_depth" (cons "rt_arena_unwind_to" (cons "rt_fatal_str" rest))))
     ((or (equal key "rt_tail_guard") (equal key "rt_tail_guard_chk"))
      (cons "rt_err_i64_val" (cons "rt_err_type" rest)))

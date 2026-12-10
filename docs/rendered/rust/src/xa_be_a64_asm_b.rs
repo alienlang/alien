@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1494,8 +1494,20 @@ fn xa_be_a64_peep_trap_rw(xs: Val, dup_m: Val, acc: Val) -> Val {
 }
 
 /// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+// local
+fn xa_be_a64_peep_has_catch_top_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (al_eq(head(head(xs)), sym("str-x")) && (nth(2, head(xs)) == 28) && (nth(3, head(xs)) == 208)) {
+        true
+    } else {
+        xa_be_a64_peep_has_catch_top_p(tail(xs))
+    }
+}
+
 pub fn xa_be_a64_peep_dedup_traps(xs: Val) -> Val {
-    if (xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2) {
+    if ((xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2) ||
+        al_truthy(&(xa_be_a64_peep_has_catch_top_p(xs)))) {
         xs
     } else {
         let nonbr_m = xa_be_a64_peep_trap_nonbr_refs(xs, HashMap::new());

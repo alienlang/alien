@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1837,9 +1837,11 @@ fn xav_a64_check_ptr_escape(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64, fn_
             ""
         } else if (al_eq(op, sym("stp-off")) &&
             al_truthy(&(is_crec)) &&
-            (lo == 0) &&
-            (xav_i2(ins) == 29) &&
-            (!((al_at(st, 17) & xav_bit(xav_i1(ins))) == 0))) {
+            (((lo == 0) && (xav_i2(ins) == 29) && (!((al_at(st, 17) & xav_bit(xav_i1(ins))) == 0))) ||
+                ((lo == 16) &&
+                    (al_at(st, 15)).contains_key(xav_i1(ins)) &&
+                    (al_at(st, 13)).contains_key(xav_i2(ins)) &&
+                    ((al_at(st, 13)).get(xav_i2(ins)) == xav_a64_code_lbl_mark())))) {
             ""
         } else {
             concat(fn_name, "@", idx.to_string(), ": forbidden store escaping TC/frame/stack pointer to memory")
@@ -1892,15 +1894,26 @@ fn xav_a64_crec_store_ok_p(ins: Vec<Val>, f: i64, st: Vec<Val>) -> bool {
     if al_eq(head(ins), sym("str-x")) {
         xav_a64_crec_field_ok_p(xav_i1(ins), f, st)
     } else if al_eq(head(ins), sym("stp-off")) {
-        if (f == 0) {
-            if al_truthy(&(xav_a64_crec_field_ok_p(xav_i1(ins), 0, st))) {
-                xav_a64_crec_field_ok_p(xav_i2(ins), 8, st)
+        al_or(
+            if (f == 0) {
+                if al_truthy(&(xav_a64_crec_field_ok_p(xav_i1(ins), 0, st))) {
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 8, st)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || if (f == 16) {
+                if al_truthy(&(xav_a64_crec_field_ok_p(xav_i1(ins), 16, st))) {
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 24, st)
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
-        }
+        )
     } else {
         None
     }
@@ -4198,15 +4211,108 @@ fn xav_a64_catch_enter_at_p(imap: Vec<Val>, s: i64, lim: i64, k: i64) -> bool {
     }
 }
 
-/// Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+/// True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+/// `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+// local
+fn xav_a64_catch_enter_5_at_p(imap: Vec<Val>, s: i64, lim: i64, k: i64) -> bool {
+    if (k >= s) {
+        if (al_wrap((k + 4)) < lim) {
+            {
+                let i0 = al_at(imap, k);
+                let i1 = al_at(imap, al_wrap((k + 1)));
+                let i2 = al_at(imap, al_wrap((k + 2)));
+                if al_eq(head(i0), sym("stp-off")) {
+                    if (xav_i2(i0) == 29) {
+                        if (xav_i4(i0) == 0) {
+                            if (xav_i3(i0) < 31) {
+                                if al_eq(head(i1), sym("mov-rr")) {
+                                    if (xav_i2(i1) == 31) {
+                                        if (xav_i1(i1) < 31) {
+                                            if (!(xav_i1(i1) == xav_i3(i0))) {
+                                                if al_eq(head(i2), sym("adr-lbl")) {
+                                                    if (xav_i1(i2) < 31) {
+                                                        if (!(xav_i1(i2) == xav_i3(i0))) {
+                                                            if (!(xav_i1(i2) == xav_i1(i1))) {
+                                                                if al_truthy(&(xav_a64_local_lbl_p(nth(2, i2)))) {
+                                                                    {
+                                                                        let r = xav_i3(i0);
+                                                                        let t1 = xav_i1(i1);
+                                                                        let t2 = xav_i1(i2);
+                                                                        (
+                                                                            (al_at(imap, al_wrap((k + 3))) == vec![sym("stp-off"), t1, t2, r, 2]) &&
+                                                                            (al_at(imap, al_wrap((k + 4))) == vec![sym("str-x"), r, 28, 208])
+                                                                        )
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 // local
 fn xav_a64_catch_enter_k(imap: Vec<Val>, s: i64, lim: i64, i: i64) -> i64 {
     let op = head(al_at(imap, i));
     if (!(al_eq(op, sym("str-x")) || al_eq(op, sym("stp-off")))) {
         -1
+    } else if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, i))) {
+        i
+    } else if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 2))))) {
+        al_wrap((i - 2))
+    } else if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 4))))) {
+        al_wrap((i - 4))
+    } else if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 5))))) {
+        al_wrap((i - 5))
+    } else if al_truthy(&(xav_a64_catch_enter_5_at_p(imap, s, lim, i))) {
+        i
+    } else if al_truthy(&(xav_a64_catch_enter_5_at_p(imap, s, lim, al_wrap((i - 3))))) {
+        al_wrap((i - 3))
+    } else if al_truthy(&(xav_a64_catch_enter_5_at_p(imap, s, lim, al_wrap((i - 4))))) {
+        al_wrap((i - 4))
     } else {
-        let k = (if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, i))) { i } else { (if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 2))))) { al_wrap((i - 2)) } else { (if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 4))))) { al_wrap((i - 4)) } else { (if al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 5))))) { al_wrap((i - 5)) } else { -1 }) }) }) });
-        k
+        -1
     }
 }
 
@@ -4286,7 +4392,7 @@ fn xav_a64_unwind_edges(st: Vec<Val>, h: Val, fn_name: String, idx: i64, trap_p:
 /// unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 /// call of rt_unwind_return, which delivers this function's own x0).
 // local
-fn xav_a64_catch_step(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>, imap: Vec<Val>, s: i64, k: i64, i: i64, l2b: XaiStrIntMap, fn_name: String) -> (bool, Vec<Val>, String, Vec<Val>) {
+fn xav_a64_catch_step(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>, imap: Vec<Val>, s: i64, lim: i64, k: i64, i: i64, l2b: XaiStrIntMap, fn_name: String) -> (bool, Vec<Val>, String, Vec<Val>) {
     let op = head(ins);
     let h = al_at(st, 26);
     if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
@@ -4294,8 +4400,10 @@ fn xav_a64_catch_step(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>, imap: Vec<Val>
         (ok, nst, err, edges)
     } else if (!(al_truthy(&(xav_a64_top_store_p(ins, st))))) {
         (true, nst, "", None)
-    } else if ((k >= 0) && (i == al_wrap((k + 5)))) {
-        let lk = xav_lbl_key(nth(2, al_at(imap, al_wrap((k + 3)))));
+    } else if ((k >= 0) &&
+        (((i == al_wrap((k + 5))) && al_truthy(&(xav_a64_catch_enter_at_p(imap, s, lim, k)))) ||
+            ((i == al_wrap((k + 4))) && al_truthy(&(xav_a64_catch_enter_5_at_p(imap, s, lim, k)))))) {
+        let lk = xav_lbl_key(nth(2, al_at(imap, al_wrap((i - 2)))));
         let r = xav_i1(ins);
         if (!l2b.contains_key(lk)) {
             (None, nst, concat(fn_name, "@", i.to_string(), ": catch handler label is not a local block"), None)
@@ -4391,7 +4499,7 @@ fn xav_a64_step_blk_body(imap: Vec<Val>, s: i64, i: i64, lim: i64, st: Vec<Val>,
         if ((!al_truthy(&(ok))) || (!(xav_a64_fuel_tick_err(imap, s, i, st, fn_name) == ""))) {
             (None, st, (if (!al_truthy(&(ok))) { err } else { xav_a64_fuel_tick_err(imap, s, i, st, fn_name) }), acc, None)
         } else {
-            let (okc, nst2, errc, edges) = xav_a64_catch_step(ins, st, nst, imap, s, k, i, l2b, fn_name);
+            let (okc, nst2, errc, edges) = xav_a64_catch_step(ins, st, nst, imap, s, lim, k, i, l2b, fn_name);
             let acc1 = (if edges.is_none() { acc } else { append(edges, acc) });
             if (!al_truthy(&(okc))) {
                 (None, st, errc, acc, None)

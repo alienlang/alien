@@ -2693,7 +2693,7 @@ function xavA64CspRename(st: readonly unknown[], pairs: readonly unknown[], gcs:
           return mapPut(m, head(pr), tn(pr));
         } else if ((pairp(fr) && al_eq(head(fr), sym("c")) && al_truthy(xavA64CspGcSafeP(x, tail(fr))))) {
           return mapPut(m, head(pr), tn(pr));
-        } else if ((pairp(fr) && al_eq(head(fr), sym("sel")) && al_truthy(xavA64CspSelMatchP(x, tail(fr))))) {
+        } else if ((pairp(fr) && al_eq(head(fr), sym("sel")) && al_truthy(xavA64CspSelMatchP(x, tail(fr), gcs)))) {
           return mapPut(m, head(pr), tn(pr));
         } else {
           return m;
@@ -3266,6 +3266,19 @@ function xavA64CspStepRaw(st: readonly unknown[], ins: readonly unknown[], j: bi
         xavA64CspGtok(st, xavI3(ins), null),
         al_at(cx, 6n)
       ));
+    }
+    case sym("csneg"):
+    {
+      const a = xavA64CspGtok(st, xavI2(ins), null);
+      const b = xavA64CspGtok(st, xavI3(ins), null);
+      if (((!al_truthy(xavA64CspFrameTokP(b))) &&
+        (!al_truthy(xavA64CspTcTokP(b))) &&
+        (!(al_truthy(xavA64CspPtrSrcP(b, al_at(cx, 2n), al_at(cx, 6n))))) &&
+        al_truthy(xavA64CspTag0P(b, al_at(cx, 6n))))) {
+        return xavA64CspGset(st, d, xavA64CspCselTok(a, sym("tag0"), al_at(cx, 6n)));
+      } else {
+        return xavA64CspStepMem(st, ins, j, cx);
+      }
     }
     case sym("orr-r-lsl"):
     case sym("add-r-lsl"):
@@ -4195,12 +4208,19 @@ function xavA64CspRunBlk(v: readonly unknown[], j: bigint, e: bigint, st: readon
     return st;
   } else {
     const bid = ((j > s) ? al_map_get_or(bstart, j, -1n) : -1n);
-    const st1 = (
-      (bid >= 0n)
-        ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n))
-        : st
-    );
-    return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, xavA64CspStep(st1, al_at(v, j), j, cx), cx, ax, bstart, s);
+    const ins = al_at(v, j);
+    if (((bid >= 0n) && al_eq(head(ins), sym("csneg")))) {
+      const st1 = xavA64CspStep(st, ins, j, cx);
+      const st2 = xavA64CspRenameChain(st1, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n));
+      return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, st2, cx, ax, bstart, s);
+    } else {
+      const st1 = (
+        (bid >= 0n)
+          ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n))
+          : st
+      );
+      return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s);
+    }
   }
 }
 

@@ -2100,7 +2100,7 @@ private func xavA64CspRename(_ st: [Any], _ pairs: [Any], _ gcs: [AnyHashable: A
                     return m.merging([pr.0: tn(pr)]) { _, new in new }
                 } else if (pairp(fr) && fr.0 == "c" && xavA64CspGcSafeP(x, fr.1)) {
                     return m.merging([pr.0: tn(pr)]) { _, new in new }
-                } else if (pairp(fr) && fr.0 == "sel" && xavA64CspSelMatchP(x, fr.1) != nil) {
+                } else if (pairp(fr) && fr.0 == "sel" && xavA64CspSelMatchP(x, fr.1, gcs) != nil) {
                     return m.merging([pr.0: tn(pr)]) { _, new in new }
                 } else {
                     return m
@@ -2591,6 +2591,17 @@ private func xavA64CspStepRaw(_ st: [Any], _ ins: [Any], _ j: Int64, _ cx: [Any]
             d,
             xavA64CspCselTok(xavA64CspGtok(st, xavI2(ins), nil), xavA64CspGtok(st, xavI3(ins), nil), cx[6])
         )
+    case "csneg":
+        let a = xavA64CspGtok(st, xavI2(ins), nil)
+        let b = xavA64CspGtok(st, xavI3(ins), nil)
+        if (!xavA64CspFrameTokP(b) &&
+            !(xavA64CspTcTokP(b) != nil) &&
+            !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != nil) &&
+            xavA64CspTag0P(b, cx[6]) != nil) {
+            return xavA64CspGset(st, d, xavA64CspCselTok(a, "tag0", cx[6]))
+        } else {
+            return xavA64CspStepMem(st, ins, j, cx)
+        }
     case "orr-r-lsl", "add-r-lsl", "sub-r-lsl", "eor-r-lsl", "and-r-lsl":
         let a = xavA64CspGtok(st, xavI2(ins), nil)
         let b = xavA64CspGtok(st, xavI3(ins), nil)
@@ -3444,8 +3455,15 @@ private func xavA64CspRunBlk(_ v: [Any], _ j: Int64, _ e: Int64, _ st: [Any], _ 
         return st
     } else {
         let bid = (j > s ? bstart[j, default: -1] : -1)
-        let st1 = (bid >= 0 ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, ax[2][j - 1], bid, ax[2][j]), ax[8]) : st)
-        return xavA64CspRunBlk(v, j + 1, e, xavA64CspStep(st1, v[j], j, cx), cx, ax, bstart, s)
+        let ins = v[j]
+        if (bid >= 0 && ins.0 == "csneg") {
+            let st1 = xavA64CspStep(st, ins, j, cx)
+            let st2 = xavA64CspRenameChain(st1, xavA64CspEdgeRen(ax, ax[2][j - 1], bid, ax[2][j]), ax[8])
+            return xavA64CspRunBlk(v, j + 1, e, st2, cx, ax, bstart, s)
+        } else {
+            let st1 = (bid >= 0 ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, ax[2][j - 1], bid, ax[2][j]), ax[8]) : st)
+            return xavA64CspRunBlk(v, j + 1, e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)
+        }
     }
 }
 

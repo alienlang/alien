@@ -959,9 +959,11 @@
                     (and (fx= lo 16) (has (at st 15) (xav-i1 ins)))))
            "")
           ((xav-a64-dead-spill-p ins st) "")
-          ;; h.catch.enter writes the {previous catch top, x29} head of a record as one pair.
-          ((and (eq op 'stp-off) is-crec (fx= lo 0) (fx= (xav-i2 ins) 29)
-                (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
+          ;; h.catch.enter writes {prev, x29} at field 0 or {sp, handler} at field 16 of a record as one pair.
+          ((and (eq op 'stp-off) is-crec
+                (or (and (fx= lo 0) (fx= (xav-i2 ins) 29) (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
+                    (and (fx= lo 16) (has (at st 15) (xav-i1 ins))
+                         (has (at st 13) (xav-i2 ins)) (fx= (get (at st 13) (xav-i2 ins)) (xav-a64-code-lbl-mark)))))
            "")
           (t (cat fn-name "@" (str idx) ": forbidden store escaping TC/frame/stack pointer to memory")))))))
 
@@ -993,7 +995,8 @@
   (cond
     ((eq (car ins) 'str-x) (xav-a64-crec-field-ok-p (xav-i1 ins) f st))
     ((eq (car ins) 'stp-off)
-     (and (fx= f 0) (xav-a64-crec-field-ok-p (xav-i1 ins) 0 st) (xav-a64-crec-field-ok-p (xav-i2 ins) 8 st)))
+     (or (and (fx= f 0) (xav-a64-crec-field-ok-p (xav-i1 ins) 0 st) (xav-a64-crec-field-ok-p (xav-i2 ins) 8 st))
+         (and (fx= f 16) (xav-a64-crec-field-ok-p (xav-i1 ins) 16 st) (xav-a64-crec-field-ok-p (xav-i2 ins) 24 st))))
     (t nil)))
 
 ;; True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
@@ -2386,18 +2389,32 @@
                      (equal (at imap (fx+ k 4)) (list 'str-x tt r 24))
                      (equal (at imap (fx+ k 5)) (list 'str-x r 28 208))))))))
 
-;; Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+;; True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+;; `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+(def- xav-a64-catch-enter-5-at-p ((imap vec) (s i64) (lim i64) (k i64)) -> bool
+  (and (fx>= k s) (fx< (fx+ k 4) lim)
+       (let ((i0 (at imap k)) (i1 (at imap (fx+ k 1))) (i2 (at imap (fx+ k 2))))
+         (and (eq (car i0) 'stp-off) (fx= (xav-i2 i0) 29) (fx= (xav-i4 i0) 0) (fx< (xav-i3 i0) 31)
+              (eq (car i1) 'mov-rr) (fx= (xav-i2 i1) 31) (fx< (xav-i1 i1) 31) (not (fx= (xav-i1 i1) (xav-i3 i0)))
+              (eq (car i2) 'adr-lbl) (fx< (xav-i1 i2) 31) (not (fx= (xav-i1 i2) (xav-i3 i0)))
+              (not (fx= (xav-i1 i2) (xav-i1 i1))) (xav-a64-local-lbl-p (nth 2 i2))
+              (let ((r (xav-i3 i0)) (t1 (xav-i1 i1)) (t2 (xav-i1 i2)))
+                (and (equal (at imap (fx+ k 3)) (list 'stp-off t1 t2 r 2))
+                     (equal (at imap (fx+ k 4)) (list 'str-x r 28 208))))))))
+
+;; Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 (def- xav-a64-catch-enter-k ((imap vec) (s i64) (lim i64) (i i64)) -> i64
   (let ((op (car (at imap i))))
-    (if (not (or (eq op 'str-x) (eq op 'stp-off)))
-      -1
-      (let ((k (cond
-                 ((xav-a64-catch-enter-at-p imap s lim i) i)
-                 ((xav-a64-catch-enter-at-p imap s lim (fx- i 2)) (fx- i 2))
-                 ((xav-a64-catch-enter-at-p imap s lim (fx- i 4)) (fx- i 4))
-                 ((xav-a64-catch-enter-at-p imap s lim (fx- i 5)) (fx- i 5))
-                 (t -1))))
-        k))))
+    (cond
+      ((not (or (eq op 'str-x) (eq op 'stp-off))) -1)
+      ((xav-a64-catch-enter-at-p imap s lim i) i)
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 2)) (fx- i 2))
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 4)) (fx- i 4))
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 5)) (fx- i 5))
+      ((xav-a64-catch-enter-5-at-p imap s lim i) i)
+      ((xav-a64-catch-enter-5-at-p imap s lim (fx- i 3)) (fx- i 3))
+      ((xav-a64-catch-enter-5-at-p imap s lim (fx- i 4)) (fx- i 4))
+      (t -1))))
 
 ;; True when store `i` is the compiler's catch-record pop `(ldr-x R 28 208) (ldr-x R R 0) (str-x R 28 208)`: it
 ;; reinstalls the link word of the current catch top.
@@ -2444,7 +2461,7 @@
 ;; pushes `(handler-block sp fp)`, the compiler pop idiom pops, any other catch-top store makes an installed stack
 ;; unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 ;; call of rt_unwind_return, which delivers this function's own x0).
-(def- xav-a64-catch-step ((ins list) (st vec) (nst vec) (imap vec) (s i64) (k i64) (i i64) (l2b xai-str-int-map)
+(def- xav-a64-catch-step ((ins list) (st vec) (nst vec) (imap vec) (s i64) (lim i64) (k i64) (i i64) (l2b xai-str-int-map)
                           (fn-name str)) -> (values bool vec str list)
   (let ((op (car ins))
         (h (at st 26)))
@@ -2453,8 +2470,9 @@
        (bind (ok edges err) (xav-a64-unwind-edges st h fn-name i (and (eq op 'bl) (equal (xav-i1 ins) "rt_unwind_return")))
          (values ok nst err edges)))
       ((not (xav-a64-top-store-p ins st)) (values t nst "" nil))
-      ((and (fx>= k 0) (fx= i (fx+ k 5)))
-       (let ((lk (xav-lbl-key (nth 2 (at imap (fx+ k 3)))))
+      ((and (fx>= k 0) (or (and (fx= i (fx+ k 5)) (xav-a64-catch-enter-at-p imap s lim k))
+                           (and (fx= i (fx+ k 4)) (xav-a64-catch-enter-5-at-p imap s lim k))))
+       (let ((lk (xav-lbl-key (nth 2 (at imap (fx- i 2)))))
              (r (xav-i1 ins)))
          (cond
            ((not (has l2b lk))
@@ -2517,7 +2535,7 @@
       (bind (ok nst err) (xav-a64-step-inst ins st fn-entries local-lbls strict-p fn-name i next-brk (fx>= k 0) t2-in-b)
         (if (or (not ok) (not (equal (xav-a64-fuel-tick-err imap s i st fn-name) "")))
           (values nil st (if (not ok) err (xav-a64-fuel-tick-err imap s i st fn-name)) acc nil)
-          (bind (okc nst2 errc edges) (xav-a64-catch-step ins st nst imap s k i l2b fn-name)
+          (bind (okc nst2 errc edges) (xav-a64-catch-step ins st nst imap s lim k i l2b fn-name)
             (let ((acc1 (if (null edges) acc (append edges acc))))
               (cond
                 ((not okc) (values nil st errc acc nil))

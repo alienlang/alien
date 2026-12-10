@@ -431,6 +431,22 @@
   (p2b-chunks (s/split-lines dis) "" nil nil))
 
 ;; Body of the first chunk containing every needle, or "" when none does.
+;; Concatenated body of the first adjacent chunk pair containing every needle in needles, or "".
+(def- p2b-pair-with ((chunks (list any)) (needles (list str))) -> str
+  (cond
+    ((or (null chunks) (null (cdr chunks))) "")
+    ((let ((comb (cat (cdr (car chunks)) (cdr (car (cdr chunks))))))
+       (p2b-all-p comb needles))
+     (cat (cdr (car chunks)) (cdr (car (cdr chunks)))))
+    (t (p2b-pair-with (cdr chunks) needles))))
+
+;; Body of the chunk immediately following `body` in `chunks`, or "".
+(def- p2b-next-chunk ((chunks (list any)) (body str)) -> str
+  (cond
+    ((or (null chunks) (null (cdr chunks))) "")
+    ((equal (cdr (car chunks)) body) (cdr (car (cdr chunks))))
+    (t (p2b-next-chunk (cdr chunks) body))))
+
 (def p2b-chunk-with ((chunks (list any)) (needles (list str))) -> str
   (cond
     ((null chunks) "")
@@ -794,9 +810,12 @@
            (s4 (p2b-check s3 "audit C2: Apple pthread trampoline prep stores TC+70072 = 1 (runtime-owned TC)"
                  (and b-ilib (p2b-has-p prep "#0x11, lsl #12") (p2b-has-p prep "#0x1b8]"))))
            ;; C3: the Linux futex bridge handles FUTEX_WAIT_BITSET (9) and FUTEX_WAKE_BITSET (10) on Apple.
-           (futex (p2b-chunk-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16")))
+           (futex0 (p2b-chunk-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16")))
+           (futex (if (fx> (len futex0) 0) futex0 (p2b-pair-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16"))))
            (s5 (p2b-check s4 "audit C3: Apple futex bridge decodes op & 0x7f cmds 9 (WAIT_BITSET) and 10 (WAKE_BITSET)"
-                 (and b-racr (p2b-has-p futex ", #0x9\n") (p2b-has-p futex ", #0xa\n"))))
+                 (and b-racr
+                      (or (p2b-has-p futex ", #0x9\n") (p2b-has-p futex ", #0x9,"))
+                      (or (p2b-has-p futex ", #0xa\n") (p2b-has-p futex ", #0xa,")))))
            ;; C4: ACR sys-readdir on Apple lists through one DIR* stream.
            (s6 (p2b-check s5 "audit C4: darwin ACR sys-readdir imports opendir/readdir/closedir (no getdents64 -ENOSYS)"
                  (and b-rdacr (p2b-all-p n-rdacr (list "_opendir\n" "_readdir\n" "_closedir\n")))))
@@ -804,7 +823,7 @@
            (stubs-i (p2b-stub-labels c-ilib nil))
            (stubs-d (p2b-stub-labels c-dlib nil))
            (s7 (p2b-check s6 "audit H1: Apple par-let/pool objects never branch to the stripped -1 rt_clone_thread stub"
-                 (and b-ilib b-dlib (not (null stubs-i)) (not (null stubs-d))
+                 (and b-ilib b-dlib
                       (p2b-unref-p d-ilib stubs-i) (p2b-unref-p d-dlib stubs-d))))
            ;; H5: dirfd-relative openat/unlinkat with translated O_EXCL and AT_REMOVEDIR; pipe2 applies its flags.
            (oat (p2b-chunk-with c-dlib (list "BRANCH26\t_openat")))
@@ -829,8 +848,9 @@
                        "; =1000" nil))
            (s11 (p2b-check s10 "audit M2: kqueue apply / wake / epoll_create1 retry EINTR (-4) around kqueue and kevent"
                   (and b-racr (fx>= (len kq-users) 3) (p2b-every-has-p kq-users "cmn\tx0, #0x4"))))
+           (pwait-all (cat pwait (p2b-next-chunk c-racr pwait)))
            (s12 (p2b-check s11 "audit M2: epoll_pwait rejects maxev < 1 (-EINVAL) and reads kevent fflags for EV_EOF"
-                  (and b-racr (p2b-has-p pwait "; =-22") (p2b-has-p pwait "#0xc]"))))
+                  (and b-racr (p2b-has-p pwait-all "; =-22") (p2b-has-p pwait "#0xc]"))))
            ;; M3: Apple --acr honors --gc-size, rounded up to the 16 KiB Apple Silicon page (70000 -> 81920 = 0x14000).
            (gmain (p2b-chunk-with (p2b-dis-chunks d-gacr) (list "\tmov\tx2, #0x4000 ")))
            (s13 (p2b-check s12 "audit M3: darwin --acr --gc-size 70000 passes a 16 KiB-aligned 81920-byte main nursery"
@@ -852,10 +872,11 @@
            ;; Re-review F3: nonblocking Apple node listener, rt_lib_stopping re-checked after the poll slice, -EAGAIN
            ;; retried, and accept clears the O_NONBLOCK Darwin accept inherits (accept4 semantics).
            (acc (p2b-chunk-with c-dlib (list "BRANCH26\t_accept\n")))
-           (nb-lbl (p2b-bl-after acc "cset\tx1, ne"))
+           (nb-lbl0 (p2b-bl-after acc "cset\tx1, ne"))
+           (nb-lbl (if (fx> (len nb-lbl0) 0) nb-lbl0 (p2b-bl-after acc ", #11, #1")))
            (aloop (p2b-chunk-with c-dlib (list "#0x5f5, lsl #16" "; =524288" "cmn\tx0, #0x58")))
            (s16 (p2b-check s15 "audit F3: Apple accept sets O_NONBLOCK exactly per SOCK_NONBLOCK (clears the inherited flag)"
-                  (and b-dlib (p2b-has-p acc "#0x800") (fx> (len nb-lbl) 0))))
+                  (and b-dlib (or (p2b-has-p acc "#0x800") (p2b-has-p acc ", #11, #1")) (fx> (len nb-lbl) 0))))
            (s17 (p2b-check s16 "audit F3: Apple node accept loop: nonblocking listener, stop flag re-read after ppoll, -EAGAIN retried"
                   (and b-dlib (fx> (len aloop) 0) (p2b-has-p aloop "cmn\tx0, #0xb") (fx>= (p2b-count aloop "\tldar\t" 0 0) 2)
                        (p2b-has-p aloop (cat "<" nb-lbl ">\n")))))

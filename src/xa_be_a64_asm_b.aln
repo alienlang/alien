@@ -918,8 +918,14 @@
         (t (xa-be-a64-peep-trap-rw r1 dup-m (cons ins acc)))))))
 
 ;; Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+(def- xa-be-a64-peep-has-catch-top-p (xs)
+  (cond
+    ((null xs) nil)
+    ((and (eq (car (car xs)) 'str-x) (equal (nth 2 (car xs)) 28) (equal (nth 3 (car xs)) 208)) t)
+    (t (xa-be-a64-peep-has-catch-top-p (cdr xs)))))
+
 (def xa-be-a64-peep-dedup-traps (xs)
-  (if (fx< (xa-be-a64-ir-count-op-loop xs 'brk 0) 2)
+  (if (or (fx< (xa-be-a64-ir-count-op-loop xs 'brk 0) 2) (xa-be-a64-peep-has-catch-top-p xs))
     xs
     (let* ((nonbr-m (xa-be-a64-peep-trap-nonbr-refs xs (map)))
            (dup-m (xa-be-a64-peep-trap-scan xs nil nonbr-m (map) (map))))

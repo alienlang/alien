@@ -4879,12 +4879,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   );
   const auto r1_mvc_idx = xa_be_a64_ir_index_exact(
     ir_r1_cr,
-    al_list(al_sym("stp-off"), int64_t{17}, int64_t{16}, int64_t{28}, int64_t{26}),
+    al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{216}),
     int64_t{0}
   );
   const auto r1_mvm_idx = xa_be_a64_ir_index_exact(
     ir_r1_cr,
-    al_list(al_sym("str-x"), int64_t{29}, int64_t{28}, int64_t{224}),
+    al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{224}),
     int64_t{0}
   );
   const auto wb_only_pr = xa_air_parse_str("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))");

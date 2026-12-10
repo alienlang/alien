@@ -2458,7 +2458,22 @@ template <typename V = AlVal>
           const auto rhi = al_if(al_truthy(fwd), [&]() { return rt1; }, [&]() { return rt0; });
           const auto ok_align = (al_mod(lo, sz) == int64_t{0});
           const auto q = al_if(al_truthy(ok_align), [&]() { return al_div(lo, sz); }, [&]() { return int64_t{999}; });
-          const auto ok_range = al_and(ok_align, [&]() -> AlVal { return ((q >= int64_t{-64}) && (q <= int64_t{63})); });
+          const auto ok_range = al_and(
+            ok_align,
+            [&]() -> AlVal {
+              return al_and(
+                (q >= int64_t{-64}),
+                [&]() -> AlVal {
+                  return al_and(
+                    (q <= int64_t{63}),
+                    [&]() -> AlVal {
+                      return al_or(ld0, [&]() -> AlVal { return ((!(rn0 == int64_t{28})) || (lo >= int64_t{232})); });
+                    }
+                  );
+                }
+              );
+            }
+          );
           const auto ok_regs = [&]() -> AlVal {
             if (al_truthy(ld0)) {
               return ((!(rt0 == rt1)) &&
@@ -3352,8 +3367,29 @@ template <typename V = AlVal>
     return al_reverse(acc);
   } else {
     const auto ins = al_head(xs);
+    const auto op = al_head(ins);
     const auto r1 = al_tail(xs);
-    if (al_eq(al_head(ins), al_sym("stp-off")) &&
+    if (((!al_is_null(acc)) && al_eq(op, al_sym("lbl"))) ||
+      al_eq(op, al_sym("b")) ||
+      al_eq(op, al_sym("b-far")) ||
+      al_eq(op, al_sym("bcond")) ||
+      al_eq(op, al_sym("bcond-far")) ||
+      al_eq(op, al_sym("cbz")) ||
+      al_eq(op, al_sym("cbnz")) ||
+      al_eq(op, al_sym("cbz-far")) ||
+      al_eq(op, al_sym("cbnz-far")) ||
+      al_eq(op, al_sym("tbz")) ||
+      al_eq(op, al_sym("tbnz")) ||
+      al_eq(op, al_sym("tbz-far")) ||
+      al_eq(op, al_sym("tbnz-far")) ||
+      al_eq(op, al_sym("bl")) ||
+      al_eq(op, al_sym("blr")) ||
+      al_eq(op, al_sym("br")) ||
+      al_eq(op, al_sym("ret")) ||
+      al_eq(op, al_sym("brk")) ||
+      al_eq(op, al_sym("svc"))) {
+      return xa_rev_prepend(acc, xs);
+    } else if (al_eq(op, al_sym("stp-off")) &&
       (al_nth(int64_t{3}, ins) == int64_t{29}) &&
       ((al_nth(int64_t{1}, ins) == int64_t{16}) || (al_nth(int64_t{2}, ins) == int64_t{16}))) {
       const auto rt1 = al_nth(int64_t{1}, ins);

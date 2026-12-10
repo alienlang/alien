@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1755,8 +1755,21 @@ func xaBeA64PeepTrapRw(xs any, dupM any, acc any) any {
 }
 
 // Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+// local
+func xaBeA64PeepHasCatchTopP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alEq(alHead(alHead(xs)), alSym("str-x")) &&
+		alEqual(nth(2, alHead(xs)), 28) &&
+		alEqual(nth(3, alHead(xs)), 208)) {
+		return true
+	} else {
+		return xaBeA64PeepHasCatchTopP(alTail(xs))
+	}
+}
+
 func xaBeA64PeepDedupTraps(xs any) any {
-	if (xaBeA64IrCountOpLoop(xs, alSym("brk"), 0) < 2) {
+	if ((xaBeA64IrCountOpLoop(xs, alSym("brk"), 0) < 2) || alTruthy(xaBeA64PeepHasCatchTopP(xs))) {
 		return xs
 	} else {
 		nonbrM := xaBeA64PeepTrapNonbrRefs(xs, map[any]any{})

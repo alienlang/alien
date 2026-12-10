@@ -2406,7 +2406,9 @@ fn xav_a64_csp_rename(st: Vec<Val>, pairs: Vec<Val>, gcs: HashMap<Val, Val>) -> 
                     map_put(m, head(pr), tn(pr))
                 } else if (pairp(fr) && al_eq(head(fr), sym("c")) && al_truthy(&(xav_a64_csp_gc_safe_p(x, tail(fr))))) {
                     map_put(m, head(pr), tn(pr))
-                } else if (pairp(fr) && al_eq(head(fr), sym("sel")) && al_truthy(&(xav_a64_csp_sel_match_p(x, tail(fr))))) {
+                } else if (pairp(fr) &&
+                    al_eq(head(fr), sym("sel")) &&
+                    al_truthy(&(xav_a64_csp_sel_match_p(x, tail(fr), gcs)))) {
                     map_put(m, head(pr), tn(pr))
                 } else {
                     m
@@ -2917,6 +2919,17 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             xav_a64_csp_gtok(st, xav_i3(ins), None),
             al_at(cx, 6)
         ))
+    } else if __xar_case_k == sym("csneg") {
+        let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
+        let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
+        if ((!al_truthy(&(xav_a64_csp_frame_tok_p(b)))) &&
+            (!al_truthy(&(xav_a64_csp_tc_tok_p(b)))) &&
+            (!(al_truthy(&(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))))) &&
+            al_truthy(&(xav_a64_csp_tag0_p(b, al_at(cx, 6))))) {
+            xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(a, sym("tag0"), al_at(cx, 6)))
+        } else {
+            xav_a64_csp_step_mem(st, ins, j, cx)
+        }
     } else if __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("and-r-lsl") {
         let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
         let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
@@ -3766,12 +3779,19 @@ fn xav_a64_csp_run_blk(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>, 
         st
     } else {
         let bid = (if (j > s) { al_map_get_or(bstart, j, -1) } else { -1 });
-        let st1 = if (bid >= 0) {
-            xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
+        let ins = al_at(v, j);
+        if ((bid >= 0) && al_eq(head(ins), sym("csneg"))) {
+            let st1 = xav_a64_csp_step(st, ins, j, cx);
+            let st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8));
+            xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
         } else {
-            st
-        };
-        xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, al_at(v, j), j, cx), cx, ax, bstart, s)
+            let st1 = if (bid >= 0) {
+                xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
+            } else {
+                st
+            };
+            xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)
+        }
     }
 }
 

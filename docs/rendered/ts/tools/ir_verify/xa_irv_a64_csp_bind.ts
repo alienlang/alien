@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -289,7 +289,28 @@ function xavA64CspLblMap(v: readonly unknown[], i: bigint, n: bigint, m: Readonl
  * owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
  * direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
  * or (`falls-p`) falls through into a duplicate of code after its owner.
+ * True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
  */
+// local
+function xavA64CspPureTrapP(v: readonly unknown[], j: bigint, e: bigint): boolean {
+  if ((j >= e)) {
+    return true;
+  } else {
+    const ins = al_at(v, j);
+    if ((al_eq(head(ins), sym("lbl")) ||
+      al_eq(head(ins), sym("ret")) ||
+      al_eq(head(ins), sym("br")) ||
+      al_eq(head(ins), sym("blr")) ||
+      al_truthy(xavA64CspBrP(ins)))) {
+      return null;
+    } else if ((al_eq(head(ins), sym("bl")) && (!al_truthy(xavA64TrapLblP(xavI1(ins)))))) {
+      return null;
+    } else {
+      return xavA64CspPureTrapP(v, al_wrap((j + 1n)), e);
+    }
+  }
+}
+
 // local
 function xavA64CspColdShapeErr(af: readonly unknown[], v: readonly unknown[], s: bigint, e: bigint, hs: bigint, he: bigint, lm: ReadonlyMap<unknown, unknown>, fallsP: boolean, ok: bigint, hm: ReadonlyMap<unknown, unknown>): string | null {
   const l0 = al_at(v, s);
@@ -308,17 +329,20 @@ function xavA64CspColdShapeErr(af: readonly unknown[], v: readonly unknown[], s:
     refs
   ))))) {
     return ("@" + al_str(s) + ": cold range is not entered from its owner's hot range");
-  } else if ((!(al_truthy(xavListFold(
-    ((ok2: boolean, j: any): boolean => {
-      return (
-        al_truthy(ok2)
-          ? ((al_bool((j >= hs)) && al_bool((j < he))) || (al_bool((j >= s)) && al_bool((j < e))))
-          : null
-      );
-    }),
-    true,
-    refs
-  ))))) {
+  } else if (((!(al_eq(head(last), sym("brk")) &&
+      (al_wrap((e - s)) <= 7n) &&
+      al_truthy(xavA64CspPureTrapP(v, al_wrap((s + 1n)), al_wrap((e - 1n)))))) &&
+    (!(al_truthy(xavListFold(
+      ((ok2: boolean, j: any): boolean => {
+        return (
+          al_truthy(ok2)
+            ? ((al_bool((j >= hs)) && al_bool((j < he))) || (al_bool((j >= s)) && al_bool((j < e))))
+            : null
+        );
+      }),
+      true,
+      refs
+    )))))) {
     return ("@" + al_str(s) + ": cold range is entered from outside its owner");
   } else if (al_eq(head(last), sym("brk"))) {
     return null;
@@ -2372,29 +2396,35 @@ function xavA64CspAddSelPairs(al: readonly unknown[]): readonly unknown[] {
  * (`(v . nm)` by token name or `(k . kw)` by exact constant).
  */
 // local
-function xavA64CspSelMatchP(x: unknown, specs: readonly unknown[]): boolean {
+function xavA64CspSelMatchP(x: unknown, specs: readonly unknown[], gcs: ReadonlyMap<unknown, unknown>): boolean {
   return (
     pairp(x)
       ? (
         al_eq(head(x), sym("csel"))
-          ? (al_truthy(xavA64CspSelOpOkP(nth(1n, x), specs)) ? xavA64CspSelOpOkP(nth(2n, x), specs) : null)
+          ? (
+            al_truthy(xavA64CspSelOpOkP(nth(1n, x), specs, gcs))
+              ? xavA64CspSelOpOkP(nth(2n, x), specs, gcs)
+              : null
+          )
           : null
       )
       : null
   );
 }
 
-/** True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`. */
+/** True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs). */
 // local
-function xavA64CspSelOpOkP(op: unknown, specs: readonly unknown[]): boolean {
+function xavA64CspSelOpOkP(op: unknown, specs: readonly unknown[], gcs: ReadonlyMap<unknown, unknown>): boolean {
   if ((specs === null)) {
     return null;
-  } else if ((al_eq(head(head(specs)), sym("v")) && al_truthy(xavA64CspTokHasP(op, tail(head(specs)))))) {
+  } else if ((al_eq(head(head(specs)), sym("v")) &&
+    (al_truthy(xavA64CspTokHasP(op, tail(head(specs)))) ||
+      (al_eq(op, sym("tag0")) && al_eq(al_map_get_or(gcs, tail(head(specs)), null), sym("tag0")))))) {
     return true;
   } else if ((al_eq(head(head(specs)), sym("k")) && al_equal(op, head(specs)))) {
     return true;
   } else {
-    return xavA64CspSelOpOkP(op, tail(specs));
+    return xavA64CspSelOpOkP(op, tail(specs), gcs);
   }
 }
 
@@ -2759,7 +2789,7 @@ function xavA64CspDefWrongSelOpP(op: unknown, specs: readonly unknown[], gcs: Re
             : null
         )
     ))
-      ? al_bool((!(al_truthy(xavA64CspSelOpOkP(op, specs)))))
+      ? al_bool((!(al_truthy(xavA64CspSelOpOkP(op, specs, gcs)))))
       : null
   );
 }
@@ -2798,7 +2828,7 @@ function xavA64CspPairsWrongSelP(sl: bigint, tok: unknown, pairs: readonly unkno
       return (
         (!al_truthy(xavA64CspSpecsHasKP(specs)))
           ? (
-            (!(al_truthy(xavA64CspSelMatchP(tok, specs))))
+            (!(al_truthy(xavA64CspSelMatchP(tok, specs, gcs))))
               ? al_or(
                 xavA64CspDefWrongSelOpP(nth(1n, tok), specs, gcs),
                 () => xavA64CspDefWrongSelOpP(nth(2n, tok), specs, gcs)

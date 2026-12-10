@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1582,9 +1582,13 @@ def xav_a64_check_ptr_escape(ins: list[Any], st: list[Any], base: int, lo: int, 
             return ""
         elif (al_eq(op, sym("stp-off")) and
             al_truthy(is_crec) and
-            al_num_eq(lo, 0) and
-            al_num_eq(xav_i2(ins), 29) and
-            (not al_num_eq((al_at(st, 17) & xav_bit(xav_i1(ins))), 0))):
+            ((al_num_eq(lo, 0) and
+                    al_num_eq(xav_i2(ins), 29) and
+                    (not al_num_eq((al_at(st, 17) & xav_bit(xav_i1(ins))), 0))) or
+                (al_num_eq(lo, 16) and
+                    (xav_i1(ins) in al_at(st, 15)) and
+                    (xav_i2(ins) in al_at(st, 13)) and
+                    al_num_eq((al_at(st, 13)).get(xav_i2(ins)), xav_a64_code_lbl_mark())))):
             return ""
         else:
             return (fn_name + "@" + str(idx) + ": forbidden store escaping TC/frame/stack pointer to memory")
@@ -1632,14 +1636,25 @@ def xav_a64_crec_store_ok_p(ins: list[Any], f: int, st: list[Any]) -> bool:
     if al_eq(head(ins), sym("str-x")):
         return xav_a64_crec_field_ok_p(xav_i1(ins), f, st)
     elif al_eq(head(ins), sym("stp-off")):
-        return (
+        return al_or(
             (
-                xav_a64_crec_field_ok_p(xav_i2(ins), 8, st)
-                if al_truthy(xav_a64_crec_field_ok_p(xav_i1(ins), 0, st))
+                (
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 8, st)
+                    if al_truthy(xav_a64_crec_field_ok_p(xav_i1(ins), 0, st))
+                    else None
+                )
+                if al_num_eq(f, 0)
+                else None
+            ),
+            lambda: (
+                (
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 24, st)
+                    if al_truthy(xav_a64_crec_field_ok_p(xav_i1(ins), 16, st))
+                    else None
+                )
+                if al_num_eq(f, 16)
                 else None
             )
-            if al_num_eq(f, 0)
-            else None
         )
     else:
         return None
@@ -3737,15 +3752,103 @@ def xav_a64_catch_enter_at_p(imap: list[Any], s: int, lim: int, k: int) -> bool:
         else None
     )
 
-# Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+# True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+# `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+# local
+def xav_a64_catch_enter_5_at_p(imap: list[Any], s: int, lim: int, k: int) -> bool:
+    return (
+        (
+            (
+                lambda i0, i1, i2:
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            lambda r, t1, t2:
+                                                                                (
+                                                                                    al_equal(al_at(imap, al_wrap((k + 3))), [sym("stp-off"), t1, t2, r, 2]) and
+                                                                                    al_equal(al_at(imap, al_wrap((k + 4))), [sym("str-x"), r, 28, 208])
+                                                                                )
+                                                                        )(xav_i3(i0), xav_i1(i1), xav_i1(i2))
+                                                                        if al_truthy(xav_a64_local_lbl_p(nth(2, i2)))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_num_eq(xav_i1(i2), xav_i1(i1)))
+                                                                    else None
+                                                                )
+                                                                if (not al_num_eq(xav_i1(i2), xav_i3(i0)))
+                                                                else None
+                                                            )
+                                                            if (xav_i1(i2) < 31)
+                                                            else None
+                                                        )
+                                                        if al_eq(head(i2), sym("adr-lbl"))
+                                                        else None
+                                                    )
+                                                    if (not al_num_eq(xav_i1(i1), xav_i3(i0)))
+                                                    else None
+                                                )
+                                                if (xav_i1(i1) < 31)
+                                                else None
+                                            )
+                                            if al_num_eq(xav_i2(i1), 31)
+                                            else None
+                                        )
+                                        if al_eq(head(i1), sym("mov-rr"))
+                                        else None
+                                    )
+                                    if (xav_i3(i0) < 31)
+                                    else None
+                                )
+                                if al_num_eq(xav_i4(i0), 0)
+                                else None
+                            )
+                            if al_num_eq(xav_i2(i0), 29)
+                            else None
+                        )
+                        if al_eq(head(i0), sym("stp-off"))
+                        else None
+                    )
+            )(al_at(imap, k), al_at(imap, al_wrap((k + 1))), al_at(imap, al_wrap((k + 2))))
+            if (al_wrap((k + 4)) < lim)
+            else None
+        )
+        if (k >= s)
+        else None
+    )
+
+# Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 # local
 def xav_a64_catch_enter_k(imap: list[Any], s: int, lim: int, i: int) -> int:
     op = head(al_at(imap, i))
     if (not (al_eq(op, sym("str-x")) or al_eq(op, sym("stp-off")))):
         return -1
+    elif al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, i)):
+        return i
+    elif al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 2)))):
+        return al_wrap((i - 2))
+    elif al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 4)))):
+        return al_wrap((i - 4))
+    elif al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 5)))):
+        return al_wrap((i - 5))
+    elif al_truthy(xav_a64_catch_enter_5_at_p(imap, s, lim, i)):
+        return i
+    elif al_truthy(xav_a64_catch_enter_5_at_p(imap, s, lim, al_wrap((i - 3)))):
+        return al_wrap((i - 3))
+    elif al_truthy(xav_a64_catch_enter_5_at_p(imap, s, lim, al_wrap((i - 4)))):
+        return al_wrap((i - 4))
     else:
-        k = (i if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, i)) else (al_wrap((i - 2)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 2)))) else (al_wrap((i - 4)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 4)))) else (al_wrap((i - 5)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 5)))) else -1))))
-        return k
+        return -1
 
 # True when store `i` is the compiler's catch-record pop `(ldr-x R 28 208) (ldr-x R R 0) (str-x R 28 208)`: it
 # reinstalls the link word of the current catch top.
@@ -3819,7 +3922,7 @@ def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int, trap_p: bool)
 # unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 # call of rt_unwind_return, which delivers this function's own x0).
 # local
-def xav_a64_catch_step(ins: list[Any], st: list[Any], nst: list[Any], imap: list[Any], s: int, k: int, i: int, l2b: XaiStrIntMap, fn_name: str) -> tuple[bool, list[Any], str, list[Any]]:
+def xav_a64_catch_step(ins: list[Any], st: list[Any], nst: list[Any], imap: list[Any], s: int, lim: int, k: int, i: int, l2b: XaiStrIntMap, fn_name: str) -> tuple[bool, list[Any], str, list[Any]]:
     op = head(ins)
     h = al_at(st, 26)
     if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
@@ -3827,8 +3930,10 @@ def xav_a64_catch_step(ins: list[Any], st: list[Any], nst: list[Any], imap: list
         return (ok, nst, err, edges)
     elif (not al_truthy(xav_a64_top_store_p(ins, st))):
         return (True, nst, "", None)
-    elif ((k >= 0) and al_num_eq(i, al_wrap((k + 5)))):
-        lk = xav_lbl_key(nth(2, al_at(imap, al_wrap((k + 3)))))
+    elif ((k >= 0) and
+        ((al_num_eq(i, al_wrap((k + 5))) and al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, k))) or
+            (al_num_eq(i, al_wrap((k + 4))) and al_truthy(xav_a64_catch_enter_5_at_p(imap, s, lim, k))))):
+        lk = xav_lbl_key(nth(2, al_at(imap, al_wrap((i - 2)))))
         r = xav_i1(ins)
         if (not (lk in l2b)):
             return (None, nst, (fn_name + "@" + str(i) + ": catch handler label is not a local block"), None)
@@ -3906,7 +4011,7 @@ def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[An
         if ((not al_truthy(ok)) or (not al_equal(xav_a64_fuel_tick_err(imap, s, i, st, fn_name), ""))):
             return (None, st, (err if (not al_truthy(ok)) else xav_a64_fuel_tick_err(imap, s, i, st, fn_name)), acc, None)
         else:
-            okc, nst2, errc, edges = xav_a64_catch_step(ins, st, nst, imap, s, k, i, l2b, fn_name)
+            okc, nst2, errc, edges = xav_a64_catch_step(ins, st, nst, imap, s, lim, k, i, l2b, fn_name)
             acc1 = (acc if (edges is None) else append(edges, acc))
             if (not al_truthy(okc)):
                 return (None, st, errc, acc, None)

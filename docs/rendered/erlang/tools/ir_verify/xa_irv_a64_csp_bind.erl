@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_origin/3]).
 
@@ -308,6 +308,26 @@ xav_a64_csp_lbl_map(V, I, N, M) ->
 %% owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 %% direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 %% or (`falls-p`) falls through into a duplicate of code after its owner.
+%% True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+% local
+% -spec xav_a64_csp_pure_trap_p(list(), integer(), integer()) -> boolean().
+xav_a64_csp_pure_trap_p(V, J, E) ->
+    case (J >= E) of
+        true -> true;
+        false -> Ins = al_at(V, J),
+        case ((al_car(Ins) =:= lbl) orelse
+            (al_car(Ins) =:= ret) orelse
+            (al_car(Ins) =:= br) orelse
+            (al_car(Ins) =:= blr) orelse
+            al_truthy(xav_a64_csp_br_p(Ins))) of
+            true -> nil;
+            false -> case ((al_car(Ins) =:= bl) andalso (not al_truthy(xav_a64_trap_lbl_p(xav_i1(Ins))))) of
+                true -> nil;
+                false -> xav_a64_csp_pure_trap_p(V, al_wrap((J + 1)), E)
+            end
+        end
+    end.
+
 % local
 % -spec xav_a64_csp_cold_shape_err(list(), list(), integer(), integer(), integer(), integer(), map(), boolean(), integer(), map()) -> string() | nil.
 xav_a64_csp_cold_shape_err(Af, V, S, E, Hs, He, Lm, FallsP, Ok, Hm) ->
@@ -335,15 +355,18 @@ xav_a64_csp_cold_shape_err(Af, V, S, E, Hs, He, Lm, FallsP, Ok, Hm) ->
             Refs
         ))) of
             true -> ("@" ++ al_str(S) ++ ": cold range is not entered from its owner's hot range");
-            false -> case (not al_truthy(xav_list_fold(
-                fun(Ok2, J_1) -> case al_truthy(Ok2) of
-                        true ->
-                            (((J_1 >= Hs) andalso (J_1 < He)) orelse ((J_1 >= S) andalso (J_1 < E)));
-                        false -> nil
-                    end end,
-                true,
-                Refs
-            ))) of
+            false -> case ((not ((al_car(Last) =:= brk) andalso
+                    (al_wrap((E - S)) =< 7) andalso
+                    al_truthy(xav_a64_csp_pure_trap_p(V, al_wrap((S + 1)), al_wrap((E - 1)))))) andalso
+                (not al_truthy(xav_list_fold(
+                    fun(Ok2, J_1) -> case al_truthy(Ok2) of
+                            true ->
+                                (((J_1 >= Hs) andalso (J_1 < He)) orelse ((J_1 >= S) andalso (J_1 < E)));
+                            false -> nil
+                        end end,
+                    true,
+                    Refs
+                )))) of
                 true -> ("@" ++ al_str(S) ++ ": cold range is entered from outside its owner");
                 false -> case (al_car(Last) =:= brk) of
                     true -> nil;
@@ -2468,15 +2491,15 @@ xav_a64_csp_add_sel_pairs(Al) ->
 %% True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 %% (`(v . nm)` by token name or `(k . kw)` by exact constant).
 % local
-% -spec xav_a64_csp_sel_match_p(any(), list()) -> boolean().
-xav_a64_csp_sel_match_p(X, Specs) ->
+% -spec xav_a64_csp_sel_match_p(any(), list(), map()) -> boolean().
+xav_a64_csp_sel_match_p(X, Specs, Gcs) ->
     case (is_list(X) andalso X =/= []) of
         true ->
             case (al_car(X) =:= csel) of
                 true ->
-                    case al_truthy(xav_a64_csp_sel_op_ok_p(al_nth(1, X), Specs)) of
+                    case al_truthy(xav_a64_csp_sel_op_ok_p(al_nth(1, X), Specs, Gcs)) of
                         true ->
-                            xav_a64_csp_sel_op_ok_p(al_nth(2, X), Specs);
+                            xav_a64_csp_sel_op_ok_p(al_nth(2, X), Specs, Gcs);
                         false -> nil
                     end;
                 false -> nil
@@ -2484,18 +2507,19 @@ xav_a64_csp_sel_match_p(X, Specs) ->
         false -> nil
     end.
 
-%% True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
+%% True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
 % local
-% -spec xav_a64_csp_sel_op_ok_p(any(), list()) -> boolean().
-xav_a64_csp_sel_op_ok_p(Op, Specs) ->
+% -spec xav_a64_csp_sel_op_ok_p(any(), list(), map()) -> boolean().
+xav_a64_csp_sel_op_ok_p(Op, Specs, Gcs) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> nil;
         false -> case ((al_car(al_car(Specs)) =:= v) andalso
-            al_truthy(xav_a64_csp_tok_has_p(Op, al_cdr(al_car(Specs))))) of
+            (al_truthy(xav_a64_csp_tok_has_p(Op, al_cdr(al_car(Specs)))) orelse
+                ((Op =:= tag0) andalso (al_map_get_or(Gcs, al_cdr(al_car(Specs)), nil) =:= tag0)))) of
             true -> true;
             false -> case ((al_car(al_car(Specs)) =:= k) andalso (Op =:= al_car(Specs))) of
                 true -> true;
-                false -> xav_a64_csp_sel_op_ok_p(Op, al_cdr(Specs))
+                false -> xav_a64_csp_sel_op_ok_p(Op, al_cdr(Specs), Gcs)
             end
         end
     end.
@@ -2894,7 +2918,7 @@ xav_a64_csp_def_wrong_sel_op_p(Op, Specs, Gcs) ->
             al_truthy(xav_a64_csp_gc_safe_p(Op, Gcs)) andalso
             (not al_truthy(xav_a64_csp_tag0_p(Op, Gcs))))) of
         true ->
-            (not al_truthy(xav_a64_csp_sel_op_ok_p(Op, Specs)));
+            (not al_truthy(xav_a64_csp_sel_op_ok_p(Op, Specs, Gcs)));
         false -> nil
     end.
 
@@ -2928,7 +2952,7 @@ xav_a64_csp_pairs_wrong_sel_p(Sl, Tok, Pairs, Gcs) ->
                 Specs = al_cdr(al_car(al_cdr(al_car(Pairs)))),
                 case (not al_truthy(xav_a64_csp_specs_has_k_p(Specs))) of
                     true ->
-                        case (not al_truthy(xav_a64_csp_sel_match_p(Tok, Specs))) of
+                        case (not al_truthy(xav_a64_csp_sel_match_p(Tok, Specs, Gcs))) of
                             true ->
                                 case xav_a64_csp_def_wrong_sel_op_p(al_nth(1, Tok), Specs, Gcs) of
                                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

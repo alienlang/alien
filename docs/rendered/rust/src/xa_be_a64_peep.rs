@@ -1207,9 +1207,9 @@ pub fn xa_be_a64_peep_fold_csel_op(ins: Val, ins1: Val) -> Val {
             let a = nth(2, ins1);
             let b = nth(3, ins1);
             let cc = nth(4, ins1);
-            if ((a == d) && (!(b == d)) && (b < 31) && ((!(al_eq(cop, sym("csneg")))) || (b == s))) {
+            if ((a == d) && (!(b == d)) && (b < 31)) {
                 vec![cop, dst, b, s, xa_be_a64_invert_cc(cc)]
-            } else if ((b == d) && (!(a == d)) && (a < 31) && ((!(al_eq(cop, sym("csneg")))) || (a == s))) {
+            } else if ((b == d) && (!(a == d)) && (a < 31)) {
                 vec![cop, dst, a, s, cc]
             } else {
                 None

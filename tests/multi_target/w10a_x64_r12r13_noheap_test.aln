@@ -194,7 +194,7 @@
                   (cat "  (let* ((f (car (list two-arg)))\n"
                     (cat "         (e-ok (xa-try (lambda () (funcall f 1))))\n"
                       (cat "         (e-vsz (xa-try (lambda () (i64-vec-make 33554433 0))))\n"
-                        (cat "         (_k1 (if (= 1 2) (/ 1 0) 0))\n"
+                        (cat "         (_k1 (if (= (car (list 1)) 2) (/ 1 0) 0))\n"
                           (cat "         (_k2 (if (= 1 2) (len 42) 0))\n"
                             (cat "         (m1 (run-case 1))\n"
                               (cat "         (c1 (churn 2000 0))\n"

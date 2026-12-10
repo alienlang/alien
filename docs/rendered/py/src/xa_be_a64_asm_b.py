@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1345,8 +1345,20 @@ def xa_be_a64_peep_trap_rw(xs, dup_m, acc):
             return xa_be_a64_peep_trap_rw(r1, dup_m, cons(ins, acc))
 
 # Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+# local
+def xa_be_a64_peep_has_catch_top_p(xs):
+    if (xs is None):
+        return None
+    elif (al_eq(head(head(xs)), sym("str-x")) and
+        al_equal(nth(2, head(xs)), 28) and
+        al_equal(nth(3, head(xs)), 208)):
+        return True
+    else:
+        return xa_be_a64_peep_has_catch_top_p(tail(xs))
+
 def xa_be_a64_peep_dedup_traps(xs):
-    if (xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2):
+    if ((xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2) or
+        al_truthy(xa_be_a64_peep_has_catch_top_p(xs))):
         return xs
     else:
         nonbr_m = xa_be_a64_peep_trap_nonbr_refs(xs, {})
