@@ -103207,6 +103207,7 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
     st->cu.flash.mod = mod;
     { char ec[32]={0}, eb[256]={0}; rt_splitk_prepare(st, ec, eb, sizeof(eb)); }
     rt_flash_sm90a_prepare(st);
+    (void)rt_flash_b128_ensure_bf16(st);
     return true;
 
 load_failed:
@@ -103975,12 +103976,14 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
     int groups = shape.hq / shape.hkv;
 
     /* Tensor-Core mma.m16n8k16 GQA-8 Split-K decode: Hopper+ (sm_90+, or cached ALIEN_ML_FORCE_GQA8_TC=1),
-     * non-causal, bf16, D=128, groups=8, B*Hkv >= 16. */
+     * non-causal, bf16, D=128, groups=8, B*Hkv >= 16 (yields when cached ALIEN_ML_FA_GQA_DECODE=1 forces single-pass). */
     if (st->cu.splitk.force_gqa8_tc == 0) {
         const char *fg = getenv("ALIEN_ML_FORCE_GQA8_TC");
-        st->cu.splitk.force_gqa8_tc = (fg && strcmp(fg, "1") == 0) ? 2 : 1;
+        const char *sp = getenv("ALIEN_ML_FA_GQA_DECODE");
+        st->cu.splitk.force_gqa8_tc = (int8_t)(1 | ((fg && strcmp(fg, "1") == 0) ? 2 : 0) | ((sp && strcmp(sp, "1") == 0) ? 4 : 0));
     }
-    bool gqa8_arch_ok = (strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) || (st->cu.splitk.force_gqa8_tc == 2);
+    bool gqa8_arch_ok = !(st->cu.splitk.force_gqa8_tc & 4) &&
+                        ((strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) || (st->cu.splitk.force_gqa8_tc & 2));
     if (decode && t && gqa8_arch_ok && shape.d == 128 && groups == 8 && !shape.bshd && !shape.causal &&
         shape.b * shape.hkv >= 16 && shape.sk >= 64 &&
         ((((uint64_t)s[RT_FLASH_Q]->dev_ptr | (uint64_t)s[RT_FLASH_K]->dev_ptr |
@@ -104099,6 +104102,27 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
         }
     }
 
+    /* Wave 18: Single-pass GQA-8/16 BF16 FlashDecode on Blackwell (cc >= 10, zero scratch, 8x/16x less KV IO). */
+    if (decode && t && shape.d == 128 && shape.sk >= 64 && !shape.bshd && !shape.causal &&
+        (groups == 8 || groups == 16)) {
+        int gqa_rc = rt_flash_b128_try_gqa_decode(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr,
+                                                  s[RT_FLASH_V]->dev_ptr, s[RT_FLASH_O]->dev_ptr,
+                                                  s[RT_FLASH_LSE]->dev_ptr,
+                                                  shape.b, shape.hq, shape.hkv, shape.sk, shape.d,
+                                                  shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
+        if (gqa_rc != 0) return gqa_rc > 0;
+    }
+
+    /* High-occupancy Br=128 Bc=64 8-warp pipelined BF16 FlashAttention-2 for D=128, Sq>=128 (Blackwell cc>=10). */
+    if (!decode && t && shape.d == 128 && shape.sq >= 128 && !s[RT_FLASH_NORM]) {
+        int b128_rc = rt_flash_b128_try_bf16_fwd(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr,
+                                                 s[RT_FLASH_V]->dev_ptr, s[RT_FLASH_O]->dev_ptr,
+                                                 s[RT_FLASH_LSE]->dev_ptr, (CUdeviceptr)0,
+                                                 shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
+                                                 shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
+        if (b128_rc != 0) return b128_rc > 0;
+    }
+
     /* Both forward kernels cover 64 query rows per CTA; the FP32 one runs
      * forward_f32_threads<D>() threads. */
     unsigned int gx = decode ? 1 : ((unsigned int)shape.sq + 63) / 64;
@@ -104202,6 +104226,14 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
             st->cuda_launches++;
             return true;
         }
+    }
+    if (shape.d == 128 && shape.sq >= 128) {
+        int b128_rc = rt_flash_b128_try_bf16_fwd(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr,
+                                                 s[RT_FLASH_V]->dev_ptr, s[RT_FLASH_O]->dev_ptr,
+                                                 s[RT_FLASH_LSE]->dev_ptr, s[RT_FLASH_NORM]->dev_ptr,
+                                                 shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
+                                                 shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
+        if (b128_rc != 0) return b128_rc > 0;
     }
     int fid = shape.bshd ? (shape.d == 128 ? RT_FLASH_TRAIN_FWDB128 : RT_FLASH_TRAIN_FWDB64)
                          : (shape.d == 128 ? RT_FLASH_TRAIN_FWD128 : RT_FLASH_TRAIN_FWD64);
