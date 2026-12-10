@@ -1,12 +1,13 @@
 # Alien Real-Time Audio DSP (`audio_rt`) Guide
 
-`audio_rt` is Alien's zero-allocation, zero-GC, formally certified real-time audio DSP compiler and runtime library. Audio graphs compile from pure Alien (`lib/audio_rt/`) into deterministic, bounded-work ADSP IR and emit freestanding native artifacts directly across four backends with zero runtime dependencies:
+`audio_rt` is Alien's zero-allocation, zero-GC, formally certified real-time audio DSP compiler and runtime library. Audio graphs compile from pure Alien (`lib/audio_rt/`) into deterministic, bounded-work ADSP IR and emit freestanding native artifacts directly across five backends with zero runtime dependencies:
 
 <p align="center">
   <img src="assets/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
   <em><a href="../examples/audio_rt/studio/">AudioWorklet DSP Studio</a> showcase (real-time synth, effects, voice chain, and spectrum telemetry; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
 </p>
 
+- **Direct x86-64 AVX2/FMA (`audio_rt.emit_x64`)**: freestanding x86-64 ELF64 relocatable objects (`audio_rt.x64_obj_elf`) with linear-scan register allocation (`audio_rt.x64_regalloc`), canonical `MXCSR = 0x1F80`, and fail-closed decoded §§6.5-6.6 verification (`audio_rt.x64_audit`).
 - **Direct AArch64 NEON (`audio_rt.emit_a64`)**: freestanding `arm64` Mach-O (macOS 14+, iOS 17+, iOS Simulator 17+) and ELF64 (Android API 29+) relocatable objects with structured linear-scan register allocation (`audio_rt.a64_regalloc`), pure-NEON denormal/NaN guarding, and fail-closed decoded section 6.5/6.6 verification (`audio_rt.a64_audit`).
 - **Direct `wasm32` SIMD128 (`audio_rt.emit_wasm`)**: zero-import WebAssembly SIMD128 modules in both `shared` (`SharedArrayBuffer` atomics) and `unshared` (MessagePort single-grant) AudioWorklet variants with fail-closed decoded verification (`audio_rt.wasm_audit`).
 - **Freestanding C11 (`audio_rt.emit_c11`)**: portable `-ffreestanding -fno-builtin` C11 fallback with `vector_size(16)` SIMD and zero libc calls (`nm -u` = 0 undefined symbols).
@@ -29,11 +30,12 @@
   - `W4`: 1.0 s stereo uniformly partitioned convolution reverb (`48 kHz`, `375 x 128`-frame partitions, `latency_frames = 128`, 2-in-1 stereo 256-pt FFT/IFFT, transposed `[j][slot]` FDL with 4 live `TF32x4` register accumulators, `< 2e-5` error vs `lib/dsp_spectral.aln`), available both with static baked IR (`w4-conv-reverb`) and runtime `KTable` IR upload (`w4-conv-reverb-dynamic`, `14.4 KB` `.wasm`, `26.5 KB` arm64 Mach-O).
   - Streaming log-mel filterbank (`512`-pt FFT, arbitrary `hop >= n_mels` including 10 ms `hop = 160` @ 16 kHz, `< 1e-6` active-band parity vs `lib/dsp_spectral.aln`).
   - `W5`: Stereo Freeverb algorithmic reverb (16 damped combs + 8 series allpasses, matching JUCE `Reverb` 48 kHz tuning) and `W10a` music chain (64-voice synth + SVF -> Freeverb -> lookahead limiter).
-- **Voice Processing (`nodes_vad*.aln`, `nodes_ns*.aln`, `nodes_agc.aln`, `nodes_aec.aln`, `kernels_w5.aln`)**:
+- **Voice Processing (`nodes_vad*.aln`, `nodes_rnn_vad*.aln`, `nodes_ns*.aln`, `nodes_agc.aln`, `nodes_aec.aln`, `kernels_w5.aln`)**:
   - `W7` WebRTC VAD port (`lib/audio_rt/nodes_vad.aln`, `nodes_vad_resamp.aln`): 100.00% bit-exact frame-decision agreement across 6,400 frames (all 4 rates `8/16/32/48 kHz` x all 4 modes `0..3`) against upstream `webrtc-audio-processing 1.3`.
   - `W8` WebRTC NoiseSuppressor + 32 kHz 2-band QMF & 48 kHz 3-band polyphase DCT filter bank (`nodes_ns*.aln`): `88.10-119.03 dB` difference SNR across all 12 rate/level configs (`16/32/48 kHz` x `6/12/18/21 dB`, threshold `>= 60 dB`).
   - WebRTC AGC2 components (`nodes_agc.aln`): `NoiseLevelEstimator`, `AdaptiveModeLevelEstimator`, `SaturationProtector`, `AdaptiveDigitalGainApplier`, and `Limiter`, achieving `105.10-106.94 dB` difference SNR across `16/32/48 kHz` (threshold `>= 60 dB`).
   - `W9` Full-duplex Dual-Filter (Shadow + Main) PFDAF Acoustic Echo Canceller (`nodes_aec.aln`): 12-partition overlap-save NLMS with zero extra prediction/error FFTs (main in Real, shadow in Imag of the 2-in-1 stereo FFT/IFFT; at most one filter projects per block), rotating causal tail projection, Benesty NCC + dual-filter shadow-to-main transfer for instant echo-path-change recovery without double-talk divergence, capture-validity freeze, and unity-bypass Wiener residual echo suppressor (`50.84 dB` far-end ERLE, `37.38 dB` double-talk SI-SDR, `36.40 dB` 1x / `50.71 dB` partial `rho=0.8` / `16.91 dB` noisy `rho=0.8` / `43.65 dB` `+10 dB` shifted echo-path recovery).
+  - `W7` Neural RNN-VAD (`lib/audio_rt/nodes_rnn_vad.aln`, `nodes_rnn_vad_fft.aln`, `nodes_rnn_vad_weights.aln`): zero-alloc 480-pt mixed-radix FFT, 201-entry `TansigApproximated` LUT, and 4-wide tiled Dense/GRU recurrent voice detector with 0-ULP AArch64/Wasm32 parity.
   - `W10b` Voice Component Chain (`kernels_w5.aln`): 10 ms `VAD + NS + AGC2` at 16, 32, and 48 kHz.
   - Upstream BSD-3-Clause licenses and WebRTC PATENTS grant are retained verbatim in [`lib/audio_rt/THIRD_PARTY_NOTICES.md`](../lib/audio_rt/THIRD_PARTY_NOTICES.md).
 
