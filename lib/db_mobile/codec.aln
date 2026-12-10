@@ -14,7 +14,7 @@
     u60-to-dec add-u60 mul-u60 sort-i64
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
-    admw-encode admw-decode
+    admw-encode admw-encode-validated admw-decode
     admm-encode admm-decode
     adrs-encode adrs-decode)
 
@@ -580,7 +580,20 @@
     (let ((nops (len ops)))
       (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)) (not (valid-ops-p ops)))
         (res/Err (CodecBadArg))
-        (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 128) "ADMW")
+        (let* ((cap (fx+ 16 (fx* nops 96)))
+               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new cap) "ADMW")
+                                                                 (ADMW-VERSION)) nops))
+               ((s1 !strbuf) (push-ops! s0 ops)))
+          (res/Ok (strbuf-to-str s1))))))
+
+  ;; Encode 1..MAX-WRITE-BATCH-ROWS already schema-validated WriteOps into canonical ADMW v1 payload without
+  ;; re-scanning UTF-8 on every text column.
+  (def admw-encode-validated ((ops (list WriteOp))) -> (res/Result str CodecErr)
+    (let ((nops (len ops)))
+      (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)))
+        (res/Err (CodecBadArg))
+        (let* ((cap (fx+ 16 (fx* nops 96)))
+               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new cap) "ADMW")
                                                                  (ADMW-VERSION)) nops))
                ((s1 !strbuf) (push-ops! s0 ops)))
           (res/Ok (strbuf-to-str s1))))))
