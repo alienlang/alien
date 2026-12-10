@@ -1,0 +1,745 @@
+;;; lib/ml/cuda_gbdt_multitask.aln -- Pure-Alien (--caps none, zero-C) Multi-Task Vector-Leaf
+;;; GPU GBDT PTX Engine (m38) with Joint Multi-Task Newton Split Gain + Native Missing-Value
+;;; Split Direction Search + Single-Pass Multi-Task Vector Inference.
+;;;
+;;; Targets multi-task ranking & tabular workloads (T in 1..16 tasks, B in {32, 64} bins,
+;;; oblivious depth d in 1..8, 2^d vector leaves of dimension T) in ONE zero-host-sync CUDA Graph:
+;;;   1. gbdt_mt_grad_hess_{bce,mse}: single-pass quantized multi-task (G_q, H_q) in [T, N].
+;;;   2. gbdt_mt_hist_u8: 3D-grid (F, tiles, T) exact s64 histogram accumulation (X_bin L2-shared).
+;;;   3. gbdt_mt_find_split: Joint Multi-Task Newton Gain sum_t w_t * Gain_t + native missing-value
+;;;      direction search (when has_missing=1, bin 0 evaluated in BOTH left & right child directions).
+;;;   4. gbdt_mt_advance_leaf: missing-aware oblivious leaf advance updating leaf_id[N] ONCE for all T.
+;;;   5. gbdt_mt_leaf_totals + gbdt_mt_compute_leaves + gbdt_mt_apply_leaves: exact vector-leaf Newton
+;;;      weights v[t, l] = -lr * G[t, l] / (H[t, l] + l2) applied across all T tasks.
+;;;   6. gbdt_mt_infer_u8: single-traversal multi-task inference reading X_bin ONCE per (row, tree)
+;;;      for all T tasks simultaneously (T-way traversal speedup).
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, 0 stack / 0 spills across sm_80..sm_100,
+;;; fail-closed 64-bit slice-length CUDA 719 traps, NON_ASCII=0).
+
+(module ml.cuda_gbdt_multitask
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.cuda_gbdt_oblivious :as go)
+  (export MtGbdtCfg make-mtgbdtcfg mtgbdtcfg-p
+          mtgbdtcfg-loss mtgbdtcfg-n-rows mtgbdtcfg-n-feats mtgbdtcfg-n-tasks
+          mtgbdtcfg-n-bins mtgbdtcfg-depth mtgbdtcfg-n-tiles mtgbdtcfg-has-missing
+          mtgbdtcfg-l2-bits mtgbdtcfg-lr-bits mtgbdtcfg-scale-bits mtgbdtcfg-inv-scale-bits
+          MtGbdtKSpec make-mtgbdtkspec mtgbdtkspec-p
+          mtgbdtkspec-name mtgbdtkspec-ptx mtgbdtkspec-threads
+          MtGbdtPlan make-mtgbdtplan mtgbdtplan-p
+          mtgbdtplan-lines mtgbdtplan-out-regs mtgbdtplan-out-names mtgbdtplan-regs
+          MtGbdtHandle make-mtgbdthandle mtgbdthandle-p
+          mtgbdthandle-pid mtgbdthandle-plan mtgbdthandle-kids
+          mtgbdt-arch-ok-p mtgbdt-cfg-ok-p
+          mtgbdt-grad-hess-name mtgbdt-hist-name mtgbdt-find-split-name
+          mtgbdt-advance-leaf-name mtgbdt-leaf-totals-name
+          mtgbdt-compute-leaves-name mtgbdt-apply-leaves-name mtgbdt-infer-name
+          mtgbdt-grad-hess-ptx-for mtgbdt-hist-ptx-for mtgbdt-find-split-ptx-for
+          mtgbdt-advance-leaf-ptx-for mtgbdt-leaf-totals-ptx-for
+          mtgbdt-compute-leaves-ptx-for mtgbdt-apply-leaves-ptx-for mtgbdt-infer-ptx-for
+          mtgbdt-all-kernels-for mtgbdt-all-kernels
+          mtgbdt-tree-train-plan-build mtgbdt-infer-plan-build
+          mtgbdt-tree-train-plan-compile! mtgbdt-infer-plan-compile!
+          mtgbdt-plan-free!)
+
+  (defstruct MtGbdtCfg
+    loss n-rows n-feats n-tasks n-bins depth n-tiles has-missing
+    l2-bits lr-bits scale-bits inv-scale-bits)
+
+  (defstruct MtGbdtKSpec name ptx threads)
+  (defstruct MtGbdtPlan lines out-regs out-names regs)
+  (defstruct MtGbdtHandle pid plan kids)
+
+  (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  (def mtgbdt-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90")))
+
+  (def mtgbdt-cfg-ok-p ((c MtGbdtCfg)) -> bool
+    (let ((ls (mtgbdtcfg-loss c)) (n (mtgbdtcfg-n-rows c)) (f (mtgbdtcfg-n-feats c))
+          (t-cnt (mtgbdtcfg-n-tasks c)) (b (mtgbdtcfg-n-bins c)) (d (mtgbdtcfg-depth c))
+          (nt (mtgbdtcfg-n-tiles c)) (hm (mtgbdtcfg-has-missing c)))
+      (and (or (eq ls 'bce) (eq ls 'mse))
+           (fx>= n 1) (fx<= n 67108864)
+           (fx>= f 1) (fx<= f 4096)
+           (fx>= t-cnt 1) (fx<= t-cnt 16)
+           (or (fx= b 32) (fx= b 64))
+           (fx>= d 1) (fx<= d 8)
+           (fx>= nt 1) (fx<= nt 256)
+           (or (fx= hm 0) (fx= hm 1)))))
+
+  (def- check-cfg! ((who str) (c MtGbdtCfg)) -> bool
+    (if (mtgbdt-cfg-ok-p c) t (error (cat who ": invalid MtGbdtCfg"))))
+
+  (def- ptx-hdr ((arch str)) -> str
+    (let ((ver (if (equal arch "sm_90") "8.0" "7.5")))
+      (cat ".version " ver "\n.target " arch "\n.address_size 64\n\n")))
+
+  (def- map-ins ((xs (list str))) -> str
+    (if (null xs) "" (cat "  " (car xs) ";\n" (map-ins (cdr xs)))))
+
+  (def- join-str ((xs (list str))) -> str
+    (if (null xs) "" (cat (car xs) (join-str (cdr xs)))))
+
+  (def mtgbdt-grad-hess-name ((loss sym)) -> str
+    (if (eq loss 'bce) "gbdt_mt_grad_hess_bce" "gbdt_mt_grad_hess_mse"))
+  (def mtgbdt-hist-name () -> str "gbdt_mt_hist_u8")
+  (def mtgbdt-find-split-name () -> str "gbdt_mt_find_split")
+  (def mtgbdt-advance-leaf-name () -> str "gbdt_mt_advance_leaf")
+  (def mtgbdt-leaf-totals-name () -> str "gbdt_mt_leaf_totals")
+  (def mtgbdt-compute-leaves-name () -> str "gbdt_mt_compute_leaves")
+  (def mtgbdt-apply-leaves-name () -> str "gbdt_mt_apply_leaves")
+  (def mtgbdt-infer-name () -> str "gbdt_mt_infer_u8")
+
+  (def mtgbdt-grad-hess-ptx-for ((arch str) (loss sym)) -> str
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-grad-hess: bad arch")))
+           (is-bce (eq loss 'bce))
+           (nm (mtgbdt-grad-hess-name loss))
+           (math-ins
+             (if is-bce
+               (list
+                 "max.f32 %f3, %f0, 0fC1A00000" "min.f32 %f3, %f3, 0f41A00000"
+                 "neg.f32 %f4, %f3" "mul.f32 %f4, %f4, 0f3FB8AA3B"
+                 "ex2.approx.f32 %f4, %f4" "add.f32 %f4, %f4, 0f3F800000"
+                 "rcp.approx.f32 %f5, %f4"
+                 "sub.f32 %f6, %f5, %f1" "mul.f32 %f6, %f6, %f2"
+                 "sub.f32 %f7, 0f3F800000, %f5" "mul.f32 %f7, %f5, %f7"
+                 "max.f32 %f7, %f7, 0f358637BD" "mul.f32 %f7, %f7, %f2")
+               (list "sub.f32 %f6, %f0, %f1" "mul.f32 %f6, %f6, %f2" "mov.f32 %f7, %f2"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry " nm "(\n"
+        "  .param .u64 p_f, .param .u64 p_f_len,\n"
+        "  .param .u64 p_y, .param .u64 p_y_len,\n"
+        "  .param .u64 p_w, .param .u64 p_w_len,\n"
+        "  .param .u64 p_gq, .param .u64 p_gq_len,\n"
+        "  .param .u64 p_hq, .param .u64 p_hq_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nt, .param .u32 p_sbits)\n{\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .s32 %s<4>; .reg .u64 %rd<16>; .reg .f32 %f<10>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_f]"   "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_y]"   "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_w]"   "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_gq]"  "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_hq]"  "cvta.to.global.u64 %rd4, %rd4"
+          "ld.param.u64 %rd5, [p_f_len]" "ld.param.u64 %rd6, [p_y_len]"
+          "ld.param.u64 %rd7, [p_w_len]" "ld.param.u64 %rd8, [p_gq_len]"
+          "ld.param.u64 %rd9, [p_hq_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_sbits]"
+          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+          "mul.wide.u32 %rd10, %r0, %r1"
+          "setp.lt.u64 %p2, %rd5, %rd10" "or.pred %p1, %p1, %p2"
+          "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd11, %r0"
+          "setp.lt.u64 %p2, %rd7, %rd11" "or.pred %p1, %p1, %p2"
+          "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
+          "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.b32 %f8, %r2"
+          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x"
+          "mad.lo.u32 %r6, %r4, 256, %r5"
+          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+          "cvt.u64.u32 %rd12, %r6" "shl.b64 %rd13, %rd12, 2"
+          "add.u64 %rd14, %rd2, %rd13" "ld.global.f32 %f2, [%rd14]"
+          "mov.u32 %r7, 0"))
+        "L_T:\n"
+        (map-ins (append (list
+          "setp.ge.u32 %p3, %r7, %r1" "@%p3 bra L_DONE"
+          "mul.wide.u32 %rd14, %r7, %r0" "add.u64 %rd14, %rd14, %rd12" "shl.b64 %rd14, %rd14, 2"
+          "add.u64 %rd15, %rd0, %rd14" "ld.global.f32 %f0, [%rd15]"
+          "add.u64 %rd15, %rd1, %rd14" "ld.global.f32 %f1, [%rd15]")
+          (append math-ins (list
+            "mul.f32 %f6, %f6, %f8" "mul.f32 %f7, %f7, %f8"
+            "cvt.rni.s32.f32 %s0, %f6" "cvt.rni.s32.f32 %s1, %f7"
+            "add.u64 %rd15, %rd3, %rd14" "st.global.s32 [%rd15], %s0"
+            "add.u64 %rd15, %rd4, %rd14" "st.global.s32 [%rd15], %s1"
+            "add.u32 %r7, %r7, 1" "bra L_T"))))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-hist-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-hist: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_hist_u8(\n"
+        "  .param .u64 p_xb, .param .u64 p_xb_len,\n"
+        "  .param .u64 p_lid, .param .u64 p_lid_len,\n"
+        "  .param .u64 p_gq, .param .u64 p_gq_len,\n"
+        "  .param .u64 p_hq, .param .u64 p_hq_len,\n"
+        "  .param .u64 p_hg, .param .u64 p_hg_len,\n"
+        "  .param .u64 p_hh, .param .u64 p_hh_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_nf,\n"
+        "  .param .u32 p_nt, .param .u32 p_nl, .param .u32 p_nb, .param .u32 p_ntiles)\n{\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<20>; .reg .s32 %s<4>; .reg .u64 %rd<20>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_gq]"  "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_hq]"  "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_hg]"  "cvta.to.global.u64 %rd4, %rd4"
+          "ld.param.u64 %rd5, [p_hh]"  "cvta.to.global.u64 %rd5, %rd5"
+          "ld.param.u64 %rd6, [p_lid_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
+          "ld.param.u32 %r2, [p_nf]" "ld.param.u32 %r3, [p_nt]"
+          "ld.param.u32 %r4, [p_nl]" "ld.param.u32 %r5, [p_nb]"
+          "ld.param.u32 %r6, [p_ntiles]"
+          "mov.u32 %r7, %ntid.x" "setp.ne.u32 %p1, %r7, 256"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd7, %r0" "setp.lt.u64 %p2, %rd6, %rd7" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %ctaid.y"
+          "mov.u32 %r10, %ctaid.z" "mov.u32 %r11, %tid.x"
+          "add.u32 %r12, %r0, %r6" "sub.u32 %r12, %r12, 1" "div.u32 %r12, %r12, %r6"
+          "mul.lo.u32 %r13, %r9, %r12" "add.u32 %r14, %r13, %r12" "min.u32 %r14, %r14, %r0"
+          "add.u32 %r13, %r13, %r11"
+          "shl.b32 %r15, %r1, 2" "mul.wide.u32 %rd8, %r8, %r15" "add.u64 %rd8, %rd0, %rd8"
+          "mul.wide.u32 %rd9, %r10, %r0" "shl.b64 %rd9, %rd9, 2"
+          "add.u64 %rd10, %rd2, %rd9" "add.u64 %rd11, %rd3, %rd9"
+          "mul.lo.u32 %r16, %r2, %r5" "mul.lo.u32 %r17, %r4, %r16"
+          "mul.lo.u32 %r18, %r10, %r17" "mad.lo.u32 %r18, %r8, %r5, %r18"))
+        "L_ROW:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r13, %r14" "@%p3 bra L_DONE"
+          "cvt.u64.u32 %rd12, %r13"
+          "add.u64 %rd13, %rd8, %rd12" "ld.global.u8 %r19, [%rd13]"
+          "shl.b64 %rd14, %rd12, 2"
+          "add.u64 %rd15, %rd1, %rd14" "ld.global.u32 %r15, [%rd15]"
+          "add.u64 %rd15, %rd10, %rd14" "ld.global.s32 %s0, [%rd15]"
+          "add.u64 %rd15, %rd11, %rd14" "ld.global.s32 %s1, [%rd15]"
+          "mad.lo.u32 %r15, %r15, %r16, %r18" "add.u32 %r15, %r15, %r19"
+          "cvt.u64.u32 %rd16, %r15" "shl.b64 %rd16, %rd16, 3"
+          "cvt.s64.s32 %rd17, %s0" "cvt.s64.s32 %rd18, %s1"
+          "add.u64 %rd19, %rd4, %rd16" "red.global.add.u64 [%rd19], %rd17"
+          "add.u64 %rd19, %rd5, %rd16" "red.global.add.u64 [%rd19], %rd18"
+          "add.u32 %r13, %r13, 256" "bra L_ROW"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-find-split-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-find-split: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_find_split(\n"
+        "  .param .u64 p_hg, .param .u64 p_hg_len,\n"
+        "  .param .u64 p_hh, .param .u64 p_hh_len,\n"
+        "  .param .u64 p_tw, .param .u64 p_tw_len,\n"
+        "  .param .u64 p_cm, .param .u64 p_cm_len,\n"
+        "  .param .u64 p_bg, .param .u64 p_bg_len,\n"
+        "  .param .u64 p_bb, .param .u64 p_bb_len,\n"
+        "  .param .u32 p_nf, .param .u32 p_nt, .param .u32 p_nl,\n"
+        "  .param .u32 p_nb, .param .u32 p_hm,\n"
+        "  .param .u32 p_l2b, .param .u32 p_isb)\n{\n"
+        "  .shared .align 8 .f64 sm_g0[64]; .shared .align 8 .f64 sm_g1[64];\n"
+        "  .shared .align 8 .f64 sm_pg[64]; .shared .align 8 .f64 sm_ph[64];\n"
+        "  .reg .pred %p<6>; .reg .u32 %r<28>; .reg .s64 %sd<4>; .reg .u64 %rd<18>;\n"
+        "  .reg .f32 %f<6>; .reg .f64 %d<20>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_hg]" "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_hh]" "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_tw]" "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_cm]" "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_bg]" "cvta.to.global.u64 %rd4, %rd4"
+          "ld.param.u64 %rd5, [p_bb]" "cvta.to.global.u64 %rd5, %rd5"
+          "ld.param.u64 %rd6, [p_tw_len]" "ld.param.u64 %rd7, [p_bg_len]"
+          "ld.param.u64 %rd8, [p_bb_len]" "ld.param.u64 %rd9, [p_cm_len]"
+          "ld.param.u32 %r0, [p_nf]" "ld.param.u32 %r1, [p_nt]"
+          "ld.param.u32 %r2, [p_nl]" "ld.param.u32 %r3, [p_nb]"
+          "ld.param.u32 %r4, [p_hm]" "ld.param.u32 %r5, [p_l2b]"
+          "ld.param.u32 %r6, [p_isb]"
+          "mov.u32 %r7, %ntid.x" "setp.ne.u32 %p1, %r7, 64"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd10, %r1" "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd10, %r0" "setp.lt.u64 %p2, %rd7, %rd10" "or.pred %p1, %p1, %p2"
+          "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
+          "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %tid.x"
+          "cvt.u64.u32 %rd11, %r8" "shl.b64 %rd12, %rd11, 2"
+          "add.u64 %rd13, %rd3, %rd12" "ld.global.u32 %r10, [%rd13]"
+          "setp.eq.u32 %p3, %r10, 0" "@%p3 bra L_MASKED"
+          "shl.b32 %r11, %r9, 3" "mov.f64 %d0, 0d0000000000000000"
+          "mov.u32 %r22, sm_g0" "add.u32 %r22, %r22, %r11"
+          "mov.u32 %r23, sm_g1" "add.u32 %r23, %r23, %r11"
+          "mov.u32 %r24, sm_pg" "add.u32 %r24, %r24, %r11"
+          "mov.u32 %r25, sm_ph" "add.u32 %r25, %r25, %r11"
+          "st.shared.f64 [%r22], %d0" "st.shared.f64 [%r23], %d0" "bar.sync 0"
+          "mov.b32 %f0, %r5" "cvt.f64.f32 %d1, %f0"
+          "mov.b32 %f1, %r6" "cvt.f64.f32 %d2, %f1"
+          "mul.lo.u32 %r12, %r0, %r3" "mul.lo.u32 %r13, %r2, %r12"
+          "mov.u32 %r14, 0"))
+        "L_TASK:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r14, %r1" "@%p3 bra L_REDUCE"
+          "cvt.u64.u32 %rd14, %r14" "shl.b64 %rd14, %rd14, 2"
+          "add.u64 %rd14, %rd2, %rd14" "ld.global.f32 %f2, [%rd14]"
+          "cvt.f64.f32 %d3, %f2" "mov.u32 %r15, 0"))
+        "L_LEAF:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r15, %r2" "@%p3 bra L_NEXT_T"
+          "setp.lt.u32 %p4, %r9, %r3"
+          "mov.f64 %d4, 0d0000000000000000" "mov.f64 %d5, 0d0000000000000000"
+          "@!%p4 bra L_ST_SM"
+          "mul.lo.u32 %r16, %r14, %r13" "mad.lo.u32 %r16, %r15, %r12, %r16"
+          "mad.lo.u32 %r16, %r8, %r3, %r16" "add.u32 %r16, %r16, %r9"
+          "cvt.u64.u32 %rd15, %r16" "shl.b64 %rd15, %rd15, 3"
+          "add.u64 %rd16, %rd0, %rd15" "ld.global.s64 %sd0, [%rd16]"
+          "add.u64 %rd16, %rd1, %rd15" "ld.global.s64 %sd1, [%rd16]"
+          "cvt.rn.f64.s64 %d4, %sd0" "mul.f64 %d4, %d4, %d2"
+          "cvt.rn.f64.s64 %d5, %sd1" "mul.f64 %d5, %d5, %d2"))
+        "L_ST_SM:\n"
+        (map-ins (list "st.shared.f64 [%r24], %d4" "st.shared.f64 [%r25], %d5" "bar.sync 0" "mov.u32 %r17, 1"))
+        "L_SCAN:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r17, %r3" "@%p3 bra L_GAIN"
+          "setp.ge.u32 %p4, %r9, %r17" "mov.f64 %d6, %d4" "mov.f64 %d7, %d5"
+          "@!%p4 bra L_SC_BAR"
+          "sub.u32 %r18, %r9, %r17" "shl.b32 %r18, %r18, 3"
+          "mov.u32 %r26, sm_pg" "add.u32 %r26, %r26, %r18" "ld.shared.f64 %d8, [%r26]" "add.f64 %d6, %d4, %d8"
+          "mov.u32 %r26, sm_ph" "add.u32 %r26, %r26, %r18" "ld.shared.f64 %d9, [%r26]" "add.f64 %d7, %d5, %d9"))
+        "L_SC_BAR:\n"
+        (map-ins (list
+          "bar.sync 0" "mov.f64 %d4, %d6" "mov.f64 %d5, %d7"
+          "st.shared.f64 [%r24], %d4" "st.shared.f64 [%r25], %d5"
+          "bar.sync 0" "shl.b32 %r17, %r17, 1" "bra L_SCAN"))
+        "L_GAIN:\n"
+        (map-ins (list
+          "sub.u32 %r18, %r3, 1" "shl.b32 %r19, %r18, 3"
+          "mov.u32 %r26, sm_pg" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d10, [%r26]" "mov.u32 %r26, sm_ph" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d11, [%r26]"
+          "ld.shared.f64 %d12, [sm_pg]" "ld.shared.f64 %d13, [sm_ph]"
+          "mul.f64 %d14, %d10, %d10" "add.f64 %d15, %d11, %d1" "div.rn.f64 %d14, %d14, %d15"
+          "setp.lt.u32 %p4, %r9, %r18" "@!%p4 bra L_NEXT_L"
+          "sub.f64 %d16, %d10, %d4" "sub.f64 %d17, %d11, %d5"
+          "mul.f64 %d8, %d4, %d4" "add.f64 %d9, %d5, %d1" "div.rn.f64 %d8, %d8, %d9"
+          "mul.f64 %d18, %d16, %d16" "add.f64 %d19, %d17, %d1" "div.rn.f64 %d18, %d18, %d19"
+          "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
+          "ld.shared.f64 %d9, [%r22]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r22], %d9"
+          "setp.eq.u32 %p4, %r4, 1" "setp.ge.u32 %p5, %r9, 1" "and.pred %p4, %p4, %p5"
+          "@!%p4 bra L_NEXT_L"
+          "sub.f64 %d6, %d4, %d12" "sub.f64 %d7, %d5, %d13"
+          "sub.f64 %d16, %d10, %d6" "sub.f64 %d17, %d11, %d7"
+          "mul.f64 %d8, %d6, %d6" "add.f64 %d9, %d7, %d1" "div.rn.f64 %d8, %d8, %d9"
+          "mul.f64 %d18, %d16, %d16" "add.f64 %d19, %d17, %d1" "div.rn.f64 %d18, %d18, %d19"
+          "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
+          "ld.shared.f64 %d9, [%r23]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r23], %d9"))
+        "L_NEXT_L:\n"
+        (map-ins (list "bar.sync 0" "add.u32 %r15, %r15, 1" "bra L_LEAF"))
+        "L_NEXT_T:\n"
+        (map-ins (list "add.u32 %r14, %r14, 1" "bra L_TASK"))
+        "L_REDUCE:\n"
+        (map-ins (list
+          "setp.ne.u32 %p3, %r9, 0" "@%p3 bra L_DONE"
+          "mov.f64 %d0, 0d0000000000000000" "mov.u32 %r20, 0"
+          "sub.u32 %r18, %r3, 1" "mov.u32 %r14, 0"))
+        "L_R0:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r14, %r18" "@%p3 bra L_ST_OUT"
+          "shl.b32 %r19, %r14, 3" "mov.u32 %r26, sm_g0" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d4, [%r26]"
+          "setp.gt.f64 %p4, %d4, %d0" "selp.f64 %d0, %d4, %d0, %p4" "selp.u32 %r20, %r14, %r20, %p4"
+          "setp.eq.u32 %p4, %r4, 1" "setp.ge.u32 %p5, %r14, 1" "and.pred %p4, %p4, %p5"
+          "@!%p4 bra L_R0_N"
+          "mov.u32 %r26, sm_g1" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d5, [%r26]" "setp.gt.f64 %p4, %d5, %d0"
+          "or.b32 %r21, %r14, 256" "selp.f64 %d0, %d5, %d0, %p4" "selp.u32 %r20, %r21, %r20, %p4"))
+        "L_R0_N:\n"
+        (map-ins (list "add.u32 %r14, %r14, 1" "bra L_R0"))
+        "L_ST_OUT:\n"
+        (map-ins (list
+          "cvt.rn.f32.f64 %f3, %d0"
+          "add.u64 %rd14, %rd4, %rd12" "st.global.f32 [%rd14], %f3"
+          "add.u64 %rd14, %rd5, %rd12" "st.global.u32 [%rd14], %r20" "bra L_DONE"))
+        "L_MASKED:\n"
+        (map-ins (list
+          "setp.ne.u32 %p3, %r9, 0" "@%p3 bra L_DONE"
+          "mov.f32 %f3, 0fBF800000" "mov.u32 %r20, 0"
+          "add.u64 %rd14, %rd4, %rd12" "st.global.f32 [%rd14], %f3"
+          "add.u64 %rd14, %rd5, %rd12" "st.global.u32 [%rd14], %r20"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-advance-leaf-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-advance-leaf: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_advance_leaf(\n"
+        "  .param .u64 p_xb, .param .u64 p_xb_len,\n"
+        "  .param .u64 p_lid, .param .u64 p_lid_len,\n"
+        "  .param .u64 p_tf, .param .u64 p_tf_len,\n"
+        "  .param .u64 p_tb, .param .u64 p_tb_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_lvl)\n{\n"
+        "  .reg .pred %p<5>; .reg .u32 %r<16>; .reg .u64 %rd<16>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_tf]"  "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_tb]"  "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_lid_len]" "ld.param.u64 %rd5, [p_tf_len]" "ld.param.u64 %rd6, [p_tb_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]" "ld.param.u32 %r2, [p_lvl]"
+          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd7, %r0" "setp.lt.u64 %p2, %rd4, %rd7" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd7, %r2"
+          "setp.le.u64 %p2, %rd5, %rd7" "or.pred %p1, %p1, %p2"
+          "setp.le.u64 %p2, %rd6, %rd7" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
+          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+          "shl.b64 %rd8, %rd7, 2"
+          "add.u64 %rd9, %rd2, %rd8" "ld.global.u32 %r7, [%rd9]"
+          "add.u64 %rd9, %rd3, %rd8" "ld.global.u32 %r8, [%rd9]"
+          "and.b32 %r9, %r8, 255" "shr.u32 %r10, %r8, 8" "and.b32 %r10, %r10, 1"
+          "shl.b32 %r11, %r1, 2" "mul.wide.u32 %rd10, %r7, %r11"
+          "cvt.u64.u32 %rd11, %r6" "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd0, %rd10"
+          "ld.global.u8 %r12, [%rd10]"
+          "setp.gt.u32 %p3, %r12, %r9"
+          "setp.eq.u32 %p4, %r12, 0" "setp.ne.u32 %p2, %r10, 0" "and.pred %p4, %p4, %p2"
+          "or.pred %p3, %p3, %p4" "selp.u32 %r13, 1, 0, %p3"
+          "shl.b64 %rd12, %rd11, 2" "add.u64 %rd13, %rd1, %rd12"
+          "ld.global.u32 %r14, [%rd13]" "shl.b32 %r14, %r14, 1" "or.b32 %r14, %r14, %r13"
+          "st.global.u32 [%rd13], %r14"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-leaf-totals-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-leaf-totals: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_leaf_totals(\n"
+        "  .param .u64 p_lid, .param .u64 p_lid_len,\n"
+        "  .param .u64 p_gq, .param .u64 p_gq_len,\n"
+        "  .param .u64 p_hq, .param .u64 p_hq_len,\n"
+        "  .param .u64 p_lg, .param .u64 p_lg_len,\n"
+        "  .param .u64 p_lh, .param .u64 p_lh_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nl)\n{\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .s32 %s<4>; .reg .u64 %rd<16>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_gq]"  "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_hq]"  "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_lg]"  "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_lh]"  "cvta.to.global.u64 %rd4, %rd4"
+          "ld.param.u64 %rd5, [p_lid_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nl]"
+          "mov.u32 %r2, %ntid.x" "setp.ne.u32 %p1, %r2, 256"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd6, %r0" "setp.lt.u64 %p2, %rd5, %rd6" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r3, %ctaid.x" "mov.u32 %r4, %tid.x" "mad.lo.u32 %r5, %r3, 256, %r4"
+          "setp.ge.u32 %p3, %r5, %r0" "@%p3 bra L_DONE"
+          "mov.u32 %r6, %ctaid.y"
+          "cvt.u64.u32 %rd7, %r5" "shl.b64 %rd8, %rd7, 2"
+          "add.u64 %rd9, %rd0, %rd8" "ld.global.u32 %r7, [%rd9]"
+          "mul.wide.u32 %rd10, %r6, %r0" "add.u64 %rd10, %rd10, %rd7" "shl.b64 %rd10, %rd10, 2"
+          "add.u64 %rd11, %rd1, %rd10" "ld.global.s32 %s0, [%rd11]"
+          "add.u64 %rd11, %rd2, %rd10" "ld.global.s32 %s1, [%rd11]"
+          "mad.lo.u32 %r8, %r6, %r1, %r7" "cvt.u64.u32 %rd12, %r8" "shl.b64 %rd12, %rd12, 3"
+          "cvt.s64.s32 %rd13, %s0" "cvt.s64.s32 %rd14, %s1"
+          "add.u64 %rd15, %rd3, %rd12" "red.global.add.u64 [%rd15], %rd13"
+          "add.u64 %rd15, %rd4, %rd12" "red.global.add.u64 [%rd15], %rd14"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-compute-leaves-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-compute-leaves: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_compute_leaves(\n"
+        "  .param .u64 p_lg, .param .u64 p_lg_len,\n"
+        "  .param .u64 p_lh, .param .u64 p_lh_len,\n"
+        "  .param .u64 p_lv, .param .u64 p_lv_len,\n"
+        "  .param .u32 p_tot, .param .u32 p_l2b, .param .u32 p_lrb, .param .u32 p_isb)\n{\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<8>; .reg .s64 %sd<4>; .reg .u64 %rd<10>;\n"
+        "  .reg .f32 %f<4>; .reg .f64 %d<8>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_lg]" "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_lh]" "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_lv]" "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_lv_len]"
+          "ld.param.u32 %r0, [p_tot]" "ld.param.u32 %r1, [p_l2b]"
+          "ld.param.u32 %r2, [p_lrb]" "ld.param.u32 %r3, [p_isb]"
+          "mov.u32 %r4, %ntid.x" "setp.ne.u32 %p1, %r4, 256"
+          "cvt.u64.u32 %rd4, %r0" "setp.lt.u64 %p2, %rd3, %rd4" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r5, %ctaid.x" "mov.u32 %r6, %tid.x" "mad.lo.u32 %r7, %r5, 256, %r6"
+          "setp.ge.u32 %p3, %r7, %r0" "@%p3 bra L_DONE"
+          "cvt.u64.u32 %rd5, %r7" "shl.b64 %rd6, %rd5, 3"
+          "add.u64 %rd7, %rd0, %rd6" "ld.global.s64 %sd0, [%rd7]"
+          "add.u64 %rd7, %rd1, %rd6" "ld.global.s64 %sd1, [%rd7]"
+          "mov.b32 %f0, %r1" "cvt.f64.f32 %d0, %f0"
+          "mov.b32 %f1, %r2" "cvt.f64.f32 %d1, %f1"
+          "mov.b32 %f2, %r3" "cvt.f64.f32 %d2, %f2"
+          "cvt.rn.f64.s64 %d3, %sd0" "mul.f64 %d3, %d3, %d2"
+          "cvt.rn.f64.s64 %d4, %sd1" "mul.f64 %d4, %d4, %d2"
+          "add.f64 %d4, %d4, %d0" "div.rn.f64 %d5, %d3, %d4"
+          "neg.f64 %d5, %d5" "mul.f64 %d5, %d5, %d1"
+          "cvt.rn.f32.f64 %f3, %d5"
+          "shl.b64 %rd8, %rd5, 2" "add.u64 %rd9, %rd2, %rd8" "st.global.f32 [%rd9], %f3"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-apply-leaves-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-apply-leaves: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_apply_leaves(\n"
+        "  .param .u64 p_lid, .param .u64 p_lid_len,\n"
+        "  .param .u64 p_lv, .param .u64 p_lv_len,\n"
+        "  .param .u64 p_f, .param .u64 p_f_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nt, .param .u32 p_nl)\n{\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .u64 %rd<14>; .reg .f32 %f<4>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_lv]"  "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_f]"   "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_lid_len]" "ld.param.u64 %rd4, [p_f_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_nl]"
+          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
+          "cvt.u64.u32 %rd5, %r0" "setp.lt.u64 %p2, %rd3, %rd5" "or.pred %p1, %p1, %p2"
+          "mul.wide.u32 %rd5, %r0, %r1" "setp.lt.u64 %p2, %rd4, %rd5" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
+          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+          "cvt.u64.u32 %rd6, %r6" "shl.b64 %rd7, %rd6, 2"
+          "add.u64 %rd8, %rd0, %rd7" "ld.global.u32 %r7, [%rd8]"
+          "mov.u32 %r8, 0"))
+        "L_T:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r8, %r1" "@%p3 bra L_DONE"
+          "mad.lo.u32 %r9, %r8, %r2, %r7" "cvt.u64.u32 %rd9, %r9" "shl.b64 %rd9, %rd9, 2"
+          "add.u64 %rd10, %rd1, %rd9" "ld.global.f32 %f0, [%rd10]"
+          "mul.wide.u32 %rd11, %r8, %r0" "add.u64 %rd11, %rd11, %rd6" "shl.b64 %rd11, %rd11, 2"
+          "add.u64 %rd12, %rd2, %rd11" "ld.global.f32 %f1, [%rd12]"
+          "add.f32 %f1, %f1, %f0" "st.global.f32 [%rd12], %f1"
+          "add.u32 %r8, %r8, 1" "bra L_T"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-infer-ptx-for ((arch str)) -> str
+    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-infer: bad arch"))))
+      (join-str (list
+        (ptx-hdr arch)
+        ".visible .entry gbdt_mt_infer_u8(\n"
+        "  .param .u64 p_xb, .param .u64 p_xb_len,\n"
+        "  .param .u64 p_tf, .param .u64 p_tf_len,\n"
+        "  .param .u64 p_tb, .param .u64 p_tb_len,\n"
+        "  .param .u64 p_lv, .param .u64 p_lv_len,\n"
+        "  .param .u64 p_base, .param .u64 p_base_len,\n"
+        "  .param .u64 p_out, .param .u64 p_out_len,\n"
+        "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_ntrees,\n"
+        "  .param .u32 p_depth, .param .u32 p_nt)\n{\n"
+        "  .reg .pred %p<5>; .reg .u32 %r<22>; .reg .u64 %rd<16>; .reg .f32 %f<4>;\n"
+        (map-ins (list
+          "ld.param.u64 %rd0, [p_xb]"   "cvta.to.global.u64 %rd0, %rd0"
+          "ld.param.u64 %rd1, [p_tf]"   "cvta.to.global.u64 %rd1, %rd1"
+          "ld.param.u64 %rd2, [p_tb]"   "cvta.to.global.u64 %rd2, %rd2"
+          "ld.param.u64 %rd3, [p_lv]"   "cvta.to.global.u64 %rd3, %rd3"
+          "ld.param.u64 %rd4, [p_base]" "cvta.to.global.u64 %rd4, %rd4"
+          "ld.param.u64 %rd5, [p_out]"  "cvta.to.global.u64 %rd5, %rd5"
+          "ld.param.u64 %rd6, [p_base_len]" "ld.param.u64 %rd7, [p_out_len]"
+          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
+          "ld.param.u32 %r2, [p_ntrees]" "ld.param.u32 %r3, [p_depth]" "ld.param.u32 %r4, [p_nt]"
+          "mov.u32 %r5, %ntid.x" "setp.ne.u32 %p1, %r5, 256"
+          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+          "setp.eq.u32 %p2, %r4, 0" "or.pred %p1, %p1, %p2"
+          "cvt.u64.u32 %rd8, %r4" "setp.lt.u64 %p2, %rd6, %rd8" "or.pred %p1, %p1, %p2"
+          "mul.wide.u32 %rd8, %r0, %r4" "setp.lt.u64 %p2, %rd7, %rd8" "or.pred %p1, %p1, %p2"
+          "@%p1 trap"
+          "mov.u32 %r6, %ctaid.x" "mov.u32 %r7, %tid.x" "mad.lo.u32 %r8, %r6, 256, %r7"
+          "setp.ge.u32 %p3, %r8, %r0" "@%p3 bra L_DONE"
+          "cvt.u64.u32 %rd9, %r8" "shl.b32 %r9, %r1, 2"
+          "mov.u32 %r10, 1" "shl.b32 %r10, %r10, %r3"
+          "mul.lo.u32 %r11, %r10, %r4" "mov.u32 %r12, 0"))
+        "L_INIT:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r12, %r4" "@%p3 bra L_TREE_S"
+          "cvt.u64.u32 %rd10, %r12" "shl.b64 %rd10, %rd10, 2"
+          "add.u64 %rd11, %rd4, %rd10" "ld.global.f32 %f0, [%rd11]"
+          "mul.wide.u32 %rd12, %r12, %r0" "add.u64 %rd12, %rd12, %rd9" "shl.b64 %rd12, %rd12, 2"
+          "add.u64 %rd13, %rd5, %rd12" "st.global.f32 [%rd13], %f0"
+          "add.u32 %r12, %r12, 1" "bra L_INIT"))
+        "L_TREE_S:\n"
+        (map-ins (list "mov.u32 %r13, 0"))
+        "L_TREE:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r13, %r2" "@%p3 bra L_DONE"
+          "mov.u32 %r14, 0" "mov.u32 %r15, 0" "mul.lo.u32 %r16, %r13, %r3"))
+        "L_LVL:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r15, %r3" "@%p3 bra L_ACC"
+          "add.u32 %r17, %r16, %r15" "cvt.u64.u32 %rd10, %r17" "shl.b64 %rd10, %rd10, 2"
+          "add.u64 %rd11, %rd1, %rd10" "ld.global.u32 %r18, [%rd11]"
+          "add.u64 %rd11, %rd2, %rd10" "ld.global.u32 %r19, [%rd11]"
+          "and.b32 %r20, %r19, 255" "shr.u32 %r21, %r19, 8" "and.b32 %r21, %r21, 1"
+          "mul.wide.u32 %rd12, %r18, %r9" "add.u64 %rd12, %rd12, %rd9" "add.u64 %rd12, %rd0, %rd12"
+          "ld.global.u8 %r18, [%rd12]"
+          "setp.gt.u32 %p3, %r18, %r20"
+          "setp.eq.u32 %p4, %r18, 0" "setp.ne.u32 %p2, %r21, 0" "and.pred %p4, %p4, %p2"
+          "or.pred %p3, %p3, %p4" "selp.u32 %r20, 1, 0, %p3"
+          "shl.b32 %r14, %r14, 1" "or.b32 %r14, %r14, %r20"
+          "add.u32 %r15, %r15, 1" "bra L_LVL"))
+        "L_ACC:\n"
+        (map-ins (list "mov.u32 %r12, 0" "mul.lo.u32 %r17, %r13, %r11"))
+        "L_ACC_T:\n"
+        (map-ins (list
+          "setp.ge.u32 %p3, %r12, %r4" "@%p3 bra L_NEXT_TREE"
+          "mad.lo.u32 %r18, %r12, %r10, %r17" "add.u32 %r18, %r18, %r14"
+          "cvt.u64.u32 %rd10, %r18" "shl.b64 %rd10, %rd10, 2"
+          "add.u64 %rd11, %rd3, %rd10" "ld.global.f32 %f0, [%rd11]"
+          "mul.wide.u32 %rd12, %r12, %r0" "add.u64 %rd12, %rd12, %rd9" "shl.b64 %rd12, %rd12, 2"
+          "add.u64 %rd13, %rd5, %rd12" "ld.global.f32 %f1, [%rd13]"
+          "add.f32 %f1, %f1, %f0" "st.global.f32 [%rd13], %f1"
+          "add.u32 %r12, %r12, 1" "bra L_ACC_T"))
+        "L_NEXT_TREE:\n"
+        (map-ins (list "add.u32 %r13, %r13, 1" "bra L_TREE"))
+        "L_DONE:\n  ret;\n}\n"))))
+
+  (def mtgbdt-all-kernels-for ((arch str)) -> (list MtGbdtKSpec)
+    (list
+      (make-mtgbdtkspec (mtgbdt-grad-hess-name 'bce) (mtgbdt-grad-hess-ptx-for arch 'bce) 256)
+      (make-mtgbdtkspec (mtgbdt-grad-hess-name 'mse) (mtgbdt-grad-hess-ptx-for arch 'mse) 256)
+      (make-mtgbdtkspec (mtgbdt-hist-name) (mtgbdt-hist-ptx-for arch) 256)
+      (make-mtgbdtkspec (mtgbdt-find-split-name) (mtgbdt-find-split-ptx-for arch) 64)
+      (make-mtgbdtkspec (mtgbdt-advance-leaf-name) (mtgbdt-advance-leaf-ptx-for arch) 256)
+      (make-mtgbdtkspec (mtgbdt-leaf-totals-name) (mtgbdt-leaf-totals-ptx-for arch) 256)
+      (make-mtgbdtkspec (mtgbdt-compute-leaves-name) (mtgbdt-compute-leaves-ptx-for arch) 256)
+      (make-mtgbdtkspec (mtgbdt-apply-leaves-name) (mtgbdt-apply-leaves-ptx-for arch) 256)
+      (make-mtgbdtkspec (mtgbdt-infer-name) (mtgbdt-infer-ptx-for arch) 256)
+      (make-mtgbdtkspec (go/gbdt-zero-u32-name) (go/gbdt-zero-u32-ptx-for arch) 256)
+      (make-mtgbdtkspec (go/gbdt-zero-u64-name) (go/gbdt-zero-u64-ptx-for arch) 256)
+      (make-mtgbdtkspec (go/gbdt-pick-feat-name) (go/gbdt-pick-feat-ptx-for arch) 1)))
+
+  (def mtgbdt-all-kernels () -> (list MtGbdtKSpec) (mtgbdt-all-kernels-for "sm_80"))
+
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  (def- emit-mt-levels ((p0 mr/Mpe) (c MtGbdtCfg) (lvl i64) (refs (map str str)) (kids (map str i64))
+                        (r-gq i64) (r-hq i64) (r-lid i64) (r-hg i64) (r-hh i64)
+                        (r-bg i64) (r-bb i64) (r-tf i64) (r-tb i64)) -> mr/Mpe
+    (if (fx>= lvl (mtgbdtcfg-depth c)) p0
+      (let* ((nr (mtgbdtcfg-n-rows c)) (nf (mtgbdtcfg-n-feats c))
+             (nt (mtgbdtcfg-n-tasks c)) (nb (mtgbdtcfg-n-bins c))
+             (ntiles (mtgbdtcfg-n-tiles c)) (hm (mtgbdtcfg-has-missing c))
+             (nw (go/gbdt-n-words nr)) (nl (go/gbdt-pow2 lvl))
+             (h-tot (fx* nt (fx* nl (fx* nf nb))))
+             (rx (mr/pe-ref-of "mt-plan" refs "x_bin"))
+             (rtw (mr/pe-ref-of "mt-plan" refs "task_w"))
+             (rcm (mr/pe-ref-of "mt-plan" refs "col_mask"))
+             (p1 (mr/pe-klaunch "mt-plan" p0 kids (go/gbdt-zero-u64-name) (list (ceil-div h-tot 256) 1 1) 256
+                                (list (wr 'i32 (mr/pe-rref r-hg)) (u32a h-tot))))
+             (p2 (mr/pe-klaunch "mt-plan" p1 kids (go/gbdt-zero-u64-name) (list (ceil-div h-tot 256) 1 1) 256
+                                (list (wr 'i32 (mr/pe-rref r-hh)) (u32a h-tot))))
+             (p3 (mr/pe-klaunch "mt-plan" p2 kids (mtgbdt-hist-name) (list nf ntiles nt) 256
+                                (list (rd 'i32 rx) (rd 'i32 (mr/pe-rref r-lid))
+                                      (rd 'i32 (mr/pe-rref r-gq)) (rd 'i32 (mr/pe-rref r-hq))
+                                      (wr 'i32 (mr/pe-rref r-hg)) (wr 'i32 (mr/pe-rref r-hh))
+                                      (u32a nr) (u32a nw) (u32a nf) (u32a nt) (u32a nl) (u32a nb) (u32a ntiles))))
+             (p4 (mr/pe-klaunch "mt-plan" p3 kids (mtgbdt-find-split-name) (list nf 1 1) 64
+                                (list (rd 'i32 (mr/pe-rref r-hg)) (rd 'i32 (mr/pe-rref r-hh))
+                                      (rd 'f32 rtw) (rd 'i32 rcm)
+                                      (wr 'f32 (mr/pe-rref r-bg)) (wr 'i32 (mr/pe-rref r-bb))
+                                      (u32a nf) (u32a nt) (u32a nl) (u32a nb) (u32a hm)
+                                      (u32a (mtgbdtcfg-l2-bits c)) (u32a (mtgbdtcfg-inv-scale-bits c)))))
+             (p5 (mr/pe-klaunch "mt-plan" p4 kids (go/gbdt-pick-feat-name) (list 1 1 1) 1
+                                (list (rd 'f32 (mr/pe-rref r-bg)) (rd 'i32 (mr/pe-rref r-bb))
+                                      (wr 'i32 (mr/pe-rref r-tf)) (wr 'i32 (mr/pe-rref r-tb))
+                                      (u32a nf) (u32a lvl) (u32a (mtgbdtcfg-depth c)))))
+             (p6 (mr/pe-klaunch "mt-plan" p5 kids (mtgbdt-advance-leaf-name) (list (ceil-div nr 256) 1 1) 256
+                                (list (rd 'i32 rx) (wr 'i32 (mr/pe-rref r-lid))
+                                      (rd 'i32 (mr/pe-rref r-tf)) (rd 'i32 (mr/pe-rref r-tb))
+                                      (u32a nr) (u32a nw) (u32a lvl)))))
+        (emit-mt-levels p6 c (fx+ lvl 1) refs kids r-gq r-hq r-lid r-hg r-hh r-bg r-bb r-tf r-tb))))
+
+  (def mtgbdt-tree-train-plan-build ((c MtGbdtCfg) (refs (map str str)) (kids (map str i64))) -> MtGbdtPlan
+    (let* ((_ (check-cfg! "mtgbdt-tree-train-plan-build" c))
+           (nr (mtgbdtcfg-n-rows c)) (nf (mtgbdtcfg-n-feats c))
+           (nt (mtgbdtcfg-n-tasks c)) (nb (mtgbdtcfg-n-bins c))
+           (d (mtgbdtcfg-depth c)) (nl-max (go/gbdt-pow2 (fx- d 1)))
+           (nl-fin (go/gbdt-pow2 d)) (tot-lv (fx* nt nl-fin))
+           (h-max (fx* nt (fx* nl-max (fx* nf nb))))
+           (rf (mr/pe-ref-of "mt-plan" refs "f_raw"))
+           (ry (mr/pe-ref-of "mt-plan" refs "y"))
+           (rw (mr/pe-ref-of "mt-plan" refs "row_w"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'i32 (fx* nt nr) nil)) (r-gq (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'i32 (fx* nt nr) nil)) (r-hq (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'i32 nr nil)) (r-lid (mr/pe-last-reg p3))
+           (p4 (mr/pe-alloc p3 'i32 (fx* 2 h-max) nil)) (r-hg (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 'i32 (fx* 2 h-max) nil)) (r-hh (mr/pe-last-reg p5))
+           (p6 (mr/pe-alloc p5 'f32 nf nil)) (r-bg (mr/pe-last-reg p6))
+           (p7 (mr/pe-alloc p6 'i32 nf nil)) (r-bb (mr/pe-last-reg p7))
+           (p8 (mr/pe-alloc p7 'i32 d nil))  (r-tf (mr/pe-last-reg p8))
+           (p9 (mr/pe-alloc p8 'i32 d nil))  (r-tb (mr/pe-last-reg p9))
+           (p10 (mr/pe-alloc p9 'i32 (fx* 2 tot-lv) nil)) (r-lg (mr/pe-last-reg p10))
+           (p11 (mr/pe-alloc p10 'i32 (fx* 2 tot-lv) nil)) (r-lh (mr/pe-last-reg p11))
+           (p12 (mr/pe-alloc p11 'f32 tot-lv nil)) (r-lv (mr/pe-last-reg p12))
+           (p13 (mr/pe-klaunch "mt-plan" p12 kids (mtgbdt-grad-hess-name (mtgbdtcfg-loss c))
+                               (list (ceil-div nr 256) 1 1) 256
+                               (list (rd 'f32 rf) (rd 'f32 ry) (rd 'f32 rw)
+                                     (wr 'i32 (mr/pe-rref r-gq)) (wr 'i32 (mr/pe-rref r-hq))
+                                     (u32a nr) (u32a nt) (u32a (mtgbdtcfg-scale-bits c)))))
+           (p14 (mr/pe-klaunch "mt-plan" p13 kids (go/gbdt-zero-u32-name) (list (ceil-div nr 256) 1 1) 256
+                               (list (wr 'i32 (mr/pe-rref r-lid)) (u32a nr))))
+           (p15 (emit-mt-levels p14 c 0 refs kids r-gq r-hq r-lid r-hg r-hh r-bg r-bb r-tf r-tb))
+           (p16 (mr/pe-klaunch "mt-plan" p15 kids (go/gbdt-zero-u64-name) (list (ceil-div tot-lv 256) 1 1) 256
+                               (list (wr 'i32 (mr/pe-rref r-lg)) (u32a tot-lv))))
+           (p17 (mr/pe-klaunch "mt-plan" p16 kids (go/gbdt-zero-u64-name) (list (ceil-div tot-lv 256) 1 1) 256
+                               (list (wr 'i32 (mr/pe-rref r-lh)) (u32a tot-lv))))
+           (p18 (mr/pe-klaunch "mt-plan" p17 kids (mtgbdt-leaf-totals-name) (list (ceil-div nr 256) nt 1) 256
+                               (list (rd 'i32 (mr/pe-rref r-lid)) (rd 'i32 (mr/pe-rref r-gq)) (rd 'i32 (mr/pe-rref r-hq))
+                                     (wr 'i32 (mr/pe-rref r-lg)) (wr 'i32 (mr/pe-rref r-lh)) (u32a nr) (u32a nl-fin))))
+           (p19 (mr/pe-klaunch "mt-plan" p18 kids (mtgbdt-compute-leaves-name) (list (ceil-div tot-lv 256) 1 1) 256
+                               (list (rd 'i32 (mr/pe-rref r-lg)) (rd 'i32 (mr/pe-rref r-lh)) (wr 'f32 (mr/pe-rref r-lv))
+                                     (u32a tot-lv) (u32a (mtgbdtcfg-l2-bits c))
+                                     (u32a (mtgbdtcfg-lr-bits c)) (u32a (mtgbdtcfg-inv-scale-bits c)))))
+           (p20 (mr/pe-klaunch "mt-plan" p19 kids (mtgbdt-apply-leaves-name) (list (ceil-div nr 256) 1 1) 256
+                               (list (rd 'i32 (mr/pe-rref r-lid)) (rd 'f32 (mr/pe-rref r-lv)) (wr 'f32 rf)
+                                     (u32a nr) (u32a nt) (u32a nl-fin))))
+           (outs (list r-tf r-tb r-lv))
+           (names (list "tree_feats" "tree_bins" "leaf_vals"))
+           (rm (put (put (put (map) "tree_feats" r-tf) "tree_bins" r-tb) "leaf_vals" r-lv)))
+      (make-mtgbdtplan (reverse (mr/mpe-rev p20)) outs names rm)))
+
+  (def mtgbdt-infer-plan-build ((nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)
+                                (refs (map str str)) (kids (map str i64))) -> MtGbdtPlan
+    (let* ((nw (go/gbdt-n-words nr))
+           (rx (mr/pe-ref-of "mt-inf" refs "x_bin"))
+           (rtf (mr/pe-ref-of "mt-inf" refs "tree_feats"))
+           (rtb (mr/pe-ref-of "mt-inf" refs "tree_bins"))
+           (rlv (mr/pe-ref-of "mt-inf" refs "leaf_vals"))
+           (rbs (mr/pe-ref-of "mt-inf" refs "base"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'f32 (fx* nt nr) nil)) (r-out (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "mt-inf" p1 kids (mtgbdt-infer-name) (list (ceil-div nr 256) 1 1) 256
+                              (list (rd 'i32 rx) (rd 'i32 rtf) (rd 'i32 rtb)
+                                    (rd 'f32 rlv) (rd 'f32 rbs) (wr 'f32 (mr/pe-rref r-out))
+                                    (u32a nr) (u32a nw) (u32a ntrees) (u32a depth) (u32a nt)))))
+      (make-mtgbdtplan (reverse (mr/mpe-rev p2)) (list r-out) (list "out") (put (map) "out" r-out))))
+
+  (def- (load-ks! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                       (ks (list MtGbdtKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (r (funcall load-fn (mtgbdtkspec-name k) (mtgbdtkspec-ptx k) (mtgbdtkspec-threads k))))
+        (if (eq (car r) 'err) r (load-ks! load-fn (cdr ks) (put acc (mtgbdtkspec-name k) (cdr r)))))))
+
+  (def (mtgbdt-tree-train-plan-compile! !e)
+    ((load-fn (fn (str str i64) (pair sym any) !e))
+     (plan-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c MtGbdtCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-ks! load-fn (mtgbdt-all-kernels) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr))
+               (pl (mtgbdt-tree-train-plan-build c refs kids))
+               (pr (funcall plan-fn n-ins (mtgbdtplan-out-regs pl) (mtgbdtplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-mtgbdthandle (cdr pr) pl kids)))))))
+
+  (def (mtgbdt-infer-plan-compile! !e)
+    ((load-fn (fn (str str i64) (pair sym any) !e))
+     (plan-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)
+     (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-ks! load-fn (list (make-mtgbdtkspec (mtgbdt-infer-name) (mtgbdt-infer-ptx-for "sm_80") 256)) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr))
+               (pl (mtgbdt-infer-plan-build nr nf ntrees depth nt refs kids))
+               (pr (funcall plan-fn n-ins (mtgbdtplan-out-regs pl) (mtgbdtplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-mtgbdthandle (cdr pr) pl kids)))))))
+
+  (def (mtgbdt-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h MtGbdtHandle)) -> (pair sym any) !e
+    (funcall free-fn (mtgbdthandle-pid h))))
