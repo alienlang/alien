@@ -192,6 +192,58 @@ private fun xaAirRtW1sHofRoutinesPart01(): Any? {
             ),
             "->",
             listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf("u>", "nenv", 67108859L),
+                listOf("tailcall", "rt_w1s_alloc_clo_slow", "fn_ptr", "arity", "nenv", "self_val")
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("totb", "i64", listOf("+", 40L, listOf("shl", "nenv", 3L))),
+                    listOf("p", "i64", listOf("hp-get")),
+                    listOf("nxt", "i64", listOf("+", "p", "totb"))
+                ),
+                listOf(
+                    "if",
+                    listOf("or", listOf("u<", "nxt", "p"), listOf("u>", "nxt", listOf("hl-get"))),
+                    listOf("tailcall", "rt_w1s_alloc_clo_slow", "fn_ptr", "arity", "nenv", "self_val")
+                ),
+                listOf("hp-set", "nxt"),
+                listOf(
+                    "let",
+                    listOf(listOf("pp", "ptr", listOf("i64->ptr", "p"))),
+                    listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "totb", 8L), 32L)),
+                    listOf("store", "i64", "pp", 8L, "fn_ptr"),
+                    listOf("store", "i64", "pp", 16L, "arity"),
+                    listOf("store", "i64", "pp", 24L, "nenv"),
+                    listOf("store", "val", "pp", 32L, "self_val"),
+                    listOf(
+                        "let",
+                        listOf(listOf("i", "i64", 0L)),
+                        listOf(
+                            "while",
+                            listOf("<", "i", "nenv"),
+                            listOf("storex", "val", "pp", "i", 8L, 40L, listOf(null)),
+                            listOf("set!", "i", listOf("+", "i", 1L))
+                        )
+                    ),
+                    listOf("ret", listOf("i64->val", listOf("or", "p", 4L)))
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1s_alloc_clo_slow",
+            listOf(
+                listOf("fn_ptr", "i64"),
+                listOf("arity", "i64"),
+                listOf("nenv", "i64"),
+                listOf("self_val", "val")
+            ),
+            "->",
+            listOf("val"),
             listOf(
                 "if",
                 listOf("or", listOf("<", "nenv", 0L), listOf(">", "nenv", 67108864L)),
@@ -959,11 +1011,40 @@ private fun xaAirRtW1sHofRoutinesPart03(): Any? {
                     listOf("acc", "val", "acc_in"),
                     listOf("sb", "i64", listOf("tc-load", "sandbox"))
                 ),
-                listOf("if", listOf("==", "sb", 2L), listOf("call-void", "rt_sandbox_tick")),
                 listOf(
-                    "while",
+                    "if",
+                    listOf("==", "sb", 2L),
+                    listOf(
+                        "progn",
+                        listOf("call-void", "rt_sandbox_tick"),
+                        listOf(
+                            "while",
+                            listOf("==", listOf("and", listOf("val->i64", "cur"), 7L), 1L),
+                            listOf("call-void", "rt_sandbox_tick"),
+                            listOf(
+                                "let",
+                                listOf(
+                                    listOf(
+                                        "hd",
+                                        "val",
+                                        listOf("load", "val", listOf("i64->ptr", listOf("-", listOf("val->i64", "cur"), 1L)), 8L)
+                                    ),
+                                    listOf(
+                                        "tl",
+                                        "val",
+                                        listOf("load", "val", listOf("i64->ptr", listOf("-", listOf("val->i64", "cur"), 1L)), 16L)
+                                    )
+                                ),
+                                listOf("set!", "acc", listOf("call", "rt_b_cons", "hd", "acc")),
+                                listOf("set!", "cur", "tl")
+                            )
+                        ),
+                        listOf("ret", "acc")
+                    )
+                ),
+                listOf(
+                    "if",
                     listOf("==", listOf("and", listOf("val->i64", "cur"), 7L), 1L),
-                    listOf("if", listOf("==", "sb", 2L), listOf("call-void", "rt_sandbox_tick")),
                     listOf(
                         "let",
                         listOf(
@@ -979,7 +1060,7 @@ private fun xaAirRtW1sHofRoutinesPart03(): Any? {
                             )
                         ),
                         listOf("set!", "acc", listOf("call", "rt_b_cons", "hd", "acc")),
-                        listOf("set!", "cur", "tl")
+                        listOf("tailcall", "rt_w1s_rev_copy", "tl", "acc")
                     )
                 ),
                 listOf("ret", "acc")
@@ -1081,9 +1162,9 @@ private fun xaAirRtW1sHofRoutinesPart04(): Any? {
                             listOf("ns", "i64", listOf("tc-load", "nursery-start")),
                             listOf("ne", "i64", listOf("tc-load", "nursery-end")),
                             listOf("ab", "i64", listOf("tc-load", "arena-base")),
-                            listOf("lo", "i64", listOf("if", listOf("u<=", "ab", "ns"), "ns", "ab")),
+                            listOf("lo", "i64", listOf("select", listOf("u<=", "ab", "ns"), "ns", "ab")),
                             listOf("lo1", "i64", listOf("+", "lo", 1L)),
-                            listOf("span", "i64", listOf("if", listOf("u>=", "lo", "ne"), 0L, listOf("-", "ne", "lo")))
+                            listOf("span", "i64", listOf("select", listOf("u>=", "lo", "ne"), 0L, listOf("-", "ne", "lo")))
                         ),
                         listOf(
                             "if",

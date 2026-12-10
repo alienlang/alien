@@ -2450,7 +2450,8 @@ def xrt_mt_ml_jobs(cfg):
         xrt_cmd_job("a64-scalar-codegen", "", xrt_aln_script(repo, "tests/multi_target/a64_scalar_codegen_test.aln", None), env, wd, 300),
         xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180),
         xrt_cmd_job("gc-los-nonmoving", "", xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", None), env, wd, 180),
-        xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180)
+        xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180),
+        xrt_cmd_job("rt-gc-num-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_gc_num_perf_test.aln", None), env, wd, 180)
     ]
 
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
