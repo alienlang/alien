@@ -367,7 +367,32 @@ func xarT21aTestRun(td any) bool {
 			return xarT21aHasAll(cast, []any{"(newtype userid i64)", "(make-userid 20)", "(userid-val a)"})
 		},
 	)
-	thOk := xarThreadBadHeadP("newtype")
+	thOk := alAnd(
+		xarThreadBadHeadP("newtype"),
+		func() any {
+			return alAnd(
+				xarThreadBadHeadP("pack-dyn"),
+				func() any {
+					return alAnd(
+						xarThreadBadHeadP("quasiquote"),
+						func() any {
+							return alAnd(
+								xarThreadBadHeadP("unquote"),
+								func() any {
+									return alAnd(
+										xarThreadBadHeadP("unquote-splicing"),
+										func() any {
+											return xarThreadBadHeadP("defmacro")
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	pyOk := xarStRunPy(td, "t21a py", py, "print(run_nt())", "42")
 	jsOk := xarStRunJs(td, "t21a js", js, "console.log(runNt().toString());", "42")
 	tsOk := xarT21aCheckTsc(td, "t21a_nt", ts)

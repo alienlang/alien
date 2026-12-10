@@ -5698,6 +5698,11 @@ template <typename A = AlVal>
     al_equal(hn, "case") ||
     al_equal(hn, "match") ||
     al_equal(hn, "recv-match") ||
+    al_equal(hn, "if-some") ||
+    al_equal(hn, "when-some") ||
+    al_equal(hn, "if-match") ||
+    al_equal(hn, "when-match") ||
+    al_equal(hn, "pack-dyn") ||
     al_equal(hn, "let") ||
     al_equal(hn, "let*") ||
     al_equal(hn, "par-let") ||
