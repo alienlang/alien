@@ -31,9 +31,9 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, and Python views via `alien-render --lang py`.
 - **GPU Kernel Hackers**:
   - *Jump to*: [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2).
-  - *More GPU sections*: [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [NVIDIA A100 GPU Stack](#nvidia-a100-gpu-stack-1369-0-spill-ptx-kernels).
+  - *More GPU sections*: [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [NVIDIA A100 GPU Stack](#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels).
   - *Kernels & DSL*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, and C++20 views (`alien-render --lang cpp`).
-  - *CUDA Runtime*: 158 PTX modules/variants (1,369 0-spill kernels via `audit-all-ptx-sass.aln` & `m10_ptx_hygiene_test.aln`), cuBLASLt, CUDA Graphs, and multi-stream overlap.
+  - *CUDA Runtime*: 161 PTX modules/variants (1,380 0-spill kernels via `audit-all-ptx-sass.aln` & `m10_ptx_hygiene_test.aln`), cuBLASLt, CUDA Graphs, and multi-stream overlap.
 - **Distributed Systems Engineers** -> [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers)
   - Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives).
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
@@ -1930,9 +1930,9 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 ---
 
 <a id="phase-2-nvidia-a100-gpu-stack-445-0-spill-ptx-kernels"></a>
-## NVIDIA A100 GPU Stack (1,369 0-Spill PTX Kernels)
+## NVIDIA A100 GPU Stack (1,380 0-Spill PTX Kernels)
 
-The NVIDIA GPU stack integrates **158 self-contained built-in and generated CUDA PTX modules/variants** (`1,369` kernel entries).
+The NVIDIA GPU stack integrates **161 self-contained built-in and generated CUDA PTX modules/variants** (`1,380` kernel entries).
 
 All modules are audited by [`tools/scripts/audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) and [`tests/ml/m10_ptx_hygiene_test.aln`](../tests/ml/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`, `sm_89`, and `sm_90`.
 

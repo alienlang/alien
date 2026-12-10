@@ -631,7 +631,7 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
   - **3.01x** faster MiniGPT training on CPU
   - **2.79x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
-  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,369** direct zero-spill PTX kernels
+  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,380** direct zero-spill PTX kernels
   - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
@@ -1150,13 +1150,13 @@ make check        # Full gate: test + examples + formal proof verification
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/`](lib/README.md) (`1,830+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
+  - [`lib/`](lib/README.md) (`1,860+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
 - [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), AlienDB Mobile (`ext/db_mobile/`), real-time audio (`ext/audio_rt/`, [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)), and AlienGames (`ext/game/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 18 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)), and AlienGames (`examples/games/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and rendered views ([`docs/rendered/`](docs/rendered/)).
 - [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency (`bench/acr/`), and proof suites (`bench/verify/`).
-  - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), `bench/games/`.
+  - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/ml_mobile/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), `bench/games/`.
 - [`tests/`](tests/): 24-phase compiler/runtime suite (`tests/regress/`) and per-pillar test, fuzz, and chaos suites.
-  - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
+  - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.

@@ -1,4 +1,4 @@
-# AlienBrowser V13 on AlienTouch
+# AlienBrowser V16 on AlienTouch
 
 This native, zero-WebView AlienTouch example targets **AlienTouch Wave 19E** (`--release --aot-only --a11y-strict`) with canonical Android/iOS accessibility roles (`"header"`, `"button"`, `"text"`), Layout Engine v2 flex-wrap toolbars with live LTR/RTL mirroring (`pack-layout-flags`), `prefers-color-scheme` Dark/Light theme toggling, a Find-in-Page bar (toggle, `Match cur/total` counter, `Next`, and `Close` actions), an Omnibox instant bookmark/history prefix filter, a multi-line quick-note textarea with live preview (`max-lines = 4`), a simulated offline ADMC v1 sync fixture (`Sim Sync ADMC` button + `Standby (0 B / 256 KiB)` / `Simulated sync OK` pill), and four tabs: **Article**, **Reader**, **Media** (consolidated PDF page fixture and WAV track fixture controls), and **Shield** (`AOSN1 + AOSD1`, TLS 1.3, 0 WebView). Bookmarks and simulated sync taps operate strictly on bundled offline fixtures, never live network requests.
 
@@ -8,11 +8,11 @@ The standalone zero-VM Pure Profile DSL demo packs UI flags (including ADMC v1 s
 
 Bit-packing UI toggles, media counters, and ADMC v1 sync passes into `Ui-flags` and sharing `box-style`, `ctrl-style`, `a11y-btn`, `a11y-field`, and `label` keeps all five mobile artifacts compact while adding the multi-line quick-note textarea preview and ADMC v1 sync status pill:
 
-- AMBC bytecode (`app.ambc`): **11,283 bytes** raw / **5,576 bytes** gzip9 (target: `< 12 KiB` raw / `< 6 KiB` gzip9).
-- Generated `--aot-only` C11 source (`app.c`): **172,259 bytes** raw / **17,180 bytes** gzip9; Apple Clang `-O2` object **45,528 bytes** (target: `< 180 KiB` raw C11 / `< 20 KiB` gzip9, `< 48 KiB` `-O2` object; compiles cleanly with `cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1` and passes fail-closed `nm -g` audit with **0 VM/reload/tape symbols**).
-- Direct Native iOS `arm64` Mach-O relocatable (`ios-arm64.o`, `emit_arm64.aln ... ios`): **34,514 bytes** raw / **13,587 bytes** gzip9 (target: `< 40 KiB` raw / `< 16 KiB` gzip9).
-- Direct Native Android `AArch64` ELF64 relocatable (`android-arm64.o`, `emit_arm64.aln ... android`): **40,128 bytes** raw / **14,102 bytes** gzip9 (target: `< 44 KiB` raw / `< 16 KiB` gzip9).
-- Direct Wasm32 AOT (`app.aot.wasm`, `emit_wasm.aln`): **21,639 bytes** raw / **7,351 bytes** gzip9 (target: `< 24 KiB` raw / `< 8 KiB` gzip9; 0 WASI/JS/DOM imports; imports only the AlienTouch `env` runtime ABI).
+- AMBC bytecode (`app.ambc`): **11,659 bytes** raw / **5,740 bytes** gzip9 (target: `< 12 KiB` raw / `< 6 KiB` gzip9).
+- Generated `--aot-only` C11 source (`app.c`): **179,571 bytes** raw / **17,750 bytes** gzip9; Apple Clang `-O2` object **46,464 bytes** (`18,417 bytes` gzip9; target: `< 180 KiB` raw C11 / `< 20 KiB` gzip9, `< 48 KiB` `-O2` object; compiles cleanly with `cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1` and passes fail-closed `nm -g` audit with **0 VM/reload/tape symbols**).
+- Direct Native iOS `arm64` Mach-O relocatable (`ios-arm64.o`, `emit_arm64.aln ... ios`): **37,454 bytes** raw / **14,390 bytes** gzip9 (target: `< 40 KiB` raw / `< 16 KiB` gzip9).
+- Direct Native Android `AArch64` ELF64 relocatable (`android-arm64.o`, `emit_arm64.aln ... android`): **43,320 bytes** raw / **14,913 bytes** gzip9 (target: `< 44 KiB` raw / `< 16 KiB` gzip9).
+- Direct Wasm32 AOT (`app.aot.wasm`, `emit_wasm.aln`): **16,714 bytes** raw / **7,168 bytes** gzip9 (target: `< 24 KiB` raw / `< 8 KiB` gzip9; 0 WASI/JS/DOM imports; imports only the AlienTouch `env` runtime ABI).
 
 Both direct ARM64 objects expose `alien_browser_vtable`, `alien_browser_get_vtable`, and `alien_browser_surface_profile` (leading `_` on Mach-O). These are link inputs for native iOS/Android hosts, not standalone signed executables.
 
