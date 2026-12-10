@@ -13,7 +13,10 @@
 
 #include "adsp_abi.h"
 #include "apple/adsp_coreaudio.h"
+#include "apple/adsp_coreaudio_duplex.h"
 #include "android/adsp_aaudio.h"
+#include "android/adsp_aaudio_duplex.h"
+#include "native/adsp_fifo.h"
 #include "native/adsp_gate.h"
 
 ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);
@@ -962,6 +965,238 @@ static void test_hardening_regressions(void) {
   adsp_slab_free(amgr.slab, amgr.slab_bytes, amgr.slab_mlocked);
 }
 
+/* ---- Duplex hardening regressions: AAudio over-read/xrun-underflow, CoreAudio non-finite ts, init invariants ---- */
+struct dup_spy_slab {
+  float last_val0;
+  uint32_t total_frames;
+};
+
+static uint32_t dup_spy_abi(void) { return ADSP_ABI_VERSION_V1; }
+static uint64_t dup_spy_hash(void) { return 0x44555031ull; }
+static uint32_t dup_spy_sbytes(void) { return (uint32_t)sizeof(struct dup_spy_slab); }
+static uint32_t dup_spy_salign(void) { return 128u; }
+static uint32_t dup_spy_mframes(void) { return 64u; }
+static uint32_t dup_spy_cin(void) { return 3u; }
+static uint32_t dup_spy_cout(void) { return 2u; }
+static uint32_t dup_spy_lat(void) { return 0u; }
+static uint32_t dup_spy_rcap(void) { return 16u; }
+static int32_t dup_spy_init(void *s, uint32_t sr) { (void)sr; memset(s, 0, sizeof(struct dup_spy_slab)); return 0; }
+static int32_t dup_spy_ps(void *s, uint32_t id, double v) { (void)s; (void)id; (void)v; return 0; }
+static int32_t dup_spy_ts(void *s, uint32_t id, const float *d, uint32_t n) { (void)s; (void)id; (void)d; (void)n; return 0; }
+static int32_t dup_spy_bs(void *s, uint32_t id, const double *d, uint32_t n) { (void)s; (void)id; (void)d; (void)n; return 0; }
+static int32_t dup_spy_pf(const void *s) { (void)s; return 0; }
+static int32_t dup_spy_pos(const void *s, uint32_t *o) { (void)s; if (o) *o = 0u; return 0; }
+static int32_t dup_spy_rp(void *s, const struct adsp_event *e, uint32_t n) { (void)s; (void)e; (void)n; return 0; }
+static int32_t dup_spy_proc(void *s, const float *const *in, float *const *out, uint32_t n) {
+  struct dup_spy_slab *st = (struct dup_spy_slab *)s;
+  if (n > 0u) st->last_val0 = in[2][0];
+  st->total_frames += n;
+  for (uint32_t c = 0u; c < 2u; c++) memset(out[c], 0, (size_t)n * sizeof(float));
+  return 0;
+}
+static int32_t dup_spy_proci(void *s, const float *in, float *out, uint32_t n) {
+  (void)s; (void)in; memset(out, 0, (size_t)n * 2u * sizeof(float)); return 0;
+}
+
+struct dup_mock_in { int32_t ret_val; int32_t xruns; int reads; };
+static int32_t dup_mock_read(void *u, void *st, float *dst, int32_t nf) {
+  (void)st;
+  struct dup_mock_in *m = (struct dup_mock_in *)u;
+  m->reads++;
+  if (dst && nf > 0) memset(dst, 0, (size_t)nf * sizeof(float));
+  return m->ret_val;
+}
+static int32_t dup_mock_xrun(void *u, void *st) { (void)st; return ((struct dup_mock_in *)u)->xruns; }
+static int32_t dup_ca_pull(void *u, uint32_t nf, const struct adsp_ca_timestamp *ts, float *const *ch, uint32_t nc) {
+  (void)u; (void)ts;
+  for (uint32_t c = 0u; c < nc; c++) memset(ch[c], 0, (size_t)nf * sizeof(float));
+  return ADSP_CA_OK;
+}
+
+static void test_duplex_hardening_regressions(void) {
+  struct adsp_kernel_vtable dvt = {
+    dup_spy_abi, dup_spy_hash, dup_spy_sbytes, dup_spy_salign, dup_spy_mframes, dup_spy_cin, dup_spy_cout,
+    dup_spy_lat, dup_spy_rcap, dup_spy_init, dup_spy_ps, dup_spy_ts, dup_spy_bs, dup_spy_pf, dup_spy_pos,
+    dup_spy_rp, dup_spy_proc, dup_spy_proci
+  };
+  struct dup_spy_slab slab;
+  memset(&slab, 0, sizeof(slab));
+
+  struct adsp_spsc_fifo cap, far, snd, bad_f;
+  float b1[512], b2[512], b3[512];
+  adsp_fifo_init(&cap, b1, 512u, 1u);
+  adsp_fifo_init(&far, b2, 512u, 1u);
+  adsp_fifo_init(&snd, b3, 512u, 1u);
+  memset(&bad_f, 0, sizeof(bad_f));
+  bad_f.chans = 1u;
+
+  struct dup_mock_in mi = { 0, 0, 0 };
+  struct adsp_aa_input_ops ops = { &mi, dup_mock_read, dup_mock_xrun, NULL };
+  struct adsp_aa_duplex_ctx aa_ctx;
+  struct adsp_aa_duplex_account acct;
+  memset(&acct, 0, sizeof(acct));
+
+  /* 1. Init validation: sample_rate == 0, aliased FIFOs, invalid FIFO struct, inverted watermarks must fail. */
+  CHECK(adsp_aa_duplex_ctx_init(&aa_ctx, &dvt, &slab, 0u, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, 0u, 0u,
+                                &cap, &far, &snd, NULL, &acct) == -1,
+        "AA duplex rejects sample_rate == 0");
+  CHECK(adsp_aa_duplex_ctx_init(&aa_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, 0u, 0u,
+                                &cap, &cap, &snd, NULL, &acct) == -1,
+        "AA duplex rejects aliased FIFOs");
+  CHECK(adsp_aa_duplex_ctx_init(&aa_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, 0u, 0u,
+                                &bad_f, &far, &snd, NULL, &acct) == -1,
+        "AA duplex rejects uninitialized FIFO");
+  CHECK(adsp_aa_duplex_ctx_init(&aa_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, 200u, 100u,
+                                &cap, &far, &snd, NULL, &acct) == -1,
+        "AA duplex rejects fifo_low_water > fifo_high_water");
+
+  /* 2. AAudio over-returning read_nonblocking (r = 256 > to_read = 64 = h_max): no heap over-read, marks gap. */
+  CHECK(adsp_aa_duplex_ctx_init(&aa_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, NULL, &ops, 128u, 0u, 0u,
+                                &cap, &far, &snd, NULL, &acct) == 0,
+        "AA duplex init succeeds for over-read regression");
+  adsp_gate_open(&aa_ctx.gate);
+  mi.ret_val = 256;
+  float out_aa[64];
+  memset(out_aa, 0, sizeof(out_aa));
+  CHECK(adsp_aa_duplex_data_callback(&aa_ctx, out_aa, 64) == ADSP_AA_CONTINUE &&
+        adsp_fifo_avail_read(&cap) == 0u && slab.last_val0 == 0.0f,
+        "AA duplex clamps r > to_read without heap over-read and marks gap on frame 0");
+
+  /* 3. AAudio drain_on_xrun with got = 200 > remaining = 128: no uint32 underflow, bounded to input_capacity. */
+  memset(&acct, 0, sizeof(acct));
+  mi.reads = 0;
+  mi.xruns = 1;
+  mi.ret_val = 200;
+  float fill[512];
+  memset(fill, 0, sizeof(fill));
+  adsp_fifo_push(&cap, fill, 511u);
+  CHECK(adsp_aa_duplex_data_callback(&aa_ctx, out_aa, 64) == ADSP_AA_CONTINUE &&
+        mi.reads == 3 && acct.discarded_resync_frames == 640u,
+        "AA duplex drain_on_xrun clamps got <= ask and never underflows remaining");
+  adsp_aa_duplex_ctx_destroy(&aa_ctx);
+
+  /* 4. CoreAudio duplex init validation + non-finite (NaN/+Inf/-Inf) timestamp handling. */
+  struct adsp_ca_duplex_ctx ca_ctx;
+  struct adsp_ca_duplex_stats dstats;
+  memset(&dstats, 0, sizeof(dstats));
+  CHECK(adsp_ca_duplex_ctx_init(&ca_ctx, &dvt, &slab, 0u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL,
+                                &far, &snd, NULL, &dstats) == -1,
+        "CA duplex rejects sample_rate == 0");
+  CHECK(adsp_ca_duplex_ctx_init(&ca_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL,
+                                &far, &far, NULL, &dstats) == -1,
+        "CA duplex rejects aliased FIFOs");
+  CHECK(adsp_ca_duplex_ctx_init(&ca_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL,
+                                &bad_f, &snd, NULL, &dstats) == -1,
+        "CA duplex rejects uninitialized FIFO");
+  CHECK(adsp_ca_duplex_ctx_init(&ca_ctx, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL,
+                                &far, &snd, NULL, &dstats) == 0,
+        "CA duplex init succeeds for non-finite timestamp regression");
+  adsp_gate_open(&ca_ctx.gate);
+  float out_ca[64];
+  memset(out_ca, 0, sizeof(out_ca));
+  struct adsp_ca_buffer bufs[1] = {{ 1u, (uint32_t)sizeof(out_ca), out_ca }};
+  struct adsp_ca_buffer_list bl = { 1u, bufs };
+  uint32_t flags = 0u;
+  struct adsp_ca_timestamp ts_nan = { (double)NAN, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  struct adsp_ca_timestamp ts_inf = { (double)INFINITY, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  struct adsp_ca_timestamp ts_ninf = { -(double)INFINITY, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  struct adsp_ca_timestamp ts_ok = { 1000.0, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  CHECK(adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts_nan, 64u, &bl) == ADSP_CA_OK &&
+        ca_ctx.ts_baseline_valid == 0u,
+        "CA duplex ignores NaN timestamp without poisoning baseline");
+  CHECK(adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts_inf, 64u, &bl) == ADSP_CA_OK &&
+        ca_ctx.ts_baseline_valid == 0u &&
+        adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts_ninf, 64u, &bl) == ADSP_CA_OK &&
+        ca_ctx.ts_baseline_valid == 0u,
+        "CA duplex ignores +/-Inf timestamps without setting baseline");
+  CHECK(adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts_ok, 64u, &bl) == ADSP_CA_OK &&
+        ca_ctx.ts_baseline_valid == 1u && dstats.ts_discontinuities == 0u && ca_ctx.last_frame0_valid == 1u,
+        "CA duplex establishes clean baseline on next finite timestamp after NaN/Inf");
+  adsp_ca_duplex_ctx_destroy(&ca_ctx);
+}
+
+/* One malformed FIFO per fifo_struct_valid term (each passes every other term), each alias pair, the watermark
+ * boundaries, and the over-read gap mark on a callback that does not already carry the gate-open GAP. */
+static int dup_aa_init3(struct adsp_aa_duplex_ctx *c, const struct adsp_kernel_vtable *vt, void *slab,
+                        const struct adsp_aa_input_ops *ops, uint32_t lw, uint32_t hw, struct adsp_spsc_fifo *cf,
+                        struct adsp_spsc_fifo *ff, struct adsp_spsc_fifo *sf) {
+  return adsp_aa_duplex_ctx_init(c, vt, slab, 48000u, 64u, 1u, 1u, 1u, 1u, NULL, ops, 128u, lw, hw, cf, ff, sf, NULL, NULL);
+}
+
+static void test_duplex_hardening_pins(void) {
+  struct adsp_kernel_vtable dvt = {
+    dup_spy_abi, dup_spy_hash, dup_spy_sbytes, dup_spy_salign, dup_spy_mframes, dup_spy_cin, dup_spy_cout,
+    dup_spy_lat, dup_spy_rcap, dup_spy_init, dup_spy_ps, dup_spy_ts, dup_spy_bs, dup_spy_pf, dup_spy_pos,
+    dup_spy_rp, dup_spy_proc, dup_spy_proci
+  };
+  struct dup_spy_slab slab;
+  memset(&slab, 0, sizeof(slab));
+  static float b1[512], b2[512], b3[512], bx[1024];
+  struct adsp_spsc_fifo cap, far, snd, bad[9];
+  adsp_fifo_init(&cap, b1, 512u, 1u);
+  adsp_fifo_init(&far, b2, 512u, 1u);
+  adsp_fifo_init(&snd, b3, 512u, 1u);
+  for (int i = 0; i < 9; i++) adsp_fifo_init(&bad[i], bx, 512u, 1u);
+  bad[0].buf = NULL;                              /* only !buf rejects */
+  bad[1].cap_frames = 1u; bad[1].mask = 0u;       /* only cap_frames < 2 rejects */
+  bad[2].cap_frames = 0u; bad[2].mask = ~0u;      /* only cap_frames < 2 rejects (0 passes pow2 and mask) */
+  bad[3].cap_frames = 6u; bad[3].mask = 5u;       /* only the power-of-two term rejects */
+  bad[4].mask = 1023u;                            /* only mask == cap_frames - 1 rejects */
+  bad[5].chans = 2u;                              /* only the channel match rejects */
+  bad[6].wr_idx = 1000u;                          /* only wr_idx - rd_idx <= cap_frames rejects */
+  bad[7].rd_idx = 10u; bad[7].wr_idx = 5u;        /* only wrap-under wr_idx - rd_idx <= cap_frames rejects */
+  bad[8].wr_idx = 513u;                           /* only used == cap_frames + 1 (one past a full ring) rejects */
+  struct dup_mock_in mi = { 64, 0, 0 };
+  struct adsp_aa_input_ops ops = { &mi, dup_mock_read, dup_mock_xrun, NULL };
+  struct adsp_aa_duplex_ctx aa;
+  struct adsp_ca_duplex_ctx ca;
+  int rej = 0;
+  for (int i = 0; i < 9; i++) {
+    rej += dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &bad[i], &far, &snd) == -1;
+    rej += dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &cap, &bad[i], &snd) == -1;
+    rej += dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &cap, &far, &bad[i]) == -1;
+    rej += adsp_ca_duplex_ctx_init(&ca, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL, &bad[i], &snd, NULL, NULL) == -1;
+    rej += adsp_ca_duplex_ctx_init(&ca, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL, &far, &bad[i], NULL, NULL) == -1;
+  }
+  CHECK(rej == 45, "AA and CA duplex reject each malformed FIFO term (incl. inconsistent ring indices) in every FIFO slot");
+  struct adsp_spsc_fifo full_f, wrap_f;
+  adsp_fifo_init(&full_f, bx, 512u, 1u);
+  full_f.wr_idx = 512u;
+  adsp_fifo_init(&wrap_f, bx, 512u, 1u);
+  wrap_f.rd_idx = 0xfffffffeu;
+  wrap_f.wr_idx = 2u;
+  int ok_full = dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &full_f, &far, &snd) == 0;
+  if (ok_full) adsp_aa_duplex_ctx_destroy(&aa);
+  int ok_wrap = adsp_ca_duplex_ctx_init(&ca, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL, &wrap_f, &snd, NULL, NULL) == 0;
+  if (ok_wrap) adsp_ca_duplex_ctx_destroy(&ca);
+  int ok_full_ca = adsp_ca_duplex_ctx_init(&ca, &dvt, &slab, 48000u, 64u, 1u, 1u, 1u, 1u, dup_ca_pull, NULL, &full_f, &snd, NULL, NULL) == 0;
+  if (ok_full_ca) adsp_ca_duplex_ctx_destroy(&ca);
+  int ok_wrap_aa = dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &wrap_f, &far, &snd) == 0;
+  if (ok_wrap_aa) adsp_aa_duplex_ctx_destroy(&aa);
+  CHECK(ok_full && ok_wrap && ok_full_ca && ok_wrap_aa,
+        "AA and CA duplex each accept full-ring (used == cap) and u32-wrapped valid FIFO indices");
+  CHECK(dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &cap, &far, &cap) == -1 &&
+        dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &cap, &far, &far) == -1,
+        "AA duplex rejects cap == send and far == send aliasing");
+  int ok_eq = dup_aa_init3(&aa, &dvt, &slab, &ops, 100u, 100u, &cap, &far, &snd) == 0;
+  if (ok_eq) adsp_aa_duplex_ctx_destroy(&aa);
+  int ok_lo = dup_aa_init3(&aa, &dvt, &slab, &ops, 100u, 0u, &cap, &far, &snd) == 0;
+  if (ok_lo) adsp_aa_duplex_ctx_destroy(&aa);
+  CHECK(ok_eq && ok_lo, "AA duplex accepts fifo_low_water == fifo_high_water and a low water with high water 0 (off)");
+  /* Gap mark: callback 1 consumes the gate-open GAP with a conforming read; callback 2's read over-returns. */
+  CHECK(dup_aa_init3(&aa, &dvt, &slab, &ops, 0u, 0u, &cap, &far, &snd) == 0, "AA duplex init for the gap-mark pin");
+  adsp_gate_open(&aa.gate);
+  float out[64];
+  memset(out, 0, sizeof(out));
+  int r1 = adsp_aa_duplex_data_callback(&aa, out, 64) == ADSP_AA_CONTINUE && slab.last_val0 == 0.0f;
+  int r2 = adsp_aa_duplex_data_callback(&aa, out, 64) == ADSP_AA_CONTINUE && slab.last_val0 == 1.0f;
+  mi.ret_val = 256;
+  int r3 = adsp_aa_duplex_data_callback(&aa, out, 64) == ADSP_AA_CONTINUE && slab.last_val0 == 0.0f &&
+           adsp_fifo_avail_read(&cap) == 0u;
+  CHECK(r1 && r2 && r3, "AA duplex over-returning read marks a gap even when the gate carries no GAP");
+  adsp_aa_duplex_ctx_destroy(&aa);
+}
+
 int main(void) {
   test_startup_unready_and_signal_accuracy();
   test_validity_bus_and_planar_bridge();
@@ -971,6 +1206,8 @@ int main(void) {
   test_aa_manager_full();
   test_concurrent_restart_stress();
   test_hardening_regressions();
+  test_duplex_hardening_regressions();
+  test_duplex_hardening_pins();
   if (g_fails == 0) {
     printf("[OK] native_shim_test: all CoreAudio, AAudio, validity-bus, and section 8.6 checks passed\n");
     return 0;
