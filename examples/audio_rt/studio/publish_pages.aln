@@ -154,4 +154,5 @@
                   (str na) " offline CSP-clean assets in " out-dir))
       0)))
 
-(run-publish-check)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (run-publish-check))
