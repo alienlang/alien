@@ -338,7 +338,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Return the single-line CLI usage string for alien-link.
 [[nodiscard]] std::string xal_usage_line() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -407,11 +407,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         a64_lse
       );
       const auto target = al_at_c<8>(opts);
-      if ((!(al_equal(a64_lse, ""))) && (!(al_equal(target, "aarch64-linux")))) {
-        (void)(al_print(al_cat("ERROR: ", (al_equal(a64_lse, "off") ? "--no-a64-lse" : "--a64-lse"), " is only supported on --target aarch64-linux")));
+      if ((!(al_equal(a64_lse, ""))) &&
+        (!(al_equal(target, "aarch64-linux") || al_equal(target, "aarch64-apple-darwin")))) {
+        (void)(al_print(al_cat("ERROR: ", (al_equal(a64_lse, "off") ? "--no-a64-lse" : "--a64-lse"), " is only supported on --target aarch64-linux or aarch64-apple-darwin")));
+        return int64_t{1};
+      } else if (al_equal(target, "aarch64-apple-darwin") &&
+        (!(al_equal(al_vec_get_or(opts, int64_t{13}, ""), "")))) {
+        (void)(al_print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link"));
         return int64_t{1};
       } else if (al_equal(man, "") || al_equal(out_elf, "") || al_equal(comp, "")) {
-        (void)(al_print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"));
+        (void)(al_print("ERROR: --manifest, --out-elf/--out, and --compiler are required unless --self-test is set"));
         return int64_t{1};
       } else {
         const auto cdir = al_if(al_equal(cdir0, ""), [&]() { return xal_path_join(xal_path_dirname(out_elf), ".xao_cache"); }, [&]() { return cdir0; });

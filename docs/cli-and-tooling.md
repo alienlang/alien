@@ -456,6 +456,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--lib-dir <dir>`:** Additional trusted search root for `(import ...)` modules.
 - **`--xao-cache <dir>`:** Incremental `.xao` object cache via `alien-link`.
 - **`--auto-xao`:** Auto incremental `.xao` cache in `<entry_dir>/.alien_xao_cache`. Cannot be combined with `--aln-manifest`.
+- **`--mod-cache [dir]`:** Opt-in all-target content-addressed module frontend and single-output artifact cache (auto-defaults to a private mode-`0700` directory under `$ALIEN_MOD_CACHE`, `$ALIEN_DERIVED_CACHE/modcache`, `$XDG_CACHE_HOME/alien-modcache`, `$HOME/.cache/alien-modcache`, `$HOME/.alien-modcache`, or `$XDG_RUNTIME_DIR/alien-modcache`; never falls back to shared `/tmp`, refuses unsafe/non-`0700`/symlinked explicit directories, and honors `NO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, and `ALIEN_SCRIPT_NO_CACHE=1`). Caches per-module import metadata, parsed compiler input forms on `--out-obj` builds, and eligible single-output builds (verified on Linux ELF, Apple Silicon Mach-O `.o`, and Wasm32) using verified CLI/compiler SHA-256 digests, a deny-by-default flag allowlist, key-bound SHA-256 checksums, atomic staged output writes, and bounded pruning.
 - **`--xao-linker <path>` / `--workers <N>`:** Override `alien-link` binary path / parallel compile workers for `--xao-cache`.
 - **`--compiler`, `--native-compiler <path>`:** Native Stage-2 compiler binary (auto-probes `alien-compiler`, `xa_stage2`).
 - **`--`:** End of options; arguments after `--` are rejected by `alien` (use `--args` for function arguments).
@@ -720,10 +721,10 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 ### `alien-link` Flags
 
 - **`--manifest <file>`:** Newline-delimited list of `.aln` module files to compile and link.
-- **`--out-elf <path>`:** Output static ELF64 binary path.
+- **`--out-elf <path>` / `--out <path>`:** Output static ELF64 binary path (or Apple Silicon Mach-O executable / deterministic BSD `__.SYMDEF SORTED` `.a` archive under `--target aarch64-apple-darwin`).
 - **`--compiler <path>`:** Path to `alien-compiler`.
-- **`--cache-dir <dir>`:** Incremental `.xao` cache directory.
-- **`--target <x86_64-linux\|aarch64-linux>`:** Target architecture of the `XAO7` objects and output binary (default `x86_64-linux`; aliases `x86-64-linux`, `aarch64`, `arm64-linux`, `arm64`; cache keys and plan/signature indices are isolated per target).
+- **`--cache-dir <dir>`:** Incremental `.xao` / Mach-O object cache directory.
+- **`--target <x86_64-linux\|aarch64-linux\|aarch64-apple-darwin>`:** Target architecture of the cached objects and output binary (default `x86_64-linux`; aliases `x86-64-linux`, `aarch64`, `arm64-linux`, `arm64`, `arm64-darwin`, `macos-arm64`; cache keys and plan/signature indices are isolated per target). Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata and the topologically ordered whole-program ARM64 Mach-O `.o` object (`MH_SUBSECTIONS_VIA_SYMBOLS`; `--acr`/`--acr-coop` are rejected); on macOS it links directly with `clang -arch arm64 -Wl,-dead_strip`, and on Linux it writes a deterministic BSD `__.SYMDEF SORTED` `.a` archive plus `<out>.darwin-link.json`.
 - **`--workers <0..64>`:** Parallel compile worker count.
 - **`--bss-size <N>`:** Override `.bss` size.
 - **`--strict-types`:** Compile user units with `--strict-types` (uses isolated cache keys; mutually exclusive with `--no-typecheck`).

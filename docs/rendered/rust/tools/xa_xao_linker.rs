@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -89,11 +89,14 @@ pub fn xa_cli_main() -> i64 {
                 a64_lse
             );
             let target = al_at(opts, 8);
-            if ((!(a64_lse == "")) && (!(target == "aarch64-linux"))) {
-                print(concat("ERROR: ", (if (a64_lse == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on --target aarch64-linux"));
+            if ((!(a64_lse == "")) && (!((target == "aarch64-linux") || (target == "aarch64-apple-darwin")))) {
+                print(concat("ERROR: ", (if (a64_lse == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on --target aarch64-linux or aarch64-apple-darwin"));
+                1
+            } else if ((target == "aarch64-apple-darwin") && (!(al_vec_get_or(opts, 13, "") == ""))) {
+                print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link");
                 1
             } else if ((man == "") || (out_elf == "") || (comp == "")) {
-                print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
+                print("ERROR: --manifest, --out-elf/--out, and --compiler are required unless --self-test is set");
                 1
             } else {
                 let cdir = (if (cdir0 == "") { xal_path_join(xal_path_dirname(out_elf), ".xao_cache") } else { cdir0 });

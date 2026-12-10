@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 19 effectful]
+// effects: sys-exec=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2995,5 +2996,166 @@ pub fn xa_xao_abi_desc_emit(cmod: Val, lmod: Val, xao7_p: Val, obj: Val) -> Val 
 /// XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 pub fn xa_xao_abi_entry_stale_rebuild(items: Val) -> Val {
     xa_xif_abi_entry_stale_items(items)
+}
+
+/// Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+pub fn xa_mc_hex64_loop(s: Val, i: Val) -> Val {
+    if (i >= 64) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
+            xa_mc_hex64_loop(s, al_wrap((i + 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+pub fn xa_mc_valid_fp_p(s: Val) -> Val {
+    (if stringp(s) { (if (s.len() == 64) { xa_mc_hex64_loop(s, 0) } else { None }) } else { None })
+}
+
+/// Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+// !caps: (!fs-ro !try)
+pub fn xa_mc_dir_safe_p(mc_dir: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            let st = sys_lstat(mc_dir);
+            if pairp(st) {
+                if al_truthy(&(nth(3, st))) {
+                    (((nth(2, st) & 4095) == 448) && pairp(sys_lstat(concat(mc_dir, "/."))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+    );
+    (al_eq(al_at(r, 0), sym("ok")) && (!(al_at(r, 1)).is_none()))
+}
+
+/// Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+// !caps: (!fs-ro !try)
+pub fn xa_mc_rand_uuid() -> Val {
+    let r = xa_try(
+        (|| {
+            read_file("/proc/sys/kernel/random/uuid")
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && stringp(al_at(r, 1)) && ((al_at(r, 1)).len() >= 36)) {
+        (&(al_at(r, 1))[0..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        None
+    }
+}
+
+/// Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+// !caps: (!fs-ro !try)
+pub fn xa_modcache_read(path: Val, key: Val) -> Val {
+    let sr = xa_try(
+        (|| {
+            sys_lstat(path)
+        })
+    );
+    if (!(al_eq(al_at(sr, 0), sym("ok")) &&
+        pairp(al_at(sr, 1)) &&
+        (nth(2, al_at(sr, 1)) == 33152) &&
+        (head(al_at(sr, 1)) <= 33554432))) {
+        None
+    } else {
+        let r = xa_try(
+            (|| {
+                read_file(path)
+            })
+        );
+        if (!(al_eq(al_at(r, 0), sym("ok")) && stringp(al_at(r, 1)))) {
+            None
+        } else {
+            let raw = al_at(r, 1);
+            let n = raw.len();
+            if ((n < 74) ||
+                (!((&raw[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "ALNMC2\n")) ||
+                (!(al_at(raw, 71) == 10))) {
+                None
+            } else {
+                let csum = (&raw[7..71] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let payload = (&raw[72..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let want = xa_xif_sha256_hex(concat("ALNMC2-SUM\n", concat(key, concat("\n", payload))));
+                if (!(want == csum)) {
+                    None
+                } else {
+                    let pr = xa_std_parse_lisp_try(payload);
+                    if (al_eq(al_at(pr, 0), sym("ok")) && pairp(al_at(pr, 1)) && (tail(al_at(pr, 1))).is_none()) {
+                        cons(sym("hit"), head(al_at(pr, 1)))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+// !caps: (!fs !exec !try)
+pub fn xa_modcache_write(mc_dir: Val, path: Val, key: Val, payload: Val) -> Val {
+    let id = xa_mc_rand_uuid();
+    if id.is_none() {
+        None
+    } else {
+        let csum = xa_xif_sha256_hex(concat("ALNMC2-SUM\n", concat(key, concat("\n", payload))));
+        let body = concat("ALNMC2\n", concat(csum, concat("\n", payload)));
+        let tmp = concat(mc_dir, concat("/.tmp.", concat(id, ".mc2")));
+        let wr = xa_try(
+            (|| {
+                let r = sys_exec(
+                    vec!["/bin/sh", "-c", "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"", "_", tmp, path],
+                    body
+                );
+                (head(r) == 0)
+            })
+        );
+        if (al_eq(al_at(wr, 0), sym("ok")) && al_truthy(&(al_at(wr, 1)))) {
+            true
+        } else {
+            xa_try(
+                (|| {
+                    sys_unlink(tmp)
+                })
+            );
+            None
+        }
+    }
+}
+
+/// Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+// !caps: (!fs !exec !try)
+pub fn xa_modcache_read_forms_file(mc_dir: Val, comp_fp: Val, fpath: Val) -> Val {
+    let raw = read_file(fpath);
+    let src_h = xa_xif_sha256_hex(raw);
+    let key = xa_xif_sha256_hex(concat("ALNMC2-FORMS\n", concat(comp_fp, concat("\n", concat(raw.len().to_string(), concat("\n", src_h))))));
+    let cpath = concat(mc_dir, concat("/pf_", concat(key, ".mc2")));
+    let hit = xa_modcache_read(cpath, key);
+    if (pairp(hit) && al_eq(head(hit), sym("hit"))) {
+        tail(hit)
+    } else {
+        let forms = xa_std_parse_lisp(raw);
+        xa_modcache_write(mc_dir, cpath, key, xa_std_format_sexp(forms));
+        forms
+    }
+}
+
+/// Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+// !caps: (!fs !exec !try)
+pub fn xa_modcache_read_forms_loop(mc_dir: Val, comp_fp: Val, paths: Val, acc: Val) -> Val {
+    if paths.is_none() {
+        acc
+    } else {
+        let fs = xa_modcache_read_forms_file(mc_dir, comp_fp, head(paths));
+        xa_modcache_read_forms_loop(mc_dir, comp_fp, tail(paths), xa_append_fast(acc, fs))
+    }
 }
 

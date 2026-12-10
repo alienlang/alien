@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 58 effectful]
+% [Alien pure view (erlang) | 177 fns, 0 structs | 71 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
--export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
+-export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_macro_digest/1, xac_cleanup_source_stage/1, xac_stage_source/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_mc_resolve_dir_checked/1, xac_mc_comp_fp/2, xac_mc_self_fp/1, xac_mc_prune_dir/2, xac_scan_file_imports/2, xac_resolve_dfs_loop/9, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
 
 %% Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
 % -spec xac_ascii_tolower(integer()) -> integer().
@@ -407,7 +407,6 @@ xac_macro_hex_loop(Raw, I, Acc) ->
     end.
 
 %% Format the SHA-256 of source bytes without delegating to a subprocess.
-% local
 % -spec xac_macro_digest(string()) -> string().
 xac_macro_digest(Src) ->
     xac_macro_hex_loop(sha256(Src), 0, nil).
@@ -782,7 +781,6 @@ xac_macro_publish(Ctx, Entry, Body) ->
     end.
 
 %% Delete only private staging files or directories. Cache entries are never passed to cleanup.
-% local
 % !caps: (!fs !exec !try)
 % -spec xac_cleanup_source_stage(any()) -> any().
 xac_cleanup_source_stage(Pair) ->
@@ -799,7 +797,6 @@ xac_cleanup_source_stage(Pair) ->
     end.
 
 %% Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
-% local
 % !caps: (!fs !exec !try)
 % -spec xac_stage_source(string()) -> xac_result(any()).
 xac_stage_source(Src) ->
@@ -1040,6 +1037,7 @@ xac_expand_macros_allowed_key_p(K) ->
         (K =:= "lean-out") orelse
         (K =:= "compiler") orelse
         (K =:= "lib-dir") orelse
+        (K =:= "mod-cache") orelse
         (K =:= "no-macro-cache") orelse
         (K =:= "json") orelse
         (K =:= "assemble")).
@@ -1204,6 +1202,7 @@ xac_emit_air_allowed_key_p(K) ->
         (K =:= "emit-air") orelse
         (K =:= "emit-air-l") orelse
         (K =:= "no-macro-cache") orelse
+        (K =:= "mod-cache") orelse
         (K =:= "file") orelse
         (K =:= "orig-file") orelse
         (K =:= "compiler") orelse
@@ -2073,6 +2072,437 @@ xac_push_visit_frames(Imps, Depth, Stack) ->
         false -> xac_push_visit_frames(al_cdr(Imps), Depth, al_cons([visit, al_car(Imps), Depth], Stack))
     end.
 
+%% Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_mc_enabled_p() -> boolean().
+xac_mc_enabled_p() ->
+    ((not (xac_getenv("NO_CACHE") =:= "1")) andalso
+        (not (xac_getenv("ALIEN_NO_MOD_CACHE") =:= "1")) andalso
+        (not (xac_getenv("ALIEN_NO_DERIVED_CACHE") =:= "1")) andalso
+        (not (xac_getenv("ALIEN_SCRIPT_NO_CACHE") =:= "1"))).
+
+%% Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_mc_default_roots() -> list(any()).
+xac_mc_default_roots() ->
+    Direct = xac_macro_cache_env("ALIEN_MOD_CACHE"),
+    case al_truthy(Direct) of
+        true ->
+            case al_truthy(xac_abs_path_p(Direct)) of
+                true -> [[Direct]];
+                false -> nil
+            end;
+        false ->
+            Derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE"),
+            case al_truthy(Derived) of
+                true ->
+                    case al_truthy(xac_abs_path_p(Derived)) of
+                        true -> [al_cons(xac_path_join(Derived, "modcache"), true)];
+                        false -> nil
+                    end;
+                false ->
+                    Xdg = xac_macro_cache_env("XDG_CACHE_HOME"),
+                    case al_truthy(xac_abs_path_p(Xdg)) of
+                        true -> [[xac_path_join(Xdg, "alien-modcache")]];
+                        false ->
+                            Home = xac_macro_cache_env("HOME"),
+                            Rt = xac_macro_cache_env("XDG_RUNTIME_DIR"),
+                            C2 = case al_truthy(xac_abs_path_p(Rt)) of
+                                true -> [[xac_path_join(Rt, "alien-modcache")]];
+                                false -> nil
+                            end,
+                            case al_truthy(xac_abs_path_p(Home)) of
+                                true -> [al_cons(xac_path_join(Home, ".cache/alien-modcache"), true) | al_cons([xac_path_join(Home, ".alien-modcache")], C2)];
+                                false -> C2
+                            end
+                    end
+            end
+    end.
+
+%% Filter out `.` segments while rejecting `..` segments; returns `(cons t segs)` or `(cons nil nil)`.
+% local
+% -spec xac_mc_clean_segs(xac_strlist(), xac_strlist()) -> {boolean(), any()}.
+xac_mc_clean_segs(Segs, Acc) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false -> case (al_car(Segs) =:= ".") of
+            true -> xac_mc_clean_segs(al_cdr(Segs), Acc);
+            false -> case (al_car(Segs) =:= "..") of
+                true -> [nil];
+                false -> xac_mc_clean_segs(al_cdr(Segs), al_cons(al_car(Segs), Acc))
+            end
+        end
+    end.
+
+%% Normalize an explicit `--mod-cache` directory to a clean absolute path (resolving relative paths against CWD).
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_mc_norm_abs(string()) -> any().
+xac_mc_norm_abs(Raw) ->
+    case ((al_len(Raw) =:= 0) orelse al_truthy(xac_has_bad_path_ctrl_p(Raw))) of
+        true -> nil;
+        false ->
+            Abs = case al_truthy(xac_abs_path_p(Raw)) of
+                true -> Raw;
+                false ->
+                    Cr = al_try(fun() -> sys_getcwd() end),
+                    case ((al_at(Cr, 0) =:= ok) andalso
+                        is_list(al_at(Cr, 1)) andalso
+                        al_truthy(xac_abs_path_p(al_at(Cr, 1)))) of
+                        true -> xac_path_join(al_at(Cr, 1), Raw);
+                        false -> nil
+                    end
+            end,
+            Segs = case is_list(Abs) of
+                true -> xac_split_path_segs(Abs);
+                false -> nil
+            end,
+            Cln = case (is_list(Segs) andalso Segs =/= []) of
+                true -> xac_mc_clean_segs(Segs, nil);
+                false -> [nil]
+            end,
+            case (al_truthy(al_car(Cln)) andalso al_pairp(al_cdr(Cln))) of
+                true -> al_cons(("/" ++ string_join(al_cdr(Cln), "/")), al_cdr(Cln));
+                false -> nil
+            end
+    end.
+
+%% Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+%% Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+% !caps: (!fs !exec !try)
+% -spec xac_mc_resolve_dir_checked(xac_opts()) -> xac_tagged(any()).
+xac_mc_resolve_dir_checked(Opts) ->
+    case (not al_truthy(xac_mc_enabled_p())) of
+        true -> [off];
+        false ->
+            OptV = maps:get("mod-cache", Opts, nil),
+            case (is_list(OptV) andalso (al_len(OptV) > 0)) of
+                true -> case (not al_truthy(al_car(xac_mc_clean_segs(xac_split_path_segs(OptV), nil)))) of
+                    true -> al_cons(err, ("unsafe --mod-cache directory: " ++ OptV ++ " (--mod-cache path must not contain '..')"));
+                    false ->
+                        Norm = case al_truthy(xac_macro_cache_dac_p()) of
+                            true -> xac_mc_norm_abs(OptV);
+                            false -> nil
+                        end,
+                        case (Norm =:= nil orelse Norm =:= []) of
+                            true -> al_cons(err, ("unsafe --mod-cache directory: " ++ OptV ++ " (must be a private mode-0700 non-symlink directory)"));
+                            false ->
+                                Ready = xac_macro_ensure_dir(al_car(Norm), al_cdr(Norm), nil),
+                                case is_list(Ready) of
+                                    true -> al_cons(ok, Ready);
+                                    false -> al_cons(err, ("unsafe --mod-cache directory: " ++ OptV ++ " (must be a private mode-0700 non-symlink directory)"))
+                                end
+                        end
+                end;
+                false -> case is_list(OptV) of
+                    true -> Ready_1 = case al_truthy(xac_macro_cache_dac_p()) of
+                        true -> xac_macro_try_roots(xac_mc_default_roots());
+                        false -> nil
+                    end,
+                    case is_list(Ready_1) of
+                        true -> al_cons(ok, Ready_1);
+                        false -> [off]
+                    end;
+                    false -> EnvV = xac_macro_cache_env("ALIEN_MOD_CACHE"),
+                    Roots = case (al_truthy(EnvV) andalso al_truthy(xac_abs_path_p(EnvV))) of
+                        true -> [[EnvV]];
+                        false -> nil
+                    end,
+                    Ready_2 = case (al_truthy(Roots) andalso al_truthy(xac_macro_cache_dac_p())) of
+                        true -> xac_macro_try_roots(Roots);
+                        false -> nil
+                    end,
+                    case is_list(Ready_2) of
+                        true -> al_cons(ok, Ready_2);
+                        false -> [off]
+                    end
+                end
+            end
+    end.
+
+%% Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
+% !caps: (!fs !exec !try)
+% -spec xac_mc_comp_fp(string(), any()) -> any().
+xac_mc_comp_fp(McDir, Compiler) ->
+    case (not (is_list(Compiler) andalso (al_len(Compiler) > 0))) of
+        true -> nil;
+        false ->
+            Path = xac_realpath(Compiler),
+            St = case is_list(Path) of
+                true -> xac_try_stat(Path);
+                false -> nil
+            end,
+            Dig = case al_truthy(xac_stat_regular_p(St)) of
+                true -> xac_macro_compiler_digest(McDir, Path, al_car(St));
+                false -> nil
+            end,
+            case (is_list(Dig) andalso (al_len(Dig) =:= 64) andalso (St =:= xac_try_stat(Path))) of
+                true -> Dig;
+                false -> nil
+            end
+    end.
+
+%% Resolve the running CLI binary path via `/proc/self/exe` (zero `!io`, Linux) or `argv0` fallback (macOS).
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_mc_self_exe_path(any()) -> any().
+xac_mc_self_exe_path(Argv0) ->
+    Out = sys_readlink("/proc/self/exe"),
+    case (is_list(Out) andalso (al_len(Out) > 1) andalso al_truthy(xac_abs_path_p(Out))) of
+        true -> Out;
+        false -> case (is_list(Argv0) andalso (al_len(Argv0) > 0)) of
+            true -> xac_realpath(Argv0);
+            false -> nil
+        end
+    end.
+
+%% Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
+% !caps: (!fs !exec !try)
+% -spec xac_mc_self_fp(string()) -> any().
+xac_mc_self_fp(McDir) ->
+    xac_mc_comp_fp(McDir, xac_mc_self_exe_path(nil)).
+
+%% Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_mc_meta_context(xac_opts()) -> xac_tagged(any()).
+xac_mc_meta_context(Opts) ->
+    Dr = xac_mc_resolve_dir_checked(Opts),
+    case (al_car(Dr) =:= err) of
+        true -> Dr;
+        false -> case (not (al_car(Dr) =:= ok)) of
+            true -> [off];
+            false -> Dir = al_cdr(Dr),
+            Sfp = xac_mc_self_fp(Dir),
+            case is_list(Sfp) of
+                true -> [ok | al_cons(Dir, Sfp)];
+                false -> [off]
+            end
+        end
+    end.
+
+%% Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
+% local
+% -spec xac_mc_prune_files(xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_mc_prune_files(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(Names),
+            N = al_len(Nm),
+            Ok = case case (N =:= 72) of
+                true ->
+                    case al_truthy(xac_starts_with_p(Nm, "mod_")) of
+                        true ->
+                            case al_truthy(xac_str_ends_with_p(Nm, ".mc1")) of
+                                true ->
+                                    xac_macro_hex64_loop(al_sub(Nm, 4, 68), 0);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case (N =:= 71) of
+                        true ->
+                            case al_truthy(xac_starts_with_p(Nm, "pf_")) of
+                                true ->
+                                    case al_truthy(xac_str_ends_with_p(Nm, ".mc2")) of
+                                        true ->
+                                            xac_macro_hex64_loop(al_sub(Nm, 3, 67), 0);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (N =:= 72) of
+                                true ->
+                                    case al_truthy(xac_starts_with_p(Nm, "art_")) of
+                                        true ->
+                                            case al_truthy(xac_str_ends_with_p(Nm, ".mc3")) of
+                                                true ->
+                                                    xac_macro_hex64_loop(al_sub(Nm, 4, 68), 0);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end
+            end,
+            xac_mc_prune_files(
+                al_cdr(Names),
+                case al_truthy(Ok) of
+                    true -> al_cons(Nm, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Unlink excess `--mod-cache` files beyond the per-directory cap, never removing `keep`.
+% local
+% !caps: !fs
+% -spec xac_mc_prune_loop(string(), xac_strlist(), string(), integer()) -> any().
+xac_mc_prune_loop(Dir, Files, Keep, Excess) ->
+    case ((Files =:= nil orelse Files =:= []) orelse (Excess =< 0)) of
+        true -> nil;
+        false ->
+            P = xac_path_join(Dir, al_car(Files)),
+            Rm = case (P =:= Keep) of
+                true -> 0;
+                false -> case al_truthy(sys_unlink(P)) of
+                    true -> 1;
+                    false -> 0
+                end
+            end,
+            xac_mc_prune_loop(Dir, al_cdr(Files), Keep, al_wrap((Excess - Rm)))
+    end.
+
+%% Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication.
+% !caps: (!fs !try)
+% -spec xac_mc_prune_dir(string(), string()) -> any().
+xac_mc_prune_dir(Dir, Keep) ->
+    al_try(fun() -> Names = sys_readdir(Dir),
+    Files = xac_mc_prune_files(Names, nil),
+    N = al_len(Files),
+    case (N > 1024) of
+        true -> xac_mc_prune_loop(Dir, Files, Keep, al_wrap((N - 1024)));
+        false -> nil
+    end end),
+    nil.
+
+%% Verify that every element of `xs` is a string.
+% local
+% -spec xac_mc_str_list_p(any()) -> boolean().
+xac_mc_str_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso is_list(al_car(Xs))) of
+            true -> xac_mc_str_list_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Convert a list of strings into a `xac-StrSet` map.
+% local
+% -spec xac_mc_strs_to_set(xac_strlist(), xac_strset()) -> xac_strset().
+xac_mc_strs_to_set(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xac_mc_strs_to_set(al_cdr(Xs), al_put(Acc, al_car(Xs), true))
+    end.
+
+%% Read and verify a private mode-0600 `ALNMC1` per-module metadata entry bound to `key`; returns vec or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_mc_read_meta(string(), string()) -> any().
+xac_mc_read_meta(Path, Key) ->
+    St = xac_try_lstat(Path),
+    case (not (al_truthy(St) andalso (al_nth(2, St) =:= 33152) andalso (al_car(St) =< 4194304))) of
+        true -> nil;
+        false ->
+            R = al_try(fun() -> read_file(Path) end),
+            case (not ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1)))) of
+                true -> nil;
+                false ->
+                    Raw = al_at(R, 1),
+                    N = al_len(Raw),
+                    case ((N < 74) orelse (not (al_sub(Raw, 0, 7) =:= "ALNMC1\n")) orelse (not (al_at(Raw, 71) =:= 10))) of
+                        true -> nil;
+                        false ->
+                            Csum = al_sub(Raw, 7, 71),
+                            Payload = al_sub(Raw, 72, N),
+                            Want = xac_macro_digest(("ALNMC1-SUM\n" ++ Key ++ "\n" ++ Payload)),
+                            case (not (Want =:= Csum)) of
+                                true -> nil;
+                                false ->
+                                    Pr = al_try_parse_lisp(Payload),
+                                    case (not ((al_at(Pr, 0) =:= ok) andalso al_pairp(al_at(Pr, 1)) andalso al_null(al_cdr(al_at(Pr, 1))))) of
+                                        true -> nil;
+                                        false ->
+                                            Rec = al_car(al_at(Pr, 1)),
+                                            case ((is_list(Rec) andalso Rec =/= []) andalso
+                                                al_pairp(al_cdr(Rec)) andalso
+                                                al_pairp(al_cdr(al_cdr(Rec))) andalso
+                                                al_null(al_cdr(al_cdr(al_cdr(Rec)))) andalso
+                                                al_truthy(xac_mc_str_list_p(al_car(Rec))) andalso
+                                                al_truthy(xac_mc_str_list_p(al_car(al_cdr(Rec))))) of
+                                                true -> al_vec([xac_mc_strs_to_set(al_car(Rec), #{}), al_car(al_cdr(Rec)), (not al_null(al_nth(2, Rec)))]);
+                                                false -> nil
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning.
+% local
+% !caps: (!fs !try)
+% -spec xac_mc_write_meta(string(), string(), string(), xac_strset(), xac_strlist(), boolean()) -> any().
+xac_mc_write_meta(Dir, Path, Key, Inlines, Imps, SingleP) ->
+    Id = xac_read_proc_uuid(),
+    case (Id =:= nil orelse Id =:= []) of
+        true -> nil;
+        false ->
+            Payload = format_sexp(
+                [
+                    maps:keys(Inlines),
+                    Imps,
+                    case al_truthy(SingleP) of
+                        true -> true;
+                        false -> nil
+                    end
+                ]
+            ),
+            Csum = xac_macro_digest(("ALNMC1-SUM\n" ++ Key ++ "\n" ++ Payload)),
+            Body = ("ALNMC1\n" ++ Csum ++ "\n" ++ Payload),
+            Tmp = xac_path_join(Dir, (".tmp." ++ Id ++ ".mc1")),
+            Wr = al_try(fun() -> case al_truthy(bytes_write_file(Body, Tmp, 384)) of
+        true ->
+            sys_rename(Tmp, Path);
+        false -> nil
+    end end),
+            case ((al_at(Wr, 0) =:= ok) andalso al_truthy(al_at(Wr, 1))) of
+                true -> xac_mc_prune_dir(Dir, Path);
+                false ->
+                    al_try(fun() -> sys_unlink(Tmp) end),
+                    nil
+            end
+    end.
+
+%% Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
+% local
+% !caps: (!fs !try)
+% -spec xac_mc_scan_file_imports(any(), string(), string()) -> xac_result(any()).
+xac_mc_scan_file_imports(McCtx, Path, Txt) ->
+    case (McCtx =:= nil orelse McCtx =:= []) of
+        true -> xac_scan_file_imports(Path, Txt);
+        false ->
+            Key = xac_macro_digest(("ALNMC1-META\n" ++ al_cdr(McCtx) ++ "\n" ++ al_str(al_len(Txt)) ++ "\n" ++ Txt)),
+            Cpath = xac_path_join(al_car(McCtx), ("mod_" ++ Key ++ ".mc1")),
+            Hit = xac_mc_read_meta(Cpath, Key),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> al_cons(true, Hit);
+                false ->
+                    Res = xac_scan_file_imports(Path, Txt),
+                    case al_truthy(al_car(Res)) of
+                        true ->
+                            Info = al_cdr(Res),
+                            xac_mc_write_meta(al_car(McCtx), Cpath, Key, al_at(Info, 0), al_at(Info, 1), al_at(Info, 2)),
+                            Res;
+                        false -> Res
+                    end
+            end
+    end.
+
 %% Parse an Alien source file and extract its inline module names and external import list.
 % -spec xac_scan_file_imports(string(), string()) -> xac_result(any()).
 xac_scan_file_imports(Path, Txt) ->
@@ -2093,9 +2523,9 @@ xac_scan_file_imports(Path, Txt) ->
     ).
 
 %% Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-% !caps: (!fs-ro !exec !try)
-% -spec xac_resolve_dfs_loop(list(any()), xac_strset(), xac_strlist(), xac_strset(), integer(), list(any()), string(), any()) -> xac_result(any()).
-xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir) ->
+% !caps: (!fs !exec !try)
+% -spec xac_resolve_dfs_loop(list(any()), xac_strset(), xac_strlist(), xac_strset(), integer(), list(any()), string(), any(), any()) -> xac_result(any()).
+xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir, McCtx) ->
     case (Stack =:= nil orelse Stack =:= []) of
         true -> al_cons(true, lists:reverse(OrderedRev));
         false ->
@@ -2113,12 +2543,13 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                         Cnt,
                         al_cons(al_nth(2, Fr), OrderedRev),
                         EntryDir,
-                        LibDir
+                        LibDir,
+                        McCtx
                     );
                 false ->
                     Depth = al_nth(2, Fr),
                     case maps:is_key(Mname, Visited) of
-                        true -> xac_resolve_dfs_loop(Rem, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir);
+                        true -> xac_resolve_dfs_loop(Rem, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir, McCtx);
                         false -> case maps:is_key(Mname, Visiting) of
                             true -> al_cons(nil, ("Module error: circular import detected: " ++ xac_format_cycle_loop(Active, Mname, [Mname])));
                             false -> case (Depth > 64) of
@@ -2131,7 +2562,7 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                                         begin
                                             Mtxt = read_file(mpath),
                                             xac_let_ok(
-                                                (info(xac_scan_file_imports(mpath, Mtxt)))(),
+                                                (info(xac_mc_scan_file_imports(McCtx, mpath, Mtxt)))(),
                                                 begin
                                                     Inlines = al_at(info, 0),
                                                     Imps = al_at(info, 1),
@@ -2151,7 +2582,8 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                                                                 al_wrap((Cnt + 1)),
                                                                 OrderedRev,
                                                                 EntryDir,
-                                                                LibDir
+                                                                LibDir,
+                                                                McCtx
                                                             )
                                                         end
                                                     end
@@ -2204,7 +2636,7 @@ xac_dep_source_pairs(Parts, Acc) ->
 
 %% Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 % local
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_resolve_entry_deps_info(xac_opts(), string(), boolean()) -> xac_tagged(any()).
 xac_resolve_entry_deps_info(Opts, EntryPath, LibOk) ->
     LibErr = case al_truthy(LibOk) of
@@ -2214,45 +2646,54 @@ xac_resolve_entry_deps_info(Opts, EntryPath, LibOk) ->
     case (not (LibErr =:= nil orelse LibErr =:= [])) of
         true -> al_cons(err, LibErr);
         false ->
-            Src = read_file(EntryPath),
-            case (not al_truthy(xac_src_may_have_import_code_p(Src))) of
-                true -> [direct | al_cons(EntryPath, Src)];
+            McRes = xac_mc_meta_context(Opts),
+            case (al_car(McRes) =:= err) of
+                true -> McRes;
                 false ->
-                    xac_let_ok_with(
-                        e(al_cons(err, e)),
-                        (info(xac_scan_file_imports(EntryPath, Src)))(),
-                        begin
-                            Inlines = al_at(info, 0),
-                            Imps = al_at(info, 1),
-                            ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
-                            case (ExtImps =:= nil orelse ExtImps =:= []) of
-                                true -> [direct | al_cons(EntryPath, Src)];
-                                false ->
-                                    EntryDir = xac_dirname(EntryPath),
-                                    LibDir = maps:get("lib-dir", Opts, nil),
-                                    InitSt = xac_push_visit_frames(lists:reverse(ExtImps), 1, nil),
-                                    xac_let_ok_with(
-                                        e(al_cons(err, e)),
-                                        (mods(xac_resolve_dfs_loop(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir)))(),
-                                        begin
-                                            Pairs = xac_dep_source_pairs(mods, nil),
-                                            case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), Pairs)) orelse
-                                                (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
-                                                    al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), Pairs)))) of
-                                                true -> al_cons(err, "output aliases an imported source");
-                                                false -> al_cons(mods, (mods ++ [al_vec([al_cons(EntryPath, Src), nil, nil, nil])]))
-                                            end
-                                        end
-                                    )
-                            end
-                        end
-                    )
+                    Src = read_file(EntryPath),
+                    McCtx = case (al_car(McRes) =:= ok) of
+                        true -> al_cdr(McRes);
+                        false -> nil
+                    end,
+                    case (not al_truthy(xac_src_may_have_import_code_p(Src))) of
+                        true -> [direct | al_cons(EntryPath, Src)];
+                        false ->
+                            xac_let_ok_with(
+                                e(al_cons(err, e)),
+                                (info(xac_mc_scan_file_imports(McCtx, EntryPath, Src)))(),
+                                begin
+                                    Inlines = al_at(info, 0),
+                                    Imps = al_at(info, 1),
+                                    ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
+                                    case (ExtImps =:= nil orelse ExtImps =:= []) of
+                                        true -> [direct | al_cons(EntryPath, Src)];
+                                        false ->
+                                            EntryDir = xac_dirname(EntryPath),
+                                            LibDir = maps:get("lib-dir", Opts, nil),
+                                            InitSt = xac_push_visit_frames(lists:reverse(ExtImps), 1, nil),
+                                            xac_let_ok_with(
+                                                e(al_cons(err, e)),
+                                                (mods(xac_resolve_dfs_loop(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir, McCtx)))(),
+                                                begin
+                                                    Pairs = xac_dep_source_pairs(mods, nil),
+                                                    case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), Pairs)) orelse
+                                                        (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
+                                                            al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), Pairs)))) of
+                                                        true -> al_cons(err, "output aliases an imported source");
+                                                        false -> al_cons(mods, (mods ++ [al_vec([al_cons(EntryPath, Src), nil, nil, nil])]))
+                                                    end
+                                                end
+                                            )
+                                    end
+                                end
+                            )
+                    end
             end
     end.
 
 %% Return the original source pairs to callers that do not need Tier 1 dependency metadata.
 % local
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_resolve_entry_deps_ex(xac_opts(), string(), boolean()) -> xac_tagged(any()).
 xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk) ->
     R = xac_resolve_entry_deps_info(Opts, EntryPath, LibOk),
@@ -2262,7 +2703,7 @@ xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk) ->
     end.
 
 %% Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_resolve_entry_deps(xac_opts(), string()) -> xac_tagged(any()).
 xac_resolve_entry_deps(Opts, EntryPath) ->
     xac_resolve_entry_deps_ex(Opts, EntryPath, nil).
@@ -4040,6 +4481,9 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

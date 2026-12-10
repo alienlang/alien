@@ -2904,6 +2904,10 @@ function xaObjCliParse(av, opts) {
       return xaObjCliParse(tail(rest), mapPut(opts_2, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
       return xaObjCliParse(tail(rest), mapPut(opts_2, "manifest", head(rest)));
+    } else if (al_equal(a, "--mod-cache")) {
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "mod-cache", head(rest)));
+    } else if (al_equal(a, "--mod-cache-comp-fp")) {
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "mod-cache-comp-fp", head(rest)));
     } else if (((al_len(a) > 7n) && al_equal(al_sub(a, 0n, 7n), "--wasm-"))) {
       return xaObjCliWasmOpt(a, rest, opts_2);
     } else {
@@ -3003,7 +3007,7 @@ function xaObjMainNurseryBytesTd(raw, td) {
 }
 
 /** 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjCli() {
   const av = xaObjCliAfterDd(sysArgv());
   const defaults = mapPut(mapPut(mapPut(mapPut(new Map(), "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
@@ -3081,7 +3085,17 @@ function xaCompileAirObjCli() {
       : (opts.get("gc-size") ?? null)
   );
   const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
-  xaCompileAirObjOptsIrFpc(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
+  const mcDir = (opts.get("mod-cache") ?? null);
+  const mcFp = (opts.get("mod-cache-comp-fp") ?? null);
+  const forms = (
+    (stringp(mcDir) &&
+      (al_len(mcDir) > 0n) &&
+      al_truthy(xaMcValidFpP(mcFp)) &&
+      al_truthy(xaMcDirSafeP(mcDir)))
+      ? xaModcacheReadFormsLoop(mcDir, mcFp, paths, null)
+      : xaObjReadFormsLoop(paths, null)
+  );
+  xaCompileAirObjOptsIrFpc(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
   if ((al_truthy(xaTgtCoffP(td0)) || al_truthy(xaTgtWasmP(td0)))) {
     return 0n;
   } else {

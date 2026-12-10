@@ -3264,7 +3264,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+/// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
 [[nodiscard]] AlVal xal_norm_target(std::string tgt) {
   if (al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux")) {
     return "x86_64-linux";
@@ -3273,6 +3274,11 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     al_equal(tgt, "aarch64") ||
     al_equal(tgt, "arm64")) {
     return "aarch64-linux";
+  } else if (al_equal(tgt, "aarch64-apple-darwin") ||
+    al_equal(tgt, "arm64-darwin") ||
+    al_equal(tgt, "macos-arm64") ||
+    al_equal(tgt, "arm64-apple-darwin")) {
+    return "aarch64-apple-darwin";
   } else {
     return nullptr;
   }
@@ -3498,7 +3504,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   const auto tcm = al_if((al_is_null(tc_mode) || al_equal(tc_mode, "")), [&]() { return ""; }, [&]() { return tc_mode; });
   const auto cacc = al_if((al_is_null(cache_dir) || al_equal(cache_dir, "")), [&]() { return nullptr; }, [&]() { return xal_cache_dir_access_err(al_narrow<std::string>(cache_dir)); });
   if (al_is_null(ntgt)) {
-    return std::make_tuple(nullptr, al_cat("Invalid target (expected x86_64-linux or aarch64-linux): ", target));
+    return std::make_tuple(nullptr, al_cat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", target));
   } else if (al_truthy(cacc)) {
     return std::make_tuple(nullptr, cacc);
   } else {
@@ -4179,12 +4185,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   if (al_is_null(target)) {
     return xal_fail_staged(
       stage_info,
-      al_cat("Invalid target (expected x86_64-linux or aarch64-linux): ", raw_target)
+      al_cat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", raw_target)
     );
   } else if ((workers < int64_t{0}) || (workers > int64_t{64})) {
     return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)");
   } else if ((bss_size < int64_t{0}) || (bss_size > int64_t{268435456})) {
     return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)");
+  } else if (al_equal(target, "aarch64-apple-darwin")) {
+    return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0);
   } else {
     return xal_let_chain(
       xal_fail_staged(stage_info),

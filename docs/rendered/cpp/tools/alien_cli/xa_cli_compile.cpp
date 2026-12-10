@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 0 structs | 66 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 71 effectful]
 // effects: sys-exec=14
 
 #include <any>
@@ -480,6 +480,14 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -914,7 +922,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] XacStrlist xac_debug_import_paths(XacOpts opts, std::string cwd, std::string entry) {
   const auto r = al_try([=]() -> AlVal {
     return xac_resolve_entry_deps_ex(opts, entry, true);
@@ -1030,7 +1038,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 /// `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
 /// file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
 /// the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::vector<AlVal> xac_debug_parts(XacOpts opts, std::string compiler) {
   const auto cwd = al_or(xac_current_dir(), [&]() -> AlVal { return "/"; });
   const auto man = al_get(opts, "manifest");
@@ -1077,7 +1085,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] std::string xac_debug_spec(XacOpts opts, std::string compiler) {
   const auto p = xac_debug_parts(opts, compiler);
   return al_cat("(", xac_lisp_str(al_nth(int64_t{0}, p)), " ", xac_lisp_str_list(al_nth(int64_t{1}, p), nullptr), " ", xac_lisp_str_list(al_nth(int64_t{2}, p), nullptr), " ", xac_lisp_pair_list(al_nth(int64_t{3}, p), nullptr), " ", al_if(al_is_null(al_nth(int64_t{4}, p)), [&]() { return "nil"; }, [&]() { return xac_lisp_str(al_nth(int64_t{4}, p)); }), ")");
@@ -1862,7 +1870,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto fpc = al_get(opts, "fp-contract");
   const auto r10b = al_if(al_is_null(fpc), [&]() { return r10a; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r10a); });
   const auto man = al_get(opts, "manifest");
-  const auto r11 = al_if((!al_is_null(man)), [&]() { return xac_push_opt_kv(r10b, "--aln-manifest", man); }, [&]() { return xac_push_opt_kv(r10b, "--file", al_get(opts, "file")); });
+  const auto r10c = xac_push_opt_kv(
+    xac_push_opt_kv(r10b, "--mod-cache", al_get(opts, "_mc-dir")),
+    "--mod-cache-comp-fp",
+    al_get(opts, "_mc-comp-fp")
+  );
+  const auto r11 = al_if((!al_is_null(man)), [&]() { return xac_push_opt_kv(r10c, "--aln-manifest", man); }, [&]() { return xac_push_opt_kv(r10c, "--file", al_get(opts, "file")); });
   return al_reverse(xac_debug_obj_flags(al_get(opts, "debug-parts"), r11));
 }
 
@@ -3111,6 +3124,300 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
+// local
+[[nodiscard]] XacStrlist xac_mc_hashed_opt_keys() {
+  return al_list(
+    "target",
+    "o2",
+    "o1-set",
+    "shake",
+    "no-shake",
+    "caps",
+    "pure",
+    "strict-types",
+    "no-typecheck",
+    "strict-c-abi",
+    "check-contracts",
+    "lib",
+    "lib-prefix",
+    "minos",
+    "sdk-version",
+    "android-api",
+    "a64-lse",
+    "gc-size",
+    "fp-contract",
+    "acr",
+    "runtime-set",
+    "acr-coop",
+    "acr-rt-qos",
+    "acr-workers",
+    "no-actor-fastpath",
+    "acr-fastpath",
+    "opt",
+    "opt-laws",
+    "opt-bin",
+    "trace",
+    "wasm-no-eh",
+    "wasm-no-simd",
+    "wasm-no-tail-call",
+    "wasm-compact",
+    "wasm-strip",
+    "wasm-import-memory",
+    "wasm-embedded",
+    "wasm-min-pages",
+    "wasm-max-pages"
+  );
+}
+
+/// Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
+// local
+[[nodiscard]] XacStrlist xac_mc_driver_opt_keys() {
+  return al_list(
+    "file",
+    "bin",
+    "out-obj",
+    "mod-cache",
+    "lib-dir",
+    "compiler",
+    "json",
+    "no-macro-cache",
+    "fast",
+    "native",
+    "orig-file",
+    "target-set",
+    "_mc-dir",
+    "_mc-comp-fp"
+  );
+}
+
+/// Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
+// local
+[[nodiscard]] bool xac_mc_opts_allowed_loop(XacOpts opts, XacStrlist ks, XacStrlist hashed, XacStrlist driver) {
+  if (al_is_null(ks)) {
+    return true;
+  } else {
+    const auto k = al_head(ks);
+    if (al_is_null(al_get(opts, k))) {
+      return xac_mc_opts_allowed_loop(opts, al_tail(ks), hashed, driver);
+    } else if (al_truthy(xac_str_list_contains_p(hashed, k)) ||
+      al_truthy(xac_str_list_contains_p(driver, k))) {
+      return xac_mc_opts_allowed_loop(opts, al_tail(ks), hashed, driver);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// True when `opts` is a pure single-output build with only allowlisted keys (fails closed on `--opt-stats`, `--run`, `-g`, etc.).
+// local
+[[nodiscard]] bool xac_mc_art_eligible_p(XacOpts opts) {
+  const auto out_p = al_or(al_get(opts, "out-obj"), [&]() -> AlVal { return al_get(opts, "bin"); });
+  return (al_is_str(out_p) &&
+    (al_len(out_p) > int64_t{0}) &&
+    xac_mc_opts_allowed_loop(
+      opts,
+      al_map_keys(opts),
+      xac_mc_hashed_opt_keys(),
+      xac_mc_driver_opt_keys()
+    ));
+}
+
+/// Canonical string encoding of one option key/value pair for `--mod-cache` key derivation.
+// local
+[[nodiscard]] std::string xac_mc_opt_str(XacOpts opts, std::string k) {
+  const auto v = al_get(opts, k);
+  if (al_is_null(v)) {
+    return "";
+  } else if (al_eq(v, true)) {
+    return al_cat(k, "=1\n");
+  } else if (al_is_str(v)) {
+    return al_cat(k, "=", v, "\n");
+  } else {
+    return al_cat(k, "=", al_str(v), "\n");
+  }
+}
+
+/// Build the canonical frontend/target/codegen flags digest string for `--mod-cache` Layer-3 isolation.
+// local
+[[nodiscard]] std::string xac_mc_art_flags_loop(XacOpts opts, XacStrlist ks, XacStrlist acc) {
+  if (al_is_null(ks)) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    return xac_mc_art_flags_loop(
+      opts,
+      al_tail(ks),
+      al_cons(xac_mc_opt_str(opts, al_head(ks)), acc)
+    );
+  }
+}
+
+/// Digest `--opt` external inputs (`alien-opt` binary SHA-256 and `--opt-laws` file content SHA-256); nil fails closed.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_mc_opt_extra_fp(XacOpts opts, std::string mc_dir, std::string self_dir) {
+  if (al_is_null(al_get(opts, "opt"))) {
+    return "";
+  } else {
+    const auto ob = xac_resolve_opt_bin(opts, self_dir);
+    if (al_is_null(al_head(ob))) {
+      return nullptr;
+    } else {
+      const auto ofp = xac_mc_comp_fp(mc_dir, al_tail(ob));
+      if (!al_is_str(ofp)) {
+        return nullptr;
+      } else {
+        const auto lp = al_get(opts, "opt-laws");
+        if (al_is_null(lp)) {
+          return al_cat("opt-bin-fp=", ofp, "\n");
+        } else {
+          const auto lr = al_try([=]() -> AlVal {
+            return al_read_file(lp);
+          });
+          if (al_eq(al_at_c<0>(lr), al_sym("ok")) && al_is_str(al_at_c<1>(lr))) {
+            return al_cat("opt-bin-fp=", ofp, "\nopt-laws-sha=", xac_macro_digest(al_at_c<1>(lr)), "\n");
+          } else {
+            return nullptr;
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Compute the strict SHA-256 Layer-3 cache key (binding CLI self-fp, compiler fp, opt inputs, all flags, and source bytes), or nil.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_mc_art_key(XacOpts opts, std::string mc_dir, std::string self_fp, std::string comp_fp, std::string self_dir, std::string src) {
+  const auto opt_extra = xac_mc_opt_extra_fp(opts, mc_dir, self_dir);
+  if (al_is_null(opt_extra)) {
+    return nullptr;
+  } else {
+    const auto fstr = xac_mc_art_flags_loop(
+      opts,
+      xac_mc_hashed_opt_keys(),
+      al_list(((!(al_is_null(al_get(opts, "out-obj")))) ? "kind=obj\n" : "kind=elf\n"))
+    );
+    return xac_macro_digest(al_cat("ALNMC3\n", self_fp, "\n", comp_fp, "\n", opt_extra, fstr, "\n", al_str(al_len(src)), "\n", xac_macro_digest(src)));
+  }
+}
+
+/// Read and verify a private mode-0600 `ALNMC3` cached binary artifact bound to `key`; returns raw bytes or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_mc_art_read(std::string path, std::string key) {
+  const auto st = xac_try_lstat(path);
+  if (!(al_truthy(st) &&
+    (al_nth(int64_t{2}, st) == int64_t{33152}) &&
+    (al_head(st) <= int64_t{134217728}))) {
+    return nullptr;
+  } else {
+    const auto r = al_try([=]() -> AlVal {
+      return al_read_file(path);
+    });
+    if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+      return nullptr;
+    } else {
+      const auto raw = al_at_c<1>(r);
+      const auto n = al_len(raw);
+      if ((n < int64_t{74}) ||
+        (!(al_equal(al_sub(raw, int64_t{0}, int64_t{7}), "ALNMC3\n"))) ||
+        (!(al_at(raw, int64_t{71}) == int64_t{10}))) {
+        return nullptr;
+      } else {
+        const auto csum = al_sub(raw, int64_t{7}, int64_t{71});
+        const auto nl3 = al_bytes_find_byte(raw, int64_t{72}, int64_t{10});
+        if ((nl3 < int64_t{73}) || (al_fx_add(nl3, int64_t{1}) >= n)) {
+          return nullptr;
+        } else {
+          const auto dlen = al_sub(raw, int64_t{72}, nl3);
+          const auto payload = al_sub(raw, al_fx_add(nl3, int64_t{1}), n);
+          const auto want = xac_macro_digest(al_cat("ALNMC3-SUM\n", key, "\n", payload));
+          if (al_equal(al_str(al_len(payload)), dlen) && al_equal(want, csum)) {
+            return payload;
+          } else {
+            return nullptr;
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Atomically write a key-bound mode-0600 `ALNMC3` artifact via random UUID temp + `sys-rename` + bounded pruning.
+// local
+// effects: (!fs !try)
+[[nodiscard]] AlVal xac_mc_art_write(std::string dir, std::string path, std::string key, std::string payload) {
+  const auto id = xac_read_proc_uuid();
+  if (al_is_null(id)) {
+    return nullptr;
+  } else {
+    const auto csum = xac_macro_digest(al_cat("ALNMC3-SUM\n", key, "\n", payload));
+    const auto hdr = al_cat("ALNMC3\n", csum, "\n", al_str(al_len(payload)), "\n");
+    const auto body = al_bytes_concat(al_list(hdr, payload));
+    const auto tmp = xac_path_join(dir, al_cat(".tmp.", id, ".mc3"));
+    const auto wr = al_try([=]() -> AlVal {
+      return al_and(
+        bytes_write_file(body, tmp, int64_t{384}),
+        [&]() -> AlVal {
+          return sys_rename(tmp, path);
+        }
+      );
+    });
+    if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+      return xac_mc_prune_dir(dir, path);
+    } else {
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(tmp);
+      }));
+      return nullptr;
+    }
+  }
+}
+
+/// Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] int64_t xac_mc_publish_hit(XacOpts opts, std::string art_hit, AlVal bpair, int64_t t0) {
+  const auto is_obj = (!(al_is_null(al_get(opts, "out-obj"))));
+  const auto out_p = al_if(al_truthy(is_obj), [&]() { return al_get(opts, "out-obj"); }, [&]() { return al_get(opts, "bin"); });
+  const auto mode = (al_truthy(is_obj) ? int64_t{420} : int64_t{493});
+  return xac_let_ok_with(
+    e(
+      [&]() -> AlVal {
+        (void)(xac_cleanup_bundle(bpair));
+        return xac_err_opts(opts, "compile", e, int64_t{1}, t0);
+      }()
+    ),
+    tmp_dir(xac_build_staging_dir(out_p))(),
+    [&]() -> AlVal {
+      const auto staged = xac_path_join(tmp_dir, "out.bin");
+      const auto wr = al_try([=]() -> AlVal {
+        return al_and(
+          bytes_write_file(art_hit, staged, mode),
+          [&]() -> AlVal {
+            return sys_rename(staged, out_p);
+          }
+        );
+      });
+      [[maybe_unused]] const auto _rm = xac_rm_temp_dir(tmp_dir);
+      [[maybe_unused]] const auto _cb = xac_cleanup_bundle(bpair);
+      if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+        (void)(xac_emit_build_ok_sized(opts, out_p, "mod-cache", "", t0, al_len(art_hit)));
+        return int64_t{0};
+      } else {
+        return xac_err_opts(
+          opts,
+          "compile",
+          al_cat("could not publish output: ", out_p),
+          int64_t{1},
+          t0
+        );
+      }
+    }()
+  );
+}
+
 /// Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // local
 // effects: (!io !fs !net !exec !try)
@@ -3177,61 +3484,101 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }
   } else {
-    return xac_let_tagged(
-      e(xac_err_opts(eff_opts, "compile", e, int64_t{1}, t0)),
-      al_sym("bundled"),
-      work_path,
-      bpair,
-      xac_prepare_bundled_file_ex(
-        eff_opts,
-        file_p,
-        lib_ok,
-        self_dir,
-        al_cons(nullptr, compiler)
-      ),
-      [&]() -> AlVal {
-        const auto opts_w = al_put(al_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "file", work_path);
-        if (al_truthy(al_get(opts_w, "opt"))) {
-          return xac_let_tagged(
-            e(
-              [&]() -> AlVal {
-                (void)(xac_cleanup_bundle(bpair));
-                return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
-              }()
-            ),
-            al_sym("expanded"),
-            mac_path,
-            mpair,
-            xac_macro_source_input(opts_w, al_cons(nullptr, compiler), work_path, bpair, true),
-            xac_let_ok_with(
-              e(
-                [&]() -> AlVal {
+    const auto mc_res = xac_mc_resolve_dir_checked(eff_opts);
+    if (al_eq(al_head(mc_res), al_sym("err"))) {
+      return xac_err_opts(eff_opts, "compile", al_tail(mc_res), int64_t{1}, t0);
+    } else {
+      return xac_let_tagged(
+        e(xac_err_opts(eff_opts, "compile", e, int64_t{1}, t0)),
+        al_sym("bundled"),
+        work_path,
+        bpair,
+        xac_prepare_bundled_file_ex(
+          eff_opts,
+          file_p,
+          lib_ok,
+          self_dir,
+          al_cons(nullptr, compiler)
+        ),
+        [&]() -> AlVal {
+          const auto mc_dir = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
+          const auto comp_fp = al_if(al_is_str(mc_dir), [&]() { return xac_mc_comp_fp(mc_dir, compiler); }, [&]() { return nullptr; });
+          const auto self_fp = al_if(al_is_str(comp_fp), [&]() { return xac_mc_self_fp(mc_dir); }, [&]() { return nullptr; });
+          const auto work_src = al_if((al_is_str(self_fp) && xac_mc_art_eligible_p(eff_opts)), [&]() { return al_read_file(work_path); }, [&]() { return nullptr; });
+          const auto art_key = al_if(al_is_str(work_src), [&]() { return xac_mc_art_key(eff_opts, mc_dir, self_fp, comp_fp, self_dir, work_src); }, [&]() { return nullptr; });
+          const auto art_path = al_if(al_is_str(art_key), [&]() { return xac_path_join(mc_dir, al_cat("art_", art_key, ".mc3")); }, [&]() { return nullptr; });
+          const auto art_hit = al_if(al_is_str(art_path), [&]() { return xac_mc_art_read(art_path, art_key); }, [&]() { return nullptr; });
+          if (al_is_str(art_hit)) {
+            return xac_mc_publish_hit(eff_opts, art_hit, bpair, t0);
+          } else {
+            const auto st_res = al_if((al_is_null(bpair) && al_is_str(art_key)), [&]() { return xac_stage_source(work_src); }, [&]() { return al_cons(true, nullptr); });
+            if (!al_truthy(al_head(st_res))) {
+              return xac_err_opts(eff_opts, "compile", al_tail(st_res), int64_t{1}, t0);
+            } else {
+              const auto direct_stage = al_tail(st_res);
+              const auto eff_work_path = al_if(al_truthy(direct_stage), [&]() { return al_tail(direct_stage); }, [&]() { return work_path; });
+              const auto opts_mc = al_if((al_is_str(mc_dir) && al_is_str(comp_fp)), [&]() { return al_put(al_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp); }, [&]() { return eff_opts; });
+              const auto opts_w = al_put(al_put(opts_mc, "orig-file", xac_orig_label(eff_opts, "file")), "file", eff_work_path);
+              const auto rc = [&]() -> AlVal {
+                if (al_truthy(al_get(opts_w, "opt"))) {
+                  return xac_let_tagged(
+                    e(
+                      [&]() -> AlVal {
+                        (void)(xac_cleanup_source_stage(direct_stage));
+                        (void)(xac_cleanup_bundle(bpair));
+                        return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
+                      }()
+                    ),
+                    al_sym("expanded"),
+                    mac_path,
+                    mpair,
+                    xac_macro_source_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair, true),
+                    xac_let_ok_with(
+                      e(
+                        [&]() -> AlVal {
+                          (void)(xac_cleanup_mac(mpair));
+                          (void)(xac_cleanup_source_stage(direct_stage));
+                          (void)(xac_cleanup_bundle(bpair));
+                          return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
+                        }()
+                      ),
+                      (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
+                      [&]() -> AlVal {
+                        const auto r2 = xac_do_compile_with(al_put(opts_w, "file", al_tail(opt_pair)), compiler, self_dir, t0);
+                        (void)(xac_cleanup_opt_pair(opt_pair));
+                        (void)(xac_cleanup_mac(mpair));
+                        (void)(xac_cleanup_source_stage(direct_stage));
+                        (void)(xac_cleanup_bundle(bpair));
+                        return r2;
+                      }()
+                    )
+                  );
+                } else {
+                  const auto mac = xac_macro_compile_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair);
+                  const auto mpair = al_if(al_eq(al_head(mac), al_sym("expanded")), [&]() { return al_tail(mac); }, [&]() { return nullptr; });
+                  const auto run_opts = al_if(al_truthy(mpair), [&]() { return al_put(opts_w, "file", al_tail(mpair)); }, [&]() { return opts_w; });
+                  const auto r2 = xac_do_compile_with(run_opts, compiler, self_dir, t0);
                   (void)(xac_cleanup_mac(mpair));
+                  (void)(xac_cleanup_source_stage(direct_stage));
                   (void)(xac_cleanup_bundle(bpair));
-                  return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
-                }()
-              ),
-              (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
-              [&]() -> AlVal {
-                const auto rc = xac_do_compile_with(al_put(opts_w, "file", al_tail(opt_pair)), compiler, self_dir, t0);
-                (void)(xac_cleanup_opt_pair(opt_pair));
-                (void)(xac_cleanup_mac(mpair));
-                (void)(xac_cleanup_bundle(bpair));
-                return rc;
-              }()
-            )
-          );
-        } else {
-          const auto mac = xac_macro_compile_input(opts_w, al_cons(nullptr, compiler), work_path, bpair);
-          const auto mpair = al_if(al_eq(al_head(mac), al_sym("expanded")), [&]() { return al_tail(mac); }, [&]() { return nullptr; });
-          const auto run_opts = al_if(al_truthy(mpair), [&]() { return al_put(opts_w, "file", al_tail(mpair)); }, [&]() { return opts_w; });
-          const auto rc = xac_do_compile_with(run_opts, compiler, self_dir, t0);
-          (void)(xac_cleanup_mac(mpair));
-          (void)(xac_cleanup_bundle(bpair));
-          return rc;
-        }
-      }()
-    );
+                  return r2;
+                }
+              }();
+              if ((rc == int64_t{0}) && al_is_str(art_path)) {
+                const auto out_p = al_or(al_get(eff_opts, "out-obj"), [&]() -> AlVal { return al_get(eff_opts, "bin"); });
+                const auto rd = al_try([=]() -> AlVal {
+                  return al_read_file(out_p);
+                });
+                if (al_eq(al_at_c<0>(rd), al_sym("ok")) && al_is_str(al_at_c<1>(rd))) {
+                  (void)(xac_mc_art_write(mc_dir, art_path, art_key, al_at_c<1>(rd)));
+                }
+              }
+              return rc;
+            }
+          }
+        }()
+      );
+    }
   }
 }
 

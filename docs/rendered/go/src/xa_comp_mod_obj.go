@@ -3532,6 +3532,10 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(alTail(rest), alPut(opts_2, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
 			return xaObjCliParse(alTail(rest), alPut(opts_2, "manifest", alHead(rest)))
+		} else if alEqual(a, "--mod-cache") {
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "mod-cache", alHead(rest)))
+		} else if alEqual(a, "--mod-cache-comp-fp") {
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "mod-cache-comp-fp", alHead(rest)))
 		} else if ((alLen(a) > 7) && alEqual(alSub(a, 0, 7), "--wasm-")) {
 			return xaObjCliWasmOpt(a, rest, opts_2)
 		} else {
@@ -3634,7 +3638,7 @@ func xaObjMainNurseryBytesTd(raw any, td any) any {
 }
 
 // 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjCli() any {
 	av := xaObjCliAfterDd(sysArgv())
 	defaults := alPut(alPut(alPut(alPut(map[any]any{}, "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "")
@@ -3708,8 +3712,20 @@ func xaCompileAirObjCli() any {
 	tcMode := alGet(opts, "tc")
 	gcsz := func() any { if ((alGet(opts, "gc-size") == nil) && (!(wo == nil)) && alTruthy(alGet(wo, "compact"))) { return "65536" }; return alGet(opts, "gc-size") }()
 	nurseryBytes := xaObjMainNurseryBytesTd(gcsz, td)
+	mcDir := alGet(opts, "mod-cache")
+	mcFp := alGet(opts, "mod-cache-comp-fp")
+	forms := func() any {
+		if (stringp(mcDir) &&
+			(alLen(mcDir) > 0) &&
+			alTruthy(xaMcValidFpP(mcFp)) &&
+			alTruthy(xaMcDirSafeP(mcDir))) {
+			return xaModcacheReadFormsLoop(mcDir, mcFp, paths, nil)
+		} else {
+			return xaObjReadFormsLoop(paths, nil)
+		}
+	}()
 	xaCompileAirObjOptsIrFpc(
-		xaObjReadFormsLoop(paths, nil),
+		forms,
 		td,
 		outObj,
 		libP,

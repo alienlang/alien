@@ -84,6 +84,28 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -240,9 +262,9 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			} else {
 				return xalParseCli(alTail(rem), alPut(opts, 0, alHead(rem)))
 			}
-		} else if alEqual(flag, "--out-elf") {
+		} else if (alEqual(flag, "--out-elf") || alEqual(flag, "--out")) {
 			if (rem == nil) {
-				return alValues(nil, "Missing value for --out-elf")
+				return alValues(nil, alCat("Missing value for ", flag))
 			} else {
 				return xalParseCli(alTail(rem), alPut(opts, 1, alHead(rem)))
 			}
@@ -266,7 +288,7 @@ func xalParseCli(args XalStrlist, opts []any) any {
 				if alTruthy(ntgt) {
 					return xalParseCli(alTail(rem), alPut(opts, 8, ntgt))
 				} else {
-					return alValues(nil, alCat("Invalid --target (expected x86_64-linux or aarch64-linux): ", alHead(rem)))
+					return alValues(nil, alCat("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", alHead(rem)))
 				}
 			}
 		} else if alEqual(flag, "--workers") {
@@ -435,124 +457,211 @@ func xalJsonBool(b bool) string {
 	}
 }
 
-// Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+// Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
 // !caps: !io
 func xalPrintBuildJson(st []any) any {
-	return print(
-		bytesConcat(
-			[]any{
-				"{\n",
-				"  \"out_elf\": ",
-				xalJsonStr(alAt(st, 0)),
-				",\n",
-				"  \"manifest\": ",
-				xalJsonStr(alAt(st, 1)),
-				",\n",
-				"  \"compiler\": ",
-				xalJsonStr(alAt(st, 2)),
-				",\n",
-				"  \"cache_dir\": ",
-				xalJsonStr(alAt(st, 3)),
-				",\n",
-				"  \"total_objects\": ",
-				alStr(alAt(st, 4)),
-				",\n",
-				"  \"user_objects\": ",
-				alStr(alAt(st, 5)),
-				",\n",
-				"  \"include_stdlib\": ",
-				xalJsonBool(alAt(st, 6)),
-				",\n",
-				"  \"hits\": ",
-				alStr(alAt(st, 7)),
-				",\n",
-				"  \"misses\": ",
-				alStr(alAt(st, 8)),
-				",\n",
-				"  \"user_hits\": ",
-				alStr(alAt(st, 9)),
-				",\n",
-				"  \"user_misses\": ",
-				alStr(alAt(st, 10)),
-				",\n",
-				"  \"rt_hit\": ",
-				xalJsonBool(alAt(st, 11)),
-				",\n",
-				"  \"stdlib_hit\": ",
-				xalJsonBool(alAt(st, 12)),
-				",\n",
-				"  \"scan_ms\": ",
-				xalFmtMs10(alAt(st, 13)),
-				",\n",
-				"  \"compile_ms\": ",
-				xalFmtMs10(alAt(st, 14)),
-				",\n",
-				"  \"load_ms\": ",
-				xalFmtMs10(alAt(st, 15)),
-				",\n",
-				"  \"link_ms\": ",
-				xalFmtMs10(alAt(st, 16)),
-				",\n",
-				"  \"total_ms\": ",
-				xalFmtMs10(alAt(st, 17)),
-				",\n",
-				"  \"elf_bytes\": ",
-				alStr(alAt(st, 18)),
-				",\n",
-				"  \"code_bytes\": ",
-				alStr(alAt(st, 19)),
-				",\n",
-				"  \"data_bytes\": ",
-				alStr(alAt(st, 20)),
-				",\n",
-				"  \"symbols\": ",
-				alStr(alAt(st, 21)),
-				",\n",
-				"  \"exports\": ",
-				alStr(alAt(st, 22)),
-				",\n",
-				"  \"rel32\": ",
-				alStr(alAt(st, 23)),
-				",\n",
-				"  \"rel64\": ",
-				alStr(alAt(st, 24)),
-				"\n",
-				"}",
-			},
-		),
-	)
+	if alEqual(alVecGetOr(st, 25, ""), "aarch64-apple-darwin") {
+		return print(
+			bytesConcat(
+				[]any{
+					"{\n",
+					"  \"target\": \"aarch64-apple-darwin\",\n",
+					"  \"out_path\": ",
+					xalJsonStr(alAt(st, 0)),
+					",\n",
+					"  \"manifest\": ",
+					xalJsonStr(alAt(st, 1)),
+					",\n",
+					"  \"compiler\": ",
+					xalJsonStr(alAt(st, 2)),
+					",\n",
+					"  \"cache_dir\": ",
+					xalJsonStr(alAt(st, 3)),
+					",\n",
+					"  \"total_modules\": ",
+					alStr(alAt(st, 4)),
+					",\n",
+					"  \"mod_parse_hits\": ",
+					alStr(alAt(st, 7)),
+					",\n",
+					"  \"mod_parse_misses\": ",
+					alStr(alAt(st, 8)),
+					",\n",
+					"  \"obj_hit\": ",
+					xalJsonBool(alAt(st, 11)),
+					",\n",
+					"  \"scan_ms\": ",
+					xalFmtMs10(alAt(st, 13)),
+					",\n",
+					"  \"compile_ms\": ",
+					xalFmtMs10(alAt(st, 14)),
+					",\n",
+					"  \"link_ms\": ",
+					xalFmtMs10(alAt(st, 16)),
+					",\n",
+					"  \"total_ms\": ",
+					xalFmtMs10(alAt(st, 17)),
+					",\n",
+					"  \"out_bytes\": ",
+					alStr(alAt(st, 18)),
+					",\n",
+					"  \"obj_bytes\": ",
+					alStr(alAt(st, 19)),
+					",\n",
+					"  \"link_plan\": ",
+					xalJsonStr(alVecGetOr(st, 26, "")),
+					"\n",
+					"}",
+				},
+			),
+		)
+	} else {
+		return print(
+			bytesConcat(
+				[]any{
+					"{\n",
+					"  \"out_elf\": ",
+					xalJsonStr(alAt(st, 0)),
+					",\n",
+					"  \"manifest\": ",
+					xalJsonStr(alAt(st, 1)),
+					",\n",
+					"  \"compiler\": ",
+					xalJsonStr(alAt(st, 2)),
+					",\n",
+					"  \"cache_dir\": ",
+					xalJsonStr(alAt(st, 3)),
+					",\n",
+					"  \"total_objects\": ",
+					alStr(alAt(st, 4)),
+					",\n",
+					"  \"user_objects\": ",
+					alStr(alAt(st, 5)),
+					",\n",
+					"  \"include_stdlib\": ",
+					xalJsonBool(alAt(st, 6)),
+					",\n",
+					"  \"hits\": ",
+					alStr(alAt(st, 7)),
+					",\n",
+					"  \"misses\": ",
+					alStr(alAt(st, 8)),
+					",\n",
+					"  \"user_hits\": ",
+					alStr(alAt(st, 9)),
+					",\n",
+					"  \"user_misses\": ",
+					alStr(alAt(st, 10)),
+					",\n",
+					"  \"rt_hit\": ",
+					xalJsonBool(alAt(st, 11)),
+					",\n",
+					"  \"stdlib_hit\": ",
+					xalJsonBool(alAt(st, 12)),
+					",\n",
+					"  \"scan_ms\": ",
+					xalFmtMs10(alAt(st, 13)),
+					",\n",
+					"  \"compile_ms\": ",
+					xalFmtMs10(alAt(st, 14)),
+					",\n",
+					"  \"load_ms\": ",
+					xalFmtMs10(alAt(st, 15)),
+					",\n",
+					"  \"link_ms\": ",
+					xalFmtMs10(alAt(st, 16)),
+					",\n",
+					"  \"total_ms\": ",
+					xalFmtMs10(alAt(st, 17)),
+					",\n",
+					"  \"elf_bytes\": ",
+					alStr(alAt(st, 18)),
+					",\n",
+					"  \"code_bytes\": ",
+					alStr(alAt(st, 19)),
+					",\n",
+					"  \"data_bytes\": ",
+					alStr(alAt(st, 20)),
+					",\n",
+					"  \"symbols\": ",
+					alStr(alAt(st, 21)),
+					",\n",
+					"  \"exports\": ",
+					alStr(alAt(st, 22)),
+					",\n",
+					"  \"rel32\": ",
+					alStr(alAt(st, 23)),
+					",\n",
+					"  \"rel64\": ",
+					alStr(alAt(st, 24)),
+					"\n",
+					"}",
+				},
+			),
+		)
+	}
 }
 
 // Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
 func xalPrintBuildText(st []any) any {
-	return print(
-		bytesConcat(
-			[]any{
-				"Built ",
-				alAt(st, 0),
-				" (",
-				alStr(alAt(st, 18)),
-				" B, ",
-				alStr(alAt(st, 5)),
-				" engines, cache ",
-				alStr(alAt(st, 7)),
-				"/",
-				alStr(alAt(st, 4)),
-				" hits) in ",
-				xalFmtMs10(alAt(st, 17)),
-				" ms (scan=",
-				xalFmtMs10(alAt(st, 13)),
-				", compile=",
-				xalFmtMs10(alAt(st, 14)),
-				", load=",
-				xalFmtMs10(alAt(st, 15)),
-				", link=",
-				xalFmtMs10(alAt(st, 16)),
-				")",
-			},
-		),
-	)
+	if alEqual(alVecGetOr(st, 25, ""), "aarch64-apple-darwin") {
+		return print(
+			bytesConcat(
+				[]any{
+					"Built ",
+					alAt(st, 0),
+					" (",
+					alStr(alAt(st, 18)),
+					" B, ",
+					alStr(alAt(st, 4)),
+					" modules, parse cache ",
+					alStr(alAt(st, 7)),
+					"/",
+					alStr(alAt(st, 4)),
+					" hits, obj=",
+					func() any { if alTruthy(alAt(st, 11)) { return "hit" }; return "miss" }(),
+					") in ",
+					xalFmtMs10(alAt(st, 17)),
+					" ms (scan=",
+					xalFmtMs10(alAt(st, 13)),
+					", compile=",
+					xalFmtMs10(alAt(st, 14)),
+					", link=",
+					xalFmtMs10(alAt(st, 16)),
+					")",
+				},
+			),
+		)
+	} else {
+		return print(
+			bytesConcat(
+				[]any{
+					"Built ",
+					alAt(st, 0),
+					" (",
+					alStr(alAt(st, 18)),
+					" B, ",
+					alStr(alAt(st, 5)),
+					" engines, cache ",
+					alStr(alAt(st, 7)),
+					"/",
+					alStr(alAt(st, 4)),
+					" hits) in ",
+					xalFmtMs10(alAt(st, 17)),
+					" ms (scan=",
+					xalFmtMs10(alAt(st, 13)),
+					", compile=",
+					xalFmtMs10(alAt(st, 14)),
+					", load=",
+					xalFmtMs10(alAt(st, 15)),
+					", link=",
+					xalFmtMs10(alAt(st, 16)),
+					")",
+				},
+			),
+		)
+	}
 }
 
 // Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
@@ -2102,6 +2211,11 @@ func xalStA64FwdVeneerAndGuards() any {
 				alEqual(xalNormTarget("aarch64"), "aarch64-linux") &&
 				alEqual(xalNormTarget("arm64"), "aarch64-linux") &&
 				alEqual(xalNormTarget("x86-64-linux"), "x86_64-linux") &&
+				alEqual(xalNormTarget("aarch64-apple-darwin"), "aarch64-apple-darwin") &&
+				alEqual(xalNormTarget("arm64-darwin"), "aarch64-apple-darwin") &&
+				alEqual(xalNormTarget("macos-arm64"), "aarch64-apple-darwin") &&
+				(!(alEqual(xalCompilerCacheKey("aarch64-apple-darwin", "same"), xalCompilerCacheKey("aarch64-linux", "same")))) &&
+				(!(alEqual(xalCompilerCacheKey("aarch64-apple-darwin", "same"), xalCompilerCacheKey("x86_64-linux", "same")))) &&
 				(xalNormTarget("riscv64-linux") == nil))) {
 				return "xal-norm-target failed"
 			} else if (!(alEq(alAt(rtagBad, 0), alSym("err")))) {

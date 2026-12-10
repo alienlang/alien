@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 58 effectful]
+// [Alien pure view (ts) | 177 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -470,8 +470,7 @@ function xacMacroHexLoop(raw: string, i: bigint, acc: XacStrlist): string {
 }
 
 /** Format the SHA-256 of source bytes without delegating to a subprocess. */
-// local
-function xacMacroDigest(src: string): string {
+export function xacMacroDigest(src: string): string {
   return xacMacroHexLoop(sha256(src), 0n, null);
 }
 
@@ -818,9 +817,8 @@ function xacMacroPublish(ctx: unknown, entry: string, body: string): unknown {
 }
 
 /** Delete only private staging files or directories. Cache entries are never passed to cleanup. */
-// local
 /** @caps (!fs !exec !try) */
-function xacCleanupSourceStage(pair: unknown): unknown {
+export function xacCleanupSourceStage(pair: unknown): unknown {
   if (al_truthy(pair)) {
     const tok = head(pair);
     if (al_eq(tok, sym("file"))) {
@@ -839,9 +837,8 @@ function xacCleanupSourceStage(pair: unknown): unknown {
 }
 
 /** Snapshot source in private staging so a later cache replacement or prune cannot change compiler input. */
-// local
 /** @caps (!fs !exec !try) */
-function xacStageSource(src: string): XacResult<unknown> {
+export function xacStageSource(src: string): XacResult<unknown> {
   const sf = xacAllocStagingFile(xacTmpBase(), src);
   if (al_truthy(sf)) {
     return cons(true, sf);
@@ -1102,7 +1099,10 @@ export function xacExpandMacrosAllowedKeyP(k: string): boolean {
               al_equal(k, "compiler") ||
               (
                 al_equal(k, "lib-dir") ||
-                (al_equal(k, "no-macro-cache") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                (
+                  al_equal(k, "mod-cache") ||
+                  (al_equal(k, "no-macro-cache") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                )
               )
             )
           )
@@ -1264,26 +1264,29 @@ export function xacEmitAirAllowedKeyP(k: string): boolean {
           (
             al_equal(k, "no-macro-cache") ||
             (
-              al_equal(k, "file") ||
+              al_equal(k, "mod-cache") ||
               (
-                al_equal(k, "orig-file") ||
+                al_equal(k, "file") ||
                 (
-                  al_equal(k, "compiler") ||
+                  al_equal(k, "orig-file") ||
                   (
-                    al_equal(k, "lib-dir") ||
+                    al_equal(k, "compiler") ||
                     (
-                      al_equal(k, "caps") ||
+                      al_equal(k, "lib-dir") ||
                       (
-                        al_equal(k, "shake") ||
+                        al_equal(k, "caps") ||
                         (
-                          al_equal(k, "no-shake") ||
+                          al_equal(k, "shake") ||
                           (
-                            al_equal(k, "o2") ||
+                            al_equal(k, "no-shake") ||
                             (
-                              al_equal(k, "o1-set") ||
+                              al_equal(k, "o2") ||
                               (
-                                al_equal(k, "strict-types") ||
-                                (al_equal(k, "fp-contract") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                                al_equal(k, "o1-set") ||
+                                (
+                                  al_equal(k, "strict-types") ||
+                                  (al_equal(k, "fp-contract") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                                )
                               )
                             )
                           )
@@ -2093,6 +2096,423 @@ export function xacPushVisitFrames(imps: XacStrlist, depth: bigint, stack: reado
   }
 }
 
+/** Return true when `--mod-cache` is not disabled by global or script cache bypass env vars. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacMcEnabledP(): boolean {
+  return (
+    al_bool((!(al_equal(xacGetenv("NO_CACHE"), "1")))) &&
+    (
+      al_bool((!(al_equal(xacGetenv("ALIEN_NO_MOD_CACHE"), "1")))) &&
+      (
+        al_bool((!(al_equal(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1")))) &&
+        al_bool((!(al_equal(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+      )
+    )
+  );
+}
+
+/** Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`). */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacMcDefaultRoots(): readonly unknown[] {
+  const direct = xacMacroCacheEnv("ALIEN_MOD_CACHE");
+  if (al_truthy(direct)) {
+    if (al_truthy(xacAbsPathP(direct))) {
+      return [cons(direct, null)];
+    } else {
+      return null;
+    }
+  } else {
+    const derived = xacMacroCacheEnv("ALIEN_DERIVED_CACHE");
+    if (al_truthy(derived)) {
+      if (al_truthy(xacAbsPathP(derived))) {
+        return [cons(xacPathJoin(derived, "modcache"), true)];
+      } else {
+        return null;
+      }
+    } else {
+      const xdg = xacMacroCacheEnv("XDG_CACHE_HOME");
+      if (al_truthy(xacAbsPathP(xdg))) {
+        return [cons(xacPathJoin(xdg, "alien-modcache"), null)];
+      } else {
+        const home = xacMacroCacheEnv("HOME");
+        const rt = xacMacroCacheEnv("XDG_RUNTIME_DIR");
+        const c2 = (al_truthy(xacAbsPathP(rt)) ? [cons(xacPathJoin(rt, "alien-modcache"), null)] : null);
+        if (al_truthy(xacAbsPathP(home))) {
+          return cons(
+            cons(xacPathJoin(home, ".cache/alien-modcache"), true),
+            cons(cons(xacPathJoin(home, ".alien-modcache"), null), c2)
+          );
+        } else {
+          return c2;
+        }
+      }
+    }
+  }
+}
+
+/** Filter out `.` segments while rejecting `..` segments; returns `(cons t segs)` or `(cons nil nil)`. */
+// local
+function xacMcCleanSegs(segs: XacStrlist, acc: XacStrlist): [boolean, unknown] {
+  if ((segs === null)) {
+    return cons(true, reverse(acc));
+  } else if (al_equal(head(segs), ".")) {
+    return xacMcCleanSegs(tail(segs), acc);
+  } else if (al_equal(head(segs), "..")) {
+    return cons(null, null);
+  } else {
+    return xacMcCleanSegs(tail(segs), cons(head(segs), acc));
+  }
+}
+
+/** Normalize an explicit `--mod-cache` directory to a clean absolute path (resolving relative paths against CWD). */
+// local
+/** @caps (!fs-ro !try) */
+function xacMcNormAbs(raw: string): unknown {
+  if (((al_len(raw) === 0n) || al_truthy(xacHasBadPathCtrlP(raw)))) {
+    return null;
+  } else {
+    const abs_2 = (
+      al_truthy(xacAbsPathP(raw))
+        ? raw
+        : (() => {
+          const cr = xaTry(
+            (() => {
+              return sysGetcwd();
+            })
+          );
+          if ((al_eq(al_at(cr, 0n), sym("ok")) &&
+            stringp(al_at(cr, 1n)) &&
+            al_truthy(xacAbsPathP(al_at(cr, 1n))))) {
+            return xacPathJoin(al_at(cr, 1n), raw);
+          } else {
+            return null;
+          }
+        })()
+    );
+    const segs = (stringp(abs_2) ? xacSplitPathSegs(abs_2) : null);
+    const cln = (pairp(segs) ? xacMcCleanSegs(segs, null) : cons(null, null));
+    if ((al_truthy(cln[0]) && pairp(cln[1]))) {
+      return cons(("/" + stringJoin(cln[1], "/")), cln[1]);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+ * Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+ */
+/** @caps (!fs !exec !try) */
+export function xacMcResolveDirChecked(opts: XacOpts): XacTagged<unknown> {
+  if ((!al_truthy(xacMcEnabledP()))) {
+    return cons(sym("off"), null);
+  } else {
+    const optV = (opts.get("mod-cache") ?? null);
+    if ((stringp(optV) && (al_len(optV) > 0n))) {
+      if ((!(al_truthy(head(xacMcCleanSegs(xacSplitPathSegs(optV), null)))))) {
+        return cons(
+          sym("err"),
+          ("unsafe --mod-cache directory: " + optV + " (--mod-cache path must not contain '..')")
+        );
+      } else {
+        const norm = (al_truthy(xacMacroCacheDacP()) ? xacMcNormAbs(optV) : null);
+        if ((norm === null)) {
+          return cons(
+            sym("err"),
+            ("unsafe --mod-cache directory: " + optV + " (must be a private mode-0700 non-symlink directory)")
+          );
+        } else {
+          const ready = xacMacroEnsureDir(head(norm), tail(norm), null);
+          if (stringp(ready)) {
+            return cons(sym("ok"), ready);
+          } else {
+            return cons(
+              sym("err"),
+              ("unsafe --mod-cache directory: " + optV + " (must be a private mode-0700 non-symlink directory)")
+            );
+          }
+        }
+      }
+    } else if (stringp(optV)) {
+      const ready = (al_truthy(xacMacroCacheDacP()) ? xacMacroTryRoots(xacMcDefaultRoots()) : null);
+      if (stringp(ready)) {
+        return cons(sym("ok"), ready);
+      } else {
+        return cons(sym("off"), null);
+      }
+    } else {
+      const envV = xacMacroCacheEnv("ALIEN_MOD_CACHE");
+      const roots = ((al_truthy(envV) && al_truthy(xacAbsPathP(envV))) ? [cons(envV, null)] : null);
+      const ready = ((al_truthy(roots) && al_truthy(xacMacroCacheDacP())) ? xacMacroTryRoots(roots) : null);
+      if (stringp(ready)) {
+        return cons(sym("ok"), ready);
+      } else {
+        return cons(sym("off"), null);
+      }
+    }
+  }
+}
+
+/** Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error. */
+/** @caps (!fs !exec !try) */
+export function xacMcCompFp(mcDir: string, compiler: unknown): unknown {
+  if ((!(stringp(compiler) && (al_len(compiler) > 0n)))) {
+    return null;
+  } else {
+    const path = xacRealpath(compiler);
+    const st = (stringp(path) ? xacTryStat(path) : null);
+    const dig = (al_truthy(xacStatRegularP(st)) ? xacMacroCompilerDigest(mcDir, path, head(st)) : null);
+    if ((stringp(dig) && (al_len(dig) === 64n) && al_equal(st, xacTryStat(path)))) {
+      return dig;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Resolve the running CLI binary path via `/proc/self/exe` (zero `!io`, Linux) or `argv0` fallback (macOS). */
+// local
+/** @caps (!fs-ro !try) */
+function xacMcSelfExePath(argv0: unknown): unknown {
+  const out = sysReadlink("/proc/self/exe");
+  if ((stringp(out) && (al_len(out) > 1n) && al_truthy(xacAbsPathP(out)))) {
+    return out;
+  } else if ((stringp(argv0) && (al_len(argv0) > 0n))) {
+    return xacRealpath(argv0);
+  } else {
+    return null;
+  }
+}
+
+/** Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error. */
+/** @caps (!fs !exec !try) */
+export function xacMcSelfFp(mcDir: string): unknown {
+  return xacMcCompFp(mcDir, xacMcSelfExePath(null));
+}
+
+/** Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors. */
+// local
+/** @caps (!fs !exec !try) */
+function xacMcMetaContext(opts: XacOpts): XacTagged<unknown> {
+  const dr = xacMcResolveDirChecked(opts);
+  if (al_eq(head(dr), sym("err"))) {
+    return dr;
+  } else if ((!(al_eq(head(dr), sym("ok"))))) {
+    return cons(sym("off"), null);
+  } else {
+    const dir = tail(dr);
+    const sfp = xacMcSelfFp(dir);
+    if (stringp(sfp)) {
+      return cons(sym("ok"), cons(dir, sfp));
+    } else {
+      return cons(sym("off"), null);
+    }
+  }
+}
+
+/** Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning. */
+// local
+function xacMcPruneFiles(names: XacStrlist, acc: XacStrlist): XacStrlist {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const nm = head(names);
+    const n = al_len(nm);
+    const ok = al_or(
+      (
+        (n === 72n)
+          ? (
+            al_truthy(xacStartsWithP(nm, "mod_"))
+              ? (al_truthy(xacStrEndsWithP(nm, ".mc1")) ? xacMacroHex64Loop(al_sub(nm, 4n, 68n), 0n) : null)
+              : null
+          )
+          : null
+      ),
+      () => al_or(
+        (
+          (n === 71n)
+            ? (
+              al_truthy(xacStartsWithP(nm, "pf_"))
+                ? (al_truthy(xacStrEndsWithP(nm, ".mc2")) ? xacMacroHex64Loop(al_sub(nm, 3n, 67n), 0n) : null)
+                : null
+            )
+            : null
+        ),
+        () => (
+          (n === 72n)
+            ? (
+              al_truthy(xacStartsWithP(nm, "art_"))
+                ? (al_truthy(xacStrEndsWithP(nm, ".mc3")) ? xacMacroHex64Loop(al_sub(nm, 4n, 68n), 0n) : null)
+                : null
+            )
+            : null
+        )
+      )
+    );
+    return xacMcPruneFiles(tail(names), (al_truthy(ok) ? cons(nm, acc) : acc));
+  }
+}
+
+/** Unlink excess `--mod-cache` files beyond the per-directory cap, never removing `keep`. */
+// local
+/** @caps !fs */
+function xacMcPruneLoop(dir: string, files: XacStrlist, keep: string, excess: bigint): unknown {
+  if (((files === null) || (excess <= 0n))) {
+    return null;
+  } else {
+    const p = xacPathJoin(dir, head(files));
+    const rm = (al_equal(p, keep) ? 0n : (al_truthy(sysUnlink(p)) ? 1n : 0n));
+    return xacMcPruneLoop(dir, tail(files), keep, al_wrap((excess - rm)));
+  }
+}
+
+/** Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication. */
+/** @caps (!fs !try) */
+export function xacMcPruneDir(dir: string, keep: string): unknown {
+  xaTry(
+    (() => {
+      const names = sysReaddir(dir);
+      const files = xacMcPruneFiles(names, null);
+      const n = al_len(files);
+      if ((n > 1024n)) {
+        return xacMcPruneLoop(dir, files, keep, al_wrap((n - 1024n)));
+      } else {
+        return null;
+      }
+    })
+  );
+  return null;
+}
+
+/** Verify that every element of `xs` is a string. */
+// local
+function xacMcStrListP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && stringp(head(xs)))) {
+    return xacMcStrListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Convert a list of strings into a `xac-StrSet` map. */
+// local
+function xacMcStrsToSet(xs: XacStrlist, acc: XacStrset): XacStrset {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xacMcStrsToSet(tail(xs), mapPut(acc, head(xs), true));
+  }
+}
+
+/** Read and verify a private mode-0600 `ALNMC1` per-module metadata entry bound to `key`; returns vec or nil. */
+// local
+/** @caps (!fs-ro !try) */
+function xacMcReadMeta(path: string, key: string): unknown {
+  const st = xacTryLstat(path);
+  if ((!(al_truthy(st) && (nth(2n, st) === 33152n) && (head(st) <= 4194304n)))) {
+    return null;
+  } else {
+    const r = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if ((!(al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))))) {
+      return null;
+    } else {
+      const raw = al_at(r, 1n);
+      const n = al_len(raw);
+      if (((n < 74n) || (!(al_equal(al_sub(raw, 0n, 7n), "ALNMC1\n"))) || (!(al_at(raw, 71n) === 10n)))) {
+        return null;
+      } else {
+        const csum = al_sub(raw, 7n, 71n);
+        const payload = al_sub(raw, 72n, n);
+        const want = xacMacroDigest(("ALNMC1-SUM\n" + key + "\n" + payload));
+        if ((!(al_equal(want, csum)))) {
+          return null;
+        } else {
+          const pr = tryParseLisp(payload);
+          if ((!(al_eq(al_at(pr, 0n), sym("ok")) && pairp(al_at(pr, 1n)) && (tail(al_at(pr, 1n)) === null)))) {
+            return null;
+          } else {
+            const rec = head(al_at(pr, 1n));
+            if ((pairp(rec) &&
+              pairp(tail(rec)) &&
+              pairp(tail(tail(rec))) &&
+              (tail(tail(tail(rec))) === null) &&
+              al_truthy(xacMcStrListP(head(rec))) &&
+              al_truthy(xacMcStrListP(head(tail(rec)))))) {
+              return [xacMcStrsToSet(head(rec), new Map()), head(tail(rec)), al_bool((!(nth(2n, rec) === null)))];
+            } else {
+              return null;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning. */
+// local
+/** @caps (!fs !try) */
+function xacMcWriteMeta(dir: string, path: string, key: string, inlines: XacStrset, imps: XacStrlist, singleP: boolean): unknown {
+  const id = xacReadProcUuid();
+  if ((id === null)) {
+    return null;
+  } else {
+    const payload = formatSexp([mapKeys(inlines), imps, (al_truthy(singleP) ? true : null)]);
+    const csum = xacMacroDigest(("ALNMC1-SUM\n" + key + "\n" + payload));
+    const body = ("ALNMC1\n" + csum + "\n" + payload);
+    const tmp = xacPathJoin(dir, (".tmp." + id + ".mc1"));
+    const wr = xaTry(
+      (() => {
+        return (al_truthy(bytesWriteFile(body, tmp, 384n)) ? sysRename(tmp, path) : null);
+      })
+    );
+    if ((al_eq(al_at(wr, 0n), sym("ok")) && al_truthy(al_at(wr, 1n)))) {
+      return xacMcPruneDir(dir, path);
+    } else {
+      xaTry(
+        (() => {
+          return sysUnlink(tmp);
+        })
+      );
+      return null;
+    }
+  }
+}
+
+/** Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid. */
+// local
+/** @caps (!fs !try) */
+function xacMcScanFileImports(mcCtx: unknown, path: string, txt: string): XacResult<unknown> {
+  if ((mcCtx === null)) {
+    return xacScanFileImports(path, txt);
+  } else {
+    const key = xacMacroDigest(("ALNMC1-META\n" + tail(mcCtx) + "\n" + al_str(al_len(txt)) + "\n" + txt));
+    const cpath = xacPathJoin(head(mcCtx), ("mod_" + key + ".mc1"));
+    const hit = xacMcReadMeta(cpath, key);
+    if ((!(hit === null))) {
+      return cons(true, hit);
+    } else {
+      const res = xacScanFileImports(path, txt);
+      if (al_truthy(head(res))) {
+        const info = tail(res);
+        xacMcWriteMeta(head(mcCtx), cpath, key, al_at(info, 0n), al_at(info, 1n), al_at(info, 2n));
+        return res;
+      } else {
+        return res;
+      }
+    }
+  }
+}
+
 /** Parse an Alien source file and extract its inline module names and external import list. */
 export function xacScanFileImports(path: string, txt: string): XacResult<unknown> {
   return xacLetOkWith(
@@ -2119,8 +2539,8 @@ export function xacScanFileImports(path: string, txt: string): XacResult<unknown
 }
 
 /** Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1. */
-/** @caps (!fs-ro !exec !try) */
-export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrset, active: XacStrlist, visited: XacStrset, cnt: bigint, orderedRev: readonly unknown[], entryDir: string, libDir: unknown): XacResult<unknown> {
+/** @caps (!fs !exec !try) */
+export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrset, active: XacStrlist, visited: XacStrset, cnt: bigint, orderedRev: readonly unknown[], entryDir: string, libDir: unknown, mcCtx: unknown): XacResult<unknown> {
   if ((stack === null)) {
     return cons(true, reverse(orderedRev));
   } else {
@@ -2129,11 +2549,11 @@ export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrset
     const tag = head(fr);
     const mname = nth(1n, fr);
     if (al_eq(tag, sym("finish"))) {
-      return xacResolveDfsLoop(rem, mapDel(visiting, mname), tail(active), mapPut(visited, mname, true), cnt, cons(nth(2n, fr), orderedRev), entryDir, libDir);
+      return xacResolveDfsLoop(rem, mapDel(visiting, mname), tail(active), mapPut(visited, mname, true), cnt, cons(nth(2n, fr), orderedRev), entryDir, libDir, mcCtx);
     } else {
       const depth = nth(2n, fr);
       if (visited.has(mname)) {
-        return xacResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir);
+        return xacResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir, mcCtx);
       } else if (visiting.has(mname)) {
         return cons(
           null,
@@ -2150,7 +2570,7 @@ export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrset
           (() => {
             const mtxt = readFile(mpath);
             return xacLetOk(
-              (info(xacScanFileImports(mpath, mtxt)))(),
+              (info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
               (() => {
                 const inlines = al_at(info, 0n);
                 const imps = al_at(info, 1n);
@@ -2163,7 +2583,7 @@ export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrset
                   const part = [cons(mpath, mtxt), mname, extImps, al_at(info, 2n)];
                   const st1 = cons([sym("finish"), mname, part], rem);
                   const st2 = xacPushVisitFrames(reverse(extImps), al_wrap((depth + 1n)), st1);
-                  return xacResolveDfsLoop(st2, mapPut(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1n)), orderedRev, entryDir, libDir);
+                  return xacResolveDfsLoop(st2, mapPut(visiting, mname, true), cons(mname, active), visited, al_wrap((cnt + 1n)), orderedRev, entryDir, libDir, mcCtx);
                 }
               })()
             );
@@ -2214,53 +2634,59 @@ function xacDepSourcePairs(parts: readonly unknown[], acc: readonly XacStrpair[]
 
 /** Resolve transitive imports and retain their metadata for macro expansion, with the entry record last. */
 // local
-/** @caps (!fs-ro !exec !try) */
+/** @caps (!fs !exec !try) */
 function xacResolveEntryDepsInfo(opts: XacOpts, entryPath: string, libOk: boolean): XacTagged<unknown> {
   const libErr = (al_truthy(libOk) ? null : xacValidateLibDir(opts));
   if ((!(libErr === null))) {
     return cons(sym("err"), libErr);
   } else {
-    const src = readFile(entryPath);
-    if ((!al_truthy(xacSrcMayHaveImportCodeP(src)))) {
-      return cons(sym("direct"), cons(entryPath, src));
+    const mcRes = xacMcMetaContext(opts);
+    if (al_eq(head(mcRes), sym("err"))) {
+      return mcRes;
     } else {
-      return xacLetOkWith(
-        e(cons(sym("err"), e)),
-        (info(xacScanFileImports(entryPath, src)))(),
-        (() => {
-          const inlines = al_at(info, 0n);
-          const imps = al_at(info, 1n);
-          const extImps = xacFilterExtImportsLoop(imps, inlines, null);
-          if ((extImps === null)) {
-            return cons(sym("direct"), cons(entryPath, src));
-          } else {
-            const entryDir = xacDirname(entryPath);
-            const libDir = (opts.get("lib-dir") ?? null);
-            const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
-            return xacLetOkWith(
-              e(cons(sym("err"), e)),
-              (mods(xacResolveDfsLoop(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir)))(),
-              (() => {
-                const pairs = xacDepSourcePairs(mods, null);
-                if ((al_truthy(xacModuleOutputAliasP((opts.get("bin") ?? null), pairs)) ||
-                  (al_truthy((opts.get("expand-macros") ?? null)) &&
-                    al_truthy(xacModuleOutputAliasP((opts.get("lean-out") ?? null), pairs))))) {
-                  return cons(sym("err"), "output aliases an imported source");
-                } else {
-                  return cons(sym("mods"), append(mods, [[cons(entryPath, src), null, null, null]]));
-                }
-              })()
-            );
-          }
-        })()
-      );
+      const src = readFile(entryPath);
+      const mcCtx = (al_eq(head(mcRes), sym("ok")) ? tail(mcRes) : null);
+      if ((!al_truthy(xacSrcMayHaveImportCodeP(src)))) {
+        return cons(sym("direct"), cons(entryPath, src));
+      } else {
+        return xacLetOkWith(
+          e(cons(sym("err"), e)),
+          (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+          (() => {
+            const inlines = al_at(info, 0n);
+            const imps = al_at(info, 1n);
+            const extImps = xacFilterExtImportsLoop(imps, inlines, null);
+            if ((extImps === null)) {
+              return cons(sym("direct"), cons(entryPath, src));
+            } else {
+              const entryDir = xacDirname(entryPath);
+              const libDir = (opts.get("lib-dir") ?? null);
+              const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
+              return xacLetOkWith(
+                e(cons(sym("err"), e)),
+                (mods(xacResolveDfsLoop(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir, mcCtx)))(),
+                (() => {
+                  const pairs = xacDepSourcePairs(mods, null);
+                  if ((al_truthy(xacModuleOutputAliasP((opts.get("bin") ?? null), pairs)) ||
+                    (al_truthy((opts.get("expand-macros") ?? null)) &&
+                      al_truthy(xacModuleOutputAliasP((opts.get("lean-out") ?? null), pairs))))) {
+                    return cons(sym("err"), "output aliases an imported source");
+                  } else {
+                    return cons(sym("mods"), append(mods, [[cons(entryPath, src), null, null, null]]));
+                  }
+                })()
+              );
+            }
+          })()
+        );
+      }
     }
   }
 }
 
 /** Return the original source pairs to callers that do not need Tier 1 dependency metadata. */
 // local
-/** @caps (!fs-ro !exec !try) */
+/** @caps (!fs !exec !try) */
 function xacResolveEntryDepsEx(opts: XacOpts, entryPath: string, libOk: boolean): XacTagged<unknown> {
   const r = xacResolveEntryDepsInfo(opts, entryPath, libOk);
   if (al_eq(head(r), sym("mods"))) {
@@ -2271,7 +2697,7 @@ function xacResolveEntryDepsEx(opts: XacOpts, entryPath: string, libOk: boolean)
 }
 
 /** Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing. */
-/** @caps (!fs-ro !exec !try) */
+/** @caps (!fs !exec !try) */
 export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged<unknown> {
   return xacResolveEntryDepsEx(opts, entryPath, null);
 }

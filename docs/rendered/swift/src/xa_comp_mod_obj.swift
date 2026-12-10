@@ -3012,6 +3012,10 @@ func xaObjCliParse(_ av: Any?, _ opts: Any?) -> Any? {
             return xaObjCliParse(rest.1, opts_2.merging(["file": rest.0]) { _, new in new })
         } else if a == "--aln-manifest" {
             return xaObjCliParse(rest.1, opts_2.merging(["manifest": rest.0]) { _, new in new })
+        } else if a == "--mod-cache" {
+            return xaObjCliParse(rest.1, opts_2.merging(["mod-cache": rest.0]) { _, new in new })
+        } else if a == "--mod-cache-comp-fp" {
+            return xaObjCliParse(rest.1, opts_2.merging(["mod-cache-comp-fp": rest.0]) { _, new in new })
         } else if (Int64(a.count) > 7 && sub(a, 0, 7) == "--wasm-") {
             return xaObjCliWasmOpt(a, rest, opts_2)
         } else {
@@ -3120,7 +3124,7 @@ func xaObjMainNurseryBytesTd(_ raw: Any?, _ td: Any?) -> Any? {
 }
 
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjCli() -> Any? {
     let av = xaObjCliAfterDd(sysArgv())
     let defaults = ((([:].merging(["target": "x86-64-linux"]) { _, new in new }).merging(["caps": "all"]) { _, new in new }).merging(["shake": true]) { _, new in new }).merging(["lib-prefix": ""]) { _, new in new }
@@ -3187,8 +3191,20 @@ func xaCompileAirObjCli() -> Any? {
     let tcMode = opts["tc"]
     let gcsz = ((opts["gc-size"] == nil && wo != nil && wo["compact"] != nil) ? "65536" : opts["gc-size"])
     let nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td)
+    let mcDir = opts["mod-cache"]
+    let mcFp = opts["mod-cache-comp-fp"]
+    let forms = ({
+        if (stringp(mcDir) &&
+            Int64(mcDir.count) > 0 &&
+            xaMcValidFpP(mcFp) != nil &&
+            xaMcDirSafeP(mcDir) != nil) {
+            return xaModcacheReadFormsLoop(mcDir, mcFp, paths, nil)
+        } else {
+            return xaObjReadFormsLoop(paths, nil)
+        }
+    }())
     xaCompileAirObjOptsIrFpc(
-        xaObjReadFormsLoop(paths, nil),
+        forms,
         td,
         outObj,
         libP,
