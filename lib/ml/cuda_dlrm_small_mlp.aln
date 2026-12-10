@@ -1,0 +1,579 @@
+;;; lib/ml/cuda_dlrm_small_mlp.aln -- Pure-PTX small-batch DLRM fused MLP & INT8 TBE kernels.
+;;;
+;;; 100% pure (--caps none). Emits zero-spill, 0-stack, 0-bra.uni sm_80+ PTX kernels with
+;;; fail-closed 719 launch traps and +4B/byte alignment fallbacks for small-batch DLRM inference:
+;;;   * dlrm_sb_gemm_b32_bn4_sk_f32: BM=32 BN=4 BK=32 block=128 in-block split-K GEMM+Bias+ReLU.
+;;;   * dlrm_sb_gemm_b32_sk_f32: BM=32 BN=8 BK=16 block=128 in-block split-K GEMM+Bias+ReLU.
+;;;   * dlrm_sb_gemm_bias_sigmoid_f32: warp-per-row fused sigmoid(X @ W + b[0]) for [M, K] @ [K, 1].
+;;;   * dlrm_tbe_u8_v4_fwd_f32: half-warp-per-bag vectorized u32 INT8 TBE SUM pooling for D=64.
+
+(module ml.cuda_dlrm_small_mlp
+  (export SbKSpec make-sbkspec sbkspec-p sbkspec-name sbkspec-ptx sbkspec-threads
+          sb-cdiv sb-gemm-args-ok-p sb-sig-args-ok-p sb-tbe-u8-args-ok-p
+          sb-gemm32-name sb-gemm16-name sb-sig-name sb-tbe-u8-name
+          sb-gemm32-ptx sb-gemm16-ptx sb-sig-ptx sb-tbe-u8-ptx
+          sb-dlrm-small-kernels sb-gemm-launch-line sb-gemm-bn4-launch-line
+          sb-sig-launch-line sb-tbe-u8-launch-line)
+
+  ;; One PTX kernel specification: entry name, full PTX module text, and CTA thread count.
+  (struct SbKSpec (name str) (ptx str) (threads i64))
+
+  ;; Ceiling integer division for positive integers.
+  (def sb-cdiv ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; True when (M, N, K) satisfy the small-batch split-K GEMM launch and 32-bit wrap bounds.
+  (def sb-gemm-args-ok-p ((m i64) (n i64) (k i64)) -> bool
+    (and (fx>= m 1) (fx<= m 2097120)
+         (fx>= n 1) (fx<= n 1073741820)
+         (fx>= k 1) (fx<= k 1073741820)))
+
+  ;; True when (M, K) satisfy the warp-per-row sigmoid head launch and 32-bit wrap bounds.
+  (def sb-sig-args-ok-p ((m i64) (k i64)) -> bool
+    (and (fx>= m 1) (fx<= m 268435452)
+         (fx>= k 1) (fx<= k 1073741820)))
+
+  ;; True when (B, T, R, D) satisfy the D=64 vectorized INT8 TBE launch and 32-bit wrap bounds.
+  (def sb-tbe-u8-args-ok-p ((b i64) (nt i64) (total-rows i64) (d i64)) -> bool
+    (and (fx>= b 1) (fx<= b 16777216)
+         (fx>= nt 1) (fx<= nt 65535)
+         (fx>= total-rows 1) (fx<= total-rows 67108864)
+         (fx= d 64)))
+
+  ;; Canonical PTX entry names.
+  (def sb-gemm32-name () -> str "dlrm_sb_gemm_b32_bn4_sk_f32")
+  (def sb-gemm16-name () -> str "dlrm_sb_gemm_b32_sk_f32")
+  (def sb-sig-name () -> str "dlrm_sb_gemm_bias_sigmoid_f32")
+  (def sb-tbe-u8-name () -> str "dlrm_tbe_u8_v4_fwd_f32")
+
+  ;; Wraps PTX entry text in a valid sm_80 module header.
+  (def- wrap-ptx ((body str)) -> str
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" body))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. BM=32 BN=4 BK=32 block=128 in-block split-K GEMM+Bias+ReLU (B <= 32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits prologue and 719 launch traps for BM=32 BN=4 BK=32 split-K GEMM+Bias+ReLU.
+  (def- gemm32-prologue () -> str
+    (cat
+      ".visible .entry " (sb-gemm32-name) "(\n"
+      "  .param .u64 p_x, .param .u64 p_x_len,\n"
+      "  .param .u64 p_w, .param .u64 p_w_len,\n"
+      "  .param .u64 p_b, .param .u64 p_b_len,\n"
+      "  .param .u64 p_y, .param .u64 p_y_len,\n"
+      "  .param .u32 p_M, .param .u32 p_N, .param .u32 p_K\n"
+      ") {\n"
+      "  .shared .align 16 .f32 sm_buf[1280];\n"
+      "  .reg .pred %p<8>; .reg .b32 %r<36>; .reg .b64 %rd<20>; .reg .f32 %f<16>;\n"
+      "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+      "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];\n"
+      "  ld.param.u64 %rd2, [p_w]; ld.param.u64 %rd3, [p_w_len];\n"
+      "  ld.param.u64 %rd4, [p_b]; ld.param.u64 %rd5, [p_b_len];\n"
+      "  ld.param.u64 %rd6, [p_y]; ld.param.u64 %rd7, [p_y_len];\n"
+      "  ld.param.u32 %r1, [p_M]; ld.param.u32 %r2, [p_N]; ld.param.u32 %r3, [p_K];\n"
+      "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r1, 2097120; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r2, 1073741820; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r3, 1073741820; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r4, %nctaid.y; setp.gt.u32 %p1, %r4, 65535; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r4, %nctaid.x; setp.gt.u32 %p1, %r4, 268435455; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r1, %r3; setp.lt.u64 %p0, %rd1, %rd8; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r3, %r2; setp.lt.u64 %p0, %rd3, %rd8; @%p0 trap;\n"
+      "  cvt.u64.u32 %rd8, %r2; setp.lt.u64 %p0, %rd5, %rd8; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r1, %r2; setp.lt.u64 %p0, %rd7, %rd8; @%p0 trap;\n"))
+
+  ;; Emits 1 of 8 FMA steps on 4 rows (%f0..%f3) for BN=4 BK=32 (sm_x stride 36 = 144B, sm_w stride 4 = 16B).
+  (def- bn4-fma-step ((j i64)) -> str
+    (let ((xo (fx* j 4))
+          (wo (fx* j 16)))
+      (cat
+        "  ld.shared.f32 %f12, [%r21 + " (str wo) "];\n"
+        "  ld.shared.f32 %f8, [%r20 + " (str xo) "]; fma.rn.f32 %f0, %f8, %f12, %f0;\n"
+        "  ld.shared.f32 %f9, [%r20 + " (str (fx+ xo 1152)) "]; fma.rn.f32 %f1, %f9, %f12, %f1;\n"
+        "  ld.shared.f32 %f10, [%r20 + " (str (fx+ xo 2304)) "]; fma.rn.f32 %f2, %f10, %f12, %f2;\n"
+        "  ld.shared.f32 %f11, [%r20 + " (str (fx+ xo 3456)) "]; fma.rn.f32 %f3, %f11, %f12, %f3;\n")))
+
+  ;; Emits one 4-float X load (v4.f32 fast path + scalar fallback) into sm_x[rx][kx4 + off].
+  (def- bn4-load-x4 ((lbl str) (row-off i64) (sm-off i64)) -> str
+    (cat
+      "  mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n"
+      "  add.u32 %r28, %r14, " (str row-off) "; setp.lt.u32 %p6, %r28, %r1;\n"
+      "  add.u32 %r25, %r11, %r13; add.u32 %r26, %r25, 3;\n"
+      "  mul.wide.u32 %rd14, %r28, %r3; cvt.u64.u32 %rd15, %r25; add.u64 %rd14, %rd14, %rd15;\n"
+      "  shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd0, %rd14;\n"
+      "  and.b64 %rd16, %rd14, 15; setp.eq.u64 %p4, %rd16, 0;\n"
+      "  setp.lt.u32 %p5, %r26, %r3; and.pred %p4, %p4, %p5; and.pred %p4, %p4, %p6;\n"
+      "  @!%p4 bra " lbl "_S;\n"
+      "  ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14];\n"
+      "  bra " lbl "_ST;\n"
+      lbl "_S:\n"
+      "  setp.lt.u32 %p4, %r25, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f8, [%rd14];\n"
+      "  add.u32 %r26, %r25, 1; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f9, [%rd14 + 4];\n"
+      "  add.u32 %r26, %r25, 2; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f10, [%rd14 + 8];\n"
+      "  add.u32 %r26, %r25, 3; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f11, [%rd14 + 12];\n"
+      lbl "_ST:\n"
+      "  st.shared.v4.f32 [%r18 + " (str sm-off) "], {%f8, %f9, %f10, %f11};\n"))
+
+  ;; Emits warp-0 reduction + Bias+ReLU coalesced store for one of the 4 rows owned by lane.
+  (def- bn4-red-store ((row-idx i64) (freg str)) -> str
+    (let ((row-off (fx* row-idx 8))
+          (sm-off (fx* row-idx 128)))
+      (cat
+        "  ld.shared.f32 %f9, [%r24 + " (str sm-off) "]; add.rn.f32 " freg ", " freg ", %f9;\n"
+        "  ld.shared.f32 %f10, [%r24 + " (str (fx+ sm-off 512)) "]; add.rn.f32 " freg ", " freg ", %f10;\n"
+        "  ld.shared.f32 %f11, [%r24 + " (str (fx+ sm-off 1024)) "]; add.rn.f32 " freg ", " freg ", %f11;\n"
+        "  add.rn.f32 " freg ", " freg ", %f8; max.NaN.f32 " freg ", " freg ", 0f00000000;\n"
+        "  add.u32 %r25, %r26, " (str row-off) ";\n"
+        "  setp.lt.u32 %p4, %r25, %r1; and.pred %p4, %p4, %p3;\n"
+        "  mul.wide.u32 %rd14, %r25, %r2; cvt.u64.u32 %rd15, %r27; add.u64 %rd14, %rd14, %rd15;\n"
+        "  shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd6, %rd14;\n"
+        "  @%p4 st.global.f32 [%rd14], " freg ";\n")))
+
+  ;; Emits main K-loop (BK=32, 4-warp split-K) and epilogue for BM=32 BN=4 GEMM+Bias+ReLU.
+  (def- gemm32-body () -> str
+    (cat
+      "  mov.u32 %r4, %tid.x; shr.u32 %r5, %r4, 5; and.b32 %r6, %r4, 31;\n"
+      "  shr.u32 %r7, %r6, 2; and.b32 %r8, %r6, 3;\n"
+      "  mov.u32 %r9, %ctaid.y; shl.b32 %r9, %r9, 5;\n"
+      "  mov.u32 %r10, %ctaid.x; shl.b32 %r10, %r10, 2;\n"
+      "  shr.u32 %r12, %r4, 3; and.b32 %r13, %r4, 7; shl.b32 %r13, %r13, 2;\n"
+      "  add.u32 %r14, %r9, %r12;\n"
+      "  setp.lt.u32 %p7, %r4, 32;\n"
+      "  and.b64 %rd14, %rd2, 15; setp.eq.u64 %p2, %rd14, 0;\n"
+      "  and.b32 %r16, %r2, 3; setp.eq.u32 %p1, %r16, 0; and.pred %p2, %p2, %p1;\n"
+      "  mov.u32 %r22, sm_buf; add.u32 %r23, %r22, 4608;\n"
+      "  mad.lo.u32 %r18, %r12, 36, %r13; shl.b32 %r18, %r18, 2; add.u32 %r18, %r22, %r18;\n"
+      "  shl.b32 %r19, %r4, 4; add.u32 %r19, %r23, %r19;\n"
+      "  shl.b32 %r24, %r5, 3; mad.lo.u32 %r20, %r7, 36, %r24; shl.b32 %r20, %r20, 2; add.u32 %r20, %r22, %r20;\n"
+      "  shl.b32 %r21, %r5, 5; add.u32 %r21, %r21, %r8; shl.b32 %r21, %r21, 2; add.u32 %r21, %r23, %r21;\n"
+      "  mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n"
+      "  mov.u32 %r11, 0;\n"
+      "B4_LOOP:\n"
+      "  setp.ge.u32 %p0, %r11, %r3; @%p0 bra B4_RED;\n"
+      (bn4-load-x4 "B4_X0" 0 0)
+      (bn4-load-x4 "B4_X1" 16 2304)
+      "  @!%p7 bra B4_SYNC;\n"
+      "  mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n"
+      "  add.u32 %r25, %r11, %r4; setp.lt.u32 %p3, %r25, %r3;\n"
+      "  add.u32 %r26, %r10, 3; setp.lt.u32 %p4, %r26, %r2; and.pred %p4, %p4, %p3; and.pred %p4, %p4, %p2;\n"
+      "  mul.wide.u32 %rd14, %r25, %r2; cvt.u64.u32 %rd15, %r10; add.u64 %rd14, %rd14, %rd15;\n"
+      "  shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd2, %rd14;\n"
+      "  @!%p4 bra B4_WS;\n"
+      "  ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14];\n"
+      "  bra B4_WST;\n"
+      "B4_WS:\n"
+      "  setp.lt.u32 %p4, %r10, %r2; and.pred %p4, %p4, %p3; @%p4 ld.global.f32 %f8, [%rd14];\n"
+      "  add.u32 %r26, %r10, 1; setp.lt.u32 %p4, %r26, %r2; and.pred %p4, %p4, %p3; @%p4 ld.global.f32 %f9, [%rd14 + 4];\n"
+      "  add.u32 %r26, %r10, 2; setp.lt.u32 %p4, %r26, %r2; and.pred %p4, %p4, %p3; @%p4 ld.global.f32 %f10, [%rd14 + 8];\n"
+      "  add.u32 %r26, %r10, 3; setp.lt.u32 %p4, %r26, %r2; and.pred %p4, %p4, %p3; @%p4 ld.global.f32 %f11, [%rd14 + 12];\n"
+      "B4_WST:\n"
+      "  st.shared.v4.f32 [%r19], {%f8, %f9, %f10, %f11};\n"
+      "B4_SYNC:\n"
+      "  bar.sync 0;\n"
+      (bn4-fma-step 0) (bn4-fma-step 1) (bn4-fma-step 2) (bn4-fma-step 3)
+      (bn4-fma-step 4) (bn4-fma-step 5) (bn4-fma-step 6) (bn4-fma-step 7)
+      "  bar.sync 0; add.u32 %r11, %r11, 32; bra B4_LOOP;\n"
+      "B4_RED:\n"
+      "  setp.eq.u32 %p0, %r5, 0; @%p0 bra B4_W0;\n"
+      "  sub.u32 %r24, %r5, 1; shl.b32 %r24, %r24, 9; shl.b32 %r25, %r6, 2; add.u32 %r24, %r24, %r25;\n"
+      "  add.u32 %r24, %r22, %r24;\n"
+      "  st.shared.f32 [%r24], %f0; st.shared.f32 [%r24 + 128], %f1;\n"
+      "  st.shared.f32 [%r24 + 256], %f2; st.shared.f32 [%r24 + 384], %f3;\n"
+      "B4_W0:\n"
+      "  bar.sync 0;\n"
+      "  setp.ne.u32 %p0, %r5, 0; @%p0 bra B4_END;\n"
+      "  add.u32 %r27, %r10, %r8; setp.lt.u32 %p3, %r27, %r2;\n"
+      "  mov.f32 %f8, 0f00000000;\n"
+      "  cvt.u64.u32 %rd14, %r27; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd4, %rd14;\n"
+      "  @%p3 ld.global.f32 %f8, [%rd14];\n"
+      "  shl.b32 %r24, %r6, 2; add.u32 %r24, %r22, %r24;\n"
+      "  add.u32 %r26, %r9, %r7;\n"
+      (bn4-red-store 0 "%f0")
+      (bn4-red-store 1 "%f1")
+      (bn4-red-store 2 "%f2")
+      (bn4-red-store 3 "%f3")
+      "B4_END:\n"
+      "  ret;\n}\n"))
+
+  ;; Full PTX module for BM=32 BN=4 BK=32 in-block split-K GEMM+Bias+ReLU.
+  (def sb-gemm32-ptx () -> str
+    (wrap-ptx (cat (gemm32-prologue) (gemm32-body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. BM=32 BN=8 BK=16 block=128 in-block split-K GEMM+Bias+ReLU (B <= 32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits prologue and 719 launch traps for in-block split-K 32x8 GEMM+Bias+ReLU.
+  (def- gemm32x8-prologue () -> str
+    (cat
+      ".visible .entry " (sb-gemm16-name) "(\n"
+      "  .param .u64 p_x, .param .u64 p_x_len,\n"
+      "  .param .u64 p_w, .param .u64 p_w_len,\n"
+      "  .param .u64 p_b, .param .u64 p_b_len,\n"
+      "  .param .u64 p_y, .param .u64 p_y_len,\n"
+      "  .param .u32 p_M, .param .u32 p_N, .param .u32 p_K\n"
+      ") {\n"
+      "  .shared .align 16 .f32 sm_buf[768];\n"
+      "  .reg .pred %p<8>; .reg .b32 %r<36>; .reg .b64 %rd<20>; .reg .f32 %f<20>;\n"
+      "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+      "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];\n"
+      "  ld.param.u64 %rd2, [p_w]; ld.param.u64 %rd3, [p_w_len];\n"
+      "  ld.param.u64 %rd4, [p_b]; ld.param.u64 %rd5, [p_b_len];\n"
+      "  ld.param.u64 %rd6, [p_y]; ld.param.u64 %rd7, [p_y_len];\n"
+      "  ld.param.u32 %r1, [p_M]; ld.param.u32 %r2, [p_N]; ld.param.u32 %r3, [p_K];\n"
+      "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r1, 2097120; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r2, 1073741820; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r3, 1073741820; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r4, %nctaid.y; setp.gt.u32 %p1, %r4, 65535; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r4, %nctaid.x; setp.gt.u32 %p1, %r4, 134217728; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r1, %r3; setp.lt.u64 %p0, %rd1, %rd8; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r3, %r2; setp.lt.u64 %p0, %rd3, %rd8; @%p0 trap;\n"
+      "  cvt.u64.u32 %rd8, %r2; setp.lt.u64 %p0, %rd5, %rd8; @%p0 trap;\n"
+      "  mul.wide.u32 %rd8, %r1, %r2; setp.lt.u64 %p0, %rd7, %rd8; @%p0 trap;\n"))
+
+  ;; Emits one inner FMA step for in-block split-K 32x8 at local K offset j (0..3).
+  (def- sk-fma-step ((j i64)) -> str
+    (let ((xo (fx* j 4))
+          (wo (fx* j 32)))
+      (cat
+        "  ld.shared.f32 %f16, [%r21 + " (str wo) "];\n"
+        "  ld.shared.f32 %f8, [%r20 + " (str xo) "]; fma.rn.f32 %f0, %f8, %f16, %f0;\n"
+        "  ld.shared.f32 %f9, [%r20 + " (str (fx+ xo 256)) "]; fma.rn.f32 %f1, %f9, %f16, %f1;\n"
+        "  ld.shared.f32 %f10, [%r20 + " (str (fx+ xo 512)) "]; fma.rn.f32 %f2, %f10, %f16, %f2;\n"
+        "  ld.shared.f32 %f11, [%r20 + " (str (fx+ xo 768)) "]; fma.rn.f32 %f3, %f11, %f16, %f3;\n"
+        "  ld.shared.f32 %f12, [%r20 + " (str (fx+ xo 1024)) "]; fma.rn.f32 %f4, %f12, %f16, %f4;\n"
+        "  ld.shared.f32 %f13, [%r20 + " (str (fx+ xo 1280)) "]; fma.rn.f32 %f5, %f13, %f16, %f5;\n"
+        "  ld.shared.f32 %f14, [%r20 + " (str (fx+ xo 1536)) "]; fma.rn.f32 %f6, %f14, %f16, %f6;\n"
+        "  ld.shared.f32 %f15, [%r20 + " (str (fx+ xo 1792)) "]; fma.rn.f32 %f7, %f15, %f16, %f7;\n")))
+
+  ;; Emits warp-0 reduction + Bias+ReLU coalesced store for one of the 8 rows owned by lane.
+  (def- sk-red-store ((row-idx i64) (freg str)) -> str
+    (let ((row-off (fx* row-idx 4))
+          (sm-off (fx* row-idx 128)))
+      (cat
+        "  ld.shared.f32 %f9, [%r24 + " (str sm-off) "]; add.rn.f32 " freg ", " freg ", %f9;\n"
+        "  ld.shared.f32 %f10, [%r24 + " (str (fx+ sm-off 1024)) "]; add.rn.f32 " freg ", " freg ", %f10;\n"
+        "  ld.shared.f32 %f11, [%r24 + " (str (fx+ sm-off 2048)) "]; add.rn.f32 " freg ", " freg ", %f11;\n"
+        "  add.rn.f32 " freg ", " freg ", %f8; max.NaN.f32 " freg ", " freg ", 0f00000000;\n"
+        "  add.u32 %r25, %r26, " (str row-off) ";\n"
+        "  setp.lt.u32 %p4, %r25, %r1; and.pred %p4, %p4, %p3;\n"
+        "  mul.wide.u32 %rd14, %r25, %r2; cvt.u64.u32 %rd15, %r27; add.u64 %rd14, %rd14, %rd15;\n"
+        "  shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd6, %rd14;\n"
+        "  @%p4 st.global.f32 [%rd14], " freg ";\n")))
+
+  ;; Emits K-loop, in-block split-K reduction, and Bias+ReLU epilogue for 32x8 GEMM.
+  (def- gemm32x8-body () -> str
+    (cat
+      "  mov.u32 %r4, %tid.x; shr.u32 %r5, %r4, 5; and.b32 %r6, %r4, 31;\n"
+      "  shr.u32 %r7, %r6, 3; and.b32 %r8, %r6, 7;\n"
+      "  mov.u32 %r9, %ctaid.y; shl.b32 %r9, %r9, 5;\n"
+      "  mov.u32 %r10, %ctaid.x; shl.b32 %r10, %r10, 3;\n"
+      "  shr.u32 %r12, %r4, 2; and.b32 %r13, %r4, 3; shl.b32 %r13, %r13, 2;\n"
+      "  add.u32 %r14, %r9, %r12; setp.lt.u32 %p6, %r14, %r1;\n"
+      "  mul.wide.u32 %rd12, %r14, %r3; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd0, %rd12;\n"
+      "  and.b64 %rd14, %rd12, 15; setp.eq.u64 %p2, %rd14, 0;\n"
+      "  and.b32 %r15, %r3, 3; setp.eq.u32 %p1, %r15, 0; and.pred %p2, %p2, %p1;\n"
+      "  shr.u32 %r15, %r4, 3; and.b32 %r16, %r4, 7; add.u32 %r17, %r10, %r16;\n"
+      "  setp.lt.u32 %p5, %r17, %r2;\n"
+      "  mov.u32 %r22, sm_buf; add.u32 %r23, %r22, 2048;\n"
+      "  shl.b32 %r18, %r12, 4; add.u32 %r18, %r18, %r13; shl.b32 %r18, %r18, 2; add.u32 %r18, %r22, %r18;\n"
+      "  shl.b32 %r19, %r4, 2; add.u32 %r19, %r23, %r19;\n"
+      "  shl.b32 %r20, %r7, 4; shl.b32 %r24, %r5, 2; add.u32 %r20, %r20, %r24; shl.b32 %r20, %r20, 2; add.u32 %r20, %r22, %r20;\n"
+      "  shl.b32 %r21, %r5, 5; add.u32 %r21, %r21, %r8; shl.b32 %r21, %r21, 2; add.u32 %r21, %r23, %r21;\n"
+      "  mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n"
+      "  mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;\n"
+      "  mov.u32 %r11, 0;\n"
+      "SK_LOOP:\n"
+      "  setp.ge.u32 %p0, %r11, %r3; @%p0 bra SK_RED;\n"
+      "  mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n"
+      "  add.u32 %r25, %r11, %r13; add.u32 %r26, %r25, 3;\n"
+      "  setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; and.pred %p4, %p4, %p2;\n"
+      "  cvt.u64.u32 %rd14, %r25; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd12, %rd14;\n"
+      "  @!%p4 bra SK_XS;\n"
+      "  ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14];\n"
+      "  bra SK_XST;\n"
+      "SK_XS:\n"
+      "  setp.lt.u32 %p4, %r25, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f8, [%rd14];\n"
+      "  add.u32 %r26, %r25, 1; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f9, [%rd14 + 4];\n"
+      "  add.u32 %r26, %r25, 2; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f10, [%rd14 + 8];\n"
+      "  add.u32 %r26, %r25, 3; setp.lt.u32 %p4, %r26, %r3; and.pred %p4, %p4, %p6; @%p4 ld.global.f32 %f11, [%rd14 + 12];\n"
+      "SK_XST:\n"
+      "  st.shared.v4.f32 [%r18], {%f8, %f9, %f10, %f11};\n"
+      "  add.u32 %r25, %r11, %r15; setp.lt.u32 %p4, %r25, %r3; and.pred %p4, %p4, %p5;\n"
+      "  mov.f32 %f12, 0f00000000;\n"
+      "  mul.wide.u32 %rd14, %r25, %r2; cvt.u64.u32 %rd15, %r17; add.u64 %rd14, %rd14, %rd15;\n"
+      "  shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd2, %rd14;\n"
+      "  @%p4 ld.global.f32 %f12, [%rd14];\n"
+      "  st.shared.f32 [%r19], %f12;\n"
+      "  bar.sync 0;\n"
+      (sk-fma-step 0)
+      (sk-fma-step 1)
+      (sk-fma-step 2)
+      (sk-fma-step 3)
+      "  bar.sync 0; add.u32 %r11, %r11, 16; bra SK_LOOP;\n"
+      "SK_RED:\n"
+      "  setp.eq.u32 %p0, %r5, 0; @%p0 bra SK_W0;\n"
+      "  sub.u32 %r24, %r5, 1; shl.b32 %r24, %r24, 10; shl.b32 %r25, %r6, 2; add.u32 %r24, %r24, %r25;\n"
+      "  add.u32 %r24, %r22, %r24;\n"
+      "  st.shared.f32 [%r24], %f0; st.shared.f32 [%r24 + 128], %f1;\n"
+      "  st.shared.f32 [%r24 + 256], %f2; st.shared.f32 [%r24 + 384], %f3;\n"
+      "  st.shared.f32 [%r24 + 512], %f4; st.shared.f32 [%r24 + 640], %f5;\n"
+      "  st.shared.f32 [%r24 + 768], %f6; st.shared.f32 [%r24 + 896], %f7;\n"
+      "SK_W0:\n"
+      "  bar.sync 0;\n"
+      "  setp.ne.u32 %p0, %r5, 0; @%p0 bra SK_END;\n"
+      "  add.u32 %r27, %r10, %r8; setp.lt.u32 %p3, %r27, %r2;\n"
+      "  mov.f32 %f8, 0f00000000;\n"
+      "  cvt.u64.u32 %rd14, %r27; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd4, %rd14;\n"
+      "  @%p3 ld.global.f32 %f8, [%rd14];\n"
+      "  shl.b32 %r24, %r6, 2; add.u32 %r24, %r22, %r24;\n"
+      "  add.u32 %r26, %r9, %r7;\n"
+      (sk-red-store 0 "%f0")
+      (sk-red-store 1 "%f1")
+      (sk-red-store 2 "%f2")
+      (sk-red-store 3 "%f3")
+      (sk-red-store 4 "%f4")
+      (sk-red-store 5 "%f5")
+      (sk-red-store 6 "%f6")
+      (sk-red-store 7 "%f7")
+      "SK_END:\n"
+      "  ret;\n}\n"))
+
+  ;; Full PTX module for BM=32 BN=8 BK=16 in-block split-K GEMM+Bias+ReLU.
+  (def sb-gemm16-ptx () -> str
+    (wrap-ptx (cat (gemm32x8-prologue) (gemm32x8-body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Warp-per-row fused [M, K] @ [K, 1] + bias[0] -> Sigmoid (f32, block=128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits the warp-per-row skinny sigmoid head PTX with v4.f32 + scalar alignment fallback.
+  (def sb-sig-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (sb-sig-name) "(\n"
+        "  .param .u64 p_x, .param .u64 p_x_len,\n"
+        "  .param .u64 p_w, .param .u64 p_w_len,\n"
+        "  .param .u64 p_b, .param .u64 p_b_len,\n"
+        "  .param .u64 p_y, .param .u64 p_y_len,\n"
+        "  .param .u32 p_M, .param .u32 p_K\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<16>; .reg .b64 %rd<16>; .reg .f32 %f<16>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];\n"
+        "  ld.param.u64 %rd2, [p_w]; ld.param.u64 %rd3, [p_w_len];\n"
+        "  ld.param.u64 %rd4, [p_b]; ld.param.u64 %rd5, [p_b_len];\n"
+        "  ld.param.u64 %rd6, [p_y]; ld.param.u64 %rd7, [p_y_len];\n"
+        "  ld.param.u32 %r1, [p_M]; ld.param.u32 %r2, [p_K];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 268435452; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 1073741820; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 67108863; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  mul.wide.u32 %rd8, %r1, %r2; setp.lt.u64 %p0, %rd1, %rd8; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd8, %r2; setp.lt.u64 %p0, %rd3, %rd8; @%p0 trap;\n"
+        "  setp.lt.u64 %p0, %rd5, 1; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd8, %r1; setp.lt.u64 %p0, %rd7, %rd8; @%p0 trap;\n"
+        "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 2; add.u32 %r6, %r6, %r4;\n"
+        "  setp.ge.u32 %p0, %r6, %r1; @%p0 bra SIG_END;\n"
+        "  mul.wide.u32 %rd9, %r6, %r2; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd0, %rd9;\n"
+        "  mov.f32 %f0, 0f00000000;\n"
+        "  or.b64 %rd10, %rd9, %rd2; and.b64 %rd10, %rd10, 15; setp.eq.u64 %p1, %rd10, 0;\n"
+        "  and.b32 %r7, %r2, 3; setp.eq.u32 %p2, %r7, 0; and.pred %p1, %p1, %p2;\n"
+        "  @!%p1 bra SIG_SCALAR;\n"
+        "  shl.b32 %r8, %r5, 2;\n"
+        "SIG_V4:\n"
+        "  setp.ge.u32 %p0, %r8, %r2; @%p0 bra SIG_RED;\n"
+        "  cvt.u64.u32 %rd11, %r8; shl.b64 %rd11, %rd11, 2;\n"
+        "  add.u64 %rd12, %rd9, %rd11; add.u64 %rd13, %rd2, %rd11;\n"
+        "  ld.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd12];\n"
+        "  ld.global.v4.f32 {%f5, %f6, %f7, %f8}, [%rd13];\n"
+        "  fma.rn.f32 %f0, %f1, %f5, %f0; fma.rn.f32 %f0, %f2, %f6, %f0;\n"
+        "  fma.rn.f32 %f0, %f3, %f7, %f0; fma.rn.f32 %f0, %f4, %f8, %f0;\n"
+        "  add.u32 %r8, %r8, 128; bra SIG_V4;\n"
+        "SIG_SCALAR:\n"
+        "  mov.u32 %r8, %r5;\n"
+        "SIG_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r8, %r2; @%p0 bra SIG_RED;\n"
+        "  cvt.u64.u32 %rd11, %r8; shl.b64 %rd11, %rd11, 2;\n"
+        "  add.u64 %rd12, %rd9, %rd11; add.u64 %rd13, %rd2, %rd11;\n"
+        "  ld.global.f32 %f1, [%rd12]; ld.global.f32 %f2, [%rd13];\n"
+        "  fma.rn.f32 %f0, %f1, %f2, %f0;\n"
+        "  add.u32 %r8, %r8, 32; bra SIG_SLOOP;\n"
+        "SIG_RED:\n"
+        "  shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.bfly.b32 %f1, %f0, 8, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f1;\n"
+        "  setp.ne.u32 %p0, %r5, 0; @%p0 bra SIG_END;\n"
+        "  ld.global.f32 %f2, [%rd4]; add.rn.f32 %f0, %f0, %f2;\n"
+        "  mul.rn.f32 %f3, %f0, 0fBFB8AA3B;\n"
+        "  ex2.approx.f32 %f3, %f3;\n"
+        "  add.rn.f32 %f3, %f3, 0f3F800000;\n"
+        "  rcp.rn.f32 %f0, %f3;\n"
+        "  cvt.u64.u32 %rd11, %r6; shl.b64 %rd11, %rd11, 2; add.u64 %rd11, %rd6, %rd11;\n"
+        "  st.global.f32 [%rd11], %f0;\n"
+        "SIG_END:\n"
+        "  ret;\n}\n")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Half-warp-per-bag vectorized u8 INT8 TBE SUM forward (D=64, block=128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits prologue and 719 launch traps for vectorized INT8 TBE SUM forward.
+  (def- tbe-u8-prologue () -> str
+    (cat
+      ".visible .entry " (sb-tbe-u8-name) "(\n"
+      "  .param .u64 p_q, .param .u64 p_q_len,\n"
+      "  .param .u64 p_qp, .param .u64 p_qp_len,\n"
+      "  .param .u64 p_ro, .param .u64 p_ro_len,\n"
+      "  .param .u64 p_idx, .param .u64 p_idx_len,\n"
+      "  .param .u64 p_bo, .param .u64 p_bo_len,\n"
+      "  .param .u64 p_out, .param .u64 p_out_len,\n"
+      "  .param .u32 p_B, .param .u32 p_T, .param .u32 p_R, .param .u32 p_D\n"
+      ") {\n"
+      "  .reg .pred %p<10>; .reg .b32 %r<24>; .reg .b64 %rd<32>; .reg .f32 %f<16>;\n"
+      "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+      "  ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_q_len];\n"
+      "  ld.param.u64 %rd2, [p_qp]; ld.param.u64 %rd3, [p_qp_len];\n"
+      "  ld.param.u64 %rd4, [p_ro]; ld.param.u64 %rd5, [p_ro_len];\n"
+      "  ld.param.u64 %rd6, [p_idx]; ld.param.u64 %rd7, [p_idx_len];\n"
+      "  ld.param.u64 %rd8, [p_bo]; ld.param.u64 %rd9, [p_bo_len];\n"
+      "  ld.param.u64 %rd10, [p_out]; ld.param.u64 %rd11, [p_out_len];\n"
+      "  ld.param.u32 %r1, [p_B]; ld.param.u32 %r2, [p_T]; ld.param.u32 %r3, [p_R]; ld.param.u32 %r15, [p_D];\n"
+      "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.ne.u32 %p1, %r15, 64; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r1, 16777216; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
+      "  setp.gt.u32 %p1, %r3, 67108864; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r16, %nctaid.x; setp.gt.u32 %p1, %r16, 2097152; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r16, %nctaid.y; setp.gt.u32 %p1, %r16, 65535; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+      "  cvt.u64.u32 %rd12, %r3; shl.b64 %rd13, %rd12, 6; setp.lt.u64 %p0, %rd1, %rd13; @%p0 trap;\n"
+      "  shl.b64 %rd13, %rd12, 1; setp.lt.u64 %p0, %rd3, %rd13; @%p0 trap;\n"
+      "  cvt.u64.u32 %rd13, %r2; add.u64 %rd13, %rd13, 1; setp.lt.u64 %p0, %rd5, %rd13; @%p0 trap;\n"
+      "  mul.wide.u32 %rd13, %r1, %r2; add.u64 %rd14, %rd13, 1; setp.lt.u64 %p0, %rd9, %rd14; @%p0 trap;\n"
+      "  shl.b64 %rd14, %rd13, 6; setp.lt.u64 %p0, %rd11, %rd14; @%p0 trap;\n"))
+
+  ;; Emits the vectorized u32 load + 4-way affine dequant + v4.f32 store body for D=64 INT8 TBE.
+  (def- tbe-u8-body () -> str
+    (cat
+      "  mov.u32 %r4, %tid.x; shr.u32 %r5, %r4, 4; and.b32 %r6, %r4, 15;\n"
+      "  mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 3; add.u32 %r7, %r7, %r5;\n"
+      "  mov.u32 %r8, %ctaid.y;\n"
+      "  setp.ge.u32 %p0, %r7, %r1; setp.ge.u32 %p1, %r8, %r2; or.pred %p0, %p0, %p1; @%p0 bra TBE_END;\n"
+      "  mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000;\n"
+      "  mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n"
+      "  mul.wide.u32 %rd15, %r8, %r1; cvt.u64.u32 %rd16, %r7; add.u64 %rd15, %rd15, %rd16;\n"
+      "  shl.b64 %rd16, %rd15, 3; add.u64 %rd16, %rd8, %rd16;\n"
+      "  ld.global.s64 %rd17, [%rd16]; ld.global.s64 %rd18, [%rd16 + 8];\n"
+      "  cvt.u64.u32 %rd16, %r8; shl.b64 %rd16, %rd16, 3; add.u64 %rd16, %rd4, %rd16;\n"
+      "  ld.global.s64 %rd19, [%rd16]; ld.global.s64 %rd20, [%rd16 + 8];\n"
+      "  setp.lt.s64 %p2, %rd17, 0; setp.gt.u64 %p3, %rd18, %rd7; or.pred %p2, %p2, %p3;\n"
+      "  setp.lt.s64 %p3, %rd18, %rd17; or.pred %p2, %p2, %p3;\n"
+      "  setp.lt.s64 %p3, %rd19, 0; or.pred %p2, %p2, %p3;\n"
+      "  setp.gt.u64 %p3, %rd20, %rd12; or.pred %p2, %p2, %p3;\n"
+      "  setp.lt.s64 %p3, %rd20, %rd19; or.pred %p2, %p2, %p3; @%p2 bra TBE_STORE;\n"
+      "  sub.s64 %rd21, %rd20, %rd19;\n"
+      "  shl.b32 %r9, %r6, 2; cvt.u64.u32 %rd22, %r9;\n"
+      "  and.b64 %rd23, %rd0, 3; setp.eq.u64 %p5, %rd23, 0;\n"
+      "  and.b64 %rd23, %rd2, 7; setp.eq.u64 %p6, %rd23, 0;\n"
+      "  mov.s64 %rd24, %rd17;\n"
+      "TBE_LOOP:\n"
+      "  setp.ge.s64 %p2, %rd24, %rd18; @%p2 bra TBE_STORE;\n"
+      "  shl.b64 %rd25, %rd24, 3; add.u64 %rd25, %rd6, %rd25; ld.global.s64 %rd26, [%rd25];\n"
+      "  setp.lt.s64 %p2, %rd26, 0; setp.ge.s64 %p3, %rd26, %rd21; or.pred %p2, %p2, %p3; @%p2 bra TBE_NEXT;\n"
+      "  add.s64 %rd26, %rd26, %rd19;\n"
+      "  shl.b64 %rd27, %rd26, 3; add.u64 %rd27, %rd2, %rd27;\n"
+      "  @%p6 ld.global.v2.f32 {%f4, %f5}, [%rd27];\n"
+      "  @!%p6 ld.global.f32 %f4, [%rd27];\n"
+      "  @!%p6 ld.global.f32 %f5, [%rd27 + 4];\n"
+      "  shl.b64 %rd28, %rd26, 6; add.u64 %rd28, %rd28, %rd22; add.u64 %rd28, %rd0, %rd28;\n"
+      "  @!%p5 bra TBE_B1;\n"
+      "  ld.global.u32 %r10, [%rd28];\n"
+      "  and.b32 %r11, %r10, 255;\n"
+      "  bfe.u32 %r12, %r10, 8, 8;\n"
+      "  bfe.u32 %r13, %r10, 16, 8;\n"
+      "  shr.u32 %r14, %r10, 24;\n"
+      "  bra TBE_DEQ;\n"
+      "TBE_B1:\n"
+      "  ld.global.u8 %r11, [%rd28]; ld.global.u8 %r12, [%rd28 + 1];\n"
+      "  ld.global.u8 %r13, [%rd28 + 2]; ld.global.u8 %r14, [%rd28 + 3];\n"
+      "TBE_DEQ:\n"
+      "  cvt.rn.f32.u32 %f6, %r11; mul.rn.f32 %f6, %f6, %f4; add.rn.f32 %f6, %f6, %f5; add.rn.f32 %f0, %f0, %f6;\n"
+      "  cvt.rn.f32.u32 %f7, %r12; mul.rn.f32 %f7, %f7, %f4; add.rn.f32 %f7, %f7, %f5; add.rn.f32 %f1, %f1, %f7;\n"
+      "  cvt.rn.f32.u32 %f8, %r13; mul.rn.f32 %f8, %f8, %f4; add.rn.f32 %f8, %f8, %f5; add.rn.f32 %f2, %f2, %f8;\n"
+      "  cvt.rn.f32.u32 %f9, %r14; mul.rn.f32 %f9, %f9, %f4; add.rn.f32 %f9, %f9, %f5; add.rn.f32 %f3, %f3, %f9;\n"
+      "TBE_NEXT:\n"
+      "  add.s64 %rd24, %rd24, 1; bra TBE_LOOP;\n"
+      "TBE_STORE:\n"
+      "  mul.wide.u32 %rd29, %r7, %r2; cvt.u64.u32 %rd30, %r8; add.u64 %rd29, %rd29, %rd30;\n"
+      "  shl.b64 %rd29, %rd29, 6; add.u64 %rd29, %rd29, %rd22; shl.b64 %rd29, %rd29, 2; add.u64 %rd29, %rd10, %rd29;\n"
+      "  and.b64 %rd30, %rd29, 15; setp.eq.u64 %p7, %rd30, 0;\n"
+      "  @%p7 st.global.v4.f32 [%rd29], {%f0, %f1, %f2, %f3};\n"
+      "  @!%p7 st.global.f32 [%rd29], %f0;\n"
+      "  @!%p7 st.global.f32 [%rd29 + 4], %f1;\n"
+      "  @!%p7 st.global.f32 [%rd29 + 8], %f2;\n"
+      "  @!%p7 st.global.f32 [%rd29 + 12], %f3;\n"
+      "TBE_END:\n"
+      "  ret;\n}\n"))
+
+  ;; Full PTX module for vectorized D=64 INT8 TBE SUM forward.
+  (def sb-tbe-u8-ptx () -> str
+    (wrap-ptx (cat (tbe-u8-prologue) (tbe-u8-body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel list and PLAN_CREATE_INLINE KERNEL_LAUNCH formatters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns all small-batch DLRM PTX kernel specs to load once per session.
+  (def sb-dlrm-small-kernels () -> (list SbKSpec)
+    (list (make-sbkspec (sb-gemm32-name) (sb-gemm32-ptx) 128)
+          (make-sbkspec (sb-gemm16-name) (sb-gemm16-ptx) 128)
+          (make-sbkspec (sb-sig-name) (sb-sig-ptx) 128)
+          (make-sbkspec (sb-tbe-u8-name) (sb-tbe-u8-ptx) 128)))
+
+  ;; Formats a KERNEL_LAUNCH line for small-batch split-K GEMM+Bias+ReLU (BN=4 when M<=32 & N<=64, else BN=8).
+  (def sb-gemm-launch-line ((kid8 i64) (kid4 i64) (xref str) (wref str) (bref str) (yref str)
+                            (m i64) (n i64) (k i64)) -> str
+    (if (not (sb-gemm-args-ok-p m n k))
+      (error "sb-gemm-launch-line: invalid (M, N, K)")
+      (let* ((use-bn4 (and (fx<= m 32) (fx<= n 64)))
+             (kid (if use-bn4 kid4 kid8))
+             (bn (if use-bn4 4 8))
+             (gx (sb-cdiv n bn))
+             (gy (sb-cdiv m 32)))
+        (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str gy) " 1 128 1 1 0 7 "
+             "r:f32:" xref " r:f32:" wref " r:f32:" bref " w:f32:" yref " "
+             "s:u32:" (str m) " s:u32:" (str n) " s:u32:" (str k)))))
+
+  ;; Formats a KERNEL_LAUNCH line explicitly for BM=32 BN=4 BK=32 in-block split-K GEMM+Bias+ReLU.
+  (def sb-gemm-bn4-launch-line ((kid4 i64) (xref str) (wref str) (bref str) (yref str)
+                                (m i64) (n i64) (k i64)) -> str
+    (if (not (sb-gemm-args-ok-p m n k))
+      (error "sb-gemm-bn4-launch-line: invalid (M, N, K)")
+      (cat "KERNEL_LAUNCH " (str kid4) " " (str (sb-cdiv n 4)) " " (str (sb-cdiv m 32)) " 1 128 1 1 0 7 "
+           "r:f32:" xref " r:f32:" wref " r:f32:" bref " w:f32:" yref " "
+           "s:u32:" (str m) " s:u32:" (str n) " s:u32:" (str k))))
+
+  ;; Formats a KERNEL_LAUNCH line for warp-per-row fused [M, K] @ [K, 1] + b[0] -> Sigmoid.
+  (def sb-sig-launch-line ((kid i64) (xref str) (wref str) (bref str) (yref str) (m i64) (k i64)) -> str
+    (if (not (sb-sig-args-ok-p m k))
+      (error "sb-sig-launch-line: invalid (M, K)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (sb-cdiv m 4)) " 1 1 128 1 1 0 6 "
+           "r:f32:" xref " r:f32:" wref " r:f32:" bref " w:f32:" yref " "
+           "s:u32:" (str m) " s:u32:" (str k))))
+
+  ;; Formats a KERNEL_LAUNCH line for vectorized D=64 INT8 TBE SUM forward.
+  (def sb-tbe-u8-launch-line ((kid i64) (qref str) (qpref str) (roref str) (idxref str) (boref str)
+                              (outref str) (b i64) (nt i64) (total-rows i64) (d i64)) -> str
+    (if (not (sb-tbe-u8-args-ok-p b nt total-rows d))
+      (error "sb-tbe-u8-launch-line: invalid (B, T, R, D)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (sb-cdiv b 8)) " " (str nt) " 1 128 1 1 0 10 "
+           "r:u8:" qref " r:f32:" qpref " r:i64:" roref " r:i64:" idxref " r:i64:" boref " w:f32:" outref " "
+           "s:u32:" (str b) " s:u32:" (str nt) " s:u32:" (str total-rows) " s:u32:" (str d)))))
