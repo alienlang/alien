@@ -10,6 +10,7 @@
 (import os_access :as acc)
 (import os_media_sm :as msm)
 (import os_media_state :as mst)
+(import os_media_ops :as mop)
 (import os_media :as med)
 (import os_ui_comp_sm :as csm)
 
@@ -53,8 +54,13 @@
                        (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 201 200 1 10 10 0 0 0) 0)
                        (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 1 0 0) 0)
                        (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 1 0) 0)
-                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 0 1) 0))
-                  "media-sm: preview-deliver-ok indicator, lease, scrub & lock/quarantine fences" ok))
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 0 1) 0)
+                       ;; Boot-long lease (lease-exp = 0) succeeds for now-ms > 0; finite lease rejects now-ms = 0 or expired
+                       (fx= (msm/os-media-sm-permit-active-p 1 5 5 1120 0) 1)
+                       (fx= (msm/os-media-sm-permit-active-p 1 5 5 0 200) 0)
+                       (fx= (msm/os-media-sm-permit-active-p 1 5 5 201 200) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 1120 0 1 10 10 0 0 0) 1))
+                  "media-sm: preview-deliver-ok indicator, boot-long & finite lease, scrub & lock/quarantine fences" ok))
          (ok (chk (and (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 4096 8388608 1 0 0) 1)
                        (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 0 10 10 4096 8388608 1 0 0) 0)
                        (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 8388608 1 0 0) 0)
@@ -105,12 +111,42 @@
          (d-lk (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t nil t t 1000 1120))
          (d-q (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t t nil t 1000 1120))
          (d-good (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t nil nil t 1000 1120))
+         ;; Checked shutter fences (locked, quarantined, stale presented-fseq, non-monotonic shutter-seq)
+         (sh-lk (mop/os-media-shutter-trigger-checked mb5 sid t t 1 1 0 t nil))
+         (sh-q (mop/os-media-shutter-trigger-checked mb5 sid t t 1 1 0 nil t))
+         (sh-stale (mop/os-media-shutter-trigger-checked mb5 sid t t 0 1 0 nil nil))
+         (sh-seq (mop/os-media-shutter-trigger-checked mb5 sid t t 1 1 1 nil nil))
+         ;; Live preview delivery gate wired to os-media-sm-preview-deliver-ok
+         (pv-ok (mop/os-media-preview-deliver-ok-p mb5 sid dom6 t 1 1120 nil nil))
+         (pv-lk (mop/os-media-preview-deliver-ok-p mb5 sid dom6 t 1 1120 t nil))
+         (pv-q (mop/os-media-preview-deliver-ok-p mb5 sid dom6 t 1 1120 nil t))
+         (pv-noind (mop/os-media-preview-deliver-ok-p mb5 sid dom6 nil 1 1120 nil nil))
+         ;; Boot-long session lease (lease-exp = 0) delivers cleanly for now-ms = 1120
+         (bl-st1 (res/ok-val (med/os-media-session-open mb0 (med/SENSOR-CAMERA) 6 1 11 10 1 1 27 0 60000 2 1 1000)))
+         (bl-mb1 (med/uimediasessionstep-broker bl-st1))
+         (bl-sid (med/uimediasessionstep-sess-id bl-st1))
+         (bl-mb2 (med/uimediaopout-broker (med/os-media-enable-and-renew bl-mb1 bl-sid t t 1 1 1 1 1000 1 1 t t t t nil nil nil 1 1000 1050)))
+         (bl-mb3 (res/ok-val (med/os-media-place-preview bl-mb2 bl-sid 10 1 500)))
+         (bl-po (res/ok-val (med/os-media-power-on-request bl-mb3 bl-sid t nil nil nil 1 1060)))
+         (bl-mb4 (med/uimediasessionstep-broker bl-po))
+         (bl-cid (med/uimediasessionstep-cmd-id bl-po))
+         (bl-mb5 (med/uimediaopout-broker (med/os-media-on-power-ack bl-mb4 (med/SENSOR-CAMERA) 10 bl-sid bl-cid 1 1 (med/SENSOR-ON) 1 1070)))
+         (bl-sh (res/ok-val (med/os-media-shutter-trigger bl-mb5 bl-sid t t)))
+         (bl-mb6 (med/uimediasessionstep-broker bl-sh))
+         (bl-item (med/uimediasessionstep-cmd-id bl-sh))
+         (bl-id (med/make-sampleidentity 7 1 1 bl-sid 1 1 1 bl-item 1100 10))
+         (bl-mb7 (med/os-media-mark-dma-frozen (res/ok-val (med/os-media-ingest-still bl-mb6 bl-id 8 8 (make-rgba 8 8 10 20 30) 1100)) 6 1))
+         (bl-dgood (med/os-media-deliver bl-mb7 bl-sid dom6 t t 3 1 1 1 t 1 1000 t t t nil nil t 1000 1120))
+         (bl-pvok (mop/os-media-preview-deliver-ok-p bl-mb5 bl-sid dom6 t 1 1120 nil nil))
          (ok (chk (and (res/err-p sh-bad) (res/ok-p sh-ok2)
+                       (res/err-p sh-lk) (res/err-p sh-q) (res/err-p sh-stale) (res/err-p sh-seq)
+                       pv-ok (not pv-lk) (not pv-q) (not pv-noind)
                        (not (med/uimediadeliverout-delivered d-noind))
                        (not (med/uimediadeliverout-delivered d-lk))
                        (not (med/uimediadeliverout-delivered d-q))
-                       (med/uimediadeliverout-delivered d-good))
-                  "media-ops live wiring: shutter, indicator, lock/quarantine fence & delivery OK" ok)))
+                       (med/uimediadeliverout-delivered d-good)
+                       (med/uimediadeliverout-delivered bl-dgood) bl-pvok)
+                  "media-ops live wiring: shutter, preview, boot-long lease, indicator & lock/quarantine fences OK" ok)))
     (if ok (print "[PASS] Gate 1a (MEDIA SM): enum parity, Section 8 gates & live os_media_ops OK") nil)
     ok))
 
@@ -142,8 +178,14 @@
                        (fx= (csm/os-ui-comp-rect-disjoint-strip-p 0 cy0 100 cy1 40) 1)
                        (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 0 39 100 100 1280 720 40) 0)
                        (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 0 40 100 100 1280 720 40) 1)
-                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 1 0 0 1280 40 1280 720 40) 1))
-                  "comp-sm: clip strip immunity & untrusted vs TCB paint admission" ok))
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 1 0 0 1280 40 1280 720 40) 1)
+                       ;; 61-bit fixnum wraparound negative tests (rx/ry near 2^60 - 1 must NEVER wrap & pass!)
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 1152921504606846975 40 100 100 1280 720 40) 0)
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 0 1152921504606846975 100 100 1280 720 40) 0)
+                       (fx= (csm/os-ui-comp-clip-rect-x1 1152921504606846975 100 0 1280 1280) 1280)
+                       (fx= (csm/os-ui-comp-clip-rect-y1 1152921504606846975 100 40 680 720 40) 720)
+                       (fx= (csm/os-ui-comp-point-in-rect-p 1152921504606846975 100 1152921504606846975 50 100 100) 1))
+                  "comp-sm: clip strip immunity, 61-bit wraparound denial & untrusted vs TCB paint admission" ok))
          ;; Hit-test / paint-owner agreement & TCB strip override even over covering windows
          (h-strip (csm/os-ui-comp-hit-owner 50 10 1280 720 40 11 1 0 0 1280 720 22 1 0 0 1280 720))
          (p-strip (csm/os-ui-comp-paint-owner 50 10 1280 720 40 11 1 0 0 1280 720 22 1 0 0 1280 720))
@@ -452,8 +494,8 @@
           "(if (and (fx= screen-locked 0) t) 1 0)"
           "fence_clear_iff")
     (list "MEDIA: drop now-ms <= lease-exp-ms expiry check in permit-active-p"
-          "(fx= (os-media-sm-ts-ok lease-exp-ms) 1)\n             (fx<= now-ms lease-exp-ms))"
-          "(fx= (os-media-sm-ts-ok lease-exp-ms) 1)\n             t)"
+          "(or (fx= lease-exp-ms 0)\n                 (and (fx>= now-ms 1) (fx<= now-ms lease-exp-ms)))"
+          "(or (fx= lease-exp-ms 0)\n                 (fx>= now-ms 1))"
           "permit_active_iff")
     (list "MEDIA: drop preview-scrubbed == 0 check in preview-deliver-ok"
           "(fx= preview-scrubbed 0)\n             (fx= (os-media-sm-fence-clear-p screen-locked quarantined) 1))"
