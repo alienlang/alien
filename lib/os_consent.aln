@@ -12,6 +12,7 @@
     LEDGER-MINTING DECISION-ALLOW DECISION-DENY OUTCOME-GRANTED OUTCOME-NOT-GRANTED TICKET-ARMED
     TICKET-PUBLISHED TICKET-CANCELLED ARM-DISARMED ARM-REARM-PENDING ARM-ARMED SYSTGT-NONE
     SYSTGT-STAGING SYSTGT-INSTANCE SYSTGT-HID SYSTGT-PLATFORM SYSTGT-GRANT-OR-SESSION
+    SYSTGT-VAULT-LEASE SYSTGT-VAULT-ACTION
     QSTATE-RUNNING QSTATE-PENDING QSTATE-QUARANTINED QSTATE-RECOVERING TAKEOVER-NONE
     TAKEOVER-LATCH TAKEOVER-BLANK UI-OUTCOME-POOL UI-OUTCOME-TTL-MS UI-TICKET-LIVE
     UI-TICKET-PER-DOM UI-CONSENT-HISTORY UI-CONSENT-OWNER-MS UI-PICKER-LEASE-MS
@@ -95,7 +96,7 @@
     os-consent-ledger-enter-locking os-consent-ledger-elect-quarantine
     os-consent-ledger-bump-lock-evidence os-consent-sanitize-label os-consent-format-disclosure
     os-consent-descriptor-digest os-consent-ledger-new os-consent-admit-app os-consent-admit-sys
-    os-consent-admit-inspector-revoke os-consent-bind-owner-handle os-consent-mark-unavailable
+    os-consent-admit-inspector-revoke os-consent-admit-vault os-consent-bind-owner-handle os-consent-mark-unavailable
     os-consent-present os-consent-disarm os-consent-rearm-ready os-consent-picker-export-tile
     os-consent-picker-select-tile os-consent-confirm os-consent-complete
     os-consent-ticket-publish os-consent-resolve os-consent-reclaim-tickets
@@ -635,6 +636,10 @@
   (def SYSTGT-PLATFORM () -> i64 (st/SYSTGT-PLATFORM))
   ;; Inspector revocation target {kind, id, epoch}.
   (def SYSTGT-GRANT-OR-SESSION () -> i64 (st/SYSTGT-GRANT-OR-SESSION))
+
+  (def SYSTGT-VAULT-LEASE () -> i64 (st/SYSTGT-VAULT-LEASE))
+
+  (def SYSTGT-VAULT-ACTION () -> i64 (st/SYSTGT-VAULT-ACTION))
   ;; Quarantine state machine values (Section 4.2, Appendix A).
   (def QSTATE-RUNNING () -> i64 (st/QSTATE-RUNNING))
   ;; Election won; finisher draining publication claims.
@@ -827,4 +832,14 @@
     (op/os-consent-on-unlock-flush lg new-sa now-ms))
   ;; Public outcome-pool reaper.
   (def os-consent-reap-outcomes ((lg UiConsentLedger) (dead-dom i64) (dead-gen i64) (now-ms i64)) -> UiConsentLedger
-    (op/os-consent-reap-outcomes lg dead-dom dead-gen now-ms)))
+    (op/os-consent-reap-outcomes lg dead-dom dead-gen now-ms))
+  (def os-consent-admit-vault ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (sys-req-id i64)
+                               (action-digest str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
+                               (tgt-digest str) (consumer-epoch i64) (receipt-slot i64)
+                               (page-visible bool) (now-ms i64) (timeout-ms i64)
+                               (vault-recent-count i64) (global-max i64))
+      -> (res/Result st/UiAdmitOut str)
+    (ad/os-consent-admit-vault lg req-dom req-gen sys-req-id action-digest tgt-kind tgt-a tgt-b tgt-c
+                               tgt-digest consumer-epoch receipt-slot page-visible now-ms timeout-ms
+                               vault-recent-count global-max))
+)
