@@ -438,13 +438,27 @@
       (uncovered-syms (cdr names) syms rows
         (if (and (fx> (cdr sy) 0) (null (row-for rows (car sy)))) (cons (car names) acc) acc)))))
 
-;; Checks that -g refuses the targets it does not cover yet (anything outside Linux ELF and Apple Mach-O), with a
-;; clear message.
-(def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !exec)
-  (let ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "win.obj") "-g" "--target" "x86-64-pc-windows-msvc"))))
-    (check "-g --target x86-64-pc-windows-msvc fails with a clear unsupported message"
-           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target x86-64-pc-windows-msvc" 0) 0))
-           (cdr r1))))
+;; Checks that -g refuses the targets it does not cover yet (the Android ones) with a clear message, and refuses Win64
+;; --link-exe -g while accepting Win64 --out-obj -g.
+(def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "bad-a64and.o") "-g" "--target" "aarch64-linux-android")))
+         (r2 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "bad-and.o") "-g" "--target" "x86-64-linux-android")))
+         (win-obj (sh/path-join work "win.obj"))
+         (r3 (run (list cli "--file" src-path "--out-obj" win-obj "-g" "--target" "x86-64-pc-windows-msvc")))
+         (r4 (run (list cli "--file" src-path "--link-exe" (sh/path-join work "win.exe") "-g" "--target" "x86-64-pc-windows-msvc")))
+         (wb (if (and (fx= (car r3) 0) (sh/file-p win-obj)) (read-file win-obj) "")))
+    (fx+ (check "-g --target aarch64-linux-android fails with a clear unsupported message"
+                (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-linux-android" 0) 0))
+                (cdr r1))
+      (fx+ (check "-g --target x86-64-linux-android fails with a clear unsupported message"
+                  (and (not (fx= (car r2) 0)) (fx>= (string-find (cdr r2) "-g is not supported for --target x86-64-linux-android" 0) 0))
+                  (cdr r2))
+        (fx+ (check "-g --target x86-64-pc-windows-msvc --out-obj produces a valid COFF64 object"
+                    (and (fx= (car r3) 0) (fx>= (len wb) 20) (fx= (rd wb 0 2) 34404))
+                    (cdr r3))
+             (check "-g --target x86-64-pc-windows-msvc --link-exe fails closed with actionable lld-link diagnostic"
+                    (and (not (fx= (car r4) 0)) (fx>= (string-find (cdr r4) "lld-link /debug:dwarf" 0) 0))
+                    (cdr r4)))))))
 
 ;; `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with their
 ;; relocations and source-named function symbols.
