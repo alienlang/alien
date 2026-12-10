@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/build-games-site.aln -- Builds zero-server AlienGames Wasm32 showcase site
 ;;; into build/games-site/ (or custom output dir via --out <dir>).
-;;; Compiles examples/games/saucer_breaker/saucer_breaker_wasm.aln via build/alien (zero external tools),
-;;; copies ext/game/web/* and docs/assets/alien-games-*.svg, and writes manifest.json.
+;;; Compiles saucer_breaker.wasm, nebula_drop.wasm, alien_games_livec.wasm, and
+;;; emits audited adsp_game_sfx.unshared.wasm via audio_rt.emit_wasm (zero external tools).
 
 (import sh :as sh)
 
@@ -19,50 +19,70 @@
       (write-file dst (read-file src))
       t)))
 
+(def- build-wasm ((alien-bin str) (entry str) (out-wasm str)) -> bool (!io !exec !try)
+  (let ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
+                              "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                              "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                              "--lib-dir" "lib"
+                              "--file" entry
+                              "--out-obj" out-wasm) "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print (cat "[FAIL] build-games-site: compile failed for " entry ":\n" (at r 2))) nil))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cli-args))
          (out-dir (parse-out-dir args "build/games-site"))
          (alien-bin (sh/abs-path "build/alien"))
+         (alien-run (sh/abs-path "build/alien-run"))
          (wasm-dir "build/games")
-         (wasm-out (cat wasm-dir "/saucer_breaker.wasm")))
+         (sb-wasm (cat wasm-dir "/saucer_breaker.wasm"))
+         (nd-wasm (cat wasm-dir "/nebula_drop.wasm"))
+         (livec-wasm (cat wasm-dir "/alien_games_livec.wasm"))
+         (sfx-wasm (cat wasm-dir "/adsp_game_sfx.unshared.wasm")))
     (if (not (sh/exec-p alien-bin))
       (progn (print "[FAIL] build-games-site: build/alien not found") 1)
       (progn
         (sh/mkdir-p wasm-dir)
         (sh/mkdir-p (cat out-dir "/assets"))
         (sh/mkdir-p (cat out-dir "/saucer_breaker"))
-        (let ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
-                                    "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
-                                    "--wasm-min-pages" "16" "--wasm-max-pages" "512"
-                                    "--lib-dir" "lib"
-                                    "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
-                                    "--out-obj" wasm-out) ""))
-              (rlivec (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
-                                         "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
-                                         "--wasm-min-pages" "16" "--wasm-max-pages" "512"
-                                         "--lib-dir" "lib"
-                                         "--file" "examples/games/livec/agmp_livec_wasm.aln"
-                                         "--out-obj" (cat wasm-dir "/alien_games_livec.wasm")) "")))
-          (if (or (not (fx= (at r 0) 0)) (not (fx= (at rlivec 0) 0)))
-            (progn (print (cat "[FAIL] wasm build failed:\n" (at r 1) (at r 2) (at rlivec 1) (at rlivec 2))) 1)
+        (sh/mkdir-p (cat out-dir "/nebula_drop"))
+        (let* ((b1 (build-wasm alien-bin "examples/games/saucer_breaker/saucer_breaker_wasm.aln" sb-wasm))
+               (b2 (if b1 (build-wasm alien-bin "examples/games/nebula_drop/nebula_drop_wasm.aln" nd-wasm) nil))
+               (b3 (if b2 (build-wasm alien-bin "examples/games/livec/agmp_livec_wasm.aln" livec-wasm) nil))
+               (rsfx (if b3 (sh/exec-cmd (list alien-run "tools/scripts/emit-game-sfx.aln" sfx-wasm) "") (list 1 "" "skipped")))
+               (b4 (and b3 (fx= (at rsfx 0) 0))))
+          (if (not b4)
+            (progn (print (cat "[FAIL] build-games-site: sfx emit failed:\n" (at rsfx 2))) 1)
             (let* ((ok1 (copy-file-checked "ext/game/web/games_hub.html" (cat out-dir "/index.html")))
                    (ok2 (copy-file-checked "ext/game/web/saucer_breaker.html" (cat out-dir "/saucer_breaker/index.html")))
+                   (ok2b (copy-file-checked "ext/game/web/nebula_drop.html" (cat out-dir "/nebula_drop/index.html")))
                    (ok3 (copy-file-checked "ext/game/web/alien_game_host.mjs" (cat out-dir "/assets/alien_game_host.mjs")))
+                   (ok3b (copy-file-checked "ext/game/web/game_audio.mjs" (cat out-dir "/assets/game_audio.mjs")))
+                   (ok3c (copy-file-checked "ext/game/web/game_store.mjs" (cat out-dir "/assets/game_store.mjs")))
                    (ok4 (copy-file-checked "ext/game/web/alien_game_ui.css" (cat out-dir "/assets/alien_game_ui.css")))
                    (ok5 (copy-file-checked "docs/assets/alien-games-icon-dark.svg" (cat out-dir "/assets/alien-games-icon-dark.svg")))
                    (ok6 (copy-file-checked "docs/assets/alien-games-icon.svg" (cat out-dir "/assets/alien-games-icon.svg")))
                    (ok7 (copy-file-checked "docs/assets/alien-games-banner-dark.svg" (cat out-dir "/assets/alien-games-banner-dark.svg")))
                    (ok8 (copy-file-checked "docs/assets/alien-games-banner.svg" (cat out-dir "/assets/alien-games-banner.svg")))
-                   (ok9 (copy-file-checked wasm-out (cat out-dir "/saucer_breaker/saucer_breaker.wasm")))
-                   (ok10 (copy-file-checked (cat wasm-dir "/alien_games_livec.wasm") (cat out-dir "/assets/alien_games_livec.wasm")))
-                   (ok11 (copy-file-checked "ext/game/web/game_mutator_worker.mjs" (cat out-dir "/assets/game_mutator_worker.mjs"))))
-              (if (not (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11))
+                   (ok9 (copy-file-checked sb-wasm (cat out-dir "/saucer_breaker/saucer_breaker.wasm")))
+                   (ok9b (copy-file-checked nd-wasm (cat out-dir "/nebula_drop/nebula_drop.wasm")))
+                   (ok10 (copy-file-checked livec-wasm (cat out-dir "/assets/alien_games_livec.wasm")))
+                   (ok11 (copy-file-checked "ext/game/web/game_mutator_worker.mjs" (cat out-dir "/assets/game_mutator_worker.mjs")))
+                   (ok12 (copy-file-checked sfx-wasm (cat out-dir "/assets/adsp_game_sfx.unshared.wasm"))))
+              (if (not (and ok1 ok2 ok2b ok3 ok3b ok3c ok4 ok5 ok6 ok7 ok8 ok9 ok9b ok10 ok11 ok12))
                 (progn (print "[FAIL] build-games-site: missing required asset file") 1)
-                (let ((wbytes (len (read-file wasm-out)))
-                      (lbytes (len (read-file (cat wasm-dir "/alien_games_livec.wasm")))))
+                (let ((sb-b (len (read-file sb-wasm)))
+                      (nd-b (len (read-file nd-wasm)))
+                      (l-b (len (read-file livec-wasm)))
+                      (a-b (len (read-file sfx-wasm))))
                   (write-file (cat out-dir "/manifest.json")
-                    (cat "{\"abi_version\":1,\"livec_bytes\":" (str lbytes)
+                    (cat "{\"abi_version\":1,\"livec_bytes\":" (str l-b)
+                         ",\"audio_rt_sfx_bytes\":" (str a-b)
                          ",\"games\":[{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
-                         (str wbytes) "}]}\n"))
-                  (print (cat "[PASS] build-games-site: built " out-dir " (saucer_breaker.wasm=" (str wbytes) " B, livec=" (str lbytes) " B)"))
+                         (str sb-b) "},{\"id\":\"nebula_drop\",\"title\":\"Nebula Drop\",\"path\":\"./nebula_drop/\",\"wasm_bytes\":"
+                         (str nd-b) "}]}\n"))
+                  (print (cat "[PASS] build-games-site: built " out-dir
+                              " (saucer_breaker=" (str sb-b) " B, nebula_drop=" (str nd-b)
+                              " B, livec=" (str l-b) " B, audio_rt_sfx=" (str a-b) " B)"))
                   0)))))))))
