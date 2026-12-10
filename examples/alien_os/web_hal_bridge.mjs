@@ -211,7 +211,9 @@ export function createWebHalBridge(opts = {}) {
       }
       if (tMs > rec.deadlineMs) {
         rec.terminated = true;
-        rec.worker.terminate();
+        try {
+          rec.worker.terminate();
+        } catch (_) {}
         terminatedIds.push(rec.id);
       }
     }
@@ -284,8 +286,9 @@ export function createWasmRngHooks(wasmExports, getNowMs = () => Math.floor(glob
   if (!wasmExports || !wasmExports.memory || typeof wasmExports.alien_wasm_alloc !== "function"
       || typeof wasmExports.alien_wasm_free !== "function"
       || typeof wasmExports.hal_rng_ingest !== "function"
-      || typeof wasmExports.hal_rng_release !== "function") {
-    throw new TypeError("HAL createWasmRngHooks: missing required Wasm os_rng exports");
+      || typeof wasmExports.hal_rng_release !== "function"
+      || typeof getNowMs !== "function") {
+    throw new TypeError("HAL createWasmRngHooks: missing required Wasm os_rng exports or getNowMs");
   }
   function onEntropySample(sample) {
     if (!sample || !(sample.bytes instanceof Uint8Array)) {
