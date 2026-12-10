@@ -500,7 +500,6 @@ int64_t ampk_ffi_vad_step_hex(int32_t handle, const char *hex) {
     float prob = 0.0f;
     ampk_err e = {0, NULL};
     int rc = ampk_vad_step(m, pcm, &prob, &e);
-    if (rc == AMPK_OK) m->ffi_vad_prob = prob;
     release_handle(slot);
     if (rc != AMPK_OK) return (int64_t)ffi_record_err(rc, &e);
     ffi_clear_err();

@@ -199,9 +199,11 @@
                           (list (af/make-ampkprogram 3 0 (len ops))) views ops)))
       (fx/fc f "OK" "VAD CONV1D(128, 64, k=3) fits inside VAD per_thread_scratch (1536 B)")))
 
-  ;; Positive Whisper encoder with BOTH CONV1D layers (mel=80 -> emb=384 kernel 3, emb=384 -> emb=384 kernel 3,
-  ;; stride 2 -> 1500 frames), proving Whisper tiny's 4,608-byte second-conv scratch fits per_thread_scratch!
-  (def- whisper-conv-case () -> fx/Case !io
+  ;; Whisper tiny's front end and encoder convolutions exactly as the packer plans them (whisper.cpp geometry):
+  ;; REFLECT_PAD(480000, 200, 200) with a zero right pad (flag 16), 3000 STFT/MEL_LOG frames, then mel=80 ->
+  ;; emb=384 CONV1D(k 3, stride 1, PAD1 flag 16) -> 3000 and emb=384 -> 384 CONV1D(k 3, stride 2, PAD1) -> 1500,
+  ;; proving Whisper tiny's 4,608-byte second-conv scratch fits per_thread_scratch.
+  (def- whisper-conv-fixture () -> fx/Fixture !io
     (let* ((two31 2147483648)
            (wf (append (fx/whisper-fields) (list (cons 44 384) (cons 52 6) (cons 56 6) (cons 60 64))))
            ;; Tensors: 0 embed Q8_0[384,300], 1 stft F32[400,1], 2 mel F32[201,80],
@@ -212,33 +214,50 @@
            (roles (cdr (fx/kind-sets 2 t)))
            (probe (cat (af/zeros 640) (af/meta-section wf 0 "")))
            (rbufs (fx/place-buffers probe roles 0 nil))
-           ;; Extra np bufs: 7 h_buf(6144), 8 pad(480800*4=1923200), 9 stft(3003*804=2414412 -> 2414464),
-           ;; 10 mel(3003*320=960960), 11 c1(3001*1536=4609536), 12 c2(1500*1536=2304000)
-           (o7 (fx/buffers-end rbufs 64)) (o8 (fx+ o7 6144)) (o9 (fx+ o8 1923200)) (o10 (fx+ o9 2414464))
-           (o11 (fx+ o10 960960)) (o12 (fx+ o11 4609536))
-           (bufs (append rbufs (list (af/make-ampkbuffer nil o7 6144 6) (af/make-ampkbuffer nil o8 1923200 6)
-                                     (af/make-ampkbuffer nil o9 2414464 6) (af/make-ampkbuffer nil o10 960960 6)
-                                     (af/make-ampkbuffer nil o11 4609536 6) (af/make-ampkbuffer nil o12 2304000 6))))
+           ;; Extra np bufs: 7 h_buf(6144), 8 pad(480400*4=1921600), 9 stft(3000*804=2412000 -> 2412032),
+           ;; 10 mel(3000*320=960000), 11 c1(3000*1536=4608000), 12 c2(1500*1536=2304000)
+           (o7 (fx/buffers-end rbufs 64)) (o8 (fx+ o7 6144)) (o9 (fx+ o8 1921600)) (o10 (fx+ o9 2412032))
+           (o11 (fx+ o10 960000)) (o12 (fx+ o11 4608000))
+           (bufs (append rbufs (list (af/make-ampkbuffer nil o7 6144 6) (af/make-ampkbuffer nil o8 1921600 6)
+                                     (af/make-ampkbuffer nil o9 2412032 6) (af/make-ampkbuffer nil o10 960000 6)
+                                     (af/make-ampkbuffer nil o11 4608000 6) (af/make-ampkbuffer nil o12 2304000 6))))
            (views (list (af/make-ampkview (fx+ two31 0) 0 0 408 408 300) (af/make-ampkview 0 1 0 4 4 0)
                         (af/make-ampkview 7 1 0 1536 1536 0) (af/make-ampkview 1 0 0 1920000 1920000 1)
-                        (af/make-ampkview 8 0 0 1923200 1923200 1)
-                        (af/make-ampkview (fx+ two31 1) 0 0 1600 1600 1) (af/make-ampkview 9 0 0 804 804 3003)
-                        (af/make-ampkview (fx+ two31 2) 0 0 804 804 80) (af/make-ampkview 10 0 0 320 320 3003)
-                        (af/make-ampkview (fx+ two31 3) 0 0 960 960 384) (af/make-ampkview 11 0 0 1536 1536 3001)
+                        (af/make-ampkview 8 0 0 1921600 1921600 1)
+                        (af/make-ampkview (fx+ two31 1) 0 0 1600 1600 1) (af/make-ampkview 9 0 0 804 804 3000)
+                        (af/make-ampkview (fx+ two31 2) 0 0 804 804 80) (af/make-ampkview 10 0 0 320 320 3000)
+                        (af/make-ampkview (fx+ two31 3) 0 0 960 960 384) (af/make-ampkview 11 0 0 1536 1536 3000)
                         (af/make-ampkview (fx+ two31 4) 0 0 4608 4608 384) (af/make-ampkview 12 0 0 1536 1536 1500)))
            (s-ops (list (af/make-ampkop 1 0 (list 0 1 2) nil 0 0) (af/make-ampkop 19 0 (list 2 2) (list 0) 0 0)
                         (af/make-ampkop 20 0 (list 2 2) (list 0 0) 1043649811 0) (af/make-ampkop 28 0 (list 2 2) (list 0) 1043649811 0)
                         (af/make-ampkop 21 0 (list 2 0) nil 0 0) (af/make-ampkop 22 0 nil nil 0 0)))
-           (a-ops (list (af/make-ampkop 16 0 (list 3 4) (list 480000 400 400) 0 0)
-                        (af/make-ampkop 23 0 (list 4 5 6) (list 3003) 0 0) (af/make-ampkop 24 0 (list 6 7 8) (list 3003) 0 0)
-                        (af/make-ampkop 25 0 (list 8 9 10) (list 80 384 3 1 3003 3001) 0 0)
-                        (af/make-ampkop 25 0 (list 10 11 12) (list 384 384 3 2 3001 1500) 0 0)
-                        (af/make-ampkop 27 0 (list 12 12) (list 0) 0 0)))
-           (ops (append s-ops a-ops))
-           (f (custom-pkg wf ts (af/zeros 48) (fx/buffers-end bufs 64) bufs (fx/role-list roles 0)
-                          (list (af/make-ampkprogram 1 0 (len s-ops)) (af/make-ampkprogram 2 (len s-ops) (len a-ops)))
-                          views ops)))
-      (fx/fc f "OK" "Whisper tiny encoder with both CONV1D layers (4608 B scratch fits per_thread_scratch)")))
+           (a-ops (list (af/make-ampkop 16 16 (list 3 4) (list 480000 200 200) 0 0)
+                        (af/make-ampkop 23 0 (list 4 5 6) (list 3000) 0 0) (af/make-ampkop 24 0 (list 6 7 8) (list 3000) 0 0)
+                        (af/make-ampkop 25 16 (list 8 9 10) (list 80 384 3 1 3000 3000) 0 0)
+                        (af/make-ampkop 25 16 (list 10 11 12) (list 384 384 3 2 3000 1500) 0 0)
+                        (af/make-ampkop 27 0 (list 12 12) (list 0) 0 0))))
+      (custom-pkg wf ts (af/zeros 48) (fx/buffers-end bufs 64) bufs (fx/role-list roles 0)
+                  (list (af/make-ampkprogram 1 0 (len s-ops)) (af/make-ampkprogram 2 (len s-ops) (len a-ops)))
+                  views (append s-ops a-ops))))
+
+  ;; The positive Whisper front-end/encoder-convolution case.
+  (def- whisper-conv-case () -> fx/Case !io
+    (fx/fc (whisper-conv-fixture) "OK" "Whisper tiny front end + PAD1 CONV1Ds (zero-right REFLECT_PAD, 3000 frames, 4608 B scratch fits)"))
+
+  ;; The Whisper front-end fixture with op idx's first u32 (opcode | flags << 16) and integer immediate k patched.
+  (def- whisper-conv-patched ((idx i64) (head i64) (k i64) (v i64)) -> fx/Fixture !io
+    (let* ((f (whisper-conv-fixture)) (o (fx+ 464 (fx* 64 idx)))
+           (pl (fx/p32 (fx/p32 (fx/fixture-plan f) o head) (fx+ o (fx+ 32 (fx* 4 k))) v)))
+      (fx/fx-plan (fx/fixture-prefix f) (fx/fixture-tensors f) pl (fx/fixture-memplan f))))
+
+  ;; CONV1D padding and REFLECT_PAD zero-right signature negatives on the Whisper front end (ops 6 and 9).
+  (def- speech-pad-negatives () -> (list fx/Case) !io
+    (list (fx/fcw (whisper-conv-patched 9 (fx+ 25 (fxshl 16 16)) 5 2998) "OP_SIG" 9 "PAD1 CONV1D with the unpadded out_len")
+          (fx/fcw (whisper-conv-patched 9 25 5 3000) "OP_SIG" 9 "unpadded CONV1D with the padded out_len")
+          (fx/fcw (whisper-conv-patched 9 (fx+ 25 (fxshl 24 16)) 5 3000) "OP_SIG" 9 "CONV1D with undefined flag 8")
+          (fx/fcw (whisper-conv-patched 6 (fx+ 16 (fxshl 16 16)) 2 480001) "OP_SIG" 6 "zero-right REFLECT_PAD past 480000 samples")
+          (fx/fcw (whisper-conv-patched 6 (fx+ 16 (fxshl 1 16)) 2 200) "OP_SIG" 6 "REFLECT_PAD with undefined flag 1")
+          (fx/fcw (whisper-conv-patched 6 16 2 480000) "OP_SIG" 6 "reflect REFLECT_PAD with pad_r >= n")))
 
   ;; Positive regressions for Sol's t3bb findings:
   ;; (a) partial final row canonical coverage [0,20) via (off=0,st=8,rb=4,rows=3) + (off=4,st=8,rb=4,rows=2);
@@ -628,7 +647,8 @@
 
   ;; All Track 3b op/predicate negative cases.
   (def op-negative-cases ((b str) (w str) (w16 str) (v str) (i str)) -> (list fx/Case) !io
-    (append (allow-sig-negatives b w v i) (append (operand-negatives b w v i) (predicate-negatives b w w16))))
+    (append (allow-sig-negatives b w v i)
+            (append (operand-negatives b w v i) (append (predicate-negatives b w w16) (speech-pad-negatives)))))
 
   ;; ---- Scale & 1,024-buffer cap fixtures ----
 
