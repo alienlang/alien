@@ -320,7 +320,8 @@ static i64 afs_client_admit_locked(const struct dom *dst, u64 va, int own) {
  * keeps its page): client backpressure and fence on Files, and the device frontier / reservation rules on Files' block
  * submissions. `commit` 1 (Step 3, permit_lock also held) revalidates the writer, ticket and deadline of a ticketed
  * reservation at issue and records an issued write. Returns 0 or an AOS_* error. */
-static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 va, int commit) {
+static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 msg, u64 va, u64 moved_pa,
+                                   int commit) {
     AFS_HELD(frame_lock);
     u32 src = doms[d].dom_id;
     u64 gen = doms[d].dom_gen;
@@ -332,7 +333,14 @@ static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode
             return AOS_EAGAIN;
         return 0;
     }
-    if (dst->dom_id == DOM_FILES && src != DOM_BLK_DRV) return afs_client_admit_locked(dst, va, commit);
+    if (dst->dom_id == DOM_FILES && src != DOM_BLK_DRV) {
+        /* Opus L-1: reject mutating Files requests with missing page or plen > 4024 at admission
+         * so afs_req_digest is never vacuously zero. */
+        u64 plen = (msg >> 32) & 0xffffull;
+        if (afs_is_mutator(opcode) && (!va || (commit && !moved_pa) || plen > 4024u))
+            return AOS_EINVAL;
+        return afs_client_admit_locked(dst, va, commit);
+    }
     if (src != DOM_FILES || dst->dom_id != DOM_BLK_DRV || !afs_is_dev_io(opcode)) return 0;
     if (g_afs_fence_gen != 0 && g_afs_fence_gen == gen) return AOS_EPERM; /* fenced generation: route closed */
     if (opcode == OP_BLK_FLUSH && !(g_afs_frontier_gen == gen && gen != 0)) {
@@ -474,7 +482,8 @@ struct afs_fold {
     u32 cls, fhwm, sinks;
     int settle_frontier;
     u64 frontier_gen;
-    int queue; /* Files success reply to a client: retain the ticket for the receive-time recheck */
+    int queue;     /* Files success reply to a client: retain the ticket for the receive-time recheck */
+    int is_attach; /* V2.1 bootstrap OP_FS_ATTACH_KEYSTORE reply (disambiguated from OP_FS_DELETE 0x0107) */
 };
 
 /* Freeze: a delivery that would change the reserved writer's provenance is refused until END. */
@@ -532,8 +541,16 @@ static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst
     }
     if (afs_is_v21_tpm_mode() && op == OP_FS_ATTACH_KEYSTORE && t->req_dom_id == DOM_INIT &&
         __atomic_load_n(&doms[d].ready_ver, __ATOMIC_SEQ_CST) == 0 &&
-        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 0)
-        return desc == 0 ? 0 : AOS_EINVAL;
+        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 0) {
+        if ((g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen) ||
+            __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE))
+            return AOS_ESTALE;
+        if (desc != 0) return AOS_EINVAL;
+        /* Opus L-4: queue OP_FS_ATTACH_KEYSTORE reply for receive-time liveness & fence check. */
+        fo->queue = 1;
+        fo->is_attach = 1;
+        return 0;
+    }
     if (__atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) != 1 || afs_halted() ||
         (g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen))
         return AOS_ESTALE;
@@ -577,6 +594,7 @@ static void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo)
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
+    if (fo->is_attach && t) t->afs_attach = 1;
     if (fo->apply && t) {
         t->afs_fold_apply = 1;
         t->afs_fold_cls = (u8)fo->cls;
@@ -623,10 +641,20 @@ static u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_
         int fs = find_live_slot_by_dom_id(DOM_FILES);
         int live = now <= t->expires_ns;
         int files_live = fs >= 0 && doms[fs].dom_gen == t->dst_dom_gen && t->dst_dom_gen == sgen;
-        int open = files_live && __atomic_load_n(&doms[fs].svc_ready, __ATOMIC_SEQ_CST) == 1 &&
+        int is_attach = (t->afs_attach != 0);
+        int open;
+        if (is_attach) {
+            /* Opus L-4: bootstrap OP_FS_ATTACH_KEYSTORE enforces Files liveness, Cut-1, and fence-gen check. */
+            open = files_live && !__atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE) &&
+                   !(g_afs_fence_gen != 0 && g_afs_fence_gen == sgen);
+        } else {
+            open = files_live && __atomic_load_n(&doms[fs].svc_ready, __ATOMIC_SEQ_CST) == 1 &&
                    !capstone_afs_halted_schedlocked() && !(g_afs_fence_gen != 0 && g_afs_fence_gen == sgen);
+        }
         int ok = op == top && live && open;
-        if (afs_is_mutator(top)) {
+        if (is_attach) {
+            /* Bootstrap OP_FS_ATTACH_KEYSTORE reply: liveness + fence + deadline verified above. */
+        } else if (afs_is_mutator(top)) {
             const struct cap_fs_grant_row *g = cap_fs_grant(t->req_dom_id, t->afs_sid);
             u32 need = afs_op_need(top);
             ok = ok && t->afs_committed && g != 0 && (g->op_mask & need) == need &&
@@ -652,7 +680,7 @@ static u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_
         t->state = TICKET_FREE;
         g_ticket_slot_ep[i]++;
         if (ok) return 0;
-        if (afs_is_mutator(top))
+        if (!is_attach && afs_is_mutator(top))
             return afs_syn_msg(top, live ? CAP_ERR_DEV_FAULT : CAP_ERR_DEV_TIMEOUT, OUTCOME_ISSUED_INDETERMINATE, tag);
         return afs_syn_msg(top, CAP_ERR_STALE, OUTCOME_CLEAN_NONE, tag);
     }
@@ -805,7 +833,8 @@ static i64 afs_plan_locked(unsigned d, u32 mask, const struct afs_mut_plan *p) {
     if (ti < 0) return AOS_EREVOKED;
     const struct reply_ticket *t = &g_tickets[ti];
     if (t->afs_sid != 3 || mask != (1u << 3) || p->rep_len > sizeof p->rep || p->res0 || p->res1) return AOS_EINVAL;
-    if (!afs_is_mutator(t->opcode) || p->opcode != t->opcode) return AOS_ESTALE;
+    /* Opus L-2: reject already-committed or already-reserved tickets as stale. */
+    if (!afs_is_mutator(t->opcode) || p->opcode != t->opcode || t->afs_committed || t->afs_resv) return AOS_ESTALE;
     const struct cap_fs_grant_row *g = cap_fs_grant(t->req_dom_id, 3);
     u32 need = afs_op_need(t->opcode);
     if (!g || (g->op_mask & need) != need) return AOS_EPERM;
