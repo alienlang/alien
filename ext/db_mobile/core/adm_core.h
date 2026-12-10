@@ -50,6 +50,7 @@ typedef struct AdmEngineOps {
 
 /* Shell lifecycle and host queries. */
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
+int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);
 int32_t adm_shell_destroy(AdmShell *shell);
 int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class);
@@ -68,6 +69,10 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
                     AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap,
+                      size_t *out_len);
+int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int64_t limit,
+                        uint8_t *out_buf, size_t out_cap, size_t *out_len);
 int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,
                          int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap,
                          size_t *out_resp_len);
