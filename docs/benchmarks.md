@@ -846,11 +846,17 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-4-light.svg"><img src="assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
 </p>
 
-- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Guide](ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware), [AlienDB Mobile results](../bench/db_mobile/results.json), [AlienDB Mobile Guide](ALIEN-DB-MOBILE-GUIDE.md)):
+- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Guide](ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware), [AlienDB Mobile results](../bench/db_mobile/results.json), [W3/W4 JSON](../bench/db_mobile/results_w3w4.json), [sizes JSON](../bench/db_mobile/results_sizes.json), [AlienDB Mobile Guide](ALIEN-DB-MOBILE-GUIDE.md)):
   - **AlienDB Mobile (`-O1` profile gz9 footprints):** `local` **253.8 KiB** Wasm32 / **267.0 KiB** AArch64; `core` **361.9 KiB** Wasm32 / **364.6 KiB** AArch64; `search` **468.4 KiB** Wasm32 / **470.7 KiB** AArch64; `full` **525.4 KiB** Wasm32 / **524.5 KiB** AArch64.
   - **AlienDB Mobile vs SQLite3 `3.34.1` WAL+FTS5 (`100k` docs, `8,000` keystrokes, exact parity):**
     - Search, OLTP & reopen leads: bulk load **3.30 s** (**22.88x**), 1-2 char prefix **2.52 / 20.06 us** p50/p99 (**40.96x / 14.44x**), 3+ char prefix **1.79 / 35.63 us** p50/p99 (**42.32x / 286.45x**), BM25 **9.38 / 116.91 us** p50/p99 (**46.33x / 684.36x**), PK read **0.31 us** (**6.65x**), 50-row range **2.49 us** (**3.37x**), 1k-row update **0.42 ms** (**3,686x**), and cold reopen **14.20 ms** (**9.66x**).
-    - SQLite3 leads: peak RSS (`8.9` vs `490.7 MiB`, reopen `4.0 MiB`; full-validate Alien reopen is `4,658.7 ms`).
+    - SQLite3 leads: peak RSS (`8.9` vs `490.7 MiB`, reopen `4.0 MiB`; full-validate Alien reopen is `4,658.7 ms`) and W3 direct C-API durable POSIX WAL OLTP (`results_w3w4.json`, `10k` rows; `10k`-row `ADMC` W4 sync reconciles in **110.6 ms**, `90.4k diff-rows/s`).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-sizes-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-sizes-light.svg"><img src="assets/bench/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-search-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-search-light.svg"><img src="assets/bench/db-mobile-search-light.svg" alt="AlienDB Mobile vs SQLite3 FTS5 100k matched keystroke search latency" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-open-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-open-light.svg"><img src="assets/bench/db-mobile-open-light.svg" alt="AlienDB Mobile vs SQLite3 100k load, open-view, and durable WAL OLTP" width="390"></picture>
+</p>
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
