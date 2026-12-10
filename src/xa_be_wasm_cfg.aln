@@ -628,7 +628,8 @@
   (let ((op (str (xa-air-inst-op ins))))
     (cond
       ((xa-be-wasm-safepoint-p ins ng) t)
-      ((or (equal op "call.ext.raw") (equal op "l.sys") (equal op "call") (equal op "call.u") (equal op "call.clo")) t)
+      ((or (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.store.wb")
+           (equal op "call") (equal op "call.u") (equal op "call.clo")) t)
       ((equal op "call.rt")
        (let ((nm (xa-air-v-callee-name (xa-air-inst-args ins))))
          (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery")))))

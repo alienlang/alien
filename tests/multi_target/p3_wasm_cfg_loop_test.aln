@@ -77,6 +77,13 @@
        "  (f64-vec-ref (f64-vec-make 4 1.0) idx))\n"
        "(def- ex-vsz-err ((n i64)) -> i64\n"
        "  (f64-vec-len (f64-vec-make n 0.0)))\n"
+       "(def- wb-loop ((v !vec) (i i64) (n i64) (p any)) -> !vec\n"
+       "  (if (>= i n) v (wb-loop (vec-set v i p) (+ i 1) n p)))\n"
+       "(def- wb-after ((v !vec) (_g i64) (n i64)) -> i64\n"
+       "  (let ((v2 (wb-loop v 0 n (cons 7 9))))\n"
+       "    (+ (car (vec-ref v2 0)) (cdr (vec-ref v2 (- n 1))))))\n"
+       "(def- ex-wb-remset ((n i64)) -> i64\n"
+       "  (wb-after (vec-make n nil) (churn 2500 nil) n))\n"
        "(export-c \"ex_diamond\" ex-diamond ((x i64)) -> i64)\n"
        "(export-c \"ex_fib\" ex-fib ((n i64)) -> i64)\n"
        "(export-c \"ex_nested\" ex-nested ((n i64) (m i64)) -> i64)\n"
@@ -85,7 +92,8 @@
        "(export-c \"ex_neg_idx\" ex-neg-idx ((k i64)) -> f64)\n"
        "(export-c \"ex_arena_fbip\" ex-arena-fbip () -> f64)\n"
        "(export-c \"ex_oob_read\" ex-oob-read ((idx i64)) -> f64)\n"
-       "(export-c \"ex_vsz_err\" ex-vsz-err ((n i64)) -> i64)\n"))
+       "(export-c \"ex_vsz_err\" ex-vsz-err ((n i64)) -> i64)\n"
+       "(export-c \"ex_wb_remset\" ex-wb-remset ((n i64)) -> i64)\n"))
 
 ;; Vector-only Wasm32 source verifying zero dead formatter/bigint-format bloat.
 (def- p3w-veconly-src () -> str
@@ -184,6 +192,7 @@
        "  assert.equal(ex.ex_neg_idx(-1n), 10.0, `${tag} neg-idx -1`);\n"
        "  assert.equal(ex.ex_neg_idx(-4n), 1.0, `${tag} neg-idx -4`);\n"
        "  assert.equal(ex.ex_arena_fbip(), 507.0, `${tag} arena-fbip outer untouched`);\n"
+       "  assert.equal(ex.ex_wb_remset(5000n), 16n, `${tag} l.store.wb remset growth keeps $tlim8 valid`);\n"
        "  if (!noEh) {\n"
        "    ex.ex_oob_read(99n);\n"
        "    assert.ok(readErr(ex).length > 0, `${tag} oob read recorded error`);\n"
@@ -240,6 +249,11 @@
         (write-file vec-aln (p3w-veconly-src))
         (write-file str-aln (p3w-strspec-src))
         (write-file js-p (p3w-js-harness))
+        (let ((mg-wb (p3w-trim (p3w-exec-ok "may-grow-wb"
+                                 (list "./build/alien-compiler" "--call" "xa-be-wasm-may-grow-p" "--args"
+                                       "((air-inst nil \"l.store.wb\" nil nil nil nil) nil)")))))
+          (if (not (equal mg-wb "t"))
+            (error (cat "p3_wasm_cfg_loop_test: xa-be-wasm-may-grow-p must return t for l.store.wb, got: " mg-wb))))
         (p3w-exec-ok "scfg-fixture" (list "./build/alien-compiler" "--call" "xa-be-wasm-scfg-selftest-cli" "--" scfg-w))
         (p3w-exec-ok "lib-def" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
                                      "--wasm-min-pages" "16" "--file" lib-aln "--out-obj" lib-def))
