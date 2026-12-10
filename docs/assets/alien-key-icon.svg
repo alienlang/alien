@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="AlienKey icon">
+  <defs>
+    <linearGradient id="alien-key-icon-outer" x1="64" y1="18" x2="64" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="alien-key-icon-inner" x1="64" y1="31" x2="64" y2="95" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+  </defs>
+  <path d="M 55 18 C 31 20 18 35 18 57 C 18 82 34 101 55 110" fill="none" stroke="url(#alien-key-icon-outer)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 73 18 C 97 20 110 35 110 57 C 110 82 94 101 73 110" fill="none" stroke="url(#alien-key-icon-outer)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 46 31 C 35 38 30 48 30 60 C 30 75 37 87 48 95" fill="none" stroke="url(#alien-key-icon-inner)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 82 31 C 93 38 98 48 98 60 C 98 75 91 87 80 95" fill="none" stroke="url(#alien-key-icon-inner)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="48" r="13" fill="none" stroke="url(#alien-key-icon-inner)" stroke-width="4.5"/>
+  <path d="M 64 47.5 L 64 48.5" fill="none" stroke="#0f766e" stroke-width="4.8" stroke-linecap="round"/>
+  <path d="M 64 61 L 64 93" fill="none" stroke="url(#alien-key-icon-inner)" stroke-width="4.6" stroke-linecap="round"/>
+  <path d="M 64 76 L 76 76 M 64 86 L 72 86" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
