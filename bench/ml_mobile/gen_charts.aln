@@ -1,16 +1,18 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml_mobile/gen_charts.aln -- Alien-ML Mobile Benchmark Verdict Protocol (ampk-bench-v13)
-;;; verifier, fixture evaluator, and Light/Dark responsive SVG generator
-;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md v19 & docs/ALIEN-ML-MOBILE-DESIGN.md v38 Section 11.6).
+;;; verifier, CI append-only & signature history auditor, fixture evaluator, and Light/Dark
+;;; responsive SVG generator (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md v19 & Section 11.6).
 ;;; Usage:
 ;;;   bench/ml_mobile/gen_charts.aln --check [--root <dir>] [--repo-only] [--fresh-repair-check]
 ;;;   bench/ml_mobile/gen_charts.aln --render [--root <dir>]
 ;;;   bench/ml_mobile/gen_charts.aln --check-dir <dir> [--fresh-repair-check]
+;;;   bench/ml_mobile/gen_charts.aln --verify-git-history <base-ref> [--root <dir>]
 ;;;   bench/ml_mobile/gen_charts.aln --eval-batch <batch.json>
 
 (import bench_cohorts :as bc)
 (import bench_jcs :as bj)
 (import bench_quality :as bq)
+(import bench_replay :as br)
 (import bench_screens :as bs)
 (import bench_svg :as bv)
 (import result :as res)
@@ -44,7 +46,11 @@
        ((res/None) (res/Err (cat "expected JSON object in " path)))
        ((res/Some m) (res/Ok m))))))
 
-;; Recursively load all regular files under abs-dir into files map keyed by both rel-prefix/name and name.
+;; Normalize a relative path by stripping any leading "./" segments.
+(def- norm-rel-path ((p str)) -> str
+  (if (s/starts-with p "./") (norm-rel-path (sub p 2 (len p))) p))
+
+;; Recursively load all regular files under abs-dir keyed STRICTLY by normalized relative path only (BP-21).
 (def- load-tree-entries ((abs-dir str) (rel-pfx str) (entries (list str)) (acc (map str str))) -> (map str str) !fs-ro
   (if (null entries)
     acc
@@ -52,20 +58,20 @@
       (if (or (equal e ".") (equal e ".."))
         (load-tree-entries abs-dir rel-pfx (cdr entries) acc)
         (let ((ca (sh/path-join abs-dir e))
-              (cr (if (fx= (len rel-pfx) 0) e (cat rel-pfx "/" e))))
+              (cr (norm-rel-path (if (fx= (len rel-pfx) 0) e (cat rel-pfx "/" e)))))
           (if (sh/dir-p ca)
             (load-tree-entries abs-dir rel-pfx (cdr entries)
                                (load-tree-entries ca cr (sys-readdir ca) acc))
             (load-tree-entries abs-dir rel-pfx (cdr entries)
-                               (put (put acc cr (read-file ca)) e (read-file ca)))))))))
+                               (put acc cr (read-file ca)))))))))
 
 ;; Load all files from directory abs-dir (if it exists) into a relative-path -> bytes map.
 (def- load-dir-files ((abs-dir str) (rel-pfx str)) -> (map str str) !fs-ro
   (if (sh/dir-p abs-dir)
-    (load-tree-entries abs-dir rel-pfx (sys-readdir abs-dir) (map))
+    (load-tree-entries abs-dir (norm-rel-path rel-pfx) (sys-readdir abs-dir) (map))
     (map)))
 
-;; Load extra files map from a fixture spec's "files_dir" and inline "files_inline" (hex or raw strings).
+;; Load extra files map from a fixture spec's "files_dir" and inline "files_inline".
 (def- load-fixture-files ((spec bj/JObjMap)) -> (map str str) !fs-ro
   (let* ((fdir (bj/obj-str spec "files_dir" ""))
          (base (if (fx> (len fdir) 0) (load-dir-files fdir "") (map))))
@@ -78,7 +84,7 @@
   (if (null ks)
     acc
     (let ((k (car ks)))
-      (merge-inline-files fm (cdr ks) (put acc k (bj/obj-str fm k ""))))))
+      (merge-inline-files fm (cdr ks) (put acc (norm-rel-path k) (bj/obj-str fm k ""))))))
 
 ;; ---- Single-fixture dispatchers for --eval-batch ----
 
@@ -114,7 +120,7 @@
   (let ((op (bj/obj-str spec "op" "")))
     (cond
       ((equal op "ampk")
-       (let ((f (bj/obj-str spec "file" "")))
+       (let ((f (norm-rel-path (bj/obj-str spec "file" ""))))
          (if (not (has files f))
            (mk-res-obj nil "err" "missing ampk file")
            (match (bj/hash-ampk-exec (get files f))
@@ -146,7 +152,22 @@
                      "qualifier" (bj/JStr (bq/qualoutcome-qualifier qo)))
                 "reason" (bj/JStr (bq/qualoutcome-reason qo)))))
 
-;; Evaluate one "quality" fixture (nll, qkey, decode, prefill, memory, qpar, whisper, vision, delegate).
+;; Lookup sanity_nll_cap from spec.models (or spec.sanity_nll_cap for unit tests, NEVER from quality row q!).
+(def- fx-sanity-cap ((spec bj/JObjMap) (ar bj/JObjMap)) -> (res/Option f64)
+  (match (bj/obj-obj spec "models")
+    ((res/Some mm)
+     (let* ((mdl (match (bj/obj-obj ar "model") ((res/Some m) m) ((res/None) (map))))
+            (src (bj/obj-str mdl "source_sha256" "")))
+       (match (bq/lookup-sanity-nll-cap mm src)
+         ((res/Ok c) (res/Some c))
+         ((res/Err _) (bj/obj-f64-opt spec "sanity_nll_cap")))))
+    ((res/None) (bj/obj-f64-opt spec "sanity_nll_cap"))))
+
+;; Convert string list into JArr of JStr.
+(def- strs-to-jarr ((xs (list str)) (i i64) (acc (!vec bj/JVal))) -> bj/JArrVec
+  (if (null xs) (let ((done acc)) done) (strs-to-jarr (cdr xs) (fx+ i 1) (put acc i (bj/JStr (car xs))))))
+
+;; Evaluate one "quality" fixture (nll, qkey, expected_qkey, qpar, whisper_norm, decode/prefill/memory/whisper/vision/delegate).
 (def- eval-fx-quality ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" ""))
         (corpus (match (bj/obj-obj spec "corpus") ((res/Some m) m) ((res/None) def-corpus))))
@@ -163,6 +184,12 @@
               ((res/Err e) (mk-res-obj nil "err" e))
               ((res/Ok nll)
                (bj/JObj (put (put (put (map) "ok" (bj/JBool t)) "nll" (bj/JF64 nll)) "argmax" (bj/JInt am)))))))))
+      ((equal op "whisper_norm")
+       (match (bq/whisper-normalize (bj/obj-str spec "text" ""))
+         ((res/Err e) (mk-res-obj nil "err" e))
+         ((res/Ok toks)
+          (bj/JObj (put (put (map) "ok" (bj/JBool t))
+                        "tokens" (bj/JArr (strs-to-jarr toks 0 (vec-make (len toks) (bj/JNull)))))))))
       ((equal op "qkey")
        (match (bj/obj-obj spec "qrow")
          ((res/None) (mk-res-obj nil "err" "missing qrow"))
@@ -203,13 +230,14 @@
          (qa (match (bj/obj-obj spec "qa") ((res/Some m) m) ((res/None) (map))))
          (qc (match (bj/obj-obj spec "qc") ((res/Some m) m) ((res/None) (map))))
          (fp (match (bj/obj-obj spec "fp_ref") ((res/Some m) m) ((res/None) (map))))
+         (cap (fx-sanity-cap spec ar))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
-         (da (bq/replay-decode-quality qa files fp me pe))
-         (dc (bq/replay-decode-quality qc files fp me pe))
+         (da (bq/replay-decode-quality qa files fp cap me pe))
+         (dc (bq/replay-decode-quality qc files fp cap me pe))
          (ro (match (bj/obj-obj spec "qref")
                ((res/None) (res/None))
-               ((res/Some qr) (res/Some (cons qr (bq/replay-decode-quality qr files fp me pe))))))
+               ((res/Some qr) (res/Some (cons qr (bq/replay-decode-quality qr files fp cap me pe))))))
          (pin (bj/obj-obj spec "ref_pin")))
     (qout-to-jval (bq/eval-llm-decode-gate ar da dc (bj/obj-bool spec "fm_class" t) corpus ro pin))))
 
@@ -219,12 +247,13 @@
          (qa (match (bj/obj-obj spec "qa") ((res/Some m) m) ((res/None) (map))))
          (qc (match (bj/obj-obj spec "qc") ((res/Some m) m) ((res/None) (map))))
          (fp (match (bj/obj-obj spec "fp_ref") ((res/Some m) m) ((res/None) (map))))
+         (cap (fx-sanity-cap spec ar))
          (mp (to-i64 (bj/obj-int spec "m_pre" 4)))
-         (pa (bq/replay-prefill-quality qa fp mp))
-         (pc (bq/replay-prefill-quality qc fp mp))
+         (pa (bq/replay-prefill-quality qa fp cap mp))
+         (pc (bq/replay-prefill-quality qc fp cap mp))
          (ro (match (bj/obj-obj spec "qref")
                ((res/None) (res/None))
-               ((res/Some qr) (res/Some (cons qr (bq/replay-prefill-quality qr fp mp))))))
+               ((res/Some qr) (res/Some (cons qr (bq/replay-prefill-quality qr fp cap mp))))))
          (pin (bj/obj-obj spec "ref_pin")))
     (qout-to-jval (bq/eval-llm-prefill-gate ar pa pc (bj/obj-bool spec "fm_class" t) corpus ro pin))))
 
@@ -237,6 +266,7 @@
          (pc-m (match (bj/obj-obj spec "qc_pre") ((res/Some m) m) ((res/None) (map))))
          (fpd (match (bj/obj-obj spec "fp_ref_dec") ((res/Some m) m) ((res/None) (map))))
          (fpp (match (bj/obj-obj spec "fp_ref_pre") ((res/Some m) m) ((res/None) (map))))
+         (cap (fx-sanity-cap spec ar))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
          (mp (to-i64 (bj/obj-int spec "m_pre" 4)))
@@ -244,14 +274,14 @@
          (pin (bj/obj-obj spec "ref_pin"))
          (rd (match (bj/obj-obj spec "qref_dec")
                ((res/None) (res/None))
-               ((res/Some qr) (res/Some (cons qr (bq/replay-decode-quality qr files fpd me pe))))))
+               ((res/Some qr) (res/Some (cons qr (bq/replay-decode-quality qr files fpd cap me pe))))))
          (rp (match (bj/obj-obj spec "qref_pre")
                ((res/None) (res/None))
-               ((res/Some qr) (res/Some (cons qr (bq/replay-prefill-quality qr fpp mp))))))
-         (do (bq/eval-llm-decode-gate ar (bq/replay-decode-quality da-m files fpd me pe)
-                                      (bq/replay-decode-quality dc-m files fpd me pe) fm corpus rd pin))
-         (po (bq/eval-llm-prefill-gate ar (bq/replay-prefill-quality pa-m fpp mp)
-                                       (bq/replay-prefill-quality pc-m fpp mp) fm corpus rp pin)))
+               ((res/Some qr) (res/Some (cons qr (bq/replay-prefill-quality qr fpp cap mp))))))
+         (do (bq/eval-llm-decode-gate ar (bq/replay-decode-quality da-m files fpd cap me pe)
+                                      (bq/replay-decode-quality dc-m files fpd cap me pe) fm corpus rd pin))
+         (po (bq/eval-llm-prefill-gate ar (bq/replay-prefill-quality pa-m fpp cap mp)
+                                       (bq/replay-prefill-quality pc-m fpp cap mp) fm corpus rp pin)))
     (qout-to-jval (bq/eval-llm-memory-gate do po))))
 
 ;; Helper for whisper_gate fixture.
@@ -272,9 +302,10 @@
 (def- eval-fx-q-vision ((spec bj/JObjMap) (corpus bj/JObjMap)) -> bj/JVal
   (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
          (cr (match (bj/obj-obj spec "crow") ((res/Some m) m) ((res/None) (map))))
+         (models (match (bj/obj-obj spec "models") ((res/Some m) m) ((res/None) (map))))
          (va (bq/replay-vision-quality ar corpus))
          (vc (bq/replay-vision-quality cr corpus)))
-    (qout-to-jval (bq/eval-vision-gate ar va vc corpus))))
+    (qout-to-jval (bq/eval-vision-gate ar va vc corpus models))))
 
 ;; Helper for delegate_probe fixture.
 (def- eval-fx-delegate ((spec bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> bj/JVal
@@ -285,17 +316,18 @@
          (xp (match (bj/obj-obj spec "xnn_pre") ((res/Some m) m) ((res/None) (map))))
          (fpd (match (bj/obj-obj spec "fp_ref_dec") ((res/Some m) m) ((res/None) (map))))
          (fpp (match (bj/obj-obj spec "fp_ref_pre") ((res/Some m) m) ((res/None) (map))))
+         (cap (fx-sanity-cap spec dd))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
          (mp (to-i64 (bj/obj-int spec "m_pre" 4)))
          (r (bq/eval-delegate-probe pr dd dp xd xp
-              (bq/replay-decode-quality dd files fpd me pe) (bq/replay-prefill-quality dp fpp mp)
-              (bq/replay-decode-quality xd files fpd me pe) (bq/replay-prefill-quality xp fpp mp)
+              (bq/replay-decode-quality dd files fpd cap me pe) (bq/replay-prefill-quality dp fpp cap mp)
+              (bq/replay-decode-quality xd files fpd cap me pe) (bq/replay-prefill-quality xp fpp cap mp)
               (bj/obj-str spec "pinned_xnn_sha" "") (bj/obj-obj spec "xnn_pin") corpus)))
     (mk-res-obj t (car r) (cdr r))))
 
-;; Evaluate one "verdict" / "screens" fixture (verdict, shader, r1, order_stat, paging_warm, paging_memory).
-(def- eval-fx-screens ((spec bj/JObjMap) (def-corpus bj/JObjMap)) -> bj/JVal
+;; Evaluate one "screens" fixture (verdict, shader, r1, order_stat).
+(def- eval-fx-screens ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" "verdict"))
         (corpus (match (bj/obj-obj spec "corpus") ((res/Some m) m) ((res/None) def-corpus)))
         (models (match (bj/obj-obj spec "models") ((res/Some m) m) ((res/None) (map)))))
@@ -319,8 +351,9 @@
               (dq (bj/obj-bool spec "del_qualified" t))
               (qst (bj/obj-str spec "qual_status" "pass"))
               (qq (bj/obj-str spec "qual_qualifier" ""))
+              (req-elf (bj/obj-bool spec "require_elf" nil))
               (qo (bq/make-qualoutcome qst qq "" (res/None) (res/None) (res/None) (res/None) (res/None)))
-              (vr (bs/eval-verdict-steps ar cr met corpus models dq qo))
+              (vr (bs/eval-verdict-steps ar cr met corpus models dq qo files req-elf))
               (m0 (put (put (put (put (put (put (put (map)
                     "ok" (bj/JBool t))
                     "verdict" (bj/JStr (bs/verdictresult-verdict vr)))
@@ -376,7 +409,7 @@
                           "void_total" (bj/JInt (bc/replayout-void-total ro)))
                           "cohorts" (bj/JObj cs-map))))))))
 
-;; Evaluate one "svg" fixture (render Light/Dark card and run pure iPhone-13 SVG validator).
+;; Evaluate one "svg" fixture (render Light/Dark card and run pure per-role iPhone-13 SVG validator).
 (def- eval-fx-svg ((spec bj/JObjMap)) -> bj/JVal
   (let* ((rdoc (match (bj/obj-obj spec "results") ((res/Some m) m) ((res/None) (map))))
          (dark (bj/obj-bool spec "dark" nil))
@@ -396,7 +429,7 @@
       ((equal kind "jcs") (eval-fx-jcs spec))
       ((equal kind "exec_hash") (eval-fx-exec-hash spec files))
       ((equal kind "quality") (eval-fx-quality spec files def-corpus))
-      ((equal kind "screens") (eval-fx-screens spec def-corpus))
+      ((equal kind "screens") (eval-fx-screens spec files def-corpus))
       ((equal kind "cohorts") (eval-fx-cohorts spec files def-corpus))
       ((equal kind "svg") (eval-fx-svg spec))
       (t (mk-res-obj nil "err" (cat "unknown fixture kind " kind))))))
@@ -427,6 +460,236 @@
                ((res/Err e) (print-err (cat "[FAIL] encode batch output: " e)) 1)
                ((res/Ok js) (print js) 0))))))))))
 
+;; ---- CI Append-Only History & Signature Verification (--verify-git-history <base-ref>, BP-09) ----
+
+;; Split non-empty trimmed lines from string s.
+(def- split-lines ((s str)) -> (list str)
+  (filter-nonempty (s/split-lines s) nil))
+
+;; Keep non-empty trimmed lines.
+(def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((t1 (s/trim (car xs))))
+      (filter-nonempty (cdr xs) (if (fx> (len t1) 0) (cons t1 acc) acc)))))
+
+;; True iff filename is bench/ml_mobile/cohorts_<platform>.json.
+(def- cohort-log-path? ((p str)) -> bool
+  (and (s/starts-with p "bench/ml_mobile/cohorts_") (s/ends-with p ".json")))
+
+;; Keep only cohort log paths from a list of repo-relative paths.
+(def- filter-cohort-paths ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (filter-cohort-paths (cdr xs) (if (cohort-log-path? p) (cons p acc) acc)))))
+
+;; Merge unique strings into list.
+(def- uniq-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (uniq-strs (cdr xs) (if (str-member? (car xs) acc) acc (cons (car xs) acc)))))
+
+;; True iff x occurs in xs.
+(def- str-member? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-member? x (cdr xs)))))
+
+;; Read file bytes at `<ref>:<rel>` inside git repo `root`; returns None if path absent at ref.
+(def- git-show-opt ((root str) (ref str) (rel str)) -> (res/Option str) (!exec)
+  (let ((r (sh/exec-cmd (list "git" "-C" root "show" (cat ref ":" rel)) "")))
+    (if (fx= (at r 0) 0) (res/Some (at r 1)) (res/None))))
+
+;; Parse events[] array from a cohorts JSON text.
+(def- parse-events-arr ((txt str)) -> (res/Result bj/JArrVec str)
+  (match (bj/parse-jval txt)
+    ((res/Err e) (res/Err e))
+    ((res/Ok v)
+     (match (bj/jobj-val v)
+       ((res/None) (res/Err "cohorts log must be JSON object"))
+       ((res/Some m)
+        (match (bj/obj-arr m "events")
+          ((res/None) (res/Err "cohorts log missing events array"))
+          ((res/Some evs) (res/Ok evs))))))))
+
+;; Verify events array `cur` strictly appends to `base` (indices 0..n-1 byte-identical under RFC 8785 JCS).
+(def- check-prefix-jcs ((base bj/JArrVec) (cur bj/JArrVec) (i i64) (n i64)) -> (res/Result bool str)
+  (cond
+    ((fx>= i n) (res/Ok t))
+    ((bj/jcs-equal? (at base i) (at cur i))
+     (check-prefix-jcs base cur (fx+ i 1) n))
+    (t
+     (res/Err (cat "append-only violated: historical event e[" (str i) "] modified or reordered")))))
+
+;; Verify one cohort log at `new-ref` strictly appends to `old-ref`; returns (old-len . new-events).
+(def- verify-log-append-only ((root str) (old-ref str) (new-ref str) (rel str))
+  -> (res/Result (pair i64 bj/JArrVec) str) !exec
+  (let ((o-opt (git-show-opt root old-ref rel))
+        (n-opt (git-show-opt root new-ref rel)))
+    (match n-opt
+      ((res/None)
+       (match o-opt
+         ((res/None) (res/Ok (cons 0 (vec))))
+         ((res/Some _) (res/Err (cat "append-only violated: deleted cohort log " rel)))))
+      ((res/Some ntxt)
+       (match (parse-events-arr ntxt)
+         ((res/Err e) (res/Err (cat rel " at " new-ref ": " e)))
+         ((res/Ok nevs)
+          (match o-opt
+            ((res/None) (res/Ok (cons 0 nevs)))
+            ((res/Some otxt)
+             (match (parse-events-arr otxt)
+               ((res/Err e) (res/Err (cat rel " at " old-ref ": " e)))
+               ((res/Ok oevs)
+                (if (fx< (len nevs) (len oevs))
+                  (res/Err (cat "append-only violated: " rel " shrank from " (str (len oevs)) " to " (str (len nevs))))
+                  (match (check-prefix-jcs oevs nevs 0 (len oevs))
+                    ((res/Err e) (res/Err (cat rel ": " e)))
+                    ((res/Ok _) (res/Ok (cons (len oevs) nevs)))))))))))))))
+
+;; True iff any newly appended event in evs[start..len) has event_type == "integrity_repair".
+(def- has-new-repair? ((evs bj/JArrVec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (match (at evs i)
+      ((bj/JObj e)
+       (if (equal (bj/obj-str e "event_type" "") "integrity_repair") t (has-new-repair? evs (fx+ i 1) n)))
+      (_ (has-new-repair? evs (fx+ i 1) n)))))
+
+;; True iff allowed_signers file contains at least one non-comment, non-blank signer line.
+(def- has-real-signer-line? ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (and (fx> (len ln) 0) (not (s/starts-with ln "#"))) t (has-real-signer-line? (cdr lines))))))
+
+;; Verify git SSH commit signature against pinned <root>/.github/ALLOWED_SIGNERS.
+(def- verify-commit-signed ((root str) (commit str)) -> (res/Result bool str) (!fs-ro !exec)
+  (let ((sp (sh/path-join root ".github/ALLOWED_SIGNERS")))
+    (cond
+      ((not (sh/file-p sp)) (res/Err "integrity_repair: missing .github/ALLOWED_SIGNERS"))
+      ((not (has-real-signer-line? (split-lines (read-file sp))))
+       (res/Err "integrity_repair: .github/ALLOWED_SIGNERS has zero pinned signer keys"))
+      (t (let ((r (sh/exec-cmd (list "git" "-C" root "-c" "gpg.format=ssh"
+                                     "-c" (cat "gpg.ssh.allowedSignersFile=" sp)
+                                     "verify-commit" commit) "")))
+           (if (fx= (at r 0) 0)
+             (res/Ok t)
+             (res/Err (cat "integrity_repair commit " commit " failed git verify-commit: " (s/trim (at r 2))))))))))
+
+;; Check whether a single referenced archive path under bench/ml_mobile/ is intact at git commit `commit`.
+(def- git-file-hash-ok? ((root str) (commit str) (rel-in-bench str) (want-sha str)) -> bool !exec
+  (if (fx= (len rel-in-bench) 0)
+    nil
+    (let ((full (if (s/starts-with rel-in-bench "bench/ml_mobile/")
+                  rel-in-bench
+                  (cat "bench/ml_mobile/" (norm-rel-path rel-in-bench)))))
+      (match (git-show-opt root commit full)
+        ((res/None) nil)
+        ((res/Some raw) (equal (bj/sha256-str raw) want-sha))))))
+
+;; Find log entry with entry_sha256 == want in evs[0..limit).
+(def- find-entry-by-sha ((evs bj/JArrVec) (i i64) (lim i64) (want str)) -> (res/Option bj/JObjMap)
+  (if (fx>= i lim)
+    (res/None)
+    (match (at evs i)
+      ((bj/JObj e)
+       (if (equal (bj/obj-str e "entry_sha256" "") want) (res/Some e) (find-entry-by-sha evs (fx+ i 1) lim want)))
+      (_ (find-entry-by-sha evs (fx+ i 1) lim want)))))
+
+;; Check whether target entry `te` has an intact archive at commit `commit` (used by --fresh-repair-check!).
+(def- git-entry-intact? ((root str) (commit str) (te bj/JObjMap)) -> bool !exec
+  (let ((et (bj/obj-str te "event_type" "")))
+    (cond
+      ((equal et "cohort_registered")
+       (git-file-hash-ok? root commit (bj/obj-str te "replay_bundle_file" "") (bj/obj-str te "replay_bundle_sha256" "")))
+      ((equal et "session_terminal")
+       (git-file-hash-ok? root commit (bj/obj-str te "archive_file" "") (bj/obj-str te "terminal_evidence_sha256" "")))
+      ((equal et "cohort_voided")
+       (git-file-hash-ok? root commit (bj/obj-str te "precheck_evidence_file" "") (bj/obj-str te "precheck_evidence_sha256" "")))
+      ((equal et "cohort_withdrawn")
+       (git-file-hash-ok? root commit (bj/obj-str te "withdraw_note_file" "") (bj/obj-str te "withdraw_note_sha256" "")))
+      ((equal et "quality_archived")
+       (git-file-hash-ok? root commit (bj/obj-str te "archive_file" "") (bj/obj-str te "quality_evidence_sha256" "")))
+      (t t))))
+
+;; Enforce --fresh-repair-check on every newly appended integrity_repair in evs[i..n) at commit `commit`.
+(def- verify-fresh-repairs-at-commit ((root str) (commit str) (evs bj/JArrVec) (i i64) (n i64))
+  -> (res/Result bool str) !exec
+  (if (fx>= i n)
+    (res/Ok t)
+    (match (at evs i)
+      ((bj/JObj e)
+       (if (not (equal (bj/obj-str e "event_type" "") "integrity_repair"))
+         (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n)
+         (let ((tgt (bj/obj-str e "target_entry_sha256" "")))
+           (match (find-entry-by-sha evs 0 i tgt)
+             ((res/None) (res/Err (cat "fresh-repair-check: unknown target_entry_sha256 " tgt)))
+             ((res/Some te)
+              (if (git-entry-intact? root commit te)
+                (res/Err (cat "fresh-repair-check: commit " commit " appended integrity_repair against intact archive"))
+                (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n)))))))
+      (_ (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n)))))
+
+;; Verify all cohort logs modified in one commit `commit` against `parent`.
+(def- verify-commit-logs ((root str) (parent str) (commit str) (logs (list str))) -> (res/Result bool str) (!fs-ro !exec)
+  (if (null logs)
+    (res/Ok t)
+    (let ((rel (car logs)))
+      (match (verify-log-append-only root parent commit rel)
+        ((res/Err e) (res/Err (cat "commit " commit ": " e)))
+        ((res/Ok pr)
+         (let ((old-n (car pr))
+               (nevs (cdr pr)))
+           (if (not (has-new-repair? nevs old-n (len nevs)))
+             (verify-commit-logs root parent commit (cdr logs))
+             (match (verify-commit-signed root commit)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (match (verify-fresh-repairs-at-commit root commit nevs old-n (len nevs))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (verify-commit-logs root parent commit (cdr logs)))))))))))))
+
+;; Walk commits in base-ref..HEAD verifying append-only cohort logs, repair signatures, and fresh-repair checks.
+(def- verify-commits-loop ((root str) (commits (list str))) -> (res/Result bool str) (!fs-ro !exec)
+  (if (null commits)
+    (res/Ok t)
+    (let* ((c (car commits))
+           (pr (sh/exec-cmd (list "git" "-C" root "rev-parse" (cat c "^")) ""))
+           (parent (if (fx= (at pr 0) 0) (s/trim (at pr 1)) "4b825dc642cb6eb9a060e54bf8d69288fbee4904"))
+           (dr (sh/exec-cmd (list "git" "-C" root "diff-tree" "--no-commit-id" "--name-only" "-r" c) ""))
+           (logs (filter-cohort-paths (split-lines (at dr 1)) nil)))
+      (match (verify-commit-logs root parent c logs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (verify-commits-loop root (cdr commits)))))))
+
+;; Verify append-only on all cohort logs comparing base-ref directly against HEAD.
+(def- verify-base-to-head-logs ((root str) (base-ref str) (logs (list str))) -> (res/Result bool str) !exec
+  (if (null logs)
+    (res/Ok t)
+    (match (verify-log-append-only root base-ref "HEAD" (car logs))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (verify-base-to-head-logs root base-ref (cdr logs))))))
+
+;; Run --verify-git-history <base-ref> [--root <dir>] (Domain 1(b) append-only + signed repair + fresh-repair-check).
+(def- run-verify-git-history ((root str) (base-ref str)) -> i64 (!io !fs-ro !exec)
+  (let ((gchk (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" base-ref) "")))
+    (if (not (fx= (at gchk 0) 0))
+      (progn (print-err (cat "[FAIL] git-history: invalid base-ref " base-ref ": " (s/trim (at gchk 2)))) 1)
+      (let* ((lb (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" base-ref "bench/ml_mobile") ""))
+             (lh (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" "HEAD" "bench/ml_mobile") ""))
+             (all-logs (uniq-strs (filter-cohort-paths (append (split-lines (at lb 1)) (split-lines (at lh 1))) nil) nil))
+             (rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--reverse" (cat base-ref "..HEAD")) ""))
+             (commits (split-lines (at rl 1))))
+        (match (verify-base-to-head-logs root base-ref all-logs)
+          ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
+          ((res/Ok _)
+           (match (verify-commits-loop root commits)
+             ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
+             ((res/Ok _)
+              (progn (print (cat "[PASS] git-history: append-only & signed repair verified over "
+                                 (str (len commits)) " commit(s) and " (str (len all-logs)) " cohort log(s)"))
+                     0)))))))))
+
 ;; ---- Repository / Directory --check & --render Verification ----
 
 ;; Extract platform name from filename "results_<platform>.json" or return "".
@@ -447,6 +710,20 @@
         (t
          (progn (print-err (cat "[DRIFT] " path " is missing or out of date")) 1))))))
 
+;; Validate models.json carries required ampk-bench-v13 pin schema sections when evaluating v13 verdicts (BP-04).
+(def- validate-models-v13-pins ((models bj/JObjMap)) -> (res/Result bool str)
+  (let ((req (list "workload_pins" "kv_capacity_pins" "comparator_runtime_params"
+                   "sanity_nll_caps" "freshness_pins")))
+    (check-models-req-objs models req)))
+
+;; Check every key in req exists as an object in models.
+(def- check-models-req-objs ((models bj/JObjMap) (req (list str))) -> (res/Result bool str)
+  (if (null req)
+    (res/Ok t)
+    (match (bj/obj-obj models (car req))
+      ((res/None) (res/Err (cat "models.json missing required ampk-bench-v13 pin object: " (car req))))
+      ((res/Some _) (check-models-req-objs models (cdr req))))))
+
 ;; Verify one results_<platform>.json file under dir (v12 raw-only or full v13 Domain 1 + Domain 2 + SVG freshness).
 (def- check-one-platform ((bdir str) (svg-dir str) (plat str) (corpus bj/JObjMap) (models bj/JObjMap)
                           (render-p bool) (fresh-rep bool)) -> i64 (!io !fs !fs-ro)
@@ -466,35 +743,48 @@
             (progn (print-err (cat "[FAIL] " rpath ": unsupported schema " sch)) 1))
            (t (check-v13-platform bdir svg-dir plat rpath rdoc corpus models render-p fresh-rep))))))))
 
-;; Full ampk-bench-v13 verification for one platform file.
+;; Full ampk-bench-v13 verification for one platform file (refuses placeholder corpus, verifies pins,
+;; replays every verdict & cohort end-to-end, renders SVGs strictly from replayed verdicts!).
 (def- check-v13-platform ((bdir str) (svg-dir str) (plat str) (rpath str) (rdoc bj/JObjMap)
                           (corpus bj/JObjMap) (models bj/JObjMap) (render-p bool) (fresh-rep bool))
   -> i64 (!io !fs !fs-ro)
-  (match (bj/validate-suffix-ints (bj/JObj rdoc))
-    ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
-    ((res/Ok _)
-     (let ((rows (match (bj/obj-arr rdoc "rows") ((res/Some a) a) ((res/None) (vec)))))
-       (match (bs/check-row-ids-unique rows)
-         ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
+  (let ((n-vs (match (bj/obj-arr rdoc "verdicts") ((res/Some a) (len a)) ((res/None) 0)))
+        (n-hc (match (bj/obj-arr rdoc "headline_cohorts") ((res/Some a) (len a)) ((res/None) 0))))
+    (cond
+      ((and (bq/corpus-is-placeholder? corpus) (or (fx> n-vs 0) (fx> n-hc 0)))
+       (print-err (cat "[FAIL] " rpath ": corpus.json has status=placeholder; refusing to publish or verify verdicts")) 1)
+      (t
+       (match (if (or (fx> n-vs 0) (fx> n-hc 0)) (validate-models-v13-pins models) (res/Ok t))
+         ((res/Err e) (print-err (cat "[FAIL] " rpath ": " e)) 1)
          ((res/Ok _)
-          (let* ((cpath (sh/path-join bdir (cat "cohorts_" plat ".json")))
-                 (adir (sh/path-join bdir (cat "archive_" plat)))
-                 (cdoc-r (if (sh/file-p cpath) (load-jobj cpath) (res/Ok (put (map) "events" (bj/JArr (vec))))))
-                 (files (load-dir-files adir (cat "archive_" plat))))
-            (match cdoc-r
-              ((res/Err e) (print-err (cat "[DOMAIN1] " cpath ": " e)) 1)
-              ((res/Ok cdoc)
-               (let ((ro (bc/replay-cohorts-and-results cdoc rdoc files corpus models fresh-rep)))
-                 (cond
-                   ((not (bc/replayout-d1-ok ro)) (print-err (cat "[DOMAIN1] " (bc/replayout-d1-err ro))) 1)
-                   ((not (bc/replayout-d2-ok ro)) (print-err (cat "[DOMAIN2] " (bc/replayout-d2-err ro))) 1)
-                   (t (let* ((lsvg (bv/render-card-from-results nil rdoc plat (cat "results_" plat ".json")))
-                             (dsvg (bv/render-card-from-results t rdoc plat (cat "results_" plat ".json")))
-                             (r1 (sync-svg-file (sh/path-join svg-dir (cat "ml-mobile-" plat "-light.svg")) lsvg render-p))
-                             (r2 (sync-svg-file (sh/path-join svg-dir (cat "ml-mobile-" plat "-dark.svg")) dsvg render-p)))
-                        (if (and (fx= r1 0) (fx= r2 0))
-                          (progn (print (cat "[OK] verified ampk-bench-v13 platform " plat)) 0)
-                          1))))))))))))))
+          (match (bj/validate-suffix-ints (bj/JObj rdoc))
+            ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
+            ((res/Ok _)
+             (let ((rows (match (bj/obj-arr rdoc "rows") ((res/Some a) a) ((res/None) (vec)))))
+               (match (bs/check-row-ids-unique rows)
+                 ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
+                 ((res/Ok _)
+                  (let* ((cpath (sh/path-join bdir (cat "cohorts_" plat ".json")))
+                         (adir (sh/path-join bdir (cat "archive_" plat)))
+                         (cdoc-r (if (sh/file-p cpath) (load-jobj cpath) (res/Ok (put (map) "events" (bj/JArr (vec))))))
+                         (files (load-dir-files adir (cat "archive_" plat))))
+                    (match cdoc-r
+                      ((res/Err e) (print-err (cat "[DOMAIN1] " cpath ": " e)) 1)
+                      ((res/Ok cdoc)
+                       (let ((ro (bc/replay-cohorts-and-results cdoc rdoc files corpus models fresh-rep)))
+                         (cond
+                           ((not (bc/replayout-d1-ok ro)) (print-err (cat "[DOMAIN1] " (bc/replayout-d1-err ro))) 1)
+                           ((not (bc/replayout-d2-ok ro)) (print-err (cat "[DOMAIN2] " (bc/replayout-d2-err ro))) 1)
+                           (t
+                            ;; BP-02: Render Light/Dark SVGs STRICTLY from deterministically replayed verdicts!
+                            (let* ((rvs (bc/replayout-replayed-verdicts ro))
+                                   (lsvg (bv/render-card-from-replayed nil rdoc rvs plat (cat "results_" plat ".json")))
+                                   (dsvg (bv/render-card-from-replayed t rdoc rvs plat (cat "results_" plat ".json")))
+                                   (r1 (sync-svg-file (sh/path-join svg-dir (cat "ml-mobile-" plat "-light.svg")) lsvg render-p))
+                                   (r2 (sync-svg-file (sh/path-join svg-dir (cat "ml-mobile-" plat "-dark.svg")) dsvg render-p)))
+                              (if (and (fx= r1 0) (fx= r2 0))
+                                (progn (print (cat "[OK] verified ampk-bench-v13 platform " plat)) 0)
+                                1)))))))))))))))))))
 
 ;; Iterate over all results_*.json files in bdir.
 (def- check-all-platforms ((bdir str) (svg-dir str) (entries (list str)) (corpus bj/JObjMap)
@@ -554,9 +844,11 @@
      (parse-cli (cdr (cdr args)) "check-dir" root (car (cdr args)) t fresh-rep))
     ((and (equal (car args) "--eval-batch") (pairp (cdr args)))
      (parse-cli (cdr (cdr args)) "eval-batch" root (car (cdr args)) t fresh-rep))
+    ((and (equal (car args) "--verify-git-history") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) "git-history" root (car (cdr args)) t t))
     (t (vec "usage" root target repo-only fresh-rep))))
 
-;; CLI entry point for ampk-bench-v13 checker, fixture evaluator, and responsive SVG renderer.
+;; CLI entry point for ampk-bench-v13 checker, CI git-history auditor, fixture evaluator, and responsive SVG renderer.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((p (parse-cli (cdr (sys-argv)) "check" "." "" nil nil))
          (mode (at p 0))
@@ -566,6 +858,7 @@
          (fresh-rep (at p 4)))
     (cond
       ((equal mode "eval-batch") (run-eval-batch target root))
+      ((equal mode "git-history") (run-verify-git-history root target))
       ((equal mode "check-dir") (check-bench-dir target (sh/path-join target "svgs") nil fresh-rep))
       ((equal mode "render")
        (check-bench-dir (sh/path-join root "bench/ml_mobile") (sh/path-join root "docs/assets/bench") t fresh-rep))
@@ -576,5 +869,5 @@
            ((not (fx= r1 0)) 1)
            (repo-only 0)
            (t (run-section4-fixtures root)))))
-      (t (print-err "usage: gen_charts.aln [--check|--render] [--root DIR] [--repo-only] | --check-dir DIR | --eval-batch FILE")
+      (t (print-err "usage: gen_charts.aln [--check|--render] [--root DIR] [--repo-only] [--fresh-repair-check] | --check-dir DIR | --verify-git-history REF [--root DIR] | --eval-batch FILE")
          2))))
