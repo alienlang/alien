@@ -1,0 +1,273 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; examples/alien_os/desktop/publish_pages.aln -- Reproducible GitHub Pages bundle builder & verifier.
+;;;
+;;; Invokes examples/alien_os/desktop/build_desktop.aln into --out-dir (default build/desktop-pages),
+;;; writes pages_sha256.json pinning SHA-256 digests + byte sizes for every deployed asset, and
+;;; verifies offline zero-external-URL, non-symlink regular file, Wasm 1.0 magic, and zero kernel
+;;; import invariants via --check-dir <dir>.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+
+;; Abort with a clear diagnostic message when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "publish_pages: " msg))))
+
+;; Ordered list of every required deployed asset in a zero-server AlienOS Desktop Pages bundle.
+(def- required-files () -> (list str)
+  (list "index.html" "desktop.css" "desktop_host.mjs" "desktop_wm_input.mjs"
+        "desktop_media_bridge.mjs" "desktop_worker.mjs" "desktop_worklet.mjs"
+        "alien_os_desktop.wasm" "alien_files.wasm" "alien_browser.wasm"
+        "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm"
+        "desktop_manifest.json" "manifest.json"))
+
+;; True when ASCII byte b is in [A-Za-z0-9._-].
+(def- fname-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 46)
+      (fx= b 95)
+      (fx= b 45)))
+
+;; Verify every byte in s[i..n) is a safe plain basename character.
+(def- fname-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fname-byte-p (byte s i))) nil)
+    (t (fname-bytes-ok-p s (fx+ i 1) n))))
+
+;; Validate a deployed filename as a safe plain basename (no '/', no '..', no leading '.').
+(def- valid-basename-p ((name str)) -> bool
+  (let ((n (len name)))
+    (and (fx>= n 1)
+         (fx<= n 128)
+         (not (fx= (byte name 0) 46))
+         (fname-bytes-ok-p name 0 n)
+         (fx< (string-find name ".." 0) 0))))
+
+;; True when s is a 64-character lowercase hexadecimal SHA-256 digest.
+(def- hex64-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+        (hex64-loop s (fx+ i 1) n)
+        nil))))
+
+;; Verify s is a canonical 64-char lowercase hex SHA-256 string.
+(def- valid-hex64-p ((s str)) -> bool
+  (and (fx= (len s) 64) (hex64-loop s 0 64)))
+
+;; Convert ASCII uppercase letters A..Z in s to lowercase into sb.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (ascii-lower-loop s (fx+ i 1) n
+                        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+;; Lowercase ASCII string for case-insensitive external URL scanning.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; True when filename is an HTML, CSS, or ES module source requiring zero-external-URL verification.
+(def- web-text-asset-p ((fname str)) -> bool
+  (or (s/ends-with fname ".html") (s/ends-with fname ".css") (s/ends-with fname ".mjs")))
+
+;; Reject any external HTTP/HTTPS or CDN reference in deployed HTML/CSS/MJS files.
+(def- check-zero-external-urls ((fname str) (raw str)) -> bool
+  (let ((lo (ascii-lower raw)))
+    (need (not (s/contains lo "http://")) (cat "forbidden external http:// URL in " fname))
+    (need (not (s/contains lo "https://")) (cat "forbidden external https:// URL in " fname))
+    (need (not (s/contains lo "//cdn.")) (cat "forbidden external CDN reference in " fname))
+    (need (not (s/contains lo "unpkg.com")) (cat "forbidden unpkg.com reference in " fname))
+    (need (not (s/contains lo "jsdelivr")) (cat "forbidden jsdelivr reference in " fname))
+    (need (not (s/contains lo "cdnjs")) (cat "forbidden cdnjs reference in " fname))
+    t))
+
+;; Decode unsigned LEB128 u32 at byte i in raw byte string b; returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28))
+    (vec -1 i)
+    (let* ((x (byte b i)) (v (fxor acc (fxshl (fxand x 127) shift))))
+      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+
+;; Scan Wasm binary section headers, returning (vec import-sec-count mem-sec-count).
+(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64)) -> (vec i64)
+  (if (fx>= pos (len b))
+    (vec imp-c mem-c)
+    (let* ((id (byte b pos))
+           (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
+           (n (at sz 0)) (body (at sz 1)))
+      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")
+      (scan-wasm-secs b (fx+ body n)
+                      (if (fx= id 2) (fx+ imp-c 1) imp-c)
+                      (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
+
+;; Verify Wasm 1.0 magic/version header and section invariants for kernel and TC1 workers.
+(def- check-wasm-binary ((fname str) (raw str)) -> bool
+  (need (and (fx>= (len raw) 8)
+             (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+             (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)
+             (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
+             (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+        (cat "invalid wasm 1.0 magic/version in " fname))
+  (let ((sc (scan-wasm-secs raw 8 0 0)))
+    (if (equal fname "alien_os_desktop.wasm")
+      (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+            "alien_os_desktop.wasm must have 0 import sections and 1 defined memory")
+      (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
+            (cat fname " must have 1 import section and 0 defined memories"))))
+  t)
+
+;; Verify path is a regular non-symlink file strictly confined inside dir-real.
+(def- assert-regular-confined ((dir-real str) (fname str)) -> str (!fs-ro !exec)
+  (need (valid-basename-p fname) (cat "unsafe filename: " fname))
+  (let* ((fpath (sh/path-join dir-real fname))
+         (_ns (need (not (sh/symlink-p fpath)) (cat "refusing symlink: " fpath)))
+         (_rf (need (sh/file-p fpath) (cat "missing or non-regular file: " fpath)))
+         (f-real (sh/realpath-existing fpath))
+         (_ok (need (stringp f-real) (cat "cannot resolve file: " fpath)))
+         (pfx (if (equal dir-real "/") "/" (cat dir-real "/")))
+         (_in (need (and (fx> (len f-real) (len pfx)) (string-eq-at f-real 0 pfx))
+                    (cat "path escapes bundle dir: " fname))))
+    f-real))
+
+;; Hash, validate, and record every required deployed file into the pages_sha256 files map.
+(def- collect-pages-files ((dir-real str) (names (list str)) (acc (map str any))) -> (map str any) (!fs-ro !exec)
+  (if (null names)
+    acc
+    (let* ((fname (car names))
+           (fpath (assert-regular-confined dir-real fname))
+           (raw (read-file fpath))
+           (_u (if (web-text-asset-p fname) (check-zero-external-urls fname raw) t))
+           (_w (if (s/ends-with fname ".wasm") (check-wasm-binary fname raw) t))
+           (dg (s/bytes-to-hex (sha256 raw)))
+           (entry (map "sha256" dg "bytes" (len raw))))
+      (collect-pages-files dir-real (cdr names) (put acc fname entry)))))
+
+;; List immediate child basenames inside dir-real via find -maxdepth 1 -mindepth 1.
+(def- list-dir-entries ((dir-real str)) -> (list str) (!exec)
+  (let* ((r (sh/exec-cmd (list "sh" "-c" "find \"$1\" -maxdepth 1 -mindepth 1 -exec basename {} \\;" "--" dir-real) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "failed to list directory " dir-real)))
+         (lines (s/split-lines (at r 1))))
+    (list-nonempty-lines lines nil)))
+
+;; Filter out empty trimmed lines from a command stdout line list.
+(def- list-nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (list-nonempty-lines (cdr lines) acc)
+        (list-nonempty-lines (cdr lines) (cons ln acc))))))
+
+;; Verify every required deployed file is listed in the pages_sha256 files map.
+(def- verify-required-present ((req (list str)) (files (map str any))) -> bool
+  (if (null req)
+    t
+    (let ((fname (car req)))
+      (need (has files fname) (cat "pages_sha256.json missing required file: " fname))
+      (verify-required-present (cdr req) files))))
+
+;; Verify no unlisted extra files or symlinks exist inside the bundle directory.
+(def- verify-no-stray-entries ((dir-real str) (entries (list str)) (files (map str any))) -> bool (!fs-ro !exec)
+  (if (null entries)
+    t
+    (let ((fname (car entries)))
+      (if (equal fname "pages_sha256.json")
+        (let ((_chk (assert-regular-confined dir-real fname)))
+          (verify-no-stray-entries dir-real (cdr entries) files))
+        (let* ((_in (need (has files fname) (cat "unexpected unlisted file in bundle dir: " fname)))
+               (_chk (assert-regular-confined dir-real fname)))
+          (verify-no-stray-entries dir-real (cdr entries) files))))))
+
+;; Verify every file listed in pages_sha256.json matches byte size, SHA-256, offline URL, and Wasm rules.
+(def- verify-pinned-files ((dir-real str) (names (list str)) (files (map str any)) (cnt i64)) -> i64 (!fs-ro !exec)
+  (if (null names)
+    cnt
+    (let* ((fname (car names))
+           (rec (get files fname))
+           (_m (need (mapp rec) (cat "malformed entry in pages_sha256.json for " fname)))
+           (want-sha (get rec "sha256"))
+           (want-bytes (get rec "bytes"))
+           (_ws (need (and (stringp want-sha) (valid-hex64-p want-sha))
+                      (cat "invalid sha256 pin for " fname)))
+           (_wb (need (and (fixnump want-bytes) (fx>= want-bytes 0))
+                      (cat "invalid byte count pin for " fname)))
+           (fpath (assert-regular-confined dir-real fname))
+           (raw (read-file fpath))
+           (_sz (need (fx= (len raw) want-bytes)
+                      (cat "byte size mismatch for " fname " (expected " (str want-bytes) ", got " (str (len raw)) ")")))
+           (actual-sha (s/bytes-to-hex (sha256 raw)))
+           (_dg (need (equal actual-sha want-sha)
+                      (cat "SHA-256 mismatch for " fname " (expected " want-sha ", got " actual-sha ")")))
+           (_u (if (web-text-asset-p fname) (check-zero-external-urls fname raw) t))
+           (_w (if (s/ends-with fname ".wasm") (check-wasm-binary fname raw) t)))
+      (verify-pinned-files dir-real (cdr names) files (fx+ cnt 1)))))
+
+;; Build a reproducible Pages bundle into out-dir, write pages_sha256.json, and self-verify.
+(def- build-pages-bundle ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_mk (sh/exec-cmd (list "mkdir" "-p" out-dir) ""))
+         (rb (sh/exec-cmd (list "env" (cat "ALIEN_DESKTOP_DIST=" out-dir)
+                                "./build/alien-run" "--lib-dir" "lib"
+                                "examples/alien_os/desktop/build_desktop.aln") ""))
+         (_bok (need (fx= (at rb 0) 0) (cat "build_desktop.aln failed: " (at rb 2))))
+         (dir-real (sh/realpath-existing out-dir))
+         (_dr (need (and (stringp dir-real) (sh/dir-p dir-real)) (cat "invalid out-dir: " out-dir)))
+         (files (collect-pages-files dir-real (required-files) (map)))
+         (man-raw (read-file (sh/path-join dir-real "desktop_manifest.json")))
+         (man-p (json/parse-unique man-raw))
+         (_mp (need (car man-p) "failed to parse desktop_manifest.json"))
+         (man-obj (cdr man-p))
+         (aosd1 (get man-obj "aosd1_sha256"))
+         (_aok (need (and (stringp aosd1) (valid-hex64-p aosd1)) "missing aosd1_sha256 in desktop_manifest.json"))
+         (pages-doc (map "version" 1 "aosd1_sha256" aosd1 "files" files))
+         (_wp (write-file (sh/path-join dir-real "pages_sha256.json") (json/stringify pages-doc))))
+    (print (cat "[OK] Built AlienOS Desktop Pages bundle in " out-dir " ("
+                (str (length (required-files))) " files pinned in pages_sha256.json)"))
+    (check-pages-bundle out-dir)))
+
+;; Verify an existing Pages bundle directory against its pages_sha256.json digest manifest.
+(def- check-pages-bundle ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((dir-real (sh/realpath-existing dir))
+         (_dr (need (and (stringp dir-real) (sh/dir-p dir-real)) (cat "missing bundle dir: " dir)))
+         (pfile (assert-regular-confined dir-real "pages_sha256.json"))
+         (praw (read-file pfile))
+         (parsed (json/parse-unique praw))
+         (_ok (need (car parsed) (cat "malformed pages_sha256.json: " (str (cdr parsed)))))
+         (doc (cdr parsed))
+         (_dm (need (mapp doc) "pages_sha256.json root must be object"))
+         (files (get doc "files"))
+         (_fm (need (mapp files) "pages_sha256.json missing files map"))
+         (_req (verify-required-present (required-files) files))
+         (entries (list-dir-entries dir-real))
+         (_stray (verify-no-stray-entries dir-real entries files))
+         (verified (verify-pinned-files dir-real (map-keys files) files 0)))
+    (print (cat "[PASS] publish_pages --check-dir: " dir " (" (str verified)
+                " files verified, 0 external URLs, 0 kernel imports)"))
+    0))
+
+;; Parse CLI arguments (--out-dir <dir> or --check-dir <dir>).
+(def- parse-args ((args (list str)) (cfg (map str any))) -> (map str any)
+  (if (null args)
+    cfg
+    (let ((a (car args)) (tl (cdr args)))
+      (cond
+        ((and (equal a "--out-dir") (not (null tl)))
+         (parse-args (cdr tl) (put (put cfg "mode" "build") "dir" (car tl))))
+        ((and (equal a "--check-dir") (not (null tl)))
+         (parse-args (cdr tl) (put (put cfg "mode" "check") "dir" (car tl))))
+        (t (error (cat "publish_pages: unknown argument " a)))))))
+
+;; CLI entry point: builds or verifies a reproducible zero-server GitHub Pages desktop bundle.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cfg (parse-args (cdr (sys-argv)) (map "mode" "build" "dir" "build/desktop-pages")))
+         (mode (get cfg "mode"))
+         (dir (get cfg "dir")))
+    (need (fx> (len dir) 0) "directory path must be non-empty")
+    (if (equal mode "check")
+      (check-pages-bundle dir)
+      (build-pages-bundle dir))))
