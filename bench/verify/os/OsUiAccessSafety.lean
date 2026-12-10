@@ -1110,37 +1110,48 @@ theorem U15_r7_deny (dev_auth in_strip secure_mode in_decor grab_match grab_live
     (h_dev_auth : inFix61 dev_auth) (h_in_strip : inFix61 in_strip) (h_secure_mode : inFix61 secure_mode) (h_in_decor : inFix61 in_decor) (h_grab_match : inFix61 grab_match) (h_grab_live : inFix61 grab_live) (h_hit_found : inFix61 hit_found) (h_hit_input_ok : inFix61 hit_input_ok) (h_hit_stable : inFix61 hit_stable) (h_hit_is_tcb : inFix61 hit_is_tcb)
     (hbad : ¬((dev_auth = 0 ∨ dev_auth = 1) ∧ (in_strip = 0 ∨ in_strip = 1) ∧ (secure_mode = 0 ∨ secure_mode = 1) ∧ (in_decor = 0 ∨ in_decor = 1) ∧ (grab_match = 0 ∨ grab_match = 1) ∧ (grab_live = 0 ∨ grab_live = 1) ∧ (hit_found = 0 ∨ hit_found = 1) ∧ (hit_input_ok = 0 ∨ hit_input_ok = 1) ∧ (hit_stable = 0 ∨ hit_stable = 1) ∧ (hit_is_tcb = 0 ∨ hit_is_tcb = 1))) :
     os_ui_access_os_ui_ptr_route_core_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb = 0 := by
-  cases hf : os_ui_access_os_ui_ptr_flags_p_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb
-  · simp [os_ui_access_os_ui_ptr_route_core_typed, hf]
-  · simp only [os_ui_access_os_ui_ptr_flags_p_typed, os_ui_access_os_ui_flag_p_typed,
-      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w0, w1,
-      aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_in_strip, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_in_decor, aFxWrap_of_inFix61 h_grab_match, aFxWrap_of_inFix61 h_grab_live, aFxWrap_of_inFix61 h_hit_found, aFxWrap_of_inFix61 h_hit_input_ok, aFxWrap_of_inFix61 h_hit_stable, aFxWrap_of_inFix61 h_hit_is_tcb] at hf
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hf
-    exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ hbad
+  have hfalse : os_ui_access_os_ui_ptr_flags_p_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb = false := by
+    cases hf : os_ui_access_os_ui_ptr_flags_p_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb
+    · rfl
+    · unfold os_ui_access_os_ui_ptr_flags_p_typed at hf
+      obtain ⟨h1, hf⟩ := dite_peel hf
+      obtain ⟨h2, hf⟩ := dite_peel hf
+      obtain ⟨h3, hf⟩ := dite_peel hf
+      obtain ⟨h4, hf⟩ := dite_peel hf
+      obtain ⟨h5, hf⟩ := dite_peel hf
+      obtain ⟨h6, hf⟩ := dite_peel hf
+      obtain ⟨h7, hf⟩ := dite_peel hf
+      obtain ⟨h8, hf⟩ := dite_peel hf
+      obtain ⟨h9, h10⟩ := dite_peel hf
+      simp only [os_ui_access_os_ui_flag_p_typed, Bool.or_eq_true, decide_eq_true_eq, w0, w1,
+        aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_in_strip, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_in_decor, aFxWrap_of_inFix61 h_grab_match, aFxWrap_of_inFix61 h_grab_live, aFxWrap_of_inFix61 h_hit_found, aFxWrap_of_inFix61 h_hit_input_ok, aFxWrap_of_inFix61 h_hit_stable, aFxWrap_of_inFix61 h_hit_is_tcb] at h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+      exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ hbad
+  unfold os_ui_access_os_ui_ptr_route_core_typed
+  simp [hfalse]
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r8_deny (dev_auth lock_bootstrap is_sak secure_mode focus_live focus_key_ok focus_shown label_ok ev_lag_us : Int)
     (h_dev_auth : inFix61 dev_auth) (h_lock_bootstrap : inFix61 lock_bootstrap) (h_is_sak : inFix61 is_sak) (h_secure_mode : inFix61 secure_mode) (h_focus_live : inFix61 focus_live) (h_focus_key_ok : inFix61 focus_key_ok) (h_focus_shown : inFix61 focus_shown) (h_label_ok : inFix61 label_ok) (h_ev_lag_us : inFix61 ev_lag_us)
     (hbad : ¬((dev_auth = 0 ∨ dev_auth = 1) ∧ (lock_bootstrap = 0 ∨ lock_bootstrap = 1) ∧ (is_sak = 0 ∨ is_sak = 1) ∧ (secure_mode = 0 ∨ secure_mode = 1) ∧ (focus_live = 0 ∨ focus_live = 1) ∧ (focus_key_ok = 0 ∨ focus_key_ok = 1) ∧ (focus_shown = 0 ∨ focus_shown = 1) ∧ (label_ok = 0 ∨ label_ok = 1) ∧ 0 ≤ ev_lag_us ∧ ev_lag_us ≤ 4503599627370495)) :
     os_ui_access_os_ui_key_route_core_typed dev_auth lock_bootstrap is_sak secure_mode focus_live focus_key_ok focus_shown label_ok ev_lag_us = 0 := by
-  have hnot : (os_ui_access_os_ui_flag_p_typed dev_auth && os_ui_access_os_ui_flag_p_typed lock_bootstrap &&
-      os_ui_access_os_ui_flag_p_typed is_sak && os_ui_access_os_ui_flag_p_typed secure_mode &&
-      os_ui_access_os_ui_flag_p_typed focus_live && os_ui_access_os_ui_flag_p_typed focus_key_ok &&
-      os_ui_access_os_ui_flag_p_typed focus_shown && os_ui_access_os_ui_flag_p_typed label_ok &&
-      os_ui_access_os_ui_valid_ts_p_typed ev_lag_us) = false := by
-    cases hf : (os_ui_access_os_ui_flag_p_typed dev_auth && os_ui_access_os_ui_flag_p_typed lock_bootstrap &&
-        os_ui_access_os_ui_flag_p_typed is_sak && os_ui_access_os_ui_flag_p_typed secure_mode &&
-        os_ui_access_os_ui_flag_p_typed focus_live && os_ui_access_os_ui_flag_p_typed focus_key_ok &&
-        os_ui_access_os_ui_flag_p_typed focus_shown && os_ui_access_os_ui_flag_p_typed label_ok &&
-        os_ui_access_os_ui_valid_ts_p_typed ev_lag_us)
-    · rfl
-    · simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_valid_ts_p_typed,
-        Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w0, w1, wmax,
-        aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us] at hf
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, ⟨h9a, h9b⟩⟩ := hf
-      exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9a, h9b⟩ hbad
   unfold os_ui_access_os_ui_key_route_core_typed
-  simp [hnot]
+  split
+  · rfl
+  · rename_i hneg
+    have hf : (if _h : os_ui_access_os_ui_flag_p_typed dev_auth then if _h : os_ui_access_os_ui_flag_p_typed lock_bootstrap then if _h : os_ui_access_os_ui_flag_p_typed is_sak then if _h : os_ui_access_os_ui_flag_p_typed secure_mode then if _h : os_ui_access_os_ui_flag_p_typed focus_live then if _h : os_ui_access_os_ui_flag_p_typed focus_key_ok then if _h : os_ui_access_os_ui_flag_p_typed focus_shown then if _h : os_ui_access_os_ui_flag_p_typed label_ok then os_ui_access_os_ui_valid_ts_p_typed ev_lag_us else false else false else false else false else false else false else false else false) = true := by
+      simpa using hneg
+    obtain ⟨h1, hf⟩ := dite_peel hf
+    obtain ⟨h2, hf⟩ := dite_peel hf
+    obtain ⟨h3, hf⟩ := dite_peel hf
+    obtain ⟨h4, hf⟩ := dite_peel hf
+    obtain ⟨h5, hf⟩ := dite_peel hf
+    obtain ⟨h6, hf⟩ := dite_peel hf
+    obtain ⟨h7, hf⟩ := dite_peel hf
+    obtain ⟨h8, h9⟩ := dite_peel hf
+    simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_valid_ts_p_typed,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w0, w1, wmax,
+      aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us] at h1 h2 h3 h4 h5 h6 h7 h8 h9
+    exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9.1, h9.2⟩ hbad
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r13_deny (caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined : Int)
