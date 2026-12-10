@@ -1049,6 +1049,44 @@
                   (w9-check-levels "ABCDEFABCDEF" 0)
                   (w9-check-levels "ABCDEFxABCDEF" 0))))))
 
+;; Wave 4B-A chained fast-loop boundary, literal+match, secondary-lit+3-primary, and error-precedence tests.
+(def- t-w4b-a ((tl Tally)) -> Tally
+  (let* (;; Exact output-limit boundaries at olen + 258, olen + 259, olen + 262 on literal + match stream.
+         (p258 (cat "A" (rep "B" 258)))
+         (p259 (cat "AB" (rep "B" 258)))
+         (p262 (cat "ABCDE" (rep "E" 258)))
+         (c258 (z/deflate-compress p258))
+         (c259 (z/deflate-compress p259))
+         (c262 (z/deflate-compress p262))
+         ;; Primary literal 'A' + primary match (len=3, dist=2 -> dist > olen+1 = 1!) in fixed block:
+         ;; lit 'A' (65 -> 8b code 48+65=113), len=3 (sym 257 -> 7b code 1), dist=2 (sym 1 -> 5b code 1), EOB (7b 0), + 8-byte pad.
+         (w-oob (bcode (bcode (bcode (bcode (fx-start t) 113 8) 1 7) 1 5) 0 7))
+         (s-oob (cat (bdone w-oob) (rep (bytes-byte 0) 8)))
+         ;; Primary literal 'A' + reserved dist sym 30 in fixed block -> must reject invalid distance code.
+         (w-d30 (bcode (bcode (bcode (bcode (fx-start t) 113 8) 1 7) 30 5) 0 7))
+         (s-d30 (cat (bdone w-d30) (rep (bytes-byte 0) 8)))
+         ;; Secondary 15-bit literal followed by 3 primary 10-bit literals inside inf-codes (45 <= 49 bits) + 8 trailing 'A's before EOB.
+         (ll15 (lens-with 286 (pairs-15bit 256 65 66 67)))
+         (dl15 (lens-with 30 (pairs-15bit 0 9 28 29)))
+         (w-sec4 (bcode (bcode-rep (bcode (bcode (bcode (bcode (dyn-head-ex (bw0) t ll15 dl15) 32766 15) 1022 10) 1022 10) 1022 10) 1022 10 8) 0 1))
+         (s-sec4 (bdone w-sec4)))
+    (->> tl
+      (check "w4b-a olen+258==lim exact Ok and lim-1 Err"
+             (and (ok-is (z/deflate-decompress-limit c258 259) p258)
+                  (err-is (z/deflate-decompress-limit c258 258) "deflate: output exceeds limit")))
+      (check "w4b-a olen+259==lim exact Ok and lim-1 Err"
+             (and (ok-is (z/deflate-decompress-limit c259 260) p259)
+                  (err-is (z/deflate-decompress-limit c259 259) "deflate: output exceeds limit")))
+      (check "w4b-a olen+262==lim exact Ok and lim-1 Err"
+             (and (ok-is (z/deflate-decompress-limit c262 263) p262)
+                  (err-is (z/deflate-decompress-limit c262 262) "deflate: output exceeds limit")))
+      (check "w4b-a lit+match dist > olen+1 error precedence"
+             (err-is (z/deflate-decompress-limit s-oob 4096) "deflate: invalid distance too far back"))
+      (check "w4b-a lit+match reserved dist 30 falls through to invalid distance code"
+             (err-is (z/deflate-decompress-limit s-d30 4096) "deflate: invalid distance code"))
+      (check "w4b-a 15b secondary lit + 3x 10b primary lits (45 <= 49 bits) decodes cleanly"
+             (ok-is (z/deflate-decompress-limit s-sec4 4096) "BAAAAAAAAAAA")))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1064,7 +1102,8 @@
               (t-gzip)
               (t-limits)
               (t-w4a)
-              (t-w9b))))
+              (t-w9b)
+              (t-w4b-a))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

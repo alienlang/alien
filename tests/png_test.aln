@@ -787,6 +787,59 @@
          (check-all-6-modes 1920 2 3 8 'rgb b1920-rgb 0)
          (check-all-6-modes 1920 2 4 8 'rgba b1920-rgba 0))))
 
+;; Verifies unfilter-str-to-u8! and unfilter-u8-to-u8! bit-exact parity vs unfilter-str-row for one (bpp, ft, w, has-prev).
+(def- check-unfilter-u8-one ((bpp i64) (ft i64) (w i64) (has-prev bool)) -> bool
+  (let* ((rb (fx* w bpp))
+         (prev-u8 (mk-pat-u8 (u8-vec-make rb 0) 0 rb (fx+ 13 (fx* bpp 7)) 37))
+         (prev-s (bytes-from-tvec prev-u8 0 rb))
+         (raw-u8 (mk-pat-u8 (u8-vec-make (fx+ rb 1) 0) 0 (fx+ rb 1) (fx+ 29 (fx* ft 11)) 53))
+         (raw-u8-f (u8-vec-set raw-u8 0 ft))
+         (raw-s (bytes-from-tvec raw-u8-f 0 (fx+ rb 1)))
+         (ref (pu/unfilter-str-row raw-s 0 prev-s has-prev rb bpp))
+         ((d0 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx* rb 2) 0) 0 prev-s))
+         (chk-s (pu/unfilter-check-str-u8 raw-s 0 (fx* rb 2) rb 0 has-prev rb bpp))
+         (out-s (pu/unfilter-str-to-u8! raw-s 0 d0 rb 0 has-prev rb bpp))
+         ((d1 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx* rb 2) 0) 0 prev-s))
+         (chk-u (pu/unfilter-check-u8-u8 raw-u8-f 0 (fx* rb 2) rb 0 has-prev rb bpp))
+         (out-u (pu/unfilter-u8-to-u8! raw-u8-f 0 d1 rb 0 has-prev rb bpp)))
+    (match ref
+      ((res/Err _) nil)
+      ((res/Ok want)
+       (and (match chk-s ((res/Ok _) t) ((res/Err _) nil))
+            (match chk-u ((res/Ok _) t) ((res/Err _) nil))
+            (equal (bytes-from-tvec out-s rb rb) want)
+            (equal (bytes-from-tvec out-u rb rb) want))))))
+
+;; Loops over widths 1..17 and 1920 for one (bpp, ft).
+(def- check-unfilter-u8-widths ((bpp i64) (ft i64) (w i64)) -> bool
+  (cond
+    ((fx> w 17)
+     (and (check-unfilter-u8-one bpp ft 1920 nil) (check-unfilter-u8-one bpp ft 1920 t)))
+    (t
+     (and (check-unfilter-u8-one bpp ft w nil)
+          (check-unfilter-u8-one bpp ft w t)
+          (check-unfilter-u8-widths bpp ft (fx+ w 1))))))
+
+;; Loops over filter types 0..4 for one bpp.
+(def- check-unfilter-u8-fts ((bpp i64) (ft i64)) -> bool
+  (if (fx> ft 4) t (and (check-unfilter-u8-widths bpp ft 1) (check-unfilter-u8-fts bpp (fx+ ft 1)))))
+
+;; Verifies W4B-C unfilter-str-to-u8! and unfilter-u8-to-u8! across all bpp in (1,2,3,4,6,8), overlap, and OOB rejections.
+(def- test-w4b-unfilter-u8 () -> bool
+  (let* ((raw-s (cat (bytes-byte 2) "ABCDEFGH"))
+         (ov (pu/unfilter-check-str-u8 raw-s 0 16 4 0 t 8 4))
+         (oob (pu/unfilter-check-str-u8 raw-s 0 10 4 0 nil 8 4))
+         (bad-ft (pu/unfilter-check-str-u8 (cat (bytes-byte 5) "ABCDEFGH") 0 16 0 0 nil 8 4)))
+    (and (check-unfilter-u8-fts 1 0)
+         (check-unfilter-u8-fts 2 0)
+         (check-unfilter-u8-fts 3 0)
+         (check-unfilter-u8-fts 4 0)
+         (check-unfilter-u8-fts 6 0)
+         (check-unfilter-u8-fts 8 0)
+         (match ov ((res/Err m) (equal m "png: overlapping scanline spans")) ((res/Ok _) nil))
+         (match oob ((res/Err m) (equal m "png: invalid destination scanline span")) ((res/Ok _) nil))
+         (match bad-ft ((res/Err m) (equal m "png: invalid scanline filter type")) ((res/Ok _) nil)))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -799,4 +852,5 @@
     ((not (test-w2-kernels)) "FAIL: test-w2-kernels")
     ((not (test-enc-filter-oracle)) "FAIL: test-enc-filter-oracle")
     ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")
+    ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
     (t "ALL_TESTS_PASSED")))
