@@ -35,8 +35,11 @@ static int ampk_valid_utf8(const uint8_t *s, uint32_t n) {
 }
 
 /* Validate Appendix A.7 META variable tail: u32 count, count * (u32 key, u32 off, u32 len), unique keys,
- * bounds in [4 + 12*count, tail_len], UTF-8 payloads for keys 1..2, and u32 token-id arrays < vocab for 3..16. */
-static int ampk_validate_meta_tail(const uint8_t *tail, uint64_t tail_len, uint32_t vocab, ampk_err *e) {
+ * bounds in [4 + 12*count, tail_len], UTF-8 payloads for keys 1..2, and u32 token-id arrays < vocab for 3..16.
+ * Keys 5..16 (the Whisper inventory) are unknown keys for every model kind except Whisper.
+ * Mirrored by meta-tail-error in lib/ml_mobile/ampk_format.aln. */
+static int ampk_validate_meta_tail(const uint8_t *tail, uint64_t tail_len, uint32_t vocab, uint32_t model_kind,
+                                   ampk_err *e) {
     if (tail_len == 0u) return AMPK_OK;
     if (tail_len < 4u) return ampk_set_err(e, AMPK_ERR_FORMAT, "META variable tail truncated");
     uint32_t cnt = ampk_le32(tail);
@@ -51,6 +54,9 @@ static int ampk_validate_meta_tail(const uint8_t *tail, uint64_t tail_len, uint3
         uint32_t off = ampk_le32(rec + 4u);
         uint32_t len = ampk_le32(rec + 8u);
         if (key < 1u || key > 16u) return ampk_set_err(e, AMPK_ERR_FORMAT, "unknown META tail key");
+        if (key >= AMPK_META_K_WHISPER_EOT && model_kind != AMPK_KIND_WHISPER) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper META tail key in a non-Whisper package");
+        }
         for (uint32_t j = 0; j < i; j++) {
             if (seen_keys[j] == key) return ampk_set_err(e, AMPK_ERR_FORMAT, "duplicate META tail key");
         }

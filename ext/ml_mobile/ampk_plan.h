@@ -49,6 +49,11 @@ enum { AMPK_ROWS_CONST = 0, AMPK_ROWS_N = 1, AMPK_ROWS_ONE = 2 };
 #define AMPK_OPF_QUANT_A8_256 2u
 #define AMPK_OPF_BIAS 4u
 #define AMPK_OPF_FUSED_ROPE 8u
+/* CONV1D: one zero frame of padding on each side (whisper.cpp ggml_conv_1d_ph), so
+ * out_len = (in_len + 2 - k_w) / stride + 1 and taps outside [0, in_len) read 0. */
+#define AMPK_OPF_CONV_PAD1 16u
+/* REFLECT_PAD: the right pad is zero-filled instead of reflected (whisper.cpp log_mel_spectrogram). */
+#define AMPK_OPF_PAD_ZERO_R 16u
 
 /* Derived activation and role representations (Section 6.2, Appendix A.9). */
 enum {

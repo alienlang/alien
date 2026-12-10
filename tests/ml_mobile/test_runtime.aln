@@ -575,8 +575,9 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-badtok" meta tspecs plan mp (build-byte-tokenizer 1) nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack bad-tok pkg: " (cdr pkg))))))
 
-;; Package with META variable tail key=3 (EOS token id array) holding out-of-range id 256 == vocab.
-(def- build-bad-tail-pkg () -> str
+;; Text package whose META variable tail has one u32 record (key . val): key 3 (EOS ids) holding the
+;; out-of-range id 256 == vocab, or Whisper key 5 (EOT) holding a valid id, which no text package may carry.
+(def- build-bad-tail-pkg ((key i64) (val i64)) -> str
   (let* ((emb (const-f32-bytes (fx* 256 32) 0.1 nil))
          (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
          (tspecs (list (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
@@ -594,8 +595,8 @@
          (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
          (mp (af/memplan-section 5568 bufs roles))
          (eps-bits (rn/f32-bits 1.0e-5))
-         ;; count=1, entry (key=3, off=16, len=4), payload u32(256) == vocab (invalid!).
-         (bad-tail (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 4) (ad/le32 256))))
+         ;; count=1, entry (key, off=16, len=4), payload u32(val).
+         (bad-tail (bytes-concat (list (ad/le32 1) (ad/le32 key) (ad/le32 16) (ad/le32 4) (ad/le32 val))))
          (meta (af/meta-section
                  (list (cons 0 1) (cons 4 1) (cons 16 5) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 4)
                        (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
@@ -604,6 +605,26 @@
                  5568 bad-tail))
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-badtail" meta tspecs plan mp "" nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack bad-tail pkg: " (cdr pkg))))))
+
+;; The META section bytes of the package at path (section table slot of kind 1).
+(def- meta-bytes-of ((path str)) -> str !fs-ro
+  (let* ((pkg (read-file path)) (i (meta-slot pkg 0 (ad/u32 pkg 12))))
+    (if (fx< i 0)
+      ""
+      (let ((off (ad/u64-at pkg (fx+ 136 (fx* 32 i)))))
+        (sub pkg off (fx+ off (ad/u64-at pkg (fx+ 144 (fx* 32 i)))))))))
+
+;; The section-table slot holding META, or -1.
+(def- meta-slot ((pkg str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (ad/u32 pkg (fx+ 128 (fx* 32 i))) 1) i) (t (meta-slot pkg (fx+ i 1) n))))
+
+;; af/meta-tail-error, the packers' mirror of ampk_validate_meta_tail, refuses both bad text tails the C runtime
+;; refuses at open: an EOS id equal to vocab, and Whisper key 5 in a text package; returns failures.
+(def- check-tail-mirror ((tail-p str) (wkey-p str)) -> i64 (!io !fs-ro)
+  (let ((e1 (af/meta-tail-error (meta-bytes-of tail-p))) (e2 (af/meta-tail-error (meta-bytes-of wkey-p))))
+    (if (and (not (null e1)) (not (null e2)) (s/contains e2 "non-Whisper"))
+      (progn (print "[PASS] runtime META tail mirror: af/meta-tail-error refuses the EOS id >= vocab and the Whisper key in a text package, as ampk_open does") 0)
+      (progn (print-err "[FAIL] runtime META tail mirror: af/meta-tail-error accepted a tail ampk_open refuses") 1))))
 
 ;; Package triggering RMSNORM var+eps overflow to +inf (row 0 holds finite 2^64 = 0x5F800000).
 (def- build-norm-ovf-pkg () -> str
@@ -940,7 +961,8 @@
          (p2-bytes (build-pad261-pkg 2))
          (nan-bytes (build-nan-pkg))
          (btok-bytes (build-bad-tok-pkg))
-         (btail-bytes (build-bad-tail-pkg))
+         (btail-bytes (build-bad-tail-pkg 3 256))
+         (bwkey-bytes (build-bad-tail-pkg 5 3))
          (novf-bytes (build-norm-ovf-pkg))
          (govf-bytes (build-gelu-ovf-pkg))
          (_w1 (write-file (cat dir "/synth_llama.ampk") llama-bytes))
@@ -955,6 +977,7 @@
          (_w3 (write-file (cat dir "/synth_nan.ampk") nan-bytes))
          (_w4 (write-file (cat dir "/bad_tok.ampk") btok-bytes))
          (_w5 (write-file (cat dir "/bad_tail.ampk") btail-bytes))
+         (_w5b (write-file (cat dir "/bad_tail_wkey.ampk") bwkey-bytes))
          (_w6 (write-file (cat dir "/norm_ovf.ampk") novf-bytes))
          (_w7 (write-file (cat dir "/gelu_ovf.ampk") govf-bytes))
          (nv (write-sampler-vectors (cat dir "/sampler_vectors.txt")))
@@ -991,6 +1014,7 @@
          (nan-p (cat dir "/synth_nan.ampk"))
          (btok-p (cat dir "/bad_tok.ampk"))
          (btail-p (cat dir "/bad_tail.ampk"))
+         (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
          (novf-p (cat dir "/norm_ovf.ampk"))
          (govf-p (cat dir "/gelu_ovf.ampk"))
          (samp-p (cat dir "/sampler_vectors.txt")))
@@ -1015,7 +1039,8 @@
                   (r-l1 (run-expect-pass "layout1 parity" (list bin "layout1")))
                   (r-w2 (run-expect-pass "w2-checks" (list bin "w2-checks" q4e-p q6e-p p0-p p2-p)))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
-                  (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p)))
+                  (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p bwkey-p)))
+                  (f-tail (check-tail-mirror btail-p bwkey-p))
                   (r-adm (run-expect-pass "admission" (list bin "admission" llama-p)))
                   (r-hot (if is-linux (run-expect-pass "hot-alloc" (list bin "hot-alloc" llama-p)) (cons t "")))
                   (f-hot-skip (if is-linux 0 (tc/skip "hot-interval zero-alloc: GNU ld --wrap not available on this OS")))
@@ -1090,7 +1115,7 @@
                                                             (fx+ (if (car r-hot) 0 1)
                                                                  (fx+ (if (car r-ev) 0 1)
                                                                       (fx+ (if (car r-ea) 0 1) (fx+ (if (car r-eb) 0 1) (if (car r-ek) 0 1))))))))))))
-                  (tot-f (fx+ base-fails (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg))))))
+                  (tot-f (fx+ (fx+ base-fails f-tail) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg))))))
                   (tot-s (fx+ (tc/skips-of f-hot-skip) (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg))))))
              (if (fx= tot-f 0)
                (if (fx> tot-s 0)

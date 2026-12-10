@@ -251,8 +251,8 @@ static int check_u8_exact(const char *tag, const uint8_t *got, const uint8_t *wa
 /* Differential op cases: REFLECT_PAD, RELU, SIGMOID, MAGNITUDE, CONCAT, COPY. */
 static int run_diff_elem(FILE *fp, const char *op, mini_env *e) {
     if (strcmp(op, "REFLECT_PAD") == 0) {
-        uint32_t n = 0, pl = 0, pr = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %d", &n, &pl, &pr, &exp_rc) != 4) return 0;
+        uint32_t n = 0, pl = 0, pr = 0, zr = 0; int exp_rc = 0;
+        if (fscanf(fp, "%u %u %u %u %d", &n, &pl, &pr, &zr, &exp_rc) != 5) return 0;
         uint32_t out_n = n + pl + pr;
         mini_init(e);
         uint8_t *p_in = NULL, *p_out = NULL;
@@ -263,7 +263,7 @@ static int run_diff_elem(FILE *fp, const char *op, mini_env *e) {
         uint32_t vs[2] = {mini_add_bview(e, b0, 1u, 4u * n, 4u * n),
                           mini_add_bview(e, b1, 1u, 4u * out_n, 4u * out_n)};
         uint32_t ints[6] = {n, pl, pr, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_REFLECT_PAD, 0, 2, vs, ints, 0.0f, 0);
+        mini_set_op(e, AMPK_OP_REFLECT_PAD, zr ? AMPK_OPF_PAD_ZERO_R : 0u, 2, vs, ints, 0.0f, 0);
         int rc = ampk_exec_vad_step(&e->m);
         if (rc != exp_rc) { fprintf(stderr, "[FAIL] REFLECT_PAD rc=%d want=%d\n", rc, exp_rc); return 0; }
         return exp_rc != 0 || check_f32_bits("REFLECT_PAD", (const float *)(const void *)p_out, want, out_n);
@@ -395,8 +395,8 @@ static int run_diff_dsp(FILE *fp, const char *op, mini_env *e) {
         return ok;
     }
     if (strcmp(op, "CONV1D") == 0) {
-        uint32_t ci = 0, co = 0, kw = 0, st = 0, il = 0, ol = 0, has_b = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %u %u %u %u %d", &ci, &co, &kw, &st, &il, &ol, &has_b, &exp_rc) != 8) return 0;
+        uint32_t ci = 0, co = 0, kw = 0, st = 0, il = 0, ol = 0, has_b = 0, pad = 0; int exp_rc = 0;
+        if (fscanf(fp, "%u %u %u %u %u %u %u %u %d", &ci, &co, &kw, &st, &il, &ol, &has_b, &pad, &exp_rc) != 9) return 0;
         mini_init(e);
         uint8_t *p_in = NULL, *p_out = NULL;
         uint32_t b0 = mini_add_buf(e, 4u * il * ci, &p_in), b1 = mini_add_buf(e, 4u * ol * co, &p_out);
@@ -413,7 +413,8 @@ static int run_diff_dsp(FILE *fp, const char *op, mini_env *e) {
             vs[3] = mini_add_tview(e, tb, 1u, 4u * co);
         }
         uint32_t ints[6] = {ci, co, kw, st, il, ol};
-        mini_set_op(e, AMPK_OP_CONV1D, has_b ? AMPK_OPF_BIAS : 0u, has_b ? 4u : 3u, vs, ints, 0.0f, 0);
+        uint16_t cfl = (uint16_t)((has_b ? AMPK_OPF_BIAS : 0u) | (pad ? AMPK_OPF_CONV_PAD1 : 0u));
+        mini_set_op(e, AMPK_OP_CONV1D, cfl, has_b ? 4u : 3u, vs, ints, 0.0f, 0);
         int rc = ampk_exec_vad_step(&e->m);
         if (rc != exp_rc) { fprintf(stderr, "[FAIL] CONV1D rc=%d want=%d\n", rc, exp_rc); return 0; }
         return exp_rc != 0 || check_f32_bits("CONV1D", (const float *)(const void *)p_out, want, ol * co);
@@ -455,8 +456,8 @@ static int run_diff_dsp(FILE *fp, const char *op, mini_env *e) {
 /* Differential cases: FULL_ATTN, CROSS_KV_ATTN (F16 & Q8_0), LOGIT_RULES, GRAMMAR. */
 static int run_diff_attn_whisper(FILE *fp, const char *op, mini_env *e) {
     if (strcmp(op, "FULL_ATTN") == 0) {
-        uint32_t tsrc = 0, heads = 0, kvh = 0, hd = 0; unsigned int sc_u = 0;
-        if (fscanf(fp, "%u %u %u %u %x", &tsrc, &heads, &kvh, &hd, &sc_u) != 5) return 0;
+        uint32_t tsrc = 0, heads = 0, kvh = 0, hd = 0; unsigned int sc_u = 0; int exp_rc = 0;
+        if (fscanf(fp, "%u %u %u %u %x %d", &tsrc, &heads, &kvh, &hd, &sc_u, &exp_rc) != 6) return 0;
         mini_init(e);
         w_u32(e->meta + AMPK_M_T_SRC, tsrc); w_u32(e->meta + AMPK_M_HEADS, heads);
         w_u32(e->meta + AMPK_M_KV_HEADS, kvh); w_u32(e->meta + AMPK_M_HEAD_DIM, hd);
@@ -469,13 +470,15 @@ static int run_diff_attn_whisper(FILE *fp, const char *op, mini_env *e) {
         int ok = read_hex_f32s(fp, (float *)(void *)pq, tsrc * heads * hd) &&
                  read_hex_f32s(fp, (float *)(void *)pk, tsrc * kvh * hd) &&
                  read_hex_f32s(fp, (float *)(void *)pv, tsrc * kvh * hd) &&
-                 read_hex_f32s(fp, want, tsrc * heads * hd);
+                 (exp_rc != 0 || read_hex_f32s(fp, want, tsrc * heads * hd));
         uint32_t vs[4] = {mini_add_bview(e, bq, tsrc, qrb, qrb), mini_add_bview(e, bk, tsrc, kvrb, kvrb),
                           mini_add_bview(e, bv, tsrc, kvrb, kvrb), mini_add_bview(e, bo, tsrc, qrb, qrb)};
         uint32_t ints[6] = {0u, 1u, 0, 0, 0, 0};
         mini_set_op(e, AMPK_OP_ATTN, 0, 4, vs, ints, ampk_bits_f32(sc_u), 1);
-        ok = ok && ampk_exec_audio_encode(&e->m) == AMPK_OK &&
-             check_f32_bits("FULL_ATTN", (const float *)(const void *)po, want, tsrc * heads * hd);
+        int rc = ok ? ampk_exec_audio_encode(&e->m) : -1;
+        if (ok && rc != exp_rc) fprintf(stderr, "[FAIL] FULL_ATTN rc=%d want=%d\n", rc, exp_rc);
+        ok = ok && rc == exp_rc &&
+             (exp_rc != 0 || check_f32_bits("FULL_ATTN", (const float *)(const void *)po, want, tsrc * heads * hd));
         free(want);
         return ok;
     }
@@ -486,8 +489,8 @@ static int run_diff_attn_whisper(FILE *fp, const char *op, mini_env *e) {
         w_u32(e->meta + AMPK_M_T_SRC, tsrc); w_u32(e->meta + AMPK_M_HEADS, heads);
         w_u32(e->meta + AMPK_M_KV_HEADS, kvh); w_u32(e->meta + AMPK_M_HEAD_DIM, hd);
         w_u32(e->meta + AMPK_M_KV_FORMAT, kv_fmt);
+        /* lay.kv_row_bytes stays 0: CROSS_ATTN must address ENCODER_KV with its own row stride. */
         uint32_t row_b = (kv_fmt == AMPK_DT_F16) ? (2u * hd) : (34u * (hd / 32u));
-        e->m.lay.kv_row_bytes = row_b;
         uint32_t ekv_sz = 2u * kvh * tsrc * row_b;
         uint32_t qrb = 4u * heads * hd, kvrb = 4u * kvh * hd;
         uint8_t *pk = NULL, *pv = NULL, *pq = NULL, *po = NULL, *pekv = NULL;
@@ -649,6 +652,46 @@ static int check_whisper_prefill_vs_append(ampk_model *m, const int32_t *toks, i
            whisper_mask_hash(m) == hm1;
 }
 
+#ifdef AMPK_HAVE_INTERPOSE
+#define WHISPER_HOT_TAG "0"
+#else
+#define WHISPER_HOT_TAG "unchecked"
+#endif
+
+/* Run audio_encode + header prefill + 4 greedy decodes; with the allocation interposer linked, arm it around
+ * exactly that interval (after a positive malloc/free canary) and fail AMPK_ERR_MEMORY on any allocation,
+ * mapping or thread creation. */
+static int whisper_hot_interval(ampk_model *m, const float *pcm, uint32_t aw, const int32_t *hdr, int nh,
+                                const ampk_sampling *greedy, int32_t *dec) {
+    ampk_err e = {0, NULL};
+#ifdef AMPK_HAVE_INTERPOSE
+    ampk_interpose_arm(1);
+    void *(*volatile do_malloc)(size_t) = malloc;
+    void (*volatile do_free)(void *) = free;
+    void *canary = do_malloc(32u);
+    do_free(canary);
+    uint64_t ca = 0u, cm = 0u, ct = 0u;
+    uint64_t ctot = ampk_interpose_total(&ca, &cm, &ct);
+    ampk_interpose_arm(0);
+    if (ctot < 2u || ca < 2u) return AMPK_ERR_BACKEND;
+    ampk_interpose_arm(1);
+#endif
+    int rc = ampk_audio_encode(m, pcm, (int32_t)aw, &e);
+    if (rc == AMPK_OK) rc = ampk_prefill(m, hdr, nh, &e);
+    for (int i = 0; i < 4 && rc == AMPK_OK; i++) rc = ampk_decode(m, greedy, &dec[i], &e);
+#ifdef AMPK_HAVE_INTERPOSE
+    uint64_t a = 0u, mp = 0u, th = 0u;
+    uint64_t tot = ampk_interpose_total(&a, &mp, &th);
+    ampk_interpose_arm(0);
+    if (rc == AMPK_OK && tot != 0u) {
+        fprintf(stderr, "[FAIL] whisper hot interval allocated: alloc=%llu map=%llu thread=%llu\n",
+                (unsigned long long)a, (unsigned long long)mp, (unsigned long long)th);
+        rc = AMPK_ERR_MEMORY;
+    }
+#endif
+    return rc;
+}
+
 /* Subcommand 2: Whisper E2E parity (encode, P>1 prefill == append, startofprev, mid-header reset,
  * greedy decode, token_bytes ok, ampk_tokenize -> AMPK_ERR_UNSUPPORTED). */
 static int cmd_whisper_e2e(const char *path, uint32_t threads) {
@@ -666,17 +709,35 @@ static int cmd_whisper_e2e(const char *path, uint32_t threads) {
         ampk_close(m);
         return 1;
     }
+    /* ampk_vad_step / ampk_vad_reset on a Whisper package must fail AMPK_ERR_UNSUPPORTED. */
+    float vad_pcm[512] = {0.0f};
+    float vad_prob = 0.5f;
+    if (ampk_vad_step(m, vad_pcm, &vad_prob, &e) != AMPK_ERR_UNSUPPORTED || ampk_f32_bits(vad_prob) != ampk_f32_bits(0.5f) ||
+        ampk_vad_reset(m, &e) != AMPK_ERR_UNSUPPORTED) {
+        fprintf(stderr, "[FAIL] whisper ampk_vad_step/ampk_vad_reset did not return UNSUPPORTED\n");
+        ampk_close(m);
+        return 1;
+    }
     uint32_t aw = ampk_meta32(&m->pi, AMPK_M_AUDIO_WINDOW);
     float *pcm = (float *)malloc((size_t)aw * sizeof(float));
     if (!pcm) { ampk_close(m); return 1; }
     fill_det_pcm(pcm, aw, 0x13579BDFu);
-    if (ampk_audio_encode(m, pcm, (int32_t)aw, &e) != AMPK_OK) {
+    int32_t hdr[16];
+    int nh = build_whisper_hdr(m, 0, 0, hdr);
+    ampk_sampling greedy = {0.0, 0, 1.0, 0.0, 1.0, 0u};
+    int32_t dec[4] = {-1, -1, -1, -1};
+    /* Hot interval (Section 7.5): encode + header prefill + 4 greedy decodes allocate nothing. */
+    int hot_rc = whisper_hot_interval(m, pcm, aw, hdr, nh, &greedy, dec);
+    if (hot_rc != AMPK_OK) {
+        fprintf(stderr, "[FAIL] whisper hot interval rc=%d\n", hot_rc);
+        free(pcm); ampk_close(m);
+        return 1;
+    }
+    if (ampk_reset(m, 0, &e) != AMPK_OK || ampk_audio_encode(m, pcm, (int32_t)aw, &e) != AMPK_OK) {
         fprintf(stderr, "[FAIL] whisper audio_encode: %s\n", e.message ? e.message : "?");
         free(pcm); ampk_close(m);
         return 1;
     }
-    int32_t hdr[16];
-    int nh = build_whisper_hdr(m, 0, 0, hdr);
     if (ampk_prefill(m, hdr, nh, &e) != AMPK_OK) {
         fprintf(stderr, "[FAIL] whisper prefill hdr: %s\n", e.message ? e.message : "?");
         free(pcm); ampk_close(m);
@@ -689,10 +750,9 @@ static int cmd_whisper_e2e(const char *path, uint32_t threads) {
     uint64_t h_kv = ampk_test_model_kv_hash(m);
     uint64_t h_mk = whisper_mask_hash(m);
 
-    ampk_sampling greedy = {0.0, 0, 1.0, 0.0, 1.0, 0u};
-    int32_t dec[4] = {-1, -1, -1, -1};
+    int32_t dec_hot[4] = {dec[0], dec[1], dec[2], dec[3]};
     for (int i = 0; i < 4; i++) {
-        if (ampk_decode(m, &greedy, &dec[i], &e) != AMPK_OK) {
+        if (ampk_decode(m, &greedy, &dec[i], &e) != AMPK_OK || dec[i] != dec_hot[i]) {
             fprintf(stderr, "[FAIL] whisper decode[%d]: %s\n", i, e.message ? e.message : "?");
             free(pcm); ampk_close(m);
             return 1;
@@ -704,23 +764,30 @@ static int cmd_whisper_e2e(const char *path, uint32_t threads) {
             return 1;
         }
     }
-    /* Verify P>1 prefill == append on normal prompt + sampled tokens AND startofprev + mid-header reset. */
-    int32_t seq1[16], seq2[16];
+    /* Verify P>1 prefill == append on normal prompt + sampled tokens, startofprev + mid-header reset, and a
+     * sampled segment with forced timestamps (open pair, text, repeated close) so LOGIT_RULES' timestamp
+     * branches run under both batchings. */
+    int32_t seq1[16], seq2[16], seq3[16];
     memcpy(seq1, hdr, (size_t)nh * sizeof(int32_t));
     seq1[nh] = dec[0]; seq1[nh + 1] = dec[1];
     int n2 = build_whisper_hdr(m, 1, 1, seq2);
     seq2[n2++] = 5; seq2[n2++] = 6;
+    int32_t fts = (int32_t)m->wm.first_ts;
+    memcpy(seq3, hdr, (size_t)nh * sizeof(int32_t));
+    int n3 = nh;
+    seq3[n3++] = fts + 3; seq3[n3++] = 5; seq3[n3++] = fts + 7; seq3[n3++] = fts + 7;
     if (!check_whisper_prefill_vs_append(m, seq1, nh + 2, 1) ||
-        !check_whisper_prefill_vs_append(m, seq2, n2, 2)) {
+        !check_whisper_prefill_vs_append(m, seq2, n2, 2) ||
+        !check_whisper_prefill_vs_append(m, seq3, n3, nh + 1)) {
         fprintf(stderr, "[FAIL] whisper prefill != append or mid-header reset mismatch\n");
         free(pcm); ampk_close(m);
         return 1;
     }
     free(pcm);
     ampk_close(m);
-    printf("[PASS] whisper-e2e sig=%016llx:%016llx:%016llx:%d,%d,%d,%d fnv=%016llx\n",
+    printf("[PASS] whisper-e2e sig=%016llx:%016llx:%016llx:%d,%d,%d,%d fnv=%016llx hot_allocs=%s\n",
            (unsigned long long)h_lg, (unsigned long long)h_kv, (unsigned long long)h_mk,
-           dec[0], dec[1], dec[2], dec[3], (unsigned long long)h_fnv);
+           dec[0], dec[1], dec[2], dec[3], (unsigned long long)h_fnv, WHISPER_HOT_TAG);
     return 0;
 }
 

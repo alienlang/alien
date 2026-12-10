@@ -84,10 +84,13 @@ static int exec_concat(const ampk_model *m, const uint32_t *v, uint32_t bytes_a,
     return AMPK_OK;
 }
 
-/* Op 16: REFLECT_PAD (mirror in[pad_l - i] on left and in[n - 2 - i] on right, finite check). */
+/* Op 16: REFLECT_PAD (mirror in[pad_l - i] on left and in[n - 2 - i] on right, or zeros on the right
+ * with AMPK_OPF_PAD_ZERO_R as whisper.cpp's log_mel_spectrogram pads; finite check). */
 AMPK_SP_COLD
-static int exec_reflect_pad(const ampk_model *m, const uint32_t *v, uint32_t n, uint32_t pad_l, uint32_t pad_r) {
+static int exec_reflect_pad(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n, uint32_t pad_l,
+                            uint32_t pad_r) {
     uint32_t rows = view_rows_static(m, v[0]);
+    int zero_r = (fl & AMPK_OPF_PAD_ZERO_R) != 0u;
     for (uint32_t r = 0u; r < rows; r++) {
         const float *in = (const float *)(const void *)ampk_view_buf_row(m, v[0], r);
         float *out = (float *)(void *)ampk_view_buf_row(m, v[1], r);
@@ -96,7 +99,7 @@ static int exec_reflect_pad(const ampk_model *m, const uint32_t *v, uint32_t n, 
         }
         for (uint32_t i = 0u; i < pad_l; i++) out[i] = in[pad_l - i];
         AMPK_MEMCPY(out + pad_l, in, (size_t)n * sizeof(float));
-        for (uint32_t i = 0u; i < pad_r; i++) out[pad_l + n + i] = in[n - 2u - i];
+        for (uint32_t i = 0u; i < pad_r; i++) out[pad_l + n + i] = zero_r ? 0.0f : in[n - 2u - i];
     }
     return AMPK_OK;
 }
@@ -397,22 +400,26 @@ typedef struct {
     uint32_t c_out;
     uint32_t k_w;
     uint32_t stride;
+    uint32_t in_len;
+    uint32_t pad;
 } conv1d_ctx;
 
 /* CONV1D worker across output frames [begin, end): gathers patch into Region-4 per-thread scratch
- * and evaluates exact 8-partial dot over e = k * c_in + c via tier->dot_f32. */
+ * (taps outside [0, in_len) read zero when padded) and evaluates exact 8-partial dot over
+ * e = k * c_in + c via tier->dot_f32. exec_conv1d has already checked every input row finite. */
 static int conv1d_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const conv1d_ctx *c = (const conv1d_ctx *)p;
     float *patch = (float *)(void *)(c->m->r4_scratch + (uint64_t)tid * c->m->lay.per_thread_scratch);
     uint32_t kdim = c->k_w * c->c_in;
     for (uint32_t t = begin; t < end; t++) {
         for (uint32_t k = 0u; k < c->k_w; k++) {
-            const float *xr = (const float *)(const void *)ampk_view_buf_row(c->m, c->v_in, t * c->stride + k);
-            for (uint32_t ch = 0u; ch < c->c_in; ch++) {
-                float xv = xr[ch];
-                if (!ampk_is_finite(xv)) return AMPK_ERR_NONFINITE;
-                patch[k * c->c_in + ch] = xv;
+            uint32_t r = t * c->stride + k;
+            float *dst = patch + (uint64_t)k * c->c_in;
+            if (r < c->pad || r - c->pad >= c->in_len) {
+                for (uint32_t ch = 0u; ch < c->c_in; ch++) dst[ch] = 0.0f;
+                continue;
             }
+            AMPK_MEMCPY(dst, ampk_view_buf_row(c->m, c->v_in, r - c->pad), (size_t)c->c_in * sizeof(float));
         }
         float *out = (float *)(void *)ampk_view_buf_row(c->m, c->v_out, t);
         for (uint32_t o = 0u; o < c->c_out; o++) {
@@ -425,10 +432,18 @@ static int conv1d_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     return AMPK_OK;
 }
 
-/* Op 25: CONV1D (weight layout [d0 = c_in * k_w, d1 = c_out], optional bias, parallel over out_len). */
+/* Op 25: CONV1D (weight layout [d0 = c_in * k_w, d1 = c_out], optional bias, optional one-frame zero
+ * padding per side, parallel over out_len). Every one of the in_len input rows is checked finite first,
+ * exactly as ref-conv1d checks its whole input. */
 AMPK_SP_COLD
 static int exec_conv1d(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t c_in,
-                       uint32_t c_out, uint32_t k_w, uint32_t stride, uint32_t out_len) {
+                       uint32_t c_out, uint32_t k_w, uint32_t stride, uint32_t in_len, uint32_t out_len) {
+    for (uint32_t r = 0u; r < in_len; r++) {
+        const float *xr = (const float *)(const void *)ampk_view_buf_row(m, v[0], r);
+        for (uint32_t ch = 0u; ch < c_in; ch++) {
+            if (!ampk_is_finite(xr[ch])) return AMPK_ERR_NONFINITE;
+        }
+    }
     ampk_ten_ref wt;
     ampk_view_ten(m, v[1], &wt);
     const float *bias = NULL;
@@ -440,7 +455,8 @@ static int exec_conv1d(const ampk_model *m, uint32_t fl, const uint32_t *v, uint
             if (!ampk_is_finite(bias[o])) return AMPK_ERR_NONFINITE;
         }
     }
-    conv1d_ctx c = {m, (const float *)(const void *)wt.q, bias, v[0], v[2], c_in, c_out, k_w, stride};
+    uint32_t pad = (fl & AMPK_OPF_CONV_PAD1) != 0u ? 1u : 0u;
+    conv1d_ctx c = {m, (const float *)(const void *)wt.q, bias, v[0], v[2], c_in, c_out, k_w, stride, in_len, pad};
     return ampk_run_par(m, out_len, conv1d_worker, &c);
 }
 
@@ -632,7 +648,7 @@ int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer,
     uint32_t t_src = ampk_meta32(&m->pi, AMPK_M_T_SRC);
     uint64_t row_b = 0u, head_s = 0u, side_s = 0u, layer_s = 0u;
     enc_kv_strides(m, &row_b, &head_s, &side_s, &layer_s);
-    return ampk_op_kv_attn(m, v, enc_kv, layer_s, side_s, head_s, layer, scale, 0u, n, 0, t_src);
+    return ampk_op_kv_attn(m, v, enc_kv, layer_s, side_s, head_s, row_b, layer, scale, 0u, n, 0, t_src);
 }
 
 /* Execute the AUDIO_ENCODE program (Whisper front end + encoder + CROSS_KV). */
@@ -652,6 +668,7 @@ int ampk_exec_audio_encode(ampk_model *m) {
         uint32_t i1 = ampk_le32(o + AMPK_O_INTS + 4u);
         uint32_t i2 = ampk_le32(o + AMPK_O_INTS + 8u);
         uint32_t i3 = ampk_le32(o + AMPK_O_INTS + 12u);
+        uint32_t i4 = ampk_le32(o + AMPK_O_INTS + 16u);
         uint32_t i5 = ampk_le32(o + AMPK_O_INTS + 20u);
         float f0 = ampk_bits_f32(ampk_le32(o + AMPK_O_F32));
         int rc = AMPK_OK;
@@ -662,10 +679,10 @@ int ampk_exec_audio_encode(ampk_model *m) {
             case AMPK_OP_ADD:
             case AMPK_OP_GELU:
             case AMPK_OP_POS_EMBED: rc = ampk_op_elem(m, op, fl, v, i0, i1, 0u, view_rows_static(m, v[0])); break;
-            case AMPK_OP_REFLECT_PAD: rc = exec_reflect_pad(m, v, i0, i1, i2); break;
+            case AMPK_OP_REFLECT_PAD: rc = exec_reflect_pad(m, fl, v, i0, i1, i2); break;
             case AMPK_OP_STFT_POWER: rc = exec_stft_power(m, n_ops, v, i0); break;
             case AMPK_OP_MEL_LOG: rc = exec_mel_log(m, v, i0); break;
-            case AMPK_OP_CONV1D: rc = exec_conv1d(m, fl, v, i0, i1, i2, i3, i5); break;
+            case AMPK_OP_CONV1D: rc = exec_conv1d(m, fl, v, i0, i1, i2, i3, i4, i5); break;
             case AMPK_OP_ATTN: rc = (i1 == 1u) ? exec_full_attn(m, v, f0) : AMPK_ERR_UNSUPPORTED; break;
             case AMPK_OP_CROSS_KV: rc = exec_cross_kv(m, v, i0); break;
             default: rc = AMPK_ERR_UNSUPPORTED; break;
@@ -691,6 +708,7 @@ int ampk_exec_vad_step(ampk_model *m) {
         uint32_t i1 = ampk_le32(o + AMPK_O_INTS + 4u);
         uint32_t i2 = ampk_le32(o + AMPK_O_INTS + 8u);
         uint32_t i3 = ampk_le32(o + AMPK_O_INTS + 12u);
+        uint32_t i4 = ampk_le32(o + AMPK_O_INTS + 16u);
         uint32_t i5 = ampk_le32(o + AMPK_O_INTS + 20u);
         int rc = AMPK_OK;
         switch (op) {
@@ -698,8 +716,8 @@ int ampk_exec_vad_step(ampk_model *m) {
             case AMPK_OP_SIGMOID: rc = exec_sigmoid(m, v, i0); break;
             case AMPK_OP_COPY: rc = exec_copy(m, v, i0); break;
             case AMPK_OP_CONCAT: rc = exec_concat(m, v, i0, i1); break;
-            case AMPK_OP_REFLECT_PAD: rc = exec_reflect_pad(m, v, i0, i1, i2); break;
-            case AMPK_OP_CONV1D: rc = exec_conv1d(m, fl, v, i0, i1, i2, i3, i5); break;
+            case AMPK_OP_REFLECT_PAD: rc = exec_reflect_pad(m, fl, v, i0, i1, i2); break;
+            case AMPK_OP_CONV1D: rc = exec_conv1d(m, fl, v, i0, i1, i2, i3, i4, i5); break;
             case AMPK_OP_MAGNITUDE: rc = exec_magnitude(m, v, i0); break;
             case AMPK_OP_LSTM: rc = exec_lstm(m, fl, v, i0, i1); break;
             default: rc = AMPK_ERR_UNSUPPORTED; break;

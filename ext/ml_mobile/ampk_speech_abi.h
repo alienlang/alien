@@ -29,11 +29,9 @@ enum {
     AMPK_META_K_WHISPER_PARAMS = 16u       /* [3]: [suppress_blank_01, suppress_nst_01, max_initial_ts_ticks] */
 };
 
-/* Default Whisper greedy logit-rule parameters (Section 9.2):
- * suppress_blank = 1, suppress_nst = 0, max_initial_ts = 1.0s = 50 * 0.02s ticks. */
-#define AMPK_WHISPER_DEF_SUPPRESS_BLANK 1u
-#define AMPK_WHISPER_DEF_SUPPRESS_NST 0u
-#define AMPK_WHISPER_DEF_MAX_INIT_TS_TICKS 50u
+/* Whisper greedy logit-rule parameters (META key 16, Section 9.2): the packer records whisper.cpp's defaults
+ * suppress_blank = 1, suppress_nst = 0 (non-speech suppression is unsupported in v1 and rejected at open) and
+ * max_initial_ts = 1.0 s = 50 ticks of 0.02 s (0 turns the first-timestamp cap off, as in whisper.cpp). */
 
 /* Whisper encoder state machine (Section 7.2). */
 enum {
@@ -106,8 +104,14 @@ typedef struct {
 
 /* CONV1D weight tensor layout [d0 = c_in * k_w, d1 = c_out]:
  * For output frame t in [0, out_len), output channel o in [0, c_out):
- *   y[t, o] = sum_{k=0..k_w-1} sum_{c=0..c_in-1} w[o, k * c_in + c] * x[t * stride + k, c] (+ bias[o])
- * Accumulated in 8-partial order (Section 5.5) over index e = k * c_in + c in [0, k_w * c_in). */
+ *   y[t, o] = sum_{k=0..k_w-1} sum_{c=0..c_in-1} w[o, k * c_in + c] * x[t * stride + k - pad, c] (+ bias[o])
+ * where pad = 1 with AMPK_OPF_CONV_PAD1 (rows outside [0, in_len) read as zero) and 0 otherwise, so
+ * out_len = (in_len + 2 * pad - k_w) / stride + 1. Every input row is checked finite before the op runs.
+ * Accumulated in 8-partial order (Section 5.5) over index e = k * c_in + c in [0, k_w * c_in).
+ *
+ * Whisper front end (whisper.cpp log_mel_spectrogram): REFLECT_PAD(audio_window, 200, pad_r) with
+ * AMPK_OPF_PAD_ZERO_R (reflect 200 samples on the left, zeros on the right), STFT_POWER and MEL_LOG over exactly
+ * 2 * T_src frames, then CONV1D(k 3, stride 1, PAD1) -> 2 * T_src and CONV1D(k 3, stride 2, PAD1) -> T_src. */
 
 /* LSTM weight tensor layout [d0 = in_dim + hid, d1 = 4 * hid] (and optional bias [4 * hid, 1] when AMPK_OPF_BIAS):
  * Gate order: rows [0..hid-1] = i (input), [hid..2*hid-1] = f (forget), [2*hid..3*hid-1] = g (cell),
