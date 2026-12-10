@@ -4207,7 +4207,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Map a trap kind to its runtime error routine.
 [[nodiscard]] AlVal xa_be_wasm_trap_fn(auto kind) {
-  return xa_be_a64_trap_label(kind);
+  if (al_equal(kind, "user_str")) {
+    return "rt_wasm_error_str";
+  } else {
+    return xa_be_a64_trap_label(kind);
+  }
 }
 
 /// Lower a block's terminator at the outer level of its structured body.

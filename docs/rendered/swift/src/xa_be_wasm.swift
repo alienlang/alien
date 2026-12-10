@@ -4562,7 +4562,7 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
     let hasFfi = (exps != nil || exts != nil)
     let lmod1 = (shakeP != nil ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod)
     let lmod2a = xaBeWasmSpecPrintMod(lmod1, dataMap)
-    let lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod)
+    let lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod, td)
     let bcloTbl = xaAirRtBcloTable()
     let bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod)
     let bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)

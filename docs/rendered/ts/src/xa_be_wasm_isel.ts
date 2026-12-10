@@ -3146,7 +3146,11 @@ export function xaBeWasmEmitTailcallClo(tm: unknown, fx: unknown, mc: unknown, a
 
 /** Map a trap kind to its runtime error routine. */
 export function xaBeWasmTrapFn(kind: unknown): unknown {
-  return xaBeA64TrapLabel(kind);
+  if (al_equal(kind, "user_str")) {
+    return "rt_wasm_error_str";
+  } else {
+    return xaBeA64TrapLabel(kind);
+  }
 }
 
 /** Lower a block's terminator at the outer level of its structured body. */
