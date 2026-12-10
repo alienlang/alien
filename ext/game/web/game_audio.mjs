@@ -43,15 +43,23 @@ export class AlienAudioRtEngine {
     }
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
-    if (typeof ex.init !== 'function' || typeof ex.process !== 'function' || typeof ex.param_set !== 'function') {
+    if (typeof ex.init !== 'function' || typeof ex.process !== 'function' || typeof ex.param_set !== 'function' ||
+        typeof ex.max_frames !== 'function' || typeof ex.channels_out !== 'function' ||
+        typeof ex.abi_version !== 'function' || typeof ex.io_out_offset !== 'function' ||
+        !(ex.memory instanceof WebAssembly.Memory)) {
       throw new Error('Invalid audio_rt synth64 Wasm exports');
+    }
+    const maxFrames = Number(ex.max_frames());
+    const channelsOut = Number(ex.channels_out());
+    if (!Number.isInteger(maxFrames) || maxFrames < 1 || !Number.isInteger(channelsOut) || channelsOut < 2) {
+      throw new Error('Invalid audio_rt synth64 Wasm geometry');
     }
     this.dspEx = ex;
     this.dspEx.init(this.sampleRate);
     this.bufferCache.clear();
     return {
-      maxFrames: ex.max_frames(),
-      channelsOut: ex.channels_out(),
+      maxFrames,
+      channelsOut,
       abiVersion: ex.abi_version(),
     };
   }
@@ -86,10 +94,12 @@ export class AlienAudioRtEngine {
 
   // Synthesize stereo PCM directly through the real audio_rt synth64_unfused Wasm DSP kernel.
   renderCuePcm(cueId, pitchScale = 1.0) {
-    if (!this.dspEx) return null;
+    if (!this.dspEx || !(this.dspEx.memory instanceof WebAssembly.Memory)) return null;
     const spec = CUE_SPECS[cueId] || { freq: 330.0, dur: 0.14, svfG: 0.45, svfK: 0.6, rel: 0.05, gain: 0.45 };
-    const sr = this.sampleRate;
-    const block = Math.min(128, this.dspEx.max_frames() || 128);
+    const sr = Number.isFinite(this.sampleRate) && this.sampleRate >= 8000 ? Math.round(this.sampleRate) : 48000;
+    const rawMax = Number(this.dspEx.max_frames());
+    if (!Number.isFinite(rawMax) || rawMax < 1) return null;
+    const block = Math.min(128, Math.floor(rawMax));
     const totalFrames = Math.max(block, Math.ceil((spec.dur * sr) / block) * block);
     const left = new Float32Array(totalFrames);
     const right = new Float32Array(totalFrames);
@@ -109,8 +119,12 @@ export class AlienAudioRtEngine {
     this.dspEx.param_set(1, Math.min(0.45, (freq * 1.498) / sr));
     this.dspEx.param_set(65, 0.55);
 
-    const out0 = this.dspEx.io_out_offset(0);
-    const out1 = this.dspEx.io_out_offset(1);
+    const out0 = Number(this.dspEx.io_out_offset(0));
+    const out1 = Number(this.dspEx.io_out_offset(1));
+    const blockBytes = block * 4;
+    if (!Number.isInteger(out0) || !Number.isInteger(out1) || out0 < 0 || out1 < 0 || (out0 & 3) !== 0 || (out1 & 3) !== 0) {
+      return null;
+    }
     const relStart = Math.floor(totalFrames * 0.45);
     for (let off = 0; off < totalFrames; off += block) {
       if (off >= relStart) {
@@ -119,6 +133,7 @@ export class AlienAudioRtEngine {
       }
       this.dspEx.process(block);
       const mem = this.dspEx.memory.buffer;
+      if (out0 + blockBytes > mem.byteLength || out1 + blockBytes > mem.byteLength) return null;
       const bL = new Float32Array(mem, out0, block);
       const bR = new Float32Array(mem, out1, block);
       const g = spec.gain;
@@ -174,10 +189,10 @@ export class AlienAudioRtEngine {
     if (frame.commitSeq === this.lastDispatchedCommitSeq) return 0;
     this.lastDispatchedCommitSeq = frame.commitSeq;
     let played = 0;
-    if (frame.dv && frame.totalBytes >= 40) {
+    if (frame.dv && Number.isFinite(frame.totalBytes) && frame.totalBytes >= 40) {
       const dv = frame.dv;
       let off = 40;
-      const end = frame.totalBytes;
+      const end = Math.min(Math.floor(frame.totalBytes), dv.byteLength);
       while (off + 8 <= end) {
         const hdr = dv.getUint32(off, true);
         const op = hdr & 255;
@@ -189,22 +204,23 @@ export class AlienAudioRtEngine {
         else if (op === 5) recBytes = 32;
         else if (op === 6) {
           const tlen = (hdr >>> 16) & 65535;
+          if (tlen > 128) break;
           recBytes = 24 + ((tlen + 3) & ~3);
         } else if (op === 7) recBytes = 20;
         else if (op === 8) recBytes = 28;
         else if (op === 9) recBytes = 36;
         else if (op === 10) {
           recBytes = 20;
-          if (off + 20 <= end) {
-            const cueId = (hdr >>> 8) & 255;
-            const pitch = dv.getFloat32(off + 4, true);
-            const gain = dv.getFloat32(off + 8, true);
-            this.dispatchedCount++;
-            if (this.playCue(cueId, gain, pitch)) played++;
-          }
+          if (off + 20 > end) break;
+          const cueId = (hdr >>> 8) & 255;
+          const pitch = dv.getFloat32(off + 4, true);
+          const gain = dv.getFloat32(off + 8, true);
+          this.dispatchedCount++;
+          if (this.playCue(cueId, gain, pitch)) played++;
         } else if (op === 11) recBytes = 12;
-        else if (op === 12) recBytes = 16;
+        else if (op === 12) recBytes = 20;
         else break;
+        if (off + recBytes > end) break;
         off += recBytes;
       }
     }
