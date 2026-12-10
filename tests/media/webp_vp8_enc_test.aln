@@ -1,0 +1,605 @@
+;;; Comprehensive Wave 11 Part B VP8 lossy WebP encoder test suite (pure --caps none --strict-types).
+
+(import result :as res)
+(import image :as img)
+(import webp :as webp)
+(import webp_vp8_tables :as tbl)
+(import webp_vp8_bool :as bd)
+(import webp_vp8_pred :as pred)
+(import webp_vp8_decode :as vd)
+(import webp_vp8_enc_geom :as eg)
+(import webp_vp8_enc_bool :as be)
+(import webp_vp8_enc :as enc)
+
+;; Returns 0 on pass or 1 on failure (pure assertion helper).
+(def- chk ((ok bool)) -> i64
+  (if ok 0 1))
+
+;; ---------------------------------------------------------------------------
+;; 1. Geometry & Lean P16 scalar predicate tests
+;; ---------------------------------------------------------------------------
+
+;; Checks strict monotonicity of vp8-enc-quality-to-qindex across q = 0..100.
+(def- check-q-mono ((q i64)) -> i64
+  (if (fx>= q 100)
+    0
+    (let ((q0 (eg/vp8-enc-quality-to-qindex q))
+          (q1 (eg/vp8-enc-quality-to-qindex (fx+ q 1))))
+      (fx+ (chk (and (fx>= q0 0) (fx<= q0 127) (fx>= q1 0) (fx<= q1 127) (fx>= q0 q1)))
+           (check-q-mono (fx+ q 1))))))
+
+;; Checks bool-step-range invariant 1 <= r1 <= rng - 1 across representative (rng, prob, bit).
+(def- check-bool-step-grid ((rng i64)) -> i64
+  (if (fx> rng 255)
+    0
+    (let* ((f0 (chk (let ((r (eg/vp8-enc-bool-step-range rng 0 0))) (and (fx>= r 1) (fx< r rng)))))
+           (f1 (chk (let ((r (eg/vp8-enc-bool-step-range rng 0 1))) (and (fx>= r 1) (fx< r rng)))))
+           (f2 (chk (let ((r (eg/vp8-enc-bool-step-range rng 128 0))) (and (fx>= r 1) (fx< r rng)))))
+           (f3 (chk (let ((r (eg/vp8-enc-bool-step-range rng 128 1))) (and (fx>= r 1) (fx< r rng)))))
+           (f4 (chk (let ((r (eg/vp8-enc-bool-step-range rng 255 0))) (and (fx>= r 1) (fx< r rng)))))
+           (f5 (chk (let ((r (eg/vp8-enc-bool-step-range rng 255 1))) (and (fx>= r 1) (fx< r rng))))))
+      (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (check-bool-step-grid (fx+ rng 17)))))))
+
+;; Verifies P16 scalar predicates in lib/webp_vp8_enc_geom.aln.
+(def- test-geom () -> i64
+  (let* ((f-dim (fx+ (chk (eg/vp8-enc-dims-ok 1 1))
+                     (fx+ (chk (eg/vp8-enc-dims-ok 16383 16383))
+                          (fx+ (chk (not (eg/vp8-enc-dims-ok 0 10)))
+                               (fx+ (chk (not (eg/vp8-enc-dims-ok 10 0)))
+                                    (fx+ (chk (not (eg/vp8-enc-dims-ok 16384 10)))
+                                         (chk (not (eg/vp8-enc-dims-ok 10 16384)))))))))
+         (f-q (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 100) 0))
+                   (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 75) 32))
+                        (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 50) 64))
+                             (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 0) 127))
+                                  (check-q-mono 0))))))
+         (f-bs (check-bool-step-grid 128))
+         (f-pad (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 0) 0))
+                     (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 10) 10))
+                          (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 11) 12))
+                               (chk (fx= (eg/vp8-enc-riff-padded-len -1) -1))))))
+         (f-cap (fx+ (chk (eg/vp8-enc-final-caps-ok 16 16 524287 0 67108864))
+                     (fx+ (chk (not (eg/vp8-enc-final-caps-ok 16 16 524288 0 67108864)))
+                          (fx+ (chk (eg/vp8-enc-final-caps-ok 16 16 400 594 1024))
+                               (fx+ (chk (not (eg/vp8-enc-final-caps-ok 16 16 400 595 1024)))
+                                    (chk (not (eg/vp8-enc-final-caps-ok 16 16 10 10 1023))))))))
+         (pk (eg/vp8-enc-working-peak 1920 67108864))
+         (f-wk (fx+ (chk (eg/vp8-enc-working-bytes-ok 1920 1080 67108864 pk))
+                    (fx+ (chk (not (eg/vp8-enc-working-bytes-ok 1920 1080 67108864 (fx- pk 1))))
+                         (fx+ (chk (eg/vp8-enc-working-bytes-ok 16383 16383 67108864 268435456))
+                              (fx+ (chk (fx= (eg/vp8-enc-working-peak 96 16384) 85248))
+                                   (chk (fx= (eg/vp8-enc-working-peak 96 1048576) 3689728))))))))
+    (fx+ (fx+ f-dim f-q) (fx+ (fx+ f-bs f-pad) (fx+ f-cap f-wk)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Independent FTransform_C coefficient goldens
+;; ---------------------------------------------------------------------------
+
+;; Compares two 16-entry i64-vecs element-by-element.
+(def- eq-i64-16 ((a i64-vec) (b i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 16) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (eq-i64-16 a b (fx+ i 1)))))
+
+;; Checks that all 16 reconstructed pixels in pl0 match 128 + ramp-in[i] within +/- 1.
+(def- check-ramp-recon ((pl0 u8-vec) (ramp-in i64-vec) (i i64)) -> i64
+  (if (fx>= i 16)
+    0
+    (let* ((want (fx+ 128 (i64-vec-ref ramp-in i)))
+           (got (u8-vec-ref pl0 i))
+           (diff (fx- got want))
+           (ad (if (fx< diff 0) (fx- 0 diff) diff)))
+      (if (fx> ad 1) 1 (check-ramp-recon pl0 ramp-in (fx+ i 1))))))
+
+;; Independent reference FTransform_C on 16 residuals for cross-checking vp8-enc-ftransform-4x4.
+(def- test-ftransform-goldens () -> i64
+  (let* ((c10 (enc/vp8-enc-ftransform-4x4 (i64-vec-make 16 10)))
+         ;; Constant 10: row t1=(1812)>>9=3 -> col1 o0=(12+7)>>4=1; DC o0=(1280+7)>>4=80.
+         (e10 (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 80) 1 1))
+         (f1 (chk (eq-i64-16 c10 e10 0)))
+         (cm17 (enc/vp8-enc-ftransform-4x4 (i64-vec-make 16 -17)))
+         (em17 (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 -136) 1 1))
+         (f2 (chk (eq-i64-16 cm17 em17 0)))
+         ;; Impulse at (0,0) = 100 (exact libwebp FTransform_C with row biases 1812>>9=3 and 937>>9=1).
+         (imp-in (i64-vec-set (i64-vec-make 16 0) 0 100))
+         (imp-got (enc/vp8-enc-ftransform-4x4 imp-in))
+         (imp-exp (i64-vec-from-list (list 50 66 50 27 66 86 66 36 50 65 50 27 27 36 27 15)))
+         (f3 (chk (eq-i64-16 imp-got imp-exp 0)))
+         ;; Non-symmetric ramp d[i] = (i - 7) * 15, verify round-trip IDCT accuracy <= 1.
+         (ramp-in (i64-vec-from-list (list -105 -90 -75 -60 -45 -30 -15 0 15 30 45 60 75 90 105 120)))
+         (ramp-c (enc/vp8-enc-ftransform-4x4 ramp-in))
+         (pl0 (pred/vp8-idct-add-off! ramp-c 0 (u8-vec-make 16 128) 0 4))
+         (f4 (check-ramp-recon pl0 ramp-in 0)))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Independent RFC 6386 Section 7.3 Bool Encoder vectors
+;; ---------------------------------------------------------------------------
+
+;; Encodes n copies of (prob, bit) into w.
+(def- enc-rep! ((w !u8-vec) (prob i64) (bit i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    w
+    (enc-rep! (be/vp8-bool-enc-bit! w prob bit) prob bit (fx- n 1))))
+
+;; Encodes 500 deterministic pseudo-random (prob, bit) pairs into w, saving them into p-out/b-out.
+(def- enc-prng! ((w !u8-vec) (probs !i64-vec) (bits !i64-vec) (seed i64) (i i64) (n i64))
+                -> (tuple str i64-vec i64-vec)
+  (if (fx>= i n)
+    (vec (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! w)) probs bits)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (p (cond
+                ((fx= (fxand i 15) 0) 1)
+                ((fx= (fxand i 15) 1) 255)
+                ((fx= (fxand i 15) 2) 128)
+                (t (fx+ 1 (fxand (fxshr s1 16) 254)))))
+           (b (fxand (fxshr s2 20) 1))
+           ((w1 !u8-vec) (be/vp8-bool-enc-bit! w p b))
+           ((p1 !i64-vec) (i64-vec-set probs i p))
+           ((b1 !i64-vec) (i64-vec-set bits i b)))
+      (enc-prng! w1 p1 b1 s2 (fx+ i 1) n))))
+
+;; Decodes n bits from s using webp_vp8_bool and verifies exact match with expected probs/bits.
+(def- dec-verify-bits ((bd0 bd/BoolDec) (norm u8-vec) (probs i64-vec) (bits i64-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((r (bd/bool-get-bit bd0 (i64-vec-ref probs i) norm))
+           (got (car r)))
+      (if (fx= got (i64-vec-ref bits i))
+        (dec-verify-bits (cdr r) norm probs bits (fx+ i 1) n)
+        1))))
+
+;; Encodes n copies of [(1, 1), (128, 0)] into w to build a multi-byte 0xFF carry chain.
+(def- enc-carry-pairs! ((w !u8-vec) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    w
+    (enc-carry-pairs! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w 1 1) 128 0) (fx- n 1))))
+
+;; Populates expected (prob, bit) arrays for the 109-bit Sol multi-byte carry vector.
+(def- fill-carry-exp! ((ps !i64-vec) (bs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
+  (if (fx>= i 53)
+    (cons (i64-vec-set ps 108 128) (i64-vec-set bs 108 1))
+    (let ((k (fx+ 2 (fxshl i 1))))
+      (fill-carry-exp! (i64-vec-set (i64-vec-set ps k 1) (fx+ k 1) 128)
+                       (i64-vec-set (i64-vec-set bs k 1) (fx+ k 1) 0)
+                       (fx+ i 1)))))
+
+;; Checks that binary string s matches expected byte list byte-for-byte.
+(def- str-eq-bytes ((s str) (exp (list i64)) (i i64)) -> bool
+  (cond
+    ((null exp) (fx= i (len s)))
+    ((fx>= i (len s)) nil)
+    ((not (fx= (byte s i) (car exp))) nil)
+    (t (str-eq-bytes s (cdr exp) (fx+ i 1)))))
+
+;; Emits fast (prob=1, bit=0) symbols (7 shifts/call) until writer reaches target-len bytes or sets err.
+(def- emit-to-len! ((w !u8-vec) (target-len i64)) -> !u8-vec
+  (if (or (fx>= (be/vp8-bool-enc-len w) target-len) (not (fx= (be/vp8-bool-enc-err w) 0)))
+    w
+    (emit-to-len! (be/vp8-bool-enc-bit! w 1 0) target-len)))
+
+;; Verifies 24x(1,128), both carry paths (bit-31 + bottom>=2^32) with exact flush bytes, and 500-bit PRNG.
+(def- test-bool-vectors () -> i64
+  (let* ((norm (tbl/vp8-norm-shift))
+         ;; Vector 1: 24x (bit=1, prob=128) -> emits 0xFE (254), bottom = 0x00FFFF02 (16776962), range=254, bc=8.
+         ((w24 !u8-vec) (enc-rep! (be/vp8-bool-enc-init 32 1024 1024) 128 1 24))
+         (f-24 (fx+ (chk (fx= (be/vp8-bool-enc-len w24) 1))
+                    (fx+ (chk (fx= (be/vp8-bool-enc-range w24) 254))
+                         (fx+ (chk (fx= (be/vp8-bool-enc-bottom w24) 16776962))
+                              (fx+ (chk (fx= (be/vp8-bool-enc-bit-count w24) 8))
+                                   (let ((s24 (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! w24))))
+                                     (fx+ (chk (fx= (byte s24 0) 254))
+                                          (match (bd/bool-init s24 0 (len s24))
+                                            ((res/Err _) 1)
+                                            ((res/Ok dec0)
+                                             (dec-verify-bits dec0 norm (i64-vec-make 24 128)
+                                                              (i64-vec-make 24 1) 0 24))))))))))
+         ;; Vector 2: Real multi-byte 0xFF carry chain (pre-shift bit-31 path in renorm!):
+         ;; (127,1), (128,0), 53x[(1,1),(128,0)], (128,1): 7f bf ff ff -> 7f c0 00 00 00,
+         ;; 32-step flush -> exact 7f c0 00 00 00 00 00 fa 00.
+         ((wc0 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
+         ((wc1 !u8-vec) (enc-carry-pairs! wc0 53))
+         (f-pre (chk (and (fx= (be/vp8-bool-enc-len wc1) 4)
+                          (fx= (u8-vec-ref wc1 32) 127) (fx= (u8-vec-ref wc1 33) 191)
+                          (fx= (u8-vec-ref wc1 34) 255) (fx= (u8-vec-ref wc1 35) 255)
+                          (fx= (be/vp8-bool-enc-bottom wc1) 2147483646))))
+         ((wc2 !u8-vec) (be/vp8-bool-enc-bit! wc1 128 1))
+         (f-post (chk (and (fx= (be/vp8-bool-enc-len wc2) 5)
+                           (fx= (u8-vec-ref wc2 32) 127) (fx= (u8-vec-ref wc2 33) 192)
+                           (fx= (u8-vec-ref wc2 34) 0) (fx= (u8-vec-ref wc2 35) 0)
+                           (fx= (u8-vec-ref wc2 36) 0))))
+         (sc (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! wc2)))
+         (f-fl (chk (str-eq-bytes sc (list 127 192 0 0 0 0 0 250 0) 0)))
+         (exp-c (fill-carry-exp! (i64-vec-set (i64-vec-set (i64-vec-make 109 0) 0 127) 1 128)
+                                 (i64-vec-set (i64-vec-set (i64-vec-make 109 0) 0 1) 1 0) 0))
+         (f-cdec (match (bd/bool-init sc 0 (len sc))
+                   ((res/Err _) 1)
+                   ((res/Ok dec0) (dec-verify-bits dec0 norm (car exp-c) (cdr exp-c) 0 109))))
+         ;; Vector 3: Explicit bottom >= 2^32 carry path in vp8-bool-enc-bit! (7f ff -> 80 00, bottom wraps).
+         ((wb0 !u8-vec) (be/vp8-bool-enc-init 32 1024 1024))
+         ((wb1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set-u32 wb0 0 34) 32 127) 33 255))
+         ((wb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 wb1 16 4294967250) 20 8))
+         ((wb3 !u8-vec) (be/vp8-bool-enc-bit! wb2 128 1))
+         (f-c32 (chk (and (fx= (u8-vec-ref wb3 32) 128) (fx= (u8-vec-ref wb3 33) 0)
+                          (fx= (be/vp8-bool-enc-range wb3) 254) (fx= (be/vp8-bool-enc-bottom wb3) 164)
+                          (fx= (be/vp8-bool-enc-bit-count wb3) 7))))
+         ;; Vector 4: 500-bit PRNG round-trip (extreme probs 1, 128, 255 + 32-step flush).
+         (tup (enc-prng! (be/vp8-bool-enc-init 16 1024 1024) (i64-vec-make 500 0) (i64-vec-make 500 0) 42 0 500))
+         (spr (vec-ref tup 0))
+         (f-prng (match (bd/bool-init spr 0 (len spr))
+                   ((res/Err _) 1)
+                   ((res/Ok dec0) (dec-verify-bits dec0 norm (vec-ref tup 1) (vec-ref tup 2) 0 500)))))
+    (fx+ (fx+ f-24 f-pre) (fx+ (fx+ f-post f-fl) (fx+ (fx+ f-cdec f-c32) f-prng)))))
+
+;; Verifies distinct err=1 (budget) vs err=2 (524,287 Partition 0 cap) and clamped doubling at 8 MiB + 1.
+(def- test-bool-caps () -> i64
+  (let* (;; Budget exhaustion sets err = 1.
+         ((wb1 !u8-vec) (enc-rep! (be/vp8-bool-enc-init 16 100 20) 128 1 200))
+         (f-bud (fx+ (chk (fx= (be/vp8-bool-enc-err wb1) 1))
+                     (chk (fx= (be/vp8-bool-enc-len wb1) 20))))
+         ;; Exact Partition 0 cap boundary: 524,287 bytes succeeds (err=0), 524,288th byte sets err=2.
+         ((wp0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 524287 524287 600000) 524287))
+         (f-p0-ok (chk (and (fx= (be/vp8-bool-enc-len wp0) 524287) (fx= (be/vp8-bool-enc-err wp0) 0))))
+         ((wp1 !u8-vec) (emit-to-len! wp0 524288))
+         (f-p0-no (chk (and (fx= (be/vp8-bool-enc-len wp1) 524287) (fx= (be/vp8-bool-enc-err wp1) 2))))
+         ;; Clamped doubling at cap_limit = 8 MiB + 1 (8,388,609): backing u8-vec-len == 32 + 8388609.
+         ((wg0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 8388608 8388609 8388609) 8388609))
+         (f-grow (chk (and (fx= (be/vp8-bool-enc-err wg0) 0)
+                           (fx= (be/vp8-bool-enc-len wg0) 8388609)
+                           (fx= (u8-vec-len wg0) 8388641)))))
+    (fx+ (fx+ f-bud f-p0-ok) (fx+ f-p0-no f-grow))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Synthetic image builders & YUV/RGB comparison helpers
+;; ---------------------------------------------------------------------------
+
+;; Builds a rich synthetic RGB8 image (gradients + sharp edges + checkerboard) of size w x h.
+(def- make-synth-rgb-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-synth-rgb-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (chk-bit (fxand (fx+ (fxshr x 3) (fxshr y 3)) 1))
+              (r (fxand (fx+ (fx* x 5) (fx* chk-bit 64)) 255))
+              (g (fxand (fx+ (fx* y 7) (fx* x 2)) 255))
+              (b (fxand (fx+ (fx* (fx+ x y) 3) (fx* (fx- 1 chk-bit) 80)) 255))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+         (make-synth-rgb-loop! w h (fx+ x 1) y b1)))))
+
+;; Creates a validated synthetic RGB8 img/Image of size w x h.
+(def- make-synth-rgb ((w i64) (h i64)) -> img/Image
+  (let ((buf (make-synth-rgb-loop! w h 0 0 (u8-vec-make (fx* (fx* w h) 3) 0))))
+    (match (img/image-make w h 3 8 buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Builds a Gray8 horizontal ramp 0..255 across w x h.
+(def- make-gray-ramp-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-gray-ramp-loop! w h 0 (fx+ y 1) buf))
+    (t (let ((v (fxand (fx+ (fx* x 4) (fxshr y 1)) 255)))
+         (make-gray-ramp-loop! w h (fx+ x 1) y (u8-vec-set buf (fx+ (fx* y w) x) v))))))
+
+;; Creates a validated Gray8 ramp img/Image of size w x h.
+(def- make-gray-ramp ((w i64) (h i64)) -> img/Image
+  (let ((buf (make-gray-ramp-loop! w h 0 0 (u8-vec-make (fx* w h) 0))))
+    (match (img/image-make w h 1 8 buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Builds a stepped-amplitude + high-frequency alternating RGB8 image covering interior zeros and CAT1..CAT6 at Q=100.
+(def- make-cat-stress-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-cat-stress-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (band (fxand (fxshr y 2) 7))
+              (amp (case band
+                     (0 6) (1 12) (2 24) (3 48) (4 96) (5 180) (6 255) (else 255)))
+              (hi (if (fx= band 7) (fx= (fxand x 1) 0) (fx= (fxand (fx+ x y) 1) 0)))
+              (base (if hi (fx+ 128 (fxshr amp 1)) (fx- 128 (fxshr amp 1))))
+              (v (cond ((fx< base 0) 0) ((fx> base 255) 255) (t base)))
+              (v2 (if (fx= (fxand x 3) 0) (fx- 255 v) v))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v2) (fx+ off 2) v)))
+         (make-cat-stress-loop! w h (fx+ x 1) y b1)))))
+
+;; Builds a solid-color RGB8 image of size w x h filled with (r, g, b).
+(def- make-solid-rgb-loop! ((n i64) (i i64) (r i64) (g i64) (b i64) (buf !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    buf
+    (let* ((off (fx* i 3))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+      (make-solid-rgb-loop! n (fx+ i 1) r g b b1))))
+
+;; Creates a validated solid-color RGB8 img/Image of size w x h.
+(def- make-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+  (match (img/image-make w h 3 8 (make-solid-rgb-loop! (fx* w h) 0 r g b (u8-vec-make (fx* (fx* w h) 3) 0)))
+    ((res/Ok im) im)
+    ((res/Err e) (error e))))
+
+;; Compares two u8-vecs for exact byte equality.
+(def- u8-vec-eq ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-vec-eq a b (fx+ i 1) n))))
+
+;; Computes the exact sum of all bytes in u8-vec v[0..n).
+(def- u8-vec-sum ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-vec-sum v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Reads a little-endian 32-bit unsigned integer from binary string s at offset off.
+(def- read-u32le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+        (fxor (fxshl (byte s (fx+ off 1)) 8)
+              (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Pre-filter encoder-vs-decoder YUV drift oracle (filter_strength = 0 & 63)
+;; ---------------------------------------------------------------------------
+
+;; Verifies 0-diff pre-filter Y/U/V at filter_strength=0 and full vd/vp8-decode-yuv-limits check at filter_strength=63.
+(def- test-prefilter-drift-oracle () -> i64
+  (let* ((im (make-synth-rgb 64 48))
+         (o0 (enc/vp8encopts-with-filter-strength (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) 75) 0))
+         (o63 (enc/vp8encopts-with-sharpness
+                (enc/vp8encopts-with-filter-strength (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) 75) 63) 4)))
+    (match (enc/webp-encode-vp8-with-prefilter-yuv im o0)
+      ((res/Err _) 1)
+      ((res/Ok t0)
+       (let* ((bs0 (vec-ref t0 0))
+              (ey0 (vec-ref t0 1)) (eu0 (vec-ref t0 2)) (ev0 (vec-ref t0 3))
+              (vp8-sz0 (read-u32le bs0 16)))
+         (match (vd/vp8-decode-yuv-limits bs0 20 (fx+ 20 vp8-sz0) 64 48 65536 4194304)
+           ((res/Err _) 1)
+           ((res/Ok dy0)
+            (let ((f0 (fx+ (chk (u8-vec-eq ey0 (vd/vp8yuv-y dy0) 0 (u8-vec-len ey0)))
+                           (fx+ (chk (u8-vec-eq eu0 (vd/vp8yuv-u dy0) 0 (u8-vec-len eu0)))
+                                (chk (u8-vec-eq ev0 (vd/vp8yuv-v dy0) 0 (u8-vec-len ev0)))))))
+              (match (enc/webp-encode-vp8-with-prefilter-yuv im o63)
+                ((res/Err _) (fx+ f0 1))
+                ((res/Ok t63)
+                 (let* ((bs63 (vec-ref t63 0))
+                        (ey63 (vec-ref t63 1)) (eu63 (vec-ref t63 2)) (ev63 (vec-ref t63 3))
+                        (vp8-sz63 (read-u32le bs63 16))
+                        (f63-pre (fx+ (chk (u8-vec-eq ey63 (vd/vp8yuv-y dy0) 0 (u8-vec-len ey63)))
+                                      (fx+ (chk (u8-vec-eq eu63 (vd/vp8yuv-u dy0) 0 (u8-vec-len eu63)))
+                                           (chk (u8-vec-eq ev63 (vd/vp8yuv-v dy0) 0 (u8-vec-len ev63))))))
+                        (f63-dec (match (vd/vp8-decode-yuv-limits bs63 20 (fx+ 20 vp8-sz63) 64 48 65536 4194304)
+                                   ((res/Err _) 1)
+                                   ((res/Ok dy63)
+                                    (let ((y63 (vd/vp8yuv-y dy63))
+                                          (u63 (vd/vp8yuv-u dy63))
+                                          (v63 (vd/vp8yuv-v dy63)))
+                                      (chk (and (fx= (vd/vp8yuv-width dy63) 64)
+                                                (fx= (vd/vp8yuv-height dy63) 48)
+                                                (fx= (u8-vec-len y63) 3072)
+                                                (fx= (u8-vec-len u63) 768)
+                                                (fx= (u8-vec-len v63) 768)
+                                                (fx= (u8-vec-sum y63 0 3072 0) 370157)
+                                                (fx= (u8-vec-sum u63 0 768 0) 105440)
+                                                (fx= (u8-vec-sum v63 0 768 0) 95340)
+                                                (not (u8-vec-eq ey63 y63 0 3072)))))))))
+                   (fx+ f0 (fx+ f63-pre f63-dec)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Round-trip dimensions, Gray8/RGB8, chunked parity, qualities, CAT1..CAT6
+;; ---------------------------------------------------------------------------
+
+;; Encodes im at quality q, decodes via webp/webp-decode, and verifies exact dimensions.
+(def- roundtrip-dims ((w i64) (h i64) (q i64)) -> i64
+  (let ((im (make-synth-rgb w h)))
+    (match (enc/webp-encode-vp8 im q)
+      ((res/Err _) 1)
+      ((res/Ok bs)
+       (match (webp/webp-decode bs)
+         ((res/Err _) 1)
+         ((res/Ok dec)
+          (chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)))))))))
+
+;; Verifies chunked vs flat Image produces bit-for-bit identical VP8 WebP bytes across mid-MCU chunk splits.
+(def- test-chunked-parity () -> i64
+  (let* ((flat (make-synth-rgb 31 25))
+         (fb (img/image-bytes flat))
+         (rb (fx* 31 3))
+         (c0 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb 0 (fx* 7 rb)))
+         (c1 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb (fx* 7 rb) (fx* 7 rb)))
+         (c2 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb (fx* 14 rb) (fx* 7 rb)))
+         (c3 (u8-vec-copy (u8-vec-make (fx* 4 rb) 0) 0 fb (fx* 21 rb) (fx* 4 rb))))
+    (match (img/image-make-chunked 31 25 3 8 'rgb (vec c0 c1 c2 c3) 7)
+      ((res/Err _) 1)
+      ((res/Ok chunked)
+       (match (enc/webp-encode-vp8 flat 75)
+         ((res/Err _) 1)
+         ((res/Ok bs1)
+          (match (enc/webp-encode-vp8 chunked 75)
+            ((res/Err _) 1)
+            ((res/Ok bs2) (chk (equal bs1 bs2))))))))))
+
+;; Checks one solid RGB8 primary round-trips with dominant channel >= 200 and non-dominant <= 40.
+(def- check-rgb-primary ((r i64) (g i64) (b i64)) -> i64
+  (match (enc/webp-encode-vp8 (make-solid-rgb 16 16 r g b) 75)
+    ((res/Err _) 1)
+    ((res/Ok bs)
+     (match (webp/webp-decode bs)
+       ((res/Err _) 1)
+       ((res/Ok dec)
+        (let ((dr (img/image-sample-at dec 8 8 0))
+              (dg (img/image-sample-at dec 8 8 1))
+              (db (img/image-sample-at dec 8 8 2)))
+          (chk (and (if (fx> r 0) (fx>= dr 200) (fx<= dr 40))
+                    (if (fx> g 0) (fx>= dg 200) (fx<= dg 40))
+                    (if (fx> b 0) (fx>= db 200) (fx<= db 40))))))))))
+
+;; Verifies Gray8 ramp, RGB8 primaries, Q=100/50/0 size ordering, interior zeros, and CAT1..CAT6 drift=0.
+(def- test-formats-and-cat () -> i64
+  (let* ((f-dims (fx+ (fx+ (roundtrip-dims 1 1 75) (roundtrip-dims 7 5 75))
+                      (fx+ (fx+ (roundtrip-dims 15 17 75) (roundtrip-dims 16 16 75))
+                           (fx+ (fx+ (roundtrip-dims 31 19 75) (roundtrip-dims 64 48 75))
+                                (fx+ (roundtrip-dims 128 96 75) (roundtrip-dims 256 192 75))))))
+         ;; Explicit RGB8 primaries (255,0,0), (0,255,0), (0,0,255).
+         (f-rgb (fx+ (check-rgb-primary 255 0 0)
+                     (fx+ (check-rgb-primary 0 255 0) (check-rgb-primary 0 0 255))))
+         ;; Gray8 neutral ramp 0..255 at Q=100.
+         (gim (make-gray-ramp 64 32))
+         (f-gray (match (enc/webp-encode-vp8 gim 100)
+                   ((res/Err _) 1)
+                   ((res/Ok gbs)
+                    (match (webp/webp-decode gbs)
+                      ((res/Err _) 1)
+                      ((res/Ok gdec)
+                       (let ((r (img/image-sample-at gdec 32 16 0))
+                             (g (img/image-sample-at gdec 32 16 1))
+                             (b (img/image-sample-at gdec 32 16 2)))
+                         (chk (and (fx= (img/image-width gdec) 64)
+                                   (fx<= (let ((d (fx- r g))) (if (fx< d 0) (fx- 0 d) d)) 2)
+                                   (fx<= (let ((d (fx- g b))) (if (fx< d 0) (fx- 0 d) d)) 2)))))))))
+         ;; Q=100 >= Q=50 >= Q=0 byte sizes on 64x48 texture.
+         (tim (make-synth-rgb 64 48))
+         (f-qord (match (enc/webp-encode-vp8 tim 100)
+                   ((res/Err _) 1)
+                   ((res/Ok b100)
+                    (match (enc/webp-encode-vp8 tim 50)
+                      ((res/Err _) 1)
+                      ((res/Ok b50)
+                       (match (enc/webp-encode-vp8 tim 0)
+                         ((res/Err _) 1)
+                         ((res/Ok b0)
+                          (fx+ (chk (fx>= (len b100) (len b50)))
+                               (chk (fx>= (len b50) (len b0)))))))))))
+         ;; Stepped-amplitude interior-zero & CAT1..CAT6 stress at Q=100, filter_strength=0 -> 0-diff pre-filter YUV.
+         (cbuf (make-cat-stress-loop! 32 32 0 0 (u8-vec-make (fx* (fx* 32 32) 3) 0)))
+         (f-cat (match (img/image-make 32 32 3 8 cbuf)
+                  ((res/Err _) 1)
+                  ((res/Ok cim)
+                   (let ((opts (enc/vp8encopts-with-filter-strength
+                                 (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) 100) 0)))
+                     (match (enc/webp-encode-vp8-with-prefilter-yuv cim opts)
+                       ((res/Err _) 1)
+                       ((res/Ok tup)
+                        (let* ((bs (vec-ref tup 0))
+                               (ey (vec-ref tup 1)) (eu (vec-ref tup 2)) (ev (vec-ref tup 3))
+                               (vsz (read-u32le bs 16)))
+                          (match (vd/vp8-decode-yuv-limits bs 20 (fx+ 20 vsz) 32 32 65536 4194304)
+                            ((res/Err _) 1)
+                            ((res/Ok dy)
+                             (fx+ (chk (u8-vec-eq ey (vd/vp8yuv-y dy) 0 (u8-vec-len ey)))
+                                  (fx+ (chk (u8-vec-eq eu (vd/vp8yuv-u dy) 0 (u8-vec-len eu)))
+                                       (chk (u8-vec-eq ev (vd/vp8yuv-v dy) 0 (u8-vec-len ev)))))))))))))))
+    (fx+ (fx+ f-dims f-rgb) (fx+ f-gray (fx+ f-qord (fx+ f-cat (test-chunked-parity)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Exact-fit max-output-bytes (even & odd parity), max-working-bytes, and negative inputs
+;; ---------------------------------------------------------------------------
+
+;; Searches qualities q..100 on im for a VP8 payload with requested parity (0=even, 1=odd) and len >= 1025.
+(def- find-parity-case ((im img/Image) (want-odd i64) (q i64)) -> (pair i64 str)
+  (if (fx> q 100)
+    (cons -1 "")
+    (match (enc/webp-encode-vp8 im q)
+      ((res/Err _) (find-parity-case im want-odd (fx+ q 1)))
+      ((res/Ok bs)
+       (let ((vsz (fxor (byte bs 16) (fxor (fxshl (byte bs 17) 8)
+                                           (fxor (fxshl (byte bs 18) 16) (fxshl (byte bs 19) 24))))))
+         (if (and (fx>= (len bs) 1025) (fx= (fxand vsz 1) want-odd))
+           (cons q bs)
+           (find-parity-case im want-odd (fx+ q 1))))))))
+
+;; Checks exact-fit max-output-bytes succeeds and (exact - 1) fails closed.
+(def- check-exact-fit ((im img/Image) (q i64) (bs str)) -> i64
+  (if (fx< q 0)
+    1
+    (let* ((exact (len bs))
+           (o-ok (enc/vp8encopts-with-max-output-bytes
+                   (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) q) exact))
+           (o-no (enc/vp8encopts-with-max-output-bytes
+                   (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) q) (fx- exact 1)))
+           (f1 (match (enc/webp-encode-vp8-opts im o-ok)
+                 ((res/Ok bs2) (chk (equal bs bs2)))
+                 ((res/Err _) 1)))
+           (f2 (match (enc/webp-encode-vp8-opts im o-no)
+                 ((res/Err _) 0)
+                 ((res/Ok _) 1))))
+      (fx+ f1 f2))))
+
+;; Checks odd-length RIFF framing: odd unpadded VP8 size, even RIFF size (12+padded), and zero pad byte.
+(def- check-odd-riff-framing ((bs str)) -> i64
+  (let* ((riff-sz (read-u32le bs 4))
+         (vsz (read-u32le bs 16))
+         (padded (fx+ vsz 1)))
+    (chk (and (fx= (fxand vsz 1) 1)
+              (fx= riff-sz (fx+ 12 padded))
+              (fx= (fxand riff-sz 1) 0)
+              (fx= (len bs) (fx+ 20 padded))
+              (fx= (byte bs (fx- (len bs) 1)) 0)))))
+
+;; Verifies pre-filter capture working-memory admission on 512x512 Gray8 at max-out=16384, max-work=98560.
+(def- test-prefilter-work-cap () -> i64
+  (let* ((gim (make-gray-ramp 512 512))
+         (opts (enc/vp8-enc-opts 75 0 0 16384 98560))
+         (f-std (match (enc/webp-encode-vp8-opts gim opts)
+                  ((res/Ok _) 0)
+                  ((res/Err e) (chk (equal e "webp-vp8: output exceeds max-output-bytes")))))
+         (f-cap (match (enc/webp-encode-vp8-with-prefilter-yuv gim opts)
+                  ((res/Ok _) 1)
+                  ((res/Err e) (chk (equal e "webp-vp8: working memory exceeds max-working-bytes"))))))
+    (fx+ f-std f-cap)))
+
+;; Verifies exact-fit even/odd max-output-bytes, independent final_peak, capture work cap, and negative rejections.
+(def- test-caps-and-negatives () -> i64
+  (let* ((im (make-synth-rgb 96 64))
+         (ev-c (find-parity-case im 0 50))
+         (od-c (find-parity-case im 1 50))
+         (f-ev (check-exact-fit im (car ev-c) (cdr ev-c)))
+         (f-od (fx+ (check-exact-fit im (car od-c) (cdr od-c))
+                    (check-odd-riff-framing (cdr od-c))))
+         ;; Independent hand-computed final_peak > growth_peak: w=96, max-out=1,048,576 -> 3,689,728.
+         (ow-ok (enc/vp8-enc-opts 75 -1 0 1048576 3689728))
+         (ow-no (enc/vp8-enc-opts 75 -1 0 1048576 3689727))
+         (f-wk (fx+ (match (enc/webp-encode-vp8-opts im ow-ok) ((res/Ok _) 0) ((res/Err _) 1))
+                    (match (enc/webp-encode-vp8-opts im ow-no)
+                      ((res/Err e) (chk (equal e "webp-vp8: working memory exceeds max-working-bytes")))
+                      ((res/Ok _) 1))))
+         (f-cap-wk (test-prefilter-work-cap))
+         ;; Reject RGBA8, depth=16, out-of-range opts.
+         (f-rgba (match (img/image-make 16 16 4 8 (u8-vec-make (fx* 256 4) 0))
+                   ((res/Err _) 1)
+                   ((res/Ok rim)
+                    (match (enc/webp-encode-vp8 rim 75) ((res/Err _) 0) ((res/Ok _) 1)))))
+         (f-d16 (match (img/image-make 16 16 3 16 (u8-vec-make (fx* 256 6) 0))
+                  ((res/Err _) 1)
+                  ((res/Ok im16)
+                   (match (enc/webp-encode-vp8 im16 75) ((res/Err _) 0) ((res/Ok _) 1)))))
+         (def0 (enc/vp8-enc-default-opts))
+         (f-opts (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-quality def0 -1))
+                        ((res/Err _) 0) ((res/Ok _) 1))
+                      (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-quality def0 101))
+                             ((res/Err _) 0) ((res/Ok _) 1))
+                           (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength def0 -2))
+                                  ((res/Err _) 0) ((res/Ok _) 1))
+                                (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength def0 64))
+                                       ((res/Err _) 0) ((res/Ok _) 1))
+                                     (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-sharpness def0 8))
+                                            ((res/Err _) 0) ((res/Ok _) 1))
+                                          (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-max-output-bytes def0 1023))
+                                                 ((res/Err _) 0) ((res/Ok _) 1))
+                                               (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-max-working-bytes def0 65535))
+                                                 ((res/Err _) 0) ((res/Ok _) 1))))))))))
+    (fx+ (fx+ f-ev f-od) (fx+ (fx+ f-wk f-cap-wk) (fx+ f-rgba (fx+ f-d16 f-opts))))))
+
+;; Entry point: returns "MEDIA_WEBP_VP8_ENC_OK" on 0 failures, else errors with failure count.
+(def main () -> str
+  (let* ((f1 (test-geom))
+         (f2 (test-ftransform-goldens))
+         (f3 (fx+ (test-bool-vectors) (test-bool-caps)))
+         (f4 (test-prefilter-drift-oracle))
+         (f5 (test-formats-and-cat))
+         (f6 (test-caps-and-negatives))
+         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
+    (if (fx= tot 0)
+      "MEDIA_WEBP_VP8_ENC_OK"
+      (error (cat "MEDIA_WEBP_VP8_ENC_FAIL f1=" (str f1) " f2=" (str f2) " f3=" (str f3)
+                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6))))))

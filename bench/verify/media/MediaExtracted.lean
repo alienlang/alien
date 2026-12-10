@@ -592,4 +592,149 @@ def jpeg_enc_geom_jpeg_enc_huff_kraft_ok (__xal_var_b1 : AVal) (__xal_var_b2 : A
 def jpeg_enc_geom_jpeg_enc_huff_kraft_ok_typed (__xal_var_b1 : Int) (__xal_var_b2 : Int) (__xal_var_b3 : Int) (__xal_var_b4 : Int) (__xal_var_b5 : Int) (__xal_var_b6 : Int) (__xal_var_b7 : Int) (__xal_var_b8 : Int) (__xal_var_b9 : Int) (__xal_var_b10 : Int) (__xal_var_b11 : Int) (__xal_var_b12 : Int) (__xal_var_b13 : Int) (__xal_var_b14 : Int) (__xal_var_b15 : Int) (__xal_var_b16 : Int) : Bool :=
   (if _h : (!(jpeg_enc_geom_counts_byte_ok_typed __xal_var_b1 __xal_var_b2 __xal_var_b3 __xal_var_b4 __xal_var_b5 __xal_var_b6 __xal_var_b7 __xal_var_b8 __xal_var_b9 __xal_var_b10 __xal_var_b11 __xal_var_b12 __xal_var_b13 __xal_var_b14 __xal_var_b15 __xal_var_b16)) then false else (let __xal_pb_0 := (jpeg_enc_geom_counts_sum_typed __xal_var_b1 __xal_var_b2 __xal_var_b3 __xal_var_b4 __xal_var_b5 __xal_var_b6 __xal_var_b7 __xal_var_b8 __xal_var_b9 __xal_var_b10 __xal_var_b11 __xal_var_b12 __xal_var_b13 __xal_var_b14 __xal_var_b15 __xal_var_b16); (let __xal_pb_1 := (jpeg_enc_geom_counts_kraft_typed __xal_var_b1 __xal_var_b2 __xal_var_b3 __xal_var_b4 __xal_var_b5 __xal_var_b6 __xal_var_b7 __xal_var_b8 __xal_var_b9 __xal_var_b10 __xal_var_b11 __xal_var_b12 __xal_var_b13 __xal_var_b14 __xal_var_b15 __xal_var_b16); (let __xal_var_s := __xal_pb_0; (let __xal_var_k := __xal_pb_1; (((decide ((aFxWrap __xal_var_s) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_s) <= (aFxWrap 256)))) && (decide ((aFxWrap __xal_var_k) < (aFxWrap 65536)))))))))
 
+/-- Alien type: (buf_len : Int) -> (off : Int) -> (len : Int) -> Bool -/
+def media_exif_geom_exif_tiff_slice_ok (__xal_var_buf_45_len : AVal) (__xal_var_off : AVal) (__xal_var_len : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_buf_45_len) (aGuard (aIn61 __xal_var_off) (aGuard (aIn61 __xal_var_len) (if aTruth (aFxGe __xal_var_buf_45_len (AVal.int 0)) then (if aTruth (aFxGe __xal_var_off (AVal.int 0)) then (if aTruth (aFxLe __xal_var_off __xal_var_buf_45_len) then (if aTruth (aFxGe __xal_var_len (AVal.int 8)) then (aFxLe __xal_var_len (aFxSub __xal_var_buf_45_len __xal_var_off)) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil))))
+
+@[simp] def media_exif_geom_exif_tiff_slice_ok_typed (__xal_var_buf_45_len : Int) (__xal_var_off : Int) (__xal_var_len : Int) : Bool :=
+  (((((decide ((aFxWrap __xal_var_buf_45_len) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_off) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_off) <= (aFxWrap __xal_var_buf_45_len)))) && (decide ((aFxWrap __xal_var_len) >= (aFxWrap 8)))) && (decide ((aFxWrap __xal_var_len) <= (aFxWrap (aFxSubInt __xal_var_buf_45_len __xal_var_off)))))
+
+/-- Alien type: (buf_len : Int) -> (off : Int) -> (eff_len : Int) -> (ifd0_off : Int) -> Bool -/
+def media_exif_geom_exif_ifd_hdr_ok (__xal_var_buf_45_len : AVal) (__xal_var_off : AVal) (__xal_var_eff_45_len : AVal) (__xal_var_ifd0_45_off : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_buf_45_len) (aGuard (aIn61 __xal_var_off) (aGuard (aIn61 __xal_var_eff_45_len) (aGuard (aIn61 __xal_var_ifd0_45_off) (if aTruth (aFxGe __xal_var_buf_45_len (AVal.int 0)) then (if aTruth (aFxGe __xal_var_off (AVal.int 0)) then (if aTruth (aFxLe __xal_var_off __xal_var_buf_45_len) then (if aTruth (aFxGe __xal_var_eff_45_len (AVal.int 8)) then (if aTruth (aFxLe __xal_var_eff_45_len (AVal.int 65536)) then (if aTruth (aFxLe __xal_var_eff_45_len (aFxSub __xal_var_buf_45_len __xal_var_off)) then (if aTruth (aFxGe __xal_var_ifd0_45_off (AVal.int 8)) then (aFxLe __xal_var_ifd0_45_off (aFxSub __xal_var_eff_45_len (AVal.int 2))) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil)))))
+
+def media_exif_geom_exif_ifd_hdr_ok_typed (__xal_var_buf_45_len : Int) (__xal_var_off : Int) (__xal_var_eff_45_len : Int) (__xal_var_ifd0_45_off : Int) : Bool :=
+  ((((((((decide ((aFxWrap __xal_var_buf_45_len) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_off) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_off) <= (aFxWrap __xal_var_buf_45_len)))) && (decide ((aFxWrap __xal_var_eff_45_len) >= (aFxWrap 8)))) && (decide ((aFxWrap __xal_var_eff_45_len) <= (aFxWrap 65536)))) && (decide ((aFxWrap __xal_var_eff_45_len) <= (aFxWrap (aFxSubInt __xal_var_buf_45_len __xal_var_off))))) && (decide ((aFxWrap __xal_var_ifd0_45_off) >= (aFxWrap 8)))) && (decide ((aFxWrap __xal_var_ifd0_45_off) <= (aFxWrap (aFxSubInt __xal_var_eff_45_len 2)))))
+
+/-- Alien type: (buf_len : Int) -> (off : Int) -> (eff_len : Int) -> (ifd0_off : Int) -> (count : Int) -> Bool -/
+def media_exif_geom_exif_ifd_entries_ok (__xal_var_buf_45_len : AVal) (__xal_var_off : AVal) (__xal_var_eff_45_len : AVal) (__xal_var_ifd0_45_off : AVal) (__xal_var_count : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_buf_45_len) (aGuard (aIn61 __xal_var_off) (aGuard (aIn61 __xal_var_eff_45_len) (aGuard (aIn61 __xal_var_ifd0_45_off) (aGuard (aIn61 __xal_var_count) (if aTruth (media_exif_geom_exif_ifd_hdr_ok __xal_var_buf_45_len __xal_var_off __xal_var_eff_45_len __xal_var_ifd0_45_off) then (if aTruth (aFxGe __xal_var_count (AVal.int 0)) then (if aTruth (aFxLe __xal_var_count (AVal.int 256)) then (aFxLe (aFxAdd (aFxAdd __xal_var_ifd0_45_off (AVal.int 6)) (aFxMul (AVal.int 12) __xal_var_count)) __xal_var_eff_45_len) else AVal.nil) else AVal.nil) else AVal.nil))))))
+
+@[simp] def media_exif_geom_exif_ifd_entries_ok_typed (__xal_var_buf_45_len : Int) (__xal_var_off : Int) (__xal_var_eff_45_len : Int) (__xal_var_ifd0_45_off : Int) (__xal_var_count : Int) : Bool :=
+  ((((media_exif_geom_exif_ifd_hdr_ok_typed __xal_var_buf_45_len __xal_var_off __xal_var_eff_45_len __xal_var_ifd0_45_off) && (decide ((aFxWrap __xal_var_count) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_count) <= (aFxWrap 256)))) && (decide ((aFxWrap (aFxAddInt (aFxAddInt __xal_var_ifd0_45_off 6) (aFxMulInt 12 __xal_var_count))) <= (aFxWrap __xal_var_eff_45_len))))
+
+/-- Alien type: (w : Int) -> (h : Int) -> (o : Int) -> Int -/
+def media_exif_geom_d4_dst_w (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_o : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_o) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_o (AVal.int 5)) then (aFxLe __xal_var_o (AVal.int 8)) else AVal.nil) then __xal_var_h else __xal_var_w)))))
+
+@[simp] def media_exif_geom_d4_dst_w_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_o : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_o) >= (aFxWrap 5))) && (decide ((aFxWrap __xal_var_o) <= (aFxWrap 8)))) then __xal_var_h else __xal_var_w)
+
+/-- Alien type: (w : Int) -> (h : Int) -> (o : Int) -> Int -/
+def media_exif_geom_d4_dst_h (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_o : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_o) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_o (AVal.int 5)) then (aFxLe __xal_var_o (AVal.int 8)) else AVal.nil) then __xal_var_w else __xal_var_h)))))
+
+@[simp] def media_exif_geom_d4_dst_h_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_o : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_o) >= (aFxWrap 5))) && (decide ((aFxWrap __xal_var_o) <= (aFxWrap 8)))) then __xal_var_w else __xal_var_h)
+
+/-- Alien type: (w : Int) -> (h : Int) -> (o : Int) -> (dx : Int) -> (dy : Int) -> Int -/
+def media_exif_geom_d4_map_x (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_o : AVal) (__xal_var_dx : AVal) (__xal_var_dy : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_o) (aGuard (aIn61 __xal_var_dx) (aGuard (aIn61 __xal_var_dy) (aRet61 (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 2)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 3))) then (aFxSub (aFxSub __xal_var_w (AVal.int 1)) __xal_var_dx) else (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 5)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 6))) then __xal_var_dy else (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 7)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 8))) then (aFxSub (aFxSub __xal_var_w (AVal.int 1)) __xal_var_dy) else __xal_var_dx)))))))))
+
+@[simp] def media_exif_geom_d4_map_x_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_o : Int) (__xal_var_dx : Int) (__xal_var_dy : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 2))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 3)))) then (aFxSubInt (aFxSubInt __xal_var_w 1) __xal_var_dx) else (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 5))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 6)))) then __xal_var_dy else (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 7))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 8)))) then (aFxSubInt (aFxSubInt __xal_var_w 1) __xal_var_dy) else __xal_var_dx)))
+
+/-- Alien type: (w : Int) -> (h : Int) -> (o : Int) -> (dx : Int) -> (dy : Int) -> Int -/
+def media_exif_geom_d4_map_y (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_o : AVal) (__xal_var_dx : AVal) (__xal_var_dy : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_o) (aGuard (aIn61 __xal_var_dx) (aGuard (aIn61 __xal_var_dy) (aRet61 (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 3)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 4))) then (aFxSub (aFxSub __xal_var_h (AVal.int 1)) __xal_var_dy) else (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 5)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 8))) then __xal_var_dx else (if aTruth (let __xal_or := (aFxEq __xal_var_o (AVal.int 6)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_o (AVal.int 7))) then (aFxSub (aFxSub __xal_var_h (AVal.int 1)) __xal_var_dx) else __xal_var_dy)))))))))
+
+@[simp] def media_exif_geom_d4_map_y_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_o : Int) (__xal_var_dx : Int) (__xal_var_dy : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 3))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 4)))) then (aFxSubInt (aFxSubInt __xal_var_h 1) __xal_var_dy) else (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 5))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 8)))) then __xal_var_dx else (if _h : ((decide ((aFxWrap __xal_var_o) = (aFxWrap 6))) || (decide ((aFxWrap __xal_var_o) = (aFxWrap 7)))) then (aFxSubInt (aFxSubInt __xal_var_h 1) __xal_var_dx) else __xal_var_dy)))
+
+/-- Alien type: (o : Int) -> Int -/
+def media_exif_geom_d4_inv (__xal_var_o : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_o) (aRet61 (if aTruth (aFxEq __xal_var_o (AVal.int 6)) then (AVal.int 8) else (if aTruth (aFxEq __xal_var_o (AVal.int 8)) then (AVal.int 6) else __xal_var_o))))
+
+@[simp] def media_exif_geom_d4_inv_typed (__xal_var_o : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_o) = (aFxWrap 6) then 8 else (if _h : (aFxWrap __xal_var_o) = (aFxWrap 8) then 6 else __xal_var_o))
+
+/-- Alien type: (a : Int) -> (b : Int) -> Int -/
+def webp_vp8_enc_geom_min2 (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aFxLt __xal_var_a __xal_var_b) then __xal_var_a else __xal_var_b))))
+
+def webp_vp8_enc_geom_min2_int (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if (aFxWrap __xal_var_a) < (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+@[simp] def webp_vp8_enc_geom_min2_typed (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_a) < (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+/-- Alien type: (a : Int) -> (b : Int) -> Int -/
+def webp_vp8_enc_geom_max2 (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aFxGt __xal_var_a __xal_var_b) then __xal_var_a else __xal_var_b))))
+
+def webp_vp8_enc_geom_max2_int (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if (aFxWrap __xal_var_a) > (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+@[simp] def webp_vp8_enc_geom_max2_typed (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_a) > (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+/-- Alien type: (w : Int) -> (h : Int) -> Bool -/
+def webp_vp8_enc_geom_vp8_enc_dims_ok (__xal_var_w : AVal) (__xal_var_h : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (if aTruth (aFxGe __xal_var_w (AVal.int 1)) then (if aTruth (aFxLe __xal_var_w (AVal.int 16383)) then (if aTruth (aFxGe __xal_var_h (AVal.int 1)) then (aFxLe __xal_var_h (AVal.int 16383)) else AVal.nil) else AVal.nil) else AVal.nil)))
+
+@[simp] def webp_vp8_enc_geom_vp8_enc_dims_ok_typed (__xal_var_w : Int) (__xal_var_h : Int) : Bool :=
+  ((((decide ((aFxWrap __xal_var_w) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_w) <= (aFxWrap 16383)))) && (decide ((aFxWrap __xal_var_h) >= (aFxWrap 1)))) && (decide ((aFxWrap __xal_var_h) <= (aFxWrap 16383))))
+
+/-- Alien type: (q : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_quality_to_qindex (__xal_var_q : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_q) (aRet61 (let __xal_var_cq := (if aTruth (aFxLt __xal_var_q (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_q (AVal.int 100)) then (AVal.int 100) else __xal_var_q)); (if aTruth (aFxGe __xal_var_cq (AVal.int 50)) then (aFxDiv (aFxMul (aFxSub (AVal.int 100) __xal_var_cq) (AVal.int 64)) (AVal.int 50)) else (aFxSub (AVal.int 127) (aFxDiv (aFxMul __xal_var_cq (AVal.int 63)) (AVal.int 50)))))))
+
+/-- Alien type: (rng : Int) -> (prob : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_bool_split (__xal_var_rng : AVal) (__xal_var_prob : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_rng) (aGuard (aIn61 __xal_var_prob) (aRet61 (aFxAdd (AVal.int 1) (aFxShr (aFxMul (aFxSub __xal_var_rng (AVal.int 1)) __xal_var_prob) (AVal.int 8))))))
+
+def webp_vp8_enc_geom_vp8_enc_bool_split_int (__xal_var_rng : Int) (__xal_var_prob : Int) : Int :=
+  (aFxAddInt 1 (aFxShrInt (aFxMulInt (aFxSubInt __xal_var_rng 1) __xal_var_prob) 8))
+
+@[simp] def webp_vp8_enc_geom_vp8_enc_bool_split_typed (__xal_var_rng : Int) (__xal_var_prob : Int) : Int :=
+  (aFxAddInt 1 (aFxShrInt (aFxMulInt (aFxSubInt __xal_var_rng 1) __xal_var_prob) 8))
+
+/-- Alien type: (rng : Int) -> (prob : Int) -> (bit : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_bool_step_range (__xal_var_rng : AVal) (__xal_var_prob : AVal) (__xal_var_bit : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_rng) (aGuard (aIn61 __xal_var_prob) (aGuard (aIn61 __xal_var_bit) (aRet61 (let __xal_var_sp := (webp_vp8_enc_geom_vp8_enc_bool_split __xal_var_rng __xal_var_prob); (if aTruth (aFxEq __xal_var_bit (AVal.int 0)) then __xal_var_sp else (aFxSub __xal_var_rng __xal_var_sp)))))))
+
+@[simp] def webp_vp8_enc_geom_vp8_enc_bool_step_range_typed (__xal_var_rng : Int) (__xal_var_prob : Int) (__xal_var_bit : Int) : Int :=
+  (let __xal_var_sp := (webp_vp8_enc_geom_vp8_enc_bool_split_typed __xal_var_rng __xal_var_prob); (if _h : (aFxWrap __xal_var_bit) = (aFxWrap 0) then __xal_var_sp else (aFxSubInt __xal_var_rng __xal_var_sp)))
+
+/-- Alien type: (vp8_payload_len : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_riff_padded_len (__xal_var_vp8_45_payload_45_len : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_vp8_45_payload_45_len) (aRet61 (if aTruth (aFxLt __xal_var_vp8_45_payload_45_len (AVal.int 0)) then (AVal.int (-1)) else (aFxAdd __xal_var_vp8_45_payload_45_len (aFxAnd __xal_var_vp8_45_payload_45_len (AVal.int 1))))))
+
+def webp_vp8_enc_geom_vp8_enc_riff_padded_len_int (__xal_var_vp8_45_payload_45_len : Int) : Int :=
+  (if (aFxWrap __xal_var_vp8_45_payload_45_len) < (aFxWrap 0) then (-1) else (aFxAddInt __xal_var_vp8_45_payload_45_len (aFxAndInt __xal_var_vp8_45_payload_45_len 1)))
+
+@[simp] def webp_vp8_enc_geom_vp8_enc_riff_padded_len_typed (__xal_var_vp8_45_payload_45_len : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_vp8_45_payload_45_len) < (aFxWrap 0) then (-1) else (aFxAddInt __xal_var_vp8_45_payload_45_len (aFxAndInt __xal_var_vp8_45_payload_45_len 1)))
+
+/-- Alien type: (w : Int) -> (h : Int) -> (part0_len : Int) -> (part1_len : Int) -> (max_out : Int) -> Bool -/
+def webp_vp8_enc_geom_vp8_enc_final_caps_ok (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_part0_45_len : AVal) (__xal_var_part1_45_len : AVal) (__xal_var_max_45_out : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_part0_45_len) (aGuard (aIn61 __xal_var_part1_45_len) (aGuard (aIn61 __xal_var_max_45_out) (if aTruth (if aTruth (webp_vp8_enc_geom_vp8_enc_dims_ok __xal_var_w __xal_var_h) then (if aTruth (aFxGe __xal_var_part0_45_len (AVal.int 0)) then (if aTruth (aFxLe __xal_var_part0_45_len (AVal.int 524287)) then (if aTruth (aFxGe __xal_var_part1_45_len (AVal.int 0)) then (if aTruth (aFxGe __xal_var_max_45_out (AVal.int 1024)) then (if aTruth (aFxLe __xal_var_max_45_out (AVal.int 67108864)) then (aFxLe __xal_var_part1_45_len __xal_var_max_45_out) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) then (let __xal_var_payload := (aFxAdd (AVal.int 10) (aFxAdd __xal_var_part0_45_len __xal_var_part1_45_len)); (let __xal_var_padded := (webp_vp8_enc_geom_vp8_enc_riff_padded_len __xal_var_payload); (if aTruth (aFxGe __xal_var_padded (AVal.int 10)) then (aFxLe (aFxAdd (AVal.int 20) __xal_var_padded) __xal_var_max_45_out) else AVal.nil))) else AVal.nil))))))
+
+def webp_vp8_enc_geom_vp8_enc_final_caps_ok_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_part0_45_len : Int) (__xal_var_part1_45_len : Int) (__xal_var_max_45_out : Int) : Bool :=
+  (if _h : (((((((webp_vp8_enc_geom_vp8_enc_dims_ok_typed __xal_var_w __xal_var_h) && (decide ((aFxWrap __xal_var_part0_45_len) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_part0_45_len) <= (aFxWrap 524287)))) && (decide ((aFxWrap __xal_var_part1_45_len) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_max_45_out) >= (aFxWrap 1024)))) && (decide ((aFxWrap __xal_var_max_45_out) <= (aFxWrap 67108864)))) && (decide ((aFxWrap __xal_var_part1_45_len) <= (aFxWrap __xal_var_max_45_out)))) then (let __xal_var_payload := (aFxAddInt 10 (aFxAddInt __xal_var_part0_45_len __xal_var_part1_45_len)); (let __xal_var_padded := (webp_vp8_enc_geom_vp8_enc_riff_padded_len_typed __xal_var_payload); ((decide ((aFxWrap __xal_var_padded) >= (aFxWrap 10))) && (decide ((aFxWrap (aFxAddInt 20 __xal_var_padded)) <= (aFxWrap __xal_var_max_45_out)))))) else false)
+
+/-- Alien type: (n : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_cap_align (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aRet61 (if aTruth (aFxLe __xal_var_n (AVal.int 0)) then (AVal.int 0) else (aFxAdd (aFxMul (aFxDiv (aFxAdd __xal_var_n (AVal.int 63)) (AVal.int 64)) (AVal.int 64)) (AVal.int 64)))))
+
+def webp_vp8_enc_geom_vp8_enc_cap_align_int (__xal_var_n : Int) : Int :=
+  (if (aFxWrap __xal_var_n) <= (aFxWrap 0) then 0 else (aFxAddInt (aFxMulInt (aFxDivInt (aFxAddInt __xal_var_n 63) 64) 64) 64))
+
+@[simp] def webp_vp8_enc_geom_vp8_enc_cap_align_typed (__xal_var_n : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_n) <= (aFxWrap 0) then 0 else (aFxAddInt (aFxMulInt (aFxDivInt (aFxAddInt __xal_var_n 63) 64) 64) 64))
+
+/-- Alien type: (w : Int) -> (max_out : Int) -> Int -/
+def webp_vp8_enc_geom_vp8_enc_working_peak (__xal_var_w : AVal) (__xal_var_max_45_out : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_max_45_out) (aRet61 (let __xal_var_mb_45_w := (aFxShr (aFxAdd __xal_var_w (AVal.int 15)) (AVal.int 4)); (let __xal_var_strip_45_bytes := (aFxAdd (aFxMul (AVal.int 512) __xal_var_mb_45_w) (AVal.int 16384)); (let __xal_var_p0_45_cap := (webp_vp8_enc_geom_min2 (AVal.int 524287) __xal_var_max_45_out); (let __xal_var_ca_45_p0 := (webp_vp8_enc_geom_vp8_enc_cap_align __xal_var_p0_45_cap); (let __xal_var_ca_45_p1 := (webp_vp8_enc_geom_vp8_enc_cap_align __xal_var_max_45_out); (let __xal_var_growth_45_peak := (aFxAdd __xal_var_strip_45_bytes (aFxAdd (aFxMul (AVal.int 2) __xal_var_ca_45_p0) (aFxMul (AVal.int 2) __xal_var_ca_45_p1))); (let __xal_var_final_45_peak := (aFxAdd __xal_var_strip_45_bytes (aFxAdd __xal_var_ca_45_p0 (aFxMul (AVal.int 3) __xal_var_ca_45_p1))); (webp_vp8_enc_geom_max2 __xal_var_growth_45_peak __xal_var_final_45_peak)))))))))))
+
+def webp_vp8_enc_geom_vp8_enc_working_peak_typed (__xal_var_w : Int) (__xal_var_max_45_out : Int) : Int :=
+  (let __xal_var_mb_45_w := (aFxShrInt (aFxAddInt __xal_var_w 15) 4); (let __xal_var_strip_45_bytes := (aFxAddInt (aFxMulInt 512 __xal_var_mb_45_w) 16384); (let __xal_var_p0_45_cap := (webp_vp8_enc_geom_min2_typed 524287 __xal_var_max_45_out); (let __xal_var_ca_45_p0 := (webp_vp8_enc_geom_vp8_enc_cap_align_typed __xal_var_p0_45_cap); (let __xal_var_ca_45_p1 := (webp_vp8_enc_geom_vp8_enc_cap_align_typed __xal_var_max_45_out); (let __xal_var_growth_45_peak := (aFxAddInt __xal_var_strip_45_bytes (aFxAddInt (aFxMulInt 2 __xal_var_ca_45_p0) (aFxMulInt 2 __xal_var_ca_45_p1))); (let __xal_var_final_45_peak := (aFxAddInt __xal_var_strip_45_bytes (aFxAddInt __xal_var_ca_45_p0 (aFxMulInt 3 __xal_var_ca_45_p1))); (webp_vp8_enc_geom_max2_typed __xal_var_growth_45_peak __xal_var_final_45_peak))))))))
+
+/-- Alien type: (w : Int) -> (h : Int) -> (max_out : Int) -> (max_work : Int) -> Bool -/
+def webp_vp8_enc_geom_vp8_enc_working_bytes_ok (__xal_var_w : AVal) (__xal_var_h : AVal) (__xal_var_max_45_out : AVal) (__xal_var_max_45_work : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_h) (aGuard (aIn61 __xal_var_max_45_out) (aGuard (aIn61 __xal_var_max_45_work) (if aTruth (webp_vp8_enc_geom_vp8_enc_dims_ok __xal_var_w __xal_var_h) then (if aTruth (aFxGe __xal_var_max_45_out (AVal.int 1024)) then (if aTruth (aFxLe __xal_var_max_45_out (AVal.int 67108864)) then (if aTruth (aFxGe __xal_var_max_45_work (AVal.int 65536)) then (if aTruth (aFxLe __xal_var_max_45_work (AVal.int 268435456)) then (aFxLe (webp_vp8_enc_geom_vp8_enc_working_peak __xal_var_w __xal_var_max_45_out) __xal_var_max_45_work) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil)))))
+
+def webp_vp8_enc_geom_vp8_enc_working_bytes_ok_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_max_45_out : Int) (__xal_var_max_45_work : Int) : Bool :=
+  (if _h : (webp_vp8_enc_geom_vp8_enc_dims_ok_typed __xal_var_w __xal_var_h) then (if _h : (aFxWrap __xal_var_max_45_out) >= (aFxWrap 1024) then (if _h : (aFxWrap __xal_var_max_45_out) <= (aFxWrap 67108864) then (if _h : (aFxWrap __xal_var_max_45_work) >= (aFxWrap 65536) then (if _h : (aFxWrap __xal_var_max_45_work) <= (aFxWrap 268435456) then (decide ((aFxWrap (webp_vp8_enc_geom_vp8_enc_working_peak_typed __xal_var_w __xal_var_max_45_out)) <= (aFxWrap __xal_var_max_45_work))) else false) else false) else false) else false) else false)
+
 end MediaExtracted

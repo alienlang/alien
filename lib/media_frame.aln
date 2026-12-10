@@ -17,10 +17,11 @@
           sat-work sat-work-add sat-work-mul
           cap-align pow2-cap
           format-packed-channels format-is-yuv?
-          premultiply)
+          premultiply frame-orient)
 
   (import result :as res)
   (import media_geom :as mg)
+  (import media_exif_geom :as eg)
 
   ;; ---------------------------------------------------------------------------
   ;; Hard ceilings and conservative capacity / work arithmetic (Addendum 3 & 5.1)
@@ -560,4 +561,73 @@
                        ((out !u8-vec) (premul-rows! sbuf (plane-offset p0) (plane-row-stride p0)
                                                     (u8-vec-make nbytes 0) 0 w h))
                        (opl (make-Plane 0 0 (fxshl w 2) 4 w h 4)))
-                  (res/Ok (make-Frame w h 'rgba8-premul (vec out) (vec opl)))))))))))))
+                  (res/Ok (make-Frame w h 'rgba8-premul (vec out) (vec opl))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lossless packed-frame D4 EXIF orientation (Wave 11 Part A)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies one oriented row dy into affine dst using shared D4 mapping in media_exif_geom.
+  (def- orient-row! ((src u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64) (ori i64) (ch i64)
+                     (dst !u8-vec) (doff i64) (dx i64) (dw i64) (dy i64)) -> !u8-vec
+    (if (fx>= dx dw)
+      dst
+      (let* ((sx (eg/d4-map-x sw sh ori dx dy))
+             (sy (eg/d4-map-y sw sh ori dx dy))
+             (spos (fx+ soff (fx+ (fx* sy sstride) (fx* sx ch))))
+             (dpos (fx+ doff (fx* dx ch))))
+        (cond
+          ((fx= ch 4)
+           (orient-row! src soff sstride sw sh ori ch
+                        (u8-vec-set-u32 dst dpos (u8-vec-u32-at src spos)) doff (fx+ dx 1) dw dy))
+          ((fx= ch 1)
+           (orient-row! src soff sstride sw sh ori ch
+                        (u8-vec-set dst dpos (u8-vec-ref src spos)) doff (fx+ dx 1) dw dy))
+          (t
+           (let* (((d1 !u8-vec) (u8-vec-set dst dpos (u8-vec-ref src spos)))
+                  ((d2 !u8-vec) (u8-vec-set d1 (fx+ dpos 1) (u8-vec-ref src (fx+ spos 1))))
+                  ((d3 !u8-vec) (u8-vec-set d2 (fx+ dpos 2) (u8-vec-ref src (fx+ spos 2)))))
+             (orient-row! src soff sstride sw sh ori ch d3 doff (fx+ dx 1) dw dy)))))))
+
+  ;; Copies all oriented rows 0..dh-1 into tightly packed affine dst.
+  (def- orient-rows! ((src u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64) (ori i64) (ch i64)
+                      (dst !u8-vec) (dy i64) (dw i64) (dh i64) (dstride i64)) -> !u8-vec
+    (if (fx>= dy dh)
+      dst
+      (let (((d1 !u8-vec) (orient-row! src soff sstride sw sh ori ch dst (fx* dy dstride) 0 dw dy)))
+        (orient-rows! src soff sstride sw sh ori ch d1 (fx+ dy 1) dw dh dstride))))
+
+  ;; Applies lossless D4 EXIF orientation 1..8 to a packed 8-bit Frame, always returning a fresh tightly packed Frame.
+  (def frame-orient ((f Frame) (orientation i64) (fl FrameLimits) (pl PipelineLimits)) -> (res/Result Frame str)
+    (let* ((fmt (frame-format f))
+           (ch (format-packed-channels fmt)))
+      (cond
+        ((fx<= ch 0) (res/Err "media: frame-orient requires packed 8-bit format"))
+        ((or (fx< orientation 1) (fx> orientation 8)) (res/Err "media: invalid EXIF orientation"))
+        (t
+         (let* ((sw (frame-width f))
+                (sh (frame-height f))
+                (dw (eg/d4-dst-w sw sh orientation))
+                (dh (eg/d4-dst-h sw sh orientation))
+                (nbytes (mg/check-dims-bytes dw dh ch 8
+                          (framelimits-max-width fl) (framelimits-max-height fl)
+                          (framelimits-max-pixels fl) (framelimits-max-bytes fl))))
+           (cond
+             ((fx< nbytes 0) (res/Err "media: frame-orient output exceeds frame limits"))
+             ((fx> nbytes 268435456) (res/Err "media: frame-orient output exceeds 256 MiB single-vector limit"))
+             (t
+              (let ((wb (sat-bytes-add (cap-align nbytes) (media-frame-meta-bytes)))
+                    (wk (sat-work-mul (sat-work-mul dw dh) ch)))
+                (cond
+                  ((fx> wb (pipelinelimits-max-working-bytes pl))
+                   (res/Err "media: frame-orient working bytes exceed limit"))
+                  ((fx> wk (pipelinelimits-max-work pl))
+                   (res/Err "media: frame-orient work exceeds limit"))
+                  (t
+                   (let* ((p0 (at (frame-planes f) 0))
+                          (sbuf (at (frame-buffers f) (plane-slot p0)))
+                          (dstride (fx* dw ch))
+                          ((out !u8-vec) (orient-rows! sbuf (plane-offset p0) (plane-row-stride p0)
+                                                       sw sh orientation ch (u8-vec-make nbytes 0) 0 dw dh dstride))
+                          (opl (make-Plane 0 0 dstride ch dw dh ch)))
+                     (res/Ok (make-Frame dw dh fmt (vec out) (vec opl)))))))))))))))

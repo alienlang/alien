@@ -1,0 +1,78 @@
+;;; Pure scalar RFC 6386 VP8 encoder geometry, quality curve, bool-coder step, and memory bounds (Lean P16).
+
+(module webp_vp8_enc_geom
+  (export vp8-enc-dims-ok vp8-enc-quality-to-qindex
+          vp8-enc-bool-split vp8-enc-bool-step-range
+          vp8-enc-riff-padded-len vp8-enc-final-caps-ok
+          vp8-enc-cap-align vp8-enc-working-peak vp8-enc-working-bytes-ok)
+
+  ;; Smaller of two signed fixnums.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two signed fixnums.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; True iff VP8 keyframe dimensions lie within the 14-bit RFC 6386 range [1, 16383].
+  (def vp8-enc-dims-ok ((w i64) (h i64)) -> bool
+    (and (fx>= w 1) (fx<= w 16383) (fx>= h 1) (fx<= h 16383)))
+
+  ;; Maps quality in [0, 100] monotonically onto VP8 quantizer index [0, 127] (100->0, 75->32, 50->64, 0->127).
+  (def vp8-enc-quality-to-qindex ((q i64)) -> i64
+    (let ((cq (cond ((fx< q 0) 0) ((fx> q 100) 100) (t q))))
+      (if (fx>= cq 50)
+        (fx/ (fx* (fx- 100 cq) 64) 50)
+        (fx- 127 (fx/ (fx* cq 63) 50)))))
+
+  ;; Computes RFC 6386 Section 7.3 Boolean encoder split = 1 + (((range - 1) * prob) >> 8).
+  (def vp8-enc-bool-split ((rng i64) (prob i64)) -> i64
+    (fx+ 1 (fxshr (fx* (fx- rng 1) prob) 8)))
+
+  ;; Computes post-symbol unnormalized range for RFC 6386 Section 7.3 (bit=0 -> split, bit!=0 -> rng - split).
+  (def vp8-enc-bool-step-range ((rng i64) (prob i64) (bit i64)) -> i64
+    (let ((sp (vp8-enc-bool-split rng prob)))
+      (if (fx= bit 0) sp (fx- rng sp))))
+
+  ;; Rounds a non-negative VP8 chunk payload length up to an even RIFF byte length, or returns -1 if negative.
+  (def vp8-enc-riff-padded-len ((vp8-payload-len i64)) -> i64
+    (if (fx< vp8-payload-len 0)
+      -1
+      (fx+ vp8-payload-len (fxand vp8-payload-len 1))))
+
+  ;; Validates final VP8 keyframe dimensions, 19-bit Partition 0 cap (<= 524,287), and RIFF total <= max-out <= 64 MiB.
+  (def vp8-enc-final-caps-ok ((w i64) (h i64) (part0-len i64) (part1-len i64) (max-out i64)) -> bool
+    (if (and (vp8-enc-dims-ok w h)
+             (fx>= part0-len 0) (fx<= part0-len 524287)
+             (fx>= part1-len 0)
+             (fx>= max-out 1024) (fx<= max-out 67108864)
+             (fx<= part1-len max-out))
+      (let* ((payload (fx+ 10 (fx+ part0-len part1-len)))
+             (padded (vp8-enc-riff-padded-len payload)))
+        (and (fx>= padded 10)
+             (fx<= (fx+ 20 padded) max-out)))
+      nil))
+
+  ;; Conservative heap backing capacity matching media_frame/cap-align: ((n + 63) / 64) * 64 + 64 for n > 0.
+  (def vp8-enc-cap-align ((n i64)) -> i64
+    (if (fx<= n 0)
+      0
+      (fx+ (fx* (fx/ (fx+ n 63) 64) 64) 64)))
+
+  ;; Computes conservative peak working bytes max(growth_peak, final_peak) for a validated (w, max-out) pair.
+  (def vp8-enc-working-peak ((w i64) (max-out i64)) -> i64
+    (let* ((mb-w (fxshr (fx+ w 15) 4))
+           (strip-bytes (fx+ (fx* 512 mb-w) 16384))
+           (p0-cap (min2 524287 max-out))
+           (ca-p0 (vp8-enc-cap-align p0-cap))
+           (ca-p1 (vp8-enc-cap-align max-out))
+           (growth-peak (fx+ strip-bytes (fx+ (fx* 2 ca-p0) (fx* 2 ca-p1))))
+           (final-peak (fx+ strip-bytes (fx+ ca-p0 (fx* 3 ca-p1)))))
+      (max2 growth-peak final-peak)))
+
+  ;; True iff VP8 encoder working-memory peak max(growth_peak, final_peak) fits within [65536, 268435456] and max-work.
+  (def vp8-enc-working-bytes-ok ((w i64) (h i64) (max-out i64) (max-work i64)) -> bool
+    (and (vp8-enc-dims-ok w h)
+         (fx>= max-out 1024) (fx<= max-out 67108864)
+         (fx>= max-work 65536) (fx<= max-work 268435456)
+         (fx<= (vp8-enc-working-peak w max-out) max-work))))

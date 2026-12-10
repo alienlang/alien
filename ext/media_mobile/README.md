@@ -1,0 +1,33 @@
+# Alien Mobile Media SDK (`ext/media_mobile/`)
+
+Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK for Alien Mobile Media.
+
+## Profiles
+
+- **Decode-only (`AMM_PROFILE=0`, default):** PNG, WebP (lossless, VP8 lossy, animated), JPEG, GIF, BMP decoding plus unified EXIF orientation and lossless D4 auto-orient. Zero transitive dependency on encoders or camera-pipeline modules.
+- **Full (`AMM_PROFILE=1`):** Adds PNG, WebP lossless, WebP VP8 lossy, and Baseline JPEG encoding plus NV21 camera grading.
+
+## Frozen Error Codes (`AmmError`)
+
+- `0` (`AMM_OK`): Success.
+- `1` (`AMM_ERR_INVALID_ARG`): Invalid pointer, span, struct size, scalar, or overlapping buffer.
+- `2` (`AMM_ERR_UNSUPPORTED_FORMAT`): Unknown or unsupported container format.
+- `3` (`AMM_ERR_LIMIT_EXCEEDED`): Dimension, pixel, byte, frame, input, or output limit exceeded.
+- `4` (`AMM_ERR_CORRUPT_INPUT`): Malformed container, EXIF, or codec bitstream.
+- `5` (`AMM_ERR_OOM`): Output allocation failure.
+- `6` (`AMM_ERR_ENCODE_FAILED`): Encoder failure.
+- `7` (`AMM_ERR_PROFILE_DISABLED`): Operation unavailable in `AMM_PROFILE=0` decode-only build.
+- `8` (`AMM_ERR_TRAPPED`): Recoverable runtime trap; runtime is latched fail-closed until `amm_shutdown()`.
+- `9` (`AMM_ERR_SHUTDOWN`): Runtime has been shut down or disposed.
+
+## Building
+
+- **Native C11 (decode-only):**
+  - `build/alien --lib-dir lib --out-obj /tmp/amm_decode.o --lib --strict-types --strict-c-abi --lib-prefix amm_ --file lib/media_ffi_decode_native.aln`
+  - `gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core ext/media_mobile/core/amm_core.c /tmp/amm_decode.o -lpthread -lm`
+- **Native C11 (full):**
+  - `build/alien --lib-dir lib --out-obj /tmp/amm_full.o --lib --strict-types --strict-c-abi --lib-prefix amm_ --file lib/media_ffi_full_native.aln`
+  - `gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Iext/media_mobile/core ext/media_mobile/core/amm_core.c /tmp/amm_full.o -lpthread -lm`
+- **Apple XCFramework (3 arm64 slices):** `./ext/media_mobile/ios/build_xcframework.aln` (prints `[SKIP]` off macOS or without Xcode).
+- **Android 15 (16 KiB-aligned JNI `.so`):** `./ext/media_mobile/android/build_aar.aln` (prints `[SKIP]` without Android NDK).
+- **Web / Wasm32 (zero-import):** `./ext/media_mobile/web/build_web.aln <out_dir>` and `node ext/media_mobile/web/test_web_sdk.mjs <out_dir>`.

@@ -1,0 +1,197 @@
+;;; lib/media_exif_tiff.aln -- Pure WebP-free TIFF IFD0 and JPEG APP1 EXIF orientation parser.
+;;; Pure (--caps none --strict-types), zero WebP/encoder/camera imports.
+
+(module media_exif_tiff
+  (export exif-parse-tiff-orientation-opt
+          exif-parse-tiff-orientation
+          exif-parse-tiff-orientation-u8
+          exif-jpeg-orientation)
+
+  (import result :as res)
+  (import media_exif_geom :as eg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte-order readers for str and u8-vec spans
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads unsigned 16-bit integer at s[p..p+2) in little-endian (is-le=t) or big-endian order.
+  (def- rd16-str ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le
+      (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
+      (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1)))))
+
+  ;; Reads unsigned 32-bit integer at s[p..p+4) in little-endian (is-le=t) or big-endian order.
+  (def- rd32-str ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le
+      (bytes-u32-at s p)
+      (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16))
+            (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3))))))
+
+  ;; Reads unsigned 16-bit integer at v[p..p+2) in little-endian (is-le=t) or big-endian order.
+  (def- rd16-u8 ((v u8-vec) (p i64) (is-le bool)) -> i64
+    (if is-le
+      (fxor (u8-vec-ref v p) (fxshl (u8-vec-ref v (fx+ p 1)) 8))
+      (fxor (fxshl (u8-vec-ref v p) 8) (u8-vec-ref v (fx+ p 1)))))
+
+  ;; Reads unsigned 32-bit integer at v[p..p+4) in little-endian (is-le=t) or big-endian order.
+  (def- rd32-u8 ((v u8-vec) (p i64) (is-le bool)) -> i64
+    (if is-le
+      (fxor (fxor (u8-vec-ref v p) (fxshl (u8-vec-ref v (fx+ p 1)) 8))
+            (fxor (fxshl (u8-vec-ref v (fx+ p 2)) 16) (fxshl (u8-vec-ref v (fx+ p 3)) 24)))
+      (fxor (fxor (fxshl (u8-vec-ref v p) 24) (fxshl (u8-vec-ref v (fx+ p 1)) 16))
+            (fxor (fxshl (u8-vec-ref v (fx+ p 2)) 8) (u8-vec-ref v (fx+ p 3))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Two-stage TIFF IFD0 orientation parser (str and u8-vec paths)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans validated IFD0 entries 0..count-1 in str for first tag 0x0112; returns Ok 0 when absent.
+  (def- scan-ifd0-str ((buf str) (base i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
+    (if (fx>= i count)
+      (res/Ok 0)
+      (let* ((p (fx+ base (fx* i 12)))
+             (tag (rd16-str buf p is-le)))
+        (if (fx= tag 274)
+          (let ((ty (rd16-str buf (fx+ p 2) is-le))
+                (cnt (rd32-str buf (fx+ p 4) is-le)))
+            (if (and (fx= ty 3) (fx= cnt 1))
+              (let ((v (rd16-str buf (fx+ p 8) is-le)))
+                (if (and (fx>= v 1) (fx<= v 8))
+                  (res/Ok v)
+                  (res/Err "exif: invalid orientation tag")))
+              (res/Err "exif: invalid orientation tag")))
+          (scan-ifd0-str buf base (fx+ i 1) count is-le)))))
+
+  ;; Parses TIFF IFD0 orientation from buf[off..off+len); returns Ok 0 if tag 0x0112 is absent, Ok 1..8, or Err.
+  (def exif-parse-tiff-orientation-opt ((buf str) (off i64) (slen i64)) -> (res/Result i64 str)
+    (let ((blen (len buf)))
+      (if (not (eg/exif-tiff-slice-ok blen off slen))
+        (res/Err "exif: invalid TIFF slice")
+        (let* ((eff-len (if (fx> slen 65536) 65536 slen))
+               (b0 (byte buf off))
+               (b1 (byte buf (fx+ off 1)))
+               (is-le (and (fx= b0 73) (fx= b1 73)))
+               (is-be (and (fx= b0 77) (fx= b1 77))))
+          (if (not (or is-le is-be))
+            (res/Err "exif: invalid TIFF byte order")
+            (let ((magic (rd16-str buf (fx+ off 2) is-le))
+                  (ifd0-off (rd32-str buf (fx+ off 4) is-le)))
+              (cond
+                ((not (fx= magic 42)) (res/Err "exif: invalid TIFF magic"))
+                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))
+                 (res/Err "exif: invalid IFD0 offset"))
+                (t (let ((cnt (rd16-str buf (fx+ off ifd0-off) is-le)))
+                     (if (not (eg/exif-ifd-entries-ok blen off eff-len ifd0-off cnt))
+                       (res/Err "exif: invalid IFD0 entry count or bounds")
+                       (scan-ifd0-str buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le)))))))))))
+
+  ;; Parses TIFF IFD0 orientation from str slice, mapping absent tag 0x0112 to Ok 1.
+  (def exif-parse-tiff-orientation ((buf str) (off i64) (slen i64)) -> (res/Result i64 str)
+    (match (exif-parse-tiff-orientation-opt buf off slen)
+      ((res/Err e) (res/Err e))
+      ((res/Ok o) (res/Ok (if (fx= o 0) 1 o)))))
+
+  ;; Scans validated IFD0 entries 0..count-1 in u8-vec for first tag 0x0112; returns Ok 1 when absent.
+  (def- scan-ifd0-u8 ((buf u8-vec) (base i64) (i i64) (count i64) (is-le bool)) -> (res/Result i64 str)
+    (if (fx>= i count)
+      (res/Ok 1)
+      (let* ((p (fx+ base (fx* i 12)))
+             (tag (rd16-u8 buf p is-le)))
+        (if (fx= tag 274)
+          (let ((ty (rd16-u8 buf (fx+ p 2) is-le))
+                (cnt (rd32-u8 buf (fx+ p 4) is-le)))
+            (if (and (fx= ty 3) (fx= cnt 1))
+              (let ((v (rd16-u8 buf (fx+ p 8) is-le)))
+                (if (and (fx>= v 1) (fx<= v 8))
+                  (res/Ok v)
+                  (res/Err "exif: invalid orientation tag")))
+              (res/Err "exif: invalid orientation tag")))
+          (scan-ifd0-u8 buf base (fx+ i 1) count is-le)))))
+
+  ;; Parses TIFF IFD0 orientation from u8-vec[off..off+len), mapping absent tag 0x0112 to Ok 1.
+  (def exif-parse-tiff-orientation-u8 ((buf u8-vec) (off i64) (slen i64)) -> (res/Result i64 str)
+    (let ((blen (u8-vec-len buf)))
+      (if (not (eg/exif-tiff-slice-ok blen off slen))
+        (res/Err "exif: invalid TIFF slice")
+        (let* ((eff-len (if (fx> slen 65536) 65536 slen))
+               (b0 (u8-vec-ref buf off))
+               (b1 (u8-vec-ref buf (fx+ off 1)))
+               (is-le (and (fx= b0 73) (fx= b1 73)))
+               (is-be (and (fx= b0 77) (fx= b1 77))))
+          (if (not (or is-le is-be))
+            (res/Err "exif: invalid TIFF byte order")
+            (let ((magic (rd16-u8 buf (fx+ off 2) is-le))
+                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))
+              (cond
+                ((not (fx= magic 42)) (res/Err "exif: invalid TIFF magic"))
+                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))
+                 (res/Err "exif: invalid IFD0 offset"))
+                (t (let ((cnt (rd16-u8 buf (fx+ off ifd0-off) is-le)))
+                     (if (not (eg/exif-ifd-entries-ok blen off eff-len ifd0-off cnt))
+                       (res/Err "exif: invalid IFD0 entry count or bounds")
+                       (scan-ifd0-u8 buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded JPEG APP1 scanner (<= 256 segments, <= 1,048,576 pre-SOS bytes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Skips consecutive 0xFF fill bytes strictly below the 1 MiB exclusive cap; returns marker index, -1 EOF, or -2 cap.
+  (def- skip-ff ((data str) (n i64) (pos i64)) -> i64
+    (cond
+      ((fx>= pos 1048576) -2)
+      ((fx>= pos n) -1)
+      ((fx= (byte data pos) 255) (skip-ff data n (fx+ pos 1)))
+      (t pos)))
+
+  ;; Skips stuffed pre-SOS bytes after 0xFF 0x00 to the next 0xFF marker prefix within the 1 MiB cap (matching jpeg.aln).
+  (def- skip-to-ff ((data str) (n i64) (pos i64)) -> i64
+    (cond
+      ((fx>= pos 1048576) -2)
+      ((fx>= pos n) -1)
+      ((fx= (byte data pos) 255) pos)
+      (t (skip-to-ff data n (fx+ pos 1)))))
+
+  ;; Walks pre-SOS JPEG markers looking for the first "Exif\0\0" APP1 segment within 256 segments and 1 MiB.
+  (def- scan-jpeg-app1 ((data str) (n i64) (pos i64) (segs i64)) -> (res/Result i64 str)
+    (cond
+      ((fx>= pos 1048576) (res/Err "exif: JPEG header byte limit exceeded"))
+      ((fx>= pos n) (res/Err "exif: truncated JPEG header"))
+      ((not (fx= (byte data pos) 255)) (res/Err "exif: expected JPEG marker prefix"))
+      (t (let ((mp (skip-ff data n (fx+ pos 1))))
+           (cond
+             ((fx= mp -2) (res/Err "exif: JPEG header byte limit exceeded"))
+             ((fx< mp 0) (res/Err "exif: truncated JPEG marker"))
+             (t (let ((mk (byte data mp))
+                      (p1 (fx+ mp 1)))
+                  (cond
+                    ((fx= mk 0)
+                     (let ((np (skip-to-ff data n p1)))
+                       (cond
+                         ((fx= np -2) (res/Err "exif: JPEG header byte limit exceeded"))
+                         ((fx< np 0) (res/Err "exif: truncated JPEG header"))
+                         (t (scan-jpeg-app1 data n np segs)))))
+                    ((or (fx= mk 217) (fx= mk 218)) (res/Ok 1))
+                    ((or (fx= mk 1) (fx= mk 216) (and (fx>= mk 208) (fx<= mk 215)))
+                     (scan-jpeg-app1 data n p1 segs))
+                    ((fx>= segs 256) (res/Err "exif: JPEG header segment limit exceeded"))
+                    ((fx> (fx+ p1 2) 1048576) (res/Err "exif: JPEG header byte limit exceeded"))
+                    ((fx> (fx+ p1 2) n) (res/Err "exif: truncated JPEG segment length"))
+                    (t (let* ((seg-len (fxor (fxshl (byte data p1) 8) (byte data (fx+ p1 1))))
+                              (seg-end (fx+ p1 seg-len)))
+                         (cond
+                           ((fx< seg-len 2) (res/Err "exif: invalid JPEG segment length"))
+                           ((fx> seg-end n) (res/Err "exif: truncated JPEG segment"))
+                           ((fx> seg-end 1048576) (res/Err "exif: JPEG header byte limit exceeded"))
+                           (t (let ((off (fx+ p1 2))
+                                    (plen (fx- seg-len 2)))
+                                (if (and (fx= mk 225) (fx>= plen 6) (string-eq-at data off "Exif")
+                                         (fx= (byte data (fx+ off 4)) 0) (fx= (byte data (fx+ off 5)) 0))
+                                  (exif-parse-tiff-orientation data (fx+ off 6) (fx- plen 6))
+                                  (scan-jpeg-app1 data n seg-end (fx+ segs 1))))))))))))))))
+
+  ;; Strictly parses EXIF orientation (1..8) from a JPEG stream before SOS; returns Ok 1 when absent.
+  (def exif-jpeg-orientation ((data str)) -> (res/Result i64 str)
+    (let ((n (len data)))
+      (if (or (fx< n 2) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+        (res/Err "exif: invalid JPEG SOI")
+        (scan-jpeg-app1 data n 2 0)))))
