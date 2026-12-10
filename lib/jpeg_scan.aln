@@ -472,16 +472,29 @@
   ;; Generic multi-component baseline MCU loop (hoisted per-component tables)
   ;; ---------------------------------------------------------------------------
 
+  ;; Pre-builds one BlkDec per SOS component so the generic baseline MCU loop allocates zero per-MCU tables.
+  (def- build-scan-bds ((ctx ScanCtx) (zz i64-vec) (sj i64) (acc (list BlkDec))) -> (vec BlkDec)
+    (if (fx>= sj (scanctx-ns ctx))
+      (apply vec (reverse acc))
+      (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
+             (td (i64-vec-ref (scanctx-sc-td ctx) sj))
+             (ta (i64-vec-ref (scanctx-sc-ta ctx) sj))
+             (bd (make-blkdec (scanctx-data ctx) (scanctx-end ctx)
+                              (vec-ref (scanctx-dc-tabs ctx) td)
+                              (vec-ref (scanctx-ac-tabs ctx) ta)
+                              (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) ci)) zz))))
+        (build-scan-bds ctx zz (fx+ sj 1) (cons bd acc)))))
+
   ;; Decodes all hi*vi blocks of component ci inside MCU (mx, my) into packed plane p0..p3.
-  (def- base-comp-grid ((ctx ScanCtx) (zz i64-vec) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
+  (def- base-comp-grid ((ctx ScanCtx) (bds (vec BlkDec)) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
                         (rst-idx i64) (todo i64) (sj i64) (ci i64) (bd BlkDec)
                         (stride4 i64) (hi i64) (vi i64) (bx i64) (by i64) (st !i64-vec)
                         (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
     (cond
       ((fx>= by vi)
-       (base-mcu-comps ctx zz y-off mx my mcu tot-mcu rst-idx todo (fx+ sj 1) st p0 p1 p2 p3))
+       (base-mcu-comps ctx bds y-off mx my mcu tot-mcu rst-idx todo (fx+ sj 1) st p0 p1 p2 p3))
       ((fx>= bx hi)
-       (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
+       (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
                        0 (fx+ by 1) st p0 p1 p2 p3))
       (t (let (((s1 !i64-vec) (base-decode-blk bd ci st)))
            (if (not (fx= (i64-vec-ref s1 5) 0))
@@ -492,37 +505,32 @@
                (cond
                  ((fx= ci 0)
                   (let (((q0 !i32-vec) (emit-blk-i32 p0 base4 stride4 s1)))
-                    (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
+                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
                                     (fx+ bx 1) by s1 q0 p1 p2 p3)))
                  ((fx= ci 1)
                   (let (((q1 !i32-vec) (emit-blk-i32 p1 base4 stride4 s1)))
-                    (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
+                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
                                     (fx+ bx 1) by s1 p0 q1 p2 p3)))
                  ((fx= ci 2)
                   (let (((q2 !i32-vec) (emit-blk-i32 p2 base4 stride4 s1)))
-                    (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
+                    (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
                                     (fx+ bx 1) by s1 p0 p1 q2 p3)))
                  (t (let (((q3 !i32-vec) (emit-blk-i32 p3 base4 stride4 s1)))
-                      (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
+                      (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi
                                       (fx+ bx 1) by s1 p0 p1 p2 q3))))))))))
 
   ;; Generic MCU loop for baseline scans (supports both full-frame and single-DRI-band decoding via y-off and dri=0).
-  (def- base-mcu-comps ((ctx ScanCtx) (zz i64-vec) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
+  (def- base-mcu-comps ((ctx ScanCtx) (bds (vec BlkDec)) (y-off i64) (mx i64) (my i64) (mcu i64) (tot-mcu i64)
                         (rst-idx i64) (todo i64) (sj i64) (st !i64-vec) (p0 !i32-vec) (p1 !i32-vec)
                         (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
     (let ((ns (scanctx-ns ctx)))
       (if (fx< sj ns)
         (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
-               (td (i64-vec-ref (scanctx-sc-td ctx) sj))
-               (ta (i64-vec-ref (scanctx-sc-ta ctx) sj))
-               (bd (make-blkdec (scanctx-data ctx) (scanctx-end ctx)
-                                (vec-ref (scanctx-dc-tabs ctx) td)
-                                (vec-ref (scanctx-ac-tabs ctx) ta)
-                                (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) ci)) zz)))
+               (bd (vec-ref bds sj))
                (stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
                (hi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-h ctx) ci)))
                (vi (if (fx= ns 1) 1 (i64-vec-ref (scanctx-comp-v ctx) ci))))
-          (base-comp-grid ctx zz y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi 0 0
+          (base-comp-grid ctx bds y-off mx my mcu tot-mcu rst-idx todo sj ci bd stride4 hi vi 0 0
                           st p0 p1 p2 p3))
         (let ((nmcu (fx+ mcu 1)))
           (if (fx>= nmcu tot-mcu)
@@ -537,9 +545,9 @@
                 (let (((s1 !i64-vec) (consume-rst-st (scanctx-data ctx) (scanctx-end ctx) rst-idx st)))
                   (if (not (fx= (i64-vec-ref s1 5) 0))
                     (res/Err (scan-err-msg (i64-vec-ref s1 5)))
-                    (base-mcu-comps ctx zz y-off nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0
+                    (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu (fxand (fx+ rst-idx 1) 7) dri 0
                                     s1 p0 p1 p2 p3)))
-                (base-mcu-comps ctx zz y-off nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0
+                (base-mcu-comps ctx bds y-off nmx nmy nmcu tot-mcu rst-idx (if (fx> dri 0) (fx- todo 1) 0) 0
                                 st p0 p1 p2 p3))))))))
 
   ;; Specialized 4:4:4 baseline MCU loop (3 components, 1x1 sampling, hoisted BlkDecs, zero ScanCtx loads).
@@ -628,7 +636,7 @@
          (base-mcu-444-loop bd0 bd1 bd2 (fxshl (i64-vec-ref bw 0) 1) (fxshl (i64-vec-ref bw 1) 1)
                             (fxshl (i64-vec-ref bw 2) 1) (scanctx-mcu-cols ctx) (scanctx-dri ctx)
                             y-off 0 y-off 0 tot 0 (scanctx-dri ctx) (make-scan-st pos) p0 p1 p2 p3)))
-      (t (base-mcu-comps ctx zz y-off 0 y-off 0 tot 0 (scanctx-dri ctx) 0 (make-scan-st pos) p0 p1 p2 p3))))
+      (t (base-mcu-comps ctx (build-scan-bds ctx zz 0 nil) y-off 0 y-off 0 tot 0 (scanctx-dri ctx) 0 (make-scan-st pos) p0 p1 p2 p3))))
 
   ;; ---------------------------------------------------------------------------
   ;; Parallel restart-interval baseline decoding (exact band-end bounds + single-comp & interleaved DRI)
