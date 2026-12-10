@@ -392,7 +392,7 @@
          (w-cl (closure-bfs root memo (get memo "@bpk_wasm") nil nil))
          (s1-paths (cons s1-path (mods-to-paths root (car s1-cl) nil)))
          (trap-hit (paths-find-trap s1-paths))
-         (no-s1-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os/boot_stage1") (car s1-cl) (list "stage1.aln" "stage1_test.aln")))
+         (no-s1-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os/boot_stage1") (car s1-cl) (list "stage1.aln" "stage1_test.aln" "stage1_kvm_leaves.aln")))
          (no-w-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os") (car w-cl) nil))
          (ok t)
          (ok (chk (equal err "") (cat "M2 Section 2.2/2.3 real closures failed: " err) ok))
