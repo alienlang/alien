@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 23 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,8 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -151,30 +153,91 @@ func xaDwaLdstWbP(w any, pair any) any {
 	}
 }
 
-// Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-// write-back to sp (kind 13), or nil (plain).
+// True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+// accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+func xaDwaLdstWritesX29P(w any, pair any) any {
+	rt := (w & 31)
+	rt2 := (alShr(w, 10) & 31)
+	rs := (alShr(w, 16) & 31)
+	v := (!((w & 67108864) == 0))
+	load := (!((w & 4194304) == 0))
+	if alTruthy(v) {
+		return nil
+	} else if alTruthy(pair) {
+		return alAnd(load, func() any { return ((rt == 29) || (rt2 == 29)) })
+	} else if ((w & 1056964608) == 134217728) {
+		if ((w & 10485760) == 10485760) {
+			return (rs == 29)
+		} else if ((w & 2157969408) == 2097152) {
+			return ((rs & 30) == 28)
+		} else if alTruthy(load) {
+			return ((rt == 29) || ((!((w & 2097152) == 0)) && (rt2 == 29)))
+		} else {
+			return (rs == 29)
+		}
+	} else if (!(rt == 29)) {
+		return nil
+	} else if ((w & 1006632960) == 939524096) {
+		return ((!((w & 12582912) == 0)) || ((w & 991955968) == 941621248) || ((w & 991953920) == 941622272))
+	} else if ((w & 1056964608) == 419430400) {
+		return (!((w & 12582912) == 0))
+	} else if ((w & 1006632960) == 402653184) {
+		return (!(alShr(w, 30) == 3))
+	} else {
+		return nil
+	}
+}
+
+// True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+// conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+func xaDwaFpWritesGprP(w any) any {
+	opc := (alShr(w, 16) & 7)
+	if ((w & 1595997184) == 505413632) {
+		return ((opc < 2) || (opc == 4) || (opc == 5) || (opc == 6))
+	} else if ((w & 1595932672) == 503316480) {
+		return (opc < 2)
+	} else {
+		return (((w & 3219192832) == 234892288) || ((w & 3219192832) == 234896384))
+	}
+}
+
+// Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+// write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
 func xaDwaClsLdst(w any) any {
 	rt := (w & 31)
 	rn := (alShr(w, 5) & 31)
 	rt2 := (alShr(w, 10) & 31)
-	pair := ((w & 973078528) == 671088640)
-	load := (!((w & 4194304) == 0))
-	if ((w & 4290805759) == 2843769853) {
-		return xaDwcPk(4, 19, alWrap((-8 * xaDwaSext((alShr(w, 15) & 127), 7))))
-	} else if ((w & 4290805759) == 2831186941) {
-		return xaDwcPk(4, 20, alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7))))
-	} else if (alTruthy(pair) && alTruthy(load) && ((rt == 29) || (rt2 == 29))) {
-		return xaDwcPk(4, 14, 0)
-	} else if ((!alTruthy(pair)) &&
-		(rt == 29) &&
-		((alTruthy(load) && ((w & 1006632960) == 939524096)) || ((w & 991953920) == 941622272))) {
-		return xaDwcPk(4, 14, 0)
-	} else if ((rn == 29) && alTruthy(xaDwaLdstWbP(w, pair))) {
-		return xaDwcPk(4, 14, 0)
-	} else if ((rn == 31) && alTruthy(xaDwaLdstWbP(w, pair))) {
-		return xaDwcPk(4, 13, 0)
-	} else {
+	rs := (alShr(w, 16) & 31)
+	if ((!(rn == 31)) && (!(rn == 29)) && (!(rt == 29)) && (!(rt2 == 29)) && (!((rs & 30) == 28))) {
 		return nil
+	} else {
+		pair := ((w & 973078528) == 671088640)
+		wb := func() any { if ((rn == 29) || (rn == 31)) { return xaDwaLdstWbP(w, pair) }; return nil }()
+		wFp := alOr(
+			alAnd((rn == 29), func() any { return wb }),
+			func() any {
+				return alAnd(
+					((rt == 29) || (rt2 == 29) || ((rs & 30) == 28)),
+					func() any {
+						return xaDwaLdstWritesX29P(w, pair)
+					},
+				)
+			},
+		)
+		wSp := alAnd((rn == 31), func() any { return wb })
+		if ((w & 4290805759) == 2843769853) {
+			return xaDwcPk(4, 19, alWrap((-8 * xaDwaSext((alShr(w, 15) & 127), 7))))
+		} else if ((w & 4290805759) == 2831186941) {
+			return xaDwcPk(4, 20, alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7))))
+		} else if (alTruthy(wFp) && alTruthy(wSp)) {
+			return xaDwcPk(4, 15, 0)
+		} else if alTruthy(wFp) {
+			return xaDwcPk(4, 14, 0)
+		} else if alTruthy(wSp) {
+			return xaDwcPk(4, 13, 0)
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -208,12 +271,52 @@ func xaDwaDecode(s any, i any, end any) any {
 			}
 		} else if (((op0 & 7) == 5) && ((w & 31) == 29)) {
 			return xaDwcPk(4, 14, 0)
+		} else if (((op0 & 7) == 7) && ((w & 31) == 29) && alTruthy(xaDwaFpWritesGprP(w))) {
+			return xaDwcPk(4, 14, 0)
 		} else {
 			if (alShr(w, 16) == 0) {
 				return xaDwcPk(4, 12, 0)
 			} else {
 				return xaDwcPk(4, 0, 0)
 			}
+		}
+	}
+}
+
+// Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+// `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+// branch landing on the `bl` or `ldp`.
+func xaDwaMarkCallBrackets(evs any, fnlen any, tgts any, acc any) any {
+	if (evs == nil) {
+		return reverse(acc)
+	} else {
+		e0 := alHead(evs)
+		r1 := alTail(evs)
+		e1 := func() any { if pairp(r1) { return alHead(r1) }; return nil }()
+		r2 := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		e2 := func() any { if pairp(r2) { return alHead(r2) }; return nil }()
+		p0 := alHead(e0)
+		pk0 := alTail(e0)
+		if (pairp(e1) &&
+			pairp(e2) &&
+			(xaDwcPkKind(pk0) == 19) &&
+			(xaDwcPkArg(pk0) == 16) &&
+			(alHead(e1) == alWrap((p0 + 4))) &&
+			(xaDwcPkKind(alTail(e1)) == 18) &&
+			(xaDwcEvTarget(e1, fnlen, true) < 0) &&
+			(!(alTruthy(xaDwcCsTargetInP(tgts, alWrap((p0 + 4)))))) &&
+			(alHead(e2) == alWrap((p0 + 8))) &&
+			(xaDwcPkKind(alTail(e2)) == 20) &&
+			(xaDwcPkArg(alTail(e2)) == 16) &&
+			(!(alTruthy(xaDwcCsTargetInP(tgts, alWrap((p0 + 8))))))) {
+			return xaDwaMarkCallBrackets(
+				alTail(r2),
+				fnlen,
+				tgts,
+				alCons(alCons(alHead(e2), xaDwcPk(4, 22, 16)), alCons(e1, alCons(e0, acc))),
+			)
+		} else {
+			return xaDwaMarkCallBrackets(r1, fnlen, tgts, alCons(e0, acc))
 		}
 	}
 }
@@ -243,7 +346,8 @@ func xaDwaPreCleanP(s any, off any, i any, end any) any {
 	}
 }
 
-// First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+// First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+// (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 func xaDwaFindStp(evs any) any {
 	if (evs == nil) {
 		return nil
@@ -251,7 +355,15 @@ func xaDwaFindStp(evs any) any {
 		pk := alTail(alHead(evs))
 		return ((xaDwcPkKind(pk) == 19) && (xaDwcPkArg(pk) > 0) && ((xaDwcPkArg(pk) & 7) == 0))
 	}()) {
-		return alHead(evs)
+		r1 := alTail(evs)
+		r2 := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		if (pairp(r2) &&
+			(xaDwcPkKind(alTail(alHead(r2))) == 22) &&
+			(alHead(alHead(r2)) == alWrap((alHead(alHead(evs)) + 8)))) {
+			return xaDwaFindStp(alTail(r2))
+		} else {
+			return alHead(evs)
+		}
 	} else {
 		return xaDwaFindStp(alTail(evs))
 	}

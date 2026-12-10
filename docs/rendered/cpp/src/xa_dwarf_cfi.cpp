@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 110 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1382,6 +1382,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+/// when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+/// (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+[[nodiscard]] AlVal xa_dwc_st_pair_pop_nested(auto sp, auto fp, auto sv, auto n) {
+  const auto sp2 = al_if((sp < n), [&]() { return int64_t{-1}; }, [&]() { return al_fx_sub(sp, n); });
+  if ((sp >= n) && (sv == sp)) {
+    return xa_dwc_st(sp2, int64_t{-1}, int64_t{0});
+  } else {
+    return xa_dwc_st(sp2, fp, sv);
+  }
+}
+
 /// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
 /// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 [[nodiscard]] AlVal xa_dwc_step_strong(auto st, auto pk, auto a64) {
@@ -1394,6 +1406,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (k == int64_t{14}) ||
     (k == int64_t{15}) ||
     (k == int64_t{20}) ||
+    ((k == int64_t{22}) && (xa_dwc_st_sv(r) == int64_t{0})) ||
     ((k == int64_t{2}) && (xa_dwc_pk_arg(pk) == int64_t{5}))) {
     return xa_dwc_st_with_cs(r, nullptr);
   } else {
@@ -1499,6 +1512,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       case int64_t{20}:
       {
         return xa_dwc_st_pair_pop(sp, fp, sv, a);
+      }
+      case int64_t{22}:
+      {
+        return xa_dwc_st_pair_pop_nested(sp, fp, sv, a);
       }
       default: break;
     }
@@ -2042,26 +2059,27 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return nullptr;
     }
   }();
+  const auto evs1 = al_if((al_truthy(a64) && al_truthy(al_head(dec))), [&]() { return xa_dwa_mark_call_brackets(evs0, fnlen, tgts, nullptr); }, [&]() { return evs0; });
   const auto csr = [&]() -> AlVal {
     if (!al_truthy(al_head(dec))) {
       return nullptr;
     } else if (al_truthy(a64)) {
       if (seed == xa_dwc_st_entry_a64()) {
-        return xa_dwa_cs_scan(s, off, fnlen, evs0, tgts);
+        return xa_dwa_cs_scan(s, off, fnlen, evs1, tgts);
       } else {
         return nullptr;
       }
     } else {
-      return xa_dwc_cs_scan(evs0, int64_t{0}, int64_t{0}, int64_t{-1}, nullptr, tgts);
+      return xa_dwc_cs_scan(evs1, int64_t{0}, int64_t{0}, int64_t{-1}, nullptr, tgts);
     }
   }();
   const auto evs = [&]() -> AlVal {
     if (al_is_null(csr)) {
-      return evs0;
+      return evs1;
     } else if (al_truthy(a64)) {
-      return xa_dwa_cs_mark(evs0, al_tail(csr), nullptr);
+      return xa_dwa_cs_mark(evs1, al_tail(csr), nullptr);
     } else {
-      return xa_dwc_cs_mark(evs0, al_tail(csr), nullptr);
+      return xa_dwc_cs_mark(evs1, al_tail(csr), nullptr);
     }
   }();
   if ((!al_truthy(al_head(dec))) ||

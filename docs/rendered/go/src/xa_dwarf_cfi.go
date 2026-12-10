@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 110 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1000,6 +1000,18 @@ func xaDwcStPairPop(sp any, fp any, sv any, n any) any {
 	}
 }
 
+// AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+// when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+// (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+func xaDwcStPairPopNested(sp any, fp any, sv any, n any) any {
+	sp2 := func() any { if (sp < n) { return -1 }; return alWrap((sp - n)) }()
+	if ((sp >= n) && (sv == sp)) {
+		return xaDwcSt(sp2, -1, 0)
+	} else {
+		return xaDwcSt(sp2, fp, sv)
+	}
+}
+
 // Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
 // instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 func xaDwcStepStrong(st any, pk any, a64 any) any {
@@ -1012,6 +1024,7 @@ func xaDwcStepStrong(st any, pk any, a64 any) any {
 		(k == 14) ||
 		(k == 15) ||
 		(k == 20) ||
+		((k == 22) && (xaDwcStSv(r) == 0)) ||
 		((k == 2) && (xaDwcPkArg(pk) == 5))) {
 		return xaDwcStWithCs(r, nil)
 	} else {
@@ -1069,6 +1082,8 @@ func xaDwcStepFrame(st any, pk any, a64 any) any {
 		return xaDwcStPairPush(sp, fp, sv, a)
 	case 20:
 		return xaDwcStPairPop(sp, fp, sv, a)
+	case 22:
+		return xaDwcStPairPopNested(sp, fp, sv, a)
 	default:
 		return st
 	}
@@ -1566,26 +1581,27 @@ func xaDwcFnRows(s any, off any, fnlen any, seed any, a64 any) any {
 	dec := xaDwcFnDecode(s, off, alWrap((off + fnlen)), off, nil, a64)
 	evs0 := reverse(alTail(dec))
 	tgts := func() any { if alTruthy(alHead(dec)) { return xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, nil, a64)), -1, nil) }; return nil }()
+	evs1 := func() any { if (alTruthy(a64) && alTruthy(alHead(dec))) { return xaDwaMarkCallBrackets(evs0, fnlen, tgts, nil) }; return evs0 }()
 	csr := func() any {
 		if (!alTruthy(alHead(dec))) {
 			return nil
 		} else if alTruthy(a64) {
 			if (seed == xaDwcStEntryA64()) {
-				return xaDwaCsScan(s, off, fnlen, evs0, tgts)
+				return xaDwaCsScan(s, off, fnlen, evs1, tgts)
 			} else {
 				return nil
 			}
 		} else {
-			return xaDwcCsScan(evs0, 0, 0, -1, nil, tgts)
+			return xaDwcCsScan(evs1, 0, 0, -1, nil, tgts)
 		}
 	}()
 	evs := func() any {
 		if (csr == nil) {
-			return evs0
+			return evs1
 		} else if alTruthy(a64) {
-			return xaDwaCsMark(evs0, alTail(csr), nil)
+			return xaDwaCsMark(evs1, alTail(csr), nil)
 		} else {
-			return xaDwcCsMark(evs0, alTail(csr), nil)
+			return xaDwcCsMark(evs1, alTail(csr), nil)
 		}
 	}()
 	if ((!alTruthy(alHead(dec))) ||

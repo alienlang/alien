@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 110 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -910,6 +910,20 @@ export function xaDwcStPairPop(sp: unknown, fp: unknown, sv: unknown, n: unknown
 }
 
 /**
+ * AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+ * when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+ * (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+ */
+export function xaDwcStPairPopNested(sp: unknown, fp: unknown, sv: unknown, n: unknown): unknown {
+  const sp2 = ((sp < n) ? -1n : al_wrap((sp - n)));
+  if (((sp >= n) && (sv === sp))) {
+    return xaDwcSt(sp2, -1n, 0n);
+  } else {
+    return xaDwcSt(sp2, fp, sv);
+  }
+}
+
+/**
  * Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
  * instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
  */
@@ -923,6 +937,7 @@ export function xaDwcStepStrong(st: unknown, pk: unknown, a64: unknown): unknown
     (k === 14n) ||
     (k === 15n) ||
     (k === 20n) ||
+    ((k === 22n) && (xaDwcStSv(r) === 0n)) ||
     ((k === 2n) && (xaDwcPkArg(pk) === 5n)))) {
     return xaDwcStWithCs(r, null);
   } else {
@@ -1012,6 +1027,10 @@ export function xaDwcStepFrame(st: unknown, pk: unknown, a64: unknown): unknown 
     case 20n:
     {
       return xaDwcStPairPop(sp, fp, sv, a);
+    }
+    case 22n:
+    {
+      return xaDwcStPairPopNested(sp, fp, sv, a);
     }
     default:
     {
@@ -1445,8 +1464,13 @@ export function xaDwcFnRows(s: unknown, off: unknown, fnlen: unknown, seed: unkn
       ? xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, null, a64)), -1n, null)
       : null
   );
-  const csr = ((!al_truthy(head(dec))) ? null : (al_truthy(a64) ? ((seed === xaDwcStEntryA64()) ? xaDwaCsScan(s, off, fnlen, evs0, tgts) : null) : xaDwcCsScan(evs0, 0n, 0n, -1n, null, tgts)));
-  const evs = ((csr === null) ? evs0 : (al_truthy(a64) ? xaDwaCsMark(evs0, tail(csr), null) : xaDwcCsMark(evs0, tail(csr), null)));
+  const evs1 = (
+    (al_truthy(a64) && al_truthy(head(dec)))
+      ? xaDwaMarkCallBrackets(evs0, fnlen, tgts, null)
+      : evs0
+  );
+  const csr = ((!al_truthy(head(dec))) ? null : (al_truthy(a64) ? ((seed === xaDwcStEntryA64()) ? xaDwaCsScan(s, off, fnlen, evs1, tgts) : null) : xaDwcCsScan(evs1, 0n, 0n, -1n, null, tgts)));
+  const evs = ((csr === null) ? evs1 : (al_truthy(a64) ? xaDwaCsMark(evs1, tail(csr), null) : xaDwcCsMark(evs1, tail(csr), null)));
   if (((!al_truthy(head(dec))) ||
     (!(al_truthy(xaDwcFnCheckTargets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))))) {
     return null;
