@@ -17,6 +17,37 @@
          ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
     (strbuf-to-str s7)))
 
+;; Repeatedly double string `s` `n` times to construct exact boundary-exceeding buffers.
+(def- dbl-str ((s str) (n i64)) -> str
+  (if (fx<= n 0) s (dbl-str (cat s s) (fx- n 1))))
+
+;; Verify ABI error-code parity on empty render/telemetry and oversized step/restore inputs.
+(def- check-abi-limits () -> i64
+  (let* ((empty-fn (lambda ((s i64)) -> str ""))
+         (dummy-init (lambda ((a i64) (b i64) (c i64)) -> i64 1))
+         (dummy-step (lambda ((s i64) (a str) (b str) (dt i64)) -> (pair i64 i64) (cons 1 s)))
+         (dummy-rest (lambda ((b str)) -> (r/Result i64 i64) (r/Ok 1)))
+         (r-ren (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_RENDER) 0 0 0 "" "")
+                  dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+         (r-tel (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_TELEMETRY) 0 0 0 "" "")
+                  dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+         (big-snap (cat (dbl-str "A" 18) "A"))
+         (r-res (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_RESTORE) 0 0 0 big-snap "")
+                  dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+         (big-in (cat (dbl-str "A" 7) "A"))
+         (r-st1 (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_STEP) 16667 0 0 big-in "")
+                  dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+         (big-ov (dbl-str "A" 12))
+         (r-st2 (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_STEP) 16667 0 0 "" big-ov)
+                  dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn)))
+    (cond
+      ((not (fx= (gnat/agnativereply-rc (cdr r-ren)) -4)) 10)
+      ((not (fx= (gnat/agnativereply-rc (cdr r-tel)) -1)) 11)
+      ((not (fx= (gnat/agnativereply-rc (cdr r-res)) -4)) 12)
+      ((not (fx= (gnat/agnativereply-rc (cdr r-st1)) -2)) 13)
+      ((not (fx= (gnat/agnativereply-rc (cdr r-st2)) -2)) 14)
+      (t 0))))
+
 (def main () -> i64
   (let* ((agin (make-agin 0 16))
          (cmds (list
@@ -44,4 +75,4 @@
       ((not (fx= (gnat/agnativereply-rc (nth 4 reps)) 1200)) 6)
       ((not (fx= (gnat/agnativereply-rc (nth 5 reps)) 512)) 7)
       ((not (fx= (gnat/agnativereply-rc (nth 6 reps)) 0)) 8)
-      (t 0))))
+      (t (check-abi-limits)))))

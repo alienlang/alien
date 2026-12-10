@@ -264,20 +264,24 @@
   ;; Compute the 4 transposed partitioned stereo IR spectral tables `(h_lr, h_lm, h_rr, h_rm)` for runtime upload
   ;; into `w4-conv-reverb-table-program` via `table_set` (`table_id = 0, 1, 2, 3`, length `132 * n-parts` each).
   (def w4-conv-ir-tables ((ir-l f64-vec) (ir-r f64-vec) (n-parts i64)) -> (list (list f64))
-    (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
-           (pl (ir-all-parts ir-l 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
-           (pr (ir-all-parts ir-r 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
-      (list (ev-vals-to-f64 (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil) nil)
-            (ev-vals-to-f64 (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil) nil)
-            (ev-vals-to-f64 (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil) nil)
-            (ev-vals-to-f64 (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil) nil))))
+    (if (fx<= n-parts 0)
+      (error "audio_rt.nodes_spectral: w4-conv-ir-tables requires n-parts >= 1")
+      (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
+             (pl (ir-all-parts ir-l 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
+             (pr (ir-all-parts ir-r 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
+        (list (ev-vals-to-f64 (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil) nil)
+              (ev-vals-to-f64 (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil) nil)
+              (ev-vals-to-f64 (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil) nil)
+              (ev-vals-to-f64 (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil) nil)))))
 
   ;; Shared builder for W4 stereo uniformly partitioned convolution reverb (`B = 128`, `N = 256`, `latency = 128`).
   ;; When `use-tables` is `t`, `h_lr..h_rm` are runtime-loadable `KTable`s (`table_id = 0..3`, zero baked IR bytes
   ;; in `.wasm` / `.o`); when `nil`, `h_lr..h_rm` are compile-time `KConst` tables from `(ir-l, ir-r)`.
   (def- build-w4-conv-program ((kname str) (ir-l (? f64-vec)) (ir-r (? f64-vec))
                                (n-parts i64) (use-tables bool) (fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+    (if (fx<= n-parts 0)
+      (error "audio_rt.nodes_spectral: w4-conv-reverb requires n-parts >= 1")
+      (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (fdl-cap (next-pow2 n-parts 1))
            (fdl-len (fx* 132 fdl-cap))
            (h-len (fx* 132 n-parts))
@@ -380,7 +384,7 @@
       (sc/program-build kern 128 nil tables nil nil
                         (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
                         (list (sc/WireOut 1 0) (sc/WireOut 1 1))
-                        nil consts nil)))
+                        nil consts nil))))
 
   ;; Build W4 stereo uniformly partitioned convolution reverb with compile-time `KConst` IR spectra.
   (def w4-conv-reverb-program ((kname str) (ir-l f64-vec) (ir-r f64-vec) (n-parts i64) (fused bool)) -> sc/Program

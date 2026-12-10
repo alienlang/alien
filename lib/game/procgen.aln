@@ -14,8 +14,9 @@
 
   (def- idx ((x i64) (y i64)) -> i64 (fx+ (fx* y 11) x))
 
+  ;; True when `(x, y)` lies within the 11x17 sector and `cells` marks the tile walkable (0).
   (def procgen-tile-open? ((cells u8-vec) (x i64) (y i64)) -> bool
-    (if (or (fx< x 0) (fx>= x 11) (fx< y 0) (fx>= y 17))
+    (if (or (fx< (len cells) 187) (fx< x 0) (fx>= x 11) (fx< y 0) (fx>= y 17))
       nil
       (fx= (u8-vec-ref cells (idx x y)) 0)))
 
@@ -49,12 +50,27 @@
           (carve-spine (u8-vec-set c i 0) (fx+ i 1))
           (carve-spine c (fx+ i 1))))))
 
+  ;; Wrapping 32-bit unsigned multiply `(a * b) mod 2^32` using 16-bit halves to avoid 61-bit fixnum overflow.
+  (def- u32-mul ((a i64) (b i64)) -> i64
+    (let* ((ua (fxand a 4294967295))
+           (ub (fxand b 4294967295))
+           (alo (fxand ua 65535)) (ahi (fxshr ua 16))
+           (blo (fxand ub 65535)) (bhi (fxshr ub 16))
+           (lo (fx* alo blo))
+           (mid (fx+ (fx* ahi blo) (fx* alo bhi))))
+      (fxand (fx+ lo (fxshl (fxand mid 65535) 16)) 4294967295)))
+
   ;; Generate an 11x17 sector (187 bytes: 0=open floor, 1=neon crystal wall) with guaranteed
   ;; pathfind_grid A* connectivity between player spawn (1, 15) and Warp Portal (9, 1).
   (def procgen-sector ((seed i64) (sector-num i64)) -> (values u8-vec i64)
-    (let* ((s0 (fxand (fxxor seed (fx* sector-num 2654435761)) 4294967295))
+    (let* ((sec-cl
+             (cond
+               ((fx< sector-num 0) 0)
+               ((fx> sector-num 10000) 10000)
+               (t sector-num)))
+           (s0 (fxand (fxxor (fxand seed 4294967295) (u32-mul sector-num 2654435761)) 4294967295))
            (r0 (if (fx= s0 0) 2463534242 s0))
-           (density (let ((d (fx+ 14 (fx* sector-num 2)))) (if (fx> d 34) 34 d)))
+           (density (let ((d (fx+ 14 (fx* sec-cl 2)))) (if (fx> d 34) 34 d)))
            (c0 (fill-border (u8-vec-make 187 0) 0)))
       (mv-let (c1 r1) (scatter-pillars c0 0 r0 density)
         (let* ((c2 (carve-spine c1 0))
@@ -87,10 +103,23 @@
                    (values (fx- nx sx) (fx- ny sy)))
                  (values 0 0))))))))))
 
-  ;; Deterministically pick an open floor tile avoiding (ax, ay).
+  ;; Deterministic interior scan fallback when random sampling hits walls or avoids `(5, 8)`.
+  (def- scan-open-tile ((cells u8-vec) (i i64) (ax i64) (ay i64) (rng i64)) -> (values i64 i64 i64)
+    (if (fx>= i 187)
+      (values 5 8 rng)
+      (let ((x (fxmod i 11)) (y (fx/ i 11)))
+        (if (and (fx> x 0) (fx< x 10) (fx> y 0) (fx< y 16)
+                 (procgen-tile-open? cells x y)
+                 (or (not (fx= x ax)) (not (fx= y ay))))
+          (values x y rng)
+          (scan-open-tile cells (fx+ i 1) ax ay rng)))))
+
+  ;; Deterministically pick an open floor tile avoiding `(ax, ay)`.
   (def- find-open-loop ((cells u8-vec) (rng i64) (ax i64) (ay i64) (tries i64)) -> (values i64 i64 i64)
     (if (fx<= tries 0)
-      (values 5 8 rng)
+      (if (and (procgen-tile-open? cells 5 8) (or (not (fx= ax 5)) (not (fx= ay 8))))
+        (values 5 8 rng)
+        (scan-open-tile cells 12 ax ay rng))
       (let* ((r1 (gcore/ag-rng-next rng))
              (r2 (gcore/ag-rng-next r1))
              (x (fx+ 1 (fxmod r1 9)))
@@ -102,5 +131,4 @@
           (find-open-loop cells r2 ax ay (fx- tries 1))))))
 
   (def procgen-find-open ((cells u8-vec) (rng i64) (ax i64) (ay i64)) -> (values i64 i64 i64)
-    (find-open-loop cells rng ax ay 48))
-)
+    (find-open-loop cells rng ax ay 48)))

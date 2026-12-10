@@ -76,6 +76,9 @@ async function main() {
   }
   const remoteHtml = fs.readFileSync('ext/game/web/live_remote.html', 'utf8');
   assert.ok(remoteHtml.includes("connect-src 'self' https: wss:;"), 'live_remote.html must isolate remote CSP');
+  assert.ok(remoteHtml.includes('mutWatchdog') && remoteHtml.includes('mutRunTimer') && remoteHtml.includes('killWorker'),
+    'live_remote.html must enforce 100 ms compile/run watchdog timers and worker error cleanup');
+  assert.ok(remoteHtml.includes('curWorker.onerror'), 'live_remote.html must handle mutator worker errors');
 
   console.log('[PASS] games_w6_remote: Ed25519 AGMP1 signed stream + replay/tamper/session/game-id rejection + live Saucer Breaker apply + static CSP & zero-network worker audit');
 }
