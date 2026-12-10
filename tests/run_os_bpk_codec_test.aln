@@ -1389,6 +1389,13 @@
 ;; 8. tools/scripts/alien-pkg.aln end to end
 ;; ---------------------------------------------------------------------------
 
+;; True when bpk-kdf-secret-to-bytes rejects 2^32 and -1 in every word slot from slot to 7.
+(def- kdf-slots-reject-p ((slot i64)) -> bool
+  (or (fx>= slot 8)
+      (and (res/err-p (kd/bpk-kdf-secret-to-bytes (put (i64-vec-make 8 0) slot 4294967296)))
+           (res/err-p (kd/bpk-kdf-secret-to-bytes (put (i64-vec-make 8 0) slot -1)))
+           (kdf-slots-reject-p (fx+ slot 1)))))
+
 ;; Verify CS-4/CS-7 pure secret word-buffer round-trip/zeroization & non-empty bpk-blob-check invalid-chunk bounds.
 (def- test-kdf-zeroize () -> bool !io
   (let* ((raw (sha256 "CS4-SECRET-WIPE-SALT"))
@@ -1400,12 +1407,22 @@
          (zr (kd/bpk-kdf-words-zero-p wz))
          (rtz (kd/bpk-kdf-secret-to-bytes wz))
          (bad (kd/bpk-kdf-secret-from-bytes "short"))
+         (v-hi (put (i64-vec-make 8 0) 0 4294967296))
+         (v-hi7 (put (i64-vec-make 8 0) 7 4294967296))
+         (v-neg (put (i64-vec-make 8 0) 3 -1))
+         (v-max (put (put (i64-vec-make 8 0) 0 4294967295) 7 4294967295))
+         (rt-max (kd/bpk-kdf-secret-to-bytes v-max))
          (b-neg (bb/bpk-blob-check "nonempty-payload" (bc/bpk-zero32) -16))
          (b-cid (bb/bpk-blob-check "nonempty-payload" "short" 4096)))
     (all-p
      (list (chk (and nz (res/ok-p rt) (equal (res/ok-val rt) raw)) "kdf secret word-buffer round-trip preserves 32 bytes" t)
            (chk (and zr (res/ok-p rtz) (equal (res/ok-val rtz) (bc/bpk-zero32))) "kdf-zero-words! overwrites all 8 words" t)
            (chk (and (fx= (len bad) 0) (not (kd/bpk-kdf-words-zero-p bad)) (res/err-p (kd/bpk-kdf-secret-to-bytes bad))) "kdf secret word-buffer rejects wrong length and empty words-zero-p" t)
+           (chk (and (res/err-p (kd/bpk-kdf-secret-to-bytes v-hi)) (res/err-p (kd/bpk-kdf-secret-to-bytes v-hi7))
+                     (res/err-p (kd/bpk-kdf-secret-to-bytes v-neg)) (res/ok-p rt-max)
+                     (equal (kd/bpk-kdf-secret-from-bytes (res/ok-val rt-max)) v-max))
+                "kdf secret-to-bytes rejects out-of-u32 words (<0 or >=2^32) and round-trips u32 max boundary" t)
+           (chk (kdf-slots-reject-p 0) "kdf secret-to-bytes rejects 2^32 and -1 in each of the 8 word slots" t)
            (chk (and (res/err-p b-neg) (s/starts-with (res/err-err b-neg) "ERR_CORRUPT")) "bpk-blob-check fails closed on negative chunk for nonempty blob" t)
            (chk (and (res/err-p b-cid) (s/starts-with (res/err-err b-cid) "ERR_CORRUPT")) "bpk-blob-check fails closed on short CID for nonempty blob" t)))))
 
