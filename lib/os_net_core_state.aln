@@ -80,6 +80,7 @@
     resolverecord-attempt-transport-id resolverecord-attempt-query-id
     resolverecord-attempt-src-port resolverecord-attempt-token resolverecord-attempt-permit
     resolverecord-doh-seed resolverecord-state resolverecord-released
+    resolverecord-query-net-ep resolverecord-query-ifc-epoch
     ;; Broker State & Service Structs
     NetPrincipal make-netprincipal netprincipal-p
     netprincipal-boot-id netprincipal-dom-id netprincipal-domain-gen netprincipal-live
@@ -143,6 +144,8 @@
     netbrokerstate-ifcs netbrokerstate-dom-counters netbrokerstate-total-slots netbrokerstate-total-ops
     netbrokerstate-total-conns netbrokerstate-total-resolves netbrokerstate-allow-loopback
     netbrokerstate-t1-mode netbrokerstate-k18-interlock netbrokerstate-quar-token netbrokerstate-v2-ext
+    netbrokerstate-v3-ext net-broker-v3-ext-or-empty net-broker-with-v3-ext net-broker-bump-net-epoch
+    net-zero-ttl-insert net-zero-ttl-consume net-zero-ttl-reclaim-for-hop net-zero-ttl-reclaim-for-op
     NetCaller make-netcaller netcaller-p netcaller-boot-id netcaller-dom-id netcaller-domain-gen
     NetCallResult make-netcallresult netcallresult-p netcallresult-state netcallresult-outcome
     netcallresult-head netcallresult-bytes netcallresult-child-slot
@@ -158,7 +161,7 @@
     net-call-res net-call-res-head net-call-res-bytes net-call-res-slot
     net-dom-gen-key net-dom-counters-zero net-get-dom-counters net-put-dom-counters net-prune-dead-dom-counters
     net-principal-live-p net-broker-with-now net-broker-with-quar net-broker-with-quar-token
-    net-broker-with-slots net-broker-with-ops-handles
+    net-broker-with-ifcs-gen net-broker-with-slots net-broker-with-ops-handles
     net-broker-with-conns-resolves-tot net-broker-with-conns-resolves net-broker-with-principals
     net-close-all-conns net-close-all-resolves net-close-op-records
     net-resolver-has-lan-p net-slot-descends-from-p net-slot-has-owner-anc-p
@@ -185,6 +188,7 @@
   (import os_net_access :as acc)
   (import os_net_url :as url)
   (import os_net_profiles :as prof)
+  (import os_net_core_state_v3 :as v3)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -394,7 +398,7 @@
     (doh-transport-id i64) (admission-deadline-ms i64) (phase i64) (phase-deadline-ms i64)
     (attempt i64) (attempt-gen i64) (attempt-transport-id i64) (attempt-query-id i64) (attempt-src-port i64)
     (attempt-token i64) (attempt-permit bool) (doh-seed str)
-    (state i64) (released bool))
+    (state i64) (released bool) (query-net-ep i64) (query-ifc-epoch i64))
 
   ;; Live or dead principal entry in the broker principal table (Sections 3.2, 4.1, 4.5, K18).
   (struct NetPrincipal
@@ -544,7 +548,7 @@
     (dom-counters (map str NetDomCounters))
     (total-slots i64) (total-ops i64) (total-conns i64) (total-resolves i64)
     (allow-loopback i64) (t1-mode bool) (k18-interlock bool) (quar-token i64)
-    (v2-ext NetBrokerV2Ext))
+    (v2-ext NetBrokerV2Ext) (v3-ext (? v3/NetBrokerV3Ext)))
   ;; Public NetBrokerState type alias preserving all v1 28-arg callers and accessors.
   (type NetBrokerState NetBrokerStateRec)
 
@@ -564,7 +568,7 @@
       boot-id net-epoch now-ms policy quar-state quar-reason fs-quar-latched
       next-slot-id next-rec-id next-handle-id next-gen principals slots ops handles
       conns resolves staged ifcs dom-counters total-slots total-ops total-conns total-resolves
-      allow-loopback t1-mode k18-interlock quar-token (net-broker-v2-ext-empty)))
+      allow-loopback t1-mode k18-interlock quar-token (net-broker-v2-ext-empty) nil))
 
   ;; Construct NetBrokerState with explicit NetBrokerV2Ext (v2 29-arg constructor).
   (def make-netbrokerstate-v2
@@ -583,7 +587,7 @@
       boot-id net-epoch now-ms policy quar-state quar-reason fs-quar-latched
       next-slot-id next-rec-id next-handle-id next-gen principals slots ops handles
       conns resolves staged ifcs dom-counters total-slots total-ops total-conns total-resolves
-      allow-loopback t1-mode k18-interlock quar-token v2-ext))
+      allow-loopback t1-mode k18-interlock quar-token v2-ext nil))
 
   ;; True iff x is a NetBrokerState record.
   (def (netbrokerstate-p a) ((x a)) -> bool (netbrokerstaterec-p x))
@@ -645,19 +649,72 @@
   (def netbrokerstate-quar-token ((x NetBrokerState)) -> i64 (netbrokerstaterec-quar-token x))
   ;; Return NetBrokerV2Ext companion state of NetBrokerState.
   (def netbrokerstate-v2-ext ((x NetBrokerState)) -> NetBrokerV2Ext (netbrokerstaterec-v2-ext x))
+  ;; Return optional NetBrokerV3Ext companion state of NetBrokerState.
+  (def netbrokerstate-v3-ext ((x NetBrokerState)) -> (? v3/NetBrokerV3Ext) (netbrokerstaterec-v3-ext x))
+  ;; Return NetBrokerV3Ext or a freshly initialized one from policy if v3-ext is nil.
+  (def net-broker-v3-ext-or-empty ((st NetBrokerState)) -> v3/NetBrokerV3Ext
+    (let ((e (netbrokerstaterec-v3-ext st)))
+      (if (null e)
+        (v3/net-broker-v3-ext-from-policy (prof/netpolicy-v6-ext (netbrokerstate-policy st))
+                                          (prof/netpolicy-global-flags (netbrokerstate-policy st)))
+        e)))
 
   ;; Return broker state with updated NetBrokerV2Ext companion state.
   (def net-broker-with-v2-ext ((st NetBrokerState) (ext NetBrokerV2Ext)) -> NetBrokerState
-    (make-netbrokerstate-v2
-      (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
-      (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
-      (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
-      (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
-      (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
-      (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
-      (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
-      (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
-      (netbrokerstate-quar-token st) ext))
+    (netbrokerstaterec-with-v2-ext st ext))
+
+  ;; Return broker state with updated NetBrokerV3Ext companion state.
+  (def net-broker-with-v3-ext ((st NetBrokerState) (ext (? v3/NetBrokerV3Ext))) -> NetBrokerState
+    (netbrokerstaterec-with-v3-ext st ext))
+
+  ;; Return broker state with updated interfaces map and next-gen while preserving both v2-ext and v3-ext.
+  (def net-broker-with-ifcs-gen ((st NetBrokerState) (ifcs (map i64 NetInterfaceState))
+                                 (next-gen i64)) -> NetBrokerState
+    (netbrokerstaterec-with-next-gen (netbrokerstaterec-with-ifcs st ifcs) next-gen))
+
+  ;; Bump NetBrokerState.net-epoch on policy reload/replacement and refresh policy-derived v3 flags.
+  (def net-broker-bump-net-epoch ((st NetBrokerState) (new-pol prof/NetPolicy)) -> NetBrokerState
+    (let* ((ep (fx+ (netbrokerstate-net-epoch st) 1))
+           (al (if (fx= (fxand (prof/netpolicy-global-flags new-pol) 1) 1) 1 0))
+           (v3e (v3/net-broker-v3-ext-from-policy (prof/netpolicy-v6-ext new-pol)
+                                                  (prof/netpolicy-global-flags new-pol))))
+      (make-netbrokerstaterec
+        (netbrokerstate-boot-id st) ep (netbrokerstate-now-ms st) new-pol
+        (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
+        (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
+        (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
+        (netbrokerstate-handles st) (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st)
+        (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
+        (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
+        al (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
+        (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st) v3e)))
+
+  ;; Insert a hop-charged ZeroTtlClaim into st.v3-ext bounded by MAX-LIVE-OPS (v3 Section 6.3).
+  (def net-zero-ttl-insert ((st NetBrokerState) (op-id i64) (hop-seq i64) (s3-res-id i64)
+                            (route-key str) (expires-ms i64)) -> (res/Result NetBrokerState str)
+    (match (v3/v3-zero-ttl-insert (net-broker-v3-ext-or-empty st) op-id hop-seq s3-res-id
+                                  route-key expires-ms (NET-MAX-OPS-TOTAL))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ext2) (res/Ok (net-broker-with-v3-ext st ext2)))))
+
+  ;; Consume one-use ZeroTtlClaim from st.v3-ext at S4, removing the claim on both hit and refusal.
+  (def net-zero-ttl-consume ((st NetBrokerState) (op-id i64) (hop-seq i64) (s3-res-id i64)
+                             (route-key str) (now-ms i64)) -> (pair NetBrokerState (res/Result bool str))
+    (let ((r (v3/v3-zero-ttl-consume (net-broker-v3-ext-or-empty st) op-id hop-seq s3-res-id
+                                     route-key now-ms)))
+      (cons (net-broker-with-v3-ext st (car r)) (cdr r))))
+
+  ;; Reclaim any ZeroTtlClaim for (op-id, hop-seq) on hop advance or refusal.
+  (def net-zero-ttl-reclaim-for-hop ((st NetBrokerState) (op-id i64) (hop-seq i64)) -> NetBrokerState
+    (if (null (netbrokerstaterec-v3-ext st))
+      st
+      (net-broker-with-v3-ext st (v3/v3-zero-ttl-reclaim-for-hop (net-broker-v3-ext-or-empty st) op-id hop-seq))))
+
+  ;; Reclaim all ZeroTtlClaims belonging to op-id on cancellation or retirement.
+  (def net-zero-ttl-reclaim-for-op ((st NetBrokerState) (op-id i64)) -> NetBrokerState
+    (if (null (netbrokerstaterec-v3-ext st))
+      st
+      (net-broker-with-v3-ext st (v3/v3-zero-ttl-reclaim-for-op (net-broker-v3-ext-or-empty st) op-id))))
 
   ;; Kernel-established caller principal identity (Section 4.9).
   (struct NetCaller (boot-id i64) (dom-id i64) (domain-gen i64))
@@ -724,7 +781,7 @@
     (get-or (netbrokerstate-dom-counters st) (net-dom-gen-key dom-id domain-gen) (net-dom-counters-zero)))
   ;; Return broker state with updated dom-counters map.
   (def- broker-with-dom-counters ((st NetBrokerState) (dm (map str NetDomCounters))) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
@@ -733,7 +790,7 @@
       (netbrokerstate-ifcs st) dm (netbrokerstate-total-slots st) (netbrokerstate-total-ops st)
       (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st)
       (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st)
-      (netbrokerstate-v2-ext st)))
+      (netbrokerstate-v2-ext st) (netbrokerstaterec-v3-ext st)))
 
   ;; Store updated per-domain-generation resource counters in broker state.
   (def net-put-dom-counters ((st NetBrokerState) (dom-id i64) (domain-gen i64)
@@ -770,7 +827,7 @@
 
   ;; Return broker state with updated monotonic clock sample now-ms.
   (def net-broker-with-now ((st NetBrokerState) (now-ms i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) now-ms (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
@@ -779,7 +836,7 @@
       (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
       (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
       (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
-      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st) (netbrokerstaterec-v3-ext st)))
 
   ;; Return broker state with updated quarantine state, reason, and cross-subsystem FS latch flag.
   (def net-broker-with-quar ((st NetBrokerState) (qs i64) (reason str) (fs-q bool)) -> NetBrokerState
@@ -788,7 +845,7 @@
   ;; Return broker state with updated quarantine state, reason, FS latch flag, and election token.
   (def net-broker-with-quar-token ((st NetBrokerState) (qs i64) (reason str)
                                    (fs-q bool) (tok i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       qs reason fs-q (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
       (netbrokerstate-next-gen st) (netbrokerstate-principals st) (netbrokerstate-slots st) (netbrokerstate-ops st)
@@ -796,12 +853,12 @@
       (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st)
       (netbrokerstate-total-ops st) (netbrokerstate-total-conns st) (netbrokerstate-total-resolves st)
       (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
-      tok (netbrokerstate-v2-ext st)))
+      tok (netbrokerstate-v2-ext st) (netbrokerstaterec-v3-ext st)))
 
   ;; Return broker state with updated slots map, next-slot-id, and total-slots count.
   (def net-broker-with-slots ((st NetBrokerState) (smap (map i64 NetCapRecord))
                               (nsid i64) (tot i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       nsid (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st) (netbrokerstate-next-gen st)
@@ -809,26 +866,28 @@
       (netbrokerstate-conns st) (netbrokerstate-resolves st) (netbrokerstate-staged st) (netbrokerstate-ifcs st)
       (netbrokerstate-dom-counters st) tot (netbrokerstate-total-ops st) (netbrokerstate-total-conns st)
       (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
-      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)
+      (netbrokerstaterec-v3-ext st)))
 
   ;; Return broker state with updated ops, handles, staged maps, and ID/op counters.
   (def net-broker-with-ops-handles ((st NetBrokerState) (ops (map i64 OpRecord))
                                     (handles (map i64 NetHandleEntry)) (staged (map i64 NetStagedReq))
                                     (nrid i64) (nhid i64) (ngen i64) (tops i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       (netbrokerstate-next-slot-id st) nrid nhid ngen (netbrokerstate-principals st) (netbrokerstate-slots st)
       ops handles (netbrokerstate-conns st) (netbrokerstate-resolves st) staged (netbrokerstate-ifcs st)
       (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st) tops (netbrokerstate-total-conns st)
       (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
-      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)
+      (netbrokerstaterec-v3-ext st)))
 
   ;; Return broker state with updated conns, resolves, and global conn/resolve counts.
   (def net-broker-with-conns-resolves-tot ((st NetBrokerState) (conns (map i64 ConnRecord))
                                            (resolves (map i64 ResolveRecord))
                                            (tconns i64) (tres i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st)
@@ -836,7 +895,7 @@
       (netbrokerstate-handles st) conns resolves (netbrokerstate-staged st) (netbrokerstate-ifcs st)
       (netbrokerstate-dom-counters st) (netbrokerstate-total-slots st) (netbrokerstate-total-ops st)
       tconns tres (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st) (netbrokerstate-k18-interlock st)
-      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+      (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st) (netbrokerstaterec-v3-ext st)))
 
   ;; Return broker state with updated conns and resolves maps preserving global counts.
   (def net-broker-with-conns-resolves ((st NetBrokerState) (conns (map i64 ConnRecord))
@@ -847,7 +906,7 @@
   ;; Return broker state with updated principals map and next-gen counter.
   (def net-broker-with-principals ((st NetBrokerState) (pmap (map i64 NetPrincipal))
                                    (ngen i64)) -> NetBrokerState
-    (make-netbrokerstate-v2
+    (make-netbrokerstaterec
       (netbrokerstate-boot-id st) (netbrokerstate-net-epoch st) (netbrokerstate-now-ms st) (netbrokerstate-policy st)
       (netbrokerstate-quar-state st) (netbrokerstate-quar-reason st) (netbrokerstate-fs-quar-latched st)
       (netbrokerstate-next-slot-id st) (netbrokerstate-next-rec-id st) (netbrokerstate-next-handle-id st) ngen
@@ -855,7 +914,8 @@
       (netbrokerstate-resolves st) (netbrokerstate-staged st) (netbrokerstate-ifcs st) (netbrokerstate-dom-counters st)
       (netbrokerstate-total-slots st) (netbrokerstate-total-ops st) (netbrokerstate-total-conns st)
       (netbrokerstate-total-resolves st) (netbrokerstate-allow-loopback st) (netbrokerstate-t1-mode st)
-      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)))
+      (netbrokerstate-k18-interlock st) (netbrokerstate-quar-token st) (netbrokerstate-v2-ext st)
+      (netbrokerstaterec-v3-ext st)))
 
   ;; Read big-endian 16-bit unsigned hextet from IPv6 bytes at offset off.
   (def- u16be-at ((bs str) (off i64)) -> i64
@@ -1258,7 +1318,8 @@
       (resolverecord-attempt-gen r) (resolverecord-attempt-transport-id r)
       (resolverecord-attempt-query-id r) (resolverecord-attempt-src-port r)
       (resolverecord-attempt-token r) (resolverecord-attempt-permit r)
-      (resolverecord-doh-seed r) st (resolverecord-released r)))
+      (resolverecord-doh-seed r) st (resolverecord-released r)
+      (resolverecord-query-net-ep r) (resolverecord-query-ifc-epoch r)))
 
   ;; Internal OpRecord copy helper backing all net-op-with-* updaters.
   (def- op-copy ((o OpRecord) (cid i64) (cgen i64) (ifc i64) (iep i64) (canc bool)

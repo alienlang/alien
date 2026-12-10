@@ -9,12 +9,18 @@
 
 (module os_net_core_route
   (export
-    ;; Cache constants
+    ;; Cache & DNS source constants
     ROUTE-DNS-CACHE-MAX-PER-DOM ROUTE-DNS-CACHE-MAX-TTL-MS
+    DNS-SRC-UDP DNS-SRC-DOH DNS-SRC-DOT
     ;; Route & DNS cache structs (moved out of os_net_core_pipe, zero NetPipeState dependency)
     DnsSourceTicket make-dnssourceticket dnssourceticket-p
-    dnssourceticket-resolver-id dnssourceticket-record-gen
+    dnssourceticket-source-kind dnssourceticket-resolver-id
     dnssourceticket-ifc-id dnssourceticket-ifc-epoch
+    dnssourceticket-query-net-ep dnssourceticket-expires-ms
+    dnssourceticket-op-id dnssourceticket-hop-seq dnssourceticket-s3-res-id
+    ;; Unified receipt-time capped/joint DNS expiry & canonical route key
+    os-net-dns-capped-expiry-ms os-net-dns-joint-expiry os-net-dns-joint-expiry-2
+    route-choice-key
     DnsCacheEntry make-dnscacheentry dnscacheentry-p
     dnscacheentry-key dnscacheentry-dom-key dnscacheentry-resolver-id
     dnscacheentry-ifc-id dnscacheentry-ifc-epoch dnscacheentry-qname
@@ -27,8 +33,10 @@
     s3specresult-ok s3specresult-code s3specresult-route s3specresult-ticket
     s3specresult-from-cache s3specresult-cache-expires-ms
     ;; DNS cache & route/S3/redirect helpers over pure broker & interface maps
-    route-dns-cache-key route-dns-cache-put route-dns-cache-get route-dns-cache-drop-ifc
-    route-init-ifcs route-source-ticket-valid-p route-resolve-ifc-id-epoch
+    route-dns-cache-key route-dns-cache-put route-dns-cache-get-at
+    route-dns-cache-drop-ifc
+    route-init-ifcs route-source-ticket-base-valid-p route-source-ticket-valid-p
+    route-s4-check-ticket route-resolve-ifc-id-epoch
     route-s3-speculative route-s4-candidate-ports
     route-redirect-convert-method route-find-location
     ;; IPv4 & IPv6 effective-zone classifiers, on-link checks, eff-mtu & native route selection
@@ -56,8 +64,45 @@
   ;; Maximum DNS cache TTL in milliseconds (300 s, Section 5.3).
   (def ROUTE-DNS-CACHE-MAX-TTL-MS () -> i64 300000)
 
-  ;; Immutable resolver answer source ticket checked at S3 and S4 (Section 5.3).
-  (struct DnsSourceTicket (resolver-id i64) (record-gen i64) (ifc-id i64) (ifc-epoch i64))
+  ;; DNS answer transport source kinds (v3 Section 6.3).
+  (def DNS-SRC-UDP () -> i64 1)
+  (def DNS-SRC-DOH () -> i64 2)
+  (def DNS-SRC-DOT () -> i64 3)
+
+  ;; Immutable 9-field resolver answer source ticket checked at S3 and S4 (v3 Section 6.3).
+  (struct DnsSourceTicket
+    (source-kind i64) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+    (query-net-ep i64) (expires-ms i64) (op-id i64) (hop-seq i64) (s3-res-id i64))
+
+  ;; Compute receipt-time capped expiry ans_recv_ms + min(raw_ttl_s, 300) * 1000 (0 when raw_ttl_s <= 0).
+  (def os-net-dns-capped-expiry-ms ((ans-recv-ms i64) (raw-ttl-s i64)) -> i64
+    (if (fx<= raw-ttl-s 0)
+      0
+      (let ((capped (if (fx> raw-ttl-s 300) 300 raw-ttl-s)))
+        (fx+ ans-recv-ms (fx* capped 1000)))))
+
+  ;; Recursive fold computing (joint_expires_ms . any_zero_ttl) over (ans_recv_ms . raw_ttl_s) pairs.
+  (def- joint-expiry-loop ((ps (list (pair i64 i64))) (has-pos bool) (min-exp i64)
+                           (any-zero bool)) -> (pair i64 bool)
+    (if (null ps)
+      (cons (if has-pos min-exp 0) any-zero)
+      (let* ((p (car ps))
+             (recv-ms (car p))
+             (ttl-s (cdr p)))
+        (if (fx<= ttl-s 0)
+          (joint-expiry-loop (cdr ps) has-pos min-exp t)
+          (let* ((d (os-net-dns-capped-expiry-ms recv-ms ttl-s))
+                 (m2 (if (or (not has-pos) (fx< d min-exp)) d min-exp)))
+            (joint-expiry-loop (cdr ps) t m2 any-zero))))))
+
+  ;; Compute joint A + AAAA (joint_expires_ms . any_zero_ttl) across contributing positive answers:
+  ;; min(positive_ttl_deadlines) or 0 ONLY when every contributing answer has raw_ttl_s <= 0.
+  (def os-net-dns-joint-expiry ((pairs (list (pair i64 i64)))) -> (pair i64 bool)
+    (joint-expiry-loop pairs nil 0 nil))
+
+  ;; Convenience 2-answer joint A + AAAA expiry returning (joint_expires_ms . any_zero_ttl).
+  (def os-net-dns-joint-expiry-2 ((recv-a i64) (ttl-a i64) (recv-aaaa i64) (ttl-aaaa i64)) -> (pair i64 bool)
+    (os-net-dns-joint-expiry (list (cons recv-a ttl-a) (cons recv-aaaa ttl-aaaa))))
 
   ;; Per-domain-generation LRU DNS cache entry (Section 5.3).
   (struct DnsCacheEntry
@@ -97,16 +142,24 @@
               (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) k ts)
               (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) lru-k lru-ts)))))))
 
+  ;; Canonical injective route key for ZeroTtlClaims binding (v3 Section 6.3).
+  (def route-choice-key ((rt RouteChoice)) -> str
+    (let ((p (routechoice-peer-addr rt)))
+      (cat (str (routechoice-ifc-id rt)) ":" (str (routechoice-ifc-epoch rt)) ":"
+           (str (routechoice-eff-zone rt)) ":" (str (len p)) ":" p)))
+
   ;; Insert a validated DNS answer into the per-domain-gen LRU cache map (max 64, TTL <= 300 s).
+  ;; Refuses zero-TTL / operation-bound tickets (op-id > 0) and non-positive TTLs.
   (def route-dns-cache-put ((cm0 (map str DnsCacheEntry)) (now-ms i64)
                             (dom-id i64) (dom-gen i64) (resolver-id i64)
                             (ifc-id i64) (ifc-epoch i64) (qname str) (qtype i64)
                             (addrs (list str)) (ttl-sec i64)
                             (ticket DnsSourceTicket)) -> (map str DnsCacheEntry)
-    (if (or (fx<= ttl-sec 0) (null addrs))
+    (if (or (fx<= ttl-sec 0) (null addrs) (fx> (dnssourceticket-op-id ticket) 0))
       cm0
-      (let* ((capped-sec (if (fx> ttl-sec 300) 300 ttl-sec))
-             (ttl-ms (fx* capped-sec 1000))
+      (let* ((exp-ms (if (fx> (dnssourceticket-expires-ms ticket) 0)
+                       (dnssourceticket-expires-ms ticket)
+                       (os-net-dns-capped-expiry-ms now-ms ttl-sec)))
              (dk (cs/net-dom-gen-key dom-id dom-gen))
              (key (route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
              (cm1 (if (has cm0 key)
@@ -117,26 +170,29 @@
                         (del cm0 (cdr lru))
                         cm0))))
              (ent (make-dnscacheentry key dk resolver-id ifc-id ifc-epoch qname qtype addrs
-                                      (fx+ now-ms ttl-ms) now-ms ticket)))
+                                      exp-ms now-ms ticket)))
         (put cm1 key ent))))
 
-  ;; Look up a non-expired DNS cache entry in cm; evicts expired entries and updates LRU timestamp.
-  (def route-dns-cache-get ((cm (map str DnsCacheEntry)) (now-ms i64)
-                            (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
-                            (dom-id i64) (dom-gen i64) (qname str) (qtype i64))
+  ;; Epoch-aware DNS cache lookup at freshly sampled s1-now-ms and live-net-ep (v3 Section 6.3).
+  ;; Evicts both time-expired (s1-now-ms >= expires-ms) and epoch-mismatched entries as miss.
+  (def route-dns-cache-get-at ((cm (map str DnsCacheEntry)) (s1-now-ms i64) (live-net-ep i64)
+                               (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+                               (dom-id i64) (dom-gen i64) (qname str) (qtype i64))
     -> (pair (map str DnsCacheEntry) (? DnsCacheEntry))
     (let ((key (route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype)))
       (if (not (has cm key))
         (cons cm nil)
-        (let ((e (get cm key)))
-          (if (fx>= now-ms (dnscacheentry-expires-ms e))
+        (let* ((e (get cm key))
+               (tkt (dnscacheentry-ticket e)))
+          (if (or (fx>= s1-now-ms (dnscacheentry-expires-ms e))
+                  (not (fx= (dnssourceticket-query-net-ep tkt) live-net-ep)))
             (cons (del cm key) nil)
             (let ((e2 (make-dnscacheentry
                         (dnscacheentry-key e) (dnscacheentry-dom-key e)
                         (dnscacheentry-resolver-id e) (dnscacheentry-ifc-id e)
                         (dnscacheentry-ifc-epoch e) (dnscacheentry-qname e)
                         (dnscacheentry-qtype e) (dnscacheentry-addrs e)
-                        (dnscacheentry-expires-ms e) now-ms (dnscacheentry-ticket e))))
+                        (dnscacheentry-expires-ms e) s1-now-ms tkt)))
               (cons (put cm key e2) e2)))))))
 
   ;; Filter out DNS cache entries learned through ifc-id on interface reset.
@@ -438,10 +494,10 @@
           (put ttm k (ifc/net-tuple-table-new k))
           (put im k (ifc/net-ifc-lifecycle-new k (cs/netinterfacestate-ifc-epoch is) hw-hal))))))
 
-  ;; True iff an immutable DnsSourceTicket is still valid under current broker state (Section 5.3).
-  (def route-source-ticket-valid-p ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
-                                    (tkt DnsSourceTicket)) -> bool
-    (if is-quar
+  ;; True iff quarantine, query_net_ep, and interface epoch of DnsSourceTicket are valid.
+  (def route-source-ticket-base-valid-p ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
+                                         (tkt DnsSourceTicket)) -> bool
+    (if (or is-quar (not (fx= (dnssourceticket-query-net-ep tkt) (cs/netbrokerstate-net-epoch st))))
       nil
       (let* ((iid (dnssourceticket-ifc-id tkt))
              (iep (dnssourceticket-ifc-epoch tkt))
@@ -454,6 +510,50 @@
           (and (has ifcs iid)
                (cs/netinterfacestate-ifc-up (get ifcs iid))
                (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))))))
+
+  ;; True iff an immutable 9-field DnsSourceTicket is valid at freshly sampled s4-now-ms (v3 Section 6.3).
+  (def route-source-ticket-valid-p ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
+                                    (tkt DnsSourceTicket) (s4-now-ms i64)) -> bool
+    (and (route-source-ticket-base-valid-p st is-native is-quar tkt)
+         (let ((exp (dnssourceticket-expires-ms tkt)))
+           (if (fx> (dnssourceticket-op-id tkt) 0)
+             (or (fx<= exp 0) (fx< s4-now-ms exp))
+             (and (fx> exp 0) (fx< s4-now-ms exp))))))
+
+  ;; Full S4 ticket verification & immediate ZeroTtlClaims consumption/reclamation (v3 Section 6.3).
+  ;; Enforces ticket.query-net-ep == st.net-epoch; if ticket.op-id > 0 requires exact (op-id, hop-seq)
+  ;; and live ZeroTtlClaim + strict s4-now-ms < expires-ms when expires-ms > 0 (reclaiming on hit or
+  ;; refusal); else (op-id == 0) enforces strict s4-now-ms < ticket.expires-ms.
+  (def route-s4-check-ticket ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
+                              (tkt DnsSourceTicket) (s4-now-ms i64)
+                              (cur-op-id i64) (cur-hop-seq i64)
+                              (route-key str)) -> (pair cs/NetBrokerState (res/Result bool str))
+    (let* ((base-ok (route-source-ticket-base-valid-p st is-native is-quar tkt))
+           (ep-ok (fx= (dnssourceticket-query-net-ep tkt) (cs/netbrokerstate-net-epoch st)))
+           (exp (dnssourceticket-expires-ms tkt)))
+      (cond
+        ((fx> (dnssourceticket-op-id tkt) 0)
+         (cond
+           ((not base-ok)
+            (cons (cs/net-zero-ttl-reclaim-for-hop st cur-op-id cur-hop-seq)
+                  (res/Err (if (not ep-ok) "ERR_STALE" "interface_reset"))))
+           ((or (not (fx= (dnssourceticket-op-id tkt) cur-op-id))
+                (not (fx= (dnssourceticket-hop-seq tkt) cur-hop-seq)))
+            (cons (cs/net-zero-ttl-reclaim-for-hop st cur-op-id cur-hop-seq)
+                  (res/Err "ERR_STALE")))
+           (t
+            (let ((cr (cs/net-zero-ttl-consume st cur-op-id cur-hop-seq
+                                               (dnssourceticket-s3-res-id tkt) route-key s4-now-ms)))
+              (cond
+                ((res/err-p (cdr cr)) cr)
+                ((and (fx> exp 0) (fx>= s4-now-ms exp))
+                 (cons (car cr) (res/Err "ERR_NET_DNS_EXPIRED")))
+                (t cr))))))
+        ((not base-ok)
+         (cons st (res/Err (if (not ep-ok) "ERR_STALE" "interface_reset"))))
+        ((or (fx<= exp 0) (fx>= s4-now-ms exp))
+         (cons st (res/Err "ERR_NET_DNS_EXPIRED")))
+        (t (cons st (res/Ok t))))))
 
   ;; Find the lowest ifc-id whose NetInterfaceState is currently up, or (0 . 0) when none is up.
   (def- pick-up-ifc-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
