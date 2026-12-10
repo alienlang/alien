@@ -18,6 +18,7 @@
 (import sjson :as sj)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
 (import ml.llm_pretrain_4gpu :as pt)
 (import ml.fsdp2_8gpu :as f2)
 (import ml.cp_train_8gpu :as cp)
@@ -164,6 +165,116 @@
                      (cons (cp/cp-read-loss! e) ls)
                      (cons (cp/cp-grad-norm! e) gs)))))
 
+;; Verifies every peer's KV via SHM_CP_KV_GET for step 1..7.
+(def- shm-cp-kv-check-loop! ((sess rt/RtSession) (rank i64) (step i64) (ev-g i64)
+                             (rk0 i64) (rv0 i64) (rk1 i64) (rv1 i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= step 8) t
+    (let* ((j (fxmod (fx+ (fx- rank step) 8) 8))
+           (cmd (if (fx= j 0)
+                  (cat "SHM_CP_KV_GET 0 0 0 0 " (str ev-g) " 2 " (str rk0) " " (str rv0))
+                  (cat "SHM_CP_KV_GET 0 " (str j) " 0 0 " (str ev-g) " 4 "
+                       (str rk0) " " (str rv0) " " (str rk1) " " (str rv1))))
+           (_g (must "cp-kv-get" (rt/rt-rpc sess cmd)))
+           (_w (must "cp-kv-w" (cs/stream-wait-event! sess 0 ev-g)))
+           (_s (must "cp-kv-s" (rt/rt-sync sess)))
+           (vk0 (must "dl-k0" (rt/rt-download-f32 sess rk0)))
+           (vv0 (must "dl-v0" (rt/rt-download-f32 sess rv0)))
+           (exp-k0 (f64 (fx+ j 1)))
+           (exp-v0 (f64 (fx* 10 (fx+ j 1)))))
+      (check! (cat "SHM_CP KV k0 peer=" (str j)) (f64< (f64abs (f64- (at vk0 0) exp-k0)) 0.0001))
+      (check! (cat "SHM_CP KV v0 peer=" (str j)) (f64< (f64abs (f64- (at vv0 0) exp-v0)) 0.0001))
+      (if (fx> j 0)
+        (let ((vk1 (must "dl-k1" (rt/rt-download-f32 sess rk1)))
+              (vv1 (must "dl-v1" (rt/rt-download-f32 sess rv1))))
+          (check! (cat "SHM_CP KV k1 peer=" (str j))
+                  (f64< (f64abs (f64- (at vk1 0) (f64 (fx* 100 (fx+ j 1))))) 0.0001))
+          (check! (cat "SHM_CP KV v1 peer=" (str j))
+                  (f64< (f64abs (f64- (at vv1 0) (f64 (fx* 200 (fx+ j 1))))) 0.0001)))
+        nil)
+      (shm-cp-kv-check-loop! sess rank (fx+ step 1) ev-g rk0 rv0 rk1 rv1))))
+
+;; Sends 7 bijective steps of dK/dV via SHM_CP_DKV_PUT to dst = (rank - step + 8) mod 8.
+(def- shm-cp-dkv-put-loop! ((sess rt/RtSession) (rank i64) (step i64) (ev-p i64)
+                            (dk0 i64) (dv0 i64) (dk1 i64) (dv1 i64)) -> bool (!io !net !try)
+  (if (fx>= step 8) t
+    (let* ((dst (fxmod (fx+ (fx- rank step) 8) 8))
+           (cmd (if (fx< dst rank)
+                  (cat "SHM_CP_DKV_PUT 0 " (str dst) " " (str step) " 0 " (str ev-p) " 2 "
+                       (str dk0) " " (str dv0))
+                  (cat "SHM_CP_DKV_PUT 0 " (str dst) " " (str step) " 0 " (str ev-p) " 4 "
+                       (str dk0) " " (str dv0) " " (str dk1) " " (str dv1))))
+           (_p (must "cp-dkv-put" (rt/rt-rpc sess cmd)))
+           (_w (must "cp-dkv-wp" (cs/stream-wait-event! sess 0 ev-p))))
+      (shm-cp-dkv-put-loop! sess rank (fx+ step 1) ev-p dk0 dv0 dk1 dv1))))
+
+;; Direct SHM_CP_* unit parity test: KV broadcast (with M2 WAR overwrite check) + bijective dK/dV reduction.
+(def- test-shm-cp-unit! ((sess rt/RtSession) (rank i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((u 64) (kv-b (fx* 4 (fx* u 4))) (dkv-b (fx* 4 (fx* u 4)))
+         (prep (must "cp-prep" (rt/rt-rpc sess (cat "SHM_CP_PREPARE 0 " (str kv-b) " " (str dkv-b))))))
+    (if (not (equal (s/trim (str prep)) "1"))
+      t
+      (let* ((k0 (must "k0" (rt/rt-fill sess 'f32 u (f64 (fx+ rank 1)))))
+             (v0 (must "v0" (rt/rt-fill sess 'f32 u (f64 (fx* 10 (fx+ rank 1))))))
+             (k1 (must "k1" (rt/rt-fill sess 'f32 u (f64 (fx* 100 (fx+ rank 1))))))
+             (v1 (must "v1" (rt/rt-fill sess 'f32 u (f64 (fx* 200 (fx+ rank 1))))))
+             (rk0 (must "rk0" (rt/rt-fill sess 'f32 u 0.0)))
+             (rv0 (must "rv0" (rt/rt-fill sess 'f32 u 0.0)))
+             (rk1 (must "rk1" (rt/rt-fill sess 'f32 u 0.0)))
+             (rv1 (must "rv1" (rt/rt-fill sess 'f32 u 0.0)))
+             (dk0s (must "dk0s" (rt/rt-fill sess 'f32 u (f64 (fx+ rank 1)))))
+             (dv0s (must "dv0s" (rt/rt-fill sess 'f32 u (f64 (fx* 2 (fx+ rank 1))))))
+             (dk1s (must "dk1s" (rt/rt-fill sess 'f32 u (f64 (fx* 3 (fx+ rank 1))))))
+             (dv1s (must "dv1s" (rt/rt-fill sess 'f32 u (f64 (fx* 4 (fx+ rank 1))))))
+             (ev-kp (int (must "ev-kp" (cs/event-create-flags! sess 2))))
+             (ev-g (int (must "ev-g" (cs/event-create-flags! sess 2))))
+             (put-cmd (if (fx= rank 0)
+                        (cat "SHM_CP_KV_PUT 0 0 0 " (str ev-kp) " 2 " (str k0) " " (str v0))
+                        (cat "SHM_CP_KV_PUT 0 0 0 " (str ev-kp) " 4 "
+                             (str k0) " " (str v0) " " (str k1) " " (str v1)))))
+        (must "sy0" (rt/rt-sync sess))
+        (must "kv-put" (rt/rt-rpc sess put-cmd))
+        (shm-cp-kv-check-loop! sess rank 1 ev-g rk0 rv0 rk1 rv1)
+        (must "kv-done" (rt/rt-rpc sess "SHM_CP_KV_DONE 0 0"))
+        ;; M2 check: wait on ev-kp and immediately overwrite local k0..v1 in-place before dKV test
+        (must "wait-kp" (cs/stream-wait-event! sess 0 ev-kp))
+        (must "mut-k0" (rt/rt-rpc sess (cat "COPY_INTO " (str dk0s) " " (str k0))))
+        (must "mut-v0" (rt/rt-rpc sess (cat "COPY_INTO " (str dv0s) " " (str v0))))
+        (must "mut-k1" (rt/rt-rpc sess (cat "COPY_INTO " (str dk1s) " " (str k1))))
+        (must "mut-v1" (rt/rt-rpc sess (cat "COPY_INTO " (str dv1s) " " (str v1))))
+        (must "sy1" (rt/rt-sync sess))
+        ;; Bijective 7-step dK/dV reduction: sum_{s != rank} (s+1) = 36 - (rank+1)
+        ;; For dk1/dv1: only senders s < rank contribute, sum_{s=0..rank-1} (s+1) = rank*(rank+1)/2
+        (must "dkv-st" (rt/rt-rpc sess (cat "SHM_CP_DKV_START 0 7 " (str u))))
+        (shm-cp-dkv-put-loop! sess rank 1 ev-kp k0 v0 k1 v1)
+        (let* ((get-cmd (if (fx= rank 0)
+                          (cat "SHM_CP_DKV_GET 0 0 " (str ev-g) " 2 " (str rk0) " " (str rv0))
+                          (cat "SHM_CP_DKV_GET 0 0 " (str ev-g) " 4 "
+                               (str rk0) " " (str rv0) " " (str rk1) " " (str rv1))))
+               (_dg (must "dkv-get" (rt/rt-rpc sess get-cmd)))
+               (_wg (must "dkv-wg" (cs/stream-wait-event! sess 0 ev-g)))
+               (_cs (must "dkv-cs" (cs/nccl-comm-sync! sess)))
+               (_sy (must "dkv-sy" (rt/rt-sync sess)))
+               (ak0 (must "dl-ak0" (rt/rt-download-f32 sess rk0)))
+               (av0 (must "dl-av0" (rt/rt-download-f32 sess rv0)))
+               (s-all (f64 (fx- 36 (fx+ rank 1))))
+               (s-lt (f64 (fx/ (fx* rank (fx+ rank 1)) 2))))
+          (check! "SHM_CP dK0 sum" (f64< (f64abs (f64- (at ak0 0) s-all)) 0.001))
+          (check! "SHM_CP dV0 sum" (f64< (f64abs (f64- (at av0 0) (f64* 2.0 s-all))) 0.001))
+          (if (fx> rank 0)
+            (let ((ak1 (must "dl-ak1" (rt/rt-download-f32 sess rk1)))
+                  (av1 (must "dl-av1" (rt/rt-download-f32 sess rv1))))
+              (check! "SHM_CP dK1 sum (senders < r)"
+                      (f64< (f64abs (f64- (at ak1 0) (f64* 3.0 s-lt))) 0.001))
+              (check! "SHM_CP dV1 sum (senders < r)"
+                      (f64< (f64abs (f64- (at av1 0) (f64* 4.0 s-lt))) 0.001)))
+            nil))
+        (must "f-kp" (cs/event-free! sess ev-kp))
+        (must "f-g" (cs/event-free! sess ev-g))
+        (rt/rt-free sess k0) (rt/rt-free sess v0) (rt/rt-free sess k1) (rt/rt-free sess v1)
+        (rt/rt-free sess rk0) (rt/rt-free sess rv0) (rt/rt-free sess rk1) (rt/rt-free sess rv1)
+        (rt/rt-free sess dk0s) (rt/rt-free sess dv0s) (rt/rt-free sess dk1s) (rt/rt-free sess dv1s)
+        t))))
+
 ;; Worker process for one 8-GPU parity config (sec = "cp8" or "cp4dp2").
 (def- run-parity-worker! ((rt-bin str) (dir str) (sec str) (rank i64) (port i64) (n-steps i64))
   -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -182,6 +293,7 @@
                     (write-raws! (cat dir "/" sec) raws 0))
                   nil)
                 (cp/cp-engine-free! e)
+                (if (equal sec "cp8") (test-shm-cp-unit! sess rank) nil)
                 (cp/cp-destroy-mesh! sess mesh)
                 (let ((ah (active-handles! sess)))
                   (check! (cat sec " rank " (str rank) " active_handles==0") (fx= ah 0))
@@ -197,7 +309,8 @@
   (if (fx>= r 8)
     (reverse acc)
     (spawn-parity! self rt-bin dir sec port n-steps (fx+ r 1)
-      (cons (proc-spawn (list self "--role" "worker" "--rt" rt-bin "--dir" dir
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              self "--role" "worker" "--rt" rt-bin "--dir" dir
                               "--sec" sec "--rank" (str r) "--port" (str port)
                               "--steps" (str n-steps))) acc))))
 

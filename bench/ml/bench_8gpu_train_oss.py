@@ -70,13 +70,43 @@ def _tflops_per_gpu(params: int, global_toks: int, step_ms: float, ngpu: int) ->
 
 
 def _nccl_version_str() -> str:
-    """Returns the NCCL version string from PyTorch."""
+    """Returns the runtime NCCL version string from libnccl.so.2 (fallback: torch.cuda.nccl)."""
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libnccl.so.2")
+        ver = ctypes.c_int()
+        if lib.ncclGetVersion(ctypes.byref(ver)) == 0 and ver.value > 0:
+            v = ver.value
+            return f"{v // 10000}.{(v % 10000) // 100}.{v % 100}"
+    except Exception:
+        pass
     try:
         import torch
         major, minor, patch = torch.cuda.nccl.version()
         return f"{major}.{minor}.{patch}"
     except Exception:
         return "unknown"
+
+
+def _pt_nccl_compile_version_str() -> str:
+    """Returns the compile-time NCCL header version reported by torch.cuda.nccl.version()."""
+    try:
+        import torch
+        major, minor, patch = torch.cuda.nccl.version()
+        return f"{major}.{minor}.{patch}"
+    except Exception:
+        return "unknown"
+
+
+def _can_torch_compile() -> bool:
+    """Returns True when Triton is importable and TORCH_COMPILE_DISABLE is not set."""
+    if os.environ.get("TORCH_COMPILE_DISABLE", "0") == "1":
+        return False
+    try:
+        import triton  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def _script_sha256(path: str) -> str:
@@ -196,8 +226,8 @@ def _pt_fsdp_wrap(model: "torch.nn.Module") -> "torch.nn.Module":
     return model
 
 
-def _pt_bench_one(cfg: ModelConfig, rank: int, world: int) -> Optional[float]:
-    """Benchmarks one config with FSDP2 + torch.compile + fused AdamW; returns step_ms."""
+def _pt_bench_one(cfg: ModelConfig, rank: int, world: int, use_compile: bool) -> Optional[float]:
+    """Benchmarks one config with FSDP2 (+ torch.compile when available) + fused AdamW; returns step_ms."""
     import torch
     import torch.distributed as dist
 
@@ -205,11 +235,12 @@ def _pt_bench_one(cfg: ModelConfig, rank: int, world: int) -> Optional[float]:
     torch.cuda.set_device(device)
     model = _pt_build_model(cfg, device)
     model = _pt_fsdp_wrap(model)
-    try:
-        model = torch.compile(model)
-    except Exception as e:
-        if rank == 0:
-            print(f"[WARN] torch.compile failed: {e}", file=sys.stderr)
+    if use_compile:
+        try:
+            model = torch.compile(model)
+        except Exception as e:
+            if rank == 0:
+                print(f"[WARN] torch.compile failed: {e}", file=sys.stderr)
 
     opt = torch.optim.AdamW(
         model.parameters(), lr=1e-4, betas=(0.9, 0.95), eps=1e-8,
@@ -218,13 +249,10 @@ def _pt_bench_one(cfg: ModelConfig, rank: int, world: int) -> Optional[float]:
     x_in = torch.randn(cfg.b_per_gpu, cfg.sq, cfg.d, dtype=torch.bfloat16, device=device) * 0.01
 
     # Trigger torch.compile on first call (compilation is lazy)
-    try:
+    if use_compile:
         warmup_out = model(x_in)
         warmup_out.sum().backward()
         opt.zero_grad()
-    except Exception as e:
-        if rank == 0:
-            print(f"[WARN] compile warmup error: {e}", file=sys.stderr)
 
     for _ in range(2):
         loss = model(x_in).sum()
@@ -256,7 +284,7 @@ def _pt_bench_one(cfg: ModelConfig, rank: int, world: int) -> Optional[float]:
     return step_ms
 
 
-def run_pt_trials(rank: int, world: int, n_trials: int) -> Dict[str, Any]:
+def run_pt_trials(rank: int, world: int, n_trials: int, use_compile: bool) -> Dict[str, Any]:
     """Runs all 6 configs for n_trials, returning per-cell reps_ms lists."""
     import torch
     import torch.distributed as dist
@@ -269,7 +297,7 @@ def run_pt_trials(rank: int, world: int, n_trials: int) -> Dict[str, Any]:
                 gc.collect()
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
-                ms = _pt_bench_one(cfg, rank, world)
+                ms = _pt_bench_one(cfg, rank, world, use_compile)
                 if rank == 0 and ms is not None:
                     reps.append(round(ms, 2))
             except Exception as e:
@@ -307,9 +335,11 @@ def _merge_results(aln_path: str, pt_path: str, out_path: str) -> None:
     with open(pt_path) as f:
         pt_data = json.load(f)
 
-    nccl_ver = pt_data.get("nccl_version", "unknown")
-    # Both frameworks share the same NCCL via LD_LIBRARY_PATH
-    aln_nccl = nccl_ver
+    pt_nccl = pt_data.get("nccl_version", "unknown")
+    pt_compile_nccl = pt_data.get("pytorch_nccl_compile_version", "unknown")
+    aln_nccl = aln_data.get("nccl_version", "unknown")
+    nccl_ver = aln_nccl if aln_nccl == pt_nccl else f"alien={aln_nccl}, pytorch={pt_nccl}"
+    pt_compile_mode = pt_data.get("compile_mode", "torch.compile")
     script_dir = os.path.dirname(os.path.abspath(__file__))
     aln_sha = _script_sha256(os.path.join(script_dir, "bench_8gpu_train_oss.aln"))
     pt_sha = _script_sha256(os.path.join(script_dir, "bench_8gpu_train_oss.py"))
@@ -317,13 +347,24 @@ def _merge_results(aln_path: str, pt_path: str, out_path: str) -> None:
     merged = {
         "meta": {
             "benchmark": "8-GPU End-to-End Multi-GPU LLM Pre-Training (BF16 FSDP8 ZeRO-2 no-reshard)",
-            "gpu": "NVIDIA A100-SXM4-40GB",
+            "gpu": "NVIDIA A100-40GB",
             "gpu_count": 8,
             "nccl_version": nccl_ver,
+            "alien_nccl_version": aln_nccl,
+            "pytorch_nccl_version": pt_nccl,
+            "pytorch_nccl_compile_version": pt_compile_nccl,
+            "nccl_shm_disable": 0,
             "script_sha256": {"aln": aln_sha, "py": pt_sha},
             "frameworks": {
-                "alien_ml": "Alien-ML (FlashAttn-2 BF16 BSHD, FSDP8 ZeRO-2 no-reshard, NCCL overlap, sharded FP32 AdamW)",
-                "pytorch": f"PyTorch (FSDP2 reshard_after_forward=False, torch.compile, SDPA FA enable_gqa, reduce_dtype=bf16, fused FP32 AdamW, NCCL {nccl_ver})",
+                "alien_ml": (
+                    f"Alien-ML (FlashAttn-2 BF16 BSHD, FSDP8 ZeRO-2 no-reshard, "
+                    f"full-duplex Host-SHM DMA AG/RS + AVX-512 with NCCL {aln_nccl} fallback, "
+                    f"step-pipelined sharded FP32 AdamW)"
+                ),
+                "pytorch": (
+                    f"PyTorch (FSDP2 reshard_after_forward=False, {pt_compile_mode}, "
+                    f"SDPA FA enable_gqa, reduce_dtype=bf16, fused FP32 AdamW, NCCL {pt_nccl})"
+                ),
             },
         },
         "results": {},
@@ -369,7 +410,7 @@ def _merge_results(aln_path: str, pt_path: str, out_path: str) -> None:
                 "reported": p_med, "tok_s": p_tok,
                 "tflops_per_gpu": p_tflops,
                 "reps_ms": pc["reps_ms"],
-                "nccl_version": nccl_ver,
+                "nccl_version": pt_nccl,
             }
         if name in aln_cells and name in pt_cells:
             su = round(entry["pytorch"]["reported"] / entry["alien_ml"]["reported"], 2)
@@ -411,6 +452,7 @@ def main() -> None:
         _merge_results(args.merge[0], args.merge[1], args.output)
         return
 
+    os.environ.setdefault("NCCL_SHM_DISABLE", "0")
     import torch
     import torch.distributed as dist
 
@@ -426,11 +468,20 @@ def main() -> None:
             os.environ.setdefault(k, v)
         dist.init_process_group("nccl")
 
-    results = run_pt_trials(rank, world, args.trials)
+    use_compile = _can_torch_compile()
+    if rank == 0:
+        print(
+            f"INFO pt_fsdp8 mode={'torch.compile' if use_compile else 'eager'} "
+            f"nccl={_nccl_version_str()}",
+            file=sys.stderr,
+        )
+    results = run_pt_trials(rank, world, args.trials, use_compile)
 
     if rank == 0 and args.out_json and results:
         out = {
             "nccl_version": _nccl_version_str(),
+            "pytorch_nccl_compile_version": _pt_nccl_compile_version_str(),
+            "compile_mode": "torch.compile" if use_compile else "eager",
             "cells": results,
         }
         with open(args.out_json, "w") as f:

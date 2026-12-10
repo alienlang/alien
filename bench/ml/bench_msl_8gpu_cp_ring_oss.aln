@@ -53,6 +53,24 @@
         ((and (not (f64< a c)) (not (f64< b a))) a)
         (t b)))
 
+;; Formats integer NCCL version code (e.g. 23207 -> "2.32.7") or "unknown".
+(def- fmt-nccl-ver ((v i64)) -> str
+  (if (fx<= v 0) "unknown"
+    (cat (str (fx/ v 10000)) "." (str (fx/ (fxmod v 10000) 100)) "." (str (fxmod v 100)))))
+
+;; Extracts nccl_version=<int> token from DIST_PG_INFO payload.
+(def- find-nccl-ver ((toks (list str))) -> str
+  (cond ((null toks) "unknown")
+        ((s/starts-with (car toks) "nccl_version=")
+         (fmt-nccl-ver (parse-i64 (sub (car toks) 13 (len (car toks))) 0)))
+        (t (find-nccl-ver (cdr toks)))))
+
+;; Queries Alien runtime's actual ncclGetVersion via DIST_PG_INFO on pg 0.
+(def- detect-nccl-ver! ((sess rt/RtSession)) -> str (!io !net !try)
+  (let* ((r (rt/rt-rpc sess "DIST_PG_INFO 0"))
+         (toks (if (eq (car r) 'ok) (s/split-ws (str (cdr r))) nil)))
+    (find-nccl-ver toks)))
+
 ;; Returns active_handles count from the daemon.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
   (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
@@ -107,6 +125,7 @@
          (b-glob (nth 3 spec)) (seq (nth 4 spec)) (poff (nth 5 spec))
          (t-cold0 (now-ms))
          (mesh (cp/cp-init-mesh! sess rank world cp-d 1 dp-d (fx+ port poff) (cat "msl4_" key)))
+         (nccl-ver (detect-nccl-ver! sess))
          (md (bench-model))
          (opts (bench-opts b-glob seq))
          (_rp (must "reset peak" (rt/rt-reset-peak sess)))
@@ -131,7 +150,7 @@
       (write-file (cat dir "/" key "_r" (str rank) ".txt")
                   (cat "PASS " (f4 (nth 0 reps)) " " (f4 (nth 1 reps)) " " (f4 (nth 2 reps))
                        " " (f4 pk-gib) " " (f4 cold-s) " " (f4 loss0) " " (f4 loss1)
-                       " " (f4 gnorm) " " (str ah) "\n"))
+                       " " (f4 gnorm) " " (str ah) " " nccl-ver "\n"))
       t)))
 
 ;; Worker entrypoint: executes the requested cell on GPU rank.
@@ -148,14 +167,15 @@
                     (cat "ERR " (format-sexp (at res 1)) "\n"))
         1))))
 
-;; Spawns W worker processes for one cell.
+;; Spawns W worker processes for one cell with programmatic NCCL_SHM_DISABLE=0.
 (def- spawn-cell-workers! ((self str) (rt-bin str) (dir str) (port i64) (key str)
                            (warmup i64) (steps-per i64) (w i64) (r i64) (acc (list any)))
   -> (list any) (!io !exec !try)
   (if (fx>= r w)
     (reverse acc)
     (spawn-cell-workers! self rt-bin dir port key warmup steps-per w (fx+ r 1)
-      (cons (proc-spawn (list self "--role" "worker" "--rt" rt-bin "--dir" dir
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              self "--role" "worker" "--rt" rt-bin "--dir" dir
                               "--port" (str port) "--cell" key "--rank" (str r)
                               "--world" (str w) "--warmup" (str warmup)
                               "--steps" (str steps-per))) acc))))
@@ -164,21 +184,29 @@
 (def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
   (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
 
-;; Reads all W rank result files, asserts exit 0 + PASS + active_handles==0, returns max peak GiB.
-(def- collect-peak! ((dir str) (key str) (w i64) (rcs (list i64)) (r i64) (mx f64))
-  -> f64 (!io !fs-ro !try)
+;; Reads all W rank result files, asserts exit 0 + PASS + active_handles==0, returns (max-pk max-ah nccl-ver).
+(def- collect-peak! ((dir str) (key str) (w i64) (rcs (list i64)) (r i64)
+                     (mx f64) (mah i64) (nv str))
+  -> (list any) (!io !fs-ro !try)
   (if (fx>= r w)
-    mx
+    (list mx mah nv)
     (let* ((rc (nth r rcs))
            (txt (sh/read-file-or (cat dir "/" key "_r" (str r) ".txt") "MISSING"))
            (toks (s/split-ws (s/trim txt))))
-      (if (or (not (fx= rc 0)) (fx< (length toks) 10) (not (equal (nth 0 toks) "PASS")))
+      (if (or (not (fx= rc 0)) (fx< (length toks) 11) (not (equal (nth 0 toks) "PASS")))
         (error (cat "Cell " key " rank " (str r) " failed (rc=" (str rc) "): " txt))
-        (let ((pk (f64 (nth 4 toks))))
-          (collect-peak! dir key w rcs (fx+ r 1) (if (f64> pk mx) pk mx)))))))
+        (let* ((pk (f64 (nth 4 toks)))
+               (ah (parse-i64 (nth 9 toks) -1))
+               (rv (nth 10 toks)))
+          (if (not (fx= ah 0))
+            (error (cat "Cell " key " rank " (str r) " active_handles=" (str ah)))
+            (collect-peak! dir key w rcs (fx+ r 1)
+                           (if (f64> pk mx) pk mx)
+                           (if (fx> ah mah) ah mah)
+                           (if (fx= r 0) rv nv))))))))
 
-;; Formats one completed cell JSON fragment from rank 0 metrics + max peak VRAM across ranks.
-(def- format-cell-json ((spec (list any)) (dir str) (max-pk f64)) -> str (!io !fs-ro !try)
+;; Formats one completed cell JSON fragment from rank 0 metrics + max peak VRAM and real active_handles.
+(def- format-cell-json ((spec (list any)) (dir str) (max-pk f64) (max-ah i64)) -> str (!io !fs-ro !try)
   (let* ((key (nth 0 spec)) (cp-d (nth 1 spec)) (dp-d (nth 2 spec))
          (b-glob (nth 3 spec)) (seq (nth 4 spec))
          (toks (s/split-ws (s/trim (sh/read-file-or (cat dir "/" key "_r0.txt") ""))))
@@ -189,7 +217,8 @@
          (l1 (f64 (nth 7 toks))) (gn (f64 (nth 8 toks))))
     (print-err (cat "METRIC " key " step_ms=" (f4 med) " tok_s=" (f4 tps)
                     " peak_gib=" (f4 max-pk) " cold_s=" (f4 cold)
-                    " loss=" (f4 l0) "->" (f4 l1) " gn=" (f4 gn)))
+                    " loss=" (f4 l0) "->" (f4 l1) " gn=" (f4 gn)
+                    " ah=" (str max-ah)))
     (cat "\"" key "\":{\"cp\":" (str cp-d) ",\"dp\":" (str dp-d)
          ",\"b_global\":" (str b-glob) ",\"seq\":" (str seq)
          ",\"total_step_ms\":" (f4 med)
@@ -198,19 +227,22 @@
          ",\"vram_peak_gib\":" (f4 max-pk)
          ",\"cold_start_s\":" (f4 cold)
          ",\"loss_first\":" (f4 l0) ",\"loss_last\":" (f4 l1)
-         ",\"grad_norm\":" (f4 gn) ",\"active_handles\":0,\"oom\":false}")))
+         ",\"grad_norm\":" (f4 gn) ",\"active_handles\":" (str max-ah) ",\"oom\":false}")))
 
-;; Runs all requested cells sequentially across 8 GPUs and collects JSON fragments.
+;; Runs all requested cells sequentially across 8 GPUs and returns (frags . nccl-ver).
 (def- run-cells-go! ((self str) (rt-bin str) (dir str) (port i64) (warmup i64) (steps-per i64)
-                     (specs (list (list any))) (acc (list str))) -> (list str) (!io !fs-ro !exec !try)
+                     (specs (list (list any))) (acc (list str)) (nv str))
+  -> (pair (list str) str) (!io !fs-ro !exec !try)
   (if (null specs)
-    (reverse acc)
+    (cons (reverse acc) nv)
     (let* ((sp (car specs)) (key (nth 0 sp))
            (ps (spawn-cell-workers! self rt-bin dir port key warmup steps-per 8 0 nil))
            (rcs (wait-all! ps nil))
-           (max-pk (collect-peak! dir key 8 rcs 0 0.0))
-           (js (format-cell-json sp dir max-pk)))
-      (run-cells-go! self rt-bin dir port warmup steps-per (cdr specs) (cons js acc)))))
+           (st (collect-peak! dir key 8 rcs 0 0.0 0 "unknown"))
+           (max-pk (nth 0 st)) (max-ah (nth 1 st)) (rv (nth 2 st))
+           (js (format-cell-json sp dir max-pk max-ah)))
+      (run-cells-go! self rt-bin dir port warmup steps-per (cdr specs) (cons js acc)
+                     (if (equal nv "unknown") rv nv)))))
 
 ;; Entrypoint: dispatches worker role or 8-GPU coordinator across all 5 CP/Ring cells.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -235,8 +267,10 @@
                    port cell-f warmup steps-per)
       (let* ((_mk (sys-exec (list "/bin/mkdir" "-p" dir) ""))
              (specs (if (fx> (len cell-f) 0) (list (find-cell cell-f (cell-specs))) (cell-specs)))
-             (frags (run-cells-go! self rt-bin dir port warmup steps-per specs nil))
-             (payload (cat "{" (string-join frags ",")
+             (res (run-cells-go! self rt-bin dir port warmup steps-per specs nil "unknown"))
+             (frags (car res))
+             (nccl-ver (cdr res))
+             (payload (cat "{\"nccl_version\":\"" nccl-ver "\"," (string-join frags ",")
                            ",\"world\":8,\"model\":\"llama_16l_d2048_h16_kv8_ff5632_v32000\"}")))
         (if (fx> (len out-json) 0)
           (sh/write-atomic out-json payload 420)
