@@ -7473,7 +7473,7 @@ def w19RunFromIdle (w : W19Wasm S K) (run : K → K × R) : Option (W19Wasm S K 
     ({ w with serviceRoot := some next }, reply)
   else none
 
--- Snapshot `reset` omits the prior state in the browser and calls `os-boot` in the shell.
+-- Snapshot `reset` calls `os-boot` in the shell for base OS state `S` (carrying only TPM NV).
 -- A normal command with a supplied (validated) snapshot continues from that snapshot.
 def w19SnapshotStep (seed : S) (supplied : Option S) (reboot : Bool) (run : S → S) : S :=
   let current := supplied.getD seed

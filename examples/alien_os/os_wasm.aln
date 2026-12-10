@@ -1,10 +1,11 @@
 ;;; examples/alien_os/os_wasm.aln -- Thin !ffi wasm32-web adapter for the zero-server AlienOS demo
 ;;; Exposes idempotent snapshot transitions (`os_boot_json`, `os_step_json`) over pure --caps none
 ;;; `os_kernel` + `os_shell`, so browser/Node buffer-resize retries are 100% side-effect free.
-;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --lib-dir examples/alien_os \
-;;;          --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm
+;;; Build: build/alien --target wasm32-web -O1 --lib --wasm-strip --wasm-compact --wasm-no-eh \
+;;;          --wasm-min-pages 16 --lib-dir lib --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm
 
 (import json :as json)
+(import os_json_lite :as jl)
 (import os_kernel :as k)
 (import os_shell :as sh)
 (import os_snapshot :as snapshot)
@@ -29,14 +30,17 @@
   (write-out "{\"ok\":false,\"output\":\"ERR_STATE: invalid request or snapshot\"}" out-buf out-cap))
 
 ;; Keep successful snapshots replayable within the 2 MiB request limit even with an escaped next command.
+;; Fails closed with `ERR_STATE:` if serialization rejects an unexpected snapshot value (`""`).
 (def- write-response ((prefix str) (st (map str any)) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((lim (max-snapshot-bytes)))
     (if (payloads-encoded-over-p st lim)
       (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
-      (let ((body (json/stringify st)))
-        (if (fx> (len body) lim)
-          (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
-          (write-out (cat prefix body "}") out-buf out-cap))))))
+      (let ((body (jl/os-json-stringify st)))
+        (cond
+          ((fx= (len body) 0) (state-error out-buf out-cap))
+          ((fx> (len body) lim)
+           (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap))
+          (t (write-out (cat prefix body "}") out-buf out-cap)))))))
 
 ;; Lower-bound JSON-encoded byte length of valid UTF-8 string `s` (matching `json/stringify`), stopping past `lim`.
 (def- json-str-bytes ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
@@ -90,7 +94,8 @@
   (let ((lim (max-snapshot-bytes)))
     (or (fx<= (len raw) lim)
         (and (not (payloads-encoded-over-p st lim))
-             (fx<= (len (json/stringify st)) lim)))))
+             (let ((body (jl/os-json-stringify st)))
+               (and (fx> (len body) 0) (fx<= (len body) lim)))))))
 
 ;; Boot a fresh AlienOS snapshot with a fixed response prefix.
 (def os-boot-json ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -126,7 +131,7 @@
 (def- step-request ((raw str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (not (json-depth-ok-p raw 0 (len raw) 0 nil 32))
     (state-error out-buf out-cap)
-    (let* ((pr (json/parse-unique raw))
+    (let* ((pr (jl/os-json-parse-unique raw))
            (req (cdr pr)))
       (if (or (not (car pr)) (not (mapp req)))
         (state-error out-buf out-cap)
@@ -140,7 +145,7 @@
                             ;; Canonical JSON never lengthens this schema's valid UTF-8 strings or bounded integers.
                             (snapshot-fits-p raw st))))
             (let* ((res (sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd))
-                   (prefix (cat "{\"ok\":true,\"output\":" (json/quote-str (at res 1)) ",\"state\":")))
+                   (prefix (cat "{\"ok\":true,\"output\":" (jl/os-json-quote-str (at res 1)) ",\"state\":")))
               (write-response prefix (at res 0) out-buf out-cap))
             (state-error out-buf out-cap)))))))
 

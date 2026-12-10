@@ -259,7 +259,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Modeled scratch state fields:
     - `imports` (`$imp_rec` chain, cleared to 0 by the export).
     - `shadowDepth` (`$ssp` below `xa-be-wasm-shadow-hi`) and `framePtr` (`$fp`), restored to shadow-stack top and zero on idle.
-    - `arenas` (with-arena depth in TC[65496], unwound by `rt_arena_unwind_to_depth`; each [`os-step-json`](../examples/alien_os/os_wasm.aln#L148) step runs inside `with-arena`).
+    - `arenas` (with-arena depth in TC[65496], unwound by `rt_arena_unwind_to_depth`; each [`os-step-json`](../examples/alien_os/os_wasm.aln#L153) step runs inside `with-arena`).
     - `ffiChain` (FFI cleanup list head in TC[70064], unwound by `rt_ffi_cleanup_unwind`).
     - `cstrTop` (c-str scratch top in TC[70080]) and `active` (`$act`), both cleared.
   - Untouched state: the heap, the GC-rooted FFI state slot holding the [stateful instance's](../examples/alien_os/os_wasm_live.aln) service root, and the browser's snapshot passed to `os_step_json`.

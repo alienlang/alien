@@ -1,19 +1,21 @@
-;;; examples/alien_os/os_capstone_demo.aln -- Pure --caps none Capstone V2 vertical slice for AlienOS Wasm32 demo
-;;; Models Stage-1 AOSU1/AOSC/FloorPort boot, AOSD1 gesture-gated Photo Picker consent,
-;;; Ring-0 NetBroker AOSN1 5-rank admission, pre-burn provenance HWM, and Space-3 CoW export.log.
+;;; examples/alien_os/os_capstone_demo.aln -- Pure --caps none Capstone V2 & V2.1 vertical slice for AlienOS Wasm32 demo
+;;; Models Stage-1 AOSU1/AOSC/FloorPort + vTPM 2.0 S0..S6 boot, AOSD1 photo consent, Ring-0 NetBroker AOSN1,
+;;; KeystoreCap (OBJ_KEYSTORE=14) 4-step AOSKBLK1 AES-256-GCM-SIV CoW, and NEG-11/NEG-12 rollback/unseal denials.
 
 (module os_capstone_demo
-  (export os-cap-dispatch os-cap-valid-p)
+  (export os-cap-dispatch os-cap-valid-p os-cap-carry-reset)
 
+  (import json :as json)
   (import os_kernel :as k)
 
-  ;; Parse a non-negative bounded decimal integer (<= 1000000), returning -1 on invalid input.
+  ;; Parse a non-negative bounded decimal integer (0..1000000), returning -1 on syntax error or -2 on overflow (> 1000000).
   (def- parse-ms ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx= i n) acc
       (let ((d (fx- (byte s i) 48)))
         (if (or (fx< d 0) (fx> d 9)) -1
-          (let ((nx (fx+ (fx* acc 10) d)))
-            (if (fx> nx 1000000) -1 (parse-ms s (fx+ i 1) n nx)))))))
+          (if (fx< acc 0) (parse-ms s (fx+ i 1) n -2)
+            (let ((nx (fx+ (fx* acc 10) d)))
+              (parse-ms s (fx+ i 1) n (if (fx> nx 1000000) -2 nx))))))))
 
   ;; Append `item` to bounded vector `xs` (max 20 entries, dropping oldest when full).
   (def- push-bounded ((xs (vec any)) (item str)) -> (vec any)
@@ -25,23 +27,67 @@
   (def- push-tail ((xs (vec any)) (i i64) (n i64) (acc (vec any)) (item str)) -> (vec any)
     (if (fx>= i n) (vec-push acc item) (push-tail xs (fx+ i 1) n (vec-push acc (at xs i)) item)))
 
-  ;; Build a fresh Capstone V2 state after certified Stage-1 boot.
+  ;; Build initial pre-vTPM Capstone V2.1 sub-state (`S0`, PCR 12 open, no KeystoreCap minted).
+  (def- init-v21-s0 () -> (map str any)
+    (map "vtpm_stage" "S0" "pcr12_closed" 0 "svn_base" 0 "nv_ctr_svn" 2
+         "ks_cap" "" "ks_next" 1 "fresh_gen" 0 "write_ctr" 0
+         "cow_phase" "IDLE" "cow_payload" "" "sealed_blocks" (vec)))
+
+  ;; Build provisioned Stage-1 S6 vTPM state (PCR 12/13 closed, TPM_H_MARKER locked, TPM_H_FRESH genesis done).
+  (def- init-v21-s6 () -> (map str any)
+    (map "vtpm_stage" "S6" "pcr12_closed" 1 "svn_base" 0 "nv_ctr_svn" 2
+         "ks_cap" "" "ks_next" 1 "fresh_gen" 1 "write_ctr" 3
+         "cow_phase" "IDLE" "cow_payload" "" "sealed_blocks" (vec)))
+
+  ;; Build a fresh Capstone V2 + V2.1 state after certified Stage-1 boot.
   (def- init-cap-state () -> (map str any)
     (map "booted" 1 "svn" 2 "floor" 2 "space_epoch" 3 "next_h" 1
          "handles" (map) "dom_hwm" 1 "dom_sinks" 23 "cow_count" 0
-         "exports" (vec) "denials" (vec)))
+         "exports" (vec) "denials" (vec) "v21" (init-v21-s0)))
+
+  ;; True when `cs` is a booted (`booted == 1`) Capstone V2 state map.
+  (def- cap-booted-p ((cs any)) -> bool
+    (and (mapp cs) (fx= (num-fld cs "booted") 1)))
+
+  ;; Preserve provisioned Stage-1 S6 TPM NV anchors across OS `reset` into a pre-boot (`booted=null`) capstone map.
+  (def os-cap-carry-reset ((st (map str any)) (st0 (map str any))) -> (vec any)
+    (let* ((cs0 (get-or st "capstone" nil))
+           (v21 (if (mapp cs0) (get-or cs0 "v21" nil) nil)))
+      (if (and (mapp v21) (equal (get-or v21 "vtpm_stage" "") "S6"))
+        (let ((cs1 (put (put (init-cap-state) "booted" (json/json-null)) "v21" v21)))
+          (vec (put st0 "capstone" cs1)
+               (cat "AlienOS rebooted to clean initial state (TPM NV preserved: stage=S6, fresh_gen="
+                    (str (get v21 "fresh_gen")) ", write_ctr=" (str (get v21 "write_ctr")) ").")))
+        (vec st0 "AlienOS rebooted to clean initial state."))))
 
   ;; Boot Capstone V2: Stage-1 AOSU1/AOSC/FloorPort check and 6 attested policy digests.
+  ;; Preserves already-provisioned monotonic V2.1 TPM NV anchors (`fresh_gen`, `write_ctr`, `sealed_blocks`, `svn_base`).
   (def- cmd-boot ((st (map str any))) -> (vec any)
-    (let ((st1 (put st "capstone" (init-cap-state))))
-      (vec st1
-           (cat "CAPSTONE V2 BOOT OK: Stage-1 AOSU1/AOSC verified (svn=2, FloorPort 1->2, Space-3 epoch=3)\n"
-                "Attested policy digests (6/6):\n"
-                "  AOSP1=sha256:9f3a..c104  AOSBS1=sha256:4b8e..7d21  AOSN1=sha256:e21c..9a08\n"
-                "  AOSI1=sha256:7d05..3e44  AOSD1=sha256:1c9b..f512   AOSH1=sha256:6a4f..8b30\n"
-                "Domain trust table:\n"
-                "  files=3 (trusted)  alien-pic=6 (trusted, hwm=1, sinks=23)  display=14 (trusted)\n"
-                "  blk_drv=40 (drv)   nic_drv=46 (drv)                        alien-ai=13 (untrusted=1)"))))
+    (let* ((cs0 (get-or st "capstone" nil))
+           (v21-old (if (mapp cs0) (get-or cs0 "v21" nil) nil))
+           (keep-v21 (and (mapp v21-old) (equal (get-or v21-old "vtpm_stage" "") "S6")))
+           (cs1 (if keep-v21 (put (init-cap-state) "v21" v21-old) (init-cap-state)))
+           (nv-note (if keep-v21
+                      (cat "\nTPM NV preserved (monotonic): stage=S6 fresh_gen="
+                           (str (get v21-old "fresh_gen")) " write_ctr=" (str (get v21-old "write_ctr")))
+                      "")))
+      (vec (put st "capstone" cs1)
+           (cat "CAPSTONE V2 BOOT OK: Stage-1 AOSU1/AOSC verified (svn=2, FloorPort 1->2, Space-3 epoch=3)\nAttested policy digests (6/6):\n  AOSP1=sha256:9f3a..c104  AOSBS1=sha256:4b8e..7d21  AOSN1=sha256:e21c..9a08\n  AOSI1=sha256:7d05..3e44  AOSD1=sha256:1c9b..f512   AOSH1=sha256:6a4f..8b30\nDomain trust table:\n  files=3 (trusted)  alien-pic=6 (trusted, hwm=1, sinks=23)  display=14 (trusted)\n  blk_drv=40 (drv)   nic_drv=46 (drv)                        alien-ai=13 (untrusted=1)"
+                nv-note))))
+
+  ;; Boot Capstone V2.1 Stage-1 S0..S6 vTPM 2.0 CRB provisioning, TPM_H_MARKER lock, seed unseal, and PCR 12/13 closure.
+  ;; Once provisioned (`S6`), denies re-provisioning so monotonic TPM NV anchors can never roll back.
+  (def- cmd-vtpm-boot ((st (map str any))) -> (vec any)
+    (let* ((cs0 (get-or st "capstone" nil))
+           (cs (if (mapp cs0) cs0 (init-cap-state)))
+           (v21 (get cs "v21")))
+      (if (equal (get v21 "vtpm_stage") "S6")
+        (deny st cs (cat "ERR_STATE (AOS_EAOSK_STALE): TPM NV already provisioned (stage=S6, fresh_gen="
+                         (str (get v21 "fresh_gen")) ", write_ctr=" (str (get v21 "write_ctr"))
+                         "); NV anchors preserved"))
+        (let ((cs1 (put (put cs "booted" 1) "v21" (init-v21-s6))))
+          (vec (put st "capstone" cs1)
+               "CAPSTONE V2.1 vTPM BOOT OK: Stage-1 S0..S6 CRB MMIO (0xd0005000) provisioned\n  S0->S2: TPM_H_SRK (0x8101A1B0) + TPM_H_SEED (0x8101A1B1) sealed to PCR12=0\n  S2->S4: TPM_H_CTR_SVN (0x01A1B00E) nv=2 | TPM_H_FRESH (0x01A1B013) cur_gen=1 floor=3\n  S4->S6: TPM_H_MARKER (0x01A1B008) AOSV21M1 svn_base=0 + NV_WriteLock (effective_svn=2)\n  KDF:    TPM2_Unseal(TPM_H_SEED) -> cap_hkdf_sha256 -> CDI_auth + Region-3 KEK_root\n  LOCK:   PCR 12/13 extended & CLOSED before init (post-boot TPM2_Unseal permanently denied)")))))
 
   ;; Sanitize and truncate an untrusted token to <= 32 printable ASCII characters.
   (def- san-tok-loop ((s str) (i i64) (n i64) (acc str)) -> str
@@ -52,7 +98,7 @@
           (san-tok-loop s (fx+ i 1) n (cat acc (bytes-byte b)))
           (san-tok-loop s (fx+ i 1) n acc)))))
 
-  ;; Sanitize user-supplied text for safe interpolation into denial audit messages.
+  ;; Sanitize user-supplied text for safe interpolation into denial and sealed-block audit messages.
   (def- san-tok ((s str)) -> str
     (san-tok-loop s 0 (len s) ""))
 
@@ -63,10 +109,152 @@
            (cs1 (put cs "denials" (push-bounded (get cs "denials") safe))))
       (vec (put st "capstone" cs1) safe)))
 
+  ;; Format a short deterministic 8-hex tag from `(gen, wctr)` for sealed `AOSKBLK1` root display.
+  (def- hex-tag ((gen i64) (wctr i64)) -> str
+    (let* ((h (fxand (fx* (fxxor (fx* gen 2654435761) (fx* wctr 40503)) 2246822519) 4294967295))
+           (hx "0123456789abcdef"))
+      (hex-tag-loop h hx 28 "")))
+
+  ;; Extract 8 hex nibbles from 32-bit `h` MSB-first.
+  (def- hex-tag-loop ((h i64) (hx str) (sh i64) (acc str)) -> str
+    (if (fx< sh 0) acc
+      (hex-tag-loop h hx (fx- sh 4) (cat acc (bytes-byte (byte hx (fxand (fxshr h sh) 15)))))))
+
+  ;; Read bounded integer field `k` from map `m`, returning -1 when absent or out of range.
+  (def- num-fld ((m (map str any)) (k str)) -> i64
+    (k/os-as-i64 (get-or m k nil) -1))
+
+  ;; Return `capstone` map if vTPM is provisioned (`S6`), else `nil`.
+  (def- s6-cap ((st (map str any))) -> any
+    (let ((cs (get-or st "capstone" nil)))
+      (if (and (mapp cs) (equal (get (get cs "v21") "vtpm_stage") "S6")) cs nil)))
+
+  ;; Mint `KeystoreCap` (`OBJ_KEYSTORE=14`, `REGION3`) from `init`; deny wrong domain (`NEG-12`) or active SEALED phase.
+  (def- cmd-ks-mint ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs)
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")
+        (let* ((v21 (get cs "v21"))
+               (caller (if (fx>= (len args) 1) (nth 0 args) "init"))
+               (kn (get v21 "ks_next")))
+          (cond
+            ((not (equal caller "init"))
+             (deny st cs (cat "ERR_PERM (AOS_EPERM): NEG-12 KS_OP_CAP_MINT denied for domain '"
+                              (san-tok caller) "' (only init may mint OBJ_KEYSTORE=14 REGION3 KeystoreCap)")))
+            ((not (equal (get v21 "cow_phase") "IDLE"))
+             (deny st cs "ERR_STATE (AOS_EAOSK_STALE): cannot mint KeystoreCap while AOSKBLK1 reservation is SEALED (run 'cap ks-commit' first)"))
+            ((fx>= kn 100) (deny st cs "ERR_QUOTA: KeystoreCap table full (max 99)"))
+            (t
+             (let* ((kid (cat "ks" (str kn)))
+                    (v21b (put (put v21 "ks_cap" kid) "ks_next" (fx+ kn 1))))
+               (vec (put st "capstone" (put cs "v21" v21b))
+                    (cat "KEYSTORECAP MINT OK: minted " kid
+                         " (OBJ_KEYSTORE=14, SYS_KEYSTORE_OP=27, scope=REGION3)\n  owner=files(3)  rights=RESERVE|SEAL_BLOCK|STAGE_ROOT|COMMIT|ATTACH_READ  minter=init")))))))))
+
+  ;; Steps 1+2 of 4-step non-circular AOSKBLK1 CoW: `RESERVE` (burns write_ctr) -> `SEAL_BLOCK` (AES-256-GCM-SIV).
+  (def- cmd-ks-seal ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs)
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")
+        (let* ((v21 (get cs "v21")) (kid (get v21 "ks_cap"))
+               (wctr (get v21 "write_ctr")) (fgen (get v21 "fresh_gen"))
+               (pay (san-tok (if (fx>= (len args) 1) (nth 0 args) "export.log"))))
+          (cond
+            ((equal kid "") (vec st "ERR_STATE: no KeystoreCap minted (run 'cap ks-mint' first)"))
+            ((not (equal (get v21 "cow_phase") "IDLE"))
+             (deny st cs "ERR_STATE (AOS_EAOSK_STALE): active AOSKBLK1 reservation already sealed (run 'cap ks-commit')"))
+            ((or (fx>= fgen 1000) (fx>= wctr 10000))
+             (deny st cs "ERR_QUOTA: TPM_H_FRESH counter ceiling reached"))
+            (t
+             (let* ((wctr1 (fx+ wctr 1)) (ngen (fx+ fgen 1))
+                    (v21b (put (put (put v21 "write_ctr" wctr1) "cow_phase" "SEALED") "cow_payload" pay)))
+               (vec (put st "capstone" (put cs "v21" v21b))
+                    (cat "AOSKBLK1 SEAL OK (Steps 1-2 via " kid "):\n  1. RESERVE:    pend=(PEND_RESERVED, next_gen="
+                         (str ngen) ", floor=" (str wctr1) " burned)\n  2. SEAL_BLOCK: 4096 B AOSKBLK1 sector ("
+                         pay ") sealed with AES-256-GCM-SIV wctr=" (str wctr))))))))))
+
+  ;; Complete 4-step AOSKBLK1 CoW (`STAGE_ROOT -> COMMIT`, or full 4-step if IDLE) and advance `TPM_H_FRESH`.
+  ;; When completing a prior `ks-seal` reservation, an explicit payload must match the sealed `cow_payload`.
+  (def- cmd-ks-commit ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs)
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")
+        (let* ((v21 (get cs "v21")) (kid (get v21 "ks_cap"))
+               (fgen (get v21 "fresh_gen")) (wctr (get v21 "write_ctr"))
+               (was-idle (equal (get v21 "cow_phase") "IDLE"))
+               (sealed-pay (get v21 "cow_payload"))
+               (has-arg (fx>= (len args) 1))
+               (arg-pay (if has-arg (san-tok (nth 0 args)) "export.log")))
+          (cond
+            ((equal kid "") (vec st "ERR_STATE: no KeystoreCap minted (run 'cap ks-mint' first)"))
+            ((and (not was-idle) has-arg (not (equal arg-pay sealed-pay)))
+             (deny st cs (cat "ERR_ARG (AOS_EAOSK_STALE): commit payload '" arg-pay
+                              "' does not match sealed payload '" sealed-pay "'")))
+            ((or (fx>= fgen 1000) (and was-idle (fx>= wctr 10000)))
+             (deny st cs "ERR_QUOTA: TPM_H_FRESH counter ceiling reached"))
+            (t
+             (let* ((pay (if was-idle arg-pay sealed-pay))
+                    (used-wctr (if was-idle wctr (fx- wctr 1)))
+                    (wctr1 (if was-idle (fx+ wctr 1) wctr))
+                    (ngen (fx+ fgen 1))
+                    (tag (hex-tag ngen used-wctr))
+                    (rec (cat "AOSKBLK1 gen=" (str ngen) " wctr=" (str used-wctr)
+                              " 4096B AES-256-GCM-SIV root=sha256:" tag ".. (" pay ")"))
+                    (v21b (put (put (put (put (put v21 "fresh_gen" ngen) "write_ctr" wctr1) "cow_phase" "IDLE")
+                                    "cow_payload" "")
+                               "sealed_blocks" (push-bounded (get v21 "sealed_blocks") rec))))
+               (vec (put st "capstone" (put cs "v21" v21b))
+                    (cat "AOSKBLK1 COMMIT OK ("
+                         (if was-idle "4-step RESERVE->SEAL->STAGE_ROOT->COMMIT" "Steps 3-4 STAGE_ROOT->COMMIT")
+                         " via " kid "):\n  3. STAGE_ROOT: verified live AOSKBLK1 blocks + active [old_floor, new_floor) binding\n  4. COMMIT:     TPM_H_FRESH (0x01A1B013) cur_gen="
+                         (str fgen) "->" (str ngen) " floor=" (str wctr1) " root=sha256:" tag
+                         "..\n  Encrypted " pay " persisted in 4096 B AES-256-GCM-SIV CoW sector")))))))))
+
+  ;; Live NEG-11 adversarial check: compare optional `[gen]` against `TPM_H_FRESH cur_gen` and reject rollback, replay, or unanchored advance.
+  (def- cmd-neg-rollback ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs)
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")
+        (let* ((v21 (get cs "v21")) (fgen (get v21 "fresh_gen")) (wctr (get v21 "write_ctr"))
+               (target (if (fx>= (len args) 1)
+                         (let ((s (nth 0 args))) (if (fx= (len s) 0) -1 (parse-ms s 0 (len s) 0)))
+                         (if (fx> fgen 0) (fx- fgen 1) 0))))
+          (cond
+            ((fx= target -2) (vec st "ERR_ARG: neg-rollback gen out of range (0..1000000)"))
+            ((fx< target 0) (vec st "ERR_ARG: neg-rollback gen must be an integer in 0..1000000"))
+            ((fx< target fgen)
+             (deny st cs (cat "ERR_STALE (AOS_EAOSK_STALE / -121): NEG-11 Region-3 rollback to gen="
+                              (str target) " < TPM_H_FRESH cur_gen=" (str fgen)
+                              " (floor=" (str wctr) ") rejected; 0 TPM mutations, cur anchor preserved")))
+            ((fx= target fgen)
+             (deny st cs (cat "ERR_STALE (AOS_EAOSK_STALE / -121): NEG-11 single-block replay at gen="
+                              (str target) " == TPM_H_FRESH cur_gen=" (str fgen)
+                              " (floor=" (str wctr) ") rejected; strict monotonic advance required")))
+            (t
+             (deny st cs (cat "ERR_STALE (AOS_EAOSK_STALE / -121): NEG-11 unanchored future gen="
+                              (str target) " > TPM_H_FRESH cur_gen=" (str fgen)
+                              " (floor=" (str wctr) ") rejected; use 4-step CoW commit"))))))))
+
+  ;; Live NEG-12 adversarial check: S6 pins `pcr12_closed=1` (post-PCR-12 `TPM2_Unseal` always denied),
+  ;; while optional `[caller]` exercises the `caller == "init"` (PCR12-only) vs non-init (`AOS_EPERM`) authority branch.
+  (def- cmd-neg-unseal ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs)
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")
+        (let* ((v21 (get cs "v21")) (pcr (get v21 "pcr12_closed"))
+               (caller (if (fx>= (len args) 1) (san-tok (nth 0 args)) "alien-pic")))
+          (cond
+            ((not (fx= pcr 1)) (vec st "ERR_STATE: PCR 12 unexpectedly open"))
+            ((equal caller "init")
+             (deny st cs "ERR_SEALED (AOS_EKEY_SEALED / -123): NEG-12 caller 'init' denied post-PCR-12 (pcr12=CLOSED) TPM2_Unseal(TPM_H_SEED=0x8101A1B1); PCR 12/13 sealed before init"))
+            (t
+             (deny st cs (cat "ERR_SEALED (AOS_EKEY_SEALED / -123) + ERR_PERM (AOS_EPERM): NEG-12 caller '"
+                              caller "' denied post-PCR-12 (pcr12=CLOSED) TPM2_Unseal(TPM_H_SEED=0x8101A1B1) & wrong-domain OBJ_KEYSTORE=14 mint"))))))))
+
   ;; Gesture-gated Photo Picker consent (AOSD1 Root-10/11/12, simulated >= 400 ms quiet interval).
   (def- cmd-consent ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (get-or st "capstone" nil)))
-      (if (not (mapp cs))
+      (if (not (cap-booted-p cs))
         (vec st "ERR_STATE: Capstone V2 not booted (run 'capstone-boot' or 'cap boot')")
         (let* ((na (len args))
                (raw-f (if (fx>= na 1) (nth 0 args) "sunset"))
@@ -77,7 +265,8 @@
                (nh (get cs "next_h")))
           (cond
             ((not (or is-sun is-sec)) (vec st "ERR_ARG: file must be sunset or secret"))
-            ((fx< ms 0) (vec st "ERR_ARG: quiet interval ms must be a non-negative integer"))
+            ((fx= ms -2) (vec st "ERR_ARG: quiet interval ms out of range (0..1000000)"))
+            ((fx< ms 0) (vec st "ERR_ARG: quiet interval ms must be an integer in 0..1000000"))
             ((fx>= nh 1000)
              (deny st cs "ERR_QUOTA: handle table full (max 999)"))
             ((fx< ms 400)
@@ -99,7 +288,7 @@
   ;; Check order: zone -> handle existence -> one-shot replay (stale) -> SSRF -> pre-burn provenance HWM.
   (def- cmd-export ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (get-or st "capstone" nil)))
-      (if (not (mapp cs))
+      (if (not (cap-booted-p cs))
         (vec st "ERR_STATE: Capstone V2 not booted (run 'capstone-boot' or 'cap boot')")
         (let* ((na (len args))
                (hid (if (fx>= na 1) (nth 0 args) "h1"))
@@ -156,18 +345,31 @@
     (if (fx>= i (len xs)) (if (null acc) "  (none)" (string-join (reverse acc) "\n"))
       (fmt-log xs (fx+ i 1) (cons (cat "  " (at xs i)) acc))))
 
-  ;; Structured Capstone V2 status report.
+  ;; Structured Capstone V2 + V2.1 status report.
   (def- cmd-status ((st (map str any))) -> (vec any)
     (let ((cs (get-or st "capstone" nil)))
       (if (not (mapp cs))
-        (vec st "Capstone V2: not booted (run 'capstone-boot' or 'cap boot').")
-        (let ((hs (get cs "handles")))
+        (vec st "Capstone V2: not booted (run 'capstone-boot', 'cap boot', or 'cap vtpm-boot').")
+        (let ((hs (get cs "handles"))
+              (v21 (get cs "v21"))
+              (s1-line (if (cap-booted-p cs)
+                         (cat "svn=" (str (get cs "svn")) " floor=" (str (get cs "floor"))
+                              " space_epoch=" (str (get cs "space_epoch")))
+                         "pre-boot (TPM NV persisted; run 'cap boot' for V2)")))
           (vec st
                (cat "Capstone V2 Status:\n"
-                    "  Stage-1: svn=" (str (get cs "svn")) " floor=" (str (get cs "floor"))
-                    " space_epoch=" (str (get cs "space_epoch")) "\n"
+                    "  Stage-1: " s1-line "\n"
                     "  Domain alien-pic: dom_hwm=" (str (get cs "dom_hwm"))
                     " sinks=" (str (get cs "dom_sinks")) " cow_count=" (str (get cs "cow_count")) "\n"
+                    "  V2.1 vTPM 2.0: stage=" (get v21 "vtpm_stage")
+                    " pcr12=" (if (fx= (get v21 "pcr12_closed") 1) "CLOSED" "OPEN")
+                    " effective_svn=" (str (fx- (get v21 "nv_ctr_svn") (get v21 "svn_base")))
+                    " ks_cap=" (if (equal (get v21 "ks_cap") "") "(none)" (get v21 "ks_cap")) "\n"
+                    "  TPM_H_FRESH: fresh_gen=" (str (get v21 "fresh_gen"))
+                    " write_ctr=" (str (get v21 "write_ctr"))
+                    " cow_phase=" (get v21 "cow_phase") "\n"
+                    "  AOSKBLK1 sealed blocks (" (str (len (get v21 "sealed_blocks"))) "):\n"
+                    (fmt-log (get v21 "sealed_blocks") 0 nil) "\n"
                     "  Cap32 handles (" (str (map-len hs)) "):\n" (fmt-handles (map-keys hs) hs nil) "\n"
                     "  Space-3 export.log (" (str (len (get cs "exports"))) "):\n" (fmt-log (get cs "exports") 0 nil) "\n"
                     "  Denial audit (" (str (len (get cs "denials"))) "):\n" (fmt-log (get cs "denials") 0 nil)))))))
@@ -176,10 +378,16 @@
   (def os-cap-dispatch ((st (map str any)) (cmd str) (args (list str))) -> (vec any)
     (cond
       ((equal cmd "capstone-boot") (cmd-boot st))
-      ((null args) (vec st "Usage: cap boot | cap consent [sunset|secret] [ms] | cap export [h] [ip] [caller] | cap status"))
+      ((null args) (vec st "Usage: cap boot | vtpm-boot | consent [sunset|secret] [ms] | export [h] [ip] [caller] | ks-mint [caller] | ks-seal [payload] | ks-commit [payload] | neg-rollback [gen] | neg-unseal [caller] | status"))
       ((equal (car args) "boot") (cmd-boot st))
+      ((equal (car args) "vtpm-boot") (cmd-vtpm-boot st))
       ((equal (car args) "consent") (cmd-consent st (cdr args)))
       ((equal (car args) "export") (cmd-export st (cdr args)))
+      ((equal (car args) "ks-mint") (cmd-ks-mint st (cdr args)))
+      ((equal (car args) "ks-seal") (cmd-ks-seal st (cdr args)))
+      ((equal (car args) "ks-commit") (cmd-ks-commit st (cdr args)))
+      ((equal (car args) "neg-rollback") (cmd-neg-rollback st (cdr args)))
+      ((equal (car args) "neg-unseal") (cmd-neg-unseal st (cdr args)))
       ((equal (car args) "status") (cmd-status st))
       (t (vec st (cat "Unknown cap subcommand: " (car args))))))
 
@@ -197,37 +405,83 @@
         (and (stringp id) (k/os-text-safe-p id nil) (fx<= (len id) 16)
              (mapp h) (fx= (map-len h) 7) (equal (get-or h "id" nil) id)
              (or (equal (get-or h "file" nil) "sunset.ppm") (equal (get-or h "file" nil) "secret.ppm"))
-             (let ((cls (k/os-as-i64 (get-or h "cls" nil) -1))
-                   (gen (k/os-as-i64 (get-or h "gen" nil) -1))
-                   (st-h (get-or h "state" nil)))
+             (let ((cls (num-fld h "cls")) (gen (num-fld h "gen")) (st-h (get-or h "state" nil)))
                (and (or (fx= cls 1) (fx= cls 2))
                     (equal (get-or h "owner" nil) "alien-pic")
                     (fx>= gen 1) (fx< gen nh)
                     (equal id (cat "h" (str gen)))
-                    (fx= (k/os-as-i64 (get-or h "epoch" nil) -1) 3)
+                    (fx= (num-fld h "epoch") 3)
                     (or (equal st-h "live")
                         (and (equal st-h "consumed") (fx<= cls hwm)))))
              (handles-p (cdr ks) hs nh hwm)))))
 
+  ;; Verify bytes `s[i..end)` are printable ASCII (32..126), matching `san-tok` payload output.
+  (def- printable-ascii-p ((s str) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+        (let ((b (byte s i)))
+          (and (fx>= b 32) (fx<= b 126) (printable-ascii-p s (fx+ i 1) end)))))
+
+  ;; Verify every sealed AOSKBLK1 record has consecutive `gen = base+i`, `wctr = gen+1`, matching `hex-tag`, and 1..32 B ASCII payload.
+  (def- sealed-blocks-p ((blks (vec any)) (i i64) (n i64) (base-gen i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((s (at blks i))
+             (k (fx+ base-gen i))
+             (w (fx+ k 1))
+             (pfx (cat "AOSKBLK1 gen=" (str k) " wctr=" (str w)
+                       " 4096B AES-256-GCM-SIV root=sha256:" (hex-tag k w) ".. ("))
+             (pl (len pfx)))
+        (and (stringp s) (fx<= (len s) 256)
+             (fx>= (len s) (fx+ pl 2)) (fx<= (len s) (fx+ pl 33))
+             (string-eq-at s 0 pfx)
+             (fx= (byte s (fx- (len s) 1)) 41)
+             (printable-ascii-p s pl (fx- (len s) 1))
+             (sealed-blocks-p blks (fx+ i 1) n base-gen)))))
+
+  ;; Validate the Capstone V2.1 vTPM / KeystoreCap / AOSKBLK1 sub-map against exact reachable state invariants.
+  (def- v21-valid-p ((v21 any)) -> bool
+    (and (mapp v21) (fx= (map-len v21) 11)
+         (let ((stage (get-or v21 "vtpm_stage" nil)) (pcr (num-fld v21 "pcr12_closed"))
+               (kcap (get-or v21 "ks_cap" nil)) (knext (num-fld v21 "ks_next"))
+               (fgen (num-fld v21 "fresh_gen")) (wctr (num-fld v21 "write_ctr"))
+               (phase (get-or v21 "cow_phase" nil)) (cpay (get-or v21 "cow_payload" nil))
+               (blks (get-or v21 "sealed_blocks" nil)))
+           (and (fx= (num-fld v21 "svn_base") 0) (fx= (num-fld v21 "nv_ctr_svn") 2)
+                (stringp kcap) (stringp cpay) (vecp blks) (fx>= knext 1) (fx<= knext 100)
+                (cond
+                  ((equal stage "S0")
+                   (and (fx= pcr 0) (equal kcap "") (fx= knext 1) (fx= fgen 0) (fx= wctr 0)
+                        (equal phase "IDLE") (equal cpay "") (fx= (len blks) 0)))
+                  ((equal stage "S6")
+                   (let* ((exp-blks (if (fx> (fx- fgen 1) 20) 20 (fx- fgen 1)))
+                          (base-gen (fx+ (fx- fgen exp-blks) 1)))
+                     (and (fx= pcr 1)
+                          (if (fx= knext 1) (equal kcap "") (equal kcap (cat "ks" (str (fx- knext 1)))))
+                          (fx>= fgen 1) (fx<= fgen 1000)
+                          (or (fx= fgen 1) (not (equal kcap "")))
+                          (fx= (len blks) exp-blks)
+                          (sealed-blocks-p blks 0 exp-blks base-gen)
+                          (or (and (equal phase "IDLE") (equal cpay "") (fx= wctr (fx+ fgen 2)))
+                              (and (equal phase "SEALED") (not (equal kcap "")) (fx< fgen 1000)
+                                   (fx>= (len cpay) 1) (fx<= (len cpay) 32)
+                                   (printable-ascii-p cpay 0 (len cpay))
+                                   (fx= wctr (fx+ fgen 3)))))))
+                  (t nil))))))
+
   ;; Validate the optional `"capstone"` sub-map in a Wasm snapshot.
+  ;; Pre-boot (`booted=null`, e.g. after `reset`) permits a strictly validated `S0` or persisted `S6` `v21` sub-state.
   (def os-cap-valid-p ((cs any)) -> bool
-    (and (mapp cs) (fx= (map-len cs) 11)
-         (let ((booted (get-or cs "booted" nil))
-               (nh (k/os-as-i64 (get-or cs "next_h" nil) -1))
-               (hs (get-or cs "handles" nil))
-               (hwm (k/os-as-i64 (get-or cs "dom_hwm" nil) -1))
-               (cow (k/os-as-i64 (get-or cs "cow_count" nil) -1))
-               (exps (get-or cs "exports" nil)))
-           (and (fx= (k/os-as-i64 (get-or cs "svn" nil) -1) 2)
-                (fx= (k/os-as-i64 (get-or cs "floor" nil) -1) 2)
-                (fx= (k/os-as-i64 (get-or cs "space_epoch" nil) -1) 3)
+    (and (mapp cs) (fx= (map-len cs) 12)
+         (let ((booted (get-or cs "booted" nil)) (nh (num-fld cs "next_h"))
+               (hs (get-or cs "handles" nil)) (hwm (num-fld cs "dom_hwm"))
+               (cow (num-fld cs "cow_count")) (exps (get-or cs "exports" nil))
+               (v21 (get-or cs "v21" nil)))
+           (and (fx= (num-fld cs "svn") 2) (fx= (num-fld cs "floor") 2) (fx= (num-fld cs "space_epoch") 3)
                 (fx>= nh 1) (fx<= nh 1000) (mapp hs) (fx= (map-len hs) (fx- nh 1))
-                (fx>= hwm 1) (fx<= hwm 2)
-                (fx= (k/os-as-i64 (get-or cs "dom_sinks" nil) -1) 23)
-                (fx>= cow 0) (fx<= cow 1000)
-                (log-vec-p exps 0) (fx<= (len exps) cow)
+                (fx>= hwm 1) (fx<= hwm 2) (fx= (num-fld cs "dom_sinks") 23)
+                (fx>= cow 0) (fx<= cow 1000) (log-vec-p exps 0) (fx<= (len exps) cow)
                 (log-vec-p (get-or cs "denials" nil) 0)
                 (handles-p (map-keys hs) hs nh hwm)
+                (v21-valid-p v21)
                 (or (fx= (k/os-as-i64 booted -1) 1)
-                    (and (null booted) (fx= nh 1) (fx= cow 0)
+                    (and (json/json-null-p booted) (fx= nh 1) (fx= hwm 1) (fx= cow 0)
                          (fx= (map-len hs) 0) (fx= (len exps) 0))))))))
