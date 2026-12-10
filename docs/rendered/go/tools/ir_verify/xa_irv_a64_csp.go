@@ -2548,7 +2548,9 @@ func xavA64CspRename(st []any, pairs []any, gcs map[any]any) []any {
 					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
 				} else if (pairp(fr) && alEq(alHead(fr), alSym("c")) && alTruthy(xavA64CspGcSafeP(x, alTail(fr)))) {
 					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
-				} else if (pairp(fr) && alEq(alHead(fr), alSym("sel")) && alTruthy(xavA64CspSelMatchP(x, alTail(fr)))) {
+				} else if (pairp(fr) &&
+					alEq(alHead(fr), alSym("sel")) &&
+					alTruthy(xavA64CspSelMatchP(x, alTail(fr), gcs))) {
 					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
 				} else {
 					return m
@@ -3121,6 +3123,17 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 				alAt(cx, 6),
 			),
 		)
+	case alSym("csneg"):
+		a := xavA64CspGtok(st, xavI2(ins), nil)
+		b := xavA64CspGtok(st, xavI3(ins), nil)
+		if ((!alTruthy(xavA64CspFrameTokP(b))) &&
+			(!alTruthy(xavA64CspTcTokP(b))) &&
+			(!(alTruthy(xavA64CspPtrSrcP(b, alAt(cx, 2), alAt(cx, 6))))) &&
+			alTruthy(xavA64CspTag0P(b, alAt(cx, 6)))) {
+			return xavA64CspGset(st, d, xavA64CspCselTok(a, alSym("tag0"), alAt(cx, 6)))
+		} else {
+			return xavA64CspStepMem(st, ins, j, cx)
+		}
 	case alSym("orr-r-lsl"), alSym("add-r-lsl"), alSym("sub-r-lsl"), alSym("eor-r-lsl"), alSym("and-r-lsl"):
 		a := xavA64CspGtok(st, xavI2(ins), nil)
 		b := xavA64CspGtok(st, xavI3(ins), nil)
@@ -4056,18 +4069,29 @@ func xavA64CspRunBlk(v []any, j int64, e int64, st []any, cx []any, ax []any, bs
 		return st
 	} else {
 		bid := func() any { if (j > s) { return alMapGetOr(bstart, j, -1) }; return -1 }()
-		st1 := func() any {
-			if (bid >= 0) {
-				return xavA64CspRenameChain(
-					st,
-					xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
-					alAt(ax, 8),
-				)
-			} else {
-				return st
-			}
-		}()
-		return xavA64CspRunBlk(v, alWrap((j + 1)), e, xavA64CspStep(st1, alAt(v, j), j, cx), cx, ax, bstart, s)
+		ins := alAt(v, j)
+		if ((bid >= 0) && alEq(alHead(ins), alSym("csneg"))) {
+			st1 := xavA64CspStep(st, ins, j, cx)
+			st2 := xavA64CspRenameChain(
+				st1,
+				xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
+				alAt(ax, 8),
+			)
+			return xavA64CspRunBlk(v, alWrap((j + 1)), e, st2, cx, ax, bstart, s)
+		} else {
+			st1 := func() any {
+				if (bid >= 0) {
+					return xavA64CspRenameChain(
+						st,
+						xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
+						alAt(ax, 8),
+					)
+				} else {
+					return st
+				}
+			}()
+			return xavA64CspRunBlk(v, alWrap((j + 1)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)
+		}
 	}
 }
 

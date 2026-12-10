@@ -2045,14 +2045,17 @@ fn xa_be_a64_lower_term_g2(st: Val, opstr: Val, args: Val, data_map: Val, loc_ma
             let __th_18 = xa_be_a64_emit(vec![sym("ldp-post"), 2, 3, 31, 2], __th_17);
             let __th_19 = xa_be_a64_emit(vec![sym("ldp-post"), 0, 1, 31, 2], __th_18);
             let __th_20 = xa_be_a64_emit(vec![sym("lbl"), lnoa], __th_19);
-            let __th_21 = xa_be_a64_emit(vec![sym("ldp-off"), 17, 29, 9, 0], __th_20);
-            let __th_22 = xa_be_a64_emit(vec![sym("str-x"), 17, 28, 208], __th_21);
-            let __th_23 = xa_be_a64_emit_imm64(16, m, __th_22);
-            let __th_24 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_23);
-            let __th_25 = xa_be_a64_emit(vec![sym("str-x"), 29, 28, 224], __th_24);
-            let __th_26 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 9, 2], __th_25);
-            let __th_27 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 16], __th_26);
-            xa_be_a64_emit(vec![sym("br"), 17], __th_27)
+            let __th_21 = xa_be_a64_emit_imm64(16, m, __th_20);
+            let __th_22 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_21);
+            let __th_23 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 8], __th_22);
+            let __th_24 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_23);
+            let __th_25 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 0], __th_24);
+            let __th_26 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 208], __th_25);
+            let __th_27 = xa_be_a64_emit(vec![sym("ldr-x"), 29, 9, 8], __th_26);
+            let __th_28 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 16], __th_27);
+            let __th_29 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 16], __th_28);
+            let __th_30 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 24], __th_29);
+            xa_be_a64_emit(vec![sym("br"), 16], __th_30)
         }
     } else if (opstr == "trap") {
         let kind = xa_be_a64_op_str(xa_air_v_op_arg1(head(args)));
