@@ -232,7 +232,7 @@
          (res/Err (cat "forbidden SSE/AVX (xmm/ymm) instruction found in " elf-path)))
         (t (res/Ok t))))))
 
-;; Verify desktop_hw_guest.elf links all 5 freestanding Alien-compiled Ring-0 dhw_aln_* symbols.
+;; Verify desktop_hw_guest.elf links all 11 freestanding Alien-compiled Ring-0 dhw_aln_* symbols.
 (def- verify-alien-leaves-linked ((elf-path str)) -> (res/Result bool str) (!fs-ro !exec)
   (if (not (sh/which "nm"))
     (res/Ok t)
@@ -245,11 +245,17 @@
              (fx< (string-find out " dhw_aln_layer_allowed" 0) 0)
              (fx< (string-find out " dhw_aln_burn_allowed" 0) 0)
              (fx< (string-find out " dhw_aln_dag_acquire_ok" 0) 0)
-             (fx< (string-find out " dhw_aln_commit_check" 0) 0))
+             (fx< (string-find out " dhw_aln_commit_check" 0) 0)
+             (fx< (string-find out " dhw_aln_app_fill_rect" 0) 0)
+             (fx< (string-find out " dhw_aln_app_blit" 0) 0)
+             (fx< (string-find out " dhw_aln_app_dim_blank" 0) 0)
+             (fx< (string-find out " dhw_aln_draw_text_app" 0) 0)
+             (fx< (string-find out " dhw_aln_paint_strip" 0) 0)
+             (fx< (string-find out " dhw_aln_verify_strip" 0) 0))
          (res/Err (cat "missing freestanding Alien dhw_aln_* symbols in " elf-path)))
         (t (res/Ok t))))))
 
-;; Build freestanding x86-64 Alien Ring-0 decision kernels (desktop_hw_leaves.aln -> desktop_hw_leaves.o).
+;; Build freestanding x86-64 (desktop_hw_leaves.o) and AArch64 ET_REL (desktop_hw_leaves.a64.o) Ring-0 leaves.
 (def- build-alien-leaves-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
   (let* ((src-dir "examples/alien_os/desktop_hw")
          (emit-src (cat out-dir "/dhw_leaves_emitter.aln"))
@@ -258,6 +264,8 @@
          (wrap-s (cat out-dir "/desktop_hw_leaves.S"))
          (dump-p (cat out-dir "/desktop_hw_leaves.x64.airdump"))
          (obj-out (cat out-dir "/desktop_hw_leaves.o"))
+         (a64-obj (cat out-dir "/desktop_hw_leaves.a64.o"))
+         (a64-dump (cat out-dir "/desktop_hw_leaves.a64.airdump"))
          (_ (write-file emit-src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                   (read-file "tests/alien_s_os_selftest.aln") "\n"
@@ -282,17 +290,28 @@
                r2))
          (r4 (if (fx= (at r3 0) 0)
                (sh/exec-timeout 60 nil
+                 (list emit-exe "--call" "xa-dhw-leaves-emit-a64"
+                       "--args" (cat "(\"" a64-obj "\" \"" a64-dump "\")"))
+                 "")
+               r3))
+         (r5 (if (and (fx= (at r4 0) 0) (sh/file-p "build/alien-ir-verify"))
+               (sh/exec-timeout 60 nil
+                 (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" a64-dump)
+                 "")
+               r4))
+         (r6 (if (fx= (at r5 0) 0)
+               (sh/exec-timeout 60 nil
                  (list "cc" "-c" (cat "-Wa,-I," out-dir) wrap-s "-o" obj-out)
                  "")
-               r3)))
+               r5)))
     (progn
       (sh/exec-timeout 10 nil
-        (list "rm" "-f" "--" emit-src emit-exe raw-elf (cat raw-elf ".map") wrap-s dump-p)
+        (list "rm" "-f" "--" emit-src emit-exe raw-elf (cat raw-elf ".map") wrap-s dump-p a64-dump)
         "")
-      (if (fx= (at r4 0) 0)
+      (if (fx= (at r6 0) 0)
         (res/Ok obj-out)
-        (res/Err (cat "freestanding Alien leaves build failed rc=" (str (at r4 0))
-                      ": " (s/trim (cat (at r4 1) (at r4 2)))))))))
+        (res/Err (cat "freestanding Alien leaves build failed rc=" (str (at r6 0))
+                      ": " (s/trim (cat (at r6 1) (at r6 2)))))))))
 
 ;; Compile one freestanding Ring-0/Ring-3 guest source file with zero-SSE and -Wall -Wextra -Werror.
 (def- compile-guest-unit ((src-path str) (obj-path str)) -> (res/Result str str) (!fs-ro !exec)
@@ -323,11 +342,12 @@
             (g4-o (cat out-dir "/desktop_hw_guest_scens.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
             (r-vmm (sh/exec-timeout 60 nil
-                     (list "cc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                     (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
                            (cat src-dir "/desktop_hw_vmm.c")
                            (cat src-dir "/desktop_hw_vmm_tpm.c")
                            (cat src-dir "/desktop_hw_vmm_virtio.c")
                            (cat src-dir "/desktop_hw_vmm_blk.c")
+                           (cat src-dir "/desktop_hw_vmm_interactive.c")
                            "-o" vmm-out)
                      "")))
        (if (not (fx= (at r-vmm 0) 0))
