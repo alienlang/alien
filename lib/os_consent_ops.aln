@@ -190,7 +190,13 @@
                                          (st/consentrecord-presented-content-digest rec))) 1 0))
                 (cons-ok (if (and (fx= live-consumer-dom (st/consentrecord-sys-consumer-dom rec))
                                   (fx= live-consumer-epoch (st/consentrecord-sys-consumer-epoch rec))) 1 0))
+                (tk (st/consentrecord-sys-target-kind rec))
+                (is-vault (or (fx= tk (st/SYSTGT-VAULT-LEASE)) (fx= tk (st/SYSTGT-VAULT-ACTION))))
+                (rdec (st/consentrecord-sys-row-decisions rec))
+                (vault-allow-ok (or (not is-vault)
+                                    (and (fx>= (len rdec) 1) (fx= (at rdec 0) (st/DECISION-ALLOW)))))
                 (ok18 (and (not (st/os-consent-locked-p sa))
+                           vault-allow-ok
                            (ui/os-ui-sys-decide-ok-core
                              (st/consentrecord-kind rec) (st/consentrecord-state rec)
                              (if source-ok 1 0) args-ok pres-ok (if live-target-ok 1 0)

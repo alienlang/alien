@@ -1,0 +1,114 @@
+;;; lib/os_vault_net_host.aln -- Native Host-Broker Adapter for Path 2 Blind HTTP Injection
+;;; (PREREQ-NET; live in T2-Testbed in v1; NEVER linked on wasm32-web; 0 B delta on os_net_*).
+;;;
+;;; Evaluates unmodified os_net_access/os-net-dial-allowed-core (zone 2 LAN / zone 3 public -> sink 16,
+;;; zone 1 dev-loopback -> sink 8), os_net_access/os-net-session-ok post-TLS, reserves an exclusive
+;;; vault H-TX claim BEFORE Phase 3 checks os_net_access/os-net-tx-chunk-ok + Root 17, and maps
+;;; indeterminate transport outcomes to closed os_sys ERR_NET_RESET/ERR_NET_TIMEOUT + indeterminate=t.
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.2, 5.2, 9 (Wave av-2).
+
+(module os_vault_net_host
+  (import result :as res)
+  (import os_net_access :as na)
+  (import os_vault_abi :as abi)
+  (import os_vault_lease :as vl)
+  (import os_vault_broker :as vb)
+  (import os_vault_net :as vn)
+
+  (export
+    VaultNetHostCap make-vaultnethostcap
+    vaultnethostcap-cap-active vaultnethostcap-anc-alive vaultnethostcap-owner-dom
+    vaultnethostcap-owner-gen vaultnethostcap-net-ep vaultnethostcap-slot-ep
+    vaultnethostcap-ifc-ep vaultnethostcap-lease-exp vaultnethostcap-quarantined
+    vaultnethostcap-dom-untrusted vaultnethostcap-dom-hwm vaultnethostcap-dom-fhwm
+    vaultnethostcap-dom-sinks vaultnethostcap-cap-sinks vaultnethostcap-cap-zones
+    vaultnethostcap-cap-tls vaultnethostcap-host-match vaultnethostcap-lo-dev
+    vaultnethostcap-req-zone vaultnethostcap-req-port
+    vaultnethostcap-bytes-sent vaultnethostcap-max-bytes
+    VaultNetTlsState make-vaultnettlsstate
+    vaultnettlsstate-tls-ver vaultnettlsstate-chain-ok vaultnettlsstate-san-ok
+    vaultnettlsstate-pin-ok vaultnettlsstate-alpn-ok vaultnettlsstate-resumed
+    vaultnettlsstate-htx-claim-ep vaultnettlsstate-live-htx-claim-ep
+    vaultnettlsstate-conn-open vaultnettlsstate-ifc-up
+    vlt-net-host-zone-sink
+    vlt-net-host-blind-send)
+
+  ;; Agent NetCap + provenance snapshot evaluated against unmodified lib/os_net_access.aln!
+  (struct VaultNetHostCap
+    (cap-active i64) (anc-alive i64) (owner-dom i64) (owner-gen i64)
+    (net-ep i64) (slot-ep i64) (ifc-ep i64) (lease-exp i64) (quarantined i64)
+    (dom-untrusted i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks i64)
+    (cap-sinks i64) (cap-zones i64) (cap-tls i64) (host-match i64) (lo-dev i64)
+    (req-zone i64) (req-port i64) (bytes-sent i64) (max-bytes i64))
+
+  ;; Post-TLS session + vault-exclusive H-TX claim snapshot.
+  (struct VaultNetTlsState
+    (tls-ver i64) (chain-ok i64) (san-ok i64) (pin-ok i64)
+    (alpn-ok i64) (resumed i64) (htx-claim-ep i64) (live-htx-claim-ep i64)
+    (conn-open i64) (ifc-up i64))
+
+  ;; Map AlienNet zone to canonical egress sink (zone 1 dev-loopback -> 8, zone 2/3 -> 16).
+  (def vlt-net-host-zone-sink ((zone i64)) -> i64
+    (cond ((fx= zone 1) 8)
+          ((or (fx= zone 2) (fx= zone 3)) 16)
+          (t 0)))
+
+  ;; Full native host-broker blind HTTPS send gating on os-net-dial-allowed-core, os-net-session-ok,
+  ;; exclusive H-TX claim reservation, os-net-tx-chunk-ok, and Root 13 + Root 17!
+  (def vlt-net-host-blind-send ((b vb/VaultBroker) (lease-id i64) (caller-dom i64)
+                                (req vn/VaultNetReq) (ncap VaultNetHostCap)
+                                (tls VaultNetTlsState) (now-ms i64)
+                                (live-net-ep i64) (live-slot-ep i64) (live-ifc-ep i64)
+                                (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
+                                (tls-send-fn (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr)))
+                                (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair vb/VaultBroker vn/VaultNetBlindOut) (pair vb/VaultBroker abi/VaultCommittedErr))
+    (let* ((k0 (vb/vaultbroker-kernel b))
+           (boot (vl/vaultkernel-boot-id k0))
+           (cgen (vl/vlt-k-dom-gen k0 caller-dom))
+           (req-sink (vlt-net-host-zone-sink (vaultnethostcap-req-zone ncap)))
+           ;; Evaluate unmodified lib/os_net_access.aln os-net-dial-allowed-core (HTTPS=1, OP-HTTP=2)
+           (dial-ok
+             (na/os-net-dial-allowed-core
+               (vaultnethostcap-cap-active ncap) (vaultnethostcap-anc-alive ncap)
+               boot boot (vaultnethostcap-owner-dom ncap) caller-dom
+               (vaultnethostcap-owner-gen ncap) cgen
+               (vaultnethostcap-net-ep ncap) live-net-ep
+               (vaultnethostcap-slot-ep ncap) live-slot-ep
+               now-ms (vaultnethostcap-lease-exp ncap) (vaultnethostcap-quarantined ncap)
+               (vaultnethostcap-dom-untrusted ncap) (vaultnethostcap-dom-hwm ncap)
+               (vaultnethostcap-dom-fhwm ncap) (vaultnethostcap-dom-sinks ncap)
+               0 3 0 (vaultnethostcap-cap-sinks ncap)
+               (vaultnethostcap-cap-zones ncap) 1 (vaultnethostcap-cap-tls ncap)
+               1 65535 2 1 (vaultnethostcap-req-port ncap) (vaultnethostcap-req-zone ncap)
+               (vaultnethostcap-host-match ncap) 0 (vaultnethostcap-lo-dev ncap) 1))
+           ;; Evaluate unmodified lib/os_net_access.aln os-net-session-ok (TLS 1.3, verified chain+SAN)
+           (sess-ok
+             (na/os-net-session-ok
+               (vaultnethostcap-cap-tls ncap) 1 0
+               (vaultnettlsstate-tls-ver tls) (vaultnettlsstate-chain-ok tls)
+               (vaultnettlsstate-san-ok tls) (vaultnettlsstate-pin-ok tls)
+               0 (vaultnettlsstate-alpn-ok tls) (vaultnettlsstate-resumed tls)))
+           ;; Pre-check exact Phase-3 os-net-tx-chunk-ok over vault-exclusive H-TX claim!
+           (est-len (fx+ (len (vn/vaultnetreq-body req)) 512))
+           (tx-ok
+             (and (fx> req-sink 0)
+                  (na/os-net-tx-chunk-ok
+                    (vaultnethostcap-anc-alive ncap) 0 (vaultnethostcap-cap-active ncap)
+                    (vaultnethostcap-slot-ep ncap) live-slot-ep boot boot
+                    (vaultnethostcap-owner-dom ncap) caller-dom
+                    (vaultnethostcap-owner-gen ncap) cgen
+                    (vaultnethostcap-net-ep ncap) live-net-ep
+                    (vaultnethostcap-ifc-ep ncap) live-ifc-ep
+                    (vaultnettlsstate-ifc-up tls) (vaultnettlsstate-conn-open tls)
+                    now-ms (vaultnethostcap-lease-exp ncap) (vaultnethostcap-quarantined ncap)
+                    (vaultnethostcap-dom-hwm ncap) (vaultnethostcap-dom-fhwm ncap)
+                    (vaultnethostcap-dom-sinks ncap) req-sink
+                    (vaultnethostcap-bytes-sent ncap) est-len (vaultnethostcap-max-bytes ncap)))))
+      (vn/vlt-net-blind-request
+        b lease-id caller-dom req (vn/BACKEND-NATIVE-HOST)
+        (vaultnethostcap-cap-tls ncap) (vaultnettlsstate-san-ok tls)
+        (if dial-ok 1 0) (if sess-ok 1 0) 0
+        (vaultnettlsstate-htx-claim-ep tls) (vaultnettlsstate-live-htx-claim-ep tls)
+        now-ms tx-ok mid-b-fn tls-send-fn rng)))
+)

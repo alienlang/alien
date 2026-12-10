@@ -10,6 +10,7 @@
     LEDGER-MINTING DECISION-ALLOW DECISION-DENY OUTCOME-GRANTED OUTCOME-NOT-GRANTED TICKET-ARMED
     TICKET-PUBLISHED TICKET-CANCELLED ARM-DISARMED ARM-REARM-PENDING ARM-ARMED SYSTGT-NONE
     SYSTGT-STAGING SYSTGT-INSTANCE SYSTGT-HID SYSTGT-PLATFORM SYSTGT-GRANT-OR-SESSION
+    SYSTGT-VAULT-LEASE SYSTGT-VAULT-ACTION
     QSTATE-RUNNING QSTATE-PENDING QSTATE-QUARANTINED QSTATE-RECOVERING TAKEOVER-NONE
     TAKEOVER-LATCH TAKEOVER-BLANK UI-OUTCOME-POOL UI-OUTCOME-TTL-MS UI-TICKET-LIVE
     UI-TICKET-PER-DOM UI-CONSENT-HISTORY UI-CONSENT-OWNER-MS UI-PICKER-LEASE-MS
@@ -185,6 +186,12 @@
 
   ;; Inspector revocation target {kind, id, epoch}.
   (def SYSTGT-GRANT-OR-SESSION () -> i64 5)
+
+  ;; AlienKey blind agent lease delegation target (Section 5.1, PREREQ-SHELL).
+  (def SYSTGT-VAULT-LEASE () -> i64 6)
+
+  ;; AlienKey sensitive UI/OS mutation, reveal, sign or rotate target (Section 5.2, PREREQ-SHELL).
+  (def SYSTGT-VAULT-ACTION () -> i64 7)
 
   ;; Quarantine state machine values (Section 4.2, Appendix A).
   (def QSTATE-RUNNING () -> i64 0)
@@ -891,9 +898,12 @@
            (rh (consentrecord-req-handle rec))
            (rk (req-hkey rdom rgen rh))
            (st0 (if (has (uiconsentledger-streaks lg) rdom) (get (uiconsentledger-streaks lg) rdom) 0))
+           (tk (consentrecord-sys-target-kind rec))
+           (is-vault (or (fx= tk (SYSTGT-VAULT-LEASE)) (fx= tk (SYSTGT-VAULT-ACTION))))
+           (cd-base (if is-vault 10000 cooldown-base-ms))
            (st1 (if granted 0 (fx+ st0 1)))
-           (cd1 (if granted 0 (add-ts now-ms (cooldown-delay cooldown-base-ms st1))))
-           (has-cd (or is-app (fx= rdom 11)))
+           (cd1 (if granted 0 (add-ts now-ms (cooldown-delay cd-base st1))))
+           (has-cd (or is-app (fx= rdom 11) is-vault))
            (cds (if has-cd (put (uiconsentledger-cooldowns lg) rdom cd1) (uiconsentledger-cooldowns lg)))
            (strs (if has-cd (put (uiconsentledger-streaks lg) rdom st1) (uiconsentledger-streaks lg)))
            (poll-ms (if defer-notice 0 now-ms))
