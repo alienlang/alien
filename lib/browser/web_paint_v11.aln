@@ -19,7 +19,7 @@
           collapse-ws-go clean-line-ws? chunk-text
           format-ctl-info-json format-focus-ctl-json focus-next-ctl-json focus-next-ctl-clipped-json
           format-box-click-p find-text-json-p find-ctl-idx-p plan-v15-fx-budget-p
-          list-split-rev list-rev-prepend)
+          list-split-rev list-rev-prepend wrap-pseudo-kids-v13)
 
   (import result :as res)
   (import ttf :as ttf)
@@ -278,15 +278,18 @@
             (scrollbar-ancestor-clip cs (fx+ j 1) nc k b0 b1 q scroll (clip-inter cur ax0 ay0 ax1 ay1)))
           (scrollbar-ancestor-clip cs (fx+ j 1) nc k b0 b1 q scroll cur)))))
 
-  ;; Paint subtle scrollbar indicators for all overflowing `overflow: scroll/auto` clip regions,
-  ;; strictly clipped to any enclosing ancestor `PaintClip`.
+  ;; Paint subtle scrollbar indicators for all overflowing `overflow: scroll/auto` clip regions overlapping
+  ;; the viewport, strictly clipped to any enclosing ancestor `PaintClip`.
   (def paint-scrollbars! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (dark bool)
                           (cs (vec w12/PaintClip)) (k i64) (nc i64) (clip r/ClipRect)) -> !u8-vec
     (if (fx>= k nc)
       buf
-      (let ((c (at cs k)))
+      (let* ((c (at cs k))
+             (cy (w12/paintclip-y c))
+             (ch (w12/paintclip-h c))
+             (vh (fx/ (fx* h 16) q)))
         (paint-scrollbars!
-          (if (w12/clip-needs-scrollbar? c)
+          (if (and (fx< cy (fx+ scroll vh)) (fx> (fx+ cy ch) scroll) (w12/clip-needs-scrollbar? c))
             (let ((sr (w12/clip-scrollbar-rect c))
                   (ac (scrollbar-ancestor-clip cs 0 nc k (w12/paintclip-b0 c) (w12/paintclip-b1 c) q scroll clip)))
               (paint-scrollbar! buf w h q scroll (at sr 0) (at sr 1) (at sr 2) (at sr 3) dark ac))
@@ -380,12 +383,10 @@
       (if (or (null fp) (and (not (null ap0)) (atlas-has-all? ap fp (pick-px ap fp px txt) txt 0 (len txt))))
         f
         (let ((a2 (ga/glyph-atlas-warm-text ap fp txt px (lim/browser-default-limits))))
-          (cond ((fx= eslot 1) (make-paintfonts (paintfonts-sans f) (paintfonts-asans f) (paintfonts-bold f) a2 (paintfonts-mono f) (paintfonts-amono f)
-                                                (paintfonts-adv-sans f) (paintfonts-adv-bold f) (paintfonts-adv-mono f)))
-                ((fx= eslot 2) (make-paintfonts (paintfonts-sans f) (paintfonts-asans f) (paintfonts-bold f) (paintfonts-abold f) (paintfonts-mono f) a2
-                                                (paintfonts-adv-sans f) (paintfonts-adv-bold f) (paintfonts-adv-mono f)))
-                (t (make-paintfonts (paintfonts-sans f) a2 (paintfonts-bold f) (paintfonts-abold f) (paintfonts-mono f) (paintfonts-amono f)
-                                    (paintfonts-adv-sans f) (paintfonts-adv-bold f) (paintfonts-adv-mono f))))))))
+          (make-paintfonts (paintfonts-sans f) (if (fx= eslot 0) a2 (paintfonts-asans f))
+                           (paintfonts-bold f) (if (fx= eslot 1) a2 (paintfonts-abold f))
+                           (paintfonts-mono f) (if (fx= eslot 2) a2 (paintfonts-amono f))
+                           (paintfonts-adv-sans f) (paintfonts-adv-bold f) (paintfonts-adv-mono f))))))
 
   ;; Draw text at physical (x, top) inside a line box of physical height lh.
   (def draw-text! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px0 i64) (txt str) (x i64) (top i64) (lh i64)
@@ -715,6 +716,25 @@
                   v0)))
           (pt/make-bitmapasset 0 "web" 1 bw bh v1)))))
 
+  ;; Advance PreImgAcc without consuming decode attempts (updating imgs, svg-idx, data-idx, and seen-data).
+  (def- preimg-step ((acc PreImgAcc) (imgs (map str pt/BitmapAsset)) (ds i64) (dd i64) (sd (map str str))) -> PreImgAcc
+    (make-preimgacc imgs (preimgacc-cnt acc) (preimgacc-px acc) (preimgacc-attempts acc)
+                    (fx+ (preimgacc-svg-idx acc) ds) (fx+ (preimgacc-data-idx acc) dd) sd))
+
+  ;; Try synthesizing a bounded SVG fallback bitmap for `pay` at declared `(width, height)` attributes and admitting it under `key`.
+  (def- preimg-try-svg ((acc PreImgAcc) (attrs (map str str)) (key str) (pay str)
+                        (inc-svg bool) (inc-data bool) (sd (map str str))) -> PreImgAcc
+    (if (fx= (len pay) 0)
+      (preimg-bump acc inc-svg inc-data sd)
+      (let* ((rw (ws/len-px (get-or attrs "width" "") 16 0))
+             (rh (ws/len-px (get-or attrs "height" "") 16 0))
+             (dw (ws/clampi (if (fx> rw 0) rw 32) 1 1024))
+             (dh (ws/clampi (if (fx> rh 0) rh 32) 1 1024)))
+        (if (not (preimg-budget-ok? acc dw dh))
+          (preimg-bump acc inc-svg inc-data sd)
+          (let ((bm (synth-svg-fallback dw dh pay)))
+            (if (null bm) (preimg-bump acc inc-svg inc-data sd) (preimg-admit-area acc key bm dw dh inc-svg inc-data sd)))))))
+
   ;; Single-pass bounded resolver for inline `data:image/*` and `<svg>` nodes before layout.
   ;; Prefers pre-decoded bitmaps already in `imgs` (by `src` / `"idata:<idx>"`, or `"inline-svg:<dom-id>"` / `"iseq:<idx>"`),
   ;; storing inline SVGs strictly under `"inline-svg:<dom-id>"` so `"svg:<n>"` keys never collide.
@@ -724,74 +744,35 @@
       (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd))
              (acc1 (cond
                      ((equal tg "img")
-                      (let* ((src (ws/trim (get-or attrs "src" "")))
-                             (sl (len src))
-                             (m (preimgacc-imgs acc))
-                             (sd (preimgacc-seen-data acc)))
+                      (let* ((src (ws/trim (get-or attrs "src" ""))) (sl (len src))
+                             (m (preimgacc-imgs acc)) (sd (preimgacc-seen-data acc)))
                         (if (and (fx>= sl 11) (fx<= sl 524288)
-                                 (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/"))
-                          (if (has sd src)
-                            acc
-                            (let* ((dk (cat "idata:" (str (preimgacc-data-idx acc))))
-                                   (sd1 (put sd src dk))
-                                   (di1 (fx+ (preimgacc-data-idx acc) 1)))
-                              (cond
-                                ((has m dk)
-                                 (make-preimgacc (put m src (get m dk)) (preimgacc-cnt acc) (preimgacc-px acc)
-                                                 (preimgacc-attempts acc) (preimgacc-svg-idx acc) di1 sd1))
-                                ((has m src)
-                                 (make-preimgacc m (preimgacc-cnt acc) (preimgacc-px acc)
-                                                 (preimgacc-attempts acc) (preimgacc-svg-idx acc) di1 sd1))
-                                ((and (fx>= sl 19) (equal (bytes-ascii-downcase (sub src 0 18)) "data:image/svg+xml"))
-                                 (let* ((comma (bytes-find-byte src 18 44))
-                                        (pay (if (fx>= comma 0) (sub src (fx+ comma 1) sl) ""))
-                                        (rw (ws/len-px (get-or attrs "width" "") 16 0))
-                                        (rh (ws/len-px (get-or attrs "height" "") 16 0))
-                                        (dw (ws/clampi (if (fx> rw 0) rw 32) 1 1024))
-                                        (dh (ws/clampi (if (fx> rh 0) rh 32) 1 1024)))
-                                   (if (or (fx= (len pay) 0) (not (preimg-budget-ok? acc dw dh)))
-                                     (preimg-bump acc nil t sd1)
-                                     (let ((bm (synth-svg-fallback dw dh pay)))
-                                       (if (null bm) (preimg-bump acc nil t sd1) (preimg-admit-area acc src bm dw dh nil t sd1))))))
-                                (t
-                                 (make-preimgacc m (preimgacc-cnt acc) (preimgacc-px acc)
-                                                 (preimgacc-attempts acc) (preimgacc-svg-idx acc) di1 sd1)))))
+                                 (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/")
+                                 (not (has sd src)))
+                          (let* ((dk (cat "idata:" (str (preimgacc-data-idx acc)))) (sd1 (put sd src dk)))
+                            (cond
+                              ((has m dk) (preimg-step acc (put m src (get m dk)) 0 1 sd1))
+                              ((has m src) (preimg-step acc m 0 1 sd1))
+                              ((and (fx>= sl 19) (equal (bytes-ascii-downcase (sub src 0 18)) "data:image/svg+xml"))
+                               (let ((comma (bytes-find-byte src 18 44)))
+                                 (preimg-try-svg acc attrs src (if (fx>= comma 0) (sub src (fx+ comma 1) sl) "") nil t sd1)))
+                              (t (preimg-step acc m 0 1 sd1))))
                           acc)))
                      ((equal tg "svg")
                       (let* ((dom-k (cat "svg:" (str (lh/legacynode-dom-id nd))))
                              (inl-k (cat "inline-svg:" (str (lh/legacynode-dom-id nd))))
                              (seq-k (cat "iseq:" (str (preimgacc-svg-idx acc))))
-                             (m (preimgacc-imgs acc))
-                             (sd (preimgacc-seen-data acc)))
+                             (m (preimgacc-imgs acc)) (sd (preimgacc-seen-data acc)))
                         (cond
-                          ((has m seq-k)
-                           (make-preimgacc (put m inl-k (get m seq-k)) (preimgacc-cnt acc) (preimgacc-px acc)
-                                           (preimgacc-attempts acc) (fx+ (preimgacc-svg-idx acc) 1)
-                                           (preimgacc-data-idx acc) sd))
-                          ((has m inl-k)
-                           (make-preimgacc m (preimgacc-cnt acc) (preimgacc-px acc)
-                                           (preimgacc-attempts acc) (fx+ (preimgacc-svg-idx acc) 1)
-                                           (preimgacc-data-idx acc) sd))
-                          ((has m dom-k)
-                           (make-preimgacc m (preimgacc-cnt acc) (preimgacc-px acc)
-                                           (preimgacc-attempts acc) (fx+ (preimgacc-svg-idx acc) 1)
-                                           (preimgacc-data-idx acc) sd))
+                          ((has m seq-k) (preimg-step acc (put m inl-k (get m seq-k)) 1 0 sd))
+                          ((or (has m inl-k) (has m dom-k)) (preimg-step acc m 1 0 sd))
                           (t
                            (let ((xml (cond
                                         ((not (null (lh/legacynode-children nd))) (wm/web-serialize-svg-node nd 65536))
                                         ((and (not (null hd)) (fx>= (lh/legacynode-dom-id nd) 0))
                                          (wm/web-serialize-h5-svg hd (lh/legacynode-dom-id nd) 65536))
                                         (t ""))))
-                             (if (fx= (len xml) 0)
-                               (preimg-bump acc t nil sd)
-                               (let* ((rw (ws/len-px (get-or attrs "width" "") 16 0))
-                                      (rh (ws/len-px (get-or attrs "height" "") 16 0))
-                                      (dw (ws/clampi (if (fx> rw 0) rw 32) 1 1024))
-                                      (dh (ws/clampi (if (fx> rh 0) rh 32) 1 1024)))
-                                 (if (not (preimg-budget-ok? acc dw dh))
-                                   (preimg-bump acc t nil sd)
-                                   (let ((bm (synth-svg-fallback dw dh xml)))
-                                     (if (null bm) (preimg-bump acc t nil sd) (preimg-admit-area acc inl-k bm dw dh t nil sd)))))))))))
+                             (preimg-try-svg acc attrs inl-k xml t nil sd))))))
                      (t acc))))
         (if (equal tg "svg") acc1 (predecode-kids (lh/legacynode-children nd) hd lims acc1 (fx+ depth 1))))))
 
@@ -1109,4 +1090,17 @@
       (cond ((fx= qlen 0) "{\"ok\":true,\"count\":0,\"matches\":[]}")
             ((fx> qlen 256) "{\"ok\":false,\"count\":0,\"matches\":[]}")
             (t (let ((r (find-text-go-p bs 0 (len bs) qlo qlen 0 0 (strbuf-new 256) gx gy gw gh gt)))
-                 (cat "{\"ok\":true,\"count\":" (str (car r)) ",\"matches\":[" (cdr r) "]}")))))))
+                 (cat "{\"ok\":true,\"count\":" (str (car r)) ",\"matches\":[" (cdr r) "]}"))))))
+
+  ;; Prepend/append synthetic `#text` nodes for matching `::before` / `::after` pseudo-element rules at exact sibling position.
+  (def wrap-pseudo-kids-v13 ((hdoc (? h5/HtmlDoc)) (br (list (pair str str))) (ar (list (pair str str)))
+                             (nd lh/LegacyNode)) -> (list lh/LegacyNode)
+    (let ((kids (lh/legacynode-children nd)))
+      (if (and (null br) (null ar)) kids
+        (let* ((tg (lh/legacynode-tag nd)) (as (lh/legacynode-attrs nd)) (id (get-or as "id" "")) (cls (get-or as "class" ""))
+               (nid (lh/legacynode-dom-id nd)) (par (if (or (null hdoc) (< nid 0)) -1 (h5/html-parent hdoc nid)))
+               (pc (if (or (null hdoc) (< par 0)) (cons 1 1) (w13/v13-pos-in-ids (h5/html-element-children hdoc par) nid 1 0)))
+               (bt (w13/v13-match-pseudo-text-at br tg id cls as (car pc) (cdr pc)))
+               (atxt (w13/v13-match-pseudo-text-at ar tg id cls as (car pc) (cdr pc)))
+               (k1 (if (> (len atxt) 0) (append kids (list (lh/make-legacynode "#text" (map) atxt nil -1))) kids)))
+          (if (> (len bt) 0) (cons (lh/make-legacynode "#text" (map) bt nil -1) k1) k1))))))
