@@ -370,8 +370,15 @@ private func xaAirRtW1dPvecPart02() -> Any? {
                         [
                             "let",
                             [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                            ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                            ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                            [
+                                "if",
+                                ["u>=", "i", "n"],
+                                [
+                                    "progn",
+                                    ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                    ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 "let",
                                 [["wv", "i64", ["val->i64", "val_v"]]],
@@ -383,12 +390,11 @@ private func xaAirRtW1dPvecPart02() -> Any? {
                                         [
                                             ["totb", "i64", ["+", 16, ["shl", "n", 3]]],
                                             ["cur", "i64", ["hp-get"]],
-                                            ["lim", "i64", ["hl-get"]],
                                             ["nxt", "i64", ["+", "cur", "totb"]]
                                         ],
                                         [
                                             "if",
-                                            ["and", ["u>=", "nxt", "cur"], ["u<=", "nxt", "lim"]],
+                                            ["and", ["u>=", "nxt", "cur"], ["u<=", "nxt", ["hl-get"]]],
                                             [
                                                 "progn",
                                                 ["hp-set", "nxt"],
@@ -471,8 +477,15 @@ private func xaAirRtW1dPvecPart02() -> Any? {
                             [
                                 "let",
                                 [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                                ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                                ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                                [
+                                    "if",
+                                    ["u>=", "i", "n"],
+                                    [
+                                        "progn",
+                                        ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                        ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     "let",
                                     [["wv", "i64", ["val->i64", "val_v"]]],
@@ -790,8 +803,15 @@ private func xaAirRtW1dPvecPart03() -> Any? {
                         [
                             "let",
                             [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                            ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                            ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                            [
+                                "if",
+                                ["u>=", "i", "n"],
+                                [
+                                    "progn",
+                                    ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                    ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 "if",
                                 ["!=", ["tc-load", "sandbox"], 2],
@@ -920,8 +940,15 @@ private func xaAirRtW1dPvecPart04() -> Any? {
                             [
                                 "let",
                                 [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                                ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                                ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                                [
+                                    "if",
+                                    ["u>=", "i", "n"],
+                                    [
+                                        "progn",
+                                        ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                        ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     "let*",
                                     [["wv", "i64", ["val->i64", "val_v"]], ["tg", "i64", ["and", "wv", 7]]],
@@ -2165,8 +2192,15 @@ private func xaAirRtW1dPvecPart10() -> Any? {
                         [
                             "let",
                             [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                            ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                            ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                            [
+                                "if",
+                                ["u>=", "i", "n"],
+                                [
+                                    "progn",
+                                    ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                    ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 "let",
                                 [["wv", "i64", ["val->i64", "val_v"]]],
@@ -2272,8 +2306,15 @@ private func xaAirRtW1dPvecPart10() -> Any? {
                             [
                                 "let",
                                 [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                                ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                                ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                                [
+                                    "if",
+                                    ["u>=", "i", "n"],
+                                    [
+                                        "progn",
+                                        ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                        ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     "let",
                                     [["wv", "i64", ["val->i64", "val_v"]]],
@@ -3384,8 +3425,15 @@ private func xaAirRtW1dPvecPart15() -> Any? {
                         [
                             "let",
                             [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                            ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                            ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                            [
+                                "if",
+                                ["u>=", "i", "n"],
+                                [
+                                    "progn",
+                                    ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                    ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 "let",
                                 [["wv", "i64", ["val->i64", "val_v"]]],
@@ -3404,7 +3452,7 @@ private func xaAirRtW1dPvecPart15() -> Any? {
                                     [["iv", "i64", ["sar", "wv", 3]]],
                                     [
                                         "if",
-                                        ["or", ["<", "iv", -2147483648], [">", "iv", 2147483647]],
+                                        ["!=", ["sext", "i64", ["trunc", "i32", "iv"]], "iv"],
                                         ["tailcall", "rt_w1d_err_i32_rng_val"]
                                     ],
                                     [
@@ -3491,8 +3539,15 @@ private func xaAirRtW1dPvecPart15() -> Any? {
                             [
                                 "let",
                                 [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                                ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                                ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                                [
+                                    "if",
+                                    ["u>=", "i", "n"],
+                                    [
+                                        "progn",
+                                        ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                        ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     "let",
                                     [["wv", "i64", ["val->i64", "val_v"]]],
@@ -3511,7 +3566,7 @@ private func xaAirRtW1dPvecPart15() -> Any? {
                                         [["iv", "i64", ["sar", "wv", 3]]],
                                         [
                                             "if",
-                                            ["or", ["<", "iv", -2147483648], [">", "iv", 2147483647]],
+                                            ["!=", ["sext", "i64", ["trunc", "i32", "iv"]], "iv"],
                                             ["tailcall", "rt_w1d_err_i32_rng_val"]
                                         ],
                                         ["storex", "i32", ["i64->ptr", "ov"], "i", 4, 16, ["trunc", "i32", "iv"]],
@@ -4385,8 +4440,15 @@ private func xaAirRtW1dPvecPart19() -> Any? {
                         [
                             "let",
                             [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                            ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                            ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                            [
+                                "if",
+                                ["u>=", "i", "n"],
+                                [
+                                    "progn",
+                                    ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                    ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 "let",
                                 [["wv", "i64", ["val->i64", "val_v"]]],
@@ -4488,8 +4550,15 @@ private func xaAirRtW1dPvecPart19() -> Any? {
                             [
                                 "let",
                                 [["n", "i64", ["load", "i64", ["i64->ptr", "ov"], 8]], ["i", "i64", ["sar", "wi", 3]]],
-                                ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
-                                ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]],
+                                [
+                                    "if",
+                                    ["u>=", "i", "n"],
+                                    [
+                                        "progn",
+                                        ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
+                                        ["if", ["u>=", "i", "n"], ["tailcall", "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     "let",
                                     [["wv", "i64", ["val->i64", "val_v"]]],

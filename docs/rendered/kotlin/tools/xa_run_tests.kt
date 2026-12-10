@@ -2919,6 +2919,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "rt-hamt-str-perf",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

@@ -509,10 +509,17 @@ fn xa_air_rt_w1d_pvec_part_02() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("<"), sym("i"), 0],
-                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                vec![sym("u>="), sym("i"), sym("n")],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), sym("i"), 0],
+                                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    ],
+                                    vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                ]
                             ],
-                            vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                             vec![
                                 sym("let"),
                                 vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -528,12 +535,15 @@ fn xa_air_rt_w1d_pvec_part_02() -> Val {
                                         vec![
                                             vec![sym("totb"), sym("i64"), vec![sym("+"), 16, vec![sym("shl"), sym("n"), 3]]],
                                             vec![sym("cur"), sym("i64"), vec![sym("hp-get")]],
-                                            vec![sym("lim"), sym("i64"), vec![sym("hl-get")]],
                                             vec![sym("nxt"), sym("i64"), vec![sym("+"), sym("cur"), sym("totb")]]
                                         ],
                                         vec![
                                             sym("if"),
-                                            vec![sym("and"), vec![sym("u>="), sym("nxt"), sym("cur")], vec![sym("u<="), sym("nxt"), sym("lim")]],
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("u>="), sym("nxt"), sym("cur")],
+                                                vec![sym("u<="), sym("nxt"), vec![sym("hl-get")]]
+                                            ],
                                             vec![
                                                 sym("progn"),
                                                 vec![sym("hp-set"), sym("nxt")],
@@ -672,10 +682,17 @@ fn xa_air_rt_w1d_pvec_part_02() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("<"), sym("i"), 0],
-                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    vec![sym("u>="), sym("i"), sym("n")],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("i"), 0],
+                                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                        ],
+                                        vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                    ]
                                 ],
-                                vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                                 vec![
                                     sym("let"),
                                     vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -1151,10 +1168,17 @@ fn xa_air_rt_w1d_pvec_part_03() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("<"), sym("i"), 0],
-                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                vec![sym("u>="), sym("i"), sym("n")],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), sym("i"), 0],
+                                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    ],
+                                    vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                ]
                             ],
-                            vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                             vec![
                                 sym("if"),
                                 vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
@@ -1343,10 +1367,17 @@ fn xa_air_rt_w1d_pvec_part_04() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("<"), sym("i"), 0],
-                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    vec![sym("u>="), sym("i"), sym("n")],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("i"), 0],
+                                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                        ],
+                                        vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                    ]
                                 ],
-                                vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                                 vec![
                                     sym("let*"),
                                     vec![
@@ -3785,10 +3816,17 @@ fn xa_air_rt_w1d_pvec_part_10() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("<"), sym("i"), 0],
-                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                vec![sym("u>="), sym("i"), sym("n")],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), sym("i"), 0],
+                                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    ],
+                                    vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                ]
                             ],
-                            vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                             vec![
                                 sym("let"),
                                 vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -3964,10 +4002,17 @@ fn xa_air_rt_w1d_pvec_part_10() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("<"), sym("i"), 0],
-                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    vec![sym("u>="), sym("i"), sym("n")],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("i"), 0],
+                                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                        ],
+                                        vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                    ]
                                 ],
-                                vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                                 vec![
                                     sym("let"),
                                     vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -5935,10 +5980,17 @@ fn xa_air_rt_w1d_pvec_part_15() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("<"), sym("i"), 0],
-                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                vec![sym("u>="), sym("i"), sym("n")],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), sym("i"), 0],
+                                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    ],
+                                    vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                ]
                             ],
-                            vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                             vec![
                                 sym("let"),
                                 vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -5957,7 +6009,7 @@ fn xa_air_rt_w1d_pvec_part_15() -> Val {
                                     vec![vec![sym("iv"), sym("i64"), vec![sym("sar"), sym("wv"), 3]]],
                                     vec![
                                         sym("if"),
-                                        vec![sym("or"), vec![sym("<"), sym("iv"), -2147483648], vec![sym(">"), sym("iv"), 2147483647]],
+                                        vec![sym("!="), vec![sym("sext"), sym("i64"), vec![sym("trunc"), sym("i32"), sym("iv")]], sym("iv")],
                                         vec![sym("tailcall"), "rt_w1d_err_i32_rng_val"]
                                     ],
                                     vec![
@@ -6102,10 +6154,17 @@ fn xa_air_rt_w1d_pvec_part_15() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("<"), sym("i"), 0],
-                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    vec![sym("u>="), sym("i"), sym("n")],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("i"), 0],
+                                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                        ],
+                                        vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                    ]
                                 ],
-                                vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                                 vec![
                                     sym("let"),
                                     vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -6124,7 +6183,7 @@ fn xa_air_rt_w1d_pvec_part_15() -> Val {
                                         vec![vec![sym("iv"), sym("i64"), vec![sym("sar"), sym("wv"), 3]]],
                                         vec![
                                             sym("if"),
-                                            vec![sym("or"), vec![sym("<"), sym("iv"), -2147483648], vec![sym(">"), sym("iv"), 2147483647]],
+                                            vec![sym("!="), vec![sym("sext"), sym("i64"), vec![sym("trunc"), sym("i32"), sym("iv")]], sym("iv")],
                                             vec![sym("tailcall"), "rt_w1d_err_i32_rng_val"]
                                         ],
                                         vec![
@@ -7301,10 +7360,17 @@ fn xa_air_rt_w1d_pvec_part_19() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("<"), sym("i"), 0],
-                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                vec![sym("u>="), sym("i"), sym("n")],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), sym("i"), 0],
+                                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    ],
+                                    vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                ]
                             ],
-                            vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                             vec![
                                 sym("let"),
                                 vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],
@@ -7460,10 +7526,17 @@ fn xa_air_rt_w1d_pvec_part_19() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("<"), sym("i"), 0],
-                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                    vec![sym("u>="), sym("i"), sym("n")],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("i"), 0],
+                                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("n")]]
+                                        ],
+                                        vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]]
+                                    ]
                                 ],
-                                vec![sym("if"), vec![sym("u>="), sym("i"), sym("n")], vec![sym("tailcall"), "rt_prim_oob_val"]],
                                 vec![
                                     sym("let"),
                                     vec![vec![sym("wv"), sym("i64"), vec![sym("val->i64"), sym("val_v")]]],

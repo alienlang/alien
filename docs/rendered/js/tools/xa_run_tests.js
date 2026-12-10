@@ -2858,7 +2858,8 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n),
     xrtCmdJob("a64-neon-autovec", "", xrtAlnScript(repo, "tests/multi_target/a64_neon_autovec_test.aln", null), env, wd, 300n),
     xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n),
-    xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n)
+    xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n),
+    xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n)
   ];
 }
 
