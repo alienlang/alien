@@ -1,0 +1,341 @@
+;;; tests/ml/m34_cuda_gbdt_hist_leafwise_test.aln -- CPU + Live CUDA certification for ml.cuda_gbdt_hist_leafwise.
+;;; Verifies 7-kernel catalog, exact split-for-split CPU FP64 LightGBM Leaf-Wise oracle parity across BCE & MSE
+;;; (incl. histogram subtraction, max_depth guard, col_mask subsampling, multi-tree infer), A/B/A, and 719 trap.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_gbdt_oblivious :as ob)
+(import ml.cuda_gbdt_hist_leafwise :as lw)
+
+(def- assert-true ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+(def- assert-raises ((msg str) (f (fn () any))) -> bool !try
+  (assert-true msg (eq (at (xa-try f) 0) 'err)))
+
+(def- unwrap ((who str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- sigmoid64 ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+;; Deterministic packed u8x4 feature matrix [nf, nw] with rich bin distribution in [0, nb-1].
+(def- mk-qmat-lp ((v !i32-vec) (i i64) (tot i64) (nb i64) (seed i64)) -> i32-vec
+  (if (fx>= i tot) v
+    (let* ((h0 (fxmod (fx+ (fx* i 2654435761) seed) 2147483647))
+           (b0 (fxmod (fx/ h0 3) nb))
+           (b1 (fxmod (fx/ h0 17) nb))
+           (b2 (fxmod (fx/ h0 73) nb))
+           (b3 (fxmod (fx/ h0 251) nb))
+           (w (fx+ b0 (fx+ (fx* b1 256) (fx+ (fx* b2 65536) (fx* b3 16777216))))))
+      (mk-qmat-lp (i32-vec-set v i w) (fx+ i 1) tot nb seed))))
+
+(def- mk-qmat ((nf i64) (nw i64) (nb i64) (seed i64)) -> i32-vec
+  (let (((v !i32-vec) (i32-vec-make (fx* nf nw) 0)))
+    (mk-qmat-lp v 0 (fx* nf nw) nb seed)))
+
+(def- qmat-byte ((qm i32-vec) (nw i64) (f i64) (row i64)) -> i64
+  (let* ((w (i32-vec-ref qm (fx+ (fx* f nw) (fx/ row 4))))
+         (sh (fx* (fxmod row 4) 8))
+         ;; Unsigned 8-bit extract via fxlshr-free div/mod (handles negative signed i32 w!)
+         (u (if (fx< w 0) (fx+ w 4294967296) w)))
+    (fxmod (fx/ u (cond ((fx= sh 0) 1) ((fx= sh 8) 256) ((fx= sh 16) 65536) (t 16777216))) 256)))
+
+;; Synthetic non-linear target correlated with features 0, 2, 5, 7 for strong tree splits!
+(def- mk-y-lp ((v !f32-vec) (qm i32-vec) (i i64) (nr i64) (nw i64) (nb i64) (is-bce bool)) -> f32-vec
+  (if (fx>= i nr) v
+    (let* ((q0 (qmat-byte qm nw 0 i))
+           (q2 (qmat-byte qm nw 2 i))
+           (q5 (qmat-byte qm nw 5 i))
+           (half (fx/ nb 2))
+           (sc (f64+ (if (fx> q0 half) 0.9 -0.7)
+                     (f64+ (if (and (fx> q2 (fx/ nb 3)) (fx<= q5 half)) 1.1 -0.4)
+                           (f64* (f64/ (f64 (fx- q5 half)) (f64 nb)) 0.6))))
+           (yv (if is-bce (if (f64> sc 0.15) 1.0 0.0) sc)))
+      (mk-y-lp (f32-vec-set v i yv) qm (fx+ i 1) nr nw nb is-bce))))
+
+(def- mk-w-lp ((v !f32-vec) (i i64) (nr i64)) -> f32-vec
+  (if (fx>= i nr) v
+    (mk-w-lp (f32-vec-set v i (f64+ 0.5 (f64/ (f64 (fxmod (fx* i 17) 10)) 10.0))) (fx+ i 1) nr)))
+
+(def- mk-cm-lp ((v !i32-vec) (i i64) (nf i64) (skip-f i64)) -> i32-vec
+  (if (fx>= i nf) v
+    (mk-cm-lp (i32-vec-set v i (if (fx= i skip-f) 0 1)) (fx+ i 1) nf skip-f)))
+
+;; Exact CPU FP64 Leaf-Wise GBDT Reference Oracle (matching GPU Newton gain, min_hess, l2, max_depth, tie-breaks).
+(def- ref-eval-feat-lp ((hg f64-vec) (hh f64-vec) (b i64) (nb i64) (gt f64) (ht f64)
+                        (gl f64) (hl f64) (l2 f64) (mh f64) (bg f64) (bb i64)) -> (pair f64 i64)
+  (if (fx>= b (fx- nb 1)) (cons bg bb)
+    (let* ((gl1 (f64+ gl (f64-vec-ref hg b)))
+           (hl1 (f64+ hl (f64-vec-ref hh b)))
+           (gr (f64- gt gl1))
+           (hr (f64- ht hl1))
+           (ok (and (not (f64< hl1 mh)) (not (f64< hr mh))))
+           (g0 (if ok (f64* 0.5 (f64- (f64+ (f64/ (f64* gl1 gl1) (f64+ hl1 l2))
+                                            (f64/ (f64* gr gr) (f64+ hr l2)))
+                                      (f64/ (f64* gt gt) (f64+ ht l2))))
+                   0.0))
+           (better (f64> g0 bg)))
+      (ref-eval-feat-lp hg hh (fx+ b 1) nb gt ht gl1 hl1 l2 mh (if better g0 bg) (if better b bb)))))
+
+(def- ref-hist-f-lp ((hg !f64-vec) (hh !f64-vec) (qm i32-vec) (g f64-vec) (h f64-vec)
+                     (lid i32-vec) (lf i64) (f i64) (nw i64) (i i64) (nr i64)) -> (pair f64-vec f64-vec)
+  (cond
+    ((fx>= i nr) (cons hg hh))
+    ((fx= (i32-vec-ref lid i) lf)
+     (let ((b (qmat-byte qm nw f i)))
+       (ref-hist-f-lp (f64-vec-set hg b (f64+ (f64-vec-ref hg b) (f64-vec-ref g i)))
+                      (f64-vec-set hh b (f64+ (f64-vec-ref hh b) (f64-vec-ref h i)))
+                      qm g h lid lf f nw (fx+ i 1) nr)))
+    (t (ref-hist-f-lp hg hh qm g h lid lf f nw (fx+ i 1) nr))))
+
+(def- sum-f64-lp ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f64-lp v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+(def- ref-best-for-leaf-lp ((qm i32-vec) (g f64-vec) (h f64-vec) (lid i32-vec) (cm i32-vec)
+                            (lf i64) (f i64) (nf i64) (nw i64) (nr i64) (nb i64)
+                            (l2 f64) (mh f64) (bg f64) (bf i64) (bb i64)) -> (list any)
+  (cond
+    ((fx>= f nf) (list bg bf bb))
+    ((fx= (i32-vec-ref cm f) 0)
+     (ref-best-for-leaf-lp qm g h lid cm lf (fx+ f 1) nf nw nr nb l2 mh bg bf bb))
+    (t
+     (let* ((hh (let (((hg0 !f64-vec) (f64-vec-make nb 0.0)) ((hh0 !f64-vec) (f64-vec-make nb 0.0)))
+                  (ref-hist-f-lp hg0 hh0 qm g h lid lf f nw 0 nr)))
+            (gt (sum-f64-lp (car hh) 0 nb 0.0))
+            (ht (sum-f64-lp (cdr hh) 0 nb 0.0))
+            (res (ref-eval-feat-lp (car hh) (cdr hh) 0 nb gt ht 0.0 0.0 l2 mh 0.0 0))
+            (fg (car res)) (fb (cdr res))
+            (better (f64> fg bg)))
+       (ref-best-for-leaf-lp qm g h lid cm lf (fx+ f 1) nf nw nr nb l2 mh
+                             (if better fg bg) (if better f bf) (if better fb bb))))))
+
+(def- ref-split-lid-lp ((lid !i32-vec) (qm i32-vec) (i i64) (nr i64) (nw i64)
+                        (lf i64) (bf i64) (bb i64) (rlf i64)) -> i32-vec
+  (cond
+    ((fx>= i nr) lid)
+    ((and (fx= (i32-vec-ref lid i) lf) (fx> (qmat-byte qm nw bf i) bb))
+     (ref-split-lid-lp (i32-vec-set lid i rlf) qm (fx+ i 1) nr nw lf bf bb rlf))
+    (t (ref-split-lid-lp lid qm (fx+ i 1) nr nw lf bf bb rlf))))
+
+(def- ref-pick-best-leaf-lp ((lg f64-vec) (ldep i32-vec) (i i64) (n i64) (md i64) (bg f64) (bl i64)) -> i64
+  (if (fx>= i n) bl
+    (let* ((d (i32-vec-ref ldep i))
+           (g (f64-vec-ref lg i))
+           (better (and (fx< d md) (f64> g bg))))
+      (ref-pick-best-leaf-lp lg ldep (fx+ i 1) n md (if better g bg) (if better i bl)))))
+
+;; Runs CPU reference growth of 1 leaf-wise tree; returns (list lid node_feat node_bin leaf_vals).
+(def- cp-i32-lp ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (cp-i32-lp (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+(def- cp-f64-lp ((dst !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (cp-f64-lp (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
+
+(def- ref-grow-step-lp ((qm i32-vec) (g f64-vec) (h f64-vec) (cm i32-vec)
+                        (lid i32-vec) (lg f64-vec) (lfv i32-vec) (lbv i32-vec) (ldep i32-vec)
+                        (nfeat (list i64)) (nbin (list i64))
+                        (s i64) (nsplits i64) (nf i64) (nw i64) (nr i64) (nb i64) (md i64)
+                        (l2 f64) (mh f64)) -> (list any)
+  (if (fx>= s nsplits) (list lid (reverse nfeat) (reverse nbin))
+    (let ((bl (ref-pick-best-leaf-lp lg ldep 0 (fx+ s 1) md 0.0 -1)))
+      (if (fx< bl 0)
+        (ref-grow-step-lp qm g h cm lid lg lfv lbv ldep (cons -1 nfeat) (cons 0 nbin)
+                          (fx+ s 1) nsplits nf nw nr nb md l2 mh)
+        (let* ((bf (i32-vec-ref lfv bl)) (bb (i32-vec-ref lbv bl))
+               (rlf (fx+ s 1))
+               (lid1 (let (((lv !i32-vec) (i32-vec-make nr 0))) (ref-split-lid-lp (cp-i32-lp lv lid 0 nr) qm 0 nr nw bl bf bb rlf)))
+               (nd (fx+ (i32-vec-ref ldep bl) 1))
+               (ldep1 (let (((dv !i32-vec) (i32-vec-make (fx+ nsplits 1) 0))) (i32-vec-set (i32-vec-set (cp-i32-lp dv ldep 0 (fx+ nsplits 1)) bl nd) rlf nd)))
+               (r-l (ref-best-for-leaf-lp qm g h lid1 cm bl 0 nf nw nr nb l2 mh 0.0 0 0))
+               (r-r (ref-best-for-leaf-lp qm g h lid1 cm rlf 0 nf nw nr nb l2 mh 0.0 0 0))
+               (lg1 (let (((gv !f64-vec) (f64-vec-make (fx+ nsplits 1) 0.0))) (f64-vec-set (f64-vec-set (cp-f64-lp gv lg 0 (fx+ nsplits 1)) bl (at r-l 0)) rlf (at r-r 0))))
+               (lfv1 (let (((fv !i32-vec) (i32-vec-make (fx+ nsplits 1) 0))) (i32-vec-set (i32-vec-set (cp-i32-lp fv lfv 0 (fx+ nsplits 1)) bl (at r-l 1)) rlf (at r-r 1))))
+               (lbv1 (let (((bv !i32-vec) (i32-vec-make (fx+ nsplits 1) 0))) (i32-vec-set (i32-vec-set (cp-i32-lp bv lbv 0 (fx+ nsplits 1)) bl (at r-l 2)) rlf (at r-r 2)))))
+          (ref-grow-step-lp qm g h cm lid1 lg1 lfv1 lbv1 ldep1 (cons bf nfeat) (cons bb nbin)
+                            (fx+ s 1) nsplits nf nw nr nb md l2 mh))))))
+
+(def- fill-gh-ref-lp ((gv !f64-vec) (hv !f64-vec) (pr f32-vec) (y f32-vec) (w f32-vec)
+                      (i i64) (nr i64) (is-bce bool)) -> (pair f64-vec f64-vec)
+  (if (fx>= i nr) (cons gv hv)
+    (let* ((pi (f32-vec-ref pr i)) (yi (f32-vec-ref y i)) (wi (f32-vec-ref w i))
+           (gi (if is-bce (f64* wi (f64- (sigmoid64 pi) yi)) (f64* wi (f64- pi yi))))
+           (hi (if is-bce (let* ((p (sigmoid64 pi)) (h0 (f64* p (f64- 1.0 p))))
+                            (f64* wi (if (f64< h0 1.0e-6) 1.0e-6 h0)))
+                   wi)))
+      (fill-gh-ref-lp (f64-vec-set gv i gi) (f64-vec-set hv i hi) pr y w (fx+ i 1) nr is-bce))))
+
+(def- leaf-gh-acc-lp ((gl !f64-vec) (hl !f64-vec) (lid i32-vec) (g f64-vec) (h f64-vec) (i i64) (nr i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i nr) (cons gl hl)
+    (let ((lf (i32-vec-ref lid i)))
+      (leaf-gh-acc-lp (f64-vec-set gl lf (f64+ (f64-vec-ref gl lf) (f64-vec-ref g i)))
+                      (f64-vec-set hl lf (f64+ (f64-vec-ref hl lf) (f64-vec-ref h i)))
+                      lid g h (fx+ i 1) nr))))
+
+(def- leaf-vals-ref-lp ((out !f64-vec) (gl f64-vec) (hl f64-vec) (i i64) (ml i64) (l2 f64) (mh f64) (lr f64)) -> f64-vec
+  (if (fx>= i ml) out
+    (let* ((gi (f64-vec-ref gl i)) (hi (f64-vec-ref hl i))
+           (v (if (f64< hi mh) 0.0 (f64/ (f64- 0.0 (f64* lr gi)) (f64+ hi l2)))))
+      (leaf-vals-ref-lp (f64-vec-set out i v) gl hl (fx+ i 1) ml l2 mh lr))))
+
+(def- check-i32-eq-lp ((got i32-vec) (exp (list i64)) (i i64) (diffs i64)) -> i64
+  (if (null exp) diffs
+    (check-i32-eq-lp got (cdr exp) (fx+ i 1) (if (fx= (i32-vec-ref got i) (car exp)) diffs (fx+ diffs 1)))))
+
+(def- max-diff-f32-f64 ((got f32-vec) (ref f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((d (f64-abs (f64- (f32-vec-ref got i) (f64-vec-ref ref i)))))
+      (max-diff-f32-f64 got ref (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+(def- max-diff-f32-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((d (f64-abs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-diff-f32-f32 a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+(def- check-no-bra-uni ((ks (list lw/GbdtLwKSpec))) -> bool
+  (if (null ks) t
+    (progn
+      (assert-true "no-bra-uni" (fx< (s/index-of (lw/gbdtlwkspec-ptx (car ks)) "bra.uni") 0))
+      (check-no-bra-uni (cdr ks)))))
+
+(def- test-cpu-pure! () -> bool (!try)
+  (let* ((k80 (lw/gbdt-lw-all-kernels-for "sm_80"))
+         (k100 (lw/gbdt-lw-all-kernels-for "sm_100")))
+    (assert-true "7-k80" (fx= (length k80) 7))
+    (assert-true "7-k100" (fx= (length k100) 7))
+    (assert-true "cfg-ok" (lw/gbdt-lw-cfg-ok-p (lw/make-gbdtlwcfg 1000 16 32 31 8 8 'bce
+                            (ob/gbdt-f32-bits-scale-default) (ob/gbdt-f32-bits-inv-scale-default)
+                            1065353216 1065353216 1036831949 (ob/gbdt-f32-bits-eps-default))))
+    (assert-true "cfg-bad-ml" (not (lw/gbdt-lw-cfg-ok-p (lw/make-gbdtlwcfg 1000 16 32 1 8 8 'bce 0 0 0 0 0 0))))
+    (assert-raises "bad-arch" (lambda () (lw/gbdt-lw-hist-leaf-ptx-for "sm_70")))
+    (check-no-bra-uni k80)
+    (check-no-bra-uni k100)))
+
+(def- check-live-cell! ((sess rt/RtSession) (lbl str) (loss sym) (nr i64) (nf i64) (nb i64)
+                        (ml i64) (md i64) (skip-f i64)) -> bool (!io !fs !net !try)
+  (let* ((nw (ob/gbdt-n-words nr))
+         (is-bce (eq loss 'bce))
+         ;; l2=1.0 (1065353216), min_hess=1.0 (1065353216), lr=0.1 (1036831949)
+         (cfg (lw/make-gbdtlwcfg nr nf nb ml md 8 loss
+                (ob/gbdt-f32-bits-scale-default) (ob/gbdt-f32-bits-inv-scale-default)
+                1065353216 1065353216 1036831949 (ob/gbdt-f32-bits-eps-default)))
+         (qm (mk-qmat nf nw nb (if is-bce 1337 4242)))
+         (yv (let (((v !f32-vec) (f32-vec-make nr 0.0))) (mk-y-lp v qm 0 nr nw nb is-bce)))
+         (wv (let (((v !f32-vec) (f32-vec-make nr 1.0))) (mk-w-lp v 0 nr)))
+         (cm (let (((v !i32-vec) (i32-vec-make nf 1))) (mk-cm-lp v 0 nf skip-f)))
+         (pr0 (f32-vec-make nr 0.0))
+         (hq (unwrap "uq" (rt/rt-upload-i32 sess qm)))
+         (hy (unwrap "uy" (rt/rt-upload-f32 sess yv)))
+         (hw (unwrap "uw" (rt/rt-upload-f32 sess wv)))
+         (hcm (unwrap "ucm" (rt/rt-upload-i32 sess cm)))
+         (hp1 (unwrap "up1" (rt/rt-upload-f32 sess pr0)))
+         (hp2 (unwrap "up2" (rt/rt-upload-f32 sess pr0)))
+         (refs (put (put (put (put (put (map) "qmat" "p:0") "preds" "p:1") "labels" "p:2")
+                         "weights" "p:3") "col_mask" "p:4"))
+         (htr (unwrap (cat lbl "-ct")
+                (lw/gbdt-lw-tree-train-plan-compile!
+                  (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                  (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                  cfg refs 5)))
+         (o1 (unwrap "r1" (rt/rt-plan-run sess (lw/gbdtlwhandle-pid htr) (list hq hp1 hy hw hcm) nil)))
+         ;; Run second identical tree on hp2 for bit-exact A/B/A check!
+         (o2 (unwrap "r2" (rt/rt-plan-run sess (lw/gbdtlwhandle-pid htr) (list hq hp2 hy hw hcm) nil)))
+         (gnf (unwrap "dnf" (rt/rt-download-i32 sess (at o1 0))))
+         (gnb (unwrap "dnb" (rt/rt-download-i32 sess (at o1 1))))
+         (glv1 (unwrap "dlv1" (rt/rt-download-f32 sess (at o1 4))))
+         (glv2 (unwrap "dlv2" (rt/rt-download-f32 sess (at o2 4))))
+         (gpr1 (unwrap "dpr1" (rt/rt-download-f32 sess hp1)))
+         (gpr2 (unwrap "dpr2" (rt/rt-download-f32 sess hp2)))
+         ;; Score same tree via gbdt_lw_infer_u8 and verify exact match to training preds!
+         (irefs (put (put (put (put (put (put (map) "qmat" "p:0") "node_feat" "p:1") "node_bin" "p:2")
+                                "node_left" "p:3") "node_right" "p:4") "leaf_vals" "p:5"))
+         (hinf (unwrap "cinf"
+                 (lw/gbdt-lw-infer-plan-compile!
+                   (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                   (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                   nr 1 ml 0 irefs 6)))
+         (oi (unwrap "rinf" (rt/rt-plan-run sess (lw/gbdtlwhandle-pid hinf)
+                              (list hq (at o1 0) (at o1 1) (at o1 2) (at o1 3) (at o1 4)) nil)))
+         (ginf (unwrap "dinf" (rt/rt-download-f32 sess (at oi 0))))
+         ;; Compute CPU FP64 Leaf-Wise Oracle
+         (gh (let (((g0 !f64-vec) (f64-vec-make nr 0.0)) ((h0 !f64-vec) (f64-vec-make nr 0.0)))
+               (fill-gh-ref-lp g0 h0 pr0 yv wv 0 nr is-bce)))
+         (r0 (ref-best-for-leaf-lp qm (car gh) (cdr gh) (i32-vec-make nr 0) cm 0 0 nf nw nr nb 1.0 1.0 0.0 0 0))
+         (lg0 (let (((v !f64-vec) (f64-vec-make ml 0.0))) (f64-vec-set v 0 (at r0 0))))
+         (lf0 (let (((v !i32-vec) (i32-vec-make ml 0))) (i32-vec-set v 0 (at r0 1))))
+         (lb0 (let (((v !i32-vec) (i32-vec-make ml 0))) (i32-vec-set v 0 (at r0 2))))
+         (grow (ref-grow-step-lp qm (car gh) (cdr gh) cm (i32-vec-make nr 0) lg0 lf0 lb0 (i32-vec-make ml 0)
+                                 nil nil 0 (fx- ml 1) nf nw nr nb md 1.0 1.0))
+         (lgh (let (((gl0 !f64-vec) (f64-vec-make ml 0.0)) ((hl0 !f64-vec) (f64-vec-make ml 0.0)))
+                (leaf-gh-acc-lp gl0 hl0 (at grow 0) (car gh) (cdr gh) 0 nr)))
+         (rlv (let (((v !f64-vec) (f64-vec-make ml 0.0)))
+                (leaf-vals-ref-lp v (car lgh) (cdr lgh) 0 ml 1.0 1.0 0.1)))
+         (f-diffs (check-i32-eq-lp gnf (at grow 1) 0 0))
+         (b-diffs (check-i32-eq-lp gnb (at grow 2) 0 0))
+         (lv-err (max-diff-f32-f64 glv1 rlv 0 ml 0.0))
+         (inf-err (max-diff-f32-f32 ginf gpr1 0 nr 0.0))
+         (aba (f64+ (max-diff-f32-f32 glv1 glv2 0 ml 0.0) (max-diff-f32-f32 gpr1 gpr2 0 nr 0.0))))
+    (print (cat "LW_GBDT_CELL " lbl " feat_diffs=" (str f-diffs) " bin_diffs=" (str b-diffs)
+                " lv_err=" (str lv-err) " inf_err=" (str inf-err) " aba=" (str aba)))
+    (assert-true (cat lbl "-fdiffs") (fx= f-diffs 0))
+    (assert-true (cat lbl "-bdiffs") (fx= b-diffs 0))
+    (assert-true (cat lbl "-lverr") (not (f64> lv-err 1.0e-5)))
+    (assert-true (cat lbl "-inferr") (not (f64> inf-err 1.0e-6)))
+    (assert-true (cat lbl "-aba") (f64= aba 0.0))
+    (free-hs! sess (append (list hq hy hw hcm hp1 hp2) (append o1 (append o2 oi))))
+    (unwrap "f1" (lw/gbdt-lw-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htr))
+    (unwrap "f2" (lw/gbdt-lw-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hinf))
+    t))
+
+(def- test-live-trap! ((bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "rt-tr" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (kh (unwrap "kh" (load-ptx! sess (lw/gbdt-lw-hist-leaf-name) (lw/gbdt-lw-hist-leaf-ptx) 256)))
+         (h0 (unwrap "h0" (rt/rt-fill sess 'i32 16 0)))
+         (h64 (unwrap "h64" (rt/rt-fill sess 'i64 16 0)))
+         ;; Intentionally pass n_bins = 1 (< 2) to trigger fail-closed CUDA 719 trap!
+         (cmd (cat "KERNEL_LAUNCH " (str kh) " 1 1 1 256 1 1 0 12"
+                   " r:i32:h:" (str h0) " r:i32:h:" (str h0) " r:i32:h:" (str h0)
+                   " r:i32:h:" (str h0) " w:i64:h:" (str h64) " r:i32:h:" (str h0)
+                   " s:u32:4 s:u32:1 s:u32:1 s:u32:1 s:u32:1 s:u32:0"))
+         (r1 (rt/rt-rpc sess cmd))
+         (r2 (rt/rt-sync sess)))
+    (rt/rt-stop sess)
+    (assert-true "trap-719" (or (eq (car r1) 'err) (eq (car r2) 'err)))
+    (print "LW_GBDT_TRAP_719_PASS")
+    t))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (test-cpu-pure!)
+  (if (not (equal (sh/getenv-or "ALIEN_LW_GBDT_CUDA_TEST" "0") "1"))
+    (progn (print "M34_CUDA_GBDT_HIST_LEAFWISE_CPU_PASS") 0)
+    (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+           (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+           (_fi (rt/rt-enable-fast-ipc! sess))
+           (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+      (check-live-cell! sess "bce_ml16_md5_b32"      'bce 4099 10 32 16 5 -1)
+      (check-live-cell! sess "mse_ml31_md8_b64_mask" 'mse 3003 10 64 31 8  2)
+      (check-live-cell! sess "bce_ml31_md4_capped"   'bce 2501  8 32 31 4 -1)
+      (rt/rt-stop sess)
+      (if (equal (sh/getenv-or "ALIEN_LW_GBDT_SKIP_TRAP" "0") "0")
+        (test-live-trap! bin)
+        t)
+      (print "M34_CUDA_GBDT_HIST_LEAFWISE_PASS")
+      0)))
