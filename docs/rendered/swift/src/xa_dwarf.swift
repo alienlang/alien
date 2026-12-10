@@ -1894,7 +1894,7 @@ func xaDwarfElfFromCapture(_ cap: Any?, _ dbg: Any?, _ a64: Any?) -> Any? {
     let dw = xaDwDebugSections(
         ufs,
         xaDwsLabelRows(tbl, lo, hi),
-        (a64 != nil ? nil : xaDwlCuParams(ufs, funs, (Int64(cap.count) > 3 ? cap[3] : nil), img, 4194304, [:], 0, nil)),
+        xaDwlCuParams(ufs, funs, (Int64(cap.count) > 3 ? cap[3] : nil), img, 4194304, [:], 0, nil, a64),
         disp[1],
         xaDwFilterUser(fs, nil, nil),
         append(disp[3], ["<alien-runtime>"]),

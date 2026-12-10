@@ -1585,7 +1585,7 @@ def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_s
         no_tc_p,
         ev_p
     ]
-    st0 = [None, None, tail(epi_r)]
+    st0 = [None, None, xa_dws_x64_reset(tail(epi_r))]
     st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0)
     st2 = xa_be_a64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1)
     st3 = xa_be_a64_lower_blks_loop(emit_ord, air_l_fn, ctx, st2)
@@ -1594,7 +1594,7 @@ def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_s
         nth(0, st3),
         (cons([sym("air-mark"), sym("cold")], cold) if al_truthy(ev_p) else cold)
     )
-    return cons(ir_list, nth(2, st3))
+    return cons(ir_list, xa_dws_a64_save_map(nth(2, st3), xa_dws_x64_map(st3)))
 
 # Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 def xa_be_a64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, emit_ord, cmod1):
@@ -3466,8 +3466,12 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             return xa_air_ok(
                 xa_be_a64_ev_payload(
                     ev_p,
-                    ir_list,
-                    new_cmod,
+                    (
+                        ir_list
+                        if al_truthy(ev_p)
+                        else xa_dws_a64_label(ir_list, tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map))
+                    ),
+                    xa_dws_x64_reset(new_cmod),
                     [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
                     [
                         air_l_fn,

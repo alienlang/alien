@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_dwa_word/2, xa_dwa_sext/2, xa_dwa_branch/4, xa_dwa_addsub_imm/1, xa_dwa_cls_branch/1, xa_dwa_cls_imm/1, xa_dwa_cls_ldst/1, xa_dwa_decode/3, xa_dwarf_a64_link/5, xa_compile_air_a64_elf_dbg/9]).
+-export([xa_dwa_word/2, xa_dwa_sext/2, xa_dwa_branch/4, xa_dwa_addsub_imm/1, xa_dwa_cls_branch/1, xa_dwa_cls_imm/1, xa_dwa_ldst_wb_p/2, xa_dwa_cls_ldst/1, xa_dwa_decode/3, xa_dwa_cs_reg_p/1, xa_dwa_pre_clean_p/4, xa_dwa_find_stp/1, xa_dwa_cs_slot_used_p/2, xa_dwa_cs_rec/5, xa_dwa_cs_store/6, xa_dwa_cs_walk/10, xa_dwa_cs_scan/5, xa_dwa_cs_mark/3, xa_dwarf_a64_link/5, xa_compile_air_a64_elf_dbg/9]).
 
 %% The 32-bit word at offset `i` of `s`.
 xa_dwa_word(S, I) ->
@@ -93,8 +93,19 @@ xa_dwa_cls_imm(W) ->
         end
     end.
 
-%% Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
-%% (kind 13), or nil (plain).
+%% True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`).
+xa_dwa_ldst_wb_p(W, Pair) ->
+    case al_truthy(Pair) of
+        true -> ((not ((W band 25165824) =:= 16777216)) andalso (not ((W band 25165824) =:= 0)));
+        false ->
+            ((((W band 989855744) =:= 939524096) andalso
+                    ((W band 2097152) =:= 0) andalso
+                    ((W band 1024) =:= 1024)) orelse
+                ((W band 991955968) =:= 941624320))
+    end.
+
+%% Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
+%% write-back to sp (kind 13), or nil (plain).
 xa_dwa_cls_ldst(W) ->
     Rt = (W band 31),
     Rn = ((W bsr 5) band 31),
@@ -108,21 +119,13 @@ xa_dwa_cls_ldst(W) ->
             false -> case (al_truthy(Pair) andalso al_truthy(Load) andalso ((Rt =:= 29) orelse (Rt2 =:= 29))) of
                 true -> xa_dwc_pk(4, 14, 0);
                 false -> case ((not al_truthy(Pair)) andalso
-                    al_truthy(Load) andalso
                     (Rt =:= 29) andalso
-                    ((W band 1006632960) =:= 939524096)) of
+                    ((al_truthy(Load) andalso ((W band 1006632960) =:= 939524096)) orelse
+                        ((W band 991953920) =:= 941622272))) of
                     true -> xa_dwc_pk(4, 14, 0);
-                    false -> case ((Rn =:= 31) andalso
-                        al_truthy(Pair) andalso
-                        (not ((W band 25165824) =:= 16777216)) andalso
-                        (not ((W band 25165824) =:= 0))) of
-                        true -> xa_dwc_pk(4, 13, 0);
-                        false -> case ((Rn =:= 31) andalso
-                            (not al_truthy(Pair)) andalso
-                            ((W band 1006632960) =:= 939524096) andalso
-                            ((W band 16777216) =:= 0) andalso
-                            ((W band 2097152) =:= 0) andalso
-                            ((W band 1024) =:= 1024)) of
+                    false -> case ((Rn =:= 29) andalso al_truthy(xa_dwa_ldst_wb_p(W, Pair))) of
+                        true -> xa_dwc_pk(4, 14, 0);
+                        false -> case ((Rn =:= 31) andalso al_truthy(xa_dwa_ldst_wb_p(W, Pair))) of
                             true -> xa_dwc_pk(4, 13, 0);
                             false -> nil
                         end
@@ -169,8 +172,263 @@ xa_dwa_decode(S, I, End) ->
             end
     end.
 
+%% True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
+xa_dwa_cs_reg_p(R) ->
+    ((R >= 19) andalso (R =< 28)).
+
+%% True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
+%% shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
+xa_dwa_pre_clean_p(S, Off, I, End) ->
+    case (I >= End) of
+        true -> true;
+        false ->
+            Eff = xa_dwl_effect_a64(xa_dwa_word(S, al_wrap((Off + I)))),
+            K = al_car(Eff),
+            case ((K =:= 3) orelse (K =:= 4)) of
+                true -> nil;
+                false -> case ((K =:= 1) andalso (not ((al_car(al_cdr(Eff)) band 536346624) =:= 0))) of
+                    true -> nil;
+                    false -> case ((K =:= 2) andalso al_truthy(xa_dwa_cs_reg_p(al_car(al_cdr(Eff))))) of
+                        true -> nil;
+                        false -> xa_dwa_pre_clean_p(S, Off, al_wrap((I + 4)), End)
+                    end
+                end
+            end
+    end.
+
+%% First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+xa_dwa_find_stp(Evs) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Pk = al_cdr(al_car(Evs)),
+            ((xa_dwc_pk_kind(Pk) =:= 19) andalso
+                (xa_dwc_pk_arg(Pk) > 0) andalso
+                ((xa_dwc_pk_arg(Pk) band 7) =:= 0))
+        end) of
+            true -> al_car(Evs);
+            false -> xa_dwa_find_stp(al_cdr(Evs))
+        end
+    end.
+
+%% True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
+xa_dwa_cs_slot_used_p(Acc, Slot) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> nil;
+        false -> case (al_cdr(al_car(Acc)) =:= Slot) of
+            true -> true;
+            false -> xa_dwa_cs_slot_used_p(al_cdr(Acc), Slot)
+        end
+    end.
+
+%% Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
+%% 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
+xa_dwa_cs_rec(R, Slot, P, Dirty, St) ->
+    case (St =:= clobber) of
+        true -> clobber;
+        false ->
+            Seen = al_at(St, 0),
+            Acc = al_at(St, 1),
+            case al_truthy(xa_dwa_cs_slot_used_p(Acc, Slot)) of
+                true -> clobber;
+                false -> case (al_truthy(xa_dwa_cs_reg_p(R)) andalso
+                    (Slot > 0) andalso
+                    ((Slot band 7) =:= 0) andalso
+                    ((Seen band al_wrap((1 bsl (R band 63)))) =:= 0) andalso
+                    ((Dirty band al_wrap((1 bsl (R band 63)))) =:= 0)) of
+                    true -> al_vec([(Seen bor al_wrap((1 bsl (R band 63)))), al_cons(al_cons(R, Slot), Acc), P]);
+                    false -> St
+                end
+            end
+    end.
+
+%% Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
+%% (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
+xa_dwa_cs_store(W, P, FpD, SpD, Dirty, St) ->
+    Rt = (W band 31),
+    Rt2 = ((W bsr 10) band 31),
+    case ((FpD > 0) andalso ((W band 4290773984) =:= 2835350432)) of
+        true -> Doff = al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))),
+        xa_dwa_cs_rec(
+            Rt2,
+            al_wrap((FpD - al_wrap((Doff + 8)))),
+            P,
+            Dirty,
+            xa_dwa_cs_rec(Rt, al_wrap((FpD - Doff)), P, Dirty, St)
+        );
+        false -> case ((FpD > 0) andalso ((W band 4292874208) =:= 4160750496)) of
+            true -> xa_dwa_cs_rec(Rt, al_wrap((FpD - xa_dwa_sext(((W bsr 12) band 511), 9))), P, Dirty, St);
+            false -> case ((FpD > 0) andalso ((W band 4290773984) =:= 4177527712)) of
+                true -> xa_dwa_cs_rec(Rt, al_wrap((FpD - al_wrap((8 * ((W bsr 10) band 4095))))), P, Dirty, St);
+                false -> case ((SpD > 0) andalso ((W band 4290773984) =:= 2835350496)) of
+                    true -> Doff_1 = al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))),
+                    xa_dwa_cs_rec(
+                        Rt2,
+                        al_wrap((SpD - al_wrap((Doff_1 + 8)))),
+                        P,
+                        Dirty,
+                        xa_dwa_cs_rec(Rt, al_wrap((SpD - Doff_1)), P, Dirty, St)
+                    );
+                    false -> case ((SpD > 0) andalso ((W band 4290773984) =:= 4177527776)) of
+                        true -> xa_dwa_cs_rec(Rt, al_wrap((SpD - al_wrap((8 * ((W bsr 10) band 4095))))), P, Dirty, St);
+                        false -> case ((SpD > 0) andalso ((W band 4292874208) =:= 4160750560)) of
+                            true -> xa_dwa_cs_rec(Rt, al_wrap((SpD - xa_dwa_sext(((W bsr 12) band 511), 9))), P, Dirty, St);
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
+%% tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
+xa_dwa_cs_walk(S, Off, Fnlen, P, FpD, SpD, Tgts, Left, Dirty, St) ->
+    case ((P >= Fnlen) orelse (Left =< 0) orelse al_truthy(xa_dwc_cs_target_in_p(Tgts, P))) of
+        true ->
+            case al_null(al_at(St, 1)) of
+                true -> nil;
+                false -> al_cons(lists:reverse(al_at(St, 1)), al_at(St, 2))
+            end;
+        false ->
+            W = xa_dwa_word(S, al_wrap((Off + P))),
+            St1 = xa_dwa_cs_store(W, P, FpD, SpD, Dirty, St),
+            case (St1 =:= clobber) of
+                true -> nil;
+                false -> case (not (St1 =:= nil orelse St1 =:= [])) of
+                    true -> xa_dwa_cs_walk(S, Off, Fnlen, al_wrap((P + 4)), FpD, SpD, Tgts, al_wrap((Left - 1)), Dirty, St1);
+                    false -> case ((W band 4286579711) =:= 3506439167) of
+                        true -> xa_dwa_cs_walk(
+                            S,
+                            Off,
+                            Fnlen,
+                            al_wrap((P + 4)),
+                            FpD,
+                            case (SpD < 0) of
+                                true -> -1;
+                                false -> al_wrap((SpD + xa_dwa_addsub_imm(W)))
+                            end,
+                            Tgts,
+                            al_wrap((Left - 1)),
+                            Dirty,
+                            St
+                        );
+                        false -> case ((W band 4286579711) =:= 2432697343) of
+                            true -> Imm = xa_dwa_addsub_imm(W),
+                            xa_dwa_cs_walk(
+                                S,
+                                Off,
+                                Fnlen,
+                                al_wrap((P + 4)),
+                                FpD,
+                                case (SpD < Imm) of
+                                    true -> -1;
+                                    false -> al_wrap((SpD - Imm))
+                                end,
+                                Tgts,
+                                al_wrap((Left - 1)),
+                                Dirty,
+                                St
+                            );
+                            false -> case ((W band 4292871167) =:= 3407873023) of
+                                true -> xa_dwa_cs_walk(S, Off, Fnlen, al_wrap((P + 4)), FpD, -1, Tgts, al_wrap((Left - 1)), Dirty, St);
+                                false -> Pk = xa_dwa_decode(S, al_wrap((Off + P)), al_wrap((Off + Fnlen))),
+                                Eff = case (xa_dwc_pk_kind(Pk) =:= 0) of
+                                    true -> xa_dwl_effect_a64(W);
+                                    false -> [4]
+                                end,
+                                Ek = al_car(Eff),
+                                case ((Ek =:= 0) orelse (Ek =:= 3) orelse (Ek =:= 4)) of
+                                    true ->
+                                        case al_null(al_at(St, 1)) of
+                                            true -> nil;
+                                            false -> al_cons(lists:reverse(al_at(St, 1)), al_at(St, 2))
+                                        end;
+                                    false ->
+                                        Wmask = case (Ek =:= 1) of
+                                            true -> al_car(al_cdr(Eff));
+                                            false -> xa_dwl_a64_bit(al_car(al_cdr(Eff)))
+                                        end,
+                                        case (not ((Wmask band 536870912) =:= 0)) of
+                                            true ->
+                                                case al_null(al_at(St, 1)) of
+                                                    true -> nil;
+                                                    false -> al_cons(lists:reverse(al_at(St, 1)), al_at(St, 2))
+                                                end;
+                                            false ->
+                                                xa_dwa_cs_walk(
+                                                    S,
+                                                    Off,
+                                                    Fnlen,
+                                                    al_wrap((P + 4)),
+                                                    FpD,
+                                                    SpD,
+                                                    Tgts,
+                                                    al_wrap((Left - 1)),
+                                                    (Dirty bor (Wmask band 536346624)),
+                                                    St
+                                                )
+                                        end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
+%% or nil when none exist or the prologue is unsafe.
+xa_dwa_cs_scan(S, Off, Fnlen, Evs, Tgts) ->
+    Stp = xa_dwa_find_stp(Evs),
+    case (Stp =:= nil orelse Stp =:= []) of
+        true -> nil;
+        false ->
+            P0 = al_car(Stp),
+            N = xa_dwc_pk_arg(al_cdr(Stp)),
+            case (not al_truthy(xa_dwa_pre_clean_p(S, Off, 0, P0))) of
+                true -> nil;
+                false ->
+                    P1 = al_wrap((P0 + 4)),
+                    HasFp = ((P1 < Fnlen) andalso
+                        (not al_truthy(xa_dwc_cs_target_in_p(Tgts, P1))) andalso
+                        (xa_dwa_word(S, al_wrap((Off + P1))) =:= 2432697341)),
+                    xa_dwa_cs_walk(
+                        S,
+                        Off,
+                        Fnlen,
+                        case al_truthy(HasFp) of
+                            true -> al_wrap((P0 + 8));
+                            false -> P1
+                        end,
+                        case al_truthy(HasFp) of
+                            true -> N;
+                            false -> -1
+                        end,
+                        N,
+                        Tgts,
+                        48,
+                        0,
+                        al_vec([0, nil, -1])
+                    )
+            end
+    end.
+
+%% Insert the synthetic kind-21 event at offset `p` (completing the AArch64 callee-saved set) in ascending offset order.
+xa_dwa_cs_mark(Evs, P, Acc) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> lists:reverse(al_cons(al_cons(P, xa_dwc_pk(4, 21, 0)), Acc));
+        false -> case (al_car(al_car(Evs)) =:= P) of
+            true -> xa_dwc_rev_onto(al_cons(al_cons(P, xa_dwc_pk(4, 21, 0)), Acc), al_cdr(Evs));
+            false -> case (al_car(al_car(Evs)) > P) of
+                true -> xa_dwc_rev_onto(al_cons(al_cons(P, xa_dwc_pk(4, 21, 0)), Acc), Evs);
+                false -> xa_dwa_cs_mark(al_cdr(Evs), P, al_cons(al_car(Evs), Acc))
+            end
+        end
+    end.
+
 %% Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-%% flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+%% flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
 xa_dwarf_a64_link(Cmod, CodeChunks, RtData, Udata, JitNoteP) ->
     case al_null(xa_cmod_xcmdbg(Cmod)) of
         true -> xa_be_a64_link_runtime_packed(CodeChunks, RtData, Udata, JitNoteP);
@@ -178,20 +436,27 @@ xa_dwarf_a64_link(Cmod, CodeChunks, RtData, Udata, JitNoteP) ->
             al_vec([
                 'xa-dwarf-capture',
                 xa_be_a64_link_runtime_parts(CodeChunks, RtData, Udata, JitNoteP),
-                xa_cmod_xcmfuns(Cmod)
+                xa_cmod_xcmfuns(Cmod),
+                begin
+                    Tt = xa_cmod_typtbl(Cmod),
+                    case (is_list(Tt) andalso Tt =/= []) of
+                        true -> al_car(Tt);
+                        false -> nil
+                    end
+                end
             ])
     end.
 
 %% `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
-%% appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
-%% `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+%% appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
+%% symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 % !caps: (!jit !io !fs-ro !try)
 xa_compile_air_a64_elf_dbg(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, Dbg) ->
     Cmod0 = xa_be_a64_cmod_with_lse(
         xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
         xa_be_a64_cli_lse_p()
     ),
-    Cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(Cmod0, ':dbg', true), Prof),
+    Cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(Cmod0, ':dbg', xa_dws_ctx(al_nth(1, Dbg))), Prof),
     case ((is_tuple(Cap) andalso element(1, Cap) =:= al_vec) andalso
         (al_at(Cap, 0) =:= 'xa-dwarf-capture')) of
         true -> xa_dwarf_elf_from_capture(Cap, Dbg, true);
@@ -218,6 +483,22 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
 al_null(nil) -> true;
 al_null([]) -> true;
