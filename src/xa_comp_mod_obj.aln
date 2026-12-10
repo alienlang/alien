@@ -253,7 +253,7 @@
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 ;; builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
-(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx fpre acc)
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx fpre qs-p acc)
   (if (null funcs) (cons cmod (reverse acc))
     (let ((res (if fpre
                  (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx (car funcs) fpre t)
@@ -261,26 +261,31 @@
                  (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx))))
       (if (xa-air-err-p res) (error (cdr res))
         (let* ((pl (cdr res))
-               (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
-               (e (if check-p (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) ir (nth 2 pl)) nil)))
+               (new-mod (nth 1 pl))
+               (ir0 (xa-peephole-for-mod (nth 0 pl) new-mod))
+               (e (if check-p (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) ir0 (nth 2 pl)) nil))
+               ;; Insert lazy `call xa_qs_chk` after IR verification: `xa_qs_chk` preserves every GPR, XMM, and RFLAGS.
+               (qsl (if qs-p (xa-qs-new-lbls (xa-cmod-xcmquos new-mod) (xa-cmod-xcmquos cmod) new-mod nil) nil))
+               (ir (if (null qsl) ir0 (xa-qs-rewrite-ir ir0 qsl nil))))
           (if e
             (error e)
-            (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td check-p nogc nhr-ctx
-              fpre (cons ir acc))))))))
+            (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-mod :code nil) ra-tgt td check-p nogc nhr-ctx
+              fpre qs-p (cons ir acc))))))))
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
 
 ;; Compile x86-64 user functions with optional backend IR checks.
 (def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
-  (xa-obj-x64-compile-fns-td-loop funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod ra-tgt td check-p
-    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil acc))
+  (let ((qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
+    (xa-obj-x64-compile-fns-td-loop funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod ra-tgt td check-p
+      (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil qs-p acc)))
 
 ;; Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 (def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
   (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td nil
     (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt)
-    (xa-be-x64-fpx-user-table) nil))
+    (xa-be-x64-fpx-user-table) nil nil))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 (def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)
@@ -326,12 +331,10 @@
     (pop 5)
     (ret)))
 
-;; Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
-(def xa-obj-x64-init-program-ir-opts (cmod top-fn tc-r15-p)
+;; Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
+(def xa-obj-x64-init-program-ir-for (qmod0 rquos top-fn tc-r15-p)
   (let* ((initregs (if tc-r15-p (list 3 14) (list 3 14 15)))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
-         (qmod0 (xa-cmod-upd cmod :code nil :cold nil))
-         (rquos (reverse (xa-cmod-xcmquos qmod0)))
          (rq (xa-init-quotes-loop rquos ctx0 qmod0))
          (ctx2 (car rq))
          (qmod1 (cdr rq))
@@ -352,6 +355,11 @@
          (buf (if tc-r15-p (xa-obj-x64-epi-r15 (car tpr)) (xa-rt-epi-onto (car tpr))))
          (opt (xa-peephole-for-mod (reverse buf) smod2b)))
     (cons (xa-cmod-upd smod2b :code nil) opt)))
+
+;; Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+(def xa-obj-x64-init-program-ir-opts (cmod top-fn tc-r15-p)
+  (let ((qmod0 (xa-cmod-upd cmod :code nil :cold nil)))
+    (xa-obj-x64-init-program-ir-for qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn tc-r15-p)))
 
 ;; Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
 (def xa-obj-x64-init-program-ir (cmod top-fn)
@@ -1042,7 +1050,7 @@
     (xa-obj-elf-emit bundle)))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p)
+(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
          (win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
          (android-p (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc)))
@@ -1089,11 +1097,14 @@
              (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc))
              (cmod3 (car rr))
              (rt-irs (cdr rr))
-             (ipr (xa-obj-x64-init-program-ir-opts cmod3 top-fn tc-r15-p))
-             (modf (car ipr))
-             (init-ir (cdr ipr))
+             (ipr (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
+                    (xa-obj-coff-init-program-ir-qs cmod3 top-fn tc-r15-p)
+                    (let ((p (xa-obj-x64-init-program-ir-opts cmod3 top-fn tc-r15-p))) (list (car p) (cdr p) nil))))
+             (modf (nth 0 ipr))
+             (init-ir (nth 1 ipr))
+             (qs-data (nth 2 ipr))
              (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
-             (udata0 (xa-build-user-data-pooled modf))
+             (udata0 (xa-air-m4b-user-data-qs modf qs-data))
              (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
              (pre-refs (->> (xa-obj-x64-collect-ref-lbls udata (map))
                          (xa-obj-x64-collect-ref-lbls entry-ir)
@@ -1126,9 +1137,9 @@
                         (xa-air-m4b-rt-data-shaken bclo-refs nil live-lbls)))
              (rt-pal0 (xa-air-m4b-rt-data-pal-for tgt-desc))
              (rt-pal (if uses-jit-p rt-pal0 (xa-obj-x64-shake-pal-data rt-pal0 live-lbls nil nil nil)))
-             (rt-split (xa-rt-bss-split (xa-append-fast rt-base rt-pal) 0 49))
+             (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49))
              (rt-bss-labels (cddr rt-split))
-             (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
+             (ndata (xa-norm-insts (car rt-split)))
              (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names lib-pfx) (list "main"))
                       (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
              (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
@@ -1151,7 +1162,11 @@
                           (cons 'target tgt-desc)))
              (bundle (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts)))
         (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
-          (xa-obj-coff-emit bundle)
+          (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil)))
+            (if (null dbg)
+              (xa-obj-coff-emit bundle)
+              (let ((tt (xa-cmod-typtbl cmod0)))
+                (xa-obj-coff-emit-dbg bundle dbg (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil)))))
           (xa-obj-elf-emit bundle))))))
 
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
@@ -1907,8 +1922,8 @@
                     (if (fx> mn mx)
                       (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
                   t))
-         ;; Descriptor slot 8 carries the --wasm-* map (wasm32) or `-g` source description (Apple Mach-O); unset keeps 8 slots.
-         (adbg (if (and (xa-tgt-apple-p td0) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
+         ;; Descriptor slot 8 carries the --wasm-* map (wasm32) or `-g` source description (Apple Mach-O / Win64 COFF); unset keeps 8 slots.
+         (adbg (if (and (or (xa-tgt-apple-p td0) (xa-tgt-coff-p td0)) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
          (td (cond ((not (null wo)) (xa-append-fast td0 (list wo)))
                    ((not (null adbg)) (xa-append-fast td0 (list adbg)))
                    (t td0)))
@@ -1928,7 +1943,7 @@
          (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
     (xa-compile-air-obj-opts-ir-fpc (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
       caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") (get opts "fp-contract"))
-    (xa-dwarf-obj-cli-post opts out-obj)))
+    (if (xa-tgt-coff-p td0) 0 (xa-dwarf-obj-cli-post opts out-obj))))
 
 ;;; ============================================================================
 ;;; Defmacro Scratch-Sandbox Demand Shake

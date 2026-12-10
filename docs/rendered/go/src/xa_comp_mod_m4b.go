@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 217 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -416,7 +416,6 @@ func xaQsStaticQuos(rquos any, acc any) any {
 }
 
 // Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
-// local
 func xaQsQidSet(sq any, m any) any {
 	if (sq == nil) {
 		return m
@@ -625,6 +624,15 @@ func xaQsRoutinesIr() any {
 		pop(0),
 		ascii(popfq),
 		ret(),
+	)
+	return xaQsFixIr(a0)
+}
+
+// Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
+// Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+func xaQsFixIr(a0 any) any {
+	a1 := xaAsm(
+		a0,
 		label("xa_qs_fix"),
 		leaRip(6, "xa_qs_cells"),
 		movRr(2, 6),
@@ -637,10 +645,10 @@ func xaQsRoutinesIr() any {
 		jcc("e", ".Lxa_qs_roots"),
 		movMr(2, 0, 11),
 	)
-	a1 := xaQsFixFieldIr(4, 16, "d", xaQsFixFieldIr(0, 8, "a", a0))
+	a2 := xaQsFixFieldIr(4, 16, "d", xaQsFixFieldIr(0, 8, "a", a1))
 	return reverse(
 		xaAsm(
-			a1,
+			a2,
 			addRi(7, 8),
 			addRi(2, 24),
 			subRi(1, 1),
