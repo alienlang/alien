@@ -488,6 +488,10 @@
     (assert-equal "original line offset" "JSONL parse error at line 2: trailing characters at offset 8" (cdr r)))
   (assert-equal "no records encode as empty text" "" (jsonl/encode-lines nil))
   (assert-equal "last record is terminated" "1\n2\n" (jsonl/encode-lines '(1 2)))
+  (assert-equal "mixed-value maps encode as JSONL" "{\"a\":1}\n{\"b\":\"x\"}\n"
+                (jsonl/encode-lines (list (map "a" 1) (map "b" "x"))))
+  (assert-equal "heterogeneous record list encodes as JSONL" "{\"a\":1}\n2\n\"x\"\n"
+                (jsonl/encode-lines (list (map "a" 1) 2 "x")))
 
   (let ((input "{}\r\n\t \r\n  truX\r\n"))
     (assert-equal "indented syntax error keeps its original byte offset"

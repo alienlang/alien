@@ -123,6 +123,8 @@
          (check (equal (r/ok-val (w/query-parse "a=1&a=2&bare&empty=&pl+us=a%20b%26%3D+&x=a=b&")) q) "parsed query order and duplicates")
          (check (equal (ok-str (w/query-format q)) "a=1&a=2&bare&empty=&pl%2Bus=a%20b%26%3D%2B&x=a%3Db&") "formatted query")
          (check (and (equal (r/ok-val (w/query-parse "")) nil) (equal (ok-str (w/query-format nil)) "")
+                     (fx= (length (r/ok-val (w/query-parse (sub (repeat "a&" 12) 0 8191)))) 4096)
+                     (fx= (length (r/ok-val (w/query-parse (sub (repeat "a=1&" 11) 0 8191)))) 2048)
                      (bad-p (w/query-parse "x=bad%")) (bad-p (w/query-parse "x=#")) (bad-p (w/query-parse "x=a b"))
                      (bad-p (w/query-format (cons (cons "x" t) 7))) (bad-p (w/query-format (cons (cons "x" nil) 7)))
                      (bad-p (w/query-format (list (cons "" nil))))) "query empty and validation"))))
