@@ -6,6 +6,7 @@
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
     r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-get-pk r1-adm-range-pk r1-adm-close)
 
+  (import result :as res)
   (import db_mobile.proto :as pr)
   (import db_mobile.ffi_slot :as sl)
 
@@ -188,7 +189,7 @@
                          (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
                         ((fx< cap-rc rlen)
                          (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                           (fx- 0 rlen)
+                           (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS)))
                            (sl/ADM-ABI-ERR-POISONED)))
                         ((and (fx> rlen 0) (ffi-ptr-null? dst))
                          (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
@@ -203,9 +204,9 @@
                            (t (sl/ADM-ABI-ERR-POISONED))))))))))))))))
 
   ;; Direct read-only R1 point PK lookup: writes raw Mv body [found, row-or-null] into dst[0..cap) with zero
-  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -len if cap < len, or ABI error -1..-15.
+  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -(len + 64) if cap < len, or ABI error -1..-15.
   (def (r1-adm-get-pk s) ((h int) (tid int) (pk int) (dst int) (cap int)
-                          (get-fn (fn (s i64 i64) (? str)))) -> i64 !ffi
+                          (get-fn (fn (s i64 i64) (res/Result str i64)))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
       (sl/ADM-ABI-ERR-RANGE)
       (let ((cap-rc (sl/ffi-check-read-cap cap)))
@@ -223,19 +224,20 @@
                   ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
                   ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
                   (t
-                   (let ((body (funcall get-fn (sl/ffislot-payload slot) tid pk)))
-                     (if (null body)
-                       (sl/ADM-ABI-ERR-NO-RESP)
-                       (let ((rlen (len body)))
-                         (cond
-                           ((fx< cap-rc rlen) (fx- 0 rlen))
-                           ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
-                           (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))
+                   (match (funcall get-fn (sl/ffislot-payload slot) tid pk)
+                     ((res/Err ecode) ecode)
+                     ((res/Ok body)
+                      (let ((rlen (len body)))
+                        (cond
+                          ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                          ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                          ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                          (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))
 
   ;; Direct read-only R1 PK range scan: writes raw Mv rows list [rows...] into dst[0..cap) with zero
-  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -len if cap < len, or ABI error -1..-15.
+  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -(len + 64) if cap < len, or ABI error -1..-15.
   (def (r1-adm-range-pk s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
-                            (range-fn (fn (s i64 i64 i64 i64) (? str)))) -> i64 !ffi
+                            (range-fn (fn (s i64 i64 i64 i64) (res/Result str i64)))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
       (sl/ADM-ABI-ERR-RANGE)
       (let ((cap-rc (sl/ffi-check-read-cap cap)))
@@ -253,14 +255,15 @@
                   ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
                   ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
                   (t
-                   (let ((body (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim)))
-                     (if (null body)
-                       (sl/ADM-ABI-ERR-NO-RESP)
-                       (let ((rlen (len body)))
-                         (cond
-                           ((fx< cap-rc rlen) (fx- 0 rlen))
-                           ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
-                           (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))
+                   (match (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim)
+                     ((res/Err ecode) ecode)
+                     ((res/Ok body)
+                      (let ((rlen (len body)))
+                        (cond
+                          ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                          ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                          ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                          (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))
 
   ;; Close and free per-thread R1 handle h (live-idle or poisoned); returns 0 on success or ABI error -1/-4/-8.
   (def (r1-adm-close s) ((h int)) -> i64 !ffi

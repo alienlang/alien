@@ -317,12 +317,36 @@ static void rm_rf_dir(const char *path) {
     (void)r;
 }
 
-static void *wrong_thread_direct_fn(void *arg) {
-    AdmDbHandle *db = (AdmDbHandle *)arg;
-    uint8_t buf[256];
+struct DirectCrossThreadCtx {
+    AdmShell *sh;
+    AdmDbHandle *db;
+    int32_t rc_get;
+    int32_t rc_close;
+    int32_t rc_destroy;
+};
+
+static void *wrong_thread_direct_all_fn(void *arg) {
+    struct DirectCrossThreadCtx *c = (struct DirectCrossThreadCtx *)arg;
+    uint8_t buf[64];
     size_t n = 0u;
-    int32_t rc = adm_db_get_pk(db, 1, 42, buf, sizeof(buf), &n);
-    return (void *)(intptr_t)rc;
+    c->rc_get = adm_db_get_pk(c->db, 1, 42, buf, sizeof(buf), &n);
+    c->rc_close = adm_db_close(c->db);
+    c->rc_destroy = adm_shell_destroy(c->sh);
+    return NULL;
+}
+
+struct SelfCloseCbCtx {
+    AdmDbHandle *db;
+    int32_t close_rc;
+    int calls;
+};
+
+static void self_close_dur_cb(void *vctx, uint64_t from_lsn, uint64_t to_lsn) {
+    struct SelfCloseCbCtx *c = (struct SelfCloseCbCtx *)vctx;
+    (void)from_lsn;
+    (void)to_lsn;
+    c->calls++;
+    c->close_rc = adm_db_close(c->db);
 }
 
 static void run_direct_shell_test(const AdmConfig *cfg) {
@@ -380,12 +404,57 @@ static void run_direct_shell_test(const AdmConfig *cfg) {
     CHECK(adm_db_range_pk(ddb, 1, 40, 45, 10, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
           "direct shell adm_db_range_pk succeeds on owner thread");
 
+    /* Disjoint short-buffer size-probe ABI regression (must report CAPACITY_EXCEEDED + exact 7 / 5, NOT POISONED/BAD_RECORD). */
+    size_t need_get = 0u, need_rng = 0u;
+    CHECK(adm_db_get_pk(ddb, 1, 999999, NULL, 0u, &need_get) == ADM_ERR_CAPACITY_EXCEEDED && need_get == 7u,
+          "short-buf probe on missing PK returns CAPACITY_EXCEEDED with exact len=7");
+    CHECK(adm_db_range_pk(ddb, 1, 500, 510, 10, NULL, 0u, &need_rng) == ADM_ERR_CAPACITY_EXCEEDED && need_rng == 5u,
+          "short-buf probe on empty range returns CAPACITY_EXCEEDED with exact len=5");
+    CHECK(adm_db_get_pk(ddb, 999, 42, resp, 262144u, &dlen) == ADM_ERR_NOT_FOUND,
+          "direct get on missing table returns ADM_ERR_NOT_FOUND");
+
+    /* Overflow-safe delta range scan across extreme i61 bounds (must return PK=42 without trapping). */
+    const int64_t i61_min = -(INT64_C(1) << 60);
+    const int64_t i61_max = (INT64_C(1) << 60) - 1;
+    CHECK(adm_db_range_pk(ddb, 1, i61_min, i61_max, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "wide delta range [-2^60 .. 2^60-1] returns visible rows");
+    CHECK(adm_db_range_pk(ddb, 1, i61_min, i61_max - 199, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "wide delta range [-2^60 .. 2^60-200] returns visible rows without strbuf trap");
+    CHECK(adm_db_range_pk(ddb, 1, i61_min - 1, 100, 50, resp, 262144u, &rglen) == ADM_ERR_BAD_ARG,
+          "out-of-i61 lo rejected with ADM_ERR_BAD_ARG");
+
+    /* Non-owner thread must fail closed with ADM_ERR_LOCKED on get, close, AND destroy without mutating state. */
+    struct DirectCrossThreadCtx cctx = { dsh, ddb, 0, 0, 0 };
     pthread_t wth;
-    CHECK(pthread_create(&wth, NULL, wrong_thread_direct_fn, ddb) == 0, "spawn wrong-thread direct check");
-    void *wret = NULL;
-    pthread_join(wth, &wret);
-    CHECK((int32_t)(intptr_t)wret == ADM_ERR_LOCKED,
-          "direct shell fails closed with ADM_ERR_LOCKED on non-owner thread");
+    CHECK(pthread_create(&wth, NULL, wrong_thread_direct_all_fn, &cctx) == 0, "spawn wrong-thread direct check");
+    pthread_join(wth, NULL);
+    CHECK(cctx.rc_get == ADM_ERR_LOCKED && cctx.rc_close == ADM_ERR_LOCKED && cctx.rc_destroy == ADM_ERR_LOCKED,
+          "direct shell fails closed with ADM_ERR_LOCKED on non-owner get/close/destroy");
+    CHECK(adm_db_get_pk(ddb, 1, 42, resp, 262144u, &dlen) == ADM_OK && dlen > 7u,
+          "direct handle remains intact on owner thread after rejected non-owner close");
+
+    /* Reentrant self-close inside durability-loss callback must return ADM_ERR_LOCKED without deadlock/UAF. */
+    struct SelfCloseCbCtx scctx = { ddb, 0, 0 };
+    CHECK(adm_db_set_durability_lost_cb(ddb, self_close_dur_cb, &scctx) == ADM_OK,
+          "register self-close durability-loss callback");
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 43);
+        mv_list(&body, 2u); mv_int(&body, 43); mv_str(&body, "dur-loss-test");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    adm_shell_store(dsh)->faults.fail_op = ADM_FAULT_FILE_FLUSH;
+    adm_shell_store(dsh)->faults.fail_countdown = 0;
+    adm_shell_store(dsh)->faults.fail_once = true;
+    int32_t wloss_rc = adm_db_write_raw(ddb, msg.data, msg.len, 1, resp, 262144u, &rlen);
+    adm_shell_store(dsh)->faults.fail_op = ADM_FAULT_NONE;
+    CHECK(wloss_rc == ADM_ERR_DURABILITY_LOST || wloss_rc == ADM_ERR_IO,
+          "write with fail_fsync reports durability loss");
+    CHECK(scctx.calls >= 1 && scctx.close_rc == ADM_ERR_LOCKED,
+          "self-close inside durability-loss callback returned ADM_ERR_LOCKED without deadlock/UAF");
+    CHECK(adm_db_set_durability_lost_cb(ddb, NULL, NULL) == ADM_OK, "clear durability-loss callback");
 
     CHECK(adm_db_close(ddb) == ADM_OK, "direct shell close db");
     CHECK(adm_db_destroy(dsh, "direct_r1_db") == ADM_OK, "direct shell destroy db");

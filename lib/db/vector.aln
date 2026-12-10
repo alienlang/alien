@@ -19,6 +19,8 @@
     hnsw-delete hnsw-count
     hnsw-slot-count hnsw-deleted-count hnsw-deleted-p
     hnsw-search-batch hnsw-search-batch-dist hnsw-dim hnsw-flat hnsw-with-flat hnsw-graph hnsw-with-slabs
+    hnswindex-metric hnswindex-m-param hnswindex-ef-con hnswindex-max-level hnswindex-entry-point
+    hnswindex-cap hnswindex-levels hnswindex-up-off hnswindex-utot hnswindex-prng-state
     IvfSq8Index make-ivfsq8index ivfsq8index-p
     ivfsq8-train ivfsq8-train-vec ivfsq8-add ivfsq8-build ivfsq8-search ivfsq8-search-batch ivfsq8-count
     vec-index-encode vec-index-decode

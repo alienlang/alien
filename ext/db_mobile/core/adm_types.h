@@ -75,7 +75,7 @@ typedef enum AdmStatus {
 #define ADM_CMD_READ                INT64_C(3)
 #define ADM_CMD_CLOSE               INT64_C(4)
 
-/* Engine C/Wasm ABI error codes (lib/db_mobile/ffi_slot.aln, disjoint from -len <= -21). */
+/* Engine C/Wasm ABI error codes (lib/db_mobile/ffi_slot.aln, disjoint from -(len + 64) <= -65). */
 #define ADM_ABI_ERR_BAD_HANDLE      INT64_C(-1)
 #define ADM_ABI_ERR_SPAN            INT64_C(-2)
 #define ADM_ABI_ERR_RANGE           INT64_C(-4)
@@ -84,6 +84,11 @@ typedef enum AdmStatus {
 #define ADM_ABI_ERR_POISONED        INT64_C(-7)
 #define ADM_ABI_ERR_BUSY            INT64_C(-8)
 #define ADM_ABI_ERR_FULL            INT64_C(-9)
+#define ADM_ABI_ERR_NOT_FOUND       INT64_C(-10)
+#define ADM_ABI_ERR_NOT_OPEN        INT64_C(-11)
+#define ADM_ABI_ERR_WORK_LIMIT      INT64_C(-12)
+#define ADM_ABI_ERR_TOO_LARGE       INT64_C(-13)
+#define ADM_ABI_SHORT_BUF_BIAS      INT64_C(64)
 
 /* Edition classification states in strict Storage Design section 3.2 priority order. */
 typedef enum AdmEdStateKind {

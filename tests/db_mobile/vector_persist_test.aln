@@ -365,11 +365,179 @@
             ;; 25 queries * 10 = 250 possible hits; >= 238 means Recall@10 >= 0.952!
             (and ok (fx>= overlap 238)))))))))
 
-;; Entrypoint: returns 0 when all 4 groups pass, or 1-based failing group index.
+;; Build a CRC-valid custom `ADMH` v1 binary snapshot for adversarial graph/memory/norm tests.
+(def- craft-admh ((dim i64) (mcode i64) (m i64) (ml i64) (ep i64) (n i64) (utot i64)
+                  (vbytes-str str) (lvls-str str) (l0-offs (list i64)) (l0-nbrs (list i64))
+                  (up-offs (list i64)) (up-nbrs (list i64)) (flags i64)) -> str
+  (let* ((voff 80)
+         (vlen (len vbytes-str))
+         (goff (fxand (fx+ (fx+ voff vlen) 7) -8))
+         (lpad (fxand (fx+ n 3) -4))
+         (gbytes (fx+ lpad (fx* 4 (fx+ (len l0-offs) (fx+ (len l0-nbrs) (fx+ (len up-offs) (len up-nbrs)))))))
+         (poff (fxand (fx+ (fx+ goff gbytes) 7) -8))
+         (pbytes (fx* n 36))
+         (toff (fxand (fx+ (fx+ poff pbytes) 7) -8))
+         (tbytes (fxshr (fx+ n 7) 3))
+         ((sb0 !strbuf) (strbuf-new (fx+ toff (fx+ tbytes 16))))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb0 (vs/ADMH-MAGIC)) (vs/ADMV-SNAP-VERSION)))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 1) 1))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 dim) mcode))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 m) 100))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s4 ml) ep))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 n) n))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s6 voff) goff))
+         ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s7 poff) toff))
+         ((s9 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s8 flags) 42))
+         ((s10 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s9 utot) 0))
+         ((s11 !strbuf) (push-z! (strbuf-push-str! s10 vbytes-str) (fx- goff (fx+ voff vlen))))
+         ((s12 !strbuf) (push-z! (strbuf-push-str! s11 lvls-str) (fx- lpad n)))
+         ((s13 !strbuf) (push-u32-list! s12 l0-offs))
+         ((s14 !strbuf) (push-u32-list! s13 l0-nbrs))
+         ((s15 !strbuf) (push-u32-list! s14 up-offs))
+         ((s16 !strbuf) (push-u32-list! s15 up-nbrs))
+         ((s17 !strbuf) (push-z! s16 (fx- poff (fx+ goff gbytes))))
+         ((s18 !strbuf) (push-dummy-pks! s17 0 n))
+         ((s19 !strbuf) (push-dummy-po! s18 0 n))
+         ((s20 !strbuf) (push-z! s19 (fx+ (fx- toff (fx+ poff pbytes)) tbytes)))
+         (body (strbuf-to-str s20))
+         (crc (bytes-crc32c body 0 (len body))))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+
+;; Push `k` zero bytes into `sb`.
+(def- push-z! ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-z! (strbuf-push-byte! sb 0) (fx- k 1))))
+
+;; Push a list of u32 words into `sb`.
+(def- push-u32-list! ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-u32-list! (strbuf-push-u32! sb (car xs)) (cdr xs))))
+
+;; Push dummy node_pks `(pk=i+1, tok=0,0)` for `i..n-1`.
+(def- push-dummy-pks! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (fx+ i 1)) 0))
+           ((s2 !strbuf) (push-z! s1 16)))
+      (push-dummy-pks! s2 (fx+ i 1) n))))
+
+;; Push dummy sorted_pk_ord `(pk=i+1, ord=i)` for `i..n-1`.
+(def- push-dummy-po! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-dummy-po! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb (fx+ i 1)) 0) i) (fx+ i 1) n)))
+
+;; Push `n` f32 values `1.0` into a byte string.
+(def- unit-f32-bytes ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (unit-f32-bytes (fx- n 1) (strbuf-push-f32! sb 1.0))))
+
+;; Build a 4096-dim cosine bypass payload (`1.0` at lane 0, `2^-13` at 255 lanes 16,32..4080, rest 0.0).
+(def- cos-bypass-f32-bytes ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 4096)
+    (strbuf-to-str sb)
+    (let ((v (cond ((fx= i 0) 1.0)
+                   ((and (fx> i 0) (fx= (fxand i 15) 0)) 0.0001220703125)
+                   (t 0.0))))
+      (cos-bypass-f32-bytes (fx+ i 1) (strbuf-push-f32! sb v)))))
+
+;; Group 5: Wave A adversarial seal regressions (graph layer/self/dup, graph-lane OOM cap, L2/cosine canonical
+;; f64 norm parity, ADMH magic, live-delta encode preservation, M=2 shard round-trip, duplicate cross-shard PK).
+(def- g5-adversarial-seal-regressions () -> bool
+  (let* ((v2 (unit-f32-bytes 2 (strbuf-new 8)))
+         ;; 1. levels[ep] != max_level (n=2, levels=[1,0], ml=1, ep=1) -> reject!
+         (bad-ep (craft-admh 1 0 4 1 1 2 1 v2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 1) 0))
+                             (list 0 0 0) nil (list 0 0) nil 0))
+         ;; 2. upper-layer neighbor v has levels[v] < l (n=2, levels=[1,0], ml=1, ep=0, up[0]={1}) -> reject!
+         (bad-up (craft-admh 1 0 4 1 0 2 1 v2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 1) 0))
+                             (list 0 0 0) nil (list 0 1) (list 1) 0))
+         ;; 3. self-edge v == u in layer 0 (n=2, levels=[0,0], ml=0, ep=0, l0[0]={0}) -> reject!
+         (bad-self (craft-admh 1 0 4 0 0 2 0 v2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 0) 0))
+                               (list 0 1 1) (list 0) (list 0) nil 0))
+         ;; 4. duplicate neighbor in layer 0 (n=2, l0[0]={1,1}) -> reject!
+         (bad-dup (craft-admh 1 0 4 0 0 2 0 v2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 0) 0))
+                              (list 0 2 2) (list 1 1) (list 0) nil 0))
+         ;; 5. Graph-lane OOM preflight: header with n=270000, dim=1, M=255 -> rejected at peek-header with VecBadSegment!
+         ((oom-sb !strbuf) (strbuf-new 84))
+         ((os1 !strbuf) (strbuf-push-u32! (strbuf-push-str! oom-sb (vs/ADMH-MAGIC)) 1))
+         ((os2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os1 1) 1))
+         ((os3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os2 1) 0))
+         ((os4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os3 255) 100))
+         ((os5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os4 0) 0))
+         ((os6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os5 270000) 270000))
+         ((os7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os6 80) 80))
+         ((os8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os7 80) 80))
+         ((os9 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os8 0) 42))
+         ((os10 !strbuf) (strbuf-push-u32! (strbuf-push-u32! os9 0) 0))
+         (oom-body (strbuf-to-str os10))
+         (oom-raw (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new 84) oom-body)
+                                                   (bytes-crc32c oom-body 0 80))))
+         ;; 6. Cosine 1 + 2^-13 bypass payload MUST be rejected!
+         (cos-raw (craft-admh 4096 1 4 0 0 1 0 (cos-bypass-f32-bytes 0 (strbuf-new 16384))
+                              (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))
+                              (list 0 0) nil (list 0) nil 0))
+         ;; 7. L2 [4097,4097,1,1,0,0,0,0] exact build vs reopen norm parity (33570820.0)!
+         (l2-ok
+          (let ((r0 (vec 4097.0 4097.0 1.0 1.0 0.0 0.0 0.0 0.0))
+                (q0 (vec 4097.0 4097.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+            (match (vs/admv-index-build 1 1 (vc/MetricL2) 8 4 16 (vec 1) (vec r0) (vec (vc/make-vectoken 0 0)))
+              ((res/Err _) nil)
+              ((res/Ok ix)
+               (let ((snap (vs/admv-encode ix)))
+                 (and (equal (sub snap 0 4) (vs/ADMH-MAGIC))
+                      (match (vs/admv-decode snap)
+                        ((res/Err _) nil)
+                        ((res/Ok rx)
+                         (match (vs/admv-search ix q0 1 16 nil nil)
+                           ((res/Err _) nil)
+                           ((res/Ok hl)
+                            (match (vs/admv-search rx q0 1 16 nil nil)
+                              ((res/Err _) nil)
+                              ((res/Ok hr) (hits-bit-eq-p hl hr)))))))))))))
+         ;; 8. admv-encode with live delta MUST preserve live delta (never drop replaced PK)!
+         (delta-ok
+          (match (vs/admv-index-build 1 1 (vc/MetricL2) 4 4 16 (vec 7) (vec (vec 1.0 0.0 0.0 0.0))
+                                      (vec (vc/make-vectoken 1 1)))
+            ((res/Err _) nil)
+            ((res/Ok ix0)
+             (match (vs/admv-insert ix0 7 (vec 0.0 1.0 0.0 0.0) (vc/make-vectoken 2 2))
+               ((res/Err _) nil)
+               ((res/Ok ix1)
+                (match (vs/admv-decode (vs/admv-encode ix1))
+                  ((res/Err _) nil)
+                  ((res/Ok rx) (fx= (vs/admv-index-live-count rx) 1))))))))
+         ;; 9. M=2 shard round-trip & duplicate cross-shard PK rejection in vec-sidecar-from-shards!
+         (shard-ok
+          (match (vs/admv-index-build 1 1 (vc/MetricL2) 4 2 16 (vec 10 20)
+                                      (vec (vec 1.0 0.0 0.0 0.0) (vec 0.0 1.0 0.0 0.0))
+                                      (vec (vc/make-vectoken 1 0) (vc/make-vectoken 2 0)))
+            ((res/Err _) nil)
+            ((res/Ok ix)
+             (let ((raw (vs/admv-encode ix)))
+               (match (vs/admv-decode-to-shard raw 1)
+                 ((res/Err _) nil)
+                 ((res/Ok pr1)
+                  (let* ((sh1 (car pr1)) (tm1 (cdr pr1))
+                         ;; Re-encode M=2 shard via admv-encode-shard (must preserve M=2, not assume M=16)!
+                         (raw2 (vs/admv-encode-shard 1 1 (vc/MetricL2) 4 sh1 tm1))
+                         (m2-ok (match (vs/admv-peek-header raw2)
+                                  ((res/Ok h2) (fx= (vs/admvheader-m-param h2) 2))
+                                  (_ nil)))
+                         ;; Duplicate cross-shard live PK rejection!
+                         (sh2 (vc/vec-shard-make 2 (vc/vec-shard-hnsw sh1) (vc/vec-shard-pks sh1)
+                                                 (vc/vec-shard-deleted sh1) (vc/vec-shard-live-count sh1)))
+                         (dup-rej (match (vc/vec-sidecar-from-shards (vc/MetricL2) 4 1048576 (list sh1 sh2) tm1)
+                                    ((res/Err _) t) (_ nil))))
+                    (and m2-ok dup-rej)))))))))
+    (and (match (vs/admv-decode bad-ep) ((res/Err _) t) (_ nil))
+         (match (vs/admv-decode bad-up) ((res/Err _) t) (_ nil))
+         (match (vs/admv-decode bad-self) ((res/Err _) t) (_ nil))
+         (match (vs/admv-decode bad-dup) ((res/Err _) t) (_ nil))
+         (match (vs/admv-peek-header oom-raw) ((res/Err _) t) (_ nil))
+         (match (vs/admv-decode cos-raw) ((res/Err _) t) (_ nil))
+         l2-ok delta-ok shard-ok)))
+
+;; Entrypoint: returns 0 when all 5 groups pass, or 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-roundtrip-parity)) 1)
     ((not (g2-incremental-overlay-and-compact)) 2)
     ((not (g3-adversarial-corruption)) 3)
     ((not (g4-recall-and-reopen-parity)) 4)
+    ((not (g5-adversarial-seal-regressions)) 5)
     (t 0)))

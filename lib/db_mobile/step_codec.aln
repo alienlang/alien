@@ -824,16 +824,96 @@
               (values (strbuf-to-str sb1) nc)
               (push-delta-range-loop rmap (fx+ cur 1) hi lim nc sb1)))))))
 
-  ;; Single-pass direct encoder for narrow delta-only PK range [lo..hi] up to lim (zero cons cells, zero reverse).
-  (def encode-delta-range-body ((rmap (map i64 dbt/DbRow)) (lo i64) (hi i64) (lim i64)) -> str
-    (let* ((span (fx+ (fx- hi lo) 1))
-           (eff-lim (if (or (fx= lim 0) (fx> lim span)) span lim))
+  ;; Single-pass direct encoder for narrow delta-only PK range [lo..hi] with checked span >= 1 up to lim.
+  (def encode-delta-range-body ((rmap (map i64 dbt/DbRow)) (lo i64) (hi i64) (span i64) (lim i64)) -> str
+    (let* ((safe-span (if (fx< span 1) 1 span))
+           (eff-lim (cond ((fx<= lim 0) safe-span) ((fx> lim safe-span) safe-span) (t lim)))
            ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (fx* eff-lim 96))) 7) eff-lim)))
       (bind (s cnt) (push-delta-range-loop rmap lo hi eff-lim 0 sb0)
         (if (fx= cnt eff-lim)
           s
           (let ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt))))
             (cat hdr (sub s 5 (len s))))))))
+
+  ;; Heap charge of a string/bytes payload matching proto.aln blob-charge: (n + 8) & -8.
+  (def- fast-blob-charge ((n i64)) -> i64
+    (fxand (fx+ n 8) -8))
+
+  ;; Zero-alloc preflight of ncols scalar Mv items from raw[off..end), charging exact proto.aln heap bytes.
+  ;; Returns (values next-off rem-budget ok?).
+  (def- fast-preflight-dbvals ((raw str) (off i64) (end i64) (i i64) (ncols i64) (rem i64))
+      -> (values i64 i64 bool)
+    (cond
+      ((fx< rem 0) (values off rem nil))
+      ((fx>= i ncols) (values off rem t))
+      ((fx>= off end) (values off rem nil))
+      (t
+       (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
+         (cond
+           ((or (fx= tag 0) (fx= tag 1) (fx= tag 2))
+            (fast-preflight-dbvals raw p end (fx+ i 1) ncols rem))
+           ((fx= tag 3)
+            (if (fx> (fx+ p 8) end)
+              (values off rem nil)
+              (bind (_v ok) (cd/read-i61 raw p)
+                (if (not ok)
+                  (values off rem nil)
+                  (fast-preflight-dbvals raw (fx+ p 8) end (fx+ i 1) ncols rem)))))
+           ((fx= tag 5)
+            (if (fx> (fx+ p 4) end)
+              (values off rem nil)
+              (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n))
+                     (bc (fast-blob-charge n)))
+                (if (or (fx> s1 end) (fx> bc rem) (not (ascii-span-p raw s0 s1)))
+                  (values off rem nil)
+                  (fast-preflight-dbvals raw s1 end (fx+ i 1) ncols (fx- rem bc))))))
+           ((fx= tag 6)
+            (if (fx> (fx+ p 4) end)
+              (values off rem nil)
+              (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n))
+                     (bc (fast-blob-charge n)))
+                (if (or (fx> s1 end) (fx> bc rem))
+                  (values off rem nil)
+                  (fast-preflight-dbvals raw s1 end (fx+ i 1) ncols (fx- rem bc))))))
+           (t (values off rem nil)))))))
+
+  ;; Zero-alloc complete preflight of nops monotone-PK write ops and exact proto.aln heap charge before reading DB state.
+  ;; Returns (values next-off ok?).
+  (def- fast-preflight-wops ((raw str) (off i64) (end i64) (i i64) (n i64)
+                             (cur-tid i64) (has-prev bool) (prev-pk i64) (rem i64)) -> (values i64 bool)
+    (cond
+      ((fx< rem 0) (values off nil))
+      ((fx>= i n) (values off t))
+      ((or (fx> (fx+ off 23) end)
+           (not (fx= (char-code-at raw off) 7))
+           (not (fx= (bytes-u32-at raw (fx+ off 1)) 3))
+           (not (fx= (char-code-at raw (fx+ off 5)) 3))
+           (not (fx= (char-code-at raw (fx+ off 14)) 3)))
+       (values off nil))
+      (t
+       (bind (kind ok1) (cd/read-i61 raw (fx+ off 6))
+         (bind (tid ok2) (cd/read-i61 raw (fx+ off 15))
+           (let ((p (fx+ off 23)))
+             (if (or (not ok1) (not ok2) (not (or (fx= kind 1) (fx= kind 2)))
+                     (fx> (fx+ p 20) end)
+                     (not (fx= (char-code-at raw p) 7))
+                     (not (fx= (bytes-u32-at raw (fx+ p 1)) 2))
+                     (not (fx= (char-code-at raw (fx+ p 5)) 3))
+                     (not (fx= (char-code-at raw (fx+ p 14)) 7)))
+               (values off nil)
+               (bind (pk ok3) (cd/read-i61 raw (fx+ p 6))
+                 (let* ((nc (bytes-u32-at raw (fx+ p 15)))
+                        (same (and has-prev (fx= tid cur-tid)))
+                        (op-charge (fx+ 416 (fx* nc (pr/ADMP-VALUE-CHARGE)))))
+                   (if (or (not ok3) (fx< nc 1) (fx> nc (val/MAX-COLS))
+                           (and has-prev (not same))
+                           (and same (fx<= pk prev-pk))
+                           (fx> op-charge rem))
+                     (values off nil)
+                     (bind (p2 rem2 ok4) (fast-preflight-dbvals raw (fx+ p 19) end 0 nc (fx- rem op-charge))
+                       (if (not ok4)
+                         (values off nil)
+                         (fast-preflight-wops raw p2 end (fx+ i 1) n tid t pk rem2)))))))))))))
 
   ;; True iff every byte in raw[i..end) is 7-bit ASCII (fast valid-UTF8 check; non-ASCII falls back to admq-decode).
   (def- ascii-span-p ((raw str) (i i64) (end i64)) -> bool
@@ -917,24 +997,22 @@
                                                                   tid nil))))
                                  (if (null ts0)
                                    (values nil nil nil off (status-from-eng (en/EngNotFound)))
-                                   (let ((dup (if (fx= kind 1)
-                                                (match (en/tablesnap-get-row ts0 pk)
-                                                  ((res/Ok r0) (if (null r0) 0 1))
-                                                  ((res/Err _) -1))
-                                                0)))
-                                     (cond
-                                       ((fx< dup 0) (values nil nil nil off -1))
-                                       ((fx> dup 0) (values nil nil nil off (STATUS-DUPLICATE-KEY)))
-                                       (t (let* ((row (dbt/make-dbrow pk vs))
-                                                 (ntids (if (and (not (null tids)) (fx= (car tids) tid))
-                                                          tids
-                                                          (cons tid tids)))
-                                                 (nd (if (fx= kind 2) (cons (cons tid pk) drops) drops)))
-                                            (fast-dec-wops-loop eng raw p2 end (fx+ i 1) n tid ts0 t pk
-                                                                (cons (cd/OpPut tid row) ops) ntids
-                                                                nd))))))))))))))))))))))
+                                   (match (en/tablesnap-get-row ts0 pk)
+                                     ((res/Err _) (values nil nil nil off -1))
+                                     ((res/Ok cur)
+                                      (if (and (fx= kind 1) (not (null cur)))
+                                        (values nil nil nil off (STATUS-DUPLICATE-KEY))
+                                        (let* ((row (dbt/make-dbrow pk vs))
+                                               (ntids (cons tid tids))
+                                               (nd (if (and (fx= kind 2) (not (null cur)))
+                                                     (cons (cons tid pk) drops)
+                                                     drops)))
+                                          (fast-dec-wops-loop eng raw p2 end (fx+ i 1) n tid ts0 t pk
+                                                              (cons (cd/OpPut tid row) ops) ntids
+                                                              nd))))))))))))))))))))))
 
   ;; Zero-Mv-allocation fast decode of a local ADMQ OP-WRITE [ops-list, free-b, pt?] request.
+  ;; Preflights complete wire shape, tail validity, and exact proto.aln heap charge before consulting staged state.
   ;; Returns (values ops tids drops free-b pt status) where status: 0=ok, -1=fallback to admq-decode, >0=ADMR error.
   (def fast-decode-write-req ((eng en/Engine) (raw str) (budget i64)) -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 i64)
     (let ((rlen (len raw)))
@@ -946,32 +1024,35 @@
               (not (fx= (char-code-at raw 16) 7))
               (not (fx= (char-code-at raw 21) 7)))
         (values nil nil nil 0 0 -1)
-        (let ((outer (bytes-u32-at raw 17))
-              (nops (bytes-u32-at raw 22))
-              (end (fx- rlen 4)))
+        (let* ((outer (bytes-u32-at raw 17))
+               (nops (bytes-u32-at raw 22))
+               (end (fx- rlen 4))
+               (tot-rem (fx- (pr/ADMP-MAX-TOTAL-BYTES) rlen))
+               (cap0 (if (fx< tot-rem (pr/ADMP-MAX-HEAP-BYTES)) tot-rem (pr/ADMP-MAX-HEAP-BYTES)))
+               (eff (if (fx> budget cap0) cap0 budget))
+               (need0 (fx+ 128 (fx* (fx+ outer nops) (pr/ADMP-VALUE-CHARGE)))))
           (if (or (and (not (fx= outer 2)) (not (fx= outer 3)))
                   (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))
-                  (fx< budget (fx+ 2048 (fx* nops 1024)))
-                  (fx> (fx+ rlen (fx+ 2048 (fx* nops 1024))) (pr/ADMP-MAX-TOTAL-BYTES))
+                  (fx< eff need0)
                   (not (fx= (bytes-u32-at raw end) (bytes-crc32c raw 0 end))))
             (values nil nil nil 0 0 -1)
-            (bind (ops tids drops p1 st)
-              (fast-dec-wops-loop eng raw 26 end 0 nops 0 nil nil 0 nil nil nil)
-              (if (not (fx= st 0))
-                (values nil nil nil 0 0 st)
-                (let ((tail-need (if (fx= outer 2) 9 18)))
-                  (if (or (not (fx= (fx+ p1 tail-need) end))
-                          (not (fx= (char-code-at raw p1) 3)))
-                    (values nil nil nil 0 0 -1)
-                    (bind (fb ok-fb) (cd/read-i61 raw (fx+ p1 1))
-                      (cond
-                        ((or (not ok-fb) (fx< fb 0))
-                         (values nil nil nil 0 0 -1))
-                        ((fx= outer 2) (values ops tids drops fb 0 0))
-                        ((not (fx= (char-code-at raw (fx+ p1 9)) 3))
-                         (values nil nil nil 0 0 -1))
-                        (t
-                         (bind (pt ok-pt) (cd/read-i61 raw (fx+ p1 10))
-                           (if (or (not ok-pt) (fx< pt 0))
-                             (values nil nil nil 0 0 -1)
-                             (values ops tids drops fb pt 0))))))))))))))))
+            (bind (p1 ok-pre) (fast-preflight-wops raw 26 end 0 nops 0 nil 0 (fx- eff need0))
+              (let ((tail-need (if (fx= outer 2) 9 18)))
+                (if (or (not ok-pre)
+                        (not (fx= (fx+ p1 tail-need) end))
+                        (not (fx= (char-code-at raw p1) 3)))
+                  (values nil nil nil 0 0 -1)
+                  (bind (fb ok-fb) (cd/read-i61 raw (fx+ p1 1))
+                    (cond
+                      ((or (not ok-fb) (fx< fb 0)) (values nil nil nil 0 0 -1))
+                      ((and (fx= outer 3) (not (fx= (char-code-at raw (fx+ p1 9)) 3)))
+                       (values nil nil nil 0 0 -1))
+                      (t
+                       (bind (pt ok-pt) (if (fx= outer 2) (values 0 t) (cd/read-i61 raw (fx+ p1 10)))
+                         (if (or (not ok-pt) (fx< pt 0))
+                           (values nil nil nil 0 0 -1)
+                           (bind (ops tids drops _p2 st)
+                             (fast-dec-wops-loop eng raw 26 end 0 nops 0 nil nil 0 nil nil nil)
+                             (if (not (fx= st 0))
+                               (values nil nil nil 0 0 st)
+                               (values ops tids drops fb pt 0)))))))))))))))))
