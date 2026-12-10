@@ -760,6 +760,110 @@
     (let ((it (car items)))
       (cons (dqk-line (at it 0) (at it 1) (at it 2) (at it 3)) (hand-dqk-lines (cdr items))))))
 
+;; Lengths covering every SIMD tail residue (n % 8 in 0..7) and multi-vector spans for ampk_math.h helpers.
+(def- math-tail-lens () -> (list i64)
+  (list 0 1 2 3 4 5 6 7 8 9 14 15 16 17 33 63 65 80 129))
+
+;; Generate n binary16 bit patterns mixing normal, subnormal, +0.0 and -0.0: ((h-list . bytes) . state).
+(def- rand-f16-seq ((n i64) (s i64) (hacc (list i64)) (bacc (list i64))) -> (pair (pair (list i64) (list i64)) i64)
+  (if (fx<= n 0)
+    (cons (cons (reverse hacc) (reverse bacc)) s)
+    (let* ((s1 (xs32 s))
+           (c (fxand s1 7))
+           (h (cond
+                ((fx= c 0) 0)
+                ((fx= c 1) 32768)
+                ((fx= c 2) (fxor (fxand (fxshr s1 3) 33791) 1))
+                (t (fxor (fxand (fxshr s1 3) 33791) (fxshl (fx+ 1 (fxmod (fxshr s1 20) 30)) 10))))))
+      (rand-f16-seq (fx- n 1) s1 (cons h hacc) (cons (fxshr h 8) (cons (fxand h 255) bacc))))))
+
+;; Convert binary16 bit patterns to exact binary32 values.
+(def- f16-bits-list->fs ((hs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null hs) (reverse acc) (f16-bits-list->fs (cdr hs) (cons (rn/f16-bits-to-f32 (car hs)) acc))))
+
+;; Subtract mean from each element in exact binary32 rounding.
+(def- sub-mean-fs ((xs (list f64)) (m f64) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (sub-mean-fs (cdr xs) m (cons (rn/r32-sub (car xs) m) acc))))
+
+;; Reference online-softmax tile rescale O[i]*a + ot[i]*b (separate multiplies + add, zero FMA).
+(def- ref-rescale-fs ((os (list f64)) (ots (list f64)) (a f64) (b f64) (acc (list f64))) -> (list f64)
+  (if (null os)
+    (reverse acc)
+    (ref-rescale-fs (cdr os) (cdr ots) a b
+                    (cons (rn/r32-add (rn/r32-mul (car os) a) (rn/r32-mul (car ots) b)) acc))))
+
+;; One DF16 record at byte alignment offset off (0..3): DF16 n off w_hex x... want.
+(def- df16-line ((off i64) (hs (list i64)) (wbs (list i64)) (xs (list f64))) -> str
+  (let* ((n (len xs))
+         (r (rn/dot-f32 (f16-bits-list->fs hs nil) xs))
+         (wh (if (fx= n 0) "-" (hex-bytes wbs))))
+    (cat "DF16 " (cat (str n) (cat " " (cat (str off) (cat " " (cat wh (cat (hex-floats xs)
+         (cat " " (hexn (rn/f32-bits r) 8)))))))))))
+
+;; One SF32, SSQ, or SSQD record for xs (and mean for SSQD).
+(def- sum-line ((kind str) (xs (list f64)) (mean f64)) -> str
+  (let* ((r (cond
+              ((equal kind "SF32") (rn/dot-f32 xs (rep-f (len xs) 1.0 nil)))
+              ((equal kind "SSQ") (rn/dot-f32 xs xs))
+              (t (let ((ds (sub-mean-fs xs mean nil))) (rn/dot-f32 ds ds)))))
+         (mpfx (if (equal kind "SSQD") (cat " " (hexn (rn/f32-bits mean) 8)) "")))
+    (cat kind (cat " " (cat (str (len xs)) (cat mpfx (cat (hex-floats xs) (cat " " (hexn (rn/f32-bits r) 8)))))))))
+
+;; One ARSC record: ARSC n a b o... ot... want...
+(def- arsc-line ((os (list f64)) (ots (list f64)) (a f64) (b f64)) -> str
+  (let ((ws (ref-rescale-fs os ots a b nil)))
+    (cat "ARSC " (cat (str (len os)) (cat " " (cat (hexn (rn/f32-bits a) 8)
+         (cat " " (cat (hexn (rn/f32-bits b) 8) (cat (hex-floats os) (cat (hex-floats ots) (hex-floats ws)))))))))))
+
+;; Sweep DF16, SF32, SSQ, SSQD, and ARSC across every tail length in math-tail-lens (plus unaligned w offsets).
+(def- math-tail-loop ((ns (list i64)) (s i64) (idx i64) (acc (list str))) -> (list str)
+  (if (null ns)
+    (reverse acc)
+    (let* ((n (car ns))
+           (off (fxand idx 3))
+           (w (rand-f16-seq n s nil nil))
+           (x (rand-fs n (cdr w) 105 135 nil))
+           (y (rand-fs n (cdr x) 100 132 nil))
+           (xs (if (and (fx> n 0) (fx= (fxmod idx 3) 0)) (cons -0.0 (cdr (car x))) (car x)))
+           (m (if (fx= (fxand idx 2) 0) 0.3125 -0.1875))
+           (a (if (fx= (fxand idx 1) 0) 0.75 (mkf 0 1 17)))
+           (b (if (fx= (fxand idx 2) 0) 0.25 0.625)))
+      (->> acc
+        (cons (df16-line off (car (car w)) (cdr (car w)) xs))
+        (cons (sum-line "SF32" xs 0.0))
+        (cons (sum-line "SSQ" xs 0.0))
+        (cons (sum-line "SSQD" xs m))
+        (cons (arsc-line xs (car y) a b))
+        (math-tail-loop (cdr ns) (xs32 (cdr y)) (fx+ idx 1))))))
+
+;; Cancellation, signed-zero, subnormal, and all-alignment (off 0..3) edge records for ampk_math.h helpers.
+(def- math-edge-lines () -> (list str)
+  (let* ((c25 (list 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0
+                    1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0
+                    -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 1.0))
+         (h17 (list 15360 0 32768 1 1023 32769 15360 48128
+                    15360 15360 15360 15360 15360 15360 15360 15360 32768))
+         (b17 (f16-hs->bytes h17 nil))
+         (x17 (list 16777216.0 1.0 -0.0 2.0 3.0 -4.0 1.0 1.0
+                    -16777216.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 -1.0))
+         (nz9 (rep-f 9 -0.0 nil))
+         (nz17 (rep-f 17 -0.0 nil))
+         (sub9 (list (mkf 0 1 17) (mkf 1 1 31) (mkf 0 0 1) (mkf 1 0 1) (mkf 0 2 5) (mkf 1 3 9) (mkf 0 10 3) (mkf 1 15 7) (mkf 0 0 123)))
+         (hinfp (list 15360 1 1023 31744 1024 31743 0 32768 31743))
+         (hinfn (list 15360 1 1023 1024 31743 0 32768 64512 64512))
+         (xinf (list 1.0 2.0 -1.5 1.0 0.5 0.25 1.0 1.0 0.5)))
+    (list (df16-line 0 h17 b17 x17) (df16-line 1 h17 b17 x17) (df16-line 2 h17 b17 x17) (df16-line 3 h17 b17 x17)
+          (df16-line 0 hinfp (f16-hs->bytes hinfp nil) xinf)
+          (df16-line 2 hinfn (f16-hs->bytes hinfn nil) xinf)
+          (sum-line "SF32" c25 0.0) (sum-line "SF32" nz9 0.0) (sum-line "SF32" sub9 0.0)
+          (sum-line "SSQ" nz17 0.0) (sum-line "SSQ" sub9 0.0)
+          (sum-line "SSQD" c25 0.5) (sum-line "SSQD" nz9 -0.0)
+          (arsc-line nz9 nz9 1.0 1.0) (arsc-line c25 (rep-f 25 0.125 nil) 1.0 1.0))))
+
+;; Encode a list of 16-bit binary16 bit patterns as little-endian bytes.
+(def- f16-hs->bytes ((hs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc) (f16-hs->bytes (cdr hs) (cons (fxshr (car hs) 8) (cons (fxand (car hs) 255) acc)))))
+
 ;; Every vector record, in a fixed order with fixed seeds.
 (def- all-lines () -> (list str)
   (concat-all
@@ -775,6 +879,8 @@
           (dl2-lines nil (list 1 2 3 4 5 6 7 8 9) 918273645 nil)
           (dl2-lines t (list 1 2 3 4 5 6 7 8 9) 546372819 nil)
           (df32-lines 390 521288629 nil)
+          (math-tail-loop (math-tail-lens) 314159265 0 nil)
+          (math-edge-lines)
           (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))
 
