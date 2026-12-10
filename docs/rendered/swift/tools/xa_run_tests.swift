@@ -2683,6 +2683,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             env,
             wd,
             180
+        ),
+        xrtCmdJob(
+            "rt-hamt-str-perf",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", nil),
+            env,
+            wd,
+            180
         )
     ]
 }
