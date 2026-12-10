@@ -450,6 +450,12 @@ def _run_pt_parity(model, dev):
         cur = int(nxt_s[0].item())
         gen_ids.append(cur)
         cur_pos += 1
+    p96_toks = torch.tensor([(100 + 17 * i) % model.vocab for i in range(96)],
+                            device=dev, dtype=torch.int64).unsqueeze(0)
+    p96_pos = torch.arange(96, device=dev, dtype=torch.int64)
+    p96_lg, p96_nxt = model.forward(p96_toks, ks, vs, p96_pos, False, 96)
+    p96_lg0 = p96_lg[0]
+    p96_tok = int(p96_nxt[0].item())
     out = {
         "greedy_token": first_tok,
         "vocab_size": int(lg0.shape[0]),
@@ -458,6 +464,9 @@ def _run_pt_parity(model, dev):
         "logits_f32_stride1024": [round(float(x), 6) for x in lg0[::1024][:256].cpu().tolist()],
         "generated_token_ids": gen_ids,
         "model_vram_gib": round(model.model_vram_gib, 4),
+        "prefill_m96_greedy_token": p96_tok,
+        "prefill_m96_logits_f32_head256": [round(float(x), 6) for x in p96_lg0[:256].cpu().tolist()],
+        "prefill_m96_logits_f32_stride1024": [round(float(x), 6) for x in p96_lg0[::1024][:256].cpu().tolist()],
     }
     del ks, vs
     torch.cuda.empty_cache()
@@ -555,6 +564,9 @@ def _merge(aln_path, pt_path, ckpt_dir, out_path):
     cos_head = round(_cos_sim(ap["logits_f32_head256"], pp["logits_f32_head256"]), 6)
     cos_str = round(_cos_sim(ap["logits_f32_stride1024"], pp["logits_f32_stride1024"]), 6)
     tok_eq = int(ap["greedy_token"]) == int(pp["greedy_token"])
+    cos_p96_head = round(_cos_sim(ap["prefill_m96_logits_f32_head256"], pp["prefill_m96_logits_f32_head256"]), 6)
+    cos_p96_str = round(_cos_sim(ap["prefill_m96_logits_f32_stride1024"], pp["prefill_m96_logits_f32_stride1024"]), 6)
+    p96_tok_eq = int(ap["prefill_m96_greedy_token"]) == int(pp["prefill_m96_greedy_token"])
     aln_text = _decode_tokens(ckpt_dir, ap["generated_token_ids"])
     pt_text = _decode_tokens(ckpt_dir, pp["generated_token_ids"])
 
@@ -628,6 +640,11 @@ def _merge(aln_path, pt_path, ckpt_dir, out_path):
             "alien_model_vram_gib": ap["model_vram_gib"],
             "pt_model_vram_gib": pp["model_vram_gib"],
             "vram_reduction_factor": round(pp["model_vram_gib"] / max(ap["model_vram_gib"], 1e-6), 2),
+            "prefill_m96_alien_greedy_token": int(ap["prefill_m96_greedy_token"]),
+            "prefill_m96_pt_greedy_token": int(pp["prefill_m96_greedy_token"]),
+            "prefill_m96_greedy_token_match": p96_tok_eq,
+            "prefill_m96_logit_head256_cosine": cos_p96_head,
+            "prefill_m96_logit_stride1024_cosine": cos_p96_str,
         },
         "results": merged_cells,
         "summary": {
@@ -642,6 +659,7 @@ def _merge(aln_path, pt_path, ckpt_dir, out_path):
         json.dump(out, f, indent=2)
     print(f"MERGED MSL-10 -> {out_path} ({wins}/{len(cell_keys)} wins, geomean={out['summary']['geomean_speedup']}x)")
     print(f"  PARITY: head256_cos={cos_head} stride1024_cos={cos_str} tok_match={tok_eq} ({ap['greedy_token']}=={pp['greedy_token']})")
+    print(f"  PARITY M=96: head256_cos={cos_p96_head} stride1024_cos={cos_p96_str} tok_match={p96_tok_eq} ({ap['prefill_m96_greedy_token']}=={pp['prefill_m96_greedy_token']})")
     print(f"  ALN TEXT: {aln_text!r}")
     print(f"  PT  TEXT: {pt_text!r}")
 
