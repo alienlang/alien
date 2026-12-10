@@ -1542,21 +1542,9 @@ xa_be_wasm_divrem_fallback(Ins, Kind, Fx, Mc, Acc) ->
     Ta = maps:get("ta", Fx, nil),
     Tb = maps:get("tb", Fx, nil),
     R0 = xa_be_wasm_op(al_nth(0, Args), 126, nil, Fx, Mc, Acc),
-    A0 = xa_obj_wasm_local_set(
-        Ta,
-        case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
-            true -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R0)));
-            false -> al_car(R0)
-        end
-    ),
+    A0 = xa_obj_wasm_local_set(Ta, xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, al_car(R0))),
     R1 = xa_be_wasm_op(al_nth(1, Args), 126, nil, Fx, al_cdr(R0), A0),
-    A1 = xa_obj_wasm_local_set(
-        Tb,
-        case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
-            true -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R1)));
-            false -> al_car(R1)
-        end
-    ),
+    A1 = xa_obj_wasm_local_set(Tb, xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, al_car(R1))),
     A2 = xa_be_wasm_asm(
         A1,
         lget(Tb),

@@ -1644,15 +1644,9 @@ fun xaBeWasmDivremFallback(ins: Any?, kind: Any?, fx: Any?, mc: Any?, acc: Any?)
     val ta = fx["ta"]
     val tb = fx["tb"]
     val r0 = xaBeWasmOp(nth(0L, args), 126L, null, fx, mc, acc)
-    val a0 = xaObjWasmLocalSet(
-        ta,
-        if (unsigned != null && zm != null) Pair(131L, xaObjWasmI64Const(zm, r0.first)) else r0.first
-    )
+    val a0 = xaObjWasmLocalSet(ta, xaBeWasmDivremNorm(unsigned, dt, zm, r0.first))
     val r1 = xaBeWasmOp(nth(1L, args), 126L, null, fx, r0.second, a0)
-    val a1 = xaObjWasmLocalSet(
-        tb,
-        if (unsigned != null && zm != null) Pair(131L, xaObjWasmI64Const(zm, r1.first)) else r1.first
-    )
+    val a1 = xaObjWasmLocalSet(tb, xaBeWasmDivremNorm(unsigned, dt, zm, r1.first))
     val a2 = xaBeWasmAsm(
         a1,
         lget(tb),

@@ -1494,23 +1494,9 @@ pub fn xa_be_wasm_divrem_fallback(ins: Val, kind: Val, fx: Val, mc: Val, acc: Va
     let ta = fx.get("ta");
     let tb = fx.get("tb");
     let r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc);
-    let a0 = xa_obj_wasm_local_set(
-        ta,
-        if (al_truthy(&(unsigned)) && al_truthy(&(zm))) {
-            cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-        } else {
-            head(r0)
-        }
-    );
+    let a0 = xa_obj_wasm_local_set(ta, xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r0)));
     let r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a0);
-    let a1 = xa_obj_wasm_local_set(
-        tb,
-        if (al_truthy(&(unsigned)) && al_truthy(&(zm))) {
-            cons(131, xa_obj_wasm_i64_const(zm, head(r1)))
-        } else {
-            head(r1)
-        }
-    );
+    let a1 = xa_obj_wasm_local_set(tb, xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r1)));
     let a2 = xa_be_wasm_asm(
         a1,
         lget(tb),
