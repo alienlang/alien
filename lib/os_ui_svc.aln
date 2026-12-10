@@ -1381,15 +1381,21 @@
                  (st0 (os-ui-svc-derive-cancel-all (os-ui-svc-pub-destroy st csid) csid))
                  (qs1 (del (uikernelstate-queues st0) (q-key tdom tgen csid)))
                  (tds (if (has (uikernelstate-domains st0) tdom) (get (uikernelstate-domains st0) tdom) nil))
-                 (doms1 (if (null tds) (uikernelstate-domains st0)
+                 (bump-gen (and (not (null tds)) (fx= (acc/domainstate-gen tds) tgen)))
+                 (new-tgen
+                   (cond
+                     ((null tds) tgen)
+                     (bump-gen (fx+ (acc/domainstate-gen tds) 1))
+                     (t (acc/domainstate-gen tds))))
+                 (doms1 (if (not bump-gen) (uikernelstate-domains st0)
                           (put (uikernelstate-domains st0) tdom
-                               (acc/make-domainstate tdom (acc/domainstate-name tds) (fx+ (acc/domainstate-gen tds) 1)
+                               (acc/make-domainstate tdom (acc/domainstate-name tds) new-tgen
                                  t 0 0 2 0))))
                  (st1 (st-upd st0 doms1 ct2 d1 (uikernelstate-ledger st0) (uikernelstate-media st0)
                         (uikernelstate-focus st0) qs1 (uikernelstate-gestures st0)
                         (uikernelstate-next-id st0)))
                  (st2 (st-set-fs st1 (del (uikernelstate-fs-catalog st1) rkey))))
-            (ok-out st2 (map "revoked" t "tab_gen" (if (null tds) tgen (fx+ (acc/domainstate-gen tds) 1)))))))))
+            (ok-out st2 (map "revoked" t "tab_gen" new-tgen)))))))
   ;; True when domain did currently owns at least one live KIND-WINDOW surface in display map m.
   (def- dom-has-window-p ((m (map i64 disp/Surface)) (ks (list i64)) (did i64)) -> bool
     (if (null ks) nil
