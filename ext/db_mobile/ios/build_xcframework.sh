@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ext/db_mobile/ios/build_xcframework.sh -- Build AlienDBMobile.xcframework (arm64 iOS device + arm64 iOS simulator).
+# ext/db_mobile/ios/build_xcframework.sh -- Build AlienDBMobileCore.xcframework (arm64 iOS + iOS simulator + macOS).
 # Prints [SKIP] and exits 0 when run off macOS, when Xcode tools are absent, or when adm_core.h is not yet present.
 
 set -euo pipefail
@@ -9,7 +9,8 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
 
 PROFILE="core"
 MINOS="17.0"
-OUT_XCF="$REPO_ROOT/build/AlienDBMobile.xcframework"
+MACOS_MIN="14.0"
+OUT_XCF="$SCRIPT_DIR/build/AlienDBMobileCore.xcframework"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -152,6 +153,7 @@ build_slice() {
 
 build_slice "ios-arm64" "aarch64-apple-ios" "iphoneos" "-miphoneos-version-min=$MINOS"
 build_slice "ios-arm64-sim" "aarch64-apple-ios-sim" "iphonesimulator" "-mios-simulator-version-min=$MINOS"
+build_slice "macos-arm64" "aarch64-apple-darwin" "macosx" "-mmacosx-version-min=$MACOS_MIN"
 
 HEADERS_DIR="$WORK_DIR/headers"
 mkdir -p -- "$HEADERS_DIR"
@@ -182,6 +184,7 @@ rm -rf -- "$TMP_XCF"
 xcodebuild -create-xcframework \
     -library "$WORK_DIR/ios-arm64/libaliendb_mobile.a" -headers "$HEADERS_DIR" \
     -library "$WORK_DIR/ios-arm64-sim/libaliendb_mobile.a" -headers "$HEADERS_DIR" \
+    -library "$WORK_DIR/macos-arm64/libaliendb_mobile.a" -headers "$HEADERS_DIR" \
     -output "$TMP_XCF"
 
 if [ -d "$OUT_XCF" ] && [ -f "$OUT_XCF/Info.plist" ]; then
