@@ -1,6 +1,12 @@
 #!/usr/bin/env alien-run
-;;; ext/media_mobile/android/build_aar.aln -- Builds Android 15 16 KiB-aligned libalien_media_jni.so.
+;;; ext/media_mobile/android/build_aar.aln -- Builds Android 15 16 KiB-aligned libalien_media_jni.so
+;;; and stages AAR layout (jni/arm64-v8a/libalien_media_jni.so + Kotlin wrapper instructions).
 ;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
+;;; Full AAR packaging on an Android SDK host:
+;;;   1. kotlinc ext/media_mobile/android/kotlin/AlienMedia.kt -d classes.jar
+;;;   2. Stage AndroidManifest.xml + classes.jar + jni/arm64-v8a/libalien_media_jni.so
+;;;   3. jar cf alien-media.aar -C <stage> .
+;;;   4. Run instrumented CheckJNI smoke test on Android 15 emulator/device.
 
 (import sh :as sh)
 (import str :as s)
@@ -15,7 +21,7 @@
   (sh-out "for d in \"$ANDROID_NDK_HOME\" \"$ANDROID_NDK_ROOT\" \"$HOME/Android/Sdk/ndk\"/*; do p=\"$d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang\"; if [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done"))
 
 ;; Entrypoint: checks NDK availability, compiles aarch64 Alien .o + amm_core.c + amm_jni.c into 16 KiB-aligned .so.
-(def xa-cli-main () -> i64 (!exec !fs !io)
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
   (let* ((ndk-cc (find-ndk-clang))
          (args (cdr (sys-argv)))
          (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
@@ -42,5 +48,10 @@
                                          "ext/media_mobile/android/jni/amm_jni.c"
                                          a-obj "-lm" "-o" so-out) "")))
               (if (= (at r2 0) 0)
-                (progn (print (cat "Built " so-out)) 0)
+                (progn
+                  (print (cat "Built " so-out))
+                  (if (null (sh/which "kotlinc"))
+                    (print "[SKIP] build_aar: kotlinc/Android SDK not found; skipping classes.jar + .aar packaging")
+                    (print "Note: stage classes.jar + AndroidManifest.xml + jniLibs/arm64-v8a/libalien_media_jni.so into alien-media.aar"))
+                  0)
                 (progn (print "build_aar: NDK link failed") 1)))))))))

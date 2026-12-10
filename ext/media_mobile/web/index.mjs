@@ -31,6 +31,42 @@ export const AMM_FMT_JPEG = 4;
 
 export const WASM_EXCHANGE_IN_BYTES = 16 * 1024 * 1024;
 export const WASM_EXCHANGE_OUT_BYTES = 16 * 1024 * 1024;
+export const WASM_EXCHANGE_MAX_BYTES = 64 * 1024 * 1024;
+
+const U32_MAX = 0xffffffff;
+const U60_MAX = (1n << 60n) - 1n;
+
+function validateU32(val, min, max, name) {
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val) || val < min || val > max) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} out of range [${min}, ${max}]`);
+    }
+    return val;
+  }
+  if (typeof val === 'bigint') {
+    if (val < BigInt(min) || val > BigInt(max)) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} out of range [${min}, ${max}]`);
+    }
+    return Number(val);
+  }
+  throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} must be an integer`);
+}
+
+function validateU60(val, min, name) {
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val) || val < min) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} out of range [${min}, 2^60-1]`);
+    }
+    return BigInt(val);
+  }
+  if (typeof val === 'bigint') {
+    if (val < BigInt(min) || val > U60_MAX) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} out of range [${min}, 2^60-1]`);
+    }
+    return val;
+  }
+  throw new AlienMediaError(AMM_ERR_INVALID_ARG, `amm: ${name} must be an integer or bigint`);
+}
 
 export const RUNTIME_EXPORTS = Object.freeze([
   'memory',
@@ -96,17 +132,30 @@ export function defaultWasmLimits() {
  * @returns {Uint8Array}
  */
 export function encodeWireLimits(limits = {}) {
+  if (limits === null || typeof limits !== 'object') {
+    throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: limits must be an object');
+  }
   const eff = { ...defaultWasmLimits(), ...limits };
+  const maxWidth = validateU32(eff.maxWidth, 0, U32_MAX, 'maxWidth');
+  const maxHeight = validateU32(eff.maxHeight, 0, U32_MAX, 'maxHeight');
+  const maxPixels = validateU60(eff.maxPixels, 0, 'maxPixels');
+  const maxBytes = validateU60(eff.maxBytes, 0, 'maxBytes');
+  const maxFrames = validateU32(eff.maxFrames, 0, U32_MAX, 'maxFrames');
+  const maxInputBytes = validateU32(eff.maxInputBytes, 0, U32_MAX, 'maxInputBytes');
+  const maxOutputBytes = validateU32(eff.maxOutputBytes, 0, U32_MAX, 'maxOutputBytes');
+  if (typeof eff.autoOrient !== 'boolean') {
+    throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: autoOrient must be a boolean');
+  }
   const buf = new Uint8Array(56);
   const dv = new DataView(buf.buffer);
-  dv.setBigUint64(0, BigInt(eff.maxWidth), true);
-  dv.setBigUint64(8, BigInt(eff.maxHeight), true);
-  dv.setBigUint64(16, BigInt(eff.maxPixels), true);
-  dv.setBigUint64(24, BigInt(eff.maxBytes), true);
-  dv.setBigUint64(32, BigInt(eff.maxFrames), true);
-  dv.setBigUint64(40, BigInt(eff.maxInputBytes), true);
+  dv.setBigUint64(0, BigInt(maxWidth), true);
+  dv.setBigUint64(8, BigInt(maxHeight), true);
+  dv.setBigUint64(16, maxPixels, true);
+  dv.setBigUint64(24, maxBytes, true);
+  dv.setBigUint64(32, BigInt(maxFrames), true);
+  dv.setBigUint64(40, BigInt(maxInputBytes), true);
   dv.setUint32(48, eff.autoOrient ? 1 : 0, true);
-  dv.setUint32(52, Number(eff.maxOutputBytes) >>> 0, true);
+  dv.setUint32(52, maxOutputBytes, true);
   return buf;
 }
 
@@ -181,8 +230,18 @@ export class AlienMediaWasm {
       );
     }
 
-    const inCap = options.inCap ?? WASM_EXCHANGE_IN_BYTES;
-    const outCap = options.outCap ?? WASM_EXCHANGE_OUT_BYTES;
+    const inCap = validateU32(
+      options.inCap ?? WASM_EXCHANGE_IN_BYTES,
+      1,
+      WASM_EXCHANGE_MAX_BYTES,
+      'inCap',
+    );
+    const outCap = validateU32(
+      options.outCap ?? WASM_EXCHANGE_OUT_BYTES,
+      1,
+      WASM_EXCHANGE_MAX_BYTES,
+      'outCap',
+    );
     const inPtr = Number(e.alien_wasm_alloc(inCap)) >>> 0;
     const outPtr = Number(e.alien_wasm_alloc(outCap)) >>> 0;
     const limPtr = Number(e.alien_wasm_alloc(56)) >>> 0;
@@ -243,11 +302,29 @@ export class AlienMediaWasm {
   _readLastError() {
     const e = this._exports;
     if (!e) return '';
-    const elen = Number(e.amm_wasm_last_error_len());
-    if (elen <= 0) return '';
+    let elen;
+    try {
+      elen = Number(e.amm_wasm_last_error_len());
+    } catch (err) {
+      this._poison(`amm: amm_wasm_last_error_len threw: ${err?.message ?? String(err)}`);
+    }
+    if (elen < 0) {
+      this._poison(`amm: amm_wasm_last_error_len returned invalid length ${elen}`);
+    }
+    if (elen === 0) return '';
     const cap = Math.min(elen, 512);
-    const copied = Number(e.amm_wasm_last_error_copy(this._errPtr, BigInt(cap)));
-    if (copied <= 0) return '';
+    const capBig = BigInt(cap);
+    let copiedRaw;
+    try {
+      copiedRaw = e.amm_wasm_last_error_copy(this._errPtr, capBig);
+    } catch (err) {
+      this._poison(`amm: amm_wasm_last_error_copy threw: ${err?.message ?? String(err)}`);
+    }
+    if (copiedRaw === 0n || copiedRaw === 0) {
+      this._poison('amm: amm_wasm_last_error_copy returned 0 trap sentinel for non-empty error');
+    }
+    const copied = Number(copiedRaw);
+    if (copied < 0) return '';
     const view = new Uint8Array(e.memory.buffer, this._errPtr, copied);
     return textDecoder.decode(view);
   }
@@ -258,10 +335,7 @@ export class AlienMediaWasm {
     try {
       rc = fn(this._exports);
     } catch (err) {
-      if (err instanceof WebAssembly.RuntimeError) {
-        this._poison(`amm: WebAssembly.RuntimeError: ${err.message}`);
-      }
-      throw err;
+      this._poison(`amm: Wasm export threw ${err?.name ?? 'Error'}: ${err?.message ?? String(err)}`);
     }
     if (rc === 0n || rc === 0) {
       this._poison('amm: export-c returned 0 trap sentinel');
@@ -281,9 +355,10 @@ export class AlienMediaWasm {
     if (data.byteLength > this._inCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
     }
+    const inLenBig = BigInt(data.byteLength);
     new Uint8Array(this._exports.memory.buffer, this._inPtr, data.byteLength).set(data);
     const rc = Number(
-      this._callGuarded((e) => e.amm_wasm_exif_orient(this._inPtr, BigInt(data.byteLength))),
+      this._callGuarded((e) => e.amm_wasm_exif_orient(this._inPtr, inLenBig)),
     );
     if (rc < 0) {
       throw new AlienMediaError(-rc, this._readLastError());
@@ -304,6 +379,8 @@ export class AlienMediaWasm {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
     }
     const wireLim = encodeWireLimits(limits);
+    const inLenBig = BigInt(data.byteLength);
+    const outCapBig = BigInt(this._outCap);
     const mem = new Uint8Array(this._exports.memory.buffer);
     mem.set(data, this._inPtr);
     mem.set(wireLim, this._limPtr);
@@ -312,10 +389,10 @@ export class AlienMediaWasm {
       this._callGuarded((e) =>
         e.amm_wasm_decode(
           this._inPtr,
-          BigInt(data.byteLength),
+          inLenBig,
           this._limPtr,
           this._outPtr,
-          BigInt(this._outCap),
+          outCapBig,
           this._metaPtr,
         ),
       ),
@@ -363,10 +440,22 @@ export class AlienMediaWasm {
     if (!(pixels instanceof Uint8Array) || pixels.byteLength === 0) {
       throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: pixels must be non-empty Uint8Array');
     }
+    const w = validateU32(width, 1, U32_MAX, 'width');
+    const h = validateU32(height, 1, U32_MAX, 'height');
+    const pfmt = validateU32(pixelFormat, 1, U32_MAX, 'pixelFormat');
+    const dfmt = validateU32(dstFormat, 1, U32_MAX, 'dstFormat');
+    const q = validateU32(quality, 0, 100, 'quality');
     if (pixels.byteLength > this._inCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: pixels exceed exchange buffer');
     }
     const wireLim = encodeWireLimits(limits);
+    const pixLenBig = BigInt(pixels.byteLength);
+    const wBig = BigInt(w);
+    const hBig = BigInt(h);
+    const pfmtBig = BigInt(pfmt);
+    const dfmtBig = BigInt(dfmt);
+    const qBig = BigInt(q);
+    const outCapBig = BigInt(this._outCap);
     const mem = new Uint8Array(this._exports.memory.buffer);
     mem.set(pixels, this._inPtr);
     mem.set(wireLim, this._limPtr);
@@ -375,15 +464,15 @@ export class AlienMediaWasm {
       this._callGuarded((e) =>
         e.amm_wasm_encode(
           this._inPtr,
-          BigInt(pixels.byteLength),
-          BigInt(width),
-          BigInt(height),
-          BigInt(pixelFormat),
-          BigInt(dstFormat),
-          BigInt(quality),
+          pixLenBig,
+          wBig,
+          hBig,
+          pfmtBig,
+          dfmtBig,
+          qBig,
           this._limPtr,
           this._outPtr,
-          BigInt(this._outCap),
+          outCapBig,
           this._metaPtr,
         ),
       ),
@@ -417,30 +506,48 @@ export class AlienMediaWasm {
     if (!(nv21 instanceof Uint8Array) || nv21.byteLength === 0) {
       throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: nv21 must be non-empty Uint8Array');
     }
+    const sw = validateU32(srcW, 1, 4096, 'srcW');
+    const sh = validateU32(srcH, 1, 4096, 'srcH');
+    const ys = validateU32(yStride, 1, 67108864, 'yStride');
+    const uvs = validateU32(uvStride, 1, 67108864, 'uvStride');
+    const dw = validateU32(dstW, 1, 4096, 'dstW');
+    const dh = validateU32(dstH, 1, 4096, 'dstH');
+    const pid = validateU32(presetId, 0, 5, 'presetId');
+    const fseed = validateU32(frameSeed, 0, 2147483647, 'frameSeed');
     if (nv21.byteLength > this._inCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: nv21 exceeds exchange buffer');
     }
-    new Uint8Array(this._exports.memory.buffer, this._inPtr, nv21.byteLength).set(nv21);
-    const dstBytes = dstW * dstH * 4;
+    const dstBytes = dw * dh * 4;
     if (dstBytes > this._outCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: RGBA output exceeds exchange buffer');
     }
+    const nvLenBig = BigInt(nv21.byteLength);
+    const swBig = BigInt(sw);
+    const shBig = BigInt(sh);
+    const ysBig = BigInt(ys);
+    const uvsBig = BigInt(uvs);
+    const dwBig = BigInt(dw);
+    const dhBig = BigInt(dh);
+    const pidBig = BigInt(pid);
+    const fseedBig = BigInt(fseed);
+    const outCapBig = BigInt(this._outCap);
+    new Uint8Array(this._exports.memory.buffer, this._inPtr, nv21.byteLength).set(nv21);
 
     const rc = Number(
       this._callGuarded((e) =>
         e.amm_wasm_camera_grade(
           this._inPtr,
-          BigInt(nv21.byteLength),
-          BigInt(srcW),
-          BigInt(srcH),
-          BigInt(yStride),
-          BigInt(uvStride),
-          BigInt(dstW),
-          BigInt(dstH),
-          BigInt(presetId),
-          BigInt(frameSeed),
+          nvLenBig,
+          swBig,
+          shBig,
+          ysBig,
+          uvsBig,
+          dwBig,
+          dhBig,
+          pidBig,
+          fseedBig,
           this._outPtr,
-          BigInt(this._outCap),
+          outCapBig,
         ),
       ),
     );
