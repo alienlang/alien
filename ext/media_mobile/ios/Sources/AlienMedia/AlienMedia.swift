@@ -64,6 +64,9 @@ public enum AlienMedia {
     }
 
     public static func exifOrientation(_ data: Data) throws -> Int {
+        guard !data.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
+        }
         var ori: UInt8 = 1
         let rc: AmmError = data.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
@@ -78,6 +81,9 @@ public enum AlienMedia {
     }
 
     public static func decode(_ data: Data, limits: AmmLimits? = nil) throws -> AlienDecodedImage {
+        guard !data.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
+        }
         var img = AmmImage()
         amm_image_init(&img)
         defer { amm_image_free(&img) }
@@ -118,6 +124,13 @@ public enum AlienMedia {
         quality: UInt8 = 75,
         limits: AmmLimits? = nil
     ) throws -> Data {
+        guard !pixels.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: pixels must be non-empty")
+        }
+        guard let w32 = UInt32(exactly: width), w32 > 0,
+              let h32 = UInt32(exactly: height), h32 > 0 else {
+            throw AlienMediaError.invalidArg("amm: width and height must be in 1..UINT32_MAX")
+        }
         var outPtr: UnsafeMutablePointer<UInt8>? = nil
         var outLen: Int = 0
         defer {
@@ -131,7 +144,7 @@ public enum AlienMedia {
             return withUnsafePointer(to: &lim) { limPtr in
                 amm_encode(
                     base, raw.count,
-                    UInt32(width), UInt32(height),
+                    w32, h32,
                     pixelFormat.rawValue, format.rawValue,
                     quality, limPtr, &outPtr, &outLen
                 )

@@ -102,6 +102,8 @@ static pthread_cond_t  g_shutdown_cv = PTHREAD_COND_INITIALIZER;
 
 static AmmLifecycle    g_lifecycle = AMM_LC_INIT;
 static bool            g_trapped = false;
+static bool            g_teardown_failed = false;
+static char            g_teardown_err[512];
 static bool            g_rt_inited = false;
 static int             g_init_done = 0;
 static int             g_init_ok = 0;
@@ -111,6 +113,22 @@ static pthread_t       g_worker;
 static AmmRequest     *g_active_req = NULL;
 
 static _Thread_local char amm_tls_err[512];
+
+static void amm_cancel_disable(int *old_state) {
+#if !defined(__ANDROID__)
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, old_state);
+#else
+    *old_state = 0;
+#endif
+}
+
+static void amm_cancel_restore(int old_state) {
+#if !defined(__ANDROID__)
+    (void)pthread_setcancelstate(old_state, NULL);
+#else
+    (void)old_state;
+#endif
+}
 
 #ifdef AMM_TESTING
 static AmmTestHooks g_hooks;
@@ -130,6 +148,8 @@ void amm_test_reset_after_shutdown(void) {
     if (g_lifecycle == AMM_LC_SHUTDOWN && g_slot_busy == 0 && g_has_cmd == 0) {
         g_lifecycle = AMM_LC_INIT;
         g_trapped = false;
+        g_teardown_failed = false;
+        g_teardown_err[0] = '\0';
         g_rt_inited = false;
         g_init_done = 0;
         g_init_ok = 0;
@@ -182,8 +202,10 @@ static uint32_t amm_load_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
-#if AMM_PROFILE >= 1
 static bool amm_spans_overlap(const void *a, size_t alen, const void *b, size_t blen) {
+    if (a == NULL || b == NULL || alen == 0u || blen == 0u) {
+        return false;
+    }
     uintptr_t a0 = (uintptr_t)a;
     uintptr_t b0 = (uintptr_t)b;
     if (a0 == b0) {
@@ -194,7 +216,6 @@ static bool amm_spans_overlap(const void *a, size_t alen, const void *b, size_t 
     }
     return (a0 - b0) < blen;
 }
-#endif
 
 static bool amm_pack_limits(const AmmLimits *lim, uint8_t wire[56]) {
     if (lim->struct_size != (uint32_t)sizeof(AmmLimits)) {
@@ -216,6 +237,19 @@ static bool amm_pack_limits(const AmmLimits *lim, uint8_t wire[56]) {
     amm_store_u32_le(wire + 48, (uint32_t)lim->auto_orient);
     amm_store_u32_le(wire + 52, lim->max_output_bytes);
     return true;
+}
+
+/* Validates limits->struct_size BEFORE reading or copying any remaining fields of *limits. */
+static bool amm_load_and_pack_limits(const AmmLimits *limits, AmmLimits *out_eff, uint8_t wire[56]) {
+    if (limits != NULL) {
+        if (limits->struct_size != (uint32_t)sizeof(AmmLimits)) {
+            return false;
+        }
+        *out_eff = *limits;
+    } else {
+        *out_eff = amm_limits_default();
+    }
+    return amm_pack_limits(out_eff, wire);
 }
 
 void *amm_host_alloc(void *vctx, int64_t nbytes) {
@@ -396,11 +430,28 @@ static void *amm_worker_main(void *arg) {
         g_has_cmd = 0;
         if (req == NULL || req->kind == AMM_CMD_STOP) {
             bool rt_inited = g_rt_inited;
+#ifdef AMM_TESTING
+            int fail_td = g_hooks.fail_teardown;
+#endif
             pthread_mutex_unlock(&g_cmd_mu);
             /* Always detach & shut down Alien runtime when initialized (even after recoverable trap). */
             if (rt_inited) {
-                (void)amm_alien_lib_thread_detach();
-                (void)amm_alien_lib_shutdown();
+                int32_t detach_rc = amm_alien_lib_thread_detach();
+                int32_t shut_rc = amm_alien_lib_shutdown();
+#ifdef AMM_TESTING
+                if (fail_td) {
+                    shut_rc = -1;
+                }
+#endif
+                if (detach_rc != 0 || shut_rc != 0) {
+                    pthread_mutex_lock(&g_cmd_mu);
+                    g_trapped = true;
+                    g_teardown_failed = true;
+                    snprintf(g_teardown_err, sizeof(g_teardown_err),
+                             "amm: runtime teardown failed (detach=%d, shutdown=%d)",
+                             (int)detach_rc, (int)shut_rc);
+                    pthread_mutex_unlock(&g_cmd_mu);
+                }
             }
             return NULL;
         }
@@ -418,7 +469,7 @@ static void *amm_worker_main(void *arg) {
     }
 }
 
-static AmmError amm_submit(AmmRequest *req) {
+static AmmError amm_submit_impl(AmmRequest *req) {
     pthread_mutex_lock(&g_cmd_mu);
 
     for (;;) {
@@ -442,10 +493,24 @@ static AmmError amm_submit(AmmRequest *req) {
             if (g_hooks.fail_pthread_create) {
                 rc_create = -1;
             } else {
-                rc_create = pthread_create(&g_worker, NULL, amm_worker_main, NULL);
+                pthread_attr_t attr;
+                rc_create = pthread_attr_init(&attr);
+                if (rc_create == 0) {
+                    (void)pthread_attr_setstacksize(&attr, (size_t)8u * 1024u * 1024u);
+                    rc_create = pthread_create(&g_worker, &attr, amm_worker_main, NULL);
+                    (void)pthread_attr_destroy(&attr);
+                }
             }
 #else
-            rc_create = pthread_create(&g_worker, NULL, amm_worker_main, NULL);
+            {
+                pthread_attr_t attr;
+                rc_create = pthread_attr_init(&attr);
+                if (rc_create == 0) {
+                    (void)pthread_attr_setstacksize(&attr, (size_t)8u * 1024u * 1024u);
+                    rc_create = pthread_create(&g_worker, &attr, amm_worker_main, NULL);
+                    (void)pthread_attr_destroy(&attr);
+                }
+            }
 #endif
             if (rc_create != 0) {
                 g_trapped = true;
@@ -522,6 +587,14 @@ static AmmError amm_submit(AmmRequest *req) {
     return rc;
 }
 
+static AmmError amm_submit(AmmRequest *req) {
+    int old_cancel = 0;
+    amm_cancel_disable(&old_cancel);
+    AmmError rc = amm_submit_impl(req);
+    amm_cancel_restore(old_cancel);
+    return rc;
+}
+
 uint32_t amm_abi_version(void) {
     return AMM_ABI_VERSION_CURRENT;
 }
@@ -578,9 +651,9 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
     }
     amm_image_init(out);
 
-    AmmLimits eff = (limits != NULL) ? *limits : amm_limits_default();
+    AmmLimits eff;
     uint8_t lwire[56];
-    if (!amm_pack_limits(&eff, lwire)) {
+    if (!amm_load_and_pack_limits(limits, &eff, lwire)) {
         amm_set_tls_err("amm: invalid AmmLimits");
         return AMM_ERR_INVALID_ARG;
     }
@@ -627,12 +700,34 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
 AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,
                     AmmPixelFormat pix_fmt, AmmContainerFormat dst_fmt, uint8_t quality,
                     const AmmLimits *limits, uint8_t **out_buf, size_t *out_len) {
+    size_t lim_span = 0u;
+    if (limits != NULL) {
+        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
+                       ? sizeof(AmmLimits)
+                       : sizeof(uint32_t);
+    }
+    bool buf_overlaps = (out_buf != NULL) &&
+        ((out_len != NULL && amm_spans_overlap(out_buf, sizeof(*out_buf), out_len, sizeof(*out_len))) ||
+         (pixels != NULL && pixels_len > 0u && amm_spans_overlap(pixels, pixels_len, out_buf, sizeof(*out_buf))) ||
+         (limits != NULL && amm_spans_overlap(limits, lim_span, out_buf, sizeof(*out_buf))));
+    bool len_overlaps = (out_len != NULL) &&
+        ((out_buf != NULL && amm_spans_overlap(out_buf, sizeof(*out_buf), out_len, sizeof(*out_len))) ||
+         (pixels != NULL && pixels_len > 0u && amm_spans_overlap(pixels, pixels_len, out_len, sizeof(*out_len))) ||
+         (limits != NULL && amm_spans_overlap(limits, lim_span, out_len, sizeof(*out_len))));
+    if (buf_overlaps || len_overlaps) {
+        amm_set_tls_err("amm: overlapping encode arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
     if (out_buf == NULL || out_len == NULL) {
         amm_set_tls_err("amm: out_buf and out_len must be non-NULL");
         return AMM_ERR_INVALID_ARG;
     }
-    *out_buf = NULL;
-    *out_len = 0u;
 
 #if AMM_PROFILE < 1
     (void)pixels;
@@ -646,9 +741,9 @@ AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32
     amm_set_tls_err("amm: encode disabled in AMM_PROFILE=0 (decode-only)");
     return AMM_ERR_PROFILE_DISABLED;
 #else
-    AmmLimits eff = (limits != NULL) ? *limits : amm_limits_default();
+    AmmLimits eff;
     uint8_t lwire[56];
-    if (!amm_pack_limits(&eff, lwire)) {
+    if (!amm_load_and_pack_limits(limits, &eff, lwire)) {
         amm_set_tls_err("amm: invalid AmmLimits");
         return AMM_ERR_INVALID_ARG;
     }
@@ -689,11 +784,6 @@ AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32
         px_prod > eff.max_pixels || need_bytes > eff.max_bytes) {
         amm_set_tls_err("amm: image exceeds encode limits");
         return AMM_ERR_LIMIT_EXCEEDED;
-    }
-    if (amm_spans_overlap(pixels, pixels_len, out_buf, sizeof(*out_buf)) ||
-        amm_spans_overlap(pixels, pixels_len, out_len, sizeof(*out_len))) {
-        amm_set_tls_err("amm: overlapping encode arguments");
-        return AMM_ERR_INVALID_ARG;
     }
 
     AmmRequest req;
@@ -755,8 +845,7 @@ AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t sr
     uint64_t y_bytes = (uint64_t)src_h * (uint64_t)y_stride;
     uint64_t uv_bytes = (uv_h - 1u) * (uint64_t)uv_stride + uv_row;
     uint64_t need_nv21 = y_bytes + uv_bytes;
-    if (need_nv21 > AMM_MAX_SPAN_BYTES || (uint64_t)nv21_len < need_nv21 ||
-        (uint64_t)nv21_len > AMM_MAX_SPAN_BYTES) {
+    if (need_nv21 > AMM_MAX_SPAN_BYTES || (uint64_t)nv21_len != need_nv21) {
         amm_set_tls_err("amm: NV21 buffer length invalid");
         return AMM_ERR_INVALID_ARG;
     }
@@ -765,7 +854,7 @@ AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t sr
         amm_set_tls_err("amm: out_rgba capacity too small");
         return AMM_ERR_LIMIT_EXCEEDED;
     }
-    if (amm_spans_overlap(nv21, nv21_len, out_rgba, out_cap)) {
+    if (amm_spans_overlap(nv21, nv21_len, out_rgba, (size_t)dst_bytes)) {
         amm_set_tls_err("amm: nv21 and out_rgba must not overlap");
         return AMM_ERR_INVALID_ARG;
     }
@@ -784,7 +873,7 @@ AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t sr
     req.preset_id = preset_id;
     req.frame_seed = frame_seed;
     req.out_rgba = out_rgba;
-    req.out_cap = out_cap;
+    req.out_cap = (size_t)dst_bytes;
     return amm_submit(&req);
 #endif
 }
@@ -793,7 +882,20 @@ const char *amm_last_error(void) {
     return amm_tls_err;
 }
 
-AmmError amm_shutdown(void) {
+static AmmError amm_shutdown_finish(bool trapped, bool teardown_failed, const char *teardown_err) {
+    if (teardown_failed) {
+        amm_set_tls_err(teardown_err);
+        return AMM_ERR_TRAPPED;
+    }
+    if (trapped) {
+        amm_set_tls_err("amm: runtime is trapped");
+        return AMM_ERR_TRAPPED;
+    }
+    amm_set_tls_err("");
+    return AMM_OK;
+}
+
+static AmmError amm_shutdown_impl(void) {
     pthread_mutex_lock(&g_cmd_mu);
 
     while (g_lifecycle == AMM_LC_STARTING) {
@@ -804,21 +906,30 @@ AmmError amm_shutdown(void) {
         pthread_cond_broadcast(&g_idle_cv);
         pthread_cond_broadcast(&g_shutdown_cv);
         bool trapped = g_trapped;
+        bool td_fail = g_teardown_failed;
+        char td_err[512];
+        memcpy(td_err, g_teardown_err, sizeof(td_err));
         pthread_mutex_unlock(&g_cmd_mu);
-        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+        return amm_shutdown_finish(trapped, td_fail, td_err);
     }
     if (g_lifecycle == AMM_LC_SHUTDOWN) {
         bool trapped = g_trapped;
+        bool td_fail = g_teardown_failed;
+        char td_err[512];
+        memcpy(td_err, g_teardown_err, sizeof(td_err));
         pthread_mutex_unlock(&g_cmd_mu);
-        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+        return amm_shutdown_finish(trapped, td_fail, td_err);
     }
     if (g_lifecycle == AMM_LC_DRAINING) {
         while (g_lifecycle != AMM_LC_SHUTDOWN) {
             pthread_cond_wait(&g_shutdown_cv, &g_cmd_mu);
         }
         bool trapped = g_trapped;
+        bool td_fail = g_teardown_failed;
+        char td_err[512];
+        memcpy(td_err, g_teardown_err, sizeof(td_err));
         pthread_mutex_unlock(&g_cmd_mu);
-        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+        return amm_shutdown_finish(trapped, td_fail, td_err);
     }
 
     /* AMM_LC_RUNNING: single join owner drains any in-flight request, stops worker, and joins. */
@@ -844,8 +955,19 @@ AmmError amm_shutdown(void) {
     pthread_cond_broadcast(&g_shutdown_cv);
     pthread_cond_broadcast(&g_idle_cv);
     bool trapped = g_trapped;
+    bool td_fail = g_teardown_failed;
+    char td_err[512];
+    memcpy(td_err, g_teardown_err, sizeof(td_err));
     pthread_mutex_unlock(&g_cmd_mu);
-    return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+    return amm_shutdown_finish(trapped, td_fail, td_err);
+}
+
+AmmError amm_shutdown(void) {
+    int old_cancel = 0;
+    amm_cancel_disable(&old_cancel);
+    AmmError rc = amm_shutdown_impl();
+    amm_cancel_restore(old_cancel);
+    return rc;
 }
 
 void amm_image_free(AmmImage *img) {
