@@ -1155,9 +1155,13 @@ pub fn xa_be_wasm_vty(name: Val, valtbl: Val) -> Val {
     }
 }
 
-/// Test whether a value name is GC-traced (AIR type val).
+/// Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
 pub fn xa_be_wasm_val_p(name: Val, valtbl: Val) -> Val {
-    (xa_be_wasm_vty(name, valtbl) == "val")
+    let e = (if valtbl.is_none() { None } else { valtbl.get(name) });
+    (
+        ((if e.is_none() { "val" } else { xa_be_wasm_tyname(nth(1, e)) }) == "val") &&
+        (!(pairp(e) && al_truthy(&(xa_air_v_has_fact_p(nth(2, e), "fix")))))
+    )
 }
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1572,12 +1576,17 @@ pub fn xa_be_wasm_across_all(blks: Val, infos: Val, livein: Val, i: Val, n: Val,
     }
 }
 
-/// Count how many safepoints each val name crosses across the `across` map.
-pub fn xa_be_wasm_across_counts(keys: Val, across: Val, m: Val) -> Val {
+/// Count how many non-cold safepoints each val name crosses across the `across` map.
+pub fn xa_be_wasm_across_counts(keys: Val, across: Val, blks: Val, m: Val) -> Val {
     if keys.is_none() {
         m
     } else {
-        xa_be_wasm_across_counts(tail(keys), across, xa_be_wasm_kconst_count(across.get(head(keys)), m))
+        let b = (if blks.is_none() { None } else { xa_air_v_blk_at(blks, al_div(head(keys), 100000)) });
+        xa_be_wasm_across_counts(tail(keys), across, blks, if ((!b.is_none()) && al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold")))) {
+            m
+        } else {
+            xa_be_wasm_kconst_count(across.get(head(keys)), m)
+        })
     }
 }
 
@@ -1632,12 +1641,12 @@ pub fn xa_be_wasm_slot_res_loop(names: Val, slots: Val, mult: Val, acnt: Val, us
 }
 
 /// Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-pub fn xa_be_wasm_slot_res_map(slots: Val, across: Val, uses: Val) -> Val {
+pub fn xa_be_wasm_slot_res_map(slots: Val, across: Val, uses: Val, blks: Val) -> Val {
     let ks = map_keys(slots);
     if ks.is_none() {
         HashMap::new()
     } else {
-        xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, HashMap::new()), xa_be_wasm_across_counts(map_keys(across), across, HashMap::new()), uses, HashMap::new())
+        xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, HashMap::new()), xa_be_wasm_across_counts(map_keys(across), across, blks, HashMap::new()), uses, HashMap::new())
     }
 }
 
@@ -1759,10 +1768,12 @@ pub fn xa_be_wasm_kconst_insts(insts: Val, i: Val, n: Val, lvt: Val, dm: Val, us
     } else {
         let ins = xa_air_v_inst_at(insts, i);
         let ds = xa_air_inst_dsts(ins);
-        let hc = ((xa_air_inst_op(ins).to_string() == "h.const") && (pairp(ds) && tail(ds).is_none()));
+        let onm = xa_air_inst_op(ins).to_string();
+        let hc = ((onm == "h.const") && (pairp(ds) && tail(ds).is_none()));
+        let fw = ((onm == "l.fix.word") && (pairp(ds) && tail(ds).is_none()));
         let op = (if al_truthy(&(hc)) { head(xa_air_inst_args(ins)) } else { None });
         let w = (if al_truthy(&(hc)) { xa_be_wasm_kconst_word(op) } else { None });
-        let nm = (if al_truthy(&(hc)) { xa_air_v_dst_name(head(ds)) } else { None });
+        let nm = (if (al_truthy(&(hc)) || al_truthy(&(fw))) { xa_air_v_dst_name(head(ds)) } else { None });
         let k = if nm.is_none() {
             0
         } else {
@@ -1780,7 +1791,8 @@ pub fn xa_be_wasm_kconst_insts(insts: Val, i: Val, n: Val, lvt: Val, dm: Val, us
         } else {
             head(m)
         };
-        let np = if (al_truthy(&(hc)) && ((!w.is_none()) || al_truthy(&(xa_be_wasm_static_const_p(op, dm))))) {
+        let np = if (al_truthy(&(fw)) ||
+                (al_truthy(&(hc)) && ((!w.is_none()) || al_truthy(&(xa_be_wasm_static_const_p(op, dm)))))) {
             map_put(tail(m), nm, true)
         } else {
             tail(m)
@@ -4561,7 +4573,7 @@ pub fn xa_be_wasm_opt_fixture_bytes() -> Val {
                     sym("funcs"),
                     vec![
                         xa_be_wasm_opt_fixture_fn(nth(0, fs), 0, 0, None),
-                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, vec![0, 2]),
+                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, None),
                         xa_be_wasm_opt_fixture_fn(nth(2, fs), 2, 1, None)
                     ]
                 ),

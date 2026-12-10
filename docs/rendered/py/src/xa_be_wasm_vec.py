@@ -2229,7 +2229,7 @@ def xa_be_wasm_push_unary(ins, op, fx, mc, acc):
                 lambda svt:
                     (
                         lambda dvt:
-                            (
+                            ([xa_obj_wasm_f64_const_bits(xa_air_v_op_arg1(src), acc), mc, 124] if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) and al_num_eq(dvt, 124)) else ([xa_obj_wasm_f32_const_bits(xa_air_v_op_arg1(src), acc), mc, 125] if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) and al_num_eq(dvt, 125)) else (
                                 lambda r:
                                     (
                                         lambda a1:
@@ -2242,7 +2242,7 @@ def xa_be_wasm_push_unary(ins, op, fx, mc, acc):
                                                     else a1
                                                 ))
                                     )((cons(172, cons(188, head(r))) if (al_num_eq(svt, 125) and al_num_eq(dvt, 126)) else (cons(190, cons(167, head(r))) if (al_num_eq(svt, 126) and al_num_eq(dvt, 125)) else xa_be_wasm_conv(svt, dvt, head(r)))))
-                            )(xa_be_wasm_op(src, svt, None, fx, mc, acc))
+                            )(xa_be_wasm_op(src, svt, None, fx, mc, acc))))
                     )(xa_be_wasm_vt(dt))
             )(xa_be_wasm_vt(sty))
         ),
