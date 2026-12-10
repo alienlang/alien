@@ -68,6 +68,8 @@
 #define VTPM_RC_VALUE 0x00000084u
 #define VTPM_RC_SIZE 0x00000095u
 #define VTPM_RC_MEMORY 0x00000902u
+#define VTPM_RC_PCR_CHANGED 0x00000127u
+#define VTPM_RC_REFERENCE_H0 0x00000910u
 
 /* All 26 CAPSTONE-VTPM-V1 Command Codes */
 #define VTPM_CC_EVICT_CONTROL 0x00000120u
@@ -310,6 +312,10 @@ typedef struct {
     uint32_t policy_cc;
     int policy_cc_set;
     int policy_auth_value;
+    int pcr_checked;
+    uint32_t pcr_update_ctr_snap;
+    uint8_t pcr_sel_mask[3];
+    uint8_t pcr_dig_snap[32];
 } vtpm_session_t;
 
 typedef struct {
@@ -342,10 +348,12 @@ typedef struct {
     /* Confirmed durable state vs working state */
     vtpm_nv_state_t durable_nv;
     uint64_t durable_seq;
+    uint64_t live_rng_ctr;
     int dirsync_indeterminate;
 
     /* Volatile TPM state */
     int started;
+    uint32_t pcr_update_ctr;
     uint8_t pcrs[24][32];
     vtpm_obj_t trans_objs[VTPM_MAX_TRANS_OBJ];
     vtpm_session_t sessions[VTPM_MAX_SESSIONS];
@@ -369,33 +377,32 @@ typedef struct {
 
 static vtpm_dev_t g_vtpm;
 
-/* ---- RNG helper (host getrandom or deterministic --tpm-seed) ---- */
-static void vtpm_get_random_bytes(vtpm_dev_t *t, vtpm_nv_state_t *nv, uint8_t *out, size_t n) {
+/* ---- RNG helper (host getrandom or deterministic --tpm-seed; fails closed on error) ---- */
+static int vtpm_get_random_bytes(vtpm_dev_t *t, vtpm_nv_state_t *nv, uint8_t *out, size_t n) {
+    (void)nv;
     if (t->has_seed) {
         size_t off = 0;
         while (off < n) {
+            uint64_t ctr = __atomic_fetch_add(&t->live_rng_ctr, 1u, __ATOMIC_RELAXED);
             uint8_t in[40], dig[32];
             memcpy(in, t->seed, 32);
-            vtpm_wr64(in + 32, nv->rng_ctr++);
+            vtpm_wr64(in + 32, ctr);
             vtpm_sha256(in, sizeof in, dig);
             size_t take = n - off;
             if (take > 32u) take = 32u;
             memcpy(out + off, dig, take);
             off += take;
         }
-        return;
+        return 0;
     }
     size_t off = 0;
     while (off < n) {
         ssize_t r = getrandom(out + off, n - off, 0);
         if (r > 0) off += (size_t)r;
         else if (r < 0 && errno == EINTR) continue;
-        else {
-            /* Fallback should never happen on Linux */
-            memset(out + off, 0xA5, n - off);
-            break;
-        }
+        else return -1;
     }
+    return 0;
 }
 
 /* ---- Name & Public Area Helpers ---- */
@@ -542,8 +549,9 @@ static uint32_t vtpm_build_rsp(vtpm_dev_t *t, vtpm_nv_state_t *nv, uint8_t *rsp,
         pos += plen;
     }
     if (sess != NULL) {
-        /* Refresh nonceTPM */
-        vtpm_get_random_bytes(t, nv, sess->nonce_tpm, 32);
+        /* Refresh nonceTPM (fail closed if host CSPRNG fails). */
+        if (vtpm_get_random_bytes(t, nv, sess->nonce_tpm, 32) != 0)
+            return vtpm_build_err(rsp, VTPM_RC_FAILURE);
         vtpm_wr16(rsp + pos, 32u); pos += 2;
         memcpy(rsp + pos, sess->nonce_tpm, 32); pos += 32;
         rsp[pos++] = sess_attrs;
@@ -577,6 +585,21 @@ static uint32_t vtpm_build_rsp(vtpm_dev_t *t, vtpm_nv_state_t *nv, uint8_t *rsp,
     vtpm_wr32(rsp + 2, (uint32_t)pos);
     vtpm_wr32(rsp + 6, VTPM_RC_SUCCESS);
     return (uint32_t)pos;
+}
+
+/* Verify PolicyPCR freshness (pcrUpdateCounter + current PCR digest match). */
+static int vtpm_check_policy_pcr(const vtpm_dev_t *t, const vtpm_session_t *sess) {
+    if (!sess->pcr_checked) return 1;
+    if (sess->pcr_update_ctr_snap != t->pcr_update_ctr) return 0;
+    vtpm_sha256_ctx psc;
+    vtpm_sha256_init(&psc);
+    for (int idx = 0; idx < 24; idx++) {
+        if (sess->pcr_sel_mask[idx / 8] & (1u << (idx % 8)))
+            vtpm_sha256_update(&psc, t->pcrs[idx], 32);
+    }
+    uint8_t cur_pcr_dig[32];
+    vtpm_sha256_final(&psc, cur_pcr_dig);
+    return vtpm_ct_eq(cur_pcr_dig, sess->pcr_dig_snap, 32);
 }
 
 /* ---- Command Execution Engine (All 26 Commands) ---- */
@@ -711,6 +734,15 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     /* Require Startup before non-Startup commands */
     if (cc != VTPM_CC_STARTUP && !t->started) return vtpm_build_err(rsp, VTPM_RC_INITIALIZE);
 
+    /* Reject NV / persistent commands cleanly when terminal TPM_DIRSYNC_INDETERMINATE is latched
+     * so stale durable_nv is NEVER served as settlement evidence (V2.1 §2.2 R4-02 / R8-01). */
+    if (t->dirsync_indeterminate &&
+        (cc == VTPM_CC_NV_READ || cc == VTPM_CC_NV_WRITE || cc == VTPM_CC_NV_INCREMENT ||
+         cc == VTPM_CC_NV_WRITELOCK || cc == VTPM_CC_NV_DEFINE_SPACE || cc == VTPM_CC_NV_UNDEFINE_SPACE ||
+         cc == VTPM_CC_NV_READPUBLIC || cc == VTPM_CC_EVICT_CONTROL)) {
+        return vtpm_build_err(rsp, VTPM_RC_FAILURE);
+    }
+
     /* ---- Dispatch all 26 commands ---- */
     switch (cc) {
     case VTPM_CC_STARTUP: {
@@ -721,6 +753,7 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
             memset(t->pcrs, 0, sizeof t->pcrs);
             memset(t->trans_objs, 0, sizeof t->trans_objs);
             memset(t->sessions, 0, sizeof t->sessions);
+            t->pcr_update_ctr = 1u;
         }
         t->started = 1;
         return vtpm_build_rsp(t, nv, rsp, cc, has_sess, sess, sess_attrs, NULL, 0, NULL, 0);
@@ -764,7 +797,8 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         if (req > 64u) req = 64u;
         uint8_t out[66];
         vtpm_wr16(out, req);
-        if (req > 0) vtpm_get_random_bytes(t, nv, out + 2, req);
+        if (req > 0 && vtpm_get_random_bytes(t, nv, out + 2, req) != 0)
+            return vtpm_build_err(rsp, VTPM_RC_FAILURE);
         return vtpm_build_rsp(t, nv, rsp, cc, has_sess, sess, sess_attrs, NULL, 0, out, (size_t)req + 2u);
     }
 
@@ -788,7 +822,10 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         s->session_type = stype;
         s->handle = (stype == VTPM_SE_HMAC ? 0x02000000u : 0x03000000u) + (uint32_t)slot;
         if (nc_len > 0) memcpy(s->nonce_caller, nc, nc_len);
-        vtpm_get_random_bytes(t, nv, s->nonce_tpm, 32);
+        if (vtpm_get_random_bytes(t, nv, s->nonce_tpm, 32) != 0) {
+            s->used = 0;
+            return vtpm_build_err(rsp, VTPM_RC_FAILURE);
+        }
         uint8_t hb[4], pb[34];
         vtpm_wr32(hb, s->handle);
         vtpm_wr16(pb, 32u);
@@ -833,6 +870,11 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         vtpm_sha256_final(&sc, cur_dig);
         if (dlen > 0 && (dlen != 32u || !vtpm_ct_eq(cur_dig, exp_dig, 32)))
             return vtpm_build_err(rsp, VTPM_RC_VALUE);
+        /* Snapshot PCR update counter & selection for enforcement at TPM2_Unseal. */
+        ps->pcr_checked = 1;
+        ps->pcr_update_ctr_snap = t->pcr_update_ctr;
+        memcpy(ps->pcr_sel_mask, sel_ptr + 7, 3);
+        memcpy(ps->pcr_dig_snap, cur_dig, 32);
         /* policyDigest = SHA256(oldDigest || u32_be(TPM_CC_PolicyPCR) || pcrs_sel || cur_dig) */
         uint8_t cc_be[4];
         vtpm_wr32(cc_be, VTPM_CC_POLICY_PCR);
@@ -1089,6 +1131,8 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
             if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_UNSEAL)
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (!vtpm_check_policy_pcr(t, sess))
+                return vtpm_build_err(rsp, VTPM_RC_PCR_CHANGED);
             if (o->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, o->auth_policy, 32))
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
         }
@@ -1127,6 +1171,8 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     }
 
     case VTPM_CC_NV_DEFINE_SPACE: {
+        if (h[0] != VTPM_RH_OWNER) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
         size_t p = 0;
         if (p + 2u > plen) return vtpm_build_err(rsp, VTPM_RC_SIZE);
         uint16_t auth_len = vtpm_be16(params + p); p += 2u;
@@ -1187,6 +1233,23 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     case VTPM_CC_NV_READ: {
         vtpm_nv_t *n = vtpm_find_nv(nv, h[1]);
         if (!n) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        if ((n->attrs & VTPMA_NV_OWNERREAD) && h[0] == VTPM_RH_OWNER) {
+            /* Authorized via owner hierarchy session. */
+        } else if ((n->attrs & VTPMA_NV_AUTHREAD) && h[0] == n->handle) {
+            /* Authorized via index auth session. */
+        } else if (n->attrs & VTPMA_NV_POLICYREAD) {
+            if (!sess || sess->session_type != VTPM_SE_POLICY)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+            if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_NV_READ)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (!vtpm_check_policy_pcr(t, sess))
+                return vtpm_build_err(rsp, VTPM_RC_PCR_CHANGED);
+            if (n->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, n->auth_policy, 32))
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+        } else {
+            return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        }
         if (!(n->attrs & VTPMA_NV_WRITTEN)) return vtpm_build_err(rsp, VTPM_RC_NV_UNINITIALIZED);
         if (plen < 4u) return vtpm_build_err(rsp, VTPM_RC_COMMAND_SIZE);
         uint16_t sz_r = vtpm_be16(params);
@@ -1208,16 +1271,22 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         if (n->attrs & VTPMA_NV_WRITELOCKED) return vtpm_build_err(rsp, VTPM_RC_NV_LOCKED);
         if ((n->attrs & VTPMA_NV_NT_MASK) == VTPMA_NV_NT_COUNTER)
             return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
-        /* H4: Enforce session/auth handle and POLICYWRITE policy digest when required. */
+        /* H4: Enforce session/auth handle and OWNERWRITE/AUTHWRITE/POLICYWRITE attributes. */
         if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
-        if (n->attrs & VTPMA_NV_POLICYWRITE) {
+        if ((n->attrs & VTPMA_NV_OWNERWRITE) && h[0] == VTPM_RH_OWNER) {
+            /* Authorized via owner hierarchy session. */
+        } else if ((n->attrs & VTPMA_NV_AUTHWRITE) && h[0] == n->handle) {
+            /* Authorized via index auth session. */
+        } else if (n->attrs & VTPMA_NV_POLICYWRITE) {
             if (!sess || sess->session_type != VTPM_SE_POLICY)
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
             if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_NV_WRITE)
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (!vtpm_check_policy_pcr(t, sess))
+                return vtpm_build_err(rsp, VTPM_RC_PCR_CHANGED);
             if (n->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, n->auth_policy, 32))
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
-        } else if (h[0] != VTPM_RH_OWNER && h[0] != n->handle) {
+        } else {
             return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
         }
         if (plen < 4u) return vtpm_build_err(rsp, VTPM_RC_COMMAND_SIZE);
@@ -1237,13 +1306,22 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         if ((n->attrs & VTPMA_NV_NT_MASK) != VTPMA_NV_NT_COUNTER)
             return vtpm_build_err(rsp, VTPM_RC_VALUE);
         if (n->attrs & VTPMA_NV_WRITELOCKED) return vtpm_build_err(rsp, VTPM_RC_NV_LOCKED);
-        if (n->attrs & VTPMA_NV_POLICYWRITE) {
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        if ((n->attrs & VTPMA_NV_OWNERWRITE) && h[0] == VTPM_RH_OWNER) {
+            /* Authorized via owner hierarchy session. */
+        } else if ((n->attrs & VTPMA_NV_AUTHWRITE) && h[0] == n->handle) {
+            /* Authorized via index auth session. */
+        } else if (n->attrs & VTPMA_NV_POLICYWRITE) {
             if (!sess || sess->session_type != VTPM_SE_POLICY)
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
             if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_NV_INCREMENT)
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (!vtpm_check_policy_pcr(t, sess))
+                return vtpm_build_err(rsp, VTPM_RC_PCR_CHANGED);
             if (n->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, n->auth_policy, 32))
                 return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+        } else {
+            return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
         }
         if (!(n->attrs & VTPMA_NV_WRITTEN)) {
             nv->nv_counter_base++;
@@ -1260,6 +1338,24 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     case VTPM_CC_NV_WRITELOCK: {
         vtpm_nv_t *n = vtpm_find_nv(nv, h[1]);
         if (!n) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
+        if (!has_sess || !(n->attrs & VTPMA_NV_WRITEDEFINE))
+            return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        if ((n->attrs & VTPMA_NV_OWNERWRITE) && h[0] == VTPM_RH_OWNER) {
+            /* Authorized via owner hierarchy session. */
+        } else if ((n->attrs & VTPMA_NV_AUTHWRITE) && h[0] == n->handle) {
+            /* Authorized via index auth session. */
+        } else if (n->attrs & VTPMA_NV_POLICYWRITE) {
+            if (!sess || sess->session_type != VTPM_SE_POLICY)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+            if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_NV_WRITELOCK)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (!vtpm_check_policy_pcr(t, sess))
+                return vtpm_build_err(rsp, VTPM_RC_PCR_CHANGED);
+            if (n->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, n->auth_policy, 32))
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+        } else {
+            return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        }
         n->attrs |= VTPMA_NV_WRITELOCKED;
         *mutated_nv = 1;
         return vtpm_build_rsp(t, nv, rsp, cc, has_sess, sess, sess_attrs, NULL, 0, NULL, 0);
@@ -1281,6 +1377,7 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
             vtpm_sha256(cat, 64, t->pcrs[pcr_idx]);
             p += 32u;
         }
+        if (cnt > 0) t->pcr_update_ctr++;
         return vtpm_build_rsp(t, nv, rsp, cc, has_sess, sess, sess_attrs, NULL, 0, NULL, 0);
     }
 
@@ -1289,10 +1386,10 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         uint32_t sel_cnt = vtpm_be32(params);
         if (sel_cnt != 1u) return vtpm_build_err(rsp, VTPM_RC_VALUE);
         uint8_t bmsz = params[6];
-        if (bmsz < 3u || plen < 7u + bmsz) return vtpm_build_err(rsp, VTPM_RC_VALUE);
+        if (bmsz < 3u || bmsz > 4u || plen < 7u + (size_t)bmsz) return vtpm_build_err(rsp, VTPM_RC_VALUE);
         uint8_t out[1024];
         size_t op = 0;
-        vtpm_wr32(out + op, 1u); op += 4; /* pcrUpdateCounter */
+        vtpm_wr32(out + op, t->pcr_update_ctr); op += 4; /* pcrUpdateCounter */
         /* Echo TPML_PCR_SELECTION */
         memcpy(out + op, params, 7u + bmsz); op += 7u + bmsz;
         size_t cnt_pos = op;
@@ -1300,6 +1397,7 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         uint32_t ndig = 0;
         for (int idx = 0; idx < 24; idx++) {
             if (params[7 + (idx / 8)] & (1u << (idx % 8))) {
+                if (op + 34u > sizeof out) return vtpm_build_err(rsp, VTPM_RC_SIZE);
                 vtpm_wr16(out + op, 32u); op += 2;
                 memcpy(out + op, t->pcrs[idx], 32); op += 32;
                 ndig++;
@@ -1347,10 +1445,14 @@ static void *vtpm_worker_main(void *arg) {
         int persist_ok = 1;
         if (mutated_nv) {
             work_nv.durable_seq++;
+            work_nv.rng_ctr = __atomic_load_n(&t->live_rng_ctr, __ATOMIC_RELAXED);
             if (vtpm_persist_nv(t, &work_nv) != 0) {
                 persist_ok = 0;
                 rsp_len = vtpm_build_err(local_rsp, VTPM_RC_FAILURE);
             }
+        }
+        if (rsp_len > sizeof t->data_buf) {
+            rsp_len = vtpm_build_err(local_rsp, VTPM_RC_FAILURE);
         }
 
         pthread_mutex_lock(&t->lock);
@@ -1422,29 +1524,46 @@ static int vtpm_init(vtpm_dev_t *t, const char *path) {
         return -1;
     }
 
-    /* Load existing state file if present */
+    /* Load existing state file if present and validate all persisted field bounds before publishing. */
     int fd = open(t->path, O_RDONLY);
     if (fd >= 0) {
         ssize_t n = read(fd, &t->durable_nv, sizeof t->durable_nv);
         close(fd);
-        if (n != (ssize_t)sizeof(t->durable_nv) || memcmp(t->durable_nv.magic, VTPM_FILE_MAGIC, 8) != 0 ||
-            t->durable_nv.version != 1u) {
+        int valid = (n == (ssize_t)sizeof(t->durable_nv) &&
+                     memcmp(t->durable_nv.magic, VTPM_FILE_MAGIC, 8) == 0 &&
+                     t->durable_nv.version == 1u);
+        for (int i = 0; valid && i < VTPM_MAX_PERSIST_OBJ; i++) {
+            const vtpm_obj_t *po = &t->durable_nv.persist_objs[i];
+            if (po->used && (po->pub_len > VTPM_MAX_PUB_LEN || po->sens_len > VTPM_MAX_SENS_LEN ||
+                             po->policy_len > 32u))
+                valid = 0;
+        }
+        for (int i = 0; valid && i < VTPM_MAX_NV; i++) {
+            const vtpm_nv_t *pnv = &t->durable_nv.nvs[i];
+            if (pnv->used && (pnv->data_size > VTPM_MAX_NV_DATA || pnv->policy_len > 32u))
+                valid = 0;
+        }
+        if (!valid) {
+            memset(&t->durable_nv, 0, sizeof t->durable_nv);
             close(t->dir_fd);
             close(t->lock_fd);
             return -1;
         }
         t->durable_seq = t->durable_nv.durable_seq;
+        t->live_rng_ctr = t->durable_nv.rng_ctr ? t->durable_nv.rng_ctr : 1u;
     } else if (errno == ENOENT) {
         memcpy(t->durable_nv.magic, VTPM_FILE_MAGIC, 8);
         t->durable_nv.version = 1u;
         t->durable_nv.durable_seq = 0;
         t->durable_nv.nv_counter_base = 0;
         t->durable_nv.rng_ctr = 1;
+        t->live_rng_ctr = 1;
     } else {
         close(t->dir_fd);
         close(t->lock_fd);
         return -1;
     }
+    t->pcr_update_ctr = 1u;
 
     pthread_mutex_init(&t->lock, NULL);
     pthread_cond_init(&t->cond, NULL);
@@ -1541,12 +1660,14 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
                 if (val & 1u) {
                     if (!t->loc_assigned || !t->cmd_ready) {
                         t->tpm_sts = 1u;
+                        memset(t->data_buf, 0, sizeof t->data_buf);
                         vtpm_build_err(t->data_buf, VTPM_RC_LOCALITY);
                         t->ctrl_start = 0u;
                     } else {
                         uint32_t wire_len = vtpm_be32(t->data_buf + 2);
                         if (wire_len < 10u || wire_len > TPM_CRB_DATA_BUFFER_SIZE) {
                             t->tpm_sts = 1u;
+                            memset(t->data_buf, 0, sizeof t->data_buf);
                             vtpm_build_err(t->data_buf, VTPM_RC_COMMAND_SIZE);
                             t->ctrl_start = 0u;
                         } else if (t->inject_timeout) {
