@@ -1256,8 +1256,9 @@
   ;; 9. Opaque typed keys and canonical low-S ASN.1 DER signing / verification
   ;; ---------------------------------------------------------------------------
 
-  ;; Opaque P-256 signing key: 32-byte private scalar hidden behind a closure, plus canonical 65-byte SEC1 public key.
-  (struct P256SignKey (priv (fn () str)) (pub str))
+  ;; Opaque P-256 signing key: unexported 32-byte private scalar and canonical 65-byte SEC1 public key.
+  ;; Stored without a closure thunk so pure callers never trigger !dyn in effectful programs; do not log or (str ...) keys.
+  (struct P256SignKey (priv str) (pub str))
 
   ;; Opaque on-curve validated P-256 verification key stored in canonical 65-byte uncompressed SEC1 form.
   (struct P256VerifyKey (pub str))
@@ -1343,7 +1344,7 @@
   (def p256-sign-key ((priv32 str)) -> (r/Result P256SignKey str)
     (match (p256-public-key priv32)
       ((r/Err e) (r/Err e))
-      ((r/Ok pub) (r/Ok (make-p256signkey (lambda () -> str priv32) pub)))))
+      ((r/Ok pub) (r/Ok (make-p256signkey priv32 pub)))))
 
   ;; Construct an on-curve validated opaque P256VerifyKey from 65-byte uncompressed or 33-byte compressed SEC1 bytes.
   (def p256-verify-key ((pub-sec1 str)) -> (r/Result P256VerifyKey str)
@@ -1361,7 +1362,7 @@
 
   ;; Constant-time equality over opaque P256SignKey private scalars.
   (def p256-sign-key-ct-eq ((a P256SignKey) (b P256SignKey)) -> bool
-    (crypto/ct-eq (funcall (p256signkey-priv a)) (funcall (p256signkey-priv b))))
+    (crypto/ct-eq (p256signkey-priv a) (p256signkey-priv b)))
 
   ;; Constant-time equality over canonical P256VerifyKey public keys.
   (def p256-verify-key-ct-eq ((a P256VerifyKey) (b P256VerifyKey)) -> bool
@@ -1369,7 +1370,7 @@
 
   ;; Deterministically sign a 32-byte digest via RFC 6979, returning 64-byte raw canonical low-S (r32 || s32).
   (def sign-p256-digest ((sk P256SignKey) (digest32 str)) -> (r/Result str str)
-    (match (p256-sign-digest (funcall (p256signkey-priv sk)) digest32)
+    (match (p256-sign-digest (p256signkey-priv sk) digest32)
       ((r/Err e) (r/Err e))
       ((r/Ok rs) (r/Ok (cat (car rs) (low-s-be32 (cdr rs)))))))
 
@@ -1379,7 +1380,7 @@
 
   ;; Deterministically sign a 32-byte digest via RFC 6979, returning canonical low-S ASN.1 DER bytes.
   (def sign-p256-digest-der ((sk P256SignKey) (digest32 str)) -> (r/Result str str)
-    (match (p256-sign-digest (funcall (p256signkey-priv sk)) digest32)
+    (match (p256-sign-digest (p256signkey-priv sk) digest32)
       ((r/Err e) (r/Err e))
       ((r/Ok rs) (r/Ok (der-encode-rs (car rs) (low-s-be32 (cdr rs)))))))
 
