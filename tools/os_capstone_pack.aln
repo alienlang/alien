@@ -519,14 +519,18 @@
                (res/Err (cat "AOST1 sig-prepare failed: " (res/err-err prep)))
                (res/Ok (make-capanchors rel plat wire (res/ok-val prep)))))))))))
 
-;; Sign a 40-byte statement with both Ed25519 and deterministic ML-DSA-65 (ctx "AOSTS1").
-(def- sign-hybrid-entry ((a HybridAnchor) (stmt str)) -> (res/Result bc/SigEntry str)
+;; Sign a 40-byte statement with Ed25519 and deterministic ML-DSA-65 using explicit FIPS 204 context `ctx`.
+(def- sign-hybrid-entry-ctx ((a HybridAnchor) (stmt str) (ctx str)) -> (res/Result bc/SigEntry str)
   (let* ((r-ed (crypto/ed25519-sign (hybridanchor-ed-seed a) stmt))
-         (r-ml (mldsa/mldsa-sign-deterministic 65 (hybridanchor-ml-xi a) stmt (bs/bpk-sig-ctx))))
+         (r-ml (mldsa/mldsa-sign-deterministic 65 (hybridanchor-ml-xi a) stmt ctx)))
     (cond
       ((res/err-p r-ed) (res/Err (cat "ed25519 sign failed: " (res/err-err r-ed))))
       ((res/err-p r-ml) (res/Err (cat "mldsa65 sign failed: " (res/err-err r-ml))))
       (t (res/Ok (bc/make-sigentry (hybridanchor-key-id a) (res/ok-val r-ed) (res/ok-val r-ml)))))))
+
+;; Sign a 40-byte statement with both Ed25519 and deterministic ML-DSA-65 (ctx "AOSTS1").
+(def- sign-hybrid-entry ((a HybridAnchor) (stmt str)) -> (res/Result bc/SigEntry str)
+  (sign-hybrid-entry-ctx a stmt (bs/bpk-sig-ctx)))
 
 ;; Sort two SigEntry values strictly ascending by key_id.
 (def- sort-two-sigs ((a bc/SigEntry) (b bc/SigEntry)) -> (list bc/SigEntry)
@@ -772,6 +776,17 @@
            ((equal variant "bad_sig_small_order")
             (res/Ok (splice-bytes sb-norm 33 (forge-small-order-ed-sig (capanchors-rel anc) stmt))))
            ((equal variant "bad_sig_below_thr") (res/Ok (bc/bpk-sigblock-encode (list ep))))
+           ((equal variant "wrong_role_only") (res/Ok (bc/bpk-sigblock-encode (list ep))))
+           ((equal variant "bad_pq_sig") (res/Ok (flip-bit sb-norm 97)))
+           ((equal variant "bad_pq_ctx")
+            (let ((r-ctx (sign-hybrid-entry-ctx (capanchors-rel anc) stmt "AOSTS2")))
+              (if (res/err-p r-ctx)
+                (res/Err (res/err-err r-ctx))
+                (res/Ok (bc/bpk-sigblock-encode (list (res/ok-val r-ctx)))))))
+           ((equal variant "dup_key_vv") (res/Ok (bc/bpk-sigblock-encode (list er er))))
+           ((equal variant "dup_key_vi")
+            (let ((dup (bc/bpk-sigblock-encode (list er er))))
+              (res/Ok (flip-bit (flip-bit dup (fx+ 1 (fx+ 3405 32))) (fx+ 1 (fx+ 3405 96))))))
            ((equal variant "bad_frame_cnt0") (res/Ok (bc/bpk-u8 0)))
            ((equal variant "bad_frame_cnt17") (res/Ok (splice-bytes sb-norm 0 (bc/bpk-u8 17))))
            ((equal variant "bad_frame_len") (res/Ok (cat sb-norm (bc/bpk-u8 0))))
@@ -972,7 +987,8 @@
   (not (null (member v
                      '("normal" "multi_caller" "mixed_role" "neg6c_cls2" "bad_aosc_newer_bad"
                        "bad_sig_flip" "bad_sig_noncanon_s" "bad_sig_small_order"
-                       "bad_sig_below_thr" "bad_frame_cnt0" "bad_frame_cnt17"
+                       "bad_sig_below_thr" "wrong_role_only" "bad_pq_sig" "bad_pq_ctx"
+                       "dup_key_vv" "dup_key_vi" "bad_frame_cnt0" "bad_frame_cnt17"
                        "bad_frame_len" "bad_frame_unsorted" "bad_unsigned_oob" "bad_tier"
                        "bad_dev_class" "bad_trust_epoch" "bad_nonrot" "bad_overflow"
                        "bad_kernel_cid" "bad_init_cid" "bad_policy_digest" "bad_bundle_merkle"
@@ -1578,7 +1594,9 @@
       "#define CAP_TIER " (str (cap-tier)) "u\n"
       "#define CAP_THR_RELEASE " (str (cap-thr-release)) "u\n\n"
       (c-u8-array "CAP_AOST1_ED_PK" (hybridanchor-ed-pk rel))
+      (c-u8-array "CAP_AOST1_ML_PK" (hybridanchor-ml-pk rel))
       (c-u8-array "CAP_AOST1_KEY_ID" (hybridanchor-key-id rel))
+      (c-u8-array "CAP_AOST1_PLAT_KEY_ID" (hybridanchor-key-id plat))
       (c-u8-array "CAP_AOST1_WRONG_ED_PK" (hybridanchor-ed-pk plat))
       (c-u8-array "CAP_AOST1_WRONG_KEY_ID" (hybridanchor-key-id plat))
       (c-u8-array "CAP_AOST1_SHA256" (sha256 (capanchors-aost1-wire anc)))
@@ -1662,6 +1680,10 @@
        (res/Err "policy header missing TEST ANCHOR warning"))
       ((fx< (string-find hdr "#define CAP_TEST_ANCHOR 1" 0) 0)
        (res/Err "policy header missing CAP_TEST_ANCHOR"))
+      ((fx< (string-find hdr "static const uint8_t CAP_AOST1_ML_PK[1952]" 0) 0)
+       (res/Err "policy header missing CAP_AOST1_ML_PK[1952]"))
+      ((fx< (string-find hdr "static const uint8_t CAP_AOST1_PLAT_KEY_ID[32]" 0) 0)
+       (res/Err "policy header missing CAP_AOST1_PLAT_KEY_ID[32]"))
       ((fx< (string-find hdr "CAP_DIGEST_AOSI1_W2" 0) 0)
        (res/Err "policy header missing CAP_DIGEST_AOSI1_W2"))
       ((fx< (string-find hdr "CAP_DIGEST_AOSI1_NEG" 0) 0)
@@ -1736,6 +1758,40 @@
            ((res/ok-p r-vpad) (res/Err "self-test non-zero Slot A trailing byte unexpectedly passed --verify-disk"))
            (t (res/Ok t))))))))
 
+;; Verify offline that all five NEG-13 SigBlock variants build cleanly and reject with exact error codes.
+(def- test-neg13-sigblocks ((anc CapAnchors) (aosu1-wire str)) -> (res/Result bool str)
+  (let* ((r-pq (build-variant-sigblock anc aosu1-wire "bad_pq_sig"))
+         (r-ctx (build-variant-sigblock anc aosu1-wire "bad_pq_ctx"))
+         (r-dvv (build-variant-sigblock anc aosu1-wire "dup_key_vv"))
+         (r-dvi (build-variant-sigblock anc aosu1-wire "dup_key_vi"))
+         (r-wr (build-variant-sigblock anc aosu1-wire "wrong_role_only")))
+    (cond
+      ((res/err-p r-pq) (res/Err (cat "self-test bad_pq_sig build failed: " (res/err-err r-pq))))
+      ((res/err-p r-ctx) (res/Err (cat "self-test bad_pq_ctx build failed: " (res/err-err r-ctx))))
+      ((res/err-p r-dvv) (res/Err (cat "self-test dup_key_vv build failed: " (res/err-err r-dvv))))
+      ((res/err-p r-dvi) (res/Err (cat "self-test dup_key_vi build failed: " (res/err-err r-dvi))))
+      ((res/err-p r-wr) (res/Err (cat "self-test wrong_role_only build failed: " (res/err-err r-wr))))
+      (t
+       (let* ((ks (capanchors-sig-keys anc))
+              (k-rel (bs/BPK-KIND-RELEASE))
+              (c-pq (bs/bpk-sig-count-doc ks k-rel aosu1-wire (res/ok-val r-pq)))
+              (c-ctx (bs/bpk-sig-count-doc ks k-rel aosu1-wire (res/ok-val r-ctx)))
+              (c-dvv (bs/bpk-sig-count-doc ks k-rel aosu1-wire (res/ok-val r-dvv)))
+              (c-dvi (bs/bpk-sig-count-doc ks k-rel aosu1-wire (res/ok-val r-dvi)))
+              (c-wr (bs/bpk-sig-count-doc ks k-rel aosu1-wire (res/ok-val r-wr))))
+         (cond
+           ((or (res/ok-p c-pq) (not (equal (sys/os-err-code (res/err-err c-pq)) "ERR_SIG")))
+            (res/Err "self-test bad_pq_sig did not reject with ERR_SIG"))
+           ((or (res/ok-p c-ctx) (not (equal (sys/os-err-code (res/err-err c-ctx)) "ERR_SIG")))
+            (res/Err "self-test bad_pq_ctx did not reject with ERR_SIG"))
+           ((or (res/ok-p c-dvv) (not (equal (sys/os-err-code (res/err-err c-dvv)) "ERR_CORRUPT")))
+            (res/Err "self-test dup_key_vv did not reject with ERR_CORRUPT"))
+           ((or (res/ok-p c-dvi) (not (equal (sys/os-err-code (res/err-err c-dvi)) "ERR_CORRUPT")))
+            (res/Err "self-test dup_key_vi did not reject with ERR_CORRUPT"))
+           ((or (res/err-p c-wr) (not (fx= (res/ok-val c-wr) 0)))
+            (res/Err "self-test wrong_role_only did not return 0 release sigs"))
+           (t (res/Ok t))))))))
+
 ;; Run all packer self-tests (policies, AOSH1 pos+neg, SIG-HYBRID-1 + NEG-1(e), Wave 1-3 + AArch64 round-trips, Region-3 FS).
 (def- run-self-test () -> (res/Result bool str)
   (let ((r-err (verify-error-table)))
@@ -1766,6 +1822,7 @@
                        (let* ((sf (res/ok-val r-sf))
                               (r-u1 (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire sf) t))
                               (r-hyb (test-hybrid-sig-offline anc (bc/slotframe-aosu1-wire sf)))
+                              (r-neg13 (test-neg13-sigblocks anc (bc/slotframe-aosu1-wire sf)))
                               (r-hdr (render-policy-header d anc))
                               (r-vhdr (verify-policy-header r-hdr))
                               (r-bad-aosc (pack-capstone-disk d anc elf elf elf elf elf "" "" "" "" 2 "bad_aosc_newer_bad"))
@@ -1779,6 +1836,7 @@
                          (cond
                            ((res/err-p r-u1) (res/Err (cat "self-test AOSU1 decode failed: " (res/err-err r-u1))))
                            ((res/err-p r-hyb) (res/Err (res/err-err r-hyb)))
+                           ((res/err-p r-neg13) (res/Err (res/err-err r-neg13)))
                            ((res/err-p r-vhdr) (res/Err (res/err-err r-vhdr)))
                            ((res/err-p r-bad-aosc) (res/Err (cat "self-test bad_aosc_newer_bad failed: " (res/err-err r-bad-aosc))))
                            ((res/err-p r-bad-s) (res/Err (cat "self-test bad_sig_noncanon_s failed: " (res/err-err r-bad-s))))

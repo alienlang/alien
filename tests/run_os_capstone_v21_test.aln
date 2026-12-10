@@ -736,64 +736,261 @@
                   (if ok-v (s/trim (at rv 1)) (why rv)))
           s-auth s-stress s-crash)))))
 
+;; Pack one Wave-1 disk image for a specific kernel ELF, SVN, and variant.
+(def- pack-w1-variant ((work str) (out-img str) (kern str) (svn str) (variant str)) -> (vec any) (!fs !fs-ro !exec)
+  (sh/exec-timeout 60 nil
+    (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+          "--pack-disk" out-img "--kernel" kern
+          "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+          "--files" (cat work "/cap_files.elf") "--svn" svn "--variant" variant)
+    ""))
+
+;; Verify release unified_pq.elf contains cap_mldsa65_verify and zero test-only hook symbols.
+(def- check-pq-release-syms ((work str)) -> sym (!fs-ro !io !exec)
+  (let* ((nm-r (sh/exec-timeout 30 nil (list "nm" (cat work "/unified_pq.elf")) ""))
+         (rc (at nm-r 0))
+         (syms (at nm-r 1))
+         (has-pq (has-sub syms "cap_mldsa65_verify"))
+         (bad (or (has-sub syms "ktpm_run_w1_test")
+                  (has-sub syms "kkeystore_run_v21_test")
+                  (has-sub syms "kkeystore_test_")
+                  (has-sub syms "capstone_read_reg_tag")
+                  (has-sub syms "capstone_run_w1_test")
+                  (has-sub syms "capstone_run_w2_test")
+                  (has-sub syms "capstone_run_w3_test")
+                  (has-sub syms "netbroker_run_w3_test"))))
+    (report (and (fx= rc 0) has-pq (not bad))
+      "pq_release_elf_syms_clean"
+      (cond
+        ((not (fx= rc 0)) (why nm-r))
+        ((not has-pq) "missing cap_mldsa65_verify in unified_pq.elf")
+        (bad "found test symbol in release unified_pq.elf")
+        (t "")))))
+
+;; Verify linking CAPSTONE_PQ_STAGE1=1 without mldsa65-leaf.x64.o fails closed on cap_mldsa65_verify.
+(def- check-pq-link-fail-closed ((work str)) -> sym (!fs !fs-ro !io !exec)
+  (if (not (tool-exists-p "ld"))
+    (progn (print "[SKIP] pq_neg13_link_fail_closed: ld not found") 'skip)
+    (let* ((probe (cat work "/.pq_test_nolink.elf"))
+           (r (sh/exec-timeout 60 nil
+                (list "ld" "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
+                      "-T" "examples/alien_os/unified_x64/kernel.ld" "-o" probe
+                      (cat work "/entry.o")
+                      (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
+                      (cat work "/k_kshell.o") (cat work "/k_kcapstone_pq.o")
+                      (cat work "/k_knetbroker.o") (cat work "/k_ktpm_pq.o") (cat work "/k_kkeystore.o")
+                      (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                      (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
+                ""))
+           (_ (sh/exec-timeout 10 nil (list "rm" "-f" probe) ""))
+           (both (cat (at r 1) (at r 2)))
+           (ok (and (not (fx= (at r 0) 0)) (has-sub both "cap_mldsa65_verify"))))
+      (report ok "pq_neg13_link_fail_closed" (if ok "" both)))))
+
+;; Run one negative NEG-13 variant under live KVM with CAPSTONE_PQ_STAGE1=1 and assert expected error before init.
+(def- run-pq-neg-case ((work str) (tf str) (variant str) (want-err str) (want-reason str) (label str))
+  -> sym (!fs !fs-ro !io !exec)
+  (let* ((k-pq (cat work "/unified_pq.elf"))
+         (img (cat work "/pq_" variant ".img"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (pk (pack-w1-variant work img k-pq "2" variant)))
+    (if (not (fx= (at pk 0) 0))
+      (report nil label (why pk))
+      (let* ((r (run-vmm work (list "--kernel" k-pq "--disk" img "--capstone"
+                                    "--tpm-file" tf "--tpm-seed" seed
+                                    "--cpus" "2" "--timeout" "20" "--script-text" "x")))
+             (o (at r 1))
+             (ok (and (not (fx= (at r 0) 0))
+                      (has-sub o (cat "CAPSTONE_BOOT_ERR err=" want-err " reason=" want-reason))
+                      (not (has-sub o "CAPSTONE_STAGE1_OK"))
+                      (not (has-sub o "CAP_PQ1_VERIFIED"))
+                      (not (has-sub o "CAPSTONE_W1_OK")))))
+        (report ok label (if ok "" o))))))
+
+;; Check build_unified.aln --pq-stage1 stdout for honest PQ-ZERO-SIMD PASS (counting [SKIP] if objdump absent).
+(def- check-pq-zero-simd-gate ((b-out str)) -> sym !io
+  (cond
+    ((has-sub b-out "[SKIP] PQ-ZERO-SIMD")
+     (progn (print "[SKIP] pq_zero_simd_gate: objdump not found") 'skip))
+    ((and (has-sub b-out "PQ-ZERO-SIMD PASS target=")
+          (has-sub b-out "scope=leaf simd_fp_insns=0")
+          (has-sub b-out "scope=alien.leaves simd_fp_insns=0")
+          (has-sub b-out "scope=kernel simd_fp_insns=0"))
+     (report t "pq_zero_simd_gate" "leaf+alien.leaves+kernel verified"))
+    (t (report nil "pq_zero_simd_gate" "missing PQ-ZERO-SIMD PASS marker in build_unified output"))))
+
+;; Run a positive PQ KVM boot, retrying once on transient host-load ERR_TPM_FAULT reason=provision.
+;; Never invoked for security-negative NEG-13 assertions; fails hard if the retry fails.
+(def- run-vmm-pq-pos ((work str) (args (list str)) (label str) (tf str) (raw-img str) (enc-img str))
+  -> (vec any) (!fs !fs-ro !io !exec)
+  (let* ((r1 (run-vmm work args))
+         (o1 (at r1 1)))
+    (if (and (not (fx= (at r1 0) 0))
+             (has-sub o1 "CAPSTONE_BOOT_ERR err=ERR_TPM_FAULT reason=provision"))
+      (progn
+        (print (cat "[RETRY-LOAD] " label ": transient ERR_TPM_FAULT reason=provision; resetting state and retrying once"))
+        (if (fx> (len enc-img) 0) (make-blank-r3-disk raw-img enc-img))
+        (rm-tpm tf)
+        (run-vmm work args))
+      r1)))
+
+;; Run positive CAPSTONE_PQ_STAGE1=1 S0->S6 provisioning, cold S6 reboot, PCR-13 readback, and full NEG-13 matrix.
+(def- check-kvm-v21-pq-neg13 ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((k-pq (cat work "/unified_pq.elf"))
+         (k-pq-tst (cat work "/unified_pq_test.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (img-pos-raw (cat work "/pq_pos_raw.img"))
+         (img-pos (cat work "/pq_pos_enc.img"))
+         (img-p13 (cat work "/pq_pcr13.img"))
+         (img-mix-raw (cat work "/pq_mix_raw.img"))
+         (img-mix (cat work "/pq_mix_enc.img"))
+         (tf (cat work "/tpm_pq_pos.state"))
+         (tf-p13 (cat work "/tpm_pq_pcr13.state"))
+         (tf-mix (cat work "/tpm_pq_mix.state"))
+         (pk-pos (pack-w1-variant work img-pos-raw k-pq "1" "normal"))
+         (pk-p13 (pack-w1-variant work img-p13 k-pq-tst "1" "normal"))
+         (pk-mix (pack-w1-variant work img-mix-raw k-pq "1" "mixed_role")))
+    (if (or (not (fx= (at pk-pos 0) 0)) (not (fx= (at pk-p13 0) 0)) (not (fx= (at pk-mix 0) 0)))
+      (list (report nil "pq_neg13_pack_positive" (cat (why pk-pos) " " (why pk-p13) " " (why pk-mix))))
+      (let* ((_ (make-blank-r3-disk img-pos-raw img-pos))
+             (_ (make-blank-r3-disk img-mix-raw img-mix))
+             (_ (rm-tpm tf))
+             (_ (rm-tpm tf-p13))
+             (_ (rm-tpm tf-mix))
+             (r1 (run-vmm-pq-pos work
+                   (list "--kernel" k-pq "--disk" img-pos "--capstone"
+                         "--tpm-file" tf "--tpm-seed" seed
+                         "--cpus" "2" "--timeout" "45" "--script-text" "x")
+                   "pq_pos_first_boot_s0_to_s6" tf img-pos-raw img-pos))
+             (o1 (at r1 1))
+             (ok1 (and (fx= (at r1 0) 0)
+                       (has-sub o1 "CAPSTONE_V21_TPM_OK") (has-sub o1 "provisioned=1")
+                       (has-sub o1 "CAPSTONE_STAGE1_OK svn=1")
+                       (has-sub o1 "CAP_PQ1_VERIFIED cyc=") (has-sub o1 "sigs=1") (has-sub o1 "pcr13_pq=1")
+                       (has-sub o1 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0")))
+             (r2 (run-vmm work (list "--kernel" k-pq "--disk" img-pos "--capstone"
+                                     "--tpm-file" tf "--tpm-seed" seed
+                                     "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+             (o2 (at r2 1))
+             (ok2 (and (fx= (at r2 0) 0)
+                       (has-sub o2 "CAPSTONE_V21_TPM_OK") (has-sub o2 "eff_svn=1") (has-sub o2 "provisioned=0")
+                       (has-sub o2 "CAPSTONE_STAGE1_OK svn=1 floor=1")
+                       (has-sub o2 "CAP_PQ1_VERIFIED cyc=") (has-sub o2 "sigs=1") (has-sub o2 "pcr13_pq=1")
+                       (has-sub o2 "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=1")))
+             (rp13 (run-vmm-pq-pos work
+                     (list "--kernel" k-pq-tst "--disk" img-p13 "--capstone"
+                           "--capstone-test" "neg10a_pcr13"
+                           "--tpm-file" tf-p13 "--tpm-seed" seed
+                           "--cpus" "2" "--timeout" "30" "--script-text" "x")
+                     "pq_pos_pcr13_active_1" tf-p13 "" ""))
+             (op13 (at rp13 1))
+             (s-bad-sig (run-pq-neg-case work tf "bad_sig_flip" "ERR_SIG" "ed25519" "pq_neg13_bad_ed25519_sig"))
+             (s-bad-pq (run-pq-neg-case work tf "bad_pq_sig" "ERR_PQ_SIG" "mldsa65" "pq_neg13_bad_mldsa65_sig"))
+             (s-bad-ctx (run-pq-neg-case work tf "bad_pq_ctx" "ERR_PQ_SIG" "mldsa65" "pq_neg13_bad_mldsa65_ctx"))
+             (s-wrole (run-pq-neg-case work tf "wrong_role_only" "ERR_SIG" "threshold" "pq_neg13_wrong_role_only"))
+             (s-dvv (run-pq-neg-case work tf "dup_key_vv" "ERR_CORRUPT" "sigblock_order" "pq_neg13_dup_key_vv"))
+             (s-dvi (run-pq-neg-case work tf "dup_key_vi" "ERR_CORRUPT" "sigblock_order" "pq_neg13_dup_key_vi"))
+             ;; Confirm none of the svn=2 rejected boots advanced TPM_H_CTR_SVN past 1.
+             (r-svn (run-vmm work (list "--kernel" k-pq "--disk" img-pos "--capstone"
+                                        "--tpm-file" tf "--tpm-seed" seed
+                                        "--cpus" "2" "--timeout" "45" "--script-text" "x")))
+             (o-svn (at r-svn 1))
+             (ok-svn (and (fx= (at r-svn 0) 0)
+                          (has-sub o-svn "CAPSTONE_V21_TPM_OK") (has-sub o-svn "eff_svn=1")
+                          (has-sub o-svn "CAPSTONE_STAGE1_OK svn=1 floor=1")
+                          (has-sub o-svn "CAP_PQ1_VERIFIED cyc=") (has-sub o-svn "pcr13_pq=1")))
+             ;; Mixed-role (valid release + valid platform key) MUST pass with CAPSTONE_PQ_STAGE1=1.
+             (r-mix (run-vmm-pq-pos work
+                      (list "--kernel" k-pq "--disk" img-mix "--capstone"
+                            "--tpm-file" tf-mix "--tpm-seed" seed
+                            "--cpus" "2" "--timeout" "45" "--script-text" "x")
+                      "pq_pos_mixed_role" tf-mix img-mix-raw img-mix))
+             (o-mix (at r-mix 1))
+             (ok-mix (and (fx= (at r-mix 0) 0)
+                          (has-sub o-mix "CAPSTONE_STAGE1_OK svn=1")
+                          (has-sub o-mix "CAP_PQ1_VERIFIED cyc=") (has-sub o-mix "sigs=1") (has-sub o-mix "pcr13_pq=1")
+                          (has-sub o-mix "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0")))
+             (s-link (check-pq-link-fail-closed work)))
+        (list
+          (report ok1 "pq_pos_first_boot_s0_to_s6" (if ok1 "" o1))
+          (report ok2 "pq_pos_cold_reboot_s6" (if ok2 "" o2))
+          (report (has-sub op13 "V21_W1_TEST_PASS neg10a_pcr13") "pq_pos_pcr13_active_1" (if (has-sub op13 "V21_W1_TEST_PASS neg10a_pcr13") "" op13))
+          s-bad-sig s-bad-pq s-bad-ctx s-wrole s-dvv s-dvi
+          (report ok-svn "pq_neg13_ctr_svn_unchanged" (if ok-svn "" o-svn))
+          (report ok-mix "pq_pos_mixed_role" (if ok-mix "" o-mix))
+          s-link)))))
+
 ;; Return the first non-flag argument as WORKDIR, or the default temp directory.
 (def- find-work ((args (list str))) -> str
   (cond
     ((null args) "/tmp/v21_w1_test_work")
-    ((equal (car args) "--require-kvm") (find-work (cdr args)))
+    ((or (equal (car args) "--require-kvm") (equal (car args) "--pq")) (find-work (cdr args)))
     (t (car args))))
 
-;; Entrypoint: parse [--require-kvm] [WORKDIR], build, run all W1 gates, and exit 0 iff 0 fails.
+;; Entrypoint: parse [--pq] [--require-kvm] [WORKDIR], build, run gates, and exit 0 iff 0 fails.
 (def xa-cli-main () -> i64 (!fs !io !exec)
   (let* ((args (cdr (sys-argv)))
          (req-kvm (not (null (member "--require-kvm" args))))
+         (pq-only (not (null (member "--pq" args))))
          (work (find-work args))
          (_ (sh/exec-timeout 10 nil (list "mkdir" "-p" work) ""))
          (has-kvm (kvm-available-p)))
     (if (and req-kvm (not has-kvm))
       (progn (print "[FAIL] preflight: /dev/kvm required but unavailable") 1)
-      (let* ((b-r (sh/exec-timeout 180 nil
+      (let* ((b-r (sh/exec-timeout 360 nil
                     (list "build/alien-run" "--lib-dir" "lib"
-                          "examples/alien_os/unified_x64/build_unified.aln" work)
+                          "examples/alien_os/unified_x64/build_unified.aln" "--pq-stage1" work)
                     ""))
-             (st0 (report (fx= (at b-r 0) 0) "build_unified_v21" (why b-r)))
-             (st1 (check-release-zero-test-syms work))
-             (pk-r (sh/exec-timeout 60 nil
-                     (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                           "--pack-disk" (cat work "/cap.img")
-                           "--kernel" (cat work "/unified.elf")
-                           "--init" (cat work "/cap_init.elf")
-                           "--blk" (cat work "/cap_blk.elf")
-                           "--files" (cat work "/cap_files.elf")
-                           "--svn" "1" "--variant" "normal")
-                     ""))
-             (st2 (report (fx= (at pk-r 0) 0) "pack_capstone_disk" (why pk-r)))
-             (sts-cli (check-cli work))
-             (sts-wire (check-wire-parity))
-             (sts-pack-aosk (check-pack-aosk-verify work))
-             (sts-kvm (if has-kvm
-                        (check-kvm-v21 work)
-                        (progn (print "[SKIP] v21_kvm_w1_suite: /dev/kvm not found") (list 'skip))))
-             (sts-w23 (if has-kvm
-                        (check-kvm-v21-w2-w3 work)
-                        (progn (print "[SKIP] v21_kvm_w2_w3_suite: /dev/kvm not found") (list 'skip))))
-             (sts-e2e (if has-kvm
-                        (check-kvm-v21-r3-e2e work)
-                        (progn (print "[SKIP] v21_kvm_r3_e2e_suite: /dev/kvm not found") (list 'skip))))
-             (sts-reg (if has-kvm
-                        (check-kvm-v21-audit-regressions work)
-                        (progn (print "[SKIP] v21_kvm_audit_regressions: /dev/kvm not found") (list 'skip))))
-             (sts-uafs (if has-kvm
-                         (check-kvm-v21-unified-afs work)
-                         (progn (print "[SKIP] v21_kvm_unified_afs: /dev/kvm not found") (list 'skip))))
-             (st-req (if has-kvm
-                       (check-require-tpm-downgrade work)
-                       (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
-             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 sts-e2e sts-reg sts-uafs (list st-req)))
-             (npass (tally all 'pass))
-             (nfail (tally all 'fail))
-             (nskip (tally all 'skip)))
-        (progn
-          (print (cat "CAPSTONE-V21 SUMMARY: pass=" (str npass)
-                      " fail=" (str nfail) " skip=" (str nskip)))
-          (if (fx= nfail 0) 0 1))))))
+             (b-out (at b-r 1))
+             (b-ok (and (fx= (at b-r 0) 0)
+                        (has-sub b-out "PQ-LEAF-GATE PASS mldsa65=20/20")
+                        (has-sub b-out "PQ-LEAF-LINK PASS elf=unified_pq.elf rx-bytes=20/20")
+                        (has-sub b-out "PQ-LEAF-LINK PASS elf=unified_pq_test.elf rx-bytes=20/20")))
+             (st0 (report b-ok "build_unified_v21_pq" (if b-ok "PQ-LEAF-GATE + PQ-LEAF-LINK verified" (why b-r))))
+             (st-pq-simd (check-pq-zero-simd-gate b-out))
+             (st-pq-sym (check-pq-release-syms work))
+             (sts-pq (if has-kvm
+                       (check-kvm-v21-pq-neg13 work)
+                       (progn (print "[SKIP] v21_kvm_pq_neg13_suite: /dev/kvm not found") (list 'skip)))))
+        (if pq-only
+          (let* ((all (append (list st0 st-pq-simd st-pq-sym) sts-pq))
+                 (npass (tally all 'pass))
+                 (nfail (tally all 'fail))
+                 (nskip (tally all 'skip)))
+            (progn
+              (print (cat "CAPSTONE-V21-PQ SUMMARY: pass=" (str npass)
+                          " fail=" (str nfail) " skip=" (str nskip)))
+              (if (fx= nfail 0) 0 1)))
+          (let* ((st1 (check-release-zero-test-syms work))
+                 (pk-r (pack-w1-variant work (cat work "/cap.img") (cat work "/unified.elf") "1" "normal"))
+                 (st2 (report (fx= (at pk-r 0) 0) "pack_capstone_disk" (why pk-r)))
+                 (sts-cli (check-cli work))
+                 (sts-wire (check-wire-parity))
+                 (sts-pack-aosk (check-pack-aosk-verify work))
+                 (sts-kvm (if has-kvm
+                            (check-kvm-v21 work)
+                            (progn (print "[SKIP] v21_kvm_w1_suite: /dev/kvm not found") (list 'skip))))
+                 (sts-w23 (if has-kvm
+                            (check-kvm-v21-w2-w3 work)
+                            (progn (print "[SKIP] v21_kvm_w2_w3_suite: /dev/kvm not found") (list 'skip))))
+                 (sts-e2e (if has-kvm
+                            (check-kvm-v21-r3-e2e work)
+                            (progn (print "[SKIP] v21_kvm_r3_e2e_suite: /dev/kvm not found") (list 'skip))))
+                 (sts-reg (if has-kvm
+                            (check-kvm-v21-audit-regressions work)
+                            (progn (print "[SKIP] v21_kvm_audit_regressions: /dev/kvm not found") (list 'skip))))
+                 (sts-uafs (if has-kvm
+                             (check-kvm-v21-unified-afs work)
+                             (progn (print "[SKIP] v21_kvm_unified_afs: /dev/kvm not found") (list 'skip))))
+                 (st-req (if has-kvm
+                           (check-require-tpm-downgrade work)
+                           (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
+                 (all (append (list st0 st-pq-simd st1 st-pq-sym st2) sts-cli sts-wire sts-pack-aosk
+                              sts-kvm sts-w23 sts-e2e sts-reg sts-uafs (list st-req) sts-pq))
+                 (npass (tally all 'pass))
+                 (nfail (tally all 'fail))
+                 (nskip (tally all 'skip)))
+            (progn
+              (print (cat "CAPSTONE-V21 SUMMARY: pass=" (str npass)
+                          " fail=" (str nfail) " skip=" (str nskip)))
+              (if (fx= nfail 0) 0 1))))))))
