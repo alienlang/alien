@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -45,8 +46,8 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
+#if !defined(O_NOFOLLOW) || (O_NOFOLLOW == 0)
+#error "AlienDB Mobile POSIX mmap target requires real O_NOFOLLOW != 0"
 #endif
 
 /* Portable non-Apple stubs for adm_apple_hooks.h (Apple builds link adm_apple_hooks.m). */
@@ -2353,6 +2354,58 @@ AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint6
     if (pread_all(fd, buf, len, off, out_read, &rerr) < 0) {
         return ADM_ERR_IO;
     }
+    return ADM_OK;
+}
+
+AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
+                                        int seg_kind, void **out_base, size_t *out_len) {
+    if (h == NULL || h->ed_fd < 0 || fname == NULL || out_base == NULL || out_len == NULL ||
+        !adm_engine_file_name_valid(fname)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    *out_base = NULL;
+    *out_len = 0u;
+    if (expected_len < ADM_ADMS_MIN_BYTES || expected_len > ADM_ADMS_MAX_FILE_BYTES) {
+        return ADM_ERR_CORRUPT;
+    }
+    /* Account for 1 transient FD against the 23-FD budget (6 pinned + 16 LRU + 1 transient). */
+    if (adm_store_handle_open_fd_count(h) >= 23u) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    int fd = openat(h->ed_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return ADM_ERR_NOT_FOUND;
+        }
+        if (errno == ELOOP || errno == ENXIO) {
+            return ADM_ERR_CORRUPT;
+        }
+        return ADM_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        (void)close(fd);
+        return ADM_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)ADM_ADMS_MIN_BYTES ||
+        (uint64_t)st.st_size > ADM_ADMS_MAX_FILE_BYTES || (uint64_t)st.st_size != expected_len) {
+        (void)close(fd);
+        return ADM_ERR_CORRUPT;
+    }
+    size_t map_len = (size_t)st.st_size;
+    void *base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    /* Close fd immediately so mapped segments retain 0 FDs against the 23-FD budget. */
+    (void)close(fd);
+    if (base == MAP_FAILED) {
+        return (errno == ENOMEM) ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_IO;
+    }
+#if defined(MADV_RANDOM) && defined(MADV_NORMAL)
+    (void)madvise(base, map_len, (seg_kind == ADM_SEG_KIND_ROWS) ? MADV_RANDOM : MADV_NORMAL);
+#else
+    (void)seg_kind;
+#endif
+    *out_base = base;
+    *out_len = map_len;
     return ADM_OK;
 }
 
