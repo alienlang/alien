@@ -12,6 +12,7 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
     this.ready = false;
     this.sr = typeof sampleRate === 'number' && sampleRate >= 8000 ? sampleRate : 48000;
     this.voiceTtl = new Int32Array(16);
+    this.shimmerTtl = 0;
     this.nextVoice = 0;
     this.musicEnabled = false;
     this.mutGen = 0;
@@ -29,6 +30,7 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
           const ex = inst.exports;
           if (typeof ex.init !== 'function' || typeof ex.process !== 'function' ||
               typeof ex.param_set !== 'function' || typeof ex.io_out_offset !== 'function' ||
+              typeof ex.max_frames !== 'function' ||
               !(ex.memory instanceof WebAssembly.Memory)) return;
           ex.init(this.sr);
           ex.param_set(128, 0.48); // SVF cutoff
@@ -78,11 +80,12 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
             this.ex.param_set(64 + 18, 0.42);
             this.ex.param_set(19, Math.min(0.45, 783.99 / this.sr));
             this.ex.param_set(64 + 19, 0.34);
-            this.voiceTtl[14] = Math.round(0.22 * this.sr);
+            this.shimmerTtl = Math.max(128, Math.round(0.22 * this.sr));
           }
         }
       } else if (m.type === 'gain') {
-        this.masterGain = Math.max(0, Math.min(0.9, Number(m.value) || 0.42));
+        const gv = Number(m.value);
+        this.masterGain = Number.isFinite(gv) ? Math.max(0, Math.min(0.9, gv)) : 0.42;
       }
     };
   }
@@ -106,11 +109,15 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
         if (this.voiceTtl[v] <= 0) {
           this.voiceTtl[v] = 0;
           this.ex.param_set(64 + v, 0.0);
-          if (v === 14) {
-            this.ex.param_set(64 + 18, 0.0);
-            this.ex.param_set(64 + 19, 0.0);
-          }
         }
+      }
+    }
+    if (this.shimmerTtl > 0) {
+      this.shimmerTtl -= frames;
+      if (this.shimmerTtl <= 0) {
+        this.shimmerTtl = 0;
+        this.ex.param_set(64 + 18, 0.0);
+        this.ex.param_set(64 + 19, 0.0);
       }
     }
 
@@ -132,7 +139,13 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
       }
     }
 
-    const block = Math.min(frames, Number(this.ex.max_frames()) || 128);
+    const rawMax = Number(this.ex.max_frames());
+    if (!Number.isInteger(rawMax) || rawMax < 1) {
+      chL.fill(0);
+      if (chR !== chL) chR.fill(0);
+      return true;
+    }
+    const block = Math.max(1, Math.min(frames, rawMax));
     const out0 = Number(this.ex.io_out_offset(0));
     const out1 = Number(this.ex.io_out_offset(1));
     if (!Number.isInteger(out0) || !Number.isInteger(out1) || out0 < 0 || out1 < 0 || (out0 & 3) !== 0 || (out1 & 3) !== 0) {

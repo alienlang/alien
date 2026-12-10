@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <title>Saucer Breaker — AlienGames Wasm Showcase</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self';" />
+  <title>Saucer Breaker -- AlienGames Wasm Showcase</title>
   <link rel="icon" type="image/svg+xml" href="../assets/alien-games-icon-dark.svg" />
   <link rel="stylesheet" href="../assets/alien_game_ui.css" />
 </head>
@@ -140,22 +141,31 @@
     let mutInitPromise = null;
     let mutActive = false;
     let mutReqId = 0;
+    let mutEpoch = 0;
     let pendingWorkerAgov = null;
     let mutBusy = false;
     let mutRunTimer = null;
 
+    function resetMutatorState() {
+      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+      mutBusy = false;
+      pendingWorkerAgov = null;
+      mutEpoch++;
+    }
+
     function dispatchWorkerRun(tel) {
       if (!mutReady || !mutWorker || mutBusy) return;
       mutBusy = true;
+      const ep = mutEpoch;
       host.mutatorGen = (host.mutatorGen + 1) >>> 0;
       if (mutRunTimer) clearTimeout(mutRunTimer);
       mutRunTimer = setTimeout(() => {
         if (mutWorker) mutWorker.terminate();
-        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false; mutInitPromise = null;
         agmpMs.textContent = 'Watchdog';
         agmpStatus.textContent = 'Mutator run exceeded 100 ms watchdog; worker terminated.';
       }, 100);
-      mutWorker.postMessage({ type: 'run', id: ++mutReqId, telemetry: tel, params: host.params, gen: host.mutatorGen });
+      mutWorker.postMessage({ type: 'run', id: ++mutReqId, epoch: ep, telemetry: tel, params: host.params, gen: host.mutatorGen });
     }
 
     async function ensureMutatorWorker() {
@@ -197,7 +207,7 @@
             else if (m.type === 'run_res') {
               if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
               mutBusy = false;
-              if (mutActive && m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov);
+              if (mutActive && m.ok && m.agov && m.epoch === mutEpoch) pendingWorkerAgov = new Uint8Array(m.agov);
             } else if (m.type === 'error' && !mutReady) {
               clearTimeout(timer);
               curWorker.terminate();
@@ -349,7 +359,8 @@
     window.addEventListener('keydown', (e) => {
       const bit = KEY_MAP[e.code];
       if (!bit) return;
-      if (e.target && e.target.tagName === 'INPUT') return;
+      const tag = e.target && e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
       e.preventDefault();
       audio.unlock();
       if ((keysDown & bit) === 0) keysPressed |= bit;
@@ -403,7 +414,9 @@
         hdr.className = 'slider-hdr';
         const valEl = document.createElement('strong');
         valEl.textContent = `${slot.def}${s.unit}`;
-        hdr.innerHTML = `<span>${s.name}</span>`;
+        const nameEl = document.createElement('span');
+        nameEl.textContent = s.name;
+        hdr.appendChild(nameEl);
         hdr.appendChild(valEl);
         const inp = document.createElement('input');
         inp.type = 'range';
@@ -460,6 +473,7 @@
         wasmBytes = new Uint8Array(await resp.arrayBuffer());
       }
       if (host) host.destroy();
+      resetMutatorState();
       host = new AlienGameHost({
         canvas,
         seed: 20261209,

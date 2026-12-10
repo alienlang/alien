@@ -17,9 +17,18 @@
 
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { webcrypto } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createAdspWorklet, detectVariant } from "../../ext/audio_rt/web/adsp_main.mjs";
+import { createAdspProcessorClass } from "../../ext/audio_rt/web/adsp_processor.mjs";
+import { ADSP_OK, EV_FLAG_SINGLE, EV_PARAM } from "../../ext/audio_rt/web/adsp_ring.mjs";
+
+if (!globalThis.crypto || !globalThis.crypto.subtle) {
+  globalThis.crypto = webcrypto;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -51,6 +60,7 @@ function buildCertHtml(mode) {
 <body><pre id="out">running...</pre>
 <script type="module">
 import { createAdspWorklet, detectVariant } from "/web/adsp_main.mjs";
+import { ADSP_OK, EV_FLAG_SINGLE, EV_PARAM } from "/web/adsp_ring.mjs";
 
 const MODE = ${JSON.stringify(mode)};
 const REPORT = { mode: MODE, crossOriginIsolated: !!globalThis.crossOriginIsolated, checks: [], rtf: {}, errors: [] };
@@ -72,21 +82,50 @@ async function fetchBytes(url) {
   return new Uint8Array(await r.arrayBuffer());
 }
 
-async function runOfflineKernel(key, { sr = 48000, frames = 48000, inCh = 2, outCh = 2, setup = null, sendEvents = null }) {
+function pushParamPairs(handle, pairs) {
+  if (handle.variant === "shared") {
+    const pos = handle.producer.position();
+    assert(pos >= 0, "shared producer position >= 0");
+    const evs = pairs.map((p) => ({
+      kind: EV_PARAM,
+      flags: EV_FLAG_SINGLE,
+      target: p.target >>> 0,
+      when: ((pos >>> 0) + ((p.offset || 0) >>> 0)) >>> 0,
+      group: 0,
+      value: p.value,
+    }));
+    const rc = handle.producer.pushBatch(evs);
+    assert(rc === ADSP_OK, "shared pushBatch returned ADSP_OK (got " + rc + ")");
+    return;
+  }
+  for (const p of pairs) {
+    const rc = handle.producer.enqueueUnit([{
+      kind: EV_PARAM,
+      flags: EV_FLAG_SINGLE,
+      target: p.target >>> 0,
+      offset: (p.offset || 0) >>> 0,
+      group: 0,
+      value: p.value,
+    }]);
+    assert(rc === ADSP_OK, "unshared enqueueUnit returned ADSP_OK (got " + rc + ")");
+  }
+}
+
+async function runOfflineKernel(key, { sr = 48000, frames = 48000, inCh = 2, outCh = 2, setupParams = null, sendEvents = null }) {
   const manifest = await fetchJson("/bundles/" + key + ".manifest.json");
-  const variant = detectVariant();
+  const [wasmShared, wasmUnshared] = await Promise.all([
+    fetchBytes("/bundles/" + key + ".shared.wasm"),
+    fetchBytes("/bundles/" + key + ".unshared.wasm"),
+  ]);
+  const picked = detectVariant(wasmShared, wasmUnshared);
   const expectedVariant = MODE === "shared" ? "shared" : "unshared";
-  assert(variant === expectedVariant, key + ": detectVariant()==" + expectedVariant);
-  const wasmBytes = await fetchBytes("/bundles/" + key + "." + variant + ".wasm");
+  assert(Boolean(picked && picked.variant === expectedVariant), key + ": detectVariant()==" + expectedVariant);
   const ctx = new OfflineAudioContext(outCh, frames, sr);
   await ctx.audioWorklet.addModule("/web/adsp_processor.mjs");
-  const handle = await createAdspWorklet(ctx, {
-    manifest,
-    wasmBytes,
-    variant,
-    setup: setup || {},
-    processorName: "adsp-processor",
+  const handle = await createAdspWorklet(ctx, manifest, { wasmShared, wasmUnshared }, {
+    setupParams,
   });
+  assert(handle.variant === expectedVariant, key + ": handle.variant==" + expectedVariant);
   let srcNode = null;
   if (inCh > 0) {
     const inBuf = ctx.createBuffer(inCh, frames, sr);
@@ -98,7 +137,8 @@ async function runOfflineKernel(key, { sr = 48000, frames = 48000, inCh = 2, out
     }
     srcNode = ctx.createBufferSource();
     srcNode.buffer = inBuf;
-    srcNode.connect(handle.inputNodes[0]);
+    assert(Boolean(handle.inputGains && handle.inputGains[0]), key + ": handle.inputGains[0] exists");
+    srcNode.connect(handle.inputGains[0]);
     srcNode.start(0);
   }
   handle.node.connect(ctx.destination);
@@ -135,7 +175,7 @@ async function main() {
   // 1. Gain mix: verify deterministic gain scaling + clean retirement
   const gm = await runOfflineKernel("gain_mix", {
     sr: 48000, frames: 24000, inCh: 2, outCh: 2,
-    setup: { params: new Float32Array([0.5, 0.25]) },
+    setupParams: [{ id: 0, value: 0.5 }, { id: 1, value: 0.25 }],
   });
   assert(gm.maxAbs > 0.2 && gm.maxAbs < 0.3, "gain_mix peak scaled to ~0.25 (got " + gm.maxAbs.toFixed(4) + ")");
 
@@ -147,10 +187,13 @@ async function main() {
   const syn = await runOfflineKernel("synth64", {
     sr: 48000, frames: 48000, inCh: 0, outCh: 2,
     sendEvents: (h) => {
-      h.producer.pushBatch([
-        { kind: 2, target: 60, value: 0.8, offset: 0 },
-        { kind: 2, target: 64, value: 0.7, offset: 64 },
-        { kind: 2, target: 67, value: 0.7, offset: 128 },
+      pushParamPairs(h, [
+        { target: 0, value: 261.63 / 48000, offset: 0 },
+        { target: 64, value: 0.8, offset: 0 },
+        { target: 1, value: 329.63 / 48000, offset: 64 },
+        { target: 65, value: 0.7, offset: 64 },
+        { target: 2, value: 392.0 / 48000, offset: 128 },
+        { target: 66, value: 0.7, offset: 128 },
       ]);
     },
   });
@@ -162,9 +205,11 @@ async function main() {
   await ctxRec.audioWorklet.addModule("/web/adsp_processor.mjs");
   try {
     const m64 = await fetchJson("/bundles/gain_mix_64.manifest.json");
-    const v = detectVariant();
-    const w64 = await fetchBytes("/bundles/gain_mix_64." + v + ".wasm");
-    await createAdspWorklet(ctxRec, { manifest: m64, wasmBytes: w64, variant: v, processorName: "adsp-processor" });
+    const [w64s, w64u] = await Promise.all([
+      fetchBytes("/bundles/gain_mix_64.shared.wasm"),
+      fetchBytes("/bundles/gain_mix_64.unshared.wasm"),
+    ]);
+    await createAdspWorklet(ctxRec, m64, { wasmShared: w64s, wasmUnshared: w64u });
   } catch (e) {
     rejected64 = true;
   }
@@ -172,9 +217,11 @@ async function main() {
 
   // Recovery on the SAME AudioContext after rejection
   const mOk = await fetchJson("/bundles/gain_mix.manifest.json");
-  const vOk = detectVariant();
-  const wOk = await fetchBytes("/bundles/gain_mix." + vOk + ".wasm");
-  const recH = await createAdspWorklet(ctxRec, { manifest: mOk, wasmBytes: wOk, variant: vOk, processorName: "adsp-processor" });
+  const [wOks, wOku] = await Promise.all([
+    fetchBytes("/bundles/gain_mix.shared.wasm"),
+    fetchBytes("/bundles/gain_mix.unshared.wasm"),
+  ]);
+  const recH = await createAdspWorklet(ctxRec, mOk, { wasmShared: wOks, wasmUnshared: wOku });
   recH.node.connect(ctxRec.destination);
   await ctxRec.startRendering();
   await recH.retire();
@@ -365,6 +412,228 @@ async function runViaChromeCdp(chromeBin, urls) {
   return results;
 }
 
+function makePortPair() {
+  let closed = false;
+  const makeSide = (otherRef) => {
+    const q = [];
+    let handler = null;
+    let scheduled = false;
+    const drain = () => {
+      scheduled = false;
+      while (!closed && handler && q.length > 0) handler({ data: q.shift() });
+    };
+    return {
+      get onmessage() { return handler; },
+      set onmessage(fn) {
+        handler = fn;
+        if (fn && q.length > 0 && !scheduled) { scheduled = true; queueMicrotask(drain); }
+      },
+      postMessage(data) { if (!closed) otherRef()._enqueue(data); },
+      _enqueue(data) {
+        if (closed) return;
+        q.push(data);
+        if (handler && !scheduled) { scheduled = true; queueMicrotask(drain); }
+      },
+      close() { closed = true; },
+    };
+  };
+  let b;
+  const a = makeSide(() => b);
+  b = makeSide(() => a);
+  return [a, b];
+}
+
+async function runHeadlessContractSelfCheck(spec) {
+  // Stage studio_app.mjs beside ext/audio_rt/web/*.mjs in a temp dir so relative imports resolve identically to /audio/
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "adsp-studio-check-"));
+  try {
+    for (const f of ["adsp_main.mjs", "adsp_processor.mjs", "adsp_ring.mjs"]) {
+      fs.copyFileSync(path.join(WEB_DIR, f), path.join(tmpDir, f));
+    }
+    fs.copyFileSync(path.join(REPO_ROOT, "examples/audio_rt/studio/web/studio_app.mjs"), path.join(tmpDir, "studio_app.mjs"));
+    const studio = await import(pathToFileURL(path.join(tmpDir, "studio_app.mjs")).href);
+
+    let frame = 0;
+    let nextProcPort = null;
+    const ProcCls = createAdspProcessorClass(
+      class { constructor() { this.port = nextProcPort; } },
+      () => 48000,
+      () => frame,
+    );
+    const fakeCtx = {
+      renderQuantumSize: 128,
+      createGain: () => ({ connect() {}, disconnect() {} }),
+    };
+
+    for (const forceVariant of ["shared", "unshared"]) {
+      const makeNode = (_ctx, name, nodeOpts) => {
+        if (name !== "adsp-audio-worklet") throw new Error("unexpected processorName: " + name);
+        const [mainPort, procPort] = makePortPair();
+        nextProcPort = procPort;
+        const proc = new ProcCls({ processorOptions: nodeOpts.processorOptions });
+        nextProcPort = null;
+        return {
+          port: mainPort,
+          proc,
+          connect() {},
+          disconnect() {},
+          addEventListener() {},
+        };
+      };
+
+      // 1. gain_mix with setupParams & inputGains[0]
+      const gmM = JSON.parse(fs.readFileSync(spec.gain_mix.manifest, "utf8"));
+      const gmS = new Uint8Array(fs.readFileSync(spec.gain_mix.shared));
+      const gmU = new Uint8Array(fs.readFileSync(spec.gain_mix.unshared));
+      const picked = detectVariant(gmS, gmU, { crossOriginIsolated: forceVariant === "shared", forceVariant });
+      if (!picked || picked.variant !== forceVariant) throw new Error("detectVariant mismatch for " + forceVariant);
+      const gmH = await createAdspWorklet(fakeCtx, gmM, { wasmShared: gmS, wasmUnshared: gmU }, {
+        crossOriginIsolated: forceVariant === "shared",
+        forceVariant,
+        setupParams: [{ id: 0, value: 0.5 }, { id: 1, value: 0.25 }],
+        createWorkletNode: makeNode,
+      });
+      if (!gmH.inputGains || !gmH.inputGains[0]) throw new Error("gain_mix missing inputGains[0]");
+      const in0 = [new Float32Array(128).fill(0.5), new Float32Array(128).fill(0.5)];
+      const out0 = [new Float32Array(128), new Float32Array(128)];
+      gmH.node.proc.process([in0], [out0]);
+      if (Math.abs(out0[0][0] - 0.25) > 1e-4 || Math.abs(out0[1][0] - 0.125) > 1e-4) {
+        throw new Error(`gain_mix setupParams scaling failed (${forceVariant}): got [${out0[0][0]}, ${out0[1][0]}]`);
+      }
+      await gmH.retire();
+
+      // 2. biquad8 + studio_app sendBankUpdate (8 partial sections <= group_cap=16)
+      const bqM = JSON.parse(fs.readFileSync(spec.biquad8.manifest, "utf8"));
+      const bqS = new Uint8Array(fs.readFileSync(spec.biquad8.shared));
+      const bqU = new Uint8Array(fs.readFileSync(spec.biquad8.unshared));
+      const bqH = await createAdspWorklet(fakeCtx, bqM, { wasmShared: bqS, wasmUnshared: bqU }, {
+        crossOriginIsolated: forceVariant === "shared",
+        forceVariant,
+        createWorkletNode: makeNode,
+      });
+      const bank = studio.buildEqBank(48000, new Float32Array([3, 2, 1, 0, -1, 1, 2, 3]));
+      const brc = studio.sendBankUpdate(bqH, 0, bank);
+      if (brc !== ADSP_OK) throw new Error(`studio sendBankUpdate failed (${forceVariant}): rc=${brc}`);
+      bqH.node.proc.process([[new Float32Array(128).fill(0.1), new Float32Array(128).fill(0.1)]], [[new Float32Array(128), new Float32Array(128)]]);
+      await bqH.retire();
+
+      // 2b. biquad8 as the Studio boots it (studioBundleOptions): the UI's flat EQ is an exact pass-through (not the
+      // kernel's default 8 x 2 kHz lowpass bank), and every sendBankUpdate section reaches the kernel (the low bands
+      // the kernel's Schur-Cohn margin rejects fall back to pass-through, never to a stale section).
+      const pump = () => new Promise((r) => setTimeout(r, 0));
+      const runEq = async (h, x, n) => {
+        const y = new Float32Array(n);
+        for (let off = 0; off < n; off += 128) {
+          const xi = x.subarray(off, off + 128);
+          const o = [new Float32Array(128), new Float32Array(128)];
+          h.node.proc.process([[xi, xi]], [o]);
+          y.set(o[0], off);
+          await pump();
+        }
+        return y;
+      };
+      const eqH = await createAdspWorklet(fakeCtx, bqM, { wasmShared: bqS, wasmUnshared: bqU }, {
+        crossOriginIsolated: forceVariant === "shared",
+        forceVariant,
+        createWorkletNode: makeNode,
+        ...studio.studioBundleOptions("biquad8", bqM, 48000, "hall", new Float32Array(8)),
+      });
+      let seed = 541;
+      const xn = new Float32Array(4096).map(() => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed / 4294967296 - 0.5) * 0.5; });
+      const yFlat = await runEq(eqH, xn, 4096);
+      for (let i = 0; i < 4096; i++) {
+        if (Math.abs(yFlat[i] - xn[i]) > 1e-6) throw new Error(`studio EQ boot is not the UI's flat EQ (${forceVariant}): |y-x|=${Math.abs(yFlat[i] - xn[i])} at ${i}`);
+      }
+      const eqBank = Array.from(studio.buildEqBank(48000, new Float32Array([6, -6, 3, -3, 6, -6, 3, -3])));
+      if (studio.sendBankUpdate(eqH, 0, Float32Array.from(eqBank)) !== ADSP_OK) throw new Error("studio EQ sendBankUpdate rc");
+      await runEq(eqH, new Float32Array(2048), 2048);
+      const yEq = await runEq(eqH, xn, 4096);
+      let ref = Float64Array.from(xn);
+      for (let sct = 0; sct < 8; sct++) {
+        const [b0, b1, b2, a1, a2] = eqBank.slice(sct * 5, sct * 5 + 5);
+        const nx = new Float64Array(4096);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (let i = 0; i < 4096; i++) {
+          const v = b0 * ref[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+          x2 = x1; x1 = ref[i]; y2 = y1; y1 = v; nx[i] = v;
+        }
+        ref = nx;
+      }
+      for (let i = 0; i < 4096; i++) {
+        if (Math.abs(yEq[i] - ref[i]) > 1e-4) throw new Error(`studio EQ sendBankUpdate not applied as built (${forceVariant}): |y-ref|=${Math.abs(yEq[i] - ref[i])} at ${i}`);
+      }
+      await eqH.retire();
+
+      // 3. synth64 + studio_app sendParamEvents
+      const synM = JSON.parse(fs.readFileSync(spec.synth64.manifest, "utf8"));
+      const synS = new Uint8Array(fs.readFileSync(spec.synth64.shared));
+      const synU = new Uint8Array(fs.readFileSync(spec.synth64.unshared));
+      const synH = await createAdspWorklet(fakeCtx, synM, { wasmShared: synS, wasmUnshared: synU }, {
+        crossOriginIsolated: forceVariant === "shared",
+        forceVariant,
+        createWorkletNode: makeNode,
+      });
+      const prc = studio.sendParamEvents(synH, [
+        { target: 0, value: 261.63 / 48000, offset: 0 },
+        { target: 64, value: 0.8, offset: 0 },
+      ]);
+      if (prc !== ADSP_OK) throw new Error(`studio sendParamEvents failed (${forceVariant}): rc=${prc}`);
+      const synOut = [new Float32Array(128), new Float32Array(128)];
+      synH.node.proc.process([], [synOut]);
+      await synH.retire();
+
+      // 3b. synth64 as the Studio boots it: silent until a note (the kernel defaults all 64 gates to 1.0), then audible.
+      const synB = await createAdspWorklet(fakeCtx, synM, { wasmShared: synS, wasmUnshared: synU }, {
+        crossOriginIsolated: forceVariant === "shared",
+        forceVariant,
+        createWorkletNode: makeNode,
+        ...studio.studioBundleOptions("synth64", synM, 48000),
+      });
+      const peakOf = async (h, quanta) => {
+        let pk = 0;
+        for (let q = 0; q < quanta; q++) {
+          const o = [new Float32Array(128), new Float32Array(128)];
+          h.node.proc.process([], [o]);
+          for (let i = 0; i < 128; i++) pk = Math.max(pk, Math.abs(o[0][i]), Math.abs(o[1][i]));
+          await pump();
+        }
+        return pk;
+      };
+      const pkBoot = await peakOf(synB, 32);
+      if (pkBoot !== 0) throw new Error(`studio synth64 boot is not silent (${forceVariant}): peak=${pkBoot}`);
+      studio.sendParamEvents(synB, [{ target: 5, value: 440 / 48000, offset: 0 }, { target: 69, value: 0.8, offset: 0 }]);
+      const pkNote = await peakOf(synB, 32);
+      if (!(pkNote > 1e-3)) throw new Error(`studio synth64 note is silent (${forceVariant}): peak=${pkNote}`);
+      await synB.retire();
+
+      // 4. gain_mix_64 fail-closed rejection on 128-frame quantum
+      const m64 = JSON.parse(fs.readFileSync(spec.gain_mix_64.manifest, "utf8"));
+      const w64s = new Uint8Array(fs.readFileSync(spec.gain_mix_64.shared));
+      const w64u = new Uint8Array(fs.readFileSync(spec.gain_mix_64.unshared));
+      let rejected = false;
+      try {
+        await createAdspWorklet(fakeCtx, m64, { wasmShared: w64s, wasmUnshared: w64u }, {
+          crossOriginIsolated: forceVariant === "shared",
+          forceVariant,
+          createWorkletNode: makeNode,
+        });
+      } catch (_) {
+        rejected = true;
+      }
+      if (!rejected) throw new Error(`gain_mix_64 must fail closed (${forceVariant})`);
+    }
+
+    // 5. Verify buildConvolverSetupTables produces 4 finite 132*P spectral tables
+    const fakeTblMeta = [{ id: 0, length: 132 * 8 }, { id: 1, length: 132 * 8 }, { id: 2, length: 132 * 8 }, { id: 3, length: 132 * 8 }];
+    const convTbls = studio.buildConvolverSetupTables("hall", fakeTblMeta);
+    if (convTbls.length !== 4 || convTbls.some((t, idx) => t.id !== idx || t.values.length !== 132 * 8 || !Number.isFinite(t.values[0]))) {
+      throw new Error("buildConvolverSetupTables produced invalid spectral table layout");
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   if (!opts.specPath) {
@@ -385,9 +654,15 @@ async function main() {
           r2.headers.get("cross-origin-opener-policy") !== null) {
         throw new Error("COOP/COEP header verification failed");
       }
+      const htmlIso = await r1.text();
+      if (htmlIso.includes("adsp-processor") || htmlIso.includes("inputNodes") ||
+          !htmlIso.includes("createAdspWorklet(ctx, manifest,") || !htmlIso.includes("handle.inputGains[0]")) {
+        throw new Error("cert HTML failed worklet API contract check");
+      }
       const rWeb = await fetch(`http://127.0.0.1:${srvIso.port}/web/adsp_processor.mjs`);
       if (!rWeb.ok) throw new Error("Failed to serve /web/adsp_processor.mjs");
-      console.log("[OK] [BROWSER] local COOP/COEP + MessagePort bundle servers verified");
+      await runHeadlessContractSelfCheck(spec);
+      console.log("[OK] [BROWSER] local COOP/COEP + MessagePort bundle servers & headless studio/cert contract verified");
       return;
     }
 
