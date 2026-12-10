@@ -1,12 +1,16 @@
-% [Alien pure view (erlang) | 58 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
+-export([xa_air_m4b_tramp_start_prefix_ir_opts/2, xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b_opts/2, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir_opts/2, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_shaken/5, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_core_a/1, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_catch_only_ir_td/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_tramp_clone_only_ir/1, xa_air_m4b_tramp_sblj_raw_ir/2, xa_air_m4b_tramp_par_sb_ir_shaken/6, xa_air_m4b_trampoline_ir_mask/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
+
+%% Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build).
+xa_air_m4b_tramp_start_prefix_ir_opts(DdP, Acc) ->
+    _Th1 = Acc,
+    _Th2 = xa_air_m4b_tramp_start_prefix_ir_a(_Th1),
+    xa_air_m4b_tramp_start_prefix_ir_b_opts(DdP, _Th2).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table.
 xa_air_m4b_tramp_start_prefix_ir(Acc) ->
-    _Th1 = Acc,
-    _Th2 = xa_air_m4b_tramp_start_prefix_ir_a(_Th1),
-    xa_air_m4b_tramp_start_prefix_ir_b(_Th2).
+    xa_air_m4b_tramp_start_prefix_ir_opts(true, Acc).
 
 %% Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
 xa_air_m4b_tramp_start_prefix_ir_a(Acc) ->
@@ -109,8 +113,8 @@ xa_air_m4b_tramp_start_prefix_ir_a(Acc) ->
     ).
 
 %% Segment B of `xa-air-m4b-tramp-start-prefix-ir`: continues `_start` (`.Lm4b_env_nogc` .. `.Lm4b_chk_climain`).
-xa_air_m4b_tramp_start_prefix_ir_b(Acc) ->
-    xa_asm(
+xa_air_m4b_tramp_start_prefix_ir_b_opts(DdP, Acc) ->
+    A0 = xa_asm(
         Acc,
         mov_ri(7, 0),
         mov_ri(6, 131072),
@@ -172,8 +176,14 @@ xa_air_m4b_tramp_start_prefix_ir_b(Acc) ->
         lea_rip(7, "m4b_str_t_raw"),
         mov_ri(6, 1),
         call("rt_intern_buf"),
-        mov_ripr("rt_val_t", 0),
-        call("m4b_parse_cli_dashdash"),
+        mov_ripr("rt_val_t", 0)
+    ),
+    A1 = case al_truthy(DdP) of
+        true -> xa_asm(A0, call("m4b_parse_cli_dashdash"));
+        false -> A0
+    end,
+    xa_asm(
+        A1,
         call("xa_init_program"),
         call("rt_freeze_const_globals"),
         mov_rrip(0, "rt_opt_sbworker"),
@@ -186,6 +196,10 @@ xa_air_m4b_tramp_start_prefix_ir_b(Acc) ->
         call("rt_find_export"),
         cmp_ri(0, 0)
     ).
+
+%% Default segment B of `xa-air-m4b-tramp-start-prefix-ir` including `m4b_parse_cli_dashdash`.
+xa_air_m4b_tramp_start_prefix_ir_b(Acc) ->
+    xa_air_m4b_tramp_start_prefix_ir_b_opts(true, Acc).
 
 %% Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
 xa_air_m4b_tramp_start_custom_ir(Acc) ->
@@ -258,12 +272,21 @@ xa_air_m4b_tramp_start_exit_ir(Acc) ->
         syscall()
     ).
 
+%% Emit M4b low-level startup/CLI helpers with optional `m4b_parse_cli_dashdash` (only needed when `cli-args` is live).
+xa_air_m4b_tramp_cli_helpers_ir_opts(DdP, Acc) ->
+    A = begin
+        _Th1 = Acc,
+        _Th2 = xa_air_m4b_tramp_cli_helpers_ir_a(_Th1),
+        xa_air_m4b_tramp_cli_helpers_ir_b(_Th2)
+    end,
+    case al_truthy(DdP) of
+        true -> xa_air_m4b_tramp_cli_helpers_ir_c(A);
+        false -> A
+    end.
+
 %% Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 xa_air_m4b_tramp_cli_helpers_ir(Acc) ->
-    _Th1 = Acc,
-    _Th2 = xa_air_m4b_tramp_cli_helpers_ir_a(_Th1),
-    _Th3 = xa_air_m4b_tramp_cli_helpers_ir_b(_Th2),
-    xa_air_m4b_tramp_cli_helpers_ir_c(_Th3).
+    xa_air_m4b_tramp_cli_helpers_ir_opts(true, Acc).
 
 %% Emit the startup feature detector and the C-string equality helper.
 xa_air_m4b_tramp_cli_helpers_ir_a(Acc) ->
@@ -1230,11 +1253,12 @@ xa_air_m4b_tramp_cli_call_ir_g(Acc) ->
         syscall()
     ).
 
-%% Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
-xa_air_m4b_tramp_clo_ir_opts(Acc, TcR15P) ->
-    Acc1 = case al_truthy(TcR15P) of
-        true ->
-            xa_asm(
+%% Emit M4b `rt_gc_entry` (when `gc-p`), `rt_call_clo`, `rt_tail_guard*` (when `tguard-p`), and `rt_call_clo_vec` (when `cvec-p`).
+xa_air_m4b_tramp_clo_ir_shaken(Acc, TcR15P, GcP, TguardP, CvecP) ->
+    A0 = case (not al_truthy(GcP)) of
+        true -> Acc;
+        false -> case al_truthy(TcR15P) of
+            true -> xa_asm(
                 Acc,
                 label("rt_gc_entry"),
                 push(5),
@@ -1249,8 +1273,7 @@ xa_air_m4b_tramp_clo_ir_opts(Acc, TcR15P) ->
                 pop(5),
                 ret()
             );
-        false ->
-            xa_asm(
+            false -> xa_asm(
                 Acc,
                 label("rt_gc_entry"),
                 push(5),
@@ -1267,13 +1290,24 @@ xa_air_m4b_tramp_clo_ir_opts(Acc, TcR15P) ->
                 pop(5),
                 ret()
             )
+        end
     end,
-    _Th1 = Acc1,
-    _Th2 = xa_air_m4b_tramp_clo_ir_opts_a(_Th1),
-    xa_air_m4b_tramp_clo_ir_opts_b(_Th2).
+    A1 = xa_air_m4b_tramp_clo_ir_core_a(A0),
+    A2 = case al_truthy(TguardP) of
+        true -> xa_air_rt_emit_tail_guard_x64_onto(A1);
+        false -> A1
+    end,
+    case al_truthy(CvecP) of
+        true -> xa_air_m4b_tramp_clo_ir_opts_b(A2);
+        false -> A2
+    end.
 
-%% Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo`.
-xa_air_m4b_tramp_clo_ir_opts_a(Acc) ->
+%% Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+xa_air_m4b_tramp_clo_ir_opts(Acc, TcR15P) ->
+    xa_air_m4b_tramp_clo_ir_shaken(Acc, TcR15P, true, true, true).
+
+%% Segment A core of `rt_call_clo` (without `rt_tail_guard`, emitted conditionally by caller).
+xa_air_m4b_tramp_clo_ir_core_a(Acc) ->
     xa_asm(
         Acc,
         label("rt_call_clo"),
@@ -1335,9 +1369,12 @@ xa_air_m4b_tramp_clo_ir_opts_a(Acc) ->
         label(".Lm4b_cclo_4"),
         mov_rm(1, 0, 24),
         label(".Lm4b_cclo_go"),
-        jmp_r(11),
-        'xa-air-rt-emit-tail-guard-x64-onto'
+        jmp_r(11)
     ).
+
+%% Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo` plus `rt_tail_guard`.
+xa_air_m4b_tramp_clo_ir_opts_a(Acc) ->
+    xa_air_rt_emit_tail_guard_x64_onto(xa_air_m4b_tramp_clo_ir_core_a(Acc)).
 
 %% Segment B of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo_vec`.
 xa_air_m4b_tramp_clo_ir_opts_b(Acc) ->
@@ -1815,6 +1852,44 @@ xa_air_m4b_patch_r15_try_loop(Ir, Acc) ->
             end
     end.
 
+%% Take instructions from forward IR `ir` up to `(0 stop-lbl)`, returning reversed onto `acc`.
+% local
+xa_air_m4b_take_until_lbl(Ir, StopLbl, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Ir)) andalso
+            (al_car(al_car(Ir)) =:= 0) andalso
+            (al_nth(1, al_car(Ir)) =:= StopLbl)) of
+            true -> Acc;
+            false -> xa_air_m4b_take_until_lbl(al_cdr(Ir), StopLbl, al_cons(al_car(Ir), Acc))
+        end
+    end.
+
+%% Emit only `rt_catch_barrier`, `rt_bad_ret`, and `rt_unwind_return` (without `rt_b_xa_try`), honoring `tc-r15-p`.
+xa_air_m4b_tramp_catch_only_ir_td(Acc, TcR15P) ->
+    Fwd = lists:reverse(xa_air_m4b_take_until_lbl(lists:reverse(xa_air_m4b_tramp_try_ir_a(nil)), "rt_b_xa_try", nil)),
+    case al_truthy(TcR15P) of
+        true ->
+            xa_asm(
+                xa_rev_prepend(xa_air_m4b_patch_r15_try_loop(Fwd, nil), Acc),
+                label("rt_m4b_ur_arena_r15"),
+                push(5),
+                mov_rr(5, 4),
+                push(7),
+                push(9),
+                and_ri(4, -16),
+                mov_rm(7, 9, 8),
+                mov_rr(6, 9),
+                call("rt_arena_unwind_to"),
+                lea_rm(4, 5, -16),
+                pop(9),
+                pop(7),
+                pop(5),
+                ret()
+            );
+        false -> xa_rev_prepend(Fwd, Acc)
+    end.
+
 %% Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
 %% selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 xa_air_m4b_tramp_try_unwind_ir_td(Acc, TcR15P, FfiP) ->
@@ -2267,9 +2342,140 @@ xa_air_m4b_tramp_shani_only_ir(Acc) ->
 xa_air_m4b_tramp_shani_ir(Acc) ->
     xa_air_m4b_tramp_shani_only_ir(xa_rt_crc32c_hw_onto(Acc)).
 
-%% Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
-xa_air_m4b_trampoline_ir_opts(CliMainP) ->
-    A0 = xa_air_m4b_tramp_start_prefix_ir(nil),
+%% Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`.
+xa_air_m4b_tramp_clone_only_ir(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_clone_thread"),
+        and_ri(2, -16),
+        sub_ri(2, 32),
+        mov_mr(2, 0, 7),
+        mov_mr(2, 8, 6),
+        mov_mr(2, 16, 1),
+        mov_ri(0, 0),
+        mov_mr(2, 24, 0),
+        mov_ri(7, 331520),
+        mov_rr(6, 2),
+        mov_ri(2, 0),
+        mov_ri(10, 0),
+        mov_ri(8, 0),
+        mov_ri(0, 56),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_parent"),
+        mov_rm(14, 4, 0),
+        mov_rm(15, 4, 8),
+        mov_rm(3, 4, 16),
+        add_ri(4, 32),
+        mov_ri(7, 4097),
+        mov_rr(6, 3),
+        mov_ri(0, 158),
+        syscall(),
+        cmp_ri(0, 0),
+        jcc("l", ".Lm4b_ct_fail"),
+        mov_gsr(0, 3),
+        mov_ri(5, 0),
+        mov_rgs(12, 16),
+        mov_rgs(13, 24),
+        mov_rgs(0, 504),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lm4b_ct_slok"),
+        mov_rr(0, 4),
+        sub_ri(0, 262144),
+        mov_gsr(504, 0),
+        label(".Lm4b_ct_slok"),
+        mov_rr(0, 14),
+        mov_rr(7, 15),
+        mov_ri(3, 7),
+        mov_ri(14, 7),
+        mov_ri(15, 7),
+        call_r(0),
+        xor_rr(7, 7),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_fail"),
+        mov_ri(7, 1),
+        mov_ri(0, 60),
+        syscall(),
+        label(".Lm4b_ct_parent"),
+        ret()
+    ).
+
+%% Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
+xa_air_m4b_tramp_sblj_raw_ir(Acc, TcR15P) ->
+    A1 = case al_truthy(TcR15P) of
+        true ->
+            xa_asm(
+                Acc,
+                label("rt_sb_longjmp"),
+                mov_rr(0, 7),
+                mov_rgs(5, 344),
+                mov_rgs(4, 352),
+                mov_rgs(3, 376),
+                mov_rgs(14, 384),
+                mov_rgs(11, 360),
+                jmp_r(11)
+            );
+        false ->
+            xa_asm(
+                Acc,
+                label("rt_sb_longjmp"),
+                mov_rr(0, 7),
+                mov_rgs(5, 344),
+                mov_rgs(4, 352),
+                mov_rgs(3, 376),
+                mov_rgs(14, 384),
+                mov_rgs(15, 392),
+                mov_rgs(11, 360),
+                jmp_r(11)
+            )
+    end,
+    xa_asm(
+        A1,
+        label("rt_jit_invoke_tramp"),
+        cmp_ri(1, 0),
+        jcc("ne", ".Lm4b_jit_raw_deny"),
+        mov_ri(0, 0),
+        mov_gsr(200, 0),
+        mov_rr(11, 7),
+        jmp(".Lm4b_cclo_unpack"),
+        label(".Lm4b_jit_raw_deny"),
+        mov_ri(0, 7),
+        ret()
+    ).
+
+%% Emit shaken x86-64 concurrency/sandbox trampolines for object builds (`--out-obj`).
+xa_air_m4b_tramp_par_sb_ir_shaken(Acc, TcR15P, AndroidP, CloneP, SbljP, FullSbP) ->
+    case al_truthy(FullSbP) of
+        true -> xa_air_m4b_tramp_par_sb_ir_td(Acc, TcR15P, AndroidP);
+        false -> A1 = case (not al_truthy(CloneP)) of
+            true -> Acc;
+            false -> case al_truthy(TcR15P) of
+                true -> xa_asm(Acc, label("rt_clone_thread"), mov_ri(0, -38), ret());
+                false -> xa_air_m4b_tramp_clone_only_ir(Acc)
+            end
+        end,
+        case al_truthy(SbljP) of
+            true -> xa_air_m4b_tramp_sblj_raw_ir(A1, TcR15P);
+            false -> A1
+        end
+    end.
+
+%% Assemble the x86-64 static ELF startup and trampoline prefix according to bitmask `mask`:
+%% 1=cli-main, 2=gc_entry, 4=try/unwind, 8=clone_thread, 16=full-sb-jit, 32=tail_guard, 64=call_clo_vec, 128=dashdash, 256=sblj+raw-jit, 512=crc32c.
+xa_air_m4b_trampoline_ir_mask(Mask) ->
+    CliMainP = (not ((Mask band 1) =:= 0)),
+    GcP = (not ((Mask band 2) =:= 0)),
+    TryP = (not ((Mask band 4) =:= 0)),
+    CloneP = (not ((Mask band 8) =:= 0)),
+    FullSbP = (not ((Mask band 16) =:= 0)),
+    TguardP = (not ((Mask band 32) =:= 0)),
+    CvecP = (not ((Mask band 64) =:= 0)),
+    DdP = (not ((Mask band 128) =:= 0)),
+    SbljP = (not ((Mask band 256) =:= 0)),
+    CrcP = (not ((Mask band 512) =:= 0)),
+    CatchP = (not ((Mask band 1024) =:= 0)),
+    A0 = xa_air_m4b_tramp_start_prefix_ir_opts(DdP, nil),
     A1 = xa_asm(
         A0,
         jcc(
@@ -2285,18 +2491,44 @@ xa_air_m4b_trampoline_ir_opts(CliMainP) ->
         true -> A2;
         false -> xa_air_m4b_tramp_start_generic_ir(A2)
     end,
-    A4 = xa_air_m4b_tramp_cli_helpers_ir(xa_air_m4b_tramp_start_exit_ir(A3)),
+    A4 = xa_air_m4b_tramp_cli_helpers_ir_opts(DdP, xa_air_m4b_tramp_start_exit_ir(A3)),
     A5 = case al_truthy(CliMainP) of
         true -> A4;
         false -> xa_air_m4b_tramp_cli_call_ir(A4)
     end,
-    lists:reverse(begin
-    _Th1 = A5,
-    _Th2 = xa_air_m4b_tramp_clo_ir(_Th1),
-    _Th3 = xa_air_m4b_tramp_try_unwind_ir(_Th2),
-    _Th4 = xa_air_m4b_tramp_par_sb_ir(_Th3),
-    xa_rt_crc32c_hw_onto(_Th4)
-end).
+    A6 = xa_air_m4b_tramp_clo_ir_shaken(A5, nil, GcP, TguardP, CvecP),
+    A7 = case al_truthy(TryP) of
+        true -> xa_air_m4b_tramp_try_unwind_ir(A6);
+        false -> case al_truthy(CatchP) of
+            true -> xa_air_m4b_tramp_catch_only_ir_td(A6, nil);
+            false -> A6
+        end
+    end,
+    A8 = case al_truthy(FullSbP) of
+        true -> xa_air_m4b_tramp_par_sb_ir(A7);
+        false -> B0 = case al_truthy(CloneP) of
+            true -> xa_air_m4b_tramp_clone_only_ir(A7);
+            false -> A7
+        end,
+        case al_truthy(SbljP) of
+            true -> xa_air_m4b_tramp_sblj_raw_ir(B0, nil);
+            false -> B0
+        end
+    end,
+    A9 = case al_truthy(CrcP) of
+        true -> xa_rt_crc32c_hw_onto(A8);
+        false -> xa_rt_crc32c_detect_onto(A8)
+    end,
+    lists:reverse(A9).
+
+%% Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
+xa_air_m4b_trampoline_ir_opts(CliMainP) ->
+    xa_air_m4b_trampoline_ir_mask(
+        case al_truthy(CliMainP) of
+            true -> 1023;
+            false -> 1022
+        end
+    ).
 
 %% General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 xa_air_m4b_trampoline_ir() ->

@@ -15,6 +15,15 @@ fun xaAirRtCoreData(): Any? {
         listOf("data", "rt_d_vec_open", "string", "#("),
         listOf("data", "rt_d_nil", "string", "nil"),
         listOf("data", "rt_d_t", "string", "t"),
+        listOf(
+            "data",
+            "rt_d_sym_t_obj",
+            "raw",
+            listOf(
+                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L
+            )
+        ),
         listOf("data", "rt_d_empty", "string", ""),
         listOf("data", "rt_d_quote", "string", "\""),
         listOf("data", "rt_d_esc_q", "string", "\\\""),
@@ -632,6 +641,61 @@ private fun xaAirRtCoreIoErrPart1b(): Any? {
             listOf("call-void", "rt_print_backtrace"),
             listOf("sys-void", "exit_group", 1L),
             listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_fatal_str_plain",
+            listOf(listOf("msg", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf("call-void", "rt_restore_heap_regs"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_err_pfx")),
+            listOf("call-void", "rt_write_cstr", 2L, "msg"),
+            listOf("call-void", "rt_fatal_nl", "msg"),
+            listOf("call-void", "rt_print_backtrace"),
+            listOf("sys-void", "exit_group", 1L),
+            listOf("ret")
+        ),
+        listOf("routine", "rt_freeze_noop", null, "->", null, listOf("attrs", "noguard"), listOf("ret")),
+        listOf(
+            "routine",
+            "rt_cli_noop_id",
+            listOf(listOf("x", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", "x")
+        ),
+        listOf(
+            "routine",
+            "rt_apply_list_zero",
+            listOf(listOf("clo", "val"), listOf("args", "val")),
+            "->",
+            listOf("val"),
+            listOf(
+                "if",
+                listOf("!=", listOf("val->i64", "args"), 7L),
+                listOf("progn", listOf("call-void", "rt_err_arity"), listOf("ret", listOf(null)))
+            ),
+            listOf("tailcall", "rt_call_clo", "clo", 0L, 0L)
+        ),
+        listOf(
+            "routine",
+            "rt_intern_t_only",
+            listOf(listOf("buf", "i64"), listOf("n", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let",
+                listOf(listOf("p", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sym_t_obj"))))),
+                listOf("store", "i64", "p", 0L, 8216L),
+                listOf("store", "val", "p", 8L, listOf("data", "rt_d_t")),
+                listOf("store", "i64", "p", 16L, 0L),
+                listOf("store", "i64", "p", 24L, 0L),
+                listOf("ret", listOf("i64->val", listOf("or", listOf("ptr->i64", "p"), 3L)))
+            )
         )
     )
 }

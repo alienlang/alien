@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense/4]).
 
@@ -885,9 +885,41 @@ xa_air_h2l_open_blk(Bname, Bparams, Battrs, St) ->
 xa_air_h2l_emit_inst(Ins, St) ->
     xa_air_h2l_st_push_inst(St, Ins).
 
+%% Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+% local
+xa_air_h2l_spec_print_term(Term, Kmap) ->
+    case ((not (Term =:= nil orelse Term =:= [])) andalso
+        (al_str(xa_air_term_op(Term)) =:= "tailcall.rt")) of
+        true ->
+            Args = xa_air_term_args(Term),
+            case ((is_list(Args) andalso Args =/= []) andalso
+                (xa_list_len(Args) =:= 2) andalso
+                (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym') andalso
+                al_truthy(begin
+                    Cn = al_str(xa_air_v_op_arg1(al_nth(0, Args))),
+                    ((Cn =:= "rt_b_print") orelse (Cn =:= "rt_b_print_err"))
+                end) andalso
+                al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "string"))) of
+                true ->
+                    Cn_1 = case (al_str(xa_air_v_op_arg1(al_nth(0, Args))) =:= "rt_b_print") of
+                        true -> "rt_b_print_str";
+                        false -> "rt_b_print_err_str"
+                    end,
+                    xa_air_mk_term(
+                        "tailcall.rt",
+                        [['imm-sym', Cn_1], al_nth(1, Args)],
+                        xa_air_term_src(Term),
+                        xa_air_term_attrs(Term)
+                    );
+                false -> Term
+            end;
+        false -> Term
+    end.
+
 %% Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 %% carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 xa_air_h2l_close_blk(Term, St) ->
+    Term_1 = xa_air_h2l_spec_print_term(Term, xa_air_h2l_st_kmap(St)),
     Hdr = al_at(St, 4),
     Insts0 = lists:reverse(xa_air_h2l_st_insts(St)),
     Battrs = case (Hdr =:= nil orelse Hdr =:= []) of
@@ -901,7 +933,7 @@ xa_air_h2l_close_blk(Term, St) ->
                 true ->
                     case al_truthy(xa_air_v_has_attr_p(Battrs, "cold")) of
                         true ->
-                            xa_air_h2l_b3_sink_term_p(Term);
+                            xa_air_h2l_b3_sink_term_p(Term_1);
                         false -> nil
                     end;
                 false -> nil
@@ -909,8 +941,8 @@ xa_air_h2l_close_blk(Term, St) ->
         false -> nil
     end,
     Rw = case al_truthy(B3P) of
-        true -> xa_air_h2l_b3_box_at_sink_l(Insts0, Term, F64m, St);
-        false -> [Insts0, Term, St]
+        true -> xa_air_h2l_b3_box_at_sink_l(Insts0, Term_1, F64m, St);
+        false -> [Insts0, Term_1, St]
     end,
     Fblk = case (Hdr =:= nil orelse Hdr =:= []) of
         true -> [nil, nil, al_nth(0, Rw), al_nth(1, Rw), nil];
@@ -1225,7 +1257,9 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                     (Rtn =:= "rt_b_mmap_file") orelse
                                                                     (Rtn =:= "rt_b_read_file") orelse
                                                                     (Rtn =:= "rt_b_bytes_concat") orelse
-                                                                    (Rtn =:= "rt_b_strbuf_to_str")) of
+                                                                    (Rtn =:= "rt_b_strbuf_to_str") orelse
+                                                                    (Rtn =:= "rt_b_print_str") orelse
+                                                                    (Rtn =:= "rt_b_print_err_str")) of
                                                                     true -> "string";
                                                                     false -> case ((Rtn =:= "rt_b_vec") orelse (Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
                                                                         true -> "vec";

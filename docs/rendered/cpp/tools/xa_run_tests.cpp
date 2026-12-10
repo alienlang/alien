@@ -4214,6 +4214,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p2b-native-diet",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p2bdiet",
+        xrt_aln_script(repo, "tests/compiler/p2b_native_diet_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "w13b-layout-sites",
       "",
       std::vector<AlVal>{

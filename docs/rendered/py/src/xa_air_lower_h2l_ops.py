@@ -4072,6 +4072,25 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         cat_p = al_equal(str(xa_air_v_op_arg1(nth(0, args))), "rt_ffi_copy_at")
         return xa_air_h2l_emit_ffi_copy(cat_p, args, orig_args, tail(xa_air_h2l_const_fixnum(nth((5 if al_truthy(cat_p) else 3), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0)
     elif (al_equal(op, "call.rt") and
+        ((dsts is None) or ((tail(dsts) is None) and ((d0ty is None) or al_equal(d0ty, "val")))) and
+        pairp(args) and
+        al_num_eq(xa_list_len(args), 2) and
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
+        al_truthy((
+            lambda cn:
+                (al_equal(cn, "rt_b_print") or al_equal(cn, "rt_b_print_err"))
+        )(str(xa_air_v_op_arg1(nth(0, args))))) and
+        al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "string"))):
+        cn = (
+            "rt_b_print_str"
+            if al_equal(str(xa_air_v_op_arg1(nth(0, args))), "rt_b_print")
+            else "rt_b_print_err_str"
+        )
+        return xa_air_h2l_emit_inst(
+            xa_air_mk_inst(dsts, "call.rt", [[sym("imm-sym"), cn], nth(1, args)], facts, src, attrs),
+            st0
+        )
+    elif (al_equal(op, "call.rt") and
         pairp(dsts) and
         (tail(dsts) is None) and
         ((d0ty is None) or al_equal(d0ty, "val")) and

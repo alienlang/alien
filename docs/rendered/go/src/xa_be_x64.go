@@ -889,6 +889,8 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_pidp") ||
 			alEqual(rtName, "rt_b_parse_lisp") ||
 			alEqual(rtName, "rt_b_par_run") ||
+			alEqual(rtName, "rt_b_print_str") ||
+			alEqual(rtName, "rt_b_print_err_str") ||
 			alEqual(rtName, "rt_b_proc_spawn") ||
 			alEqual(rtName, "rt_b_proc_read_line") ||
 			alEqual(rtName, "rt_b_proc_wait")) {

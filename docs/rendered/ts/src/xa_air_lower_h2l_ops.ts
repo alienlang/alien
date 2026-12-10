@@ -3809,6 +3809,25 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
     const catP = al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_ffi_copy_at");
     return xaAirH2lEmitFfiCopy(catP, args, origArgs, tail(xaAirH2lConstFixnum(nth((al_truthy(catP) ? 5n : 3n), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0);
   } else if ((al_equal(op, "call.rt") &&
+    ((dsts === null) || ((tail(dsts) === null) && ((d0ty === null) || al_equal(d0ty, "val")))) &&
+    pairp(args) &&
+    (xaListLen(args) === 2n) &&
+    al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
+    al_truthy((() => {
+      const cn = al_str(xaAirVOpArg1(nth(0n, args)));
+      return (al_equal(cn, "rt_b_print") || al_equal(cn, "rt_b_print_err"));
+    })()) &&
+    al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "string")))) {
+    const cn = (
+      al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_b_print")
+        ? "rt_b_print_str"
+        : "rt_b_print_err_str"
+    );
+    return xaAirH2lEmitInst(
+      xaAirMkInst(dsts, "call.rt", [[sym("imm-sym"), cn], nth(1n, args)], facts, src, attrs),
+      st0
+    );
+  } else if ((al_equal(op, "call.rt") &&
     pairp(dsts) &&
     (tail(dsts) === null) &&
     ((d0ty === null) || al_equal(d0ty, "val")) &&

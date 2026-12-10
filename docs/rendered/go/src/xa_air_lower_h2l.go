@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1119,9 +1119,38 @@ func xaAirH2lEmitInst(ins any, st any) any {
 	return xaAirH2lStPushInst(st, ins)
 }
 
+// Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+// local
+func xaAirH2lSpecPrintTerm(term any, kmap any) any {
+	if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "tailcall.rt")) {
+		args := xaAirTermArgs(term)
+		if (pairp(args) &&
+			(xaListLen(args) == 2) &&
+			alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
+			alTruthy(func() any {
+				cn := alStr(xaAirVOpArg1(nth(0, args)))
+				return (alEqual(cn, "rt_b_print") || alEqual(cn, "rt_b_print_err"))
+			}()) &&
+			alTruthy(xaAirH2lOpIsKindP(nth(1, args), kmap, "string"))) {
+			cn := func() any { if alEqual(alStr(xaAirVOpArg1(nth(0, args))), "rt_b_print") { return "rt_b_print_str" }; return "rt_b_print_err_str" }()
+			return xaAirMkTerm(
+				"tailcall.rt",
+				[]any{[]any{alSym("imm-sym"), cn}, nth(1, args)},
+				xaAirTermSrc(term),
+				xaAirTermAttrs(term),
+			)
+		} else {
+			return term
+		}
+	} else {
+		return term
+	}
+}
+
 // Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 // carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 func xaAirH2lCloseBlk(term any, st any) any {
+	term_2 := xaAirH2lSpecPrintTerm(term, xaAirH2lStKmap(st))
 	hdr := alVecRef(st, 4)
 	insts0 := reverse(xaAirH2lStInsts(st))
 	battrs := func() any { if (hdr == nil) { return nil }; return alVecRef(hdr, 2) }()
@@ -1132,12 +1161,12 @@ func xaAirH2lCloseBlk(term any, st any) any {
 			return alAnd(
 				(alLen(f64m) > 0),
 				func() any {
-					return alAnd(xaAirVHasAttrP(battrs, "cold"), func() any { return xaAirH2lB3SinkTermP(term) })
+					return alAnd(xaAirVHasAttrP(battrs, "cold"), func() any { return xaAirH2lB3SinkTermP(term_2) })
 				},
 			)
 		},
 	)
-	rw := func() any { if alTruthy(b3P) { return xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) }; return []any{insts0, term, st} }()
+	rw := func() any { if alTruthy(b3P) { return xaAirH2lB3BoxAtSinkL(insts0, term_2, f64m, st) }; return []any{insts0, term_2, st} }()
 	fblk := func() any { if (hdr == nil) { return []any{nil, nil, nth(0, rw), nth(1, rw), nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), nth(0, rw), nth(1, rw), battrs} }()
 	return xaAirH2lStAddFblk(nth(2, rw), fblk)
 }
@@ -1456,7 +1485,9 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_mmap_file") ||
 			alEqual(rtn, "rt_b_read_file") ||
 			alEqual(rtn, "rt_b_bytes_concat") ||
-			alEqual(rtn, "rt_b_strbuf_to_str")) {
+			alEqual(rtn, "rt_b_strbuf_to_str") ||
+			alEqual(rtn, "rt_b_print_str") ||
+			alEqual(rtn, "rt_b_print_err_str")) {
 			return "string"
 		} else if (alEqual(rtn, "rt_b_vec") || alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
 			return "vec"

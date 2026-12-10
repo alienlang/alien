@@ -6446,6 +6446,29 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_14():
                 [sym("call-void"), "rt_w2p_sym_young_clear"],
                 [sym("ret"), 1]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_freeze_soft_init",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0],
+                    0
+                ],
+                [sym("ret")]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_w1s_promote_init_prefix"], 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0, 1]
+            ],
+            [sym("ret")]
         ]
     ]
 

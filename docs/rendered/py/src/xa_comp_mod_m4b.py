@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -662,18 +662,37 @@ def xa_air_m4b_static_rt_roots():
         "rt_print_profile"
     ]
 
+# Minimal startup roots for compact shaken static ELFs (`dd-p` adds `m4b_parse_cli_dashdash` deps when `cli-args` is live).
+def xa_air_m4b_static_rt_roots_compact(dd_p):
+    base = [
+        "rt_intern_buf",
+        "rt_freeze_const_globals",
+        "rt_sigaction_ign_pipe",
+        "rt_init_main_stk",
+        "rt_w1s_init_heap",
+        "rt_find_export",
+        "rt_write_cstr",
+        "rt_write_all",
+        "rt_cli_env_telemetry",
+        "rt_print_profile",
+        "rt_fatal_str",
+        "rt_call_clo"
+    ]
+    if al_truthy(dd_p):
+        return cons("rt_w1s_str_from_cstr", cons("rt_b_cons", base))
+    else:
+        return base
+
 # Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
 def xa_air_m4b_generic_cli_roots():
     return [
-        "rt_b_format_sexp",
-        "rt_b_string_to_number",
-        "rt_b_number_to_string",
         "rt_cstr_to_num",
         "rt_b_parse_lisp",
         "rt_cli_args_list",
-        "rt_b_car",
         "rt_apply_list",
-        "rt_w2s_cstr_len",
+        "rt_w1s_str_from_cstr",
+        "rt_b_cons",
+        "rt_b_reverse",
         "rt_cli_file_arg",
         "rt_cli_aln_file_arg",
         "rt_cli_aln_manifest",
@@ -682,6 +701,138 @@ def xa_air_m4b_generic_cli_roots():
         "rt_cli_run_comp_daemon",
         "rt_cli_emit_result"
     ]
+
+# Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+# local
+def xa_air_m4b_exports_arity_loop(names, cmod, funs, mode):
+    if (names is None):
+        return al_eq(mode, sym("zero"))
+    else:
+        nm = head(names)
+        if (not al_truthy(xa_air_m4b_export_p(cmod, nm))):
+            return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+        else:
+            rec = xa_sb_get_val(nm, funs)
+            ar = (nth(1, rec) if pairp(rec) else -1)
+            if al_eq(mode, sym("zero")):
+                if (numberp(ar) and al_num_eq(ar, 0)):
+                    return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                else:
+                    return None
+            elif (numberp(ar) and (al_num_eq(ar, 2) or al_num_eq(ar, -1))):
+                return True
+            else:
+                return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+
+# True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
+def xa_air_m4b_exports_all_zero_p(cmod):
+    return (
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("zero"))
+        if (not (cmod is None))
+        else None
+    )
+
+# True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
+def xa_air_m4b_exports_has_repl_step_p(cmod):
+    return (
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("repl"))
+        if (not (cmod is None))
+        else None
+    )
+
+# Compute the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime set `rt-kept`, `u-refs`, and `bclo-refs0`.
+def xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0):
+    m0 = (1 if al_truthy(cli_main_p) else 0)
+    m1 = ((m0 | 2) if al_truthy(xa_sb_has_p("rt_gc_run", rt_kept)) else m0)
+    try_p = al_or(
+        xa_sb_has_p("rt_b_xa_try", rt_kept),
+        lambda: al_or(
+            xa_air_rt_refs_use_try_p(u_refs),
+            lambda: al_or(
+                xa_sb_has_p("rt_w2p_try_fresh_arena", rt_kept),
+                lambda: xa_sb_has_p("rt_w2p_exec_future_inline_try", rt_kept)
+            )
+        )
+    )
+    catch_p = (
+        al_or(
+            xa_sb_has_p("rt_catch_barrier", rt_kept),
+            lambda: al_or(
+                xa_sb_has_p("rt_unwind_return", rt_kept),
+                lambda: al_or(
+                    xa_sb_has_p("rt_bad_ret", rt_kept),
+                    lambda: al_or(
+                        xa_sb_has_p("rt_w2p_call_clo_barrier", rt_kept),
+                        lambda: al_or(
+                            xa_air_rt_in_list_p("rt_catch_barrier", u_refs),
+                            lambda: xa_air_rt_in_list_p("rt_unwind_return", u_refs)
+                        )
+                    )
+                )
+            )
+        )
+        if (not al_truthy(try_p))
+        else None
+    )
+    m2 = ((m1 | 4) if al_truthy(try_p) else ((m1 | 1024) if al_truthy(catch_p) else m1))
+    m3 = (
+        (m2 | 8)
+        if (al_truthy(xa_sb_has_p("rt_clone_thread", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_pal_spawn_thread", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_pal_thread_spawn", rt_kept)))
+        else m2
+    )
+    m4 = (
+        (m3 | 32)
+        if (al_truthy(xa_sb_has_p("rt_tail_guard", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_tail_guard_chk", rt_kept)) or
+            al_truthy(xa_air_rt_in_list_p("rt_tail_guard", u_refs)))
+        else m3
+    )
+    m5 = (
+        (m4 | 64)
+        if (al_truthy(xa_sb_has_p("rt_call_clo_vec", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_b_apply", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_w1s_apply", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_apply_list", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_apply_list_plain", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_w2p_task_vec_entry", rt_kept)) or
+            al_truthy(xa_sb_has_p("rt_call_clo_task_vec", rt_kept)))
+        else m4
+    )
+    m6 = (
+        (m5 | 128)
+        if (al_truthy(xa_sb_has_p("rt_b_cli_args", rt_kept)) or
+            al_truthy(xa_air_rt_in_list_p("rt_b_cli_args", u_refs)) or
+            al_truthy(xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0)))
+        else m5
+    )
+    sblj_p = (
+        try_p
+        if al_truthy(try_p)
+        else al_or(
+            xa_sb_has_p("rt_fatal_str", rt_kept),
+            lambda: al_or(
+                xa_sb_has_p("rt_b_error", rt_kept),
+                lambda: al_or(
+                    xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
+                    lambda: al_or(
+                        xa_sb_has_p("rt_sb_longjmp", rt_kept),
+                        lambda: al_or(
+                            xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
+                            lambda: xa_sb_has_p("rt_w2p_actor_catch", rt_kept)
+                        )
+                    )
+                )
+            )
+        )
+    )
+    m7 = ((m6 | 256) if al_truthy(sblj_p) else m6)
+    if (al_truthy(xa_sb_has_p("rt_crc32c_raw", rt_kept)) or
+        al_truthy(xa_sb_has_p("rt_crc32c_hw", rt_kept))):
+        return (m7 | 512)
+    else:
+        return m7
 
 # Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 def xa_air_m4b_export_p(cmod, nm):
@@ -2206,29 +2357,69 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
         else:
             return xa_air_rt_full_raw_and_lbl_map()
     else:
-        er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None)
-        er1 = (
-            er0
-            if al_truthy(compact_p)
-            else cons("rt_cstr_to_num", cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", er0)))
+        cli_main_p = xa_air_m4b_main_export_p(cmod0b)
+        dd_p = al_or(
+            xa_air_rt_in_list_p("rt_b_cli_args", u_refs),
+            lambda: xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0)
         )
-        extra_roots = (xa_rev_prepend(has_quos_p, er1) if pairp(has_quos_p) else (er1 if (has_quos_p is None) else cons(
+        bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, None)
+        init_q = xa_air_rt_scan_quos_roots(
+            xa_cmod_xcmquos(cmod0b),
+            True,
+            (None if (xa_cmod_xcmbigord(cmod0b) is None) else ["rt_cstr_to_num"])
+        )
+        q_extra = (has_quos_p if pairp(has_quos_p) else (None if (has_quos_p is None) else [
             "rt_w2s_qs_prefault",
-            cons(
-                "rt_w2s_qs_pf_kick",
+            "rt_w2s_qs_pf_kick",
+            "rt_w2p_alloc_vec_nil",
+            "rt_b_cons",
+            "rt_b_map_from_pairs",
+            "rt_b_f64",
+            "rt_cstr_to_num"
+        ]))
+        u_all = xa_append_fast(bclo_fns, xa_append_fast(init_q, q_extra))
+        er0 = (
+            (
+                lambda sb:
+                    (
+                        lambda s1:
+                            xa_rev_prepend(u_all, s1)
+                    )((sb if al_truthy(cli_main_p) else xa_rev_prepend(xa_air_m4b_generic_cli_roots(), sb)))
+            )(xa_air_m4b_static_rt_roots_compact(dd_p))
+            if al_truthy(compact_p)
+            else xa_rev_prepend(
+                q_extra,
                 cons(
-                    "rt_w2p_alloc_vec_nil",
-                    cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er1))))
+                    "rt_cstr_to_num",
+                    cons(
+                        "rt_b_f64",
+                        cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
+                    )
                 )
             )
-        )))
+        )
         roots = (
-            extra_roots
-            if al_truthy(xa_air_m4b_main_export_p(cmod0b))
-            else xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots, compact_p)
+            er0
+            if al_truthy(cli_main_p)
+            else xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, er0, compact_p)
         )
         daemon_p = xa_air_m4b_daemon_export_p(cmod0b)
-        alts = (xa_air_rt_compact_elf_alts(u_refs, roots, daemon_p) if al_truthy(compact_p) else None)
+        all_zero_p = (xa_air_m4b_exports_all_zero_p(cmod0b) if (not al_truthy(cli_main_p)) else None)
+        has_repl_p = (xa_air_m4b_exports_has_repl_step_p(cmod0b) if (not al_truthy(cli_main_p)) else None)
+        alts = (
+            xa_air_rt_compact_elf_alts_ext(
+                u_refs,
+                u_all,
+                roots,
+                daemon_p,
+                cmod0b,
+                cli_main_p,
+                all_zero_p,
+                has_repl_p
+            )
+            if al_truthy(compact_p)
+            else None
+        )
         par_p = al_or(xa_air_rt_refs_use_par_p(u_refs), lambda: xa_air_rt_refs_use_par_p(roots))
         link_mode = (cons(sym("compact"), alts) if al_truthy(compact_p) else True)
         fast = (
@@ -2240,19 +2431,18 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
             return fast
         else:
             r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, link_mode, index)
-            nm1 = xa_air_rt_rform_names_map(nth(1, r1), {})
-            if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and
-                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))):
-                r2 = xa_air_rt_shaken_raw_from_refs_opts(
+            v1 = nth(4, r1)
+            if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v1)) and
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", v1)))):
+                return xa_air_rt_shaken_raw_from_refs_opts(
                     "x86-64",
                     u_refs,
                     cons("rt_sandbox_worker_main", roots),
                     link_mode,
                     index
                 )
-                return xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})])
             else:
-                return xa_append_fast(r1, [nm1])
+                return r1
 
 # Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 # local
@@ -2263,13 +2453,18 @@ def xa_air_m4b_select_rt_tmpl_alts(index, u_refs, roots, bclo_tbl, prep, compact
     else:
         rnames = head(li)
         recs = nth(2, li)
-        wl0 = xa_air_m4b_tmpl_err_roots(
-            rnames,
-            xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
+        wl0 = (
+            xa_rev_prepend(xa_air_rt_compact_core_roots(), xa_rev_prepend(roots, u_refs))
+            if al_truthy(compact_p)
+            else xa_air_m4b_tmpl_err_roots(
+                rnames,
+                xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
+            )
         )
         seed = (
             al_at(prep, 4)
-            if ((not (prep is None)) and
+            if ((not al_truthy(compact_p)) and
+                (not (prep is None)) and
                 (not (al_at(prep, 4) is None)) and
                 al_eq(compact_p, al_at(prep, 7)) and
                 (not al_truthy(par_p)))
@@ -2284,7 +2479,7 @@ def xa_air_m4b_select_rt_tmpl_alts(index, u_refs, roots, bclo_tbl, prep, compact
             else v0
         )
         kept = (None if (v1 is None) else xa_air_m4b_tmpl_kept(rnames, v1, recs, None))
-        if (xa_list_len(kept) < 48):
+        if (xa_list_len(kept) < 2):
             return None
         elif (prep is None):
             pal = xa_air_rt_pal_data()
@@ -2325,14 +2520,15 @@ def xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p
     rt_fn_lbl_map = nth(3, raw)
     rt_kept = (None if al_truthy(uses_jit_p) else nth(4, raw))
     cli_main_p = (xa_air_m4b_main_export_p(cmod0b) if (not al_truthy(uses_jit_p)) else None)
-    sst1a = (
-        al_at(prep, 0)
-        if ((not (prep is None)) and (not al_truthy(jit_note_p)) and al_equal(cli_main_p, al_at(prep, 6)))
-        else xa_stream_add_ir(
-            xa_air_m4b_trampoline_ir_opts(cli_main_p),
-            4194304,
-            xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else xa_elf_code_off()), None)
-        )
+    tramp_ir = (
+        xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0))
+        if (al_truthy(compact_p) and (not al_truthy(uses_jit_p)))
+        else xa_air_m4b_trampoline_ir_opts(cli_main_p)
+    )
+    sst1a = xa_stream_add_ir(
+        tramp_ir,
+        4194304,
+        xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else xa_elf_code_off()), None)
     )
     sst1 = (
         xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
@@ -2495,7 +2691,7 @@ def xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preem
                                                                                                                                                     [fn_lbl_map, cmod0b, data_map, lmod]
                                                                                                                                             )(xa_air_mk_mod("module", mod_data, lfuncs, ["target-independent"]))
                                                                                                                                     )(xa_air_build_data_map_loop(mod_data, {}))
-                                                                                                                            )(xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
+                                                                                                                            )(xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)))
                                                                                                                     )(xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0))
                                                                                                             )(tail(mpr))
                                                                                                     )(head(mpr))
@@ -2543,7 +2739,7 @@ def xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preem
                                                                 (
                                                                     lambda cmod0b:
                                                                         [fn_lbl_map, cmod0b, data_map, lmod]
-                                                                )(xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
+                                                                )(xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)))
                                                         )(xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0))
                                                 )(xa_air_mod_funcs(lmod))
                                         )(xa_air_opt_compile_hmod(None, hmod))
@@ -3860,7 +4056,7 @@ def xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, verif
     lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (inline_p if al_truthy(inline_p) else no_inl))
     lfuncs0 = xa_air_mod_funcs(lmod0)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
+    cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0))
     lmod = (
         lmod0
         if (prof is None)
@@ -4068,7 +4264,7 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
     lmod = xa_air_opt_compile_hmod(None, hmod)
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+    cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
     _verify = xa_air_m4b_verify_user(lmod)
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
     bclo_tbl = xa_air_rt_bclo_table()
@@ -4077,7 +4273,7 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
     q_roots = xa_air_m4b_mod_init_roots(lfuncs, mod_data)
     raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, q_roots, bclo_tbl, index, None, True)
     cli_main_p = xa_air_m4b_main_export_p(cmod0b)
-    tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p)
+    tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, nth(4, raw), u_refs, bclo_refs0))
     stub_ir = xa_air_m4b_nonjit_stubs_ir(nth(4, raw))
     sst1a = xa_stream_add_ir(tramp_ir, 4194304, xa_stream_new(xa_elf_code_off(), None))
     sst1 = (sst1a if (stub_ir is None) else xa_stream_add_ir(stub_ir, 4194304, sst1a))
@@ -4126,7 +4322,8 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
     tbl3 = al_at(parts, 1)
     fpre = xa_be_x64_fpx_user_table()
     raw_items = xa_m4b_img_collect_items(tramp_ir, stub_ir, nth(4, raw), lfuncs, fn_lbl_map, fpre, tbl3, al_wrap((4194304 + al_at(parts, 2))))
-    err_roots = xa_air_m4b_tmpl_err_roots(xa_air_rt_shake_core_roots(), None)
+    core_roots = xa_air_rt_compact_core_roots()
+    err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None)
     ctx = [
         sym("rt-air-ctx"),
         elf_bytes,
@@ -4141,7 +4338,7 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
         udata,
         bsssize,
         raw_items,
-        xa_air_rt_shake_core_roots(),
+        core_roots,
         err_roots,
         None,
         nth(2, sstf),

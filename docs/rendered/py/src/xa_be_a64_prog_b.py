@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -53,15 +53,75 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_be_a64_trampoline_ir():
     return xa_be_a64_trampoline_ir_opts(None)
 
-# Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
-def xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p):
+# Slice `xa-be-a64-tramp-core-ir` down to only the live trampoline sections (`rt_call_clo` always kept for `.La_cclo_regs`).
+# local
+def xa_be_a64_slice_core_loop(ir, gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, keep, acc):
+    if (ir is None):
+        return reverse(acc)
+    else:
+        ins = head(ir)
+        if (pairp(ins) and al_eq(head(ins), sym("lbl"))):
+            nm = nth(1, ins)
+            if al_equal(nm, "rt_gc_entry"):
+                return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, gc_p, (cons(ins, acc) if al_truthy(gc_p) else acc))
+            elif al_equal(nm, "rt_call_clo"):
+                return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, True, cons(ins, acc))
+            elif al_equal(nm, "rt_tail_guard"):
+                return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, tguard_p, (cons(ins, acc) if al_truthy(tguard_p) else acc))
+            elif al_equal(nm, "rt_call_clo_vec"):
+                return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, cvec_p, (cons(ins, acc) if al_truthy(cvec_p) else acc))
+            elif al_equal(nm, "rt_clone_thread"):
+                if (not al_truthy(clone_p)):
+                    return reverse(acc)
+                elif al_truthy(strip_clone_p):
+                    return reverse(cons([sym("ret")], cons([sym("movn"), 0, 0, 0], cons(ins, acc))))
+                else:
+                    return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, True, cons(ins, acc))
+            else:
+                return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, keep, (cons(ins, acc) if al_truthy(keep) else acc))
+        else:
+            return xa_be_a64_slice_core_loop(tail(ir), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, keep, (cons(ins, acc) if al_truthy(keep) else acc))
+
+# Drop leading AArch64 IR forms until `(lbl start-lbl)` is reached.
+# local
+def xa_be_a64_drop_until_lbl(ir, start_lbl):
+    if (ir is None):
+        return None
+    elif (pairp(head(ir)) and
+        al_eq(head(head(ir)), sym("lbl")) and
+        al_equal(nth(1, head(ir)), start_lbl)):
+        return ir
+    else:
+        return xa_be_a64_drop_until_lbl(tail(ir), start_lbl)
+
+# Emit only AArch64 `rt_bad_ret` and `rt_unwind_return` (without `rt_b_xa_try`), saving ~1.2 KB on `--lib` objects.
+def xa_be_a64_tramp_catch_only_ir():
+    return xa_be_a64_drop_until_lbl(xa_be_a64_tramp_try_ir_c(), "rt_bad_ret")
+
+# Emit shaken AArch64 core trampolines (`rt_gc_entry`, `rt_call_clo`, `rt_tail_guard`, `rt_call_clo_vec`, `rt_clone_thread`).
+def xa_be_a64_tramp_core_ir_shaken(gc_p, tguard_p, cvec_p, clone_p, strip_clone_p):
+    return xa_be_a64_slice_core_loop(xa_be_a64_tramp_core_ir(), gc_p, tguard_p, cvec_p, clone_p, strip_clone_p, True, None)
+
+# Assemble shaken AArch64 static-ELF trampolines omitting dead GC, try/unwind, clone, tail-guard, dashdash, and sandbox paths.
+def xa_be_a64_trampoline_ir_shaken_ext(cli_main_p, dd_p, gc_p, try_p, catch_p, clone_p, sblj_p, full_sb_p, tguard_p, cvec_p, shani_p, crc32c_p):
     return xa_append_fast(
-        xa_be_a64_tramp_start_ir_opts(cli_main_p),
+        xa_be_a64_tramp_start_ir_opts_dd(cli_main_p, dd_p),
         xa_append_fast(
-            xa_be_a64_tramp_core_ir(),
-            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p))
+            xa_be_a64_tramp_core_ir_shaken(gc_p, tguard_p, cvec_p, clone_p, None),
+            xa_append_fast(
+                (xa_be_a64_tramp_try_ir() if al_truthy(try_p) else (xa_be_a64_tramp_catch_only_ir() if al_truthy(catch_p) else None)),
+                (
+                    xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p)
+                    if al_truthy(full_sb_p)
+                    else xa_be_a64_tramp_sb_raw_ir(sblj_p, shani_p, crc32c_p, True)
+                )
+            )
         )
     )
+
+# Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+def xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p):
+    return xa_be_a64_trampoline_ir_shaken_ext(cli_main_p, True, True, True, None, True, True, True, True, True, shani_p, crc32c_p)
 
 # Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
 def xa_be_a64_trampoline_ir_opts(cli_main_p):
@@ -862,8 +922,32 @@ def xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, cli_main_p):
     r2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod0c), None, r1)
     return r2
 
-# Emit minimal exit/ret stubs for `rt_sandbox_worker_main` / `rt_w2s_jit_cli_*` when JIT was shaken out.
-def xa_be_a64_unused_jit_cli_stubs(rt_mod):
+# Build compact AArch64 ELF shaker roots plus exact user+init+bclo list `u-all`, returning `(roots . u-all)`.
+# local
+def xa_be_a64_extra_roots_compact(cmod0c, u_refs, bclo_refs0, bclo_flbls, uses_jit_p, cli_main_p):
+    dd_p = al_or(
+        xa_air_rt_in_list_p("rt_b_cli_args", u_refs),
+        lambda: xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0)
+    )
+    init_q = xa_air_rt_scan_quos_roots(
+        xa_cmod_xcmquos(cmod0c),
+        None,
+        (None if (xa_cmod_xcmbigord(cmod0c) is None) else ["rt_cstr_to_num"])
+    )
+    u_all = xa_append_fast(bclo_flbls, init_q)
+    sb = xa_air_m4b_static_rt_roots_compact(dd_p)
+    gen = cons("rt_b_string_to_number", cons("rt_b_car", cons("rt_b_cdr", xa_air_m4b_generic_cli_roots())))
+    r0 = (sb if al_truthy(cli_main_p) else xa_rev_prepend(gen, sb))
+    r1 = (
+        cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0)))
+        if al_truthy(uses_jit_p)
+        else r0
+    )
+    return cons(xa_rev_prepend(u_all, r1), u_all)
+
+# Emit minimal exit/ret/branch stubs for shaken-out JIT/CLI/alias entries referenced in `ref-m` (nil = emit all).
+# local
+def xa_be_a64_unused_jit_cli_stubs_live(rt_mod, ref_m):
     fns = xa_air_mod_funcs(rt_mod)
     s0 = (
         [
@@ -872,7 +956,8 @@ def xa_be_a64_unused_jit_cli_stubs(rt_mod):
             [sym("movz"), 8, 94, 0],
             [sym("svc"), 0]
         ]
-        if (xa_air_rt_find_fn(fns, "rt_sandbox_worker_main") is None)
+        if ((xa_air_rt_find_fn(fns, "rt_sandbox_worker_main") is None) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_sandbox_worker_main", ref_m))))
         else None
     )
     s1 = (
@@ -881,16 +966,22 @@ def xa_be_a64_unused_jit_cli_stubs(rt_mod):
             cons([sym("movz"), 0, 1, 0], cons([sym("movz"), 8, 94, 0], cons([sym("svc"), 0], s0)))
         )
         if ((xa_air_rt_find_fn(fns, "rt_w2s_jit_cli_exec") is None) and
-            (xa_air_rt_find_fn(fns, "rt_aot_jit_cli_exec") is None))
+            (xa_air_rt_find_fn(fns, "rt_aot_jit_cli_exec") is None) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_w2s_jit_cli_exec", ref_m))))
         else s0
     )
     s2 = (
         cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
-        if (xa_air_rt_find_fn(fns, "rt_w2s_jit_cli_cleanup") is None)
+        if ((xa_air_rt_find_fn(fns, "rt_w2s_jit_cli_cleanup") is None) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", ref_m))))
         else s1
     )
     alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts())
-    return xa_be_a64_standalone_jit_stubs(alts, fns, s2)
+    return xa_be_a64_standalone_jit_stubs_live(alts, fns, ref_m, {}, s2)
+
+# Emit minimal exit/ret stubs for `rt_sandbox_worker_main` / `rt_w2s_jit_cli_*` when JIT was shaken out.
+def xa_be_a64_unused_jit_cli_stubs(rt_mod):
+    return xa_be_a64_unused_jit_cli_stubs_live(rt_mod, None)
 
 # Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
 # local
@@ -993,20 +1084,36 @@ def xa_be_a64_rt_data_shaken(bclo_refs, jit_syms, live_lbls):
     else:
         return xa_be_a64_shake_rt_data_loop(base, live_lbls, None, None, None, None)
 
-# Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
+# Route original ABI entries to retained standalone alternatives when absent from `fns` and referenced in `ref-m`.
 # local
-def xa_be_a64_standalone_jit_stubs(alts, fns, acc):
+def xa_be_a64_standalone_jit_stubs_live(alts, fns, ref_m, seen, acc):
     if (alts is None):
         return acc
     else:
         edge = head(alts)
-        next = (
-            cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
-            if (al_truthy(xa_air_rt_find_fn(fns, tail(edge))) and
-                (not al_truthy(xa_air_rt_find_fn(fns, head(edge)))))
-            else acc
+        orig = head(edge)
+        alt = tail(edge)
+        emit_p = (
+            (
+                (
+                    al_bool((not al_truthy(xa_air_rt_find_fn(fns, orig))))
+                    if al_truthy(xa_air_rt_find_fn(fns, alt))
+                    else None
+                )
+                if al_truthy((True if (ref_m is None) else xa_sb_has_p(orig, ref_m)))
+                else None
+            )
+            if (not al_truthy(xa_sb_has_p(orig, seen)))
+            else None
         )
-        return xa_be_a64_standalone_jit_stubs(tail(alts), fns, next)
+        next = (cons([sym("lbl"), orig], cons([sym("b"), alt], acc)) if al_truthy(emit_p) else acc)
+        seen1 = (xa_sb_put(orig, True, seen) if al_truthy(emit_p) else seen)
+        return xa_be_a64_standalone_jit_stubs_live(tail(alts), fns, ref_m, seen1, next)
+
+# Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
+# local
+def xa_be_a64_standalone_jit_stubs(alts, fns, acc):
+    return xa_be_a64_standalone_jit_stubs_live(alts, fns, None, {}, acc)
 
 # Insert a chunk's string symbol definitions into a defined-label lookup set.
 def xa_be_a64_collect_sdefs_into(sdefs, tbl):
@@ -1022,24 +1129,35 @@ def xa_be_a64_collect_chunks_lbls(chunks, tbl):
     else:
         return xa_be_a64_collect_chunks_lbls(tail(chunks), xa_be_a64_collect_sdefs_into(nth(3, head(chunks)), tbl))
 
-# Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`.
+# Route original ABI entries to retained standalone alternatives using O(1) membership map `names-m` and `ref-m`.
 # local
-def xa_be_a64_standalone_jit_stubs_m(alts, names_m, acc):
+def xa_be_a64_standalone_jit_stubs_live_m(alts, names_m, ref_m, seen, acc):
     if (alts is None):
         return acc
     else:
         edge = head(alts)
-        next = (
-            cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
-            if (al_truthy(xa_sb_has_p(tail(edge), names_m)) and
-                (not al_truthy(xa_sb_has_p(head(edge), names_m))))
-            else acc
+        orig = head(edge)
+        alt = tail(edge)
+        emit_p = (
+            (
+                (
+                    al_bool((not al_truthy(xa_sb_has_p(orig, names_m))))
+                    if al_truthy(xa_sb_has_p(alt, names_m))
+                    else None
+                )
+                if al_truthy((True if (ref_m is None) else xa_sb_has_p(orig, ref_m)))
+                else None
+            )
+            if (not al_truthy(xa_sb_has_p(orig, seen)))
+            else None
         )
-        return xa_be_a64_standalone_jit_stubs_m(tail(alts), names_m, next)
+        next = (cons([sym("lbl"), orig], cons([sym("b"), alt], acc)) if al_truthy(emit_p) else acc)
+        seen1 = (xa_sb_put(orig, True, seen) if al_truthy(emit_p) else seen)
+        return xa_be_a64_standalone_jit_stubs_live_m(tail(alts), names_m, ref_m, seen1, next)
 
-# Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`.
+# Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`, filtered by `ref-m`.
 # local
-def xa_be_a64_unused_jit_cli_stubs_m(names_m):
+def xa_be_a64_unused_jit_cli_stubs_live_m(names_m, ref_m):
     s0 = (
         [
             [sym("lbl"), "rt_sandbox_worker_main"],
@@ -1047,7 +1165,8 @@ def xa_be_a64_unused_jit_cli_stubs_m(names_m):
             [sym("movz"), 8, 94, 0],
             [sym("svc"), 0]
         ]
-        if (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names_m)))
+        if ((not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names_m))) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_sandbox_worker_main", ref_m))))
         else None
     )
     s1 = (
@@ -1056,16 +1175,18 @@ def xa_be_a64_unused_jit_cli_stubs_m(names_m):
             cons([sym("movz"), 0, 1, 0], cons([sym("movz"), 8, 94, 0], cons([sym("svc"), 0], s0)))
         )
         if ((not al_truthy(xa_sb_has_p("rt_w2s_jit_cli_exec", names_m))) and
-            (not al_truthy(xa_sb_has_p("rt_aot_jit_cli_exec", names_m))))
+            (not al_truthy(xa_sb_has_p("rt_aot_jit_cli_exec", names_m))) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_w2s_jit_cli_exec", ref_m))))
         else s0
     )
     s2 = (
         cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
-        if (not al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", names_m)))
+        if ((not al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", names_m))) and
+            ((ref_m is None) or al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", ref_m))))
         else s1
     )
     alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts())
-    return xa_be_a64_standalone_jit_stubs_m(alts, names_m, s2)
+    return xa_be_a64_standalone_jit_stubs_live_m(alts, names_m, ref_m, {}, s2)
 
 # Filter label list `ks` to those registered in builtin closure table `bclo-tbl`.
 # local
@@ -1095,7 +1216,11 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0)
     modf = head(ipr)
     init_ir = tail(ipr)
-    jit_stubs = (None if al_truthy(uses_jit_p) else (xa_be_a64_unused_jit_cli_stubs_m(xa_air_rt_rform_names_map(nth(1, rt_pr), {})) if al_truthy(raw_p) else xa_be_a64_unused_jit_cli_stubs(rt_mod)))
+    rt_names_m = (
+        xa_air_rt_rform_names_map(nth(1, rt_pr), {})
+        if ((not al_truthy(uses_jit_p)) and al_truthy(raw_p))
+        else None
+    )
     cli_main_p = (xa_air_m4b_main_export_p(cmod0c) if (not al_truthy(uses_jit_p)) else None)
     rt_refs = (
         None
@@ -1105,7 +1230,67 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     bclo_refs_f = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else (xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) if al_truthy(raw_p) else xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf))))
     shani_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_sha256_blocks_shani", rt_refs))
     crc32c_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_crc32c_hw", rt_refs))
-    pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p), jit_stubs)
+    gc_p = (
+        uses_jit_p
+        if al_truthy(uses_jit_p)
+        else (
+            xa_sb_has_p("rt_gc_run", rt_names_m)
+            if al_truthy(raw_p)
+            else al_bool((not (xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run") is None)))
+        )
+    )
+    try_p = (
+        uses_jit_p
+        if al_truthy(uses_jit_p)
+        else al_or(xa_sb_has_p("rt_b_xa_try", rt_refs), lambda: xa_sb_has_p("rt_try_catch", rt_refs))
+    )
+    catch_p = (
+        al_or(
+            xa_sb_has_p("rt_catch_barrier", rt_refs),
+            lambda: al_or(xa_sb_has_p("rt_unwind_return", rt_refs), lambda: xa_sb_has_p("rt_bad_ret", rt_refs))
+        )
+        if (not al_truthy(try_p))
+        else None
+    )
+    clone_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_clone_thread", rt_refs))
+    sblj_p = (
+        uses_jit_p
+        if al_truthy(uses_jit_p)
+        else (
+            try_p
+            if al_truthy(try_p)
+            else al_or(
+                xa_sb_has_p("rt_sb_longjmp", rt_refs),
+                lambda: xa_sb_has_p("rt_jit_invoke_tramp", rt_refs)
+            )
+        )
+    )
+    tguard_p = (
+        uses_jit_p
+        if al_truthy(uses_jit_p)
+        else al_or(xa_sb_has_p("rt_tail_guard", rt_refs), lambda: xa_sb_has_p("rt_tail_guard_chk", rt_refs))
+    )
+    cvec_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_call_clo_vec", rt_refs))
+    dd_p = (
+        uses_jit_p
+        if al_truthy(uses_jit_p)
+        else al_or(
+            (
+                xa_sb_has_p("rt_b_cli_args", rt_names_m)
+                if al_truthy(raw_p)
+                else al_bool((not (xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_b_cli_args") is None)))
+            ),
+            lambda: xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs_f)
+        )
+    )
+    tramp_only = xa_be_a64_trampoline_ir_shaken_ext(cli_main_p, dd_p, gc_p, try_p, catch_p, clone_p, sblj_p, uses_jit_p, tguard_p, cvec_p, shani_p, crc32c_p)
+    stub_refs = (
+        None
+        if al_truthy(uses_jit_p)
+        else xa_obj_a64_collect_ref_lbls(init_ir, xa_obj_a64_collect_ref_lbls(tramp_only, rt_refs))
+    )
+    jit_stubs = (None if al_truthy(uses_jit_p) else (xa_be_a64_unused_jit_cli_stubs_live_m(rt_names_m, stub_refs) if al_truthy(raw_p) else xa_be_a64_unused_jit_cli_stubs_live(rt_mod, stub_refs)))
+    pfx_ir = xa_append_fast(tramp_only, jit_stubs)
     pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)))
     init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)))
     jit_syms = (
@@ -1179,16 +1364,31 @@ def xa_be_a64_merge_top_fused(top_res, mpl, new_id):
         else:
             return tail(m2)
 
-# Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
-# of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
-# `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
+# Select the full raw runtime for JIT, or compactly shake with full module/export/profile context,
+# returning raw `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
 # local
-def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
+def xa_be_a64_elf_rt_plan_ext(uses_jit_p, refs, u_all, roots, bclo_refs, cmod, cli_main_p, daemon_p):
     if al_truthy(uses_jit_p):
         return xa_air_rt_full_raw_and_lbl_map_for("aarch64")
     else:
-        extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, True)
-        link_mode = cons(sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p))
+        extra_roots = (
+            roots
+            if al_truthy(cli_main_p)
+            else xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, True)
+        )
+        all_zero_p = (xa_air_m4b_exports_all_zero_p(cmod) if (not al_truthy(cli_main_p)) else None)
+        has_repl_p = (xa_air_m4b_exports_has_repl_step_p(cmod) if (not al_truthy(cli_main_p)) else None)
+        alts = xa_air_rt_compact_elf_alts_ext(
+            refs,
+            u_all,
+            extra_roots,
+            daemon_p,
+            cmod,
+            cli_main_p,
+            all_zero_p,
+            has_repl_p
+        )
+        link_mode = cons(sym("compact"), alts)
         raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, None)
         names = xa_air_rt_rform_names_map(nth(1, raw), {})
         if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names)) and
@@ -1202,6 +1402,12 @@ def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
             )
         else:
             return raw
+
+# Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
+# of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
+# local
+def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
+    return xa_be_a64_elf_rt_plan_ext(uses_jit_p, refs, None, roots, bclo_refs, None, None, daemon_p)
 
 # End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 # honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
@@ -1329,8 +1535,9 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
             bclo_refs0 = nth(3, mpl)
             uses_jit_p = nth(4, mpl)
             bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-            extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c))
-            rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c))
+            cli_main_p = xa_air_m4b_main_export_p(cmod0c)
+            er_pr = xa_be_a64_extra_roots_compact(cmod0c, u_refs, bclo_refs0, bclo_flbls, uses_jit_p, cli_main_p)
+            rt_pr = xa_be_a64_elf_rt_plan_ext(uses_jit_p, u_refs, tail(er_pr), head(er_pr), bclo_refs0, cmod0c, cli_main_p, xa_air_m4b_daemon_export_p(cmod0c))
             return xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_mapp)
     else:
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
@@ -1396,8 +1603,9 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
             )
         )
         bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-        extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c))
-        rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c))
+        cli_main_p = xa_air_m4b_main_export_p(cmod0c)
+        er_pr = xa_be_a64_extra_roots_compact(cmod0c, refs, bclo_refs0, bclo_flbls, uses_jit_p, cli_main_p)
+        rt_pr = xa_be_a64_elf_rt_plan_ext(uses_jit_p, refs, tail(er_pr), head(er_pr), bclo_refs0, cmod0c, cli_main_p, xa_air_m4b_daemon_export_p(cmod0c))
         return xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map)
 
 # Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).

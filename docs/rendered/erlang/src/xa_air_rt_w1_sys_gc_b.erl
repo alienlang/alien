@@ -4158,6 +4158,21 @@ xa_air_rt_w1s_gc_arena_routines_b_part_14() ->
                 ['call-void', "rt_w2p_sym_young_clear"],
                 [ret, 1]
             ]
+        ],
+        [
+            routine,
+            "rt_freeze_soft_init",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0], 0], [ret]],
+            [
+                'if',
+                ['!=', [call, "rt_w1s_promote_init_prefix"], 0],
+                [store, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 1]
+            ],
+            [ret]
         ]
     ].
 

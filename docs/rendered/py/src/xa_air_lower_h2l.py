@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -755,23 +755,57 @@ def xa_air_h2l_open_blk(bname, bparams, battrs, st):
 def xa_air_h2l_emit_inst(ins, st):
     return xa_air_h2l_st_push_inst(st, ins)
 
+# Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+# local
+def xa_air_h2l_spec_print_term(term, kmap):
+    if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "tailcall.rt")):
+        args = xa_air_term_args(term)
+        if (pairp(args) and
+            al_num_eq(xa_list_len(args), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
+            al_truthy((
+                lambda cn:
+                    (al_equal(cn, "rt_b_print") or al_equal(cn, "rt_b_print_err"))
+            )(str(xa_air_v_op_arg1(nth(0, args))))) and
+            al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "string"))):
+            cn = (
+                "rt_b_print_str"
+                if al_equal(str(xa_air_v_op_arg1(nth(0, args))), "rt_b_print")
+                else "rt_b_print_err_str"
+            )
+            return xa_air_mk_term(
+                "tailcall.rt",
+                [[sym("imm-sym"), cn], nth(1, args)],
+                xa_air_term_src(term),
+                xa_air_term_attrs(term)
+            )
+        else:
+            return term
+    else:
+        return term
+
 # Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 # carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 def xa_air_h2l_close_blk(term, st):
+    term_2 = xa_air_h2l_spec_print_term(term, xa_air_h2l_st_kmap(st))
     hdr = st[4]
     insts0 = reverse(xa_air_h2l_st_insts(st))
     battrs = (None if (hdr is None) else hdr[2])
     f64m = xa_air_h2l_st_f64map(st)
     b3_p = (
         (
-            (xa_air_h2l_b3_sink_term_p(term) if al_truthy(xa_air_v_has_attr_p(battrs, "cold")) else None)
+            (xa_air_h2l_b3_sink_term_p(term_2) if al_truthy(xa_air_v_has_attr_p(battrs, "cold")) else None)
             if (al_len(f64m) > 0)
             else None
         )
         if (not (f64m is None))
         else None
     )
-    rw = (xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st) if al_truthy(b3_p) else [insts0, term, st])
+    rw = (
+        xa_air_h2l_b3_box_at_sink_l(insts0, term_2, f64m, st)
+        if al_truthy(b3_p)
+        else [insts0, term_2, st]
+    )
     fblk = (
         [None, None, nth(0, rw), nth(1, rw), None]
         if (hdr is None)
@@ -1056,7 +1090,9 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_mmap_file") or
             al_equal(rtn, "rt_b_read_file") or
             al_equal(rtn, "rt_b_bytes_concat") or
-            al_equal(rtn, "rt_b_strbuf_to_str")):
+            al_equal(rtn, "rt_b_strbuf_to_str") or
+            al_equal(rtn, "rt_b_print_str") or
+            al_equal(rtn, "rt_b_print_err_str")):
             return "string"
         elif (al_equal(rtn, "rt_b_vec") or al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
             return "vec"

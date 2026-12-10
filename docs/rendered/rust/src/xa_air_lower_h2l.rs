@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -862,9 +862,42 @@ pub fn xa_air_h2l_emit_inst(ins: Val, st: Val) -> Val {
     xa_air_h2l_st_push_inst(st, ins)
 }
 
+/// Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+// local
+fn xa_air_h2l_spec_print_term(term: Val, kmap: Val) -> Val {
+    if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "tailcall.rt")) {
+        let args = xa_air_term_args(term);
+        if (pairp(args) &&
+            (xa_list_len(args) == 2) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
+            al_truthy(&({
+                let cn = (xa_air_v_op_arg1(nth(0, args))).to_string();
+                ((cn == "rt_b_print") || (cn == "rt_b_print_err"))
+            })) &&
+            al_truthy(&(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "string")))) {
+            let cn = if ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_b_print") {
+                "rt_b_print_str"
+            } else {
+                "rt_b_print_err_str"
+            };
+            xa_air_mk_term(
+                "tailcall.rt",
+                vec![vec![sym("imm-sym"), cn], nth(1, args)],
+                xa_air_term_src(term),
+                xa_air_term_attrs(term)
+            )
+        } else {
+            term
+        }
+    } else {
+        term
+    }
+}
+
 /// Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 /// carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
+    let term_2 = xa_air_h2l_spec_print_term(term, xa_air_h2l_st_kmap(st));
     let hdr = st[4];
     let insts0 = reverse(xa_air_h2l_st_insts(st));
     let battrs = (if hdr.is_none() { None } else { hdr[2] });
@@ -872,7 +905,7 @@ pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
     let b3_p = if (!f64m.is_none()) {
         if (f64m.len() > 0) {
             if al_truthy(&(xa_air_v_has_attr_p(battrs, "cold"))) {
-                xa_air_h2l_b3_sink_term_p(term)
+                xa_air_h2l_b3_sink_term_p(term_2)
             } else {
                 None
             }
@@ -883,9 +916,9 @@ pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
         None
     };
     let rw = if al_truthy(&(b3_p)) {
-        xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st)
+        xa_air_h2l_b3_box_at_sink_l(insts0, term_2, f64m, st)
     } else {
-        vec![insts0, term, st]
+        vec![insts0, term_2, st]
     };
     let fblk = if hdr.is_none() {
         vec![None, None, nth(0, rw), nth(1, rw), None]
@@ -1204,7 +1237,9 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_mmap_file") ||
             (rtn == "rt_b_read_file") ||
             (rtn == "rt_b_bytes_concat") ||
-            (rtn == "rt_b_strbuf_to_str")) {
+            (rtn == "rt_b_strbuf_to_str") ||
+            (rtn == "rt_b_print_str") ||
+            (rtn == "rt_b_print_err_str")) {
             "string"
         } else if ((rtn == "rt_b_vec") || (rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
             "vec"

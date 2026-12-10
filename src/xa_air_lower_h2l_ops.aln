@@ -2409,6 +2409,17 @@
        (let ((cat-p (equal (str (xa-air-v-op-arg1 (nth 0 args))) "rt_ffi_copy_at")))
          (xa-air-h2l-emit-ffi-copy cat-p args orig-args
            (cdr (xa-air-h2l-const-fixnum (nth (if cat-p 5 3) args) valtbl blocks)) valtbl blocks kmap dst attrs st0)))
+      ((and (equal op "call.rt")
+            (or (null dsts) (and (null (cdr dsts)) (or (null d0ty) (equal d0ty "val"))))
+            (pairp args) (fx= (xa-list-len args) 2)
+            (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+            (let ((cn (str (xa-air-v-op-arg1 (nth 0 args)))))
+              (or (equal cn "rt_b_print") (equal cn "rt_b_print_err")))
+            (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "string"))
+       (let ((cn (if (equal (str (xa-air-v-op-arg1 (nth 0 args))) "rt_b_print")
+                   "rt_b_print_str" "rt_b_print_err_str")))
+         (xa-air-h2l-emit-inst
+           (xa-air-mk-inst dsts "call.rt" (list (list 'imm-sym cn) (nth 1 args)) facts src attrs) st0)))
       ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
             (or (null d0ty) (equal d0ty "val"))
             (null (xa-air-v-get-attr attrs "cap"))
