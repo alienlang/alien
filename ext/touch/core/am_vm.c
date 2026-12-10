@@ -911,7 +911,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     AmVal arg_style = (argc > AM_VN_ARG_STYLE) ? args[AM_VN_ARG_STYLE] : AM_NIL;
     AmVal arg_extra = (argc > AM_VN_ARG_EXTRA) ? args[AM_VN_ARG_EXTRA] : AM_NIL;
     int64_t kind, key;
-    if (!am_val_get_i64(args[AM_VN_ARG_KIND], &kind) || kind < 0 ||
+    if (!am_val_get_i64(args[AM_VN_ARG_KIND], &kind) || kind < 0 || kind > 255 ||
         !am_profile_view_admitted(profile, (uint32_t)kind)) {
         return rt_err(ctx, err, AM_ERR_INVALID);
     }
@@ -1428,6 +1428,10 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
         app->verify_scratch == NULL) return AM_ERR_CAP_DENIED;
     if (buf == NULL || len < AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES ||
         len > app->cfg.bc_max_bytes) return AM_ERR_VERIFY;
+    /* Invalidate any prior resident code before overwriting slot->bc or str_arena. */
+    slot->loaded = false;
+    slot->is_aot = false;
+    slot->aot = NULL;
     am_memcpy(slot->bc, buf, len);
     AmBcView v;
     int rc = am_bc_verify_sized_profile((uint32_t)app->profile, slot->bc, len,
