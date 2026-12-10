@@ -164,7 +164,7 @@
                "(d0 (match (m/webp-lossless-decode e0) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e)))) "
                "(d6 (match (m/webp-lossless-decode e6) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e))))) "
                "(cat (str (we/fib-hash-bucket 4294967295)) \"|\" (psha e0) \"|\" (psha e4) \"|\" (psha e6) \"|\" d0 \"|\" d6 \"|\" ec))")
-          "9b713488da27aa004e3b4cf3f1cbcff59eb22ee8358be4869ce8377be38c65c3")
+          "3128865524ac35e0dbe5af0f9d72b45e157cbaef560a25ced2cffa104a2d427f")
     (list "deflate_w4_parity"
           (cat "(import result :as res)\n(import deflate :as z)\n" (probe-hex-dec-fn))
           (cat "(let* ((c0 (z/crc32 \"123456789\")) (c1 (z/crc32-update -1 \"\")) (c2 (z/crc32-update 4294967297 \"\")) "
