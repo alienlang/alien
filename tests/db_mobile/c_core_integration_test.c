@@ -1932,6 +1932,76 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
     CHECK(adm_db_destroy(sh, "sealed_sync_a") == ADM_OK, "seal-sync: destroy A");
     CHECK(adm_db_destroy(sh, "sealed_sync_b") == ADM_OK, "seal-sync: destroy B");
 
+    /* Regression (Opus C2 / Sol #10): sealed checkpoint > 3 MiB streams plaintext before sealing and reopens! */
+    {
+        uint8_t salt_big[8] = {91, 92, 93, 94, 95, 96, 97, 98};
+        Buf cbody, cmsg;
+        buf_init(&cbody, 1024u);
+        buf_init(&cmsg, 2048u);
+        mv_list(&cbody, 9u);
+        mv_list(&cbody, 1u);
+          mv_list(&cbody, 7u);
+          mv_int(&cbody, 1); mv_str(&cbody, "bigseal"); mv_int(&cbody, 1); mv_str(&cbody, "id");
+          mv_int(&cbody, 0); mv_int(&cbody, 0);
+          mv_list(&cbody, 3u);
+            mv_list(&cbody, 9u);
+            mv_int(&cbody, 1); mv_str(&cbody, "id"); mv_int(&cbody, 0);
+            mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+            mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+            mv_list(&cbody, 9u);
+            mv_int(&cbody, 2); mv_str(&cbody, "payload"); mv_int(&cbody, 3);
+            mv_bool(&cbody, false); mv_bool(&cbody, true); mv_int(&cbody, 262144);
+            mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+            mv_list(&cbody, 9u);
+            mv_int(&cbody, 3); mv_str(&cbody, "rank"); mv_int(&cbody, 0);
+            mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+            mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+        mv_int(&cbody, 1);
+        mv_int(&cbody, ADM_DUR_MODE_NORMAL);
+        mv_int(&cbody, ADM_DUR_CLASS_POWER);
+        mv_int(&cbody, INT64_C(32) * 1024 * 1024);
+        mv_int(&cbody, 0);
+        mv_int(&cbody, 1);
+        mv_bytes(&cbody, salt_big, sizeof(salt_big));
+        mv_int(&cbody, 1);
+        finish_admq(&cmsg, 1u, &cbody);
+        size_t blen = 0u;
+        CHECK(adm_db_create_sealed(sh, "sealed_big_3m", ADM_DUR_MODE_NORMAL, UINT64_C(32) * 1024u * 1024u,
+                                   &scfg, cmsg.data, cmsg.len, resp, ADM_ADMR_MAX_BYTES, &blen) == ADM_OK,
+              "seal-3m: create sealed DB");
+        AdmDbHandle *sdb = NULL;
+        int32_t sw = 0, sd = 0;
+        CHECK(adm_db_open_sealed(sh, "sealed_big_3m", 1, &scfg, &sdb, &sw, &sd) == ADM_OK,
+              "seal-3m: open sealed DB");
+        /* Write 14 rows * 250 KiB = ~3.5 MiB (> 3 MiB inline checkpoint cutoff). */
+        char *big_txt = (char *)malloc(256001u);
+        if (big_txt != NULL) {
+            memset(big_txt, 'S', 256000u);
+            big_txt[256000u] = '\0';
+            for (int64_t pk = 1; pk <= 14; pk++) {
+                big_txt[0] = (char)('A' + (pk % 26));
+                CHECK(seal_write_row_c(sdb, pk, big_txt, pk * 10, resp, ADM_ADMR_MAX_BYTES),
+                      "seal-3m: write 250 KiB row");
+            }
+            uint64_t sfl = 0u;
+            CHECK(adm_db_flush(sdb, &sfl) == ADM_OK, "seal-3m: flush before >3MiB checkpoint");
+            CHECK(adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen) == ADM_OK,
+                  "seal-3m: >3 MiB streamed sealed checkpoint succeeds");
+            CHECK(adm_db_close(sdb) == ADM_OK, "seal-3m: close after >3MiB checkpoint");
+            sdb = NULL;
+            CHECK(adm_db_open_sealed(sh, "sealed_big_3m", 1, &scfg, &sdb, &sw, &sd) == ADM_OK,
+                  "seal-3m: reopen sealed DB with >3 MiB segment via OP-LOAD-CHUNK");
+            big_txt[0] = (char)('A' + (7 % 26));
+            CHECK(seal_get_row_c(sdb, 7, big_txt, 70, resp, ADM_ADMR_MAX_BYTES),
+                  "seal-3m: verify row 7 integrity after >3 MiB sealed checkpoint & reopen");
+            CHECK(adm_db_close(sdb) == ADM_OK, "seal-3m: final close");
+            free(big_txt);
+        }
+        CHECK(adm_db_destroy(sh, "sealed_big_3m") == ADM_OK, "seal-3m: destroy");
+        buf_free(&cbody);
+        buf_free(&cmsg);
+    }
+
     adm_seal_wipe_bytes(db_id_a, sizeof(db_id_a));
     adm_seal_wipe_bytes(db_id_b, sizeof(db_id_b));
     adm_seal_wipe_bytes(dek_ar_a, sizeof(dek_ar_a));
@@ -1945,8 +2015,10 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
 }
 #endif
 
-/* R2 POSIX mmap integration tests: mapped checkpoint + reopen, mmap_enabled=false fallback,
- * non-blocking FIFO rejection, symlink O_NOFOLLOW rejection, and DUR-MODE-NONE zero-flush mapped ckpt. */
+extern int32_t alien_ext_bytes_set_va_cap(uint64_t cap_bytes);
+
+/* R2 POSIX mmap integration tests: mapped checkpoint + reopen, mmap_override 0/1/2 semantics,
+ * va_cap=0 checkpoint attach-failure abort (Opus C1 / Sol #1), FIFO/symlink rejection, DUR-MODE-NONE ckpt. */
 static void run_r2_mmap_tests(AdmShell *sh) {
     CHECK(adm_shell_mmap_enabled(sh) == true, "R2: shell mmap_enabled defaults to true in R1 direct mode");
 
@@ -2046,27 +2118,40 @@ static void run_r2_mmap_tests(AdmShell *sh) {
 
     CHECK(adm_db_close(db) == ADM_OK, "R2: close DUR-MODE-NONE db");
 
-    /* 2. Reopen with mmap_enabled = true: must map ADRS segment and serve point lookups! */
+    /* 2. Reopen with zero-initialized AdmOpenOpts (mmap_override = 0 -> follows shell default = true)! */
+    AdmOpenOpts opts_def;
+    memset(&opts_def, 0, sizeof(opts_def));
+    opts_def.require_writable = 1;
     AdmDbHandle *db2 = NULL;
-    CHECK(adm_db_open(sh, "r2_mmap_none_db", 1, &db2, &writable, &degraded) == ADM_OK,
-          "R2: reopen with POSIX mmap enabled");
-    CHECK(adm_db_mapped_segment_count(db2) >= 1u, "R2: reopened DB has >= 1 mmap-backed segment");
+    CHECK(adm_db_open_with_opts(sh, "r2_mmap_none_db", &opts_def, &db2, &writable, &degraded) == ADM_OK,
+          "R2: zero-init AdmOpenOpts (mmap_override=0) follows shell default");
+    CHECK(adm_db_mapped_segment_count(db2) >= 1u, "R2: zero-init AdmOpenOpts maps >= 1 segment when shell mmap on");
     CHECK(adm_db_get_pk(db2, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
           "R2: point lookup succeeds on reopened mmap-backed RowSegView");
+
+    /* 2b. Regression (Opus C1 / Sol #1): force VA cap = 0 so replacement attach fails during checkpoint.
+     * Checkpoint MUST abort cleanly before manifest publish, keeping old mapping live with zero revoked traps! */
+    (void)alien_ext_bytes_set_va_cap(0u);
+    int32_t va0_st = adm_db_maintain_checkpoint(db2, resp, 262144u, &rlen);
+    (void)alien_ext_bytes_set_va_cap(UINT64_C(512) * 1024u * 1024u);
+    CHECK(va0_st == ADM_ERR_CAPACITY_EXCEEDED,
+          "R2: checkpoint aborts cleanly before manifest publish when VA cap=0 blocks replacement attach");
+    CHECK(adm_db_get_pk(db2, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "R2: point lookup succeeds with zero ext-bytes:revoked traps after aborted replacement attach");
     CHECK(adm_db_close(db2) == ADM_OK, "R2: close reopened mmap db");
 
-    /* 3. Reopen with mmap_override = 0 (mmap disabled control arm): 0 mapped segments, identical query! */
+    /* 3. Reopen with mmap_override = 2 (force mmap off control arm): 0 mapped segments, identical query! */
     AdmOpenOpts opts_off;
     memset(&opts_off, 0, sizeof(opts_off));
     opts_off.require_writable = 1;
-    opts_off.mmap_override = 0;
+    opts_off.mmap_override = 2;
     AdmDbHandle *db3 = NULL;
     CHECK(adm_db_open_with_opts(sh, "r2_mmap_none_db", &opts_off, &db3, &writable, &degraded) == ADM_OK,
-          "R2: reopen with mmap_override = 0 succeeds");
-    CHECK(adm_db_mapped_segment_count(db3) == 0u, "R2: mmap_override = 0 maps 0 segments");
+          "R2: reopen with mmap_override = 2 succeeds");
+    CHECK(adm_db_mapped_segment_count(db3) == 0u, "R2: mmap_override = 2 maps 0 segments");
     CHECK(adm_db_get_pk(db3, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
-          "R2: point lookup parity on mmap_override = 0 fallback");
-    CHECK(adm_db_close(db3) == ADM_OK, "R2: close mmap_override = 0 db");
+          "R2: point lookup parity on mmap_override = 2 fallback");
+    CHECK(adm_db_close(db3) == ADM_OK, "R2: close mmap_override = 2 db");
 
     CHECK(adm_db_destroy(sh, "r2_mmap_none_db") == ADM_OK, "R2: destroy r2_mmap_none_db");
     free(resp);

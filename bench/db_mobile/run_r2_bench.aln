@@ -35,18 +35,42 @@
   (let* ((sorted (sort-f64 xs nil)) (mid (fx/ (len sorted) 2)))
     (nth-f64 sorted mid)))
 
-;; Run one isolated-process arm N times and collect parsed JSON maps (100% tail-recursive).
+;; Run one isolated-process arm N times (evicting page cache in a separate helper process before each evicted
+;; trial so eviction never inflates child VmHWM) and verify mapped_segs + mincore_res == 0 on every trial.
 (def- run-arm-trials ((exe str) (dir str) (rows str) (arm str) (evict str) (i i64) (n i64)
                       (acc (list any))) -> (? (list any)) (!io !exec)
   (if (fx>= i n)
     (reverse acc)
-    (let ((rr (sh/exec-cmd (list exe "--mode" "run" "--dir" dir "--rows" rows "--arm" arm "--evict" evict) "")))
-      (if (not (fx= (at rr 0) 0))
-        (progn (print-err (cat "[FAIL] " (cat arm (cat ": " (at rr 2))))) nil)
-        (let ((dec (j/decode (s/trim (at rr 1)))))
-          (if (or (null dec) (not (car dec)))
-            (progn (print-err (cat "[FAIL] invalid json from " arm)) nil)
-            (run-arm-trials exe dir rows arm evict (fx+ i 1) n (cons (cdr dec) acc))))))))
+    (let ((ev-ok (if (equal evict "1")
+                   (let ((er (sh/exec-cmd (list exe "--mode" "evict" "--dir" dir) "")))
+                     (if (not (fx= (at er 0) 0))
+                       (progn (print-err (cat "[FAIL] evict failed (mincore_res != 0) before " arm)) nil)
+                       t))
+                   t)))
+      (if (not ev-ok)
+        nil
+        (let ((rr (sh/exec-cmd (list exe "--mode" "run" "--dir" dir "--rows" rows "--arm" arm) "")))
+          (if (not (fx= (at rr 0) 0))
+            (progn (print-err (cat "[FAIL] " (cat arm (cat ": " (at rr 2))))) nil)
+            (let ((dec (j/decode (s/trim (at rr 1)))))
+              (if (or (null dec) (not (car dec)))
+                (progn (print-err (cat "[FAIL] invalid json from " arm)) nil)
+                (let* ((m0 (cdr dec))
+                       (m1 (put m0 "mincore_res" (if (equal evict "1") 0 -1)))
+                       (msegs (j/jget-int m1 "mapped_segs" 0)))
+                  (cond
+                    ((and (equal arm "alien_mmap_on") (fx< msegs 1))
+                     (progn (print-err "[FAIL] alien_mmap_on reported mapped_segs < 1") nil))
+                    ((and (equal arm "alien_mmap_off") (not (fx= msegs 0)))
+                     (progn (print-err "[FAIL] alien_mmap_off reported mapped_segs != 0") nil))
+                    (t (run-arm-trials exe dir rows arm evict (fx+ i 1) n (cons m1 acc)))))))))))))
+
+;; Verify every trial map in xs has non-empty parity_hash equal to exp (100% tail-recursive).
+(def- all-hashes-match-p ((xs (list any)) (exp str)) -> bool
+  (cond
+    ((null xs) (not (equal exp "")))
+    ((not (equal (j/jget-str (car xs) "parity_hash" "") exp)) nil)
+    (t (all-hashes-match-p (cdr xs) exp))))
 
 ;; Collect one numeric field from trial maps into a list of f64.
 (def- col-f64 ((ms (list any)) (k str) (acc (list f64))) -> (list f64)
@@ -82,12 +106,13 @@
          (a4 (if (null a3) nil (run-arm-trials exe dir rows "sqlite3_mmap_512m" evict 0 trials nil))))
     (if (null a4)
       nil
-      (let ((h1 (j/jget-str (car a1) "parity_hash" ""))
-            (h2 (j/jget-str (car a2) "parity_hash" ""))
-            (h3 (j/jget-str (car a3) "parity_hash" ""))
-            (h4 (j/jget-str (car a4) "parity_hash" "")))
-        (if (not (and (equal h1 h2) (equal h1 h3) (equal h1 h4)))
-          (progn (print-err (cat "[FAIL] parity hash mismatch: " (cat h1 (cat " vs " h3)))) nil)
+      (let ((h1 (j/jget-str (car a1) "parity_hash" "")))
+        (if (not (and (not (equal h1 ""))
+                      (all-hashes-match-p a1 h1)
+                      (all-hashes-match-p a2 h1)
+                      (all-hashes-match-p a3 h1)
+                      (all-hashes-match-p a4 h1)))
+          (progn (print-err (cat "[FAIL] parity hash mismatch across trials/arms (expected " (cat h1 ")"))) nil)
           (let* ((o (put (map) "parity_hash" h1))
                  (o (put o "alien_mmap_on" (summarize-trials a1)))
                  (o (put o "alien_mmap_off" (summarize-trials a2)))
@@ -140,6 +165,7 @@
                      (if (null c100)
                        1
                        (let* ((o (put (map) "schema" "r2_mmap_reopen_v1"))
+                              (o (put o "workload" "row_only_readonly_reopen"))
                               (o (put o "trials_per_arm" 5))
                               (o (put o "rows_10k_warm" w10))
                               (o (put o "rows_10k_evicted" c10))

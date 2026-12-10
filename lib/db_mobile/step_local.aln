@@ -512,25 +512,23 @@
                       (ss/make-stepout (ss/core-state-poison st (car pr0))
                                        (sc/mv-ok-resp (pr/MvList (vec (sc/mv-list-0)))) t)))))
                 (ok-p
-                 (match (en/eng-on-manifest-published eng gen)
-                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                   ((res/Ok mr)
-                    (let* ((r2 (ss/corestate-r2 st))
-                           (att-m (ss/r2extstate-ckpt-attached-ext r2))
-                           (att-hm (ss/r2extstate-ckpt-attached-mapped r2))
-                           (eng0 (en/manifestpubresult-engine mr))
-                           (eng1 (rebase-from-attached eng0 (en/engine-listed-segs eng0) att-m att-hm))
-                           (pseg (ss/corestate-pending-reg-seg st))
-                           (aseg (ss/corestate-active-reg-seg st))
-                           (nact (if (null pseg) aseg pseg))
-                           (obs0 (en/manifestpubresult-obsolete-files mr))
-                           (obs1 (if (and (not (null pseg)) (not (null aseg))
-                                          (null (member (sg/segentry-name aseg) obs0)))
-                                   (cons (sg/segentry-name aseg) obs0)
-                                   obs0))
-                           (r2-clr (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (map) nil nil (map) (map) (map)))
-                           (st1 (ss/core-state-with-r2 (ss/core-state-with-reg-segs st eng1 nact nil) r2-clr)))
-                      (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv obs1))))))))
+                 (let ((r2 (ss/corestate-r2 st)))
+                   (match (en/eng-on-manifest-published-rebase eng gen (ss/r2extstate-ckpt-rebased-snap r2))
+                     ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                     ((res/Ok mr)
+                      (let* ((eng1 (en/manifestpubresult-engine mr))
+                             (pseg (ss/corestate-pending-reg-seg st))
+                             (aseg (ss/corestate-active-reg-seg st))
+                             (nact (if (null pseg) aseg pseg))
+                             (obs0 (en/manifestpubresult-obsolete-files mr))
+                             (obs1 (if (and (not (null pseg)) (not (null aseg))
+                                            (null (member (sg/segentry-name aseg) obs0)))
+                                     (cons (sg/segentry-name aseg) obs0)
+                                     obs0))
+                             (r2-clr (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0 nil nil
+                                                         (map) (map) (map) nil))
+                             (st1 (ss/core-state-with-r2 (ss/core-state-with-reg-segs st eng1 nact nil) r2-clr)))
+                        (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv obs1)))))))))
                 (t
                  (match (en/eng-on-manifest-failed eng gen)
                    ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
@@ -539,20 +537,6 @@
                                      (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv
                                                                       (en/manifestfailresult-obsolete-files mr)))))
                                      t)))))))))))
-
-  ;; Rebase engine's RowSegView onto an admitted pre-manifest replacement if one was attached (100% tail-recursive).
-  (def- rebase-from-attached ((eng en/Engine) (segs (list sg/SegEntry)) (att (map str ext-bytes))
-                              (hm (map str bool))) -> en/Engine
-    (cond
-      ((null segs) eng)
-      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-ROWS))
-       (let ((nm (sg/segentry-name (car segs))))
-         (if (has att nm)
-           (match (en/eng-rebase-row-view eng (get att nm) (map-get-or hm nm nil))
-             ((res/Ok eng1) eng1)
-             ((res/Err _) eng))
-           (rebase-from-attached eng (cdr segs) att hm))))
-      (t (rebase-from-attached eng (cdr segs) att hm))))
 
   ;; OP-CHECKPOINT-READ-CHUNK body: [seg-name, off, max-len] -> [chunk-bytes, total-len, done-bool].
   ;; Streams <= 1 MiB chunks of an active checkpoint output segment without hitting the 4 MiB ADMR cap.
@@ -577,22 +561,30 @@
                         (done (fx>= end tot)))
                    (ss/core-ok-out st (pr/MvList (vec (pr/MvBytes ch) (pr/MvInt tot) (pr/MvBool done)))))))))))))
 
-  ;; Pure --caps none attachment of a pre-manifest replacement ext-bytes view during an active checkpoint.
+  ;; Pure --caps none validation & attachment of a pre-manifest replacement ext-bytes view during an active checkpoint.
+  ;; Validates name, length, ADMS CRC, ADRS v2 header, cut, schema-fp/ver BEFORE manifest publication.
   (def (step-ckpt-attach-ext r m) ((st (ss/CoreState r m)) (nm str) (eb ext-bytes) (host-mapped bool))
       -> (ss/StepOut (ss/CoreState r m))
-    (let ((r2 (ss/corestate-r2 st)))
+    (let ((r2 (ss/corestate-r2 st)) (eng (ss/corestate-eng st)))
       (cond
-        ((not (ss/r2extstate-ckpt-active r2))
+        ((or (not (ss/r2extstate-ckpt-active r2)) (null eng))
          (ss/core-fail-out st (sc/status-from-eng (en/EngInvalidState)) "adms: no active checkpoint for attach"))
-        ((equal nm "")
-         (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: empty segment name in ckpt-attach"))
+        ((or (equal nm "") (not (has (ss/r2extstate-ckpt-out-segs r2) nm)))
+         (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unknown segment name in ckpt-attach"))
         (t
-         (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-bufs r2)
-                                         (ss/r2extstate-open-search-defs r2) t
-                                         (ss/r2extstate-ckpt-out-segs r2)
-                                         (put (ss/r2extstate-ckpt-attached-ext r2) nm eb)
-                                         (put (ss/r2extstate-ckpt-attached-mapped r2) nm host-mapped))))
-           (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvBool t)))))))))
+         (match (en/eng-validate-ckpt-row-view eng nm eb host-mapped)
+           ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+           ((res/Ok snap1)
+            (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2)
+                                            (ss/r2extstate-chunk-name r2)
+                                            (ss/r2extstate-chunk-parts r2)
+                                            (ss/r2extstate-chunk-bytes r2)
+                                            (ss/r2extstate-open-search-defs r2) t
+                                            (ss/r2extstate-ckpt-out-segs r2)
+                                            (put (ss/r2extstate-ckpt-attached-ext r2) nm eb)
+                                            (put (ss/r2extstate-ckpt-attached-mapped r2) nm host-mapped)
+                                            snap1)))
+              (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvBool t)))))))))))
 
   ;; OP-CHECKPOINT-ATTACH-EXT body: [seg-name, seg-bytes] (heap-backed fallback attachment before manifest publish).
   (def (handle-ckpt-attach-ext r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -631,7 +623,7 @@
          ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
          ((res/Ok mr)
           (let* ((r2 (ss/corestate-r2 st))
-                 (r2-clr (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (map) nil nil (map) (map) (map)))
+                 (r2-clr (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil))
                  (pseg (ss/corestate-pending-reg-seg st))
                  (obs0 (en/manifestfailresult-obsolete-files mr))
                  (obs1 (if (null pseg) obs0 (cons (sg/segentry-name pseg) obs0)))
@@ -870,16 +862,21 @@
                         (let* ((sn (en/ckptstartresult-seg-name cr))
                                (sb (en/ckptstartresult-seg-bytes cr))
                                (r2 (ss/corestate-r2 st))
-                               (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (map) nil t
-                                                        (put (map) sn sb) (map) (map)))
+                               (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0 nil t
+                                                        (put (map) sn sb) (map) (map) nil))
                                (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st (en/ckptstartresult-engine cr))
                                                            r2b))
-                               (inline-b (if (fx> (len sb) 3145728) "" sb)))
-                          (ss/core-ok-out st1
-                                          (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline-b)
+                               (fits-inline (and (fx<= (len sb) 3145728)
+                                                 (fx<= (fx+ (fx+ (len sb) (len mb)) 4096) (pr/ADMR-MAX-BYTES))))
+                               (inline-b (if fits-inline sb ""))
+                               (resp-body (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline-b)
                                                           (pr/MvInt (en/ckptstartresult-target-slot cr))
                                                           (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                          (pr/MvBytes mb) (pr/MvStr "") (pr/MvBytes "")))))))))))))
+                                                          (pr/MvBytes mb) (pr/MvStr "") (pr/MvBytes "")))))
+                          (match (pr/admr-encode (sc/STATUS-OK) resp-body)
+                            ((res/Err _) (ss/core-fail-out st (sc/status-from-eng (en/EngAdmitCapacityExceeded))
+                                                           "adms: checkpoint response exceeded ADMR limit"))
+                            ((res/Ok _) (ss/core-ok-out st1 resp-body))))))))))))
             (t (handle-maintain-common st eng act xs)))))))
 
   ;; No-op create hook for PROFILE-LOCAL.
