@@ -1614,7 +1614,7 @@
                    ((eq sub 'y420) 6)
                    ((eq sub 'y444) 3)
                    (t 1)))
-               (worst-tok-bytes (fx* tot (fx* blk-per-mcu 256))))
+               (worst-tok-bytes (fx* tot (fx+ (fx* blk-per-mcu 256) 4))))
           (if (and (fx>= (fx* (enccfg-w cfg) (enccfg-h cfg)) 65536)
                    (fx>= (enccfg-mcu-rows cfg) 8)
                    (fx<= tot 65536)

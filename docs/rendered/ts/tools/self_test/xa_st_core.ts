@@ -1147,6 +1147,7 @@ export function xatCompilerModules(): unknown {
     "xa_be_wasm_vec",
     "xa_be_wasm_diet",
     "xa_be_wasm_cfg",
+    "xa_be_wasm_media_leaf",
     "xa_comp_mac",
     "xa_comp_mac_struct",
     "xa_comp_newtype",

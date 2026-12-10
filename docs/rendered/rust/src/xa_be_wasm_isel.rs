@@ -4115,30 +4115,35 @@ pub fn xa_be_wasm_emit_body(fn_: Val, fx: Val, mc: Val) -> Val {
 /// under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 pub fn xa_be_wasm_compile_fn(fn00: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
     let ns = xa_be_wasm_o(mc, "no-simd");
-    let fn0 = if al_truthy(&(ns)) {
-        xa_air_opt_lv_avx2_strip_fn(fn00)
+    let leaf = (if al_truthy(&(rt_p)) { xa_be_wasm_media_leaf_rec(xa_air_fn_name(fn00), ns) } else { None });
+    if (!leaf.is_none()) {
+        cons(leaf, mc)
     } else {
-        xa_be_wasm_w256_fn(fn00, mc)
-    };
-    let fn1 = (if al_truthy(&(ns)) { xa_be_wasm_nosimd_fn(fn0) } else { fn0 });
-    let fn_ = xa_be_wasm_prune_fn(fn1);
-    let nm = xa_air_fn_name(fn_);
-    let pv = xa_be_wasm_param_vts(xa_air_fn_params(fn_), None);
-    let msg = xa_be_wasm_fn_unsup(fn_, mc);
-    if (!msg.is_none()) {
-        panic!("{}", concat("unsupported on wasm32: ", msg, " in ", nm.to_string()));
-    } else {
-        let fx = xa_be_wasm_mk_fx(fn_, dm, flm, rt_p, mc);
-        let _ = if (al_truthy(&(ns)) &&
-                (al_truthy(&(xa_air_v_in_list_p(123, pv))) ||
-                    al_truthy(&(xa_air_v_in_list_p(123, fx.get("res")))) ||
-                    al_truthy(&(xa_air_v_in_list_p(123, fx.get("ltypes")))))) {
-            panic!("{}", concat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", nm.to_string()))
+        let fn0 = if al_truthy(&(ns)) {
+            xa_air_opt_lv_avx2_strip_fn(fn00)
         } else {
-            true
+            xa_be_wasm_w256_fn(fn00, mc)
         };
-        let r = xa_be_wasm_emit_body(fn_, fx, mc);
-        cons(vec![nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+        let fn1 = (if al_truthy(&(ns)) { xa_be_wasm_nosimd_fn(fn0) } else { fn0 });
+        let fn_ = xa_be_wasm_prune_fn(fn1);
+        let nm = xa_air_fn_name(fn_);
+        let pv = xa_be_wasm_param_vts(xa_air_fn_params(fn_), None);
+        let msg = xa_be_wasm_fn_unsup(fn_, mc);
+        if (!msg.is_none()) {
+            panic!("{}", concat("unsupported on wasm32: ", msg, " in ", nm.to_string()));
+        } else {
+            let fx = xa_be_wasm_mk_fx(fn_, dm, flm, rt_p, mc);
+            let _ = if (al_truthy(&(ns)) &&
+                    (al_truthy(&(xa_air_v_in_list_p(123, pv))) ||
+                        al_truthy(&(xa_air_v_in_list_p(123, fx.get("res")))) ||
+                        al_truthy(&(xa_air_v_in_list_p(123, fx.get("ltypes")))))) {
+                panic!("{}", concat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", nm.to_string()))
+            } else {
+                true
+            };
+            let r = xa_be_wasm_emit_body(fn_, fx, mc);
+            cons(vec![nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+        }
     }
 }
 

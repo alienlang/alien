@@ -3971,28 +3971,33 @@ func xaBeWasmEmitBody(_ fn: Any?, _ fx: Any?, _ mc: Any?) -> Any? {
 /// under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 func xaBeWasmCompileFn(_ fn00: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) -> Any? {
     let ns = xaBeWasmO(mc, "no-simd")
-    let fn0 = (ns != nil ? xaAirOptLvAvx2StripFn(fn00) : xaBeWasmW256Fn(fn00, mc))
-    let fn1 = (ns != nil ? xaBeWasmNosimdFn(fn0) : fn0)
-    let fn = xaBeWasmPruneFn(fn1)
-    let nm = xaAirFnName(fn)
-    let pv = xaBeWasmParamVts(xaAirFnParams(fn), nil)
-    let msg = xaBeWasmFnUnsup(fn, mc)
-    if msg != nil {
-        fatalError("unsupported on wasm32: " + msg + " in " + String(nm))
+    let leaf = (rtP != nil ? xaBeWasmMediaLeafRec(xaAirFnName(fn00), ns) : nil)
+    if leaf != nil {
+        return (leaf, mc)
     } else {
-        let fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc)
-        _ = ({
-            if (ns != nil &&
-                (xaAirVInListP(123, pv) != nil ||
-                    xaAirVInListP(123, fx["res"]) != nil ||
-                    xaAirVInListP(123, fx["ltypes"]) != nil)) {
-                fatalError("unsupported on wasm32 with --wasm-no-simd: v128 value in " + String(nm))
-            } else {
-                return true
-            }
-        }())
-        let r = xaBeWasmEmitBody(fn, fx, mc)
-        return ([nm, pv, fx["res"], reverse(fx["ltypes"]), r.0], r.1)
+        let fn0 = (ns != nil ? xaAirOptLvAvx2StripFn(fn00) : xaBeWasmW256Fn(fn00, mc))
+        let fn1 = (ns != nil ? xaBeWasmNosimdFn(fn0) : fn0)
+        let fn = xaBeWasmPruneFn(fn1)
+        let nm = xaAirFnName(fn)
+        let pv = xaBeWasmParamVts(xaAirFnParams(fn), nil)
+        let msg = xaBeWasmFnUnsup(fn, mc)
+        if msg != nil {
+            fatalError("unsupported on wasm32: " + msg + " in " + String(nm))
+        } else {
+            let fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc)
+            _ = ({
+                if (ns != nil &&
+                    (xaAirVInListP(123, pv) != nil ||
+                        xaAirVInListP(123, fx["res"]) != nil ||
+                        xaAirVInListP(123, fx["ltypes"]) != nil)) {
+                    fatalError("unsupported on wasm32 with --wasm-no-simd: v128 value in " + String(nm))
+                } else {
+                    return true
+                }
+            }())
+            let r = xaBeWasmEmitBody(fn, fx, mc)
+            return ([nm, pv, fx["res"], reverse(fx["ltypes"]), r.0], r.1)
+        }
     }
 }
 

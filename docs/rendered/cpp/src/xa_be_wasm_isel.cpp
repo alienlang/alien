@@ -5403,28 +5403,33 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 [[nodiscard]] AlVal xa_be_wasm_compile_fn(auto fn00, auto dm, auto flm, auto rt_p, auto mc) {
   const auto ns = xa_be_wasm_o(mc, "no-simd");
-  const auto fn0 = al_if(al_truthy(ns), [&]() { return xa_air_opt_lv_avx2_strip_fn(fn00); }, [&]() { return xa_be_wasm_w256_fn(fn00, mc); });
-  const auto fn1 = al_if(al_truthy(ns), [&]() { return xa_be_wasm_nosimd_fn(fn0); }, [&]() { return fn0; });
-  const auto fn = xa_be_wasm_prune_fn(fn1);
-  const auto nm = xa_air_fn_name(fn);
-  const auto pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), nullptr);
-  const auto msg = xa_be_wasm_fn_unsup(fn, mc);
-  if (!al_is_null(msg)) {
-    throw std::runtime_error(al_str(al_cat("unsupported on wasm32: ", msg, " in ", al_str(nm))));
+  const auto leaf = al_if(al_truthy(rt_p), [&]() { return xa_be_wasm_media_leaf_rec(xa_air_fn_name(fn00), ns); }, [&]() { return nullptr; });
+  if (!al_is_null(leaf)) {
+    return al_cons(leaf, mc);
   } else {
-    const auto fx = xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc);
-    (void)([&]() -> AlVal {
-      if (al_truthy(ns) &&
-        (al_truthy(xa_air_v_in_list_p(int64_t{123}, pv)) ||
-          al_truthy(xa_air_v_in_list_p(int64_t{123}, al_get(fx, "res"))) ||
-          al_truthy(xa_air_v_in_list_p(int64_t{123}, al_get(fx, "ltypes"))))) {
-        throw std::runtime_error(al_str(al_cat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", al_str(nm))));
-      } else {
-        return true;
-      }
-    }());
-    const auto r = xa_be_wasm_emit_body(fn, fx, mc);
-    return al_cons(al_list(nm, pv, al_get(fx, "res"), al_reverse(al_get(fx, "ltypes")), al_head(r)), al_tail(r));
+    const auto fn0 = al_if(al_truthy(ns), [&]() { return xa_air_opt_lv_avx2_strip_fn(fn00); }, [&]() { return xa_be_wasm_w256_fn(fn00, mc); });
+    const auto fn1 = al_if(al_truthy(ns), [&]() { return xa_be_wasm_nosimd_fn(fn0); }, [&]() { return fn0; });
+    const auto fn = xa_be_wasm_prune_fn(fn1);
+    const auto nm = xa_air_fn_name(fn);
+    const auto pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), nullptr);
+    const auto msg = xa_be_wasm_fn_unsup(fn, mc);
+    if (!al_is_null(msg)) {
+      throw std::runtime_error(al_str(al_cat("unsupported on wasm32: ", msg, " in ", al_str(nm))));
+    } else {
+      const auto fx = xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc);
+      (void)([&]() -> AlVal {
+        if (al_truthy(ns) &&
+          (al_truthy(xa_air_v_in_list_p(int64_t{123}, pv)) ||
+            al_truthy(xa_air_v_in_list_p(int64_t{123}, al_get(fx, "res"))) ||
+            al_truthy(xa_air_v_in_list_p(int64_t{123}, al_get(fx, "ltypes"))))) {
+          throw std::runtime_error(al_str(al_cat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", al_str(nm))));
+        } else {
+          return true;
+        }
+      }());
+      const auto r = xa_be_wasm_emit_body(fn, fx, mc);
+      return al_cons(al_list(nm, pv, al_get(fx, "res"), al_reverse(al_get(fx, "ltypes")), al_head(r)), al_tail(r));
+    }
   }
 }
 

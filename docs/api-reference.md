@@ -1198,7 +1198,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 - **`u8-vec-byte-op`:**
   - **Signature:** `(u8-vec-byte-op op dst doff a aoff b boff count) -> u8-vec`
   - **Cap:** `pure`
-  - **Description:** Byte-lane binary operation over `count` bytes (`op` in `0..5`: wrapping add, wrapping sub, exact floor average `(a+b)>>1`, absdiff, min, max) where `a` and `b` accept `u8-vec` or `str`. Preserves exact pre-write snapshot semantics on overlapping two-source aliases, supports affine `!u8-vec` FBIP updates, and dispatches to AVX2/SSSE3/NEON or portable scalar (`ALIEN_NO_HW_MEDIA=1` forces scalar, `=2` forces SSSE3).
+  - **Description:** Byte-lane binary operation over `count` bytes (`op` in `0..5`: wrapping add, wrapping sub, exact floor average `(a+b)>>1`, absdiff, min, max) where `a` and `b` accept `u8-vec` or `str`. Preserves exact pre-write snapshot semantics on overlapping two-source aliases, supports affine `!u8-vec` FBIP updates, and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128 (disable at compile time via `--wasm-no-simd`), or portable scalar (`ALIEN_NO_HW_MEDIA=1` forces scalar and `=2` forces SSSE3 on native targets).
 - **`u8-vec-lut256`:**
   - **Signature:** `(u8-vec-lut256 dst doff src soff lut count) -> u8-vec`
   - **Cap:** `pure`
@@ -3031,7 +3031,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1817):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1831):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).

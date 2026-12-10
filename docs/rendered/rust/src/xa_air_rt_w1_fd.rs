@@ -1448,8 +1448,9 @@ pub fn xa_air_rt_w1f_adler32_hw_routine() -> Val {
     ]
 }
 
-/// Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-/// bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+/// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+/// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 pub fn xa_air_rt_w1f_media_hw_flags_routine() -> Val {
     vec![
         sym("routine"),
@@ -1460,7 +1461,7 @@ pub fn xa_air_rt_w1f_media_hw_flags_routine() -> Val {
         vec![sym("attrs"), sym("noguard")],
         vec![
             sym("impl"),
-            vec![sym("wasm32"), vec![sym("ret"), 1]],
+            vec![sym("wasm32"), vec![sym("ret"), vec![sym("call"), "rt_media_hw_probe", 0]]],
             vec![sym("windows"), vec![sym("ret"), 1]],
             vec![
                 sym("apple"),
@@ -4344,7 +4345,22 @@ fn xa_air_rt_w1f_u8_byte_op_routine() -> Val {
                             vec![vec![sym("done"), sym("i64"), 0]],
                             vec![
                                 sym("impl"),
-                                vec![sym("wasm32"), vec![sym("progn")]],
+                                vec![
+                                    sym("wasm32"),
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym(">="), sym("cnt"), 16],
+                                            vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                        ],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("set!"), sym("done"), vec![sym("and"), sym("cnt"), -16]],
+                                            vec![sym("call"), "rt_r4_byte_op_hw", sym("op"), sym("dp"), sym("ap"), sym("bp"), sym("done"), 1]
+                                        ]
+                                    ]
+                                ],
                                 vec![sym("windows"), vec![sym("progn")]],
                                 vec![
                                     sym("aarch64"),
@@ -4992,7 +5008,22 @@ fn xa_air_rt_w1f_u8_swizzle4_routine() -> Val {
                     ],
                     vec![
                         sym("impl"),
-                        vec![sym("wasm32"), vec![sym("progn")]],
+                        vec![
+                            sym("wasm32"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym(">="), sym("cnt"), 4],
+                                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("set!"), sym("done"), vec![sym("and"), sym("cnt"), -4]],
+                                    vec![sym("call"), "rt_r4_swizzle4_hw", sym("dp"), sym("sp"), sym("perm"), sym("done"), 1]
+                                ]
+                            ]
+                        ],
                         vec![sym("windows"), vec![sym("progn")]],
                         vec![
                             sym("aarch64"),
@@ -5352,7 +5383,31 @@ fn xa_air_rt_w1f_u8_deinterleave_routine() -> Val {
                     ],
                     vec![
                         sym("impl"),
-                        vec![sym("wasm32"), vec![sym("progn")]],
+                        vec![
+                            sym("wasm32"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym(">="), sym("cnt"), 16],
+                                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("set!"), sym("done"), vec![sym("and"), sym("cnt"), -16]],
+                                    vec![
+                                        sym("call"),
+                                        "rt_r4_deinterleave_hw",
+                                        sym("dp"),
+                                        sym("dstr"),
+                                        sym("sp"),
+                                        sym("ch"),
+                                        sym("done"),
+                                        1
+                                    ]
+                                ]
+                            ]
+                        ],
                         vec![sym("windows"), vec![sym("progn")]],
                         vec![
                             sym("aarch64"),
@@ -5622,7 +5677,31 @@ fn xa_air_rt_w1f_u8_interleave_routine() -> Val {
                     ],
                     vec![
                         sym("impl"),
-                        vec![sym("wasm32"), vec![sym("progn")]],
+                        vec![
+                            sym("wasm32"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym(">="), sym("cnt"), 16],
+                                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("set!"), sym("done"), vec![sym("and"), sym("cnt"), -16]],
+                                    vec![
+                                        sym("call"),
+                                        "rt_r4_interleave_hw",
+                                        sym("dp"),
+                                        sym("sp"),
+                                        sym("sstr"),
+                                        sym("ch"),
+                                        sym("done"),
+                                        1
+                                    ]
+                                ]
+                            ]
+                        ],
                         vec![sym("windows"), vec![sym("progn")]],
                         vec![
                             sym("aarch64"),
@@ -6292,7 +6371,22 @@ fn xa_air_rt_w1f_u8_macc_routine() -> Val {
                         ],
                         vec![
                             sym("impl"),
-                            vec![sym("wasm32"), vec![sym("progn")]],
+                            vec![
+                                sym("wasm32"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym(">="), sym("hw_done"), 16],
+                                        vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                    ],
+                                    vec![
+                                        sym("progn"),
+                                        vec![sym("set!"), sym("done"), sym("hw_done")],
+                                        vec![sym("call"), "rt_r4_macc_u8_hw", sym("dp"), sym("ptrs"), sym("p2"), sym("done"), 1]
+                                    ]
+                                ]
+                            ],
                             vec![sym("windows"), vec![sym("progn")]],
                             vec![
                                 sym("aarch64"),
@@ -6903,7 +6997,31 @@ fn xa_air_rt_w1f_resample_h_routine() -> Val {
                         ],
                         vec![
                             sym("impl"),
-                            vec![sym("wasm32"), vec![sym("progn")]],
+                            vec![
+                                sym("wasm32"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("=="), sym("ch"), 4],
+                                        vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                    ],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("call"),
+                                            "rt_r4_resample_h_hw",
+                                            sym("dp"),
+                                            sym("sp"),
+                                            sym("ip2"),
+                                            sym("wp2"),
+                                            sym("op2"),
+                                            sym("pp2")
+                                        ],
+                                        vec![sym("set!"), sym("ran_hw"), 1]
+                                    ]
+                                ]
+                            ],
                             vec![sym("windows"), vec![sym("progn")]],
                             vec![
                                 sym("portable"),
@@ -7546,7 +7664,18 @@ fn xa_air_rt_w1f_resample_v16_routine() -> Val {
                             ],
                             vec![
                                 sym("impl"),
-                                vec![sym("wasm32"), vec![sym("progn")]],
+                                vec![
+                                    sym("wasm32"),
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym(">="), sym("re"), 4],
+                                            vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                        ],
+                                        vec![sym("set!"), sym("use_hw"), 1]
+                                    ]
+                                ],
                                 vec![sym("windows"), vec![sym("progn")]],
                                 vec![
                                     sym("portable"),

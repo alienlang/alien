@@ -3887,26 +3887,30 @@ def xa_be_wasm_emit_body(fn, fx, mc):
 # under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 def xa_be_wasm_compile_fn(fn00, dm, flm, rt_p, mc):
     ns = xa_be_wasm_o(mc, "no-simd")
-    fn0 = (xa_air_opt_lv_avx2_strip_fn(fn00) if al_truthy(ns) else xa_be_wasm_w256_fn(fn00, mc))
-    fn1 = (xa_be_wasm_nosimd_fn(fn0) if al_truthy(ns) else fn0)
-    fn = xa_be_wasm_prune_fn(fn1)
-    nm = xa_air_fn_name(fn)
-    pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), None)
-    msg = xa_be_wasm_fn_unsup(fn, mc)
-    if (not (msg is None)):
-        raise RuntimeError(("unsupported on wasm32: " + msg + " in " + str(nm)))
+    leaf = (xa_be_wasm_media_leaf_rec(xa_air_fn_name(fn00), ns) if al_truthy(rt_p) else None)
+    if (not (leaf is None)):
+        return cons(leaf, mc)
     else:
-        fx = xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc)
-        _ = (
-            raise_err(("unsupported on wasm32 with --wasm-no-simd: v128 value in " + str(nm)))
-            if (al_truthy(ns) and
-                (al_truthy(xa_air_v_in_list_p(123, pv)) or
-                    al_truthy(xa_air_v_in_list_p(123, fx.get("res"))) or
-                    al_truthy(xa_air_v_in_list_p(123, fx.get("ltypes")))))
-            else True
-        )
-        r = xa_be_wasm_emit_body(fn, fx, mc)
-        return cons([nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+        fn0 = (xa_air_opt_lv_avx2_strip_fn(fn00) if al_truthy(ns) else xa_be_wasm_w256_fn(fn00, mc))
+        fn1 = (xa_be_wasm_nosimd_fn(fn0) if al_truthy(ns) else fn0)
+        fn = xa_be_wasm_prune_fn(fn1)
+        nm = xa_air_fn_name(fn)
+        pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), None)
+        msg = xa_be_wasm_fn_unsup(fn, mc)
+        if (not (msg is None)):
+            raise RuntimeError(("unsupported on wasm32: " + msg + " in " + str(nm)))
+        else:
+            fx = xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc)
+            _ = (
+                raise_err(("unsupported on wasm32 with --wasm-no-simd: v128 value in " + str(nm)))
+                if (al_truthy(ns) and
+                    (al_truthy(xa_air_v_in_list_p(123, pv)) or
+                        al_truthy(xa_air_v_in_list_p(123, fx.get("res"))) or
+                        al_truthy(xa_air_v_in_list_p(123, fx.get("ltypes")))))
+                else True
+            )
+            r = xa_be_wasm_emit_body(fn, fx, mc)
+            return cons([nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
 
 # Add one reference to each of names in the count map m.
 def xa_be_wasm_ns_bump(names, m):

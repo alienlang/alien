@@ -4079,26 +4079,31 @@ function xaBeWasmEmitBody(fn, fx, mc) {
  */
 function xaBeWasmCompileFn(fn00, dm, flm, rtP, mc) {
   const ns = xaBeWasmO(mc, "no-simd");
-  const fn0 = (al_truthy(ns) ? xaAirOptLvAvx2StripFn(fn00) : xaBeWasmW256Fn(fn00, mc));
-  const fn1 = (al_truthy(ns) ? xaBeWasmNosimdFn(fn0) : fn0);
-  const fn = xaBeWasmPruneFn(fn1);
-  const nm = xaAirFnName(fn);
-  const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
-  const msg = xaBeWasmFnUnsup(fn, mc);
-  if ((!(msg === null))) {
-    throw new Error(("unsupported on wasm32: " + msg + " in " + al_str(nm)));
+  const leaf = (al_truthy(rtP) ? xaBeWasmMediaLeafRec(xaAirFnName(fn00), ns) : null);
+  if ((!(leaf === null))) {
+    return cons(leaf, mc);
   } else {
-    const fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc);
-    const _ = (
-      (al_truthy(ns) &&
-        (al_truthy(xaAirVInListP(123n, pv)) ||
-          al_truthy(xaAirVInListP(123n, (fx.get("res") ?? null))) ||
-          al_truthy(xaAirVInListP(123n, (fx.get("ltypes") ?? null)))))
-        ? (() => { throw new Error(("unsupported on wasm32 with --wasm-no-simd: v128 value in " + al_str(nm))); })()
-        : true
-    );
-    const r = xaBeWasmEmitBody(fn, fx, mc);
-    return cons([nm, pv, (fx.get("res") ?? null), reverse((fx.get("ltypes") ?? null)), head(r)], tail(r));
+    const fn0 = (al_truthy(ns) ? xaAirOptLvAvx2StripFn(fn00) : xaBeWasmW256Fn(fn00, mc));
+    const fn1 = (al_truthy(ns) ? xaBeWasmNosimdFn(fn0) : fn0);
+    const fn = xaBeWasmPruneFn(fn1);
+    const nm = xaAirFnName(fn);
+    const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
+    const msg = xaBeWasmFnUnsup(fn, mc);
+    if ((!(msg === null))) {
+      throw new Error(("unsupported on wasm32: " + msg + " in " + al_str(nm)));
+    } else {
+      const fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc);
+      const _ = (
+        (al_truthy(ns) &&
+          (al_truthy(xaAirVInListP(123n, pv)) ||
+            al_truthy(xaAirVInListP(123n, (fx.get("res") ?? null))) ||
+            al_truthy(xaAirVInListP(123n, (fx.get("ltypes") ?? null)))))
+          ? (() => { throw new Error(("unsupported on wasm32 with --wasm-no-simd: v128 value in " + al_str(nm))); })()
+          : true
+      );
+      const r = xaBeWasmEmitBody(fn, fx, mc);
+      return cons([nm, pv, (fx.get("res") ?? null), reverse((fx.get("ltypes") ?? null)), head(r)], tail(r));
+    }
   }
 }
 
