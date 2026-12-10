@@ -513,6 +513,15 @@
   (let ((sp2 (if (fx< sp n) -1 (fx- sp n))))
     (if (and (fx>= sp n) (fx= sv sp)) (xa-dwc-st sp2 -1 0) (xa-dwc-st sp2 -1 (if (fx= sv 0) -1 sv)))))
 
+;; AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+;; when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+;; (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+(def xa-dwc-st-pair-pop-nested (sp fp sv n)
+  (let ((sp2 (if (fx< sp n) -1 (fx- sp n))))
+    (if (and (fx>= sp n) (fx= sv sp))
+      (xa-dwc-st sp2 -1 0)
+      (xa-dwc-st sp2 fp sv))))
+
 ;; Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
 ;; instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 (def xa-dwc-step-strong (st pk a64)
@@ -520,7 +529,9 @@
          (r (xa-dwc-step-frame st pk a64)))
     (cond
       ((fx= k 21) (xa-dwc-st-with-cs r t))
-      ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (fx= k 20) (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5)))
+      ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (fx= k 20)
+           (and (fx= k 22) (fx= (xa-dwc-st-sv r) 0))
+           (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5)))
        (xa-dwc-st-with-cs r nil))
       (t (xa-dwc-st-with-cs r (xa-dwc-st-cs-p st))))))
 
@@ -549,6 +560,7 @@
       (18 (if (and a64 (fx= sv 0)) (xa-dwc-st sp fp -1) st))
       (19 (xa-dwc-st-pair-push sp fp sv a))
       (20 (xa-dwc-st-pair-pop sp fp sv a))
+      (22 (xa-dwc-st-pair-pop-nested sp fp sv a))
       (else st))))
 
 ;; True for an instruction kind after which execution never falls through (return, jump, trap).
@@ -815,14 +827,15 @@
   (let* ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil a64))
          (evs0 (reverse (cdr dec)))
          (tgts (if (car dec) (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs0 fnlen nil a64)) -1 nil) nil))
+         (evs1 (if (and a64 (car dec)) (xa-dwa-mark-call-brackets evs0 fnlen tgts nil) evs0))
          (csr (cond
                 ((not (car dec)) nil)
-                (a64 (if (fx= seed (xa-dwc-st-entry-a64)) (xa-dwa-cs-scan s off fnlen evs0 tgts) nil))
-                (t (xa-dwc-cs-scan evs0 0 0 -1 nil tgts))))
+                (a64 (if (fx= seed (xa-dwc-st-entry-a64)) (xa-dwa-cs-scan s off fnlen evs1 tgts) nil))
+                (t (xa-dwc-cs-scan evs1 0 0 -1 nil tgts))))
          (evs (cond
-                ((null csr) evs0)
-                (a64 (xa-dwa-cs-mark evs0 (cdr csr) nil))
-                (t (xa-dwc-cs-mark evs0 (cdr csr) nil)))))
+                ((null csr) evs1)
+                (a64 (xa-dwa-cs-mark evs1 (cdr csr) nil))
+                (t (xa-dwc-cs-mark evs1 (cdr csr) nil)))))
     (if (or (not (car dec)) (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts a64)))
       nil
       (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))
