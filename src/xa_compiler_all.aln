@@ -235332,7 +235332,7 @@ TG U2 ^ !TG0 xA8w
 (def xa-be-a64-compile-mod-packed-par-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p nhr)
   (let ((nfuncs (xa-list-len funcs))
         (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
-    (if (< nfuncs 32)
+    (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
       (let ((r (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
                  (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr)))
         (if (xa-air-err-p r)
@@ -235432,7 +235432,7 @@ TG U2 ^ !TG0 xA8w
          (id0 (xa-cmod-xcmid cmod))
          (id-step 10000000)
          (sv-m (xa-be-a64-rt-sv-init rforms fn-lbl-map (map) nil)))
-    (if (fx< n 48)
+    (if (or (fx< n 48) (not (null (xa-cmod-sandbox-p cmod))))
       (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms "aarch64" sigs) fn-lbl-map data-map cmod nil nil)
       (let* ((bmap (xa-air-rr-deal-loop rforms 0 nworkers (map)))
              (tasks (xa-be-a64-rr-rt-tasks bmap 0 nworkers id0 id-step cmod fn-lbl-map data-map nil (cons sigs sv-m) nil))
@@ -250212,6 +250212,8 @@ TG U2 ^ !TG0 xA8w
   (list (list 50)
         (list 0 "rt_wasm_crc32c_init") (list 46 0)
         (list 0 "rt_wasm_crc32c_tab") (list 49 4096)
+        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
+        (list 50)
         (list 0 "rt_wasm_static_str_t") (list 46 6160) (list 46 1) (list 48 "t") (list 49 7)
         (list 0 "rt_wasm_static_sym_t") (list 46 8216) (list 46 0) (list 46 3928219553431546053) (list 46 0)
         (list 50)
@@ -250222,7 +250224,6 @@ TG U2 ^ !TG0 xA8w
         (list 0 "rt_wasm_tail_argv") (list 49 8192)
         (list 0 "rt_wasm_msg_oob") (list 48 (xa-be-wasm-msg-oob))
         (list 0 "rt_wasm_msg_stk") (list 48 (xa-be-wasm-msg-stk))
-        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
         (list 50)
         (list 0 "rt_wasm_image_end")))
 
@@ -257441,21 +257442,26 @@ TG U2 ^ !TG0 xA8w
         (if (and (null (get sm pn)) (xa-be-wasm-all-inc-str-p iedges k sm eff)) (put sm pn t) sm)
         eff))))
 
-;; One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
-(def- xa-be-wasm-bparam-pass (blks bi nb reach rincs eff sm)
+;; One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
+(def- xa-be-wasm-bparam-pass (blks bi nb reach in-cnt rincs eff sm)
   (if (fx>= bi nb)
     sm
     (let* ((b (xa-air-v-blk-at blks bi))
            (bn (xa-air-blk-name b))
            (ps (xa-air-blk-params b))
-           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn))))
-      (xa-be-wasm-bparam-pass blks (fx+ bi 1) nb reach rincs eff
+           (ic (get in-cnt bn))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn)) (null ic)
+                           (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler"))
+                     nil
+                     (let ((es (get rincs bn)))
+                       (if (and (not (null es)) (fx= (xa-list-len es) ic)) es nil)))))
+      (xa-be-wasm-bparam-pass blks (fx+ bi 1) nb reach in-cnt rincs eff
         (if (null iedges) sm (xa-be-wasm-bparam-loop ps 0 iedges sm eff))))))
 
 ;; Propagate string-proven block parameters across reachable blocks to fixed point.
-(def- xa-be-wasm-bparam-strs (blks nb reach rincs eff sm)
-  (let ((sm1 (xa-be-wasm-bparam-pass blks 0 nb reach rincs eff sm)))
-    (if (fx> (map-len sm1) (map-len sm)) (xa-be-wasm-bparam-strs blks nb reach rincs eff sm1) sm1)))
+(def- xa-be-wasm-bparam-strs (blks nb reach in-cnt rincs eff sm)
+  (let ((sm1 (xa-be-wasm-bparam-pass blks 0 nb reach in-cnt rincs eff sm)))
+    (if (fx> (map-len sm1) (map-len sm)) (xa-be-wasm-bparam-strs blks nb reach in-cnt rincs eff sm1) sm1)))
 
 ;; True when every operand in `ops` is a var proven string in `(sm, gm)`.
 (def- xa-be-wasm-all-str-ops-p (ops sm gm)
@@ -257559,7 +257565,7 @@ TG U2 ^ !TG0 xA8w
                        (rcfg (xa-be-wasm-build-reach-cfg blks 0 nb reach (nth 3 st) (map) (map) (map)))
                        (sg (xa-be-wasm-seed-guards blks 0 nb entry reach (nth 0 rcfg) (map)))
                        (eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) sg))
-                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 2 rcfg) eff (nth 0 st))))
+                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) eff (nth 0 st))))
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                     (xa-be-wasm-spec-blks blks 0 nb reach eff sm (nth 1 st) nil)
@@ -345800,23 +345806,29 @@ TG U2 ^ !TG0 xA8w
       (xa-m4b-rt-bss-objs nxt base tot (cons (list (car e) (fx+ base off) (fx- end off)) acc)))))
 
 ;; Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-;; (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+;; (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 (def xa-m4b-data-objs-from-parts (rtdata udata bsssize datavaddr)
   (let* ((rt-split (xa-rt-bss-split rtdata 0 49))
+         (u-split (xa-rt-bss-split udata 0 49))
          (prd (xa-pass1-data (car rt-split) 0 datavaddr (map)))
          (rtdsz (cadr prd))
-         (pud (xa-pass1-data udata rtdsz datavaddr (cddr prd)))
+         (pud (xa-pass1-data (car u-split) rtdsz datavaddr (cddr prd)))
          (datasz (cadr pud))
          (bssbase (fx+ datasz (xa-align8-pad datasz)))
          (bssend (fx+ bssbase bsssize))
          (rt-bss-size (cadr rt-split))
-         (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend)))))
+         (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend))))
+         (u-bss-size (cadr u-split))
+         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size))) (if (fx= u-bss-size 0) e (fx+ e (xa-align16-pad e))))))
     (->> (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)
       (xa-m4b-data-objs-walk (car pud) rtdsz datavaddr nil rtdsz)
       (cons (list "xa_bss_base" (fx+ datavaddr bssbase) bsssize))
       (xa-m4b-rt-bss-objs (cddr rt-split)
         (fx+ datavaddr rt-bss-base)
         rt-bss-size)
+      (xa-m4b-rt-bss-objs (cddr u-split)
+        (fx+ datavaddr u-bss-base)
+        u-bss-size)
       reverse)))
 
 ;; Read a little-endian 64-bit unsigned word from byte string `s` at `off`.
@@ -349360,6 +349372,7 @@ TG U2 ^ !TG0 xA8w
   (let ((hit (xa-sb-get-val lbl (at st 1))))
     (if (null hit)
       (let* ((idx (at st 3))
+             (_chk (if (fx>= idx 536870912) (error "xa-qs-src-word: source table index overflow") nil))
              (st1 (put (put (put st 1 (xa-sb-put lbl idx (at st 1))) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
         (cons (fxor (fxshl idx 3) tag) st1))
       (cons (fxor (fxshl hit 3) tag) st))))

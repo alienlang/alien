@@ -6213,7 +6213,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_a64_compile_mod_packed_par_nhr(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto nhr) {
   const auto nfuncs = xa_list_len(funcs);
   const auto sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map);
-  if (nfuncs < int64_t{32}) {
+  if ((nfuncs < int64_t{32}) || (!al_is_null(xa_cmod_sandbox_p(cmod)))) {
     const auto r = xa_be_a64_compile_fns_packed_loop_nhr(
       funcs,
       fn_lbl_map,
@@ -6453,7 +6453,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto id0 = xa_cmod_xcmid(cmod);
   const auto id_step = int64_t{10000000};
   const auto sv_m = xa_be_a64_rt_sv_init(rforms, fn_lbl_map, AlMap{}, nullptr);
-  if (n < int64_t{48}) {
+  if ((n < int64_t{48}) || (!al_is_null(xa_cmod_sandbox_p(cmod)))) {
     return xa_be_a64_compile_mod_packed_par(
       xa_air_rt_lower_routines(rforms, "aarch64", sigs),
       fn_lbl_map,

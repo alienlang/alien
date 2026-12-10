@@ -4006,24 +4006,36 @@ def xa_be_wasm_bparam_loop(ps, k, iedges, sm, eff):
             else sm
         ), eff)
 
-# One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
+# One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
 # local
-def xa_be_wasm_bparam_pass(blks, bi, nb, reach, rincs, eff, sm):
+def xa_be_wasm_bparam_pass(blks, bi, nb, reach, in_cnt, rincs, eff, sm):
     if (bi >= nb):
         return sm
     else:
         b = xa_air_v_blk_at(blks, bi)
         bn = xa_air_blk_name(b)
         ps = xa_air_blk_params(b)
-        iedges = (None if (al_num_eq(bi, 0) or (ps is None) or (reach.get(bn) is None)) else rincs.get(bn))
-        return xa_be_wasm_bparam_pass(blks, al_wrap((bi + 1)), nb, reach, rincs, eff, (sm if (iedges is None) else xa_be_wasm_bparam_loop(ps, 0, iedges, sm, eff)))
+        ic = in_cnt.get(bn)
+        iedges = (
+            None
+            if (al_num_eq(bi, 0) or
+                (ps is None) or
+                (reach.get(bn) is None) or
+                (ic is None) or
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))
+            else (
+                lambda es:
+                    (es if ((not (es is None)) and al_num_eq(xa_list_len(es), ic)) else None)
+            )(rincs.get(bn))
+        )
+        return xa_be_wasm_bparam_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, eff, (sm if (iedges is None) else xa_be_wasm_bparam_loop(ps, 0, iedges, sm, eff)))
 
 # Propagate string-proven block parameters across reachable blocks to fixed point.
 # local
-def xa_be_wasm_bparam_strs(blks, nb, reach, rincs, eff, sm):
-    sm1 = xa_be_wasm_bparam_pass(blks, 0, nb, reach, rincs, eff, sm)
+def xa_be_wasm_bparam_strs(blks, nb, reach, in_cnt, rincs, eff, sm):
+    sm1 = xa_be_wasm_bparam_pass(blks, 0, nb, reach, in_cnt, rincs, eff, sm)
     if (al_len(sm1) > al_len(sm)):
-        return xa_be_wasm_bparam_strs(blks, nb, reach, rincs, eff, sm1)
+        return xa_be_wasm_bparam_strs(blks, nb, reach, in_cnt, rincs, eff, sm1)
     else:
         return sm1
 
@@ -4218,7 +4230,7 @@ def xa_be_wasm_spec_print_fns(fns, dm, acc):
                                                                             xa_air_fn_blkidx(fn),
                                                                             xa_air_fn_attrs(fn)
                                                                         )
-                                                                )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(2, rcfg), eff, nth(0, st)))
+                                                                )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st)))
                                                         )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg))
                                                 )(xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {}))
                                         )(xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), {}, {}, {}))

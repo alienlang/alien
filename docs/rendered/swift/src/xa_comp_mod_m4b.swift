@@ -106,6 +106,7 @@ func xaQsSrcWord(_ lbl: Any?, _ tag: Any?, _ st: Any?) -> Any? {
     let hit = xaSbGetVal(lbl, st[1])
     if hit == nil {
         let idx = st[3]
+        let _chk = (idx >= 536870912 ? fatalError("xa-qs-src-word: source table index overflow") : nil)
         let st1 = ((st.merging([1: xaSbPut(lbl, idx, st[1])]) { _, new in new }).merging([2: (lbl, st[2])]) { _, new in new }).merging([3: idx + 1]) { _, new in new }
         return ((idx << 3) | tag, st1)
     } else {

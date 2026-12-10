@@ -4715,6 +4715,9 @@ fun xaBeWasmOwnData(): Any? {
         listOf(46L, 0L),
         listOf(0L, "rt_wasm_crc32c_tab"),
         listOf(49L, 4096L),
+        listOf(0L, "rt_wasm_sp_nl"),
+        listOf(48L, " \n"),
+        listOf(50L),
         listOf(0L, "rt_wasm_static_str_t"),
         listOf(46L, 6160L),
         listOf(46L, 1L),
@@ -4740,8 +4743,6 @@ fun xaBeWasmOwnData(): Any? {
         listOf(48L, xaBeWasmMsgOob()),
         listOf(0L, "rt_wasm_msg_stk"),
         listOf(48L, xaBeWasmMsgStk()),
-        listOf(0L, "rt_wasm_sp_nl"),
-        listOf(48L, " \n"),
         listOf(50L),
         listOf(0L, "rt_wasm_image_end")
     )
