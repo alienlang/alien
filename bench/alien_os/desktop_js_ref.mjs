@@ -65,7 +65,11 @@ function fnvDigest52(buf) {
   return Number(h);
 }
 
-// Exact 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core).
+// Exact 29-argument Root 6 predicate matching lib/os_ui_access.aln (os-ui-commit-allowed-core).
+// Note: Alien and C11 fold 52-bit IDs/timestamps via 64-bit bitwise OR/XOR, whereas JS bitwise ops
+// truncate to 32-bit signed integers (which would corrupt 52-bit values) and BigInt folding adds
+// heap/boxing overhead. So JS uses fast early-exit 53-bit IEEE-754 range checks with the same
+// quarantine/capSinks fast-reject order as Alien and C11.
 const UI_MAX_ID = 4503599627370495;
 function checkRoot6(
   capActive, tgtDead, ancAlive,
@@ -77,36 +81,27 @@ function checkRoot6(
   capSinks, domHwm, domFhwm, domSinksCeil,
   quarantined, nowMs, leaseExp
 ) {
-  if (capKind < 0 || capKind > 5 || rights < 0 || rights > 15) return 0;
-  if (kind < 0 || kind > 5 || layer < 0 || layer > 4 || holder < 0 || holder > 4) return 0;
-  if (quarantined !== 0 && quarantined !== 1) return 0;
-  if (frameSeq < 1 || frameSeq > UI_MAX_ID || lastSeq < 0 || lastSeq > UI_MAX_ID) return 0;
-  if (maxFrameBytes < 1 || maxFrameBytes > 33177600 || frameBytes < 0 || frameBytes > UI_MAX_ID) return 0;
-  if (capSinks < 0 || capSinks > 63 || domSinksCeil < 0 || domSinksCeil > 63) return 0;
+  if (quarantined !== 0) return 0;
+  if (capSinks < 0 || capSinks > 63 || (capSinks & 2) !== 2) return 0;
+  if (capKind !== 1 || rights < 0 || rights > 15 || (rights & 1) !== 1) return 0;
+  if (domSinksCeil < 0 || domSinksCeil > 63 || (domSinksCeil & 2) !== 2) return 0;
   if (domHwm < 0 || domHwm > 4 || domFhwm < 0 || domFhwm > 4) return 0;
-  // os-ui-lifecycle-ok
   if (capActive !== 1 || tgtDead !== 0 || ancAlive !== 1) return 0;
   if (capBoot < 1 || capBoot > UI_MAX_ID || capBoot !== liveBoot) return 0;
   if (capOwner < 1 || capOwner > UI_MAX_ID || capOwner !== callerDom) return 0;
   if (capGen < 1 || capGen > UI_MAX_ID || capGen !== callerGen) return 0;
   if (capTgtEp < 1 || capTgtEp > UI_MAX_ID || capTgtEp !== liveTgtEp) return 0;
   if (capSlotEp < 1 || capSlotEp > UI_MAX_ID || capSlotEp !== liveSlotEp) return 0;
-  // os-ui-lease-ok
+  if (lastSeq < 0 || frameSeq <= lastSeq || frameSeq > UI_MAX_ID) return 0;
+  if (frameBytes < 1 || frameBytes > maxFrameBytes || maxFrameBytes > 33177600) return 0;
   if (nowMs < 0 || nowMs > UI_MAX_ID || leaseExp < 0 || leaseExp > UI_MAX_ID) return 0;
-  if (!(leaseExp === 0 || (nowMs >= 1 && nowMs <= leaseExp))) return 0;
-  if (capKind !== 1 || (rights & 1) !== 1) return 0;
-  // os-ui-layer-allowed-core
-  const layerOk =
-    (kind === 0 && layer === 1 && holder === 3) ||
-    (kind === 1 && layer === 1 && (holder === 3 || holder === 4)) ||
-    (kind === 3 && layer === 1 && holder === 2) ||
-    (kind === 4 && layer === 3 && holder === 0) ||
-    (kind === 5 && (layer === 0 || layer === 2) && holder === 0);
-  if (!layerOk || !(quarantined === 0 || holder === 0)) return 0;
-  if (quarantined !== 0) return 0;
-  if (frameSeq <= lastSeq) return 0;
-  if (frameBytes < 1 || frameBytes > maxFrameBytes) return 0;
-  return ((capSinks & 2) === 2 && (domSinksCeil & 2) === 2) ? 1 : 0;
+  if (leaseExp !== 0 && (nowMs < 1 || nowMs > leaseExp)) return 0;
+  if (layer === 1) {
+    return ((holder === 3 && (kind === 0 || kind === 1)) ||
+            (kind === 1 && holder === 4) ||
+            (kind === 3 && holder === 2)) ? 1 : 0;
+  }
+  return (holder === 0 && ((kind === 4 && layer === 3) || (kind === 5 && (layer === 0 || layer === 2)))) ? 1 : 0;
 }
 
 function benchJsTwin() {
