@@ -744,16 +744,25 @@
           "  add.u32 %u32_t, %u_slot, 63; shr.u32 %u32_t, %u32_t, 6;"
           "  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
           "  mul.wide.u32 %g_tmp, %u_e, %u_slot;"
-          "  cvt.u64.u32 %g_need, %u_k; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  cvt.u64.u32 %g_need, %u_k;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
           "  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;"
-          "  cvt.u64.u32 %g_need, %u_n; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  cvt.u64.u32 %g_need, %u_n;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
           "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;")
         (if fp8
           (list "  setp.lt.u64 %p_bad, %l_sx, %g_tmp; @%p_bad trap;"
                 "  and.b64 %g_need, %p_sx, 3; setp.ne.u64 %p_bad, %g_need, 0; @%p_bad trap;")
           nil)
         (list
-          "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_need, %u_e; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_need, %u_e;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
           "  setp.lt.u64 %p_bad, %l_w1, %g_need; @%p_bad trap;")
         (if two-w (list "  setp.lt.u64 %p_bad, %l_w2, %g_need; @%p_bad trap;") nil)
         (list
