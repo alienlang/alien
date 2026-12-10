@@ -42,7 +42,7 @@
         "--export=ampk_wasm_budget_prefix" "--export=ampk_budget" "--export=ampk_open_reader"
         "--export=ampk_close" "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample"
         "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_tokenize"
-        "--export=ampk_token_bytes" "--export=ampk_verify_hash"))
+        "--export=ampk_token_bytes" "--export=ampk_verify_hash" "--export=ampk_metal_active_profile"))
 
 ;; Deterministic positive F32 factors for rope_freqs.weight / norm weights.
 (def- make-f32-pos ((n i64) (seed i64) (acc (list str))) -> str

@@ -548,6 +548,9 @@ int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info 
     if (o && o->backend > AMPK_BACKEND_METAL_REQUIRED) {
         return ampk_set_err(e, AMPK_ERR_ARG, "unknown backend option");
     }
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     uint64_t fsize = 0u;
     if (r->size(r->ctx, &fsize) != 0 || fsize < AMPK_PREFIX_BYTES || fsize >= AMPK_FILE_LIMIT) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid package size");
@@ -739,6 +742,7 @@ static int open_step9_metal(ampk_model *m, int admitted_metal, int req_metal, ui
     m->metal_active = 0u;
     m->metal_obj_created = obj_created ? 1u : 0u;
     m->metal_stats.active = 0u;
+    m->metal_stats.profile = AMPK_MTL_PROF_NONE;
     m->metal_stats.object_created = obj_created ? 1u : 0u;
     if (!obj_created) {
         ledger_update_slot((int)m->ledger_slot, cpu_bi->total_bytes, cpu_bi->cgroup_bytes);
@@ -765,6 +769,9 @@ static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opt
     uint32_t backend = opts ? opts->backend : AMPK_BACKEND_AUTO;
     if (backend > AMPK_BACKEND_METAL_REQUIRED) {
         return ampk_set_err(e, AMPK_ERR_ARG, "unknown backend option");
+    }
+    if (opts && opts->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
     }
     if (opts && opts->disable_avail_check) {
 #if defined(AMPK_PHYSICAL_IOS)
@@ -944,17 +951,23 @@ void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx) { (void)fn; (voi
 void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx) { (void)fn; (void)ctx; }
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m) { (void)m; return 0u; }
 void ampk_test_ledger_totals(uint64_t *a, uint64_t *b) { if (a) *a = 0u; if (b) *b = 0u; }
+static __attribute__((noinline)) int freestanding_opts_err(const ampk_open_opts *o, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
+    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "freestanding build");
+}
 int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e) {
-    (void)r; (void)o; (void)out; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "freestanding build");
+    (void)r; (void)out; return freestanding_opts_err(o, e);
 }
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)r; (void)o; (void)out; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "freestanding build");
+    (void)r; (void)out; return freestanding_opts_err(o, e);
 }
 int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)fd; (void)o; (void)out; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "freestanding build");
+    (void)fd; (void)out; return freestanding_opts_err(o, e);
 }
 int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)path; (void)o; (void)out; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "freestanding build");
+    (void)path; (void)out; return freestanding_opts_err(o, e);
 }
 void ampk_close(ampk_model *m) { (void)m; }
 #else

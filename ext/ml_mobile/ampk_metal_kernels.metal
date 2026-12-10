@@ -79,6 +79,7 @@ SI I ld32(DC *p) { R I(ld16(p)) | (I(ld16(p + 2)) << 16); }
 SI void st16(DU *p, H v) { p[0] = B(v); p[1] = B(v >> 8); }
 SI void st32(DU *p, I v) { st16(p, H(v)); st16(p + 2, H(v >> 16)); }
 SI bool fin(V f) { R (U(f) & E3) != E3; }
+SI int ord32(I u) { R !(u & A3) ? 0 : ((u & SN) ? -int(u & A3) : int(u)); }
 SI int cl8(int q) { R q > 127 ? 127 : (q < -127 ? -127 : q); }
 
 SI void fail(DU *S, L o, I c) {
@@ -148,8 +149,8 @@ SI V f16(H h) {
     R F(sg | (e == 31 ? E3 : ((e + 112) << 23)) | (m << 13));
 }
 
-SI H t16(V f) {
-    I x = U(f), ax = x & A3; H sg = H((x >> 16) & 0x8000u);
+SI H t16_u32(I x) {
+    I ax = x & A3; H sg = H((x >> 16) & 0x8000u);
     if (ax > E3) R 0x7E00u;
     if (ax >= 0x477FF000u) R H(sg | 0x7C00u);
     if (ax >= 0x38800000u) {
@@ -162,6 +163,8 @@ SI H t16(V f) {
     if (r > hf || (r == hf && (h & 1))) h += 1;
     R H(sg | h);
 }
+
+SI H t16(V f) { R t16_u32(U(f)); }
 
 SI V rne(V v) { V t = v + 12582912.f; R t - 12582912.f; }
 SI V fmx(V a, V b) { R a > b ? a : (b > a ? b : (a == 0.f ? 0.f : a)); }
@@ -210,8 +213,8 @@ SI void q4ks(DC *s, I i, thread int *o, thread int *m) {
 }
 
 SI I q32(thread const V *x, thread B *o, bool kv) {
-    V am = 0; LP(j, 32) { if (!fin(x[j])) R 5; am = fmx(am, F(U(x[j]) & A3)); }
-    H h = t16(D(am, 127.f)); if (h == 0x7C00u) R 6;
+    I um = 0; LP(j, 32) { I au = U(x[j]) & A3; if ((au & E3) == E3) R 5; if (au > um) um = au; }
+    V am = F(um); H h = t16(D(am, 127.f)); if (h == 0x7C00u) R 6;
     I nb = kv ? 34 : 36; if (!h) { LP(j, nb) o[j] = 0; R 0; }
     V id = D(127.f, am); int s = 0; I qo = kv ? 2 : 4;
     LP(j, 32) { int q = cl8(int(rne(x[j] * id))); o[qo + j] = B(q); s += q; }
@@ -332,8 +335,8 @@ SI V bdot(DC *wq, DC *ws, DC *ab, I dt, I ly, I nb, I row, I b) {
 KV ampk_k_embed(KA, G1) {
     AB; if (g >= a.n_rows) R;
     int tk = int(ld32(I0(g))); if (tk < 0 || I(tk) >= a.dim1) { if (!t) FL(1); R; }
-    I r = I(tk), K = a.dim0; DF *d = (DF *)O0(g); DC *wq = W + a.wq_off, *ws = W + a.ws_off;
-    if (!a.dt) { FR(j, t, K, p) d[j] = L3(wq + (L(r) * K + j) * 4); }
+    I r = I(tk), K = a.dim0; DU *ob = O0(g); DF *d = (DF *)ob; DC *wq = W + a.wq_off, *ws = W + a.ws_off;
+    if (!a.dt) { FR(j, t, K, p) st32(ob + L(j) * 4, ld32(wq + (L(r) * K + j) * 4)); }
     else if (a.dt == 1) { FR(j, t, K, p) d[j] = L1(wq + (L(r) * K + j) * 2); }
     else { FR(k, t * 8, K, p * 8) { V v[8]; dw8(wq, ws, a.dt, a.layout, K, r, k, v); LP(j, 8) d[k + j] = v[j]; } }
 }
@@ -453,24 +456,30 @@ KV ampk_k_rope(KA, G1) {
 }
 
 KV ampk_k_kv_write(KA, G1) {
-    TG V kr[256]; AB; if (g >= a.n_rows * a.dim1) R;
+    TG I ku[256]; AB; if (g >= a.n_rows * a.dim1) R;
     I r = g / a.dim1, h = g % a.dim1, hd = a.dim2, hf = hd >> 1;
-    CF *kp = (CF *)I0(r) + L(h) * hd, *vp = (CF *)(S + a.in1_off + L(r) * a.in1_stride) + L(h) * hd;
+    DC *kb = I0(r) + L(h) * L(hd) * 4, *vb = S + a.in1_off + L(r) * a.in1_stride + L(h) * L(hd) * 4;
     if (a.flags & 8) {
-        L to = L(a.pos + r) * L(hf) * 4; CF *cr = (CF *)(W + a.wq_off + to), *sn = (CF *)(X + a.aux_off + to);
-        FR(j, t, hf, p) { I p0 = a.layout == 1 ? (2 * j) : j, p1 = a.layout == 1 ? (p0 + 1) : (p0 + hf); V x0 = kp[p0], x1 = kp[p1], c = cr[j], s = sn[j]; kr[p0] = x0 * c - x1 * s; kr[p1] = x0 * s + x1 * c; }
-    } else FR(j, t, hd, p) kr[j] = kp[j];
+        CF *kp = (CF *)kb; L to = L(a.pos + r) * L(hf) * 4;
+        CF *cr = (CF *)(W + a.wq_off + to), *sn = (CF *)(X + a.aux_off + to);
+        FR(j, t, hf, p) {
+            I p0 = a.layout == 1 ? (2 * j) : j, p1 = a.layout == 1 ? (p0 + 1) : (p0 + hf);
+            V x0 = kp[p0], x1 = kp[p1], c = cr[j], s = sn[j];
+            ku[p0] = U(x0 * c - x1 * s); ku[p1] = U(x0 * s + x1 * c);
+        }
+    } else FR(j, t, hd, p) ku[j] = ld32(kb + L(j) * 4);
     TB;
     DU *kd = S + a.kv_base_off + L(h) * a.kv_head_stride + L(a.pos + r) * a.kv_row_bytes, *vd = kd + a.kv_side_stride;
     if (a.dt == 1) {
         FR(j, t, hd, p) {
-            V kv = kr[j], vv = vp[j]; if (!fin(kv) || !fin(vv)) { FL(5); continue; }
-            H hk = t16(kv), hv = t16(vv);
+            I uk = ku[j], uv = ld32(vb + L(j) * 4);
+            if ((uk & E3) == E3 || (uv & E3) == E3) { FL(5); continue; }
+            H hk = t16_u32(uk), hv = t16_u32(uv);
             if ((hk & 0x7C00u) == 0x7C00u || (hv & 0x7C00u) == 0x7C00u) FL(5); else { st16(kd + 2 * j, hk); st16(vd + 2 * j, hv); }
         }
     } else {
         FR(b, t, hd >> 5, p) {
-            V tk[32], tv[32]; LP(j, 32) { tk[j] = kr[b * 32 + j]; tv[j] = vp[b * 32 + j]; }
+            V tk[32], tv[32]; LP(j, 32) { tk[j] = F(ku[b * 32 + j]); tv[j] = F(ld32(vb + L(b * 32 + j) * 4)); }
             I rk = q32d(tk, kd + L(b) * 34, true), rv = q32d(tv, vd + L(b) * 34, true);
             if (rk) FL(rk); if (rv) FL(rv);
         }
@@ -522,28 +531,44 @@ KV ampk_k_attn(KA, G1) {
 }
 
 KV ampk_k_argmax(KA, G1) {
-    TG V sv[256]; TG I si[256]; AE; if (ab || g) R;
+    TG I sv[256], si[256]; AE; if (ab || g) R;
     if (p > 256) { if (!t) FL(1); R; }
-    CF *lg = (CF *)(S + a.in0_off); I bi = ~0u; V bv = 0.f; bool bad = false;
-    FR(i, t, a.dim0, p) { V v = lg[i]; if (!fin(v)) { bad = true; continue; } if (bi == ~0u || v > bv || (v == bv && i < bi)) { bv = v; bi = i; } }
+    DC *lg = S + a.in0_off; I bi = ~0u, bu = 0u; int bo = 0; bool bad = false;
+    FR(i, t, a.dim0, p) {
+        I u = ld32(lg + L(i) * 4);
+        if ((u & E3) == E3) { bad = true; continue; }
+        int o = ord32(u);
+        if (bi == ~0u || o > bo || (o == bo && i < bi)) { bu = u; bo = o; bi = i; }
+    }
     if (bad) { FL(5); AS(&er, 1u); }
-    sv[t] = bv; si[t] = bi;
+    sv[t] = bu; si[t] = bi;
     TB; if (AL(&er)) R;
     if (!t) {
-        I fi = ~0u; V fv = 0.f;
-        LP(k, p) { I ci = si[k]; if (ci == ~0u) continue; V cv = sv[k]; if (fi == ~0u || cv > fv || (cv == fv && ci < fi)) { fv = cv; fi = ci; } }
-        st32(S + a.status_off + 4, fi); st32(S + a.status_off + 8, U(fv));
+        I fi = ~0u, fu = 0u; int fo = 0;
+        LP(k, p) {
+            I ci = si[k]; if (ci == ~0u) continue;
+            I cu = sv[k]; int co = ord32(cu);
+            if (fi == ~0u || co > fo || (co == fo && ci < fi)) { fu = cu; fo = co; fi = ci; }
+        }
+        st32(S + a.status_off + 4, fi); st32(S + a.status_off + 8, fu);
     }
 }
 
 KV ampk_k_probe_math(DU *S [[buffer(0)]], device const I *iu [[buffer(1)]], device I *ou [[buffer(2)]],
                      constant ampk_mtl_probe_args &q [[buffer(3)]], G1) {
-    TG I ab; I id = g * p + t;
+    TG I ab; TG V tf[32]; I id = g * p + t;
     if (q.mode == 5) {
         if (!t) ab = AL((device atomic_uint *)S); TB; if (ab) R;
         bool mg = q.fault_tg == ~0u || g == q.fault_tg, ml = q.fault_lane == ~0u || (q.fault_lane == 0xFFFFFFFEu && ((t & 31) == 3 || (t & 31) == 19)) || t == q.fault_lane;
         bool inj = q.fault_code && mg && ml; if (inj) fail(S, 0, q.fault_code);
         V sm = simd_sum(inj ? 0.f : 1.f); TB; if (!inj && id < q.count) ou[id] = U(sm); R;
+    }
+    if (q.mode == 7) {
+        CF *fi = (CF *)iu; DF *fo = (DF *)ou; I n = q.count < 32 ? q.count : 32;
+        if (!g && t < n) tf[t] = fi[t];
+        TB;
+        if (!g && t < n) { I r = t + 1 < n ? t + 1 : 0; fo[r] = tf[r]; }
+        R;
     }
     if (!q.mode && !id) ou[0] = U((F(q.count >= 2 ? iu[0] : 0x3F800400u) * F(q.count >= 2 ? iu[1] : 0x3F7FF800u)) - (q.count >= 3 ? F(iu[2]) : 1.f));
     else if (q.mode == 1 && id < q.count) ou[id] = U(D(F(iu[2 * id]), F(iu[2 * id + 1])));
@@ -553,5 +578,13 @@ KV ampk_k_probe_math(DU *S [[buffer(0)]], device const I *iu [[buffer(1)]], devi
         I d[8] = {1u << 29, 63u << 23, 1, 2, (1u << 23) + 1, 1u << 23, 1, 0x3F2AAAABu};
         if (q.count >= 8) LP(k, 8) d[k] = iu[k];
         ou[0] = U(F(d[0]) * F(d[1])); ou[1] = U(F(d[2]) + F(d[3])); ou[2] = U(F(d[4]) - F(d[5])); ou[3] = U(D(F(d[6]), F(d[7])));
+    } else if (q.mode == 6 && !id && q.count >= 24) {
+        ou[0] = U(F(iu[0]) * F(iu[1])); ou[1] = U(F(iu[2]) + F(iu[3])); ou[2] = U(F(iu[4]) - F(iu[5]));
+        ou[3] = U(F(iu[6]) * F(iu[7])); ou[4] = U(F(iu[8]) - F(iu[9]));
+        ou[5] = U(F(iu[10]) * F(iu[11])); ou[6] = U(F(iu[12]) * F(iu[13]));
+        ou[7] = U(F(iu[14]) * F(iu[15])); ou[8] = U(F(iu[16]) + F(iu[17]));
+        ou[9] = U(F(iu[18]) + F(iu[19]));
+        ou[10] = (F(iu[20]) < F(iu[21])) ? 1u : 0u;
+        ou[11] = (F(iu[22]) < F(iu[23])) ? 1u : 0u;
     }
 }

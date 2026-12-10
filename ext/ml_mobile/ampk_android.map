@@ -6,6 +6,7 @@ AMPK_1.0 {
         ampk_budget;
         ampk_verify_hash;
         ampk_close;
+        ampk_metal_active_profile;
         ampk_prefill;
         ampk_sample;
         ampk_append;

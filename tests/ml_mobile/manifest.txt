@@ -31,6 +31,8 @@ tests/ml_mobile/test_wasm.aln wasm,fmt,size
 tests/ml_mobile/wasm_protocol_test.mjs wasm
 tests/ml_mobile/test_metal_emu.aln metal_emu,fmt,size
 tests/ml_mobile/msl_cpu_emu.cpp metal_emu
+tests/ml_mobile/msl_ftz_emu.cpp metal_emu
+tests/ml_mobile/msl_mxcsr_smoke.cpp metal_emu
 tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/metal_host_test.c metal_host,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
