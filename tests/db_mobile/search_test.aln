@@ -773,6 +773,10 @@
                                     ((res/Ok q950) (null (sr/searchqueryresult-next-cache q950)))
                                     ((res/Err _) nil))))))))))))))))
 
+;; Build a repeated-ASCII string of length n (for 64 KiB cache-budget boundary check).
+(def- mk-repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-repeat-a (fx- n 1) (strbuf-push-byte! sb 97))))
+
 ;; Group 5: verify bit-exact parity of search-bulk-load, single-seg TAAT (1-tok & 2-tok), bounded k-ceiling, and
 ;; rarer-side posting intersection (with and without deletes) against incremental search-put + search-flush-delta!
 (def- g-bulk-taat-and-isect-parity () -> bool
@@ -855,7 +859,11 @@
                         (equal (sr/search-matches d-idx "stale" 5 nil) (res/Ok nil))
                         (equal (sr/search-matches d-idx "fresh" 5 nil) (res/Ok (list 10)))
                         (sr/search-seg-pref12-ok-p (car (sr/search-index-segs d-idx)) (sr/searchdef-rank sd))
-                        (fx= (sr/search-index-live-n (sr/search-delete d-idx 10)) 1)))))))))))
+                        (fx= (sr/search-index-live-n (sr/search-delete d-idx 10)) 1)))))
+              ;; 5. Single-segment prefix TAAT must enforce 64 KiB SEARCH-CACHE-MAX-BYTES cap (70 KB token -> nil cache)!
+              (match (sr/search-query bulk (mk-repeat-a 70000 (strbuf-new 70000)) opts nil)
+                ((res/Err _) nil)
+                ((res/Ok qbig) (null (sr/searchqueryresult-next-cache qbig))))))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
