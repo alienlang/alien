@@ -412,7 +412,7 @@
   ;; Cold-mount a raw SimMedia byte image by wrapping it in a clean SimMedia struct.
   (def os-fs-desktop-mount-image ((raw str) (prev-boot-id i64) (fs-nonce str) (expected-uuid str)
                                   (force-ro-quarantine bool) (degraded-ro bool)) -> (res/Result DesktopFsState str)
-    (os-fs-desktop-mount-media (make-simmedia raw (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 "")
+    (os-fs-desktop-mount-media (os-fs-sim-media-from-bytes raw)
                                prev-boot-id fs-nonce expected-uuid force-ro-quarantine degraded-ro))
 
   ;; Begin a chunked image upload while in awaiting_restore phase.

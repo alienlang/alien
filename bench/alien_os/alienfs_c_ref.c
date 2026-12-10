@@ -454,6 +454,7 @@ static int run_parity(void) {
   int64_t fr_bad_crc = frame_probe_byte(545, g_in[545] ^ 1, 512, 4096);
   int64_t fr_bad_ver = frame_probe_byte(516, 2, 512, 4096);
   int64_t fr_bad_type = frame_probe_byte(517, 7, 512, 4096);
+  int64_t fr_bad_fl_hi = frame_probe_byte(519, 0x80, 512, 4096);
   int64_t fr_seq_52 = frame_probe_byte(527, 1, 512, 4096);
   int64_t fr_pad_dirty = frame_probe_byte(800, 1, 768, 4096);
   int64_t fr_plen_trunc = frame_probe_byte(537, 31, 512, 1048576);
@@ -510,7 +511,7 @@ static int run_parity(void) {
          "\"acc_lease_expired\":%lld,\"acc_boot_mismatch\":%lld,\"acc_scoped_mismatch\":%lld,"
          "\"acc_write_ok\":%lld,\"acc_short\":%lld,\"acc_batch\":%lld,"
          "\"fr_ok\":%lld,\"fr_pad_ok\":%lld,\"fr_bad_magic\":%lld,\"fr_bad_crc\":%lld,"
-         "\"fr_bad_ver\":%lld,\"fr_bad_type\":%lld,\"fr_seq_52\":%lld,\"fr_pad_dirty\":%lld,"
+         "\"fr_bad_ver\":%lld,\"fr_bad_type\":%lld,\"fr_bad_fl_hi\":%lld,\"fr_seq_52\":%lld,\"fr_pad_dirty\":%lld,"
          "\"fr_plen_trunc\":%lld,\"fr_oob_off\":%lld,\"fr_neg_off\":%lld,\"fr_plen_quota\":%lld,"
          "\"crc_check\":%lld,\"fr_batch\":%lld,"
          "\"ap_ok\":%lld,\"ap_data_ok\":%lld,\"ap_quota\":%lld,\"ap_full\":%lld,\"ap_big\":%lld,"
@@ -528,7 +529,7 @@ static int run_parity(void) {
          (long long)acc_scoped_mismatch, (long long)acc_write_ok, (long long)acc_short,
          (long long)acc_batch,
          (long long)fr_ok, (long long)fr_pad_ok, (long long)fr_bad_magic, (long long)fr_bad_crc,
-         (long long)fr_bad_ver, (long long)fr_bad_type, (long long)fr_seq_52,
+         (long long)fr_bad_ver, (long long)fr_bad_type, (long long)fr_bad_fl_hi, (long long)fr_seq_52,
          (long long)fr_pad_dirty, (long long)fr_plen_trunc, (long long)fr_oob_off,
          (long long)fr_neg_off, (long long)fr_plen_quota, (long long)crc_check,
          (long long)fr_batch,

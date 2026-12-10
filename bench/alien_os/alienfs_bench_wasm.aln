@@ -9,6 +9,7 @@
 (import str :as s)
 (import os_access :as acc)
 (import os_fs_wire)
+(import os_fs_sim :as sim)
 (import os_fs_log)
 (import os_fs_store)
 (import os_fs_core)
@@ -67,68 +68,25 @@
         (error (cat "populate-log-entries failed: " (fsoutcome-err o)))
         (populate-log-entries (fsoutcome-store o) slot oid entry (fx+ i 1) n)))))
 
-;; Check that bytes `[i, end)` of `s` are all 0xFF (erased).
-(def- all-ff-p ((s str) (i i64) (end i64)) -> bool
-  (cond
-    ((fx>= i end) t)
-    ((not (fx= (byte s i) 255)) nil)
-    (t (all-ff-p s (fx+ i 1) end))))
-
-;; Read `n` bytes starting at `off` from sparse 4 KiB block map `m`.
-(def- sparse-read-loop ((m (map i64 str)) (off i64) (n i64) (blank str) (acc (list str))) -> str
-  (if (fx<= n 0)
-    (bytes-concat (reverse acc))
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (take (if (fx< n avail) n avail))
-           (pg (get-or m blk blank)))
-      (sparse-read-loop m (fx+ off take) (fx- n take) blank (cons (sub pg boff (fx+ boff take)) acc)))))
-
-;; Write `data[pos..]` starting at `off` into sparse 4 KiB block map `m`.
-(def- sparse-write-loop ((m (map i64 str)) (off i64) (data str) (pos i64) (blank str)) -> (map i64 str)
-  (if (fx>= pos (len data))
-    m
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (rem (fx- (len data) pos))
-           (take (if (fx< rem avail) rem avail))
-           (pg (get-or m blk blank))
-           (chunk (sub data pos (fx+ pos take)))
-           (pg1 (cat (sub pg 0 boff) (cat chunk (sub pg (fx+ boff take) 4096)))))
-      (sparse-write-loop (put m blk pg1) (fx+ off take) data (fx+ pos take) blank))))
-
-;; Check whether byte range `[off, end)` in sparse 4 KiB block map `m` is all 0xFF.
-(def- sparse-blank-loop ((m (map i64 str)) (off i64) (end i64)) -> bool
-  (if (fx>= off end)
-    t
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (rem (fx- end off))
-           (take (if (fx< rem avail) rem avail)))
-      (if (and (has m blk) (not (all-ff-p (get m blk) boff (fx+ boff take))))
-        nil
-        (sparse-blank-loop m (fx+ off take) end)))))
-
-;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes (avoids flat-image copying on T2).
+;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes reusing lib/os_fs_sim.aln.
 (def- make-sparse-ram-backend ((usable i64)) -> FsBackend
-  (let ((blank (s/repeat (bytes-byte 255) 4096)))
+  (let ((blank (os-fs-blank-4k)))
     (make-fsbackend
       "sparse-ram" 4096 16 usable nil t
       (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
         (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
           (res/Err "ERR_IO: read out of range")
-          (res/Ok (sparse-read-loop st off n blank nil))))
+          (res/Ok (sim/os-fs-sim-read-range st usable off n blank))))
       (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
         (if (or (fx< off 0) (fx> off usable) (fx> (len data) (fx- usable off)))
           (cons st (res/Err "ERR_IO: write out of range"))
-          (cons (sparse-write-loop st off data 0 blank) (res/Ok t))))
+          (cons (sim/os-fs-sim-splice-pages st usable off data blank) (res/Ok t))))
       (lambda ((st any) (blk i64)) -> (pair any (res/Result bool str))
         (cons (del st blk) (res/Ok t)))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
-        (res/Ok (sparse-blank-loop st off (fx+ off n))))
+        (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
+          (res/Err "ERR_IO: blank check out of range")
+          (res/Ok (sim/os-fs-sim-blank-p st usable off (fx+ off n)))))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
       (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str)) (cons st (res/Ok (cons 1 1))))
