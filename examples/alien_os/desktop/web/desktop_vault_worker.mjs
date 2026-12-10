@@ -12,6 +12,7 @@ const MAX_REQ_STR_BYTES = 1048576;
 let wasmInst = null;
 let e = null;
 let dead = false;
+let initialized = false;
 let sessionMeta = { bootId: 0, workerInc: 0, authEpoch: 0, lockEpoch: 0 };
 let lastWorkerNowMs = 0;
 let port = null;
@@ -124,8 +125,9 @@ function handleReq(msg) {
         BigInt(callerDom), BigInt(msg.entryId || 0), BigInt(rcptId), nowMs, optr, BigInt(ocap)), 16384);
     } else if (op === 'MINT_LEASE') {
       const agentDom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+      const scopeTier = Number.isInteger(msg.scopeTier) ? msg.scopeTier : 0;
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_mint_lease(
-        BigInt(agentDom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(msg.scopeTier || 1), nowMs, optr, BigInt(ocap)), 4096);
+        BigInt(agentDom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(scopeTier), nowMs, optr, BigInt(ocap)), 4096);
     } else if (op === 'REVOKE_LEASE') {
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_revoke_lease(BigInt(msg.leaseId || 0), optr, BigInt(ocap)), 4096);
     } else if (op === 'BLIND_EXEC') {
@@ -152,7 +154,8 @@ function handleReq(msg) {
 
 self.onmessage = async (ev) => {
   const m = ev.data;
-  if (!m || m.type !== 'INIT_VAULT_WORKER') return;
+  if (!m || m.type !== 'INIT_VAULT_WORKER' || initialized) return;
+  initialized = true;
   port = m.port;
   sessionMeta = {
     bootId: Number(m.bootId || 1),

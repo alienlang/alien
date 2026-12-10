@@ -485,8 +485,9 @@
           (let* ((sl (vaultstoreanchor-slot anc))
                  (gen (vaultstoreanchor-vault-gen anc))
                  (dig (vaultstoreanchor-img-sha256 anc))
-                 (raw (backend-read-slot be sl)))
+                 (raw (if (or (fx= sl 0) (fx= sl 1)) (backend-read-slot be sl) nil)))
             (cond
+              ((not (or (fx= sl 0) (fx= sl 1))) (res/Err "ERR_CORRUPT: invalid anchor slot index"))
               ((null raw) (res/Err "ERR_CORRUPT: active anchor slot missing"))
               ((not (cr/ct-eq (cr/sha256 raw) dig))
                (res/Err "ERR_CORRUPT: active slot SHA-256 mismatch"))
@@ -610,8 +611,9 @@
          (if (null anc)
            (res/Err "ERR_CORRUPT: missing anchor")
            (let* ((sl (vaultstoreanchor-slot anc))
-                  (raw (backend-read-slot be sl)))
+                  (raw (if (or (fx= sl 0) (fx= sl 1)) (backend-read-slot be sl) nil)))
              (cond
+               ((not (or (fx= sl 0) (fx= sl 1))) (res/Err "ERR_CORRUPT: invalid anchor slot index"))
                ((null raw) (res/Err "ERR_CORRUPT: missing active slot"))
                ((not (cr/ct-eq (cr/sha256 raw) (vaultstoreanchor-img-sha256 anc)))
                 (res/Err "ERR_CORRUPT: active slot digest mismatch"))
@@ -740,6 +742,8 @@
            (anc (vaultslotbackend-anchor be))
            (mode (vaultslotbackend-cas-mode be)))
       (cond
+        ((not (or (fx= cur-sl 0) (fx= cur-sl 1)))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_CORRUPT: invalid active slot index")))
         ((fx= mode (CAS-MODE-IO-ERR))
          (res/Err (make-vaultstorecommiterr be sess nil "ERR_IO: inactive slot write failed")))
         ((or (null anc)
@@ -1034,8 +1038,8 @@
          (equal (abi/vaultplainentry-target a) (abi/vaultplainentry-target b))
          (equal (abi/vaultplainentry-path a) (abi/vaultplainentry-path b))
          (equal (abi/vaultplainentry-rp-id a) (abi/vaultplainentry-rp-id b))
-         (equal (abi/vaultplainentry-webauthn-cred-id a) (abi/vaultplainentry-webauthn-cred-id b))
-         (equal (abi/vaultplainentry-webauthn-user-handle a) (abi/vaultplainentry-webauthn-user-handle b))
+         (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id a) (abi/vaultplainentry-webauthn-cred-id b))
+         (cr/ct-eq (abi/vaultplainentry-webauthn-user-handle a) (abi/vaultplainentry-webauthn-user-handle b))
          (cr/ct-eq (abi/vaultplainentry-secret a) (abi/vaultplainentry-secret b))))
 
   ;; Update an existing entry checking exact base policy_ver, category/kind immutability, meta-only invariant & STORE-UNCERTAIN.
@@ -1263,7 +1267,8 @@
 
   ;; True iff authenticated time interval [t-lo-ms, t-hi-ms] lies strictly within one TOTP step and <= 5000 ms wide.
   (def vlt-totp-interval-ok-p ((t-lo-ms i64) (t-hi-ms i64) (period-sec i64)) -> bool
-    (and (fx>= t-lo-ms 0)
+    (and (va/os-vlt-valid-ts-p t-lo-ms)
+         (va/os-vlt-valid-ts-p t-hi-ms)
          (fx<= t-lo-ms t-hi-ms)
          (fx<= (fx- t-hi-ms t-lo-ms) 5000)
          (or (fx= period-sec 30) (fx= period-sec 60))

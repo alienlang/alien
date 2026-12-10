@@ -191,12 +191,23 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext/hash
   const pkReplay = await v.executeBlindLease(okPk.lease.id);
   assert.equal(pkReplay.ok, false, 'spent Allow-Once lease must reject 2nd use');
 
-  // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm!
+  // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm and deactivates + revokes the lease!
   const mApi = v.openBlindConsent(5);
   assert.equal(mApi.ok, true);
   const resApi = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
   assert.equal(resApi.ok, false);
+  assert.equal(resApi.lease.active, false);
   assert.match(resApi.exec.error, /ERR_NOSYS/);
+  // Verify lease was also revoked inside vaultd.wasm!
+  const apiReplay = await v._callWorker('BLIND_EXEC', { leaseId: resApi.lease.id, agentDom: 13, entryId: 5, authMode: 1, topFrame: 1 });
+  assert.equal(apiReplay.ok, false);
+
+  // Invalid scopeTier (99 or 0) MUST fail closed inside vaultd.wasm instead of silently upgrading to 15m/3x!
+  const badTier99 = await v._callWorker('MINT_LEASE', { agentDom: 13, entryId: 3, authMode: 1, scopeTier: 99 });
+  assert.equal(badTier99.ok, false);
+  assert.match(badTier99.error, /ERR_ARG/);
+  const badTier0 = await v._callWorker('MINT_LEASE', { agentDom: 13, entryId: 3, authMode: 1, scopeTier: 0 });
+  assert.equal(badTier0.ok, false);
 
   // Desktop Lock / SAK immediately fences AlienKey (wipeAcked=true, locked=true, leases revoked!)
   shim.triggerSak(1);
@@ -214,6 +225,7 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext/hash
   vRoll.anchorSha256 = '0'.repeat(64);
   const badAnc = await vRoll.unlockVault('AlienKey-Demo-2026!', { prodKdf: false });
   assert.equal(badAnc.ok, false, 'mismatched pinned anchor_sha256 must fail closed on unlock');
+  await vRoll.onLockFence();
 });
 
 await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing (1280x800 & 390x844)', async () => {
@@ -256,6 +268,118 @@ await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All
     assert.ok(out.trim().endsWith('42'), `FMT-COMPACT budget check failed: ${out}`);
   } finally {
     try { fs.unlinkSync(tmp); } catch (_) {}
+  }
+});
+
+await test('7. lockEpoch/authEpoch fences, STORE-UNCERTAIN wipe, A/B localStorage reload & Web Crypto ERR_RNG fail-closed', async () => {
+  const held = () => { let release; const p = new Promise((r) => { release = r; }); return { p, release }; };
+  // 7a. Unlock in flight across desktop lock: stays locked with zero live worker/vmk_slot.
+  const v1 = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  const g1 = held();
+  v1.ensureLoaded = async () => ({ ok: true });
+  v1._callWorker = async () => { await g1.p; return { ok: true, entries: [{ id: 1 }], vault_gen: 1, vault_hex: 'aa', anchor_sha256: 'b'.repeat(64) }; };
+  const pu = v1.unlockVault('pw', { freshDemo: true });
+  await new Promise((r) => setTimeout(r, 5));
+  await v1.onLockFence();
+  g1.release();
+  const ru = await pu;
+  assert.equal(ru.ok, false);
+  assert.equal(v1.locked, true);
+
+  // 7b. Reveal in flight across lock + re-unlock: stale-epoch plaintext never lands in revealedMap.
+  const v2 = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  v2.locked = false; v2.vaultHex = 'aa';
+  const g2 = held();
+  let first = true;
+  v2.ensureLoaded = async () => ({ ok: true });
+  v2._callWorker = async (op) => {
+    if (op === 'ISSUE_REVEAL_RECEIPT') return { ok: true, receipt_id: 1 };
+    if (op === 'REVEAL_OR_TOTP' && first) { first = false; await g2.p; return { ok: true, value: 'STALE', kind: 8 }; }
+    return { ok: true, entries: [], vault_gen: 2 };
+  };
+  const pr = v2.revealOrTotp(1, 19);
+  await new Promise((r) => setTimeout(r, 5));
+  await v2.onLockFence();
+  const pu2 = v2.unlockVault('pw');
+  g2.release();
+  assert.equal((await pr).ok, false);
+  await pu2;
+  assert.equal(v2.revealedMap.has(1), false);
+  await v2.onLockFence();
+
+  // 7c. _persistAB failure (STORE-UNCERTAIN) immediately wipes live vmk_slot inside vaultd.wasm!
+  const v3 = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(), testHarness: true });
+  v3._persistAB = () => { v3.storeUncertain = true; return { ok: false, error: 'ERR_STATE: STORE-UNCERTAIN' }; };
+  const r3 = await v3.unlockVault('AlienKey-Demo-2026!', { freshDemo: true });
+  assert.equal(r3.ok, false);
+  assert.equal(v3.locked, true);
+  assert.equal(v3.loaded, false);
+  assert.equal(v3.ownerLockHeld, false);
+
+  // 7d. setAuthEpoch advancing mid-unlock immediately fences & wipes live vmk_slot!
+  const v4 = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(), testHarness: true });
+  await v4.ensureLoaded();
+  const origRun = v4.inProc.run;
+  v4.inProc.run = (msg) => { const r = origRun(msg); if (msg.op === 'INIT_DEMO') v4.setAuthEpoch(99); return r; };
+  const r4 = await v4.unlockVault('AlienKey-Demo-2026!', { freshDemo: true });
+  assert.equal(r4.ok, false);
+  assert.equal(v4.locked, true);
+  assert.equal(v4.loaded, false);
+  const leak4 = origRun({ op: 'ISSUE_REVEAL_RECEIPT', entryId: 3 });
+  assert.equal(leak4.ok, false, 'vmk_slot must be wiped when authEpoch advances mid-unlock');
+  await v4.onLockFence();
+
+  // 7e. localStorage A/B persistence preserves Passkey sign_count across page reload (UI unlock never passes freshDemo:!vaultHex).
+  const bridgeSrc = fs.readFileSync(path.join(DIST_DIR, 'desktop_vault_bridge.mjs'), 'utf8');
+  assert.ok(!bridgeSrc.includes('freshDemo: !vault.vaultHex'), 'UI unlock must not bypass _loadVerifiedAB on page reload');
+  const lsMap = new Map();
+  const prevLS = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  try {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+        setItem: (k, val) => { lsMap.set(k, String(val)); },
+        removeItem: (k) => { lsMap.delete(k); },
+      },
+      configurable: true, writable: true,
+    });
+    const va = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(), testHarness: true });
+    assert.equal((await va.unlockVault('AlienKey-Demo-2026!')).ok, true);
+    va.openBlindConsent(6);
+    const pk1 = await va.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
+    assert.equal(pk1.ok, true);
+    assert.equal(pk1.exec.sign_count, 1);
+    await va.onLockFence();
+
+    // Fresh bridge simulates full browser page reload: unlockVault(pass) must load persisted A/B image & continue at sign_count=2!
+    const vb = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(), testHarness: true });
+    const ub = await vb.unlockVault('AlienKey-Demo-2026!');
+    assert.equal(ub.ok, true);
+    vb.openBlindConsent(6);
+    const pk2 = await vb.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
+    assert.equal(pk2.ok, true);
+    assert.equal(pk2.exec.sign_count, 2, 'persisted A/B vault must preserve Passkey sign_count across reload');
+    await vb.onLockFence();
+  } finally {
+    if (prevLS) Object.defineProperty(globalThis, 'localStorage', prevLS);
+    else delete globalThis.localStorage;
+  }
+
+  // 7f. Web Crypto CSPRNG missing & empty inProc seedHex both fail closed with ERR_RNG!
+  const v5 = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  await v5.ensureLoaded();
+  const rEmptySeed = v5.inProc.run({ op: 'INIT_DEMO', pass: 'pw', seedHex: '' });
+  assert.equal(rEmptySeed.ok, false);
+  assert.match(rEmptySeed.error, /ERR_RNG/);
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  try {
+    Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true, writable: true });
+    const rNoRng = await v5._callWorker('INIT_DEMO', { pass: 'pw' });
+    assert.equal(rNoRng.ok, false);
+    assert.match(rNoRng.error, /ERR_RNG/);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', desc);
+    await v5.onLockFence();
   }
 });
 

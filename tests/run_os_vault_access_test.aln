@@ -169,6 +169,16 @@
          (p-bad-ovl (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 6)
                       (list (abi/make-vaultcertapprow 6 0 1 (sha256 "m") "alien-pic")) 0))
          (p-bad-dom5 (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 5) nil 0))
+         (p-bad-hi (abi/make-vaultpolicy 11 (fxor 4294967296 (abi/AOSVP1-FLAG-TEST-KDF)) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (p-bad-t0-fl (abi/make-vaultpolicy 0 (abi/AOSVP1-FLAG-DEV-LOOPBACK) 0 0 0 0 0 0 0 nil nil 0))
+         (p-bad-pid (abi/make-vaultpolicy 256 0 0 0 0 0 0 0 0 nil nil 0))
+         (e-bad-pth (abi/make-vaultplainentry 3 8 3 0 0 0 1000 0 0 0 0 0 0 0 0 0
+                      "GH" "u" "https://github.com" (cat "/" (s/repeat "p" 300)) "" "" "" "s3cr3t-pw"))
+         (e-bad-pk-rp (abi/make-vaultplainentry 3 9 3 1 0 0 1000 0 0 0 1 0 0 0 0 0
+                        "PK" "u" "https://github.com" "" "" z16 "uid" z32))
+         (hdr-bad-hi (abi/make-vaultheader 4294967296 z16 1 2 19456 2 1 z16 z12 z48 z12 1 z32 z12 (len dct)))
+         (dpt-bad-del (cat (sub dpt 0 30) (bytes-byte 2) (sub dpt 31 (len dpt))))
+         (dpt-bad-cat (cat (sub dpt 0 28) (bytes-byte 1) (bytes-byte 9) (bytes-byte 1) (sub dpt 31 (len dpt))))
          (b1 (chk-eq b (abi/vaultplainentry-secret dec) "s3cr3t-pw" "TLV roundtrip"))
          (b2 (chk b1 (res/err-p (abi/vlt-encode-entry-tlv e-bad-os)) "TLV rejects delegable CAT-OS"))
          (b3 (chk b2 (res/err-p (abi/vlt-decode-entry-tlv (cat tlv "X"))) "TLV rejects trailing byte"))
@@ -182,8 +192,17 @@
          (b11 (chk-eq b10 (res/ok-val (prof/vlt-policy-digest-hex p-tpm)) "c89d9266a56fab0caab6b46c14e72c4166c494ae366b28e7267d4bac885e2a43" "digest t2-tpm"))
          (b12 (chk b11 (res/err-p (prof/vlt-policy-validate p-bad-net)) "VV3 rejects vaultd net grant"))
          (b13 (chk b12 (res/err-p (prof/vlt-policy-validate p-bad-ovl)) "VV9 rejects agent/sink overlap"))
-         (b14 (chk b13 (res/err-p (prof/vlt-policy-validate p-bad-dom5)) "VV7 rejects dom=5 agent")))
-    b14))
+         (b14 (chk b13 (res/err-p (prof/vlt-policy-validate p-bad-dom5)) "VV7 rejects dom=5 agent"))
+         (b15 (chk b14 (and (res/err-p (abi/vlt-encode-entry-tlv e-bad-pth))
+                            (res/err-p (abi/vlt-encode-entry-tlv e-bad-pk-rp))
+                            (res/err-p (abi/vlt-canonical-hdr-bytes hdr-bad-hi))
+                            (res/err-p (abi/vlt-encode-policy p-bad-pid))
+                            (res/err-p (abi/vlt-decode-dir-pt dpt-bad-del))
+                            (res/err-p (abi/vlt-decode-dir-pt dpt-bad-cat))
+                            (res/err-p (prof/vlt-policy-validate p-bad-hi))
+                            (res/err-p (prof/vlt-policy-validate p-bad-t0-fl)))
+                   "codec/policy reject 300B path, empty passkey rp_id, high-bit flags, non-vault flags & bad dir_pt")))
+    b15))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Extraction Drift Check & 44-Mutant Kill Matrix

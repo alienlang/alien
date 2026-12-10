@@ -139,6 +139,24 @@
                                               (vaultbroker-store-busy b)
                                               (vaultbroker-last-wipe-acked b)) rows)))))))))
 
+  ;; Validate canonical entry target and path according to entry category and active policy flags.
+  (def- entry-target-valid-p ((pol abi/VaultPolicy) (ent abi/VaultPlainEntry)) -> bool
+    (let* ((cat (abi/vaultplainentry-category ent))
+           (tgt (abi/vaultplainentry-target ent))
+           (pth (abi/vaultplainentry-path ent))
+           (dev-lb (not (fx= (fxand (abi/vaultpolicy-flags pol) (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0))))
+      (cond
+        ((fx= cat (ui/VLT-CAT-OS))
+         (and (abi/vlt-os-target-valid-p tgt) (fx= (len pth) 0)))
+        ((fx= cat (ui/VLT-CAT-APP))
+         (and (fx> (len tgt) 6) (equal (sub tgt 0 6) "app://")
+              (abi/vlt-app-id-valid-p (sub tgt 6 (len tgt)))
+              (fx= (len pth) 0)))
+        ((fx= cat (ui/VLT-CAT-SITE))
+         (and (res/ok-p (abi/vlt-origin-parse tgt dev-lb))
+              (or (fx= (len pth) 0) (abi/vlt-path-valid-p pth 96))))
+        (t nil))))
+
   ;; Check Root 7 + VaultStoreLock base-recheck + expected_next_eid + STORE-UNCERTAIN preservation for CREATE.
   (def vlt-b-ui-create ((b VaultBroker) (caller-dom i64) (caller-gen i64)
                         (ent abi/VaultPlainEntry) (tok-id i64)
@@ -170,12 +188,13 @@
                                                   (vaultbroker-last-wipe-acked b))
                                 (abi/make-vaultcommittederr "ERR_STATE" (cdr ke) nil))))
                 ((res/Ok k1)
-                 (let ((ok7 (va/os-vlt-entry-crud-ok
-                              caller-dom 0 (ui/VLT-OP-CREATE) (if (vl/vlt-k-unlocked-ok-p k1) 1 0)
-                              0 cat (abi/vaultplainentry-cred-kind ent) 0 del 1 0
-                              (if need-rcpt 1 0) (if need-rcpt 1 0) (ui/VLT-DOM-VAULTD)
-                              (ui/VLT-SYSTGT-ACTION) (ui/VLT-OP-CREATE)
-                              1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
+                 (let* ((tvalid (if (entry-target-valid-p (vl/vaultkernel-policy k1) ent) 1 0))
+                        (ok7 (va/os-vlt-entry-crud-ok
+                               caller-dom 0 (ui/VLT-OP-CREATE) (if (vl/vlt-k-unlocked-ok-p k1) 1 0)
+                               0 cat (abi/vaultplainentry-cred-kind ent) 0 del tvalid 0
+                               (if need-rcpt 1 0) (if need-rcpt 1 0) (ui/VLT-DOM-VAULTD)
+                               (ui/VLT-SYSTGT-ACTION) (ui/VLT-OP-CREATE)
+                               1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
                    (if (not ok7)
                      (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
                                                       (vaultbroker-last-wipe-acked b))
@@ -270,13 +289,14 @@
                                                         (vaultbroker-last-wipe-acked b))
                                       (abi/make-vaultcommittederr "ERR_STATE" (cdr ke) nil))))
                       ((res/Ok k1)
-                       (let ((ok7 (va/os-vlt-entry-crud-ok
-                                    caller-dom 0 (ui/VLT-OP-UPDATE-SENSITIVE) (if (vl/vlt-k-unlocked-ok-p k1) 1 0)
-                                    (abi/vaultplainentry-category old-ent) (abi/vaultplainentry-category new-ent)
-                                    (abi/vaultplainentry-cred-kind new-ent)
-                                    (abi/vaultplainentry-delegable old-ent) (abi/vaultplainentry-delegable new-ent)
-                                    1 0 1 1 (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION) (ui/VLT-OP-UPDATE-SENSITIVE)
-                                    1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
+                       (let* ((tvalid (if (entry-target-valid-p (vl/vaultkernel-policy k1) new-ent) 1 0))
+                              (ok7 (va/os-vlt-entry-crud-ok
+                                     caller-dom 0 (ui/VLT-OP-UPDATE-SENSITIVE) (if (vl/vlt-k-unlocked-ok-p k1) 1 0)
+                                     (abi/vaultplainentry-category old-ent) (abi/vaultplainentry-category new-ent)
+                                     (abi/vaultplainentry-cred-kind new-ent)
+                                     (abi/vaultplainentry-delegable old-ent) (abi/vaultplainentry-delegable new-ent)
+                                     tvalid 0 1 1 (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION) (ui/VLT-OP-UPDATE-SENSITIVE)
+                                     1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
                          (if (not ok7)
                            (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
                                                             (vaultbroker-last-wipe-acked b))
@@ -292,8 +312,9 @@
                                                (vs/vaultstorecommiterr-msg ce)
                                                (vs/vaultstorecommiterr-indeterminate ce)))))
                              ((res/Ok p)
-                              (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
-                                                        (vaultbroker-last-wipe-acked b))))))))))))))))))))
+                              (let ((k2 (vl/vlt-k-merge-dom19-prov (vl/vlt-k-revoke-entry-leases k1 eid))))
+                                (res/Ok (make-vaultbroker k2 (car p) (cdr p) nil
+                                                          (vaultbroker-last-wipe-acked b)))))))))))))))))))))
 
   ;; Receipted DELETE(8) with Root 7, VaultStoreLock base-entry recheck & STORE-UNCERTAIN preservation!
   (def vlt-b-ui-delete ((b VaultBroker) (caller-dom i64) (caller-gen i64)
@@ -345,14 +366,14 @@
                                             (vs/vaultstorecommiterr-msg ce)
                                             (vs/vaultstorecommiterr-indeterminate ce)))))
                           ((res/Ok p)
-                           (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
-                                                     (vaultbroker-last-wipe-acked b))))))))))))))))))
+                           (let ((k2 (vl/vlt-k-merge-dom19-prov (vl/vlt-k-revoke-entry-leases k1 eid))))
+                             (res/Ok (make-vaultbroker k2 (car p) (cdr p) nil
+                                                       (vaultbroker-last-wipe-acked b)))))))))))))))))))
 
   ;; Declassification Path 2: receipt-gated single reveal into dom = 19 with bounded delivery cut!
   (def vlt-b-ui-reveal ((b VaultBroker) (caller-dom i64) (caller-gen i64) (eid i64) (tok-id i64)
                         (t-lo-ms i64) (t-hi-ms i64)
-                        (mid-k-fn (fn (vl/VaultKernel) vl/VaultKernel)))
-      -> (res/Result (pair VaultBroker str) (pair VaultBroker abi/VaultCommittedErr))
+                        (mid-k-fn (fn (vl/VaultKernel) vl/VaultKernel))) -> (res/Result (pair VaultBroker str) (pair VaultBroker abi/VaultCommittedErr))
     (let ((k0 (vaultbroker-kernel b))
           (sess (vaultbroker-session b)))
       (cond
@@ -374,48 +395,49 @@
                (match (abi/vlt-encode-entry-tlv ent)
                  ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_CORRUPT" e nil))))
                  ((res/Ok old-tlv)
-                  ;; First check non-revealable kinds (OS 1..4, Passkey 9) & TOTP interval via Root 8,
-                  ;; then burn/consume the verified one-shot token (authenticating caller-dom/gen & base TLV)!
-                  (if (not (va/os-vlt-reveal-ok caller-dom 0 1 ck totp-ok
-                                                1 1 (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION)
-                                                (ui/VLT-OP-REVEAL) 1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1))
-                    (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "reveal forbidden by Root 8" nil)))
-                    (match (vl/vlt-k-consume-burn-token
-                             k0 tok-id (ui/VLT-OP-REVEAL) caller-dom caller-gen eid
-                             (abi/vaultwirerecord-policy-ver rec) (cr/sha256 old-tlv) (cr/sha256 "") 0)
-                      ((res/Err ke)
-                       (res/Err (cons (make-vaultbroker (car ke) (vaultbroker-backend b) sess
-                                                        (vaultbroker-store-busy b)
-                                                        (vaultbroker-last-wipe-acked b))
-                                      (abi/make-vaultcommittederr "ERR_STATE" (cdr ke) nil))))
-                      ((res/Ok k1)
-                       (let* ((exp-lep (vl/vaultkernel-lock-ep k1))
-                              (val-r (if (fx= ck (ui/VLT-KIND-SITE-TOTP))
-                                       (vs/vlt-compute-totp-code sess eid t-lo-ms t-hi-ms)
-                                       (res/Ok (abi/vaultplainentry-secret ent))))
-                              ;; Bounded kernel delivery cut (test-reveal-cancelled-by-lock)!
-                              (k-cut (mid-k-fn k1))
-                              (cut-totp-ok
-                                (if (fx= ck (ui/VLT-KIND-SITE-TOTP))
-                                  (if (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent)) 1 0)
-                                  0)))
-                         (match val-r
-                           ((res/Err e)
-                            (res/Err (cons (make-vaultbroker k-cut (vaultbroker-backend b) sess
-                                                             (vaultbroker-store-busy b)
-                                                             (vaultbroker-last-wipe-acked b))
-                                           (abi/make-vaultcommittederr "ERR_TIME" e nil))))
-                           ((res/Ok revealed)
-                            (if (not (vl/vlt-k-reveal-delivery-cut-ok k-cut exp-lep caller-dom caller-gen ck cut-totp-ok))
+                   ;; First check non-revealable kinds (OS 1..4, Passkey 9) & TOTP interval via Root 8,
+                   ;; then burn/consume the verified one-shot token (authenticating caller-dom/gen & base TLV)!
+                   (if (not (va/os-vlt-reveal-ok caller-dom 0 1 ck totp-ok
+                                                 1 1 (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION)
+                                                 (ui/VLT-OP-REVEAL) 1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1))
+                     (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "reveal forbidden by Root 8" nil)))
+                     (match (vl/vlt-k-consume-burn-token
+                              k0 tok-id (ui/VLT-OP-REVEAL) caller-dom caller-gen eid
+                              (abi/vaultwirerecord-policy-ver rec) (cr/sha256 old-tlv) (cr/sha256 "") 0)
+                       ((res/Err ke)
+                        (res/Err (cons (make-vaultbroker (car ke) (vaultbroker-backend b) sess
+                                                         (vaultbroker-store-busy b)
+                                                         (vaultbroker-last-wipe-acked b))
+                                       (abi/make-vaultcommittederr "ERR_STATE" (cdr ke) nil))))
+                       ((res/Ok k1)
+                         (let* ((exp-lep (vl/vaultkernel-lock-ep k1))
+                                (val-r (if (fx= ck (ui/VLT-KIND-SITE-TOTP))
+                                         (vs/vlt-compute-totp-code sess eid t-lo-ms t-hi-ms)
+                                         (res/Ok (abi/vaultplainentry-secret ent))))
+                                ;; Bounded kernel delivery cut (test-reveal-cancelled-by-lock)!
+                                (k-cut (mid-k-fn k1))
+                                (cut-totp-ok
+                                  (if (and (fx= ck (ui/VLT-KIND-SITE-TOTP))
+                                        (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent)))
+                                    1
+                                    0)))
+                           (match val-r
+                             ((res/Err e)
                               (res/Err (cons (make-vaultbroker k-cut (vaultbroker-backend b) sess
                                                                (vaultbroker-store-busy b)
                                                                (vaultbroker-last-wipe-acked b))
-                                             (abi/make-vaultcommittederr "ERR_REVOKED" "reveal cancelled by lock fence" nil)))
-                              (res/Ok (cons (make-vaultbroker (vl/vlt-k-merge-dom19-prov k-cut)
-                                                              (vaultbroker-backend b) sess
-                                                              (vaultbroker-store-busy b)
-                                                              (vaultbroker-last-wipe-acked b))
-                                            revealed))))))))))))))))))
+                                             (abi/make-vaultcommittederr "ERR_TIME" e nil))))
+                             ((res/Ok revealed)
+                              (if (not (vl/vlt-k-reveal-delivery-cut-ok k-cut exp-lep caller-dom caller-gen ck cut-totp-ok))
+                                (res/Err (cons (make-vaultbroker k-cut (vaultbroker-backend b) sess
+                                                                 (vaultbroker-store-busy b)
+                                                                 (vaultbroker-last-wipe-acked b))
+                                               (abi/make-vaultcommittederr "ERR_REVOKED" "reveal cancelled by lock fence" nil)))
+                                (res/Ok (cons (make-vaultbroker (vl/vlt-k-merge-dom19-prov k-cut)
+                                                                (vaultbroker-backend b) sess
+                                                                (vaultbroker-store-busy b)
+                                                                (vaultbroker-last-wipe-acked b))
+                                              revealed))))))))))))))))))
 
   ;; CS-V2: Passphrase / VMK rotation fencing active leases (LOCKING) BEFORE durable CAS commit,
   ;; unconditionally wiping old VMK on EVERY exit (including errors) and preserving STORE-UNCERTAIN!

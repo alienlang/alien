@@ -114,6 +114,8 @@
       (cond
         ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
          (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((or (fx= tgt-kind (st/SYSTGT-VAULT-LEASE)) (fx= tgt-kind (st/SYSTGT-VAULT-ACTION)))
+         (res/Err "ERR_ARG: vault targets must use os-consent-admit-vault"))
         ((or (and (not (fx= kind (st/CONSENT-INSTALL))) (not (fx= kind (st/CONSENT-SYSTEM-ACTION))))
              (not (ui/os-ui-valid-id-p owner-dom)) (not (ui/os-ui-valid-id-p sys-req-id))
              (fx<= (len action-digest) 0) (not (ui/os-ui-valid-id-p consumer-dom))
@@ -655,7 +657,8 @@
         ((or (not (ui/os-ui-valid-id-p req-dom)) (not (ui/os-ui-valid-id-p req-gen))
              (not (ui/os-ui-valid-id-p sys-req-id)) (fx<= (len action-digest) 0)
              (not (ui/os-ui-valid-id-p consumer-epoch)) (not (ui/os-ui-valid-id-p receipt-slot))
-             (not (ui/os-ui-valid-ts-p now-ms)))
+             (not (ui/os-ui-valid-ts-p now-ms)) (fx<= timeout-ms 0)
+             (fx< vault-recent-count 0) (fx<= global-max 0))
          (res/Err "ERR_ARG: invalid vault confirmation parameters"))
         ((not (null (st/uiconsentledger-active lg)))
          (res/Err "ERR_STATE: another consent record is pending"))
