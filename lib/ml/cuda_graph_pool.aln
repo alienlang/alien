@@ -74,30 +74,32 @@
     (make-graphpool (graphpool-name pool) (graphpool-policies pool) c))
 
   ;; Looks up key in pool; on MISS compiles via compile-fn, evicts + frees LRU victim if full (rollback-safe).
-  ;; Returns (ok . (new-pool . handle)) or (err . msg) with zero leaked handles on compile failure.
+  ;; Fails closed on empty key before calling compile-fn. Returns (ok . (new-pool . handle)) or (err . msg).
   (def (graph-pool-get-or-compile! !e) ((pool GraphPool) (key str)
                                         (compile-fn (fn (str) (pair sym any) !e))
                                         (free-fn (fn (any) (pair sym any) !e))) -> (pair sym any) !e
-    (let ((lu (gb/cache-lookup (graphpool-cache pool) key)))
-      (if (eq (at lu 0) 'hit)
-        (cons 'ok (cons (pool-with-cache pool (at lu 2)) (at lu 1)))
-        (let* ((c1 (at lu 2))
-               (rc (funcall compile-fn key)))
-          (if (eq (car rc) 'err)
-            rc
-            (let* ((handle (cdr rc))
-                   (ins (gb/cache-insert c1 key handle)))
-              (if (eq (car ins) 'err)
-                (let ((_rb (funcall free-fn handle)))
-                  ins)
-                (let* ((pair-res (cdr ins))
-                       (c2 (at pair-res 0))
-                       (evicted (at pair-res 1))
-                       (np (pool-with-cache pool c2)))
-                  (if (not (null evicted))
-                    (let ((_fr (funcall free-fn (gb/cacheentry-val evicted))))
-                      (cons 'ok (cons np handle)))
-                    (cons 'ok (cons np handle)))))))))))
+    (if (equal key "")
+      (cons 'err "graph-pool-get-or-compile!: key must be non-empty")
+      (let ((lu (gb/cache-lookup (graphpool-cache pool) key)))
+        (if (eq (at lu 0) 'hit)
+          (cons 'ok (cons (pool-with-cache pool (at lu 2)) (at lu 1)))
+          (let* ((c1 (at lu 2))
+                 (rc (funcall compile-fn key)))
+            (if (eq (car rc) 'err)
+              rc
+              (let* ((handle (cdr rc))
+                     (ins (gb/cache-insert c1 key handle)))
+                (if (eq (car ins) 'err)
+                  (let ((_rb (funcall free-fn handle)))
+                    ins)
+                  (let* ((pair-res (cdr ins))
+                         (c2 (at pair-res 0))
+                         (evicted (at pair-res 1))
+                         (np (pool-with-cache pool c2)))
+                    (if (not (null evicted))
+                      (let ((_fr (funcall free-fn (gb/cacheentry-val evicted))))
+                        (cons 'ok (cons np handle)))
+                      (cons 'ok (cons np handle))))))))))))
 
   ;; Commits a newly compiled handle into c1 after compile+run succeed, freeing any LRU victim.
   (def- (commit-new-handle! !e) ((pool GraphPool) (c1 gb/GraphCache) (key str) (h any) (val any)
@@ -242,14 +244,36 @@
                            (pw/jaggedhstucfg-eps cfg) (pw/jaggedhstucfg-has-qkvu-bias cfg)
                            (pw/jaggedhstucfg-has-o-bias cfg)))
 
+  ;; Validates base-cfg and weights for JaggedHstuPool creation, returning "" when valid.
+  (def- jagged-base-cfg-error ((cfg pw/JaggedHstuCfg) (weights (list jp/JaggedHstuLayerWeights))) -> str
+    (let ((dt (pw/jaggedhstucfg-dt cfg))
+          (nh (pw/jaggedhstucfg-num-heads cfg))
+          (hd (pw/jaggedhstucfg-head-dim cfg))
+          (nl (pw/jaggedhstucfg-num-layers cfg))
+          (msl (pw/jaggedhstucfg-max-seq-len cfg)))
+      (cond
+        ((not (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+         (cat "unsupported dtype " (str dt)))
+        ((fx<= nh 0) "num-heads must be > 0")
+        ((fx<= hd 0) "head-dim must be > 0")
+        ((fx> nh (fx/ 1152921504606846975 hd)) "num-heads * head-dim overflows i64")
+        ((fx<= nl 0) "num-layers must be > 0")
+        ((fx<= msl 0) "max-seq-len must be > 0")
+        ((not (fx= (length weights) nl))
+         (cat "weights length " (str (length weights)) " != num-layers " (str nl)))
+        (t ""))))
+
   ;; Creates a validated JaggedHstuPool bucketing (total-l, b-cnt) over base-cfg and shared layer weights.
   (def jagged-hstu-pool-create ((name str) (total-l-pol gb/BucketPolicy) (b-cnt-pol gb/BucketPolicy)
                                 (max-entries i64) (base-cfg pw/JaggedHstuCfg)
                                 (weights (list jp/JaggedHstuLayerWeights))) -> (pair sym any)
-    (let ((rp (graph-pool-create name (list total-l-pol b-cnt-pol) max-entries)))
-      (if (eq (car rp) 'err)
-        rp
-        (cons 'ok (make-jaggedhstupool (cdr rp) base-cfg weights nil)))))
+    (let ((ce (jagged-base-cfg-error base-cfg weights)))
+      (if (not (equal ce ""))
+        (cons 'err (cat "jagged-hstu-pool-create: " ce))
+        (let ((rp (graph-pool-create name (list total-l-pol b-cnt-pol) max-entries)))
+          (if (eq (car rp) 'err)
+            rp
+            (cons 'ok (make-jaggedhstupool (cdr rp) base-cfg weights nil)))))))
 
   ;; Releases a single JaggedHstuPoolEntry (CUDA Graph + LT_GEMM plan + persistent x/cu slots).
   (def- free-jagged-entry! ((sess rt/RtSession) (ent any)) -> (pair sym any) (!io !net !try)
@@ -280,30 +304,43 @@
                 (cons 'ok (cons (make-jaggedhstupoolentry (car (cdr rs)) x-buf cu-buf cap-total-l cap-b-cnt)
                                 (cdr (cdr rs)))))))))))
 
-  ;; Sum of an i64 list.
-  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+  ;; Validates jagged sequence lengths without overflow, returning (ok . (sum . count)) or (err . msg).
+  (def- checked-jagged-lens-stats ((lens (list i64)) (max-sl i64) (idx i64) (acc i64)) -> (pair sym any)
+    (if (null lens)
+      (if (fx= idx 0) (cons 'err "jagged lens must be non-empty") (cons 'ok (cons acc idx)))
+      (let ((x (car lens)))
+        (cond
+          ((fx< x 0) (cons 'err (cat "negative sequence length at index " (str idx))))
+          ((fx> x max-sl)
+           (cons 'err (cat "sequence length " (str x) " exceeds max-seq-len " (str max-sl))))
+          (t (let ((nacc (fx+ acc x)))
+               (if (fx< nacc 0)
+                 (cons 'err "jagged lens sum overflows i64")
+                 (checked-jagged-lens-stats (cdr lens) max-sl (fx+ idx 1) nacc))))))))
 
   ;; Resolves bucketed (act-l cap-l cap-b pad-lens) for a dynamic jagged batch.
   (def- resolve-jagged-bucket ((jpool JaggedHstuPool) (lens (list i64))) -> (pair sym any)
     (let* ((ps (graphpool-policies (jaggedhstupool-pool jpool)))
            (max-sl (pw/jaggedhstucfg-max-seq-len (jaggedhstupool-base-cfg jpool)))
-           (act-l (sum-i64 lens 0))
-           (rl (gb/bucket-for-size (at ps 0) act-l)))
-      (if (eq (car rl) 'err)
-        rl
-        (let* ((cap-l (cdr rl))
-               (rmb (gb/bucket-min-jagged-b-cnt lens cap-l max-sl)))
-          (if (eq (car rmb) 'err)
-            rmb
-            (let ((rb (gb/bucket-for-size (at ps 1) (cdr rmb))))
-              (if (eq (car rb) 'err)
-                rb
-                (let* ((cap-b (cdr rb))
-                       (rpl (gb/bucket-pad-jagged-lens lens cap-l cap-b max-sl)))
-                  (if (eq (car rpl) 'err)
-                    rpl
-                    (cons 'ok (list act-l cap-l cap-b (cdr rpl))))))))))))
+           (rst (checked-jagged-lens-stats lens max-sl 0 0)))
+      (if (eq (car rst) 'err)
+        rst
+        (let* ((act-l (car (cdr rst)))
+               (rl (gb/bucket-for-size (at ps 0) act-l)))
+          (if (eq (car rl) 'err)
+            rl
+            (let* ((cap-l (cdr rl))
+                   (rmb (gb/bucket-min-jagged-b-cnt lens cap-l max-sl)))
+              (if (eq (car rmb) 'err)
+                rmb
+                (let ((rb (gb/bucket-for-size (at ps 1) (cdr rmb))))
+                  (if (eq (car rb) 'err)
+                    rb
+                    (let* ((cap-b (cdr rb))
+                           (rpl (gb/bucket-pad-jagged-lens lens cap-l cap-b max-sl)))
+                      (if (eq (car rpl) 'err)
+                        rpl
+                        (cons 'ok (list act-l cap-l cap-b (cdr rpl))))))))))))))
 
   ;; Copies x-h into ent's input slot, updates cu_seqlens, replays ent, and runs post-fn.
   ;; Frees x-h when owns-x is true on both success and failure.
@@ -330,10 +367,9 @@
                     (funcall post-fn ent))))))))))
 
   ;; Transparently refreshes a stale cached entry (ERR_STALE_HANDLE) by compiling and running the
-  ;; replacement BEFORE freeing the old entry, rolling back cleanly if any refresh step fails.
+  ;; replacement BEFORE freeing the evicted old entry (never freeing when handle IDs were reused).
   (def- jagged-refresh-stale! ((sess rt/RtSession) (jpool JaggedHstuPool) (c-hit gb/GraphCache)
-                               (key str) (old-ent JaggedHstuPoolEntry)
-                               (cap-l i64) (cap-b i64) (pad-lens (list i64))
+                               (key str) (cap-l i64) (cap-b i64) (pad-lens (list i64))
                                (get-x-fn (fn () (pair sym any) (!io !fs !fs-ro !net !try)))
                                (do-sync bool) (repeat i64)
                                (post-fn (fn (JaggedHstuPoolEntry) (pair sym any) (!io !fs-ro !net !try))))
@@ -354,7 +390,7 @@
                        (evicted (at pair-res 1))
                        (_fo (if (not (null evicted))
                               (free-jagged-entry! sess (gb/cacheentry-val evicted))
-                              (free-jagged-entry! sess old-ent)))
+                              nil))
                        (nj2 (make-jaggedhstupool (pool-with-cache (jaggedhstupool-pool jpool) c2)
                                                  (jaggedhstupool-base-cfg jpool)
                                                  (jaggedhstupool-weights jpool) kc2)))
@@ -383,7 +419,7 @@
                                                   (jaggedhstupool-kcache jpool))
                              (cdr rr))))
             ((s/contains (str (cdr rr)) "ERR_STALE_HANDLE")
-             (jagged-refresh-stale! sess jpool c-hit key ent cap-l cap-b pad-lens get-x-fn do-sync repeat post-fn))
+             (jagged-refresh-stale! sess jpool c-hit key cap-l cap-b pad-lens get-x-fn do-sync repeat post-fn))
             (t rr)))
         (let* ((c1 (at lu 2))
                (rc (compile-jagged-entry! sess jpool cap-l cap-b pad-lens)))
@@ -477,17 +513,38 @@
                         (if (eq (car rd) 'err) rd (gb/bucket-slice-unpad-f64 sl (cdr rd))))))))))))))
 
   ;; Fast device-handle replay step for benchmarking steady-state pooled hit latency without host packing.
+  ;; Validates cap-l, cap-b, repeat, and pad-lens fail-closed before touching the cache or GPU graph.
   ;; Returns (ok . (new-jpool . out-handle)) or (err . msg) with zero leaks on error.
   (def jagged-hstu-pool-replay-step! ((sess rt/RtSession) (jpool JaggedHstuPool)
                                       (x-pad-h i64) (pad-lens (list i64))
                                       (cap-l i64) (cap-b i64) (do-sync bool) (repeat i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (jagged-exec-bucket!
-      sess jpool cap-l cap-b pad-lens
-      (lambda () (cons 'ok (cons x-pad-h nil)))
-      do-sync repeat
-      (lambda ((ent JaggedHstuPoolEntry))
-        (cons 'ok (jp/jaggedhstustack-x-out (jaggedhstupoolentry-stack ent))))))
+    (let* ((cfg0 (jaggedhstupool-base-cfg jpool))
+           (dm (pw/jagged-hstu-d-model cfg0))
+           (max-sl (pw/jaggedhstucfg-max-seq-len cfg0)))
+      (cond
+        ((fx<= cap-l 0) (cons 'err "jagged-hstu-pool-replay-step!: cap-l must be > 0"))
+        ((fx<= cap-b 0) (cons 'err "jagged-hstu-pool-replay-step!: cap-b must be > 0"))
+        ((fx<= repeat 0) (cons 'err "jagged-hstu-pool-replay-step!: repeat must be > 0"))
+        ((and (fx>= (fxor cap-l dm) 1073741824) (fx> cap-l (fx/ 1152921504606846975 dm)))
+         (cons 'err "jagged-hstu-pool-replay-step!: cap-l * d_model overflows i64"))
+        (t
+         (let ((rst (checked-jagged-lens-stats pad-lens max-sl 0 0)))
+           (cond
+             ((eq (car rst) 'err) rst)
+             ((not (fx= (car (cdr rst)) cap-l))
+              (cons 'err (cat "jagged-hstu-pool-replay-step!: sum(pad-lens)=" (str (car (cdr rst)))
+                              " != cap-l=" (str cap-l))))
+             ((not (fx= (cdr (cdr rst)) cap-b))
+              (cons 'err (cat "jagged-hstu-pool-replay-step!: len(pad-lens)=" (str (cdr (cdr rst)))
+                              " != cap-b=" (str cap-b))))
+             (t
+              (jagged-exec-bucket!
+                sess jpool cap-l cap-b pad-lens
+                (lambda () (cons 'ok (cons x-pad-h nil)))
+                do-sync repeat
+                (lambda ((ent JaggedHstuPoolEntry))
+                  (cons 'ok (jp/jaggedhstustack-x-out (jaggedhstupoolentry-stack ent))))))))))))
 
   ;; Returns current CacheStats for jpool.
   (def jagged-hstu-pool-stats ((jpool JaggedHstuPool)) -> gb/CacheStats
@@ -531,7 +588,10 @@
     (let ((rp (graph-pool-create name (list batch-pol) max-entries)))
       (if (eq (car rp) 'err)
         rp
-        (let* ((probe (funcall block-builder (gb/bucketpolicy-min-size batch-pol)))
+        (let* ((probe-sz (if (eq (gb/bucketpolicy-kind batch-pol) 'table)
+                           (car (gb/bucketpolicy-table batch-pol))
+                           (gb/bucketpolicy-min-size batch-pol)))
+               (probe (funcall block-builder probe-sz))
                (se (check-dense-infer-spec "dense-recsys-pool-create" probe)))
           (if (not (equal se ""))
             (cons 'err se)
@@ -601,12 +661,14 @@
                                     (let ((ro (rae/recsys-auto-run! sess h (cons hx extra-in-hs))))
                                       (if (eq (car ro) 'err)
                                         ro
-                                        (let* ((out-hs (cdr ro))
-                                               (rd (download-f64-dt! sess dt (car out-hs)))
-                                               (_fo (free-hs! sess out-hs)))
-                                          (if (eq (car rd) 'err)
-                                            rd
-                                            (gb/bucket-slice-unpad-f64 sl-out (cdr rd)))))))
+                                        (let ((out-hs (cdr ro)))
+                                          (if (null out-hs)
+                                            (cons 'err "dense-recsys-pool-run!: empty output handles")
+                                            (let* ((rd (download-f64-dt! sess dt (car out-hs)))
+                                                   (_fo (free-hs! sess out-hs)))
+                                              (if (eq (car rd) 'err)
+                                                rd
+                                                (gb/bucket-slice-unpad-f64 sl-out (cdr rd)))))))))
                                   (lambda ((h any))
                                     (rae/recsys-auto-free! sess h))))
                             (_fx (rt/rt-free sess hx)))

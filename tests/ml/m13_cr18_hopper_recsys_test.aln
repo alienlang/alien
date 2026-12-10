@@ -149,13 +149,249 @@
 (def- audit-sm90a-ks ((ks (list s90/RecsysSm90aKSpec))) -> bool
   (if (null ks) t (progn (audit-sm90a-k (car ks)) (audit-sm90a-ks (cdr ks)))))
 
+;; Splits a comma-separated PTX operand list.
+(def- ptx-args-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (s/trim (sub s st n)) acc)))
+    ((fx= (byte s i) 44) (ptx-args-loop s (fx+ i 1) n (fx+ i 1) (cons (s/trim (sub s st i)) acc)))
+    (t (ptx-args-loop s (fx+ i 1) n st acc))))
+
+;; Exact 64-bit unsigned pair (hi32 . lo32) helpers for bit-exact MoE guard evaluation on 61-bit Alien fixnums.
+(def- u64-from-i64 ((x i64)) -> (pair i64 i64)
+  (cons (fxand (fxshr x 32) 4294967295) (fxand x 4294967295)))
+
+;; Adds two 32-bit-limb u64 pairs modulo 2^64.
+(def- u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (let* ((lo (fx+ (cdr a) (cdr b)))
+         (hi (fx+ (fx+ (car a) (car b)) (fxshr lo 32))))
+    (cons (fxand hi 4294967295) (fxand lo 4294967295))))
+
+;; Unsigned 64-bit compare: returns -1 (<), 0 (==), or 1 (>).
+(def- u64-cmp ((a (pair i64 i64)) (b (pair i64 i64))) -> i64
+  (cond
+    ((fx< (car a) (car b)) -1)
+    ((fx> (car a) (car b)) 1)
+    ((fx< (cdr a) (cdr b)) -1)
+    ((fx> (cdr a) (cdr b)) 1)
+    (t 0)))
+
+;; Exact 128-bit unsigned product of two u64 pairs, returning (hi-u64 . lo-u64).
+(def- u64-mul128 ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair (pair i64 i64) (pair i64 i64))
+  (let* ((a0 (fxand (cdr a) 65535)) (a1 (fxshr (cdr a) 16))
+         (a2 (fxand (car a) 65535)) (a3 (fxshr (car a) 16))
+         (b0 (fxand (cdr b) 65535)) (b1 (fxshr (cdr b) 16))
+         (b2 (fxand (car b) 65535)) (b3 (fxshr (car b) 16))
+         (w0 (fx* a0 b0))
+         (w1 (fx+ (fxshr w0 16) (fx+ (fx* a0 b1) (fx* a1 b0))))
+         (w2 (fx+ (fxshr w1 16) (fx+ (fx* a0 b2) (fx+ (fx* a1 b1) (fx* a2 b0)))))
+         (w3 (fx+ (fxshr w2 16) (fx+ (fx* a0 b3) (fx+ (fx* a1 b2) (fx+ (fx* a2 b1) (fx* a3 b0))))))
+         (w4 (fx+ (fxshr w3 16) (fx+ (fx* a1 b3) (fx+ (fx* a2 b2) (fx* a3 b1)))))
+         (w5 (fx+ (fxshr w4 16) (fx+ (fx* a2 b3) (fx* a3 b2))))
+         (w6 (fx+ (fxshr w5 16) (fx* a3 b3)))
+         (lo-lo (fxor (fxand w0 65535) (fxshl (fxand w1 65535) 16)))
+         (lo-hi (fxor (fxand w2 65535) (fxshl (fxand w3 65535) 16)))
+         (hi-lo (fxor (fxand w4 65535) (fxshl (fxand w5 65535) 16)))
+         (hi-hi (fxor (fxand w6 65535) (fxshl (fxshr w6 16) 16))))
+    (cons (cons hi-hi hi-lo) (cons lo-hi lo-lo))))
+
+;; Unsigned right shift of a u64 pair by sh in [0, 63].
+(def- u64-shr ((a (pair i64 i64)) (sh i64)) -> (pair i64 i64)
+  (cond
+    ((fx<= sh 0) a)
+    ((fx>= sh 64) (cons 0 0))
+    ((fx>= sh 32) (cons 0 (fxshr (car a) (fx- sh 32))))
+    (t (cons (fxshr (car a) sh)
+             (fxand (fxor (fxshr (cdr a) sh) (fxshl (car a) (fx- 32 sh))) 4294967295)))))
+
+;; Reads a u64 operand (hi32 . lo32) from regs/spec/decimal literal in the MoE guard evaluator.
+(def- moe-ptx-val ((regs (map str (pair i64 i64))) (spec (map str (pair i64 i64))) (tok str)) -> (pair i64 i64)
+  (let ((t (s/trim tok)))
+    (cond
+      ((has spec t) (get spec t))
+      ((has regs t) (get regs t))
+      ((s/starts-with t "%") (cons 0 0))
+      (t (let ((v (s/parse-int-strict t))) (u64-from-i64 (if (null v) 0 v)))))))
+
+;; Evaluates an sm90a MoE kernel guard prologue up to ld.global.u32 %u_cnt (returns 'trap or 'ok).
+(def- eval-moe-guard-loop ((stmts (list str)) (params (map str (pair i64 i64))) (spec (map str (pair i64 i64)))
+                           (regs (map str (pair i64 i64))) (preds (map str bool))) -> sym
+  (if (null stmts) 'ok
+    (let ((ln (s/trim (car stmts))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln ".") (s/starts-with ln "{")
+             (s/starts-with ln "}") (s/starts-with ln "//") (s/ends-with ln ":"))
+         (eval-moe-guard-loop (cdr stmts) params spec regs preds))
+        ((s/contains ln "ld.global.u32") 'ok)
+        ((s/starts-with ln "@")
+         (let* ((sp (s/index-of ln " "))
+                (pn (sub ln 1 sp))
+                (rest (s/trim (sub ln (fx+ sp 1) (len ln)))))
+           (if (and (map-get-or preds pn nil) (equal rest "trap"))
+             'trap
+             (eval-moe-guard-loop (cdr stmts) params spec regs preds))))
+        (t
+         (let ((sp (s/index-of ln " ")))
+           (if (fx< sp 0)
+             (eval-moe-guard-loop (cdr stmts) params spec regs preds)
+             (let* ((op (sub ln 0 sp))
+                    (rest (s/trim (sub ln (fx+ sp 1) (len ln))))
+                    (args (ptx-args-loop rest 0 (len rest) 0 nil))
+                    (d (at args 0)))
+               (cond
+                 ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+                  (let* ((a1 (at args 1)) (pn (sub a1 1 (fx- (len a1) 1))))
+                    (eval-moe-guard-loop (cdr stmts) params spec
+                                         (put regs d (map-get-or params pn (cons 0 0))) preds)))
+                 ((or (equal op "cvt.u64.u32") (equal op "mov.u64") (equal op "mov.u32"))
+                  (eval-moe-guard-loop (cdr stmts) params spec (put regs d (moe-ptx-val regs spec (at args 1))) preds))
+                 ((equal op "add.u32")
+                  (let ((v (u64-add (moe-ptx-val regs spec (at args 1)) (moe-ptx-val regs spec (at args 2)))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d (cons 0 (cdr v))) preds)))
+                 ((or (equal op "shr.u32") (equal op "shr.u64"))
+                  (let ((v (u64-shr (moe-ptx-val regs spec (at args 1)) (cdr (moe-ptx-val regs spec (at args 2))))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d v) preds)))
+                 ((or (equal op "and.b64") (equal op "or.b64"))
+                  (let* ((a (moe-ptx-val regs spec (at args 1))) (b (moe-ptx-val regs spec (at args 2)))
+                         (v (if (equal op "or.b64")
+                              (cons (fxor (car a) (car b)) (fxor (cdr a) (cdr b)))
+                              (cons (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d v) preds)))
+                 ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64"))
+                  (let ((v (cdr (u64-mul128 (moe-ptx-val regs spec (at args 1))
+                                            (moe-ptx-val regs spec (at args 2))))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d v) preds)))
+                 ((equal op "mul.hi.u64")
+                  (let ((v (car (u64-mul128 (moe-ptx-val regs spec (at args 1))
+                                            (moe-ptx-val regs spec (at args 2))))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d v) preds)))
+                 ((equal op "selp.u32")
+                  (let ((v (if (map-get-or preds (at args 3) nil)
+                             (moe-ptx-val regs spec (at args 1))
+                             (moe-ptx-val regs spec (at args 2)))))
+                    (eval-moe-guard-loop (cdr stmts) params spec (put regs d v) preds)))
+                 ((s/starts-with op "setp.")
+                  (let* ((c (u64-cmp (moe-ptx-val regs spec (at args 1)) (moe-ptx-val regs spec (at args 2))))
+                         (p (cond ((s/starts-with op "setp.eq.") (fx= c 0))
+                                  ((s/starts-with op "setp.ne.") (not (fx= c 0)))
+                                  ((s/starts-with op "setp.lt.") (fx< c 0))
+                                  ((s/starts-with op "setp.gt.") (fx> c 0))
+                                  (t nil))))
+                    (eval-moe-guard-loop (cdr stmts) params spec regs (put preds d p))))
+                 (t (eval-moe-guard-loop (cdr stmts) params spec regs preds)))))))))))
+
+;; Splits a PTX line on ';' into individual statements.
+(def- split-semi ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s st n) acc)))
+    ((fx= (byte s i) 59) (split-semi s (fx+ i 1) n (fx+ i 1) (cons (sub s st i) acc)))
+    (t (split-semi s (fx+ i 1) n st acc))))
+
+;; Splits all PTX body lines on ';' into flat statements.
+(def- ptx-body-stmts ((lines (list str)) (in-body bool) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-body)
+         (ptx-body-stmts (cdr lines) (s/ends-with ln "{") acc))
+        ((equal ln "}") (reverse acc))
+        (t (ptx-body-stmts (cdr lines) t (append (reverse (split-semi ln 0 (len ln) 0 nil)) acc)))))))
+
+;; Evaluates an sm90a MoE kernel's guard prologue on synthetic u64-pair params.
+(def- eval-moe-guard ((ptx str) (params (map str (pair i64 i64))) (gx i64) (gy i64) (gz i64)) -> sym
+  (let ((spec (put (put (put (put (put (put (map) "%ntid.x" (u64-from-i64 128)) "%ntid.y" (u64-from-i64 1))
+                                  "%ntid.z" (u64-from-i64 1)) "%nctaid.x" (u64-from-i64 gx))
+                        "%nctaid.y" (u64-from-i64 gy)) "%nctaid.z" (u64-from-i64 gz))))
+    (eval-moe-guard-loop (ptx-body-stmts (s/split-lines ptx) nil nil) params spec (map) (map))))
+
+;; Verifies 64-bit mul.hi.u64 & byte-shift overflow traps and valid-shape acceptance on all 9 sm90a MoE kernels.
+(def- check-moe-ovf-guards! ((ks (list s90/RecsysSm90aKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (nm (s90/recsyssm90akspec-name k)) (ptx (s90/recsyssm90akspec-ptx k)))
+      (if (s/starts-with nm "moe_sm90a_")
+        (let* ((is-dn (s/contains nm "_down_"))
+               (is-fp8 (s/contains nm "fp8_e4m3"))
+               (x-k (if is-dn "p_a" "p_x")) (xl-k (if is-dn "p_a_len" "p_x_len"))
+               (w1-k (if is-dn "p_wd" "p_wg")) (w1l-k (if is-dn "p_wd_len" "p_wg_len"))
+               (sx-k (if is-dn "p_sa" "p_sx")) (sxl-k (if is-dn "p_sa_len" "p_sx_len"))
+               (k-k (if is-dn "p_h" "p_d")) (n-k (if is-dn "p_d" "p_h"))
+               (u64-max (cons 4294967295 4294967295))
+               (u64-big (u64-from-i64 100000000000000))
+               ;; Case 1: E=64, cap=2^29, K=2^29, N=64 -> E*slot*K = 2^64 (wraps mul.lo.u64 to 0)
+               (p-base (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                         x-k (u64-from-i64 65536)) xl-k (u64-from-i64 0))
+                         w1-k (u64-from-i64 131072)) w1l-k u64-big)
+                         "p_wu" (u64-from-i64 196608)) "p_wu_len" u64-big)
+                         "p_counts" (u64-from-i64 262144)) "p_counts_len" (u64-from-i64 64))
+                         "p_out" (u64-from-i64 327680)) "p_out_len" u64-big)
+                         sx-k (u64-from-i64 393216)) sxl-k u64-big)
+                         "p_e" (u64-from-i64 64)) "p_cap" (u64-from-i64 536870912))
+                         "p_t" (u64-from-i64 536870912)) k-k (u64-from-i64 536870912)))
+               (p-xovf (put p-base n-k (u64-from-i64 64)))
+               ;; Case 2: real-lens E*slot*N wrap (E=17, slot=1010765600, N=1073545234, K=1 -> E*slot*N - 2^64 = 5184)
+               (p-oovf (put (put (put (put (put (put (put (put (put (put p-xovf
+                         "p_e" (u64-from-i64 17)) "p_cap" (u64-from-i64 1010765600))
+                         "p_t" (u64-from-i64 1010765600)) k-k (u64-from-i64 1))
+                         n-k (u64-from-i64 1073545234)) xl-k (u64-from-i64 17183015200))
+                         w1l-k (u64-from-i64 18250268978)) "p_wu_len" (u64-from-i64 18250268978))
+                         sxl-k (u64-from-i64 17183015200)) "p_out_len" (u64-from-i64 5184)))
+               ;; Case 3: N=2^29, K=2^29, E=64, cap=64 -> N*K*E = 2^64
+               (p-wovf (put (put (put (put (put (put (put p-xovf "p_cap" (u64-from-i64 64)) "p_t" (u64-from-i64 64))
+                         xl-k u64-big) w1l-k (u64-from-i64 0)) "p_out_len" u64-big)
+                         k-k (u64-from-i64 536870912)) n-k (u64-from-i64 536870912)))
+               ;; Case 4: byte-shift traps (mul.hi==0, bit 63 set on 2-byte x/w1, bit 62 set on 4-byte out)
+               (p-sh-x (put (put (put (put (put (put (put (put p-xovf "p_e" (u64-from-i64 17))
+                         "p_cap" (u64-from-i64 536870912)) "p_t" (u64-from-i64 536870912))
+                         k-k (u64-from-i64 1073741823)) n-k (u64-from-i64 64))
+                         xl-k u64-max) w1l-k u64-max) "p_out_len" u64-max))
+               (p-sh-o (put (put (put (put (put (put (put (put p-xovf "p_e" (u64-from-i64 16))
+                         "p_cap" (u64-from-i64 536870912)) "p_t" (u64-from-i64 536870912))
+                         k-k (u64-from-i64 64)) n-k (u64-from-i64 536870912))
+                         xl-k u64-max) w1l-k u64-max) "p_out_len" u64-max))
+               (p-sh-w (put (put (put (put (put (put (put (put p-xovf "p_e" (u64-from-i64 17))
+                         "p_cap" (u64-from-i64 64)) "p_t" (u64-from-i64 64))
+                         k-k (u64-from-i64 1073741823)) n-k (u64-from-i64 536870912))
+                         xl-k u64-max) w1l-k u64-max) "p_wu_len" u64-max))
+               ;; Valid shape control: E=2, cap=64, K=64, N=64 must NOT trap
+               (p-ok (put (put (put (put (put (put (put (put (put p-xovf "p_e" (u64-from-i64 2))
+                       "p_cap" (u64-from-i64 64)) "p_t" (u64-from-i64 128))
+                       k-k (u64-from-i64 64)) n-k (u64-from-i64 64)) xl-k (u64-from-i64 8192))
+                       w1l-k (u64-from-i64 8192)) "p_wu_len" (u64-from-i64 8192)) "p_out_len" (u64-from-i64 8192))))
+          (check (cat nm ": 2^64 E*slot*K overflow must trap") (eq (eval-moe-guard ptx p-xovf 1 1 64) 'trap))
+          (check (cat nm ": real-lens 2^64 E*slot*N overflow must trap") (eq (eval-moe-guard ptx p-oovf 1 1 17) 'trap))
+          (check (cat nm ": 2^64 N*K*E overflow must trap") (eq (eval-moe-guard ptx p-wovf 1 1 64) 'trap))
+          (check (cat nm ": 4-byte out shr-62 overflow must trap") (eq (eval-moe-guard ptx p-sh-o 1 1 16) 'trap))
+          (if (not is-fp8)
+            (progn
+              (check (cat nm ": 2-byte x shr-63 overflow must trap") (eq (eval-moe-guard ptx p-sh-x 1 1 17) 'trap))
+              (check (cat nm ": 2-byte w1 shr-63 overflow must trap") (eq (eval-moe-guard ptx p-sh-w 1 1 17) 'trap)))
+            t)
+          (check (cat nm ": valid shape must pass guard") (eq (eval-moe-guard ptx p-ok 1 1 2) 'ok))
+          t)
+        t)
+      (check-moe-ovf-guards! (cdr ks)))))
+
+;; Verifies HW FP8 quantizers use cvt.rn.satfinite.e4m3x2.f32 + NaN guard without redundant min/max clamps.
+(def- check-hw-fp8-satfinite! ((targets (list str))) -> bool
+  (if (null targets) t
+    (let* ((tgt (car targets))
+           (ptx (s90/recsys-fp8-quant-ptx tgt)))
+      (check (cat tgt ": HW FP8 quant preserves NaN") (s/contains ptx "setp.nan.f32 %p_nan, %f_v, %f_v;"))
+      (check (cat tgt ": HW FP8 quant uses satfinite") (s/contains ptx "cvt.rn.satfinite.e4m3x2.f32"))
+      (check (cat tgt ": HW FP8 quant omits redundant clamp")
+             (not (s/contains ptx "min.f32 %f_v, %f_v, 0f43E00000;")))
+      (check-hw-fp8-satfinite! (cdr targets)))))
+
 ;; Verifies arch auto-dispatch, structural invariants, and fail-closed validation.
 (def- gate1b-audit! () -> bool (!io !try)
   (let ((ks (s90/recsys-sm90a-all-kernels)))
     (check "14 sm_90a kernels" (fx= (length ks) 14))
     (audit-sm90a-ks ks)
+    (check-moe-ovf-guards! ks)
+    (check-hw-fp8-satfinite! (list "sm_89" "sm_90a" "sm_100" "sm_100a"))
     (check "sm_90 wgmma" (s90/recsys-sm90a-wgmma-available-p "sm_90"))
     (check "sm_90a wgmma" (s90/recsys-sm90a-wgmma-available-p "sm_90a"))
+    (check "overflow sm string rejected" (not (s90/recsys-sm90a-wgmma-available-p "sm_2305843009213694042")))
+    (check "overflow sm string unavailable" (not (s90/recsys-sm90a-available-p "sm_2305843009213694042")))
     (check "sm_89 no wgmma" (not (s90/recsys-sm90a-wgmma-available-p "sm_89")))
     (check "sm_100 no wgmma" (not (s90/recsys-sm90a-wgmma-available-p "sm_100")))
     (check "sm_100a no wgmma" (not (s90/recsys-sm90a-wgmma-available-p "sm_100a")))
