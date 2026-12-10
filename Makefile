@@ -1394,7 +1394,8 @@ test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 # Verify AlienKey Vault Lean 4 formal proofs (bench/verify/vault/*, 18 roots, V1..V14 + LockDAG, 0 sorry).
 verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -1406,7 +1407,8 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
