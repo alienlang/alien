@@ -126,7 +126,7 @@
            ((res/Err e) (res/Err e))
            ((res/Ok wire) (res/Ok (cons sess wire))))))))
 
-  ;; Joined retirement when TX fails first: fd closed once, both latest TX and RX scrubbed.
+  ;; Stub-only session model: joined retirement when TX fails first.
   (def os-net-alnr-session-abort-tx-first ((sess AlnrDuplexSession)) -> AlnrDuplexSession
     (let ((closes (if (fx= (alnrduplexsession-fd-close-count sess) 0)
                     1
@@ -135,7 +135,7 @@
                               (alnrduplexsession-tx-gen sess) t t nil nil
                               (alnrduplexsession-tx-key-updates sess) t t closes)))
 
-  ;; Joined retirement when RX fails first: single fd close, both latest TX and RX scrubbed.
+  ;; Stub-only session model: joined retirement when RX fails first.
   (def os-net-alnr-session-abort-rx-first ((sess AlnrDuplexSession)) -> AlnrDuplexSession
     (let ((closes (if (fx= (alnrduplexsession-fd-close-count sess) 0)
                     1

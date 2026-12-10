@@ -380,7 +380,7 @@
                (ulen (u16-be payload 4))
                (csum (u16-be payload 6)))
           (cond
-            ((or (fx< ulen 8) (fx> ulen plen)) (res/Err "ERR_NET_PROTO"))
+            ((or (fx< ulen 8) (not (fx= ulen plen))) (res/Err "ERR_NET_PROTO"))
             ((fx= csum 0) (res/Err "ERR_NET_PROTO"))
             ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) (sub payload 0 ulen)) 0))
              (res/Err "ERR_NET_PROTO"))
@@ -567,9 +567,13 @@
           (ndpentry-mac e)
           (lookup-loop (cdr es) ip epoch now-ms)))))
 
-  ;; Look up a resolved Neighbor Cache MAC for 16-byte ip, or nil if absent/pending/expired.
-  (def os-net-ndp-cache-lookup ((c NdpCache) (ip str) (now-ms i64)) -> (? str)
-    (lookup-loop (ndpcache-entries c) ip (ndpcache-ifc-epoch c) now-ms))
+  ;; Look up a resolved Neighbor Cache MAC for 16-byte ip bound to LinkFactsV6 ifc_epoch;
+  ;; returns nil on epoch mismatch even if no intervening RX flushed the cache.
+  (def os-net-ndp-cache-lookup ((lf LinkFactsV6) (c NdpCache) (ip str) (now-ms i64)) -> (? str)
+    (let ((ep (linkfactsv6-ifc-epoch lf)))
+      (if (not (fx= (ndpcache-ifc-epoch c) ep))
+        nil
+        (lookup-loop (ndpcache-entries c) ip ep now-ms))))
 
   ;; Count pending entries currently in es.
   (def- count-pending ((es (list NdpEntry)) (acc i64)) -> i64
@@ -644,30 +648,33 @@
                               rw2 (ndpcache-echo-rate c))))))
 
   ;; Try to emit a rate-limited Neighbor Solicitation for target-ip (blocked when quarantined).
+  ;; Auto-flushes cache on ifc_epoch mismatch and records PENDING only after rate budgets pass.
   (def os-net-ndp-try-solicit ((lf LinkFactsV6) (c0 NdpCache) (target-ip str) (now-ms i64))
     -> (pair (? str) NdpCache)
-    (cond
-      ((or (not (linkfactsv6-link-up lf)) (linkfactsv6-quarantined lf)) (cons nil c0))
-      ((not (fx= (len target-ip) 16)) (cons nil c0))
-      (t
-       (let ((pn (os-net-ndp-cache-note-pending c0 target-ip now-ms)))
-         (if (not (car pn))
-           (cons nil (cdr pn))
-           (let ((c1 (cdr pn)))
-             (match (l2/l2l3-rate-window-try (ndpcache-solicit-rate c1) now-ms)
-               ((res/Err _e) (cons nil c1))
-               ((res/Ok sr2)
-                (let* ((c2 (make-ndpcache (ndpcache-max-entries c1) (ndpcache-max-pending c1)
-                                          (ndpcache-t1-mode c1) (ndpcache-ifc-epoch c1) now-ms
-                                          (ndpcache-entries c1) sr2
-                                          (ndpcache-ctrl-rate c1) (ndpcache-echo-rate c1)))
-                       (cb (try-ctrl-budget c2 now-ms)))
-                  (if (not (car cb))
-                    (cons nil (cdr cb))
+    (let ((c (if (fx= (ndpcache-ifc-epoch c0) (linkfactsv6-ifc-epoch lf))
+               c0
+               (os-net-ndp-cache-invalidate-epoch c0 (linkfactsv6-ifc-epoch lf) now-ms))))
+      (cond
+        ((or (not (linkfactsv6-link-up lf)) (linkfactsv6-quarantined lf)) (cons nil c))
+        ((not (fx= (len target-ip) 16)) (cons nil c))
+        (t
+         (match (l2/l2l3-rate-window-try (ndpcache-solicit-rate c) now-ms)
+           ((res/Err _e) (cons nil c))
+           ((res/Ok sr2)
+            (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
+                                      (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
+                                      (ndpcache-entries c) sr2
+                                      (ndpcache-ctrl-rate c) (ndpcache-echo-rate c)))
+                   (cb (try-ctrl-budget c1 now-ms)))
+              (if (not (car cb))
+                (cons nil (cdr cb))
+                (let ((pn (os-net-ndp-cache-note-pending (cdr cb) target-ip now-ms)))
+                  (if (not (car pn))
+                    (cons nil (cdr pn))
                     (match (os-net-ndp-build-ns-frame (linkfactsv6-mac lf)
                                                       (linkfactsv6-link-local-ipv6 lf) target-ip)
-                      ((res/Err _e) (cons nil (cdr cb)))
-                      ((res/Ok frame) (cons frame (cdr cb))))))))))))))
+                      ((res/Err _e) (cons nil (cdr pn)))
+                      ((res/Ok frame) (cons frame (cdr pn))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. NDP Option Parsing & ICMPv6 RX Handlers (RFC 4861 Spoofing Guards)
@@ -784,6 +791,7 @@
                                   (v6-hextet src 6) (v6-hextet src 7))))
       (cond
         ((linkfactsv6-quarantined lf) (Ipv6RxDrop "quarantined" c))
+        ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "echo_bad_hop" c))
         ((not (equal (ipv6packet-dst-ip pkt) (linkfactsv6-ipv6 lf))) (Ipv6RxDrop "echo_bad_dst" c))
         ((or (not (l2/l2l3-mac-unicast-p eth-src-mac))
              (not (src-on-link-unicast-p lf src))
