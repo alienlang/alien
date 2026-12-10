@@ -6,12 +6,19 @@
   <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
-  <title>AlienBrowser V13 (3-Tier Lazy WebAssembly)</title>
-  <link rel="preload" href="./alien_browser_web.wasm?v=15.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=15.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=15.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=15.0" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=15.0" />
+  <title>AlienBrowser V16 (Sub-512 KiB 3-Tier Lazy WebAssembly)</title>
+  <link rel="preload" href="./alien_browser_web.wasm?v=16.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=16.0" as="fetch" crossorigin />
+  <script>
+    window.__alienV16Boot = {
+      t0: performance.now(),
+      wasm: (typeof WebAssembly.instantiateStreaming === "function")
+        ? WebAssembly.instantiateStreaming(fetch("./alien_browser_web.wasm?v=16.0"), {}).catch(() => null)
+        : fetch("./alien_browser_web.wasm?v=16.0").then(r => r.ok ? r.arrayBuffer() : null).then(b => b ? WebAssembly.instantiate(b, {}) : null).catch(() => null),
+      sans: fetch("./fonts/sans.ttf?v=16.0").then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
+    };
+  </script>
+  <link rel="stylesheet" href="browser_demo.css?v=16.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -43,8 +50,8 @@
       <div id="omni-drop" class="omni-drop" role="listbox" aria-label="Omnibox suggestions" hidden></div>
     </form>
 
-    <button id="shield-badge" class="shield" type="button" title="AlienOS V15 Shield: 611 Lean 4 Proofs, 1,020+ Security Assertions, Sub-700 KiB Cold Wasm32, Pike VM RegExp, AlienFS OPFS A/B, ADMC v2 Sync, AlienAudio PCM">V15 &middot; 611 Proofs</button>
-    <span id="speed-badge" class="speed" title="Last frame time inside Sub-900 KiB 3-Tier Lazy Wasm32">Sub-900 KiB Wasm32</span>
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V16 Shield: 683 Lean 4 Proofs, 1,160+ Security Assertions, Sub-512 KiB Cold Wasm32, CSS V16 Grid/Transforms/Filters, CAP_CANVAS 2D, AlienFS OPFS A/B, ADMC v2 Sync, AlienAudio PCM">V16 &middot; 683 Proofs</button>
+    <span id="speed-badge" class="speed" title="Last frame time inside Sub-512 KiB 3-Tier Lazy Wasm32">Sub-512 KiB Wasm32</span>
 
     <div class="tools">
       <button id="btn-reader" class="icon-btn toggle" type="button" title="Toggle Reader Mode"
@@ -165,6 +172,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=15.0"></script>
+  <script type="module" src="browser_demo.mjs?v=16.0"></script>
 </body>
 </html>
