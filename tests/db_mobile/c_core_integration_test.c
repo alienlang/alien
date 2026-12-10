@@ -437,37 +437,45 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
     CHECK(adm_db_close(db) == ADM_OK, "close reopened real_e2e_db");
 
     /* Part B: Real multi-process fork() / kill(SIGKILL) cross-process flock exclusion & crash recovery! */
-    int pfd[2];
-    CHECK(pipe(pfd) == 0, "pipe for fork sync");
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(pfd[0]);
-        AdmStore child_st;
-        if (adm_store_init(&child_st, root, tmpdir) != ADM_OK) _exit(2);
-        child_st.faults.override_class = ADM_DUR_CLASS_POWER;
-        AdmStoreHandle ch;
-        AdmStoreOpenOpts coo = {true, false};
-        if (adm_store_open_edition(&child_st, "real_e2e_db", &coo, &ch) != ADM_OK) _exit(3);
-        char ready = 'R';
-        ssize_t wn = write(pfd[1], &ready, 1u);
-        (void)wn;
+    int pfd[2] = {-1, -1};
+    bool pipe_ok = (pipe(pfd) == 0);
+    CHECK(pipe_ok, "pipe for fork sync");
+    if (pipe_ok) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            AdmStore child_st;
+            if (adm_store_init(&child_st, root, tmpdir) != ADM_OK) _exit(2);
+            child_st.faults.override_class = ADM_DUR_CLASS_POWER;
+            AdmStoreHandle ch;
+            AdmStoreOpenOpts coo = {true, false};
+            if (adm_store_open_edition(&child_st, "real_e2e_db", &coo, &ch) != ADM_OK) _exit(3);
+            char ready = 'R';
+            ssize_t wn = write(pfd[1], &ready, 1u);
+            (void)wn;
+            close(pfd[1]);
+            for (;;) pause();
+            _exit(0);
+        }
         close(pfd[1]);
-        for (;;) pause();
-        _exit(0);
+        if (pid > 0) {
+            char ready = 0;
+            CHECK(read(pfd[0], &ready, 1u) == 1 && ready == 'R', "child acquired cross-process flock");
+            close(pfd[0]);
+
+            AdmDbHandle *locked_db = NULL;
+            CHECK(adm_db_open(sh, "real_e2e_db", 1, &locked_db, &writable, &degraded) == ADM_ERR_LOCKED,
+                  "cross-process flock blocks parent open with ADM_ERR_LOCKED");
+
+            CHECK(kill(pid, SIGKILL) == 0, "SIGKILL child");
+            int wstatus = 0;
+            CHECK(waitpid(pid, &wstatus, 0) == pid && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL,
+                  "child killed by SIGKILL");
+        } else {
+            close(pfd[0]);
+            CHECK(0, "fork failed for cross-process flock test");
+        }
     }
-    close(pfd[1]);
-    char ready = 0;
-    CHECK(read(pfd[0], &ready, 1u) == 1 && ready == 'R', "child acquired cross-process flock");
-    close(pfd[0]);
-
-    AdmDbHandle *locked_db = NULL;
-    CHECK(adm_db_open(sh, "real_e2e_db", 1, &locked_db, &writable, &degraded) == ADM_ERR_LOCKED,
-          "cross-process flock blocks parent open with ADM_ERR_LOCKED");
-
-    CHECK(kill(pid, SIGKILL) == 0, "SIGKILL child");
-    int wstatus = 0;
-    CHECK(waitpid(pid, &wstatus, 0) == pid && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL,
-          "child killed by SIGKILL");
 
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
           "parent opens & recovers after SIGKILL");

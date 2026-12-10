@@ -102,8 +102,47 @@ typedef struct Buf {
     size_t cap;
 } Buf;
 
+static void die(const char *msg);
+
+static void *xmalloc(size_t n) {
+    void *p = malloc(n > 0u ? n : 1u);
+    if (p == NULL) die("OOM malloc");
+    return p;
+}
+
+static uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        h ^= (v >> (i * 8)) & 0xFFu;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t fnv1a_mix_bytes(uint64_t h, const uint8_t *p, size_t n) {
+    h = fnv1a_mix_u64(h, (uint64_t)n);
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t hash_row(uint64_t h, int64_t pk, int64_t val, const uint8_t *body, size_t blen) {
+    h = fnv1a_mix_u64(h, (uint64_t)pk);
+    h = fnv1a_mix_u64(h, (uint64_t)val);
+    return fnv1a_mix_bytes(h, body, blen);
+}
+
+static void sq_check(sqlite3 *db, int rc, int want, const char *ctx) {
+    if (rc != want) {
+        fprintf(stderr, "[BENCH-FAIL] sqlite %s rc=%d want=%d (%s)\n", ctx, rc, want,
+                db ? sqlite3_errmsg(db) : "?");
+        exit(1);
+    }
+}
+
 static void buf_init(Buf *b, size_t cap) {
-    b->data = (uint8_t *)malloc(cap);
+    b->data = (uint8_t *)xmalloc(cap);
     b->len = 0u;
     b->cap = cap;
 }
@@ -116,9 +155,13 @@ static void buf_free(Buf *b) {
 }
 
 static void buf_reserve(Buf *b, size_t add) {
+    if (add > SIZE_MAX - b->len) die("buf_reserve overflow");
     if (b->len + add <= b->cap) return;
+    if (b->cap > (SIZE_MAX - add - 4096u) / 2u) die("buf_reserve cap overflow");
     size_t ncap = b->cap * 2u + add + 4096u;
-    b->data = (uint8_t *)realloc(b->data, ncap);
+    uint8_t *np = (uint8_t *)realloc(b->data, ncap);
+    if (np == NULL) die("OOM realloc");
+    b->data = np;
     b->cap = ncap;
 }
 
@@ -293,10 +336,12 @@ static void run_alien(const char *wdir) {
     cfg.process_budget_bytes = UINT64_C(128) * 1024u * 1024u;
     AdmShell *sh = NULL;
     if (adm_shell_create(&cfg, &sh) != ADM_OK) die("adm_shell_create");
-    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+    uint8_t det_cls = adm_store_detect_class(adm_shell_store(sh));
+    uint8_t run_cls = (det_cls >= ADM_DUR_CLASS_TERM) ? det_cls : ADM_DUR_CLASS_TERM;
+    adm_shell_store(sh)->faults.override_class = (int)run_cls;
 
     size_t rcap = 2u * 1024u * 1024u;
-    uint8_t *resp = (uint8_t *)malloc(rcap);
+    uint8_t *resp = (uint8_t *)xmalloc(rcap);
     Buf body, msg;
     buf_init(&body, 262144u);
     buf_init(&msg, 262144u);
@@ -319,7 +364,7 @@ static void run_alien(const char *wdir) {
         mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
     mv_int(&body, 1);
     mv_int(&body, ADM_DUR_MODE_FULL);
-    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, (int64_t)run_cls);
     mv_int(&body, INT64_C(64) * 1024 * 1024);
     mv_int(&body, 0);
     mv_int(&body, 1);
@@ -335,7 +380,7 @@ static void run_alien(const char *wdir) {
 
     AdmDbHandle *db = NULL;
     int32_t w = 0, d = 0;
-    if (adm_db_open(sh, "w3_bench", 1, &db, &w, &d) != ADM_OK || w != 1) die("adm_db_open");
+    if (adm_db_open(sh, "w3_bench", 1, &db, &w, &d) != ADM_OK || w != 1 || d != 0) die("adm_db_open");
 
     /* Seed 10,000 rows in 10 durable 1,000-row batches. */
     uint64_t t_seed0 = now_ns();
@@ -344,10 +389,10 @@ static void run_alien(const char *wdir) {
     }
     double seed_ms = (double)(now_ns() - t_seed0) / 1e6;
 
-    /* 1. Point PK reads (2,000 deterministic lookups). */
-    uint64_t *pt_lat = (uint64_t *)malloc(N_POINT_READS * sizeof(uint64_t));
+    /* 1. Point PK reads (2,000 deterministic lookups; timer covers exec + response decode). */
+    uint64_t *pt_lat = (uint64_t *)xmalloc(N_POINT_READS * sizeof(uint64_t));
     uint32_t rng = 0xCAFEBABEu;
-    uint64_t pt_hash = 0u;
+    uint64_t pt_hash = UINT64_C(14695981039346656037);
     uint64_t t_pt0 = now_ns();
     for (int i = 0; i < N_POINT_READS; i++) {
         int64_t pk = (int64_t)(xorshift32(&rng) % SEED_ROWS) + 1;
@@ -358,7 +403,6 @@ static void run_alien(const char *wdir) {
         uint64_t t0 = now_ns();
         MvCur cur;
         alien_exec(db, 18u, &body, &msg, resp, rcap, &cur);
-        pt_lat[i] = now_ns() - t0;
 
         uint32_t cnt = 0u, rpair = 0u, rcnt = 0u;
         bool found = false;
@@ -368,20 +412,22 @@ static void run_alien(const char *wdir) {
         if (!mv_rd_list(&cur, &cnt) || cnt != 2u || !mv_rd_bool(&cur, &found) || !found ||
             !mv_rd_list(&cur, &rpair) || rpair != 2u || !mv_rd_int(&cur, &pk_key) ||
             !mv_rd_list(&cur, &rcnt) || rcnt != 3u || !mv_rd_int(&cur, &rpk) ||
-            !mv_rd_int(&cur, &rval) || !mv_rd_span(&cur, 5u, &bp, &bn)) {
+            !mv_rd_int(&cur, &rval) || !mv_rd_span(&cur, 5u, &bp, &bn) ||
+            pk_key != pk || rpk != pk) {
             die("decode OP-GET");
         }
-        pt_hash += (uint64_t)rpk * 31u + (uint64_t)rval + (uint64_t)bn;
+        pt_lat[i] = now_ns() - t0;
+        pt_hash = hash_row(pt_hash, rpk, rval, bp, bn);
     }
     double pt_total_s = (double)(now_ns() - t_pt0) / 1e9;
     double pt_p50 = pct_us(pt_lat, N_POINT_READS, 0.50);
     double pt_p99 = pct_us(pt_lat, N_POINT_READS, 0.99);
     double pt_ops = (double)N_POINT_READS / pt_total_s;
 
-    /* 2. 50-row PK range scans (500 scans). */
-    uint64_t *rg_lat = (uint64_t *)malloc(N_RANGE_SCANS * sizeof(uint64_t));
+    /* 2. 50-row PK range scans (500 scans; timer covers exec + full row decode + order check). */
+    uint64_t *rg_lat = (uint64_t *)xmalloc(N_RANGE_SCANS * sizeof(uint64_t));
     rng = 0xDEADBEEFu;
-    uint64_t rg_hash = 0u;
+    uint64_t rg_hash = UINT64_C(14695981039346656037);
     uint64_t t_rg0 = now_ns();
     for (int i = 0; i < N_RANGE_SCANS; i++) {
         int64_t lo = (int64_t)(xorshift32(&rng) % (SEED_ROWS - RANGE_WIDTH)) + 1;
@@ -400,7 +446,6 @@ static void run_alien(const char *wdir) {
         uint64_t t0 = now_ns();
         MvCur cur;
         alien_exec(db, 19u, &body, &msg, resp, rcap, &cur);
-        rg_lat[i] = now_ns() - t0;
 
         uint32_t cnt = 0u, rows_c = 0u;
         int64_t hid = 0, slsn = 0;
@@ -408,6 +453,7 @@ static void run_alien(const char *wdir) {
             !mv_rd_list(&cur, &rows_c) || rows_c != RANGE_WIDTH) {
             die("decode OP-QUERY header");
         }
+        int64_t prev_pk = lo - 1;
         for (uint32_t j = 0u; j < rows_c; j++) {
             uint32_t rpair = 0u, cols = 0u;
             int64_t pk_key = 0, rpk = 0, rval = 0;
@@ -415,11 +461,14 @@ static void run_alien(const char *wdir) {
             size_t bn = 0u;
             if (!mv_rd_list(&cur, &rpair) || rpair != 2u || !mv_rd_int(&cur, &pk_key) ||
                 !mv_rd_list(&cur, &cols) || cols != 3u || !mv_rd_int(&cur, &rpk) ||
-                !mv_rd_int(&cur, &rval) || !mv_rd_span(&cur, 5u, &bp, &bn)) {
+                !mv_rd_int(&cur, &rval) || !mv_rd_span(&cur, 5u, &bp, &bn) ||
+                pk_key != rpk || rpk <= prev_pk || rpk < lo || rpk > hi) {
                 die("decode OP-QUERY row");
             }
-            rg_hash += (uint64_t)rpk * 17u + (uint64_t)rval + (uint64_t)bn;
+            prev_pk = rpk;
+            rg_hash = hash_row(rg_hash, rpk, rval, bp, bn);
         }
+        rg_lat[i] = now_ns() - t0;
     }
     double rg_total_s = (double)(now_ns() - t_rg0) / 1e9;
     double rg_p50 = pct_us(rg_lat, N_RANGE_SCANS, 0.50);
@@ -427,7 +476,7 @@ static void run_alien(const char *wdir) {
     double rg_ops = (double)N_RANGE_SCANS / rg_total_s;
 
     /* 3. 100 single-row durable commits (full WAL fdatasync per row). */
-    uint64_t *sc_lat = (uint64_t *)malloc(N_SINGLE_COMMITS * sizeof(uint64_t));
+    uint64_t *sc_lat = (uint64_t *)xmalloc(N_SINGLE_COMMITS * sizeof(uint64_t));
     uint64_t t_sc0 = now_ns();
     for (int i = 0; i < N_SINGLE_COMMITS; i++) {
         uint64_t t0 = now_ns();
@@ -451,7 +500,7 @@ static void run_alien(const char *wdir) {
     db = NULL;
 
     uint64_t t_re0 = now_ns();
-    if (adm_db_open(sh, "w3_bench", 1, &db, &w, &d) != ADM_OK || w != 1) die("adm_db_open reopen");
+    if (adm_db_open(sh, "w3_bench", 1, &db, &w, &d) != ADM_OK || w != 1 || d != 0) die("adm_db_open reopen");
     int64_t last_pk = SEED_ROWS + N_SINGLE_COMMITS + BATCH_COMMIT_N;
     body.len = 0u;
     mv_list(&body, 2u);
@@ -515,6 +564,8 @@ static void run_sqlite(const char *wdir) {
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open");
     sq_exec(db, "PRAGMA journal_mode=WAL;");
     sq_exec(db, "PRAGMA synchronous=FULL;");
+    /* Disable WAL autocheckpoint so both engines measure pure WAL append+fdatasync without asymmetric checkpoints. */
+    sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
     sq_exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, body TEXT NOT NULL);");
 
     sqlite3_stmt *st_ins = NULL;
@@ -530,11 +581,11 @@ static void run_sqlite(const char *wdir) {
         for (int i = 0; i < SEED_BATCH; i++) {
             int64_t pk = (int64_t)(off + 1 + i);
             make_row_body(pk, text, sizeof(text));
-            sqlite3_reset(st_ins);
-            sqlite3_bind_int64(st_ins, 1, pk);
-            sqlite3_bind_int64(st_ins, 2, make_row_val(pk));
-            sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC);
-            if (sqlite3_step(st_ins) != SQLITE_DONE) die("seed step");
+            sq_check(db, sqlite3_reset(st_ins), SQLITE_OK, "seed reset");
+            sq_check(db, sqlite3_bind_int64(st_ins, 1, pk), SQLITE_OK, "seed bind 1");
+            sq_check(db, sqlite3_bind_int64(st_ins, 2, make_row_val(pk)), SQLITE_OK, "seed bind 2");
+            sq_check(db, sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC), SQLITE_OK, "seed bind 3");
+            sq_check(db, sqlite3_step(st_ins), SQLITE_DONE, "seed step");
         }
         sq_exec(db, "COMMIT;");
     }
@@ -545,21 +596,23 @@ static void run_sqlite(const char *wdir) {
     if (sqlite3_prepare_v2(db, "SELECT id, val, body FROM items WHERE id = ?;", -1, &st_get, NULL) != SQLITE_OK) {
         die("prepare get");
     }
-    uint64_t *pt_lat = (uint64_t *)malloc(N_POINT_READS * sizeof(uint64_t));
+    uint64_t *pt_lat = (uint64_t *)xmalloc(N_POINT_READS * sizeof(uint64_t));
     uint32_t rng = 0xCAFEBABEu;
-    uint64_t pt_hash = 0u;
+    uint64_t pt_hash = UINT64_C(14695981039346656037);
     uint64_t t_pt0 = now_ns();
     for (int i = 0; i < N_POINT_READS; i++) {
         int64_t pk = (int64_t)(xorshift32(&rng) % SEED_ROWS) + 1;
         uint64_t t0 = now_ns();
-        sqlite3_reset(st_get);
-        sqlite3_bind_int64(st_get, 1, pk);
-        if (sqlite3_step(st_get) != SQLITE_ROW) die("sqlite point get");
+        sq_check(db, sqlite3_reset(st_get), SQLITE_OK, "get reset");
+        sq_check(db, sqlite3_bind_int64(st_get, 1, pk), SQLITE_OK, "get bind");
+        sq_check(db, sqlite3_step(st_get), SQLITE_ROW, "sqlite point get");
         int64_t rpk = sqlite3_column_int64(st_get, 0);
         int64_t rval = sqlite3_column_int64(st_get, 1);
+        const uint8_t *bp = (const uint8_t *)sqlite3_column_text(st_get, 2);
         int bn = sqlite3_column_bytes(st_get, 2);
+        if (rpk != pk || bp == NULL || bn < 0) die("sqlite point get mismatch");
         pt_lat[i] = now_ns() - t0;
-        pt_hash += (uint64_t)rpk * 31u + (uint64_t)rval + (uint64_t)bn;
+        pt_hash = hash_row(pt_hash, rpk, rval, bp, (size_t)bn);
     }
     double pt_total_s = (double)(now_ns() - t_pt0) / 1e9;
     double pt_p50 = pct_us(pt_lat, N_POINT_READS, 0.50);
@@ -572,25 +625,31 @@ static void run_sqlite(const char *wdir) {
                            -1, &st_rng, NULL) != SQLITE_OK) {
         die("prepare range");
     }
-    uint64_t *rg_lat = (uint64_t *)malloc(N_RANGE_SCANS * sizeof(uint64_t));
+    uint64_t *rg_lat = (uint64_t *)xmalloc(N_RANGE_SCANS * sizeof(uint64_t));
     rng = 0xDEADBEEFu;
-    uint64_t rg_hash = 0u;
+    uint64_t rg_hash = UINT64_C(14695981039346656037);
     uint64_t t_rg0 = now_ns();
     for (int i = 0; i < N_RANGE_SCANS; i++) {
         int64_t lo = (int64_t)(xorshift32(&rng) % (SEED_ROWS - RANGE_WIDTH)) + 1;
         int64_t hi = lo + RANGE_WIDTH - 1;
         uint64_t t0 = now_ns();
-        sqlite3_reset(st_rng);
-        sqlite3_bind_int64(st_rng, 1, lo);
-        sqlite3_bind_int64(st_rng, 2, hi);
+        sq_check(db, sqlite3_reset(st_rng), SQLITE_OK, "rng reset");
+        sq_check(db, sqlite3_bind_int64(st_rng, 1, lo), SQLITE_OK, "rng bind lo");
+        sq_check(db, sqlite3_bind_int64(st_rng, 2, hi), SQLITE_OK, "rng bind hi");
         int rows = 0;
-        while (sqlite3_step(st_rng) == SQLITE_ROW) {
+        int rc = SQLITE_OK;
+        int64_t prev_pk = lo - 1;
+        while ((rc = sqlite3_step(st_rng)) == SQLITE_ROW) {
             int64_t rpk = sqlite3_column_int64(st_rng, 0);
             int64_t rval = sqlite3_column_int64(st_rng, 1);
+            const uint8_t *bp = (const uint8_t *)sqlite3_column_text(st_rng, 2);
             int bn = sqlite3_column_bytes(st_rng, 2);
-            rg_hash += (uint64_t)rpk * 17u + (uint64_t)rval + (uint64_t)bn;
+            if (bp == NULL || bn < 0 || rpk <= prev_pk || rpk < lo || rpk > hi) die("sqlite range row invalid");
+            prev_pk = rpk;
+            rg_hash = hash_row(rg_hash, rpk, rval, bp, (size_t)bn);
             rows++;
         }
+        sq_check(db, rc, SQLITE_DONE, "sqlite range done");
         rg_lat[i] = now_ns() - t0;
         if (rows != RANGE_WIDTH) die("sqlite range row count");
     }
@@ -600,18 +659,18 @@ static void run_sqlite(const char *wdir) {
     double rg_ops = (double)N_RANGE_SCANS / rg_total_s;
 
     /* 3. 100 single-row durable commits (WAL + synchronous=FULL). */
-    uint64_t *sc_lat = (uint64_t *)malloc(N_SINGLE_COMMITS * sizeof(uint64_t));
+    uint64_t *sc_lat = (uint64_t *)xmalloc(N_SINGLE_COMMITS * sizeof(uint64_t));
     uint64_t t_sc0 = now_ns();
     for (int i = 0; i < N_SINGLE_COMMITS; i++) {
         int64_t pk = (int64_t)(SEED_ROWS + 1 + i);
         make_row_body(pk, text, sizeof(text));
         uint64_t t0 = now_ns();
         sq_exec(db, "BEGIN IMMEDIATE;");
-        sqlite3_reset(st_ins);
-        sqlite3_bind_int64(st_ins, 1, pk);
-        sqlite3_bind_int64(st_ins, 2, make_row_val(pk));
-        sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC);
-        if (sqlite3_step(st_ins) != SQLITE_DONE) die("single commit step");
+        sq_check(db, sqlite3_reset(st_ins), SQLITE_OK, "sc reset");
+        sq_check(db, sqlite3_bind_int64(st_ins, 1, pk), SQLITE_OK, "sc bind 1");
+        sq_check(db, sqlite3_bind_int64(st_ins, 2, make_row_val(pk)), SQLITE_OK, "sc bind 2");
+        sq_check(db, sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC), SQLITE_OK, "sc bind 3");
+        sq_check(db, sqlite3_step(st_ins), SQLITE_DONE, "single commit step");
         sq_exec(db, "COMMIT;");
         sc_lat[i] = now_ns() - t0;
     }
@@ -626,11 +685,11 @@ static void run_sqlite(const char *wdir) {
     for (int i = 0; i < BATCH_COMMIT_N; i++) {
         int64_t pk = (int64_t)(SEED_ROWS + N_SINGLE_COMMITS + 1 + i);
         make_row_body(pk, text, sizeof(text));
-        sqlite3_reset(st_ins);
-        sqlite3_bind_int64(st_ins, 1, pk);
-        sqlite3_bind_int64(st_ins, 2, make_row_val(pk));
-        sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC);
-        if (sqlite3_step(st_ins) != SQLITE_DONE) die("batch commit step");
+        sq_check(db, sqlite3_reset(st_ins), SQLITE_OK, "bc reset");
+        sq_check(db, sqlite3_bind_int64(st_ins, 1, pk), SQLITE_OK, "bc bind 1");
+        sq_check(db, sqlite3_bind_int64(st_ins, 2, make_row_val(pk)), SQLITE_OK, "bc bind 2");
+        sq_check(db, sqlite3_bind_text(st_ins, 3, text, -1, SQLITE_STATIC), SQLITE_OK, "bc bind 3");
+        sq_check(db, sqlite3_step(st_ins), SQLITE_DONE, "batch commit step");
     }
     sq_exec(db, "COMMIT;");
     double bc_ms = (double)(now_ns() - t_bc0) / 1e6;
@@ -647,11 +706,12 @@ static void run_sqlite(const char *wdir) {
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open reopen");
     sq_exec(db, "PRAGMA journal_mode=WAL;");
     sq_exec(db, "PRAGMA synchronous=FULL;");
+    sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
     if (sqlite3_prepare_v2(db, "SELECT id, val FROM items WHERE id = ?;", -1, &st_get, NULL) != SQLITE_OK) {
         die("prepare reopen get");
     }
     int64_t last_pk = SEED_ROWS + N_SINGLE_COMMITS + BATCH_COMMIT_N;
-    sqlite3_bind_int64(st_get, 1, last_pk);
+    sq_check(db, sqlite3_bind_int64(st_get, 1, last_pk), SQLITE_OK, "reopen bind");
     bool reopen_ok = (sqlite3_step(st_get) == SQLITE_ROW &&
                       sqlite3_column_int64(st_get, 0) == last_pk &&
                       sqlite3_column_int64(st_get, 1) == make_row_val(last_pk));
