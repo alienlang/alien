@@ -337,6 +337,324 @@ theorem derive_shape_elim (p_cap_kind p_kind p_rights p_in_mask p_depth p_flags 
 -- 5. Root soundness: U2, U5, U6, U7, U8, U10, U11, U13, U16
 -- ===========================================================================
 
+private theorem fxMod_toNat_lt (a : Int) :
+    (Int.emod a 2305843009213693952).toNat < 2305843009213693952 := by
+  have h0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
+  have h1 : Int.emod a 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos a (by decide)
+  omega
+
+private theorem fxWrap_ofNat_eq_zero {n : Nat} (hn : n < 2305843009213693952)
+    (h : aFxWrap (Int.ofNat n) = 0) : n = 0 := by
+  unfold aFxWrap aFxModVal aFxHalf at h
+  dsimp only at h
+  have hof : Int.ofNat n = (n : Int) := rfl
+  rw [hof] at h
+  have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
+    Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod] at h
+  split at h <;> omega
+
+private theorem fxWrap_ofNat_eq_val {n v : Nat} (hn : n < 2305843009213693952) (hv : v < 1152921504606846976)
+    (h : aFxWrap (Int.ofNat n) = (v : Int)) : n = v := by
+  unfold aFxWrap aFxModVal aFxHalf at h
+  dsimp only at h
+  have hof : Int.ofNat n = (n : Int) := rfl
+  rw [hof] at h
+  have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
+    Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod] at h
+  split at h <;> omega
+
+private theorem fxWrap_ofNat_nonneg {n : Nat} (hn : n < 2305843009213693952)
+    (h : aFxWrap (Int.ofNat n) ≥ 0) : n < 1152921504606846976 := by
+  unfold aFxWrap aFxModVal aFxHalf at h
+  dsimp only at h
+  have hof : Int.ofNat n = (n : Int) := rfl
+  rw [hof] at h
+  have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
+    Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod] at h
+  split at h <;> omega
+
+private theorem fxWrap_ofNat_inFix61 {n : Nat} (hn : n < 2305843009213693952) :
+    inFix61 (aFxWrap (Int.ofNat n)) := by
+  unfold aFxWrap aFxModVal aFxHalf inFix61
+  dsimp only
+  have hof : Int.ofNat n = (n : Int) := rfl
+  rw [hof]
+  have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
+    Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod]
+  split <;> omega
+
+private theorem fxWrap_eq_zero_of_toNat {a : Int} (h : (Int.emod a 2305843009213693952).toNat = 0) :
+    aFxWrap a = 0 := by
+  unfold aFxWrap aFxModVal aFxHalf
+  dsimp only
+  have h0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
+  have hm : Int.emod a 2305843009213693952 = 0 := by omega
+  rw [hm]
+  decide
+
+private theorem nat_or_eq_zero {a b : Nat} (h : a ||| b = 0) : a = 0 ∧ b = 0 := by
+  constructor
+  · apply Nat.eq_of_testBit_eq; intro i
+    have hb := congrArg (fun n => Nat.testBit n i) h
+    simp [Nat.testBit_or] at hb
+    simp [hb.1]
+  · apply Nat.eq_of_testBit_eq; intro i
+    have hb := congrArg (fun n => Nat.testBit n i) h
+    simp [Nat.testBit_or] at hb
+    simp [hb.2]
+
+private theorem nat_xor_eq_zero {a b : Nat} (h : a ^^^ b = 0) : a = b := by
+  apply Nat.eq_of_testBit_eq; intro i
+  have hb := congrArg (fun n => Nat.testBit n i) h
+  rw [Nat.testBit_xor, Nat.zero_testBit] at hb
+  cases ha : a.testBit i <;> cases hbb : b.testBit i <;> simp [ha, hbb] at hb ⊢
+
+private theorem fxOr_eq_zero {a b : Int} (h : aFxWrap (aFxOrInt a b) = 0) :
+    aFxWrap a = 0 ∧ aFxWrap b = 0 := by
+  unfold aFxOrInt aFxModVal at h
+  have hor_lt : (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
+    Nat.or_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h
+  have h0 := nat_or_eq_zero (fxWrap_ofNat_eq_zero hor_lt h)
+  exact ⟨fxWrap_eq_zero_of_toNat h0.1, fxWrap_eq_zero_of_toNat h0.2⟩
+
+private theorem fxXor_eq_zero {a b : Int} (h : aFxWrap (aFxXorInt a b) = 0) :
+    aFxWrap a = aFxWrap b := by
+  unfold aFxXorInt aFxModVal at h
+  have hlt : (Int.emod a 2305843009213693952).toNat ^^^ (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
+    Nat.xor_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hlt)] at h
+  have hxeq := nat_xor_eq_zero (fxWrap_ofNat_eq_zero hlt h)
+  have ha0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
+  have hb0 : 0 ≤ Int.emod b 2305843009213693952 := Int.emod_nonneg b (by decide)
+  have hmeq : Int.emod a 2305843009213693952 = Int.emod b 2305843009213693952 := by omega
+  unfold aFxWrap aFxModVal
+  rw [hmeq]
+
+private theorem nat_lt_half_of_bit60_false {n : Nat} (hn : n < 2305843009213693952)
+    (hb : n.testBit 60 = false) : n < 1152921504606846976 := by
+  match Nat.lt_or_ge n 1152921504606846976 with
+  | Or.inl hlt => exact hlt
+  | Or.inr hge =>
+    have hdiv : n / 2 ^ 60 = 1 := by omega
+    have ht : n.testBit 60 = true := by simp [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+    rw [hb] at ht; contradiction
+
+private theorem fxOr_nonneg {a b : Int} (h : aFxWrap (aFxOrInt a b) ≥ 0) :
+    aFxWrap a ≥ 0 ∧ aFxWrap b ≥ 0 := by
+  unfold aFxOrInt aFxModVal at h
+  have ha := fxMod_toNat_lt a
+  have hb := fxMod_toNat_lt b
+  have hor_lt : (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
+    Nat.or_lt_two_pow (n := 61) ha hb
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h
+  have hlt60 := fxWrap_ofNat_nonneg hor_lt h
+  have hbit60 : (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat).testBit 60) = false :=
+    Nat.testBit_lt_two_pow hlt60
+  rw [Nat.testBit_or, Bool.or_eq_false_iff] at hbit60
+  have hlt_a := nat_lt_half_of_bit60_false ha hbit60.1
+  have hlt_b := nat_lt_half_of_bit60_false hb hbit60.2
+  have ha0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
+  have hb0 : 0 ≤ Int.emod b 2305843009213693952 := Int.emod_nonneg b (by decide)
+  constructor <;> (unfold aFxWrap aFxModVal aFxHalf; dsimp only; split <;> omega)
+
+private theorem nat_and_high_zero_lt {u k : Nat} (hk : k ≤ 60) (hu : u < 2 ^ 61)
+    (h0 : u &&& (2 ^ 61 - 2 ^ k) = 0) : u < 2 ^ k := by
+  have heq : u = u % 2 ^ k := by
+    apply Nat.eq_of_testBit_eq; intro i
+    rw [Nat.testBit_mod_two_pow]
+    by_cases hi : i < k
+    · simp [hi]
+    · simp only [hi, decide_false, Bool.false_and]
+      by_cases hi61 : i < 61
+      · have hmask_bit : (2 ^ 61 - 2 ^ k).testBit i = true := by
+          have hmul : 2 ^ 61 - 2 ^ k = (2 ^ (61 - k) - 1) * 2 ^ k := by
+            rw [Nat.sub_mul, Nat.one_mul, ← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+          rw [hmul]
+          simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+          have hdiv2 : ((2 ^ (61 - k) - 1) * 2 ^ k) / 2 ^ i = 2 ^ (61 - i) - 1 := by
+            have hp : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add]; congr 1; omega
+            rw [hp, Nat.mul_comm (2 ^ (61 - k) - 1), Nat.mul_div_mul_left _ _ (Nat.two_pow_pos k)]
+            have hsub : 2 ^ (61 - k) - 1 = 2 ^ (i - k) * (2 ^ (61 - i) - 1) + (2 ^ (i - k) - 1) := by
+              have h1 : 2 ^ (i - k) * 2 ^ (61 - i) = 2 ^ (61 - k) := by rw [← Nat.pow_add]; congr 1; omega
+              have h2 : 1 ≤ 2 ^ (i - k) := Nat.one_le_two_pow
+              have h3 : 1 ≤ 2 ^ (61 - i) := Nat.one_le_two_pow
+              have hle : 2 ^ (i - k) ≤ 2 ^ (61 - k) := Nat.pow_le_pow_right (by decide) (by omega)
+              rw [Nat.mul_sub_left_distrib, Nat.mul_one, h1]; omega
+            rw [hsub, Nat.mul_add_div (Nat.two_pow_pos (i - k)),
+                Nat.div_eq_of_lt (by have := @Nat.one_le_two_pow (i - k); omega), Nat.add_zero]
+          rw [hdiv2]
+          have hpos : 2 ≤ 2 ^ (61 - i) :=
+            Nat.le_trans (by decide : 2 ≤ 2 ^ 1) (Nat.pow_le_pow_right (by decide) (by omega))
+          have heven : 2 ^ (61 - i) % 2 = 0 := by
+            have : 61 - i = (60 - i) + 1 := by omega
+            rw [this, Nat.pow_succ]; omega
+          have hodd : (2 ^ (61 - i) - 1) % 2 = 1 := by omega
+          simp [Nat.and_one_is_mod, hodd]
+          omega
+        have h0b := congrArg (fun n => Nat.testBit n i) h0
+        simp [Nat.testBit_and, hmask_bit] at h0b
+        exact h0b
+      · exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (by decide) (by omega)))
+  rw [heq]
+  exact Nat.mod_lt u (Nat.two_pow_pos k)
+
+private theorem fxAnd_high_zero {x : Int} {k : Nat} (hk : k ≤ 60)
+    (hx : inFix61 x)
+    (h : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ k)))) = 0) :
+    0 ≤ x ∧ x < (2 ^ k : Int) := by
+  rw [aFxWrap_aFxAndInt] at h
+  unfold aFxAndInt aFxModVal at h
+  have hxn := fxMod_toNat_lt x
+  have hand_lt : (Int.emod x 2305843009213693952).toNat &&& (Int.emod (-(Int.ofNat (2 ^ k))) 2305843009213693952).toNat < 2305843009213693952 :=
+    Nat.lt_of_le_of_lt Nat.and_le_left hxn
+  have h0 := fxWrap_ofNat_eq_zero hand_lt h
+  have hpow : (2 : Nat) ^ k ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) hk
+  have hp1 : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+  have h260 : 2 ^ 60 = 1152921504606846976 := by decide
+  have h261 : 2 ^ 61 = 2305843009213693952 := by decide
+  have hm_val : (Int.emod (-(Int.ofNat (2 ^ k))) 2305843009213693952).toNat = 2 ^ 61 - 2 ^ k := by
+    have hof : Int.ofNat (2 ^ k) = ((2 ^ k : Nat) : Int) := rfl
+    rw [hof]
+    have hlo : (1 : Int) ≤ ((2 ^ k : Nat) : Int) := by omega
+    have hhi : ((2 ^ k : Nat) : Int) ≤ 1152921504606846976 := by omega
+    have h1 : Int.emod (-((2 ^ k : Nat) : Int)) 2305843009213693952 = 2305843009213693952 - ((2 ^ k : Nat) : Int) := by
+      have h2 : Int.emod (-((2 ^ k : Nat) : Int) + 2305843009213693952) 2305843009213693952 =
+          2305843009213693952 - ((2 ^ k : Nat) : Int) := by
+        have hlt : Int.emod (-((2 ^ k : Nat) : Int) + 2305843009213693952) 2305843009213693952 =
+            -((2 ^ k : Nat) : Int) + 2305843009213693952 :=
+          Int.emod_eq_of_lt (by omega) (by omega)
+        omega
+      have h3 : (-((2 ^ k : Nat) : Int) + 2305843009213693952).emod 2305843009213693952 =
+          (-((2 ^ k : Nat) : Int)).emod 2305843009213693952 := Int.add_emod_right _ _
+      omega
+    rw [h1]; omega
+  rw [hm_val] at h0
+  have hlt_k : (Int.emod x 2305843009213693952).toNat < 2 ^ k :=
+    nat_and_high_zero_lt hk (by omega) h0
+  unfold inFix61 at hx
+  have hpow_int : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp
+  by_cases hge0 : 0 ≤ x
+  · have hmod : Int.emod x 2305843009213693952 = x := Int.emod_eq_of_lt hge0 (by omega)
+    rw [hmod] at hlt_k; omega
+  · have hmod : Int.emod x 2305843009213693952 = x + 2305843009213693952 := by
+      have h1 : Int.emod (x + 2305843009213693952) 2305843009213693952 = x + 2305843009213693952 :=
+        Int.emod_eq_of_lt (by omega) (by omega)
+      rw [← h1]; exact (Int.add_emod_right x _).symm
+    rw [hmod] at hlt_k; omega
+
+private theorem fxOr_high_zero {a b m : Int}
+    (h : aFxWrap (aFxAndInt (aFxOrInt a b) m) = 0) :
+    aFxWrap (aFxAndInt a m) = 0 ∧ aFxWrap (aFxAndInt b m) = 0 := by
+  rw [aFxWrap_aFxAndInt] at h ⊢
+  unfold aFxAndInt aFxOrInt aFxModVal at h
+  have hor_lt : (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
+    Nat.or_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
+  have hmod_or : (Int.emod (aFxWrap (Int.ofNat ((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat))) 2305843009213693952).toNat =
+      (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat := by
+    unfold aFxWrap aFxModVal aFxHalf
+    dsimp only
+    have hof : Int.ofNat ((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) =
+        (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := rfl
+    rw [hof]
+    have hm : Int.emod (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) 2305843009213693952 =
+        (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) :=
+      Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hm]
+    split
+    · have h1 : Int.emod ((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952) 2305843009213693952 =
+          (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := by
+        have hadd : (((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952) + 2305843009213693952).emod 2305843009213693952 =
+            ((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952).emod 2305843009213693952 :=
+          Int.add_emod_right _ _
+        have hcancel : ((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952) + 2305843009213693952 =
+            (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := by omega
+        rw [hcancel, hm] at hadd; exact hadd.symm
+      rw [h1]; omega
+    · rw [hm]; omega
+  rw [hmod_or] at h
+  have hlt : (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) &&&
+      (Int.emod m 2305843009213693952).toNat) < 2305843009213693952 :=
+    Nat.lt_of_le_of_lt Nat.and_le_left hor_lt
+  have h0 := fxWrap_ofNat_eq_zero hlt h
+  have hdist : (((Int.emod a 2305843009213693952).toNat &&& (Int.emod m 2305843009213693952).toNat) |||
+      ((Int.emod b 2305843009213693952).toNat &&& (Int.emod m 2305843009213693952).toNat)) = 0 := by
+    apply Nat.eq_of_testBit_eq; intro i
+    have hb := congrArg (fun n => Nat.testBit n i) h0
+    simp [Nat.testBit_or, Nat.testBit_and] at hb ⊢
+    exact ⟨fun h1 => hb (Or.inl h1), fun h2 => hb (Or.inr h2)⟩
+  obtain ⟨ha0, hb0⟩ := nat_or_eq_zero hdist
+  constructor
+  · unfold aFxAndInt aFxModVal; rw [ha0]; decide
+  · rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal; rw [hb0]; decide
+
+private theorem fxAnd_sinks_ok {x : Int} (hx : inFix61 x)
+    (h : aFxWrap (aFxAndInt x (-62)) = 2) :
+    0 ≤ x ∧ x ≤ 63 ∧ aFxAndInt x 2 = 2 := by
+  rw [aFxWrap_aFxAndInt] at h
+  have hv : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693890 = 2 := by
+    unfold aFxAndInt aFxModVal at h
+    have hm62 : (Int.emod (-62) 2305843009213693952).toNat = 2305843009213693890 := by decide
+    rw [hm62] at h
+    exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
+  have hhigh : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ 6)))) = 0 := by
+    rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal
+    have hm64 : (Int.emod (-(Int.ofNat (2 ^ 6))) 2305843009213693952).toNat = 2305843009213693888 := by decide
+    rw [hm64]
+    have hsub : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693888 = 0 := by
+      have hmask : 2305843009213693888 = 2305843009213693890 &&& 2305843009213693888 := by decide
+      rw [hmask, ← Nat.and_assoc, hv]; decide
+    rw [hsub]; decide
+  have hr := fxAnd_high_zero (k := 6) (by decide) hx hhigh
+  have hb2 : aFxAndInt x 2 = 2 := by
+    unfold aFxAndInt aFxModVal
+    have hm2 : (Int.emod 2 2305843009213693952).toNat = 2 := by decide
+    rw [hm2]
+    have h2 : (Int.emod x 2305843009213693952).toNat &&& 2 = 2 := by
+      have hm : (2 : Nat) = 2305843009213693890 &&& 2 := by decide
+      conv => lhs; rw [hm]
+      rw [← Nat.and_assoc, hv]; decide
+    rw [h2]; decide
+  exact ⟨hr.1, by omega, hb2⟩
+
+private theorem fxAnd_rights_ok {x : Int} (hx : inFix61 x)
+    (h : aFxWrap (aFxAndInt x (-15)) = 1) :
+    0 ≤ x ∧ x ≤ 15 ∧ aFxAndInt x 1 = 1 := by
+  rw [aFxWrap_aFxAndInt] at h
+  have hv : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693937 = 1 := by
+    unfold aFxAndInt aFxModVal at h
+    have hm15 : (Int.emod (-15) 2305843009213693952).toNat = 2305843009213693937 := by decide
+    rw [hm15] at h
+    exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
+  have hhigh : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ 4)))) = 0 := by
+    rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal
+    have hm16 : (Int.emod (-(Int.ofNat (2 ^ 4))) 2305843009213693952).toNat = 2305843009213693936 := by decide
+    rw [hm16]
+    have hsub : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693936 = 0 := by
+      have hmask : 2305843009213693936 = 2305843009213693937 &&& 2305843009213693936 := by decide
+      rw [hmask, ← Nat.and_assoc, hv]; decide
+    rw [hsub]; decide
+  have hr := fxAnd_high_zero (k := 4) (by decide) hx hhigh
+  have hb1 : aFxAndInt x 1 = 1 := by
+    unfold aFxAndInt aFxModVal
+    have hm1 : (Int.emod 1 2305843009213693952).toNat = 1 := by decide
+    rw [hm1]
+    have h1 : (Int.emod x 2305843009213693952).toNat &&& 1 = 1 := by
+      have hm : (1 : Nat) = 2305843009213693937 &&& 1 := by decide
+      conv => lhs; rw [hm]
+      rw [← Nat.and_assoc, hv]; decide
+    rw [h1]; decide
+  exact ⟨hr.1, by omega, hb1⟩
+
+private theorem fxSub_unwrap {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (hd : inFix61 (a - b)) :
+    aFxWrap (aFxSubInt a b) = a - b := by
+  unfold aFxSubInt
+  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hd, aFxWrap_of_inFix61 hd]
+
 set_option maxHeartbeats 4000000 in
 theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp : Int)
     (h_cap_active : inFix61 cap_active) (h_tgt_dead : inFix61 tgt_dead) (h_anc_alive : inFix61 anc_alive) (h_cap_boot : inFix61 cap_boot) (h_live_boot : inFix61 live_boot) (h_cap_owner : inFix61 cap_owner) (h_caller_dom : inFix61 caller_dom) (h_cap_gen : inFix61 cap_gen) (h_caller_gen : inFix61 caller_gen) (h_cap_tgt_ep : inFix61 cap_tgt_ep) (h_live_tgt_ep : inFix61 live_tgt_ep) (h_cap_slot_ep : inFix61 cap_slot_ep) (h_live_slot_ep : inFix61 live_slot_ep) (h_cap_kind : inFix61 cap_kind) (h_rights : inFix61 rights) (h_kind : inFix61 kind) (h_layer : inFix61 layer) (h_holder : inFix61 holder) (h_frame_seq : inFix61 frame_seq) (h_last_seq : inFix61 last_seq) (h_frame_bytes : inFix61 frame_bytes) (h_max_frame_bytes : inFix61 max_frame_bytes) (h_cap_sinks : inFix61 cap_sinks) (h_dom_hwm : inFix61 dom_hwm) (h_dom_fhwm : inFix61 dom_fhwm) (h_dom_sinks_ceil : inFix61 dom_sinks_ceil) (h_quarantined : inFix61 quarantined) (h_now_ms : inFix61 now_ms) (h_lease_exp : inFix61 lease_exp)
@@ -349,19 +667,107 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
     cap_kind = 1 ∧ aFxAndInt rights 1 = 1 ∧ ((kind = 0 ∧ layer = 1 ∧ holder = 3) ∨ (kind = 1 ∧ layer = 1 ∧ (holder = 3 ∨ holder = 4)) ∨ (kind = 3 ∧ layer = 1 ∧ holder = 2) ∨ (kind = 4 ∧ layer = 3 ∧ holder = 0) ∨ (kind = 5 ∧ (layer = 0 ∨ layer = 2) ∧ holder = 0)) ∧ quarantined = 0 ∧
     frame_seq > last_seq ∧ 1 ≤ frame_bytes ∧ frame_bytes ≤ max_frame_bytes ∧ aFxAndInt cap_sinks 2 = 2 ∧ aFxAndInt dom_sinks_ceil 2 = 2 := by
   unfold os_ui_access_os_ui_commit_allowed_core_typed at hok
-  rw [Bool.and_eq_true] at hok
-  obtain ⟨hok, hlayer⟩ := hok
-  rw [Bool.and_eq_true] at hok
-  obtain ⟨hok, hlease⟩ := hok
-  simp only [Bool.and_eq_true, decide_eq_true_eq, aFxWrap_aFxAndInt,
-    w0, w1, w2, w3, w4, w5, w15, w63, w33177600, wmax,
-    aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_tgt_dead, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_tgt_ep, aFxWrap_of_inFix61 h_live_tgt_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_rights, aFxWrap_of_inFix61 h_frame_seq, aFxWrap_of_inFix61 h_last_seq, aFxWrap_of_inFix61 h_frame_bytes, aFxWrap_of_inFix61 h_max_frame_bytes, aFxWrap_of_inFix61 h_cap_sinks, aFxWrap_of_inFix61 h_dom_hwm, aFxWrap_of_inFix61 h_dom_fhwm, aFxWrap_of_inFix61 h_dom_sinks_ceil, aFxWrap_of_inFix61 h_quarantined] at hok
-  simp only [dite_eq_ite, ite_bool_eq_true, Bool.and_eq_true, decide_eq_true_eq, w0, w1, wmax,
-    aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at hlease
-  have hlease' : 0 ≤ now_ms ∧ now_ms ≤ 4503599627370495 ∧ 0 ≤ lease_exp ∧ lease_exp ≤ 4503599627370495 ∧
-      (lease_exp = 0 ∨ (1 ≤ now_ms ∧ now_ms ≤ lease_exp)) := by
-    clear hok hlayer
-    rcases hlease with ⟨h1, h2, h3⟩ | ⟨h1, ⟨h2, h3⟩, h4⟩ <;> omega
+  rw [Bool.and_eq_true] at hok; obtain ⟨hok, hlayer⟩ := hok
+  rw [Bool.and_eq_true] at hok; obtain ⟨hok, hlease⟩ := hok
+  rw [Bool.and_eq_true] at hok; obtain ⟨hok, hge0⟩ := hok
+  rw [Bool.and_eq_true] at hok; obtain ⟨hok, hzero⟩ := hok
+  rw [Bool.and_eq_true] at hok; obtain ⟨hq0, hcs_raw⟩ := hok
+  rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_quarantined] at hq0
+  rw [decide_eq_true_eq, w2] at hcs_raw
+  rw [decide_eq_true_eq, w0] at hzero
+  rw [decide_eq_true_eq, w0] at hge0
+  obtain ⟨hcs0, hcs63, hcs2⟩ := fxAnd_sinks_ok h_cap_sinks hcs_raw
+  -- Unpack balanced zero-folded bitwise OR tree
+  obtain ⟨hzL, hzR⟩ := fxOr_eq_zero hzero
+  obtain ⟨hzL1, hzL2⟩ := fxOr_eq_zero hzL
+  obtain ⟨hdsc_x, hr_x⟩ := fxOr_eq_zero hzL1
+  obtain ⟨hzL2a, hzL2b⟩ := fxOr_eq_zero hzL2
+  obtain ⟨hca_x, htd⟩ := fxOr_eq_zero hzL2a
+  obtain ⟨haa_x, hck_x⟩ := fxOr_eq_zero hzL2b
+  obtain ⟨hzR1, hzR2⟩ := fxOr_eq_zero hzR
+  obtain ⟨hzR1a, hzR1b⟩ := fxOr_eq_zero hzR1
+  obtain ⟨hcb_x, hco_x⟩ := fxOr_eq_zero hzR1a
+  obtain ⟨hcg_x, hzR1b2⟩ := fxOr_eq_zero hzR1b
+  obtain ⟨hct_x, hcsl_x⟩ := fxOr_eq_zero hzR1b2
+  obtain ⟨hzR2a, hid_hi⟩ := fxOr_eq_zero hzR2
+  obtain ⟨hhwm_hi, hfb_hi⟩ := fxOr_eq_zero hzR2a
+  have hdsc_raw := fxXor_eq_zero hdsc_x; rw [w2] at hdsc_raw
+  obtain ⟨hdsc0, hdsc63, hdsc2⟩ := fxAnd_sinks_ok h_dom_sinks_ceil hdsc_raw
+  have hr_raw := fxXor_eq_zero hr_x; rw [w1] at hr_raw
+  obtain ⟨hr0, hr15, hr1⟩ := fxAnd_rights_ok h_rights hr_raw
+  have hca : cap_active = 1 := by have h := fxXor_eq_zero hca_x; rw [aFxWrap_of_inFix61 h_cap_active, w1] at h; exact h
+  rw [aFxWrap_of_inFix61 h_tgt_dead] at htd
+  have haa : anc_alive = 1 := by have h := fxXor_eq_zero haa_x; rw [aFxWrap_of_inFix61 h_anc_alive, w1] at h; exact h
+  have hck : cap_kind = 1 := by have h := fxXor_eq_zero hck_x; rw [aFxWrap_of_inFix61 h_cap_kind, w1] at h; exact h
+  have hcb : cap_boot = live_boot := by have h := fxXor_eq_zero hcb_x; rw [aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot] at h; exact h
+  have hco : cap_owner = caller_dom := by have h := fxXor_eq_zero hco_x; rw [aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom] at h; exact h
+  have hcg : cap_gen = caller_gen := by have h := fxXor_eq_zero hcg_x; rw [aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen] at h; exact h
+  have hct : cap_tgt_ep = live_tgt_ep := by have h := fxXor_eq_zero hct_x; rw [aFxWrap_of_inFix61 h_cap_tgt_ep, aFxWrap_of_inFix61 h_live_tgt_ep] at h; exact h
+  have hcsl : cap_slot_ep = live_slot_ep := by have h := fxXor_eq_zero hcsl_x; rw [aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep] at h; exact h
+  -- Unpack high-bit masks
+  obtain ⟨hdh_hi, hdf_hi⟩ := fxOr_high_zero hhwm_hi
+  obtain ⟨hdh0, hdh_lt⟩ := fxAnd_high_zero (k := 3) (by decide) h_dom_hwm hdh_hi
+  obtain ⟨hdf0, hdf_lt⟩ := fxAnd_high_zero (k := 3) (by decide) h_dom_fhwm hdf_hi
+  obtain ⟨hfb_h, hmfb_h⟩ := fxOr_high_zero hfb_hi
+  obtain ⟨hfb0, hfb_lt⟩ := fxAnd_high_zero (k := 26) (by decide) h_frame_bytes hfb_h
+  obtain ⟨hmfb0, hmfb_lt⟩ := fxAnd_high_zero (k := 26) (by decide) h_max_frame_bytes hmfb_h
+  obtain ⟨hiL, hiR⟩ := fxOr_high_zero hid_hi
+  obtain ⟨hiL1, hiL2⟩ := fxOr_high_zero hiL
+  obtain ⟨h1, h2⟩ := fxOr_high_zero hiL1
+  obtain ⟨h3, h4⟩ := fxOr_high_zero hiL2
+  obtain ⟨hiR1, hiR2⟩ := fxOr_high_zero hiR
+  obtain ⟨h5, h6⟩ := fxOr_high_zero hiR1
+  obtain ⟨h7, hiR2b⟩ := fxOr_high_zero hiR2
+  obtain ⟨h8, h9⟩ := fxOr_high_zero hiR2b
+  obtain ⟨hcb0, hcb_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_cap_boot h1
+  obtain ⟨hco0, hco_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_cap_owner h2
+  obtain ⟨hcg0, hcg_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_cap_gen h3
+  obtain ⟨hct0, hct_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_cap_tgt_ep h4
+  obtain ⟨hcsl0, hcsl_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_cap_slot_ep h5
+  obtain ⟨hfs0, hfs_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_frame_seq h6
+  obtain ⟨hls0, hls_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_last_seq h7
+  obtain ⟨hnow0, hnow_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_now_ms h8
+  obtain ⟨hle0, hle_lt⟩ := fxAnd_high_zero (k := 52) (by decide) h_lease_exp h9
+  -- Unpack balanced non-negative difference tree
+  obtain ⟨ggL, ggR⟩ := fxOr_nonneg hge0
+  obtain ⟨ggL1, ggL2⟩ := fxOr_nonneg ggL
+  obtain ⟨g1, g2⟩ := fxOr_nonneg ggL1
+  obtain ⟨g3, ggL2b⟩ := fxOr_nonneg ggL2
+  obtain ⟨g4, g5⟩ := fxOr_nonneg ggL2b
+  obtain ⟨ggR1, ggR2⟩ := fxOr_nonneg ggR
+  obtain ⟨g6, g7⟩ := fxOr_nonneg ggR1
+  obtain ⟨ggR2a, ggR2b⟩ := fxOr_nonneg ggR2
+  obtain ⟨g8, g9⟩ := fxOr_nonneg ggR2a
+  obtain ⟨g10, g11⟩ := fxOr_nonneg ggR2b
+  have h1f : inFix61 1 := by unfold inFix61; omega
+  have h4f : inFix61 4 := by unfold inFix61; omega
+  have h33f : inFix61 33177600 := by unfold inFix61; omega
+  rw [fxSub_unwrap h_cap_boot h1f (by unfold inFix61; omega)] at g1
+  rw [fxSub_unwrap h_cap_owner h1f (by unfold inFix61; omega)] at g2
+  rw [fxSub_unwrap h_cap_gen h1f (by unfold inFix61; omega)] at g3
+  rw [fxSub_unwrap h_cap_tgt_ep h1f (by unfold inFix61; omega)] at g4
+  rw [fxSub_unwrap h_cap_slot_ep h1f (by unfold inFix61; omega)] at g5
+  rw [fxSub_unwrap h4f h_dom_hwm (by unfold inFix61; omega)] at g6
+  rw [fxSub_unwrap h4f h_dom_fhwm (by unfold inFix61; omega)] at g7
+  have hfs_ls : inFix61 (frame_seq - last_seq) := by unfold inFix61; omega
+  have hfs_sub : aFxSubInt frame_seq last_seq = frame_seq - last_seq := by
+    unfold aFxSubInt; rw [aFxWrap_of_inFix61 h_frame_seq, aFxWrap_of_inFix61 h_last_seq, aFxWrap_of_inFix61 hfs_ls]
+  rw [hfs_sub, fxSub_unwrap hfs_ls h1f (by unfold inFix61; omega)] at g8
+  rw [fxSub_unwrap h_frame_bytes h1f (by unfold inFix61; omega)] at g9
+  rw [fxSub_unwrap h_max_frame_bytes h_frame_bytes (by unfold inFix61; omega)] at g10
+  rw [fxSub_unwrap h33f h_max_frame_bytes (by unfold inFix61; omega)] at g11
+  -- Unpack lease condition
+  have hlease' : lease_exp = 0 ∨ (1 ≤ now_ms ∧ now_ms ≤ lease_exp) := by
+    rw [Bool.or_eq_true] at hlease
+    rcases hlease with hle0' | hle_ge
+    · rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_lease_exp] at hle0'
+      exact Or.inl hle0'
+    · rw [decide_eq_true_eq, w0] at hle_ge
+      obtain ⟨gn1, gn2⟩ := fxOr_nonneg hle_ge
+      rw [fxSub_unwrap h_now_ms h1f (by unfold inFix61; omega)] at gn1
+      rw [fxSub_unwrap h_lease_exp h_now_ms (by unfold inFix61; omega)] at gn2
+      exact Or.inr ⟨by omega, by omega⟩
+  -- Unpack layer condition
   simp only [dite_eq_ite, ite_bool_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
     w0, w1, w2, w3, w4, w5,
     aFxWrap_of_inFix61 h_kind, aFxWrap_of_inFix61 h_layer, aFxWrap_of_inFix61 h_holder] at hlayer
@@ -369,22 +775,22 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
       ((kind = 0 ∧ layer = 1 ∧ holder = 3) ∨ (kind = 1 ∧ layer = 1 ∧ (holder = 3 ∨ holder = 4)) ∨
        (kind = 3 ∧ layer = 1 ∧ holder = 2) ∨ (kind = 4 ∧ layer = 3 ∧ holder = 0) ∨
        (kind = 5 ∧ (layer = 0 ∨ layer = 2) ∧ holder = 0)) := by
-    clear hok hlease hlease'
-    rcases hlayer with ⟨hl1, (⟨hh3, hk0 | hk1⟩ | ⟨hk1, hh4⟩) | ⟨hk3, hh2⟩⟩ | ⟨hl1, hh0, ⟨hk4, hl3⟩ | ⟨hk5, hl0 | hl2⟩⟩ <;> omega
-  clear hlease hlayer
-  obtain ⟨hl1, hl2, hl3, hl4, hl5⟩ := hlease'
+    rcases hlayer with ⟨hl1, (⟨hh3, hk01⟩ | ⟨hk1, hh4⟩) | ⟨hk3, hh2⟩⟩ | ⟨hl1, hh0, ⟨hk4, hl3⟩ | ⟨hk5, hl0 | hl2⟩⟩
+    · have hk := fxAnd_high_zero (k := 1) (by decide) h_kind (decide_eq_true_eq.mp hk01); omega
+    · omega
+    · omega
+    · omega
+    · omega
+    · omega
   obtain ⟨hy1, hy2, hy3, hy4, hy5, hy6, hy7⟩ := hlayer'
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hq0, hca⟩, htd⟩, haa⟩, hck⟩, hcs2⟩, hcs0⟩, hcs63⟩,
-    hdsc2⟩, hdsc0⟩, hdsc63⟩, hr1⟩, hr0⟩, hr15⟩, hdh0⟩, hdh4⟩, hdf0⟩, hdf4⟩,
-    hcb⟩, hcb1⟩, hcbm⟩, hco⟩, hco1⟩, hcom⟩, hcg⟩, hcg1⟩, hcgm⟩, hct⟩, hct1⟩, hctm⟩,
-    hcs⟩, hcs1⟩, hcsm⟩, hls0⟩, hfsgt⟩, hfsm⟩, hfb1⟩, hfbl⟩, hmfb⟩ := hok
-  exact ⟨hca, htd, haa, hcb1, hcbm, hcb, hco1, hcom, hco, hcg1, hcgm, hcg, hct1, hctm, hct, hcs1, hcsm, hcs,
-    hl1, hl2, hl3, hl4, hl5,
+  exact ⟨hca, htd, haa, by omega, by omega, hcb, by omega, by omega, hco, by omega, by omega, hcg,
+    by omega, by omega, hct, by omega, by omega, hcsl,
+    hnow0, by omega, hle0, by omega, hlease',
     by omega, by omega, hr0, hr15, hy1, hy2, hy3, hy4, hy5, hy6, Or.inl hq0,
-    by omega, hfsm, hls0, by omega, by omega, hmfb, by omega, by omega,
-    hcs0, hcs63, hdsc0, hdsc63, hdh0, hdh4, hdf0, hdf4,
+    by omega, by omega, hls0, by omega, by omega, by omega, hfb0, by omega,
+    hcs0, hcs63, hdsc0, hdsc63, hdh0, by omega, hdf0, by omega,
     hck, hr1, hy7, hq0,
-    hfsgt, hfb1, hfbl, hcs2, hdsc2⟩
+    by omega, by omega, by omega, hcs2, hdsc2⟩
 
 set_option maxHeartbeats 4000000 in
 theorem U5_no_focus_steal (origin secure_mode tgt_live tgt_visible tgt_owner requester req_has_focus gesture_ok gesture_latest grant_ok : Int)
