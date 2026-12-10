@@ -68,27 +68,64 @@
     (or (and (fx= (fxand w 989855744) 939524096) (fx= (fxand w 2097152) 0) (fx= (fxand w 1024) 1024))
         (fx= (fxand w 991955968) 941624320))))
 
-;; Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-;; write-back to sp (kind 13), or nil (plain).
+;; True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+;; accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+(def xa-dwa-ldst-writes-x29-p (w pair)
+  (let ((rt (fxand w 31))
+        (rt2 (fxand (fxshr w 10) 31))
+        (rs (fxand (fxshr w 16) 31))
+        (v (not (fx= (fxand w 67108864) 0)))
+        (load (not (fx= (fxand w 4194304) 0))))
+    (cond
+      (v nil)
+      (pair (and load (or (fx= rt 29) (fx= rt2 29))))
+      ((fx= (fxand w 1056964608) 134217728)
+       (cond
+         ((fx= (fxand w 10485760) 10485760) (fx= rs 29))
+         ((fx= (fxand w 2157969408) 2097152) (fx= (fxand rs 30) 28))
+         (load (or (fx= rt 29) (and (not (fx= (fxand w 2097152) 0)) (fx= rt2 29))))
+         (t (fx= rs 29))))
+      ((not (fx= rt 29)) nil)
+      ((fx= (fxand w 1006632960) 939524096)
+       (or (not (fx= (fxand w 12582912) 0))
+           (fx= (fxand w 991955968) 941621248)
+           (fx= (fxand w 991953920) 941622272)))
+      ((fx= (fxand w 1056964608) 419430400) (not (fx= (fxand w 12582912) 0)))
+      ((fx= (fxand w 1006632960) 402653184) (not (fx= (fxshr w 30) 3)))
+      (t nil))))
+
+;; True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+;; conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+(def xa-dwa-fp-writes-gpr-p (w)
+  (let ((opc (fxand (fxshr w 16) 7)))
+    (cond
+      ((fx= (fxand w 1595997184) 505413632) (or (fx< opc 2) (fx= opc 4) (fx= opc 5) (fx= opc 6)))
+      ((fx= (fxand w 1595932672) 503316480) (fx< opc 2))
+      (t (or (fx= (fxand w 3219192832) 234892288) (fx= (fxand w 3219192832) 234896384))))))
+
+;; Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+;; write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
 (def xa-dwa-cls-ldst (w)
   (let ((rt (fxand w 31))
         (rn (fxand (fxshr w 5) 31))
         (rt2 (fxand (fxshr w 10) 31))
-        (pair (fx= (fxand w 973078528) 671088640))
-        (load (not (fx= (fxand w 4194304) 0))))
-    (cond
-      ((fx= (fxand w 4290805759) 2843769853)
-       (xa-dwc-pk 4 19 (fx* -8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
-      ((fx= (fxand w 4290805759) 2831186941)
-       (xa-dwc-pk 4 20 (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
-      ((and pair load (or (fx= rt 29) (fx= rt2 29))) (xa-dwc-pk 4 14 0))
-      ((and (not pair) (fx= rt 29)
-            (or (and load (fx= (fxand w 1006632960) 939524096))
-                (fx= (fxand w 991953920) 941622272)))
-       (xa-dwc-pk 4 14 0))
-      ((and (fx= rn 29) (xa-dwa-ldst-wb-p w pair)) (xa-dwc-pk 4 14 0))
-      ((and (fx= rn 31) (xa-dwa-ldst-wb-p w pair)) (xa-dwc-pk 4 13 0))
-      (t nil))))
+        (rs (fxand (fxshr w 16) 31)))
+    (if (and (not (fx= rn 31)) (not (fx= rn 29)) (not (fx= rt 29)) (not (fx= rt2 29)) (not (fx= (fxand rs 30) 28)))
+      nil
+      (let* ((pair (fx= (fxand w 973078528) 671088640))
+             (wb (if (or (fx= rn 29) (fx= rn 31)) (xa-dwa-ldst-wb-p w pair) nil))
+             (w-fp (or (and (fx= rn 29) wb)
+                       (and (or (fx= rt 29) (fx= rt2 29) (fx= (fxand rs 30) 28)) (xa-dwa-ldst-writes-x29-p w pair))))
+             (w-sp (and (fx= rn 31) wb)))
+        (cond
+          ((fx= (fxand w 4290805759) 2843769853)
+           (xa-dwc-pk 4 19 (fx* -8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+          ((fx= (fxand w 4290805759) 2831186941)
+           (xa-dwc-pk 4 20 (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+          ((and w-fp w-sp) (xa-dwc-pk 4 15 0))
+          (w-fp (xa-dwc-pk 4 14 0))
+          (w-sp (xa-dwc-pk 4 13 0))
+          (t nil))))))
 
 ;; Decode the AArch64 instruction at offset `i` of `s` into a packed record (0 when it runs past `end`).
 (def xa-dwa-decode (s i end)
@@ -101,7 +138,32 @@
         ((fx= (fxand op0 14) 8) (let ((b (xa-dwa-cls-imm w))) (if (null b) (xa-dwc-pk 4 0 0) b)))
         ((fx= (fxand op0 5) 4) (let ((b (xa-dwa-cls-ldst w))) (if (null b) (xa-dwc-pk 4 0 0) b)))
         ((and (fx= (fxand op0 7) 5) (fx= (fxand w 31) 29)) (xa-dwc-pk 4 14 0))
+        ((and (fx= (fxand op0 7) 7) (fx= (fxand w 31) 29) (xa-dwa-fp-writes-gpr-p w)) (xa-dwc-pk 4 14 0))
         (t (if (fx= (fxshr w 16) 0) (xa-dwc-pk 4 12 0) (xa-dwc-pk 4 0 0)))))))
+
+;; Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+;; `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+;; branch landing on the `bl` or `ldp`.
+(def xa-dwa-mark-call-brackets (evs fnlen tgts acc)
+  (if (null evs)
+    (reverse acc)
+    (let* ((e0 (car evs))
+           (r1 (cdr evs))
+           (e1 (if (pairp r1) (car r1) nil))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (e2 (if (pairp r2) (car r2) nil))
+           (p0 (car e0))
+           (pk0 (cdr e0)))
+      (if (and (pairp e1) (pairp e2)
+               (fx= (xa-dwc-pk-kind pk0) 19) (fx= (xa-dwc-pk-arg pk0) 16)
+               (fx= (car e1) (fx+ p0 4)) (fx= (xa-dwc-pk-kind (cdr e1)) 18)
+               (fx< (xa-dwc-ev-target e1 fnlen t) 0)
+               (not (xa-dwc-cs-target-in-p tgts (fx+ p0 4)))
+               (fx= (car e2) (fx+ p0 8)) (fx= (xa-dwc-pk-kind (cdr e2)) 20) (fx= (xa-dwc-pk-arg (cdr e2)) 16)
+               (not (xa-dwc-cs-target-in-p tgts (fx+ p0 8))))
+        (xa-dwa-mark-call-brackets (cdr r2) fnlen tgts
+          (cons (cons (car e2) (xa-dwc-pk 4 22 16)) (cons e1 (cons e0 acc))))
+        (xa-dwa-mark-call-brackets r1 fnlen tgts (cons e0 acc))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Callee-saved registers (AArch64: x19..x28)
@@ -128,7 +190,8 @@
         ((and (fx= k 2) (xa-dwa-cs-reg-p (cadr eff))) nil)
         (t (xa-dwa-pre-clean-p s off (fx+ i 4) end))))))
 
-;; First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+;; First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+;; (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 (def xa-dwa-find-stp (evs)
   (cond
     ((null evs) nil)
@@ -136,7 +199,12 @@
        (and (fx= (xa-dwc-pk-kind pk) 19)
             (fx> (xa-dwc-pk-arg pk) 0)
             (fx= (fxand (xa-dwc-pk-arg pk) 7) 0)))
-     (car evs))
+     (let* ((r1 (cdr evs))
+            (r2 (if (pairp r1) (cdr r1) nil)))
+       (if (and (pairp r2) (fx= (xa-dwc-pk-kind (cdr (car r2))) 22)
+                (fx= (car (car r2)) (fx+ (car (car evs)) 8)))
+         (xa-dwa-find-stp (cdr r2))
+         (car evs))))
     (t (xa-dwa-find-stp (cdr evs)))))
 
 ;; True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
