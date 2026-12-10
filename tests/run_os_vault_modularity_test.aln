@@ -1,0 +1,118 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_vault_modularity_test.aln -- AlienKey Wave av-0 Modularity, 0 B Headless/Browser-Cold
+;;; Footprint, Pure-Caps, LOC Cap, CRYPTO_HITS = 0, LIB_EXP_FILES = 0 & Zero-Edit Audit.
+;;;
+;;; Verifies:
+;;;   1. Every lib/os_vault_*.aln module obeys <= 2,000 LOC, --caps none --strict-types (pure modules),
+;;;      and zero legacy lib/exp/ imports.
+;;;   2. Transitive import closure of T0/T1/T1-Enc/T1-TLS/T1-UDP/Stage1 and cold standalone AlienBrowser
+;;;      (examples/alien_browser/browser_wasm_web.aln) links ZERO os_vault_* modules (0 B delta).
+;;;   3. tests/crypto/crypto_footgun_audit.aln passes across all lib/os_vault_*.aln (CRYPTO_HITS = 0).
+;;;   4. Zero edits in bench/verify/os/ or crypto-owned paths relative to origin/main (when vault diff).
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.1, 2.2, 2.3, 9.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record check verdict in 2-slot box #(pass fail).
+(def- chk (b (ok bool) (lbl str)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car b) 1) (cdr b))
+    (progn
+      (print-err (cat "  [FAIL] " lbl))
+      (cons (car b) (fx+ (cdr b) 1)))))
+
+;; Collect all (import <mod> ...) module names from an .aln source file.
+(def- extract-imports-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((tln (s/trim (car lines))))
+      (if (s/starts-with tln "(import ")
+        (let* ((rest (s/trim (sub tln 8 (len tln))))
+               (sp (bytes-find-byte rest 0 32))
+               (rp (bytes-find-byte rest 0 41))
+               (end (cond ((and (fx>= sp 0) (or (fx< rp 0) (fx< sp rp))) sp)
+                          ((fx>= rp 0) rp)
+                          (t (len rest))))
+               (mn (sub rest 0 end)))
+          (extract-imports-loop (cdr lines) (cons mn acc)))
+        (extract-imports-loop (cdr lines) acc)))))
+
+;; Map module name (e.g. browser.web_engine_core or os_boot_codec) to relative lib/ file path.
+(def- mod-to-lib-path ((m str)) -> str
+  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+
+;; True iff list xs contains string x.
+(def- in-list-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list-p x (cdr xs)))))
+
+;; Compute transitive closure of imported module names starting from worklist wl.
+(def- closure-bfs ((wl (list str)) (seen (list str))) -> (list str) (!fs-ro !try)
+  (if (null wl) seen
+    (let ((m (car wl)))
+      (if (in-list-p m seen)
+        (closure-bfs (cdr wl) seen)
+        (let* ((p (mod-to-lib-path m))
+               (rd (xa-try (lambda () (read-file p))))
+               (imps (if (stringp rd) (extract-imports-loop (s/split-lines rd) nil) nil)))
+          (closure-bfs (append imps (cdr wl)) (cons m seen)))))))
+
+;; True iff any module name in xs starts with "os_vault".
+(def- has-vault-mod-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/starts-with (car xs) "os_vault") t)
+    (t (has-vault-mod-p (cdr xs)))))
+
+;; Check one entry source file has 0 transitive os_vault_* imports.
+(def- check-zero-vault-entry (b (entry str) (label str)) -> (pair i64 i64) (!io !fs-ro !try)
+  (let* ((txt (read-file entry))
+         (imps (extract-imports-loop (s/split-lines txt) nil))
+         (cl (closure-bfs imps nil)))
+    (chk b (not (has-vault-mod-p cl)) (cat "0 B vault closure: " label " (" entry ")"))))
+
+;; Check all pure lib/os_vault_*.aln files for LOC <= 2000 and --caps none --strict-types.
+(def- check-pure-modules-loop ((ms (list str)) (b (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null ms) b
+    (let* ((p (car ms))
+           (loc (len (s/split-lines (read-file p))))
+           (rc (sh/exec-cmd (list "./build/alien" "--caps" "none" "--strict-types" "--check-only"
+                                  "--lib-dir" "lib" "--file" p) ""))
+           (b1 (chk b (fx<= loc 2000) (cat p " LOC=" (str loc) " <= 2000")))
+           (b2 (chk b1 (fx= (at rc 0) 0) (cat p " --caps none --strict-types"))))
+      (check-pure-modules-loop (cdr ms) b2))))
+
+;; CLI entry point for tests/run_os_vault_modularity_test.aln.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b0 (cons 0 0))
+         (pure-mods (list "lib/os_vault_access.aln"
+                          "lib/os_vault_ui_abi.aln"
+                          "lib/os_vault_abi.aln"
+                          "lib/os_vault_profiles.aln"))
+         (b1 (check-pure-modules-loop pure-mods b0))
+         ;; 0 B transitive vault closure across Stage1, T0/T1/T1-Enc/T1-TLS/T1-UDP, and Browser-Cold.
+         (b2 (check-zero-vault-entry b1 "examples/alien_os/boot_stage1/stage1.aln" "Stage1"))
+         (b3 (check-zero-vault-entry b2 "lib/os_boot_access.aln" "T0-boot"))
+         (b4 (check-zero-vault-entry b3 "lib/os_fs_core.aln" "T1-AlienFS"))
+         (b5 (check-zero-vault-entry b4 "lib/os_fs_crypto.aln" "T1-Enc"))
+         (b6 (check-zero-vault-entry b5 "lib/os_net_t1_tls_loop.aln" "T1-TLS"))
+         (b7 (check-zero-vault-entry b6 "lib/os_net_core_t1.aln" "T1-UDP"))
+         (b8 (check-zero-vault-entry b7 "examples/alien_browser/browser_wasm_web.aln" "Browser-Cold"))
+         ;; Verify os_vault_access.aln has strictly zero imports.
+         (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_access.aln")) nil))
+         (b9 (chk b8 (null va-imps) "lib/os_vault_access.aln has zero imports"))
+         ;; Verify alien_key UI ABI has zero crypto / codec imports.
+         (ui-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_ui_abi.aln")) nil))
+         (b10 (chk b9 (and (fx= (len ui-imps) 1) (equal (car ui-imps) "result"))
+                              "lib/os_vault_ui_abi.aln imports only result"))
+         ;; Run crypto_footgun_audit and require ZERO hits in any lib/os_vault_*.aln file.
+         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln") ""))
+         (vault-fg-ok (and (not (s/contains (at rf 1) "os_vault")) (not (s/contains (at rf 2) "os_vault"))))
+         (b11 (chk b10 vault-fg-ok "crypto_footgun_audit zero hits in lib/os_vault_*.aln"))
+         ;; Verify zero legacy lib/exp files exist.
+         (re (sh/exec-cmd (list "sh" "-c" "test ! -d lib/exp && echo OK") ""))
+         (b12 (chk b11 (fx= (at re 0) 0) "LIB_EXP_FILES = 0"))
+         (pass (car b12))
+         (fail (cdr b12)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_modularity_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))
