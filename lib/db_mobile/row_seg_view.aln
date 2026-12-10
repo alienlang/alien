@@ -9,9 +9,12 @@
     rowsegtabledir-row-offs-off rowsegtabledir-rows-end-off rowsegtabledir-data-start rowsegtabledir-data-end
     rowsegtabledir-table rowsegtabledir-pk-idx
     RowSegView make-rowsegview rowsegview-payload rowsegview-schema-bytes rowsegview-schema rowsegview-tables
+    rowsegview-host-mapped
     RowSegSrc make-rowsegsrc rowsegsrc-tid rowsegsrc-seg-view rowsegsrc-delta-rows rowsegsrc-tombstones
-    adrs-v2-payload-p row-seg-encode-v2 row-seg-encode-merged
-    row-seg-open-view row-seg-open-adms row-seg-find-table row-seg-table-live-bytes
+    adrs-v2-payload-p adrs-v2-payload-ext-p row-seg-encode-v2 row-seg-encode-merged
+    row-seg-open-view row-seg-open-adms row-seg-open-view-ext row-seg-open-adms-ext
+    row-seg-validate-ckpt-ext
+    row-seg-heap-bytes row-seg-logical-bytes row-seg-find-table row-seg-table-live-bytes
     row-seg-has row-seg-get row-seg-range row-seg-materialize-table
     row-seg-materialize-overlay row-seg-range-overlay row-seg-range-overlay-budgeted)
 
@@ -45,12 +48,13 @@
     (table val/MobileTable)
     (pk-idx i64))
 
-  ;; Zero-copy lazy view over an ADRS v2 row-checkpoint payload (opened in O(tables), zero row decode).
+  ;; Zero-copy lazy view over an ADRS v2 row-checkpoint payload backed by ext-bytes (opened in O(tables)).
   (struct RowSegView
-    (payload str)
+    (payload ext-bytes)
     (schema-bytes str)
     (schema cd/AdscPayload)
-    (tables (vec RowSegTableDir)))
+    (tables (vec RowSegTableDir))
+    (host-mapped bool))
 
   ;; Streaming checkpoint input for one table: optional base RowSegView + delta overlay + tombstones.
   (struct RowSegSrc
@@ -116,11 +120,28 @@
   ;; Canonical Row-Value Payload Sizing & ADRS v2 Sniff
   ;; ---------------------------------------------------------------------------
 
+  ;; True iff ext-bytes raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
+  (def adrs-v2-payload-ext-p ((raw ext-bytes)) -> bool
+    (and (fx>= (ext-bytes-len raw) (ADRS-V2-HEADER-BYTES))
+         (ext-bytes-eq-str-at raw 0 "ADRS")
+         (fx= (ext-bytes-u32-at raw 4) (ADRS-V2-VERSION))))
+
   ;; True iff raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
   (def adrs-v2-payload-p ((raw str)) -> bool
     (and (fx>= (len raw) (ADRS-V2-HEADER-BYTES))
          (string-eq-at raw 0 "ADRS")
          (fx= (bytes-u32-at raw 4) (ADRS-V2-VERSION))))
+
+  ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B descriptor + parsed metadata for
+  ;; host-mapped views, or full payload byte length for heap-backed views).
+  (def row-seg-heap-bytes ((view RowSegView)) -> i64
+    (if (rowsegview-host-mapped view)
+      (fx+ 64 (fx+ (len (rowsegview-schema-bytes view)) (fx* (vec-len (rowsegview-tables view)) 64)))
+      (ext-bytes-len (rowsegview-payload view))))
+
+  ;; Full logical ADRS v2 byte length used for checkpoint and compaction size estimates.
+  (def row-seg-logical-bytes ((view RowSegView)) -> i64
+    (ext-bytes-len (rowsegview-payload view)))
 
   ;; Encoded byte size of one DbVal matching codec/push-dbval!.
   (def- dbval-enc-size ((v dbt/DbVal)) -> i64
@@ -145,17 +166,29 @@
   ;; Low-Level P5-Checked Accessors on an Opened RowSegView
   ;; ---------------------------------------------------------------------------
 
+  ;; Decode canonical signed 61-bit two's-complement integer at off in an ext-bytes view; returns (values val ok?).
+  (def- read-i61-ext ((raw ext-bytes) (off i64)) -> (values i64 bool)
+    (let* ((lo (ext-bytes-u32-at raw off))
+           (hi (ext-bytes-u32-at raw (fx+ off 4)))
+           (top4 (fxand hi 4026531840)))
+      (cond
+        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
+        ((fx= top4 4026531840)
+         (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
+           (values (fx+ (dbt/DB-I61-MIN) low60) t)))
+        (t (values 0 nil)))))
+
   ;; Read canonical i61 PK at index idx of td with strict P5 bounds check; returns (values pk ok?).
-  (def- read-pk-at ((raw str) (td RowSegTableDir) (idx i64)) -> (values i64 bool)
+  (def- read-pk-at ((raw ext-bytes) (td RowSegTableDir) (idx i64)) -> (values i64 bool)
     (if (or (fx< idx 0) (fx>= idx (rowsegtabledir-nrows td)))
       (values 0 nil)
       (let ((off (fx+ (rowsegtabledir-pk-off td) (fx* idx 8))))
         (if (or (fx< off (rowsegtabledir-pk-off td)) (fx> (fx+ off 8) (rowsegtabledir-row-offs-off td)))
           (values 0 nil)
-          (cd/read-i61 raw off)))))
+          (read-i61-ext raw off)))))
 
   ;; Read validated byte span [o0..o1) for row idx of td with strict P5 bounds checks; returns (values o0 o1 ok?).
-  (def- read-row-span ((raw str) (td RowSegTableDir) (idx i64)) -> (values i64 i64 bool)
+  (def- read-row-span ((raw ext-bytes) (td RowSegTableDir) (idx i64)) -> (values i64 i64 bool)
     (if (or (fx< idx 0) (fx>= idx (rowsegtabledir-nrows td)))
       (values 0 0 nil)
       (let* ((base (rowsegtabledir-row-offs-off td))
@@ -163,30 +196,32 @@
              (p1 (fx+ p0 4))
              (dstart (rowsegtabledir-data-start td))
              (dend (rowsegtabledir-data-end td))
-             (rlen (len raw)))
+             (rlen (ext-bytes-len raw)))
         (if (or (fx< p0 base) (fx> (fx+ p1 4) dstart) (fx> dend rlen))
           (values 0 0 nil)
-          (let ((o0 (bytes-u32-at raw p0))
-                (o1 (bytes-u32-at raw p1)))
+          (let ((o0 (ext-bytes-u32-at raw p0))
+                (o1 (ext-bytes-u32-at raw p1)))
             (if (and (fx>= o0 dstart) (fx<= o0 o1) (fx<= o1 dend))
               (values o0 o1 t)
               (values 0 0 nil)))))))
 
   ;; Decode one row at index idx of td with full P5 bounds, canonical DbVal, and MobileTable schema validation.
-  (def- decode-row-at ((raw str) (td RowSegTableDir) (idx i64)) -> (res/Result dbt/DbRow cd/CodecErr)
+  (def- decode-row-at ((raw ext-bytes) (td RowSegTableDir) (idx i64)) -> (res/Result dbt/DbRow cd/CodecErr)
     (bind (pk pk-ok) (read-pk-at raw td idx)
       (if (not pk-ok)
         (res/Err (cd/CodecBadPayload))
         (bind (o0 o1 sp-ok) (read-row-span raw td idx)
           (if (not sp-ok)
             (res/Err (cd/CodecBadPayload))
-            (match (cd/dec-row-vals raw o0 o1)
-              ((res/Err e) (res/Err e))
-              ((res/Ok vs)
-               (match (val/validate-row-checked (rowsegtabledir-table td) (rowsegtabledir-pk-idx td)
-                                                (dbt/make-dbrow pk vs))
-                 ((res/Err _) (res/Err (cd/CodecBadPayload)))
-                 ((res/Ok crow) (res/Ok crow))))))))))
+            (let* ((rlen (fx- o1 o0))
+                   (row-s (ext-bytes-to-str raw o0 rlen)))
+              (match (cd/dec-row-vals row-s 0 rlen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vs)
+                 (match (val/validate-row-checked (rowsegtabledir-table td) (rowsegtabledir-pk-idx td)
+                                                  (dbt/make-dbrow pk vs))
+                   ((res/Err _) (res/Err (cd/CodecBadPayload)))
+                   ((res/Ok crow) (res/Ok crow)))))))))))
 
   ;; Binary search tables vector for exact tid (100% tail-recursive).
   (def- find-table-loop ((tbls (vec RowSegTableDir)) (tid i64) (lo i64) (hi i64)) -> (? RowSegTableDir)
@@ -231,37 +266,37 @@
       (t (find-mt-by-tid tid (cdr mts)))))
 
   ;; Verify every PK in [i..nrows) is a valid canonical i61 and strictly ascending (100% tail-recursive).
-  (def- scan-pks-strict-asc ((raw str) (pk-off i64) (i i64) (nrows i64) (has-prev bool) (prev-pk i64)) -> bool
+  (def- scan-pks-strict-asc ((raw ext-bytes) (pk-off i64) (i i64) (nrows i64) (has-prev bool) (prev-pk i64)) -> bool
     (if (fx>= i nrows)
       t
-      (bind (pk ok) (cd/read-i61 raw (fx+ pk-off (fx* i 8)))
+      (bind (pk ok) (read-i61-ext raw (fx+ pk-off (fx* i 8)))
         (if (or (not ok) (and has-prev (fx<= pk prev-pk)))
           nil
           (scan-pks-strict-asc raw pk-off (fx+ i 1) nrows t pk)))))
 
   ;; Verify row offset array [i..nrows] is monotonically non-decreasing, <= end-off, and ends at end-off (tail-rec).
-  (def- scan-offs-mono ((raw str) (offs-off i64) (i i64) (nrows i64) (prev-o i64) (end-off i64)) -> bool
+  (def- scan-offs-mono ((raw ext-bytes) (offs-off i64) (i i64) (nrows i64) (prev-o i64) (end-off i64)) -> bool
     (if (fx> i nrows)
       (fx= prev-o end-off)
-      (let ((oi (bytes-u32-at raw (fx+ offs-off (fx* i 4)))))
+      (let ((oi (ext-bytes-u32-at raw (fx+ offs-off (fx* i 4)))))
         (if (or (fx< oi prev-o) (fx> oi end-off))
           nil
           (scan-offs-mono raw offs-off (fx+ i 1) nrows oi end-off)))))
 
   ;; Parse and P5-validate table directory entries [i..nt) enforcing contiguous packing, strict PK order,
   ;; and monotonic row offsets (100% tail-recursive).
-  (def- parse-dir-loop ((raw str) (dir-off i64) (rows-off i64) (tot-len i64) (i i64) (nt i64)
+  (def- parse-dir-loop ((raw ext-bytes) (dir-off i64) (rows-off i64) (tot-len i64) (i i64) (nt i64)
                         (prev-tid i64) (prev-end i64) (mts (list val/MobileTable))
                         (out (!vec RowSegTableDir))) -> (res/Result (vec RowSegTableDir) cd/CodecErr)
     (if (fx>= i nt)
       (if (fx= prev-end tot-len) (res/Ok out) (res/Err (cd/CodecBadPayload)))
       (let* ((eoff (fx+ dir-off (fx* i (ADRS-V2-DIR-ENTRY-BYTES))))
-             (tid-lo (bytes-u32-at raw eoff))
-             (tid-hi (bytes-u32-at raw (fx+ eoff 4)))
-             (nrows (bytes-u32-at raw (fx+ eoff 8)))
-             (pk-off (bytes-u32-at raw (fx+ eoff 12)))
-             (offs-off (bytes-u32-at raw (fx+ eoff 16)))
-             (end-off (bytes-u32-at raw (fx+ eoff 20)))
+             (tid-lo (ext-bytes-u32-at raw eoff))
+             (tid-hi (ext-bytes-u32-at raw (fx+ eoff 4)))
+             (nrows (ext-bytes-u32-at raw (fx+ eoff 8)))
+             (pk-off (ext-bytes-u32-at raw (fx+ eoff 12)))
+             (offs-off (ext-bytes-u32-at raw (fx+ eoff 16)))
+             (end-off (ext-bytes-u32-at raw (fx+ eoff 20)))
              (pk-bytes (cd/mul-u60 nrows 8))
              (offs-bytes (cd/mul-u60 (fx+ nrows 1) 4))
              (pk-end (if (fx< pk-bytes 0) -1 (cd/add-u60 pk-off pk-bytes)))
@@ -279,8 +314,8 @@
            (match (val/validate-table mt)
              ((res/Err _) (res/Err (cd/CodecSchemaErr)))
              ((res/Ok pk-idx)
-              (let* ((o0 (bytes-u32-at raw offs-off))
-                     (oN (bytes-u32-at raw (fx+ offs-off (fx* nrows 4))))
+              (let* ((o0 (ext-bytes-u32-at raw offs-off))
+                     (oN (ext-bytes-u32-at raw (fx+ offs-off (fx* nrows 4))))
                      (min-data (cd/mul-u60 nrows 2)))
                 (if (or (fx< min-data 0) (not (fx= o0 dstart)) (not (fx= oN end-off))
                         (fx< (fx- oN o0) min-data)
@@ -291,25 +326,25 @@
                     (parse-dir-loop raw dir-off rows-off tot-len (fx+ i 1) nt tid-lo end-off mts
                                     (vec-set out i td))))))))))))
 
-  ;; Open an ADRS v2 row-segment payload with strict P5 bounds, contiguous packing, and PK/offset monotonicity checks.
-  (def row-seg-open-view ((adrs-bytes str)) -> (res/Result RowSegView cd/CodecErr)
-    (let ((n (len adrs-bytes)))
+  ;; Open an ADRS v2 row-segment payload directly from ext-bytes with strict P5 bounds and PK/offset monotonicity.
+  (def row-seg-open-view-ext ((adrs-bytes ext-bytes) (host-mapped bool)) -> (res/Result RowSegView cd/CodecErr)
+    (let ((n (ext-bytes-len adrs-bytes)))
       (cond
         ((fx< n (ADRS-V2-HEADER-BYTES)) (res/Err (cd/CodecBadPayload)))
-        ((not (string-eq-at adrs-bytes 0 "ADRS")) (res/Err (cd/CodecBadPayload)))
-        ((not (fx= (bytes-u32-at adrs-bytes 4) (ADRS-V2-VERSION))) (res/Err (cd/CodecBadPayload)))
+        ((not (ext-bytes-eq-str-at adrs-bytes 0 "ADRS")) (res/Err (cd/CodecBadPayload)))
+        ((not (fx= (ext-bytes-u32-at adrs-bytes 4) (ADRS-V2-VERSION))) (res/Err (cd/CodecBadPayload)))
         (t
-         (let* ((nt (bytes-u32-at adrs-bytes 8))
-                (dir-off (bytes-u32-at adrs-bytes 12))
-                (rows-off (bytes-u32-at adrs-bytes 16))
-                (slen (bytes-u32-at adrs-bytes 20))
+         (let* ((nt (ext-bytes-u32-at adrs-bytes 8))
+                (dir-off (ext-bytes-u32-at adrs-bytes 12))
+                (rows-off (ext-bytes-u32-at adrs-bytes 16))
+                (slen (ext-bytes-u32-at adrs-bytes 20))
                 (exp-dir (cd/add-u60 (ADRS-V2-HEADER-BYTES) slen))
                 (dir-bytes (cd/mul-u60 nt (ADRS-V2-DIR-ENTRY-BYTES)))
                 (exp-rows (if (or (fx< exp-dir 0) (fx< dir-bytes 0)) -1 (cd/add-u60 exp-dir dir-bytes))))
            (if (or (fx> nt (val/MAX-TABLES)) (fx< slen 14) (fx< exp-dir 0) (fx< exp-rows 0)
                    (not (fx= dir-off exp-dir)) (not (fx= rows-off exp-rows)) (fx> rows-off n))
              (res/Err (cd/CodecBadPayload))
-             (let ((sb (sub adrs-bytes (ADRS-V2-HEADER-BYTES) dir-off)))
+             (let ((sb (ext-bytes-to-str adrs-bytes (ADRS-V2-HEADER-BYTES) slen)))
                (match (cd/adsc-decode sb)
                  ((res/Err e) (res/Err e))
                  ((res/Ok sc)
@@ -317,19 +352,28 @@
                          (dummy (make-rowsegtabledir 0 0 0 0 0 0 0 (car mts) 0)))
                     (match (parse-dir-loop adrs-bytes dir-off rows-off n 0 nt 0 rows-off mts (vec-make nt dummy))
                       ((res/Err e) (res/Err e))
-                      ((res/Ok tbls) (res/Ok (make-rowsegview adrs-bytes sb sc tbls))))))))))))))
+                      ((res/Ok tbls) (res/Ok (make-rowsegview adrs-bytes sb sc tbls host-mapped))))))))))))))
 
-  ;; Verify an ADMS SEG-KIND-ROWS envelope (CRC32C + header) and lazily open its ADRS v2 RowSegView in O(tables).
-  (def row-seg-open-adms ((seg-bytes str)) -> (res/Result (pair sg/SegHeader RowSegView) cd/CodecErr)
-    (match (sg/adms-decode seg-bytes)
+  ;; Open an ADRS v2 row-segment payload from a heap str (wraps via ext-bytes-from-str).
+  (def row-seg-open-view ((adrs-bytes str)) -> (res/Result RowSegView cd/CodecErr)
+    (row-seg-open-view-ext (ext-bytes-from-str adrs-bytes) nil))
+
+  ;; Verify an ADMS SEG-KIND-ROWS envelope in place over ext-bytes and lazily open its ADRS v2 RowSegView.
+  (def row-seg-open-adms-ext ((seg-bytes ext-bytes) (host-mapped bool))
+      -> (res/Result (pair sg/SegHeader RowSegView) cd/CodecErr)
+    (match (sg/adms-decode-ext seg-bytes)
       ((res/Err _) (res/Err (cd/CodecBadPayload)))
       ((res/Ok seg)
-       (let ((h (sg/segment-header seg)))
+       (let ((h (sg/segmentext-header seg)))
          (if (not (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS)))
            (res/Err (cd/CodecBadPayload))
-           (match (row-seg-open-view (sg/segment-payload seg))
+           (match (row-seg-open-view-ext (sg/segmentext-payload seg) host-mapped)
              ((res/Err e) (res/Err e))
              ((res/Ok vw) (res/Ok (cons h vw)))))))))
+
+  ;; Verify an ADMS SEG-KIND-ROWS envelope (CRC32C + header) from a heap str and lazily open its RowSegView.
+  (def row-seg-open-adms ((seg-bytes str)) -> (res/Result (pair sg/SegHeader RowSegView) cd/CodecErr)
+    (row-seg-open-adms-ext (ext-bytes-from-str seg-bytes) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; O(log N) Point Lookup, O(log N + K) Range Scan, & Materialization (P5 Safe)
@@ -337,7 +381,7 @@
 
   ;; Binary search for exact pk in td with monotonicity invariant checks (100% tail-recursive).
   ;; Returns (res/Ok idx) where idx >= 0 if found, (res/Ok -1) if absent, or (res/Err CodecBadPayload) on corruption.
-  (def- bsearch-exact ((raw str) (td RowSegTableDir) (pk i64) (lo i64) (hi i64)
+  (def- bsearch-exact ((raw ext-bytes) (td RowSegTableDir) (pk i64) (lo i64) (hi i64)
                       (has-lo bool) (lo-pk i64) (has-hi bool) (hi-pk i64)) -> (res/Result i64 cd/CodecErr)
     (if (fx> lo hi)
       (res/Ok -1)
@@ -351,7 +395,7 @@
             (t (bsearch-exact raw td pk lo (fx- mid 1) has-lo lo-pk t mpk)))))))
 
   ;; Binary search for first index >= lo-pk in td with monotonicity checks (100% tail-recursive).
-  (def- bsearch-lower ((raw str) (td RowSegTableDir) (target i64) (lo i64) (hi i64)
+  (def- bsearch-lower ((raw ext-bytes) (td RowSegTableDir) (target i64) (lo i64) (hi i64)
                       (has-lo bool) (lo-pk i64) (has-hi bool) (hi-pk i64)) -> (res/Result i64 cd/CodecErr)
     (if (fx>= lo hi)
       (res/Ok lo)
@@ -388,7 +432,7 @@
                  ((res/Ok r) (res/Ok r))))))))))
 
   ;; Scan rows from idx forward while pk <= hi-pk and cnt < limit, checking strict PK monotonicity (tail-rec).
-  (def- range-scan-loop ((raw str) (td RowSegTableDir) (idx i64) (hi-pk i64) (limit i64) (cnt i64)
+  (def- range-scan-loop ((raw ext-bytes) (td RowSegTableDir) (idx i64) (hi-pk i64) (limit i64) (cnt i64)
                          (has-prev bool) (prev-pk i64) (acc (list dbt/DbRow)))
       -> (res/Result (list dbt/DbRow) cd/CodecErr)
     (if (or (fx>= idx (rowsegtabledir-nrows td)) (fx>= cnt limit))
@@ -416,7 +460,7 @@
               ((res/Ok start) (range-scan-loop raw td start hi-pk limit 0 nil 0 nil))))))))
 
   ;; Materialize all rows [idx..nrows) of td into acc map with strict PK monotonicity checks (tail-rec).
-  (def- materialize-loop ((raw str) (td RowSegTableDir) (idx i64) (has-prev bool) (prev-pk i64)
+  (def- materialize-loop ((raw ext-bytes) (td RowSegTableDir) (idx i64) (has-prev bool) (prev-pk i64)
                          (acc (!map i64 dbt/DbRow))) -> (res/Result (map i64 dbt/DbRow) cd/CodecErr)
     (if (fx>= idx (rowsegtabledir-nrows td))
       (res/Ok acc)
@@ -476,7 +520,7 @@
   ;; Two-pointer sorted merge of RowSegView[idx..nrows) and sorted delta keys dks in [lo-pk, hi-pk],
   ;; skipping tombstones (charging up to max-skips; returns `(nil . -1)` on skip-budget exceeded),
   ;; overriding matching PKs with delta, and stopping at limit (100% tail-recursive).
-  (def- merge-range-loop ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
+  (def- merge-range-loop ((raw ext-bytes) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
                           (tombs (map i64 bool)) (hi-pk i64) (limit i64) (cnt i64) (max-skips i64) (skips i64)
                           (has-prev bool) (prev-pk i64) (acc (list dbt/DbRow)))
       -> (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr)
@@ -677,7 +721,7 @@
 
   ;; Count live merged rows and total row-data bytes for streaming merge of td + sorted dks + tombs,
   ;; enforcing strict segment PK monotonicity and delta row validity (tail-rec).
-  (def- count-merged-table ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
+  (def- count-merged-table ((raw ext-bytes) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
                             (tombs (map i64 bool)) (has-prev bool) (prev-pk i64) (nr-acc i64) (db-acc i64))
       -> (res/Result (pair i64 i64) cd/CodecErr)
     (cond
@@ -716,7 +760,7 @@
 
   ;; Stream-merge td + sorted dks + tombs into EncTableBlk, schema-validating every segment row before copying
   ;; and enforcing strict segment PK monotonicity (100% tail-recursive).
-  (def- enc-merged-loop ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
+  (def- enc-merged-loop ((raw ext-bytes) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
                          (tombs (map i64 bool)) (has-prev bool) (prev-pk i64) (out-i i64) (rel-off i64)
                          (pk-sb !strbuf) (offs (!vec i64)) (dat-sb !strbuf))
       -> (res/Result (pair str (pair (vec i64) str)) cd/CodecErr)
@@ -756,7 +800,7 @@
                    (res/Err (cd/CodecBadPayload))
                    (let* ((sz (fx- o1 o0))
                           ((pk1 !strbuf) (cd/push-i61! pk-sb spk))
-                          ((dat1 !strbuf) (strbuf-push-str! dat-sb (sub raw o0 o1))))
+                          ((dat1 !strbuf) (strbuf-push-str! dat-sb (ext-bytes-to-str raw o0 sz))))
                      (enc-merged-loop raw td (fx+ idx 1) dks delta tombs t spk (fx+ out-i 1) (fx+ rel-off sz)
                                       pk1 (vec-set offs out-i rel-off) dat1))))))))))))
 
@@ -811,6 +855,31 @@
           (match (enc-one-src s)
             ((res/Err e) (res/Err e))
             ((res/Ok blk) (enc-all-srcs (cdr srcs) tid mts (cons blk acc))))))))
+
+  ;; Validate a candidate checkpoint replacement ADMS+ADRS v2 ext-bytes view against expected length, CRC32C,
+  ;; cut LSN, checkpoint ID, schema fingerprint, and schema version before manifest publication.
+  (def row-seg-validate-ckpt-ext ((seg-bytes ext-bytes) (host-mapped bool) (exp-len i64) (exp-crc i64)
+                                  (exp-cut i64) (exp-cid i64) (exp-fp str) (exp-ver i64))
+      -> (res/Result RowSegView cd/CodecErr)
+    (let ((n (ext-bytes-len seg-bytes)))
+      (cond
+        ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n exp-len))) (res/Err (cd/CodecBadPayload)))
+        ((not (fx= (ext-bytes-crc32c 0 seg-bytes 0 (fx- n (sg/ADMS-TRAILER-BYTES))) exp-crc))
+         (res/Err (cd/CodecBadPayload)))
+        (t
+         (match (row-seg-open-adms-ext seg-bytes host-mapped)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((hdr (car pr)) (vw (cdr pr)) (sc (rowsegview-schema vw)))
+              (if (and (fx= (sg/segheader-kind hdr) (sg/SEG-KIND-ROWS))
+                       (fx= (sg/segheader-cut-lsn hdr) exp-cut)
+                       (fx= (sg/segheader-checkpoint-id hdr) exp-cid)
+                       (equal (sg/segheader-schema-fp hdr) exp-fp)
+                       (fx= (sg/segheader-schema-version hdr) exp-ver)
+                       (equal (cd/adscpayload-schema-fp sc) exp-fp)
+                       (fx= (cd/adscpayload-schema-version sc) exp-ver))
+                (res/Ok vw)
+                (res/Err (cd/CodecSchemaErr))))))))))
 
   ;; Encode canonical ADRS v2 directly from RowSegSrc list (merging optional RowSegView + delta + tombstones
   ;; with schema validation and u32 offset bounds enforcement).
