@@ -45,8 +45,9 @@
     "  return out;\n"
     "}\n"
     "const reqStats = encAdmq(7, Buffer.from([0]));\n"
+    "const reqSyncGrp = encAdmq(50, Buffer.from([0]));\n"
     "const reqPf = encAdmq(66, Buffer.from([0]));\n"
-    "for (const [prof, wantLvl] of [['core', 1], ['search', 2], ['full', 3]]) {\n"
+    "for (const [prof, wantLvl] of [['local', 0], ['core', 1], ['search', 2], ['full', 3]]) {\n"
     "  const bytes = fs.readFileSync(`${dir}/profile_${prof}.wasm`);\n"
     "  const mod = new WebAssembly.Module(bytes);\n"
     "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${prof}: non-zero imports`);\n"
@@ -72,6 +73,13 @@
     "  if (e.adm_read_response(h, respPtr, 1024n) !== rlen) throw new Error(`${prof}: full read`);\n"
     "  const resp = Buffer.from(new Uint8Array(e.memory.buffer, respPtr, Number(rlen)));\n"
     "  if (resp.toString('ascii', 0, 4) !== 'ADMR' || resp.readUInt32LE(12) !== 0) throw new Error(`${prof}: bad ADMR`);\n"
+    "  if (prof === 'local') {\n"
+    "    new Uint8Array(e.memory.buffer, reqPtr, reqSyncGrp.length).set(reqSyncGrp);\n"
+    "    const slen = e.adm_exec(h, reqPtr, BigInt(reqSyncGrp.length));\n"
+    "    if (slen < 21n || e.adm_read_response(h, respPtr, 1024n) !== slen) throw new Error('local: sync read');\n"
+    "    const sresp = Buffer.from(new Uint8Array(e.memory.buffer, respPtr, Number(slen)));\n"
+    "    if (sresp.readUInt32LE(12) !== 904) throw new Error(`local: expected 904, got ${sresp.readUInt32LE(12)}`);\n"
+    "  }\n"
     "  // Poison via OP-PERSIST-FAILED: delivers final ADMR once, then handle latches Poisoned (-7).\n"
     "  new Uint8Array(e.memory.buffer, reqPtr, reqPf.length).set(reqPf);\n"
     "  const plen = e.adm_exec(h, reqPtr, BigInt(reqPf.length));\n"
@@ -83,7 +91,7 @@
     "  if (e.adm_close(h) !== -1n) throw new Error(`${prof}: double close`);\n"
     "  e.alien_wasm_free(reqPtr); e.alien_wasm_free(respPtr);\n"
     "}\n"
-    "console.log('[PASS] wasm32 live ABI shells (core/search/full)');\n"))
+    "console.log('[PASS] wasm32 live ABI shells (local/core/search/full)');\n"))
 
 ;; Build the strict C11 host stub testing profile_core_native.aln adm_serve_loop live.
 (def- c-native-driver-src () -> str
@@ -175,6 +183,10 @@
       (progn (print "[SKIP] abi_shell_test wasm32: node unavailable or DB_MOBILE_NO_WASM=1") 0)
       (let* ((alien-bin (sh/path-join root "build/alien"))
              (lib-dir (sh/path-join root "lib"))
+             (r0 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                                    "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_local.aln")
+                                    "--out-obj" (sh/path-join wd "profile_local.wasm")) ""))
              (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
                                     "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core.aln")
@@ -187,8 +199,9 @@
                                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
                                     "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_full.aln")
                                     "--out-obj" (sh/path-join wd "profile_full.wasm")) "")))
-        (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
-          (progn (print-err (cat "[FAIL] wasm32 profile compile: " (cat (at r1 2) (cat (at r2 2) (at r3 2))))) 1)
+        (if (or (not (fx= (at r0 0) 0)) (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+          (progn (print-err (cat "[FAIL] wasm32 profile compile: "
+                                 (cat (at r0 2) (cat (at r1 2) (cat (at r2 2) (at r3 2)))))) 1)
           (let* ((js (sh/path-join wd "driver.mjs"))
                  (_ (sh/write-atomic js (node-wasm-driver-src) nil))
                  (rr (sh/exec-cmd (list node js wd) "")))
