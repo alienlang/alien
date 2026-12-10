@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 37 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3229,14 +3229,25 @@ def xal_macho_ensure_obj(topo_idxs: list[int], fvec: list[Any], ordered_hashes: 
                                 xa_try((lambda : sys_unlink(tmp_sha)))
                                 return (None, None, None, ("Cannot publish cached Mach-O object: " + obj_path))
 
-# Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+# Human-readable label for a link-plan sidecar path based on its target suffix.
+# local
+def xal_plan_label(plan_p: str) -> str:
+    if (string_find(plan_p, ".win64-link.json", 0) >= 0):
+        return "Win64 link plan"
+    elif (string_find(plan_p, ".ios-link.json", 0) >= 0):
+        return "iOS link plan"
+    else:
+        return "Darwin link plan"
+
+# Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 # local
 # !caps: (!fs-ro !exec !try)
 def xal_macho_plan_safe_err(plan_p: str, cache_dir: str, key_path: Any, staging_dir: Any, compiler_label: str, manifest_path: str, user_paths: XalStrList) -> Any:
+    lbl = xal_plan_label(plan_p)
     if al_truthy(xal_lstat_symlink_p(plan_p)):
-        return ("Refusing symlinked Darwin link plan output: " + plan_p)
+        return ("Refusing symlinked " + lbl + " output: " + plan_p)
     elif al_truthy((lambda st: (nth(3, st) if pairp(st) else None))(xal_lstat_or_err(plan_p))):
-        return ("Darwin link plan output is a directory: " + plan_p)
+        return (lbl + " output is a directory: " + plan_p)
     else:
         calias, cerr = xal_output_cache_alias(plan_p, cache_dir, key_path, None, staging_dir)
         if al_truthy(cerr):
@@ -3248,15 +3259,16 @@ def xal_macho_plan_safe_err(plan_p: str, cache_dir: str, key_path: Any, staging_
             if al_truthy(ierr):
                 return ierr
             elif al_truthy(ialias):
-                return ("Darwin link plan output aliases a build input: " + ialias)
+                return (lbl + " output aliases a build input: " + ialias)
             else:
                 return None
 
-# Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+# Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 # from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 # local
 # !caps: (!io !fs !exec !try)
 def xal_macho_publish_pair(out_path: str, ar_bytes: str, plan_p: str, plan_json: str, stage_info: Any) -> Any:
+    lbl = xal_plan_label(plan_p)
     have_stage = (al_eq(al_at(stage_info, 0), sym("stage")) if al_truthy(stage_info) else None)
     priv = (al_eq(al_at(stage_info, 0), sym("priv")) if al_truthy(stage_info) else None)
     st_res = (cons(al_at(stage_info, 1), None) if al_truthy(have_stage) else (cons(al_at(stage_info, 1), None) if al_truthy(priv) else (lambda d, e: cons(d, e))(*(xal_output_staging(out_path)))))
@@ -3285,7 +3297,7 @@ def xal_macho_publish_pair(out_path: str, ar_bytes: str, plan_p: str, plan_json:
             if (al_eq(al_at(w_ar, 0), sym("ok")) and al_truthy(al_at(w_ar, 1)))
             else [sym("err"), None]
         )
-        err = (("Cannot write Mach-O archive: " + out_path) if (not (al_eq(al_at(w_ar, 0), sym("ok")) and al_truthy(al_at(w_ar, 1)))) else (("Cannot write Darwin link plan: " + plan_p) if (not (al_eq(al_at(w_pl, 0), sym("ok")) and al_truthy(al_at(w_pl, 1)))) else (("Cannot publish Mach-O archive: " + out_path) if (not al_truthy(sys_rename(ar_tmp, ar_dst))) else (("Cannot publish Darwin link plan: " + plan_p) if (not al_truthy(sys_rename(pl_tmp, pl_dst))) else None))))
+        err = (("Cannot write archive: " + out_path) if (not (al_eq(al_at(w_ar, 0), sym("ok")) and al_truthy(al_at(w_ar, 1)))) else (("Cannot write " + lbl + ": " + plan_p) if (not (al_eq(al_at(w_pl, 0), sym("ok")) and al_truthy(al_at(w_pl, 1)))) else (("Cannot publish archive: " + out_path) if (not al_truthy(sys_rename(ar_tmp, ar_dst))) else (("Cannot publish " + lbl + ": " + plan_p) if (not al_truthy(sys_rename(pl_tmp, pl_dst))) else None))))
         if al_truthy(err):
             xa_try((lambda : sys_unlink(ar_tmp)))
             xa_try((lambda : sys_unlink(pl_tmp)))

@@ -3893,6 +3893,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p5-diag-macro-link",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p5t4",
+				xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"o2-licm-loopsroa-soundness",
 			"",
 			[]any{

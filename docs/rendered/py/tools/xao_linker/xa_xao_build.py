@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 62 effectful]
-# effects: sys-exec=9, spawn=2
+# [Alien pure view (python) | 186 fns, 0 structs | 64 effectful]
+# effects: sys-exec=11, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1915,8 +1915,8 @@ def xal_output_input_alias(output, inputs):
         else:
             return xal_output_input_alias_loop(output, inputs, 16)
 
-# Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
-# aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
+# Normalize target triples (x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios,
+# aarch64-apple-ios-sim, x86_64-pc-windows-msvc) or return nil on invalid targets.
 def xal_norm_target(tgt: str):
     if (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "x86-64-linux")):
         return "x86_64-linux"
@@ -1930,6 +1930,20 @@ def xal_norm_target(tgt: str):
         al_equal(tgt, "macos-arm64") or
         al_equal(tgt, "arm64-apple-darwin")):
         return "aarch64-apple-darwin"
+    elif (al_equal(tgt, "aarch64-apple-ios") or
+        al_equal(tgt, "arm64-ios") or
+        al_equal(tgt, "arm64-apple-ios")):
+        return "aarch64-apple-ios"
+    elif (al_equal(tgt, "aarch64-apple-ios-sim") or
+        al_equal(tgt, "arm64-ios-sim") or
+        al_equal(tgt, "arm64-apple-ios-sim")):
+        return "aarch64-apple-ios-sim"
+    elif (al_equal(tgt, "x86_64-pc-windows-msvc") or
+        al_equal(tgt, "x86-64-pc-windows-msvc") or
+        al_equal(tgt, "x86-64-windows") or
+        al_equal(tgt, "x86_64-windows") or
+        al_equal(tgt, "win64")):
+        return "x86_64-pc-windows-msvc"
     else:
         return None
 
@@ -2137,7 +2151,7 @@ def xal_build_manifest_target_tc(manifest_path, out_elf, compiler_bin, cache_dir
         else xal_cache_dir_access_err(cache_dir)
     )
     if (ntgt is None):
-        return (None, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + target))
+        return (None, ("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " + target))
     elif al_truthy(cacc):
         return (None, cacc)
     else:
@@ -2543,13 +2557,17 @@ def xal_build_manifest_private(manifest_path: str, out_elf: str, compiler: list[
     target = xal_norm_target(("x86_64-linux" if ((raw_target is None) or al_equal(raw_target, "")) else raw_target))
     is_a64 = al_equal(target, "aarch64-linux")
     if (target is None):
-        return xal_fail_staged(stage_info, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + raw_target))
+        return xal_fail_staged(stage_info, ("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " + raw_target))
     elif ((workers < 0) or (workers > 64)):
         return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     elif ((bss_size < 0) or (bss_size > 268435456)):
         return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
     elif al_equal(target, "aarch64-apple-darwin"):
         return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
+    elif (al_equal(target, "aarch64-apple-ios") or
+        al_equal(target, "aarch64-apple-ios-sim") or
+        al_equal(target, "x86_64-pc-windows-msvc")):
+        return xal_build_ext_target_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     else:
         return xal_let_chain(
             xal_fail_staged(stage_info),
@@ -3256,4 +3274,383 @@ def xal_sig_override_sigs(names: XalStrlist, smap: XalVecmap, ovr: XalStrset, so
             return xal_sig_override_sigs(tail(names), smap, ovr, sovr, map_put(gmap, nm, al_at(smap.get(nm), 1)), (map_del(umap, nm) if (nm in umap) else umap), xal_t18c_del_bor((map_del(cmap, nm) if (nm in cmap) else cmap), nm))
         else:
             return xal_sig_override_sigs(tail(names), smap, ovr, sovr, gmap, umap, cmap)
+
+# Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+# local
+def xal_coff_u16le(bs: str, off: int) -> int:
+    return (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
+
+# Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+# local
+def xal_coff_u32le(bs: str, off: int) -> int:
+    return ((al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8))) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | al_wrap((al_at(bs, al_wrap((off + 3))) << 24))))
+
+# Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
+# local
+def xal_coff_u32be(v: int) -> str:
+    return xal_bytes_of([((v >> 24) & 255), ((v >> 16) & 255), ((v >> 8) & 255), (v & 255)])
+
+# Validate a Win64 x86-64 COFF `.obj` header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664` and in-bounds symbol table).
+# local
+def xal_coff_x64_valid_p(bs: str) -> bool:
+    n = al_len(bs)
+    if (n < 20):
+        return None
+    else:
+        mach = xal_coff_u16le(bs, 0)
+        sym_off = xal_coff_u32le(bs, 8)
+        nsyms = xal_coff_u32le(bs, 12)
+        return (
+            al_bool(al_num_eq(mach, 34404)) and
+            (
+                al_bool(al_num_eq(sym_off, 0)) or
+                (al_bool((sym_off >= 20)) and al_bool((al_wrap((sym_off + al_wrap((nsyms * 18)))) <= n)))
+            )
+        )
+
+# Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+# local
+def xal_coff_nul_end(bs: str, i: int, lim: int) -> int:
+    if ((i >= lim) or al_num_eq(al_at(bs, i), 0)):
+        return i
+    else:
+        return xal_coff_nul_end(bs, al_wrap((i + 1)), lim)
+
+# Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
+# local
+def xal_coff_sym_name(bs: str, pos: int, strtab_off: int, n: int) -> str:
+    if al_num_eq(xal_coff_u32le(bs, pos), 0):
+        soff = al_wrap((strtab_off + xal_coff_u32le(bs, al_wrap((pos + 4)))))
+        if ((soff < strtab_off) or (soff >= n)):
+            return ""
+        else:
+            return al_sub(bs, soff, xal_coff_nul_end(bs, soff, n))
+    else:
+        return al_sub(bs, pos, xal_coff_nul_end(bs, pos, al_wrap((pos + 8))))
+
+# Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
+# local
+def xal_coff_ext_syms_loop(bs: str, sym_off: int, nsyms: int, strtab_off: int, n: int, idx: int, acc: XalStrlist) -> XalStrlist:
+    if (idx >= nsyms):
+        return reverse(acc)
+    else:
+        pos = al_wrap((sym_off + al_wrap((idx * 18))))
+        sec = xal_coff_u16le(bs, al_wrap((pos + 12)))
+        sclass = al_at(bs, al_wrap((pos + 16)))
+        naux = al_at(bs, al_wrap((pos + 17)))
+        next_idx = al_wrap((idx + al_wrap((1 + naux))))
+        if ((sec > 0) and (sec < 32768) and al_num_eq(sclass, 2)):
+            nm = xal_coff_sym_name(bs, pos, strtab_off, n)
+            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, (cons(nm, acc) if (al_len(nm) > 0) else acc))
+        else:
+            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, acc)
+
+# Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
+# local
+def xal_coff_sp_pad(s: str, w: int, acc: XalStrlist) -> str:
+    n = al_len(s)
+    if (n >= w):
+        return al_sub(s, 0, w)
+    elif al_num_eq(al_wrap((n + xal_list_len(acc))), w):
+        return (s + bytes_concat(acc))
+    else:
+        return xal_coff_sp_pad(s, w, cons(" ", acc))
+
+# Format a 60-byte standard `ar` member header for COFF `.lib` archives.
+# local
+def xal_coff_ar_hdr(name: str, sz: int, mode: str) -> str:
+    return (xal_coff_sp_pad(name, 16, None) + "0           " + "0     " + "0     " + xal_coff_sp_pad(mode, 8, None) + xal_coff_sp_pad(str(sz), 10, None) + "`\n")
+
+# Repeat `u32be(off)` `cnt` times for the COFF `.lib` first-linker member offset table.
+# local
+def xal_coff_rep_off(off_b: str, cnt: int, acc: XalStrlist) -> str:
+    if (cnt <= 0):
+        return bytes_concat(acc)
+    else:
+        return xal_coff_rep_off(off_b, al_wrap((cnt - 1)), cons(off_b, acc))
+
+# Concatenate `syms` as NUL-terminated strings for the COFF `.lib` first-linker member string table.
+# local
+def xal_coff_nul_join(syms: XalStrlist, acc: XalStrlist) -> str:
+    if (syms is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xal_coff_nul_join(tail(syms), cons(bytes_byte(0), cons(head(syms), acc)))
+
+# Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
+# local
+def xal_coff_lib_pack(member_name: str, obj_bytes: str) -> str:
+    n = al_len(obj_bytes)
+    sym_off = xal_coff_u32le(obj_bytes, 8)
+    nsyms = xal_coff_u32le(obj_bytes, 12)
+    strtab_off = al_wrap((sym_off + al_wrap((nsyms * 18))))
+    syms = (
+        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, 0, None)
+        if ((sym_off > 0) and (nsyms > 0))
+        else None
+    )
+    cnt = xal_list_len(syms)
+    str_tbl = xal_coff_nul_join(syms, None)
+    toc_len = al_wrap((4 + al_wrap((al_wrap((cnt * 4)) + al_len(str_tbl)))))
+    toc_pad = ("\n" if al_num_eq((toc_len & 1), 1) else "")
+    mem_off = al_wrap((68 + al_wrap((toc_len + al_len(toc_pad)))))
+    toc_body = (xal_coff_u32be(cnt) + xal_coff_rep_off(xal_coff_u32be(mem_off), cnt, None) + str_tbl)
+    obj_pad = ("\n" if al_num_eq((n & 1), 1) else "")
+    return bytes_concat(
+        [
+            "!<arch>\n",
+            xal_coff_ar_hdr("/", toc_len, "0"),
+            toc_body,
+            toc_pad,
+            xal_coff_ar_hdr((member_name + "/"), n, "100644"),
+            obj_bytes,
+            obj_pad
+        ]
+    )
+
+# Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
+# local
+def xal_ext_obj_argv(comp_bin: str, target: str, tc_mode: str, in_flag: str, in_val: str, out_obj: str) -> XalStrlist:
+    is_ios = (al_equal(target, "aarch64-apple-ios") or al_equal(target, "aarch64-apple-ios-sim"))
+    b0 = append(
+        [comp_bin, "--call", "xa-compile-air-obj-cli", "--", "--target", target],
+        (["--lib", "--out-obj", out_obj] if al_truthy(is_ios) else ["--out-obj", out_obj])
+    )
+    b1 = (append(b0, ["-O2"]) if al_truthy(xal_o2_mode_p(tc_mode)) else append(b0, ["-O1"]))
+    b2 = (append(b1, ["--strict-types"]) if (string_find(tc_mode, "strict", 0) >= 0) else (append(b1, ["--no-typecheck"]) if (string_find(tc_mode, "notc", 0) >= 0) else b1))
+    b3 = (append(b2, ["--verify-ir"]) if (string_find(tc_mode, "verify-ir", 0) >= 0) else b2)
+    b4 = (
+        append(b3, ["--fp-contract=fast"])
+        if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0)
+        else b3
+    )
+    lse = (xal_a64_lse_dd_flag(tc_mode) if al_truthy(is_ios) else None)
+    b5 = (append(b4, [lse]) if al_truthy(lse) else b4)
+    return append(b5, [in_flag, in_val])
+
+# Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
+# TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_ext_ensure_obj(target: str, topo_idxs: list[int], fvec: list[Any], ord_hashes: XalStrlist, src_map: Any, compiler: list[Any], tc_mode: str, cache_dir: str):
+    is_win = al_equal(target, "x86_64-pc-windows-msvc")
+    comp_key = al_at(compiler, 1)
+    okey = xal_hash16_multi(cons("ext-obj-v1", cons(comp_key, cons(target, cons(tc_mode, ord_hashes)))))
+    pfx = ("coff_" if al_truthy(is_win) else "ios_")
+    ext = (".obj" if al_truthy(is_win) else ".o")
+    dom = ("COFF-OBJ-V1\n" if al_truthy(is_win) else "IOS-OBJ-V1\n")
+    obj_path = xal_path_join(cache_dir, (pfx + okey + ext))
+    sha_path = xal_path_join(cache_dir, (pfx + okey + ".sha256"))
+    c_obj = xal_read_input(obj_path)
+    c_sha = xal_read_input(sha_path)
+    valid_c = (
+        (xal_coff_x64_valid_p(c_obj) if al_truthy(is_win) else xal_macho_arm64_valid_p(c_obj))
+        if stringp(c_obj)
+        else None
+    )
+    hit_p = (
+        (stringp(c_sha) and al_equal(xal_sha256_hex((dom + okey + "\n" + c_obj)), c_sha))
+        if al_truthy(valid_c)
+        else None
+    )
+    if al_truthy(hit_p):
+        return (obj_path, c_obj, True, None)
+    else:
+        snap0 = al_at(compiler, 0)
+        comp_bytes = al_vec_get_or(compiler, 7, None)
+        comp_bin = (snap0 if (stringp(snap0) and (al_len(snap0) > 0)) else (xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes) if stringp(comp_bytes) else None))
+        if (comp_bin is None):
+            return (None, None, None, ("Cannot materialize private compiler snapshot for " + target + " build"))
+        else:
+            tmp_tag = str(sys_time_ns())
+            stage_dir = (obj_path + ".src." + tmp_tag)
+            if (not al_truthy(sys_mkdir(stage_dir))):
+                return (None, None, None, ("Cannot create private source staging directory: " + stage_dir))
+            else:
+                staged_paths, serr = xal_macho_stage_srcs(topo_idxs, fvec, src_map, stage_dir, 0, None)
+                if al_truthy(serr):
+                    xal_macho_unlink_list(staged_paths)
+                    xal_rm_empty_stage(stage_dir)
+                    return (None, None, None, serr)
+                else:
+                    tmp_obj = (obj_path + ".tmp." + tmp_tag)
+                    single_p = (pairp(staged_paths) and al_bool((tail(staged_paths) is None)))
+                    tmp_man = (None if al_truthy(single_p) else (obj_path + ".man." + tmp_tag))
+                    _wm = (
+                        bytes_write_file(bytes_concat(xal_macho_man_lines(staged_paths, None)), tmp_man, 384)
+                        if al_truthy(tmp_man)
+                        else None
+                    )
+                    argv = xal_ext_obj_argv(comp_bin, target, tc_mode, ("--aln-manifest" if al_truthy(tmp_man) else "--file"), (tmp_man if al_truthy(tmp_man) else head(staged_paths)), tmp_obj)
+                    ex = sys_exec(argv, "")
+                    if al_truthy(tmp_man):
+                        sys_unlink(tmp_man)
+                    xal_macho_unlink_list(staged_paths)
+                    xal_rm_empty_stage(stage_dir)
+                    if (not al_num_eq(head(ex), 0)):
+                        sys_unlink(tmp_obj)
+                        return (None, None, None, (target + " object compile failed: " + nth(2, ex) + head(tail(ex))))
+                    else:
+                        bs = xal_read_input(tmp_obj)
+                        if (not (stringp(bs) and
+                            al_truthy((xal_coff_x64_valid_p(bs) if al_truthy(is_win) else xal_macho_arm64_valid_p(bs))))):
+                            sys_unlink(tmp_obj)
+                            return (None, None, None, ("Invalid object emitted for " + target))
+                        else:
+                            dig = xal_sha256_hex((dom + okey + "\n" + bs))
+                            tmp_sha = (sha_path + ".tmp." + tmp_tag)
+                            ch_ok = al_bool(al_num_eq(head(sys_exec(["/bin/chmod", "0600", tmp_obj], "")), 0))
+                            pub_ok = (
+                                (
+                                    (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_obj, obj_path)) else None)
+                                    if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                    else None
+                                )
+                                if al_truthy(ch_ok)
+                                else None
+                            )
+                            if al_truthy(pub_ok):
+                                return (obj_path, bs, None, None)
+                            else:
+                                xa_try((lambda : sys_unlink(tmp_obj)))
+                                xa_try((lambda : sys_unlink(tmp_sha)))
+                                return (None, None, None, ("Cannot publish cached object: " + obj_path))
+
+# Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
+# local
+def xal_ext_link_plan_json(target: str, out_path: str, obj_path: str, parse_hits: int, parse_misses: int, obj_hit: bool) -> str:
+    cmd = (["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios") else (["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios-sim") else [
+        "lld-link",
+        "/nologo",
+        "/subsystem:console",
+        out_path,
+        "kernel32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "libcmt.lib"
+    ]))
+    return bytes_concat(
+        [
+            "{\n",
+            "  \"target\": ",
+            xal_json_str(target),
+            ",\n",
+            "  \"archive\": ",
+            xal_json_str(out_path),
+            ",\n",
+            "  \"object\": ",
+            xal_json_str(obj_path),
+            ",\n",
+            "  \"link_cmd\": ",
+            xal_macho_json_arr(cmd, None),
+            ",\n",
+            "  \"mod_parse_hits\": ",
+            str(parse_hits),
+            ",\n",
+            "  \"mod_parse_misses\": ",
+            str(parse_misses),
+            ",\n",
+            "  \"obj_hit\": ",
+            ("true" if al_truthy(obj_hit) else "false"),
+            "\n",
+            "}\n"
+        ]
+    )
+
+# Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+# Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
+# !caps: (!io !fs !exec !actors !try)
+def xal_build_ext_target_manifest(target: str, manifest_path: str, out_path: str, compiler: list[Any], cache_dir: str, wb_pair: XalIntpair, t_tot0: int):
+    nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
+    comp_key = al_at(compiler, 1)
+    compiler_label = al_at(compiler, 2)
+    key_path = al_vec_get_or(compiler, 5, None)
+    staging_dir = al_vec_get_or(compiler, 6, None)
+    stage_info = al_vec_get_or(compiler, 8, None)
+    pre_upaths = al_vec_get_or(compiler, 9, None)
+    tc_mode = al_vec_get_or(compiler, 10, "")
+    acr_m = xal_acr_mode_of(tc_mode)
+    is_win = al_equal(target, "x86_64-pc-windows-msvc")
+    t_scan0 = sys_time_ns()
+    if (not al_equal(acr_m, "")):
+        return xal_fail_staged(stage_info, ("--acr / --acr-coop is not supported on --target " + target + " in alien-link"))
+    else:
+        user_paths, merr = ((pre_upaths, None) if al_truthy(pre_upaths) else xal_read_manifest(manifest_path))
+        if al_truthy(merr):
+            return xal_fail_staged(stage_info, merr)
+        else:
+            plan_p = (out_path + (".win64-link.json" if al_truthy(is_win) else ".ios-link.json"))
+            plan_err = xal_macho_plan_safe_err(
+                plan_p,
+                cache_dir,
+                key_path,
+                staging_dir,
+                compiler_label,
+                manifest_path,
+                user_paths
+            )
+            if al_truthy(plan_err):
+                return xal_fail_staged(stage_info, plan_err)
+            else:
+                fstats, src_map, ferr = xal_hash_all_sources_with_srcs(user_paths, nw)
+                if al_truthy(ferr):
+                    return xal_fail_staged(stage_info, ferr)
+                else:
+                    fvec = vec(*fstats)
+                    n_user = al_len(fvec)
+                    metas, mod_owner, parse_hits, parse_misses = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, {}, 0, 0)
+                    scan_ns = al_wrap((sys_time_ns() - t_scan0))
+                    t_comp0 = sys_time_ns()
+                    topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, {}, None)
+                    ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None)
+                    obj_path, obj_bytes, obj_hit, oerr = xal_ext_ensure_obj(target, topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir)
+                    if al_truthy(oerr):
+                        return xal_fail_staged(stage_info, oerr)
+                    else:
+                        comp_ns = al_wrap((sys_time_ns() - t_comp0))
+                        t_lnk0 = sys_time_ns()
+                        ar_bytes = (
+                            xal_coff_lib_pack("app.obj", obj_bytes)
+                            if al_truthy(is_win)
+                            else xal_bsd_ar_pack("app.o", obj_bytes)
+                        )
+                        plan_json = xal_ext_link_plan_json(target, out_path, obj_path, parse_hits, parse_misses, obj_hit)
+                        link_err = xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
+                        if al_truthy(link_err):
+                            return xal_fail_staged(stage_info, link_err)
+                        else:
+                            lnk_ns = al_wrap((sys_time_ns() - t_lnk0))
+                            tot_ns = al_wrap((sys_time_ns() - t_tot0))
+                            out_bs = al_or(xal_read_input(out_path), lambda: "")
+                            out_sz = al_len(out_bs)
+                            xal_cleanup_stage_info(stage_info)
+                            return ([
+                                out_path,
+                                manifest_path,
+                                compiler_label,
+                                cache_dir,
+                                n_user,
+                                n_user,
+                                None,
+                                parse_hits,
+                                parse_misses,
+                                parse_hits,
+                                parse_misses,
+                                obj_hit,
+                                None,
+                                al_wrap((al_wrap((scan_ns + 50000)) // 100000)),
+                                al_wrap((al_wrap((comp_ns + 50000)) // 100000)),
+                                0,
+                                al_wrap((al_wrap((lnk_ns + 50000)) // 100000)),
+                                al_wrap((al_wrap((tot_ns + 50000)) // 100000)),
+                                out_sz,
+                                al_len(obj_bytes),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                target,
+                                plan_p
+                            ], None)
 

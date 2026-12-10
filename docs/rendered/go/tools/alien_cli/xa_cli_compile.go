@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 71 effectful]
-// effects: sys-exec=14
+// [Alien pure view (go) | 201 fns, 0 structs | 84 effectful]
+// effects: sys-exec=15
 package alien
 
 // Alien semantics helpers used below
@@ -283,14 +283,656 @@ func xacFinishBuild(opts XacOpts, staged string, backend string, err string, t0 
 	return xacFinishBuildSized(opts, staged, backend, err, t0, emitOk, -1)
 }
 
-// Report a compile-stage failure via structured JSON or forwarded child stdout/stderr.
-// !caps: (!io !fs)
+// True when rich diagnostic snippets/carets are disabled via `--diag-format=plain` or `ALIEN_DIAG_PLAIN=1`.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacDiagPlainP(opts XacOpts) bool {
+	return (alEqual(alGet(opts, "diag-format"), "plain") || alEqual(xacGetenv("ALIEN_DIAG_PLAIN"), "1"))
+}
+
+// Tail-recursive helper repeating single-char string `ch` `n` times.
+// local
+func xacDiagRepLoop(ch string, n int64, acc XacStrlist) string {
+	if (n <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xacDiagRepLoop(ch, alWrap((n - 1)), alCons(ch, acc))
+	}
+}
+
+// Repeat a single-char string `ch` `n` times (clamped to `0..256`).
+// local
+func xacDiagRep(ch string, n int64) string {
+	c := func() any {
+		if (n < 0) {
+			return 0
+		} else if (n > 256) {
+			return 256
+		} else {
+			return n
+		}
+	}()
+	return xacDiagRepLoop(ch, c, nil)
+}
+
+// True for ASCII bytes that belong to a Lisp symbol token.
+// local
+func xacDiagSymChP(c int64) bool {
+	return ((c > 32) &&
+		(c < 127) &&
+		(!(c == 40)) &&
+		(!(c == 41)) &&
+		(!(c == 91)) &&
+		(!(c == 93)) &&
+		(!(c == 34)) &&
+		(!(c == 39)) &&
+		(!(c == 59)) &&
+		(!(c == 44)) &&
+		(!(c == 96)))
+}
+
+// Extract 1-based line `target` from `text` (stripping trailing `\r`), or nil when out of range.
+// local
+func xacDiagLineLoop(text string, i int64, n int64, cur int64, target int64) any {
+	if (i > n) {
+		return nil
+	} else {
+		nl := stringFind(text, "\n", i)
+		end := func() any { if (nl < 0) { return n }; return nl }()
+		if (cur == target) {
+			e2 := func() any { if ((end > i) && (alAt(text, alWrap((end - 1))) == 13)) { return alWrap((end - 1)) }; return end }()
+			return alSub(text, i, e2)
+		} else if (nl < 0) {
+			return nil
+		} else {
+			return xacDiagLineLoop(text, alWrap((nl + 1)), n, alWrap((cur + 1)), target)
+		}
+	}
+}
+
+// First non-space/tab byte offset in `s` (or `len(s)` if blank).
+// local
+func xacDiagFirstNonws(s string, i int64, n int64) int64 {
+	if ((i >= n) || ((!(alAt(s, i) == 32)) && (!(alAt(s, i) == 9)))) {
+		return i
+	} else {
+		return xacDiagFirstNonws(s, alWrap((i + 1)), n)
+	}
+}
+
+// Format a source-line snippet and caret underline block for `<file>:<lineno>[:<col>]`.
+// local
+func xacDiagRenderSpan(file string, lineno int64, col int64, tlen int64, lineText string) string {
+	lnum := alStr(lineno)
+	pad := xacDiagRep(" ", alLen(lnum))
+	ln := alLen(lineText)
+	c0 := func() any { if (col > 0) { return alWrap((col - 1)) }; return xacDiagFirstNonws(lineText, 0, ln) }()
+	c1 := func() any { if (c0 > ln) { return ln }; return c0 }()
+	w0 := func() any { if (tlen > 0) { return tlen }; return alWrap((ln - c1)) }()
+	w := func() any {
+		if (w0 < 1) {
+			return 1
+		} else if (w0 > 64) {
+			return 64
+		} else {
+			return w0
+		}
+	}()
+	loc := func() any { if (col > 0) { return alCat(file, ":", lnum, ":", alStr(col)) }; return alCat(file, ":", lnum) }()
+	return alCat("  --> ", loc, "\n", "  ", lnum, " | ", lineText, "\n", "  ", pad, " | ", xacDiagRep(" ", c1), xacDiagRep("^", w), "\n")
+}
+
+// Walk backwards from `i` to find the start of a file path token in an error message.
+// local
+func xacDiagPathStart(s string, i int64) int64 {
+	if (i <= 0) {
+		return 0
+	} else {
+		c := alAt(s, alWrap((i - 1)))
+		if ((c <= 32) || (c == 34) || (c == 39) || (c == 40) || (c == 41) || (c == 91)) {
+			return i
+		} else {
+			return xacDiagPathStart(s, alWrap((i - 1)))
+		}
+	}
+}
+
+// Scan decimal digits starting at `i` in `s`, returning `(cons value next-idx)` or `nil`.
+// local
+func xacDiagScanDigits(s string, i int64, n int64, acc int64, cnt int64) any {
+	if ((i < n) && (alAt(s, i) >= 48) && (alAt(s, i) <= 57) && (cnt < 9)) {
+		return xacDiagScanDigits(
+			s,
+			alWrap((i + 1)),
+			n,
+			alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))),
+			alWrap((cnt + 1)),
+		)
+	} else if (cnt > 0) {
+		return alCons(acc, i)
+	} else {
+		return nil
+	}
+}
+
+// Parse the first `<path>.aln:<line>[:<col>]` span from `err`, returning `(vec path line col)` or `nil`.
+// local
+func xacDiagParseSpan(err string, from int64) any {
+	hit := stringFind(err, ".aln:", from)
+	if (hit < 0) {
+		return nil
+	} else {
+		n := alLen(err)
+		d1 := xacDiagScanDigits(err, alWrap((hit + 5)), n, 0, 0)
+		if (d1 == nil) {
+			return xacDiagParseSpan(err, alWrap((hit + 5)))
+		} else {
+			ps := xacDiagPathStart(err, hit)
+			path := alSub(err, ps, alWrap((hit + 4)))
+			line := alHead(d1)
+			p2 := alTail(d1)
+			d2 := func() any { if ((p2 < n) && (alAt(err, p2) == 58)) { return xacDiagScanDigits(err, alWrap((p2 + 1)), n, 0, 0) }; return nil }()
+			col := func() any { if (d2 == nil) { return 0 }; return alHead(d2) }()
+			if (line > 0) {
+				return []any{path, line, col}
+			} else {
+				return xacDiagParseSpan(err, alWrap((hit + 5)))
+			}
+		}
+	}
+}
+
+// Skip a string literal starting at `i` (just after opening `"`) and return `(cons next-i next-line)`.
+// local
+func xacDiagSkipStr(s string, i int64, n int64, ln int64) any {
+	if (i >= n) {
+		return alCons(i, ln)
+	} else if (alAt(s, i) == 92) {
+		nl := func() any { if ((alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 10)) { return alWrap((ln + 1)) }; return ln }()
+		return xacDiagSkipStr(s, alWrap((i + 2)), n, nl)
+	} else if (alAt(s, i) == 34) {
+		return alCons(alWrap((i + 1)), ln)
+	} else if (alAt(s, i) == 10) {
+		return xacDiagSkipStr(s, alWrap((i + 1)), n, alWrap((ln + 1)))
+	} else {
+		return xacDiagSkipStr(s, alWrap((i + 1)), n, ln)
+	}
+}
+
+// Find the end of a symbol token starting at `i` in `s`.
+// local
+func xacDiagSymEnd(s string, i int64, n int64) int64 {
+	if ((i < n) && alTruthy(xacDiagSymChP(alAt(s, i)))) {
+		return xacDiagSymEnd(s, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Find the first occurrence of standalone symbol `sym` in `text` (skipping comments/strings; optionally only after `(`).
+// local
+func xacDiagFindTok(text string, i int64, n int64, ln int64, lstart int64, sym string, callOnly bool, prevLp bool) any {
+	if (i >= n) {
+		return nil
+	} else {
+		c := alAt(text, i)
+		if (c == 10) {
+			return xacDiagFindTok(text, alWrap((i + 1)), n, alWrap((ln + 1)), alWrap((i + 1)), sym, callOnly, nil)
+		} else if (c == 59) {
+			nl := stringFind(text, "\n", i)
+			if (nl < 0) {
+				return nil
+			} else {
+				return xacDiagFindTok(
+					text,
+					alWrap((nl + 1)),
+					n,
+					alWrap((ln + 1)),
+					alWrap((nl + 1)),
+					sym,
+					callOnly,
+					nil,
+				)
+			}
+		} else if (c == 34) {
+			sr := xacDiagSkipStr(text, alWrap((i + 1)), n, ln)
+			return xacDiagFindTok(
+				text,
+				alHead(sr),
+				n,
+				alTail(sr),
+				func() any { if (alTail(sr) == ln) { return lstart }; return alHead(sr) }(),
+				sym,
+				callOnly,
+				nil,
+			)
+		} else if (c == 40) {
+			return xacDiagFindTok(text, alWrap((i + 1)), n, ln, lstart, sym, callOnly, true)
+		} else if alTruthy(xacDiagSymChP(c)) {
+			e := xacDiagSymEnd(text, i, n)
+			tok := alSub(text, i, e)
+			if (alEqual(tok, sym) && ((!alTruthy(callOnly)) || alTruthy(prevLp))) {
+				return []any{ln, alWrap((alWrap((i - lstart)) + 1)), alLen(sym)}
+			} else {
+				return xacDiagFindTok(text, e, n, ln, lstart, sym, callOnly, nil)
+			}
+		} else if ((c == 32) || (c == 9) || (c == 13)) {
+			return xacDiagFindTok(text, alWrap((i + 1)), n, ln, lstart, sym, callOnly, prevLp)
+		} else {
+			return xacDiagFindTok(text, alWrap((i + 1)), n, ln, lstart, sym, callOnly, nil)
+		}
+	}
+}
+
+// Advance `(i, j)` past matching bytes of `a` and `b` for CLI bounded edit distance.
+// local
+func xacDiagSkipEq(a string, i int64, na int64, b string, j int64, nb int64) any {
+	if ((i < na) && (j < nb) && (alAt(a, i) == alAt(b, j))) {
+		return xacDiagSkipEq(a, alWrap((i + 1)), na, b, alWrap((j + 1)), nb)
+	} else {
+		return alCons(i, j)
+	}
+}
+
+// Tail-recursive bounded Damerau-Levenshtein distance (`<= lim`, `lim <= 2`) for CLI typo hints.
+// local
+func xacDiagEd2Loop(stk any, a string, na int64, b string, nb int64, lim int64, best int64) int64 {
+	if ((stk == nil) || (best == 0)) {
+		return best
+	} else {
+		it := alHead(stk)
+		rest := alTail(stk)
+		used := alAt(it, 2)
+		if (used >= best) {
+			return xacDiagEd2Loop(rest, a, na, b, nb, lim, best)
+		} else {
+			ij := xacDiagSkipEq(a, alAt(it, 0), na, b, alAt(it, 1), nb)
+			i := alHead(ij)
+			j := alTail(ij)
+			if ((i == na) && (j == nb)) {
+				return xacDiagEd2Loop(
+					rest,
+					a,
+					na,
+					b,
+					nb,
+					lim,
+					func() any { if (used < best) { return used }; return best }(),
+				)
+			} else if (alWrap((used + 1)) >= best) {
+				return xacDiagEd2Loop(rest, a, na, b, nb, lim, best)
+			} else {
+				u1 := alWrap((used + 1))
+				s1 := func() any { if ((i < na) && (j < nb)) { return alCons([]any{alWrap((i + 1)), alWrap((j + 1)), u1}, rest) }; return rest }()
+				s2 := func() any { if (i < na) { return alCons([]any{alWrap((i + 1)), j, u1}, s1) }; return s1 }()
+				s3 := func() any { if (j < nb) { return alCons([]any{i, alWrap((j + 1)), u1}, s2) }; return s2 }()
+				s4 := func() any {
+					if ((alWrap((i + 1)) < na) &&
+						(alWrap((j + 1)) < nb) &&
+						(alAt(a, i) == alAt(b, alWrap((j + 1)))) &&
+						(alAt(a, alWrap((i + 1))) == alAt(b, j))) {
+						return alCons([]any{alWrap((i + 2)), alWrap((j + 2)), u1}, s3)
+					} else {
+						return s3
+					}
+				}()
+				return xacDiagEd2Loop(s4, a, na, b, nb, lim, best)
+			}
+		}
+	}
+}
+
+// Lexicographical byte comparison `a < b` for deterministic CLI suggestion tie-breaking.
+// local
+func xacDiagStrLt(a string, b string, i int64, na int64, nb int64) bool {
+	if ((i >= na) && (i >= nb)) {
+		return nil
+	} else if (i >= na) {
+		return true
+	} else if (i >= nb) {
+		return nil
+	} else if (alAt(a, i) < alAt(b, i)) {
+		return true
+	} else if (alAt(a, i) > alAt(b, i)) {
+		return nil
+	} else {
+		return xacDiagStrLt(a, b, alWrap((i + 1)), na, nb)
+	}
+}
+
+// True when `s` is an internal compiler-generated symbol that should never be suggested.
+// local
+func xacDiagInternalSymP(s string) bool {
+	return ((alLen(s) == 0) ||
+		((alLen(s) >= 5) && alTruthy(stringEqAt(s, 0, "__xa_"))) ||
+		((alLen(s) >= 6) && alTruthy(stringEqAt(s, 0, "__xam_"))) ||
+		((alLen(s) >= 5) && alTruthy(stringEqAt(s, 0, "__mg_"))))
+}
+
+// Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`.
+// local
+func xacDiagSuggestInSrc(text string, i int64, n int64, sym string, lim int64, bestD int64, bestS any) any {
+	if (i >= n) {
+		return alCons(bestD, bestS)
+	} else {
+		c := alAt(text, i)
+		if (c == 59) {
+			nl := stringFind(text, "\n", i)
+			if (nl < 0) {
+				return alCons(bestD, bestS)
+			} else {
+				return xacDiagSuggestInSrc(text, alWrap((nl + 1)), n, sym, lim, bestD, bestS)
+			}
+		} else if (c == 34) {
+			sr := xacDiagSkipStr(text, alWrap((i + 1)), n, 1)
+			return xacDiagSuggestInSrc(text, alHead(sr), n, sym, lim, bestD, bestS)
+		} else if alTruthy(xacDiagSymChP(c)) {
+			e := xacDiagSymEnd(text, i, n)
+			tok := alSub(text, i, e)
+			na := alLen(sym)
+			nb := alLen(tok)
+			df := func() any { if (na >= nb) { return alWrap((na - nb)) }; return alWrap((nb - na)) }()
+			if (alEqual(tok, sym) ||
+				(df > lim) ||
+				alTruthy(xacDiagInternalSymP(tok)) ||
+				((nb >= 1) && (alAt(tok, 0) >= 48) && (alAt(tok, 0) <= 57))) {
+				return xacDiagSuggestInSrc(text, e, n, sym, lim, bestD, bestS)
+			} else {
+				d := xacDiagEd2Loop([]any{[]any{0, 0, 0}}, sym, na, tok, nb, lim, alWrap((lim + 1)))
+				if ((d <= lim) &&
+					((d < bestD) ||
+						((d == bestD) && ((bestS == nil) || alTruthy(xacDiagStrLt(tok, bestS, 0, nb, alLen(bestS))))))) {
+					return xacDiagSuggestInSrc(text, e, n, sym, lim, d, tok)
+				} else {
+					return xacDiagSuggestInSrc(text, e, n, sym, lim, bestD, bestS)
+				}
+			}
+		} else {
+			return xacDiagSuggestInSrc(text, alWrap((i + 1)), n, sym, lim, bestD, bestS)
+		}
+	}
+}
+
+// Scan a candidate list for the closest distinct symbol to `sym` within edit distance `<= lim`.
+// local
+func xacDiagBestInList(sym string, cands XacStrlist, lim int64, bestD int64, bestS any) any {
+	if (cands == nil) {
+		return alCons(bestD, bestS)
+	} else {
+		c := alHead(cands)
+		na := alLen(sym)
+		nb := alLen(c)
+		df := func() any { if (na >= nb) { return alWrap((na - nb)) }; return alWrap((nb - na)) }()
+		if (alEqual(c, sym) || (df > lim) || alTruthy(xacDiagInternalSymP(c))) {
+			return xacDiagBestInList(sym, alTail(cands), lim, bestD, bestS)
+		} else {
+			d := xacDiagEd2Loop([]any{[]any{0, 0, 0}}, sym, na, c, nb, lim, alWrap((lim + 1)))
+			if ((d <= lim) &&
+				((d < bestD) ||
+					((d == bestD) && ((bestS == nil) || alTruthy(xacDiagStrLt(c, bestS, 0, nb, alLen(bestS))))))) {
+				return xacDiagBestInList(sym, alTail(cands), lim, d, c)
+			} else {
+				return xacDiagBestInList(sym, alTail(cands), lim, bestD, bestS)
+			}
+		}
+	}
+}
+
+// Collect `<sname>-<field>` accessor names from a `struct`/`defstruct` field list.
+// local
+func xacDiagStructFields(sname string, fields any, acc XacStrlist) XacStrlist {
+	if (!pairp(fields)) {
+		return acc
+	} else {
+		f := alHead(fields)
+		fn := func() any {
+			if (symbolp(f) && (!(f == nil))) {
+				return stringDowncase(alStr(f))
+			} else if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
+				return stringDowncase(alStr(alHead(f)))
+			} else {
+				return nil
+			}
+		}()
+		return xacDiagStructFields(
+			sname,
+			alTail(fields),
+			func() any { if alTruthy(fn) { return alCons(alCat(sname, "-", fn), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect generated `make-<S>`, `<S>?`, and `<S>-<field>` names from top-level `struct`/`defstruct` forms.
+// local
+func xacDiagStructCandsLoop(forms any, acc XacStrlist) XacStrlist {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		h := func() any { if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
+		if ((alEqual(h, "struct") || alEqual(h, "defstruct")) &&
+			pairp(alTail(f)) &&
+			symbolp(alHead(alTail(f))) &&
+			(!(alHead(alTail(f)) == nil))) {
+			sn := stringDowncase(alStr(alHead(alTail(f))))
+			__th_1 := alCons(alCat("make-", sn), alCons(alCat(sn, "?"), acc))
+			__th_2 := xacDiagStructFields(sn, alTail(alTail(f)), __th_1)
+			return xacDiagStructCandsLoop(alTail(forms), __th_2)
+		} else {
+			return xacDiagStructCandsLoop(alTail(forms), acc)
+		}
+	}
+}
+
+// Best-effort parse of `src` to collect generated struct accessor candidates (returns nil on parse errors).
+// local
+// !caps: !try
+func xacDiagStructCands(src string) XacStrlist {
+	tr := xaTry(
+		func() any {
+			return parseLisp(src)
+		},
+	)
+	if alEq(alAt(tr, 0), alSym("ok")) {
+		return xacDiagStructCandsLoop(alAt(tr, 1), nil)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Choose the closest "did you mean" candidate for `sym`: prefer user-defined / in-file symbols and struct
+// accessors over builtins, require edit distance `<= 1` for length `<= 3`, and skip short builtin false positives.
+// local
+// !caps: !try
+func xacDiagSuggest(src string, sym string) any {
+	n := alLen(sym)
+	lim := func() any { if (n <= 3) { return 1 }; return 2 }()
+	r1 := xacDiagSuggestInSrc(src, 0, alLen(src), sym, lim, 3, nil)
+	r2 := xacDiagBestInList(sym, xacDiagStructCands(src), lim, alHead(r1), alTail(r1))
+	if (!(alTail(r2) == nil)) {
+		return alTail(r2)
+	} else if (n < 3) {
+		return nil
+	} else {
+		return alTail(xacDiagBestInList(
+			sym,
+			[]any{
+				"let",
+				"let*",
+				"cond",
+				"case",
+				"progn",
+				"lambda",
+				"list",
+				"vec",
+				"map",
+				"cat",
+				"str",
+				"len",
+				"put",
+				"get",
+				"has",
+				"del",
+				"sub",
+				"car",
+				"cdr",
+				"cons",
+				"null",
+				"not",
+				"and",
+				"equal",
+				"print",
+				"println",
+				"error",
+				"append",
+				"reverse",
+				"nth",
+				"vec-len",
+				"vec-ref",
+				"map-get",
+				"map-put",
+				"string-append",
+				"string-find",
+			},
+			lim,
+			3,
+			nil,
+		))
+	}
+}
+
+// Extract the symbol token immediately following `needle` in `err`, or nil when absent.
+// local
+func xacDiagIdentAfter(err string, needle string) any {
+	p := stringFind(err, needle, 0)
+	if (p < 0) {
+		return nil
+	} else {
+		s0 := alWrap((p + alLen(needle)))
+		e := xacDiagSymEnd(err, s0, alLen(err))
+		if (e > s0) {
+			return alSub(err, s0, e)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Stat first and safely read a small regular source file (<= 2 MiB) for diagnostic snippet rendering, or nil.
+// local
+// !caps: (!fs-ro !try)
+func xacDiagReadSrc(path any) any {
+	if ((path == nil) || (!stringp(path))) {
+		return nil
+	} else {
+		st := xacTryStat(path)
+		if ((st == nil) ||
+			alTruthy(nth(3, st)) ||
+			(!((nth(2, st) & 61440) == 32768)) ||
+			(alHead(st) < 0) ||
+			(alHead(st) > 2097152)) {
+			return nil
+		} else {
+			tr := xaTry(
+				func() any {
+					return readFile(path)
+				},
+			)
+			if (alEq(alAt(tr, 0), alSym("ok")) && stringp(alAt(tr, 1)) && (alLen(alAt(tr, 1)) <= 2097152)) {
+				return alAt(tr, 1)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// True when `p` looks like an internal CLI temp/staged/bundled/macro-expanded source file.
+// local
+func xacDiagTempPathP(p string) bool {
+	return ((stringFind(p, "/.alien-build.", 0) >= 0) ||
+		(stringFind(p, "/xa_mac_", 0) >= 0) ||
+		(stringFind(p, "/xa_bundle_", 0) >= 0) ||
+		(stringFind(p, "/xa_src_", 0) >= 0))
+}
+
+// True when span path `sp-path` refers to the user's original source file (never a synthetic temp file).
+// local
+// !caps: (!fs-ro !exec !try)
+func xacDiagSpanUserP(spPath string, userFp any) bool {
+	if alTruthy(xacDiagTempPathP(spPath)) {
+		return nil
+	} else if ((userFp == nil) || (!stringp(userFp))) {
+		return true
+	} else if alEqual(spPath, userFp) {
+		return true
+	} else {
+		r1 := xacRealpath(spPath)
+		r2 := xacRealpath(userFp)
+		return (stringp(r1) && stringp(r2) && alEqual(r1, r2))
+	}
+}
+
+// Render caret snippet and optional "did you mean" hint by searching the user's original source file `fp`.
+// local
+// !caps: (!fs-ro !try)
+func xacEnrichDiagFromUser(fp any, base string, err string) string {
+	src := xacDiagReadSrc(fp)
+	if ((src == nil) || (!stringp(fp)) || alTruthy(xacDiagTempPathP(fp))) {
+		return err
+	} else {
+		ub := xacDiagIdentAfter(err, "Unbound variable: ")
+		ar := func() any { if alTruthy(ub) { return nil }; return xacDiagIdentAfter(err, "Arity mismatch: ") }()
+		te := func() any { if (alTruthy(ub) || alTruthy(ar)) { return nil }; return xacDiagIdentAfter(err, "Type error in ") }()
+		te2 := func() any { if (alTruthy(te) && (alLen(te) > 0) && (alAt(te, alWrap((alLen(te) - 1))) == 58)) { return alSub(te, 0, alWrap((alLen(te) - 1))) }; return te }()
+		tok := alOr(ub, func() any { return alOr(ar, func() any { return te2 }) })
+		loc := func() any { if alTruthy(tok) { return xacDiagFindTok(src, 0, alLen(src), 1, 0, tok, (!(ar == nil)), nil) }; return nil }()
+		ltxt := func() any { if alTruthy(loc) { return xacDiagLineLoop(src, 0, alLen(src), 1, alAt(loc, 0)) }; return nil }()
+		snip := func() any { if alTruthy(ltxt) { return xacDiagRenderSpan(fp, alAt(loc, 0), alAt(loc, 1), alAt(loc, 2), ltxt) }; return "" }()
+		cand := func() any { if (alTruthy(ub) && (stringFind(err, "did you mean", 0) < 0)) { return xacDiagSuggest(src, ub) }; return nil }()
+		hint := func() any { if alTruthy(cand) { return alCat("  hint: did you mean '", cand, "'?\n") }; return "" }()
+		if ((alLen(snip) == 0) && (alLen(hint) == 0)) {
+			return err
+		} else {
+			return alCat(base, snip, hint)
+		}
+	}
+}
+
+// Append a source-line caret snippet and optional "did you mean" hint to `err` while preserving `err` intact.
+// Always uses the original user `--file` path (`orig-file`) and never renders internal temp/expanded files.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacEnrichDiag(opts XacOpts, err string) string {
+	if (alTruthy(xacDiagPlainP(opts)) || (alLen(err) == 0)) {
+		return err
+	} else {
+		base := func() any { if (alAt(err, alWrap((alLen(err) - 1))) == 10) { return err }; return alCat(err, "\n") }()
+		userFp := xacOrigLabel(opts, "file")
+		sp := xacDiagParseSpan(err, 0)
+		if ((!(sp == nil)) && alTruthy(xacDiagSpanUserP(alAt(sp, 0), userFp))) {
+			disp := func() any { if (stringp(userFp) && (!alTruthy(xacDiagTempPathP(userFp)))) { return userFp }; return alAt(sp, 0) }()
+			src := xacDiagReadSrc(disp)
+			ltxt := func() any { if alTruthy(src) { return xacDiagLineLoop(src, 0, alLen(src), 1, alAt(sp, 1)) }; return nil }()
+			if alTruthy(ltxt) {
+				return alCat(base, xacDiagRenderSpan(disp, alAt(sp, 1), alAt(sp, 2), 0, ltxt))
+			} else {
+				return err
+			}
+		} else {
+			return xacEnrichDiagFromUser(userFp, base, err)
+		}
+	}
+}
+
+// Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints).
+// !caps: (!io !fs !exec !try)
 func xacEmitBuildFail(opts XacOpts, out string, err string, rc int64, fallback string, t0 int64) int64 {
 	nrc := xacNormRc(rc)
 	if alTruthy(alGet(opts, "json")) {
 		return xacEmitJsonErr("compile", xacPickErrMsg(out, err, fallback), nrc, t0)
 	} else {
-		xacForwardIo(out, err)
+		xacForwardIo(out, xacEnrichDiag(opts, err))
 		return nrc
 	}
 }
@@ -448,9 +1090,34 @@ func xacAirDbgArgs(opts XacOpts, spec string) string {
 	return alCat(alSub(full, 0, alWrap((alLen(full) - 1))), " ", spec, ")")
 }
 
+// True when `-g` is linking a Mach-O executable or shared library on an Apple target (needs `dsymutil` before `.o` removal).
+// local
+func xacAppleDebugLinkP(opts XacOpts) bool {
+	return ((!(alGet(opts, "debug-info") == nil)) &&
+		alTruthy(xacAppleTargetP(opts)) &&
+		((!(alGet(opts, "link-exe") == nil)) ||
+			(!(alGet(opts, "link-shared") == nil)) ||
+			(!(alGet(opts, "darwin-tmp-link") == nil))))
+}
+
+// True when Apple Mach-O linking can run on this host (native macOS, or explicit `ALIEN_APPLE_DSYM_TEST=1`
+// test hook with both `$CC` and `$DSYMUTIL` set). Arbitrary `CC=gcc` on Linux is NOT treated as an Apple host.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacAppleLinkHostOkP() bool {
+	return (alTruthy(xacHostDarwinP()) ||
+		(alEqual(xacGetenv("ALIEN_APPLE_DSYM_TEST"), "1") &&
+			alTruthy(func() any {
+				cc := xacGetenv("CC")
+				ds := xacGetenv("DSYMUTIL")
+				return (stringp(cc) && (alLen(cc) > 0) && stringp(ds) && (alLen(ds) > 0))
+			}())))
+}
+
 // Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
-// `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
-// or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+// objects/archives/linked binaries on macOS, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it
+// can or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+// !caps: (!fs-ro !exec !try)
 func xacDebugInfoErr(opts XacOpts) any {
 	badMap := xacDebugBadMap(alGet(opts, "debug-prefix-map-rev"))
 	if ((!(alGet(opts, "debug-prefix-map-rev") == nil)) && (alGet(opts, "debug-info") == nil)) {
@@ -465,11 +1132,8 @@ func xacDebugInfoErr(opts XacOpts) any {
 		(!alTruthy(xacWindowsTargetP(opts))) &&
 		(!alTruthy(xacWasmTargetP(opts)))) {
 		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
-	} else if (alTruthy(xacAppleTargetP(opts)) &&
-		((!(alGet(opts, "link-exe") == nil)) ||
-			(!(alGet(opts, "link-shared") == nil)) ||
-			(!(alGet(opts, "darwin-tmp-link") == nil)))) {
-		return alCat("-g is not supported with ", func() any {
+	} else if (alTruthy(xacAppleDebugLinkP(opts)) && (!alTruthy(xacAppleLinkHostOkP()))) {
+		return alCat("-g with ", func() any {
 			if (!(alGet(opts, "link-shared") == nil)) {
 				return "--link-shared"
 			} else if (!(alGet(opts, "link-exe") == nil)) {
@@ -477,7 +1141,7 @@ func xacDebugInfoErr(opts XacOpts) any {
 			} else {
 				return "temporary linking"
 			}
-		}(), " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)")
+		}(), " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)")
 	} else if (alTruthy(xacWindowsTargetP(opts)) &&
 		((!(alGet(opts, "link-exe") == nil)) || (!(alGet(opts, "link-shared") == nil)))) {
 		return alCat("-g is not supported with ", func() any { if (!(alGet(opts, "link-shared") == nil)) { return "--link-shared" }; return "--link-exe" }(), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)")
@@ -1883,6 +2547,110 @@ func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
 	}
 }
 
+// Host dsymutil tool for Apple `-g` links: `$DSYMUTIL` when vetted, else `dsymutil` on PATH.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacFindAppleDsymutil() any {
+	ev := xacGetenv("DSYMUTIL")
+	hit := func() any {
+		if ((ev == nil) || (alLen(ev) == 0) || alTruthy(xacHasBadPathCtrlP(ev))) {
+			return nil
+		} else if alTruthy(xacAbsPathP(ev)) {
+			if alTruthy(xacJitSafeExecP(ev)) {
+				return ev
+			} else {
+				return nil
+			}
+		} else if (stringFind(ev, "/", 0) >= 0) {
+			return nil
+		} else {
+			return xacFindHostBin(ev)
+		}
+	}()
+	if (hit == nil) {
+		return xacFindHostBin("dsymutil")
+	} else {
+		return hit
+	}
+}
+
+// Preflight `dsymutil` when Apple `-g` linking needs `.dSYM` bundle generation before deleting the temp `.o`.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacPreflightAppleDsymutil(opts XacOpts) XacResult[any] {
+	if (!alTruthy(xacAppleDebugLinkP(opts))) {
+		return alCons(true, nil)
+	} else {
+		ds := xacFindAppleDsymutil()
+		if (ds == nil) {
+			return alCons(nil, alCat("-g with --", alOr(xacLinkMode(opts), func() any { return "link-exe" }), " on Apple targets requires 'dsymutil' to generate <out>.dSYM", " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"))
+		} else {
+			return alCons(true, ds)
+		}
+	}
+}
+
+// True when `path` exists as a symbolic link (via `lstat`, S_IFLNK = 0120000 = 40960).
+// local
+// !caps: (!fs-ro !try)
+func xacAppleSymlinkP(path string) bool {
+	lst := xacTryLstat(path)
+	return ((!(lst == nil)) && ((nth(2, lst) & 61440) == 40960))
+}
+
+// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
+// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+// local
+// !caps: (!io !fs !exec !try)
+func xacFinishAppleDsym(opts XacOpts, dsymutil string, dest string, stagedObj string, tmpDir string, emitOk bool, willRun bool, tmpLink bool, bname string, lerr string, t0 int64) int64 {
+	dsymOut := alCat(dest, ".dSYM")
+	stagedDsym := alCat(dsymOut, ".tmp.", alStr(sysTimeNs()))
+	if alTruthy(xacAppleSymlinkP(dsymOut)) {
+		xacSafeUnlink(stagedObj)
+		xacRmTempDir(tmpDir)
+		xacSafeUnlink(dest)
+		return xacErrOpts(opts, "compile", alCat("refusing symlinked dSYM output: ", dsymOut), 1, t0)
+	} else {
+		dex := sysExec([]any{dsymutil, dest, "-o", stagedDsym}, "")
+		drc := nth(0, dex)
+		dout := nth(1, dex)
+		derr := nth(2, dex)
+		xacSafeUnlink(stagedObj)
+		xacRmTempDir(tmpDir)
+		if (!(drc == 0)) {
+			xacRmTempDir(stagedDsym)
+			xacSafeUnlink(dest)
+			return xacEmitBuildFail(opts, dout, derr, drc, "dsymutil failed", t0)
+		} else if (xacTryStat(stagedDsym) == nil) {
+			xacRmTempDir(stagedDsym)
+			xacSafeUnlink(dest)
+			return xacErrOpts(opts, "compile", alCat("dsymutil did not produce expected bundle: ", dsymOut), 1, t0)
+		} else if alTruthy(xacAppleSymlinkP(dsymOut)) {
+			xacRmTempDir(stagedDsym)
+			xacSafeUnlink(dest)
+			return xacErrOpts(opts, "compile", alCat("refusing symlinked dSYM output: ", dsymOut), 1, t0)
+		} else {
+			if (!(xacTryLstat(dsymOut) == nil)) {
+				xacRmTempDir(dsymOut)
+			}
+			if (!(alTruthy(sysRename(stagedDsym, dsymOut)))) {
+				xacRmTempDir(stagedDsym)
+				xacSafeUnlink(dest)
+				return xacErrOpts(opts, "compile", alCat("could not publish dSYM bundle: ", dsymOut), 1, t0)
+			} else {
+				if alTruthy(emitOk) {
+					xacEmitBuildOk(opts, dest, bname, lerr, t0)
+				}
+				if alTruthy(willRun) {
+					return xacRunBuilt(opts, dest, tmpLink, bname, t0)
+				} else {
+					return 0
+				}
+			}
+		}
+	}
+}
+
 // `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
 // Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
 // local
@@ -1890,7 +2658,7 @@ func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
 func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "compile", e, 1, t0)),
-		linkTool(xacPreflightLinkTool(opts))(),
+		linkTool(xacPreflightLinkTool(opts))(dsymutilTool(xacPreflightAppleDsymutil(opts))),
 		func() any {
 			outObj := alGet(opts, "out-obj")
 			linkExe := alGet(opts, "link-exe")
@@ -1976,11 +2744,20 @@ func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 								return "link-exe"
 							}
 						}()
-						xacSafeUnlink(stagedObj)
+						needDsym := (!(dsymutilTool == nil))
+						if (!alTruthy(needDsym)) {
+							xacSafeUnlink(stagedObj)
+						}
 						if (!(lrc == 0)) {
+							if alTruthy(needDsym) {
+								xacSafeUnlink(stagedObj)
+							}
 							xacRmTempDir(tmpDir)
 							return xacEmitBuildFail(opts, lout, lerr, lrc, alCat(bname, " failed"), t0)
 						} else if (!alTruthy(xacRegularFileP(stagedLink))) {
+							if alTruthy(needDsym) {
+								xacSafeUnlink(stagedObj)
+							}
 							xacRmTempDir(tmpDir)
 							if alTruthy(alGet(opts, "json")) {
 								return xacEmitJsonErr("compile", xacPickErrMsg(lout, lerr, alCat(bname, " produced no output")), 1, t0)
@@ -1989,8 +2766,25 @@ func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 								return xacErr(alCat(bname, " produced no output"))
 							}
 						} else if (!(alTruthy(sysRename(stagedLink, dest)))) {
+							if alTruthy(needDsym) {
+								xacSafeUnlink(stagedObj)
+							}
 							xacRmTempDir(tmpDir)
 							return xacErrOpts(opts, "compile", alCat("could not publish output: ", dest), 1, t0)
+						} else if alTruthy(needDsym) {
+							return xacFinishAppleDsym(
+								opts,
+								dsymutilTool,
+								dest,
+								stagedObj,
+								tmpDir,
+								emitOk,
+								willRun,
+								tmpLink,
+								bname,
+								lerr,
+								t0,
+							)
 						} else {
 							xacRmTempDir(tmpDir)
 							if alTruthy(emitOk) {

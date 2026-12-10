@@ -81,7 +81,7 @@
             (let ((ntgt (xal-norm-target (car rem))))
               (if ntgt
                 (xal-parse-cli (cdr rem) (put opts 8 ntgt))
-                (values nil (cat "Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " (car rem)))))))
+                (values nil (cat "Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " (car rem)))))))
          ((equal flag "--workers")
           (if (null rem)
             (values nil "Missing value for --workers")
@@ -185,64 +185,72 @@
 ;; Format a Lisp boolean as JSON 'true' or 'false'.
 (def xal-json-bool ((b bool)) -> str (if b "true" "false"))
 
-;; Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
+;; True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64).
+(def- xal-ext-summary-target-p ((tgt str)) -> bool
+  (or (equal tgt "aarch64-apple-darwin")
+      (equal tgt "aarch64-apple-ios")
+      (equal tgt "aarch64-apple-ios-sim")
+      (equal tgt "x86_64-pc-windows-msvc")))
+
+;; Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
 (def xal-print-build-json ((st vec)) !io
-  (if (equal (vec-get-or st 25 "") "aarch64-apple-darwin")
-    (print
-      (bytes-concat
-        (list
-          "{\n"
-          "  \"target\": \"aarch64-apple-darwin\",\n"
-          "  \"out_path\": " (xal-json-str (at st 0)) ",\n"
-          "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
-          "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
-          "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
-          "  \"total_modules\": " (str (at st 4)) ",\n"
-          "  \"mod_parse_hits\": " (str (at st 7)) ",\n"
-          "  \"mod_parse_misses\": " (str (at st 8)) ",\n"
-          "  \"obj_hit\": " (xal-json-bool (at st 11)) ",\n"
-          "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
-          "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
-          "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
-          "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
-          "  \"out_bytes\": " (str (at st 18)) ",\n"
-          "  \"obj_bytes\": " (str (at st 19)) ",\n"
-          "  \"link_plan\": " (xal-json-str (vec-get-or st 26 "")) "\n"
-          "}")))
-    (print
-      (bytes-concat
-        (list
-          "{\n"
-          "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
-          "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
-          "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
-          "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
-          "  \"total_objects\": " (str (at st 4)) ",\n"
-          "  \"user_objects\": " (str (at st 5)) ",\n"
-          "  \"include_stdlib\": " (xal-json-bool (at st 6)) ",\n"
-          "  \"hits\": " (str (at st 7)) ",\n"
-          "  \"misses\": " (str (at st 8)) ",\n"
-          "  \"user_hits\": " (str (at st 9)) ",\n"
-          "  \"user_misses\": " (str (at st 10)) ",\n"
-          "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
-          "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
-          "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
-          "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
-          "  \"load_ms\": " (xal-fmt-ms10 (at st 15)) ",\n"
-          "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
-          "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
-          "  \"elf_bytes\": " (str (at st 18)) ",\n"
-          "  \"code_bytes\": " (str (at st 19)) ",\n"
-          "  \"data_bytes\": " (str (at st 20)) ",\n"
-          "  \"symbols\": " (str (at st 21)) ",\n"
-          "  \"exports\": " (str (at st 22)) ",\n"
-          "  \"rel32\": " (str (at st 23)) ",\n"
-          "  \"rel64\": " (str (at st 24)) "\n"
-          "}")))))
+  (let ((tgt (vec-get-or st 25 "")))
+    (if (xal-ext-summary-target-p tgt)
+      (print
+        (bytes-concat
+          (list
+            "{\n"
+            "  \"target\": " (xal-json-str tgt) ",\n"
+            "  \"out_path\": " (xal-json-str (at st 0)) ",\n"
+            "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+            "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+            "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+            "  \"total_modules\": " (str (at st 4)) ",\n"
+            "  \"mod_parse_hits\": " (str (at st 7)) ",\n"
+            "  \"mod_parse_misses\": " (str (at st 8)) ",\n"
+            "  \"obj_hit\": " (xal-json-bool (at st 11)) ",\n"
+            "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+            "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+            "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+            "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+            "  \"out_bytes\": " (str (at st 18)) ",\n"
+            "  \"obj_bytes\": " (str (at st 19)) ",\n"
+            "  \"link_plan\": " (xal-json-str (vec-get-or st 26 "")) "\n"
+            "}")))
+      (print
+        (bytes-concat
+          (list
+            "{\n"
+            "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
+            "  \"manifest\": " (xal-json-str (at st 1)) ",\n"
+            "  \"compiler\": " (xal-json-str (at st 2)) ",\n"
+            "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+            "  \"total_objects\": " (str (at st 4)) ",\n"
+            "  \"user_objects\": " (str (at st 5)) ",\n"
+            "  \"include_stdlib\": " (xal-json-bool (at st 6)) ",\n"
+            "  \"hits\": " (str (at st 7)) ",\n"
+            "  \"misses\": " (str (at st 8)) ",\n"
+            "  \"user_hits\": " (str (at st 9)) ",\n"
+            "  \"user_misses\": " (str (at st 10)) ",\n"
+            "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
+            "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
+            "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+            "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+            "  \"load_ms\": " (xal-fmt-ms10 (at st 15)) ",\n"
+            "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+            "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+            "  \"elf_bytes\": " (str (at st 18)) ",\n"
+            "  \"code_bytes\": " (str (at st 19)) ",\n"
+            "  \"data_bytes\": " (str (at st 20)) ",\n"
+            "  \"symbols\": " (str (at st 21)) ",\n"
+            "  \"exports\": " (str (at st 22)) ",\n"
+            "  \"rel32\": " (str (at st 23)) ",\n"
+            "  \"rel64\": " (str (at st 24)) "\n"
+            "}"))))))
 
 ;; Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 (def xal-print-build-text ((st vec)) !io
-  (if (equal (vec-get-or st 25 "") "aarch64-apple-darwin")
+  (if (xal-ext-summary-target-p (vec-get-or st 25 ""))
     (print
       (bytes-concat
         (list

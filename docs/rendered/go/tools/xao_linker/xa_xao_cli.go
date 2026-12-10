@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 36 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 package alien
 
@@ -288,7 +288,7 @@ func xalParseCli(args XalStrlist, opts []any) any {
 				if alTruthy(ntgt) {
 					return xalParseCli(alTail(rem), alPut(opts, 8, ntgt))
 				} else {
-					return alValues(nil, alCat("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", alHead(rem)))
+					return alValues(nil, alCat("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", alHead(rem)))
 				}
 			}
 		} else if alEqual(flag, "--workers") {
@@ -457,15 +457,27 @@ func xalJsonBool(b bool) string {
 	}
 }
 
-// Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
+// True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64).
+// local
+func xalExtSummaryTargetP(tgt string) bool {
+	return (alEqual(tgt, "aarch64-apple-darwin") ||
+		alEqual(tgt, "aarch64-apple-ios") ||
+		alEqual(tgt, "aarch64-apple-ios-sim") ||
+		alEqual(tgt, "x86_64-pc-windows-msvc"))
+}
+
+// Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
 // !caps: !io
 func xalPrintBuildJson(st []any) any {
-	if alEqual(alVecGetOr(st, 25, ""), "aarch64-apple-darwin") {
+	tgt := alVecGetOr(st, 25, "")
+	if alTruthy(xalExtSummaryTargetP(tgt)) {
 		return print(
 			bytesConcat(
 				[]any{
 					"{\n",
-					"  \"target\": \"aarch64-apple-darwin\",\n",
+					"  \"target\": ",
+					xalJsonStr(tgt),
+					",\n",
 					"  \"out_path\": ",
 					xalJsonStr(alAt(st, 0)),
 					",\n",
@@ -605,7 +617,7 @@ func xalPrintBuildJson(st []any) any {
 // Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
 func xalPrintBuildText(st []any) any {
-	if alEqual(alVecGetOr(st, 25, ""), "aarch64-apple-darwin") {
+	if alTruthy(xalExtSummaryTargetP(alVecGetOr(st, 25, ""))) {
 		return print(
 			bytesConcat(
 				[]any{

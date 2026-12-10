@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 130 fns, 0 structs | 18 effectful]
+// [Alien pure view (cpp) | 151 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -466,6 +466,14 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -545,6 +553,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xat_phase0_t18c_borrow_guard(auto forms);
 [[nodiscard]] AlVal xat_t18c_guard_loop(auto stk);
 [[nodiscard]] AlVal xat_phase0_t18c_guard_selfcheck();
+[[nodiscard]] AlVal xat_fm_push_pat_args(auto xs, auto pstk);
+[[nodiscard]] AlVal xat_phase0_forward_macro_guard_compiler(auto raw_forms);
+[[nodiscard]] AlVal xat_phase0_forward_macro_selfcheck();
 
 /// Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 [[nodiscard]] AlVal xat_phase0_t7_selfcheck() {
@@ -3321,6 +3332,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           xat_check_type_ns_loop(tnames, nullptr)
         );
         const auto bor_g = xat_phase0_t21_selfcheck(raw_forms);
+        const auto fm_g = al_or(
+          xat_phase0_forward_macro_selfcheck(),
+          [&]() -> AlVal {
+            return xat_phase0_forward_macro_guard_compiler(raw_forms);
+          }
+        );
         const auto t18g = al_or(
           xat_phase0_t18c_guard_selfcheck(),
           [&]() -> AlVal {
@@ -3334,6 +3351,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
         if (al_truthy(bor_g)) {
           return al_cat("Phase 0 linear length source guard: ", bor_g);
+        } else if (al_truthy(fm_g)) {
+          return al_cat("Phase 0 forward-macro ordering guard: ", fm_g);
         } else if (al_truthy(t18g)) {
           return al_cat("Phase 0 Wave-T18 borrow source guard: ", t18g);
         } else if (!al_is_null(dup_defs)) {
@@ -3748,6 +3767,614 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return "auditor self-check: a (&vec i64) parameter was not caught";
   } else if (al_truthy(xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")))) {
     return "auditor self-check: &rest, &open or a string literal was taken for a borrow type";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Lowercase symbol name string, or nil when `x` is not a non-nil symbol.
+// local
+[[nodiscard]] AlVal xat_fm_sym_name(auto x) {
+  if (al_is_sym(x) && (!al_is_null(x))) {
+    return al_string_downcase(al_str(x));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Collect `(defmacro <name> ...)` inside a `(module <name> <body...>)` form, failing on duplicate `defmacro`.
+// local
+[[nodiscard]] AlVal xat_fm_collect_mod_defs(auto body, int64_t idx, auto defs) {
+  if (!al_is_pair(body)) {
+    return al_cons(true, defs);
+  } else {
+    const auto f = al_head(body);
+    const auto h = al_if(al_is_pair(f), [&]() { return xat_fm_sym_name(al_head(f)); }, [&]() { return nullptr; });
+    if (al_equal(h, "defmacro") && al_is_pair(al_tail(f))) {
+      const auto mn = xat_fm_sym_name(al_head(al_tail(f)));
+      if (al_is_null(mn)) {
+        return xat_fm_collect_mod_defs(al_tail(body), idx, defs);
+      } else if (al_has(defs, mn)) {
+        return al_cons(nullptr, al_cat("duplicate defmacro ", mn, " inside module at top-level form #", al_str(idx), " (first defined at form #", al_str(al_get(defs, mn)), ")"));
+      } else {
+        return xat_fm_collect_mod_defs(al_tail(body), idx, al_put(defs, mn, idx));
+      }
+    } else {
+      return xat_fm_collect_mod_defs(al_tail(body), idx, defs);
+    }
+  }
+}
+
+/// Collect top-level and module-level `(defmacro <name> ...)` first definition indices; fails on duplicate `defmacro`.
+// local
+[[nodiscard]] AlVal xat_fm_collect_defs(auto forms, int64_t idx, auto defs) {
+  if (al_is_null(forms)) {
+    return al_cons(true, defs);
+  } else {
+    const auto f = al_head(forms);
+    const auto h = al_if(al_is_pair(f), [&]() { return xat_fm_sym_name(al_head(f)); }, [&]() { return nullptr; });
+    if (al_equal(h, "defmacro") && al_is_pair(al_tail(f))) {
+      const auto mn = xat_fm_sym_name(al_head(al_tail(f)));
+      if (al_is_null(mn)) {
+        return xat_fm_collect_defs(al_tail(forms), al_fx_add(idx, int64_t{1}), defs);
+      } else if (al_has(defs, mn)) {
+        return al_cons(nullptr, al_cat("duplicate defmacro ", mn, " at top-level form #", al_str(idx), " (first defined at form #", al_str(al_get(defs, mn)), ")"));
+      } else {
+        return xat_fm_collect_defs(al_tail(forms), al_fx_add(idx, int64_t{1}), al_put(defs, mn, idx));
+      }
+    } else if (al_equal(h, "module") && al_is_pair(al_tail(f)) && al_is_pair(al_tail(al_tail(f)))) {
+      const auto mr = xat_fm_collect_mod_defs(al_tail(al_tail(f)), idx, defs);
+      if (al_is_null(al_head(mr))) {
+        return mr;
+      } else {
+        return xat_fm_collect_defs(al_tail(forms), al_fx_add(idx, int64_t{1}), al_tail(mr));
+      }
+    } else {
+      return xat_fm_collect_defs(al_tail(forms), al_fx_add(idx, int64_t{1}), defs);
+    }
+  }
+}
+
+/// Bind parameter names from a `def`/`lambda`/`fn` parameter list (supporting typed `(p T)` and `&rest`) into `env`.
+// local
+[[nodiscard]] AlVal xat_fm_bind_params(auto ps, auto env) {
+  if (!al_is_pair(ps)) {
+    return env;
+  } else {
+    const auto p = al_head(ps);
+    const auto pn = [&]() -> AlVal {
+      if (al_is_sym(p)) {
+        return xat_fm_sym_name(p);
+      } else if (al_is_pair(p) && al_is_sym(al_head(p))) {
+        return xat_fm_sym_name(al_head(p));
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(pn) || al_equal(pn, "&rest")) {
+      return xat_fm_bind_params(al_tail(ps), env);
+    } else {
+      return xat_fm_bind_params(al_tail(ps), al_put(env, pn, true));
+    }
+  }
+}
+
+/// Skip optional `-> <ret>` and `!cap` / `(!cap ...)` effect specs at the start of a `def` body.
+// local
+[[nodiscard]] AlVal xat_fm_skip_def_sig(auto body) {
+  const auto b1 = [&]() -> AlVal {
+    if (al_is_pair(body) &&
+      al_equal(xat_fm_sym_name(al_head(body)), "->") &&
+      al_is_pair(al_tail(body))) {
+      return al_tail(al_tail(body));
+    } else {
+      return body;
+    }
+  }();
+  const auto h = al_if(al_is_pair(b1), [&]() { return al_head(b1); }, [&]() { return nullptr; });
+  const auto is_eff = ((al_is_sym(h) &&
+      (!al_is_null(h)) &&
+      (al_len(al_str(h)) > int64_t{1}) &&
+      (al_at_c<0>(al_str(h)) == int64_t{33})) ||
+    (al_is_pair(h) &&
+      al_is_sym(al_head(h)) &&
+      (!al_is_null(al_head(h))) &&
+      (al_len(al_str(al_head(h))) > int64_t{1}) &&
+      (al_at_c<0>(al_str(al_head(h))) == int64_t{33})));
+  if (al_truthy(is_eff) && al_is_pair(al_tail(b1))) {
+    return al_tail(b1);
+  } else {
+    return b1;
+  }
+}
+
+/// Push every expression in `xs` onto the forward-macro walker stack with `(env . qq-depth)`.
+// local
+[[nodiscard]] AlVal xat_fm_push_all(auto xs, auto env, int64_t qq, auto stk) {
+  if (!al_is_pair(xs)) {
+    return stk;
+  } else {
+    return xat_fm_push_all(
+      al_tail(xs),
+      env,
+      qq,
+      al_cons(std::vector<AlVal>{al_head(xs), env, qq}, stk)
+    );
+  }
+}
+
+/// Push `let` binding init expressions in `env` and collect bound variable names into `env2`.
+// local
+[[nodiscard]] AlVal xat_fm_push_let(auto binds, auto env, auto stk, auto env2) {
+  if (!al_is_pair(binds)) {
+    return al_cons(stk, env2);
+  } else {
+    const auto b = al_head(binds);
+    if (al_is_pair(b) && al_is_sym(al_head(b))) {
+      const auto vn = xat_fm_sym_name(al_head(b));
+      const auto stk1 = al_if(al_is_pair(al_tail(b)), [&]() { return al_cons(std::vector<AlVal>{al_head(al_tail(b)), env, int64_t{0}}, stk); }, [&]() { return stk; });
+      return xat_fm_push_let(
+        al_tail(binds),
+        env,
+        stk1,
+        al_if(al_truthy(vn), [&]() { return al_put(env2, vn, true); }, [&]() { return env2; })
+      );
+    } else if (al_is_sym(b)) {
+      const auto vn = xat_fm_sym_name(b);
+      return xat_fm_push_let(
+        al_tail(binds),
+        env,
+        stk,
+        al_if(al_truthy(vn), [&]() { return al_put(env2, vn, true); }, [&]() { return env2; })
+      );
+    } else {
+      return xat_fm_push_let(al_tail(binds), env, stk, env2);
+    }
+  }
+}
+
+/// Push `let*` binding init expressions sequentially, extending `env` after each binding.
+// local
+[[nodiscard]] AlVal xat_fm_push_let_star(auto binds, auto env, auto stk) {
+  if (!al_is_pair(binds)) {
+    return al_cons(stk, env);
+  } else {
+    const auto b = al_head(binds);
+    if (al_is_pair(b) && al_is_sym(al_head(b))) {
+      const auto vn = xat_fm_sym_name(al_head(b));
+      const auto stk1 = al_if(al_is_pair(al_tail(b)), [&]() { return al_cons(std::vector<AlVal>{al_head(al_tail(b)), env, int64_t{0}}, stk); }, [&]() { return stk; });
+      return xat_fm_push_let_star(
+        al_tail(binds),
+        al_if(al_truthy(vn), [&]() { return al_put(env, vn, true); }, [&]() { return env; }),
+        stk1
+      );
+    } else if (al_is_sym(b)) {
+      const auto vn = xat_fm_sym_name(b);
+      return xat_fm_push_let_star(
+        al_tail(binds),
+        al_if(al_truthy(vn), [&]() { return al_put(env, vn, true); }, [&]() { return env; }),
+        stk
+      );
+    } else {
+      return xat_fm_push_let_star(al_tail(binds), env, stk);
+    }
+  }
+}
+
+/// Push `cond` clause test and body expressions onto `stk` without treating clause heads as calls.
+// local
+[[nodiscard]] AlVal xat_fm_push_cond(auto clauses, auto env, auto stk) {
+  if (!al_is_pair(clauses)) {
+    return stk;
+  } else {
+    const auto cl = al_head(clauses);
+    return xat_fm_push_cond(
+      al_tail(clauses),
+      env,
+      al_if(al_is_pair(cl), [&]() { return xat_fm_push_all(cl, env, int64_t{0}, stk); }, [&]() { return stk; })
+    );
+  }
+}
+
+/// Push `case` clause body expressions onto `stk` while skipping quoted key datums.
+// local
+[[nodiscard]] AlVal xat_fm_push_case(auto clauses, auto env, auto stk) {
+  if (!al_is_pair(clauses)) {
+    return stk;
+  } else {
+    const auto cl = al_head(clauses);
+    return xat_fm_push_case(
+      al_tail(clauses),
+      env,
+      al_if((al_is_pair(cl) && al_is_pair(al_tail(cl))), [&]() { return xat_fm_push_all(al_tail(cl), env, int64_t{0}, stk); }, [&]() { return stk; })
+    );
+  }
+}
+
+/// Bind pattern variable names from a `match` pattern (skipping `_`, literals, and constructor heads) into `env`.
+// local
+[[nodiscard]] AlVal xat_fm_bind_pat_stk(auto pstk, auto env) {
+  if (al_is_null(pstk)) {
+    return env;
+  } else {
+    const auto p = al_head(pstk);
+    const auto rest = al_tail(pstk);
+    if (al_is_sym(p) && (!al_is_null(p))) {
+      const auto pn = xat_fm_sym_name(p);
+      if (al_is_null(pn) || al_equal(pn, "_") || al_equal(pn, "t") || al_equal(pn, "nil")) {
+        return xat_fm_bind_pat_stk(rest, env);
+      } else {
+        return xat_fm_bind_pat_stk(rest, al_put(env, pn, true));
+      }
+    } else if (al_is_pair(p)) {
+      return xat_fm_bind_pat_stk(xat_fm_push_pat_args(al_tail(p), rest), env);
+    } else {
+      return xat_fm_bind_pat_stk(rest, env);
+    }
+  }
+}
+
+/// Push sub-patterns of a compound `match` pattern onto the pattern-binding stack.
+// local
+[[nodiscard]] AlVal xat_fm_push_pat_args(auto xs, auto pstk) {
+  if (!al_is_pair(xs)) {
+    return pstk;
+  } else {
+    return xat_fm_push_pat_args(al_tail(xs), al_cons(al_head(xs), pstk));
+  }
+}
+
+/// Push `match` clause bodies onto `stk` with each clause's pattern variables bound in `env`.
+// local
+[[nodiscard]] AlVal xat_fm_push_match(auto clauses, auto env, auto stk) {
+  if (!al_is_pair(clauses)) {
+    return stk;
+  } else {
+    const auto cl = al_head(clauses);
+    if (al_is_pair(cl) && al_is_pair(al_tail(cl))) {
+      const auto env2 = xat_fm_bind_pat_stk(al_list(al_head(cl)), env);
+      return xat_fm_push_match(
+        al_tail(clauses),
+        env,
+        xat_fm_push_all(al_tail(cl), env2, int64_t{0}, stk)
+      );
+    } else {
+      return xat_fm_push_match(al_tail(clauses), env, stk);
+    }
+  }
+}
+
+/// Explicit-stack worker checking one top-level form at `idx` for calls to any `defmacro` defined at `def-idx > idx`.
+/// Returns `(cons err used)` where `err` is nil on success and `used` tracks hit allowlist keys.
+// local
+[[nodiscard]] AlVal xat_fm_walk(auto stk, int64_t idx, std::string caller, auto defs, auto allow, auto used) {
+  if (al_is_null(stk)) {
+    return al_cons(nullptr, used);
+  } else {
+    const auto item = al_head(stk);
+    const auto rest = al_tail(stk);
+    const auto ex = al_at_c<0>(item);
+    const auto env = al_at_c<1>(item);
+    const auto qq = al_at_c<2>(item);
+    if (!al_is_pair(ex)) {
+      return xat_fm_walk(rest, idx, caller, defs, allow, used);
+    } else {
+      const auto h = xat_fm_sym_name(al_head(ex));
+      const auto args = al_tail(ex);
+      if (qq > int64_t{0}) {
+        if (al_equal(h, "quasiquote")) {
+          return xat_fm_walk(
+            al_if(al_is_pair(args), [&]() { return al_cons(std::vector<AlVal>{al_head(args), env, al_fx_add(qq, int64_t{1})}, rest); }, [&]() { return rest; }),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else if (al_equal(h, "unquote") || al_equal(h, "unquote-splicing")) {
+          return xat_fm_walk(
+            al_if(al_is_pair(args), [&]() { return al_cons(std::vector<AlVal>{al_head(args), env, al_fx_sub(qq, int64_t{1})}, rest); }, [&]() { return rest; }),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else {
+          return xat_fm_walk(
+            al_cons(std::vector<AlVal>{al_head(ex), env, qq}, al_cons(std::vector<AlVal>{args, env, qq}, rest)),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        }
+      } else if (al_equal(h, "quote") ||
+        al_equal(h, "defmacro") ||
+        al_equal(h, "struct") ||
+        al_equal(h, "defstruct")) {
+        return xat_fm_walk(rest, idx, caller, defs, allow, used);
+      } else if (al_equal(h, "quasiquote")) {
+        return xat_fm_walk(
+          al_if(al_is_pair(args), [&]() { return al_cons(std::vector<AlVal>{al_head(args), env, int64_t{1}}, rest); }, [&]() { return rest; }),
+          idx,
+          caller,
+          defs,
+          allow,
+          used
+        );
+      } else if (al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) {
+        if (al_is_pair(args) && al_is_pair(al_tail(args))) {
+          const auto env2 = xat_fm_bind_params(al_head(al_tail(args)), env);
+          const auto body = xat_fm_skip_def_sig(al_tail(al_tail(args)));
+          return xat_fm_walk(
+            xat_fm_push_all(body, env2, int64_t{0}, rest),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "lambda") || al_equal(h, "fn")) {
+        if (al_is_pair(args)) {
+          const auto env2 = xat_fm_bind_params(al_head(args), env);
+          return xat_fm_walk(
+            xat_fm_push_all(al_tail(args), env2, int64_t{0}, rest),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "let")) {
+        if (al_is_pair(args)) {
+          if (al_is_sym(al_head(args)) && (!al_is_null(al_head(args))) && al_is_pair(al_tail(args))) {
+            const auto ln = xat_fm_sym_name(al_head(args));
+            const auto lr = xat_fm_push_let(
+              al_head(al_tail(args)),
+              env,
+              rest,
+              al_if(al_truthy(ln), [&]() { return al_put(env, ln, true); }, [&]() { return env; })
+            );
+            return xat_fm_walk(
+              xat_fm_push_all(al_tail(al_tail(args)), al_tail(lr), int64_t{0}, al_head(lr)),
+              idx,
+              caller,
+              defs,
+              allow,
+              used
+            );
+          } else {
+            const auto lr = xat_fm_push_let(al_head(args), env, rest, env);
+            return xat_fm_walk(
+              xat_fm_push_all(al_tail(args), al_tail(lr), int64_t{0}, al_head(lr)),
+              idx,
+              caller,
+              defs,
+              allow,
+              used
+            );
+          }
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "let*")) {
+        if (al_is_pair(args)) {
+          const auto lr = xat_fm_push_let_star(al_head(args), env, rest);
+          return xat_fm_walk(
+            xat_fm_push_all(al_tail(args), al_tail(lr), int64_t{0}, al_head(lr)),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "bind")) {
+        if (al_is_pair(args) && al_is_pair(al_tail(args))) {
+          const auto env2 = xat_fm_bind_params(al_head(args), env);
+          const auto stk1 = al_cons(std::vector<AlVal>{al_head(al_tail(args)), env, int64_t{0}}, rest);
+          return xat_fm_walk(
+            xat_fm_push_all(al_tail(al_tail(args)), env2, int64_t{0}, stk1),
+            idx,
+            caller,
+            defs,
+            allow,
+            used
+          );
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "cond")) {
+        return xat_fm_walk(xat_fm_push_cond(args, env, rest), idx, caller, defs, allow, used);
+      } else if (al_equal(h, "case")) {
+        if (al_is_pair(args)) {
+          const auto stk1 = al_cons(std::vector<AlVal>{al_head(args), env, int64_t{0}}, xat_fm_push_case(al_tail(args), env, rest));
+          return xat_fm_walk(stk1, idx, caller, defs, allow, used);
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if (al_equal(h, "match")) {
+        if (al_is_pair(args)) {
+          const auto stk1 = al_cons(std::vector<AlVal>{al_head(args), env, int64_t{0}}, xat_fm_push_match(al_tail(args), env, rest));
+          return xat_fm_walk(stk1, idx, caller, defs, allow, used);
+        } else {
+          return xat_fm_walk(rest, idx, caller, defs, allow, used);
+        }
+      } else if ((!al_is_null(h)) && al_has(defs, h) && (!(al_has(env, h))) && (idx < al_get(defs, h))) {
+        const auto akey = al_cat(caller, ":", h);
+        if (al_truthy(allow) && al_has(allow, akey)) {
+          return xat_fm_walk(
+            xat_fm_push_all(args, env, int64_t{0}, rest),
+            idx,
+            caller,
+            defs,
+            allow,
+            al_put(used, akey, true)
+          );
+        } else {
+          return al_cons(al_cat("forward macro call (", h, ") in ", caller, " (top-level form #", al_str(idx), ") before (defmacro ", h, " ...) at form #", al_str(al_get(defs, h))), used);
+        }
+      } else {
+        const auto stk1 = al_if(al_is_pair(al_head(ex)), [&]() { return al_cons(std::vector<AlVal>{al_head(ex), env, int64_t{0}}, rest); }, [&]() { return rest; });
+        return xat_fm_walk(
+          xat_fm_push_all(args, env, int64_t{0}, stk1),
+          idx,
+          caller,
+          defs,
+          allow,
+          used
+        );
+      }
+    }
+  }
+}
+
+/// Extract a human-readable top-level caller name for diagnostics.
+// local
+[[nodiscard]] std::string xat_fm_caller_name(auto f, int64_t idx) {
+  const auto h = al_if(al_is_pair(f), [&]() { return xat_fm_sym_name(al_head(f)); }, [&]() { return nullptr; });
+  if ((al_equal(h, "def") ||
+      al_equal(h, "def-") ||
+      al_equal(h, "defun") ||
+      al_equal(h, "defun-local")) &&
+    al_is_pair(al_tail(f))) {
+    const auto hdr = al_head(al_tail(f));
+    if (al_is_sym(hdr)) {
+      return al_str(hdr);
+    } else if (al_is_pair(hdr) && al_is_sym(al_head(hdr))) {
+      return al_str(al_head(hdr));
+    } else {
+      return al_cat("top-level#", al_str(idx));
+    }
+  } else {
+    return al_cat("top-level#", al_str(idx));
+  }
+}
+
+/// Verify every key in `allow` was exercised by the scan so stale allowlist entries fail closed as a ratchet.
+// local
+[[nodiscard]] AlVal xat_fm_check_stale_allow(auto keys, auto used) {
+  if (al_is_null(keys)) {
+    return nullptr;
+  } else {
+    const auto k = al_head(keys);
+    if (!(al_has(used, k))) {
+      return al_cat("stale forward-macro allowlist entry: ", k, " (remove from allowlist)");
+    } else {
+      return xat_fm_check_stale_allow(al_tail(keys), used);
+    }
+  }
+}
+
+/// Scan all top-level forms in order, failing on any forward macro invocation or stale allowlist entry.
+// local
+[[nodiscard]] AlVal xat_fm_scan_forms(auto forms, int64_t idx, auto defs, auto allow, auto used) {
+  if (al_is_null(forms)) {
+    if (al_truthy(allow)) {
+      return xat_fm_check_stale_allow(al_map_keys(allow), used);
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto f = al_head(forms);
+    const auto caller = xat_fm_caller_name(f, idx);
+    const auto wr = xat_fm_walk(
+      al_list(std::vector<AlVal>{f, AlMap{}, int64_t{0}}),
+      idx,
+      caller,
+      defs,
+      allow,
+      used
+    );
+    if (al_truthy(al_head(wr))) {
+      return al_head(wr);
+    } else {
+      return xat_fm_scan_forms(al_tail(forms), al_fx_add(idx, int64_t{1}), defs, allow, al_tail(wr));
+    }
+  }
+}
+
+/// Run the forward-macro ordering guard with an optional allowlist (ratcheted for stale entries).
+// local
+[[nodiscard]] AlVal xat_fm_run_guard(auto raw_forms, auto allow) {
+  const auto dr = xat_fm_collect_defs(raw_forms, int64_t{0}, AlMap{});
+  if (al_is_null(al_head(dr))) {
+    return al_tail(dr);
+  } else if (al_len(al_tail(dr)) == int64_t{0}) {
+    if (al_truthy(allow)) {
+      return xat_fm_check_stale_allow(al_map_keys(allow), AlMap{});
+    } else {
+      return nullptr;
+    }
+  } else {
+    return xat_fm_scan_forms(raw_forms, int64_t{0}, al_tail(dr), allow, AlMap{});
+  }
+}
+
+/// Phase 0 static forward-macro ordering guard (strict, zero allowlist): every call to a `defmacro` must appear
+/// after its `(defmacro ...)` definition so cold Stage-0 bootstrap never fails where warm Stage-2 passes.
+[[nodiscard]] AlVal xat_phase0_forward_macro_guard(auto raw_forms) {
+  return xat_fm_run_guard(raw_forms, nullptr);
+}
+
+/// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
+/// (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+[[nodiscard]] AlVal xat_phase0_forward_macro_guard_compiler(auto raw_forms) {
+  return xat_fm_run_guard(
+    raw_forms,
+    AlMap{
+      {"xa-obj-coff-init-program-ir-qs:xa-cmod-upd", true},
+      {"xa-be-a64-compile-jit:xa-cmod-upd", true},
+      {"xa-be-a64-compile-jit-sandbox:xa-cmod-upd", true},
+      {"xa-be-wasm-num-ty-p:xa-str-in", true},
+      {"xa-be-wasm-blk-fxcall-var:xa-str-in", true},
+      {"xa-be-wasm-spec-f64-insts:xa-str-in", true},
+    }
+  );
+}
+
+/// Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
+/// struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.
+[[nodiscard]] AlVal xat_phase0_forward_macro_selfcheck() {
+  const auto ok_post = "(defmacro xa-m (x) x) (def xa-f (a) (xa-m a))";
+  const auto bad_fwd = "(def xa-f (a) (xa-m a)) (defmacro xa-m (x) x)";
+  const auto ok_shadow = "(def xa-f (xa-m) (xa-m 1)) (def xa-g (x) (let ((xa-m x)) (xa-m 1))) (def xa-h (x) (let* ((xa-m x)) (xa-m 1))) (def xa-k () (lambda (xa-m) (xa-m 1))) (defmacro xa-m (x) x)";
+  const auto ok_forms = "(struct xa-s (xa-m i64)) (defstruct xa-s2 (xa-m i64)) (def xa-f (v) (match v ((Some xa-m) (xa-m 1)))) (def xa-g () (let xa-m ((n 0)) (if (= n 0) 0 (xa-m 0)))) (defmacro xa-m (x) x)";
+  const auto ok_quote = "(def xa-f () (list '(xa-m 1) `(xa-m 2))) (defmacro xa-m (x) x)";
+  const auto bad_unq = "(def xa-f () `(ok ,(xa-m 1))) (defmacro xa-m (x) x)";
+  const auto bad_dup = "(defmacro xa-m (x) x) (defmacro xa-m (x) x)";
+  const auto bad_mdup = "(module M (defmacro xa-m (x) x) (defmacro xa-m (y) y))";
+  if (al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_post)))) {
+    return "forward-macro self-check: valid post-defmacro use was rejected";
+  } else if (al_is_null(xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_fwd)))) {
+    return "forward-macro self-check: forward macro call before defmacro was not caught";
+  } else if (al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_shadow)))) {
+    return "forward-macro self-check: lexically shadowed macro name was falsely rejected";
+  } else if (al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_forms)))) {
+    return "forward-macro self-check: struct/match/named-let binding was falsely rejected";
+  } else if (al_truthy(xat_phase0_forward_macro_guard(xa_std_parse_lisp(ok_quote)))) {
+    return "forward-macro self-check: quoted/quasiquoted macro name was falsely rejected";
+  } else if (al_is_null(xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_unq)))) {
+    return "forward-macro self-check: unquoted forward macro call inside quasiquote was not caught";
+  } else if (al_is_null(xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_dup)))) {
+    return "forward-macro self-check: duplicate defmacro was not caught";
+  } else if (al_is_null(xat_phase0_forward_macro_guard(xa_std_parse_lisp(bad_mdup)))) {
+    return "forward-macro self-check: duplicate defmacro inside module was not caught";
+  } else if (al_is_null(xat_fm_run_guard(xa_std_parse_lisp(ok_post), AlMap{{"xa-f:xa-m", true}}))) {
+    return "forward-macro self-check: stale allowlist entry was not caught";
   } else {
     return nullptr;
   }

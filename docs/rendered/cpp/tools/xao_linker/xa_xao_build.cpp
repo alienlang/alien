@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 170 fns, 0 structs | 62 effectful]
-// effects: sys-exec=9, spawn=2
+// [Alien pure view (cpp) | 186 fns, 0 structs | 64 effectful]
+// effects: sys-exec=11, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -278,6 +278,18 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -289,6 +301,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -453,6 +471,11 @@ template <typename C, typename I, typename D> inline auto al_vec_get_or(const C&
     return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
   } else { (void)c; (void)idx; return AlVal(d); }
 }
+template <typename C> inline auto al_vec_from_list(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
+  else { (void)xs; return std::vector<AlVal>{}; }
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -575,6 +598,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
   if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
@@ -593,6 +617,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline AlVal al_sys_stat(const std::string&) { return nullptr; }
+inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
@@ -624,6 +649,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] XalStrset xal_sig_stdlib_overrides(int64_t i, int64_t n, XalIdxvecmap imap, XalIntmap std_, XalStrset acc);
 [[nodiscard]] XalStrset xal_sig_overrides_of(XalVeclist sigs, XalIntmap std_, XalStrset acc);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_sig_override_sigs(XalStrlist names, XalVecmap smap, XalStrset ovr, XalStrset sovr, XalIntmap gmap, XalIntmap umap, XalIntmap cmap);
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_build_ext_target_manifest(std::string target, std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
 
 /// Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 [[nodiscard]] int64_t xal_mac_tolower(int64_t c) {
@@ -3264,8 +3290,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
-/// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
+/// Normalize target triples (x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios,
+/// aarch64-apple-ios-sim, x86_64-pc-windows-msvc) or return nil on invalid targets.
 [[nodiscard]] AlVal xal_norm_target(std::string tgt) {
   if (al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux")) {
     return "x86_64-linux";
@@ -3279,6 +3305,20 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     al_equal(tgt, "macos-arm64") ||
     al_equal(tgt, "arm64-apple-darwin")) {
     return "aarch64-apple-darwin";
+  } else if (al_equal(tgt, "aarch64-apple-ios") ||
+    al_equal(tgt, "arm64-ios") ||
+    al_equal(tgt, "arm64-apple-ios")) {
+    return "aarch64-apple-ios";
+  } else if (al_equal(tgt, "aarch64-apple-ios-sim") ||
+    al_equal(tgt, "arm64-ios-sim") ||
+    al_equal(tgt, "arm64-apple-ios-sim")) {
+    return "aarch64-apple-ios-sim";
+  } else if (al_equal(tgt, "x86_64-pc-windows-msvc") ||
+    al_equal(tgt, "x86-64-pc-windows-msvc") ||
+    al_equal(tgt, "x86-64-windows") ||
+    al_equal(tgt, "x86_64-windows") ||
+    al_equal(tgt, "win64")) {
+    return "x86_64-pc-windows-msvc";
   } else {
     return nullptr;
   }
@@ -3504,7 +3544,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   const auto tcm = al_if((al_is_null(tc_mode) || al_equal(tc_mode, "")), [&]() { return ""; }, [&]() { return tc_mode; });
   const auto cacc = al_if((al_is_null(cache_dir) || al_equal(cache_dir, "")), [&]() { return nullptr; }, [&]() { return xal_cache_dir_access_err(al_narrow<std::string>(cache_dir)); });
   if (al_is_null(ntgt)) {
-    return std::make_tuple(nullptr, al_cat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", target));
+    return std::make_tuple(nullptr, al_cat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", target));
   } else if (al_truthy(cacc)) {
     return std::make_tuple(nullptr, cacc);
   } else {
@@ -4185,7 +4225,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   if (al_is_null(target)) {
     return xal_fail_staged(
       stage_info,
-      al_cat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", raw_target)
+      al_cat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", raw_target)
     );
   } else if ((workers < int64_t{0}) || (workers > int64_t{64})) {
     return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)");
@@ -4193,6 +4233,18 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)");
   } else if (al_equal(target, "aarch64-apple-darwin")) {
     return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0);
+  } else if (al_equal(target, "aarch64-apple-ios") ||
+    al_equal(target, "aarch64-apple-ios-sim") ||
+    al_equal(target, "x86_64-pc-windows-msvc")) {
+    return xal_build_ext_target_manifest(
+      target,
+      manifest_path,
+      out_elf,
+      compiler,
+      cache_dir,
+      wb_pair,
+      t_tot0
+    );
   } else {
     return xal_let_chain(
       xal_fail_staged(stage_info),
@@ -4940,6 +4992,519 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       );
     } else {
       return xal_sig_override_sigs(al_tail(names), smap, ovr, sovr, gmap, umap, cmap);
+    }
+  }
+}
+
+/// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+// local
+[[nodiscard]] int64_t xal_coff_u16le(std::string bs, int64_t off) {
+  return (al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}));
+}
+
+/// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+// local
+[[nodiscard]] int64_t xal_coff_u32le(std::string bs, int64_t off) {
+  return ((al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8})) | (al_shl(al_at(bs, al_fx_add(off, int64_t{2})), int64_t{16}) | al_shl(al_at(bs, al_fx_add(off, int64_t{3})), int64_t{24})));
+}
+
+/// Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
+// local
+[[nodiscard]] std::string xal_coff_u32be(int64_t v) {
+  return xal_bytes_of(
+    al_list(
+      (al_shr(v, int64_t{24}) & int64_t{255}),
+      (al_shr(v, int64_t{16}) & int64_t{255}),
+      (al_shr(v, int64_t{8}) & int64_t{255}),
+      (v & int64_t{255})
+    )
+  );
+}
+
+/// Validate a Win64 x86-64 COFF `.obj` header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664` and in-bounds symbol table).
+// local
+[[nodiscard]] bool xal_coff_x64_valid_p(std::string bs) {
+  const auto n = al_len(bs);
+  if (n < int64_t{20}) {
+    return false;
+  } else {
+    const auto mach = xal_coff_u16le(bs, int64_t{0});
+    const auto sym_off = xal_coff_u32le(bs, int64_t{8});
+    const auto nsyms = xal_coff_u32le(bs, int64_t{12});
+    return ((mach == int64_t{34404}) &&
+      ((sym_off == int64_t{0}) ||
+        ((sym_off >= int64_t{20}) && (al_fx_add(sym_off, al_fx_mul(nsyms, int64_t{18})) <= n))));
+  }
+}
+
+/// Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+// local
+[[nodiscard]] int64_t xal_coff_nul_end(std::string bs, int64_t i, int64_t lim) {
+  if ((i >= lim) || (al_at(bs, i) == int64_t{0})) {
+    return i;
+  } else {
+    return xal_coff_nul_end(bs, al_fx_add(i, int64_t{1}), lim);
+  }
+}
+
+/// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
+// local
+[[nodiscard]] std::string xal_coff_sym_name(std::string bs, int64_t pos, int64_t strtab_off, int64_t n) {
+  if (xal_coff_u32le(bs, pos) == int64_t{0}) {
+    const auto soff = al_fx_add(strtab_off, xal_coff_u32le(bs, al_fx_add(pos, int64_t{4})));
+    if ((soff < strtab_off) || (soff >= n)) {
+      return "";
+    } else {
+      return al_sub(bs, soff, xal_coff_nul_end(bs, soff, n));
+    }
+  } else {
+    return al_sub(bs, pos, xal_coff_nul_end(bs, pos, al_fx_add(pos, int64_t{8})));
+  }
+}
+
+/// Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
+// local
+[[nodiscard]] XalStrlist xal_coff_ext_syms_loop(std::string bs, int64_t sym_off, int64_t nsyms, int64_t strtab_off, int64_t n, int64_t idx, XalStrlist acc) {
+  if (idx >= nsyms) {
+    return al_reverse(acc);
+  } else {
+    const auto pos = al_fx_add(sym_off, al_fx_mul(idx, int64_t{18}));
+    const auto sec = xal_coff_u16le(bs, al_fx_add(pos, int64_t{12}));
+    const auto sclass = al_at(bs, al_fx_add(pos, int64_t{16}));
+    const auto naux = al_at(bs, al_fx_add(pos, int64_t{17}));
+    const auto next_idx = al_fx_add(idx, al_fx_add(int64_t{1}, naux));
+    if ((sec > int64_t{0}) && (sec < int64_t{32768}) && (sclass == int64_t{2})) {
+      const auto nm = xal_coff_sym_name(bs, pos, strtab_off, n);
+      return xal_coff_ext_syms_loop(
+        bs,
+        sym_off,
+        nsyms,
+        strtab_off,
+        n,
+        next_idx,
+        al_if((al_len(nm) > int64_t{0}), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
+      );
+    } else {
+      return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, acc);
+    }
+  }
+}
+
+/// Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
+// local
+[[nodiscard]] std::string xal_coff_sp_pad(std::string s, int64_t w, XalStrlist acc) {
+  const auto n = al_len(s);
+  if (n >= w) {
+    return al_sub(s, int64_t{0}, w);
+  } else if (al_fx_add(n, xal_list_len(acc)) == w) {
+    return al_cat(s, al_bytes_concat(acc));
+  } else {
+    return xal_coff_sp_pad(s, w, al_cons(" ", acc));
+  }
+}
+
+/// Format a 60-byte standard `ar` member header for COFF `.lib` archives.
+// local
+[[nodiscard]] std::string xal_coff_ar_hdr(std::string name, int64_t sz, std::string mode) {
+  return al_cat(xal_coff_sp_pad(name, int64_t{16}, nullptr), "0           ", "0     ", "0     ", xal_coff_sp_pad(mode, int64_t{8}, nullptr), xal_coff_sp_pad(al_str(sz), int64_t{10}, nullptr), "`\n");
+}
+
+/// Repeat `u32be(off)` `cnt` times for the COFF `.lib` first-linker member offset table.
+// local
+[[nodiscard]] std::string xal_coff_rep_off(std::string off_b, int64_t cnt, XalStrlist acc) {
+  if (cnt <= int64_t{0}) {
+    return al_bytes_concat(acc);
+  } else {
+    return xal_coff_rep_off(off_b, al_fx_sub(cnt, int64_t{1}), al_cons(off_b, acc));
+  }
+}
+
+/// Concatenate `syms` as NUL-terminated strings for the COFF `.lib` first-linker member string table.
+// local
+[[nodiscard]] std::string xal_coff_nul_join(XalStrlist syms, XalStrlist acc) {
+  if (al_is_null(syms)) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    return xal_coff_nul_join(
+      al_tail(syms),
+      al_cons(al_bytes_byte(int64_t{0}), al_cons(al_head(syms), acc))
+    );
+  }
+}
+
+/// Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
+// local
+[[nodiscard]] std::string xal_coff_lib_pack(std::string member_name, std::string obj_bytes) {
+  const auto n = al_len(obj_bytes);
+  const auto sym_off = xal_coff_u32le(obj_bytes, int64_t{8});
+  const auto nsyms = xal_coff_u32le(obj_bytes, int64_t{12});
+  const auto strtab_off = al_fx_add(sym_off, al_fx_mul(nsyms, int64_t{18}));
+  const auto syms = al_if(((sym_off > int64_t{0}) && (nsyms > int64_t{0})), [&]() { return xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, int64_t{0}, nullptr); }, [&]() { return nullptr; });
+  const auto cnt = xal_list_len(syms);
+  const auto str_tbl = xal_coff_nul_join(syms, nullptr);
+  const auto toc_len = al_fx_add(int64_t{4}, al_fx_add(al_fx_mul(cnt, int64_t{4}), al_len(str_tbl)));
+  const auto toc_pad = (((toc_len & int64_t{1}) == int64_t{1}) ? "\n" : "");
+  const auto mem_off = al_fx_add(int64_t{68}, al_fx_add(toc_len, al_len(toc_pad)));
+  const auto toc_body = al_cat(xal_coff_u32be(cnt), xal_coff_rep_off(xal_coff_u32be(mem_off), cnt, nullptr), str_tbl);
+  const auto obj_pad = (((n & int64_t{1}) == int64_t{1}) ? "\n" : "");
+  return al_bytes_concat(al_list(
+    "!<arch>\n",
+    xal_coff_ar_hdr("/", toc_len, "0"),
+    toc_body,
+    toc_pad,
+    xal_coff_ar_hdr(al_cat(member_name, "/"), n, "100644"),
+    obj_bytes,
+    obj_pad
+  ));
+}
+
+/// Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
+// local
+[[nodiscard]] XalStrlist xal_ext_obj_argv(std::string comp_bin, std::string target, std::string tc_mode, std::string in_flag, std::string in_val, std::string out_obj) {
+  const auto is_ios = (al_equal(target, "aarch64-apple-ios") || al_equal(target, "aarch64-apple-ios-sim"));
+  const auto b0 = al_append(al_list(comp_bin, "--call", "xa-compile-air-obj-cli", "--", "--target", target), al_if(al_truthy(is_ios), [&]() { return al_list("--lib", "--out-obj", out_obj); }, [&]() { return al_list("--out-obj", out_obj); }));
+  const auto b1 = al_if(xal_o2_mode_p(tc_mode), [&]() { return al_append(b0, al_list("-O2")); }, [&]() { return al_append(b0, al_list("-O1")); });
+  const auto b2 = [&]() -> AlVal {
+    if (al_string_find(tc_mode, "strict", int64_t{0}) >= int64_t{0}) {
+      return al_append(b1, al_list("--strict-types"));
+    } else if (al_string_find(tc_mode, "notc", int64_t{0}) >= int64_t{0}) {
+      return al_append(b1, al_list("--no-typecheck"));
+    } else {
+      return b1;
+    }
+  }();
+  const auto b3 = al_if((al_string_find(tc_mode, "verify-ir", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b2, al_list("--verify-ir")); }, [&]() { return b2; });
+  const auto b4 = al_if((al_string_find(tc_mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b3, al_list("--fp-contract=fast")); }, [&]() { return b3; });
+  const auto lse = al_if(al_truthy(is_ios), [&]() { return xal_a64_lse_dd_flag(tc_mode); }, [&]() { return nullptr; });
+  const auto b5 = al_if(al_truthy(lse), [&]() { return al_append(b4, al_list(lse)); }, [&]() { return b4; });
+  return al_append(b5, al_list(in_flag, in_val));
+}
+
+/// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
+/// TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_ext_ensure_obj(std::string target, std::vector<int64_t> topo_idxs, std::vector<AlVal> fvec, XalStrlist ord_hashes, AlVal src_map, std::vector<AlVal> compiler, std::string tc_mode, std::string cache_dir) {
+  const auto is_win = al_equal(target, "x86_64-pc-windows-msvc");
+  const auto comp_key = al_at_c<1>(compiler);
+  const auto okey = xal_hash16_multi(al_cons("ext-obj-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, ord_hashes)))));
+  const auto pfx = (al_truthy(is_win) ? "coff_" : "ios_");
+  const auto ext = (al_truthy(is_win) ? ".obj" : ".o");
+  const auto dom = (al_truthy(is_win) ? "COFF-OBJ-V1\n" : "IOS-OBJ-V1\n");
+  const auto obj_path = xal_path_join(cache_dir, al_cat(pfx, okey, ext));
+  const auto sha_path = xal_path_join(cache_dir, al_cat(pfx, okey, ".sha256"));
+  const auto c_obj = xal_read_input(obj_path);
+  const auto c_sha = xal_read_input(sha_path);
+  const auto valid_c = al_and(
+    al_is_str(c_obj),
+    [&]() -> AlVal {
+      return al_if(al_truthy(is_win), [&]() { return xal_coff_x64_valid_p(c_obj); }, [&]() { return xal_macho_arm64_valid_p(c_obj); });
+    }
+  );
+  const auto hit_p = al_and(
+    valid_c,
+    [&]() -> AlVal {
+      return (al_is_str(c_sha) && al_equal(xal_sha256_hex(al_cat(dom, okey, "\n", c_obj)), c_sha));
+    }
+  );
+  if (al_truthy(hit_p)) {
+    return std::make_tuple(obj_path, c_obj, true, nullptr);
+  } else {
+    const auto snap0 = al_at_c<0>(compiler);
+    const auto comp_bytes = al_vec_get_or(compiler, int64_t{7}, nullptr);
+    const auto comp_bin = [&]() -> AlVal {
+      if (al_is_str(snap0) && (al_len(snap0) > int64_t{0})) {
+        return snap0;
+      } else if (al_is_str(comp_bytes)) {
+        return xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes);
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(comp_bin)) {
+      return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Cannot materialize private compiler snapshot for ", target, " build"));
+    } else {
+      const auto tmp_tag = al_str(al_sys_time_ns());
+      const auto stage_dir = al_cat(obj_path, ".src.", tmp_tag);
+      if (!al_truthy(al_sys_mkdir(stage_dir))) {
+        return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Cannot create private source staging directory: ", stage_dir));
+      } else {
+        const auto [staged_paths, serr] = xal_macho_stage_srcs(topo_idxs, fvec, src_map, stage_dir, int64_t{0}, nullptr);
+        if (al_truthy(serr)) {
+          (void)(xal_macho_unlink_list(staged_paths));
+          (void)(xal_rm_empty_stage(stage_dir));
+          return std::make_tuple(nullptr, nullptr, nullptr, serr);
+        } else {
+          const auto tmp_obj = al_cat(obj_path, ".tmp.", tmp_tag);
+          const auto single_p = (al_is_pair(staged_paths) && al_is_null(al_tail(staged_paths)));
+          const auto tmp_man = al_if(al_truthy(single_p), [&]() { return nullptr; }, [&]() { return al_cat(obj_path, ".man.", tmp_tag); });
+          [[maybe_unused]] const auto _wm = [&]() -> AlVal {
+            if (al_truthy(tmp_man)) {
+              return bytes_write_file(
+                al_bytes_concat(xal_macho_man_lines(staged_paths, nullptr)),
+                tmp_man,
+                int64_t{384}
+              );
+            } else {
+              return nullptr;
+            }
+          }();
+          const auto argv = xal_ext_obj_argv(
+            comp_bin,
+            target,
+            tc_mode,
+            (al_truthy(tmp_man) ? al_str("--aln-manifest") : al_str("--file")),
+            al_or(tmp_man, [&]() -> AlVal { return al_head(staged_paths); }),
+            tmp_obj
+          );
+          const auto ex = al_sys_exec(argv, "");
+          if (al_truthy(tmp_man)) {
+            (void)(al_sys_unlink(tmp_man));
+          }
+          (void)(xal_macho_unlink_list(staged_paths));
+          (void)(xal_rm_empty_stage(stage_dir));
+          if (!(al_head(ex) == int64_t{0})) {
+            (void)(al_sys_unlink(tmp_obj));
+            return std::make_tuple(nullptr, nullptr, nullptr, al_cat(target, " object compile failed: ", al_nth(int64_t{2}, ex), al_head(al_tail(ex))));
+          } else {
+            const auto bs = xal_read_input(tmp_obj);
+            if (!(al_is_str(bs) &&
+              al_truthy(al_if(al_truthy(is_win), [&]() { return xal_coff_x64_valid_p(bs); }, [&]() { return xal_macho_arm64_valid_p(bs); })))) {
+              (void)(al_sys_unlink(tmp_obj));
+              return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Invalid object emitted for ", target));
+            } else {
+              const auto dig = xal_sha256_hex(al_cat(dom, okey, "\n", bs));
+              const auto tmp_sha = al_cat(sha_path, ".tmp.", tmp_tag);
+              const auto ch_ok = (al_head(al_sys_exec(al_list("/bin/chmod", "0600", tmp_obj), "")) == int64_t{0});
+              const auto pub_ok = al_and(
+                ch_ok,
+                [&]() -> AlVal {
+                  return al_and(
+                    bytes_write_file(dig, tmp_sha, int64_t{384}),
+                    [&]() -> AlVal {
+                      return al_and(
+                        sys_rename(tmp_obj, obj_path),
+                        [&]() -> AlVal {
+                          return sys_rename(tmp_sha, sha_path);
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+              if (al_truthy(pub_ok)) {
+                return std::make_tuple(obj_path, bs, nullptr, nullptr);
+              } else {
+                (void)(al_try([=]() -> AlVal {
+                  return al_sys_unlink(tmp_obj);
+                }));
+                (void)(al_try([=]() -> AlVal {
+                  return al_sys_unlink(tmp_sha);
+                }));
+                return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Cannot publish cached object: ", obj_path));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
+// local
+[[nodiscard]] std::string xal_ext_link_plan_json(std::string target, std::string out_path, std::string obj_path, int64_t parse_hits, int64_t parse_misses, bool obj_hit) {
+  const auto cmd = [&]() -> AlVal {
+    if (al_equal(target, "aarch64-apple-ios")) {
+      return al_list(
+        "clang",
+        "-arch",
+        "arm64",
+        "-mios-version-min=17.0",
+        "-Wl,-dead_strip",
+        out_path
+      );
+    } else if (al_equal(target, "aarch64-apple-ios-sim")) {
+      return al_list(
+        "clang",
+        "-arch",
+        "arm64",
+        "-mios-simulator-version-min=17.0",
+        "-Wl,-dead_strip",
+        out_path
+      );
+    } else {
+      return al_list(
+        "lld-link",
+        "/nologo",
+        "/subsystem:console",
+        out_path,
+        "kernel32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "libcmt.lib"
+      );
+    }
+  }();
+  return al_bytes_concat(al_list(
+    "{\n",
+    "  \"target\": ",
+    xal_json_str(target),
+    ",\n",
+    "  \"archive\": ",
+    xal_json_str(out_path),
+    ",\n",
+    "  \"object\": ",
+    xal_json_str(obj_path),
+    ",\n",
+    "  \"link_cmd\": ",
+    xal_macho_json_arr(cmd, nullptr),
+    ",\n",
+    "  \"mod_parse_hits\": ",
+    al_str(parse_hits),
+    ",\n",
+    "  \"mod_parse_misses\": ",
+    al_str(parse_misses),
+    ",\n",
+    "  \"obj_hit\": ",
+    (obj_hit ? "true" : "false"),
+    "\n",
+    "}\n"
+  ));
+}
+
+/// Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+/// Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
+// effects: (!io !fs !exec !actors !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_build_ext_target_manifest(std::string target, std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0) {
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto comp_key = al_at_c<1>(compiler);
+  const auto compiler_label = al_at_c<2>(compiler);
+  const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);
+  const auto staging_dir = al_vec_get_or(compiler, int64_t{6}, nullptr);
+  const auto stage_info = al_vec_get_or(compiler, int64_t{8}, nullptr);
+  const auto pre_upaths = al_vec_get_or(compiler, int64_t{9}, nullptr);
+  const auto tc_mode = al_vec_get_or(compiler, int64_t{10}, "");
+  const auto acr_m = xal_acr_mode_of(tc_mode);
+  const auto is_win = al_equal(target, "x86_64-pc-windows-msvc");
+  const auto t_scan0 = al_sys_time_ns();
+  if (!(al_equal(acr_m, ""))) {
+    return xal_fail_staged(
+      stage_info,
+      al_cat("--acr / --acr-coop is not supported on --target ", target, " in alien-link")
+    );
+  } else {
+    const auto [user_paths, merr] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_truthy(pre_upaths)) {
+        return std::make_tuple(pre_upaths, nullptr);
+      } else {
+        return xal_read_manifest(manifest_path);
+      }
+    }();
+    if (al_truthy(merr)) {
+      return xal_fail_staged(stage_info, merr);
+    } else {
+      const auto plan_p = al_cat(out_path, (al_truthy(is_win) ? ".win64-link.json" : ".ios-link.json"));
+      const auto plan_err = xal_macho_plan_safe_err(
+        plan_p,
+        cache_dir,
+        key_path,
+        staging_dir,
+        compiler_label,
+        manifest_path,
+        user_paths
+      );
+      if (al_truthy(plan_err)) {
+        return xal_fail_staged(stage_info, plan_err);
+      } else {
+        const auto [fstats, src_map, ferr] = xal_hash_all_sources_with_srcs(user_paths, nw);
+        if (al_truthy(ferr)) {
+          return xal_fail_staged(stage_info, ferr);
+        } else {
+          const auto fvec = al_vec_from_list(fstats);
+          const auto n_user = al_len(fvec);
+          const auto [metas, mod_owner, parse_hits, parse_misses] = xal_macho_load_metas_loop(
+            int64_t{0},
+            n_user,
+            fvec,
+            src_map,
+            comp_key,
+            cache_dir,
+            nullptr,
+            AlMap{},
+            int64_t{0},
+            int64_t{0}
+          );
+          const auto scan_ns = al_fx_sub(al_sys_time_ns(), t_scan0);
+          const auto t_comp0 = al_sys_time_ns();
+          const auto topo_idxs = xal_macho_topo_all(int64_t{0}, n_user, metas, mod_owner, AlMap{}, nullptr);
+          const auto ord_hashes = xal_macho_idx_field(topo_idxs, fvec, int64_t{4}, nullptr);
+          const auto [obj_path, obj_bytes, obj_hit, oerr] = xal_ext_ensure_obj(
+            target,
+            topo_idxs,
+            fvec,
+            ord_hashes,
+            src_map,
+            compiler,
+            tc_mode,
+            cache_dir
+          );
+          if (al_truthy(oerr)) {
+            return xal_fail_staged(stage_info, oerr);
+          } else {
+            const auto comp_ns = al_fx_sub(al_sys_time_ns(), t_comp0);
+            const auto t_lnk0 = al_sys_time_ns();
+            const auto ar_bytes = al_if(al_truthy(is_win), [&]() { return xal_coff_lib_pack("app.obj", obj_bytes); }, [&]() { return xal_bsd_ar_pack("app.o", obj_bytes); });
+            const auto plan_json = xal_ext_link_plan_json(
+              target,
+              out_path,
+              obj_path,
+              parse_hits,
+              parse_misses,
+              al_truthy(obj_hit)
+            );
+            const auto link_err = xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info);
+            if (al_truthy(link_err)) {
+              return xal_fail_staged(stage_info, link_err);
+            } else {
+              const auto lnk_ns = al_fx_sub(al_sys_time_ns(), t_lnk0);
+              const auto tot_ns = al_fx_sub(al_sys_time_ns(), t_tot0);
+              const auto out_bs = al_or(xal_read_input(out_path), [&]() -> AlVal { return ""; });
+              const auto out_sz = al_len(out_bs);
+              (void)(xal_cleanup_stage_info(stage_info));
+              return std::make_tuple(std::vector<AlVal>{
+                out_path,
+                manifest_path,
+                compiler_label,
+                cache_dir,
+                n_user,
+                n_user,
+                nullptr,
+                parse_hits,
+                parse_misses,
+                parse_hits,
+                parse_misses,
+                obj_hit,
+                nullptr,
+                al_fx_div(al_fx_add(scan_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(comp_ns, int64_t{50000}), int64_t{100000}),
+                int64_t{0},
+                al_fx_div(al_fx_add(lnk_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(tot_ns, int64_t{50000}), int64_t{100000}),
+                out_sz,
+                al_len(obj_bytes),
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                target,
+                plan_p,
+              }, nullptr);
+            }
+          }
+        }
+      }
     }
   }
 }
