@@ -54,10 +54,10 @@
         (equal prop "fontSize") (equal prop "textDecoration") (equal prop "zIndex")
         (equal prop "textOverflow") (equal prop "wordBreak") (equal prop "borderColor")))
 
-  ;; True when a Map/Set key string is safe (non-prototype-polluting and <= 256 B).
+  ;; True when a Map/Set key string is safe (non-prototype-polluting, non-internal VM sentinel `" __*"`, and <= 256 B).
   (def v14-coll-key-ok? ((k str)) -> bool
     (and (fx<= (len k) 256) (not (bi/js-prop-forbidden? k))
-         (not (equal k " __map")) (not (equal k " __set")) (not (equal k " __promise"))))
+         (not (and (fx>= (len k) 3) (fx= (byte k 0) 32) (fx= (byte k 1) 95) (fx= (byte k 2) 95)))))
 
   ;; --- Bounded DOM Mutation V14: `insertBefore` & `removeAttribute` ---
 
@@ -362,7 +362,10 @@
          (let ((mo (funcall as-obj x)) (ao (funcall as-arr x)))
            (cond
              ((not (null mo)) (match (v14-obj-values-p mo) ((res/Err e) (res/Err e)) ((res/Ok vs) (res/Ok (funcall mk-arr vs)))))
-             ((not (null ao)) (res/Ok (funcall mk-arr ao)))
+             ((not (null ao))
+              (if (fx> (len ao) 4096)
+                (res/Err "ERR_LIMIT: Object.values exceeds 4096 entries")
+                (res/Ok (funcall mk-arr ao))))
              (t (res/Err "TypeError: Object.values requires an object")))))
         ((fx= mode 1)
          (let ((mo (funcall as-obj x)) (ao (funcall as-arr x)))
@@ -371,7 +374,9 @@
               (match (v14-obj-entries-p mo (lambda ((k str) (val v)) -> v (funcall mk-arr (vec (funcall mk-str k) val))))
                 ((res/Err e) (res/Err e)) ((res/Ok vs) (res/Ok (funcall mk-arr vs)))))
              ((not (null ao))
-              (res/Ok (funcall mk-arr (arr-entries-go ao 0 (len ao) mk-str mk-arr nil))))
+              (if (fx> (len ao) 4096)
+                (res/Err "ERR_LIMIT: Object.entries exceeds 4096 entries")
+                (res/Ok (funcall mk-arr (arr-entries-go ao 0 (len ao) mk-str mk-arr nil)))))
              (t (res/Err "TypeError: Object.entries requires an object")))))
         (t
          (if (null args) (res/Err "TypeError: Object.assign requires target")
