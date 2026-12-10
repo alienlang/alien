@@ -632,6 +632,97 @@
             (run-live-r3-reg work img-tst-plain "v21_reg_m1_drain" "m1_live_irq_drain" "120" "v21_reg_m1_live_irq_drain")
             (run-live-r3-reg work img-tst-plain "v21_reg_m2_blk" "m2_blk_init_inval_and_l2" "120" "v21_reg_m2_blk_init_inval_and_l2")))))
 
+;; Run one isolated V2.1 unified-AlienFS KVM test mode on a fresh blank Region-3 disk + TPM state and verify offline.
+(def- run-v21-afs-mode ((work str) (plain-img str) (mode str) (want str) (tag str)) -> sym (!fs !fs-ro !io !exec)
+  (let* ((k-tst (cat work "/unified_test.elf"))
+         (enc-img (cat work "/v21_" tag ".img"))
+         (tpm (cat work "/tpm_v21_" tag ".state"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (make-blank-r3-disk plain-img enc-img))
+         (_ (rm-tpm tpm))
+         (r (run-vmm work (list "--kernel" k-tst "--disk" enc-img "--cpus" "2" "--timeout" "60"
+                                "--capstone" "--tpm-file" tpm "--tpm-seed" seed
+                                "--capstone-test" mode)))
+         (o (at r 1))
+         (aosk-hex (derive-v21-aosk-key-hex (fixture-seed-bytes)))
+         (rv (sh/exec-timeout 30 nil
+               (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                     "--verify-fs-region" enc-img "--aosk-key" aosk-hex)
+               ""))
+         (ok (and (fx= (at r 0) 0)
+                  (has-sub o "CAPSTONE_V21_TPM_OK")
+                  (has-sub o want)
+                  (fx= (at rv 0) 0)
+                  (has-sub (at rv 1) "Region 3 AOSKBLK1 verified"))))
+    (report ok tag (if ok (s/trim (at rv 1)) (cat o " | " (why rv))))))
+
+;; Run live KVM V2.1 unified-AlienFS tests: full encrypted CRUD + 3963/3964/4004B boundaries + tainted-domain H1 +
+;; cold-reboot persistence + zero plaintext + offline verify + Section 2.2 auth/L5 + bseq/LBA/quota stress + crash/L2.
+(def- check-kvm-v21-unified-afs ((work str)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((k-tst (cat work "/unified_test.elf"))
+         (plain-img (cat work "/v21_uafs_plain.img"))
+         (enc-img (cat work "/v21_uafs_enc.img"))
+         (tpm (cat work "/tpm_v21_uafs.state"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (pk (sh/exec-timeout 60 nil
+               (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                     "--pack-disk" plain-img "--kernel" k-tst
+                     "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+                     "--files" (cat work "/cap_files.elf") "--display" (cat work "/cap_display.elf")
+                     "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
+                     "--svn" "2" "--variant" "normal")
+               "")))
+    (if (not (fx= (at pk 0) 0))
+      (list (report nil "v21_unified_afs_pack_disk" (why pk)))
+      (let* ((_ (make-blank-r3-disk plain-img enc-img))
+             (_ (rm-tpm tpm))
+             (r1 (run-vmm work (list "--kernel" k-tst "--disk" enc-img "--cpus" "2" "--timeout" "45"
+                                     "--capstone" "--tpm-file" tpm "--tpm-seed" seed
+                                     "--capstone-test" "afs_ops" "--script-text" "x")))
+             (o1 (at r1 1))
+             (ok1 (and (fx= (at r1 0) 0)
+                       (has-sub o1 "CAPSTONE_V21_TPM_OK")
+                       (has-sub o1 "CAPSTONE_V21_AFS_OPS_OK create=1 write4004=1 b3963=1 b3964=1 list=1 delete=1 snap=1 rights=1 taint=1")))
+             (r2 (run-vmm work (list "--kernel" k-tst "--disk" enc-img "--cpus" "2" "--timeout" "45"
+                                     "--capstone" "--tpm-file" tpm "--tpm-seed" seed
+                                     "--capstone-test" "afs_reboot" "--script-text" "x")))
+             (o2 (at r2 1))
+             (ok2 (and (fx= (at r2 0) 0)
+                       (has-sub o2 "CAPSTONE_V21_TPM_OK") (has-sub o2 "provisioned=0")
+                       (has-sub o2 "CAPSTONE_V21_AFS_REBOOT_OK list=5 read4004=1 b3963=1 b3964=1 snap=1 taint=1 post_write=1")))
+             (r3-raw (sub (read-file enc-img) (fx* 1026 4096) (fx* 2048 4096)))
+             (leak (scan-r3-plaintext r3-raw
+                     (list "v21_note.txt" "v21_snap_src.txt" "v21_temp.log" "v21-unified-create-payload"
+                           "v21-unified-write-v2" "v21-snap-before-overwrite" "v21-snap-after-overwrite"
+                           "v21-post-reboot-write-ok" "v21-snap1" "ephemeral-v21-blob"
+                           "v21_b3963.txt" "v21_b3964.txt" "v21_taint5.txt" "v21_taint4.txt"
+                           "v21-restricted-sinks5!" "v21-nosinklocal-locked"
+                           "etc/os-release" "sunset.ppm" "AOSB" "AOSL" "AOSKBLB2")))
+             (aosk-hex (derive-v21-aosk-key-hex (fixture-seed-bytes)))
+             (rv (sh/exec-timeout 30 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--verify-fs-region" enc-img "--aosk-key" aosk-hex)
+                   ""))
+             (ok-v (and (fx= (at rv 0) 0) (has-sub (at rv 1) "Region 3 AOSKBLK1 verified")
+                        (has-sub (at rv 1) "sectors)")))
+             (s-auth (run-v21-afs-mode work plain-img "afs_auth"
+                       "CAPSTONE_V21_AFS_AUTH_OK l5=4 gate=20 plan=4 fold=1 writedown=1 prov_race=1 store_fence=1"
+                       "v21_unified_afs_auth_sec22"))
+             (s-stress (run-v21-afs-mode work plain-img "afs_compact"
+                         "CAPSTONE_V21_AFS_STRESS_OK bseq_wrap=140 snap_pin=1"
+                         "v21_unified_afs_storage_stress"))
+             (s-crash (run-v21-afs-mode work plain-img "afs_cut"
+                        "CAPSTONE_V21_AFS_CRASH_OK pre_stage=1 post_stage_rb=1 commit_fault_l2=1"
+                        "v21_unified_afs_crash_reconcile")))
+        (list
+          (report ok1 "v21_unified_afs_ops_live" (if ok1 "" o1))
+          (report ok2 "v21_unified_afs_cold_reboot_persist" (if ok2 "" o2))
+          (report (equal leak "") "v21_unified_afs_zero_plaintext_r3"
+                  (if (equal leak "") "" (cat "leaked: " leak)))
+          (report ok-v "v21_unified_afs_offline_verify_aosk"
+                  (if ok-v (s/trim (at rv 1)) (why rv)))
+          s-auth s-stress s-crash)))))
+
 ;; Return the first non-flag argument as WORKDIR, or the default temp directory.
 (def- find-work ((args (list str))) -> str
   (cond
@@ -679,10 +770,13 @@
              (sts-reg (if has-kvm
                         (check-kvm-v21-audit-regressions work)
                         (progn (print "[SKIP] v21_kvm_audit_regressions: /dev/kvm not found") (list 'skip))))
+             (sts-uafs (if has-kvm
+                         (check-kvm-v21-unified-afs work)
+                         (progn (print "[SKIP] v21_kvm_unified_afs: /dev/kvm not found") (list 'skip))))
              (st-req (if has-kvm
                        (check-require-tpm-downgrade work)
                        (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
-             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 sts-e2e sts-reg (list st-req)))
+             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 sts-e2e sts-reg sts-uafs (list st-req)))
              (npass (tally all 'pass))
              (nfail (tally all 'fail))
              (nskip (tally all 'skip)))

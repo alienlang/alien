@@ -74,21 +74,27 @@ static u16 afs_path_req(u8 *b, u64 sid, const char *path) {
     return (u16)(12u + n);
 }
 
-static u32 afs_create(unsigned s, const char *path, const u8 *data, u16 dl, u64 op_id, u64 *oid) {
+static u32 afs_create_cls_sinks(unsigned s, const char *path, u32 cls, u32 sinks, const u8 *data, u16 dl, u64 op_id,
+                                u64 *oid, u64 *out_oc) {
     static u8 b[20 + 64 + 1024];
     u16 n = afs_strlen(path);
     p64(b, 0, 3ull);
-    p32(b, 8, 1u);
-    p32(b, 12, 31u);
+    p32(b, 8, cls);
+    p32(b, 12, sinks);
     w2_p16(b, 16, n);
     w2_p16(b, 18, dl);
     memcpy(b + 20, path, n);
     if (dl) memcpy(b + 20 + n, data, dl);
     u64 oc = 0;
     u32 e = afs_call(s, OP_FS_CREATE, b, (u16)(20u + n + dl), op_id, &oc, 0);
+    if (out_oc) *out_oc = oc;
     if (e == 0 && oid) *oid = g64(g_afs_rep + 72, 0);
     if (e == 0 && oc != OUTCOME_COMMITTED) return 0xfffeu;
     return e;
+}
+
+static u32 afs_create(unsigned s, const char *path, const u8 *data, u16 dl, u64 op_id, u64 *oid) {
+    return afs_create_cls_sinks(s, path, 1u, 31u, data, dl, op_id, oid, 0);
 }
 
 static u32 afs_write(unsigned s, u64 oid, const u8 *data, u16 dl, u64 op_id, u64 *rev) {
@@ -334,7 +340,267 @@ static void afs_check_pagination(unsigned init_s, unsigned ap_s, u32 *out_total)
     *out_total = c1 + c2;
 }
 
+/* Boots live V2.1 blk_drv + encrypted files (with minted REGION3 KeystoreCap attached) plus parked init / display /
+ * alien-pic domains for unified V2.1 AlienFS live KVM tests. */
+static void afs_v21_boot_svcs(unsigned *out_init, int *out_blk, int *out_files, unsigned *out_disp, unsigned *out_ap) {
+    unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
+    if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_s) < 0) test_fail("v21_afs_blk_spawn", -1);
+    test_start_smp_timer();
+    int blk_s = test_wait_svc_ready(DOM_BLK_DRV, 5000);
+    if (blk_s < 0) test_fail("v21_afs_blk_rdy", blk_s);
+    if (spawn_from_snapshot(DOM_FILES, (int)init_s) < 0) test_fail("v21_afs_files_spawn", -1);
+    int fs_slot = find_live_slot_by_dom_id(DOM_FILES);
+    if (fs_slot < 0) test_fail("v21_afs_files_slot", fs_slot);
+    u64 fcap = kkeystore_test_mint_files_cap(doms[(unsigned)fs_slot].dom_gen);
+    if (fcap == 0ull) test_fail("v21_afs_mint_cap", 0);
+    u8 att[8];
+    p64(att, 0, fcap);
+    u32 aerr = afs_call(init_s, 0x0107u, att, 8u, 99ull, 0, 0);
+    if (aerr != 0) test_fail("v21_afs_attach", (i64)aerr);
+    int files_s = test_wait_svc_ready(DOM_FILES, 15000);
+    if (files_s < 0) test_fail("v21_afs_files_rdy", files_s);
+    unsigned disp_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
+    __atomic_store_n(&doms[disp_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
+    doms[disp_s].ready_ver = 1ull;
+    unsigned ap_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    *out_init = init_s;
+    *out_blk = blk_s;
+    *out_files = files_s;
+    *out_disp = disp_s;
+    *out_ap = ap_s;
+}
+
+/* Spawns a fresh V2.1 DOM_FILES generation, mints+attaches its REGION3 KeystoreCap, and waits for SYS_SVC_READY. */
+static int afs_v21_respawn_files(unsigned init_s) {
+    if (spawn_from_snapshot(DOM_FILES, (int)init_s) < 0) test_fail("v21_afs_respawn", -1);
+    int fs_slot = find_live_slot_by_dom_id(DOM_FILES);
+    if (fs_slot < 0) test_fail("v21_afs_respawn_slot", fs_slot);
+    u64 fcap = kkeystore_test_mint_files_cap(doms[(unsigned)fs_slot].dom_gen);
+    if (fcap == 0ull) test_fail("v21_afs_respawn_cap", 0);
+    u8 att[8];
+    p64(att, 0, fcap);
+    u32 aerr = afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 99ull, 0, 0);
+    if (aerr != 0) test_fail("v21_afs_respawn_attach", (i64)aerr);
+    int files_s = test_wait_svc_ready(DOM_FILES, 15000);
+    if (files_s < 0) test_fail("v21_afs_respawn_rdy", files_s);
+    return files_s;
+}
+
+/* Live KVM V2.1 unified-AlienFS test: full encrypted OP_FS_CREATE, OP_FS_WRITE (incl. exact 3963 B 1:BLOB,
+ * 3964 B AOSKBLB2, and 4004 B boundaries), OP_FS_LIST (8 B + 24 B seek + stale gen), OP_FS_READ,
+ * OP_FS_SNAP_CREATE/READ, OP_FS_DELETE, MIR rights/ABI denials, and Section 2.2 tainted-domain enforcement. */
+static _Noreturn void afs_v21_test_ops(void) {
+    unsigned init_s = 0, disp_s = 0, ap_s = 0;
+    int blk_s = -1, files_s = -1;
+    afs_v21_boot_svcs(&init_s, &blk_s, &files_s, &disp_s, &ap_s);
+    (void)disp_s;
+    static u8 pat4004[4004];
+    afs_pattern(pat4004, 4004u, 21u);
+
+    u64 oid1 = 0, oid2 = 0, oid3 = 0, rev = 0, snid = 0;
+    u32 dl = 0, rl = 0;
+    static const char c1[] = "v21-unified-create-payload\n";
+    static const char w2[] = "v21-unified-write-v2-secret!";
+    static const char s_pre[] = "v21-snap-before-overwrite\n";
+    static const char s_post[] = "v21-snap-after-overwrite!!\n";
+    static const char tmp_d[] = "ephemeral-v21-blob";
+    u8 b[64];
+
+    if (afs_create(init_s, "v21_note.txt", (const u8 *)c1, 27u, 9801, &oid1) != 0 || oid1 != 1ull)
+        test_fail("v21_ops_create1", (i64)oid1);
+    if (afs_call(init_s, OP_FS_STAT, b, afs_path_req(b, 3, "v21_note.txt"), 9802, 0, 0) != 0 ||
+        g64(g_afs_rep + 72, 0) != 1ull || g64(g_afs_rep + 72, 8) != 27ull || g64(g_afs_rep + 72, 16) != 1ull)
+        test_fail("v21_ops_stat1", 0);
+    if (afs_read(init_s, "v21_note.txt", 9803, &dl) != 0 || dl != 27u || !mem_eq(g_afs_rep + 76, (const u8 *)c1, 27u))
+        test_fail("v21_ops_read1", (i64)dl);
+
+    if (afs_write(init_s, oid1, (const u8 *)w2, 28u, 9804, &rev) != 0 || rev != 2ull)
+        test_fail("v21_ops_write1", (i64)rev);
+    if (afs_read(init_s, "v21_note.txt", 9805, &dl) != 0 || dl != 28u || !mem_eq(g_afs_rep + 76, (const u8 *)w2, 28u))
+        test_fail("v21_ops_read2", (i64)dl);
+
+    if (afs_create(ap_s, "v21_snap_src.txt", (const u8 *)s_pre, 26u, 9806, &oid2) != 0 || oid2 != 2ull)
+        test_fail("v21_ops_create2", (i64)oid2);
+    if (afs_snap_create(init_s, "v21-snap1", 9807, &snid) != 0 || snid != 1ull)
+        test_fail("v21_ops_snap_create", (i64)snid);
+
+    /* Write max 4,004 B payload to oid1 (exercises AOSKBLB2 + afs_blob_check + CRC32C). */
+    if (afs_write(init_s, oid1, pat4004, 4004u, 9808, &rev) != 0 || rev != 3ull)
+        test_fail("v21_ops_write4004", (i64)rev);
+    if (afs_read(init_s, "v21_note.txt", 9809, &dl) != 0 || dl != 4004u || !mem_eq(g_afs_rep + 76, pat4004, 4004u))
+        test_fail("v21_ops_read4004", (i64)dl);
+
+    /* Overwrite oid2 after snapshot and confirm live vs historical snapshot divergence. */
+    if (afs_write(ap_s, oid2, (const u8 *)s_post, 27u, 9810, &rev) != 0 || rev != 2ull)
+        test_fail("v21_ops_write2", (i64)rev);
+    if (afs_read(init_s, "v21_snap_src.txt", 9811, &dl) != 0 || dl != 27u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)s_post, 27u))
+        test_fail("v21_ops_read_live2", (i64)dl);
+    if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, snid, oid2, 24, 9812, 0, 0) != 0 ||
+        cap_rd_u16(g_afs_rep + 72, 0) != 26u || !mem_eq(g_afs_rep + 76, (const u8 *)s_pre, 26u))
+        test_fail("v21_ops_snap_read", 0);
+
+    /* Create oid3, verify 8 B + 24 B seek OP_FS_LIST + stale gen refusal, then delete oid3. */
+    if (afs_create(init_s, "v21_temp.log", (const u8 *)tmp_d, 18u, 9813, &oid3) != 0 || oid3 != 3ull)
+        test_fail("v21_ops_create3", (i64)oid3);
+    if (afs_oid_req(init_s, OP_FS_LIST, 3, 0, 0, 8, 9814, 0, &rl) != 0 || g32(g_afs_rep + 72, 0) != 3u)
+        test_fail("v21_ops_list8", (i64)g32(g_afs_rep + 72, 0));
+    u64 gen = afs_store_gen(ap_s);
+    if (gen == 0ull || g32(g_afs_rep + 72, 16) != 3u) test_fail("v21_ops_list24", (i64)gen);
+    if (afs_oid_req(ap_s, OP_FS_LIST, 3, 1, gen + 1ull, 24, 9815, 0, 0) != CAP_ERR_STALE)
+        test_fail("v21_ops_list_stale", 0);
+    if (afs_oid_req(ap_s, OP_FS_LIST, 3, 1, gen, 24, 9816, 0, 0) != 0 || g32(g_afs_rep + 72, 16) != 2u ||
+        g64(g_afs_rep + 72, 24) != 2ull)
+        test_fail("v21_ops_list_seek", (i64)g32(g_afs_rep + 72, 16));
+    if (afs_oid_req(init_s, OP_FS_DELETE, 3, oid3, 0, 16, 9817, 0, 0) != 0) test_fail("v21_ops_del3", 0);
+    if (afs_read(init_s, "v21_temp.log", 9818, 0) != CAP_ERR_ENOENT) test_fail("v21_ops_del3_gone", 0);
+    if (afs_oid_req(init_s, OP_FS_LIST, 3, 0, 0, 8, 9819, 0, 0) != 0 || g32(g_afs_rep + 72, 0) != 2u)
+        test_fail("v21_ops_list_after_del", (i64)g32(g_afs_rep + 72, 0));
+
+    /* Rights & ABI denials through MIR leaves afs_label_ok / afs_mutate_ok / afs_visible. */
+    static u8 big4005[4005];
+    if (afs_create(init_s, "../bad", (const u8 *)"x", 1u, 9820, 0) != CAP_ERR_ARG)
+        test_fail("v21_ops_bad_label", 0);
+    if (afs_write(init_s, oid1, big4005, 4005u, 9821, 0) != CAP_ERR_ARG) test_fail("v21_ops_write_env", 0);
+    if (afs_create(init_s, "big.log", big4005, 1025u, 9825, 0) != CAP_ERR_SIZE) test_fail("v21_ops_create_size", 0);
+    u8 w2b[24];
+    p64(w2b, 0, 2ull);
+    p64(w2b, 8, 1ull);
+    w2_p16(w2b, 16, 1u);
+    w2_p16(w2b, 18, 0u);
+    w2b[20] = 'x';
+    if (afs_call(ap_s, OP_FS_WRITE, w2b, 21u, 9822, 0, 0) != CAP_ERR_RIGHTS) test_fail("v21_ops_deny_sp2_wr", 0);
+    if (afs_call(init_s, OP_FS_READ, b, afs_path_req(b, 2, "sunset.ppm"), 9823, 0, 0) != CAP_ERR_RIGHTS)
+        test_fail("v21_ops_deny_sp2_rd", 0);
+    if (afs_oid_req(init_s, OP_FS_LIST, 2, 0, 0, 8, 9824, 0, 0) != CAP_ERR_RIGHTS)
+        test_fail("v21_ops_deny_sp2_ls", 0);
+
+    /* M1 #5: exact AOSKBLB2 boundary at 3,963 B (zero-gap 1:BLOB) and 3,964 B (minimum canonical AOSKBLB2). */
+    static u8 pat3963[3963], pat3964[3964];
+    afs_pattern(pat3963, 3963u, 39u);
+    afs_pattern(pat3964, 3964u, 64u);
+    u64 oid3963 = 0, oid3964 = 0;
+    if (afs_create(init_s, "v21_b3963.txt", (const u8 *)"b", 1u, 9826, &oid3963) != 0)
+        test_fail("v21_ops_cr3963", 0);
+    if (afs_write(init_s, oid3963, pat3963, 3963u, 9827, &rev) != 0 || rev != 2ull)
+        test_fail("v21_ops_wr3963", (i64)rev);
+    if (afs_read(init_s, "v21_b3963.txt", 9828, &dl) != 0 || dl != 3963u || !mem_eq(g_afs_rep + 76, pat3963, 3963u))
+        test_fail("v21_ops_rd3963", (i64)dl);
+    if (afs_create(init_s, "v21_b3964.txt", (const u8 *)"c", 1u, 9829, &oid3964) != 0)
+        test_fail("v21_ops_cr3964", 0);
+    if (afs_write(init_s, oid3964, pat3964, 3964u, 9830, &rev) != 0 || rev != 2ull)
+        test_fail("v21_ops_wr3964", (i64)rev);
+    if (afs_read(init_s, "v21_b3964.txt", 9831, &dl) != 0 || dl != 3964u || !mem_eq(g_afs_rep + 76, pat3964, 3964u))
+        test_fail("v21_ops_rd3964", (i64)dl);
+
+    /* H1: real Section 2.2 tainted-domain enforcement in V2.1 mode (no dom_sinks_ceil=63 fallback!).
+     *   (a) hwm=2 writer sends OP_FS_CREATE sid=3 cls=1 sinks=63 -> write-down refused (CAP_ERR_RIGHTS, no mutation).
+     *   (b) hwm=1, sinks_ceil=5 writer sends OP_FS_CREATE sid=3 cls=1 sinks=63 -> tightened to sinks=5; reading it
+     *       into an untainted domain folds dom_hwm>=1 and dom_sinks_ceil==5 via kernel reply-descriptor folding!
+     *   (c) hwm=1, sinks_ceil=0 writer sends OP_FS_CREATE sid=3 cls=1 sinks=63 -> tightened to sinks=0 (never widened
+     *       to 63!), so OP_FS_READ/OP_FS_STAT return CAP_ERR_ENOENT (lacks SINK-LOCAL). */
+    u32 ap_hwm0 = doms[ap_s].dom_hwm, ap_sk0 = doms[ap_s].dom_sinks_ceil;
+    u64 gen_wd = g_afs_store_gen;
+    doms[ap_s].dom_hwm = 2u;
+    doms[ap_s].dom_sinks_ceil = 63u;
+    if (afs_create_cls_sinks(ap_s, "v21_wd_deny.txt", 1u, 63u, (const u8 *)"wd", 2u, 9832, 0, 0) != CAP_ERR_RIGHTS ||
+        g_afs_store_gen != gen_wd)
+        test_fail("v21_ops_h1_writedown", (i64)g_afs_store_gen);
+    if (afs_read(init_s, "v21_wd_deny.txt", 9833, 0) != CAP_ERR_ENOENT) test_fail("v21_ops_h1_wd_gone", 0);
+
+    static const char t5_body[] = "v21-restricted-sinks5!";
+    doms[ap_s].dom_hwm = 1u;
+    doms[ap_s].dom_sinks_ceil = 5u;
+    if (afs_create_cls_sinks(ap_s, "v21_taint5.txt", 1u, 63u, (const u8 *)t5_body, 22u, 9834, 0, 0) != 0)
+        test_fail("v21_ops_h1_taint5_cr", 0);
+    doms[init_s].dom_hwm = 0u;
+    doms[init_s].dom_sinks_ceil = 63u;
+    if (afs_read(init_s, "v21_taint5.txt", 9835, &dl) != 0 || dl != 22u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)t5_body, 22u))
+        test_fail("v21_ops_h1_taint5_rd", (i64)dl);
+    if (doms[init_s].dom_hwm < 1u || doms[init_s].dom_sinks_ceil != 5u)
+        test_fail("v21_ops_h1_taint5_fold", (i64)((doms[init_s].dom_hwm << 8) | doms[init_s].dom_sinks_ceil));
+
+    static const char t4_body[] = "v21-nosinklocal-locked";
+    doms[ap_s].dom_hwm = 1u;
+    doms[ap_s].dom_sinks_ceil = 4u; /* SINK-IPC-LOCAL only (no SINK-LOCAL bit 0): never widened to 31/63! */
+    if (afs_create_cls_sinks(ap_s, "v21_taint4.txt", 1u, 63u, (const u8 *)t4_body, 22u, 9836, 0, 0) != 0)
+        test_fail("v21_ops_h1_taint4_cr", 0);
+    /* With dom_sinks_ceil == 0 (lacks SINK-IPC-LOCAL), kernel cap_egress_allowed itself denies IPC send! */
+    doms[ap_s].dom_sinks_ceil = 0u;
+    if (afs_create_cls_sinks(ap_s, "v21_taint0.txt", 1u, 63u, (const u8 *)t4_body, 22u, 9837, 0, 0) !=
+        AFS_SEND_ERR(AOS_EPERM))
+        test_fail("v21_ops_h1_taint0_egress", 0);
+    doms[ap_s].dom_hwm = ap_hwm0;
+    doms[ap_s].dom_sinks_ceil = ap_sk0;
+    if (afs_read(ap_s, "v21_taint4.txt", 9838, 0) != CAP_ERR_ENOENT) test_fail("v21_ops_h1_taint4_rd", 0);
+    if (afs_call(ap_s, OP_FS_STAT, b, afs_path_req(b, 3, "v21_taint4.txt"), 9839, 0, 0) != CAP_ERR_ENOENT)
+        test_fail("v21_ops_h1_taint4_st", 0);
+
+    test_stop_smp_timer();
+    print("CAPSTONE_V21_AFS_OPS_OK create=1 write4004=1 b3963=1 b3964=1 list=1 delete=1 snap=1 rights=1 taint=1\n");
+    poweroff(0);
+}
+
+/* Cold-reboot verification of encrypted state written by afs_v21_test_ops (incl. 3963/3964 B boundary,
+ * persistent restricted taint labels sinks=5 and sinks=0) plus post-reboot encrypted OP_FS_WRITE. */
+static _Noreturn void afs_v21_test_reboot(void) {
+    unsigned init_s = 0, disp_s = 0, ap_s = 0;
+    int blk_s = -1, files_s = -1;
+    afs_v21_boot_svcs(&init_s, &blk_s, &files_s, &disp_s, &ap_s);
+    (void)disp_s;
+    static u8 pat4004[4004], pat3963[3963], pat3964[3964];
+    afs_pattern(pat4004, 4004u, 21u);
+    afs_pattern(pat3963, 3963u, 39u);
+    afs_pattern(pat3964, 3964u, 64u);
+    static const char s_pre[] = "v21-snap-before-overwrite\n";
+    static const char s_post[] = "v21-snap-after-overwrite!!\n";
+    static const char s_rb[] = "v21-post-reboot-write-ok!\n";
+    static const char t5_body[] = "v21-restricted-sinks5!";
+    u32 dl = 0;
+    u64 rev = 0;
+
+    /* H1 cold-reboot persistence: fresh untainted init_s reads v21_taint5.txt and MUST fold hwm>=1, sinks_ceil==5! */
+    if (doms[init_s].dom_hwm != 0u || doms[init_s].dom_sinks_ceil != 63u)
+        test_fail("v21_rb_init_clean", (i64)doms[init_s].dom_sinks_ceil);
+    if (afs_read(init_s, "v21_taint5.txt", 9848, &dl) != 0 || dl != 22u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)t5_body, 22u))
+        test_fail("v21_rb_taint5_rd", (i64)dl);
+    if (doms[init_s].dom_hwm < 1u || doms[init_s].dom_sinks_ceil != 5u)
+        test_fail("v21_rb_taint5_fold", (i64)((doms[init_s].dom_hwm << 8) | doms[init_s].dom_sinks_ceil));
+    if (afs_read(ap_s, "v21_taint4.txt", 9849, 0) != CAP_ERR_ENOENT) test_fail("v21_rb_taint4_hidden", 0);
+
+    /* Visible objects = 5 (v21_note, v21_snap_src, v21_b3963, v21_b3964, v21_taint5; v21_taint4 hidden!). */
+    if (afs_oid_req(init_s, OP_FS_LIST, 3, 0, 0, 8, 9850, 0, 0) != 0 || g32(g_afs_rep + 72, 0) != 5u)
+        test_fail("v21_rb_list8", (i64)g32(g_afs_rep + 72, 0));
+    u64 gen = afs_store_gen(init_s);
+    if (gen == 0ull || g32(g_afs_rep + 72, 16) != 5u) test_fail("v21_rb_list24", (i64)gen);
+    if (afs_read(init_s, "v21_note.txt", 9851, &dl) != 0 || dl != 4004u || !mem_eq(g_afs_rep + 76, pat4004, 4004u))
+        test_fail("v21_rb_read4004", (i64)dl);
+    if (afs_read(init_s, "v21_b3963.txt", 9857, &dl) != 0 || dl != 3963u || !mem_eq(g_afs_rep + 76, pat3963, 3963u))
+        test_fail("v21_rb_read3963", (i64)dl);
+    if (afs_read(init_s, "v21_b3964.txt", 9858, &dl) != 0 || dl != 3964u || !mem_eq(g_afs_rep + 76, pat3964, 3964u))
+        test_fail("v21_rb_read3964", (i64)dl);
+    if (afs_read(init_s, "v21_snap_src.txt", 9852, &dl) != 0 || dl != 27u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)s_post, 27u))
+        test_fail("v21_rb_read2", (i64)dl);
+    if (afs_read(init_s, "v21_temp.log", 9853, 0) != CAP_ERR_ENOENT) test_fail("v21_rb_del_gone", 0);
+    if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, 1, 2, 24, 9854, 0, 0) != 0 ||
+        cap_rd_u16(g_afs_rep + 72, 0) != 26u || !mem_eq(g_afs_rep + 76, (const u8 *)s_pre, 26u))
+        test_fail("v21_rb_snap", 0);
+    if (afs_write(ap_s, 2ull, (const u8 *)s_rb, 26u, 9855, &rev) != 0 || rev != 3ull)
+        test_fail("v21_rb_write2", (i64)rev);
+    if (afs_read(init_s, "v21_snap_src.txt", 9856, &dl) != 0 || dl != 26u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)s_rb, 26u))
+        test_fail("v21_rb_read2_post", (i64)dl);
+
+    test_stop_smp_timer();
+    print("CAPSTONE_V21_AFS_REBOOT_OK list=5 read4004=1 b3963=1 b3964=1 snap=1 taint=1 post_write=1\n");
+    poweroff(0);
+}
+
 static _Noreturn void afs_test_ops(void) {
+    if (afs_is_v21_tpm_mode()) afs_v21_test_ops();
     unsigned init_s = 0, disp_s = 0;
     int blk_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, 0, &files_s, &disp_s);
@@ -402,7 +668,95 @@ static void afs_check_failed_flush(unsigned init_s, int *files_s) {
     if (afs_create(init_s, "ff2.log", (const u8 *)"ff22", 4, 9583, 0) != 0) test_fail("afs_ff_after", 0);
 }
 
+/* Live KVM V2.1 crash-recovery & L2 commit-fault regression through unified v21_publish_state:
+ *   4a: crash between superblock write+flush and KS_OP_AOSK_STAGE_ROOT -> RECONCILE recovery to prior committed gen;
+ *   4b: crash between KS_OP_AOSK_STAGE_ROOT and KS_OP_AOSK_COMMIT -> RECONCILE recovery to prior committed gen;
+ *   L2: fatal KS_OP_AOSK_COMMIT fault -> STORE_FENCE + clean SYS_EXIT releasing tx ownership for respawn + RECONCILE. */
+static _Noreturn void afs_v21_test_crash(void) {
+    unsigned init_s = 0, disp_s = 0, ap_s = 0;
+    int blk_s = -1, files_s = -1;
+    afs_v21_boot_svcs(&init_s, &blk_s, &files_s, &disp_s, &ap_s);
+    (void)disp_s;
+    (void)ap_s;
+    static const char v1_d[] = "v21-crash-v1-initial!";
+    static const char v2_pre[] = "v21-crash-v2-prestage";
+    static const char v2_ok[] = "v21-crash-v2-after4a!";
+    static const char v3_stg[] = "v21-crash-v3-staged!!";
+    static const char v3_ok[] = "v21-crash-v3-after4b!";
+    static const char v4_fail[] = "v21-crash-v4-comfail!";
+    static const char v5_fin[] = "v21-crash-v5-final-ok";
+    u64 oid = 0, rev = 0;
+    u32 dl = 0;
+    if (afs_create(init_s, "crash.txt", (const u8 *)v1_d, 21u, 9500, &oid) != 0 || oid != 1ull)
+        test_fail("v21_cr_init", (i64)oid);
+    u64 g0 = afs_store_gen(init_s);
+
+    /* 4a: crash between superblock write+flush and KS_OP_AOSK_STAGE_ROOT -> clean recovery to prior gen g0 / v1_d. */
+    g_test_v21_ks_cut_op = KS_OP_AOSK_STAGE_ROOT;
+    u32 e = afs_write(init_s, oid, (const u8 *)v2_pre, 21u, 9501, 0);
+    g_test_v21_ks_cut_op = 0u;
+    if (e == 0) test_fail("v21_cr4a_acked", 0);
+    afs_wait_files_dead();
+    if (!g_afs_fence) test_fail("v21_cr4a_fence", 0);
+    files_s = afs_v21_respawn_files(init_s);
+    if (g_afs_fence || afs_store_gen(init_s) != g0) test_fail("v21_cr4a_gen", (i64)afs_store_gen(init_s));
+    if (afs_read(init_s, "crash.txt", 9502, &dl) != 0 || dl != 21u || !mem_eq(g_afs_rep + 76, (const u8 *)v1_d, 21u))
+        test_fail("v21_cr4a_read", (i64)dl);
+    if (afs_write(init_s, oid, (const u8 *)v2_ok, 21u, 9503, &rev) != 0 || rev != 2ull)
+        test_fail("v21_cr4a_postwr", (i64)rev);
+    u64 g1 = afs_store_gen(init_s);
+    if (g1 != g0 + 1ull) test_fail("v21_cr4a_g1", (i64)g1);
+
+    /* 4b: crash between KS_OP_AOSK_STAGE_ROOT and KS_OP_AOSK_COMMIT -> clean RECONCILE recovery to prior gen g1. */
+    g_test_v21_ks_cut_op = KS_OP_AOSK_COMMIT;
+    e = afs_write(init_s, oid, (const u8 *)v3_stg, 21u, 9504, 0);
+    g_test_v21_ks_cut_op = 0u;
+    if (e == 0) test_fail("v21_cr4b_acked", 0);
+    afs_wait_files_dead();
+    if (!g_afs_fence) test_fail("v21_cr4b_fence", 0);
+    files_s = afs_v21_respawn_files(init_s);
+    if (g_afs_fence || afs_store_gen(init_s) != g1) test_fail("v21_cr4b_gen", (i64)afs_store_gen(init_s));
+    if (afs_read(init_s, "crash.txt", 9505, &dl) != 0 || dl != 21u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)v2_ok, 21u))
+        test_fail("v21_cr4b_read", (i64)dl);
+    if (afs_write(init_s, oid, (const u8 *)v3_ok, 21u, 9506, &rev) != 0 || rev != 3ull)
+        test_fail("v21_cr4b_postwr", (i64)rev);
+    u64 g2 = afs_store_gen(init_s);
+    if (g2 != g1 + 1ull) test_fail("v21_cr4b_g2", (i64)g2);
+
+    /* L2: fatal KS_OP_AOSK_COMMIT store fault -> CAP32_OP_STORE_FENCE + clean SYS_EXIT releasing tx ownership. */
+    g_test_v21_ks_fail_op = KS_OP_AOSK_COMMIT;
+    u64 oc = 0;
+    u8 wb[20 + 21];
+    p64(wb, 0, 3ull);
+    p64(wb, 8, oid);
+    w2_p16(wb, 16, 21u);
+    w2_p16(wb, 18, 0u);
+    memcpy(wb + 20, v4_fail, 21u);
+    e = afs_call(init_s, OP_FS_WRITE, wb, sizeof wb, 9508, &oc, 0);
+    g_test_v21_ks_fail_op = 0u;
+    if (e != CAP_ERR_DEV_FAULT || oc != OUTCOME_ISSUED_INDETERMINATE)
+        test_fail("v21_l2_err", (i64)((e << 8) | oc));
+    afs_wait_files_dead(); /* proves Files exited cleanly instead of staying wedged on an active tx */
+    if (!g_afs_fence) test_fail("v21_l2_fence", 0);
+    files_s = afs_v21_respawn_files(init_s);
+    if (g_afs_fence || afs_store_gen(init_s) != g2) test_fail("v21_l2_recover", (i64)afs_store_gen(init_s));
+    if (afs_read(init_s, "crash.txt", 9509, &dl) != 0 || dl != 21u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)v3_ok, 21u))
+        test_fail("v21_l2_priord", (i64)dl);
+    if (afs_write(init_s, oid, (const u8 *)v5_fin, 21u, 9510, &rev) != 0 || rev != 4ull)
+        test_fail("v21_l2_postwr", (i64)rev);
+    if (afs_read(init_s, "crash.txt", 9511, &dl) != 0 || dl != 21u ||
+        !mem_eq(g_afs_rep + 76, (const u8 *)v5_fin, 21u))
+        test_fail("v21_l2_postrd", (i64)dl);
+
+    test_stop_smp_timer();
+    print("CAPSTONE_V21_AFS_CRASH_OK pre_stage=1 post_stage_rb=1 commit_fault_l2=1\n");
+    poweroff(0);
+}
+
 static _Noreturn void afs_test_cut(void) {
+    if (afs_is_v21_tpm_mode()) afs_v21_test_crash();
     unsigned init_s = 0, disp_s = 0;
     int blk_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, 0, &files_s, &disp_s);
@@ -449,9 +803,102 @@ static _Noreturn void afs_test_cut(void) {
     poweroff(0);
 }
 
+/* Live KVM V2.1 storage stress regression (M1 #1, #2, #3):
+ *   1. bseq cursor wrapping past 254 (140 overwrites = 280+ bseq allocations) with verified readback;
+ *   2. freed LBA reuse across GC cycles while snapshot pins both an overwritten blob and a deleted blob alive;
+ *   3. V21_MAX_LIVE_BLKS (24) quota -> clean CAP_ERR_QUOTA refusal + exact state rollback (S restored from B). */
+static _Noreturn void afs_v21_test_storage_stress(void) {
+    unsigned init_s = 0, disp_s = 0, ap_s = 0;
+    int blk_s = -1, files_s = -1;
+    afs_v21_boot_svcs(&init_s, &blk_s, &files_s, &disp_s, &ap_s);
+    (void)disp_s;
+    (void)ap_s;
+    static u8 pat_a0[300], pat_b0[300], pat_cur[300], pat_q[64];
+    afs_pattern(pat_a0, 300u, 101u);
+    afs_pattern(pat_b0, 300u, 202u);
+
+    u64 oid_a = 0, oid_b = 0, snid = 0, rev = 0;
+    u32 dl = 0;
+    if (afs_create(init_s, "pin_a.txt", pat_a0, 300u, 9600, &oid_a) != 0 || oid_a != 1ull)
+        test_fail("v21_st_cr_a", (i64)oid_a);
+    if (afs_create(init_s, "pin_b.txt", pat_b0, 300u, 9601, &oid_b) != 0 || oid_b != 2ull)
+        test_fail("v21_st_cr_b", (i64)oid_b);
+    if (afs_snap_create(init_s, "s_pin", 9602, &snid) != 0 || snid != 1ull) test_fail("v21_st_snap", (i64)snid);
+    if (afs_oid_req(init_s, OP_FS_DELETE, 3, oid_b, 0, 16, 9603, 0, 0) != 0) test_fail("v21_st_del_b", 0);
+
+    /* 140 overwrites = 280 new bseq allocations (1 blob + 1 ckpt each) -> wraps bseq past 254 -> 1 and reuses
+     * freed LBAs across dozens of GC cycles while s_pin keeps pat_a0 and pat_b0 alive. */
+    for (u32 i = 0; i < 140u; ++i) {
+        afs_pattern(pat_cur, 300u, 1000u + i);
+        if (afs_write(init_s, oid_a, pat_cur, 300u, 9610u + i, &rev) != 0 || rev != (u64)(i + 2u))
+            test_fail("v21_st_wrap_wr", (i64)i);
+        if ((i % 20u) == 19u || i == 139u) {
+            if (afs_read(init_s, "pin_a.txt", 9760u + i, &dl) != 0 || dl != 300u ||
+                !mem_eq(g_afs_rep + 76, pat_cur, 300u))
+                test_fail("v21_st_wrap_rd", (i64)i);
+            if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, snid, oid_a, 24, 9780u + i, 0, 0) != 0 ||
+                cap_rd_u16(g_afs_rep + 72, 0) != 300u || !mem_eq(g_afs_rep + 76, pat_a0, 300u))
+                test_fail("v21_st_snap_a", (i64)i);
+            if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, snid, oid_b, 24, 9800u + i, 0, 0) != 0 ||
+                cap_rd_u16(g_afs_rep + 72, 0) != 300u || !mem_eq(g_afs_rep + 76, pat_b0, 300u))
+                test_fail("v21_st_snap_b", (i64)i);
+        }
+    }
+    if (afs_read(init_s, "pin_b.txt", 9820, 0) != CAP_ERR_ENOENT) test_fail("v21_st_b_gone", 0);
+
+    /* M1 #3: fill remaining live blocks until V21_MAX_LIVE_BLKS (24) returns clean CAP_ERR_QUOTA + rollback. */
+    u32 made = 0;
+    u64 first_q_oid = 0, last_q_oid = 0;
+    for (u32 i = 0; i < 24u; ++i) {
+        char nm[8] = {'q', (char)('0' + i / 10u), (char)('0' + i % 10u), '.', 't', 'x', 't', 0};
+        afs_pattern(pat_q, 64u, 2000u + i);
+        u64 qoid = 0, qoc = 0;
+        u32 qe = afs_create_cls_sinks(init_s, nm, 1u, 31u, pat_q, 64u, 9830u + i, &qoid, &qoc);
+        if (qe == CAP_ERR_QUOTA) {
+            if (qoc != OUTCOME_CLEAN_NONE) test_fail("v21_st_quota_oc", (i64)qoc);
+            break;
+        }
+        if (qe != 0) test_fail("v21_st_quota_cr", (i64)((i << 16) | qe));
+        if (made == 0u) first_q_oid = qoid;
+        last_q_oid = qoid;
+        made++;
+    }
+    if (made < 15u || made >= 24u) test_fail("v21_st_quota_cnt", (i64)made);
+    u64 gen_q = afs_store_gen(init_s);
+    u64 ov_oc = 0;
+    afs_pattern(pat_q, 64u, 2999u);
+    if (afs_create_cls_sinks(init_s, "quota_over.txt", 1u, 31u, pat_q, 64u, 9860, 0, &ov_oc) != CAP_ERR_QUOTA ||
+        ov_oc != OUTCOME_CLEAN_NONE || afs_store_gen(init_s) != gen_q)
+        test_fail("v21_st_quota_refuse", (i64)ov_oc);
+    if (afs_read(init_s, "quota_over.txt", 9861, 0) != CAP_ERR_ENOENT) test_fail("v21_st_quota_rollback", 0);
+    if (afs_oid_req(init_s, OP_FS_LIST, 3, 0, 0, 8, 9862, 0, 0) != 0 || g32(g_afs_rep + 72, 0) != 1u + made)
+        test_fail("v21_st_quota_list", (i64)g32(g_afs_rep + 72, 0));
+
+    /* Delete one object to reclaim a live block slot, then create a new object and confirm rolled-back next_oid. */
+    if (afs_oid_req(init_s, OP_FS_DELETE, 3, first_q_oid, 0, 16, 9863, 0, 0) != 0) test_fail("v21_st_quota_del", 0);
+    u64 post_oid = 0;
+    if (afs_create(init_s, "after_quota.txt", pat_q, 64u, 9864, &post_oid) != 0 || post_oid != last_q_oid + 1ull)
+        test_fail("v21_st_quota_after", (i64)post_oid);
+    if (afs_read(init_s, "after_quota.txt", 9865, &dl) != 0 || dl != 64u || !mem_eq(g_afs_rep + 76, pat_q, 64u))
+        test_fail("v21_st_quota_after_rd", (i64)dl);
+    if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, snid, oid_a, 24, 9866, 0, 0) != 0 ||
+        cap_rd_u16(g_afs_rep + 72, 0) != 300u || !mem_eq(g_afs_rep + 76, pat_a0, 300u))
+        test_fail("v21_st_snap_a_final", 0);
+    if (afs_oid_req(init_s, OP_FS_SNAP_READ, 3, snid, oid_b, 24, 9867, 0, 0) != 0 ||
+        cap_rd_u16(g_afs_rep + 72, 0) != 300u || !mem_eq(g_afs_rep + 76, pat_b0, 300u))
+        test_fail("v21_st_snap_b_final", 0);
+
+    test_stop_smp_timer();
+    print("CAPSTONE_V21_AFS_STRESS_OK bseq_wrap=140 snap_pin=1 quota_made=");
+    num(made);
+    print(" quota_rollback=1\n");
+    poweroff(0);
+}
+
 /* Compaction is triggered naturally (no guest knob): writes of fresh content fill the ring and the blob index until
  * Files compacts; a compaction shows as a second committed store generation within one write. */
 static _Noreturn void afs_test_compact(void) {
+    if (afs_is_v21_tpm_mode()) afs_v21_test_storage_stress();
     unsigned init_s = 0, disp_s = 0;
     int blk_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, 0, &files_s, &disp_s);
@@ -515,6 +962,7 @@ static _Noreturn void afs_test_compact(void) {
 
 /* Cold-boot replay check of the state written by modes 193 and 195 (canonical Checkpoint replay after compaction). */
 static _Noreturn void afs_test_reboot(void) {
+    if (afs_is_v21_tpm_mode()) afs_v21_test_reboot();
     unsigned init_s = 0, disp_s = 0;
     int blk_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, 0, &files_s, &disp_s);
@@ -1773,11 +2221,185 @@ static int afs_check_frontier(unsigned init_s, int files_s) {
     return fs;
 }
 
+/* Sends a raw malformed OP_FS_ATTACH_KEYSTORE envelope from init_s to Files during bootstrap (L5 regression). */
+static u32 afs_v21_send_bad_attach(unsigned init_s, u16 err_code, u16 flags, u8 tail_byte, u64 ks_cap, u64 op_id) {
+    static u8 pg[4096];
+    u64 tx_va = U_HEAP + 102ull * PG;
+    (void)sys_mem_cap(init_s, SYS_MEM_UNMAP, tx_va, 1);
+    if (sys_mem_cap(init_s, SYS_MEM_ALLOC_PAGES, tx_va, 1) != 1) test_fail("v21_l5_alloc", -1);
+    memset(pg, 0, sizeof pg);
+    struct cap_ipc_env *env = (struct cap_ipc_env *)pg;
+    env->magic = CAP_IPC_MAGIC_LE;
+    env->version = 1u;
+    env->opcode = OP_FS_ATTACH_KEYSTORE;
+    env->err_code = err_code;
+    env->flags = flags;
+    env->src_dom_id = doms[init_s].dom_id;
+    env->src_dom_gen = doms[init_s].dom_gen;
+    env->arg3 = op_id;
+    p64(pg + 72, 0, ks_cap);
+    pg[80] = tail_byte;
+    if (!dom_copy_to_user(init_s, tx_va, pg, sizeof pg)) test_fail("v21_l5_copy", -1);
+    u64 msg = ((u64)OP_FS_ATTACH_KEYSTORE) | (8ull << 32) | ((op_id & 0x3fffu) << 48);
+    u64 tok = 0;
+    i64 sr = w1_call_send(init_s, CAP_EP_FILES, msg, tx_va, 0, &tok);
+    (void)sys_mem_cap(init_s, SYS_MEM_UNMAP, tx_va, 1);
+    if (sr != 0) return AFS_SEND_ERR(sr);
+    u64 t0 = rdtsc(), lim = 5000ull * tsc_khz;
+    while (rdtsc() - t0 < lim) {
+        while (capstone_reaper_step()) {
+        }
+        u64 rdx = 0, pva = 0, rtok = 0;
+        i64 rep = w1_call_recv(init_s, &rdx, &pva, &rtok);
+        if (rep == AOS_EAGAIN) {
+            __asm__ volatile("sti; pause; cli" ::: "memory");
+            continue;
+        }
+        if (pva) (void)sys_mem_cap(init_s, SYS_MEM_UNMAP, pva, 1);
+        if (rtok == tok) return (u32)((rep >> 16) & 0xffffu);
+    }
+    test_fail("v21_l5_timeout", (i64)op_id);
+}
+
+/* Live KVM V2.1 Section 2.2 kernel information-flow authority & L5 attach-envelope regression. */
+static _Noreturn void afs_v21_test_auth(void) {
+    unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
+    if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_s) < 0) test_fail("v21_auth_blk_spawn", -1);
+    test_start_smp_timer();
+    int blk_s = test_wait_svc_ready(DOM_BLK_DRV, 5000);
+    if (blk_s < 0) test_fail("v21_auth_blk_rdy", blk_s);
+    if (spawn_from_snapshot(DOM_FILES, (int)init_s) < 0) test_fail("v21_auth_files_spawn", -1);
+    int fs_slot = find_live_slot_by_dom_id(DOM_FILES);
+    if (fs_slot < 0) test_fail("v21_auth_files_slot", fs_slot);
+    u64 fcap = kkeystore_test_mint_files_cap(doms[(unsigned)fs_slot].dom_gen);
+    if (fcap == 0ull) test_fail("v21_auth_mint_cap", 0);
+
+    /* L5: reject malformed OP_FS_ATTACH_KEYSTORE envelopes (err_code!=0, flags!=0, nonzero tail, zero cap). */
+    if (afs_v21_send_bad_attach(init_s, 1u, 0u, 0u, fcap, 9901) != CAP_ERR_ARG) test_fail("v21_l5_errcode", 0);
+    if (afs_v21_send_bad_attach(init_s, 0u, 1u, 0u, fcap, 9902) != CAP_ERR_ARG) test_fail("v21_l5_flags", 0);
+    if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0x55u, fcap, 9903) != CAP_ERR_ARG) test_fail("v21_l5_tail", 0);
+    if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0u, 0ull, 9904) != CAP_ERR_ARG) test_fail("v21_l5_zerocap", 0);
+
+    /* Now send the clean valid OP_FS_ATTACH_KEYSTORE and confirm Files mounts and reaches SYS_SVC_READY. */
+    u8 att[8];
+    p64(att, 0, fcap);
+    if (afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 9905, 0, 0) != 0) test_fail("v21_auth_attach_ok", 0);
+    int files_s = test_wait_svc_ready(DOM_FILES, 15000);
+    if (files_s < 0) test_fail("v21_auth_files_rdy", files_s);
+    unsigned disp_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
+    __atomic_store_n(&doms[disp_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
+    doms[disp_s].ready_ver = 1ull;
+    unsigned ap_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+
+    if (afs_create(init_s, "boot.log", (const u8 *)"capstone-w1-boot-ok\n", 20u, 9906, 0) != 0)
+        test_fail("v21_auth_boot", 0);
+
+    /* 1. All 20 kernel reply-descriptor / grant-bit / picker / END-bound / unreserved-write gate assertions! */
+    afs_check_descriptor_gate(init_s, ap_s, disp_s, files_s);
+
+    /* 2. Direct kernel SPACE_MUT_PLAN enforcement in V2.1 mode: write-down, sink widening, bad digest, stale gen. */
+    {
+        u32 ap_hwm0 = doms[ap_s].dom_hwm, ap_sk0 = doms[ap_s].dom_sinks_ceil;
+        struct afs_mut_plan p;
+        int ti = -1;
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i)
+            if (g_tickets[i].state == TICKET_FREE) {
+                ti = (int)i;
+                afs_tticket(&g_tickets[i], ap_s, files_s, OP_FS_CREATE, 3);
+                g_tickets[i].reply_tok = 0xfeedface0001ull;
+                g_tickets[i].afs_req_digest[0] = 0x42u;
+                break;
+            }
+        spin_unlock_irqrestore(&frame_lock, rf);
+        if (ti < 0) test_fail("v21_auth_plan_ti", 0);
+
+        /* (a) Write-down: dom_hwm=2, plan tries new_cls=1 -> AOS_EPERM. */
+        doms[ap_s].dom_hwm = 2u;
+        doms[ap_s].dom_sinks_ceil = 31u;
+        g_tickets[ti].afs_hwm = 2u;
+        g_tickets[ti].afs_sinks = 31u;
+        afs_tplan(&p, &g_tickets[ti]);
+        p.new_cls = 1u;
+        p.new_sinks = 5u;
+        spin_lock(&prov_lock);
+        rf = spin_lock_irqsave(&frame_lock);
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        i64 rc_wd = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        /* (b) Unlawful sink widening: dom_hwm=1, dom_sinks_ceil=5, plan tries new_sinks=31 -> AOS_EPERM. */
+        doms[ap_s].dom_hwm = 1u;
+        doms[ap_s].dom_sinks_ceil = 5u;
+        g_tickets[ti].afs_hwm = 1u;
+        g_tickets[ti].afs_sinks = 5u;
+        afs_tplan(&p, &g_tickets[ti]);
+        p.new_cls = 1u;
+        p.new_sinks = 31u;
+        i64 rc_sk = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        /* (c) Zero sink ceiling: dom_sinks_ceil=0, plan tries new_sinks=1 -> AOS_EPERM (never widened!). */
+        doms[ap_s].dom_sinks_ceil = 0u;
+        g_tickets[ti].afs_sinks = 0u;
+        p.new_sinks = 1u;
+        i64 rc_sk0 = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        /* (d) Bad request digest -> AOS_EINVAL. */
+        doms[ap_s].dom_sinks_ceil = 5u;
+        g_tickets[ti].afs_sinks = 5u;
+        p.new_sinks = 5u;
+        p.req_digest[0] ^= 1u;
+        i64 rc_dg = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        /* (e) Stale base_store_gen -> AOS_ESTALE. */
+        p.req_digest[0] ^= 1u;
+        p.base_store_gen = g_afs_store_gen - 1ull;
+        i64 rc_sg = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        g_tickets[ti].state = TICKET_FREE;
+        g_ticket_slot_ep[ti]++;
+        spin_unlock_irqrestore(&permit_lock, prf);
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&prov_lock);
+        doms[ap_s].dom_hwm = ap_hwm0;
+        doms[ap_s].dom_sinks_ceil = ap_sk0;
+        if (rc_wd != AOS_EPERM || rc_sk != AOS_EPERM || rc_sk0 != AOS_EPERM || rc_dg != AOS_EINVAL ||
+            rc_sg != AOS_ESTALE)
+            test_fail("v21_auth_plan",
+                      (i64)(((-rc_wd) << 24) | ((-rc_sk) << 16) | ((-rc_sk0) << 12) | ((-rc_dg) << 8) | (-rc_sg)));
+    }
+
+    /* 3. Live writer provenance fold, write-down and provenance-race checks in V2.1 mode. */
+    afs_check_fold(init_s);
+    afs_check_writer_prov(ap_s);
+
+    /* 4. Live CAP32_OP_STORE_FENCE latching: fences all 3 spaces, revokes svc_ready, refuses clients & self-recover,
+     *    then replacement DOM_FILES recovers cleanly and accepts encrypted writes. */
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_STORE_FENCE, 0, 0) != 0) test_fail("v21_auth_fence_op", 0);
+    if (!g_afs_fence || __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST) != 0)
+        test_fail("v21_auth_fence_latch", 0);
+    for (unsigned sid = 1; sid <= 3; ++sid)
+        if (!g_space_needs_reconcile[sid] || (g_space_epoch[sid] & 1ull) == 0) test_fail("v21_auth_fence_sp", sid);
+    u8 b[64];
+    if (afs_call(init_s, OP_FS_STAT, b, afs_path_req(b, 3, "boot.log"), 9920, 0, 0) != AFS_SEND_ERR(AOS_EAGAIN))
+        test_fail("v21_auth_fence_admit", 0);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_RECOVER, CAP32_SPACES_ALL, 0) != AOS_EPERM)
+        test_fail("v21_auth_fence_selfrec", 0);
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked((unsigned)files_s, END_FAULT, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    afs_wait_files_dead();
+    files_s = afs_v21_respawn_files(init_s);
+    if (g_afs_fence) test_fail("v21_auth_fence_clear", 0);
+    for (unsigned sid = 1; sid <= 3; ++sid)
+        if (g_space_needs_reconcile[sid] || (g_space_epoch[sid] & 1ull) != 0) test_fail("v21_auth_fence_open", sid);
+    if (afs_create(init_s, "after_fence.txt", (const u8 *)"ok", 2u, 9921, 0) != 0) test_fail("v21_auth_after", 0);
+
+    test_stop_smp_timer();
+    print("CAPSTONE_V21_AFS_AUTH_OK l5=4 gate=20 plan=4 fold=1 writedown=1 prov_race=1 store_fence=1\n");
+    poweroff(0);
+}
+
 /* Mode 199: kernel authority negatives -- forged / stale / unbound deliveries, the PLAN / BEGIN / END / RECOVER
  * refusal matrix, the device-submission gate, client backpressure, delivery fold, write-down, writer provenance race,
  * writer egress freeze, receive-time delivery recheck, post-END lost acknowledgment, delivery versus egress, driver
  * replacement, failed recovery flush and the device frontier after a Files death. */
 static _Noreturn void afs_test_auth(void) {
+    if (afs_is_v21_tpm_mode()) afs_v21_test_auth();
     unsigned init_s = 0, disp_s = 0;
     int blk_s = -1, files_s = -1;
     w3_boot_core_svcs(&init_s, &blk_s, 0, &files_s, &disp_s);
