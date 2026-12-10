@@ -4795,7 +4795,7 @@ function xaBeA64CompileModPackedPar(funcs, fnLblMap, dataMap, cmod, fastRaP, che
 function xaBeA64CompileModPackedParNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, nhr) {
   const nfuncs = xaListLen(funcs);
   const svM = xaBeA64ComputeSvLbls(funcs, fnLblMap);
-  if ((nfuncs < 32n)) {
+  if (((nfuncs < 32n) || (!(xaCmodSandboxP(cmod) === null)))) {
     const r = xaBeA64CompileFnsPackedLoopNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM, nhr);
     if (al_truthy(xaAirErrP(r))) {
       return r;
@@ -4965,7 +4965,7 @@ function xaBeA64CompileFullRtPacked(rforms, sigs, fnLblMap, dataMap, cmod) {
   const id0 = xaCmodXcmid(cmod);
   const idStep = 10000000n;
   const svM = xaBeA64RtSvInit(rforms, fnLblMap, new Map(), null);
-  if ((n < 48n)) {
+  if (((n < 48n) || (!(xaCmodSandboxP(cmod) === null)))) {
     return xaBeA64CompileModPackedPar(xaAirRtLowerRoutines(rforms, "aarch64", sigs), fnLblMap, dataMap, cmod, null, null);
   } else {
     const bmap = xaAirRrDealLoop(rforms, 0n, nworkers, new Map());

@@ -123,6 +123,7 @@ fun xaQsSrcWord(lbl: Any?, tag: Any?, st: Any?): Any? {
     val hit = xaSbGetVal(lbl, st[1])
     if (hit == null) {
         val idx = st[3]
+        val _chk = if (idx >= 536870912L) error("xa-qs-src-word: source table index overflow") else null
         val st1 = (((st + (1L to xaSbPut(lbl, idx, st[1]))) + (2L to Pair(lbl, st[2]))) + (3L to idx + 1L))
         return Pair((idx shl 3L) or tag, st1)
     } else {

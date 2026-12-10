@@ -4870,7 +4870,7 @@ func xaBeA64CompileModPackedPar(funcs any, fnLblMap any, dataMap any, cmod any, 
 func xaBeA64CompileModPackedParNhr(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, nhr any) any {
 	nfuncs := xaListLen(funcs)
 	svM := xaBeA64ComputeSvLbls(funcs, fnLblMap)
-	if (nfuncs < 32) {
+	if ((nfuncs < 32) || (!(xaCmodSandboxP(cmod) == nil))) {
 		r := xaBeA64CompileFnsPackedLoopNhr(
 			funcs,
 			fnLblMap,
@@ -5101,7 +5101,7 @@ func xaBeA64CompileFullRtPacked(rforms any, sigs any, fnLblMap any, dataMap any,
 	id0 := xaCmodXcmid(cmod)
 	idStep := 10000000
 	svM := xaBeA64RtSvInit(rforms, fnLblMap, map[any]any{}, nil)
-	if (n < 48) {
+	if ((n < 48) || (!(xaCmodSandboxP(cmod) == nil))) {
 		return xaBeA64CompileModPackedPar(
 			xaAirRtLowerRoutines(rforms, "aarch64", sigs),
 			fnLblMap,

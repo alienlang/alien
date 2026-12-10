@@ -677,6 +677,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto hit = xa_sb_get_val(lbl, al_at_c<1>(st));
   if (al_is_null(hit)) {
     const auto idx = al_at_c<3>(st);
+    [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+      if (idx >= int64_t{536870912}) {
+        throw std::runtime_error(al_str("xa-qs-src-word: source table index overflow"));
+      } else {
+        return nullptr;
+      }
+    }();
     const auto st1 = al_put(al_put(al_put(st, int64_t{1}, xa_sb_put(lbl, idx, al_at_c<1>(st))), int64_t{2}, al_cons(lbl, al_at_c<2>(st))), int64_t{3}, al_fx_add(idx, int64_t{1}));
     return al_cons((al_shl(idx, int64_t{3}) | tag), st1);
   } else {

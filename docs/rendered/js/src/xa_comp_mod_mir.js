@@ -1808,23 +1808,34 @@ function xaM4bRtBssObjs(lbls, base, tot, acc) {
 
 /**
  * Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
- * (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+ * (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
  */
 function xaM4bDataObjsFromParts(rtdata, udata, bsssize, datavaddr) {
   const rtSplit = xaRtBssSplit(rtdata, 0n, 49n);
+  const uSplit = xaRtBssSplit(udata, 0n, 49n);
   const prd = xaPass1Data(head(rtSplit), 0n, datavaddr, new Map());
   const rtdsz = head(tail(prd));
-  const pud = xaPass1Data(udata, rtdsz, datavaddr, tail(tail(prd)));
+  const pud = xaPass1Data(head(uSplit), rtdsz, datavaddr, tail(tail(prd)));
   const datasz = head(tail(pud));
   const bssbase = al_wrap((datasz + xaAlign8Pad(datasz)));
   const bssend = al_wrap((bssbase + bsssize));
   const rtBssSize = head(tail(rtSplit));
   const rtBssBase = ((rtBssSize === 0n) ? bssend : al_wrap((bssend + xaAlign16Pad(bssend))));
+  const uBssSize = head(tail(uSplit));
+  const uBssBase = (() => {
+    const e = al_wrap((rtBssBase + rtBssSize));
+    if ((uBssSize === 0n)) {
+      return e;
+    } else {
+      return al_wrap((e + xaAlign16Pad(e)));
+    }
+  })();
   const __th_1 = xaM4bDataObjsWalk(head(prd), 0n, datavaddr, null, 0n, null);
   const __th_2 = xaM4bDataObjsWalk(head(pud), rtdsz, datavaddr, null, rtdsz, __th_1);
   const __th_3 = cons(["xa_bss_base", al_wrap((datavaddr + bssbase)), bsssize], __th_2);
   const __th_4 = xaM4bRtBssObjs(tail(tail(rtSplit)), al_wrap((datavaddr + rtBssBase)), rtBssSize, __th_3);
-  return reverse(__th_4);
+  const __th_5 = xaM4bRtBssObjs(tail(tail(uSplit)), al_wrap((datavaddr + uBssBase)), uBssSize, __th_4);
+  return reverse(__th_5);
 }
 
 /** Read a little-endian 64-bit unsigned word from byte string `s` at `off`. */

@@ -3189,24 +3189,35 @@ xa_be_wasm_bparam_loop(Ps, K, Iedges, Sm, Eff) ->
             )
     end.
 
-%% One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
+%% One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
 % local
-xa_be_wasm_bparam_pass(Blks, Bi, Nb, Reach, Rincs, Eff, Sm) ->
+xa_be_wasm_bparam_pass(Blks, Bi, Nb, Reach, InCnt, Rincs, Eff, Sm) ->
     case (Bi >= Nb) of
         true -> Sm;
         false ->
             B = xa_air_v_blk_at(Blks, Bi),
             Bn = xa_air_blk_name(B),
             Ps = xa_air_blk_params(B),
-            Iedges = case ((Bi =:= 0) orelse (Ps =:= nil orelse Ps =:= []) orelse al_null(maps:get(Bn, Reach, nil))) of
+            Ic = maps:get(Bn, InCnt, nil),
+            Iedges = case ((Bi =:= 0) orelse
+                (Ps =:= nil orelse Ps =:= []) orelse
+                al_null(maps:get(Bn, Reach, nil)) orelse
+                (Ic =:= nil orelse Ic =:= []) orelse
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(B), "handler"))) of
                 true -> nil;
-                false -> maps:get(Bn, Rincs, nil)
+                false ->
+                    Es = maps:get(Bn, Rincs, nil),
+                    case ((not (Es =:= nil orelse Es =:= [])) andalso (xa_list_len(Es) =:= Ic)) of
+                        true -> Es;
+                        false -> nil
+                    end
             end,
             xa_be_wasm_bparam_pass(
                 Blks,
                 al_wrap((Bi + 1)),
                 Nb,
                 Reach,
+                InCnt,
                 Rincs,
                 Eff,
                 case (Iedges =:= nil orelse Iedges =:= []) of
@@ -3218,10 +3229,10 @@ xa_be_wasm_bparam_pass(Blks, Bi, Nb, Reach, Rincs, Eff, Sm) ->
 
 %% Propagate string-proven block parameters across reachable blocks to fixed point.
 % local
-xa_be_wasm_bparam_strs(Blks, Nb, Reach, Rincs, Eff, Sm) ->
-    Sm1 = xa_be_wasm_bparam_pass(Blks, 0, Nb, Reach, Rincs, Eff, Sm),
+xa_be_wasm_bparam_strs(Blks, Nb, Reach, InCnt, Rincs, Eff, Sm) ->
+    Sm1 = xa_be_wasm_bparam_pass(Blks, 0, Nb, Reach, InCnt, Rincs, Eff, Sm),
     case (al_len(Sm1) > al_len(Sm)) of
-        true -> xa_be_wasm_bparam_strs(Blks, Nb, Reach, Rincs, Eff, Sm1);
+        true -> xa_be_wasm_bparam_strs(Blks, Nb, Reach, InCnt, Rincs, Eff, Sm1);
         false -> Sm1
     end.
 
@@ -3450,7 +3461,7 @@ xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
                         Rcfg = xa_be_wasm_build_reach_cfg(Blks, 0, Nb, Reach, al_nth(3, St), #{}, #{}, #{}),
                         Sg = xa_be_wasm_seed_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
                         Eff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Sg),
-                        Sm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(2, Rcfg), Eff, al_nth(0, St)),
+                        Sm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Eff, al_nth(0, St)),
                         xa_air_mk_fn(
                             xa_air_fn_name(Fn),
                             xa_air_fn_params(Fn),

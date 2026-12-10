@@ -1975,12 +1975,13 @@ xa_m4b_rt_bss_objs(Lbls, Base, Tot, Acc) ->
     end.
 
 %% Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-%% (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+%% (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 xa_m4b_data_objs_from_parts(Rtdata, Udata, Bsssize, Datavaddr) ->
     RtSplit = xa_rt_bss_split(Rtdata, 0, 49),
+    USplit = xa_rt_bss_split(Udata, 0, 49),
     Prd = xa_pass1_data(al_car(RtSplit), 0, Datavaddr, #{}),
     Rtdsz = al_car(al_cdr(Prd)),
-    Pud = xa_pass1_data(Udata, Rtdsz, Datavaddr, al_cdr(al_cdr(Prd))),
+    Pud = xa_pass1_data(al_car(USplit), Rtdsz, Datavaddr, al_cdr(al_cdr(Prd))),
     Datasz = al_car(al_cdr(Pud)),
     Bssbase = al_wrap((Datasz + xa_align8_pad(Datasz))),
     Bssend = al_wrap((Bssbase + Bsssize)),
@@ -1989,11 +1990,20 @@ xa_m4b_data_objs_from_parts(Rtdata, Udata, Bsssize, Datavaddr) ->
         true -> Bssend;
         false -> al_wrap((Bssend + xa_align16_pad(Bssend)))
     end,
+    UBssSize = al_car(al_cdr(USplit)),
+    UBssBase = begin
+        E = al_wrap((RtBssBase + RtBssSize)),
+        case (UBssSize =:= 0) of
+            true -> E;
+            false -> al_wrap((E + xa_align16_pad(E)))
+        end
+    end,
     _Th1 = xa_m4b_data_objs_walk(al_car(Prd), 0, Datavaddr, nil, 0, nil),
     _Th2 = xa_m4b_data_objs_walk(al_car(Pud), Rtdsz, Datavaddr, nil, Rtdsz, _Th1),
     _Th3 = al_cons(["xa_bss_base", al_wrap((Datavaddr + Bssbase)), Bsssize], _Th2),
     _Th4 = xa_m4b_rt_bss_objs(al_cdr(al_cdr(RtSplit)), al_wrap((Datavaddr + RtBssBase)), RtBssSize, _Th3),
-    lists:reverse(_Th4).
+    _Th5 = xa_m4b_rt_bss_objs(al_cdr(al_cdr(USplit)), al_wrap((Datavaddr + UBssBase)), UBssSize, _Th4),
+    lists:reverse(_Th5).
 
 %% Read a little-endian 64-bit unsigned word from byte string `s` at `off`.
 % local

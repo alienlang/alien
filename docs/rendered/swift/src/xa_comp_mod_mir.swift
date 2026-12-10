@@ -1799,22 +1799,33 @@ private func xaM4bRtBssObjs(_ lbls: Any?, _ base: Any?, _ tot: Any?, _ acc: Any?
 }
 
 /// Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-/// (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+/// (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 func xaM4bDataObjsFromParts(_ rtdata: Any?, _ udata: Any?, _ bsssize: Any?, _ datavaddr: Any?) -> Any? {
     let rtSplit = xaRtBssSplit(rtdata, 0, 49)
+    let uSplit = xaRtBssSplit(udata, 0, 49)
     let prd = xaPass1Data(rtSplit.0, 0, datavaddr, [:])
     let rtdsz = cadr(prd)
-    let pud = xaPass1Data(udata, rtdsz, datavaddr, cddr(prd))
+    let pud = xaPass1Data(uSplit.0, rtdsz, datavaddr, cddr(prd))
     let datasz = cadr(pud)
     let bssbase = datasz + xaAlign8Pad(datasz)
     let bssend = bssbase + bsssize
     let rtBssSize = cadr(rtSplit)
     let rtBssBase = (rtBssSize == 0 ? bssend : bssend + xaAlign16Pad(bssend))
+    let uBssSize = cadr(uSplit)
+    let uBssBase = ({
+        let e = rtBssBase + rtBssSize
+        if uBssSize == 0 {
+            return e
+        } else {
+            return e + xaAlign16Pad(e)
+        }
+    }())
     let __th_1 = xaM4bDataObjsWalk(prd.0, 0, datavaddr, nil, 0, nil)
     let __th_2 = xaM4bDataObjsWalk(pud.0, rtdsz, datavaddr, nil, rtdsz, __th_1)
     let __th_3 = (["xa_bss_base", datavaddr + bssbase, bsssize], __th_2)
     let __th_4 = xaM4bRtBssObjs(cddr(rtSplit), datavaddr + rtBssBase, rtBssSize, __th_3)
-    return reverse(__th_4)
+    let __th_5 = xaM4bRtBssObjs(cddr(uSplit), datavaddr + uBssBase, uBssSize, __th_4)
+    return reverse(__th_5)
 }
 
 /// Read a little-endian 64-bit unsigned word from byte string `s` at `off`.

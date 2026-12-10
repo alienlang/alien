@@ -4450,7 +4450,7 @@ fun xaBeA64CompileModPackedPar(funcs: Any?, fnLblMap: Any?, dataMap: Any?, cmod:
 fun xaBeA64CompileModPackedParNhr(funcs: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, nhr: Any?): Any? {
     val nfuncs = xaListLen(funcs)
     val svM = xaBeA64ComputeSvLbls(funcs, fnLblMap)
-    if (nfuncs < 32L) {
+    if (nfuncs < 32L || xaCmodSandboxP(cmod) != null) {
         val r = xaBeA64CompileFnsPackedLoopNhr(
             funcs,
             fnLblMap,
@@ -4656,7 +4656,7 @@ fun xaBeA64CompileFullRtPacked(rforms: Any?, sigs: Any?, fnLblMap: Any?, dataMap
     val id0 = xaCmodXcmid(cmod)
     val idStep = 10000000L
     val svM = xaBeA64RtSvInit(rforms, fnLblMap, emptyMap(), null)
-    if (n < 48L) {
+    if (n < 48L || xaCmodSandboxP(cmod) != null) {
         return xaBeA64CompileModPackedPar(
             xaAirRtLowerRoutines(rforms, "aarch64", sigs),
             fnLblMap,
