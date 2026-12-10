@@ -5694,7 +5694,7 @@ inline std::string al_string_downcase(std::string s) {
   if (al_len(cand_map) == int64_t{0}) {
     return funcs;
   } else {
-    const auto devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, funcs, cand_map, nullptr, nullptr);
+    const auto devirt_fns = xa_air_opt_par_tc_devirt_fns(funcs, funcs, cand_map);
     const auto cand_map2 = al_if(al_eq(devirt_fns, funcs), [&]() { return cand_map; }, [&]() { return xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map); });
     const auto fix_m1 = al_if(al_truthy(xa_air_opt_h_mv_cands_p(al_map_keys(cand_map2), cand_map2)), [&]() { return xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt_fns, nullptr)); }, [&]() { return AlMap{}; });
     const auto pass1 = xa_air_opt_h_inline_fns_loop(
@@ -5709,7 +5709,7 @@ inline std::string al_string_downcase(std::string s) {
       return pass1;
     } else {
       const auto cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2);
-      const auto devirt2 = al_if((al_len(cand_p1) == int64_t{0}), [&]() { return pass1; }, [&]() { return xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, nullptr, nullptr); });
+      const auto devirt2 = al_if((al_len(cand_p1) == int64_t{0}), [&]() { return pass1; }, [&]() { return xa_air_opt_par_tc_devirt_fns(pass1, pass1, cand_p1); });
       const auto cand_map3 = al_if(al_eq(devirt2, pass1), [&]() { return cand_p1; }, [&]() { return xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1); });
       const auto fix_m2 = al_if(al_truthy(xa_air_opt_h_mv_cands_p(al_map_keys(cand_map3), cand_map3)), [&]() { return xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt2, nullptr)); }, [&]() { return AlMap{}; });
       if (al_len(cand_map3) == int64_t{0}) {
@@ -6043,7 +6043,7 @@ inline std::string al_string_downcase(std::string s) {
   if (al_len(targets) == int64_t{0}) {
     return funcs;
   } else {
-    return xa_air_opt_h_known_clo_fns(funcs, targets, nullptr);
+    return xa_air_opt_par_known_clo_fns(funcs, targets);
   }
 }
 
@@ -6334,13 +6334,9 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{});
     const auto literals = al_get(kinds, al_sym("literal-vecs"));
+    const auto dk = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), AlMap{});
     const auto hmod1 = al_if(al_truthy(no_inline_p), [&]() { return hmod; }, [&]() { return xa_air_opt_h_inline_mod(hmod); });
-    const auto fns1 = xa_air_opt_h_fns_loop(
-      xa_air_mod_funcs(hmod1),
-      literals,
-      xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), AlMap{}),
-      nullptr
-    );
+    const auto fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod1), literals, dk);
     const auto hmod2 = [&]() -> AlVal {
       if (al_truthy(no_inline_p)) {
         return hmod1;
@@ -6355,18 +6351,7 @@ inline std::string al_string_downcase(std::string s) {
         );
       }
     }();
-    const auto fns2 = [&]() -> AlVal {
-      if (al_truthy(no_inline_p)) {
-        return fns1;
-      } else {
-        return xa_air_opt_h_fns_loop(
-          xa_air_mod_funcs(hmod2),
-          literals,
-          xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), AlMap{}),
-          nullptr
-        );
-      }
-    }();
+    const auto fns2 = al_if(al_truthy(no_inline_p), [&]() { return fns1; }, [&]() { return xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod2), literals, dk); });
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns2, priv_p);
     return xa_air_ok(

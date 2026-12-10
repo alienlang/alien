@@ -1950,6 +1950,7 @@ func xalStA64VeneerAndGuards() any {
 				kA64 := xalCompilerCacheKey("aarch64-linux", "same")
 				fakeFs := []any{[]any{0, "a.aln", 1, 0, xalHash16("x")}}
 				cliA64, cliErr1 := xalParseCli([]any{"--target", "arm64-linux"}, xalDefaultCliOpts())
+				cliA64b, cliErr1b := xalParseCli([]any{"--target", "aarch64"}, xalDefaultCliOpts())
 				if (!(wFarBl == 2483027972)) {
 					return alCat("a64 veneer bl mismatch: ", alStr(wFarBl))
 				} else if (!(wFarB == 335544323)) {
@@ -1970,6 +1971,8 @@ func xalStA64VeneerAndGuards() any {
 					return "manifest key collided across targets"
 				} else if (alTruthy(cliErr1) || (!(alEqual(alAt(cliA64, 8), "aarch64-linux")))) {
 					return "alien-link --target arm64-linux normalization failed"
+				} else if (alTruthy(cliErr1b) || (!(alEqual(alAt(cliA64b, 8), "aarch64-linux")))) {
+					return "alien-link --target aarch64 normalization failed"
 				} else if (xalErrOf(xalParseCli([]any{"--target", "riscv64-linux"}, xalDefaultCliOpts())) == nil) {
 					return "alien-link invalid --target was not rejected"
 				} else if (xalErrOf(xalParseCli([]any{"--backend", "elf"}, xalDefaultCliOpts())) == nil) {
@@ -2096,6 +2099,8 @@ func xalStA64FwdVeneerAndGuards() any {
 			)) {
 				return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
 			} else if (!(alEqual(xalNormTarget("arm64-linux"), "aarch64-linux") &&
+				alEqual(xalNormTarget("aarch64"), "aarch64-linux") &&
+				alEqual(xalNormTarget("arm64"), "aarch64-linux") &&
 				alEqual(xalNormTarget("x86-64-linux"), "x86_64-linux") &&
 				(xalNormTarget("riscv64-linux") == nil))) {
 				return "xal-norm-target failed"

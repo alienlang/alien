@@ -723,12 +723,12 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 - **`--out-elf <path>`:** Output static ELF64 binary path.
 - **`--compiler <path>`:** Path to `alien-compiler`.
 - **`--cache-dir <dir>`:** Incremental `.xao` cache directory.
-- **`--target <x86_64-linux\|aarch64-linux>`:** Target architecture of the `XAO7` objects and output binary (default `x86_64-linux`).
+- **`--target <x86_64-linux\|aarch64-linux>`:** Target architecture of the `XAO7` objects and output binary (default `x86_64-linux`; aliases `x86-64-linux`, `aarch64`, `arm64-linux`, `arm64`; cache keys and plan/signature indices are isolated per target).
 - **`--workers <0..64>`:** Parallel compile worker count.
 - **`--bss-size <N>`:** Override `.bss` size.
 - **`--strict-types`:** Compile user units with `--strict-types` (uses isolated cache keys; mutually exclusive with `--no-typecheck`).
 - **`--no-typecheck`:** Compile user units with `--no-typecheck` (uses isolated cache keys; mutually exclusive with `--strict-types`).
-- **`-O2` / `--O2`:** Compile x86-64 user and stdlib units with `-O2` optimizations (isolated cache key; mutually exclusive with `--acr-coop`).
+- **`-O2` / `--O2`:** Compile `x86_64-linux` and `aarch64-linux` user and stdlib units with `-O2` optimizations (isolated cache key; mutually exclusive with `--acr-coop`).
 - **`--acr` / `--acr-coop`:** Compile and link x86-64 units with the ACR green-actor runtime (preemptive or cooperative; caches `_runtime_acr_<sha>.xao2` once per compiler; `--acr-coop` is mutually exclusive with `-O2`).
 - **`--json`:** Emit single-line JSON status/diagnostics.
 - **`--self-test`:** Run built-in linker verification suite.

@@ -1448,11 +1448,11 @@
           ((null need-ef) (values nil nil))
           (t (xal-output-input-alias-loop output inputs 16)))))))
 
-;; Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+;; Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 (def xal-norm-target ((tgt str))
   (cond
     ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux")) "x86_64-linux")
-    ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux")) "aarch64-linux")
+    ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux") (equal tgt "aarch64") (equal tgt "arm64")) "aarch64-linux")
     (t nil)))
 
 ;; Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
@@ -1825,15 +1825,14 @@
 (def- xal-pipe-fail (err) -> vec
   (vec nil nil 0 0 err nil))
 
-;; Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+;; Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+;; and probe the exact compiler snapshot before enabling verified jobs.
 (def xal-run-miss-build (user-paths fstats src-map mkey plan-path manifest-path out-elf
                          compiler-bin comp-bytes comp-key compiler-label secret target is-a64
                          cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
   (cond
     ((and is-a64 (not (equal (xal-acr-mode-of tc-mode) "")))
      (xal-fail-staged stage-info "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"))
-    ((and is-a64 (xal-o2-mode-p tc-mode))
-     (xal-fail-staged stage-info "-O2 in alien-link is currently supported for x86_64-linux only"))
     ((and (xal-verify-ir-mode-p tc-mode) (not (xal-compiler-verify-ir-p compiler-bin)))
      (xal-fail-staged stage-info "Compiler does not support --verify-ir"))
     (t

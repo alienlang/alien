@@ -4970,7 +4970,7 @@ func xaAirOptLMod(_ lmod: Any?) -> Any? {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
         let fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-        let fns1 = xaAirOptLFnsLoop(fns0, nil)
+        let fns1 = xaAirOptParLFns(fns0)
         let privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         let fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
