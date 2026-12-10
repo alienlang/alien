@@ -2437,7 +2437,7 @@
     (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st)
     (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st)
     (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st)
-    (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+    (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
 ;; Extract the first child CID (bytes 4..36) from a Merkle internal node in st.
 (def- first-child-cid ((st FsStore) (root-cid str)) -> str
@@ -4841,7 +4841,7 @@
     (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st)
     (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
     (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st)
-    (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+    (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
 ;; Verify R11-5c/d/e: unified mixed-store T1 hot-tail caps (<=2 total across plain+enc), T2 >1/dom,
 ;; clean encrypted revoke preserves dirty hot tail, and Step-1/Step-2 staged_slot_pending latch matrix.
@@ -4965,7 +4965,7 @@
                   (fsstore-pending-aosb-mirror st1) (fsstore-fallback-quarantine st1) (fsstore-emerg-q-pending st1)
                   (fsstore-guards st1) (fsstore-locked-recs st1) (fsstore-locked-slices st1) (fsstore-locked-blob-cids st1)
                   (fsstore-wiped-spaces st1) (fsstore-broker-resvs st1) (fsstore-next-resv-id st1) (fsstore-held-spaces st1)
-                  (fsstore-held-doms st1) (fsstore-active-handoffs st1) (fsstore-next-handoff-id st1) (fsstore-extent-cids st1)))
+                  (fsstore-held-doms st1) (fsstore-active-handoffs st1) (fsstore-next-handoff-id st1) (fsstore-extent-cids st1) (fsstore-wire-cache st1)))
          (r-ma (os-fs-crypto-create-space st-ma cc1 1 "fail-ma" 1 0 65536 65536 16 2 2048 4096 (seq-bytes 134 32)))
          (st-ni (make-fsstore (fsstore-tier st1) (fsstore-boot-id st1) (fsstore-sb st1) (make-fail-erase-not-issued-backend be 3) (fsstore-media st1)
                   (fsstore-ro-token st1) (fsstore-ro-epoch st1) (fsstore-promoted-rw st1) (fsstore-spaces st1) (fsstore-blobs st1)
@@ -4977,7 +4977,7 @@
                   (fsstore-pending-aosb-mirror st1) (fsstore-fallback-quarantine st1) (fsstore-emerg-q-pending st1)
                   (fsstore-guards st1) (fsstore-locked-recs st1) (fsstore-locked-slices st1) (fsstore-locked-blob-cids st1)
                   (fsstore-wiped-spaces st1) (fsstore-broker-resvs st1) (fsstore-next-resv-id st1) (fsstore-held-spaces st1)
-                  (fsstore-held-doms st1) (fsstore-active-handoffs st1) (fsstore-next-handoff-id st1) (fsstore-extent-cids st1)))
+                  (fsstore-held-doms st1) (fsstore-active-handoffs st1) (fsstore-next-handoff-id st1) (fsstore-extent-cids st1) (fsstore-wire-cache st1)))
          (r-ni (os-fs-crypto-create-space st-ni cc1 1 "fail-ni" 1 0 65536 65536 16 2 2048 4096 (seq-bytes 135 32)))
          (ok t)
          (ok (chk (and (os-fs-outcome-ok-p (car ap4))

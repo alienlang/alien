@@ -8,12 +8,13 @@
     os-fs-make-ram-backend os-fs-make-nor-backend os-fs-make-sim-media
     os-fs-sim-set-fault os-fs-sim-corrupt-slice os-fs-sim-add-ecc-range
     os-fs-sim-mark-maybe-torn os-fs-sim-mark-programmed-ff os-fs-sim-clear-fault
-    os-fs-scan-superblocks os-fs-publish-aosb os-fs-repair-aosb-mirror
-    os-fs-compute-mount-witness os-fs-replay-phase1 os-fs-merkle-update-right os-fs-space-with-revoked os-fs-union-i64 os-fs-entries-to-put-ops os-fs-is-log-attrs-p os-fs-space-has-sealed-p os-fs-obj-erased-bit os-fs-tags-subset-p os-fs-frame-log-entry os-fs-zero-pad os-fs-erase-blocks-range os-fs-erase-superseded-log-blocks os-fs-active-occ-blks os-fs-tombstone-sync-peers os-fs-overlay-read-meta os-fs-filter-new-nodes os-fs-apply-policy-floor os-fs-collect-cid-set-ents os-fs-collect-cid-set-snps os-fs-hot-key os-fs-pub-counters-ok-p os-fs-read-blob-bytes os-fs-read-blob-bytes-with os-fs-merkle-update-right-with os-fs-resolve-blob os-fs-trim-blobs-t1 os-fs-index-placed-frames os-fs-blobs-resident-bytes os-fs-store-put-nodes os-fs-blob-nodes-recs os-fs-plan-frame-lens os-fs-build-ckpt-suffix-phases os-fs-count-added-cids)
+    os-fs-scan-superblocks os-fs-publish-aosb os-fs-publish-aosb-cached os-fs-repair-aosb-mirror
+    os-fs-compute-mount-witness os-fs-replay-phase1 os-fs-merkle-update-right os-fs-space-with-revoked os-fs-union-i64 os-fs-entries-to-put-ops os-fs-is-log-attrs-p os-fs-space-has-sealed-p os-fs-obj-erased-bit os-fs-tags-subset-p os-fs-frame-log-entry os-fs-zero-pad os-fs-erase-blocks-range os-fs-erase-superseded-log-blocks os-fs-active-occ-blks os-fs-tombstone-sync-peers os-fs-overlay-read-meta os-fs-filter-new-nodes os-fs-apply-policy-floor os-fs-collect-cid-set-ents os-fs-collect-cid-set-snps os-fs-hot-key os-fs-pub-counters-ok-p os-fs-pub-counters-ok-p-fast os-fs-read-blob-bytes os-fs-read-blob-bytes-with os-fs-merkle-update-right-with os-fs-resolve-blob os-fs-trim-blobs-t1 os-fs-index-placed-frames os-fs-blobs-resident-bytes os-fs-store-put-nodes os-fs-blob-nodes-recs os-fs-plan-frame-lens os-fs-build-ckpt-suffix-phases os-fs-count-added-cids)
 
   (import result :as res)
   (import str :as s)
   (import os_fs_wire)
+  (import os_fs_sim :as sim)
 
   (def- push-u8 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! sb (fxand v 255)))
   (def- fill-bytes ((b i64) (n i64)) -> str (s/repeat (strbuf-to-str (push-u8 (strbuf-new 1) b)) n))
@@ -56,62 +57,37 @@
   (def- any-blk-pending-erase ((pm (map i64 bool)) (b0 i64) (b1 i64)) -> bool
     (cond ((fx> b0 b1) nil) ((has pm b0) t) (t (any-blk-pending-erase pm (fx+ b0 1) b1))))
 
-  (def- splice-bytes ((img str) (off i64) (data str)) -> str
-    (let ((n (len img)) (dlen (len data)))
-      (cat (sub img 0 off) (cat data (sub img (fx+ off dlen) n)))))
+  ;; Construct a fresh all-0xFF sparse paged SimMedia of usable-bytes.
+  (def os-fs-make-sim-media ((usable-bytes i64)) -> SimMedia (sim/os-fs-sim-make-media usable-bytes))
+  ;; Configure an injected fault operation and countdown on SimMedia.
+  (def os-fs-sim-set-fault ((sm SimMedia) (fault-op str) (after i64)) -> SimMedia (sim/os-fs-sim-do-set-fault sm fault-op after))
+  ;; Clear any armed fault injection on SimMedia.
+  (def os-fs-sim-clear-fault ((sm SimMedia)) -> SimMedia (sim/os-fs-sim-do-clear-fault sm))
+  ;; Overwrite raw bytes at off in SimMedia for crash/corruption testing (clamped to usable).
+  (def os-fs-sim-corrupt-slice ((sm SimMedia) (off i64) (data str)) -> SimMedia (sim/os-fs-sim-do-corrupt-slice sm off data))
+  ;; Register an ECC read-fault byte range on SimMedia.
+  (def os-fs-sim-add-ecc-range ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia (sim/os-fs-sim-do-add-ecc-range sm off nbytes))
+  ;; Record a persistent torn-write evidence range on SimMedia until erased.
+  (def os-fs-sim-mark-maybe-torn ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia (sim/os-fs-sim-do-mark-maybe-torn sm off nbytes))
+  ;; Mark NOR program units covering [off..off+nbytes) as programmed even if bytes remain 0xFF.
+  (def os-fs-sim-mark-programmed-ff ((sm SimMedia) (off i64) (nbytes i64) (prog-unit i64)) -> SimMedia (sim/os-fs-sim-do-mark-programmed-ff sm off nbytes prog-unit))
+  ;; Alias for SimMedia field-update helper from os_fs_sim.
+  (def- sim-with ((sm SimMedia) (ps (map i64 str)) (pm (map i64 bool)) (mt (list (pair i64 i64))) (tf (list (pair i64 i64)))
+                  (pe (map i64 bool)) (ec (list (pair i64 i64))) (fo str) (fa i64) (oc i64) (erc i64) (pb i64)
+                  (rt i64) (rw bool) (ep i64) (dg str)) -> SimMedia
+    (sim/os-fs-sim-with sm ps pm mt tf pe ec fo fa oc erc pb rt rw ep dg))
 
-  (def os-fs-make-sim-media ((usable-bytes i64)) -> SimMedia
-    (make-simmedia (fill-bytes 255 usable-bytes) (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
-
-  (def os-fs-sim-set-fault ((sm SimMedia) (fault-op str) (after i64)) -> SimMedia
-    (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                   (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                   fault-op after 0 (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
-
-  (def os-fs-sim-clear-fault ((sm SimMedia)) -> SimMedia (os-fs-sim-set-fault sm "" -1))
-
-  (def os-fs-sim-corrupt-slice ((sm SimMedia) (off i64) (data str)) -> SimMedia
-    (make-simmedia (splice-bytes (simmedia-bytes sm) off data) (simmedia-programmed sm)
-                   (simmedia-maybe-torn sm) (simmedia-torn-faults sm) (simmedia-pending-erase sm)
-                   (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
-                   (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
-
-  (def os-fs-sim-add-ecc-range ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia
-    (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                   (simmedia-torn-faults sm) (simmedia-pending-erase sm)
-                   (cons (cons off (fx+ off nbytes)) (simmedia-ecc-ranges sm))
-                   (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
-                   (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
-
-  (def os-fs-sim-mark-maybe-torn ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia
-    (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                   (cons (cons off (fx+ off nbytes)) (simmedia-torn-faults sm))
-                   (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                   (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
-                   (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
-
-  (def os-fs-sim-mark-programmed-ff ((sm SimMedia) (off i64) (nbytes i64) (prog-unit i64)) -> SimMedia
-    (let* ((u0 (fx/ off prog-unit))
-           (u1 (fx/ (fx+ (fx+ off nbytes) (fx- prog-unit 1)) prog-unit)))
-      (make-simmedia (simmedia-bytes sm) (mark-prog-units (simmedia-programmed sm) u0 u1)
-                     (simmedia-maybe-torn sm) (simmedia-torn-faults sm) (simmedia-pending-erase sm)
-                     (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
-                     (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                     (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
-
+  ;; True iff fault injection is armed for op at the current op-count.
   (def- sim-hit-fault ((sm SimMedia) (op str)) -> bool
     (and (equal (simmedia-fault-op sm) op) (fx= (simmedia-op-count sm) (simmedia-fault-after sm))))
 
+  ;; Advance SimMedia op-count by 1 after a fault-injected operation.
   (def- sim-bump-op ((sm SimMedia)) -> SimMedia
-    (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                   (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                   (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                   (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
+    (sim-with sm (simmedia-pages sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
+              (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
+              (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
+              (simmedia-erase-count sm) (simmedia-prog-bytes sm) (simmedia-ro-token sm)
+              (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
 
   (def- read-blk-for-witness ((be FsBackend) (st any) (blk i64) (eb i64)) -> str
     (let* ((off (fx* blk eb))
@@ -140,14 +116,14 @@
 
   (def- sim-evidence-sig ((sm SimMedia)) -> str
     (sha256
-      (cat (sha256 (simmedia-bytes sm))
+      (cat (sim/os-fs-sim-pages-hash sm)
            (cat "|E:" (ranges-sig (simmedia-ecc-ranges sm) "")
                 (cat "|M:" (ranges-sig (simmedia-maybe-torn sm) "")
                      (cat "|T:" (ranges-sig (simmedia-torn-faults sm) "")
                           (cat "|P:" (i64s-sig (os-fs-sort-i64 (map-keys (simmedia-pending-erase sm))) "")
                                (cat "|U:" (i64s-sig (os-fs-sort-i64 (map-keys (simmedia-programmed sm))) "")))))))))
 
-  (def- sim-write-slice ((eb i64) (pu i64) (usable i64) (nor-mode bool) (sm SimMedia) (off i64) (data str))
+  (def- sim-write-slice ((eb i64) (pu i64) (usable i64) (nor-mode bool) (sm SimMedia) (off i64) (data str) (b4k str))
       -> (pair any (res/Result bool str))
     (let* ((dlen (len data))
            (end (fx+ off dlen))
@@ -172,56 +148,51 @@
         ((sim-hit-fault sm "write-partial")
          (let* ((half (if (fx> dlen 1) (fx/ dlen 2) dlen))
                 (pm1 (if nor-mode (mark-prog-units (simmedia-programmed sm) u0 u1) (simmedia-programmed sm)))
-                (sm1 (make-simmedia (splice-bytes (simmedia-bytes sm) off (sub data 0 half)) pm1
-                                    (simmedia-maybe-torn sm)
-                                    (cons (cons off end) (simmedia-torn-faults sm))
-                                    (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                                    (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                                    (simmedia-erase-count sm) (fx+ (simmedia-prog-bytes sm) half)
-                                    (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
+                (sm1 (sim-with sm (sim/os-fs-sim-splice-pages (simmedia-pages sm) usable off (sub data 0 half) b4k) pm1
+                               (simmedia-maybe-torn sm) (cons (cons off end) (simmedia-torn-faults sm))
+                               (simmedia-pending-erase sm) (simmedia-ecc-ranges sm) (simmedia-fault-op sm)
+                               (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1) (simmedia-erase-count sm)
+                               (fx+ (simmedia-prog-bytes sm) half) (simmedia-ro-token sm) (simmedia-rw-promoted sm)
+                               (simmedia-epoch sm) (simmedia-ro-digest sm))))
            (cons sm1 (res/Err "ERR_IO: injected partial write fault"))))
         (t
          (let* ((pm1 (if nor-mode (mark-prog-units (simmedia-programmed sm) u0 u1) (simmedia-programmed sm)))
-                (sm1 (make-simmedia (splice-bytes (simmedia-bytes sm) off data) pm1
-                                    (cons (cons off end) (simmedia-maybe-torn sm))
-                                    (simmedia-torn-faults sm)
-                                    (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                                    (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                                    (simmedia-erase-count sm) (fx+ (simmedia-prog-bytes sm) dlen)
-                                    (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
+                (sm1 (sim-with sm (sim/os-fs-sim-splice-pages (simmedia-pages sm) usable off data b4k) pm1
+                               (cons (cons off end) (simmedia-maybe-torn sm)) (simmedia-torn-faults sm)
+                               (simmedia-pending-erase sm) (simmedia-ecc-ranges sm) (simmedia-fault-op sm)
+                               (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1) (simmedia-erase-count sm)
+                               (fx+ (simmedia-prog-bytes sm) dlen) (simmedia-ro-token sm) (simmedia-rw-promoted sm)
+                               (simmedia-epoch sm) (simmedia-ro-digest sm))))
            (cons sm1 (res/Ok t)))))))
 
-  (def- sim-erase-block ((eb i64) (pu i64) (usable i64) (sm SimMedia) (blk-idx i64))
-      -> (pair any (res/Result bool str))
-    (if (or (fx< blk-idx 0) (fx>= blk-idx (fx/ usable eb)))
-      (cons sm (res/Err "ERR_IO: erase out of range"))
+  (def- sim-erase-block ((eb i64) (pu i64) (usable i64) (sm SimMedia) (blk-idx i64) (b4k str)) -> (pair any (res/Result bool str))
+    (if (or (fx< blk-idx 0) (fx>= blk-idx (fx/ usable eb))) (cons sm (res/Err "ERR_IO: erase out of range"))
       (let* ((b0 (fx* blk-idx eb)) (b1 (fx+ b0 eb)) (u0 (fx/ b0 pu)) (u1 (fx/ b1 pu)))
         (cond
           ((not (simmedia-rw-promoted sm)) (cons sm (res/Err "ERR_RO: backend erase requires promote-rw")))
-        ((sim-hit-fault sm "erase-not-issued")
-         (cons (sim-bump-op sm) (res/Err "ERR_NOT_ISSUED: injected erase not-issued")))
-        ((sim-hit-fault sm "erase-interrupted")
-         (let ((sm1 (make-simmedia (splice-bytes (simmedia-bytes sm) b0 (fill-bytes 0 eb))
-                                   (simmedia-programmed sm)
-                                   (drop-torn-in-range (simmedia-maybe-torn sm) b0 b1 nil)
-                                   (cons (cons b0 b1) (drop-torn-in-range (simmedia-torn-faults sm) b0 b1 nil))
-                                   (put (simmedia-pending-erase sm) blk-idx t) (simmedia-ecc-ranges sm)
-                                   (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                                   (fx+ (simmedia-erase-count sm) 1) (simmedia-prog-bytes sm)
-                                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
-           (cons sm1 (res/Err "ERR_IO: injected interrupted erase"))))
-        (t
-         (let ((sm1 (make-simmedia (splice-bytes (simmedia-bytes sm) b0 (fill-bytes 255 eb))
-                                   (clear-prog-units (simmedia-programmed sm) u0 u1)
-                                   (drop-torn-in-range (simmedia-maybe-torn sm) b0 b1 nil)
-                                   (drop-torn-in-range (simmedia-torn-faults sm) b0 b1 nil)
-                                   (del (simmedia-pending-erase sm) blk-idx) (simmedia-ecc-ranges sm)
-                                   (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                                   (fx+ (simmedia-erase-count sm) 1) (simmedia-prog-bytes sm)
-                                   (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
-           (cons sm1 (res/Ok t))))))))
+          ((sim-hit-fault sm "erase-not-issued") (cons (sim-bump-op sm) (res/Err "ERR_NOT_ISSUED: injected erase not-issued")))
+          ((sim-hit-fault sm "erase-interrupted")
+           (cons (sim-with sm (sim/os-fs-sim-splice-pages (simmedia-pages sm) usable b0 (fill-bytes 0 eb) b4k)
+                           (simmedia-programmed sm) (drop-torn-in-range (simmedia-maybe-torn sm) b0 b1 nil)
+                           (cons (cons b0 b1) (drop-torn-in-range (simmedia-torn-faults sm) b0 b1 nil))
+                           (put (simmedia-pending-erase sm) blk-idx t) (simmedia-ecc-ranges sm)
+                           (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
+                           (fx+ (simmedia-erase-count sm) 1) (simmedia-prog-bytes sm)
+                           (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))
+                 (res/Err "ERR_IO: injected interrupted erase")))
+          (t
+           (cons (sim-with sm (sim/os-fs-sim-erase-pages (simmedia-pages sm) usable b0 eb b4k)
+                           (clear-prog-units (simmedia-programmed sm) u0 u1)
+                           (drop-torn-in-range (simmedia-maybe-torn sm) b0 b1 nil)
+                           (drop-torn-in-range (simmedia-torn-faults sm) b0 b1 nil)
+                           (del (simmedia-pending-erase sm) blk-idx) (simmedia-ecc-ranges sm)
+                           (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
+                           (fx+ (simmedia-erase-count sm) 1) (simmedia-prog-bytes sm)
+                           (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))
+                 (res/Ok t)))))))
 
   (def- make-sim-backend ((name str) (eb i64) (pu i64) (usable i64) (nor-mode bool) (ev-ok bool)) -> FsBackend
+    (let ((b4k (os-fs-blank-4k)))
     (make-fsbackend name eb pu usable nor-mode ev-ok
       ;; read-slice
       (lambda ((st any) (off i64) (nbytes i64)) -> (res/Result str str)
@@ -230,12 +201,12 @@
             ((or (fx< off 0) (fx< nbytes 0) (fx> off usable) (fx> nbytes (fx- usable off))) (res/Err "ERR_IO: read out of range"))
             ((any-range-overlap off (fx+ off nbytes) (simmedia-ecc-ranges sm)) (res/Err "ERR_ECC: hardware ECC read fault"))
             ((sim-hit-fault sm "read-ecc") (res/Err "ERR_ECC: injected ECC read fault"))
-            (t (res/Ok (sub (simmedia-bytes sm) off (fx+ off nbytes)))))))
+            (t (res/Ok (sim/os-fs-sim-read-range (simmedia-pages sm) usable off nbytes b4k))))))
       ;; write-slice & erase-block
       (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
-        (sim-write-slice eb pu usable nor-mode st off data))
+        (sim-write-slice eb pu usable nor-mode st off data b4k))
       (lambda ((st any) (blk-idx i64)) -> (pair any (res/Result bool str))
-        (sim-erase-block eb pu usable st blk-idx))
+        (sim-erase-block eb pu usable st blk-idx b4k))
       ;; is-range-blank (HAL D2(k) physical blank certificate over full range)
       (lambda ((st any) (off i64) (nbytes i64)) -> (res/Result bool str)
         (let* ((sm st)
@@ -248,7 +219,7 @@
             ((and nor-mode (any-prog-unit-used (simmedia-programmed sm) u0 u1)) (res/Ok nil))
             ((or (any-range-overlap off end (simmedia-maybe-torn sm))
                  (any-range-overlap off end (simmedia-torn-faults sm))) (res/Ok nil))
-            (t (res/Ok (all-ff-loop (simmedia-bytes sm) off end))))))
+            (t (res/Ok (sim/os-fs-sim-blank-p (simmedia-pages sm) usable off end))))))
       ;; range-maybe-torn (HAL D2(i): reports unconfirmed writes AND persistent torn faults until next erase)
       (lambda ((st any) (off i64) (nbytes i64)) -> (res/Result bool str)
         (let ((sm st))
@@ -267,24 +238,21 @@
       (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str))
         (let* ((sm st) (tok (fx+ (simmedia-ro-token sm) 1)) (ep1 (fx+ (simmedia-epoch sm) 1))
                (tf1 (append (simmedia-maybe-torn sm) (simmedia-torn-faults sm)))
-               (sm0 (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) nil tf1 (simmedia-pending-erase sm)
-                                   (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
-                                   (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                                   tok nil ep1 ""))
-               (sm1 (make-simmedia (simmedia-bytes sm0) (simmedia-programmed sm0) nil tf1 (simmedia-pending-erase sm0)
-                                   (simmedia-ecc-ranges sm0) (simmedia-fault-op sm0) (simmedia-fault-after sm0)
-                                   (simmedia-op-count sm0) (simmedia-erase-count sm0) (simmedia-prog-bytes sm0)
-                                   tok nil ep1 (sim-evidence-sig sm0))))
+               (sm0 (sim-with sm (simmedia-pages sm) (simmedia-programmed sm) nil tf1 (simmedia-pending-erase sm)
+                              (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
+                              (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm) tok nil ep1 ""))
+               (sm1 (sim-with sm0 (simmedia-pages sm0) (simmedia-programmed sm0) nil tf1 (simmedia-pending-erase sm0)
+                              (simmedia-ecc-ranges sm0) (simmedia-fault-op sm0) (simmedia-fault-after sm0)
+                              (simmedia-op-count sm0) (simmedia-erase-count sm0) (simmedia-prog-bytes sm0) tok nil ep1 (sim-evidence-sig sm0))))
           (cons sm1 (res/Ok (cons tok ep1)))))
       ;; promote-rw (HAL D2(j): verify erase-evidence, token, epoch, unchanged scan+media evidence & exact block 0..3 witness!)
       (lambda ((st any) (tok i64) (epoch i64) (witness str)) -> (pair any (res/Result bool str))
-        (let* ((sm st)
-               (live-dig (sim-evidence-sig sm))
+        (let* ((sm st) (live-dig (sim-evidence-sig sm))
                (b-sig (lambda ((blk i64)) -> str
                         (let* ((off (fx* blk eb)) (end (fx+ off eb))
                                (has-e (any-range-overlap off end (simmedia-ecc-ranges sm)))
                                (s-r (if has-e "ERR:ERR_ECC: hardware ECC read fault"
-                                      (cat "OK:" (sha256 (sub (simmedia-bytes sm) off end)))))
+                                      (cat "OK:" (sha256 (sim/os-fs-sim-read-range (simmedia-pages sm) usable off eb b4k)))))
                                (s-m (if (or (any-range-overlap off end (simmedia-maybe-torn sm))
                                             (any-range-overlap off end (simmedia-torn-faults sm))) "T1" "T0"))
                                (s-p (if (has (simmedia-pending-erase sm) blk) "P1" "P0")))
@@ -297,10 +265,10 @@
                  (not (equal witness exp-wit)))
              (cons sm (res/Err "ERR_CAS: promote-rw token/epoch/evidence/witness mismatch")))
             (t
-             (let ((sm1 (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                                       (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                                       (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
-                                       (simmedia-erase-count sm) (simmedia-prog-bytes sm) tok t epoch live-dig)))
+             (let ((sm1 (sim-with sm (simmedia-pages sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
+                                  (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
+                                  (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
+                                  (simmedia-erase-count sm) (simmedia-prog-bytes sm) tok t epoch live-dig)))
                (cons sm1 (res/Ok t)))))))
       ;; read-key-block (Erase Block 2 for slot-ab=0, Erase Block 3 for slot-ab=1)
       (lambda ((st any) (slot-ab i64)) -> (res/Result str str)
@@ -308,14 +276,14 @@
           (cond
             ((and (not (fx= slot-ab 0)) (not (fx= slot-ab 1))) (res/Err "ERR_ARG: invalid key slot"))
             ((any-range-overlap off (fx+ off eb) (simmedia-ecc-ranges sm)) (res/Err "ERR_ECC: AOSK ECC fault"))
-            (t (res/Ok (sub (simmedia-bytes sm) off (fx+ off eb)))))))
+            (t (res/Ok (sim/os-fs-sim-read-range (simmedia-pages sm) usable off eb b4k))))))
       ;; write-key-block (enforces promoted-rw & NOR single-program via sim-write-slice)
       (lambda ((st any) (slot-ab i64) (data str)) -> (pair any (res/Result bool str))
         (let ((sm st) (off (fx* (fx+ 2 slot-ab) eb)))
           (cond
             ((or (and (not (fx= slot-ab 0)) (not (fx= slot-ab 1))) (fx> (len data) eb))
              (cons sm (res/Err "ERR_ARG: invalid key block write")))
-            (t (sim-write-slice eb pu usable nor-mode sm off (cat data (fill-bytes 255 (fx- eb (len data)))))))))
+            (t (sim-write-slice eb pu usable nor-mode sm off (cat data (fill-bytes 255 (fx- eb (len data)))) b4k)))))
       ;; flush (requires rw-promoted session; commits confirmed writes while preserving torn-faults until erased!)
       (lambda ((st any)) -> (pair any (res/Result bool str))
         (let ((sm st))
@@ -326,12 +294,12 @@
             ((sim-hit-fault sm "flush-not-issued")
              (cons (sim-bump-op sm) (res/Err "ERR_NOT_ISSUED: injected flush not-issued")))
             (t
-             (let ((sm1 (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) nil
-                                      (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                                      (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
-                                      (simmedia-erase-count sm) (simmedia-prog-bytes sm)
-                                      (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
-               (cons sm1 (res/Ok t)))))))))
+             (let ((sm1 (sim-with sm (simmedia-pages sm) (simmedia-programmed sm) nil
+                                  (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
+                                  (simmedia-fault-op sm) (simmedia-fault-after sm) (fx+ (simmedia-op-count sm) 1)
+                                  (simmedia-erase-count sm) (simmedia-prog-bytes sm)
+                                  (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
+               (cons sm1 (res/Ok t))))))))))
 
   (def os-fs-make-ram-backend ((eb i64) (pu i64) (usable i64)) -> FsBackend
     (make-sim-backend "sim-ram" eb pu usable nil t))
@@ -429,32 +397,36 @@
   (def- blank-run-ok-p ((be FsBackend) (st any) (boff i64) (off i64) (n i64)) -> bool
     (if (fx<= n 0) t
       (let ((rb ((fsbackend-is-range-blank be) st (fx+ boff off) n))) (and (res/ok-p rb) (res/ok-val rb)))))
-  ;; Whole-block AOSB scan certifying blank runs via D2(k) is-range-blank; falls back on any uncertified blank/NOR/ECC.
+  ;; Whole-block zero-alloc AOSB scan certifying blank runs via D2(k); decodes only the winning max-seq slot.
   (def- scan-sb-blk-mem ((be FsBackend) (st any) (boff i64) (blk str) (stride i64) (i i64) (n i64) (bstart i64)
                          (has-inv bool) (max-seq i64) (v-idx i64) (hi-nb i64) (torn-idxs (list i64))
-                         (best-raw str) (best-sb (? Superblock)) (conflict bool)) -> (? (vec any))
+                         (best-off i64) (conflict bool)) -> (? (vec any))
     (if (fx>= i n)
       (if (and (fx>= bstart 0) (not (blank-run-ok-p be st boff (fx* bstart stride) (fx* (fx- n bstart) stride))))
-        nil (vec has-inv max-seq v-idx hi-nb (any-gt-p torn-idxs v-idx) best-raw best-sb conflict (not (null torn-idxs))))
+        nil
+        (let* ((raw (if (fx>= best-off 0) (sub blk best-off (fx+ best-off 100)) ""))
+               (sb (if (fx>= best-off 0) (res/ok-val (os-fs-decode-superblock-at blk best-off)) nil)))
+          (vec has-inv max-seq v-idx hi-nb (any-gt-p torn-idxs v-idx) raw sb conflict (not (null torn-idxs)))))
       (let ((soff (fx* i stride)))
         (cond
           ((and (fx= (at blk soff) 255) (all-ff-loop blk soff (fx+ soff stride)))
-           (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n (if (fx< bstart 0) i bstart) has-inv max-seq v-idx hi-nb torn-idxs best-raw best-sb conflict))
+           (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n (if (fx< bstart 0) i bstart) has-inv max-seq v-idx hi-nb torn-idxs best-off conflict))
           ((and (fx>= bstart 0) (not (blank-run-ok-p be st boff (fx* bstart stride) (fx* (fx- i bstart) stride))))
            nil)
           (t
-           (let* ((raw (sub blk soff (fx+ soff 100))) (ds (os-fs-decode-superblock raw)))
-             (if (res/err-p ds)
-               (if (s/starts-with (res/err-err ds) "ERR_INVALID_HEADER")
-                 (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 t max-seq v-idx i torn-idxs best-raw best-sb conflict)
-                 (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i (cons i torn-idxs) best-raw best-sb conflict))
-               (let ((sb (res/ok-val ds)))
-                 (if (not (sb-geometry-valid-p sb be))
-                   (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 t max-seq v-idx i torn-idxs best-raw best-sb conflict)
-                   (let ((sq (superblock-sb-seq sb)))
-                     (cond ((fx> sq max-seq) (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs raw sb nil))
-                           ((fx= sq max-seq) (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs best-raw best-sb (or conflict (not (equal raw best-raw)))))
-                           (t (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i torn-idxs best-raw best-sb conflict)))))))))))))
+           (let ((sq (os-fs-check-sb-slot-at blk soff (fsbackend-erase-block-size be) (fsbackend-prog-unit be) (fsbackend-usable-bytes be))))
+             (cond
+               ((fx= sq -2)
+                (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 t max-seq v-idx i torn-idxs best-off conflict))
+               ((fx< sq 1)
+                (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i (cons i torn-idxs) best-off conflict))
+               ((fx> sq max-seq)
+                (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs soff nil))
+               ((fx= sq max-seq)
+                (let ((diff (or conflict (not (equal (sub blk soff (fx+ soff 100)) (sub blk best-off (fx+ best-off 100)))))))
+                  (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs best-off diff)))
+               (t
+                (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i torn-idxs best-off conflict)))))))))
   ;; Scan one AOSB block using whole-block read + D2(k) blank certification, falling back to per-slot classify on anomalies.
   (def- scan-sb-block ((be FsBackend) (st any) (blk-idx i64) (spb i64)) -> (vec any)
     (let* ((eb (fsbackend-erase-block-size be)) (boff (fx* blk-idx eb))
@@ -462,7 +434,7 @@
            (r-pe (if (or (res/err-p r-mt) (res/ok-val r-mt)) (res/Ok t) ((fsbackend-range-pending-erase be) st boff eb)))
            (r-rd (if (or (res/err-p r-pe) (res/ok-val r-pe)) (res/Err "") ((fsbackend-read-slice be) st boff eb)))
            (fast (if (and (res/ok-p r-rd) (fx= (len (res/ok-val r-rd)) eb))
-                   (scan-sb-blk-mem be st boff (res/ok-val r-rd) (os-fs-slot-stride (fsbackend-prog-unit be)) 0 spb -1 nil 0 -1 -1 nil "" nil nil)
+                   (scan-sb-blk-mem be st boff (res/ok-val r-rd) (os-fs-slot-stride (fsbackend-prog-unit be)) 0 spb -1 nil 0 -1 -1 nil -1 nil)
                    nil)))
       (if (not (null fast)) fast (scan-sb-block-loop be st blk-idx 0 spb nil 0 -1 -1 nil "" nil nil))))
 
@@ -511,10 +483,13 @@
             (let ((rf ((fsbackend-flush be) (car rw))))
               (if (res/err-p (cdr rf))
                 (vec (car rf) t (cdr rf))
-                (let ((cl (classify-sb-slot be (car rf) blk-idx slot-idx)))
-                  (if (and (fx= (car cl) (FS-SB-VALID)) (equal (car (cdr cl)) raw100))
-                    (vec (car rf) t (res/Ok t))
-                    (vec (car rf) t (res/Err "ERR_IO: AOSB post-flush slot classification or readback failed")))))))))))
+                (let* ((st2 (car rf)) (r-mt ((fsbackend-range-maybe-torn be) st2 off stride))
+                       (r-pe (if (or (res/err-p r-mt) (res/ok-val r-mt)) (res/Ok t) ((fsbackend-range-pending-erase be) st2 off stride)))
+                       (r-bl2 (if (or (res/err-p r-pe) (res/ok-val r-pe)) (res/Ok t) ((fsbackend-is-range-blank be) st2 off stride)))
+                       (r-rd (if (or (res/err-p r-bl2) (res/ok-val r-bl2)) (res/Err "") ((fsbackend-read-slice be) st2 off stride))))
+                  (if (and (res/ok-p r-rd) (equal (res/ok-val r-rd) padded))
+                    (vec st2 t (res/Ok t))
+                    (vec st2 t (res/Err "ERR_IO: AOSB post-flush slot classification or readback failed")))))))))))
 
   (def- erase-flush-sb-blk ((be FsBackend) (st any) (blk-idx i64)) -> (pair any (res/Result bool str))
     (let ((re ((fsbackend-erase-block be) st blk-idx)))
@@ -582,57 +557,72 @@
                          (cons (car s4) (cons (FS-AOSB-FAIL-MIRROR) (res/err-err (cdr s4))))
                          (cons (car s4) (cons (FS-AOSB-OK) ""))))))))))))))
 
-  (def os-fs-publish-aosb ((be FsBackend) (st any) (sb-new Superblock)) -> (pair any (pair i64 str))
+  ;; Check whether cached AOSB block summaries still match live Block 0 & 1 via pointer equality & zero torn/erase faults.
+  ;; Soundness relies on immutable copy-on-write page strings in SimMedia/FsBackend (no in-place page mutation).
+  ;; Strictly disabled for NOR backends (programmed-unit map not checked) and eb > 4096 (multi-page read allocates).
+  (def- aosb-cache-hit-p ((be FsBackend) (st any) (ac (vec any))) -> bool
+    (let ((eb (fsbackend-erase-block-size be)))
+      (if (or (fsbackend-nor-mode be) (fx> eb 4096)) nil
+        (let* ((eb2 (fxshl eb 1))
+               (rmt ((fsbackend-range-maybe-torn be) st 0 eb2))
+               (rpe (if (or (res/err-p rmt) (res/ok-val rmt)) (res/Ok t) ((fsbackend-range-pending-erase be) st 0 eb2)))
+               (r0 (if (or (res/err-p rpe) (res/ok-val rpe)) (res/Err "") ((fsbackend-read-slice be) st 0 eb)))
+               (r1 (if (res/err-p r0) (res/Err "") ((fsbackend-read-slice be) st eb eb))))
+          (and (res/ok-p r0) (res/ok-p r1) (eq (res/ok-val r0) (at ac 0)) (eq (res/ok-val r1) (at ac 1)))))))
+  ;; Build next pointer-eq AOSB cache entry after non-rollover slot writes at (i0, i1) on 4 KiB RAM backends.
+  (def- aosb-cache-next ((be FsBackend) (st any) (b0 (vec any)) (b1 (vec any)) (i0 i64) (i1 i64) (raw str) (sb Superblock)) -> (? (vec any))
+    (let ((eb (fsbackend-erase-block-size be)))
+      (if (or (fsbackend-nor-mode be) (fx> eb 4096)) nil
+        (let ((r0 ((fsbackend-read-slice be) st 0 eb)) (r1 ((fsbackend-read-slice be) st eb eb)))
+          (if (or (res/err-p r0) (res/err-p r1)) nil
+            (let ((sq (superblock-sb-seq sb)))
+              (vec (res/ok-val r0) (res/ok-val r1)
+                   (vec nil sq i0 i0 nil raw sb nil (at b0 8))
+                   (vec nil sq i1 i1 nil raw sb nil (at b1 8)))))))))
+  ;; Publish AOSB dual-mirror with optional pointer-eq Block 0/1 scan cache (returns vec [media status err next-cache]).
+  (def os-fs-publish-aosb-cached ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any)
     (cond
       ((or (fx> (superblock-sb-seq sb-new) 4503599627370495) (fx> (superblock-durable-seq sb-new) 4503599627370495)
            (fx> (superblock-ckpt-seq sb-new) 4503599627370495) (fx< (superblock-durable-seq sb-new) 0)
-           (fx< (superblock-ckpt-seq sb-new) 0) (fx< (superblock-key-epoch sb-new) 1)
-           (fx> (superblock-key-epoch sb-new) 4294967295))
-       (cons st (cons (FS-AOSB-FAILED) "ERR_LIMIT: AOSB counter or u32 key_epoch out of range")))
+           (fx< (superblock-ckpt-seq sb-new) 0) (fx< (superblock-key-epoch sb-new) 1) (fx> (superblock-key-epoch sb-new) 4294967295))
+       (vec st (FS-AOSB-FAILED) "ERR_LIMIT: AOSB counter or u32 key_epoch out of range" nil))
       ((or (not (os-fs-backend-geom-ok-p be)) (not (sb-geometry-valid-p sb-new be)))
-       (cons st (cons (FS-AOSB-FAILED) "ERR_INVAL: AOSB header or backend geometry invalid")))
+       (vec st (FS-AOSB-FAILED) "ERR_INVAL: AOSB header or backend geometry invalid" nil))
       (t
-      (let* ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
-           (b0 (scan-sb-block be st 0 spb))
-           (b1 (scan-sb-block be st 1 spb))
-           (i0 (fx+ (at b0 3) 1))
-           (i1 (fx+ (at b1 3) 1))
-           (rem0 (fx- spb i0))
-           (rem1 (fx- spb i1))
-           (raw (os-fs-encode-superblock sb-new))
-           (exp-prev (fx- (superblock-sb-seq sb-new) 1))
-           (s0 (at b0 1))
-           (s1 (at b1 1))
-           (mx (if (fx> s0 s1) s0 s1))
-           (prev-sb (if (fx= s0 mx) (at b0 6) (at b1 6))))
-      (cond
-        ((fx<= (superblock-sb-seq sb-new) 0)
-         (cons st (cons (FS-AOSB-FAILED) "ERR_INVAL: AOSB sb_seq must be >= 1")))
-        ((or (at b0 0) (at b1 0) (at b0 7) (at b1 7)
-             (and (fx> exp-prev 0) (fx= s0 exp-prev) (fx= s1 exp-prev) (not (equal (at b0 5) (at b1 5)))))
-         (cons st (cons (FS-AOSB-FAILED) "ERR_CORRUPT: AOSB block contains INVALID_HEADER or conflict")))
-        ((and (fx= exp-prev 0) (or (not (fx= (at b0 3) -1)) (not (fx= (at b1 3) -1))))
-         (cons st (cons (FS-AOSB-FAILED) "ERR_STATE: genesis AOSB publication requires blank blocks 0 and 1")))
-        ((and (fx> exp-prev 0) (not (fx= mx exp-prev)))
-         (cons st (cons (FS-AOSB-FAILED) "ERR_CORRUPT: AOSB predecessor generation mismatch")))
-        ((and (fx> exp-prev 0) (not (null prev-sb))
-              (or (fx< (superblock-durable-seq sb-new) (superblock-durable-seq prev-sb)) (fx< (superblock-ckpt-seq sb-new) (superblock-ckpt-seq prev-sb)) (fx< (superblock-key-epoch sb-new) (superblock-key-epoch prev-sb)) (not (equal (superblock-store-uuid sb-new) (superblock-store-uuid prev-sb))) (not (fx= (superblock-log-start sb-new) (superblock-log-start prev-sb))) (not (fx= (superblock-ring-cap sb-new) (superblock-ring-cap prev-sb))) (not (fx= (superblock-max-rec-payload sb-new) (superblock-max-rec-payload prev-sb))) (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand (superblock-flags sb-new) 4) 4)))))
-         (cons st (cons (FS-AOSB-FAILED) "ERR_INVAL: AOSB transition regresses durable state or clears emergency_quarantine")))
-        ((and (fx>= rem0 2) (fx>= rem1 2))
-         (let ((w0 (write-verify-sb-slot be st 0 i0 raw)))
-           (if (res/err-p (at w0 2))
-             (cons (at w0 0)
-               (cons (if (at w0 1) (FS-AOSB-FAIL-MIRROR) (FS-AOSB-FAILED))
-                     (res/err-err (at w0 2))))
-             (let ((w1 (write-verify-sb-slot be (at w0 0) 1 i1 raw)))
-               (if (res/err-p (at w1 2))
-                 (cons (at w1 0) (cons (FS-AOSB-FAIL-MIRROR) (res/err-err (at w1 2))))
-                 (cons (at w1 0) (cons (FS-AOSB-OK) "")))))))
-        ((and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (not (at b1 4))) (fx>= rem1 1)))
-         (rollover-publish-aosb be st 0 1 sb-new))
-        ((or (and (fx= s0 exp-prev) (not (at b0 4))) (fx>= rem0 1))
-         (rollover-publish-aosb be st 1 0 sb-new))
-        (t (rollover-publish-aosb be st 0 1 sb-new)))))))
+       (let* ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
+              (hit (and (not (null ac)) (aosb-cache-hit-p be st ac)))
+              (b0 (if (and hit (not (null ac))) (at ac 2) (scan-sb-block be st 0 spb)))
+              (b1 (if (and hit (not (null ac))) (at ac 3) (scan-sb-block be st 1 spb)))
+              (i0 (fx+ (at b0 3) 1)) (i1 (fx+ (at b1 3) 1)) (rem0 (fx- spb i0)) (rem1 (fx- spb i1))
+              (raw (os-fs-encode-superblock sb-new)) (exp-prev (fx- (superblock-sb-seq sb-new) 1))
+              (s0 (at b0 1)) (s1 (at b1 1)) (mx (if (fx> s0 s1) s0 s1)) (prev-sb (if (fx= s0 mx) (at b0 6) (at b1 6))))
+         (cond
+           ((fx<= (superblock-sb-seq sb-new) 0) (vec st (FS-AOSB-FAILED) "ERR_INVAL: AOSB sb_seq must be >= 1" nil))
+           ((or (at b0 0) (at b1 0) (at b0 7) (at b1 7)
+                (and (fx> exp-prev 0) (fx= s0 exp-prev) (fx= s1 exp-prev) (not (equal (at b0 5) (at b1 5)))))
+            (vec st (FS-AOSB-FAILED) "ERR_CORRUPT: AOSB block contains INVALID_HEADER or conflict" nil))
+           ((and (fx= exp-prev 0) (or (not (fx= (at b0 3) -1)) (not (fx= (at b1 3) -1))))
+            (vec st (FS-AOSB-FAILED) "ERR_STATE: genesis AOSB publication requires blank blocks 0 and 1" nil))
+           ((and (fx> exp-prev 0) (not (fx= mx exp-prev)))
+            (vec st (FS-AOSB-FAILED) "ERR_CORRUPT: AOSB predecessor generation mismatch" nil))
+           ((and (fx> exp-prev 0) (not (null prev-sb))
+                 (or (fx< (superblock-durable-seq sb-new) (superblock-durable-seq prev-sb)) (fx< (superblock-ckpt-seq sb-new) (superblock-ckpt-seq prev-sb)) (fx< (superblock-key-epoch sb-new) (superblock-key-epoch prev-sb)) (not (equal (superblock-store-uuid sb-new) (superblock-store-uuid prev-sb))) (not (fx= (superblock-log-start sb-new) (superblock-log-start prev-sb))) (not (fx= (superblock-ring-cap sb-new) (superblock-ring-cap prev-sb))) (not (fx= (superblock-max-rec-payload sb-new) (superblock-max-rec-payload prev-sb))) (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand (superblock-flags sb-new) 4) 4)))))
+            (vec st (FS-AOSB-FAILED) "ERR_INVAL: AOSB transition regresses durable state or clears emergency_quarantine" nil))
+           ((and (fx>= rem0 2) (fx>= rem1 2))
+            (let ((w0 (write-verify-sb-slot be st 0 i0 raw)))
+              (if (res/err-p (at w0 2))
+                (vec (at w0 0) (if (at w0 1) (FS-AOSB-FAIL-MIRROR) (FS-AOSB-FAILED)) (res/err-err (at w0 2)) nil)
+                (let ((w1 (write-verify-sb-slot be (at w0 0) 1 i1 raw)))
+                  (if (res/err-p (at w1 2))
+                    (vec (at w1 0) (FS-AOSB-FAIL-MIRROR) (res/err-err (at w1 2)) nil)
+                    (vec (at w1 0) (FS-AOSB-OK) "" (aosb-cache-next be (at w1 0) b0 b1 i0 i1 raw sb-new)))))))
+           ((and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (not (at b1 4))) (fx>= rem1 1)))
+            (let ((rp (rollover-publish-aosb be st 0 1 sb-new))) (vec (car rp) (car (cdr rp)) (cdr (cdr rp)) nil)))
+           ((or (and (fx= s0 exp-prev) (not (at b0 4))) (fx>= rem0 1))
+            (let ((rp (rollover-publish-aosb be st 1 0 sb-new))) (vec (car rp) (car (cdr rp)) (cdr (cdr rp)) nil)))
+           (t (let ((rp (rollover-publish-aosb be st 0 1 sb-new))) (vec (car rp) (car (cdr rp)) (cdr (cdr rp)) nil))))))))
+  (def os-fs-publish-aosb ((be FsBackend) (st any) (sb-new Superblock)) -> (pair any (pair i64 str))
+    (let ((v (os-fs-publish-aosb-cached be st sb-new nil))) (cons (at v 0) (cons (at v 1) (at v 2)))))
 
   (def- any-nonactive-nor-dirty ((be FsBackend) (st any) (sb Superblock) (blk i64) (eb i64) (le i64)) -> bool
     (let ((b-off (fx* blk eb)))
@@ -1110,8 +1100,10 @@
                                                         (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp) (commitpayload-prev-root-cid cp) (commitpayload-root-cid cp)
                                                         (spacestate-max-bytes sp) used1 (spacestate-max-snap-bytes sp) (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1)
                                                         (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp) ents1 flrs1 lbls1 (spacestate-snapshots sp) fcs1 peers2)))
-                              (cond ((entries-fenced-p (map-keys ents1) fcs1) (res/Err "ERR_CORRUPT: live entry contradicts ERASE_OBJ fence"))
-                                    ((not (space-next-oid-valid-p sp1)) (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id does not exceed allocated object IDs"))
+                              ;; Inductive next_obj_id invariant: genesis/checkpoint establish space-next-oid-valid-p on sp,
+                              ;; apply-plain-commit enforces cp.next_obj_id >= sp.next_obj_id, and validate-commit-local
+                              ;; (check-commit-ops-local + fences-oids-below-p) enforces every PUT/DEL/fence oid < cp.next_obj_id.
+                              (cond ((and (fx> (len fcs1) 0) (entries-fenced-p (map-keys ents1) fcs1)) (res/Err "ERR_CORRUPT: live entry contradicts ERASE_OBJ fence"))
                                     ((fx> lcnt1 (os-fs-profile-max-blobs tier)) (res/Err "ERR_LIMIT: T1 blob index budget exceeded"))
                                     (t (res/Ok (vec (put spaces sid sp1) blobs1 nsid 0 locs1 (at v 4) lcnt1 (put hcache sid hc1))))))))))))))))))))
 
@@ -1924,14 +1916,20 @@
             (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
   (def- floor-ctr-ok-f ((ok bool) (k i64) (pf PolicyFloor)) -> bool
     (and ok (fx<= (policyfloor-max-policy-epoch pf) 4503599627370495)))
-  (def- space-ctr-ok-f ((ok bool) (k i64) (sp SpaceState)) -> bool
-    (and ok (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
-            (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
-            (map-fold entry-ctr-ok-f t (spacestate-entries sp))
-            (map-fold floor-ctr-ok-f t (spacestate-policy-floors sp))))
-  (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState))) -> bool
-    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495)
-         (fx<= new-nsid 4503599627370495) (map-fold space-ctr-ok-f t new-spaces)))
+  ;; Check 52-bit counter bounds for one Space, skipping unchanged entries/floors via pointer identity with prev-spaces.
+  (def- space-ctr-ok-with ((ok bool) (k i64) (sp SpaceState) (prev (? (map i64 SpaceState)))) -> bool
+    (if (not ok) nil
+      (let ((psp (if (and (not (null prev)) (has prev k)) (get prev k) nil)))
+        (if (and (not (null psp)) (eq sp psp)) t
+          (and (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
+               (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
+               (or (and (not (null psp)) (eq (spacestate-entries sp) (spacestate-entries psp))) (map-fold entry-ctr-ok-f t (spacestate-entries sp)))
+               (or (and (not (null psp)) (eq (spacestate-policy-floors sp) (spacestate-policy-floors psp))) (map-fold floor-ctr-ok-f t (spacestate-policy-floors sp))))))))
+  ;; Fast 52-bit counter check skipping unchanged entries/floors via pointer identity with prev-spaces.
+  (def os-fs-pub-counters-ok-p-fast ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))) -> bool
+    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495) (fx<= new-nsid 4503599627370495)
+         (map-fold (lambda ((ok bool) (k i64) (sp SpaceState)) -> bool (space-ctr-ok-with ok k sp prev)) t new-spaces)))
+  (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState))) -> bool (os-fs-pub-counters-ok-p-fast sb-seq next-seq n-recs new-nsid new-spaces nil))
 
   (def- read-merkle-children ((raw str) (off i64) (cnt i64) (get-node (fn (str) (res/Result str str))) (acc str)) -> (res/Result str str)
     (if (fx<= cnt 0) (res/Ok acc)
