@@ -9,7 +9,7 @@
     LocalState LocalStepOut
     local-state-new local-step-msg local-step-raw local-step-raw-budget
     local-stepout-state local-stepout-resp local-stepout-poisoned
-    handle-stats handle-poll handle-new-id handle-get
+    handle-stats handle-poll handle-new-id handle-get fast-step-get fast-get-body fast-range-body
     patch-row-vals lookup-staged-row put-overlay
     handle-query handle-subscribe handle-unsubscribe handle-sub-result
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common)
@@ -89,7 +89,7 @@
                    (id (if (fx= raw 0) 1 raw)))
               (ss/core-ok-out st (pr/MvList (vec (pr/MvInt id))))))))))
 
-  ;; OP-GET body: [tid, pk]. Returns [found-bool, row-or-null] from the published snapshot.
+  ;; OP-GET body: [tid, pk]. Returns [found-bool, row-or-null] from the published snapshot via direct encoder.
   (def (handle-get r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
@@ -102,10 +102,56 @@
                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid get arguments")
                 (match (en/eng-get-row eng tid pk)
                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                  ((res/Ok r0)
-                   (if (null r0)
-                     (ss/core-ok-out st (pr/MvList (vec (pr/MvBool nil) (pr/MvNull))))
-                     (ss/core-ok-out st (pr/MvList (vec (pr/MvBool t) (sc/dbrow-to-mv r0))))))))))))))
+                  ((res/Ok r0) (ss/make-stepout st (sc/encode-get-ok-resp r0) nil))))))))))
+
+  ;; Direct in-process point PK lookup returning raw Mv body [found, row-or-null], or nil on error/not-ready.
+  (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (? str)
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        nil
+        (match (en/eng-get-row eng tid pk)
+          ((res/Err _) nil)
+          ((res/Ok r0) (sc/encode-get-body r0))))))
+
+  ;; Direct in-process PK range scan returning raw Mv rows list [rows...], or nil on error/not-ready.
+  ;; Uses zero-cons single-pass delta encoder for narrow delta-backed ranges, falling back to qry-exec otherwise.
+  (def (fast-range-body r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64)) -> (? str)
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (en/engine-poisoned eng)
+              (fx> lo hi) (fx< lim 0))
+        nil
+        (let* ((snap (en/engine-pub-snap eng))
+               (ts (get-or (en/dbsnap-tables snap) tid nil)))
+          (cond
+            ((null ts) nil)
+            ((and (null (en/tablesnap-seg-view ts))
+                  (fx>= hi lo) (fx< (fx- hi lo) 256))
+             (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi lim))
+            (t
+             (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
+               (match (qr/qry-exec snap sid tid (qr/AccPkRange lo hi) (qr/QPredTrue) nil nil
+                                   (qr/PageAll lim) (qr/make-qrybudget 10000000 16777216 100000))
+                 ((res/Err _) nil)
+                 ((res/Ok r0) (sc/encode-range-body (qr/qryresult-rows r0)))))))))))
+
+  ;; Zero-Mv-allocation fast path for canonical 43-byte ADMQ OP-GET on a READY handle; returns nil on fallback.
+  (def (fast-step-get r m) ((st0 (ss/CoreState r m)) (raw str) (budget i64)) -> (? (ss/StepOut (ss/CoreState r m)))
+    (if (not (fx= (len raw) 43))
+      nil
+      (let ((eng (ss/corestate-eng st0)))
+        (if (or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng))
+          nil
+          (bind (tid pk ok) (sc/fast-decode-get-req raw budget)
+            (if (not ok)
+              nil
+              (let ((st (if (and (fx= (ss/corestate-last-staged-lsn st0) 0)
+                                 (null (ss/corestate-last-published-ops st0))
+                                 (null (ss/corestate-last-dropped-pks st0)))
+                          st0
+                          (ss/core-state-clear-step-meta st0))))
+                (match (en/eng-get-row eng tid pk)
+                  ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                  ((res/Ok r0) (ss/make-stepout st (sc/encode-get-ok-resp r0) nil))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared Write Overlay Helpers
@@ -131,16 +177,18 @@
   ;; Lookup current visible row across in-batch overlay falling back to O(1) engine-staged-head-snap.
   (def lookup-staged-row ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64))
       -> (res/Result (? dbt/DbRow) i64)
-    (if (and (has ov tid) (has (get ov tid) pk))
-      (res/Ok (get (get ov tid) pk))
-      (match (en/eng-get-staged-row eng tid pk)
-        ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-        ((res/Ok r0) (res/Ok r0)))))
+    (let ((tm (get-or ov tid nil)))
+      (if (and (not (null tm)) (has tm pk))
+        (res/Ok (get tm pk))
+        (match (en/eng-get-staged-row eng tid pk)
+          ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+          ((res/Ok r0) (res/Ok r0))))))
 
   ;; Record one row change into the in-batch overlay map.
   (def put-overlay ((ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64) (val (? dbt/DbRow)))
       -> (map i64 (map i64 (? dbt/DbRow)))
-    (let ((tm (if (has ov tid) (get ov tid) (map))))
+    (let* ((tm0 (get-or ov tid nil))
+           (tm (if (null tm0) (map) tm0)))
       (put ov tid (put tm pk val))))
 
   ;; ---------------------------------------------------------------------------
@@ -227,7 +275,35 @@
                                                           (pr/MvInt (qr/groupresult-heap-charged r0)))))))))))))
                      (t (res/Err (sc/STATUS-BAD-REQUEST))))))))))))))
 
-  ;; OP-QUERY body: query spec list.
+  ;; Execute amode=0 (row) query spec and encode ADMR directly without intermediate Mv row allocations.
+  (def- exec-query-rows-direct ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv))) -> (res/Result str i64)
+    (let ((tid (sc/mv-as-int (vec-ref xs 0))))
+      (if (null tid)
+        (res/Err (sc/STATUS-BAD-REQUEST))
+        (match (sc/mv-to-access-path (vec-ref xs 1))
+          ((res/Err e) (res/Err e))
+          ((res/Ok acc)
+           (match (sc/mv-to-pred (vec-ref xs 2))
+             ((res/Err e) (res/Err e))
+             ((res/Ok pred)
+              (match (sc/mv-to-sort-keys (vec-ref xs 3))
+                ((res/Err e) (res/Err e))
+                ((res/Ok sorts)
+                 (match (sc/mv-to-page-spec (vec-ref xs 4))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok page)
+                    (let ((proj-r (match (vec-ref xs 5) ((pr/MvNull) (res/Ok nil)) (v (sc/mv-to-i64-list v)))))
+                      (match proj-r
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok proj)
+                         (match (sc/mv-to-qry-budget (vec-ref xs 6))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok bud)
+                            (match (qr/qry-exec snap sid tid acc pred sorts proj page bud)
+                              ((res/Err qe) (res/Err (sc/status-from-qry qe)))
+                              ((res/Ok r0) (res/Ok (sc/encode-query-rows-ok-resp sid r0))))))))))))))))))))
+
+  ;; OP-QUERY body: query spec list. Uses direct strbuf ADMR encoding for amode=0 row queries.
   (def (handle-query r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
@@ -236,9 +312,14 @@
           (if (null xs)
             (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid query request")
             (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
-              (match (exec-query-spec (en/engine-pub-snap eng) sid xs)
-                ((res/Err code) (ss/core-fail-out st code "adms: query failed"))
-                ((res/Ok mv) (ss/core-ok-out st mv)))))))))
+              (if (and (fx>= (vec-len xs) 8) (fx<= (vec-len xs) 10)
+                       (let ((am (sc/mv-as-int (vec-ref xs 7)))) (and (not (null am)) (fx= am 0))))
+                (match (exec-query-rows-direct (en/engine-pub-snap eng) sid xs)
+                  ((res/Err code) (ss/core-fail-out st code "adms: query failed"))
+                  ((res/Ok resp) (ss/make-stepout st resp nil)))
+                (match (exec-query-spec (en/engine-pub-snap eng) sid xs)
+                  ((res/Err code) (ss/core-fail-out st code "adms: query failed"))
+                  ((res/Ok mv) (ss/core-ok-out st mv))))))))))
 
   ;; OP-SUBSCRIBE body: [target-tids, target-structs, query-spec].
   (def (handle-subscribe r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -556,11 +637,9 @@
                                                                    (ss/corestate-pending-flush-lsn st)
                                                                    (put (ss/corestate-staged-tids st) lsn swi)
                                                                    lsn nil nil))
-                               (resp (pr/MvList (vec (pr/MvInt lsn)
-                                                     (pr/MvBytes (en/stageresult-frame-bytes sr))
-                                                     (pr/MvBool (en/stageresult-flush-before-publish sr))
-                                                     (sc/i64-list-to-mv tids)))))
-                          (ss/core-ok-out st1 resp))))))))))))))
+                               (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
+                                                              (en/stageresult-flush-before-publish sr) tids)))
+                          (ss/make-stepout st1 resp nil))))))))))))))
 
   ;; Drain published local staged metadata up to pub-lsn.
   (def- drain-local-staged ((stm (map i64 (ss/StagedWriteInfo i64))) (ks (list i64)) (pub i64)
@@ -715,11 +794,43 @@
         ((fx= op (pr/OP-MAINTAIN)) (handle-local-maintain st body))
         (t (ss/core-fail-out st (sc/STATUS-UNKNOWN-OP) "adms: unknown ADMQ operation")))))
 
+  ;; Zero-Mv-allocation fast path for local ADMQ OP-WRITE on a READY LocalState; returns nil on fallback.
+  (def- fast-step-local-write ((st0 LocalState) (raw str) (budget i64)) -> (? LocalStepOut)
+    (let ((eng (ss/corestate-eng st0)))
+      (if (or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+              (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE))))
+        nil
+        (bind (wops tids drops free-b _pt fst) (sc/fast-decode-write-req eng raw budget)
+          (cond
+            ((fx< fst 0) nil)
+            ((fx> fst 0) (ss/core-fail-out (ss/core-state-clear-step-meta st0) fst "adms: write validation failed"))
+            (t
+             (let ((st (ss/core-state-clear-step-meta st0)))
+               (match (en/eng-stage-write eng wops free-b)
+                 ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                 ((res/Ok sr)
+                  (let* ((lsn (en/stageresult-lsn sr))
+                         (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil))
+                         (st1 (ss/core-state-with-ready-step st (en/stageresult-engine sr)
+                                                             (ss/corestate-live st) 0 0 0
+                                                             (ss/corestate-pending-flush-lsn st)
+                                                             (put (ss/corestate-staged-tids st) lsn swi)
+                                                             lsn nil nil))
+                         (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
+                                                        (en/stageresult-flush-before-publish sr) tids)))
+                    (ss/make-stepout st1 resp nil)))))))))))
+
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it on LocalState.
   (def local-step-raw-budget ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
-    (match (pr/admq-decode raw budget)
-      ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-      ((res/Ok msg) (local-step-msg st msg))))
+    (let ((fast (fast-step-get st raw budget)))
+      (if (not (null fast))
+        fast
+        (let ((fw (fast-step-local-write st raw budget)))
+          (if (not (null fw))
+            fw
+            (match (pr/admq-decode raw budget)
+              ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+              ((res/Ok msg) (local-step-msg st msg))))))))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it on LocalState.
   (def local-step-raw ((st LocalState) (raw str)) -> LocalStepOut

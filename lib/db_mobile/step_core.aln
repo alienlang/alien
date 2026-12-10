@@ -282,11 +282,9 @@
                                (swi (ss/make-stagedwriteinfo tids wops drops srep1 0 nil))
                                (st1 (commit-staged-state st (en/stageresult-engine sr) srep1 lsn swi
                                                          (ss/corestate-pending-group-lsn st)))
-                               (resp (pr/MvList (vec (pr/MvInt lsn)
-                                                   (pr/MvBytes (en/stageresult-frame-bytes sr))
-                                                   (pr/MvBool (en/stageresult-flush-before-publish sr))
-                                                   (sc/i64-list-to-mv tids)))))
-                          (ss/core-ok-out st1 resp))))))))))))))
+                               (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
+                                                              (en/stageresult-flush-before-publish sr) tids)))
+                          (ss/make-stepout st1 resp nil))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Durable Sync Operations (ADML-OP-GROUP & Atomic ADML-OP-SYNC-MERGE Staging)
@@ -706,11 +704,42 @@
         ((fx= op (pr/OP-MAINTAIN)) (handle-maintain st body))
         (t (ss/core-fail-out st (sc/STATUS-UNKNOWN-OP) "adms: unknown ADMQ operation")))))
 
+  ;; Zero-Mv-allocation fast path for local-table ADMQ OP-WRITE on a READY CoreState (no synced tables).
+  (def- fast-step-core-write ((st0 CoreState) (raw str) (budget i64)) -> (? StepOut)
+    (let ((eng (ss/corestate-eng st0))
+          (srep0 (ss/corestate-staged-sync-rep st0)))
+      (if (or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+              (and (not (null srep0)) (not (null (sy/syncreplica-table-ids srep0))))
+              (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE))))
+        nil
+        (bind (wops tids drops free-b _pt fst) (sc/fast-decode-write-req eng raw budget)
+          (cond
+            ((fx< fst 0) nil)
+            ((fx> fst 0) (ss/core-fail-out (ss/core-state-clear-step-meta st0) fst "adms: write validation failed"))
+            (t
+             (let ((st (ss/core-state-clear-step-meta st0)))
+               (match (en/eng-stage-write eng wops free-b)
+                 ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                 ((res/Ok sr)
+                  (let* ((lsn (en/stageresult-lsn sr))
+                         (swi (ss/make-stagedwriteinfo tids wops drops srep0 0 nil))
+                         (st1 (commit-staged-state st (en/stageresult-engine sr) srep0 lsn swi
+                                                   (ss/corestate-pending-group-lsn st)))
+                         (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
+                                                        (en/stageresult-flush-before-publish sr) tids)))
+                    (ss/make-stepout st1 resp nil)))))))))))
+
   ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
   (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
-    (match (pr/admq-decode raw budget)
-      ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-      ((res/Ok msg) (core-step-msg st msg))))
+    (let ((fast (loc/fast-step-get st raw budget)))
+      (if (not (null fast))
+        fast
+        (let ((fw (fast-step-core-write st raw budget)))
+          (if (not (null fw))
+            fw
+            (match (pr/admq-decode raw budget)
+              ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+              ((res/Ok msg) (core-step-msg st msg))))))))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it cleanly.
   (def core-step-raw ((st CoreState) (raw str)) -> StepOut
