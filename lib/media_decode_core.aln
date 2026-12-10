@@ -339,11 +339,11 @@
                        (medialimits-max-frames mlim)
                        (ic/codeclimits-max-blocks defc))))
 
-  ;; Builds WebP CodecLimits (opt-in 16 MP / 64 MiB when orient-webp? is true; preserves 8 MP / 32 MiB legacy cap otherwise).
-  (def- media-webp-limits ((mlim MediaLimits) (mw i64) (mh i64) (orient-webp? bool)) -> ic/CodecLimits
+  ;; Builds WebP CodecLimits (16 MP / 64 MiB for checked APIs; preserves 8 MP / 32 MiB for legacy wrapper).
+  (def- media-webp-limits ((mlim MediaLimits) (mw i64) (mh i64) (webp-16mp? bool)) -> ic/CodecLimits
     (let ((flim (medialimits-flim mlim))
           (defc (ic/codec-default-limits)))
-      (if orient-webp?
+      (if webp-16mp?
         (ic/codec-limits-webp mw mh
                               (mf/framelimits-max-pixels flim)
                               (mf/framelimits-max-bytes flim)
@@ -357,23 +357,9 @@
                          (medialimits-max-frames mlim)
                          (ic/codeclimits-max-blocks defc)))))
 
-  ;; Leniently extracts authoritative EXIF orientation (1..8) from a parsed WebP RiffLayout.
-  (def- webp-layout-ori ((data str) (ly webp/RiffLayout)) -> i64
-    (let ((es (webp/rifflayout-exif-start ly))
-          (ee (webp/rifflayout-exif-end ly)))
-      (if (fx= ee 0)
-        1
-        (let* ((elen (fx- ee es))
-               (r (if (and (fx>= elen 6) (string-eq-at data es "Exif")
-                           (fx= (byte data (fx+ es 4)) 0) (fx= (byte data (fx+ es 5)) 0))
-                    (mex/exif-parse-tiff-orientation data (fx+ es 6) (fx- elen 6))
-                    (mex/exif-parse-tiff-orientation data es elen))))
-          (match r
-            ((res/Ok o) o)
-            ((res/Err _) 1))))))
-
   ;; Decodes JPEG with single authoritative EXIF orientation, asymmetric FrameLimits, and at-most-once frame-orient.
-  (def- decode-jpeg-core ((data str) (flim mf/FrameLimits) (orient-mode sym)) -> (res/Result DecodedMedia str)
+  (def- decode-jpeg-core ((data str) (flim mf/FrameLimits) (plim mf/PipelineLimits)
+                          (orient-mode sym)) -> (res/Result DecodedMedia str)
     (let* ((ori (match (mex/exif-jpeg-orientation data)
                   ((res/Ok o) o)
                   ((res/Err _) 1)))
@@ -410,25 +396,33 @@
                       ((res/Err e) (res/Err e))
                       ((res/Ok fr0)
                        (if apply?
-                         (match (mf/frame-orient fr0 ori flim (mf/pipeline-default-limits))
+                         (match (mf/frame-orient fr0 ori flim plim)
                            ((res/Err e) (res/Err e))
                            ((res/Ok fr1) (res/Ok (make-DecodedMedia fr1 ori t))))
                          (res/Ok (make-DecodedMedia fr0 ori nil)))))))))))))))
 
-  ;; Decodes WebP reusing one RiffLayout for EXIF extraction, frame-cap admission, and frame-0 decode.
+  ;; Decodes WebP reusing one bound ParsedWebpLayout for EXIF extraction, frame-cap admission, and frame-0 decode.
   (def- decode-webp-core ((data str) (mlim MediaLimits) (orient-mode sym)
-                          (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)
+                          (enforce-frame-cap bool) (webp-16mp? bool)) -> (res/Result DecodedMedia str)
     (let* ((flim (medialimits-flim mlim))
+           (plim (medialimits-plim mlim))
            (mw (mf/framelimits-max-width flim))
            (mh (mf/framelimits-max-height flim))
            (mdim (if (fx> mw mh) mw mh))
            (orient-webp? (eq orient-mode 'all))
-           (wlim (if orient-webp? (media-webp-limits mlim mdim mdim t) (media-webp-limits mlim mw mh nil)))
-           (cap-frames (if enforce-frame-cap (medialimits-max-frames mlim) -1)))
-      (match (webp/webp-parse-riff-layout data wlim cap-frames)
+           (wlim (if orient-webp?
+                   (media-webp-limits mlim mdim mdim webp-16mp?)
+                   (media-webp-limits mlim mw mh webp-16mp?)))
+           (parsed (if enforce-frame-cap
+                     (webp/webp-parse-riff-layout data wlim (medialimits-max-frames mlim))
+                     (webp/webp-parse-riff-layout-unlimited data wlim))))
+      (match parsed
         ((res/Err e) (res/Err e))
-        ((res/Ok ly)
-         (let* ((ori (webp-layout-ori data ly))
+        ((res/Ok pl)
+         (let* ((ly (webp/parsedwebplayout-layout pl))
+                (ori (match (mex/exif-orientation-from-riff-layout pl)
+                       ((res/Ok o) o)
+                       ((res/Err _) 1)))
                 (apply? (and orient-webp? (fx>= ori 2) (fx<= ori 8)))
                 (swap? (and orient-webp? (fx>= ori 5) (fx<= ori 8)))
                 (sw (webp/rifflayout-cw ly))
@@ -441,7 +435,7 @@
              ((fx< nbytes 0) (res/Err "media: post-orientation WebP exceeds frame limits"))
              ((fx> nbytes 268435456) (res/Err "media: decoded raster exceeds 256 MiB frame limit"))
              (t
-              (match (webp/webp-decode-with-layout data ly (webp/webp-decode-opts-make wlim t))
+              (match (webp/webp-decode-with-layout pl t)
                 ((res/Err e) (res/Err e))
                 ((res/Ok im)
                  (let ((pre-flim (if swap?
@@ -452,14 +446,14 @@
                      ((res/Err e) (res/Err e))
                      ((res/Ok fr0)
                       (if apply?
-                        (match (mf/frame-orient fr0 ori flim (mf/pipeline-default-limits))
+                        (match (mf/frame-orient fr0 ori flim plim)
                           ((res/Err e) (res/Err e))
                           ((res/Ok fr1) (res/Ok (make-DecodedMedia fr1 ori t))))
                         (res/Ok (make-DecodedMedia fr0 ori nil)))))))))))))))
 
-  ;; Explicit raster-limits-only decoder with configurable orient-mode ('none, 'jpeg-only, 'all) and frame-cap admission.
-  (def decode-image-raster-limits-only-opts ((data str) (mlim MediaLimits) (orient-mode sym)
-                                             (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)
+  ;; Shared raster-limits-only dispatcher decoupling WebP codec profile from orient-mode.
+  (def- decode-raster-core ((data str) (mlim MediaLimits) (orient-mode sym)
+                            (enforce-frame-cap bool) (webp-16mp? bool)) -> (res/Result DecodedMedia str)
     (cond
       ((not (or (eq orient-mode 'none) (eq orient-mode 'jpeg-only) (eq orient-mode 'all)))
        (res/Err "media: invalid orient-mode"))
@@ -469,14 +463,15 @@
        (res/Err "media: input exceeds limit"))
       (t
        (let ((fmt (sniff-format data))
-             (flim (medialimits-flim mlim)))
+             (flim (medialimits-flim mlim))
+             (plim (medialimits-plim mlim)))
          (cond
            ((eq fmt 'png)
             (match (decode-png-to-frame data flim)
               ((res/Err e) (res/Err e))
               ((res/Ok fr) (res/Ok (make-DecodedMedia fr 1 nil)))))
-           ((eq fmt 'jpeg) (decode-jpeg-core data flim orient-mode))
-           ((eq fmt 'webp) (decode-webp-core data mlim orient-mode enforce-frame-cap))
+           ((eq fmt 'jpeg) (decode-jpeg-core data flim plim orient-mode))
+           ((eq fmt 'webp) (decode-webp-core data mlim orient-mode enforce-frame-cap webp-16mp?))
            ((eq fmt 'gif)
             (let ((clim (media-codec-limits mlim)))
               (match (if enforce-frame-cap
@@ -496,8 +491,13 @@
                  ((res/Ok fr) (res/Ok (make-DecodedMedia fr 1 nil)))))))
            (t (res/Err "media: unsupported image format")))))))
 
-  ;; Explicit raster-limits-only decoder preserving legacy JPEG-only auto-orient and unlimited WebP frame-0 compatibility.
+  ;; Explicit raster-limits-only decoder with configurable orient-mode ('none, 'jpeg-only, 'all) and frame-cap admission.
+  (def decode-image-raster-limits-only-opts ((data str) (mlim MediaLimits) (orient-mode sym)
+                                             (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)
+    (decode-raster-core data mlim orient-mode enforce-frame-cap t))
+
+  ;; Explicit raster-limits-only decoder preserving legacy JPEG-only auto-orient, 8 MP WebP cap, and unlimited WebP frame-0.
   (def decode-image-raster-limits-only ((data str) (mlim MediaLimits)) -> (res/Result mf/Frame str)
-    (match (decode-image-raster-limits-only-opts data mlim 'jpeg-only nil)
+    (match (decode-raster-core data mlim 'jpeg-only nil nil)
       ((res/Err e) (res/Err e))
       ((res/Ok dm) (res/Ok (decodedmedia-frame dm))))))

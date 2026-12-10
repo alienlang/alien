@@ -71,7 +71,7 @@
   ;; Counts total source image descriptors against max-frames without allocating canvases or running LZW.
   (def- count-frames-ok ((s str) (p i64) (end i64) (budget i64) (count i64) (max-frames i64)) -> (res/Result i64 str)
     (if (fx>= p end)
-      (res/Err "gif: missing trailer")
+      (if (fx> count 0) (res/Ok count) (res/Err "gif: missing trailer"))
       (let ((tag (byte s p)))
         (cond
           ((fx= tag 59) (if (fx= count 0) (res/Err "gif: no images") (res/Ok count)))
