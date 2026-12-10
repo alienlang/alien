@@ -1405,7 +1405,9 @@ def xa_air_l_finish_args_call_rt(data, vnames, kstk, st):
     elif (al_truthy(mv_rt_p) and (eff_mv > 1)):
         r = xa_air_l_emit_mv("r", eff_mv, "call.rt", call_args, attrs, st1)
         return xa_air_l_return([sym("mv"), head(r), None, "call"], in_tail, want_mv, kstk, tail(r))
-    elif al_truthy(xa_air_l_ffi_inline_p(rt_name)):
+    elif (al_truthy(xa_air_l_ffi_inline_p(rt_name)) and
+        (not (al_equal(rt_name, "rt_ffi_ptr_add") and
+            al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1)))))):
         r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1)
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     else:

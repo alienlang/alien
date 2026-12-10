@@ -1821,6 +1821,8 @@ func xaBeA64InstWordPq(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word((1329615872 | alWrap(alShl(xaBeA64ChkU(a3, 63, "shl imm"), 16))), a1, a2, 0)
 	case alSym("v-shl-s2"):
 		return xaBeA64Dproc2Word((253776896 | alWrap(alShl(xaBeA64ChkU(a3, 31, "shl imm"), 16))), a1, a2, 0)
+	case alSym("raw-u32"):
+		return a1
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

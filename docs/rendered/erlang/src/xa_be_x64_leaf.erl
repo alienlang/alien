@@ -4655,13 +4655,17 @@ xa_rt_adler32_x64_ir() ->
 
 %% Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 xa_x64_media_leaf_ir(Fname) ->
-    case (Fname =:= "rt_media_hw_probe") of
-        true -> xa_rt_media_probe_x64_ir();
-        false -> case (Fname =:= "rt_crc32_ieee_hw") of
-            true -> xa_rt_crc32_ieee_x64_ir();
-            false -> case (Fname =:= "rt_adler32_hw") of
-                true -> xa_rt_adler32_x64_ir();
-                false -> error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " ++ Fname))
+    R4 = xa_x64_r4_media_leaf_ir(Fname),
+    case (not (R4 =:= nil orelse R4 =:= [])) of
+        true -> R4;
+        false -> case (Fname =:= "rt_media_hw_probe") of
+            true -> xa_rt_media_probe_x64_ir();
+            false -> case (Fname =:= "rt_crc32_ieee_hw") of
+                true -> xa_rt_crc32_ieee_x64_ir();
+                false -> case (Fname =:= "rt_adler32_hw") of
+                    true -> xa_rt_adler32_x64_ir();
+                    false -> error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " ++ Fname))
+                end
             end
         end
     end.
@@ -4686,7 +4690,7 @@ xa_md_rebase_lbls(Ir, Base, Acc) ->
 
 %% Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 xa_x64_compile_media_leaf(Fname, Cmod) ->
-    Bl = xa_be_x64_reserve_blk_lbls(16, Cmod),
+    Bl = xa_be_x64_reserve_blk_lbls(32, Cmod),
     Base = al_car(Bl),
     Cmod2 = al_cdr(Bl),
     Ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(Fname), Base, nil),

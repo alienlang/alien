@@ -1528,6 +1528,7 @@ func xrtCompilerModules() -> Any? {
         "src/xa_be_x64_selftest_a.aln",
         "src/xa_be_x64_selftest_b.aln",
         "src/xa_be_x64_leaf.aln",
+        "src/xa_be_x64_media_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",
@@ -1541,12 +1542,12 @@ func xrtCompilerModules() -> Any? {
         "src/xa_be_a64_peep.aln",
         "src/xa_be_a64_prog_a.aln",
         "src/xa_be_a64_prog_b.aln",
+        "src/xa_be_a64_media_leaf.aln",
         "src/xa_be_a64_selftest_a.aln",
         "src/xa_be_a64_selftest_b.aln",
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
         "src/xa_be_wasm_vec.aln",
-        "src/xa_be_wasm_diet.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2603,14 +2604,6 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             120
         ),
         xrtCmdJob(
-            "p2b-wasm-diet-speed",
-            "",
-            xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", nil),
-            env,
-            wd,
-            120
-        ),
-        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
@@ -3093,18 +3086,6 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
                 needCd,
                 "p2rtshake",
                 xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", nil),
-                envS
-            ]
-        ),
-        xrtMkJob(
-            "temp-cmd",
-            "p2b-compile-speed-quote",
-            "",
-            [
-                repo,
-                needCd,
-                "p2bcsq",
-                xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nil),
                 envS
             ]
         ),

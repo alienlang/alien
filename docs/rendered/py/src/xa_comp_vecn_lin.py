@@ -955,7 +955,10 @@ def xa_vlin_sv_set_subtag(rtn):
         return 136
     elif (al_equal(rtn, "rt_b_f32_vec_set") or al_equal(rtn, "rt_fbip_f32_vec_set")):
         return 88
-    elif (al_equal(rtn, "rt_b_i32_vec_set") or al_equal(rtn, "rt_fbip_i32_vec_set")):
+    elif (al_equal(rtn, "rt_b_i32_vec_set") or
+        al_equal(rtn, "rt_fbip_i32_vec_set") or
+        al_equal(rtn, "rt_b_u8_vec_resample_h") or
+        al_equal(rtn, "rt_fbip_u8_vec_resample_h")):
         return 184
     elif (al_equal(rtn, "rt_b_u8_vec_set") or
         al_equal(rtn, "rt_fbip_u8_vec_set") or
@@ -970,7 +973,19 @@ def xa_vlin_sv_set_subtag(rtn):
         al_equal(rtn, "rt_b_u8_vec_fill") or
         al_equal(rtn, "rt_fbip_u8_vec_fill") or
         al_equal(rtn, "rt_b_secret_slot_aead_seal_into") or
-        al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into")):
+        al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into") or
+        al_equal(rtn, "rt_b_u8_vec_lut256") or
+        al_equal(rtn, "rt_fbip_u8_vec_lut256") or
+        al_equal(rtn, "rt_b_u8_vec_swizzle4") or
+        al_equal(rtn, "rt_fbip_u8_vec_swizzle4") or
+        al_equal(rtn, "rt_b_u8_vec_deinterleave") or
+        al_equal(rtn, "rt_fbip_u8_vec_deinterleave") or
+        al_equal(rtn, "rt_b_u8_vec_interleave") or
+        al_equal(rtn, "rt_fbip_u8_vec_interleave") or
+        al_equal(rtn, "rt_b_u8_vec_macc_u8") or
+        al_equal(rtn, "rt_fbip_u8_vec_macc_u8") or
+        al_equal(rtn, "rt_b_u8_vec_resample_v16") or
+        al_equal(rtn, "rt_fbip_u8_vec_resample_v16")):
         return 248
     elif (al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
         return 104

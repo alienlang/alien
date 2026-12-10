@@ -5770,7 +5770,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 [[nodiscard]] AlVal xa_air_l_cw_apply(auto sd, auto cmod, auto tfn) {
-  const auto fn_sigs = al_nth(int64_t{0}, sd);
+  const auto fn_sigs = al_if(al_truthy(xa_tgt_wasm_p(xa_cmod_target_desc(cmod))), [&]() { return xa_sb_put(" ?wasm", true, al_nth(int64_t{0}, sd)); }, [&]() { return al_nth(int64_t{0}, sd); });
   const auto defs = al_nth(int64_t{1}, sd);
   if ((!al_is_null(xa_cmod_trace_fn(cmod))) || al_truthy(xa_cmod_no_typecheck_p(cmod))) {
     return al_list(fn_sigs, xa_vlin_sv_strip_defs(defs, cmod));

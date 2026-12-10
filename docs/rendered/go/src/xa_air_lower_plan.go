@@ -1974,7 +1974,8 @@ func xaAirLFinishArgsCallRt(data any, vnames any, kstk any, st any) any {
 	} else if (alTruthy(mvRtP) && (effMv > 1)) {
 		r := xaAirLEmitMv("r", effMv, "call.rt", callArgs, attrs, st1)
 		return xaAirLReturn([]any{alSym("mv"), alHead(r), nil, "call"}, inTail, wantMv, kstk, alTail(r))
-	} else if alTruthy(xaAirLFfiInlineP(rtName)) {
+	} else if (alTruthy(xaAirLFfiInlineP(rtName)) &&
+		(!(alEqual(rtName, "rt_ffi_ptr_add") && alTruthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st1)))))) {
 		r := xaAirLEmitFfiScalar(rtName, vnames, st1)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else {

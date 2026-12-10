@@ -1189,7 +1189,10 @@ xa_vlin_sv_set_subtag(Rtn) ->
             true -> 136;
             false -> case ((Rtn =:= "rt_b_f32_vec_set") orelse (Rtn =:= "rt_fbip_f32_vec_set")) of
                 true -> 88;
-                false -> case ((Rtn =:= "rt_b_i32_vec_set") orelse (Rtn =:= "rt_fbip_i32_vec_set")) of
+                false -> case ((Rtn =:= "rt_b_i32_vec_set") orelse
+                    (Rtn =:= "rt_fbip_i32_vec_set") orelse
+                    (Rtn =:= "rt_b_u8_vec_resample_h") orelse
+                    (Rtn =:= "rt_fbip_u8_vec_resample_h")) of
                     true -> 184;
                     false -> case ((Rtn =:= "rt_b_u8_vec_set") orelse
                         (Rtn =:= "rt_fbip_u8_vec_set") orelse
@@ -1204,7 +1207,19 @@ xa_vlin_sv_set_subtag(Rtn) ->
                         (Rtn =:= "rt_b_u8_vec_fill") orelse
                         (Rtn =:= "rt_fbip_u8_vec_fill") orelse
                         (Rtn =:= "rt_b_secret_slot_aead_seal_into") orelse
-                        (Rtn =:= "rt_fbip_secret_slot_aead_seal_into")) of
+                        (Rtn =:= "rt_fbip_secret_slot_aead_seal_into") orelse
+                        (Rtn =:= "rt_b_u8_vec_lut256") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_lut256") orelse
+                        (Rtn =:= "rt_b_u8_vec_swizzle4") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_swizzle4") orelse
+                        (Rtn =:= "rt_b_u8_vec_deinterleave") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_deinterleave") orelse
+                        (Rtn =:= "rt_b_u8_vec_interleave") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_interleave") orelse
+                        (Rtn =:= "rt_b_u8_vec_macc_u8") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_macc_u8") orelse
+                        (Rtn =:= "rt_b_u8_vec_resample_v16") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_resample_v16")) of
                         true -> 248;
                         false -> case ((Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
                             true -> 104;

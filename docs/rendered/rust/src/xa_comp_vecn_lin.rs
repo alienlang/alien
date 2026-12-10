@@ -1129,7 +1129,10 @@ pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
         136
     } else if ((rtn == "rt_b_f32_vec_set") || (rtn == "rt_fbip_f32_vec_set")) {
         88
-    } else if ((rtn == "rt_b_i32_vec_set") || (rtn == "rt_fbip_i32_vec_set")) {
+    } else if ((rtn == "rt_b_i32_vec_set") ||
+        (rtn == "rt_fbip_i32_vec_set") ||
+        (rtn == "rt_b_u8_vec_resample_h") ||
+        (rtn == "rt_fbip_u8_vec_resample_h")) {
         184
     } else if ((rtn == "rt_b_u8_vec_set") ||
         (rtn == "rt_fbip_u8_vec_set") ||
@@ -1144,7 +1147,19 @@ pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
         (rtn == "rt_b_u8_vec_fill") ||
         (rtn == "rt_fbip_u8_vec_fill") ||
         (rtn == "rt_b_secret_slot_aead_seal_into") ||
-        (rtn == "rt_fbip_secret_slot_aead_seal_into")) {
+        (rtn == "rt_fbip_secret_slot_aead_seal_into") ||
+        (rtn == "rt_b_u8_vec_lut256") ||
+        (rtn == "rt_fbip_u8_vec_lut256") ||
+        (rtn == "rt_b_u8_vec_swizzle4") ||
+        (rtn == "rt_fbip_u8_vec_swizzle4") ||
+        (rtn == "rt_b_u8_vec_deinterleave") ||
+        (rtn == "rt_fbip_u8_vec_deinterleave") ||
+        (rtn == "rt_b_u8_vec_interleave") ||
+        (rtn == "rt_fbip_u8_vec_interleave") ||
+        (rtn == "rt_b_u8_vec_macc_u8") ||
+        (rtn == "rt_fbip_u8_vec_macc_u8") ||
+        (rtn == "rt_b_u8_vec_resample_v16") ||
+        (rtn == "rt_fbip_u8_vec_resample_v16")) {
         248
     } else if ((rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
         104

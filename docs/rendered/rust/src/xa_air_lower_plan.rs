@@ -1748,7 +1748,8 @@ fn xa_air_l_finish_args_call_rt(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     } else if (al_truthy(&(mv_rt_p)) && (eff_mv > 1)) {
         let r = xa_air_l_emit_mv("r", eff_mv, "call.rt", call_args, attrs, st1);
         xa_air_l_return(vec![sym("mv"), head(r), None, "call"], in_tail, want_mv, kstk, tail(r))
-    } else if al_truthy(&(xa_air_l_ffi_inline_p(rt_name))) {
+    } else if (al_truthy(&(xa_air_l_ffi_inline_p(rt_name))) &&
+        (!((rt_name == "rt_ffi_ptr_add") && al_truthy(&(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1))))))) {
         let r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1);
         xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     } else {

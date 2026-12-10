@@ -2298,6 +2298,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_be_x64_selftest_a.aln",
     "src/xa_be_x64_selftest_b.aln",
     "src/xa_be_x64_leaf.aln",
+    "src/xa_be_x64_media_leaf.aln",
     "src/xa_be_a64.aln",
     "src/xa_be_a64_asm_a.aln",
     "src/xa_be_a64_asm_b.aln",
@@ -2311,12 +2312,12 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_be_a64_peep.aln",
     "src/xa_be_a64_prog_a.aln",
     "src/xa_be_a64_prog_b.aln",
+    "src/xa_be_a64_media_leaf.aln",
     "src/xa_be_a64_selftest_a.aln",
     "src/xa_be_a64_selftest_b.aln",
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
     "src/xa_be_wasm_vec.aln",
-    "src/xa_be_wasm_diet.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_newtype.aln",
@@ -3609,14 +3610,6 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{120}
     ),
     xrt_cmd_job(
-      "p2b-wasm-diet-speed",
-      "",
-      xrt_aln_script(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", nullptr),
-      env,
-      wd,
-      int64_t{120}
-    ),
-    xrt_cmd_job(
       "wasm32-rt-diet",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nullptr),
@@ -4195,18 +4188,6 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "p2rtshake",
         xrt_aln_script(repo, "tests/compiler/p2_rt_shake_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p2b-compile-speed-quote",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p2bcsq",
-        xrt_aln_script(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nullptr),
         env_s,
       }
     ),

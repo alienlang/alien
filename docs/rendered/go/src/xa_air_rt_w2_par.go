@@ -190,6 +190,7 @@ func xaAirRtW2pData() any {
 		[]any{alSym("data"), "rt_d_w2p_nsec_lbl_s", "raw", []any{65, 76, 78, 79, 68, 69, 45, 83}},
 		[]any{alSym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="},
 		[]any{alSym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="},
+		[]any{alSym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="},
 		[]any{alSym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"},
 		[]any{alSym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"},
 		[]any{alSym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"},

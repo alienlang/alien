@@ -2093,6 +2093,9 @@ private fun xaBeA64InstWordPq(op: Any?, a1: Any?, a2: Any?, a3: Any?, a4: Any?):
         "v-shl-s2" -> {
             return xaBeA64Dproc2Word(253776896L or (xaBeA64ChkU(a3, 31L, "shl imm") shl 16L), a1, a2, 0L)
         }
+        "raw-u32" -> {
+            return a1
+        }
         else -> {
             error("Unknown AArch64 opcode: " + op.toString())
         }

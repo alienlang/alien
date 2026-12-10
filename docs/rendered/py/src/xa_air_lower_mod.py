@@ -3704,7 +3704,11 @@ def xa_air_l_cw_any_retguard_p(defs, tfn):
 
 # Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 def xa_air_l_cw_apply(sd, cmod, tfn):
-    fn_sigs = nth(0, sd)
+    fn_sigs = (
+        xa_sb_put(" ?wasm", True, nth(0, sd))
+        if al_truthy(xa_tgt_wasm_p(xa_cmod_target_desc(cmod)))
+        else nth(0, sd)
+    )
     defs = nth(1, sd)
     if ((not (xa_cmod_trace_fn(cmod) is None)) or al_truthy(xa_cmod_no_typecheck_p(cmod))):
         return [fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]

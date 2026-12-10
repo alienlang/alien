@@ -2194,6 +2194,30 @@ fun xaBuiltinInfoU8(name: Any?): Any? {
         name == "u8-vec-eq-range" -> {
             return listOf(5L, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range")
         }
+        name == "u8-vec-byte-op" -> {
+            return listOf(8L, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op")
+        }
+        name == "u8-vec-lut256" -> {
+            return listOf(6L, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256")
+        }
+        name == "u8-vec-swizzle4" -> {
+            return listOf(6L, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4")
+        }
+        name == "u8-vec-deinterleave" -> {
+            return listOf(7L, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave")
+        }
+        name == "u8-vec-interleave" -> {
+            return listOf(7L, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave")
+        }
+        name == "u8-vec-macc-u8" -> {
+            return listOf(8L, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8")
+        }
+        name == "u8-vec-resample-h" -> {
+            return listOf(8L, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h")
+        }
+        name == "u8-vec-resample-v16" -> {
+            return listOf(8L, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16")
+        }
         name == "u8-vec-find" -> {
             return listOf(3L, "rt_b_u8_vec_find", "rt_clo_u8_vec_find")
         }
@@ -5108,6 +5132,7 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 4L && hname == "i32-vec-filter-sel") ||
                     (argc == 5L && xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel") != null) ||
                     (argc == 7L && hname == "i32-vec-pack-cond") ||
+                    (argc == 8L && hname == "u8-vec-resample-h") ||
                     (argc == 10L && hname == "f32-vec-rng-select")) -> {
                     return "i32-vec"
                 }
@@ -5121,8 +5146,11 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 4L && hname == "u8-vec-fill") ||
                     (argc == 5L &&
                         xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != null) ||
-                    (argc == 8L && hname == "u8-vec-blit-2d") ||
-                    (argc == 6L && hname == "f64-vec-mask-filter")) -> {
+                    (argc == 6L &&
+                        xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
+                    (argc == 7L && xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave") != null) ||
+                    (argc == 8L &&
+                        xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != null)) -> {
                     return "u8-vec"
                 }
                 (argc == 2L && hname == "ffi-read-cstr") -> {

@@ -4159,7 +4159,7 @@ func xaAirLCwAnyRetguardP(_ defs: Any?, _ tfn: Any?) -> Any? {
 
 /// Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 func xaAirLCwApply(_ sd: Any?, _ cmod: Any?, _ tfn: Any?) -> Any? {
-    let fnSigs = nth(0, sd)
+    let fnSigs = (xaTgtWasmP(xaCmodTargetDesc(cmod)) != nil ? xaSbPut(" ?wasm", true, nth(0, sd)) : nth(0, sd))
     let defs = nth(1, sd)
     if (xaCmodTraceFn(cmod) != nil || xaCmodNoTypecheckP(cmod) != nil) {
         return [fnSigs, xaVlinSvStripDefs(defs, cmod)]

@@ -493,6 +493,12 @@ function xaBeA64RtFixedArity1(rtName) {
     return 3n;
   } else if (al_truthy(xaWordRtArity5P(rtName))) {
     return 5n;
+  } else if (al_truthy(xaWordRtArity6P(rtName))) {
+    return 6n;
+  } else if (al_truthy(xaWordRtArity7P(rtName))) {
+    return 7n;
+  } else if (al_truthy(xaWordRtArity8P(rtName))) {
+    return 8n;
   } else {
     switch (al_len(rtName)) {
       case 6n:

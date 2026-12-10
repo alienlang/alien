@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 148 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1780,78 +1780,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`.
-// local
-[[nodiscard]] AlVal xa_be_a64_standalone_jit_stubs_m(auto alts, auto names_m, auto acc) {
-  if (al_is_null(alts)) {
-    return acc;
-  } else {
-    const auto edge = al_head(alts);
-    const auto next = [&]() -> AlVal {
-      if (al_truthy(xa_sb_has_p(al_tail(edge), names_m)) &&
-        (!(al_truthy(xa_sb_has_p(al_head(edge), names_m))))) {
-        return al_cons(al_list(al_sym("lbl"), al_head(edge)), al_cons(al_list(al_sym("b"), al_tail(edge)), acc));
-      } else {
-        return acc;
-      }
-    }();
-    return xa_be_a64_standalone_jit_stubs_m(al_tail(alts), names_m, next);
-  }
-}
-
-/// Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`.
-// local
-[[nodiscard]] AlVal xa_be_a64_unused_jit_cli_stubs_m(auto names_m) {
-  const auto s0 = [&]() -> AlVal {
-    if (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names_m)))) {
-      return al_list(
-        al_list(al_sym("lbl"), "rt_sandbox_worker_main"),
-        al_list(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
-        al_list(al_sym("movz"), int64_t{8}, int64_t{94}, int64_t{0}),
-        al_list(al_sym("svc"), int64_t{0})
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  const auto s1 = [&]() -> AlVal {
-    if ((!(al_truthy(xa_sb_has_p("rt_w2s_jit_cli_exec", names_m)))) &&
-      (!(al_truthy(xa_sb_has_p("rt_aot_jit_cli_exec", names_m))))) {
-      return al_cons(al_list(al_sym("lbl"), "rt_w2s_jit_cli_exec"), al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}), al_cons(al_list(al_sym("movz"), int64_t{8}, int64_t{94}, int64_t{0}), al_cons(al_list(al_sym("svc"), int64_t{0}), s0))));
-    } else {
-      return s0;
-    }
-  }();
-  const auto s2 = al_if((!(al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", names_m)))), [&]() { return al_cons(al_list(al_sym("lbl"), "rt_w2s_jit_cli_cleanup"), al_cons(al_list(al_sym("ret")), s1)); }, [&]() { return s1; });
-  const auto alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts());
-  return xa_be_a64_standalone_jit_stubs_m(alts, names_m, s2);
-}
-
-/// Filter label list `ks` to those registered in builtin closure table `bclo-tbl`.
-// local
-[[nodiscard]] AlVal xa_be_a64_bclo_filter(auto ks, auto bclo_tbl, auto acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    return xa_be_a64_bclo_filter(
-      al_tail(ks),
-      bclo_tbl,
-      al_if(al_truthy(xa_sb_has_p(al_head(ks), bclo_tbl)), [&]() { return al_cons(al_head(ks), acc); }, [&]() { return acc; })
-    );
-  }
-}
-
 /// Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 [[nodiscard]] AlVal xa_be_a64_finish_elf_from_user_opts(auto u_chunks, auto top_chunks, auto cmod0c, auto uses_jit_p, auto bclo_refs0, auto rt_pr, auto top_fn, auto fn_lbl_map0) {
   const auto bclo_tbl = xa_air_rt_bclo_table();
-  const auto raw_p = (al_is_pair(rt_pr) && al_is_pair(al_tail(rt_pr)) && al_is_pair(al_tail(al_tail(rt_pr))));
-  const auto rt_mod = al_if(al_truthy(raw_p), [&]() { return nullptr; }, [&]() { return al_head(rt_pr); });
-  const auto rt_fn_lbl_map = al_if(al_truthy(raw_p), [&]() { return al_nth(int64_t{3}, rt_pr); }, [&]() { return al_tail(rt_pr); });
-  const auto rt_mod_data = al_if(al_truthy(raw_p), [&]() { return al_head(rt_pr); }, [&]() { return xa_air_mod_data(rt_mod); });
+  const auto rt_mod = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return al_head(rt_pr); });
+  const auto rt_fn_lbl_map = al_if(al_truthy(uses_jit_p), [&]() { return al_nth(int64_t{3}, rt_pr); }, [&]() { return al_tail(rt_pr); });
+  const auto bclo_refs = al_if(al_truthy(uses_jit_p), [&]() { return al_map_keys(bclo_tbl); }, [&]() { return xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)); });
+  const auto rt_mod_data = al_if(al_truthy(uses_jit_p), [&]() { return al_head(rt_pr); }, [&]() { return xa_air_mod_data(rt_mod); });
   const auto rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, AlMap{});
   const auto cmod0p = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
   const auto rt_res = [&]() -> AlVal {
-    if (al_truthy(raw_p)) {
+    if (al_truthy(uses_jit_p)) {
       return xa_be_a64_compile_full_rt_packed(
         al_nth(int64_t{1}, rt_pr),
         al_nth(int64_t{2}, rt_pr),
@@ -1882,15 +1821,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0);
   const auto modf = al_head(ipr);
   const auto init_ir = al_tail(ipr);
-  const auto jit_stubs = [&]() -> AlVal {
-    if (al_truthy(uses_jit_p)) {
-      return nullptr;
-    } else if (al_truthy(raw_p)) {
-      return xa_be_a64_unused_jit_cli_stubs_m(xa_air_rt_rform_names_map(al_nth(int64_t{1}, rt_pr), AlMap{}));
-    } else {
-      return xa_be_a64_unused_jit_cli_stubs(rt_mod);
-    }
-  }();
+  const auto bclo_refs_f = al_if(al_truthy(uses_jit_p), [&]() { return bclo_refs; }, [&]() { return xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(nullptr, modf)); });
+  const auto jit_stubs = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_be_a64_unused_jit_cli_stubs(rt_mod); });
   const auto cli_main_p = al_and(
     (!al_truthy(uses_jit_p)),
     [&]() -> AlVal {
@@ -1904,24 +1836,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_be_a64_collect_chunks_rel_lbls(
         rt_chunks,
         xa_be_a64_collect_chunks_rel_lbls(u_chunks, AlMap{})
-      );
-    }
-  }();
-  const auto bclo_refs_f = [&]() -> AlVal {
-    if (al_truthy(uses_jit_p)) {
-      return al_map_keys(bclo_tbl);
-    } else if (al_truthy(raw_p)) {
-      return xa_be_a64_merge_bclos(
-        bclo_refs0,
-        xa_be_a64_merge_bclos(
-          xa_be_a64_bclo_filter(al_map_keys(rt_refs), bclo_tbl, nullptr),
-          xa_air_rt_bclo_refs_from_fn_lists(nullptr, rt_mod_data, modf, bclo_tbl)
-        )
-      );
-    } else {
-      return xa_be_a64_merge_bclos(
-        xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)),
-        xa_air_rt_collect_bclo_refs(nullptr, modf)
       );
     }
   }();
@@ -2037,8 +1951,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
-/// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
-/// `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
+/// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
 [[nodiscard]] AlVal xa_be_a64_elf_rt_plan(auto uses_jit_p, auto refs, auto roots, auto bclo_refs, auto daemon_p) {
   if (al_truthy(uses_jit_p)) {
@@ -2048,18 +1961,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto link_mode = al_cons(al_sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p));
     const auto raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, nullptr);
     const auto names = xa_air_rt_rform_names_map(al_nth(int64_t{1}, raw), AlMap{});
-    if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names)) &&
-      (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names))))) {
-      return xa_air_rt_shaken_raw_from_refs_opts(
-        "aarch64",
-        refs,
-        al_cons("rt_sandbox_worker_main", extra_roots),
-        link_mode,
-        nullptr
-      );
-    } else {
-      return raw;
-    }
+    const auto live = [&]() -> AlVal {
+      if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names)) &&
+        (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names))))) {
+        return xa_air_rt_shaken_raw_from_refs_opts(
+          "aarch64",
+          refs,
+          al_cons("rt_sandbox_worker_main", extra_roots),
+          link_mode,
+          nullptr
+        );
+      } else {
+        return raw;
+      }
+    }();
+    const auto fns = xa_air_rt_lower_routines(al_nth(int64_t{1}, live), "aarch64", al_nth(int64_t{2}, live));
+    return al_cons(xa_air_mk_mod("xa_rt_full", al_nth(int64_t{0}, live), fns, al_list("privileged")), al_nth(int64_t{3}, live));
   }
 }
 
@@ -6391,7 +6308,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
 [[nodiscard]] AlVal xa_a64_media_leaf_ir(auto fname, auto lbl) {
-  if (al_equal(fname, "rt_media_hw_probe")) {
+  const auto r4 = xa_a64_r4_media_leaf_ir(fname, lbl);
+  if (!al_is_null(r4)) {
+    return r4;
+  } else if (al_equal(fname, "rt_media_hw_probe")) {
     return xa_a64md_probe_ir(lbl);
   } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
     return xa_a64md_crc32_ieee_ir(lbl);

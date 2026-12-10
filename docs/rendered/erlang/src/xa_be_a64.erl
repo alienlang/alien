@@ -1242,6 +1242,7 @@ xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4) ->
             A2,
             0
         );
+        'raw-u32' -> A1;
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

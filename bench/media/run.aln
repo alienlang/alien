@@ -1890,8 +1890,8 @@
   (let* ((t0 (ctx-t0 ctx))
          (pin (and pin0 (affinity-ok t0 cpu)))
          (_ (if (or pin (not pin0)) nil (print (cat "[WARN] taskset no longer confines a child to CPU " cpu "; the results are not publishable"))))
-         (rows (time-rows t0 (ctx-plain ctx) cpu (ctx-fx ctx) rounds (scored-rows) (vec-pairs (get (ctx-doc ctx) "scored_parity") 0 nil) nil))
-         (_ (sizes-bound rows (vec-pairs (get (ctx-doc ctx) "encode_output_bytes") 0 nil)))
+         (rows (time-rows t0 (ctx-plain ctx) cpu (ctx-fx ctx) rounds (scored-rows) (w8o/vec-pairs (get (ctx-doc ctx) "scored_parity") 0 nil) nil))
+         (_ (sizes-bound rows (w8o/vec-pairs (get (ctx-doc ctx) "encode_output_bytes") 0 nil)))
          (report (time-rows t0 (ctx-plain ctx) cpu (ctx-fx ctx) rounds (report-rows (report-files) nil) nil nil))
          (refs (time-rows t0 (ctx-plain ctx) cpu (ctx-fx ctx) rounds (reference-rows) nil nil))
          (w5j (sh/path-join scratch "w5_camera.json"))
@@ -1936,36 +1936,11 @@
   (if (null rows)
     0
     (let* ((r (car rows)) (id (str (get r "id"))) (arms (get r "arms"))
-           (want (frozen-raster-bytes id (scored-rows)))
-           (sizes (pair-value enc id)))
-      (if (arm-sizes-ok arms (map-keys arms) want sizes)
+           (want (w8o/frozen-raster-bytes id (scored-rows)))
+           (sizes (w8o/pair-value enc id)))
+      (if (w8o/arm-sizes-ok arms (map-keys arms) want sizes)
         (sizes-bound (cdr rows) enc)
         (error (cat "bench/media: a timed arm of " id " reports an output size that is not its parity-checked or frozen size"))))))
-
-;; True when each arm's output_bytes is want (a decode row, want >= 0) or its "arm=bytes" entry of sizes (an encode row).
-(def- arm-sizes-ok ((arms (map str any)) (ks (list str)) (want i64) (sizes str)) -> bool
-  (cond ((null ks) t)
-        ((let ((got (get (get arms (car ks)) "output_bytes")))
-           (if (fx>= want 0) (equal got want) (member (cat (car ks) "=" (str got)) (s/split-str sizes ","))))
-         (arm-sizes-ok arms (cdr ks) want sizes))
-        (t nil)))
-
-;; The raster bytes of a scored decode row's frozen WxHxCxD geometry, or -1 for an encode row.
-(def- frozen-raster-bytes ((id str) (rows (list (list str)))) -> i64
-  (cond ((null rows) -1)
-        ((and (equal (nth 0 (car rows)) id) (s/ends-with (nth 1 (car rows)) "-decode"))
-         (let ((f (s/split-str (nth 3 (car rows)) "x")))
-           (fx/ (fx* (fx* (s/parse-uint (nth 0 f)) (s/parse-uint (nth 1 f))) (fx* (s/parse-uint (nth 2 f)) (s/parse-uint (nth 3 f)))) 8)))
-        (t (frozen-raster-bytes id (cdr rows)))))
-
-;; The second field of the pair whose first is k, or "".
-(def- pair-value ((ps (list (list str))) (k str)) -> str
-  (cond ((null ps) "") ((equal (nth 0 (car ps)) k) (nth 1 (car ps))) (t (pair-value (cdr ps) k))))
-
-;; ((id note) ...) from the oracle document's scored parity vector.
-(def- vec-pairs ((v any) (i i64) (acc (list (list str)))) -> (list (list str))
-  (if (or (not (vecp v)) (fx>= i (vec-len v))) (reverse acc)
-    (vec-pairs v (fx+ i 1) (cons (list (str (vec-ref (vec-ref v i) 0)) (str (vec-ref (vec-ref v i) 1))) acc))))
 
 ;; Prints the oracle job's terminal record.
 (def- oracle-ok ((ctx Ctx)) -> i64 !io

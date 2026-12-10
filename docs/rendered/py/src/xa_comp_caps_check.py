@@ -834,12 +834,20 @@ def xa_uq_fresh_ro_p(hn, argc):
 def xa_uq_ro_upd_idx(hn, argc):
     if (al_equal(argc, 8) and al_equal(hn, "f32-vec-dot-batch")):
         return 7
-    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
-        return 0
-    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
-        return 0
-    elif (al_equal(argc, 7) and
-        al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))):
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-byte-op")):
+        return 1
+    elif ((al_equal(argc, 8) and
+            al_truthy(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) or
+        (al_equal(argc, 7) and
+            al_truthy(xa_str_in(
+                hn,
+                "u8-vec-deinterleave",
+                "u8-vec-interleave",
+                "secret-slot-aead-seal-into",
+                "secret-slot-aead-open-into"
+            ))) or
+        (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) or
+        (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy"))):
         return 0
     elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
         return 6
@@ -884,6 +892,12 @@ def xa_uq_ro_upd_borrows(hn, ro, targ, env):
             hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
+            "u8-vec-byte-op",
+            "u8-vec-lut256",
+            "u8-vec-swizzle4",
+            "u8-vec-deinterleave",
+            "u8-vec-interleave",
+            "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into"
         )) and

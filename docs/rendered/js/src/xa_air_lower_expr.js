@@ -840,12 +840,20 @@ function xaAirLUniqFreshBase(bn, argc) {
 function xaAirLRoUpdIdx(bn, argc) {
   if (((argc === 8n) && al_equal(bn, "f32-vec-dot-batch"))) {
     return 7n;
-  } else if (((argc === 8n) && al_equal(bn, "u8-vec-blit-2d"))) {
-    return 0n;
-  } else if (((argc === 5n) && al_equal(bn, "u8-vec-copy"))) {
-    return 0n;
-  } else if (((argc === 7n) &&
-    (al_equal(bn, "secret-slot-aead-seal-into") || al_equal(bn, "secret-slot-aead-open-into")))) {
+  } else if (((argc === 8n) && al_equal(bn, "u8-vec-byte-op"))) {
+    return 1n;
+  } else if ((((argc === 8n) &&
+      al_truthy(xaStrIn(bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) ||
+    ((argc === 7n) &&
+      al_truthy(xaStrIn(
+        bn,
+        "u8-vec-deinterleave",
+        "u8-vec-interleave",
+        "secret-slot-aead-seal-into",
+        "secret-slot-aead-open-into"
+      ))) ||
+    ((argc === 6n) && al_truthy(xaStrIn(bn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+    ((argc === 5n) && al_equal(bn, "u8-vec-copy")))) {
     return 0n;
   } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
     return 6n;
@@ -871,12 +879,22 @@ function xaAirLRoUpdIdx(bn, argc) {
  * `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
  */
 function xaAirLRoUpdBase(bn) {
-  if (al_equal(bn, "f32-vec-rng-select")) {
+  if (al_truthy(xaStrIn(bn, "f32-vec-rng-select", "u8-vec-resample-h"))) {
     return "i32-vec";
-  } else if ((al_equal(bn, "u8-vec-blit-2d") ||
-    al_equal(bn, "u8-vec-copy") ||
-    al_equal(bn, "secret-slot-aead-seal-into") ||
-    al_equal(bn, "secret-slot-aead-open-into"))) {
+  } else if (al_truthy(xaStrIn(
+    bn,
+    "u8-vec-blit-2d",
+    "u8-vec-copy",
+    "u8-vec-byte-op",
+    "u8-vec-lut256",
+    "u8-vec-swizzle4",
+    "u8-vec-deinterleave",
+    "u8-vec-interleave",
+    "u8-vec-macc-u8",
+    "u8-vec-resample-v16",
+    "secret-slot-aead-seal-into",
+    "secret-slot-aead-open-into"
+  ))) {
     return "u8-vec";
   } else if ((al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul") || al_equal(bn, "i64-vec-ecc"))) {
     return "i64-vec";

@@ -1786,7 +1786,8 @@ private fun xaAirLFinishArgsCallRt(data: Any?, vnames: Any?, kstk: Any?, st: Any
             val r = xaAirLEmitMv("r", effMv, "call.rt", callArgs, attrs, st1)
             return xaAirLReturn(listOf("mv", r.first, null, "call"), inTail, wantMv, kstk, r.second)
         }
-        xaAirLFfiInlineP(rtName) != null -> {
+        (xaAirLFfiInlineP(rtName) != null &&
+            !(rtName == "rt_ffi_ptr_add" && xaSbHasP(" ?wasm", xaAirLStFnsigs(st1)) != null)) -> {
             val r = xaAirLEmitFfiScalar(rtName, vnames, st1)
             return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
         }

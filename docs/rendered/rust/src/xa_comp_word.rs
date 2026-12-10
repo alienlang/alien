@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -610,9 +610,25 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_u8_vec_fill",
         "rt_fbip_u8_vec_fill",
         "rt_b_secret_slot_aead_seal_into",
-        "rt_fbip_secret_slot_aead_seal_into"
+        "rt_fbip_secret_slot_aead_seal_into",
+        "rt_b_u8_vec_byte_op",
+        "rt_fbip_u8_vec_byte_op",
+        "rt_b_u8_vec_lut256",
+        "rt_fbip_u8_vec_lut256",
+        "rt_b_u8_vec_swizzle4",
+        "rt_fbip_u8_vec_swizzle4",
+        "rt_b_u8_vec_deinterleave",
+        "rt_fbip_u8_vec_deinterleave",
+        "rt_b_u8_vec_interleave",
+        "rt_fbip_u8_vec_interleave",
+        "rt_b_u8_vec_macc_u8",
+        "rt_fbip_u8_vec_macc_u8",
+        "rt_b_u8_vec_resample_v16",
+        "rt_fbip_u8_vec_resample_v16"
     ))) {
         "u8-vec"
+    } else if al_truthy(&(xa_str_in(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h"))) {
+        "i32-vec"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
         "strbuf"
     } else {
@@ -640,7 +656,7 @@ pub fn xa_word_strbuf_rt_p(rtn: Val) -> Val {
 /// fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 pub fn xa_word_rt_kind_fact(rtn: Val) -> Val {
     let k = xa_word_rt_kind(rtn);
-    if ((k == "vec") || (k == "strbuf") || (k == "u8-vec")) {
+    if ((k == "vec") || (k == "strbuf") || (k == "u8-vec") || (k == "i32-vec")) {
         vec!["kind", k]
     } else {
         None
@@ -692,6 +708,13 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_media_hw_probe",
                     "rt_crc32_ieee_hw",
                     "rt_adler32_hw",
+                    "rt_r4_byte_op_hw",
+                    "rt_r4_swizzle4_hw",
+                    "rt_r4_deinterleave_hw",
+                    "rt_r4_interleave_hw",
+                    "rt_r4_macc_u8_hw",
+                    "rt_r4_resample_h_hw",
+                    "rt_r4_resample_v16_hw",
                     "rt_b_crc32_ieee_str",
                     "rt_b_crc32_ieee_u8_vec",
                     "rt_b_adler32_update",
@@ -815,7 +838,7 @@ pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
 }
 
 /// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
-/// and u8-vec-copy.
+/// u8-vec-copy, and R4 5-arg hardware leaves.
 pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -825,7 +848,51 @@ pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_eq_range",
-        "rt_keccak1x_absorb_avx512"
+        "rt_keccak1x_absorb_avx512",
+        "rt_r4_swizzle4_hw",
+        "rt_r4_macc_u8_hw"
+    )
+}
+
+/// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+pub fn xa_word_rt_arity6_p(rtn: Val) -> Val {
+    xa_str_in(
+        rtn,
+        "rt_b_u8_vec_lut256",
+        "rt_fbip_u8_vec_lut256",
+        "rt_b_u8_vec_swizzle4",
+        "rt_fbip_u8_vec_swizzle4",
+        "rt_r4_byte_op_hw",
+        "rt_r4_deinterleave_hw",
+        "rt_r4_interleave_hw",
+        "rt_r4_resample_h_hw",
+        "rt_r4_resample_v16_hw"
+    )
+}
+
+/// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+pub fn xa_word_rt_arity7_p(rtn: Val) -> Val {
+    xa_str_in(
+        rtn,
+        "rt_b_u8_vec_deinterleave",
+        "rt_fbip_u8_vec_deinterleave",
+        "rt_b_u8_vec_interleave",
+        "rt_fbip_u8_vec_interleave"
+    )
+}
+
+/// Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
+pub fn xa_word_rt_arity8_p(rtn: Val) -> Val {
+    xa_str_in(
+        rtn,
+        "rt_b_u8_vec_byte_op",
+        "rt_fbip_u8_vec_byte_op",
+        "rt_b_u8_vec_macc_u8",
+        "rt_fbip_u8_vec_macc_u8",
+        "rt_b_u8_vec_resample_h",
+        "rt_fbip_u8_vec_resample_h",
+        "rt_b_u8_vec_resample_v16",
+        "rt_fbip_u8_vec_resample_v16"
     )
 }
 

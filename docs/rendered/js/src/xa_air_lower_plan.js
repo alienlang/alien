@@ -1453,7 +1453,8 @@ function xaAirLFinishArgsCallRt(data, vnames, kstk, st) {
   } else if ((al_truthy(mvRtP) && (effMv > 1n))) {
     const r = xaAirLEmitMv("r", effMv, "call.rt", callArgs, attrs, st1);
     return xaAirLReturn([sym("mv"), head(r), null, "call"], inTail, wantMv, kstk, tail(r));
-  } else if (al_truthy(xaAirLFfiInlineP(rtName))) {
+  } else if ((al_truthy(xaAirLFfiInlineP(rtName)) &&
+    (!(al_equal(rtName, "rt_ffi_ptr_add") && al_truthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st1))))))) {
     const r = xaAirLEmitFfiScalar(rtName, vnames, st1);
     return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
   } else {

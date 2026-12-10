@@ -3624,7 +3624,10 @@ def xa_rt_adler32_x64_ir():
 
 # Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 def xa_x64_media_leaf_ir(fname):
-    if al_equal(fname, "rt_media_hw_probe"):
+    r4 = xa_x64_r4_media_leaf_ir(fname)
+    if (not (r4 is None)):
+        return r4
+    elif al_equal(fname, "rt_media_hw_probe"):
         return xa_rt_media_probe_x64_ir()
     elif al_equal(fname, "rt_crc32_ieee_hw"):
         return xa_rt_crc32_ieee_x64_ir()
@@ -3646,7 +3649,7 @@ def xa_md_rebase_lbls(ir, base, acc):
 
 # Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 def xa_x64_compile_media_leaf(fname, cmod):
-    bl = xa_be_x64_reserve_blk_lbls(16, cmod)
+    bl = xa_be_x64_reserve_blk_lbls(32, cmod)
     base = head(bl)
     cmod2 = tail(bl)
     ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None)

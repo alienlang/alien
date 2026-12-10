@@ -2389,6 +2389,8 @@ template <typename A = AlVal>
       a2,
       int64_t{0}
     );
+  } else if (al_equal(xar_case_k, al_sym("raw-u32"))) {
+    return a1;
   } else {
     throw std::runtime_error(al_str(al_cat("Unknown AArch64 opcode: ", al_str(op))));
   }

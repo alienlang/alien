@@ -1225,12 +1225,20 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqRoUpdIdx(hn any, argc any) any {
 	if (alEqual(argc, 8) && alEqual(hn, "f32-vec-dot-batch")) {
 		return 7
-	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-blit-2d")) {
-		return 0
-	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy")) {
-		return 0
-	} else if (alEqual(argc, 7) &&
-		alTruthy(xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) {
+		return 1
+	} else if ((alEqual(argc, 8) &&
+			alTruthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) ||
+		(alEqual(argc, 7) &&
+			alTruthy(xaStrIn(
+				hn,
+				"u8-vec-deinterleave",
+				"u8-vec-interleave",
+				"secret-slot-aead-seal-into",
+				"secret-slot-aead-open-into",
+			))) ||
+		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy"))) {
 		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
@@ -1281,6 +1289,12 @@ func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 			hn,
 			"u8-vec-blit-2d",
 			"u8-vec-copy",
+			"u8-vec-byte-op",
+			"u8-vec-lut256",
+			"u8-vec-swizzle4",
+			"u8-vec-deinterleave",
+			"u8-vec-interleave",
+			"u8-vec-macc-u8",
 			"secret-slot-aead-seal-into",
 			"secret-slot-aead-open-into",
 		)) &&
