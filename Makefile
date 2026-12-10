@@ -440,7 +440,7 @@ endef
 compile-native-tool = $(call cached-tool,$(1),"$<",$(call build-native-tool,$(1)))
 
 # Build the native Alien tools (ordered LPT for optimal `make -j` scheduling).
-tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc
+tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc build/alien-pkg
 
 build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_cli_all.XXXXXX); \
@@ -669,6 +669,17 @@ MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/sh.aln lib/str.aln \
 	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/codec.aln lib/touch/proto_ids.aln
 build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\
+		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
+
+# Native compiled AlienOS boot/package release tool (promoted from tools/scripts/alien-pkg.aln).
+PKG_CLI_SRCS := tools/scripts/alien-pkg.aln lib/str.aln lib/sh.aln lib/result.aln \
+	lib/crypto.aln lib/crypto_hash.aln lib/crypto_field25519.aln lib/crypto_scalar25519.aln \
+	lib/crypto_sha3.aln lib/crypto_ecc_vm.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln \
+	lib/os_sys.aln lib/os_access.aln lib/os_access_profiles.aln lib/os_access_cert.aln \
+	lib/os_boot_access.aln lib/os_boot_codec.aln lib/os_boot_blob.aln lib/os_boot_sig.aln \
+	lib/os_boot_policy.aln lib/os_boot_policy_wire.aln
+build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
+	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Keep the generation rule available to native and cold bootstrap builds.
@@ -1441,7 +1452,7 @@ BPK_MODULARITY_BASE_ARGS := --base-ref "$$BPK_MODULARITY_BASE_REF_RAW"
 else
 BPK_MODULARITY_BASE_ARGS :=
 endif
-verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
+verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
@@ -1456,6 +1467,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien --acr -O2 --lib-dir lib --file tests/run_os_keystore_tpm_sim_test.aln --out-elf "$$td/tpm_sim_test"; \
 	"$$td/tpm_sim_test"; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
