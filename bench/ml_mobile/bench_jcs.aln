@@ -1,0 +1,991 @@
+;;; bench/ml_mobile/bench_jcs.aln -- Pure RFC 8785 JCS canonicalizer, strict 64-bit decimal-string integer
+;;; validator, exact rational math, and execution-artifact/engine manifest hashers for ampk-bench-v13
+;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sections 3, 3.2, 3.5, and 4).
+;;; 100% pure (`--caps none --strict-types`), reusing lib/crypto.aln (`sha256-hex`) and lib/sjson.aln.
+
+(module bench_jcs
+  (import crypto :as cr)
+  (import result :as res)
+  (import sjson :as sj)
+  (export JVal JNull JBool JInt JF64 JStr JArr JObj
+          JObjMap JArrVec Rat make-rat rat-num rat-den
+          parse-jval jcs-encode jcs-sha256 jcs-sha256-or jcs-equal?
+          sha256-str finite-f64? f64-le? f64-ge?
+          suffix-int-key? signed-suffix-key?
+          parse-u64-str parse-i64-str validate-suffix-ints
+          parse-rat rat-top1-pass? rat-wer-pass?
+          align-up-int ceil-div-int ceil-multiple-int
+          jnull? jstr-val jint-val jf64-val jbool-val jarr-val jobj-val
+          obj-has obj-get obj-null? obj-str obj-str-opt obj-int obj-int-opt
+          obj-f64 obj-f64-opt obj-bool obj-bool-opt obj-arr obj-obj
+          obj-u64 obj-i64 obj-u64-arr obj-i64-arr obj-f64-arr obj-bool-arr obj-str-arr obj-int-arr
+          sort-f64-list median-f64-list sort-int-list median-int-list sort-str-list
+          str-starts-with str-ends-with str-contains str-lower-ascii
+          hash-ampk-exec hash-gguf-exec hash-dir-model-exec hash-elf-engine-manifest
+          verify-python-engine-audit)
+
+  ;; Typed JSON value ADT avoiding `any` under --strict-types across all evaluator modules.
+  (data JVal
+    (JNull)
+    (JBool (b bool))
+    (JInt (n int))
+    (JF64 (x f64))
+    (JStr (s str))
+    (JArr (a (vec JVal)))
+    (JObj (m (map str JVal))))
+
+  ;; Canonical map type for decoded JSON objects.
+  (type JObjMap (map str JVal))
+
+  ;; Canonical vector type for decoded JSON arrays.
+  (type JArrVec (vec JVal))
+
+  ;; Exact non-negative rational margin num / den (den > 0).
+  (struct Rat (num int) (den int))
+
+  ;; ---- Low-level type erasure at the sjson boundary ----
+
+  ;; Unchecked cast used strictly after runtime tag predicates at the sjson/decode boundary.
+  (def- (narrow a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; True when x is a finite IEEE-754 binary64 value (neither NaN nor +/-Inf).
+  (def finite-f64? ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  ;; True when a <= b on IEEE-754 binary64 values (false on NaN).
+  (def f64-le? ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  ;; True when a >= b on IEEE-754 binary64 values (false on NaN).
+  (def f64-ge? ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; Lowercase SHA-256 hex digest of raw bytes, delegating directly to lib/crypto.aln.
+  (def sha256-str ((s str)) -> str
+    (cr/sha256-hex s))
+
+  ;; ---- String helpers (avoiding lib/str due to its `any` alias under --strict-types) ----
+
+  ;; True when s begins with prefix.
+  (def str-starts-with ((s str) (prefix str)) -> bool
+    (let ((ns (len s)) (np (len prefix)))
+      (and (fx<= np ns) (string-eq-at s 0 prefix))))
+
+  ;; True when s ends with suffix.
+  (def str-ends-with ((s str) (suffix str)) -> bool
+    (let ((ns (len s)) (np (len suffix)))
+      (and (fx<= np ns) (string-eq-at s (fx- ns np) suffix))))
+
+  ;; True when needle appears anywhere inside s.
+  (def str-contains ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; Lowercase ASCII characters in s without modifying non-ASCII bytes.
+  (def str-lower-ascii ((s str)) -> str
+    (bytes-ascii-downcase s))
+
+  ;; ---- sjson/decode -> JVal conversion ----
+
+  ;; Convert a raw decoded JSON vector into a typed (vec JVal).
+  (def- (conv-vec a) ((v (vec a)) (i i64) (n i64) (acc (!vec JVal))) -> JArrVec
+    (if (fx>= i n)
+      (let ((done acc)) done)
+      (conv-vec v (fx+ i 1) n (put acc i (conv-raw (at v i))))))
+
+  ;; Convert a raw decoded JSON map into a typed (map str JVal).
+  (def- (conv-map a) ((m (map str a)) (ks (list str)) (acc JObjMap)) -> JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (conv-map m (cdr ks) (put acc k (conv-raw (get m k)))))))
+
+  ;; Convert one sjson/decode output node into a JVal ADT node.
+  (def- (conv-raw a) ((x a)) -> JVal
+    (cond
+      ((or (sj/json-null-p x) (null x)) (JNull))
+      ((sj/json-true-p x) (JBool t))
+      ((sj/json-false-p x) (JBool nil))
+      ((stringp x) (JStr (narrow x)))
+      ((f64p x) (JF64 (narrow x)))
+      ((numberp x) (JInt (narrow x)))
+      ((vecp x)
+       (let* (((v (vec a)) (narrow x))
+              (n (len v)))
+         (JArr (conv-vec v 0 n (vec-make n (JNull))))))
+      ((mapp x)
+       (let (((m (map str a)) (narrow x)))
+         (JObj (conv-map m (map-keys m) (map)))))
+      (t (JNull))))
+
+  ;; Parse strict RFC 8259 JSON text into a typed JVal tree, returning Err on syntax/duplicate-key errors.
+  (def parse-jval ((src str)) -> (res/Result JVal str)
+    (let ((r (sj/decode src)))
+      (if (eq (car r) 'ok)
+        (res/Ok (conv-raw (cdr r)))
+        (res/Err (narrow (cdr r))))))
+
+  ;; ---- RFC 8785 JCS Canonicalizer ----
+
+  ;; Decode one UTF-8 code point at s[i..n), returning (cp . next-index), or (-1 . i) if ill-formed.
+  (def- utf8-next-cp ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) (cons b0 (fx+ i 1)))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
+         (let ((b1 (byte s (fx+ i 1))))
+           (if (fx= (fxand b1 192) 128)
+             (cons (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)) (fx+ i 2))
+             (cons -1 i))))
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
+         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128))
+             (let ((cp (fxor (fxshl (fxand b0 15) 12) (fxor (fxshl (fxand b1 63) 6) (fxand b2 63)))))
+               (if (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343)))
+                 (cons cp (fx+ i 3))
+                 (cons -1 i)))
+             (cons -1 i))))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
+         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128))
+             (let ((cp (fxor (fxshl (fxand b0 7) 18)
+                             (fxor (fxshl (fxand b1 63) 12) (fxor (fxshl (fxand b2 63) 6) (fxand b3 63))))))
+               (if (and (fx>= cp 65536) (fx<= cp 1114111)) (cons cp (fx+ i 4)) (cons -1 i)))
+             (cons -1 i))))
+        (t (cons -1 i)))))
+
+  ;; Convert a UTF-8 string into its UTF-16 code-unit list (RFC 8785 Section 3.2.3 key ordering).
+  (def- utf8-to-utf16-loop ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((p (utf8-next-cp s i n))
+             (cp (car p))
+             (nxt (cdr p)))
+        (cond
+          ((fx< cp 0) (utf8-to-utf16-loop s (fx+ i 1) n (cons (byte s i) acc)))
+          ((fx<= cp 65535) (utf8-to-utf16-loop s nxt n (cons cp acc)))
+          (t (let* ((u (fx- cp 65536))
+                    (hi (fx+ 55296 (fxshr u 10)))
+                    (lo (fx+ 56320 (fxand u 1023))))
+               (utf8-to-utf16-loop s nxt n (cons lo (cons hi acc)))))))))
+
+  ;; Compare two UTF-16 code-unit lists lexicographically; returns -1, 0, or 1.
+  (def- cmp-u16-list ((a (list i64)) (b (list i64))) -> i64
+    (cond
+      ((and (null a) (null b)) 0)
+      ((null a) -1)
+      ((null b) 1)
+      ((fx< (car a) (car b)) -1)
+      ((fx> (car a) (car b)) 1)
+      (t (cmp-u16-list (cdr a) (cdr b)))))
+
+  ;; Compare two UTF-8 strings by RFC 8785 UTF-16 code-unit order (fast path on ASCII bytes).
+  (def- jcs-key-lt? ((a str) (b str)) -> bool
+    (let ((na (len a)) (nb (len b)))
+      (jcs-key-lt-ascii a b 0 na nb)))
+
+  ;; Fast-path ASCII comparison falling back to UTF-16 code-unit comparison on first byte >= 128.
+  (def- jcs-key-lt-ascii ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      (t (let ((ca (byte a i)) (cb (byte b i)))
+           (cond
+             ((or (fx>= ca 128) (fx>= cb 128))
+              (fx< (cmp-u16-list (utf8-to-utf16-loop a i na nil) (utf8-to-utf16-loop b i nb nil)) 0))
+             ((fx< ca cb) t)
+             ((fx> ca cb) nil)
+             (t (jcs-key-lt-ascii a b (fx+ i 1) na nb)))))))
+
+  ;; Split a list into two alternating halves for merge sort.
+  (def- (split-halves a) ((xs (list a)) (l (list a)) (r (list a))) -> (pair (list a) (list a))
+    (if (null xs)
+      (cons l r)
+      (split-halves (cdr xs) r (cons (car xs) l))))
+
+  ;; Merge two sorted lists using comparator lt?.
+  (def- (merge-sorted a) ((xs (list a)) (ys (list a)) (lt? (fn (a a) bool)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((lt? (car ys) (car xs)) (merge-sorted xs (cdr ys) lt? (cons (car ys) acc)))
+      (t (merge-sorted (cdr xs) ys lt? (cons (car xs) acc)))))
+
+  ;; Deterministic O(n log n) merge sort for lists.
+  (def- (msort-list a) ((xs (list a)) (lt? (fn (a a) bool))) -> (list a)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-halves xs nil nil)))
+        (merge-sorted (msort-list (car p) lt?) (msort-list (cdr p) lt?) lt? nil))))
+
+  ;; Sort strings by RFC 8785 UTF-16 code-unit order.
+  (def- sort-jcs-keys ((ks (list str))) -> (list str)
+    (msort-list ks jcs-key-lt?))
+
+  ;; Compare two strings lexicographically by unsigned byte value from index i.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Sort strings by UTF-8 byte lexicographic order.
+  (def sort-str-list ((xs (list str))) -> (list str)
+    (msort-list xs (lambda ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))))
+
+  ;; Sort exact integers ascending.
+  (def sort-int-list ((xs (list int))) -> (list int)
+    (msort-list xs (lambda ((a int) (b int)) -> bool (< a b))))
+
+  ;; Sort finite f64 values ascending.
+  (def sort-f64-list ((xs (list f64))) -> (list f64)
+    (msort-list xs (lambda ((a f64) (b f64)) -> bool (f64< a b))))
+
+  ;; Compute exact f64 median of a non-empty list (average of two middle values when even).
+  (def median-f64-list ((xs (list f64))) -> f64
+    (let* ((s (sort-f64-list xs))
+           (n (len s))
+           (mid (fxshr n 1)))
+      (if (fx= (fxand n 1) 1)
+        (nth mid s)
+        (f64* 0.5 (f64+ (nth (fx- mid 1) s) (nth mid s))))))
+
+  ;; Compute integer median (floor of average on even count; exact on odd count) for signed R1 calibration.
+  (def median-int-list ((xs (list int))) -> int
+    (let* ((s (sort-int-list xs))
+           (n (len s))
+           (mid (fxshr n 1)))
+      (if (fx= (fxand n 1) 1)
+        (nth mid s)
+        (/ (+ (nth (fx- mid 1) s) (nth mid s)) 2))))
+
+  ;; Count leading '0' bytes starting at i.
+  (def- lead-zeros ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (lead-zeros s (fx+ i 1)) i))
+
+  ;; Length of s with trailing '0' bytes trimmed.
+  (def- trim-zeros ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (trim-zeros s (fx- n 1)) n))
+
+  ;; Repeat ASCII "0" k times.
+  (def- repeat-zeros ((k i64) (acc str)) -> str
+    (if (fx<= k 0) acc (repeat-zeros (fx- k 1) (cat acc "0"))))
+
+  ;; Parse signed decimal exponent after 'e'/'E' in f64->str output.
+  (def- parse-exp-i64 ((r str) (i i64) (n i64) (neg bool) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if neg (fx- 0 acc) acc)
+      (parse-exp-i64 r (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- (byte r i) 48)))))
+
+  ;; Format a positive finite f64 strictly per RFC 8785 Section 3.2.2.3 (ECMAScript Number::toString).
+  (def- jcs-fmt-pos-f64 ((x f64)) -> str
+    (let* ((r (f64->str x))
+           (ep (bytes-find-byte r 0 101))
+           (ep2 (if (fx>= ep 0) ep (bytes-find-byte r 0 69)))
+           (mant (if (fx< ep2 0) r (sub r 0 ep2)))
+           (ex (if (fx< ep2 0)
+                 0
+                 (let ((c (byte r (fx+ ep2 1))))
+                   (cond
+                     ((fx= c 45) (parse-exp-i64 r (fx+ ep2 2) (len r) t 0))
+                     ((fx= c 43) (parse-exp-i64 r (fx+ ep2 2) (len r) nil 0))
+                     (t (parse-exp-i64 r (fx+ ep2 1) (len r) nil 0))))))
+           (dot (bytes-find-byte mant 0 46))
+           (intlen (if (fx< dot 0) (len mant) dot))
+           (raw (if (fx< dot 0) mant (cat (sub mant 0 dot) (sub mant (fx+ dot 1) (len mant)))))
+           (lz (lead-zeros raw 0))
+           (d0 (sub raw lz (len raw)))
+           (d (sub d0 0 (trim-zeros d0 (len d0))))
+           (k (len d))
+           (dp (fx- (fx+ intlen ex) lz)))
+      (cond
+        ((and (fx<= k dp) (fx<= dp 21)) (cat d (repeat-zeros (fx- dp k) "")))
+        ((and (fx> dp 0) (fx<= dp 21)) (cat (sub d 0 dp) "." (sub d dp k)))
+        ((and (fx> dp -6) (fx<= dp 0)) (cat "0." (repeat-zeros (fx- 0 dp) "") d))
+        (t (let* ((e (fx- dp 1))
+                  (es (if (fx< e 0) (cat "-" (str (fx- 0 e))) (cat "+" (str e)))))
+             (if (fx= k 1) (cat d "e" es) (cat (sub d 0 1) "." (sub d 1 k) "e" es)))))))
+
+  ;; Format any finite f64 per RFC 8785 (-0.0 becomes "0", non-finite rejected).
+  (def- jcs-fmt-f64 ((x f64)) -> (res/Result str str)
+    (cond
+      ((not (finite-f64? x)) (res/Err "jcs: non-finite float"))
+      ((f64= x 0.0) (res/Ok "0"))
+      ((f64< x 0.0) (res/Ok (cat "-" (jcs-fmt-pos-f64 (f64* -1.0 x)))))
+      (t (res/Ok (jcs-fmt-pos-f64 x)))))
+
+  ;; Append RFC 8785 escaped string bytes into sb, rejecting invalid UTF-8 sequences.
+  (def- jcs-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str (strbuf-push-byte! sb 34)))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 8) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= b 12) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= b 10) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< b 32)
+           (let ((hi (byte "0123456789abcdef" (fxshr b 4)))
+                 (lo (byte "0123456789abcdef" (fxand b 15))))
+             (jcs-esc-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") hi) lo))))
+          ((fx< b 128) (jcs-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t (let ((p (utf8-next-cp s i n)))
+               (if (fx< (car p) 0)
+                 (res/Err "jcs: invalid UTF-8 in string")
+                 (jcs-esc-loop s (cdr p) n (strbuf-push-slice! sb s i (cdr p))))))))))
+
+  ;; Encode a string literal per RFC 8785 Section 3.2.2.2.
+  (def- jcs-fmt-str ((s str)) -> (res/Result str str)
+    (jcs-esc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34)))
+
+  ;; Encode array items in index order into comma-separated pieces.
+  (def- jcs-arr-loop ((v JArrVec) (i i64) (n i64) (acc (list str))) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (cat "[" (bytes-concat (reverse acc)) "]"))
+      (match (jcs-encode (at v i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok enc)
+         (jcs-arr-loop v (fx+ i 1) n (if (fx= i 0) (cons enc acc) (cons enc (cons "," acc))))))))
+
+  ;; Encode object members in RFC 8785 UTF-16 sorted key order.
+  (def- jcs-obj-loop ((m JObjMap) (ks (list str)) (first bool) (acc (list str))) -> (res/Result str str)
+    (if (null ks)
+      (res/Ok (cat "{" (bytes-concat (reverse acc)) "}"))
+      (let ((k (car ks)))
+        (match (jcs-fmt-str k)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ke)
+           (match (jcs-encode (get m k))
+             ((res/Err e) (res/Err e))
+             ((res/Ok ve)
+              (let ((pair-s (cat ke ":" ve)))
+                (jcs-obj-loop m (cdr ks) nil (if first (cons pair-s acc) (cons pair-s (cons "," acc))))))))))))
+
+  ;; Canonicalize a JVal into RFC 8785 JCS UTF-8 JSON bytes.
+  (def jcs-encode ((v JVal)) -> (res/Result str str)
+    (match v
+      ((JNull) (res/Ok "null"))
+      ((JBool b) (res/Ok (if b "true" "false")))
+      ((JInt n) (res/Ok (str n)))
+      ((JF64 x) (jcs-fmt-f64 x))
+      ((JStr s) (jcs-fmt-str s))
+      ((JArr arr) (jcs-arr-loop arr 0 (len arr) nil))
+      ((JObj m) (jcs-obj-loop m (sort-jcs-keys (map-keys m)) t nil))))
+
+  ;; Compute SHA-256 hex digest of a JVal's RFC 8785 JCS canonical serialization.
+  (def jcs-sha256 ((v JVal)) -> (res/Result str str)
+    (match (jcs-encode v)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (res/Ok (cr/sha256-hex s)))))
+
+  ;; Compute SHA-256 hex of RFC 8785 JCS bytes, returning fallback on encoding error.
+  (def jcs-sha256-or ((v JVal) (fb str)) -> str
+    (match (jcs-sha256 v)
+      ((res/Ok h) h)
+      ((res/Err _) fb)))
+
+  ;; True iff two JVals serialize to byte-identical RFC 8785 JCS bytes.
+  (def jcs-equal? ((a JVal) (b JVal)) -> bool
+    (match (jcs-encode a)
+      ((res/Err _) nil)
+      ((res/Ok sa)
+       (match (jcs-encode b)
+         ((res/Err _) nil)
+         ((res/Ok sb) (equal sa sb))))))
+
+  ;; ---- Decidable field-suffix 64-bit decimal-string integers ----
+
+  ;; True when field key k must encode non-null/non-"n/a" integer values as canonical base-10 ASCII strings.
+  (def suffix-int-key? ((k str)) -> bool
+    (or (str-ends-with k "_ns")
+        (str-ends-with k "_bytes")
+        (str-ends-with k "_bytes_delta")
+        (str-ends-with k "_pages")
+        (equal k "metal_framework_alloc_events")))
+
+  ;; True when a decidable suffix-integer field permits signed negative values.
+  (def signed-suffix-key? ((k str)) -> bool
+    (or (str-ends-with k "_bytes_delta")
+        (equal k "r1_empty_bytes")
+        (equal k "r1_warm_bytes")
+        (equal k "close_residue_r1_bytes")))
+
+  ;; Accumulate ASCII decimal digits s[i..n) into exact Alien int; returns Err on non-digit.
+  (def- parse-digits-loop ((s str) (i i64) (n i64) (acc int)) -> (res/Result int str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-digits-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
+          (res/Err (cat "jcs: non-digit in decimal integer string: " s))))))
+
+  ;; Parse canonical unsigned 64-bit decimal ASCII string ("0" or [1-9][0-9]*, <= 2^64-1).
+  (def parse-u64-str ((s str)) -> (res/Result int str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Err "jcs: empty u64 string"))
+        ((equal s "0") (res/Ok 0))
+        ((or (fx< (byte s 0) 49) (fx> (byte s 0) 57))
+         (res/Err (cat "jcs: non-canonical u64 string (leading zero or invalid): " s)))
+        ((fx> n 20) (res/Err (cat "jcs: u64 string exceeds 64-bit range: " s)))
+        (t (match (parse-digits-loop s 0 n 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok v)
+              (if (<= v 18446744073709551615)
+                (res/Ok v)
+                (res/Err (cat "jcs: u64 overflow: " s)))))))))
+
+  ;; Parse canonical signed 64-bit decimal ASCII string ("0", [1-9][0-9]*, or -[1-9][0-9]*; never "-0").
+  (def parse-i64-str ((s str)) -> (res/Result int str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Err "jcs: empty i64 string"))
+        ((equal s "0") (res/Ok 0))
+        ((fx= (byte s 0) 45)
+         (cond
+           ((fx<= n 1) (res/Err "jcs: bare minus in i64 string"))
+           ((or (fx< (byte s 1) 49) (fx> (byte s 1) 57))
+            (res/Err (cat "jcs: non-canonical negative i64 string: " s)))
+           ((fx> n 20) (res/Err (cat "jcs: negative i64 overflow: " s)))
+           (t (match (parse-digits-loop s 1 n 0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok mag)
+                 (if (<= mag 9223372036854775808)
+                   (res/Ok (- 0 mag))
+                   (res/Err (cat "jcs: i64 underflow: " s))))))))
+        ((or (fx< (byte s 0) 49) (fx> (byte s 0) 57))
+         (res/Err (cat "jcs: non-canonical i64 string: " s)))
+        ((fx> n 19) (res/Err (cat "jcs: i64 overflow: " s)))
+        (t (match (parse-digits-loop s 0 n 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok v)
+              (if (<= v 9223372036854775807)
+                (res/Ok v)
+                (res/Err (cat "jcs: i64 overflow: " s)))))))))
+
+  ;; Validate one scalar suffix-integer leaf (null, "n/a", or canonical u64/i64 decimal string).
+  (def- check-suffix-leaf ((k str) (v JVal) (signed bool)) -> (res/Result bool str)
+    (match v
+      ((JNull) (res/Ok t))
+      ((JStr s)
+       (if (equal s "n/a")
+         (res/Ok t)
+         (let ((r (if signed (parse-i64-str s) (parse-u64-str s))))
+           (match r
+             ((res/Ok _) (res/Ok t))
+             ((res/Err e) (res/Err (cat "field " k ": " e)))))))
+      (_ (res/Err (cat "field " k " must be null, \"n/a\", or canonical decimal integer string")))))
+
+  ;; Validate every element of an array belonging to a suffix-integer field.
+  (def- check-suffix-arr ((k str) (arr JArrVec) (i i64) (n i64) (signed bool)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (check-suffix-leaf k (at arr i) signed)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-suffix-arr k arr (fx+ i 1) n signed)))))
+
+  ;; Validate suffix-integer encoding across all elements of a generic array.
+  (def- validate-arr-suffix ((arr JArrVec) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (validate-suffix-ints (at arr i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (validate-arr-suffix arr (fx+ i 1) n)))))
+
+  ;; Validate suffix-integer encoding across all key-value pairs of an object.
+  (def- validate-obj-suffix ((m JObjMap) (ks (list str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let* ((k (car ks))
+             (v (get m k))
+             (r (if (suffix-int-key? k)
+                  (let ((signed (signed-suffix-key? k)))
+                    (match v
+                      ((JArr arr) (check-suffix-arr k arr 0 (len arr) signed))
+                      (_ (check-suffix-leaf k v signed))))
+                  (validate-suffix-ints v))))
+        (match r
+          ((res/Err e) (res/Err e))
+          ((res/Ok _) (validate-obj-suffix m (cdr ks)))))))
+
+  ;; Enforce Doc B v19 decidable field-suffix 64-bit integer string encoding recursively on a JVal tree.
+  (def validate-suffix-ints ((v JVal)) -> (res/Result bool str)
+    (match v
+      ((JArr arr) (validate-arr-suffix arr 0 (len arr)))
+      ((JObj m) (validate-obj-suffix m (map-keys m)))
+      (_ (res/Ok t))))
+
+  ;; ---- Exact rational & integer arithmetic ----
+
+  ;; Parse exact rational object {"num": int >= 0, "den": int > 0}.
+  (def parse-rat ((v JVal)) -> (res/Result Rat str)
+    (match v
+      ((JObj m)
+       (let ((no (obj-int-opt m "num"))
+             (do (obj-int-opt m "den")))
+         (match no
+           ((res/None) (res/Err "rational: missing num"))
+           ((res/Some num)
+            (match do
+              ((res/None) (res/Err "rational: missing den"))
+              ((res/Some den)
+               (if (and (>= num 0) (> den 0))
+                 (res/Ok (make-rat num den))
+                 (res/Err "rational: require num >= 0 and den > 0"))))))))
+      (_ (res/Err "rational: expected JSON object"))))
+
+  ;; Exact integer top-1 noninferiority test: den * (agree_A - agree_C) >= -num * n_nnt.
+  (def rat-top1-pass? ((agree-a int) (agree-c int) (n-nnt int) (r Rat)) -> bool
+    (>= (* (rat-den r) (- agree-a agree-c)) (* (- 0 (rat-num r)) n-nnt)))
+
+  ;; Exact integer Whisper WER margin test: den * (edits_A - edits_B) <= num * W_ref.
+  (def rat-wer-pass? ((edits-a int) (edits-b int) (w-ref int) (r Rat)) -> bool
+    (<= (* (rat-den r) (- edits-a edits-b)) (* (rat-num r) w-ref)))
+
+  ;; Round non-negative integer x up to the next multiple of alignment a (> 0).
+  (def align-up-int ((x int) (a int)) -> int
+    (if (<= a 0) x (* (/ (+ x (- a 1)) a) a)))
+
+  ;; Exact ceiling integer division ceil(x / d) for x >= 0, d > 0.
+  (def ceil-div-int ((x int) (d int)) -> int
+    (if (<= d 0) 0 (/ (+ x (- d 1)) d)))
+
+  ;; Round x up to a multiple of step (e.g., 256-token MLX KV growth increment).
+  (def ceil-multiple-int ((x int) (step int)) -> int
+    (align-up-int x step))
+
+  ;; ---- Typed JVal & JObjMap accessors ----
+
+  ;; True iff v is JNull.
+  (def jnull? ((v JVal)) -> bool
+    (match v ((JNull) t) (_ nil)))
+
+  ;; Extract string from JStr or None.
+  (def jstr-val ((v JVal)) -> (res/Option str)
+    (match v ((JStr s) (res/Some s)) (_ (res/None))))
+
+  ;; Extract exact integer from JInt or None.
+  (def jint-val ((v JVal)) -> (res/Option int)
+    (match v ((JInt n) (res/Some n)) (_ (res/None))))
+
+  ;; Extract finite f64 from JF64 or exact JInt (widened to f64), or None.
+  (def jf64-val ((v JVal)) -> (res/Option f64)
+    (match v
+      ((JF64 x) (if (finite-f64? x) (res/Some x) (res/None)))
+      ((JInt n) (let ((fx (f64 n))) (if (finite-f64? fx) (res/Some fx) (res/None))))
+      (_ (res/None))))
+
+  ;; Extract bool from JBool or None.
+  (def jbool-val ((v JVal)) -> (res/Option bool)
+    (match v ((JBool b) (res/Some b)) (_ (res/None))))
+
+  ;; Extract vector from JArr or None.
+  (def jarr-val ((v JVal)) -> (res/Option JArrVec)
+    (match v ((JArr a) (res/Some a)) (_ (res/None))))
+
+  ;; Extract map from JObj or None.
+  (def jobj-val ((v JVal)) -> (res/Option JObjMap)
+    (match v ((JObj m) (res/Some m)) (_ (res/None))))
+
+  ;; True iff object map m contains key k.
+  (def obj-has ((m JObjMap) (k str)) -> bool (has m k))
+
+  ;; Lookup key k in m, returning JNull when absent.
+  (def obj-get ((m JObjMap) (k str)) -> JVal (if (has m k) (get m k) (JNull)))
+
+  ;; True iff key k is absent or JNull in m.
+  (def obj-null? ((m JObjMap) (k str)) -> bool (jnull? (obj-get m k)))
+
+  ;; Lookup string at key k, returning fallback if missing or not a string.
+  (def obj-str ((m JObjMap) (k str) (fb str)) -> str
+    (match (jstr-val (obj-get m k)) ((res/Some s) s) ((res/None) fb)))
+
+  ;; Lookup optional string at key k.
+  (def obj-str-opt ((m JObjMap) (k str)) -> (res/Option str)
+    (jstr-val (obj-get m k)))
+
+  ;; Lookup exact integer at key k, returning fallback if missing or not an integer.
+  (def obj-int ((m JObjMap) (k str) (fb int)) -> int
+    (match (jint-val (obj-get m k)) ((res/Some n) n) ((res/None) fb)))
+
+  ;; Lookup optional exact integer at key k.
+  (def obj-int-opt ((m JObjMap) (k str)) -> (res/Option int)
+    (jint-val (obj-get m k)))
+
+  ;; Lookup finite f64 at key k, returning fallback if missing or not a finite number.
+  (def obj-f64 ((m JObjMap) (k str) (fb f64)) -> f64
+    (match (jf64-val (obj-get m k)) ((res/Some x) x) ((res/None) fb)))
+
+  ;; Lookup optional finite f64 at key k.
+  (def obj-f64-opt ((m JObjMap) (k str)) -> (res/Option f64)
+    (jf64-val (obj-get m k)))
+
+  ;; Lookup bool at key k, returning fallback if missing or not a boolean.
+  (def obj-bool ((m JObjMap) (k str) (fb bool)) -> bool
+    (match (jbool-val (obj-get m k)) ((res/Some b) b) ((res/None) fb)))
+
+  ;; Lookup optional bool at key k.
+  (def obj-bool-opt ((m JObjMap) (k str)) -> (res/Option bool)
+    (jbool-val (obj-get m k)))
+
+  ;; Lookup optional array at key k.
+  (def obj-arr ((m JObjMap) (k str)) -> (res/Option JArrVec)
+    (jarr-val (obj-get m k)))
+
+  ;; Lookup optional object map at key k.
+  (def obj-obj ((m JObjMap) (k str)) -> (res/Option JObjMap)
+    (jobj-val (obj-get m k)))
+
+  ;; Parse canonical u64 decimal string at key k in m.
+  (def obj-u64 ((m JObjMap) (k str)) -> (res/Result int str)
+    (match (obj-str-opt m k)
+      ((res/None) (res/Err (cat "missing u64 string field: " k)))
+      ((res/Some s) (parse-u64-str s))))
+
+  ;; Parse canonical i64 decimal string at key k in m.
+  (def obj-i64 ((m JObjMap) (k str)) -> (res/Result int str)
+    (match (obj-str-opt m k)
+      ((res/None) (res/Err (cat "missing i64 string field: " k)))
+      ((res/Some s) (parse-i64-str s))))
+
+  ;; Parse array of canonical u64 decimal strings.
+  (def- parse-u64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jstr-val (at a i))
+        ((res/None) (res/Err "expected u64 decimal string element"))
+        ((res/Some s)
+         (match (parse-u64-str s)
+           ((res/Err e) (res/Err e))
+           ((res/Ok v) (parse-u64-arr-loop a (fx+ i 1) n (cons v acc))))))))
+
+  ;; Parse array of canonical u64 decimal strings at key k in m.
+  (def obj-u64-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing u64 array field: " k)))
+      ((res/Some a) (parse-u64-arr-loop a 0 (len a) nil))))
+
+  ;; Parse array of canonical i64 decimal strings.
+  (def- parse-i64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jstr-val (at a i))
+        ((res/None) (res/Err "expected i64 decimal string element"))
+        ((res/Some s)
+         (match (parse-i64-str s)
+           ((res/Err e) (res/Err e))
+           ((res/Ok v) (parse-i64-arr-loop a (fx+ i 1) n (cons v acc))))))))
+
+  ;; Parse array of canonical i64 decimal strings at key k in m.
+  (def obj-i64-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing i64 array field: " k)))
+      ((res/Some a) (parse-i64-arr-loop a 0 (len a) nil))))
+
+  ;; Parse array of finite f64 numbers.
+  (def- parse-f64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list f64))) -> (res/Result (list f64) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jf64-val (at a i))
+        ((res/None) (res/Err "expected finite f64 element"))
+        ((res/Some x) (parse-f64-arr-loop a (fx+ i 1) n (cons x acc))))))
+
+  ;; Parse array of finite f64 numbers at key k in m.
+  (def obj-f64-arr ((m JObjMap) (k str)) -> (res/Result (list f64) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing f64 array field: " k)))
+      ((res/Some a) (parse-f64-arr-loop a 0 (len a) nil))))
+
+  ;; Parse array of JSON booleans.
+  (def- parse-bool-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list bool))) -> (res/Result (list bool) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jbool-val (at a i))
+        ((res/None) (res/Err "expected bool element"))
+        ((res/Some b) (parse-bool-arr-loop a (fx+ i 1) n (cons b acc))))))
+
+  ;; Parse array of JSON booleans at key k in m.
+  (def obj-bool-arr ((m JObjMap) (k str)) -> (res/Result (list bool) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing bool array field: " k)))
+      ((res/Some a) (parse-bool-arr-loop a 0 (len a) nil))))
+
+  ;; Parse array of JSON strings.
+  (def- parse-str-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jstr-val (at a i))
+        ((res/None) (res/Err "expected string element"))
+        ((res/Some s) (parse-str-arr-loop a (fx+ i 1) n (cons s acc))))))
+
+  ;; Parse array of JSON strings at key k in m.
+  (def obj-str-arr ((m JObjMap) (k str)) -> (res/Result (list str) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing string array field: " k)))
+      ((res/Some a) (parse-str-arr-loop a 0 (len a) nil))))
+
+  ;; Parse array of exact JSON integers.
+  (def- parse-int-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jint-val (at a i))
+        ((res/None) (res/Err "expected int element"))
+        ((res/Some v) (parse-int-arr-loop a (fx+ i 1) n (cons v acc))))))
+
+  ;; Parse array of exact JSON integers at key k in m.
+  (def obj-int-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing int array field: " k)))
+      ((res/Some a) (parse-int-arr-loop a 0 (len a) nil))))
+
+  ;; ---- Execution-consumed artifact & engine manifest hashers (Section 3.5 & Section 4) ----
+
+  ;; Read unsigned 64-bit little-endian integer as non-negative fixnum i64, or -1 if it exceeds 60 bits.
+  (def- rd-u64-fx ((s str) (off i64)) -> i64
+    (let ((lo (bytes-u32-at s off))
+          (hi (bytes-u32-at s (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+
+  ;; Extract execution-consumed META bytes: 512-byte fixed prefix plus u32 token-ID tail (excluding UTF-8 display strings).
+  (def- ampk-meta-exec ((raw str) (off i64) (sz i64)) -> (res/Result str str)
+    (if (or (fx< sz 512) (fx> (fx+ off sz) (len raw)))
+      (res/Err "ampk: truncated META section")
+      (let* ((fixed (sub raw off (fx+ off 512)))
+             ;; META fixed prefix offsets (v38 Appendix A.7): u32 display name len at 496, chat_template len at 500,
+             ;; token-ID tail offset/len follow after those UTF-8 display bytes when tail > 0.
+             (name-len (bytes-u32-at raw (fx+ off 496)))
+             (tmpl-len (bytes-u32-at raw (fx+ off 500)))
+             (disp-end (fx+ (fx+ off 512) (fx+ name-len tmpl-len)))
+             (sec-end (fx+ off sz)))
+        (if (fx> disp-end sec-end)
+          (res/Err "ampk: META display string lengths exceed section")
+          (res/Ok (cat fixed (sub raw disp-end sec-end)))))))
+
+  ;; Collect execution-consumed sections from AMPK's 16-slot section table, ignoring unknown optional sections.
+  (def- ampk-sec-loop ((raw str) (i i64) (scnt i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i scnt)
+      (res/Ok (reverse acc))
+      (let* ((slot (fx+ 128 (fx* i 32)))
+             (kind (bytes-u32-at raw slot))
+             (flags (bytes-u32-at raw (fx+ slot 4)))
+             (off (rd-u64-fx raw (fx+ slot 8)))
+             (sz (rd-u64-fx raw (fx+ slot 16))))
+        (cond
+          ((or (fx< off 0) (fx< sz 0) (fx> (fx+ off sz) (len raw)))
+           (res/Err "ampk: section out of bounds"))
+          ;; Known execution-consumed kinds: 1=META, 2=TENSORS, 3=WEIGHTS, 4=PLAN, 5=MEMPLAN, 6=TOKENIZER.
+          ((fx= kind 1)
+           (match (ampk-meta-exec raw off sz)
+             ((res/Err e) (res/Err e))
+             ((res/Ok mb) (ampk-sec-loop raw (fx+ i 1) scnt (cons (cat (bytes-u32 kind) (bytes-u32 flags) mb) acc)))))
+          ((and (fx>= kind 2) (fx<= kind 6))
+           (ampk-sec-loop raw (fx+ i 1) scnt
+                          (cons (cat (bytes-u32 kind) (bytes-u32 flags) (sub raw off (fx+ off sz))) acc)))
+          ;; Unknown optional section (flags bit 0): excluded from exec_artifact_sha256.
+          ((fx= (fxand flags 1) 1) (ampk-sec-loop raw (fx+ i 1) scnt acc))
+          (t (res/Err "ampk: unknown required section kind"))))))
+
+  ;; Compute canonical exec_artifact_sha256 for an .ampk binary (excluding packer_id, XXH64, display strings, unknown optional sections).
+  (def hash-ampk-exec ((raw str)) -> (res/Result str str)
+    (if (or (fx< (len raw) 1152) (not (string-eq-at raw 0 "AMPK")))
+      (res/Err "ampk: invalid header or magic")
+      (let ((scnt (bytes-u32-at raw 12))
+            (hdr-flags (bytes-u32-at raw 24)))
+        (if (or (fx< scnt 5) (fx> scnt 16))
+          (res/Err "ampk: invalid section count")
+          (match (ampk-sec-loop raw 0 scnt nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok parts)
+             (res/Ok (cr/sha256-hex (bytes-concat (cons (bytes-u32 hdr-flags) parts))))))))))
+
+  ;; True when a GGUF KV key belongs to Section 3.5's exact execution-consumed key-family allowlist.
+  (def- gguf-exec-key? ((k str) (arch-pfx str)) -> bool
+    (or (equal k "general.architecture")
+        (equal k "general.alignment")
+        (equal k "general.quantization_version")
+        (and (fx> (len arch-pfx) 0) (str-starts-with k arch-pfx))
+        (str-starts-with k "tokenizer.ggml.")
+        (str-starts-with k "split.")
+        (str-starts-with k "clip.")
+        (str-starts-with k "whisper.")))
+
+  ;; Filter GGUF KV map strictly to execution-consumed key families.
+  (def- filter-gguf-kv ((kv JObjMap) (ks (list str)) (arch-pfx str) (acc JObjMap)) -> JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (filter-gguf-kv kv (cdr ks) arch-pfx (if (gguf-exec-key? k arch-pfx) (put acc k (get kv k)) acc)))))
+
+  ;; Compute canonical exec_artifact_sha256 for a GGUF descriptor {version, kv, tensor_info, tensor_data_sha256}.
+  (def hash-gguf-exec ((doc JVal)) -> (res/Result str str)
+    (match doc
+      ((JObj m)
+       (match (obj-obj m "kv")
+         ((res/None) (res/Err "gguf: missing kv object"))
+         ((res/Some kv)
+          (let* ((arch (obj-str kv "general.architecture" ""))
+                 (apfx (if (fx> (len arch) 0) (cat arch ".") ""))
+                 (fkv (filter-gguf-kv kv (map-keys kv) apfx (map)))
+                 (canon (put (put (put (put (map) "version" (obj-get m "version"))
+                                       "kv" (JObj fkv))
+                                  "tensor_info" (obj-get m "tensor_info"))
+                             "tensor_data_sha256" (obj-get m "tensor_data_sha256"))))
+            (jcs-sha256 (JObj canon))))))
+      (_ (res/Err "gguf: expected JSON object"))))
+
+  ;; True when filename is an excluded display-only file in a directory-format model.
+  (def- dir-display-file? ((name str)) -> bool
+    (or (str-starts-with name "README")
+        (str-starts-with name "LICENSE")
+        (str-starts-with name ".git")
+        (str-starts-with name ".huggingface")))
+
+  ;; Canonicalize one .npz archive entry list (sorted by UTF-8 name, preserving numpy_descr, shape, fortran_order, raw_array_sha256).
+  (def- canon-npz-entries ((arr JArrVec) (i i64) (n i64) (acc JObjMap)) -> (res/Result JObjMap str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (at arr i)
+        ((JObj em)
+         (let ((nm (obj-str em "entry_name" "")))
+           (if (fx= (len nm) 0)
+             (res/Err "npz: empty entry_name")
+             (let ((norm (put (put (put (put (put (map) "entry_name" (JStr nm))
+                                             "numpy_descr" (obj-get em "numpy_descr"))
+                                        "shape" (obj-get em "shape"))
+                                   "fortran_order" (obj-get em "fortran_order"))
+                              "raw_array_sha256" (obj-get em "raw_array_sha256"))))
+               (canon-npz-entries arr (fx+ i 1) n (put acc nm (JObj norm)))))))
+        (_ (res/Err "npz: entry must be object")))))
+
+  ;; Strip display-only keys from one directory-model file entry per Section 3.5.
+  (def- canon-dir-file ((name str) (val JVal)) -> (res/Result JVal str)
+    (cond
+      ((and (equal name "config.json") (match val ((JObj _) t) (_ nil)))
+       (match val
+         ((JObj m) (res/Ok (JObj (del m "_name_or_path"))))
+         (_ (res/Ok val))))
+      ((and (equal name "tokenizer_config.json") (match val ((JObj _) t) (_ nil)))
+       (match val
+         ((JObj m) (res/Ok (JObj (del m "chat_template"))))
+         (_ (res/Ok val))))
+      ((str-ends-with name ".safetensors")
+       (match val
+         ((JObj m) (res/Ok (JObj (del m "__metadata__"))))
+         (_ (res/Ok val))))
+      ((str-ends-with name ".npz")
+       (match val
+         ((JObj m)
+          (match (obj-arr m "entries")
+            ((res/None) (res/Err "npz: missing entries array"))
+            ((res/Some earr)
+             (match (canon-npz-entries earr 0 (len earr) (map))
+               ((res/Err e) (res/Err e))
+               ((res/Ok emap) (res/Ok (JObj emap)))))))
+         (_ (res/Err "npz: expected object with entries"))))
+      (t (res/Ok val))))
+
+  ;; Canonicalize all non-display files of a directory-format model.
+  (def- canon-dir-loop ((m JObjMap) (ks (list str)) (acc JObjMap)) -> (res/Result JObjMap str)
+    (if (null ks)
+      (res/Ok acc)
+      (let ((k (car ks)))
+        (if (dir-display-file? k)
+          (canon-dir-loop m (cdr ks) acc)
+          (match (canon-dir-file k (get m k))
+            ((res/Err e) (res/Err e))
+            ((res/Ok cv) (canon-dir-loop m (cdr ks) (put acc k cv))))))))
+
+  ;; Compute canonical exec_artifact_sha256 for a directory-format model (MLX/mlx-whisper/SigLIP).
+  (def hash-dir-model-exec ((manifest JVal)) -> (res/Result str str)
+    (match manifest
+      ((JObj m)
+       (match (canon-dir-loop m (map-keys m) (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok cm) (jcs-sha256 (JObj cm)))))
+      (_ (res/Err "dir-model: expected JSON object"))))
+
+  ;; Strip only explicitly enumerated non-execution ELF sections (.debug_*, .comment, .note.gnu.build-id).
+  (def- elf-keep-sec? ((name str)) -> bool
+    (not (or (str-starts-with name ".debug_")
+             (equal name ".comment")
+             (equal name ".note.gnu.build-id"))))
+
+  ;; Filter ELF section map to execution-bearing sections while keeping headers/e_entry/segments intact.
+  (def- filter-elf-secs ((secs JObjMap) (ks (list str)) (acc JObjMap)) -> JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (filter-elf-secs secs (cdr ks) (if (elf-keep-sec? k) (put acc k (get secs k)) acc)))))
+
+  ;; Compute canonical engine_sha256 over a normalized ELF binary manifest {elf_header, phdrs, sections, shaders}.
+  (def hash-elf-engine-manifest ((manifest JVal)) -> (res/Result str str)
+    (match manifest
+      ((JObj m)
+       (let* ((secs (match (obj-obj m "sections") ((res/Some s) (filter-elf-secs s (map-keys s) (map))) ((res/None) (map))))
+              (clean (put (put (put (put (map) "elf_header" (obj-get m "elf_header"))
+                                    "phdrs" (obj-get m "phdrs"))
+                               "sections" (JObj secs))
+                          "shaders" (obj-get m "shaders"))))
+         (jcs-sha256 (JObj clean))))
+      (_ (res/Err "elf-manifest: expected JSON object"))))
+
+  ;; True when a path string ends with .pyc or .pyo.
+  (def- pyc-path? ((p str)) -> bool
+    (or (str-ends-with p ".pyc") (str-ends-with p ".pyo")))
+
+  ;; Validate every Python audit-hook event: reject existing .pyc/.pyo opens and any unmanifested code/data open.
+  (def- check-py-events ((evs JArrVec) (i i64) (n i64) (allowed (map str bool))) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at evs i)
+        ((JObj ev)
+         (let ((kind (obj-str ev "kind" ""))
+               (path (obj-str ev "path" ""))
+               (exists (obj-bool ev "exists" t)))
+           (cond
+             ;; Nonexistent __pycache__/*.pyc io.open_code probe is normal CPython fallback behavior.
+             ((and (equal kind "open_code") (pyc-path? path) (not exists))
+              (check-py-events evs (fx+ i 1) n allowed))
+             ((and (pyc-path? path) exists)
+              (res/Err (cat "python-audit: existing bytecode file opened: " path)))
+             ((and (or (equal kind "import") (equal kind "exec") (equal kind "compile")
+                       (equal kind "ctypes.dlopen") (equal kind "open_code") (equal kind "open_data"))
+                   (not (has allowed path)))
+              (res/Err (cat "python-audit: unmanifested execution/data path: " path)))
+             (t (check-py-events evs (fx+ i 1) n allowed)))))
+        (_ (res/Err "python-audit: event must be object")))))
+
+  ;; Build allowed-path lookup map from a list of manifest path strings.
+  (def- path-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (path-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Validate Section 4 Python-hosted comparator isolation, preflight zero-.pyc, audit hook, and OS native read confinement.
+  (def verify-python-engine-audit ((audit JVal)) -> (res/Result bool str)
+    (match audit
+      ((JObj m)
+       (let ((flags-ok (and (obj-bool m "flag_I" nil) (obj-bool m "flag_S" nil) (obj-bool m "flag_B" nil)
+                            (obj-bool m "pycache_prefix_empty" nil)))
+             (preflight-ok (obj-bool m "preflight_zero_pyc" nil))
+             (syspath-ok (obj-bool m "sys_path_closed" nil))
+             (scratch-ok (and (obj-bool m "fresh_empty_scratch_dir" nil) (not (obj-bool m "scratch_read_detected" t))))
+             (native-ok (and (obj-bool m "os_native_confined" nil) (not (obj-bool m "native_unmanifested_read" t)))))
+         (cond
+           ((not flags-ok) (res/Err "python-audit: missing -I -S -B -X pycache_prefix isolation"))
+           ((not preflight-ok) (res/Err "python-audit: preflight found .pyc/.pyo in stdlib/venv"))
+           ((not syspath-ok) (res/Err "python-audit: sys.path contains unpinned search path"))
+           ((not scratch-ok) (res/Err "python-audit: pre-existing scratch file or scratch read detected"))
+           ((not native-ok) (res/Err "python-audit: OS-level native read confinement/observation failed or unavailable"))
+           (t (match (obj-str-arr m "manifest_paths")
+                ((res/Err e) (res/Err e))
+                ((res/Ok mpaths)
+                 (match (obj-arr m "audit_events")
+                   ((res/None) (res/Err "python-audit: missing audit_events"))
+                   ((res/Some evs) (check-py-events evs 0 (len evs) (path-set mpaths (map)))))))))))
+      (_ (res/Err "python-audit: expected JSON object")))))
