@@ -87,6 +87,8 @@ typedef struct AdmStore {
     bool data_quar_overflow;
     AdmQuarEntry intent_quar[ADM_QUAR_CAP];
     bool intent_quar_overflow;
+    AdmQuarEntry unmap_quar[ADM_QUAR_CAP];
+    bool unmap_quar_overflow;
     AdmLockEntry locks[ADM_MAX_INPROC_LOCKS];
 
     AdmFaultHooks faults;
@@ -214,6 +216,8 @@ void adm_store_mark_data_quarantine(AdmStore *store, const char *enc_name, const
 bool adm_store_is_data_quarantined(AdmStore *store, const char *enc_name, const char *ed_id);
 void adm_store_mark_intent_quarantine(AdmStore *store, const char *enc_name, const char *ed_id);
 bool adm_store_is_intent_quarantined(AdmStore *store, const char *enc_name, const char *ed_id);
+void adm_store_mark_unmap_quarantine(AdmStore *store, const char *enc_name, const char *ed_id);
+bool adm_store_is_unmap_quarantined(AdmStore *store, const char *enc_name, const char *ed_id);
 
 /* Classify one edition directory under an open name directory descriptor (section 3.2). */
 AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *enc_name,
@@ -231,6 +235,8 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name);
 AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h);
 AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                      uint8_t *buf, size_t len, size_t *out_read);
+AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
+                                        int seg_kind, void **out_base, size_t *out_len);
 AdmStatus adm_store_handle_file_size(AdmStoreHandle *h, const char *fname, uint64_t *out_size);
 AdmStatus adm_store_handle_write_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                       const uint8_t *buf, size_t len, bool create_if_missing);
@@ -238,6 +244,7 @@ AdmStatus adm_store_handle_append_log(AdmStoreHandle *h, uint64_t log_seq, uint6
                                       const uint8_t *frame, size_t frame_len);
 AdmStatus adm_store_handle_flush_log(AdmStoreHandle *h, uint64_t log_seq, uint64_t *out_flushed_lsn);
 AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname);
+AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
                                                const uint8_t *slot_bytes, size_t len);
 AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname);

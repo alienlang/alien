@@ -2,8 +2,10 @@
 ;;; Links strictly local core modules (zero CRDT sync, search, or vector code) and exports adm_serve_loop.
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_open :as sopen)
 (import db_mobile.step_local :as loc)
 (import db_mobile.ffi_lib :as flib)
+(import db_mobile.ffi_ext_native :as fext)
 (import db_mobile.ffi_serve_native :as srv)
 
 ;; Initialize one LocalState handle payload for the native serve loop.
@@ -46,6 +48,26 @@
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-range-pk h tid lo hi lim dst cap loc/fast-range-body))
 
+;; Pure ext-bytes open-load callback bridging LocalState to step-load-ext.
+(def- local-load-ext-cb ((st loc/LocalState) (nm str) (eb ext-bytes) (hm bool))
+    -> (pair loc/LocalState (pair str bool))
+  (let ((out (sopen/step-load-ext st nm eb hm)))
+    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+
+;; Pure ext-bytes checkpoint-attach callback bridging LocalState to step-ckpt-attach-ext.
+(def- local-ckpt-attach-cb ((st loc/LocalState) (nm str) (eb ext-bytes) (hm bool))
+    -> (pair loc/LocalState (pair str bool))
+  (let ((out (loc/step-ckpt-attach-ext st nm eb hm)))
+    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+
+;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
+(def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap local-load-ext-cb))
+
+;; Attach a host-mapped ext-bytes replacement segment during checkpoint on per-thread R1 handle h.
+(def adm-ckpt-attach-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap local-ckpt-attach-cb))
+
 ;; Close and free per-thread R1 handle h.
 (def adm-close-r1 ((h int)) -> i64 !ffi
   (flib/r1-adm-close h))
@@ -58,4 +80,6 @@
 (export-c "adm_exec_into_r1" adm-exec-into-r1 ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_get_r1" adm-get-r1 ((h i64) (tid i64) (pk i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_range_r1" adm-range-r1 ((h i64) (tid i64) (lo i64) (hi i64) (lim i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_load_ext_r1" adm-load-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_ckpt_attach_ext_r1" adm-ckpt-attach-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_close_r1" adm-close-r1 ((h i64)) -> i64)

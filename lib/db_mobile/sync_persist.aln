@@ -440,21 +440,23 @@
               ((res/Ok rep1) (seed-sync-tables rep1 (cdr tids) dtbls))))))))
 
   ;; Find the first SEG-KIND-REGISTERS segment payload listed in manifest m from smap (or nil if absent).
-  (def- find-reg-seg-payload ((segs (list sg/SegEntry)) (smap (map str str))) -> (res/Result (? str) i64)
+  (def- find-reg-seg-payload ((segs (list sg/SegEntry)) (smap (map str ext-bytes))) -> (res/Result (? str) i64)
     (cond
       ((null segs) (res/Ok nil))
       ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS))
        (let ((nm (sg/segentry-name (car segs))))
          (if (not (has smap nm))
            (res/Err (sc/status-from-eng (en/EngBadPayload)))
-           (match (sg/adms-decode (get smap nm))
-             ((res/Ok seg) (res/Ok (sg/segment-payload seg)))
+           (match (sg/adms-decode-ext (get smap nm))
+             ((res/Ok seg)
+              (let ((pay (sg/segmentext-payload seg)))
+                (res/Ok (ext-bytes-to-str pay 0 (ext-bytes-len pay)))))
              ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))))))
       (t (find-reg-seg-payload (cdr segs) smap))))
 
   ;; Reconstruct SyncReplica from ADRG register checkpoint (if present) or pre-replay checkpoint tables + replayed
   ;; frames (ADML-OP-GROUP, ADML-OP-WRITE, ADML-OP-SYNC-MERGE), applying final read-only mode.
-  (def reconstruct-sync-replica ((eng en/Engine) (m sg/Manifest) (smap (map str str))
+  (def reconstruct-sync-replica ((eng en/Engine) (m sg/Manifest) (smap (map str ext-bytes))
                                  (cut-tbls (map i64 en/TableSnap)) (frs (list rc/ReplayedFrame))
                                  (lmap (map str str)) (fr i64) (ro bool) (confirm-all bool))
       -> (res/Result (? sy/SyncReplica) i64)

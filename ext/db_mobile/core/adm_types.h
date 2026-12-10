@@ -37,7 +37,8 @@ typedef enum AdmStatus {
     ADM_ERR_UNSUPPORTED_PROFILE = -17,
     ADM_ERR_AUTH_FAILED = -18,
     ADM_ERR_WRONG_KEY = -19,
-    ADM_ERR_BUSY = -20
+    ADM_ERR_BUSY = -20,
+    ADM_ERR_UNMAP_FAILED = -21
 } AdmStatus;
 
 /* ADME v1 sealing constants (mirroring lib/db_mobile/seal.aln). */
@@ -50,7 +51,9 @@ typedef enum AdmStatus {
 #define ADM_ADME_ROLE_SYNC          3u
 #define ADM_ADME_SYNC_DIR_REQ       1
 #define ADM_ADME_SYNC_DIR_RESP      2
-#define ADM_ADME_MAX_SEG_BYTES      67371188u
+#define ADM_ADMS_MIN_BYTES          84u
+#define ADM_ADMS_MAX_FILE_BYTES     67108948u
+#define ADM_ADME_MAX_SEG_BYTES      67371192u
 #define ADM_ADME_MAX_LOG_BYTES      28311552u
 #define ADM_ADME_MAX_SYNC_PT_BYTES  3669952u
 #define ADM_ADME_MAX_SYNC_CT_BYTES  3670016u

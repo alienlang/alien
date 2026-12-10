@@ -4,7 +4,7 @@
 
 Every engine component is written in pure, statically typed Alien (`--caps none --strict-types`), executes against an abstract storage contract with zero ambient I/O, and compiles cleanly to native AArch64/x86-64 libraries and zero-import WebAssembly (`wasm32`). Platform shells (`ext/db_mobile/{core,ios,android,web}/`) supply the thread-confined FFI runner, POSIX and OPFS S1-S10 storage adapters, and memory/trap safety fences.
 
-- Design specifications: [AlienDB Mobile Design](ALIEN-DB-MOBILE-DESIGN.md) and [Storage Adapters Design](ALIEN-DB-MOBILE-STORAGE-DESIGN.md)
+- Design specifications: [AlienDB Mobile Design](ALIEN-DB-MOBILE-DESIGN.md), [Storage Adapters Design](ALIEN-DB-MOBILE-STORAGE-DESIGN.md), and [R2 External Byte Views Design](ALIEN-EXT-BYTES-R2-DESIGN.md)
 - Formal proofs: 33 public / 140 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
 
 ---
@@ -20,14 +20,14 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
   </picture>
 </p>
 
-- **`local`** (ABI level `0`; `556.1 KiB` raw / **`218.4 KiB` `gzip -9`** on `wasm32 -O1`, `110.1 KiB` smaller than `sql.js`; **`301.0 KiB`** `.text+.data` `gzip -9` on `aarch64`):
-  - Local-only embedded database: tables, MVCC snapshots, zero-copy `ADRS v2` `RowSegView`, `ADML` log and crash recovery, AQL queries, live subscriptions, and handle shell. Rejects synced schemas, `ADRG` segments, sync opcodes, search, and vector ops with `unsupported-profile`.
-- **`core`** (ABI level `1`; `784.9 KiB` raw / **`301.8 KiB` `gzip -9`** on `wasm32 -O1`; **`397.4 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`local`** (ABI level `0`; `558.6 KiB` raw / **`229.7 KiB` `gzip -9`** on `wasm32 -O1`, `98.8 KiB` smaller than `sql.js`; **`343.1 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+  - Local-only embedded database: tables, MVCC snapshots, zero-copy `ext-bytes` POSIX `mmap` `ADRS v2` `RowSegView`, `ADML` log and crash recovery, AQL queries, live subscriptions, and handle shell. Rejects synced schemas, `ADRG` segments, sync opcodes, search, and vector ops with `unsupported-profile`.
+- **`core`** (ABI level `1`; `782.4 KiB` raw / **`315.3 KiB` `gzip -9`** on `wasm32 -O1`; **`447.9 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `local`, plus LWW/HLC registers and local-first Merkle-tree sync (`ADMC` v1).
   - Live linked native binaries measured: **`454.3 KiB` `gzip -9`** stripped Apple Silicon app-binary delta (`AlienDBMobileCore.xcframework`), **`453.2 KiB` `gzip -9`** stripped Android NDK r27b 16 KiB-aligned `libaliendb_mobile.so` (`arm64-v8a`, `1,685,024 B` stripped raw).
-- **`search`** (ABI level `2`; `1,028.3 KiB` raw / **`393.1 KiB` `gzip -9`** on `wasm32 -O1`; **`499.0 KiB`** `.text+.data` `gzip -9` on `aarch64`):
-  - Everything in `core`, plus Unicode normalization, unboxed CSR `CompactSeg` BM25 instant prefix search, zero-copy `ADMF`/`ADMD` segments, and the 64 KiB keystroke prefix cache.
-- **`full`** (ABI level `3`; `1,182.7 KiB` raw / **`455.9 KiB` `gzip -9`** on `wasm32 -O1`; **`573.1 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`search`** (ABI level `2`; `1,037.3 KiB` raw / **`424.8 KiB` `gzip -9`** on `wasm32 -O1`; **`574.4 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+  - Everything in `core`, plus Unicode normalization, unboxed CSR `CompactSeg` BM25 instant prefix search, zero-copy `ext-bytes` paired `ADMF`/`ADMD` segments (`SegMapped`), and the 64 KiB keystroke prefix cache.
+- **`full`** (ABI level `3`; `1,182.8 KiB` raw / **`489.2 KiB` `gzip -9`** on `wasm32 -O1`; **`652.2 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `search`, plus the local HNSW vector index sidecar (`db_mobile.vector`), persistent `ADMH v1` HNSW snapshots (`db_mobile.vector_seg`), and Reciprocal Rank Fusion (RRF) hybrid search.
 - **`seal` add-on (`ADME v1`)**:
   - Opt-in authenticated encryption wired end-to-end across C11 (`adm_db_{create,open,sync_step,sync_pass}_sealed`, `adm_db_sync_{seal,open}`), Swift (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), Kotlin/JNI (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), and Web ESM (`seal: { dbId, dekAtRest, dekSync? }` lazy-loading `profile_seal.wasm` with `0 B` overhead on unsealed profiles). Authenticates and encrypts manifests (with `minGeneration` rollback defense and returned authenticated `manifestGeneration`), log headers/frames, `ADMS` segments, and direction-bound `ADMC` sync envelopes (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm,profile_seal,profile_seal_native}.aln`), verified against Level-A AIR-L and Level-B post-RA MIR constant-time taint checks (`6/6` passing). Build native libraries with seal linked using `--with-seal` on `build_xcframework.sh` / `build_android_so.sh`.
@@ -59,21 +59,21 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 50 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 52 modules, --caps none)      |
 |  - engine, recover, log, segment, row_seg_view, query, live       |
 |  - validate, admit, registers, sync, sync_{tree,codec,persist}    |
-|  - search, search_{norm,seg,util,view}, vector, vector_seg        |
+|  - search, search_{norm,attach,seg,util,view}, vector, vector_seg |
 |  - seal, seal_ffi, seal_key_{native,wasm}, profile_seal{,_native} |
 |  - step_{codec,state,open,local,core,search,full}                 |
-|  - ffi_{slot,lib,serve_native}, profile_{local,core,search,full}  |
+|  - ffi_{slot,lib,ext_native,serve_native}, profile_{local..full}  |
 +-------------------------------------------------------------------+
 ```
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 50 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+1. **Zero-ambient-I/O pure engine**: All 52 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal below the trusted OS app container on POSIX, exclusive Web Locks + OPFS sync handles on the Web, and full storage-command pumps (`write`, `flush`, `maintainCheckpoint`, `syncStep`) with uniform raw-exec safety guards across C11, Swift, Kotlin, and Web.
-3. **Zero-copy `RowSegView` (`ADRS v2`) and `SearchSegView` (`ADMF`)**: Reopened row checkpoints and search segments read directly out of CRC32C-verified immutable segment buffers with Lean 4 P5 fail-closed bounds checks, keeping only modified delta rows on the managed heap and cutting 100k-doc `VmHWM` by 8.1x from `1,994 MiB` down to `245.8 MiB` (`19.6 MiB` at 10k durable POSIX rows).
+3. **R2 `ext-bytes` POSIX `mmap` zero-copy `RowSegView` (`ADRS v2`) and paired `SearchSegView` (`ADMF`/`ADMD`)**: Reopened row checkpoints and search segments read directly out of POSIX `mmap(PROT_READ | MAP_PRIVATE)` segments (`ext-bytes`, zero retained FDs, versioned `ExtBytesRegistry`, Lean 4 safety proofs, and in-place 3-way `ADMS v1` CRC32C verification + P5 bounds checks), keeping dirty anonymous heap RAM constant at **`928 KiB` (`0.91 MiB`)** across both 10k and 100k row reopens (**23.8x lower** than `22.1 MiB` heap-backed reopen) while reopening 100k rows in **`8.79 ms`** (**9.1x faster** than `80.13 ms` heap-backed reopen).
 4. **Per-thread GC-rooted R1 library handles**: Native profiles expose direct `adm_{open,step,read,close}_r1` handles over the compiler's per-thread 62-slot GC-rooted handle table (`ffi-handle-*`) alongside the serve-loop ABI, with busy-state reentrancy rejection, allocation-free unwind trap poisoning, `alien_lib_thread_detach` busy guards, and global atomic generation isolation.
 5. **Fail-closed memory admission, trap drain, and durability modes**: Every open/create reserves memory in two stages against a process budget (`64 MiB` native default, `256 MiB` / 4 slots Web default). On an engine trap or ABI violation, the shell drains in-flight storage operations, flushes unconfirmed appended frames (or delivers a quiescence-fenced `durability-lost` LSN range), closes handles, and releases locks before freeing reservations. Choose `full`, `normal`, or `none` (zero durability-class probes and zero flushes).
 
@@ -248,11 +248,15 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
   - **1 MiB `ADMS` Segment Seal / Open**: **`653.2 MB/s`** (`1.6 ms`) seal / **`677.1 MB/s`** (`1.5 ms`) open
   - **64 KiB Random-Access Chunk Open**: **`4,314.7 MB/s`** (`1.5 ms` for 100 chunks)
   - **100x Dual-Slot Manifest Seal/Open**: `32.8 ms`
+- **R2 `ext-bytes` POSIX `mmap` 4-Arm Isolated-Process Reopen & Memory Benchmark (`row_only_readonly_reopen`, 5 trials/arm, exact full-body FNV-1a parity `cafaa6c8eb0726bb` at 100k and `ae0e7b887f5821cd` at 10k, [`results_r2_mmap.json`](../bench/db_mobile/results_r2_mmap.json))**:
+  - **100k Warm Reopen**: `alien_mmap_on` **`8.79 ms`** (`open_anon = 928 KiB`, `open_file = 14,028 KiB`, `open_hwm = 14,956 KiB`, `q100 = 0.248 ms`) vs `alien_mmap_off` `80.13 ms` (`open_anon = 22,104 KiB`, `open_hwm = 27,960 KiB`, **9.1x faster open** and **23.8x lower dirty anon RAM**) vs SQLite3 `mmap=0` (`1.95 ms` open, `700 KiB` `q100_anon`, `q100 = 0.615 ms`) and `mmap=512 MiB` (`0.63 ms` open, `320 KiB` `q100_anon`, `q100 = 0.785 ms`, **2.5x-3.2x faster 100-query latency**).
+  - **100k Evicted Reopen (`POSIX_FADV_DONTNEED`, verified `mincore_res = 0`)**: `alien_mmap_on` **`81.83 ms`** (`open_anon = 924 KiB`, `q100 = 0.294 ms`) vs `alien_mmap_off` `109.76 ms` (`open_anon = 22,108 KiB`) vs SQLite3 `mmap=0` (`q100 = 39.63 ms`, **134.8x faster 100 queries**) and `mmap=512 MiB` (`q100 = 4.04 ms`, **13.7x faster 100 queries**).
+  - **10k Warm / Evicted Reopen**: `alien_mmap_on` **`3.39 ms` warm / `14.29 ms` evicted**, constant **`928 KiB` / `924 KiB` dirty anon RAM** (`open_hwm = 6,384 KiB`).
 
 **Honest scope notes and remaining tradeoffs**:
 - On matched keystroke search (W2 Match-Set and Static-Rank), AlienDB Mobile beats SQLite3 FTS5 by **9.8x to 10,946x** using flat unboxed CSR `CompactSeg` postings, advancing binary-search intersections, precomputed `pref12` top-200 lists, and UB-pruned MaxScore BM25.
-- On W3 direct R1 point PK reads and single-row durable commits, AlienDB Mobile beats SQLite3 WAL on both Linux x86-64 (**1.55x** read throughput, **1.16x** commit throughput) and Apple M4 Pro APFS (**5.31x** read throughput, **1.09x** commit throughput); SQLite3 still leads on 50-row range scans, 1k batch commits, and cold reopen of row tables while immutable `RowSegView` buffers remain heap-resident rather than OS `mmap`-backed.
-- Peak `VmHWM` on 100k full-text docs dropped 8.1x from `1,994 MiB` down to `245.8 MiB` via `CompactSeg` CSR + `RowSegView` `ADRS v2` (vs `8.8 MiB` for SQLite's disk page cache); reducing 100k search peak RAM below `50 MiB` awaits OS `mmap`-backed external byte views (Runtime Request R2).
+- On W3 direct R1 point PK reads and single-row durable commits, AlienDB Mobile beats SQLite3 WAL on both Linux x86-64 (**1.55x** read throughput, **1.16x** commit throughput) and Apple M4 Pro APFS (**5.31x** read throughput, **1.09x** commit throughput).
+- With R2 `ext-bytes` POSIX `mmap` segment backing, isolated-process 100k-row dirty anonymous RAM drops **23.8x** to **`928 KiB`** (constant O(1) from 10k to 100k rows) and 100k warm reopen drops **9.1x** to **`8.79 ms`** while keeping 100% full-file CRC32C and P5 global PK monotonicity verification on open (SQLite3's lazy page-by-page open without whole-file checksum remains faster at `0.63-1.95 ms`).
 
 Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 
@@ -260,6 +264,7 @@ Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 ./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json
 ./build/alien-run --lib-dir lib bench/db_mobile/run_bench.aln
 ./build/alien-run --lib-dir lib bench/db_mobile/run_w3w4_bench.aln
+./build/alien-run --lib-dir lib bench/db_mobile/run_r2_bench.aln
 ./build/alien-run --lib-dir lib bench/db_mobile/bench_w7_vector.aln --out-json bench/db_mobile/results_w7_vector.json
 ./build/alien-run --lib-dir lib bench/db_mobile/bench_seal.aln > bench/db_mobile/results_seal.json
 ./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln
@@ -271,11 +276,11 @@ Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 
 All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tests, platform qualification checks, CT-taint audits, sanitizers, and Lean 4 formal proofs are wired into standard `make` targets:
 
-- **Native & Wasm32 Test Suites (`make test-db-mobile`)**: 34 native suites + 24 `wasm32` suites, including:
-  - `c_store_conformance_test.c` (`705` S1-S10 checks), `posix_fault_test.c` (`121` fault-injection checks: `ENOSPC`, short writes, `EIO` `fsync` quarantine, corrupt manifest fallback, `fork()`/`SIGKILL` across create/commit/rotate/destroy), `platform_qual_checks.c` (Storage Design Section 12 directory `flock`, boot ID, directory `fsync`/`F_FULLFSYNC`, Android mountinfo class allowlist, Apple backup-exclusion/protection hooks, and `touch.bridge.db.v1` checks), and `c_core_integration_test.c` (live `profile_core_native`, `profile_search_native`, `profile_full_native`, R1 direct-handle shell, full storage-command pump, raw-exec safety guards, concurrent pthread callback quiescence fence, and fail-closed `unsupported-profile` rejection).
-  - `web_sdk_runner_test.aln`: 28 live Wasm32 + OPFS SDK test suites covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence, and end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync.
+- **Native & Wasm32 Test Suites (`make test-db-mobile`)**: 35 native suites + 25 `wasm32` suites, including:
+  - `c_store_conformance_test.c` (`705` S1-S10 checks), `posix_fault_test.c` (`121` fault-injection checks: `ENOSPC`, short writes, `EIO` `fsync` quarantine, corrupt manifest fallback, `fork()`/`SIGKILL` across create/commit/rotate/destroy), `platform_qual_checks.c` (Storage Design Section 12 directory `flock`, boot ID, directory `fsync`/`F_FULLFSYNC`, Android mountinfo class allowlist, Apple backup-exclusion/protection hooks, and `touch.bridge.db.v1` checks), and `c_core_integration_test.c` (live `profile_core_native`, `profile_search_native`, `profile_full_native`, R1 direct-handle shell, R2 POSIX `mmap` + VA-cap fallback + `AdmOpenOpts`, full storage-command pump, raw-exec safety guards, concurrent pthread callback quiescence fence, and fail-closed `unsupported-profile` rejection).
+  - `web_sdk_runner_test.aln`: 31 live Wasm32 + OPFS SDK test suites covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence, end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync, `open({ searchDefs })` pre-replay `OP-OPEN-DEFS`, multi-chunk `writeFileChunk`, and `AbortSignal`-only checkpoint cancellation.
   - `abi_shell_test.aln`: live Wasm32 (`local/core/search/full`), native serve-loop (`local/core`), native R1 C-ABI trap-poison/detach-busy/cross-thread isolation, Wasm32 EH + reset trap-poisoning, and ACR fail-closed checks.
-  - `row_seg_view_test.aln`, `vector_persist_test.aln`, `fuzz_r1_test.aln`, `seal_test.aln`, `seal_native_test.aln`, and `seal_sdk_e2e_test.aln`: adversarial bounds/corruption, persistent `ADMH v1` HNSW reopen parity, R1 fuzz/downgrade, ADME v1 KAT/negative-security, and end-to-end Native <-> Wasm32 sealed SDK interop suites.
+  - `row_seg_view_test.aln`, `r2_mmap_test.aln`, `vector_persist_test.aln`, `fuzz_r1_test.aln`, `seal_test.aln`, `seal_native_test.aln`, and `seal_sdk_e2e_test.aln`: adversarial bounds/corruption, R2 `ext-bytes` POSIX `mmap` + paired `ADMF`/`ADMD` + bounded streaming checkpoints, persistent `ADMH v1` HNSW reopen parity, R1 fuzz/downgrade, ADME v1 KAT/negative-security, and end-to-end Native <-> Wasm32 sealed SDK interop suites.
 - **Live Target Platform Qualification ([`results_platforms.json`](../bench/db_mobile/results_platforms.json))**:
   - **Apple Silicon (macOS 27.0 arm64, Apple M4 Pro Virtual, Xcode 27.1, Swift 6.4, APFS)**: `6/6` APFS platform checks PASS (`apple-dirlock-check`, `boot-id-check` via `kern.bootsessionuuid`, `F_FULLFSYNC` create/unlink, `apple-hooks-check`, `touch-bridge-db-smoke`), `705/705` S1-S10 conformance, `207/207` C core integration, 3-slice `AlienDBMobileCore.xcframework` (`ios-arm64`, `ios-arm64-sim`, `macos-arm64`), `swift build` (`5.55 s`), Swift 6.4 consumer smoke, and live W3 APFS benchmarks.
   - **iOS 26.0 Simulator (`arm64`, `xcrun simctl spawn`)**: `6/6` platform checks PASS (directory `flock`, `boot-id`, APFS `F_FULLFSYNC`, backup exclusion, data protection, `touch.bridge.db.v1`).
