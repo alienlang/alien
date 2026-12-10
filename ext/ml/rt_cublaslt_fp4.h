@@ -9723,7 +9723,9 @@ static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *err
         ((uint64_t)sq->dev_ptr & 7ULL) || ((uint64_t)ssf->dev_ptr & 15ULL) ||
         rt_fp4_slot_overlap(sq, sx) || rt_fp4_slot_overlap(ssf, sx) || rt_fp4_slot_overlap(sq, ssf) ||
         (sr && (rt_fp4_slot_overlap(sq, sr) || rt_fp4_slot_overlap(ssf, sr))) ||
-        (sxs && (rt_fp4_slot_overlap(sq, sxs) || rt_fp4_slot_overlap(ssf, sxs))) ||
+        (sxs && (rt_fp4_slot_overlap(sq, sxs) || rt_fp4_slot_overlap(ssf, sxs) ||
+                 (sxs->dev_ptr != sx->dev_ptr && rt_fp4_slot_overlap(sxs, sx)) ||
+                 (sr && sxs->dev_ptr != sr->dev_ptr && rt_fp4_slot_overlap(sxs, sr)))) ||
         (sw && (rt_fp4_slot_overlap(sq, sw) || rt_fp4_slot_overlap(ssf, sw) ||
                 (sxs && rt_fp4_slot_overlap(sxs, sw))))) {
         strcpy(errcode, "ERR_INVALID_ARG");
