@@ -1,0 +1,254 @@
+;;; examples/alien_os/boot_stage1/stage1_kvm_leaves.aln
+;;; Freestanding Typed Alien-S Stage 1 & SPINE-9 (k)/(m)/(n) hardware leaves for bare-metal /dev/kvm boot.
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
+;;; bench/alien_os/kvm/kvm_os_{inline,kernels}.aln, and examples/alien_os/smp_net_x64/net_emit.aln.
+;;; All leaves are pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool)
+;;; and pass build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64.
+;;;
+;;; C ABI summary (every (slice u8 [mut]) flattens to 2 ABI words: ptr, len):
+;;;   s1_crc32c(buf, buf_len, blen)                         [3 words]
+;;;   s1_aosc_valid(buf, buf_len)                           [2 words, len >= 128]
+;;;   s1_aosc_select(ma, ma_len, mb, mb_len)                [4 words, returns 1=A, 2=B, 0=none]
+;;;   s1_ba_slot_bootable(st, tr, ok)                       [3 words, Root 5 exact match]
+;;;   s1_ba_slot_choice(args, args_len)                     [2 words, 11 x i64 = 88 B, Root 6 exact match]
+;;;   s1_ba_release_admit(args, args_len)                   [2 words, 18 x i64 = 144 B, Root 3 exact match]
+;;;   s1_handoff_b13_check(buf, buf_len)                    [2 words, SPINE-9 (k) B.13 BootHandoff >= 256 B]
+;;;   s1_scrub_allowlist_ok(tbl, tbl_len)                   [2 words, SPINE-9 (m) 4-region allowlist >= 80 B]
+
+(def xa-bpk-s1-mod-src ()
+  '(;; Castagnoli CRC32C (polynomial 0x82F63B78) matching lib/os_boot_codec.aln.
+    (def s1_crc32c ((buf (slice u8)) (blen i64)) -> i64
+      (if (or (< blen 0) (> blen (len buf))) (return -1))
+      (let ((crc i64 4294967295)
+            (i i64 0))
+        (while (< i blen)
+          (set! crc (bit-xor crc (at buf i)))
+          (let ((k i64 0))
+            (while (< k 8)
+              (set! crc (bit-xor (shr crc 1) (bit-and 2197175160 (- 0 (bit-and crc 1)))))
+              (set! k (+ k 1))))
+          (set! i (+ i 1)))
+        (return (bit-xor crc 4294967295))))
+
+    ;; Validates one AOSC slot entry (idx 0 = Slot A at off 25/26, idx 1 = Slot B at off 27/28).
+    (def s1_aosc_slot_ok ((buf (slice u8)) (idx i64)) -> i64
+      (if (or (< (len buf) 128) (u> idx 1)) (return 0))
+      (let* ((st i64 (at buf (if (= idx 0) 25 27)))
+             (tr i64 (at buf (if (= idx 0) 26 28)))
+             (ro i64 (if (= idx 0) 32 64))
+             (svn i64 (load-u32 buf (if (= idx 0) 96 100)))
+             (rseq i64 (load-u64 buf (if (= idx 0) 104 112)))
+             (rel_or i64 (bit-or (bit-or (load-u64 buf ro) (load-u64 buf (+ ro 8)))
+                                 (bit-or (load-u64 buf (+ ro 16)) (load-u64 buf (+ ro 24))))))
+        (if (or (> st 3) (> tr 7) (u> rseq 4503599627370495)) (return 0))
+        (if (= st 0) (if (or (!= tr 0) (!= rel_or 0) (!= svn 0) (!= rseq 0)) (return 0)))
+        (if (and (= st 1) (or (< tr 1) (> tr 7) (= rel_or 0) (= svn 0) (= rseq 0))) (return 0))
+        (if (and (= st 2) (or (!= tr 1) (= rel_or 0) (= svn 0) (= rseq 0))) (return 0))
+        (if (and (= st 3) (!= tr 0)) (return 0))
+        (return 1)))
+
+    ;; Validates a 128-byte AOSC record (magic "AOSC", ver=1, flags<=15, seq bounds, CRC32C).
+    ;; Returns 0 if valid, -1 if invalid.
+    (def s1_aosc_valid ((buf (slice u8))) -> i64
+      (if (< (len buf) 128) (return -1))
+      (if (!= (call-leaf s1_crc32c buf 124) (load-u32 buf 124)) (return -1))
+      (if (or (!= (load-u32 buf 0) 1129533249) (!= (load-u16 buf 4) 1) (> (load-u16 buf 6) 15)) (return -1))
+      (if (or (!= (at buf 29) 0) (!= (at buf 30) 0) (!= (at buf 31) 0) (!= (load-u32 buf 120) 0)) (return -1))
+      (let* ((bcb i64 (load-u64 buf 8))
+             (boot i64 (load-u64 buf 16))
+             (act i64 (at buf 24)))
+        (if (or (u< bcb 1) (u> bcb 4503599627370495) (u< boot 1) (u> boot 4503599627370495) (> act 1))
+          (return -1))
+        (if (or (= (call-leaf s1_aosc_slot_ok buf 0) 0) (= (call-leaf s1_aosc_slot_ok buf 1) 0)) (return -1))
+        (return 0)))
+
+    ;; Dual-mirror AOSC selection: returns 1 if Mirror A wins, 2 if Mirror B wins, 0 if both invalid.
+    (def s1_aosc_select ((ma (slice u8)) (mb (slice u8))) -> i64
+      (let* ((va i64 (call-leaf s1_aosc_valid ma))
+             (vb i64 (call-leaf s1_aosc_valid mb)))
+        (if (and (!= va 0) (!= vb 0)) (return 0))
+        (if (and (= va 0) (!= vb 0)) (return 1))
+        (if (and (!= va 0) (= vb 0)) (return 2))
+        (let* ((sa i64 (load-u64 ma 8))
+               (sb i64 (load-u64 mb 8)))
+          (if (u>= sa sb) (return 1))
+          (return 2))))
+
+    ;; Formal Root 5 (exact match with lib/os_boot_access.aln os-ba-slot-bootable). Returns 1 or 0.
+    (def s1_ba_slot_bootable ((st i64) (tr i64) (ok i64)) -> i64
+      (if (and (>= st 0) (<= st 3) (>= tr 0) (<= tr 7) (>= ok 0) (<= ok 1)
+               (= ok 1) (or (= st 1) (= st 2)) (>= tr 1))
+        (return 1))
+      (return 0))
+
+    ;; Root 6 helper: recovery slot selection by rec_pref (0->A else B; returns 2=REC-A, 3=REC-B, 4=HALT).
+    (def s1_ba_rec_choice ((rec_pref i64) (rok_a i64) (rok_b i64)) -> i64
+      (if (= rec_pref 0)
+        (if (= rok_a 1) (return 2)
+          (if (= rok_b 1) (return 3) (return 4)))
+        (if (= rok_b 1) (return 3)
+          (if (= rok_a 1) (return 2) (return 4)))))
+
+    ;; Formal Root 6 (exact match with lib/os_boot_access.aln os-ba-slot-choice).
+    ;; args[0..88) holds 11 packed i64 fields: force_rec, active, st_a, tr_a, ok_a, st_b, tr_b, ok_b, rec_pref, rok_a, rok_b.
+    (def s1_ba_slot_choice ((args (slice u8))) -> i64
+      (if (< (len args) 88) (return -1))
+      (let* ((fr i64 (load-u64 args 0))
+             (act i64 (load-u64 args 8))
+             (sa i64 (load-u64 args 16))
+             (ta i64 (load-u64 args 24))
+             (oa i64 (load-u64 args 32))
+             (sb i64 (load-u64 args 40))
+             (tb i64 (load-u64 args 48))
+             (ob i64 (load-u64 args 56))
+             (rp i64 (load-u64 args 64))
+             (ra i64 (load-u64 args 72))
+             (rb i64 (load-u64 args 80)))
+        (if (or (< fr 0) (> fr 1) (< act 0) (> act 1)
+                (< sa 0) (> sa 3) (< ta 0) (> ta 7) (< oa 0) (> oa 1)
+                (< sb 0) (> sb 3) (< tb 0) (> tb 7) (< ob 0) (> ob 1)
+                (< rp 0) (> rp 1) (< ra 0) (> ra 1) (< rb 0) (> rb 1))
+          (return -1))
+        (if (= fr 1) (return (call-leaf s1_ba_rec_choice rp ra rb)))
+        (let* ((ba i64 (call-leaf s1_ba_slot_bootable sa ta oa))
+               (bb i64 (call-leaf s1_ba_slot_bootable sb tb ob)))
+          (if (= act 0)
+            (if (= ba 1) (return 0)
+              (if (= bb 1) (return 1)
+                (return (call-leaf s1_ba_rec_choice rp ra rb))))
+            (if (= bb 1) (return 1)
+              (if (= ba 1) (return 0)
+                (return (call-leaf s1_ba_rec_choice rp ra rb))))))))
+
+    ;; Formal Root 3 (exact match with lib/os_boot_access.aln os-ba-release-admit-core).
+    ;; args[0..144) holds 18 packed i64 parameters. Returns 1 admitted, 0 denied.
+    (def s1_ba_release_admit ((args (slice u8))) -> i64
+      (if (< (len args) 144) (return 0))
+      (let* ((n_valid i64 (load-u64 args 0))
+             (thr i64 (load-u64 args 8))
+             (rotating i64 (load-u64 args 16))
+             (n_cur i64 (load-u64 args 24))
+             (thr_cur i64 (load-u64 args 32))
+             (rel_kind i64 (load-u64 args 40))
+             (want_kind i64 (load-u64 args 48))
+             (rel_epoch i64 (load-u64 args 56))
+             (eff_epoch i64 (load-u64 args 64))
+             (rel_svn i64 (load-u64 args 72))
+             (floor_v i64 (load-u64 args 80))
+             (max_svn i64 (load-u64 args 88))
+             (rel_class i64 (load-u64 args 96))
+             (dev_class i64 (load-u64 args 104))
+             (rel_tier i64 (load-u64 args 112))
+             (dev_tier i64 (load-u64 args 120))
+             (rel_min_s1 i64 (load-u64 args 128))
+             (s1_ver i64 (load-u64 args 136)))
+        (if (or (< n_valid 0) (> n_valid 16) (< thr 1) (> thr 8) (> thr n_valid)) (return 0))
+        (if (or (< rotating 0) (> rotating 1) (< n_cur 0) (> n_cur 16) (< thr_cur 0) (> thr_cur 8)) (return 0))
+        (if (= rotating 1)
+          (if (or (< thr_cur 1) (> thr_cur n_cur)) (return 0))
+          (if (or (!= n_cur 0) (!= thr_cur 0)) (return 0)))
+        (if (or (< rel_kind 1) (> rel_kind 2) (!= rel_kind want_kind)) (return 0))
+        (if (or (< rel_epoch 1) (> rel_epoch 4294967295) (!= rel_epoch eff_epoch)) (return 0))
+        (if (or (< rel_svn 1) (> rel_svn 4294967295) (< floor_v 0) (> floor_v 4294967295)
+                (< max_svn 1) (> max_svn 4294967295) (< rel_svn floor_v) (> rel_svn max_svn))
+          (return 0))
+        (if (or (< rel_class 1) (> rel_class 4294967295) (!= rel_class dev_class)) (return 0))
+        (if (or (< rel_tier 0) (> rel_tier 6) (!= rel_tier dev_tier)) (return 0))
+        (if (or (< rel_min_s1 0) (> rel_min_s1 4294967295) (< s1_ver 0) (> s1_ver 4294967295) (> rel_min_s1 s1_ver))
+          (return 0))
+        (return 1)))
+
+    ;; SPINE-9 (k): B.13 BootHandoff binary carrier validation (>= 256 bytes).
+    ;; Layout (little-endian):
+    ;;   0..8   : magic "AOSHND1\0" (0x0031444E48534F41 = 13867376870379329)
+    ;;   8..12  : version == 1
+    ;;   12..16 : struct_size == 256
+    ;;   16..20 : choice (0..3)
+    ;;   20..24 : mode (1=VENDOR, 2=SELF-HOSTED)
+    ;;   24..32 : boot_count (>= 1)
+    ;;   32..40 : kernel_entry (page-aligned, non-zero)
+    ;;   40..48 : secret_page_phys (page-aligned, non-zero)
+    ;;   48..56 : peak_working_mem (1..458752, <= 448 KiB)
+    ;;   56..64 : flags (bit 0 = pcr12_closed, bit 1 = crb_retired)
+    ;;  252..256: CRC32C of bytes 0..252.
+    ;; Returns 1 if valid, 0 if invalid.
+    (def s1_handoff_b13_check ((buf (slice u8))) -> i64
+      (if (< (len buf) 256) (return 0))
+      (if (!= (load-u64 buf 0) 13867376870379329) (return 0))
+      (if (or (!= (load-u32 buf 8) 1) (!= (load-u32 buf 12) 256)) (return 0))
+      (let* ((choice i64 (load-u32 buf 16))
+             (mode i64 (load-u32 buf 20))
+             (bcnt i64 (load-u64 buf 24))
+             (kentry i64 (load-u64 buf 32))
+             (spage i64 (load-u64 buf 40))
+             (peak i64 (load-u64 buf 48))
+             (flags i64 (load-u64 buf 56)))
+        (if (or (> choice 3) (< mode 1) (> mode 2) (u< bcnt 1)) (return 0))
+        (if (or (= kentry 0) (!= (bit-and kentry 4095) 0)) (return 0))
+        (if (or (= spage 0) (!= (bit-and spage 4095) 0)) (return 0))
+        (if (or (u< peak 1) (u> peak 458752)) (return 0))
+        (if (!= (bit-and flags 3) 3) (return 0))
+        (if (!= (call-leaf s1_crc32c buf 252) (load-u32 buf 252)) (return 0))
+        (return 1)))
+
+    ;; SPINE-9 (m): Allowlist disjointness & Stage-1 scrub safety check.
+    ;; tbl[0..80) holds 5 (base, len) pairs of u64:
+    ;;   0: scrub_region [base, len) (Stage 1 RAM to wipe)
+    ;;   1..4: allowlist entries [kernel, init, handoff, secret_page]
+    ;; Verifies every entry is page-aligned, non-empty, no overflow, and scrub_region does not overlap any allowlist entry.
+    ;; Returns 1 if safe to scrub & enter, 0 otherwise.
+    (def s1_scrub_allowlist_ok ((tbl (slice u8))) -> i64
+      (if (< (len tbl) 80) (return 0))
+      (let* ((sb i64 (load-u64 tbl 0))
+             (sl i64 (load-u64 tbl 8))
+             (se i64 (+ sb sl)))
+        (if (or (= sl 0) (!= (bit-and sb 4095) 0) (!= (bit-and sl 4095) 0) (u< se sb)) (return 0))
+        (let ((i i64 1))
+          (while (< i 5)
+            (let* ((ab i64 (load-u64 tbl (* i 16)))
+                   (al i64 (load-u64 tbl (+ (* i 16) 8)))
+                   (ae i64 (+ ab al)))
+              (if (or (= al 0) (!= (bit-and ab 4095) 0) (!= (bit-and al 4095) 0) (u< ae ab)) (return 0))
+              (if (and (u< sb ae) (u< ab se)) (return 0)))
+            (set! i (+ i 1))))
+        (return 1)))))
+
+(def xa-bpk-s1-names (routines acc)
+  (if (null routines) (reverse acc)
+    (xa-bpk-s1-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+(def xa-bpk-s1-asm-symbols (names sym labels base size acc)
+  (if (null names) acc
+    (let* ((name (car names))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base) (>= addr (+ base size)))
+        (error (cat "Missing or misplaced bpk-s1 leaf: " name))
+        (xa-bpk-s1-asm-symbols (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
+
+;; Lowers, AIR-verifies, optimizes, and emits x86-64 machine code + assembler wrapper + MIR dump.
+(def xa-bpk-s1-emit (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-bpk-s1-mod-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "bpk-s1 leaves need a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-bpk-s1-asm-symbols (xa-bpk-s1-names routines nil) "bpk_s1_leaves" tbl base size
+        (cat ".section .alien.bpk_s1,\"ax\",@progbits\nbpk_s1_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Emits AArch64 Typed Alien-S MIR dump for cross-architecture alien-ir-verify --strict-unpriv.
+(def xa-bpk-s1-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-s-mir-to (xa-bpk-s1-mod-src) out))

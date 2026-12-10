@@ -1420,7 +1420,7 @@ BPK_MODULARITY_BASE_ARGS := --base-ref "$$BPK_MODULARITY_BASE_REF_RAW"
 else
 BPK_MODULARITY_BASE_ARGS :=
 endif
-verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
+verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
@@ -1431,10 +1431,14 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_init_test.aln; \
+	td=$$(mktemp -d); trap 'rm -rf -- "$$td"' EXIT; \
+	build/alien --acr -O2 --lib-dir lib --file tests/run_os_keystore_tpm_sim_test.aln --out-elf "$$td/tpm_sim_test"; \
+	"$$td/tpm_sim_test"; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
 
-# Run AlienOS Boot, Packages & Keystore native x86-64 -O2 & Wasm32 benchmarks and regenerate bpk_results.json + SVGs.
-bench-alienboot: build/alien-compiler build/alien build/alien-run
+# Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
+bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
 
