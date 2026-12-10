@@ -443,6 +443,13 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     u64 prf = spin_lock_irqsave(&permit_lock);
     rebind_files_blk_cap_locked(blk_s);
     spin_unlock_irqrestore(&permit_lock, prf);
+    /* A replacement driver is never rebound to a live Files generation (the driver death fenced its store
+     * authority), so the stale endpoint stays dead; this IPC race test then binds the parked Files explicitly. */
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, 0, 0, 0) == 0) test_fail("neg7d_stale_rebind", -1);
+    prf = spin_lock_irqsave(&permit_lock);
+    (void)cap_mint(caps_of(files_s), CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_BLK_DRV | ((u64)OBJ_DOM(blk_s) << 32)),
+                   AOS_R_SEND);
+    spin_unlock_irqrestore(&permit_lock, prf);
 
     u64 tok_blk = 0;
     if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, 0, 0, &tok_blk) != 0) test_fail("neg7d_blk_send", -1);
@@ -471,9 +478,10 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     if (rev_rc != AOS_EREVOKED) test_fail("neg7d_rev_rc", rev_rc);
     if (g32(doms[blk_s].ring32, 4) != g32(doms[blk_s].ring32, 0)) test_fail("neg7d_rev_dst_got", 1);
     if (test_count_free_pool() != pool_before_rev + 1) test_fail("neg7d_rev_frames", 1);
-    /* Rebind CAP_EP_BLK_DRV and blk_s CAP_SELF after revocation test. */
+    /* Rebind the parked Files CAP_EP_BLK_DRV explicitly and blk_s CAP_SELF after revocation test. */
     prf = spin_lock_irqsave(&permit_lock);
-    rebind_files_blk_cap_locked(blk_s);
+    (void)cap_mint(caps_of(files_s), CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_BLK_DRV | ((u64)OBJ_DOM(blk_s) << 32)),
+                   AOS_R_SEND);
     (void)cap_mint(caps_of(blk_s), CAPS_DOM, objs, OBJS_LEN,
                    (i64)((u64)CAP_SELF | ((u64)OBJ_DOM(blk_s) << 32)), AOS_R_RECV);
     spin_unlock_irqrestore(&permit_lock, prf);
@@ -666,6 +674,11 @@ static _Noreturn void w1_test_neg8_blk(void) {
     unsigned files_s = w1_spawn_parked(DOM_FILES, (int)init_s);
     if (sys_mem_cap(files_s, SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) test_fail("neg8_ro_alloc", -1);
     u64 ro_tok = 0;
+    /* The kernel admits a Files block write only inside a publication or recovery reservation. */
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_WRITE_4K, 100u), U_HEAP, 0, &ro_tok) !=
+        AOS_EPERM)
+        test_fail("neg8_ro_unreserved", -1);
+    if (sys_cap32_op(files_s, CAP32_OP_SPACE_MUT_BEGIN, CAP32_SPACES_ALL, 0) != 0) test_fail("neg8_ro_begin", -1);
     if (w1_call_send(files_s, CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_WRITE_4K, 100u), U_HEAP, 0, &ro_tok) != 0)
         test_fail("neg8_ro_send", -1);
     u64 t0 = rdtsc(), lim = 2000ull * tsc_khz;
@@ -725,9 +738,9 @@ static _Noreturn void w1_test_neg8_blk(void) {
     while (capstone_reaper_step()) {
     }
     /* Post-close ops with old_gen must fail AOS_ESTALE! */
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_ESTALE) test_fail("neg8_post_rd", 1);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa) != AOS_ESTALE) test_fail("neg8_post_wr", 1);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_FLUSH, 0, 0) != AOS_ESTALE) test_fail("neg8_post_fl", 1);
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa, 0) != AOS_ESTALE) test_fail("neg8_post_rd", 1);
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa, 0) != AOS_ESTALE) test_fail("neg8_post_wr", 1);
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_FLUSH, 0, 0, 0) != AOS_ESTALE) test_fail("neg8_post_fl", 1);
     if (capstone_blk_init(old_gen) != AOS_ESTALE) test_fail("neg8_post_init", 1);
     if (capstone_blk_irq_gate(0, (unsigned)blk_s, old_gen, 0) != AOS_ESTALE) test_fail("neg8_post_irqreg", 1);
     if (capstone_blk_irq_gate(0, (unsigned)blk_s, old_gen, 1) != AOS_ESTALE) test_fail("neg8_post_irqack", 1);
@@ -742,9 +755,9 @@ static _Noreturn void w1_test_neg8_blk(void) {
     if (blk_s < 0) test_fail("neg8_respawn_ready", -1);
     u64 new_gen = doms[blk_s].dom_gen;
     if (new_gen <= old_gen) test_fail("neg8_gen_mono", (i64)new_gen);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_ESTALE)
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa, 0) != AOS_ESTALE)
         test_fail("neg8_live_old_rd", 1);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa) != AOS_ESTALE)
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa, 0) != AOS_ESTALE)
         test_fail("neg8_live_old_wr", 1);
 
     /* 4. Failed-quiescence blk_drv fault -> Cut 2 STILL closes blk_up=0, latches DMA_QUARANTINED=1, pins frames! */
@@ -758,7 +771,7 @@ static _Noreturn void w1_test_neg8_blk(void) {
     if (!doms[blk_s].quarantined || !capstone_dma_quarantined()) test_fail("neg8_fq_quar", 1);
     if (test_count_free_dma() != dma_live) test_fail("neg8_fq_pinned", 1);
     if (capstone_blk_init(new_gen + 1) != AOS_EPERM) test_fail("neg8_fq_reinit", 1);
-    if (capstone_blk_io((unsigned)blk_s, new_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_EPERM) test_fail("neg8_fq_rd", 1);
+    if (capstone_blk_io((unsigned)blk_s, new_gen, BLK_OP_READ, 8208, (u64)dma_pa, 0) != AOS_EPERM) test_fail("neg8_fq_rd", 1);
 
     test_stop_smp_timer();
     print("CAPSTONE_NEG8_BLK_OK extent=1 r3_ro=1 retire=1 live_old_gen=1 frames=1 fq_quarantine=1\n");
@@ -777,7 +790,7 @@ static _Noreturn void w1_test_neg8_stale(void) {
     memset(pa_ptr((u64)dma_pa), 0xa5, PG);
 
     /* Submit Region-3 read (sector 8208): VMM blk_thread pauses until reset_gen changes! */
-    if (capstone_blk_io(blk_s, gen, BLK_OP_READ, 8208, (u64)dma_pa) != 0) test_fail("neg8_stale_rd", -1);
+    if (capstone_blk_io(blk_s, gen, BLK_OP_READ, 8208, (u64)dma_pa, 0) != 0) test_fail("neg8_stale_rd", -1);
     test_spin_ms(30);
     if (capstone_blk_reset_sync(500) != 0) test_fail("neg8_stale_reset", -1);
     test_spin_ms(50);
@@ -804,7 +817,7 @@ static _Noreturn void w1_test_neg8_stall(void) {
     if (dma_pa < 0) test_fail("neg8_stall_pa", dma_pa);
 
     /* Submit Region-3 read (sector 8208): VMM blk_thread stalls 700 ms (> 500 ms reset drain deadline)! */
-    if (capstone_blk_io(blk_s, gen, BLK_OP_READ, 8208, (u64)dma_pa) != 0) test_fail("neg8_stall_rd", -1);
+    if (capstone_blk_io(blk_s, gen, BLK_OP_READ, 8208, (u64)dma_pa, 0) != 0) test_fail("neg8_stall_rd", -1);
     test_spin_ms(30);
 
     /* Trigger Cut 1 + Cut 2: capstone_blk_reset_sync(500) hits VMM 500 ms timeout -> DEVICE_NEEDS_RESET + config IRQ ->

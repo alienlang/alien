@@ -634,7 +634,7 @@ static _Noreturn void w3_test_neg7_net(void) {
     if (err != CAP_ERR_LIMIT || outc != OUTCOME_CLEAN_NONE || (rd_u16(g_cap32_tbl, hk_slot * 32ull + 26ull) & 3u) != 3u)
         test_fail("neg7d_mconn_err", (i64)err);
 
-    /* 9. Pre-burn resource & §4.3 precedence tests using SAME unspent h_keep:
+    /* 9. Pre-burn resource & Section 4.3 precedence tests using SAME unspent h_keep:
      * (a) TX-slot exhaustion -> CAP_ERR_LIMIT + OUTCOME_CLEAN_NONE, zero burn;
      * (b) wire_op_id saturation -> repeated CAP_ERR_LIMIT, zero burn, zero wrap;
      * (c) simultaneous stale SpaceEpoch[2] + full TX pool -> CAP_ERR_STALE (beats CAP_ERR_LIMIT!), zero burn;
@@ -675,7 +675,7 @@ static _Noreturn void w3_test_neg7_net(void) {
      *      magic/version/opcode/err_code) MUST fail closed
      *      with ZERO Cap32 burn on h_keep! */
     for (int fmode = 0; fmode < 6; ++fmode) {
-        u64 fva = U_HEAP + 106ull * PG;
+        u64 fva = U_HEAP + 120ull * PG; /* above the Files working heap (U_HEAP + 16 .. 111 pages) */
         (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, fva, 1);
         if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, fva, 1) != 1) test_fail("neg7d_forged_alloc", fmode);
         u64 f_otok = 0;

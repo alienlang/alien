@@ -55,6 +55,19 @@ static inline i64 cap_sys_send(u64 cap, u64 msg, u64 page_va, u64 rtok, u64 *out
     return ret;
 }
 
+/* SYS_IPC_SEND_MOVE carrying a Files reply policy descriptor in R8 (interpreted by the kernel for Files replies only). */
+static inline i64 cap_sys_send_desc(u64 cap, u64 msg, u64 page_va, u64 rtok, u64 desc) {
+    register u64 r10 __asm__("r10") = rtok;
+    register u64 r8 __asm__("r8") = desc;
+    u64 rdx = page_va;
+    i64 ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret), "+d"(rdx), "+r"(r8)
+                     : "a"((i64)SYS_IPC_SEND_MOVE), "D"(cap), "S"(msg), "r"(r10)
+                     : "rcx", "r11", "r9", "memory");
+    return ret;
+}
+
 static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_src_gen, u64 *out_rtok) {
     register u64 r8 __asm__("r8") = 0;
     register u64 r9 __asm__("r9") = 0;
