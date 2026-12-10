@@ -335,8 +335,9 @@ function xacDebugInfoErr(opts) {
   } else if ((al_truthy(xacNonX64TargetP(opts)) &&
     (!al_truthy(xacA64TargetP(opts))) &&
     (!al_truthy(xacAppleTargetP(opts))) &&
-    (!al_truthy(xacWindowsTargetP(opts))))) {
-    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)");
+    (!al_truthy(xacWindowsTargetP(opts))) &&
+    (!al_truthy(xacWasmTargetP(opts))))) {
+    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
   } else if ((al_truthy(xacAppleTargetP(opts)) &&
     ((!((opts.get("link-exe") ?? null) === null)) ||
       (!((opts.get("link-shared") ?? null) === null)) ||

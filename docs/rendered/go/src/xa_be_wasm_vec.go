@@ -375,7 +375,7 @@ func xaBeWasmSdotFixtureBytes(src any) any {
 
 // Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 // local
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 func xaBeWasmFpxFixtureBytes(src any) any {
 	parsed := xaAirParseStr(src)
 	raw := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
@@ -891,25 +891,33 @@ func xaBeWasmEmitPackedBlob(ents any, acc any) any {
 	}
 }
 
-// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
+// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 // local
-func xaBeWasmBuildD7(mod any, lbigs any, lquos any, lsyms any) any {
-	d0 := func() any {
+func xaBeWasmBuildD7(mod any, lbigs any, lquos any, lsyms any, qbss any, qdata any) any {
+	d0a := func() any {
 		__th_1 := xaAsm(nil, label("xa_user_globals_start"), label("xa_const_globals_start"))
 		__th_2 := xaAsmLbl("xa_wasm_big_slots_start", __th_1)
 		__th_3 := xaBeWasmEmitZeroSlots(lbigs, "xbig_", mod, __th_2)
 		__th_4 := xaBeWasmEmitZeroSlots(lquos, "xq_", mod, __th_3)
 		__th_5 := xaAsmLbl("xa_wasm_sym_slots_start", __th_4)
-		__th_6 := xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
-		__th_7 := xaAsmLbl("xa_const_globals_end", __th_6)
-		__th_8 := xaAsmLbl("xa_mut_globals_start", __th_7)
-		__th_9 := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_8)
-		__th_10 := xaAsmLbl("xa_mut_globals_end", __th_9)
-		return xaAsmLbl("xa_user_globals_end", __th_10)
+		return xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
+	}()
+	d0b := func() any { if (qbss == nil) { return d0a }; return xaAppendFast(qbss, d0a) }()
+	d0 := func() any {
+		__th_1 := d0b
+		__th_2 := xaAsmLbl("xa_const_globals_end", __th_1)
+		__th_3 := xaAsmLbl("xa_mut_globals_start", __th_2)
+		__th_4 := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_3)
+		__th_5 := xaAsmLbl("xa_mut_globals_end", __th_4)
+		return xaAsmLbl("xa_user_globals_end", __th_5)
 	}()
 	d1 := func() any { if (lsyms == nil) { return d0 }; return alCons([]any{50}, xaBeWasmEmitPackedBlob(lsyms, xaAsm(d0, label("xa_wasm_sym_blob")))) }()
 	d2 := func() any { if (lbigs == nil) { return d1 }; return alCons([]any{50}, xaBeWasmEmitPackedBlob(lbigs, xaAsm(d1, label("xa_wasm_big_blob")))) }()
-	return d2
+	if (qdata == nil) {
+		return d2
+	} else {
+		return xaAppendFast(qdata, d2)
+	}
 }
 
 // Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
@@ -943,7 +951,14 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	sr := xaBeWasmScanRecs(preRecs, nimp, oobFidx, map[any]any{}, map[any]any{}, map[any]any{})
 	rtBlks := xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), nil, nil, nil, nil, nil)
 	owndata := xaBeWasmOwnData()
-	d7 := xaBeWasmBuildD7(mod, alGet(mc3, "live-bigs"), alGet(mc3, "live-quos"), alGet(mc3, "live-syms"))
+	d7 := xaBeWasmBuildD7(
+		mod,
+		alGet(mc3, "live-bigs"),
+		alGet(mc3, "live-quos"),
+		alGet(mc3, "live-syms"),
+		alGet(mc3, "qs-bss"),
+		alGet(mc3, "qs-data"),
+	)
 	rawBlks := xaBeWasmSplitDataBlocks(
 		xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))),
 		nil,
@@ -1788,9 +1803,18 @@ func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 			return xaBeWasmMput("has-init", nil, __th_4)
 		}())
 	} else {
-		needQ := pairp(lquos)
-		fx := func() any { if alTruthy(needQ) { return xaBeWasmGenFx(0, 256) }; return nil }()
-		a0 := func() any { if alTruthy(needQ) { return xaBeWasmPro(fx, mc, nil) }; return nil }()
+		qsr := xaBeWasmQsBuild(lquos, mc)
+		equos := nth(0, qsr)
+		qbss := nth(1, qsr)
+		qdata := nth(2, qsr)
+		qnc := nth(3, qsr)
+		qnr := nth(4, qsr)
+		mc1 := nth(5, qsr)
+		needQ := pairp(equos)
+		nslots := func() any { if alTruthy(needQ) { return xaBeWasmQNeedSlots(equos) }; return 0 }()
+		_chk := func() any { if alTruthy(needQ) { return xaBeWasmQCheckCap(nslots, mc1) }; return true }()
+		fx := func() any { if alTruthy(needQ) { return xaBeWasmGenFx(0, nslots) }; return nil }()
+		a0 := func() any { if alTruthy(needQ) { return xaBeWasmPro(fx, mc1, nil) }; return nil }()
 		a1 := func() any {
 			if (nsyms == 0) {
 				return a0
@@ -1799,7 +1823,7 @@ func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 				__th_2 := xaBeWasmAddr64("xa_wasm_sym_slots_start", 0, __th_1)
 				__th_3 := xaObjWasmI64Const(nsyms, __th_2)
 				__th_4 := xaBeWasmAddr64("xa_wasm_sym_blob", 0, __th_3)
-				return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc), __th_4)
+				return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4)
 			}
 		}()
 		a2 := func() any {
@@ -1810,10 +1834,24 @@ func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 				__th_2 := xaBeWasmAddr64("xa_wasm_big_slots_start", 0, __th_1)
 				__th_3 := xaObjWasmI64Const(nbigs, __th_2)
 				__th_4 := xaBeWasmAddr64("xa_wasm_big_blob", 0, __th_3)
-				return xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc), __th_4)
+				return xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc1), __th_4)
 			}
 		}()
-		r3 := func() any { if alTruthy(needQ) { return xaBeWasmInitQuotes(lquos, fx, mc, a2) }; return alCons(a2, mc) }()
+		a2q := func() any {
+			if (qnc == 0) {
+				return a2
+			} else {
+				__th_1 := a2
+				__th_2 := xaBeWasmAddr32("xa_qs_cells", 0, __th_1)
+				__th_3 := xaBeWasmAddr32("xqp_all", 0, __th_2)
+				__th_4 := xaObjWasmI32Const(qnc, __th_3)
+				__th_5 := xaBeWasmAddr32("xa_qs_src", 0, __th_4)
+				__th_6 := xaBeWasmAddr32("xa_qs_roots", 0, __th_5)
+				__th_7 := xaObjWasmI32Const(qnr, __th_6)
+				return xaObjWasmCall(xaBeWasmFidx("rt_wasm_qs_unpack", mc1), __th_7)
+			}
+		}()
+		r3 := func() any { if alTruthy(needQ) { return xaBeWasmInitQuotes(equos, fx, mc1, a2q) }; return alCons(a2q, mc1) }()
 		mc3 := alTail(r3)
 		a4 := func() any {
 			if alTruthy(hasTop) {
@@ -1840,7 +1878,9 @@ func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 			__th_2 := xaBeWasmMput("live-syms", lsyms, __th_1)
 			__th_3 := xaBeWasmMput("live-bigs", lbigs, __th_2)
 			__th_4 := xaBeWasmMput("live-quos", lquos, __th_3)
-			return xaBeWasmMput("has-init", true, __th_4)
+			__th_5 := xaBeWasmMput("qs-bss", qbss, __th_4)
+			__th_6 := xaBeWasmMput("qs-data", qdata, __th_5)
+			return xaBeWasmMput("has-init", true, __th_6)
 		}())
 	}
 }
@@ -3081,16 +3121,18 @@ func xaBeWasmPeepRw(xs any, np any, gc any, sc any, tc any, acc any) any {
 		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
 		idx := alHead(r1)
 		rest := alTail(r1)
+		sk := xaObjWasmPpSkipDbg(rest, acc)
+		rest2 := alHead(sk)
 		if ((idx >= np) &&
 			alEqual(alGet(sc, idx), 1) &&
 			alEqual(alGet(gc, idx), 1) &&
 			(alGet(tc, idx) == nil) &&
-			pairp(rest) &&
-			(!pairp(alHead(rest))) &&
-			(alHead(rest) == 32)) {
-			r2 := xaObjWasmPpUleb(alTail(rest), 0, 1)
+			pairp(rest2) &&
+			(!pairp(alHead(rest2))) &&
+			(alHead(rest2) == 32)) {
+			r2 := xaObjWasmPpUleb(alTail(rest2), 0, 1)
 			if (alHead(r2) == idx) {
-				return xaBeWasmPeepRw(alTail(r2), np, gc, sc, tc, acc)
+				return xaBeWasmPeepRw(alTail(r2), np, gc, sc, tc, alTail(sk))
 			} else {
 				cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
 				return xaBeWasmPeepRw(alHead(cp), np, gc, sc, tc, alTail(cp))
@@ -3145,6 +3187,13 @@ func xaBeWasmDietStubSpecs() any {
 		[]any{"__wasm_memset", []any{"i64", "i32", "i64"}, nil, []any{126, 127, 126}, nil},
 		[]any{"__wasm_chk32", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
 		[]any{"__wasm_chk32_off", []any{"i64", "i64"}, []any{"i32"}, []any{126, 126}, []any{127}},
+		[]any{
+			"rt_wasm_qs_unpack",
+			[]any{"i32", "i32", "i32", "i32", "i32", "i32"},
+			nil,
+			[]any{127, 127, 127, 127, 127, 127},
+			nil,
+		},
 	}
 }
 
@@ -3190,6 +3239,7 @@ func xaBeWasmProNatBody(ng any, mc any) any {
 func xaBeWasmDietStubBody(nm any, mc any) any {
 	return xaBeWasmStrCase(
 		nm,
+		"rt_wasm_qs_unpack"(xaBeWasmQsUnpackBody()),
 		"__wasm_pro_nat"(xaBeWasmProNatBody(nil, mc)),
 		"__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
 		"__wasm_ld32"([]any{nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk4", mc), mem(52, 2, 0))}),

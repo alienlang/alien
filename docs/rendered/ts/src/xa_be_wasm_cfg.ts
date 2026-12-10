@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 79 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 118 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -1111,7 +1118,13 @@ export function xaBeWasmMayGrowP(ins: unknown, ng: unknown): unknown {
   }
 }
 
-/** Extract `(list base-var const-off width is-load)` for a fixed-offset `l.load*`/`l.store*`, or `nil`. */
+/** Key string for an indexed `l.loadx`/`l.storex` access `(base, idx, scale)` in `mchk` maps (NUL-separated). */
+// local
+function xaBeWasmMchkXkey(bnm: unknown, inm: unknown, sc: unknown): unknown {
+  return (al_str(bnm) + (bytesByte(0n) + (al_str(inm) + (bytesByte(0n) + al_str(sc)))));
+}
+
+/** Extract `(list key const-off width is-load)` for a fixed-offset or indexed `l.load*`/`l.store*`, or `nil`. */
 // local
 function xaBeWasmMchkAccess(ins: unknown, valtbl: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
@@ -1130,7 +1143,7 @@ function xaBeWasmMchkAccess(ins: unknown, valtbl: unknown): unknown {
       al_eq(xaAirVOpTag(off), sym("imm-i")) &&
       (xaAirVOpArg1(off) >= -2147483648n) &&
       (xaAirVOpArg1(off) <= 2147483647n))) {
-      return [xaAirVOpArg1(bop), xaAirVOpArg1(off), xaBeWasmMemWidth(mty), true];
+      return [al_str(xaAirVOpArg1(bop)), xaAirVOpArg1(off), xaBeWasmMemWidth(mty), true];
     } else {
       return null;
     }
@@ -1146,7 +1159,58 @@ function xaBeWasmMchkAccess(ins: unknown, valtbl: unknown): unknown {
       al_eq(xaAirVOpTag(off), sym("imm-i")) &&
       (xaAirVOpArg1(off) >= -2147483648n) &&
       (xaAirVOpArg1(off) <= 2147483647n))) {
-      return [xaAirVOpArg1(bop), xaAirVOpArg1(off), xaBeWasmMemWidth(mty), null];
+      return [al_str(xaAirVOpArg1(bop)), xaAirVOpArg1(off), xaBeWasmMemWidth(mty), null];
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.loadx")) {
+    const args = xaAirInstArgs(ins);
+    const ty = xaBeWasmImmType(args);
+    const rest = ((ty === null) ? args : tail(args));
+    const bop = nth(0n, rest);
+    const iop = nth(1n, rest);
+    const sop = nth(2n, rest);
+    const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
+    const d = head(xaAirInstDsts(ins));
+    const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
+    if ((al_eq(xaAirVOpTag(bop), sym("var")) &&
+      al_eq(xaAirVOpTag(iop), sym("var")) &&
+      al_eq(xaAirVOpTag(sop), sym("imm-i")) &&
+      al_eq(xaAirVOpTag(off), sym("imm-i")) &&
+      (xaAirVOpArg1(off) >= -2147483648n) &&
+      (xaAirVOpArg1(off) <= 2147483647n))) {
+      return [
+        xaBeWasmMchkXkey(xaAirVOpArg1(bop), xaAirVOpArg1(iop), xaAirVOpArg1(sop)),
+        xaAirVOpArg1(off),
+        xaBeWasmMemWidth(mty),
+        null
+      ];
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.storex")) {
+    const args = xaAirInstArgs(ins);
+    const ty = xaBeWasmImmType(args);
+    const rest = ((ty === null) ? args : tail(args));
+    const n = xaListLen(rest);
+    const bop = nth(0n, rest);
+    const iop = nth(1n, rest);
+    const sop = nth(2n, rest);
+    const off = ((n >= 5n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
+    const vop = nth(al_wrap((n - 1n)), rest);
+    const mty = ((ty === null) ? xaBeWasmTyname(xaAirVOpType(vop, valtbl)) : ty);
+    if ((al_eq(xaAirVOpTag(bop), sym("var")) &&
+      al_eq(xaAirVOpTag(iop), sym("var")) &&
+      al_eq(xaAirVOpTag(sop), sym("imm-i")) &&
+      al_eq(xaAirVOpTag(off), sym("imm-i")) &&
+      (xaAirVOpArg1(off) >= -2147483648n) &&
+      (xaAirVOpArg1(off) <= 2147483647n))) {
+      return [
+        xaBeWasmMchkXkey(xaAirVOpArg1(bop), xaAirVOpArg1(iop), xaAirVOpArg1(sop)),
+        xaAirVOpArg1(off),
+        xaBeWasmMemWidth(mty),
+        null
+      ];
     } else {
       return null;
     }
@@ -1524,12 +1588,35 @@ export function xaBeWasmAddrxInline(base: unknown, idx: unknown, scale: unknown,
   }
 }
 
-/** Push an already-proven-safe i32 address `(wrap(base) + k) mod 2^32` (zero bounds check, exact for all 64-bit bases). */
+/** Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops). */
 // local
 function xaBeWasmUncheckedAddr(base: unknown, k: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   const r0 = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
   const a1 = xaObjWasmOp(167n, head(r0));
-  return cons(((k === 0n) ? a1 : xaObjWasmOp(106n, xaObjWasmI32Const(k, a1))), tail(r0));
+  return cons((((k >= 0n) && (k <= 4096n)) ? a1 : xaObjWasmOp(106n, xaObjWasmI32Const(k, a1))), tail(r0));
+}
+
+/** Memarg offset paired with `xa-be-wasm-unchecked-addr` / `xa-be-wasm-unchecked-addrx`. */
+// local
+function xaBeWasmUncheckedMoff(k: unknown): unknown {
+  if (((k >= 0n) && (k <= 4096n))) {
+    return k;
+  } else {
+    return 0n;
+  }
+}
+
+/** Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096). */
+// local
+function xaBeWasmUncheckedAddrx(base: unknown, idx: unknown, scale: unknown, k: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const r0 = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
+  const a0 = xaObjWasmOp(167n, head(r0));
+  const r1 = xaBeWasmOp(idx, 126n, null, fx_2, tail(r0), a0);
+  const a1 = xaObjWasmOp(167n, head(r1));
+  const sk = (al_eq(xaAirVOpTag(scale), sym("imm-i")) ? xaAirVOpArg1(scale) : 0n);
+  const a2 = ((sk === 1n) ? a1 : ((sk === 2n) ? xaObjWasmOp(116n, xaObjWasmI32Const(1n, a1)) : ((sk === 4n) ? xaObjWasmOp(116n, xaObjWasmI32Const(2n, a1)) : ((sk === 8n) ? xaObjWasmOp(116n, xaObjWasmI32Const(3n, a1)) : xaObjWasmOp(108n, xaObjWasmI32Const(sk, a1))))));
+  const a3 = xaObjWasmOp(106n, a2);
+  return cons((((k >= 0n) && (k <= 4096n)) ? a3 : xaObjWasmOp(106n, xaObjWasmI32Const(k, a3))), tail(r1));
 }
 
 /** Check coalesced span `[base + k-min, base + k-min + span)` once and return biased i32 `wrap(base + k-min - 4096)`. */
@@ -1563,8 +1650,17 @@ export function xaBeWasmEmitLoadOpt(ins: unknown, bi: unknown, ii: unknown, fx_2
   const skip = (fx_2.get("mchk-skip") ?? null);
   const spans = (fx_2.get("mchk-span") ?? null);
   if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
-    const r = xaBeWasmUncheckedAddr(nth(0n, rest), xaAirVOpArg1(off), fx_2, mc, acc);
-    return cons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTy(mty, head(r))), tail(r));
+    const k = xaAirVOpArg1(off);
+    const r = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        xaAirVDstName(d),
+        xaBeWasmMemVt(mty),
+        fx_2,
+        xaBeWasmLoadTyO(mty, xaBeWasmUncheckedMoff(k), head(r))
+      ),
+      tail(r)
+    );
   } else if (((!(spans === null)) && (!((spans.get(key) ?? null) === null)))) {
     const sp = (spans.get(key) ?? null);
     const r = xaBeWasmSpanAddr(nth(0n, rest), head(sp), tail(sp), fx_2, mc, acc);
@@ -1600,9 +1696,10 @@ export function xaBeWasmEmitStoreOpt(ins: unknown, bi: unknown, ii: unknown, fx_
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
   if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
-    const r0 = xaBeWasmUncheckedAddr(nth(0n, rest), xaAirVOpArg1(off), fx_2, mc, acc);
+    const k = xaAirVOpArg1(off);
+    const r0 = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
-    return cons(xaBeWasmStoreTy(mty, head(r1)), tail(r1));
+    return cons(xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), head(r1)), tail(r1));
   } else if (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))) {
     const r0 = xaBeWasmAddrInline(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
@@ -1612,17 +1709,29 @@ export function xaBeWasmEmitStoreOpt(ins: unknown, bi: unknown, ii: unknown, fx_
   }
 }
 
-/** Optimized `l.loadx` lowering: inlines biased indexed bounds checks inside hot non-compact loops. */
-export function xaBeWasmEmitLoadxOpt(ins: unknown, bi: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
-  if ((!(al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))))) {
-    return xaBeWasmEmitLoadxDiet(ins, fx_2, mc, acc);
-  } else {
-    const args = xaAirInstArgs(ins);
-    const ty = xaBeWasmImmType(args);
-    const rest = ((ty === null) ? args : tail(args));
-    const d = head(xaAirInstDsts(ins));
-    const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
-    const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
+/** Optimized `l.loadx` lowering: skips dominated redundant indexed checks and inlines checks in hot loops. */
+export function xaBeWasmEmitLoadxOpt(ins: unknown, bi: unknown, ii: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const ty = xaBeWasmImmType(args);
+  const rest = ((ty === null) ? args : tail(args));
+  const d = head(xaAirInstDsts(ins));
+  const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
+  const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
+  const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
+  const skip = (fx_2.get("mchk-skip") ?? null);
+  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+    const k = xaAirVOpArg1(off);
+    const r = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        xaAirVDstName(d),
+        xaBeWasmMemVt(mty),
+        fx_2,
+        xaBeWasmLoadTyO(mty, xaBeWasmUncheckedMoff(k), head(r))
+      ),
+      tail(r)
+    );
+  } else if (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))) {
     const r = xaBeWasmAddrxInline(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc);
     return cons(
       xaBeWasmSet(
@@ -1633,24 +1742,33 @@ export function xaBeWasmEmitLoadxOpt(ins: unknown, bi: unknown, fx_2: unknown, m
       ),
       tail(r)
     );
+  } else {
+    return xaBeWasmEmitLoadxDiet(ins, fx_2, mc, acc);
   }
 }
 
-/** Optimized `l.storex` lowering: inlines biased indexed bounds checks inside hot non-compact loops. */
-export function xaBeWasmEmitStorexOpt(ins: unknown, bi: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
-  if ((!(al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))))) {
-    return xaBeWasmEmitStorexDiet(ins, fx_2, mc, acc);
-  } else {
-    const args = xaAirInstArgs(ins);
-    const ty = xaBeWasmImmType(args);
-    const rest = ((ty === null) ? args : tail(args));
-    const n = xaListLen(rest);
-    const vop = nth(al_wrap((n - 1n)), rest);
-    const off = ((n >= 5n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
-    const mty = ((ty === null) ? xaBeWasmOpty(vop, fx_2) : ty);
+/** Optimized `l.storex` lowering: skips dominated redundant indexed checks and inlines checks in hot loops. */
+export function xaBeWasmEmitStorexOpt(ins: unknown, bi: unknown, ii: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const ty = xaBeWasmImmType(args);
+  const rest = ((ty === null) ? args : tail(args));
+  const n = xaListLen(rest);
+  const vop = nth(al_wrap((n - 1n)), rest);
+  const off = ((n >= 5n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
+  const mty = ((ty === null) ? xaBeWasmOpty(vop, fx_2) : ty);
+  const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
+  const skip = (fx_2.get("mchk-skip") ?? null);
+  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+    const k = xaAirVOpArg1(off);
+    const r0 = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTyO(mty, xaBeWasmUncheckedMoff(k), head(r1)), tail(r1));
+  } else if (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))) {
     const r0 = xaBeWasmAddrxInline(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
     return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
+  } else {
+    return xaBeWasmEmitStorexDiet(ins, fx_2, mc, acc);
   }
 }
 
@@ -1730,6 +1848,937 @@ export function xaBeWasmEmitCallInline(ins: unknown, bi: unknown, fx_2: unknown,
     return cons(xaBeWasmSet(xaAirVDstName(head(ds)), 126n, fx_2, aRes), tail(r0));
   } else {
     return null;
+  }
+}
+
+/** Push `(cons (fx+ d 1) elem)` onto `stk` for each element of a quoted list spine `xs`. */
+// local
+function xaBeWasmQNeedList(xs: unknown, d: unknown, stk: unknown): unknown {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaBeWasmQNeedList(tail(xs), d, cons(cons(al_wrap((d + 1n)), head(xs)), stk));
+  }
+}
+
+/** Push `(cons k elem)` for each element of a quoted vector `xs` from slot `k` upward. */
+// local
+function xaBeWasmQNeedVec(xs: unknown, k: unknown, stk: unknown): unknown {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaBeWasmQNeedVec(tail(xs), al_wrap((k + 1n)), cons(cons(k, head(xs)), stk));
+  }
+}
+
+/** Push `(visit (d+1) elem)` + `(vset d i)` tasks for an in-place O(1)-slot quoted vector (`rev-elems` is reversed). */
+export function xaBeWasmQVecFill(revElems: unknown, d: unknown, i: unknown, rest: unknown): unknown {
+  if ((revElems === null)) {
+    return rest;
+  } else {
+    return xaBeWasmQVecFill(tail(revElems), d, al_wrap((i - 1n)), cons([sym("visit"), al_wrap((d + 1n)), head(revElems)], cons([sym("vset"), d, i], rest)));
+  }
+}
+
+/** Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity. */
+export function xaBeWasmQCheckCap(nslots: unknown, mc: unknown): unknown {
+  const need = al_wrap((8n * al_wrap((nslots + 2n))));
+  const avail = al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) - 16384n));
+  if ((need > avail)) {
+    throw new Error(("unsupported on wasm32: quoted literal requires " + al_str(nslots) + " startup shadow slots (exceeds shadow stack capacity)"));
+  } else {
+    return true;
+  }
+}
+
+/** Tail-recursive worklist computing peak startup shadow-slot count needed by `xa-be-wasm-q-work`. */
+// local
+function xaBeWasmQNeedLoop(stk: unknown, mx: unknown): unknown {
+  if ((stk === null)) {
+    return mx;
+  } else {
+    const top = head(stk);
+    const d = head(top);
+    const qv = tail(top);
+    const rem = tail(stk);
+    const mx1 = ((al_wrap((d + 1n)) > mx) ? al_wrap((d + 1n)) : mx);
+    if ((pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit")))) {
+      const n = xaListLen(tail(qv));
+      if ((n >= 32n)) {
+        const mx2 = ((al_wrap((d + 2n)) > mx1) ? al_wrap((d + 2n)) : mx1);
+        return xaBeWasmQNeedLoop(xaBeWasmQNeedList(tail(qv), d, rem), mx2);
+      } else {
+        const need = al_wrap((al_wrap((d + n)) + 1n));
+        const mx2 = ((need > mx1) ? need : mx1);
+        return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(tail(qv), al_wrap((d + 1n)), rem), mx2);
+      }
+    } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_map_lit")))) {
+      return xaBeWasmQNeedLoop(cons(cons(al_wrap((d + 1n)), tail(qv)), rem), mx1);
+    } else if (pairp(qv)) {
+      const sp = xaQpairSplit(qv, null);
+      return xaBeWasmQNeedLoop(cons(cons(d, tail(sp)), xaBeWasmQNeedList(head(sp), d, rem)), mx1);
+    } else {
+      return xaBeWasmQNeedLoop(rem, mx1);
+    }
+  }
+}
+
+/** Compute exact startup shadow-slot count (minimum 16) needed across eager quotes `quos`. */
+export function xaBeWasmQNeedSlots(quos: unknown): unknown {
+  return xaBeWasmQNeedAll(quos, 16n);
+}
+
+/** Accumulate peak shadow-slot count across quote entries `quos` into `mx`. */
+// local
+function xaBeWasmQNeedAll(quos: unknown, mx: unknown): unknown {
+  if ((quos === null)) {
+    return mx;
+  } else {
+    return xaBeWasmQNeedAll(tail(quos), xaBeWasmQNeedLoop([cons(0n, tail(head(quos)))], mx));
+  }
+}
+
+/**
+ * Intern a Wasm32 static-quote source label into `st`, returning `(u32-word . st2)` with `(idx << 3) | tag`.
+ * `st` is `#(mod src-map src-rev nsrc wide-map wide-rev nwide f64-map f64-rev nf64 hc-fast hc-slow bytes-rev ncells)`.
+ */
+// local
+function xaBeWasmQsSrcWord(lbl: unknown, tag: unknown, st: unknown): unknown {
+  const hit = ((al_at(st, 1n)).get(lbl) ?? null);
+  if ((hit === null)) {
+    const idx = al_at(st, 3n);
+    if ((idx >= 536870912n)) {
+      throw new Error("xa-be-wasm-qs: source table exceeds 29-bit index limit");
+    } else {
+      const st1 = mapPut(mapPut(mapPut(st, 1n, mapPut(al_at(st, 1n), lbl, idx)), 2n, cons(lbl, al_at(st, 2n))), 3n, al_wrap((idx + 1n)));
+      return cons((al_wrap((idx << 3n)) | tag), st1);
+    }
+  } else {
+    return cons((al_wrap((hit << 3n)) | tag), st);
+  }
+}
+
+/** Intern a wide 61-bit fixnum into a deduplicated 8-byte data slot `xqw_<i>` for Wasm32 static quotes. */
+// local
+function xaBeWasmQsWideWord(x: unknown, st: unknown): unknown {
+  const hit = ((al_at(st, 4n)).get(x) ?? null);
+  if ((!(hit === null))) {
+    return xaBeWasmQsSrcWord(hit, 2n, st);
+  } else {
+    const wi = al_at(st, 6n);
+    const lbl = xaObjSym("xqw_", wi, al_at(st, 0n));
+    const st1 = mapPut(mapPut(mapPut(st, 4n, mapPut(al_at(st, 4n), x, lbl)), 5n, cons(cons(lbl, (x * 8n)), al_at(st, 5n))), 6n, al_wrap((wi + 1n)));
+    return xaBeWasmQsSrcWord(lbl, 2n, st1);
+  }
+}
+
+/** Intern a static boxed f64 `(4312, bits)` into `xbw_qsf64_<i>`, returning tag-5 source word `(word . st2)`. */
+// local
+function xaBeWasmQsF64Word(x: unknown, st: unknown): unknown {
+  const bits = xaBeA64F64ToBits(x);
+  const hit = ((al_at(st, 7n)).get(bits) ?? null);
+  if ((!(hit === null))) {
+    return xaBeWasmQsSrcWord(hit, 5n, st);
+  } else {
+    const fi = al_at(st, 9n);
+    const lbl = xaObjSym("xbw_qsf64_", fi, al_at(st, 0n));
+    const st1 = mapPut(mapPut(mapPut(st, 7n, mapPut(al_at(st, 7n), bits, lbl)), 8n, cons(cons(lbl, bits), al_at(st, 8n))), 9n, al_wrap((fi + 1n)));
+    return xaBeWasmQsSrcWord(lbl, 5n, st1);
+  }
+}
+
+/** Encode one non-pair atom into a 32-bit Wasm32 DAG field word (`0..2^32-1`), returning `(word . st2)`. */
+// local
+function xaBeWasmQsEncAtom(x: unknown, st: unknown): unknown {
+  if ((x === null)) {
+    return cons(7n, st);
+  } else if (f64p(x)) {
+    return xaBeWasmQsF64Word(x, st);
+  } else if (numberp(x)) {
+    if (((x >= -268435456n) && (x <= 268435455n))) {
+      const w0 = al_wrap((x * 8n));
+      return cons(((w0 < 0n) ? (w0 + 4294967296n) : w0), st);
+    } else if (al_truthy(xaBeA64FixnumFits(x))) {
+      return xaBeWasmQsWideWord(x, st);
+    } else {
+      const pr = xaCmodInternBig(numberToString(x), al_at(st, 0n));
+      return xaBeWasmQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
+    }
+  } else if (stringp(x)) {
+    if ((al_len(x) === 0n)) {
+      return xaBeWasmQsSrcWord("rt_val_empty_str", 2n, st);
+    } else {
+      const pr = xaCmodInternStr(x, al_at(st, 0n));
+      return xaBeWasmQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, mapPut(st, 0n, tail(pr)));
+    }
+  } else {
+    const low = stringDowncase(al_str(x));
+    if (al_equal(low, "t")) {
+      return xaBeWasmQsSrcWord("rt_val_t", 2n, st);
+    } else {
+      const pr = xaCmodInternSym(low, al_at(st, 0n));
+      return xaBeWasmQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
+    }
+  }
+}
+
+/** Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`. */
+// local
+function xaBeWasmQsPushCell(carW: unknown, cdrW: unknown, acc: unknown): unknown {
+  if ((cdrW < 268435456n)) {
+    return cons(bytesU64((carW | al_wrap((cdrW << 32n)))), acc);
+  } else {
+    return cons(bytesU32(cdrW), cons(bytesU32(carW), acc));
+  }
+}
+
+/** Hash-cons one pair `(car-w, cdr-w)` into the Wasm32 global DAG in `st`, returning `(cell-field-word . st2)`. */
+// local
+function xaBeWasmQsInternPair(carW: unknown, cdrW: unknown, st: unknown): unknown {
+  const fastP = (al_bool((carW < 1073741824n)) && al_bool((cdrW < 1073741824n)));
+  const k = (al_truthy(fastP) ? (al_wrap((carW << 30n)) | cdrW) : ((carW * 4294967296n) + cdrW));
+  const slot = (al_truthy(fastP) ? 10n : 11n);
+  const tbl = al_at(st, slot);
+  const hit = (tbl.get(k) ?? null);
+  if ((!(hit === null))) {
+    return cons((al_wrap((hit << 3n)) | 1n), st);
+  } else {
+    const idx = al_at(st, 13n);
+    if ((idx >= 536870912n)) {
+      throw new Error("xa-be-wasm-qs: static DAG exceeds 29-bit cell limit");
+    } else {
+      const b1 = xaBeWasmQsPushCell(carW, cdrW, al_at(st, 12n));
+      const st1 = mapPut(mapPut(mapPut(st, slot, mapPut(tbl, k, idx)), 12n, b1), 13n, al_wrap((idx + 1n)));
+      return cons((al_wrap((idx << 3n)) | 1n), st1);
+    }
+  }
+}
+
+/** Bottom-up iterative postorder hash-consing of one static quote into the Wasm32 DAG; returns `(root-idx . st2)`. */
+// local
+function xaBeWasmQsHcLoop(stk: unknown, wStk: unknown, st: unknown): unknown {
+  if ((stk === null)) {
+    return cons((head(wStk) >> 3n), st);
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    if ((head(top) === 0n)) {
+      const x = tail(top);
+      if (pairp(x)) {
+        return xaBeWasmQsHcLoop(cons(cons(0n, head(x)), cons(cons(0n, tail(x)), cons(cons(1n, null), rem))), wStk, st);
+      } else {
+        const r = xaBeWasmQsEncAtom(x, st);
+        return xaBeWasmQsHcLoop(rem, cons(head(r), wStk), tail(r));
+      }
+    } else {
+      const cdrW = head(wStk);
+      const carW = head(tail(wStk));
+      const r = xaBeWasmQsInternPair(carW, cdrW, st);
+      return xaBeWasmQsHcLoop(rem, cons(head(r), tail(tail(wStk))), tail(r));
+    }
+  }
+}
+
+/** Hash-cons every static quote of `sq` into one shared Wasm32 DAG; returns `(cons roots-fwd st)`. */
+// local
+function xaBeWasmQsImagesLoop(sq: unknown, rootsRev: unknown, st: unknown): unknown {
+  if ((sq === null)) {
+    return cons(reverse(rootsRev), st);
+  } else {
+    const ent = head(sq);
+    const r = xaBeWasmQsHcLoop([cons(0n, tail(ent))], null, st);
+    return xaBeWasmQsImagesLoop(tail(sq), cons(cons(head(ent), head(r)), rootsRev), tail(r));
+  }
+}
+
+/** Prepend wide-fixnum 8-byte slots onto reversed data accumulator `acc`. */
+// local
+function xaBeWasmQsWideItems(ws: unknown, acc: unknown): unknown {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    const w = head(ws);
+    return xaBeWasmQsWideItems(tail(ws), cons([48n, xaQsWordBytes(tail(w))], cons([0n, head(w)], acc)));
+  }
+}
+
+/** Prepend static boxed f64 `(4312, bits)` records onto reversed data accumulator `acc`. */
+// local
+function xaBeWasmQsF64Items(fs: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const f = head(fs);
+    return xaBeWasmQsF64Items(tail(fs), cons([46n, tail(f)], cons([46n, 4312n], cons([0n, head(f)], cons([50n], acc)))));
+  }
+}
+
+/** Prepend `(root-byte-off+1, &xq_<qid>)` quad pairs onto reversed data accumulator `acc`. */
+// local
+function xaBeWasmQsRootItems(roots: unknown, mod: unknown, acc: unknown): unknown {
+  if ((roots === null)) {
+    return acc;
+  } else {
+    const r = head(roots);
+    return xaBeWasmQsRootItems(tail(roots), mod, cons(
+      [47n, xaObjSym("xq_", head(r), mod)],
+      cons([46n, al_wrap((al_wrap((tail(r) * 24n)) + 1n))], acc)
+    ));
+  }
+}
+
+/**
+ * Build Wasm32 static-quote DAG plan for live quotes `lquos`.
+ * Returns `(list equos qs-bss-rev qs-data-rev ncells nroots mc2)` (`ncells = 0` when no quotes qualify).
+ */
+export function xaBeWasmQsBuild(lquos: unknown, mc: unknown): unknown {
+  const sq = xaQsStaticQuos(lquos, null);
+  if ((sq === null)) {
+    return [lquos, null, null, 0n, 0n, mc];
+  } else {
+    const sqm = xaBeWasmQsQidMap(sq, new Map());
+    const equos = xaQsEagerQuos(lquos, sqm, null);
+    const st0 = [
+      (mc.get("cmod") ?? null),
+      new Map(),
+      null,
+      0n,
+      new Map(),
+      null,
+      0n,
+      new Map(),
+      null,
+      0n,
+      new Map(),
+      new Map(),
+      null,
+      0n
+    ];
+    const res = xaBeWasmQsImagesLoop(sq, null, st0);
+    const roots = head(res);
+    const st = tail(res);
+    const mod = al_at(st, 0n);
+    const ncells = al_at(st, 13n);
+    const nroots = xaListLen(roots);
+    const bssBytes = (al_wrap((al_wrap((ncells * 24n)) + 15n)) & -16n);
+    const packed = bytesConcat(reverse(al_at(st, 12n)));
+    const qbss = [[49n, bssBytes], [0n, "xa_qs_cells"], [51n]];
+    const qdata = (() => {
+      const __th_1 = [[50n]];
+      const __th_2 = xaBeWasmQsWideItems(reverse(al_at(st, 5n)), __th_1);
+      const __th_3 = xaBeWasmQsF64Items(reverse(al_at(st, 8n)), __th_2);
+      const __th_4 = cons([50n], __th_3);
+      const __th_5 = cons([0n, "xa_qs_src"], __th_4);
+      const __th_6 = xaQsSrcItems(reverse(al_at(st, 2n)), __th_5);
+      const __th_7 = cons([0n, "xa_qs_roots"], __th_6);
+      const __th_8 = xaBeWasmQsRootItems(roots, mod, __th_7);
+      const __th_9 = cons([0n, "xqp_all"], __th_8);
+      return cons([48n, packed], __th_9);
+    })();
+    return [equos, qbss, qdata, ncells, nroots, mapPut(mc, "cmod", mod)];
+  }
+}
+
+/** Build QID lookup map for static quote entries `sq`. */
+// local
+function xaBeWasmQsQidMap(sq: unknown, m: unknown): unknown {
+  if ((sq === null)) {
+    return m;
+  } else {
+    return xaBeWasmQsQidMap(tail(sq), mapPut(m, head(head(sq)), true));
+  }
+}
+
+/**
+ * Emit one field decode of `rt_wasm_qs_unpack`: load u32 `[xqp+src-off]`, decode tag 1/2/4/5/0/7, store at `[dst+dst-off]`.
+ * Params: 0=cells_p, 1=xqp_p, 2=ncells, 3=src_p, 4=roots_p, 5=nroots. Locals: 6=dst, 7=w, 8=tag, 9=k.
+ */
+// local
+function xaBeWasmQsUnpackField(srcOff: unknown, dstOff: unknown, acc: unknown): unknown {
+  const __th_1 = acc;
+  const __th_2 = xaObjWasmLocalGet(6n, __th_1);
+  const __th_3 = xaObjWasmLocalGet(1n, __th_2);
+  const __th_4 = xaObjWasmMem(40n, 2n, srcOff, __th_3);
+  const __th_5 = xaObjWasmLocalTee(7n, __th_4);
+  const __th_6 = xaObjWasmI32Const(7n, __th_5);
+  const __th_7 = xaObjWasmOp(113n, __th_6);
+  const __th_8 = xaObjWasmLocalTee(8n, __th_7);
+  const __th_9 = xaObjWasmI32Const(1n, __th_8);
+  const __th_10 = xaObjWasmOp(70n, __th_9);
+  const __th_11 = xaObjWasmIf(126n, __th_10);
+  const __th_12 = xaObjWasmLocalGet(0n, __th_11);
+  const __th_13 = xaObjWasmLocalGet(7n, __th_12);
+  const __th_14 = xaObjWasmI32Const(3n, __th_13);
+  const __th_15 = xaObjWasmOp(118n, __th_14);
+  const __th_16 = xaObjWasmI32Const(24n, __th_15);
+  const __th_17 = xaObjWasmOp(108n, __th_16);
+  const __th_18 = xaObjWasmOp(106n, __th_17);
+  const __th_19 = xaObjWasmOp(173n, __th_18);
+  const __th_20 = xaObjWasmI64Const(1n, __th_19);
+  const __th_21 = xaObjWasmOp(132n, __th_20);
+  const __th_22 = xaObjWasmElse(__th_21);
+  const __th_23 = xaObjWasmLocalGet(8n, __th_22);
+  const __th_24 = xaObjWasmI32Const(2n, __th_23);
+  const __th_25 = xaObjWasmOp(70n, __th_24);
+  const __th_26 = xaObjWasmIf(126n, __th_25);
+  const __th_27 = xaObjWasmLocalGet(3n, __th_26);
+  const __th_28 = xaObjWasmLocalGet(7n, __th_27);
+  const __th_29 = xaObjWasmI32Const(-8n, __th_28);
+  const __th_30 = xaObjWasmOp(113n, __th_29);
+  const __th_31 = xaObjWasmOp(106n, __th_30);
+  const __th_32 = xaObjWasmMem(40n, 2n, 0n, __th_31);
+  const __th_33 = xaObjWasmMem(41n, 3n, 0n, __th_32);
+  const __th_34 = xaObjWasmElse(__th_33);
+  const __th_35 = xaObjWasmLocalGet(8n, __th_34);
+  const __th_36 = xaObjWasmI32Const(4n, __th_35);
+  const __th_37 = xaObjWasmOp(70n, __th_36);
+  const __th_38 = xaObjWasmIf(126n, __th_37);
+  const __th_39 = xaObjWasmLocalGet(3n, __th_38);
+  const __th_40 = xaObjWasmLocalGet(7n, __th_39);
+  const __th_41 = xaObjWasmI32Const(-8n, __th_40);
+  const __th_42 = xaObjWasmOp(113n, __th_41);
+  const __th_43 = xaObjWasmOp(106n, __th_42);
+  const __th_44 = xaObjWasmMem(40n, 2n, 0n, __th_43);
+  const __th_45 = xaObjWasmOp(173n, __th_44);
+  const __th_46 = xaObjWasmI64Const(2n, __th_45);
+  const __th_47 = xaObjWasmOp(132n, __th_46);
+  const __th_48 = xaObjWasmElse(__th_47);
+  const __th_49 = xaObjWasmLocalGet(8n, __th_48);
+  const __th_50 = xaObjWasmI32Const(5n, __th_49);
+  const __th_51 = xaObjWasmOp(70n, __th_50);
+  const __th_52 = xaObjWasmIf(126n, __th_51);
+  const __th_53 = xaObjWasmLocalGet(3n, __th_52);
+  const __th_54 = xaObjWasmLocalGet(7n, __th_53);
+  const __th_55 = xaObjWasmI32Const(-8n, __th_54);
+  const __th_56 = xaObjWasmOp(113n, __th_55);
+  const __th_57 = xaObjWasmOp(106n, __th_56);
+  const __th_58 = xaObjWasmMem(40n, 2n, 0n, __th_57);
+  const __th_59 = xaObjWasmOp(173n, __th_58);
+  const __th_60 = xaObjWasmI64Const(5n, __th_59);
+  const __th_61 = xaObjWasmOp(132n, __th_60);
+  const __th_62 = xaObjWasmElse(__th_61);
+  const __th_63 = xaObjWasmLocalGet(7n, __th_62);
+  const __th_64 = xaObjWasmOp(172n, __th_63);
+  const __th_65 = xaObjWasmEnd(__th_64);
+  const __th_66 = xaObjWasmEnd(__th_65);
+  const __th_67 = xaObjWasmEnd(__th_66);
+  const __th_68 = xaObjWasmEnd(__th_67);
+  return xaObjWasmMem(55n, 3n, dstOff, __th_68);
+}
+
+/** Wasm32 stub body of `rt_wasm_qs_unpack(cells_p, xqp_p, ncells, src_p, roots_p, nroots)` (zero GC/allocs). */
+export function xaBeWasmQsUnpackBody(): unknown {
+  const a0 = (() => {
+    const __th_1 = null;
+    const __th_2 = xaObjWasmLocalGet(0n, __th_1);
+    const __th_3 = xaObjWasmLocalSet(6n, __th_2);
+    const __th_4 = xaObjWasmLocalGet(2n, __th_3);
+    const __th_5 = xaObjWasmLocalSet(9n, __th_4);
+    const __th_6 = xaObjWasmBlock(64n, __th_5);
+    const __th_7 = xaObjWasmLoop(64n, __th_6);
+    const __th_8 = xaObjWasmLocalGet(9n, __th_7);
+    const __th_9 = xaObjWasmOp(69n, __th_8);
+    const __th_10 = xaObjWasmBrIf(1n, __th_9);
+    const __th_11 = xaObjWasmLocalGet(6n, __th_10);
+    const __th_12 = xaObjWasmI64Const(6152n, __th_11);
+    return xaObjWasmMem(55n, 3n, 0n, __th_12);
+  })();
+  const a1 = xaBeWasmQsUnpackField(4n, 16n, xaBeWasmQsUnpackField(0n, 8n, a0));
+  const a2 = (() => {
+    const __th_1 = a1;
+    const __th_2 = xaObjWasmLocalGet(1n, __th_1);
+    const __th_3 = xaObjWasmI32Const(8n, __th_2);
+    const __th_4 = xaObjWasmOp(106n, __th_3);
+    const __th_5 = xaObjWasmLocalSet(1n, __th_4);
+    const __th_6 = xaObjWasmLocalGet(6n, __th_5);
+    const __th_7 = xaObjWasmI32Const(24n, __th_6);
+    const __th_8 = xaObjWasmOp(106n, __th_7);
+    const __th_9 = xaObjWasmLocalSet(6n, __th_8);
+    const __th_10 = xaObjWasmLocalGet(9n, __th_9);
+    const __th_11 = xaObjWasmI32Const(1n, __th_10);
+    const __th_12 = xaObjWasmOp(107n, __th_11);
+    const __th_13 = xaObjWasmLocalSet(9n, __th_12);
+    const __th_14 = xaObjWasmBr(0n, __th_13);
+    const __th_15 = xaObjWasmEnd(__th_14);
+    const __th_16 = xaObjWasmEnd(__th_15);
+    const __th_17 = xaObjWasmLocalGet(5n, __th_16);
+    const __th_18 = xaObjWasmLocalSet(9n, __th_17);
+    const __th_19 = xaObjWasmBlock(64n, __th_18);
+    const __th_20 = xaObjWasmLoop(64n, __th_19);
+    const __th_21 = xaObjWasmLocalGet(9n, __th_20);
+    const __th_22 = xaObjWasmOp(69n, __th_21);
+    const __th_23 = xaObjWasmBrIf(1n, __th_22);
+    const __th_24 = xaObjWasmLocalGet(4n, __th_23);
+    const __th_25 = xaObjWasmMem(40n, 2n, 8n, __th_24);
+    const __th_26 = xaObjWasmLocalGet(0n, __th_25);
+    const __th_27 = xaObjWasmLocalGet(4n, __th_26);
+    const __th_28 = xaObjWasmMem(40n, 2n, 0n, __th_27);
+    const __th_29 = xaObjWasmOp(106n, __th_28);
+    const __th_30 = xaObjWasmOp(173n, __th_29);
+    const __th_31 = xaObjWasmMem(55n, 3n, 0n, __th_30);
+    const __th_32 = xaObjWasmLocalGet(4n, __th_31);
+    const __th_33 = xaObjWasmI32Const(16n, __th_32);
+    const __th_34 = xaObjWasmOp(106n, __th_33);
+    const __th_35 = xaObjWasmLocalSet(4n, __th_34);
+    const __th_36 = xaObjWasmLocalGet(9n, __th_35);
+    const __th_37 = xaObjWasmI32Const(1n, __th_36);
+    const __th_38 = xaObjWasmOp(107n, __th_37);
+    const __th_39 = xaObjWasmLocalSet(9n, __th_38);
+    const __th_40 = xaObjWasmBr(0n, __th_39);
+    const __th_41 = xaObjWasmEnd(__th_40);
+    return xaObjWasmEnd(__th_41);
+  })();
+  return [[127n, 127n, 127n, 127n], a2];
+}
+
+/** Intern string `s` into `.debug_str` state `(list tbl parts-rev pos)`, returning `(cons off st2)`. */
+// local
+function xaBeWasmDwStr(s: unknown, st: unknown): unknown {
+  const hit = ((nth(0n, st)).get(s) ?? null);
+  if ((!(hit === null))) {
+    return cons(hit, st);
+  } else {
+    const pos = nth(2n, st);
+    const cs = xaDwCstr(s);
+    const st1 = [mapPut(nth(0n, st), s, pos), cons(cs, nth(1n, st)), al_wrap((pos + al_len(cs)))];
+    return cons(pos, st1);
+  }
+}
+
+/** Map surviving pre-shake user function indices `[i, end)` through `remap` into a post-shake membership set. */
+// local
+function xaBeWasmDwUserSet(i: unknown, end: unknown, remap: unknown, m: unknown): unknown {
+  if ((i >= end)) {
+    return m;
+  } else {
+    const ni = (remap.get(i) ?? null);
+    return xaBeWasmDwUserSet(al_wrap((i + 1n)), end, remap, ((ni === null) ? m : mapPut(m, ni, true)));
+  }
+}
+
+/** Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`, returning `nil` if unresolved. */
+// local
+function xaBeWasmDwFl(nm: unknown, lmap: unknown): unknown {
+  const k = xaDwLineKey(nm);
+  const h = (lmap.get(nm) ?? null);
+  if ((h === null)) {
+    return (lmap.get(k) ?? null);
+  } else {
+    return h;
+  }
+}
+
+/** Build DWARF subprogram records `(list name file line low-pc size stmts)` strictly for resolved user functions. */
+// local
+function xaBeWasmDwSubs(spans: unknown, names: unknown, drows: unknown, userSet: unknown, lmap: unknown, idx: unknown, acc: unknown): unknown {
+  if ((spans === null)) {
+    return reverse(acc);
+  } else {
+    const sp = head(spans);
+    const low = head(sp);
+    const sz = tail(sp);
+    const nm = (pairp(names) ? head(names) : null);
+    const stmts = (pairp(drows) ? head(drows) : null);
+    const fl = (
+      ((!((userSet.get(idx) ?? null) === null)) && stringp(nm) && (sz > 0n))
+        ? xaBeWasmDwFl(nm, lmap)
+        : null
+    );
+    return xaBeWasmDwSubs(tail(spans), (pairp(names) ? tail(names) : null), (pairp(drows) ? tail(drows) : null), userSet, lmap, al_wrap((idx + 1n)), ((fl === null) ? acc : cons([nm, head(fl), tail(fl), low, sz, stmts], acc)));
+  }
+}
+
+/** Compute `(cons min-low max-end)` across subprogram records `subs`. */
+// local
+function xaBeWasmDwBounds(subs: unknown, lo: unknown, hi: unknown): unknown {
+  if ((subs === null)) {
+    return cons(lo, hi);
+  } else {
+    const s = head(subs);
+    const a = nth(3n, s);
+    const b = al_wrap((a + nth(4n, s)));
+    return xaBeWasmDwBounds(tail(subs), ((a < lo) ? a : lo), ((b > hi) ? b : hi));
+  }
+}
+
+/** Standard DWARF v4 `.debug_abbrev` for WebAssembly (`DW_TAG_compile_unit` + `DW_TAG_subprogram`, 32-bit PCs). */
+// local
+function xaBeWasmDwAbbrev(): unknown {
+  return xaDwJoin(
+    [
+      xaDwU8(1n),
+      xaDwU8(17n),
+      xaDwU8(1n),
+      xaDwU8(37n),
+      xaDwU8(14n),
+      xaDwU8(19n),
+      xaDwU8(5n),
+      xaDwU8(3n),
+      xaDwU8(14n),
+      xaDwU8(27n),
+      xaDwU8(14n),
+      xaDwU8(16n),
+      xaDwU8(23n),
+      xaDwU8(17n),
+      xaDwU8(1n),
+      xaDwU8(18n),
+      xaDwU8(6n),
+      xaDwU8(0n),
+      xaDwU8(0n),
+      xaDwU8(2n),
+      xaDwU8(46n),
+      xaDwU8(0n),
+      xaDwU8(3n),
+      xaDwU8(14n),
+      xaDwU8(58n),
+      xaDwU8(6n),
+      xaDwU8(59n),
+      xaDwU8(6n),
+      xaDwU8(17n),
+      xaDwU8(1n),
+      xaDwU8(18n),
+      xaDwU8(6n),
+      xaDwU8(0n),
+      xaDwU8(0n),
+      xaDwU8(0n)
+    ]
+  );
+}
+
+/** Encode all `DW_TAG_subprogram` DIEs into reversed byte-string chunks, updating `.debug_str` state `st`. */
+// local
+function xaBeWasmDwSubDies(subs: unknown, st: unknown, acc: unknown): unknown {
+  if ((subs === null)) {
+    return cons(reverse(acc), st);
+  } else {
+    const s = head(subs);
+    const sr = xaBeWasmDwStr(nth(0n, s), st);
+    const die = xaDwJoin(
+      [
+        xaDwU8(2n),
+        xaDwU32(head(sr)),
+        xaDwU32(nth(1n, s)),
+        xaDwU32(nth(2n, s)),
+        xaDwU32(nth(3n, s)),
+        xaDwU32(nth(4n, s))
+      ]
+    );
+    return xaBeWasmDwSubDies(tail(subs), tail(sr), cons(die, acc));
+  }
+}
+
+/** Emit statement-level line-program opcodes for one subprogram's exact `(rel-off . src)` list. */
+// local
+function xaBeWasmDwLineStmts(stmts: unknown, sz: unknown, curRel: unknown, curFile: unknown, curLine: unknown, acc: unknown): unknown {
+  if ((stmts === null)) {
+    return cons(curRel, acc);
+  } else {
+    const r = head(stmts);
+    const ro = head(r);
+    const src = tail(r);
+    const f = xaDwsSrcFile(src);
+    const l = xaDwsSrcLine(src);
+    if (((ro <= curRel) || (ro >= sz) || (f <= 0n) || (l <= 0n) || ((f === curFile) && (l === curLine)))) {
+      return xaBeWasmDwLineStmts(tail(stmts), sz, curRel, curFile, curLine, acc);
+    } else {
+      const a1 = ((f === curFile) ? acc : cons(xaDwUleb(f), cons(xaDwU8(4n), acc)));
+      const a2 = ((l === curLine) ? a1 : cons(xaDwSleb(al_wrap((l - curLine))), cons(xaDwU8(3n), a1)));
+      const a3 = cons(xaDwU8(1n), cons(xaDwUleb(al_wrap((ro - curRel))), cons(xaDwU8(2n), a2)));
+      return xaBeWasmDwLineStmts(tail(stmts), sz, ro, f, l, a3);
+    }
+  }
+}
+
+/** Emit `.debug_line` sequences for all subprograms `subs` (`addr_size = 4`, Code-section-relative PCs). */
+// local
+function xaBeWasmDwLineSeqs(subs: unknown, acc: unknown): unknown {
+  if ((subs === null)) {
+    return xaDwJoin(reverse(acc));
+  } else {
+    const s = head(subs);
+    const f = nth(1n, s);
+    const l = nth(2n, s);
+    const low = nth(3n, s);
+    const sz = nth(4n, s);
+    const stmts = nth(5n, s);
+    const a0 = cons(
+      xaDwU8(1n),
+      cons(
+        xaDwSleb(al_wrap((l - 1n))),
+        cons(
+          xaDwU8(3n),
+          cons(
+            xaDwUleb(f),
+            cons(xaDwU8(4n), cons(xaDwU32(low), cons(xaDwU8(2n), cons(xaDwU8(5n), cons(xaDwU8(0n), acc)))))
+          )
+        )
+      )
+    );
+    const sr = xaBeWasmDwLineStmts(stmts, sz, 0n, f, l, a0);
+    const a1 = cons(
+      xaDwU8(1n),
+      cons(
+        xaDwU8(1n),
+        cons(xaDwU8(0n), cons(xaDwUleb(al_wrap((sz - head(sr)))), cons(xaDwU8(2n), tail(sr))))
+      )
+    );
+    return xaBeWasmDwLineSeqs(tail(subs), a1);
+  }
+}
+
+/** Build DWARF v4 `.debug_line` payload for `subs` and source file list `usrcs`. */
+// local
+function xaBeWasmDwLine(subs: unknown, usrcs: unknown): unknown {
+  const files = ((usrcs === null) ? ["<alien>"] : usrcs);
+  const pro = xaDwJoin(
+    [
+      xaDwU8(1n),
+      xaDwU8(1n),
+      xaDwU8(1n),
+      xaDwU8(251n),
+      xaDwU8(14n),
+      xaDwU8(13n),
+      xaDwU8(0n),
+      xaDwU8(1n),
+      xaDwU8(1n),
+      xaDwU8(1n),
+      xaDwU8(1n),
+      xaDwU8(0n),
+      xaDwU8(0n),
+      xaDwU8(0n),
+      xaDwU8(1n),
+      xaDwU8(0n),
+      xaDwU8(0n),
+      xaDwU8(1n),
+      xaDwU8(0n),
+      xaDwLineFiles(files, null)
+    ]
+  );
+  const prog = xaBeWasmDwLineSeqs(subs, null);
+  const ulen = al_wrap((al_wrap((6n + al_len(pro))) + al_len(prog)));
+  return xaDwJoin([xaDwU32(ulen), xaDwU16(4n), xaDwU32(al_len(pro)), pro, prog]);
+}
+
+/**
+ * Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+ * when `-g` (`dbg`) is active; returns `nil` (zero bytes) when `dbg` is `nil`.
+ */
+/** @caps (!fs-ro !try) */
+export function xaBeWasmDwarfCustoms(funcs: unknown, allNames: unknown, dbgRows: unknown, nimp: unknown, uStart: unknown, uEnd: unknown, remap: unknown, dbg: unknown): unknown {
+  if ((dbg === null)) {
+    return null;
+  } else {
+    const disp = xaDwDisplay(dbg);
+    const cdir = al_at(disp, 0n);
+    const usrcs = al_at(disp, 1n);
+    const scan = xaDwScanSources(nth(1n, dbg));
+    const lmap = al_at(scan, 0n);
+    const spans = xaObjWasmCodeSpans(funcs);
+    const kept = xaBeWasmKeepNames(allNames, 0n, remap, null);
+    const fnames = xaBeWasmDropN(kept, nimp);
+    const uset = xaBeWasmDwUserSet(uStart, uEnd, remap, new Map());
+    const subs = xaBeWasmDwSubs(spans, fnames, dbgRows, uset, lmap, nimp, null);
+    const bnds = ((subs === null) ? cons(0n, 0n) : xaBeWasmDwBounds(subs, nth(3n, head(subs)), 0n));
+    const cuLo = head(bnds);
+    const cuSz = al_wrap((tail(bnds) - cuLo));
+    const st0 = [mapPut(new Map(), "", 0n), [xaDwU8(0n)], 1n];
+    const p0 = xaBeWasmDwStr(xaDwProducer(), st0);
+    const p1 = xaBeWasmDwStr((pairp(usrcs) ? head(usrcs) : "<alien>"), tail(p0));
+    const p2 = xaBeWasmDwStr(cdir, tail(p1));
+    const sd = xaBeWasmDwSubDies(subs, tail(p2), null);
+    const cuDie = xaDwJoin(
+      [
+        xaDwU8(1n),
+        xaDwU32(head(p0)),
+        xaDwU16(xaDwLang()),
+        xaDwU32(head(p1)),
+        xaDwU32(head(p2)),
+        xaDwU32(0n),
+        xaDwU32(cuLo),
+        xaDwU32(cuSz)
+      ]
+    );
+    const body = xaDwJoin(cons(cuDie, xaAppendFast(head(sd), [xaDwU8(0n)])));
+    const info = xaDwJoin([xaDwU32(al_wrap((7n + al_len(body)))), xaDwU16(4n), xaDwU32(0n), xaDwU8(4n), body]);
+    const abbrev = xaBeWasmDwAbbrev();
+    const line = xaBeWasmDwLine(subs, usrcs);
+    const dstr = xaDwJoin(reverse(nth(1n, tail(sd))));
+    return [[".debug_abbrev", abbrev], [".debug_info", info], [".debug_line", line], [".debug_str", dstr]];
+  }
+}
+
+/** AIR fixture testing indexed `mchk-skip` firing on same-width RMW and NOT firing on mixed-width accesses. */
+// local
+function xaBeWasmP4MchkFixture(): unknown {
+  return [
+    sym("air-module"),
+    sym("wasmp4mchk"),
+    [
+      sym("func"),
+      sym("rmw_same"),
+      [[sym("p"), sym("ptr")], [sym("i"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("read"), sym("write"), sym("trap")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("p"), sym("ptr")], [sym("i"), sym("i64")]],
+        [
+          sym("="),
+          [sym("x"), sym("i64")],
+          [sym("l.loadx"), [sym("type"), sym("i64")], sym("p"), sym("i"), [sym("i"), 8n], [sym("i"), 16n]]
+        ],
+        [sym("="), [sym("y"), sym("i64")], [sym("l.add"), sym("x"), [sym("i"), 1n]]],
+        [
+          sym("l.storex"),
+          [sym("type"), sym("i64")],
+          sym("p"),
+          sym("i"),
+          [sym("i"), 8n],
+          [sym("i"), 16n],
+          sym("y")
+        ],
+        [sym("ret"), sym("y")]
+      ]
+    ],
+    [
+      sym("func"),
+      sym("rmw_diff"),
+      [[sym("p"), sym("ptr")], [sym("i"), sym("i64")], [sym("j"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("read"), sym("write"), sym("trap")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("p"), sym("ptr")], [sym("i"), sym("i64")], [sym("j"), sym("i64")]],
+        [
+          sym("="),
+          [sym("x"), sym("i64")],
+          [sym("l.loadx"), [sym("type"), sym("i64")], sym("p"), sym("i"), [sym("i"), 8n], [sym("i"), 16n]]
+        ],
+        [sym("="), [sym("y"), sym("i64")], [sym("l.add"), sym("x"), [sym("i"), 1n]]],
+        [
+          sym("l.storex"),
+          [sym("type"), sym("i64")],
+          sym("p"),
+          sym("j"),
+          [sym("i"), 8n],
+          [sym("i"), 16n],
+          sym("y")
+        ],
+        [sym("ret"), sym("y")]
+      ]
+    ],
+    [
+      sym("func"),
+      sym("mix_idx"),
+      [[sym("p"), sym("ptr")], [sym("i"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("read"), sym("write"), sym("trap")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("p"), sym("ptr")], [sym("i"), sym("i64")]],
+        [
+          sym("="),
+          [sym("b"), sym("i8")],
+          [sym("l.loadx"), [sym("type"), sym("i8")], sym("p"), sym("i"), [sym("i"), 1n], [sym("i"), 16n]]
+        ],
+        [sym("="), [sym("x"), sym("i64")], [sym("l.zext"), [sym("type"), sym("i64")], sym("b")]],
+        [
+          sym("l.storex"),
+          [sym("type"), sym("i64")],
+          sym("p"),
+          sym("i"),
+          [sym("i"), 1n],
+          [sym("i"), 16n],
+          sym("x")
+        ],
+        [sym("ret"), sym("x")]
+      ]
+    ],
+    [
+      sym("func"),
+      sym("mix_fix"),
+      [[sym("p"), sym("ptr")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("read"), sym("write"), sym("trap")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("p"), sym("ptr")]],
+        [
+          sym("="),
+          [sym("b"), sym("i8")],
+          [sym("l.load"), [sym("type"), sym("i8")], sym("p"), [sym("i"), 16n]]
+        ],
+        [sym("="), [sym("x"), sym("i64")], [sym("l.zext"), [sym("type"), sym("i64")], sym("b")]],
+        [sym("l.store"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 16n], sym("x")],
+        [sym("ret"), sym("x")]
+      ]
+    ]
+  ];
+}
+
+/** Count `mchk-skip` entries for AIR function `fn`. */
+// local
+function xaBeWasmP4SkipCnt(fn: unknown): unknown {
+  const mc = mapPut(new Map(), "nogc", new Map());
+  const fx_2 = xaBeWasmMkFx(fn, null, null, null, mc);
+  const sk = (fx_2.get("mchk-skip") ?? null);
+  if ((sk === null)) {
+    return 0n;
+  } else {
+    return al_len(sk);
+  }
+}
+
+/**
+ * CLI self-test (`alien-compiler --call xa-be-wasm-p4-selftest-cli`) verifying indexed check skip, mixed-width guard,
+ * and compile-time shadow-stack capacity fail-closed check under `--wasm-compact` and default builds.
+ */
+/** @caps (!io !try) */
+export function xaBeWasmP4SelftestCli(): unknown {
+  const parsed = xaAirParseMod(xaBeWasmP4MchkFixture());
+  const m = (al_truthy(xaAirErrP(parsed)) ? (() => { throw new Error(tail(parsed)); })() : tail(parsed));
+  const chk = xaAirVerifyModOpts(m, true);
+  const fs = (
+    al_truthy(head(chk))
+      ? xaAirModFuncs(m)
+      : (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, chk), "")); })()
+  );
+  const cSame = xaBeWasmP4SkipCnt(nth(0n, fs));
+  const cDiff = xaBeWasmP4SkipCnt(nth(1n, fs));
+  const cMixi = xaBeWasmP4SkipCnt(nth(2n, fs));
+  const cMixf = xaBeWasmP4SkipCnt(nth(3n, fs));
+  const mcCmp = mapPut(new Map(), "wo", mapPut(new Map(), "compact", true));
+  const mcDef = mapPut(new Map(), "wo", new Map());
+  const _1 = (
+    ((cSame === 1n) && (cDiff === 0n) && (cMixi === 0n) && (cMixf === 0n))
+      ? true
+      : (() => { throw new Error(("p4 mchk-skip mismatch: " + formatSexp([cSame, cDiff, cMixi, cMixf]))); })()
+  );
+  const _2 = xaBeWasmQCheckCap(16n, mcCmp);
+  const _3 = xaBeWasmQCheckCap(20000n, mcDef);
+  const rCmp = xaTry(
+    (() => {
+      return xaBeWasmQCheckCap(20000n, mcCmp);
+    })
+  );
+  const rDef = xaTry(
+    (() => {
+      return xaBeWasmQCheckCap(150000n, mcDef);
+    })
+  );
+  if ((al_eq(al_at(rCmp, 0n), sym("err")) && al_eq(al_at(rDef, 0n), sym("err")))) {
+    print("[PASS] wasm p4 mchk-skip + mixed-width + shadow-cap self-test");
+    return 0n;
+  } else {
+    throw new Error(("p4 shadow-cap guard did not fail closed: " + formatSexp([rCmp, rDef])));
   }
 }
 

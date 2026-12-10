@@ -272,8 +272,9 @@ func xacDebugInfoErr(_ opts: XacOpts) -> Any {
     } else if (xacNonX64TargetP(opts) != nil &&
         !(xacA64TargetP(opts) != nil) &&
         !(xacAppleTargetP(opts) != nil) &&
-        !(xacWindowsTargetP(opts) != nil)) {
-        return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)"
+        !(xacWindowsTargetP(opts) != nil) &&
+        !(xacWasmTargetP(opts) != nil)) {
+        return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)"
     } else if (xacAppleTargetP(opts) != nil &&
         (opts["link-exe"] != nil || opts["link-shared"] != nil || opts["darwin-tmp-link"] != nil)) {
         return "-g is not supported with " + ({

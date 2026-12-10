@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -611,6 +611,29 @@ export function xaObjWasmEncCode(fs: unknown, acc: unknown): unknown {
   }
 }
 
+/** Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`. */
+export function xaObjWasmCodeSpansLoop(fs: unknown, off: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fs);
+    const runs = reverse(xaObjWasmLocalRuns(nth(1n, f), 0n, 0n, null));
+    const hdr = xaObjWasmEncLocalRuns(runs, xaObjWasmUleb(xaObjWasmLen(runs), null));
+    const hlen = xaObjWasmLen(hdr);
+    const blen = xaObjWasmLen(nth(2n, f));
+    const sz = al_wrap((al_wrap((hlen + blen)) + 1n));
+    const suleb = xaObjWasmLen(xaObjWasmUleb(sz, null));
+    const cstart = al_wrap((al_wrap((off + suleb)) + hlen));
+    const clen = al_wrap((blen + 1n));
+    return xaObjWasmCodeSpansLoop(tail(fs), al_wrap((al_wrap((off + suleb)) + sz)), cons(cons(cstart, clen), acc));
+  }
+}
+
+/** Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs). */
+export function xaObjWasmCodeSpans(fs: unknown): unknown {
+  return xaObjWasmCodeSpansLoop(fs, xaObjWasmLen(xaObjWasmUleb(xaObjWasmLen(fs), null)), null);
+}
+
 /** Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed. */
 export function xaObjWasmEncFnames(ns: unknown, i: unknown, acc: unknown): unknown {
   if ((ns === null)) {
@@ -890,6 +913,48 @@ export function xaObjWasmPpInc(m: unknown, k: unknown): unknown {
   return mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n))));
 }
 
+/** True when body stream item `x` is a zero-width `(dbg src)` marker. */
+export function xaObjWasmPpDbgP(x: unknown): unknown {
+  return (pairp(x) && al_eq(head(x), sym("dbg")));
+}
+
+/** Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`. */
+export function xaObjWasmPpSkipDbg(xs: unknown, acc: unknown): unknown {
+  if ((pairp(xs) && al_truthy(xaObjWasmPpDbgP(head(xs))))) {
+    return xaObjWasmPpSkipDbg(tail(xs), cons(head(xs), acc));
+  } else {
+    return cons(xs, acc);
+  }
+}
+
+/** Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers. */
+export function xaObjWasmPpInvTop(acc: unknown): unknown {
+  return xaObjWasmPpInvTopLoop(acc, null);
+}
+
+/** Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`. */
+export function xaObjWasmPpInvTopLoop(acc: unknown, ds: unknown): unknown {
+  if ((pairp(acc) && al_truthy(xaObjWasmPpDbgP(head(acc))))) {
+    return xaObjWasmPpInvTopLoop(tail(acc), cons(head(acc), ds));
+  } else {
+    return xaObjWasmPpRevcat(ds, cons(xaObjWasmPpInvCmp(head(acc)), tail(acc)));
+  }
+}
+
+/** Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers. */
+export function xaObjWasmPpDropTop(acc: unknown): unknown {
+  return xaObjWasmPpDropTopLoop(acc, null);
+}
+
+/** Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`. */
+export function xaObjWasmPpDropTopLoop(acc: unknown, ds: unknown): unknown {
+  if ((pairp(acc) && al_truthy(xaObjWasmPpDbgP(head(acc))))) {
+    return xaObjWasmPpDropTopLoop(tail(acc), cons(head(acc), ds));
+  } else {
+    return xaObjWasmPpRevcat(ds, tail(acc));
+  }
+}
+
 /** Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body. */
 export function xaObjWasmPpScan(xs: unknown, gets: unknown, writes: unknown, ntbr: unknown, last: unknown): unknown {
   if ((xs === null)) {
@@ -897,6 +962,8 @@ export function xaObjWasmPpScan(xs: unknown, gets: unknown, writes: unknown, ntb
   } else if (pairp(head(xs))) {
     if (al_eq(head(head(xs)), sym("tbr"))) {
       return xaObjWasmPpScan(tail(xs), gets, writes, al_wrap((ntbr + 1n)), -1n);
+    } else if (al_eq(head(head(xs)), sym("dbg"))) {
+      return xaObjWasmPpScan(tail(xs), gets, writes, ntbr, last);
     } else {
       throw new Error(("xa-obj-wasm: unexpected body placeholder " + al_str(head(xs))));
     }
@@ -923,10 +990,11 @@ export function xaObjWasmPpCopyBarrierP(op: unknown): unknown {
   );
 }
 
-/** Recognize the second instruction of a local copy, keeping immediates out of the opcode stream. */
+/** Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream. */
 export function xaObjWasmPpCopyDst(xs: unknown): unknown {
-  if ((pairp(xs) && (!pairp(head(xs))) && (head(xs) === 33n))) {
-    return xaObjWasmPpUleb(tail(xs), 0n, 1n);
+  const s = head(xaObjWasmPpSkipDbg(xs, null));
+  if ((pairp(s) && (!pairp(head(s))) && (head(s) === 33n))) {
+    return xaObjWasmPpUleb(tail(s), 0n, 1n);
   } else {
     return null;
   }
@@ -1122,14 +1190,16 @@ export function xaObjWasmPpMatchSpg(xs: unknown, pend: unknown, lp: unknown): un
     if ((p === null)) {
       return null;
     } else {
-      const r1 = head(p);
+      const sk1 = xaObjWasmPpSkipDbg(head(p), null);
+      const r1 = head(sk1);
       if ((pairp(r1) && (!pairp(head(r1))) && (head(r1) === 32n))) {
         const g = xaObjWasmPpUleb(tail(r1), 0n, 1n);
-        const r2 = tail(g);
+        const sk2 = xaObjWasmPpSkipDbg(tail(g), tail(sk1));
+        const r2 = head(sk2);
         if (((head(g) === pend) && pairp(r2) && (!pairp(head(r2))))) {
           const sw = xaObjWasmPpSwapBinop(head(r2));
           if ((sw >= 0n)) {
-            return [tail(r2), sw, tail(p)];
+            return [tail(r2), sw, xaObjWasmPpRevcat(reverse(tail(sk2)), tail(p))];
           } else {
             return null;
           }
@@ -1143,17 +1213,24 @@ export function xaObjWasmPpMatchSpg(xs: unknown, pend: unknown, lp: unknown): un
   }
 }
 
-/** Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`. */
+/**
+ * Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+ * `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
+ */
 export function xaObjWasmPpRw(xs: unknown, lp: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(xaObjWasmPpFlush(pend, acc), cs);
   } else if (pairp(head(xs))) {
-    return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, null, cs, xaObjWasmBrIf(al_wrap((d + al_wrap((w - 1n)))), xaObjWasmPpFlush(pend, acc)));
+    if (al_eq(head(head(xs)), sym("dbg"))) {
+      return xaObjWasmPpRw(tail(xs), lp, d, w, pend, lc, cs, cons(head(xs), acc));
+    } else {
+      return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, 0n, cs, xaObjWasmBrIf(al_wrap((d + al_wrap((w - 1n)))), xaObjWasmPpFlush(pend, acc)));
+    }
   } else {
     const spg = xaObjWasmPpMatchSpg(xs, pend, lp);
     if ((!(spg === null))) {
       const sw = nth(1n, spg);
-      return xaObjWasmPpRw(nth(0n, spg), lp, d, w, -1n, al_bool((xaObjWasmPpInvCmp(sw) >= 0n)), cs, cons(sw, xaObjWasmPpRevcat(reverse(nth(2n, spg)), acc)));
+      return xaObjWasmPpRw(nth(0n, spg), lp, d, w, -1n, ((xaObjWasmPpInvCmp(sw) >= 0n) ? 1n : 0n), cs, cons(sw, xaObjWasmPpRevcat(reverse(nth(2n, spg)), acc)));
     } else {
       const op = head(xs);
       if ((op === 32n)) {
@@ -1161,14 +1238,16 @@ export function xaObjWasmPpRw(xs: unknown, lp: unknown, d: unknown, w: unknown, 
         const dst = xaObjWasmPpCopyDst(tail(r));
         const src = ((nth(1n, lp)).get(head(r)) ?? null);
         if (((!(dst === null)) && al_eq(((nth(1n, lp)).get(head(dst)) ?? null), head(r)))) {
-          return xaObjWasmPpRw(tail(dst), lp, d, w, pend, lc, cs, acc);
+          return xaObjWasmPpRw(tail(dst), lp, d, w, pend, lc, cs, tail(xaObjWasmPpSkipDbg(tail(r), acc)));
         } else {
           return xaObjWasmPpRwGet(tail(r), ((src === null) ? head(r) : src), lp, d, w, pend, lc, cs, acc);
         }
       } else if (((op === 33n) || (op === 34n))) {
         return xaObjWasmPpRwSet(op, xaObjWasmPpUleb(tail(xs), 0n, 1n), lp, d, w, pend, lc, cs, acc);
-      } else if (((op === 69n) && al_truthy(lc) && (pend < 0n))) {
-        return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, null, cs, cons(xaObjWasmPpInvCmp(head(acc)), tail(acc)));
+      } else if (((op === 69n) && (lc === 1n) && (pend < 0n))) {
+        return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, 0n, cs, xaObjWasmPpInvTop(acc));
+      } else if (((op === 167n) && (lc === 2n) && (pend < 0n))) {
+        return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, 0n, cs, xaObjWasmPpDropTop(acc));
       } else {
         return xaObjWasmPpRwOp(op, tail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc));
       }
@@ -1181,22 +1260,22 @@ export function xaObjWasmPpRwSet(op: unknown, r: unknown, lp: unknown, d: unknow
   const v = head(r);
   const a = xaObjWasmPpFlush(pend, acc);
   if (((((nth(0n, lp)).get(v) ?? null) === null) && (((nth(2n, lp)).get(v) ?? null) === null))) {
-    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cs, ((op === 33n) ? xaObjWasmDrop(a) : a));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, 0n, cs, ((op === 33n) ? xaObjWasmDrop(a) : a));
   } else if ((op === 33n)) {
-    return xaObjWasmPpRw(tail(r), lp, d, w, v, (al_truthy(lc) ? al_bool((pend < 0n)) : null), cs, a);
+    return xaObjWasmPpRw(tail(r), lp, d, w, v, ((pend < 0n) ? lc : 0n), cs, a);
   } else {
-    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, a));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, 0n, cs, xaObjWasmPpLop(34n, v, a));
   }
 }
 
 /** Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store. */
 export function xaObjWasmPpRwGet(xs: unknown, v: unknown, lp: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
   if ((!(v === pend))) {
-    return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, 0n, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
   } else if ((al_eq(((nth(0n, lp)).get(v) ?? null), 1n) && (((nth(2n, lp)).get(v) ?? null) === null))) {
     return xaObjWasmPpRw(xs, lp, d, w, -1n, lc, cs, acc);
   } else {
-    return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, acc));
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, 0n, cs, xaObjWasmPpLop(34n, v, acc));
   }
 }
 
@@ -1204,18 +1283,19 @@ export function xaObjWasmPpRwGet(xs: unknown, v: unknown, lp: unknown, d: unknow
 export function xaObjWasmPpRwOp(op: unknown, xs: unknown, lp: unknown, d: unknown, w: unknown, cs: unknown, acc: unknown): unknown {
   if (((op === 12n) || (op === 13n))) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
-    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, 0n, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
   } else if ((op === 14n)) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
     const b = xaObjWasmPpBrt(tail(r), al_wrap((head(r) + 1n)), d, w, xaObjWasmUleb(head(r), cons(op, acc)));
-    return xaObjWasmPpRw(head(b), lp, d, w, -1n, null, cs, tail(b));
+    return xaObjWasmPpRw(head(b), lp, d, w, -1n, 0n, cs, tail(b));
   } else if (((op === 16n) || (op === 18n) || (op === 210n))) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
-    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cons(head(r), cs), cons([sym("call"), op, head(r)], acc));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, 0n, cons(head(r), cs), cons([sym("call"), op, head(r)], acc));
   } else {
     const r = xaObjWasmPpCopyImm(op, xs, cons(op, acc));
     const d2 = ((((op >= 2n) && (op <= 4n)) || (op === 6n)) ? al_wrap((d + 1n)) : ((op === 11n) ? al_wrap((d - 1n)) : d));
-    return xaObjWasmPpRw(head(r), lp, d2, w, -1n, al_bool((xaObjWasmPpInvCmp(op) >= 0n)), cs, tail(r));
+    const lc2 = ((xaObjWasmPpInvCmp(op) >= 0n) ? 1n : (((op === 172n) || (op === 173n)) ? 2n : 0n));
+    return xaObjWasmPpRw(head(r), lp, d2, w, -1n, lc2, cs, tail(r));
   }
 }
 
@@ -1268,7 +1348,7 @@ export function xaObjWasmPpBodyRw(body: unknown, np: unknown, locals: unknown, r
   );
   const pre = ((w === 0n) ? null : ((w === 1n) ? xaObjWasmBlock(64n, null) : xaObjWasmBlock(((rv === null) ? 64n : head(rv)), xaObjWasmBlock(64n, null))));
   const aliased = xaObjWasmPpAliasedSrcs(mapKeys(copies), copies, new Map());
-  const r = xaObjWasmPpRw(body, [nth(0n, sc), copies, aliased], 0n, w, -1n, null, null, pre);
+  const r = xaObjWasmPpRw(body, [nth(0n, sc), copies, aliased], 0n, w, -1n, 0n, null, pre);
   if ((w === 0n)) {
     return r;
   } else {
@@ -1349,22 +1429,65 @@ export function xaObjWasmPpFix(rev: unknown, remap: unknown, lmap: unknown, out:
     return out;
   } else if (pairp(head(rev))) {
     const x = head(rev);
-    const v = nth(2n, x);
-    const n = (
-      al_eq(head(x), sym("loc"))
-        ? (() => {
-          const l = (lmap.get(v) ?? null);
-          if ((l === null)) {
-            return v;
-          } else {
-            return l;
-          }
-        })()
-        : (remap.get(v) ?? null)
-    );
-    return xaObjWasmPpFix(tail(rev), remap, lmap, cons(nth(1n, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, null), out)));
+    if (al_eq(head(x), sym("dbg"))) {
+      return xaObjWasmPpFix(tail(rev), remap, lmap, out);
+    } else {
+      const v = nth(2n, x);
+      const n = (
+        al_eq(head(x), sym("loc"))
+          ? (() => {
+            const l = (lmap.get(v) ?? null);
+            if ((l === null)) {
+              return v;
+            } else {
+              return l;
+            }
+          })()
+          : (remap.get(v) ?? null)
+      );
+      return xaObjWasmPpFix(tail(rev), remap, lmap, cons(nth(1n, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, null), out)));
+    }
   } else {
     return xaObjWasmPpFix(tail(rev), remap, lmap, cons(head(rev), out));
+  }
+}
+
+/** Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets. */
+export function xaObjWasmPpDbgOffs(ds: unknown, total: unknown, acc: unknown): unknown {
+  if ((ds === null)) {
+    return reverse(acc);
+  } else {
+    return xaObjWasmPpDbgOffs(tail(ds), total, cons(cons(al_wrap((total - head(head(ds)))), tail(head(ds))), acc));
+  }
+}
+
+/** Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes. */
+export function xaObjWasmPpFixDbg(rev: unknown, remap: unknown, lmap: unknown, out: unknown, tlen: unknown, ds: unknown): unknown {
+  if ((rev === null)) {
+    return cons(out, xaObjWasmPpDbgOffs(ds, tlen, null));
+  } else if (pairp(head(rev))) {
+    const x = head(rev);
+    if (al_eq(head(x), sym("dbg"))) {
+      return xaObjWasmPpFixDbg(tail(rev), remap, lmap, out, tlen, cons(cons(tlen, nth(1n, x)), ds));
+    } else {
+      const v = nth(2n, x);
+      const n = (
+        al_eq(head(x), sym("loc"))
+          ? (() => {
+            const l = (lmap.get(v) ?? null);
+            if ((l === null)) {
+              return v;
+            } else {
+              return l;
+            }
+          })()
+          : (remap.get(v) ?? null)
+      );
+      const ub = xaObjWasmUleb(n, null);
+      return xaObjWasmPpFixDbg(tail(rev), remap, lmap, cons(nth(1n, x), xaObjWasmPpRevcat(ub, out)), al_wrap((tlen + al_wrap((1n + xaObjWasmLen(ub))))), ds);
+    }
+  } else {
+    return xaObjWasmPpFixDbg(tail(rev), remap, lmap, cons(head(rev), out), al_wrap((tlen + 1n)), ds);
   }
 }
 
@@ -1563,6 +1686,47 @@ export function xaObjWasmPpShake(fs: unknown, nimp: unknown, roots: unknown): un
     const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
     const remap = xaObjWasmPpHotRenum(sorted, nimp, impM);
     return cons(xaObjWasmPpHotKeep(sorted, remap, null), remap);
+  }
+}
+
+/** Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`. */
+export function xaObjWasmPpKeepDbg(fs: unknown, i: unknown, seen: unknown, remap: unknown, acc: unknown, dacc: unknown): unknown {
+  if ((fs === null)) {
+    return cons(reverse(acc), reverse(dacc));
+  } else if (((seen.get(i) ?? null) === null)) {
+    return xaObjWasmPpKeepDbg(tail(fs), al_wrap((i + 1n)), seen, remap, acc, dacc);
+  } else {
+    const f = head(fs);
+    const fxr = xaObjWasmPpFixDbg(nth(2n, f), remap, nth(4n, f), null, 0n, null);
+    return xaObjWasmPpKeepDbg(tail(fs), al_wrap((i + 1n)), seen, remap, cons([nth(0n, f), nth(1n, f), head(fxr)], acc), cons(tail(fxr), dacc));
+  }
+}
+
+/** Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`. */
+export function xaObjWasmPpHotKeepDbg(es: unknown, remap: unknown, acc: unknown, dacc: unknown): unknown {
+  if ((es === null)) {
+    return cons(reverse(acc), reverse(dacc));
+  } else {
+    const f = tail(tail(head(es)));
+    const fxr = xaObjWasmPpFixDbg(nth(2n, f), remap, nth(4n, f), null, 0n, null);
+    return xaObjWasmPpHotKeepDbg(tail(es), remap, cons([nth(0n, f), nth(1n, f), head(fxr)], acc), cons(tail(fxr), dacc));
+  }
+}
+
+/** Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets. */
+export function xaObjWasmPpShakeDbg(fs: unknown, nimp: unknown, roots: unknown): unknown {
+  const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
+  const impM = xaObjWasmPpImpMap(0n, nimp, new Map());
+  if ((al_wrap((nimp + al_len(seen))) <= 128n)) {
+    const remap = xaObjWasmPpRenum(fs, nimp, nimp, seen, impM);
+    const kr = xaObjWasmPpKeepDbg(fs, nimp, seen, remap, null, null);
+    return [head(kr), remap, tail(kr)];
+  } else {
+    const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
+    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
+    const remap = xaObjWasmPpHotRenum(sorted, nimp, impM);
+    const kr = xaObjWasmPpHotKeepDbg(sorted, remap, null, null);
+    return [head(kr), remap, tail(kr)];
   }
 }
 

@@ -2414,8 +2414,8 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
         ),
         ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc)),
         ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc)),
-        "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, fx, mc, acc)),
-        "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, fx, mc, acc)),
+        "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc)),
+        "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, ii, fx, mc, acc)),
         "l.store.wb"(xa_be_wasm_emit_store_wb(ins, fx, mc, acc)),
         "l.alloc"(xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc)),
         "l.alloc.fill"(xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc)),
@@ -3744,7 +3744,13 @@ def xa_be_wasm_emit_insts(insts, i, n, bi, fx, mc, acc):
             r = xa_be_wasm_emit_vpair(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), fx, mc, acc)
             return xa_be_wasm_emit_insts(insts, al_wrap((i + 2)), n, bi, fx, tail(r), head(r))
         else:
-            r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc)
+            src = xa_air_inst_src(ins)
+            acc0 = (
+                cons([sym("dbg"), src], acc)
+                if (numberp(src) and (not (xa_be_wasm_o(mc, "dbg") is None)))
+                else acc
+            )
+            r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0)
             a1 = (
                 xa_obj_wasm_local_set(fx.get("tlim8"), xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), head(r)))
                 if (al_truthy(fx.get("use-tlim8")) and al_truthy(xa_be_wasm_may_grow_p(ins, tail(r).get("nogc"))))

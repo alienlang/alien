@@ -209,7 +209,7 @@ fun xaBeWasmSdotFixtureBytes(src: Any?): Any? {
 }
 
 // Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 private fun xaBeWasmFpxFixtureBytes(src: Any?): Any? {
     val parsed = xaAirParseStr(src)
     val raw = if (xaAirErrP(parsed) != null) error(parsed.second) else parsed.second
@@ -746,24 +746,32 @@ private fun xaBeWasmEmitPackedBlob(ents: Any?, acc: Any?): Any? {
     }
 }
 
-// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
-private fun xaBeWasmBuildD7(mod: Any?, lbigs: Any?, lquos: Any?, lsyms: Any?): Any? {
-    val d0 = run {
+// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
+private fun xaBeWasmBuildD7(mod: Any?, lbigs: Any?, lquos: Any?, lsyms: Any?, qbss: Any?, qdata: Any?): Any? {
+    val d0a = run {
         val __th_1 = xaAsm(null, label("xa_user_globals_start"), label("xa_const_globals_start"))
         val __th_2 = xaAsmLbl("xa_wasm_big_slots_start", __th_1)
         val __th_3 = xaBeWasmEmitZeroSlots(lbigs, "xbig_", mod, __th_2)
         val __th_4 = xaBeWasmEmitZeroSlots(lquos, "xq_", mod, __th_3)
         val __th_5 = xaAsmLbl("xa_wasm_sym_slots_start", __th_4)
-        val __th_6 = xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
-        val __th_7 = xaAsmLbl("xa_const_globals_end", __th_6)
-        val __th_8 = xaAsmLbl("xa_mut_globals_start", __th_7)
-        val __th_9 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_8)
-        val __th_10 = xaAsmLbl("xa_mut_globals_end", __th_9)
-        xaAsmLbl("xa_user_globals_end", __th_10)
+        xaBeWasmEmitZeroSlots(lsyms, "xsym_", mod, __th_5)
+    }
+    val d0b = if (qbss == null) d0a else xaAppendFast(qbss, d0a)
+    val d0 = run {
+        val __th_1 = d0b
+        val __th_2 = xaAsmLbl("xa_const_globals_end", __th_1)
+        val __th_3 = xaAsmLbl("xa_mut_globals_start", __th_2)
+        val __th_4 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_3)
+        val __th_5 = xaAsmLbl("xa_mut_globals_end", __th_4)
+        xaAsmLbl("xa_user_globals_end", __th_5)
     }
     val d1 = if (lsyms == null) d0 else Pair(listOf(50L), xaBeWasmEmitPackedBlob(lsyms, xaAsm(d0, label("xa_wasm_sym_blob"))))
     val d2 = if (lbigs == null) d1 else Pair(listOf(50L), xaBeWasmEmitPackedBlob(lbigs, xaAsm(d1, label("xa_wasm_big_blob"))))
-    return d2
+    if (qdata == null) {
+        return d2
+    } else {
+        return xaAppendFast(qdata, d2)
+    }
 }
 
 // Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
@@ -796,7 +804,14 @@ fun xaBeWasmLayoutDataShaken(preRecs: Any?, nimp: Any?, exportFidxs: Any?, bcloR
     val sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, emptyMap(), emptyMap(), emptyMap())
     val rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), null, null, null, null, null)
     val owndata = xaBeWasmOwnData()
-    val d7 = xaBeWasmBuildD7(mod, mc3["live-bigs"], mc3["live-quos"], mc3["live-syms"])
+    val d7 = xaBeWasmBuildD7(
+        mod,
+        mc3["live-bigs"],
+        mc3["live-quos"],
+        mc3["live-syms"],
+        mc3["qs-bss"],
+        mc3["qs-data"]
+    )
     val rawBlks = xaBeWasmSplitDataBlocks(
         xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))),
         null,
@@ -1671,9 +1686,18 @@ fun xaBeWasmGenInitProgramDiet(topFn: Any?, recs: Any?, mc0: Any?): Any? {
             xaBeWasmMput("has-init", null, __th_4)
         })
     } else {
-        val needQ = pairp(lquos)
-        val fx = if (needQ != null) xaBeWasmGenFx(0L, 256L) else null
-        val a0 = if (needQ != null) xaBeWasmPro(fx, mc, null) else null
+        val qsr = xaBeWasmQsBuild(lquos, mc)
+        val equos = nth(0L, qsr)
+        val qbss = nth(1L, qsr)
+        val qdata = nth(2L, qsr)
+        val qnc = nth(3L, qsr)
+        val qnr = nth(4L, qsr)
+        val mc1 = nth(5L, qsr)
+        val needQ = pairp(equos)
+        val nslots = if (needQ != null) xaBeWasmQNeedSlots(equos) else 0L
+        val _chk = if (needQ != null) xaBeWasmQCheckCap(nslots, mc1) else true
+        val fx = if (needQ != null) xaBeWasmGenFx(0L, nslots) else null
+        val a0 = if (needQ != null) xaBeWasmPro(fx, mc1, null) else null
         val a1 = run {
             if (nsyms == 0L) {
                 a0
@@ -1682,7 +1706,7 @@ fun xaBeWasmGenInitProgramDiet(topFn: Any?, recs: Any?, mc0: Any?): Any? {
                 val __th_2 = xaBeWasmAddr64("xa_wasm_sym_slots_start", 0L, __th_1)
                 val __th_3 = xaObjWasmI64Const(nsyms, __th_2)
                 val __th_4 = xaBeWasmAddr64("xa_wasm_sym_blob", 0L, __th_3)
-                xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc), __th_4)
+                xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4)
             }
         }
         val a2 = run {
@@ -1693,10 +1717,24 @@ fun xaBeWasmGenInitProgramDiet(topFn: Any?, recs: Any?, mc0: Any?): Any? {
                 val __th_2 = xaBeWasmAddr64("xa_wasm_big_slots_start", 0L, __th_1)
                 val __th_3 = xaObjWasmI64Const(nbigs, __th_2)
                 val __th_4 = xaBeWasmAddr64("xa_wasm_big_blob", 0L, __th_3)
-                xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc), __th_4)
+                xaObjWasmCall(xaBeWasmFidx("rt_init_bigs_wasm", mc1), __th_4)
             }
         }
-        val r3 = if (needQ != null) xaBeWasmInitQuotes(lquos, fx, mc, a2) else Pair(a2, mc)
+        val a2q = run {
+            if (qnc == 0L) {
+                a2
+            } else {
+                val __th_1 = a2
+                val __th_2 = xaBeWasmAddr32("xa_qs_cells", 0L, __th_1)
+                val __th_3 = xaBeWasmAddr32("xqp_all", 0L, __th_2)
+                val __th_4 = xaObjWasmI32Const(qnc, __th_3)
+                val __th_5 = xaBeWasmAddr32("xa_qs_src", 0L, __th_4)
+                val __th_6 = xaBeWasmAddr32("xa_qs_roots", 0L, __th_5)
+                val __th_7 = xaObjWasmI32Const(qnr, __th_6)
+                xaObjWasmCall(xaBeWasmFidx("rt_wasm_qs_unpack", mc1), __th_7)
+            }
+        }
+        val r3 = if (needQ != null) xaBeWasmInitQuotes(equos, fx, mc1, a2q) else Pair(a2q, mc1)
         val mc3 = r3.second
         val a4 = run {
             if (hasTop != null) {
@@ -1717,7 +1755,9 @@ fun xaBeWasmGenInitProgramDiet(topFn: Any?, recs: Any?, mc0: Any?): Any? {
             val __th_2 = xaBeWasmMput("live-syms", lsyms, __th_1)
             val __th_3 = xaBeWasmMput("live-bigs", lbigs, __th_2)
             val __th_4 = xaBeWasmMput("live-quos", lquos, __th_3)
-            xaBeWasmMput("has-init", true, __th_4)
+            val __th_5 = xaBeWasmMput("qs-bss", qbss, __th_4)
+            val __th_6 = xaBeWasmMput("qs-data", qdata, __th_5)
+            xaBeWasmMput("has-init", true, __th_6)
         })
     }
 }
@@ -2927,16 +2967,18 @@ private fun xaBeWasmPeepRw(xs: Any?, np: Any?, gc: Any?, sc: Any?, tc: Any?, acc
             val r1 = xaObjWasmPpUleb(xs.second, 0L, 1L)
             val idx = r1.first
             val rest = r1.second
+            val sk = xaObjWasmPpSkipDbg(rest, acc)
+            val rest2 = sk.first
             if (idx >= np &&
                 sc[idx] == 1L &&
                 gc[idx] == 1L &&
                 tc[idx] == null &&
-                pairp(rest) &&
-                !pairp(rest.first) &&
-                rest.first == 32L) {
-                val r2 = xaObjWasmPpUleb(rest.second, 0L, 1L)
+                pairp(rest2) &&
+                !pairp(rest2.first) &&
+                rest2.first == 32L) {
+                val r2 = xaObjWasmPpUleb(rest2.second, 0L, 1L)
                 if (r2.first == idx) {
-                    return xaBeWasmPeepRw(r2.second, np, gc, sc, tc, acc)
+                    return xaBeWasmPeepRw(r2.second, np, gc, sc, tc, sk.second)
                 } else {
                     val cp = xaObjWasmPpCopyImm(33L, xs.second, Pair(33L, acc))
                     return xaBeWasmPeepRw(cp.first, np, gc, sc, tc, cp.second)
@@ -3010,6 +3052,13 @@ fun xaBeWasmDietStubSpecs(): Any? {
             listOf("i32"),
             listOf(126L, 126L),
             listOf(127L)
+        ),
+        listOf(
+            "rt_wasm_qs_unpack",
+            listOf("i32", "i32", "i32", "i32", "i32", "i32"),
+            null,
+            listOf(127L, 127L, 127L, 127L, 127L, 127L),
+            null
         )
     )
 }
@@ -3055,6 +3104,7 @@ private fun xaBeWasmProNatBody(ng: Any?, mc: Any?): Any? {
 fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
     return xaBeWasmStrCase(
         nm,
+        "rt_wasm_qs_unpack"(xaBeWasmQsUnpackBody()),
         "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
         "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
         "__wasm_ld32"(listOf(null, xaBeWasmAsm(null, lget(0L), callFn("__wasm_chk4", mc), mem(52L, 2L, 0L)))),

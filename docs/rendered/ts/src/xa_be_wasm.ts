@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 263 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 260 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3121,11 +3121,33 @@ export function xaBeWasmQWork(tasks: unknown, fx_2: unknown, mc: unknown, acc: u
         return xaObjWasmCall(xaBeWasmFidx("rt_b_vec", mc), __th_6);
       })();
       return xaBeWasmQWork(rest, fx_2, mc, xaBeWasmSlotPut(d, call, fx_2, acc));
+    } else if (al_eq(op, sym("vset"))) {
+      const a1 = (() => {
+        const __th_1 = acc;
+        const __th_2 = xaBeWasmSlotGet(d, fx_2, __th_1);
+        const __th_3 = xaObjWasmI64Const(al_wrap((11n + al_wrap((8n * qv)))), __th_2);
+        const __th_4 = xaObjWasmOp(124n, __th_3);
+        const __th_5 = xaBeWasmSlotGet(al_wrap((d + 1n)), fx_2, __th_4);
+        return xaObjWasmCall(xaBeWasmFidx("rt_rem_slot", mc), __th_5);
+      })();
+      return xaBeWasmQWork(rest, fx_2, mc, a1);
     } else if ((d >= (fx_2.get("N") ?? null))) {
       throw new Error("unsupported on wasm32: quoted literal exceeds startup shadow slots");
     } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit")))) {
       const n = xaListLen(tail(qv));
-      if ((al_wrap((d + n)) >= (fx_2.get("N") ?? null))) {
+      if ((n >= 32n)) {
+        if ((al_wrap((d + 1n)) >= (fx_2.get("N") ?? null))) {
+          throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
+        } else {
+          const alloc = (() => {
+            const __th_1 = null;
+            const __th_2 = xaObjWasmI64Const(n, __th_1);
+            return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2);
+          })();
+          const a1 = xaBeWasmSlotPut(d, alloc, fx_2, acc);
+          return xaBeWasmQWork(xaBeWasmQVecFill(reverse(tail(qv)), d, al_wrap((n - 1n)), rest), fx_2, mc, a1);
+        }
+      } else if ((al_wrap((d + n)) >= (fx_2.get("N") ?? null))) {
         throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
       } else {
         return xaBeWasmQWork(xaBeWasmQVector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx_2, mc, acc);
@@ -3147,46 +3169,6 @@ export function xaBeWasmQbuild(qv: unknown, d: unknown, fx_2: unknown, mc: unkno
   return xaBeWasmQWork([[sym("visit"), d, qv]], fx_2, mc, acc);
 }
 
-/** Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)). */
-export function xaBeWasmInitSyms(symord: unknown, mc: unknown, acc: unknown): unknown {
-  if ((symord === null)) {
-    return acc;
-  } else {
-    const ent = head(symord);
-    const cm = (mc.get("cmod") ?? null);
-    const slbl = xaObjSym("xsym_", head(ent), cm);
-    const nlbl = xaObjSym("xsymn_", head(ent), cm);
-    return xaBeWasmInitSyms(tail(symord), mc, (() => {
-      const __th_1 = acc;
-      const __th_2 = xaBeWasmAddr32(slbl, 0n, __th_1);
-      const __th_3 = xaBeWasmAddr64(nlbl, 0n, __th_2);
-      const __th_4 = xaObjWasmI64Const(al_len(tail(ent)), __th_3);
-      const __th_5 = xaObjWasmCall(xaBeWasmFidx("rt_intern_buf", mc), __th_4);
-      return xaObjWasmMem(55n, 3n, 0n, __th_5);
-    })());
-  }
-}
-
-/** Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)). */
-export function xaBeWasmInitBigs(bigord: unknown, mc: unknown, acc: unknown): unknown {
-  if ((bigord === null)) {
-    return acc;
-  } else {
-    const ent = head(bigord);
-    const cm = (mc.get("cmod") ?? null);
-    const blbl = xaObjSym("xbig_", head(ent), cm);
-    const nlbl = xaObjSym("xbign_", head(ent), cm);
-    return xaBeWasmInitBigs(tail(bigord), mc, (() => {
-      const __th_1 = acc;
-      const __th_2 = xaBeWasmAddr32(blbl, 0n, __th_1);
-      const __th_3 = xaBeWasmAddr64(nlbl, 0n, __th_2);
-      const __th_4 = xaObjWasmI64Const(al_len(tail(ent)), __th_3);
-      const __th_5 = xaObjWasmCall(xaBeWasmFidx("rt_cstr_to_num", mc), __th_4);
-      return xaObjWasmMem(55n, 3n, 0n, __th_5);
-    })());
-  }
-}
-
 /** Emit construction of every quoted aggregate into its xq_N slot. */
 export function xaBeWasmInitQuotes(quos: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   if ((quos === null)) {
@@ -3203,37 +3185,6 @@ export function xaBeWasmInitQuotes(quos: unknown, fx_2: unknown, mc: unknown, ac
     })();
     return xaBeWasmInitQuotes(tail(quos), fx_2, tail(r), a1);
   }
-}
-
-/** Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc). */
-export function xaBeWasmGenInitProgram(topFn: unknown, mc0: unknown): unknown {
-  const mc = xaBeWasmQInternAll(xaCmodXcmquos((mc0.get("cmod") ?? null)), mc0);
-  const cm = (mc.get("cmod") ?? null);
-  const fx_2 = xaBeWasmGenFx(0n, 256n);
-  const a0 = xaBeWasmPro(fx_2, mc, null);
-  const a1 = xaBeWasmInitSyms(reverse(xaCmodXcmsymord(cm)), mc, a0);
-  const a2 = xaBeWasmInitBigs(reverse(xaCmodXcmbigord(cm)), mc, a1);
-  const r3 = xaBeWasmInitQuotes(reverse(xaCmodXcmquos(cm)), fx_2, mc, a2);
-  const mc3 = tail(r3);
-  const hasTop = (
-    al_bool((!(xaCmodXcmtops((mc3.get("cmod") ?? null)) === null))) &&
-    al_bool((!(xaBeWasmFnInfo(topFn, mc3) === null)))
-  );
-  const a4 = (
-    al_truthy(hasTop)
-      ? (() => {
-        const a = xaObjWasmCall(xaBeWasmFidx(topFn, mc3), head(r3));
-        const info = xaBeWasmFnInfo(topFn, mc3);
-        if ((xaBeWasmInfoRvt(info) === null)) {
-          return a;
-        } else {
-          return xaObjWasmDrop(xaBeWasmCallLegacy(info, a));
-        }
-      })()
-      : head(r3)
-  );
-  const a5 = xaBeWasmEpi(fx_2, mc, a4);
-  return cons(["xa_init_program", null, null, xaBeWasmGenLocals(), a5], mc3);
 }
 
 /**
@@ -4118,6 +4069,7 @@ export function xaBeWasmWasiImports(wasi: unknown): unknown {
  * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
  * Lowering marks modules with validated extern-c imports privileged for FFI.
  */
+/** @caps (!fs-ro !try) */
 export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, shakeP: unknown): unknown {
   const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
   const check = xaAirVerifyModOpts(lmod, ffiPrivP);
@@ -4263,10 +4215,19 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const impMem = nth(2n, mplan);
   const nthunk = (mc6.get("nthunk") ?? null);
   const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
-  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, rootFidxs));
-  const remap = tail(shk);
+  const dbg = xaBeWasmO(mc6, "dbg");
+  const shkRoots = xaAppendFast(tslots, rootFidxs);
+  const shk = (
+    (dbg === null)
+      ? xaObjWasmPpShake(nth(0n, fin), nimp, shkRoots)
+      : xaObjWasmPpShakeDbg(nth(0n, fin), nimp, shkRoots)
+  );
+  const shkFns = head(shk);
+  const remap = ((dbg === null) ? tail(shk) : nth(1n, shk));
+  const dbgRows = ((dbg === null) ? null : nth(2n, shk));
   const exports = xaBeWasmRemapExports(exports0, remap, null);
-  const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), head(shk));
+  const allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin));
+  const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), shkFns);
   const spec = [
     cons(sym("types"), nth(0n, types)),
     cons(sym("imports"), nth(1n, types)),
@@ -4285,17 +4246,18 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
     cons(sym("datas"), segs),
     cons(
       sym("names"),
-      (
-        al_truthy(xaBeWasmO(mc6, "strip"))
-          ? null
-          : xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin)), 0n, remap, null)
-      )
+      (al_truthy(xaBeWasmO(mc6, "strip")) ? null : xaBeWasmKeepNames(allNms, 0n, remap, null))
+    ),
+    cons(
+      sym("customs"),
+      xaBeWasmDwarfCustoms(nth(2n, types), allNms, dbgRows, nimp, tail(r0), tail(r1), remap, dbg)
     )
   ];
   return xaObjWasmEmit(spec);
 }
 
 /** Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers. */
+/** @caps (!fs-ro !try) */
 export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   return xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, true);
 }

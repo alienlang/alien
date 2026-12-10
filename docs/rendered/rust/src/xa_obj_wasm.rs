@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -574,6 +574,29 @@ pub fn xa_obj_wasm_enc_code(fs: Val, acc: Val) -> Val {
     }
 }
 
+/// Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`.
+pub fn xa_obj_wasm_code_spans_loop(fs: Val, off: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fs);
+        let runs = reverse(xa_obj_wasm_local_runs(nth(1, f), 0, 0, None));
+        let hdr = xa_obj_wasm_enc_local_runs(runs, xa_obj_wasm_uleb(xa_obj_wasm_len(runs), None));
+        let hlen = xa_obj_wasm_len(hdr);
+        let blen = xa_obj_wasm_len(nth(2, f));
+        let sz = al_wrap((al_wrap((hlen + blen)) + 1));
+        let suleb = xa_obj_wasm_len(xa_obj_wasm_uleb(sz, None));
+        let cstart = al_wrap((al_wrap((off + suleb)) + hlen));
+        let clen = al_wrap((blen + 1));
+        xa_obj_wasm_code_spans_loop(tail(fs), al_wrap((al_wrap((off + suleb)) + sz)), cons(cons(cstart, clen), acc))
+    }
+}
+
+/// Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs).
+pub fn xa_obj_wasm_code_spans(fs: Val) -> Val {
+    xa_obj_wasm_code_spans_loop(fs, xa_obj_wasm_len(xa_obj_wasm_uleb(xa_obj_wasm_len(fs), None)), None)
+}
+
 /// Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 pub fn xa_obj_wasm_enc_fnames(ns: Val, i: Val, acc: Val) -> Val {
     if ns.is_none() {
@@ -855,6 +878,48 @@ pub fn xa_obj_wasm_pp_inc(m: Val, k: Val) -> Val {
     map_put(m, k, (if c.is_none() { 1 } else { al_wrap((c + 1)) }))
 }
 
+/// True when body stream item `x` is a zero-width `(dbg src)` marker.
+pub fn xa_obj_wasm_pp_dbg_p(x: Val) -> Val {
+    (pairp(x) && al_eq(head(x), sym("dbg")))
+}
+
+/// Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`.
+pub fn xa_obj_wasm_pp_skip_dbg(xs: Val, acc: Val) -> Val {
+    if (pairp(xs) && al_truthy(&(xa_obj_wasm_pp_dbg_p(head(xs))))) {
+        xa_obj_wasm_pp_skip_dbg(tail(xs), cons(head(xs), acc))
+    } else {
+        cons(xs, acc)
+    }
+}
+
+/// Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+pub fn xa_obj_wasm_pp_inv_top(acc: Val) -> Val {
+    xa_obj_wasm_pp_inv_top_loop(acc, None)
+}
+
+/// Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`.
+pub fn xa_obj_wasm_pp_inv_top_loop(acc: Val, ds: Val) -> Val {
+    if (pairp(acc) && al_truthy(&(xa_obj_wasm_pp_dbg_p(head(acc))))) {
+        xa_obj_wasm_pp_inv_top_loop(tail(acc), cons(head(acc), ds))
+    } else {
+        xa_obj_wasm_pp_revcat(ds, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+    }
+}
+
+/// Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+pub fn xa_obj_wasm_pp_drop_top(acc: Val) -> Val {
+    xa_obj_wasm_pp_drop_top_loop(acc, None)
+}
+
+/// Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`.
+pub fn xa_obj_wasm_pp_drop_top_loop(acc: Val, ds: Val) -> Val {
+    if (pairp(acc) && al_truthy(&(xa_obj_wasm_pp_dbg_p(head(acc))))) {
+        xa_obj_wasm_pp_drop_top_loop(tail(acc), cons(head(acc), ds))
+    } else {
+        xa_obj_wasm_pp_revcat(ds, tail(acc))
+    }
+}
+
 /// Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
 pub fn xa_obj_wasm_pp_scan(xs: Val, gets: Val, writes: Val, ntbr: Val, last: Val) -> Val {
     if xs.is_none() {
@@ -862,6 +927,8 @@ pub fn xa_obj_wasm_pp_scan(xs: Val, gets: Val, writes: Val, ntbr: Val, last: Val
     } else if pairp(head(xs)) {
         if al_eq(head(head(xs)), sym("tbr")) {
             xa_obj_wasm_pp_scan(tail(xs), gets, writes, al_wrap((ntbr + 1)), -1)
+        } else if al_eq(head(head(xs)), sym("dbg")) {
+            xa_obj_wasm_pp_scan(tail(xs), gets, writes, ntbr, last)
         } else {
             panic!("{}", concat("xa-obj-wasm: unexpected body placeholder ", head(xs).to_string()));
         }
@@ -882,10 +949,11 @@ pub fn xa_obj_wasm_pp_copy_barrier_p(op: Val) -> Val {
     ((op == 0) || (((op >= 2) && (op <= 15)) || ((op == 18) || ((op == 19) || (op == 25)))))
 }
 
-/// Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+/// Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream.
 pub fn xa_obj_wasm_pp_copy_dst(xs: Val) -> Val {
-    if (pairp(xs) && (!pairp(head(xs))) && (head(xs) == 33)) {
-        xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+    let s = head(xa_obj_wasm_pp_skip_dbg(xs, None));
+    if (pairp(s) && (!pairp(head(s))) && (head(s) == 33)) {
+        xa_obj_wasm_pp_uleb(tail(s), 0, 1)
     } else {
         None
     }
@@ -1073,14 +1141,16 @@ pub fn xa_obj_wasm_pp_match_spg(xs: Val, pend: Val, lp: Val) -> Val {
         if p.is_none() {
             None
         } else {
-            let r1 = head(p);
+            let sk1 = xa_obj_wasm_pp_skip_dbg(head(p), None);
+            let r1 = head(sk1);
             if (pairp(r1) && (!pairp(head(r1))) && (head(r1) == 32)) {
                 let g = xa_obj_wasm_pp_uleb(tail(r1), 0, 1);
-                let r2 = tail(g);
+                let sk2 = xa_obj_wasm_pp_skip_dbg(tail(g), tail(sk1));
+                let r2 = head(sk2);
                 if ((head(g) == pend) && pairp(r2) && (!pairp(head(r2)))) {
                     let sw = xa_obj_wasm_pp_swap_binop(head(r2));
                     if (sw >= 0) {
-                        vec![tail(r2), sw, tail(p)]
+                        vec![tail(r2), sw, xa_obj_wasm_pp_revcat(reverse(tail(sk2)), tail(p))]
                     } else {
                         None
                     }
@@ -1094,17 +1164,22 @@ pub fn xa_obj_wasm_pp_match_spg(xs: Val, pend: Val, lp: Val) -> Val {
     }
 }
 
-/// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+/// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+/// `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
 pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     } else if pairp(head(xs)) {
-        xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+        if al_eq(head(head(xs)), sym("dbg")) {
+            xa_obj_wasm_pp_rw(tail(xs), lp, d, w, pend, lc, cs, cons(head(xs), acc))
+        } else {
+            xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+        }
     } else {
         let spg = xa_obj_wasm_pp_match_spg(xs, pend, lp);
         if (!spg.is_none()) {
             let sw = nth(1, spg);
-            xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, (xa_obj_wasm_pp_inv_cmp(sw) >= 0), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
+            xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, (if (xa_obj_wasm_pp_inv_cmp(sw) >= 0) { 1 } else { 0 }), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
         } else {
             let op = head(xs);
             if (op == 32) {
@@ -1112,14 +1187,16 @@ pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, c
                 let dst = xa_obj_wasm_pp_copy_dst(tail(r));
                 let src = (nth(1, lp)).get(head(r));
                 if ((!dst.is_none()) && al_eq((nth(1, lp)).get(head(dst)), head(r))) {
-                    xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
+                    xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, tail(xa_obj_wasm_pp_skip_dbg(tail(r), acc)))
                 } else {
                     xa_obj_wasm_pp_rw_get(tail(r), (if src.is_none() { head(r) } else { src }), lp, d, w, pend, lc, cs, acc)
                 }
             } else if ((op == 33) || (op == 34)) {
                 xa_obj_wasm_pp_rw_set(op, xa_obj_wasm_pp_uleb(tail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
-            } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
-                xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            } else if ((op == 69) && (lc == 1) && (pend < 0)) {
+                xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_inv_top(acc))
+            } else if ((op == 167) && (lc == 2) && (pend < 0)) {
+                xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_drop_top(acc))
             } else {
                 xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
             }
@@ -1132,22 +1209,22 @@ pub fn xa_obj_wasm_pp_rw_set(op: Val, r: Val, lp: Val, d: Val, w: Val, pend: Val
     let v = head(r);
     let a = xa_obj_wasm_pp_flush(pend, acc);
     if ((nth(0, lp)).get(v).is_none() && (nth(2, lp)).get(v).is_none()) {
-        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, (if (op == 33) { xa_obj_wasm_drop(a) } else { a }))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, (if (op == 33) { xa_obj_wasm_drop(a) } else { a }))
     } else if (op == 33) {
-        xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, a)
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (if (pend < 0) { lc } else { 0 }), cs, a)
     } else {
-        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, a))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, a))
     }
 }
 
 /// Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if (!(v == pend)) {
-        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
     } else if (al_eq((nth(0, lp)).get(v), 1) && (nth(2, lp)).get(v).is_none()) {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
     } else {
-        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, acc))
     }
 }
 
@@ -1155,18 +1232,19 @@ pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val
 pub fn xa_obj_wasm_pp_rw_op(op: Val, xs: Val, lp: Val, d: Val, w: Val, cs: Val, acc: Val) -> Val {
     if ((op == 12) || (op == 13)) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
-        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     } else if (op == 14) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
         let b = xa_obj_wasm_pp_brt(tail(r), al_wrap((head(r) + 1)), d, w, xa_obj_wasm_uleb(head(r), cons(op, acc)));
-        xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, None, cs, tail(b))
+        xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, 0, cs, tail(b))
     } else if ((op == 16) || (op == 18) || (op == 210)) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
-        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cons(head(r), cs), cons(vec![sym("call"), op, head(r)], acc))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cons(head(r), cs), cons(vec![sym("call"), op, head(r)], acc))
     } else {
         let r = xa_obj_wasm_pp_copy_imm(op, xs, cons(op, acc));
         let d2 = (if (((op >= 2) && (op <= 4)) || (op == 6)) { al_wrap((d + 1)) } else { (if (op == 11) { al_wrap((d - 1)) } else { d }) });
-        xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, (xa_obj_wasm_pp_inv_cmp(op) >= 0), cs, tail(r))
+        let lc2 = (if (xa_obj_wasm_pp_inv_cmp(op) >= 0) { 1 } else { (if ((op == 172) || (op == 173)) { 2 } else { 0 }) });
+        xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, lc2, cs, tail(r))
     }
 }
 
@@ -1208,7 +1286,7 @@ pub fn xa_obj_wasm_pp_body_rw(body: Val, np: Val, locals: Val, rv: Val, trap_fn:
     };
     let pre = (if (w == 0) { None } else { (if (w == 1) { xa_obj_wasm_block(64, None) } else { xa_obj_wasm_block((if rv.is_none() { 64 } else { head(rv) }), xa_obj_wasm_block(64, None)) }) });
     let aliased = xa_obj_wasm_pp_aliased_srcs(map_keys(copies), copies, HashMap::new());
-    let r = xa_obj_wasm_pp_rw(body, vec![nth(0, sc), copies, aliased], 0, w, -1, None, None, pre);
+    let r = xa_obj_wasm_pp_rw(body, vec![nth(0, sc), copies, aliased], 0, w, -1, 0, None, pre);
     if (w == 0) {
         r
     } else {
@@ -1289,22 +1367,65 @@ pub fn xa_obj_wasm_pp_fix(rev: Val, remap: Val, lmap: Val, out: Val) -> Val {
         out
     } else if pairp(head(rev)) {
         let x = head(rev);
-        let v = nth(2, x);
-        let n = if al_eq(head(x), sym("loc")) {
-            {
-                let l = lmap.get(v);
-                if l.is_none() {
-                    v
-                } else {
-                    l
-                }
-            }
+        if al_eq(head(x), sym("dbg")) {
+            xa_obj_wasm_pp_fix(tail(rev), remap, lmap, out)
         } else {
-            remap.get(v)
-        };
-        xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, None), out)))
+            let v = nth(2, x);
+            let n = if al_eq(head(x), sym("loc")) {
+                {
+                    let l = lmap.get(v);
+                    if l.is_none() {
+                        v
+                    } else {
+                        l
+                    }
+                }
+            } else {
+                remap.get(v)
+            };
+            xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, None), out)))
+        }
     } else {
         xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(head(rev), out))
+    }
+}
+
+/// Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets.
+pub fn xa_obj_wasm_pp_dbg_offs(ds: Val, total: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        reverse(acc)
+    } else {
+        xa_obj_wasm_pp_dbg_offs(tail(ds), total, cons(cons(al_wrap((total - head(head(ds)))), tail(head(ds))), acc))
+    }
+}
+
+/// Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
+pub fn xa_obj_wasm_pp_fix_dbg(rev: Val, remap: Val, lmap: Val, out: Val, tlen: Val, ds: Val) -> Val {
+    if rev.is_none() {
+        cons(out, xa_obj_wasm_pp_dbg_offs(ds, tlen, None))
+    } else if pairp(head(rev)) {
+        let x = head(rev);
+        if al_eq(head(x), sym("dbg")) {
+            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, out, tlen, cons(cons(tlen, nth(1, x)), ds))
+        } else {
+            let v = nth(2, x);
+            let n = if al_eq(head(x), sym("loc")) {
+                {
+                    let l = lmap.get(v);
+                    if l.is_none() {
+                        v
+                    } else {
+                        l
+                    }
+                }
+            } else {
+                remap.get(v)
+            };
+            let ub = xa_obj_wasm_uleb(n, None);
+            xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(ub, out)), al_wrap((tlen + al_wrap((1 + xa_obj_wasm_len(ub))))), ds)
+        }
+    } else {
+        xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(head(rev), out), al_wrap((tlen + 1)), ds)
     }
 }
 
@@ -1496,6 +1617,47 @@ pub fn xa_obj_wasm_pp_shake(fs: Val, nimp: Val, roots: Val) -> Val {
         let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
         let remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
         cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
+    }
+}
+
+/// Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+pub fn xa_obj_wasm_pp_keep_dbg(fs: Val, i: Val, seen: Val, remap: Val, acc: Val, dacc: Val) -> Val {
+    if fs.is_none() {
+        cons(reverse(acc), reverse(dacc))
+    } else if seen.get(i).is_none() {
+        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc)
+    } else {
+        let f = head(fs);
+        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
+        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+    }
+}
+
+/// Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+pub fn xa_obj_wasm_pp_hot_keep_dbg(es: Val, remap: Val, acc: Val, dacc: Val) -> Val {
+    if es.is_none() {
+        cons(reverse(acc), reverse(dacc))
+    } else {
+        let f = tail(tail(head(es)));
+        let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
+        xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+    }
+}
+
+/// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+pub fn xa_obj_wasm_pp_shake_dbg(fs: Val, nimp: Val, roots: Val) -> Val {
+    let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
+    let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
+    if (al_wrap((nimp + seen.len())) <= 128) {
+        let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
+        let kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None);
+        vec![head(kr), remap, tail(kr)]
+    } else {
+        let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
+        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
+        let remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
+        let kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None);
+        vec![head(kr), remap, tail(kr)]
     }
 }
 

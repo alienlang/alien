@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,7 +11,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -736,6 +735,33 @@ func xaObjWasmEncCode(fs any, acc any) any {
 	}
 }
 
+// Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`.
+func xaObjWasmCodeSpansLoop(fs any, off any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fs)
+		runs := reverse(xaObjWasmLocalRuns(nth(1, f), 0, 0, nil))
+		hdr := xaObjWasmEncLocalRuns(runs, xaObjWasmUleb(xaObjWasmLen(runs), nil))
+		hlen := xaObjWasmLen(hdr)
+		blen := xaObjWasmLen(nth(2, f))
+		sz := alWrap((alWrap((hlen + blen)) + 1))
+		suleb := xaObjWasmLen(xaObjWasmUleb(sz, nil))
+		cstart := alWrap((alWrap((off + suleb)) + hlen))
+		clen := alWrap((blen + 1))
+		return xaObjWasmCodeSpansLoop(
+			alTail(fs),
+			alWrap((alWrap((off + suleb)) + sz)),
+			alCons(alCons(cstart, clen), acc),
+		)
+	}
+}
+
+// Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs).
+func xaObjWasmCodeSpans(fs any) any {
+	return xaObjWasmCodeSpansLoop(fs, xaObjWasmLen(xaObjWasmUleb(xaObjWasmLen(fs), nil)), nil)
+}
+
 // Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 func xaObjWasmEncFnames(ns any, i any, acc any) any {
 	if (ns == nil) {
@@ -1064,6 +1090,48 @@ func xaObjWasmPpInc(m any, k any) any {
 	return alPut(m, k, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }())
 }
 
+// True when body stream item `x` is a zero-width `(dbg src)` marker.
+func xaObjWasmPpDbgP(x any) any {
+	return (pairp(x) && alEq(alHead(x), alSym("dbg")))
+}
+
+// Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`.
+func xaObjWasmPpSkipDbg(xs any, acc any) any {
+	if (pairp(xs) && alTruthy(xaObjWasmPpDbgP(alHead(xs)))) {
+		return xaObjWasmPpSkipDbg(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		return alCons(xs, acc)
+	}
+}
+
+// Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+func xaObjWasmPpInvTop(acc any) any {
+	return xaObjWasmPpInvTopLoop(acc, nil)
+}
+
+// Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`.
+func xaObjWasmPpInvTopLoop(acc any, ds any) any {
+	if (pairp(acc) && alTruthy(xaObjWasmPpDbgP(alHead(acc)))) {
+		return xaObjWasmPpInvTopLoop(alTail(acc), alCons(alHead(acc), ds))
+	} else {
+		return xaObjWasmPpRevcat(ds, alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)))
+	}
+}
+
+// Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+func xaObjWasmPpDropTop(acc any) any {
+	return xaObjWasmPpDropTopLoop(acc, nil)
+}
+
+// Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`.
+func xaObjWasmPpDropTopLoop(acc any, ds any) any {
+	if (pairp(acc) && alTruthy(xaObjWasmPpDbgP(alHead(acc)))) {
+		return xaObjWasmPpDropTopLoop(alTail(acc), alCons(alHead(acc), ds))
+	} else {
+		return xaObjWasmPpRevcat(ds, alTail(acc))
+	}
+}
+
 // Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
 func xaObjWasmPpScan(xs any, gets any, writes any, ntbr any, last any) any {
 	if (xs == nil) {
@@ -1071,6 +1139,8 @@ func xaObjWasmPpScan(xs any, gets any, writes any, ntbr any, last any) any {
 	} else if pairp(alHead(xs)) {
 		if alEq(alHead(alHead(xs)), alSym("tbr")) {
 			return xaObjWasmPpScan(alTail(xs), gets, writes, alWrap((ntbr + 1)), -1)
+		} else if alEq(alHead(alHead(xs)), alSym("dbg")) {
+			return xaObjWasmPpScan(alTail(xs), gets, writes, ntbr, last)
 		} else {
 			panic(alCat("xa-obj-wasm: unexpected body placeholder ", alStr(alHead(xs))))
 		}
@@ -1097,10 +1167,11 @@ func xaObjWasmPpCopyBarrierP(op any) any {
 	return ((op == 0) || ((op >= 2) && (op <= 15)) || (op == 18) || (op == 19) || (op == 25))
 }
 
-// Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+// Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream.
 func xaObjWasmPpCopyDst(xs any) any {
-	if (pairp(xs) && (!pairp(alHead(xs))) && (alHead(xs) == 33)) {
-		return xaObjWasmPpUleb(alTail(xs), 0, 1)
+	s := alHead(xaObjWasmPpSkipDbg(xs, nil))
+	if (pairp(s) && (!pairp(alHead(s))) && (alHead(s) == 33)) {
+		return xaObjWasmPpUleb(alTail(s), 0, 1)
 	} else {
 		return nil
 	}
@@ -1330,14 +1401,16 @@ func xaObjWasmPpMatchSpg(xs any, pend any, lp any) any {
 		if (p == nil) {
 			return nil
 		} else {
-			r1 := alHead(p)
+			sk1 := xaObjWasmPpSkipDbg(alHead(p), nil)
+			r1 := alHead(sk1)
 			if (pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 32)) {
 				g := xaObjWasmPpUleb(alTail(r1), 0, 1)
-				r2 := alTail(g)
+				sk2 := xaObjWasmPpSkipDbg(alTail(g), alTail(sk1))
+				r2 := alHead(sk2)
 				if ((alHead(g) == pend) && pairp(r2) && (!pairp(alHead(r2)))) {
 					sw := xaObjWasmPpSwapBinop(alHead(r2))
 					if (sw >= 0) {
-						return []any{alTail(r2), sw, alTail(p)}
+						return []any{alTail(r2), sw, xaObjWasmPpRevcat(reverse(alTail(sk2)), alTail(p))}
 					} else {
 						return nil
 					}
@@ -1351,21 +1424,26 @@ func xaObjWasmPpMatchSpg(xs any, pend any, lp any) any {
 	}
 }
 
-// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+// `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
 func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
 	if (xs == nil) {
 		return alCons(xaObjWasmPpFlush(pend, acc), cs)
 	} else if pairp(alHead(xs)) {
-		return xaObjWasmPpRw(
-			alTail(xs),
-			lp,
-			d,
-			w,
-			-1,
-			nil,
-			cs,
-			xaObjWasmBrIf(alWrap((d + alWrap((w - 1)))), xaObjWasmPpFlush(pend, acc)),
-		)
+		if alEq(alHead(alHead(xs)), alSym("dbg")) {
+			return xaObjWasmPpRw(alTail(xs), lp, d, w, pend, lc, cs, alCons(alHead(xs), acc))
+		} else {
+			return xaObjWasmPpRw(
+				alTail(xs),
+				lp,
+				d,
+				w,
+				-1,
+				0,
+				cs,
+				xaObjWasmBrIf(alWrap((d + alWrap((w - 1)))), xaObjWasmPpFlush(pend, acc)),
+			)
+		}
 	} else {
 		spg := xaObjWasmPpMatchSpg(xs, pend, lp)
 		if (!(spg == nil)) {
@@ -1376,7 +1454,7 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 				d,
 				w,
 				-1,
-				(xaObjWasmPpInvCmp(sw) >= 0),
+				func() any { if (xaObjWasmPpInvCmp(sw) >= 0) { return 1 }; return 0 }(),
 				cs,
 				alCons(sw, xaObjWasmPpRevcat(reverse(nth(2, spg)), acc)),
 			)
@@ -1387,7 +1465,7 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 				dst := xaObjWasmPpCopyDst(alTail(r))
 				src := alGet(nth(1, lp), alHead(r))
 				if ((!(dst == nil)) && alEq(alGet(nth(1, lp), alHead(dst)), alHead(r))) {
-					return xaObjWasmPpRw(alTail(dst), lp, d, w, pend, lc, cs, acc)
+					return xaObjWasmPpRw(alTail(dst), lp, d, w, pend, lc, cs, alTail(xaObjWasmPpSkipDbg(alTail(r), acc)))
 				} else {
 					return xaObjWasmPpRwGet(
 						alTail(r),
@@ -1403,17 +1481,10 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 				}
 			} else if ((op == 33) || (op == 34)) {
 				return xaObjWasmPpRwSet(op, xaObjWasmPpUleb(alTail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
-			} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
-				return xaObjWasmPpRw(
-					alTail(xs),
-					lp,
-					d,
-					w,
-					-1,
-					nil,
-					cs,
-					alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)),
-				)
+			} else if ((op == 69) && (lc == 1) && (pend < 0)) {
+				return xaObjWasmPpRw(alTail(xs), lp, d, w, -1, 0, cs, xaObjWasmPpInvTop(acc))
+			} else if ((op == 167) && (lc == 2) && (pend < 0)) {
+				return xaObjWasmPpRw(alTail(xs), lp, d, w, -1, 0, cs, xaObjWasmPpDropTop(acc))
 			} else {
 				return xaObjWasmPpRwOp(op, alTail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc))
 			}
@@ -1432,25 +1503,34 @@ func xaObjWasmPpRwSet(op any, r any, lp any, d any, w any, pend any, lc any, cs 
 			d,
 			w,
 			-1,
-			nil,
+			0,
 			cs,
 			func() any { if (op == 33) { return xaObjWasmDrop(a) }; return a }(),
 		)
 	} else if (op == 33) {
-		return xaObjWasmPpRw(alTail(r), lp, d, w, v, alAnd(lc, func() any { return (pend < 0) }), cs, a)
+		return xaObjWasmPpRw(
+			alTail(r),
+			lp,
+			d,
+			w,
+			v,
+			func() any { if (pend < 0) { return lc }; return 0 }(),
+			cs,
+			a,
+		)
 	} else {
-		return xaObjWasmPpRw(alTail(r), lp, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, a))
+		return xaObjWasmPpRw(alTail(r), lp, d, w, -1, 0, cs, xaObjWasmPpLop(34, v, a))
 	}
 }
 
 // Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 func xaObjWasmPpRwGet(xs any, v any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
 	if (!(v == pend)) {
-		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)))
+		return xaObjWasmPpRw(xs, lp, d, w, -1, 0, cs, xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)))
 	} else if (alEq(alGet(nth(0, lp), v), 1) && (alGet(nth(2, lp), v) == nil)) {
 		return xaObjWasmPpRw(xs, lp, d, w, -1, lc, cs, acc)
 	} else {
-		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, acc))
+		return xaObjWasmPpRw(xs, lp, d, w, -1, 0, cs, xaObjWasmPpLop(34, v, acc))
 	}
 }
 
@@ -1464,7 +1544,7 @@ func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any 
 			d,
 			w,
 			-1,
-			nil,
+			0,
 			cs,
 			xaObjWasmUleb(xaObjWasmPpLbl(alHead(r), d, w), alCons(op, acc)),
 		)
@@ -1477,7 +1557,7 @@ func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any 
 			w,
 			xaObjWasmUleb(alHead(r), alCons(op, acc)),
 		)
-		return xaObjWasmPpRw(alHead(b), lp, d, w, -1, nil, cs, alTail(b))
+		return xaObjWasmPpRw(alHead(b), lp, d, w, -1, 0, cs, alTail(b))
 	} else if ((op == 16) || (op == 18) || (op == 210)) {
 		r := xaObjWasmPpUleb(xs, 0, 1)
 		return xaObjWasmPpRw(
@@ -1486,7 +1566,7 @@ func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any 
 			d,
 			w,
 			-1,
-			nil,
+			0,
 			alCons(alHead(r), cs),
 			alCons([]any{alSym("call"), op, alHead(r)}, acc),
 		)
@@ -1501,7 +1581,16 @@ func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any 
 				return d
 			}
 		}()
-		return xaObjWasmPpRw(alHead(r), lp, d2, w, -1, (xaObjWasmPpInvCmp(op) >= 0), cs, alTail(r))
+		lc2 := func() any {
+			if (xaObjWasmPpInvCmp(op) >= 0) {
+				return 1
+			} else if ((op == 172) || (op == 173)) {
+				return 2
+			} else {
+				return 0
+			}
+		}()
+		return xaObjWasmPpRw(alHead(r), lp, d2, w, -1, lc2, cs, alTail(r))
 	}
 }
 
@@ -1555,7 +1644,7 @@ func xaObjWasmPpBodyRw(body any, np any, locals any, rv any, trapFn any) any {
 		}
 	}()
 	aliased := xaObjWasmPpAliasedSrcs(mapKeys(copies), copies, map[any]any{})
-	r := xaObjWasmPpRw(body, []any{nth(0, sc), copies, aliased}, 0, w, -1, nil, nil, pre)
+	r := xaObjWasmPpRw(body, []any{nth(0, sc), copies, aliased}, 0, w, -1, 0, nil, pre)
 	if (w == 0) {
 		return r
 	} else {
@@ -1642,27 +1731,81 @@ func xaObjWasmPpFix(rev any, remap any, lmap any, out any) any {
 		return out
 	} else if pairp(alHead(rev)) {
 		x := alHead(rev)
-		v := nth(2, x)
-		n := func() any {
-			if alEq(alHead(x), alSym("loc")) {
-				l := alGet(lmap, v)
-				if (l == nil) {
-					return v
+		if alEq(alHead(x), alSym("dbg")) {
+			return xaObjWasmPpFix(alTail(rev), remap, lmap, out)
+		} else {
+			v := nth(2, x)
+			n := func() any {
+				if alEq(alHead(x), alSym("loc")) {
+					l := alGet(lmap, v)
+					if (l == nil) {
+						return v
+					} else {
+						return l
+					}
 				} else {
-					return l
+					return alGet(remap, v)
 				}
-			} else {
-				return alGet(remap, v)
-			}
-		}()
-		return xaObjWasmPpFix(
-			alTail(rev),
-			remap,
-			lmap,
-			alCons(nth(1, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, nil), out)),
-		)
+			}()
+			return xaObjWasmPpFix(
+				alTail(rev),
+				remap,
+				lmap,
+				alCons(nth(1, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, nil), out)),
+			)
+		}
 	} else {
 		return xaObjWasmPpFix(alTail(rev), remap, lmap, alCons(alHead(rev), out))
+	}
+}
+
+// Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets.
+func xaObjWasmPpDbgOffs(ds any, total any, acc any) any {
+	if (ds == nil) {
+		return reverse(acc)
+	} else {
+		return xaObjWasmPpDbgOffs(
+			alTail(ds),
+			total,
+			alCons(alCons(alWrap((total - alHead(alHead(ds)))), alTail(alHead(ds))), acc),
+		)
+	}
+}
+
+// Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
+func xaObjWasmPpFixDbg(rev any, remap any, lmap any, out any, tlen any, ds any) any {
+	if (rev == nil) {
+		return alCons(out, xaObjWasmPpDbgOffs(ds, tlen, nil))
+	} else if pairp(alHead(rev)) {
+		x := alHead(rev)
+		if alEq(alHead(x), alSym("dbg")) {
+			return xaObjWasmPpFixDbg(alTail(rev), remap, lmap, out, tlen, alCons(alCons(tlen, nth(1, x)), ds))
+		} else {
+			v := nth(2, x)
+			n := func() any {
+				if alEq(alHead(x), alSym("loc")) {
+					l := alGet(lmap, v)
+					if (l == nil) {
+						return v
+					} else {
+						return l
+					}
+				} else {
+					return alGet(remap, v)
+				}
+			}()
+			ub := xaObjWasmUleb(n, nil)
+			return xaObjWasmPpFixDbg(
+				alTail(rev),
+				remap,
+				lmap,
+				alCons(nth(1, x), xaObjWasmPpRevcat(ub, out)),
+				alWrap((tlen + alWrap((1 + xaObjWasmLen(ub))))),
+				ds,
+			)
+		}
+	} else {
+		return xaObjWasmPpFixDbg(alTail(rev), remap, lmap, alCons(alHead(rev), out), alWrap((tlen + 1)), ds)
 	}
 }
 
@@ -1883,6 +2026,59 @@ func xaObjWasmPpShake(fs any, nimp any, roots any) any {
 		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
 		remap := xaObjWasmPpHotRenum(sorted, nimp, impM)
 		return alCons(xaObjWasmPpHotKeep(sorted, remap, nil), remap)
+	}
+}
+
+// Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+func xaObjWasmPpKeepDbg(fs any, i any, seen any, remap any, acc any, dacc any) any {
+	if (fs == nil) {
+		return alCons(reverse(acc), reverse(dacc))
+	} else if (alGet(seen, i) == nil) {
+		return xaObjWasmPpKeepDbg(alTail(fs), alWrap((i + 1)), seen, remap, acc, dacc)
+	} else {
+		f := alHead(fs)
+		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
+		return xaObjWasmPpKeepDbg(
+			alTail(fs),
+			alWrap((i + 1)),
+			seen,
+			remap,
+			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
+			alCons(alTail(fxr), dacc),
+		)
+	}
+}
+
+// Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+func xaObjWasmPpHotKeepDbg(es any, remap any, acc any, dacc any) any {
+	if (es == nil) {
+		return alCons(reverse(acc), reverse(dacc))
+	} else {
+		f := alTail(alTail(alHead(es)))
+		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
+		return xaObjWasmPpHotKeepDbg(
+			alTail(es),
+			remap,
+			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
+			alCons(alTail(fxr), dacc),
+		)
+	}
+}
+
+// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+func xaObjWasmPpShakeDbg(fs any, nimp any, roots any) any {
+	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
+	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
+	if (alWrap((nimp + alLen(seen))) <= 128) {
+		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
+		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil)
+		return []any{alHead(kr), remap, alTail(kr)}
+	} else {
+		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+		remap := xaObjWasmPpHotRenum(sorted, nimp, impM)
+		kr := xaObjWasmPpHotKeepDbg(sorted, remap, nil, nil)
+		return []any{alHead(kr), remap, alTail(kr)}
 	}
 }
 

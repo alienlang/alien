@@ -2977,7 +2977,7 @@ xa_compile_air_obj_opts(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, Modma
 
 %% Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 %% `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-% !caps: (!io !try !jit)
+% !caps: (!io !fs-ro !try !jit)
 xa_obj_prep_lmod(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, AllowStash) ->
     xa_obj_prep_lmod_fpc(
         Forms,
@@ -3071,13 +3071,21 @@ xa_obj_lower_cmod_par(Cmod, TopFn) ->
     end.
 
 %% `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-% !caps: (!io !try !jit)
+% !caps: (!io !fs-ro !try !jit)
 xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, AllowStash, FpContract) ->
     MtOpts = xa_mt_opts_mk_cli(Td, true, LibP, Pfx, Minos, Sdk, xa_be_a64_cli_lse_p()),
-    Cmod0 = xa_xao_cmod_fp_contract_mode(
+    Cmod0a = xa_xao_cmod_fp_contract_mode(
         xa_air_prep_cmod_mt_stash(Forms, CapsStr, Shk, O2, Contracts, TcMode, MtOpts, AllowStash),
         FpContract
     ),
+    Wdbg = case (al_truthy(xa_tgt_wasm_p(Td)) andalso (not al_null(al_nth(8, Td)))) of
+        true -> maps:get("dbg", al_nth(8, Td), nil);
+        false -> nil
+    end,
+    Cmod0 = case (Wdbg =:= nil orelse Wdbg =:= []) of
+        true -> Cmod0a;
+        false -> xa_cmod_upd(Cmod0a, ':dbg', xa_dws_ctx(al_nth(1, Wdbg)))
+    end,
     Ffi = xa_cmod_ffi(Cmod0),
     Exts = case (is_list(Ffi) andalso Ffi =/= []) of
         true -> al_car(Ffi);
@@ -3813,8 +3821,20 @@ xa_compile_air_obj_cli() ->
         true -> xa_dwarf_obj_cli_dbg(Opts);
         false -> nil
     end,
-    Td = case (not (Wo =:= nil orelse Wo =:= [])) of
-        true -> xa_append_fast(Td0, [Wo]);
+    Wdbg = case (al_truthy(xa_tgt_wasm_p(Td0)) andalso (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of
+        true -> xa_dwarf_obj_cli_dbg(Opts);
+        false -> nil
+    end,
+    Wo1 = case (Wdbg =:= nil orelse Wdbg =:= []) of
+        true -> Wo;
+        false ->
+            al_put(case (Wo =:= nil orelse Wo =:= []) of
+    true -> #{};
+    false -> Wo
+end, "dbg", Wdbg)
+    end,
+    Td = case (not (Wo1 =:= nil orelse Wo1 =:= [])) of
+        true -> xa_append_fast(Td0, [Wo1]);
         false -> case (not (Adbg =:= nil orelse Adbg =:= [])) of
             true -> xa_append_fast(Td0, [Adbg]);
             false -> Td0
@@ -3858,7 +3878,7 @@ xa_compile_air_obj_cli() ->
         maps:get("verify-ir", Opts, nil),
         maps:get("fp-contract", Opts, nil)
     ),
-    case al_truthy(xa_tgt_coff_p(Td0)) of
+    case (al_truthy(xa_tgt_coff_p(Td0)) orelse al_truthy(xa_tgt_wasm_p(Td0))) of
         true -> 0;
         false -> xa_dwarf_obj_cli_post(Opts, OutObj)
     end.

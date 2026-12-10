@@ -343,8 +343,9 @@ def xac_debug_info_err(opts: XacOpts) -> Any:
     elif (al_truthy(xac_non_x64_target_p(opts)) and
         (not al_truthy(xac_a64_target_p(opts))) and
         (not al_truthy(xac_apple_target_p(opts))) and
-        (not al_truthy(xac_windows_target_p(opts)))):
-        return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)")
+        (not al_truthy(xac_windows_target_p(opts))) and
+        (not al_truthy(xac_wasm_target_p(opts)))):
+        return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
     elif (al_truthy(xac_apple_target_p(opts)) and
         ((not (opts.get("link-exe") is None)) or
             (not (opts.get("link-shared") is None)) or

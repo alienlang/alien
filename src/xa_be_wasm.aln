@@ -1863,12 +1863,28 @@
                        (xa-obj-wasm-op 106) (xa-obj-wasm-op 173)
                        (xa-obj-wasm-call (xa-be-wasm-fidx "rt_b_vec" mc)))))
            (xa-be-wasm-q-work rest fx mc (xa-be-wasm-slot-put d call fx acc))))
+        ((eq op 'vset)
+         (let ((a1 (->> acc
+                     (xa-be-wasm-slot-get d fx)
+                     (xa-obj-wasm-i64-const (fx+ 11 (fx* 8 qv)))
+                     (xa-obj-wasm-op 124)
+                     (xa-be-wasm-slot-get (fx+ d 1) fx)
+                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_rem_slot" mc)))))
+           (xa-be-wasm-q-work rest fx mc a1)))
         ((fx>= d (get fx "N")) (error "unsupported on wasm32: quoted literal exceeds startup shadow slots"))
         ((and (pairp qv) (eq (car qv) '__xa_vec_lit))
          (let ((n (xa-list-len (cdr qv))))
-           (if (fx>= (fx+ d n) (get fx "N"))
-             (error "unsupported on wasm32: quoted vector exceeds startup shadow slots")
-             (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (cons (list 'vec d n) rest)) fx mc acc))))
+           (cond
+             ((fx>= n 32)
+              (if (fx>= (fx+ d 1) (get fx "N"))
+                (error "unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                (let* ((alloc (->> nil (xa-obj-wasm-i64-const n)
+                                (xa-obj-wasm-call (xa-be-wasm-fidx "rt_w2p_alloc_vec_nil" mc))))
+                       (a1 (xa-be-wasm-slot-put d alloc fx acc)))
+                  (xa-be-wasm-q-work (xa-be-wasm-q-vec-fill (reverse (cdr qv)) d (fx- n 1) rest) fx mc a1))))
+             ((fx>= (fx+ d n) (get fx "N"))
+              (error "unsupported on wasm32: quoted vector exceeds startup shadow slots"))
+             (t (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (cons (list 'vec d n) rest)) fx mc acc)))))
         ((and (pairp qv) (eq (car qv) '__xa_map_lit))
          (xa-be-wasm-q-work (cons (list 'visit (fx+ d 1) (cdr qv)) (cons (list 'map d nil) rest)) fx mc acc))
         ((pairp qv)
@@ -1882,38 +1898,6 @@
 (def xa-be-wasm-qbuild (qv d fx mc acc)
   (xa-be-wasm-q-work (list (list 'visit d qv)) fx mc acc))
 
-;; Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)).
-(def xa-be-wasm-init-syms (symord mc acc)
-  (if (null symord)
-    acc
-    (let* ((ent (car symord))
-           (cm (get mc "cmod"))
-           (slbl (xa-obj-sym "xsym_" (car ent) cm))
-           (nlbl (xa-obj-sym "xsymn_" (car ent) cm)))
-      (xa-be-wasm-init-syms (cdr symord) mc
-        (->> acc
-          (xa-be-wasm-addr32 slbl 0)
-          (xa-be-wasm-addr64 nlbl 0)
-          (xa-obj-wasm-i64-const (len (cdr ent)))
-          (xa-obj-wasm-call (xa-be-wasm-fidx "rt_intern_buf" mc))
-          (xa-obj-wasm-mem 55 3 0))))))
-
-;; Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)).
-(def xa-be-wasm-init-bigs (bigord mc acc)
-  (if (null bigord)
-    acc
-    (let* ((ent (car bigord))
-           (cm (get mc "cmod"))
-           (blbl (xa-obj-sym "xbig_" (car ent) cm))
-           (nlbl (xa-obj-sym "xbign_" (car ent) cm)))
-      (xa-be-wasm-init-bigs (cdr bigord) mc
-        (->> acc
-          (xa-be-wasm-addr32 blbl 0)
-          (xa-be-wasm-addr64 nlbl 0)
-          (xa-obj-wasm-i64-const (len (cdr ent)))
-          (xa-obj-wasm-call (xa-be-wasm-fidx "rt_cstr_to_num" mc))
-          (xa-obj-wasm-mem 55 3 0))))))
-
 ;; Emit construction of every quoted aggregate into its xq_N slot.
 (def xa-be-wasm-init-quotes (quos fx mc acc)
   (if (null quos)
@@ -1926,26 +1910,6 @@
                  (xa-be-wasm-slot-get 0 fx)
                  (xa-obj-wasm-mem 55 3 0))))
       (xa-be-wasm-init-quotes (cdr quos) fx (cdr r) a1))))
-
-;; Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc).
-(def xa-be-wasm-gen-init-program (top-fn mc0)
-  (let* ((mc (xa-be-wasm-q-intern-all (xa-cmod-xcmquos (get mc0 "cmod")) mc0))
-         (cm (get mc "cmod"))
-         (fx (xa-be-wasm-gen-fx 0 256))
-         (a0 (xa-be-wasm-pro fx mc nil))
-         (a1 (xa-be-wasm-init-syms (reverse (xa-cmod-xcmsymord cm)) mc a0))
-         (a2 (xa-be-wasm-init-bigs (reverse (xa-cmod-xcmbigord cm)) mc a1))
-         (r3 (xa-be-wasm-init-quotes (reverse (xa-cmod-xcmquos cm)) fx mc a2))
-         (mc3 (cdr r3))
-         (has-top (and (not (null (xa-cmod-xcmtops (get mc3 "cmod")))) (not (null (xa-be-wasm-fn-info top-fn mc3)))))
-         (a4
-           (if has-top
-             (let* ((a (xa-obj-wasm-call (xa-be-wasm-fidx top-fn mc3) (car r3)))
-                    (info (xa-be-wasm-fn-info top-fn mc3)))
-               (if (null (xa-be-wasm-info-rvt info)) a (xa-obj-wasm-drop (xa-be-wasm-call-legacy info a))))
-             (car r3)))
-         (a5 (xa-be-wasm-epi fx mc a4)))
-    (cons (list "xa_init_program" nil nil (xa-be-wasm-gen-locals) a5) mc3)))
 
 ;; Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
 ;; recorded in mc, program init).
@@ -2567,7 +2531,7 @@
 
 ;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
-(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p)
+(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p) (!fs-ro !try)
   (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
          (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
@@ -2680,29 +2644,31 @@
          (nthunk (get mc6 "nthunk"))
          (tslots (xa-be-wasm-iota-from thunk-base nthunk nil))
          ;; drop functions that no export, closure table slot, or unshaken user root reaches, renumbering calls, exports and slots
-         (shk (xa-obj-wasm-pp-shake (nth 0 fin) nimp (xa-append-fast tslots root-fidxs)))
-         (remap (cdr shk))
+         (dbg (xa-be-wasm-o mc6 "dbg"))
+         (shk-roots (xa-append-fast tslots root-fidxs))
+         (shk (if (null dbg) (xa-obj-wasm-pp-shake (nth 0 fin) nimp shk-roots)
+                (xa-obj-wasm-pp-shake-dbg (nth 0 fin) nimp shk-roots)))
+         (shk-fns (car shk))
+         (remap (if (null dbg) (cdr shk) (nth 1 shk)))
+         (dbg-rows (if (null dbg) nil (nth 2 shk)))
          (exports (xa-be-wasm-remap-exports exports0 remap nil))
-         (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) (car shk)))
-         (spec (list (cons 'types (nth 0 types))
-                     (cons 'imports (nth 1 types))
-                     (cons 'funcs (nth 2 types))
+         (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
+         (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
+         (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 2 types))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
                      (cons 'memory (if imp-mem nil (list init-pages max-pages)))
                      (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
                      (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
                      (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
-                     (cons 'exports exports)
-                     (cons 'start nil)
+                     (cons 'exports exports) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil
-                                    (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
-                                      0 remap nil))))))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
+                     (cons 'customs (xa-be-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows nimp (cdr r0) (cdr r1) remap dbg)))))
     (xa-obj-wasm-emit spec)))
 
 ;; Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes) (!fs-ro !try)
   (xa-be-wasm-compile-mod-opts cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes t))
 
 ;; Encoder import entries with interned type indices.

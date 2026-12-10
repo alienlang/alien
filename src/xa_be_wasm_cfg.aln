@@ -634,7 +634,11 @@
          (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery")))))
       (t nil))))
 
-;; Extract `(list base-var const-off width is-load)` for a fixed-offset `l.load*`/`l.store*`, or `nil`.
+;; Key string for an indexed `l.loadx`/`l.storex` access `(base, idx, scale)` in `mchk` maps (NUL-separated).
+(def- xa-be-wasm-mchk-xkey (bnm inm sc)
+  (cat (str bnm) (cat (bytes-byte 0) (cat (str inm) (cat (bytes-byte 0) (str sc))))))
+
+;; Extract `(list key const-off width is-load)` for a fixed-offset or indexed `l.load*`/`l.store*`, or `nil`.
 (def- xa-be-wasm-mchk-access (ins valtbl)
   (let ((op (str (xa-air-inst-op ins))))
     (cond
@@ -648,7 +652,7 @@
               (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty)))
          (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag off) 'imm-i)
                   (>= (xa-air-v-op-arg1 off) -2147483648) (<= (xa-air-v-op-arg1 off) 2147483647))
-           (list (xa-air-v-op-arg1 bop) (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) t)
+           (list (str (xa-air-v-op-arg1 bop)) (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) t)
            nil)))
       ((or (equal op "l.store") (equal op "l.store.rel") (equal op "l.store.sc"))
        (let* ((args (xa-air-inst-args ins))
@@ -660,7 +664,36 @@
               (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-op-type vop valtbl)) ty)))
          (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag off) 'imm-i)
                   (>= (xa-air-v-op-arg1 off) -2147483648) (<= (xa-air-v-op-arg1 off) 2147483647))
-           (list (xa-air-v-op-arg1 bop) (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) nil)
+           (list (str (xa-air-v-op-arg1 bop)) (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) nil)
+           nil)))
+      ((equal op "l.loadx")
+       (let* ((args (xa-air-inst-args ins))
+              (ty (xa-be-wasm-imm-type args))
+              (rest (if (null ty) args (cdr args)))
+              (bop (nth 0 rest)) (iop (nth 1 rest)) (sop (nth 2 rest))
+              (off (if (fx>= (xa-list-len rest) 4) (nth 3 rest) (list 'imm-i 0)))
+              (d (car (xa-air-inst-dsts ins)))
+              (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty)))
+         (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag iop) 'var)
+                  (eq (xa-air-v-op-tag sop) 'imm-i) (eq (xa-air-v-op-tag off) 'imm-i)
+                  (>= (xa-air-v-op-arg1 off) -2147483648) (<= (xa-air-v-op-arg1 off) 2147483647))
+           (list (xa-be-wasm-mchk-xkey (xa-air-v-op-arg1 bop) (xa-air-v-op-arg1 iop) (xa-air-v-op-arg1 sop))
+                 (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) nil)
+           nil)))
+      ((equal op "l.storex")
+       (let* ((args (xa-air-inst-args ins))
+              (ty (xa-be-wasm-imm-type args))
+              (rest (if (null ty) args (cdr args)))
+              (n (xa-list-len rest))
+              (bop (nth 0 rest)) (iop (nth 1 rest)) (sop (nth 2 rest))
+              (off (if (fx>= n 5) (nth 3 rest) (list 'imm-i 0)))
+              (vop (nth (fx- n 1) rest))
+              (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-op-type vop valtbl)) ty)))
+         (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag iop) 'var)
+                  (eq (xa-air-v-op-tag sop) 'imm-i) (eq (xa-air-v-op-tag off) 'imm-i)
+                  (>= (xa-air-v-op-arg1 off) -2147483648) (<= (xa-air-v-op-arg1 off) 2147483647))
+           (list (xa-be-wasm-mchk-xkey (xa-air-v-op-arg1 bop) (xa-air-v-op-arg1 iop) (xa-air-v-op-arg1 sop))
+                 (xa-air-v-op-arg1 off) (xa-be-wasm-mem-width mty) nil)
            nil)))
       (t nil))))
 
@@ -864,11 +897,30 @@
                 (xa-obj-wasm-op 167))
               (cdr r3))))))
 
-;; Push an already-proven-safe i32 address `(wrap(base) + k) mod 2^32` (zero bounds check, exact for all 64-bit bases).
+;; Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops).
 (def- xa-be-wasm-unchecked-addr (base k fx mc acc)
   (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
          (a1 (xa-obj-wasm-op 167 (car r0))))
-    (cons (if (= k 0) a1 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const k a1))) (cdr r0))))
+    (cons (if (and (>= k 0) (<= k 4096)) a1 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const k a1))) (cdr r0))))
+
+;; Memarg offset paired with `xa-be-wasm-unchecked-addr` / `xa-be-wasm-unchecked-addrx`.
+(def- xa-be-wasm-unchecked-moff (k) (if (and (>= k 0) (<= k 4096)) k 0))
+
+;; Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+(def- xa-be-wasm-unchecked-addrx (base idx scale k fx mc acc)
+  (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
+         (a0 (xa-obj-wasm-op 167 (car r0)))
+         (r1 (xa-be-wasm-op idx 126 nil fx (cdr r0) a0))
+         (a1 (xa-obj-wasm-op 167 (car r1)))
+         (sk (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) 0))
+         (a2 (cond
+               ((= sk 1) a1)
+               ((= sk 2) (xa-obj-wasm-op 116 (xa-obj-wasm-i32-const 1 a1)))
+               ((= sk 4) (xa-obj-wasm-op 116 (xa-obj-wasm-i32-const 2 a1)))
+               ((= sk 8) (xa-obj-wasm-op 116 (xa-obj-wasm-i32-const 3 a1)))
+               (t (xa-obj-wasm-op 108 (xa-obj-wasm-i32-const sk a1)))))
+         (a3 (xa-obj-wasm-op 106 a2)))
+    (cons (if (and (>= k 0) (<= k 4096)) a3 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const k a3))) (cdr r1))))
 
 ;; Check coalesced span `[base + k-min, base + k-min + span)` once and return biased i32 `wrap(base + k-min - 4096)`.
 (def- xa-be-wasm-span-addr (base k-min span fx mc acc)
@@ -898,8 +950,10 @@
          (spans (get fx "mchk-span")))
     (cond
       ((and (not (null skip)) (not (null (get skip key))))
-       (let ((r (xa-be-wasm-unchecked-addr (nth 0 rest) (xa-air-v-op-arg1 off) fx mc acc)))
-         (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r)))
+       (let* ((k (xa-air-v-op-arg1 off))
+              (r (xa-be-wasm-unchecked-addr (nth 0 rest) k fx mc acc)))
+         (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx
+                 (xa-be-wasm-load-ty-o mty (xa-be-wasm-unchecked-moff k) (car r)))
                (cdr r))))
       ((and (not (null spans)) (not (null (get spans key))))
        (let* ((sp (get spans key))
@@ -926,44 +980,62 @@
          (skip (get fx "mchk-skip")))
     (cond
       ((and (not (null skip)) (not (null (get skip key))))
-       (let* ((r0 (xa-be-wasm-unchecked-addr (nth 0 rest) (xa-air-v-op-arg1 off) fx mc acc))
+       (let* ((k (xa-air-v-op-arg1 off))
+              (r0 (xa-be-wasm-unchecked-addr (nth 0 rest) k fx mc acc))
               (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
-         (cons (xa-be-wasm-store-ty mty (car r1)) (cdr r1))))
+         (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-unchecked-moff k) (car r1)) (cdr r1))))
       ((xa-be-wasm-inline-mem-p bi fx mc)
        (let* ((r0 (xa-be-wasm-addr-inline (nth 0 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
               (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
          (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1))))
       (t (xa-be-wasm-emit-store ins fx mc acc)))))
 
-;; Optimized `l.loadx` lowering: inlines biased indexed bounds checks inside hot non-compact loops.
-(def xa-be-wasm-emit-loadx-opt (ins bi fx mc acc)
-  (if (not (xa-be-wasm-inline-mem-p bi fx mc))
-    (xa-be-wasm-emit-loadx-diet ins fx mc acc)
-    (let* ((args (xa-air-inst-args ins))
-           (ty (xa-be-wasm-imm-type args))
-           (rest (if (null ty) args (cdr args)))
-           (d (car (xa-air-inst-dsts ins)))
-           (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty))
-           (off (if (fx>= (xa-list-len rest) 4) (nth 3 rest) (list 'imm-i 0)))
-           (r (xa-be-wasm-addrx-inline (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc)))
-      (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx
-              (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r)))
-            (cdr r)))))
+;; Optimized `l.loadx` lowering: skips dominated redundant indexed checks and inlines checks in hot loops.
+(def xa-be-wasm-emit-loadx-opt (ins bi ii fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (ty (xa-be-wasm-imm-type args))
+         (rest (if (null ty) args (cdr args)))
+         (d (car (xa-air-inst-dsts ins)))
+         (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-dst-type d)) ty))
+         (off (if (fx>= (xa-list-len rest) 4) (nth 3 rest) (list 'imm-i 0)))
+         (key (fx+ (fx* bi 4294967296) ii))
+         (skip (get fx "mchk-skip")))
+    (cond
+      ((and (not (null skip)) (not (null (get skip key))))
+       (let* ((k (xa-air-v-op-arg1 off))
+              (r (xa-be-wasm-unchecked-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) k fx mc acc)))
+         (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx
+                 (xa-be-wasm-load-ty-o mty (xa-be-wasm-unchecked-moff k) (car r)))
+               (cdr r))))
+      ((xa-be-wasm-inline-mem-p bi fx mc)
+       (let ((r (xa-be-wasm-addrx-inline (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc)))
+         (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx
+                 (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r)))
+               (cdr r))))
+      (t (xa-be-wasm-emit-loadx-diet ins fx mc acc)))))
 
-;; Optimized `l.storex` lowering: inlines biased indexed bounds checks inside hot non-compact loops.
-(def xa-be-wasm-emit-storex-opt (ins bi fx mc acc)
-  (if (not (xa-be-wasm-inline-mem-p bi fx mc))
-    (xa-be-wasm-emit-storex-diet ins fx mc acc)
-    (let* ((args (xa-air-inst-args ins))
-           (ty (xa-be-wasm-imm-type args))
-           (rest (if (null ty) args (cdr args)))
-           (n (xa-list-len rest))
-           (vop (nth (fx- n 1) rest))
-           (off (if (fx>= n 5) (nth 3 rest) (list 'imm-i 0)))
-           (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
-           (r0 (xa-be-wasm-addrx-inline (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
-           (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
-      (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1)))))
+;; Optimized `l.storex` lowering: skips dominated redundant indexed checks and inlines checks in hot loops.
+(def xa-be-wasm-emit-storex-opt (ins bi ii fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (ty (xa-be-wasm-imm-type args))
+         (rest (if (null ty) args (cdr args)))
+         (n (xa-list-len rest))
+         (vop (nth (fx- n 1) rest))
+         (off (if (fx>= n 5) (nth 3 rest) (list 'imm-i 0)))
+         (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
+         (key (fx+ (fx* bi 4294967296) ii))
+         (skip (get fx "mchk-skip")))
+    (cond
+      ((and (not (null skip)) (not (null (get skip key))))
+       (let* ((k (xa-air-v-op-arg1 off))
+              (r0 (xa-be-wasm-unchecked-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) k fx mc acc))
+              (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
+         (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-unchecked-moff k) (car r1)) (cdr r1))))
+      ((xa-be-wasm-inline-mem-p bi fx mc)
+       (let* ((r0 (xa-be-wasm-addrx-inline (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
+              (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
+         (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1))))
+      (t (xa-be-wasm-emit-storex-diet ins fx mc acc)))))
 
 ;; Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
 ;; Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
@@ -1002,3 +1074,528 @@
                         (end)))))
         (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a-res) (cdr r0)))
       nil)))
+
+;;; ============================================================================
+;;; 6. Wasm32 8B/cell Static-Quote DAG & Dynamic Startup Shadow-Slot Sizing
+;;; ============================================================================
+
+;; Push `(cons (fx+ d 1) elem)` onto `stk` for each element of a quoted list spine `xs`.
+(def- xa-be-wasm-q-need-list (xs d stk)
+  (if (null xs) stk (xa-be-wasm-q-need-list (cdr xs) d (cons (cons (fx+ d 1) (car xs)) stk))))
+
+;; Push `(cons k elem)` for each element of a quoted vector `xs` from slot `k` upward.
+(def- xa-be-wasm-q-need-vec (xs k stk)
+  (if (null xs) stk (xa-be-wasm-q-need-vec (cdr xs) (fx+ k 1) (cons (cons k (car xs)) stk))))
+
+;; Push `(visit (d+1) elem)` + `(vset d i)` tasks for an in-place O(1)-slot quoted vector (`rev-elems` is reversed).
+(def xa-be-wasm-q-vec-fill (rev-elems d i rest)
+  (if (null rev-elems)
+    rest
+    (xa-be-wasm-q-vec-fill (cdr rev-elems) d (fx- i 1)
+      (cons (list 'visit (fx+ d 1) (car rev-elems)) (cons (list 'vset d i) rest)))))
+
+;; Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
+(def xa-be-wasm-q-check-cap (nslots mc)
+  (let ((need (fx* 8 (fx+ nslots 2)))
+        (avail (fx- (fx- (xa-be-wasm-shadow-hi mc) (xa-be-wasm-shadow-soft)) 16384)))
+    (if (fx> need avail)
+      (error (cat "unsupported on wasm32: quoted literal requires " (str nslots)
+               " startup shadow slots (exceeds shadow stack capacity)"))
+      t)))
+
+;; Tail-recursive worklist computing peak startup shadow-slot count needed by `xa-be-wasm-q-work`.
+(def- xa-be-wasm-q-need-loop (stk mx)
+  (if (null stk)
+    mx
+    (let* ((top (car stk))
+           (d (car top))
+           (qv (cdr top))
+           (rem (cdr stk))
+           (mx1 (if (fx> (fx+ d 1) mx) (fx+ d 1) mx)))
+      (cond
+        ((and (pairp qv) (eq (car qv) '__xa_vec_lit))
+         (let ((n (xa-list-len (cdr qv))))
+           (if (fx>= n 32)
+             (let ((mx2 (if (fx> (fx+ d 2) mx1) (fx+ d 2) mx1)))
+               (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-list (cdr qv) d rem) mx2))
+             (let* ((need (fx+ (fx+ d n) 1))
+                    (mx2 (if (fx> need mx1) need mx1)))
+               (xa-be-wasm-q-need-loop (xa-be-wasm-q-need-vec (cdr qv) (fx+ d 1) rem) mx2)))))
+        ((and (pairp qv) (eq (car qv) '__xa_map_lit))
+         (xa-be-wasm-q-need-loop (cons (cons (fx+ d 1) (cdr qv)) rem) mx1))
+        ((pairp qv)
+         (let ((sp (xa-qpair-split qv nil)))
+           (xa-be-wasm-q-need-loop (cons (cons d (cdr sp)) (xa-be-wasm-q-need-list (car sp) d rem)) mx1)))
+        (t (xa-be-wasm-q-need-loop rem mx1))))))
+
+;; Compute exact startup shadow-slot count (minimum 16) needed across eager quotes `quos`.
+(def xa-be-wasm-q-need-slots (quos)
+  (xa-be-wasm-q-need-all quos 16))
+
+;; Accumulate peak shadow-slot count across quote entries `quos` into `mx`.
+(def- xa-be-wasm-q-need-all (quos mx)
+  (if (null quos)
+    mx
+    (xa-be-wasm-q-need-all (cdr quos) (xa-be-wasm-q-need-loop (list (cons 0 (cdr (car quos)))) mx))))
+
+;; Intern a Wasm32 static-quote source label into `st`, returning `(u32-word . st2)` with `(idx << 3) | tag`.
+;; `st` is `#(mod src-map src-rev nsrc wide-map wide-rev nwide f64-map f64-rev nf64 hc-fast hc-slow bytes-rev ncells)`.
+(def- xa-be-wasm-qs-src-word (lbl tag st)
+  (let ((hit (get (at st 1) lbl)))
+    (if (null hit)
+      (let ((idx (at st 3)))
+        (if (fx>= idx 536870912)
+          (error "xa-be-wasm-qs: source table exceeds 29-bit index limit")
+          (let ((st1 (put (put (put st 1 (put (at st 1) lbl idx)) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
+            (cons (fxor (fxshl idx 3) tag) st1))))
+      (cons (fxor (fxshl hit 3) tag) st))))
+
+;; Intern a wide 61-bit fixnum into a deduplicated 8-byte data slot `xqw_<i>` for Wasm32 static quotes.
+(def- xa-be-wasm-qs-wide-word (x st)
+  (let ((hit (get (at st 4) x)))
+    (if (not (null hit))
+      (xa-be-wasm-qs-src-word hit 2 st)
+      (let* ((wi (at st 6))
+             (lbl (xa-obj-sym "xqw_" wi (at st 0)))
+             (st1 (put (put (put st 4 (put (at st 4) x lbl)) 5 (cons (cons lbl (* x 8)) (at st 5))) 6 (fx+ wi 1))))
+        (xa-be-wasm-qs-src-word lbl 2 st1)))))
+
+;; Intern a static boxed f64 `(4312, bits)` into `xbw_qsf64_<i>`, returning tag-5 source word `(word . st2)`.
+(def- xa-be-wasm-qs-f64-word (x st)
+  (let* ((bits (xa-be-a64-f64-to-bits x))
+         (hit (get (at st 7) bits)))
+    (if (not (null hit))
+      (xa-be-wasm-qs-src-word hit 5 st)
+      (let* ((fi (at st 9))
+             (lbl (xa-obj-sym "xbw_qsf64_" fi (at st 0)))
+             (st1 (put (put (put st 7 (put (at st 7) bits lbl)) 8 (cons (cons lbl bits) (at st 8))) 9 (fx+ fi 1))))
+        (xa-be-wasm-qs-src-word lbl 5 st1)))))
+
+;; Encode one non-pair atom into a 32-bit Wasm32 DAG field word (`0..2^32-1`), returning `(word . st2)`.
+(def- xa-be-wasm-qs-enc-atom (x st)
+  (cond
+    ((null x) (cons 7 st))
+    ((f64p x) (xa-be-wasm-qs-f64-word x st))
+    ((numberp x)
+     (cond
+       ((and (>= x -268435456) (<= x 268435455))
+        (let ((w0 (fx* x 8)))
+          (cons (if (fx< w0 0) (+ w0 4294967296) w0) st)))
+       ((xa-be-a64-fixnum-fits x) (xa-be-wasm-qs-wide-word x st))
+       (t
+        (let ((pr (xa-cmod-intern-big (number-to-string x) (at st 0))))
+          (xa-be-wasm-qs-src-word (xa-obj-sym "xbig_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))
+    ((stringp x)
+     (if (fx= (len x) 0)
+       (xa-be-wasm-qs-src-word "rt_val_empty_str" 2 st)
+       (let ((pr (xa-cmod-intern-str x (at st 0))))
+         (xa-be-wasm-qs-src-word (xa-obj-sym "xstr_" (car pr) (cdr pr)) 4 (put st 0 (cdr pr))))))
+    (t
+     (let ((low (string-downcase (str x))))
+       (if (equal low "t")
+         (xa-be-wasm-qs-src-word "rt_val_t" 2 st)
+         (let ((pr (xa-cmod-intern-sym low (at st 0))))
+           (xa-be-wasm-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))))
+
+;; Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`.
+(def- xa-be-wasm-qs-push-cell (car-w cdr-w acc)
+  (if (fx< cdr-w 268435456)
+    (cons (bytes-u64 (fxor car-w (fxshl cdr-w 32))) acc)
+    (cons (bytes-u32 cdr-w) (cons (bytes-u32 car-w) acc))))
+
+;; Hash-cons one pair `(car-w, cdr-w)` into the Wasm32 global DAG in `st`, returning `(cell-field-word . st2)`.
+(def- xa-be-wasm-qs-intern-pair (car-w cdr-w st)
+  (let* ((fast-p (and (fx< car-w 1073741824) (fx< cdr-w 1073741824)))
+         (k (if fast-p (fxor (fxshl car-w 30) cdr-w) (+ (* car-w 4294967296) cdr-w)))
+         (slot (if fast-p 10 11))
+         (tbl (at st slot))
+         (hit (get tbl k)))
+    (if (not (null hit))
+      (cons (fxor (fxshl hit 3) 1) st)
+      (let ((idx (at st 13)))
+        (if (fx>= idx 536870912)
+          (error "xa-be-wasm-qs: static DAG exceeds 29-bit cell limit")
+          (let* ((b1 (xa-be-wasm-qs-push-cell car-w cdr-w (at st 12)))
+                 (st1 (put (put (put st slot (put tbl k idx)) 12 b1) 13 (fx+ idx 1))))
+            (cons (fxor (fxshl idx 3) 1) st1)))))))
+
+;; Bottom-up iterative postorder hash-consing of one static quote into the Wasm32 DAG; returns `(root-idx . st2)`.
+(def- xa-be-wasm-qs-hc-loop (stk w-stk st)
+  (if (null stk)
+    (cons (fxshr (car w-stk) 3) st)
+    (let ((top (car stk))
+          (rem (cdr stk)))
+      (if (fx= (car top) 0)
+        (let ((x (cdr top)))
+          (if (pairp x)
+            (xa-be-wasm-qs-hc-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 nil) rem))) w-stk st)
+            (let ((r (xa-be-wasm-qs-enc-atom x st)))
+              (xa-be-wasm-qs-hc-loop rem (cons (car r) w-stk) (cdr r)))))
+        (let* ((cdr-w (car w-stk))
+               (car-w (car (cdr w-stk)))
+               (r (xa-be-wasm-qs-intern-pair car-w cdr-w st)))
+          (xa-be-wasm-qs-hc-loop rem (cons (car r) (cdr (cdr w-stk))) (cdr r)))))))
+
+;; Hash-cons every static quote of `sq` into one shared Wasm32 DAG; returns `(cons roots-fwd st)`.
+(def- xa-be-wasm-qs-images-loop (sq roots-rev st)
+  (if (null sq)
+    (cons (reverse roots-rev) st)
+    (let* ((ent (car sq))
+           (r (xa-be-wasm-qs-hc-loop (list (cons 0 (cdr ent))) nil st)))
+      (xa-be-wasm-qs-images-loop (cdr sq) (cons (cons (car ent) (car r)) roots-rev) (cdr r)))))
+
+;; Prepend wide-fixnum 8-byte slots onto reversed data accumulator `acc`.
+(def- xa-be-wasm-qs-wide-items (ws acc)
+  (if (null ws)
+    acc
+    (let ((w (car ws)))
+      (xa-be-wasm-qs-wide-items (cdr ws) (cons (list 48 (xa-qs-word-bytes (cdr w))) (cons (list 0 (car w)) acc))))))
+
+;; Prepend static boxed f64 `(4312, bits)` records onto reversed data accumulator `acc`.
+(def- xa-be-wasm-qs-f64-items (fs acc)
+  (if (null fs)
+    acc
+    (let ((f (car fs)))
+      (xa-be-wasm-qs-f64-items (cdr fs)
+        (cons (list 46 (cdr f)) (cons (list 46 4312) (cons (list 0 (car f)) (cons (list 50) acc))))))))
+
+;; Prepend `(root-byte-off+1, &xq_<qid>)` quad pairs onto reversed data accumulator `acc`.
+(def- xa-be-wasm-qs-root-items (roots mod acc)
+  (if (null roots)
+    acc
+    (let ((r (car roots)))
+      (xa-be-wasm-qs-root-items (cdr roots) mod
+        (cons (list 47 (xa-obj-sym "xq_" (car r) mod)) (cons (list 46 (fx+ (fx* (cdr r) 24) 1)) acc))))))
+
+;; Build Wasm32 static-quote DAG plan for live quotes `lquos`.
+;; Returns `(list equos qs-bss-rev qs-data-rev ncells nroots mc2)` (`ncells = 0` when no quotes qualify).
+(def xa-be-wasm-qs-build (lquos mc)
+  (let ((sq (xa-qs-static-quos lquos nil)))
+    (if (null sq)
+      (list lquos nil nil 0 0 mc)
+      (let* ((sqm (xa-be-wasm-qs-qid-map sq (map)))
+             (equos (xa-qs-eager-quos lquos sqm nil))
+             (st0 (vec (get mc "cmod") (map) nil 0 (map) nil 0 (map) nil 0 (map) (map) nil 0))
+             (res (xa-be-wasm-qs-images-loop sq nil st0))
+             (roots (car res))
+             (st (cdr res))
+             (mod (at st 0))
+             (ncells (at st 13))
+             (nroots (xa-list-len roots))
+             (bss-bytes (fxand (fx+ (fx* ncells 24) 15) -16))
+             (packed (bytes-concat (reverse (at st 12))))
+             (qbss (list (list 49 bss-bytes) (list 0 "xa_qs_cells") (list 51)))
+             (qdata (->> (list (list 50))
+                      (xa-be-wasm-qs-wide-items (reverse (at st 5)))
+                      (xa-be-wasm-qs-f64-items (reverse (at st 8)))
+                      (cons (list 50))
+                      (cons (list 0 "xa_qs_src"))
+                      (xa-qs-src-items (reverse (at st 2)))
+                      (cons (list 0 "xa_qs_roots"))
+                      (xa-be-wasm-qs-root-items roots mod)
+                      (cons (list 0 "xqp_all"))
+                      (cons (list 48 packed)))))
+        (list equos qbss qdata ncells nroots (put mc "cmod" mod))))))
+
+;; Build QID lookup map for static quote entries `sq`.
+(def- xa-be-wasm-qs-qid-map (sq m)
+  (if (null sq) m (xa-be-wasm-qs-qid-map (cdr sq) (put m (car (car sq)) t))))
+
+;; Emit one field decode of `rt_wasm_qs_unpack`: load u32 `[xqp+src-off]`, decode tag 1/2/4/5/0/7, store at `[dst+dst-off]`.
+;; Params: 0=cells_p, 1=xqp_p, 2=ncells, 3=src_p, 4=roots_p, 5=nroots. Locals: 6=dst, 7=w, 8=tag, 9=k.
+(def- xa-be-wasm-qs-unpack-field (src-off dst-off acc)
+  (->> acc
+    (xa-obj-wasm-local-get 6)
+    (xa-obj-wasm-local-get 1) (xa-obj-wasm-mem 40 2 src-off) (xa-obj-wasm-local-tee 7)
+    (xa-obj-wasm-i32-const 7) (xa-obj-wasm-op 113) (xa-obj-wasm-local-tee 8)
+    (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 70) (xa-obj-wasm-if 126)
+      (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const 3) (xa-obj-wasm-op 118)
+      (xa-obj-wasm-i32-const 24) (xa-obj-wasm-op 108) (xa-obj-wasm-op 106)
+      (xa-obj-wasm-op 173) (xa-obj-wasm-i64-const 1) (xa-obj-wasm-op 132)
+    (xa-obj-wasm-else)
+      (xa-obj-wasm-local-get 8) (xa-obj-wasm-i32-const 2) (xa-obj-wasm-op 70) (xa-obj-wasm-if 126)
+        (xa-obj-wasm-local-get 3) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const -8) (xa-obj-wasm-op 113)
+        (xa-obj-wasm-op 106) (xa-obj-wasm-mem 40 2 0) (xa-obj-wasm-mem 41 3 0)
+      (xa-obj-wasm-else)
+        (xa-obj-wasm-local-get 8) (xa-obj-wasm-i32-const 4) (xa-obj-wasm-op 70) (xa-obj-wasm-if 126)
+          (xa-obj-wasm-local-get 3) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const -8) (xa-obj-wasm-op 113)
+          (xa-obj-wasm-op 106) (xa-obj-wasm-mem 40 2 0) (xa-obj-wasm-op 173) (xa-obj-wasm-i64-const 2) (xa-obj-wasm-op 132)
+        (xa-obj-wasm-else)
+          (xa-obj-wasm-local-get 8) (xa-obj-wasm-i32-const 5) (xa-obj-wasm-op 70) (xa-obj-wasm-if 126)
+            (xa-obj-wasm-local-get 3) (xa-obj-wasm-local-get 7) (xa-obj-wasm-i32-const -8) (xa-obj-wasm-op 113)
+            (xa-obj-wasm-op 106) (xa-obj-wasm-mem 40 2 0) (xa-obj-wasm-op 173) (xa-obj-wasm-i64-const 5) (xa-obj-wasm-op 132)
+          (xa-obj-wasm-else)
+            (xa-obj-wasm-local-get 7) (xa-obj-wasm-op 172)
+          (xa-obj-wasm-end)
+        (xa-obj-wasm-end)
+      (xa-obj-wasm-end)
+    (xa-obj-wasm-end)
+    (xa-obj-wasm-mem 55 3 dst-off)))
+
+;; Wasm32 stub body of `rt_wasm_qs_unpack(cells_p, xqp_p, ncells, src_p, roots_p, nroots)` (zero GC/allocs).
+(def xa-be-wasm-qs-unpack-body ()
+  (let* ((a0 (->> nil
+               (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-set 6)
+               (xa-obj-wasm-local-get 2) (xa-obj-wasm-local-set 9)
+               (xa-obj-wasm-block 64) (xa-obj-wasm-loop 64)
+               (xa-obj-wasm-local-get 9) (xa-obj-wasm-op 69) (xa-obj-wasm-br-if 1)
+               (xa-obj-wasm-local-get 6) (xa-obj-wasm-i64-const 6152) (xa-obj-wasm-mem 55 3 0)))
+         (a1 (xa-be-wasm-qs-unpack-field 4 16 (xa-be-wasm-qs-unpack-field 0 8 a0)))
+         (a2 (->> a1
+               (xa-obj-wasm-local-get 1) (xa-obj-wasm-i32-const 8) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 1)
+               (xa-obj-wasm-local-get 6) (xa-obj-wasm-i32-const 24) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 6)
+               (xa-obj-wasm-local-get 9) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 107) (xa-obj-wasm-local-set 9)
+               (xa-obj-wasm-br 0)
+               (xa-obj-wasm-end) (xa-obj-wasm-end)
+               (xa-obj-wasm-local-get 5) (xa-obj-wasm-local-set 9)
+               (xa-obj-wasm-block 64) (xa-obj-wasm-loop 64)
+               (xa-obj-wasm-local-get 9) (xa-obj-wasm-op 69) (xa-obj-wasm-br-if 1)
+               (xa-obj-wasm-local-get 4) (xa-obj-wasm-mem 40 2 8)
+               (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 4) (xa-obj-wasm-mem 40 2 0) (xa-obj-wasm-op 106)
+               (xa-obj-wasm-op 173)
+               (xa-obj-wasm-mem 55 3 0)
+               (xa-obj-wasm-local-get 4) (xa-obj-wasm-i32-const 16) (xa-obj-wasm-op 106) (xa-obj-wasm-local-set 4)
+               (xa-obj-wasm-local-get 9) (xa-obj-wasm-i32-const 1) (xa-obj-wasm-op 107) (xa-obj-wasm-local-set 9)
+               (xa-obj-wasm-br 0)
+               (xa-obj-wasm-end) (xa-obj-wasm-end))))
+    (list (list 127 127 127 127) a2)))
+
+;;; ============================================================================
+;;; 7. Native Wasm32 `-g` DWARF v4 Custom Sections (Code-Section-Relative PCs)
+;;; ============================================================================
+
+;; Intern string `s` into `.debug_str` state `(list tbl parts-rev pos)`, returning `(cons off st2)`.
+(def- xa-be-wasm-dw-str (s st)
+  (let ((hit (get (nth 0 st) s)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((pos (nth 2 st))
+             (cs (xa-dw-cstr s))
+             (st1 (list (put (nth 0 st) s pos) (cons cs (nth 1 st)) (fx+ pos (len cs)))))
+        (cons pos st1)))))
+
+;; Map surviving pre-shake user function indices `[i, end)` through `remap` into a post-shake membership set.
+(def- xa-be-wasm-dw-user-set (i end remap m)
+  (if (fx>= i end)
+    m
+    (let ((ni (get remap i)))
+      (xa-be-wasm-dw-user-set (fx+ i 1) end remap (if (null ni) m (put m ni t))))))
+
+;; Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`, returning `nil` if unresolved.
+(def- xa-be-wasm-dw-fl (nm lmap)
+  (let* ((k (xa-dw-line-key nm))
+         (h (get lmap nm)))
+    (if (null h) (get lmap k) h)))
+
+;; Build DWARF subprogram records `(list name file line low-pc size stmts)` strictly for resolved user functions.
+(def- xa-be-wasm-dw-subs (spans names drows user-set lmap idx acc)
+  (if (null spans)
+    (reverse acc)
+    (let* ((sp (car spans))
+           (low (car sp))
+           (sz (cdr sp))
+           (nm (if (pairp names) (car names) nil))
+           (stmts (if (pairp drows) (car drows) nil))
+           (fl (if (and (not (null (get user-set idx))) (stringp nm) (fx> sz 0)) (xa-be-wasm-dw-fl nm lmap) nil)))
+      (xa-be-wasm-dw-subs (cdr spans) (if (pairp names) (cdr names) nil)
+        (if (pairp drows) (cdr drows) nil) user-set lmap (fx+ idx 1)
+        (if (null fl) acc (cons (list nm (car fl) (cdr fl) low sz stmts) acc))))))
+
+;; Compute `(cons min-low max-end)` across subprogram records `subs`.
+(def- xa-be-wasm-dw-bounds (subs lo hi)
+  (if (null subs)
+    (cons lo hi)
+    (let* ((s (car subs))
+           (a (nth 3 s))
+           (b (fx+ a (nth 4 s))))
+      (xa-be-wasm-dw-bounds (cdr subs) (if (fx< a lo) a lo) (if (fx> b hi) b hi)))))
+
+;; Standard DWARF v4 `.debug_abbrev` for WebAssembly (`DW_TAG_compile_unit` + `DW_TAG_subprogram`, 32-bit PCs).
+(def- xa-be-wasm-dw-abbrev ()
+  (xa-dw-join
+    (list
+      ;; Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
+      (xa-dw-u8 1) (xa-dw-u8 17) (xa-dw-u8 1)
+      (xa-dw-u8 37) (xa-dw-u8 14)   ;; DW_AT_producer, DW_FORM_strp
+      (xa-dw-u8 19) (xa-dw-u8 5)    ;; DW_AT_language, DW_FORM_data2
+      (xa-dw-u8 3) (xa-dw-u8 14)    ;; DW_AT_name, DW_FORM_strp
+      (xa-dw-u8 27) (xa-dw-u8 14)   ;; DW_AT_comp_dir, DW_FORM_strp
+      (xa-dw-u8 16) (xa-dw-u8 23)   ;; DW_AT_stmt_list, DW_FORM_sec_offset
+      (xa-dw-u8 17) (xa-dw-u8 1)    ;; DW_AT_low_pc, DW_FORM_addr (4B)
+      (xa-dw-u8 18) (xa-dw-u8 6)    ;; DW_AT_high_pc, DW_FORM_data4 (length)
+      (xa-dw-u8 0) (xa-dw-u8 0)
+      ;; Abbrev 2: DW_TAG_subprogram (0x2e), DW_CHILDREN_no (0)
+      (xa-dw-u8 2) (xa-dw-u8 46) (xa-dw-u8 0)
+      (xa-dw-u8 3) (xa-dw-u8 14)    ;; DW_AT_name, DW_FORM_strp
+      (xa-dw-u8 58) (xa-dw-u8 6)    ;; DW_AT_decl_file, DW_FORM_data4
+      (xa-dw-u8 59) (xa-dw-u8 6)    ;; DW_AT_decl_line, DW_FORM_data4
+      (xa-dw-u8 17) (xa-dw-u8 1)    ;; DW_AT_low_pc, DW_FORM_addr (4B)
+      (xa-dw-u8 18) (xa-dw-u8 6)    ;; DW_AT_high_pc, DW_FORM_data4 (length)
+      (xa-dw-u8 0) (xa-dw-u8 0)
+      (xa-dw-u8 0))))
+
+;; Encode all `DW_TAG_subprogram` DIEs into reversed byte-string chunks, updating `.debug_str` state `st`.
+(def- xa-be-wasm-dw-sub-dies (subs st acc)
+  (if (null subs)
+    (cons (reverse acc) st)
+    (let* ((s (car subs))
+           (sr (xa-be-wasm-dw-str (nth 0 s) st))
+           (die (xa-dw-join (list (xa-dw-u8 2) (xa-dw-u32 (car sr)) (xa-dw-u32 (nth 1 s))
+                                  (xa-dw-u32 (nth 2 s)) (xa-dw-u32 (nth 3 s)) (xa-dw-u32 (nth 4 s))))))
+      (xa-be-wasm-dw-sub-dies (cdr subs) (cdr sr) (cons die acc)))))
+
+;; Emit statement-level line-program opcodes for one subprogram's exact `(rel-off . src)` list.
+(def- xa-be-wasm-dw-line-stmts (stmts sz cur-rel cur-file cur-line acc)
+  (if (null stmts)
+    (cons cur-rel acc)
+    (let* ((r (car stmts))
+           (ro (car r))
+           (src (cdr r))
+           (f (xa-dws-src-file src))
+           (l (xa-dws-src-line src)))
+      (if (or (fx<= ro cur-rel) (fx>= ro sz) (fx<= f 0) (fx<= l 0) (and (fx= f cur-file) (fx= l cur-line)))
+        (xa-be-wasm-dw-line-stmts (cdr stmts) sz cur-rel cur-file cur-line acc)
+        (let* ((a1 (if (fx= f cur-file) acc (cons (xa-dw-uleb f) (cons (xa-dw-u8 4) acc))))
+               (a2 (if (fx= l cur-line) a1 (cons (xa-dw-sleb (fx- l cur-line)) (cons (xa-dw-u8 3) a1))))
+               (a3 (cons (xa-dw-u8 1) (cons (xa-dw-uleb (fx- ro cur-rel)) (cons (xa-dw-u8 2) a2)))))
+          (xa-be-wasm-dw-line-stmts (cdr stmts) sz ro f l a3))))))
+
+;; Emit `.debug_line` sequences for all subprograms `subs` (`addr_size = 4`, Code-section-relative PCs).
+(def- xa-be-wasm-dw-line-seqs (subs acc)
+  (if (null subs)
+    (xa-dw-join (reverse acc))
+    (let* ((s (car subs))
+           (f (nth 1 s))
+           (l (nth 2 s))
+           (low (nth 3 s))
+           (sz (nth 4 s))
+           (stmts (nth 5 s))
+           ;; DW_LNE_set_address (0, 5, 2, u32 low), DW_LNS_set_file (4, f), DW_LNS_advance_line (3, l-1), DW_LNS_copy (1)
+           (a0 (cons (xa-dw-u8 1)
+                 (cons (xa-dw-sleb (fx- l 1))
+                   (cons (xa-dw-u8 3)
+                     (cons (xa-dw-uleb f)
+                       (cons (xa-dw-u8 4)
+                         (cons (xa-dw-u32 low)
+                           (cons (xa-dw-u8 2)
+                             (cons (xa-dw-u8 5)
+                               (cons (xa-dw-u8 0) acc))))))))))
+           (sr (xa-be-wasm-dw-line-stmts stmts sz 0 f l a0))
+           (a1 (cons (xa-dw-u8 1)
+                 (cons (xa-dw-u8 1)
+                   (cons (xa-dw-u8 0)
+                     (cons (xa-dw-uleb (fx- sz (car sr)))
+                       (cons (xa-dw-u8 2) (cdr sr))))))))
+      (xa-be-wasm-dw-line-seqs (cdr subs) a1))))
+
+;; Build DWARF v4 `.debug_line` payload for `subs` and source file list `usrcs`.
+(def- xa-be-wasm-dw-line (subs usrcs)
+  (let* ((files (if (null usrcs) (list "<alien>") usrcs))
+         (pro (xa-dw-join
+                (list (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 251) (xa-dw-u8 14) (xa-dw-u8 13)
+                      (xa-dw-u8 0) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1)
+                      (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 1) (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 1)
+                      (xa-dw-u8 0)
+                      (xa-dw-line-files files nil))))
+         (prog (xa-be-wasm-dw-line-seqs subs nil))
+         (ulen (fx+ (fx+ 6 (len pro)) (len prog))))
+    (xa-dw-join (list (xa-dw-u32 ulen) (xa-dw-u16 4) (xa-dw-u32 (len pro)) pro prog))))
+
+;; Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+;; when `-g` (`dbg`) is active; returns `nil` (zero bytes) when `dbg` is `nil`.
+(def xa-be-wasm-dwarf-customs (funcs all-names dbg-rows nimp u-start u-end remap dbg) (!fs-ro !try)
+  (if (null dbg)
+    nil
+    (let* ((disp (xa-dw-display dbg))
+           (cdir (at disp 0))
+           (usrcs (at disp 1))
+           (scan (xa-dw-scan-sources (nth 1 dbg)))
+           (lmap (at scan 0))
+           (spans (xa-obj-wasm-code-spans funcs))
+           (kept (xa-be-wasm-keep-names all-names 0 remap nil))
+           (fnames (xa-be-wasm-drop-n kept nimp))
+           (uset (xa-be-wasm-dw-user-set u-start u-end remap (map)))
+           (subs (xa-be-wasm-dw-subs spans fnames dbg-rows uset lmap nimp nil))
+           (bnds (if (null subs) (cons 0 0) (xa-be-wasm-dw-bounds subs (nth 3 (car subs)) 0)))
+           (cu-lo (car bnds))
+           (cu-sz (fx- (cdr bnds) cu-lo))
+           (st0 (list (put (map) "" 0) (list (xa-dw-u8 0)) 1))
+           (p0 (xa-be-wasm-dw-str (xa-dw-producer) st0))
+           (p1 (xa-be-wasm-dw-str (if (pairp usrcs) (car usrcs) "<alien>") (cdr p0)))
+           (p2 (xa-be-wasm-dw-str cdir (cdr p1)))
+           (sd (xa-be-wasm-dw-sub-dies subs (cdr p2) nil))
+           (cu-die (xa-dw-join
+                     (list (xa-dw-u8 1) (xa-dw-u32 (car p0)) (xa-dw-u16 (xa-dw-lang))
+                           (xa-dw-u32 (car p1)) (xa-dw-u32 (car p2)) (xa-dw-u32 0)
+                           (xa-dw-u32 cu-lo) (xa-dw-u32 cu-sz))))
+           (body (xa-dw-join (cons cu-die (xa-append-fast (car sd) (list (xa-dw-u8 0))))))
+           (info (xa-dw-join (list (xa-dw-u32 (fx+ 7 (len body))) (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 4) body)))
+           (abbrev (xa-be-wasm-dw-abbrev))
+           (line (xa-be-wasm-dw-line subs usrcs))
+           (dstr (xa-dw-join (reverse (nth 1 (cdr sd))))))
+      (list (list ".debug_abbrev" abbrev)
+            (list ".debug_info" info)
+            (list ".debug_line" line)
+            (list ".debug_str" dstr)))))
+
+;; AIR fixture testing indexed `mchk-skip` firing on same-width RMW and NOT firing on mixed-width accesses.
+(def- xa-be-wasm-p4-mchk-fixture ()
+  '(air-module WasmP4Mchk
+     (func rmw_same ((p ptr) (i i64)) -> (i64)
+       (attrs (effects read write trap) (caps))
+       (block entry ((p ptr) (i i64))
+         (= (x i64) (l.loadx (type i64) p i (i 8) (i 16)))
+         (= (y i64) (l.add x (i 1)))
+         (l.storex (type i64) p i (i 8) (i 16) y)
+         (ret y)))
+     (func rmw_diff ((p ptr) (i i64) (j i64)) -> (i64)
+       (attrs (effects read write trap) (caps))
+       (block entry ((p ptr) (i i64) (j i64))
+         (= (x i64) (l.loadx (type i64) p i (i 8) (i 16)))
+         (= (y i64) (l.add x (i 1)))
+         (l.storex (type i64) p j (i 8) (i 16) y)
+         (ret y)))
+     (func mix_idx ((p ptr) (i i64)) -> (i64)
+       (attrs (effects read write trap) (caps))
+       (block entry ((p ptr) (i i64))
+         (= (b i8) (l.loadx (type i8) p i (i 1) (i 16)))
+         (= (x i64) (l.zext (type i64) b))
+         (l.storex (type i64) p i (i 1) (i 16) x)
+         (ret x)))
+     (func mix_fix ((p ptr)) -> (i64)
+       (attrs (effects read write trap) (caps))
+       (block entry ((p ptr))
+         (= (b i8) (l.load (type i8) p (i 16)))
+         (= (x i64) (l.zext (type i64) b))
+         (l.store (type i64) p (i 16) x)
+         (ret x)))))
+
+;; Count `mchk-skip` entries for AIR function `fn`.
+(def- xa-be-wasm-p4-skip-cnt (fn)
+  (let* ((mc (put (map) "nogc" (map)))
+         (fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (sk (get fx "mchk-skip")))
+    (if (null sk) 0 (map-len sk))))
+
+;; CLI self-test (`alien-compiler --call xa-be-wasm-p4-selftest-cli`) verifying indexed check skip, mixed-width guard,
+;; and compile-time shadow-stack capacity fail-closed check under `--wasm-compact` and default builds.
+(def xa-be-wasm-p4-selftest-cli () (!io !try)
+  (let* ((parsed (xa-air-parse-mod (xa-be-wasm-p4-mchk-fixture)))
+         (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (chk (xa-air-verify-mod-opts m t))
+         (fs (if (car chk) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 chk) ""))))
+         (c-same (xa-be-wasm-p4-skip-cnt (nth 0 fs)))
+         (c-diff (xa-be-wasm-p4-skip-cnt (nth 1 fs)))
+         (c-mixi (xa-be-wasm-p4-skip-cnt (nth 2 fs)))
+         (c-mixf (xa-be-wasm-p4-skip-cnt (nth 3 fs)))
+         (mc-cmp (put (map) "wo" (put (map) "compact" t)))
+         (mc-def (put (map) "wo" (map)))
+         (_1 (if (and (fx= c-same 1) (fx= c-diff 0) (fx= c-mixi 0) (fx= c-mixf 0)) t
+               (error (cat "p4 mchk-skip mismatch: " (format-sexp (list c-same c-diff c-mixi c-mixf))))))
+         (_2 (xa-be-wasm-q-check-cap 16 mc-cmp))
+         (_3 (xa-be-wasm-q-check-cap 20000 mc-def))
+         (r-cmp (xa-try (lambda () (xa-be-wasm-q-check-cap 20000 mc-cmp))))
+         (r-def (xa-try (lambda () (xa-be-wasm-q-check-cap 150000 mc-def)))))
+    (if (and (eq (at r-cmp 0) 'err) (eq (at r-def 0) 'err))
+      (progn (print "[PASS] wasm p4 mchk-skip + mixed-width + shadow-cap self-test") 0)
+      (error (cat "p4 shadow-cap guard did not fail closed: " (format-sexp (list r-cmp r-def)))))))

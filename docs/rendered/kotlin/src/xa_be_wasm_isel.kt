@@ -2691,8 +2691,8 @@ fun xaBeWasmLowerInst(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
         ),
         ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
         ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
-        "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
-        "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
+        "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, ii, fx, mc, acc)),
+        "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, ii, fx, mc, acc)),
         "l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
         "l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
         "l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -4215,7 +4215,9 @@ fun xaBeWasmEmitInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, fx: Any?, mc: Any
                 return xaBeWasmEmitInsts(insts, i + 2L, n, bi, fx, r.second, r.first)
             }
             else -> {
-                val r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc)
+                val src = xaAirInstSrc(ins)
+                val acc0 = if (numberp(src) && (xaBeWasmO(mc, "dbg")) != null) Pair(listOf("dbg", src), acc) else acc
+                val r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0)
                 val a1 = if (fx["use-tlim8"] != null && xaBeWasmMayGrowP(ins, r.second["nogc"]) != null) xaObjWasmLocalSet(fx["tlim8"], xaObjWasmGlobalGet(xaBeWasmGLim(8L), r.first)) else r.first
                 return xaBeWasmEmitInsts(insts, i + 1L, n, bi, fx, r.second, a1)
             }

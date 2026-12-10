@@ -396,6 +396,25 @@
 (def xa-obj-wasm-enc-code (fs acc)
   (if (null fs) acc (xa-obj-wasm-enc-code (cdr fs) (xa-obj-wasm-enc-body (car fs) acc))))
 
+;; Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`.
+(def xa-obj-wasm-code-spans-loop (fs off acc)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs))
+           (runs (reverse (xa-obj-wasm-local-runs (nth 1 f) 0 0 nil)))
+           (hdr (xa-obj-wasm-enc-local-runs runs (xa-obj-wasm-uleb (xa-obj-wasm-len runs) nil)))
+           (hlen (xa-obj-wasm-len hdr))
+           (blen (xa-obj-wasm-len (nth 2 f)))
+           (sz (fx+ (fx+ hlen blen) 1))
+           (suleb (xa-obj-wasm-len (xa-obj-wasm-uleb sz nil)))
+           (cstart (fx+ (fx+ off suleb) hlen))
+           (clen (fx+ blen 1)))
+      (xa-obj-wasm-code-spans-loop (cdr fs) (fx+ (fx+ off suleb) sz) (cons (cons cstart clen) acc)))))
+
+;; Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs).
+(def xa-obj-wasm-code-spans (fs)
+  (xa-obj-wasm-code-spans-loop fs (xa-obj-wasm-len (xa-obj-wasm-uleb (xa-obj-wasm-len fs) nil)) nil))
+
 ;; Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 (def xa-obj-wasm-enc-fnames (ns i acc)
   (cond
@@ -591,14 +610,42 @@
 (def xa-obj-wasm-pp-inc (m k)
   (let ((c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
 
+;; True when body stream item `x` is a zero-width `(dbg src)` marker.
+(def xa-obj-wasm-pp-dbg-p (x) (and (pairp x) (eq (car x) 'dbg)))
+
+;; Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`.
+(def xa-obj-wasm-pp-skip-dbg (xs acc)
+  (if (and (pairp xs) (xa-obj-wasm-pp-dbg-p (car xs)))
+    (xa-obj-wasm-pp-skip-dbg (cdr xs) (cons (car xs) acc))
+    (cons xs acc)))
+
+;; Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+(def xa-obj-wasm-pp-inv-top (acc) (xa-obj-wasm-pp-inv-top-loop acc nil))
+
+;; Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`.
+(def xa-obj-wasm-pp-inv-top-loop (acc ds)
+  (if (and (pairp acc) (xa-obj-wasm-pp-dbg-p (car acc)))
+    (xa-obj-wasm-pp-inv-top-loop (cdr acc) (cons (car acc) ds))
+    (xa-obj-wasm-pp-revcat ds (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc)))))
+
+;; Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+(def xa-obj-wasm-pp-drop-top (acc) (xa-obj-wasm-pp-drop-top-loop acc nil))
+
+;; Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`.
+(def xa-obj-wasm-pp-drop-top-loop (acc ds)
+  (if (and (pairp acc) (xa-obj-wasm-pp-dbg-p (car acc)))
+    (xa-obj-wasm-pp-drop-top-loop (cdr acc) (cons (car acc) ds))
+    (xa-obj-wasm-pp-revcat ds (cdr acc))))
+
 ;; Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
 (def xa-obj-wasm-pp-scan (xs gets writes ntbr last)
   (cond
     ((null xs) (list gets writes ntbr last))
     ((pairp (car xs))
-     (if (eq (car (car xs)) 'tbr)
-       (xa-obj-wasm-pp-scan (cdr xs) gets writes (fx+ ntbr 1) -1)
-       (error (cat "xa-obj-wasm: unexpected body placeholder " (str (car xs))))))
+     (cond
+       ((eq (car (car xs)) 'tbr) (xa-obj-wasm-pp-scan (cdr xs) gets writes (fx+ ntbr 1) -1))
+       ((eq (car (car xs)) 'dbg) (xa-obj-wasm-pp-scan (cdr xs) gets writes ntbr last))
+       (t (error (cat "xa-obj-wasm: unexpected body placeholder " (str (car xs)))))))
     ((and (fx>= (car xs) 32) (fx<= (car xs) 34))
      (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
        (if (fx= (car xs) 32)
@@ -610,11 +657,12 @@
 (def xa-obj-wasm-pp-copy-barrier-p (op)
   (or (fx= op 0) (and (fx>= op 2) (fx<= op 15)) (fx= op 18) (fx= op 19) (fx= op 25)))
 
-;; Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+;; Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream.
 (def xa-obj-wasm-pp-copy-dst (xs)
-  (if (and (pairp xs) (not (pairp (car xs))) (fx= (car xs) 33))
-    (xa-obj-wasm-pp-uleb (cdr xs) 0 1)
-    nil))
+  (let ((s (car (xa-obj-wasm-pp-skip-dbg xs nil))))
+    (if (and (pairp s) (not (pairp (car s))) (fx= (car s) 33))
+      (xa-obj-wasm-pp-uleb (cdr s) 0 1)
+      nil)))
 
 ;; Find single-read, single-write copies whose use is in the same region and sees the original source version.
 ;; A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
@@ -728,27 +776,34 @@
     (let ((p (xa-obj-wasm-pp-simple-push xs pend lp)))
       (if (null p)
         nil
-        (let ((r1 (car p)))
+        (let* ((sk1 (xa-obj-wasm-pp-skip-dbg (car p) nil))
+               (r1 (car sk1)))
           (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 32))
             (let* ((g (xa-obj-wasm-pp-uleb (cdr r1) 0 1))
-                   (r2 (cdr g)))
+                   (sk2 (xa-obj-wasm-pp-skip-dbg (cdr g) (cdr sk1)))
+                   (r2 (car sk2)))
               (if (and (fx= (car g) pend) (pairp r2) (not (pairp (car r2))))
                 (let ((sw (xa-obj-wasm-pp-swap-binop (car r2))))
-                  (if (fx>= sw 0) (list (cdr r2) sw (cdr p)) nil))
+                  (if (fx>= sw 0)
+                    (list (cdr r2) sw (xa-obj-wasm-pp-revcat (reverse (cdr sk2)) (cdr p)))
+                    nil))
                 nil))
             nil))))))
 
-;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+;; `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
 (def xa-obj-wasm-pp-rw (xs lp d w pend lc cs acc)
   (cond
     ((null xs) (cons (xa-obj-wasm-pp-flush pend acc) cs))
     ((pairp (car xs))
-     (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc))))
+     (if (eq (car (car xs)) 'dbg)
+       (xa-obj-wasm-pp-rw (cdr xs) lp d w pend lc cs (cons (car xs) acc))
+       (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 0 cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc)))))
     (t
      (let ((spg (xa-obj-wasm-pp-match-spg xs pend lp)))
        (if (not (null spg))
          (let ((sw (nth 1 spg)))
-           (xa-obj-wasm-pp-rw (nth 0 spg) lp d w -1 (fx>= (xa-obj-wasm-pp-inv-cmp sw) 0) cs
+           (xa-obj-wasm-pp-rw (nth 0 spg) lp d w -1 (if (fx>= (xa-obj-wasm-pp-inv-cmp sw) 0) 1 0) cs
              (cons sw (xa-obj-wasm-pp-revcat (reverse (nth 2 spg)) acc))))
          (let ((op (car xs)))
            (cond
@@ -757,12 +812,14 @@
                      (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
                      (src (get (nth 1 lp) (car r))))
                 (if (and (not (null dst)) (eq (get (nth 1 lp) (car dst)) (car r)))
-                  (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs acc)
+                  (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs (cdr (xa-obj-wasm-pp-skip-dbg (cdr r) acc)))
                   (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
              ((or (fx= op 33) (fx= op 34))
               (xa-obj-wasm-pp-rw-set op (xa-obj-wasm-pp-uleb (cdr xs) 0 1) lp d w pend lc cs acc))
-             ((and (fx= op 69) lc (fx< pend 0))
-              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
+             ((and (fx= op 69) (fx= lc 1) (fx< pend 0))
+              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 0 cs (xa-obj-wasm-pp-inv-top acc)))
+             ((and (fx= op 167) (fx= lc 2) (fx< pend 0))
+              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 0 cs (xa-obj-wasm-pp-drop-top acc)))
              (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))))
 
 ;; Elide write-only locals while preserving the producer and its stack effect.
@@ -770,35 +827,36 @@
   (let* ((v (car r)) (a (xa-obj-wasm-pp-flush pend acc)))
     (cond
       ((and (null (get (nth 0 lp) v)) (null (get (nth 2 lp) v)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (if (fx= op 33) (xa-obj-wasm-drop a) a)))
-      ((fx= op 33) (xa-obj-wasm-pp-rw (cdr r) lp d w v (and lc (fx< pend 0)) cs a))
-      (t (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v a))))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (if (fx= op 33) (xa-obj-wasm-drop a) a)))
+      ((fx= op 33) (xa-obj-wasm-pp-rw (cdr r) lp d w v (if (fx< pend 0) lc 0) cs a))
+      (t (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (xa-obj-wasm-pp-lop 34 v a))))))
 
 ;; Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 (def xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
   (cond
     ((not (fx= v pend))
-     (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
+     (xa-obj-wasm-pp-rw xs lp d w -1 0 cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
     ((and (eq (get (nth 0 lp) v) 1) (null (get (nth 2 lp) v))) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
-    (t (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v acc)))))
+    (t (xa-obj-wasm-pp-rw xs lp d w -1 0 cs (xa-obj-wasm-pp-lop 34 v acc)))))
 
 ;; Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 (def xa-obj-wasm-pp-rw-op (op xs lp d w cs acc)
   (cond
     ((or (fx= op 12) (fx= op 13))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
     ((fx= op 14)
      (let* ((r (xa-obj-wasm-pp-uleb xs 0 1))
             (b (xa-obj-wasm-pp-brt (cdr r) (fx+ (car r) 1) d w (xa-obj-wasm-uleb (car r) (cons op acc)))))
-       (xa-obj-wasm-pp-rw (car b) lp d w -1 nil cs (cdr b))))
+       (xa-obj-wasm-pp-rw (car b) lp d w -1 0 cs (cdr b))))
     ((or (fx= op 16) (fx= op 18) (fx= op 210))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil (cons (car r) cs) (cons (list 'call op (car r)) acc))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 (cons (car r) cs) (cons (list 'call op (car r)) acc))))
     (t
      (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
-           (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d))))
-       (xa-obj-wasm-pp-rw (car r) lp d2 w -1 (fx>= (xa-obj-wasm-pp-inv-cmp op) 0) cs (cdr r))))))
+           (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d)))
+           (lc2 (cond ((fx>= (xa-obj-wasm-pp-inv-cmp op) 0) 1) ((or (fx= op 172) (fx= op 173)) 2) (t 0))))
+       (xa-obj-wasm-pp-rw (car r) lp d2 w -1 lc2 cs (cdr r))))))
 
 ;; Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 (def xa-obj-wasm-pp-noreturn-p (op)
@@ -825,7 +883,7 @@
                     ((fx= w 1) (xa-obj-wasm-block 64 nil))
                     (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 nil)))))
          (aliased (xa-obj-wasm-pp-aliased-srcs (map-keys copies) copies (map)))
-         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 nil nil pre)))
+         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 0 nil pre)))
     (cond
       ((fx= w 0) r)
       (t (let ((tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r)))))
@@ -877,11 +935,34 @@
   (cond
     ((null rev) out)
     ((pairp (car rev))
-     (let* ((x (car rev))
-            (v (nth 2 x))
-            (n (if (eq (car x) 'loc) (let ((l (get lmap v))) (if (null l) v l)) (get remap v))))
-       (xa-obj-wasm-pp-fix (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-pp-revcat (xa-obj-wasm-uleb n nil) out)))))
+     (let ((x (car rev)))
+       (if (eq (car x) 'dbg)
+         (xa-obj-wasm-pp-fix (cdr rev) remap lmap out)
+         (let* ((v (nth 2 x))
+                (n (if (eq (car x) 'loc) (let ((l (get lmap v))) (if (null l) v l)) (get remap v))))
+           (xa-obj-wasm-pp-fix (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-pp-revcat (xa-obj-wasm-uleb n nil) out)))))))
     (t (xa-obj-wasm-pp-fix (cdr rev) remap lmap (cons (car rev) out)))))
+
+;; Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets.
+(def xa-obj-wasm-pp-dbg-offs (ds total acc)
+  (if (null ds)
+    (reverse acc)
+    (xa-obj-wasm-pp-dbg-offs (cdr ds) total (cons (cons (fx- total (car (car ds))) (cdr (car ds))) acc))))
+
+;; Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
+(def xa-obj-wasm-pp-fix-dbg (rev remap lmap out tlen ds)
+  (cond
+    ((null rev) (cons out (xa-obj-wasm-pp-dbg-offs ds tlen nil)))
+    ((pairp (car rev))
+     (let ((x (car rev)))
+       (if (eq (car x) 'dbg)
+         (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap out tlen (cons (cons tlen (nth 1 x)) ds))
+         (let* ((v (nth 2 x))
+                (n (if (eq (car x) 'loc) (let ((l (get lmap v))) (if (null l) v l)) (get remap v)))
+                (ub (xa-obj-wasm-uleb n nil)))
+           (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-pp-revcat ub out))
+             (fx+ tlen (fx+ 1 (xa-obj-wasm-len ub))) ds)))))
+    (t (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (car rev) out) (fx+ tlen 1) ds))))
 
 ;; Prepend the reverse of xs onto acc.
 (def xa-obj-wasm-pp-revcat (xs acc)
@@ -1001,6 +1082,39 @@
              (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
              (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m)))
         (cons (xa-obj-wasm-pp-hot-keep sorted remap nil) remap)))))
+
+;; Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+(def xa-obj-wasm-pp-keep-dbg (fs i seen remap acc dacc)
+  (cond
+    ((null fs) (cons (reverse acc) (reverse dacc)))
+    ((null (get seen i)) (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap acc dacc))
+    (t (let* ((f (car fs))
+              (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
+         (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap
+           (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc))))))
+
+;; Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+(def xa-obj-wasm-pp-hot-keep-dbg (es remap acc dacc)
+  (if (null es)
+    (cons (reverse acc) (reverse dacc))
+    (let* ((f (cdr (cdr (car es))))
+           (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
+      (xa-obj-wasm-pp-hot-keep-dbg (cdr es) remap
+        (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc)))))
+
+;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+(def xa-obj-wasm-pp-shake-dbg (fs nimp roots)
+  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
+             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil)))
+        (list (car kr) remap (cdr kr)))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m))
+             (kr (xa-obj-wasm-pp-hot-keep-dbg sorted remap nil nil)))
+        (list (car kr) remap (cdr kr))))))
 
 ;; Mark signature indices referenced by surviving functions or imports.
 (def xa-obj-wasm-pp-type-uses (recs col m)

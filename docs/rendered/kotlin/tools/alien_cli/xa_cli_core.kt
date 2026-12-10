@@ -1877,7 +1877,7 @@ fun xacPrintHelp(): Long {
     println("  --no-shake                Disable dead-code elimination")
     println("  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)")
     println("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
-    println("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux & Apple Mach-O objects); docs/DEBUG-INFO.md")
+    println("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     println("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     println("  --profile                 Compile instrumented ELF64 and pass --profile on run")
     println("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")

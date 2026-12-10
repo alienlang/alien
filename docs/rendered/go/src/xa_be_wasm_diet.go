@@ -7479,7 +7479,7 @@ func xaBeWasmRootOps(ops any, dm any, constP any, acc any) any {
 				} else if alEqual(kd, "bigint") {
 					return alCons("rt_init_bigs_wasm", alCons("rt_cstr_to_num", acc))
 				} else if (alEqual(kd, "pair") || alEqual(kd, "vec") || alEqual(kd, "map")) {
-					return alCons("rt_b_cons", alCons("rt_b_vec", alCons("rt_b_map_from_pairs", alCons("rt_init_syms_wasm", alCons("rt_intern_buf_ptr", acc)))))
+					return alCons("rt_b_cons", alCons("rt_b_vec", alCons("rt_w2p_alloc_vec_nil", alCons("rt_rem_slot", alCons("rt_b_map_from_pairs", alCons("rt_init_syms_wasm", alCons("rt_intern_buf_ptr", acc)))))))
 				} else {
 					return acc
 				}

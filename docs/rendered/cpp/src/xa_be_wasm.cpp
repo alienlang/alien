@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 263 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 260 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5568,11 +5568,38 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return xa_obj_wasm_call(xa_be_wasm_fidx("rt_b_vec", mc), _x_th_6);
       }();
       return xa_be_wasm_q_work(rest, fx, mc, xa_be_wasm_slot_put(d, call, fx, acc));
+    } else if (al_eq(op, al_sym("vset"))) {
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = acc;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_slot_get(d, fx, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const(al_fx_add(int64_t{11}, al_fx_mul(int64_t{8}, qv)), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_op(int64_t{124}, _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = xa_be_wasm_slot_get(al_fx_add(d, int64_t{1}), fx, _x_th_4);
+        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_rem_slot", mc), _x_th_5);
+      }();
+      return xa_be_wasm_q_work(rest, fx, mc, a1);
     } else if (d >= al_get(fx, "N")) {
       throw std::runtime_error(al_str("unsupported on wasm32: quoted literal exceeds startup shadow slots"));
     } else if (al_is_pair(qv) && al_eq(al_head(qv), al_sym("__xa_vec_lit"))) {
       const auto n = xa_list_len(al_tail(qv));
-      if (al_fx_add(d, n) >= al_get(fx, "N")) {
+      if (n >= int64_t{32}) {
+        if (al_fx_add(d, int64_t{1}) >= al_get(fx, "N")) {
+          throw std::runtime_error(al_str("unsupported on wasm32: quoted vector exceeds startup shadow slots"));
+        } else {
+          const auto alloc = [&]() -> AlVal {
+            [[maybe_unused]] const auto _x_th_1 = nullptr;
+            [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(n, _x_th_1);
+            return xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), _x_th_2);
+          }();
+          const auto a1 = xa_be_wasm_slot_put(d, alloc, fx, acc);
+          return xa_be_wasm_q_work(
+            xa_be_wasm_q_vec_fill(al_reverse(al_tail(qv)), d, al_fx_sub(n, int64_t{1}), rest),
+            fx,
+            mc,
+            a1
+          );
+        }
+      } else if (al_fx_add(d, n) >= al_get(fx, "N")) {
         throw std::runtime_error(al_str("unsupported on wasm32: quoted vector exceeds startup shadow slots"));
       } else {
         return xa_be_wasm_q_work(
@@ -5613,54 +5640,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_be_wasm_q_work(al_list(al_list(al_sym("visit"), d, qv)), fx, mc, acc);
 }
 
-/// Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)).
-[[nodiscard]] AlVal xa_be_wasm_init_syms(auto symord, auto mc, auto acc) {
-  if (al_is_null(symord)) {
-    return acc;
-  } else {
-    const auto ent = al_head(symord);
-    const auto cm = al_get(mc, "cmod");
-    const auto slbl = xa_obj_sym("xsym_", al_head(ent), cm);
-    const auto nlbl = xa_obj_sym("xsymn_", al_head(ent), cm);
-    return xa_be_wasm_init_syms(
-      al_tail(symord),
-      mc,
-      [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_1 = acc;
-        [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr32(slbl, int64_t{0}, _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_addr64(nlbl, int64_t{0}, _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(al_len(al_tail(ent)), _x_th_3);
-        [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_intern_buf", mc), _x_th_4);
-        return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, int64_t{0}, _x_th_5);
-      }()
-    );
-  }
-}
-
-/// Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)).
-[[nodiscard]] AlVal xa_be_wasm_init_bigs(auto bigord, auto mc, auto acc) {
-  if (al_is_null(bigord)) {
-    return acc;
-  } else {
-    const auto ent = al_head(bigord);
-    const auto cm = al_get(mc, "cmod");
-    const auto blbl = xa_obj_sym("xbig_", al_head(ent), cm);
-    const auto nlbl = xa_obj_sym("xbign_", al_head(ent), cm);
-    return xa_be_wasm_init_bigs(
-      al_tail(bigord),
-      mc,
-      [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_1 = acc;
-        [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr32(blbl, int64_t{0}, _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_addr64(nlbl, int64_t{0}, _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(al_len(al_tail(ent)), _x_th_3);
-        [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_cstr_to_num", mc), _x_th_4);
-        return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, int64_t{0}, _x_th_5);
-      }()
-    );
-  }
-}
-
 /// Emit construction of every quoted aggregate into its xq_N slot.
 [[nodiscard]] AlVal xa_be_wasm_init_quotes(auto quos, auto fx, auto mc, auto acc) {
   if (al_is_null(quos)) {
@@ -5677,35 +5656,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }();
     return xa_be_wasm_init_quotes(al_tail(quos), fx, al_tail(r), a1);
   }
-}
-
-/// Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc).
-[[nodiscard]] AlVal xa_be_wasm_gen_init_program(auto top_fn, auto mc0) {
-  const auto mc = xa_be_wasm_q_intern_all(xa_cmod_xcmquos(al_get(mc0, "cmod")), mc0);
-  const auto cm = al_get(mc, "cmod");
-  const auto fx = xa_be_wasm_gen_fx(int64_t{0}, int64_t{256});
-  const auto a0 = xa_be_wasm_pro(fx, mc, nullptr);
-  const auto a1 = xa_be_wasm_init_syms(al_reverse(xa_cmod_xcmsymord(cm)), mc, a0);
-  const auto a2 = xa_be_wasm_init_bigs(al_reverse(xa_cmod_xcmbigord(cm)), mc, a1);
-  const auto r3 = xa_be_wasm_init_quotes(al_reverse(xa_cmod_xcmquos(cm)), fx, mc, a2);
-  const auto mc3 = al_tail(r3);
-  const auto has_top = ((!(al_is_null(xa_cmod_xcmtops(al_get(mc3, "cmod"))))) &&
-    (!(al_is_null(xa_be_wasm_fn_info(top_fn, mc3)))));
-  const auto a4 = [&]() -> AlVal {
-    if (al_truthy(has_top)) {
-      const auto a = xa_obj_wasm_call(xa_be_wasm_fidx(top_fn, mc3), al_head(r3));
-      const auto info = xa_be_wasm_fn_info(top_fn, mc3);
-      if (al_is_null(xa_be_wasm_info_rvt(info))) {
-        return a;
-      } else {
-        return xa_obj_wasm_drop(xa_be_wasm_call_legacy(info, a));
-      }
-    } else {
-      return al_head(r3);
-    }
-  }();
-  const auto a5 = xa_be_wasm_epi(fx, mc, a4);
-  return al_cons(al_list("xa_init_program", nullptr, nullptr, xa_be_wasm_gen_locals(), a5), mc3);
 }
 
 /// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
@@ -7123,6 +7073,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_be_wasm_compile_mod_opts(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p) {
   const auto ffi_priv_p = al_and(
     al_is_pair(exts),
@@ -7340,10 +7291,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto imp_mem = al_nth(int64_t{2}, mplan);
   const auto nthunk = al_get(mc6, "nthunk");
   const auto tslots = xa_be_wasm_iota_from(thunk_base, nthunk, nullptr);
-  const auto shk = xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, xa_append_fast(tslots, root_fidxs));
-  const auto remap = al_tail(shk);
+  const auto dbg = xa_be_wasm_o(mc6, "dbg");
+  const auto shk_roots = xa_append_fast(tslots, root_fidxs);
+  const auto shk = al_if(al_is_null(dbg), [&]() { return xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, shk_roots); }, [&]() { return xa_obj_wasm_pp_shake_dbg(al_nth(int64_t{0}, fin), nimp, shk_roots); });
+  const auto shk_fns = al_head(shk);
+  const auto remap = al_if(al_is_null(dbg), [&]() { return al_tail(shk); }, [&]() { return al_nth(int64_t{1}, shk); });
+  const auto dbg_rows = al_if(al_is_null(dbg), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, shk); });
   const auto exports = xa_be_wasm_remap_exports(exports0, remap, nullptr);
-  const auto types = xa_obj_wasm_pp_types(al_reverse(al_get(mc6, "typelist")), al_head(imp_r), al_head(shk));
+  const auto all_nms = xa_append_fast(xa_be_wasm_import_names(imports, nullptr), al_nth(int64_t{2}, fin));
+  const auto types = xa_obj_wasm_pp_types(al_reverse(al_get(mc6, "typelist")), al_head(imp_r), shk_fns);
   const auto spec = al_list(
     al_cons(al_sym("types"), al_nth(int64_t{0}, types)),
     al_cons(al_sym("imports"), al_nth(int64_t{1}, types)),
@@ -7362,23 +7318,23 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_cons(al_sym("start"), nullptr),
     al_cons(al_sym("elems"), al_if((nthunk == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(al_list(int64_t{1}, xa_be_wasm_remap_idxs(tslots, remap, nullptr))); })),
     al_cons(al_sym("datas"), segs),
-    al_cons(al_sym("names"), [&]() -> AlVal {
-      if (al_truthy(xa_be_wasm_o(mc6, "strip"))) {
-        return nullptr;
-      } else {
-        return xa_be_wasm_keep_names(
-          xa_append_fast(xa_be_wasm_import_names(imports, nullptr), al_nth(int64_t{2}, fin)),
-          int64_t{0},
-          remap,
-          nullptr
-        );
-      }
-    }())
+    al_cons(al_sym("names"), al_if(al_truthy(xa_be_wasm_o(mc6, "strip")), [&]() { return nullptr; }, [&]() { return xa_be_wasm_keep_names(all_nms, int64_t{0}, remap, nullptr); })),
+    al_cons(al_sym("customs"), xa_be_wasm_dwarf_customs(
+      al_nth(int64_t{2}, types),
+      all_nms,
+      dbg_rows,
+      nimp,
+      al_tail(r0),
+      al_tail(r1),
+      remap,
+      dbg
+    ))
   );
   return xa_obj_wasm_emit(spec);
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_be_wasm_compile_mod(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes) {
   return xa_be_wasm_compile_mod_opts(
     cmod,

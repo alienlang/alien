@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -488,6 +488,26 @@ def xa_obj_wasm_enc_code(fs, acc):
     else:
         return xa_obj_wasm_enc_code(tail(fs), xa_obj_wasm_enc_body(head(fs), acc))
 
+# Compute exact Code-section-relative `(code-start . code-len)` byte spans for each function body in `fs`.
+def xa_obj_wasm_code_spans_loop(fs, off, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        f = head(fs)
+        runs = reverse(xa_obj_wasm_local_runs(nth(1, f), 0, 0, None))
+        hdr = xa_obj_wasm_enc_local_runs(runs, xa_obj_wasm_uleb(xa_obj_wasm_len(runs), None))
+        hlen = xa_obj_wasm_len(hdr)
+        blen = xa_obj_wasm_len(nth(2, f))
+        sz = al_wrap((al_wrap((hlen + blen)) + 1))
+        suleb = xa_obj_wasm_len(xa_obj_wasm_uleb(sz, None))
+        cstart = al_wrap((al_wrap((off + suleb)) + hlen))
+        clen = al_wrap((blen + 1))
+        return xa_obj_wasm_code_spans_loop(tail(fs), al_wrap((al_wrap((off + suleb)) + sz)), cons(cons(cstart, clen), acc))
+
+# Return Code-section-relative `(code-start . code-len)` byte spans for all function bodies `fs` (WebAssembly DWARF PCs).
+def xa_obj_wasm_code_spans(fs):
+    return xa_obj_wasm_code_spans_loop(fs, xa_obj_wasm_len(xa_obj_wasm_uleb(xa_obj_wasm_len(fs), None)), None)
+
 # Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 def xa_obj_wasm_enc_fnames(ns, i, acc):
     if (ns is None):
@@ -739,6 +759,39 @@ def xa_obj_wasm_pp_inc(m, k):
     c = m.get(k)
     return map_put(m, k, (1 if (c is None) else al_wrap((c + 1))))
 
+# True when body stream item `x` is a zero-width `(dbg src)` marker.
+def xa_obj_wasm_pp_dbg_p(x):
+    return (pairp(x) and al_eq(head(x), sym("dbg")))
+
+# Strip leading `(dbg src)` markers from forward stream `xs` onto `acc`, returning `(rest . acc)`.
+def xa_obj_wasm_pp_skip_dbg(xs, acc):
+    if (pairp(xs) and al_truthy(xa_obj_wasm_pp_dbg_p(head(xs)))):
+        return xa_obj_wasm_pp_skip_dbg(tail(xs), cons(head(xs), acc))
+    else:
+        return cons(xs, acc)
+
+# Invert the top non-debug comparison opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+def xa_obj_wasm_pp_inv_top(acc):
+    return xa_obj_wasm_pp_inv_top_loop(acc, None)
+
+# Inner loop of `xa-obj-wasm-pp-inv-top` collecting skipped `(dbg src)` markers in `ds`.
+def xa_obj_wasm_pp_inv_top_loop(acc, ds):
+    if (pairp(acc) and al_truthy(xa_obj_wasm_pp_dbg_p(head(acc)))):
+        return xa_obj_wasm_pp_inv_top_loop(tail(acc), cons(head(acc), ds))
+    else:
+        return xa_obj_wasm_pp_revcat(ds, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+
+# Drop the top non-debug opcode on reversed accumulator `acc`, preserving leading `(dbg src)` markers.
+def xa_obj_wasm_pp_drop_top(acc):
+    return xa_obj_wasm_pp_drop_top_loop(acc, None)
+
+# Inner loop of `xa-obj-wasm-pp-drop-top` collecting skipped `(dbg src)` markers in `ds`.
+def xa_obj_wasm_pp_drop_top_loop(acc, ds):
+    if (pairp(acc) and al_truthy(xa_obj_wasm_pp_dbg_p(head(acc)))):
+        return xa_obj_wasm_pp_drop_top_loop(tail(acc), cons(head(acc), ds))
+    else:
+        return xa_obj_wasm_pp_revcat(ds, tail(acc))
+
 # Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
 def xa_obj_wasm_pp_scan(xs, gets, writes, ntbr, last):
     if (xs is None):
@@ -746,6 +799,8 @@ def xa_obj_wasm_pp_scan(xs, gets, writes, ntbr, last):
     elif pairp(head(xs)):
         if al_eq(head(head(xs)), sym("tbr")):
             return xa_obj_wasm_pp_scan(tail(xs), gets, writes, al_wrap((ntbr + 1)), -1)
+        elif al_eq(head(head(xs)), sym("dbg")):
+            return xa_obj_wasm_pp_scan(tail(xs), gets, writes, ntbr, last)
         else:
             raise RuntimeError(("xa-obj-wasm: unexpected body placeholder " + str(head(xs))))
     elif ((head(xs) >= 32) and (head(xs) <= 34)):
@@ -767,10 +822,11 @@ def xa_obj_wasm_pp_copy_barrier_p(op):
         )
     )
 
-# Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+# Recognize the second instruction of a local copy (skipping `(dbg src)` markers), keeping immediates out of the stream.
 def xa_obj_wasm_pp_copy_dst(xs):
-    if (pairp(xs) and (not pairp(head(xs))) and al_num_eq(head(xs), 33)):
-        return xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+    s = head(xa_obj_wasm_pp_skip_dbg(xs, None))
+    if (pairp(s) and (not pairp(head(s))) and al_num_eq(head(s), 33)):
+        return xa_obj_wasm_pp_uleb(tail(s), 0, 1)
     else:
         return None
 
@@ -935,14 +991,16 @@ def xa_obj_wasm_pp_match_spg(xs, pend, lp):
         if (p is None):
             return None
         else:
-            r1 = head(p)
+            sk1 = xa_obj_wasm_pp_skip_dbg(head(p), None)
+            r1 = head(sk1)
             if (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 32)):
                 g = xa_obj_wasm_pp_uleb(tail(r1), 0, 1)
-                r2 = tail(g)
+                sk2 = xa_obj_wasm_pp_skip_dbg(tail(g), tail(sk1))
+                r2 = head(sk2)
                 if (al_num_eq(head(g), pend) and pairp(r2) and (not pairp(head(r2)))):
                     sw = xa_obj_wasm_pp_swap_binop(head(r2))
                     if (sw >= 0):
-                        return [tail(r2), sw, tail(p)]
+                        return [tail(r2), sw, xa_obj_wasm_pp_revcat(reverse(tail(sk2)), tail(p))]
                     else:
                         return None
                 else:
@@ -950,17 +1008,21 @@ def xa_obj_wasm_pp_match_spg(xs, pend, lp):
             else:
                 return None
 
-# Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+# Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
+# `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
 def xa_obj_wasm_pp_rw(xs, lp, d, w, pend, lc, cs, acc):
     if (xs is None):
         return cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     elif pairp(head(xs)):
-        return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+        if al_eq(head(head(xs)), sym("dbg")):
+            return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, pend, lc, cs, cons(head(xs), acc))
+        else:
+            return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
     else:
         spg = xa_obj_wasm_pp_match_spg(xs, pend, lp)
         if (not (spg is None)):
             sw = nth(1, spg)
-            return xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, al_bool((xa_obj_wasm_pp_inv_cmp(sw) >= 0)), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
+            return xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, (1 if (xa_obj_wasm_pp_inv_cmp(sw) >= 0) else 0), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
         else:
             op = head(xs)
             if al_num_eq(op, 32):
@@ -968,13 +1030,15 @@ def xa_obj_wasm_pp_rw(xs, lp, d, w, pend, lc, cs, acc):
                 dst = xa_obj_wasm_pp_copy_dst(tail(r))
                 src = (nth(1, lp)).get(head(r))
                 if ((not (dst is None)) and al_eq((nth(1, lp)).get(head(dst)), head(r))):
-                    return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
+                    return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, tail(xa_obj_wasm_pp_skip_dbg(tail(r), acc)))
                 else:
                     return xa_obj_wasm_pp_rw_get(tail(r), (head(r) if (src is None) else src), lp, d, w, pend, lc, cs, acc)
             elif (al_num_eq(op, 33) or al_num_eq(op, 34)):
                 return xa_obj_wasm_pp_rw_set(op, xa_obj_wasm_pp_uleb(tail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
-            elif (al_num_eq(op, 69) and al_truthy(lc) and (pend < 0)):
-                return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            elif (al_num_eq(op, 69) and al_num_eq(lc, 1) and (pend < 0)):
+                return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_inv_top(acc))
+            elif (al_num_eq(op, 167) and al_num_eq(lc, 2) and (pend < 0)):
+                return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_drop_top(acc))
             else:
                 return xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
 
@@ -983,37 +1047,38 @@ def xa_obj_wasm_pp_rw_set(op, r, lp, d, w, pend, lc, cs, acc):
     v = head(r)
     a = xa_obj_wasm_pp_flush(pend, acc)
     if (((nth(0, lp)).get(v) is None) and ((nth(2, lp)).get(v) is None)):
-        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, (xa_obj_wasm_drop(a) if al_num_eq(op, 33) else a))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, (xa_obj_wasm_drop(a) if al_num_eq(op, 33) else a))
     elif al_num_eq(op, 33):
-        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (al_bool((pend < 0)) if al_truthy(lc) else None), cs, a)
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (lc if (pend < 0) else 0), cs, a)
     else:
-        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, a))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, a))
 
 # Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 def xa_obj_wasm_pp_rw_get(xs, v, lp, d, w, pend, lc, cs, acc):
     if (not al_num_eq(v, pend)):
-        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
     elif (al_eq((nth(0, lp)).get(v), 1) and ((nth(2, lp)).get(v) is None)):
         return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
     else:
-        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, acc))
 
 # Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 def xa_obj_wasm_pp_rw_op(op, xs, lp, d, w, cs, acc):
     if (al_num_eq(op, 12) or al_num_eq(op, 13)):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
-        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     elif al_num_eq(op, 14):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
         b = xa_obj_wasm_pp_brt(tail(r), al_wrap((head(r) + 1)), d, w, xa_obj_wasm_uleb(head(r), cons(op, acc)))
-        return xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, None, cs, tail(b))
+        return xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, 0, cs, tail(b))
     elif (al_num_eq(op, 16) or al_num_eq(op, 18) or al_num_eq(op, 210)):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
-        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cons(head(r), cs), cons([sym("call"), op, head(r)], acc))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cons(head(r), cs), cons([sym("call"), op, head(r)], acc))
     else:
         r = xa_obj_wasm_pp_copy_imm(op, xs, cons(op, acc))
         d2 = (al_wrap((d + 1)) if (((op >= 2) and (op <= 4)) or al_num_eq(op, 6)) else (al_wrap((d - 1)) if al_num_eq(op, 11) else d))
-        return xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, al_bool((xa_obj_wasm_pp_inv_cmp(op) >= 0)), cs, tail(r))
+        lc2 = (1 if (xa_obj_wasm_pp_inv_cmp(op) >= 0) else (2 if (al_num_eq(op, 172) or al_num_eq(op, 173)) else 0))
+        return xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, lc2, cs, tail(r))
 
 # Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 def xa_obj_wasm_pp_noreturn_p(op):
@@ -1060,7 +1125,7 @@ def xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn):
     )
     pre = (None if al_num_eq(w, 0) else (xa_obj_wasm_block(64, None) if al_num_eq(w, 1) else xa_obj_wasm_block((64 if (rv is None) else head(rv)), xa_obj_wasm_block(64, None))))
     aliased = xa_obj_wasm_pp_aliased_srcs(map_keys(copies), copies, {})
-    r = xa_obj_wasm_pp_rw(body, [nth(0, sc), copies, aliased], 0, w, -1, None, None, pre)
+    r = xa_obj_wasm_pp_rw(body, [nth(0, sc), copies, aliased], 0, w, -1, 0, None, pre)
     if al_num_eq(w, 0):
         return r
     else:
@@ -1128,15 +1193,45 @@ def xa_obj_wasm_pp_fix(rev, remap, lmap, out):
         return out
     elif pairp(head(rev)):
         x = head(rev)
-        v = nth(2, x)
-        n = (
-            (lambda l: (v if (l is None) else l))(lmap.get(v))
-            if al_eq(head(x), sym("loc"))
-            else remap.get(v)
-        )
-        return xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, None), out)))
+        if al_eq(head(x), sym("dbg")):
+            return xa_obj_wasm_pp_fix(tail(rev), remap, lmap, out)
+        else:
+            v = nth(2, x)
+            n = (
+                (lambda l: (v if (l is None) else l))(lmap.get(v))
+                if al_eq(head(x), sym("loc"))
+                else remap.get(v)
+            )
+            return xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, None), out)))
     else:
         return xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(head(rev), out))
+
+# Convert `(tail-len . src)` markers recorded from end-of-body into exact forward `(rel-off . src)` offsets.
+def xa_obj_wasm_pp_dbg_offs(ds, total, acc):
+    if (ds is None):
+        return reverse(acc)
+    else:
+        return xa_obj_wasm_pp_dbg_offs(tail(ds), total, cons(cons(al_wrap((total - head(head(ds)))), tail(head(ds))), acc))
+
+# Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
+def xa_obj_wasm_pp_fix_dbg(rev, remap, lmap, out, tlen, ds):
+    if (rev is None):
+        return cons(out, xa_obj_wasm_pp_dbg_offs(ds, tlen, None))
+    elif pairp(head(rev)):
+        x = head(rev)
+        if al_eq(head(x), sym("dbg")):
+            return xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, out, tlen, cons(cons(tlen, nth(1, x)), ds))
+        else:
+            v = nth(2, x)
+            n = (
+                (lambda l: (v if (l is None) else l))(lmap.get(v))
+                if al_eq(head(x), sym("loc"))
+                else remap.get(v)
+            )
+            ub = xa_obj_wasm_uleb(n, None)
+            return xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(ub, out)), al_wrap((tlen + al_wrap((1 + xa_obj_wasm_len(ub))))), ds)
+    else:
+        return xa_obj_wasm_pp_fix_dbg(tail(rev), remap, lmap, cons(head(rev), out), al_wrap((tlen + 1)), ds)
 
 # Prepend the reverse of xs onto acc.
 def xa_obj_wasm_pp_revcat(xs, acc):
@@ -1290,6 +1385,41 @@ def xa_obj_wasm_pp_shake(fs, nimp, roots):
         sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
         remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
+
+# Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+def xa_obj_wasm_pp_keep_dbg(fs, i, seen, remap, acc, dacc):
+    if (fs is None):
+        return cons(reverse(acc), reverse(dacc))
+    elif (seen.get(i) is None):
+        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc)
+    else:
+        f = head(fs)
+        fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None)
+        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+
+# Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
+def xa_obj_wasm_pp_hot_keep_dbg(es, remap, acc, dacc):
+    if (es is None):
+        return cons(reverse(acc), reverse(dacc))
+    else:
+        f = tail(tail(head(es)))
+        fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None)
+        return xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+
+# Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+def xa_obj_wasm_pp_shake_dbg(fs, nimp, roots):
+    seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
+    imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
+    if (al_wrap((nimp + al_len(seen))) <= 128):
+        remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
+        kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None)
+        return [head(kr), remap, tail(kr)]
+    else:
+        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
+        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
+        remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
+        kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None)
+        return [head(kr), remap, tail(kr)]
 
 # Mark signature indices referenced by surviving functions or imports.
 def xa_obj_wasm_pp_type_uses(recs, col, m):

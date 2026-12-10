@@ -839,7 +839,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 // local
-// effects: (!io !try !jit)
+// effects: (!io !fs-ro !try !jit)
 [[nodiscard]] AlVal xa_be_wasm_fpx_fixture_bytes(auto src) {
   const auto parsed = xa_air_parse_str(src);
   const auto raw = [&]() -> AlVal {
@@ -1451,25 +1451,33 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
+/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 // local
-[[nodiscard]] AlVal xa_be_wasm_build_d7(auto mod, auto lbigs, auto lquos, auto lsyms) {
-  const auto d0 = [&]() -> AlVal {
+[[nodiscard]] AlVal xa_be_wasm_build_d7(auto mod, auto lbigs, auto lquos, auto lsyms, auto qbss, auto qdata) {
+  const auto d0a = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = xa_asm(nullptr, label("xa_user_globals_start"), label("xa_const_globals_start"));
     [[maybe_unused]] const auto _x_th_2 = xa_asm_lbl("xa_wasm_big_slots_start", _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_emit_zero_slots(lbigs, "xbig_", mod, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_emit_zero_slots(lquos, "xq_", mod, _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_asm_lbl("xa_wasm_sym_slots_start", _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod, _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_asm_lbl("xa_const_globals_end", _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_asm_lbl("xa_mut_globals_start", _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod)), mod, _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_asm_lbl("xa_mut_globals_end", _x_th_9);
-    return xa_asm_lbl("xa_user_globals_end", _x_th_10);
+    return xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod, _x_th_5);
+  }();
+  const auto d0b = al_if(al_is_null(qbss), [&]() { return d0a; }, [&]() { return xa_append_fast(qbss, d0a); });
+  const auto d0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = d0b;
+    [[maybe_unused]] const auto _x_th_2 = xa_asm_lbl("xa_const_globals_end", _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_asm_lbl("xa_mut_globals_start", _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod)), mod, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_asm_lbl("xa_mut_globals_end", _x_th_4);
+    return xa_asm_lbl("xa_user_globals_end", _x_th_5);
   }();
   const auto d1 = al_if(al_is_null(lsyms), [&]() { return d0; }, [&]() { return al_cons(al_list(int64_t{50}), xa_be_wasm_emit_packed_blob(lsyms, xa_asm(d0, label("xa_wasm_sym_blob")))); });
   const auto d2 = al_if(al_is_null(lbigs), [&]() { return d1; }, [&]() { return al_cons(al_list(int64_t{50}), xa_be_wasm_emit_packed_blob(lbigs, xa_asm(d1, label("xa_wasm_big_blob")))); });
-  return d2;
+  if (al_is_null(qdata)) {
+    return d2;
+  } else {
+    return xa_append_fast(qdata, d2);
+  }
 }
 
 /// Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
@@ -1514,7 +1522,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     mod,
     al_get(mc3, "live-bigs"),
     al_get(mc3, "live-quos"),
-    al_get(mc3, "live-syms")
+    al_get(mc3, "live-syms"),
+    al_get(mc3, "qs-bss"),
+    al_get(mc3, "qs-data")
   );
   const auto raw_blks = xa_be_wasm_split_data_blocks(
     xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod))),
@@ -2442,9 +2452,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xa_be_wasm_mput("has-init", nullptr, _x_th_4);
     }());
   } else {
-    const auto need_q = al_is_pair(lquos);
-    const auto fx = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_gen_fx(int64_t{0}, int64_t{256}); }, [&]() { return nullptr; });
-    const auto a0 = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_pro(fx, mc, nullptr); }, [&]() { return nullptr; });
+    const auto qsr = xa_be_wasm_qs_build(lquos, mc);
+    const auto equos = al_nth(int64_t{0}, qsr);
+    const auto qbss = al_nth(int64_t{1}, qsr);
+    const auto qdata = al_nth(int64_t{2}, qsr);
+    const auto qnc = al_nth(int64_t{3}, qsr);
+    const auto qnr = al_nth(int64_t{4}, qsr);
+    const auto mc1 = al_nth(int64_t{5}, qsr);
+    const auto need_q = al_is_pair(equos);
+    const auto nslots = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_q_need_slots(equos); }, [&]() { return int64_t{0}; });
+    [[maybe_unused]] const auto _chk = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_q_check_cap(nslots, mc1); }, [&]() { return true; });
+    const auto fx = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_gen_fx(int64_t{0}, nslots); }, [&]() { return nullptr; });
+    const auto a0 = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_pro(fx, mc1, nullptr); }, [&]() { return nullptr; });
     const auto a1 = [&]() -> AlVal {
       if (nsyms == int64_t{0}) {
         return a0;
@@ -2453,7 +2472,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", int64_t{0}, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const(nsyms, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_addr64("xa_wasm_sym_blob", int64_t{0}, _x_th_3);
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc), _x_th_4);
+        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), _x_th_4);
       }
     }();
     const auto a2 = [&]() -> AlVal {
@@ -2464,10 +2483,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr64("xa_wasm_big_slots_start", int64_t{0}, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const(nbigs, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_addr64("xa_wasm_big_blob", int64_t{0}, _x_th_3);
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc), _x_th_4);
+        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc1), _x_th_4);
       }
     }();
-    const auto r3 = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_init_quotes(lquos, fx, mc, a2); }, [&]() { return al_cons(a2, mc); });
+    const auto a2q = [&]() -> AlVal {
+      if (qnc == int64_t{0}) {
+        return a2;
+      } else {
+        [[maybe_unused]] const auto _x_th_1 = a2;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr32("xa_qs_cells", int64_t{0}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_addr32("xqp_all", int64_t{0}, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i32_const(qnc, _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = xa_be_wasm_addr32("xa_qs_src", int64_t{0}, _x_th_4);
+        [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_addr32("xa_qs_roots", int64_t{0}, _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = xa_obj_wasm_i32_const(qnr, _x_th_6);
+        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_qs_unpack", mc1), _x_th_7);
+      }
+    }();
+    const auto r3 = al_if(al_truthy(need_q), [&]() { return xa_be_wasm_init_quotes(equos, fx, mc1, a2q); }, [&]() { return al_cons(a2q, mc1); });
     const auto mc3 = al_tail(r3);
     const auto a4 = [&]() -> AlVal {
       if (al_truthy(has_top)) {
@@ -2494,7 +2527,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("live-syms", lsyms, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput("live-bigs", lbigs, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_mput("live-quos", lquos, _x_th_3);
-      return xa_be_wasm_mput("has-init", true, _x_th_4);
+      [[maybe_unused]] const auto _x_th_5 = xa_be_wasm_mput("qs-bss", qbss, _x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_mput("qs-data", qdata, _x_th_5);
+      return xa_be_wasm_mput("has-init", true, _x_th_6);
     }());
   }
 }
@@ -3799,16 +3834,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
     const auto idx = al_head(r1);
     const auto rest = al_tail(r1);
+    const auto sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+    const auto rest2 = al_head(sk);
     if ((idx >= np) &&
       al_equal(al_get(sc, idx), int64_t{1}) &&
       al_equal(al_get(gc, idx), int64_t{1}) &&
       al_is_null(al_get(tc, idx)) &&
-      al_is_pair(rest) &&
-      (!al_is_pair(al_head(rest))) &&
-      (al_head(rest) == int64_t{32})) {
-      const auto r2 = xa_obj_wasm_pp_uleb(al_tail(rest), int64_t{0}, int64_t{1});
+      al_is_pair(rest2) &&
+      (!al_is_pair(al_head(rest2))) &&
+      (al_head(rest2) == int64_t{32})) {
+      const auto r2 = xa_obj_wasm_pp_uleb(al_tail(rest2), int64_t{0}, int64_t{1});
       if (al_head(r2) == idx) {
-        return xa_be_wasm_peep_rw(al_tail(r2), np, gc, sc, tc, acc);
+        return xa_be_wasm_peep_rw(al_tail(r2), np, gc, sc, tc, al_tail(sk));
       } else {
         const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
         return xa_be_wasm_peep_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
@@ -3959,6 +3996,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_list("i32"),
       al_list(int64_t{126}, int64_t{126}),
       al_list(int64_t{127})
+    ),
+    al_list(
+      "rt_wasm_qs_unpack",
+      al_list("i32", "i32", "i32", "i32", "i32", "i32"),
+      nullptr,
+      al_list(
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127},
+        int64_t{127}
+      ),
+      nullptr
     )
   );
 }
@@ -4005,6 +4056,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_diet_stub_body(auto nm, auto mc) {
   return xa_be_wasm_str_case(
     nm,
+    "rt_wasm_qs_unpack"(xa_be_wasm_qs_unpack_body()),
     "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(nullptr, mc)),
     "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
     "__wasm_ld32"(al_list(

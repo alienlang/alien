@@ -3865,7 +3865,7 @@ xa_be_wasm_root_ops(Ops, Dm, ConstP, Acc) ->
                             false -> case (Kd =:= "bigint") of
                                 true -> ["rt_init_bigs_wasm" | al_cons("rt_cstr_to_num", Acc)];
                                 false -> case ((Kd =:= "pair") orelse (Kd =:= "vec") orelse (Kd =:= "map")) of
-                                    true -> ["rt_b_cons" | ["rt_b_vec" | ["rt_b_map_from_pairs" | ["rt_init_syms_wasm" | al_cons("rt_intern_buf_ptr", Acc)]]]];
+                                    true -> ["rt_b_cons" | ["rt_b_vec" | ["rt_w2p_alloc_vec_nil" | ["rt_rem_slot" | ["rt_b_map_from_pairs" | ["rt_init_syms_wasm" | al_cons("rt_intern_buf_ptr", Acc)]]]]]];
                                     false -> Acc
                                 end
                             end

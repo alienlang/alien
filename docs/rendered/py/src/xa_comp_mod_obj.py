@@ -2255,7 +2255,7 @@ def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_p
 
 # Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 # `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-# !caps: (!io !try !jit)
+# !caps: (!io !fs-ro !try !jit)
 def xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
     return xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, None)
 
@@ -2313,13 +2313,19 @@ def xa_obj_lower_cmod_par(cmod, top_fn):
                     return xa_air_ok(xa_air_mk_mod("module", tail(tail(mr)), fns, mattrs))
 
 # `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-# !caps: (!io !try !jit)
+# !caps: (!io !fs-ro !try !jit)
 def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, fp_contract):
     mt_opts = xa_mt_opts_mk_cli(td, True, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p())
-    cmod0 = xa_xao_cmod_fp_contract_mode(
+    cmod0a = xa_xao_cmod_fp_contract_mode(
         xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash),
         fp_contract
     )
+    wdbg = (
+        (nth(8, td)).get("dbg")
+        if (al_truthy(xa_tgt_wasm_p(td)) and (not (nth(8, td) is None)))
+        else None
+    )
+    cmod0 = (cmod0a if (wdbg is None) else xa_cmod_upd(cmod0a, _dbg, xa_dws_ctx(nth(1, wdbg))))
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
@@ -2823,7 +2829,13 @@ def xa_compile_air_obj_cli():
             (not (opts.get("debug-comp-dir") is None)))
         else None
     )
-    td = (xa_append_fast(td0, [wo]) if (not (wo is None)) else (xa_append_fast(td0, [adbg]) if (not (adbg is None)) else td0))
+    wdbg = (
+        xa_dwarf_obj_cli_dbg(opts)
+        if (al_truthy(xa_tgt_wasm_p(td0)) and (not (opts.get("debug-comp-dir") is None)))
+        else None
+    )
+    wo1 = (wo if (wdbg is None) else map_put(({} if (wo is None) else wo), "dbg", wdbg))
+    td = (xa_append_fast(td0, [wo1]) if (not (wo1 is None)) else (xa_append_fast(td0, [adbg]) if (not (adbg is None)) else td0))
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
     hdr = opts.get("emit-header")
@@ -2842,7 +2854,7 @@ def xa_compile_air_obj_cli():
     )
     nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td)
     xa_compile_air_obj_opts_ir_fpc(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"))
-    if al_truthy(xa_tgt_coff_p(td0)):
+    if (al_truthy(xa_tgt_coff_p(td0)) or al_truthy(xa_tgt_wasm_p(td0))):
         return 0
     else:
         return xa_dwarf_obj_cli_post(opts, out_obj)

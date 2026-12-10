@@ -5205,7 +5205,7 @@ private fun xaBeWasmRootOps(ops: Any?, dm: Any?, constP: Any?, acc: Any?): Any? 
                             Pair("rt_init_bigs_wasm", Pair("rt_cstr_to_num", acc))
                         }
                         (kd == "pair" || kd == "vec" || kd == "map") -> {
-                            Pair("rt_b_cons", Pair("rt_b_vec", Pair("rt_b_map_from_pairs", Pair("rt_init_syms_wasm", Pair("rt_intern_buf_ptr", acc)))))
+                            Pair("rt_b_cons", Pair("rt_b_vec", Pair("rt_w2p_alloc_vec_nil", Pair("rt_rem_slot", Pair("rt_b_map_from_pairs", Pair("rt_init_syms_wasm", Pair("rt_intern_buf_ptr", acc)))))))
                         }
                         else -> {
                             acc

@@ -2903,7 +2903,7 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 
 // Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 // `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 func xaObjPrepLmod(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any) any {
 	return xaObjPrepLmodFpc(
 		forms,
@@ -3001,13 +3001,15 @@ func xaObjLowerCmodPar(cmod any, topFn any) any {
 }
 
 // `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any, fpContract any) any {
 	mtOpts := xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
-	cmod0 := xaXaoCmodFpContractMode(
+	cmod0a := xaXaoCmodFpContractMode(
 		xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
 		fpContract,
 	)
+	wdbg := func() any { if (alTruthy(xaTgtWasmP(td)) && (!(nth(8, td) == nil))) { return alGet(nth(8, td), "dbg") }; return nil }()
+	cmod0 := func() any { if (wdbg == nil) { return cmod0a }; return xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1, wdbg))) }()
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -3682,9 +3684,11 @@ func xaCompileAirObjCli() any {
 			return nil
 		}
 	}()
+	wdbg := func() any { if (alTruthy(xaTgtWasmP(td0)) && (!(alGet(opts, "debug-comp-dir") == nil))) { return xaDwarfObjCliDbg(opts) }; return nil }()
+	wo1 := func() any { if (wdbg == nil) { return wo }; return alPut(func() any { if (wo == nil) { return map[any]any{} }; return wo }(), "dbg", wdbg) }()
 	td := func() any {
-		if (!(wo == nil)) {
-			return xaAppendFast(td0, []any{wo})
+		if (!(wo1 == nil)) {
+			return xaAppendFast(td0, []any{wo1})
 		} else if (!(adbg == nil)) {
 			return xaAppendFast(td0, []any{adbg})
 		} else {
@@ -3724,7 +3728,7 @@ func xaCompileAirObjCli() any {
 		alGet(opts, "verify-ir"),
 		alGet(opts, "fp-contract"),
 	)
-	if alTruthy(xaTgtCoffP(td0)) {
+	if (alTruthy(xaTgtCoffP(td0)) || alTruthy(xaTgtWasmP(td0))) {
 		return 0
 	} else {
 		return xaDwarfObjCliPost(opts, outObj)

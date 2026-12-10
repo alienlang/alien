@@ -5892,7 +5892,13 @@ function xaBeWasmRootOps(ops: unknown, dm: unknown, constP: unknown, acc: unknow
           "rt_b_cons",
           cons(
             "rt_b_vec",
-            cons("rt_b_map_from_pairs", cons("rt_init_syms_wasm", cons("rt_intern_buf_ptr", acc)))
+            cons(
+              "rt_w2p_alloc_vec_nil",
+              cons(
+                "rt_rem_slot",
+                cons("rt_b_map_from_pairs", cons("rt_init_syms_wasm", cons("rt_intern_buf_ptr", acc)))
+              )
+            )
           )
         );
       } else {

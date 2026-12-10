@@ -3707,7 +3707,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-// effects: (!io !try !jit)
+// effects: (!io !fs-ro !try !jit)
 [[nodiscard]] AlVal xa_obj_prep_lmod(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash) {
   return xa_obj_prep_lmod_fpc(
     forms,
@@ -3814,10 +3814,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-// effects: (!io !try !jit)
+// effects: (!io !fs-ro !try !jit)
 [[nodiscard]] AlVal xa_obj_prep_lmod_fpc(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash, auto fp_contract) {
   const auto mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
-  const auto cmod0 = xa_xao_cmod_fp_contract_mode(
+  const auto cmod0a = xa_xao_cmod_fp_contract_mode(
     xa_air_prep_cmod_mt_stash(
       forms,
       caps_str,
@@ -3830,6 +3830,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     ),
     fp_contract
   );
+  const auto wdbg = al_if((al_truthy(xa_tgt_wasm_p(td)) && (!(al_is_null(al_nth(int64_t{8}, td))))), [&]() { return al_get(al_nth(int64_t{8}, td), "dbg"); }, [&]() { return nullptr; });
+  const auto cmod0 = al_if(al_is_null(wdbg), [&]() { return cmod0a; }, [&]() { return xa_cmod_upd(cmod0a, al_sym(":dbg"), xa_dws_ctx(al_nth(int64_t{1}, wdbg))); });
   const auto ffi = xa_cmod_ffi(cmod0);
   const auto exts = al_if(al_is_pair(ffi), [&]() { return al_head(ffi); }, [&]() { return nullptr; });
   const auto exps = al_if(al_is_pair(ffi), [&]() { return al_tail(ffi); }, [&]() { return nullptr; });
@@ -4598,9 +4600,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return nullptr;
     }
   }();
+  const auto wdbg = al_if((al_truthy(xa_tgt_wasm_p(td0)) && (!(al_is_null(al_get(opts, "debug-comp-dir"))))), [&]() { return xa_dwarf_obj_cli_dbg(opts); }, [&]() { return nullptr; });
+  const auto wo1 = al_if(al_is_null(wdbg), [&]() { return wo; }, [&]() { return al_put(al_if(al_is_null(wo), [&]() { return AlMap{}; }, [&]() { return wo; }), "dbg", wdbg); });
   const auto td = [&]() -> AlVal {
-    if (!al_is_null(wo)) {
-      return xa_append_fast(td0, al_list(wo));
+    if (!al_is_null(wo1)) {
+      return xa_append_fast(td0, al_list(wo1));
     } else if (!al_is_null(adbg)) {
       return xa_append_fast(td0, al_list(adbg));
     } else {
@@ -4648,7 +4652,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_get(opts, "verify-ir"),
     al_get(opts, "fp-contract")
   ));
-  if (al_truthy(xa_tgt_coff_p(td0))) {
+  if (al_truthy(xa_tgt_coff_p(td0)) || al_truthy(xa_tgt_wasm_p(td0))) {
     return int64_t{0};
   } else {
     return xa_dwarf_obj_cli_post(opts, out_obj);
