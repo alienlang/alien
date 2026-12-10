@@ -530,7 +530,9 @@
          (r (sh/exec-cmd argv ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
-    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=29 cells=4 h4=1 neg=4"))
+    (if (and (= (at r 0) 0)
+             (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk=rt neg=4")
+                 (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk=build-only neg=4"))))
       (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
       (progn (print "[FAIL] tests/media/wasm_parity_test.aln") (list 1 0)))))
 
@@ -776,7 +778,7 @@
 (def- bench-self-test () -> (list i64) (!io !exec)
   (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/run.aln" "--self-test") ""))
          (rec (terminal-record (at r 1))))
-    (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1"))
+    (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1"))
       (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
       (progn (print "[FAIL] bench/media/run.aln --self-test") (show (at r 1) (at r 2)) (list 1 0)))))
 
