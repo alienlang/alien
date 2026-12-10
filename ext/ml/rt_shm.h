@@ -408,7 +408,9 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uin
  * graph would silently lack the frame's work), and its error text (a "\n"-terminated line when
  * text is set) gets the same note when it fits. Returns the response length. */
 static uint32_t rt_shm_note_capture_abort(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap, bool text) {
-    if (!rt_cgraph_abort_capture(st)) return n;
+    bool cap_aborted = rt_cgraph_abort_capture(st);
+    if (st) rt_cu_aux_force_join(st);
+    if (!cap_aborted) return n;
     static const char note[] = " (CUDA Graph capture aborted)";
     uint32_t body = (text && n > 0u && resp[n - 1u] == '\n') ? n - 1u : n;
     if ((uint64_t)body + (sizeof(note) - 1u) + (text ? 1u : 0u) > (uint64_t)cap) return n;

@@ -661,6 +661,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_SLOTS) return;
     RtSlot *s = &st->slots[slot];
     if (!s->in_use) return;
+    rt_emb_hist_reset_handle(st, rt_make_handle(slot, s->gen), true);
     if (s->dl_pin) rt_dl_detach(st, s);
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
@@ -1207,6 +1208,7 @@ static void send_ok_raw(int fd, uint64_t req_id, const char *payload) {
 static void send_err(int fd, uint64_t req_id, int op_idx, const char *code, const char *msg) {
     char buf[1024];
     bool cap_aborted = g_wire_st && rt_cgraph_abort_capture(g_wire_st);
+    if (g_wire_st) rt_cu_aux_force_join(g_wire_st);
     if (rt_wire_poisoned()) code = "ERR_SESSION_POISONED";
     int n = snprintf(buf, sizeof(buf), "ERR %" PRIu64 " %d ", req_id, op_idx);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return;
@@ -6110,6 +6112,7 @@ int main(int argc, char **argv) {
         }
         free(buf);
         (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture (S7) */
+        rt_cu_aux_force_join(st);
         close(cli_fd);
         cli_fd = -1;
         if (!running) break;

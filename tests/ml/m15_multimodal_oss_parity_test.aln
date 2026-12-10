@@ -15,6 +15,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
 (import ml.llama3_serve :as l3)
 (import ml.math_pure :as mp)
 
@@ -295,6 +296,133 @@
     (l3/l3-call! sess "L3_TRIM_POOL")
     (assert-zero! sess "fx-attn-tok")))
 
+;; Counts mismatched V elements in rows [0, 16) after FX_QKNORM_ROPE_INPLACE.
+(def- count-v-bad ((after f32-vec) (orig f32-vec) (ldqkv i64) (v-base i64) (v-len i64)
+                   (r i64) (c i64) (bad i64)) -> i64
+  (cond ((fx>= r 16) bad)
+        ((fx>= c v-len) (count-v-bad after orig ldqkv v-base v-len (fx+ r 1) 0 bad))
+        (t (let* ((idx (fx+ (fx* r ldqkv) (fx+ v-base c)))
+                  (ok (f64= (f32-vec-ref after idx) (f32-vec-ref orig idx))))
+             (count-v-bad after orig ldqkv v-base v-len r (fx+ c 1) (if ok bad (fx+ bad 1)))))))
+
+;; Accumulates one 3x3 convolution output element at pixel (py, px) for channel oc.
+(def- conv3x3-dot ((inv f32-vec) (wtv f32-vec) (w i64) (c i64) (py i64) (px i64) (oc i64)
+                   (kh i64) (kw i64) (ic i64) (acc f64)) -> f64
+  (cond ((fx>= kh 3) acc)
+        ((fx>= kw 3) (conv3x3-dot inv wtv w c py px oc (fx+ kh 1) 0 0 acc))
+        ((fx>= ic c) (conv3x3-dot inv wtv w c py px oc kh (fx+ kw 1) 0 acc))
+        (t (let* ((ir (fx+ (fx* (fx+ py kh) (fx+ w 2)) (fx+ px kw)))
+                  (iv (f32-vec-ref inv (fx+ (fx* ir c) ic)))
+                  (wi (fx+ (fx* oc (fx* 9 c)) (fx+ (fx* (fx+ (fx* kh 3) kw) c) ic)))
+                  (wv (f32-vec-ref wtv wi)))
+             (conv3x3-dot inv wtv w c py px oc kh kw (fx+ ic 1) (f64+ acc (f64* iv wv)))))))
+
+;; Max abs error across all C output channels at pixel (py, px) vs FP64 3x3 convolution.
+(def- conv3x3-pix-err ((got f32-vec) (inv f32-vec) (wtv f32-vec) (biv f32-vec) (w i64) (c i64)
+                       (py i64) (px i64) (oc i64) (mx f64)) -> f64
+  (if (fx>= oc c) mx
+    (let* ((ref (f64+ (f32-vec-ref biv oc) (conv3x3-dot inv wtv w c py px oc 0 0 0 0.0)))
+           (gv (f32-vec-ref got (fx+ (fx* (fx+ (fx* py w) px) c) oc)))
+           (d (f64- gv ref))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (conv3x3-pix-err got inv wtv biv w c py px (fx+ oc 1) (if (f64> ad mx) ad mx)))))
+
+;; Max absolute difference between two f32-vecs over [0, n).
+(def- f32-max-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (f32-max-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+;; Checks FX_STREAM_FORK/USE/JOIN misuse, eager-error reset, and capture-abort recovery.
+(def- test-fx-stream-recovery! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((_f1 (must "fx-f1" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_df (expect-err! sess "FX_STREAM_FORK double-fork fails closed" "FX_STREAM_FORK"))
+         (_f2 (must "fx-f2" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_u1 (must "fx-u1" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_USE 1")))
+         (_er (expect-err! sess "FX eager error mid-fork resets stream" "FX_STREAM_USE 9"))
+         (_f3 (must "fx-f3" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_j3 (must "fx-j3" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_JOIN")))
+         (_cb (must "fx-cb" (cg/cg-begin! sess)))
+         (_cf (must "fx-cf" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_cu (must "fx-cu" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_USE 1")))
+         (_ce (expect-err! sess "FX capture abort mid-fork recovers" "FX_STREAM_USE 9"))
+         (_f4 (must "fx-f4" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_FORK")))
+         (_j4 (must "fx-j4" (rt/rt-raw-rpc sess "V1 1 FX_STREAM_JOIN"))))
+    (check "FX_STREAM_* misuse + eager/capture recovery OK" t)))
+
+;; Tests FX_QKNORM_ROPE_INPLACE vs FX_QKNORM_ROPE (incl. V untouched & T=65536 rejection)
+;; and FX_ATTN_QKV bm128 (S=2056 > 2048) vs FX_ATTN_TOK on unpacked Q/K/V.
+(def- test-fx-qkv-bm128! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_ep (must "fx-ep" (rt/rt-epoch-push sess)))
+         (H 2) (S 2056) (ldqkv (fx* 3 (fx* H 128))) (ldo 264) (sc "0.08838834764831845")
+         (qkv-p (upload-pat-bf16! sess (fx* S ldqkv) 601))
+         (qkv-in (car qkv-p))
+         (qkv-ref (must "up-qkv2" (rt/rt-upload-bf16 sess (cdr qkv-p))))
+         (qw (car (upload-pat-bf16! sess 128 607)))
+         (kw (car (upload-pat-bf16! sess 128 613)))
+         (cos (l3/l3-alloc! sess "f32" (fx* S 128)))
+         (sin (l3/l3-alloc! sess "f32" (fx* S 128)))
+         (_rt (must "fx-rtab" (rt/rt-raw-rpc sess (cat "V1 1 FX_ROPE_TABLE " (str cos) " " (str sin) " 8 32 64"))))
+         (q-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (k-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (v-b (l3/l3-alloc! sess "bf16" (fx* H (fx* S 128))))
+         (_ref (must "qk-ref" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_QKNORM_ROPE " (str qkv-ref) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                      (str cos) " " (str sin) " " (str q-b) " " (str k-b) " " (str v-b) " "
+                      (str S) " " (str H) " " (str S) " 0 0.000001"))))
+         (_inp (must "qk-inp" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_QKNORM_ROPE_INPLACE " (str qkv-in) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                      (str cos) " " (str sin) " " (str S) " " (str H) " " (str S) " 0 0.000001"))))
+         (_ht (expect-err! sess "hostile: FX_QKNORM_ROPE_INPLACE T=65536 > grid.y cap"
+                (cat "FX_QKNORM_ROPE_INPLACE " (str qkv-in) " " (str ldqkv) " " (str qw) " " (str kw) " "
+                     (str cos) " " (str sin) " 65536 2 65536 0 0.000001")))
+         (o-tok (must "o-tok" (rt/rt-upload-bf16 sess (f32-vec-make (fx* S ldo) 2.5))))
+         (o-qkv (must "o-qkv" (rt/rt-upload-bf16 sess (f32-vec-make (fx* S ldo) 2.5))))
+         (_at1 (must "attn-tok" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_TOK " (str q-b) " " (str k-b) " " (str v-b) " " (str o-tok) " "
+                      (str ldo) " " (str H) " " (str S) " " sc))))
+         (_at2 (must "attn-qkv" (rt/rt-raw-rpc sess
+                 (cat "V1 1 FX_ATTN_QKV " (str qkv-in) " " (str ldqkv) " " (str o-qkv) " "
+                      (str ldo) " " (str H) " " (str S) " " sc))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (g1 (must "dl-o1" (rt/rt-download-bf16 sess o-tok)))
+         (g2 (must "dl-o2" (rt/rt-download-bf16 sess o-qkv)))
+         (md (f32-max-diff g1 g2 0 (fx* S ldo) 0.0))
+         (bad-s (count-sentinel-bad g2 S ldo (fx* 128 H) 2.5 0 (fx* 128 H) 0))
+         (qkv-after (must "dl-qkva" (rt/rt-download-bf16 sess qkv-in)))
+         (v-base (fx* 2 (fx* H 128)))
+         (v-bad (count-v-bad qkv-after (cdr qkv-p) ldqkv v-base (fx* H 128) 0 0 0)))
+    (must "fx-ep-pop" (rt/rt-epoch-pop sess nil))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat "FX_QKNORM_ROPE_INPLACE leaves V bit-exact untouched (bad=" (str v-bad) ")") (fx= v-bad 0))
+    (check (cat "FX_ATTN_QKV bm128 (S=2056) == FX_ATTN_TOK max_diff=" (str md)) (f64< md 0.005))
+    (check (cat "FX_ATTN_QKV bm128 sentinel cols untouched (bad=" (str bad-s) ")") (fx= bad-s 0))
+    (assert-zero! sess "fx-qkv-bm128")))
+
+;; Tests fx_conv_igemm_bk64 (Cin=64) numerical parity vs taps=1 / host reference & grid.y hostile guard.
+(def- test-fx-conv-bk64! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_ep (must "c64-ep" (rt/rt-epoch-push sess)))
+         (H 8) (W 8) (C 64) (in-rows (fx+ (fx* (fx+ H 2) (fx+ W 2)) 8))
+         (in-p (upload-pat-bf16! sess (fx* in-rows C) 701))
+         (wt-p (upload-pat-bf16! sess (fx* C (fx* 9 C)) 709))
+         (bi-p (upload-pat-bf16! sess C 719))
+         (out-h (l3/l3-alloc! sess "bf16" (fx* (fx* H W) C)))
+         (_cv (must "conv64" (rt/rt-raw-rpc sess
+                (cat "V1 1 FX_CONV " (str (car in-p)) " " (str (car wt-p)) " " (str (car bi-p))
+                     " 0 " (str out-h) " 8 8 64 64 9"))))
+         (_hg (expect-err! sess "hostile: FX_CONV grid.y > 65535 rejected"
+                (cat "FX_CONV " (str (car in-p)) " " (str (car wt-p)) " " (str (car bi-p))
+                     " 0 " (str out-h) " 4096 4096 64 64 9")))
+         (_s (l3/l3-call! sess "SYNC"))
+         (got (must "dl-c64" (rt/rt-download-bf16 sess out-h)))
+         (inv (cdr in-p)) (wtv (cdr wt-p)) (biv (cdr bi-p))
+         (max-e (conv3x3-pix-err got inv wtv biv W C 3 4 0 0.0)))
+    (must "c64-ep-pop" (rt/rt-epoch-pop sess nil))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (check (cat "fx_conv_igemm_bk64 (Cin=64, 3x3) vs FP64 ref max_err=" (str max-e)) (f64< max-e 0.05))
+    (assert-zero! sess "fx-conv-bk64")))
+
 ;; ---- Phase 2: Hostile C1/C2 safety tests ----
 
 ;; Tests that VLM_FLASH_FWD_D80 returns ERR on invalid inputs.
@@ -388,6 +516,9 @@
                  (_g (print (cat "M15 Multimodal OSS Parity | GPU: " gpu)))
                  (_d (test-flash-d80! sess))
                  (_fx (test-fx-attn-tok! sess))
+                 (_fs (test-fx-stream-recovery! sess))
+                 (_fq (test-fx-qkv-bm128! sess))
+                 (_fc (test-fx-conv-bk64! sess))
                  (_h (test-hostile! sess))
                  (_j (test-json! json-path))
                  (ah (info-int! sess "active_handles"))
