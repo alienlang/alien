@@ -111,34 +111,43 @@
   (def- check-arch! ((arch str)) -> bool
     (if (fqr-arch-ok-p arch) t (error (cat "cuda_fused_qkv_rope: bad arch " (str arch)))))
 
+  ;; True when RMSNorm epsilon is finite and in (1e-30, 1.0) (unboxes f64 once).
+  (def- eps-ok-p ((e f64)) -> bool
+    (and (f64> e 1e-30) (f64< e 1.0)))
+
   ;; Validate FusedQkvRopeCfg; returns "" when valid or a diagnostic message.
   (def fqr-cfg-ok ((c FusedQkvRopeCfg)) -> str
-    (let* ((dt (fusedqkvropecfg-dt c))
-           (rl (fusedqkvropecfg-rope-layout c))
-           (ol (fusedqkvropecfg-out-layout c))
-           (up (fusedqkvropecfg-use-pos c))
-           (n (fusedqkvropecfg-n-tok c))
-           (hq (fusedqkvropecfg-hq c))
-           (hkv (fusedqkvropecfg-hkv c))
-           (d (fusedqkvropecfg-head-dim c))
-           (ms (fusedqkvropecfg-max-seq c))
-           (eps (fusedqkvropecfg-eps c))
-           (htot (fx+ hq (fx* 2 hkv))))
+    (let ((dt (fusedqkvropecfg-dt c))
+          (rl (fusedqkvropecfg-rope-layout c))
+          (ol (fusedqkvropecfg-out-layout c))
+          (eps (fusedqkvropecfg-eps c)))
       (cond
         ((not (fqr-dt-ok-p dt)) (cat "bad dt: " (str dt)))
         ((not (fqr-rope-layout-ok-p rl)) (cat "bad rope-layout: " (str rl)))
         ((not (fqr-out-layout-ok-p ol)) (cat "bad out-layout: " (str ol)))
-        ((fx< n 1) "n-tok must be >= 1")
-        ((fx< hq 1) "hq must be >= 1")
-        ((fx< hkv 1) "hkv must be >= 1")
-        ((or (fx< d 2) (fx> d 256) (not (fx= (fxmod d 2) 0))) "head-dim must be even in [2, 256]")
-        ((fx< ms 1) "max-seq must be >= 1")
-        ((fx> ms 4294967295) "max-seq exceeds u32 max")
-        ((and (not up) (fx> n ms)) "max-seq must be >= n-tok when use-pos is nil")
-        ((fx> htot 65535) "hq + 2*hkv must be <= 65535")
-        ((fx> (fx* n htot) 2147483647) "n-tok * (hq + 2*hkv) exceeds 2^31-1")
-        ((not (and (f64> eps 1e-30) (f64< eps 1.0))) "eps must be in (1e-30, 1.0)")
-        (t ""))))
+        ((not (eps-ok-p eps)) "eps must be in (1e-30, 1.0)")
+        (t (let* ((n (fusedqkvropecfg-n-tok c))
+                  (hq (fusedqkvropecfg-hq c))
+                  (hkv (fusedqkvropecfg-hkv c))
+                  (d (fusedqkvropecfg-head-dim c))
+                  (ms (fusedqkvropecfg-max-seq c))
+                  (up (fusedqkvropecfg-use-pos c)))
+             (cond
+               ((fx< n 1) "n-tok must be >= 1")
+               ((fx> n 2147483647) "n-tok must be <= 2^31-1")
+               ((fx< hq 1) "hq must be >= 1")
+               ((fx> hq 65535) "hq must be <= 65535")
+               ((fx< hkv 1) "hkv must be >= 1")
+               ((fx> hkv 32767) "hkv must be <= 32767")
+               ((or (fx< d 2) (fx> d 256) (not (fx= (fxand d 1) 0))) "head-dim must be even in [2, 256]")
+               ((fx< ms 1) "max-seq must be >= 1")
+               ((fx> ms 4294967295) "max-seq exceeds u32 max")
+               ((and (not up) (fx> n ms)) "max-seq must be >= n-tok when use-pos is nil")
+               (t (let ((htot (fx+ hq (fx+ hkv hkv))))
+                    (cond
+                      ((fx> htot 65535) "hq + 2*hkv must be <= 65535")
+                      ((fx> (fx* n htot) 2147483647) "n-tok * (hq + 2*hkv) exceeds 2^31-1")
+                      (t ""))))))))))
 
   ;; True when cfg is valid.
   (def fqr-cfg-ok-p ((c FusedQkvRopeCfg)) -> bool
@@ -154,8 +163,10 @@
 
   ;; Deterministic Stage-1 token split count S in [1, 64] for 0-atomic FP64 dw reduction.
   (def fqr-dw-splits ((n-tok i64)) -> i64
-    (let ((s (fx/ (fx+ n-tok 63) 64)))
-      (cond ((fx< s 1) 1) ((fx> s 64) 64) (t s))))
+    (cond
+      ((fx> n-tok 4032) 64)
+      ((fx<= n-tok 64) 1)
+      (t (fxshr (fx+ n-tok 63) 6))))
 
   ;; Pure helper: count occurrences of substring sub in s starting at pos.
   (def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
@@ -413,7 +424,8 @@
                 (cat lsk ":"))
           (emit-rope-rot inv tag (fx+ k 1))))))
 
-  ;; Emit backward QK-Norm step 1: multiply g (%f0..%f7) by w (%rd27) and accumulate dot += gw * x (%f8..%f15).
+  ;; Emit backward QK-Norm step 1: multiply g (%f0..%f7) by w (%rd27), form x_hat = x * rstd (%f22) in %f8..%f15,
+  ;; and accumulate dot_hat += gw * x_hat (avoids rstd^3 FP32 overflow/underflow).
   (def- emit-bwd-gw-dot ((dt sym) (k i64)) -> (list str)
     (if (fx>= k 4) nil
       (let* ((f0 (cat "%f" (str (fx* 2 k))))
@@ -428,14 +440,14 @@
           (list (cat "  @!" pa " bra " lsk ";")
                 (cat "  cvt.u64.u32 %rd30, " bo0 "; add.u64 %rd30, %rd27, %rd30;"))
           (ld-elem-f32 dt "%rd30" "%f23")
-          (list (cat "  mul.rn.f32 " f0 ", " f0 ", %f23; fma.rn.f32 %f20, " f0 ", " x0 ", %f20;")
+          (list (cat "  mul.rn.f32 " f0 ", " f0 ", %f23; mul.rn.f32 " x0 ", " x0 ", %f22; fma.rn.f32 %f20, " f0 ", " x0 ", %f20;")
                 (cat "  cvt.u64.u32 %rd31, " bo1 "; add.u64 %rd31, %rd27, %rd31;"))
           (ld-elem-f32 dt "%rd31" "%f24")
-          (list (cat "  mul.rn.f32 " f1 ", " f1 ", %f24; fma.rn.f32 %f20, " f1 ", " x1 ", %f20;")
+          (list (cat "  mul.rn.f32 " f1 ", " f1 ", %f24; mul.rn.f32 " x1 ", " x1 ", %f22; fma.rn.f32 %f20, " f1 ", " x1 ", %f20;")
                 (cat lsk ":"))
           (emit-bwd-gw-dot dt (fx+ k 1))))))
 
-  ;; Emit backward QK-Norm step 2: dx = rstd (%f22) * gw (%f0..%f7) - coeff (%f23) * x (%f8..%f15).
+  ;; Emit backward QK-Norm step 2: dx = rstd (%f22) * (gw (%f0..%f7) - c (%f23) * x_hat (%f8..%f15)).
   (def- emit-bwd-dx ((k i64)) -> (list str)
     (if (fx>= k 4) nil
       (let* ((f0 (cat "%f" (str (fx* 2 k))))
@@ -443,8 +455,8 @@
              (x0 (cat "%f" (str (fx+ 8 (fx* 2 k)))))
              (x1 (cat "%f" (str (fx+ 9 (fx* 2 k))))))
         (append
-          (list (cat "  mul.rn.f32 " f0 ", " f0 ", %f22; mul.rn.f32 %f25, %f23, " x0 "; sub.rn.f32 " f0 ", " f0 ", %f25;")
-                (cat "  mul.rn.f32 " f1 ", " f1 ", %f22; mul.rn.f32 %f26, %f23, " x1 "; sub.rn.f32 " f1 ", " f1 ", %f26;"))
+          (list (cat "  mul.rn.f32 %f25, %f23, " x0 "; sub.rn.f32 " f0 ", " f0 ", %f25; mul.rn.f32 " f0 ", " f0 ", %f22;")
+                (cat "  mul.rn.f32 %f26, %f23, " x1 "; sub.rn.f32 " f1 ", " f1 ", %f26; mul.rn.f32 " f1 ", " f1 ", %f22;"))
           (emit-bwd-dx (fx+ k 1))))))
 
   ;; Compute head base address for an output/grad tensor (nhd: (tok*H + hl)*D, hnd: (hl*N + tok)*D) into dst_rd.
@@ -655,8 +667,7 @@
             "  mov.f32 %f20, 0f00000000;")
       (emit-bwd-gw-dot dt 0)
       (warp-sum-f32 "%f20" "%f21")
-      (list "  mul.rn.f32 %f23, %f22, %f22; mul.rn.f32 %f23, %f23, %f22;"
-            "  mul.rn.f32 %f23, %f23, %f20; mul.rn.f32 %f23, %f23, %f29;")
+      (list "  mul.rn.f32 %f23, %f20, %f29;")
       (emit-bwd-dx 0)
       (list "L_BW_ST:")
       (emit-st-4pairs dt "BWQ" 0 0)

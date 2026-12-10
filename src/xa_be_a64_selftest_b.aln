@@ -1540,8 +1540,8 @@
          (ir-r1-r16 (nth 2 r1-irs))
          (ir-r1-u32 (nth 3 r1-irs))
          (r1-auw-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'bl "rt_arena_unwind_to") 0))
-         (r1-mvc-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'stp-off 17 16 28 26) 0))
-         (r1-mvm-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'str-x 29 28 224) 0))
+         (r1-mvc-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'str-x 16 28 216) 0))
+         (r1-mvm-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'str-x 16 28 224) 0))
          (wb-only-pr
            (xa-air-parse-str
              "(air-module wb_only_a64

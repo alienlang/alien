@@ -176,9 +176,17 @@
           (tp4/tp4-parse-i! (sub tk (len pfx) (len tk)) k)
           (find-kv-int (cdr ws) k fb)))))
 
+  ;; Validates LoRA rank r > 0 and finite alpha (preventing div-by-zero / NaN LoRA scale).
+  (def- check-lora-args! ((who str) (r i64) (alpha f64)) -> bool
+    (cond
+      ((fx<= r 0) (error (cat who ": LoRA rank r must be > 0")))
+      ((not (f64= (f64- alpha alpha) 0.0)) (error (cat who ": LoRA alpha must be finite")))
+      (t t)))
+
   ;; Loads real HuggingFace AutoAWQ Llama-3.3-70B base ONCE across 4 GPUs + attaches LoRA r adapters.
   (def grpo70-load-awq! ((ss (list rt/RtSession)) (ckpt-dir str) (r i64) (alpha f64))
     -> any (!io !fs-ro !net !try)
+    (check-lora-args! "grpo70-load-awq!" r alpha)
     (let* ((base (tp4/tp4-load-awq! ss ckpt-dir))
            (c (get base 'cfg))
            (layers (attach-all-lora! ss c (get base 'layers) 0 r nil))
@@ -226,6 +234,7 @@
   ;; for exact weight-precision-matched BF16+LoRA comparisons against PyTorch BF16+LoRA.
   (def grpo70-load-bf16-from-awq! ((ss (list rt/RtSession)) (ckpt-dir str) (r i64) (alpha f64))
     -> any (!io !fs-ro !net !try)
+    (check-lora-args! "grpo70-load-bf16-from-awq!" r alpha)
     (let* ((base (tp4/tp4-load-awq! ss ckpt-dir))
            (c (get base 'cfg))
            (layers (dequant-awq-layers! ss c (get base 'layers) 0 r nil))
@@ -281,6 +290,7 @@
   ;; Loads a shared-weight BF16+LoRA safetensors checkpoint for exact Alien-vs-PyTorch GRPO parity.
   (def grpo70-load-bf16-parity! ((ss (list rt/RtSession)) (dir str) (r i64) (alpha f64))
     -> any (!io !fs-ro !net !try)
+    (check-lora-args! "grpo70-load-bf16-parity!" r alpha)
     (let* ((dec (sj/decode (read-file (cat dir "/config.json"))))
            (m (if (eq (car dec) 'ok) (cdr dec) (error "grpo70: bad parity config.json")))
            (c (map 'n-layers (sj/jget-int m "num_hidden_layers" 2)

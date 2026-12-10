@@ -107,6 +107,7 @@ async function main() {
       nebula_drop_wasm: gz9('build/games/nebula_drop.wasm'),
       swarm_gliese_wasm: gz9('build/games/swarm_gliese.wasm'),
       kepler_dash_wasm: gz9('build/games/kepler_dash.wasm'),
+      titan_defense_wasm: gz9('build/games/titan_defense.wasm'),
       web_host_mjs: gz9('ext/game/web/alien_game_host.mjs'),
       webgl2_renderer_mjs: gz9('ext/game/web/game_render_gl.mjs'),
       lazy_audio_rt_synth64_wasm: gz9('build/games/adsp_game_sfx.unshared.wasm'),

@@ -24,10 +24,34 @@
   (let ((n (count-occ hdr ops 0 0)))
     (and (fx> n 0) (fx= (count-occ hdr (cat op ops) 0 0) n))))
 
-;; Pins NaN propagation in every attention kernel's online softmax: the row max keeps NaN
-;; (max.NaN.f32) and the m/l validity tests are unordered, so NaN scores never become -inf/0.
+;; Counts GELU clamp statements "setp.lt.f32 %p0, R, 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" whose next statement is
+;; "mul.f32 R, R, %ft0;" with the same register R (scans every "  setp.lt.f32 %p0, " from i).
+(def- gelu-clamp-good ((hdr str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hdr "  setp.lt.f32 %p0, " i)))
+    (if (fx< j 0) acc
+      (let* ((r0 (fx+ j 19))
+             (c (string-find hdr "," r0))
+             (ok (and (fx> c r0) (fx< (fx- c r0) 16)
+                      (let* ((reg (sub hdr r0 c))
+                             (want (cat ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;\\n\"\n    \"  mul.f32 " reg ", " reg ", %ft0;")))
+                        (and (fx<= (fx+ c (len want)) (len hdr)) (equal (sub hdr c (fx+ c (len want))) want))))))
+        (gelu-clamp-good hdr (fx+ j 1) (if ok (fx+ acc 1) acc))))))
+
+;; Counts ReLU statements "@%p0 max.NaN.f32 R, R, 0f00000000;" (same register twice, zero operand) from i.
+(def- relu-good ((hdr str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hdr "@%p0 max.NaN.f32 " i)))
+    (if (fx< j 0) acc
+      (let* ((r0 (fx+ j 17))
+             (e (string-find hdr ";" r0))
+             (ps (s/split-str (sub hdr r0 e) ", "))
+             (ok (and (fx= (length ps) 3) (equal (at ps 0) (at ps 1)) (equal (at ps 2) "0f00000000"))))
+        (relu-good hdr (fx+ j 1) (if ok (fx+ acc 1) acc))))))
+
+;; Pins NaN propagation in every attention kernel's online softmax, ReLU NaN propagation & GELU large-negative
+;; zero clamp in Grouped GEMM epilogues, persistent FA3 32-bit work-count overflow guards, and GQA-8 reduce LSE guard.
 (def- ptx-nan-pin! () -> bool (!io !fs-ro)
-  (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h")))
+  (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h"))
+        (fah (read-file "ext/ml/rt_cuda_flash_attn.h")))
     (check! "softmax row max is NaN-propagating"
             (and (all-ops-are? hdr "max.NaN.f32" " %f_rm0, %f_rm0, ") (all-ops-are? hdr "max.NaN.f32" " %f_rm1, %f_rm1, ")
                  (all-ops-are? hdr "max.NaN.f32" " %f_nm0, %f_m0, %f_rm0") (all-ops-are? hdr "max.NaN.f32" " %f_nm1, %f_m1, %f_rm1")
@@ -38,7 +62,24 @@
                  (all-ops-are? hdr "setp.gtu.f32" " %p_l0v, %f_l0, 0f00000000")
                  (all-ops-are? hdr "setp.gtu.f32" " %p_l1v, %f_l1, 0f00000000")
                  (not (s/contains hdr "setp.gt.f32 %p_v")) (not (s/contains hdr "setp.gt.f32 %p_l"))))
-    (print "[PASS] PTX softmax NaN propagation pins (max.NaN.f32 row max, setp.gtu.f32 validity)")
+    (check! "Grouped GEMM epilogue ReLU is NaN-propagating (max.NaN.f32 at every epilogue site, zero max.f32)"
+            (let ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
+                  (n-relu (count-occ hdr "@%p0 max.NaN.f32 " 0 0)))
+              (and (fx> n-gelu 0) (fx= n-relu (fx/ n-gelu 2)) (fx= (relu-good hdr 0 0) n-relu)
+                   (not (s/contains hdr "@%p0 max.f32 ")))))
+    (check! "Grouped GEMM epilogue GELU clamps large negative inputs to 0 (0fC1400000) at every GELU site"
+            (let ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
+                  (n-clamp (count-occ hdr ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" 0 0)))
+              (and (fx> n-gelu 0) (fx= n-clamp (fx/ n-gelu 2)) (fx= (count-occ hdr "0fC1400000" 0 0) n-clamp)
+                   (fx= (gelu-clamp-good hdr 0 0) n-clamp))))
+    (check! "FA3 persistent setup guards B*H and B*H*nqt <= 2^31-1 before u32 truncation"
+            (and (s/contains hdr "mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;")
+                 (s/contains hdr "mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;")))
+    (check! "GQA-8 TC decode reduce guards LSE lg2 on f_gl >u 0.0 (matches ns==1 sentinel)"
+            (s/contains fah (cat "mov.f32 %ft0, 0fFF800000; setp.gtu.f32 %p1, %f_gl, 0f00000000; and.pred %p1, %p0, %p1;\\n\"\n    \""
+                                 "  @%p1 lg2.approx.f32 %ft0, %f_gl; @%p1 add.f32 %ft0, %ft0, %f_gm; @%p1 mul.f32 %ft0, %ft0, 0f3F317218;\\n\"\n    \""
+                                 "  @%p0 shl.b64 %rd_t0, %rd_bh, 2;")))
+    (print "[PASS] PTX NaN/GELU/persistent-wrap/GQA8-LSE pins (max.NaN.f32, GELU -12 clamp, L_PERS_SETUP 2^31-1, GQA-8 LSE)")
     t))
 
 ;; Prints each line of txt with prefix pfx.

@@ -1045,15 +1045,9 @@ def xa_be_a64_peep_fold_csel_op(ins, ins1):
             a = nth(2, ins1)
             b = nth(3, ins1)
             cc = nth(4, ins1)
-            if (al_equal(a, d) and
-                (not al_equal(b, d)) and
-                (b < 31) and
-                ((not al_eq(cop, sym("csneg"))) or al_equal(b, s))):
+            if (al_equal(a, d) and (not al_equal(b, d)) and (b < 31)):
                 return [cop, dst, b, s, xa_be_a64_invert_cc(cc)]
-            elif (al_equal(b, d) and
-                (not al_equal(a, d)) and
-                (a < 31) and
-                ((not al_eq(cop, sym("csneg"))) or al_equal(a, s))):
+            elif (al_equal(b, d) and (not al_equal(a, d)) and (a < 31)):
                 return [cop, dst, a, s, cc]
             else:
                 return None

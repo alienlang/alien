@@ -1674,15 +1674,9 @@ export function xaBeA64PeepFoldCselOp(ins: unknown, ins1: unknown): unknown {
       const a = nth(2n, ins1);
       const b = nth(3n, ins1);
       const cc = nth(4n, ins1);
-      if ((al_equal(a, d) &&
-        (!(al_equal(b, d))) &&
-        (b < 31n) &&
-        ((!(al_eq(cop, sym("csneg")))) || al_equal(b, s)))) {
+      if ((al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
         return [cop, dst, b, s, xaBeA64InvertCc(cc)];
-      } else if ((al_equal(b, d) &&
-        (!(al_equal(a, d))) &&
-        (a < 31n) &&
-        ((!(al_eq(cop, sym("csneg")))) || al_equal(a, s)))) {
+      } else if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
         return [cop, dst, a, s, cc];
       } else {
         return null;

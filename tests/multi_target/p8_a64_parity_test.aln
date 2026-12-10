@@ -311,8 +311,8 @@
          (lin-o (cat tmp "/leaf_lin.o"))
          (and-o (cat tmp "/leaf_and.o"))
          (dar-o (cat tmp "/leaf_dar.o"))
-         (src (cat "(def add_i64 ((x i64) (y i64)) -> i64 (+ x y))\n"
-                   "(def add_int ((x i64)) -> i64 (+ x 7))\n"
+         (src (cat "(def add_i64 ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+                   "(def add_int ((x i64)) -> i64 (fx+ x 7))\n"
                    "(def is_pos ((x i64)) -> bool (> x 0))\n"
                    "(export-c \"leaf_add_i64\" add_i64 ((x i64) (y i64)) -> i64)\n"
                    "(export-c \"leaf_add_int\" add_int ((x int)) -> int)\n"
@@ -387,7 +387,7 @@
          (o16 (cat tmp "/ios_16.o"))
          (osim (cat tmp "/ios_sim.o"))
          (odar (cat tmp "/darwin.o"))
-         (src "(def f ((x i64)) -> i64 (crc32c-str x \"abc\" 0 3))\n(export-c \"ios_crc\" f ((x i64)) -> i64)\n")
+         (src "(def f ((x i64)) -> i64 (fx+ (crc32c-str x \"abc\" 0 3) (len (sha256 \"abc\"))))\n(export-c \"ios_crc\" f ((x i64)) -> i64)\n")
          (_w (write-file src-file src))
          (r15 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "15.0" "--out-obj" o15) ""))
          (r16 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "16.0" "--out-obj" o16) ""))

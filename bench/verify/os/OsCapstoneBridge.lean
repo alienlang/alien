@@ -2314,12 +2314,12 @@ private theorem elf_a64_outer_loop_no_pos_ret :
 /-- Outer phdr loop invariant: if `elf_hdr_check_a64.loop_25` completes with `Flow.next (eok', i')`
 starting from `0 <= i <= phnum <= 16`, then:
 1. Every `PT_LOAD` entry `m` in `[i, phnum)` obeys strict W^X, `filesz <= memsz`, file bounds,
-   page congruence, checked non-wrapping `[0x40000000, 0x40100000)` rounded bounds for ALL
+   page congruence, checked non-wrapping `[0x00400000, 0x00500000)` rounded bounds for ALL
    `memsz != 0` (including `memsz >= 2^63`), and pairwise disjointness from all earlier
    non-zero-`memsz` `PT_LOAD` entries `k < m`.
 2. If `eok' != eok`, then there exists a `PT_LOAD` entry `m` in `[i, phnum)` with `PF_X`,
    strict W^X, non-zero `memsz` and `filesz`, file-backed `entry` in `[vaddr, vaddr + filesz)`,
-   and page-rounded bounds inside `[0x40000000, 0x40100000)`. -/
+   and page-rounded bounds inside `[0x00400000, 0x00500000)`. -/
 private theorem elf_a64_outer_loop_sound :
     ∀ (fuel : Nat) (img : Slice) (n entry phoff phnum eok i eok' i' : W),
       (0 : Int) ≤ i.toInt → i.toInt ≤ phnum.toInt → phnum.toInt ≤ 16 →
@@ -2345,8 +2345,8 @@ private theorem elf_a64_outer_loop_sound :
               vaddr.toNat ≤ endv.toNat ∧
               endv.toNat ≤ hi.toNat ∧
               lo.toNat < hi.toNat ∧
-              (1073741824 : Nat) ≤ lo.toNat ∧
-              hi.toNat ≤ (1074790400 : Nat) ∧
+              (4194304 : Nat) ≤ lo.toNat ∧
+              hi.toNat ≤ (5242880 : Nat) ∧
               ∀ (k : Nat), k < m →
                 ∃ jtype jvaddr jmemsz : W,
                   img.load (phoff + BitVec.ofNat 64 k * (56 : W)) 0 4 = some jtype ∧
@@ -2373,8 +2373,8 @@ private theorem elf_a64_outer_loop_sound :
           filesz.toNat ≤ memsz.toNat ∧
           vaddr.toNat ≤ entry.toNat ∧
           entry.toNat < (vaddr + filesz).toNat ∧
-          (1073741824 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
-          (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (1074790400 : Nat)) := by
+          (4194304 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
+          (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (5242880 : Nat)) := by
   intro fuel
   induction fuel with
   | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
@@ -2456,13 +2456,13 @@ private theorem elf_a64_outer_loop_sound :
                   cases hspan : (BitVec.ult (vaddr + memsz) vaddr ||
                                  (BitVec.ult (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (vaddr + memsz) ||
                                   (BitVec.ule (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (vaddr &&& (-4096 : W)) ||
-                                   (BitVec.ult (vaddr &&& (-4096 : W)) (1073741824 : W) ||
-                                    BitVec.ult (1074790400 : W) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W))))))
+                                   (BitVec.ult (vaddr &&& (-4096 : W)) (4194304 : W) ||
+                                    BitVec.ult (5242880 : W) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W))))))
                   · rw [hspan] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
                     simp only [Bool.or_eq_false_iff, ult_eq_false_iff, ule_eq_false_iff] at hspan
                     rcases hspan with ⟨hs1, hs2, hs3, hs4, hs5⟩
-                    have hc1 : (1073741824 : W).toNat = 1073741824 := rfl
-                    have hc2 : (1074790400 : W).toNat = 1074790400 := rfl
+                    have hc1 : (4194304 : W).toNat = 4194304 := rfl
+                    have hc2 : (5242880 : W).toNat = 5242880 := rfl
                     rw [hc1] at hs4; rw [hc2] at hs5
                     cases hnest : elf_hdr_check_a64.loop_43 loopFuel img n entry phoff phnum eok i
                         (phoff + i * (56 : W)) ptype pflags foff vaddr filesz memsz
@@ -2531,7 +2531,7 @@ certifies `img.len >= 64`, ELF64 LE v1 magic, `ET_EXEC (2)`, `EM_AARCH64 (183)` 
 excluding `EM_X86_64 (62)`), `e_version = 1`, `e_ehsize = 64`, `e_phentsize = 56`,
 `1 <= phnum <= 16` with `rc = phnum`, checked `phoff` bounds, AND the existence of a file-backed
 `PT_LOAD` segment `m < rc.toNat` with `PF_X`, strict W^X, non-zero `filesz`/`memsz`,
-`entry` in `[vaddr, vaddr + filesz)`, and page-rounded bounds inside `[0x40000000, 0x40100000)`. -/
+`entry` in `[vaddr, vaddr + filesz)`, and page-rounded bounds inside `[0x00400000, 0x00500000)`. -/
 theorem capstone_a64_elf_hdr_invariants (img : Slice) (rc : W)
     (h : elf_hdr_check_a64 img = some rc) (hpos : (0 : Int) < rc.toInt) :
     (64 : Int) ≤ img.len.toInt ∧
@@ -2570,8 +2570,8 @@ theorem capstone_a64_elf_hdr_invariants (img : Slice) (rc : W)
         filesz.toNat ≤ memsz.toNat ∧
         vaddr.toNat ≤ entry.toNat ∧
         entry.toNat < (vaddr + filesz).toNat ∧
-        (1073741824 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
-        (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (1074790400 : Nat) := by
+        (4194304 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
+        (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (5242880 : Nat) := by
   unfold elf_hdr_check_a64 at h
   dsimp only at h
   cases hlen : BitVec.slt img.len (64 : W)
@@ -2692,7 +2692,7 @@ theorem capstone_a64_elf_rejects_non_aarch64 (img : Slice) (mach rc : W)
 /-- **A64-C3 (`elf_hdr_check_a64` Checked `PT_LOAD` W^X, Page-Rounded Bounds & Pairwise Disjointness)**:
 every positively admitted image (`elf_hdr_check_a64 img = some rc`, `0 < rc.toInt`) satisfies for
 every `PT_LOAD` segment `m < rc.toNat`: strict W^X, `filesz <= memsz`, file bounds, page congruence,
-and for every non-zero `memsz` (including `memsz >= 2^63`) non-wrapping `[0x40000000, 0x40100000)`
+and for every non-zero `memsz` (including `memsz >= 2^63`) non-wrapping `[0x00400000, 0x00500000)`
 page-rounded bounds and strict pairwise disjointness against every earlier non-zero `PT_LOAD` segment `k < m`. -/
 theorem capstone_a64_elf_ptload_bounds_and_disjoint (img : Slice) (rc : W)
     (h : elf_hdr_check_a64 img = some rc) (hpos : (0 : Int) < rc.toInt) :
@@ -2721,8 +2721,8 @@ theorem capstone_a64_elf_ptload_bounds_and_disjoint (img : Slice) (rc : W)
               vaddr.toNat ≤ endv.toNat ∧
               endv.toNat ≤ hi.toNat ∧
               lo.toNat < hi.toNat ∧
-              (1073741824 : Nat) ≤ lo.toNat ∧
-              hi.toNat ≤ (1074790400 : Nat) ∧
+              (4194304 : Nat) ≤ lo.toNat ∧
+              hi.toNat ≤ (5242880 : Nat) ∧
               ∀ (k : Nat), k < m →
                 ∃ jtype jvaddr jmemsz : W,
                   img.load (phoff + BitVec.ofNat 64 k * (56 : W)) 0 4 = some jtype ∧
@@ -3124,5 +3124,268 @@ theorem capstone_a64_pte_wx_xn_enforced (phys flags pte : W)
       · rw [hdx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
     · rw [hbp] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne2
   · rw [hwx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
+
+/-! ## Section 11: CAPSTONE-A64-V1 Pure State-Machine & Extracted PTE Algebraic Proofs (A64-C8..C11) -/
+
+/-- Pure state-machine record modeling one `AOSFLR1` floor mirror slot (abstracts mirror validity,
+sequence number, and floor version; hardware VirtIO-MMIO flush/barrier ordering is outside this model). -/
+structure A64FloorMirror where
+  valid    : Bool
+  seq      : Nat
+  floorVer : Nat
+  deriving DecidableEq
+
+/-- Pure functional selector matching the `a64_floor_read_dual` selection rule:
+returns `none` if both mirrors are invalid or if both are valid with equal `seq` and differing
+sector bytes (`sameBytes = false`, `NEG-3b`); otherwise returns the valid mirror with highest `seq`. -/
+def a64FloorSelect (m0 m1 : A64FloorMirror) (sameBytes : Bool) : Option (Nat × Nat) :=
+  if !m0.valid && !m1.valid then none
+  else if m0.valid && m1.valid then
+    if m0.seq == m1.seq && !sameBytes then none
+    else if m1.seq > m0.seq then some (m1.seq, m1.floorVer)
+    else some (m0.seq, m0.floorVer)
+  else if m0.valid then some (m0.seq, m0.floorVer)
+  else some (m1.seq, m1.floorVer)
+
+/-- Pure functional transition modeling an inactive-mirror update: writes a valid record
+`(curSeq + 1, newVer)` strictly to the inactive mirror while leaving the active mirror unchanged. -/
+def a64FloorCommitStep (activeIs1 : Bool) (m0 m1 : A64FloorMirror) (curSeq newVer : Nat) :
+    A64FloorMirror × A64FloorMirror :=
+  let nextRec : A64FloorMirror := { valid := true, seq := curSeq + 1, floorVer := newVer }
+  if activeIs1 then (nextRec, m1) else (m0, nextRec)
+
+/-- **A64-C8 (`AOSFLR1` Pure Dual-Mirror Selection & Monotonic Step Model)**:
+proves pure state-machine invariants over `a64FloorSelect` and `a64FloorCommitStep` (does not
+model C memory layout or hardware VirtIO-MMIO flush barriers):
+1. Equal-`seq` differing bytes (`NEG-3b`) evaluates to `none`.
+2. Both mirrors invalid evaluates to `none`.
+3. Under the three modeled inactive-mirror outcomes (invalid, updated to `(act.seq + 1, newVer)`,
+   or older `inact'.seq < act.seq`), `a64FloorSelect` yields `oldVer` or `newVer` with `oldVer <= v`.
+4. After `a64FloorCommitStep` with `oldVer <= newVer`, `a64FloorSelect` yields `(act.seq + 1, newVer)`. -/
+theorem capstone_a64_aosflr1_mirror_model_monotonic
+    (m0 m1 : A64FloorMirror) (activeIs1 : Bool) (oldVer newVer : Nat) (hmono : oldVer ≤ newVer) :
+    (m0.valid = true → m1.valid = true → m0.seq = m1.seq → a64FloorSelect m0 m1 false = none) ∧
+    (m0.valid = false → m1.valid = false → a64FloorSelect m0 m1 true = none) ∧
+    (∀ (act inact' : A64FloorMirror) (sameB : Bool),
+      act.valid = true → act.floorVer = oldVer →
+      (inact'.valid = false ∨
+        (inact'.valid = true ∧ inact'.seq = act.seq + 1 ∧ inact'.floorVer = newVer) ∨
+        (inact'.valid = true ∧ inact'.seq < act.seq)) →
+      ∃ s v, a64FloorSelect act inact' sameB = some (s, v) ∧ (v = oldVer ∨ v = newVer) ∧ oldVer ≤ v) ∧
+    (let act := if activeIs1 then m1 else m0
+     act.valid = true → act.floorVer = oldVer →
+     let p := a64FloorCommitStep activeIs1 m0 m1 act.seq newVer
+     a64FloorSelect p.1 p.2 false = some (act.seq + 1, newVer) ∧ oldVer ≤ newVer) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hv0 hv1 hseq
+    unfold a64FloorSelect
+    simp [hv0, hv1, hseq]
+  · intro hv0 hv1
+    unfold a64FloorSelect
+    simp [hv0, hv1]
+  · intro act inact' sameB hactv hactver hcase
+    rcases hcase with hinv | ⟨hv', hseq', hver'⟩ | ⟨hv', hlt'⟩
+    · refine ⟨act.seq, oldVer, ?_, Or.inl rfl, Nat.le_refl oldVer⟩
+      unfold a64FloorSelect
+      simp [hactv, hinv, hactver]
+    · refine ⟨act.seq + 1, newVer, ?_, Or.inr rfl, hmono⟩
+      unfold a64FloorSelect
+      have hne : (act.seq == act.seq + 1) = false := by
+        simp [beq_eq_false_iff_ne]
+      have hgt : act.seq + 1 > act.seq := Nat.lt_succ_self act.seq
+      simp [hactv, hv', hseq', hver', hne, hgt]
+    · refine ⟨act.seq, oldVer, ?_, Or.inl rfl, Nat.le_refl oldVer⟩
+      unfold a64FloorSelect
+      have hne : (act.seq == inact'.seq) = false := by
+        simp [beq_eq_false_iff_ne]
+        omega
+      have hng : ¬(inact'.seq > act.seq) := by omega
+      simp [hactv, hv', hactver, hne, hng]
+  · dsimp only
+    intro hactv hactver
+    cases activeIs1
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hactv hactver ⊢
+      unfold a64FloorCommitStep a64FloorSelect
+      have hne : (m0.seq == m0.seq + 1) = false := by simp [beq_eq_false_iff_ne]
+      have hgt : m0.seq + 1 > m0.seq := Nat.lt_succ_self m0.seq
+      simp [hactv, hne, hgt, hmono]
+    · simp only [↓reduceIte] at hactv hactver ⊢
+      unfold a64FloorCommitStep a64FloorSelect
+      have hne : (m1.seq + 1 == m1.seq) = false := by simp [beq_eq_false_iff_ne]
+      have hng : ¬(m1.seq > m1.seq + 1) := by omega
+      simp [hactv, hne, hng, hmono]
+
+/-- **A64-C9 (Extracted `a64_pte_*` Three-State Classification Algebraic Disjointness)**:
+proves directly over the extracted Typed Alien-S leaves `a64_pte_encode`, `a64_pte_tombstone`,
+and `a64_pte_classify` that valid encoded PTEs, zero (`0`), and the tombstone (`1 << 55`) are
+strictly pairwise distinct, uniquely classified as `1`, `0`, and `-2`, and that the tombstone
+never has valid-page low bits `0b11` (algebraic leaf invariant only; EL1 Break-Before-Make
+`DSB`/`TLBI`/`ISB` hardware ordering in `mmu_a64.c` is not modeled or proven here). -/
+theorem capstone_a64_pte_classify_states_disjoint (phys flags pte tomb : W)
+    (henc : a64_pte_encode phys flags = some pte)
+    (hne2 : pte ≠ (-2 : W)) (hne3 : pte ≠ (-3 : W))
+    (htomb : a64_pte_tombstone = some tomb) :
+    a64_pte_classify pte = some (1 : W) ∧
+    a64_pte_classify (0 : W) = some (0 : W) ∧
+    a64_pte_classify tomb = some (-2 : W) ∧
+    pte ≠ (0 : W) ∧ pte ≠ tomb ∧ tomb ≠ (0 : W) ∧
+    (tomb &&& (3 : W)) ≠ (3 : W) := by
+  have hrt := capstone_a64_pte_encode_roundtrip_valid phys flags pte henc hne2 hne3
+  have hdis := capstone_a64_pte_tombstone_and_classify_disjoint pte
+  have hteq : tomb = (36028797018963968 : W) := by
+    rw [hdis.1] at htomb
+    exact Option.some.inj htomb.symm
+  subst hteq
+  refine ⟨hrt.2.2.2.1, hdis.2.1, hdis.2.2.1, hrt.2.1, hrt.2.2.1, ?_, ?_⟩
+  · decide
+  · decide
+
+/-- Pure state-machine record modeling a domain slot lifecycle (`0 = DS_FREE`, `1 = DS_RUNNABLE`,
+`2 = DS_RUNNING`, `3 = DS_BLOCKED`, `4 = DS_DYING`). -/
+structure A64DomSlot where
+  used     : Bool
+  dState   : Nat
+  domGen   : Nat
+  critical : Bool
+  readyVer : Nat
+  deriving DecidableEq
+
+/-- Pure functional model of the single-slot Cut-1 transition predicate. -/
+def a64Cut1EndLocked (s : A64DomSlot) (expectedGen : Nat) : Bool × A64DomSlot :=
+  if expectedGen == 0 then (false, s)
+  else if !s.used || s.domGen != expectedGen then (false, s)
+  else if s.dState == 1 || s.dState == 2 || s.dState == 3 then
+    (true, { s with dState := 4 })
+  else (false, s)
+
+/-- Pure functional model of Cut-2 slot reset (`DS_FREE`, `used = false`, `domGen = 0`). -/
+def a64Cut2Free (s : A64DomSlot) : A64DomSlot :=
+  { s with used := false, dState := 0, domGen := 0, readyVer := 0 }
+
+/-- Pure functional model of bounded 52-bit monotonic generation allocation on slot respawn. -/
+def a64RespawnSlot (nextGen : Nat) (isCrit : Bool) : Option (A64DomSlot × Nat) :=
+  if nextGen == 0 || nextGen ≥ 4503599627370496 then none
+  else some ({ used := true, dState := 1, domGen := nextGen, critical := isCrit, readyVer := 0 }, nextGen + 1)
+
+/-- **A64-C10 (Pure Arithmetic ASID Injectivity & Sequential Slot-Generation State Model)**:
+proves pure arithmetic and sequential state-machine properties over `A64DomSlot` (does not model
+SMP spinlock interleavings or C pointer aliasing):
+1. `slot + 1` for `slot < 16` is non-zero (disjoint from idle ASID 0), `< 256`, and injective.
+2. Sequential Cut-1 idempotence: once `a64Cut1EndLocked s g = (true, s1)`, a second call returns
+   `(false, s1)`.
+3. After `a64Cut2Free`, `a64Cut1EndLocked` returns `(false, _)` for every `g`.
+4. For any `oldGen < nextGen`, `a64RespawnSlot` yields `s3.domGen != oldGen`, advances `nextGen`
+   by 1, and `a64Cut1EndLocked s3 oldGen` returns `(false, s3)`. -/
+theorem capstone_a64_slot_asid_gen_model_aba :
+    (∀ slot1 slot2 : Nat, slot1 < 16 → slot2 < 16 →
+      slot1 + 1 ≠ 0 ∧ slot1 + 1 < 256 ∧ (slot1 + 1 = slot2 + 1 → slot1 = slot2)) ∧
+    (∀ (s s1 : A64DomSlot) (g g' : Nat),
+      a64Cut1EndLocked s g = (true, s1) →
+      a64Cut1EndLocked s1 g' = (false, s1)) ∧
+    (∀ (s : A64DomSlot) (g : Nat),
+      a64Cut1EndLocked (a64Cut2Free s) g = (false, a64Cut2Free s)) ∧
+    (∀ (oldGen nextGen nextGen' : Nat) (isCrit : Bool) (s3 : A64DomSlot),
+      oldGen < nextGen →
+      a64RespawnSlot nextGen isCrit = some (s3, nextGen') →
+      s3.domGen ≠ oldGen ∧ nextGen' = nextGen + 1 ∧ a64Cut1EndLocked s3 oldGen = (false, s3)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro slot1 slot2 h1 h2
+    omega
+  · intro s s1 g g' hcut
+    unfold a64Cut1EndLocked at hcut
+    split at hcut
+    · cases hcut
+    · split at hcut
+      · cases hcut
+      · split at hcut
+        · have hs1 : s1 = { s with dState := 4 } := (Prod.mk.inj hcut).2.symm
+          subst hs1
+          unfold a64Cut1EndLocked
+          split
+          · rfl
+          · split
+            · rfl
+            · simp
+        · cases hcut
+  · intro s g
+    unfold a64Cut2Free a64Cut1EndLocked
+    split
+    · rfl
+    · simp
+  · intro oldGen nextGen nextGen' isCrit s3 hlt hsp
+    unfold a64RespawnSlot at hsp
+    split at hsp
+    · cases hsp
+    · cases hsp
+      refine ⟨by dsimp only; omega, rfl, ?_⟩
+      unfold a64Cut1EndLocked
+      split
+      · rfl
+      · have hne : (nextGen != oldGen) = true := by
+          simp [bne_iff_ne]
+          omega
+        simp [hne]
+
+/-- Pure boolean admission predicate modeling the floor-advance precondition (`health = 1` live,
+`health = 2` degraded, valid floor, strict SVN advance, and live ready critical services). -/
+def a64FloorAdvanceAdmit (health : Nat) (floorValid : Bool) (floorVer aosu1Svn : Nat)
+    (blk files : A64DomSlot) : Bool :=
+  (health == 1) && floorValid && (aosu1Svn > floorVer) &&
+  blk.used && (blk.dState == 1 || blk.dState == 2 || blk.dState == 3) && (blk.readyVer > 0) &&
+  files.used && (files.dState == 1 || files.dState == 2 || files.dState == 3) && (files.readyVer > 0)
+
+/-- Pure functional step combining `a64Cut1EndLocked` with critical-service health degradation. -/
+def a64Cut1WithHealth (s : A64DomSlot) (expectedGen health : Nat) : Bool × A64DomSlot × Nat :=
+  let r := a64Cut1EndLocked s expectedGen
+  if r.1 && s.critical then (true, r.2, 2) else (r.1, r.2, health)
+
+/-- **A64-C11 (Pure Floor-Advance Admission & Critical-Degradation Predicate Invariant)**:
+proves pure boolean predicate properties over `a64Cut1WithHealth` and `a64FloorAdvanceAdmit`
+(does not model concurrent lock interleavings):
+1. When `s.critical = true` and `a64Cut1WithHealth` transitions `s`, the resulting health is `2`
+   and `a64FloorAdvanceAdmit` evaluates to `false`.
+2. When `aosu1Svn <= floorVer` (`NEG-3d`), `a64FloorAdvanceAdmit` evaluates to `false`.
+3. Whenever `a64FloorAdvanceAdmit = true`, health is `1`, floor is valid, `floorVer < aosu1Svn`,
+   and both critical slots are `used`, in state `{1, 2, 3}`, with `readyVer > 0`. -/
+theorem capstone_a64_floor_admit_predicate_sound :
+    (∀ (s s' : A64DomSlot) (g health health' floorVer aosu1Svn : Nat) (fv : Bool) (blk files : A64DomSlot),
+      s.critical = true →
+      a64Cut1WithHealth s g health = (true, s', health') →
+      health' = 2 ∧ a64FloorAdvanceAdmit health' fv floorVer aosu1Svn blk files = false) ∧
+    (∀ (health floorVer aosu1Svn : Nat) (fv : Bool) (blk files : A64DomSlot),
+      aosu1Svn ≤ floorVer →
+      a64FloorAdvanceAdmit health fv floorVer aosu1Svn blk files = false) ∧
+    (∀ (health floorVer aosu1Svn : Nat) (fv : Bool) (blk files : A64DomSlot),
+      a64FloorAdvanceAdmit health fv floorVer aosu1Svn blk files = true →
+      health = 1 ∧ fv = true ∧ floorVer < aosu1Svn ∧
+      blk.used = true ∧ (blk.dState = 1 ∨ blk.dState = 2 ∨ blk.dState = 3) ∧ 0 < blk.readyVer ∧
+      files.used = true ∧ (files.dState = 1 ∨ files.dState = 2 ∨ files.dState = 3) ∧ 0 < files.readyVer) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro s s' g health health' floorVer aosu1Svn fv blk files hcrit hcut
+    unfold a64Cut1WithHealth at hcut
+    dsimp only at hcut
+    cases hr : (a64Cut1EndLocked s g).1
+    · rw [hr] at hcut; simp at hcut
+    · rw [hr, hcrit] at hcut
+      simp at hcut
+      rcases hcut with ⟨_, rfl⟩
+      exact ⟨rfl, by unfold a64FloorAdvanceAdmit; simp⟩
+  · intro health floorVer aosu1Svn fv blk files hle
+    unfold a64FloorAdvanceAdmit
+    have hng : ¬(aosu1Svn > floorVer) := by omega
+    simp [hng]
+  · intro health floorVer aosu1Svn fv blk files hadm
+    unfold a64FloorAdvanceAdmit at hadm
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hadm
+    rcases hadm with ⟨⟨⟨⟨⟨⟨⟨⟨h1, hfv⟩, hlt⟩, hbu⟩, hbs⟩, hbr⟩, hfu⟩, hfs⟩, hfr⟩
+    refine ⟨h1, hfv, hlt, hbu, ?_, hbr, hfu, ?_, hfr⟩
+    · rcases hbs with (h | h) | h
+      · exact Or.inl h
+      · exact Or.inr (Or.inl h)
+      · exact Or.inr (Or.inr h)
+    · rcases hfs with (h | h) | h
+      · exact Or.inl h
+      · exact Or.inr (Or.inl h)
+      · exact Or.inr (Or.inr h)
 
 end AlienOSCapstoneBridge

@@ -3501,8 +3501,8 @@ function xaBeA64SelftestR5Ok(cmod0, erNojit, sbTrIr, irClo, abiF64str, bm0, immB
   const irR1R16 = nth(2n, r1Irs);
   const irR1U32 = nth(3n, r1Irs);
   const r1AuwIdx = xaBeA64IrIndexExact(irR1Cr, [sym("bl"), "rt_arena_unwind_to"], 0n);
-  const r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, [sym("stp-off"), 17n, 16n, 28n, 26n], 0n);
-  const r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, [sym("str-x"), 29n, 28n, 224n], 0n);
+  const r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, [sym("str-x"), 16n, 28n, 216n], 0n);
+  const r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, [sym("str-x"), 16n, 28n, 224n], 0n);
   const wbOnlyPr = xaAirParseStr("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))");
   const wbOnlyMod = (
     al_truthy(head(wbOnlyPr))

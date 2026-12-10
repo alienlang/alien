@@ -1729,7 +1729,23 @@ xa_be_a64_peep_try_pair_ldst(Ins0, Ins1) ->
                                         true -> al_div(Lo, Sz);
                                         false -> 999
                                     end,
-                                    OkRange = case al_truthy(OkAlign) of true -> ((Q >= -64) andalso (Q =< 63)); false -> nil end,
+                                    OkRange = case al_truthy(OkAlign) of
+                                        true ->
+                                            case (Q >= -64) of
+                                                true ->
+                                                    case (Q =< 63) of
+                                                        true ->
+                                                            case Ld0 of
+                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                _ ->
+                                                                    ((not (Rn0 =:= 28)) orelse (Lo >= 232))
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end,
                                     OkRegs = case al_truthy(Ld0) of
                                         true ->
                                             ((not (Rt0 =:= Rt1)) andalso
@@ -2417,12 +2433,32 @@ xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Ins = al_car(Xs),
+            Op = al_car(Ins),
             R1 = al_cdr(Xs),
-            case ((al_car(Ins) =:= 'stp-off') andalso
-                (al_nth(3, Ins) =:= 29) andalso
-                ((al_nth(1, Ins) =:= 16) orelse (al_nth(2, Ins) =:= 16))) of
-                true ->
-                    Rt1 = al_nth(1, Ins),
+            case (((not (Acc =:= nil orelse Acc =:= [])) andalso (Op =:= lbl)) orelse
+                (Op =:= b) orelse
+                (Op =:= 'b-far') orelse
+                (Op =:= bcond) orelse
+                (Op =:= 'bcond-far') orelse
+                (Op =:= cbz) orelse
+                (Op =:= cbnz) orelse
+                (Op =:= 'cbz-far') orelse
+                (Op =:= 'cbnz-far') orelse
+                (Op =:= tbz) orelse
+                (Op =:= tbnz) orelse
+                (Op =:= 'tbz-far') orelse
+                (Op =:= 'tbnz-far') orelse
+                (Op =:= bl) orelse
+                (Op =:= blr) orelse
+                (Op =:= br) orelse
+                (Op =:= ret) orelse
+                (Op =:= brk) orelse
+                (Op =:= svc)) of
+                true -> xa_rev_prepend(Acc, Xs);
+                false -> case ((Op =:= 'stp-off') andalso
+                    (al_nth(3, Ins) =:= 29) andalso
+                    ((al_nth(1, Ins) =:= 16) orelse (al_nth(2, Ins) =:= 16))) of
+                    true -> Rt1 = al_nth(1, Ins),
                     Rt2 = al_nth(2, Ins),
                     Q = al_nth(4, Ins),
                     O1 = al_wrap((Q * 8)),
@@ -2455,7 +2491,8 @@ xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
                         true -> xa_be_a64_peep_fold_dead_fp_init(R1, al_cons(Ins, Acc));
                         false -> xa_be_a64_peep_fold_dead_fp_init(R1b, al_cons(['stp-off', Rt1n, Rt2n, 29, Q], Acc))
                     end;
-                false -> xa_be_a64_peep_fold_dead_fp_init(R1, al_cons(Ins, Acc))
+                    false -> xa_be_a64_peep_fold_dead_fp_init(R1, al_cons(Ins, Acc))
+                end
             end
     end.
 

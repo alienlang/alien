@@ -1809,7 +1809,19 @@ pub fn xa_be_a64_peep_try_pair_ldst(ins0: Val, ins1: Val) -> Val {
                     let rhi = (if al_truthy(&(fwd)) { rt1 } else { rt0 });
                     let ok_align = (al_mod(lo, sz) == 0);
                     let q = (if al_truthy(&(ok_align)) { al_div(lo, sz) } else { 999 });
-                    let ok_range = (if al_truthy(&(ok_align)) { ((q >= -64) && (q <= 63)) } else { None });
+                    let ok_range = if al_truthy(&(ok_align)) {
+                        if (q >= -64) {
+                            if (q <= 63) {
+                                (if al_truthy(&(ld0)) { ld0 } else { ((!(rn0 == 28)) || (lo >= 232)) })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let ok_regs = if al_truthy(&(ld0)) {
                         (
                             (!(rt0 == rt1)) &&
@@ -2513,8 +2525,29 @@ fn xa_be_a64_peep_fold_dead_fp_init(xs: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let ins = head(xs);
+        let op = head(ins);
         let r1 = tail(xs);
-        if (al_eq(head(ins), sym("stp-off")) &&
+        if (((!acc.is_none()) && al_eq(op, sym("lbl"))) ||
+            al_eq(op, sym("b")) ||
+            al_eq(op, sym("b-far")) ||
+            al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz-far")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz-far")) ||
+            al_eq(op, sym("bl")) ||
+            al_eq(op, sym("blr")) ||
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("ret")) ||
+            al_eq(op, sym("brk")) ||
+            al_eq(op, sym("svc"))) {
+            xa_rev_prepend(acc, xs)
+        } else if (al_eq(op, sym("stp-off")) &&
             (nth(3, ins) == 29) &&
             ((nth(1, ins) == 16) || (nth(2, ins) == 16))) {
             let rt1 = nth(1, ins);

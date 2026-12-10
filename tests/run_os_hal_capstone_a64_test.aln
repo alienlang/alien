@@ -849,15 +849,27 @@
          (reg-in-mask m-ld ld-rn)
          (check-reset-exit-branch b p-ld n ld-rt))))
 
-;; Finds `movz xR, #lo16` immediately followed by `movk xR, #1, lsl #16` for 0x10000+lo16; returns pos or -1.
+;; Finds either `movz xR, #lo16; movk xR, #1, lsl #16` OR `add xR, xRn, #0x10, lsl #12; add xR, xR, #lo12`
+;; for 0x10000+lo12 in [pos, end); returns byte offset or -1.
 (def- find-sgi-off-imm ((b str) (pos i64) (end i64) (movz-base i64)) -> i64
-  (let ((p (find-masked-word b pos end 4294967264 movz-base)))
-    (if (or (fx< p 0) (fx> (fx+ p 8) end)) -1
-      (let ((r (fxand (rd-u32 b p) 31))
-            (w1 (rd-u32 b (fx+ p 4))))
-        (if (and (fx= (fxand w1 4294967264) 4070572064) (fx= (fxand w1 31) r))
-          p
-          (find-sgi-off-imm b (fx+ p 4) end movz-base))))))
+  (let* ((lo12 (fxand (fxshr movz-base 5) 4095))
+         (add-lo (fxor 2432696320 (fxshl lo12 10))))
+    (find-sgi-off-loop b pos end movz-base add-lo)))
+
+;; Tail-recursive scan for 0x10000+lo12 materialization (movz+movk or add #0x10<<12 + add #lo12).
+(def- find-sgi-off-loop ((b str) (pos i64) (end i64) (movz-base i64) (add-lo i64)) -> i64
+  (if (fx> (fx+ pos 8) end) -1
+    (let* ((w0 (rd-u32 b pos))
+           (w1 (rd-u32 b (fx+ pos 4)))
+           (rd0 (fxand w0 31))
+           (mov-ok (and (fx= (fxand w0 4294967264) movz-base)
+                        (fx= (fxand w1 4294967264) 4070572064)
+                        (fx= (fxand w1 31) rd0)))
+           (add-ok (and (fx= (fxand w0 4294966272) 2436907008)
+                        (fx= (fxand w1 4294966272) add-lo)
+                        (fx= (fxand (fxshr w1 5) 31) rd0))))
+      (if (or mov-ok add-ok) pos
+        (find-sgi-off-loop b (fx+ pos 4) end movz-base add-lo)))))
 
 ;; Verifies hal_a64_gic_redist_wake reads back all 4 SGI 0 registers (0x10080, 0x10D00, 0x10400, 0x10100)
 ;; after the post-config dsb sy and branches to return -3 on any mismatch.
@@ -1271,6 +1283,17 @@
                (next (if (has vmas tgt) (put hits (get vmas tgt) 1) hits)))
           (scan-linked-bl b (fx+ pos 4) end vma-base off-base vmas next))))))
 
+;; Minimal AArch64 stubs for Tier-2 Capstone/platform leaves when linking standalone HAL kernel check.
+(def- tier2-cap-stubs-asm () -> str
+  (cat ".section .text,\"ax\",@progbits\n"
+       ".globl cap_sha256,cap_crc32c,cap_ed25519_verify,cap_aosc_valid,cap_aosc_check,"
+       "cap_aosslot1_frame_check,cap_aosb1_leaf,cap_aosb1_node,cap_ba_release_admit,"
+       "elf_hdr_check_a64,a64_pte_encode,a64_pte_tombstone,a64_pte_classify\n"
+       "cap_sha256:\ncap_crc32c:\ncap_ed25519_verify:\ncap_aosc_valid:\ncap_aosc_check:\n"
+       "cap_aosslot1_frame_check:\ncap_aosb1_leaf:\ncap_aosb1_node:\ncap_ba_release_admit:\n"
+       "elf_hdr_check_a64:\na64_pte_encode:\na64_pte_tombstone:\na64_pte_classify:\n"
+       "  mov x0, #0\n  ret\n"))
+
 ;; Links the full Tier-2 EL1 kernel (entry_a64.S + mmu/gicv3/virtio_mmio/kernel_a64.c + a64_hal_leaves.o)
 ;; using linker_a64.ld and verifies high-half VMAs and all 13/13 hal_a64_* BL call targets.
 (def- check-tier2-a64-link ((work str) (clang str) (gic-o str) (vio-o str) (leaf-o str)
@@ -1283,19 +1306,24 @@
       (let* ((ent-o (cat work "/entry_a64.S.o"))
              (mmu-o (cat work "/mmu_a64.c.o"))
              (krn-o (cat work "/kernel_a64.c.o"))
+             (cstub-s (cat work "/t2_cap_stubs.S"))
+             (cstub-o (cat work "/t2_cap_stubs.o"))
              (out-elf (cat work "/tier2_kernel.elf"))
+             (_ (write-file cstub-s (tier2-cap-stubs-asm)))
              (ok1 (run-ok (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
-                                "-ffreestanding" "-fno-pic" "-Wall" "-Wextra" "-Werror"
+                                "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic" "-Wall" "-Wextra" "-Werror"
                                 "-c" "examples/alien_os/unified_a64/entry_a64.S" "-o" ent-o) 60))
              (ok2 (run-ok (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
-                                "-ffreestanding" "-fno-pic" "-Wall" "-Wextra" "-Werror"
+                                "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic" "-Wall" "-Wextra" "-Werror"
                                 "-c" "examples/alien_os/unified_a64/mmu_a64.c" "-o" mmu-o) 60))
              (ok3 (run-ok (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
-                                "-ffreestanding" "-fno-pic" "-Wall" "-Wextra" "-Werror"
+                                "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic" "-Wall" "-Wextra" "-Werror"
                                 "-c" "examples/alien_os/unified_a64/kernel_a64.c" "-o" krn-o) 60))
-             (ok4 (and ok1 ok2 ok3
+             (ok3b (run-ok (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
+                                 "-c" cstub-s "-o" cstub-o) 60))
+             (ok4 (and ok1 ok2 ok3 ok3b
                        (run-ok (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
-                                     ent-o mmu-o gic-o vio-o krn-o leaf-o "-o" out-elf) 60))))
+                                     ent-o mmu-o gic-o vio-o krn-o cstub-o leaf-o "-o" out-elf) 60))))
         (if (not ok4) (list 1 0)
           (let* ((eb (read-file out-elf))
                  (e-entry (rd-i64 eb 24))
