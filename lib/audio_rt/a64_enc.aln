@@ -68,7 +68,8 @@
     enc-vumov-s enc-vumov-d enc-vsmov-h-w enc-vumov-h
     enc-vins-s-gpr enc-vins-d-gpr enc-vins-h-gpr
     enc-vins-s-elem enc-vins-d-elem enc-vins-h-elem
-    enc-vuzp1-8h enc-vuzp2-8h enc-vuzp1-4s enc-vuzp2-4s)
+    enc-vuzp1-8h enc-vuzp2-8h enc-vuzp1-4s enc-vuzp2-4s
+    f32-to-imm8 enc-fmov-s-imm enc-vfmov-4s-imm)
 
   ;; ---- Condition codes ----
 
@@ -963,4 +964,29 @@
   ;; `uzp1 vd.4s, vn.4s, vm.4s`.
   (def enc-vuzp1-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1317017600 vd vn vm))
   ;; `uzp2 vd.4s, vn.4s, vm.4s`.
-  (def enc-vuzp2-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1317033984 vd vn vm)))
+  (def enc-vuzp2-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1317033984 vd vn vm))
+
+  ;; Convert binary32 bit pattern `bits` to ARMv8-A 8-bit FP immediate (`0..255`), or `-1` if not representable.
+  ;; Representable iff low 19 mantissa bits are 0 and biased exponent is in `[124, 131]` (covers ±0.5, ±1.0, ±2.0, ±3.0, ±4.0, etc.).
+  (def f32-to-imm8 ((bits i64)) -> i64
+    (let* ((u (fxand bits 4294967295))
+           (low19 (fxand u 524287))
+           (exp (fxand (fxshr u 23) 255)))
+      (if (and (fx= low19 0) (fx>= exp 124) (fx<= exp 131))
+        (let ((a (fxand (fxshr u 31) 1))
+              (b (if (fx< exp 128) 1 0))
+              (cd (fxand exp 3))
+              (efgh (fxand (fxshr u 19) 15)))
+          (fxor (fxshl a 7) (fxor (fxshl b 6) (fxor (fxshl cd 4) efgh))))
+        -1)))
+
+  ;; `fmov sd, #imm8` (scalar single-precision FP immediate): `0x1E201000 | (imm8 << 13) | sd`.
+  (def enc-fmov-s-imm ((sd i64) (imm8 i64)) -> i64
+    (u32 (b3 505417728 (fxshl (uimm imm8 8) 13) (vreg sd))))
+
+  ;; `fmov vd.4s, #imm8` (AdvSIMD vector FP immediate): `0x4F00F400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vd`.
+  (def enc-vfmov-4s-imm ((vd i64) (imm8 i64)) -> i64
+    (let* ((im (uimm imm8 8))
+           (abc (fxshr im 5))
+           (defgh (fxand im 31)))
+      (u32 (b4 1325462528 (fxshl abc 16) (fxshl defgh 5) (vreg vd))))))

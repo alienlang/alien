@@ -144,12 +144,21 @@
 
   ;; Load unsigned/signed 32-bit constant `u` (`0 .. 2^32 - 1` or signed i32) into W/X register `rd`.
   ;; `sf=0` writes `wd` (zero-extending to 64 bits); `sf=1` writes `xd`.
+  ;; Uses a single `movz rd, #hi, lsl #16` when the low 16 bits are zero (covers 1.0f, 2.0f, 0.5f, 0x0D800000, etc.).
   (def b-mov-u32 ((b A64Buf) (sf i64) (rd i64) (u i64)) -> A64Buf
     (let* ((u32 (fxand u 4294967295))
            (lo (fxand u32 65535))
-           (hi (fxand (fxshr u32 16) 65535))
-           (b1 (buf-emit b (enc/enc-movz sf rd lo 0))))
-      (if (fx= hi 0) b1 (buf-emit b1 (enc/enc-movk sf rd hi 1)))))
+           (hi (fxand (fxshr u32 16) 65535)))
+      (cond
+        ((and (fx= lo 0) (not (fx= hi 0))) (buf-emit b (enc/enc-movz sf rd hi 1)))
+        ((fx= hi 0) (buf-emit b (enc/enc-movz sf rd lo 0)))
+        (t (buf-emit (buf-emit b (enc/enc-movz sf rd lo 0)) (enc/enc-movk sf rd hi 1))))))
+
+  ;; Emit one 16-bit chunk of a 64-bit immediate, using `movz` on the first emitted chunk and `movk` thereafter.
+  (def- emit-u64-half ((b A64Buf) (xd i64) (val i64) (hw i64) (started bool)) -> (pair A64Buf bool)
+    (if (fx= val 0)
+      (cons b started)
+      (cons (buf-emit b (if started (enc/enc-movk 1 xd val hw) (enc/enc-movz 1 xd val hw))) t)))
 
   ;; Load 64-bit constant given as two 32-bit halves `(lo32, hi32)` into 64-bit `xd`.
   (def b-mov-u64 ((b A64Buf) (xd i64) (lo32 i64) (hi32 i64)) -> A64Buf
@@ -157,16 +166,21 @@
            (l1 (fxand (fxshr lo32 16) 65535))
            (h0 (fxand hi32 65535))
            (h1 (fxand (fxshr hi32 16) 65535))
-           (b1 (buf-emit b (enc/enc-movz 1 xd l0 0)))
-           (b2 (if (fx= l1 0) b1 (buf-emit b1 (enc/enc-movk 1 xd l1 1))))
-           (b3 (if (fx= h0 0) b2 (buf-emit b2 (enc/enc-movk 1 xd h0 2)))))
-      (if (fx= h1 0) b3 (buf-emit b3 (enc/enc-movk 1 xd h1 3)))))
+           (r0 (emit-u64-half b xd l0 0 nil))
+           (r1 (emit-u64-half (car r0) xd l1 1 (cdr r0)))
+           (r2 (emit-u64-half (car r1) xd h0 2 (cdr r1)))
+           (r3 (emit-u64-half (car r2) xd h1 3 (cdr r2))))
+      (if (cdr r3) (car r3) (buf-emit (car r3) (enc/enc-movz 1 xd 0 0)))))
 
   ;; Load binary32 bit-pattern `bits` into FP S register `sd` using scratch GPR `wtmp`.
+  ;; Uses single-insn pure-FP `fmov sd, #imm8` whenever representable (avoids GPR->FP crossing!).
   (def b-mov-f32 ((b A64Buf) (sd i64) (wtmp i64) (bits i64)) -> A64Buf
     (if (fx= (fxand bits 4294967295) 0)
       (buf-emit b (enc/enc-fmov-w-to-s sd (enc/REG-ZR)))
-      (buf-emit (b-mov-u32 b 0 wtmp bits) (enc/enc-fmov-w-to-s sd wtmp))))
+      (let ((im (enc/f32-to-imm8 bits)))
+        (if (fx>= im 0)
+          (buf-emit b (enc/enc-fmov-s-imm sd im))
+          (buf-emit (b-mov-u32 b 0 wtmp bits) (enc/enc-fmov-w-to-s sd wtmp))))))
 
   ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
   (def- u64-halves ((u int)) -> (pair i64 i64)
