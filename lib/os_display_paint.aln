@@ -145,17 +145,23 @@
         (fill-double! b1 base (fx+ have step) want))))
 
   ;; Fill a contiguous span of `nbytes` bytes (multiple of 4) at `base` with 24-bit LE RGB `rgb24` (alpha=255) in place.
-  ;; Assumes every pixel's alpha byte in `buf` is already 255 (from `u8-vec-make ... 255`).
+  ;; Writes full 32-bit opaque pixels ([R, G, B, 255]) for all seeded pixels regardless of prior buffer contents.
   (def- fill-span-rgb24! ((buf !u8-vec) (base i64) (nbytes i64) (rgb24 i64)) -> !u8-vec
     (if (fx< nbytes 4)
       buf
-      (let ((le (fxor rgb24 4278190080)))
-        (if (fx>= nbytes 16)
-          (let* ((pair56 (fxor le (fxshl rgb24 32)))
-                 ((b1 !u8-vec) (u8-vec-set-u56 buf base pair56))
-                 ((b2 !u8-vec) (u8-vec-set-u56 b1 (fx+ base 8) pair56)))
-            (fill-double! b2 base 16 nbytes))
-          (fill-double! (u8-vec-set-u32 buf base le) base 4 nbytes)))))
+      (let* ((le (fxor (fxand rgb24 16777215) 4278190080))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf base le)))
+        (cond
+          ((fx>= nbytes 16)
+           (let* (((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ base 4) le))
+                  ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ base 8) le))
+                  ((b4 !u8-vec) (u8-vec-set-u32 b3 (fx+ base 12) le)))
+             (fill-double! b4 base 16 nbytes)))
+          ((fx>= nbytes 12)
+           (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ base 4) le) (fx+ base 8) le))
+          ((fx>= nbytes 8)
+           (u8-vec-set-u32 b1 (fx+ base 4) le))
+          (t b1)))))
 
   ;; Fill a contiguous span of `nbytes` bytes (multiple of 4) at `base` with opaque RGBA `rgba` in place (zero alloc).
   (def- fill-span! ((buf !u8-vec) (base i64) (nbytes i64) (rgba i64)) -> !u8-vec
@@ -1067,7 +1073,7 @@
                (nlen (len name))
                (line1 (if (fx> nlen 12) (sub name 0 12) name))
                (line2 (if (fx> nlen 12) (sub name 12 nlen) ""))
-               ((b0 !u8-vec) (u8-vec-make (u8-vec-len px) 0))
+               ((b0 !u8-vec) (u8-vec-make (u8-vec-len px) 255))
                ((b1 !u8-vec) (u8-vec-blit-2d b0 0 (fxshl bw 2) px 0 (fxshl bw 2) (fxshl bw 2) bh))
                ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg clip))
                ((b3 !u8-vec) (if (fx= (len icon-rgba) (fx* (fx* 96 96) 4))
