@@ -1334,6 +1334,9 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
+- **[`bench/audio_rt/run_bench.aln`](../bench/audio_rt/run_bench.aln)**:
+  - *Measures*: Real-time audio DSP kernels (biquad, SVF, 64-voice synth, compressor/limiter) vs matched C++17 scalar/SIMD and pinned JUCE 8.0.6 across Linux x86-64, V8/JSC Wasm32 SIMD128, and Apple Silicon M4 Pro with 0-ULP parity ([`bench/audio_rt/README.md`](../bench/audio_rt/README.md)).
+  - *Usage*: `bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3`
 - **[`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln)**:
   - *Measures*: Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)).
   - *Usage*: `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`
