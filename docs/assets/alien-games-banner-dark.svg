@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 124" width="560" height="124" role="img" aria-label="AlienGames: Mobile-First WebAssembly SDK and Live-Code Arcade (dark)">
+  <defs>
+    <linearGradient id="alien-games-banner-dark-g0" x1="64" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="alien-games-banner-dark-g1" x1="64" y1="26" x2="64" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99f6e4"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(6, 10) scale(0.8125)">
+    <path d="M 48 16 C 24 28 18 52 18 64 C 18 76 24 100 48 112" fill="none" stroke="url(#alien-games-banner-dark-g0)" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 80 16 C 104 28 110 52 110 64 C 110 76 104 100 80 112" fill="none" stroke="url(#alien-games-banner-dark-g0)" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 50 30 C 35 39 30 55 30 64 C 30 73 35 89 50 98" fill="none" stroke="url(#alien-games-banner-dark-g1)" stroke-width="4.2" stroke-linecap="round"/>
+    <path d="M 78 30 C 93 39 98 55 98 64 C 98 73 93 89 78 98" fill="none" stroke="url(#alien-games-banner-dark-g1)" stroke-width="4.2" stroke-linecap="round"/>
+    <circle cx="64" cy="36" r="8" fill="#5eead4"/>
+    <circle cx="64" cy="36" r="3.5" fill="#f0fdfa"/>
+    <path d="M 52 67 C 52 58 76 58 76 67" fill="none" stroke="#99f6e4" stroke-width="4.2" stroke-linecap="round"/>
+    <ellipse cx="64" cy="72" rx="22" ry="8" fill="#2dd4bf"/>
+    <circle cx="54" cy="72" r="2.4" fill="#0a0f1d"/>
+    <circle cx="64" cy="73.5" r="2.6" fill="#0a0f1d"/>
+    <circle cx="74" cy="72" r="2.4" fill="#0a0f1d"/>
+    <path d="M 54 88 L 64 96 L 74 88" fill="none" stroke="#5eead4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="122" y="60" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="40" font-weight="800" letter-spacing="2.6" fill="#f0f6fc">ALIEN GAMES</text>
+  <text x="124" y="95" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="500" letter-spacing="0.1" fill="#94a3b8">Mobile-First WebAssembly SDK &amp; Live-Code Arcade</text>
+</svg>
