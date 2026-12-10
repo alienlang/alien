@@ -93,7 +93,26 @@
 (def- mk-deep-iadd ((n i64)) -> ir/IExpr
   (if (fx<= n 0) (ir/IVar "i") (ir/IAdd (mk-deep-iadd (fx- n 1)) (ir/IConst 1))))
 
-;; Regression test: 32-deep fused scalar select chain + 30-deep IAdd index emit & pass `a64_audit` cleanly!
+;; Build `n`-deep right-nested `XFma(XIn 0, 0.5, ...)` Horner chain (regression for XFma depth vs eval order).
+(def- mk-horner-fma ((n i64) (leaf ir/Expr)) -> ir/Expr
+  (if (fx<= n 0) leaf (ir/XFma (ir/TF32) (ir/XIn 0) (ir/XF32 1056964608) (mk-horner-fma (fx- n 1) leaf))))
+
+;; Build `n` live `SLet` locals to force spilled locals at `loc-base`.
+(def- mk-live-lets ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0) (reverse acc)
+    (mk-live-lets (fx- n 1)
+      (cons (ir/SLet (cat "v" (str n)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216))) acc))))
+
+;; Sum `n` live `SLet` locals into `e`.
+(def- sum-live-lets ((n i64) (e ir/Expr)) -> ir/Expr
+  (if (fx<= n 0) e (sum-live-lets (fx- n 1) (ir/XFBin (ir/FAdd) (ir/TF32) e (ir/XVar (cat "v" (str n)))))))
+
+;; Build `n`-deep `IAdd (IMulc -1 ...) (IAdd j 1)` chain (regression for neg-a IExpr depth vs eval order).
+(def- mk-deep-nega ((n i64)) -> ir/IExpr
+  (if (fx<= n 0) (ir/IVar "i")
+    (ir/IAdd (ir/IMulc -1 (mk-deep-nega (fx- n 1))) (ir/IAdd (ir/IVar "j") (ir/IConst 1)))))
+
+;; Regression test: 32-deep select, 30-deep IAdd, 6-deep Horner XFma, 22-local+4-deep XFma, 10-deep neg-a IAdd, and neg IConst.
 (def- t-regalloc-regressions () -> bool
   (let* ((st-sel (ir/make-step "sel32" (ir/SKFrame) 1 1 (list (ir/SOut 0 (mk-deep-select 32)))))
          (k-sel (ir/make-kernel "adsp_sel32_reg" 64 1 1 (list 48000) 4 8 4 t 16384 nil (list st-sel)))
@@ -122,10 +141,41 @@
                         (ir/SOut 0 (ir/XVar "acc")))))
          (k-sh (ir/make-kernel "adsp_sh_ap" 64 1 1 (list 48000) 4 8 4 t 16384
                                (list (ir/make-region "arr" (ir/EF32) 32 16 (ir/KState) "sh_ap")) (list st-sh)))
-         (p-sh (sc/program-build k-sh 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+         (p-sh (sc/program-build k-sh 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (st-fma (ir/make-step "fma6" (ir/SKFrame) 1 1 (list (ir/SOut 0 (mk-horner-fma 6 (ir/XIn 0))))))
+         (k-fma (ir/make-kernel "adsp_fma6_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-fma)))
+         (p-fma (sc/program-build k-fma 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (st-fsp (ir/make-step "f4sp" (ir/SKFrame) 1 1
+                               (append (mk-live-lets 22 nil) (list (ir/SOut 0 (sum-live-lets 22 (mk-horner-fma 4 (ir/XIn 0))))))))
+         (k-fsp (ir/make-kernel "adsp_f4sp_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-fsp)))
+         (p-fsp (sc/program-build k-fsp 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (st-na (ir/make-step "nega10" (ir/SKFrame) 1 1
+                              (list (ir/SLet "acc" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                                    (ir/SFor "i" 2
+                                      (list (ir/SFor "j" 2
+                                              (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "acc")
+                                                                             (ir/XIdx (mk-deep-nega 10))))))))
+                                    (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "acc"))))))
+         (k-na (ir/make-kernel "adsp_nega10_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-na)))
+         (p-na (sc/program-build k-na 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (regs-nc (list (ir/make-region "arr" (ir/EF32) 16 16 (ir/KState) "negc")))
+         (st-nc (ir/make-step "negc" (ir/SKFrame) 1 1
+                              (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                                    (ir/SFor "i" 4
+                                      (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
+                                                                     (ir/XLoad (ir/TF32) "arr"
+                                                                               (ir/IAdd (ir/IAdd (ir/IVar "i") (ir/IConst -1)) (ir/IConst 5)))))))
+                                    (ir/SOut 0 (ir/XVar "acc")))))
+         (k-nc (ir/make-kernel "adsp_negc_reg" 16 1 1 (list 48000) 4 8 4 t 16384 regs-nc (list st-nc)))
+         (p-nc (sc/program-build k-nc 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
     (and (match (ea/emit-a64-elf p-sel) ((res/Ok _) t) (_ nil))
          (match (ea/emit-a64-elf p-i) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-sh) ((res/Ok _) t) (_ nil)))))
+         (match (ea/emit-a64-elf p-sh) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-fma) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-macho p-fma (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-fsp) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-na) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-nc) ((res/Ok _) t) (_ nil)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64

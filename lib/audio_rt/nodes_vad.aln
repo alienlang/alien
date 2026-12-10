@@ -613,6 +613,9 @@
   ;; (10 ms `SKBlock (sr/100)`, param 0 = aggressiveness mode `0..3` defaulting to `mode-def`, 1 in -> 1 out 0.0/1.0).
   (def w7-vad-program ((sr i64) (mode-def i64) (fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (_m (if (or (fx< mode-def 0) (fx> mode-def 3))
+                 (error "audio_rt.nodes_vad: mode-def must be 0, 1, 2, or 3")
+                 t))
            (blk (case sr (8000 80) (16000 160) (32000 320) (48000 480)
                       (else (error "audio_rt.nodes_vad: sr must be 8000, 16000, 32000, or 48000"))))
            (kname (cat "adsp_w7_vad_" (str (fx/ sr 1000)) "k"))
