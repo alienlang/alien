@@ -517,20 +517,18 @@ fun view(s: State): Any? {
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
 - **Multi-GPU 70B live serving, training & RL (4x/8xA100 & 2xH100 NV18):**
   - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
-  - Live 4xA100 `Llama-3.3-70B` HTTP/SSE serving vs vLLM & SGLang ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)):
-    - **4.69x** faster cold start than vLLM and **6.49x** faster than SGLang (**19.33 s**) at **30%** less VRAM
-    - **1.03x-1.18x** higher throughput than vLLM (**1.02x-1.08x** SGLang), **1.51x / 1.15x** faster `C=8` prefix-cache TTFT, and **27.25 ms** `C=8` ITL p99 (#1 vs vLLM `31.37` / SGLang `29.64 ms`)
-    - **16.70x-22.09x** lower worst-case `C=32` inter-token stall (**127.53 ms** vs `2.13-2.82 s`)
-  - Live 4xA100 `Qwen3-235B-A22B` MoE HTTP/SSE serving vs vLLM & SGLang ([results](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
-    - **4.36x** faster cold start than vLLM and **3.71x** faster than SGLang (**43.93 s**) at **46%** less VRAM (`38.39` vs `71.0-71.3 GiB/GPU`)
-    - #1 throughput at `C=1` (**64.40 tok/s**, `1.24x / 1.14x`), `C=8` (**288.00 tok/s**, `1.15x / 1.07x`, `25.85 ms` ITL p99), and `C=32` (**314.16 tok/s**, **3.94x-5.42x** lower worst-case stall at `308.87 ms`)
+  - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
+    - **4.69x-6.49x** faster 70B cold start (**19.3 s**, **30%** less VRAM) and **3.71x-4.36x** faster 235B cold start (**43.9 s**, **46%** less VRAM)
+    - **1.02x-1.24x** higher `C=1/8` throughput (`64.4`/`288.0 tok/s` 235B; `#1` `C=8` ITL p99 `27.3 ms` 70B / `25.9 ms` 235B)
+    - **16.70x-22.09x** lower `C=32` 70B worst-request stall (**127.5 ms** vs `2.13-2.82 s`; **3.94x-5.42x** lower on 235B)
   - **1.49x** faster 8xA100 TP8 `BF16` Llama-3 70B (**500.1 tok/s** `B=32`; [results](bench/ml/results_8gpu_70b_oss.json))
   - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **1.46x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
   - **1.27x** faster paired 500-step real-corpus `BF16` training (**3.17x** cold-to-500; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
   - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
-  - **1.29x** faster precision-matched BF16 4xA100 70B GRPO RL (**1.21x** 5-cell DPO+GRPO avg at **1.45x** lower peak VRAM; **1.39x** GRPO / **2.81x** less model VRAM in AWQ QLoRA mode; [DPO/GRPO](bench/ml/results_msl_4gpu_70b_grpo_oss.json)), plus **1.52x** Long-CoT Reasoning RL at **2.79x** less VRAM ([Reasoning RL](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
+  - **1.29x** faster BF16-matched 4xA100 70B GRPO RL at **1.45x** less peak VRAM (**1.39x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
+  - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
 - **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 84-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
