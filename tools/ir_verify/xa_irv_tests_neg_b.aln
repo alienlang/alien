@@ -720,7 +720,7 @@
       (xav-amir-catch-enter-seq 12 9 11)
       (list (list 4 7 7) (list 4 2 1094795585) (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return"))
       (xav-amir-catch-ret-tail-seq 4)
-      (list (list 0 12) (list 4 6 7) (list 70 10 224) (list 22 10 4) (list 5 "ne" 13) (list 70 11 216) (list 10 11 1)
+      (list (list 0 12) (list 4 7 7) (list 4 6 7) (list 70 10 224) (list 22 10 4) (list 5 "ne" 13) (list 70 11 216) (list 10 11 1)
             (list 76 "le" 2 6) (list 3 5 -40 2) (list 9 "rt_b_cons") (list 9 "rt_type_err") (list 0 13)
             (list 9 "rt_type_err")))
     ;; 392. rt_unwind_return delivers rdi too: an rbp copy is refused
@@ -832,8 +832,8 @@
             (list 142 5 -24 7) (list 142 5 -32 7) (list 142 5 -40 7) (list 142 5 -48 7) (list 142 5 -56 7)
             (list 142 5 -8 6))
       (xav-amir-catch-enter-seq 12 9 11)
-      (list (list 142 5 -8 4) (list 9 "rt_type_err") (list 0 12) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -48 0)
-            (list 9 "rt_b_cons") (list 2 7 5 -48) (list 9 "rt_b_car") (list 9 "rt_type_err")))
+      (list (list 142 5 -8 4) (list 9 "rt_type_err") (list 0 12) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -48 0)
+            (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 2 7 5 -48) (list 9 "rt_b_car") (list 9 "rt_type_err")))
     ;; 409. every verified function returns with gs:[208] as it found it, so calls keep the catch chain and a handler
     ;;      is entered only from its own throw points: no ret with a record still installed
     (xav-amir-neg-segs "air-mir-neg-r34-h3-ret-record-installed" "xfn_r34_409" 0 t
@@ -953,7 +953,7 @@
       (xav-amir-catch-exit-seq)
       (list (list 4 1 1094795585) (list 3 5 -48 1) (list 0 20))
       (xav-amir-catch-ret-tail-seq 2)
-      (list (list 0 12) (list 4 6 7) (list 2 0 5 -48) (list 3 5 -40 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
+      (list (list 0 12) (list 4 7 7) (list 4 6 7) (list 2 0 5 -48) (list 3 5 -40 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 425. ... nor with running-count [rbp-8] lowered after pop
     (xav-amir-neg-segs "air-mir-neg-r35-h1-pop-rc-nslots" "xfn_r35_425" 6 t
       (list (list 0 "xfn_r35_425") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 48) (list 142 5 -16 7)
@@ -964,7 +964,7 @@
       (xav-amir-catch-exit-seq)
       (list (list 142 5 -8 4) (list 4 1 1094795585) (list 3 5 -48 1) (list 0 20))
       (xav-amir-catch-ret-tail-seq 2)
-      (list (list 0 12) (list 4 6 7) (list 2 0 5 -48) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
+      (list (list 0 12) (list 4 7 7) (list 4 6 7) (list 2 0 5 -48) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 426. ... nor after installing an inner record (h.catch.enter clears flag 2048 so stale r9 cannot target outer H1)
     (xav-amir-neg-segs "air-mir-neg-r35-h1-nested-wrong-handler" "xfn_r35_426" 0 t
       (list (list 0 "xfn_r35_426") (list 18 5) (list 1 5 4) (list 20 0))
@@ -1081,7 +1081,7 @@
       (xav-amir-catch-enter-seq 12 9 11)
       (list (list 4 7 1094795585) (list 15 11 "rt_unwind_return") (list 59 11))
       (xav-amir-catch-exit-seq)
-      (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
+      (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 444. ... and 2-function indirect jmp-r laundering rbp
     (cons "air-mir-neg-r35-h3-jmpr-unwind-rbp"
       (list 'xa-air-mir-dump "neg" nil nil
@@ -1106,7 +1106,7 @@
                         (xav-amir-catch-enter-seq 12 9 11)
                         (list (list 9 "xfn_r35_445b"))
                         (xav-amir-catch-exit-seq)
-                        (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons")
+                        (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons")
                               (list 9 "rt_type_err")))
                   nil))
               (list "xfn_r35_445b" 0 80 t
@@ -1121,7 +1121,7 @@
                         (xav-amir-catch-enter-seq 12 9 11)
                         (list (list 9 "xfn_r35_446b"))
                         (xav-amir-catch-exit-seq)
-                        (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons")
+                        (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -40 0) (list 9 "rt_b_cons")
                               (list 9 "rt_type_err")))
                   nil))
               (list "xfn_r35_446b" 0 80 t
@@ -1187,7 +1187,7 @@
             (list 142 5 -24 7) (list 142 5 -32 7) (list 142 5 -40 7) (list 142 5 -8 4))
       (xav-amir-catch-enter-seq 12 9 11)
       (list (list 12 4 32) (list 142 5 -48 7) (list 142 5 -56 7) (list 142 5 -8 6) (list 4 7 7)
-            (list 9 "rt_unwind_return") (list 0 12) (list 4 6 7) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
+            (list 9 "rt_unwind_return") (list 0 12) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 457. ... and add rsp raising rsp above -8*(nhi+2) before a running-count GC call
     (xav-amir-neg "air-mir-neg-r35-h5-rc-add-rsp-hi-above-rsp" "xfn_r35_457" 6 t
       (list 0 "xfn_r35_457")
@@ -1223,7 +1223,7 @@
       (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11)
       (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 4 7 7)
       (list 9 "rt_b_cons") (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 4 0 1094795585) (list 59 11) (list 9 "rt_type_err"))
+      (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 4 0 1094795585) (list 59 11) (list 9 "rt_type_err"))
     ;; 462. ... minimal shape: call r11 inside the handler
     (xav-amir-neg "air-mir-neg-r28-h1-handler-r11-callr" "xfn_r28_462" 0 t
       (list 0 "xfn_r28_462") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
@@ -1255,7 +1255,7 @@
       (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11)
       (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208)
       (list 95 15 1 24) (list 80 11 15) (list 4 0 1094795585) (list 59 11) (list 70 11 208) (list 2 11 11 0)
-      (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons")
+      (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons")
       (list 9 "rt_type_err"))
     ;; 466. ... minimal movsd [ctop+24] round trip
     (xav-amir-neg "air-mir-neg-r28-h2-movsd-ctop24-callr" "xfn_r28_466" 0 t
@@ -1452,7 +1452,7 @@
       (list (list 70 1 208) (list 10 1 0) (list 5 "e" 20) (list 14 2 1 32) (list 2 11 2 -8) (list 4 0 1094795585)
        (list 59 11) (list 0 20))
       (xav-amir-catch-exit-seq)
-      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
+      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 497. opus-2 R30 HIGH-2 (C1): a jump-table word (mov-rrip) delivered by rt_unwind_return would reach the
     ;;      handler as an unmarked rax: a delivered register may hold no local code label
     (xav-amir-neg-jtbl "air-mir-neg-r30-h2-jtbl-rrip-deliver" "xfn_r30_497" 0 t
@@ -1502,7 +1502,7 @@
       (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 10 7 0)
       (list 5 "e" 30) (list 16 7 "xjtbl_r30_6") (list 7 "rt_unwind_return") (list 0 30) (list 4 1 0)
       (list 15 10 "xjtbl_r30_6") (list 44 11 10 1) (list 60 11) (list 0 "xjta_r30_6") (list 4 6 7)
-      (list 9 "rt_type_err") (list 0 12) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err"))
+      (list 9 "rt_type_err") (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err"))
     ;; 502. opus-2 R30 HIGH-3 (B1): gs:[360] holds rt_try_catch / rt_sb_catch inside xa-try or a sandbox; a TC word
     ;;      outside the code-free allowlist loads as a local code label
     (xav-amir-neg "air-mir-neg-r30-h3-gs360-callr" "xfn_r30_502" 0 t
