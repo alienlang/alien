@@ -1,0 +1,2 @@
+;; tests/fixtures/os_whole/empty.aosw1 -- ERR_WOS_ARG: a manifest without apps.
+(aosw1 (version 1) (mode consistency) (tier-code 5) (live (boot 7) (os-svn 1) (arch-bit 4)))
