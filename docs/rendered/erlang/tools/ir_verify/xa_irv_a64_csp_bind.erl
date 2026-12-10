@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 192 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_origin/3, xav_a64_sa_alloc_clo_arity/4, xav_a64_sa_ind_call_arity/3, xav_a64_sa_cstin_for/3, xav_a64_sa_ataken_put/3, xav_a64_sa_find_k48/4, xav_a64_sa_t5_pred_kind/1, xav_a64_t5_pred_arg_reg/4, xav_a64_load_reads_hi_p/2, xav_a64_word_merge/5, xav_a64_elig_merge/2, xav_a64_word_mark_loop/10, xav_a64_fp_store_op_p/1, xav_a64_step_words/5, xav_a64_sa_acc_ret/11, xav_a64_sa_resolve_tgt/7, xav_a64_merge_disc_consts/7, xav_a64_inval_disc_consts/5, xav_a64_st_drop_sa_mask/3, xav_a64_sa_disc_fwd/6, xav_a64_sa_disc_clear/5, xav_a64_st_drop_slot_from_ld/5, xav_a64_consts_slot_inval/3, xav_a64_step_consts_extra/7, xav_a64_sa_ins_blk/2, xav_a64_tcm_nt5_p/2, xav_a64_tcm_set_nt5/3, xav_a64_tcm_join/2, xav_a64_sa_movk_spoff/3, xav_a64_sa_csel_tcm/11, xav_a64_sa_alu1_tcm/7, xav_a64_sa_alu1_spoff/6, xav_a64_step_us/3, xav_a64_sa_ldp_spoff/4, xav_a64_sa_ld_spoff/8, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_call_effect/11, xav_a64_spoff_del/2, xav_a64_spoff_inval_slot/4, xav_a64_spoff_del_mask/2, xav_a64_spoff_join/2, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_eq_small_clear/5, xav_a64_sa_in_nt5_p/8, xav_a64_sa_merge_x1d/5, xav_a64_st_drop_hi/2, xav_a64_tag_test_info/3, xav_a64_step_sa_ldp/7]).
 
@@ -2969,22 +2969,11 @@ xav_a64_csp_pairs_wrong_sel_p(Sl, Tok, Pairs, Gcs) ->
         end
     end.
 
-%% Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
-%% heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
-%% definite wrong operand.
+%% Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+%% merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
 % local
-% -spec xav_a64_csp_bad_sel_clob(list(), list(), list(), list(), integer(), list(), map()) -> list().
-xav_a64_csp_bad_sel_clob(O1, R0, V, Cfg, P, Ch, Gcs) ->
-    Ps = al_at(al_at(Cfg, 0), P),
-    Pe = al_at(al_at(Cfg, 1), P),
-    K = case ((Pe > Ps) andalso al_truthy(xav_a64_csp_br_p(al_at(V, al_wrap((Pe - 1)))))) of
-        true -> al_wrap((Pe - 2));
-        false -> al_wrap((Pe - 1))
-    end,
-    Ins = case (K >= Ps) of
-        true -> al_at(V, K);
-        false -> nil
-    end,
+% -spec xav_a64_csp_bad_sel_clob_ins(list(), list(), any(), list(), map()) -> list().
+xav_a64_csp_bad_sel_clob_ins(O1, R0, Ins, Ch, Gcs) ->
     case ((is_list(Ins) andalso Ins =/= []) andalso
         (al_car(Ins) =:= csel) andalso
         al_truthy(fixnump(xav_i1(Ins))) andalso
@@ -2999,6 +2988,22 @@ xav_a64_csp_bad_sel_clob(O1, R0, V, Cfg, P, Ch, Gcs) ->
                 true -> al_put(R0, Sl, clob);
                 false -> R0
             end;
+        false -> R0
+    end.
+
+%% Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+%% a pure-variable heap-`val` merge edge in `ch`.
+% local
+% -spec xav_a64_csp_bad_sel_clob(list(), list(), list(), list(), integer(), list(), map()) -> list().
+xav_a64_csp_bad_sel_clob(O1, R0, V, Cfg, P, Ch, Gcs) ->
+    Ps = al_at(al_at(Cfg, 0), P),
+    Pe = al_at(al_at(Cfg, 1), P),
+    K = case ((Pe > Ps) andalso al_truthy(xav_a64_csp_br_p(al_at(V, al_wrap((Pe - 1)))))) of
+        true -> al_wrap((Pe - 2));
+        false -> al_wrap((Pe - 1))
+    end,
+    case (K >= Ps) of
+        true -> xav_a64_csp_bad_sel_clob_ins(O1, R0, al_at(V, K), Ch, Gcs);
         false -> R0
     end.
 
