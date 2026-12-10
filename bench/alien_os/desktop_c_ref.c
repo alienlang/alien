@@ -284,13 +284,10 @@ static void blit_opaque_2d(uint8_t *dst, int dw, int dx, int dy, const uint8_t *
 
 static volatile uint64_t g_sink = 0;
 
-static inline int in_range(int64_t x, int64_t lo, int64_t hi) {
-  return x >= lo && x <= hi;
-}
-
-/* Exact 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core).
- * Non-static + noinline/noipa prevents GCC IPA-CP from cloning root6_commit_ok.constprop.0
- * and folding 23 of the 29 arguments into constants across the benchmark call site. */
+/* Algorithm-matched 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core),
+ * using the identical branchless 64-bit bitwise range/equality fold (uint64_t arithmetic avoids signed
+ * overflow UB in C11). Non-static + noinline/noipa prevents GCC IPA-CP from cloning
+ * root6_commit_ok.constprop.0 and folding 23 of the 29 arguments into constants across the benchmark call site. */
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, noipa))
 #else
@@ -304,37 +301,44 @@ int root6_commit_ok(int64_t cap_active, int64_t tgt_dead, int64_t anc_alive,
                     int64_t frame_seq, int64_t last_seq, int64_t frame_bytes, int64_t max_frame_bytes,
                     int64_t cap_sinks, int64_t dom_hwm, int64_t dom_fhwm, int64_t dom_sinks_ceil,
                     int64_t quarantined, int64_t now_ms, int64_t lease_exp) {
-  const int64_t MAX_ID = 4503599627370495LL;
-  if (!in_range(cap_kind, 0, 5) || !in_range(rights, 0, 15)) return 0;
-  if (!in_range(kind, 0, 5) || !in_range(layer, 0, 4) || !in_range(holder, 0, 4)) return 0;
-  if (quarantined != 0 && quarantined != 1) return 0;
-  if (!in_range(frame_seq, 1, MAX_ID) || !in_range(last_seq, 0, MAX_ID)) return 0;
-  if (!in_range(max_frame_bytes, 1, 33177600) || !in_range(frame_bytes, 0, MAX_ID)) return 0;
-  if (!in_range(cap_sinks, 0, 63) || !in_range(dom_sinks_ceil, 0, 63)) return 0;
-  if (!in_range(dom_hwm, 0, 4) || !in_range(dom_fhwm, 0, 4)) return 0;
-  /* os-ui-lifecycle-ok */
-  if (cap_active != 1 || tgt_dead != 0 || anc_alive != 1) return 0;
-  if (!in_range(cap_boot, 1, MAX_ID) || cap_boot != live_boot) return 0;
-  if (!in_range(cap_owner, 1, MAX_ID) || cap_owner != caller_dom) return 0;
-  if (!in_range(cap_gen, 1, MAX_ID) || cap_gen != caller_gen) return 0;
-  if (!in_range(cap_tgt_ep, 1, MAX_ID) || cap_tgt_ep != live_tgt_ep) return 0;
-  if (!in_range(cap_slot_ep, 1, MAX_ID) || cap_slot_ep != live_slot_ep) return 0;
-  /* os-ui-lease-ok */
-  if (!in_range(now_ms, 0, MAX_ID) || !in_range(lease_exp, 0, MAX_ID)) return 0;
-  if (!(lease_exp == 0 || (now_ms >= 1 && now_ms <= lease_exp))) return 0;
-  if (cap_kind != 1 || (rights & 1) != 1) return 0;
-  /* os-ui-layer-allowed-core */
-  int layer_ok =
-    (kind == 0 && layer == 1 && holder == 3) ||
-    (kind == 1 && layer == 1 && (holder == 3 || holder == 4)) ||
-    (kind == 3 && layer == 1 && holder == 2) ||
-    (kind == 4 && layer == 3 && holder == 0) ||
-    (kind == 5 && (layer == 0 || layer == 2) && holder == 0);
-  if (!layer_ok || !(quarantined == 0 || holder == 0)) return 0;
   if (quarantined != 0) return 0;
-  if (frame_seq <= last_seq) return 0;
-  if (frame_bytes < 1 || frame_bytes > max_frame_bytes) return 0;
-  return (cap_sinks & 2) == 2 && (dom_sinks_ceil & 2) == 2;
+  if (((uint64_t)cap_sinks & ~(uint64_t)61ULL) != 2ULL) return 0;
+  uint64_t mask_ok =
+    ((((uint64_t)dom_sinks_ceil & ~(uint64_t)61ULL) ^ 2ULL) |
+     (((uint64_t)rights & ~(uint64_t)14ULL) ^ 1ULL) |
+     (((uint64_t)cap_active ^ 1ULL) | (uint64_t)tgt_dead |
+      ((uint64_t)anc_alive ^ 1ULL) | ((uint64_t)cap_kind ^ 1ULL)) |
+     ((uint64_t)cap_boot ^ (uint64_t)live_boot) |
+     ((uint64_t)cap_owner ^ (uint64_t)caller_dom) |
+     ((uint64_t)cap_gen ^ (uint64_t)caller_gen) |
+     ((uint64_t)cap_tgt_ep ^ (uint64_t)live_tgt_ep) |
+     ((uint64_t)cap_slot_ep ^ (uint64_t)live_slot_ep) |
+     (((uint64_t)dom_hwm | (uint64_t)dom_fhwm) & ~(uint64_t)7ULL) |
+     (((uint64_t)frame_bytes | (uint64_t)max_frame_bytes) & ~(uint64_t)67108863ULL) |
+     (((uint64_t)cap_boot | (uint64_t)cap_owner | (uint64_t)cap_gen |
+       (uint64_t)cap_tgt_ep | (uint64_t)cap_slot_ep | (uint64_t)frame_seq |
+       (uint64_t)last_seq | (uint64_t)now_ms | (uint64_t)lease_exp) & ~(uint64_t)4503599627370495ULL));
+  if (mask_ok != 0ULL) return 0;
+  uint64_t diff_or =
+    ((uint64_t)cap_boot - 1ULL) | ((uint64_t)cap_owner - 1ULL) |
+    ((uint64_t)cap_gen - 1ULL) | ((uint64_t)cap_tgt_ep - 1ULL) |
+    ((uint64_t)cap_slot_ep - 1ULL) |
+    (4ULL - (uint64_t)dom_hwm) | (4ULL - (uint64_t)dom_fhwm) |
+    ((uint64_t)frame_seq - (uint64_t)last_seq - 1ULL) |
+    ((uint64_t)frame_bytes - 1ULL) |
+    ((uint64_t)max_frame_bytes - (uint64_t)frame_bytes) |
+    (33177600ULL - (uint64_t)max_frame_bytes);
+  if ((int64_t)diff_or < 0) return 0;
+  if (lease_exp != 0 &&
+      (int64_t)(((uint64_t)now_ms - 1ULL) | ((uint64_t)lease_exp - (uint64_t)now_ms)) < 0) {
+    return 0;
+  }
+  if (layer == 1) {
+    return (holder == 3 && ((uint64_t)kind & ~(uint64_t)1ULL) == 0ULL) ||
+           (kind == 1 && holder == 4) ||
+           (kind == 3 && holder == 2);
+  }
+  return holder == 0 && ((kind == 4 && layer == 3) || (kind == 5 && (layer == 0 || layer == 2)));
 }
 
 int main(void) {
