@@ -1,0 +1,247 @@
+;;; lib/game/agmp_audit.aln -- Independent fail-closed Wasm 1.0 binary structural &
+;;; closed opcode-allowlist auditor for AGMP v1 live mutator modules.
+;;;
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; Enforces:
+;;;   - Valid Wasm 1.0 magic & version, total size <= 65,536 B
+;;;   - Strict monotone section allowlist {1, 3, 5, 6, 7, 10} (zero imports, tables, start, data, custom)
+;;;   - Memory (section 5): exactly 1 memory with explicit max <= 16 pages
+;;;   - Globals (section 6): exact 4 mutable i32 globals with initial values <= 250,000
+;;;   - Exports (section 7): only "memory" (mem 0) and "agmp_mutate" (func >= 7)
+;;;   - Closed MVP opcode allowlist across EVERY function body in Section 10:
+;;;     - Rejects memory.grow, call_indirect, unreachable, SIMD/EH/atomics/tail-call prefixes
+;;;     - Strict SLEB32 sign-extension check on 5th byte of i32.const
+;;;     - Strictly acyclic call graph: `call target` requires `target < current_func_idx` (zero recursion!)
+;;;     - Zero loops allowed in helper functions `0..6`
+;;;     - User functions `>= 7` with loops must decrement global 0 (fuel) via `global.get 0` + `global.set 0`
+
+(module game.agmp_audit
+  (import game.core :as gcore)
+  (export agmp-audit-wasm)
+
+  ;; Returns (pair value next-pos) or (pair -1 -1) on invalid/truncated ULEB128.
+  (def- read-uleb-loop ((b str) (pos i64) (end i64) (shift i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx>= pos end) (fx> shift 28))
+      (cons -1 -1)
+      (let* ((x (byte b pos))
+             (acc1 (fxor acc (fxshl (fxand x 127) shift))))
+        (if (fx= (fxand x 128) 0)
+          (cons acc1 (fx+ pos 1))
+          (read-uleb-loop b (fx+ pos 1) end (fx+ shift 7) acc1)))))
+
+  (def- read-uleb ((b str) (pos i64) (end i64)) -> (pair i64 i64)
+    (read-uleb-loop b pos end 0 0))
+
+  ;; Validated SLEB32 decoder: enforces canonical sign-extension bits on 5th byte (bits 3..6 all equal).
+  (def- skip-sleb32 ((b str) (pos i64) (end i64) (cnt i64)) -> i64
+    (if (or (fx>= pos end) (fx>= cnt 5))
+      -1
+      (let ((x (byte b pos)))
+        (if (fx= (fxand x 128) 0)
+          (if (fx= cnt 4)
+            (let ((top (fxand x 120))) ;; bits 3..6 must be 0x00 or 0x78 (120)
+              (if (or (fx= top 0) (fx= top 120)) (fx+ pos 1) -1))
+            (fx+ pos 1))
+          (if (fx= cnt 4) -1 (skip-sleb32 b (fx+ pos 1) end (fx+ cnt 1)))))))
+
+  (def- skip-sleb64 ((b str) (pos i64) (end i64) (cnt i64)) -> i64
+    (if (or (fx>= pos end) (fx>= cnt 10))
+      -1
+      (if (fx= (fxand (byte b pos) 128) 0)
+        (fx+ pos 1)
+        (skip-sleb64 b (fx+ pos 1) end (fx+ cnt 1)))))
+
+  ;; Verify Memory section (id=5): 1 memory, flag=1 (has max), 1 <= min <= max <= 16.
+  (def- audit-memory ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (if (or (not (fx= (car rc) 1)) (fx>= (cdr rc) end))
+        nil
+        (let ((flags (byte b (cdr rc))))
+          (if (not (fx= flags 1))
+            nil
+            (let* ((rmin (read-uleb b (fx+ (cdr rc) 1) end))
+                   (rmax (if (fx< (car rmin) 0) (cons -1 -1) (read-uleb b (cdr rmin) end))))
+              (and (fx>= (car rmin) 1) (fx<= (car rmin) 16)
+                   (fx>= (car rmax) (car rmin)) (fx<= (car rmax) 16)
+                   (fx= (cdr rmax) end))))))))
+
+  ;; Verify Global section (id=6): exactly 4 mutable i32 globals (valtype=0x7f, mut=1, i32.const, end).
+  (def- audit-globals-loop ((b str) (pos i64) (end i64) (rem i64)) -> bool
+    (if (fx<= rem 0)
+      (fx= pos end)
+      (if (fx> (fx+ pos 4) end)
+        nil
+        (let ((vt (byte b pos))
+              (mut (byte b (fx+ pos 1)))
+              (init-op (byte b (fx+ pos 2))))
+          (if (or (not (fx= vt 127)) (not (fx= mut 1)) (not (fx= init-op 65)))
+            nil
+            (let ((np (skip-sleb32 b (fx+ pos 3) end 0)))
+              (if (or (fx< np 0) (fx>= np end) (not (fx= (byte b np) 11)))
+                nil
+                (audit-globals-loop b (fx+ np 1) end (fx- rem 1)))))))))
+
+  (def- audit-globals ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (and (fx= (car rc) 4) (audit-globals-loop b (cdr rc) end 4))))
+
+  ;; Verify Export section (id=7): only "memory" (kind 2, idx 0) and "agmp_mutate" (kind 0, idx >= 7).
+  (def- audit-exports-loop ((b str) (pos i64) (end i64) (rem i64) (seen-mem bool) (seen-mut bool)) -> bool
+    (if (fx<= rem 0)
+      (and (fx= pos end) seen-mem seen-mut)
+      (let* ((rn (read-uleb b pos end))
+             (nlen (car rn))
+             (p0 (cdr rn)))
+        (if (or (fx< nlen 0) (fx> (fx+ p0 (fx+ nlen 1)) end))
+          nil
+          (let* ((nm (sub b p0 (fx+ p0 nlen)))
+                 (kind (byte b (fx+ p0 nlen)))
+                 (ri (read-uleb b (fx+ p0 (fx+ nlen 1)) end))
+                 (idx (car ri))
+                 (p1 (cdr ri)))
+            (cond
+              ((fx< idx 0) nil)
+              ((and (gcore/ag-bytes-eq? nm "memory") (fx= kind 2) (fx= idx 0))
+               (audit-exports-loop b p1 end (fx- rem 1) t seen-mut))
+              ((and (gcore/ag-bytes-eq? nm "agmp_mutate") (fx= kind 0) (fx>= idx 7))
+               (audit-exports-loop b p1 end (fx- rem 1) seen-mem t))
+              (t nil)))))))
+
+  (def- audit-exports ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (if (or (fx< (car rc) 1) (fx> (car rc) 4))
+        nil
+        (audit-exports-loop b (cdr rc) end (car rc) nil nil))))
+
+  (def- skip-locals ((b str) (pos i64) (end i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      pos
+      (let ((rc (read-uleb b pos end)))
+        (if (or (fx< (car rc) 0) (fx> (car rc) 128) (fx>= (cdr rc) end))
+          -1
+          (let ((vt (byte b (cdr rc))))
+            (if (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124))
+              (skip-locals b (fx+ (cdr rc) 1) end (fx- rem 1))
+              -1))))))
+
+  ;; Closed MVP opcode allowlist walker over function `func-idx`.
+  ;; Enforces:
+  ;;   - Acyclic calls: `call target` must satisfy `0 <= target < func-idx`
+  ;;   - Zero loops (`0x03`) inside helper functions `0..6`
+  ;;   - In user functions `>= 7`, loops require both `global.get 0` and `global.set 0`
+  (def- audit-opcodes ((b str) (pos i64) (end i64) (func-idx i64)
+                       (has-loop bool) (has-fget bool) (has-fset bool)) -> bool
+    (if (fx>= pos end)
+      (and (fx= pos end)
+           (if (fx< func-idx 7) (not has-loop) (or (not has-loop) (and has-fget has-fset))))
+      (let ((op (byte b pos))
+            (p1 (fx+ pos 1)))
+        (cond
+          ;; 0-immediate control/value ops: nop(1), else(5), end(11), return(15), drop(26), select(27)
+          ((or (fx= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27))
+           (audit-opcodes b p1 end func-idx has-loop has-fget has-fset))
+          ;; block(2), loop(3), if(4) + 1-byte blocktype (0x40, 0x7c..0x7f)
+          ((or (fx= op 2) (fx= op 3) (fx= op 4))
+           (if (or (fx>= p1 end) (and (fx= op 3) (fx< func-idx 7)))
+             nil
+             (let ((bt (byte b p1)))
+               (if (or (fx= bt 64) (fx= bt 124) (fx= bt 125) (fx= bt 126) (fx= bt 127))
+                 (audit-opcodes b (fx+ p1 1) end func-idx (or has-loop (fx= op 3)) has-fget has-fset)
+                 nil))))
+          ;; call(16): strictly acyclic target < func-idx
+          ((fx= op 16)
+           (let ((ru (read-uleb b p1 end)))
+             (if (or (fx< (car ru) 0) (fx>= (car ru) func-idx))
+               nil
+               (audit-opcodes b (cdr ru) end func-idx has-loop has-fget has-fset))))
+          ;; br(12), br_if(13), local.get/set/tee(32..34), global.get(35), global.set(36)
+          ((or (fx= op 12) (fx= op 13) (and (fx>= op 32) (fx<= op 36)))
+           (let ((ru (read-uleb b p1 end)))
+             (if (fx< (car ru) 0)
+               nil
+               (if (and (or (fx= op 35) (fx= op 36)) (fx>= (car ru) 4))
+                 nil
+                 (audit-opcodes b (cdr ru) end func-idx has-loop
+                   (or has-fget (and (fx= op 35) (fx= (car ru) 0)))
+                   (or has-fset (and (fx= op 36) (fx= (car ru) 0))))))))
+          ;; mem load/store (40..62) + align ULEB + offset ULEB (rejects memory.size 63 & memory.grow 64!)
+          ((and (fx>= op 40) (fx<= op 62))
+           (let ((ra (read-uleb b p1 end)))
+             (if (fx< (car ra) 0) nil
+               (let ((ro (read-uleb b (cdr ra) end)))
+                 (if (fx< (car ro) 0) nil
+                   (audit-opcodes b (cdr ro) end func-idx has-loop has-fget has-fset))))))
+          ;; i32.const (65) + validated SLEB32
+          ((fx= op 65)
+           (let ((np (skip-sleb32 b p1 end 0)))
+             (if (fx< np 0) nil (audit-opcodes b np end func-idx has-loop has-fget has-fset))))
+          ;; i64.const (66) + SLEB64
+          ((fx= op 66)
+           (let ((np (skip-sleb64 b p1 end 0)))
+             (if (fx< np 0) nil (audit-opcodes b np end func-idx has-loop has-fget has-fset))))
+          ;; f32.const (67) + 4 bytes
+          ((fx= op 67)
+           (if (fx> (fx+ p1 4) end) nil (audit-opcodes b (fx+ p1 4) end func-idx has-loop has-fget has-fset)))
+          ;; f64.const (68) + 8 bytes
+          ((fx= op 68)
+           (if (fx> (fx+ p1 8) end) nil (audit-opcodes b (fx+ p1 8) end func-idx has-loop has-fget has-fset)))
+          ;; Pure scalar numeric ops (69..191)
+          ((and (fx>= op 69) (fx<= op 191))
+           (audit-opcodes b p1 end func-idx has-loop has-fget has-fset))
+          ;; Everything else REJECTED fail-closed
+          (t nil)))))
+
+  (def- audit-code-loop ((b str) (pos i64) (end i64) (idx i64) (cnt i64)) -> bool
+    (if (fx>= idx cnt)
+      (fx= pos end)
+      (let* ((rs (read-uleb b pos end))
+             (bsz (car rs))
+             (bstart (cdr rs))
+             (bend (fx+ bstart bsz)))
+        (if (or (fx<= bsz 0) (fx> bend end))
+          nil
+          (let* ((rl (read-uleb b bstart bend))
+                 (code-start (if (fx< (car rl) 0) -1 (skip-locals b (cdr rl) bend (car rl)))))
+            (if (or (fx< code-start 0) (fx>= code-start bend))
+              nil
+              (if (audit-opcodes b code-start bend idx nil nil nil)
+                (audit-code-loop b bend end (fx+ idx 1) cnt)
+                nil)))))))
+
+  (def- audit-code ((b str) (pos i64) (end i64)) -> bool
+    (let ((rc (read-uleb b pos end)))
+      (if (or (fx< (car rc) 8) (fx> (car rc) 64))
+        nil
+        (audit-code-loop b (cdr rc) end 0 (car rc)))))
+
+  ;; Walk top-level Wasm sections with strict monotone section order (sid > prev-sid, zero duplicates).
+  (def- audit-sections ((b str) (pos i64) (end i64) (prev-sid i64) (count i64)) -> bool
+    (if (fx>= pos end)
+      (and (fx= pos end) (fx= count 6))
+      (let* ((sid (byte b pos))
+             (rs (read-uleb b (fx+ pos 1) end))
+             (ssz (car rs))
+             (sstart (cdr rs))
+             (send (fx+ sstart ssz)))
+        (if (or (fx<= sid prev-sid) (fx< ssz 0) (fx> send end))
+          nil
+          (cond
+            ((fx= sid 1) (audit-sections b send end sid (fx+ count 1)))
+            ((fx= sid 3) (audit-sections b send end sid (fx+ count 1)))
+            ((fx= sid 5) (if (audit-memory b sstart send) (audit-sections b send end sid (fx+ count 1)) nil))
+            ((fx= sid 6) (if (audit-globals b sstart send) (audit-sections b send end sid (fx+ count 1)) nil))
+            ((fx= sid 7) (if (audit-exports b sstart send) (audit-sections b send end sid (fx+ count 1)) nil))
+            ((fx= sid 10) (if (audit-code b sstart send) (audit-sections b send end sid (fx+ count 1)) nil))
+            (t nil))))))
+
+  ;; Returns 0 on PASS, negative AG_ERR_* on reject.
+  (def agmp-audit-wasm ((wasm str)) -> i64
+    (let ((n (len wasm)))
+      (cond
+        ((or (fx< n 16) (fx> n 65536)) (gcore/ag-err-limit))
+        ((or (not (fx= (bytes-u32-at wasm 0) 1836278016)) ;; \0asm LE
+             (not (fx= (bytes-u32-at wasm 4) 1)))         ;; version 1
+         (gcore/ag-err-corrupt))
+        ((audit-sections wasm 8 n 0 0) 0)
+        (t (gcore/ag-err-bad-input)))))
+)

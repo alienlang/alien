@@ -36,9 +36,15 @@
                                     "--wasm-min-pages" "16" "--wasm-max-pages" "512"
                                     "--lib-dir" "lib"
                                     "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
-                                    "--out-obj" wasm-out) "")))
-          (if (not (fx= (at r 0) 0))
-            (progn (print (cat "[FAIL] saucer_breaker.wasm build failed:\n" (at r 1) (at r 2))) 1)
+                                    "--out-obj" wasm-out) ""))
+              (rlivec (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
+                                         "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                         "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                                         "--lib-dir" "lib"
+                                         "--file" "examples/games/livec/agmp_livec_wasm.aln"
+                                         "--out-obj" (cat wasm-dir "/alien_games_livec.wasm")) "")))
+          (if (or (not (fx= (at r 0) 0)) (not (fx= (at rlivec 0) 0)))
+            (progn (print (cat "[FAIL] wasm build failed:\n" (at r 1) (at r 2) (at rlivec 1) (at rlivec 2))) 1)
             (let* ((ok1 (copy-file-checked "ext/game/web/games_hub.html" (cat out-dir "/index.html")))
                    (ok2 (copy-file-checked "ext/game/web/saucer_breaker.html" (cat out-dir "/saucer_breaker/index.html")))
                    (ok3 (copy-file-checked "ext/game/web/alien_game_host.mjs" (cat out-dir "/assets/alien_game_host.mjs")))
@@ -47,12 +53,16 @@
                    (ok6 (copy-file-checked "docs/assets/alien-games-icon.svg" (cat out-dir "/assets/alien-games-icon.svg")))
                    (ok7 (copy-file-checked "docs/assets/alien-games-banner-dark.svg" (cat out-dir "/assets/alien-games-banner-dark.svg")))
                    (ok8 (copy-file-checked "docs/assets/alien-games-banner.svg" (cat out-dir "/assets/alien-games-banner.svg")))
-                   (ok9 (copy-file-checked wasm-out (cat out-dir "/saucer_breaker/saucer_breaker.wasm"))))
-              (if (not (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9))
+                   (ok9 (copy-file-checked wasm-out (cat out-dir "/saucer_breaker/saucer_breaker.wasm")))
+                   (ok10 (copy-file-checked (cat wasm-dir "/alien_games_livec.wasm") (cat out-dir "/assets/alien_games_livec.wasm")))
+                   (ok11 (copy-file-checked "ext/game/web/game_mutator_worker.mjs" (cat out-dir "/assets/game_mutator_worker.mjs"))))
+              (if (not (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11))
                 (progn (print "[FAIL] build-games-site: missing required asset file") 1)
-                (let ((wbytes (len (read-file wasm-out))))
+                (let ((wbytes (len (read-file wasm-out)))
+                      (lbytes (len (read-file (cat wasm-dir "/alien_games_livec.wasm")))))
                   (write-file (cat out-dir "/manifest.json")
-                    (cat "{\"abi_version\":1,\"games\":[{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
+                    (cat "{\"abi_version\":1,\"livec_bytes\":" (str lbytes)
+                         ",\"games\":[{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
                          (str wbytes) "}]}\n"))
-                  (print (cat "[PASS] build-games-site: built " out-dir " (saucer_breaker.wasm=" (str wbytes) " B)"))
+                  (print (cat "[PASS] build-games-site: built " out-dir " (saucer_breaker.wasm=" (str wbytes) " B, livec=" (str lbytes) " B)"))
                   0)))))))))
