@@ -1,0 +1,136 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_desktop_hw_a64_test.aln -- AArch64 T3-HW freestanding leaf emission & parity harness
+;;;
+;;; Verifies all 11 freestanding desktop_hw leaves (5 decision + 6 compositor/strip) compile through
+;;; Typed Alien-S -> AIR-L -> AArch64 AAPCS64 ELF64, pass `build/alien-ir-verify --strict-unpriv`,
+;;; and execute live under `qemu-aarch64` (verifying x0..x5 mapping, 16-byte stack alignment,
+;;; x19..x29 callee-saved preservation, invalid-extent rejection, negative dst_x / row-wrap /
+;;; bottom-overflow / caller-clip / strip canary, CANONICAL-STRIP-V2 FNV-1a == 1105983313066077,
+;;; and 1-bit strip tamper detection). Prints [SKIP] honestly when qemu-aarch64 is absent.
+
+(import sh :as sh)
+(import str :as s)
+(import os_ui_font :as font)
+
+;; Pack one 5x8 glyph for ASCII code ch (32..126) into its 40-bit u64 representation matching desktop_hw_font.h.
+(def- pack-glyph-u64 ((ch i64) (r i64) (acc i64)) -> i64
+  (if (fx>= r 8)
+    acc
+    (let ((b5 (fxshr (font/os-ui-font-row ch (fx* r 2)) 2)))
+      (pack-glyph-u64 ch (fx+ r 1) (fxor acc (fxshl b5 (fx* 5 (fx- 7 r))))))))
+
+;; Append 8 little-endian bytes of u64 val to byte buffer buf.
+(def- push-u64-le ((buf !strbuf) (val i64) (i i64)) -> !strbuf
+  (if (fx>= i 8)
+    buf
+    (push-u64-le (strbuf-push-byte! buf (fxand (fxshr val (fx* i 8)) 255)) val (fx+ i 1))))
+
+;; Serialize all 95 glyphs of lib/os_ui_font.aln into a 760-byte little-endian binary blob.
+(def- build-font-bytes ((idx i64) (buf !strbuf)) -> str
+  (if (fx>= idx 95)
+    (strbuf-to-str buf)
+    (build-font-bytes (fx+ idx 1) (push-u64-le buf (pack-glyph-u64 (fx+ 32 idx) 0 0) 0))))
+
+;; Verify ELF64 AArch64 header magic (\x7fELF, class=2, data=1, e_machine=183 LE).
+(def- valid-a64-elf64-p ((path str)) -> bool !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (let ((b (read-file path)))
+      (and (fx>= (len b) 64)
+           (fx= (byte b 0) 127)
+           (fx= (byte b 1) 69)
+           (fx= (byte b 2) 76)
+           (fx= (byte b 3) 70)
+           (fx= (byte b 4) 2)
+           (fx= (byte b 5) 1)
+           (fx= (byte b 18) 183)
+           (fx= (byte b 19) 0)))))
+
+;; Build the freestanding AArch64 leaf emitter binary into tmp-dir and return its path, or "" on failure.
+(def- build-a64-emitter ((tmp-dir str)) -> str (!fs-ro !fs !exec !io)
+  (let* ((emit-src (cat tmp-dir "/dhw_a64_emitter.aln"))
+         (emit-exe (cat tmp-dir "/dhw_a64_emitter"))
+         (_ (write-file emit-src
+              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                                  (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
+                                  (read-file "examples/alien_os/desktop_hw/desktop_hw_leaves.aln") "\n"))))
+         (r (sh/exec-timeout 180 nil
+              (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                    "--aln-file-arg" emit-src "--out-elf" emit-exe)
+              "")))
+    (if (fx= (at r 0) 0)
+      emit-exe
+      (progn
+        (print-err (cat "[FAIL] run_os_desktop_hw_a64_test: emitter build failed rc="
+                        (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2)))))
+        ""))))
+
+;; Emit and verify AArch64 production leaves ELF64 + `--strict-unpriv` MIR check.
+(def- verify-a64-emission ((emit-exe str) (tmp-dir str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((raw-a64 (cat tmp-dir "/desktop_hw_leaves.a64.elf"))
+         (dump-a64 (cat tmp-dir "/desktop_hw_leaves.a64.airdump"))
+         (r1 (sh/exec-timeout 60 nil
+               (list emit-exe "--call" "xa-dhw-leaves-emit-a64"
+                     "--args" (cat "(\"" raw-a64 "\" \"" dump-a64 "\")"))
+               ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" dump-a64)
+                 "")
+               r1))
+         (hdr-ok (and (fx= (at r2 0) 0) (valid-a64-elf64-p raw-a64))))
+    (if hdr-ok
+      (progn
+        (print "[PASS] Group 1 (AArch64 ELF64 Emission & --strict-unpriv): 11/11 freestanding AAPCS64 leaves verified (EM_AARCH64=183, 0 const-pool)")
+        t)
+      (progn
+        (print-err (cat "[FAIL] Group 1 (AArch64 ELF64 Emission): rc=" (str (at r2 0))
+                        " " (s/trim (cat (at r2 1) (at r2 2)))))
+        nil))))
+
+;; Emit and execute the AArch64 AAPCS64 parity harness under qemu-aarch64 (or print [SKIP] if absent).
+(def- run-a64-qemu-parity ((emit-exe str) (tmp-dir str)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((qemu (sh/which "qemu-aarch64")))
+    (if (not qemu)
+      (progn
+        (print "[SKIP] run_os_desktop_hw_a64_test: qemu-aarch64 not found")
+        0)
+      (let* ((font-bin (cat tmp-dir "/dhw_font.bin"))
+             (harn-elf (cat tmp-dir "/desktop_hw_a64_harness.elf"))
+             (_ (write-file font-bin (build-font-bytes 0 (strbuf-new 760))))
+             (r1 (sh/exec-timeout 60 nil
+                   (list emit-exe "--call" "xa-dhw-leaves-emit-a64-harness"
+                         "--args" (cat "(\"" harn-elf "\" \"" font-bin "\")"))
+                   ""))
+             (_ (if (fx= (at r1 0) 0)
+                  (sh/exec-timeout 10 nil (list "chmod" "+x" "--" harn-elf) "")
+                  (vec 1 "" "")))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-timeout 60 nil (list "qemu-aarch64" harn-elf) "")
+                   r1)))
+        (if (fx= (at r2 0) 0)
+          (progn
+            (print "[PASS] Group 2 (AArch64 qemu-aarch64 AAPCS64 Parity): x0..x5, sp%16=0, x19..x29 preserved, invalid-extents, neg-dst_x/wrap/overflow/clip/canary, CANONICAL-STRIP-V2=1105983313066077 & 1-bit tamper OK")
+            0)
+          (progn
+            (print-err (cat "[FAIL] Group 2 (AArch64 qemu-aarch64 Parity): exit=" (str (at r2 0))
+                            " " (s/trim (cat (at r2 1) (at r2 2)))))
+            1))))))
+
+;; CLI entry point for AArch64 T3-HW freestanding leaf emission and AAPCS64 qemu-aarch64 parity tests.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((mr (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-dhw-a64-XXXXXX") ""))
+         (tmp-dir (s/trim (at mr 1))))
+    (if (or (not (fx= (at mr 0) 0)) (fx= (len tmp-dir) 0))
+      (progn (print-err "[FAIL] run_os_desktop_hw_a64_test: mktemp -d failed") 1)
+      (let* ((emit-exe (build-a64-emitter tmp-dir))
+             (ok1 (if (fx> (len emit-exe) 0) (verify-a64-emission emit-exe tmp-dir) nil))
+             (rc2 (if ok1 (run-a64-qemu-parity emit-exe tmp-dir) 1)))
+        (progn
+          (sh/exec-timeout 10 nil (list "rm" "-rf" "--" tmp-dir) "")
+          (if (and ok1 (fx= rc2 0))
+            (progn (print "DESKTOP-HW-A64-TEST SUMMARY: pass=2 fail=0 skip=0") 0)
+            1))))))

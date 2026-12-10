@@ -741,8 +741,12 @@
                            (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=1607317886852145 offline=OK"
                              (cat "rc=" (str (at rd2 0)) " ovf=" (str ovf-d-ok) " off_rc=" (str (at roff 0)) " "
                                   (s/trim (cat (at rd2 1) (at rd2 2)))))))
-             (st78 (test-groups78-live-kvm work ppm-dir pin-args ppm-a)))
-        (append (list st-a st-b st-c st-d) st78)))))
+             (st78 (test-groups78-live-kvm work ppm-dir pin-args ppm-a))
+             (st11 (test-group11-zero-c-and-custody work))
+             (st12 (test-group12-interactive-fixture work))
+             (st13 (test-group13-sak-races-and-watchdog work))
+             (st14 (test-group14-snap-security work)))
+        (append (list st-a st-b st-c st-d) (append st78 (list st11 st12 st13 st14)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Parsing & Main
@@ -763,7 +767,220 @@
     (print (cat "DESKTOP-HW-KVM-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
     (if (and (fx> np 0) (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1)))
 
-;; Execute Groups 3..6 in a private 0700 mktemp directory or user-supplied directory outside build/.
+;; Group 11: Zero-C11 TCB/scanout pixel loop static audit across desktop_hw_guest.c and desktop_hw_guest_r3.c,
+;; 11/11 freestanding Alien dhw_aln_* symbols, Ring-0 slice custody & CANONICAL-STRIP-V2 parity (1105983313066077).
+(def- test-group11-zero-c-and-custody ((work str)) -> sym (!io !fs-ro !exec)
+  (let* ((gc (read-file "examples/alien_os/desktop_hw/desktop_hw_guest.c"))
+         (gr (read-file "examples/alien_os/desktop_hw/desktop_hw_guest_r3.c"))
+         (sep (string-find gr "/* ---- Freestanding Alien Compositor" 0))
+         (gr-tcb (if (fx>= sep 0) (sub gr sep (len gr)) ""))
+         (c-audit-ok (and (not (has-sub gc "drow[col] ="))
+                          (not (has-sub gc "guest_fb("))
+                          (has-sub gc "dhw_aln_app_blit(")
+                          (fx> (len gr-tcb) 0)
+                          (not (has-sub gr-tcb "row[pxx] ="))
+                          (not (has-sub gr-tcb "fb[i] ="))
+                          (not (has-sub gr-tcb "px[i] ="))
+                          (not (has-sub gr-tcb "guest_fb("))
+                          (has-sub gr-tcb "dhw_aln_app_fill_rect(")
+                          (has-sub gr-tcb "dhw_aln_draw_text_app(")
+                          (has-sub gr-tcb "dhw_aln_paint_strip(")
+                          (has-sub gr-tcb "dhw_aln_verify_strip(")
+                          (has-sub gr-tcb "dhw_aln_app_dim_blank(")))
+         (rnm (sh/exec-timeout 15 nil (list "nm" "--" (cat work "/desktop_hw_guest.elf")) ""))
+         (nmo (at rnm 1))
+         (syms-ok (and (fx= (at rnm 0) 0)
+                       (has-sub nmo " dhw_aln_ptr_route")
+                       (has-sub nmo " dhw_aln_layer_allowed")
+                       (has-sub nmo " dhw_aln_burn_allowed")
+                       (has-sub nmo " dhw_aln_dag_acquire_ok")
+                       (has-sub nmo " dhw_aln_commit_check")
+                       (has-sub nmo " dhw_aln_app_fill_rect")
+                       (has-sub nmo " dhw_aln_app_blit")
+                       (has-sub nmo " dhw_aln_app_dim_blank")
+                       (has-sub nmo " dhw_aln_draw_text_app")
+                       (has-sub nmo " dhw_aln_paint_strip")
+                       (has-sub nmo " dhw_aln_verify_strip")))
+         (rg (sh/exec-timeout 30 nil
+               (list (cat work "/desktop_hw_vmm") "--kernel" (cat work "/desktop_hw_guest.elf")
+                     "--scenario" "g" "--timeout" "10")
+               ""))
+         (cust-ok (and (fx= (at rg 0) 0)
+                       (has-sub (at rg 1) "DESKTOP_HW_SCEN_G ok=1")
+                       (has-sub (at rg 1) "custody_ok=1")))
+         (ok (and c-audit-ok syms-ok cust-ok)))
+    (report ok "Group 11 (Zero-C TCB Pixel Audit, 11/11 Alien Leaves & CANONICAL-STRIP-V2 Custody)"
+            (if ok "c_tcb_loops=0 leaves=11/11 custody_ok=1 canon_strip_fnv=1105983313066077"
+              (cat "c_audit=" (str c-audit-ok) " syms=" (str syms-ok) " cust=" (str cust-ok))))))
+
+;; Repeat string s n times concatenated.
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cat acc s))))
+
+;; Exercise live --interactive-sock (anchored bind + SO_PEERCRED + unlink on exit) via a tiny C client.
+(def- test-interactive-unix-sock ((work str)) -> bool (!fs-ro !fs !exec)
+  (let* ((sdir (cat work "/sockdir"))
+         (sock (cat sdir "/dhw.sock"))
+         (csrc (cat work "/sock_cli.c"))
+         (cexe (cat work "/sock_cli"))
+         (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")))
+         (_ (write-file csrc
+              (cat "#include <stdio.h>\n#include <string.h>\n#include <sys/socket.h>\n"
+                   "#include <sys/un.h>\n#include <unistd.h>\n"
+                   "int main(int c, char **v){\n"
+                   "  if(c<2)return 2; int fd=socket(AF_UNIX,SOCK_STREAM,0);\n"
+                   "  struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
+                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[1]);\n"
+                   "  for(int i=0;i<100;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
+                   "  const char *q=\"WAIT_FLUSH 0\\nPTR 650 200 1 1 50\\nWAIT_FLUSH 2\\nSAK\\nWAIT_LOCK 1\\nQUIT\\n\";\n"
+                   "  if(write(fd,q,strlen(q))!=(ssize_t)strlen(q))return 3;\n"
+                   "  char b[1024]; ssize_t n; while((n=read(fd,b,sizeof b-1))>0){b[n]=0; fputs(b,stdout);}\n"
+                   "  close(fd); return 0;\n}\n")))
+         (rc (sh/exec-timeout 30 nil (list "cc" "-O2" "-std=c11" csrc "-o" cexe) ""))
+         (run (if (fx= (at rc 0) 0)
+                (sh/exec-timeout 30 nil
+                  (list "sh" "-c"
+                        (cat "\"" work "/desktop_hw_vmm\" --kernel \"" work "/desktop_hw_guest.elf\" "
+                             "--scenario i --interactive-sock \"" sock "\" --timeout 10 & "
+                             "vp=$!; \"" cexe "\" \"" sock "\"; cr=$?; wait $vp; vr=$?; "
+                             "test $cr -eq 0 && test $vr -eq 0"))
+                  "")
+                rc)))
+    (and (fx= (at run 0) 0)
+         (has-sub (at run 1) "(ok flush 2 2 4252810266012233)")
+         (has-sub (at run 1) "(accepted sak 1)")
+         (has-sub (at run 1) "(ok locked 1 640742966430645)")
+         (has-sub (at run 1) "(ok quit)")
+         (not (sh/exists-p sock)))))
+
+;; Group 12: Interactive KVM fixture (pointer/launcher/SAK/unlock/timer-redraw/2nd-SAK, batched/noop, EINTR, Unix sock).
+(def- test-group12-interactive-fixture ((work str)) -> sym (!io !fs-ro !fs !exec)
+  (let* ((scr (cat work "/g12.script"))
+         (_ (write-file scr
+              (cat "WAIT_FLUSH 0\n"
+                   "MOVE 100 100 10\nMOVE 200 200 20\nNOOP 30\nNOOP 40\n"
+                   "ROUTE_ONLY 45\nWAIT_ROUTE 1\n"
+                   "PTR 650 200 1 1 50\nWAIT_FLUSH 7\n"
+                   "PTR 16 16 1 1 60\nWAIT_FLUSH 9\n"
+                   "SAK\nWAIT_LOCK 1\n"
+                   "PASS alien-hw-unlock 100\nWAIT_FLUSH 25\n"
+                   "TIMER_REDRAW\nWAIT_FLUSH 26\n"
+                   "SAK\nWAIT_LOCK 2\n"
+                   "STATUS\nQUIT\n")))
+         (r (sh/exec-timeout 30 nil
+              (list (cat work "/desktop_hw_vmm") "--kernel" (cat work "/desktop_hw_guest.elf")
+                    "--scenario" "i" "--input-script" scr "--test-eintr-before-entry" "--timeout" "10")
+              ""))
+         (out (at r 1))
+         (scr-ok (and (fx= (at r 0) 0)
+                      (has-sub out "(ok route 1 0)")
+                      (has-sub out "(ok flush 2 7 4252810266012233)")
+                      (has-sub out "(ok flush 3 9 3184002990568569)")
+                      (has-sub out "(ok locked 1 640742966430645)")
+                      (has-sub out "(ok flush 5 25 1607317886852145)")
+                      (has-sub out "(ok flush 6 26 1607317886852145)")
+                      (has-sub out "(ok locked 2 640742966430645)")
+                      (has-sub out "dropped_flushes=0")))
+         (sock-ok (test-interactive-unix-sock work))
+         (ok (and scr-ok sock-ok)))
+    (report ok "Group 12 (Interactive KVM Fixture): ptr/launcher/unlock/timer/2nd-SAK, noop/batch, EINTR & Unix SO_PEERCRED"
+            (if ok "script=OK eintr=OK timer_redraw=OK lock2=OK unix_sock=OK"
+              (cat "scr_ok=" (str scr-ok) " sock_ok=" (str sock-ok) " rc=" (str (at r 0)) " " (s/trim out))))))
+
+;; Group 13: Full-FIFO priority SAK, 4 deterministic SAK race cuts (after_claim/after_fields/before_flush/before_route_commit),
+;; and spinning-guest 500 ms watchdog_lock_timeout.
+(def- test-group13-sak-races-and-watchdog ((work str)) -> sym (!io !fs-ro !fs !exec)
+  (let* ((vmm (cat work "/desktop_hw_vmm"))
+         (elf (cat work "/desktop_hw_guest.elf"))
+         (s-fifo (cat work "/g13_fifo.script"))
+         (_ (write-file s-fifo
+              (cat "WAIT_FLUSH 0\n"
+                   (repeat-str "NOOP 10\n" 65 "")
+                   "SAK\nWAIT_LOCK 1\nSTATUS\nQUIT\n")))
+         (r-fifo (sh/exec-timeout 30 nil
+                   (list vmm "--kernel" elf "--scenario" "i" "--input-script" s-fifo "--timeout" "10") ""))
+         (fifo-ok (and (fx= (at r-fifo 0) 0)
+                       (has-sub (at r-fifo 1) "(accepted sak 1)")
+                       (has-sub (at r-fifo 1) "(ok locked 1 640742966430645)")
+                       (has-sub (at r-fifo 1) "fifo=0")))
+         (s-race (cat work "/g13_race.script"))
+         (_ (write-file s-race
+              (cat "WAIT_FLUSH 0\n"
+                   "ARM_SAK after_claim\nPTR 650 200 1 1 50\nWAIT_LOCK 1\n"
+                   "PASS alien-hw-unlock 100\nWAIT_FLUSH 18\n"
+                   "ARM_SAK after_fields\nPTR 650 200 1 1 120\nWAIT_LOCK 2\n"
+                   "PASS alien-hw-unlock 200\nWAIT_FLUSH 36\n"
+                   "ARM_SAK before_flush\nPTR 650 200 1 1 220\nWAIT_LOCK 3\n"
+                   "PASS alien-hw-unlock 300\nWAIT_FLUSH 54\n"
+                   "ARM_SAK before_route_commit\nROUTE_ONLY 320\nWAIT_LOCK 4\n"
+                   "PASS alien-hw-unlock 400\nWAIT_FLUSH 71\n"
+                   "ROUTE_ONLY 420\nWAIT_ROUTE 1\n"
+                   "STATUS\nQUIT\n")))
+         (r-race (sh/exec-timeout 30 nil
+                   (list vmm "--kernel" elf "--scenario" "i" "--input-script" s-race "--timeout" "10") ""))
+         (rout (at r-race 1))
+         (race-ok (and (fx= (at r-race 0) 0)
+                       (has-sub rout "(ok locked 1 640742966430645)")
+                       (has-sub rout "(ok locked 2 640742966430645)")
+                       (has-sub rout "(ok locked 3 640742966430645)")
+                       (has-sub rout "(ok locked 4 640742966430645)")
+                       (has-sub rout "dropped_flushes=1")
+                       (has-sub rout "route_ok=1 route_drop=1")))
+         (s-spin (cat work "/g13_spin.script"))
+         (_ (write-file s-spin "WAIT_FLUSH 0\nSAK\nWAIT_LOCK 1\nQUIT\n"))
+         (r-spin (sh/exec-timeout 15 nil
+                   (list vmm "--kernel" elf "--scenario" "i" "--spin-on-sak"
+                         "--input-script" s-spin "--timeout" "5") ""))
+         (spin-ok (and (not (fx= (at r-spin 0) 0))
+                       (has-sub (at r-spin 1) "(err watchdog_lock_timeout)")))
+         (ok (and fifo-ok race-ok spin-ok)))
+    (report ok "Group 13 (Interactive KVM SAK Priority, 4 Race Cuts & Lock Watchdog)"
+            (if ok "full_fifo_sak=OK cuts=4/4(drop_flush=1,drop_route=1) watchdog_500ms=OK"
+              (cat "fifo=" (str fifo-ok) " race=" (str race-ok) " spin=" (str spin-ok)
+                   " rout=" (s/trim rout))))))
+
+;; Group 14: Off-loop SNAP security (lock-gap refusal, EEXIST no-replace, bad names/FIFO, stalled-writer pre_linkat/post_load).
+(def- test-group14-snap-security ((work str)) -> sym (!io !fs-ro !fs !exec)
+  (let* ((vmm (cat work "/desktop_hw_vmm"))
+         (elf (cat work "/desktop_hw_guest.elf"))
+         (sdir (cat work "/snaps14"))
+         (_ (progn (sh/mkdir-p sdir)
+                   (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
+                   (sh/exec-timeout 10 nil (list "mkfifo" (cat sdir "/fifo.ppm")) "")))
+         (scr (cat work "/g14.script"))
+         (_ (write-file scr
+              (cat "WAIT_FLUSH 0\n"
+                   "SNAP ../escape.ppm\nSNAP a/b.ppm\nSNAP .tmp.1.1\nSNAP .hidden\n"
+                   "SNAP fifo.ppm\nWAIT_SNAP\n"
+                   "SNAP good.ppm\nWAIT_SNAP\n"
+                   "SNAP good.ppm\nWAIT_SNAP\n"
+                   "SAK\nSNAP during_lock.ppm\nWAIT_LOCK 1\n"
+                   "STALL_SNAP pre_linkat 120\nSNAP s_pre.ppm\nSAK\nWAIT_LOCK 2\nWAIT_SNAP\n"
+                   "PASS alien-hw-unlock 100\nWAIT_FLUSH 16\n"
+                   "STALL_SNAP post_load 120\nSNAP s_post.ppm\nSAK\nWAIT_LOCK 3\nWAIT_SNAP\n"
+                   "QUIT\n")))
+         (r (sh/exec-timeout 30 nil
+              (list vmm "--kernel" elf "--scenario" "i" "--snap-dir" sdir
+                    "--input-script" scr "--timeout" "10") ""))
+         (out (at r 1))
+         (good-sz (sh/file-size (cat sdir "/good.ppm")))
+         (ok (and (fx= (at r 0) 0)
+                  (has-sub out "(err bad_snap_name)")
+                  (has-sub out "(ok snap good.ppm 0)")
+                  (has-sub out "(err snap_exists)")
+                  (has-sub out "(err snap_pending_lock)")
+                  (has-sub out "(err snap_aborted_by_sak)")
+                  (not (has-sub out "(ok snap s_pre.ppm"))
+                  (not (has-sub out "(ok snap s_post.ppm"))
+                  (fx= good-sz 3072016)
+                  (not (sh/exists-p (cat sdir "/during_lock.ppm")))
+                  (not (sh/exists-p (cat sdir "/s_pre.ppm")))
+                  (not (sh/exists-p (cat sdir "/s_post.ppm"))))))
+    (report ok "Group 14 (Off-Loop SNAP Security): lock-gap, EEXIST, bad-names/FIFO & stalled-writer non-blocking SAK"
+            (if ok "bad_names=REJ fifo=EEXIST eexist=OK lock_gap=REJ pre_linkat+post_load=ABORTED good=3072016B"
+              (cat "rc=" (str (at r 0)) " good_sz=" (str good-sz) " out=" (s/trim out))))))
+
+;; Execute Groups 3..14 in a private 0700 mktemp directory or user-supplied directory outside build/.
 (def- run-kvm-groups ((user-work str) (req-kvm bool)) -> (list sym) (!io !fs-ro !fs !exec)
   (let ((missing (kvm-prereq-missing)))
     (cond

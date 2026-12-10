@@ -139,8 +139,11 @@
 #define DHW_GPU_REG_FB_GPA      0x18u
 #define DHW_GPU_REG_FLUSH_TAG   0x1Cu
 #define DHW_GPU_REG_FLUSH_COUNT 0x20u
-#define DHW_GPU_REG_CLOCK_MS    0x24u
-#define DHW_GPU_REG_WALL_MS     0x28u /* Monotonic host elapsed ms for preemption latency checks */
+#define DHW_GPU_REG_CLOCK_MS      0x24u
+#define DHW_GPU_REG_WALL_MS       0x28u /* Monotonic host elapsed ms for preemption latency checks */
+#define DHW_GPU_REG_LAST_EV_SEQ   0x2Cu /* Monotonic ev_seq of last consumed frame-producing event */
+#define DHW_GPU_REG_FLUSH_SAK_GEN 0x30u /* Guest-acked sak_gen paired with every ordinary FLUSH_TAG */
+#define DHW_GPU_REG_LOCK_GEN      0x34u /* Guest-acked sak_gen paired with DHW_TAG_LOCKED_C */
 
 #define DHW_VIRTIO_MAGIC        0x74726976u
 #define DHW_VIRTIO_DEV_BLK      2u
@@ -183,18 +186,25 @@
 #define DHW_TAG_BLK_H           9u
 
 /* VirtIO-Input MMIO registers. */
-#define DHW_INP_REG_MAGIC       0x00u
-#define DHW_INP_REG_VERSION     0x04u
-#define DHW_INP_REG_DEVICE_ID   0x08u
-#define DHW_INP_REG_STATUS      0x10u /* bit 0 = event ready, bit 1 = queue eof */
-#define DHW_INP_REG_EV_TYPE     0x14u
-#define DHW_INP_REG_EV_CODE     0x18u
-#define DHW_INP_REG_EV_VAL      0x1Cu
-#define DHW_INP_REG_EV_TIME_MS  0x20u
-#define DHW_INP_REG_POP         0x24u
+#define DHW_INP_REG_MAGIC        0x00u
+#define DHW_INP_REG_VERSION      0x04u
+#define DHW_INP_REG_DEVICE_ID    0x08u
+#define DHW_INP_REG_STATUS       0x10u /* bit 0 = ready, bit 1 = eof, bit 2 = claimed */
+#define DHW_INP_REG_EV_TYPE      0x14u
+#define DHW_INP_REG_EV_CODE      0x18u
+#define DHW_INP_REG_EV_VAL       0x1Cu
+#define DHW_INP_REG_EV_TIME_MS   0x20u
+#define DHW_INP_REG_POP          0x24u
+#define DHW_INP_REG_SAK_LATCH    0x28u /* RO: monotonic active_sak_gen (separate from FIFO) */
+#define DHW_INP_REG_CLAIM        0x2Cu /* WO: atomic single-exit dequeue into claimed_ev latch */
+#define DHW_INP_REG_EV_SEQ       0x30u /* RO: claimed_ev monotonic sequence number */
+#define DHW_INP_REG_EV_SAK_GEN   0x34u /* RO: claimed_ev generation stamp */
+#define DHW_INP_REG_ROUTE_COMMIT 0x38u /* WO: non-flushing routing-effect commit (ev_sak_gen) */
 
-#define DHW_INP_ST_READY        1u
-#define DHW_INP_ST_EOF          2u
+#define DHW_INP_ST_READY         1u
+#define DHW_INP_ST_EOF           2u
+#define DHW_INP_ST_CLAIMED       4u
+#define DHW_INP_FIFO_CAP         64u
 
 /* VirtIO-Input event types and keycodes. */
 #define DHW_EV_KEY              1u
@@ -244,6 +254,10 @@
 #define DHW_SCEN_F              6u
 #define DHW_SCEN_G              7u
 #define DHW_SCEN_H              8u
+#define DHW_SCEN_I              9u /* Interactive Trusted-VMM fixture (Wave V2-2) */
+
+/* Interactive fixture flags passed in BootInfo.interactive_flags. */
+#define DHW_IFLAG_SPIN_ON_SAK   1u /* Spinning guest test for 500 ms VMM lock watchdog */
 
 /* Scenario H VirtIO-Blk operation selectors passed in BootInfo.blk_op. */
 #define DHW_BLK_OP_NONE          0u
@@ -259,6 +273,7 @@ typedef struct {
     uint32_t quiet_window_ms;
     uint32_t sealed_wctr; /* >0: cold-restart rollback check against persisted TPM 2.0 NV */
     uint32_t blk_op;      /* Scenario H sub-operation (DHW_BLK_OP_*) */
+    uint32_t interactive_flags; /* Scenario I flags (DHW_IFLAG_*) */
 } DhwBootInfo;
 
 #endif /* DESKTOP_HW_ABI_H */
