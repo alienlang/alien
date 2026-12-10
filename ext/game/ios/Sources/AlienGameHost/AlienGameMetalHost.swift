@@ -25,6 +25,7 @@ public final class AlienGameNativeHost {
     }
 
     public func stepAndDecode(agin: [UInt8], dtUs: Int32) -> (AgdlHeader, Data)? {
+        guard agin.count >= 64 && agin.count <= 128 else { return nil }
         let rc = agin.withUnsafeBufferPointer { ptr in
             ag_step(ptr.baseAddress, Int32(ptr.count), nil, 0, dtUs)
         }
@@ -34,13 +35,13 @@ public final class AlienGameNativeHost {
         }
         if n == AG_ERR_BUF_TOO_SMALL {
             let need = Int(ag_last_needed())
-            guard need > 0 && need <= 524_288 else { return nil }
+            guard need >= 40 && need <= 524_288 else { return nil }
             agdlBuf = [UInt8](repeating: 0, count: need)
             n = agdlBuf.withUnsafeMutableBufferPointer { ptr in
                 ag_render(ptr.baseAddress, Int32(ptr.count))
             }
         }
-        guard n >= 40 else { return nil }
+        guard n >= 40 && Int(n) <= agdlBuf.count else { return nil }
         let data = Data(agdlBuf.prefix(Int(n)))
         let magic = data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
         guard magic == UInt32(AG_MAGIC_AGDL) else { return nil }
