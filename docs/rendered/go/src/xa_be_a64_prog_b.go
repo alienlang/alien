@@ -686,11 +686,11 @@ func xaBeA64InitQuotesLoop(quos any, maxSlot any, cmod any, acc any) any {
 	}
 }
 
-// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
-// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
-// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
-func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnLblMap any) any {
-	qr := xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0, cmod, nil)
+// Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
+// symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
+// all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
+func xaBeA64InitProgramCore(initlbl any, allowskip any, cmod any, rquos any, topFn any, fnLblMap any) any {
+	qr := xaBeA64InitQuotesLoop(rquos, 0, cmod, nil)
 	nq0 := nth(0, qr)
 	cmod1 := nth(1, qr)
 	quocodeRev := nth(2, qr)
@@ -804,9 +804,9 @@ func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnL
 	return alCons(nth(2, st4), reverse(nth(0, st4)))
 }
 
-// Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
+// Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 func xaBeA64InitProgramIr(cmod any, topFn any, fnLblMap any) any {
-	return xaBeA64InitProgramIrAs("xa_init_program", true, cmod, topFn, fnLblMap)
+	return xaBeA64InitProgramQsDispatch(cmod, topFn, fnLblMap)
 }
 
 // Demand-driven runtime call-graph shaker: keeps only rt-mod functions reachable from

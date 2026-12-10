@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -2652,7 +2654,7 @@ def xa_be_a64_fn_layout_loop_ext(forms, pos, vbase, pending, ltbl, fn_gtbl, sdef
             if (not al_num_eq((pos & 3), 0)):
                 raise RuntimeError(("Unaligned AArch64 instruction at " + str(pos)))
             else:
-                sz = (lambda __xar_k: (8 if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) or al_equal(__xar_k, sym("adr-str-x")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) else ((lambda lbl: (8 if (stringp(lbl) and (not (lbl in fn_str_lbls))) else 4))(nth(2, form)) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else ((lambda lbl: (8 if (stringp(lbl) and (not (lbl in fn_str_lbls))) else 4))(nth(3, form)) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else 4))))(op)
+                sz = (lambda __xar_k: (8 if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) or al_equal(__xar_k, sym("adr-str-x")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) else (12 if al_equal(__xar_k, sym("qs-chk")) else ((lambda lbl: (8 if (stringp(lbl) and (not (lbl in fn_str_lbls))) else 4))(nth(2, form)) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else ((lambda lbl: (8 if (stringp(lbl) and (not (lbl in fn_str_lbls))) else 4))(nth(3, form)) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else 4)))))(op)
                 if (pending is None):
                     return xa_be_a64_fn_layout_loop_ext(tail(forms), al_wrap((pos + sz)), vbase, None, ltbl, fn_gtbl, sdefs, fn_str_lbls)
                 else:
@@ -2686,7 +2688,7 @@ def xa_be_a64_fn_layout_loop(forms, pos, vbase, pending, ltbl, fn_gtbl, sdefs):
             if (not al_num_eq((pos & 3), 0)):
                 raise RuntimeError(("Unaligned AArch64 instruction at " + str(pos)))
             else:
-                sz = (lambda __xar_k: (8 if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) or al_equal(__xar_k, sym("adr-str-x")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) else 4))(op)
+                sz = (lambda __xar_k: (8 if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) or al_equal(__xar_k, sym("adr-str-x")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) else (12 if al_equal(__xar_k, sym("qs-chk")) else 4)))(op)
                 if (pending is None):
                     return xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + sz)), vbase, None, ltbl, fn_gtbl, sdefs)
                 else:
@@ -2777,6 +2779,17 @@ def xa_be_a64_fn_enc_rel_br(base, lbl, pc_vaddr, ltbl, gtbl, widx, acc, rels):
     else:
         return cons(cons(xa_pk_u32(0), acc), cons([sym("b26"), widx, lbl, base], rels))
 
+# Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+# local
+def xa_be_a64_fn_enc_bcond_far(cc, lbl, pos, fenv, widx, acc, rels):
+    if (xa_be_a64_cc_code(cc) >= 14):
+        pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels)
+        return cons(cons(xa_pk_u32(3573751839), head(pr)), tail(pr))
+    else:
+        inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc))
+        w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)))
+        return xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels)
+
 # Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 # local
 def xa_be_a64_fn_encode_loop_env(forms, pos, fenv, acc, rels, widx):
@@ -2838,18 +2851,13 @@ def xa_be_a64_fn_encode_loop_env(forms, pos, fenv, acc, rels, widx):
                 else [sym("adrp2-str"), widx, albl, extra]
             )
             return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(0), cons(xa_pk_u32(0), acc)), cons(arel, rels), al_wrap((widx + 2)))
+        elif al_equal(__xar_case_k, sym("qs-chk")):
+            w_stp = xa_pk_u32(xa_be_a64_inst_word([sym("stp-pre"), 29, 30, 31, -2], 0, None))
+            w_ldp = xa_pk_u32(xa_be_a64_inst_word([sym("ldp-post"), 29, 30, 31, 2], 0, None))
+            return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 12)), fenv, cons(w_ldp, cons(xa_pk_u32(0), cons(w_stp, acc))), cons([sym("qs-chk"), widx, head(tail(form)), None], rels), al_wrap((widx + 3)))
         elif al_equal(__xar_case_k, sym("bcond-far")):
-            cc = head(tail(form))
-            lbl = nth(2, form)
-            c = xa_be_a64_cc_code(cc)
-            if (c >= 14):
-                pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels)
-                return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(3573751839), head(pr)), tail(pr), al_wrap((widx + 2)))
-            else:
-                inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc))
-                w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)))
-                pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels)
-                return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
+            pr = xa_be_a64_fn_enc_bcond_far(head(tail(form)), nth(2, form), pos, fenv, widx, acc, rels)
+            return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
         elif al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz-far")):
             inv_base = (3019898880 if al_eq(op, sym("cbnz-far")) else 3036676096)
             r = xa_be_a64_chk_reg31(head(tail(form)), "cbz rt")
@@ -2872,16 +2880,8 @@ def xa_be_a64_fn_encode_loop_env(forms, pos, fenv, acc, rels, widx):
         elif al_equal(__xar_case_k, sym("bcond")):
             lbl = nth(2, form)
             if ((not (fenv[3] is None)) and stringp(lbl) and (not (lbl in fenv[3]))):
-                cc = head(tail(form))
-                c = xa_be_a64_cc_code(cc)
-                if (c >= 14):
-                    pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels)
-                    return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(3573751839), head(pr)), tail(pr), al_wrap((widx + 2)))
-                else:
-                    inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc))
-                    w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)))
-                    pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels)
-                    return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
+                pr = xa_be_a64_fn_enc_bcond_far(head(tail(form)), lbl, pos, fenv, widx, acc, rels)
+                return xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
             else:
                 tbl = (fenv[1] if numberp(lbl) else fenv[2])
                 w = xa_be_a64_inst_word(form, al_wrap((fenv[0] + pos)), tbl)
@@ -2926,6 +2926,33 @@ def xa_be_a64_fn_encode_loop_ext(forms, pos, vbase, ltbl, gtbl, fn_str_lbls, acc
 # Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations.
 def xa_be_a64_fn_encode_loop(forms, pos, vbase, ltbl, gtbl, acc, rels, widx):
     return xa_be_a64_fn_encode_loop_ext(forms, pos, vbase, ltbl, gtbl, None, acc, rels, widx)
+
+# Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+# fail closed if any other non-label instruction references a label in `qsl`.
+# local
+def xa_be_a64_qs_guard_lbls_loop(forms, qsl, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        if (pairp(f) and al_eq(head(f), sym("adr-ldr-x")) and al_truthy(xa_qs_lbl_in_p(nth(2, f), qsl))):
+            return xa_be_a64_qs_guard_lbls_loop(tail(forms), qsl, cons(f, cons([sym("qs-chk"), nth(2, f)], acc)))
+        elif (pairp(f) and (not al_eq(head(f), sym("lbl"))) and al_truthy(xa_qs_ins_has_p(tail(f), qsl))):
+            raise RuntimeError(("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: " + str(head(f))))
+        else:
+            return xa_be_a64_qs_guard_lbls_loop(tail(forms), qsl, cons(f, acc))
+
+# Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+# `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+def xa_be_a64_qs_guard_fn_ir(forms, new_mod, old_mod):
+    if al_truthy(xa_cmod_sandbox_p(new_mod)):
+        return forms
+    else:
+        qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(old_mod), new_mod, None)
+        if (qsl is None):
+            return forms
+        else:
+            return xa_be_a64_qs_guard_lbls_loop(forms, qsl, None)
 
 # Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
 def xa_be_a64_stream_add_fn_ir(forms, vbase, sst):
@@ -2992,9 +3019,19 @@ def xa_be_a64_shift_chunks_loop(chunks, pos, vbase, gtbl, rev_placed):
         gtbl1 = xa_be_a64_shift_sdefs(sdefs, cvbase, gtbl)
         return xa_be_a64_shift_chunks_loop(tail(chunks), (pos + cpos), vbase, gtbl1, cons([pvec, rels, cvbase], rev_placed))
 
-# Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-def xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, racc):
+# Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+# local
+def xa_be_a64_qs_chk_unpaired(prev_qs):
+    if (not (prev_qs is None)):
+        raise RuntimeError(("xa-be-a64-resolve-rels: unpaired qs-chk guard for: " + str(tail(prev_qs))))
+    else:
+        return None
+
+# Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+# Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+def xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, qs_set, prev_qs, racc):
     if (rels is None):
+        _u = xa_be_a64_qs_chk_unpaired(prev_qs)
         return list(reverse(racc))
     else:
         rel = head(rels)
@@ -3003,37 +3040,75 @@ def xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, racc):
         lbl = nth(2, rel)
         extra = nth(3, rel)
         pc = (cvbase + al_wrap((widx * 4)))
-        if al_eq(kind, sym("b26")):
-            tgt = xa_be_a64_lookup_lbl(lbl, tbl3, True)
-            w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(w), cons(widx, racc)))
-        elif al_eq(kind, sym("adrp2-off")):
-            ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        elif al_eq(kind, sym("adrp2-add")):
-            ws = xa_be_a64_adrp_add_words(head(extra), lbl, tail(extra), pc, tbl3)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        elif al_eq(kind, sym("adrp2-add-off")):
-            ws = xa_be_a64_adrp_add_words_addr(head(extra), (cvbase + lbl), tail(extra), pc)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+        if al_eq(kind, sym("qs-chk")):
+            _u = xa_be_a64_qs_chk_unpaired(prev_qs)
+            _q = (
+                None
+                if (lbl in qs_set)
+                else raise_err(("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: " + str(lbl)))
+            )
+            tgt = xa_be_a64_lookup_lbl("xa_qs_chk", tbl3, True)
+            w = xa_be_a64_branch_delta_word(2483027968, (tgt - (pc + 4)), "xa_qs_chk")
+            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, cons(widx, lbl), cons(xa_pk_u32(w), cons(al_wrap((widx + 1)), racc)))
         elif al_eq(kind, sym("adrp2-ldr")):
+            _g = (
+                (
+                    None
+                    if ((not (prev_qs is None)) and
+                        al_num_eq(al_wrap((head(prev_qs) + 3)), widx) and
+                        al_equal(tail(prev_qs), lbl))
+                    else raise_err(("xa-be-a64-resolve-rels: unguarded static quote load: " + str(lbl)))
+                )
+                if (lbl in qs_set)
+                else xa_be_a64_qs_chk_unpaired(prev_qs)
+            )
             ws = xa_be_a64_adrp_ldr_words(extra, lbl, pc, tbl3)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        elif al_eq(kind, sym("adrp2-ldr-off")):
-            ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        elif al_eq(kind, sym("adrp2-str")):
-            ws = xa_be_a64_adrp_str_words(head(extra), tail(extra), lbl, pc, tbl3)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        elif al_eq(kind, sym("adrp2-str-off")):
-            ws = xa_be_a64_adrp_str_words_addr(head(extra), tail(extra), (cvbase + lbl), pc)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
         else:
-            ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3)
-            return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            _u = xa_be_a64_qs_chk_unpaired(prev_qs)
+            if al_eq(kind, sym("b26")):
+                tgt = xa_be_a64_lookup_lbl(lbl, tbl3, True)
+                w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(w), cons(widx, racc)))
+            elif al_eq(kind, sym("adrp2-off")):
+                ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            elif al_eq(kind, sym("adrp2-add")):
+                _q = (
+                    raise_err(("xa-be-a64-resolve-rels: unguarded static quote ref: " + str(lbl)))
+                    if (lbl in qs_set)
+                    else None
+                )
+                ws = xa_be_a64_adrp_add_words(head(extra), lbl, tail(extra), pc, tbl3)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            elif al_eq(kind, sym("adrp2-add-off")):
+                ws = xa_be_a64_adrp_add_words_addr(head(extra), (cvbase + lbl), tail(extra), pc)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            elif al_eq(kind, sym("adrp2-ldr-off")):
+                ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            elif al_eq(kind, sym("adrp2-str")):
+                _q = (
+                    raise_err(("xa-be-a64-resolve-rels: unguarded static quote ref: " + str(lbl)))
+                    if (lbl in qs_set)
+                    else None
+                )
+                ws = xa_be_a64_adrp_str_words(head(extra), tail(extra), lbl, pc, tbl3)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            elif al_eq(kind, sym("adrp2-str-off")):
+                ws = xa_be_a64_adrp_str_words_addr(head(extra), tail(extra), (cvbase + lbl), pc)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            else:
+                _q = (
+                    raise_err(("xa-be-a64-resolve-rels: unguarded static quote ref: " + str(lbl)))
+                    if (lbl in qs_set)
+                    else None
+                )
+                ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3)
+                return xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
 
 # Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-def xa_be_a64_push_resolved_chunks(placed, tbl3, acc):
+def xa_be_a64_push_resolved_chunks(placed, tbl3, qs_set, acc):
     if (placed is None):
         return acc
     else:
@@ -3044,9 +3119,9 @@ def xa_be_a64_push_resolved_chunks(placed, tbl3, acc):
         acc1 = (
             acc
             if al_num_eq(al_len(pvec), 0)
-            else cons([pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, None)], acc)
+            else cons([pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, qs_set, None, None)], acc)
         )
-        return xa_be_a64_push_resolved_chunks(tail(placed), tbl3, acc1)
+        return xa_be_a64_push_resolved_chunks(tail(placed), tbl3, qs_set, acc1)
 
 # Bind zero-fill runtime buffer labels before resolving packed code and data relocations.
 # local
@@ -3092,7 +3167,8 @@ def xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note
         xa_elf_hdr_pad(code_off, (272 if al_truthy(jit_note_p) else 176)),
         (xa_push_air_jit_note_raw(vbase, ("A64_AIR_" + "JIT_V01"), r2) if al_truthy(jit_note_p) else r2)
     )
-    r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b)
+    qs_set = xa_be_a64_qs_roots_set(data_forms, None, {})
+    r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, qs_set, r2b)
     gap = (data_off - code_end)
     r4 = xa_push_zeros_raw(gap, r3)
     r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4)
@@ -3103,15 +3179,30 @@ def xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note
 def xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, jit_note_p):
     return xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p, 0, None)
 
+# Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+# local
+def xa_be_a64_link_split_data(rt_data, user_data):
+    rs = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
+    us = xa_rt_bss_split(user_data, sym("lbl"), sym("zeros"))
+    r_sz = head(tail(rs))
+    u_sz = head(tail(us))
+    u_base = (xa_be_a64_align_up(r_sz, 16) if (u_sz > 0) else r_sz)
+    bss_lbls = (
+        xa_be_a64_qs_shift_bss_pairs(tail(tail(us)), u_base, tail(tail(rs)))
+        if (u_sz > 0)
+        else tail(tail(rs))
+    )
+    return [xa_append_fast(head(rs), head(us)), al_wrap((u_base + u_sz)), bss_lbls]
+
 # Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 def xa_be_a64_link_runtime_packed(code_chunks, rt_data, user_data, jit_note_p):
-    split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
-    return xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+    sp = xa_be_a64_link_split_data(rt_data, user_data)
+    return xa_be_a64_par_merge_packed_bss(code_chunks, nth(0, sp), 0, jit_note_p, nth(1, sp), nth(2, sp))
 
 # `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 def xa_be_a64_link_runtime_parts(code_chunks, rt_data, user_data, jit_note_p):
-    split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
-    return xa_be_a64_par_merge_packed_parts(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+    sp = xa_be_a64_link_split_data(rt_data, user_data)
+    return xa_be_a64_par_merge_packed_parts(code_chunks, nth(0, sp), 0, jit_note_p, nth(1, sp), nth(2, sp))
 
 # Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
 def xa_be_a64_link_acr_packed(code_chunks, rt_data, acr_and_user_data):

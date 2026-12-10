@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 121 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 122 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3029,13 +3029,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return int64_t{1572864};
 }
 
+/// True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+/// and whose compiler emits global static-quote DAG images.
+[[nodiscard]] AlVal xat_phase0_init_prefix_host_p(auto sm) {
+  return (al_equal(sm, "Linux x86_64\n") || al_equal(sm, "Linux aarch64\n"));
+}
+
 /// Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
 /// ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
-/// other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+/// outside Linux x86_64 / Linux aarch64), or a failure string.
 // effects: (!fs-ro !exec)
 [[nodiscard]] AlVal xat_phase0_init_prefix(auto comp) {
   if ((!al_truthy(xat_stat_exists(comp))) ||
-    (!(al_equal(al_head(al_tail(al_sys_exec(al_list("uname", "-sm"), ""))), "Linux x86_64\n")))) {
+    (!(al_truthy(xat_phase0_init_prefix_host_p(al_head(al_tail(al_sys_exec(al_list("uname", "-sm"), "")))))))) {
     return int64_t{-1};
   } else {
     const auto res = al_sys_exec(al_list(comp, "--gc-stats", "--call", "xa-qs-min-cells"), "");
@@ -3306,7 +3312,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           } else if (fcnt < int64_t{8}) {
             return al_cat("Phase 0 tools scan found only ", al_str(fcnt), " tools/*.aln files (expected >= 8) in ", tools_dir);
           } else {
-            (void)(al_print(al_cat("  [PASS] Phase 0 (", al_str(ms), " ms): ", al_str(ndefs), " defuns (", al_str(al_len(assembled)), " B), ", al_str(xat_list_len(xat_compiler_modules())), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", al_str(al_len(sib_map)), " tool defuns (", al_str(fcnt), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", al_if((ip < int64_t{0}), [&]() { return "init prefix skipped (Linux x86-64 compiler only), "; }, [&]() { return al_cat("init prefix ", al_str(ip), " B <= ", al_str(xat_phase0_init_prefix_budget()), " B, "); }), (al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp"))) ? "module lists in sync + size ratchet OK (" : "module lists + size ratchet skipped (scratch --dir without a Makefile) ("), al_str(sl_ms), " ms)")));
+            (void)(al_print(al_cat("  [PASS] Phase 0 (", al_str(ms), " ms): ", al_str(ndefs), " defuns (", al_str(al_len(assembled)), " B), ", al_str(xat_list_len(xat_compiler_modules())), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", al_str(al_len(sib_map)), " tool defuns (", al_str(fcnt), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", al_if((ip < int64_t{0}), [&]() { return "init prefix skipped (unsupported host), "; }, [&]() { return al_cat("init prefix ", al_str(ip), " B <= ", al_str(xat_phase0_init_prefix_budget()), " B, "); }), (al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp"))) ? "module lists in sync + size ratchet OK (" : "module lists + size ratchet skipped (scratch --dir without a Makefile) ("), al_str(sl_ms), " ms)")));
             return nullptr;
           }
         }

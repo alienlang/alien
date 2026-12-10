@@ -4186,8 +4186,8 @@ pub fn xa_be_a64_compile_fns_packed_loop_nhr(funcs: Val, fn_lbl_map: Val, data_m
             res
         } else {
             let payload = tail(res);
-            let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
+            let fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), cmod1, cmod);
             let sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst);
             xa_be_a64_compile_fns_packed_loop_nhr(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m, nhr)
         }
@@ -4986,8 +4986,8 @@ pub fn xa_be_a64_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, t
             panic!("{}", tail(res));
         } else {
             let payload = tail(res);
-            let fn_ir = nth(0, payload);
             let new_mod = nth(1, payload);
+            let fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), new_mod, mod_);
             let nsst = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst);
             xa_be_a64_par_fused_chunk_loop(tail(hfuncs), data_kinds, funs, top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, xa_be_a64_cmod_reset_code(new_mod), nsst, target, jit1, nb_seen, nb_acc, head(rr), tail(rr))
         }

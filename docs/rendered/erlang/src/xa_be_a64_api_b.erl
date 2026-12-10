@@ -4570,8 +4570,8 @@ xa_be_a64_compile_fns_packed_loop_nhr(Funcs, FnLblMap, DataMap, Cmod, FastRaP, C
                 true -> Res;
                 false ->
                     Payload = al_cdr(Res),
-                    FnIr = al_nth(0, Payload),
                     Cmod1 = al_nth(1, Payload),
+                    FnIr = xa_be_a64_qs_guard_fn_ir(al_nth(0, Payload), Cmod1, Cmod),
                     Sst1 = xa_be_a64_stream_add_fn_ir(FnIr, 0, Sst),
                     xa_be_a64_compile_fns_packed_loop_nhr(
                         al_cdr(Funcs),
@@ -5431,8 +5431,8 @@ xa_be_a64_par_fused_chunk_loop(Hfuncs, DataKinds, Funs, TopFn, Prof, SvM, FnLblM
                 true -> error(al_cdr(Res));
                 false ->
                     Payload = al_cdr(Res),
-                    FnIr = al_nth(0, Payload),
                     NewMod = al_nth(1, Payload),
+                    FnIr = xa_be_a64_qs_guard_fn_ir(al_nth(0, Payload), NewMod, Mod),
                     Nsst = xa_be_a64_stream_add_fn_ir(FnIr, 0, Sst),
                     xa_be_a64_par_fused_chunk_loop(
                         al_cdr(Hfuncs),

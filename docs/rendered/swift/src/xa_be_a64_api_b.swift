@@ -4014,8 +4014,8 @@ func xaBeA64CompileFnsPackedLoopNhr(_ funcs: Any?, _ fnLblMap: Any?, _ dataMap: 
             return res
         } else {
             let payload = res.1
-            let fnIr = nth(0, payload)
             let cmod1 = nth(1, payload)
+            let fnIr = xaBeA64QsGuardFnIr(nth(0, payload), cmod1, cmod)
             let sst1 = xaBeA64StreamAddFnIr(fnIr, 0, sst)
             return xaBeA64CompileFnsPackedLoopNhr(
                 funcs.1,
@@ -4749,8 +4749,8 @@ func xaBeA64ParFusedChunkLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ funs: Any?, _
             fatalError(res.1)
         } else {
             let payload = res.1
-            let fnIr = nth(0, payload)
             let newMod = nth(1, payload)
+            let fnIr = xaBeA64QsGuardFnIr(nth(0, payload), newMod, mod)
             let nsst = xaBeA64StreamAddFnIr(fnIr, 0, sst)
             return xaBeA64ParFusedChunkLoop(
                 hfuncs.1,
