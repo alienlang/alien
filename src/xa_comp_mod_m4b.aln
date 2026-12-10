@@ -86,6 +86,7 @@
   (let ((hit (xa-sb-get-val lbl (at st 1))))
     (if (null hit)
       (let* ((idx (at st 3))
+             (_chk (if (fx>= idx 536870912) (error "xa-qs-src-word: source table index overflow") nil))
              (st1 (put (put (put st 1 (xa-sb-put lbl idx (at st 1))) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
         (cons (fxor (fxshl idx 3) tag) st1))
       (cons (fxor (fxshl hit 3) tag) st))))
