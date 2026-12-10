@@ -1,0 +1,82 @@
+;;; lib/jpeg_enc_geom.aln -- Pure scalar JPEG encoder geometry, IJG quantization scaling, and Huffman Kraft postconditions.
+;;;
+;;; Zero imports, zero allocations, pure scalar i64/bool only (builds on x86-64, AArch64, and wasm32).
+;;; Extracted directly into Lean 4 (`bench/verify/media/MediaProofs.lean`, obligation P14) and strictly isolated
+;;; from decode-only dependency graphs.
+
+(module jpeg_enc_geom
+  (export jpeg-enc-qscale jpeg-enc-huff-kraft-ok
+          jpeg-enc-dims-ok jpeg-enc-opts-ok
+          jpeg-enc-dc-sym-ok jpeg-enc-ac-sym-ok)
+
+  ;; Scales a baseline Annex K quantization entry by quality q (1..100) via exact IJG integer rounding clamped to 1..255.
+  (def jpeg-enc-qscale ((base i64) (q i64)) -> i64
+    (let* ((qc
+             (cond
+               ((fx< q 1) 1)
+               ((fx> q 100) 100)
+               (t q)))
+           (scale (if (fx< qc 50) (fx/ 5000 qc) (fx- 200 (fx* 2 qc))))
+           (v (fx/ (fx+ (fx* base scale) 50) 100)))
+      (cond
+        ((fx< v 1) 1)
+        ((fx> v 255) 255)
+        (t v))))
+
+  ;; True iff every 1-byte DHT bit-length count lies in [0, 255].
+  (def- counts-byte-ok ((b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)
+                        (b9 i64) (b10 i64) (b11 i64) (b12 i64) (b13 i64) (b14 i64) (b15 i64) (b16 i64)) -> bool
+    (and (fx>= b1 0) (fx<= b1 255) (fx>= b2 0) (fx<= b2 255)
+         (fx>= b3 0) (fx<= b3 255) (fx>= b4 0) (fx<= b4 255)
+         (fx>= b5 0) (fx<= b5 255) (fx>= b6 0) (fx<= b6 255)
+         (fx>= b7 0) (fx<= b7 255) (fx>= b8 0) (fx<= b8 255)
+         (fx>= b9 0) (fx<= b9 255) (fx>= b10 0) (fx<= b10 255)
+         (fx>= b11 0) (fx<= b11 255) (fx>= b12 0) (fx<= b12 255)
+         (fx>= b13 0) (fx<= b13 255) (fx>= b14 0) (fx<= b14 255)
+         (fx>= b15 0) (fx<= b15 255) (fx>= b16 0) (fx<= b16 255)))
+
+  ;; Total symbol count across code lengths 1..16.
+  (def- counts-sum ((b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)
+                    (b9 i64) (b10 i64) (b11 i64) (b12 i64) (b13 i64) (b14 i64) (b15 i64) (b16 i64)) -> i64
+    (fx+ (fx+ (fx+ (fx+ b1 b2) (fx+ b3 b4)) (fx+ (fx+ b5 b6) (fx+ b7 b8)))
+         (fx+ (fx+ (fx+ b9 b10) (fx+ b11 b12)) (fx+ (fx+ b13 b14) (fx+ b15 b16)))))
+
+  ;; Scaled Kraft sum sum_{L=1}^{16} bL * 2^(16 - L); strictly < 65536 guarantees no all-1s canonical codeword.
+  (def- counts-kraft ((b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)
+                      (b9 i64) (b10 i64) (b11 i64) (b12 i64) (b13 i64) (b14 i64) (b15 i64) (b16 i64)) -> i64
+    (let ((hi (fx+ (fx+ (fx+ (fx* b1 32768) (fx* b2 16384)) (fx+ (fx* b3 8192) (fx* b4 4096)))
+                   (fx+ (fx+ (fx* b5 2048) (fx* b6 1024)) (fx+ (fx* b7 512) (fx* b8 256)))))
+          (lo (fx+ (fx+ (fx+ (fx* b9 128) (fx* b10 64)) (fx+ (fx* b11 32) (fx* b12 16)))
+                   (fx+ (fx+ (fx* b13 8) (fx* b14 4)) (fx+ (fx* b15 2) b16)))))
+      (fx+ hi lo)))
+
+  ;; Fail-closed DHT wire postcondition: 0 <= bL <= 255, 1 <= sum <= 256, and strict Kraft sum < 65536.
+  (def jpeg-enc-huff-kraft-ok ((b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)
+                               (b9 i64) (b10 i64) (b11 i64) (b12 i64) (b13 i64) (b14 i64) (b15 i64) (b16 i64)) -> bool
+    (if (not (counts-byte-ok b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16))
+      nil
+      (let ((s (counts-sum b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16))
+            (k (counts-kraft b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16)))
+        (and (fx>= s 1) (fx<= s 256) (fx< k 65536)))))
+
+  ;; True iff Baseline JPEG image dimensions lie in 1..65535 and pixel count <= 256 MP.
+  (def jpeg-enc-dims-ok ((w i64) (h i64)) -> bool
+    (and (fx>= w 1) (fx<= w 65535) (fx>= h 1) (fx<= h 65535) (fx<= (fx* w h) 268435456)))
+
+  ;; True iff encoder scalar options lie within legal bounds (quality 1..100, dri 0..65535, max-out 1024..67108864).
+  (def jpeg-enc-opts-ok ((quality i64) (dri i64) (max-out i64)) -> bool
+    (and (fx>= quality 1) (fx<= quality 100)
+         (fx>= dri 0) (fx<= dri 65535)
+         (fx>= max-out 1024) (fx<= max-out 67108864)))
+
+  ;; True iff sym-val is a legal 8-bit Baseline DC Huffman category (0..11).
+  (def jpeg-enc-dc-sym-ok ((sym-val i64)) -> bool
+    (and (fx>= sym-val 0) (fx<= sym-val 11)))
+
+  ;; True iff sym-val is a legal 8-bit Baseline AC Huffman symbol: EOB (0x00), ZRL (0xF0), or (run<<4)|size (1..10).
+  (def jpeg-enc-ac-sym-ok ((sym-val i64)) -> bool
+    (if (or (fx= sym-val 0) (fx= sym-val 240))
+      t
+      (and (fx>= sym-val 1) (fx<= sym-val 250)
+           (let ((sz (fxand sym-val 15)))
+             (and (fx>= sz 1) (fx<= sz 10)))))))
