@@ -1,0 +1,829 @@
+;;; lib/os_ui_svc_wm.aln -- Pure non-FFI AlienOS Desktop WM, display composition, TCB overlay,
+;;; and shared kernel-state helpers for the T3-Wasm desktop kernel.
+;;;
+;;; Delegates all session fencing, monotonic clock, overlay exposure delay, and host handle
+;;; policy decisions to the Lean-verified lib/os_ui_session_sm.aln kernel.
+
+(module os_ui_svc_wm
+  (import result :as res)
+  (import os_ui_json_lite :as json)
+  (import os_ui_access :as ui)
+  (import os_ui_profiles :as prof)
+  (import os_ui_caps :as caps)
+  (import os_display :as disp)
+  (import os_display_paint :as paint)
+  (import os_wm :as wm)
+  (import os_input :as inp)
+  (import os_consent :as con)
+  (import os_media :as med)
+  (import os_ui_svc_state :as svc)
+  (import os_ui_svc_io :as svcio)
+  (import os_ui_svc_ops :as svcops)
+  (import os_ui_service :as uisvc)
+  (import os_ui_session_sm :as ssm)
+  (import os_fs_desktop :as dfs)
+  (export
+    handoff-code host-handle-p safe-id-p valid-nonce-p
+    jm-i64 jm-str jm-bool clamp-i merge-map str-starts-with-p
+    kst-set kst-with-fs-sync kst-with-sa kst-sa g-set-kst
+    eff-ind g-cam g-mic fenced-p session-unlocked-live-p disarm-ov clear-ov
+    indicator-names compose-viewport repaint-fb-now
+    mint-demo-roots bind-eps-loop bump-all-app-resets seed-demo-catalog
+    ring-put put-host-resp host-json host-err put-app-handle app-err
+    frame-resp-map g-with-frame exec-host-desktop-ctrl)
+
+  ;; Encode pending_handoff string into Lean-verified SSM handoff code (0=none, 1=lock, 2=neutral, 3=unknown/fail-closed).
+  (def handoff-code ((s str)) -> i64
+    (cond ((equal s "none") 0) ((equal s "lock") 1) ((equal s "neutral") 2) (t 3)))
+
+  ;; Derive an unguessable 52-bit integer from SHA-256(host_token "|" tag "|" seq).
+  (def- mac-handle-52 ((tok str) (tag str) (seq i64)) -> i64
+    (let ((dg (sha256 (cat tok "|" tag "|" (str seq)))))
+      (fx+ (fxshl (fxand (byte dg 0) 15) 48)
+           (fx+ (fxshl (byte dg 1) 40)
+                (fx+ (fxshl (byte dg 2) 32)
+                     (fx+ (fxshl (byte dg 3) 24)
+                          (fx+ (fxshl (byte dg 4) 16) (fx+ (fxshl (byte dg 5) 8) (byte dg 6)))))))))
+
+  ;; True when handle id is in the odd host-only namespace (delegates to os_ui_session_sm).
+  (def host-handle-p ((hid i64)) -> bool (fx= (ssm/os-ui-ssm-host-handle-ok hid) 1))
+
+  ;; True when v is within [lo, SSM_MAX_ID] (lo=0 -> ts-ok, lo>=1 -> id-ok via os_ui_session_sm).
+  (def safe-id-p ((v i64) (lo i64)) -> bool
+    (fx= (if (fx= lo 0) (ssm/os-ui-ssm-ts-ok v) (ssm/os-ui-ssm-id-ok v)) 1))
+
+  ;; Scan nonce bytes via os_ui_session_sm/os-ui-ssm-hex-lower-p, returning (all-hex . has-two-distinct).
+  (def- nonce-scan ((s str) (first i64) (i i64) (n i64) (diff bool)) -> (pair bool bool)
+    (if (fx>= i n) (cons t diff)
+      (let ((b (byte s i)))
+        (if (fx= (ssm/os-ui-ssm-hex-lower-p b) 1)
+          (nonce-scan s first (fx+ i 1) n (or diff (not (fx= b first))))
+          (cons nil nil)))))
+
+  ;; True when host_nonce passes Lean-verified os_ui_session_sm/os-ui-ssm-boot-nonce-ok.
+  (def valid-nonce-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx<= n 0) nil
+        (let ((sc (nonce-scan s (byte s 0) 0 n nil)))
+          (fx= (ssm/os-ui-ssm-boot-nonce-ok n (if (car sc) 1 0) (if (cdr sc) 1 0)) 1)))))
+
+  ;; Safe integer read from parsed JSON map with default d.
+  (def jm-i64 ((m any) (k str) (d i64)) -> i64
+    (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) d))
+
+  ;; Safe string read from parsed JSON map with default d.
+  (def jm-str ((m any) (k str) (d str)) -> str
+    (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) d))
+
+  ;; Safe bool read from parsed JSON map with default d.
+  (def jm-bool ((m any) (k str) (d bool)) -> bool
+    (if (and (mapp m) (has m k))
+      (let ((v (get m k)))
+        (and (not (null v)) (not (json/json-false-p v)) (not (json/json-null-p v)) (not (equal v 0))))
+      d))
+
+  ;; Clamp integer x into [lo, hi].
+  (def clamp-i ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Merge all key-value pairs of src into dst.
+  (def- merge-map-loop ((ks (list str)) (src (map str any)) (dst (map str any))) -> (map str any)
+    (if (null ks) dst (merge-map-loop (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
+  ;; Merge string-keyed map src into dst.
+  (def merge-map ((dst (map str any)) (src (map str any))) -> (map str any)
+    (merge-map-loop (map-keys src) src dst))
+
+  ;; True when string s starts with prefix pfx.
+  (def str-starts-with-p ((s str) (pfx str)) -> bool
+    (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
+
+  ;; Update one mutable field of UiKernelState by tag k (0:caps 1:disp 2:wm 3:ledger 4:media 5:focus 6:gest 7:grants 8:draw 9:fs-sync).
+  (def kst-set ((st svc/UiKernelState) (k i64) (v any)) -> svc/UiKernelState
+    (let ((fs? (fx= k 9)))
+      (svc/make-uikernelstate
+        (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
+        (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
+        (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
+        (if fs? (vec-ref v 0) (svc/uikernelstate-domains st)) (svc/uikernelstate-egress-epochs st)
+        (if (fx= k 0) v (svc/uikernelstate-caps st))
+        (if (fx= k 1) v (svc/uikernelstate-display st)) (svc/uikernelstate-ring st)
+        (if (fx= k 2) v (svc/uikernelstate-wm st)) (svc/uikernelstate-shell st)
+        (if (fx= k 3) v (svc/uikernelstate-ledger st)) (if (fx= k 4) v (svc/uikernelstate-media st))
+        (if (fx= k 5) v (svc/uikernelstate-focus st)) (svc/uikernelstate-queues st)
+        (if (fx= k 6) v (svc/uikernelstate-gestures st)) (svc/uikernelstate-pub-slots st)
+        (svc/uikernelstate-pubs st) (svc/uikernelstate-pub-ver-seq st) (svc/uikernelstate-reservations st)
+        (svc/uikernelstate-next-ep-resv st) (svc/uikernelstate-outbound st) (svc/uikernelstate-preps st)
+        (if fs? (vec-ref v 1) (svc/uikernelstate-tile-jobs st))
+        (if fs? (vec-ref v 2) (svc/uikernelstate-tile-resident st))
+        (if (fx= k 7) v (svc/uikernelstate-inspector-grants st)) (svc/uikernelstate-next-id st)
+        (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st) (svc/uikernelstate-ref-state st)
+        (svc/uikernelstate-effects st)
+        (if (fx= k 8) v (svc/uikernelstate-pending-draw-id st))
+        (if (fx= k 8) nil (svc/uikernelstate-pending-draw-written st))
+        (if (fx= k 8) nil (svc/uikernelstate-pending-draw-settled st))
+        (svc/uikernelstate-recompose-needed st) nil t
+        (if fs? (vec-ref v 3) (svc/uikernelstate-fs-catalog st)))))
+
+  ;; Update domains, tile-jobs, tile-resident, and fs-catalog on UiKernelState atomically.
+  (def kst-with-fs-sync ((st svc/UiKernelState) (doms any) (tj any) (tr any) (fc (map str any))) -> svc/UiKernelState
+    (kst-set st 9 (vec doms tj tr fc)))
+
+  ;; Replace ScanoutAuthority inside UiKernelState's consent ledger.
+  (def kst-with-sa ((st svc/UiKernelState) (sa con/ScanoutAuthority)) -> svc/UiKernelState
+    (let ((lg0 (svc/uikernelstate-ledger st)))
+      (kst-set st 3
+        (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+          (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+          (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+          (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+          (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0) (con/uiconsentledger-selected-tile lg0)
+          (con/uiconsentledger-tickets lg0) (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+          (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0) (con/uiconsentledger-streaks lg0)
+          (con/uiconsentledger-recent-admits lg0) (con/uiconsentledger-owner-handles lg0)
+          (con/uiconsentledger-req-handles lg0) sa))))
+
+  ;; Extract ScanoutAuthority from UiKernelState.
+  (def kst-sa ((kst svc/UiKernelState)) -> con/ScanoutAuthority
+    (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst)))
+
+  ;; Store updated kst into sv and "svc" key of g.
+  (def g-set-kst ((g (map str any)) (sv uisvc/UiServiceState) (st svc/UiKernelState)) -> (map str any)
+    (put g "svc" (uisvc/os-ui-service-update-kst sv st)))
+
+  ;; Build updated KernelFocusRecord pointing to surface (dom, gen, sid, sep).
+  (def- focus-rec ((foc0 svc/KernelFocusRecord) (dom i64) (gen i64) (sid i64) (sep i64)) -> svc/KernelFocusRecord
+    (svc/make-kernelfocusrecord
+      (svc/kernelfocusrecord-display-epoch foc0) (fx+ (svc/kernelfocusrecord-focus-epoch foc0) 1)
+      dom gen sid sep (fx+ (svc/kernelfocusrecord-route-ver foc0) 1)
+      (svc/kernelfocusrecord-accepted-evidence-gen foc0) (svc/kernelfocusrecord-secure-mode foc0)))
+
+  ;; Derive effective sensor indicator from authoritative os_media broker OR demo latch.
+  (def eff-ind ((kst svc/UiKernelState) (sens i64) (demo-on bool)) -> bool
+    (or (med/os-media-indicator-on-p (svc/uikernelstate-media kst) sens
+                                     (svc/uikernelstate-now-ms kst) (med/INDICATOR-LINGER-MS))
+        demo-on))
+
+  ;; Effective camera indicator state for g and kst.
+  (def g-cam ((g (map str any)) (kst svc/UiKernelState)) -> bool (eff-ind kst (med/SENSOR-CAMERA) (not (null (get g "cam_live")))))
+
+  ;; Effective mic indicator state for g and kst.
+  (def g-mic ((g (map str any)) (kst svc/UiKernelState)) -> bool (eff-ind kst (med/SENSOR-MIC) (not (null (get g "mic_live")))))
+
+  ;; True when scanout is fenced via Lean-verified os_ui_session_sm/os-ui-ssm-fenced-p.
+  (def fenced-p ((g (map str any)) (sa con/ScanoutAuthority)) -> bool
+    (fx= (ssm/os-ui-ssm-fenced-p (if (get g "framed_ro") 1 0)
+                                 (if (con/os-consent-locked-p sa) 3 1)
+                                 (if (con/os-consent-quarantined-p sa) 1 0))
+         1))
+
+  ;; True when session is committed UNLOCKED(1) with pending_handoff==0 via os_ui_session_sm.
+  (def session-unlocked-live-p ((g (map str any)) (kst svc/UiKernelState)) -> bool
+    (let ((sa (kst-sa kst)))
+      (fx= (ssm/os-ui-ssm-unlocked-live-p (if (get g "framed_ro") 1 0)
+                                          (con/scanoutauthority-lock-state sa)
+                                          (if (con/os-consent-quarantined-p sa) 1 0)
+                                          (handoff-code (jm-str g "pending_handoff" "none")))
+           1)))
+
+  ;; Disarm qualified presentation exposure state on active overlay.
+  (def disarm-ov ((g (map str any))) -> (map str any)
+    (merge-map g (map "overlay_presented_ms" 0 "overlay_shown_ms" 0
+                      "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0)))
+
+  ;; Clear active TCB overlay mode and all pending presentation exposure state.
+  (def clear-ov ((g (map str any))) -> (map str any)
+    (merge-map (disarm-ov g) (map "overlay_mode" "none" "overlay_ref" 0 "overlay_open_sub_id" 0)))
+
+  ;; Build active indicator string list for host presentation certificate verification.
+  (def indicator-names ((cam bool) (mic bool)) -> (vec str)
+    (cond ((and cam mic) (vec "camera" "mic")) (cam (vec "camera")) (mic (vec "mic")) (t (vec))))
+
+  ;; Count entries in a small ring key list.
+  (def- key-list-len ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (key-list-len (cdr xs) (fx+ acc 1))))
+
+  ;; Store value v in a bounded MAC-handle ring (odd=host/fbslice, even=app).
+  (def ring-put ((g (map str any)) (seq-k str) (map-k str) (keys-k str) (tag str) (odd? bool) (cap i64) (v any))
+      -> (pair (map str any) i64)
+    (let* ((seq (get g seq-k))
+           (m52 (fxand (mac-handle-52 (get g "host_token") tag seq) 4503599627370494))
+           (hid
+             (cond
+               (odd? (let ((h0 (fxor m52 1))) (if (fx< h0 3) 3 h0)))
+               ((fx= m52 0) 2)
+               (t m52)))
+           (rm0 (put (get g map-k) hid v))
+           (ks0 (append (get g keys-k) (list hid)))
+           (ev (if (fx> (key-list-len ks0 0) cap)
+                 (cons (if (fx= (car ks0) hid) rm0 (del rm0 (car ks0))) (cdr ks0))
+                 (cons rm0 ks0))))
+      (cons (put (put (put g seq-k (fx+ seq 1)) map-k (car ev)) keys-k (cdr ev)) hid)))
+
+  ;; Store a host-only response payload under an odd 52-bit MAC handle (ring max 16).
+  (def put-host-resp ((g (map str any)) (payload str)) -> (pair (map str any) i64)
+    (ring-put g "next_host_rid" "host_resps" "host_resp_keys" "host" t 16 payload))
+
+  ;; Store JSON-encoded map as host-only response.
+  (def host-json ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+    (put-host-resp g (json/stringify m)))
+
+  ;; Store a standard host error response.
+  (def host-err ((g (map str any)) (code str) (detail str)) -> (pair (map str any) i64)
+    (host-json g (map "ok" nil "code" code "detail" detail)))
+
+  ;; Store an app handle binding under an even non-zero 52-bit MAC handle (ring max 64).
+  (def put-app-handle ((g (map str any)) (ep str) (inc i64) (dom str) (gen i64)
+                       (resp-id i64) (clean-err bool) (err-json str)) -> (pair (map str any) i64)
+    (ring-put g "next_app_rid" "app_handles" "app_handle_keys" "app" nil 64 (vec ep inc dom gen resp-id clean-err err-json)))
+
+  ;; Store an app-namespace clean error JSON response under an even MAC handle.
+  (def app-err ((g (map str any)) (ep str) (inc i64) (dom str) (gen i64) (rid i64) (code str) (detail str))
+      -> (pair (map str any) i64)
+    (put-app-handle g ep inc dom gen 0 t
+      (json/stringify (map "ui_version" 1 "req_id" rid "status" code "code" code "detail" detail))))
+
+  ;; Build standard 11-key frame response map shared across boot, unlock, recompose, framed_latch and WM ops.
+  (def frame-resp-map ((sa con/ScanoutAuthority) (sub1 i64) (ag1 i64) (fr (vec any))) -> (map str any)
+    (let ((inds (vec-ref fr 6)))
+      (map "ok" t "lock_state" (con/scanoutauthority-lock-state sa)
+           "qstate" (con/scanoutauthority-qstate sa) "submission_id" sub1 "authority_gen" ag1
+           "strip_verified" (vec-ref fr 5) "fb_w" (vec-ref fr 3) "fb_h" (vec-ref fr 4)
+           "fb_sha256" (vec-ref fr 2) "indicators" inds "required_indicators" inds)))
+
+  ;; Update framebuffer metadata on g from composed frame vector fr.
+  (def g-with-frame ((g (map str any)) (sub1 i64) (ag1 i64) (fr (vec any))) -> (map str any)
+    (merge-map g (map "w" (vec-ref fr 3) "h" (vec-ref fr 4) "sub_id" sub1 "auth_gen" ag1
+                      "fb" (vec-ref fr 1) "fb_sha256" (vec-ref fr 2) "req_inds" (vec-ref fr 6))))
+
+  ;; Find a handle mapped to slot-id in one domain instance's handle map (0 if absent).
+  (def- find-cap-handle-for-slot ((ks (list i64)) (hm (map i64 i64)) (slot-id i64)) -> i64
+    (cond ((null ks) 0) ((fx= (get hm (car ks)) slot-id) (car ks)) (t (find-cap-handle-for-slot (cdr ks) hm slot-id))))
+
+  ;; Authoritatively revoke grant tref from UiKernelState.
+  (def- revoke-grant-in-kst ((st svc/UiKernelState) (tref i64)) -> (pair svc/UiKernelState bool)
+    (let ((gm (svc/uikernelstate-inspector-grants st)))
+      (if (not (has gm tref)) (cons st nil)
+        (let* ((gr (get gm tref)) (odom (svc/uiinspectorgrant-owner-dom gr)) (slid (svc/uiinspectorgrant-slot-id gr))
+               (st-fs (svcio/os-ui-svc-revoke-fs-slot st odom 1 slid))
+               (ct0 (svc/uikernelstate-caps st-fs)) (ik (cat (str odom) ":1"))
+               (hm (if (has (caps/uicaptable-handles ct0) ik) (get (caps/uicaptable-handles ct0) ik) (map)))
+               (ch (find-cap-handle-for-slot (map-keys hm) hm slid))
+               (ct1 (if (and (fx> ch 0) (has (caps/uicaptable-slots ct0) slid)
+                             (not (fx= (caps/uicaprecord-cap-kind (get (caps/uicaptable-slots ct0) slid)) (ui/CAP-DESKTOP-ROOT))))
+                      (let ((rv (caps/os-ui-caps-revoke ct0 odom 1 ch))) (if (res/ok-p rv) (res/ok-val rv) ct0))
+                      ct0)))
+          (cons (kst-set (kst-set st-fs 0 ct1) 7 (del gm tref)) t)))))
+
+  ;; Register demo FS catalog photo rows from a compact table.
+  (def- seed-fs-objs ((st svc/UiKernelState) (rows (list any))) -> svc/UiKernelState
+    (if (null rows) st
+      (let ((r (car rows)))
+        (seed-fs-objs (svcio/os-ui-svc-register-fs-obj st 1 (nth 0 r) (nth 1 r) 1 32 (nth 2 r) (nth 3 r) (nth 4 r) 3 (nth 5 r) 1 t)
+                      (cdr rows)))))
+
+  ;; Seed demo AlienFS user_photos catalog, Inspector demo grants and non-expansion certificates.
+  (def seed-demo-catalog ((st svc/UiKernelState)) -> svc/UiKernelState
+    (let* ((s1 (svcio/os-ui-svc-register-fs-slot st 3 1 10 1 1 t 63 27))
+           (s6 (seed-fs-objs s1 '((1 "cid-photo-1" 1 27 0 "sunrise.png") (2 "cid-photo-2" 1 27 0 "coastline.png")
+                                  (7 "cid-photo-7" 1 27 0 "beach.png") (9 "cid-photo-9" 1 27 0 "mountains.png")
+                                  (99 "cid-secret-99" 3 1 1 "secret.png"))))
+           (s8 (svcio/os-ui-svc-register-grant (svcio/os-ui-svc-register-grant s6 3 1 1 10 0) 6 1 7 77 0)))
+      (svcio/os-ui-svc-set-non-expand (svcio/os-ui-svc-set-non-expand s8 6 1 t) 3 1 t)))
+
+  ;; Mint DESKTOP-ROOT caps for demo apps from table ((dom rights) ...).
+  (def- mint-roots-loop ((ct caps/UiCapTable) (rm (map i64 any)) (lv caps/UiCapLive) (spec (list any)))
+      -> (res/Result caps/UiCapTable str)
+    (if (null spec) (res/Ok ct)
+      (let* ((e (car spec)) (r (caps/os-ui-caps-mint ct (get rm (car e)) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 (car (cdr e)) 2 0)))
+        (if (res/err-p r) (res/Err (res/err-err r)) (mint-roots-loop (caps/uicapminted-table (res/ok-val r)) rm lv (cdr spec))))))
+
+  ;; Safely mint DESKTOP-ROOT caps for demo apps 3, 5, 6, 11 at unlock.
+  (def mint-demo-roots ((st svc/UiKernelState)) -> (res/Result svc/UiKernelState str)
+    (let* ((lv (caps/make-uicaplive (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st) 0))
+           (r (mint-roots-loop (svc/uikernelstate-caps st) (svc/uikernelstate-rows st) lv '((3 1) (5 1) (6 1) (11 0)))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (kst-set st 0 (res/ok-val r))))))
+
+  ;; Bind endpoints from table ((ep dom quota) ...).
+  (def bind-eps-loop ((sv uisvc/UiServiceState) (eps (list any))) -> uisvc/UiServiceState
+    (if (null eps) sv
+      (let ((e (car eps)))
+        (bind-eps-loop (res/ok-val (uisvc/os-ui-service-bind-endpoint sv (nth 0 e) 1 (nth 1 e) 1 (nth 2 e))) (cdr eps)))))
+
+  ;; Bump reset_gen across app endpoints.
+  (def- bump-resets-loop ((sv uisvc/UiServiceState) (eps (list str))) -> uisvc/UiServiceState
+    (if (null eps) sv (bump-resets-loop (uisvc/os-ui-service-bump-reset-gen sv (car eps)) (cdr eps))))
+
+  ;; Bump reset_gen across all 5 app endpoints.
+  (def bump-all-app-resets ((sv uisvc/UiServiceState)) -> uisvc/UiServiceState
+    (bump-resets-loop sv '("alien-files" "alien-browser" "alien-pic" "sec-inspector" "ui-decode")))
+
+  ;; Map domain id to human-readable app title.
+  (def- dom-label ((dom i64)) -> str
+    (cond ((fx= dom 3) "AlienFiles") ((fx= dom 5) "AlienBrowser") ((fx= dom 6) "AlienPic")
+          ((fx= dom 11) "Inspector") ((fx= dom 14) "AlienOS") ((fx= dom 100) "Tab-0 SUB") (t "App")))
+
+  ;; Map domain id to single-char trust mark.
+  (def- dom-mark ((dom i64)) -> str
+    (cond ((fx= dom 14) "S") ((fx= dom 11) "I") ((fx= dom 100) "U") (t "A")))
+
+  ;; Populate surface-id -> (name or mark) map from live UiDisplay surfaces.
+  (def- build-paint-meta-map ((ks (list i64)) (surfs (map i64 disp/Surface)) (marks? bool) (acc (map i64 str)))
+      -> (map i64 str)
+    (if (null ks) acc
+      (let* ((sid (car ks)) (dom (disp/surface-owner-dom (get surfs sid))))
+        (build-paint-meta-map (cdr ks) surfs marks? (put acc sid (if marks? (dom-mark dom) (dom-label dom)))))))
+
+  ;; True when domain dom currently owns a live mapped WINDOW surface.
+  (def- dom-running-p ((ks (list i64)) (surfs (map i64 disp/Surface)) (dom i64)) -> bool
+    (if (null ks) nil
+      (let ((s (get surfs (car ks))))
+        (if (and (fx= (disp/surface-owner-dom s) dom) (fx= (disp/surface-kind s) (ui/KIND-WINDOW)) (disp/surface-mapped s))
+          t (dom-running-p (cdr ks) surfs dom)))))
+
+  ;; Compute launcher tile origin [x0, y0] centered below the 40 px TCB strip.
+  (def- launcher-origin ((cw i64) (ch i64)) -> (vec i64)
+    (let* ((x (fx/ (fx- cw 496) 2)) (y (fx/ (fx- ch 112) 2)))
+      (vec (if (fx< x 8) 8 x) (if (fx< y 64) 64 y))))
+
+  ;; Render the 4 TCB Launcher tiles onto framebuffer fb.
+  (def- render-tiles-loop ((fb paint/UiFramebuffer) (x i64) (y0 i64) (ks (list i64))
+                           (surfs (map i64 disp/Surface)) (specs (list any))) -> paint/UiFramebuffer
+    (if (null specs) fb
+      (let* ((sp (car specs))
+             (f1 (paint/os-paint-render-launcher-tile fb x y0 (nth 0 sp) "" (nth 1 sp) (dom-running-p ks surfs (nth 2 sp)))))
+        (render-tiles-loop f1 (fx+ x 128) y0 ks surfs (cdr specs)))))
+
+  ;; Build overlay card specification [strip-kind title body ok-label cancel-label].
+  (def- tcb-overlay-spec ((ov-mode str) (cam-live bool) (target-ref i64)) -> (vec str)
+    (cond
+      ((equal ov-mode "launcher") (vec "Launcher" "" "" "" ""))
+      ((equal ov-mode "consent_cam") (vec "Consent" "TCB Camera Consent" "Allow AlienPic live camera?" "Allow" "Deny"))
+      ((equal ov-mode "consent_photo") (vec "Consent" "TCB Photo Picker" "Grant sunrise.png to AlienPic?" "Allow" "Deny"))
+      ((equal ov-mode "consent_revoke") (vec "Consent" "TCB Revoke Grant" (cat "Revoke grant ref #" (str target-ref) "?") "Revoke" "Cancel"))
+      ((equal ov-mode "sak_menu")
+       (vec "System Menu" "TCB System Menu (SAK)" (if cam-live "Lock session & stop camera?" "Lock AlienOS desktop now?") "Lock Now" "Cancel"))
+      (t (vec "" "" "" "" ""))))
+
+  ;; Build one strip indicator slot (single call site per disp/os-display-strip-*slot).
+  (def- mk-strip-slot ((k i64) (on? bool) (owner str)) -> disp/UiStripSlot
+    (if on? (disp/os-display-strip-slot k owner) (disp/os-display-strip-idle-slot k)))
+
+  ;; Build UiStrip for compose-viewport.
+  (def- build-strip ((kst svc/UiKernelState) (tcb-only bool) (framed bool) (quar bool) (ov-act bool)
+                     (ov-sp (vec str)) (cam bool) (mic bool)) -> disp/UiStrip
+    (let* ((foc (svc/uikernelstate-focus kst)) (fdom (svc/kernelfocusrecord-dom foc))
+           (fvec (vec fdom (svc/kernelfocusrecord-gen foc) (svc/kernelfocusrecord-surface foc) (svc/kernelfocusrecord-focus-epoch foc)))
+           (slots (list (mk-strip-slot 0 cam "AlienPic") (mk-strip-slot 1 mic "MicFixture")
+                        (mk-strip-slot 2 nil "") (mk-strip-slot 3 nil ""))))
+      (if (or tcb-only ov-act)
+        (disp/os-display-strip-secure
+          (if tcb-only (cond (framed "Read-Only") (quar "Emergency") (t "Lock")) (vec-ref ov-sp 0))
+          "AlienOS" "system" (if tcb-only "System" "TCB") "system" slots fvec)
+        (disp/os-display-strip-normal (if (fx= fdom 0) "AlienOS" (dom-label fdom)) "app" slots fvec))))
+
+  ;; Build UiOverlayPaint for compose-viewport.
+  (def- build-ov ((cw i64) (ch i64) (tcb-only bool) (framed bool) (quar bool) (ov-act bool)
+                  (ov-mode str) (ov-sp (vec str)) (title str) (body str)) -> paint/UiOverlayPaint
+    (let* ((ow (clamp-i (fx- cw 40) (if ov-act 320 240) (if ov-act 440 360)))
+           (oh (if ov-act 148 120)) (ox (fx/ (fx- cw ow) 2)) (oy (fx/ (fx- ch oh) 2))
+           (sys? (or tcb-only (fx> (len title) 0)))
+           (card? (and ov-act (not (equal ov-mode "launcher")))))
+      (if (or sys? card?)
+        (paint/make-uioverlaypaint t ox oy ow oh
+          (if sys? (if (and quar (fx= (len title) 0)) "AlienOS Quarantine" title) (vec-ref ov-sp 1))
+          (if sys? (if (and quar (fx= (len body) 0)) "Emergency TCB takeover" body) (vec-ref ov-sp 2))
+          (if sys? (cond (framed "Read-Only") (quar "Emergency") (t "Unlock")) (vec-ref ov-sp 3))
+          (if sys? "Cancel" (vec-ref ov-sp 4)))
+        (paint/os-paint-overlay-none))))
+
+  ;; Compose and seal a verified framebuffer at viewport (w, h).
+  (def compose-viewport ((kst svc/UiKernelState) (w i64) (h i64) (sub-id i64) (auth-gen i64)
+                         (title str) (body str) (framed bool) (locked bool) (cam-ind bool) (mic-ind bool)
+                         (ov-mode str) (ov-ref i64)) -> (vec any)
+    (let* ((d0 (svc/uikernelstate-display kst))
+           (cw (clamp-i w 512 (disp/uidisplay-screen-w d0)))
+           (ch (clamp-i h 200 (disp/uidisplay-screen-h d0)))
+           (cam (eff-ind kst (med/SENSOR-CAMERA) cam-ind)) (mic (eff-ind kst (med/SENSOR-MIC) mic-ind))
+           (sc0 (disp/os-display-scene d0)) (quar (con/os-consent-quarantined-p (kst-sa kst)))
+           (tcb-only (or locked framed quar))
+           (ov-act (and (not tcb-only) (not (equal ov-mode "none")) (fx> (len ov-mode) 0)))
+           (ov-sp (if ov-act (tcb-overlay-spec ov-mode cam ov-ref) (vec "" "" "" "" "")))
+           (sc (if tcb-only (disp/make-uiscene cw ch (disp/uiscene-strip-h sc0) nil (map) (map))
+                 (disp/make-uiscene cw ch (disp/uiscene-strip-h sc0) (disp/uiscene-paints sc0)
+                                    (disp/uiscene-geom-eps sc0) (disp/uiscene-surfaces sc0))))
+           (surfs (disp/uidisplay-surfaces d0)) (sks (map-keys surfs))
+           (st-strip (build-strip kst tcb-only framed quar ov-act ov-sp cam mic))
+           (ov (build-ov cw ch tcb-only framed quar ov-act ov-mode ov-sp title body))
+           (meta (if tcb-only (paint/make-uipaintmeta (map) (map) 0 nil)
+                   (paint/make-uipaintmeta (build-paint-meta-map sks surfs nil (map))
+                                           (build-paint-meta-map sks surfs t (map))
+                                           (svc/kernelfocusrecord-surface (svc/uikernelstate-focus kst)) nil)))
+           (rs (paint/os-paint-compose-and-seal d0 sc meta st-strip "12:00" ov 118692607 sub-id auth-gen)))
+      (if (res/err-p rs) (vec nil "" "" cw ch nil (vec) (res/err-err rs))
+        (let* ((sf (res/ok-val rs)) (fb0 (paint/uisealedframe-fb sf))
+               (is-lnch (and ov-act (equal ov-mode "launcher")))
+               (fb1 (if is-lnch
+                      (let ((org (launcher-origin cw ch)))
+                        (render-tiles-loop fb0 (vec-ref org 0) (vec-ref org 1) sks surfs
+                          '(("AlienFiles" t 3) ("AlienPic" nil 6) ("Inspector" nil 11) ("AlienBrowser" nil 5))))
+                      fb0))
+               (ver1 (if is-lnch (paint/os-paint-strip-verify fb1 (disp/uiscene-strip-h sc) st-strip "12:00")
+                       (paint/uisealedframe-strip-verified sf)))
+               (px (paint/uiframebuffer-pixels fb1))
+               (raw (bytes-from-tvec px 0 (u8-vec-len px))))
+          (vec t raw (prof/os-ui-prof-bytes-to-hex (sha256 raw)) cw ch ver1 (indicator-names cam mic) "")))))
+
+  ;; Synchronously repaint kernel framebuffer pixels after a watchdog lock or in-session quarantine fence.
+  (def repaint-fb-now ((g (map str any)) (kst svc/UiKernelState) (lock-handoff bool)) -> (map str any)
+    (let* ((w (get g "w")) (h (get g "h"))
+           (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
+           (sa (kst-sa kst))
+           (fs-ph (dfs/desktopfsstate-mount-phase (get g "fs")))
+           (fs-q (or (equal fs-ph "quarantined_in_session") (equal fs-ph "quarantined_ro")))
+           (locked-now (or lock-handoff fs-q (con/os-consent-locked-p sa) (con/os-consent-quarantined-p sa)))
+           (ttl (cond (fs-q "AlienOS Quarantine") (locked-now "AlienOS Locked") (t "")))
+           (bdy (cond (fs-q "Filesystem quarantined") (locked-now "Enter fixture passphrase") (t "")))
+           (fr (compose-viewport kst w h sub1 ag1 ttl bdy (not (null (get g "framed_ro"))) locked-now nil nil "none" 0))
+           (g0 (if lock-handoff
+                 (merge-map g (map "pending_handoff" "lock" "handoff_sub_id" sub1 "handoff_auth_gen" ag1))
+                 g)))
+      (if (not (vec-ref fr 0)) g0 (g-with-frame g0 sub1 ag1 fr))))
+
+  ;; Recompose unlocked desktop framebuffer after WM or TCB overlay update and merge extra map.
+  (def- recompose-and-reply ((g (map str any)) (kst svc/UiKernelState) (bump-ag bool) (extra (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((ovm (jm-str g "overlay_mode" "none")) (sub1 (fx+ (get g "sub_id") 1))
+           (ag1 (if bump-ag (fx+ (get g "auth_gen") 1) (get g "auth_gen")))
+           (fr (compose-viewport kst (get g "w") (get g "h") sub1 ag1 "" "" nil nil
+                                 (g-cam g kst) (g-mic g kst) ovm (jm-i64 g "overlay_ref" 0))))
+      (if (not (vec-ref fr 0)) (host-err g "ERR_STATE" (vec-ref fr 7))
+        (host-json (g-with-frame g sub1 ag1 fr)
+                   (merge-map (put (frame-resp-map (kst-sa kst) sub1 ag1 fr) "overlay_mode" ovm) extra)))))
+
+  ;; Serialize z-ordered live surfaces from UiDisplay for canvas hit-testing and inspection.
+  (def- serialize-windows ((ids (list i64)) (surfs (map i64 disp/Surface)) (fsid i64) (acc (vec any))) -> (vec any)
+    (if (null ids) acc
+      (let* ((sid (car ids)) (s (get surfs sid)))
+        (if (or (not (disp/surface-mapped s)) (disp/surface-minimized s))
+          (serialize-windows (cdr ids) surfs fsid acc)
+          (serialize-windows (cdr ids) surfs fsid
+            (vec-push acc (map "sid" sid "dom" (disp/surface-owner-dom s)
+                               "label" (dom-label (disp/surface-owner-dom s))
+                               "kind" (disp/surface-kind s) "parent_id" (disp/surface-parent-id s)
+                               "x" (disp/surface-x s) "y" (disp/surface-y s)
+                               "w" (disp/surface-w s) "h" (disp/surface-h s)
+                               "title_y" (fx- (disp/surface-y s) (disp/UI-TITLE-H))
+                               "title_h" (disp/UI-TITLE-H) "focused" (fx= sid fsid))))))))
+
+  ;; Serialize live active Inspector grants directly from UiKernelState.
+  (def- serialize-grants-loop ((ks (list i64)) (gm (map i64 svc/UiInspectorGrant)) (acc (vec any))) -> (vec any)
+    (if (null ks) acc
+      (let* ((ref (car ks)) (gr (get gm ref)))
+        (if (not (svc/uiinspectorgrant-active gr))
+          (serialize-grants-loop (cdr ks) gm acc)
+          (serialize-grants-loop (cdr ks) gm
+            (vec-push acc (map "ref_id" ref "owner_dom" (svc/uiinspectorgrant-owner-dom gr)
+                               "owner" (dom-label (svc/uiinspectorgrant-owner-dom gr))
+                               "slot_id" (svc/uiinspectorgrant-slot-id gr) "kind" "file_slot")))))))
+
+  ;; Build launcher tile hit-test geometry list matching render-tiles-loop.
+  (def- launcher-tiles-json ((x i64) (y0 i64) (specs (list any)) (acc (vec any))) -> (vec any)
+    (if (null specs) acc
+      (let ((sp (car specs)))
+        (launcher-tiles-json (fx+ x 128) y0 (cdr specs)
+          (vec-push acc (map "id" (car sp) "label" (car (cdr sp)) "x" x "y" y0 "w" 112 "h" 112))))))
+
+  ;; Handle host_windows: redact windows/grants/photo/overlay when fenced.
+  (def- do-host-windows ((g (map str any)) (kst svc/UiKernelState)) -> (pair (map str any) i64)
+    (let* ((cw (get g "w")) (ch (get g "h")) (cam (g-cam g kst)) (mic (g-mic g kst)))
+      (if (fenced-p g (kst-sa kst))
+        (host-json g (map "ok" t "fenced" t "w" cw "h" ch "focused_sid" 0 "windows" (vec)
+                          "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_presented_ms" 0 "overlay_ref" 0
+                          "overlay_rect" (map "x" 0 "y" 0 "w" 0 "h" 0 "ok_x" 0 "ok_y" 0 "ok_w" 0 "ok_h" 0
+                                              "cancel_x" 0 "cancel_y" 0 "cancel_w" 0 "cancel_h" 0)
+                          "launcher_tiles" (vec) "cam_live" cam "mic_live" mic "spk_chimes" 0
+                          "photo_granted" (json/json-false) "grants" (vec)))
+        (let* ((d0 (svc/uikernelstate-display kst)) (fsid (svc/kernelfocusrecord-surface (svc/uikernelstate-focus kst)))
+               (ow (clamp-i (fx- cw 40) 320 440)) (oh 148) (ox (fx/ (fx- cw ow) 2)) (oy (fx/ (fx- ch oh) 2))
+               (org (launcher-origin cw ch)) (gm (svc/uikernelstate-inspector-grants kst))
+               (gs0 (serialize-grants-loop (map-keys gm) gm (vec)))
+               (gs1 (if cam (vec-push gs0 (map "ref_id" 900 "owner_dom" 6 "owner" "AlienPic" "slot_id" 900 "kind" "camera_live")) gs0))
+               (pms (jm-i64 g "overlay_presented_ms" 0)))
+          (host-json g (map "ok" t "fenced" (json/json-false) "w" cw "h" ch "focused_sid" fsid
+                            "windows" (serialize-windows (disp/os-display-stack-order d0) (disp/uidisplay-surfaces d0) fsid (vec))
+                            "overlay_mode" (jm-str g "overlay_mode" "none") "overlay_shown_ms" pms "overlay_presented_ms" pms
+                            "overlay_ref" (jm-i64 g "overlay_ref" 0)
+                            "overlay_rect" (map "x" ox "y" oy "w" ow "h" oh
+                                                "ok_x" (fx+ ox 16) "ok_y" (fx- (fx+ oy oh) 40) "ok_w" 120 "ok_h" 28
+                                                "cancel_x" (fx- (fx+ ox ow) 136) "cancel_y" (fx- (fx+ oy oh) 40) "cancel_w" 120 "cancel_h" 28)
+                            "launcher_tiles" (launcher-tiles-json (vec-ref org 0) (vec-ref org 1)
+                                               '(("alien-files" "AlienFiles") ("alien-pic" "AlienPic")
+                                                 ("sec-inspector" "Inspector") ("alien-browser" "AlienBrowser")) (vec))
+                            "cam_live" cam "mic_live" mic "spk_chimes" (jm-i64 g "spk_chimes" 0)
+                            "photo_granted" (jm-str g "photo_granted" "") "grants" gs1))))))
+
+  ;; Configure, ack and optionally commit initial compact frame for a newly created surface.
+  (def- cfg-ack-commit ((d0 disp/UiDisplay) (sid i64) (dom i64) (raw str) (now-us i64)) -> (res/Result disp/UiDisplay str)
+    (let* ((d1 (res/ok-val (disp/os-display-configure d0 sid)))
+           (sf (res/ok-val (disp/os-display-surface d1 sid)))
+           (d2 (res/ok-val (disp/os-display-ack-configure d1 sid (disp/surface-configure-seq sf)))))
+      (if (fx> (len raw) 0) (disp/os-display-commit-compact d2 sid dom 1 1 raw now-us) (res/Ok d2))))
+
+  ;; Handle host_wm_focus: raise window sid to top of z-order, update KernelFocusRecord and recompose.
+  (def- do-host-wm-focus ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((sid (jm-i64 m "sid" 0)) (d0 (svc/uikernelstate-display kst)) (sr (disp/os-display-surface d0 sid)))
+      (if (res/err-p sr) (host-err g "ERR_ARG" (res/err-err sr))
+        (let* ((s (res/ok-val sr))
+               (root-sid (if (and (fx= (disp/surface-kind s) (ui/KIND-SUB)) (fx> (disp/surface-parent-id s) 0))
+                           (disp/surface-parent-id s) sid))
+               (rs (disp/os-display-surface d0 root-sid)))
+          (if (res/err-p rs) (host-err g "ERR_ARG" (res/err-err rs))
+            (let* ((sf (res/ok-val rs)) (rw (wm/os-wm-focus-window (svc/uikernelstate-wm kst) d0 root-sid t)))
+              (if (res/err-p rw) (host-err g "ERR_STATE" (res/err-err rw))
+                (let* ((step (res/ok-val rw))
+                       (foc1 (focus-rec (svc/uikernelstate-focus kst) (disp/surface-owner-dom sf) (disp/surface-owner-gen sf)
+                                        root-sid (disp/surface-surf-epoch sf)))
+                       (st1 (kst-set (kst-set (kst-set kst 1 (wm/uiwmstep-display step)) 2 (wm/uiwmstep-wm step)) 5 foc1))
+                       (g1 (g-set-kst g sv st1))
+                       (ex (map "focused_sid" root-sid "focused_dom" (disp/surface-owner-dom sf))))
+                  (if (jm-bool m "no_compose" nil) (host-json g1 (put ex "ok" t)) (recompose-and-reply g1 st1 nil ex))))))))))
+
+  ;; Handle host_wm_move: clamp (x, y) strictly below the 40 px TCB strip and inside profile/viewport.
+  (def- do-host-wm-move ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((sid (jm-i64 m "sid" 0)) (d0 (svc/uikernelstate-display kst))
+           (cw (let ((v (get g "w")) (s0 (disp/uidisplay-screen-w d0))) (if (fx< v s0) v s0)))
+           (ch (let ((v (get g "h")) (s0 (disp/uidisplay-screen-h d0))) (if (fx< v s0) v s0)))
+           (sr (disp/os-display-surface d0 sid)))
+      (if (res/err-p sr) (host-err g "ERR_ARG" (res/err-err sr))
+        (let* ((s (res/ok-val sr)) (sw (disp/surface-w s)) (sh (disp/surface-h s))
+               (top-min (fx+ (disp/uidisplay-strip-h d0) (disp/UI-TITLE-H)))
+               (nx (clamp-i (jm-i64 m "x" (disp/surface-x s)) 0 (let ((v (fx- cw sw))) (if (fx< v 0) 0 v))))
+               (ny (clamp-i (jm-i64 m "y" (disp/surface-y s)) top-min (let ((v (fx- ch sh))) (if (fx< v top-min) top-min v))))
+               (rg (disp/os-display-set-geometry d0 sid nx ny sw sh)))
+          (if (res/err-p rg) (host-err g "ERR_ARG" (res/err-err rg))
+            (let* ((st1 (kst-set kst 1 (res/ok-val rg))) (g1 (g-set-kst g sv st1))
+                   (ex (map "sid" sid "x" nx "y" ny "w" sw "h" sh)))
+              (if (jm-bool m "no_compose" nil) (host-json g1 (put ex "ok" t)) (recompose-and-reply g1 st1 nil ex))))))))
+
+  ;; Find bound dom=100 SUB surface id for AlienBrowser parent window psid (0 if none).
+  (def- find-browser-sub ((ks (list i64)) (bs (map i64 i64)) (psid i64)) -> i64
+    (cond ((null ks) 0) ((fx= (get bs (car ks)) psid) (car ks)) (t (find-browser-sub (cdr ks) bs psid))))
+
+  ;; Recreate bound dom=100 KIND-SUB child inside resized dom=5 AlienBrowser window.
+  (def- rebind-browser-sub ((d0 disp/UiDisplay) (psid i64) (sx i64) (sy i64) (nw i64) (nh i64)
+                            (raw str) (now-us i64)) -> (res/Result (vec any) str)
+    (let* ((sub-w (let ((v (fx- nw 20))) (if (fx< v 120) 120 v)))
+           (sub-h (let ((v (fx- nh 76))) (if (fx< v 60) 60 v)))
+           (rs (disp/os-display-create-sub d0 psid 100 1 (ui/KIND-SUB) 5 8 (fx+ sx 10) (fx+ sy 50) sub-w sub-h)))
+      (if (res/err-p rs) (res/Err (res/err-err rs))
+        (let* ((made (res/ok-val rs)) (nsid (disp/uisurfacemade-surface-id made))
+               (rc (cfg-ack-commit (disp/uisurfacemade-display made) nsid 100 raw now-us)))
+          (if (res/err-p rc) (res/Err (res/err-err rc)) (res/Ok (vec (res/ok-val rc) nsid sub-w sub-h)))))))
+
+  ;; Handle host_wm_resize: clamp (w, h) to valid bounds below TCB strip and preserve bound dom=100 SUB geometry.
+  (def- do-host-wm-resize ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (if (not (equal (jm-str g "overlay_mode" "none") "none"))
+      (host-err g "ERR_STATE" "active overlay refuses resize")
+      (let* ((sid (jm-i64 m "sid" 0)) (d0 (svc/uikernelstate-display kst))
+             (cw (let ((v (get g "w")) (s0 (disp/uidisplay-screen-w d0))) (if (fx< v s0) v s0)))
+             (ch (let ((v (get g "h")) (s0 (disp/uidisplay-screen-h d0))) (if (fx< v s0) v s0)))
+             (sr (disp/os-display-surface d0 sid)))
+        (if (res/err-p sr) (host-err g "ERR_ARG" (res/err-err sr))
+          (let* ((s (res/ok-val sr)) (sx (disp/surface-x s)) (sy (disp/surface-y s))
+                 (avail-w (fx- cw sx)) (avail-h (fx- ch sy)))
+            (if (or (fx< avail-w 320) (fx< avail-h 150)) (host-err g "ERR_ARG" "insufficient viewport room")
+              (let* ((nw (clamp-i (jm-i64 m "w" (disp/surface-w s)) 320 avail-w))
+                     (nh (clamp-i (jm-i64 m "h" (disp/surface-h s)) 150 avail-h))
+                     (bs0 (get g "browser_subs")) (old-sub (find-browser-sub (map-keys bs0) bs0 sid))
+                     (d1 (if (fx> old-sub 0) (let ((rd (disp/os-display-destroy d0 old-sub))) (if (res/ok-p rd) (res/ok-val rd) d0)) d0))
+                     (rg (disp/os-display-set-geometry d1 sid sx sy nw nh)))
+                (if (res/err-p rg) (host-err g "ERR_ARG" (res/err-err rg))
+                  (let* ((d2 (res/ok-val rg)) (sf2 (res/ok-val (disp/os-display-surface d2 sid)))
+                         (ncfg (disp/surface-configure-seq sf2))
+                         (d3 (if (fx= (disp/surface-owner-dom sf2) 11)
+                               (let ((ra (disp/os-display-ack-configure d2 sid ncfg))) (if (res/ok-p ra) (res/ok-val ra) d2))
+                               d2))
+                         (sub-res (if (fx> old-sub 0)
+                                    (rebind-browser-sub d3 sid sx sy nw nh (jm-str m "sub_compact" "")
+                                                        (fx* (svc/uikernelstate-now-ms kst) 1000))
+                                    (res/Ok (vec d3 0 0 0)))))
+                    (if (res/err-p sub-res) (host-err g "ERR_STATE" (res/err-err sub-res))
+                      (let* ((svv (res/ok-val sub-res)) (nsid (vec-ref svv 1))
+                             (bs1 (if (fx> nsid 0) (put (del bs0 old-sub) nsid sid) bs0))
+                             (st1 (kst-set kst 1 (vec-ref svv 0)))
+                             (g1 (put (g-set-kst g sv st1) "browser_subs" bs1))
+                             (ex (map "sid" sid "x" sx "y" sy "w" nw "h" nh "configure_seq" ncfg
+                                      "sub_sid" nsid "sub_w" (vec-ref svv 2) "sub_h" (vec-ref svv 3))))
+                        (if (jm-bool m "no_compose" nil) (host-json g1 (put ex "ok" t)) (recompose-and-reply g1 st1 nil ex)))))))))))))
+
+  ;; Remove browser SUB bindings whose sub_sid or parent_sid equals closed sid.
+  (def- prune-browser-subs ((ks (list i64)) (bs (map i64 i64)) (dead-sid i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks) acc
+      (let* ((k (car ks)) (p (get bs k)))
+        (prune-browser-subs (cdr ks) bs dead-sid (if (or (fx= k dead-sid) (fx= p dead-sid)) acc (put acc k p))))))
+
+  ;; Pick topmost remaining mapped WINDOW surface id after closing a window (0 if none).
+  (def- top-window-sid ((ids (list i64)) (surfs (map i64 disp/Surface)) (best i64)) -> i64
+    (if (null ids) best
+      (let* ((sid (car ids)) (s (get surfs sid)))
+        (top-window-sid (cdr ids) surfs (if (and (fx= (disp/surface-kind s) (ui/KIND-WINDOW)) (disp/surface-mapped s)) sid best)))))
+
+  ;; Handle host_wm_close: destroy window (and SUB children) via UiDisplay, prune SUB bindings, update focus and recompose.
+  (def- do-host-wm-close ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((sid (jm-i64 m "sid" 0)) (rd (disp/os-display-destroy (svc/uikernelstate-display kst) sid)))
+      (if (res/err-p rd) (host-err g "ERR_ARG" (res/err-err rd))
+        (let* ((d1 (res/ok-val rd))
+               (nsid (top-window-sid (disp/os-display-stack-order d1) (disp/uidisplay-surfaces d1) 0))
+               (foc0 (svc/uikernelstate-focus kst))
+               (foc1 (if (fx> nsid 0)
+                       (let ((sf (get (disp/uidisplay-surfaces d1) nsid)))
+                         (focus-rec foc0 (disp/surface-owner-dom sf) (disp/surface-owner-gen sf) nsid (disp/surface-surf-epoch sf)))
+                       (focus-rec foc0 0 0 0 0)))
+               (st1 (kst-set (kst-set (kst-set kst 1 d1) 2 (wm/os-wm-on-destroy (svc/uikernelstate-wm kst) sid)) 5 foc1))
+               (bs0 (get g "browser_subs")))
+          (recompose-and-reply (put (g-set-kst g sv st1) "browser_subs" (prune-browser-subs (map-keys bs0) bs0 sid (map)))
+                               st1 nil (map "closed_sid" sid "focused_sid" nsid))))))
+
+  ;; Handle host_mint_gesture: sync watchdog gap and mint a fresh kernel gesture token for (dom, gen).
+  (def- do-host-mint-gesture ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((kst0 (car (svcops/os-ui-svc-check-watchdog-gap kst (svc/uikernelstate-now-ms kst) (svc/uikernelstate-wall-ms kst) 1000)))
+           (foc (svc/uikernelstate-focus kst0))
+           (gm (inp/os-input-gesture-mint (svc/uikernelstate-gestures kst0) (svc/uikernelstate-boot-id kst0)
+                                          (jm-i64 m "dom" 3) (jm-i64 m "gen" 1) (jm-i64 m "sid" 0)
+                                          (svc/kernelfocusrecord-focus-epoch foc) (svc/uikernelstate-display-epoch kst0)
+                                          (svc/uikernelstate-now-ms kst0) (fx+ (get g "input_count") 1))))
+      (host-json (g-set-kst g sv (kst-set kst0 6 (inp/uitokenminted-gestures gm)))
+                 (map "ok" t "gesture" (inp/uitokenminted-handle gm)))))
+
+  ;; Handle host_create_inspector_window: TCB creates dom=11 Inspector window and commits its initial compact frame.
+  (def- do-host-create-inspector ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((cw (get g "w")) (ch (get g "h")) (d0 (svc/uikernelstate-display kst))
+           (ww (jm-i64 m "w" 400)) (wh (jm-i64 m "h" 250))
+           (top-min (fx+ (disp/uidisplay-strip-h d0) (disp/UI-TITLE-H)))
+           (nx (clamp-i (jm-i64 m "x" 60) 0 (if (fx> cw ww) (fx- cw ww) 0)))
+           (ny (clamp-i (jm-i64 m "y" 92) top-min (if (fx> ch (fx+ top-min wh)) (fx- ch wh) top-min)))
+           (rw (disp/os-display-create-window d0 11 1 2 nx ny ww wh)))
+      (if (res/err-p rw) (host-err g "ERR_STATE" (res/err-err rw))
+        (let* ((made (res/ok-val rw)) (sid (disp/uisurfacemade-surface-id made))
+               (rc (cfg-ack-commit (disp/uisurfacemade-display made) sid 11 (jm-str m "compact" "")
+                                   (fx* (svc/uikernelstate-now-ms kst) 1000))))
+          (if (res/err-p rc) (host-err g "ERR_ARG" (res/err-err rc))
+            (let* ((d3 (res/ok-val rc)) (sf (res/ok-val (disp/os-display-surface d3 sid)))
+                   (foc1 (focus-rec (svc/uikernelstate-focus kst) 11 1 sid (disp/surface-surf-epoch sf)))
+                   (st1 (kst-set (kst-set kst 1 d3) 5 foc1)))
+              (recompose-and-reply (g-set-kst g sv st1) st1 nil (map "sid" sid "x" nx "y" ny "w" ww "h" wh))))))))
+
+  ;; True when sid is an explicitly bound dom=100 KIND-SUB whose live parent is a mapped dom=5 KIND-WINDOW.
+  (def- browser-sub-bound-p ((g (map str any)) (d0 disp/UiDisplay) (sid i64) (s disp/Surface)) -> bool
+    (let ((bs (get g "browser_subs")))
+      (if (or (not (fx= (disp/surface-owner-dom s) 100)) (not (fx= (disp/surface-kind s) (ui/KIND-SUB))) (not (has bs sid)))
+        nil
+        (let* ((pid (get bs sid)) (pr (disp/os-display-surface d0 pid)))
+          (and (fx= (disp/surface-parent-id s) pid) (res/ok-p pr)
+               (let ((p (res/ok-val pr)))
+                 (and (fx= (disp/surface-owner-dom p) 5) (fx= (disp/surface-kind p) (ui/KIND-WINDOW)) (disp/surface-mapped p))))))))
+
+  ;; Handle host_create_browser_sub: verify parent_sid is a live dom=5 KIND-WINDOW, bind sub_sid -> parent_sid.
+  (def- do-host-create-browser-sub ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((psid (jm-i64 m "parent_sid" 0)) (d0 (svc/uikernelstate-display kst)) (pr (disp/os-display-surface d0 psid)))
+      (if (or (res/err-p pr)
+              (let ((p (res/ok-val pr)))
+                (or (not (fx= (disp/surface-owner-dom p) 5)) (not (fx= (disp/surface-kind p) (ui/KIND-WINDOW))) (not (disp/surface-mapped p)))))
+        (host-err g "ERR_PERM" "parent_sid must be live dom=5 WINDOW")
+        (let* ((p (res/ok-val pr))
+               (sw (jm-i64 m "w" (fx- (disp/surface-w p) 20))) (sh (jm-i64 m "h" (fx- (disp/surface-h p) 64)))
+               (rs (disp/os-display-create-sub d0 psid 100 1 (ui/KIND-SUB) 5 8
+                     (fx+ (disp/surface-x p) (jm-i64 m "rel_x" 10)) (fx+ (disp/surface-y p) (jm-i64 m "rel_y" 54)) sw sh)))
+          (if (res/err-p rs) (host-err g "ERR_STATE" (res/err-err rs))
+            (let* ((made (res/ok-val rs)) (sub-sid (disp/uisurfacemade-surface-id made))
+                   (rc (cfg-ack-commit (disp/uisurfacemade-display made) sub-sid 100 (jm-str m "compact" "")
+                                       (fx* (svc/uikernelstate-now-ms kst) 1000))))
+              (if (res/err-p rc) (host-err g "ERR_ARG" (res/err-err rc))
+                (let* ((st1 (kst-set kst 1 (res/ok-val rc)))
+                       (g1 (put (g-set-kst g sv st1) "browser_subs" (put (get g "browser_subs") sub-sid psid)))
+                       (ex (map "sub_sid" sub-sid "parent_sid" psid "c_in_mask" 0 "owner_dom" 100 "w" sw "h" sh)))
+                  (if (jm-bool m "no_compose" nil) (host-json g1 (put ex "ok" t)) (recompose-and-reply g1 st1 nil ex))))))))))
+
+  ;; Handle host_commit_tcb_frame: allow dom=11 Inspector window or bound dom=100 KIND-SUB.
+  (def- do-host-commit-tcb-frame ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((sid (jm-i64 m "sid" 0)) (fseq (jm-i64 m "seq" 2))
+           (d0 (svc/uikernelstate-display kst)) (sr (disp/os-display-surface d0 sid)))
+      (if (res/err-p sr) (host-err g "ERR_ARG" (res/err-err sr))
+        (let* ((s (res/ok-val sr)) (dom (disp/surface-owner-dom s)))
+          (if (not (or (and (fx= dom 11) (fx= (disp/surface-kind s) (ui/KIND-WINDOW))) (browser-sub-bound-p g d0 sid s)))
+            (host-err g "ERR_PERM" "requires dom=11 window or bound dom=100 SUB")
+            (let ((rc (disp/os-display-commit-compact d0 sid dom 1 fseq (jm-str m "compact" "")
+                                                      (fx* (svc/uikernelstate-now-ms kst) 1000))))
+              (if (res/err-p rc) (host-err g "ERR_ARG" (res/err-err rc))
+                (let ((st1 (kst-set kst 1 (res/ok-val rc))))
+                  (recompose-and-reply (g-set-kst g sv st1) st1 nil (map "sid" sid "seq" fseq))))))))))
+
+  ;; Handle host_overlay_open: open TCB overlay and record overlay_open_sub_id (uses os_ui_session_sm clock guard).
+  (def- do-host-overlay-open ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((mode (jm-str m "mode" "none")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (jm-i64 m "now_ms" cur-now)))
+      (cond
+        ((not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms now-ms) 1)) (host-err g "ERR_ARG" "non-monotonic now_ms"))
+        ((null (member mode '("none" "launcher" "consent_cam" "consent_photo" "consent_revoke" "sak_menu")))
+         (host-err g "ERR_ARG" "unknown overlay mode"))
+        (t
+         (let* ((st1 (svcio/os-ui-svc-set-time kst now-ms now-ms)) (is-none (equal mode "none"))
+                (next-sub (if is-none 0 (fx+ (get g "sub_id") 1)))
+                (g1 (if is-none
+                      (g-set-kst (clear-ov g) sv st1)
+                      (merge-map (g-set-kst (disarm-ov g) sv st1)
+                                 (map "overlay_mode" mode "overlay_ref" (jm-i64 m "target_ref" 0)
+                                      "overlay_open_sub_id" next-sub "overlay_last_alive_ms" now-ms)))))
+           (recompose-and-reply g1 st1 t (map "overlay_open_sub_id" next-sub "overlay_presented_ms" 0
+                                              "overlay_shown_ms" 0 "exposure_delay_ms" 400)))))))
+
+  ;; Revoke all media permits, clear demo cam toggle, update svc on g and recompose with extra fields.
+  (def- stop-cam-and-reply ((g0 (map str any)) (sv uisvc/UiServiceState) (st1 svc/UiKernelState) (extra (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((st2 (kst-set st1 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media st1))))
+           (cam2 (eff-ind st2 (med/SENSOR-CAMERA) nil))
+           (g1 (put (put (g-set-kst g0 sv st2) "cam_live" nil) "req_inds" (indicator-names cam2 (g-mic g0 st2)))))
+      (recompose-and-reply g1 st2 t (put (put extra "permit_revoked" t) "cam_live" cam2))))
+
+  ;; Apply an authorized positive TCB overlay action and recompose.
+  (def- apply-overlay-positive ((g0 (map str any)) (sv uisvc/UiServiceState) (st1 svc/UiKernelState)
+                                (ovm str) (act str) (item str) (tref i64)) -> (pair (map str any) i64)
+    (cond
+      ((equal ovm "launcher") (recompose-and-reply g0 st1 t (map "decision" "launch" "launch_app" item)))
+      ((equal ovm "consent_cam")
+       (let ((g1 (put (put g0 "cam_live" t) "req_inds" (indicator-names t (g-mic g0 st1)))))
+         (recompose-and-reply g1 st1 t (map "decision" "allowed" "cam_live" t))))
+      ((equal ovm "consent_photo")
+       (let ((photo (if (fx> (len item) 0) item "sunrise.png")))
+         (recompose-and-reply (put g0 "photo_granted" photo) st1 t (map "decision" "allowed" "photo_granted" photo))))
+      ((equal ovm "consent_revoke")
+       (if (fx= tref 900)
+         (stop-cam-and-reply g0 sv st1 (map "decision" "revoked" "revoked_ref" 900))
+         (let ((rv (revoke-grant-in-kst st1 tref)))
+           (if (not (cdr rv)) (host-err g0 "ERR_PERM" "unknown grant ref")
+             (let ((st2 (car rv)))
+               (recompose-and-reply (g-set-kst g0 sv st2) st2 t
+                                    (map "decision" "revoked" "revoked_ref" tref "cam_live" (g-cam g0 st2))))))))
+      ((equal ovm "sak_menu")
+       (cond
+         ((equal act "stop_cam") (stop-cam-and-reply g0 sv st1 (map "decision" "stop_cam")))
+         ((equal act "open_inspector") (recompose-and-reply g0 st1 t (map "decision" "open_inspector" "launch_app" "sec-inspector")))
+         (t (recompose-and-reply g0 st1 t (map "decision" "sak_lock")))))
+      (t (recompose-and-reply g0 st1 t (map "decision" "closed")))))
+
+  ;; Handle host_overlay_action: enforce Root 6 exposure delay via os_ui_session_sm/os-ui-ssm-overlay-action-ok.
+  (def- do-host-overlay-action ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+      -> (pair (map str any) i64)
+    (let* ((act (jm-str m "action" "cancel")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (jm-i64 m "now_ms" cur-now))
+           (ovm (jm-str g "overlay_mode" "none")) (pres-ms (jm-i64 g "overlay_presented_ms" 0))
+           (req-ve (jm-i64 m "view_epoch" 0)) (is-cancel (or (equal act "cancel") (equal act "deny")))
+           (la-ms (jm-i64 g "overlay_last_alive_ms" now-ms))
+           (pag (jm-i64 g "overlay_presented_auth_gen" 0)) (cag (get g "auth_gen"))
+           (pve (jm-i64 g "overlay_presented_view_epoch" 0)))
+      (cond
+        ((not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms now-ms) 1)) (host-err g "ERR_ARG" "non-monotonic now_ms"))
+        ((equal ovm "none") (host-err g "ERR_STATE" "no active TCB overlay"))
+        ((not (fx= (ssm/os-ui-ssm-overlay-action-ok 1 (if is-cancel 1 0) now-ms la-ms pres-ms pag cag req-ve pve) 1))
+         (cond
+           ((fx> (fx- now-ms la-ms) 1000)
+            (host-err (put (disarm-ov g) "overlay_open_sub_id" (fx+ (get g "sub_id") 1)) "ERR_STATE" "scheduling gap disarmed overlay exposure"))
+           ((or (fx<= pres-ms 0) (not (fx= pag cag)) (not (fx= req-ve pve)) (fx< req-ve 1))
+            (host-err g "ERR_STATE" "overlay not qualifiedly presented"))
+           (t (host-err g "ERR_STATE" "Root 6 exposure delay active (400 ms)"))))
+        (t
+         (let* ((st1 (svcio/os-ui-svc-set-time kst now-ms now-ms)) (g0 (g-set-kst (clear-ov g) sv st1)))
+           (if is-cancel
+             (recompose-and-reply g0 st1 t (map "decision" "denied"))
+             (apply-overlay-positive g0 sv st1 ovm act (jm-str m "item" "") (jm-i64 g "overlay_ref" 0))))))))
+
+  ;; Dispatch unlocked-only WM, overlay, camera, and audio host_ctrl commands.
+  (def exec-host-desktop-ctrl ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                               (op str) (m (map str any))) -> (pair (map str any) i64)
+    (cond
+      ((equal op "host_windows") (do-host-windows g kst))
+      ((fenced-p g (kst-sa kst)) (host-err g "ERR_STATE" "requires unlocked non-framed non-quarantined session"))
+      ((equal op "host_wm_focus") (do-host-wm-focus g sv kst m))
+      ((equal op "host_wm_move") (do-host-wm-move g sv kst m))
+      ((equal op "host_wm_resize") (do-host-wm-resize g sv kst m))
+      ((equal op "host_wm_close") (do-host-wm-close g sv kst m))
+      ((equal op "host_mint_gesture") (do-host-mint-gesture g sv kst m))
+      ((equal op "host_create_inspector_window") (do-host-create-inspector g sv kst m))
+      ((equal op "host_create_browser_sub") (do-host-create-browser-sub g sv kst m))
+      ((equal op "host_commit_tcb_frame") (do-host-commit-tcb-frame g sv kst m))
+      ((equal op "host_overlay_open") (do-host-overlay-open g sv kst m))
+      ((equal op "host_overlay_action") (do-host-overlay-action g sv kst m))
+      ((equal op "host_stop_camera") (stop-cam-and-reply g sv kst (map)))
+      ((equal op "host_audio_chime")
+       (let ((c1 (fx+ (jm-i64 g "spk_chimes" 0) 1)))
+         (host-json (put g "spk_chimes" c1)
+                    (map "ok" t "played" t "chimes" c1 "freq_hz" (jm-i64 m "freq_hz" 660)
+                         "duration_ms" (jm-i64 m "duration_ms" 140)))))
+      (t (host-err g "ERR_NOSYS" (cat "unknown host_ctrl: " op))))))
