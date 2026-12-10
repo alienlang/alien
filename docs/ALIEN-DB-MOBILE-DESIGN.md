@@ -766,7 +766,10 @@ User-facing docs pair every encryption statement with the standard disclaimer: A
 
 Budgets apply to the gzip (`-9 -n`) `wasm32` release module and to each native artifact (section 11.4):
 
-- `core` (tables, register store, validation, AQL operator pipelines, commit protocol, logs, segments, recovery, sync, live queries, handle shell):
+- `local` (opt-in zero-sync local-only profile: tables, validation, AQL operator pipelines, commit protocol, logs, segments, recovery, live queries, handle shell; rejects synced schemas, `ADRG` segments, sync opcodes, search and vector ops with `unsupported-profile`):
+  - ABI level `0` (`PROFILE-LOCAL`), entry modules `lib/db_mobile/profile_local.aln` and `lib/db_mobile/profile_local_native.aln`
+  - primary target **72 KiB**, fallback **96 KiB** (currently **254.0 KiB** Wasm32 gzip-9 before L3 runtime tree-shaking, 74.5 KiB smaller than `sql.js`)
+- `core` (`local` + register store and local-first CRDT sync):
   - primary target **96 KiB**
   - fallback **128 KiB**
 - `search` (`core` + instant search):
@@ -920,7 +923,7 @@ Every new file stays under the repository caps (`lib/**/*.aln` at most 2,000 lin
 - `lib/db_mobile/registers.aln`, `lib/db_mobile/sync.aln`, `lib/db_mobile/sync_recon.aln`, `lib/db_mobile/sync_codec.aln`: register store, HLC, row digests and fingerprint trees, the reconciliation exchange, `ADMC` messages.
 - `lib/db_mobile/seal.aln`: only after G-CRYPTO.
 - `lib/db_mobile/ffi_lib.aln`: the only `!ffi` module (handles, `export-c`).
-- `lib/db_mobile/profile_core.aln`, `profile_search.aln`, `profile_full.aln`: entry modules.
+- `lib/db_mobile/profile_local.aln`, `profile_core.aln`, `profile_search.aln`, `profile_full.aln` (and their `*_native.aln` counterparts): entry modules.
 - `ext/db_mobile/core/` (C11), `ext/db_mobile/ios/` (Swift package), `ext/db_mobile/android/` (Kotlin, JNI), `ext/db_mobile/web/` (ESM, Worker).
 - `tests/db_mobile/`, `bench/db_mobile/`, `bench/verify/db_mobile/`.
 - User documentation (`docs/ALIEN-DB-MOBILE-GUIDE.md`, indexed in `docs/README.md`) lands with the first usable SDK release.
@@ -950,7 +953,7 @@ Each wave ends with its tests and gates green, an adversarial review with every 
   - Not approved: no `seal` add-on and no encryption claims; sync messages travel only over app-provided authenticated channels and trusted relays.
 - **G-HNSW** (AlienDB owners), decided before Wave 5: approved, persist HNSW snapshots and insert in place; otherwise rebuild shards at open and on maintenance, with the cost stated in results.
 - **G-R2** (runtime owners) and **G-AQL** (AlienDB owners), decided before Wave 6: otherwise segments are read into the heap and segment-backed rows use mobile access paths over the merged view; no cold-open or memory claim relies on a declined feature.
-- **Profiles and existing databases**: a database records which structure kinds it uses (search indexes, vector columns) in its stored schema. During `open-begin` and `load`, before `open-end` writes anything, a build checks the selected checkpoint's stored schema, every replayed `migrate` frame and every replayed opcode, and the app's pending migrations; if any of them needs code its profile lacks, the open fails with `unsupported-profile` (an unsupported opcode is never treated as an optional tail), so a build never drops state it cannot interpret. Sealed databases are recognized without the key, by the discriminator the cryptography owners approve (section 10.1), and fail closed the same way before any decryption or write. To move to a smaller profile, the app first drops those structures by a migration under a profile that has them; a migration that removes the last structure of a kind is followed by a checkpoint, like a rebuild migration (section 6.9), so the checkpoint and its replay suffix no longer need that kind. A Web release without `full` therefore refuses databases created with vector columns by an earlier Web `full` release until a release with `full` returns.
+- **Profiles and existing databases**: a database records which structure kinds it uses (search indexes, vector columns) and table sync granularities (`SyncLocal`, `SyncCell`, `SyncRow`) in its stored schema. During `open-begin` and `load`, before `open-end` writes anything, a build checks the selected checkpoint's stored schema, every replayed `migrate` frame and every replayed opcode, and the app's pending migrations; if any of them needs code its profile lacks (including any synced table, `ADRG` segment, or sync frame opened under `local`), the open fails with `unsupported-profile` (an unsupported opcode is never treated as an optional tail), so a build never drops state it cannot interpret. Sealed databases are recognized without the key, by the discriminator the cryptography owners approve (section 10.1), and fail closed the same way before any decryption or write. To move to a smaller profile, the app first drops those structures by a migration under a profile that has them; a migration that removes the last structure of a kind is followed by a checkpoint, like a rebuild migration (section 6.9), so the checkpoint and its replay suffix no longer need that kind. A Web release without `full` therefore refuses databases created with vector columns by an earlier Web `full` release until a release with `full` returns.
 - **Web vector gate** (Wave 0 and every release): a vector shard build at the shard limit, with promotion, rebuild and reopen, must complete in the minimum supported browsers with the shipped flags (section 2); otherwise the Web `full` profile is deferred and the Web ships `core` and `search` only.
 - **Release profiles if gates fail**: native `core`, `search` and `full` without `seal`; the Web on the FFI state slot until R1 lands, and without `full` while the Web vector gate fails; published sizes and results whatever they measure.
 
