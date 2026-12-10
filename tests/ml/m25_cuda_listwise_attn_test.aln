@@ -18,6 +18,7 @@
 (import ml.runtime :as rt)
 (import ml.math_pure :as mp)
 (import ml.cuda_listwise_attn :as lw)
+(import ml.cuda_listwise_attn_tc :as tc)
 (import sh :as sh)
 (import str :as s)
 
@@ -169,6 +170,26 @@
 (def- make-fake-kids ((ks (list lw/ListwiseAttnKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
   (if (null ks) acc (make-fake-kids (cdr ks) (fx+ i 1) (put acc (lw/listwiseattnkspec-name (car ks)) i))))
 
+;; Pins each fail-closed launch helper on the f32 and TC paths: bad dtypes, every dimension bound, exact geometry.
+(def- check-helper-pins () -> bool !try
+  (check "bwd-dq-grid bad dt fails" (fails-p (lambda () (lw/lw-attn-bwd-dq-grid 'f64 1 1 1))))
+  (check "bwd-dkv-grid bad dt fails" (fails-p (lambda () (lw/lw-attn-bwd-dkv-grid 'f64 1 1 1))))
+  (check "f32 fwd-grid Lq=0 fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'f32 1 1 0))))
+  (check "f32 fwd-grid B=2^30 fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'f32 1073741824 1 1))))
+  (check "f32 bwd-dq-grid Lq=0 fails" (fails-p (lambda () (lw/lw-attn-bwd-dq-grid 'f32 1 1 0))))
+  (check "f32 bwd-dq-grid Lq=65 fails" (fails-p (lambda () (lw/lw-attn-bwd-dq-grid 'f32 1 1 65))))
+  (check "f32 bwd-dkv-grid Lk=0 fails" (fails-p (lambda () (lw/lw-attn-bwd-dkv-grid 'f32 1 1 0))))
+  (check "f32 bwd-dkv-grid H=65536 fails" (fails-p (lambda () (lw/lw-attn-bwd-dkv-grid 'f32 1 65536 1))))
+  (check "tc fwd-grid B=2^30 fails" (fails-p (lambda () (tc/lw-tc-fwd-grid 1073741824 1 1))))
+  (check "tc bwd-dq-grid Lq=0 fails" (fails-p (lambda () (tc/lw-tc-bwd-dq-grid 1 1 0))))
+  (check "tc bwd-dkv-grid H=0 fails" (fails-p (lambda () (tc/lw-tc-bwd-dkv-grid 1 0 1))))
+  (check "f32 fwd-grid max" (equal (lw/lw-attn-fwd-grid 'f32 1073741823 65535 64) (list 1073741823 65535 2)))
+  (check "f32 bwd-dq-grid max" (equal (lw/lw-attn-bwd-dq-grid 'f32 1073741823 65535 64) (list 1073741823 65535 2)))
+  (check "f32 bwd-dkv-grid max" (equal (lw/lw-attn-bwd-dkv-grid 'f32 1073741823 65535 256) (list 1073741823 65535 8)))
+  (check "bf16 bwd-dkv-grid max" (equal (lw/lw-attn-bwd-dkv-grid 'bf16 1073741823 65535 256) (list 1073741823 65535 8)))
+  (check "f16 fwd-grid max" (equal (lw/lw-attn-fwd-grid 'f16 1073741823 65535 64) (list 1073741823 65535 2)))
+  t)
+
 ;; Verifies fail-closed config/bounds, upper-limit acceptance, sm_90 compile-for!, and PTX whitelists.
 (def- gate1b-validation! () -> bool (!io !try)
   (let* ((good (lw/lw-attn-cfg 'bf16 'f32 'bhld 32 4 20 128 64))
@@ -194,6 +215,19 @@
     (check "scale=+Inf rejected" (not (lw/lw-attn-cfg-ok-p (lw/make-listwiseattncfg 'f32 'none 'bhld 4 4 16 64 64 (f64/ 1.0 0.0)))))
     (check "scale=NaN rejected" (not (lw/lw-attn-cfg-ok-p (lw/make-listwiseattncfg 'f32 'none 'bhld 4 4 16 64 64 (f64/ 0.0 0.0)))))
     (check "bad arch fails" (fails-p (lambda () (lw/lw-attn-fwd-ptx-for "sm_70" 'f32 'none 64))))
+    (check "fwd-threads bad dt fails" (fails-p (lambda () (lw/lw-attn-fwd-threads 'f64))))
+    (check "bwd-dq-threads bad dt fails" (fails-p (lambda () (lw/lw-attn-bwd-dq-threads 'f64))))
+    (check "bwd-dkv-threads bad dt fails" (fails-p (lambda () (lw/lw-attn-bwd-dkv-threads 'f64))))
+    (check "fwd-grid bad dt fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'f64 1 1 1))))
+    (check "fwd-grid B=0 fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'f32 0 1 1))))
+    (check "fwd-grid H=65536 fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'f32 1 65536 1))))
+    (check "fwd-grid Lq=65 fails" (fails-p (lambda () (lw/lw-attn-fwd-grid 'bf16 1 1 65))))
+    (check "bwd-dq-grid Lq=0 fails" (fails-p (lambda () (lw/lw-attn-bwd-dq-grid 'f16 1 1 0))))
+    (check "bwd-dkv-grid Lk=257 fails" (fails-p (lambda () (lw/lw-attn-bwd-dkv-grid 'f32 1 1 257))))
+    (check "tc fwd-grid B=0 fails" (fails-p (lambda () (tc/lw-tc-fwd-grid 0 1 1))))
+    (check "tc bwd-dq-grid Lq=65 fails" (fails-p (lambda () (tc/lw-tc-bwd-dq-grid 1 1 65))))
+    (check "tc bwd-dkv-grid Lk=257 fails" (fails-p (lambda () (tc/lw-tc-bwd-dkv-grid 1 1 257))))
+    (check-helper-pins)
     (check "missing kid fails" (fails-p (lambda () (lw/lw-attn-fwd-plan-build good (map) refs))))
     (check "missing ref fails" (fails-p (lambda () (lw/lw-attn-train-plan-build good kids (map)))))
     (let* ((pf (lw/lw-attn-fwd-ptx 'f32 'f32 64))
@@ -225,27 +259,139 @@
     (print "[PASS] Gate 1b: fail-closed config / upper bounds / f32-scale / sm_90 compile-for! / whitelist checks")
     t))
 
-;; Compiles one PTX kernel with `ptxas -v` and enforces 0 stack, 0 spill, and 0 warnings.
-(def- ptxas-one! ((dir str) (ptxas str) (target str) (k lw/ListwiseAttnKSpec)) -> bool (!io !fs !exec !try)
-  (let* ((nm (lw/listwiseattnkspec-name k))
-         (f (sh/path-join dir (cat nm "_" target ".ptx")))
-         (_w (write-file f (lw/listwiseattnkspec-ptx k)))
+;; True when %<reg>0..%<reg><no-1> each carry exactly one zero-mask selp with the fragment-row predicate
+;; (rows i mod 4 in {0,1} use p0, {2,3} use p1; pass p0 = p1 for F32 quads) and the given keep/zero polarity.
+(def- mask-sites-p ((ptx str) (reg str) (i i64) (no i64) (keep-p bool) (p0 str) (p1 str)) -> bool
+  (if (fx>= i no) t
+    (let* ((is (str i))
+           (p (if (fx< (fxand i 3) 2) p0 p1))
+           (ln (if keep-p
+                 (cat "selp.f32 %" reg is ", %" reg is ", 0f00000000, " p ";")
+                 (cat "selp.f32 %" reg is ", 0f00000000, %" reg is ", " p ";"))))
+      (and (fx= (count-sub ptx ln 0 0) 1) (mask-sites-p ptx reg (fx+ i 1) no keep-p p0 p1)))))
+
+;; True when `needle` occurs exactly once, after the first `after` marker and before the next `before` marker.
+(def- placed-p ((ptx str) (needle str) (after str) (before str)) -> bool
+  (let ((i (string-find ptx needle 0)) (a (string-find ptx after 0)))
+    (and (fx= (count-sub ptx needle 0 0) 1) (fx>= a 0) (fx> i a) (fx> (string-find ptx before i) i))))
+
+;; Pins the exact predicate, polarity, NaN-preserving compare and epilogue placement of every NaN/Inf mask site.
+(def- check-nan-sem ((dt sym) (pf str) (pdq str) (pdkv str) (lbl str) (d i64)) -> bool
+  (if (eq dt 'f32)
+    (let ((no (fx/ d 4)))
+      (check (cat lbl " f32 fwd mask sites") (mask-sites-p pf "o" 0 no nil "%p14" "%p14"))
+      (check (cat lbl " f32 fwd l==0 ordered") (placed-p pf "setp.eq.f32 %p14, %f3, 0f00000000;" "L_f32_kb_done:"
+                                                          "selp.f32 %o0, 0f00000000, %o0, %p14;"))
+      (check (cat lbl " f32 fwd mask placement") (placed-p pf "selp.f32 %o0, 0f00000000, %o0, %p14;" "L_f32_kb_done:"
+                                                            "mul.rn.f32 %o0, %o0, %f16;"))
+      (check (cat lbl " f32 dq mask sites") (mask-sites-p pdq "dq" 0 no t "%p10" "%p10"))
+      (check (cat lbl " f32 dq lse neu") (fx= (count-sub pdq "setp.neu.f32 %p10, %f2, 0fFF800000;" 0 0) 1))
+      (check (cat lbl " f32 dq mask placement") (placed-p pdq "selp.f32 %dq0, %dq0, 0f00000000, %p10;" "L_dq_kb_done:"
+                                                           "mul.rn.f32 %dq0, %dq0, %f0;"))
+      (check (cat lbl " f32 dkv mask sites") (and (mask-sites-p pdkv "dk" 0 no t "%p10" "%p10")
+                                                  (mask-sites-p pdkv "dv" 0 no t "%p10" "%p10")))
+      (check (cat lbl " f32 dkv lse neu skip")
+             (fx= (count-sub pdkv "setp.neu.f32 %p14, %f12, 0fFF800000;\n  @!%p14 bra L_dkv_q_next;" 0 0) 1))
+      (check (cat lbl " f32 dkv mask placement") (placed-p pdkv "selp.f32 %dk0, %dk0, 0f00000000, %p10;" "L_dkv_qb_done:"
+                                                            "mul.rn.f32 %dk0, %dk0, %f0;")))
+    (let ((no (fx/ d 2)))
+      (check (cat lbl " tc fwd mask sites") (mask-sites-p pf "o" 0 no nil "%p14" "%p15"))
+      (check (cat lbl " tc fwd l==0 ordered") (and (fx= (count-sub pf "setp.eq.f32 %p14, %f4, 0f00000000;" 0 0) 1)
+                                                   (fx= (count-sub pf "setp.eq.f32 %p15, %f5, 0f00000000;" 0 0) 1)))
+      (check (cat lbl " tc fwd mask placement") (placed-p pf "selp.f32 %o0, 0f00000000, %o0, %p14;" "L_fkv_done:" "st.global"))
+      (check (cat lbl " tc dq mask sites") (mask-sites-p pdq "o" 0 no nil "%p14" "%p15"))
+      (check (cat lbl " tc dq lse==-Inf ordered") (and (fx= (count-sub pdq "setp.eq.f32 %p14, %f2, 0fFF800000;" 0 0) 1)
+                                                       (fx= (count-sub pdq "setp.eq.f32 %p15, %f3, 0fFF800000;" 0 0) 1)))
+      (check (cat lbl " tc drow lse neu")
+             (fx= (count-sub pdq "setp.neu.f32 %p3, %f12, 0fFF800000;\n  selp.f32 %f10, %f10, 0f00000000, %p3;" 0 0) 1))
+      (check (cat lbl " tc dq mask placement") (placed-p pdq "selp.f32 %o0, 0f00000000, %o0, %p14;" "L_dqkv_done:"
+                                                          "mul.rn.f32 %o0, %o0, %f0;"))
+      (check (cat lbl " tc dkv mask sites") (and (mask-sites-p pdkv "dk" 0 no t "%p12" "%p13")
+                                                 (mask-sites-p pdkv "dv" 0 no t "%p12" "%p13")))
+      (check (cat lbl " tc dkv mask placement") (placed-p pdkv "selp.f32 %dk0, %dk0, 0f00000000, %p12;" "L_kvq_done:"
+                                                           "mul.rn.f32 %dk0, %dk0, %f0;")))))
+
+;; Verifies exact NaN/Inf dead-row & masked-key zero-masking counts across all 108 catalog kernels.
+(def- check-nan-imm-ds ((dt sym) (mm sym) (ds (list i64))) -> bool
+  (if (null ds) t
+    (let* ((d (car ds))
+           (pf (lw/lw-attn-fwd-ptx dt mm d))
+           (pdq (lw/lw-attn-bwd-dq-ptx dt mm d))
+           (pdkv (lw/lw-attn-bwd-dkv-ptx dt mm d))
+           (lbl (cat (str dt) "/" (str mm) "/d" (str d))))
+      (if (eq dt 'f32)
+        (let ((no (fx/ d 4)))
+          (check (cat lbl " f32 fwd o zero-selp") (fx= (count-sub pf "0f00000000, %o" 0 0) no))
+          (check (cat lbl " f32 bwd_dq drow zero-selp") (s/contains pdq "selp.f32 %f3, %f3, 0f00000000, %p10;"))
+          (check (cat lbl " f32 bwd_dq dq zero-selp") (fx= (count-sub pdq ", 0f00000000, %p10;" 0 0) (fx+ no 2)))
+          (check (cat lbl " f32 bwd_dkv dead-q skip") (s/contains pdkv "@!%p14 bra L_dkv_q_next;"))
+          (check (cat lbl " f32 bwd_dkv dk/dv zero-selp") (fx= (count-sub pdkv ", 0f00000000, %p10;" 0 0) (fx* 2 no))))
+        (let ((no (fx/ d 2)))
+          (check (cat lbl " tc fwd o zero-selp") (fx= (count-sub pf "0f00000000, %o" 0 0) no))
+          (check (cat lbl " tc bwd_dq drow zero-selp") (s/contains pdq "selp.f32 %f10, %f10, 0f00000000, %p3;"))
+          (check (cat lbl " tc bwd_dq dq zero-selp") (fx= (count-sub pdq "0f00000000, %o" 0 0) no))
+          (check (cat lbl " tc bwd_dkv lse-ninf stage") (fx= (count-sub pdkv "setp.neu.f32 %p2, %f28, 0fFF800000;" 0 0) 4))
+          (check (cat lbl " tc bwd_dkv dk/dv zero-selp")
+                 (fx= (fx+ (count-sub pdkv ", 0f00000000, %p12;" 0 0)
+                           (count-sub pdkv ", 0f00000000, %p13;" 0 0))
+                      (fx* 2 no)))))
+      (check-nan-sem dt pf pdq pdkv lbl d)
+      (check-nan-imm-ds dt mm (cdr ds)))))
+
+;; Sweeps NaN/Inf immunity pins across mask modes `mms` for dtype `dt`.
+(def- check-nan-imm-mms ((dt sym) (mms (list sym))) -> bool
+  (if (null mms) t
+    (progn (check-nan-imm-ds dt (car mms) (list 32 64 96 128))
+           (check-nan-imm-mms dt (cdr mms)))))
+
+;; Sweeps NaN/Inf immunity pins across dtypes `dts`.
+(def- check-nan-imm-dts ((dts (list sym))) -> bool
+  (if (null dts) t
+    (progn (check-nan-imm-mms (car dts) (list 'none 'f32 'i32))
+           (check-nan-imm-dts (cdr dts)))))
+
+;; Sweeps exact NaN/Inf dead-row & masked-key immunity pins across all 3 dtypes x 3 masks x 4 dims = 108 kernels.
+(def- gate1b-nan-immunity! () -> bool !io
+  (check-nan-imm-dts (list 'f32 'bf16 'f16))
+  (print "[PASS] Gate 1b2: exact NaN/Inf dead-row & masked-key zero-masking verified across all 108 kernels")
+  t)
+
+;; Strips the 3-line PTX module header (.version/.target/.address_size) from one kernel module.
+(def- ptx-strip-hdr ((ptx str)) -> str
+  (let ((i (string-find ptx ".visible .entry" 0)))
+    (if (fx< i 0) ptx (sub ptx i (len ptx)))))
+
+;; Concatenates all kernel entries in `ks` under a single PTX header for fast batched ptxas -v verification.
+(def- ptx-bundle-entries ((ks (list lw/ListwiseAttnKSpec)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (ptx-bundle-entries (cdr ks) (cons (ptx-strip-hdr (lw/listwiseattnkspec-ptx (car ks))) acc))))
+
+;; Compiles all kernels in `ks` as one bundled PTX module with `ptxas -v`, verifying exact entry count, 0 stack/spill, 0 warnings.
+(def- ptxas-batch! ((dir str) (ptxas str) (src-arch str) (target str) (ks (list lw/ListwiseAttnKSpec))) -> i64 (!io !fs !exec !try)
+  (let* ((n (length ks))
+         (ver (if (equal src-arch "sm_90") ".version 8.0" ".version 7.1"))
+         (hdr (cat ver "\n.target " src-arch "\n.address_size 64\n\n"))
+         (f (sh/path-join dir (cat "bundle_" src-arch "_to_" target ".ptx")))
+         (_w (write-file f (cat hdr (string-join (ptx-bundle-entries ks nil) "\n"))))
          (r (sh/exec-cmd (list ptxas "-v" "-arch" target f "-o" (cat f ".cubin")) "")))
-    (check (cat "ptxas " target " " nm ": " (at r 2)) (fx= (at r 0) 0))
+    (check (cat "ptxas " src-arch "->" target ": " (at r 2)) (fx= (at r 0) 0))
     (let ((err (at r 2)))
-      (check (cat "0 stack/spill " target " " nm ": " err)
-             (and (fx= (count-sub err "bytes stack frame" 0 0) 1)
-                  (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
-      (check (cat "0 warnings " target " " nm ": " err) (not (s/contains err "warning")))
-      t)))
+      (check (cat "exact entry count " src-arch "->" target) (fx= (count-sub err "Compiling entry function" 0 0) n))
+      (check (cat "0 stack/spill " src-arch "->" target ": " err)
+             (and (fx= (count-sub err "bytes stack frame" 0 0) n)
+                  (fx= (count-sub err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) n)))
+      (check (cat "0 warnings " src-arch "->" target ": " err) (not (s/contains err "warning")))
+      n)))
 
-;; Compiles a list of kernel specs with `ptxas -v`, returning the count compiled.
-(def- ptxas-list! ((dir str) (ptxas str) (target str) (ks (list lw/ListwiseAttnKSpec))) -> i64 (!io !fs !exec !try)
-  (if (null ks) 0
-    (let ((_ (ptxas-one! dir ptxas target (car ks))))
-      (fx+ 1 (ptxas-list! dir ptxas target (cdr ks))))))
+;; Probes whether `ptxas` supports a target arch (e.g. sm_120 on CUDA 12.8+/13.3).
+(def- ptxas-arch-ok-p ((dir str) (ptxas str) (target str) (k lw/ListwiseAttnKSpec)) -> bool (!fs !exec !try)
+  (let* ((f (sh/path-join dir (cat "probe_" target ".ptx")))
+         (_w (write-file f (lw/listwiseattnkspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-arch" target f "-o" (cat f ".cubin")) "")))
+    (fx= (at r 0) 0)))
 
-;; Sweeps all 108 catalog kernels across sm_80/sm_86/sm_90/sm_100 (432 compiles).
+;; Sweeps all 108 sm_80 kernels across sm_80/sm_86/sm_89/sm_90/sm_100 (+ sm_120 if supported)
+;; AND all 108 sm_90 kernels across sm_90/sm_100 (+ sm_120 if supported) = 756 or 972 compiles.
 (def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((envp (sh/getenv-or "ALIEN_ML_PTXAS" ""))
          (p0 (sh/which "ptxas"))
@@ -262,14 +408,153 @@
              (k90 (lw/lw-attn-all-kernels-for "sm_90"))
              (_c1 (check "catalog sm_80 == 108" (fx= (length k80) 108)))
              (_c2 (check "catalog sm_90 == 108" (fx= (length k90) 108)))
-             (n1 (ptxas-list! dir ptxas "sm_80" k80))
-             (n2 (ptxas-list! dir ptxas "sm_86" k80))
-             (n3 (ptxas-list! dir ptxas "sm_90" k90))
-             (n4 (ptxas-list! dir ptxas "sm_100" k90))
-             (tot (fx+ (fx+ n1 n2) (fx+ n3 n4))))
-        (check "432 ptxas compiles" (fx= tot 432))
-        (print (cat "[PASS] Gate 1c: ptxas -v 0-stack/0-spill/0-warn (" (str n1) " kernels x 4 arches = " (str tot) " compiles)"))))
+             (n1 (ptxas-batch! dir ptxas "sm_80" "sm_80" k80))
+             (n2 (ptxas-batch! dir ptxas "sm_80" "sm_86" k80))
+             (n3 (ptxas-batch! dir ptxas "sm_80" "sm_89" k80))
+             (n4 (ptxas-batch! dir ptxas "sm_80" "sm_90" k80))
+             (n5 (ptxas-batch! dir ptxas "sm_80" "sm_100" k80))
+             (n6 (ptxas-batch! dir ptxas "sm_90" "sm_90" k90))
+             (n7 (ptxas-batch! dir ptxas "sm_90" "sm_100" k90))
+             (has120 (ptxas-arch-ok-p dir ptxas "sm_120" (car k90)))
+             (n8 (if has120 (ptxas-batch! dir ptxas "sm_80" "sm_120" k80) 0))
+             (n9 (if has120 (ptxas-batch! dir ptxas "sm_90" "sm_120" k90) 0))
+             (tot (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 (fx+ n8 n9))))))
+        (check "ptxas sweep count" (fx= tot (if has120 972 756)))
+        (print (cat "[PASS] Gate 1c: ptxas -v 0-stack/0-spill/0-warn (" (str tot) " compiles across sm_80..sm_"
+                    (if has120 "120" "100") ")"))))
     t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1d: GPU-free PTX guard-prologue evaluator (host-valid & trap parity)
+;; ---------------------------------------------------------------------------
+
+;; Parses an unsigned hex string `h[i..len)` into an i64.
+(def- parse-hex-rec ((h str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len h)) acc
+    (let* ((c (byte h i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                    (t (fx+ 10 (fx- c 97))))))
+      (parse-hex-rec h (fx+ i 1) (fxor (fxshl acc 4) d)))))
+
+;; Parses unsigned decimal or 0fXXXXXXXX float-bit literal; falls back to register lookup in `regs`.
+(def- ge-val ((regs (map str i64)) (tok str)) -> i64
+  (cond
+    ((s/starts-with tok "%") (map-get-or regs tok 0))
+    ((or (s/starts-with tok "0f") (s/starts-with tok "0F"))
+     (parse-hex-rec (sub tok 2 (len tok)) 0 0))
+    (t (int tok))))
+
+;; Evaluates a PTX guard-prologue instruction list up to `@%p28 trap;`, returning true iff trap fires.
+(def- ge-run-lines ((lines (list str)) (regs (map str i64)) (preds (map str bool)) (params (map str i64))) -> bool
+  (if (null lines)
+    (error "m25 guard eval: reached end of PTX without @%p28 trap;")
+    (let ((line (s/trim (car lines))))
+      (cond
+        ((equal line "@%p28 trap;") (map-get-or preds "%p28" nil))
+        ((or (fx= (len line) 0) (s/starts-with line ".") (equal line "{") (equal line "}"))
+         (ge-run-lines (cdr lines) regs preds params))
+        (t
+         (let* ((body (if (s/ends-with line ";") (sub line 0 (fx- (len line) 1)) line))
+                (sp (s/index-of body " "))
+                (op (if (fx< sp 0) body (sub body 0 sp)))
+                (rest (if (fx< sp 0) "" (s/trim (sub body (fx+ sp 1) (len body)))))
+                (ops (s/split-str rest ","))
+                (o0 (if (fx> (length ops) 0) (s/trim (at ops 0)) ""))
+                (o1 (if (fx> (length ops) 1) (s/trim (at ops 1)) ""))
+                (o2 (if (fx> (length ops) 2) (s/trim (at ops 2)) "")))
+           (cond
+             ((or (equal op "ld.param.u64") (equal op "ld.param.u32") (equal op "ld.param.f32"))
+              (let ((pn (sub o1 1 (fx- (len o1) 1))))
+                (ge-run-lines (cdr lines) (put regs o0 (map-get-or params pn 0)) preds params)))
+             ((or (equal op "cvta.to.global.u64") (equal op "cvt.u64.u32") (equal op "mov.u32") (equal op "mov.u64"))
+              (ge-run-lines (cdr lines) (put regs o0 (ge-val regs o1)) preds params))
+             ((equal op "add.u32")
+              (ge-run-lines (cdr lines) (put regs o0 (fxand (fx+ (ge-val regs o1) (ge-val regs o2)) 4294967295)) preds params))
+             ((equal op "shr.u32")
+              (ge-run-lines (cdr lines) (put regs o0 (fxshr (ge-val regs o1) (ge-val regs o2))) preds params))
+             ((equal op "and.b64")
+              (ge-run-lines (cdr lines) (put regs o0 (fxand (ge-val regs o1) (ge-val regs o2))) preds params))
+             ((equal op "mul.lo.u64")
+              (ge-run-lines (cdr lines) (put regs o0 (fx* (ge-val regs o1) (ge-val regs o2))) preds params))
+             ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64"))
+              (ge-run-lines (cdr lines) regs (put preds o0 (fx= (ge-val regs o1) (ge-val regs o2))) params))
+             ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64"))
+              (ge-run-lines (cdr lines) regs (put preds o0 (not (fx= (ge-val regs o1) (ge-val regs o2)))) params))
+             ((or (equal op "setp.gt.u32") (equal op "setp.gt.u64"))
+              (ge-run-lines (cdr lines) regs (put preds o0 (fx> (ge-val regs o1) (ge-val regs o2))) params))
+             ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64"))
+              (ge-run-lines (cdr lines) regs (put preds o0 (fx< (ge-val regs o1) (ge-val regs o2))) params))
+             ((or (equal op "setp.leu.f32") (equal op "setp.geu.f32"))
+              (let* ((a (bc/bits-to-f32 (ge-val regs o1)))
+                     (b (bc/bits-to-f32 (ge-val regs o2)))
+                     (unord (or (not (f64= a a)) (not (f64= b b))))
+                     (res (or unord (if (equal op "setp.leu.f32") (not (f64> a b)) (not (f64< a b))))))
+                (ge-run-lines (cdr lines) regs (put preds o0 res) params)))
+             ((equal op "or.pred")
+              (let ((res (or (map-get-or preds o1 nil) (map-get-or preds o2 nil))))
+                (ge-run-lines (cdr lines) regs (put preds o0 res) params)))
+             (t (error (cat "m25 guard eval: unexpected op " op))))))))))
+
+;; Evaluates guard prologue of `ptx` under launch dims `(gx gy gz)` / `(bx by bz)` and `params`.
+(def- ge-traps-p ((ptx str) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (params (map str i64))) -> bool
+  (let* ((r0 (put (put (put (put (put (put (map) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz)
+                            "%ntid.x" bx) "%ntid.y" by) "%ntid.z" bz)))
+    (ge-run-lines (s/split-lines ptx) r0 (map) params)))
+
+;; Builds a valid guard-eval parameter map for `(b h lq lk d layout scale-f64)`.
+(def- ge-params ((b i64) (h i64) (lq i64) (lk i64) (d i64) (lo i64) (sc f64)) -> (map str i64)
+  (let* ((nq (fx* (fx* b h) (fx* lq d))) (nk (fx* (fx* b h) (fx* lk d)))
+         (nl (fx* (fx* b h) lq)) (nm (fx* b lk))
+         (m0 (put (put (put (put (put (put (map) "p_b" b) "p_h" h) "p_lq" lq) "p_lk" lk) "p_layout" lo)
+                  "p_scale" (bc/f32-to-bits sc)))
+         (m1 (put (put (put (put (put (put m0 "p_q" 4096) "p_q_len" nq) "p_k" 8192) "p_k_len" nk) "p_v" 12288) "p_v_len" nk))
+         (m2 (put (put (put (put (put (put m1 "p_o" 16384) "p_o_len" nq) "p_lse" 20480) "p_lse_len" nl) "p_mask" 24576) "p_mask_len" nm))
+         (m3 (put (put (put (put (put (put m2 "p_do" 28672) "p_do_len" nq) "p_dq" 32768) "p_dq_len" nq) "p_drow" 36864) "p_drow_len" nl)))
+    (put (put (put (put m3 "p_dk" 40960) "p_dk_len" nk) "p_dv" 45056) "p_dv_len" nk)))
+
+;; Runs GPU-free host-vs-device guard parity and negative trap checks on one kernel.
+(def- ge-check-kernel! ((label str) (ptx str) (bx i64) (d i64) (dkv-p bool) (is-f32 bool)) -> bool
+  (let* ((okp (ge-params 2 3 17 35 d 0 0.125))
+         (gz (if dkv-p 2 1))
+         (hb (fx/ 4294967295 d))
+         (huge1 (ge-params hb 1 1 1 d 1 0.125))
+         (huge2 (ge-params 1 65535 64 256 d 0 3.4028234663852886e38))
+         (huge2-gz (if dkv-p 8 2)))
+    (check (cat label " nominal ok") (not (ge-traps-p ptx 2 3 gz bx 1 1 okp)))
+    (check (cat label " huge B max-u32 ok") (not (ge-traps-p ptx hb 1 1 bx 1 1 huge1)))
+    (check (cat label " huge H=65535 FLT_MAX ok") (not (ge-traps-p ptx 1 65535 huge2-gz bx 1 1 huge2)))
+    (check (cat label " bad bx traps") (ge-traps-p ptx 2 3 gz (fx- bx 1) 1 1 okp))
+    (check (cat label " bad gz traps") (ge-traps-p ptx 2 3 (fx+ gz 1) bx 1 1 okp))
+    (check (cat label " H=65536 traps") (ge-traps-p ptx 2 65536 gz bx 1 1 (put okp "p_h" 65536)))
+    (check (cat label " Lq=65 traps") (ge-traps-p ptx 2 3 3 bx 1 1 (put okp "p_lq" 65)))
+    (check (cat label " Lk=257 traps") (ge-traps-p ptx 2 3 9 bx 1 1 (put okp "p_lk" 257)))
+    (check (cat label " layout=2 traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_layout" 2)))
+    (check (cat label " scale=0 traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_scale" 0)))
+    (check (cat label " scale=+Inf traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_scale" 2139095040)))
+    (check (cat label " scale=NaN traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_scale" 2143289344)))
+    (check (cat label " short q_len traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_q_len" (fx- (map-get-or okp "p_q_len" 0) 1))))
+    (check (cat label " short k_len traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_k_len" (fx- (map-get-or okp "p_k_len" 0) 1))))
+    (check (cat label " short lse_len traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_lse_len" (fx- (map-get-or okp "p_lse_len" 0) 1))))
+    (check (cat label " u32 ovf traps")
+           (ge-traps-p ptx (fx+ hb 1) 1 1 bx 1 1 (put (put huge1 "p_b" (fx+ hb 1)) "p_q_len" 8589934592)))
+    (check (cat label " align+1 traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_q" 4097)))
+    (check (cat label " lse align+2 traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_lse" 20482)))
+    (if is-f32
+      (check (cat label " f32 q align+2 traps") (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_q" 4098)))
+      (check (cat label " tc q align+2 ok") (not (ge-traps-p ptx 2 3 gz bx 1 1 (put okp "p_q" 4098)))))
+    t))
+
+;; Exercises Gate 1d GPU-free guard prologue evaluator across f32/bf16/f16 x fwd/bwd_dq/bwd_dkv.
+(def- gate1d-guard-eval! () -> bool !io
+  (ge-check-kernel! "f32-fwd-d32"    (lw/lw-attn-fwd-ptx 'f32 'f32 32)      128 32  nil t)
+  (ge-check-kernel! "f32-dq-d64"     (lw/lw-attn-bwd-dq-ptx 'f32 'i32 64)   128 64  nil t)
+  (ge-check-kernel! "f32-dkv-d128"   (lw/lw-attn-bwd-dkv-ptx 'f32 'none 128) 128 128 t   t)
+  (ge-check-kernel! "bf16-fwd-d32"   (lw/lw-attn-fwd-ptx 'bf16 'f32 32)     64  32  nil nil)
+  (ge-check-kernel! "bf16-dq-d96"    (lw/lw-attn-bwd-dq-ptx 'bf16 'i32 96)  64  96  nil nil)
+  (ge-check-kernel! "f16-dkv-d128"   (lw/lw-attn-bwd-dkv-ptx 'f16 'f32 128) 64  128 t   nil)
+  (print "[PASS] Gate 1d: GPU-free PTX guard-prologue evaluator verified (host-valid max boundaries + traps across f32/bf16/f16)")
+  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Independent Pure-Alien CPU FP64 Reference (Forward + Exact Backward)
@@ -789,6 +1074,46 @@
                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
+;; Live GPU NaN/Inf immunity on all-masked rows (dO=+Inf, Q=NaN -> O=dQ=dK=dV=0, LSE=-Inf) and masked key 0.
+(def- test-nan-immunity! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let* ((c (lw/lw-attn-cfg dt 'f32 'bhld 2 1 4 4 32))
+         (h0 (live-handles sess))
+         (n (fx* 2 (fx* 4 32)))
+         (nanv (f64/ 0.0 0.0)) (infv (f64/ 1.0 0.0))
+         (q0 (gen-f32 n 951 0.5)) (k0 (gen-f32 n 952 0.5)) (v0 (gen-f32 n 953 0.5)) (do0 (gen-f32 n 954 0.5))
+         (q1 (put (put q0 0 nanv) 128 infv))
+         (do1 (put (put do0 0 infv) 128 infv))
+         ;; b=0 all masked (0,0,0,0); b=1 key 0 masked (0,1,1,1)
+         (mk (put (put (put (i32-vec-make 8 0) 5 1) 6 1) 7 1))
+         (ins (list (upload-dt! sess q1 dt) (upload-dt! sess k0 dt) (upload-dt! sess v0 dt)
+                    (car (upload-mask! sess 'f32 mk)) (upload-dt! sess do1 dt)))
+         (ks (lw/lw-attn-train-input-keys c))
+         (ph (ok "compile-nan"
+                 (lw/lw-attn-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   c (make-refs ks 0 (map)) (length ks))))
+         (outs (ok "run-nan"
+                   (lw/lw-attn-plan-run!
+                     (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+                     ph ins nil)))
+         (vo (download-f32! sess (at outs 0) dt)) (vlse (download-f32! sess (at outs 1) 'f32))
+         (vdq (download-f32! sess (at outs 2) dt)) (vdk (download-f32! sess (at outs 3) dt))
+         (vdv (download-f32! sess (at outs 4) dt))
+         (lbl (cat "nan-imm-" (str dt))))
+    (check-exact-zero (cat lbl " b=0 O") vo 0 0 128)
+    (check-exact-ninf (cat lbl " b=0 LSE") vlse 0 0 4)
+    (check-exact-zero (cat lbl " b=0 dQ") vdq 0 0 128)
+    (check-exact-zero (cat lbl " b=0 dK") vdk 0 0 128)
+    (check-exact-zero (cat lbl " b=0 dV") vdv 0 0 128)
+    (check-exact-zero (cat lbl " b=1 k0 dK") vdk 128 0 32)
+    (check-exact-zero (cat lbl " b=1 k0 dV") vdv 128 0 32)
+    (free-all! sess outs)
+    (ok "free-nan-plan" (lw/lw-attn-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    (free-all! sess ins)
+    (check (cat lbl " 0 leaks") (fx= h0 (live-handles sess)))
+    t))
+
 ;; Runs live Gate 2a + 2b parity and CUDA Graph replay inside an active CUDA session.
 (def- run-gate2-body! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (ok "no-tf32" (rt/rt-set-tf32 sess nil))
@@ -802,6 +1127,9 @@
   (test-train-cell! sess "f32-edge-1x1-d32"         (lw/lw-attn-cfg 'f32  'f32  'bhld 2 2 1 1 32)     707 nil)
   (test-train-cell! sess "bf16-edge-1x1-d128"       (lw/lw-attn-cfg 'bf16 'i32  'blhd 2 2 1 1 128)    808 nil)
   (test-split-fwd-bwd! sess)
+  (test-nan-immunity! sess 'f32)
+  (test-nan-immunity! sess 'bf16)
+  (test-nan-immunity! sess 'f16)
   (print "[PASS] Gate 2a: live GPU FP64 parity (f32/bf16/f16, D=32/64/96/128, none/f32/i32, BHLD/BLHD, Self+PMA, exact all-masked+1key+NaN-poison, split fwd+bwd)")
   (test-aba-one! sess "aba-f32-blhd"  (lw/lw-attn-cfg 'f32  'f32 'blhd 4 3 20 64 64))
   (test-aba-one! sess "aba-bf16-bhld" (lw/lw-attn-cfg 'bf16 'i32 'bhld 4 3 32 128 96))
@@ -814,7 +1142,9 @@
          (req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
          (_g1a (gate1a-pure! dir))
          (_g1b (gate1b-validation!))
-         (_g1c (gate1c-ptxas! dir)))
+         (_g1b2 (gate1b-nan-immunity!))
+         (_g1c (gate1c-ptxas! dir))
+         (_g1d (gate1d-guard-eval!)))
     (if (and (cuda-masked-p) (not req))
       (print "[SKIP] Gate 2: CUDA_VISIBLE_DEVICES is empty")
       (let ((br (daemon-bin-try)))

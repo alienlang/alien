@@ -58,17 +58,28 @@
   ;; Block thread count for all TensorCore listwise attention kernels (2 warps = 64 threads).
   (def lw-tc-threads () -> i64 64)
 
+  ;; Validates launch grid dimensions (B, H, L <= max-l), failing closed on out-of-range inputs.
+  (def- check-grid-dims! ((who str) (b i64) (h i64) (l i64) (max-l i64)) -> bool
+    (if (and (fx>= b 1) (fx<= b 1073741823)
+             (fx>= h 1) (fx<= h 65535)
+             (fx>= l 1) (fx<= l max-l))
+      t
+      (error (cat who ": invalid grid dimensions"))))
+
   ;; Launch grid (B, H, ceil(Lq/32)) for TensorCore forward.
   (def lw-tc-fwd-grid ((b i64) (h i64) (lq i64)) -> (list i64)
-    (list b h (ceil-div lq 32)))
+    (let ((_ (check-grid-dims! "lw-tc-fwd-grid" b h lq 64)))
+      (list b h (ceil-div lq 32))))
 
   ;; Launch grid (B, H, ceil(Lq/32)) for TensorCore backward dQ.
   (def lw-tc-bwd-dq-grid ((b i64) (h i64) (lq i64)) -> (list i64)
-    (list b h (ceil-div lq 32)))
+    (let ((_ (check-grid-dims! "lw-tc-bwd-dq-grid" b h lq 64)))
+      (list b h (ceil-div lq 32))))
 
   ;; Launch grid (B, H, ceil(Lk/32)) for TensorCore backward dK/dV.
   (def lw-tc-bwd-dkv-grid ((b i64) (h i64) (lk i64)) -> (list i64)
-    (list b h (ceil-div lk 32)))
+    (let ((_ (check-grid-dims! "lw-tc-bwd-dkv-grid" b h lk 256)))
+      (list b h (ceil-div lk 32))))
 
   ;; Canonical PTX entry symbol name for TensorCore forward.
   (def lw-tc-fwd-name ((dt sym) (mm sym) (d i64)) -> str
@@ -92,17 +103,36 @@
   ;; Formats one indented PTX instruction line with a trailing semicolon.
   (def- ins ((s str)) -> str (cat "  " s ";"))
 
+  ;; Tail-recursive helper applying `ins` to each PTX line in `xs`.
+  (def- map-ins-rec ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (map-ins-rec (cdr xs) (cons (cat "  " (car xs) ";") acc))))
+
   ;; Applies `ins` to each PTX instruction string in `xs`.
   (def- map-ins ((xs (list str))) -> (list str)
-    (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
+    (map-ins-rec xs nil))
 
-  ;; Tail-recursive helper concatenating `f(i)` for `i` in `[i, n)`.
-  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list str)
-    (if (fx>= i n) nil (append (funcall f i) (lfor-rec (fx+ i 1) n f))))
+  ;; Tail-recursive helper concatenating `f(0) .. f(n-1)` in reverse into `acc`.
+  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (lfor-rec (fx+ i 1) n f (rev-append (funcall f i) acc))))
+
+  ;; Prepends elements of `xs` in reverse onto `acc`.
+  (def- rev-append ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
 
   ;; Concatenates `f(0) .. f(n-1)` into a flat list of PTX lines.
   (def- lfor ((n i64) (f (fn (i64) (list str)))) -> (list str)
-    (lfor-rec 0 n f))
+    (lfor-rec 0 n f nil))
+
+  ;; Tail-recursive helper emitting `mov.f32 %<pfx><i>, 0f00000000;` for `i` in `[0, n)`.
+  (def- zero-f32-rec ((pfx str) (i i64) (n i64) (out (list str))) -> (list str)
+    (if (fx>= i n) (reverse out)
+      (zero-f32-rec pfx (fx+ i 1) n (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") out))))
+
+  ;; Emits `n` zero-initialization instructions for f32 registers `%<pfx>0 .. %<pfx><n-1>`.
+  (def- zero-f32-regs ((pfx str) (n i64)) -> (list str)
+    (zero-f32-rec pfx 0 n nil))
 
   ;; Formats PTX virtual register name `%<pfx><i>`.
   (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
@@ -244,13 +274,18 @@
         "shr.u32 %r21, %r0, 2" "and.b32 %r22, %r0, 3" "shl.b32 %r22, %r22, 4"
         "cvt.u64.u32 %rd35, %r22"))))
 
-  ;; Emits mask validity check into %p1 for token index `kreg` (< %r13 and mask[b, kreg] > 0).
-  ;; Expects %rd28 = mask_b base when mm != 'none.
+  ;; Emits validity check into %p1 for token index `kreg` (< lim-reg and mask > 0, or lse != -Inf for 'lse-ninf).
+  ;; Expects %rd28 = mask_b base for 'f32/'i32, or %rd24 = lse_head base for 'lse-ninf.
   (def- check-k-valid ((mm sym) (kreg str) (lim-reg str)) -> (list str)
     (append
       (list (ins (cat "setp.lt.u32 %p1, " kreg ", " lim-reg)))
       (cond
         ((eq mm 'none) nil)
+        ((eq mm 'lse-ninf)
+         (map-ins (list
+           (cat "mul.wide.u32 %rd42, " kreg ", 4") "add.u64 %rd42, %rd24, %rd42"
+           "mov.f32 %f28, 0fFF800000" "@%p1 ld.global.nc.f32 %f28, [%rd42]"
+           "setp.neu.f32 %p2, %f28, 0fFF800000" "and.pred %p1, %p1, %p2")))
         ((eq mm 'f32)
          (map-ins (list
            (cat "mul.wide.u32 %rd42, " kreg ", 4") "add.u64 %rd42, %rd28, %rd42"
@@ -405,7 +440,7 @@
           (rs (fx+ (fx* d 2) 16))
           (nk (fx/ d 16)))
       (append
-        (lfor 16 (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg dst i) ", 0f00000000")))))
+        (zero-f32-regs dst 16)
         (lfor nk (lambda ((ks i64)) -> (list str)
                    (let ((af (rg4 areg (fx* ks 4)))
                          (bo0 (str (fx+ b-off (fx* ks 32))))
@@ -426,7 +461,7 @@
           (rs (fx+ (fx* d 2) 16))
           (nk (fx/ d 16)))
       (append
-        (lfor 16 (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg dst i) ", 0f00000000")))))
+        (zero-f32-regs dst 16)
         (lfor nk (lambda ((ks i64)) -> (list str)
                    (let ((ao (str (fx+ a-off (fx* ks 32))))
                          (bo0 (str (fx+ b-off (fx* ks 32))))
@@ -466,6 +501,21 @@
                                  "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
                                  (cat mma " " o0 ", " pw ", {%w0, %w1}, " o0)
                                  (cat mma " " o1 ", " pw ", {%w2, %w3}, " o1)))))))))))
+
+  ;; Tail-recursive helper emitting `tc-mask-frag` selp lines for `i` in `[0, no)`.
+  (def- tc-mask-frag-rec ((acc str) (i i64) (no i64) (p0 str) (p1 str) (keep-p bool) (out (list str))) -> (list str)
+    (if (fx>= i no) (reverse out)
+      (let* ((is (str i))
+             (p (if (fx< (fxand i 3) 2) p0 p1))
+             (ln (if keep-p
+                   (cat "  selp.f32 %" acc is ", %" acc is ", 0f00000000, " p ";")
+                   (cat "  selp.f32 %" acc is ", 0f00000000, %" acc is ", " p ";"))))
+        (tc-mask-frag-rec acc (fx+ i 1) no p0 p1 keep-p (cons ln out)))))
+
+  ;; Masks 16xD accumulator `%acc[0..no-1]` to exact 0.0 for dead/masked rows (`keep-p = t` keeps when pred is true;
+  ;; `keep-p = nil` zeroes when pred is true), preventing 0*Inf/NaN leakage from dead or masked rows.
+  (def- tc-mask-frag ((acc str) (no i64) (p0 str) (p1 str) (keep-p bool)) -> (list str)
+    (tc-mask-frag-rec acc 0 no p0 p1 keep-p nil))
 
   ;; Stores %acc[0..D/2-1] (16xD fragment for row0/row1) to global `base-reg` with 4B/2B fallback.
   ;; `p0`, `p1` predicate row0/row1 in-bounds; `p-align` true when `base-reg` is 4B-aligned.
@@ -622,7 +672,7 @@
           (list (cat ".visible .entry " (lw-tc-fwd-name dt mm d) "(" (string-join (decl-params ps) ", ") ")")
                 (cond
                   ((and (equal arch "sm_80") (fx= d 32)) ".maxnreg 72\n.maxntid 64, 1, 1")
-                  ((and (equal arch "sm_90") (fx= d 64)) ".maxnreg 104\n.maxntid 64, 1, 1")
+                  ((fx= d 64) ".maxnreg 96\n.maxntid 64, 1, 1")
                   (t ".maxntid 64, 1, 1"))
                 "{"
                 "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
@@ -656,7 +706,7 @@
                                (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 " (rg4 "qa" (fx* ks 4)) ", [%r50]")))))
           (list (ins "bar.sync 0"))
           ;; Init O=0, m=-Inf, l=0, kb=0.
-          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "o" i) ", 0f00000000")))))
+          (zero-f32-regs "o" no)
           (list (ins "mov.f32 %f2, 0fFF800000") (ins "mov.f32 %f3, 0fFF800000")
                 (ins "mov.f32 %f4, 0f00000000") (ins "mov.f32 %f5, 0f00000000")
                 (ins "mov.u32 %r33, 0") "L_fkv:"
@@ -693,6 +743,7 @@
                                  (cat "mul.rn.f32 " (rg "o" (fx+ b 1)) ", " (rg "o" (fx+ b 1)) ", %f16")
                                  (cat "mul.rn.f32 " (rg "o" (fx+ b 2)) ", " (rg "o" (fx+ b 2)) ", %f17")
                                  (cat "mul.rn.f32 " (rg "o" (fx+ b 3)) ", " (rg "o" (fx+ b 3)) ", %f17"))))))
+          (tc-mask-frag "o" no "%p14" "%p15" nil)
           (tc-store-frag "fo" dt d "%rd24" "o" "%r31" "%r32" "%p10" "%p11" "%p24" "")
           (list (ins "ret") "}")))))
 
@@ -737,11 +788,15 @@
         (map-ins (list
           "shfl.sync.bfly.b32 %f12, %f10, 1, 31, 0xffffffff" "add.rn.f32 %f10, %f10, %f12"
           "setp.eq.u32 %p1, %r51, 0"
+          "add.u32 %r56, %r7, %r50" "setp.lt.u32 %p2, %r56, %r12"
+          "mul.wide.u32 %rd42, %r56, 4" "add.u64 %rd43, %rd25, %rd42"
+          "mov.f32 %f12, 0fFF800000" "@%p2 ld.global.nc.f32 %f12, [%rd43]"
+          "setp.neu.f32 %p3, %f12, 0fFF800000" "selp.f32 %f10, %f10, 0f00000000, %p3"
           "shl.b32 %r55, %r50, 2" "add.u32 %r55, %r8, %r55"
           (cat "add.u32 %r55, %r55, " (str drow-off))
           "@%p1 st.shared.f32 [%r55], %f10"
-          "add.u32 %r56, %r7, %r50" "setp.lt.u32 %p2, %r56, %r12" "and.pred %p1, %p1, %p2"
-          "mul.wide.u32 %rd42, %r56, 4" "add.u64 %rd42, %rd27, %rd42"
+          "and.pred %p1, %p1, %p2"
+          "add.u64 %rd42, %rd27, %rd42"
           "@%p1 st.global.f32 [%rd42], %f10")))))
 
   ;; Computes P = (valid && lse != -Inf) ? ex2((scale * S - lse) * LOG2E) : 0.0 into %s[0..15],
@@ -831,9 +886,10 @@
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (lw-tc-bwd-dq-name dt mm d) "(" (string-join (decl-params ps) ", ") ")")
-                (if (and (equal arch "sm_90") (fx= d 64))
-                  ".maxnreg 104\n.maxntid 64, 1, 1"
-                  ".maxntid 64, 1, 1")
+                (cond
+                  ((and (equal arch "sm_90") (fx= d 64)) ".maxnreg 104\n.maxntid 64, 1, 1")
+                  ((and (equal arch "sm_80") (fx= d 64) (eq mm 'none)) ".maxnreg 112\n.maxntid 64, 1, 1")
+                  (t ".maxntid 64, 1, 1"))
                 "{"
                 "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
                 "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
@@ -878,7 +934,7 @@
             "add.u32 %r50, %r26, %r4" "shl.b32 %r50, %r50, 2" "add.u32 %r50, %r8, %r50"
             (cat "add.u32 %r50, %r50, " (str drow-off))
             "ld.shared.f32 %f4, [%r50]" "ld.shared.f32 %f5, [%r50+32]"))
-          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "o" i) ", 0f00000000")))))
+          (zero-f32-regs "o" no)
           (list (ins "mov.u32 %r33, 0") "L_dqkv:"
                 (ins "setp.ge.u32 %p0, %r33, %r13") (ins "@%p0 bra L_dqkv_done"))
           (tc-stage-tile-async "bk" d "%rd21" "%r33" "%r13" mm (fx* 2 tsz) val-off "%p21")
@@ -892,6 +948,7 @@
           (tc-pack-c->a dt "s")
           (tc-pv-accum dt d (fx* 2 tsz) "o")
           (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_dqkv") "L_dqkv_done:")
+          (tc-mask-frag "o" no "%p14" "%p15" nil)
           (tc-store-frag "bdq" dt d "%rd26" "o" "%r31" "%r32" "%p10" "%p11" "%p24" "%f0")
           (list (ins "ret") "}")))))
 
@@ -992,7 +1049,7 @@
                 (cond
                   ((and (equal arch "sm_90") (fx= d 32)) ".maxnreg 104\n.maxntid 64, 1, 1")
                   ((and (equal arch "sm_90") (fx= d 96)) ".maxnreg 192\n.maxntid 64, 1, 1")
-                  ((and (equal arch "sm_90") (fx= d 128)) ".maxnreg 240\n.maxntid 64, 1, 1")
+                  ((fx= d 128) ".maxnreg 240\n.maxntid 64, 1, 1")
                   (t ".maxntid 64, 1, 1"))
                 "{"
                 "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
@@ -1026,14 +1083,13 @@
             (cat "add.u32 %r50, %r50, " (str val-off))
             "ld.shared.u32 %r51, [%r50]" "setp.ne.u32 %p12, %r51, 0"
             "ld.shared.u32 %r52, [%r50+32]" "setp.ne.u32 %p13, %r52, 0"))
-          (lfor no (lambda ((i i64)) -> (list str)
-                     (list (ins (cat "mov.f32 " (rg "dk" i) ", 0f00000000"))
-                           (ins (cat "mov.f32 " (rg "dv" i) ", 0f00000000")))))
+          (zero-f32-regs "dk" no)
+          (zero-f32-regs "dv" no)
           ;; Loop over Q/dO tiles (qb = 0, 32, ..., < L_q; at most 2 iterations!).
           (list (ins "mov.u32 %r33, 0") "L_kvq:"
                 (ins "setp.ge.u32 %p0, %r33, %r12") (ins "@%p0 bra L_kvq_done"))
-          (tc-stage-tile-async "kq"  d "%rd20" "%r33" "%r12" 'none (fx* 2 tsz) -1 "%p20")
-          (tc-stage-tile-async "kdo" d "%rd23" "%r33" "%r12" 'none (fx* 3 tsz) -1 "%p23")
+          (tc-stage-tile-async "kq"  d "%rd20" "%r33" "%r12" 'lse-ninf (fx* 2 tsz) -1 "%p20")
+          (tc-stage-tile-async "kdo" d "%rd23" "%r33" "%r12" 'lse-ninf (fx* 3 tsz) -1 "%p23")
           ;; Threads 0..31 stage sLSE (-Inf if OOB) and sDrow (0.0 if OOB).
           (map-ins (list
             "setp.lt.u32 %p1, %r0, 32" "add.u32 %r50, %r33, %r0"
@@ -1062,6 +1118,8 @@
             "and.b64 %rd42, %rd26, 3" "setp.eq.u64 %p25, %rd42, 0"
             "ld.param.u64 %rd27, [p_dv]" "cvta.to.global.u64 %rd27, %rd27" "add.u64 %rd27, %rd27, %rd32"
             "and.b64 %rd42, %rd27, 3" "setp.eq.u64 %p26, %rd42, 0"))
+          (tc-mask-frag "dk" no "%p12" "%p13" t)
+          (tc-mask-frag "dv" no "%p12" "%p13" t)
           (tc-store-frag "bdk" dt d "%rd26" "dk" "%r31" "%r32" "%p10" "%p11" "%p25" "%f0")
           (tc-store-frag "bdv" dt d "%rd27" "dv" "%r31" "%r32" "%p10" "%p11" "%p26" "")
           (list (ins "ret") "}"))))))
