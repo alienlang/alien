@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3823,6 +3823,26 @@ def xa_be_a64_rt_sv_matches_p(fns, fn_lbl_map, sv_m):
             else None
         )
 
+# Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
+# local
+def xa_be_a64_rr_rt_tasks(bmap, k, nworkers, id0, id_step, cmod, fn_lbl_map, data_map, fast_p, shared, acc):
+    if (k >= nworkers):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_be_a64_rr_rt_tasks(bmap, al_wrap((k + 1)), nworkers, id0, id_step, cmod, fn_lbl_map, data_map, fast_p, shared, cons(
+            [
+                (id0 + ((k + 1) * id_step)),
+                reverse(xa_sb_get_val(k, bmap)),
+                cmod,
+                fn_lbl_map,
+                data_map,
+                fast_p,
+                None,
+                shared
+            ],
+            acc
+        ))
+
 # Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
 # local
 def xa_be_a64_full_rt_chunk(task):
@@ -3832,7 +3852,7 @@ def xa_be_a64_full_rt_chunk(task):
     sv_m = tail(shared)
     cm = xa_be_a64_cmod_chunk_init(nth(2, task), head(task))
     if al_truthy(xa_be_a64_rt_sv_matches_p(fns, rt_lbls, sv_m)):
-        return xa_be_a64_compile_fns_packed_loop_sv(fns, rt_lbls, nth(4, task), cm, None, None, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
+        return xa_be_a64_compile_fns_packed_loop_sv(fns, rt_lbls, nth(4, task), cm, nth(5, task), None, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
     else:
         return None
 
@@ -3849,22 +3869,24 @@ def xa_be_a64_full_rt_lowered_p(chunks, i, n):
         )
     )
 
-# Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+# Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
 def xa_be_a64_compile_full_rt_packed(rforms, sigs, fn_lbl_map, data_map, cmod):
-    nworkers = 8
     n = xa_list_len(rforms)
-    q = al_wrap((n // nworkers))
-    r = (n % nworkers)
+    nworkers = (8 if (n >= 120) else 4)
     id0 = xa_cmod_xcmid(cmod)
     id_step = 10000000
     sv_m = xa_be_a64_rt_sv_init(rforms, fn_lbl_map, {}, None)
-    tasks = xa_be_a64_par_split_tasks_sv(rforms, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, None, None, cons(sigs, sv_m), None)
-    res_vec = pmap_vec(xa_be_a64_full_rt_chunk, tasks)
-    new_id = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1)) * id_step))))
-    if al_truthy(xa_be_a64_full_rt_lowered_p(res_vec, 0, nworkers)):
-        return xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
-    else:
+    if (n < 48):
         return xa_be_a64_compile_mod_packed_par(xa_air_rt_lower_routines(rforms, "aarch64", sigs), fn_lbl_map, data_map, cmod, None, None)
+    else:
+        bmap = xa_air_rr_deal_loop(rforms, 0, nworkers, {})
+        tasks = xa_be_a64_rr_rt_tasks(bmap, 0, nworkers, id0, id_step, cmod, fn_lbl_map, data_map, None, cons(sigs, sv_m), None)
+        res_vec = pmap_vec(xa_be_a64_full_rt_chunk, tasks)
+        new_id = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1)) * id_step))))
+        if al_truthy(xa_be_a64_full_rt_lowered_p(res_vec, 0, nworkers)):
+            return xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
+        else:
+            return xa_be_a64_compile_mod_packed_par(xa_air_rt_lower_routines(rforms, "aarch64", sigs), fn_lbl_map, data_map, cmod, None, None)
 
 # Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 def xa_be_a64_ast_sv_builtin_p(bn):

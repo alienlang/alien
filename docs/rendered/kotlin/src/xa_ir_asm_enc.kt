@@ -4281,7 +4281,8 @@ fun xaRtBssBufferP(lbl: Any?): Any? {
         lbl == "rt_uring_tab" ||
         lbl == "rt_pal_futex_table" ||
         lbl == "rt_lib_init_errbuf" ||
-        lbl == "rt_lib_pool_thr")
+        lbl == "rt_lib_pool_thr" ||
+        lbl == "xa_qs_cells")
 }
 
 // Recognize an optional alignment before the next object in either target's data IR.
@@ -4353,10 +4354,11 @@ fun xaStreamFinishElfParts(sst: Any?, rtdata: Any?, udata: Any?, bsssize: Any?, 
     val dataoff = xaPageAlign(codeend)
     val datavaddr = vbase + dataoff
     val rtSplit = xaRtBssSplit(rtdata, 0L, 49L)
+    val uSplit = xaRtBssSplit(udata, 0L, 49L)
     val prd = xaPass1Data(rtSplit.first, 0L, datavaddr, tbl1)
     val rtnorm = prd.first
     val rtdsz = cadr(prd)
-    val pud = xaPass1Data(udata, rtdsz, datavaddr, cddr(prd))
+    val pud = xaPass1Data(uSplit.first, rtdsz, datavaddr, cddr(prd))
     val unorm = pud.first
     val datasz = cadr(pud)
     val tbl2 = cddr(pud)
@@ -4364,13 +4366,23 @@ fun xaStreamFinishElfParts(sst: Any?, rtdata: Any?, udata: Any?, bsssize: Any?, 
     val bssend = bssbase + bsssize
     val rtBssSize = cadr(rtSplit)
     val rtBssBase = if (rtBssSize == 0L) bssend else bssend + xaAlign16Pad(bssend)
-    val tbl3 = xaRtBssBindLabels(
+    val uBssSize = cadr(uSplit)
+    val uBssBase = run {
+        val e = rtBssBase + rtBssSize
+        if (uBssSize == 0L) {
+            e
+        } else {
+            e + xaAlign16Pad(e)
+        }
+    }
+    val tbl3a = xaRtBssBindLabels(
         cddr(rtSplit),
         datavaddr + rtBssBase,
         xaLblPut("xa_bss_base", datavaddr + bssbase, tbl2)
     )
+    val tbl3 = xaRtBssBindLabels(cddr(uSplit), datavaddr + uBssBase, tbl3a)
     val entry = xaLookupLabel("_start", tbl3)
-    val dmemsz = rtBssBase + rtBssSize
+    val dmemsz = uBssBase + uBssSize
     val padlen = dataoff - codeend
     val r5a = xaPass2RawLoop(rtnorm, 0L, datavaddr, tbl3, null)
     val r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)

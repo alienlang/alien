@@ -3687,7 +3687,10 @@ pub fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
                                             (lbl == "rt_mmap_tab") ||
                                             (
                                                 (lbl == "rt_uring_tab") ||
-                                                ((lbl == "rt_pal_futex_table") || ((lbl == "rt_lib_init_errbuf") || (lbl == "rt_lib_pool_thr")))
+                                                (
+                                                    (lbl == "rt_pal_futex_table") ||
+                                                    ((lbl == "rt_lib_init_errbuf") || ((lbl == "rt_lib_pool_thr") || (lbl == "xa_qs_cells")))
+                                                )
                                             )
                                         )
                                     )
@@ -3772,10 +3775,11 @@ pub fn xa_stream_finish_elf_parts(sst: Val, rtdata: Val, udata: Val, bsssize: Va
     let dataoff = xa_page_align(codeend);
     let datavaddr = (vbase + dataoff);
     let rt_split = xa_rt_bss_split(rtdata, 0, 49);
+    let u_split = xa_rt_bss_split(udata, 0, 49);
     let prd = xa_pass1_data(head(rt_split), 0, datavaddr, tbl1);
     let rtnorm = head(prd);
     let rtdsz = head(tail(prd));
-    let pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)));
+    let pud = xa_pass1_data(head(u_split), rtdsz, datavaddr, tail(tail(prd)));
     let unorm = head(pud);
     let datasz = head(tail(pud));
     let tbl2 = tail(tail(pud));
@@ -3783,9 +3787,19 @@ pub fn xa_stream_finish_elf_parts(sst: Val, rtdata: Val, udata: Val, bsssize: Va
     let bssend = al_wrap((bssbase + bsssize));
     let rt_bss_size = head(tail(rt_split));
     let rt_bss_base = (if (rt_bss_size == 0) { bssend } else { al_wrap((bssend + xa_align16_pad(bssend))) });
-    let tbl3 = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
+    let u_bss_size = head(tail(u_split));
+    let u_bss_base = {
+        let e = al_wrap((rt_bss_base + rt_bss_size));
+        if (u_bss_size == 0) {
+            e
+        } else {
+            al_wrap((e + xa_align16_pad(e)))
+        }
+    };
+    let tbl3a = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
+    let tbl3 = xa_rt_bss_bind_labels(tail(tail(u_split)), al_wrap((datavaddr + u_bss_base)), tbl3a);
     let entry = xa_lookup_label("_start", tbl3);
-    let dmemsz = al_wrap((rt_bss_base + rt_bss_size));
+    let dmemsz = al_wrap((u_bss_base + u_bss_size));
     let padlen = (dataoff - codeend);
     let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None);
     let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);

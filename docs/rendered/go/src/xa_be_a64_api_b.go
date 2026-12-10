@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5022,6 +5022,37 @@ func xaBeA64RtSvMatchesP(fns any, fnLblMap any, svM any) any {
 	}
 }
 
+// Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
+// local
+func xaBeA64RrRtTasks(bmap any, k any, nworkers any, id0 any, idStep any, cmod any, fnLblMap any, dataMap any, fastP any, shared any, acc any) any {
+	if (k >= nworkers) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaBeA64RrRtTasks(
+			bmap,
+			alWrap((k + 1)),
+			nworkers,
+			id0,
+			idStep,
+			cmod,
+			fnLblMap,
+			dataMap,
+			fastP,
+			shared,
+			alCons([]any{
+				(id0 + ((k + 1) * idStep)),
+				reverse(xaSbGetVal(k, bmap)),
+				cmod,
+				fnLblMap,
+				dataMap,
+				fastP,
+				nil,
+				shared,
+			}, acc),
+		)
+	}
+}
+
 // Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
 // local
 func xaBeA64FullRtChunk(task any) any {
@@ -5036,7 +5067,7 @@ func xaBeA64FullRtChunk(task any) any {
 			rtLbls,
 			nth(4, task),
 			cm,
-			nil,
+			nth(5, task),
 			nil,
 			xaAirRaTargetA64(),
 			xaBeA64StreamNew(0, nil),
@@ -5063,51 +5094,14 @@ func xaBeA64FullRtLoweredP(chunks any, i any, n any) any {
 	)
 }
 
-// Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+// Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
 func xaBeA64CompileFullRtPacked(rforms any, sigs any, fnLblMap any, dataMap any, cmod any) any {
-	nworkers := 8
 	n := xaListLen(rforms)
-	q := alWrap(alDiv(n, nworkers))
-	r := alMod(n, nworkers)
+	nworkers := func() any { if (n >= 120) { return 8 }; return 4 }()
 	id0 := xaCmodXcmid(cmod)
 	idStep := 10000000
 	svM := xaBeA64RtSvInit(rforms, fnLblMap, map[any]any{}, nil)
-	tasks := xaBeA64ParSplitTasksSv(
-		rforms,
-		0,
-		nworkers,
-		q,
-		r,
-		id0,
-		idStep,
-		cmod,
-		fnLblMap,
-		dataMap,
-		nil,
-		nil,
-		alCons(sigs, svM),
-		nil,
-	)
-	resVec := pmapVec(xaBeA64FullRtChunk, tasks)
-	newId := alWrap((id0 + alWrap((alWrap((nworkers + 1)) * idStep))))
-	if alTruthy(xaBeA64FullRtLoweredP(resVec, 0, nworkers)) {
-		return xaBeA64ParMergePackedRes(
-			resVec,
-			0,
-			nworkers,
-			cmod,
-			newId,
-			nil,
-			xaCmodXcmsyms(cmod),
-			xaCmodXcmsymord(cmod),
-			xaCmodXcmstrs(cmod),
-			xaCmodXcmstrord(cmod),
-			xaCmodXcmbigs(cmod),
-			xaCmodXcmbigord(cmod),
-			xaCmodXcmquos(cmod),
-			xaCmodXcmdata(cmod),
-		)
-	} else {
+	if (n < 48) {
 		return xaBeA64CompileModPackedPar(
 			xaAirRtLowerRoutines(rforms, "aarch64", sigs),
 			fnLblMap,
@@ -5116,6 +5110,50 @@ func xaBeA64CompileFullRtPacked(rforms any, sigs any, fnLblMap any, dataMap any,
 			nil,
 			nil,
 		)
+	} else {
+		bmap := xaAirRrDealLoop(rforms, 0, nworkers, map[any]any{})
+		tasks := xaBeA64RrRtTasks(
+			bmap,
+			0,
+			nworkers,
+			id0,
+			idStep,
+			cmod,
+			fnLblMap,
+			dataMap,
+			nil,
+			alCons(sigs, svM),
+			nil,
+		)
+		resVec := pmapVec(xaBeA64FullRtChunk, tasks)
+		newId := alWrap((id0 + alWrap((alWrap((nworkers + 1)) * idStep))))
+		if alTruthy(xaBeA64FullRtLoweredP(resVec, 0, nworkers)) {
+			return xaBeA64ParMergePackedRes(
+				resVec,
+				0,
+				nworkers,
+				cmod,
+				newId,
+				nil,
+				xaCmodXcmsyms(cmod),
+				xaCmodXcmsymord(cmod),
+				xaCmodXcmstrs(cmod),
+				xaCmodXcmstrord(cmod),
+				xaCmodXcmbigs(cmod),
+				xaCmodXcmbigord(cmod),
+				xaCmodXcmquos(cmod),
+				xaCmodXcmdata(cmod),
+			)
+		} else {
+			return xaBeA64CompileModPackedPar(
+				xaAirRtLowerRoutines(rforms, "aarch64", sigs),
+				fnLblMap,
+				dataMap,
+				cmod,
+				nil,
+				nil,
+			)
+		}
 	}
 }
 

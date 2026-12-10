@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 203 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 206 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -246,6 +246,12 @@ template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -555,13 +561,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return int64_t{128};
 }
 
-/// Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
-[[nodiscard]] AlVal xa_qs_prefault_p(auto imgs, auto n) {
-  if (al_is_null(imgs)) {
-    return (n >= int64_t{65536});
-  } else {
-    return xa_qs_prefault_p(al_tail(imgs), al_fx_add(n, al_nth(int64_t{2}, al_head(imgs))));
-  }
+/// Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+[[nodiscard]] AlVal xa_qs_prefault_p(auto ncells) {
+  return (ncells >= int64_t{65536});
 }
 
 /// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
@@ -609,14 +611,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+/// True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
 /// `xa-qs-min-cells` cells.
 [[nodiscard]] AlVal xa_qs_static_p(auto qv) {
   return (al_is_pair(qv) && (xa_qs_cells_loop(al_list(qv), int64_t{0}) >= xa_qs_min_cells()));
 }
 
-/// `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
-/// (its entries in front of the pre-compile list `old`).
+/// Static quote slot labels added to the quote list `qs` in front of the pre-compile list `old`.
 [[nodiscard]] AlVal xa_qs_new_lbls(auto qs, auto old, auto mod, auto acc) {
   if (al_is_null(qs) || al_eq(qs, old)) {
     return acc;
@@ -626,144 +627,128 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_tail(qs),
       old,
       mod,
-      al_if(al_truthy(xa_qs_static_p(al_tail(ent))), [&]() { return al_cons(al_cons(xa_obj_sym("xq_", al_head(ent), mod), xa_obj_sym("xqd_", al_head(ent), mod)), acc); }, [&]() { return acc; })
+      al_if(al_truthy(xa_qs_static_p(al_tail(ent))), [&]() { return al_cons(xa_obj_sym("xq_", al_head(ent), mod), acc); }, [&]() { return acc; })
     );
   }
 }
 
-/// Descriptor label paired with static quote slot label `s` in `lbls`, else nil.
-[[nodiscard]] AlVal xa_qs_lbl_desc(auto s, auto lbls) {
+/// True when slot label `s` appears in `lbls`.
+[[nodiscard]] AlVal xa_qs_lbl_in_p(auto s, auto lbls) {
   if (al_is_null(lbls)) {
     return nullptr;
-  } else if (al_equal(s, al_head(al_head(lbls)))) {
-    return al_tail(al_head(lbls));
+  } else if (al_equal(s, al_head(lbls))) {
+    return true;
   } else {
-    return xa_qs_lbl_desc(s, al_tail(lbls));
+    return xa_qs_lbl_in_p(s, al_tail(lbls));
   }
 }
 
-/// Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil.
-[[nodiscard]] AlVal xa_qs_ins_desc(auto ops, auto lbls) {
+/// True when an instruction's operand list `ops` references any static quote slot in `lbls`.
+[[nodiscard]] AlVal xa_qs_ins_has_p(auto ops, auto lbls) {
   if (!al_is_pair(ops)) {
     return nullptr;
-  } else if (al_is_str(al_head(ops))) {
-    const auto d = xa_qs_lbl_desc(al_head(ops), lbls);
-    if (al_is_null(d)) {
-      return xa_qs_ins_desc(al_tail(ops), lbls);
-    } else {
-      return d;
-    }
+  } else if (al_is_str(al_head(ops)) && al_truthy(xa_qs_lbl_in_p(al_head(ops), lbls))) {
+    return true;
   } else {
-    return xa_qs_ins_desc(al_tail(ops), lbls);
+    return xa_qs_ins_has_p(al_tail(ops), lbls);
   }
 }
 
-/// Rewrite one function's final IR so every instruction touching a static quote slot first runs
-/// `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+/// Rewrite one function's final IR so every instruction touching a static quote slot first runs `call xa_qs_chk`,
+/// which leaves the flags and all registers intact.
 [[nodiscard]] AlVal xa_qs_rewrite_ir(auto ir, auto lbls, auto acc) {
   if (al_is_null(ir)) {
     return al_reverse(acc);
   } else {
     const auto ins = al_head(ir);
-    const auto d = al_if(al_is_pair(ins), [&]() { return xa_qs_ins_desc(al_tail(ins), lbls); }, [&]() { return nullptr; });
+    const auto hit = al_and(al_is_pair(ins), [&]() -> AlVal { return xa_qs_ins_has_p(al_tail(ins), lbls); });
     return xa_qs_rewrite_ir(
       al_tail(ir),
       lbls,
-      al_cons(ins, al_if(al_is_null(d), [&]() { return acc; }, [&]() { return al_cons(al_list(int64_t{19}, int64_t{7}), al_cons(al_list(int64_t{9}, "xa_qs_chk"), al_cons(al_list(int64_t{15}, int64_t{7}, d), al_cons(al_list(int64_t{18}, int64_t{7}), acc)))); }))
+      al_cons(ins, al_if(al_truthy(hit), [&]() { return al_cons(al_list(int64_t{9}, "xa_qs_chk"), acc); }, [&]() { return acc; }))
     );
   }
 }
 
-/// Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
-/// `st` is #(mod src-map src-rev nsrc header-word).
-[[nodiscard]] AlVal xa_qs_src_word(auto lbl, auto tag, auto nidx, auto back, auto st) {
+/// Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
+/// `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
+[[nodiscard]] AlVal xa_qs_src_word(auto lbl, auto tag, auto st) {
   const auto hit = xa_sb_get_val(lbl, al_at_c<1>(st));
   if (al_is_null(hit)) {
     const auto idx = al_at_c<3>(st);
-    return std::vector<AlVal>{
-      (al_shl(idx, int64_t{3}) | tag),
-      nidx,
-      back,
-      std::vector<AlVal>{
-        al_at_c<0>(st),
-        xa_sb_put(lbl, idx, al_at_c<1>(st)),
-        al_cons(lbl, al_at_c<2>(st)),
-        al_fx_add(idx, int64_t{1}),
-        al_at_c<4>(st),
-      },
-    };
+    const auto st1 = al_put(al_put(al_put(st, int64_t{1}, xa_sb_put(lbl, idx, al_at_c<1>(st))), int64_t{2}, al_cons(lbl, al_at_c<2>(st))), int64_t{3}, al_fx_add(idx, int64_t{1}));
+    return al_cons((al_shl(idx, int64_t{3}) | tag), st1);
   } else {
-    return std::vector<AlVal>{(al_shl(hit, int64_t{3}) | tag), nidx, back, st};
+    return al_cons((al_shl(hit, int64_t{3}) | tag), st);
   }
 }
 
-/// Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
-/// and other atoms become source placeholders (interning symbols, strings and bignums exactly like
-/// `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
-[[nodiscard]] AlVal xa_qs_enc(auto x, auto nidx, auto back, auto st) {
+/// Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+// local
+[[nodiscard]] AlVal xa_qs_wide_word(auto x, auto st) {
+  const auto hit = al_get(al_at_c<4>(st), x);
+  if (!al_is_null(hit)) {
+    return xa_qs_src_word(hit, int64_t{2}, st);
+  } else {
+    const auto wi = al_at_c<6>(st);
+    const auto lbl = xa_obj_sym("xqw_", wi, al_at_c<0>(st));
+    const auto st1 = al_put(al_put(al_put(st, int64_t{4}, al_put(al_at_c<4>(st), x, lbl)), int64_t{5}, al_cons(al_cons(lbl, (x * int64_t{8})), al_at_c<5>(st))), int64_t{6}, al_fx_add(wi, int64_t{1}));
+    return xa_qs_src_word(lbl, int64_t{2}, st1);
+  }
+}
+
+/// Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
+[[nodiscard]] AlVal xa_qs_enc_atom(auto x, auto st) {
   if (al_is_null(x)) {
-    return std::vector<AlVal>{int64_t{7}, nidx, back, st};
-  } else if (al_is_pair(x)) {
-    return std::vector<AlVal>{
-      al_fx_add(al_fx_mul(nidx, int64_t{24}), int64_t{1}),
-      al_fx_add(nidx, int64_t{1}),
-      al_cons(x, back),
-      st,
-    };
+    return al_cons(int64_t{7}, st);
   } else if (al_is_f64(x)) {
     const auto pr = xa_cmod_add_quote(x, al_at_c<0>(st));
     return xa_qs_src_word(
       xa_obj_sym("xq_", al_head(pr), al_tail(pr)),
       int64_t{2},
-      nidx,
-      back,
       al_put(st, int64_t{0}, al_tail(pr))
     );
   } else if (al_is_int(x)) {
-    if (al_truthy(xa_fixnum_fits(x))) {
-      return std::vector<AlVal>{(x * int64_t{8}), nidx, back, st};
+    if ((x >= int64_t{-268435456}) && (x <= int64_t{268435455})) {
+      const auto w0 = al_fx_mul(x, int64_t{8});
+      return al_cons(al_if((w0 < int64_t{0}), [&]() { return (w0 + int64_t{4294967296LL}); }, [&]() { return w0; }), st);
+    } else if (al_truthy(xa_fixnum_fits(x))) {
+      return xa_qs_wide_word(x, st);
     } else {
       const auto pr = xa_cmod_intern_big(al_str(x), al_at_c<0>(st));
       return xa_qs_src_word(
         xa_obj_sym("xbig_", al_head(pr), al_tail(pr)),
         int64_t{2},
-        nidx,
-        back,
         al_put(st, int64_t{0}, al_tail(pr))
       );
     }
   } else if (al_is_str(x)) {
     if (al_len(x) == int64_t{0}) {
-      return xa_qs_src_word("rt_val_empty_str", int64_t{2}, nidx, back, st);
+      return xa_qs_src_word("rt_val_empty_str", int64_t{2}, st);
     } else {
       const auto pr = xa_cmod_intern_str(x, al_at_c<0>(st));
       return xa_qs_src_word(
         xa_obj_sym("xstr_", al_head(pr), al_tail(pr)),
         int64_t{4},
-        nidx,
-        back,
         al_put(st, int64_t{0}, al_tail(pr))
       );
     }
   } else {
     const auto low = al_string_downcase(al_str(x));
     if (al_equal(low, "t")) {
-      return xa_qs_src_word("rt_val_t", int64_t{2}, nidx, back, st);
+      return xa_qs_src_word("rt_val_t", int64_t{2}, st);
     } else {
       const auto pr = xa_cmod_intern_sym(low, al_at_c<0>(st));
       return xa_qs_src_word(
         xa_obj_sym("xsym_", al_head(pr), al_tail(pr)),
         int64_t{2},
-        nidx,
-        back,
         al_put(st, int64_t{0}, al_tail(pr))
       );
     }
   }
 }
 
-/// Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
-/// split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+/// Little-endian 8-byte image word for wide fixnum `w` (may exceed fixnum range, split into two 32-bit halves).
 [[nodiscard]] AlVal xa_qs_word_bytes(auto w) {
   if ((w >= int64_t{-1152921504606846976LL}) && (w <= int64_t{1152921504606846975LL})) {
     return al_bytes_u64(w);
@@ -774,40 +759,81 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
-/// #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
-[[nodiscard]] AlVal xa_qs_img_loop(auto front, auto back, auto nidx, auto acc, auto st) {
-  if (al_is_pair(front)) {
-    const auto p = al_head(front);
-    const auto rc = xa_qs_enc(al_head(p), nidx, back, st);
-    const auto rd = xa_qs_enc(al_tail(p), al_at_c<1>(rc), al_at_c<2>(rc), al_at_c<3>(rc));
-    const auto st2 = al_at_c<3>(rd);
-    return xa_qs_img_loop(
-      al_tail(front),
-      al_at_c<2>(rd),
-      al_at_c<1>(rd),
-      al_cons(xa_qs_word_bytes(al_at_c<0>(rd)), al_cons(xa_qs_word_bytes(al_at_c<0>(rc)), al_cons(al_at_c<4>(st2), acc))),
-      st2
-    );
-  } else if (al_is_pair(back)) {
-    return xa_qs_img_loop(al_reverse(back), nullptr, nidx, acc, st);
+/// Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`.
+// local
+[[nodiscard]] AlVal xa_qs_push_cell(auto car_w, auto cdr_w, auto acc) {
+  if (cdr_w < int64_t{268435456}) {
+    return al_cons(al_bytes_u64((car_w | al_shl(cdr_w, int64_t{32}))), acc);
   } else {
-    return std::vector<AlVal>{acc, nidx, st};
+    return al_cons(al_bytes_u32(cdr_w), al_cons(al_bytes_u32(car_w), acc));
   }
 }
 
-/// Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
-/// #(image-records st) with forward `(qid bytes ncells)` records.
-[[nodiscard]] AlVal xa_qs_images_loop(auto sq, auto acc, auto st) {
+/// Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+// local
+[[nodiscard]] AlVal xa_qs_intern_pair(auto car_w, auto cdr_w, auto st) {
+  const auto fast_p = ((car_w < int64_t{1073741824}) && (cdr_w < int64_t{1073741824}));
+  const auto k = al_if(al_truthy(fast_p), [&]() { return (al_shl(car_w, int64_t{30}) | cdr_w); }, [&]() { return ((car_w * int64_t{4294967296LL}) + cdr_w); });
+  const auto slot = (al_truthy(fast_p) ? int64_t{7} : int64_t{8});
+  const auto tbl = al_at(st, slot);
+  const auto hit = al_get(tbl, k);
+  if (!al_is_null(hit)) {
+    return al_cons((al_shl(hit, int64_t{3}) | int64_t{1}), st);
+  } else {
+    const auto idx = al_at_c<10>(st);
+    [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+      if (idx >= int64_t{536870912}) {
+        throw std::runtime_error(al_str("xa-qs-intern-pair: DAG cell index overflow"));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto b1 = xa_qs_push_cell(car_w, cdr_w, al_at_c<9>(st));
+    const auto st1 = al_put(al_put(al_put(st, slot, al_put(tbl, k, idx)), int64_t{9}, b1), int64_t{10}, al_fx_add(idx, int64_t{1}));
+    return al_cons((al_shl(idx, int64_t{3}) | int64_t{1}), st1);
+  }
+}
+
+/// Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
+// local
+[[nodiscard]] AlVal xa_qs_hc_loop(auto stk, auto w_stk, auto st) {
+  if (al_is_null(stk)) {
+    return al_cons(al_shr(al_head(w_stk), int64_t{3}), st);
+  } else {
+    const auto top = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_head(top) == int64_t{0}) {
+      const auto x = al_tail(top);
+      if (al_is_pair(x)) {
+        return xa_qs_hc_loop(
+          al_cons(al_cons(int64_t{0}, al_head(x)), al_cons(al_cons(int64_t{0}, al_tail(x)), al_cons(al_cons(int64_t{1}, nullptr), rem))),
+          w_stk,
+          st
+        );
+      } else {
+        const auto r = xa_qs_enc_atom(x, st);
+        return xa_qs_hc_loop(rem, al_cons(al_head(r), w_stk), al_tail(r));
+      }
+    } else {
+      const auto cdr_w = al_head(w_stk);
+      const auto car_w = al_head(al_tail(w_stk));
+      const auto r = xa_qs_intern_pair(car_w, cdr_w, st);
+      return xa_qs_hc_loop(rem, al_cons(al_head(r), al_tail(al_tail(w_stk))), al_tail(r));
+    }
+  }
+}
+
+/// Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`.
+[[nodiscard]] AlVal xa_qs_images_loop(auto sq, auto roots_rev, auto st) {
   if (al_is_null(sq)) {
-    return std::vector<AlVal>{al_reverse(acc), st};
+    return std::vector<AlVal>{al_reverse(roots_rev), st};
   } else {
     const auto ent = al_head(sq);
-    const auto r = xa_qs_img_loop(al_list(al_tail(ent)), nullptr, int64_t{1}, nullptr, st);
+    const auto r = xa_qs_hc_loop(al_list(al_cons(int64_t{0}, al_tail(ent))), nullptr, st);
     return xa_qs_images_loop(
       al_tail(sq),
-      al_cons(al_list(al_head(ent), al_bytes_concat(al_reverse(al_at_c<0>(r))), al_at_c<1>(r)), acc),
-      al_at_c<2>(r)
+      al_cons(al_cons(al_head(ent), al_head(r)), roots_rev),
+      al_tail(r)
     );
   }
 }
@@ -823,60 +849,52 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when quote id `qid` belongs to one of the static entries `sq`.
-[[nodiscard]] AlVal xa_qs_qid_in_p(auto qid, auto sq) {
+/// Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
+// local
+[[nodiscard]] AlVal xa_qs_qid_set(auto sq, auto m) {
   if (al_is_null(sq)) {
-    return nullptr;
-  } else if (al_equal(qid, al_head(al_head(sq)))) {
-    return true;
+    return m;
   } else {
-    return xa_qs_qid_in_p(qid, al_tail(sq));
+    return xa_qs_qid_set(al_tail(sq), al_put(m, al_head(al_head(sq)), true));
   }
 }
 
-/// The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds.
-[[nodiscard]] AlVal xa_qs_eager_quos(auto rquos, auto sq, auto acc) {
+/// The emission-ordered quote list `rquos` without the static entries in `sq-m`: the quotes `xa_init_program` builds.
+[[nodiscard]] AlVal xa_qs_eager_quos(auto rquos, auto sq_m, auto acc) {
   if (al_is_null(rquos)) {
     return al_reverse(acc);
-  } else if (al_truthy(xa_qs_qid_in_p(al_head(al_head(rquos)), sq))) {
-    return xa_qs_eager_quos(al_tail(rquos), sq, acc);
+  } else if (al_has(sq_m, al_head(al_head(rquos)))) {
+    return xa_qs_eager_quos(al_tail(rquos), sq_m, acc);
   } else {
-    return xa_qs_eager_quos(al_tail(rquos), sq, al_cons(al_head(rquos), acc));
+    return xa_qs_eager_quos(al_tail(rquos), sq_m, al_cons(al_head(rquos), acc));
   }
 }
 
-/// Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`.
-[[nodiscard]] AlVal xa_qs_img_items(auto imgs, auto mod, auto acc) {
-  if (al_is_null(imgs)) {
+/// Prepend wide-fixnum 8-byte data slots onto reversed data accumulator `acc`.
+// local
+[[nodiscard]] AlVal xa_qs_wide_items(auto ws, auto acc) {
+  if (al_is_null(ws)) {
     return acc;
   } else {
-    const auto im = al_head(imgs);
-    return xa_qs_img_items(
-      al_tail(imgs),
-      mod,
-      al_cons(al_list(int64_t{48}, al_nth(int64_t{1}, im)), al_cons(al_list(int64_t{0}, xa_obj_sym("xqi_", al_head(im), mod)), al_cons(al_list(int64_t{50}), acc)))
+    const auto w = al_head(ws);
+    return xa_qs_wide_items(
+      al_tail(ws),
+      al_cons(al_list(int64_t{48}, xa_qs_word_bytes(al_tail(w))), al_cons(al_list(int64_t{0}, al_head(w)), acc))
     );
   }
 }
 
-/// Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address).
-[[nodiscard]] AlVal xa_qs_desc_items(auto imgs, auto mod, auto acc) {
-  if (al_is_null(imgs)) {
+/// Prepend `(root-byte-off+1, &xq_<qid>)` pairs for each static quote onto reversed data accumulator `acc`.
+// local
+[[nodiscard]] AlVal xa_qs_root_items(auto roots, auto mod, auto acc) {
+  if (al_is_null(roots)) {
     return acc;
   } else {
-    const auto qid = al_head(al_head(imgs));
-    return xa_qs_desc_items(
-      al_tail(imgs),
+    const auto r = al_head(roots);
+    return xa_qs_root_items(
+      al_tail(roots),
       mod,
-      [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_1 = acc;
-        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{0}, xa_obj_sym("xqd_", qid, mod)), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{46}, int64_t{0}), _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{46}, int64_t{0}), _x_th_3);
-        [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{47}, xa_obj_sym("xqi_", qid, mod)), _x_th_4);
-        [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{46}, al_nth(int64_t{2}, al_head(imgs))), _x_th_5);
-        return al_cons(al_list(int64_t{47}, xa_obj_sym("xq_", qid, mod)), _x_th_6);
-      }()
+      al_cons(al_list(int64_t{47}, xa_obj_sym("xq_", al_head(r), mod)), al_cons(al_list(int64_t{46}, al_fx_add(al_fx_mul(al_tail(r), int64_t{24}), int64_t{1})), acc))
     );
   }
 }
@@ -890,38 +908,52 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
-/// range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
-[[nodiscard]] AlVal xa_qs_data(auto imgs, auto srcs, auto mod) {
+/// User-data records for the compact global DAG (`xa_qs_state`, wide fixnums, `xa_qs_src`, `xa_qs_roots`, `xqp_all`)
+/// followed by the 16-aligned `.bss` target buffer `xa_qs_cells` (moved to NOBITS by `xa-rt-bss-split`).
+[[nodiscard]] AlVal xa_qs_data(auto roots, auto wide_rev, auto srcs, auto packed_bytes, auto ncells, auto mod) {
+  const auto bss_bytes = (al_fx_add(al_fx_mul(ncells, int64_t{24}), int64_t{15}) & int64_t{-16});
   return al_reverse([&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_list(al_list(int64_t{0}, "xa_qs_lo"), al_list(int64_t{50}));
-    [[maybe_unused]] const auto _x_th_2 = xa_qs_img_items(imgs, mod, _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{50}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_qs_desc_items(imgs, mod, _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{0}, "xa_qs_src"), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_qs_src_items(srcs, _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{0}, "xa_qs_hi"), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{50}), _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{0}, "xa_qs_pf"), _x_th_8);
-    return al_cons(al_list(int64_t{46}, int64_t{0}), _x_th_9);
+    [[maybe_unused]] const auto _x_th_1 = al_list(
+      al_list(int64_t{46}, bss_bytes),
+      al_list(int64_t{46}, xa_list_len(roots)),
+      al_list(int64_t{46}, ncells),
+      al_list(int64_t{46}, int64_t{0}),
+      al_list(int64_t{46}, int64_t{0}),
+      al_list(int64_t{46}, int64_t{0}),
+      al_list(int64_t{0}, "xa_qs_state"),
+      al_list(int64_t{50})
+    );
+    [[maybe_unused]] const auto _x_th_2 = xa_qs_wide_items(al_reverse(wide_rev), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{0}, "xa_qs_src"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_qs_src_items(srcs, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{0}, "xa_qs_roots"), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_qs_root_items(roots, mod, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{0}, "xqp_all"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{48}, packed_bytes), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{51}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{0}, "xa_qs_cells"), _x_th_9);
+    return al_cons(al_list(int64_t{49}, bss_bytes), _x_th_10);
   }());
 }
 
-/// Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
-/// relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
-[[nodiscard]] AlVal xa_qs_fix_field_ir(auto off, auto sfx, auto acc) {
+/// Append one field unpack of `xa_qs_fix`: load u32 `[rdi+src-off]`, decode tag 1 (DAG cell), 2 (source slot),
+/// 4 (static string), or sign-extended small fixnum / nil (7), and store the 64-bit value at `[rdx+dst-off]`.
+[[nodiscard]] AlVal xa_qs_fix_field_ir(auto src_off, auto dst_off, auto sfx, auto acc) {
   const auto la = al_cat(".Lxa_qs_fa", sfx);
   const auto lb = al_cat(".Lxa_qs_fb", sfx);
+  const auto lc = al_cat(".Lxa_qs_fc", sfx);
   const auto le = al_cat(".Lxa_qs_fe", sfx);
   return xa_asm(
     acc,
-    mov_rm(int64_t{0}, int64_t{2}, off),
+    mov_rm32(int64_t{0}, int64_t{7}, src_off),
     mov_rr(int64_t{9}, int64_t{0}),
     and_ri(int64_t{9}, int64_t{7}),
     cmp_ri(int64_t{9}, int64_t{1}),
     jcc("ne", la),
+    shr_ri(int64_t{0}, int64_t{3}),
+    imul_rri(int64_t{0}, int64_t{0}, int64_t{24}),
     add_rr(int64_t{0}, int64_t{6}),
-    mov_mr(int64_t{2}, off, int64_t{0}),
+    add_ri(int64_t{0}, int64_t{1}),
     jmp(le),
     label(la),
     cmp_ri(int64_t{9}, int64_t{2}),
@@ -929,25 +961,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     shr_ri(int64_t{0}, int64_t{3}),
     mov_rx64(int64_t{0}, int64_t{8}, int64_t{0}),
     mov_rm(int64_t{0}, int64_t{0}, int64_t{0}),
-    mov_mr(int64_t{2}, off, int64_t{0}),
     jmp(le),
     label(lb),
     cmp_ri(int64_t{9}, int64_t{4}),
-    jcc("ne", le),
+    jcc("ne", lc),
     shr_ri(int64_t{0}, int64_t{3}),
     mov_rx64(int64_t{0}, int64_t{8}, int64_t{0}),
     add_ri(int64_t{0}, int64_t{2}),
-    mov_mr(int64_t{2}, off, int64_t{0}),
-    label(le)
+    jmp(le),
+    label(lc),
+    shl_ri(int64_t{0}, int64_t{32}),
+    sar_ri(int64_t{0}, int64_t{32}),
+    label(le),
+    mov_mr(int64_t{2}, dst_off, int64_t{0})
   );
 }
 
-/// Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
-/// descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
-/// already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
-/// the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
-/// thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
-/// then stores the tagged root (image + 1) into the quote slot.
+/// Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` returns immediately when `[xa_qs_state]` is set;
+/// otherwise it takes the spin lock at `[xa_qs_state+8]`, optionally kicks `rt_w2s_qs_pf_kick` on `xa_qs_cells`,
+/// runs `xa_qs_fix` to unpack `xqp_all` into `.bss` `xa_qs_cells` and populate all `xq_*` root slots, publishes the
+/// flag and unlocks while preserving flags and every register.
 [[nodiscard]] AlVal xa_qs_routines_ir() {
   const auto pushfq = al_bytes_byte(int64_t{156});
   const auto popfq = al_bytes_byte(int64_t{157});
@@ -956,50 +989,57 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     label("xa_qs_chk"),
     ascii(pushfq),
     push(int64_t{0}),
-    mov_rm(int64_t{0}, int64_t{7}, int64_t{0}),
+    mov_rrip(int64_t{0}, "xa_qs_state"),
     test_rr(int64_t{0}, int64_t{0}),
     jcc("e", ".Lxa_qs_slow"),
     pop(int64_t{0}),
     ascii(popfq),
     ret(),
     label(".Lxa_qs_slow"),
+    push(int64_t{3}),
     push(int64_t{1}),
     push(int64_t{2}),
     push(int64_t{6}),
+    push(int64_t{7}),
     push(int64_t{8}),
     push(int64_t{9}),
     push(int64_t{10}),
     push(int64_t{11}),
-    mov_rrip(int64_t{0}, "xa_qs_pf"),
+    lea_rip(int64_t{3}, "xa_qs_state"),
+    mov_rm(int64_t{0}, int64_t{3}, int64_t{16}),
     cmp_ri(int64_t{0}, int64_t{1}),
     jcc("ne", ".Lxa_qs_retry"),
-    push(int64_t{7}),
     mov_rgs(int64_t{0}, int64_t{224}),
     push(int64_t{0}),
-    lea_rip(int64_t{7}, "xa_qs_pf"),
-    lea_rip(int64_t{6}, "xa_qs_lo"),
-    lea_rip(int64_t{2}, "xa_qs_hi"),
+    mov_rr(int64_t{3}, int64_t{4}),
+    and_ri(int64_t{4}, int64_t{-16}),
+    lea_rip(int64_t{7}, "xa_qs_state"),
+    add_ri(int64_t{7}, int64_t{16}),
+    lea_rip(int64_t{6}, "xa_qs_cells"),
+    mov_rm(int64_t{2}, int64_t{7}, int64_t{24}),
+    add_rr(int64_t{2}, int64_t{6}),
     call("rt_w2s_qs_pf_kick"),
+    mov_rr(int64_t{4}, int64_t{3}),
     pop(int64_t{0}),
     mov_gsr(int64_t{224}, int64_t{0}),
-    pop(int64_t{7}),
+    lea_rip(int64_t{3}, "xa_qs_state"),
     label(".Lxa_qs_retry"),
-    mov_rm(int64_t{0}, int64_t{7}, int64_t{0}),
+    mov_rm(int64_t{0}, int64_t{3}, int64_t{0}),
     test_rr(int64_t{0}, int64_t{0}),
     jcc("ne", ".Lxa_qs_out"),
     mov_ri(int64_t{0}, int64_t{0}),
     mov_ri(int64_t{1}, int64_t{1}),
-    lock_cmpxchg_mr(int64_t{7}, int64_t{8}, int64_t{1}),
+    lock_cmpxchg_mr(int64_t{3}, int64_t{8}, int64_t{1}),
     jcc("ne", ".Lxa_qs_spin"),
-    mov_rm(int64_t{0}, int64_t{7}, int64_t{0}),
+    mov_rm(int64_t{0}, int64_t{3}, int64_t{0}),
     test_rr(int64_t{0}, int64_t{0}),
     jcc("ne", ".Lxa_qs_unlock"),
     call("xa_qs_fix"),
     mov_ri(int64_t{0}, int64_t{1}),
-    mov_mr(int64_t{7}, int64_t{0}, int64_t{0}),
+    mov_mr(int64_t{3}, int64_t{0}, int64_t{0}),
     label(".Lxa_qs_unlock"),
     mov_ri(int64_t{0}, int64_t{0}),
-    mov_mr(int64_t{7}, int64_t{8}, int64_t{0}),
+    mov_mr(int64_t{3}, int64_t{8}, int64_t{0}),
     jmp(".Lxa_qs_out"),
     label(".Lxa_qs_spin"),
     pause(),
@@ -1009,54 +1049,73 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     pop(int64_t{10}),
     pop(int64_t{9}),
     pop(int64_t{8}),
+    pop(int64_t{7}),
     pop(int64_t{6}),
     pop(int64_t{2}),
     pop(int64_t{1}),
+    pop(int64_t{3}),
     pop(int64_t{0}),
     ascii(popfq),
     ret(),
     label("xa_qs_fix"),
-    mov_rm(int64_t{6}, int64_t{7}, int64_t{16}),
-    mov_rm(int64_t{1}, int64_t{7}, int64_t{24}),
-    lea_rm(int64_t{2}, int64_t{6}, int64_t{8}),
+    lea_rip(int64_t{6}, "xa_qs_cells"),
+    mov_rr(int64_t{2}, int64_t{6}),
+    lea_rip(int64_t{7}, "xqp_all"),
+    mov_rm(int64_t{1}, int64_t{3}, int64_t{24}),
     lea_rip(int64_t{8}, "xa_qs_src"),
+    mov_ri(int64_t{11}, int64_t{6152}),
     label(".Lxa_qs_cell"),
     test_rr(int64_t{1}, int64_t{1}),
-    jcc("e", ".Lxa_qs_done")
+    jcc("e", ".Lxa_qs_roots"),
+    mov_mr(int64_t{2}, int64_t{0}, int64_t{11})
   );
-  const auto a1 = xa_qs_fix_field_ir(int64_t{8}, "d", xa_qs_fix_field_ir(int64_t{0}, "a", a0));
+  const auto a1 = xa_qs_fix_field_ir(
+    int64_t{4},
+    int64_t{16},
+    "d",
+    xa_qs_fix_field_ir(int64_t{0}, int64_t{8}, "a", a0)
+  );
   return al_reverse(xa_asm(
     a1,
+    add_ri(int64_t{7}, int64_t{8}),
     add_ri(int64_t{2}, int64_t{24}),
     sub_ri(int64_t{1}, int64_t{1}),
     jmp(".Lxa_qs_cell"),
+    label(".Lxa_qs_roots"),
+    lea_rip(int64_t{7}, "xa_qs_roots"),
+    mov_rm(int64_t{1}, int64_t{3}, int64_t{32}),
+    label(".Lxa_qs_rloop"),
+    test_rr(int64_t{1}, int64_t{1}),
+    jcc("e", ".Lxa_qs_done"),
+    mov_rm(int64_t{0}, int64_t{7}, int64_t{0}),
+    add_rr(int64_t{0}, int64_t{6}),
+    mov_rm(int64_t{9}, int64_t{7}, int64_t{8}),
+    mov_mr(int64_t{9}, int64_t{0}, int64_t{0}),
+    add_ri(int64_t{7}, int64_t{16}),
+    sub_ri(int64_t{1}, int64_t{1}),
+    jmp(".Lxa_qs_rloop"),
     label(".Lxa_qs_done"),
-    mov_rm(int64_t{0}, int64_t{7}, int64_t{32}),
-    lea_rm(int64_t{9}, int64_t{6}, int64_t{1}),
-    mov_mr(int64_t{0}, int64_t{0}, int64_t{9}),
     ret()
   ));
 }
 
-/// Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
-/// rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
-/// pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
-/// sandbox workers nor under ALIEN_NO_PREFAULT=1.
+/// Startup IR run first in `xa_init_program` when the global DAG has 64Ki+ cells: it calls `rt_w2s_qs_prefault`
+/// over the `.bss` cell buffer `[xa_qs_cells, xa_qs_cells + bss_bytes)`.
 [[nodiscard]] AlVal xa_qs_prefault_ir() {
   return al_reverse(xa_asm(
     nullptr,
-    lea_rip(int64_t{7}, "xa_qs_pf"),
-    lea_rip(int64_t{6}, "xa_qs_lo"),
-    lea_rip(int64_t{2}, "xa_qs_hi"),
+    lea_rip(int64_t{7}, "xa_qs_state"),
+    add_ri(int64_t{7}, int64_t{16}),
+    lea_rip(int64_t{6}, "xa_qs_cells"),
+    mov_rm(int64_t{2}, int64_t{7}, int64_t{24}),
+    add_rr(int64_t{2}, int64_t{6}),
     call("rt_w2s_qs_prefault")
   ));
 }
 
 /// `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
-/// (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
-/// atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
-/// added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
-/// exactly the plain init program with nil data.
+/// (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are hash-consed into one compact global
+/// DAG unpacked lazily into `.bss` `xa_qs_cells`, while small quotes stay in `xa_init_program`.
 [[nodiscard]] AlVal xa_air_m4b_compile_init_program_qs(auto cmod, auto top_fn, auto sst) {
   const auto qmod0 = xa_cmod_upd(cmod, al_sym(":code"), nullptr, al_sym(":cold"), nullptr);
   const auto sq = xa_qs_static_quos(al_reverse(xa_cmod_xcmquos(qmod0)), nullptr);
@@ -1069,15 +1128,40 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr
     ), nullptr);
   } else {
-    const auto st0 = std::vector<AlVal>{qmod0, AlMap{}, nullptr, int64_t{0}, al_bytes_u64(int64_t{6152})};
+    const auto st0 = std::vector<AlVal>{
+      qmod0,
+      AlMap{},
+      nullptr,
+      int64_t{0},
+      AlMap{},
+      nullptr,
+      int64_t{0},
+      AlMap{},
+      AlMap{},
+      nullptr,
+      int64_t{0},
+    };
     const auto ir = xa_qs_images_loop(sq, nullptr, st0);
     const auto st1 = al_at_c<1>(ir);
     const auto qmod1 = al_at_c<0>(st1);
-    const auto pre_ir = al_if(al_truthy(xa_qs_prefault_p(al_at_c<0>(ir), int64_t{0})), [&]() { return xa_qs_prefault_ir(); }, [&]() { return nullptr; });
-    const auto eager = xa_qs_eager_quos(al_reverse(xa_cmod_xcmquos(qmod1)), sq, nullptr);
+    const auto ncells = al_at_c<10>(st1);
+    const auto pre_ir = al_if(al_truthy(xa_qs_prefault_p(ncells)), [&]() { return xa_qs_prefault_ir(); }, [&]() { return nullptr; });
+    const auto eager = xa_qs_eager_quos(
+      al_reverse(xa_cmod_xcmquos(qmod1)),
+      xa_qs_qid_set(sq, AlMap{}),
+      nullptr
+    );
     const auto ipr = xa_air_m4b_init_program_core(qmod1, eager, top_fn, sst, pre_ir);
     const auto sst2 = xa_stream_add_ir(xa_qs_routines_ir(), int64_t{4194304}, al_tail(ipr));
-    return al_cons(al_cons(al_head(ipr), sst2), xa_qs_data(al_at_c<0>(ir), al_reverse(al_at_c<2>(st1)), qmod1));
+    const auto packed = al_bytes_concat(al_reverse(al_at_c<9>(st1)));
+    return al_cons(al_cons(al_head(ipr), sst2), xa_qs_data(
+      al_at_c<0>(ir),
+      al_at_c<5>(st1),
+      al_reverse(al_at_c<2>(st1)),
+      packed,
+      ncells,
+      qmod1
+    ));
   }
 }
 
