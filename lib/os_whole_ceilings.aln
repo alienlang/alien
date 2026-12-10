@@ -10,7 +10,8 @@
 (module os_whole_ceilings
   (export os-whole-tier-code os-whole-tier-name os-whole-tiers os-whole-ceil-fs os-whole-ceil-net
           os-whole-ceil-dev os-whole-ceil-ks os-whole-launch-rows os-whole-ui-caps os-whole-principals
-          os-whole-dom-name os-whole-trust-class)
+          os-whole-dom-name os-whole-trust-class
+          os-whole-wl-flags os-whole-aoswl1-t3hw-digest os-whole-vault-flags)
 
   (import result :as res)
 
@@ -103,9 +104,11 @@
   (def os-whole-principals ((tier i64)) -> (list (list i64))
     (if (fx>= tier 1) (list (list 2 1 1 8)) nil))
 
-  ;; HW-HAL registry names of the driver and broker domains 33..46 ("" for an unassigned id).
+  ;; HW-HAL and V2 registry names of driver, broker and vault domains ("" for an unassigned id).
   (def os-whole-dom-name ((dom i64)) -> str
     (cond
+      ((fx= dom 18) "vaultd")
+      ((fx= dom 19) "alien-key")
       ((fx= dom 33) "timed")
       ((fx= dom 34) "entropyd")
       ((fx= dom 35) "powerd")
@@ -113,9 +116,29 @@
       ((fx= dom 37) "tpm_drv")
       ((fx= dom 40) "blk_drv")
       ((fx= dom 41) "usb_drv")
+      ((fx= dom 42) "wl_drv")
+      ((fx= dom 43) "wl_mgr")
+      ((fx= dom 44) "bt_drv")
       ((fx= dom 46) "nic_drv")
+      ((fx= dom 47) "wwan_drv")
+      ((fx= dom 48) "wpan_drv")
       (t "")))
 
   ;; The trust class of a canonical app: 1 (system image) for every registered domain.
   (def os-whole-trust-class ((dom i64)) -> i64
-    (if (fx>= dom 3) 1 0)))
+    (if (fx>= dom 3) 1 0))
+
+  ;; Canonical V2 Wireless flags for each canonical tier (0 on T1/T1-Enc/T2/T3-Wasm; 1 = WLAN on T3-HW).
+  (def os-whole-wl-flags ((tier i64)) -> i64
+    (if (fx= tier 6) 1 0))
+
+  ;; Canonical T3-HW AOSWL1 policy SHA-256 digest (pinned by parity test against os_net_wl_profiles; zero crypto import).
+  (def os-whole-aoswl1-t3hw-digest () -> str
+    "f50fd756831d70cbbf4a5d500c5ef5c6cae8de88f9d311d67c2c47c1accf7949")
+
+  ;; Canonical V2 AlienKey Vault profile flags (has-vault-mod has-net-grant-vaultd tpm-backed wasm-disclosed) per tier.
+  (def os-whole-vault-flags ((tier i64)) -> (list i64)
+    (cond
+      ((or (fx= tier 4) (fx= tier 6)) (list 1 0 0 0))
+      ((fx= tier 5) (list 1 0 0 1))
+      (t (list 0 0 0 0)))))
