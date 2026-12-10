@@ -681,7 +681,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 
 **Library-local Lean 4 proofs:**
 - **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**610 public / 631 total** including 21 private helpers) plus 73 extracted public theorems from `verify_sec.aln` (**683 public / 704 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,185/1,185** security assertions, **12.0M** fuzz trials, **100/100** offline corpus pages, and **21/21** unified verification gates).
-- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**400 public / 411 total** Init-only theorems including 11 private helpers, verified by `make verify-touch` via `verify-domains`).
+- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**425 public / 444 total** Init-only theorems including 19 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---
 
