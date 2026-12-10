@@ -1,0 +1,291 @@
+;;; tests/audio_rt/vad_parity_test.aln -- Live upstream WebRTC VAD (W7) 100.00% frame-decision parity test
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, and 11).
+;;; Compiles REAL upstream `webrtc-audio-processing` 1.3 C VAD + signal_processing sources (when staged in
+;;; `$WEBRTC_SRC_DIR` or `/tmp/adsp_webrtc/webrtc-audio-processing-1.3`) alongside Alien W7 C11 kernels AND
+;;; checks 100.00% bit-exact frame-decision agreement across ALL 16 configurations:
+;;;   4 sample rates (8, 16, 32, 48 kHz) x 4 aggressiveness modes (0, 1, 2, 3) x 400 diverse 10 ms frames
+;;;   (6,400 frames total: silence, quiet/loud white noise, voiced formants, chirps, unvoiced bursts, clips).
+;;; Also verifies 0-ULP direct AArch64 NEON (`qemu-aarch64`) and `wasm32` (`node`) parity on all 4 rates!
+;;; Prints named `[SKIP]` lines if `clang`, `qemu-aarch64`, `node`, or staged WebRTC sources are absent.
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_vad :as nvad)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_elf :as oe)
+
+;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
+(def- find-webrtc () -> (? str) (!fs-ro !exec)
+  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
+         (d1 (if (equal env "") "" env))
+         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3"))
+    (cond
+      ((and (not (equal d1 "")) (sh/file-p (sh/path-join d1 "webrtc/common_audio/vad/vad_core.c"))) d1)
+      ((sh/file-p (sh/path-join d2 "webrtc/common_audio/vad/vad_core.c")) d2)
+      (t nil))))
+
+;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+         (home (or (sh/getenv "HOME") ""))
+         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
+
+;; Emit C11 kernel file for `sr` to `path`.
+(def- emit-vad-c11 ((sr i64) (path str)) -> i64 !fs
+  (match (c11/emit-c11 (nvad/w7-vad-program sr 0 t))
+    ((res/Ok src) (progn (write-file path src) 0))
+    ((res/Err m) (error (cat "emit-c11 vad: " m)))))
+
+;; Emit direct AArch64 ELF64 `.o` bytes for `sr`.
+(def- emit-vad-a64 ((sr i64)) -> str
+  (match (ea/emit-a64-elf (nvad/w7-vad-program sr 0 t))
+    ((res/Ok bs) bs)
+    ((res/Err m) (error (cat "emit-a64 vad: " m)))))
+
+;; Emit wasm32 binary for `sr` to `path`.
+(def- emit-vad-wasm ((sr i64) (path str)) -> i64 !fs
+  (match (ew/emit-wasm (nvad/w7-vad-program sr 0 nil) nil)
+    ((res/Ok bs) (progn (write-file path bs) 0))
+    ((res/Err m) (error (cat "emit-wasm vad: " m)))))
+
+;; Upstream WebRTC vs Alien C11 parity harness C source (6,400 frames = 4 rates x 4 modes x 400 frames).
+(def- parity-c-src () -> str
+  (cat
+    "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include \"common_audio/vad/include/webrtc_vad.h\"\n"
+    "#define DECL(P) extern uint32_t P##_slab_bytes(void);extern int32_t P##_init(void*,uint32_t);"
+    "extern int32_t P##_param_set(void*,uint32_t,double);"
+    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "DECL(adsp_w7_vad_8k) DECL(adsp_w7_vad_16k) DECL(adsp_w7_vad_32k) DECL(adsp_w7_vad_48k)\n"
+    "static _Alignas(128) uint8_t SLAB[65536];\n"
+    "static int16_t f32_to_pcm16(float x){\n"
+    "  if(!(x==x)||isinf(x))return 0;\n"
+    "  float sc=x*32768.0f;if(sc<-32768.0f)sc=-32768.0f;if(sc>32767.0f)sc=32767.0f;\n"
+    "  float r=(sc>=0.0f)?((sc+8388608.0f)-8388608.0f):((sc-8388608.0f)+8388608.0f);\n"
+    "  return (int16_t)(int32_t)r;\n}\n"
+    "static uint32_t rng_next(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
+    "static void gen_frame(float *xf,int16_t *xp,int sr,int fr,uint32_t *rng){\n"
+    "  int n=sr/100;int seg=fr/40;\n"
+    "  for(int i=0;i<n;i++){\n"
+    "    double t=((double)fr*(double)n+(double)i)/(double)sr;\n"
+    "    double u=((double)(rng_next(rng)&0xFFFFu)/32768.0)-1.0;\n"
+    "    double v=0.0;\n"
+    "    if(seg==0)v=0.0;\n"
+    "    else if(seg==1)v=0.002*u;\n"
+    "    else if(seg==2)v=0.25*sin(2*3.141592653589793*260*t)+0.18*sin(2*3.141592653589793*780*t)+0.12*sin(2*3.141592653589793*1950*t)+0.004*u;\n"
+    "    else if(seg==3)v=0.015*u;\n"
+    "    else if(seg==4)v=0.35*sin(2*3.141592653589793*(180+300*t)*t)+0.10*sin(2*3.141592653589793*1400*t)+0.01*u;\n"
+    "    else if(seg==5)v=0.08*u;\n"
+    "    else if(seg==6)v=((fr%4)<2)?(0.45*sin(2*3.141592653589793*440*t)+0.2*sin(2*3.141592653589793*1320*t)):(0.005*u);\n"
+    "    else if(seg==7)v=0.98*sin(2*3.141592653589793*520*t)+0.3*u;\n"
+    "    else if(seg==8){\n"
+    "      /* Include exact PCM16 half-ties, extrema, and NaN/Inf on first 8 samples of frame 320. */\n"
+    "      if(fr==320 && i==0)v=0.5/32768.0;\n"
+    "      else if(fr==320 && i==1)v=1.5/32768.0;\n"
+    "      else if(fr==320 && i==2)v=-0.5/32768.0;\n"
+    "      else if(fr==320 && i==3)v=-1.5/32768.0;\n"
+    "      else if(fr==320 && i==4)v=1.5;\n"
+    "      else if(fr==320 && i==5)v=-1.5;\n"
+    "      else if(fr==320 && i==6)v=0.0/0.0;\n"
+    "      else if(fr==320 && i==7)v=1.0/0.0;\n"
+    "      else v=0.001*u+0.04*sin(2*3.141592653589793*3100*t);\n"
+    "    }\n"
+    "    else v=0.0;\n"
+    "    xf[i]=(float)v;xp[i]=f32_to_pcm16(xf[i]);\n"
+    "  }\n}\n"
+    "static int run_rate_mode(int sr,int mode){\n"
+    "  int n=sr/100;float xf[480],yf[480];int16_t xp[480];\n"
+    "  const float *ins[1]={xf};float *outs[1]={yf};\n"
+    "  VadInst *w=WebRtcVad_Create();if(!w||WebRtcVad_Init(w)!=0||WebRtcVad_set_mode(w,mode)!=0)return -1;\n"
+    "  int32_t (*fn_init)(void*,uint32_t)=sr==8000?adsp_w7_vad_8k_init:sr==16000?adsp_w7_vad_16k_init:sr==32000?adsp_w7_vad_32k_init:adsp_w7_vad_48k_init;\n"
+    "  int32_t (*fn_pset)(void*,uint32_t,double)=sr==8000?adsp_w7_vad_8k_param_set:sr==16000?adsp_w7_vad_16k_param_set:sr==32000?adsp_w7_vad_32k_param_set:adsp_w7_vad_48k_param_set;\n"
+    "  int32_t (*fn_proc)(void*,const float*const*,float*const*,uint32_t)=sr==8000?adsp_w7_vad_8k_process:sr==16000?adsp_w7_vad_16k_process:sr==32000?adsp_w7_vad_32k_process:adsp_w7_vad_48k_process;\n"
+    "  if(fn_init(SLAB,(uint32_t)sr)!=0||fn_pset(SLAB,0,(double)mode)!=0){WebRtcVad_Free(w);return -2;}\n"
+    "  uint32_t rng=2463534242u+(uint32_t)sr*7u+(uint32_t)mode*13u;\n"
+    "  int mismatches=0,speech_cnt=0;\n"
+    "  /* Frame 0 outputs initial state (latency = 1 block); frame k+1 outputs decision for block k. */\n"
+    "  int prev_ref=1;\n"
+    "  for(int fr=0;fr<400;fr++){\n"
+    "    gen_frame(xf,xp,sr,fr,&rng);\n"
+    "    int ref=WebRtcVad_Process(w,sr,xp,(size_t)n);\n"
+    "    if(ref<0){WebRtcVad_Free(w);return -3;}\n"
+    "    if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -4;}\n"
+    "    int got=(yf[0]>0.5f)?1:0;\n"
+    "    if(fr>0 && got!=prev_ref){\n"
+    "      if(mismatches<5)fprintf(stderr,\"MISMATCH sr=%d mode=%d fr=%d got=%d ref=%d\\n\",sr,mode,fr-1,got,prev_ref);\n"
+    "      mismatches++;\n"
+    "    }\n"
+    "    if(ref>0)speech_cnt++;\n"
+    "    prev_ref=ref;\n"
+    "  }\n"
+    "  /* Flush final block decision with one zero block. */\n"
+    "  memset(xf,0,sizeof(xf));if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -5;}\n"
+    "  if(((yf[0]>0.5f)?1:0)!=prev_ref)mismatches++;\n"
+    "  WebRtcVad_Free(w);\n"
+    "  if(mismatches==0)printf(\"OK sr=%d mode=%d frames=400 speech=%d agree=100.00%%\\n\",sr,mode,speech_cnt);\n"
+    "  return mismatches;\n}\n"
+    "int main(void){\n"
+    "  const int rates[4]={8000,16000,32000,48000};int bad=0;\n"
+    "  /* Verify dirty-slab reset determinism: run 48k twice back-to-back on the same SLAB buffer. */\n"
+    "  for(int r=0;r<4;r++)for(int m=0;m<4;m++){int d=run_rate_mode(rates[r],m);if(d!=0)bad++;}\n"
+    "  if(run_rate_mode(48000,2)!=0)bad++;\n"
+    "  return bad;\n}\n"))
+
+;; Freestanding AArch64 driver dumping 4-rate VAD bitmasks for 0-ULP comparison against C11 + wasm32.
+(def- a64-vad-drv-src ((a64-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n"
+    (if a64-p
+      (cat
+        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
+        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
+        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
+        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
+      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")
+    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
+    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
+    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_param_set(void*,uint32_t,double);"
+    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "DECL(adsp_w7_vad_8k) DECL(adsp_w7_vad_16k) DECL(adsp_w7_vad_32k) DECL(adsp_w7_vad_48k)\n"
+    "static _Alignas(128) uint8_t SLAB[65536];\n"
+    "static uint32_t run_one(int sr,int32_t(*fi)(void*,uint32_t),int32_t(*fp)(void*,uint32_t,double),"
+    "int32_t(*fx)(void*,const float*const*,float*const*,uint32_t)){\n"
+    "  int n=sr/100;float x[480],y[480];const float *ins[1]={x};float *outs[1]={y};\n"
+    "  if(fi(SLAB,(uint32_t)sr)!=0||fp(SLAB,0,2.0)!=0)return 0xFFFFFFFFu;\n"
+    "  uint32_t mask=0,rng=123456789u+(uint32_t)sr;\n"
+    "  for(int f=0;f<32;f++){\n"
+    "    for(int i=0;i<n;i++){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;"
+    "      float u=((float)(int32_t)(rng&0xFFFFu)-32768.0f)*(1.0f/32768.0f);"
+    "      x[i]=(f>=8 && f<24)?(0.4f*u):(0.001f*u);}\n"
+    "    if(fx(SLAB,ins,outs,(uint32_t)n)!=0)return 0xFFFFFFFEu;\n"
+    "    if(y[0]>0.5f)mask|=(1u<<f);\n"
+    "  }\n  return mask;\n}\n"
+    "static int go(void){\n"
+    "  put_h(run_one(8000,adsp_w7_vad_8k_init,adsp_w7_vad_8k_param_set,adsp_w7_vad_8k_process));puts0(\"\\n\");\n"
+    "  put_h(run_one(16000,adsp_w7_vad_16k_init,adsp_w7_vad_16k_param_set,adsp_w7_vad_16k_process));puts0(\"\\n\");\n"
+    "  put_h(run_one(32000,adsp_w7_vad_32k_init,adsp_w7_vad_32k_param_set,adsp_w7_vad_32k_process));puts0(\"\\n\");\n"
+    "  put_h(run_one(48000,adsp_w7_vad_48k_init,adsp_w7_vad_48k_param_set,adsp_w7_vad_48k_process));puts0(\"\\n\");\n"
+    "  return 0;\n}\n"
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Node.js wasm32 driver matching `a64-vad-drv-src`.
+(def- js-vad-drv-src () -> str
+  (cat
+    "const fs=require('fs');const dir=process.argv[2];\n"
+    "function runOne(nm,sr){\n"
+    "  const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(dir+'/'+nm+'.wasm'))).exports;\n"
+    "  const f32=new Float32Array(ex.memory.buffer);\n"
+    "  if(ex.init(sr)!==0||ex.param_set(0,2.0)!==0)process.exit(60);\n"
+    "  const n=sr/100,i0=ex.io_in_offset(0)/4,o0=ex.io_out_offset(0)/4;\n"
+    "  let mask=0,rng=(123456789+sr)>>>0;\n"
+    "  for(let f=0;f<32;f++){\n"
+    "    for(let i=0;i<n;i++){rng^=(rng<<13)>>>0;rng^=(rng>>>17);rng^=(rng<<5)>>>0;\n"
+    "      const u=Math.fround((rng&0xFFFF)-32768)*Math.fround(1/32768);\n"
+    "      f32[i0+i]=Math.fround(f>=8&&f<24?Math.fround(0.4)*u:Math.fround(0.001)*u);}\n"
+    "    if(ex.process(n)!==0)process.exit(61);\n"
+    "    if(f32[o0]>0.5)mask=(mask|(1<<f))>>>0;\n"
+    "  }\n"
+    "  console.log((mask>>>0).toString(16).padStart(8,'0'));\n}\n"
+    "runOne('v8',8000);runOne('v16',16000);runOne('v32',32000);runOne('v48',48000);\n"))
+
+;; Run upstream WebRTC C comparator across all 4 rates x 4 modes (6,400 frames).
+(def- run-webrtc-parity ((cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null wdir)
+    (progn (print "[SKIP] vad_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged (run bench/audio_rt/fetch_webrtc.aln)") 0)
+    (let* ((wroot (sh/path-join wdir "webrtc"))
+           (drv (sh/path-join tdir "vad_parity.c"))
+           (bin (sh/path-join tdir "vad_parity"))
+           (_ (write-file drv (parity-c-src)))
+           (srcs (list
+                   (sh/path-join wroot "common_audio/vad/webrtc_vad.c")
+                   (sh/path-join wroot "common_audio/vad/vad_core.c")
+                   (sh/path-join wroot "common_audio/vad/vad_filterbank.c")
+                   (sh/path-join wroot "common_audio/vad/vad_gmm.c")
+                   (sh/path-join wroot "common_audio/vad/vad_sp.c")
+                   (sh/path-join wroot "common_audio/signal_processing/resample_48khz.c")
+                   (sh/path-join wroot "common_audio/signal_processing/resample_by_2_internal.c")
+                   (sh/path-join wroot "common_audio/signal_processing/resample_fractional.c")
+                   (sh/path-join wroot "common_audio/signal_processing/energy.c")
+                   (sh/path-join wroot "common_audio/signal_processing/get_scaling_square.c")
+                   (sh/path-join wroot "common_audio/signal_processing/division_operations.c")
+                   (sh/path-join wroot "common_audio/signal_processing/spl_inl.c")))
+           (cmd (append (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
+                              "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG"
+                              (cat "-I" wroot) drv)
+                        (append srcs (append c-files (list "-lm" "-o" bin)))))
+           (cr (sh/exec-cmd cmd "")))
+      (if (not (fx= (at cr 0) 0))
+        (progn (print-err (cat "[FAIL] compile upstream WebRTC VAD parity:\n" (at cr 2))) 1)
+        (let ((rr (sh/exec-cmd (list bin) "")))
+          (if (not (fx= (at rr 0) 0))
+            (progn (print-err (cat "[FAIL] WebRTC VAD parity mismatches (rc=" (str (at rr 0)) "):\n" (at rr 2))) 1)
+            (progn (print "[OK] vad_parity (upstream webrtc-audio-processing 1.3): 100.00% agreement across 4 rates x 4 modes (6,400 frames)") 0)))))))
+
+;; Run 3-backend bit-exact parity (`x64 C11 == qemu-aarch64 NEON == node wasm32`) on all 4 W7 VAD rates.
+(def- run-3be-parity ((cc str) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dx (sh/path-join tdir "drv_x.c")) (bx (sh/path-join tdir "drv_x"))
+         (_ (write-file dx (a64-vad-drv-src nil)))
+         (cx (sh/exec-cmd (append (list cc "-std=c11" "-O2" dx) (append c-files (list "-o" bx))) "")))
+    (if (not (fx= (at cx 0) 0))
+      (progn (print-err (cat "[FAIL] compile x64 vad 3be:\n" (at cx 2))) 1)
+      (let* ((rx (sh/exec-cmd (list bx) ""))
+             (ref (s/trim (at rx 1)))
+             (qemu (find-qemu))
+             (r-a64
+               (if (null qemu)
+                 (progn (print "[SKIP] vad_parity_test (a64): qemu-aarch64 not found") 0)
+                 (let* ((da (sh/path-join tdir "drv_a.c")) (oa (sh/path-join tdir "drv_a.o"))
+                        (ba (sh/path-join tdir "drv_a.elf"))
+                        (_ (write-file da (a64-vad-drv-src t)))
+                        (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                               "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                               "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+                   (if (not (fx= (at ca 0) 0))
+                     (progn (print-err (cat "[FAIL] clang a64 vad drv:\n" (at ca 2))) 1)
+                     (match (oe/link-elf64-exec (list (read-file oa) (emit-vad-a64 8000) (emit-vad-a64 16000)
+                                                      (emit-vad-a64 32000) (emit-vad-a64 48000)) "_start")
+                       ((res/Err m) (progn (print-err (cat "[FAIL] link-elf64-exec vad: " m)) 1))
+                       ((res/Ok bs)
+                        (let* ((_ (write-file ba bs))
+                               (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                               (ra (sh/exec-cmd (list qemu ba) "")))
+                          (if (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) ref))
+                            0
+                            (progn (print-err (cat "[FAIL] a64 vad mismatch: got=" (s/trim (at ra 1)) " want=" ref)) 1)))))))))
+             (node (sh/which "node"))
+             (r-wasm
+               (if (or (null node) (equal node ""))
+                 (progn (print "[SKIP] vad_parity_test (wasm32): node not found") 0)
+                 (let* ((_ (emit-vad-wasm 8000 (sh/path-join tdir "v8.wasm")))
+                        (_ (emit-vad-wasm 16000 (sh/path-join tdir "v16.wasm")))
+                        (_ (emit-vad-wasm 32000 (sh/path-join tdir "v32.wasm")))
+                        (_ (emit-vad-wasm 48000 (sh/path-join tdir "v48.wasm")))
+                        (js (sh/path-join tdir "drv_w.js"))
+                        (_ (write-file js (js-vad-drv-src)))
+                        (rw (sh/exec-cmd (list node js tdir) "")))
+                   (if (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) ref))
+                     0
+                     (progn (print-err (cat "[FAIL] wasm32 vad mismatch: got=" (s/trim (at rw 1)) " want=" ref)) 1))))))
+        (if (and (fx= (at rx 0) 0) (fx= r-a64 0) (fx= r-wasm 0)) 0 1)))))
+
+;; Main entry point.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")))
+    (if (or (null cc) (equal cc ""))
+      (progn (print "[SKIP] vad_parity_test: clang not found") 0)
+      (let* ((tdir (sh/mktemp-dir "adsp_vad_par"))
+             (c8 (sh/path-join tdir "v8.c")) (c16 (sh/path-join tdir "v16.c"))
+             (c32 (sh/path-join tdir "v32.c")) (c48 (sh/path-join tdir "v48.c"))
+             (_ (emit-vad-c11 8000 c8)) (_ (emit-vad-c11 16000 c16))
+             (_ (emit-vad-c11 32000 c32)) (_ (emit-vad-c11 48000 c48))
+             (c-files (list c8 c16 c32 c48))
+             (r1 (run-webrtc-parity cc (find-webrtc) tdir c-files))
+             (r2 (run-3be-parity cc tdir c-files))
+             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
+        (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))
