@@ -6,7 +6,10 @@
 ;;; tensors (such as 147 MiB Llama 3.2 1B token_embd.weight) in bounded <= 16 MiB chunks / R=4 row
 ;;; tiles so Alien's 64 MiB string limit is never approached. Writes to an exclusive sibling temp file,
 ;;; verifies exact byte lengths and final file size, patches XXH64 at offset 56, and publishes via
-;;; atomic `sys-rename` (unlinking the temp file on any error).
+;;; atomic `sys-rename` (unlinking the temp file on any error). Also hosts the file-backed vision entry point
+;;; `pack-safetensors-vision-file`: a SigLIP or CLIP `.safetensors` checkpoint (the official SigLIP base file is
+;;; 812,672,320 bytes, far above the 64 MiB `read-file` limit) is streamed through an `!fs-ro` positional reader,
+;;; header first, then one tensor at a time, into ml_mobile.packer_vision.
 ;;; Compiles cleanly with `--lib-dir lib --strict-types --caps fs,fs-ro`.
 
 (module ml_mobile.gguf_pack_io
@@ -15,7 +18,10 @@
   (import ml_mobile.gguf_stream :as gs)
   (import ml_mobile.packer_plan :as pp)
   (import ml_mobile.ref_layout :as rl)
-  (export XxhState xxh-init xxh-update xxh-final pack-gguf-file pack-gguf-file-ex)
+  (import ml_mobile.safetensors_stream :as st)
+  (import ml_mobile.packer_vision :as pv)
+  (export XxhState xxh-init xxh-update xxh-final pack-gguf-file pack-gguf-file-ex
+          fd-range-read pack-safetensors-vision-file)
 
   ;; 64-bit unsigned integer as (lo32 . hi32) pair matching ml.num.
   (type U64 (pair i64 i64))
@@ -456,4 +462,34 @@
                      (progn (sys-unlink tmp) (cons nil "fd-close failed on output AMPK")))
                     ((not (sys-rename tmp out-path))
                      (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing AMPK")))
-                    (t (cons t ""))))))))))))
+                    (t (cons t "")))))))))))
+
+  ;; ---- File-backed `.safetensors` vision packing ----
+
+  ;; Exactly cnt bytes of open fd (fsize bytes) at off in <= 4 MiB positional reads, or "" when the range leaves
+  ;; [0, fsize), exceeds 64 MiB or the file ends early: the `!fs-ro` fetch of pack-safetensors-vision-file.
+  (def fd-range-read ((fd i64) (fsize i64) (off i64) (cnt i64)) -> str !fs-ro
+    (if (or (fx< off 0) (fx< cnt 0) (fx> off fsize) (fx> cnt (fx- fsize off)))
+      ""
+      (let ((r (pread-exact fd off cnt))) (if (car r) (cdr r) ""))))
+
+  ;; Pack an on-disk SigLIP (arch 7) or CLIP (arch 8) `.safetensors` file into a validated AMPK v1 package through
+  ;; bounded positional reads (header, then each tensor once), never reading the whole file: (ok . package bytes)
+  ;; or (nil . message). Each tensor must stay below the 64 MiB string limit (every vision tensor does).
+  (def pack-safetensors-vision-file ((arch i64) (path str) (heads i64) (wfmt i64) (layout i64) (max-threads i64))
+    -> (pair bool str) (!fs !fs-ro)
+    (if (not (regular-stat-p (sys-stat path)))
+      (cons nil (cat "input safetensors is not a regular file: " path))
+      (let ((fd (fd-open path 64 0)))
+        (if (fx< fd 0)
+          (cons nil (cat "failed to open input safetensors: " path))
+          (let* ((fsize (fd-size fd))
+                 (hr (if (fx< fsize 0)
+                       (cons nil (cons "failed to stat input safetensors" nil))
+                       (st/st-stream-header (lambda ((off i64) (cnt i64)) -> str (fd-range-read fd fsize off cnt)) fsize)))
+                 (h (cdr (cdr hr)))
+                 (res (if (null h)
+                        (cons nil (car (cdr hr)))
+                        (pv/pack-safetensors-vision arch h (lambda ((off i64) (cnt i64)) -> str (fd-range-read fd fsize off cnt))
+                                                    heads wfmt layout max-threads))))
+            (progn (fd-close fd) res)))))))

@@ -130,21 +130,25 @@
          (pr (pio/pack-gguf-file-ex gp ap 2 1 8 2 96)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Verify apple_footprint_gate.c compiles cleanly under all 4 profile defines (EMPTY, TEXT, SPEECH, FULL).
+;; Verify apple_footprint_gate.c compiles cleanly under all 5 profile defines (EMPTY, TEXT, SPEECH, VISION, FULL).
 (def- check-apple-gate-syntax () -> bool (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang"))
         (gate (input-of "apple-gate")))
     (if (null cl)
       t
-      (let* ((r0 (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-DAMPK_GATE_EMPTY" "-fsyntax-only" gate) ""))
-             (r1 (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-DAMPK_GATE_TEXT" "-fsyntax-only" gate) ""))
-             (r2 (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-DAMPK_GATE_SPEECH" "-fsyntax-only" gate) ""))
-             (r3 (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-fsyntax-only" gate) "")))
-        (if (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))
+      (let ((errs (gate-syntax-errors cl gate (list "-DAMPK_GATE_EMPTY" "-DAMPK_GATE_TEXT" "-DAMPK_GATE_SPEECH" "-DAMPK_GATE_VISION" "") nil)))
+        (if (null errs)
           t
-          (progn (print-err (cat "[FAIL] apple_footprint_gate.c syntax check: "
-                                 (cat (at r0 2) (cat (at r1 2) (cat (at r2 2) (at r3 2))))))
-                 nil))))))
+          (progn (print-err (cat "[FAIL] apple_footprint_gate.c syntax check: " (string-join errs " / "))) nil))))))
+
+;; The compiler errors of apple_footprint_gate.c under each define ("" for the full build), one per failing define.
+(def- gate-syntax-errors ((cl str) (gate str) (defs (list str)) (acc (list str))) -> (list str) (!io !exec)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile")
+                                   (append (if (equal d "") nil (list d)) (list "-fsyntax-only" gate))) "")))
+      (gate-syntax-errors cl gate (cdr defs) (if (fx= (at r 0) 0) acc (cons (cat (if (equal d "") "FULL" d) (cat ": " (at r 2))) acc))))))
 
 ;; Check shipping metadata files + compile Ampk.java with javac if available; returns (fails . skips).
 (def- check-mobile-artifacts ((dir str)) -> (pair i64 i64) (!io !fs-ro !exec)
