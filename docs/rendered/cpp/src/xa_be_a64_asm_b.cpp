@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 102 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -454,6 +454,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_a64_peep_run_r6_g7(auto cfg, auto safe_slot_min, auto fpd_env, auto copy_m, auto and_m, auto ext_m, auto kt, auto cmp_sig, auto mvclr_p, auto edge_m, auto acc, auto ins, auto r1, auto op, auto slot_m, auto qslot_m, auto fpd1);
 [[nodiscard]] AlVal xa_be_a64_str_pfx_p(auto s, auto pfx);
 [[nodiscard]] AlVal xa_be_a64_peep_aligned8_lbl_p(auto lbl);
+[[nodiscard]] AlVal xa_be_a64_peep_noreturn_trap_p(auto lbl);
 [[nodiscard]] AlVal xa_be_a64_post_loop_ins_masks(auto insns, auto touch, auto write);
 
 /// Test whether static data label `lbl` names an immutable startup-initialized `.data` constant safe to read speculatively.
@@ -2039,6 +2040,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_trap_bl_ok_p(auto lbl) {
+  return al_and(
+    al_is_str(lbl),
+    [&]() -> AlVal {
+      return al_or(
+        xa_be_a64_peep_noreturn_trap_p(lbl),
+        [&]() -> AlVal {
+          return al_or(
+            xa_be_a64_str_pfx_p(lbl, "rt_err_"),
+            [&]() -> AlVal {
+              return (al_equal(lbl, "rt_b_error") ||
+                al_equal(lbl, "rt_fatal_str") ||
+                al_equal(lbl, "rt_fx_ovf") ||
+                al_equal(lbl, "rt_type_err") ||
+                al_equal(lbl, "rt_bad_ret") ||
+                al_equal(lbl, "rt_error") ||
+                al_equal(lbl, "rt_unwind_return"));
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_trap_take(auto xs, auto acc, auto n) {
@@ -2063,7 +2091,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_eq(op, al_sym("tbz-far")) ||
       al_eq(op, al_sym("tbnz-far")) ||
       al_eq(op, al_sym("ret")) ||
-      al_eq(op, al_sym("br"))) {
+      al_eq(op, al_sym("br")) ||
+      al_eq(op, al_sym("blr")) ||
+      (al_eq(op, al_sym("bl")) &&
+        (!(al_truthy(xa_be_a64_peep_trap_bl_ok_p(al_nth(int64_t{1}, ins))))))) {
       return nullptr;
     } else {
       return xa_be_a64_peep_trap_take(al_tail(xs), al_cons(ins, acc), al_fx_add(n, int64_t{1}));
@@ -2158,20 +2189,61 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+/// True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_ctop_store_p(auto ins) {
+  const auto op = al_head(ins);
+  const auto w = [&]() -> AlVal {
+    const auto xar_case_k = op;
+    if (al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-d"))) {
+      return int64_t{8};
+    } else if (al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("stur-s"))) {
+      return int64_t{4};
+    } else if (al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-h"))) {
+      return int64_t{2};
+    } else if (al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-b"))) {
+      return int64_t{1};
+    } else if (al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stp-d-off"))) {
+      return int64_t{16};
+    } else if (al_equal(xar_case_k, al_sym("stp-q-off"))) {
+      return int64_t{32};
+    } else {
+      return int64_t{0};
+    }
+  }();
+  const auto pp = (al_eq(op, al_sym("stp-off")) ||
+    al_eq(op, al_sym("stp-d-off")) ||
+    al_eq(op, al_sym("stp-q-off")));
+  const auto o = [&]() -> AlVal {
+    if (w == int64_t{0}) {
+      return int64_t{0};
+    } else if (!al_truthy(pp)) {
+      return al_nth(int64_t{3}, ins);
+    } else if (al_eq(op, al_sym("stp-q-off"))) {
+      return al_fx_mul(al_nth(int64_t{4}, ins), int64_t{16});
+    } else {
+      return al_fx_mul(al_nth(int64_t{4}, ins), int64_t{8});
+    }
+  }();
+  return ((w > int64_t{0}) &&
+    al_equal(al_if(al_truthy(pp), [&]() { return al_nth(int64_t{3}, ins); }, [&]() { return al_nth(int64_t{2}, ins); }), int64_t{28}) &&
+    (o < int64_t{216}) &&
+    (al_fx_add(o, w) > int64_t{208}));
+}
+
+/// True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_has_catch_top_p(auto xs) {
   if (al_is_null(xs)) {
     return nullptr;
-  } else if (al_eq(al_head(al_head(xs)), al_sym("str-x")) &&
-    al_equal(al_nth(int64_t{2}, al_head(xs)), int64_t{28}) &&
-    al_equal(al_nth(int64_t{3}, al_head(xs)), int64_t{208})) {
+  } else if (al_truthy(xa_be_a64_peep_ctop_store_p(al_head(xs)))) {
     return true;
   } else {
     return xa_be_a64_peep_has_catch_top_p(al_tail(xs));
   }
 }
 
+/// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
 [[nodiscard]] AlVal xa_be_a64_peep_dedup_traps(auto xs) {
   if ((xa_be_a64_ir_count_op_loop(xs, al_sym("brk"), int64_t{0}) < int64_t{2}) ||
     al_truthy(xa_be_a64_peep_has_catch_top_p(xs))) {
