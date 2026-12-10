@@ -4405,6 +4405,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "file", al_head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
       return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "manifest", al_head(rest)));
+    } else if (al_equal(a, "--mod-cache")) {
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "mod-cache", al_head(rest)));
+    } else if (al_equal(a, "--mod-cache-comp-fp")) {
+      return xa_obj_cli_parse(al_tail(rest), al_put(opts_2, "mod-cache-comp-fp", al_head(rest)));
     } else if ((al_len(a) > int64_t{7}) && al_equal(al_sub(a, int64_t{0}, int64_t{7}), "--wasm-")) {
       return xa_obj_cli_wasm_opt(a, rest, opts_2);
     } else {
@@ -4524,7 +4528,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_cli() {
   const auto av = xa_obj_cli_after_dd(al_sys_argv());
   const auto defaults = al_put(al_put(al_put(al_put(AlMap{}, "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
@@ -4632,8 +4636,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
+  const auto mc_dir = al_get(opts, "mod-cache");
+  const auto mc_fp = al_get(opts, "mod-cache-comp-fp");
+  const auto forms = [&]() -> AlVal {
+    if (al_is_str(mc_dir) &&
+      (al_len(mc_dir) > int64_t{0}) &&
+      al_truthy(xa_mc_valid_fp_p(mc_fp)) &&
+      al_truthy(xa_mc_dir_safe_p(mc_dir))) {
+      return xa_modcache_read_forms_loop(mc_dir, mc_fp, paths, nullptr);
+    } else {
+      return xa_obj_read_forms_loop(paths, nullptr);
+    }
+  }();
   (void)(xa_compile_air_obj_opts_ir_fpc(
-    xa_obj_read_forms_loop(paths, nullptr),
+    forms,
     td,
     out_obj,
     lib_p,

@@ -360,6 +360,14 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
+    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
+  } else { (void)c; (void)idx; return AlVal(d); }
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -550,9 +558,9 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       } else {
         return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{0}, al_head(rem)));
       }
-    } else if (al_equal(flag, "--out-elf")) {
+    } else if (al_equal(flag, "--out-elf") || al_equal(flag, "--out")) {
       if (al_is_null(rem)) {
-        return std::make_tuple(nullptr, "Missing value for --out-elf");
+        return std::make_tuple(nullptr, al_cat("Missing value for ", flag));
       } else {
         return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{1}, al_head(rem)));
       }
@@ -576,7 +584,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         if (al_truthy(ntgt)) {
           return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{8}, ntgt));
         } else {
-          return std::make_tuple(nullptr, al_cat("Invalid --target (expected x86_64-linux or aarch64-linux): ", al_head(rem)));
+          return std::make_tuple(nullptr, al_cat("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", al_head(rem)));
         }
       }
     } else if (al_equal(flag, "--workers")) {
@@ -757,116 +765,195 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   }
 }
 
-/// Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+/// Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_json(std::vector<AlVal> st) {
-  return al_print(al_bytes_concat(al_list(
-    "{\n",
-    "  \"out_elf\": ",
-    xal_json_str(al_at_c<0>(st)),
-    ",\n",
-    "  \"manifest\": ",
-    xal_json_str(al_at_c<1>(st)),
-    ",\n",
-    "  \"compiler\": ",
-    xal_json_str(al_at_c<2>(st)),
-    ",\n",
-    "  \"cache_dir\": ",
-    xal_json_str(al_at_c<3>(st)),
-    ",\n",
-    "  \"total_objects\": ",
-    al_str(al_at_c<4>(st)),
-    ",\n",
-    "  \"user_objects\": ",
-    al_str(al_at_c<5>(st)),
-    ",\n",
-    "  \"include_stdlib\": ",
-    xal_json_bool(al_truthy(al_at_c<6>(st))),
-    ",\n",
-    "  \"hits\": ",
-    al_str(al_at_c<7>(st)),
-    ",\n",
-    "  \"misses\": ",
-    al_str(al_at_c<8>(st)),
-    ",\n",
-    "  \"user_hits\": ",
-    al_str(al_at_c<9>(st)),
-    ",\n",
-    "  \"user_misses\": ",
-    al_str(al_at_c<10>(st)),
-    ",\n",
-    "  \"rt_hit\": ",
-    xal_json_bool(al_truthy(al_at_c<11>(st))),
-    ",\n",
-    "  \"stdlib_hit\": ",
-    xal_json_bool(al_truthy(al_at_c<12>(st))),
-    ",\n",
-    "  \"scan_ms\": ",
-    xal_fmt_ms10(al_at_c<13>(st)),
-    ",\n",
-    "  \"compile_ms\": ",
-    xal_fmt_ms10(al_at_c<14>(st)),
-    ",\n",
-    "  \"load_ms\": ",
-    xal_fmt_ms10(al_at_c<15>(st)),
-    ",\n",
-    "  \"link_ms\": ",
-    xal_fmt_ms10(al_at_c<16>(st)),
-    ",\n",
-    "  \"total_ms\": ",
-    xal_fmt_ms10(al_at_c<17>(st)),
-    ",\n",
-    "  \"elf_bytes\": ",
-    al_str(al_at_c<18>(st)),
-    ",\n",
-    "  \"code_bytes\": ",
-    al_str(al_at_c<19>(st)),
-    ",\n",
-    "  \"data_bytes\": ",
-    al_str(al_at_c<20>(st)),
-    ",\n",
-    "  \"symbols\": ",
-    al_str(al_at_c<21>(st)),
-    ",\n",
-    "  \"exports\": ",
-    al_str(al_at_c<22>(st)),
-    ",\n",
-    "  \"rel32\": ",
-    al_str(al_at_c<23>(st)),
-    ",\n",
-    "  \"rel64\": ",
-    al_str(al_at_c<24>(st)),
-    "\n",
-    "}"
-  )));
+  if (al_equal(al_vec_get_or(st, int64_t{25}, ""), "aarch64-apple-darwin")) {
+    return al_print(al_bytes_concat(al_list(
+      "{\n",
+      "  \"target\": \"aarch64-apple-darwin\",\n",
+      "  \"out_path\": ",
+      xal_json_str(al_at_c<0>(st)),
+      ",\n",
+      "  \"manifest\": ",
+      xal_json_str(al_at_c<1>(st)),
+      ",\n",
+      "  \"compiler\": ",
+      xal_json_str(al_at_c<2>(st)),
+      ",\n",
+      "  \"cache_dir\": ",
+      xal_json_str(al_at_c<3>(st)),
+      ",\n",
+      "  \"total_modules\": ",
+      al_str(al_at_c<4>(st)),
+      ",\n",
+      "  \"mod_parse_hits\": ",
+      al_str(al_at_c<7>(st)),
+      ",\n",
+      "  \"mod_parse_misses\": ",
+      al_str(al_at_c<8>(st)),
+      ",\n",
+      "  \"obj_hit\": ",
+      xal_json_bool(al_truthy(al_at_c<11>(st))),
+      ",\n",
+      "  \"scan_ms\": ",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ",\n",
+      "  \"compile_ms\": ",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ",\n",
+      "  \"link_ms\": ",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ",\n",
+      "  \"total_ms\": ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      ",\n",
+      "  \"out_bytes\": ",
+      al_str(al_at_c<18>(st)),
+      ",\n",
+      "  \"obj_bytes\": ",
+      al_str(al_at_c<19>(st)),
+      ",\n",
+      "  \"link_plan\": ",
+      xal_json_str(al_vec_get_or(st, int64_t{26}, "")),
+      "\n",
+      "}"
+    )));
+  } else {
+    return al_print(al_bytes_concat(al_list(
+      "{\n",
+      "  \"out_elf\": ",
+      xal_json_str(al_at_c<0>(st)),
+      ",\n",
+      "  \"manifest\": ",
+      xal_json_str(al_at_c<1>(st)),
+      ",\n",
+      "  \"compiler\": ",
+      xal_json_str(al_at_c<2>(st)),
+      ",\n",
+      "  \"cache_dir\": ",
+      xal_json_str(al_at_c<3>(st)),
+      ",\n",
+      "  \"total_objects\": ",
+      al_str(al_at_c<4>(st)),
+      ",\n",
+      "  \"user_objects\": ",
+      al_str(al_at_c<5>(st)),
+      ",\n",
+      "  \"include_stdlib\": ",
+      xal_json_bool(al_truthy(al_at_c<6>(st))),
+      ",\n",
+      "  \"hits\": ",
+      al_str(al_at_c<7>(st)),
+      ",\n",
+      "  \"misses\": ",
+      al_str(al_at_c<8>(st)),
+      ",\n",
+      "  \"user_hits\": ",
+      al_str(al_at_c<9>(st)),
+      ",\n",
+      "  \"user_misses\": ",
+      al_str(al_at_c<10>(st)),
+      ",\n",
+      "  \"rt_hit\": ",
+      xal_json_bool(al_truthy(al_at_c<11>(st))),
+      ",\n",
+      "  \"stdlib_hit\": ",
+      xal_json_bool(al_truthy(al_at_c<12>(st))),
+      ",\n",
+      "  \"scan_ms\": ",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ",\n",
+      "  \"compile_ms\": ",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ",\n",
+      "  \"load_ms\": ",
+      xal_fmt_ms10(al_at_c<15>(st)),
+      ",\n",
+      "  \"link_ms\": ",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ",\n",
+      "  \"total_ms\": ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      ",\n",
+      "  \"elf_bytes\": ",
+      al_str(al_at_c<18>(st)),
+      ",\n",
+      "  \"code_bytes\": ",
+      al_str(al_at_c<19>(st)),
+      ",\n",
+      "  \"data_bytes\": ",
+      al_str(al_at_c<20>(st)),
+      ",\n",
+      "  \"symbols\": ",
+      al_str(al_at_c<21>(st)),
+      ",\n",
+      "  \"exports\": ",
+      al_str(al_at_c<22>(st)),
+      ",\n",
+      "  \"rel32\": ",
+      al_str(al_at_c<23>(st)),
+      ",\n",
+      "  \"rel64\": ",
+      al_str(al_at_c<24>(st)),
+      "\n",
+      "}"
+    )));
+  }
 }
 
 /// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_text(std::vector<AlVal> st) {
-  return al_print(al_bytes_concat(al_list(
-    "Built ",
-    al_at_c<0>(st),
-    " (",
-    al_str(al_at_c<18>(st)),
-    " B, ",
-    al_str(al_at_c<5>(st)),
-    " engines, cache ",
-    al_str(al_at_c<7>(st)),
-    "/",
-    al_str(al_at_c<4>(st)),
-    " hits) in ",
-    xal_fmt_ms10(al_at_c<17>(st)),
-    " ms (scan=",
-    xal_fmt_ms10(al_at_c<13>(st)),
-    ", compile=",
-    xal_fmt_ms10(al_at_c<14>(st)),
-    ", load=",
-    xal_fmt_ms10(al_at_c<15>(st)),
-    ", link=",
-    xal_fmt_ms10(al_at_c<16>(st)),
-    ")"
-  )));
+  if (al_equal(al_vec_get_or(st, int64_t{25}, ""), "aarch64-apple-darwin")) {
+    return al_print(al_bytes_concat(al_list(
+      "Built ",
+      al_at_c<0>(st),
+      " (",
+      al_str(al_at_c<18>(st)),
+      " B, ",
+      al_str(al_at_c<4>(st)),
+      " modules, parse cache ",
+      al_str(al_at_c<7>(st)),
+      "/",
+      al_str(al_at_c<4>(st)),
+      " hits, obj=",
+      (al_truthy(al_at_c<11>(st)) ? "hit" : "miss"),
+      ") in ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      " ms (scan=",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ", compile=",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ", link=",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ")"
+    )));
+  } else {
+    return al_print(al_bytes_concat(al_list(
+      "Built ",
+      al_at_c<0>(st),
+      " (",
+      al_str(al_at_c<18>(st)),
+      " B, ",
+      al_str(al_at_c<5>(st)),
+      " engines, cache ",
+      al_str(al_at_c<7>(st)),
+      "/",
+      al_str(al_at_c<4>(st)),
+      " hits) in ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      " ms (scan=",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ", compile=",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ", load=",
+      xal_fmt_ms10(al_at_c<15>(st)),
+      ", link=",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ")"
+    )));
+  }
 }
 
 /// Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
@@ -2519,6 +2606,11 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         al_equal(xal_norm_target("aarch64"), "aarch64-linux") &&
         al_equal(xal_norm_target("arm64"), "aarch64-linux") &&
         al_equal(xal_norm_target("x86-64-linux"), "x86_64-linux") &&
+        al_equal(xal_norm_target("aarch64-apple-darwin"), "aarch64-apple-darwin") &&
+        al_equal(xal_norm_target("arm64-darwin"), "aarch64-apple-darwin") &&
+        al_equal(xal_norm_target("macos-arm64"), "aarch64-apple-darwin") &&
+        (!(al_equal(xal_compiler_cache_key("aarch64-apple-darwin", "same"), xal_compiler_cache_key("aarch64-linux", "same")))) &&
+        (!(al_equal(xal_compiler_cache_key("aarch64-apple-darwin", "same"), xal_compiler_cache_key("x86_64-linux", "same")))) &&
         al_is_null(xal_norm_target("riscv64-linux")))) {
         return "xal-norm-target failed";
       } else if (!(al_eq(al_at_c<0>(rtag_bad), al_sym("err")))) {

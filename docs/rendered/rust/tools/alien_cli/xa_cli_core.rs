@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 174 fns, 0 structs | 52 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1834,6 +1834,7 @@ pub fn xac_print_help() -> i64 {
     print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)");
     print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)");
     print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache");
+    print("  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)");
     print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules");
     print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary");
     print("  --workers <N>             Parallel compile workers for --xao-cache");
@@ -2501,6 +2502,15 @@ pub fn xac_take_assemble(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     }
 }
 
+/// Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir).
+pub fn xac_take_mod_cache(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if ((!rest.is_none()) && (!al_truthy(&(xac_starts_with_dash(head(rest)))))) {
+        xac_parse_args_loop(tail(rest), map_put(opts, "mod-cache", head(rest)))
+    } else {
+        xac_parse_args_loop(rest, map_put(opts, "mod-cache", ""))
+    }
+}
+
 /// Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag.
 // local
 fn xac_bool_flag_key(a: String) -> Val {
@@ -2732,6 +2742,8 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_uint(a, rest, opts, uk)
         } else if (a == "--assemble") {
             xac_take_assemble(rest, opts)
+        } else if (a == "--mod-cache") {
+            xac_take_mod_cache(rest, opts)
         } else if (a == "--setup-git-diff") {
             xac_take_git_diff(rest, opts)
         } else if (a == "--caps") {

@@ -211,7 +211,7 @@
         (cons (xac-hex-nibble (fxand b 15)) (cons (xac-hex-nibble (fxshr b 4)) acc))))))
 
 ;; Format the SHA-256 of source bytes without delegating to a subprocess.
-(def- xac-macro-digest ((src str)) -> str
+(def xac-macro-digest ((src str)) -> str
   (xac-macro-hex-loop (sha256 src) 0 nil))
 
 ;; Test whether `s` is exactly 64 lowercase hexadecimal digits (`0-9a-f`).
@@ -409,7 +409,7 @@
       nil)))
 
 ;; Delete only private staging files or directories. Cache entries are never passed to cleanup.
-(def- xac-cleanup-source-stage ((pair any)) -> nil (!fs !exec !try)
+(def xac-cleanup-source-stage ((pair any)) -> nil (!fs !exec !try)
   (if pair
     (let ((tok (car pair)))
       (if (eq tok 'file)
@@ -418,7 +418,7 @@
     nil))
 
 ;; Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
-(def- xac-stage-source ((src str)) -> (xac-Result any) (!fs !exec !try)
+(def xac-stage-source ((src str)) -> (xac-Result any) (!fs !exec !try)
   (let ((sf (xac-alloc-staging-file (xac-tmp-base) src)))
     (if sf
       (cons t sf)
@@ -542,7 +542,7 @@
 ;; Whitelist option keys permitted alongside --expand-macros.
 (def xac-expand-macros-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "expand-macros") (equal k "file") (equal k "orig-file")
-      (equal k "lean-out") (equal k "compiler") (equal k "lib-dir")
+      (equal k "lean-out") (equal k "compiler") (equal k "lib-dir") (equal k "mod-cache")
       (equal k "no-macro-cache") (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --expand-macros.
@@ -656,7 +656,7 @@
 ;; Whitelist option keys permitted alongside --emit-air / --emit-air-l.
 (def xac-emit-air-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "lean-out")
-      (equal k "emit-air") (equal k "emit-air-l") (equal k "no-macro-cache")
+      (equal k "emit-air") (equal k "emit-air-l") (equal k "no-macro-cache") (equal k "mod-cache")
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
@@ -1195,6 +1195,214 @@
     stack
     (xac-push-visit-frames (cdr imps) depth (cons (list 'visit (car imps) depth) stack))))
 
+;; Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
+(def- xac-mc-enabled-p () -> bool (!fs-ro !exec !try)
+  (and (not (equal (xac-getenv "NO_CACHE") "1"))
+       (not (equal (xac-getenv "ALIEN_NO_MOD_CACHE") "1"))
+       (not (equal (xac-getenv "ALIEN_NO_DERIVED_CACHE") "1"))
+       (not (equal (xac-getenv "ALIEN_SCRIPT_NO_CACHE") "1"))))
+
+;; Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
+(def- xac-mc-default-roots () -> (list any) (!fs-ro !exec !try)
+  (let ((direct (xac-macro-cache-env "ALIEN_MOD_CACHE")))
+    (if direct
+      (if (xac-abs-path-p direct) (list (cons direct nil)) nil)
+      (let ((derived (xac-macro-cache-env "ALIEN_DERIVED_CACHE")))
+        (if derived
+          (if (xac-abs-path-p derived) (list (cons (xac-path-join derived "modcache") t)) nil)
+          (let ((xdg (xac-macro-cache-env "XDG_CACHE_HOME")))
+            (if (xac-abs-path-p xdg)
+              (list (cons (xac-path-join xdg "alien-modcache") nil))
+              (let* ((home (xac-macro-cache-env "HOME"))
+                     (rt (xac-macro-cache-env "XDG_RUNTIME_DIR"))
+                     (c2 (if (xac-abs-path-p rt) (list (cons (xac-path-join rt "alien-modcache") nil)) nil)))
+                (if (xac-abs-path-p home)
+                  (cons (cons (xac-path-join home ".cache/alien-modcache") t)
+                    (cons (cons (xac-path-join home ".alien-modcache") nil) c2))
+                  c2)))))))))
+
+;; Filter out `.` segments while rejecting `..` segments; returns `(cons t segs)` or `(cons nil nil)`.
+(def- xac-mc-clean-segs ((segs xac-StrList) (acc xac-StrList)) -> (pair bool any)
+  (cond
+    ((null segs) (cons t (reverse acc)))
+    ((equal (car segs) ".") (xac-mc-clean-segs (cdr segs) acc))
+    ((equal (car segs) "..") (cons nil nil))
+    (t (xac-mc-clean-segs (cdr segs) (cons (car segs) acc)))))
+
+;; Normalize an explicit `--mod-cache` directory to a clean absolute path (resolving relative paths against CWD).
+(def- xac-mc-norm-abs ((raw str)) -> any (!fs-ro !try)
+  (if (or (fx= (len raw) 0) (xac-has-bad-path-ctrl-p raw))
+    nil
+    (let* ((abs (if (xac-abs-path-p raw)
+                  raw
+                  (let ((cr (xa-try (lambda () (sys-getcwd)))))
+                    (if (and (eq (at cr 0) 'ok) (stringp (at cr 1)) (xac-abs-path-p (at cr 1)))
+                      (xac-path-join (at cr 1) raw)
+                      nil))))
+           (segs (if (stringp abs) (xac-split-path-segs abs) nil))
+           (cln (if (pairp segs) (xac-mc-clean-segs segs nil) (cons nil nil))))
+      (if (and (car cln) (pairp (cdr cln)))
+        (cons (cat "/" (string-join (cdr cln) "/")) (cdr cln))
+        nil))))
+
+;; Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+;; Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+(def xac-mc-resolve-dir-checked ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
+  (if (not (xac-mc-enabled-p))
+    (cons 'off nil)
+    (let ((opt-v (get opts "mod-cache")))
+      (cond
+        ((and (stringp opt-v) (fx> (len opt-v) 0))
+         (if (not (car (xac-mc-clean-segs (xac-split-path-segs opt-v) nil)))
+           (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (--mod-cache path must not contain '..')"))
+           (let ((norm (if (xac-macro-cache-dac-p) (xac-mc-norm-abs opt-v) nil)))
+             (if (null norm)
+               (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))
+               (let ((ready (xac-macro-ensure-dir (car norm) (cdr norm) nil)))
+                 (if (stringp ready)
+                   (cons 'ok ready)
+                   (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))))))))
+        ((stringp opt-v)
+         (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots)) nil)))
+           (if (stringp ready) (cons 'ok ready) (cons 'off nil))))
+        (t
+         (let* ((env-v (xac-macro-cache-env "ALIEN_MOD_CACHE"))
+                (roots (if (and env-v (xac-abs-path-p env-v)) (list (cons env-v nil)) nil))
+                (ready (if (and roots (xac-macro-cache-dac-p)) (xac-macro-try-roots roots) nil)))
+           (if (stringp ready) (cons 'ok ready) (cons 'off nil))))))))
+
+;; Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
+(def xac-mc-comp-fp ((mc-dir str) (compiler any)) -> any (!fs !exec !try)
+  (if (not (and (stringp compiler) (fx> (len compiler) 0)))
+    nil
+    (let* ((path (xac-realpath compiler))
+           (st (if (stringp path) (xac-try-stat path) nil))
+           (dig (if (xac-stat-regular-p st) (xac-macro-compiler-digest mc-dir path (car st)) nil)))
+      (if (and (stringp dig) (fx= (len dig) 64) (equal st (xac-try-stat path)))
+        dig
+        nil))))
+
+;; Resolve the running CLI binary path via `/proc/self/exe` (zero `!io`, Linux) or `argv0` fallback (macOS).
+(def- xac-mc-self-exe-path ((argv0 any)) -> any (!fs-ro !try)
+  (let ((out (sys-readlink "/proc/self/exe")))
+    (cond
+      ((and (stringp out) (fx> (len out) 1) (xac-abs-path-p out)) out)
+      ((and (stringp argv0) (fx> (len argv0) 0)) (xac-realpath argv0))
+      (t nil))))
+
+;; Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
+(def xac-mc-self-fp ((mc-dir str)) -> any (!fs !exec !try)
+  (xac-mc-comp-fp mc-dir (xac-mc-self-exe-path nil)))
+
+;; Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors.
+(def- xac-mc-meta-context ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((dr (xac-mc-resolve-dir-checked opts)))
+    (cond
+      ((eq (car dr) 'err) dr)
+      ((not (eq (car dr) 'ok)) (cons 'off nil))
+      (t
+       (let* ((dir (cdr dr))
+              (sfp (xac-mc-self-fp dir)))
+         (if (stringp sfp) (cons 'ok (cons dir sfp)) (cons 'off nil)))))))
+
+;; Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
+(def- xac-mc-prune-files ((names xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (n (len nm))
+           (ok (or (and (fx= n 72) (xac-starts-with-p nm "mod_") (xac-str-ends-with-p nm ".mc1")
+                        (xac-macro-hex64-loop (sub nm 4 68) 0))
+                   (and (fx= n 71) (xac-starts-with-p nm "pf_") (xac-str-ends-with-p nm ".mc2")
+                        (xac-macro-hex64-loop (sub nm 3 67) 0))
+                   (and (fx= n 72) (xac-starts-with-p nm "art_") (xac-str-ends-with-p nm ".mc3")
+                        (xac-macro-hex64-loop (sub nm 4 68) 0)))))
+      (xac-mc-prune-files (cdr names) (if ok (cons nm acc) acc)))))
+
+;; Unlink excess `--mod-cache` files beyond the per-directory cap, never removing `keep`.
+(def- xac-mc-prune-loop ((dir str) (files xac-StrList) (keep str) (excess i64)) -> nil !fs
+  (if (or (null files) (fx<= excess 0))
+    nil
+    (let* ((p (xac-path-join dir (car files)))
+           (rm (cond ((equal p keep) 0) ((sys-unlink p) 1) (t 0))))
+      (xac-mc-prune-loop dir (cdr files) keep (fx- excess rm)))))
+
+;; Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication.
+(def xac-mc-prune-dir ((dir str) (keep str)) -> nil (!fs !try)
+  (xa-try (lambda ()
+            (let* ((names (sys-readdir dir))
+                   (files (xac-mc-prune-files names nil))
+                   (n (len files)))
+              (if (fx> n 1024) (xac-mc-prune-loop dir files keep (fx- n 1024)) nil))))
+  nil)
+
+;; Verify that every element of `xs` is a string.
+(def- xac-mc-str-list-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (stringp (car xs))) (xac-mc-str-list-p (cdr xs)))
+    (t nil)))
+
+;; Convert a list of strings into a `xac-StrSet` map.
+(def- xac-mc-strs-to-set ((xs xac-StrList) (acc xac-StrSet)) -> xac-StrSet
+  (if (null xs) acc (xac-mc-strs-to-set (cdr xs) (put acc (car xs) t))))
+
+;; Read and verify a private mode-0600 `ALNMC1` per-module metadata entry bound to `key`; returns vec or nil.
+(def- xac-mc-read-meta ((path str) (key str)) -> any (!fs-ro !try)
+  (let ((st (xac-try-lstat path)))
+    (if (not (and st (fx= (nth 2 st) 33152) (fx<= (car st) 4194304)))
+      nil
+      (let ((r (xa-try (lambda () (read-file path)))))
+        (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
+          nil
+          (let* ((raw (at r 1))
+                 (n (len raw)))
+            (if (or (fx< n 74) (not (equal (sub raw 0 7) "ALNMC1\n")) (not (fx= (at raw 71) 10)))
+              nil
+              (let* ((csum (sub raw 7 71))
+                     (payload (sub raw 72 n))
+                     (want (xac-macro-digest (cat "ALNMC1-SUM\n" key "\n" payload))))
+                (if (not (equal want csum))
+                  nil
+                  (let ((pr (try-parse-lisp payload)))
+                    (if (not (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (null (cdr (at pr 1)))))
+                      nil
+                      (let ((rec (car (at pr 1))))
+                        (if (and (pairp rec) (pairp (cdr rec)) (pairp (cddr rec)) (null (cdr (cddr rec)))
+                                 (xac-mc-str-list-p (car rec)) (xac-mc-str-list-p (cadr rec)))
+                          (vec (xac-mc-strs-to-set (car rec) (map)) (cadr rec) (not (null (nth 2 rec))))
+                          nil)))))))))))))
+
+;; Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning.
+(def- xac-mc-write-meta ((dir str) (path str) (key str) (inlines xac-StrSet) (imps xac-StrList) (single-p bool)) -> nil (!fs !try)
+  (let ((id (xac-read-proc-uuid)))
+    (if (null id)
+      nil
+      (let* ((payload (format-sexp (list (map-keys inlines) imps (if single-p t nil))))
+             (csum (xac-macro-digest (cat "ALNMC1-SUM\n" key "\n" payload)))
+             (body (cat "ALNMC1\n" csum "\n" payload))
+             (tmp (xac-path-join dir (cat ".tmp." id ".mc1")))
+             (wr (xa-try (lambda () (and (bytes-write-file body tmp 384) (sys-rename tmp path))))))
+        (if (and (eq (at wr 0) 'ok) (at wr 1))
+          (xac-mc-prune-dir dir path)
+          (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
+
+;; Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
+(def- xac-mc-scan-file-imports ((mc-ctx any) (path str) (txt str)) -> (xac-Result any) (!fs !try)
+  (if (null mc-ctx)
+    (xac-scan-file-imports path txt)
+    (let* ((key (xac-macro-digest (cat "ALNMC1-META\n" (cdr mc-ctx) "\n" (str (len txt)) "\n" txt)))
+           (cpath (xac-path-join (car mc-ctx) (cat "mod_" key ".mc1")))
+           (hit (xac-mc-read-meta cpath key)))
+      (if (not (null hit))
+        (cons t hit)
+        (let ((res (xac-scan-file-imports path txt)))
+          (if (car res)
+            (let ((info (cdr res)))
+              (xac-mc-write-meta (car mc-ctx) cpath key (at info 0) (at info 1) (at info 2))
+              res)
+            res))))))
+
 ;; Parse an Alien source file and extract its inline module names and external import list.
 (def xac-scan-file-imports ((path str) (txt str)) -> (xac-Result any)
   (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
@@ -1204,7 +1412,7 @@
                    (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module)))))))
 
 ;; Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any)) -> (xac-Result any) (!fs-ro !exec !try)
+(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any) (mc-ctx any)) -> (xac-Result any) (!fs !exec !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
     (let* ((fr (car stack))
@@ -1215,11 +1423,11 @@
         (xac-resolve-dfs-loop
           rem (del visiting mname) (cdr active)
           (put visited mname t) cnt (cons (nth 2 fr) ordered-rev)
-          entry-dir lib-dir)
+          entry-dir lib-dir mc-ctx)
         (let ((depth (nth 2 fr)))
           (cond
             ((has visited mname)
-             (xac-resolve-dfs-loop rem visiting active visited cnt ordered-rev entry-dir lib-dir))
+             (xac-resolve-dfs-loop rem visiting active visited cnt ordered-rev entry-dir lib-dir mc-ctx))
             ((has visiting mname)
              (cons nil (cat "Module error: circular import detected: " (xac-format-cycle-loop active mname (list mname)))))
             ((fx> depth 64)
@@ -1230,7 +1438,7 @@
              (xac-let-err-with (e (cons nil e))
                ((mpath (xac-find-mod-file mname entry-dir lib-dir)))
                (let ((mtxt (read-file mpath)))
-                 (xac-let-ok ((info (xac-scan-file-imports mpath mtxt)))
+                 (xac-let-ok ((info (xac-mc-scan-file-imports mc-ctx mpath mtxt)))
                    (let ((inlines (at info 0))
                          (imps (at info 1)))
                      (cond
@@ -1245,7 +1453,7 @@
                                (st2 (xac-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
                           (xac-resolve-dfs-loop
                             st2 (put visiting mname t) (cons mname active)
-                            visited (fx+ cnt 1) ordered-rev entry-dir lib-dir)))))))))))))))
+                            visited (fx+ cnt 1) ordered-rev entry-dir lib-dir mc-ctx)))))))))))))))
 
 ;; Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
 (def xac-module-output-alias-loop (output out-st modules) (!fs-ro !exec !try)
@@ -1269,39 +1477,43 @@
     (xac-dep-source-pairs (cdr parts) (cons (at (car parts) 0) acc))))
 
 ;; Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
-(def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
+(def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((lib-err (if lib-ok nil (xac-validate-lib-dir opts))))
     (if (not (null lib-err))
       (cons 'err lib-err)
-      (let ((src (read-file entry-path)))
-        (if (not (xac-src-may-have-import-code-p src))
-          (cons 'direct (cons entry-path src))
-          (xac-let-ok-with (e (cons 'err e))
-            ((info (xac-scan-file-imports entry-path src)))
-            (let* ((inlines (at info 0))
-                   (imps (at info 1))
-                   (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
-              (if (null ext-imps)
-                (cons 'direct (cons entry-path src))
-                (let* ((entry-dir (xac-dirname entry-path))
-                       (lib-dir (get opts "lib-dir"))
-                       (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
-                  (xac-let-ok-with (e (cons 'err e))
-                    ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
-                    (let ((pairs (xac-dep-source-pairs mods nil)))
-                      (if (or (xac-module-output-alias-p (get opts "bin") pairs)
-                              (and (get opts "expand-macros")
-                                   (xac-module-output-alias-p (get opts "lean-out") pairs)))
-                        (cons 'err "output aliases an imported source")
-                        (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil))))))))))))))))
+      (let ((mc-res (xac-mc-meta-context opts)))
+        (if (eq (car mc-res) 'err)
+          mc-res
+          (let* ((src (read-file entry-path))
+                 (mc-ctx (if (eq (car mc-res) 'ok) (cdr mc-res) nil)))
+            (if (not (xac-src-may-have-import-code-p src))
+              (cons 'direct (cons entry-path src))
+              (xac-let-ok-with (e (cons 'err e))
+                ((info (xac-mc-scan-file-imports mc-ctx entry-path src)))
+                (let* ((inlines (at info 0))
+                       (imps (at info 1))
+                       (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
+                  (if (null ext-imps)
+                    (cons 'direct (cons entry-path src))
+                    (let* ((entry-dir (xac-dirname entry-path))
+                           (lib-dir (get opts "lib-dir"))
+                           (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
+                      (xac-let-ok-with (e (cons 'err e))
+                        ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir mc-ctx)))
+                        (let ((pairs (xac-dep-source-pairs mods nil)))
+                          (if (or (xac-module-output-alias-p (get opts "bin") pairs)
+                                  (and (get opts "expand-macros")
+                                       (xac-module-output-alias-p (get opts "lean-out") pairs)))
+                            (cons 'err "output aliases an imported source")
+                            (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil))))))))))))))))))
 
 ;; Return the original source pairs to callers that do not need Tier 1 dependency metadata.
-(def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
+(def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((r (xac-resolve-entry-deps-info opts entry-path lib-ok)))
     (if (eq (car r) 'mods) (cons 'mods (xac-dep-source-pairs (cdr r) nil)) r)))
 
 ;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec !try)
+(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec !try)
   (xac-resolve-entry-deps-ex opts entry-path nil))
 
 ;; Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,

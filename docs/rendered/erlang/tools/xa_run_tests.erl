@@ -3712,6 +3712,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p4-modcache-macho",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p4t3",
+                xrt_aln_script(Repo, "tests/compiler/p4_modcache_macho_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1560,6 +1560,7 @@ def xac_print_help() -> int:
     print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
     print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
     print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
+    print("  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)")
     print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
     print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
     print("  --workers <N>             Parallel compile workers for --xao-cache")
@@ -2151,6 +2152,13 @@ def xac_take_assemble(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     else:
         return xac_parse_args_loop(rest, map_put(opts, "assemble", "."))
 
+# Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir).
+def xac_take_mod_cache(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if ((not (rest is None)) and (not al_truthy(xac_starts_with_dash(head(rest))))):
+        return xac_parse_args_loop(tail(rest), map_put(opts, "mod-cache", head(rest)))
+    else:
+        return xac_parse_args_loop(rest, map_put(opts, "mod-cache", ""))
+
 # Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag.
 # local
 def xac_bool_flag_key(a: str) -> Any:
@@ -2373,6 +2381,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_uint(a, rest, opts, uk)
         elif al_equal(a, "--assemble"):
             return xac_take_assemble(rest, opts)
+        elif al_equal(a, "--mod-cache"):
+            return xac_take_mod_cache(rest, opts)
         elif al_equal(a, "--setup-git-diff"):
             return xac_take_git_diff(rest, opts)
         elif al_equal(a, "--caps"):

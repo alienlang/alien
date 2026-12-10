@@ -2242,12 +2242,18 @@ pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
     }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+/// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
 pub fn xal_norm_target(tgt: String) -> Val {
     if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
         "x86_64-linux"
     } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux") || (tgt == "aarch64") || (tgt == "arm64")) {
         "aarch64-linux"
+    } else if ((tgt == "aarch64-apple-darwin") ||
+        (tgt == "arm64-darwin") ||
+        (tgt == "macos-arm64") ||
+        (tgt == "arm64-apple-darwin")) {
+        "aarch64-apple-darwin"
     } else {
         None
     }
@@ -2486,7 +2492,7 @@ pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_b
         xal_cache_dir_access_err(cache_dir)
     };
     if ntgt.is_none() {
-        (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", target))
+        (None, concat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", target))
     } else if al_truthy(&(cacc)) {
         (None, cacc)
     } else {
@@ -2966,11 +2972,13 @@ pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compil
     let target = xal_norm_target((if (raw_target.is_none() || (raw_target == "")) { "x86_64-linux" } else { raw_target }));
     let is_a64 = (target == "aarch64-linux");
     if target.is_none() {
-        xal_fail_staged(stage_info, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", raw_target))
+        xal_fail_staged(stage_info, concat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", raw_target))
     } else if ((workers < 0) || (workers > 64)) {
         xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     } else if ((bss_size < 0) || (bss_size > 268435456)) {
         xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
+    } else if (target == "aarch64-apple-darwin") {
+        xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     } else {
         xal_let_chain(
             xal_fail_staged(stage_info),

@@ -3643,9 +3643,15 @@ xa_obj_cli_parse(Av, Opts) ->
                                                                                                         true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "file", al_car(Rest)));
                                                                                                         false -> case (A =:= "--aln-manifest") of
                                                                                                             true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "manifest", al_car(Rest)));
-                                                                                                            false -> case ((al_len(A) > 7) andalso (al_sub(A, 0, 7) =:= "--wasm-")) of
-                                                                                                                true -> xa_obj_cli_wasm_opt(A, Rest, Opts_1);
-                                                                                                                false -> xa_dwarf_obj_cli_opt(A, Rest, Opts_1)
+                                                                                                            false -> case (A =:= "--mod-cache") of
+                                                                                                                true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache", al_car(Rest)));
+                                                                                                                false -> case (A =:= "--mod-cache-comp-fp") of
+                                                                                                                    true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts_1, "mod-cache-comp-fp", al_car(Rest)));
+                                                                                                                    false -> case ((al_len(A) > 7) andalso (al_sub(A, 0, 7) =:= "--wasm-")) of
+                                                                                                                        true -> xa_obj_cli_wasm_opt(A, Rest, Opts_1);
+                                                                                                                        false -> xa_dwarf_obj_cli_opt(A, Rest, Opts_1)
+                                                                                                                    end
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end
@@ -3768,7 +3774,7 @@ xa_obj_main_nursery_bytes_td(Raw, Td) ->
     end.
 
 %% 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj_cli() ->
     Av = xa_obj_cli_after_dd(sys_argv()),
     Defaults = al_put(al_put(al_put(al_put(#{}, "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", ""),
@@ -3858,8 +3864,17 @@ end, "dbg", Wdbg)
         false -> maps:get("gc-size", Opts, nil)
     end,
     NurseryBytes = xa_obj_main_nursery_bytes_td(Gcsz, Td),
+    McDir = maps:get("mod-cache", Opts, nil),
+    McFp = maps:get("mod-cache-comp-fp", Opts, nil),
+    Forms = case (is_list(McDir) andalso
+        (al_len(McDir) > 0) andalso
+        al_truthy(xa_mc_valid_fp_p(McFp)) andalso
+        al_truthy(xa_mc_dir_safe_p(McDir))) of
+        true -> xa_modcache_read_forms_loop(McDir, McFp, Paths, nil);
+        false -> xa_obj_read_forms_loop(Paths, nil)
+    end,
     xa_compile_air_obj_opts_ir_fpc(
-        xa_obj_read_forms_loop(Paths, nil),
+        Forms,
         Td,
         OutObj,
         LibP,

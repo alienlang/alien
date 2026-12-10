@@ -2589,7 +2589,8 @@ xal_output_input_alias(Output, Inputs) ->
             end
     end.
 
-%% Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
+%% Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+%% aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
 % -spec xal_norm_target(string()) -> any().
 xal_norm_target(Tgt) ->
     case ((Tgt =:= "x86_64-linux") orelse (Tgt =:= "x86-64-linux")) of
@@ -2599,7 +2600,13 @@ xal_norm_target(Tgt) ->
             (Tgt =:= "aarch64") orelse
             (Tgt =:= "arm64")) of
             true -> "aarch64-linux";
-            false -> nil
+            false -> case ((Tgt =:= "aarch64-apple-darwin") orelse
+                (Tgt =:= "arm64-darwin") orelse
+                (Tgt =:= "macos-arm64") orelse
+                (Tgt =:= "arm64-apple-darwin")) of
+                true -> "aarch64-apple-darwin";
+                false -> nil
+            end
         end
     end.
 
@@ -2864,7 +2871,7 @@ xal_build_manifest_target_tc(ManifestPath, OutElf, CompilerBin, CacheDir, WbPair
         false -> xal_cache_dir_access_err(CacheDir)
     end,
     case (Ntgt =:= nil orelse Ntgt =:= []) of
-        true -> {values, nil, ("Invalid target (expected x86_64-linux or aarch64-linux): " ++ Target)};
+        true -> {values, nil, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " ++ Target)};
         false -> case al_truthy(Cacc) of
             true -> {values, nil, Cacc};
             false -> Bytes = xal_read_input(CompilerBin),
@@ -3483,88 +3490,91 @@ xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
     case (Target =:= nil orelse Target =:= []) of
         true -> xal_fail_staged(
             StageInfo,
-            ("Invalid target (expected x86_64-linux or aarch64-linux): " ++ RawTarget)
+            ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " ++ RawTarget)
         );
         false -> case ((Workers < 0) orelse (Workers > 64)) of
             true -> xal_fail_staged(StageInfo, "Invalid workers (must be 0..64)");
             false -> case ((BssSize < 0) orelse (BssSize > 268435456)) of
                 true -> xal_fail_staged(StageInfo, "Invalid bss-size (must be 0..268435456)");
-                false -> xal_let_chain(
-                    xal_fail_staged(StageInfo),
-                    (nw(
-                        case (Workers =< 0) of
-                            true -> 4;
-                            false -> Workers
-                        end
-                    ))(t_scan0(sys_time_ns()), plan_path(xal_path_join(CacheDir, xal_plan_file_name_for(Target))), bind_ok(calias(cerr), xal_output_cache_alias(OutElf, CacheDir, KeyPath, 'plan-path', StagingDir)), fail_if(calias), begin
-                        {values, UserPaths, Merr} = case al_truthy(PreUpaths) of
-                            true -> {values, PreUpaths, nil};
-                            false -> xal_read_manifest(ManifestPath)
-                        end,
-                        nil
-                    end, begin
-                        {values, Alias, AliasErr} = case ((not al_truthy(merr)) andalso (PreUpaths =:= nil orelse PreUpaths =:= [])) of
-                            true -> xal_output_input_alias(OutElf, [CompilerLabel | al_cons(ManifestPath, 'user-paths')]);
-                            false -> {values, nil, nil}
-                        end,
-                        nil
-                    end, fail_if(merr), fail_if('alias-err'), fail_when(alias, ("XAO output aliases a build input: " ++ alias)), bind_ok(fstats('src-map', ferr), xal_hash_all_sources_with_srcs('user-paths', nw)), n_user(xal_list_len('user-paths')), mkey(xal_manifest_key(CompKey, fstats)), begin
-                        {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan_par(Secret, 'plan-path', mkey, CacheDir, nw),
-                        nil
-                    end),
-                    case al_truthy('plan-ok') of
-                        true ->
-                            ScanNs = al_wrap((sys_time_ns() - 't-scan0')),
-                            NAll = xal_list_len('p-x2s'),
-                            Meta = al_vec([
-                                OutElf,
-                                ManifestPath,
-                                CompilerLabel,
-                                CacheDir,
-                                'n-user',
-                                'p-inc-std',
-                                NAll,
-                                0,
-                                'n-user',
-                                0,
-                                true,
-                                true,
-                                nw,
-                                BssSize,
-                                Secret
-                            ]),
-                            xal_finish_build_staged('p-x2s', 'p-raws', nil, Meta, TTot0, ScanNs, 0, StageInfo);
-                        false ->
-                            DupErr = xal_manifest_dup_err_with_srcs('user-paths', nw, 'src-map'),
-                            case is_list(DupErr) of
-                                true -> xal_fail_staged(StageInfo, DupErr);
-                                false ->
-                                    xal_run_miss_with_compiler(
-                                        'user-paths',
-                                        fstats,
-                                        'src-map',
-                                        mkey,
-                                        'plan-path',
-                                        ManifestPath,
-                                        OutElf,
-                                        CompilerBin,
-                                        CompBytes,
-                                        CompKey,
-                                        CompilerLabel,
-                                        Secret,
-                                        Target,
-                                        IsA64,
-                                        CacheDir,
-                                        nw,
-                                        BssSize,
-                                        TTot0,
-                                        't-scan0',
-                                        StageInfo,
-                                        TcMode
-                                    )
+                false -> case (Target =:= "aarch64-apple-darwin") of
+                    true -> xal_build_macho_manifest(ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
+                    false -> xal_let_chain(
+                        xal_fail_staged(StageInfo),
+                        (nw(
+                            case (Workers =< 0) of
+                                true -> 4;
+                                false -> Workers
                             end
-                    end
-                )
+                        ))(t_scan0(sys_time_ns()), plan_path(xal_path_join(CacheDir, xal_plan_file_name_for(Target))), bind_ok(calias(cerr), xal_output_cache_alias(OutElf, CacheDir, KeyPath, 'plan-path', StagingDir)), fail_if(calias), begin
+                            {values, UserPaths, Merr} = case al_truthy(PreUpaths) of
+                                true -> {values, PreUpaths, nil};
+                                false -> xal_read_manifest(ManifestPath)
+                            end,
+                            nil
+                        end, begin
+                            {values, Alias, AliasErr} = case ((not al_truthy(merr)) andalso (PreUpaths =:= nil orelse PreUpaths =:= [])) of
+                                true -> xal_output_input_alias(OutElf, [CompilerLabel | al_cons(ManifestPath, 'user-paths')]);
+                                false -> {values, nil, nil}
+                            end,
+                            nil
+                        end, fail_if(merr), fail_if('alias-err'), fail_when(alias, ("XAO output aliases a build input: " ++ alias)), bind_ok(fstats('src-map', ferr), xal_hash_all_sources_with_srcs('user-paths', nw)), n_user(xal_list_len('user-paths')), mkey(xal_manifest_key(CompKey, fstats)), begin
+                            {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan_par(Secret, 'plan-path', mkey, CacheDir, nw),
+                            nil
+                        end),
+                        case al_truthy('plan-ok') of
+                            true ->
+                                ScanNs = al_wrap((sys_time_ns() - 't-scan0')),
+                                NAll = xal_list_len('p-x2s'),
+                                Meta = al_vec([
+                                    OutElf,
+                                    ManifestPath,
+                                    CompilerLabel,
+                                    CacheDir,
+                                    'n-user',
+                                    'p-inc-std',
+                                    NAll,
+                                    0,
+                                    'n-user',
+                                    0,
+                                    true,
+                                    true,
+                                    nw,
+                                    BssSize,
+                                    Secret
+                                ]),
+                                xal_finish_build_staged('p-x2s', 'p-raws', nil, Meta, TTot0, ScanNs, 0, StageInfo);
+                            false ->
+                                DupErr = xal_manifest_dup_err_with_srcs('user-paths', nw, 'src-map'),
+                                case is_list(DupErr) of
+                                    true -> xal_fail_staged(StageInfo, DupErr);
+                                    false ->
+                                        xal_run_miss_with_compiler(
+                                            'user-paths',
+                                            fstats,
+                                            'src-map',
+                                            mkey,
+                                            'plan-path',
+                                            ManifestPath,
+                                            OutElf,
+                                            CompilerBin,
+                                            CompBytes,
+                                            CompKey,
+                                            CompilerLabel,
+                                            Secret,
+                                            Target,
+                                            IsA64,
+                                            CacheDir,
+                                            nw,
+                                            BssSize,
+                                            TTot0,
+                                            't-scan0',
+                                            StageInfo,
+                                            TcMode
+                                        )
+                                end
+                        end
+                    )
+                end
             end
         end
     end.
