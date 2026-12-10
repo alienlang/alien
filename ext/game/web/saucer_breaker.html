@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Saucer Breaker — AlienGames Wasm Showcase</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/alien-games-icon-dark.svg" />
+  <link rel="stylesheet" href="../assets/alien_game_ui.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="../index.html" style="display:flex;align-items:center;gap:9px;color:inherit;text-decoration:none;">
+        <img src="../assets/alien-games-icon-dark.svg" alt="AlienGames" />
+        <div>
+          <div>SAUCER BREAKER</div>
+          <div class="brand-sub">Alien Wasm32 // 60 Hz Zero-GC</div>
+        </div>
+      </a>
+    </div>
+    <nav class="nav-links">
+      <span id="wasm-pill" class="pill pill-mint">Loading Wasm...</span>
+      <a class="pill" href="../index.html">All Games</a>
+      <a class="pill" href="https://github.com/alienlang/alien" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="stage-wrap">
+    <section class="canvas-card">
+      <div class="canvas-shell">
+        <canvas id="game-canvas" width="360" height="640"></canvas>
+        <div id="fatal-banner" class="fatal-banner">
+          <strong>Runtime Recovery Halted</strong>
+          <div id="fatal-msg"></div>
+          <button id="btn-reboot" class="btn btn-primary">Reboot Wasm Instance</button>
+        </div>
+      </div>
+      <div class="controls-bar">
+        <button id="btn-launch" class="btn btn-primary">Launch</button>
+        <button id="btn-pause" class="btn">Pause</button>
+        <button id="btn-sound" class="btn">SFX: ON</button>
+        <button id="btn-reset" class="btn">Reset</button>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="card">
+        <h2>Telemetry <span id="stat-world" class="tag tag-live">EUROPA</span></h2>
+        <div class="stats-grid">
+          <div class="stat"><div class="stat-k">Score</div><div id="stat-score" class="stat-v">0</div></div>
+          <div class="stat"><div class="stat-k">Sim Step</div><div id="stat-step-us" class="stat-v">-- us</div></div>
+          <div class="stat"><div class="stat-k">FPS / Tick</div><div id="stat-fps" class="stat-v">60 / 0</div></div>
+          <div class="stat"><div class="stat-k">AGOV Gen</div><div id="stat-gen" class="stat-v">0</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Alien Worlds</h2>
+        <div class="world-row" id="world-row"></div>
+      </div>
+
+      <div class="card">
+        <h2>Live Tuner (AGOV v1) <span class="tag">Mid-Game</span></h2>
+        <div class="slider-list" id="slider-list"></div>
+        <div class="btn-row">
+          <button id="btn-reset-params" class="btn">Defaults</button>
+          <button id="btn-snap" class="btn">Save AGST</button>
+          <button id="btn-restore" class="btn">Restore</button>
+        </div>
+        <p id="snap-status" class="hint" style="margin-top:8px;">
+          Drag canvas (touch/mouse) or use Arrow/A-D keys to steer Zorp's saucer. Space/Tap launches. Every slider updates the live Wasm simulation with zero reload.
+        </p>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module">
+    import {
+      AlienGameHost, AlienAudio, encodeAgin, renderAgdlToCanvas2D,
+    } from '../assets/alien_game_host.mjs';
+
+    const WORLDS = ['Europa', 'Mars', 'Kepler', 'Pandora', 'Titan', 'Gliese'];
+    const SLIDERS = [
+      { idx: 0, name: 'Orb Speed', step: 5, unit: 'px/s' },
+      { idx: 1, name: 'Saucer Width', step: 2, unit: 'px' },
+      { idx: 3, name: 'Orb Radius', step: 0.5, unit: 'px' },
+      { idx: 4, name: 'Gravity', step: 5, unit: 'px/s^2' },
+      { idx: 6, name: 'Score Mult', step: 0.25, unit: 'x' },
+      { idx: 7, name: 'Powerup Rate', step: 0.04, unit: '' },
+      { idx: 15, name: 'Plasma Trail', step: 0.1, unit: 'x' },
+    ];
+
+    const canvas = document.getElementById('game-canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const fatalBanner = document.getElementById('fatal-banner');
+    const fatalMsg = document.getElementById('fatal-msg');
+    const wasmPill = document.getElementById('wasm-pill');
+    const statWorld = document.getElementById('stat-world');
+    const statScore = document.getElementById('stat-score');
+    const statStepUs = document.getElementById('stat-step-us');
+    const statFps = document.getElementById('stat-fps');
+    const statGen = document.getElementById('stat-gen');
+    const snapStatus = document.getElementById('snap-status');
+
+    const audio = new AlienAudio();
+    const lastSfxCommit = { seq: -1 };
+    let host = null;
+    let wasmBytes = null;
+    let savedSnapshot = null;
+
+    // Input state
+    let keysDown = 0;
+    let keysPressed = 0;
+    let pendingWorldSteps = 0;
+    let ptrX = 180, ptrY = 560, ptrDown = false, ptrJustPressed = false, ptrJustReleased = false;
+    let activeTouches = new Map();
+
+    function resizeCanvas() {
+      const dpr = Math.min(3, window.devicePixelRatio || 1);
+      canvas.width = Math.round(360 * dpr);
+      canvas.height = Math.round(640 * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    function clientToLogical(clientX, clientY) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(360, ((clientX - r.left) / Math.max(1, r.width)) * 360)),
+        y: Math.max(0, Math.min(640, ((clientY - r.top) / Math.max(1, r.height)) * 640)),
+      };
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      audio.unlock();
+      canvas.setPointerCapture(e.pointerId);
+      const p = clientToLogical(e.clientX, e.clientY);
+      ptrX = p.x; ptrY = p.y; ptrDown = true; ptrJustPressed = true;
+      activeTouches.set(e.pointerId, { id: e.pointerId, phase: 0, coalesced: false, x: p.x, y: p.y });
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!ptrDown && e.pointerType === 'mouse' && e.buttons === 0) return;
+      const p = clientToLogical(e.clientX, e.clientY);
+      ptrX = p.x; ptrY = p.y;
+      if (activeTouches.has(e.pointerId)) {
+        activeTouches.set(e.pointerId, { id: e.pointerId, phase: 1, coalesced: false, x: p.x, y: p.y });
+      }
+    });
+    const endPtr = (e) => {
+      const p = clientToLogical(e.clientX, e.clientY);
+      ptrX = p.x; ptrY = p.y; ptrDown = false; ptrJustReleased = true;
+      if (activeTouches.has(e.pointerId)) {
+        activeTouches.set(e.pointerId, { id: e.pointerId, phase: 2, coalesced: false, x: p.x, y: p.y });
+      }
+    };
+    canvas.addEventListener('pointerup', endPtr);
+    canvas.addEventListener('pointercancel', endPtr);
+
+    const KEY_MAP = {
+      ArrowLeft: 1, KeyA: 1,
+      ArrowRight: 2, KeyD: 2,
+      Space: 4, Enter: 4, ArrowUp: 4, KeyW: 4,
+      KeyP: 32, Escape: 32,
+      BracketLeft: 64, KeyQ: 64,
+      BracketRight: 128, KeyE: 128,
+      KeyR: 256,
+    };
+    window.addEventListener('keydown', (e) => {
+      const bit = KEY_MAP[e.code];
+      if (!bit) return;
+      if (e.target && e.target.tagName === 'INPUT') return;
+      e.preventDefault();
+      audio.unlock();
+      if ((keysDown & bit) === 0) keysPressed |= bit;
+      keysDown |= bit;
+    });
+    window.addEventListener('keyup', (e) => {
+      const bit = KEY_MAP[e.code];
+      if (!bit) return;
+      keysDown &= ~bit;
+    });
+
+    document.getElementById('btn-launch').addEventListener('click', () => { audio.unlock(); keysPressed |= 4; });
+    document.getElementById('btn-pause').addEventListener('click', () => { audio.unlock(); keysPressed |= 32; });
+    document.getElementById('btn-reset').addEventListener('click', () => { audio.unlock(); keysPressed |= 256; });
+    document.getElementById('btn-sound').addEventListener('click', (e) => {
+      audio.muted = !audio.muted;
+      if (!audio.muted) audio.unlock();
+      e.currentTarget.textContent = audio.muted ? 'SFX: OFF' : 'SFX: ON';
+    });
+
+    // World buttons
+    const worldRow = document.getElementById('world-row');
+    const worldBtns = WORLDS.map((w, i) => {
+      const b = document.createElement('button');
+      b.className = 'btn world-btn' + (i === 0 ? ' active' : '');
+      b.textContent = w;
+      b.addEventListener('click', () => {
+        if (!host) return;
+        audio.unlock();
+        const tel = host.readTelemetry();
+        const cur = tel ? Math.round(tel[3]) : 0;
+        const diff = (i - cur + 6) % 6;
+        if (diff === 5) pendingWorldSteps = -1;
+        else if (diff > 0) pendingWorldSteps = diff;
+      });
+      worldRow.appendChild(b);
+      return b;
+    });
+
+    // Sliders
+    const sliderList = document.getElementById('slider-list');
+    const sliderEls = [];
+    function buildSliders() {
+      sliderList.innerHTML = '';
+      sliderEls.length = 0;
+      for (const s of SLIDERS) {
+        const slot = host.contract.slots[s.idx];
+        const row = document.createElement('div');
+        row.className = 'slider-row';
+        const hdr = document.createElement('div');
+        hdr.className = 'slider-hdr';
+        const valEl = document.createElement('strong');
+        valEl.textContent = `${slot.def}${s.unit}`;
+        hdr.innerHTML = `<span>${s.name}</span>`;
+        hdr.appendChild(valEl);
+        const inp = document.createElement('input');
+        inp.type = 'range';
+        inp.min = String(slot.min);
+        inp.max = String(slot.max);
+        inp.step = String(s.step);
+        inp.value = String(slot.def);
+        inp.addEventListener('input', () => {
+          const v = parseFloat(inp.value);
+          valEl.textContent = `${v}${s.unit}`;
+          host.setParam(s.idx, v);
+        });
+        row.appendChild(hdr);
+        row.appendChild(inp);
+        sliderList.appendChild(row);
+        sliderEls.push({ s, inp, valEl, slot });
+      }
+    }
+
+    document.getElementById('btn-reset-params').addEventListener('click', () => {
+      if (!host) return;
+      host.resetParams();
+      for (const { s, inp, valEl, slot } of sliderEls) {
+        inp.value = String(slot.def);
+        valEl.textContent = `${slot.def}${s.unit}`;
+      }
+      snapStatus.textContent = 'Reset all 16 AGOV v1 parameters to contract defaults.';
+    });
+
+    document.getElementById('btn-snap').addEventListener('click', () => {
+      if (!host) return;
+      savedSnapshot = host.snapshot();
+      if (savedSnapshot) {
+        snapStatus.textContent = `Saved verified AGST v1 snapshot (${savedSnapshot.byteLength} B, tick ${host.lastTick}).`;
+      }
+    });
+
+    document.getElementById('btn-restore').addEventListener('click', () => {
+      if (!host || !savedSnapshot) {
+        snapStatus.textContent = 'Save an AGST v1 snapshot first.';
+        return;
+      }
+      const rc = host.restore(savedSnapshot);
+      snapStatus.textContent = rc === 0
+        ? `Restored bit-exact AGST v1 snapshot (${savedSnapshot.byteLength} B).`
+        : `Restore rejected (rc=${rc}).`;
+    });
+
+    async function bootGame() {
+      fatalBanner.classList.remove('show');
+      if (!wasmBytes) {
+        const resp = await fetch('./saucer_breaker.wasm');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading saucer_breaker.wasm`);
+        wasmBytes = new Uint8Array(await resp.arrayBuffer());
+      }
+      if (host) host.destroy();
+      host = new AlienGameHost({
+        seed: 20261209,
+        vw: 360,
+        vh: 640,
+        onFatal: (msg) => {
+          fatalMsg.textContent = msg;
+          fatalBanner.classList.add('show');
+        },
+      });
+      const frame0 = await host.boot(wasmBytes, 'saucer_breaker-v1');
+      wasmPill.textContent = `Wasm ${(wasmBytes.byteLength / 1024).toFixed(1)} KiB`;
+      buildSliders();
+      renderAgdlToCanvas2D(ctx, frame0, audio, true, lastSfxCommit);
+    }
+
+    document.getElementById('btn-reboot').addEventListener('click', () => { bootGame().catch(console.error); });
+
+    let lastTs = performance.now();
+    let fpsFrames = 0, fpsLast = performance.now(), fpsDisplay = 60, stepUsEma = 0;
+
+    async function loop(now) {
+      const dtMs = Math.min(100, Math.max(0, now - lastTs));
+      lastTs = now;
+      if (host && host.lifecycleState === 'running') {
+        if (pendingWorldSteps < 0) { keysPressed |= 64; pendingWorldSteps++; }
+        else if (pendingWorldSteps > 0) { keysPressed |= 128; pendingWorldSteps--; }
+        const pflags = (ptrDown ? 1 : 0) | (ptrJustPressed ? 2 : 0) | (ptrJustReleased ? 4 : 0);
+        const touches = [...activeTouches.values()].slice(0, 4);
+        const agin = encodeAgin({
+          keysDown, keysPressed, ptrX, ptrY, ptrFlags: pflags,
+          vw: 360, vh: 640, dprQ16: Math.round((window.devicePixelRatio || 1) * 65536),
+          touches,
+        });
+        keysPressed = 0;
+        ptrJustPressed = false;
+        ptrJustReleased = false;
+        for (const [id, t] of activeTouches.entries()) {
+          if (t.phase >= 2) activeTouches.delete(id);
+          else if (t.phase === 0) t.phase = 1;
+        }
+        const t0 = performance.now();
+        const frame = await host.stepAndRender(agin, Math.round(dtMs * 1000));
+        const us = (performance.now() - t0) * 1000;
+        stepUsEma = stepUsEma === 0 ? us : stepUsEma * 0.9 + us * 0.1;
+        if (frame) {
+          renderAgdlToCanvas2D(ctx, frame, audio, true, lastSfxCommit);
+        }
+        fpsFrames++;
+        if (now - fpsLast >= 250) {
+          fpsDisplay = Math.round((fpsFrames * 1000) / (now - fpsLast));
+          fpsFrames = 0;
+          fpsLast = now;
+          const tel = host.readTelemetry();
+          if (tel) {
+            const wIdx = Math.max(0, Math.min(5, Math.round(tel[3])));
+            statWorld.textContent = WORLDS[wIdx].toUpperCase();
+            statScore.textContent = String(Math.round(tel[1]));
+            statStepUs.textContent = `${stepUsEma.toFixed(0)} us`;
+            statFps.textContent = `${fpsDisplay} / ${Math.round(tel[0])}`;
+            statGen.textContent = String(Math.round(tel[19]));
+            worldBtns.forEach((b, idx) => b.classList.toggle('active', idx === wIdx));
+          }
+        }
+      }
+      requestAnimationFrame(loop);
+    }
+
+    bootGame()
+      .then(() => requestAnimationFrame(loop))
+      .catch((err) => {
+        fatalMsg.textContent = String(err);
+        fatalBanner.classList.add('show');
+      });
+  </script>
+</body>
+</html>
