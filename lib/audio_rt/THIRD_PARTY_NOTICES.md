@@ -20,6 +20,12 @@ This directory contains pure Alien ADSP IR ports of selected WebRTC voice-proces
   - `webrtc/modules/audio_processing/ns/fast_math.cc`, `histograms.h`, `histograms.cc`, `noise_estimator.cc`, `noise_suppressor.h`, `noise_suppressor.cc`, `ns_common.h`, `prior_signal_model.h`, `prior_signal_model.cc`, `prior_signal_model_estimator.cc`, `quantile_noise_estimator.h`, `quantile_noise_estimator.cc`, `signal_model.cc`, `signal_model_estimator.h`, `signal_model_estimator.cc`, `speech_probability_estimator.h`, `speech_probability_estimator.cc`, `suppression_params.cc`, `wiener_filter.cc`
 - `lib/audio_rt/nodes_agc.aln`:
   - `webrtc/modules/audio_processing/agc2/adaptive_agc.cc`, `adaptive_digital_gain_applier.cc`, `adaptive_mode_level_estimator.cc`, `agc2_common.h`, `biquad_filter.cc`, `down_sampler.cc`, `fixed_digital_level_estimator.cc`, `gain_applier.cc`, `interpolated_gain_curve.h`, `interpolated_gain_curve.cc`, `limiter.cc`, `noise_level_estimator.cc`, `noise_spectrum_estimator.cc`, `saturation_protector.cc`, `signal_classifier.cc`
+- `lib/audio_rt/nodes_rnn_vad_fft.aln`, `lib/audio_rt/nodes_rnn_vad_weights.aln`, and `lib/audio_rt/nodes_rnn_vad.aln`:
+  - `webrtc/modules/audio_processing/agc2/rnn_vad/{common,features_extraction,lp_residual,pitch_search,pitch_search_internal,auto_correlation,spectral_features,spectral_features_internal,rnn}.{h,cc}`, `pitch_info.h`, `ring_buffer.h`, `sequence_buffer.h`, `symmetric_matrix_buffer.h`
+  - `webrtc/modules/audio_processing/agc2/vad_with_level.cc`, `webrtc/modules/audio_processing/high_pass_filter.{h,cc}`, `webrtc/modules/audio_processing/utility/cascaded_biquad_filter.{h,cc}`
+  - `webrtc/common_audio/resampler/sinc_resampler.{h,cc}` and `push_sinc_resampler.{h,cc}`
+  - `webrtc/third_party/rnnoise/src/rnn_vad_weights.{h,cc}`, `webrtc/third_party/rnnoise/COPYING`, and `webrtc/third_party/rnnoise/src/rnn_activations.h`
+  - `webrtc/third_party/pffft/{src/pffft.{h,c},LICENSE}` (FFT/autocorrelation structure follows `auto_correlation.cc`; linked by the upstream comparator build)
 
 ## Upstream License (BSD-3-Clause)
 
@@ -82,4 +88,120 @@ direct or contributory patent infringement, or inducement of patent
 infringement, then any patent rights granted to you under this License
 for this implementation of the WebRTC code package shall terminate as
 of the date such litigation is filed.
+```
+
+## RNNoise License (`webrtc/third_party/rnnoise/COPYING`)
+
+```text
+Copyright (c) 2017, Mozilla
+Copyright (c) 2007-2017, Jean-Marc Valin
+Copyright (c) 2005-2017, Xiph.Org Foundation
+Copyright (c) 2003-2004, Mark Borgerding
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.Org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## RNNoise Activations License (`webrtc/third_party/rnnoise/src/rnn_activations.h`)
+
+```text
+Copyright (c) 2008-2011 Octasic Inc.
+              2012-2017 Jean-Marc Valin
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## PFFFT / FFTPACK License (`webrtc/third_party/pffft/LICENSE`)
+
+```text
+Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )
+
+Based on original fortran 77 code from FFTPACKv4 from NETLIB,
+authored by Dr Paul Swarztrauber of NCAR, in 1985.
+
+As confirmed by the NCAR fftpack software curators, the following
+FFTPACKv5 license applies to FFTPACKv4 sources. My changes are
+released under the same terms.
+
+FFTPACK license:
+
+http://www.cisl.ucar.edu/css/software/fftpack5/ftpk.html
+
+Copyright (c) 2004 the University Corporation for Atmospheric
+Research ("UCAR"). All rights reserved. Developed by NCAR's
+Computational and Information Systems Laboratory, UCAR,
+www.cisl.ucar.edu.
+
+Redistribution and use of the Software in source and binary forms,
+with or without modification, is permitted provided that the
+following conditions are met:
+
+- Neither the names of NCAR's Computational and Information Systems
+Laboratory, the University Corporation for Atmospheric Research,
+nor the names of its sponsors or contributors may be used to
+endorse or promote products derived from this Software without
+specific prior written permission.
+
+- Redistributions of source code must retain the above copyright
+notices, this list of conditions, and the disclaimer below.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions, and the disclaimer below in the
+documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+SOFTWARE.
 ```
