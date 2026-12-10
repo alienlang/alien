@@ -50,7 +50,7 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
   - **Accepted Aliases:** `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64`
   - **Object Format:** `COFF64`
   - **Symbol Prefix:** *(none)*
-  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI; no `--out-elf`
+  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI (supports `-g` DWARF 4 debug sections and compact 8B/cell lazy static-quote DAG unpacking into zero-on-disk `.bss`); no `--out-elf`
 - **`wasm32-unknown-unknown`:**
   - **Accepted Aliases:** `wasm32`, `wasm32-web`
   - **Object Format:** `WebAssembly`

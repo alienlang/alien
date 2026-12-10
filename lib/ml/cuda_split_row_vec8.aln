@@ -30,7 +30,9 @@
           vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen pk-widen1 pk-widen4 pk-pack4 pk-silu pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
           pk-ew-grid pk-ew-block pk-sr-ok-p pk-sr-vc pk-sr-block pk-sr-splits pk-sr-rows-per-split pk-sr-s1-grid pk-sr-s2-grid
           pk-sr-s2-block pk-sr-s1-module pk-sr-s2-module
-          pk-sr-unroll pk-sr-s1-name pk-sr-s2-name pk-s2-lanes)
+          pk-sr-unroll pk-sr-s1-name pk-sr-s2-name pk-s2-lanes
+          pk-cs-1k-name pk-cs-1k-block pk-cs-1k-splits pk-cs-1k-rows-per-split
+          pk-cs-1k-part-elems pk-cs-1k-grid pk-cs-1k-module)
 
   ;; True when dt is a supported element dtype (f32, bf16, or f16).
   (def vec8-dt-ok-p ((dt any)) -> bool
@@ -1353,6 +1355,170 @@
   (def pk-sr-s2-module ((op sym)) -> str
     (if (or (eq op 'colsum) (eq op 'dwdb)) (pk-ptx-module (list (pk-sr-s2-ptx op)))
       (error (cat "pk-sr-s2-module: unsupported op " (str op)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Single-pass multi-tile warp-shuffle Last-CTA 16-bit colsum (pk-cs-1k)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Launch guard for pk-cs-1k: non-null slices, x >= rows * cols (2B aligned, %p29 if unaligned to 16B),
+  ;; part >= gy * cols + gx (4B aligned), out >= cols (4B aligned), cols > 0 with cols % 8 == 0, blockDim.x == 512,
+  ;; gridDim.x * 32 >= cols, gridDim.y * rps >= rows (< 2^31), and gy * cols + gx < 2^32.
+  (def- pk-cs-1k-guard () -> (list str)
+    (append
+      (list (pi "mul.wide.u32 %rd65, %r100, %r101") (pi "mov.u32 %r198, %nctaid.y") (pi "mov.u32 %r196, %nctaid.x")
+            (pi "mov.u32 %r197, %ntid.x") (pi "mul.wide.u32 %rd66, %r198, %r101") (pi "cvt.u64.u32 %rd64, %r196")
+            (pi "add.u64 %rd66, %rd66, %rd64") (pi "cvt.u64.u32 %rd67, %r101") (pi "mul.wide.u32 %rd68, %r198, %r102")
+            (pi "cvt.u64.u32 %rd69, %r100") (pi "mul.wide.u32 %rd76, %r196, 32"))
+      (pk-guard-align16
+        (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd67"))
+        (list "%rd1")
+        (list (pk-chk-mul8 "%r101") (list (pi "setp.eq.u32 %p31, %r101, 0"))
+              (list (pi "setp.gt.u32 %p31, %r101, 2147483647")) (list (pi "setp.ne.u32 %p31, %r197, 512"))
+              (list (pi "setp.lt.u64 %p31, %rd76, %rd67")) (list (pi "setp.lt.u64 %p31, %rd68, %rd69"))
+              (list (pi "setp.gt.u64 %p31, %rd68, 2147483647")) (list (pi "setp.gt.u64 %p31, %rd66, 4294967295"))
+              (list (pi "setp.eq.u64 %p31, %rd1, 0")) (list (pi "setp.eq.u64 %p31, %rd2, 0"))
+              (list (pi "setp.eq.u64 %p31, %rd3, 0"))
+              (list (pi "and.b64 %rd79, %rd2, 3") (pi "setp.ne.u64 %p31, %rd79, 0"))
+              (list (pi "and.b64 %rd79, %rd3, 3") (pi "setp.ne.u64 %p31, %rd79, 0"))))))
+
+  ;; Emits warp-shuffle down-tree accumulation of %x0..%x7 at butterfly/down stride off.
+  (def- pk-cs-1k-shfl ((off i64)) -> (list str)
+    (for-n 8 (lambda ((h i64)) -> (list str)
+               (let ((ax (rg "x" h)))
+                 (list (pi (cat "shfl.sync.down.b32 %f20, " ax ", " (str off) ", 31, 0xffffffff"))
+                       (pi (cat "add.f32 " ax ", " ax ", %f20")))))))
+
+  ;; Emits 16-way unrolled shared-memory fold of 16 warp/split lanes spaced 128 bytes apart into %f50.
+  (def- pk-cs-1k-fold16 () -> (list str)
+    (cons (pi "ld.shared.f32 %f50, [%r19]")
+          (for-n 15 (lambda ((k i64)) -> (list str)
+                      (list (pi (cat "ld.shared.f32 %f51, [%r19+" (str (fx* (fx+ k 1) 128)) "]"))
+                            (pi "add.f32 %f50, %f50, %f51"))))))
+
+  ;; Emits the 2-byte-aligned scalar fallback loop for pk-cs-1k when x is not 16-byte aligned.
+  (def- pk-cs-1k-scalar ((dt sym)) -> (list str)
+    (append
+      (list "L_cs_scalar:" (pi "mov.b16 %h7, 0")
+            "L_cs_sc_top:" "  .pragma \"nounroll\";"
+            (pi "setp.ge.u32 %p0, %r13, %r12") (pi "@%p0 bra L_red"))
+      (for-n 8 (lambda ((h i64)) -> (list str)
+                 (list (pi (cat "ld.global.nc.b16 %h0, [%rd10+" (str (fx* 2 h)) "]"))
+                       (pk-widen1 dt "%h0" "%f22")
+                       (pi (cat "add.f32 " (rg "x" h) ", " (rg "x" h) ", %f22")))))
+      (list (pi "add.u32 %r13, %r13, 128") (pi "add.u64 %rd10, %rd10, %rd12") (pi "bra L_cs_sc_top"))))
+
+  ;; Emits the per-tile_x Last-CTA deterministic Stage 2 fold and counter reset for pk-cs-1k.
+  ;; Only warp 0 (tid < 32) writes part[sy, c], so bar.warp.sync 0xffffffff orders all 32 stores before
+  ;; thread 0's release fence + atomic increment, eliminating an extra CTA-wide bar.sync.
+  (def- pk-cs-1k-last-cta () -> (list str)
+    (append
+      (list "L_ticket:" (pi "bar.warp.sync 0xffffffff")
+            (pi "setp.ne.u32 %p3, %r0, 0") (pi "@%p3 bra L_chk")
+            (pi "fence.acq_rel.gpu")
+            (pi "mad.lo.u32 %r22, %r3, %r101, %r1") (pi "mul.wide.u32 %rd13, %r22, 4")
+            (pi "add.u64 %rd14, %rd2, %rd13")
+            (pi "atom.global.acq_rel.gpu.add.u32 %r23, [%rd14], 1")
+            (pi "st.shared.u32 [%r17+2048], %r23")
+            "L_chk:" (pi "bar.sync 0") (pi "ld.shared.u32 %r23, [%r17+2048]")
+            (pi "sub.u32 %r24, %r3, 1") (pi "setp.ne.u32 %p4, %r23, %r24") (pi "@%p4 bra L_done")
+            (pi "setp.eq.u32 %p5, %r0, 0")
+            (pi "@%p5 mad.lo.u32 %r22, %r3, %r101, %r1") (pi "@%p5 mul.wide.u32 %rd13, %r22, 4")
+            (pi "@%p5 add.u64 %rd14, %rd2, %rd13") (pi "@%p5 st.global.u32 [%rd14], 0")
+            (pi "and.b32 %r25, %r0, 31") (pi "shr.u32 %r26, %r0, 5")
+            (pi "mad.lo.u32 %r18, %r1, 32, %r25") (pi "mov.f32 %f50, 0f00000000")
+            (pi "setp.ge.u32 %p6, %r18, %r101") (pi "@%p6 bra L_s2_sm")
+            (pi "mov.u32 %r27, %r26") (pi "mad.lo.u32 %r28, %r27, %r101, %r18")
+            (pi "mul.wide.u32 %rd13, %r28, 4") (pi "add.u64 %rd15, %rd2, %rd13")
+            (pi "mul.wide.u32 %rd16, %r101, 64")
+            "L_s2_lp:" (pi "setp.ge.u32 %p7, %r27, %r3") (pi "@%p7 bra L_s2_sm")
+            (pi "ld.global.f32 %f51, [%rd15]") (pi "add.f32 %f50, %f50, %f51")
+            (pi "add.u32 %r27, %r27, 16") (pi "add.u64 %rd15, %rd15, %rd16") (pi "bra L_s2_lp")
+            "L_s2_sm:" (pi "shl.b32 %r29, %r0, 2") (pi "add.u32 %r29, %r29, %r17")
+            (pi "st.shared.f32 [%r29], %f50") (pi "bar.sync 0")
+            (pi "setp.ge.u32 %p1, %r0, 32") (pi "@%p1 bra L_done")
+            (pi "mad.lo.u32 %r18, %r1, 32, %r0") (pi "setp.ge.u32 %p1, %r18, %r101") (pi "@%p1 bra L_done")
+            (pi "shl.b32 %r19, %r0, 2") (pi "add.u32 %r19, %r19, %r17"))
+      (pk-cs-1k-fold16)
+      (list (pi "mul.wide.u32 %rd13, %r18, 4") (pi "add.u64 %rd15, %rd3, %rd13")
+            (pi "st.global.f32 [%rd15], %f50") "L_done:" (pi "ret") "}")))
+
+  ;; Single-pass deterministic 1-kernel colsum PTX entry for 16-bit dt (vc = 4 vectors = 32 cols/tile, 128 row lanes).
+  ;; Each CTA reduces its 128 row lanes via 3-step warp-shuffle + 16-warp smem fold into part[ctaid.y, cols]; the last
+  ;; CTA per column tile folds all splits in fixed order into out[cols] and resets its tile counter to 0.
+  (def- pk-cs-1k-ptx ((dt sym)) -> (list str)
+    (cat-lines
+      (list (pk-head (pk-cs-1k-name dt)
+                     (list (cons 'r "x") (cons 'w "part") (cons 'w "out")
+                           (cons 'u32 "rows") (cons 'u32 "cols") (cons 'u32 "rps"))
+                     512 2052)
+            (pk-cs-1k-guard)
+            (list (pi "mov.u32 %r0, %tid.x") (pi "mov.u32 %r1, %ctaid.x") (pi "mov.u32 %r2, %ctaid.y")
+                  (pi "mov.u32 %r3, %nctaid.y") (pi "and.b32 %r7, %r0, 3") (pi "shr.u32 %r8, %r0, 2")
+                  (pi "shr.u32 %r9, %r101, 3") (pi "mad.lo.u32 %r10, %r1, 4, %r7")
+                  (pi "mul.lo.u32 %r11, %r2, %r102") (pi "add.u32 %r12, %r11, %r102") (pi "min.u32 %r12, %r12, %r100"))
+            (for-n 8 (lambda ((h i64)) -> (list str) (list (pi (cat "mov.f32 " (rg "x" h) ", 0f00000000")))))
+            (list (pi "setp.ge.u32 %p0, %r10, %r9") (pi "@%p0 bra L_red")
+                  (pi "add.u32 %r13, %r11, %r8") (pi "shl.b32 %r14, %r101, 1")
+                  (pi "mul.wide.u32 %rd10, %r13, %r14") (pi "mul.wide.u32 %rd11, %r10, 16")
+                  (pi "add.u64 %rd10, %rd10, %rd11") (pi "add.u64 %rd10, %rd10, %rd1")
+                  (pi "mul.wide.u32 %rd12, %r14, 128") (pi "@%p29 bra L_cs_scalar")
+                  "L_tail:" (pi "setp.ge.u32 %p0, %r13, %r12") (pi "@%p0 bra L_red")
+                  (pi "ld.global.nc.L1::no_allocate.v4.u32 {%w0, %w1, %w2, %w3}, [%rd10]"))
+            (pk-sr-acc 'colsum dt 0)
+            (list (pi "add.u32 %r13, %r13, 128") (pi "add.u64 %rd10, %rd10, %rd12") (pi "bra L_tail"))
+            (pk-cs-1k-scalar dt)
+            (list "L_red:")
+            (pk-cs-1k-shfl 16) (pk-cs-1k-shfl 8) (pk-cs-1k-shfl 4)
+            (list (pi "and.b32 %r15, %r0, 31") (pi "shr.u32 %r16, %r0, 5") (pi "mov.u32 %r17, pk_smem")
+                  (pi "setp.ge.u32 %p1, %r15, 4") (pi "@%p1 bra L_b1")
+                  (pi "mad.lo.u32 %r18, %r16, 128, %r17") (pi "shl.b32 %r19, %r15, 5") (pi "add.u32 %r18, %r18, %r19")
+                  (pi "st.shared.v4.f32 [%r18], {%x0, %x1, %x2, %x3}")
+                  (pi "st.shared.v4.f32 [%r18+16], {%x4, %x5, %x6, %x7}")
+                  "L_b1:" (pi "bar.sync 0")
+                  (pi "setp.ge.u32 %p1, %r0, 32") (pi "@%p1 bra L_chk")
+                  (pi "mad.lo.u32 %r18, %r1, 32, %r0") (pi "setp.ge.u32 %p1, %r18, %r101") (pi "@%p1 bra L_ticket")
+                  (pi "shl.b32 %r19, %r0, 2") (pi "add.u32 %r19, %r19, %r17"))
+            (pk-cs-1k-fold16)
+            (list (pi "mad.lo.u32 %r21, %r2, %r101, %r18") (pi "mul.wide.u32 %rd13, %r21, 4")
+                  (pi "add.u64 %rd14, %rd2, %rd13") (pi "st.global.f32 [%rd14], %f50"))
+            (pk-cs-1k-last-cta))))
+
+  ;; Entry name of the single-pass 1-kernel colsum PTX kernel for 16-bit dt.
+  (def pk-cs-1k-name ((dt sym)) -> str
+    (cat "alien_pk_colsum_1k_" (str dt)))
+
+  ;; Block dimensions of pk-cs-1k (512 threads = 128 row lanes x 4 column vectors).
+  (def pk-cs-1k-block () -> (list i64) '(512 1 1))
+
+  ;; Split count gy of pk-cs-1k: targets ~432 CTAs (4 waves of 108 SMs, 100% SM occupancy at 512t),
+  ;; >= 128 rows/split, <= 1024 splits.
+  (def pk-cs-1k-splits ((rows i64) (cols i64)) -> i64
+    (let* ((gx (ceil-div cols 32))
+           (want (ceil-div 216 (if (fx< gx 1) 1 gx)))
+           (cap (ceil-div rows 128))
+           (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
+           (s1 (if (fx< s0 1) 1 s0))
+           (rps (ceil-div rows s1)))
+      (ceil-div rows rps)))
+
+  ;; Rows per split (rps scalar) of pk-cs-1k.
+  (def pk-cs-1k-rows-per-split ((rows i64) (cols i64)) -> i64
+    (ceil-div rows (pk-cs-1k-splits rows cols)))
+
+  ;; Workspace f32 element count for pk-cs-1k: gy * cols partials plus gx zero-initialized tile counters.
+  (def pk-cs-1k-part-elems ((rows i64) (cols i64)) -> i64
+    (fx+ (fx* (pk-cs-1k-splits rows cols) cols) (ceil-div cols 32)))
+
+  ;; Grid dimensions (gx, gy, 1) of pk-cs-1k.
+  (def pk-cs-1k-grid ((dt sym) (rows i64) (cols i64)) -> (list i64)
+    (if (pk-sr-ok-p dt rows cols)
+      (list (ceil-div cols 32) (pk-cs-1k-splits rows cols) 1)
+      (error (cat "pk-cs-1k-grid: unsupported " (str dt) " [" (str rows) ", " (str cols) "]"))))
+
+  ;; PTX module text of the single-pass 1-kernel colsum for 16-bit dt.
+  (def pk-cs-1k-module ((dt sym)) -> str
+    (if (half-dt-p dt) (pk-ptx-module (list (pk-cs-1k-ptx dt)))
+      (error (cat "pk-cs-1k-module: unsupported dtype " (str dt)))))
   ;; Parses and verifies a split-row / vec8 kernel AST, returning (ok . GirKernel) or (err . message).
   (def vec8-kernel-verified ((ast any)) -> (pair sym any)
     (let ((p (fe/parse-kernel ast)))
