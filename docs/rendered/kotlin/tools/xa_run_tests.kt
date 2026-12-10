@@ -1676,6 +1676,7 @@ fun xrtCompilerModules(): Any? {
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
         "src/xa_be_wasm_vec.aln",
+        "src/xa_be_wasm_diet.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2840,6 +2841,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             120L
         ),
         xrtCmdJob(
+            "p2b-wasm-diet-speed",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", null),
+            env,
+            wd,
+            120L
+        ),
+        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null),
@@ -3375,6 +3384,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 needCd,
                 "p2rtshake",
                 xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "p2b-compile-speed-quote",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p2bcsq",
+                xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", null),
                 envS
             )
         ),
