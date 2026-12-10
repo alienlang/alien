@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must account for implicit nil fallthrough in default-less cond inside a typed helper.
+(def- h ((x i64)) -> i64 (cond ((= x 1) 10)))
+(defmacro m () (h 1))
+(def main () (m))
