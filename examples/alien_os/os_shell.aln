@@ -240,7 +240,7 @@
          "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
          "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
          "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
-         "  capstone-boot | cap <subcmd>  Capstone V2 & V2.1 (boot, consent, export, vtpm-boot, ks-*, neg-*)\n"
+         "  capstone-boot | cap <subcmd>  Capstone V2/V2.1 & AOSW1 (boot, consent, export, vtpm-boot, ks-*, neg-*, aosw-*)\n"
          "  apps | run <app> [args]       List / run SDK apps (os, injected caps only)\n"
          "  tick [n] | reset | help"))
 

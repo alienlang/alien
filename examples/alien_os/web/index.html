@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'" />
   <meta name="referrer" content="no-referrer" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>AlienOS: Zero-Server WebAssembly Microkernel Demo</title>
   <link rel="stylesheet" href="./os_demo.css" />
 </head>
@@ -17,7 +17,9 @@
     <div id="stats-bar" class="stats-bar">Booting alien_os.wasm...</div>
   </header>
 
-  <section class="scenarios">
+  <section class="scenarios" aria-label="Interactive scenarios">
+    <button data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-commit export.log;; cap aosw-audit">AOSW1: Whole-OS Audit (20 Roots)</button>
+    <button class="danger" data-tab="capstone" data-cmds="cap vtpm-boot;; cap aosw-neg;; cap status">AOSW1: Negative Probes (ERR_WOS_*)</button>
     <button data-tab="capstone" data-cmds="cap boot;; cap consent sunset 450;; cap export h1 10.42.0.1 alien-pic;; cap status">Capstone V2: Boot + Consent + LAN Export</button>
     <button class="danger" data-tab="capstone" data-cmds="cap boot;; cap consent sunset 100;; cap consent sunset 450;; cap export h1 169.254.169.254 alien-pic;; cap export h1 10.42.0.1 alien-ai;; cap export h1 10.42.0.1 alien-pic;; cap export h1 10.42.0.1 alien-pic;; cap consent secret 450;; cap export h2 10.42.0.1 alien-pic;; cap status">Capstone V2: Replay / SSRF / Secret-Class-2 Attacks</button>
     <button data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-seal export.log;; cap ks-commit export.log;; cap status">Capstone V2.1: vTPM S0..S6 + KeystoreCap + AOSKBLK1 CoW</button>
@@ -36,7 +38,8 @@
       <div id="term-output" class="term-output"></div>
       <div class="term-input-row">
         <span class="prompt">alien-os&gt;</span>
-        <input id="cmd-input" type="text" placeholder="Type 'help', 'apps', 'run app-cat', 'ps', 'caps', 'uam-demo', 'crash nic'... (Tab completes)" autocomplete="off" />
+        <input id="cmd-input" type="text" placeholder="Type 'help' or 'cap aosw-audit'" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" />
+        <button id="cmd-send" type="button" class="cmd-send" aria-label="Run command">Run</button>
       </div>
     </section>
 
