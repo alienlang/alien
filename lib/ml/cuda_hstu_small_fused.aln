@@ -1,16 +1,28 @@
-;;; lib/ml/cuda_hstu_small_fused.aln -- Pure-PTX HSTU QKVU weight-pack & 4-way v4.f32 split kernels.
+;;; lib/ml/cuda_hstu_small_fused.aln -- Pure-PTX HSTU QKVU pack/split & fused training kernels.
 ;;;
 ;;; 100% pure (--caps none). Emits zero-spill, 0-stack, 0-bra.uni sm_80+ PTX kernels with
-;;; fail-closed 719 launch traps and +4B alignment fallbacks for small-batch HSTU inference:
-;;;   * hstu_pack_4w_colcat_f32: one-time setup kernel packing (Wq, Wk, Wv, Wu) [R, C] -> [R, 4*C].
-;;;   * hstu_split_qkvu_v4_f32: 4-rows-per-block 128-bit v4.f32 split [L, 4*C] -> (Q, K, V, U).
+;;; fail-closed 719 launch traps and +4B alignment fallbacks for small-batch HSTU inference & training:
+;;;   * hstu_pack_4w_colcat_f32: pack (Wq, Wk, Wv, Wu) [R, C] -> [R, 4*C].
+;;;   * hstu_split_qkvu_v4_f32: 4-rows/CTA v4.f32 split [L, 4*C] -> (Q, K, V, U).
+;;;   * hstu_cat_pk3_du_v4_f32: 4-rows/CTA v4.f32 concat packed [dQ;dK;dV] + dU -> [L, 4*C].
+;;;   * hstu_unpack_4dw_sgd_f32: 4-rows/CTA v4.f32 unpack dW4 [R, 4*C] + fused SGD on (Wq,Wk,Wv,Wu).
+;;;   * hstu_mul_pair_f32: fused v4.f32 da = dg*u and du = dg*a (single read of dg).
+;;;   * hstu_sgd_pair_f32: fused v4.f32 SGD update for two equal-sized weight matrices.
+;;;   * hstu_head_bwd_dx_f32: fused dz = prob*inv_l + negy and dx = dz * w10^T.
+;;;   * hstu_head_bwd_wsgd_f32: fused head weight/bias grad reduction + SGD update.
 
 (module ml.cuda_hstu_small_fused
   (export HstuKSpec make-hstukspec hstukspec-p hstukspec-name hstukspec-ptx hstukspec-threads
-          hstu-cdiv hstu-pack4w-args-ok-p hstu-split4-args-ok-p
-          hstu-pack4w-name hstu-split4-name
-          hstu-pack4w-ptx hstu-split4-ptx hstu-small-kernels
-          hstu-pack4w-launch-line hstu-split4-launch-line)
+          hstu-cdiv hstu-pack4w-args-ok-p hstu-split4-args-ok-p hstu-vecn-args-ok-p
+          hstu-head-args-ok-p
+          hstu-pack4w-name hstu-split4-name hstu-cat-pk3-name hstu-unpack-4dw-sgd-name
+          hstu-mul-pair-name hstu-sgd-pair-name hstu-head-bwd-dx-name hstu-head-bwd-wsgd-name
+          hstu-pack4w-ptx hstu-split4-ptx hstu-cat-pk3-ptx hstu-unpack-4dw-sgd-ptx
+          hstu-mul-pair-ptx hstu-sgd-pair-ptx hstu-head-bwd-dx-ptx hstu-head-bwd-wsgd-ptx
+          hstu-small-kernels
+          hstu-pack4w-launch-line hstu-split4-launch-line hstu-cat-pk3-launch-line
+          hstu-unpack-4dw-sgd-launch-line hstu-mul-pair-launch-line hstu-sgd-pair-launch-line
+          hstu-head-bwd-dx-launch-line hstu-head-bwd-wsgd-launch-line)
 
   ;; One PTX kernel specification: entry name, full PTX module text, and CTA thread count.
   (struct HstuKSpec (name str) (ptx str) (threads i64))
@@ -24,14 +36,29 @@
     (and (fx>= r 1) (fx<= r 65535)
          (fx>= c 1) (fx<= c 65535)))
 
-  ;; True when (L, C) satisfy the 4-way QKVU split launch and 32-bit wrap bounds.
+  ;; True when (L, C) satisfy the 4-way QKVU split/concat launch and 32-bit wrap bounds.
   (def hstu-split4-args-ok-p ((l i64) (c i64)) -> bool
     (and (fx>= l 1) (fx<= l 262140)
          (fx>= c 1) (fx<= c 268435455)))
 
+  ;; True when N satisfies the 1D vectorized mul-pair / sgd-pair launch bounds.
+  (def hstu-vecn-args-ok-p ((n i64)) -> bool
+    (and (fx>= n 1) (fx<= n 1073741820)))
+
+  ;; True when (L, D) satisfy the fused head backward launch bounds.
+  (def hstu-head-args-ok-p ((l i64) (d i64)) -> bool
+    (and (fx>= l 1) (fx<= l 262140)
+         (fx>= d 1) (fx<= d 65535)))
+
   ;; Canonical PTX entry names.
   (def hstu-pack4w-name () -> str "hstu_pack_4w_colcat_f32")
   (def hstu-split4-name () -> str "hstu_split_qkvu_v4_f32")
+  (def hstu-cat-pk3-name () -> str "hstu_cat_pk3_du_v4_f32")
+  (def hstu-unpack-4dw-sgd-name () -> str "hstu_unpack_4dw_sgd_f32")
+  (def hstu-mul-pair-name () -> str "hstu_mul_pair_f32")
+  (def hstu-sgd-pair-name () -> str "hstu_sgd_pair_f32")
+  (def hstu-head-bwd-dx-name () -> str "hstu_head_bwd_dx_f32")
+  (def hstu-head-bwd-wsgd-name () -> str "hstu_head_bwd_wsgd_f32")
 
   ;; Wraps PTX entry text in a valid sm_80 module header.
   (def- wrap-ptx ((body str)) -> str
@@ -147,10 +174,374 @@
         "S4_END:\n"
         "  ret;\n}\n")))
 
-  ;; Returns both HSTU small-batch fused PTX kernel specs to load once per session.
+  ;; Full PTX module concatenating packed [dQ;dK;dV] (3*L*C) and dU (L*C) into [L, 4*C] with v4.f32 + scalar fallback.
+  (def hstu-cat-pk3-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-cat-pk3-name) "(\n"
+        "  .param .u64 p_pk, .param .u64 p_pk_len,\n"
+        "  .param .u64 p_du, .param .u64 p_du_len,\n"
+        "  .param .u64 p_out, .param .u64 p_out_len,\n"
+        "  .param .u32 p_L, .param .u32 p_C\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<16>; .reg .b64 %rd<22>; .reg .f32 %f<6>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_L]; ld.param.u32 %r2, [p_C];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 262140; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 268435455; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.y; setp.gt.u32 %p1, %r3, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 2097152; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  mul.wide.u32 %rd10, %r1, %r2; shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd10, %rd10; add.u64 %rd12, %rd12, %rd10;\n"
+        "  ld.param.u64 %rd0, [p_pk]; ld.param.u64 %rd1, [p_pk_len]; setp.lt.u64 %p0, %rd1, %rd12; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_du]; ld.param.u64 %rd3, [p_du_len]; setp.lt.u64 %p0, %rd3, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_out]; ld.param.u64 %rd5, [p_out_len]; setp.lt.u64 %p0, %rd5, %rd11; @%p0 trap;\n"
+        "  mov.u32 %r4, %tid.x; shr.u32 %r9, %r4, 5; and.b32 %r10, %r4, 31;\n"
+        "  mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r9;\n"
+        "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra C4_END;\n"
+        "  or.b64 %rd13, %rd0, %rd2; or.b64 %rd13, %rd13, %rd4; and.b64 %rd13, %rd13, 15; setp.eq.u64 %p1, %rd13, 0;\n"
+        "  and.b32 %r5, %r2, 3; setp.eq.u32 %p2, %r5, 0; and.pred %p1, %p1, %p2;\n"
+        "  shl.b32 %r7, %r2, 2;\n"
+        "  mul.wide.u32 %rd18, %r3, %r7; shl.b64 %rd18, %rd18, 2; add.u64 %rd18, %rd4, %rd18;\n"
+        "  mul.wide.u32 %rd19, %r3, %r2; shl.b64 %rd19, %rd19, 2;\n"
+        "  cvt.u64.u32 %rd16, %r2; shl.b64 %rd16, %rd16, 2; shl.b64 %rd17, %rd10, 2;\n"
+        "  @!%p1 bra C4_SCALAR;\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; shl.b32 %r11, %r10, 2; add.u32 %r6, %r6, %r11;\n"
+        "  setp.ge.u32 %p0, %r6, %r2; @%p0 bra C4_END;\n"
+        "  cvt.u64.u32 %rd14, %r6; shl.b64 %rd14, %rd14, 2;\n"
+        "  add.u64 %rd15, %rd19, %rd14; add.u64 %rd20, %rd0, %rd15; add.u64 %rd21, %rd18, %rd14;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd20]; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd20, %rd20, %rd17; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd20]; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd20, %rd20, %rd17; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd20]; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd20, %rd2, %rd15; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd20]; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+        "  bra C4_END;\n"
+        "C4_SCALAR:\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; add.u32 %r6, %r6, %r10; mov.u32 %r12, 0;\n"
+        "C4_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r12, 4; @%p0 bra C4_END;\n"
+        "  setp.ge.u32 %p0, %r6, %r2; @%p0 bra C4_END;\n"
+        "  cvt.u64.u32 %rd14, %r6; shl.b64 %rd14, %rd14, 2;\n"
+        "  add.u64 %rd15, %rd19, %rd14; add.u64 %rd20, %rd0, %rd15; add.u64 %rd21, %rd18, %rd14;\n"
+        "  ld.global.f32 %f0, [%rd20]; st.global.f32 [%rd21], %f0;\n"
+        "  add.u64 %rd20, %rd20, %rd17; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd20]; st.global.f32 [%rd21], %f0;\n"
+        "  add.u64 %rd20, %rd20, %rd17; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd20]; st.global.f32 [%rd21], %f0;\n"
+        "  add.u64 %rd20, %rd2, %rd15; add.u64 %rd21, %rd21, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd20]; st.global.f32 [%rd21], %f0;\n"
+        "  add.u32 %r6, %r6, 32; add.u32 %r12, %r12, 1; bra C4_SLOOP;\n"
+        "C4_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module unpacking dW4 [R, 4*C] and applying fused SGD to 4 [R, C] weights with v4.f32 + scalar fallback.
+  (def hstu-unpack-4dw-sgd-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-unpack-4dw-sgd-name) "(\n"
+        "  .param .u64 p_dw4, .param .u64 p_dw4_len,\n"
+        "  .param .u64 p_w0, .param .u64 p_w0_len, .param .u64 p_w1, .param .u64 p_w1_len,\n"
+        "  .param .u64 p_w2, .param .u64 p_w2_len, .param .u64 p_w3, .param .u64 p_w3_len,\n"
+        "  .param .u64 p_nw0, .param .u64 p_nw0_len, .param .u64 p_nw1, .param .u64 p_nw1_len,\n"
+        "  .param .u64 p_nw2, .param .u64 p_nw2_len, .param .u64 p_nw3, .param .u64 p_nw3_len,\n"
+        "  .param .u32 p_R, .param .u32 p_C, .param .f32 p_neg_lr\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<16>; .reg .b64 %rd<30>; .reg .f32 %f<10>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_R]; ld.param.u32 %r2, [p_C]; ld.param.f32 %f9, [p_neg_lr];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 65535; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.y; setp.gt.u32 %p1, %r3, 16384; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 512; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  mul.wide.u32 %rd18, %r1, %r2; shl.b64 %rd19, %rd18, 2;\n"
+        "  ld.param.u64 %rd0, [p_dw4]; ld.param.u64 %rd20, [p_dw4_len]; setp.lt.u64 %p0, %rd20, %rd19; @%p0 trap;\n"
+        "  ld.param.u64 %rd1, [p_w0]; ld.param.u64 %rd20, [p_w0_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_w1]; ld.param.u64 %rd20, [p_w1_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd3, [p_w2]; ld.param.u64 %rd20, [p_w2_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_w3]; ld.param.u64 %rd20, [p_w3_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd5, [p_nw0]; ld.param.u64 %rd20, [p_nw0_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd6, [p_nw1]; ld.param.u64 %rd20, [p_nw1_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd7, [p_nw2]; ld.param.u64 %rd20, [p_nw2_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  ld.param.u64 %rd8, [p_nw3]; ld.param.u64 %rd20, [p_nw3_len]; setp.lt.u64 %p0, %rd20, %rd18; @%p0 trap;\n"
+        "  mov.u32 %r4, %tid.x; shr.u32 %r9, %r4, 5; and.b32 %r10, %r4, 31;\n"
+        "  mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r9;\n"
+        "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra U4_END;\n"
+        "  or.b64 %rd21, %rd0, %rd1; or.b64 %rd21, %rd21, %rd2; or.b64 %rd21, %rd21, %rd3; or.b64 %rd21, %rd21, %rd4;\n"
+        "  or.b64 %rd21, %rd21, %rd5; or.b64 %rd21, %rd21, %rd6; or.b64 %rd21, %rd21, %rd7; or.b64 %rd21, %rd21, %rd8;\n"
+        "  and.b64 %rd21, %rd21, 15; setp.eq.u64 %p1, %rd21, 0;\n"
+        "  and.b32 %r5, %r2, 3; setp.eq.u32 %p2, %r5, 0; and.pred %p1, %p1, %p2;\n"
+        "  shl.b32 %r7, %r2, 2;\n"
+        "  mul.wide.u32 %rd22, %r3, %r7; shl.b64 %rd22, %rd22, 2; add.u64 %rd22, %rd0, %rd22;\n"
+        "  mul.wide.u32 %rd23, %r3, %r2; shl.b64 %rd23, %rd23, 2;\n"
+        "  cvt.u64.u32 %rd24, %r2; shl.b64 %rd24, %rd24, 2;\n"
+        "  @!%p1 bra U4_SCALAR;\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; shl.b32 %r11, %r10, 2; add.u32 %r6, %r6, %r11;\n"
+        "  setp.ge.u32 %p0, %r6, %r2; @%p0 bra U4_END;\n"
+        "  cvt.u64.u32 %rd25, %r6; shl.b64 %rd25, %rd25, 2;\n"
+        "  add.u64 %rd26, %rd22, %rd25; add.u64 %rd27, %rd23, %rd25;\n"
+        "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, %rd1, %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n"
+        "  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n"
+        "  add.u64 %rd29, %rd5, %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3}; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, %rd2, %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n"
+        "  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n"
+        "  add.u64 %rd29, %rd6, %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3}; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, %rd3, %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n"
+        "  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n"
+        "  add.u64 %rd29, %rd7, %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3}; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd26]; add.u64 %rd28, %rd4, %rd27; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd28];\n"
+        "  fma.rn.f32 %f0,%f0,%f9,%f4; fma.rn.f32 %f1,%f1,%f9,%f5; fma.rn.f32 %f2,%f2,%f9,%f6; fma.rn.f32 %f3,%f3,%f9,%f7;\n"
+        "  add.u64 %rd29, %rd8, %rd27; st.global.v4.f32 [%rd29], {%f0,%f1,%f2,%f3}; bra U4_END;\n"
+        "U4_SCALAR:\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; add.u32 %r6, %r6, %r10; mov.u32 %r12, 0;\n"
+        "U4_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r12, 4; @%p0 bra U4_END; setp.ge.u32 %p0, %r6, %r2; @%p0 bra U4_END;\n"
+        "  cvt.u64.u32 %rd25, %r6; shl.b64 %rd25, %rd25, 2; add.u64 %rd26, %rd22, %rd25; add.u64 %rd27, %rd23, %rd25;\n"
+        "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, %rd1, %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n"
+        "  add.u64 %rd29, %rd5, %rd27; st.global.f32 [%rd29], %f0; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, %rd2, %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n"
+        "  add.u64 %rd29, %rd6, %rd27; st.global.f32 [%rd29], %f0; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, %rd3, %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n"
+        "  add.u64 %rd29, %rd7, %rd27; st.global.f32 [%rd29], %f0; add.u64 %rd26, %rd26, %rd24;\n"
+        "  ld.global.f32 %f0, [%rd26]; add.u64 %rd28, %rd4, %rd27; ld.global.f32 %f4, [%rd28]; fma.rn.f32 %f0,%f0,%f9,%f4;\n"
+        "  add.u64 %rd29, %rd8, %rd27; st.global.f32 [%rd29], %f0;\n"
+        "  add.u32 %r6, %r6, 32; add.u32 %r12, %r12, 1; bra U4_SLOOP;\n"
+        "U4_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module computing da = dg*u and du = dg*a in one pass with v4.f32 + scalar fallback.
+  (def hstu-mul-pair-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-mul-pair-name) "(\n"
+        "  .param .u64 p_dg, .param .u64 p_dg_len, .param .u64 p_u, .param .u64 p_u_len,\n"
+        "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_da, .param .u64 p_da_len,\n"
+        "  .param .u64 p_du, .param .u64 p_du_len, .param .u32 p_N\n"
+        ") {\n"
+        "  .reg .pred %p<5>; .reg .b32 %r<10>; .reg .b64 %rd<18>; .reg .f32 %f<16>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_N]; setp.eq.u32 %p0, %r1, 0; setp.gt.u32 %p1, %r1, 1073741820; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r2, %nctaid.x; setp.gt.u32 %p1, %r2, 2097152; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd10, %r1;\n"
+        "  ld.param.u64 %rd0, [p_dg]; ld.param.u64 %rd11, [p_dg_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd1, [p_u]; ld.param.u64 %rd11, [p_u_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_a]; ld.param.u64 %rd11, [p_a_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd3, [p_da]; ld.param.u64 %rd11, [p_da_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_du]; ld.param.u64 %rd11, [p_du_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2; or.b64 %rd12, %rd12, %rd3; or.b64 %rd12, %rd12, %rd4;\n"
+        "  and.b64 %rd12, %rd12, 15; setp.eq.u64 %p1, %rd12, 0;\n"
+        "  and.b32 %r3, %r1, 3; setp.eq.u32 %p2, %r3, 0; and.pred %p1, %p1, %p2;\n"
+        "  mov.u32 %r4, %ctaid.x; mov.u32 %r5, %tid.x;\n"
+        "  @!%p1 bra MP_SCALAR;\n"
+        "  shl.b32 %r6, %r4, 7; add.u32 %r6, %r6, %r5; shl.b32 %r6, %r6, 2;\n"
+        "  setp.ge.u32 %p0, %r6, %r1; @%p0 bra MP_END;\n"
+        "  cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;\n"
+        "  add.u64 %rd14, %rd0, %rd13; ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd14];\n"
+        "  add.u64 %rd14, %rd1, %rd13; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd14];\n"
+        "  add.u64 %rd14, %rd2, %rd13; ld.global.v4.f32 {%f8,%f9,%f10,%f11}, [%rd14];\n"
+        "  mul.f32 %f12,%f0,%f4; mul.f32 %f13,%f1,%f5; mul.f32 %f14,%f2,%f6; mul.f32 %f15,%f3,%f7;\n"
+        "  add.u64 %rd14, %rd3, %rd13; st.global.v4.f32 [%rd14], {%f12,%f13,%f14,%f15};\n"
+        "  mul.f32 %f12,%f0,%f8; mul.f32 %f13,%f1,%f9; mul.f32 %f14,%f2,%f10; mul.f32 %f15,%f3,%f11;\n"
+        "  add.u64 %rd14, %rd4, %rd13; st.global.v4.f32 [%rd14], {%f12,%f13,%f14,%f15}; bra MP_END;\n"
+        "MP_SCALAR:\n"
+        "  shl.b32 %r6, %r4, 9; add.u32 %r6, %r6, %r5; mov.u32 %r7, 0;\n"
+        "MP_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r7, 4; @%p0 bra MP_END; setp.ge.u32 %p0, %r6, %r1; @%p0 bra MP_END;\n"
+        "  cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;\n"
+        "  add.u64 %rd14, %rd0, %rd13; ld.global.f32 %f0, [%rd14];\n"
+        "  add.u64 %rd14, %rd1, %rd13; ld.global.f32 %f1, [%rd14];\n"
+        "  add.u64 %rd14, %rd2, %rd13; ld.global.f32 %f2, [%rd14];\n"
+        "  mul.f32 %f3, %f0, %f1; add.u64 %rd14, %rd3, %rd13; st.global.f32 [%rd14], %f3;\n"
+        "  mul.f32 %f4, %f0, %f2; add.u64 %rd14, %rd4, %rd13; st.global.f32 [%rd14], %f4;\n"
+        "  add.u32 %r6, %r6, 128; add.u32 %r7, %r7, 1; bra MP_SLOOP;\n"
+        "MP_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module applying SGD to two equal-sized f32 weight tensors in one pass with v4.f32 + scalar fallback.
+  (def hstu-sgd-pair-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-sgd-pair-name) "(\n"
+        "  .param .u64 p_w0, .param .u64 p_w0_len, .param .u64 p_g0, .param .u64 p_g0_len,\n"
+        "  .param .u64 p_w1, .param .u64 p_w1_len, .param .u64 p_g1, .param .u64 p_g1_len,\n"
+        "  .param .u64 p_nw0, .param .u64 p_nw0_len, .param .u64 p_nw1, .param .u64 p_nw1_len,\n"
+        "  .param .u32 p_N, .param .f32 p_neg_lr\n"
+        ") {\n"
+        "  .reg .pred %p<5>; .reg .b32 %r<10>; .reg .b64 %rd<18>; .reg .f32 %f<10>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_N]; ld.param.f32 %f9, [p_neg_lr];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.gt.u32 %p1, %r1, 1073741820; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r2, %nctaid.x; setp.gt.u32 %p1, %r2, 2097152; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd10, %r1;\n"
+        "  ld.param.u64 %rd0, [p_w0]; ld.param.u64 %rd11, [p_w0_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd1, [p_g0]; ld.param.u64 %rd11, [p_g0_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_w1]; ld.param.u64 %rd11, [p_w1_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd3, [p_g1]; ld.param.u64 %rd11, [p_g1_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_nw0]; ld.param.u64 %rd11, [p_nw0_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd5, [p_nw1]; ld.param.u64 %rd11, [p_nw1_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2; or.b64 %rd12, %rd12, %rd3;\n"
+        "  or.b64 %rd12, %rd12, %rd4; or.b64 %rd12, %rd12, %rd5; and.b64 %rd12, %rd12, 15; setp.eq.u64 %p1, %rd12, 0;\n"
+        "  and.b32 %r3, %r1, 3; setp.eq.u32 %p2, %r3, 0; and.pred %p1, %p1, %p2;\n"
+        "  mov.u32 %r4, %ctaid.x; mov.u32 %r5, %tid.x;\n"
+        "  @!%p1 bra SP_SCALAR;\n"
+        "  shl.b32 %r6, %r4, 7; add.u32 %r6, %r6, %r5; shl.b32 %r6, %r6, 2;\n"
+        "  setp.ge.u32 %p0, %r6, %r1; @%p0 bra SP_END;\n"
+        "  cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;\n"
+        "  add.u64 %rd14, %rd0, %rd13; ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd14];\n"
+        "  add.u64 %rd14, %rd1, %rd13; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd14];\n"
+        "  fma.rn.f32 %f0,%f4,%f9,%f0; fma.rn.f32 %f1,%f5,%f9,%f1; fma.rn.f32 %f2,%f6,%f9,%f2; fma.rn.f32 %f3,%f7,%f9,%f3;\n"
+        "  add.u64 %rd14, %rd4, %rd13; st.global.v4.f32 [%rd14], {%f0,%f1,%f2,%f3};\n"
+        "  add.u64 %rd14, %rd2, %rd13; ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd14];\n"
+        "  add.u64 %rd14, %rd3, %rd13; ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd14];\n"
+        "  fma.rn.f32 %f0,%f4,%f9,%f0; fma.rn.f32 %f1,%f5,%f9,%f1; fma.rn.f32 %f2,%f6,%f9,%f2; fma.rn.f32 %f3,%f7,%f9,%f3;\n"
+        "  add.u64 %rd14, %rd5, %rd13; st.global.v4.f32 [%rd14], {%f0,%f1,%f2,%f3}; bra SP_END;\n"
+        "SP_SCALAR:\n"
+        "  shl.b32 %r6, %r4, 9; add.u32 %r6, %r6, %r5; mov.u32 %r7, 0;\n"
+        "SP_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r7, 4; @%p0 bra SP_END; setp.ge.u32 %p0, %r6, %r1; @%p0 bra SP_END;\n"
+        "  cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;\n"
+        "  add.u64 %rd14, %rd0, %rd13; ld.global.f32 %f0, [%rd14]; add.u64 %rd14, %rd1, %rd13; ld.global.f32 %f1, [%rd14];\n"
+        "  fma.rn.f32 %f0, %f1, %f9, %f0; add.u64 %rd14, %rd4, %rd13; st.global.f32 [%rd14], %f0;\n"
+        "  add.u64 %rd14, %rd2, %rd13; ld.global.f32 %f0, [%rd14]; add.u64 %rd14, %rd3, %rd13; ld.global.f32 %f1, [%rd14];\n"
+        "  fma.rn.f32 %f0, %f1, %f9, %f0; add.u64 %rd14, %rd5, %rd13; st.global.f32 [%rd14], %f0;\n"
+        "  add.u32 %r6, %r6, 128; add.u32 %r7, %r7, 1; bra SP_SLOOP;\n"
+        "SP_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module fusing head backward dx[r, c] = (prob[r]*inv_l + negy[r]) * w10[c] with v4.f32 + scalar fallback.
+  (def hstu-head-bwd-dx-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-head-bwd-dx-name) "(\n"
+        "  .param .u64 p_prob, .param .u64 p_prob_len, .param .u64 p_negy, .param .u64 p_negy_len,\n"
+        "  .param .u64 p_w, .param .u64 p_w_len, .param .u64 p_dx, .param .u64 p_dx_len,\n"
+        "  .param .u32 p_L, .param .u32 p_D, .param .f32 p_inv_l\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<14>; .reg .b64 %rd<18>; .reg .f32 %f<8>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_L]; ld.param.u32 %r2, [p_D]; ld.param.f32 %f7, [p_inv_l];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 262140; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.y; setp.gt.u32 %p1, %r3, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 512; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd8, %r1; cvt.u64.u32 %rd9, %r2; mul.wide.u32 %rd10, %r1, %r2;\n"
+        "  ld.param.u64 %rd0, [p_prob]; ld.param.u64 %rd11, [p_prob_len]; setp.lt.u64 %p0, %rd11, %rd8; @%p0 trap;\n"
+        "  ld.param.u64 %rd1, [p_negy]; ld.param.u64 %rd11, [p_negy_len]; setp.lt.u64 %p0, %rd11, %rd8; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_w]; ld.param.u64 %rd11, [p_w_len]; setp.lt.u64 %p0, %rd11, %rd9; @%p0 trap;\n"
+        "  ld.param.u64 %rd3, [p_dx]; ld.param.u64 %rd11, [p_dx_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  mov.u32 %r4, %tid.x; shr.u32 %r5, %r4, 5; and.b32 %r6, %r4, 31;\n"
+        "  mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r5;\n"
+        "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra HDX_END;\n"
+        "  cvt.u64.u32 %rd12, %r3; shl.b64 %rd12, %rd12, 2;\n"
+        "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %f4, [%rd13];\n"
+        "  add.u64 %rd13, %rd1, %rd12; ld.global.f32 %f5, [%rd13];\n"
+        "  fma.rn.f32 %f6, %f4, %f7, %f5;\n"
+        "  mul.wide.u32 %rd14, %r3, %r2; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14;\n"
+        "  or.b64 %rd15, %rd2, %rd3; and.b64 %rd15, %rd15, 15; setp.eq.u64 %p1, %rd15, 0;\n"
+        "  and.b32 %r7, %r2, 3; setp.eq.u32 %p2, %r7, 0; and.pred %p1, %p1, %p2;\n"
+        "  @!%p1 bra HDX_SCALAR;\n"
+        "  mov.u32 %r8, %ctaid.x; shl.b32 %r8, %r8, 7; shl.b32 %r9, %r6, 2; add.u32 %r8, %r8, %r9;\n"
+        "  setp.ge.u32 %p0, %r8, %r2; @%p0 bra HDX_END;\n"
+        "  cvt.u64.u32 %rd16, %r8; shl.b64 %rd16, %rd16, 2;\n"
+        "  add.u64 %rd17, %rd2, %rd16; ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd17];\n"
+        "  mul.f32 %f0,%f0,%f6; mul.f32 %f1,%f1,%f6; mul.f32 %f2,%f2,%f6; mul.f32 %f3,%f3,%f6;\n"
+        "  add.u64 %rd17, %rd14, %rd16; st.global.v4.f32 [%rd17], {%f0,%f1,%f2,%f3}; bra HDX_END;\n"
+        "HDX_SCALAR:\n"
+        "  mov.u32 %r8, %ctaid.x; shl.b32 %r8, %r8, 7; add.u32 %r8, %r8, %r6; mov.u32 %r10, 0;\n"
+        "HDX_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r10, 4; @%p0 bra HDX_END; setp.ge.u32 %p0, %r8, %r2; @%p0 bra HDX_END;\n"
+        "  cvt.u64.u32 %rd16, %r8; shl.b64 %rd16, %rd16, 2;\n"
+        "  add.u64 %rd17, %rd2, %rd16; ld.global.f32 %f0, [%rd17]; mul.f32 %f0, %f0, %f6;\n"
+        "  add.u64 %rd17, %rd14, %rd16; st.global.f32 [%rd17], %f0;\n"
+        "  add.u32 %r8, %r8, 32; add.u32 %r10, %r10, 1; bra HDX_SLOOP;\n"
+        "HDX_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module fusing head weight/bias gradient reduction + SGD update (D+1 CTAs x 128 threads).
+  (def hstu-head-bwd-wsgd-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-head-bwd-wsgd-name) "(\n"
+        "  .param .u64 p_xl, .param .u64 p_xl_len,\n"
+        "  .param .u64 p_prob, .param .u64 p_prob_len, .param .u64 p_negy, .param .u64 p_negy_len,\n"
+        "  .param .u64 p_w10, .param .u64 p_w10_len, .param .u64 p_w11, .param .u64 p_w11_len,\n"
+        "  .param .u64 p_nw10, .param .u64 p_nw10_len, .param .u64 p_nw11, .param .u64 p_nw11_len,\n"
+        "  .param .u32 p_L, .param .u32 p_D, .param .f32 p_inv_l, .param .f32 p_neg_lr\n"
+        ") {\n"
+        "  .shared .align 4 .f32 sm[4];\n"
+        "  .reg .pred %p<5>; .reg .b32 %r<10>; .reg .b64 %rd<20>; .reg .f32 %f<10>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_L]; ld.param.u32 %r2, [p_D];\n"
+        "  ld.param.f32 %f8, [p_inv_l]; ld.param.f32 %f9, [p_neg_lr];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 262140; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 65536; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  cvt.u64.u32 %rd8, %r1; cvt.u64.u32 %rd9, %r2; mul.wide.u32 %rd10, %r1, %r2;\n"
+        "  ld.param.u64 %rd0, [p_xl]; ld.param.u64 %rd11, [p_xl_len]; setp.lt.u64 %p0, %rd11, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd1, [p_prob]; ld.param.u64 %rd11, [p_prob_len]; setp.lt.u64 %p0, %rd11, %rd8; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_negy]; ld.param.u64 %rd11, [p_negy_len]; setp.lt.u64 %p0, %rd11, %rd8; @%p0 trap;\n"
+        "  ld.param.u64 %rd3, [p_w10]; ld.param.u64 %rd11, [p_w10_len]; setp.lt.u64 %p0, %rd11, %rd9; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_w11]; ld.param.u64 %rd11, [p_w11_len]; setp.lt.u64 %p0, %rd11, 1; @%p0 trap;\n"
+        "  ld.param.u64 %rd5, [p_nw10]; ld.param.u64 %rd11, [p_nw10_len]; setp.lt.u64 %p0, %rd11, %rd9; @%p0 trap;\n"
+        "  ld.param.u64 %rd6, [p_nw11]; ld.param.u64 %rd11, [p_nw11_len]; setp.lt.u64 %p0, %rd11, 1; @%p0 trap;\n"
+        "  mov.u32 %r4, %ctaid.x; setp.gt.u32 %p0, %r4, %r2; @%p0 bra HW_END;\n"
+        "  mov.u32 %r5, %tid.x; mov.f32 %f0, 0f00000000; mov.u32 %r6, %r5;\n"
+        "  setp.eq.u32 %p2, %r4, %r2; @%p2 bra HW_BLOOP;\n"
+        "  cvt.u64.u32 %rd15, %r4; shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd0, %rd15;\n"
+        "HW_WLOOP:\n"
+        "  setp.ge.u32 %p0, %r6, %r1; @%p0 bra HW_RED;\n"
+        "  cvt.u64.u32 %rd12, %r6; shl.b64 %rd12, %rd12, 2;\n"
+        "  add.u64 %rd13, %rd1, %rd12; ld.global.f32 %f1, [%rd13];\n"
+        "  add.u64 %rd13, %rd2, %rd12; ld.global.f32 %f2, [%rd13];\n"
+        "  fma.rn.f32 %f3, %f1, %f8, %f2;\n"
+        "  mul.wide.u32 %rd14, %r6, %r2; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd15, %rd14;\n"
+        "  ld.global.f32 %f4, [%rd14]; fma.rn.f32 %f0, %f4, %f3, %f0;\n"
+        "  add.u32 %r6, %r6, 128; bra HW_WLOOP;\n"
+        "HW_BLOOP:\n"
+        "  setp.ge.u32 %p0, %r6, %r1; @%p0 bra HW_RED;\n"
+        "  cvt.u64.u32 %rd12, %r6; shl.b64 %rd12, %rd12, 2;\n"
+        "  add.u64 %rd13, %rd1, %rd12; ld.global.f32 %f1, [%rd13];\n"
+        "  add.u64 %rd13, %rd2, %rd12; ld.global.f32 %f2, [%rd13];\n"
+        "  fma.rn.f32 %f3, %f1, %f8, %f2; add.f32 %f0, %f0, %f3;\n"
+        "  add.u32 %r6, %r6, 128; bra HW_BLOOP;\n"
+        "HW_RED:\n"
+        "  shfl.sync.down.b32 %f1, %f0, 16, 31, 0xffffffff; add.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.down.b32 %f1, %f0, 8, 31, 0xffffffff; add.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.down.b32 %f1, %f0, 4, 31, 0xffffffff; add.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.down.b32 %f1, %f0, 2, 31, 0xffffffff; add.f32 %f0, %f0, %f1;\n"
+        "  shfl.sync.down.b32 %f1, %f0, 1, 31, 0xffffffff; add.f32 %f0, %f0, %f1;\n"
+        "  and.b32 %r7, %r5, 31; shr.u32 %r8, %r5, 5;\n"
+        "  setp.ne.u32 %p0, %r7, 0; @%p0 bra HW_SYNC;\n"
+        "  shl.b32 %r8, %r8, 2; mov.u32 %r9, sm; add.u32 %r9, %r9, %r8; st.shared.f32 [%r9], %f0;\n"
+        "HW_SYNC:\n"
+        "  bar.sync 0;\n"
+        "  setp.ne.u32 %p0, %r5, 0; @%p0 bra HW_END;\n"
+        "  ld.shared.f32 %f0, [sm]; ld.shared.f32 %f1, [sm+4]; add.f32 %f0, %f0, %f1;\n"
+        "  ld.shared.f32 %f2, [sm+8]; ld.shared.f32 %f3, [sm+12]; add.f32 %f2, %f2, %f3;\n"
+        "  add.f32 %f0, %f0, %f2;\n"
+        "  @%p2 bra HW_STB;\n"
+        "  cvt.u64.u32 %rd12, %r4; shl.b64 %rd12, %rd12, 2;\n"
+        "  add.u64 %rd13, %rd3, %rd12; ld.global.f32 %f1, [%rd13]; fma.rn.f32 %f0, %f0, %f9, %f1;\n"
+        "  add.u64 %rd13, %rd5, %rd12; st.global.f32 [%rd13], %f0; bra HW_END;\n"
+        "HW_STB:\n"
+        "  ld.global.f32 %f1, [%rd4]; fma.rn.f32 %f0, %f0, %f9, %f1; st.global.f32 [%rd6], %f0;\n"
+        "HW_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Returns all 8 HSTU small-batch fused PTX kernel specs to load once per session.
   (def hstu-small-kernels () -> (list HstuKSpec)
     (list (make-hstukspec (hstu-pack4w-name) (hstu-pack4w-ptx) 128)
-          (make-hstukspec (hstu-split4-name) (hstu-split4-ptx) 128)))
+          (make-hstukspec (hstu-split4-name) (hstu-split4-ptx) 128)
+          (make-hstukspec (hstu-cat-pk3-name) (hstu-cat-pk3-ptx) 128)
+          (make-hstukspec (hstu-unpack-4dw-sgd-name) (hstu-unpack-4dw-sgd-ptx) 128)
+          (make-hstukspec (hstu-mul-pair-name) (hstu-mul-pair-ptx) 128)
+          (make-hstukspec (hstu-sgd-pair-name) (hstu-sgd-pair-ptx) 128)
+          (make-hstukspec (hstu-head-bwd-dx-name) (hstu-head-bwd-dx-ptx) 128)
+          (make-hstukspec (hstu-head-bwd-wsgd-name) (hstu-head-bwd-wsgd-ptx) 128)))
 
   ;; Formats a KERNEL_LAUNCH line for packing 4 [R, C] weights into [R, 4*C].
   (def hstu-pack4w-launch-line ((kid i64) (w0 str) (w1 str) (w2 str) (w3 str) (out str)
@@ -168,4 +559,56 @@
       (error "hstu-split4-launch-line: invalid (L, C)")
       (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv c 128)) " " (str (hstu-cdiv l 4)) " 1 128 1 1 0 7 "
            "r:f32:" inref " w:f32:" qref " w:f32:" kref " w:f32:" vref " w:f32:" uref " "
-           "s:u32:" (str l) " s:u32:" (str c)))))
+           "s:u32:" (str l) " s:u32:" (str c))))
+
+  ;; Formats a KERNEL_LAUNCH line for concatenating packed [dQ;dK;dV] + dU into [L, 4*C].
+  (def hstu-cat-pk3-launch-line ((kid i64) (pkref str) (duref str) (outref str) (l i64) (c i64)) -> str
+    (if (not (hstu-split4-args-ok-p l c))
+      (error "hstu-cat-pk3-launch-line: invalid (L, C)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv c 128)) " " (str (hstu-cdiv l 4)) " 1 128 1 1 0 5 "
+           "r:f32:" pkref " r:f32:" duref " w:f32:" outref " s:u32:" (str l) " s:u32:" (str c))))
+
+  ;; Formats a KERNEL_LAUNCH line for unpacking dW4 [R, 4*C] and applying SGD to 4 [R, C] weights.
+  (def hstu-unpack-4dw-sgd-launch-line ((kid i64) (dw4 str) (w0 str) (w1 str) (w2 str) (w3 str)
+                                        (nw0 str) (nw1 str) (nw2 str) (nw3 str)
+                                        (r i64) (c i64) (neg-lr str)) -> str
+    (if (not (hstu-pack4w-args-ok-p r c))
+      (error "hstu-unpack-4dw-sgd-launch-line: invalid (R, C)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv c 128)) " " (str (hstu-cdiv r 4)) " 1 128 1 1 0 12 "
+           "r:f32:" dw4 " r:f32:" w0 " r:f32:" w1 " r:f32:" w2 " r:f32:" w3 " "
+           "w:f32:" nw0 " w:f32:" nw1 " w:f32:" nw2 " w:f32:" nw3 " "
+           "s:u32:" (str r) " s:u32:" (str c) " s:f32:" neg-lr)))
+
+  ;; Formats a KERNEL_LAUNCH line for fused da = dg*u, du = dg*a.
+  (def hstu-mul-pair-launch-line ((kid i64) (dg str) (u str) (a str) (da str) (du str) (n i64)) -> str
+    (if (not (hstu-vecn-args-ok-p n))
+      (error "hstu-mul-pair-launch-line: invalid N")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv n 512)) " 1 1 128 1 1 0 6 "
+           "r:f32:" dg " r:f32:" u " r:f32:" a " w:f32:" da " w:f32:" du " s:u32:" (str n))))
+
+  ;; Formats a KERNEL_LAUNCH line for fused SGD on two equal-sized weight tensors.
+  (def hstu-sgd-pair-launch-line ((kid i64) (w0 str) (g0 str) (w1 str) (g1 str) (nw0 str) (nw1 str)
+                                  (n i64) (neg-lr str)) -> str
+    (if (not (hstu-vecn-args-ok-p n))
+      (error "hstu-sgd-pair-launch-line: invalid N")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv n 512)) " 1 1 128 1 1 0 8 "
+           "r:f32:" w0 " r:f32:" g0 " r:f32:" w1 " r:f32:" g1 " w:f32:" nw0 " w:f32:" nw1 " "
+           "s:u32:" (str n) " s:f32:" neg-lr)))
+
+  ;; Formats a KERNEL_LAUNCH line for fused head backward dx = (prob*inv_l + negy) * w10^T.
+  (def hstu-head-bwd-dx-launch-line ((kid i64) (prob str) (negy str) (w str) (dx str)
+                                     (l i64) (d i64) (inv-l str)) -> str
+    (if (not (hstu-head-args-ok-p l d))
+      (error "hstu-head-bwd-dx-launch-line: invalid (L, D)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv d 128)) " " (str (hstu-cdiv l 4)) " 1 128 1 1 0 7 "
+           "r:f32:" prob " r:f32:" negy " r:f32:" w " w:f32:" dx " "
+           "s:u32:" (str l) " s:u32:" (str d) " s:f32:" inv-l)))
+
+  ;; Formats a KERNEL_LAUNCH line for fused head weight/bias grad reduction + SGD update.
+  (def hstu-head-bwd-wsgd-launch-line ((kid i64) (xl str) (prob str) (negy str) (w10 str) (w11 str)
+                                       (nw10 str) (nw11 str) (l i64) (d i64) (inv-l str) (neg-lr str)) -> str
+    (if (not (hstu-head-args-ok-p l d))
+      (error "hstu-head-bwd-wsgd-launch-line: invalid (L, D)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (fx+ d 1)) " 1 1 128 1 1 0 11 "
+           "r:f32:" xl " r:f32:" prob " r:f32:" negy " r:f32:" w10 " r:f32:" w11 " "
+           "w:f32:" nw10 " w:f32:" nw11 " s:u32:" (str l) " s:u32:" (str d) " s:f32:" inv-l " s:f32:" neg-lr))))
