@@ -1384,6 +1384,7 @@ private fun xaAcrReactorCoreSigs(): Any? {
         listOf("rt_acr_reactor_heap_down", listOf("i64", "i64", "i64", "i64", "i64"), null),
         listOf("rt_acr_reactor_heap_push", listOf("i64", "i64"), listOf("i64")),
         listOf("rt_acr_reactor_heap_remove", listOf("i64", "i64"), null),
+        listOf("rt_acr_reactor_epoll_repoll", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
         listOf("rt_acr_reactor_poll_shard_ex", listOf("i64", "i64", "i64", "i64", "i64", "i64"), null),
         listOf("rt_acr_reactor_poll_shard", listOf("i64", "i64", "i64", "i64", "i64"), null),
         listOf("rt_acr_reactor_steal_poll_peers", listOf("i64", "i64", "i64", "i64"), null),
@@ -1425,6 +1426,11 @@ private fun xaAcrReactorCoreSigs(): Any? {
         listOf("rt_acr_tcp_fd_publish_kind", listOf("i64", "i64"), listOf("val")),
         listOf(
             "rt_acr_reactor_wait_park",
+            listOf("i64", "i64", "i64", "i64", "i64", "i64"),
+            listOf("i64")
+        ),
+        listOf(
+            "rt_acr_reactor_wait_park_fast",
             listOf("i64", "i64", "i64", "i64", "i64", "i64"),
             listOf("i64")
         ),

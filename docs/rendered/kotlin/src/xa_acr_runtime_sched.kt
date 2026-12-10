@@ -95,11 +95,7 @@ private fun xaAcrRtSchedInitTc(): Any? {
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_node_id")), 0L)
                     )
                 ),
-                listOf(
-                    "if",
-                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 63392L)), 0L), 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 63392L)), 0L, 0L)
-                ),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 63392L)), 0L, 0L),
                 listOf("store", "i64", "tp", 0L, "tc"),
                 listOf(
                     "store",
@@ -1527,7 +1523,7 @@ private fun xaAcrRtSchedHandoff(): Any? {
                             ),
                             listOf("store", "i64", listOf("i64->ptr", "w"), 88L, "next"),
                             listOf("store", "i64", listOf("i64->ptr", "w"), 96L, "act"),
-                            listOf("store", "i64", listOf("i64->ptr", "w"), 120L, listOf("+", "streak", 1L)),
+                            listOf("store-rel", "i64", listOf("i64->ptr", "w"), 120L, listOf("+", "streak", 1L)),
                             listOf(
                                 "call-void",
                                 "rt_acr_ctx_switch",
@@ -2819,7 +2815,7 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                         "and",
                         listOf("!=", "act", 0L),
                         listOf("==", "sim", 0L),
-                        listOf("or", listOf("==", listOf("and", "tk", 7L), 0L), listOf(">=", "streak", 8L)),
+                        listOf("or", listOf("==", listOf("and", "tk", 7L), 0L), listOf(">=", "streak", 32L)),
                         listOf(
                             "!=",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_reactor_wshards")), 0L),
@@ -4258,78 +4254,82 @@ private fun xaAcrRtSchedIoAndSim(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "while",
+                "let",
+                listOf(listOf("oa_p", "i64", listOf("ptr->i64", listOf("alloca", 8L)))),
                 listOf(
-                    "==",
+                    "while",
                     listOf(
-                        "if",
-                        listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
-                        0L,
-                        listOf("xchg", "i64", listOf("i64->ptr", "act"), 216L, 0L)
-                    ),
-                    0L
-                ),
-                listOf(
-                    "if",
-                    listOf("<", listOf("load", "i64", listOf("i64->ptr", "act"), 8L), 0L),
-                    listOf(
-                        "progn",
-                        listOf("call-void", "rt_acr_sim_release"),
-                        listOf("sys-void", "futex", listOf("+", "act", 216L), 128L, 0L, 0L, 0L, 0L)
-                    ),
-                    listOf(
-                        "let*",
-                        listOf(
-                            listOf("tc", "i64", listOf("tc-load", "base")),
-                            listOf("w", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122896L)), 0L)),
-                            listOf("streak", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 120L)),
-                            listOf("handed", "i64", 0L)
-                        ),
-                        xaAcrClParkIoHandoffForm(),
+                        "==",
                         listOf(
                             "if",
-                            listOf("==", "handed", 0L),
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
+                            0L,
+                            listOf("xchg", "i64", listOf("i64->ptr", "act"), 216L, 0L)
+                        ),
+                        0L
+                    ),
+                    listOf(
+                        "if",
+                        listOf("<", listOf("load", "i64", listOf("i64->ptr", "act"), 8L), 0L),
+                        listOf(
+                            "progn",
+                            listOf("call-void", "rt_acr_sim_release"),
+                            listOf("sys-void", "futex", listOf("+", "act", 216L), 128L, 0L, 0L, 0L, 0L)
+                        ),
+                        listOf(
+                            "let*",
                             listOf(
-                                "let",
-                                listOf(
-                                    listOf("sched_rsp", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 40L)),
-                                    listOf("sched_tc", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 48L))
-                                ),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122928L)), 0L, 5L),
-                                listOf("call-void", "rt_acr_ctx_switch", listOf("+", "act", 24L), "sched_rsp", "sched_tc"),
+                                listOf("tc", "i64", listOf("tc-load", "base")),
+                                listOf("w", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122896L)), 0L)),
+                                listOf("streak", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 120L)),
+                                listOf("handed", "i64", 0L)
+                            ),
+                            xaAcrClParkIoHandoffForm(),
+                            listOf(
+                                "if",
+                                listOf("==", "handed", 0L),
                                 listOf(
                                     "let",
                                     listOf(
-                                        listOf(
-                                            "w2",
-                                            "i64",
-                                            listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122896L)), 0L)
-                                        )
+                                        listOf("sched_rsp", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 40L)),
+                                        listOf("sched_tc", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 48L))
                                     ),
+                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122928L)), 0L, 5L),
+                                    listOf("call-void", "rt_acr_ctx_switch", listOf("+", "act", 24L), "sched_rsp", "sched_tc"),
                                     listOf(
-                                        "if",
-                                        listOf("!=", "w2", 0L),
+                                        "let",
                                         listOf(
-                                            "let",
-                                            listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "w2"), 96L))),
                                             listOf(
-                                                "if",
-                                                listOf("!=", "prev", 0L),
+                                                "w2",
+                                                "i64",
+                                                listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122896L)), 0L)
+                                            )
+                                        ),
+                                        listOf(
+                                            "if",
+                                            listOf("!=", "w2", 0L),
+                                            listOf(
+                                                "let",
+                                                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "w2"), 96L))),
                                                 listOf(
-                                                    "progn",
-                                                    listOf("store", "i64", listOf("i64->ptr", "w2"), 96L, 0L),
-                                                    listOf("store-rel", "i64", listOf("i64->ptr", "prev"), 64L, 0L)
+                                                    "if",
+                                                    listOf("!=", "prev", 0L),
+                                                    listOf(
+                                                        "progn",
+                                                        listOf("store", "i64", listOf("i64->ptr", "w2"), 96L, 0L),
+                                                        listOf("store-rel", "i64", listOf("i64->ptr", "prev"), 64L, 0L)
+                                                    )
                                                 )
                                             )
                                         )
                                     )
                                 )
+                            ),
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", "act"), 128L), 0L),
+                                listOf("progn", listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 0L), listOf("break"))
                             )
-                        ),
-                        listOf(
-                            "if",
-                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", "act"), 128L), 0L),
-                            listOf("progn", listOf("store", "i64", listOf("i64->ptr", "act"), 128L, 0L), listOf("break"))
                         )
                     )
                 )

@@ -504,29 +504,34 @@
                           (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0 pins)))))))
               (store-rel i64 (i64->ptr tp) 0 tbl)))
           (call-void "rt_spin_unlock" init_lk)
-          (let ((i i64 0)
+          (let ((start i64 (and fd 4095))
+                (step i64 0)
                 (h i64 -1))
-            (while (< i 4096)
-              (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" i))
-                    (ep i64 (+ tbl (shl i 6))))
-                (call-void "rt_spin_lock" lk)
-                (if (== (load i64 (i64->ptr ep) 8) 0)
-                  (let ((gen i64 (and (+ (load i64 (i64->ptr ep) 0) 1) 281474976710655)))
-                    (if (== gen 0) (set! gen 1))
-                    (store i64 (i64->ptr ep) 0 gen)
-                    ;; +16: TCP drain token or UDP backend seal; +24: socket kind; +32/+40:
-                    ;; retired-ring FIFO/spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
-                    (call-void "rt_acr_upb_spill_drop" ep)
-                    (store i64 (i64->ptr ep) 16 0)
-                    (store i64 (i64->ptr ep) 24 kind)
-                    ;; A new handle starts with one owner for both TLS directions.
-                    (store i64 (i64->ptr ep) 48 0)
-                    (store i64 (i64->ptr ep) 56 0)
-                    (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
-                    (set! h (or i (shl gen 12)))))
-                (call-void "rt_spin_unlock" lk))
+            ;; Probe directly at fd & 4095 first (OS fds are unique) with an unlocked empty precheck so concurrent
+            ;; acceptors spread across distinct stripes in O(1) without contending on occupied slots.
+            (while (< step 4096)
+              (let* ((i i64 (and (+ start step) 4095))
+                     (ep i64 (+ tbl (shl i 6))))
+                (if (== (load-acq i64 (i64->ptr ep) 8) 0)
+                  (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" i)))
+                    (call-void "rt_spin_lock" lk)
+                    (if (== (load i64 (i64->ptr ep) 8) 0)
+                      (let ((gen i64 (and (+ (load i64 (i64->ptr ep) 0) 1) 281474976710655)))
+                        (if (== gen 0) (set! gen 1))
+                        (store i64 (i64->ptr ep) 0 gen)
+                        ;; +16: TCP drain token or UDP backend seal; +24: socket kind; +32/+40:
+                        ;; retired-ring FIFO/spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                        (call-void "rt_acr_upb_spill_drop" ep)
+                        (store i64 (i64->ptr ep) 16 0)
+                        (store i64 (i64->ptr ep) 24 kind)
+                        ;; A new handle starts with one owner for both TLS directions.
+                        (store i64 (i64->ptr ep) 48 0)
+                        (store i64 (i64->ptr ep) 56 0)
+                        (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
+                        (set! h (or i (shl gen 12)))))
+                    (call-void "rt_spin_unlock" lk))))
               (if (>= h 0) (break))
-              (set! i (+ i 1)))
+              (set! step (+ step 1)))
             (if (< h 0)
               (progn (sys-void close fd) (ret (nil))))
             (ret (fix-word (shl h 3)))))))
@@ -599,15 +604,28 @@
                 (ret -1))
               (if (!= (load-acq i64 (i64->ptr ep) 0) want_gen)
                 (ret -1))
-              ;; Stream handles (kind == 1) promote to zero-RMW hazard pinning (bit 18 = PINNED_EVER) after 4 CAS
-              ;; borrows (tracked in bits 52..54 of +8), so short-lived connections, listeners and UDP never pay
-              ;; sys_membarrier on close while keep-alive streams enter the pinned fast path on request 3+.
+              ;; Stream handles (kind == 1) promote to zero-RMW hazard pinning (bit 18 = PINNED_EVER, immutable
+              ;; owner worker id+1 in bits 55..61) after 4 CAS borrows (bits 52..54), waiting for the socket's
+              ;; home shard to match the calling worker (so migrating actors never pin onto the acceptor's worker);
+              ;; unhomed streams that never park promote on borrow 6 (bc == 5).
               (let ((nxt i64 (+ st 1048576)))
                 (if (and (== (and st 262144) 0)
                          (== (load i64 (i64->ptr ep) 24) 1)
                          (!= (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0) 0))
                   (let ((bc i64 (and (shr st 52) 7)))
-                    (set! nxt (if (< bc 4) (+ nxt 4503599627370496) (or nxt 262144)))))
+                    (if (< bc 4)
+                      (set! nxt (+ nxt 4503599627370496))
+                      (let ((cw_p i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+                        (if (!= cw_p 0)
+                          (let* ((ow i64 (+ (load i64 (i64->ptr cw_p) 72) 1))
+                                 (rfd i64 (- (and st 131071) 1))
+                                 (fdst_p i64 (if (u< rfd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+                                 (cell i64 (if (!= fdst_p 0) (and (load-acq i64 (i64->ptr (+ (+ fdst_p 16) (shl rfd 6))) 0) 255) 0)))
+                            (if (and (> ow 0) (<= ow 64))
+                              (if (or (== cell ow) (and (== cell 0) (>= bc 5)))
+                                (set! nxt (or nxt (or 262144 (shl ow 55))))
+                                (if (and (== cell 0) (< bc 5))
+                                  (set! nxt (+ nxt 4503599627370496)))))))))))
                 (let-mv ((seen i64) (ok b1))
                   (cas i64 (i64->ptr ep) 8 st nxt)
                   (if ok
@@ -643,17 +661,19 @@
                   (progn
                     ;; The stripe excludes both UDP spill readers and ring retirement publishing here.
                     (if (== (load i64 (i64->ptr ep) 24) 2) (call-void "rt_acr_upb_spill_drop" ep))
-                    (set! was_pinned (and st 262144))
+                    (set! was_pinned (if (!= (and st 262144) 0) (and (shr st 55) 127) 0))
                     (set! fd_res (- (and st 131071) 1))
                     (set! done 1))))))
           (call-void "rt_spin_unlock" lk)
-          ;; With CLOSING published and the closer's ref pinning the slot, only handles that promoted PINNED_EVER
-          ;; can ever have active worker hazard pins. Check membarrier's return value and fail closed on error.
-          (if (!= was_pinned 0)
-            (let ((pins i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0)))
-              (if (!= pins 0)
-                (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-                  (if (> nw 0)
+          ;; Only the single promoted owner worker (was_pinned == wid+1) can ever hold a hazard pin for h.
+          ;; When closing on that exact worker thread, no concurrent pinned read/write is possible (0 membarrier);
+          ;; cross-worker or main-thread closes run PRIVATE_EXPEDITED membarrier and drain only that owner's pin slot.
+          (if (and (> was_pinned 0) (<= was_pinned 64))
+            (let* ((cw_c i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
+                   (my_ow i64 (if (!= cw_c 0) (+ (load i64 (i64->ptr cw_c) 72) 1) 0)))
+              (if (!= was_pinned my_ow)
+                (let ((pins i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0)))
+                  (if (!= pins 0)
                     (progn
                       (if (< (call "rt_acr_sys_membarrier" 8 0) 0)
                         (let ((ts i64 (ptr->i64 (alloca 16))))
@@ -663,17 +683,13 @@
                           (store i64 (i64->ptr ts) 0 0)
                           (store i64 (i64->ptr ts) 8 1000000)
                           (sys-void nanosleep ts 0)))
-                      (let ((i i64 0)
-                            (lim i64 (if (> nw 64) 64 nw)))
-                        (while (< i lim)
-                          (let ((ps i64 (+ pins (shl i 6)))
-                                (sp i64 0))
-                            (while (== (load-acq i64 (i64->ptr ps) 0) h)
-                              (set! sp (+ sp 1))
-                              (if (>= sp 1024)
-                                (progn (sys-void sched_yield) (set! sp 0))
-                                (spin-hint))))
-                          (set! i (+ i 1))))))))))
+                      (let ((ps i64 (+ pins (shl (- was_pinned 1) 6)))
+                            (sp i64 0))
+                        (while (== (load-acq i64 (i64->ptr ps) 0) h)
+                          (set! sp (+ sp 1))
+                          (if (>= sp 1024)
+                            (progn (sys-void sched_yield) (set! sp 0))
+                            (spin-hint))))))))))
           (ret fd_res))))
     ))
 
@@ -1046,13 +1062,36 @@
                       (tailcall "rt_acr_tcp_fd_publish_stream" fd)))
                   (sys-void close fd)
                   (ret (nil)))))))))
+    ))
 
+;; Emit the TCP read entry point with direct worker-pinned fast dispatch.
+(def- xa-acr-reactor-tcp-read-entry-routines ()
+  '(
     ;; Non-blocking IPv4 TCP read up to max_bytes_val bytes with timeout_ms_val (<0 = infinite).
-    ;; Returns Alien string ("" on peer EOF, nil on local close/timeout/error). A green actor reads into its worker's
-    ;; scratch region; a thread with no ACR worker (native main, an --acr --lib host thread) reads into its own stack.
+    ;; Returns Alien string ("" on peer EOF, nil on local close/timeout/error). A green actor dispatches
+    ;; promoted handles straight to rt_acr_tcp_read_pinned (skipping rt_acr_tcp_read_core); a thread with no
+    ;; ACR worker (native main, an --acr --lib host thread) reads into its own stack.
     (routine "rt_acr_tcp_read" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
-      (if (== (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 0)
-        (tailcall "rt_acr_tcp_read_stk" fd_val max_bytes_val timeout_ms_val)
+      (let ((cw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+        (if (== cw 0)
+          (tailcall "rt_acr_tcp_read_stk" fd_val max_bytes_val timeout_ms_val))
+        (let ((fw i64 (val->i64 fd_val))
+              (mw i64 (val->i64 max_bytes_val))
+              (tw i64 (val->i64 timeout_ms_val)))
+          (if (== (and (or (or fw mw) tw) 7) 0)
+            (let ((max_b i64 (sar mw 3))
+                  (th i64 (sar fw 3)))
+              (if (and (> max_b 0) (<= max_b 65536) (>= th 4096) (u< th 1152921504606846976)
+                       (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 0))
+                (let ((pins i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0))
+                      (tbl_p i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                  (if (and (!= pins 0) (!= tbl_p 0))
+                    (let ((st0 i64 (load-acq i64 (i64->ptr (+ tbl_p (shl (and th 4095) 6))) 8)))
+                      (if (and (!= (and st0 262144) 0)
+                               (== (and (shr st0 55) 127) (+ (load i64 (i64->ptr cw) 72) 1)))
+                        (progn
+                          (call-void "rt_w1s_chk_cap" 8)
+                          (tailcall "rt_acr_tcp_read_pinned" th max_b (sar tw 3) pins))))))))))
         (tailcall "rt_acr_tcp_read_core" fd_val max_bytes_val timeout_ms_val 0)))
     ))
 
@@ -1114,16 +1153,17 @@
                    (>= th 4096) (u< th 1152921504606846976))
             (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
               (if (== tbl 0) (ret (nil)))
-              (let ((ep i64 (+ tbl (shl (and th 4095) 6))))
-                (if (!= (and (load-acq i64 (i64->ptr ep) 8) 262144) 0)
-                  (let ((ps i64 (+ pins (shl (load i64 (i64->ptr cw) 72) 6))))
-                    (store-rel i64 (i64->ptr ps) 0 th)
-                    (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
-                      ;; Mask 393216 (CLOSING=131072 | PINNED_EVER=262144) == 262144 verifies open and promoted.
-                      (if (or (== (and st 131071) 0)
-                              (!= (and st 393216) 262144)
-                              (!= (load-acq i64 (i64->ptr ep) 0) (shr th 12)))
-                        (progn (store-rel i64 (i64->ptr ps) 0 0) (ret (nil))))
+              (let* ((wid i64 (load i64 (i64->ptr cw) 72))
+                     (ep i64 (+ tbl (shl (and th 4095) 6)))
+                     (ps i64 (+ pins (shl wid 6))))
+                (store-rel i64 (i64->ptr ps) 0 th)
+                (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
+                  ;; Mask 393216 (CLOSING=131072 | PINNED_EVER=262144) == 262144 + single-owner wid+1 match.
+                  (if (and (!= (and st 131071) 0)
+                           (== (and st 393216) 262144)
+                           (== (and (shr st 55) 127) (+ wid 1))
+                           (== (load-acq i64 (i64->ptr ep) 0) (shr th 12)))
+                    (progn
                       (if (== slen 0)
                         (progn (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
                       (let ((fd i64 (- (and st 131071) 1))
@@ -1138,7 +1178,8 @@
                             (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms 0)))
                         (if (> rc 0)
                           (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms rc))
-                        (ret (nil)))))))))
+                        (ret (nil))))
+                    (store-rel i64 (i64->ptr ps) 0 0))))))
           (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms 0))))
 
     ;; Zero-copy file transfer hook (!io + !fs-ro) onto owned TCP handle fd_val: spec is the 5-slot vector
@@ -1404,6 +1445,7 @@
       (xa-acr-reactor-tcp-owner-routines)
       (xa-acr-reactor-tcp-listen-routines)
       (xa-acr-reactor-tcp-accept-routines)
+      (xa-acr-reactor-tcp-read-entry-routines)
       (xa-acr-reactor-tcp-write-routines)
       (xa-acr-reactor-tcp-xfer-routines)
       (xa-acr-reactor-tcp-sendfile-routines))))

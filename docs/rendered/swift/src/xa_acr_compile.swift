@@ -1267,7 +1267,7 @@ func xaAcrClParkIoSwitchForm() -> Any? {
         ],
         ["store", "i64", ["i64->ptr", "w"], 88, "next"],
         ["store", "i64", ["i64->ptr", "w"], 96, ["-", "w", 64]],
-        ["store", "i64", ["i64->ptr", "w"], 120, ["+", "streak", 1]],
+        ["store-rel", "i64", ["i64->ptr", "w"], 120, ["+", "streak", 1]],
         ["set!", "handed", 1],
         [
             "call-void",
@@ -1301,19 +1301,36 @@ func xaAcrClParkIoSwitchForm() -> Any? {
 }
 
 /// Build the direct actor -> actor I/O handoff + empty-queue inline non-blocking epoll shard poll for rt_acr_park_wait_io.
-/// Checks w+8 FIRST; if local queues (w+8, w+80, Split Chase-Lev) are all empty, runs ONE inline non-blocking shard
-/// poll (skipping the redundant poll in rt_acr_worker_entry via stc+128080 if empty) to eliminate actor -> sched_tc ->
-/// actor double wrgsbase without adding syscalls or delaying newly accepted actors in w+80.
+/// Allows up to 63 consecutive direct handoffs when the worker has no active actor timers (15 when timers exist).
+/// When local queues (w+8, w+80, Split Chase-Lev) are all empty, polls the own shard with take_first=1 so the first
+/// woken actor switches directly without a push/pop round-trip on w+8 or a peer-wake fence on single-event batches.
 func xaAcrClParkIoHandoffForm() -> Any? {
     return [
-        "let",
-        [["stc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]]],
+        "let*",
+        [
+            ["stc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]],
+            ["th0", "i64", ["load-acq", "i64", ["i64->ptr", "w"], 24]],
+            [
+                "slim",
+                "i64",
+                [
+                    "if",
+                    [
+                        "or",
+                        ["!=", ["load", "i64", ["i64->ptr", ["+", "stc", 126472]], 0], 0],
+                        ["and", ["!=", "th0", 0], ["!=", ["load-acq", "i64", ["i64->ptr", "th0"], 0], 0]]
+                    ],
+                    15,
+                    63
+                ]
+            ]
+        ],
         [
             "if",
             [
                 "and",
                 ["==", ["load", "i64", ["i64->ptr", "w"], 184], 0],
-                ["<", "streak", 15],
+                ["<", "streak", "slim"],
                 ["==", ["load", "i64", ["i64->ptr", "act"], 144], 0]
             ],
             [
@@ -1339,12 +1356,58 @@ func xaAcrClParkIoHandoffForm() -> Any? {
                             ],
                             [
                                 "progn",
-                                ["call-void", "rt_acr_reactor_poll_shard", "w", 0, 0, 0, 0],
-                                ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0], ["continue"]],
+                                ["store", "i64", ["i64->ptr", "oa_p"], 0, 0],
+                                ["call-void", "rt_acr_reactor_poll_shard", "w", 0, 0, 1, "oa_p"],
                                 [
-                                    "if",
-                                    ["==", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
-                                    ["store", "i64", ["i64->ptr", ["+", "stc", 128080]], 0, 1]
+                                    "let",
+                                    [["next", "i64", ["load", "i64", ["i64->ptr", "oa_p"], 0]]],
+                                    [
+                                        "if",
+                                        ["!=", "next", 0],
+                                        [
+                                            "if",
+                                            [
+                                                "and",
+                                                ["!=", "next", "act"],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0],
+                                                ["!=", ["load", "i64", ["i64->ptr", "next"], 24], 0],
+                                                ["!=", ["load", "i64", ["i64->ptr", "next"], 32], 0]
+                                            ],
+                                            [
+                                                "progn",
+                                                ["if", ["!=", ["xchg", "i64", ["i64->ptr", "w"], 0, 1], 0], ["call-void", "rt_spin_lock", "w"]],
+                                                [
+                                                    "if",
+                                                    ["!=", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0],
+                                                    [
+                                                        "progn",
+                                                        ["store", "i64", ["i64->ptr", "next"], 16, 0],
+                                                        ["call-void", "rt_acr_runq_push_locked", "w", "next"],
+                                                        ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
+                                                        ["continue"]
+                                                    ]
+                                                ],
+                                                xaAcrClParkIoSwitchForm()
+                                            ],
+                                            [
+                                                "progn",
+                                                ["if", ["!=", ["xchg", "i64", ["i64->ptr", "w"], 0, 1], 0], ["call-void", "rt_spin_lock", "w"]],
+                                                ["store", "i64", ["i64->ptr", "next"], 16, 0],
+                                                ["call-void", "rt_acr_runq_push_locked", "w", "next"],
+                                                ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
+                                                ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0], ["continue"]]
+                                            ]
+                                        ],
+                                        [
+                                            "progn",
+                                            ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0], ["continue"]],
+                                            [
+                                                "if",
+                                                ["==", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
+                                                ["store", "i64", ["i64->ptr", ["+", "stc", 128080]], 0, 1]
+                                            ]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ]
@@ -1352,7 +1415,7 @@ func xaAcrClParkIoHandoffForm() -> Any? {
                 ],
                 [
                     "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
+                    ["and", ["==", "handed", 0], ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0]],
                     [
                         "progn",
                         ["if", ["!=", ["xchg", "i64", ["i64->ptr", "w"], 0, 1], 0], ["call-void", "rt_spin_lock", "w"]],
