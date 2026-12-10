@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3111,6 +3111,8 @@ fn xa_be_a64_fn_layout_loop_ext(forms: Val, pos: Val, vbase: Val, pending: Val, 
                     let __xar_case_k = op;
                     if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
                         8
+                    } else if __xar_case_k == sym("qs-chk") {
+                        12
                     } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
                         let lbl = nth(2, form);
                         if (stringp(lbl) && (!fn_str_lbls.contains_key(lbl))) {
@@ -3172,6 +3174,8 @@ pub fn xa_be_a64_fn_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, 
                     let __xar_case_k = op;
                     if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
                         8
+                    } else if __xar_case_k == sym("qs-chk") {
+                        12
                     } else {
                         4
                     }
@@ -3289,6 +3293,19 @@ pub fn xa_be_a64_fn_enc_rel_br(base: Val, lbl: Val, pc_vaddr: Val, ltbl: Val, gt
     }
 }
 
+/// Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+// local
+fn xa_be_a64_fn_enc_bcond_far(cc: Val, lbl: Val, pos: Val, fenv: Val, widx: Val, acc: Val, rels: Val) -> Val {
+    if (xa_be_a64_cc_code(cc) >= 14) {
+        let pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels);
+        cons(cons(xa_pk_u32(3573751839), head(pr)), tail(pr))
+    } else {
+        let inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
+        let w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)));
+        xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels)
+    }
+}
+
 /// Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 // local
 fn xa_be_a64_fn_encode_loop_env(forms: Val, pos: Val, fenv: Val, acc: Val, rels: Val, widx: Val) -> Val {
@@ -3355,19 +3372,13 @@ fn xa_be_a64_fn_encode_loop_env(forms: Val, pos: Val, fenv: Val, acc: Val, rels:
                 vec![sym("adrp2-str"), widx, albl, extra]
             };
             xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(0), cons(xa_pk_u32(0), acc)), cons(arel, rels), al_wrap((widx + 2)))
+        } else if __xar_case_k == sym("qs-chk") {
+            let w_stp = xa_pk_u32(xa_be_a64_inst_word(vec![sym("stp-pre"), 29, 30, 31, -2], 0, None));
+            let w_ldp = xa_pk_u32(xa_be_a64_inst_word(vec![sym("ldp-post"), 29, 30, 31, 2], 0, None));
+            xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 12)), fenv, cons(w_ldp, cons(xa_pk_u32(0), cons(w_stp, acc))), cons(vec![sym("qs-chk"), widx, head(tail(form)), None], rels), al_wrap((widx + 3)))
         } else if __xar_case_k == sym("bcond-far") {
-            let cc = head(tail(form));
-            let lbl = nth(2, form);
-            let c = xa_be_a64_cc_code(cc);
-            if (c >= 14) {
-                let pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels);
-                xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(3573751839), head(pr)), tail(pr), al_wrap((widx + 2)))
-            } else {
-                let inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
-                let w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)));
-                let pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels);
-                xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
-            }
+            let pr = xa_be_a64_fn_enc_bcond_far(head(tail(form)), nth(2, form), pos, fenv, widx, acc, rels);
+            xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
         } else if __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") {
             let inv_base = (if al_eq(op, sym("cbnz-far")) { 3019898880 } else { 3036676096 });
             let r = xa_be_a64_chk_reg31(head(tail(form)), "cbz rt");
@@ -3390,17 +3401,8 @@ fn xa_be_a64_fn_encode_loop_env(forms: Val, pos: Val, fenv: Val, acc: Val, rels:
         } else if __xar_case_k == sym("bcond") {
             let lbl = nth(2, form);
             if ((!fenv[3].is_none()) && stringp(lbl) && (!fenv[3].contains_key(lbl))) {
-                let cc = head(tail(form));
-                let c = xa_be_a64_cc_code(cc);
-                if (c >= 14) {
-                    let pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((fenv[0] + pos)), fenv[1], fenv[2], widx, acc, rels);
-                    xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, cons(xa_pk_u32(3573751839), head(pr)), tail(pr), al_wrap((widx + 2)))
-                } else {
-                    let inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
-                    let w0 = xa_be_a64_u32((1409286144 | (al_wrap((2 << 5)) | inv)));
-                    let pr = xa_be_a64_fn_enc_rel_br(335544320, lbl, al_wrap((al_wrap((fenv[0] + pos)) + 4)), fenv[1], fenv[2], al_wrap((widx + 1)), cons(xa_pk_u32(w0), acc), rels);
-                    xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
-                }
+                let pr = xa_be_a64_fn_enc_bcond_far(head(tail(form)), lbl, pos, fenv, widx, acc, rels);
+                xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + 8)), fenv, head(pr), tail(pr), al_wrap((widx + 2)))
             } else {
                 let tbl = (if numberp(lbl) { fenv[1] } else { fenv[2] });
                 let w = xa_be_a64_inst_word(form, al_wrap((fenv[0] + pos)), tbl);
@@ -3452,6 +3454,39 @@ fn xa_be_a64_fn_encode_loop_ext(forms: Val, pos: Val, vbase: Val, ltbl: Val, gtb
 /// Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations.
 pub fn xa_be_a64_fn_encode_loop(forms: Val, pos: Val, vbase: Val, ltbl: Val, gtbl: Val, acc: Val, rels: Val, widx: Val) -> Val {
     xa_be_a64_fn_encode_loop_ext(forms, pos, vbase, ltbl, gtbl, None, acc, rels, widx)
+}
+
+/// Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+/// fail closed if any other non-label instruction references a label in `qsl`.
+// local
+fn xa_be_a64_qs_guard_lbls_loop(forms: Val, qsl: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if (pairp(f) && al_eq(head(f), sym("adr-ldr-x")) && al_truthy(&(xa_qs_lbl_in_p(nth(2, f), qsl)))) {
+            xa_be_a64_qs_guard_lbls_loop(tail(forms), qsl, cons(f, cons(vec![sym("qs-chk"), nth(2, f)], acc)))
+        } else if (pairp(f) && (!(al_eq(head(f), sym("lbl")))) && al_truthy(&(xa_qs_ins_has_p(tail(f), qsl)))) {
+            panic!("{}", concat("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: ", head(f).to_string()));
+        } else {
+            xa_be_a64_qs_guard_lbls_loop(tail(forms), qsl, cons(f, acc))
+        }
+    }
+}
+
+/// Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+/// `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+pub fn xa_be_a64_qs_guard_fn_ir(forms: Val, new_mod: Val, old_mod: Val) -> Val {
+    if al_truthy(&(xa_cmod_sandbox_p(new_mod))) {
+        forms
+    } else {
+        let qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(old_mod), new_mod, None);
+        if qsl.is_none() {
+            forms
+        } else {
+            xa_be_a64_qs_guard_lbls_loop(forms, qsl, None)
+        }
+    }
 }
 
 /// Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
@@ -3527,9 +3562,21 @@ pub fn xa_be_a64_shift_chunks_loop(chunks: Val, pos: Val, vbase: Val, gtbl: Val,
     }
 }
 
-/// Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-pub fn xa_be_a64_resolve_rels_loop(rels: Val, cvbase: Val, tbl3: Val, racc: Val) -> Val {
+/// Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+// local
+fn xa_be_a64_qs_chk_unpaired(prev_qs: Val) -> Val {
+    if (!prev_qs.is_none()) {
+        panic!("{}", concat("xa-be-a64-resolve-rels: unpaired qs-chk guard for: ", tail(prev_qs).to_string()));
+    } else {
+        None
+    }
+}
+
+/// Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+/// Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+pub fn xa_be_a64_resolve_rels_loop(rels: Val, cvbase: Val, tbl3: Val, qs_set: Val, prev_qs: Val, racc: Val) -> Val {
     if rels.is_none() {
+        let _u = xa_be_a64_qs_chk_unpaired(prev_qs);
         reverse(racc).clone()
     } else {
         let rel = head(rels);
@@ -3538,40 +3585,77 @@ pub fn xa_be_a64_resolve_rels_loop(rels: Val, cvbase: Val, tbl3: Val, racc: Val)
         let lbl = nth(2, rel);
         let extra = nth(3, rel);
         let pc = (cvbase + al_wrap((widx * 4)));
-        if al_eq(kind, sym("b26")) {
-            let tgt = xa_be_a64_lookup_lbl(lbl, tbl3, true);
-            let w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(w), cons(widx, racc)))
-        } else if al_eq(kind, sym("adrp2-off")) {
-            let ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        } else if al_eq(kind, sym("adrp2-add")) {
-            let ws = xa_be_a64_adrp_add_words(head(extra), lbl, tail(extra), pc, tbl3);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        } else if al_eq(kind, sym("adrp2-add-off")) {
-            let ws = xa_be_a64_adrp_add_words_addr(head(extra), (cvbase + lbl), tail(extra), pc);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+        if al_eq(kind, sym("qs-chk")) {
+            let _u = xa_be_a64_qs_chk_unpaired(prev_qs);
+            let _q = if qs_set.contains_key(lbl) {
+                None
+            } else {
+                panic!("{}", concat("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: ", lbl.to_string()))
+            };
+            let tgt = xa_be_a64_lookup_lbl("xa_qs_chk", tbl3, true);
+            let w = xa_be_a64_branch_delta_word(2483027968, (tgt - (pc + 4)), "xa_qs_chk");
+            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, cons(widx, lbl), cons(xa_pk_u32(w), cons(al_wrap((widx + 1)), racc)))
         } else if al_eq(kind, sym("adrp2-ldr")) {
+            let _g = if qs_set.contains_key(lbl) {
+                if ((!prev_qs.is_none()) && (al_wrap((head(prev_qs) + 3)) == widx) && (tail(prev_qs) == lbl)) {
+                    None
+                } else {
+                    panic!("{}", concat("xa-be-a64-resolve-rels: unguarded static quote load: ", lbl.to_string()))
+                }
+            } else {
+                xa_be_a64_qs_chk_unpaired(prev_qs)
+            };
             let ws = xa_be_a64_adrp_ldr_words(extra, lbl, pc, tbl3);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        } else if al_eq(kind, sym("adrp2-ldr-off")) {
-            let ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        } else if al_eq(kind, sym("adrp2-str")) {
-            let ws = xa_be_a64_adrp_str_words(head(extra), tail(extra), lbl, pc, tbl3);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
-        } else if al_eq(kind, sym("adrp2-str-off")) {
-            let ws = xa_be_a64_adrp_str_words_addr(head(extra), tail(extra), (cvbase + lbl), pc);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
         } else {
-            let ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3);
-            xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            let _u = xa_be_a64_qs_chk_unpaired(prev_qs);
+            if al_eq(kind, sym("b26")) {
+                let tgt = xa_be_a64_lookup_lbl(lbl, tbl3, true);
+                let w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(w), cons(widx, racc)))
+            } else if al_eq(kind, sym("adrp2-off")) {
+                let ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else if al_eq(kind, sym("adrp2-add")) {
+                let _q = if qs_set.contains_key(lbl) {
+                    panic!("{}", concat("xa-be-a64-resolve-rels: unguarded static quote ref: ", lbl.to_string()))
+                } else {
+                    None
+                };
+                let ws = xa_be_a64_adrp_add_words(head(extra), lbl, tail(extra), pc, tbl3);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else if al_eq(kind, sym("adrp2-add-off")) {
+                let ws = xa_be_a64_adrp_add_words_addr(head(extra), (cvbase + lbl), tail(extra), pc);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else if al_eq(kind, sym("adrp2-ldr-off")) {
+                let ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else if al_eq(kind, sym("adrp2-str")) {
+                let _q = if qs_set.contains_key(lbl) {
+                    panic!("{}", concat("xa-be-a64-resolve-rels: unguarded static quote ref: ", lbl.to_string()))
+                } else {
+                    None
+                };
+                let ws = xa_be_a64_adrp_str_words(head(extra), tail(extra), lbl, pc, tbl3);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else if al_eq(kind, sym("adrp2-str-off")) {
+                let ws = xa_be_a64_adrp_str_words_addr(head(extra), tail(extra), (cvbase + lbl), pc);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            } else {
+                let _q = if qs_set.contains_key(lbl) {
+                    panic!("{}", concat("xa-be-a64-resolve-rels: unguarded static quote ref: ", lbl.to_string()))
+                } else {
+                    None
+                };
+                let ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3);
+                xa_be_a64_resolve_rels_loop(tail(rels), cvbase, tbl3, qs_set, None, cons(xa_pk_u32(tail(ws)), cons(al_wrap((widx + 1)), cons(xa_pk_u32(head(ws)), cons(widx, racc)))))
+            }
         }
     }
 }
 
 /// Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-pub fn xa_be_a64_push_resolved_chunks(placed: Val, tbl3: Val, acc: Val) -> Val {
+pub fn xa_be_a64_push_resolved_chunks(placed: Val, tbl3: Val, qs_set: Val, acc: Val) -> Val {
     if placed.is_none() {
         acc
     } else {
@@ -3582,9 +3666,9 @@ pub fn xa_be_a64_push_resolved_chunks(placed: Val, tbl3: Val, acc: Val) -> Val {
         let acc1 = if (pvec.len() == 0) {
             acc
         } else {
-            cons(vec![pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, None)], acc)
+            cons(vec![pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, qs_set, None, None)], acc)
         };
-        xa_be_a64_push_resolved_chunks(tail(placed), tbl3, acc1)
+        xa_be_a64_push_resolved_chunks(tail(placed), tbl3, qs_set, acc1)
     }
 }
 
@@ -3639,7 +3723,8 @@ pub fn xa_be_a64_par_merge_packed_parts(code_chunks: Val, data_forms: Val, bss_s
             r2
         }
     );
-    let r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b);
+    let qs_set = xa_be_a64_qs_roots_set(data_forms, None, HashMap::new());
+    let r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, qs_set, r2b);
     let gap = (data_off - code_end);
     let r4 = xa_push_zeros_raw(gap, r3);
     let r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4);
@@ -3661,16 +3746,32 @@ pub fn xa_be_a64_par_merge_packed_opts(code_chunks: Val, data_forms: Val, bss_si
     xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p, 0, None)
 }
 
+/// Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+// local
+fn xa_be_a64_link_split_data(rt_data: Val, user_data: Val) -> Val {
+    let rs = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
+    let us = xa_rt_bss_split(user_data, sym("lbl"), sym("zeros"));
+    let r_sz = head(tail(rs));
+    let u_sz = head(tail(us));
+    let u_base = (if (u_sz > 0) { xa_be_a64_align_up(r_sz, 16) } else { r_sz });
+    let bss_lbls = if (u_sz > 0) {
+        xa_be_a64_qs_shift_bss_pairs(tail(tail(us)), u_base, tail(tail(rs)))
+    } else {
+        tail(tail(rs))
+    };
+    vec![xa_append_fast(head(rs), head(us)), al_wrap((u_base + u_sz)), bss_lbls]
+}
+
 /// Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 pub fn xa_be_a64_link_runtime_packed(code_chunks: Val, rt_data: Val, user_data: Val, jit_note_p: Val) -> Val {
-    let split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
-    xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+    let sp = xa_be_a64_link_split_data(rt_data, user_data);
+    xa_be_a64_par_merge_packed_bss(code_chunks, nth(0, sp), 0, jit_note_p, nth(1, sp), nth(2, sp))
 }
 
 /// `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 pub fn xa_be_a64_link_runtime_parts(code_chunks: Val, rt_data: Val, user_data: Val, jit_note_p: Val) -> Val {
-    let split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
-    xa_be_a64_par_merge_packed_parts(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+    let sp = xa_be_a64_link_split_data(rt_data, user_data);
+    xa_be_a64_par_merge_packed_parts(code_chunks, nth(0, sp), 0, jit_note_p, nth(1, sp), nth(2, sp))
 }
 
 /// Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.

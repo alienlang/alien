@@ -1141,7 +1141,7 @@ private fun xaAcrA64CompileUserLoop(funcs: Any?, fnLblMap: Any?, dataMap: Any?, 
                 xaBeA64CmodResetCode(newCmod),
                 preemptP,
                 target,
-                xaBeA64StreamAddFnIr(irList, 0L, sst),
+                xaBeA64StreamAddFnIr(xaBeA64QsGuardFnIr(irList, newCmod, cmod), 0L, sst),
                 xaAcrA64MaxFrame(mf, irList),
                 svM
             )

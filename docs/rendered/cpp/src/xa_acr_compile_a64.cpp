@@ -1711,7 +1711,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         xa_be_a64_cmod_reset_code(new_cmod),
         preempt_p,
         target,
-        xa_be_a64_stream_add_fn_ir(ir_list, int64_t{0}, sst),
+        xa_be_a64_stream_add_fn_ir(
+          xa_be_a64_qs_guard_fn_ir(ir_list, new_cmod, cmod),
+          int64_t{0},
+          sst
+        ),
         xa_acr_a64_max_frame(mf, ir_list),
         sv_m
       );

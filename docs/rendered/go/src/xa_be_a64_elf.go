@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3788,6 +3788,8 @@ func xaBeA64FnLayoutLoopExt(forms any, pos any, vbase any, pending any, ltbl any
 					switch __xar_case_k {
 					case alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-str-x"), alSym("bcond-far"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz-far"), alSym("tbnz-far"):
 						return 8
+					case alSym("qs-chk"):
+						return 12
 					case alSym("bcond"), alSym("cbz"), alSym("cbnz"):
 						lbl := nth(2, form)
 						if (stringp(lbl) && (!(alHas(fnStrLbls, lbl)))) {
@@ -3884,6 +3886,8 @@ func xaBeA64FnLayoutLoop(forms any, pos any, vbase any, pending any, ltbl any, f
 					switch __xar_case_k {
 					case alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-str-x"), alSym("bcond-far"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz-far"), alSym("tbnz-far"):
 						return 8
+					case alSym("qs-chk"):
+						return 12
 					default:
 						return 4
 					}
@@ -4069,6 +4073,37 @@ func xaBeA64FnEncRelBr(base any, lbl any, pcVaddr any, ltbl any, gtbl any, widx 
 	}
 }
 
+// Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+// local
+func xaBeA64FnEncBcondFar(cc any, lbl any, pos any, fenv any, widx any, acc any, rels any) any {
+	if (xaBeA64CcCode(cc) >= 14) {
+		pr := xaBeA64FnEncRelBr(
+			335544320,
+			lbl,
+			alWrap((alVecRef(fenv, 0) + pos)),
+			alVecRef(fenv, 1),
+			alVecRef(fenv, 2),
+			widx,
+			acc,
+			rels,
+		)
+		return alCons(alCons(xaPkU32(3573751839), alHead(pr)), alTail(pr))
+	} else {
+		inv := xaBeA64CcCode(xaBeA64InvertCc(cc))
+		w0 := xaBeA64U32((1409286144 | (alWrap(alShl(2, 5)) | inv)))
+		return xaBeA64FnEncRelBr(
+			335544320,
+			lbl,
+			alWrap((alWrap((alVecRef(fenv, 0) + pos)) + 4)),
+			alVecRef(fenv, 1),
+			alVecRef(fenv, 2),
+			alWrap((widx + 1)),
+			alCons(xaPkU32(w0), acc),
+			rels,
+		)
+	}
+}
+
 // Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 // local
 func xaBeA64FnEncodeLoopEnv(forms any, pos any, fenv any, acc any, rels any, widx any) any {
@@ -4204,51 +4239,27 @@ func xaBeA64FnEncodeLoopEnv(forms any, pos any, fenv any, acc any, rels any, wid
 				alCons(arel, rels),
 				alWrap((widx + 2)),
 			)
+		case alSym("qs-chk"):
+			wStp := xaPkU32(xaBeA64InstWord([]any{alSym("stp-pre"), 29, 30, 31, -2}, 0, nil))
+			wLdp := xaPkU32(xaBeA64InstWord([]any{alSym("ldp-post"), 29, 30, 31, 2}, 0, nil))
+			return xaBeA64FnEncodeLoopEnv(
+				alTail(forms),
+				alWrap((pos + 12)),
+				fenv,
+				alCons(wLdp, alCons(xaPkU32(0), alCons(wStp, acc))),
+				alCons([]any{alSym("qs-chk"), widx, alHead(alTail(form)), nil}, rels),
+				alWrap((widx + 3)),
+			)
 		case alSym("bcond-far"):
-			cc := alHead(alTail(form))
-			lbl := nth(2, form)
-			c := xaBeA64CcCode(cc)
-			if (c >= 14) {
-				pr := xaBeA64FnEncRelBr(
-					335544320,
-					lbl,
-					alWrap((alVecRef(fenv, 0) + pos)),
-					alVecRef(fenv, 1),
-					alVecRef(fenv, 2),
-					widx,
-					acc,
-					rels,
-				)
-				return xaBeA64FnEncodeLoopEnv(
-					alTail(forms),
-					alWrap((pos + 8)),
-					fenv,
-					alCons(xaPkU32(3573751839), alHead(pr)),
-					alTail(pr),
-					alWrap((widx + 2)),
-				)
-			} else {
-				inv := xaBeA64CcCode(xaBeA64InvertCc(cc))
-				w0 := xaBeA64U32((1409286144 | (alWrap(alShl(2, 5)) | inv)))
-				pr := xaBeA64FnEncRelBr(
-					335544320,
-					lbl,
-					alWrap((alWrap((alVecRef(fenv, 0) + pos)) + 4)),
-					alVecRef(fenv, 1),
-					alVecRef(fenv, 2),
-					alWrap((widx + 1)),
-					alCons(xaPkU32(w0), acc),
-					rels,
-				)
-				return xaBeA64FnEncodeLoopEnv(
-					alTail(forms),
-					alWrap((pos + 8)),
-					fenv,
-					alHead(pr),
-					alTail(pr),
-					alWrap((widx + 2)),
-				)
-			}
+			pr := xaBeA64FnEncBcondFar(alHead(alTail(form)), nth(2, form), pos, fenv, widx, acc, rels)
+			return xaBeA64FnEncodeLoopEnv(
+				alTail(forms),
+				alWrap((pos + 8)),
+				fenv,
+				alHead(pr),
+				alTail(pr),
+				alWrap((widx + 2)),
+			)
 		case alSym("cbz-far"), alSym("cbnz-far"):
 			invBase := func() any { if alEq(op, alSym("cbnz-far")) { return 3019898880 }; return 3036676096 }()
 			r := xaBeA64ChkReg31(alHead(alTail(form)), "cbz rt")
@@ -4319,49 +4330,15 @@ func xaBeA64FnEncodeLoopEnv(forms any, pos any, fenv any, acc any, rels any, wid
 		case alSym("bcond"):
 			lbl := nth(2, form)
 			if ((!(alVecRef(fenv, 3) == nil)) && stringp(lbl) && (!(alHas(alVecRef(fenv, 3), lbl)))) {
-				cc := alHead(alTail(form))
-				c := xaBeA64CcCode(cc)
-				if (c >= 14) {
-					pr := xaBeA64FnEncRelBr(
-						335544320,
-						lbl,
-						alWrap((alVecRef(fenv, 0) + pos)),
-						alVecRef(fenv, 1),
-						alVecRef(fenv, 2),
-						widx,
-						acc,
-						rels,
-					)
-					return xaBeA64FnEncodeLoopEnv(
-						alTail(forms),
-						alWrap((pos + 8)),
-						fenv,
-						alCons(xaPkU32(3573751839), alHead(pr)),
-						alTail(pr),
-						alWrap((widx + 2)),
-					)
-				} else {
-					inv := xaBeA64CcCode(xaBeA64InvertCc(cc))
-					w0 := xaBeA64U32((1409286144 | (alWrap(alShl(2, 5)) | inv)))
-					pr := xaBeA64FnEncRelBr(
-						335544320,
-						lbl,
-						alWrap((alWrap((alVecRef(fenv, 0) + pos)) + 4)),
-						alVecRef(fenv, 1),
-						alVecRef(fenv, 2),
-						alWrap((widx + 1)),
-						alCons(xaPkU32(w0), acc),
-						rels,
-					)
-					return xaBeA64FnEncodeLoopEnv(
-						alTail(forms),
-						alWrap((pos + 8)),
-						fenv,
-						alHead(pr),
-						alTail(pr),
-						alWrap((widx + 2)),
-					)
-				}
+				pr := xaBeA64FnEncBcondFar(alHead(alTail(form)), lbl, pos, fenv, widx, acc, rels)
+				return xaBeA64FnEncodeLoopEnv(
+					alTail(forms),
+					alWrap((pos + 8)),
+					fenv,
+					alHead(pr),
+					alTail(pr),
+					alWrap((widx + 2)),
+				)
 			} else {
 				tbl := func() any { if numberp(lbl) { return alVecRef(fenv, 1) }; return alVecRef(fenv, 2) }()
 				w := xaBeA64InstWord(form, alWrap((alVecRef(fenv, 0) + pos)), tbl)
@@ -4475,6 +4452,43 @@ func xaBeA64FnEncodeLoop(forms any, pos any, vbase any, ltbl any, gtbl any, acc 
 	return xaBeA64FnEncodeLoopExt(forms, pos, vbase, ltbl, gtbl, nil, acc, rels, widx)
 }
 
+// Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+// fail closed if any other non-label instruction references a label in `qsl`.
+// local
+func xaBeA64QsGuardLblsLoop(forms any, qsl any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEq(alHead(f), alSym("adr-ldr-x")) && alTruthy(xaQsLblInP(nth(2, f), qsl))) {
+			return xaBeA64QsGuardLblsLoop(
+				alTail(forms),
+				qsl,
+				alCons(f, alCons([]any{alSym("qs-chk"), nth(2, f)}, acc)),
+			)
+		} else if (pairp(f) && (!(alEq(alHead(f), alSym("lbl")))) && alTruthy(xaQsInsHasP(alTail(f), qsl))) {
+			panic(alCat("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: ", alStr(alHead(f))))
+		} else {
+			return xaBeA64QsGuardLblsLoop(alTail(forms), qsl, alCons(f, acc))
+		}
+	}
+}
+
+// Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+// `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+func xaBeA64QsGuardFnIr(forms any, newMod any, oldMod any) any {
+	if alTruthy(xaCmodSandboxP(newMod)) {
+		return forms
+	} else {
+		qsl := xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(oldMod), newMod, nil)
+		if (qsl == nil) {
+			return forms
+		} else {
+			return xaBeA64QsGuardLblsLoop(forms, qsl, nil)
+		}
+	}
+}
+
 // Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
 func xaBeA64StreamAddFnIr(forms any, vbase any, sst any) any {
 	pos := nth(0, sst)
@@ -4564,9 +4578,21 @@ func xaBeA64ShiftChunksLoop(chunks any, pos any, vbase any, gtbl any, revPlaced 
 	}
 }
 
-// Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-func xaBeA64ResolveRelsLoop(rels any, cvbase any, tbl3 any, racc any) any {
+// Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+// local
+func xaBeA64QsChkUnpaired(prevQs any) any {
+	if (!(prevQs == nil)) {
+		panic(alCat("xa-be-a64-resolve-rels: unpaired qs-chk guard for: ", alStr(alTail(prevQs))))
+	} else {
+		return nil
+	}
+}
+
+// Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+// Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+func xaBeA64ResolveRelsLoop(rels any, cvbase any, tbl3 any, qsSet any, prevQs any, racc any) any {
 	if (rels == nil) {
+		_u := xaBeA64QsChkUnpaired(prevQs)
 		return alVecFromList(reverse(racc))
 	} else {
 		rel := alHead(rels)
@@ -4575,80 +4601,123 @@ func xaBeA64ResolveRelsLoop(rels any, cvbase any, tbl3 any, racc any) any {
 		lbl := nth(2, rel)
 		extra := nth(3, rel)
 		pc := (cvbase + alWrap((widx * 4)))
-		if alEq(kind, alSym("b26")) {
-			tgt := xaBeA64LookupLbl(lbl, tbl3, true)
-			w := xaBeA64BranchDeltaWord(extra, (tgt - pc), lbl)
-			return xaBeA64ResolveRelsLoop(alTail(rels), cvbase, tbl3, alCons(xaPkU32(w), alCons(widx, racc)))
-		} else if alEq(kind, alSym("adrp2-off")) {
-			ws := xaBeA64AdrpWordsAddr(extra, (cvbase + lbl), pc)
+		if alEq(kind, alSym("qs-chk")) {
+			_u := xaBeA64QsChkUnpaired(prevQs)
+			_q := func() any { if alHas(qsSet, lbl) { return nil }; return func() any { panic(alCat("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: ", alStr(lbl))) }() }()
+			tgt := xaBeA64LookupLbl("xa_qs_chk", tbl3, true)
+			w := xaBeA64BranchDeltaWord(2483027968, (tgt - (pc + 4)), "xa_qs_chk")
 			return xaBeA64ResolveRelsLoop(
 				alTail(rels),
 				cvbase,
 				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
-		} else if alEq(kind, alSym("adrp2-add")) {
-			ws := xaBeA64AdrpAddWords(alHead(extra), lbl, alTail(extra), pc, tbl3)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
-		} else if alEq(kind, alSym("adrp2-add-off")) {
-			ws := xaBeA64AdrpAddWordsAddr(alHead(extra), (cvbase + lbl), alTail(extra), pc)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				qsSet,
+				alCons(widx, lbl),
+				alCons(xaPkU32(w), alCons(alWrap((widx + 1)), racc)),
 			)
 		} else if alEq(kind, alSym("adrp2-ldr")) {
+			_g := func() any { if alHas(qsSet, lbl) { return func() any { if ((!(prevQs == nil)) && (alWrap((alHead(prevQs) + 3)) == widx) && alEqual(alTail(prevQs), lbl)) { return nil }; return func() any { panic(alCat("xa-be-a64-resolve-rels: unguarded static quote load: ", alStr(lbl))) }() }() }; return xaBeA64QsChkUnpaired(prevQs) }()
 			ws := xaBeA64AdrpLdrWords(extra, lbl, pc, tbl3)
 			return xaBeA64ResolveRelsLoop(
 				alTail(rels),
 				cvbase,
 				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
-		} else if alEq(kind, alSym("adrp2-ldr-off")) {
-			ws := xaBeA64AdrpLdrWordsAddr(extra, (cvbase + lbl), pc)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
-		} else if alEq(kind, alSym("adrp2-str")) {
-			ws := xaBeA64AdrpStrWords(alHead(extra), alTail(extra), lbl, pc, tbl3)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
-		} else if alEq(kind, alSym("adrp2-str-off")) {
-			ws := xaBeA64AdrpStrWordsAddr(alHead(extra), alTail(extra), (cvbase + lbl), pc)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
+				qsSet,
+				nil,
 				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
 			)
 		} else {
-			ws := xaBeA64AdrpWords(extra, lbl, pc, tbl3)
-			return xaBeA64ResolveRelsLoop(
-				alTail(rels),
-				cvbase,
-				tbl3,
-				alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
-			)
+			_u := xaBeA64QsChkUnpaired(prevQs)
+			if alEq(kind, alSym("b26")) {
+				tgt := xaBeA64LookupLbl(lbl, tbl3, true)
+				w := xaBeA64BranchDeltaWord(extra, (tgt - pc), lbl)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(w), alCons(widx, racc)),
+				)
+			} else if alEq(kind, alSym("adrp2-off")) {
+				ws := xaBeA64AdrpWordsAddr(extra, (cvbase + lbl), pc)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else if alEq(kind, alSym("adrp2-add")) {
+				_q := func() any { if alHas(qsSet, lbl) { return func() any { panic(alCat("xa-be-a64-resolve-rels: unguarded static quote ref: ", alStr(lbl))) }() }; return nil }()
+				ws := xaBeA64AdrpAddWords(alHead(extra), lbl, alTail(extra), pc, tbl3)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else if alEq(kind, alSym("adrp2-add-off")) {
+				ws := xaBeA64AdrpAddWordsAddr(alHead(extra), (cvbase + lbl), alTail(extra), pc)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else if alEq(kind, alSym("adrp2-ldr-off")) {
+				ws := xaBeA64AdrpLdrWordsAddr(extra, (cvbase + lbl), pc)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else if alEq(kind, alSym("adrp2-str")) {
+				_q := func() any { if alHas(qsSet, lbl) { return func() any { panic(alCat("xa-be-a64-resolve-rels: unguarded static quote ref: ", alStr(lbl))) }() }; return nil }()
+				ws := xaBeA64AdrpStrWords(alHead(extra), alTail(extra), lbl, pc, tbl3)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else if alEq(kind, alSym("adrp2-str-off")) {
+				ws := xaBeA64AdrpStrWordsAddr(alHead(extra), alTail(extra), (cvbase + lbl), pc)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			} else {
+				_q := func() any { if alHas(qsSet, lbl) { return func() any { panic(alCat("xa-be-a64-resolve-rels: unguarded static quote ref: ", alStr(lbl))) }() }; return nil }()
+				ws := xaBeA64AdrpWords(extra, lbl, pc, tbl3)
+				return xaBeA64ResolveRelsLoop(
+					alTail(rels),
+					cvbase,
+					tbl3,
+					qsSet,
+					nil,
+					alCons(xaPkU32(alTail(ws)), alCons(alWrap((widx + 1)), alCons(xaPkU32(alHead(ws)), alCons(widx, racc)))),
+				)
+			}
 		}
 	}
 }
 
 // Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-func xaBeA64PushResolvedChunks(placed any, tbl3 any, acc any) any {
+func xaBeA64PushResolvedChunks(placed any, tbl3 any, qsSet any, acc any) any {
 	if (placed == nil) {
 		return acc
 	} else {
@@ -4656,8 +4725,8 @@ func xaBeA64PushResolvedChunks(placed any, tbl3 any, acc any) any {
 		pvec := nth(0, pl)
 		rels := nth(1, pl)
 		cvbase := nth(2, pl)
-		acc1 := func() any { if (alLen(pvec) == 0) { return acc }; return alCons([]any{pvec, xaBeA64ResolveRelsLoop(rels, cvbase, tbl3, nil)}, acc) }()
-		return xaBeA64PushResolvedChunks(alTail(placed), tbl3, acc1)
+		acc1 := func() any { if (alLen(pvec) == 0) { return acc }; return alCons([]any{pvec, xaBeA64ResolveRelsLoop(rels, cvbase, tbl3, qsSet, nil, nil)}, acc) }()
+		return xaBeA64PushResolvedChunks(alTail(placed), tbl3, qsSet, acc1)
 	}
 }
 
@@ -4716,7 +4785,8 @@ func xaBeA64ParMergePackedParts(codeChunks any, dataForms any, bssSize any, jitN
 		xaElfHdrPad(codeOff, func() any { if alTruthy(jitNoteP) { return 272 }; return 176 }()),
 		func() any { if alTruthy(jitNoteP) { return xaPushAirJitNoteRaw(vbase, alCat("A64_AIR_", "JIT_V01"), r2) }; return r2 }(),
 	)
-	r3 := xaBeA64PushResolvedChunks(placed, tbl3, r2b)
+	qsSet := xaBeA64QsRootsSet(dataForms, nil, map[any]any{})
+	r3 := xaBeA64PushResolvedChunks(placed, tbl3, qsSet, r2b)
 	gap := (dataOff - codeEnd)
 	r4 := xaPushZerosRaw(gap, r3)
 	r5 := xaBeA64EncodeLoopEx(dataForms, 0, dataVaddr, tbl3, nil, r4)
@@ -4738,30 +4808,28 @@ func xaBeA64ParMergePackedOpts(codeChunks any, dataForms any, bssSize any, jitNo
 	return xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, 0, nil)
 }
 
+// Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+// local
+func xaBeA64LinkSplitData(rtData any, userData any) any {
+	rs := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
+	us := xaRtBssSplit(userData, alSym("lbl"), alSym("zeros"))
+	rSz := alHead(alTail(rs))
+	uSz := alHead(alTail(us))
+	uBase := func() any { if (uSz > 0) { return xaBeA64AlignUp(rSz, 16) }; return rSz }()
+	bssLbls := func() any { if (uSz > 0) { return xaBeA64QsShiftBssPairs(alTail(alTail(us)), uBase, alTail(alTail(rs))) }; return alTail(alTail(rs)) }()
+	return []any{xaAppendFast(alHead(rs), alHead(us)), alWrap((uBase + uSz)), bssLbls}
+}
+
 // Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 func xaBeA64LinkRuntimePacked(codeChunks any, rtData any, userData any, jitNoteP any) any {
-	split := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
-	return xaBeA64ParMergePackedBss(
-		codeChunks,
-		xaAppendFast(alHead(split), userData),
-		0,
-		jitNoteP,
-		alHead(alTail(split)),
-		alTail(alTail(split)),
-	)
+	sp := xaBeA64LinkSplitData(rtData, userData)
+	return xaBeA64ParMergePackedBss(codeChunks, nth(0, sp), 0, jitNoteP, nth(1, sp), nth(2, sp))
 }
 
 // `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 func xaBeA64LinkRuntimeParts(codeChunks any, rtData any, userData any, jitNoteP any) any {
-	split := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
-	return xaBeA64ParMergePackedParts(
-		codeChunks,
-		xaAppendFast(alHead(split), userData),
-		0,
-		jitNoteP,
-		alHead(alTail(split)),
-		alTail(alTail(split)),
-	)
+	sp := xaBeA64LinkSplitData(rtData, userData)
+	return xaBeA64ParMergePackedParts(codeChunks, nth(0, sp), 0, jitNoteP, nth(1, sp), nth(2, sp))
 }
 
 // Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.

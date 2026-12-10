@@ -4769,8 +4769,8 @@ func xaBeA64CompileFnsPackedLoopNhr(funcs any, fnLblMap any, dataMap any, cmod a
 			return res
 		} else {
 			payload := alTail(res)
-			fnIr := nth(0, payload)
 			cmod1 := nth(1, payload)
+			fnIr := xaBeA64QsGuardFnIr(nth(0, payload), cmod1, cmod)
 			sst1 := xaBeA64StreamAddFnIr(fnIr, 0, sst)
 			return xaBeA64CompileFnsPackedLoopNhr(
 				alTail(funcs),
@@ -5578,8 +5578,8 @@ func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, pr
 			panic(alTail(res))
 		} else {
 			payload := alTail(res)
-			fnIr := nth(0, payload)
 			newMod := nth(1, payload)
+			fnIr := xaBeA64QsGuardFnIr(nth(0, payload), newMod, mod)
 			nsst := xaBeA64StreamAddFnIr(fnIr, 0, sst)
 			return xaBeA64ParFusedChunkLoop(
 				alTail(hfuncs),

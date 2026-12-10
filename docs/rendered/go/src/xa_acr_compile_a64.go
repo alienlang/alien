@@ -1253,7 +1253,7 @@ func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, pre
 				xaBeA64CmodResetCode(newCmod),
 				preemptP,
 				target,
-				xaBeA64StreamAddFnIr(irList, 0, sst),
+				xaBeA64StreamAddFnIr(xaBeA64QsGuardFnIr(irList, newCmod, cmod), 0, sst),
 				xaAcrA64MaxFrame(mf, irList),
 				svM,
 			)

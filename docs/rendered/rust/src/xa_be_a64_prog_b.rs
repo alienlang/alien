@@ -426,11 +426,11 @@ pub fn xa_be_a64_init_quotes_loop(quos: Val, max_slot: Val, cmod: Val, acc: Val)
     }
 }
 
-/// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
-/// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
-/// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
-pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
-    let qr = xa_be_a64_init_quotes_loop(reverse(xa_cmod_xcmquos(cmod)), 0, cmod, None);
+/// Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
+/// symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
+/// all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
+pub fn xa_be_a64_init_program_core(initlbl: Val, allowskip: Val, cmod: Val, rquos: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+    let qr = xa_be_a64_init_quotes_loop(rquos, 0, cmod, None);
     let nq0 = nth(0, qr);
     let cmod1 = nth(1, qr);
     let quocode_rev = nth(2, qr);
@@ -548,9 +548,9 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
     cons(nth(2, st4), reverse(nth(0, st4)))
 }
 
-/// Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
+/// Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 pub fn xa_be_a64_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
-    xa_be_a64_init_program_ir_as("xa_init_program", true, cmod, top_fn, fn_lbl_map)
+    xa_be_a64_init_program_qs_dispatch(cmod, top_fn, fn_lbl_map)
 }
 
 /// Demand-driven runtime call-graph shaker: keeps only rt-mod functions reachable from

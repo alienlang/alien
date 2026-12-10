@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3607,6 +3607,10 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
             {
               return 8n;
             }
+            case sym("qs-chk"):
+            {
+              return 12n;
+            }
             case sym("bcond"):
             case sym("cbz"):
             case sym("cbnz"):
@@ -3683,6 +3687,10 @@ export function xaBeA64FnLayoutLoop(forms: unknown, pos: unknown, vbase: unknown
             case sym("tbnz-far"):
             {
               return 8n;
+            }
+            case sym("qs-chk"):
+            {
+              return 12n;
             }
             default:
             {
@@ -3808,6 +3816,19 @@ export function xaBeA64FnEncRelBr(base: unknown, lbl: unknown, pcVaddr: unknown,
   }
 }
 
+/** Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`. */
+// local
+function xaBeA64FnEncBcondFar(cc: unknown, lbl: unknown, pos: unknown, fenv: unknown, widx: unknown, acc: unknown, rels: unknown): unknown {
+  if ((xaBeA64CcCode(cc) >= 14n)) {
+    const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_vec_ref(fenv, 0n) + pos)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), widx, acc, rels);
+    return cons(cons(xaPkU32(3573751839n), head(pr)), tail(pr));
+  } else {
+    const inv = xaBeA64CcCode(xaBeA64InvertCc(cc));
+    const w0 = xaBeA64U32((1409286144n | (al_wrap((2n << 5n)) | inv)));
+    return xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
+  }
+}
+
 /** Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations. */
 // local
 function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
@@ -3897,20 +3918,16 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
         );
         return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(0n), cons(xaPkU32(0n), acc)), cons(arel, rels), al_wrap((widx + 2n)));
       }
+      case sym("qs-chk"):
+      {
+        const wStp = xaPkU32(xaBeA64InstWord([sym("stp-pre"), 29n, 30n, 31n, -2n], 0n, null));
+        const wLdp = xaPkU32(xaBeA64InstWord([sym("ldp-post"), 29n, 30n, 31n, 2n], 0n, null));
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 12n)), fenv, cons(wLdp, cons(xaPkU32(0n), cons(wStp, acc))), cons([sym("qs-chk"), widx, head(tail(form)), null], rels), al_wrap((widx + 3n)));
+      }
       case sym("bcond-far"):
       {
-        const cc = head(tail(form));
-        const lbl = nth(2n, form);
-        const c = xaBeA64CcCode(cc);
-        if ((c >= 14n)) {
-          const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_vec_ref(fenv, 0n) + pos)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), widx, acc, rels);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(3573751839n), head(pr)), tail(pr), al_wrap((widx + 2n)));
-        } else {
-          const inv = xaBeA64CcCode(xaBeA64InvertCc(cc));
-          const w0 = xaBeA64U32((1409286144n | (al_wrap((2n << 5n)) | inv)));
-          const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
-        }
+        const pr = xaBeA64FnEncBcondFar(head(tail(form)), nth(2n, form), pos, fenv, widx, acc, rels);
+        return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
       }
       case sym("cbz-far"):
       case sym("cbnz-far"):
@@ -3944,17 +3961,8 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
       {
         const lbl = nth(2n, form);
         if (((!(al_vec_ref(fenv, 3n) === null)) && stringp(lbl) && (!(al_vec_ref(fenv, 3n)).has(lbl)))) {
-          const cc = head(tail(form));
-          const c = xaBeA64CcCode(cc);
-          if ((c >= 14n)) {
-            const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_vec_ref(fenv, 0n) + pos)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), widx, acc, rels);
-            return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, cons(xaPkU32(3573751839n), head(pr)), tail(pr), al_wrap((widx + 2n)));
-          } else {
-            const inv = xaBeA64CcCode(xaBeA64InvertCc(cc));
-            const w0 = xaBeA64U32((1409286144n | (al_wrap((2n << 5n)) | inv)));
-            const pr = xaBeA64FnEncRelBr(335544320n, lbl, al_wrap((al_wrap((al_vec_ref(fenv, 0n) + pos)) + 4n)), al_vec_ref(fenv, 1n), al_vec_ref(fenv, 2n), al_wrap((widx + 1n)), cons(xaPkU32(w0), acc), rels);
-            return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
-          }
+          const pr = xaBeA64FnEncBcondFar(head(tail(form)), lbl, pos, fenv, widx, acc, rels);
+          return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + 8n)), fenv, head(pr), tail(pr), al_wrap((widx + 2n)));
         } else {
           const tbl = (numberp(lbl) ? al_vec_ref(fenv, 1n) : al_vec_ref(fenv, 2n));
           const w = xaBeA64InstWord(form, al_wrap((al_vec_ref(fenv, 0n) + pos)), tbl);
@@ -4017,6 +4025,43 @@ function xaBeA64FnEncodeLoopExt(forms: unknown, pos: unknown, vbase: unknown, lt
 /** Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations. */
 export function xaBeA64FnEncodeLoop(forms: unknown, pos: unknown, vbase: unknown, ltbl: unknown, gtbl: unknown, acc: unknown, rels: unknown, widx: unknown): unknown {
   return xaBeA64FnEncodeLoopExt(forms, pos, vbase, ltbl, gtbl, null, acc, rels, widx);
+}
+
+/**
+ * Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+ * fail closed if any other non-label instruction references a label in `qsl`.
+ */
+// local
+function xaBeA64QsGuardLblsLoop(forms: unknown, qsl: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("adr-ldr-x")) && al_truthy(xaQsLblInP(nth(2n, f), qsl)))) {
+      return xaBeA64QsGuardLblsLoop(tail(forms), qsl, cons(f, cons([sym("qs-chk"), nth(2n, f)], acc)));
+    } else if ((pairp(f) && (!(al_eq(head(f), sym("lbl")))) && al_truthy(xaQsInsHasP(tail(f), qsl)))) {
+      throw new Error(("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: " + al_str(head(f))));
+    } else {
+      return xaBeA64QsGuardLblsLoop(tail(forms), qsl, cons(f, acc));
+    }
+  }
+}
+
+/**
+ * Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+ * `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+ */
+export function xaBeA64QsGuardFnIr(forms: unknown, newMod: unknown, oldMod: unknown): unknown {
+  if (al_truthy(xaCmodSandboxP(newMod))) {
+    return forms;
+  } else {
+    const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(oldMod), newMod, null);
+    if ((qsl === null)) {
+      return forms;
+    } else {
+      return xaBeA64QsGuardLblsLoop(forms, qsl, null);
+    }
+  }
 }
 
 /** Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above). */
@@ -4092,9 +4137,23 @@ export function xaBeA64ShiftChunksLoop(chunks: unknown, pos: unknown, vbase: unk
   }
 }
 
-/** Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs. */
-export function xaBeA64ResolveRelsLoop(rels: unknown, cvbase: unknown, tbl3: unknown, racc: unknown): unknown {
+/** Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load. */
+// local
+function xaBeA64QsChkUnpaired(prevQs: unknown): unknown {
+  if ((!(prevQs === null))) {
+    throw new Error(("xa-be-a64-resolve-rels: unpaired qs-chk guard for: " + al_str(tail(prevQs))));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+ * Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+ */
+export function xaBeA64ResolveRelsLoop(rels: unknown, cvbase: unknown, tbl3: unknown, qsSet: unknown, prevQs: unknown, racc: unknown): unknown {
   if ((rels === null)) {
+    const _u = xaBeA64QsChkUnpaired(prevQs);
     return [...reverse(racc)];
   } else {
     const rel = head(rels);
@@ -4103,40 +4162,77 @@ export function xaBeA64ResolveRelsLoop(rels: unknown, cvbase: unknown, tbl3: unk
     const lbl = nth(2n, rel);
     const extra = nth(3n, rel);
     const pc = (cvbase + al_wrap((widx * 4n)));
-    if (al_eq(kind, sym("b26"))) {
-      const tgt = xaBeA64LookupLbl(lbl, tbl3, true);
-      const w = xaBeA64BranchDeltaWord(extra, (tgt - pc), lbl);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(w), cons(widx, racc)));
-    } else if (al_eq(kind, sym("adrp2-off"))) {
-      const ws = xaBeA64AdrpWordsAddr(extra, (cvbase + lbl), pc);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
-    } else if (al_eq(kind, sym("adrp2-add"))) {
-      const ws = xaBeA64AdrpAddWords(head(extra), lbl, tail(extra), pc, tbl3);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
-    } else if (al_eq(kind, sym("adrp2-add-off"))) {
-      const ws = xaBeA64AdrpAddWordsAddr(head(extra), (cvbase + lbl), tail(extra), pc);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+    if (al_eq(kind, sym("qs-chk"))) {
+      const _u = xaBeA64QsChkUnpaired(prevQs);
+      const _q = (
+        qsSet.has(lbl)
+          ? null
+          : (() => { throw new Error(("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: " + al_str(lbl))); })()
+      );
+      const tgt = xaBeA64LookupLbl("xa_qs_chk", tbl3, true);
+      const w = xaBeA64BranchDeltaWord(2483027968n, (tgt - (pc + 4n)), "xa_qs_chk");
+      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, cons(widx, lbl), cons(xaPkU32(w), cons(al_wrap((widx + 1n)), racc)));
     } else if (al_eq(kind, sym("adrp2-ldr"))) {
+      const _g = (
+        qsSet.has(lbl)
+          ? (
+            ((!(prevQs === null)) && (al_wrap((head(prevQs) + 3n)) === widx) && al_equal(tail(prevQs), lbl))
+              ? null
+              : (() => { throw new Error(("xa-be-a64-resolve-rels: unguarded static quote load: " + al_str(lbl))); })()
+          )
+          : xaBeA64QsChkUnpaired(prevQs)
+      );
       const ws = xaBeA64AdrpLdrWords(extra, lbl, pc, tbl3);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
-    } else if (al_eq(kind, sym("adrp2-ldr-off"))) {
-      const ws = xaBeA64AdrpLdrWordsAddr(extra, (cvbase + lbl), pc);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
-    } else if (al_eq(kind, sym("adrp2-str"))) {
-      const ws = xaBeA64AdrpStrWords(head(extra), tail(extra), lbl, pc, tbl3);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
-    } else if (al_eq(kind, sym("adrp2-str-off"))) {
-      const ws = xaBeA64AdrpStrWordsAddr(head(extra), tail(extra), (cvbase + lbl), pc);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
     } else {
-      const ws = xaBeA64AdrpWords(extra, lbl, pc, tbl3);
-      return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      const _u = xaBeA64QsChkUnpaired(prevQs);
+      if (al_eq(kind, sym("b26"))) {
+        const tgt = xaBeA64LookupLbl(lbl, tbl3, true);
+        const w = xaBeA64BranchDeltaWord(extra, (tgt - pc), lbl);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(w), cons(widx, racc)));
+      } else if (al_eq(kind, sym("adrp2-off"))) {
+        const ws = xaBeA64AdrpWordsAddr(extra, (cvbase + lbl), pc);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else if (al_eq(kind, sym("adrp2-add"))) {
+        const _q = (
+          qsSet.has(lbl)
+            ? (() => { throw new Error(("xa-be-a64-resolve-rels: unguarded static quote ref: " + al_str(lbl))); })()
+            : null
+        );
+        const ws = xaBeA64AdrpAddWords(head(extra), lbl, tail(extra), pc, tbl3);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else if (al_eq(kind, sym("adrp2-add-off"))) {
+        const ws = xaBeA64AdrpAddWordsAddr(head(extra), (cvbase + lbl), tail(extra), pc);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else if (al_eq(kind, sym("adrp2-ldr-off"))) {
+        const ws = xaBeA64AdrpLdrWordsAddr(extra, (cvbase + lbl), pc);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else if (al_eq(kind, sym("adrp2-str"))) {
+        const _q = (
+          qsSet.has(lbl)
+            ? (() => { throw new Error(("xa-be-a64-resolve-rels: unguarded static quote ref: " + al_str(lbl))); })()
+            : null
+        );
+        const ws = xaBeA64AdrpStrWords(head(extra), tail(extra), lbl, pc, tbl3);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else if (al_eq(kind, sym("adrp2-str-off"))) {
+        const ws = xaBeA64AdrpStrWordsAddr(head(extra), tail(extra), (cvbase + lbl), pc);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      } else {
+        const _q = (
+          qsSet.has(lbl)
+            ? (() => { throw new Error(("xa-be-a64-resolve-rels: unguarded static quote ref: " + al_str(lbl))); })()
+            : null
+        );
+        const ws = xaBeA64AdrpWords(extra, lbl, pc, tbl3);
+        return xaBeA64ResolveRelsLoop(tail(rels), cvbase, tbl3, qsSet, null, cons(xaPkU32(tail(ws)), cons(al_wrap((widx + 1n)), cons(xaPkU32(head(ws)), cons(widx, racc)))));
+      }
     }
   }
 }
 
 /** Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`). */
-export function xaBeA64PushResolvedChunks(placed: unknown, tbl3: unknown, acc: unknown): unknown {
+export function xaBeA64PushResolvedChunks(placed: unknown, tbl3: unknown, qsSet: unknown, acc: unknown): unknown {
   if ((placed === null)) {
     return acc;
   } else {
@@ -4147,9 +4243,9 @@ export function xaBeA64PushResolvedChunks(placed: unknown, tbl3: unknown, acc: u
     const acc1 = (
       (al_len(pvec) === 0n)
         ? acc
-        : cons([pvec, xaBeA64ResolveRelsLoop(rels, cvbase, tbl3, null)], acc)
+        : cons([pvec, xaBeA64ResolveRelsLoop(rels, cvbase, tbl3, qsSet, null, null)], acc)
     );
-    return xaBeA64PushResolvedChunks(tail(placed), tbl3, acc1);
+    return xaBeA64PushResolvedChunks(tail(placed), tbl3, qsSet, acc1);
   }
 }
 
@@ -4204,7 +4300,8 @@ export function xaBeA64ParMergePackedParts(codeChunks: unknown, dataForms: unkno
     xaElfHdrPad(codeOff, (al_truthy(jitNoteP) ? 272n : 176n)),
     (al_truthy(jitNoteP) ? xaPushAirJitNoteRaw(vbase, ("A64_AIR_" + "JIT_V01"), r2) : r2)
   );
-  const r3 = xaBeA64PushResolvedChunks(placed, tbl3, r2b);
+  const qsSet = xaBeA64QsRootsSet(dataForms, null, new Map());
+  const r3 = xaBeA64PushResolvedChunks(placed, tbl3, qsSet, r2b);
   const gap = (dataOff - codeEnd);
   const r4 = xaPushZerosRaw(gap, r3);
   const r5 = xaBeA64EncodeLoopEx(dataForms, 0n, dataVaddr, tbl3, null, r4);
@@ -4217,16 +4314,28 @@ export function xaBeA64ParMergePackedOpts(codeChunks: unknown, dataForms: unknow
   return xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, 0n, null);
 }
 
+/** Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data. */
+// local
+function xaBeA64LinkSplitData(rtData: unknown, userData: unknown): unknown {
+  const rs = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
+  const us = xaRtBssSplit(userData, sym("lbl"), sym("zeros"));
+  const rSz = head(tail(rs));
+  const uSz = head(tail(us));
+  const uBase = ((uSz > 0n) ? xaBeA64AlignUp(rSz, 16n) : rSz);
+  const bssLbls = ((uSz > 0n) ? xaBeA64QsShiftBssPairs(tail(tail(us)), uBase, tail(tail(rs))) : tail(tail(rs)));
+  return [xaAppendFast(head(rs), head(us)), al_wrap((uBase + uSz)), bssLbls];
+}
+
 /** Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail. */
 export function xaBeA64LinkRuntimePacked(codeChunks: unknown, rtData: unknown, userData: unknown, jitNoteP: unknown): unknown {
-  const split = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
-  return xaBeA64ParMergePackedBss(codeChunks, xaAppendFast(head(split), userData), 0n, jitNoteP, head(tail(split)), tail(tail(split)));
+  const sp = xaBeA64LinkSplitData(rtData, userData);
+  return xaBeA64ParMergePackedBss(codeChunks, nth(0n, sp), 0n, jitNoteP, nth(1n, sp), nth(2n, sp));
 }
 
 /** `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds). */
 export function xaBeA64LinkRuntimeParts(codeChunks: unknown, rtData: unknown, userData: unknown, jitNoteP: unknown): unknown {
-  const split = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
-  return xaBeA64ParMergePackedParts(codeChunks, xaAppendFast(head(split), userData), 0n, jitNoteP, head(tail(split)), tail(tail(split)));
+  const sp = xaBeA64LinkSplitData(rtData, userData);
+  return xaBeA64ParMergePackedParts(codeChunks, nth(0n, sp), 0n, jitNoteP, nth(1n, sp), nth(2n, sp));
 }
 
 /** Apply the same runtime-buffer layout to ACR, leaving its extra data untouched. */

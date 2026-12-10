@@ -3679,8 +3679,8 @@ def xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fas
             return res
         else:
             payload = tail(res)
-            fn_ir = nth(0, payload)
             cmod1 = nth(1, payload)
+            fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), cmod1, cmod)
             sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
             return xa_be_a64_compile_fns_packed_loop_nhr(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m, nhr)
 
@@ -4426,8 +4426,8 @@ def xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, sv_m,
             raise RuntimeError(tail(res))
         else:
             payload = tail(res)
-            fn_ir = nth(0, payload)
             new_mod = nth(1, payload)
+            fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), new_mod, mod)
             nsst = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
             return xa_be_a64_par_fused_chunk_loop(tail(hfuncs), data_kinds, funs, top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, xa_be_a64_cmod_reset_code(new_mod), nsst, target, jit1, nb_seen, nb_acc, head(rr), tail(rr))
 

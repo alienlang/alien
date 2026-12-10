@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3406,6 +3406,10 @@ export function xaBeA64FormSize(form: unknown, pos: unknown): unknown {
     {
       return 8n;
     }
+    case sym("qs-chk"):
+    {
+      return 12n;
+    }
     default:
     {
       return 4n;
@@ -4107,14 +4111,287 @@ export function xaBeA64ObjEncodeData(forms: unknown, pos: unknown, textLbls: unk
   }
 }
 
+/** Build a map of static quote IDs from `(qid . datum)` list `sq` for O(1) filtering. */
+// local
+function xaBeA64QsQidSet(sq: unknown, m: unknown): unknown {
+  if ((sq === null)) {
+    return m;
+  } else {
+    return xaBeA64QsQidSet(tail(sq), mapPut(m, head(head(sq)), true));
+  }
+}
+
+/**
+ * Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
+ * decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
+ * and store the 64-bit value at `[x2+dst-off]`.
+ */
+// local
+function xaBeA64QsFixFieldIr(srcOff: unknown, dstOff: unknown, sfx: unknown, acc: unknown): unknown {
+  const la = (".Lxa_qs_fa" + sfx);
+  const lb = (".Lxa_qs_fb" + sfx);
+  const lc = (".Lxa_qs_fc" + sfx);
+  const le = (".Lxa_qs_fe" + sfx);
+  return xaRevPrepend(
+    [
+      [sym("ldr-w"), 0n, 7n, srcOff],
+      [sym("and-bm"), 9n, 0n, 0n, 2n],
+      [sym("cmp-i"), 9n, 1n],
+      [sym("bcond"), "ne", la],
+      [sym("ubfm"), 0n, 0n, 3n, 63n],
+      [sym("add-r-lsl"), 0n, 0n, 0n, 1n],
+      [sym("add-r-lsl"), 0n, 6n, 0n, 3n],
+      [sym("add-i"), 0n, 0n, 1n],
+      [sym("b"), le],
+      [sym("lbl"), la],
+      [sym("cmp-i"), 9n, 2n],
+      [sym("bcond"), "ne", lb],
+      [sym("ubfm"), 0n, 0n, 3n, 63n],
+      [sym("ldr-rx"), 0n, 8n, 0n, 1n],
+      [sym("ldr-x"), 0n, 0n, 0n],
+      [sym("b"), le],
+      [sym("lbl"), lb],
+      [sym("cmp-i"), 9n, 4n],
+      [sym("bcond"), "ne", lc],
+      [sym("ubfm"), 0n, 0n, 3n, 63n],
+      [sym("ldr-rx"), 0n, 8n, 0n, 1n],
+      [sym("add-i"), 0n, 0n, 2n],
+      [sym("b"), le],
+      [sym("lbl"), lc],
+      [sym("sbfm"), 0n, 0n, 0n, 31n],
+      [sym("lbl"), le],
+      [sym("str-x"), 0n, 2n, dstOff]
+    ],
+    acc
+  );
+}
+
+/**
+ * Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
+ * `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
+ * ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
+ * root slot, and publishes `[xa_qs_state] = 1` with release `stlr`.
+ */
+export function xaBeA64QsRoutinesIr(): unknown {
+  const __th_1 = null;
+  const __th_2 = xaRevPrepend(
+    [
+      [sym("lbl"), "xa_qs_chk"],
+      [sym("stp-pre"), 16n, 17n, 31n, -2n],
+      [sym("adr-lbl"), 16n, "xa_qs_state"],
+      [sym("ldar-x"), 17n, 16n],
+      [sym("cbz"), 17n, ".Lxa_qs_slow"],
+      [sym("ldp-post"), 16n, 17n, 31n, 2n],
+      [sym("ret")],
+      [sym("lbl"), ".Lxa_qs_slow"],
+      [sym("sub-i"), 31n, 31n, 112n],
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("stp-off"), 6n, 7n, 31n, 6n],
+      [sym("stp-off"), 8n, 9n, 31n, 8n],
+      [sym("mrs-sysreg"), 17n, 23056n],
+      [sym("stp-off"), 10n, 17n, 31n, 10n],
+      [sym("stp-off"), 29n, 30n, 31n, 12n],
+      [sym("mov-rr"), 3n, 16n],
+      [sym("add-i"), 4n, 3n, 8n],
+      [sym("movz"), 5n, 1n, 0n],
+      [sym("lbl"), ".Lxa_qs_retry"],
+      [sym("ldar-x"), 0n, 3n],
+      [sym("cbnz"), 0n, ".Lxa_qs_out"],
+      [sym("ldaxr-x"), 0n, 4n],
+      [sym("cbnz"), 0n, ".Lxa_qs_spin"],
+      [sym("stlxr-x"), 1n, 5n, 4n],
+      [sym("cbnz"), 1n, ".Lxa_qs_spin"],
+      [sym("ldar-x"), 0n, 3n],
+      [sym("cbnz"), 0n, ".Lxa_qs_unlock"],
+      [sym("bl"), "xa_qs_fix"],
+      [sym("stlr-x"), 5n, 3n],
+      [sym("lbl"), ".Lxa_qs_unlock"],
+      [sym("movz"), 0n, 0n, 0n],
+      [sym("stlr-x"), 0n, 4n],
+      [sym("b"), ".Lxa_qs_out"],
+      [sym("lbl"), ".Lxa_qs_spin"],
+      [sym("clrex")],
+      [sym("yield")],
+      [sym("b"), ".Lxa_qs_retry"],
+      [sym("lbl"), ".Lxa_qs_out"],
+      [sym("ldp-off"), 29n, 30n, 31n, 12n],
+      [sym("ldp-off"), 10n, 17n, 31n, 10n],
+      [sym("msr-sysreg"), 17n, 23056n],
+      [sym("ldp-off"), 8n, 9n, 31n, 8n],
+      [sym("ldp-off"), 6n, 7n, 31n, 6n],
+      [sym("ldp-off"), 4n, 5n, 31n, 4n],
+      [sym("ldp-off"), 2n, 3n, 31n, 2n],
+      [sym("ldp-off"), 0n, 1n, 31n, 0n],
+      [sym("add-i"), 31n, 31n, 112n],
+      [sym("ldp-post"), 16n, 17n, 31n, 2n],
+      [sym("ret")],
+      [sym("lbl"), "xa_qs_fix"],
+      [sym("adr-lbl"), 6n, "xa_qs_cells"],
+      [sym("mov-rr"), 2n, 6n],
+      [sym("adr-lbl"), 7n, "xqp_all"],
+      [sym("ldr-x"), 1n, 3n, 24n],
+      [sym("adr-lbl"), 8n, "xa_qs_src"],
+      [sym("movz"), 10n, 6152n, 0n],
+      [sym("lbl"), ".Lxa_qs_cell"],
+      [sym("cbz"), 1n, ".Lxa_qs_roots"],
+      [sym("str-x"), 10n, 2n, 0n]
+    ],
+    __th_1
+  );
+  const __th_3 = xaBeA64QsFixFieldIr(0n, 8n, "a", __th_2);
+  const __th_4 = xaBeA64QsFixFieldIr(4n, 16n, "d", __th_3);
+  const __th_5 = xaRevPrepend(
+    [
+      [sym("add-i"), 7n, 7n, 8n],
+      [sym("add-i"), 2n, 2n, 24n],
+      [sym("sub-i"), 1n, 1n, 1n],
+      [sym("b"), ".Lxa_qs_cell"],
+      [sym("lbl"), ".Lxa_qs_roots"],
+      [sym("adr-lbl"), 7n, "xa_qs_roots"],
+      [sym("ldr-x"), 1n, 3n, 32n],
+      [sym("lbl"), ".Lxa_qs_rloop"],
+      [sym("cbz"), 1n, ".Lxa_qs_done"],
+      [sym("ldr-x"), 0n, 7n, 0n],
+      [sym("add-r"), 0n, 0n, 6n],
+      [sym("ldr-x"), 9n, 7n, 8n],
+      [sym("str-x"), 0n, 9n, 0n],
+      [sym("add-i"), 7n, 7n, 16n],
+      [sym("sub-i"), 1n, 1n, 1n],
+      [sym("b"), ".Lxa_qs_rloop"],
+      [sym("lbl"), ".Lxa_qs_done"],
+      [sym("ret")]
+    ],
+    __th_4
+  );
+  return reverse(__th_5);
+}
+
+/** Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`. */
+export function xaBeA64QsRootsSet(dataForms: unknown, inRoots: unknown, m: unknown): unknown {
+  if ((dataForms === null)) {
+    return m;
+  } else {
+    const f = head(dataForms);
+    const op = (pairp(f) ? head(f) : null);
+    if (al_eq(op, sym("lbl"))) {
+      const nm = nth(1n, f);
+      if (al_equal(nm, "xa_qs_roots")) {
+        return xaBeA64QsRootsSet(tail(dataForms), true, m);
+      } else if (al_truthy(inRoots)) {
+        return m;
+      } else {
+        return xaBeA64QsRootsSet(tail(dataForms), null, m);
+      }
+    } else if ((al_truthy(inRoots) &&
+      (al_eq(op, sym("addr")) || al_eq(op, sym("u64-lbl"))) &&
+      stringp(nth(1n, f)))) {
+      return xaBeA64QsRootsSet(tail(dataForms), true, mapPut(m, nth(1n, f), true));
+    } else {
+      return xaBeA64QsRootsSet(tail(dataForms), inRoots, m);
+    }
+  }
+}
+
+/** Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`. */
+export function xaBeA64QsShiftBssPairs(pairs: unknown, base: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return acc;
+  } else {
+    const p = head(pairs);
+    return xaBeA64QsShiftBssPairs(tail(pairs), base, cons(cons(head(p), al_wrap((base + tail(p)))), acc));
+  }
+}
+
+/** True when any string operand in `ops` is a static quote slot in `qs-set`. */
+// local
+function xaBeA64QsOpsInSetP(ops: unknown, qsSet: unknown): unknown {
+  if ((!pairp(ops))) {
+    return null;
+  } else if ((stringp(head(ops)) && qsSet.has(head(ops)))) {
+    return true;
+  } else {
+    return xaBeA64QsOpsInSetP(tail(ops), qsSet);
+  }
+}
+
+/**
+ * Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
+ * `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
+ */
+// local
+function xaBeA64QsRewriteObjCode(forms: unknown, qsSet: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("adr-ldr-x")) && qsSet.has(nth(2n, f)))) {
+      return xaBeA64QsRewriteObjCode(tail(forms), qsSet, cons(
+        f,
+        cons(
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          cons([sym("bl"), "xa_qs_chk"], cons([sym("stp-pre"), 29n, 30n, 31n, -2n], acc))
+        )
+      ));
+    } else if ((pairp(f) && (!(al_eq(head(f), sym("lbl")))) && al_truthy(xaBeA64QsOpsInSetP(tail(f), qsSet)))) {
+      throw new Error(("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " + al_str(head(f))));
+    } else {
+      return xaBeA64QsRewriteObjCode(tail(forms), qsSet, cons(f, acc));
+    }
+  }
+}
+
+/** Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds). */
+export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  return xaBeA64InitProgramCore(initlbl, allowskip, cmod, reverse(xaCmodXcmquos(cmod)), topFn, fnLblMap);
+}
+
+/** Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist. */
+export function xaBeA64InitProgramQsDispatch(cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  const sq = (al_truthy(xaCmodSandboxP(cmod)) ? null : xaQsStaticQuos(reverse(xaCmodXcmquos(cmod)), null));
+  if ((sq === null)) {
+    return xaBeA64InitProgramIrAs("xa_init_program", true, cmod, topFn, fnLblMap);
+  } else {
+    return xaBeA64InitProgramQs(cmod, sq, topFn, fnLblMap);
+  }
+}
+
+/**
+ * Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
+ * unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
+ */
+export function xaBeA64InitProgramQs(cmod: unknown, sq: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  const st0 = [cmod, new Map(), null, 0n, new Map(), null, 0n, new Map(), new Map(), null, 0n];
+  const ir = xaQsImagesLoop(sq, null, st0);
+  const st1 = al_at(ir, 1n);
+  const qmod1 = al_at(st1, 0n);
+  const ncells = al_at(st1, 10n);
+  const packed = bytesConcat(reverse(al_at(st1, 9n)));
+  const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), xaBeA64QsQidSet(sq, new Map()), null);
+  const ipr = xaBeA64InitProgramCore("xa_init_program", true, qmod1, eager, topFn, fnLblMap);
+  const mod1 = head(ipr);
+  const qsData = xaQsData(al_at(ir, 0n), al_at(st1, 5n), reverse(al_at(st1, 2n)), packed, ncells, mod1);
+  const mod2 = xaBeA64CmodSetData(mod1, xaRevPrepend(qsData, xaCmodXcmdata(mod1)));
+  return cons(mod2, xaAppendFast(tail(ipr), xaBeA64QsRoutinesIr()));
+}
+
 /** Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters. */
-export function xaBeA64EmitObjBundle(codeForms: unknown, dataForms: unknown, bssSize: unknown, globalDefs: unknown, extSyms: unknown, tgtDesc: unknown, opts: unknown): unknown {
+export function xaBeA64EmitObjBundle(codeForms0: unknown, dataForms0: unknown, bssSize0: unknown, globalDefs: unknown, extSyms: unknown, tgtDesc: unknown, opts: unknown): unknown {
+  const dsplit = xaRtBssSplit(dataForms0, sym("lbl"), sym("zeros"));
+  const dataForms = head(dsplit);
+  const ubssSz = head(tail(dsplit));
+  const ubssBase = ((ubssSz > 0n) ? xaBeA64AlignUp(bssSize0, 16n) : bssSize0);
+  const bssSize = al_wrap((ubssBase + ubssSz));
+  const qsSet = xaBeA64QsRootsSet(dataForms, null, new Map());
+  const codeForms = ((al_len(qsSet) > 0n) ? xaBeA64QsRewriteObjCode(codeForms0, qsSet, null) : codeForms0);
   const cinfo = xaBeA64LayoutCodeFixpoint(codeForms, 0n, 0n);
   const textLbls = nth(1n, cinfo);
   const wcode = nth(2n, cinfo);
   const dlay = xaBeA64LayoutLoop(dataForms, 0n, 0n, null, new Map());
   const dataLbls = tail(dlay);
-  const extraBss = xaBeA64ObjOpt(opts, sym("bss-lbls"), null);
+  const extraBss0 = xaBeA64ObjOpt(opts, sym("bss-lbls"), null);
+  const extraBss = ((ubssSz > 0n) ? xaBeA64QsShiftBssPairs(tail(tail(dsplit)), ubssBase, extraBss0) : extraBss0);
   const bssPairs = cons(cons("xa_bss_base", 0n), extraBss);
   const bssLbls = xaBeA64ObjBssMap(bssPairs, new Map());
   const extSet0 = xaBeA64ObjExtSet(extSyms, new Map());

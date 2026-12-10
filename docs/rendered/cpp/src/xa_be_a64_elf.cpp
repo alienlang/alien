@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -4535,6 +4536,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           const auto xar_case_k = op;
           if (al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("adr-str-x")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz-far")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz-far"))) {
             return int64_t{8};
+          } else if (al_equal(xar_case_k, al_sym("qs-chk"))) {
+            return int64_t{12};
           } else if (al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbnz"))) {
             const auto lbl = al_nth(int64_t{2}, form);
             if (al_is_str(lbl) && (!(al_has(fn_str_lbls, lbl)))) {
@@ -4648,6 +4651,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           const auto xar_case_k = op;
           if (al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("adr-str-x")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz-far")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz-far"))) {
             return int64_t{8};
+          } else if (al_equal(xar_case_k, al_sym("qs-chk"))) {
+            return int64_t{12};
           } else {
             return int64_t{4};
           }
@@ -4841,6 +4846,37 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_fn_enc_bcond_far(auto cc, auto lbl, auto pos, auto fenv, auto widx, auto acc, auto rels) {
+  if (xa_be_a64_cc_code(cc) >= int64_t{14}) {
+    const auto pr = xa_be_a64_fn_enc_rel_br(
+      int64_t{335544320},
+      lbl,
+      al_fx_add(al_at_c<0>(fenv), pos),
+      al_at_c<1>(fenv),
+      al_at_c<2>(fenv),
+      widx,
+      acc,
+      rels
+    );
+    return al_cons(al_cons(xa_pk_u32(int64_t{3573751839LL}), al_head(pr)), al_tail(pr));
+  } else {
+    const auto inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
+    const auto w0 = xa_be_a64_u32((int64_t{1409286144} | (al_shl(int64_t{2}, int64_t{5}) | inv)));
+    return xa_be_a64_fn_enc_rel_br(
+      int64_t{335544320},
+      lbl,
+      al_fx_add(al_fx_add(al_at_c<0>(fenv), pos), int64_t{4}),
+      al_at_c<1>(fenv),
+      al_at_c<2>(fenv),
+      al_fx_add(widx, int64_t{1}),
+      al_cons(xa_pk_u32(w0), acc),
+      rels
+    );
+  }
+}
+
 /// Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 // local
 [[nodiscard]] AlVal xa_be_a64_fn_encode_loop_env(auto forms, auto pos, auto fenv, auto acc, auto rels, auto widx) {
@@ -4975,51 +5011,47 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_cons(arel, rels),
         al_fx_add(widx, int64_t{2})
       );
+    } else if (al_equal(xar_case_k, al_sym("qs-chk"))) {
+      const auto w_stp = xa_pk_u32(
+        xa_be_a64_inst_word(
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          int64_t{0},
+          nullptr
+        )
+      );
+      const auto w_ldp = xa_pk_u32(
+        xa_be_a64_inst_word(
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          int64_t{0},
+          nullptr
+        )
+      );
+      return xa_be_a64_fn_encode_loop_env(
+        al_tail(forms),
+        al_fx_add(pos, int64_t{12}),
+        fenv,
+        al_cons(w_ldp, al_cons(xa_pk_u32(int64_t{0}), al_cons(w_stp, acc))),
+        al_cons(al_list(al_sym("qs-chk"), widx, al_head(al_tail(form)), nullptr), rels),
+        al_fx_add(widx, int64_t{3})
+      );
     } else if (al_equal(xar_case_k, al_sym("bcond-far"))) {
-      const auto cc = al_head(al_tail(form));
-      const auto lbl = al_nth(int64_t{2}, form);
-      const auto c = xa_be_a64_cc_code(cc);
-      if (c >= int64_t{14}) {
-        const auto pr = xa_be_a64_fn_enc_rel_br(
-          int64_t{335544320},
-          lbl,
-          al_fx_add(al_at_c<0>(fenv), pos),
-          al_at_c<1>(fenv),
-          al_at_c<2>(fenv),
-          widx,
-          acc,
-          rels
-        );
-        return xa_be_a64_fn_encode_loop_env(
-          al_tail(forms),
-          al_fx_add(pos, int64_t{8}),
-          fenv,
-          al_cons(xa_pk_u32(int64_t{3573751839LL}), al_head(pr)),
-          al_tail(pr),
-          al_fx_add(widx, int64_t{2})
-        );
-      } else {
-        const auto inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
-        const auto w0 = xa_be_a64_u32((int64_t{1409286144} | (al_shl(int64_t{2}, int64_t{5}) | inv)));
-        const auto pr = xa_be_a64_fn_enc_rel_br(
-          int64_t{335544320},
-          lbl,
-          al_fx_add(al_fx_add(al_at_c<0>(fenv), pos), int64_t{4}),
-          al_at_c<1>(fenv),
-          al_at_c<2>(fenv),
-          al_fx_add(widx, int64_t{1}),
-          al_cons(xa_pk_u32(w0), acc),
-          rels
-        );
-        return xa_be_a64_fn_encode_loop_env(
-          al_tail(forms),
-          al_fx_add(pos, int64_t{8}),
-          fenv,
-          al_head(pr),
-          al_tail(pr),
-          al_fx_add(widx, int64_t{2})
-        );
-      }
+      const auto pr = xa_be_a64_fn_enc_bcond_far(
+        al_head(al_tail(form)),
+        al_nth(int64_t{2}, form),
+        pos,
+        fenv,
+        widx,
+        acc,
+        rels
+      );
+      return xa_be_a64_fn_encode_loop_env(
+        al_tail(forms),
+        al_fx_add(pos, int64_t{8}),
+        fenv,
+        al_head(pr),
+        al_tail(pr),
+        al_fx_add(widx, int64_t{2})
+      );
     } else if (al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz-far"))) {
       const auto inv_base = (al_eq(op, al_sym("cbnz-far")) ? int64_t{3019898880LL} : int64_t{3036676096LL});
       const auto r = xa_be_a64_chk_reg31(al_head(al_tail(form)), "cbz rt");
@@ -5090,49 +5122,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_equal(xar_case_k, al_sym("bcond"))) {
       const auto lbl = al_nth(int64_t{2}, form);
       if ((!al_is_null(al_at_c<3>(fenv))) && al_is_str(lbl) && (!(al_has(al_at_c<3>(fenv), lbl)))) {
-        const auto cc = al_head(al_tail(form));
-        const auto c = xa_be_a64_cc_code(cc);
-        if (c >= int64_t{14}) {
-          const auto pr = xa_be_a64_fn_enc_rel_br(
-            int64_t{335544320},
-            lbl,
-            al_fx_add(al_at_c<0>(fenv), pos),
-            al_at_c<1>(fenv),
-            al_at_c<2>(fenv),
-            widx,
-            acc,
-            rels
-          );
-          return xa_be_a64_fn_encode_loop_env(
-            al_tail(forms),
-            al_fx_add(pos, int64_t{8}),
-            fenv,
-            al_cons(xa_pk_u32(int64_t{3573751839LL}), al_head(pr)),
-            al_tail(pr),
-            al_fx_add(widx, int64_t{2})
-          );
-        } else {
-          const auto inv = xa_be_a64_cc_code(xa_be_a64_invert_cc(cc));
-          const auto w0 = xa_be_a64_u32((int64_t{1409286144} | (al_shl(int64_t{2}, int64_t{5}) | inv)));
-          const auto pr = xa_be_a64_fn_enc_rel_br(
-            int64_t{335544320},
-            lbl,
-            al_fx_add(al_fx_add(al_at_c<0>(fenv), pos), int64_t{4}),
-            al_at_c<1>(fenv),
-            al_at_c<2>(fenv),
-            al_fx_add(widx, int64_t{1}),
-            al_cons(xa_pk_u32(w0), acc),
-            rels
-          );
-          return xa_be_a64_fn_encode_loop_env(
-            al_tail(forms),
-            al_fx_add(pos, int64_t{8}),
-            fenv,
-            al_head(pr),
-            al_tail(pr),
-            al_fx_add(widx, int64_t{2})
-          );
-        }
+        const auto pr = xa_be_a64_fn_enc_bcond_far(al_head(al_tail(form)), lbl, pos, fenv, widx, acc, rels);
+        return xa_be_a64_fn_encode_loop_env(
+          al_tail(forms),
+          al_fx_add(pos, int64_t{8}),
+          fenv,
+          al_head(pr),
+          al_tail(pr),
+          al_fx_add(widx, int64_t{2})
+        );
       } else {
         const auto tbl = al_if(al_is_int(lbl), [&]() { return al_at_c<1>(fenv); }, [&]() { return al_at_c<2>(fenv); });
         const auto w = xa_be_a64_inst_word(form, al_fx_add(al_at_c<0>(fenv), pos), tbl);
@@ -5253,6 +5251,47 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_be_a64_fn_encode_loop_ext(forms, pos, vbase, ltbl, gtbl, nullptr, acc, rels, widx);
 }
 
+/// Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+/// fail closed if any other non-label instruction references a label in `qsl`.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_guard_lbls_loop(auto forms, auto qsl, auto acc) {
+  if (al_is_null(forms)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(forms);
+    if (al_is_pair(f) &&
+      al_eq(al_head(f), al_sym("adr-ldr-x")) &&
+      al_truthy(xa_qs_lbl_in_p(al_nth(int64_t{2}, f), qsl))) {
+      return xa_be_a64_qs_guard_lbls_loop(
+        al_tail(forms),
+        qsl,
+        al_cons(f, al_cons(al_list(al_sym("qs-chk"), al_nth(int64_t{2}, f)), acc))
+      );
+    } else if (al_is_pair(f) &&
+      (!(al_eq(al_head(f), al_sym("lbl")))) &&
+      al_truthy(xa_qs_ins_has_p(al_tail(f), qsl))) {
+      throw std::runtime_error(al_str(al_cat("xa-be-a64-qs-guard-fn-ir: unguarded static quote op: ", al_str(al_head(f)))));
+    } else {
+      return xa_be_a64_qs_guard_lbls_loop(al_tail(forms), qsl, al_cons(f, acc));
+    }
+  }
+}
+
+/// Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+/// `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+[[nodiscard]] AlVal xa_be_a64_qs_guard_fn_ir(auto forms, auto new_mod, auto old_mod) {
+  if (al_truthy(xa_cmod_sandbox_p(new_mod))) {
+    return forms;
+  } else {
+    const auto qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(old_mod), new_mod, nullptr);
+    if (al_is_null(qsl)) {
+      return forms;
+    } else {
+      return xa_be_a64_qs_guard_lbls_loop(forms, qsl, nullptr);
+    }
+  }
+}
+
 /// Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
 [[nodiscard]] AlVal xa_be_a64_stream_add_fn_ir(auto forms, auto vbase, auto sst) {
   const auto pos = al_nth(int64_t{0}, sst);
@@ -5365,9 +5404,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-[[nodiscard]] AlVal xa_be_a64_resolve_rels_loop(auto rels, auto cvbase, auto tbl3, auto racc) {
+/// Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_chk_unpaired(auto prev_qs) {
+  if (!al_is_null(prev_qs)) {
+    throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unpaired qs-chk guard for: ", al_str(al_tail(prev_qs)))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+/// Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+[[nodiscard]] AlVal xa_be_a64_resolve_rels_loop(auto rels, auto cvbase, auto tbl3, auto qs_set, auto prev_qs, auto racc) {
   if (al_is_null(rels)) {
+    [[maybe_unused]] const auto _u = xa_be_a64_qs_chk_unpaired(prev_qs);
     return al_i64_vec_from_list(al_reverse(racc));
   } else {
     const auto rel = al_head(rels);
@@ -5376,85 +5427,163 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto lbl = al_nth(int64_t{2}, rel);
     const auto extra = al_nth(int64_t{3}, rel);
     const auto pc = (cvbase + al_fx_mul(widx, int64_t{4}));
-    if (al_eq(kind, al_sym("b26"))) {
-      const auto tgt = xa_be_a64_lookup_lbl(lbl, tbl3, true);
-      const auto w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(w), al_cons(widx, racc))
+    if (al_eq(kind, al_sym("qs-chk"))) {
+      [[maybe_unused]] const auto _u = xa_be_a64_qs_chk_unpaired(prev_qs);
+      [[maybe_unused]] const auto _q = [&]() -> AlVal {
+        if (al_has(qs_set, lbl)) {
+          return nullptr;
+        } else {
+          throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: ", al_str(lbl))));
+        }
+      }();
+      const auto tgt = xa_be_a64_lookup_lbl("xa_qs_chk", tbl3, true);
+      const auto w = xa_be_a64_branch_delta_word(
+        int64_t{2483027968LL},
+        (tgt - (pc + int64_t{4})),
+        "xa_qs_chk"
       );
-    } else if (al_eq(kind, al_sym("adrp2-off"))) {
-      const auto ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc);
       return xa_be_a64_resolve_rels_loop(
         al_tail(rels),
         cvbase,
         tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
-    } else if (al_eq(kind, al_sym("adrp2-add"))) {
-      const auto ws = xa_be_a64_adrp_add_words(al_head(extra), lbl, al_tail(extra), pc, tbl3);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
-    } else if (al_eq(kind, al_sym("adrp2-add-off"))) {
-      const auto ws = xa_be_a64_adrp_add_words_addr(al_head(extra), (cvbase + lbl), al_tail(extra), pc);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        qs_set,
+        al_cons(widx, lbl),
+        al_cons(xa_pk_u32(w), al_cons(al_fx_add(widx, int64_t{1}), racc))
       );
     } else if (al_eq(kind, al_sym("adrp2-ldr"))) {
+      [[maybe_unused]] const auto _g = [&]() -> AlVal {
+        if (al_has(qs_set, lbl)) {
+          if ((!al_is_null(prev_qs)) &&
+            (al_fx_add(al_head(prev_qs), int64_t{3}) == widx) &&
+            al_equal(al_tail(prev_qs), lbl)) {
+            return nullptr;
+          } else {
+            throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unguarded static quote load: ", al_str(lbl))));
+          }
+        } else {
+          return xa_be_a64_qs_chk_unpaired(prev_qs);
+        }
+      }();
       const auto ws = xa_be_a64_adrp_ldr_words(extra, lbl, pc, tbl3);
       return xa_be_a64_resolve_rels_loop(
         al_tail(rels),
         cvbase,
         tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
-    } else if (al_eq(kind, al_sym("adrp2-ldr-off"))) {
-      const auto ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
-    } else if (al_eq(kind, al_sym("adrp2-str"))) {
-      const auto ws = xa_be_a64_adrp_str_words(al_head(extra), al_tail(extra), lbl, pc, tbl3);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
-    } else if (al_eq(kind, al_sym("adrp2-str-off"))) {
-      const auto ws = xa_be_a64_adrp_str_words_addr(al_head(extra), al_tail(extra), (cvbase + lbl), pc);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
+        qs_set,
+        nullptr,
         al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
       );
     } else {
-      const auto ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3);
-      return xa_be_a64_resolve_rels_loop(
-        al_tail(rels),
-        cvbase,
-        tbl3,
-        al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
-      );
+      [[maybe_unused]] const auto _u = xa_be_a64_qs_chk_unpaired(prev_qs);
+      if (al_eq(kind, al_sym("b26"))) {
+        const auto tgt = xa_be_a64_lookup_lbl(lbl, tbl3, true);
+        const auto w = xa_be_a64_branch_delta_word(extra, (tgt - pc), lbl);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(w), al_cons(widx, racc))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-off"))) {
+        const auto ws = xa_be_a64_adrp_words_addr(extra, (cvbase + lbl), pc);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-add"))) {
+        [[maybe_unused]] const auto _q = [&]() -> AlVal {
+          if (al_has(qs_set, lbl)) {
+            throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unguarded static quote ref: ", al_str(lbl))));
+          } else {
+            return nullptr;
+          }
+        }();
+        const auto ws = xa_be_a64_adrp_add_words(al_head(extra), lbl, al_tail(extra), pc, tbl3);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-add-off"))) {
+        const auto ws = xa_be_a64_adrp_add_words_addr(al_head(extra), (cvbase + lbl), al_tail(extra), pc);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-ldr-off"))) {
+        const auto ws = xa_be_a64_adrp_ldr_words_addr(extra, (cvbase + lbl), pc);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-str"))) {
+        [[maybe_unused]] const auto _q = [&]() -> AlVal {
+          if (al_has(qs_set, lbl)) {
+            throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unguarded static quote ref: ", al_str(lbl))));
+          } else {
+            return nullptr;
+          }
+        }();
+        const auto ws = xa_be_a64_adrp_str_words(al_head(extra), al_tail(extra), lbl, pc, tbl3);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else if (al_eq(kind, al_sym("adrp2-str-off"))) {
+        const auto ws = xa_be_a64_adrp_str_words_addr(al_head(extra), al_tail(extra), (cvbase + lbl), pc);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      } else {
+        [[maybe_unused]] const auto _q = [&]() -> AlVal {
+          if (al_has(qs_set, lbl)) {
+            throw std::runtime_error(al_str(al_cat("xa-be-a64-resolve-rels: unguarded static quote ref: ", al_str(lbl))));
+          } else {
+            return nullptr;
+          }
+        }();
+        const auto ws = xa_be_a64_adrp_words(extra, lbl, pc, tbl3);
+        return xa_be_a64_resolve_rels_loop(
+          al_tail(rels),
+          cvbase,
+          tbl3,
+          qs_set,
+          nullptr,
+          al_cons(xa_pk_u32(al_tail(ws)), al_cons(al_fx_add(widx, int64_t{1}), al_cons(xa_pk_u32(al_head(ws)), al_cons(widx, racc))))
+        );
+      }
     }
   }
 }
 
 /// Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-[[nodiscard]] AlVal xa_be_a64_push_resolved_chunks(auto placed, auto tbl3, auto acc) {
+[[nodiscard]] AlVal xa_be_a64_push_resolved_chunks(auto placed, auto tbl3, auto qs_set, auto acc) {
   if (al_is_null(placed)) {
     return acc;
   } else {
@@ -5462,8 +5591,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto pvec = al_nth(int64_t{0}, pl);
     const auto rels = al_nth(int64_t{1}, pl);
     const auto cvbase = al_nth(int64_t{2}, pl);
-    const auto acc1 = al_if((al_len(pvec) == int64_t{0}), [&]() { return acc; }, [&]() { return al_cons(std::vector<AlVal>{pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, nullptr)}, acc); });
-    return xa_be_a64_push_resolved_chunks(al_tail(placed), tbl3, acc1);
+    const auto acc1 = [&]() -> AlVal {
+      if (al_len(pvec) == int64_t{0}) {
+        return acc;
+      } else {
+        return al_cons(std::vector<AlVal>{
+          pvec,
+          xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, qs_set, nullptr, nullptr),
+        }, acc);
+      }
+    }();
+    return xa_be_a64_push_resolved_chunks(al_tail(placed), tbl3, qs_set, acc1);
   }
 }
 
@@ -5545,7 +5683,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_elf_hdr_pad(code_off, (al_truthy(jit_note_p) ? int64_t{272} : int64_t{176})),
     al_if(al_truthy(jit_note_p), [&]() { return xa_push_air_jit_note_raw(vbase, al_cat("A64_AIR_", "JIT_V01"), r2); }, [&]() { return r2; })
   );
-  const auto r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b);
+  const auto qs_set = xa_be_a64_qs_roots_set(data_forms, nullptr, AlMap{});
+  const auto r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, qs_set, r2b);
   const auto gap = (data_off - code_end);
   const auto r4 = xa_push_zeros_raw(gap, r3);
   const auto r5 = xa_be_a64_encode_loop_ex(data_forms, int64_t{0}, data_vaddr, tbl3, nullptr, r4);
@@ -5574,29 +5713,41 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+// local
+[[nodiscard]] AlVal xa_be_a64_link_split_data(auto rt_data, auto user_data) {
+  const auto rs = xa_rt_bss_split(rt_data, al_sym("lbl"), al_sym("zeros"));
+  const auto us = xa_rt_bss_split(user_data, al_sym("lbl"), al_sym("zeros"));
+  const auto r_sz = al_head(al_tail(rs));
+  const auto u_sz = al_head(al_tail(us));
+  const auto u_base = al_if((u_sz > int64_t{0}), [&]() { return xa_be_a64_align_up(r_sz, int64_t{16}); }, [&]() { return r_sz; });
+  const auto bss_lbls = al_if((u_sz > int64_t{0}), [&]() { return xa_be_a64_qs_shift_bss_pairs(al_tail(al_tail(us)), u_base, al_tail(al_tail(rs))); }, [&]() { return al_tail(al_tail(rs)); });
+  return al_list(xa_append_fast(al_head(rs), al_head(us)), al_fx_add(u_base, u_sz), bss_lbls);
+}
+
 /// Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 [[nodiscard]] AlVal xa_be_a64_link_runtime_packed(auto code_chunks, auto rt_data, auto user_data, auto jit_note_p) {
-  const auto split = xa_rt_bss_split(rt_data, al_sym("lbl"), al_sym("zeros"));
+  const auto sp = xa_be_a64_link_split_data(rt_data, user_data);
   return xa_be_a64_par_merge_packed_bss(
     code_chunks,
-    xa_append_fast(al_head(split), user_data),
+    al_nth(int64_t{0}, sp),
     int64_t{0},
     jit_note_p,
-    al_head(al_tail(split)),
-    al_tail(al_tail(split))
+    al_nth(int64_t{1}, sp),
+    al_nth(int64_t{2}, sp)
   );
 }
 
 /// `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 [[nodiscard]] AlVal xa_be_a64_link_runtime_parts(auto code_chunks, auto rt_data, auto user_data, auto jit_note_p) {
-  const auto split = xa_rt_bss_split(rt_data, al_sym("lbl"), al_sym("zeros"));
+  const auto sp = xa_be_a64_link_split_data(rt_data, user_data);
   return xa_be_a64_par_merge_packed_parts(
     code_chunks,
-    xa_append_fast(al_head(split), user_data),
+    al_nth(int64_t{0}, sp),
     int64_t{0},
     jit_note_p,
-    al_head(al_tail(split)),
-    al_tail(al_tail(split))
+    al_nth(int64_t{1}, sp),
+    al_nth(int64_t{2}, sp)
   );
 }
 

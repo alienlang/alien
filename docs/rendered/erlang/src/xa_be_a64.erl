@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7]).
+-export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_qs_routines_ir/0, xa_be_a64_qs_roots_set/3, xa_be_a64_qs_shift_bss_pairs/3, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_qs_dispatch/3, xa_be_a64_init_program_qs/4, xa_be_a64_emit_obj_bundle/7]).
 -export_type([xa_be_a64_str_list/0, xa_be_a64_i64_list/0, xa_be_a64_i64_pair/0, xa_be_a64_slot_map/0, xa_be_a64_reg_off_list/0, xa_be_a64_reg_pair_list/0, xa_be_a64_alist/2]).
 
 %% List of AArch64 register names, labels, or symbol strings.
@@ -1934,6 +1934,7 @@ xa_be_a64_form_size(Form, Pos) ->
             false -> 0
         end;
         AlCase_2 when AlCase_2 =:= 'adr-lbl'; AlCase_2 =:= 'adr-lbl-add'; AlCase_2 =:= 'adr-ldr-x'; AlCase_2 =:= 'adr-str-x'; AlCase_2 =:= 'adrp-lbl'; AlCase_2 =:= 'adrp-add-lbl'; AlCase_2 =:= 'adrp-ldr-lbl'; AlCase_2 =:= 'adrp-str-lbl'; AlCase_2 =:= 'adr-ldr-w'; AlCase_2 =:= 'adr-ldr-h'; AlCase_2 =:= 'adr-ldr-b'; AlCase_2 =:= 'adr-str-w'; AlCase_2 =:= 'adr-str-h'; AlCase_2 =:= 'adr-str-b'; AlCase_2 =:= 'bcond-far'; AlCase_2 =:= 'cbz-far'; AlCase_2 =:= 'cbnz-far'; AlCase_2 =:= 'tbz-far'; AlCase_2 =:= 'tbnz-far' -> 8;
+        'qs-chk' -> 12;
         _ -> 4
     end.
 
@@ -2862,14 +2863,295 @@ xa_be_a64_obj_encode_data(Forms, Pos, TextLbls, DataLbls, BssLbls, ExtSet, Bytes
             end
     end.
 
+%% Build a map of static quote IDs from `(qid . datum)` list `sq` for O(1) filtering.
+% local
+xa_be_a64_qs_qid_set(Sq, M) ->
+    case (Sq =:= nil orelse Sq =:= []) of
+        true -> M;
+        false -> xa_be_a64_qs_qid_set(al_cdr(Sq), al_put(M, al_car(al_car(Sq)), true))
+    end.
+
+%% Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
+%% decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
+%% and store the 64-bit value at `[x2+dst-off]`.
+% local
+xa_be_a64_qs_fix_field_ir(SrcOff, DstOff, Sfx, Acc) ->
+    La = (".Lxa_qs_fa" ++ Sfx),
+    Lb = (".Lxa_qs_fb" ++ Sfx),
+    Lc = (".Lxa_qs_fc" ++ Sfx),
+    Le = (".Lxa_qs_fe" ++ Sfx),
+    xa_rev_prepend(
+        [
+            ['ldr-w', 0, 7, SrcOff],
+            ['and-bm', 9, 0, 0, 2],
+            ['cmp-i', 9, 1],
+            [bcond, "ne", La],
+            [ubfm, 0, 0, 3, 63],
+            ['add-r-lsl', 0, 0, 0, 1],
+            ['add-r-lsl', 0, 6, 0, 3],
+            ['add-i', 0, 0, 1],
+            [b, Le],
+            [lbl, La],
+            ['cmp-i', 9, 2],
+            [bcond, "ne", Lb],
+            [ubfm, 0, 0, 3, 63],
+            ['ldr-rx', 0, 8, 0, 1],
+            ['ldr-x', 0, 0, 0],
+            [b, Le],
+            [lbl, Lb],
+            ['cmp-i', 9, 4],
+            [bcond, "ne", Lc],
+            [ubfm, 0, 0, 3, 63],
+            ['ldr-rx', 0, 8, 0, 1],
+            ['add-i', 0, 0, 2],
+            [b, Le],
+            [lbl, Lc],
+            [sbfm, 0, 0, 0, 31],
+            [lbl, Le],
+            ['str-x', 0, 2, DstOff]
+        ],
+        Acc
+    ).
+
+%% Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
+%% `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
+%% ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
+%% root slot, and publishes `[xa_qs_state] = 1` with release `stlr`.
+xa_be_a64_qs_routines_ir() ->
+    _Th1 = nil,
+    _Th2 = xa_rev_prepend(
+        [
+            [lbl, "xa_qs_chk"],
+            ['stp-pre', 16, 17, 31, -2],
+            ['adr-lbl', 16, "xa_qs_state"],
+            ['ldar-x', 17, 16],
+            [cbz, 17, ".Lxa_qs_slow"],
+            ['ldp-post', 16, 17, 31, 2],
+            [ret],
+            [lbl, ".Lxa_qs_slow"],
+            ['sub-i', 31, 31, 112],
+            ['stp-off', 0, 1, 31, 0],
+            ['stp-off', 2, 3, 31, 2],
+            ['stp-off', 4, 5, 31, 4],
+            ['stp-off', 6, 7, 31, 6],
+            ['stp-off', 8, 9, 31, 8],
+            ['mrs-sysreg', 17, 23056],
+            ['stp-off', 10, 17, 31, 10],
+            ['stp-off', 29, 30, 31, 12],
+            ['mov-rr', 3, 16],
+            ['add-i', 4, 3, 8],
+            [movz, 5, 1, 0],
+            [lbl, ".Lxa_qs_retry"],
+            ['ldar-x', 0, 3],
+            [cbnz, 0, ".Lxa_qs_out"],
+            ['ldaxr-x', 0, 4],
+            [cbnz, 0, ".Lxa_qs_spin"],
+            ['stlxr-x', 1, 5, 4],
+            [cbnz, 1, ".Lxa_qs_spin"],
+            ['ldar-x', 0, 3],
+            [cbnz, 0, ".Lxa_qs_unlock"],
+            [bl, "xa_qs_fix"],
+            ['stlr-x', 5, 3],
+            [lbl, ".Lxa_qs_unlock"],
+            [movz, 0, 0, 0],
+            ['stlr-x', 0, 4],
+            [b, ".Lxa_qs_out"],
+            [lbl, ".Lxa_qs_spin"],
+            [clrex],
+            [yield],
+            [b, ".Lxa_qs_retry"],
+            [lbl, ".Lxa_qs_out"],
+            ['ldp-off', 29, 30, 31, 12],
+            ['ldp-off', 10, 17, 31, 10],
+            ['msr-sysreg', 17, 23056],
+            ['ldp-off', 8, 9, 31, 8],
+            ['ldp-off', 6, 7, 31, 6],
+            ['ldp-off', 4, 5, 31, 4],
+            ['ldp-off', 2, 3, 31, 2],
+            ['ldp-off', 0, 1, 31, 0],
+            ['add-i', 31, 31, 112],
+            ['ldp-post', 16, 17, 31, 2],
+            [ret],
+            [lbl, "xa_qs_fix"],
+            ['adr-lbl', 6, "xa_qs_cells"],
+            ['mov-rr', 2, 6],
+            ['adr-lbl', 7, "xqp_all"],
+            ['ldr-x', 1, 3, 24],
+            ['adr-lbl', 8, "xa_qs_src"],
+            [movz, 10, 6152, 0],
+            [lbl, ".Lxa_qs_cell"],
+            [cbz, 1, ".Lxa_qs_roots"],
+            ['str-x', 10, 2, 0]
+        ],
+        _Th1
+    ),
+    _Th3 = xa_be_a64_qs_fix_field_ir(0, 8, "a", _Th2),
+    _Th4 = xa_be_a64_qs_fix_field_ir(4, 16, "d", _Th3),
+    _Th5 = xa_rev_prepend(
+        [
+            ['add-i', 7, 7, 8],
+            ['add-i', 2, 2, 24],
+            ['sub-i', 1, 1, 1],
+            [b, ".Lxa_qs_cell"],
+            [lbl, ".Lxa_qs_roots"],
+            ['adr-lbl', 7, "xa_qs_roots"],
+            ['ldr-x', 1, 3, 32],
+            [lbl, ".Lxa_qs_rloop"],
+            [cbz, 1, ".Lxa_qs_done"],
+            ['ldr-x', 0, 7, 0],
+            ['add-r', 0, 0, 6],
+            ['ldr-x', 9, 7, 8],
+            ['str-x', 0, 9, 0],
+            ['add-i', 7, 7, 16],
+            ['sub-i', 1, 1, 1],
+            [b, ".Lxa_qs_rloop"],
+            [lbl, ".Lxa_qs_done"],
+            [ret]
+        ],
+        _Th4
+    ),
+    lists:reverse(_Th5).
+
+%% Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`.
+xa_be_a64_qs_roots_set(DataForms, InRoots, M) ->
+    case (DataForms =:= nil orelse DataForms =:= []) of
+        true -> M;
+        false ->
+            F = al_car(DataForms),
+            Op = case (is_list(F) andalso F =/= []) of
+                true -> al_car(F);
+                false -> nil
+            end,
+            case (Op =:= lbl) of
+                true -> Nm = al_nth(1, F),
+                case (Nm =:= "xa_qs_roots") of
+                    true -> xa_be_a64_qs_roots_set(al_cdr(DataForms), true, M);
+                    false -> case al_truthy(InRoots) of
+                        true -> M;
+                        false -> xa_be_a64_qs_roots_set(al_cdr(DataForms), nil, M)
+                    end
+                end;
+                false -> case (al_truthy(InRoots) andalso
+                    ((Op =:= addr) orelse (Op =:= 'u64-lbl')) andalso
+                    is_list(al_nth(1, F))) of
+                    true -> xa_be_a64_qs_roots_set(al_cdr(DataForms), true, al_put(M, al_nth(1, F), true));
+                    false -> xa_be_a64_qs_roots_set(al_cdr(DataForms), InRoots, M)
+                end
+            end
+    end.
+
+%% Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`.
+xa_be_a64_qs_shift_bss_pairs(Pairs, Base, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Pairs),
+            xa_be_a64_qs_shift_bss_pairs(
+                al_cdr(Pairs),
+                Base,
+                al_cons(al_cons(al_car(P), al_wrap((Base + al_cdr(P)))), Acc)
+            )
+    end.
+
+%% True when any string operand in `ops` is a static quote slot in `qs-set`.
+% local
+xa_be_a64_qs_ops_in_set_p(Ops, QsSet) ->
+    case (not (is_list(Ops) andalso Ops =/= [])) of
+        true -> nil;
+        false -> case (is_list(al_car(Ops)) andalso maps:is_key(al_car(Ops), QsSet)) of
+            true -> true;
+            false -> xa_be_a64_qs_ops_in_set_p(al_cdr(Ops), QsSet)
+        end
+    end.
+
+%% Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
+%% `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
+% local
+xa_be_a64_qs_rewrite_obj_code(Forms, QsSet, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                (al_car(F) =:= 'adr-ldr-x') andalso
+                maps:is_key(al_nth(2, F), QsSet)) of
+                true -> xa_be_a64_qs_rewrite_obj_code(
+                    al_cdr(Forms),
+                    QsSet,
+                    [F | [['ldp-post', 29, 30, 31, 2] | [[bl, "xa_qs_chk"] | al_cons(['stp-pre', 29, 30, 31, -2], Acc)]]]
+                );
+                false -> case ((is_list(F) andalso F =/= []) andalso
+                    (not (al_car(F) =:= lbl)) andalso
+                    al_truthy(xa_be_a64_qs_ops_in_set_p(al_cdr(F), QsSet))) of
+                    true -> error(("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " ++ al_str(al_car(F))));
+                    false -> xa_be_a64_qs_rewrite_obj_code(al_cdr(Forms), QsSet, al_cons(F, Acc))
+                end
+            end
+    end.
+
+%% Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
+xa_be_a64_init_program_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
+    xa_be_a64_init_program_core(
+        Initlbl,
+        Allowskip,
+        Cmod,
+        lists:reverse(xa_cmod_xcmquos(Cmod)),
+        TopFn,
+        FnLblMap
+    ).
+
+%% Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
+xa_be_a64_init_program_qs_dispatch(Cmod, TopFn, FnLblMap) ->
+    Sq = case al_truthy(xa_cmod_sandbox_p(Cmod)) of
+        true -> nil;
+        false -> xa_qs_static_quos(lists:reverse(xa_cmod_xcmquos(Cmod)), nil)
+    end,
+    case (Sq =:= nil orelse Sq =:= []) of
+        true -> xa_be_a64_init_program_ir_as("xa_init_program", true, Cmod, TopFn, FnLblMap);
+        false -> xa_be_a64_init_program_qs(Cmod, Sq, TopFn, FnLblMap)
+    end.
+
+%% Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
+%% unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
+xa_be_a64_init_program_qs(Cmod, Sq, TopFn, FnLblMap) ->
+    St0 = al_vec([Cmod, #{}, nil, 0, #{}, nil, 0, #{}, #{}, nil, 0]),
+    Ir = xa_qs_images_loop(Sq, nil, St0),
+    St1 = al_at(Ir, 1),
+    Qmod1 = al_at(St1, 0),
+    Ncells = al_at(St1, 10),
+    Packed = bytes_concat(lists:reverse(al_at(St1, 9))),
+    Eager = xa_qs_eager_quos(lists:reverse(xa_cmod_xcmquos(Qmod1)), xa_be_a64_qs_qid_set(Sq, #{}), nil),
+    Ipr = xa_be_a64_init_program_core("xa_init_program", true, Qmod1, Eager, TopFn, FnLblMap),
+    Mod1 = al_car(Ipr),
+    QsData = xa_qs_data(al_at(Ir, 0), al_at(St1, 5), lists:reverse(al_at(St1, 2)), Packed, Ncells, Mod1),
+    Mod2 = xa_be_a64_cmod_set_data(Mod1, xa_rev_prepend(QsData, xa_cmod_xcmdata(Mod1))),
+    al_cons(Mod2, xa_append_fast(al_cdr(Ipr), xa_be_a64_qs_routines_ir())).
+
 %% Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
-xa_be_a64_emit_obj_bundle(CodeForms, DataForms, BssSize, GlobalDefs, ExtSyms, TgtDesc, Opts) ->
+xa_be_a64_emit_obj_bundle(CodeForms0, DataForms0, BssSize0, GlobalDefs, ExtSyms, TgtDesc, Opts) ->
+    Dsplit = xa_rt_bss_split(DataForms0, lbl, zeros),
+    DataForms = al_car(Dsplit),
+    UbssSz = al_car(al_cdr(Dsplit)),
+    UbssBase = case (UbssSz > 0) of
+        true -> xa_be_a64_align_up(BssSize0, 16);
+        false -> BssSize0
+    end,
+    BssSize = al_wrap((UbssBase + UbssSz)),
+    QsSet = xa_be_a64_qs_roots_set(DataForms, nil, #{}),
+    CodeForms = case (al_len(QsSet) > 0) of
+        true -> xa_be_a64_qs_rewrite_obj_code(CodeForms0, QsSet, nil);
+        false -> CodeForms0
+    end,
     Cinfo = xa_be_a64_layout_code_fixpoint(CodeForms, 0, 0),
     TextLbls = al_nth(1, Cinfo),
     Wcode = al_nth(2, Cinfo),
     Dlay = xa_be_a64_layout_loop(DataForms, 0, 0, nil, #{}),
     DataLbls = al_cdr(Dlay),
-    ExtraBss = xa_be_a64_obj_opt(Opts, 'bss-lbls', nil),
+    ExtraBss0 = xa_be_a64_obj_opt(Opts, 'bss-lbls', nil),
+    ExtraBss = case (UbssSz > 0) of
+        true -> xa_be_a64_qs_shift_bss_pairs(al_cdr(al_cdr(Dsplit)), UbssBase, ExtraBss0);
+        false -> ExtraBss0
+    end,
     BssPairs = al_cons(al_cons("xa_bss_base", 0), ExtraBss),
     BssLbls = xa_be_a64_obj_bss_map(BssPairs, #{}),
     ExtSet0 = xa_be_a64_obj_ext_set(ExtSyms, #{}),

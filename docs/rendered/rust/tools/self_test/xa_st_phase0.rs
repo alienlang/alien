@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2004,13 +2004,19 @@ pub fn xat_phase0_init_prefix_budget() -> Val {
     1572864
 }
 
+/// True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+/// and whose compiler emits global static-quote DAG images.
+pub fn xat_phase0_init_prefix_host_p(sm: Val) -> Val {
+    ((sm == "Linux x86_64\n") || (sm == "Linux aarch64\n"))
+}
+
 /// Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
 /// ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
-/// other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+/// outside Linux x86_64 / Linux aarch64), or a failure string.
 // !caps: (!fs-ro !exec)
 pub fn xat_phase0_init_prefix(comp: Val) -> Val {
     if ((!al_truthy(&(xat_stat_exists(comp)))) ||
-        (!(head(tail(sys_exec(vec!["uname", "-sm"], ""))) == "Linux x86_64\n"))) {
+        (!(al_truthy(&(xat_phase0_init_prefix_host_p(head(tail(sys_exec(vec!["uname", "-sm"], ""))))))))) {
         -1
     } else {
         let res = sys_exec(vec![comp, "--gc-stats", "--call", "xa-qs-min-cells"], "");
@@ -2259,7 +2265,7 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     } else {
                         print(
                             concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if (ip < 0) {
-                                "init prefix skipped (Linux x86-64 compiler only), "
+                                "init prefix skipped (unsupported host), "
                             } else {
                                 concat("init prefix ", ip.to_string(), " B <= ", xat_phase0_init_prefix_budget().to_string(), " B, ")
                             }, if al_truthy(&(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))) {

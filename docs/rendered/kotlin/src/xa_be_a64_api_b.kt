@@ -4355,8 +4355,8 @@ fun xaBeA64CompileFnsPackedLoopNhr(funcs: Any?, fnLblMap: Any?, dataMap: Any?, c
             return res
         } else {
             val payload = res.second
-            val fnIr = nth(0L, payload)
             val cmod1 = nth(1L, payload)
+            val fnIr = xaBeA64QsGuardFnIr(nth(0L, payload), cmod1, cmod)
             val sst1 = xaBeA64StreamAddFnIr(fnIr, 0L, sst)
             return xaBeA64CompileFnsPackedLoopNhr(
                 funcs.second, fnLblMap, dataMap, cmod1, fastRaP, checkP, target, sst1, svM,
@@ -5129,8 +5129,8 @@ fun xaBeA64ParFusedChunkLoop(hfuncs: Any?, dataKinds: Any?, funs: Any?, topFn: A
             error(res.second)
         } else {
             val payload = res.second
-            val fnIr = nth(0L, payload)
             val newMod = nth(1L, payload)
+            val fnIr = xaBeA64QsGuardFnIr(nth(0L, payload), newMod, mod)
             val nsst = xaBeA64StreamAddFnIr(fnIr, 0L, sst)
             return xaBeA64ParFusedChunkLoop(
                 hfuncs.second,
