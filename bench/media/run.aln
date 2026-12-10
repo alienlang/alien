@@ -819,8 +819,8 @@
         ((sh/files-equal-p a b) "identical")
         (t (error (cat "parity failed (bytes): " label)))))
 
-;; Untimed parity pass for one scored row with the given arms; returns its parity note.
-(def- parity ((am Arms) (fx str) (tmp str) (row (list str))) -> str (!io !fs-ro !exec !try)
+;; Untimed parity pass for one scored row with the given arms; returns its parity note (or evidence map for JPEG).
+(def- parity ((am Arms) (fx str) (tmp str) (row (list str))) -> any (!io !fs-ro !exec !try)
   (let* ((g (nth 1 row)) (f (sh/path-join fx (nth 2 row))) (geom (drop2 row)) (o (lambda ((n str)) (sh/path-join tmp n)))
          (raw-meta (if (fx>= (length geom) 3) (cat (nth 0 geom) "x" (nth 1 geom) "x" (nth 2 geom) "x8") "")))
     (cond
@@ -876,15 +876,17 @@
   (if (fx< (length xs) 4) nil (cdr (cdr (cdr xs)))))
 
 ;; Parity of every scored row with the given arms, each row in a fresh directory of its own (per flavor); returns
-;; ((row-id note sizes) ...), where sizes lists the byte size of each parity-checked encoder output ("arm=bytes,...";
-;; "" for a decode row).
-(def- parity-all ((am Arms) (fx str) (tmp str) (rows (list (list str))) (acc (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec !try)
+;; ((row-id note sizes ev) ...), where sizes lists the byte size of each parity-checked encoder output ("arm=bytes,...";
+;; "" for a decode row) and ev is the structured JPEG parity map (or nil for non-JPEG rows).
+(def- parity-all ((am Arms) (fx str) (tmp str) (rows (list (list str))) (acc (list (list any)))) -> (list (list any)) (!io !fs !fs-ro !exec !try)
   (if (null rows)
     (reverse acc)
     (let* ((dir (sh/path-join tmp (cat "parity-" (arms-label am) "-" (str (length acc)))))
            (_ (progn (clear-or-fail dir) (sh/mkdir-p dir)))
-           (n (parity am fx dir (car rows))))
-      (parity-all am fx tmp (cdr rows) (cons (list (nth 0 (car rows)) (cat n " (" (arms-label am) ")") (encode-sizes dir (nth 1 (car rows)))) acc)))))
+           (r (parity am fx dir (car rows)))
+           (n (if (mapp r) (str (get r "status")) (str r)))
+           (ev (if (mapp r) r nil)))
+      (parity-all am fx tmp (cdr rows) (cons (list (nth 0 (car rows)) (cat n " (" (arms-label am) ")") (encode-sizes dir (nth 1 (car rows))) ev) acc)))))
 
 ;; "arm=bytes,..." for the encoder outputs parity just checked (in the timed arms' order), or "" for a decode row.
 (def- encode-sizes ((tmp str) (g str)) -> str !fs-ro
@@ -900,22 +902,22 @@
 
 ;; The (row-id sizes) records of the encode rows, after requiring the plain and sanitized parity passes to have
 ;; produced the same encoder output sizes.
-(def- encode-records ((plain (list (list str))) (san (list (list str))) (acc (list (vec str)))) -> (list (vec str)) (!try)
+(def- encode-records ((plain (list (list any))) (san (list (list any))) (acc (list (vec str)))) -> (list (vec str)) (!try)
   (cond ((null plain) (reverse acc))
         ((not (equal (nth 2 (car plain)) (nth 2 (car san)))) (error (cat "bench/media: the sanitized parity pass produced different encoder sizes for " (nth 0 (car plain)))))
         ((fx= (len (nth 2 (car plain))) 0) (encode-records (cdr plain) (cdr san) acc))
         (t (encode-records (cdr plain) (cdr san) (cons (vec (nth 0 (car plain)) (nth 2 (car plain))) acc)))))
 
 ;; ------------------------------------------------------------------------------------------------ oracle job
-;; A C compiler that links and runs an AddressSanitizer + UndefinedBehaviorSanitizer probe, or "".
+;; A C compiler that links and runs an AddressSanitizer + UndefinedBehaviorSanitizer probe (verifying both trigger), or "".
 (def- san-cc ((t0 Tools) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((pinned (sh/getenv "ALIEN_MEDIA_SAN_CC"))
          (cands (if (and (stringp pinned) (fx> (len pinned) 0)) (list pinned) (list (tools-cc t0) "clang" "gcc" "cc")))
          (src (sh/path-join tmp "san_probe.c")))
-    (write-file src "int main(void){volatile int x=1;return x-1;}\n")
+    (write-file src "#include <limits.h>\n#include <stdlib.h>\nint main(int c,char**v){if(c<2)return 0;int m=v[1][0]-'0';if(m==1){volatile int x=INT_MAX;return (x+1)==0;}if(m==2){char*p=(char*)malloc(8);p[0]=1;free(p);volatile char*q=p;return q[0];}return 0;}\n")
     (first-san cands src (sh/path-join tmp "san_probe"))))
 
-;; The first candidate compiler that links a sanitized probe.
+;; The first candidate compiler that links a sanitized probe and triggers both UBSan and ASan.
 (def- first-san ((cands (list str)) (src str) (bin str)) -> str (!fs-ro !exec !try)
   (if (null cands)
     ""
@@ -924,7 +926,7 @@
                     (fresh-path bin)
                     (fx= (at (sh/exec-cmd (append (cons cc (san-flags)) (list src "-o" bin)) "") 0) 0)
                     (sh/file-p bin)
-                    (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
+                    (w10o/san-probe-triggers bin))))
       (if ok cc (first-san (cdr cands) src bin)))))
 
 ;; Writes one path per line.
@@ -1281,9 +1283,11 @@
   (if (null order)
     acc
     (let* ((arm (car order)) (g (nth 1 row))
-           (out (step-env "." (if (equal arm "libjpeg-turbo-c") (list (cons "JSIMD_FORCENONE" "1")) nil)
-                          (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g arm)) (sh/path-join fx (nth 2 row))
-                                                   (group-reps row) (drop2 row) "0"))))
+           (base-argv (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g arm)) (sh/path-join fx (nth 2 row))
+                                               (group-reps row) (drop2 row) "0")))
+           (is-jsimd (or (equal arm "libjpeg-turbo") (equal arm "libjpeg-turbo-opt") (equal arm "libjpeg-turbo-fast")))
+           (argv (if is-jsimd (append (list "/usr/bin/env" "-u" "JSIMD_FORCENONE") base-argv) base-argv))
+           (out (step-env "." (if (equal arm "libjpeg-turbo-c") (list (cons "JSIMD_FORCENONE" "1")) nil) argv))
            (ns (rec-field out "ns")) (bytes (rec-field out "bytes")))
       (if (or (fx= (len ns) 0) (fx= (len bytes) 0))
         (error (cat "bench/media: malformed arm output: " out))
@@ -1654,7 +1658,6 @@
          (sprefix (build-flavor t0 deps scc "san" prebuilt-only))
          (_ (check-allocators t0 sprefix))
          (_ (w10o/verify-san-jpeg deps))
-         (_ (w10o/build-jpeg-nosimd root deps (tools-cc t0) (tools-cmake t0) prebuilt-only))
          (fprefix (build-flavor t0 deps (tools-cc t0) "fault" prebuilt-only))
          (_ (check-allocators t0 fprefix))
          (plain (build-arms t0 deps prefix bin (tools-cc t0) nil prebuilt-only))
@@ -1689,8 +1692,12 @@
          (snotes (parity-all san fx (sh/path-join scratch "tmp") (scored-rows) nil))
          (sizes (encode-records pnotes snotes nil))
          (notes (append pnotes snotes))
-         (_ (print (cat "[PASS] scored parity: 23 rows identical (bytes and geometry) with the plain and the sanitized C arms")))
-         (w10m (w10o/run-jpeg-mutants-oracle root (tools-alien t0) (arms-alien plain) (obins-oracle ob) (obins-oracle-san ob) (asan-env) dir))
+         (_ (print (cat "[PASS] scored parity: 23 rows verified (0-diff decode; lossless/PSNR/size-gated encode) with plain and sanitized C arms")))
+         (jpar (put (put (map) "plain" (w10o/jpeg-parity-map pnotes (map))) "san" (w10o/jpeg-parity-map snotes (map))))
+         (w10m0 (w10o/run-jpeg-mutants-oracle root (tools-alien t0) (arms-alien plain) (obins-oracle ob) (obins-oracle-san ob) (asan-env) dir))
+         (w10h-bin (build-alien t0 "bench/media/w10_holdout_oracle.aln" (sh/path-join bin "w10_holdout_oracle")))
+         (w10h (w10o/run-jpeg-holdout-oracle root w10h-bin (obins-oracle ob) (obins-oracle-san ob) dir))
+         (w10m (put (put w10m0 "fixtures_passed" (nth 0 w10h)) "holdout_cases_passed" (nth 1 w10h)))
          (jsimd (w10o/check-jpeg-simd-active (arms-c plain)))
          (w9o (build-alien t0 "bench/media/w9_holdout_oracle.aln" (sh/path-join bin "w9_holdout_oracle")))
          (_ (step root (capped (list w9o "--call" "main" "--args" (str (list "run" (sh/path-join dir "w9_holdout") (arms-c plain) (arms-c san)))) t)))
@@ -1705,12 +1712,13 @@
          (_ (produce (list (arms-c plain) "mkflat" flat) (list flat)))
          (tel (telemetry (arms-alien plain) (telemetry-inputs root fx dir ml flat scratch) nil))
          (_ (print (cat "[PASS] memory telemetry: " (str (length tel)) " inputs (telemetry only, no memory-based rejection)")))
-         (doc (put (put (put (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
-                                                 "encode_output_bytes" (apply vec sizes))
-                                            "w9_holdout_coverage" w9cov)
-                                       "libyuv_golden" yuvg)
-                                  "w8_portable_oracle" (apply vec w8res))
-                             "w10_jpeg_oracle" w10m)
+         (doc (put (put (put (put (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
+                                                      "encode_output_bytes" (apply vec sizes))
+                                                 "w9_holdout_coverage" w9cov)
+                                            "libyuv_golden" yuvg)
+                                       "w8_portable_oracle" (apply vec w8res))
+                                  "w10_jpeg_oracle" w10m)
+                             "jpeg_scored_parity" jpar)
                         "turbo_simd_active" (if jsimd (j/json-true) (j/json-false)))
                    "artifacts"
                    (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault")
@@ -1891,12 +1899,13 @@
                             (sh/path-join scratch "w5_cam") (str rounds) cpu w5j)))
          (w5cam (json-or-nil (read-file w5j)))
          (src (source-identity t0))
-         (pub (and (publishable rows pin) (not (j/json-true-p (get src "dirty")))))
+         (jsimd (j/json-true-p (get (ctx-doc ctx) "turbo_simd_active")))
+         (pub (and (publishable rows pin) (not (j/json-true-p (get src "dirty"))) jsimd))
          (doc0 (put (put (put (put (map) "schema" "alien-media-bench/3") "source" src) "fixture_commit" (fixture-commit))
                     "host" (host-json cpu pin)))
          (doc1 (put (put (put doc0 "toolchain" (put (put (put (put (map) "cc" (short-version (tools-cc t0))) "c_flags" "-O3 -std=c11")
                                                          "alien_flags" "-O2")
-                                                    "jpeg_simd" (if (j/json-true-p (get (ctx-doc ctx) "turbo_simd_active")) (j/json-true) (j/json-false))))
+                                                    "jpeg_simd" (if jsimd (j/json-true) (j/json-false))))
                          "arm_settings" (arm-settings))
                     "sources" (apply vec (sources-json (sources) nil))))
          (doc2 (put (put (put doc1 "fixtures" (apply vec (fixtures-json (ctx-fixtures ctx) nil))) "rounds" rounds) "rows" (apply vec rows)))
@@ -1972,9 +1981,10 @@
          (at r 0)))
       ((and (= (len args) 3) (equal (car args) "--golden")) (golden (nth 1 args) (nth 2 args)))
       ((and (= (len args) 1) (equal (car args) "--self-test"))
-       (let ((bad (nm-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)))
-         (if (and (= bad 0) (fx= (len stale) 0) (fx= (len envc) 0)) (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1") 0)
-           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " " stale " " envc)) 1))))
+       (let ((bad (nm-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)) (cli (w10o/cli-self-test)))
+         (if (and (= bad 0) (fx= (len stale) 0) (fx= (len envc) 0) (fx= (len cli) 0))
+           (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1") 0)
+           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " " stale " " envc " " cli)) 1))))
       ((and (= (len args) 2) (equal (car args) "--oracles")) (oracle-ok (oracle-job (nth 1 args) nil)))
       ((and (= (len args) 1) (equal (car args) "--prebuilt-inventory")) (progn (print (s/join-nonempty (prebuilt-paths) "\n")) 0))
       ((and (= (len args) 3) (equal (car args) "--oracles") (equal (nth 1 args) "--prebuilt-only"))

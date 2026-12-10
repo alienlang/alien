@@ -18,6 +18,7 @@
 // every timed decode must classify as an acceptance under its precedence; anything else aborts the run.
 
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <math.h>
 #include <png.h>
 #include <setjmp.h>
@@ -27,6 +28,7 @@
 #include <string.h>
 #include <time.h>
 #include <jpeglib.h>
+#include <jerror.h>
 #include <webp/decode.h>
 #include <webp/encode.h>
 
@@ -287,8 +289,27 @@ typedef struct {
   struct jpeg_error_mgr pub;
   jmp_buf jb;
   unsigned long warnings;
-  char err[128];
+  char err[JMSG_LENGTH_MAX];
 } JpegErr;
+
+typedef struct {
+  struct jpeg_decompress_struct cinfo;
+  JpegErr je;
+  unsigned char *pix;
+} JpegDecState;
+
+typedef struct {
+  struct jpeg_destination_mgr pub;
+  unsigned char *buf;
+  size_t cap;
+  size_t len;
+} JpegGrowDest;
+
+typedef struct {
+  struct jpeg_compress_struct cinfo;
+  JpegErr je;
+  JpegGrowDest dest;
+} JpegEncState;
 
 static void jpeg_on_error(j_common_ptr cinfo) {
   JpegErr *je = (JpegErr *)cinfo->err;
@@ -303,100 +324,140 @@ static void jpeg_on_emit(j_common_ptr cinfo, int msg_level) {
   }
 }
 
-static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen, unsigned long *warns, const char **why) {
-  struct jpeg_decompress_struct cinfo;
-  JpegErr je;
-  memset(&cinfo, 0, sizeof cinfo);
-  memset(&je, 0, sizeof je);
-  cinfo.err = jpeg_std_error(&je.pub);
-  je.pub.error_exit = jpeg_on_error;
-  je.pub.emit_message = jpeg_on_emit;
-  unsigned char *volatile pix = NULL;
-  if (setjmp(je.jb)) {
-    jpeg_destroy_decompress(&cinfo);
-    free(pix);
-    if (warns) *warns = je.warnings;
-    *why = je.err[0] ? je.err : "libjpeg-turbo decode error";
-    return NULL;
-  }
-  jpeg_create_decompress(&cinfo);
-  jpeg_mem_src(&cinfo, d, (unsigned long)n);
-  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-    jpeg_destroy_decompress(&cinfo);
-    *why = "jpeg_read_header failed";
-    return NULL;
-  }
-  cinfo.dct_method = JDCT_ISLOW;
-  cinfo.do_fancy_upsampling = TRUE;
-  cinfo.do_block_smoothing = FALSE;
-  cinfo.scale_num = 1;
-  cinfo.scale_denom = 1;
-  if (cinfo.jpeg_color_space == JCS_GRAYSCALE) cinfo.out_color_space = JCS_GRAYSCALE;
-  else if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) cinfo.out_color_space = JCS_CMYK;
-  else cinfo.out_color_space = JCS_RGB;
-  jpeg_calc_output_dimensions(&cinfo);
-  uint64_t w = cinfo.output_width, h = cinfo.output_height, ch = (uint64_t)cinfo.output_components;
-  if (!w || !h || w > MAX_DIM || h > MAX_DIM || w * h > MAX_PIXELS || w * h * ch > MAX_BYTES) {
-    jpeg_destroy_decompress(&cinfo);
-    *why = "over the raster limits";
-    return NULL;
-  }
-  jpeg_start_decompress(&cinfo);
-  size_t rb = (size_t)(w * ch);
-  size_t tot = rb * (size_t)h;
-  pix = xmalloc(tot);
-  while (cinfo.output_scanline < cinfo.output_height) {
-    JSAMPROW row = pix + (size_t)cinfo.output_scanline * rb;
-    jpeg_read_scanlines(&cinfo, &row, 1);
-  }
-  if (cinfo.out_color_space == JCS_CMYK) {
-    for (size_t i = 0; i < tot; i++) pix[i] = (unsigned char)(255 - pix[i]);
-  }
-  snprintf(meta, sizeof meta, "%ux%ux%dx8", (unsigned)w, (unsigned)h, (int)ch);
-  jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
-  if (warns) *warns = je.warnings;
-  *outlen = tot;
-  return pix;
+static void grow_init_dest(j_compress_ptr cinfo) {
+  JpegGrowDest *d = (JpegGrowDest *)cinfo->dest;
+  size_t init_cap = 65536;
+  unsigned char *p = (unsigned char *)malloc(init_cap);
+  if (!p) ERREXIT(cinfo, JERR_OUT_OF_MEMORY);
+  d->buf = p;
+  d->cap = init_cap;
+  d->len = 0;
+  d->pub.next_output_byte = d->buf;
+  d->pub.free_in_buffer = d->cap;
 }
 
-static size_t jpeg_enc(const unsigned char *px, int w, int h, int ch, int quality, int prog, int opt, unsigned char **out) {
-  struct jpeg_compress_struct cinfo;
-  JpegErr je;
-  memset(&cinfo, 0, sizeof cinfo);
-  memset(&je, 0, sizeof je);
-  cinfo.err = jpeg_std_error(&je.pub);
-  je.pub.error_exit = jpeg_on_error;
-  je.pub.emit_message = jpeg_on_emit;
-  unsigned char *outbuf = NULL;
-  unsigned long outsize = 0;
-  if (setjmp(je.jb)) {
-    jpeg_destroy_compress(&cinfo);
-    free(outbuf);
-    die(je.err[0] ? je.err : "libjpeg-turbo encode error");
+static boolean grow_empty_buf(j_compress_ptr cinfo) {
+  JpegGrowDest *d = (JpegGrowDest *)cinfo->dest;
+  if (d->cap > SIZE_MAX / 2) ERREXIT(cinfo, JERR_OUT_OF_MEMORY);
+  size_t ncap = d->cap * 2;
+  unsigned char *np = (unsigned char *)realloc(d->buf, ncap);
+  if (!np) ERREXIT(cinfo, JERR_OUT_OF_MEMORY);
+  d->buf = np;
+  d->pub.next_output_byte = d->buf + d->cap;
+  d->pub.free_in_buffer = ncap - d->cap;
+  d->cap = ncap;
+  return TRUE;
+}
+
+static void grow_term_dest(j_compress_ptr cinfo) {
+  JpegGrowDest *d = (JpegGrowDest *)cinfo->dest;
+  d->len = d->cap - d->pub.free_in_buffer;
+}
+
+static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen, unsigned long *warns,
+                               char *err_buf, size_t err_cap) {
+  JpegDecState *st = (JpegDecState *)calloc(1, sizeof *st);
+  if (!st) die("out of memory");
+  st->cinfo.err = jpeg_std_error(&st->je.pub);
+  st->je.pub.error_exit = jpeg_on_error;
+  st->je.pub.emit_message = jpeg_on_emit;
+  if (setjmp(st->je.jb)) {
+    jpeg_destroy_decompress(&st->cinfo);
+    free(st->pix);
+    if (warns) *warns = st->je.warnings;
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "%s", st->je.err[0] ? st->je.err : "libjpeg-turbo decode error");
+    free(st);
+    return NULL;
   }
-  jpeg_create_compress(&cinfo);
-  jpeg_mem_dest(&cinfo, &outbuf, &outsize);
-  cinfo.image_width = (JDIMENSION)w;
-  cinfo.image_height = (JDIMENSION)h;
-  cinfo.input_components = ch;
-  cinfo.in_color_space = (ch == 1) ? JCS_GRAYSCALE : JCS_RGB;
-  jpeg_set_defaults(&cinfo);
-  cinfo.dct_method = JDCT_ISLOW;
-  cinfo.optimize_coding = opt ? TRUE : FALSE;
-  cinfo.restart_interval = 0;
-  jpeg_set_quality(&cinfo, quality, TRUE);
-  if (prog) jpeg_simple_progression(&cinfo);
-  jpeg_start_compress(&cinfo, TRUE);
+  jpeg_create_decompress(&st->cinfo);
+  jpeg_mem_src(&st->cinfo, d, (unsigned long)n);
+  if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK) {
+    jpeg_destroy_decompress(&st->cinfo);
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "jpeg_read_header failed");
+    free(st);
+    return NULL;
+  }
+  st->cinfo.dct_method = JDCT_ISLOW;
+  st->cinfo.do_fancy_upsampling = TRUE;
+  st->cinfo.do_block_smoothing = FALSE;
+  st->cinfo.scale_num = 1;
+  st->cinfo.scale_denom = 1;
+  if (st->cinfo.jpeg_color_space == JCS_GRAYSCALE) st->cinfo.out_color_space = JCS_GRAYSCALE;
+  else if (st->cinfo.jpeg_color_space == JCS_CMYK || st->cinfo.jpeg_color_space == JCS_YCCK)
+    st->cinfo.out_color_space = JCS_CMYK;
+  else st->cinfo.out_color_space = JCS_RGB;
+  jpeg_calc_output_dimensions(&st->cinfo);
+  uint64_t w = st->cinfo.output_width, h = st->cinfo.output_height, ch = (uint64_t)st->cinfo.output_components;
+  if (!w || !h || w > MAX_DIM || h > MAX_DIM || w * h > MAX_PIXELS || w * h * ch > MAX_BYTES) {
+    jpeg_destroy_decompress(&st->cinfo);
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "over the raster limits");
+    free(st);
+    return NULL;
+  }
+  jpeg_start_decompress(&st->cinfo);
+  size_t rb = (size_t)(w * ch);
+  size_t tot = rb * (size_t)h;
+  st->pix = xmalloc(tot);
+  while (st->cinfo.output_scanline < st->cinfo.output_height) {
+    JSAMPROW row = st->pix + (size_t)st->cinfo.output_scanline * rb;
+    jpeg_read_scanlines(&st->cinfo, &row, 1);
+  }
+  if (st->cinfo.out_color_space == JCS_CMYK) {
+    for (size_t i = 0; i < tot; i++) st->pix[i] = (unsigned char)(255 - st->pix[i]);
+  }
+  jpeg_finish_decompress(&st->cinfo);
+  snprintf(meta, sizeof meta, "%ux%ux%dx8", (unsigned)w, (unsigned)h, (int)ch);
+  jpeg_destroy_decompress(&st->cinfo);
+  unsigned char *res = st->pix;
+  if (warns) *warns = st->je.warnings;
+  *outlen = tot;
+  free(st);
+  return res;
+}
+
+static size_t jpeg_enc(const unsigned char *px, int w, int h, int ch, int quality, int prog, int opt,
+                       unsigned char **out) {
+  JpegEncState *st = (JpegEncState *)calloc(1, sizeof *st);
+  if (!st) die("out of memory");
+  st->cinfo.err = jpeg_std_error(&st->je.pub);
+  st->je.pub.error_exit = jpeg_on_error;
+  st->je.pub.emit_message = jpeg_on_emit;
+  if (setjmp(st->je.jb)) {
+    char msg[JMSG_LENGTH_MAX];
+    snprintf(msg, sizeof msg, "%s", st->je.err[0] ? st->je.err : "libjpeg-turbo encode error");
+    jpeg_destroy_compress(&st->cinfo);
+    free(st->dest.buf);
+    free(st);
+    die(msg);
+  }
+  jpeg_create_compress(&st->cinfo);
+  st->dest.pub.init_destination = grow_init_dest;
+  st->dest.pub.empty_output_buffer = grow_empty_buf;
+  st->dest.pub.term_destination = grow_term_dest;
+  st->cinfo.dest = &st->dest.pub;
+  st->cinfo.image_width = (JDIMENSION)w;
+  st->cinfo.image_height = (JDIMENSION)h;
+  st->cinfo.input_components = ch;
+  st->cinfo.in_color_space = (ch == 1) ? JCS_GRAYSCALE : JCS_RGB;
+  jpeg_set_defaults(&st->cinfo);
+  st->cinfo.dct_method = JDCT_ISLOW;
+  st->cinfo.optimize_coding = opt ? TRUE : FALSE;
+  st->cinfo.restart_interval = 0;
+  jpeg_set_quality(&st->cinfo, quality, TRUE);
+  if (prog) jpeg_simple_progression(&st->cinfo);
+  jpeg_start_compress(&st->cinfo, TRUE);
   size_t rb = (size_t)w * (size_t)ch;
-  while (cinfo.next_scanline < cinfo.image_height) {
-    JSAMPROW row = (JSAMPROW)(px + (size_t)cinfo.next_scanline * rb);
-    jpeg_write_scanlines(&cinfo, &row, 1);
+  while (st->cinfo.next_scanline < st->cinfo.image_height) {
+    JSAMPROW row = (JSAMPROW)(px + (size_t)st->cinfo.next_scanline * rb);
+    jpeg_write_scanlines(&st->cinfo, &row, 1);
   }
-  jpeg_finish_compress(&cinfo);
-  jpeg_destroy_compress(&cinfo);
-  *out = outbuf;
-  return (size_t)outsize;
+  jpeg_finish_compress(&st->cinfo);
+  jpeg_destroy_compress(&st->cinfo);
+  *out = st->dest.buf;
+  size_t sz = st->dest.len;
+  free(st);
+  return sz;
 }
 
 // ------------------------------------------------------------------------------------------------ fixtures
@@ -781,11 +842,38 @@ static int enc_webp_mode(const char *raw, int w, int h, int preset, int reps, co
   return 0;
 }
 
+static int parse_int_range(const char *s, long lo, long hi, const char *name) {
+  if (!s || !s[0]) {
+    fprintf(stderr, "media_arms: invalid %s: empty\n", name);
+    exit(2);
+  }
+  errno = 0;
+  char *end = NULL;
+  long v = strtol(s, &end, 10);
+  if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) {
+    fprintf(stderr, "media_arms: invalid %s '%s' (expected %ld..%ld)\n", name, s, lo, hi);
+    exit(2);
+  }
+  return (int)v;
+}
+
+static size_t checked_raw_bytes(int w, int h, int ch, int jpeg_only) {
+  if (w <= 0 || h <= 0 || (uint64_t)w > MAX_DIM || (uint64_t)h > MAX_DIM)
+    die("geometry exceeds raster limits");
+  if (jpeg_only ? (ch != 1 && ch != 3) : (ch != 1 && ch != 3 && ch != 4))
+    die("invalid channel count");
+  uint64_t px = (uint64_t)w * (uint64_t)h;
+  if (px > MAX_PIXELS) die("pixel count exceeds raster limits");
+  uint64_t tot = px * (uint64_t)ch;
+  if (tot > MAX_BYTES || tot > (uint64_t)SIZE_MAX) die("byte size exceeds raster limits");
+  return (size_t)tot;
+}
+
 static int dec_jpeg_mode(const char *file, int reps, const char *out) {
   size_t n, ol = 0;
   unsigned long warns = 0;
-  const char *why = "";
-  unsigned char *d = read_file(file, &n), *px = jpeg_dec(d, n, &ol, &warns, &why);
+  char why[JMSG_LENGTH_MAX] = "";
+  unsigned char *d = read_file(file, &n), *px = jpeg_dec(d, n, &ol, &warns, why, sizeof why);
   if (!px) die(why);
   if (warns) die("libjpeg-turbo emitted warning(s) on a scored decode");
   if (out) write_file(out, px, ol);
@@ -793,7 +881,7 @@ static int dec_jpeg_mode(const char *file, int reps, const char *out) {
   uint64_t *t = xmalloc(sizeof(uint64_t) * (size_t)reps);
   for (int r = 0; r < reps; r++) {
     uint64_t a = now_ns();
-    px = jpeg_dec(d, n, &ol, &warns, &why);
+    px = jpeg_dec(d, n, &ol, &warns, why, sizeof why);
     t[r] = now_ns() - a;
     if (!px || warns) die(!px ? why : "libjpeg-turbo emitted warning(s) on a scored decode");
     free(px);
@@ -805,9 +893,9 @@ static int dec_jpeg_mode(const char *file, int reps, const char *out) {
 }
 
 static int enc_jpeg_mode(const char *raw, int w, int h, int ch, int opt, int reps, const char *out) {
-  size_t n;
+  size_t n, expected = checked_raw_bytes(w, h, ch, 1);
   unsigned char *px = read_file(raw, &n), *o = NULL;
-  if (n != (size_t)w * (size_t)h * (size_t)ch) die("raw input has the wrong size");
+  if (n != expected) die("raw input has the wrong size");
   size_t sz = jpeg_enc(px, w, h, ch, 75, 0, opt, &o);
   if (out) write_file(out, o, sz);
   free(o);
@@ -838,16 +926,16 @@ static int jpeg_eval_encode_mode(const char *raw_path, int w, int h, int ch, con
                                  const char *turbo_jpg) {
   size_t rn, an, tn, aol = 0, tol = 0;
   unsigned long wa = 0, wt = 0;
-  const char *why = "";
+  char why[JMSG_LENGTH_MAX] = "";
+  size_t expected = checked_raw_bytes(w, h, ch, 1);
   unsigned char *orig = read_file(raw_path, &rn);
-  size_t expected = (size_t)w * (size_t)h * (size_t)ch;
   if (rn != expected) die("jpeg-eval-encode: raw input has the wrong size");
   unsigned char *aj = read_file(alien_jpg, &an), *tj = read_file(turbo_jpg, &tn);
-  unsigned char *apx = jpeg_dec(aj, an, &aol, &wa, &why);
+  unsigned char *apx = jpeg_dec(aj, an, &aol, &wa, why, sizeof why);
   if (!apx) die(why);
   char ma[64];
   snprintf(ma, sizeof ma, "%s", meta);
-  unsigned char *tpx = jpeg_dec(tj, tn, &tol, &wt, &why);
+  unsigned char *tpx = jpeg_dec(tj, tn, &tol, &wt, why, sizeof why);
   if (!tpx) die(why);
   char mt[64], want_m[64];
   snprintf(mt, sizeof mt, "%s", meta);
@@ -870,8 +958,8 @@ static int jpeg_eval_encode_mode(const char *raw_path, int w, int h, int ch, con
     fprintf(stderr, "jpeg-eval-encode: size ratio %.4f exceeds %.2f (%zu vs %zu)\n", ratio, max_ratio, an, tn);
     exit(2);
   }
-  printf("JPEG_EVAL_OK warns_a=%lu warns_t=%lu bytes_a=%zu bytes_t=%zu ratio=%.4f mse_a=%.4f mse_t=%.4f psnr_a=%.3f psnr_t=%.3f\n",
-         wa, wt, an, tn, ratio, mse_a, mse_t, psnr_a, psnr_t);
+  printf("JPEG_EVAL_OK meta_a=%s meta_t=%s warns_a=%lu warns_t=%lu bytes_a=%zu bytes_t=%zu ratio=%.4f mse_a=%.4f mse_t=%.4f psnr_a=%.3f psnr_t=%.3f\n",
+         ma, mt, wa, wt, an, tn, ratio, mse_a, mse_t, psnr_a, psnr_t);
   free(orig), free(aj), free(tj), free(apx), free(tpx);
   return 0;
 }
@@ -899,20 +987,31 @@ int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "mkflat")) return mkflat(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "jpeg-simd-check")) return jpeg_simd_check_mode();
   if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-png"))
-    return dec_png_mode(argv[2], atoi(argv[3]), argc == 5 ? argv[4] : NULL);
+    return dec_png_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
   if ((argc == 7 || argc == 8) && !strcmp(argv[1], "enc-png"))
-    return enc_png_mode(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), argc == 8 ? argv[7] : NULL);
+    return enc_png_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
+                        parse_int_range(argv[4], 1, MAX_DIM, "h"),
+                        parse_int_range(argv[5], 1, 4, "ch"),
+                        parse_int_range(argv[6], 1, 10000, "reps"), argc == 8 ? argv[7] : NULL);
   if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-webp"))
-    return dec_webp_mode(argv[2], atoi(argv[3]), argc == 5 ? argv[4] : NULL);
+    return dec_webp_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
   if ((argc == 7 || argc == 8) && !strcmp(argv[1], "enc-webp"))
-    return enc_webp_mode(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), argc == 8 ? argv[7] : NULL);
+    return enc_webp_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
+                         parse_int_range(argv[4], 1, MAX_DIM, "h"),
+                         parse_int_range(argv[5], 0, 9, "preset"),
+                         parse_int_range(argv[6], 1, 10000, "reps"), argc == 8 ? argv[7] : NULL);
   if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-jpeg"))
-    return dec_jpeg_mode(argv[2], atoi(argv[3]), argc == 5 ? argv[4] : NULL);
+    return dec_jpeg_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
   if ((argc == 8 || argc == 9) && !strcmp(argv[1], "enc-jpeg"))
-    return enc_jpeg_mode(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]),
-                         argc == 9 ? argv[8] : NULL);
+    return enc_jpeg_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
+                         parse_int_range(argv[4], 1, MAX_DIM, "h"),
+                         parse_int_range(argv[5], 1, 3, "ch"),
+                         parse_int_range(argv[6], 0, 1, "opt"),
+                         parse_int_range(argv[7], 1, 10000, "reps"), argc == 9 ? argv[8] : NULL);
   if (argc == 8 && !strcmp(argv[1], "jpeg-eval-encode"))
-    return jpeg_eval_encode_mode(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), argv[6], argv[7]);
+    return jpeg_eval_encode_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
+                                 parse_int_range(argv[4], 1, MAX_DIM, "h"),
+                                 parse_int_range(argv[5], 1, 3, "ch"), argv[6], argv[7]);
   fprintf(stderr, "usage: media_arms prep|dec-png|enc-png|dec-webp|enc-webp|dec-jpeg|enc-jpeg|jpeg-eval-encode|jpeg-simd-check ...\n");
   return 2;
 }
