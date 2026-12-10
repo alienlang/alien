@@ -15,6 +15,7 @@ os_net_http1
 os_net_http1_codec
 os_net_mock
 os_net_profiles
+os_net_profiles_v5
 os_net_url
 os_net_wasm_port
 os_sys
