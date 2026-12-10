@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1930,6 +1930,22 @@ func xaAirLFinishArgsRaw(tag any, data any, vnames any, kstk any, st any) any {
 	}
 }
 
+// True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
+// local
+func xaAirLExtBytesNogcRtP(rtName any) any {
+	return xaStrIn(
+		rtName,
+		"rt_ext_bytes_len",
+		"rt_ext_bytes_u8_at",
+		"rt_ext_bytes_u16_at",
+		"rt_ext_bytes_u32_at",
+		"rt_ext_bytes_eq",
+		"rt_ext_bytes_eq_str_at",
+		"rt_ext_bytes_cmp_str_range",
+		"rt_ext_bytes_crc32c",
+	)
+}
+
 // Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 // local
 func xaAirLFinishArgsCallRt(data any, vnames any, kstk any, st any) any {
@@ -1937,7 +1953,8 @@ func xaAirLFinishArgsCallRt(data any, vnames any, kstk any, st any) any {
 	cap_2 := nth(1, data)
 	inTail := nth(2, data)
 	wantMv := nth(3, data)
-	xattrs := xaAirLNthOrNil(data, 4)
+	xattrs0 := xaAirLNthOrNil(data, 4)
+	xattrs := func() any { if alTruthy(xaAirLExtBytesNogcRtP(rtName)) { return alCons([]any{"nogc", true}, xattrs0) }; return xattrs0 }()
 	attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 	st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
 	mvRtP := (alEqual(rtName, "rt_b_apply") ||
@@ -1949,7 +1966,9 @@ func xaAirLFinishArgsCallRt(data any, vnames any, kstk any, st any) any {
 	callArgs := alCons([]any{alSym("imm-sym"), rtName}, xaAirLMapVars(vnames, nil))
 	tg := xaAirLTailRetguardKind(st1)
 	tgOk := ((tg == nil) || stringp(tg))
-	if (alEqual(rtName, "rt_b_funcall") && pairp(vnames) && (xaListLen(alTail(vnames)) > 1030)) {
+	if (alEqual(rtName, "rt_ffi_ext_bytes_wrap") && alTruthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st1)))) {
+		return xaAirLCont([]any{alSym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"}, kstk, st1)
+	} else if (alEqual(rtName, "rt_b_funcall") && pairp(vnames) && (xaListLen(alTail(vnames)) > 1030)) {
 		return xaAirLCont([]any{alSym("err"), "Too many call arguments (max 1030)"}, kstk, st1)
 	} else if (alEqual(rtName, "rt_b_funcall") &&
 		pairp(vnames) &&

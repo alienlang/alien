@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_lib_routines/0, xa_air_rt_pal_fs_routines/0]).
 
@@ -381,6 +381,40 @@ xa_air_rt_pal_lib_thread_contexts() ->
             nil,
             [attrs, noguard, 'no-tc'],
             ['if', ['==', tc, 0], [ret]],
+            [
+                'let',
+                [
+                    [eb_tab, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                    [eb_cap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]]
+                ],
+                [
+                    'if',
+                    ['and', ['!=', eb_tab, 0], ['>', eb_cap, 0]],
+                    [
+                        'let',
+                        [[ei, i64, 0]],
+                        [
+                            while,
+                            ['<', ei, eb_cap],
+                            [
+                                'let',
+                                [[est, i64, ['and', [load, i64, ['i64->ptr', ['+', eb_tab, [shl, ei, 6]]], 0], 255]]],
+                                [
+                                    'if',
+                                    ['or', ['==', est, 1], ['==', est, 3]],
+                                    ['let', [['_rc', i64, [call, "rt_lib_eb_revoke_slot", tc, ei, 1, 1]]], [progn]]
+                                ]
+                            ],
+                            ['set!', ei, ['+', ei, 1]]
+                        ],
+                        ['let', [['_mu', i64, [call, "rt_pal_munmap_raw", eb_tab, [shl, eb_cap, 6]]]], [progn]]
+                    ]
+                ]
+            ],
+            [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, 0],
             [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, 0],
             [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
             [
@@ -1055,7 +1089,8 @@ xa_air_rt_pal_lib_detach_and_stop_check() ->
                                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
                                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0],
                                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 0],
-                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], 0]
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73752]], 0], 0]
                             ],
                             [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                         ],
@@ -2097,6 +2132,7 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                         [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
                         ['call-ext-raw-void', "pthread_key_delete", 0, key]
                     ],
+                    ['call-void', "rt_lib_eb_reclaim_private"],
                     ['call-void', "rt_lib_release_globals"],
                     ['call-void', "rt_lib_lock_release"],
                     [ret, 0]
@@ -2702,21 +2738,1355 @@ xa_air_rt_pal_ffi_handles_ctl() ->
         ]
     ].
 
+%% R2 ext-bytes C-ABI registry helpers: active registry lookup, spinlock, page size, TC validation, table growth.
+% local
+xa_air_rt_pal_ext_bytes_core() ->
+    [
+        [
+            routine,
+            "rt_lib_eb_reg",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[p, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_reg_ptr"]], 0]]],
+                ['if', ['!=', p, 0], [ret, p]],
+                [ret, ['sym-addr', "rt_ext_bytes_default_reg"]]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_lock",
+            [[reg, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                while,
+                ['==', 1, 1],
+                [
+                    'let-mv',
+                    [[old, i64], [ok, b1]],
+                    [cas, i64, ['i64->ptr', ['+', reg, 16]], 0, 0, 1],
+                    ['if', ok, [break]]
+                ],
+                ['call-void', "rt_pal_sched_yield_raw"]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_lib_eb_unlock",
+            [[reg, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['store-rel', i64, ['i64->ptr', ['+', reg, 16]], 0, 0],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_lib_eb_pagesz",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret, 4096]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[pg, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpagesize", 0]]]]],
+                        ['if', ['and', ['>=', pg, 4096], ['==', ['and', pg, ['-', pg, 1]], 0]], [ret, pg], [ret, 4096]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_peek_tc",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret, -1]],
+                [
+                    portable,
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1], [ret, -1]],
+                    [
+                        'let*',
+                        [
+                            [key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]],
+                            [tc, i64, ['call-ext-raw', "pthread_getspecific", 0, key]]
+                        ],
+                        ['if', ['==', tc, 0], [ret, 0]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['==', [load, i64, ['i64->ptr', ['+', tc, 272]], 0], 2],
+                                ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                            ],
+                            [ret, -1]
+                        ],
+                        [ret, tc]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_get_tc",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret, 0]],
+                [
+                    portable,
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1], [ret, 0]],
+                    [
+                        'let*',
+                        [
+                            [key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]],
+                            [tc0, i64, ['call-ext-raw', "pthread_getspecific", 0, key]],
+                            [tc, i64, ['if', ['!=', tc0, 0], tc0, [call, "rt_lib_attach_tc"]]]
+                        ],
+                        ['if', ['==', tc, 0], [ret, 0]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['==', [load, i64, ['i64->ptr', ['+', tc, 272]], 0], 2],
+                                ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                            ],
+                            [ret, 0]
+                        ],
+                        [ret, tc]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_ensure_f_cap",
+            [[reg, i64], [need, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[fcap, i64, [load, i64, ['i64->ptr', reg], 104]]],
+                ['if', ['u>=', fcap, need], [ret, 0]],
+                [
+                    'let',
+                    [[ncap, i64, ['if', ['==', fcap, 0], 64, fcap]]],
+                    [while, ['u<', ncap, need], ['set!', ncap, [shl, ncap, 1]]],
+                    [
+                        'let*',
+                        [[nbytes, i64, ['*', ncap, 48]], [nbuf, i64, [call, "rt_pal_mmap_anon_raw", nbytes]]],
+                        ['if', ['or', ['<=', nbuf, 0], ['u>', nbuf, -4096]], [ret, -3]],
+                        [
+                            'let',
+                            [[fptr, i64, [load, i64, ['i64->ptr', reg], 88]], [flen, i64, [load, i64, ['i64->ptr', reg], 96]]],
+                            [
+                                'if',
+                                ['and', ['!=', fptr, 0], ['>', flen, 0]],
+                                [memcpy, ['i64->ptr', nbuf], ['i64->ptr', fptr], ['*', flen, 48]]
+                            ],
+                            [
+                                'if',
+                                ['!=', fptr, 0],
+                                ['let', [['_u', i64, [call, "rt_pal_munmap_raw", fptr, ['*', fcap, 48]]]], [progn]]
+                            ],
+                            [store, i64, ['i64->ptr', reg], 88, nbuf],
+                            [store, i64, ['i64->ptr', reg], 104, ncap],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_ensure_r_cap",
+            [[reg, i64], [need, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[rcap, i64, [load, i64, ['i64->ptr', reg], 72]]],
+                ['if', ['u>=', rcap, need], [ret, 0]],
+                [
+                    'let',
+                    [[ncap, i64, ['if', ['==', rcap, 0], 64, rcap]]],
+                    [while, ['u<', ncap, need], ['set!', ncap, [shl, ncap, 1]]],
+                    [
+                        'let*',
+                        [[nbytes, i64, [shl, ncap, 4]], [nbuf, i64, [call, "rt_pal_mmap_anon_raw", nbytes]]],
+                        ['if', ['or', ['<=', nbuf, 0], ['u>', nbuf, -4096]], [ret, -3]],
+                        [
+                            'let',
+                            [[rptr, i64, [load, i64, ['i64->ptr', reg], 56]], [rlen, i64, [load, i64, ['i64->ptr', reg], 64]]],
+                            [
+                                'if',
+                                ['and', ['!=', rptr, 0], ['>', rlen, 0]],
+                                [memcpy, ['i64->ptr', nbuf], ['i64->ptr', rptr], [shl, rlen, 4]]
+                            ],
+                            [
+                                'if',
+                                ['!=', rptr, 0],
+                                ['let', [['_u', i64, [call, "rt_pal_munmap_raw", rptr, [shl, rcap, 4]]]], [progn]]
+                            ],
+                            [store, i64, ['i64->ptr', reg], 56, nbuf],
+                            [store, i64, ['i64->ptr', reg], 72, ncap],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% R2 ext-bytes C-ABI registry init/bind/disable and VA cap/reserve/release/quarantine routines.
+% local
+xa_air_rt_pal_ext_bytes_va() ->
+    [
+        [
+            routine,
+            "rt_lib_ext_bytes_registry_init",
+            [[reg, i64], [reg_size, i64], [abi_ver, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[av, i64, ['and', abi_ver, 4294967295]]],
+                ['if', ['or', ['==', reg, 0], ['!=', reg_size, 128], ['!=', av, 1]], [ret, -1]],
+                [
+                    'let',
+                    [[rp, ptr, ['i64->ptr', reg]], [magic, i64, ['or', [shl, 1379026264, 32], 1413634388]]],
+                    ['if', ['==', ['load-acq', i64, rp, 0], magic], [ret, -2]],
+                    [memset, rp, [trunc, i8, 0], 128],
+                    [store, i64, rp, 8, 549755813889],
+                    [store, i64, rp, 24, 1],
+                    [store, i64, rp, 32, 1],
+                    [store, i64, rp, 40, 536870912],
+                    [store, i64, rp, 80, 1],
+                    ['store-rel', i64, rp, 0, magic],
+                    [ret, 0]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_bind_registry",
+            [[reg, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['==', reg, 0], [ret, -1]],
+            [
+                'let',
+                [[rp, ptr, ['i64->ptr', reg]], [magic, i64, ['or', [shl, 1379026264, 32], 1413634388]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['load-acq', i64, rp, 0], magic],
+                        ['!=', [load, i64, rp, 8], 549755813889],
+                        ['==', ['load-acq', i64, rp, 24], 0],
+                        ['==', ['load-acq', i64, rp, 32], 0],
+                        ['!=', [load, i64, rp, 120], 0]
+                    ],
+                    [ret, -1]
+                ]
+            ],
+            [
+                while,
+                ['==', 1, 1],
+                [
+                    'let',
+                    [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0]]],
+                    [
+                        'if',
+                        ['!=', ['and', st, 8], 0],
+                        ['call-void', "rt_pal_sched_yield_raw"],
+                        [
+                            'if',
+                            ['!=', st, 0],
+                            [ret, -2],
+                            [
+                                'let-mv',
+                                [[old, i64], [ok, b1]],
+                                [cas, i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0, 0, 8],
+                                [
+                                    'if',
+                                    ok,
+                                    [
+                                        progn,
+                                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_reg_ptr"]], 0, reg],
+                                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0, 1],
+                                        [ret, 0]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [ret, -2]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_disable_host_reg",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                while,
+                ['==', 1, 1],
+                [
+                    'let',
+                    [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0]]],
+                    [
+                        'if',
+                        ['!=', ['and', st, 8], 0],
+                        ['call-void', "rt_pal_sched_yield_raw"],
+                        [
+                            'if',
+                            ['!=', ['and', st, 6], 0],
+                            [ret, -2],
+                            [
+                                'let-mv',
+                                [[old, i64], [ok, b1]],
+                                [cas, i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0, st, ['or', st, 4]],
+                                ['if', ok, [ret, 0]]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [ret, -2]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_set_va_cap",
+            [[cap_bytes, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[reg, i64, [call, "rt_lib_eb_reg"]]],
+                ['call-void', "rt_lib_eb_lock", reg],
+                [store, i64, ['i64->ptr', reg], 40, cap_bytes],
+                ['call-void', "rt_lib_eb_unlock", reg],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_va_reserve",
+            [[byte_len, i64], [out_res_id, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['or', ['==', out_res_id, 0], ['<=', byte_len, 0], ['u>', byte_len, 1073741824]], [ret, -1]],
+            ['if', ['!=', [call, "rt_lib_eb_mark_used"], 0], [ret, -1]],
+            [
+                'let*',
+                [[pg, i64, [call, "rt_lib_eb_pagesz"]], [pm, i64, ['-', pg, 1]]],
+                ['if', ['u>', byte_len, ['-', -1, pm]], [ret, -5]],
+                [
+                    'let*',
+                    [[rounded, i64, ['and', ['+', byte_len, pm], ['xor', pm, -1]]], [reg, i64, [call, "rt_lib_eb_reg"]]],
+                    ['call-void', "rt_lib_eb_lock", reg],
+                    [
+                        'let',
+                        [[vcap, i64, [load, i64, ['i64->ptr', reg], 40]], [vres, i64, [load, i64, ['i64->ptr', reg], 48]]],
+                        [
+                            'if',
+                            ['or', ['==', vcap, 0], ['u>', rounded, vcap], ['u>', vres, ['-', vcap, rounded]]],
+                            [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -4]]
+                        ],
+                        [
+                            'let',
+                            [[flen, i64, [load, i64, ['i64->ptr', reg], 96]], [rlen, i64, [load, i64, ['i64->ptr', reg], 64]]],
+                            [
+                                'if',
+                                ['!=', [call, "rt_lib_eb_ensure_f_cap", reg, ['+', ['+', flen, rlen], 1]], 0],
+                                [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -3]]
+                            ],
+                            [
+                                'if',
+                                ['!=', [call, "rt_lib_eb_ensure_r_cap", reg, ['+', rlen, 1]], 0],
+                                [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -3]]
+                            ],
+                            [
+                                'let',
+                                [[rid, i64, [load, i64, ['i64->ptr', reg], 80]]],
+                                [
+                                    'if',
+                                    ['or', ['==', rid, 0], ['==', rid, -1]],
+                                    [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -5]]
+                                ],
+                                [store, i64, ['i64->ptr', reg], 80, ['+', rid, 1]],
+                                [
+                                    'let',
+                                    [[re, ptr, ['i64->ptr', ['+', [load, i64, ['i64->ptr', reg], 56], [shl, rlen, 4]]]]],
+                                    [store, i64, re, 0, rid],
+                                    [store, i64, re, 8, rounded]
+                                ],
+                                [store, i64, ['i64->ptr', reg], 64, ['+', rlen, 1]],
+                                [store, i64, ['i64->ptr', reg], 48, ['+', vres, rounded]],
+                                ['call-void', "rt_lib_eb_unlock", reg],
+                                [store, i64, ['i64->ptr', out_res_id], 0, rid],
+                                [ret, 0]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% R2 ext-bytes C-ABI VA release, quarantine_raw, state CAS, and private table reclaim routines.
+% local
+xa_air_rt_pal_ext_bytes_va_rel() ->
+    [
+        [
+            routine,
+            "rt_lib_eb_reclaim_private",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_reg_ptr"]], 0], 0], [ret]],
+            [
+                'let',
+                [[reg, i64, ['sym-addr', "rt_ext_bytes_default_reg"]]],
+                ['call-void', "rt_lib_eb_lock", reg],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['==', [load, i64, ['i64->ptr', reg], 64], 0],
+                        ['==', [load, i64, ['i64->ptr', reg], 96], 0]
+                    ],
+                    [
+                        'let',
+                        [
+                            [rptr, i64, [load, i64, ['i64->ptr', reg], 56]],
+                            [rcap, i64, [load, i64, ['i64->ptr', reg], 72]],
+                            [fptr, i64, [load, i64, ['i64->ptr', reg], 88]],
+                            [fcap, i64, [load, i64, ['i64->ptr', reg], 104]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['!=', rptr, 0], ['>', rcap, 0]],
+                            [
+                                'let',
+                                [['_ur', i64, [call, "rt_pal_munmap_raw", rptr, [shl, rcap, 4]]]],
+                                [store, i64, ['i64->ptr', reg], 56, 0],
+                                [store, i64, ['i64->ptr', reg], 72, 0]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['and', ['!=', fptr, 0], ['>', fcap, 0]],
+                            [
+                                'let',
+                                [['_uf', i64, [call, "rt_pal_munmap_raw", fptr, ['*', fcap, 48]]]],
+                                [store, i64, ['i64->ptr', reg], 88, 0],
+                                [store, i64, ['i64->ptr', reg], 104, 0]
+                            ]
+                        ]
+                    ]
+                ],
+                ['call-void', "rt_lib_eb_unlock", reg],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_mark_used",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                while,
+                ['==', 1, 1],
+                [
+                    'let',
+                    [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0]]],
+                    [
+                        'if',
+                        ['!=', ['and', st, 8], 0],
+                        ['call-void', "rt_pal_sched_yield_raw"],
+                        [
+                            'if',
+                            ['!=', ['and', st, 4], 0],
+                            [ret, -1],
+                            [
+                                'if',
+                                ['!=', ['and', st, 2], 0],
+                                [ret, 0],
+                                [
+                                    'let-mv',
+                                    [[old, i64], [ok, b1]],
+                                    [cas, i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0, st, ['or', st, 2]],
+                                    ['if', ok, [ret, 0]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [ret, -1]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_va_release",
+            [[res_id, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['==', res_id, 0], [ret, -1]],
+            [
+                'let',
+                [[reg, i64, [call, "rt_lib_eb_reg"]]],
+                ['call-void', "rt_lib_eb_lock", reg],
+                [
+                    'let*',
+                    [
+                        [rp, ptr, ['i64->ptr', reg]],
+                        [rptr, i64, [load, i64, rp, 56]],
+                        [rlen, i64, [load, i64, rp, 64]],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, rlen],
+                        [
+                            'let',
+                            [[re, ptr, ['i64->ptr', ['+', rptr, [shl, i, 4]]]]],
+                            [
+                                'if',
+                                ['==', [load, i64, re, 0], res_id],
+                                [
+                                    'let',
+                                    [[rounded, i64, [load, i64, re, 8]], [last, i64, ['-', rlen, 1]]],
+                                    [
+                                        'if',
+                                        ['<', i, last],
+                                        [
+                                            'let',
+                                            [[le, ptr, ['i64->ptr', ['+', rptr, [shl, last, 4]]]]],
+                                            [store, i64, re, 0, [load, i64, le, 0]],
+                                            [store, i64, re, 8, [load, i64, le, 8]]
+                                        ]
+                                    ],
+                                    [store, i64, rp, 64, last],
+                                    [store, i64, rp, 48, ['-', [load, i64, rp, 48], rounded]],
+                                    ['call-void', "rt_lib_eb_unlock", reg],
+                                    [ret, 0]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['call-void', "rt_lib_eb_unlock", reg],
+                [ret, -1]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_va_quarantine_raw",
+            [[res_id, i64], [foot_lo, i64], [foot_hi, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['or', ['==', res_id, 0], ['u>=', foot_lo, foot_hi]], [ret, -1]],
+            [
+                'let',
+                [[reg, i64, [call, "rt_lib_eb_reg"]]],
+                ['call-void', "rt_lib_eb_lock", reg],
+                [
+                    'let*',
+                    [
+                        [rp, ptr, ['i64->ptr', reg]],
+                        [rptr, i64, [load, i64, rp, 56]],
+                        [rlen, i64, [load, i64, rp, 64]],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, rlen],
+                        [
+                            'let',
+                            [[re, ptr, ['i64->ptr', ['+', rptr, [shl, i, 4]]]]],
+                            [
+                                'if',
+                                ['==', [load, i64, re, 0], res_id],
+                                [
+                                    'let',
+                                    [[rounded, i64, [load, i64, re, 8]], [last, i64, ['-', rlen, 1]]],
+                                    [
+                                        'if',
+                                        ['!=', ['-', foot_hi, foot_lo], rounded],
+                                        [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', i, last],
+                                        [
+                                            'let',
+                                            [[le, ptr, ['i64->ptr', ['+', rptr, [shl, last, 4]]]]],
+                                            [store, i64, re, 0, [load, i64, le, 0]],
+                                            [store, i64, re, 8, [load, i64, le, 8]]
+                                        ]
+                                    ],
+                                    [store, i64, rp, 64, last],
+                                    [
+                                        'let*',
+                                        [
+                                            [flen, i64, [load, i64, rp, 96]],
+                                            [fe, ptr, ['i64->ptr', ['+', [load, i64, rp, 88], ['*', flen, 48]]]]
+                                        ],
+                                        [store, i64, fe, 0, 0],
+                                        [store, i64, fe, 8, 0],
+                                        [store, i64, fe, 16, foot_lo],
+                                        [store, i64, fe, 24, foot_hi],
+                                        [store, i64, fe, 32, rounded],
+                                        [store, i64, fe, 40, 13],
+                                        [store, i64, rp, 96, ['+', flen, 1]]
+                                    ],
+                                    ['call-void', "rt_lib_eb_unlock", reg],
+                                    [ret, 0]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['call-void', "rt_lib_eb_unlock", reg],
+                [ret, -1]
+            ]
+        ]
+    ].
+
+%% R2 ext-bytes per-TC slot preparation and C-ABI register routine.
+% local
+xa_air_rt_pal_ext_bytes_reg() ->
+    [
+        [
+            routine,
+            "rt_lib_eb_prep_slot",
+            [[tc, i64], [reg, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[oid, i64, [load, i64, ['i64->ptr', ['+', tc, 73728]], 0]]],
+                [
+                    'if',
+                    ['==', oid, 0],
+                    [
+                        'let',
+                        [[got, i64, 0]],
+                        [
+                            while,
+                            ['==', got, 0],
+                            [
+                                'let',
+                                [[cur, i64, ['load-acq', i64, ['i64->ptr', ['+', reg, 24]], 0]]],
+                                ['if', ['or', ['==', cur, 0], ['==', cur, -1]], [ret, -8]],
+                                [
+                                    'let-mv',
+                                    [[old, i64], [ok, b1]],
+                                    [cas, i64, ['i64->ptr', ['+', reg, 24]], 0, cur, ['+', cur, 1]],
+                                    ['if', ok, ['set!', got, cur]]
+                                ]
+                            ]
+                        ],
+                        [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, got]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [
+                    [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                    [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]]
+                ],
+                [
+                    'if',
+                    ['==', tptr, 0],
+                    [
+                        'let',
+                        [[nb, i64, [call, "rt_pal_mmap_anon_raw", 4096]]],
+                        ['if', ['or', ['<=', nb, 0], ['u>', nb, -4096]], [ret, -3]],
+                        [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, nb],
+                        [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 64],
+                        [ret, 0]
+                    ]
+                ],
+                [
+                    'let',
+                    [[i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, tcap],
+                        ['if', ['==', ['and', [load, i64, ['i64->ptr', ['+', tptr, [shl, i, 6]]], 0], 255], 0], [ret, i]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['if', ['>=', tcap, 4096], [ret, -14]],
+                [
+                    'let*',
+                    [[ncap, i64, [shl, tcap, 1]], [nb, i64, [call, "rt_pal_mmap_anon_raw", [shl, ncap, 6]]]],
+                    ['if', ['or', ['<=', nb, 0], ['u>', nb, -4096]], [ret, -3]],
+                    [memcpy, ['i64->ptr', nb], ['i64->ptr', tptr], [shl, tcap, 6]],
+                    ['let', [['_u', i64, [call, "rt_pal_munmap_raw", tptr, [shl, tcap, 6]]]], [progn]],
+                    [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, nb],
+                    [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, ncap],
+                    [ret, tcap]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_eb_check_overlap",
+            [[reg, i64], [tc_oid, i64], [foot_lo, i64], [foot_hi, i64], [umode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [rp, ptr, ['i64->ptr', reg]],
+                    [fptr, i64, [load, i64, rp, 88]],
+                    [flen, i64, [load, i64, rp, 96]],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, flen],
+                    [
+                        'let*',
+                        [
+                            [fe, ptr, ['i64->ptr', ['+', fptr, ['*', i, 48]]]],
+                            [elo, i64, [load, i64, fe, 16]],
+                            [ehi, i64, [load, i64, fe, 24]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['u<', foot_lo, ehi], ['u<', elo, foot_hi]],
+                            [
+                                'if',
+                                ['==', umode, 1],
+                                [ret, -7],
+                                [
+                                    'let*',
+                                    [[ms, i64, [load, i64, fe, 40]], [em, i64, ['and', ms, 3]], [es, i64, ['and', [shr, ms, 2], 3]]],
+                                    ['if', ['or', ['==', em, 1], ['==', es, 3], ['==', [load, i64, fe, 0], tc_oid]], [ret, -7]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_register",
+            [[base, i64], [blen, i64], [owner_tag, i64], [umode_raw, i64], [res_id, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[umode, i64, ['and', umode_raw, 4294967295]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', base, 0],
+                        ['<=', blen, 0],
+                        ['u>', blen, 1073741824],
+                        ['and', ['!=', umode, 0], ['!=', umode, 1]]
+                    ],
+                    [ret, -1]
+                ],
+                ['if', ['!=', [call, "rt_lib_eb_mark_used"], 0], [ret, -1]],
+                [
+                    'let',
+                    [[tc, i64, [call, "rt_lib_eb_get_tc"]]],
+                    ['if', ['==', tc, 0], [ret, -1]],
+                    [
+                        'let*',
+                        [
+                            [pg, i64, [call, "rt_lib_eb_pagesz"]],
+                            [pm, i64, ['-', pg, 1]],
+                            [va_chg, i64, 0],
+                            [foot_hi, i64, 0]
+                        ],
+                        [
+                            'if',
+                            ['==', umode, 1],
+                            [
+                                progn,
+                                ['if', ['==', res_id, 0], [ret, -1]],
+                                ['if', ['!=', ['and', base, pm], 0], [ret, -6]],
+                                ['if', ['u>', blen, ['-', -1, pm]], [ret, -5]],
+                                ['set!', va_chg, ['and', ['+', blen, pm], ['xor', pm, -1]]],
+                                ['if', ['u>', va_chg, ['-', -1, base]], [ret, -5]],
+                                ['set!', foot_hi, ['+', base, va_chg]]
+                            ],
+                            [
+                                progn,
+                                ['if', ['!=', res_id, 0], [ret, -1]],
+                                ['if', ['u>', blen, ['-', -1, base]], [ret, -5]],
+                                ['set!', foot_hi, ['+', base, blen]]
+                            ]
+                        ],
+                        [
+                            'let*',
+                            [[reg, i64, [call, "rt_lib_eb_reg"]], [sidx, i64, [call, "rt_lib_eb_prep_slot", tc, reg]]],
+                            ['if', ['<', sidx, 0], [ret, sidx]],
+                            [
+                                'let',
+                                [[tc_oid, i64, [load, i64, ['i64->ptr', ['+', tc, 73728]], 0]], [ridx, i64, -1]],
+                                ['call-void', "rt_lib_eb_lock", reg],
+                                [
+                                    'if',
+                                    ['==', umode, 1],
+                                    [
+                                        'let',
+                                        [
+                                            [rptr, i64, [load, i64, ['i64->ptr', reg], 56]],
+                                            [rlen, i64, [load, i64, ['i64->ptr', reg], 64]],
+                                            [ri, i64, 0]
+                                        ],
+                                        [
+                                            while,
+                                            ['<', ri, rlen],
+                                            [
+                                                'let',
+                                                [[re, ptr, ['i64->ptr', ['+', rptr, [shl, ri, 4]]]]],
+                                                [
+                                                    'if',
+                                                    ['==', [load, i64, re, 0], res_id],
+                                                    [progn, ['if', ['==', [load, i64, re, 8], va_chg], ['set!', ridx, ri]], [break]]
+                                                ]
+                                            ],
+                                            ['set!', ri, ['+', ri, 1]]
+                                        ],
+                                        ['if', ['<', ridx, 0], [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -1]]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['!=', [call, "rt_lib_eb_check_overlap", reg, tc_oid, base, foot_hi, umode], 0],
+                                    [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -7]]
+                                ],
+                                [
+                                    'if',
+                                    ['==', umode, 0],
+                                    [
+                                        'if',
+                                        [
+                                            '!=',
+                                            [
+                                                call,
+                                                "rt_lib_eb_ensure_f_cap",
+                                                reg,
+                                                ['+', ['+', [load, i64, ['i64->ptr', reg], 96], [load, i64, ['i64->ptr', reg], 64]], 1]
+                                            ],
+                                            0
+                                        ],
+                                        [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -3]]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [[gen, i64, [load, i64, ['i64->ptr', reg], 32]]],
+                                    [
+                                        'if',
+                                        ['or', ['==', gen, 0], ['u>=', gen, 281474976710655]],
+                                        [progn, ['call-void', "rt_lib_eb_unlock", reg], [ret, -9]]
+                                    ],
+                                    [store, i64, ['i64->ptr', reg], 32, ['+', gen, 1]],
+                                    [
+                                        'if',
+                                        ['==', umode, 1],
+                                        [
+                                            'let*',
+                                            [
+                                                [rptr, i64, [load, i64, ['i64->ptr', reg], 56]],
+                                                [last, i64, ['-', [load, i64, ['i64->ptr', reg], 64], 1]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['<', ridx, last],
+                                                [
+                                                    'let',
+                                                    [
+                                                        [re, ptr, ['i64->ptr', ['+', rptr, [shl, ridx, 4]]]],
+                                                        [le, ptr, ['i64->ptr', ['+', rptr, [shl, last, 4]]]]
+                                                    ],
+                                                    [store, i64, re, 0, [load, i64, le, 0]],
+                                                    [store, i64, re, 8, [load, i64, le, 8]]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', reg], 64, last]
+                                        ]
+                                    ],
+                                    [
+                                        'let*',
+                                        [
+                                            [flen, i64, [load, i64, ['i64->ptr', reg], 96]],
+                                            [fe, ptr, ['i64->ptr', ['+', [load, i64, ['i64->ptr', reg], 88], ['*', flen, 48]]]]
+                                        ],
+                                        [store, i64, fe, 0, tc_oid],
+                                        [store, i64, fe, 8, sidx],
+                                        [store, i64, fe, 16, base],
+                                        [store, i64, fe, 24, foot_hi],
+                                        [store, i64, fe, 32, va_chg],
+                                        [store, i64, fe, 40, umode],
+                                        [store, i64, ['i64->ptr', reg], 96, ['+', flen, 1]]
+                                    ],
+                                    ['call-void', "rt_lib_eb_unlock", reg],
+                                    [
+                                        'let',
+                                        [[sl, ptr, ['i64->ptr', ['+', [load, i64, ['i64->ptr', ['+', tc, 73736]], 0], [shl, sidx, 6]]]]],
+                                        [store, i64, sl, 8, base],
+                                        [store, i64, sl, 16, blen],
+                                        [store, i64, sl, 24, 1],
+                                        [store, i64, sl, 32, owner_tag],
+                                        [store, i64, sl, 40, umode],
+                                        [store, i64, sl, 48, va_chg],
+                                        [store, i64, sl, 56, 0],
+                                        [store, i64, sl, 0, ['or', [shl, gen, 8], 1]]
+                                    ],
+                                    [
+                                        store,
+                                        i64,
+                                        ['i64->ptr', ['+', tc, 73752]],
+                                        0,
+                                        ['+', [load, i64, ['i64->ptr', ['+', tc, 73752]], 0], 1]
+                                    ],
+                                    [ret, ['or', [shl, gen, 12], sidx]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% R2 ext-bytes C-ABI pin, unpin, revoke, force_revoke_tag, and force_revoke_thread routines.
+% local
+xa_air_rt_pal_ext_bytes_revoke() ->
+    [
+        [
+            routine,
+            "rt_lib_eb_f_update",
+            [[reg, i64], [tc_oid, i64], [sidx, i64], [op, i64], [new_st, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['call-void', "rt_lib_eb_lock", reg],
+            [
+                'let*',
+                [
+                    [rp, ptr, ['i64->ptr', reg]],
+                    [fptr, i64, [load, i64, rp, 88]],
+                    [flen, i64, [load, i64, rp, 96]],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, flen],
+                    [
+                        'let',
+                        [[fe, ptr, ['i64->ptr', ['+', fptr, ['*', i, 48]]]]],
+                        [
+                            'if',
+                            ['and', ['==', [load, i64, fe, 0], tc_oid], ['==', [load, i64, fe, 8], sidx]],
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['==', op, 0],
+                                    [store, i64, fe, 40, ['or', ['and', [load, i64, fe, 40], 3], [shl, new_st, 2]]],
+                                    [
+                                        'if',
+                                        ['==', op, 1],
+                                        [
+                                            'let',
+                                            [[vc, i64, [load, i64, fe, 32]], [last, i64, ['-', flen, 1]]],
+                                            [store, i64, rp, 48, ['-', [load, i64, rp, 48], vc]],
+                                            ['if', ['<', i, last], [memcpy, fe, ['i64->ptr', ['+', fptr, ['*', last, 48]]], 48]],
+                                            [store, i64, rp, 96, last]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i64, fe, 0, 0],
+                                            [store, i64, fe, 8, 0],
+                                            [store, i64, fe, 40, ['or', ['and', [load, i64, fe, 40], 3], 12]]
+                                        ]
+                                    ]
+                                ],
+                                [break]
+                            ]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ],
+            ['call-void', "rt_lib_eb_unlock", reg],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_lib_eb_revoke_slot",
+            [[tc, i64], [sidx, i64], [force_p, i64], [quar_p, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                    [sl_a, i64, ['+', tptr, [shl, sidx, 6]]],
+                    [sg, i64, [load, i64, ['i64->ptr', sl_a], 0]],
+                    [st, i64, ['and', sg, 255]],
+                    [gen, i64, [shr, sg, 8]],
+                    [tc_oid, i64, [load, i64, ['i64->ptr', ['+', tc, 73728]], 0]],
+                    [reg, i64, [call, "rt_lib_eb_reg"]]
+                ],
+                [
+                    'if',
+                    ['==', st, 1],
+                    [
+                        progn,
+                        ['if', ['and', ['==', force_p, 0], ['!=', [load, i64, ['i64->ptr', sl_a], 24], 0]], [ret, -11]],
+                        [store, i64, ['i64->ptr', sl_a], 0, ['or', [shl, gen, 8], 2]],
+                        ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 0, 1]
+                    ],
+                    ['if', ['!=', st, 3], [ret, -12]]
+                ],
+                [
+                    'let*',
+                    [
+                        [bptr, i64, [load, i64, ['i64->ptr', sl_a], 8]],
+                        [mlen, i64, [load, i64, ['i64->ptr', sl_a], 16]],
+                        [umode, i64, [load, i64, ['i64->ptr', sl_a], 40]],
+                        [rc, i64, ['if', ['==', umode, 1], [call, "rt_pal_munmap_raw", bptr, mlen], 0]]
+                    ],
+                    [
+                        'if',
+                        ['==', rc, 0],
+                        [
+                            progn,
+                            ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 1, 0],
+                            [
+                                'let',
+                                [[sl, ptr, ['i64->ptr', sl_a]]],
+                                [store, i64, sl, 0, [shl, gen, 8]],
+                                [store, i64, sl, 8, 0],
+                                [store, i64, sl, 16, 0],
+                                [store, i64, sl, 24, 0],
+                                [store, i64, sl, 32, 0],
+                                [store, i64, sl, 40, 0],
+                                [store, i64, sl, 48, 0]
+                            ],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73752]],
+                                0,
+                                ['-', [load, i64, ['i64->ptr', ['+', tc, 73752]], 0], 1]
+                            ],
+                            [ret, 0]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['!=', quar_p, 0],
+                        [
+                            progn,
+                            ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 2, 3],
+                            [
+                                'let',
+                                [[sl, ptr, ['i64->ptr', sl_a]]],
+                                [store, i64, sl, 0, [shl, gen, 8]],
+                                [store, i64, sl, 8, 0],
+                                [store, i64, sl, 16, 0],
+                                [store, i64, sl, 24, 0],
+                                [store, i64, sl, 32, 0],
+                                [store, i64, sl, 40, 0],
+                                [store, i64, sl, 48, 0]
+                            ],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73752]],
+                                0,
+                                ['-', [load, i64, ['i64->ptr', ['+', tc, 73752]], 0], 1]
+                            ],
+                            [ret, -13]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', sl_a], 0, ['or', [shl, gen, 8], 3]],
+                    ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 0, 2],
+                    [ret, -13]
+                ]
+            ]
+        ]
+    ].
+
+%% R2 ext-bytes C-ABI pin, unpin, revoke, force_revoke_tag, and force_revoke_thread public entrypoints.
+% local
+xa_air_rt_pal_ext_bytes_revoke_api() ->
+    [
+        [
+            routine,
+            "rt_lib_ext_bytes_pin",
+            [[tok, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[tc, i64, [call, "rt_lib_eb_peek_tc"]]],
+                ['if', ['or', ['<=', tc, 0], ['<=', tok, 0]], [ret, -12]],
+                [
+                    'let*',
+                    [
+                        [sidx, i64, ['and', tok, 4095]],
+                        [gen, i64, [shr, tok, 12]],
+                        [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                        [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]]
+                    ],
+                    ['if', ['or', ['==', tptr, 0], ['u>=', sidx, tcap]], [ret, -12]],
+                    [
+                        'let',
+                        [[sl, ptr, ['i64->ptr', ['+', tptr, [shl, sidx, 6]]]]],
+                        ['if', ['!=', [load, i64, sl, 0], ['or', [shl, gen, 8], 1]], [ret, -12]],
+                        [
+                            'let',
+                            [[pc, i64, [load, i64, sl, 24]]],
+                            ['if', ['==', pc, -1], [ret, -5]],
+                            [store, i64, sl, 24, ['+', pc, 1]],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_unpin",
+            [[tok, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[tc, i64, [call, "rt_lib_eb_peek_tc"]]],
+                ['if', ['or', ['<=', tc, 0], ['<=', tok, 0]], [ret, -12]],
+                [
+                    'let*',
+                    [
+                        [sidx, i64, ['and', tok, 4095]],
+                        [gen, i64, [shr, tok, 12]],
+                        [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                        [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]]
+                    ],
+                    ['if', ['or', ['==', tptr, 0], ['u>=', sidx, tcap]], [ret, -12]],
+                    [
+                        'let',
+                        [[sl, ptr, ['i64->ptr', ['+', tptr, [shl, sidx, 6]]]]],
+                        ['if', ['!=', [load, i64, sl, 0], ['or', [shl, gen, 8], 1]], [ret, -12]],
+                        [
+                            'let',
+                            [[pc, i64, [load, i64, sl, 24]]],
+                            ['if', ['==', pc, 0], [ret, -5]],
+                            [store, i64, sl, 24, ['-', pc, 1]],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_revoke",
+            [[tok, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[tc, i64, [call, "rt_lib_eb_peek_tc"]]],
+                ['if', ['<', tc, 0], [ret, -1]],
+                ['if', ['==', tc, 0], [ret, -12]],
+                ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0], [ret, -10]],
+                ['if', ['<=', tok, 0], [ret, -12]],
+                [
+                    'let*',
+                    [
+                        [sidx, i64, ['and', tok, 4095]],
+                        [gen, i64, [shr, tok, 12]],
+                        [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                        [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]]
+                    ],
+                    ['if', ['or', ['==', tptr, 0], ['u>=', sidx, tcap]], [ret, -12]],
+                    [
+                        'let*',
+                        [[sg, i64, [load, i64, ['i64->ptr', ['+', tptr, [shl, sidx, 6]]], 0]], [st, i64, ['and', sg, 255]]],
+                        ['if', ['or', ['!=', [shr, sg, 8], gen], ['and', ['!=', st, 1], ['!=', st, 3]]], [ret, -12]],
+                        [tailcall, "rt_lib_eb_revoke_slot", tc, sidx, 0, 0]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_force_revoke_tag",
+            [[owner_tag, i64], [flags_raw, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[flags, i64, ['and', flags_raw, 4294967295]]],
+                ['if', ['and', ['!=', flags, 0], ['!=', flags, 1]], [ret, -1]],
+                [
+                    'let',
+                    [[tc, i64, [call, "rt_lib_eb_peek_tc"]]],
+                    ['if', ['<', tc, 0], [ret, -1]],
+                    ['if', ['==', tc, 0], [ret, 0]],
+                    ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0], [ret, -10]],
+                    [
+                        'let',
+                        [
+                            [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                            [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]],
+                            [i, i64, 0],
+                            [res, i64, 0]
+                        ],
+                        ['if', ['==', tptr, 0], [ret, 0]],
+                        [
+                            while,
+                            ['<', i, tcap],
+                            [
+                                'let*',
+                                [[sl, ptr, ['i64->ptr', ['+', tptr, [shl, i, 6]]]], [st, i64, ['and', [load, i64, sl, 0], 255]]],
+                                [
+                                    'if',
+                                    ['and', ['or', ['==', st, 1], ['==', st, 3]], ['==', [load, i64, sl, 32], owner_tag]],
+                                    ['if', ['!=', [call, "rt_lib_eb_revoke_slot", tc, i, 1, flags], 0], ['set!', res, -13]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        [ret, res]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ext_bytes_force_revoke_thread",
+            [[flags_raw, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[flags, i64, ['and', flags_raw, 4294967295]]],
+                ['if', ['and', ['!=', flags, 0], ['!=', flags, 1]], [ret, -1]],
+                [
+                    'let',
+                    [[tc, i64, [call, "rt_lib_eb_peek_tc"]]],
+                    ['if', ['<', tc, 0], [ret, -1]],
+                    ['if', ['==', tc, 0], [ret, 0]],
+                    ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0], [ret, -10]],
+                    [
+                        'let',
+                        [
+                            [tptr, i64, [load, i64, ['i64->ptr', ['+', tc, 73736]], 0]],
+                            [tcap, i64, [load, i64, ['i64->ptr', ['+', tc, 73744]], 0]],
+                            [i, i64, 0],
+                            [res, i64, 0]
+                        ],
+                        ['if', ['==', tptr, 0], [ret, 0]],
+                        [
+                            while,
+                            ['<', i, tcap],
+                            [
+                                'let*',
+                                [[sl, ptr, ['i64->ptr', ['+', tptr, [shl, i, 6]]]], [st, i64, ['and', [load, i64, sl, 0], 255]]],
+                                [
+                                    'if',
+                                    ['or', ['==', st, 1], ['==', st, 3]],
+                                    ['if', ['!=', [call, "rt_lib_eb_revoke_slot", tc, i, 1, flags], 0], ['set!', res, -13]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        [ret, res]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Return linearizable --lib lifecycle routines (rt_lib_lifecycle_lock, init, attach, detach, shutdown, last_error).
 xa_air_rt_pal_lib_routines() ->
     _Th1 = xa_air_rt_pal_lib_shutdown_and_error(),
-    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_handles_ctl(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_handles_rw(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_pal_lib_stop_threads(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_pal_lib_stop_pool(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_pal_lib_reap_and_free(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_lib_wake_and_evict(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_lib_detach_and_stop_check(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_pal_lib_init_and_attach(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_lib_init_and_rollback(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_pal_lib_thread_contexts(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_pal_lib_messages_and_actors(), _Th11),
-    xa_append_fast(xa_air_rt_pal_lib_lifecycle_state(), _Th12).
+    _Th2 = xa_append_fast(xa_air_rt_pal_ext_bytes_revoke_api(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_ext_bytes_revoke(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_ext_bytes_reg(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_pal_ext_bytes_va_rel(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_pal_ext_bytes_va(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_pal_ext_bytes_core(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_handles_ctl(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_handles_rw(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_pal_lib_stop_threads(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_lib_stop_pool(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_lib_reap_and_free(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_pal_lib_wake_and_evict(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_pal_lib_detach_and_stop_check(), _Th13),
+    _Th15 = xa_append_fast(xa_air_rt_pal_lib_init_and_attach(), _Th14),
+    _Th16 = xa_append_fast(xa_air_rt_pal_lib_init_and_rollback(), _Th15),
+    _Th17 = xa_append_fast(xa_air_rt_pal_lib_thread_contexts(), _Th16),
+    _Th18 = xa_append_fast(xa_air_rt_pal_lib_messages_and_actors(), _Th17),
+    xa_append_fast(xa_air_rt_pal_lib_lifecycle_state(), _Th18).
 
 %% Provide fd I/O and normalize path and fd stat results.
 % local

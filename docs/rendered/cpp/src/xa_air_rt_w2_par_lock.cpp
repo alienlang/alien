@@ -8643,6 +8643,15 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
     ),
     sexp(
       al_sym("if"),
+      sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
+      sexp(
+        al_sym("progn"),
+        sexp(al_sym("call-void"), "rt_w2p_enc_abort", al_sym("est"), int64_t{0}),
+        sexp(al_sym("ret"))
+      )
+    ),
+    sexp(
+      al_sym("if"),
       sexp(al_sym("=="), al_sym("sub"), int64_t{200}),
       sexp(
         al_sym("let*"),
@@ -9156,6 +9165,19 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       sexp(al_sym("i64"), al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("call"),
+            "rt_ext_bytes_prescan_no_host_chk",
+            sexp(al_sym("val->i64"), al_sym("v"))
+          ),
+          int64_t{0}
+        ),
+        sexp(al_sym("ret"), int64_t{0}, int64_t{1})
+      ),
+      sexp(
         al_sym("let"),
         sexp(sexp(al_sym("msg"), al_sym("i64"), sexp(al_sym("call"), "rt_w2p_msg_alloc", int64_t{0}))),
         sexp(
@@ -9301,7 +9323,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         sexp(
           al_sym("if"),
           sexp(al_sym("=="), al_sym("ek"), int64_t{1}),
-          sexp(al_sym("call-void"), "rt_prim_oob"),
+          sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_w2p_eb_escape")),
           sexp(
             al_sym("if"),
             sexp(al_sym("=="), al_sym("ek"), int64_t{2}),

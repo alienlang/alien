@@ -583,6 +583,27 @@ private func xaAirRtW2sIsoCodecPart02() -> Any? {
                         ],
                         [
                             "if",
+                            ["==", "sub", 64],
+                            [
+                                "let",
+                                [["bk", "i64", ["load", "i64", ["i64->ptr", "obj"], 8]]],
+                                ["if", ["==", "bk", 7], ["ret", -1]],
+                                [
+                                    "let",
+                                    [
+                                        ["off", "i64", ["load", "i64", ["i64->ptr", "obj"], 16]],
+                                        ["slen", "i64", ["load", "i64", ["i64->ptr", "obj"], 24]],
+                                        ["bko", "i64", ["-", "bk", 2]]
+                                    ],
+                                    ["if", ["or", ["<", "slen", 0], ["u>", "slen", 4194304]], ["ret", -1]],
+                                    ["if", ["<", ["call", "rt_w2s_iso_enc_u8", "cur_ptr", 22], 0], ["ret", -1]],
+                                    ["if", ["<", ["call", "rt_w2s_iso_enc_u32", "cur_ptr", "slen"], 0], ["ret", -1]],
+                                    ["tailcall", "rt_w2s_iso_enc_bytes", "cur_ptr", ["+", "bko", 16, "off"], "slen"]
+                                ]
+                            ]
+                        ],
+                        [
+                            "if",
                             ["==", "sub", 200],
                             [
                                 "let*",
@@ -787,6 +808,35 @@ private func xaAirRtW2sIsoDecValTagsA() -> Any? {
                             ["ret", ["i64->val", ["or", "vp", 5]]]
                         ]
                     ]
+                ]
+            ]
+        ],
+        [
+            "if",
+            ["==", "tag", 22],
+            [
+                "let*",
+                [
+                    ["slen", "i64", ["call", "rt_w2s_iso_dec_u32", "cur_ptr"]],
+                    ["cp", "ptr", ["i64->ptr", "cur_ptr"]],
+                    ["p", "i64", ["load", "i64", "cp", 0]],
+                    ["e", "i64", ["load", "i64", "cp", 8]]
+                ],
+                [
+                    "if",
+                    [
+                        "or",
+                        ["==", ["load", "i64", "cp", 16], 0],
+                        ["u>", "slen", ["-", "e", "p"]],
+                        ["u>", "slen", 4194304]
+                    ],
+                    ["progn", ["store", "i64", "cp", 16, 0], ["ret", [nil]]]
+                ],
+                ["store", "i64", "cp", 0, ["+", "p", "slen"]],
+                [
+                    "let",
+                    [["sv", "val", ["call", "rt_w2s_str_from_buf", "p", "slen"]]],
+                    ["ret", ["call", "rt_ext_bytes_from_str", "sv"]]
                 ]
             ]
         ],
@@ -2415,6 +2465,7 @@ private func xaAirRtW2sIsoPart04() -> Any? {
                             ["storex", "val", "req_pp", 2, 8, 16, "fn_args"],
                             ["storex", "val", "req_pp", 3, 8, 16, "mem_v"],
                             ["storex", "val", "req_pp", 4, 8, 16, "steps_v"],
+                            ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "fn_args"]],
                             [
                                 "let*",
                                 [

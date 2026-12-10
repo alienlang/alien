@@ -710,6 +710,8 @@ xa_air_rt_w1d_data() ->
         [data, "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
         [data, "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
         [data, "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
+        [data, "rt_d_fmt_eb_pfx", "string", "#<ext-bytes len="],
+        [data, "rt_d_msg_eb_nothash", "string", "ext-bytes: not-hashable\n"],
         [data, "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
         [data, "rt_d_fmt_gt", "string", ">"],
         [data, "rt_d_fmt_squote", "string", "'"],

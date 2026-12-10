@@ -1122,6 +1122,9 @@ private fun xaBeWasmCapsAllocHdr(opH: Any?, m: Any?): Any? {
             sub == 136L -> {
                 return ((m + ("uses-heap" to true)) + ("has-i64v" to true))
             }
+            sub == 64L -> {
+                return ((m + ("uses-heap" to true)) + ("has-ext-bytes" to true))
+            }
             sub == 152L -> {
                 return ((m + ("uses-heap" to true)) + ("has-i64s" to true))
             }
@@ -1210,14 +1213,15 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
         val m8 = if (xaBeWasmStrHasP(nm, "i64_vec") != null) (m7 + ("has-i64v" to true)) else m7
         val m9 = if (xaBeWasmStrHasP(nm, "u8_vec") != null || nm == "rt_b_bytes_from_tvec") (m8 + ("has-u8v" to true)) else m8
         val m10 = if (xaBeWasmStrHasP(nm, "slice") != null) (m9 + ("has-slice" to true)) else m9
+        val m10b = if (xaBeWasmStrHasP(nm, "ext_bytes") != null) (m10 + ("has-ext-bytes" to true)) else m10
         val m11 = run {
             if (xaBeWasmStrHasP(nm, "_map") != null ||
                 nm == "rt_b_make_map" ||
                 xaBeWasmStrHasP(nm, "parse_lisp") != null ||
                 xaBeWasmStrHasP(nm, "wire_dec") != null) {
-                (m10 + ("has-map" to true))
+                (m10b + ("has-map" to true))
             } else {
-                m10
+                m10b
             }
         }
         val m12 = run {
@@ -1253,6 +1257,8 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
             nm == "rt_b_sys_time_ns" ||
             nm == "rt_b_bytes_u64_at" ||
             nm == "rt_b_bytes_i64_at" ||
+            nm == "rt_ext_bytes_u64_at" ||
+            nm == "rt_ext_bytes_i64_at" ||
             xaBeWasmStrHasP(nm, "parse_lisp") != null ||
             xaBeWasmStrHasP(nm, "wire_dec") != null ||
             nm == "rt_ffi_i64_to_val" ||

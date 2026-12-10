@@ -3407,6 +3407,7 @@ private func xaAirRtW2pEncValPiece4() -> Any? {
                 ["ret"]
             ]
         ],
+        ["if", ["==", "sub", 64], ["progn", ["call-void", "rt_w2p_enc_abort", "est", 0], ["ret"]]],
         [
             "if",
             ["==", "sub", 200],
@@ -3613,6 +3614,11 @@ private func xaAirRtW2pLockPart14() -> Any? {
             ["i64", "i64"],
             ["attrs", "noguard"],
             [
+                "if",
+                ["!=", ["call", "rt_ext_bytes_prescan_no_host_chk", ["val->i64", "v"]], 0],
+                ["ret", 0, 1]
+            ],
+            [
                 "let",
                 [["msg", "i64", ["call", "rt_w2p_msg_alloc", 0]]],
                 ["if", ["==", "msg", 0], ["ret", 0, 2]],
@@ -3675,7 +3681,7 @@ private func xaAirRtW2pLockPart14() -> Any? {
                 [
                     "if",
                     ["==", "ek", 1],
-                    ["call-void", "rt_prim_oob"],
+                    ["call-void", "rt_fatal_str", ["data", "rt_d_w2p_eb_escape"]],
                     [
                         "if",
                         ["==", "ek", 2],

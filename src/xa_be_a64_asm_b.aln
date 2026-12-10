@@ -1890,6 +1890,9 @@
                      (16 (equal lbl "rt_cli_call_args"))
                      (else nil)))
                (100 (and (fx= n 16) (or (equal lbl "rt_dead_thr_head") (equal lbl "rt_dead_thr_lock"))))
+               (101 (or (and (fx= n 18) (equal lbl "rt_ext_bytes_state"))
+                        (and (fx= n 20) (equal lbl "rt_ext_bytes_reg_ptr"))
+                        (and (fx= n 24) (equal lbl "rt_ext_bytes_default_reg"))))
                (102 (or (and (fx= n 17) (equal lbl "rt_ffi_state_root"))
                         (and (fx= n 22) (equal lbl "rt_ffi_handle_next_gen"))))
                (104 (case n

@@ -1574,6 +1574,15 @@ func xaAirRtW1dHashDPiece2() any {
 						},
 					},
 				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("sub"), 64},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_eb_nothash"}},
+						[]any{alSym("ret"), 0},
+					},
+				},
 				[]any{alSym("tailcall"), "rt_w1d_mix_i64", alSym("sub")},
 			},
 		},

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 110 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3273,6 +3273,20 @@ fn xa_be_wasm_diet_fmt_inner_routine(caps: Val, rt_set: Val) -> Val {
     } else {
         noop
     };
+    let eb_arm = if al_truthy(&(caps.get("has-ext-bytes"))) {
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("sub"), 64],
+            vec![
+                sym("tailcall"),
+                "rt_w1d_fmt_tag_len",
+                vec![sym("data"), "rt_d_fmt_eb_pfx"],
+                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("op_i")], 24]
+            ]
+        ]
+    } else {
+        noop
+    };
     let vec_arm = if al_truthy(&(caps.get("has-vec"))) {
         vec![
             sym("if"),
@@ -3504,6 +3518,7 @@ fn xa_be_wasm_diet_fmt_inner_routine(caps: Val, rt_set: Val) -> Val {
                         vec![sym("=="), sym("sub"), 176],
                         vec![sym("ret"), vec![sym("data"), "rt_d_fmt_fut"]]
                     ],
+                    eb_arm,
                     pid_arm,
                     vec_arm,
                     raws_arm
@@ -6814,17 +6829,160 @@ fn xa_be_wasm_rt_iter_roots(roots: Val, caps: Val, vis: Val) -> Val {
     }
 }
 
+/// True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`.
+// local
+fn xa_be_wasm_eb_test_p(x: Val) -> Val {
+    (
+        pairp(x) &&
+        (
+            al_eq(head(x), sym("==")) &&
+            (
+                pairp(tail(x)) &&
+                (
+                    pairp(tail(tail(x))) &&
+                    (
+                        tail(tail(tail(x))).is_none() &&
+                        (
+                            ((al_eq(nth(1, x), sym("sub")) || al_eq(nth(1, x), sym("kind"))) && (nth(2, x) == 64)) ||
+                            (al_eq(nth(1, x), sym("code")) && (nth(2, x) == 22))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+/// Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+// local
+fn xa_be_wasm_strip_eb_expr(expr: Val) -> Val {
+    xa_be_wasm_strip_eb_step(expr, None)
+}
+
+/// Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
+// local
+fn xa_be_wasm_strip_eb_step(x: Val, k: Val) -> Val {
+    if (x == 38306088) {
+        xa_be_wasm_strip_eb_cont(38305832, k)
+    } else if (x == 577282360) {
+        xa_be_wasm_strip_eb_cont(577282104, k)
+    } else if (x == 577282362) {
+        xa_be_wasm_strip_eb_cont(577282106, k)
+    } else if (!pairp(x)) {
+        xa_be_wasm_strip_eb_cont(x, k)
+    } else if (al_eq(head(x), sym("if")) &&
+        pairp(tail(x)) &&
+        al_truthy(&(xa_be_wasm_eb_test_p(nth(1, x)))) &&
+        tail(tail(tail(x))).is_none()) {
+        xa_be_wasm_strip_eb_cont(vec![sym("progn")], k)
+    } else {
+        xa_be_wasm_strip_eb_list(x, None, al_eq(head(x), sym("or")), k)
+    }
+}
+
+/// Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms.
+// local
+fn xa_be_wasm_strip_eb_list(xs: Val, acc: Val, or_p: Val, k: Val) -> Val {
+    if xs.is_none() {
+        xa_be_wasm_strip_eb_cont(reverse(acc), k)
+    } else if (al_truthy(&(or_p)) && al_truthy(&(xa_be_wasm_eb_test_p(head(xs))))) {
+        xa_be_wasm_strip_eb_list(tail(xs), acc, or_p, k)
+    } else {
+        xa_be_wasm_strip_eb_step(head(xs), cons(vec![acc, tail(xs), or_p], k))
+    }
+}
+
+/// Apply one continuation frame of `xa-be-wasm-strip-eb-step`.
+// local
+fn xa_be_wasm_strip_eb_cont(v: Val, k: Val) -> Val {
+    if k.is_none() {
+        v
+    } else {
+        let fr = head(k);
+        xa_be_wasm_strip_eb_list(nth(1, fr), cons(v, nth(0, fr)), nth(2, fr), tail(k))
+    }
+}
+
+/// Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+// local
+fn xa_be_wasm_eb_collect_forms(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        xa_be_wasm_eb_collect_forms(tail(forms), if (pairp(f) &&
+                (xa_air_rt_kw_str(head(f)) == "routine") &&
+                pairp(tail(f)) &&
+                stringp(nth(1, f)) &&
+                al_truthy(&(xa_be_wasm_has_str_p(vec![
+                    "rt_type_name",
+                    "rt_w1d_hash_d",
+                    "rt_wasm_retguard",
+                    "rt_gc_scan_obj",
+                    "rt_w1s_gc_scan_major_loop",
+                    "rt_w1s_gc_scan_minor_loop",
+                    "rt_w1s_arena_evac_val",
+                    "rt_w1s_evac_slots",
+                    "rt_w1s_remset_ptr_obj_p",
+                    "rt_w1s_gc_scan_obj_2gen",
+                    "rt_w1s_gc_scan_obj_minor"
+                ], nth(1, f))))) {
+            map_put(acc, nth(1, f), f)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
+// local
+fn xa_be_wasm_eb_zero_bloat_overrides(caps: Val, eb_fmap: Val, st_base: Val) -> Val {
+    if al_truthy(&(caps.get("has-ext-bytes"))) {
+        None
+    } else {
+        xa_be_wasm_eb_zb_loop(vec![
+            "rt_type_name",
+            "rt_w1d_hash_d",
+            "rt_wasm_retguard",
+            "rt_gc_scan_obj",
+            "rt_w1s_gc_scan_major_loop",
+            "rt_w1s_gc_scan_minor_loop",
+            "rt_w1s_arena_evac_val",
+            "rt_w1s_evac_slots",
+            "rt_w1s_remset_ptr_obj_p",
+            "rt_w1s_gc_scan_obj_2gen",
+            "rt_w1s_gc_scan_obj_minor"
+        ], eb_fmap, nth(4, st_base), None)
+    }
+}
+
+/// Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
+// local
+fn xa_be_wasm_eb_zb_loop(nms: Val, base_fmap: Val, ovrmap: Val, acc: Val) -> Val {
+    if nms.is_none() {
+        acc
+    } else {
+        let nm = head(nms);
+        let f0 = ovrmap.get(nm);
+        let f = (if f0.is_none() { base_fmap.get(nm) } else { f0 });
+        xa_be_wasm_eb_zb_loop(tail(nms), base_fmap, ovrmap, (if f.is_none() { acc } else { cons(xa_be_wasm_strip_eb_expr(f), acc) }))
+    }
+}
+
 /// Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: Val, own_base: Val, base_roots: Val, td: Val, bclo_tbl: Val, compact_p: Val) -> Val {
-    let ovrs = xa_append_fast(
+fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: Val, own_base: Val, base_roots: Val, td: Val, bclo_tbl: Val, compact_p: Val, eb_fmap: Val) -> Val {
+    let ovrs0 = xa_append_fast(
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
             xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p)
         )
     );
-    let st = xa_be_wasm_overlay_forms(ovrs, st0, true);
+    let st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, true);
+    let zb = xa_be_wasm_eb_zero_bloat_overrides(caps, eb_fmap, st_pre);
+    let st = (if zb.is_none() { st_pre } else { xa_be_wasm_overlay_forms(zb, st_pre, true) });
     let w = xa_be_wasm_rt_iter_roots(base_roots, caps, vis);
     let vis_next = xa_air_rt_raw_worklist_indexed(w, HashMap::new(), nth(1, st), nth(0, st), td, bclo_tbl, None);
     let caps_next = xa_be_wasm_refine_caps_raw(caps, vis_next, nth(0, st), td, bclo_tbl);
@@ -6835,7 +6993,7 @@ fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: 
     } else if (rem <= 1) {
         panic!("{}", "xa-be-wasm: runtime capability/shaking fixpoint did not converge");
     } else {
-        xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p)
+        xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap)
     }
 }
 
@@ -7018,7 +7176,8 @@ fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bc
         "rt_wasm_mulh"
     ];
     let base_roots = xa_append_fast(sys_roots, roots);
-    let fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p);
+    let eb_fmap = xa_be_wasm_eb_collect_forms(forms, HashMap::new());
+    let fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap);
     let caps = nth(0, fp);
     let vis = nth(1, fp);
     let st = nth(2, fp);

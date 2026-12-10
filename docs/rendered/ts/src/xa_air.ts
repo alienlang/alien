@@ -1261,6 +1261,8 @@ export function xaAirKindInfoLo(name: unknown): unknown {
     return [40n, 5n, -5n, 3n, null];
   } else if (al_equal(name, "closure")) {
     return [32n, 4n, -4n, -1n, true];
+  } else if (al_equal(name, "ext-bytes")) {
+    return [64n, 5n, -5n, 35n, null];
   } else if (al_equal(name, "f32-vec")) {
     return [88n, 5n, -5n, -1n, true];
   } else if (al_equal(name, "f64")) {
@@ -1352,6 +1354,14 @@ export function xaAirTcSlotInfoLo(name: unknown): unknown {
     return [200n, null];
   } else if (al_equal(name, "extra-args")) {
     return [512n, true];
+  } else if (al_equal(name, "ext-bytes-live-cnt")) {
+    return [73752n, null];
+  } else if (al_equal(name, "ext-bytes-owner-id")) {
+    return [73728n, null];
+  } else if (al_equal(name, "ext-bytes-tab-cap")) {
+    return [73744n, null];
+  } else if (al_equal(name, "ext-bytes-tab-ptr")) {
+    return [73736n, null];
   } else if (al_equal(name, "ffi-cleanup-top")) {
     return [70064n, null];
   } else if (al_equal(name, "ffi-depth")) {

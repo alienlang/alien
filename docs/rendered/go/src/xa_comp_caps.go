@@ -1173,6 +1173,7 @@ func xaFncapRawtScalarP(s any) any {
 			"nil",
 			"slice",
 			"strbuf",
+			"ext-bytes",
 			"pid",
 		),
 		func() any {

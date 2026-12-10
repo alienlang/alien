@@ -8092,6 +8092,16 @@ function xaAirRtW1dPolyPart18(): unknown {
             [sym("if"), [sym("=="), sym("sub"), 176n], [sym("ret"), [sym("data"), "rt_d_fmt_fut"]]],
             [
               sym("if"),
+              [sym("=="), sym("sub"), 64n],
+              [
+                sym("tailcall"),
+                "rt_w1d_fmt_tag_len",
+                [sym("data"), "rt_d_fmt_eb_pfx"],
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 24n]
+              ]
+            ],
+            [
+              sym("if"),
               [sym("=="), sym("sub"), 72n],
               [
                 sym("let*"),

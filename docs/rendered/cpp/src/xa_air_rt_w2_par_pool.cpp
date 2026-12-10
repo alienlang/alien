@@ -8224,6 +8224,23 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         )
       ),
       sexp(
+        al_sym("impl"),
+        sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+        sexp(
+          al_sym("portable"),
+          sexp(
+            al_sym("call-void"),
+            "rt_ext_bytes_prescan_no_host",
+            sexp(al_sym("val->i64"), al_sym("fn"))
+          ),
+          sexp(
+            al_sym("call-void"),
+            "rt_ext_bytes_prescan_no_host",
+            sexp(al_sym("val->i64"), al_sym("xs"))
+          )
+        )
+      ),
+      sexp(
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("val->i64"), al_sym("xs")), int64_t{7}),
         sexp(al_sym("ret"), sexp(nullptr))
@@ -8856,6 +8873,19 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
             al_sym("progn"),
             sexp(al_sym("call-void"), "rt_err_type"),
             sexp(al_sym("ret"), sexp(nullptr))
+          )
+        ),
+        sexp(
+          al_sym("impl"),
+          sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+          sexp(
+            al_sym("portable"),
+            sexp(
+              al_sym("call-void"),
+              "rt_ext_bytes_prescan_no_host",
+              sexp(al_sym("val->i64"), al_sym("fn"))
+            ),
+            sexp(al_sym("call-void"), "rt_ext_bytes_prescan_no_host", al_sym("wv"))
           )
         ),
         sexp(
@@ -11030,6 +11060,33 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           )
         ),
         sexp(
+          al_sym("impl"),
+          sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+          sexp(
+            al_sym("portable"),
+            sexp(
+              al_sym("call-void"),
+              "rt_ext_bytes_prescan_no_host",
+              sexp(al_sym("val->i64"), al_sym("map_fn"))
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_ext_bytes_prescan_no_host",
+              sexp(al_sym("val->i64"), al_sym("combine"))
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_ext_bytes_prescan_no_host",
+              sexp(al_sym("val->i64"), al_sym("init"))
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_ext_bytes_prescan_no_host",
+              sexp(al_sym("val->i64"), al_sym("xs"))
+            )
+          )
+        ),
+        sexp(
           al_sym("if"),
           sexp(al_sym("=="), sexp(al_sym("val->i64"), al_sym("xs")), int64_t{7}),
           sexp(al_sym("ret"), al_sym("init"))
@@ -12000,6 +12057,14 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   sexp(al_sym("call-void"), "rt_err_type"),
                   sexp(al_sym("ret"), sexp(nullptr))
                 )
+              ),
+              sexp(
+                al_sym("impl"),
+                sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+                sexp(
+                  al_sym("portable"),
+                  sexp(al_sym("call-void"), "rt_ext_bytes_prescan_no_host", al_sym("wt"))
+                )
               )
             ),
             al_list(
@@ -12207,6 +12272,11 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         ),
         sexp(
           al_sym("portable"),
+          sexp(
+            al_sym("call-void"),
+            "rt_ext_bytes_prescan_no_host",
+            sexp(al_sym("val->i64"), al_sym("thunk"))
+          ),
           sexp(
             al_sym("if"),
             sexp(
