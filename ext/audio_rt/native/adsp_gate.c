@@ -63,7 +63,7 @@ int adsp_gate_close_and_wait(struct adsp_gate *g, uint64_t timeout_ns) {
     if ((__atomic_load_n(&g->word, __ATOMIC_ACQUIRE) & ADSP_GATE_B) == 0u) return 1;
     uint64_t now = adsp_monotonic_ns();
     if (timeout_ns == 0u || (start > 0u && now >= start && (now - start) >= timeout_ns) ||
-        (start == 0u && iter >= 2048u)) {
+        ((start == 0u || now < start) && iter >= 2048u)) {
       return 0;
     }
     adsp_backoff_sleep(iter++);
@@ -103,7 +103,7 @@ int adsp_producer_pause_and_wait(struct adsp_producer_gate *pg, uint64_t timeout
     if ((__atomic_load_n(&pg->word, __ATOMIC_ACQUIRE) & ADSP_PROD_ACTIVE) == 0u) return 1;
     uint64_t now = adsp_monotonic_ns();
     if (timeout_ns == 0u || (start > 0u && now >= start && (now - start) >= timeout_ns) ||
-        (start == 0u && iter >= 2048u)) {
+        ((start == 0u || now < start) && iter >= 2048u)) {
       return 0;
     }
     adsp_backoff_sleep(iter++);
@@ -129,13 +129,16 @@ int adsp_validate_kernel_vtable(const struct adsp_kernel_vtable *vt, uint32_t h_
   uint32_t sb = vt->slab_bytes();
   uint32_t sa = vt->slab_align();
   if (sb == 0u || sb > 67108864u) return 0; /* <= 64 MiB */
-  if (sa < 128u || (sa & (sa - 1u)) != 0u) return 0;
+  if (sa < 128u || sa > 67108864u || (sa & (sa - 1u)) != 0u) return 0;
   return 1;
 }
 
 void *adsp_slab_alloc(uint32_t slab_bytes, uint32_t slab_align, int *out_mlocked) {
   if (out_mlocked) *out_mlocked = 0;
-  if (slab_bytes == 0u || slab_align < 128u || (slab_align & (slab_align - 1u)) != 0u) return NULL;
+  if (slab_bytes == 0u || slab_bytes > 67108864u || slab_align < 128u ||
+      slab_align > 67108864u || (slab_align & (slab_align - 1u)) != 0u) {
+    return NULL;
+  }
   size_t al = (size_t)slab_align;
   if (al < sizeof(void *)) al = sizeof(void *);
   void *ptr = NULL;

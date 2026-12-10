@@ -24,6 +24,7 @@ struct adsp_aa_ctx *adsp_aa_ctx_create(const struct adsp_kernel_vtable *vt, void
   ctx->h_max = h_max;
   ctx->speaker_chans = speaker_chans;
   ctx->input_chans = ci;
+  ctx->output_chans = co;
   ctx->has_validity_bus = has_validity_bus ? 1u : 0u;
   ctx->sample_rate = sample_rate;
   ctx->vt = *vt;
@@ -164,7 +165,7 @@ int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_
 
   /* Section 8.5 capture-validity bus: zero-filled/absent capture MUST read 0.0 across ALL frames (H3)! */
   uint32_t ci = ctx->input_chans;
-  uint32_t co = ctx->vt.channels_out();
+  uint32_t co = ctx->output_chans;
   uint32_t audio_in = ctx->has_validity_bus ? (ci - 1u) : ci;
   int capture_present = (in_inter_opt != NULL && (((uintptr_t)in_inter_opt) & 3u) == 0u);
 
@@ -224,7 +225,7 @@ int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_
       }
     }
 
-    if (rc < 0) {
+    if (rc != ADSP_OK) {
       if (ctx->stats) adsp_stat_inc(&ctx->stats->chunk_errors);
       /* Keep [0, off), zero [off, frames), mark GAP, return CONTINUE (section 8.2). */
       aa_zero_interleaved(out_inter, ctx->speaker_chans, off, frames);
@@ -270,26 +271,43 @@ static int aa_state_is_terminal_stop(int32_t st) {
   return (st == ADSP_AA_STATE_STOPPED || st == ADSP_AA_STATE_DISCONNECTED || st == ADSP_AA_STATE_CLOSED);
 }
 
+static int aa_state_skip_stop(int32_t st) {
+  return (aa_state_is_terminal_stop(st) || st == ADSP_AA_STATE_OPEN || st == ADSP_AA_STATE_CLOSING);
+}
+
 /* Stop, wait until terminal state, and close an AAudio stream handle (section 8.6). Returns 0 on close success. */
 static int aa_stop_wait_close_stream(struct adsp_aa_manager *mgr, void *stream) {
   if (!stream) return 0;
   if (mgr->ops.get_state && mgr->ops.request_stop && mgr->ops.wait_for_state_change) {
     int32_t cur = mgr->ops.get_state(mgr->ops.user, stream);
-    if (!aa_state_is_terminal_stop(cur)) {
-      int32_t sr = mgr->ops.request_stop(mgr->ops.user, stream);
-      if (sr != ADSP_AA_OK && sr != ADSP_AA_ERR_DISCONNECTED) return -11;
-      if (sr == ADSP_AA_OK) {
+    if (!aa_state_skip_stop(cur)) {
+      int need_wait = 0;
+      if (cur == ADSP_AA_STATE_STOPPING) {
+        need_wait = 1;
+      } else {
+        int32_t sr = mgr->ops.request_stop(mgr->ops.user, stream);
+        if (sr != ADSP_AA_OK && sr != ADSP_AA_ERR_DISCONNECTED) return -11;
+        need_wait = (sr == ADSP_AA_OK);
+      }
+      if (need_wait) {
         uint64_t t0 = adsp_monotonic_ns();
+        uint32_t iter = 0u;
         cur = mgr->ops.get_state(mgr->ops.user, stream);
         while (!aa_state_is_terminal_stop(cur)) {
-          uint64_t elapsed = adsp_monotonic_ns() - t0;
-          if (elapsed >= mgr->stop_wait_timeout_ns) return -12;
+          uint64_t now = adsp_monotonic_ns();
+          uint64_t elapsed = (t0 > 0u && now >= t0) ? (now - t0) : 0u;
+          if ((t0 > 0u && now >= t0 && elapsed >= mgr->stop_wait_timeout_ns) ||
+              ((t0 == 0u || now < t0) && iter >= 2048u)) {
+            return -12;
+          }
           int32_t next = cur;
-          int64_t rem = (int64_t)(mgr->stop_wait_timeout_ns - elapsed);
+          uint64_t rem_u = (elapsed < mgr->stop_wait_timeout_ns) ? (mgr->stop_wait_timeout_ns - elapsed) : 0u;
+          int64_t rem = (rem_u > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)rem_u;
           int32_t wr = mgr->ops.wait_for_state_change(mgr->ops.user, stream, cur, &next, rem);
           if (wr == ADSP_AA_ERR_DISCONNECTED) break;
           if (wr != ADSP_AA_OK) return -13;
           cur = next;
+          iter++;
         }
       }
     }
@@ -411,7 +429,7 @@ int adsp_aa_manager_start_or_restart(struct adsp_aa_manager *mgr, const struct a
       } else {
         adsp_aa_ctx_destroy(nctx);
       }
-      adsp_producer_resume(&mgr->prod_gate);
+      if (!mgr->failed && mgr->slab) adsp_producer_resume(&mgr->prod_gate);
       return -6;
     }
   } else {
@@ -423,13 +441,14 @@ int adsp_aa_manager_start_or_restart(struct adsp_aa_manager *mgr, const struct a
 
   /* Confirm/re-select per-rate kernel (potentially with a different max_frames or slab size/align!) BEFORE start! */
   uint32_t eff_rate = (uint32_t)info.sample_rate;
+  nctx->sample_rate = eff_rate;
   if (selector) {
     struct adsp_kernel_vtable sel_vt;
     if (selector(selector_user, eff_rate, &sel_vt) != 0 || !adsp_validate_kernel_vtable(&sel_vt, mgr->h_max) ||
         sel_vt.channels_in() != initial_vt->channels_in() ||
         sel_vt.channels_out() != initial_vt->channels_out()) {
       aa_abort_new_stream(mgr, stream, nctx);
-      adsp_producer_resume(&mgr->prod_gate);
+      if (!mgr->failed && mgr->slab) adsp_producer_resume(&mgr->prod_gate);
       return -7;
     }
     active_vt = sel_vt;
@@ -437,29 +456,29 @@ int adsp_aa_manager_start_or_restart(struct adsp_aa_manager *mgr, const struct a
     uint32_t na2 = active_vt.slab_align();
     if (nb2 != mgr->slab_bytes || mgr->slab_align < na2 ||
         (((uintptr_t)mgr->slab & ((uintptr_t)na2 - 1u)) != 0u)) {
-      adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
-      mgr->slab = adsp_slab_alloc(nb2, na2, &mgr->slab_mlocked);
-      if (!mgr->slab) {
-        mgr->slab_bytes = 0u;
-        mgr->slab_align = 0u;
+      int new_mlocked = 0;
+      void *new_slab = adsp_slab_alloc(nb2, na2, &new_mlocked);
+      if (!new_slab) {
         aa_abort_new_stream(mgr, stream, nctx);
-        adsp_producer_resume(&mgr->prod_gate);
+        if (!mgr->failed && mgr->slab) adsp_producer_resume(&mgr->prod_gate);
         return -8;
       }
+      adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
+      mgr->slab = new_slab;
       mgr->slab_bytes = nb2;
       mgr->slab_align = na2;
+      mgr->slab_mlocked = new_mlocked;
     }
     nctx->vt = active_vt;
     nctx->slab = mgr->slab;
     nctx->max_frames = active_vt.max_frames();
-    nctx->sample_rate = eff_rate;
   }
 
   /* Section 4.2 step 7 restart order: init -> prefault -> replay setup BEFORE starting stream! */
   if (active_vt.init(mgr->slab, eff_rate) != ADSP_OK || active_vt.prefault(mgr->slab) != ADSP_OK ||
       (replay && replay(replay_user, &active_vt, mgr->slab, eff_rate) != 0)) {
     aa_abort_new_stream(mgr, stream, nctx);
-    adsp_producer_resume(&mgr->prod_gate);
+    if (!mgr->failed && mgr->slab) adsp_producer_resume(&mgr->prod_gate);
     return -9;
   }
 
@@ -467,7 +486,7 @@ int adsp_aa_manager_start_or_restart(struct adsp_aa_manager *mgr, const struct a
   if (stream && mgr->ops.start_stream) {
     if (mgr->ops.start_stream(mgr->ops.user, stream) != ADSP_AA_OK) {
       aa_abort_new_stream(mgr, stream, nctx);
-      adsp_producer_resume(&mgr->prod_gate);
+      if (!mgr->failed && mgr->slab) adsp_producer_resume(&mgr->prod_gate);
       return -15;
     }
   }

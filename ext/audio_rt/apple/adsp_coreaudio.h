@@ -64,6 +64,7 @@ struct adsp_ca_ctx {
   uint32_t h_max;
   uint32_t speaker_chans;
   uint32_t input_chans;
+  uint32_t output_chans;
   uint32_t has_validity_bus;
   uint32_t sample_rate;
 
