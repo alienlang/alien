@@ -1038,7 +1038,7 @@
 
 ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
 ;; real source, JSON and prose files, and the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms.
-(def run-deflate (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-deflate (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "deflate compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/deflate.aln"
@@ -1052,6 +1052,18 @@
       nil nil)
     (run-modes repo-dir alien "deflate_stream --strict-types --caps none" "tests/deflate_stream_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "deflate_stream bounded copy-volume (32k 1B stored + interleaved)"
+      "tests/deflate_stream_test.aln" (list "--strict-types" "--caps" "none") (list "sandbox-bounded")
+      "SANDBOX_BOUNDED_OK" (mem-limits 4194304 1073741824 0) (all-modes))
+    (run-reject-check repo-dir alien tmp-dir "deflate_stream_replay_reject.aln"
+      "deflate_stream consumed ZlibStream replay rejected at compile time"
+      (cat "(import deflate_stream :as ds)\n"
+           "(def main () -> i64\n"
+           "  (let* (((s0 ds/ZlibStream) (ds/zlib-stream-init \"\" 0 0 16))\n"
+           "         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16))\n"
+           "         ((s2 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16)))\n"
+           "    (fx+ (ds/zlibstep-status (ds/zlib-stream-out s1)) (ds/zlibstep-status (ds/zlib-stream-out s2)))))\n")
+      "Uniqueness error")
     (run-pure-a64 repo-dir alien tmp-dir "deflate_stream" "tests/deflate_stream_test.aln")
     (run-marker-check repo-dir "deflate build production-extracted rev15/hint checker"
       (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln"

@@ -513,7 +513,7 @@
         (match (pu/unfilter-check-str-u8 raw pos (u8-vec-len dst) row-off prev-off has-prev rb bpp)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let (((d1 !u8-vec) (pu/unfilter-str-to-u8! raw pos dst row-off prev-off has-prev rb bpp)))
+           (let (((d1 !u8-vec) (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp)))
              (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp)))))))
 
   ;; Fast path for non-interlaced 8-bit palette rows when all rows use filter 0 (avoids per-row substring copy).
