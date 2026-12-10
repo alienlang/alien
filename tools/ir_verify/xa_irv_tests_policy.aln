@@ -2852,7 +2852,7 @@
                                           (append (xav-pol-neg-bsx-cases)
                                             (append (append (xav-pol-neg-link-cases-a) (xav-pol-neg-link-cases-b))
                                               (append (xav-pol-neg-link-adr-cases)
-                                                (append (xav-pol-neg-vscr-cases) (xav-pol-neg-vscr-ext-cases)))))))))))))))))))))
+                                                (append (xav-pol-neg-vscr-cases) (append (xav-pol-neg-vscr-ext-cases) (xav-pol-neg-r191-low4-cases))))))))))))))))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)

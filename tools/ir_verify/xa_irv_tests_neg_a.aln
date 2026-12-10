@@ -2817,8 +2817,8 @@
         '((sub-i 17 29 144) (str-x 11 17 0) (str-x 0 28 512) (sub-i 11 29 144) (ldr-x 11 11 0))))
     (list "a64-pos-r159b-large-off-save-x16" t
       (xav-a64-r159b-call-fn "xfn_r159bp3"
-        '((ldur-x 17 29 -8) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 24) (str-x 17 16 0) (ldr-x 16 31 0) (add-i 31 31 16)
-          (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 32) (str-x 17 16 0) (ldr-x 16 31 0) (add-i 31 31 16))))
+        '((stur-x 0 29 -8) (ldur-x 17 29 -8) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 24) (str-x 17 16 0) (ldr-x 16 31 0)
+          (add-i 31 31 16) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 32) (str-x 17 16 0) (ldr-x 16 31 0) (add-i 31 31 16))))
     (list "a64-pos-r159b-dead-copy-spill" t
       (xav-a64-w6-catch-fn "xfn_r159bp4" '((bl "rt_b_car")) '((mov-rr 12 11) (stur-x 12 29 -144) (ldur-x 12 29 -144))))))
 
@@ -2836,67 +2836,66 @@
 ;; the unwinder), so the reload is still an unknown-offset pointer, a refused FP/SIMD reload or a static address, and a
 ;; stale reload below sp never regains the dead-spill permission.
 (def- xav-a64-neg-r159c-cases () -> list
-  (let ((un "store through unknown-offset frame/TC pointer x")
-        (sa "forbidden store through static code/data label address x")
+  (let ((uw "read of unwritten stack bytes")
         (bnc '((add-i 31 31 16) (sub-i 31 31 16)))
         (esc '((sub-i12 17 17 15) (movz 0 0 0) (str-x 0 17 320) (str-x 0 17 496))))
     (list
       (list "a64-neg-r159c-postcall-x17-bounce" nil
         (xav-a64-r159b-call-fn "xfn_r159c01" (append '((str-x 17 31 0)) (append bnc (cons '(ldr-x 17 31 0) esc))))
-        (cat "xfn_r159c01@11: " un "17"))
+        (cat "xfn_r159c01@8: " uw))
       (list "a64-neg-r159c-handler-x17-bounce" nil
         (xav-a64-w6-catch-fn "xfn_r159c02" '((bl "rt_b_car")) (append '((str-x 17 31 0)) (append bnc (cons '(ldr-x 17 31 0) esc))))
-        (cat "xfn_r159c02@42: " un "17"))
+        (cat "xfn_r159c02@39: " uw))
       (list "a64-neg-r159c-twofn-fp-x11-bounce" nil
-        (xav-a64-r159b-throw "xfn_r159ct03" '((ldr-x 11 29 0)) "xfn_r159ck03"
+        (xav-a64-r159b-throw "xfn_r159ct03" '((ldr-x 11 29 0)) "xfn_r159bk03"
           (append '((str-x 11 31 0)) (append bnc '((ldr-x 11 31 0) (movz 0 0 0) (str-x 0 11 8)))))
-        (cat "xfn_r159ck03@41: " un "11"))
+        (cat "xfn_r159bk03@39: " uw))
       (list "a64-neg-r159c-bounce-fp-reload" nil
         (xav-a64-r159b-call-fn "xfn_r159c04"
           (append '((str-x 17 31 0)) (append bnc '((ldr-d 0 31 0) (fmov-xd 1 0) (sub-i12 1 1 15) (movz 0 0 0) (str-x 0 1 320)))))
-        "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register")
+        (cat "xfn_r159c04@8: " uw))
       (list "a64-neg-r159c-label-spill-bounce" nil
         (xav-a64-r159c-fn "xfn_r159c05"
           (append '((adr-lbl 1 "xfn_r159c05") (str-x 1 31 0)) (append bnc '((ldr-x 1 31 0) (movz 0 0 0) (str-x 0 1 0)))))
-        (cat "xfn_r159c05@10: " sa "1"))
+        (cat "xfn_r159c05@8: " uw))
       (list "a64-neg-r159c-ldp-post-bounce" nil
         (xav-a64-r159b-call-fn "xfn_r159c06" (append '((str-x 17 31 0) (ldp-post 1 2 31 2) (sub-i 31 31 16) (ldr-x 17 31 0)) esc))
-        (cat "xfn_r159c06@11: " un "17"))
+        (cat "xfn_r159c06@6: " uw))
       (list "a64-neg-r159c-mov-sp-fp-bounce" nil
         (xav-a64-r159b-call-fn "xfn_r159c07" (append '((str-x 17 31 0) (mov-rr 31 29) (sub-i 31 31 32) (ldr-x 17 31 0)) esc))
-        (cat "xfn_r159c07@11: " un "17"))
+        (cat "xfn_r159c07@8: " uw))
       (list "a64-neg-r159c-bounce-return-x0" nil
         (xav-a64-r159b-call-fn "xfn_r159c08" (append '((str-x 17 31 0)) (append bnc '((ldr-x 0 31 0)))))
-        "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0")
+        (cat "xfn_r159c08@8: " uw))
       (list "a64-neg-r159c-add-i12-bounce" nil
         (xav-a64-dump "xfn_r159c09"
           (append '((lbl "xfn_r159c09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (bl "rt_b_car") (str-x 17 31 0)
                     (add-i12 31 31 1) (sub-i12 31 31 1) (ldr-x 17 31 0))
             (append esc '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-        (cat "xfn_r159c09@11: " un "17"))
+        (cat "xfn_r159c09@8: " uw))
       (list "a64-neg-r159c-add-ext-bounce" nil
         (xav-a64-r159b-call-fn "xfn_r159c10"
           (append '((str-x 17 31 0) (movz 9 16 0) (add-ext 31 31 9) (sub-i 31 31 16) (ldr-x 17 31 0)) esc))
-        (cat "xfn_r159c10@12: " un "17"))
+        (cat "xfn_r159c10@9: " uw))
       (list "a64-neg-r159c-below-sp-reload-respill" nil
         (xav-a64-r159b-call-fn "xfn_r159c11" '((str-x 17 31 0) (add-i 31 31 16) (ldur-x 17 31 -16) (str-x 17 31 0)))
         "xfn_r159c11@8: forbidden store escaping TC/frame/stack pointer to memory")
       (list "a64-neg-r159c-call-between-bounce" nil
         (xav-a64-r159b-call-fn "xfn_r159c12"
           (append '((str-x 17 31 0) (add-i 31 31 16) (bl "rt_b_car") (sub-i 31 31 16) (ldr-x 17 31 0)) esc))
-        (cat "xfn_r159c12@12: " un "17"))
+        (cat "xfn_r159c12@9: " uw))
       (list "a64-neg-r159c-label-pair-bounce" nil
         (xav-a64-r159c-fn "xfn_r159c13"
           (append '((adr-lbl 1 "xfn_r159c13") (stp-off 1 1 31 0)) (append bnc '((ldp-off 2 3 31 0) (movz 0 0 0) (str-x 0 3 0)))))
-        (cat "xfn_r159c13@10: " sa "3"))
+        (cat "xfn_r159c13@8: " uw))
       (list "a64-neg-r159c-unwind-releases-label" nil
         (xav-a64-w6-catch-fn "xfn_r159c14" '((sub-i 31 31 16) (adr-lbl 3 "xfn_r159c14") (str-x 3 31 0) (bl "rt_b_car") (add-i 31 31 16))
           '((sub-i 31 31 16) (ldr-x 3 31 0) (movz 0 0 0) (str-x 0 3 0) (add-i 31 31 16)))
-        (cat "xfn_r159c14@43: " sa "3"))
-      ;; a released word is no longer closure-eligible (fails on origin/main too: mutant guard)
+        (cat "xfn_r159c14@41: " uw))
+      ;; a released word is no longer closure-eligible (and is now rejected immediately as unwritten)
       (list "a64-neg-r159c-released-word-not-eligible" nil
         (xav-a64-r159c-fn "xfn_r159c18" (append '((str-x 0 31 0)) (append bnc '((ldr-x 0 31 0) (movz 1 0 0) (bl "rt_call_clo")))))
-        "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"))))
+        (cat "xfn_r159c18@7: " uw)))))
 
 ;; Negatives (R159c) on forged closure constants: `movn` and a `movk` at halfword 3 or on a `movn` word keep an exact
 ;; 48-bit sign-extended constant, so a tag-4 word built without ALU ops is no deliverable caught value.
@@ -2930,5 +2929,5 @@
         '((lbl "xfn_r159cp2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movk 0 0 3) (b "rt_unwind_return"))))
     (list "a64-pos-r159c-released-dead-slot-rewritten" t
       (xav-a64-r159b-call-fn "xfn_r159cp3"
-        '((ldur-x 17 29 -8) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 24) (str-x 17 16 0) (ldr-x 16 31 0) (add-i 31 31 16)
-          (sub-i 31 31 16) (movz 1 5 0) (str-x 1 31 0) (ldr-x 2 31 0) (str-x 2 28 512) (add-i 31 31 16))))))
+        '((stur-x 0 29 -8) (ldur-x 17 29 -8) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 24) (str-x 17 16 0) (ldr-x 16 31 0)
+          (add-i 31 31 16) (sub-i 31 31 16) (movz 1 5 0) (str-x 1 31 0) (ldr-x 2 31 0) (str-x 2 28 512) (add-i 31 31 16))))))
