@@ -52,6 +52,7 @@
     seal-segment open-segment-header open-segment open-segment-chunk seal-segment-chunk-range
     seal-adms-segment open-adms-segment
     seal-log-header open-log-header seal-log-frame open-log-frame scan-sealed-log
+    check-sealed-higher-unlisted-log
     seal-sync-msg open-sync-msg seal-self-test)
 
   (import result :as res)
@@ -864,6 +865,7 @@
     (let ((ae (check-atrest-live kr)))
       (cond
         ((not (null ae)) (res/Err ae))
+        ((or (fx< min-gen 0) (fx> min-gen (U60-MAX))) (res/Err (SealBadHeader)))
         ((not (fx= (len slot) (sg/ADMN-SLOT-BYTES))) (res/Err (SealBadLength)))
         ((not (string-eq-at slot 0 "ADMN")) (res/Err (SealBadMagic)))
         ((not (fx= (bytes-u32-at slot 4) (sg/ADMN-VERSION))) (res/Err (SealBadVersion)))
@@ -1462,6 +1464,48 @@
                                        (fx< end 0) (and (fx>= end 0) (not end-recorded?)) max-frames nil))
                        (_w (funcall (sealbackend-wipe! be) k-log)))
                   out))))))))
+
+  ;; Tail-recursively scan every byte offset in [off .. n - 40] of a higher unlisted sealed log for ANY
+  ;; authentic sealed frame matching hdr's (did, lseq, salt) with LSN >= 1, even across damaged gaps.
+  (def- scan-any-sealed-frame-p ((be SealBackend) (k-log SealKey) (did str) (lseq i64) (salt str)
+                                 (raw str) (off i64) (n i64)) -> bool
+    (if (fx> (fx+ off 40) n)
+      nil
+      (let ((hcrc (bytes-u32-at raw (fx+ off 12))))
+        (if (and (fx= hcrc (salted-crc salt raw off 12))
+                 (let ((cand-lsn (read-u60 raw (fx+ off 4))))
+                   (and (log-lsn-valid-p cand-lsn)
+                        (match (open-log-frame-with-key be k-log did lseq salt raw off cand-lsn)
+                          ((SLogNextFrame _) t)
+                          (_ nil)))))
+          t
+          (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n)))))
+
+  ;; Verify a higher unlisted sealed log against expected-seq (from filename): fails closed on bad/tampered
+  ;; header, log_seq mismatch, oversized file, or ANY authentic frame at any offset; returns (Ok nil) iff clean.
+  (def check-sealed-higher-unlisted-log ((kr SealKeyRing) (expected-seq i64)
+                                         (raw str)) -> (res/Result bool SealErr)
+    (let ((ae (check-atrest-live kr))
+          (n (len raw)))
+      (cond
+        ((not (null ae)) (res/Err ae))
+        ((not (log-lsn-valid-p expected-seq)) (res/Err (SealBadHeader)))
+        ((fx> n (ADME-MAX-LOG-BYTES)) (res/Err (SealBadLength)))
+        ((fx< n (ADME-LOG-HEADER-BYTES)) (res/Ok nil))
+        (t (match (open-log-header kr raw)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hdr)
+              (if (not (fx= (sealedlogheader-log-seq hdr) expected-seq))
+                (res/Err (SealBadHeader))
+                (let* ((be (sealkeyring-backend kr))
+                       (did (sealedlogheader-db-id hdr))
+                       (salt (sealedlogheader-salt hdr))
+                       (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
+                                       (log-key-info did expected-seq salt)))
+                       (found (scan-any-sealed-frame-p be k-log did expected-seq salt raw
+                                                       (ADME-LOG-HEADER-BYTES) n))
+                       (_w (funcall (sealbackend-wipe! be) k-log)))
+                  (if found (res/Err (SealLogCorrupt)) (res/Ok nil))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Object Class 4: Sealed Sync Message (ADMC Envelope)
