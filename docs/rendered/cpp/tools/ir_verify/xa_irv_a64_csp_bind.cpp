@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3467,15 +3467,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
-/// heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
-/// definite wrong operand.
+/// Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+/// merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
 // local
-[[nodiscard]] std::vector<AlVal> xav_a64_csp_bad_sel_clob(std::vector<AlVal> o1, std::vector<AlVal> r0, std::vector<AlVal> v, std::vector<AlVal> cfg, int64_t p, std::vector<AlVal> ch, AlMap gcs) {
-  const auto ps = al_at(al_at_c<0>(cfg), p);
-  const auto pe = al_at(al_at_c<1>(cfg), p);
-  const auto k = al_if(((pe > ps) && al_truthy(xav_a64_csp_br_p(al_at(v, al_fx_sub(pe, int64_t{1}))))), [&]() { return al_fx_sub(pe, int64_t{2}); }, [&]() { return al_fx_sub(pe, int64_t{1}); });
-  const auto ins = al_if((k >= ps), [&]() { return al_at(v, k); }, [&]() { return nullptr; });
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_bad_sel_clob_ins(std::vector<AlVal> o1, std::vector<AlVal> r0, auto ins, std::vector<AlVal> ch, AlMap gcs) {
   if (al_is_pair(ins) &&
     al_eq(al_head(ins), al_sym("csel")) &&
     al_truthy(fixnump(xav_i1(ins))) &&
@@ -3490,6 +3485,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return r0;
     }
+  } else {
+    return r0;
+  }
+}
+
+/// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+/// a pure-variable heap-`val` merge edge in `ch`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_bad_sel_clob(std::vector<AlVal> o1, std::vector<AlVal> r0, std::vector<AlVal> v, std::vector<AlVal> cfg, int64_t p, std::vector<AlVal> ch, AlMap gcs) {
+  const auto ps = al_at(al_at_c<0>(cfg), p);
+  const auto pe = al_at(al_at_c<1>(cfg), p);
+  const auto k = al_if(((pe > ps) && al_truthy(xav_a64_csp_br_p(al_at(v, al_fx_sub(pe, int64_t{1}))))), [&]() { return al_fx_sub(pe, int64_t{2}); }, [&]() { return al_fx_sub(pe, int64_t{1}); });
+  if (k >= ps) {
+    return xav_a64_csp_bad_sel_clob_ins(o1, r0, al_at(v, k), ch, gcs);
   } else {
     return r0;
   }
